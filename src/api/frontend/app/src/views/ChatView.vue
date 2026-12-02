@@ -59,15 +59,6 @@
                 </button>
                 <!-- eslint-disable-next-line vue/no-v-html — 老代码用 renderMarkdown+chat_img 替换产出 HTML -->
                 <span v-html="renderMsg(m)"></span>
-                <!-- Issue #5462：assistant 消息角标显示本条实际携带插件（历史回看仍可见） -->
-                <div
-                  v-if="m.role !== 'user' && m.plugins && m.plugins.length"
-                  class="chat-msg-plugins"
-                >
-                  <span v-for="pn in m.plugins" :key="pn" class="chat-msg-plugin"
-                    >🧩 {{ pn }}</span
-                  >
-                </div>
               </template>
             </div>
           </template>
@@ -245,9 +236,7 @@
         <div v-if="pickerOpen === 'model'" class="chat-picker-pop cv__pop show" :style="pickerStyle">
           <div class="cv__pop-label">{{ t('engine_label') }}</div>
           <div class="cv__pop-list">
-            <div v-if="!backendsLoaded" class="cv__pop-hint">{{ tc('loading') }}</div>
-            <div v-else-if="backendsError && !backends.length" class="cv__pop-hint">{{ t('engines_load_failed') }}<span v-if="enginesFailReason">（{{ reasonLabel(enginesFailReason) }}）</span></div>
-            <div v-else-if="!backends.length" class="cv__pop-hint">{{ t('no_engines') }}</div>
+            <div v-if="!backends.length" class="cv__pop-hint">{{ tc('loading') }}</div>
             <div
               v-for="b in backends"
               :key="(b.engine_uid || b.runtime_id || '') + (b.name || '')"
@@ -313,60 +302,38 @@
           </div>
           <!-- #3355：installed 拉取失败整体降级市场全量时提示「清单可能含未安装」 -->
           <div v-if="degradedMarket" class="cv__plugin-degraded">⚠️ {{ t('plugin.degraded_hint') }}</div>
-          <div class="cv__plugin-search">
-            <input
-              v-model="pluginSearch"
-              class="cv__plugin-search-in"
-              type="text"
-              :placeholder="t('plugin.search_placeholder')"
-            />
-          </div>
           <div class="cv__pop-list">
             <div v-if="pluginLoading" class="cv__pop-hint">{{ tc('loading') }}</div>
-            <div v-else-if="!hasVisiblePlugins" class="cv__pop-hint">
-              {{ pluginSearch.trim() ? t('plugin.no_match') : t('plugin.no_installed') }}
+            <div v-else-if="!pluginItems.length" class="cv__pop-hint">
+              {{ t('plugin.no_installed') }}
             </div>
-            <template v-for="g in filteredPluginGroups" :key="g.key">
-              <template v-if="g.items.length">
-                <div class="cv__plugin-group-hdr">
-                  {{ t('plugin.group_' + g.key) }} ({{ g.items.length }})
-                </div>
-                <div
-                  v-for="p in g.items"
-                  :key="g.key + ':' + p.name"
-                  :class="['chat-picker-item', { active: selectedPlugins.includes(p.name) }]"
-                  @click="togglePlugin(p.name)"
-                >
-                  <span class="cv__pop-name">{{ p.display_name || p.name }}</span>
-                  <span v-if="p._source === 'installed'" class="cv__plugin-src cv__plugin-src-inst"
-                    >✓ {{ t('plugin.source_installed') }}</span
-                  >
-                  <span v-else class="cv__plugin-src">🛒 {{ t('plugin.source_market') }}</span>
-                  <span class="cv__plugin-ver">v{{ p.version || '—' }}</span>
-                  <svg
-                    v-if="selectedPlugins.includes(p.name)"
-                    width="14"
-                    height="14"
-                    viewBox="0 0 24 24"
-                    fill="none"
-                    stroke="var(--a)"
-                    stroke-width="3"
-                  >
-                    <polyline points="20 6 9 17 4 12" />
-                  </svg>
-                </div>
-              </template>
-            </template>
+            <div
+              v-for="p in pluginItems"
+              :key="p.name"
+              :class="['chat-picker-item', { active: selectedPlugins.includes(p.name) }]"
+              @click="togglePlugin(p.name)"
+            >
+              <span class="cv__pop-name">{{ p.display_name || p.name }}</span>
+              <span v-if="p._source === 'installed'" class="cv__plugin-src cv__plugin-src-inst"
+                >✓ {{ t('plugin.source_installed') }}</span
+              >
+              <span v-else class="cv__plugin-src">🛒 {{ t('plugin.source_market') }}</span>
+              <span class="cv__plugin-ver">v{{ p.version || '—' }}</span>
+              <svg
+                v-if="selectedPlugins.includes(p.name)"
+                width="14"
+                height="14"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="var(--a)"
+                stroke-width="3"
+              >
+                <polyline points="20 6 9 17 4 12" />
+              </svg>
+            </div>
           </div>
           <div v-if="selectedPlugins.length" class="cv__plugin-footer">
-            <label class="cv__plugin-default">
-              <input type="checkbox" :checked="saveAsDefault" @change="onToggleDefault" />
-              {{ t('plugin.set_default') }}
-            </label>
-            <span v-if="selectedUninstalled.length" class="cv__plugin-guide"
-              >⚠️ {{ t('plugin.install_guide') }}</span
-            >
-            <button class="bt bt-o bt-s" @click="clearPlugins">{{
+            <button class="bt bt-o bt-s" @click="selectedPlugins = []">{{
               t('plugin.clear')
             }}</button>
           </div>
@@ -535,10 +502,6 @@ function tc2(key) {
   return v && v !== 'common.' + key ? v : key
 }
 const DEFAULTS = {
-  'no_engines': '暂无可用执行引擎：请先在「Workers 设备」页接入引擎',
-  'engines_load_failed': '引擎列表加载失败，请重试',
-  'engine_fail_reason.query_failed': '引擎查询失败',
-  'engine_fail_reason.runtime_domain_unavailable': '引擎服务不可用',
   'header.title': 'Chat Agent',
   placeholder: '输入消息，Enter 发送，Shift+Enter 换行',
   send: '发送',
@@ -559,7 +522,6 @@ const DEFAULTS = {
   'plugin.source_installed': '已安装',
   'plugin.source_market': '市场',
   'plugin.degraded_hint': '清单可能含未安装插件',
-  // D1（#5462 复审）：新增 8 键不做组件内 zh 兜底，走 chat.* 语言包纯 key 取值（zh/en 双包已有词条）
   current_engine: '当前',
   // I4（#3396 收尾）：离线引擎状态文案兜底（与 locales/{zh,en}/chat.json 平齐）
   'engine.unavailable': '该引擎当前不可用，请选择在线引擎',
@@ -650,26 +612,11 @@ function esc(s) {
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;')
 }
-// Issue #6099：PR#/Issue# 前缀分流 + 已渲染 <a> 保护（避免嵌套 <a> 与二次改写）
 function linkifyIssueNumbers(safeHtml, repoKey) {
-  const html = String(safeHtml || '')
-  if (!repoKey) return html
-  const re = /\b(PR)\s*#(\d{1,6})\b|\b(Issue)\s*#(\d{1,6})\b|#(\d{1,6})\b/gi
-  function linkifyText(text) {
-    return text.replace(re, function (m, prWord, prNum, issueWord, issueNum, bareNum) {
-      const num = prNum || issueNum || bareNum
-      const path = prNum ? '/pull/' + num : '/issues/' + num
-      const url = vcsUrl(repoKey, path)
-      return url ? '<a href="' + url + '" target="_blank" rel="noopener">' + m + '</a>' : m
-    })
-  }
-  // 按已存在的 <a>…</a> 切分：奇数段原样保留，偶数段才做链接化，保证不产生嵌套 <a>
-  return html
-    .split(/(<a\b[^>]*>[\s\S]*?<\/a>)/i)
-    .map(function (seg, i) {
-      return i % 2 === 1 ? seg : linkifyText(seg)
-    })
-    .join('')
+  return String(safeHtml || '').replace(/#(\d{1,6})\b/g, function (m, num) {
+    const url = vcsUrl(repoKey || '', '/issues/' + num)
+    return url ? '<a href="' + url + '" target="_blank" rel="noopener">#' + num + '</a>' : m
+  })
 }
 
 // ── 会话状态 ──
@@ -1164,9 +1111,8 @@ function reEditRecalled(m) {
 }
 
 function renderMsg(m) {
-  const repoKey = (convMeta2.value && convMeta2.value.repo_key) || ''
   // 流式转正气泡带 _html（SSE 阶段渲染好的 markdown），优先使用
-  if (m._html) return linkifyIssueNumbers(m._html, repoKey)
+  if (m._html) return m._html
   let rendered = renderMarkdown(m.content || '')
   rendered = rendered.replace(/\[chat_img:([^\]]+)\]/g, function (match, url) {
     return (
@@ -1177,6 +1123,7 @@ function renderMsg(m) {
       "','_blank')\">"
     )
   })
+  const repoKey = (convMeta2.value && convMeta2.value.repo_key) || ''
   return linkifyIssueNumbers(rendered, repoKey)
 }
 const convMeta2 = ref(null)
@@ -1341,16 +1288,11 @@ function doSend() {
         : '',
     video_data: vid || '',
   }
-  // Issue #5462：始终显式携带 plugins（空数组=本条不携带），后端据此区分「取默认/本条为空」
-  if (showPlugins) submitBody.plugins = selectedPlugins.value.slice()
+  if (showPlugins && selectedPlugins.value.length)
+    submitBody.plugins = selectedPlugins.value.slice()
   G.API.post('/chat/submit', submitBody, hasMedia ? 120000 : undefined)
     .then(function (r) {
       const cid = r.conversation_id || convId
-      // Issue #5462：非「会话默认」选择仅对本次消息生效 → 发送后恢复默认
-      if (showPlugins && !saveAsDefault.value) selectedPlugins.value = defaultPlugins.value.slice()
-      // 未安装插件软引用引导（缺失仅告警，不阻塞）
-      const missing = (r && r.plugin_warnings) || []
-      if (missing.length) G.app.showToast(t('plugin.install_guide') + ': ' + missing.join(', '))
       if (r.status === 'error') {
         finishStream(renderMarkdown(r.error || t('no_reply')))
         clearStoredTask(cid)
@@ -1462,22 +1404,6 @@ async function startStream(taskId, elId, convId) {
 const pickerOpen = ref(null)
 const configData = ref({})
 const backends = ref([])
-// Issue: chat engine picker showed "loading..." forever when the engine list
-// legitimately came back empty (pure-scheduler deployment with no engines at
-// all). Track request completion separately from list emptiness.
-const backendsLoaded = ref(false)
-// Issue #3857 (PR #2865 QA F1): "query failed" must not look like "no engines".
-// Backend sets engines_degraded=true when the runtime-domain read fails; the
-// picker then shows a retry hint instead of misleading "register a worker".
-const backendsError = ref(false)
-// QA round-4 O2: expose the structured reason code alongside the failure hint
-// so the field has a consumer (diagnostics in the picker, not just API surface).
-const enginesFailReason = ref('')
-// QA round-7 O1：reason 标签走 i18n（chat.engine_fail_reason.*，zh/en 双语包），
-// t() 自带 DEFAULTS 中文首屏兜底——en 界面不再显示中文诊断。
-function reasonLabel(code) {
-  return t('engine_fail_reason.' + code) || code
-}
 const skillScope = ref('official')
 const skillItems = ref([])
 const skillLoading = ref(false)
@@ -1511,15 +1437,6 @@ function togglePicker(type) {
   pickerOpen.value = pickerOpen.value === type ? null : type
   if (pickerOpen.value === 'skill') loadSkillItems()
   if (pickerOpen.value === 'plugin') loadPluginItems()
-  // PR #2865 QA round-3 O2：失败态给重试入口——重开引擎浮层时若上次取数失败，
-  // 重新拉一次 /chat/config（此前用户只能刷新整页）。
-  // QA round-4 O1：重取前复位 loaded/error，让重试期间回到 loading 分支，
-  // 用户能看到「重试已发起」而非一直停在旧失败文案。
-  if (pickerOpen.value === 'model' && backendsError.value) {
-    backendsLoaded.value = false
-    backendsError.value = false
-    loadConfigData()
-  }
   if (pickerOpen.value) nextTick(positionPicker)
 }
 // 点浮层与触发按钮之外的地方关闭（捕获阶段，不阻挡按钮自身事件）
@@ -1564,15 +1481,6 @@ function loadConfigData() {
     .then(function (d) {
       configData.value = d
       backends.value = d._backends || []
-      // Issue #5462：会话默认插件回显；未手动选择时以默认值初始化选择态
-      defaultPlugins.value = Array.isArray(d.plugins) ? d.plugins.slice() : []
-      if (showPlugins && !selectedPlugins.value.length) {
-        selectedPlugins.value = defaultPlugins.value.slice()
-        saveAsDefault.value = defaultPlugins.value.length > 0
-      }
-      backendsLoaded.value = true
-      backendsError.value = !!d.engines_degraded
-      enginesFailReason.value = String(d.engines_unavailable_reason || '')
       skillScope.value =
         d.skill_scope === 'repo' ? 'repo' : d.skill_scope === 'user' ? 'user' : 'official'
       // 引擎徽标（Issue #400）
@@ -1581,15 +1489,7 @@ function loadConfigData() {
       if (name) engineBadge.value = (sel.scope === 'local' ? '🖥' : '☁') + ' ' + name
       else engineBadge.value = ''
     })
-    .catch(function () {
-      // PR #2865 QA O1: request failure must not leave the picker stuck on
-      // "loading..." — mark as loaded with an explicit error state.
-      // QA round-6 Optional: also clear the stale reason code from the previous
-      // degraded response so it is not appended to this new failure.
-      backendsLoaded.value = true
-      backendsError.value = true
-      enginesFailReason.value = ''
-    })
+    .catch(function () {})
 }
 function loadSkillItems() {
   skillLoading.value = true
@@ -1610,58 +1510,10 @@ function loadSkillItems() {
 }
 
 // ── Issue #3169：插件多选；#3355 数据源口径：installed 骨架 ∪ 市场列表按 name 去重合并 ──
-// Issue #5462：搜索 + 四组分组（已安装/官方/仓库/个人）+ 会话默认持久化 + 未安装引导
 const pluginItems = ref([])
 const pluginLoading = ref(false)
 const selectedPlugins = ref([])
 const degradedMarket = ref(false)
-const pluginSearch = ref('')
-const installedPluginNames = ref([])
-const defaultPlugins = ref([])
-const saveAsDefault = ref(false)
-const PLUGIN_GROUPS = ['installed', 'official', 'repo', 'user']
-
-function pluginListEquals(a, b) {
-  const x = (a || []).slice().sort()
-  const y = (b || []).slice().sort()
-  return x.length === y.length && x.every(function (v, i) { return v === y[i] })
-}
-function pluginMarketUrl() {
-  const repo = repoKeyOf()
-  let qs = '?page=1&page_size=100'
-  if (repo) qs += '&repo=' + encodeURIComponent(repo)
-  return '/plugins' + qs
-}
-function pluginConfigQs() {
-  const repo = currentRepo()
-  return repo ? '?repo=' + encodeURIComponent(repo.fullName) : ''
-}
-function pluginGroupOf(p) {
-  if (p._source === 'installed') return 'installed'
-  if (p.scope === 'official' || p.scope === 'repo' || p.scope === 'user') return p.scope
-  return 'installed'
-}
-const filteredPluginGroups = computed(function () {
-  const q = pluginSearch.value.trim().toLowerCase()
-  const buckets = { installed: [], official: [], repo: [], user: [] }
-  ;(pluginItems.value || []).forEach(function (p) {
-    if (!p || !p.name) return
-    const hay = ((p.name || '') + ' ' + (p.display_name || '') + ' ' + (p.description || '')).toLowerCase()
-    if (q && hay.indexOf(q) < 0) return
-    buckets[pluginGroupOf(p)].push(p)
-  })
-  return PLUGIN_GROUPS.map(function (k) {
-    return { key: k, items: buckets[k] }
-  })
-})
-const hasVisiblePlugins = computed(function () {
-  return filteredPluginGroups.value.some(function (g) { return g.items.length > 0 })
-})
-const selectedUninstalled = computed(function () {
-  const names = {}
-  ;(installedPluginNames.value || []).forEach(function (n) { names[n] = true })
-  return selectedPlugins.value.filter(function (n) { return !names[n] })
-})
 
 // 双源合并：installed 为骨架（保留 version/来源徽标），市场列表补齐缺失条目；
 // 按 name 去重（installed 优先），市场补充项标注 _source='market'
@@ -1689,9 +1541,8 @@ function loadPluginItems() {
   G.API.get('/plugins/installed')
     .then(function (inst) {
       const installed = (inst && inst.plugins) || []
-      installedPluginNames.value = installed.map(function (p) { return p.name })
-      // 市场列表补齐骨架（修复 C1 注册表未就绪时空列表）；带 repo 参数使仓库组随 currentRepo 过滤
-      G.API.get(pluginMarketUrl())
+      // 市场列表补齐骨架（修复 C1 注册表未就绪时空列表）
+      G.API.get('/plugins?page=1&page_size=100')
         .then(function (mkt) {
           pluginItems.value = mergePluginItems(installed, (mkt && mkt.plugins) || [])
           pluginLoading.value = false
@@ -1704,7 +1555,7 @@ function loadPluginItems() {
     })
     .catch(function () {
       // 仅 installed 失败 → 整体降级市场全量，浮层提示「清单可能含未安装」
-      G.API.get(pluginMarketUrl())
+      G.API.get('/plugins?page=1&page_size=100')
         .then(function (d) {
           pluginItems.value = mergePluginItems([], (d && d.plugins) || [])
           degradedMarket.value = true
@@ -1720,31 +1571,6 @@ function togglePlugin(name) {
   const i = selectedPlugins.value.indexOf(name)
   if (i >= 0) selectedPlugins.value.splice(i, 1)
   else selectedPlugins.value.push(name)
-  // 当前选择已不等于持久化默认 → 本次仅为「单条消息」生效
-  saveAsDefault.value =
-    defaultPlugins.value.length > 0 && pluginListEquals(selectedPlugins.value, defaultPlugins.value)
-}
-function clearPlugins() {
-  selectedPlugins.value = []
-  if (saveAsDefault.value) {
-    saveAsDefault.value = false
-    persistDefaultPlugins([])
-  }
-}
-function persistDefaultPlugins(plugins) {
-  return G.API.put('/chat/config' + pluginConfigQs(), { plugins: plugins.slice() })
-    .then(function () {
-      defaultPlugins.value = plugins.slice()
-      G.app.showToast(t('config.saved'))
-    })
-    .catch(function (e) {
-      G.app.showToast(t('config.save_failed') + (e.message ? ': ' + e.message : ''))
-    })
-}
-function onToggleDefault(ev) {
-  const checked = !!(ev && ev.target && ev.target.checked)
-  saveAsDefault.value = checked
-  persistDefaultPlugins(checked ? selectedPlugins.value.slice() : [])
 }
 function saveModelConfig(b) {
   // I4（#3396 收尾）：离线/失联引擎不可选——前端短路，不再把失败延后到发消息
@@ -2460,56 +2286,5 @@ onMounted(function () {
   border-top: 1px solid var(--b);
   display: flex;
   justify-content: flex-end;
-}
-/* Issue #5462：搜索 / 四组分组 / 会话默认开关 / 未安装引导 / 消息角标 */
-.cv__plugin-search {
-  padding: 2px 12px 6px;
-}
-.cv__plugin-search-in {
-  width: 100%;
-  box-sizing: border-box;
-  padding: 5px 9px;
-  font-size: 12px;
-  border: 1px solid var(--b);
-  border-radius: 8px;
-  background: var(--bg);
-  color: var(--t1);
-  outline: none;
-}
-.cv__plugin-group-hdr {
-  font-size: 10px;
-  font-weight: 600;
-  color: var(--t3);
-  padding: 7px 12px 3px;
-  text-transform: none;
-}
-.cv__plugin-default {
-  display: flex;
-  align-items: center;
-  gap: 5px;
-  font-size: 11px;
-  color: var(--t2);
-  margin-right: auto;
-  cursor: pointer;
-}
-.cv__plugin-guide {
-  font-size: 10px;
-  color: var(--y);
-  margin-right: 8px;
-  align-self: center;
-}
-.chat-msg-plugins {
-  margin-top: 5px;
-  display: flex;
-  flex-wrap: wrap;
-  gap: 4px;
-}
-.chat-msg-plugin {
-  font-size: 10px;
-  color: var(--t2);
-  background: var(--bg);
-  border-radius: 6px;
-  padding: 1px 6px;
-  white-space: nowrap;
 }
 </style>

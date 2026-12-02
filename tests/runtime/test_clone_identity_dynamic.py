@@ -6,9 +6,8 @@
 - 令牌被拒 → 显式异常且不写缓存；
 - 同一令牌并发首次解析只出网一次（single-flight）；
 - 非 basic_password 平台零出网（常量用户名）；
-- basic_password 有令牌 → token_derived（Issue #6100）；
-- 令牌不可用 → 显式抛 CloneUsernameUnresolved，不回退卡/owner；
-- 非 basic_password 的 `clone_username_source` 仍无网络。
+- basic_password 有令牌 → token_owner；令牌不可用 → 回落卡/owner 档位；
+- 纯函数 `clone_username_source` 不受影响（不触发网络）。
 """
 from __future__ import annotations
 
@@ -144,35 +143,31 @@ def test_scheme_const_no_network(monkeypatch):
     assert ci.username_for_token("gitcode", "tok", "gitcode:o/r") == ("x-access-token", "scheme_const")
 
 
-def test_basic_password_uses_token_derived(monkeypatch):
+def test_basic_password_uses_token_owner(monkeypatch):
     _patch_card(monkeypatch, bot_username="wrong-name")
     monkeypatch.setattr(ci, "_fetch_login", lambda p, t: "acme")
     assert ci.username_for_token("gitee", "tok", "gitee:acme/demo") == (
-        "acme", "token_derived")
+        "acme", "token_owner")
 
 
-def test_basic_password_never_falls_back_to_card_on_error(monkeypatch):
-    """派生失败显式抛错（Issue #6100），不回退卡 bot_username。"""
+def test_basic_password_falls_back_to_card_on_error(monkeypatch):
     _patch_card(monkeypatch, bot_username="card-user")
     monkeypatch.setattr(ci, "_fetch_login", lambda p, t: (_ for _ in ()).throw(
         ci.CloneIdentityError("gitee", "token_rejected")))
-    with pytest.raises(ce.CloneUsernameUnresolved) as ei:
-        ci.username_for_token("gitee", "bad", "gitee:some-org/repo")
-    assert ei.value.code == "clone_username_unresolved"
-    assert "card-user" not in str(ei.value)
+    assert ci.username_for_token("gitee", "bad", "gitee:some-org/repo") == (
+        "card-user", "card_bot_username")
 
 
-def test_basic_password_empty_token_raises_unresolved(monkeypatch):
+def test_basic_password_owner_fallback_when_card_empty(monkeypatch):
     _patch_card(monkeypatch, bot_username="")
-    monkeypatch.setattr(ci, "_fetch_login", lambda p, t: pytest.fail("空令牌不应出网"))
-    with pytest.raises(ce.CloneUsernameUnresolved) as ei:
-        ci.username_for_token("gitee", "", "gitee:some-org/repo")
-    assert ei.value.reason == "empty_token"
+    monkeypatch.setattr(ci, "_fetch_login", lambda p, t: (_ for _ in ()).throw(
+        ci.CloneIdentityError("gitee", "empty_token")))
+    assert ci.username_for_token("gitee", "", "gitee:some-org/repo") == (
+        "some-org", "owner_fallback")
 
 
-def test_non_basic_password_source_never_networks(monkeypatch):
-    """非 basic_password 常量派生保持无网络；basic_password 才走令牌派生。"""
-    _patch_card(monkeypatch, provider="gitcode", scheme="x_access_token")
+def test_pure_clone_username_source_never_networks(monkeypatch):
+    """纯函数路径保持无网络：clone_username_source 不能触发 _fetch_login。"""
+    _patch_card(monkeypatch, bot_username="card-user")
     monkeypatch.setattr(ci, "_fetch_login", lambda p, t: pytest.fail("不应出网"))
-    assert ce.clone_username_source("gitcode", "gitcode:o/r") == (
-        "x-access-token", "scheme_const")
+    assert ce.clone_username_source("gitee", "gitee:o/r") == ("card-user", "card_bot_username")

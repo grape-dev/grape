@@ -37,10 +37,9 @@ class TestStageRoutingHelper:
     def test_issue_opened_to_vod(self):
         assert _resolve_issue_stage_agent(RK, "issue_opened", ISSUE_PAYLOAD, "issue") == "vod"
 
-    def test_issue_comment_no_state_not_dispatched(self):
-        # Issue #6072：评论在无活跃 Issue 阶段时不回退上游 vod（否则任意评论都会
-        # 补建 vod 阶段并再次唤起上游，形成空转回执链）。无活跃阶段 = 不在流水线内。
-        assert _resolve_issue_stage_agent(RK, "issue_comment", ISSUE_PAYLOAD, "issue") == ""
+    def test_issue_comment_no_state_default_vod(self):
+        # 无 issue_state 记录 → Issue 类事件默认 vod
+        assert _resolve_issue_stage_agent(RK, "issue_comment", ISSUE_PAYLOAD, "issue") == "vod"
 
     def test_issue_comment_stage_issue_to_issue(self):
         ss.set_issue_stage(RK, "#5", "issue", "issue")

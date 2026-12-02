@@ -182,8 +182,5 @@
     "status": "状态",
     "empty": "尚未派发",
     "personal_hint": "个人空间无组织派发"
-  },
-  "retry_badge": "已重派",
-  "stalled_badge": "停滞留痕",
-  "blocked_badge": "阻塞留痕"
+  }
 }

@@ -114,6 +114,5 @@
   "param_nothing": "No parameter values to save",
   "param_src_personal": "Personal override (A4 inheritance chain)",
   "param_src_personal_tag": "Personal",
-  "search_match": "Match",
-  "deeplink_not_found": "Plugin not found in marketplace"
+  "search_match": "Match"
 }

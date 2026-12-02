@@ -52,7 +52,7 @@ _PENDING_TTL = 1800.0     # 回数字选择的有效期（30 分钟）
 
 # outbox payload 的统一键集（入队与消费重建卡片共用一份口径——QA #1314 S5 data clump）
 _PAYLOAD_KEYS = ("kind", "text", "repo_key", "issue_number", "conv_id", "user_id", "note",
-                 "issue_title", "pr_titles", "event_url", "card_fields", "attempt")
+                 "issue_title", "pr_titles", "event_url")
 
 _DEDUPE: dict[str, float] = {}
 _STATS: dict[str, int] = {
@@ -128,8 +128,7 @@ def _clip(v: Any, n: int = _CARD_FIELD_CLIP) -> str:
 def build_card(kind: str, *, text: str, repo_key: str = "", issue_number: int = 0,
                conv_id: str = "", note: str = "", numbered: bool = False,
                issue_title: str = "", pr_titles: Iterable[str] | None = None,
-               event_url: str = "", card_fields: Iterable | None = None,
-               attempt: int = 0) -> Any:
+               event_url: str = "") -> Any:
     """通知内容 → Card IR（同一份内容各渠道自行渲染，业务层不出现平台格式）。"""
     from src.domains.runtime.im.channel.card import (
         Action, ButtonStyle, Card, Tone, fields_block, row_block, select_block,
@@ -146,9 +145,8 @@ def build_card(kind: str, *, text: str, repo_key: str = "", issue_number: int = 
         except Exception:  # noqa: BLE001 - 只影响标题展示
             _full = repo_key
         from src.domains.runtime.handoff_guard import ESCALATE_AT as _esc  # 次数单源
-        _times = int(attempt or 0) or _esc
-        title = (f"⚠️ {_full} #{issue_number} 连续 {_times} 次未交接" if _full
-                 else f"⚠️ 连续 {_times} 次未交接 · #{issue_number}")
+        title = (f"⚠️ {_full} #{issue_number} 连续 {_esc} 次未交接" if _full
+                 else f"⚠️ 连续 {_esc} 次未交接 · #{issue_number}")
     elif issue_number:
         title = f"{title} · #{issue_number}"
 
@@ -172,16 +170,6 @@ def build_card(kind: str, *, text: str, repo_key: str = "", issue_number: int = 
     for _pt in list(pr_titles or [])[:PR_TITLE_FIELDS_MAX]:
         if _clip(_pt):
             pairs.append(("🔀 PR", _clip(_pt)))
-    # handoff_alert 的业务字段（仓库/Issue/节点/下一棒/连续次数/建议下一步）由告警侧
-    # 组装后透传：卡片层不硬编码交接语义，outbox 重投与同步入队共用同一份字段。
-    for _f in (card_fields or []):
-        try:
-            _k, _v = _f
-        except (TypeError, ValueError):
-            continue
-        _k, _v = _clip(_k, 30), _clip(_v)
-        if _k and _v and all(_k != k for k, _ in pairs):
-            pairs.append((_k, _v))
     if pairs:
         blocks.append(fields_block(*pairs))
 
@@ -233,19 +221,12 @@ def build_cards_from_payload(payload: dict) -> tuple:
     issue_title = str(payload.get("issue_title", "") or "")
     pr_titles = [str(x) for x in (payload.get("pr_titles") or []) if str(x or "").strip()]
     event_url = str(payload.get("event_url", "") or "")
-    card_fields = _norm_card_fields(payload.get("card_fields"))
-    try:
-        attempt = int(payload.get("attempt") or 0)
-    except (TypeError, ValueError):
-        attempt = 0
     card = build_card(kind, text=text, repo_key=repo_key, issue_number=issue_number,
                       conv_id=conv_id, note=note, issue_title=issue_title,
-                      pr_titles=pr_titles, event_url=event_url,
-                      card_fields=card_fields, attempt=attempt)
+                      pr_titles=pr_titles, event_url=event_url)
     text_card = build_card(kind, text=text, repo_key=repo_key, issue_number=issue_number,
                            conv_id=conv_id, note=note, numbered=True,
-                           issue_title=issue_title, pr_titles=pr_titles, event_url=event_url,
-                           card_fields=card_fields, attempt=attempt)
+                           issue_title=issue_title, pr_titles=pr_titles, event_url=event_url)
     return card, text_card
 
 
@@ -482,25 +463,10 @@ async def _deliver(engine, target: dict, chat_id: str, card,
     return False, degraded, reason
 
 
-def _norm_card_fields(fields) -> list[tuple[str, str]]:
-    """卡片附加字段归一（[(key, value)]，剔除空键/空值/超长值由卡片层 clip）。"""
-    out: list[tuple[str, str]] = []
-    for item in (fields or []):
-        try:
-            k, v = item
-        except (TypeError, ValueError):
-            continue
-        k, v = str(k or "").strip(), str(v or "").strip()
-        if k and v:
-            out.append((k, v))
-    return out
-
-
 def _make_payload(kind: str, text: str, repo_key: str, issue_number: int,
                   conv_id: str, uid: int | str, note: str,
                   issue_title: str = "", pr_titles: Iterable[str] | None = None,
-                  event_url: str = "", card_fields: Iterable | None = None,
-                  attempt: int = 0) -> dict:
+                  event_url: str = "") -> dict:
     """入队 payload（键集 = _PAYLOAD_KEYS，消费侧 build_cards_from_payload 同口径）。
 
     ``user_id`` 统一走 ``norm_uid``：数字仍是 int（兼容既有消费侧），UUID 保留字符串
@@ -514,9 +480,7 @@ def _make_payload(kind: str, text: str, repo_key: str, issue_number: int,
             "user_id": norm_uid(uid), "note": note,
             "issue_title": str(issue_title or "").strip(),
             "pr_titles": [str(x).strip() for x in (pr_titles or []) if str(x or "").strip()],
-            "event_url": str(event_url or "").strip(),
-            "card_fields": _norm_card_fields(card_fields),
-            "attempt": int(attempt or 0)}
+            "event_url": str(event_url or "").strip()}
 
 
 def _event_bucket() -> str:
@@ -557,9 +521,7 @@ async def _handle_target(target: dict, *, uid: int | str, kind: str, text: str,
                          note: str, eng, dedupe: bool, OB,
                          issue_title: str = "",
                          pr_titles: Iterable[str] | None = None,
-                         event_url: str = "",
-                         card_fields: Iterable | None = None,
-                         attempt: int = 0) -> None:
+                         event_url: str = "") -> None:
     """单渠道：入队 → 认领 → 投递 → 落终态（notify_user 的循环体，QA #1314 S2 抽取）。"""
     sent: list = target.setdefault("_sent", [])
     failed: list = target.setdefault("_failed", [])
@@ -570,7 +532,7 @@ async def _handle_target(target: dict, *, uid: int | str, kind: str, text: str,
 
     payload = _make_payload(kind, text, repo_key, issue_number, conv_id, uid, note,
                             issue_title=issue_title, pr_titles=pr_titles,
-                            event_url=event_url, card_fields=card_fields, attempt=attempt)
+                            event_url=event_url)
     track = OB.out_track_id(uid, kind, repo_key, issue_number, ctype, inst) if OB else ""
     # 归属库解析统一由 outbox._conn() 负责（表归 mgmt：三库拓扑走归属库）
     inserted = False
@@ -704,9 +666,7 @@ async def notify_user(user_id: int | str, kind: str, text: str, *,
                       engine: Any = None, dedupe: bool = True,
                       issue_title: str = "",
                       pr_titles: Iterable[str] | None = None,
-                      event_url: str = "",
-                      card_fields: Iterable | None = None,
-                      attempt: int = 0) -> dict:
+                      event_url: str = "") -> dict:
     """主动通知该用户的全部已连接渠道（每渠独立成败）。
 
     targets：测试/特殊场景显式指定（[{installation_id, channel_type, chat_id?}]）；
@@ -750,7 +710,7 @@ async def notify_user(user_id: int | str, kind: str, text: str, *,
                        conv_id=conv_id, note=note, eng=eng,
                        dedupe=dedupe, OB=OB,
                        issue_title=issue_title, pr_titles=pr_titles,
-                       event_url=event_url, card_fields=card_fields, attempt=attempt)
+                       event_url=event_url)
         for target in pick
     ])
 
@@ -794,8 +754,7 @@ async def notify_user(user_id: int | str, kind: str, text: str, *,
 
 def enqueue_user_notify(user_id, kind: str, text: str, *, dedupe: bool = True,
                         repo_key: str = "", issue_number: int = 0, conv_id: str = "",
-                        issue_title: str = "", pr_titles=None, event_url: str = "",
-                        card_fields: Iterable | None = None, attempt: int = 0) -> bool:
+                        issue_title: str = "", pr_titles=None, event_url: str = "") -> bool:
     """**同步**把通知写进 IM outbox（调用方在没有事件循环的线程里时用）。
 
     与 `notify_user` 共用 active_targets / payload / out_track_id 口径，只是把
@@ -829,8 +788,7 @@ def enqueue_user_notify(user_id, kind: str, text: str, *, dedupe: bool = True,
             cid = p2p_chat_id(inst) or ""
             payload = _make_payload(kind, text, repo_key, issue_number, conv_id, uid, "",
                                     issue_title=issue_title, pr_titles=pr_titles,
-                                    event_url=event_url, card_fields=card_fields,
-                                    attempt=attempt)
+                                    event_url=event_url)
             # 同一 issue 的同类告警会重复（同一单号 → 旧行已 sent，新告警被幂等吞掉）：
             # 交接异常按 90s 事件桶派生单号，与异步路径 _event_bucket 同口径。
             _ev_key = _event_bucket() if kind == "handoff_alert" else ""
@@ -883,9 +841,7 @@ def schedule_notify(user_id: int | str, kind: str, text: str, **kw) -> bool:
             conv_id=str(kw.get("conv_id") or ""),
             issue_title=str(kw.get("issue_title") or ""),
             pr_titles=kw.get("pr_titles") or None,
-            event_url=str(kw.get("event_url") or ""),
-            card_fields=kw.get("card_fields") or None,
-            attempt=int(kw.get("attempt") or 0))
+            event_url=str(kw.get("event_url") or ""))
     task = loop.create_task(notify_user(uid, kind, text, **kw))
 
     def _done(t: asyncio.Task) -> None:
@@ -899,21 +855,14 @@ def schedule_notify(user_id: int | str, kind: str, text: str, **kw) -> bool:
 
 
 def notify_issue_event(repo_key: str, issue_number: "int | str", kind: str, text: str,
-                       conv_id: str = "", event_url: str = "",
-                       fields: Iterable | None = None, attempt: int = 0) -> None:
-    """按 repo/issue 解析归属用户后扇出（auto-finalize / review-pass 等路径用）。
-
-    ``fields`` / ``attempt``：结构化告警的业务字段与「连续 N 次」计数（Issue #5425）。
-    字段随 outbox payload 落库（``_PAYLOAD_KEYS.card_fields``），进程内投递与跨进程
-    重投都由 ``build_cards_from_payload`` 重建，不会因为异步消费者拿不到入参而丢卡片字段。
-    """
+                       conv_id: str = "", event_url: str = "") -> None:
+    """按 repo/issue 解析归属用户后扇出（auto-finalize / review-pass 等路径用）。"""
     uid, conv, _title = _issue_owner(repo_key, issue_number)
     if not uid:
         log.info("[im-notify] no owner for %s#%s, skip kind=%s", repo_key, issue_number, kind)
         return
     schedule_notify(uid, kind, text, repo_key=repo_key, issue_number=issue_number,
-                    conv_id=conv_id or conv, event_url=event_url,
-                    card_fields=_norm_card_fields(fields), attempt=int(attempt or 0))
+                    conv_id=conv_id or conv, event_url=event_url)
 
 
 def notify_repo_group(repo_key: str, kind: str, text: str, *, issue_number: int = 0,

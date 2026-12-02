@@ -15,17 +15,6 @@ from __future__ import annotations
 import json
 import os
 
-from src.kernel.repo_archive import (
-    FAILURE_CATEGORY_REPO_STATE,
-    FAILURE_LAYER_EXECUTION_WRITE,
-    REASON_ARCHIVED,
-    REPO_ARCHIVED,
-    REPO_ARCHIVED_ERROR_TYPE,
-    classify_text as _classify_repo_archive_text,
-    extract_request_id,
-    recovery_guidance,
-)
-
 
 def _env_int(name: str, default: int) -> int:
     """可选整数环境变量：缺省/非法返回默认值（不静默吞非法输入，只回退并告警）。"""
@@ -54,11 +43,6 @@ MAX_MODULE = _env_int("GRAPE_FAILURE_INFO_MAX_MODULE", 300)
 # Issue #4887：可归因字段（模块名 / 端口名 / 堆栈首帧），复用 failure_info 载体，
 # 不新增对外 schema。未知时缺省不写，保持既有结构兼容。
 _ATTRIBUTION_KEYS = ("module", "port", "first_frame")
-
-# Issue #5068：结构化重试建议（retryable / suggested_action / action_label）。
-# 与 worker/引擎 transient_retry 的失败分类同口径（#4949 复用），前端按 retryable
-# 对可重试类展示「重新派发」引导；旧事件缺字段时降级原文案。
-_RETRY_TEXT_KEYS = ("error_class", "suggested_action", "action_label")
 
 PHASE_LABELS = {
     "dispatch": "派发阶段",
@@ -116,177 +100,6 @@ _WORKSPACE_HINTS = ("workspace baseline mismatch", "workspace_unavailable",
 # 退出码失败而丢失「不是本进程执行阶段崩溃」的语义。
 _GENERIC_UPSTREAM_HINTS = ("unexpected server error",)
 
-# Issue #5380：工作区阶段异常（基线失配 / 无可校验基线）的归因口径。这些异常发生在
-# Agent 引擎启动前（agent_logs 0 行），却可能因 exit_code<0 被误判成进程被终止；
-# 归因入口统一识别该文本，恒归 WorkspaceSetupError + phase=workspace。
-WORKSPACE_SETUP_ERROR = "WorkspaceSetupError"
-WORKSPACE_PHASE = "workspace"
-_WORKSPACE_BASELINE_UNAVAILABLE_CODE = "WORKSPACE_BASELINE_UNAVAILABLE"
-_WORKSPACE_BASELINE_MISMATCH_CODE = "WORKSPACE_BASELINE_MISMATCH"
-_WORKSPACE_ERROR_CODES = frozenset((
-    _WORKSPACE_BASELINE_UNAVAILABLE_CODE, _WORKSPACE_BASELINE_MISMATCH_CODE))
-# Issue #5380：只有真实终止信号码才附 cause/信号名。-1 是 service.fail_task 的默认
-# 哨兵退出码（并非 POSIX 信号），不能据此伪造 SIGHUP(cause=sandbox_evict)。
-_TERMINATION_SIGNAL_EXITS = frozenset((-15, -9))
-
-
-def _is_real_termination(exit_code) -> bool:
-    try:
-        return int(exit_code) in _TERMINATION_SIGNAL_EXITS
-    except (TypeError, ValueError):
-        return False
-
-
-def _error_code(value) -> str:
-    """从异常 dict / 文本中取机器可读 error_code（Issue #5380）。"""
-    if isinstance(value, dict):
-        return str(value.get("error_code") or "").strip()
-    s = str(value or "")
-    for code in _WORKSPACE_ERROR_CODES:
-        if f"error_code={code}" in s:
-            return code
-    return ""
-
-
-def is_workspace_stage_error(text) -> bool:
-    """失败文本是否为可识别的工作区阶段异常。
-
-    复用 repogit.parse_baseline_error_text（要求 issue + reason 齐备，半截截断文本
-    不会被误判）；另识别 #5056 的无可校验基线错误码与结构化
-    `error_code=WORKSPACE_BASELINE_MISMATCH`（task_errors 已保存完整结构）。导入
-    失败时保守返回 False。
-    """
-    if isinstance(text, dict):
-        if _error_code(text) in _WORKSPACE_ERROR_CODES:
-            return True
-        text = text.get("message") or ""
-    s = str(text or "")
-    if not s:
-        return False
-    if _error_code(s) in _WORKSPACE_ERROR_CODES:
-        return True
-    try:
-        from src.domains.runtime.engine.repogit import parse_baseline_error_text
-        if parse_baseline_error_text(s):
-            return True
-    except Exception:  # noqa: BLE001 - 归因降级：解析器不可用时不影响失败落库
-        pass
-    return False
-
-
-def _workspace_stage_text(texts) -> str:
-    """从展示用截断文本 / 完整 errors 中挑出首个可识别的工作区阶段异常全文。
-
-    Issue #5380：service.fail_task 先把 error 截断成 200 字再传入 result，reason=
-    可能被切掉；但完整 error 同时在 errors 中，阶段识别必须看全文。
-    """
-    for value in texts:
-        if is_workspace_stage_error(value):
-            if isinstance(value, dict):
-                code = _error_code(value)
-                message = str(value.get("message") or "")
-                if code in _WORKSPACE_ERROR_CODES:
-                    return f"error_code={code} {message}".strip()
-                return message
-            return str(value or "")
-    return ""
-
-
-def _real_signal_name(exit_code) -> str:
-    if not _is_real_termination(exit_code):
-        return ""
-    return signal_name_for_exit(exit_code)
-
-
-def _term_cause_text(message: str, exit_code=None, cause_label: str = "") -> str:
-    """阶段异常被包装成终止时，保留原始信号/终止线索（Issue #5380）。
-
-    仅对真实终止信号码（-15/-9）附信号名；显式 cause 标签在非真实信号下只保留
-    `cause=<label>`，不改写为伪信号。哨兵 exit_code=-1 无线索时返回空串。
-    """
-    real = _is_real_termination(exit_code)
-    label = str(cause_label or "").strip() or parse_term_cause(message)
-    if not label and real:
-        label = infer_term_cause(exit_code, message)
-    if not label:
-        return _real_signal_name(exit_code)
-    sig = _real_signal_name(exit_code)
-    if sig:
-        return f"{sig}(cause={label})"
-    return f"cause={label}"
-
-
-def _stage_override(message: str, exit_code=None, upstream: str = "") -> dict:
-    """工作区阶段异常统一归因；保留原始终止线索到 upstream_error_type / cause。"""
-    cause = _term_cause_text(message, exit_code)
-    if not upstream:
-        upstream = infer_error_type(
-            exit_code, classify_phase(exit_code, message, workspace_hint=False), message)
-    out = {"error_type": WORKSPACE_SETUP_ERROR, "phase": WORKSPACE_PHASE}
-    if upstream and upstream != WORKSPACE_SETUP_ERROR:
-        out["upstream_error_type"] = upstream
-    if cause:
-        out["cause"] = cause
-    return out
-
-
-def _resolve_attribution(message: str, exit_code=None, *, cause_label: str = "",
-                         upstream: str = "", phase: str = "", error_type: str = "",
-                         stage_text: str = "", full_cause: bool = False):
-    """五个失败收口入口共用的 cause/阶段/退出码分派（Issue #5380）。
-
-    优先级：显式 cause 标签 > 工作区阶段异常 > 按 exit_code/文本推断。
-    返回 ``(phase, error_type, upstream, cause_text)``；调用方按需回填 message。
-    """
-    upstream = upstream or ""
-    if cause_label in TERM_CAUSES:
-        _phase = phase or _CAUSE_PHASE_ERROR_TYPE[cause_label][0]
-        _etype = error_type or _CAUSE_PHASE_ERROR_TYPE[cause_label][1]
-        if _is_real_termination(exit_code):
-            if full_cause:
-                cause_text = build_term_cause_text(cause_label, exit_code)
-            else:
-                cause_text = _term_cause_text("", exit_code, cause_label=cause_label)
-            if not upstream:
-                upstream = infer_error_type(
-                    exit_code, classify_phase(exit_code, message), message)
-        else:
-            cause_text = f"cause={cause_label}"
-        return _phase, _etype, upstream, cause_text
-    if is_workspace_stage_error(stage_text or message):
-        stage = _stage_override(stage_text or message, exit_code, upstream=upstream)
-        return (stage["phase"], stage["error_type"],
-                stage.get("upstream_error_type", upstream), stage.get("cause", ""))
-    # Issue #6045：仓库归档是外部状态故障，优先于退出码推断（fail_task 的 -1
-    # 哨兵不得把它误判成 ProcessKilled/terminated）。
-    if is_repo_archived_error(stage_text or message):
-        _cause = (_term_cause_text(message, exit_code)
-                  if _is_real_termination(exit_code) else "")
-        return "execution", REPO_ARCHIVED_ERROR_TYPE, upstream, _cause
-    _phase = phase or classify_phase(exit_code, message)
-    _etype = error_type or infer_error_type(exit_code, _phase, message)
-    cause_text = _term_cause_text(message, exit_code) if _is_real_termination(exit_code) else ""
-    return _phase, _etype, upstream, cause_text
-
-
-def classify_root_cause(info) -> str:
-    """Issue #5380：把 failure_info 归成可分流根因类别 workspace / engine / dispatch。"""
-    data = info if isinstance(info, dict) else parse_failure_info(info)
-    if not data:
-        return ""
-    error_type = str(data.get("error_type") or "")
-    phase = str(data.get("phase") or "")
-    # Issue #6045：仓库归档属外部状态故障，独立于 engine/workspace 根因类别。
-    if error_type == REPO_ARCHIVED_ERROR_TYPE or data.get("repo_state_fault"):
-        return "repo_state"
-    if error_type == WORKSPACE_SETUP_ERROR or phase == WORKSPACE_PHASE:
-        return "workspace"
-    if error_type in ("WorkspaceBaselineError", "WorkspaceBaselineUnavailableError"):
-        return "workspace"
-    if error_type == "DispatchError" or phase in ("dispatch", "prompt", "exception"):
-        return "dispatch"
-    return "engine"
-
 
 def is_generic_upstream_error(text) -> bool:
     lowered = str(text or "").lower()
@@ -300,39 +113,12 @@ def _clip(value, limit: int) -> str:
     return text[: max(0, limit - 1)] + "…"
 
 
-_TRUE_TOKENS = {"true", "1", "yes", "y", "on"}
-_FALSE_TOKENS = {"false", "0", "no", "n", "off"}
-
-
-def _coerce_bool(value):
-    """显式布尔解析：字符串 ``"false"`` 不得被 ``bool()`` 误判为 True。
-
-    无法识别的值返回 ``None``（调用方据此不写字段，保持旧结构兼容）。
-    """
-    if isinstance(value, bool):
-        return value
-    if isinstance(value, (int, float)):
-        return bool(value)
-    if isinstance(value, str):
-        _v = value.strip().lower()
-        if _v in _TRUE_TOKENS:
-            return True
-        if _v in _FALSE_TOKENS:
-            return False
-    return None
-
-
-def classify_phase(exit_code=None, hint: str = "", *, workspace_hint: bool = True) -> str:
-    """按退出码与报错文本推断失败阶段（仅在调用方未显式指定时使用）。
-
-    Issue #5380：``workspace_hint=False`` 供阶段异常归因时计算「原始归因」用——
-    workspace 线索此时描述的正是待覆盖的阶段，不能再用它推断 upstream，否则终止
-    线索（ProcessKilled）会被自身覆盖丢失。
-    """
+def classify_phase(exit_code=None, hint: str = "") -> str:
+    """按退出码与报错文本推断失败阶段（仅在调用方未显式指定时使用）。"""
     text = str(hint or "").lower()
     if any(k in text for k in _TIMEOUT_HINTS):
         return "timeout"
-    if workspace_hint and any(k in text for k in _WORKSPACE_HINTS):
+    if any(k in text for k in _WORKSPACE_HINTS):
         return "workspace"
     if any(k in text for k in _TERMINATED_HINTS):
         return "terminated"
@@ -377,49 +163,6 @@ def infer_error_type(exit_code=None, phase: str = "", hint: str = "") -> str:
     return DEFAULT_ERROR_TYPE
 
 
-def is_repo_archived_error(text) -> bool:
-    """失败文本是否命中仓库归档特征（Issue #6045）。
-
-    复用 ``src.kernel.repo_archive`` 的统一判别：显式归档文案，或仓库级
-    ``Project not found``（归档后 git-repo API/推送的典型表现）。
-    """
-    if isinstance(text, dict):
-        if str(text.get("error_code") or "") == REPO_ARCHIVED:
-            return True
-        text = text.get("message") or ""
-    raw = str(text or "")
-    if not raw:
-        return False
-    return bool(_classify_repo_archive_text(raw))
-
-
-def _repo_archived_enrichment(message: str, *, error_code: str = "",
-                              request_id: str = "", failure_layer: str = "",
-                              failed_at: str = "", recovery: str = "",
-                              reason: str = "") -> dict:
-    """归档失败的统一结构化补充字段（错误码/失败分类/失败层/留证）。
-
-    优先采用调用方传入的结构化 ``reason``（如 ``disabled_marker`` /
-    ``project_not_found``），缺失时再从文案回读，避免只凭 ``Project not found``
-    把 disabled/archived/project_not_found 压成一种。
-    """
-    _reason = (str(reason or "").strip()
-               or _classify_repo_archive_text(message)
-               or REASON_ARCHIVED)
-    from datetime import datetime, timezone
-    return {
-        "error_type": REPO_ARCHIVED_ERROR_TYPE,
-        "error_code": REPO_ARCHIVED,
-        "reason": _reason,
-        "failure_category": FAILURE_CATEGORY_REPO_STATE,
-        "repo_state_fault": True,
-        "failure_layer": failure_layer or FAILURE_LAYER_EXECUTION_WRITE,
-        "request_id": str(request_id or "").strip() or extract_request_id(message),
-        "failed_at": failed_at or datetime.now(timezone.utc).isoformat(),
-        "recovery": recovery or recovery_guidance(_reason),
-    }
-
-
 def _message_attribution(message: str) -> dict:
     """Issue #4887：从错误文案提取端口/模块，供任何失败收口自动补齐归因。"""
     try:
@@ -429,52 +172,10 @@ def _message_attribution(message: str) -> dict:
         return {}
 
 
-def _retry_fields(error_class: str = "", message: str = "", exit_code=None,
-                  retryable=None, suggested_action: str = "",
-                  action_label: str = "") -> dict:
-    """解析可重试提示字段。
-
-    显式 error_class 优先；否则按错误文案复用 transient_retry 分类器推断。
-    未命中具体错误类时按 task_failure 口径落 retryable=false 与人工介入建议；
-    无可判定文案时仍会写 retryable=false（前端按既有失败卡片渲染，不误报可重试）。
-    """
-    _ec = str(error_class or "").strip()
-    _hints: dict = {}
-    try:
-        from src.domains.runtime.engine.transient_retry import (
-            classify_for_failure_info, failure_hints)
-        if _ec:
-            _hints = failure_hints(_ec)
-        else:
-            _hints = classify_for_failure_info(exit_code, message)
-            _ec = str(_hints.get("error_class") or "").strip()
-    except Exception:  # noqa: BLE001 - 归因增强失败不得影响失败落库
-        _hints = {}
-    _retryable = retryable if retryable is not None else _hints.get("retryable")
-    _action = suggested_action or _hints.get("suggested_action", "")
-    _label = action_label or _hints.get("action_label", "")
-    out = {}
-    if _ec:
-        out["error_class"] = _clip(_ec, MAX_PHASE)
-    if _retryable is not None:
-        out["retryable"] = bool(_retryable)
-    if _action:
-        out["suggested_action"] = _clip(_action, MAX_PHASE)
-    if _label:
-        out["action_label"] = _clip(_label, MAX_PHASE)
-    return out
-
-
 def build_failure_info(*, error_type: str = "", phase: str = "", message: str = "",
                        runtime: str = "", agent: str = "", exit_code=None,
                        phase_label: str = "", module: str = "", port: str = "",
-                       first_frame: str = "", error_code: str = "",
-                       upstream_error_type: str = "", cause: str = "",
-                       failure_category: str = "", failure_layer: str = "",
-                       request_id: str = "", failed_at: str = "",
-                       recovery: str = "", reason: str = "",
-                       error_class: str = "", retryable=None,
-                       suggested_action: str = "", action_label: str = "") -> dict:
+                       first_frame: str = "", error_code: str = "") -> dict:
     """构造结构化失败原因；字段统一截断，便于落库与前端分字段展示。
 
     Issue #4887：message 若带 PortNotBound / ModuleNotFoundError 特征，自动补齐
@@ -482,13 +183,6 @@ def build_failure_info(*, error_type: str = "", phase: str = "", message: str = 
 
     Issue #4767：``error_code``（如 LLM_CRED_MISSING / ENV_ASSEMBLY_*）为可选
     机器可读码——仅非空时写入，既有消费方（无该字段的历史数据）不受影响。
-
-    Issue #6045：仓库归档失败自动补齐 ``repo_archived`` 结构化字段（失败分类 /
-    失败层 / request-id / 失败时间点 / 恢复指引），使任务结果可区分「仓库状态
-    故障」与「代码交付失败」。
-
-    Issue #5068：自动补齐可重试提示（``retryable`` / ``suggested_action`` /
-    ``action_label``），与 transient_retry 分类口径一致。
     """
     _phase = _clip(phase, MAX_PHASE) or "unknown"
     _message = _clip(message, MAX_MESSAGE) or DEFAULT_MESSAGE
@@ -513,44 +207,8 @@ def build_failure_info(*, error_type: str = "", phase: str = "", message: str = 
     _ec = _clip(error_code, MAX_ERROR_TYPE)
     if _ec:
         info["error_code"] = _ec
-    _upstream = _clip(upstream_error_type, MAX_ERROR_TYPE)
-    if _upstream and _upstream != info["error_type"]:
-        info["upstream_error_type"] = _upstream
-    _cause = _clip(cause, MAX_MESSAGE)
-    if _cause:
-        info["cause"] = _cause
     if exit_code is not None:
         info["exit_code"] = exit_code
-    # Issue #6045：归档失败优先于通用分类，统一补齐结构化证据字段。
-    if is_repo_archived_error(_message) or _ec == REPO_ARCHIVED:
-        info.update(_repo_archived_enrichment(
-            _message, error_code=_ec, request_id=request_id,
-            failure_layer=failure_layer, failed_at=failed_at,
-            recovery=recovery, reason=reason))
-        _reason = _clip(reason, MAX_ERROR_TYPE)
-        if _reason:
-            info["reason"] = _reason
-    else:
-        _cat = _clip(failure_category, MAX_ERROR_TYPE)
-        if _cat:
-            info["failure_category"] = _cat
-        _layer = _clip(failure_layer, MAX_PHASE)
-        if _layer:
-            info["failure_layer"] = _layer
-        _rid = _clip(request_id, MAX_ACTOR)
-        if _rid:
-            info["request_id"] = _rid
-        _fa = _clip(failed_at, MAX_ACTOR)
-        if _fa:
-            info["failed_at"] = _fa
-        _rec = _clip(recovery, MAX_MESSAGE)
-        if _rec:
-            info["recovery"] = _rec
-    # Issue #5068：自动补齐可重试提示字段。
-    info.update(_retry_fields(
-        error_class=error_class, message=message, exit_code=exit_code,
-        retryable=retryable, suggested_action=suggested_action,
-        action_label=action_label))
     return info
 
 
@@ -570,31 +228,16 @@ def parse_failure_info(raw) -> dict:
     # Issue #4767：error_code（机器可读失败码）随结构化字段一并保留，
     # 供 events detail 的 failure_info 区分 LLM_CRED_MISSING / ENV_ASSEMBLY_*。
     for key in ("error_type", "phase", "phase_label", "message", "runtime", "agent",
-                "error_code", "upstream_error_type", "cause",
-                # Issue #6045：仓库归档失败的结构化证据字段随失败原因一并保留。
-                "failure_category", "failure_layer", "request_id", "failed_at",
-                "recovery", "reason"):
+                "error_code"):
         val = data.get(key)
         if val is not None and str(val).strip():
-            out[key] = _clip(
-                val, MAX_MESSAGE if key in ("message", "cause", "recovery") else MAX_ACTOR)
-    if data.get("repo_state_fault") is not None:
-        out["repo_state_fault"] = bool(data.get("repo_state_fault"))
+            out[key] = _clip(val, MAX_MESSAGE if key == "message" else MAX_ACTOR)
     _attr_caps = {"module": MAX_MODULE, "port": MAX_ACTOR,
                   "first_frame": MAX_FIRST_FRAME}
     for key in _ATTRIBUTION_KEYS:
         val = data.get(key)
         if val is not None and str(val).strip():
             out[key] = _clip(val, _attr_caps.get(key, MAX_FIRST_FRAME))
-    # Issue #5068：可重试提示字段原样保留，旧事件缺字段不补（前端降级原文案）。
-    for key in _RETRY_TEXT_KEYS:
-        val = data.get(key)
-        if val is not None and str(val).strip():
-            out[key] = _clip(val, MAX_PHASE)
-    if "retryable" in data and data.get("retryable") is not None:
-        _retryable = _coerce_bool(data.get("retryable"))
-        if _retryable is not None:
-            out["retryable"] = _retryable
     if "exit_code" in data and data.get("exit_code") is not None:
         out["exit_code"] = data.get("exit_code")
     # Issue #4902：终态三元组（finish_reason/terminal/stalled）随失败归因落库，
@@ -602,13 +245,9 @@ def parse_failure_info(raw) -> dict:
     if data.get("finish_reason"):
         out["finish_reason"] = _clip(data.get("finish_reason"), MAX_PHASE)
     if "terminal" in data:
-        _terminal = _coerce_bool(data.get("terminal"))
-        if _terminal is not None:
-            out["terminal"] = _terminal
+        out["terminal"] = bool(data.get("terminal"))
     if "stalled" in data:
-        _stalled = _coerce_bool(data.get("stalled"))
-        if _stalled is not None:
-            out["stalled"] = _stalled
+        out["stalled"] = bool(data.get("stalled"))
     return out
 
 
@@ -623,15 +262,8 @@ def finalize_failure_info(raw, *, result: str = "", exit_code=None,
     """
     info = parse_failure_info(raw)
     message = info.get("message") or _clip(result, MAX_MESSAGE)
-    cause_label = parse_term_cause(info.get("cause", "")) or parse_term_cause(message)
-    resolved_exit_code = info.get("exit_code", exit_code)
-    phase, error_type, upstream, cause = _resolve_attribution(
-        message, resolved_exit_code,
-        cause_label=cause_label,
-        upstream=info.get("upstream_error_type", ""),
-        phase=info.get("phase") or "",
-        error_type=info.get("error_type") or "")
-    cause = info.get("cause", "") or cause
+    phase = info.get("phase") or classify_phase(exit_code, message)
+    error_type = info.get("error_type") or infer_error_type(exit_code, phase, message)
     return build_failure_info(
         error_type=error_type,
         phase=phase,
@@ -644,18 +276,6 @@ def finalize_failure_info(raw, *, result: str = "", exit_code=None,
         port=info.get("port", ""),
         first_frame=info.get("first_frame", ""),
         error_code=info.get("error_code", ""),
-        upstream_error_type=upstream,
-        cause=cause,
-        failure_category=info.get("failure_category", ""),
-        failure_layer=info.get("failure_layer", ""),
-        request_id=info.get("request_id", ""),
-        failed_at=info.get("failed_at", ""),
-        recovery=info.get("recovery", ""),
-        reason=info.get("reason", ""),
-        error_class=info.get("error_class", ""),
-        retryable=info.get("retryable"),
-        suggested_action=info.get("suggested_action", ""),
-        action_label=info.get("action_label", ""),
     )
 
 
@@ -663,17 +283,14 @@ def fallback_failure_info(result: str = "", exit_code=None, agent: str = "",
                           runtime: str = "", phase: str = "") -> dict:
     """按事件 result / exit_code 生成兜底失败原因（统一收尾入口使用）。"""
     text = str(result or "").strip()
-    _phase, error_type, upstream, cause = _resolve_attribution(
-        text, exit_code, cause_label=parse_term_cause(text), phase=phase)
+    _phase = phase or classify_phase(exit_code, text)
     return build_failure_info(
-        error_type=error_type,
+        error_type=infer_error_type(exit_code, _phase, text),
         phase=_phase,
         message=text or DEFAULT_MESSAGE,
         runtime=runtime,
         agent=agent,
         exit_code=exit_code,
-        upstream_error_type=upstream,
-        cause=cause,
     )
 
 
@@ -752,16 +369,12 @@ def infer_term_cause(exit_code, text: str = "") -> str:
 
 
 def failure_info_for_exit(errors=None, result: str = "", exit_code=None,
-                          fake_completion: bool = False, cause: str = "",
-                          error_class: str = "") -> dict:
+                          fake_completion: bool = False, cause: str = "") -> dict:
     """执行流结束失败时构造归因：区分假完成 / 超时 / 被 kill / 普通非零退出。
 
     Issue #4448：``cause`` 显式传入或 result 文本携带 ``cause=`` 标签时，用标签
     细化 phase / error_type，并把统一文案并入 message；无标签时保持既有行为
     （#3433 回归保护：killed → terminated / ProcessKilled）。
-
-    Issue #5068：``error_class`` 显式传入时按该类固定可重试建议；否则按失败文案
-    推断（network error / 流中断 → upstream_transient 可重试）。
     """
     parts = []
     for e in (errors or []):
@@ -769,65 +382,32 @@ def failure_info_for_exit(errors=None, result: str = "", exit_code=None,
         if text:
             parts.append(text[:300])
     message = str(result or "").strip() or "；".join(parts[:3])
-    # Issue #6045：worker 显式上报的结构化归档证据优先（文本可能不含 marker），
-    # 保留其 error_code / reason / request-id / 失败层 / 时间点。
-    _structured: dict = {}
-    for _ev in (errors or []):
-        if not isinstance(_ev, dict):
-            continue
-        if (str(_ev.get("error_code") or "") == REPO_ARCHIVED
-                or bool(_ev.get("repo_state_fault"))):
-            _structured = _ev
-            break
     if fake_completion:
-        # Issue #5068：假完成 = exit 0 但无可信产出（empty_output），未显式给出
-        # 分类时按该口径落可重试建议，避免默认 task_failure/需人工介入与 Spec 相反。
-        _ec = str(error_class or "").strip()
-        if not _ec and (exit_code is None or exit_code == 0):
-            try:
-                from src.domains.runtime.engine.transient_retry import EMPTY_OUTPUT
-                _ec = EMPTY_OUTPUT
-            except Exception:  # noqa: BLE001 - 分类增强失败不得影响失败落库
-                _ec = ""
         return build_failure_info(
             error_type="FakeCompletion", phase="completion_gate",
             message=message or "引擎正常退出但无可信产出，判定为未完成",
-            exit_code=exit_code, error_class=_ec)
+            exit_code=exit_code)
     _cause = str(cause or "").strip() or parse_term_cause(result, errors)
-    stage_text = _workspace_stage_text([result] + list(errors or []))
-    # Issue #6045：展示文本可能被截断掉 request-id，从完整 errors 兜底提取。
-    _req_id = str(_structured.get("request_id") or "") or extract_request_id(message)
-    if not _req_id:
-        for _ev in (errors or []):
-            _req_id = extract_request_id(_ev)
-            if _req_id:
-                break
-    phase, error_type, upstream, cause_text = _resolve_attribution(
-        message, exit_code,
-        cause_label=_cause if _cause in TERM_CAUSES else "",
-        stage_text=stage_text, full_cause=True)
-    if _cause in TERM_CAUSES and _is_real_termination(exit_code):
-        if f"cause={_cause}" not in message:
-            message = f"{cause_text} | {message}"
+    if _cause in TERM_CAUSES:
+        phase, error_type = _CAUSE_PHASE_ERROR_TYPE[_cause]
+        try:
+            _neg = int(exit_code) if exit_code is not None else None
+        except (TypeError, ValueError):
+            _neg = None
+        if _neg is not None and _neg < 0 and f"cause={_cause}" not in message:
+            message = f"{build_term_cause_text(_cause, exit_code)} | {message}"
+    else:
+        phase = classify_phase(exit_code, message)
+        error_type = infer_error_type(exit_code, phase, message)
     return build_failure_info(
         error_type=error_type,
         phase=phase,
         message=message or f"任务失败（exit_code={exit_code}）",
-        exit_code=exit_code,
-        upstream_error_type=upstream,
-        cause=cause_text,
-        error_code=str(_structured.get("error_code") or ""),
-        request_id=_req_id,
-        failed_at=str(_structured.get("failed_at") or ""),
-        failure_layer=str(_structured.get("failure_layer") or ""),
-        recovery=str(_structured.get("recovery") or ""),
-        reason=str(_structured.get("reason") or ""),
-        error_class=error_class)
+        exit_code=exit_code)
 
 
 def failure_info_for_stream(status: str, errors=None, result: str = "",
-                            exit_code=None, fake_completion: bool = False,
-                            error_class: str = ""):
+                            exit_code=None, fake_completion: bool = False):
     """执行流收尾按终态判定归因：非 failed（completed/cancelled）返回 None。
 
     direct / pipeline 两条执行链的终态收尾块共用，避免各自重复「status==failed
@@ -836,8 +416,7 @@ def failure_info_for_stream(status: str, errors=None, result: str = "",
     if status != "failed":
         return None
     return failure_info_for_exit(
-        errors, result, exit_code, fake_completion=fake_completion,
-        error_class=error_class)
+        errors, result, exit_code, fake_completion=fake_completion)
 
 
 def failure_info_from_exception(exc, tb: str = "", *, phase: str = "execution",
@@ -852,21 +431,14 @@ def failure_info_from_exception(exc, tb: str = "", *, phase: str = "execution",
         attribution = attribution_for_exception(exc)
     except Exception:  # noqa: BLE001 - 归因失败保留原文案
         attribution = {}
-    message = f"{exc}\n{(tb or '')[-600:]}"
-    error_type = type(exc).__name__
-    phase, error_type, upstream, cause = _resolve_attribution(
-        message, exit_code, upstream=error_type, phase=phase,
-        error_type=error_type)
     return build_failure_info(
-        error_type=error_type,
+        error_type=type(exc).__name__,
         phase=phase,
-        message=message,
+        message=f"{exc}\n{(tb or '')[-600:]}",
         exit_code=exit_code,
         module=attribution.get("module", ""),
         port=attribution.get("port", ""),
-        first_frame=attribution.get("first_frame", ""),
-        upstream_error_type=upstream,
-        cause=cause)
+        first_frame=attribution.get("first_frame", ""))
 
 
 def failure_info_for_cascade(*, task_status: str = "", result: str = "",
@@ -879,24 +451,18 @@ def failure_info_for_cascade(*, task_status: str = "", result: str = "",
     - 其余普通失败无超时/终止线索时归 ``recover``（回收判死，而非执行阶段异常）。
     """
     _task_status = (task_status or "").strip()
-    text = str(result or "")
-    default_phase = phase or ("timeout" if _task_status == "timeout_failed" else "")
-    if not default_phase:
-        default_phase = classify_phase(exit_code, text)
-        if default_phase in ("execution", "unknown"):
-            default_phase = "recover"
-    _phase, error_type, upstream, cause = _resolve_attribution(
-        text, exit_code, cause_label=parse_term_cause(text),
-        phase=default_phase)
+    _phase = phase or ("timeout" if _task_status == "timeout_failed" else "")
+    if not _phase:
+        _phase = classify_phase(exit_code, result)
+        if _phase in ("execution", "unknown"):
+            _phase = "recover"
     return build_failure_info(
-        error_type=error_type,
+        error_type=infer_error_type(exit_code, _phase, result),
         phase=_phase,
         message=result,
         runtime=runtime,
         agent=agent,
-        exit_code=exit_code,
-        upstream_error_type=upstream,
-        cause=cause)
+        exit_code=exit_code)
 
 
 def failure_info_json(info: dict) -> str:

@@ -17,19 +17,13 @@ sandbox/config.json allow_all: bash 命令中的网络请求不被拦截
 
 import json
 
-import logging
-
 import os
-
-import re
 
 import subprocess
 
 import threading
 
 from .base import AgentRuntime
-
-log = logging.getLogger("devops-bot")
 
 # 预写的权限配置：write/edit/external_directory_write=allow
 _ALLOW_PERMS = [
@@ -87,133 +81,6 @@ def write_trust_settings(data_dir: str, trusted_dirs: list[str]) -> None:
     settings["security"] = sec
     with open(settings_path, "w", encoding="utf-8") as f:
         json.dump(settings, f, indent=2)
-
-# ===== Issue #5370：安装器 wrapper 的 KERNEL_DATA_DIR 语义判定 =====
-# 华为安装器生成的 wrapper（~/.codeartsdoer/installers/codearts）无条件
-#   export KERNEL_DATA_DIR="$HOME/.codeartsdoer/cli-data"
-# 覆盖平台为 per-task 数据目录注入的值 → 预写的写权限白名单
-# （global.json write/edit/external_directory_write=allow）从未生效，无 TTY 下
-# Write/Edit 一律被拒而任务仍记 completed 零产出（bash 走 --auto 不受该闸门约束）。
-# 启动期自愈把该行改写为默认值语义 ${KERNEL_DATA_DIR:-...}（平台注入优先、
-# 未注入行为不变）；本探针在任务启动前静态校验，命中无条件 export 时
-# log.error + 指标 + 任务上下文标注 codearts_data_dir_overridden，让失效可见。
-CODEARTS_WRAPPER_ENV = "CODEARTS_WRAPPER"
-CODEARTS_PER_TASK_DATA_ENV = "CODEARTS_PER_TASK_DATA"
-WRAPPER_STATE_MISSING = "missing"
-WRAPPER_STATE_NO_LINE = "no-line"
-WRAPPER_STATE_DEFAULT = "default"
-WRAPPER_STATE_OVERRIDDEN = "unconditional"
-CODEARTS_DATA_DIR_OVERRIDDEN_REASON = "codearts_data_dir_overridden"
-_WRAPPER_ASSIGN_RE = re.compile(r"^\s*(?:export\s+)?KERNEL_DATA_DIR=(?P<value>.*)$")
-
-_codearts_data_dir_overridden_total = None
-try:  # pragma: no cover - 主控环境有 prometheus_client，worker 降级分支难在单测覆盖
-    from prometheus_client import Counter as _PC
-    from src.domains.insight import public as _obs_public
-    _codearts_data_dir_overridden_total = _PC(
-        "grape_codearts_data_dir_overridden_total",
-        "codearts tasks started with an installer wrapper that unconditionally "
-        "overrides KERNEL_DATA_DIR (per-task write allowlist ineffective) (issue #5370)",
-        registry=_obs_public.prometheus_registry())
-except Exception as _e:  # noqa: BLE001 - worker 包无 prometheus_client
-    _codearts_data_dir_overridden_total = None
-    log.warning(f"codearts data-dir-overridden counter unavailable: {type(_e).__name__}: {_e}")
-
-
-def codearts_per_task_data_enabled() -> bool:
-    """Issue #5370：CODEARTS_PER_TASK_DATA=0 回滚开关（False = 回落宿主机 cli-data）。"""
-    raw = (os.environ.get(CODEARTS_PER_TASK_DATA_ENV) or "").strip().lower()
-    return raw not in ("0", "false", "off", "no")
-
-
-def wrapper_path() -> str:
-    """安装器 wrapper 路径：CODEARTS_WRAPPER 优先，默认 $HOME/.codeartsdoer/installers/codearts。"""
-    from src.domains.runtime.engine.os_adapter import home_dir
-    override = (os.environ.get(CODEARTS_WRAPPER_ENV) or "").strip()
-    if override:
-        return override
-    return os.path.join(home_dir(), ".codeartsdoer", "installers", "codearts")
-
-
-def probe_wrapper_kernel_data_dir(path: str = "") -> dict:
-    """Issue #5370：静态判定安装器 wrapper 的 KERNEL_DATA_DIR 行语义。
-
-    与 scripts/codearts_cli_data_provision.sh 的 ``_codearts_wrapper_state`` 同口径：
-    只认默认值语义（``${KERNEL_DATA_DIR:-``）为合规；解析失败不抛（返回 missing）。
-
-    Returns:
-        ``{"path", "status", "line"}``；status ∈ ``missing``（wrapper 不存在）/
-        ``no-line``（无 KERNEL_DATA_DIR 赋值行）/ ``default``（默认值语义，注入值优先）/
-        ``unconditional``（无条件 export，覆盖注入值）。
-    """
-    target = path or wrapper_path()
-    out = {"path": target, "status": WRAPPER_STATE_MISSING, "line": ""}
-    if not target or not os.path.isfile(target):
-        return out
-    out["status"] = WRAPPER_STATE_NO_LINE
-    # PR #2879 QA CS3-08：任一无条件赋值行即不合规（sticky）——多赋值形态下
-    # （前面无条件 export、后面才是 default 行），运行时「最后一条生效」之前的
-    # 无条件 export 仍会覆盖注入值；只认出现 default 行即合规会漏掉该形态，
-    # 与 scripts/codearts_cli_data_provision.sh 的 _codearts_wrapper_state 同口径。
-    _seen_unconditional = False
-    try:
-        with open(target, encoding="utf-8", errors="replace") as f:
-            for raw in f:
-                m = _WRAPPER_ASSIGN_RE.match(raw.rstrip("\n"))
-                if not m:
-                    continue
-                is_default = "${KERNEL_DATA_DIR:-" in m.group("value")
-                if not is_default:
-                    _seen_unconditional = True
-                    out["status"] = WRAPPER_STATE_OVERRIDDEN
-                    out["line"] = raw.strip()
-                elif not _seen_unconditional:
-                    out["status"] = WRAPPER_STATE_DEFAULT
-    except OSError as e:
-        log.warning(f"codearts wrapper probe failed ({target}): {e}")
-        return out
-    return out
-
-
-def note_wrapper_overridden(probe: dict) -> str:
-    """命中无条件 export → log.error + 指标 +1，返回原因码（无命中返回空串）。
-
-    调用方把非空返回值写入任务上下文（``codearts_data_dir_overridden``），
-    与日志/指标一起构成「per-task 写白名单未生效」的可观测链路。
-    """
-    if (probe or {}).get("status") != WRAPPER_STATE_OVERRIDDEN:
-        return ""
-    log.error(f"codearts {CODEARTS_DATA_DIR_OVERRIDDEN_REASON}: installer wrapper "
-              f"unconditionally overrides KERNEL_DATA_DIR "
-              f"({(probe or {}).get('path')}): {(probe or {}).get('line')} "
-              f"-> per-task write allowlist will be ignored")
-    if _codearts_data_dir_overridden_total is not None:
-        try:
-            _codearts_data_dir_overridden_total.inc()
-        except Exception:  # noqa: BLE001 - 埋点失败不改变任务执行
-            log.warning("codearts data-dir-overridden metric bump failed")
-    return CODEARTS_DATA_DIR_OVERRIDDEN_REASON
-
-
-def codearts_data_dir_overridden_error_entry(probe: dict, reason: str = "") -> dict:
-    """Issue #5370：wrapper 无条件覆盖命中的 agent_tasks.errors 结构化诊断条目。
-
-    单一真源（PR #2879 QA CS8-03）：诊断条目字段形态只在本函数定义，agent 侧
-    直接消费——测试按行为断言本函数返回值，不再扫源码字符窗口。
-
-    #2790 约定：诊断类条目须显式 ``diagnostic: True``，不与真实失败归因
-    （CODEARTS_WRITE_DENIED 等）混排在「任务失败归因」视图里；本条目仅可见性
-    标注，不改变任务终态。
-    """
-    return {
-        "error_code": "codearts_data_dir_overridden",
-        "diagnostic": True,
-        "code": reason or CODEARTS_DATA_DIR_OVERRIDDEN_REASON,
-        "message": (f"codearts installer wrapper unconditionally overrides "
-                    f"KERNEL_DATA_DIR ({(probe or {}).get('line') or ''}); "
-                    f"per-task write allowlist is ignored"),
-    }
-
 
 def probe_env(cwd: str = "") -> dict:
     """Issue #471 C2：codearts 引擎探测专用环境（隔离数据目录 + 目录信任）。

@@ -47,13 +47,6 @@ fi
 # 远端纯 engine worker 不需要它（中继地址由 RUNTIME_SERVER_URL 推导）；仅本机同时
 # 承担主控（单机混合部署）时在 runtime.env 里配置并透传。未配置 = 中继禁用（保持原行为）。
 if [ -n "${OTLP_RELAY_TARGET:-}" ]; then export OTLP_RELAY_TARGET; fi
-# Issue #5370：每次启动自愈 codearts 安装器 wrapper 的 KERNEL_DATA_DIR 行。
-# 单一实现 scripts/codearts_cli_data_provision.sh（install-worker.sh / systemd
-# ExecStartPre 复用同一函数）；缺失时只告警，不阻断启动。
-if [ -f "$WORKER_DIR/scripts/codearts_cli_data_provision.sh" ]; then
-  . "$WORKER_DIR/scripts/codearts_cli_data_provision.sh"
-  provision_codearts_cli_data_default || echo "[start-worker] warning: codearts KERNEL_DATA_DIR provisioning failed (worker still starts)"
-fi
 # 引擎实现在 src/domains/runtime/engine/agent.py；src.runtime.agent 只是给历史安装
 # 保留的兼容 shim。这里直接走真实入口，新安装不再经过转发层。
 exec "$PYTHON" -m src.domains.runtime.engine.agent

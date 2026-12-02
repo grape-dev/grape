@@ -42,37 +42,5 @@
   "download_base": "https://raw.gitcode.com",
   "brand_color": "#DA203E",
   "legacy_token_symbol": "get_user_token_with_refresh",
-  "issue_write_form": "repo_path",
-  "webhook_action_map": {
-    "issue": {
-      "open": "issue_opened",
-      "create": "issue_opened",
-      "close": "issue_closed",
-      "reopen": "issue_reopened",
-      "update": "issue_updated"
-    },
-    "merge_request": {
-      "merge": "pull_request_merged",
-      "open": "pull_request_opened",
-      "update": "pull_request_updated",
-      "close": "pull_request_closed",
-      "reopen": "pull_request_opened",
-      "review": "pull_request_review",
-      "approve": "pull_request_review"
-    }
-  },
-  "webhook_body_paths": [
-    "object_attributes.description",
-    "issue.body",
-    "changes.body.from",
-    "changes.body.to"
-  ],
-  "webhook_content_key_paths": [
-    "comment.id",
-    "object_attributes.id"
-  ],
-  "webhook_object_family_paths": [
-    {"path": "object_attributes.noteable_type", "equals": "MergeRequest"}
-  ],
-  "webhook_redact_keys": ["password", "hook_password", "webhook_password"]
+  "issue_write_form": "repo_path"
 }

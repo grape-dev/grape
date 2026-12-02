@@ -249,17 +249,6 @@ def _dispatch_picked(p: dict, engine_id: int, pool: str) -> None:
         _src_ctx["scene_id"] = p["scene_id"]
     _pool_src = _resolve_pool_engine_source(
         pool, p.get("_pool_engine_source", "") or "", _src_ctx)
-    # Issue #5978：pool 非空且来源为显式（scene/directed，或重试参数带场景）→ 显式集合
-    try:
-        from src.domains.runtime.engine.engine_select import resolve_pool_explicit as _rpe_496
-        _pool_exp = _rpe_496(pool, _pool_src, scene_id=p.get("scene_id") or "")
-    except Exception as _rpe_exc:
-        # QA CS3-02 整改（2026-12-05）：静默回填 pool_explicit=0 无服务端痕迹——落
-        # WARNING + 堆栈。
-        log.warning(f"resolve_pool_explicit fallback failed, defaulting "
-                    f"pool_explicit=0 (broadcast semantics): {_rpe_exc}",
-                    exc_info=True)
-        _pool_exp = 0
     _be = engine_name(engine_id) or p["backend"] or ""
     if not engine_id and is_plugin_mode():
         # 无主池广播（plugin 模式 engine_id=0）：pool 限定认领范围，来源=scene
@@ -273,7 +262,7 @@ def _dispatch_picked(p: dict, engine_id: int, pool: str) -> None:
                                p["skill_name"], p["evt"], p["skill_id"],
                                p["skill_path"], 0, p["issue_id"],
                                pool_engine_ids=pool, user_id=p["scene_uid"],
-                               pool_engine_source=_pool_src, pool_explicit=_pool_exp)
+                               pool_engine_source=_pool_src)
         return
     if not _be or not p["skill_name"]:
         raise RuntimeError(f"missing dispatch params backend={_be!r} "
@@ -285,7 +274,7 @@ def _dispatch_picked(p: dict, engine_id: int, pool: str) -> None:
                                p["skill_name"], p["evt"], p["skill_id"],
                                p["skill_path"], engine_id, p["issue_id"],
                                pool_engine_ids=pool, user_id=p["scene_uid"],
-                               pool_engine_source=_pool_src, pool_explicit=_pool_exp)
+                               pool_engine_source=_pool_src)
         return
     # 本机直连：建任务行（防 sweeper）+ 提交执行
     from src.domains.runtime.pipeline.event_pipeline import _create_direct_task

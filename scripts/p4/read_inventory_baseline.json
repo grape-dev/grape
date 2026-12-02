@@ -1,11 +1,11 @@
 {
   "files_scanned": 710,
   "stats": {
-    "total": 31,
-    "bare": 31,
+    "total": 30,
+    "bare": 30,
     "converted": 0,
     "bare_by_host": {
-      "api": 26,
+      "api": 25,
       "kernel": 2,
       "mgmt": 3
     },
@@ -83,19 +83,6 @@
     }
   },
   "sites": [
-    {
-      "file": "src/api/a2a_dispatch_idempotency.py",
-      "line": 630,
-      "func": "_read_issue_lifecycle_status",
-      "host": "api",
-      "status": "bare",
-      "classification": "auto",
-      "tables": [
-        "issue"
-      ],
-      "dynamic": false,
-      "sql": "SELECT status, completed_reason FROM issue WHERE repo_key=? AND issue_number=? LIMIT 1"
-    },
     {
       "file": "src/api/db_setup.py",
       "line": 1168,

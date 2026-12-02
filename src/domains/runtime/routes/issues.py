@@ -32,8 +32,7 @@ from src.kernel.auth_sdk.auth_token import is_takeover_session
 from src.api.auth_caps import (REPO_SESSION, REVIEW_ACTION, TAKEOVER,
                                 has_capability, has_scope, is_worker_session)
 
-from src.api.deps import (get_current_user_or_api_key, get_user_or_none,
-                          require_no_session_token, require_org_member)
+from src.api.deps import get_current_user_or_api_key, require_no_session_token, require_org_member
 from src.api.pipeline_constants import DISPATCHABLE_AGENTS as _DEV_OPS_AGENTS
 
 from src.kernel.config import log
@@ -611,21 +610,6 @@ def _issue_stage_status_by_id(issue_id) -> tuple[str, str] | None:
         return None
 
 
-def _issue_native_state(repo_key, number) -> str:
-    """Issue #5361：读 Issue 原生终态 state（closed/cancelled 等），失败降级空串。
-
-    详情与 pipeline 两个读路径复用同一 helper（QA 判断项 S2），避免重复
-    try/except + 降级日志；读取失败不阻断读侧。
-    """
-    try:
-        from src.api.a2a_dispatch_idempotency import check_issue_closed
-        _closed, _state, _ = check_issue_closed(repo_key, number)
-        return _state or ""
-    except Exception as _ce:  # noqa: BLE001 - 终态读取失败不阻断读侧
-        log.debug(f"issue closed-state read failed: {_ce}")
-        return ""
-
-
 def _issue_internal_id_by_number(repo_keys: list[str], number) -> int | None:
     """Issue #4024：按 issue number 在跨平台候选键内解析规范内部主键（issue.id）。
 
@@ -940,7 +924,7 @@ def _issue_attachments_batch_uncached(repo_keys: list[str]) -> dict[str, list[di
             import os as _os
             storage = get_storage()
             if storage:
-                from src.api.issues_center import _attach_obs_key, _attach_url
+                from src.api.issues_center import _attach_obs_key
                 # 仓库级前缀：{PREFIX}/issue_attachments/{owner}/{repo}/
                 # list_objects_with_meta 返回的 key 已剥 OBS_PREFIX，形如
                 # issue_attachments/{owner}/{repo}/{issue_number}/{filename}
@@ -964,13 +948,15 @@ def _issue_attachments_batch_uncached(repo_keys: list[str]) -> dict[str, list[di
                     ext = _os.path.splitext(fname)[1].lower()
                     result.setdefault(num, []).append({
                         "filename": fname,
-                        "url": _attach_url(owner, rname, num, fname, storage=storage),
+                        "url": storage.temporary_url(item["key"], expires=7 * 24 * 3600),
                         "size": item.get("size", 0),
                         "is_image": ext in _ATTACH_IMAGE_EXTS,
                     })
             else:
                 # 本地磁盘后端：一次 listdir 顶层目录 = 全部 issue 编号
-                from src.api.issues_center import _attach_base_dir, _attach_url
+                from src.api.issues_center import _attach_base_dir
+                from src.domains.mgmt.public import get_browser_callback_url as _bcb
+                _base_url = (_bcb() or "").rstrip("/")
                 base = _attach_base_dir(owner, rname, "")
                 if _os.path.isdir(base):
                     for num in _os.listdir(base):
@@ -984,7 +970,7 @@ def _issue_attachments_batch_uncached(repo_keys: list[str]) -> dict[str, list[di
                             ext = _os.path.splitext(fname)[1].lower()
                             result.setdefault(str(num), []).append({
                                 "filename": fname,
-                                "url": _attach_url(owner, rname, num, fname, storage=None),
+                                "url": f"{_base_url}/static/issue_attachments/{owner}/{rname}/{num}/{fname}",
                                 "size": _os.path.getsize(fpath),
                                 "is_image": ext in _ATTACH_IMAGE_EXTS,
                             })
@@ -1160,193 +1146,6 @@ def _pipeline_from_events(repo_key: str, number: str, events: list[dict]) -> dic
             "status": (segments[-1]["status"] or "unknown") if segments else "unknown",
             "segments": segments}
 
-
-# Issue #5378：detail 与 pipeline 共用同一套「读数域 + 读数时点」组装口径。
-# 可选显式域：auto（默认，两域并存时跨域合并）/ live / archive / merged。
-_SEQ_DOMAIN_CHOICES = ("auto", "live", "archive", "merged")
-_SEQ_DOMAIN_QUERY_DESC = (
-    "Issue #5378 readout domain: auto (default, cross-domain merge when "
-    "live+archive coexist) / live / archive / merged")
-
-
-def _readout_seq_of(seg) -> int | None:
-    """提取段 seq（无法解析 → None，不把脏值当 0 参与排序/最大值）。"""
-    try:
-        return int(seg.get("seq"))
-    except (TypeError, ValueError, AttributeError):
-        return None
-
-
-def _merge_seq_key(seg) -> object:
-    """Issue #6027：合并索引键统一经 `_readout_seq_of` 归一（脏值退回原值）。
-
-    archive 段 seq 来自 event.json（原样透传，可能是字符串），live 段 seq 来自
-    events 表（int）。若不归一会把同一序号当成两条（`"123"` 与 `123`），去重失效。
-    """
-    seq = seg.get("seq")
-    normalized = _readout_seq_of(seg)
-    return normalized if normalized is not None else seq
-
-
-def _merge_live_authoritative_segments(archive_segments: list, live_segments: list) -> list:
-    """Issue #6027：跨域合并时以 live（events 表）为权威，同一 seq 只出一段。
-
-    背景：event.json 档案是写入时点快照，同一条事件的 archive 段可能停留在
-    `running`（快照早于终态落库）；而其 seq 在 events 表已推进到 `completed`/
-    `failed`。若 `archive + live` 直接拼接，同一 seq 会出现两条段：archive 的
-    `running` 与 live 的终态并存 —— 调用方（A2A 防重复判定）读到 `running`
-    会误判「仍在进行」。这里以 live 覆盖同 seq 的 archive 段（状态与字段整体
-    以 events 表为准），archive 独有 seq 保持 `seq_source=archive`。
-
-    顺序：archive 段位次在前（被 live 替换者原地替换），其余 live 段按原顺序追加；
-    同一 seq 至多一条。
-    """
-    live_by_seq = {}
-    for seg in live_segments or []:
-        if isinstance(seg, dict) and seg.get("seq") is not None:
-            live_by_seq[_merge_seq_key(seg)] = seg
-    merged: list = []
-    seen: set = set()
-    for seg in archive_segments or []:
-        if not isinstance(seg, dict):
-            continue
-        seq = _merge_seq_key(seg)
-        if seq is not None and seq in live_by_seq:
-            merged.append(live_by_seq[seq])
-            seen.add(seq)
-        elif seq is not None and seq in seen:
-            continue
-        else:
-            merged.append(seg)
-            if seq is not None:
-                seen.add(seq)
-    for seg in live_segments or []:
-        if not isinstance(seg, dict):
-            continue
-        seq = _merge_seq_key(seg)
-        if seq is not None and seq in seen:
-            continue
-        merged.append(seg)
-        if seq is not None:
-            seen.add(seq)
-    return merged
-
-
-def _readout_latest_seq(segments) -> int | None:
-    seqs = [s for s in (_readout_seq_of(seg) for seg in (segments or [])) if s is not None]
-    return max(seqs) if seqs else None
-
-
-def _pipeline_readout(repo_keys: list[str], number: str, events: list[dict] | None,
-                      seq_domain: str = "auto") -> dict:
-    """统一 detail / /pipeline 的读数域组装（Issue #5378）。
-
-    - live 与 archive 并存时不再 archive 短路覆盖 live：默认 auto 走跨域合并视图
-      （segments = archive 段 + live 段，各自保留 seq_source），顶层 `seq_source=merged`
-      + `seq_sources` 显式列出参与域；
-    - 显式 `seq_domain=live|archive` 时只读单域（archive-only 且仍有 live 事件时由
-      `attach_seq_domain_mismatch` 输出可判定 mismatch 信号）；
-    - 顶层补 `as_of`（本次读数时点）与 `latest_seq`（所选域最新序号），并保留
-      `live_latest_seq` / `archive_latest_seq` 供消费方对账。
-    """
-    from datetime import datetime, timezone
-    from src.domains.runtime.vcs.api_client import _native_issue_number
-    from src.api.pipeline_status import attach_seq_domain_mismatch
-
-    repo_keys = list(repo_keys or [])
-    domain = str(seq_domain or "auto").strip().lower()
-    if domain not in _SEQ_DOMAIN_CHOICES:
-        domain = "auto"
-
-    live = _pipeline_from_events(repo_keys[0], number, events) if events and repo_keys else None
-    archive = _pipeline_from_archive(repo_keys, number) if repo_keys else None
-    live_segments = list((live or {}).get("segments") or [])
-    archive_segments = list((archive or {}).get("segments") or [])
-
-    if domain == "live":
-        seq_source, seq_sources = "live", (["live"] if live_segments else [])
-        segments, base = list(live_segments), live
-    elif domain == "archive":
-        seq_source, seq_sources = "archive", (["archive"] if archive_segments else [])
-        segments, base = list(archive_segments), archive
-    elif domain == "merged" or (live_segments and archive_segments):
-        # 合并视图：archive 为历史档案、live 为当前 events 表，两个序列域各自标注。
-        seq_source = "merged" if (live_segments and archive_segments) else (
-            "archive" if archive_segments else "live")
-        seq_sources = [d for d, segs in (("archive", archive_segments),
-                                         ("live", live_segments)) if segs]
-        # Issue #6027：同 seq 以 live（events 表终态）为权威，避免 archive 快照的
-        # running 与 live 的 completed/failed 并存导致 detail 段状态滞后误判。
-        segments = _merge_live_authoritative_segments(archive_segments, live_segments)
-        base = live or archive
-    elif live_segments:
-        seq_source, seq_sources, segments, base = "live", ["live"], list(live_segments), live
-    elif archive_segments:
-        seq_source, seq_sources, segments, base = "archive", ["archive"], list(archive_segments), archive
-    else:
-        seq_source, seq_sources, segments, base = "live", [], [], (live or archive)
-
-    base = base if isinstance(base, dict) else {}
-    live_latest = _readout_latest_seq(live_segments)
-    archive_latest = _readout_latest_seq(archive_segments)
-    if seq_source == "archive":
-        # 单域读数（含 merged 仅剩 archive）：latest_seq 取 archive 最新；archive
-        # 无段即 None，不跨域回落到 live 序号（Issue #5378 复审：所选域为空 ⇒ None）。
-        latest = archive_latest
-    elif seq_source == "live":
-        latest = live_latest
-    elif seq_source == "merged":
-        # 两域序号不可直接比大小（各自独立序列）；merged 下 latest_seq 取当前
-        # live 域最新序号，archive 最新序号由 archive_latest_seq 单独给出。
-        latest = live_latest if live_latest is not None else archive_latest
-    else:
-        latest = _readout_latest_seq(segments)
-    out = {
-        "issue": base.get("issue") or {"number": _native_issue_number(number)},
-        "summary": base.get("summary", ""),
-        "status": base.get("status", "unknown") or "unknown",
-        "segments": segments,
-        "seq_source": seq_source,
-        "seq_sources": seq_sources,
-        "as_of": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-        "latest_seq": latest,
-        "live_latest_seq": live_latest,
-        "archive_latest_seq": archive_latest,
-    }
-    attach_seq_domain_mismatch(out, events[-1] if events else None)
-    return out
-
-
-def _attach_detail_readout(out: dict, pipeline: dict, latest_event: dict | None) -> dict:
-    """Issue #5378：detail 顶层补读数域/时点（stage/owner_agent/events 读自 live 域）。
-
-    顶层读数是 issue 行 + events 表的 live 口径；有 live 事件时 `seq_source=live`；
-    无 live 事件（如 archive-only）时 `seq_source` 跟随 pipeline 实际读数域。pipeline
-    可能跨域合并，故顶层 `seq_sources` 透出 pipeline 参与域，`seq_domain_mismatch`
-    供调用方直接判别。
-    """
-    if not isinstance(out, dict):
-        return out
-    pipeline = pipeline if isinstance(pipeline, dict) else {}
-    latest_event = latest_event if isinstance(latest_event, dict) else None
-    # 有 live 事件 → 顶层读 live 域最新事件；无 live 事件（如 archive-only）→
-    # 顶层 `seq_source` 跟随 pipeline 实际读数域，避免 `seq_source=live` 却回落到
-    # archive 序号的语义矛盾（Issue #5378 复审）。
-    if latest_event is not None:
-        latest_seq = latest_event.get("seq")
-        out["seq_source"] = str(latest_event.get("seq_source") or "live")
-        out["latest_seq"] = (
-            latest_seq if latest_seq is not None else pipeline.get("latest_seq"))
-    else:
-        out["seq_source"] = pipeline.get("seq_source") or "live"
-        out["latest_seq"] = pipeline.get("latest_seq")
-    out["seq_sources"] = list(pipeline.get("seq_sources") or [])
-    out["as_of"] = pipeline.get("as_of")
-    out["seq_domain_mismatch"] = bool(pipeline.get("seq_domain_mismatch"))
-    out["seq_domain_mismatch_reasons"] = list(
-        pipeline.get("seq_domain_mismatch_reasons") or [])
-    return out
-
 @router.post("/{issue_id}/start", operation_id="issues_start", summary="Open issue session", description="Opens the Issue conversation entry: validates ownership and returns the current status without flipping it. User-only (front-end navigation preflight).")
 def start_issue(issue_id: int, user: dict = Depends(require_no_session_token)):
     """打开 Issue 会话（"去对话"）——仅校验归属并返回当前状态，不翻转状态。
@@ -1367,13 +1166,7 @@ def start_issue(issue_id: int, user: dict = Depends(require_no_session_token)):
         return {"status": row[1]}
 
 @router.get("/{issue_id}/status", operation_id="issues_status_get", summary="Query issue status (polling)", description="Returns the Issue status with context for CLI 'grape issues wait' polling. Authoritative status is `issue.status` (same row as `issues detail.task_status`); `review_point.status`/`review_point.references` are read-only projections of that row (Issue #4063). Issue #4024: also exposes the write-read unified review-point state via `review_status`, derived from the SAME single source (`issue.status` + `issue.stage`) as `issues pending-review` / `issues detail.pipeline.review_status`, so a pending-review set is immediately observable here (`review_status=pending_review`, never stuck at in_progress). CLI availability note (Issue #4026): the `grape issues status get --issue_id` subcommand exists in CLI >= 0.3.4; CLI 0.3.2 does not provide this subcommand.")
-def get_issue_status(issue_id: int,
-                     include_consistency: bool = Query(
-                         False,
-                         description=("Issue #5990: include a read-only platform/VCS "
-                                      "state consistency check (platform status/stage "
-                                      "vs VCS issue state; no write side effects).")),
-                     user: dict = Depends(get_current_user_or_api_key)):
+def get_issue_status(issue_id: int, user: dict = Depends(get_current_user_or_api_key)):
     """返回 Issue 当前状态（含 repo/issue 上下文），供 CLI `grape issues wait` 轮询至终态。
 
     Issue #4024：`status` 保持任务态枚举（active/processing/…/pending_review），
@@ -1381,10 +1174,6 @@ def get_issue_status(issue_id: int,
     `issues detail.pipeline.review_status` 聚合读回共用 `derive_review_status`
     同一判定（事实源 = 同一行 `issue.status` + `issue.stage`），保证置位响应与
     立即读回同口径、双 runtime 对账读数一致。
-
-    Issue #5990：`include_consistency=true` 时附带只读 `state_consistency`
-    （平台 status/stage 与 VCS state 对照 + drift/recoverable/guidance），
-    供 a2a handoff 前预检与状态漂移排障；不产生任何写副作用。
     """
     from src.kernel.session_manager import db, db_lock
     with db_lock:
@@ -1410,7 +1199,7 @@ def get_issue_status(issue_id: int,
     # detail.task_status/review_point.status 与本接口在读位上恒等。
     # 与 _review_point_readonly 同口径：归一空白后再判 pending_review（避免尾随空白误判）。
     _in_place = ((row[1] or "") or "").strip() == "pending_review"
-    _out = {
+    return {
         "id": row[0], "status": issue_status_text(row[1]), "repo_key": row[2],
         "issue_number": _native_issue_number(row[3]),
         "title": row[4], "completed_reason": row[5] or "", "completed_at": row[6],
@@ -1421,11 +1210,6 @@ def get_issue_status(issue_id: int,
         "stage": _stage,
         "review_status": derive_review_status(_stage, _status),
     }
-    if include_consistency:
-        from src.api.a2a_dispatch_idempotency import check_issue_state_consistency
-        _out["state_consistency"] = check_issue_state_consistency(
-            row[2], row[3])
-    return _out
 
 class _WorkspaceResetBody(BaseModel):
     agent: str = Field(default="coding", description="工作区角色（默认 coding）")
@@ -2212,13 +1996,7 @@ def get_issue_pipeline_by_id(issue_id: int, user: dict = Depends(require_no_sess
     if issue_key:
         events = get_events(repo_key, issue_id=issue_key, limit=30, include_payload=True)
     # 统一计算节点状态（与菜单流水线页一致；compute_node_statuses 兼算 latest_event）
-    from src.api.pipeline_status import attach_trace_origins, compute_node_statuses
-
-    # 系统留痕事件（重派/停滞/阻塞）不是执行载体：回填它指向的原事件 seq，并把留痕
-    # 标记/次数挂到原事件行。详情页时间线据此整条折叠，用户不再看到「没有引擎」的空事件。
-    from src.api.pipeline_status import attach_trace_origins_for
-    attach_trace_origins_for(_rt_db, db_lock, events)
-
+    from src.api.pipeline_status import compute_node_statuses
     nodes, _ = compute_node_statuses(
         nodes, events, _current_stage, repo_key=repo_key, issue_id=issue_key)
     # Issue #329: extract carried_context for cross-pipeline continuation source annotation
@@ -2279,15 +2057,11 @@ def get_issue_pipeline_by_id(issue_id: int, user: dict = Depends(require_no_sess
         "review_status": derive_review_status(_biz_stage, _biz_status),
         "sre_result": _sre_result,
     }
-    # Issue #5361：Issue 原生终态（closed/cancelled）喂给停滞判定，与 detail 同口径。
-    _issue_state = _issue_native_state(repo_key, issue_number)
-    attach_stall_state(_out, events, _biz_stage, _biz_status, issue_state=_issue_state)
+    attach_stall_state(_out, events, _biz_stage, _biz_status)
     # Issue #4412：阻塞原因 / 阶段链 / 最后有效进展 / 心跳（无需询问 Agent 即可见）。
     try:
         from src.api.pipeline_status import attach_observability
-        attach_observability(_out, [repo_key], events,
-                             issue_state=_issue_state, stage=_biz_stage,
-                             task_status=_biz_status)
+        attach_observability(_out, [repo_key], events)
     except Exception as _obe:
         log.warning(f"issue pipeline observability attach failed: {_obe}")
     return _out
@@ -3205,54 +2979,7 @@ async def clarify_issue(issue_id: int, body: _IssueClarifyBody, user: dict = Dep
             log.info(f"Issue clarify: awaiting_input → processing for {repo_key}/#{issue_number}")
     except Exception as e:
         log.warning(f"Issue clarify: restore processing failed: {e}")
-    # Issue #6024：澄清受理续跑后必须真正派发新任务（#846 实证：只置 processing
-    # 不派发会让 awaiting-input 链路长期卡住）。复用 A2A 同一派发入口
-    # （a2a_event + run_a2a_dispatch），并把可判定派发结果回传调用方。
-    # 结果 dict 统一由 `_continuation_result` 构造（QA Standards：避免路由手写重复）。
-    from src.api.a2a_dispatch import (
-        _continuation_result, dispatch_issue_continuation)
-    _dispatch = _continuation_result("skipped", reason="not_attempted")
-    try:
-        _dispatch = await asyncio.to_thread(
-            dispatch_issue_continuation, repo_key, issue_number,
-            context=msg, actor=str(user.get("username") or ""), source_seq=0)
-        log.info(f"Issue clarify: continuation dispatch {repo_key}/#{issue_number} "
-                 f"status={_dispatch.get('status')} seq={_dispatch.get('event_seq')} "
-                 f"task={_dispatch.get('task_id') or '-'}")
-    except Exception as e:
-        log.warning(f"Issue clarify: continuation dispatch failed "
-                    f"{repo_key}/#{issue_number}: {e}")
-        _dispatch = _continuation_result(
-            "failed", reason=str(e)[:200], error=str(e)[:200])
-    if _dispatch.get("status") == "busy":
-        # 同阶段已有活跃执行持有阶段守卫，本次未建事件/未入队（QA Spec）：
-        # 显式 409 + 重试语义，杜绝伪报 queued/resumed 导致答复丢失。
-        raise HTTPException(status_code=409, detail={
-            "code": 409,
-            "message": ("澄清已写入 Issue 与任务会话，但同阶段已有任务在执行，"
-                        "本次未创建续跑任务；请在该任务结束后重试澄清以补派发"),
-            "dispatch": _dispatch,
-            "event_seq": _dispatch.get("event_seq") or 0,
-        })
-    if _dispatch.get("status") == "failed":
-        # 评论已发出、会话已写入，仅续跑派发失败：显式非成功，提示重试只补派发。
-        raise HTTPException(status_code=502, detail={
-            "code": 502,
-            "message": ("澄清已写入 Issue 与任务会话，但续跑任务派发失败："
-                        f"{_dispatch.get('error') or _dispatch.get('reason') or 'unknown'}；"
-                        "请重试澄清以补派发"),
-            "dispatch": _dispatch,
-            "event_seq": _dispatch.get("event_seq") or 0,
-        })
     return {"ok": True, "message": "澄清已发送到 Issue 并同步到任务会话",
-            "resumed": _dispatch.get("status") in ("dispatched", "queued"),
-            "dispatch": _dispatch,
-            "dispatched": bool(_dispatch.get("dispatched")),
-            "queued": bool(_dispatch.get("queued")),
-            "busy": bool(_dispatch.get("busy")),
-            "status": _dispatch.get("status") or "",
-            "event_seq": _dispatch.get("event_seq") or 0,
-            "task_id": _dispatch.get("task_id") or "",
             # 归属按真实来源（评审 C-1）：bot 候选可能是 rc/global，也可能是
             # 托管仓 owner-identity 回落（host_user），不得一律报 repo_bot。
             # 二次凭据解析（DB 读 + 解密）同样离开事件循环（评审 I-4）；
@@ -3316,42 +3043,27 @@ def list_issue_attachments(issue_id: int, user: dict = Depends(get_current_user_
         raise HTTPException(status_code=404, detail={"code": 404, "message": "需求不存在"})
     repo_key, issue_number = row[0], row[1]
     owner, rname = split_owner_repo(repo_key)
-    if issue_number:
-        # Issue #5347：历史 Issue 正文 pending/ 链接一次性回写（best-effort，进程内每单一次）
-        from src.api.issues_center import repair_issue_pending_attachment_links
-        repair_issue_pending_attachment_links(repo_key, owner, rname, issue_number)
     attachments = []
     for dir_name in (["pending", str(issue_number)] if issue_number else ["pending"]):
         attachments.extend(_attach_list(owner, rname, dir_name))
     return {"attachments": attachments}
 
 @router.get("/{owner}/{repo}/comment-attachments/proxy", include_in_schema=False)
-def proxy_comment_attachment(owner: str, repo: str, url: str = "",
-                             exp: str = "", sig: str = "",
-                             user: dict | None = Depends(get_user_or_none)):
+def proxy_comment_attachment(owner: str, repo: str, url: str = ""):
     """Issue #5316：评论附件转存失败时的平台只读代理（白名单域名，非公开契约端点）。
 
-    访问控制（Issue #5316 QA Standards#1）：短 TTL 签名（Agent 侧只读临时地址）**或**
-    已认证用户 + 该 repo 访问权限（用户侧）。响应强制 attachment + nosniff + 固定
-    ``application/octet-stream``，杜绝跨仓 IDOR 与平台域 XSS。
+    仅允许代理 ``https://gitcode.com/user-attachments/`` 前缀，使用服务端仓库凭证
+    实时拉取；用于转存存储故障/瞬时失败时给 Agent 一个可读的临时地址。
     """
     from fastapi.responses import Response
     from src.domains.runtime.vcs.api_client import (
         _USER_ATTACHMENT_URL_PREFIX, _download_user_attachment_file,
-        verify_comment_attachment_proxy,
     )
-    from src.domains.runtime.routes.repo_access import require_repo_access
     if not url or not url.startswith(_USER_ATTACHMENT_URL_PREFIX):
         raise HTTPException(status_code=400, detail={"code": 400, "message": "非法附件地址"})
-    _repo_key = f"gitcode:{owner}/{repo}"
-    if not verify_comment_attachment_proxy(owner, repo, url, exp, sig):
-        if user is None:
-            raise HTTPException(status_code=401,
-                                detail={"code": 401, "message": "需要登录或有效签名"})
-        require_repo_access(user, _repo_key)
     try:
         from src.domains.mgmt.public import get_gitcode_token
-        token = get_gitcode_token(repo_key=_repo_key) or ""
+        token = get_gitcode_token(repo_key=f"gitcode:{owner}/{repo}") or ""
     except Exception:
         token = ""
     if not token:
@@ -3359,16 +3071,8 @@ def proxy_comment_attachment(owner: str, repo: str, url: str = "",
     dl = _download_user_attachment_file(url, token)
     if "error" in (dl or {}):
         raise HTTPException(status_code=502, detail={"code": 502, "message": f"附件代理失败: {dl['error']}"})
-    return Response(
-        content=dl.get("content") or b"",
-        media_type="application/octet-stream",
-        headers={
-            "Content-Disposition": 'attachment; filename="comment-attachment"',
-            "X-Content-Type-Options": "nosniff",
-            "Content-Security-Policy": "default-src 'none'; sandbox",
-            "Cache-Control": "no-store",
-        },
-    )
+    return Response(content=dl.get("content") or b"",
+                    media_type=dl.get("content_type") or "application/octet-stream")
 
 @router.delete("/{issue_id}/attachments/{filename}", operation_id="issues_delete_attachment", summary="Delete issue attachment", description="Deletes an attachment file by UUID filename.")
 def delete_issue_attachment(issue_id: int, filename: str, user: dict = Depends(require_no_session_token)):
@@ -4171,39 +3875,8 @@ def _issue_state_labels(owner: str, repo: str, number: str, user: dict) -> tuple
     return "", []
 
 
-def _issue_sync_fields(owner: str, repo: str, repo_keys: list[str], number,
-                       *, known_exists: bool = False) -> dict:
-    """Issue #6086：issues detail 的 VCS 存在性快照（未核验时现场核验并回写台账）。
-
-    返回 `vcs_check`（ok/missing/unavailable）/`vcs_exists`/`vcs_checked_at`；
-    命中「平台有、VCS 无」时附可机读 `vcs_check_reason` 与平台降级读取路径，
-    使调用方无需再打 `git-repo issues get` 才能识别同步缺口。
-    """
-    try:
-        from src.domains.runtime.vcs.issue_sync_gap import resolve_issue_sync
-
-        sync = resolve_issue_sync(repo_keys, number, known_exists=known_exists)
-    except Exception as e:  # noqa: BLE001 - 增强字段失败不阻断详情主链路
-        log.warning(f"issues detail vcs_check resolve failed {owner}/{repo}#{number}: {e}")
-        return {"vcs_check": "unavailable", "vcs_exists": True, "vcs_checked_at": ""}
-    out = {
-        "vcs_check": str(sync.get("vcs_check") or "unavailable"),
-        "vcs_exists": bool(sync.get("vcs_exists", True)),
-        "vcs_checked_at": str(sync.get("vcs_checked_at") or ""),
-    }
-    if sync.get("status") == "vcs_missing":
-        out["vcs_check_reason"] = "vcs_issue_missing"
-        out["degraded_read_path"] = {
-            "source": "ledger",
-            "endpoint": f"/api/issues/{owner}/{repo}/{number}",
-            "message": "平台台账仍可读（events + pipeline），VCS 侧缺号不影响平台读取",
-        }
-    return out
-
-
-@router.get("/{owner}/{repo}/{number}", operation_id="issues_detail", summary="Issue detail (stage+events+pipeline)", description="Single issue detail: base fields + events (seq asc) + pipeline segments + read-only `review_point` (Issue #4063: `review_point.status`/`review_point.references`; status is a projection of the authoritative `issue.status`, identical to `task_status` and `issues status get.status` — no separate review-point state column). Response carries `id`/`issue_number` aliases aligned with `issues status get` (`id` = internal card id, `issue_number` = platform issue number; `number`/`issue_id` kept for compatibility, Issue #4063 In Scope 3 / #3981). D105 string-ident: `number` accepts numeric idents and platform string idents (gitee IK*, # prefix tolerated). Issue #5378: top-level `seq_source`/`as_of`/`latest_seq` label the current readout (live when live events exist, otherwise the selected/archive domain); `pipeline` carries `seq_source` (`live`/`archive`/`merged`)/`seq_sources`/`as_of`/`latest_seq`; optional query `seq_domain` (auto/live/archive/merged) selects the readout domain, and `seq_domain_mismatch`/`seq_domain_mismatch_reasons` is set when the chosen domain excludes existing live events.")
+@router.get("/{owner}/{repo}/{number}", operation_id="issues_detail", summary="Issue detail (stage+events+pipeline)", description="Single issue detail: base fields + events (seq asc) + pipeline segments + read-only `review_point` (Issue #4063: `review_point.status`/`review_point.references`; status is a projection of the authoritative `issue.status`, identical to `task_status` and `issues status get.status` — no separate review-point state column). Response carries `id`/`issue_number` aliases aligned with `issues status get` (`id` = internal card id, `issue_number` = platform issue number; `number`/`issue_id` kept for compatibility, Issue #4063 In Scope 3 / #3981). D105 string-ident: `number` accepts numeric idents and platform string idents (gitee IK*, # prefix tolerated).")
 def get_issue_detail(owner: str, repo: str, number: str,
-                     seq_domain: str = Query("auto", description=_SEQ_DOMAIN_QUERY_DESC),
                      user: dict = Depends(get_current_user_or_api_key)):
     repo_keys = _repo_keys_of(owner, repo)
     _enforce_session_repo_scope(user, repo_keys)
@@ -4251,13 +3924,10 @@ def get_issue_detail(owner: str, repo: str, number: str,
                 _fb_group_map = IssueEventGroups()
                 _fb_read_error = True
         _fb_events = _issue_group_events(_fb_group_map, repo_keys, num) or []
-        # Issue #5378：兜底 events 条目与主出口同口径标注 live 域。
-        for _ev in _fb_events:
-            if isinstance(_ev, dict):
-                _ev.setdefault("seq_source", "live")
-        # Issue #5378：VCS 兜底出口与主出口共用读数域组装口径（含显式 seq_domain）。
-        _fb_pipeline = _pipeline_readout(repo_keys, num, _fb_events, seq_domain=seq_domain)
-        _fb_latest = _fb_events[-1] if _fb_events else None
+        _fb_pipeline = (_pipeline_from_events(repo_keys[0], num, _fb_events)
+                        if _fb_events else
+                        {"issue": {"number": _fb_native_num}, "summary": "",
+                         "status": "unknown", "segments": []})
         _fb_out = {
             "number": _fb_native_num,
             "issue_id": None,
@@ -4283,17 +3953,12 @@ def get_issue_detail(owner: str, repo: str, number: str,
             "source": "vcs",
             "vcs_provider": _resolved["vcs_provider"],
             "vcs_id": _vi.get("id"),
-            # Issue #6086：本分支已由 VCS 原文命中，存在性为已核验 ok。
-            "vcs_check": "ok",
-            "vcs_exists": True,
-            "vcs_checked_at": "",
             "state": str(_vi.get("state") or "").strip(),
             # QA round-13 B1：兜底出口同样带 labels（docs 11-issues.md:178-181 承诺
             # 顶层 state/labels 与 git-repo issues get 同源同口径；缺键即违约）。
             "labels": _state_labels_from_issue(_vi)[1] if _vi else [],
             "review_point": {"status": "", "references": ""},
         }
-        _attach_detail_readout(_fb_out, _fb_pipeline, _fb_latest)
         # QA round-16 Optional-1：VCS 兜底出口在聚合读失败持续时带 events_read_error
         # ——0 条事件与「读失败」可区分（docs 11-issues.md 契约同源）。
         if _fb_read_error:
@@ -4310,11 +3975,6 @@ def get_issue_detail(owner: str, repo: str, number: str,
         group_map = _group_events_by_issue(repo_keys, _nums)
         title_map = _issue_title_map(repo_keys, _nums)
     base = _assemble_issue(repo_keys, num, stage_map, status_map, group_map, title_map)
-    # Issue #6086：详情显式带 VCS 存在性快照——未核验时现场核验并回写台账，
-    # 「平台有、VCS 无」输出 vcs_check=missing（不再停留在 unavailable）。
-    base.update(_issue_sync_fields(
-        owner, repo, repo_keys, num,
-        known_exists=bool(_resolved.get("synced"))))
     # Issue #4909：附件计数与列表卡片同源（仓库级批量映射 len），detail / list /
     # events 三处口径一致，避免「列表 N 个、详情 M 个」的分裂。
     try:
@@ -4330,8 +3990,7 @@ def get_issue_detail(owner: str, repo: str, number: str,
     # Issue #4063：只读审核点投影，与 task_status / status get.status 同源（issue.status）。
     base["review_point"] = _review_point_readonly(repo_keys, num)
     events = _issue_group_events(group_map, repo_keys, num)
-    # Issue #5378：detail 与 /pipeline 共用读数域组装——不再 archive 短路覆盖 live。
-    pipeline = _pipeline_readout(repo_keys, num, events, seq_domain=seq_domain)
+    pipeline = _pipeline_from_archive(repo_keys, num) or _pipeline_from_events(repo_keys[0], num, events)
     # Issue #539：详情内嵌 pipeline 同步叠加需求级业务状态与任务/结果引用
     from src.api.pipeline_status import (load_issue_business_status, load_segment_task_refs,
                                          enrich_pipeline_business_status, _pipeline_segment_seqs)
@@ -4363,15 +4022,13 @@ def get_issue_detail(owner: str, repo: str, number: str,
         if _found:
             _biz_stage = _by_id_stage or _biz_stage
             _biz_status = _by_id_status
+    enrich_pipeline_business_status(
+        pipeline, _biz_stage, _biz_status,
+        load_segment_task_refs(repo_keys, _pipeline_segment_seqs(pipeline)))
     # Issue #4092：顶层补 state/labels（与 git-repo issues get 同数据源、同口径原值）——
     # 消费方单次 issues detail 即可复核状态/标签，不必再补 1-2 次 git-repo issues get。
     # VCS 通道不可用时降级空值（state=""/labels=[]），键恒存在。
-    # Issue #5361：提前取值，把 Issue 原生终态（closed/cancelled）喂给停滞/诊断判定。
     _state, _labels = _issue_state_labels(owner, repo, num, user)
-    enrich_pipeline_business_status(
-        pipeline, _biz_stage, _biz_status,
-        load_segment_task_refs(repo_keys, _pipeline_segment_seqs(pipeline)),
-        issue_state=_state)
     # Issue #4162（QA P2-2）：聚合读失败时 detail 透出 events_read_error 可区分标识
     # Issue #4162（QA round-14 N2③）：detail 事件条目同标注（与 issues events 端点一致）。
     for _ev in events:
@@ -4381,15 +4038,11 @@ def get_issue_detail(owner: str, repo: str, number: str,
     # 与 /{issue_id}/pipeline 口径一致；task.md「Issue 详情叠加」自述就此落实。
     try:
         from src.api.pipeline_status import attach_observability
-        attach_observability(pipeline, repo_keys, events,
-                             issue_state=_state, stage=_biz_stage,
-                             task_status=_biz_status)
+        attach_observability(pipeline, repo_keys, events)
     except Exception as _obs_e:
         log.warning(f"issue detail observability attach failed: {_obs_e}")
     _out = {**base, "state": _state, "labels": _labels,
             "events": events, "pipeline": pipeline}
-    # Issue #5378：顶层读数域/时点（live 域 + pipeline 参与域/mismatch 同步透出）。
-    _attach_detail_readout(_out, pipeline, events[-1] if events else None)
     if _group_read_failed(group_map):
         _out["events_read_error"] = True
     return _out
@@ -4431,9 +4084,8 @@ def get_issue_events(owner: str, repo: str, number: str,
             _ev.setdefault("seq_source", "live")
     return {"events": events, "segments": events, "total": len(events)}
 
-@router.get("/{owner}/{repo}/{number}/pipeline", operation_id="issues_pipeline", summary="Issue pipeline roadmap", description="Pipeline roadmap of an issue: issue + summary + status + segments. Issue #539: top-level `status` means event execution finished (not requirement completion); business status is exposed via optional `issue_stage`/`issue_task_status`/`review_status`, and each segment output carries optional `task_ref`/`result_ref` (explicit enums: available/pending/unavailable; no restricted logs or credentials). Issue #3891: shares the main resource's resolution chain — an issue that exists on the VCS side but is not registered internally (issue_id=null) returns 200 with an empty pipeline plus `diagnostics{exists:true, has_pipeline_data:false, reason:\"issue_unregistered\", source:\"vcs\"}`; only a confirmed-missing issue returns 404, where `detail.error_code`/`detail.reason` (`issue_not_found` vs `internal_sync_missing`) distinguishes 'does not exist' from 'exists but unverifiable/no pipeline data'. Issue #5378: `segments[].seq_source` labels each segment domain; top-level `seq_source` (`live`/`archive`/`merged`), `seq_sources`, `as_of`, `latest_seq` describe the readout; optional query `seq_domain` (auto/live/archive/merged) selects the domain and `seq_domain_mismatch`/`seq_domain_mismatch_reasons` flags archive-only reads while live events exist.")
+@router.get("/{owner}/{repo}/{number}/pipeline", operation_id="issues_pipeline", summary="Issue pipeline roadmap", description="Pipeline roadmap of an issue: issue + summary + status + segments. Issue #539: top-level `status` means event execution finished (not requirement completion); business status is exposed via optional `issue_stage`/`issue_task_status`/`review_status`, and each segment output carries optional `task_ref`/`result_ref` (explicit enums: available/pending/unavailable; no restricted logs or credentials). Issue #3891: shares the main resource's resolution chain — an issue that exists on the VCS side but is not registered internally (issue_id=null) returns 200 with an empty pipeline plus `diagnostics{exists:true, has_pipeline_data:false, reason:\"issue_unregistered\", source:\"vcs\"}`; only a confirmed-missing issue returns 404, where `detail.error_code`/`detail.reason` (`issue_not_found` vs `internal_sync_missing`) distinguishes 'does not exist' from 'exists but unverifiable/no pipeline data'.")
 def get_issue_pipeline(owner: str, repo: str, number: str,
-                       seq_domain: str = Query("auto", description=_SEQ_DOMAIN_QUERY_DESC),
                        user: dict = Depends(get_current_user_or_api_key)):
     repo_keys = _repo_keys_of(owner, repo)
     # D105 字符串 ident（gitee IK*）：与 issues_detail 同口径（number: int 对 IK* 422）。
@@ -4442,9 +4094,12 @@ def get_issue_pipeline(owner: str, repo: str, number: str,
     group_map = _group_events_by_issue(repo_keys, [num] if num else None)
     # Issue #4341：单一取值助手（候选键 = 平台前缀 + 完整编号）
     events = _issue_group_events(group_map, repo_keys, num)
-    # weekly-05 / Issue #5378：events 表（live）与 event.json 档案（archive）统一读数域
-    # 组装——两域并存时默认跨域合并，显式 seq_domain 可单域选择；不再 archive 短路。
-    pipeline = _pipeline_readout(repo_keys, num, events, seq_domain=seq_domain)
+    # weekly-05：优先 events 表（含结构化 output）；无事件时回退 event.json 档案
+    if events:
+        pipeline = _pipeline_from_events(repo_keys[0], num, events)
+    else:
+        pipeline = _pipeline_from_archive(repo_keys, num) or {
+            "issue": {"number": number}, "summary": "", "status": "unknown", "segments": []}
     _stage_map = _issue_stage_map(repo_keys, [num])
     if not pipeline.get("segments"):
         # Issue #3891：与主资源共用解析助手（本端点只读，backfill=False）——
@@ -4492,12 +4147,9 @@ def get_issue_pipeline(owner: str, repo: str, number: str,
             if _found:
                 _biz_stage = _by_id_stage or _biz_stage
                 _biz_status = _by_id_status
-    # Issue #5361：Issue 原生终态（closed/cancelled）喂给停滞/诊断判定，与 detail 同口径。
-    _issue_state = _issue_native_state(repo_keys[0], num)
     enrich_pipeline_business_status(
         pipeline, _biz_stage, _biz_status,
-        load_segment_task_refs(repo_keys, _pipeline_segment_seqs(pipeline)),
-        issue_state=_issue_state)
+        load_segment_task_refs(repo_keys, _pipeline_segment_seqs(pipeline)))
     # Issue #4162（QA round-14 N2②）：聚合读失败时 pipeline 也透出 events_read_error——
     # 读失败不能在 pipeline 出口被误读为「segments 恒空」（空 segments ≠ 读失败）。
     if _group_read_failed(group_map):
@@ -4506,9 +4158,7 @@ def get_issue_pipeline(owner: str, repo: str, number: str,
     # 详情三视图同步叠加可观测性，不再只接单一入口。
     try:
         from src.api.pipeline_status import attach_observability
-        attach_observability(pipeline, repo_keys, events,
-                             issue_state=_issue_state, stage=_biz_stage,
-                             task_status=_biz_status)
+        attach_observability(pipeline, repo_keys, events)
     except Exception as _obs_e:
         log.warning(f"repo pipeline observability attach failed: {_obs_e}")
     return pipeline

@@ -163,11 +163,10 @@ def test_gitee_bot_identity_prefers_platform_row(monkeypatch):
     monkeypatch.setattr(udb, "_platform_bot_row", lambda p: {"username": "plat_gitee_bot"})
     assert repo_manager.resolve_bot_username("gitee") == "plat_gitee_bot"
 
-    # F-C（Issue #5302）：平台行为空 → 卡默认（不再回落 meta 单值源/pool）。
     monkeypatch.setattr(udb, "_platform_bot_row", lambda p: {})
-    monkeypatch.setattr(udb, "_legacy_platform_bot_seed", lambda p, k: "")
-    monkeypatch.setattr(repo_manager, "_card_bot_username", lambda p: "card_gitee_bot")
-    assert repo_manager.resolve_bot_username("gitee") == "card_gitee_bot"
+    monkeypatch.setattr(udb, "GLOBAL_BOT_USERNAME_SOURCES",
+                        {"gitee": lambda: ["meta_gitee_bot"]}, raising=False)
+    assert repo_manager.resolve_bot_username("gitee") == "meta_gitee_bot"
 
 
 def test_gitee_token_chain_is_platform_then_meta(monkeypatch):
@@ -346,22 +345,36 @@ def test_is_ciphertext_distinguishes_plaintext_from_ciphertext():
     assert is_ciphertext(encrypt("ghp_real"))
 
 
-def test_platform_bot_seed_migration_replaces_the_old_encrypt_step():
-    """F-C（Issue #5302）：报号「就地加密平台行明文」的旧迁移函数已退役。
-
-    旧函数 `_fn_encrypt_platform_bot_tokens` 在本基线里从来没有实现（用例长期
-    假红——引用了一个 src 中不存在的符号）；F-C 之后由 202612020002
-    `_fn_seed_platform_bot_from_meta` 承接「meta 明文 → 平台行密文」，
-    行为级覆盖在 tests/mgmt/test_issue_5302_platform_bot_postcheck.py。
-    这里只锁登记面：号在位、带后置校验（漏 post_check 会让失败迁移被盖死章）。
-    """
+def test_migration_encrypts_plaintext_platform_bot_token(monkeypatch):
+    """019：明文就地加密、密文原样不动、二次执行无改动。"""
+    import sqlite3
+    import src.kernel.session_manager as sm
     from src.api import db_setup
+    from src.domains.mgmt.auth.credential_crypto import decrypt, encrypt, is_ciphertext
 
-    assert not hasattr(db_setup, "_fn_encrypt_platform_bot_tokens")
-    mig = {m.version: m for m in db_setup._MIGRATIONS}
-    seed = mig.get("202612020002")
-    assert seed is not None, "F-C 的 meta→平台行回填迁移未登记"
-    assert seed.fn is db_setup._fn_seed_platform_bot_from_meta
-    assert seed.post_check is db_setup._postcheck_seed_platform_bot_from_meta
-    columns = mig.get("202612020001")
-    assert columns is not None, "F-C 的 webhook 声明位列迁移未登记"
+    class _NoopLock:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    conn = sqlite3.connect(":memory:")
+    conn.execute("CREATE TABLE grape_t_repo_platforms "
+                 "(provider TEXT, bot_token_enc TEXT, updated_at TEXT)")
+    conn.execute("INSERT INTO grape_t_repo_platforms VALUES ('gitcode','plain-token-1','')")
+    conn.execute("INSERT INTO grape_t_repo_platforms VALUES ('github',?,'')",
+                 (encrypt("already-cipher"),))
+    conn.commit()
+    monkeypatch.setattr(sm, "db", conn, raising=False)
+    monkeypatch.setattr(sm, "db_lock", _NoopLock(), raising=False)
+
+    db_setup._fn_encrypt_platform_bot_tokens()
+
+    rows = dict(conn.execute("SELECT provider, bot_token_enc FROM grape_t_repo_platforms"))
+    assert is_ciphertext(rows["gitcode"]) and decrypt(rows["gitcode"]) == "plain-token-1"
+    assert decrypt(rows["github"]) == "already-cipher"
+    before = dict(rows)
+
+    db_setup._fn_encrypt_platform_bot_tokens()  # 幂等：全部已是密文
+    assert dict(conn.execute("SELECT provider, bot_token_enc FROM grape_t_repo_platforms")) == before

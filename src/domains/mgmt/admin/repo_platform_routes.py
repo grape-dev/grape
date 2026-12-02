@@ -199,22 +199,6 @@ class BotBody(BaseModel):
     status: str = ""
 
 
-def username_mismatch_blocks_save(provider: str) -> bool:
-    """保存期「人工 username ≠ 令牌 login」是否必须拒绝保存（Issue #6100 裁定 1）。
-
-    仅 `clone_auth=basic_password` 平台（gitee）用卡上用户名做 HTTP Basic 用户名，
-    不一致必然 403 → 拒绝并前移到配置阶段。其它平台该字段只表示机器人身份
-    （self-loop / 协作者邀请），别名合法 → 不拦截。取卡失败按「不拒绝」处理
-    （不把配置读取故障升级成写失败）。
-    """
-    try:
-        from src.domains.runtime import public as _runtime_public
-
-        return _runtime_public.clone_auth(provider) == "basic_password"
-    except Exception:  # noqa: BLE001
-        return False
-
-
 @router.put("/{provider}/bot", summary="平台 bot（一平台一个）：写账号名/轮换 token（加密入库）")
 def set_platform_bot(provider: str, body: BotBody, admin: dict = Depends(require_admin)):
     """写平台行上的 bot（D110）。
@@ -276,20 +260,10 @@ def set_platform_bot(provider: str, body: BotBody, admin: dict = Depends(require
         if not username and verified_login:
             username = verified_login
         elif username and verified_login and username != verified_login:
-            # Issue #6100：只有 `clone_auth=basic_password`（gitee）平台才把卡上
-            # bot_username 当 HTTP Basic 用户名，不一致必然 403 → 拒绝保存，把问题前移到
-            # 配置阶段。其它平台该字段只表示**机器人身份**（self-loop / 协作者邀请），
-            # 刻意的别名是合法配置（原注释：`保留人工值（可能是刻意的别名）`），
-            # 因此不拦截、只留痕——否则保存一张无关字段就会被打回。
-            if username_mismatch_blocks_save(provider):
-                from src.kernel.credential_errors import credential_error_detail
-
-                _detail = credential_error_detail("CREDENTIAL_USERNAME_MISMATCH", provider)
-                _detail["message"] += (
-                    f"（当前 bot_username={username!r}，令牌所属账号={verified_login!r}）")
-                raise HTTPException(status_code=_detail["code"], detail=_detail)
-            log.warning(f"set_platform_bot: {provider} bot_username={username!r} 与令牌所属账号 "
-                        f"{verified_login!r} 不一致（该平台用常量克隆用户名，此值仅机器人身份，保留）")
+            # 人工值与令牌真实账号不一致：保留人工值（可能是刻意的别名），但必须留痕——
+            # basic_password 平台用这个值做 HTTP Basic 用户名，不一致就会 403。
+            log.warning(f"repo_platform_routes: {provider} bot_username={username!r} "
+                        f"与令牌所属账号 {verified_login!r} 不一致（basic_password 平台会 403）")
     if token_enc is None and username is None:
         return {"ok": True, "provider": provider, "changed": False,
                 "scope_warnings": scope_warnings}

@@ -92,16 +92,6 @@ def _tool_name_from_title(title: str) -> str:
         return title
     return title
 
-def _tool_name_from_call_id(tool_call_id: str) -> str:
-    """按 toolCallId 前缀兜底解析真实工具名（Issue #5377，与 acp_tool_names 同口径）。
-
-    仅识别 edit-approval 前缀；未知前缀返回空串，不改变其他工具行为。
-    """
-    key = str(tool_call_id or "").strip().lower()
-    if key.startswith("edit-approval"):
-        return "edit-approval"
-    return ""
-
 def _extract_session_id(result) -> str:
     if not result or not isinstance(result, dict):
         return ""
@@ -149,9 +139,6 @@ class ACPWrapper:
         # 容量上限与 ACPToolNameCache._CACHE_MAX(4096) 对齐，超限淘汰最旧一条。
         self._tool_name_cache: dict = {}
         self._TOOL_NAME_CACHE_MAX = 4096
-        # Issue #5377：已发过 tool_use 的 toolCallId 集合，供 edit-approval 等
-        # 「仅发 tool_call_update」的调用幂等补齐 use 事件（与 acp_client 同口径）。
-        self._tool_use_ids: set = set()
 
     def _remember_tool_name(self, tool_call_id, tool_name) -> None:
         """toolCallId → 工具名（strip 口径与 ACPToolNameCache 一致；unknown 不落缓存）。"""
@@ -336,28 +323,17 @@ class ACPWrapper:
             self._remember_tool_name(tool_call_id, tool_name)
             if tool_name:
                 emit_tool_use(tool_name, raw_input, tool_call_id)
-                if tool_call_id:
-                    self._tool_use_ids.add(tool_call_id)
         elif update_type_norm == "tool_call_update":
             tool_call_id = update.get("toolCallId", "")
             status = update.get("status", "")
             title = update.get("title", update.get("name", ""))
-            # issue #3819：取名优先级 缓存 → title 解析 → toolCallId 前缀 → title 原文
-            # → unknown，空名恒回落 unknown，杜绝 "Tool  failed" 双空格。
+            # issue #3819：取名优先级 缓存 → title 解析 → title 原文 → unknown，
+            # 空名恒回落 unknown，杜绝 "Tool  failed" 双空格。
             tool_name = (self._tool_name_cache.get(tool_call_id, "")
                          or _tool_name_from_title(title)
-                         or _tool_name_from_call_id(tool_call_id)
                          or (title if title and str(title).strip() else "")
                          or "unknown")
             if status in ("completed", "failed"):
-                # Issue #5377：edit-approval 仅发 tool_call_update、无前置 tool_call，
-                # 按 toolCallId 幂等补齐 tool_use，形成完整 use/finish 事件对。
-                if (tool_call_id and tool_call_id not in self._tool_use_ids
-                        and _tool_name_from_call_id(tool_call_id)):
-                    _synth_input = (update.get("rawInput") or update.get("input")
-                                    or update.get("parameters") or {})
-                    emit_tool_use(tool_name, _synth_input, tool_call_id)
-                    self._tool_use_ids.add(tool_call_id)
                 # unknown 不回写缓存：同 id 后续带 title 的 update 应命中 title 而非 unknown。
                 self._remember_tool_name(tool_call_id, tool_name)
                 emit_tool_finish(f"Tool {tool_name} {status}", tool_name, tool_call_id)
@@ -365,11 +341,6 @@ class ACPWrapper:
                 if output:
                     output_text = output if isinstance(output, str) else json.dumps(output, ensure_ascii=False)[:500]
                     emit_tool_result(output_text)
-                else:
-                    # Issue #5666：hermes 的 tool_call_update 常不带 rawOutput，
-                    # 无输出时也落一条 tool_result（至少 status 摘要），否则沙箱轮
-                    # tool_result 恒 0，工具结局无法与 tool_use 对账。
-                    emit_tool_result(f"Tool {tool_name} {status}")
         elif update_type_norm == "turn_end":
             stop_reason = update.get("stopReason", "")
             self._prompt_result = {"stopReason": stop_reason}

@@ -125,8 +125,6 @@
   "host_status_webhook_missing_compact": "webhook not created",
   "host_status_webhook_stale": "Project webhook URL has drifted from the registered address; Grape cannot receive repo events — hosting needs repair",
   "host_status_webhook_stale_compact": "webhook URL drifted",
-  "host_status_webhook_mismatch": "The project webhook signing secret does not match this repository; deliveries are rejected — hosting needs repair",
-  "host_status_webhook_mismatch_compact": "signing secret mismatch",
   "host_status_partial": "Hosting setup for this project is incomplete; some Grape features are unavailable",
   "host_status_partial_compact": "Hosting partially completed",
   "host_status_fallback": "Hosting setup for this project is incomplete; some Grape features are unavailable",

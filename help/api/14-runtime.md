@@ -180,20 +180,3 @@
 ```json
 {"detail": {"code": 404, "message": "Not Found"}}
 ```
----
-
-## GET /api/version-gate — 客户端版本闸门（只读）
-> scope（x-token-scope）：**user_only**（`grape_` API Key / JWT）
-> operation_id：`version_gate_get`
-
-> 用途：`grape-dsh` / `grape-kit` 启动时取「建议升级 / 必须升级」门限，判定在客户端做。
-> 门限真源是运行域 meta（`version_gate:<service>:recommend_min_version` / `required_min_version`），
-> 改值即生效，不需要发版或重启；空串 = 该档不设限。失败 fail-open（不返 5xx）。
-
-| 出参 | `{"services": {"grape-dsh": {"recommend_min_version", "required_min_version"}, "grape-kit": {...}}}` |
-| 返回 | 200；键缺失/值非法/读 meta 异常时对应字段为空串，另记 WARNING |
-| 判定 | 安装版本 < `required_min_version` → 功能不可用；< `recommend_min_version` → 提示可关闭 |
-
-## 设计文档
-
-- `docs/version-gate.md`（仓内）：判定口径、meta 键名与运维改值方式。

@@ -34,8 +34,6 @@ from src.api.time_utils import normalize_event_time
 
 from src.kernel.config import log
 
-from src.domains.runtime.agents.failure_info import classify_root_cause
-
 #: 用户面可用来源（`audit` 只在 L2）
 #: `slo` = SLO 违约（P2-1）：仓库范围的对用户可见（level='user'），平台范围的是 level='platform'
 #: → `alerts.list_events` 只出 user 级，故 L1 天然看不到平台 SLO 违约，无需额外过滤。
@@ -285,7 +283,6 @@ def _task_events(user: Dict[str, Any], state: str, repo: str, limit: int,
                 "value": None, "threshold": None, "metric": "",
                 "detail": (_err_text(errs[0]) if errs else str(t.get("result_text") or ""))[:200],
                 "exit_code": t.get("exit_code"),
-                "root_cause": classify_root_cause(t.get("failure_info") or {}),
                 "silenced": False, "escalated": False, "next_step": "timeline",
             })
     # 关键字：任务来源没有独立 SQL（数据来自 ops_overview 的当前卡住/失败列表，本身已是 Top-N 视图），

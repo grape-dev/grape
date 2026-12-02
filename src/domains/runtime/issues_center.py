@@ -1871,28 +1871,21 @@ def _issue_latest_event_status_by_agent(repo_key: str, issue_id_tag: str) -> dic
     if not _num_s:
         return out
     try:
-        from src.api.pipeline_status import (DEDUP_LEFTOVER_STATUSES,
-                                            SYSTEM_TRACE_EVENT_TYPES)
+        from src.api.pipeline_status import DEDUP_LEFTOVER_STATUSES
         _leftover = tuple(DEDUP_LEFTOVER_STATUSES)
         _leftover_ph = ",".join("?" for _ in _leftover)
-        # 系统留痕（重派/停滞/阻塞）不是执行载体：与 pipeline_status 同口径排除，
-        # 否则它会顶替原节点的真实终态（QA #5402 F-2）。
-        _trace = tuple(SYSTEM_TRACE_EVENT_TYPES)
-        _trace_ph = ",".join("?" for _ in _trace)
         with db_lock:
             c = _rt_db.cursor()
             c.execute(
                 "SELECT agent_type, status, seq FROM events e WHERE repo_key=? "
                 "AND issue_id IN (?, ?) "
                 f"AND status NOT IN ({_leftover_ph}) "
-                f"AND event_type NOT IN ({_trace_ph}) "
                 "AND seq = (SELECT MAX(seq) FROM events e2 "
                 "WHERE e2.repo_key=e.repo_key AND e2.issue_id IN (?, ?) "
                 "AND e2.agent_type=e.agent_type "
-                f"AND e2.status NOT IN ({_leftover_ph}) "
-                f"AND e2.event_type NOT IN ({_trace_ph}))",
-                (repo_key, f"#{_num_s}", _num_s, *_leftover, *_trace,
-                 f"#{_num_s}", _num_s, *_leftover, *_trace))
+                f"AND e2.status NOT IN ({_leftover_ph}))",
+                (repo_key, f"#{_num_s}", _num_s, *_leftover,
+                 f"#{_num_s}", _num_s, *_leftover))
             for _ag, _st, _seq in c.fetchall():
                 if _ag:
                     _st = _st or ""
@@ -4321,21 +4314,7 @@ def _post_github_issue(api_token: str, owner: str, repo: str, title: str,
         body["assignees"] = [assignee]
     return _github_req("POST", f"https://api.github.com/repos/{owner}/{repo}/issues", api_token, body)
 
-def _record_issue_edit(repo_key: str, owner: str, repo: str, issue_num: int,
-                       body_text: str, fallback_provider: str) -> None:
-    """多任务模式 patch issue body → issue_edit 台账（provider 由 repo_key 派生）。"""
-    try:
-        from src.kernel.outbound_ledger import record_outbound, content_hash_md5
-        from src.kernel.repo_key import parse_repo_key, to_repo_key
-        provider = parse_repo_key(repo_key)[0] if repo_key else fallback_provider
-        record_outbound(provider, to_repo_key(f"{owner}/{repo}", provider), "issue_edit",
-                        str(issue_num), issue_number=str(issue_num),
-                        content_hash=content_hash_md5(body_text))
-    except Exception as _le:
-        log.warning(f"outbound_ledger record (_record_issue_edit) failed: {_le}")
-
-def _patch_issue_body(api_token: str, owner: str, repo: str, issue_num: int, body_text: str,
-                      repo_key: str = ""):
+def _patch_issue_body(api_token: str, owner: str, repo: str, issue_num: int, body_text: str):
     """PATCH Issue body（追加多任务模式标记）。GitCode 版。"""
     import urllib.request as _ur, urllib.error as _uerr, json as _json
     url = f"https://gitcode.com/api/v5/repos/{owner}/{repo}/issues/{issue_num}?access_token={api_token}"
@@ -4348,108 +4327,30 @@ def _patch_issue_body(api_token: str, owner: str, repo: str, issue_num: int, bod
         raise
     # Issue #453 台账（S21，第六轮补漏）：多任务模式 patch issue body → issue_edit 记账，
     # 编辑回声对账（原先 marker 检测在 GitCode 必 miss）
-    _record_issue_edit(repo_key, owner, repo, issue_num, body_text, "gitcode")
+    try:
+        from src.kernel.outbound_ledger import record_outbound, content_hash_md5
+        from src.kernel.repo_key import to_repo_key
+        record_outbound("gitcode", to_repo_key(f"{owner}/{repo}", "gitcode"), "issue_edit",
+                        str(issue_num), issue_number=str(issue_num),
+                        content_hash=content_hash_md5(body_text))
+    except Exception as _le:
+        log.warning(f"outbound_ledger record (_patch_issue_body) failed: {_le}")
     return _out
 
-def _patch_issue_body_by_card(api_token: str, owner: str, repo: str, issue_num: int, body_text: str,
-                              repo_key: str = "", provider: str = ""):
-    """按平台卡改写 Issue 正文（单一写实现，无平台名字面分支）。
-
-    路径/form/title 回取全部由 ``VcsApiClient.update_issue_body`` 按卡派生
-    （owner_param=form + repo + title；gitlab=description；github/gitcode=JSON）。
-    ``provider`` 由分派侧显式传入（不在本函数二次解析 repo_key，避免双真源）。
-
-    ``VcsApiClient`` 的失败面**返回** ``{"error": ...}`` 而不抛异常，因此这里必须
-    自己判定：失败时**不**记 ``issue_edit`` 台账（正文并未改写，记了会让编辑回声
-    永久等不到回流）、留 WARNING 并抛出，交调用方既有 ``patch issue body failed``
-    分支（旧实现抛 ``UpstreamAPIError``，语义一致）。
-    """
-    from src.domains.runtime.vcs.api_client import VcsApiClient
-    if not provider:
-        from src.kernel.repo_key import parse_repo_key
-        provider = parse_repo_key(repo_key)[0] if repo_key else ""
-    _out = VcsApiClient(provider, api_token, owner, repo).update_issue_body(issue_num, body_text)
-    if not isinstance(_out, dict) or "error" in _out:
-        _code = (_out or {}).get("error_code", "") if isinstance(_out, dict) else ""
-        log.warning(f"patch_issue_body: provider={provider or '?'} {owner}/{repo}#{issue_num} "
-                    f"failed (error_code={_code or 'unknown'}): {str(_out)[:200]}")
-        raise RuntimeError(f"issue body patch failed: {_out}")
-    _record_issue_edit(repo_key, owner, repo, issue_num, body_text, provider)
-    return _out
-
-
-def _issue_body_patch_writer(provider: str):
-    """按平台卡选择 Issue 正文写链（不出现平台名字面分支）。
-
-    - 有卡 → 卡驱动写链 ``_patch_issue_body_by_card``（``update_issue_body`` 按
-      ``dialect``/``issue_write_form`` 派生 form+title / description / JSON）；
-    - **已知平台但取卡失败**（卡被降级或装配抛错）→ 抛错，交调用方既有
-      ``patch issue body failed`` WARNING 分支。绝不回落到 GitCode 主机：那会把
-      Gitee/GitHub/GitLab 仓的 marker 连同别的平台 token 写到 gitcode.com；
-    - 真正未知平台（无卡且不在已知平台名单）→ ``_patch_issue_body``（GitCode 历史
-      写链，保持基线行为）。
-
-    口径说明（CS2-04）：这里的「已知」**不是**「有 VCS 卡」的同义词，而是平台域
-    公开契约 ``src.domains.platform.public.known_providers()``——存量三平台 ∪ 平台卡
-    ∪ 登录渠道 ∪ 表内平台。登录渠道（如纯 OAuth 渠道）没有 VCS 卡，因此对本函数是
-    「已知但无卡」→ 抛错（不回落到 GitCode）。调用方的 ``provider`` 来自
-    ``parse_repo_key(repo_key)``（仓库托管平台），不会传入纯登录渠道。
-
-    名单读取失败按 fail-closed 处理（CS3-08）：拿不到名单时无法区分「未知平台」与
-    「已知平台取卡失败」，此时回落 GitCode 写链会重开本守卫要关闭的错投路径——
-    一律抛错，交调用方 WARNING 分支。
-    """
-    card = None
-    _card_error = None
-    try:
-        from src.domains.runtime.vcs.platform_card import get_platform_card
-        card = get_platform_card(provider)
-    except Exception as _e:
-        _card_error = _e
-        log.warning(f"_issue_body_patch_writer: platform card lookup failed for "
-                    f"{provider!r}: {_e!r}")
-    if card is not None:
-        from functools import partial
-        return partial(_patch_issue_body_by_card, provider=provider)
-    try:
-        from src.domains.platform.public import known_providers
-        _known = provider in set(known_providers())
-    except Exception as _e:
-        raise RuntimeError(
-            f"issue body patch: known-platform lookup failed for {provider!r} ({_e!r})")
-    if _known:
-        raise RuntimeError(
-            f"issue body patch: platform card unavailable for known platform {provider!r}"
-            + (f" ({_card_error!r})" if _card_error is not None else ""))
-    return _patch_issue_body
-
-
-def _patch_issue_body_marker(api_token: str, provider: str, owner: str, repo: str,
-                             issue_num: int, body_text: str, repo_key: str = ""):
-    """多任务模式 marker 写入入口（在线程里执行）。
-
-    写链选择 + 已知平台判定可能读到平台表（``known_providers()``），所以整段落在线程里，
-    不在事件循环上同步触库；选链失败（已知平台取卡不可用）直接抛出，由
-    ``create_task_via_issue`` 既有 WARNING 分支留痕。
-    """
-    writer = _issue_body_patch_writer(provider)
-    return writer(api_token, owner, repo, issue_num, body_text, repo_key)
-
-
-def _patch_github_issue_body(api_token: str, owner: str, repo: str, issue_num: int, body_text: str,
-                             repo_key: str = ""):
-    """PATCH Issue body（GitHub 版）。
-
-    仅保留为**测试/历史兼容**入口（``test_issue_453_outbound_ledger`` 直调）；
-    生产写链已统一收敛到 ``_patch_issue_body_by_card``（经
-    ``VcsApiClient.update_issue_body`` 按卡派生形态），这里不再被
-    ``_issue_body_patch_writer`` 选中。
-    """
+def _patch_github_issue_body(api_token: str, owner: str, repo: str, issue_num: int, body_text: str):
+    """PATCH Issue body（GitHub 版）。"""
     from src.domains.mgmt.public import _github_req
     _out = _github_req("PATCH", f"https://api.github.com/repos/{owner}/{repo}/issues/{issue_num}",
                        api_token, {"body": body_text})
     # Issue #453 台账（S21，第六轮补漏）：GitHub 多任务模式 patch issue body → issue_edit 记账
-    _record_issue_edit(repo_key, owner, repo, issue_num, body_text, "github")
+    try:
+        from src.kernel.outbound_ledger import record_outbound, content_hash_md5
+        from src.kernel.repo_key import to_repo_key
+        record_outbound("github", to_repo_key(f"{owner}/{repo}", "github"), "issue_edit",
+                        str(issue_num), issue_number=str(issue_num),
+                        content_hash=content_hash_md5(body_text))
+    except Exception as _le:
+        log.warning(f"outbound_ledger record (_patch_github_issue_body) failed: {_le}")
     return _out
 
 def create_standard_task(repo_key: str, title: str, description: str,
@@ -4861,103 +4762,6 @@ def _require_task_git_token(repo_key: str, user: dict) -> None:
         "settings_endpoint": "/api/settings/credentials"})
 
 
-def _flat_issue_payload(owner: str, repo: str, issue_num, title: str,
-                        user: dict) -> dict:
-    """平铺 issue 载荷（github_web 方言 / GitHub 专用后端 / gitee_v5 家族）。
-
-    三种入口此前各写一份同样的 dict；抽此处后新增字段只改一处（QA F2）。
-    """
-    return {
-        "action": "opened",
-        "issue": {"number": issue_num, "title": title, "user": dict(user)},
-        "repository": {"full_name": f"{owner}/{repo}"},
-        "sender": dict(user),
-    }
-
-
-def _nested_issue_payload(owner: str, repo: str, issue_num, title: str,
-                          assignee_login: str) -> dict:
-    """嵌套 issue 载荷（object_kind=issue：GitCode 专用后端 / gitlab_v4 方言）。"""
-    return {
-        "object_kind": "issue",
-        "object_attributes": {"iid": issue_num, "title": title, "action": "open"},
-        "project": {"path_with_namespace": f"{owner}/{repo}"},
-        "user": {"username": assignee_login} if assignee_login else {},
-    }
-
-
-def _internal_issue_trigger_contract(provider: str, owner: str, repo: str,
-                                    issue_num, title: str, assignee_login: str):
-    """内部同步触发（建单直调 run_pipeline）按**平台卡**构造载荷与事件头（D3）。
-
-    返回 (payload, headers)。payload 形态与对应平台真实 webhook 一致，使事件
-    ``source`` 记为真实 provider（此前 Gitee/GitLab 统一落 GitCode 头 → source=gitcode）。
-
-    - 专用后端（gitcode/github/gitlab）：沿用各自历史载荷形态；
-    - 纯配卡后端（gitee 等 GenericBackend）：按 ``card.webhook_dialect`` 取形态
-      （github_web=平铺 / gitee_v5=平铺 / gitlab_v4=嵌套 object_kind）。
-    """
-    from src.kernel.repo_key import parse_repo_key as _prk
-    _provider = provider or (_prk(f"{owner}/{repo}")[0] if owner or repo else "")
-    try:
-        from src.domains.runtime.vcs.platform_card import get_platform_card
-        _card = get_platform_card(_provider)
-    except (ImportError, AttributeError) as e:
-        # 代码不一致（模块/符号缺失）——与「该平台没建卡」不是一类，必须留痕
-        log.warning(f"_internal_issue_trigger_contract: platform card code mismatch "
-                    f"for provider={_provider!r} ({type(e).__name__}: {e!r}); "
-                    f"falling back to default event header")
-        _card = None
-    except Exception as e:
-        # 预期面：未登记/未建卡的 provider（get_platform_card 返回 None 或抛校验错）
-        log.warning(f"_internal_issue_trigger_contract: no usable platform card for "
-                    f"provider={_provider!r} ({type(e).__name__}: {e!r}); "
-                    f"falling back to default event header")
-        _card = None
-    _header_key = getattr(_card, "event_header", "") or f"X-{_provider.capitalize()}-Event"
-    _dialect = str(getattr(_card, "webhook_dialect", "") or "")
-
-    _user = {"login": assignee_login} if assignee_login else {}
-    # github_web：GitHub 平铺形态
-    if _dialect == "github_web":
-        payload = _flat_issue_payload(owner, repo, issue_num, title, _user)
-        headers = {"Content-Type": "application/json", _header_key: "issues"}
-    elif _dialect == "gitlab_v4":
-        payload = _nested_issue_payload(owner, repo, issue_num, title, assignee_login)
-        headers = {"Content-Type": "application/json", _header_key: "Issue Hook"}
-    else:
-        # gitee_v5：Gitee 真实 issue 载荷是平铺（action/issue/repository/sender）；
-        # GitCode 专用后端仍用 object_attributes 嵌套形态（其 backend 认该形态）。
-        try:
-            from src.domains.runtime.vcs.github import GitHubBackend as _GHB
-            from src.domains.runtime.vcs.dialects import GenericBackend as _GenericBackend
-            from src.domains.runtime.vcs.adapter import get_backend as _get_backend
-            _backend = _get_backend(_provider)
-        except (ImportError, AttributeError) as e:
-            # 代码不一致（后端类/工厂符号缺失）——载荷形态会静默退回嵌套分支，必须留痕
-            log.warning(f"_internal_issue_trigger_contract: backend code mismatch "
-                        f"for provider={_provider!r} ({type(e).__name__}: {e!r}); "
-                        f"falling back to nested issue payload")
-            _backend = None
-        except Exception as e:
-            # 预期面：未登记后端的 provider（按嵌套载荷兜底）
-            log.warning(f"_internal_issue_trigger_contract: no backend for "
-                        f"provider={_provider!r} ({type(e).__name__}: {e!r}); "
-                        f"falling back to nested issue payload")
-            _backend = None
-        # GitHub 专用类与 github 方言的纯配卡后端都吃平铺载荷；GitCode 专用类
-        # 仍用 object_attributes 嵌套形态（其 backend 认该形态）。
-        if isinstance(_backend, (_GHB, _GenericBackend)):
-            payload = _flat_issue_payload(owner, repo, issue_num, title, _user)
-            headers = {"Content-Type": "application/json", _header_key: "Issue Hook"}
-        else:
-            payload = _nested_issue_payload(owner, repo, issue_num, title, assignee_login)
-            headers = {"Content-Type": "application/json", _header_key: "issue_opened"}
-    # Issue #453：内部同步触发标记（跳过台账判定——同步触发是我们自己要开工）
-    payload["_grape_internal_trigger"] = True
-    return payload, headers
-
-
 async def create_task_via_issue(body: TaskCreateBody, user: dict = Depends(get_current_user_or_api_key)):
     """Task Center 新建任务：同步在 GitCode 仓库创建 Issue，并按既有流程建档。
 
@@ -5293,39 +5097,6 @@ async def create_task_via_issue(body: TaskCreateBody, user: dict = Depends(get_c
                     "problems": _pc_problems,
                     "trace_id": _precheck.get("trace_id") or _trace_id,
                 })
-        # Issue #6092 B：任务类型前缀 → 必要节点链约束路由。
-        # 显式 scene_id 缺必要节点时明确拒绝并给出满足链路的候选场景；自动路由
-        # （vod-auto/仓库默认）由下方场景选择阶段改派到满足链路的场景。
-        _route_info: dict = {}
-        try:
-            from src.domains.runtime.task_type_routing import (
-                check_scene_for_task, matching_scenes_for_task,
-            )
-            _task_route_check = check_scene_for_task(
-                body.title.strip(), _scene_for_precheck, repo_key)
-            _route_info = dict(_task_route_check)
-            if (_scene_is_explicit and _task_route_check.get("prefix")
-                    and not _task_route_check.get("ok")):
-                _suggest = matching_scenes_for_task(
-                    body.title.strip(), repo_key, _scene_for_precheck)
-                raise HTTPException(status_code=400, detail={
-                    "code": 400,
-                    "error_code": "task_type_scene_mismatch",
-                    "message": (
-                        f"任务类型 [{_task_route_check.get('prefix')}] 要求场景包含节点 "
-                        f"{', '.join(_task_route_check.get('required') or [])}，"
-                        f"所选场景缺少 {', '.join(_task_route_check.get('missing') or [])}；"
-                        "请改选满足节点链的场景，或显式指定 scene_id。"),
-                    "task_prefix": _task_route_check.get("prefix", ""),
-                    "required_nodes": _task_route_check.get("required", []),
-                    "missing_nodes": _task_route_check.get("missing", []),
-                    "suggested_scenes": _suggest,
-                    "trace_id": _trace_id,
-                })
-        except HTTPException:
-            raise
-        except Exception as _tr_err:  # noqa: BLE001 - 只读约束失败不阻断建单
-            log.warning(f"create_task: task-type routing check failed: {_tr_err}")
         # 拼接 Task Center 上传的附件到 issue body（Issue #648：拼装逻辑抽为可复用函数）
         _desc_with_attach = (body.description or "").strip()
         _pending_attachments = _attach_list(owner, rname, "pending")
@@ -5613,25 +5384,6 @@ async def create_task_via_issue(body: TaskCreateBody, user: dict = Depends(get_c
                         os.rename(_old_path, os.path.join(_new_dir, _fname))
                     except Exception as _e:
                         log.warning(f"attachment file rename failed: {_e}")
-            # Issue #5347：迁移完成后把正文里的 pending/ 链接回写为正式归档路径。
-            # 正文链接与列表接口统一经 _attach_url 生成，避免「文件已归档、正文仍指 pending」404。
-            try:
-                _archived_atts = _attach_list(owner, rname, str(issue_num),
-                                                expires=_ATTACH_SYNC_URL_EXPIRES)
-                if _archived_atts:
-                    _new_body = ((body.description or "").strip()
-                                 + _attachments_markdown_block(_archived_atts))
-                    from src.domains.runtime.vcs.api_client import VcsApiClient
-                    _vcs = VcsApiClient(_provider, api_token, owner, rname)
-                    # Issue #3349：VCS PATCH 是同步阻塞调用，卸载到工作线程，
-                    # 禁止在 async 路由内直接同步出站（与 :5491 多任务标记同口径）。
-                    await asyncio.to_thread(
-                        _vcs.update_issue_body, _native_issue_number(issue_num),
-                        _new_body, title=body.title.strip())
-                    log.info(f"attachment body links rewritten: {owner}/{rname}/#{issue_num} "
-                             f"({len(_archived_atts)} attachments)")
-            except Exception as _e:
-                log.warning(f"attachment body link rewrite failed {owner}/{rname}/#{issue_num}: {_e}")
     # Issue #4450：查重降级建单 → 后台补查重（延迟后跑一次 exclude VCS 探针；
     # 确认与既有单重复 → 自动关单 + 回链原单，未命中则降级建单就此成立）
     if _dedup_skipped and created:
@@ -5642,15 +5394,12 @@ async def create_task_via_issue(body: TaskCreateBody, user: dict = Depends(get_c
     #    选智能推荐（vod-auto）或留空 → 仓库无默认场景时不写 scene_id → issue_opened 走智能推荐
     #    Issue #415: 无显式场景且仓库配置默认场景（managed_repos.dev_scene）→ 回退写入，
     #    保证对话通道创建的 Issue 详情页「流水线场景」不显示 --。
-    _scene_written = ""
     try:
         from src.api.session_store import set_issue_scene
         from src.domains.runtime.engine.engine_select import _repo_user_id
         _scene_to_write = ""
-        _scene_written = ""
         if body.scene_id and body.scene_id != "vod-auto":
             _scene_to_write = body.scene_id
-            _route_info["mode"] = "explicit"
         else:
             # 无显式场景 → 仓库默认场景兜底（未配置则保持空，走智能推荐）
             try:
@@ -5659,26 +5408,6 @@ async def create_task_via_issue(body: TaskCreateBody, user: dict = Depends(get_c
             except Exception as _re:
                 log.warning(f"create_task: get_repo_scene failed: {_re}")
                 _scene_to_write = ""
-            # Issue #6092 B：任务类型前缀约束 → 默认场景不满足节点链时改派到
-            # 满足链路的场景（不废弃单据；显式场景已在建单前被严格校验）。
-            if _route_info.get("prefix"):
-                try:
-                    from src.domains.runtime.task_type_routing import select_scene_for_task
-                    _sel = select_scene_for_task(
-                        body.title.strip(), repo_key, _scene_to_write)
-                    _route_info["mode"] = _sel.get("mode") or "preferred"
-                    _route_info["matched_scenes"] = _sel.get("matched") or []
-                    if _sel.get("mode") == "auto_routed" and _sel.get("scene_id"):
-                        log.info(f"create_task: task-type [{_route_info.get('prefix')}] "
-                                 f"auto-route scene {_scene_to_write or '-'} -> {_sel['scene_id']}")
-                        _route_info["auto_routed_from"] = _scene_to_write or ""
-                        _scene_to_write = _sel["scene_id"]
-                    elif _sel.get("mode") == "no_match":
-                        log.warning(f"create_task: task-type [{_route_info.get('prefix')}] "
-                                    f"no scene contains nodes {_route_info.get('required')}; "
-                                    f"keep scene {_scene_to_write or '-'} for recommender")
-                except Exception as _trsel_err:  # noqa: BLE001
-                    log.warning(f"create_task: task-type scene select failed: {_trsel_err}")
         if _scene_to_write:
             # Issue #343 问题十一修复: issue_creator 必须是 GitCode/GitHub 登录名（external_login），
             # 不能用平台名 user["username"]——_repo_user_id 查的是 unified_user_mapping.gitcode_user
@@ -5692,7 +5421,6 @@ async def create_task_via_issue(body: TaskCreateBody, user: dict = Depends(get_c
                 repo_key, _scene_to_write, candidates=(_creator_login,),
                 preferred_uid=_repo_user_id(repo_key, issue_creator=_creator_login)) or None
             set_issue_scene(repo_key, f"#{issue_num}", _scene_to_write, scene_user_id=scene_uid)
-            _scene_written = _scene_to_write
             log.info(f"create_task: scene={_scene_to_write} set for #{issue_num} uid={scene_uid or 'preserve'}"
                      + ("" if (body.scene_id and body.scene_id != "vod-auto") else " (repo default fallback)"))
     except Exception as _e:
@@ -5742,12 +5470,16 @@ async def create_task_via_issue(body: TaskCreateBody, user: dict = Depends(get_c
         try:
             _marker = "\n\n---\n[multi-task-mode] 本任务启用多任务模式，将由 Issue Agent 自动判断是否拆分为子任务执行。"
             # Issue #3349：PATCH 是同步 VCS 调用，卸载到工作线程（否则多任务模式建单同样阻塞事件循环）
-            # A5/M-1（架构守护 PR #2854）：写链按平台卡分派，无平台名字面分支——
-            # 有卡 → 卡驱动写链（按卡派生 form/JSON/description）；无卡且未知平台 → GitCode 历史写链；
-            # 已知平台取卡失败 → 抛错（不回落到 GitCode 主机），由下方 WARNING 分支留痕。
-            await asyncio.to_thread(
-                _patch_issue_body_marker, api_token, _provider, owner, rname, issue_num,
-                (body.description or "") + _marker, repo_key)
+            if _is_github:
+                # Issue #343: GitHub 写操作走 bot token
+                await asyncio.to_thread(
+                    _patch_github_issue_body, api_token, owner, rname, issue_num,
+                    (body.description or "") + _marker)
+            else:
+                # Issue #343: GitCode 写操作走 bot token
+                await asyncio.to_thread(
+                    _patch_issue_body, api_token, owner, rname, issue_num,
+                    (body.description or "") + _marker)
         except HTTPException:
             raise  # reauth_required 需要传递给前端
         except Exception as _e:
@@ -5781,10 +5513,29 @@ async def create_task_via_issue(body: TaskCreateBody, user: dict = Depends(get_c
             # Issue #343/#649: pipeline 创建人 = 创建者 external_login（_creator_login），
             # 与 assignee 解耦——不传 assignee 时创建人字段仍正确，不再回填 assignee
             _assign = _creator_login or ""
-            # D3（Issue #5302）：内部同步触发按平台卡构造载荷/事件头——不再用
-            # 「GitHub vs 其余」二分（Gitee/GitLab 建单曾被记成 gitcode source）。
-            _pipe_payload, _pipe_headers = _internal_issue_trigger_contract(
-                _provider, owner, rname, issue_num, body.title.strip(), _assign)
+            if _is_github:
+                _pipe_payload = {
+                    "action": "opened",
+                    # D102-O 同族收口：issue number 原生保形（gitee 等平台为字符串
+                    # ident，int() 强转会炸同步触发——实弹 IKTVZQ）；流水线进程内
+                    # ident 链已字符串化（D102-G），此处直传原生形态
+                    "issue": {"number": issue_num, "title": body.title.strip(),
+                              "user": {"login": _assign} if _assign else {}},
+                    "repository": {"full_name": f"{owner}/{rname}"},
+                    "sender": {"login": _assign} if _assign else {},
+                }
+                _pipe_headers = {"Content-Type": "application/json", "X-GitHub-Event": "issues"}
+                # Issue #453：内部同步触发标记（同 GitCode 分支，跳过台账判定）
+                _pipe_payload["_grape_internal_trigger"] = True
+            else:
+                _pipe_payload = {
+                    "object_kind": "issue",
+                    "object_attributes": {"iid": issue_num, "title": body.title.strip(),
+                                          "action": "open"},
+                    "project": {"path_with_namespace": f"{owner}/{rname}"},
+                    "user": {"username": _assign} if _assign else {},
+                }
+                _pipe_headers = {"Content-Type": "application/json", "X-Gitcode-Event": "issue_opened"}
             # Issue #453：建单直发同步触发——payload 为内部构造，非 webhook 回流。
             # 该 issue 已入台账（建单入账），台账检查会命中并拦掉这次触发；
             # _grape_internal_trigger 标记让读侧跳过台账判定（同步触发是我们自己要开工，
@@ -5844,25 +5595,6 @@ async def create_task_via_issue(body: TaskCreateBody, user: dict = Depends(get_c
              "trigger_pipeline": bool(_trigger_pipeline),
              "message": ("任务已创建（挂单，未触发流水线）" if (created and not _trigger_pipeline)
                          else ("任务已创建，Issue 已同步" if created else "任务已创建（复用已有 Issue）"))}
-    # Issue #6092 B：建单响应回显实际路由场景 + 节点链 + 任务类型约束判定，
-    # 调用方无需再从事件/详情反查「到底落到了哪个场景」。
-    try:
-        from src.domains.runtime.task_type_routing import route_echo
-        _echo = route_echo(body.title.strip(), _scene_written, repo_key)
-        _resp["scene_id"] = _echo.get("scene_id", "")
-        _resp["node_chain"] = _echo.get("node_chain", [])
-        _resp["routing"] = {
-            "mode": (_route_info or {}).get("mode", "auto"),
-            "task_prefix": _echo.get("task_prefix", ""),
-            "required_nodes": _echo.get("required_nodes", []),
-            "missing_nodes": _echo.get("missing_nodes", []),
-            "constraint_ok": _echo.get("constraint_ok", True),
-            "auto_routed_from": (_route_info or {}).get("auto_routed_from", ""),
-        }
-        if (_route_info or {}).get("matched_scenes"):
-            _resp["routing"]["candidate_scenes"] = _route_info["matched_scenes"]
-    except Exception as _echo_err:  # noqa: BLE001 - 回显失败不影响建单结果
-        log.warning(f"create_task: route echo failed: {_echo_err}")
     # Issue #4450 Spec-3：降级建单的响应标记（dedup_skipped=true，验收 A2）
     if _dedup_skipped:
         _resp["dedup_skipped"] = True
@@ -5898,36 +5630,6 @@ def _attach_base_dir(owner: str, repo: str, issue_number) -> str:
     """附件本地存储目录（OBS 未启用时使用）：data/issue_attachments/{owner}/{repo}/{issue_number}/"""
     return os.path.join(WORKSPACE_DIR, "..", "data", "issue_attachments", owner, repo, str(issue_number))
 
-# 数值五源（架构闸 §9）：来源=本项目既有基线（本人已验证）。base 75088438b4
-# issues_center.py:5638/5697 既有 OBS 预签名口径同为 expires=7*24*3600（7 天签名有效期），
-# 本常量沿用同一归档 URL 有效期；超期由正文渲染时重签兜底。
-_ATTACH_URL_EXPIRES = 7 * 24 * 3600
-_ATTACH_STORAGE_UNSET = object()
-
-
-def _attach_url(owner: str, repo: str, issue_number, filename: str, *,
-                expires: int = _ATTACH_URL_EXPIRES,
-                storage=_ATTACH_STORAGE_UNSET) -> str:
-    """附件 URL 唯一生成入口（Issue #5347：正文渲染与列表接口同源）。
-
-    - OBS 启用：按统一对象键 ``{prefix}/issue_attachments/{owner}/{repo}/{issue_number}/{filename}``
-      签发临时 URL；
-    - 本地降级：``{browser_base}/static/issue_attachments/{owner}/{repo}/{issue_number}/{filename}``。
-
-    正文 markdown、``_attach_save`` 返回值和附件列表都只能经本函数取 URL，
-    禁止各自拼接路径（否则 pending/ 与归档目录口径会再次漂移）。
-    """
-    if storage is _ATTACH_STORAGE_UNSET:
-        from src.domains.runtime.storage import get_storage
-        storage = get_storage()
-    if storage:
-        key = _attach_obs_key(owner, repo, issue_number, filename)
-        return storage.temporary_url(key, expires=expires)
-    from src.domains.mgmt.public import get_browser_callback_url as _bcb
-    _base_url = (_bcb() or "").rstrip("/")
-    return f"{_base_url}/static/issue_attachments/{owner}/{repo}/{issue_number}/{filename}"
-
-
 def _attach_save(owner: str, repo: str, issue_number, filename: str, content: bytes) -> str:
     """保存附件。OBS 启用时上传到 OBS，否则写本地磁盘。返回可访问 URL。"""
     from src.domains.runtime.storage import get_storage
@@ -5935,7 +5637,7 @@ def _attach_save(owner: str, repo: str, issue_number, filename: str, content: by
     if storage:
         key = _attach_obs_key(owner, repo, issue_number, filename)
         storage.save_bytes(key, content)
-        url = _attach_url(owner, repo, issue_number, filename, storage=storage)
+        url = storage.temporary_url(key, expires=7 * 24 * 3600)  # 7 天签名有效期
         log.info(f"Attachment saved to OBS: {key} ({len(content)} bytes)")
         return url
     # 本地降级
@@ -5944,7 +5646,9 @@ def _attach_save(owner: str, repo: str, issue_number, filename: str, content: by
     fpath = os.path.join(attach_dir, filename)
     with open(fpath, "wb") as f:
         f.write(content)
-    return _attach_url(owner, repo, issue_number, filename, storage=None)
+    from src.domains.mgmt.public import get_browser_callback_url as _bcb
+    _base_url = (_bcb() or "").rstrip("/")
+    return f"{_base_url}/static/issue_attachments/{owner}/{repo}/{issue_number}/{filename}"
 
 def _attach_delete(owner: str, repo: str, issue_number, filename: str) -> bool:
     """删除单个附件。OBS 启用时删 OBS 对象，否则删本地文件。"""
@@ -5976,13 +5680,8 @@ def _attach_count(owner: str, repo: str, issue_number) -> int:
                    if os.path.isfile(os.path.join(attach_dir, f)))
     return 0
 
-def _attach_list(owner: str, repo: str, issue_number, *,
-                 expires: int = _ATTACH_URL_EXPIRES) -> list[dict]:
-    """列出附件。返回 [{filename, url, size, is_image}]。
-
-    ``expires`` 仅作用于 OBS 签名 URL：列表/上传用 7 天，Issue 正文永久链接用
-    ``_ATTACH_SYNC_URL_EXPIRES``（与 VCS 评论同步口径一致）。
-    """
+def _attach_list(owner: str, repo: str, issue_number) -> list[dict]:
+    """列出附件。返回 [{filename, url, size, is_image}]。"""
     from src.domains.runtime.storage import get_storage
     storage = get_storage()
     if storage:
@@ -5997,14 +5696,16 @@ def _attach_list(owner: str, repo: str, issue_number, *,
             ext = os.path.splitext(fname)[1].lower()
             result.append({
                 "filename": fname,
-                "url": _attach_url(owner, repo, issue_number, fname,
-                                   expires=expires, storage=storage),
+                "url": storage.temporary_url(item["key"], expires=7 * 24 * 3600),
                 "size": item.get("size", 0),
                 "is_image": ext in _ATTACH_IMAGE_EXTS,
             })
         return result
-    # 本地降级（Issue #471 E1：附件 URL 是浏览器面地址——走 browser_callback_url）
+    # 本地降级
     attach_dir = _attach_base_dir(owner, repo, issue_number)
+    # Issue #471 E1：附件 URL 是浏览器面地址——走 browser_callback_url
+    from src.domains.mgmt.public import get_browser_callback_url as _bcb
+    _base_url = (_bcb() or "").rstrip("/")
     result = []
     if os.path.isdir(attach_dir):
         for fname in sorted(os.listdir(attach_dir)):
@@ -6014,227 +5715,11 @@ def _attach_list(owner: str, repo: str, issue_number, *,
             ext = os.path.splitext(fname)[1].lower()
             result.append({
                 "filename": fname,
-                "url": _attach_url(owner, repo, issue_number, fname, storage=None),
+                "url": f"{_base_url}/static/issue_attachments/{owner}/{repo}/{issue_number}/{fname}",
                 "size": os.path.getsize(fpath),
                 "is_image": ext in _ATTACH_IMAGE_EXTS,
             })
     return result
-
-_ATTACH_HTTP_URL_RE = re.compile(r"https?://[^\s)\]<>\"']+")
-_ATTACH_PATH_PENDING_RE = re.compile(
-    r"/issue_attachments/(?P<owner>[^/\s)\]?#]+)/(?P<repo>[^/\s)\]?#]+)/pending/"
-    r"(?P<fname>[^/\s)\]?#]+)")
-_ATTACH_PATH_REL_PENDING_RE = re.compile(
-    r"/static/issue_attachments/(?P<owner>[^/\s)\]?#]+)/(?P<repo>[^/\s)\]?#]+)/pending/"
-    r"(?P<fname>[^/\s)\]?#]+)")
-
-
-def rewrite_pending_attachment_urls(body_text: str, owner: str, repo: str,
-                                    issue_number, *,
-                                    expires: int = _ATTACH_URL_EXPIRES) -> str:
-    """把正文中旧 ``pending/`` 附件链接回写为正式归档路径（Issue #5347）。
-
-    覆盖两种历史形态：
-    - OBS 签名 URL（``https://…/issue_attachments/{owner}/{repo}/pending/{file}?…``）；
-    - 平台静态相对/绝对 URL（``…/static/issue_attachments/{owner}/{repo}/pending/{file}``）。
-
-    目标 URL 一律经 `_attach_url` 生成，与附件列表同源；非目标仓库/已归档链接原样保留。
-    """
-    if not body_text:
-        return body_text or ""
-
-    def _same_repo(m) -> bool:
-        return m.group("owner") == owner and m.group("repo") == repo
-
-    def _repl_http(m):
-        url = m.group(0)
-        try:
-            from urllib.parse import urlparse
-            path = urlparse(url).path
-        except Exception:
-            return url
-        pm = _ATTACH_PATH_PENDING_RE.search(path)
-        if not pm or not _same_repo(pm):
-            return url
-        return _attach_url(owner, repo, issue_number, pm.group("fname"), expires=expires)
-
-    rewritten = _ATTACH_HTTP_URL_RE.sub(_repl_http, body_text)
-
-    def _repl_rel(m):
-        if not _same_repo(m):
-            return m.group(0)
-        # 与 _repl_http / 附件列表同源：一律经 _attach_url，禁止手拼相对路径
-        return _attach_url(owner, repo, issue_number, m.group("fname"),
-                           expires=expires)
-
-    return _ATTACH_PATH_REL_PENDING_RE.sub(_repl_rel, rewritten)
-
-
-_ATTACH_BODY_REPAIR_SEEN: set = set()
-_ATTACH_BODY_REPAIR_INFLIGHT: set = set()
-_ATTACH_BODY_REPAIR_LOCK = threading.Lock()
-# 数值五源（架构闸 §9）：来源=本项目既有基线（同值先例，本人已验证）。base 75088438b4
-# issues_center.py:1639 _FAILED_RECONCILE_MAX_SCAN 同为 5000 的「扫描上界」policy bound——
-# 单进程全量 issue 量级上界；超出整体 clear 重算，代价可忽略。
-_ATTACH_BODY_REPAIR_MAX = 5000
-
-
-def _attach_repair_reserve(key) -> bool:
-    """占用一次回写尝试（seen 中已成功/正在进行 → 不再重复）。"""
-    with _ATTACH_BODY_REPAIR_LOCK:
-        if key in _ATTACH_BODY_REPAIR_SEEN or key in _ATTACH_BODY_REPAIR_INFLIGHT:
-            return False
-        if len(_ATTACH_BODY_REPAIR_SEEN) > _ATTACH_BODY_REPAIR_MAX:
-            _ATTACH_BODY_REPAIR_SEEN.clear()
-        _ATTACH_BODY_REPAIR_INFLIGHT.add(key)
-        return True
-
-
-def _attach_repair_finish(key, done: bool) -> None:
-    """释放占用；只有「确认无需/回写成功」才记 seen，瞬时失败下次可重试。"""
-    with _ATTACH_BODY_REPAIR_LOCK:
-        _ATTACH_BODY_REPAIR_INFLIGHT.discard(key)
-        if done:
-            _ATTACH_BODY_REPAIR_SEEN.add(key)
-
-
-def repair_issue_pending_attachment_links(repo_key: str, owner: str, repo: str,
-                                          issue_number, provider: str = "",
-                                          token: str = "") -> bool:
-    """历史 Issue 正文 ``pending/`` 链接一次性回写（Issue #5347 兼容兜底）。
-
-    每个 ``(repo_key, issue)`` 仅在「确认无需/回写成功」后进程内短路；无凭据、
-    读失败、写失败属瞬时/外部条件缺失，不记 seen，下次仍可重试（线程安全）。
-    """
-    _key = (str(repo_key or ""), str(issue_number or ""))
-    if not _key[1] or not _attach_repair_reserve(_key):
-        return False
-    _done = False
-    try:
-        _prov = provider
-        if not _prov:
-            from src.kernel.repo_key import parse_repo_key
-            _prov = parse_repo_key(repo_key)[0]
-        _token = token
-        if not _token:
-            from src.domains.mgmt.public import get_repo_token_with_refresh
-            _token = get_repo_token_with_refresh(repo_key) or ""
-        if not _token:
-            return False
-        from src.domains.runtime.vcs.api_client import VcsApiClient, _native_issue_number
-        _num = _native_issue_number(issue_number)
-        client = VcsApiClient(_prov, _token, owner, repo)
-        cur = client.get_issue(_num)
-        if not isinstance(cur, dict) or "error" in cur:
-            return False
-        _body = str(cur.get("body") or cur.get("description") or "")
-        if not _body or "pending/" not in _body:
-            _done = True
-            return False
-        _new = rewrite_pending_attachment_urls(
-            _body, owner, repo, issue_number, expires=_ATTACH_SYNC_URL_EXPIRES)
-        if _new == _body:
-            _done = True
-            return False
-        _resp = client.update_issue_body(_num, _new, title=str(cur.get("title") or ""))
-        if isinstance(_resp, dict) and "error" in _resp:
-            return False
-        _done = True
-        log.info(f"attachment body links repaired: {owner}/{repo}/#{issue_number}")
-        return True
-    except Exception as e:
-        log.warning(f"attachment body link repair failed {owner}/{repo}/#{issue_number}: {e}")
-        return False
-    finally:
-        _attach_repair_finish(_key, _done)
-
-
-_PENDING_REDIRECT_CACHE: dict = {}
-_PENDING_REDIRECT_LOCK = threading.Lock()
-# 数值五源（架构闸 §9）：MISS=30s 来源=既有基线（本人已验证，base 75088438b4
-# issues_center.py:4097 DEDUP_RECHECK_DELAY_SEC 缺省 30s 同值）；HIT=3600s 来源=
-# 本项目实测（evidence-v2/numeric_measurements.md 实验 4）。实测：命中缓存
-# 0.001ms vs 冷路径全量重扫 0.553ms（本地 50 归档目录，n=100/200，约 500 倍）；
-# 命中说明重定向目标已稳定，3600s 避免同一旧链接每次正文渲染全量重算——实测
-# 方向性支持（OBS 枚举模式成本更高，本地数字为收益下界，OBS 未测）。
-_PENDING_REDIRECT_TTL_HIT = 3600.0
-_PENDING_REDIRECT_TTL_MISS = 30.0
-
-
-def _pending_redirect_cache_get(key):
-    _now = time.time()
-    with _PENDING_REDIRECT_LOCK:
-        _hit = _PENDING_REDIRECT_CACHE.get(key)
-        if _hit and (_now - _hit[0]) < _hit[2]:
-            return True, _hit[1]
-        if _hit:
-            _PENDING_REDIRECT_CACHE.pop(key, None)
-    return False, None
-
-
-# 重定向解析缓存条目上限。该值 UNDECIDED（登记见 docs/issue-5347/
-# pending-values.md「待决策数值」节）：需要单进程待解析 pending/ 链接
-# 并发量与每条内存占用的实测（当前每条 (key, (ts, url, ttl)) 量级 <256B，
-# 1024 条 ≈ 256KB 封顶，超出按插入序淘汰最旧一半）后定案；
-# 当前 1024 为临时工作值（2^10 常规档位，非 measured 值）。env 不可配：
-# 该缓存仅 302 兜底路径使用，非关键业务链。
-_PENDING_REDIRECT_CACHE_MAX = 1024
-
-
-def _pending_redirect_cache_put(key, target) -> None:
-    _ttl = _PENDING_REDIRECT_TTL_HIT if target else _PENDING_REDIRECT_TTL_MISS
-    with _PENDING_REDIRECT_LOCK:
-        _PENDING_REDIRECT_CACHE[key] = (time.time(), target, _ttl)
-        if len(_PENDING_REDIRECT_CACHE) > _PENDING_REDIRECT_CACHE_MAX:
-            # 按插入序淘汰最旧一半（OrderedDict 语义），与注释声明一致。
-            for _k in list(_PENDING_REDIRECT_CACHE)[:len(_PENDING_REDIRECT_CACHE) // 2]:
-                _PENDING_REDIRECT_CACHE.pop(_k, None)
-
-
-def resolve_pending_attachment_redirect(owner: str, repo: str, filename: str):
-    """解析旧 ``pending/{filename}`` 链接对应的正式归档 URL（历史链接 302 兜底）。
-
-    文件名是 UUID，跨归档目录唯一；按 repo 级前缀枚举（OBS）或扫描本地
-    ``owner/repo/<issue_number>/`` 目录定位，命中返回正式 URL，否则 None。
-    结果按 ``(owner, repo, filename)`` 做有界 TTL 缓存（命中 1h / 未命中 30s），
-    避免每次旧链接请求都全量枚举 OBS 前缀。找不到返回 None，调用方回落静态 404。
-    """
-    _fname = str(filename or "").strip()
-    if not _fname or "/" in _fname or _fname in (".", ".."):
-        return None
-    _ck = (owner, repo, _fname)
-    _cached, _target = _pending_redirect_cache_get(_ck)
-    if _cached:
-        return _target
-    _target = None
-    try:
-        from src.domains.runtime.storage import get_storage
-        storage = get_storage()
-        if storage:
-            prefix_key = _attach_obs_key(owner, repo, "", "").rstrip("/") + "/"
-            for key in storage.list_keys(prefix_key):
-                if not key.endswith("/" + _fname):
-                    continue
-                _dir = key.rsplit("/", 2)[-2]
-                if _dir == "pending":
-                    continue
-                _target = _attach_url(owner, repo, _dir, _fname, storage=storage)
-                break
-        else:
-            base_dir = _attach_base_dir(owner, repo, "")
-            if os.path.isdir(base_dir):
-                for _dir in sorted(os.listdir(base_dir)):
-                    if _dir == "pending":
-                        continue
-                    if os.path.isfile(os.path.join(base_dir, _dir, _fname)):
-                        _target = _attach_url(owner, repo, _dir, _fname, storage=None)
-                        break
-    except Exception as e:
-        log.warning(f"resolve pending attachment redirect failed {owner}/{repo}/{_fname}: {e}")
-        return None
-    _pending_redirect_cache_put(_ck, _target)
-    return _target
-
 
 def _attachments_markdown_block(attachments) -> str:
     """Issue #648：把附件清单拼为「## 附件」markdown 链接清单（GitCode 同步过渡方案）。
@@ -6286,9 +5771,9 @@ def sync_issue_attachment_comment(repo_key: str, issue_number, attachment: dict)
                     from urllib.parse import urlparse
                     _safe_name = urlparse(_url).path.rsplit("/", 1)[-1]
                     if _safe_name:
-                        _att["url"] = _attach_url(
-                            owner, rname, issue_number, _safe_name,
-                            expires=_ATTACH_SYNC_URL_EXPIRES, storage=_storage)
+                        _att["url"] = _storage.temporary_url(
+                            _attach_obs_key(owner, rname, issue_number, _safe_name),
+                            expires=_ATTACH_SYNC_URL_EXPIRES)
             except Exception as e:
                 log.warning(f"attachment sync comment long-url resign failed "
                             f"repo={repo_key} #{issue_number}: {e}")
@@ -7208,27 +6693,57 @@ def _collect_issue_media_attachments(owner: str, repo: str, issue_number, texts,
 # 匿名直链 401，任务装配拿不到关键输入。本组函数补齐非媒体附件的解析、转存、
 # 幂等（file_key + comment_id 决定文件名）与失败回执。
 _COMMENT_ATTACHMENT_FILENAME_PREFIX = "user-comment-attachment-"
+_COMMENT_ATTACHMENT_LINK_RE = re.compile(
+    r"https://gitcode\.com/user-attachments/[^\s\)\"'<>]+")
 # 落盘扩展名白名单沿用上传附件允许集，但排除 .html（评论者可控内容进公开静态目录的 XSS 面）。
 _COMMENT_ATTACHMENT_ALLOWED_EXTS = _ATTACH_ALL_EXTS - {".html"}
-# 结构化元数据清单（Issue #5316 QA Spec#2）：独立对象键，不混入 issue 附件清单。
-_COMMENT_ATTACHMENT_META_OBJECT = "issue_comment_attachment_meta"
+_COMMENT_ATTACHMENT_CT_EXT = {
+    "text/markdown": ".md", "text/plain": ".txt", "text/csv": ".csv",
+    "application/pdf": ".pdf", "application/zip": ".zip",
+    "application/json": ".json", "application/xml": ".xml",
+    "application/x-yaml": ".yaml", "text/yaml": ".yaml",
+}
+
+
+def _parse_user_attachment_url(url: str) -> dict | None:
+    """Issue #5316：从单条 user-attachments URL 解析 file_key / original_name。
+
+    覆盖 ``files/<file_key>/<name>`` 与 ``assets/<id>/<hash>/<name>`` 形态；
+    忽略 query/fragment。非 user-attachments 域或残缺路径返回 None。
+    """
+    from urllib.parse import urlsplit, unquote
+    try:
+        parts = urlsplit(url or "")
+    except Exception:
+        return None
+    if (parts.netloc or "").lower() != "gitcode.com":
+        return None
+    segs = [s for s in (parts.path or "").split("/") if s]
+    if len(segs) < 4 or segs[0] != "user-attachments" or segs[1] not in ("files", "assets"):
+        return None
+    original_name = unquote(segs[-1])
+    key_segs = segs[2:-1]
+    if not key_segs or not original_name:
+        return None
+    return {
+        "url": url,
+        "file_key": "-".join(key_segs),
+        "original_name": original_name,
+        "source_kind": segs[1],
+    }
 
 
 def parse_comment_attachment_links(text: "str | None") -> list[dict]:
     """Issue #5316：解析评论正文中的 user-attachments 链接为 file_key + original_name。
 
-    统一复用 api_client 的 URL 提取与解析（单一事实源）；去重键为
-    (file_key, original_name)（同一评论重复贴同一链接只保留一条），保序。
+    去重键为 (file_key, original_name)（同一评论重复贴同一链接只保留一条），保序。
     """
     if not text:
         return []
-    from src.domains.runtime.vcs.api_client import (
-        extract_gitcode_user_attachment_urls, parse_gitcode_user_attachment,
-    )
     out: list[dict] = []
     seen: set = set()
-    for url in extract_gitcode_user_attachment_urls(str(text)):
-        info = parse_gitcode_user_attachment(url)
+    for url in _COMMENT_ATTACHMENT_LINK_RE.findall(str(text)):
+        info = _parse_user_attachment_url(url)
         if not info:
             continue
         key = (info["file_key"], info["original_name"])
@@ -7241,102 +6756,36 @@ def parse_comment_attachment_links(text: "str | None") -> list[dict]:
 
 def _comment_attachment_ext(original_name: str, content_type: str = "") -> str:
     """Issue #5316：取评论附件落盘扩展名，仅接受白名单；非法返回空串（拒绝落盘）。"""
-    from src.domains.runtime.vcs.api_client import _attachment_ext
-    return _attachment_ext(original_name, content_type,
-                           allowed_exts=_COMMENT_ATTACHMENT_ALLOWED_EXTS)
+    ext = os.path.splitext(original_name or "")[1].lower()
+    if ext in _COMMENT_ATTACHMENT_ALLOWED_EXTS:
+        return ext
+    ct = (content_type or "").split(";")[0].strip().lower()
+    ct_ext = _COMMENT_ATTACHMENT_CT_EXT.get(ct)
+    if ct_ext in _COMMENT_ATTACHMENT_ALLOWED_EXTS:
+        return ct_ext
+    return ""
 
 
 def _comment_attachment_filename(comment_id: str, file_key: str, original_name: str,
                                  ext: str) -> str:
-    """Issue #5316：确定性文件名——完整幂等键的短哈希防截断碰撞，重复拉取即命中。"""
-    import hashlib
-    _full = "\x00".join((str(comment_id or ""), str(file_key or ""), str(original_name or "")))
-    _digest = hashlib.sha256(_full.encode("utf-8")).hexdigest()[:8]
+    """Issue #5316：确定性文件名——幂等键 (file_key + comment_id) 内嵌，重复拉取即命中。"""
     cid = re.sub(r"[^A-Za-z0-9_.-]", "_", str(comment_id or "0"))[:48]
     fkey = re.sub(r"[^A-Za-z0-9_.-]", "_", str(file_key or "0"))[:48]
     stem = os.path.splitext(original_name or "")[0]
     stem = re.sub(r"[^A-Za-z0-9_.-]", "_", stem)[:60] or "attachment"
-    return f"{_COMMENT_ATTACHMENT_FILENAME_PREFIX}{cid}-{fkey}-{stem}-{_digest}{ext}"
+    return f"{_COMMENT_ATTACHMENT_FILENAME_PREFIX}{cid}-{fkey}-{stem}{ext}"
 
 
 def _comment_attachment_proxy_url(owner: str, repo: str, source_url: str) -> str:
-    """Issue #5316：转存失败时的平台代理只读临时地址（短 TTL 签名，见 issues 路由）。"""
+    """Issue #5316：转存失败时的平台代理只读临时地址（内部只读代理，见 issues 路由）。"""
     from urllib.parse import quote
-    from src.domains.runtime.vcs.api_client import sign_comment_attachment_proxy
     try:
         from src.domains.mgmt.public import get_browser_callback_url
         base = (get_browser_callback_url() or "").rstrip("/")
     except Exception:
         base = ""
-    try:
-        exp, sig = sign_comment_attachment_proxy(owner, repo, source_url or "")
-    except Exception as e:
-        # 签名失败不产出裸 URL（避免未签名端点被复用），代理地址直接缺席。
-        log.warning(f"comment attachment proxy sign failed: {e}")
-        return ""
     return (f"{base}/api/issues/{owner}/{repo}/comment-attachments/proxy"
-            f"?url={quote(source_url or '', safe='')}&exp={exp}&sig={sig}")
-
-
-def _comment_attachment_meta_key(owner: str, repo: str, issue_number) -> str:
-    """Issue #5316：评论附件结构化元数据的对象键（独立前缀，不混入附件目录）。"""
-    from src.kernel.config import OBS_PREFIX
-    prefix = (OBS_PREFIX or "").strip("/")
-    return f"{prefix}/{_COMMENT_ATTACHMENT_META_OBJECT}/{owner}/{repo}/{issue_number}.json"
-
-
-def _load_comment_attachment_meta(owner: str, repo: str, issue_number) -> dict:
-    """Issue #5316：读取评论附件元数据清单；缺失/损坏一律降级为空（不阻塞装配）。"""
-    import json as _json
-    raw = None
-    try:
-        from src.domains.runtime.storage import get_storage
-        storage = get_storage()
-        if storage:
-            raw = storage.read_bytes(_comment_attachment_meta_key(owner, repo, issue_number))
-        else:
-            path = os.path.join(WORKSPACE_DIR, "..", "data", _COMMENT_ATTACHMENT_META_OBJECT,
-                                owner, repo, str(issue_number) + ".json")
-            if os.path.isfile(path):
-                with open(path, "rb") as f:
-                    raw = f.read()
-    except Exception as e:
-        log.warning(f"comment attachment meta read failed {owner}/{repo}/#{issue_number}: {e}")
-        return {}
-    if not raw:
-        return {}
-    try:
-        data = _json.loads(raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else raw)
-    except Exception:
-        return {}
-    entries = data.get("entries") if isinstance(data, dict) else None
-    return entries if isinstance(entries, dict) else {}
-
-
-def _save_comment_attachment_meta(owner: str, repo: str, issue_number, entries: dict) -> None:
-    """Issue #5316：写回评论附件元数据清单（best-effort，失败仅告警）。"""
-    import json as _json
-    try:
-        payload = _json.dumps({"entries": entries}, ensure_ascii=False,
-                              sort_keys=True).encode("utf-8")
-        from src.domains.runtime.storage import get_storage
-        storage = get_storage()
-        if storage:
-            storage.save_bytes(_comment_attachment_meta_key(owner, repo, issue_number), payload)
-        else:
-            path = os.path.join(WORKSPACE_DIR, "..", "data", _COMMENT_ATTACHMENT_META_OBJECT,
-                                owner, repo, str(issue_number) + ".json")
-            os.makedirs(os.path.dirname(path), exist_ok=True)
-            with open(path, "wb") as f:
-                f.write(payload)
-    except Exception as e:
-        log.warning(f"comment attachment meta write failed {owner}/{repo}/#{issue_number}: {e}")
-
-
-def _comment_attachment_meta_id(entry: dict) -> tuple:
-    """Issue #5316：元数据条目的幂等键（完整 comment_id + file_key + original_name）。"""
-    return (str(entry.get("comment_id") or ""), str(entry.get("file_key") or ""),
-            str(entry.get("original_name") or ""))
+            f"?url={quote(source_url or '', safe='')}")
 
 
 def _comment_id_of(comment) -> str:
@@ -7355,102 +6804,13 @@ def _comment_body_of(comment) -> str:
     return str(comment.get("body") or comment.get("note") or comment.get("content") or "")
 
 
-def _comment_attachment_failed(owner: str, repo: str, item: dict, reason: str) -> dict:
-    """Issue #5316：构造统一失败回执项（消除四处重复 failed dict 字面量）。"""
-    return {
-        "url": item.get("url", ""),
-        "comment_id": item.get("comment_id", ""),
-        "reason": reason,
-        "proxy_url": _comment_attachment_proxy_url(owner, repo, item.get("url", "")),
-    }
-
-
-def _comment_attachment_ok_item(entry: dict, url: str, size, reused: bool = False) -> dict:
-    """Issue #5316：构造统一成功项，回传结构化关联元数据（issue/评论/file_key/原名）。"""
-    item = {
-        "filename": entry.get("filename", ""),
-        "url": url,
-        "size": size,
-        "kind": "file",
-        "comment_id": entry.get("comment_id", ""),
-        "file_key": entry.get("file_key", ""),
-        "original_name": entry.get("original_name", ""),
-        "source_url": entry.get("source_url", ""),
-    }
-    if reused:
-        item["reused"] = True
-    return item
-
-
-def _transfer_comment_attachment(client, owner: str, repo: str, issue_number,
-                                 p: dict, existing: dict, entry: dict) -> dict:
-    """Issue #5316：单个评论附件的下载/保存编排（主函数只负责遍历与汇总）。
-
-    返回 {"skip": True} 表示媒体交由 #1748；{"failed": {...}} 表示显式失败回执；
-    {"ok": {...}, "entry": {...}} 表示成功/复用及更新后的结构化元数据条目。
-    """
-    from src.domains.runtime.vcs.api_client import (
-        USER_ATTACHMENT_IMAGE_EXTS, USER_ATTACHMENT_VIDEO_EXTS,
-        USER_ATTACHMENT_MAX_SIZE, USER_ATTACHMENT_TIMEOUT,
-    )
-    _raw_ext = os.path.splitext(p["original_name"] or "")[1].lower()
-    if _raw_ext in USER_ATTACHMENT_IMAGE_EXTS or _raw_ext in USER_ATTACHMENT_VIDEO_EXTS:
-        # 媒体附件由 Issue #1748 媒体链路转存，避免同源重复落盘。
-        return {"skip": True}
-    if _raw_ext and _raw_ext not in _COMMENT_ATTACHMENT_ALLOWED_EXTS:
-        # 显式非法扩展名（.html/.php/.js 等）直接拒绝，不下发外部内容。
-        return {"failed": _comment_attachment_failed(owner, repo, p, "unsupported file type")}
-
-    ext = _comment_attachment_ext(p["original_name"])
-    dl = None
-    if not ext and not entry.get("filename"):
-        # Issue #5316 Spec#3：无扩展名时先下载，按响应 Content-Type 判定合法文档类型。
-        dl = client.download_user_attachment_file(
-            p["url"], max_size=USER_ATTACHMENT_MAX_SIZE, timeout=USER_ATTACHMENT_TIMEOUT)
-        if "error" in (dl or {}):
-            return {"failed": _comment_attachment_failed(owner, repo, p, str(dl.get("error")))}
-        ext = _comment_attachment_ext(p["original_name"], dl.get("content_type"))
-        if not ext:
-            return {"failed": _comment_attachment_failed(
-                owner, repo, p, "unsupported file type")}
-
-    filename = entry.get("filename") or _comment_attachment_filename(
-        p["comment_id"], p["file_key"], p["original_name"], ext)
-    _base = {"filename": filename, "comment_id": p["comment_id"],
-             "file_key": p["file_key"], "original_name": p["original_name"],
-             "issue_number": str(issue_number), "source_url": p["url"]}
-    if filename in existing:
-        _att = existing[filename]
-        entry.update(_base)
-        entry["size"] = _att.get("size", 0)
-        return {"ok": _comment_attachment_ok_item(
-            entry, _att.get("url", ""), _att.get("size", 0), reused=True), "entry": entry}
-
-    if not ext:
-        ext = os.path.splitext(filename)[1].lower()
-    if dl is None:
-        dl = client.download_user_attachment_file(
-            p["url"], max_size=USER_ATTACHMENT_MAX_SIZE, timeout=USER_ATTACHMENT_TIMEOUT)
-        if "error" in (dl or {}):
-            return {"failed": _comment_attachment_failed(owner, repo, p, str(dl.get("error")))}
-    try:
-        url = _attach_save(owner, repo, issue_number, filename, dl["content"])
-    except Exception as e:
-        return {"failed": _comment_attachment_failed(owner, repo, p, f"save failed: {e}")}
-    entry.update(_base)
-    entry["size"] = dl.get("size", len(dl.get("content") or b""))
-    entry["saved_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-    return {"ok": _comment_attachment_ok_item(entry, url, entry["size"]), "entry": entry}
-
-
 def _collect_issue_comment_file_attachments(owner: str, repo: str, issue_number,
                                             comments, repo_key: str = "") -> dict:
     """Issue #5316：评论内非媒体 user-attachments 鉴权下载 + 转存 + issue/comment 关联。
 
-    - 解析/扩展名复用 api_client 单一事实源；无扩展名附件按 Content-Type 判定。
-    - 幂等/关联：结构化元数据清单按 (comment_id, file_key, original_name) 关联；
-      确定性文件名内嵌完整幂等键的短哈希，避免截断碰撞。
-    - 失败：401/410/超时/保存失败均写入 failed（含平台代理只读临时地址），绝不静默。
+    - 幂等：文件名由 (comment_id, file_key) 确定性生成；命中已有附件直接复用，不重复下载。
+    - 关联：附件存放在 issue 目录（issue 关联），文件名内含 comment_id（评论关联）。
+    - 失败：401/410/超时/保存失败均写入 failed，并附平台代理只读临时地址，绝不静默。
     - 媒体扩展名交由 Issue #1748 媒体链路处理，本函数跳过，避免重复转存。
     """
     from src.domains.runtime.vcs.api_client import (
@@ -7483,8 +6843,6 @@ def _collect_issue_comment_file_attachments(owner: str, repo: str, issue_number,
         except Exception:
             existing_list = []
         existing = {a.get("filename"): a for a in existing_list if a.get("filename")}
-        entries = _load_comment_attachment_meta(owner, repo, issue_number)
-        meta_changed = False
 
         token = ""
         try:
@@ -7493,118 +6851,70 @@ def _collect_issue_comment_file_attachments(owner: str, repo: str, issue_number,
         except Exception:
             token = ""
         if not token:
-            result["failed"] = [
-                _comment_attachment_failed(owner, repo, p, "no repo token") for p in pairs]
+            for p in pairs:
+                result["failed"].append({
+                    "url": p["url"], "comment_id": p["comment_id"],
+                    "reason": "no repo token",
+                    "proxy_url": _comment_attachment_proxy_url(owner, repo, p["url"]),
+                })
             return result
 
         from src.domains.runtime.vcs.api_client import create_client
         client = create_client(repo_key, token)
         for p in pairs:
-            meta_key = "\x00".join((p["comment_id"], p["file_key"], p["original_name"]))
-            entry = entries.get(meta_key) if isinstance(entries.get(meta_key), dict) else {}
-            outcome = _transfer_comment_attachment(
-                client, owner, repo, issue_number, p, existing, entry)
-            if outcome.get("failed") is not None:
-                result["failed"].append(outcome["failed"])
-            elif outcome.get("ok") is not None:
-                entries[meta_key] = outcome["entry"]
-                meta_changed = True
-                result["ok"].append(outcome["ok"])
-        if meta_changed:
-            _save_comment_attachment_meta(owner, repo, issue_number, entries)
-        # 架构闸 C3（Issue #5316）：转存结果补审计留痕——复用统一 log_audit 入口
-        # （与 issue_status_failed_backfill 同款局部 import 形态），成功/失败逐项可追溯。
-        try:
-            from src.domains.mgmt.public import log_audit
-            log_audit("issue_comment_attachment_transfer",
-                      detail={
-                          "repo_key": repo_key,
-                          "issue_number": str(issue_number),
-                          "ok": [{"comment_id": it.get("comment_id", ""),
-                                  "file_key": it.get("file_key", ""),
-                                  "filename": it.get("filename", ""),
-                                  "size": it.get("size", 0)} for it in result["ok"]],
-                          "failed": [{"comment_id": it.get("comment_id", ""),
-                                      "file_key": it.get("file_key", ""),
-                                      "url": it.get("url", ""),
-                                      "reason": str(it.get("reason", ""))}
-                                     for it in result["failed"]],
-                          "error": str(result.get("error") or ""),
-                      })
-        except Exception as _ae:
-            log.warning(f"comment attachment transfer audit failed: {_ae}")
+            _raw_ext = os.path.splitext(p["original_name"] or "")[1].lower()
+            if _raw_ext in USER_ATTACHMENT_IMAGE_EXTS or _raw_ext in USER_ATTACHMENT_VIDEO_EXTS:
+                # 媒体附件由 Issue #1748 媒体链路转存，避免同源重复落盘。
+                continue
+            ext = _comment_attachment_ext(p["original_name"])
+            if not ext:
+                result["failed"].append({
+                    "url": p["url"], "comment_id": p["comment_id"],
+                    "reason": "unsupported file type",
+                    "proxy_url": _comment_attachment_proxy_url(owner, repo, p["url"]),
+                })
+                continue
+            filename = _comment_attachment_filename(
+                p["comment_id"], p["file_key"], p["original_name"], ext)
+            if filename in existing:
+                _att = existing[filename]
+                result["ok"].append({
+                    "filename": filename, "url": _att.get("url", ""),
+                    "size": _att.get("size", 0), "kind": "file",
+                    "comment_id": p["comment_id"], "source_url": p["url"],
+                    "reused": True,
+                })
+                continue
+            dl = client.download_user_attachment_file(
+                p["url"], max_size=USER_ATTACHMENT_MAX_SIZE, timeout=USER_ATTACHMENT_TIMEOUT)
+            if "error" in (dl or {}):
+                result["failed"].append({
+                    "url": p["url"], "comment_id": p["comment_id"],
+                    "reason": str(dl.get("error")),
+                    "proxy_url": _comment_attachment_proxy_url(owner, repo, p["url"]),
+                })
+                continue
+            try:
+                url = _attach_save(owner, repo, issue_number, filename, dl["content"])
+            except Exception as e:
+                result["failed"].append({
+                    "url": p["url"], "comment_id": p["comment_id"],
+                    "reason": f"save failed: {e}",
+                    "proxy_url": _comment_attachment_proxy_url(owner, repo, p["url"]),
+                })
+                continue
+            item = {
+                "filename": filename, "url": url,
+                "size": dl.get("size", len(dl.get("content") or b"")),
+                "kind": "file", "comment_id": p["comment_id"], "source_url": p["url"],
+            }
+            result["ok"].append(item)
+            existing[filename] = item
     except Exception as e:
         result["error"] = str(e)
         log.warning(f"_collect_issue_comment_file_attachments failed: "
                     f"{owner}/{repo}/{issue_number} -> {e}")
     return result
-
-
-def _comment_attachment_failure_receipt(owner: str, repo: str, issue_number,
-                                        repo_key: str, result: dict) -> None:
-    """Issue #5316 Spec#1：失败落事件记录 + 向 Issue 评论回执（幂等，不重复刷屏）。
-
-    事件以 (issue + 失败指纹) 为幂等键；仅在新写入事件时回评，已记录过则跳过。
-    """
-    import hashlib
-    import json as _json
-    failed = list(result.get("failed") or [])
-    err = str(result.get("error") or "")
-    if not failed and not err:
-        return
-    # 指纹只取稳定字段（url/comment_id/reason），排除会随生成时间变化的 proxy 签名。
-    fp_src = _json.dumps(
-        [{"url": f.get("url", ""), "comment_id": f.get("comment_id", ""),
-          "reason": f.get("reason", "")} for f in failed] + [err],
-        ensure_ascii=False, sort_keys=True)
-    fp = hashlib.sha256(fp_src.encode("utf-8")).hexdigest()[:16]
-    idem = f"comment-attachment-receipt:{issue_number}:{fp}"
-    try:
-        from src.domains.runtime.event_store import append_event
-        seq = append_event(
-            repo_key=repo_key, event_type="comment_attachment_receipt",
-            title="评论附件转存失败回执", issue_id=f"#{issue_number}",
-            source="platform", actor="grape_bot",
-            summary=f"{len(failed)} 个评论附件转存失败",
-            payload={"failed": failed, "collect_error": err},
-            status="completed", idempotency_key=idem)
-    except Exception as e:
-        log.warning(f"comment attachment receipt event failed {owner}/{repo}/"
-                    f"#{issue_number}: {e}")
-        return
-    if seq <= 0:
-        # 已记录过（负 seq=幂等命中）或写入失败 → 不重复回评。
-        return
-    try:
-        from src.domains.mgmt.public import get_gitcode_token
-        from src.domains.runtime.vcs.api_client import create_client
-        token = get_gitcode_token(repo_key=repo_key or f"gitcode:{owner}/{repo}") or ""
-        if not token:
-            return
-        lines = ["[Grape 平台] ⚠️ 评论附件转存失败回执", "",
-                 "以下评论附件无法转存，Agent 可能读不到内容，请重新上传或改为粘贴到正文/评论："]
-        for f in failed[:20]:
-            _u = str(f.get("url") or "")
-            if len(_u) > 120:
-                _u = _u[:117] + "..."
-            lines.append(f"- 评论 {f.get('comment_id') or '-'}：{_u}（原因：{f.get('reason')}）")
-            _proxy = f.get("proxy_url") or ""
-            if _proxy:
-                lines.append(f"  - 临时只读代理（短时有效）：{_proxy}")
-        if err:
-            lines.append(f"- 采集异常：{err}")
-        _num = issue_number
-        try:
-            _num = int(str(issue_number).lstrip("#"))
-        except Exception:
-            pass
-        create_client(repo_key or f"gitcode:{owner}/{repo}", token).post_issue_comment(
-            _num, "\n".join(lines))
-        log.info(f"comment attachment receipt posted {owner}/{repo}/#{issue_number} "
-                 f"failed={len(failed)}")
-    except Exception as e:
-        log.warning(f"comment attachment receipt comment failed {owner}/{repo}/"
-                    f"#{issue_number}: {e}")
 
 
 def _collect_issue_comment_files_all(owner: str, repo: str, issue_number,
@@ -7630,13 +6940,7 @@ def _collect_issue_comment_files_all(owner: str, repo: str, issue_number,
         log.warning(f"list comments for attachments failed: "
                     f"{owner}/{repo}/{issue_number} -> {e}")
         comments = []
-    result = _collect_issue_comment_file_attachments(owner, repo, issue_number, comments, repo_key)
-    try:
-        _comment_attachment_failure_receipt(
-            owner, repo, issue_number, repo_key or f"gitcode:{owner}/{repo}", result)
-    except Exception as e:
-        log.warning(f"comment attachment receipt failed {owner}/{repo}/#{issue_number}: {e}")
-    return result
+    return _collect_issue_comment_file_attachments(owner, repo, issue_number, comments, repo_key)
 
 """需求中心（Issues Center）领域逻辑（issues_center）。
 

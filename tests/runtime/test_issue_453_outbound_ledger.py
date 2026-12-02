@@ -219,21 +219,6 @@ def test_ttl_set_hits_before_insert():
         ol._TTL_SET[ol._ttl_key("gitcode", RK, "issue_comment", "99904")] = 9999999999.0
     assert ol.is_our_outbound("gitcode", RK, "issue_comment", "99904") is True
 
-def test_forget_invalidates_other_process_ttl_via_tombstone():
-    _clean()
-    import time as _t
-    key = ol._ttl_key("gitcode", RK, "issue_comment", "99906")
-    # 模拟另一个 worker 进程刚 record_outbound：其进程内 TTL 仍在，持久行由 forget 删除
-    with ol._TTL_LOCK:
-        _exp = _t.time() + ol._TTL_SECONDS
-        ol._TTL_SET[key] = _exp
-    assert ol.is_our_outbound("gitcode", RK, "issue_comment", "99906") is True
-    assert ol.forget_outbound("gitcode", RK, "issue_comment", "99906") == 0
-    # 该进程 TTL 未被本进程 forget 弹掉（模拟跨进程），但墓碑应让判定改判未命中
-    with ol._TTL_LOCK:
-        ol._TTL_SET[key] = _exp
-    assert ol.is_our_outbound("gitcode", RK, "issue_comment", "99906") is False
-
 def test_issue_opened_parent_task_exempt():
     _clean()
     ol.record_outbound("gitcode", RK, "issue", "8", issue_number="8")
@@ -661,69 +646,6 @@ def test_redispatch_normal_event_allows():
         except Exception:
             blocked = False  # 截断异常不算拦截
         assert not blocked, "normal event must not be 409-blocked"
-
-@pytest.mark.parametrize("reason", ["outbound_ledger_hit", "self_loop", "self_loop_path_b"])
-def test_redispatch_allows_internal_trigger_despite_skip_trace(reason):
-    """S31：平台内部触发（_grape_internal_trigger）的 issue_opened，历史留痕来自它自己
-    建单回投的回声 → 不得永久封死重派（现网 168773：4 次重派全 409 outbound_ledger_hit）。"""
-    _clean()
-    from src.domains.runtime.routes import events as ev
-    from fastapi import HTTPException
-    with db_lock:
-        c = db.cursor()
-        c.execute("INSERT INTO event_skipped (repo_key, issue_id, event_type, reason, detail) "
-                  "VALUES (?, '5', 'issue_opened', ?, '')", (RK, reason))
-        db.commit()
-    _payload = {
-        "object_kind": "issue",
-        "object_attributes": {"iid": 5, "title": "需求", "action": "open"},
-        "project": {"path_with_namespace": "test/i453led"},
-        "user": {"username": "realuser05"},
-        "_grape_internal_trigger": True,
-    }
-    _evt = {"seq": 3, "repo_key": RK, "issue_id": "5", "event_type": "issue_opened",
-            "status": "failed", "payload": json.dumps(_payload), "source": "gitcode",
-            "actor": "realuser05"}
-    with patch.object(ev, "_load_event", return_value=_evt), \
-         patch("src.api.deps.check_repo_access", return_value=None), \
-         patch("src.api.event_store.update_event_status", return_value=None), \
-         patch("src.domains.runtime.engine.service.requeue_task", side_effect=RuntimeError("stop-here")):
-        try:
-            ev.redispatch_event(3, user={"username": "admin"})
-            blocked = False
-        except HTTPException as e:
-            blocked = (e.status_code == 409)
-        except Exception:
-            blocked = False
-    assert not blocked, f"internal-trigger issue_opened must not be blocked by {reason} trace"
-
-def test_redispatch_blocked_for_non_internal_issue_opened_skip_trace():
-    """S31 反例：非内部触发的 issue_opened（真 webhook 投递）仍按留痕拦截，行为不变。"""
-    _clean()
-    from src.domains.runtime.routes import events as ev
-    from fastapi import HTTPException
-    with db_lock:
-        c = db.cursor()
-        c.execute("INSERT INTO event_skipped (repo_key, issue_id, event_type, reason, detail) "
-                  "VALUES (?, '5', 'issue_opened', 'outbound_ledger_hit', '')", (RK,))
-        db.commit()
-    _payload = {
-        "object_kind": "issue",
-        "object_attributes": {"iid": 5, "title": "需求", "action": "open"},
-        "project": {"path_with_namespace": "test/i453led"},
-        "user": {"username": "grape_bot"},
-    }
-    _evt = {"seq": 4, "repo_key": RK, "issue_id": "5", "event_type": "issue_opened",
-            "status": "failed", "payload": json.dumps(_payload), "source": "gitcode",
-            "actor": "grape_bot"}
-    with patch.object(ev, "_load_event", return_value=_evt), \
-         patch("src.api.deps.check_repo_access", return_value=None):
-        try:
-            ev.redispatch_event(4, user={"username": "admin"})
-            raised = False
-        except HTTPException as e:
-            raised = (e.status_code == 409)
-        assert raised, "non-internal issue_opened with skip trace must stay blocked"
 
 def _gh_comment_payload(cid: int, body="github comment", num=5, login="ghuser"):
     """GitHub issue_comment 事件原生形态：comment 顶层对象，无 object_attributes。"""

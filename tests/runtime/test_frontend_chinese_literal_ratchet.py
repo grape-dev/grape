@@ -26,10 +26,6 @@ en 模式回落 zh——英文用户直接看到中文。本守卫把各页面�
     Organizations 11→12 / ReposView 18→19 / SkillsView 179→186 / TemplatesView 34→35 /
     AdminPlatforms 1→22 均为 arch-weekly-11 刷新带入的存量，本批 diff 未触及这些
     文件，按「现状重刷、此后只减不增」如实入账，不视为本批新增。
-    现状重刷（2026-12-03，weekly-mys→dev 变基并集）：EventView 114→125 为
-    #4965/#5378 自循环清除与读数域 UI 的 zh 兜底串（键已同步
-    locales/{zh,en}/events.json；weekly-mys 侧原登记 124，并集后实测 125），
-    按「现状重刷、此后只减不增」如实入账。
 """
 import re
 from pathlib import Path
@@ -40,20 +36,12 @@ ZH = re.compile(r"['\"]([^'\"]*[\u4e00-\u9fff][^'\"]*)['\"]")
 # 2026-11-13 迁移后快照（只减不增）
 FROZEN = {
     "AccountView.vue": 102, "AdminView.vue": 1, "AgentView.vue": 0,
-    "AutopilotView.vue": 13, "ChatView.vue": 84, "DashboardView.vue": 122,
-    "EventView.vue": 127, "FeedbackDialog.vue": 36, "ImChannel.vue": 0,
+    "AutopilotView.vue": 13, "ChatView.vue": 80, "DashboardView.vue": 122,
+    "EventView.vue": 113, "FeedbackDialog.vue": 36, "ImChannel.vue": 0,
     "IssuesView.vue": 180, "KnowledgeView.vue": 11, "MyFeedback.vue": 0,
     "MyFeedbackDetail.vue": 0, "ObservabilityView.vue": 3, "Organizations.vue": 17,
     "Pipeline.vue": 5, "ReposView.vue": 19, "RuntimesView.vue": 19,
-    "SceneCard.vue": 7, "SceneMarket.vue": 93,
-    # 现状重刷（2026-12-06，weekly-mys→dev@7d8e3f46b0 变基并集）：ChatView 80→84 /
-    # SceneCard 5→7 / SceneMarket 91→93 为 dev 基线带入的 zh 兜底串存量（#6092 场景
-    # 作用域视图与聊天引擎态文案；三文件本单未触及），按「现状重刷、此后只减不增」入账。
-    # 现状重刷（2026-12-06，weekly-mys 刷新到 dev@7d8e3f46b0 之后）：ChatView 80→84
-    # 为 #6099 聊天气泡链接化新增的 zh 兜底串；SceneCard 5→7 / SceneMarket 91→93 为
-    # #6092 场景卡/场景市场与 332b09e4e5 语言包补齐新增的 zh 兜底串（键已同步
-    # locales/{zh,en}/skills.json）。三文件与本批后端 fail-closed 改动逐字节无关，
-    # 按「现状重刷、此后只减不增」如实入账。
+    "SceneCard.vue": 5, "SceneMarket.vue": 91,
     # 现状重刷（2026-11-30，#5002 场景详情守卫）：SceneMarket +2 = #5002 新增的
     # tt() zh 兜底串（retry/error_param_missing/error_scene_not_found，键已同步
     # zh/en skills.* 双包，兜底串仅缺包时可见，与 LoginView 同款口径），只减不增。
@@ -89,9 +77,6 @@ FROZEN = {
     # LLM 凭据管理页 / 沙箱页（PR#1507 sandbox-uuid 线新增，2026-11-17 登记）：
     # 值 = t() 的 zh 兜底串（与 Login/Register 卡片同款口径），只减不增
     "LlmCredManager.vue": 15, "SandboxView.vue": 0,
-    # D1（2026-12-04，#5515 新页首次登记）：场景缺件引导弹窗，文案全走
-    # skills.scene_apply_guide.* 语言包（zh/en 双包已有词条，无组件内 zh 兜底）→ 0，只减不增。
-    "SceneApplyGuideDialog.vue": 0,
 }
 # ↑ G-18（2026-11-17）SandboxView 99 → 0：全页 isZh 三元与拼接文案改走
 # shell/locales/{zh,en}/sandbox.json 的 sbx.* 词条（双包同步）。

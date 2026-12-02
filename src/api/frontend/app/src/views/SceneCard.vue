@@ -15,12 +15,6 @@
         </div>
         <div class="scn-card-title">{{ s.display_name || s.name }}</div>
         <span v-if="s.is_featured" class="scn-star">🌟</span>
-        <span v-if="isAllOffline" class="scn-offline" :title="healthTitle"
-          >⛔ {{ tf('all_offline') }}</span
-        >
-        <span v-else-if="isDegraded" class="scn-offline scn-offline--warn" :title="healthTitle"
-          >⚠ {{ tf('health_degraded') }}</span
-        >
       </div>
       <div class="scn-card-desc" :title="descFull || defaultDesc">
         {{ descText }}
@@ -80,21 +74,8 @@ const DEFAULTS = {
   apply_scene: '应用',
   experience: '体验',
   no_description: '暂无描述',
-  all_offline: '全部离线',
-  health_degraded: '健康数据降级',
 }
 const catBg = computed(() => CAT_BG[props.s.category_id] || 'bg-default')
-const health = computed(() => props.s.health || null)
-const isAllOffline = computed(() => !!(health.value && health.value.all_offline))
-const isDegraded = computed(() => !!(health.value && health.value.degraded))
-const healthTitle = computed(() => {
-  const h = health.value || {}
-  if (h.all_offline) {
-    const nodes = (h.offline_nodes || []).join(', ')
-    return nodes ? DEFAULTS.all_offline + ': ' + nodes : DEFAULTS.all_offline
-  }
-  return DEFAULTS.health_degraded
-})
 const skills = computed(() => props.s.skills || [])
 const tags = computed(() => (props.s.tags || []).slice(0, 3))
 const catPath = computed(() => {
@@ -127,22 +108,6 @@ function onIconErr(e) {
 </script>
 
 <style scoped>
-.scn-offline {
-  margin-left: 4px;
-  padding: 1px 6px;
-  border-radius: 8px;
-  font-size: 10px;
-  line-height: 1.5;
-  white-space: nowrap;
-  color: var(--c-danger);
-  background: color-mix(in srgb, var(--c-danger) 12%, transparent);
-  border: 1px solid color-mix(in srgb, var(--c-danger) 35%, transparent);
-}
-.scn-offline--warn {
-  color: var(--c-warning);
-  background: color-mix(in srgb, var(--c-warning) 12%, transparent);
-  border-color: color-mix(in srgb, var(--c-warning) 35%, transparent);
-}
 .scn-like {
   cursor: pointer;
   font-size: 11px;

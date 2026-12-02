@@ -81,10 +81,10 @@ def mock_vcs_http(monkeypatch):
 
 @pytest.fixture()
 def fake_bot_sources(monkeypatch):
-    """stub 平台行 bot 身份读侧（F-C 单一真源后唯一来源），隔离 db 真实读取。"""
+    """stub 全局 bot 身份来源链（src.domains.mgmt.user.db），隔离 db 真实读取。"""
     import src.domains.mgmt.user.db as user_db
-    sources = {"gitcode": "gc-bot", "github": "gh-bot"}
-    monkeypatch.setattr(user_db, "_platform_bot_username", lambda p: sources.get(p, ""))
+    sources = {"gitcode": lambda: ["gc-bot"], "github": lambda: ["gh-bot"]}
+    monkeypatch.setattr(user_db, "GLOBAL_BOT_USERNAME_SOURCES", sources)
     return sources
 
 

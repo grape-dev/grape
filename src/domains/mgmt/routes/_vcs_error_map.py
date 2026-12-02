@@ -41,11 +41,6 @@ _MESSAGE_UPSTREAM_502 = "托管服务暂时不可用，请稍后重试"
 _RETRY_HINT_HOST = ("可稍后重试；若 webhook 已创建但托管未完成，可使用「修复托管」自愈"
                     "（POST /repos/{owner}/{repo}/repair-host）")
 
-# Issue #5464：权限类失败可操作、不可盲重试——与「暂时不可用」彻底分开，
-# 不再拼成「托管服务暂时不可用（权限不足…），请稍后重试」的混合文案。
-_RETRY_HINT_HOST_PERMISSION = ("权限类错误不会因重试自行恢复：请使用仓库所有者凭据，"
-                               "或将机器人提升为仓库管理员后再试")
-
 # Issue #3922：4xx（客户端错误）透传的口径——文案兜底 + 重试提示（盲重试无效）
 _MESSAGE_CLIENT_ERROR = "请求参数有误，请检查输入后重试"
 _RETRY_HINT_CLIENT = "请按提示修正输入后重试；此类错误重试无效"
@@ -188,30 +183,6 @@ def upstream_status_code(err_or_data) -> int:
         if match:
             return _as_int(match.group(1))
     return 0
-
-
-def host_permission_detail(stage: str, message: str = "", upstream_status: int = 0,
-                           host_status: str = "partial", missing: list | None = None,
-                           step: str = "", retry_hint: str = "") -> dict:
-    """构造权限类失败的 403 detail（Issue #5464 错误分层）。
-
-    权限不足是**可操作**错误（换所有者凭据 / 提权），不是上游暂时不可用：
-    - HTTP 403 + error_code=PERMISSION_DENIED，前端可直接给出处理入口；
-    - retryable=False，避免前端渲染「请稍后重试」的误导性指引；
-    - retry_hint 明确告诉用户重试不会自行恢复权限。
-    """
-    return {
-        "code": 403,
-        "error_code": "PERMISSION_DENIED",
-        "message": message or _MESSAGE_PERMISSION,
-        "host_status": host_status,
-        "missing": list(missing or []),
-        "step": step or stage,
-        "upstream": {"stage": stage, "status": upstream_status or None,
-                     "retryable": False},
-        "retryable": False,
-        "retry_hint": retry_hint or _RETRY_HINT_HOST_PERMISSION,
-    }
 
 
 def host_502_detail(stage: str, err_or_data, message: str = "",

@@ -423,55 +423,75 @@ class TestGithubUserTokenWorktreePr:
             m_gh.assert_not_called()
 
 class TestExistingWebhookRemoveFailSecret:
-    """审查报告 P1-2 盲区：复用已有 webhook 时删失败 → 密钥不匹配 → 事件 403。
+    """审查报告 P1-2 盲区：复用已有 webhook 时删失败 → 密钥不匹配 → 事件 403。"""
 
-    Issue #5374（S1/B 档）整改：判定的**唯一实现**下沉到
-    `repo_manager.resolve_webhook_reuse`，四个托管入口不再各自 try/remove + 静默复用。
-    本组守卫随实现迁移（AGENTS.md §5「源级守卫引用须随实现迁移」）：断言的生效面
-    从「每个入口的字符串位置」改为「唯一实现 + 各入口只调用它」。
-    """
-
-    def test_remove_failure_is_loud_and_writes_no_secret(self):
-        """删旧失败 → action=error，且不产出任何密钥（loud fail）。"""
-        from src.domains.mgmt.user.repo_manager import resolve_webhook_reuse
-
-        def _boom(*a):
-            raise RuntimeError("remove 403")
-
-        out = resolve_webhook_reuse(
-            {"remove_webhook": _boom}, "github:owner/repo", 123, True,
-            stored_secret="", remove_args=("tok", "owner", "repo"))
-        assert out["action"] == "error", out
-        assert out["secret"] == "", "删旧失败时不得写新密钥（否则库/VCS 继续错位）"
-        assert out["hook_id"] == 123, "保留旧 hook id，供人工/重试定位"
-
-    def test_helper_source_keeps_loud_fail_semantics(self):
+    def test_host_repo_gitcode_remove_fail_writes_empty_webhook_secret(self):
+        """host_repo GitCode 路径 B 删旧 webhook 失败时 webhook_secret 清空。"""
         import inspect
+        from src.domains.mgmt.routes.repos import host_repo
+        source = inspect.getsource(host_repo)
+        # 验证 GitCode 分支有删失败时清空 _webhook_secret 的逻辑
+        # D90-N5 修正：卡驱动统一文案（GitCode:/GitHub: 前缀消除=解耦目标）
+        assert 'host_repo: remove old webhook failed' in source
+        # 验证 except 分支中有 _webhook_secret = ""
+        lines = source.split("\n")
+        found_clear = False
+        for i, line in enumerate(lines):
+            if 'host_repo: remove old webhook failed' in line:
+                # 检查后续 3 行是否有 _webhook_secret = ""
+                for j in range(i, min(i + 4, len(lines))):
+                    if '_webhook_secret = ""' in lines[j]:
+                        found_clear = True
+                        break
+        assert found_clear, "host_repo GitCode should clear _webhook_secret on remove failure"
 
-        from src.domains.mgmt.user.repo_manager import resolve_webhook_reuse
-        source = inspect.getsource(resolve_webhook_reuse)
-        assert "loud fail" in source, "删旧失败必须显式标注 loud fail（不得静默复用）"
-        assert 'cfg.get("remove_webhook")' in source, "删旧必须走平台卡派生的 remove_webhook"
-
-    def test_all_hosting_entries_call_the_unique_decision(self):
-        """四个入口（host / create 内联 / GitHub 专线 / repair）只调用唯一判定。
-
-        第 6 轮复审 CS1-14/CS1-01 把「调用唯一实现 + error→502」收口成路由 seam
-        `repos._apply_webhook_reuse`，本守卫随实现迁移（AGENTS.md §5）：入口可以直调
-        唯一实现或经由 seam，但 seam 自身必须委托它——换一层壳不得绕开决策表。
-        """
+    def test_host_repo_github_remove_fail_writes_empty_webhook_secret(self):
+        """host_repo GitHub 路径 B 删旧 webhook 失败时 webhook_secret 清空。"""
         import inspect
+        from src.domains.mgmt.routes.repos import host_repo
+        source = inspect.getsource(host_repo)
+        assert 'host_repo: remove old webhook failed' in source
+        lines = source.split("\n")
+        found_clear = False
+        for i, line in enumerate(lines):
+            if 'host_repo: remove old webhook failed' in line:
+                for j in range(i, min(i + 4, len(lines))):
+                    if '_webhook_secret = ""' in lines[j]:
+                        found_clear = True
+                        break
+        assert found_clear, "host_repo GitHub should clear _webhook_secret on remove failure (unified var)"
 
-        from src.domains.mgmt.routes import repos as repos_mod
-        for func in (repos_mod.host_repo, repos_mod.create_new_repo, repos_mod.repair_host):
-            source = inspect.getsource(func)
-            assert ("resolve_webhook_reuse(" in source
-                    or "_apply_webhook_reuse(" in source), (
-                f"{func.__name__} 必须调用 resolve_webhook_reuse（唯一实现）或其收口 seam")
-            assert "remove old webhook failed (will reuse)" not in source, (
-                f"{func.__name__} 不得残留「删旧失败仍静默复用」的旧写法")
-        assert "resolve_webhook_reuse(" in inspect.getsource(repos_mod._apply_webhook_reuse), (
-            "收口 seam 必须委托 resolve_webhook_reuse")
+    def test_create_new_repo_remove_fail_writes_empty_webhook_secret(self):
+        """create_new_repo 路径 B 删旧 webhook 失败时 webhook_secret 清空。"""
+        import inspect
+        from src.domains.mgmt.routes.repos import create_new_repo
+        source = inspect.getsource(create_new_repo)
+        assert 'create_new_repo: remove old webhook failed' in source
+        lines = source.split("\n")
+        found_clear = False
+        for i, line in enumerate(lines):
+            if 'create_new_repo: remove old webhook failed' in line:
+                for j in range(i, min(i + 4, len(lines))):
+                    if '_webhook_secret = ""' in lines[j]:
+                        found_clear = True
+                        break
+        assert found_clear, "create_new_repo should clear _webhook_secret on remove failure"
+
+    def test_repair_host_remove_fail_writes_empty_webhook_secret(self):
+        """repair_host 路径 B 删旧 webhook 失败时 webhook_secret 清空。"""
+        import inspect
+        from src.domains.mgmt.routes.repos import repair_host
+        source = inspect.getsource(repair_host)
+        assert 'repair_host: remove old webhook failed' in source
+        lines = source.split("\n")
+        found_clear = False
+        for i, line in enumerate(lines):
+            if 'repair_host: remove old webhook failed' in line:
+                for j in range(i, min(i + 4, len(lines))):
+                    if '_webhook_secret = ""' in lines[j]:
+                        found_clear = True
+                        break
+        assert found_clear, "repair_host should clear _webhook_secret on remove failure"
 
     def test_webhook_token_by_repo_empty_secret_fallback_to_old_token(self):
         """get_webhook_token_by_repo webhook_secret 为空时 fallback 到 gitcode_webhook_token。"""

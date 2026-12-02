@@ -286,7 +286,6 @@
     "host_recheck": "Retry-fix",
     "host_webhook_missing": "Project webhook missing; Grape cannot receive repo events",
     "host_webhook_stale": "Project webhook URL has drifted from the registered address; Grape cannot receive repo events",
-    "host_webhook_mismatch": "The project webhook signing secret does not match this repository; deliveries are rejected. Click Retry-fix to re-register the hook.",
     "hero_webhook_stale": "Webhook URL drifted — needs repair",
     "hero_webhook_absent": "Webhook not created",
     "host_build_webhook": "Create webhook",
@@ -342,8 +341,5 @@
   "engine_priority_high": "High",
   "engine_priority_mid": "Medium",
   "engine_priority_low": "Low",
-  "engine_priority_hint": "Instance binding only: this engine yields when a higher-priority engine in the pool can take the task. Unset = lowest tier.",
-  "linked_repo_hosted": "Managed",
-  "linked_repo_unmanaged": "Not managed",
-  "linked_repo_branch_fallback": "Unable to load branches for an unmanaged repo; defaulted to main"
+  "engine_priority_hint": "Instance binding only: this engine yields when a higher-priority engine in the pool can take the task. Unset = lowest tier."
 }

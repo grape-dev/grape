@@ -30,8 +30,7 @@
   "device_known": true,
   "capabilities": {
     "sandbox_installable": true,
-    "im_session_valid": true,
-    "session_resume": true
+    "im_session_valid": true
   },
   "usage": {
     "mode": "hermes_cumulative"

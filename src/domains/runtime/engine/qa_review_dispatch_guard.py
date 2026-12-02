@@ -14,11 +14,6 @@
    - head 已变化 / 无历史 QA → ``allow``；
    - ``force=true`` 显式复审 → ``allow`` 并记录旁路原因；
    - 任一状态读取/解析异常 → fail-open ``allow`` 并告警（门禁故障不得阻断复审）。
-
-Issue #5379：``exclude_seq`` 是发起方自身事件（source=self）。自身事件不构成对目标
-节点的真实占用，必须精确排除，否则 coding 在自己事件 running 期间向空闲 qa 发起
-重审会被自己的事件判成「下游 active」，形成 qa↔coding 互相 downstream_running
-的死锁。``delay`` 结果同时返回 ``blocking_seqs``，供拒绝响应/排队精确等待全部阻塞。
 2. ``qa_review_gate_markers``：把门禁判定结果转成可查询的 payload 标记，
    随 qa 事件或跳过响应落库，满足「是否命中幂等跳过」可追溯。
 """
@@ -51,16 +46,12 @@ def evaluate_qa_review_dispatch(repo_key: str, pr_number, issue_number=None,
     """QA 复审派发前门禁判定。
 
     返回 ``{action, reason, head_sha, last_qa_seq, last_qa_head_sha,
-    downstream_seq, downstream_status, blocking_seqs}``；``action`` ∈
-    allow/dedupe/delay。``downstream_seq``/``downstream_status`` 取自同一条
-    primary 活跃 coding 事件（最新）；``blocking_seqs`` 为全部活跃 coding 事件
-    seq（升序），供拒绝响应/排队精确定位全部阻塞。状态读取/解析异常均
-    fail-open（action=allow）并告警。
+    downstream_seq, downstream_status}``；``action`` ∈ allow/dedupe/delay。
+    状态读取/解析异常均 fail-open（action=allow）并告警。
     """
     out = {"action": "allow", "reason": "", "head_sha": "",
            "last_qa_seq": 0, "last_qa_head_sha": "",
-           "downstream_seq": 0, "downstream_status": "",
-           "blocking_seqs": []}
+           "downstream_seq": 0, "downstream_status": ""}
     _pr = _normalize_pr(pr_number)
     if not (repo_key and _pr):
         out["reason"] = REASON_NO_PR
@@ -104,15 +95,9 @@ def evaluate_qa_review_dispatch(repo_key: str, pr_number, issue_number=None,
         downstream = find_active_coding_event_by_pr(
             repo_key, _pr, issue_number, exclude_seq=exclude_seq)
         if downstream:
-            _primary = int(downstream.get("seq") or 0)
-            _blocking = [int(s) for s in (downstream.get("blocking_seqs") or [])
-                         if int(s or 0) > 0]
-            if _primary and _primary not in _blocking:
-                _blocking.append(_primary)
             out.update(action="delay", reason=REASON_DOWNSTREAM_ACTIVE,
-                       downstream_seq=_primary,
-                       downstream_status=str(downstream.get("status") or ""),
-                       blocking_seqs=sorted(_blocking))
+                       downstream_seq=int(downstream.get("seq") or 0),
+                       downstream_status=str(downstream.get("status") or ""))
             return out
 
         out["reason"] = (REASON_HEAD_CHANGED if latest
@@ -139,8 +124,4 @@ def qa_review_gate_markers(gate: dict) -> dict:
         markers["_qa_review_last_qa_seq"] = int(gate.get("last_qa_seq") or 0)
     if int(gate.get("downstream_seq") or 0):
         markers["_qa_review_downstream_seq"] = int(gate.get("downstream_seq") or 0)
-    _blocking = sorted({int(s) for s in (gate.get("blocking_seqs") or [])
-                        if int(s or 0) > 0})
-    if _blocking:
-        markers["_qa_review_blocking_seqs"] = _blocking
     return markers

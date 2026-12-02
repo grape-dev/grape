@@ -13,7 +13,6 @@ from src.kernel.config import log, CHAT_CWD_BASE
 
 from src.kernel.session_manager import db, db_lock
 from src.domains.runtime.engine import repogit
-from src.kernel.system_trace_events import SYSTEM_TRACE_EVENT_TYPES
 
 _SWEEP_INTERVAL = int(os.environ.get("SWEEPER_INTERVAL_SECONDS", "900"))  # 15min
 
@@ -167,8 +166,8 @@ def _long_running_minutes() -> int:
             v = int(float(_env))
             if v > 0:
                 return v
-        except Exception as e:  # noqa: BLE001 - 非法 env 值回落默认（显式回落语义）
-            log.debug(f"sweeper: SWEEPER_LONG_RUNNING_MINUTES={_env!r} invalid, fallback default: {e}")
+        except Exception:
+            pass
     from src.kernel.config import get_orphan_threshold_minutes
     return get_orphan_threshold_minutes()
 
@@ -197,7 +196,7 @@ _TIMEOUT_TXT = "中断：running 超时无活跃任务执行记录（sweeper 兜
 #: 「无任务 ⇒ 疑似创建任务失败」判死路径之外——否则创建满阈值就被改写成假原因
 #: 并置 failed（实测 runtime_retry/runtime_stalled 全部中招，而对应任务仍在跑）。
 #: 收敛由 _converge_timeline_events 按被引用任务的终态完成。
-_TIMELINE_EVENT_TYPES = SYSTEM_TRACE_EVENT_TYPES  # 唯一口径：src.kernel.system_trace_events
+_TIMELINE_EVENT_TYPES = ("runtime_retry", "runtime_stalled", "runtime_blocked")
 _TIMELINE_REF_TXT = ("时间线留痕（非执行事件）：关联任务 {tid} 终态 {st}；"
                      "本行只记录重派/停摆/阻塞诊断，执行结果看该任务与原事件。")
 
@@ -686,8 +685,8 @@ def _stale_session_dirs(ttl: float) -> list[str]:
             try:
                 if not os.listdir(legacy_chat_base):
                     os.rmdir(legacy_chat_base)
-            except Exception as e:  # noqa: BLE001 - 空目录残留清理 best-effort
-                log.debug(f"sweeper: legacy chat dir cleanup skipped {legacy_chat_base!r}: {e}")
+            except Exception:
+                pass
     except Exception as e:
         log.warning(f"sweeper legacy chat dir scan failed: {e}")
 
@@ -835,147 +834,6 @@ def _event_active(cursor, seq) -> bool:
         return True
 
 
-_RESULT_CODE_RE = None
-
-
-def _result_has_code_prefix(result) -> bool:
-    """事件 result 是否已带机器可读错误码前缀 ``[CODE] ...``。"""
-    global _RESULT_CODE_RE
-    if _RESULT_CODE_RE is None:
-        import re as _re
-        _RESULT_CODE_RE = _re.compile(r"^\[[A-Za-z0-9_.-]+\]")
-    return bool(_RESULT_CODE_RE.match(str(result or "").strip()))
-
-
-def _read_event_attribution(cursor, seq) -> dict:
-    """读取事件归因（result / failure_info.error_code / payload._fail_diag）。
-
-    Issue #6048：sweeper 兜底不得覆盖已有归因；返回结构化字段供调用方在
-    result 为空时按归因码补齐可读文案（终态⇔result 非空 #1503）。
-    读列失败/事件不存在时返回 unattributed 空结构，交由调用方补写 NO_TASK_ROW。
-    """
-    row = None
-    try:
-        cursor.execute(
-            "SELECT result, payload, failure_info FROM events WHERE seq=?", (seq,))
-        row = cursor.fetchone()
-    except Exception:
-        try:
-            cursor.execute("SELECT result, payload FROM events WHERE seq=?", (seq,))
-            _r = cursor.fetchone()
-            row = (_r[0], _r[1], None) if _r else None
-        except Exception:
-            row = None
-    if not row:
-        return {"result": "", "error_code": "", "diag_code": "",
-                "attributed": False}
-    import json as _json
-    _result, _payload_raw, _fi_raw = row[0], row[1], row[2]
-    _error_code = ""
-    if _fi_raw:
-        try:
-            _fi = _json.loads(_fi_raw) if isinstance(_fi_raw, str) else _fi_raw
-            if isinstance(_fi, dict):
-                _error_code = str(_fi.get("error_code") or "").strip()
-        except Exception:
-            pass
-    _diag_code = ""
-    if _payload_raw:
-        try:
-            _payload = _json.loads(_payload_raw) if isinstance(_payload_raw, str) else _payload_raw
-            if isinstance(_payload, dict) and isinstance(_payload.get("_fail_diag"), dict):
-                _diag_code = str(_payload["_fail_diag"].get("code") or "").strip()
-        except Exception:
-            pass
-    _attributed = bool(_result_has_code_prefix(_result) or _error_code or _diag_code)
-    return {"result": str(_result or ""), "error_code": _error_code,
-            "diag_code": _diag_code, "attributed": _attributed}
-
-
-def _event_has_failure_attribution(cursor, seq) -> bool:
-    """事件是否已有结构化归因（兼容入口，语义同 _read_event_attribution）。"""
-    return bool((_read_event_attribution(cursor, seq) or {}).get("attributed"))
-
-
-_EVENTS_FAILURE_INFO_SUPPORTED = None
-
-
-def _events_supports_failure_info(cursor) -> bool:
-    """events 表是否有 failure_info 列（老库/降级拓扑缺列时回退旧文案）。
-
-    列探测结果按模块缓存（Issue #6048 复审）：同一进程内 schema 不变，
-    避免 sweeper 每个 seq 都跑一次 ``SELECT ... WHERE 1=0``（N+1）。
-    """
-    global _EVENTS_FAILURE_INFO_SUPPORTED
-    if _EVENTS_FAILURE_INFO_SUPPORTED is None:
-        try:
-            cursor.execute("SELECT failure_info FROM events WHERE 1=0")
-            _EVENTS_FAILURE_INFO_SUPPORTED = True
-        except Exception:
-            _EVENTS_FAILURE_INFO_SUPPORTED = False
-    return _EVENTS_FAILURE_INFO_SUPPORTED
-
-
-def _derive_attributed_result(attr: dict, fallback_txt: str) -> str:
-    """已有归因但 result 为空时的可读文案（不覆盖非空 result）。"""
-    _code = str((attr or {}).get("error_code") or (attr or {}).get("diag_code") or "").strip()
-    return f"[{_code}] {fallback_txt}" if _code else fallback_txt
-
-
-def _recover_one_stuck_event(cursor, seq, now_iso: str, *, has_task_row: bool) -> int:
-    """收敛单个无终态归因的僵尸事件（Issue #6048 单点收口）。
-
-    - 已有结构化归因（failure_info.error_code / payload._fail_diag / [CODE] 前缀）：
-      置 failed + 补 completed_at；result 为空时按归因码补齐（终态⇔result 非空
-      #1503），**不覆盖既有非空 result**；
-    - 无归因：写既有兜底文案，并在 failure_info 补 ``error_code=NO_TASK_ROW``
-      （有任务行但超时则保持空码，沿用 _TIMEOUT_TXT 语义）。
-
-    返回受影响行数。缺 failure_info 列时回退不写该列的旧 SQL，保证旧库不报错。
-    兜底 UPDATE 附 ``result 为空`` 守卫，闭合「归因 SELECT 与兜底 UPDATE 非事务」
-    的并发覆盖窗口（并发 _fail_event 已写 result 时不再被兜底文案覆盖）。
-    """
-    _txt = _TIMEOUT_TXT if has_task_row else _NO_TASK_TXT
-    _attr = _read_event_attribution(cursor, seq) or {}
-    if _attr.get("attributed"):
-        _result_now = str(_attr.get("result") or "").strip()
-        _derived = _result_now or _derive_attributed_result(_attr, _txt)
-        cursor.execute(
-            "UPDATE events SET status='failed', exit_code=COALESCE(exit_code, 1), "
-            "completed_at=CASE WHEN completed_at IS NULL OR completed_at='' "
-            "THEN ? ELSE completed_at END, "
-            "result=CASE WHEN result IS NULL OR result='' THEN ? ELSE result END "
-            "WHERE seq=? AND status IN ('pending','running')",
-            (now_iso, _derived, seq))
-        return cursor.rowcount
-    _fi_json = None
-    _error_code = "" if has_task_row else "NO_TASK_ROW"
-    try:
-        from src.domains.runtime.agents.failure_info import (
-            build_failure_info, failure_info_json,
-        )
-        _fi = build_failure_info(
-            error_type="TaskRowMissing" if not has_task_row else "TaskTimeout",
-            phase="dispatch" if not has_task_row else "timeout",
-            message=_txt, exit_code=1, error_code=_error_code)
-        _fi_json = failure_info_json(_fi)
-    except Exception as _fe:
-        log.warning(f"sweeper: build failure_info failed for seq={seq}: {_fe}")
-    if _fi_json is not None and _events_supports_failure_info(cursor):
-        cursor.execute(
-            "UPDATE events SET status='failed', exit_code=1, completed_at=?, result=?, "
-            "failure_info=? WHERE seq=? AND status IN ('pending','running') "
-            "AND (result IS NULL OR result='')",
-            (now_iso, _txt, _fi_json, seq))
-    else:
-        cursor.execute(
-            "UPDATE events SET status='failed', exit_code=1, completed_at=?, result=? "
-            "WHERE seq=? AND status IN ('pending','running') "
-            "AND (result IS NULL OR result='')",
-            (now_iso, _txt, seq))
-    return cursor.rowcount
-
-
 def _recover_stuck_events(dead: list, terminal_by_seq: dict, now_iso: str) -> int:
     """按 seq 逐条精收僵尸事件终态，返回本轮收敛条数（Issue #4303 重构）。
 
@@ -1034,8 +892,12 @@ def _recover_stuck_events(dead: list, terminal_by_seq: dict, now_iso: str) -> in
                             f"degrading to per-seq retry")
                         failed_seqs.append(s)
                     continue
-                fixed += _recover_one_stuck_event(
-                    _c2, s, now_iso, has_task_row=s in _with_task_rows)
+                _txt = _TIMEOUT_TXT if s in _with_task_rows else _NO_TASK_TXT
+                _c2.execute(
+                    "UPDATE events SET status='failed', exit_code=1, completed_at=?, result=? "
+                    "WHERE seq=? AND status IN ('pending','running')",
+                    (now_iso, _txt, s))
+                fixed += _c2.rowcount
             except Exception as _se:
                 log.warning(f"sweeper: per-seq recovery failed for seq={s}: {_se}")
                 failed_seqs.append(s)
@@ -1072,8 +934,12 @@ def _recover_stuck_events(dead: list, terminal_by_seq: dict, now_iso: str) -> in
                                   f"task of seq={s}, leave running for next round")
                     continue
                 _fc.execute("SELECT 1 FROM agent_tasks WHERE event_seq=? LIMIT 1", (s,))
-                fixed += _recover_one_stuck_event(
-                    _fc, s, now_iso, has_task_row=bool(_fc.fetchone()))
+                _txt = _TIMEOUT_TXT if _fc.fetchone() else _NO_TASK_TXT
+                _fc.execute(
+                    "UPDATE events SET status='failed', exit_code=1, completed_at=?, result=? "
+                    "WHERE seq=? AND status IN ('pending','running')",
+                    (now_iso, _txt, s))
+                fixed += _fc.rowcount
         except Exception as _de:
             log.error(f"sweeper: degraded per-seq recovery failed for seq={s}: {_de}")
             _bulk_seqs.append(s)
@@ -1658,126 +1524,6 @@ def _mark_local_disk_pressure(state: str) -> int:
         return 0
 
 
-# ===== Issue #5370：codearts per-task 数据目录残留回收 =====
-# per-task 目录（/var/cache/codearts-tasks/<task>/cli-data）正常由任务 dispose 删除，
-# kill/重启/超时路径不触发 → 存量已出现残留；per-task 目录真正生效后会开始产生
-# opencode.db/日志/checkpoint，不清理会持续累积。这里按 mtime TTL（默认 3 天）兜底回收。
-#
-# 残留指标通路（PR #2879 第 4 轮复审 F1 整改）：worker 最小依赖不含 prometheus_client
-# （Issue #2923）、agent 进程无 /metrics 端点——进程内 Gauge 在真实拓扑永不暴露。
-# 现改为 #4445（tmp janitor）同型：最近一轮扫描值存进程内快照，经
-# state_db_maintenance 心跳指标快照随 /api/runtime/heartbeat 上报，控制面落
-# runtime_credentials.codearts_tasks_residual_*（迁移 202612030001），
-# insight 按 host 采样转 grape_node_codearts_tasks_residual_*{host} 序列
-# （告警 GrapeCodeartsTasksResidualHigh 用该序列）。
-#
-# 最近一轮扫描结果（worker 端唯一真源；单测/巡检可直接读）
-_codearts_residual_snapshot = {"codearts_tasks_residual_dirs": 0,
-                               "codearts_tasks_residual_bytes": 0}
-
-
-def codearts_tasks_metrics_snapshot() -> dict:
-    """最近一轮 codearts per-task 目录残留快照（目录数 / 字节数）。"""
-    return dict(_codearts_residual_snapshot)
-
-
-def _codearts_tasks_base() -> str:
-    """codearts per-task 数据根目录（CODEARTS_TASKS_DIR，默认 /var/cache/codearts-tasks）。"""
-    return (os.environ.get("CODEARTS_TASKS_DIR") or "").strip() or "/var/cache/codearts-tasks"
-
-
-def _codearts_dir_size(path: str) -> int:
-    """目录体积统计（PR #2879 QA CS1-01：从 _sweep_codearts_task_dirs 抽出）。
-
-    统计失败返回 0——体积只影响指标，不影响回收决策。
-    """
-    try:
-        return int(_tmp_janitor_size(path))
-    except Exception:  # noqa: BLE001 - 体积统计失败不影响回收
-        return 0
-
-
-def _reclaim_codearts_dir(path: str, ttl: float, now: float) -> bool:
-    """回收单个 per-task 目录（PR #2879 QA CS1-01：从 _sweep_codearts_task_dirs 抽出）。
-
-    mtime 未超 TTL / 删除失败 → False（保留计残留）；删除成功 → True。
-    """
-    import shutil as _shutil
-    try:
-        if now - os.path.getmtime(path) < ttl:
-            return False
-        _shutil.rmtree(path, ignore_errors=True)
-        if os.path.exists(path):
-            log.warning(f"sweeper codearts task dir not fully removed: {path}")
-            return False
-    except Exception as e:  # noqa: BLE001 - 单目录失败不影响其它目录
-        log.warning(f"sweeper codearts task dir cleanup failed {path}: {e}")
-        return False
-    return True
-
-
-def _sweep_codearts_task_dirs(now: float | None = None, roots=None, probe=None) -> int:
-    """Issue #5370：回收 CODEARTS_TASKS_DIR 下超过 TTL 的 per-task 数据目录。
-
-    - TTL：``SWEEPER_CODEARTS_TASKS_TTL_DAYS``（默认 3 天，与 ``SWEEPER_ZOMBIE_TTL_DAYS``
-      同量级），按目录 mtime 判定——活跃任务持续写盘会刷新 mtime，不会误删；
-    - 活跃豁免：目录名 ∈ queued/dispatched/running 的 task_id → 跳过（长时间不写盘的
-      活跃任务也不会被回收）；
-    - 活跃探测真故障（连接/权限/锁）→ 本轮只统计不删除（fail-closed，宁漏删不误删）；
-    - 只处理真实目录：符号链接不跟随、不删除；非目录条目不动；
-    - ``roots`` / ``now`` / ``probe`` 可注入便于单测（与 ``_sweep_opencode_tmpdirs`` 同款）；
-    - 每轮刷新进程内快照（``codearts_tasks_metrics_snapshot()``，随心跳上报，见
-      模块头注释的 #4445 同型通路）。
-
-    Returns:
-        本轮删除的目录数。
-    """
-    ttl_days = _sweeper_env_int("SWEEPER_CODEARTS_TASKS_TTL_DAYS", 3, minimum=1)
-    ttl = ttl_days * 86400
-    _now = time.time() if now is None else float(now)
-    bases = list(roots) if roots is not None else [_codearts_tasks_base()]
-    _lookup_ok, active = probe if probe is not None else _query_active_task_ids()
-    cleaned = 0
-    residual_dirs = 0
-    residual_bytes = 0
-    for base in bases:
-        if not os.path.isdir(base):
-            continue
-        try:
-            names = sorted(os.listdir(base))
-        except OSError as e:
-            log.warning(f"sweeper codearts tasks scan failed {base}: {e}")
-            continue
-        for name in names:
-            path = os.path.join(base, name)
-            try:
-                if os.path.islink(path) or not os.path.isdir(path):
-                    continue
-            except OSError:
-                continue
-            size = _codearts_dir_size(path)
-            # PR #2856 QA Optional：活跃任务目录不计入 residual 残留指标——
-            # 告警语义是「残留」（应被回收的堆积），活跃目录属正常在场，计入会让
-            # 忙节点提前触达 >50 目录 / >20GiB 阈值。探测故障（_lookup_ok=False）
-            # 无法区分活跃与否，保持计入（fail-closed：查不到 ≠ 没有活跃任务）。
-            if _lookup_ok and name in active:
-                continue
-            residual_dirs += 1
-            residual_bytes += size
-            if not _lookup_ok:
-                continue
-            if _reclaim_codearts_dir(path, ttl, _now):
-                cleaned += 1
-                residual_dirs -= 1
-                residual_bytes -= size
-    _codearts_residual_snapshot["codearts_tasks_residual_dirs"] = residual_dirs
-    _codearts_residual_snapshot["codearts_tasks_residual_bytes"] = residual_bytes
-    if cleaned or residual_dirs:
-        log.info(f"sweeper: codearts task dirs reclaimed={cleaned} "
-                 f"residual={residual_dirs} bytes={residual_bytes} ttl={ttl_days}d")
-    return cleaned
-
-
 def sweep_disk_retention_once() -> dict:
     """一轮 bundle/构建缓存回收；失败即摘流，成功即恢复。
 
@@ -1793,12 +1539,6 @@ def sweep_disk_retention_once() -> dict:
         except Exception as e:  # noqa: BLE001 - 单类失败不影响另一类，但要摘流
             failed += 1
             log.warning(f"sweeper {name} retention failed: {e}")
-    # Issue #5370：codearts per-task 目录 TTL 回收（本节点每轮照跑）。失败只告警，
-    # 计入 cleaned，不计入 failed——第三方目录清理失败不得把节点摘流（cleanup_failed）。
-    try:
-        cleaned += _sweep_codearts_task_dirs()
-    except Exception as e:  # noqa: BLE001
-        log.warning(f"sweeper codearts tasks sweep failed: {e}")
     state = "cleanup_failed" if failed else ""
     try:
         _mark_local_disk_pressure(state)

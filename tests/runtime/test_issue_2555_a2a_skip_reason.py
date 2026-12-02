@@ -147,16 +147,6 @@ class TestSkipResponseHelper:
         assert _a2a_skip_reason("pr_subscription_a2a_disabled")
         assert "不参与流水线流转" in _a2a_skip_reason("pr_subscription_a2a_disabled")
 
-    def test_drift_reason_formats_both_states(self):
-        # Issue #5990 QA 复审：issue_status_drift 模板的 {platform_status}/
-        # {vcs_state} 占位符必须被格式化，不能原样返回花括号模板。
-        reason = _a2a_skip_reason(
-            "issue_status_drift", issue_number=5990,
-            platform_status="cancelled", vcs_state="open")
-        assert "platform_status=cancelled" in reason, reason
-        assert "vcs_state=open" in reason, reason
-        assert "{" not in reason and "}" not in reason, reason
-
     def test_repo_key_to_repository_strips_provider(self):
         assert _repo_key_to_repository("gitcode:owner/repo") == "owner/repo"
         assert _repo_key_to_repository("owner/repo") == "owner/repo"

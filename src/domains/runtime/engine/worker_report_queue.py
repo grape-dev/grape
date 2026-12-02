@@ -32,7 +32,7 @@ def _default_path() -> str:
 class WorkerReportQueue:
     """本地持久化补报队列（线程安全）。条目:
     {task_id, status: completed|failed, result_text, exit_code, session_id, work_dir,
-     engine, runtime_id, run_token(=认领 started_at), error_code(失败枚举归因), created_at}
+     engine, runtime_id, run_token(=认领 started_at), created_at}
     """
 
     def __init__(self, path: str = "", ttl: int = _TTL_SECONDS, cap: int = _CAP):
@@ -166,18 +166,14 @@ async def replay_pending_reports(client, queue: WorkerReportQueue):
         _sink: dict = {}
         try:
             if entry.get("status") == "failed":
-                # Issue #4802（PR #2744 复审 Optional-3）：error_code 必须随重放一起透传，
-                # 否则「首次上报网络失败 → 入队重放」的失败在服务端只剩文本归因。
                 resp = await client.fail(task_id, entry.get("result_text") or "", entry.get("exit_code") or -1,
-                                         run_token=run_token, engine_uid=_euid, error_sink=_sink,
-                                         error_code=str(entry.get("error_code") or ""))
+                                         run_token=run_token, engine_uid=_euid, error_sink=_sink)
             else:
                 resp = await client.complete(task_id, entry.get("result_text") or "", entry.get("exit_code") or 0,
                                              session_id=entry.get("session_id") or "",
                                              work_dir=entry.get("work_dir") or "",
                                              engine=entry.get("engine") or "",
-                                             run_token=run_token, engine_uid=_euid, error_sink=_sink,
-                                             write_denied=bool(entry.get("write_denied")))
+                                             run_token=run_token, engine_uid=_euid, error_sink=_sink)
             if resp is not None:
                 queue.remove(task_id)
                 log.info(f"worker_report_queue: replayed {task_id} ({entry.get('status')})")

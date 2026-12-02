@@ -133,10 +133,8 @@ def test_hook_template_fail_open_warning_mentions_no_verify():
 
 
 def test_hook_template_version_bumped():
-# Issue #5986：cannot-verify 由默认 fail-closed 收敛为自动装配重试路径。
-    # Issue #6075：依赖未装配降级只读校验 + 恢复指引修正，模板语义再次变化，
-    # 版本递增到 2028-11。
-    assert bg.HOOK_TEMPLATE_VERSION == "2028-11"
+    # Issue #4218：cannot-verify 默认 fail-closed 变更了模板语义，版本递增到 2028-10。
+    assert bg.HOOK_TEMPLATE_VERSION == "2028-10"
     assert bg.HOOK_VERSION_LINE == "# hook-template-version: " + bg.HOOK_TEMPLATE_VERSION
 
 

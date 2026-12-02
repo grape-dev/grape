@@ -56,12 +56,6 @@ async def lifespan(app: FastAPI):
 
     # Insight 进程定时任务（设计 §5.4）
     _insight_h = await server_tasks.start_insight_tasks(app)
-
-    # 埋点域：播种事件目录 + 启动后台写入线程。放在 lifespan 而不是 import 期——
-    # import 期写库会让「只 import 一下模块」的门禁/冒烟脚本也落库（A11 复审）。
-    from src.domains.insight import track as _track_domain
-    _track_domain.bootstrap()
-
     log.info("Grape Insight Server lifespan started")
 
     yield
@@ -85,8 +79,6 @@ app.include_router(observability.router)
 app.include_router(search.router)
 app.include_router(latency.router)
 app.include_router(health.router)
-from src.domains.insight import track as track_domain
-app.include_router(track_domain.router)
 
 server_common.init_process_db()
 

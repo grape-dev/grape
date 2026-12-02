@@ -138,18 +138,15 @@ def test_seed_rules_idempotent_and_levels():
                           # Issue #4374：节点根分区水位（平台面，90%/95% 两级）
                           "runtime_disk_pressure_warning", "runtime_disk_pressure_critical",
                           # Issue #4449：云沙箱建箱失败/重试耗尽（reason 维度指标，仓库维度告警）
-                          # Issue #4888：沙箱平台限流/资源耗尽回队（仓库维度，平台恢复后自愈）
-                          "sandbox_setup_failed", "sandbox_setup_retry_exhausted",
-                          "sandbox_resource_requeued"}
-    assert len(al.list_rules()) == 22, \
-        "种子规则应为 22 条（21 条基线含建箱失败 + Issue #4888 回队 1 条）"
+                          "sandbox_setup_failed", "sandbox_setup_retry_exhausted"}
+    assert len(al.list_rules()) == 21, \
+        "种子规则应为 21 条（19 条既有含节点磁盘水位/凭据拒绝速率 + 2 条建箱失败）"
     user_rules = {r["name"] for r in al.list_rules(level="user")}
     assert user_rules == {"task_stuck", "task_failure_rate", "task_queue_backlog",
                           "runtime_silent", "repo_silent", "task_success_rate_drop",
                           "task_timeout", "task_model_config_alert",
                           "webhook_token_mismatch_rate",
-                          "sandbox_setup_failed", "sandbox_setup_retry_exhausted",
-                          "sandbox_resource_requeued"}
+                          "sandbox_setup_failed", "sandbox_setup_retry_exhausted"}
     for name in ("db_pool_usage", "db_aborted_connects", "http_error_rate_5xx_warning",
                  "http_error_rate_5xx_critical", "all_runtimes_offline",
                  "runtime_disk_pressure_warning", "runtime_disk_pressure_critical"):

@@ -71,8 +71,7 @@ CREATE TABLE agent_tasks (
     started_at TEXT,
     completed_at TEXT,
     created_at TEXT,
-    trace_context TEXT DEFAULT '',
-    serial_wait_since TEXT DEFAULT NULL
+    trace_context TEXT DEFAULT ''
 );
 CREATE TABLE agent_runtimes (
     id INTEGER PRIMARY KEY,
@@ -722,62 +721,3 @@ def test_copy_scene_does_not_auto_disable_sre():
     body = m.group(0)
     assert not _re.search(r"tag\s*===\s*'sre'.*?enabled\s*=\s*false", body, _re.S), \
         "复制场景不得按空 engine_runtime_ids 自动停用 SRE（空绑定=广播模式）"
-
-
-def test_priority_gate_capacity_cache_wiring_behavioral(memdb, monkeypatch):
-    """QA round-20 Required CS8-03：闸门容量缓存「接线」的行为级看护。
-
-    与 test_priority_gate_caches_capacity_per_provider（直连调 _engine_claim_capacity_state）
-    互补：本用例驱动真实 claim_by_tag → _claim_priority_gate → _engine_claimable_now 全链，
-    断言 service.py 优先级闸把 _cap_cache 透传给容量判定（service.py:
-    ``capacity_cache=_cap_cache`` 实参）——删掉该接线则容量判定收 None，
-    本用例必红（接线不再有静默断开通道）：
-    - 两个高优候选引擎同 provider p_dup：claim_capacity_block 只被调 1 次（闸门内去重）；
-    - 容量满的判定经缓存复用后，两个高优候选都不可接取 → 低优认领成功；
-    - 透传断言：spy 看到的 capacity_cache 为非 None 且两次同对象（同一判定内共享）。
-    """
-    from src.domains.runtime.engine import sandbox_capacity as _sc
-
-    _engine(memdb, 1, credential_id=21)  # 高优候选 A（p=1）
-    _engine(memdb, 2, credential_id=22)  # 高优候选 B（p=1）
-    _engine(memdb, 3)                     # 低优认领者（p=9）
-    for eid in (1, 2):
-        memdb.execute(
-            "UPDATE agent_runtimes SET runtime_type='cloud', provider='cubesandbox', "
-            "runtime_info=? WHERE id=?", ('{"provider_id": "p_dup"}', eid))
-    memdb.commit()
-
-    block_calls: list = []
-    cache_sightings: list = []
-
-    def _spy_block(rid, rtype, rinfo):
-        if "p_dup" not in str(rinfo):
-            return (False, "")  # 本机/非 p_dup 引擎 fail-open，认领闸不受影响
-        block_calls.append(rid)
-        return (True, f"provider full engine={rid}")
-
-    monkeypatch.setattr(_sc, "claim_capacity_block", _spy_block)
-    _real_state = service._engine_claim_capacity_state
-
-    def _spy_state(cursor, runtime_id, capacity_cache=None):
-        cache_sightings.append((runtime_id, capacity_cache))
-        return _real_state(cursor, runtime_id, capacity_cache)
-
-    monkeypatch.setattr(service, "_engine_claim_capacity_state", _spy_state)
-
-    tid = _task(memdb, "t-cs803-wiring", prio={"1": 1, "2": 1, "3": 9}, pool="[1,2,3]")
-    claimed = service.claim_by_tag("vod", 3)
-
-    assert claimed and claimed["id"] == tid and claimed["status"] == "running", (
-        "两个高优候选均被容量闸判满（缓存复用同 provider 判定）→ 低优认领须成功")
-    # 接线断言：闸门透传的 cache 非 None，且同一判定内两次容量判定共享同一 dict
-    wired = [(rid, c) for rid, c in cache_sightings if rid in (1, 2)]
-    assert len(wired) == 2, f"两个高优候选各一次容量判定: {cache_sightings}"
-    assert all(c is not None for _, c in wired), (
-        f"容量判定收到 capacity_cache=None —— 闸门接线（capacity_cache=_cap_cache）"
-        f"被静默断开: {cache_sightings}")
-    assert wired[0][1] is wired[1][1], (
-        f"同一次优先级判定内缓存须为同一对象: {[(r, id(c)) for r, c in wired]}")
-    # 去重断言：同 provider 两个候选，底层 claim_capacity_block 只跑一次
-    assert block_calls == [1], (
-        f"同 provider 容量判定须只在首个候选上计算一次: {block_calls}")

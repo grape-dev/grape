@@ -45,24 +45,6 @@ from src.domains.runtime.engine.health import apply_runtime_state, parse_dt  # I
 # ok/fail/model_unreachable 清零（进程能 spawn 即链断）。env 可调。
 _PROBE_SPAWN_FAIL_TRIP = max(1, int(os.environ.get("RUNTIME_PROBE_SPAWN_FAIL_TRIP", "50")))
 
-# Issue #4846 复审（Optional）：runtime_id=0 终态任务兜底以最近 N 条为候选上限，
-# 避免历史任务累积后 id IN (...) 触达 SQL 变量上限或拖慢列表接口。
-# 数值出处（Issue #4888 审查 F2，2026-12-02）：500 为**保守工程缺省**——低于
-# SQLite 默认 999 SQL 变量上限且对「无主终态任务归因」的命中率在 #4846 现场
-# 观测中已足够；env 可调（RUNTIME_ATTRIBUTION_FALLBACK_LIMIT）便于存量超大的
-# 环境放宽。精确值登记为待测量项（TODO-measure：按 runtime_id=0 终态任务的
-# 时间分布回溯窗口定值，勿凭直觉调整）。
-try:
-    # CS3-08（QA 双轨第 21 轮 Required）：坏 env 值（如 "500s"）不得炸模块 import
-    # ——本模块是路由链依赖，炸了整个 runtime 路由不可用。与 sandbox_capacity / service 容量 env
-    # 同口径：回落缺省 500 并留 warning（出处同上：#4888 F2 保守
-    # 工程缺省，坏值不改变语义，仅可见性降级）。
-    _FALLBACK_TASK_SCAN_LIMIT = max(1, int(os.environ.get("RUNTIME_ATTRIBUTION_FALLBACK_LIMIT", "500")))
-except (TypeError, ValueError):
-    _FALLBACK_TASK_SCAN_LIMIT = 500
-    log.warning("RUNTIME_ATTRIBUTION_FALLBACK_LIMIT bad value %r, fallback to 500",
-                os.environ.get("RUNTIME_ATTRIBUTION_FALLBACK_LIMIT"))
-
 from src.kernel import db_registry as _dbreg
 
 
@@ -966,10 +948,6 @@ class HeartbeatBody(BaseModel):
     # 默认 0 会被每 15~20s 的最小心跳刷掉 janitor 累计量（同 cpu/mem 的「全 0 抖动」根因）。
     tmp_janitor_removed_items_total: int | None = None
     tmp_janitor_removed_bytes_total: float | None = None
-    # Issue #5370（PR #2879 第 4 轮复审 F1）：codearts per-task 数据目录残留
-    # （最近一轮 sweeper 扫描值）。None=本次心跳没上报，不覆盖旧值（口径同 #4445）。
-    codearts_tasks_residual_dirs: int | None = None
-    codearts_tasks_residual_bytes: float | None = None
     log_lines: list[LogLineBody] = []
     probe_results: dict = {}  # {engine_name: {status, latency, last_probe, error}}
 
@@ -1025,9 +1003,6 @@ class CompleteBody(BaseModel):
     work_dir: str = ""
     engine: str = ""
     run_token: str = ""  # Step 4：认领时刻 started_at，补报守卫
-    # Issue #5370：worker 侧已核实「输出含拒绝写证据 ∧ 工作区无 git 改动/commit」。
-    # 服务端据此按 fail-closed 改记 codearts_write_denied（旧 worker 不传 = False，行为不变）。
-    write_denied: bool = False
 
 
 class FailBody(BaseModel):
@@ -1049,10 +1024,6 @@ class RequeueBody(BaseModel):
     """
     force: bool = False
     run_token: str = ""
-    #: Issue #5400：容量预检排队原因码（``sandbox_capacity_queue``）。非空 → 服务端按
-    #: 「排队回池」处理：保留 created_at（FIFO/唤醒序）、不写 RECENT_FORCE_REQUEUE、
-    #: 记连续 throttle 并在 ≥3 次后停放退避。
-    queue_wait: str = ""
 
 
 # ===== 认证中间件 =====
@@ -1383,16 +1354,6 @@ def runtime_register(body: RuntimeRegBody, request: Request, credential_id: int 
                          datetime.now(timezone.utc).isoformat() if _model_name else ""))
                 rid = c.lastrowid
                 _row_desired_json = "[]"
-            # Issue #4814 B：云引擎 max_concurrent 由 provider max_sandboxes 派生
-            # （min(现值, max_sandboxes)，只向下收敛）——认领准入的容量闸按 provider
-            # 容量判定，引擎并发上限与之对齐才不会有「准入 20 / provider 1」的空转。
-            # 未上报 provider 锚 / provider 配置缺行 / 读失败 → 不改动（fail-open）。
-            try:
-                from src.domains.runtime.engine.sandbox_capacity import (
-                    apply_cloud_max_concurrent as _apply_mc)
-                _apply_mc(c, rid, _ri_type, _ri_val)
-            except Exception as _mc_e:
-                log.warning(f"register: derive max_concurrent failed for {name}: {_mc_e}")
             # Issue #3928：注册上报的后端能力落库（available 清熔断；unavailable
             # 立即 healthy=0 + 熔断；degraded 仅挡认领，保留 #1982 healthy 语义）。
             try:
@@ -1601,15 +1562,6 @@ def _heartbeat_impl(body: HeartbeatBody, request: Request, credential_id: int):
             if _jan_val is not None:
                 _set.append(f"{_jan_col}=?")
                 _vals.append(_jan_val)
-        # Issue #5370（第 4 轮复审 F1）：codearts 残留快照同口径——只在携带时写，
-        # 避免最小在线态心跳把 sweeper 的最近扫描值清零（列由迁移 202612030001 补）。
-        for _ca_col, _ca_val in (("codearts_tasks_residual_dirs",
-                                  body.codearts_tasks_residual_dirs),
-                                 ("codearts_tasks_residual_bytes",
-                                  body.codearts_tasks_residual_bytes)):
-            if _ca_val is not None:
-                _set.append(f"{_ca_col}=?")
-                _vals.append(_ca_val)
         c.execute(f"UPDATE runtime_credentials SET {', '.join(_set)} WHERE id=?",
                   _vals + [credential_id])
         if body.runtime_ids:
@@ -2877,8 +2829,7 @@ def runtime_task_complete_v2(task_id: str, body: CompleteBodyV2,
     _validate_task_engine_uid(task_id, body.engine_uid)
     v1_body = CompleteBody(result_text=body.result_text, exit_code=body.exit_code,
                            session_id=body.session_id, work_dir=body.work_dir,
-                           engine=body.engine, run_token=body.run_token,
-                           write_denied=body.write_denied)
+                           engine=body.engine, run_token=body.run_token)
     return runtime_task_complete(task_id, v1_body, credential_id)
 
 
@@ -3091,9 +3042,7 @@ def runtime_task_complete(task_id: str, body: CompleteBody, credential_id: int =
         if _guard == "stale":
             raise HTTPException(status_code=409, detail={"code": 409,
                                                          "message": "stale report (run_token mismatch), task likely requeued or rerun"})
-    _usage = {"session_id": body.session_id, "work_dir": body.work_dir, "engine": body.engine,
-              # Issue #5370：零产出判非成功的 worker 侧证据（complete_task 消费）
-              "write_denied": bool(body.write_denied)}
+    _usage = {"session_id": body.session_id, "work_dir": body.work_dir, "engine": body.engine}
     service.set_task_signal(task_id, "stream_ended")
     service.finalize_by_stream_end(task_id, body.result_text or "", body.exit_code, usage=_usage)
     return {"status": "completed"}
@@ -3151,8 +3100,7 @@ def runtime_task_requeue(task_id: str, body: RequeueBody = RequeueBody(),
     if not task:
         raise HTTPException(status_code=404, detail={"code": 404, "message": "task not found"})
     ok = service.requeue_task(task_id, force=bool(body.force),
-                              expect_started_at=body.run_token or None,
-                              queue_wait=str(body.queue_wait or ""))
+                              expect_started_at=body.run_token or None)
     return {"status": "requeued", "recycled": ok}
 
 
@@ -3566,104 +3514,25 @@ def converge_event(task_id: str, user: dict = Depends(require_no_session_token))
     return _res
 
 
-def _terminal_task_ids_by_event_engine(cursor, rids, status: str = "") -> set:
-    """Issue #4846：runtime_id=0 的终态任务按事件侧引擎归属兜底（单一来源）。
-
-    no-progress 重派归零 runtime_id 后未被再认领、sweeper 收口 failed 的任务，
-    事件侧仍保留真实执行引擎（events.runtime 实例名，claim 时回填）。这里把
-    「事件归属命中 rids 集合」的 runtime_id=0 终态任务找出来，供设备任务视图
-    （/runtimes/{rid}/tasks）与凭据任务聚合（/credentials/{cid}/tasks）共用，
-    避免两视图统计口径分叉。
-
-    - 仅 runtime_id=0 且终态（canonical `TERMINAL_TASK_STATUSES`）的小子集走兜底，
-      正常 claim 路径的任务不受影响；
-    - 候选扫描按 created_at 倒序取最近 `_FALLBACK_TASK_SCAN_LIMIT` 条，给
-      `id IN (...)` 兜底集合封顶，避免历史任务累积触达 SQL 变量上限或拖慢列表接口；
-    - 批量按 event_seq 一次查 events，实例名解析走 resolve_instance_id
-      （双名匹配 + 可用性过滤，与事件详情兜底同源），无逐行 N+1；
-    - 兜底查询失败时记 warning（不静默），便于运维发现归属缺口复现。
-    """
-    from src.kernel.task_states import TERMINAL_TASK_STATUSES
-
-    rid_set = {int(r) for r in (rids or []) if r}
-    if not rid_set:
-        return set()
-    term_ph = ",".join("?" for _ in TERMINAL_TASK_STATUSES)
-    sql = ("SELECT id, event_seq FROM agent_tasks "
-           "WHERE COALESCE(runtime_id,0)=0 AND event_seq>0 "
-           f"AND status IN ({term_ph})")
-    params: list = list(TERMINAL_TASK_STATUSES)
-    if status:
-        sql += " AND status=?"
-        params.append(status)
-    sql += " ORDER BY created_at DESC LIMIT ?"
-    params.append(_FALLBACK_TASK_SCAN_LIMIT)
-    try:
-        rows = cursor.execute(sql, params).fetchall()
-    except Exception as e:
-        log.warning(f"issue4846 attribution fallback task scan failed: {e}")
-        return set()
-    if not rows:
-        return set()
-    seqs = sorted({int(r[1]) for r in rows if r[1]})
-    if not seqs:
-        return set()
-    ph = ",".join("?" for _ in seqs)
-    try:
-        ev_rows = cursor.execute(
-            f"SELECT seq, runtime FROM events WHERE seq IN ({ph})", seqs).fetchall()
-    except Exception as e:
-        log.warning(f"issue4846 attribution fallback event scan failed: {e}")
-        return set()
-    name_by_seq = {int(r[0]): (r[1] or "").strip() for r in ev_rows if r[1]}
-    if not name_by_seq:
-        return set()
-    from src.domains.runtime.engine.instances import resolve_instance_id
-    rid_by_name: dict[str, int] = {}
-    out: set = set()
-    for tid, seq in rows:
-        _name = name_by_seq.get(int(seq or 0), "")
-        if not _name:
-            continue
-        if _name not in rid_by_name:
-            try:
-                rid_by_name[_name] = int(resolve_instance_id(_name) or 0)
-            except Exception:
-                rid_by_name[_name] = 0
-        if rid_by_name[_name] in rid_set:
-            out.add(tid)
-    return out
-
-
 @router.get("/runtimes/{runtime_id}/tasks", operation_id="runtime_tasks_list", summary="List runtime tasks", description="Tasks of a device (front-end device view).")
 def list_runtime_tasks(runtime_id: int, user: dict = Depends(require_no_session_token),
                              status: str = "",
                              limit: int = Query(50, ge=1, le=500, description="最多返回条数，1-500"),
                              repo: str = ""):
-    """设备任务列表（M4 前端设备 [查看任务]）。
-
-    Issue #4846：runtime_id=0 的终态任务按事件侧引擎归属兜底计入——
-    no-progress 重派后未被认领、sweeper 收口 failed 的任务不再从设备视图消失。
-    """
-    clauses: list = []
-    params: list = []
+    """设备任务列表（M4 前端设备 [查看任务]）。"""
+    from src.kernel.session_manager import db, db_lock
+    clauses = ["runtime_id=?"]
+    params = [runtime_id]
+    if status:
+        clauses.append("status=?")
+        params.append(status)
+    if repo:
+        _base = repo.split(":", 1)[1] if ":" in repo else repo
+        repo_key = f"gitcode:{_base}"
+        _rk_list = [f"gitcode:{_base}", f"github:{_base}"]
+        clauses.append(f"repo_key IN ({','.join('?' * len(_rk_list))})")
+        params.extend(_rk_list)
     with _domain_cursor("runtime") as c:
-        fallback_ids = _terminal_task_ids_by_event_engine(c, [runtime_id], status)
-        if fallback_ids:
-            clauses.append(f"(runtime_id=? OR id IN ({','.join('?' * len(fallback_ids))}))")
-            params.extend([runtime_id] + sorted(fallback_ids))
-        else:
-            clauses.append("runtime_id=?")
-            params.append(runtime_id)
-        if status:
-            clauses.append("status=?")
-            params.append(status)
-        if repo:
-            _base = repo.split(":", 1)[1] if ":" in repo else repo
-            repo_key = f"gitcode:{_base}"
-            _rk_list = [f"gitcode:{_base}", f"github:{_base}"]
-            clauses.append(f"repo_key IN ({','.join('?' * len(_rk_list))})")
-            params.extend(_rk_list)
         c.execute(f"SELECT id, repo_key, agent_type, skill, status, exit_code, result_text, created_at, started_at, completed_at, issue_id, event_seq FROM agent_tasks WHERE {' AND '.join(clauses)} ORDER BY created_at DESC LIMIT ?",
                   params + [limit])
         return {"tasks": [
@@ -3787,20 +3656,13 @@ def list_credential_tasks(cid: int, user: dict = Depends(require_no_session_toke
     if not rids:
         return {"tasks": []}
     ph = ",".join("?" for _ in rids)
+    clauses = [f"runtime_id IN ({ph})"]
+    params = list(rids)
+    if status:
+        clauses.append("status=?")
+        params.append(status)
+    params.append(limit)
     with _domain_cursor("runtime") as c:
-        # Issue #4846：runtime_id=0 的终态任务按事件侧引擎归属兜底计入
-        # （与设备视图同一归属函数，单一来源），--status 过滤口径一致。
-        fallback_ids = _terminal_task_ids_by_event_engine(c, rids, status)
-        if fallback_ids:
-            clauses = [f"(runtime_id IN ({ph}) OR id IN ({','.join('?' * len(fallback_ids))}))"]
-            params = list(rids) + sorted(fallback_ids)
-        else:
-            clauses = [f"runtime_id IN ({ph})"]
-            params = list(rids)
-        if status:
-            clauses.append("status=?")
-            params.append(status)
-        params.append(limit)
         c.execute(f"SELECT id, repo_key, agent_type, skill, status, exit_code, result_text, created_at, started_at, completed_at FROM agent_tasks WHERE {' AND '.join(clauses)} ORDER BY created_at DESC LIMIT ?",
                   params)
         return {"tasks": [
@@ -4430,34 +4292,7 @@ def set_runtime_max_concurrent(runtime_id: int, body: MaxConcurrentBody,
         c.execute("SELECT 1 FROM agent_runtimes WHERE id=?", (runtime_id,))
         if not c.fetchone():
             raise HTTPException(status_code=404, detail={"code": 404, "message": "runtime not found"})
-        # Issue #4814 Required-2：人工设置即「来源=manual」——容量闸的 provider 派生
-        # （apply_cloud_max_concurrent / reconcile）此后不得再自动改写该值，否则用户
-        # 手工配的并发上限会被 provider max_sandboxes 覆盖掉且无从区分。
-        try:
-            from src.domains.runtime.engine.sandbox_capacity import SOURCE_MANUAL as _SRC_MANUAL
-            _has_src, _has_base = True, True
-            try:
-                from src.kernel.ddl_safety import table_columns as _tcols
-                _cols = set(_tcols(c, "agent_runtimes") or [])
-                _has_src = "max_concurrent_source" in _cols
-                _has_base = "max_concurrent_base" in _cols
-            except Exception:  # noqa: BLE001 - 探列失败按老库处理
-                _has_src, _has_base = False, False
-            if _has_src and _has_base:
-                c.execute("UPDATE agent_runtimes SET max_concurrent=?, "
-                          "max_concurrent_source=?, max_concurrent_base=0 WHERE id=?",
-                          (body.max_concurrent, _SRC_MANUAL, runtime_id))
-            elif _has_src:
-                c.execute("UPDATE agent_runtimes SET max_concurrent=?, "
-                          "max_concurrent_source=? WHERE id=?",
-                          (body.max_concurrent, _SRC_MANUAL, runtime_id))
-            else:
-                c.execute("UPDATE agent_runtimes SET max_concurrent=? WHERE id=?",
-                          (body.max_concurrent, runtime_id))
-        except Exception as _e:  # noqa: BLE001 - 来源标记失败不阻塞人工设置
-            log.warning(f"set max_concurrent source=manual failed for runtime {runtime_id}: {_e}")
-            c.execute("UPDATE agent_runtimes SET max_concurrent=? WHERE id=?",
-                      (body.max_concurrent, runtime_id))
+        c.execute("UPDATE agent_runtimes SET max_concurrent=? WHERE id=?", (body.max_concurrent, runtime_id))
         if not _dbreg.uses_own_dsn("runtime"):
             db.commit()
     log.info(f"Runtime max_concurrent set: rid={runtime_id} max_concurrent={body.max_concurrent}")
@@ -5493,102 +5328,39 @@ def runtime_provider_configs(cred: CredentialContext = Depends(_require_credenti
     return {"providers": providers}
 
 
-def _recent_capacity_rejections(provider_id: str) -> dict:
-    """该 provider 的「认领容量拒绝」计数 + 窗口（进程内，Issue #4814 D）。
-
-    QA 第 6 轮 M1（2026-12-02）：必须一并带出 ``window_sec``——仅 env 驱动窗口
-    （无硬默认）后，``recent=0`` 可能是「窗口未配置（window_sec=0）」也可能是
-    「真零拒绝」，读侧不带窗口无法判别，容量闸持续拒绝会被误读为无容量问题。
-    """
-    try:
-        from src.domains.runtime.engine import sandbox_capacity as _sc
-        _r = _sc.recent_rejections(provider_id) or {}
-        return {"recent": int(_r.get("recent") or 0),
-                "window_sec": float(_r.get("window_sec") or 0)}
-    except Exception:  # noqa: BLE001 - 观测数据不可读不挡接口
-        return {"recent": 0, "window_sec": 0}
-
-
-def _recent_capacity_rejections_read(provider_id: str) -> dict:
-    """响应字段视图：``{recent_capacity_rejections, reject_window_sec}``（单次读取）。"""
-    _r = _recent_capacity_rejections(provider_id) or {}
-    return {"recent_capacity_rejections": int(_r.get("recent") or 0),
-            "reject_window_sec": float(_r.get("window_sec") or 0)}
-
-
 @router.get("/provider-configs/{provider_id}/active-sandboxes",
             operation_id="runtime_provider_active_sandboxes",
             summary="Get active sandbox count for a provider",
             description="Returns active_count and max_sandboxes for throttling. System-scope credential only.")
-def runtime_provider_active_sandboxes(provider_id: str, task_id: str = "",
+def runtime_provider_active_sandboxes(provider_id: str,
                                       cred: CredentialContext = Depends(_require_credential_ctx)):
     """[沙箱迁移] v3 F4：查指定 Provider 的活跃沙箱数（流控校验用）。
 
     [安全修正] 与 provider-configs 同口径（用户裁定：rta_ 一律只查自己）——
     只能查自己凭据关联的 Provider。
-
-    Issue #4814：口径与认领准入容量闸**同源**（``cloud_sandboxes_capacity_count``
-    = 台账活性 + 在途认领占位），``max/enabled/缺行`` 经
-    ``sandbox_provider_capacity_config`` 单点取（缺行 → max=0 → 两侧都 fail-open）。
-    ``task_id`` 由执行层传入以**排除自身**：worker 预检时自己已 running、台账行尚未
-    上报，不排除会把自己算成占位并把自己 throttle 回队。
     """
     # 归属：grape_t_sandbox_provider_config 归 mgmt，跨域读写一律经 mgmt public
-    # （sandbox_provider_owned_by / sandbox_provider_capacity_config），本文件不直查该表；
+    # （sandbox_provider_owned_by / sandbox_provider_max_sandboxes），本文件不直查该表；
     # grape_t_cloud_sandboxes 归 runtime，读保留域解析（1146 回退 mgmt 历史落库位置）。
-    from src.domains.mgmt.public import (sandbox_provider_capacity_config,
+    from src.domains.mgmt.public import (sandbox_provider_max_sandboxes,
                                          sandbox_provider_owned_by)
 
     if not sandbox_provider_owned_by(provider_id, cred.id):
         raise HTTPException(status_code=403,
                             detail={"code": 403, "message": "provider not bound to this credential"})
-    cfg = sandbox_provider_capacity_config(provider_id)
-    max_sandboxes = int(cfg.get("max") or 0)
-    # [Issue #4814 兼容回归修复 2026-12-02] task_id 为空（旧版 worker 包的预检不带
-    # 自身排除参数，8070 真机实测自锁热循环 531 条消息）→ 回落「只数台账活性」旧口径：
-    # 旧 worker 自己的在途认领若被计入占位，max=1 的 provider 即判满 → 预检回队 →
-    # 再认领 → 热循环永不建箱（改前同任务可正常跑通，属新口径×旧包组合回归）。
-    # 语义=旧 worker 预检行为不劣于改前；S-C6 同源判据不变（仍只经 runtime public）。
-    # 新 worker 带 task_id 时继续用「台账活性 + 在途占位」精确口径（与认领准入闸同源）。
+    max_sandboxes = sandbox_provider_max_sandboxes(provider_id) or 10
     # [Issue #4453 S-C6 同判据] 流控计数**必须**与吊销门禁同源：此前这里复制了一份
     # `WHERE provider_id=? AND state IN ('creating','running')` 的 SQL，只看状态不看
     # 活性 → 僵尸行算作活跃，流控误报「资源满」而实际平台早无此箱（egress 失败/
     # worker 被杀留下的残留）。改调 runtime public 的同一活性三态判据，禁止再复制 SQL。
     active_count = 0
-    inflight = 0
     try:
         from src.domains.runtime import public as _rt_active
-        # Issue #4814 D：inflight 与 active_count 必须同口径（active 恒含在途占位），
-        # 无 task_id 时也计算（仅「排除自身」依赖 task_id），否则同一响应会出现
-        # 「active=台账+占位」而「inflight=0」的分叉。
-        _has_task_id = bool(str(task_id or "").strip())
-        _excl = [task_id] if _has_task_id else []
-        if _has_task_id:
-            active_count = int(_rt_active.cloud_sandboxes_capacity_count(
-                [provider_id], exclude_task_ids=_excl) or 0)
-        else:
-            # 旧 worker 包兼容（见函数头 2026-12-02 修复注）：无 task_id 时旧 worker
-            # 无法自排除，若计在途占位会自锁热循环 → 回落只数台账活性。
-            active_count = int(_rt_active.cloud_sandboxes_active_count(
-                [provider_id]) or 0)
-        inflight = int(_rt_active.cloud_sandbox_inflight_claims(
-            [provider_id], exclude_task_ids=_excl) or 0)
+        active_count = _rt_active.cloud_sandboxes_active_count([provider_id])
     except Exception as _ae:  # noqa: BLE001 - 计数失败按 0 放行（不因台账不可读挡建箱）
         log.warning(f"active-sandboxes count failed for provider {provider_id}: {_ae}")
         active_count = 0
-        inflight = 0
-    return {"active_count": active_count, "max_sandboxes": max_sandboxes,
-            # Issue #4814 D：容量闸口径与认领准入/看板同源（配置存在、max>0 且
-            # active>=max 才算满；缺行/未启用 → fail-open 恒 False）。
-            "at_capacity": bool(cfg.get("configured") and cfg.get("enabled")
-                                and max_sandboxes > 0 and active_count >= max_sandboxes),
-            "configured": bool(cfg.get("configured")),
-            "enabled": bool(cfg.get("enabled")),
-            "inflight_claims": int(inflight),
-            "excluded_task_id": str(task_id or ""),
-            # QA 第 6 轮 M1：计数与窗口并列下发——window_sec=0 表示「拒绝窗口未
-            # 配置（env 未设）」，此时 recent 恒 0 不得解读为「无容量拒绝」。
-            **_recent_capacity_rejections_read(provider_id)}
+    return {"active_count": active_count, "max_sandboxes": max_sandboxes}
 
 
 @router.get("/cloud-runtimes", operation_id="runtime_cloud_runtimes",
@@ -5880,24 +5652,6 @@ def sandbox_provider_report(body: SandboxProviderReportBody,
                 _mg_pub_up.upsert_sandbox_template_binding(
                     pid, _et, _tpl_db_id, (eng.get("version") or "")[:64], _now_iso)
                 _engines_bound += 1
-                # Issue #4888：模板探测成功（建箱 + 引擎 --version）是云端沙箱引擎的
-                # 可执行证据——写入对应 cloud runtime 的 probe 证据，health_scorer
-                # 据此在平台恢复后 10 分钟窗口内消除 consecutive_failures（仅靠心跳
-                # 不能证明沙箱能建能跑）。
-                # PR #2481 复审（Optional）：这里**只写 probe 证据**，不动 `healthy`。
-                # 无条件 `healthy=1` 会把注册链按 `llm_provider_ok=0` / backend 不可用
-                # 置下的 `healthy=0`（见同文件注册侧 apply_registration_state /
-                # backend_health.observe_capability）覆盖回来，把本该排除的引擎重新
-                # 放回调度池——healthy 的判定口径归既有 probe/capability 链路所有。
-                try:
-                    c.execute(
-                        "UPDATE agent_runtimes SET probe_status='ok', probe_last=?, "
-                        "probe_ok_streak=COALESCE(probe_ok_streak,0)+1 "
-                        "WHERE runtime_type='cloud' AND provider_id=? AND template_id=? "
-                        "AND engine_type=?",
-                        (_now_iso, str(pid), str(_tpl_db_id), _et))
-                except Exception as _pe:
-                    log.debug(f"sandbox provider report probe evidence update failed: {_pe}")
         db.commit()
     log.info(f"sandbox provider report: cred={credential_id} platform={platform} provider_id={pid} "
              f"templates={_tpl_upserted} engines_detected={_engines_bound} owner={_owner_name}")

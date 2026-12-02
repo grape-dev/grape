@@ -462,13 +462,6 @@ async def lifespan(app: FastAPI):
     from src.domains.mgmt.auth.credential_crypto import startup_audit
     startup_audit()
 
-    # 埋点域：播种事件目录 + 启动后台写入线程（单进程模式同样承载 /api/track/*）
-    try:
-        from src.domains.insight.track import bootstrap as _track_bootstrap
-        _track_bootstrap()
-    except Exception as _track_err:
-        log.warning(f"obs-track bootstrap failed: {_track_err}")
-
     # Issue #3749：worker trace 中继启动自检（单进程模式由本进程承接 POST /api/runtime/traces）。OTLP_RELAY_TARGET 为空时
     # 启动期 WARN 一次并说明 503 语义，配置存在则打印生效端点；自检失败不阻断启动。
     try:
@@ -630,10 +623,6 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         log.warning(f"Upload cleanup scheduler start failed: {e}")
 
-    # Issue #5374：对齐/对账调度由 server_tasks.start_mgmt_tasks 统一启动（A8/CS7-08）。
-    # 此处不再重复 start——该函数非幂等（每次 loop.create_task），双份循环会争抢同一
-    # 分布式锁、翻倍上游调用，且 start/stop 分属不同任务组造成生命周期错位。
-
     # P2-C (Issue #357): Large table maintenance — nullify old agent_tasks fields
     # and delete old task_messages. Runs every 6 hours with distributed lock.
     # Issue #463 P1: also delete terminal agent_tasks older than 90 days.
@@ -694,7 +683,6 @@ async def lifespan(app: FastAPI):
         await stop_plugin_sync_scheduler()
     except Exception:
         pass
-
     await server_tasks.stop_insight_tasks(app, _insight_h)
     await server_tasks.stop_worker_tasks(app, _worker_h)
     await server_tasks.stop_event_tasks(app, _event_h)
@@ -853,14 +841,6 @@ server_common.attach_health(
 # 此前挂 runtime 版，两个新增端点只在四进程 A 上存在（架构守护 Medium-2）。
 from src.domains.mgmt.routes import im as im_api
 app.include_router(im_api.router)
-
-# 埋点收数 + 版本闸门：四进程分别由 insight / mgmt 进程挂载；单进程入口必须挂同一份，
-# 否则契约合并口径（compose_contract）比 legacy 渲染多端点，部署时契约降级（A2 门禁）。
-from src.domains.insight.track import router as track_api
-from src.domains.mgmt.routes import version_gate as version_gate_api
-app.include_router(track_api)
-app.include_router(version_gate_api.router)
-
 server_common.attach_frontend(app)
 
 from fastapi.middleware.cors import CORSMiddleware

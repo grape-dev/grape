@@ -265,14 +265,7 @@ def test_pulls_mapping(gitcode_calls, _client):
     assert last["method"] == "POST" and last["body"]["head"] == "feat/x" and last["body"]["close_related_issue"] is True
 
     assert _get(client, f"{base}/pulls/9").status_code == 200
-    # Issue #6022：pulls get 缺统计时只允许追加一次 files 回填拉取——get 之后的上游调用
-    # 必须全部是 GET /pulls/9/files（不得发散成其它端点）。
-    _get_idx = next(i for i, c in enumerate(gitcode_calls)
-                    if c["method"] == "GET" and c["url"].split("?")[0].endswith("/pulls/9"))
-    _after = gitcode_calls[_get_idx + 1:]
-    assert _after, "缺统计时必须回填一次 /pulls/9/files"
-    assert all(c["method"] == "GET" and c["url"].split("?")[0].endswith("/pulls/9/files")
-               for c in _after), [(c["method"], c["url"]) for c in _after]
+    assert gitcode_calls[-1]["url"].endswith("/pulls/9")
 
     r = client.put(f"{base}/pulls/9/merge")
     assert r.status_code == 200
@@ -1143,8 +1136,7 @@ def test_pulls_files_diff_normalization(monkeypatch, _client):
     monkeypatch.setattr("src.domains.mgmt.user.repo_manager._req", _fake_req)
     r = _get(_client, f"{base}/pulls/9/files")
     assert r.status_code == 200
-    # Issue #6022：pulls files 输出恒为 {files, _pagination} 包装
-    files = r.json()["files"]
+    files = r.json()
 
     assert files[0]["patch"]["diff"] == "@@ -1 +1 @@\n+a"
     assert files[0]["patch"]["added_lines"] == 1
@@ -1170,18 +1162,16 @@ def test_pulls_files_diff_patch_string_form(monkeypatch, _client):
                         lambda m, u, token="", body=None: [dict(f) for f in upstream])
     r = _get(_client, f"{base}/pulls/9/files")
     assert r.status_code == 200
-    f = r.json()["files"][0]
+    f = r.json()[0]
     assert isinstance(f["patch"], dict) and f["patch"]["diff"] == "@@ -1 +1 @@\n+a"
 
-def test_pulls_files_diff_non_list_normalized(monkeypatch, _client):
-    """Issue #6022：非 list 上游（无 files/changes）也收敛为唯一包装形态，总数显式 null。"""
+def test_pulls_files_diff_non_list_passthrough(monkeypatch, _client):
+    """Issue #731：非 list 出参（如错误回显 dict）不做归一化，原样透传。"""
     base = f"/api/git-repo/{OWNER}/{REPO}"
     monkeypatch.setattr("src.domains.mgmt.user.repo_manager._req",
                         lambda m, u, token="", body=None: {"ok": True})
     r = _get(_client, f"{base}/pulls/9/files")
-    assert r.status_code == 200
-    assert r.json() == {"files": [], "_pagination": {"page": 1, "per_page": 100,
-                                                     "changed_files": None}}
+    assert r.status_code == 200 and r.json() == {"ok": True}
 
 def test_pulls_files_diff_double_encoded_patch_decoded(monkeypatch, _client):
     """Issue #750：patch 为双重 JSON 编码字符串时内层解码，.patch.diff 为裸 diff 文本。"""
@@ -1194,7 +1184,7 @@ def test_pulls_files_diff_double_encoded_patch_decoded(monkeypatch, _client):
                         lambda m, u, token="", body=None: [dict(f) for f in upstream])
     r = _get(_client, f"{base}/pulls/9/files")
     assert r.status_code == 200
-    f = r.json()["files"][0]
+    f = r.json()[0]
     assert isinstance(f["patch"], dict)
     assert f["patch"]["diff"] == raw_diff  # 裸 diff 文本，非 JSON 字符串
 
@@ -1208,7 +1198,7 @@ def test_pulls_files_diff_raw_patch_string_wrapped(monkeypatch, _client):
                         lambda m, u, token="", body=None: [dict(f) for f in upstream])
     r = _get(_client, f"{base}/pulls/9/files")
     assert r.status_code == 200
-    f = r.json()["files"][0]
+    f = r.json()[0]
     assert isinstance(f["patch"], dict) and f["patch"]["diff"] == raw_diff
 
 def test_pulls_files_diff_json_string_without_diff_key_wrapped(monkeypatch, _client):
@@ -1221,7 +1211,7 @@ def test_pulls_files_diff_json_string_without_diff_key_wrapped(monkeypatch, _cli
                         lambda m, u, token="", body=None: [dict(f) for f in upstream])
     r = _get(_client, f"{base}/pulls/9/files")
     assert r.status_code == 200
-    f = r.json()["files"][0]
+    f = r.json()[0]
     # json.dumps({"text":...}) 不是合法 JSON 语义下的裸 diff？不——它可解码但无 diff 键，按裸字符串原样包裹
     assert f["patch"]["diff"] == json.dumps({"text": "@@ -1 +1 @@\n+x"})
 
@@ -1235,7 +1225,7 @@ def test_pulls_files_diff_json_string_with_empty_diff_wrapped(monkeypatch, _clie
                         lambda m, u, token="", body=None: [dict(f) for f in upstream])
     r = _get(_client, f"{base}/pulls/9/files")
     assert r.status_code == 200
-    f = r.json()["files"][0]
+    f = r.json()[0]
     assert f["patch"]["diff"] == payload
 
 def test_commits_sha_ref_filter_passthrough(gitcode_calls, _client):

@@ -1,13 +1,10 @@
-# -*- coding: utf-8 -*-
-"""自报完成端点 = 纯记录器（产物而非闸门）契约测试。
+"""自报完成端点 × 交接校验联动测试（模拟数据 + 副作用断言）。
 
-架构口径（#5425 收敛后）：交接判定/续跑/升级的唯一入口是引擎流收尾
-（service.finalize_by_stream_end，行为测试见 test_issue_5425_handoff_resume.py）。
-本文件钉死：
-1. 端点对缺交接任务照常接受自报（记录 self_reported/result_text，不拦、不派发、
-   不写 HANDOFF_* 状态、响应不再携带任何 handoff 字段）；
-2. 终态仍由流收尾定案（pending_finalize 语义保持）；
-3. 流收尾路径的告警/指标/fail-open 钉子（A13/A14 归位到流收尾侧）。
+验的不是「接口能返回 200」，而是三件事：
+1. 缺交接时响应里带 `handoff` 引导块（命令 + 引导语）；
+2. **只读**——校验本身不改 issue.status / 不改任务终态 / 不新增交棒事件；
+3. 补上交接后同一个人再自报 → `handoff` 消失（提示可自愈），
+   以及末节点 / 等用户态不会被误提示。
 """
 
 from __future__ import annotations
@@ -109,74 +106,147 @@ def _a2a_event_count():
         return int(r[0] if r else 0)
 
 
-def _task_errors():
-    with db_lock:
-        raw = db.cursor().execute(
-            "SELECT errors FROM agent_tasks WHERE id=?", (TASK,)).fetchone()[0] or ""
-    return json.loads(raw) if raw else []
-
-
-# ---------------------------------------------------------------- 端点 = 纯记录器
-
-def test_self_report_is_pure_recorder():
-    """缺交接义务存在时，端点照常接受自报：不拦、不派发、不写 HANDOFF 状态。
-
-    交接的判定/续跑/升级全部由 finalize_by_stream_end 承担（见 resume 测试文件）；
-    端点只记录产物（self_reported/result_text），终态仍由流收尾定案。
-    """
+def test_missing_handoff_returns_guidance_and_stays_readonly():
     _seed()
     before = _issue_row()
     r = _complete(_token())
     assert r.status_code == 200
     body = r.json()
-    assert body["ok"] is True
-    assert body["self_reported"] is True
-    assert body["pending_finalize"] is True      # 终态由流收尾定案
-    for absent in ("handoff", "handoff_required", "handoff_resume", "attempt"):
-        assert absent not in body, f"pure recorder must not carry {absent}"
-    # 只读：issue 状态不变、没有替 agent 派发任何交棒事件、不写 HANDOFF_* 标记
+    assert body["handoff"]["status"] == "missing"
+    assert body["handoff"]["target_agent"] == "qa"
+    assert len(body["handoff"]["commands"]) == 3
+    assert "现在不要结束本次会话" in body["handoff"]["guidance"]
+    # 只读：issue 状态不变、没有替 agent 派发任何交棒事件
     assert _issue_row() == before
     assert _a2a_event_count() == 0
-    assert not [e for e in _task_errors()
-                if isinstance(e, dict) and str(e.get("error_code", "")).startswith("HANDOFF")]
-    with db_lock:
-        row = db.cursor().execute(
-            "SELECT status FROM agent_tasks WHERE id=?", (TASK,)).fetchone()
-    assert row[0] == "running"                   # 未被端点定案
+
+
+def test_nudge_clears_after_a2a_is_done():
+    _seed()
+    assert "handoff" in _complete(_token()).json()
+    append_event(repo_key=REPO, event_type="a2a_event", agent_type="qa",
+                 payload={"issue_number": ISSUE_NUM}, status="queued")
+    body = _complete(_token()).json()
+    assert "handoff" not in body
+
+
+def test_terminal_node_is_not_nudged():
+    _seed(agent_type="qa")
+    body = _complete(_token("qa")).json()
+    assert "handoff" not in body
+
+
+def test_waiting_issue_is_not_nudged():
+    _seed(issue_status="awaiting_input")
+    body = _complete(_token()).json()
+    assert "handoff" not in body
+
+
+def test_pending_review_exit_is_not_nudged():
+    _seed(issue_status="pending_review")
+    body = _complete(_token()).json()
+    assert "handoff" not in body
 
 
 def test_existing_response_fields_are_preserved():
-    """A14 回归：自报照常落库（ok/self_reported 语义不变，结构化产物入库）。"""
+    """A14 回归：未上报版本的老客户端，自报照常落库（现有 ok/self_reported 语义不变）。"""
     _seed()
     body = _complete(_token(), {"actions": ["a"], "conclusion": "c"}).json()
     assert body["ok"] is True
-    assert body["self_reported"] is True
-    assert "handoff_required" not in body
-    assert "handoff" not in body
+    assert body["self_reported"] is True          # 老客户端：自报被接受
+    assert "handoff_required" not in body         # 新契约字段只给版本门内的客户端
+    assert body["handoff"]["status"] == "missing" # 引导块照旧附带
     with db_lock:
         row = db.cursor().execute(
             "SELECT self_reported, result_text FROM agent_tasks WHERE id=?", (TASK,)).fetchone()
     assert row[0] == 1 and '"conclusion"' in (row[1] or "")
 
 
-def test_agent_fixing_it_via_pending_review_then_reports():
-    """闭环：agent 挂待审核后自报 → 端点照常接受（issue 停留 pending_review）。"""
+def test_version_gated_client_gets_refusal_contract():
+    """版本门内的客户端：首次缺交接不被接受，靠新增字段 handoff_required 表达。"""
     _seed()
+    body = _complete(_token(), {"client_version": "0.3.5"}).json()
+    assert body["ok"] is True                    # A14：已发布字段不翻转
+    assert body["handoff_required"] is True      # 新增字段表达「先补动作」
+    assert body["self_reported"] is False
+    assert body["handoff"]["status"] == "missing"
     with db_lock:
-        card_id = db.cursor().execute(
-            "SELECT id FROM issue WHERE repo_key=? AND issue_number=?",
-            (REPO, str(ISSUE_NUM))).fetchone()[0]
-    r = CLIENT.post(f"/api/issues/{card_id}/pending-review",
-                    json={"review_points": "实现完成，请人确认下一步"},
-                    headers={"Authorization": f"Bearer {_token()}"})
-    assert r.status_code == 200, r.text
-    assert r.json()["status"] == "pending_review"
-    body = _complete(_token()).json()
-    assert body["ok"] is True and body["self_reported"] is True
-    assert _issue_row()[0] == "pending_review"
+        row = db.cursor().execute(
+            "SELECT self_reported FROM agent_tasks WHERE id=?", (TASK,)).fetchone()
+    assert row[0] == 0
 
 
-# ---------------------------------------------------------------- 流收尾侧钉子
+def test_second_missing_report_escalates_and_is_accepted(monkeypatch):
+    """第二次仍缺交接 → 告警一次，并放行自报（不再拒绝）。"""
+    _seed()
+    calls: list = []
+    from src.domains.runtime import handoff_guard
+    monkeypatch.setattr(handoff_guard, "notify_missing_handoff",
+                        lambda task, rep: calls.append(task.get("id")) or True)
+    first = _complete(_token(), {"client_version": "0.3.5"}).json()
+    assert first["handoff_required"] is True and first["self_reported"] is False
+    second = _complete(_token(), {"actions": ["a"], "conclusion": "c",
+                                  "client_version": "0.3.5"}).json()
+    assert second["ok"] is True
+    assert second["self_reported"] is True
+    assert second["handoff"]["escalated"] is True
+    assert calls == [TASK]
+    with db_lock:
+        row = db.cursor().execute(
+            "SELECT status, self_reported, result_text FROM agent_tasks WHERE id=?",
+            (TASK,)).fetchone()
+    assert row[0] == "running"               # 终态仍由流结束定案
+    assert row[1] == 1                       # 第二次自报被接受
+    assert '"conclusion"' in (row[2] or "")
+
+
+def test_alert_marker_only_after_successful_notify(monkeypatch):
+    """通知失败不落 HANDOFF_ALERTED：下一次还能再告警（B 类整改的钉子）。"""
+    _seed()
+    from src.domains.runtime import handoff_guard
+    attempts: list = []
+
+    def _fail(task, rep):
+        attempts.append(task.get("id"))
+        return False
+
+    monkeypatch.setattr(handoff_guard, "notify_missing_handoff", _fail)
+    _complete(_token(), {"client_version": "0.3.5"})
+    _complete(_token(), {"client_version": "0.3.5"})
+    with db_lock:
+        errors = db.cursor().execute(
+            "SELECT errors FROM agent_tasks WHERE id=?", (TASK,)).fetchone()[0] or ""
+    assert "HANDOFF_ALERTED" not in errors    # 没送达 → 不落标记
+    assert attempts == [TASK]                 # 第二次仍在重试告警
+    assert handoff_guard.mark_alerted({"id": TASK}, 2) is True
+
+
+def test_event_detail_url_rejects_loopback_and_prefers_web_base(monkeypatch):
+    """深链基址：私网/回环地址不能给 IM 用户；配置了 web_base_url 优先用它。"""
+    from src.domains.runtime import handoff_guard
+
+    task = {"repo_key": REPO, "event_seq": 42, "server_url": "http://127.0.0.1:8081"}
+    assert handoff_guard.event_detail_url(task) == ""
+    task["server_url"] = "https://grape.example.com/"
+    assert handoff_guard.event_detail_url(task).endswith("/app/he/repo/#event/42")
+    monkeypatch.setattr(handoff_guard, "_public_base", lambda: "https://web.example.com")
+    assert handoff_guard.event_detail_url(
+        {"repo_key": REPO, "event_seq": 7, "server_url": ""}
+    ) == "https://web.example.com/app/he/repo/#event/7"
+
+
+def test_task_status_and_result_untouched_on_first_refusal():
+    """首次缺交接被拒：任务行不落终态、不写 self_reported/result_text。"""
+    _seed()
+    _complete(_token(), {"actions": ["a"], "conclusion": "c", "client_version": "0.3.5"})
+    with db_lock:
+        row = db.cursor().execute(
+            "SELECT status, self_reported, result_text FROM agent_tasks WHERE id=?",
+            (TASK,)).fetchone()
+    assert row[0] == "running"
+    assert row[1] == 0
+    assert (row[2] or "") == ""
+
 
 def test_stream_end_completes_with_missing_handoff_and_alerts(monkeypatch):
     """流结束仍缺交接：立即告警，但照常收尾（不再挂在 running）。"""
@@ -194,41 +264,35 @@ def test_stream_end_completes_with_missing_handoff_and_alerts(monkeypatch):
     assert row[0] == "completed"
 
 
-def test_alert_marker_only_after_successful_notify(monkeypatch):
-    """通知失败不落 HANDOFF_ALERTED：下一次还能再告警（B 类整改的钉子）。"""
+def test_agent_fixing_it_via_pending_review_clears_the_nudge():
+    """闭环：agent 按提示挂待审核后，同一任务再自报 → 不再提示（且状态不被守卫改动）。"""
     _seed()
-    from src.domains.runtime import handoff_guard
-    attempts: list = []
-
-    def _fail(task, rep):
-        attempts.append(task.get("id"))
-        return False
-
-    monkeypatch.setattr(handoff_guard, "notify_missing_handoff", _fail)
-    from src.domains.runtime.engine import service as svc
-    # 无会话指针 → 续跑跳过 → 直接走升级告警路径；通知失败仍照常收尾
-    assert svc.finalize_by_stream_end(TASK, "stream ended", 0) is True
-    assert "HANDOFF_ALERTED" not in json.dumps(_task_errors())  # 没送达 → 不落标记
-    assert attempts == [TASK]
-    assert handoff_guard.mark_alerted({"id": TASK}, 2) is True
+    with db_lock:
+        card_id = db.cursor().execute(
+            "SELECT id FROM issue WHERE repo_key=? AND issue_number=?",
+            (REPO, str(ISSUE_NUM))).fetchone()[0]
+    r = CLIENT.post(f"/api/issues/{card_id}/pending-review",
+                    json={"review_points": "实现完成，请人确认下一步"},
+                    headers={"Authorization": f"Bearer {_token()}"})
+    assert r.status_code == 200, r.text
+    assert r.json()["status"] == "pending_review"
+    body = _complete(_token()).json()
+    assert "handoff" not in body
+    assert _issue_row()[0] == "pending_review"
 
 
-def test_guard_exception_does_not_break_finalize(monkeypatch):
-    """守卫自身异常必须 fail-open：流收尾照常完成（不把任务挂在 running）。"""
+def test_guard_exception_does_not_break_complete(monkeypatch):
+    """守卫自身异常必须 fail-open：自报完成照常 200。"""
     _seed()
     from src.domains.runtime import handoff_guard
     monkeypatch.setattr(handoff_guard, "_read_issue",
                         lambda *a, **k: (_ for _ in ()).throw(RuntimeError("db down")))
-    from src.domains.runtime.engine import service as svc
-    assert svc.finalize_by_stream_end(TASK, "stream ended", 0) is True
-    with db_lock:
-        row = db.cursor().execute(
-            "SELECT status FROM agent_tasks WHERE id=?", (TASK,)).fetchone()
-    assert row[0] == "completed"
+    r = _complete(_token())
+    assert r.status_code == 200
+    assert "handoff" not in r.json()
 
-
-def test_missing_verdict_is_counted_by_metric(monkeypatch):
-    """A13 接线钉死：流收尾的判定结果真的落进指标（不是只打日志）。"""
+def test_missing_verdict_is_counted_by_metric():
+    """A13 接线钉死：自报端点的判定结果真的落进指标（不是只打日志）。"""
     from prometheus_client import CollectorRegistry
 
     from src.kernel import handoff_metrics as hm
@@ -237,29 +301,8 @@ def test_missing_verdict_is_counted_by_metric(monkeypatch):
     assert hm.install(reg) is True
     try:
         _seed()
-        from src.domains.runtime import handoff_guard
-        monkeypatch.setattr(handoff_guard, "notify_missing_handoff",
-                            lambda task, rep: True)
-        from src.domains.runtime.engine import service as svc
-        # 无会话指针 → 升级路径 → observe_check(MISSING) 计数
-        assert svc.finalize_by_stream_end(TASK, "stream ended", 0) is True
+        assert "handoff" in _complete(_token()).json()
         assert reg.get_sample_value(
             hm.CHECK_TOTAL_METRIC, {"result": "missing"}) == 1.0
     finally:
         hm._INSTALLS[:] = [i for i in hm._INSTALLS if i["registry"] is not reg]
-
-
-# ---------------------------------------------------------------- 深链单测
-
-def test_event_detail_url_rejects_loopback_and_prefers_web_base(monkeypatch):
-    """深链基址：私网/回环地址不能给 IM 用户；配置了 web_base_url 优先用它。"""
-    from src.domains.runtime import handoff_guard
-
-    task = {"repo_key": REPO, "event_seq": 42, "server_url": "http://127.0.0.1:8081"}
-    assert handoff_guard.event_detail_url(task) == ""
-    task["server_url"] = "https://grape.example.com/"
-    assert handoff_guard.event_detail_url(task).endswith("/app/he/repo/#event/42")
-    monkeypatch.setattr(handoff_guard, "_public_base", lambda: "https://web.example.com")
-    assert handoff_guard.event_detail_url(
-        {"repo_key": REPO, "event_seq": 7, "server_url": ""}
-    ) == "https://web.example.com/app/he/repo/#event/7"

@@ -913,38 +913,8 @@ ORG_SCENE_NODES = [
 ]
 
 
-def _fill_explicit_user_skill_id(name: str, repo_key: str, user_id: int,
-                                 resolver) -> int:
-    """Issue #5187：显式 user 档绑定回填（owner 对仓库属主/操作者可用才回填）。
-
-    与 ``scene_skill_scope.evaluate`` 同一判据（``owner_available``）：仅当技能
-    owner 等于操作者或仓库属主账号时才认定是显式绑定，避免同名个人档被隐式绑定。
-    """
-    try:
-        from src.api.scene_skill_scope import owner_available, repo_owner_uid
-        _op = str(user_id or "") or repo_owner_uid(repo_key)
-        if not _op:
-            return 0
-        _sid = int(resolver(name, repo_key=repo_key or "",
-                            user_id=_op, allow_user=True) or 0)
-        if not _sid:
-            return 0
-        from src.domains.mgmt.user.db import get_skill_by_id
-        _row = get_skill_by_id(_sid) or {}
-        if str(_row.get("scope") or "") != "user":
-            return 0
-        if not owner_available(_row.get("owner_id"), repo_key,
-                               operator_id=_op):
-            return 0
-        return _sid
-    except Exception as e:  # noqa: BLE001 - 回填失败不阻断保存链
-        log.warning(f"scene node explicit user skill resolve failed "
-                    f"(skill={name}): {e}")
-        return 0
-
-
 def fill_scene_nodes_skill_id(nodes: list, repo_key: str = "", user_id: int = 0,
-                              resolver=None, *, scene_id: str = "") -> list:
+                              resolver=None) -> list:
     """Issue #3914 E：场景节点「存名必存 id」——返回补齐 skill_id 后的节点列表。
 
     背景：节点只落 ``skill`` 名时，派发侧只能按名解析（user→repo→official 三档同名
@@ -954,10 +924,8 @@ def fill_scene_nodes_skill_id(nodes: list, repo_key: str = "", user_id: int = 0,
     - 节点已有**非 0** skill_id → 保留（不覆盖前端显式选择）；``skill_id=0`` 或缺省
       → 视为「未存 id」按名解析回填（存量/老前端只落 0 的节点正需回填）；
     - 无技能名 / 非 dict 节点 → 原样返回；
-    - 有技能名无 id → 先按 repo→official 解析回填（Issue #4040）；解析不到时，
-      若同名 user 档技能的 owner 对当前仓库属主/操作者可用（显式绑定，Issue #5187），
-      也回填该 user 档 id，与 ``scene_skill_scope.evaluate`` 单一判官口径一致；
-    - 解析不到保持原样（派发时按名降级 + warning，与 #979 存量回填同口径）。
+    - 有技能名无 id → 按 name 解析回填；解析不到保持原样（派发时按名降级 + warning，
+      与 #979 存量回填同口径）。
     ``resolver`` 仅供测试注入（默认 mgmt.user.db.resolve_skill_id）。
     纯内存变换：不就地改入参、异常不外抛（保存链不得因解析失败被阻断）。
     """
@@ -976,13 +944,9 @@ def fill_scene_nodes_skill_id(nodes: list, repo_key: str = "", user_id: int = 0,
             out.append(n)
             continue
         try:
-            # Issue #4040：仓库级场景按名回填优先只认 repo→official
+            # Issue #4040：仓库级场景按名回填只认 repo→official，禁个人档
             _sid = int(_resolve(_name, repo_key=repo_key or "",
                                 user_id=user_id or 0, allow_user=False) or 0)
-            if not _sid:
-                # Issue #5187：显式 user 档绑定（owner 可用）同样存名必存 id
-                _sid = _fill_explicit_user_skill_id(
-                    _name, repo_key or "", user_id or 0, _resolve)
         except Exception as e:
             log.warning(f"scene node skill resolve failed (skill={_name}): {e}")
             _sid = 0
@@ -997,13 +961,11 @@ def create_custom_scene(scene_id: str, name: str, description: str,
                         repo_key: str, nodes: list, onboarding: str = "repo-onboarding",
                         display_name: str = "", created_by: str = "", icon: str = "",
                         scene_type: str = "standard", pr_subscription_enabled: int = 0,
-                        linked_repos: list = None, user_id: int = 0) -> int:
+                        linked_repos: list = None) -> int:
     """Create or reactivate a repo-scoped custom scene in DB. Returns DB id."""
     db, lock = _db()
-    # Issue #3914 E：存名必存 id；Issue #5187：user_id 供显式 user 档绑定回填判定 owner
-    nodes_json = json.dumps(
-        fill_scene_nodes_skill_id(nodes, repo_key, user_id, scene_id=scene_id),
-        ensure_ascii=False)
+    # Issue #3914 E：存名必存 id（仓库级场景只允许 repo/official 档 → user_id=0）
+    nodes_json = json.dumps(fill_scene_nodes_skill_id(nodes, repo_key), ensure_ascii=False)
     linked_repos_json = json.dumps(linked_repos or [], ensure_ascii=False)
     from datetime import datetime, timezone
     now = datetime.now(timezone.utc).isoformat()
@@ -1191,14 +1153,11 @@ def _try_set_display_name(c, row_id: int, display_name: str):
 def update_custom_scene(scene_id: str, repo_key: str,
                         nodes: list, name: str | None = None, description: str | None = None,
                         icon: str | None = None, pr_subscription_enabled: int | None = None,
-                        linked_repos: list | None = None, user_id: int = 0):
+                        linked_repos: list | None = None):
     """Update a repo-scoped custom scene."""
     db, lock = _db()
     # Issue #3914 E：存名必存 id（保存链路单点收口，复制/组织场景同样受益）
-    # Issue #5187：user_id 供显式 user 档绑定回填判定 owner
-    nodes_json = json.dumps(
-        fill_scene_nodes_skill_id(nodes, repo_key, user_id, scene_id=scene_id),
-        ensure_ascii=False)
+    nodes_json = json.dumps(fill_scene_nodes_skill_id(nodes, repo_key), ensure_ascii=False)
     from datetime import datetime, timezone
     now = datetime.now(timezone.utc).isoformat()
     with lock:
@@ -1343,35 +1302,22 @@ def apply_market_scene_by_name(repo_key: str, scene_name: str, user_id: int = 0)
     return real_scene_id
 
 
-def scene_exists_in_repo(scene_id: str, repo_key: str, user_id: int = 0) -> bool:
+def scene_exists_in_repo(scene_id: str, repo_key: str) -> bool:
     """校验 scene_id 是否为该仓库内已存在的场景副本（devops_pipeline_scene 行）。
 
     Issue #541 派发侧/写侧共用兜底：仓内查不到的 scene_id 不应被静默当作
     有效绑定（模板名误写场景的判定依据）。空值返回 False。
-
-    Issue #5938：个人场景（scene_market scope='user'）不落 devops_pipeline_scene，
-    仅按仓内行判定会把已绑定的个人场景恒判为 no_scene（失败文案丢失真实阶段）。
-    user_id 已知时补查个人场景（与 get_scene_engine_binding 的 user 兜底同源），
-    命中即视为存在；否则维持原仓内判定语义。
     """
-    if not scene_id:
+    if not scene_id or not repo_key:
         return False
-    if repo_key:
-        from src.domains.mgmt import public as _public
-        try:
-            # 走本域任意拓扑原语：api / runtime 进程调用时进程主库没有本表（视图 0），
-            # 原先直发 SQL 会 1146 被吞成 False，把「仓内存在」误判成「不存在」。
-            if _public.scene_id_exists_any(scene_id, repo_key):
-                return True
-        except Exception as e:
-            log.warning(f"scene_exists_in_repo: query failed: {e}")
-    if user_id:
-        try:
-            if _query_user_market_scene_nodes(scene_id, user_id) is not None:
-                return True
-        except Exception as e:
-            log.warning(f"scene_exists_in_repo: user scene query failed: {e}")
-    return False
+    from src.domains.mgmt import public as _public
+    try:
+        # 走本域任意拓扑原语：api / runtime 进程调用时进程主库没有本表（视图 0），
+        # 原先直发 SQL 会 1146 被吞成 False，把「仓内存在」误判成「不存在」。
+        return bool(_public.scene_id_exists_any(scene_id, repo_key))
+    except Exception as e:
+        log.warning(f"scene_exists_in_repo: query failed: {e}")
+        return False
 
 
 def scene_pool_binding_warning(scene_id: str, repo_key: str) -> str:
@@ -1484,49 +1430,26 @@ def get_scene_engine_binding(scene_id: str, agent_type: str, repo_key: str = "",
     """
     _empty = {"status": "no_scene", "engine_ids": [], "engine_uids": [],
               "engine_priorities": {}}
-    # Issue #5938：repo_key 归一容错——调用方有的传 gitcode:owner/repo、有的传 owner/repo，
-    # 场景行只按落库值精确匹配。先原值、再归一值查询，避免同一场景在 explain/派发两侧
-    # 因前缀形态不同被判 no_scene（读侧作用域分叉）。
-    cfg = None
-    _candidates = [repo_key or ""]
     try:
-        from src.kernel.repo_key import from_repo_key as _from_repo_key
-        _norm = (_from_repo_key(repo_key or "") or "").strip()
-        if _norm and _norm != (repo_key or ""):
-            _candidates.append(_norm)
-    except Exception:
-        pass
-    for _rk in _candidates:
-        try:
-            cfg = get_pipeline_config(scene_id, repo_key=_rk)
-        except Exception as e:
-            log.warning(f"get_scene_engine_binding: scene query failed: {e}")
-            cfg = None
-        if cfg and not cfg.get("fallback"):
-            break
+        cfg = get_pipeline_config(scene_id, repo_key=repo_key)
+    except Exception as e:
+        log.warning(f"get_scene_engine_binding: scene query failed: {e}")
+        return _empty
+    if not cfg:
+        return _empty
     # pipelines.json default 兜底（fallback=True）：请求的 scene_id 未解析到真实场景
-    # → 不得把兜底 default 节点当作真实绑定语义（Issue #653），但仍允许个人场景兜底。
-    _cfg_resolved = bool(cfg) and not cfg.get("fallback")
+    # → 视为 no_scene（Issue #653：不得把兜底 default 节点当作真实绑定语义）
+    if cfg.get("fallback"):
+        return _empty
     node = None
     # Issue #955：id 优先、tag 兜底——节点 id 即角色名（agent_type），tag 为展示
     # 阶段名；非标准 tag（如中文阶段名）的存量场景按 id 匹配恢复引擎绑定
     from src.domains.runtime.public import node_matches_agent_role
-    if _cfg_resolved:
-        for n in cfg.get("nodes") or []:
-            if node_matches_agent_role(n, agent_type):
-                node = n
-                break
-    # Issue #5938：个人场景（scene_market scope=user）不落 devops_pipeline_scene，
-    # 标准解析链查不到节点；user_id 已知时按个人场景节点兜底（与 get_node_by_tag 同源）。
-    if node is None and user_id:
-        _user_nodes = _query_user_market_scene_nodes(scene_id, user_id)
-        for n in (_user_nodes or []):
-            if isinstance(n, dict) and node_matches_agent_role(n, agent_type):
-                node = n
-                break
+    for n in cfg.get("nodes") or []:
+        if node_matches_agent_role(n, agent_type):
+            node = n
+            break
     if node is None:
-        if not _cfg_resolved:
-            return _empty
         return {"status": "no_node", "engine_ids": [], "engine_uids": [],
                 "engine_priorities": {}}
     uids = [str(u or "").strip().lower() for u in (node.get("engine_runtime_uids") or [])

@@ -45,36 +45,6 @@ from src.domains.runtime.vcs.card_contract import (
 )
 
 
-# D1（Issue #5302）：webhook 归一化声明位——表/契约整卡覆盖时，缺失即回落到
-# 文件卡声明（存量表行无这些列，升级不能因此静默丢失动作词表/正文路径）。
-_WEBHOOK_DECLARATION_FIELDS = (
-    "webhook_action_map",
-    "webhook_body_paths",
-    "webhook_content_key_paths",
-    "webhook_redact_keys",
-    "webhook_object_family_paths",
-)
-
-
-_ABSENT_SCALARS = (None, "")
-
-
-def _declaration_absent(raw: dict, key: str) -> bool:
-    """声明位是否「未声明」：缺键、None/空串，或空容器（{} / [] / ()）。
-
-    空容器必须算未声明：表行里 `webhook_action_map` 落成 `{}` 与「这行没配」
-    在语义上等价，若不算缺失，空对象会把文件卡里的真实声明遮蔽掉（D1 口径）。
-    """
-    if key not in raw:
-        return True
-    value = raw.get(key)
-    if isinstance(value, str):
-        return value.strip() == ""
-    if isinstance(value, (dict, list, tuple, set, frozenset)):
-        return len(value) == 0
-    return value in _ABSENT_SCALARS
-
-
 class PlatformCardSource(ABC):
     """一个平台卡来源（策略对象）：返回 {provider: 卡字段 raw}。"""
 
@@ -253,10 +223,10 @@ class OwnerTableCardSource(PlatformCardSource):
             # pr_head_filter …）当成"显式给了非法值"整卡拒绝，最终回退文件卡——
             # 表行加了也不生效。语义对齐配置文件："键缺席 = 未声明"，
             # 因此**省略空列**，但保留 0 / False 这类有效假值。
-            # F-C（Issue #5302）：JSON 声明位（webhook_*）在表里是文本，读侧
-            # 统一经投影适配器反序列化；表行为唯一可写事实。
-            from src.domains.runtime.vcs.card_projection import row_to_card_raw
-            out[provider] = row_to_card_raw(row, row.keys(), self._skip)
+            out[provider] = {
+                k: v for k, v in row.items()
+                if k not in self._skip and v is not None and v != ""
+            }
         return out
 
 
@@ -320,8 +290,7 @@ class ServerContractCardSource(PlatformCardSource):
         if not cards:
             # 服务端确实没返回任何卡（表里 0 行 enabled）：属配置问题，不算通道故障
             self.degraded = "contract_empty"
-        from src.domains.runtime.vcs.card_projection import row_to_card_raw
-        return {p: row_to_card_raw(raw, raw.keys()) for p, raw in cards.items()}
+        return cards
 
 
 class PlatformCardAssembler:
@@ -436,17 +405,15 @@ class PlatformCardAssembler:
         merged = dict(raw)
         base = base_raw or {}
         for key in SEMANTIC_EMPTY_KEYS:
-            if _declaration_absent(merged, key):
-                if key in base:
-                    merged[key] = base[key]
-                else:
-                    merged.pop(key, None)
-        # D1（Issue #5302）：归一化声明位是文件卡新增字段，存量表行没有这些列。
-        # 表/契约整卡覆盖时缺失即「未声明」——回落到文件卡声明，避免升级后
-        # 动作词表/正文路径静默丢失（与上面凭据列同一「显式声明优先」口径）。
-        for key in _WEBHOOK_DECLARATION_FIELDS:
-            if _declaration_absent(merged, key) and key in base:
+            value = merged.get(key)
+            undeclared = (key not in merged) or (
+                isinstance(value, str) and value.strip() == "")
+            if not undeclared:
+                continue
+            if key in base:
                 merged[key] = base[key]
+            else:
+                merged.pop(key, None)
         return merged
 
     # ---- 2) 建卡（含非法回退） ----------------------------------------------

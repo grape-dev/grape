@@ -35,8 +35,6 @@ from src.kernel.config import log
 # 结构性空集的两种原因码（落 result_text，供 SQL/日志检索）
 REASON_NO_TAG_CAPABILITY = "no_tag_capability"
 REASON_NO_SCOPE_COVERAGE = "no_scope_coverage"
-# Issue #5935：有 tag、有 scope 覆盖，但候选引擎全部关闭广播（**非结构性**，可运维恢复）
-REASON_NO_BROADCAST_CANDIDATE = "no_broadcast_candidate"
 # 软阈值告警 / 硬阈值取消的原因码
 REASON_WAIT_WARN = "queue_wait_warn"
 REASON_WAIT_TIMEOUT = "queue_wait_timeout"
@@ -53,8 +51,6 @@ DEFAULT_MIN_AGE_SECONDS = 120
 # 「已告警」持久化标记（写在 agent_tasks.errors 文本尾部；不新增列、不做 DDL）。
 _WARN_MARKER = "queue_starved_warn_at="
 
-# 结构性空集只含「数学上无候选」两类；Issue #5935 的 no_broadcast_candidate 属可运维恢复项
-# （打开广播开关或改绑即可），**不得**纳入——入队闸门立即判死会把「刚关开关等运维打开」误杀。
 _STRUCTURAL_REASONS = (REASON_NO_TAG_CAPABILITY, REASON_NO_SCOPE_COVERAGE)
 
 
@@ -104,10 +100,8 @@ class CandidateProbe:
     """候选探测结果（纯数据，无副作用）。
 
     - `total_runtimes`：全库已注册引擎数（0 = 注册表冷启动，任何池都无候选，属瞬态）；
-    - `tag_engines`：具备该 tag（精确 / `all` 通配）且 `enabled=1` 的引擎数（诊断全集，含广播关闭）；
-    - `scope_engines`：其中 scope/owner 覆盖本任务**且参与广播**的引擎数（= candidate_count，
-      结构层，不看健康态；Issue #5935 起不再计入 broadcast_enabled=0 的引擎）；
-    - `broadcast_off_engines`：tag 能力 ∧ scope 覆盖 ∧ 广播关闭的引擎数（Issue #5935）；
+    - `tag_engines`：具备该 tag（精确 / `all` 通配）且 `enabled=1` 的引擎数；
+    - `scope_engines`：其中 scope/owner 覆盖本任务的引擎数（结构层，不看健康态）；
     - `reason_code`：`""` = 有候选或不可判定；否则为「无候选」原因码。
     """
 
@@ -116,7 +110,6 @@ class CandidateProbe:
     total_runtimes: int = 0
     tag_engines: int = 0
     scope_engines: int = 0
-    broadcast_off_engines: int = 0
     reason_code: str = ""
 
     @property
@@ -131,7 +124,6 @@ class CandidateProbe:
             "total_runtimes": self.total_runtimes,
             "tag_engines": self.tag_engines,
             "scope_engines": self.scope_engines,
-            "broadcast_off_engines": self.broadcast_off_engines,
             "reason_code": self.reason_code,
         }
 
@@ -203,39 +195,19 @@ def probe_claim_candidates(cursor, *, pool_tag: str, repo_key: str = "",
     except Exception as e:  # noqa: BLE001
         log.warning(f"queue_starve: capability count probe failed: {e}")
         return CandidateProbe(pool_tag=tag, repo_key=repo_key or "", total_runtimes=total)
-    _sel_cols = "ec.runtime_id, rc.scope, rc.owner_id, rc.owner_name"
-    _from_sql = (
-        "FROM engine_capabilities ec "
-        "JOIN agent_runtimes ar ON ar.id = ec.runtime_id "
-        "LEFT JOIN runtime_credentials rc ON rc.id = ar.credential_id "
-        "WHERE ec.enabled=1 AND (ec.tag=? OR ec.tag='all')")
-    # Issue #5935：候选与「广播关闭」分两条 SQL 取，口径与认领侧
-    # `service._runtime_broadcast_enabled` / `service._broadcast_enabled_value` 同尺：
-    # 缺列 NULL **与**空串都按 1（参与广播）——`NULLIF` 对齐 Python 侧的空串 fail-open，
-    # 防止 probe 候选数与认领/归因侧背离（#1487 单尺教训）。tag_engines 仍是全集
-    # （两条并集），scope_engines 只数广播开启的。
-    _sql_on = (f"SELECT DISTINCT {_sel_cols} {_from_sql} "
-               "AND COALESCE(NULLIF(ar.broadcast_enabled, ''), 1) = 1")
-    _sql_off = (f"SELECT DISTINCT {_sel_cols} {_from_sql} "
-                "AND COALESCE(NULLIF(ar.broadcast_enabled, ''), 1) = 0")
     try:
-        _rows_on = cursor.execute(_sql_on, (tag,)).fetchall()
-        _rows_off = cursor.execute(_sql_off, (tag,)).fetchall()
+        rows = cursor.execute(
+            "SELECT DISTINCT ec.runtime_id, rc.scope, rc.owner_id, rc.owner_name "
+            "FROM engine_capabilities ec "
+            "JOIN agent_runtimes ar ON ar.id = ec.runtime_id "
+            "LEFT JOIN runtime_credentials rc ON rc.id = ar.credential_id "
+            "WHERE ec.enabled=1 AND (ec.tag=? OR ec.tag='all')",
+            (tag,)).fetchall()
     except Exception as e:  # noqa: BLE001
-        # 旧 schema 缺 broadcast_enabled 列 → fail-open：回退到不含广播维度的 SQL，
-        # 不清空候选、不判死（WARNING 一次即可）。
-        log.warning(f"queue_starve: broadcast probe unavailable, fail-open "
-                    f"(schema missing broadcast_enabled?) tag={tag}: {e}")
-        try:
-            _rows_on = cursor.execute(
-                f"SELECT DISTINCT {_sel_cols} {_from_sql}", (tag,)).fetchall()
-        except Exception as e2:  # noqa: BLE001
-            log.warning(f"queue_starve: capability probe failed for tag={tag}: {e2}")
-            return CandidateProbe(pool_tag=tag, repo_key=repo_key or "", total_runtimes=total)
-        _rows_off = []
-    _cap_rows = [r for r in (_rows_on or []) if r and r[0] is not None]
-    _off_rows = [r for r in (_rows_off or []) if r and r[0] is not None]
-    if not _cap_rows and not _off_rows:
+        log.warning(f"queue_starve: capability probe failed for tag={tag}: {e}")
+        return CandidateProbe(pool_tag=tag, repo_key=repo_key or "", total_runtimes=total)
+    _cap_rows = [r for r in (rows or []) if r and r[0] is not None]
+    if not _cap_rows:
         return CandidateProbe(pool_tag=tag, repo_key=repo_key or "", total_runtimes=total,
                               reason_code=REASON_NO_TAG_CAPABILITY)
     _uid_cache: dict = {}
@@ -254,24 +226,14 @@ def probe_claim_candidates(cursor, *, pool_tag: str, repo_key: str = "",
         _uid_cache[owner_name] = _v
         return _v
 
-    _tag_ids = {int(r[0]) for r in _cap_rows} | {int(r[0]) for r in _off_rows}
+    _tag_ids = {int(r[0]) for r in _cap_rows}
     covering = sum(
         1 for r in _cap_rows
         if _scope_covers(r[1], r[2], r[3], repo_key or "", int(user_id or 0), _uid_of))
-    broadcast_off = sum(
-        1 for r in _off_rows
-        if _scope_covers(r[1], r[2], r[3], repo_key or "", int(user_id or 0), _uid_of))
-    if covering:
-        _reason = ""
-    elif broadcast_off:
-        # 可运维恢复项：不入 _STRUCTURAL_REASONS（入队闸门不得立即判死）。
-        _reason = REASON_NO_BROADCAST_CANDIDATE
-    else:
-        _reason = REASON_NO_SCOPE_COVERAGE
     return CandidateProbe(
         pool_tag=tag, repo_key=repo_key or "", total_runtimes=total,
         tag_engines=len(_tag_ids), scope_engines=covering,
-        broadcast_off_engines=broadcast_off, reason_code=_reason,
+        reason_code="" if covering else REASON_NO_SCOPE_COVERAGE,
     )
 
 
@@ -279,7 +241,6 @@ def _detail_kv(probe: CandidateProbe, waited_seconds: float, reason_code: str = 
     """`key=value` 键值对（可直接 SQL/日志检索）。"""
     return (f"repo_key={probe.repo_key or '-'} pool_tag={probe.pool_tag or '-'} "
             f"candidate_count={probe.scope_engines} tag_engines={probe.tag_engines} "
-            f"broadcast_off_engines={probe.broadcast_off_engines} "
             f"waited_seconds={int(max(0.0, float(waited_seconds or 0.0)))} "
             f"reason_code={reason_code or probe.reason_code or '-'}")
 
@@ -297,34 +258,16 @@ def reason_text(probe: CandidateProbe, waited_seconds: float = 0.0,
                  f"没有一条的 scope/owner 覆盖本任务仓库 {probe.repo_key or '-'}——"
                  f"该池对本仓库无候选，任务停止派发。请把引擎 scope 配置为 global，"
                  f"或绑定覆盖该仓库的引擎。")
-    elif _code == REASON_NO_BROADCAST_CANDIDATE:
-        human = (f"派发前置校验失败：具备标签 {probe.pool_tag} 且 scope 覆盖本任务仓库 "
-                 f"{probe.repo_key or '-'} 的 {probe.broadcast_off_engines} 台引擎均已关闭广播"
-                 f"（broadcast_enabled=0），不参与池认领——请打开这些引擎的广播开关，"
-                 f"或改绑参与广播的引擎。")
     else:
         human = "派发前置校验失败：池内无可认领引擎，任务停止派发。"
     return f"{human}（{_detail_kv(probe, waited_seconds, _code)}，Issue #4443）"
 
 
 def timeout_text(probe: CandidateProbe, waited_seconds: float, cancel_seconds: int) -> str:
-    """硬阈值自动取消的原因文案（有可覆盖引擎但迟迟未被认领 → 瞬态/容量侧问题）。
-
-    Issue #5935：``no_broadcast_candidate`` 的 ``scope_engines`` 已排除广播关闭引擎，
-    不能再套「池内存在 scope 覆盖的引擎（N 台）」——否则 0 台与文案自相矛盾；走广播
-    关闭专属文案，指向开关/改绑的运维动作。
-    """
-    _waited = int(max(0.0, float(waited_seconds or 0.0)))
-    _cancel = int(cancel_seconds)
-    if probe.reason_code == REASON_NO_BROADCAST_CANDIDATE:
-        human = (f"排队 {_waited}s 超过硬阈值 {_cancel}s 仍无引擎认领，任务已自动取消："
-                 f"具备标签 {probe.pool_tag} 且 scope 覆盖本任务仓库 {probe.repo_key or '-'} 的 "
-                 f"{probe.broadcast_off_engines} 台引擎均已关闭广播（broadcast_enabled=0），"
-                 f"不参与池认领——请打开这些引擎的广播开关，或改绑参与广播的引擎。")
-    else:
-        human = (f"排队 {_waited}s 超过硬阈值 {_cancel}s "
-                 f"仍无引擎认领，任务已自动取消：池内存在 scope 覆盖的引擎（{probe.scope_engines} 台），"
-                 f"但都没有认领——请检查引擎在线/满载/健康分与后端冷却状态。")
+    """硬阈值自动取消的原因文案（有可覆盖引擎但迟迟未被认领 → 瞬态/容量侧问题）。"""
+    human = (f"排队 {int(max(0.0, float(waited_seconds or 0.0)))}s 超过硬阈值 {int(cancel_seconds)}s "
+             f"仍无引擎认领，任务已自动取消：池内存在 scope 覆盖的引擎（{probe.scope_engines} 台），"
+             f"但都没有认领——请检查引擎在线/满载/健康分与后端冷却状态。")
     return f"{human}（{_detail_kv(probe, waited_seconds, REASON_WAIT_TIMEOUT)}，Issue #4443）"
 
 
@@ -398,15 +341,7 @@ def _append_diag(errors_text: str, diag: str) -> str:
             _parsed.pop(0)
         return json.dumps([{"diagnostic": True, "note": str(diag)[:_MAX_DIAG_NOTE]}],
                           ensure_ascii=False)[:_MAX_ERRORS_TEXT]
-    _diag = str(diag)[:_MAX_DIAG_NOTE]
-    # 非 JSON 历史纯文本：保留最新尾段（含本次 diag/marker）。旧实现的头截断在头部
-    # 占满 8000 时会丢弃刚追加的 marker，导致宽限反复授予、永不判死（Issue #5360）。
-    return f"{_raw}\n{_diag}"[-_MAX_ERRORS_TEXT:]
-
-
-def append_diag(errors_text: str, diag: str) -> str:
-    """跨模块追加诊断行（Issue #5360 对外公开入口，语义同 _append_diag）。"""
-    return _append_diag(errors_text, diag)
+    return f"{_raw}\n{diag}"[:_MAX_ERRORS_TEXT]
 
 
 def converge_queued_task(cursor, *, task_id: str, final_status: str, text: str,

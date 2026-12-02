@@ -38,18 +38,3 @@
 - `repo_key` = `<卡名>:<group>/<sub>/<repo>`，`parse_repo_key` 原样保留多级路径；
 - GitLab 实例卡声明 `dialect="gitlab"`、`api_auth="private_token"`、
   `webhook_dialect="gitlab_v4"`、`webhook_verify="token_compare"`、`clone_auth="oauth2"`。
-
-## webhook 归一化声明位（Issue #5302 D1）
-
-平台差异用卡数据表达，**不得**落到 `webhook_dialect` 族（`gitee_v5` 被 gitcode/gitee 共用）。
-
-| 键 | 形态 | 语义 |
-|---|---|---|
-| `webhook_action_map` | `{verb: event_type}` 或 `{family: {verb: event_type}}` | 平台动作 → canonical 事件类型；family 可为 `issue` / `pull_request`（含 `merge_request` 等别名）。值必须是在 `event_types.py` 登记的事件类型，未知值构建期整卡拒绝 |
-| `webhook_body_paths` | `["a.b", ...]` | 正文回显有序回退链（点分路径），守卫读 `canonical_body` |
-| `webhook_content_key_paths` | `["comment.id", ...]` | 内容键有序回退链，守卫读 `canonical_content_key` |
-| `webhook_redact_keys` | `["password", ...]` | 入库前剥离的载荷键（声明位；消费在 C2 批次） |
-| `webhook_object_family_paths` | `["path"]` 或 `[{"path": "...", "equals": "..."}]` | 命中（路径存在 / 值相等）即被评论对象是 PR；用于 GitHub `issue.pull_request`、GitLab/GitCode/Gitee `noteable_type` |
-
-- 键缺席时使用内置默认（正文/content key 为存量回退链；对象族默认空=不改既有判定）。
-- 表/契约整卡覆盖时，缺失的声明位回落到文件卡（存量表行无这些列，升级不静默丢失）。

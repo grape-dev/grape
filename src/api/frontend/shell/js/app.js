@@ -1596,7 +1596,7 @@ function loadEngineMeta() {
   function _orgCreateMenuItem(menuId) {
     // 创建组织：优先在当前页面直接弹出创建弹窗（不切页）；全局函数未就绪时才回退到组织页。
     return '<div style="border-top:1px solid var(--b);margin-top:4px;padding-top:4px">'
-      + '<div onclick="(window.openCreateOrgModal?window.openCreateOrgModal():app.nav(\'organizations\',\'__create__\'));var m=document.getElementById(\'' + menuId + '\');if(m)m.style.display=\'none\'"'
+      + '<div onclick="(window.openCreateOrgModal?window.openCreateOrgModal():app.nav(\'organizations\',\'__create__\'));document.getElementById(\'' + menuId + '\').style.display=\'none\'"'
       + ' style="cursor:pointer;padding:8px 12px;border-radius:8px;color:var(--a);font-size:12px;font-weight:600;display:flex;align-items:center;gap:7px"'
       + ' onmouseover="this.style.background=\'var(--bg)\'" onmouseout="this.style.background=\'transparent\'">'
       + '<span>' + (I18N.t("organizations.create_org") || "＋ 创建组织") + '</span></div></div>';
@@ -1723,11 +1723,11 @@ function loadEngineMeta() {
         var manage = '';
         if (!o.is_personal) {
           manage = '<span role="button" title="' + (I18N.t("organizations.detail.open") || "打开组织管理") + '"'
-            + ' onclick="event.stopPropagation();app._openOrgManagement(\'' + _escOpt(o.id) + '\');var m=document.getElementById(\'tbOrgMenu\');if(m)m.style.display=\'none\'"'
+            + ' onclick="event.stopPropagation();app._openOrgManagement(\'' + _escOpt(o.id) + '\');document.getElementById(\'tbOrgMenu\').style.display=\'none\'"'
             + ' style="flex-shrink:0;padding:3px 8px;border:1px solid ' + (isActive ? 'rgba(255,255,255,.35)' : 'var(--b)') + ';border-radius:6px;font-size:10px;font-weight:600;color:' + (isActive ? '#fff' : 'var(--a)') + ';background:' + (isActive ? 'rgba(255,255,255,.12)' : 'transparent') + ';cursor:pointer;margin-left:4px">'
             + (I18N.t("common.manage") || "管理") + '</span>';
         }
-        html += '<div onclick="app.switchOrg(\'' + _escOpt(o.id) + '\');var m=document.getElementById(\'tbOrgMenu\');if(m)m.style.display=\'none\'" style="cursor:pointer;padding:8px 12px;border-radius:8px;background:' + bg + ';color:' + fg + ';display:flex;align-items:center;gap:8px;margin:2px 0" onmouseover="if(!this.dataset.active){this.style.background=\'var(--bg)\'}" onmouseout="if(!this.dataset.active){this.style.background=\'transparent\'}" data-active="' + (isActive ? '1' : '') + '">'
+        html += '<div onclick="app.switchOrg(\'' + _escOpt(o.id) + '\');document.getElementById(\'tbOrgMenu\').style.display=\'none\'" style="cursor:pointer;padding:8px 12px;border-radius:8px;background:' + bg + ';color:' + fg + ';display:flex;align-items:center;gap:8px;margin:2px 0" onmouseover="if(!this.dataset.active){this.style.background=\'var(--bg)\'}" onmouseout="if(!this.dataset.active){this.style.background=\'transparent\'}" data-active="' + (isActive ? '1' : '') + '">'
           + '<span style="font-size:14px">🏢</span>'
           + '<div style="flex:1;min-width:0">'
           + '<div style="font-size:13px;font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">' + (o.name || '') + badge + '</div>'
@@ -1808,11 +1808,11 @@ function loadEngineMeta() {
         var manage = '';
         if (!o.is_personal) {
           manage = '<span role="button" title="' + (I18N.t("organizations.detail.open") || "打开组织管理") + '"'
-            + ' onclick="event.stopPropagation();app._openOrgManagement(\'' + _escOpt(o.id) + '\');var m=document.getElementById(\'lobbyOrgMenu\');if(m)m.style.display=\'none\'"'
+            + ' onclick="event.stopPropagation();app._openOrgManagement(\'' + _escOpt(o.id) + '\');document.getElementById(\'lobbyOrgMenu\').style.display=\'none\'"'
             + ' style="flex-shrink:0;padding:3px 8px;border:1px solid ' + (isActive ? 'rgba(255,255,255,.35)' : 'var(--b)') + ';border-radius:6px;font-size:10px;font-weight:600;color:' + (isActive ? '#fff' : 'var(--a)') + ';background:' + (isActive ? 'rgba(255,255,255,.12)' : 'transparent') + ';cursor:pointer;margin-left:4px">'
             + (I18N.t("common.manage") || "管理") + '</span>';
         }
-        html += '<div onclick="app.switchOrg(\'' + _escOpt(o.id) + '\');var m=document.getElementById(\'lobbyOrgMenu\');if(m)m.style.display=\'none\';app._updateLobbyOrgName()" style="cursor:pointer;padding:7px 12px;border-radius:8px;background:' + bg + ';color:' + fg + ';display:flex;align-items:center;gap:8px;margin:2px 0" onmouseover="if(!this.dataset.active){this.style.background=\'var(--bg)\'}" onmouseout="if(!this.dataset.active){this.style.background=\'transparent\'}" data-active="' + (isActive ? '1' : '') + '">'
+        html += '<div onclick="app.switchOrg(\'' + _escOpt(o.id) + '\');document.getElementById(\'lobbyOrgMenu\').style.display=\'none\';app._updateLobbyOrgName()" style="cursor:pointer;padding:7px 12px;border-radius:8px;background:' + bg + ';color:' + fg + ';display:flex;align-items:center;gap:8px;margin:2px 0" onmouseover="if(!this.dataset.active){this.style.background=\'var(--bg)\'}" onmouseout="if(!this.dataset.active){this.style.background=\'transparent\'}" data-active="' + (isActive ? '1' : '') + '">'
           + '<span style="font-size:13px">🏢</span>'
           + '<div style="flex:1;min-width:0">'
           + '<div style="font-size:12px;font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">' + (o.name || '') + badge + '</div>'
@@ -3564,11 +3564,10 @@ function loadEngineMeta() {
       renderSkills();
     } else if (view === 'plugins') {
       // Issue #3169：插件市场（Vue chunk 自管加载；无仓库上下文可浏览，repo scope 由视图内降级提示）
-      // Issue #5515：plugins 视图透传 param，供「按插件名深链打开详情抽屉」消费。
       title.textContent = I18N.t('app.current_project');
       _ensureViewFn('renderPlugins', function () {
         if (window._currentView !== 'plugins') return;
-        renderPlugins(param);
+        renderPlugins();
       });
     } else if (view === 'knowledge') {
       title.textContent = I18N.t('app.current_project');

@@ -52,12 +52,6 @@ class TestWorkerPackage:
         assert "grape-worker/src/domains/runtime/engine/branch_guard.py" in names
         assert "grape-worker/src/__init__.py" in names
         assert "grape-worker/src/domains/runtime/engine/agent.py" in names
-        # Issue #5370：codearts 安装器 wrapper KERNEL_DATA_DIR 幂等改写脚本必须随包
-        # 下发——install-worker.sh / start-worker.sh / systemd ExecStartPre 三个自愈
-        # 入口都只 source $INSTALL_DIR/scripts/ 下这份文件；漏列时设备侧仅告警跳过
-        # （E2E 2026-12-03 实测：旧部署发包无此脚本 → 无头新装 worker 静默回退，
-        # 验收标准 5 不通过）。
-        assert "grape-worker/scripts/codearts_cli_data_provision.sh" in names
         assert "grape-worker/src/api/merge_gate.py" in names
         # Issue #4484（承 #4218）：pre-push 守卫钩子内端口自愈依赖
         # src.api.contracts_wiring.ensure_bound() 惰性绑定 pipeline 端口；漏列即

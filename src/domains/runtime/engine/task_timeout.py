@@ -25,11 +25,6 @@ agent_task 因 `timed out after 3600` 触顶）。
 
 健壮性约定（与 observability 配置读取一致）：文件缺失/损坏/字段非法一律静默
 回退默认，不抛异常——超时配置坏不能拖垮任务执行主链路。
-
-注意：运行时任务超时以 ``timeout_policy.resolve_policy`` 的档位为准
-（coding=max=7200、其余 agent=long=3600；自定义 skill 未命中映射表时按
-agent_type 兜底）。本模块的解析链供配置读取/兼容路径使用，默认值口径与
-档位保持一致，不在两处各自漂移。
 """
 from __future__ import annotations
 
@@ -291,12 +286,10 @@ def retry_backoff_sec(cfg: Optional[Dict[str, Any]] = None) -> float:
 #      _REPEAT_STEPS / _REPEAT_WINDOW）
 #   2. per_skill[skill] 的 dict 条目字段（no_progress_timeout_sec 等）
 #   3. per_repo[repo_key] 的 dict 条目字段
-#   4. agent_defaults[agent_type] 的 dict 条目字段（Issue #6049 起仅 no_progress_timeout_sec 走此层，
-#      其余 no_progress_* 字段不读该层）
-#   5. 配置文件顶层 no_progress_timeout_sec / no_progress_retries / no_progress_enabled /
+#   4. 配置文件顶层 no_progress_timeout_sec / no_progress_retries / no_progress_enabled /
 #      no_progress_repeat_steps / no_progress_repeat_window_sec
-#   6. 进程 env 同名变量
-#   7. 默认值（600s / 1 次 / 开启）
+#   5. 进程 env 同名变量
+#   6. 默认值（600s / 1 次 / 开启）
 # 非法值（0/负/NaN/非数字/坏 JSON）一律静默回退下一层，坏配置不得拖垮主链路。
 
 
@@ -334,7 +327,7 @@ def _repeat_steps_value(raw: Any) -> Optional[int]:
 
 
 def _no_progress_field_from_entry(entry: Any, field: str) -> Any:
-    """per_skill/per_repo/agent_defaults 条目中的无进展字段；旧标量条目无该字段 → None。"""
+    """per_skill/per_repo 条目中的无进展字段；旧标量条目无该字段 → None。"""
     if isinstance(entry, dict):
         return entry.get(field)
     return None
@@ -352,18 +345,11 @@ def no_progress_timeout_sec(task: Dict[str, Any], cfg: Optional[Dict[str, Any]] 
 
     skill = str(task.get("skill") or "").strip()
     repo = str(task.get("repo_key") or "").strip()
-    # Issue #6049：阈值支持按 agent_type（coding/qa/sre）覆盖，长任务可放宽。
-    # 复用既有 agent_defaults 配置段（与任务超时同一配置源，不新增平行入口）。
-    agent = str(task.get("agent_type") or "").strip().lower()
-    for section, label, key in (("per_skill", "per-skill", skill),
-                                ("per_repo", "per-repo", repo),
-                                ("agent_defaults", "agent-default", agent)):
-        if not key:
-            continue
+    for section, key in (("per_skill", skill), ("per_repo", repo)):
         entry = _section_entry(cfg, section, key)
         v = _positive_number(_no_progress_field_from_entry(entry, "no_progress_timeout_sec"))
         if v is not None:
-            return v, f"{label}:{key}"
+            return v, f"{section.replace('_', '-')}:{key}"
 
     v = _positive_number(cfg.get("no_progress_timeout_sec"))
     if v is not None:

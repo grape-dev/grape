@@ -169,10 +169,10 @@ def test_no_timeout_single_attempt(monkeypatch):
 
 
 def test_coding_default_timeout_resolved_in_wrap(monkeypatch):
-    """Issue #5165 + Task-Timeout 文档口径：无显式 env 的 coding 任务超时按 max 档派生（7200）。
+    """Issue #5165：无显式 env 的 coding 任务超时由档位派生（long=3600）。
 
-    文档规定 coding=7200、其余 agent=3600；档位统一由 timeout_policy 派生，
-    避免归因（tier=max）与真实执行值分叉。
+    旧 agent-default=7200 链路已收敛进 timeout_policy，避免归因（tier=long）
+    与真实执行值分叉。
     """
     resolved = []
 
@@ -188,7 +188,7 @@ def test_coding_default_timeout_resolved_in_wrap(monkeypatch):
 
     monkeypatch.setattr(asyncio, "wait_for", _spy_wait_for)
     t = _task()
-    t["env_extra"] = "{}"  # coding → 档位 max → 7200
+    t["env_extra"] = "{}"  # coding → 档位 long → 3600
     client = FakeClient([t])
     _drive(client)
-    assert resolved and 7200.0 in resolved, f"coding 档位超时应解析为 7200，实际 {resolved}"
+    assert resolved and 3600.0 in resolved, f"coding 档位超时应解析为 3600，实际 {resolved}"

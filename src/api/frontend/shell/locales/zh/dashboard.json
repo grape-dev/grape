@@ -286,7 +286,6 @@
     "host_recheck": "重检修复",
     "host_webhook_missing": "项目 webhook 缺失，Grape 无法接收仓库事件",
     "host_webhook_stale": "项目 webhook 地址已漂移（与实际注册地址不一致），Grape 无法接收仓库事件",
-    "host_webhook_mismatch": "项目 webhook 验签密钥与仓库平台不一致，投递会被拒绝，请点击「重检修复」重新注册 hook",
     "hero_webhook_stale": "Webhook 地址漂移，需修复",
     "hero_webhook_absent": "Webhook 未创建",
     "host_build_webhook": "补建 webhook",
@@ -342,8 +341,5 @@
   "engine_priority_high": "高",
   "engine_priority_mid": "中",
   "engine_priority_low": "低",
-  "engine_priority_hint": "仅实例绑定生效：池内更高优先级引擎可接取时，本机不接该任务；未配置按最低档处理。",
-  "linked_repo_hosted": "已托管",
-  "linked_repo_unmanaged": "未托管",
-  "linked_repo_branch_fallback": "未托管仓库无法读取分支，已默认使用 main"
+  "engine_priority_hint": "仅实例绑定生效：池内更高优先级引擎可接取时，本机不接该任务；未配置按最低档处理。"
 }

@@ -75,8 +75,6 @@
   "engine_skill_title": "模型与技能",
   "engine_skill_desc": "配置 Chat Agent 的执行引擎和技能",
   "engine_label": "执行引擎",
-  "no_engines": "暂无可用执行引擎：请先在「Workers 设备」页接入引擎",
-  "engines_load_failed": "引擎列表加载失败，请重试",
   "engine_config_tip": "引擎配置",
   "skill_config_tip": "技能配置",
   "placeholder": "问我任何问题...",
@@ -229,24 +227,12 @@
     "clear": "清除全部",
     "source_installed": "已安装",
     "source_market": "市场",
-    "degraded_hint": "清单可能含未安装插件",
-    "search_placeholder": "搜索插件",
-    "no_match": "没有匹配的插件",
-    "group_installed": "已安装",
-    "group_official": "官方",
-    "group_repo": "仓库",
-    "group_user": "个人",
-    "set_default": "设为会话默认",
-    "install_guide": "所选包含未安装插件，请先在插件市场安装"
+    "degraded_hint": "清单可能含未安装插件"
   },
   "engine": {
     "unavailable": "该引擎当前不可用，请选择在线引擎",
     "status_offline": "已离线",
     "status_recently_lost": "已失联",
     "status_about_to_gc": "已失联（即将回收）"
-  },
-  "engine_fail_reason": {
-    "query_failed": "引擎查询失败",
-    "runtime_domain_unavailable": "引擎服务不可用"
   }
 }

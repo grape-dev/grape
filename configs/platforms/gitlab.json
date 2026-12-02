@@ -37,34 +37,5 @@
   "issue_write_form": "repo_path",
   "webhook_dialect": "gitlab_v4",
   "ca_bundle": "",
-  "pat_create_url": "https://gitlab.com/-/user_settings/personal_access_tokens",
-  "webhook_action_map": {
-    "issue": {
-      "open": "issue_opened",
-      "close": "issue_closed",
-      "reopen": "issue_reopened",
-      "update": "issue_updated"
-    },
-    "pull_request": {
-      "merge": "pull_request_merged",
-      "open": "pull_request_opened",
-      "update": "pull_request_updated",
-      "close": "pull_request_closed",
-      "reopen": "pull_request_opened"
-    }
-  },
-  "webhook_body_paths": [
-    "object_attributes.description",
-    "issue.body",
-    "changes.body.from",
-    "changes.body.to"
-  ],
-  "webhook_content_key_paths": [
-    "comment.id",
-    "object_attributes.id"
-  ],
-  "webhook_object_family_paths": [
-    {"path": "object_attributes.noteable_type", "equals": "MergeRequest"}
-  ],
-  "webhook_redact_keys": ["password", "hook_password", "webhook_password"]
+  "pat_create_url": "https://gitlab.com/-/user_settings/personal_access_tokens"
 }

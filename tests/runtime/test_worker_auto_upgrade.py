@@ -94,16 +94,12 @@ class TestWorkerAutoUpgrade:
         client.get_tags.return_value = []
         client.claim_by_tag.return_value = None
         client.claim.return_value = None
-        # heartbeat_offline 是同步方法；AsyncMock 下调用会返回 truthy 的 coroutine，
-        # 直接把循环带进 re-register 分支并 sleep 30s，版本对比永远走不到。
-        client.heartbeat_offline = MagicMock(return_value=False)
         client.heartbeat.return_value = {
             "status": "ok", "cancelled_tasks": [],
             "latest_version": "git-newversion-w123-p456"
         }
         with patch("src.domains.runtime.engine.agent._read_local_worker_version", return_value="git-oldversion-w111-p222"), \
              patch("src.domains.runtime.engine.agent._perform_upgrade", new=AsyncMock(return_value=False)) as m_upgrade, \
-             patch.dict("os.environ", {"RUNTIME_UPGRADE_BACKOFF_BASE": "0.01"}), \
              patch("random.uniform", return_value=0):
             asyncio.run(self._drive(ra._run_loop(
                 client, [1], poll_interval=0.01, heartbeat_interval=0.05, max_concurrent=4)))
@@ -115,9 +111,6 @@ class TestWorkerAutoUpgrade:
         client.get_tags.return_value = []
         client.claim_by_tag.return_value = None
         client.claim.return_value = None
-        # heartbeat_offline 是同步方法；AsyncMock 下调用会返回 truthy 的 coroutine，
-        # 直接把循环带进 re-register 分支并 sleep 30s，版本对比永远走不到。
-        client.heartbeat_offline = MagicMock(return_value=False)
         client.heartbeat.return_value = {
             "status": "ok", "cancelled_tasks": [],
             "latest_version": "git-sameversion-w123-p456"
@@ -134,9 +127,6 @@ class TestWorkerAutoUpgrade:
         client.get_tags.return_value = []
         client.claim_by_tag.return_value = None
         client.claim.return_value = None
-        # heartbeat_offline 是同步方法；AsyncMock 下调用会返回 truthy 的 coroutine，
-        # 直接把循环带进 re-register 分支并 sleep 30s，版本对比永远走不到。
-        client.heartbeat_offline = MagicMock(return_value=False)
         client.heartbeat.return_value = {
             "status": "ok", "cancelled_tasks": [],
             "latest_version": "git-newversion-w123-p456"
@@ -154,9 +144,6 @@ class TestWorkerAutoUpgrade:
         client.get_tags.return_value = []
         client.claim_by_tag.return_value = None
         client.claim.return_value = None
-        # heartbeat_offline 是同步方法；AsyncMock 下调用会返回 truthy 的 coroutine，
-        # 直接把循环带进 re-register 分支并 sleep 30s，版本对比永远走不到。
-        client.heartbeat_offline = MagicMock(return_value=False)
         client.heartbeat.return_value = {
             "status": "ok", "cancelled_tasks": [],
             "latest_version": ""
@@ -173,16 +160,12 @@ class TestWorkerAutoUpgrade:
         client.get_tags.return_value = []
         client.claim_by_tag.return_value = None
         client.claim.return_value = None
-        # heartbeat_offline 是同步方法；AsyncMock 下调用会返回 truthy 的 coroutine，
-        # 直接把循环带进 re-register 分支并 sleep 30s，版本对比永远走不到。
-        client.heartbeat_offline = MagicMock(return_value=False)
         client.heartbeat.return_value = {
             "status": "ok", "cancelled_tasks": [],
             "latest_version": "git-newversion-w123-p456"
         }
         with patch("src.domains.runtime.engine.agent._read_local_worker_version", return_value="git-oldversion-w111-p222"), \
              patch("src.domains.runtime.engine.agent._perform_upgrade", new=AsyncMock(return_value=False)) as m_upgrade, \
-             patch.dict("os.environ", {"RUNTIME_UPGRADE_BACKOFF_BASE": "0.01"}), \
              patch("random.uniform", return_value=0):
             try:
                 asyncio.run(self._drive(ra._run_loop(
@@ -198,9 +181,6 @@ class TestWorkerAutoUpgrade:
         client.get_tags.return_value = []
         client.claim_by_tag.return_value = None
         client.claim.return_value = None
-        # heartbeat_offline 是同步方法；AsyncMock 下调用会返回 truthy 的 coroutine，
-        # 直接把循环带进 re-register 分支并 sleep 30s，版本对比永远走不到。
-        client.heartbeat_offline = MagicMock(return_value=False)
         _call_count = {"n": 0}
         _hb_responses = [
             {"status": "ok", "cancelled_tasks": [], "latest_version": "git-new-w123-p456"}
@@ -212,7 +192,6 @@ class TestWorkerAutoUpgrade:
         client.heartbeat.side_effect = _fake_hb
         with patch("src.domains.runtime.engine.agent._read_local_worker_version", return_value="git-old-w111-p222"), \
              patch("src.domains.runtime.engine.agent._perform_upgrade", new=AsyncMock(return_value=False)) as m_upgrade, \
-             patch.dict("os.environ", {"RUNTIME_UPGRADE_BACKOFF_BASE": "0.01"}), \
              patch("src.domains.runtime.engine.agent._env_float", side_effect=lambda k, d: 0.01 if k == "RUNTIME_REREGISTER_INTERVAL" else d), \
              patch("random.uniform", return_value=0):
             asyncio.run(self._drive(ra._run_loop(
@@ -261,37 +240,6 @@ class TestWorkerAutoUpgrade:
         result = asyncio.run(_run())
         assert result is False
 
-    def test_upgrade_success_clears_pending_without_loop(self):
-        """升级成功后必须清 pending_upgrade，不得在退避周期内反复重装。
-
-        2026-12-02 本机实证：成功分支漏清旗标 → 每 60~90s 重装一轮
-        （724 轮/天、每轮 35MB 下载 + 重启 runtime-agent）。
-        """
-        client = AsyncMock()
-        client.get_tags.return_value = []
-        client.claim_by_tag.return_value = None
-        client.claim.return_value = None
-        # heartbeat_offline 是同步方法；AsyncMock 下调用会返回 truthy 的 coroutine，
-        # 直接把循环带进 re-register 分支并 sleep 30s，版本对比永远走不到。
-        client.heartbeat_offline = MagicMock(return_value=False)
-        client.heartbeat.return_value = {
-            "status": "ok", "cancelled_tasks": [],
-            "latest_version": "h-newversion1234"
-        }
-
-        with patch("src.domains.runtime.engine.agent._read_local_worker_version", return_value="h-oldversion1234"), \
-             patch("src.domains.runtime.engine.agent._perform_upgrade",
-                   new=AsyncMock(return_value=True)) as m_upgrade, \
-             patch("src.domains.runtime.engine.agent._reregister",
-                   new=AsyncMock(return_value=([1], {}, []))), \
-             patch.dict("os.environ", {"RUNTIME_UPGRADE_BACKOFF_BASE": "0.05"}), \
-             patch("random.uniform", return_value=0):
-            asyncio.run(self._drive(ra._run_loop(
-                client, [1], poll_interval=0.01, heartbeat_interval=0.05, max_concurrent=4),
-                duration=1.2))
-            assert m_upgrade.await_count == 1, \
-                f"升级成功后不该重试，实际 {m_upgrade.await_count} 次"
-
     def test_heartbeat_none_skips_version_check(self):
         """心跳失败（None）时不执行版本对比（版本一致场景）。
 
@@ -302,9 +250,6 @@ class TestWorkerAutoUpgrade:
         client.get_tags.return_value = []
         client.claim_by_tag.return_value = None
         client.claim.return_value = None
-        # heartbeat_offline 是同步方法；AsyncMock 下调用会返回 truthy 的 coroutine，
-        # 直接把循环带进 re-register 分支并 sleep 30s，版本对比永远走不到。
-        client.heartbeat_offline = MagicMock(return_value=False)
         client.heartbeat.return_value = None
         client.reset_session = AsyncMock()
         client.latest_version.return_value = "h-sameversion"
@@ -327,9 +272,6 @@ class TestWorkerAutoUpgrade:
         client.get_tags.return_value = []
         client.claim_by_tag.return_value = None
         client.claim.return_value = None
-        # heartbeat_offline 是同步方法；AsyncMock 下调用会返回 truthy 的 coroutine，
-        # 直接把循环带进 re-register 分支并 sleep 30s，版本对比永远走不到。
-        client.heartbeat_offline = MagicMock(return_value=False)
         client.heartbeat.return_value = None  # 心跳始终失败
         client.reset_session = AsyncMock()
         client.latest_version.return_value = "h-newversion1234"
@@ -367,9 +309,6 @@ class TestZombieTaskReclamation:
         client.get_tags.return_value = []
         client.claim_by_tag.return_value = None
         client.claim.return_value = None
-        # heartbeat_offline 是同步方法；AsyncMock 下调用会返回 truthy 的 coroutine，
-        # 直接把循环带进 re-register 分支并 sleep 30s，版本对比永远走不到。
-        client.heartbeat_offline = MagicMock(return_value=False)
         client.heartbeat.return_value = {
             "status": "ok", "cancelled_tasks": [],
             "latest_version": "h-newversion1234"
@@ -398,9 +337,6 @@ class TestZombieTaskReclamation:
         client.get_tags.return_value = []
         client.claim_by_tag.return_value = None
         client.claim.return_value = None
-        # heartbeat_offline 是同步方法；AsyncMock 下调用会返回 truthy 的 coroutine，
-        # 直接把循环带进 re-register 分支并 sleep 30s，版本对比永远走不到。
-        client.heartbeat_offline = MagicMock(return_value=False)
         client.heartbeat.return_value = {
             "status": "ok", "cancelled_tasks": [], "latest_version": "h-newversion1234"}
         client.get_task_state.return_value = "running"
@@ -426,9 +362,6 @@ class TestZombieTaskReclamation:
         client.get_tags.return_value = []
         client.claim_by_tag.return_value = None
         client.claim.return_value = None
-        # heartbeat_offline 是同步方法；AsyncMock 下调用会返回 truthy 的 coroutine，
-        # 直接把循环带进 re-register 分支并 sleep 30s，版本对比永远走不到。
-        client.heartbeat_offline = MagicMock(return_value=False)
         client.heartbeat.return_value = {
             "status": "ok", "cancelled_tasks": [],
             "latest_version": "h-newversion1234"

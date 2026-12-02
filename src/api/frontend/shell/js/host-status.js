@@ -33,10 +33,6 @@
       webhook_stale: compact
         ? t('common.host_status_webhook_stale_compact', 'webhook 地址漂移')
         : t('common.host_status_webhook_stale', '项目 webhook 地址已漂移（与实际注册地址不一致），Grape 无法接收仓库事件，需修复托管'),
-      // Issue #5374：库内验签密钥与上游 hook 不一致（投递全量 403），需重建 hook
-      webhook_mismatch: compact
-        ? t('common.host_status_webhook_mismatch_compact', '验签密钥不一致')
-        : t('common.host_status_webhook_mismatch', '项目 webhook 验签密钥与仓库平台不一致，投递会被拒绝，需修复托管'),
       partial: compact
         ? t('common.host_status_partial_compact', '托管部分完成')
         : t('common.host_status_partial', '该项目托管流程未完成，Grape 部分功能不可用')

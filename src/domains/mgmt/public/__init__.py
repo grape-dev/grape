@@ -2186,9 +2186,7 @@ _ANY_QUERIES: dict[str, str] = {
         "pr_comment_endpoint, "
         "pr_labels_via_issues, workflows_write, legacy_token_symbol, pat_create_url, "
         "token_storage_field, webhook_token_field, bot_username, bot_token_status, "
-        "bot_checked_at, owner_fallback, download_base, user_images_base, brand_color, ca_bundle, "
-        "webhook_action_map, webhook_body_paths, webhook_content_key_paths, "
-        "webhook_redact_keys, webhook_object_family_paths "
+        "bot_checked_at, owner_fallback, download_base, user_images_base, brand_color, ca_bundle "
         "FROM grape_t_repo_platforms WHERE enabled=1 ORDER BY provider"),
     "repo_platform_cards_all": (
         "SELECT provider, name, dialect, host, api_base, api_auth, webhook_path, event_header, "
@@ -2197,9 +2195,7 @@ _ANY_QUERIES: dict[str, str] = {
         "pr_comment_endpoint, "
         "pr_labels_via_issues, workflows_write, legacy_token_symbol, pat_create_url, "
         "token_storage_field, webhook_token_field, bot_username, bot_token_status, "
-        "bot_checked_at, owner_fallback, download_base, user_images_base, brand_color, ca_bundle, "
-        "webhook_action_map, webhook_body_paths, webhook_content_key_paths, "
-        "webhook_redact_keys, webhook_object_family_paths "
+        "bot_checked_at, owner_fallback, download_base, user_images_base, brand_color, ca_bundle "
         "FROM grape_t_repo_platforms ORDER BY provider"),
     "repo_platform_bot_status_set": (
         "UPDATE grape_t_repo_platforms SET bot_token_status=?, bot_checked_at=?, updated_at=? "
@@ -2746,10 +2742,6 @@ _ANY_QUERIES: dict[str, str] = {
         "VALUES (?,?,?,?,?,?,?,?,?,?)"),
     "outbound_ledger_purge_before": (
         "DELETE FROM outbound_content_ledger WHERE created_at < ?"),
-    # Issue #4965：owner 受控清除自循环标记时按事件坐标删除对应台账命中行。
-    "outbound_ledger_delete_by_cid": (
-        "DELETE FROM outbound_content_ledger WHERE provider=? AND repo_key=? "
-        "AND content_type=? AND content_id=?"),
     "outbound_ledger_exists_edit": (
         "SELECT 1 FROM outbound_content_ledger WHERE provider=? AND repo_key=? "
         "AND content_type=? AND content_id=? AND content_hash=? LIMIT 1"),
@@ -3041,8 +3033,6 @@ _PLATFORM_CARD_COLUMNS = (
     "pat_create_url", "token_storage_field", "webhook_token_field", "bot_username",
     "bot_token_status", "bot_checked_at", "owner_fallback", "download_base",
     "user_images_base", "brand_color", "ca_bundle",
-    "webhook_action_map", "webhook_body_paths", "webhook_content_key_paths",
-    "webhook_redact_keys", "webhook_object_family_paths",
 )
 
 
@@ -3753,14 +3743,6 @@ def sandbox_provider_credential_ids(provider_ids) -> dict:
         return {r[0]: (r[1] or 0) for r in c.fetchall()}
 
 
-def sandbox_providers_all() -> list[tuple]:
-    """(id, platform, max_sandboxes) —— 全部启用 Provider（看板展示 active/max）。"""
-    with db_registry.cursor("mgmt") as c:
-        c.execute("SELECT id, platform, max_sandboxes FROM grape_t_sandbox_provider_config "
-                  "WHERE enabled=1")
-        return [tuple(r) for r in c.fetchall()]
-
-
 def sandbox_provider_platform(provider_id: str) -> str:
     """provider 的 platform 键（沙箱杀灭时用来查后端工厂）。"""
     with db_registry.cursor("mgmt") as c:
@@ -3903,57 +3885,17 @@ def task_proxy_token_row(token_hash: str) -> tuple:
         return tuple(row) if row else ()
 
 
-def _exec_llm_cred_row(sql: str, args: tuple) -> tuple:
-    """LLM 凭据查询的方言安全执行（2026-12-03 部署事故回归；QA 复审 F1 整改）。
-
-    此前两处直写 `%s` 并经 db_registry.cursor("mgmt") 执行：单库 SQLite 拓扑下
-    该游标回落为原生 sqlite3 —— `%s` 原样执行即 `near "%": syntax error`，
-    每个任务第一条 env assembly 就报 stage=select_llm_cred 失败。占位符修法
-    与 fetch_rows 同口径：own-DSN 路径原样（pymysql `%s`），本地库路径按
-    后端切换 `?`。
-
-    F1（REQ-D14 判官同源）：本地回退的连接不再走 db_registry.cursor("mgmt")
-    ——route_of("mgmt")=="local" 时 domain_db 对非 mgmt 角色进程返回 None，
-    RuntimeError 经 env assembly 统一异常出口落成 llm_cred_missing(env_error)，
-    与 near "%" 同一出口、症状只是换了个异常形态。改走
-    db_registry.cursor_for("mgmt")（域侧 public 单点约定，见
-    src/kernel/db_registry.py::cursor_for 的注释）：local 路由用进程主库
-    （session_manager.db，带 db_lock），与进程角色无关。
-
-    占位符翻译用朴素 replace 的前提（QA 复审 O4）：入参 SQL 是本模块常量
-    字面量、不含字面 `%s` 文本；新增调用点若需动态拼接 SQL 不得走本原语。
-    """
-    if db_registry.uses_own_dsn("mgmt"):
-        with db_registry.cursor("mgmt") as c:
-            c.execute(sql, args)
-            row = c.fetchone()
-            return tuple(row) if row else ()
-    from src.kernel.session_manager import _is_mysql_backend
-
-    if not _is_mysql_backend():
-        # QA C-1 整改（2026-12-05）：replace 前提显式化——SQL 中每个 '%' 记号必须
-        # 恰是 '%s' 占位符。出现 LIKE '%x%' / 字面 '%%' 时朴素 replace 会静默损坏
-        # 查询（'%x%' → '?x?'，结果错但不报错），此处直接拒绝而非静默翻译。
-        if any(sql[i + 1 : i + 2] != "s" for i, ch in enumerate(sql) if ch == "%"):
-            raise ValueError(
-                "_exec_llm_cred_row: SQL contains a literal '%' outside '%s' "
-                "placeholders; naive dialect translation is unsafe for this query")
-
-    with db_registry.cursor_for("mgmt") as c:
-        c.execute(sql if _is_mysql_backend() else sql.replace("%s", "?"), args)
-        row = c.fetchone()
-        return tuple(row) if row else ()
-
-
 def repo_llm_credential_row(repo_key: str, engine_type: str) -> tuple:
     """(provider, api_key_enc, base_url, model) —— 仓库级 LLM 凭据，enabled=1 首条。
 
     engine_type 传具体引擎名或 'common'（通用兜底）；无行返回 ()。
     """
-    return _exec_llm_cred_row(
-        "SELECT provider, api_key_enc, base_url, model FROM grape_t_repo_llm_credentials "
-        "WHERE repo_key=%s AND engine_type=%s AND enabled=1 LIMIT 1",
-        (repo_key, engine_type))
+    with db_registry.cursor("mgmt") as c:
+        c.execute("SELECT provider, api_key_enc, base_url, model FROM grape_t_repo_llm_credentials "
+                  "WHERE repo_key=%s AND engine_type=%s AND enabled=1 LIMIT 1",
+                  (repo_key, engine_type))
+        row = c.fetchone()
+        return tuple(row) if row else ()
 
 
 def user_llm_credential_row(user_id, engine_type: str = "common", any_user: bool = False) -> tuple:
@@ -3961,15 +3903,14 @@ def user_llm_credential_row(user_id, engine_type: str = "common", any_user: bool
 
     any_user=True 时忽略 user_id（系统级兜底：用户无凭据 / A2A 任务 user_id=0）。
     """
-    if any_user:
-        sql = ("SELECT provider, api_key_enc, base_url, model FROM grape_t_user_llm_credentials "
-               "WHERE engine_type=%s AND enabled=1 LIMIT 1")
-        args = (engine_type,)
-    else:
-        sql = ("SELECT provider, api_key_enc, base_url, model FROM grape_t_user_llm_credentials "
-               "WHERE user_id=%s AND engine_type=%s AND enabled=1 LIMIT 1")
-        args = (user_id, engine_type)
-    return _exec_llm_cred_row(sql, args)
+    sql = ("SELECT provider, api_key_enc, base_url, model FROM grape_t_user_llm_credentials "
+           "WHERE engine_type=%s AND enabled=1 LIMIT 1") if any_user else           ("SELECT provider, api_key_enc, base_url, model FROM grape_t_user_llm_credentials "
+           "WHERE user_id=%s AND engine_type=%s AND enabled=1 LIMIT 1")
+    args = (engine_type,) if any_user else (user_id, engine_type)
+    with db_registry.cursor("mgmt") as c:
+        c.execute(sql, args)
+        row = c.fetchone()
+        return tuple(row) if row else ()
 
 
 def engine_sandbox_whitelist_rows(backend_name: str) -> list[tuple]:
@@ -4011,53 +3952,12 @@ def sandbox_provider_owned_by(provider_id: str, credential_id: int) -> bool:
         return c.fetchone() is not None
 
 
-def sandbox_provider_capacity_config(provider_id: str) -> dict:
-    """provider 容量配置（Issue #4814 唯一口径）：``{max, enabled, configured}``。
-
-    缺行 → ``{"max": 0, "enabled": False, "configured": False}``。认领准入容量闸、
-    容量看板、``active-sandboxes`` 流控接口三处**必须**经本函数取 max/enabled，
-    禁止各自写 `max_sandboxes or 10` / 只取 `enabled=1` 行等分叉口径
-    （缺行在准入侧是 fail-open，不能被观测侧画成「满」或「未配置的 10」）。
-    """
-    pid = str(provider_id or "").strip()
-    if not pid:
-        return {"max": 0, "enabled": False, "configured": False}
-    with db_registry.cursor("mgmt") as c:
-        # 占位符用 ?：mgmt 域无自有 DSN 时 cursor("mgmt") 回落进程主库，SQLite 后端
-        # 是裸 sqlite3 游标（%s 直接 OperationalError → 容量闸读 max 恒 fail-open）；
-        # MySQL 侧由 mysql_compat / _CompatCursor 统一翻译，两拓扑同构。
-        c.execute("SELECT max_sandboxes, enabled FROM grape_t_sandbox_provider_config "
-                  "WHERE id=?", (pid,))
-        row = c.fetchone()
-    if not row:
-        return {"max": 0, "enabled": False, "configured": False}
-    return {"max": int((row[0] if row[0] is not None else 0) or 0),
-            "enabled": bool(row[1] if row[1] is not None else 1),
-            "configured": True}
-
-
 def sandbox_provider_max_sandboxes(provider_id: str) -> int:
-    """provider 允许的最大沙箱数（缺行 / 未启用返回 0 → 认领侧 fail-open）。"""
-    cfg = sandbox_provider_capacity_config(provider_id)
-    return int(cfg["max"]) if cfg["enabled"] else 0
-
-
-def sandbox_provider_capacity_rows(provider_ids=None) -> list[tuple]:
-    """容量看板用：(id, platform, max_sandboxes)——enabled provider 行（Issue #4814 D）。
-
-    ``provider_ids`` 为空 → 全量 enabled 行（运营看板）；给了列表 → 只取这些 id
-    （调用方已按凭据/权限圈定范围，本函数不再做归属校验）。
-    """
-    keys = [str(x) for x in (provider_ids or []) if str(x or "").strip()]
+    """provider 允许的最大沙箱数（缺行返回 0）。"""
     with db_registry.cursor("mgmt") as c:
-        if keys:
-            ph = ",".join(["?"] * len(keys))
-            c.execute("SELECT id, platform, max_sandboxes FROM grape_t_sandbox_provider_config "
-                      f"WHERE enabled=1 AND id IN ({ph})", tuple(keys))
-        else:
-            c.execute("SELECT id, platform, max_sandboxes FROM grape_t_sandbox_provider_config "
-                      "WHERE enabled=1 ORDER BY platform, id")
-        return [(r[0], r[1] or "", int(r[2] or 0)) for r in (c.fetchall() or [])]
+        c.execute("SELECT max_sandboxes FROM grape_t_sandbox_provider_config WHERE id=%s", (provider_id,))
+        row = c.fetchone()
+        return int((row or [0])[0] or 0)
 
 
 def sandbox_template_candidates(engine_like: str) -> list[tuple]:
@@ -4216,16 +4116,6 @@ def purge_runtime_binding(ids) -> int:
 def purge_outbound_ledger_before(cutoff: str) -> int:
     """删除 created_at 早于 cutoff 的记录（保留期清理），返回删除行数。"""
     return exec_any("outbound_ledger_purge_before", (cutoff,))
-
-
-def delete_outbound_ledger_by_cid(provider: str, repo_key: str, content_type: str,
-                                  content_id: str) -> int:
-    """Issue #4965：按事件坐标删除代发台账命中行（owner 受控清除自循环标记用）。
-
-    只删精确 (provider, repo_key, content_type, content_id) 一行/多行，不做范围清除。
-    """
-    return exec_any("outbound_ledger_delete_by_cid",
-                    (provider, repo_key, content_type, content_id))
 
 
 def outbound_ledger_has_edit(provider: str, repo_key: str, content_type: str,

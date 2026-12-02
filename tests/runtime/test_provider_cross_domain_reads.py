@@ -74,7 +74,7 @@ def test_active_sandboxes_403_when_provider_not_owned(monkeypatch):
     monkeypatch.setattr(mgmt_public, "sandbox_provider_owned_by", lambda *a, **k: False)
     monkeypatch.setattr(rt, "_fetch_across_domains", lambda *a, **k: [])
     with pytest.raises(Exception) as exc:
-        rt.runtime_provider_active_sandboxes("prov-1", cred=types.SimpleNamespace(id=7))
+        rt.runtime_provider_active_sandboxes("prov-1", types.SimpleNamespace(id=7))
     assert getattr(exc.value, "status_code", None) == 403
 
 
@@ -86,44 +86,30 @@ def test_active_sandboxes_provider_owner_via_mgmt_public(monkeypatch):
 
     monkeypatch.setattr(mgmt_public, "sandbox_provider_owned_by",
                         lambda pid, cid: seen_owner.append((pid, cid)) or True)
-    # Issue #4814：max/enabled 经 sandbox_provider_capacity_config 单点取。
-    monkeypatch.setattr(mgmt_public, "sandbox_provider_capacity_config",
-                        lambda pid: {"max": 25, "enabled": True, "configured": True})
+    monkeypatch.setattr(mgmt_public, "sandbox_provider_max_sandboxes", lambda pid: 25)
     # [Issue #4453 S-C6] 流控与吊销门禁同判据：端点只经 runtime public 计数，
     # 不再在本文件复制 `state IN ('creating','running')` 的 SQL。
     import src.domains.runtime.public as rt_public
     monkeypatch.setattr(rt_public, "cloud_sandboxes_active_count", lambda pids: 3)
-    monkeypatch.setattr(rt_public, "cloud_sandboxes_capacity_count",
-                        lambda pids, exclude_task_ids=(): 3)
-    out = rt.runtime_provider_active_sandboxes("prov-1", cred=types.SimpleNamespace(id=7))
-    # Issue #4814 后响应在两基础字段之上增补容量闸口径（at_capacity 等），
-    # 本用例只锁「归属经 mgmt public + 两基础字段」的原始意图。
-    assert out["active_count"] == 3 and out["max_sandboxes"] == 25
-    assert out["at_capacity"] is False
+    out = rt.runtime_provider_active_sandboxes("prov-1", types.SimpleNamespace(id=7))
+    assert out == {"active_count": 3, "max_sandboxes": 25}
     assert seen_owner == [("prov-1", 7)]
 
 
 def test_active_sandboxes_uses_same_predicate_as_revoke_gate(monkeypatch):
-    """S-C6：流控计数必须与吊销门禁同源（同一 runtime public 函数），不得自复制 SQL。
-
-    Issue #4814 起同源判据从「只数台账」升级为 ``cloud_sandboxes_capacity_count``
-    （台账活性三态 + 在途认领占位）——流控端仍只经 runtime public，不自建 SQL。
-    """
+    """S-C6：流控计数必须与吊销门禁同源（同一 runtime public 函数），不得自复制 SQL。"""
     import inspect
 
     import src.domains.mgmt.public as mgmt_public
     import src.domains.runtime.public as rt_public
 
     monkeypatch.setattr(mgmt_public, "sandbox_provider_owned_by", lambda *a, **k: True)
-    monkeypatch.setattr(mgmt_public, "sandbox_provider_capacity_config",
-                        lambda pid: {"max": 25, "enabled": True, "configured": True})
+    monkeypatch.setattr(mgmt_public, "sandbox_provider_max_sandboxes", lambda pid: 25)
     seen = []
     monkeypatch.setattr(rt_public, "cloud_sandboxes_active_count",
                         lambda pids: seen.append(list(pids)) or 3)
-    monkeypatch.setattr(rt_public, "cloud_sandboxes_capacity_count",
-                        lambda pids, exclude_task_ids=(): seen.append(list(pids)) or 3)
-    out = rt.runtime_provider_active_sandboxes("prov-1", cred=types.SimpleNamespace(id=7))
-    assert out["active_count"] == 3 and out["max_sandboxes"] == 25
+    out = rt.runtime_provider_active_sandboxes("prov-1", types.SimpleNamespace(id=7))
+    assert out == {"active_count": 3, "max_sandboxes": 25}
     assert seen == [["prov-1"]], "流控必须把 provider 列表交给同一判据函数"
     # 只看代码行（注释里会提到表名/旧 SQL 供后来者理解，不算复制判据）
     _code = "\n".join(ln.split("#", 1)[0] for ln in
@@ -133,18 +119,11 @@ def test_active_sandboxes_uses_same_predicate_as_revoke_gate(monkeypatch):
 
 
 def test_active_sandboxes_max_defaults_when_row_missing(monkeypatch):
-    """Issue #4814 起缺行不再回落 ``or 10``：max=0 + configured/enabled=False，
-    认领准入与流控两侧同口径 fail-open（不把「没配置」画成「恒满」或「默认 10」）。"""
     import src.domains.mgmt.public as mgmt_public
 
     monkeypatch.setattr(mgmt_public, "sandbox_provider_owned_by", lambda *a, **k: True)
-    monkeypatch.setattr(mgmt_public, "sandbox_provider_capacity_config",
-                        lambda pid: {"max": 0, "enabled": False, "configured": False})
+    monkeypatch.setattr(mgmt_public, "sandbox_provider_max_sandboxes", lambda pid: 0)
     import src.domains.runtime.public as rt_public
     monkeypatch.setattr(rt_public, "cloud_sandboxes_active_count", lambda pids: 0)
-    monkeypatch.setattr(rt_public, "cloud_sandboxes_capacity_count",
-                        lambda pids, exclude_task_ids=(): 0)
-    out = rt.runtime_provider_active_sandboxes("prov-1", cred=types.SimpleNamespace(id=7))
-    assert out["active_count"] == 0 and out["max_sandboxes"] == 0
-    assert out["configured"] is False and out["enabled"] is False
-    assert out["at_capacity"] is False
+    out = rt.runtime_provider_active_sandboxes("prov-1", types.SimpleNamespace(id=7))
+    assert out == {"active_count": 0, "max_sandboxes": 10}

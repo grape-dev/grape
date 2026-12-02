@@ -75,8 +75,6 @@
   "engine_skill_title": "Model & Skill",
   "engine_skill_desc": "Configure Chat Agent execution engine and skill",
   "engine_label": "Engine",
-  "no_engines": "No engines available: register a worker engine on the Workers page first",
-  "engines_load_failed": "Failed to load the engine list, please retry",
   "engine_config_tip": "Engine Settings",
   "skill_config_tip": "Skill Settings",
   "placeholder": "Ask me anything...",
@@ -229,24 +227,12 @@
     "clear": "Clear all",
     "source_installed": "Installed",
     "source_market": "Market",
-    "degraded_hint": "List may contain uninstalled plugins",
-    "search_placeholder": "Search plugins",
-    "no_match": "No matching plugins",
-    "group_installed": "Installed",
-    "group_official": "Official",
-    "group_repo": "Repository",
-    "group_user": "Personal",
-    "set_default": "Set as conversation default",
-    "install_guide": "Selection includes uninstalled plugins; install them from the Plugin Market first"
+    "degraded_hint": "List may contain uninstalled plugins"
   },
   "engine": {
     "unavailable": "This engine is currently unavailable; pick an online one",
     "status_offline": "Offline",
     "status_recently_lost": "Lost connection",
     "status_about_to_gc": "Lost (due for GC)"
-  },
-  "engine_fail_reason": {
-    "query_failed": "Engine query failed",
-    "runtime_domain_unavailable": "Engine service unavailable"
   }
 }

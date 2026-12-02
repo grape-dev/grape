@@ -34,33 +34,5 @@
   "token_storage_field": "",
   "webhook_token_field": "",
   "bot_username": "",
-  "create_repo_options": true,
-  "webhook_action_map": {
-    "issue": {
-      "assign": "issue_assigned",
-      "unassign": "issue_assigned",
-      "label": "issue_labeled",
-      "unlabel": "issue_labeled",
-      "edit": "issue_updated",
-      "reopen": "issue_reopened"
-    },
-    "merge_request": {
-      "merge": "pull_request_merged"
-    }
-  },
-  "webhook_body_paths": [
-    "object_attributes.description",
-    "issue.body",
-    "changes.body.from",
-    "changes.body.to"
-  ],
-  "webhook_content_key_paths": [
-    "comment.id",
-    "object_attributes.id"
-  ],
-  "webhook_object_family_paths": [
-    {"path": "object_attributes.noteable_type", "equals": "MergeRequest"},
-    {"path": "noteable_type", "equals": "MergeRequest"}
-  ],
-  "webhook_redact_keys": ["password", "hook_password", "webhook_password"]
+  "create_repo_options": true
 }

@@ -77,15 +77,15 @@ class GitCodeBackend(VcsBackend):
         branch = self._extract_branch(payload)
         title = self._extract_title(payload)
 
-        # 保留 normalized changes 供 event_rule 使用（_raw_action 由 canonical 出口统一写）
+        # 保留原始 action 和 normalized changes 供 event_rule 使用
+        payload["_raw_action"] = action
         payload["_changes"] = changes
 
-        from .canonical import build_canonical
-        return build_canonical("gitcode", {
+        return {
             "source": "gitcode", "type": evt_type,
             "repository": repo, "branch": branch,
             "actor": actor, "payload": payload, "title": title,
-        }, action)
+        }
 
     def _extract_repo(self, payload: dict) -> str:
         # Issue #3397：VCS 实际路径（repository.full_name）是大小写权威口径，

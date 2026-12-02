@@ -87,8 +87,7 @@ def _mk_alert(rule_name, repo_key, status="firing", first_min_ago=5, resolved_mi
         return int(c.lastrowid)
 
 
-def _mk_task(tid, repo_key, status, started_min_ago=5, completed_min_ago=None, issue_id="#1",
-             event_seq=None):
+def _mk_task(tid, repo_key, status, started_min_ago=5, completed_min_ago=None, issue_id="#1"):
     from src.kernel.session_manager import db, db_lock
     now = _now()
     st = _iso(now - timedelta(minutes=started_min_ago))
@@ -97,9 +96,9 @@ def _mk_task(tid, repo_key, status, started_min_ago=5, completed_min_ago=None, i
         c = db.cursor()
         c.execute("INSERT INTO agent_tasks (id, agent_session_id, runtime_id, prompt, repo_key,"
                   " agent_type, user_id, status, created_at, started_at, completed_at, issue_id,"
-                  " event_seq, errors) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                  " errors) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
                   (tid, "s-" + tid, 1, "p", repo_key, "coding", UID, status, st, st, ct,
-                   issue_id, event_seq, '["pytest failed: 3 errors"]'))
+                   issue_id, '["pytest failed: 3 errors"]'))
         db.commit()
 
 
@@ -474,28 +473,3 @@ def test_s1_contract_keys_present_on_every_source():
     au = ev.unified_events(USER, sources=["audit"], limit=10, allow_audit=True,
                            global_scope=True)["events"]
     assert au and au[0]["ts_kind"] == "point" and au[0]["next_step"] == []
-
-
-def test_issue_5380_task_failed_root_cause_from_failure_info():
-    """Issue #5380：task_failed 给出根因类别（取自事件 failure_info），detail 不变。"""
-    import json
-    from src.kernel.session_manager import db, db_lock
-    failure_info = json.dumps({
-        "error_type": "WorkspaceSetupError", "phase": "workspace",
-        "phase_label": "工作区准备阶段",
-        "message": "workspace baseline mismatch: issue=#7 reason=diverged",
-        "exit_code": -1,
-    })
-    with db_lock:
-        c = db.cursor()
-        c.execute("INSERT INTO events (seq, repo_key, event_type, issue_id, title, status,"
-                  " failure_info) VALUES (?,?,?,?,?,?,?)",
-                  (900538, REPO, "a2a_event", "#7", "ev-test-5380", "failed", failure_info))
-        db.commit()
-    _mk_task("t_ev_failed_5380", REPO, "failed", started_min_ago=20,
-             completed_min_ago=15, issue_id="#7", event_seq=900538)
-    data = ev.unified_events(USER, limit=50)
-    failed = [x for x in data["events"]
-              if x["source"] == "task" and x["kind"] == "task_failed"][0]
-    assert failed["root_cause"] == "workspace"
-    assert "pytest failed" in failed["detail"]

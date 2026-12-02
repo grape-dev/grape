@@ -6,8 +6,7 @@ direct 收尾）对失败原因分类，瞬时上游抖动（IAM 瞬断、模型
 
 设计约束（见 docs/weekly-08/model-stream-retry-design.md）：
 - 复用 agent_tasks.attempts 列计数（无 schema 变更），上限默认 3；
-- 指数退避经 threading.Timer，单次间隔上限由 GRAPE_TRANSIENT_RETRY_MAX_DELAY
-  配置（默认 300s），远小于僵尸判死阈值（30min/6h）；
+- 指数退避经 threading.Timer，窗口 ≤300s，远小于僵尸判死阈值（30min/6h）；
 - 写操作证据闸门与假完成硬门槛共用同一证据定义（结构化产出 / tool_uses
   里的 POST comments|pulls / A2A handoff / git push），有证据一律不重试；
 - 只拦截 running 状态任务（终态幂等先于本检查，由调用方保证）。
@@ -30,24 +29,11 @@ from src.kernel.session_manager import db, db_lock
 # 收窄原则（Issue #403 QA 审查 Suggestion）：裸 timeout/eof/iam 等高频词不单
 # 独命中，要求与网络/流/鉴权上下文佐证，避免普通业务失败文本误分类为可重试。
 TRANSIENT_PATTERNS = [
-    r"connection\s*(reset|refused|closed|aborted|failed|failure|error|dropped)",
+    r"connection\s*(reset|refused|closed|aborted)",
     r"econnreset|econnrefused|epipe",
     r"broken\s*pipe",
     r"socket\s*hang\s*up",
-    # Issue #5068：上游模型流 / 传输层瞬时抖动（worker `task_start` 重试耗尽原文
-    # `task_start failed after 3 retries (network error)` 此前不命中任何特征 →
-    # 被判为永久失败并落 ProcessKilled）。仅匹配带网络语义的完整短语，避免
-    # 业务文案里零散的 "error" 被误判。
-    r"network\s*(error|failure|exception|unreachable|reset|timeout|timed\s*out|down)",
-    r"task_start\s+failed\s+after\s+\d+\s+retr(?:y|ies)",
-    r"upstream\s*(unavailable|disconnected|flush\s*error|timed?\s*out|timeout"
-    r"|connection\s*(reset|refused|closed|failed|dropped))",
-    # 传输层对象（request/response/upload/download）必须带瞬时动作限定词才命中，
-    # 避免「upload failed: quota exceeded」「upstream error: invalid payload」等
-    # 永久/业务失败被误判为可重试（Issue #5068 QA 审查）。
-    r"(request|response|upload|download)[\s\S]{0,20}"
-    r"(aborted|interrupted|terminated|timed?\s*out|timeout|reset|refused|disconnected)",
-    r"\bstream\s*(error|aborted|closed|interrupted|terminated|flush\s*error|unexpectedly)",
+    r"stream\s*(error|aborted|closed|interrupted|terminated)",
     r"(connection|socket|stream|read|network|https?|pool)[\s\S]{0,40}(timeout|timed?\s*out)"
     r"|(timeout|timed?\s*out)[\s\S]{0,40}(connection|socket|stream|read|network|https?|pool)",
     # 5xx：裸编号不单独命中（防 issue/PR 编号 502/503/504 误判）——要求 HTTP 上下文佐证
@@ -66,12 +52,6 @@ TRANSIENT_PATTERNS = [
     r"|\b429\b[\s\S]{0,30}(?:slow\s*down|rate\s*limit|too\s*many\s*requests|throttl|retry)",
     r"temporarily\s*unavailable|please\s*retry|retryable",
     r"iam\s*(token|auth|service|error|fail|refresh)|token\s*refresh|认证中心|鉴权中心",
-    # Issue #4888：沙箱平台限流/资源不足（130597 是 CubeMaster 实证资源码）。
-    # 结构化沙箱资源分类在 fail_task 更早的 sandbox_resource 钩子已优先处理；这里补齐
-    # 三重兜底，保证同一类错误在其它调用路径也能命中瞬时分派。
-    r"(?:sandbox|云沙箱|cube(?:master)?|process\s*kill(?:ed)?)[\s\S]{0,60}throttl(?:e|ed|ing)"
-    r"|throttl(?:e|ed|ing)[\s\S]{0,60}(?:sandbox|云沙箱|cube(?:master)?)"
-    r"|no\s*more\s*resource|\b130597\b",
 ]
 _TRANSIENT_RE = re.compile("|".join(TRANSIENT_PATTERNS), re.I)
 
@@ -94,32 +74,10 @@ MODEL_CONFIG_ALERT_LOG_TAG = "[MODEL_CONFIG_ALERT]"
 
 _RETRYABLE = (TRANSIENT, EMPTY_OUTPUT)
 
-#: 失败摘要读取的 errors 记录码（fail_task / complete_task / direct_executor 共用
-#: 单一事实源）。终态入口按此元组筛选分类记录，新增分类只改这里，避免双写漂移。
+#: 失败摘要读取的 errors 记录码（fail_task / direct_executor 共用单一事实源）。
+#: 两处终态入口按此元组筛选分类记录，新增分类只改这里，避免双写漂移。
 SUMMARY_ERROR_CODES = ("TRANSIENT_RETRY_EXHAUSTED", "TRANSIENT_RETRY",
                        "CONFIG_ERROR", "QUOTA_EXHAUSTED")
-
-
-def resolve_failure_retry_record(errors) -> dict:
-    """从任务 errors 记录择取失败分类（优先耗尽记录），供各终态入口单一复用。
-
-    返回归一化结构 ``{"error_class","attempts","max","reason","error_code"}``；
-    无分类记录返回 ``{}``（调用方按「无 #403 记录零变化」处理）。筛选口径唯一
-    锚在 :data:`SUMMARY_ERROR_CODES`，新增分类只改该元组，杜绝终态入口双写漂移。
-    """
-    _recs = [e for e in (errors or [])
-             if isinstance(e, dict) and e.get("error_code") in SUMMARY_ERROR_CODES]
-    if not _recs:
-        return {}
-    _ex = next((e for e in _recs
-                if e.get("error_code") == "TRANSIENT_RETRY_EXHAUSTED"), _recs[-1])
-    return {
-        "error_class": _ex.get("error_class") or "",
-        "attempts": _ex.get("attempts") or len(_recs),
-        "max": _ex.get("max") or len(_recs),
-        "reason": _ex.get("reason") or "",
-        "error_code": _ex.get("error_code") or "",
-    }
 
 #: 需要写入 errors 的非瞬态分类 → error_code（task_failure 是默认分类，记了是噪音）。
 #: error_code 为大写记录键（供失败摘要按 SUMMARY_ERROR_CODES 读取），与分类取值
@@ -149,65 +107,6 @@ def is_quota_exhausted_error(text: str) -> bool:
     return bool(_QUOTA_CODE_MESSAGE_RE.search(str(text or "")))
 
 
-#: 明确的永久原因（校验失败 / 非法载荷 / 资源不存在 / 鉴权失败）——即便文案同时
-#: 带传输层瞬时动作（如 ``request terminated: validation error``）也不得判为可重试。
-#: 与传输层特征共用一条判定链，优先级置于瞬时特征之前（Issue #5068 QA 审查）。
-_PERMANENT_CAUSE_RE = re.compile(
-    r"validation\s*error|invalid\s*(?:payload|request|argument|parameter|input)"
-    r"|\bnot\s*found\b|does\s+not\s+exist|no\s+such\s+(?:file|key|object)"
-    r"|unauthorized|forbidden|permission\s*denied|access\s*denied"
-    r"|syntax\s*error|type\s*error|assertion\s*error|missing\s+required",
-    re.I)
-
-
-# Issue #5068：结构化失败原因的建议动作口径（与 #4949 对齐，避免两链路分叉）。
-# redispatch = 可重试，前端引导「重新派发」；manual_intervention = 永久错误/需人工介入。
-ACTION_REDISPATCH = "redispatch"
-ACTION_MANUAL = "manual_intervention"
-_ACTION_LABELS = {
-    ACTION_REDISPATCH: "可重新派发",
-    ACTION_MANUAL: "需人工介入",
-}
-
-
-def is_retryable_error_class(error_class: str) -> bool:
-    """分类是否属于可重试的上游瞬时抖动（供失败原因结构化复用）。"""
-    return (error_class or "") in _RETRYABLE
-
-
-def failure_action(error_class: str) -> str:
-    """按分类给出建议动作（稳定机器键，前端据此做本地化文案）。"""
-    return ACTION_REDISPATCH if is_retryable_error_class(error_class) else ACTION_MANUAL
-
-
-def failure_hints(error_class: str) -> dict:
-    """结构化失败原因补充字段：retryable / suggested_action / action_label。"""
-    _action = failure_action(error_class)
-    return {
-        "retryable": _action == ACTION_REDISPATCH,
-        "suggested_action": _action,
-        "action_label": _ACTION_LABELS[_action],
-    }
-
-
-def classify_for_failure_info(exit_code, message: str) -> dict:
-    """失败归因侧分类入口（不依赖 has_output，尽量给出可重试提示）。
-
-    仅用于失败终态的展示/建议动作；真正是否重试仍由 retry_transient_task
-    结合写操作证据与预算判定。
-    """
-    _txt = str(message or "").strip()
-    if not _txt:
-        return {"error_class": "", "retryable": False, "suggested_action": ACTION_MANUAL}
-    try:
-        cls = classify_stream_failure(exit_code, _txt, has_output=True)
-        out = {"error_class": cls["error_class"]}
-        out.update(failure_hints(cls["error_class"]))
-        return out
-    except Exception:
-        return {"error_class": "", "retryable": False, "suggested_action": ACTION_MANUAL}
-
-
 def classify_stream_failure(exit_code, error_text: str, has_output: bool) -> dict:
     """R50：失败分类。返回 {error_class, transient, reason}。
 
@@ -233,10 +132,6 @@ def classify_stream_failure(exit_code, error_text: str, has_output: bool) -> dic
     # Issue #4966：配额耗尽优先于瞬时特征——429/42901/额度已用完不得进入重试链路
     if _txt and is_quota_exhausted_error(_txt):
         return {"error_class": QUOTA_EXHAUSTED, "transient": False, "reason": _txt[:300]}
-    # Issue #5068：明确的永久原因优先于传输层动作，避免 "request terminated:
-    # validation error" 等被近邻动作误判为瞬时抖动。
-    if _txt and _PERMANENT_CAUSE_RE.search(_txt):
-        return {"error_class": TASK_FAILURE, "transient": False, "reason": _txt[:300]}
     if _txt and _TRANSIENT_RE.search(_txt):
         return {"error_class": TRANSIENT, "transient": True, "reason": _txt[:300]}
     # exit 0 但无可信产出（假完成硬门槛降级路径）→ 模型流静默中断
@@ -377,43 +272,12 @@ def retry_base_delay() -> int:
         return 10
 
 
-def retry_max_delay() -> int:
-    """单次退避间隔上限（Issue #5068：可配置，默认 300s）。"""
-    try:
-        from src.kernel.config import GRAPE_TRANSIENT_RETRY_MAX_DELAY
-        return GRAPE_TRANSIENT_RETRY_MAX_DELAY
-    except Exception:
-        return 300
-
-
-def retry_budget() -> int:
-    """累计退避总预算秒（Issue #5068：可配置；<=0 表示不限）。"""
-    try:
-        from src.kernel.config import GRAPE_TRANSIENT_RETRY_BUDGET
-        return GRAPE_TRANSIENT_RETRY_BUDGET
-    except Exception:
-        return 900
+_RETRY_DELAY_CAP = 300  # 对齐 autopilot/scheduler 退避上限
 
 
 def _backoff_delay(attempts_before: int) -> int:
-    """指数退避：base × 2^attempts，封顶 retry_max_delay()。"""
-    return min(retry_base_delay() * (2 ** max(0, attempts_before)), retry_max_delay())
-
-
-def _planned_retry_wait_budget(attempts_before: int, planned_delay: int = 0) -> int:
-    """截至本次重试的累计退避耗时（按指数序列计算，用于总预算判定）。"""
-    total = max(0, planned_delay)
-    for _i in range(max(0, attempts_before)):
-        total += _backoff_delay(_i)
-    return total
-
-
-def _retry_budget_exhausted(attempts_before: int, planned_delay: int) -> bool:
-    """总预算是否不足以支撑本次退避（预算 <=0 = 不限，仅受 MAX 次数约束）。"""
-    _budget = retry_budget()
-    if _budget <= 0:
-        return False
-    return _planned_retry_wait_budget(attempts_before, planned_delay) > _budget
+    """指数退避：base × 2^attempts，封顶 300s。"""
+    return min(retry_base_delay() * (2 ** max(0, attempts_before)), _RETRY_DELAY_CAP)
 
 
 # ── R53 分类失败摘要（借鉴 PR #573 format_stream_failure_result）──
@@ -434,8 +298,6 @@ def format_stream_failure_result(error_class: str, attempts: int, max_retries: i
 
     供终态入口（fail_task / event_pipeline 收尾）写 result_text，用户侧
     可感知错误分类 + 重试次数 + 原始错误摘要（#403 验收第 2/4 条）。
-    Issue #5068：摘要尾部追加可重试标识与建议动作，区分「可重新派发」与
-    「需人工介入」（永久错误）。
     """
     parts = []
     _label = _CLASS_LABELS.get(error_class, "模型流异常")
@@ -457,11 +319,6 @@ def format_stream_failure_result(error_class: str, attempts: int, max_retries: i
     _err_brief = "; ".join(str(e)[:160] for e in (errors or [])[:3])[:500]
     if _err_brief:
         parts.append(f"原始错误: {_err_brief}")
-    # Issue #5068：结构化建议动作（与 failure_info.retryable/suggested_action 同口径）
-    if is_retryable_error_class(error_class):
-        parts.append("可重试：建议重新派发后再次执行")
-    else:
-        parts.append("不可重试：需人工介入（检查代码/凭据/模型配置）")
     return "❌ " + "；".join(parts)
 
 
@@ -501,29 +358,6 @@ def parse_task_errors(raw) -> list:
     return [str(v)]
 
 
-def _pin_codes() -> set:
-    """errors 裁剪窗口必须保留的条目码：模型配置计数 + 交接计数/续跑标记。"""
-    codes = {MODEL_CONFIG_ALERT}
-    try:
-        from src.domains.runtime.handoff_guard import HANDOFF_CARRY_CODES
-
-        codes.update(HANDOFF_CARRY_CODES)
-    except Exception:  # noqa: BLE001 - 导入失败只影响保活，不阻断重试主流程
-        pass
-    return codes
-
-
-def _prune_task_errors(entries, slots: int = TASK_ERROR_SLOTS) -> list:
-    """裁剪 errors 到 slots 条，但 pin 住的条目（模型配置/交接）永不挤出。"""
-    codes = _pin_codes()
-    pinned = [e for e in entries
-              if isinstance(e, dict) and e.get("error_code") in codes]
-    rest = [e for e in entries
-            if not (isinstance(e, dict) and e.get("error_code") in codes)]
-    budget = max(0, slots - len(pinned))
-    return (rest[-budget:] if budget else []) + pinned
-
-
 def _append_task_error(task_id, entry: dict):
     """R53：agent_tasks.errors 追加结构化条目（保留最近 TASK_ERROR_SLOTS 条）。"""
     with db_lock:
@@ -533,7 +367,7 @@ def _append_task_error(task_id, entry: dict):
         errs = parse_task_errors(row[0] if row else None)
         errs.append(entry)
         c.execute("UPDATE agent_tasks SET errors=? WHERE id=?",
-                  (json.dumps(_prune_task_errors(errs)), task_id))
+                  (json.dumps(errs[-TASK_ERROR_SLOTS:]), task_id))
         db.commit()
 
 
@@ -611,7 +445,7 @@ def record_model_config_error(task_id, reason: str = "", error_class: str = CONF
                 "reason": (reason or "")[:200],
             })
             c.execute("UPDATE agent_tasks SET errors=? WHERE id=?",
-                      (json.dumps(_prune_task_errors(kept)), task_id))
+                      (json.dumps(kept[-TASK_ERROR_SLOTS:]), task_id))
             db.commit()
     except Exception as e:
         log.warning(f"transient_retry: record model config error failed for {task_id}: {e}")
@@ -652,16 +486,14 @@ def _do_requeue(task_id):
             # 归档旧 errors 到事件侧 agent_logs（第 9 轮外审：note 声称 archived 但无实现）——
             # 旧诊断（NO_TOKEN/COMMENT_POST_FAILED 等）不随 5 槽清空丢失，任务详情外仍可查
             _archived = []
-            _carried = []          # 累计计数/交接标记条目跨轮次保留（不归档、不清空）
+            _carried = []          # Issue #3822：累计计数条目跨轮次保留（不归档、不清空）
             try:
                 _pe = json.loads(_prior_errors) if _prior_errors else []
                 if isinstance(_pe, list):
-                    _pin = _pin_codes()
-                    _carried = [e for e in _pe
-                                if isinstance(e, dict) and e.get("error_code") in _pin]
+                    _carried = [e for e in _pe if _is_model_config_alert(e)][-1:]
                     _archived = [e for e in _pe if not (
                         isinstance(e, dict) and str(e.get("error_code", "")).startswith("TRANSIENT_RETRY"))
-                        and not (isinstance(e, dict) and e.get("error_code") in _pin)]
+                        and not _is_model_config_alert(e)]
             except Exception:
                 pass
             # 归零 runtime_id 时回填 pool_tag/pool_agent_type（claim 兜底回收同款，
@@ -681,16 +513,13 @@ def _do_requeue(task_id):
                 "WHERE id=? AND status='running'",
                 (_tag, _pool_agent_type,
                  datetime.now(timezone.utc).isoformat(),
-                 json.dumps(_carried + [{
-                     "error_code": "TRANSIENT_RETRY",
-                     "attempt": (attempts_hint or 0) + 1,
-                     "retryable": True,
-                     "suggested_action": ACTION_REDISPATCH,
-                     "note": "prior-round errors archived to event agent_logs; "
-                             "cleared to keep the 5-slot list from filling with "
-                             "retry records and feeding stale transient keywords "
-                             "back into classification; "
-                             "MODEL_CONFIG_ALERT(counter) is carried over (#3822)"}]))
+                 json.dumps(_carried + [{"error_code": "TRANSIENT_RETRY",
+                              "attempt": (attempts_hint or 0) + 1,
+                              "note": "prior-round errors archived to event agent_logs; "
+                                      "cleared to keep the 5-slot list from filling with "
+                                      "retry records and feeding stale transient keywords "
+                                      "back into classification; "
+                                      "MODEL_CONFIG_ALERT(counter) is carried over (#3822)"}]))
                 + _qbs_param + (task_id,))
             ret = c.rowcount > 0
             if ret:
@@ -779,11 +608,6 @@ def retry_transient_task(task_id, exit_code, error_text: str, has_output: bool =
         if not row:
             return False
         status, attempts, _stored_errors, event_seq = row
-        # Issue #4888：任务已被沙箱资源/容量路径回队时，迟到的失败上报视为「已处理」，
-        # 由调用方跳过判死；不得再排一次重试（避免重复回队/代次漂移）。
-        if status == "queued":
-            log.info(f"transient_retry: task {task_id} already queued, treat as requeued")
-            return True
         if status != "running":
             return False
     except Exception as e:
@@ -889,42 +713,27 @@ def retry_transient_task(task_id, exit_code, error_text: str, has_output: bool =
                  f"evidence, no auto-retry")
         return False
     _attempts = attempts or 0
-    _planned_delay = _backoff_delay(_attempts)
-    _budget_exhausted = _retry_budget_exhausted(_attempts, _planned_delay)
-    if _attempts >= retry_max() or _budget_exhausted:
-        # R53：耗尽 → 记录诊断（分类 + 次数 + 摘要），交由调用方判死。
-        # Issue #5068：补充 retryable / suggested_action，预算耗尽单独标记，
-        # 前端据此区分「可重新派发」与「需人工介入」。
-        _hints = failure_hints(_cls["error_class"])
-        _reason = _cls["reason"][:200]
-        if _budget_exhausted and _attempts < retry_max():
-            _reason = (f"retry budget exhausted ({retry_budget()}s) before attempt "
-                       f"{_attempts + 1}; {_reason}")[:200]
+    if _attempts >= retry_max():
+        # R53：耗尽 → 记录诊断（分类 + 次数 + 摘要），交由调用方判死
         _append_task_error(task_id, {
             "error_code": "TRANSIENT_RETRY_EXHAUSTED",
             "attempts": _attempts, "max": retry_max(),
             "error_class": _cls["error_class"],
-            "reason": _reason,
-            "budget_exhausted": bool(_budget_exhausted),
-            "budget_sec": retry_budget(),
-            "max_delay_sec": retry_max_delay(),
-            **_hints})
+            "reason": _cls["reason"][:200]})
         log.info(f"transient_retry: task {task_id} retry exhausted "
-                 f"(attempts={_attempts}, class={_cls['error_class']}, "
-                 f"budget_exhausted={_budget_exhausted})")
+                 f"(attempts={_attempts}, class={_cls['error_class']})")
         return False
 
     _append_task_error(task_id, {
         "error_code": "TRANSIENT_RETRY", "attempt": _attempts + 1,
         "max": retry_max(), "error_class": _cls["error_class"],
-        "reason": _cls["reason"][:200],
-        **failure_hints(_cls["error_class"])})
+        "reason": _cls["reason"][:200]})
     # R53：task:retry 实时透出（agent_logs/SSE → 前端 ↻ 图标）
     _notify_retry(task_id, _attempts + 1, retry_max(),
                   _cls["error_class"], _cls["reason"])
-    _delay = _planned_delay
+    _delay = _backoff_delay(_attempts)
     log.info(f"transient_retry: task {task_id} {(_cls['error_class'])} -> retry in {_delay}s "
-             f"(attempt {_attempts + 1}/{retry_max()}, budget={retry_budget()}s)")
+             f"(attempt {_attempts + 1}/{retry_max()})")
     t = threading.Timer(_delay, _do_requeue, args=(task_id,))
     t.daemon = True
     t.start()

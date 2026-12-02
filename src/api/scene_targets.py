@@ -39,11 +39,11 @@ REASON_SKILL_UNRESOLVABLE = "skill_unresolvable"
 
 
 def _attach_node_scope_checks(nodes: list, repo_key: str,
-                             scene_id: str = "", operator_id="") -> list:
+                             scene_id: str = "") -> list:
     """为场景节点附加 resolvable/scope_check（Issue #1721，纯增量）。
 
     复制每个节点后附加字段，确保不修改 get_pipeline_config 的缓存对象。
-    同一响应内按 skill_id/技能名/身份缓存判定结果，避免重复节点触发多次查询。
+    同一响应内按 skill_id/技能名缓存判定结果，避免重复节点触发多次查询。
     """
     result = []
     _cache: dict = {}
@@ -52,47 +52,25 @@ def _attach_node_scope_checks(nodes: list, repo_key: str,
             result.append(node)
             continue
         item = dict(node)
-        item.update(_node_scope_check(node, repo_key, scene_id,
-                                      operator_id=operator_id, cache=_cache))
+        item.update(_node_scope_check(node, repo_key, scene_id, cache=_cache))
         result.append(item)
     return result
 
 
-def _node_scope_suggestion(result: dict) -> str:
-    """不可解析节点给出可操作修法（Issue #5187）；可解析返回空串。
-
-    改绑提示复用 ``scene_skill_scope.format_rebind_hint``（单一拼接来源），
-    避免与 400/派发侧的建议文案各写一份漂移。
-    """
-    if result.get("ok"):
-        return ""
-    from src.api.scene_skill_scope import format_rebind_hint
-    _scope = result.get("skill_scope") or result.get("actual_scope") or ""
-    _parts = []
-    if _scope == "user":
-        _parts.append("将技能 scope 调整为 repo")
-    _parts.append(format_rebind_hint(
-        result.get("rebind_candidates"),
-        fallback="改绑已存在的 repo 或 official 级技能"))
-    _parts.append("在场景编辑中显式选择技能以落 skill_id")
-    return "；".join(_parts)
-
-
 def _node_scope_check(node: dict, repo_key: str, scene_id: str = "",
-                     cache: dict | None = None, operator_id="") -> dict:
+                     cache: dict | None = None) -> dict:
     """单节点技能可解析性前置判定（Issue #1721 / #1758）。
 
     判定统一委托给 ``scene_skill_scope.evaluate``：显式 skill_id 仍需 scope
-    校验（Issue #4041 起显式有效 skill_id 的 user 档放行；按名解析对 owner
-    可用的显式绑定放行，见 Issue #5187），失效 id 回退按名解析，查询异常按
-    统一 fail-closed 策略处理。
+    校验（Issue #4041 起显式有效 skill_id 的 user 档放行；按名解析仍拒绝
+    user），失效 id 回退按名解析，查询异常按统一 fail-closed 策略处理。
     返回 {resolvable, skill_scope, skill_owner, is_user_skill,
     scope_check{ok,skill,actual_scope,skill_scope,owner,is_user_skill,
-    expected_scope,reason,suggestion,rebind_candidates}}。
+    expected_scope,reason}}。
     """
     from src.api.scene_skill_scope import evaluate
     result = evaluate(node, repo_key, "repo", scene_id=scene_id,
-                      operator_id=operator_id, cache=cache)
+                      cache=cache)
     # Issue #4041：直接消费判官新增投影，避免在此重复由 actual_scope 推导。
     _scope = result.get("skill_scope")
     if _scope is None:
@@ -118,10 +96,6 @@ def _node_scope_check(node: dict, repo_key: str, scene_id: str = "",
             "is_user_skill": _is_user,
             "expected_scope": result.get("expected_scope") or "repo",
             "reason": result.get("reason") or "",
-            # Issue #5187：不可解析时透出可操作修法 + 结构化改绑候选，前端可直接渲染。
-            "source": result.get("source") or "",
-            "suggestion": _node_scope_suggestion(result),
-            "rebind_candidates": list(result.get("rebind_candidates") or []),
         },
     }
 
@@ -180,7 +154,7 @@ def empty_scene_targets(scene_id: str) -> dict:
 
 
 def resolve_scene_targets(scene_id: str, repo_key: str = "",
-                          cfg: Optional[dict] = None, operator_id="") -> dict:
+                          cfg: Optional[dict] = None) -> dict:
     """同一解析函数：场景节点清单 + 有效派发目标集合（单一数据源）。
 
     Issue #3582：scenes detail 的节点清单与 a2a handoff 的目标校验均调用
@@ -211,8 +185,7 @@ def resolve_scene_targets(scene_id: str, repo_key: str = "",
         return empty_scene_targets(scene_id)
     resolved_id = cfg.get("scene_id") or scene_id
     nodes = _attach_node_scope_checks(cfg.get("nodes") or [], repo_key,
-                                     scene_id=resolved_id,
-                                     operator_id=operator_id)
+                                     scene_id=resolved_id)
     available_nodes: list = []
     valid_targets: list = []
     target_reasons: dict = {}

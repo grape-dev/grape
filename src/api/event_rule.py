@@ -10,17 +10,10 @@
 参见 issue-49-multi-vcs-extension-design.md §3.6
 """
 import json
-import re
 import time as _time
 
 from src.kernel.config import log
-from src.kernel.event_scope import COMMENT_EVENT_TYPES as _COMMENT_EVENT_TYPES
 from src.domains.runtime.vcs.event_types import pr_update_triggers_subscription
-
-# Issue #5365：Agent 自写回执评论前缀（正文以 ``[<Role> Agent]`` 开头）。
-# 严格锚定正文起始（允许前导空白），角色名限 1–80 个非换行/右括号字符，
-# 以 `` Agent]`` 收尾，避免误伤真人正文中偶然出现的中括号。
-AGENT_SELF_COMMENT_PREFIX_RE = re.compile(r"^\s*\[([^\]\n]{1,80}?)\s+Agent\]", re.IGNORECASE)
 
 # 规则缓存（进程内 TTL，避免每次事件都查库）
 # 结构: {(vcs_source, event_type): {action: rule}}
@@ -81,147 +74,35 @@ def load_event_action_rule(force=False) -> dict:
     return _RULES or {}
 
 
-def _get_actor(payload: dict, bot_usernames=None) -> str:
-    """从 payload 判断操作者类型：user / bot / unknown。
-
-    ``bot_usernames``：调用方已取的 bot 账号集合；传入时不再重复查库
-    （Issue #6072 热路径复用，避免每事件多次 DB 扫描）。
-    """
+def _get_actor(payload: dict) -> str:
+    """从 payload 判断操作者类型：user / bot / unknown。"""
+    from src.domains.mgmt.user.db import get_all_bot_usernames
     actor_name = ""
     for key in ("user_name", "actor"):
-        if isinstance(payload, dict) and payload.get(key):
+        if payload.get(key):
             actor_name = str(payload[key])
             break
-    if not actor_name and isinstance(payload, dict):
+    if not actor_name:
         u = payload.get("user") or {}
         if isinstance(u, dict):
             actor_name = str(u.get("username") or u.get("login") or "")
-    if not actor_name and isinstance(payload, dict):
+    if not actor_name:
         s = payload.get("sender") or {}
         if isinstance(s, dict):
             actor_name = str(s.get("username") or s.get("login") or "")
     if not actor_name:
         return "unknown"
-    if bot_usernames is None:
-        from src.domains.mgmt.user.db import get_all_bot_usernames
-        bots = set(get_all_bot_usernames())
-    else:
-        bots = {str(u) for u in bot_usernames if u}
+    bots = set(get_all_bot_usernames())
     return "bot" if actor_name in bots else "user"
 
 
-def extract_comment_body(payload: dict) -> str:
-    """评论正文（GitCode/GitHub/Gitee payload 形态统一取值）。"""
-    if not isinstance(payload, dict):
-        return ""
-    _oa = payload.get("object_attributes") or {}
-    if not isinstance(_oa, dict):
-        _oa = {}
-    _cm = payload.get("comment") or {}
-    if not isinstance(_cm, dict):
-        _cm = {}
-    return str(_oa.get("note") or _cm.get("body") or payload.get("body") or "")
-
-
-def _username_of(obj) -> str:
-    if not isinstance(obj, dict):
-        return ""
-    for key in ("username", "login", "name"):
-        val = obj.get(key)
-        if val:
-            return str(val)
-    return ""
-
-
-def _username_of_str(val) -> str:
-    """扁平字符串账号字段（如 payload.user_name）→ 去空白字符串，非法返回空串。"""
-    if isinstance(val, str):
-        return val.strip()
-    return str(val).strip() if val else ""
-
-
-def extract_comment_author(payload: dict) -> str:
-    """**评论作者**（严格口径，Issue #6072）。
-
-    只读评论/Note 自身的作者字段（顶层 ``user_name``、``object_attributes.author``、
-    ``comment.user``、顶层 ``user``/``sender``），**不**回退到 ``issue.user`` 或
-    ``pusher``。``user_name`` 与仓内 GitCode actor 口径一致（``vcs/gitcode.py``
-    ``_extract_actor`` 的首选字段）；旧实现漏读它会让仅带 ``user_name`` 的 bot
-    评论绕过作者过滤。旧 ``_get_actor`` 在缺 ``user`` 时会拿 Issue 作者兜底，导致
-    bot 评论被记成人类作者，绕过下游自循环拦截并再次唤起上游阶段；评论作者过滤
-    必须以此为准。无作者信息返回空串（不臆造）。
-    """
-    if not isinstance(payload, dict):
-        return ""
-    name = _username_of_str(payload.get("user_name"))
-    if name:
-        return name
-    _oa = payload.get("object_attributes")
-    if isinstance(_oa, dict):
-        name = _username_of(_oa.get("author"))
-        if name:
-            return name
-    _cm = payload.get("comment")
-    if isinstance(_cm, dict):
-        name = _username_of(_cm.get("user"))
-        if name:
-            return name
-    for key in ("user", "sender"):
-        name = _username_of(payload.get(key))
-        if name:
-            return name
-    return ""
-
-
-def _bot_usernames() -> set:
-    """平台 bot 账号集合（含托管仓 bot_username + 全局 bot）；查询失败返回空集。"""
-    try:
-        from src.domains.mgmt.user.db import get_all_bot_usernames
-
-        return {str(u) for u in (get_all_bot_usernames() or []) if u}
-    except Exception as e:  # noqa: BLE001 - 读失败不升级为拦截
-        log.warning(f"event_rule bot identity lookup failed: {e}")
-        return set()
-
-
-def is_bot_comment_author(payload: dict, bot_usernames=None) -> bool:
-    """评论作者是否为平台 bot 自身账号（Issue #6072 作者过滤）。
-
-    ``bot_usernames``：调用方已取的 bot 名单（热路径复用）；缺省时现查。
-    """
-    author = extract_comment_author(payload)
-    if not author:
-        return False
-    bots = (_bot_usernames() if bot_usernames is None
-            else {str(u) for u in bot_usernames if u})
-    return author in bots
-
-
-def detect_agent_self_comment(payload: dict) -> str:
-    """正文命中 ``[<Role> Agent]`` 前缀时返回角色名，否则返回空串。"""
-    m = AGENT_SELF_COMMENT_PREFIX_RE.match(extract_comment_body(payload))
-    return m.group(1).strip() if m else ""
-
-
 def _resolve_action(payload: dict) -> str:
-    """从 payload 提取 action（D2/D3，Issue #5302）。
-
-    归一化 canonical 出口产出 ``_canonical_action``（canonical 动词：open/update/
-    close/merge/reopen/comment）；守卫优先读它，其次兼容 ``_raw_action`` 与未归一
-    载荷的 ``object_attributes.action``。规则表按 canonical 存，平台动词在入口翻译。
-    """
-    if not isinstance(payload, dict):
-        return ""
-    action = payload.get("_canonical_action", "")
+    """从 payload 提取 action：优先 _raw_action（归一化后写入），其次 object_attributes.action。"""
+    action = payload.get("_raw_action", "")
     if not action:
-        action = payload.get("_raw_action", "")
-    if not action:
-        action_obj = payload.get("object_attributes") or {}
+        action_obj = (payload.get("object_attributes") or {}) if isinstance(payload, dict) else {}
         action = str(action_obj.get("action") or "").lower() if isinstance(action_obj, dict) else ""
-    if not action:
-        # GitHub 系顶层 action（未经归一化的原始载荷兜底）
-        action = str(payload.get("action") or "").lower()
-    return str(action).lower()
+    return action.lower()
 
 
 def _resolve_changes(payload: dict) -> dict:
@@ -233,13 +114,10 @@ def _resolve_changes(payload: dict) -> dict:
     return raw_changes if isinstance(raw_changes, dict) else {}
 
 
-def evaluate_event_action(event_type: str, payload: dict, vcs_source: str = "",
-                          bot_usernames=None) -> dict:
+def evaluate_event_action(event_type: str, payload: dict, vcs_source: str = "") -> dict:
     """L1 准入判定：返回 {decision, reason, actor_type, side_effect}。
 
     vcs_source: VCS 平台标识（gitcode/github/gitlab），空=通用规则。
-    bot_usernames: 调用方已取的 bot 账号集合（Issue #6072 热路径复用，
-        避免评论作者过滤与 actor 判定各自重复查库）。
     匹配优先级：平台专属规则 → 通用规则（vcs_source=''）。
 
     decision:
@@ -249,43 +127,6 @@ def evaluate_event_action(event_type: str, payload: dict, vcs_source: str = "",
       - "no_rule"    → 无匹配规则，按放行处理（保守：不因缺规则误杀）
     """
     rules = load_event_action_rule()
-    # Issue #6072：热点路径只取一次 bot 名单（缺省才回退现查），作者过滤与 actor 判定共用。
-    _bots = None if bot_usernames is None else {str(u) for u in bot_usernames if u}
-
-    def _actor_type():
-        # 仅在调用方真的提供名单时传参，保持既有 monkeypatch 桩（单参 lambda）兼容。
-        if _bots is None:
-            return _get_actor(payload)
-        return _get_actor(payload, bot_usernames=_bots)
-
-    # Issue #5365：评论族内置来源过滤——正文以 ``[<Role> Agent]`` 开头的 Agent 自写
-    # 回执评论不派发（与账号级 bot 自循环护栏互补：actor 不在 bot 名单时仍能兜底）。
-    # 该判定先于规则匹配，即使无匹配规则（no_rule 默认放行）也按 skip 处理。
-    if event_type in _COMMENT_EVENT_TYPES:
-        _role = detect_agent_self_comment(payload)
-        if _role:
-            # Spec 技术方案 1：命中 Agent 自署名回执时在事件 payload 上落
-            # ``self_generated=true`` 标记，供后续派发/审计按来源识别。
-            if isinstance(payload, dict):
-                payload["self_generated"] = True
-                payload["self_generated_role"] = _role
-            return {"decision": "skip",
-                    "reason": f"agent_self_comment_prefix:{_role}",
-                    "actor_type": _actor_type(), "side_effect": "",
-                    "self_generated": True, "self_generated_role": _role}
-
-        # Issue #6072：按**评论作者**（bot 自身账号）过滤，不再只依赖正文前缀。
-        # 严格取评论作者（不回退 Issue 作者），避免 bot 评论被误记成人类作者后
-        # 进入 stage 路由并重新唤起已结束的上游阶段（空转回执链）。
-        if is_bot_comment_author(payload, bot_usernames=_bots):
-            _author = extract_comment_author(payload)
-            if isinstance(payload, dict):
-                payload["self_generated"] = True
-                payload["self_generated_role"] = "bot"
-            return {"decision": "skip",
-                    "reason": f"bot_self_comment:{_author}",
-                    "actor_type": "bot", "side_effect": "",
-                    "self_generated": True, "self_generated_role": "bot"}
 
     # 优先匹配平台专属规则
     evt_rules = rules.get((vcs_source, event_type))
@@ -295,7 +136,7 @@ def evaluate_event_action(event_type: str, payload: dict, vcs_source: str = "",
 
     action = _resolve_action(payload)
     if not action:
-        return {"decision": "no_rule", "reason": "no_action", "actor_type": _actor_type(), "side_effect": ""}
+        return {"decision": "no_rule", "reason": "no_action", "actor_type": _get_actor(payload), "side_effect": ""}
 
     # Issue #49 补充：PR update 无新 commit（审查/通过审查/纯元数据/reopen 等）→ 过滤
     # GitCode payload 无 commits 字段，用 oldrev 判断是否有新 commit
@@ -304,15 +145,15 @@ def evaluate_event_action(event_type: str, payload: dict, vcs_source: str = "",
         _update_triggers = pr_update_triggers_subscription(payload)
         if not _update_triggers:
             return {"decision": "skip", "reason": "no_commit_on_pr_update",
-                    "actor_type": _actor_type(), "side_effect": ""}
+                    "actor_type": _get_actor(payload), "side_effect": ""}
 
     rule = evt_rules.get(action)
     if rule is None:
         return {"decision": "no_rule", "reason": f"no_rule:{action}",
-                "actor_type": _actor_type(), "side_effect": ""}
+                "actor_type": _get_actor(payload), "side_effect": ""}
 
     # actor 细分：规则限定 user/bot 时校验
-    actor_type = _actor_type()
+    actor_type = _get_actor(payload)
     if rule["actor"] and rule["actor"] != "any" and actor_type != rule["actor"]:
         return {"decision": "skip", "reason": f"actor_mismatch:{actor_type}!={rule['actor']}",
                 "actor_type": actor_type, "side_effect": rule["handle_side_effect"]}

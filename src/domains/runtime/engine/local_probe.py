@@ -10,36 +10,11 @@ from concurrent.futures import ThreadPoolExecutor, as_completed, TimeoutError as
 from src.kernel.config import log
 
 LOCAL_PROBE_TIMEOUT = 5          # 单引擎 --version 超时（秒），与 worker 现有实现（agent.py:46）一致
-
-# 全量探测总上限（秒）。显式设为正数则钳制为固定上限（测试/运维用）；
-# None = 随 ACP 口径派生（QA 复审 O1：浅探预算上抬到 ACP_CHECK_TIMEOUT 后
-# 总闸不再拍死 35——最坏单 ACP 引擎 = 浅探（ACP 口径）+ 深握手（ACP 口径）
-# + 最小模型调用 5s，再留 5s 调度余量；--version 型引擎 5s 远小于此，
-# 不构成上界）。Issue #2545 的教训保持：总闸小于单引擎最坏耗时会撞闸
-# 误标 healthy=False（Spec 验收：不误判）。
-LOCAL_PROBE_MAX_TOTAL = None
+# 全量探测总上限（秒）。Issue #2545：25 → 35——hermes 探活由两段扩为三段
+# （--version 5s + ACP 握手预算 + 最小模型调用 5s），原 25s 预算下最坏情形
+# 会撞总闸被误标 healthy=False（Spec 验收：不误判）。
+LOCAL_PROBE_MAX_TOTAL = 35
 MODEL_CALL_TIMEOUT = 5           # hermes 最小模型调用超时（秒，Issue #2545）——沿用单引擎超时预算
-
-
-def _local_probe_acp_timeout() -> float:
-    """ACP 握手型浅探（light_probe_args 首参为 acp 的引擎，现仅 hermes）超时口径。
-
-    --version 5s 是按「打印版本即退出」定的；acp --check 是真实 ACP 握手，冷启动
-    import 实测吃满 5s（8050 实例 probe timeout (5s) 误报 healthy=0）。浅探与
-    bootstrap 深检对齐 acp_bootstrap.ACP_CHECK_TIMEOUT（默认 20s，env
-    RUNTIME_ACP_CHECK_TIMEOUT 可覆盖），避免同一动作在深检够用、在浅探必炸
-    的分叉。本仓不再另设 ACP 浅探覆盖常量（QA 复审 O2：原 LOCAL_PROBE_ACP_TIMEOUT
-    全仓无写入方，覆盖声明落空）——要覆盖就覆盖 ACP 自己的口径。
-    """
-    from src.domains.runtime.engine.acp_bootstrap import ACP_CHECK_TIMEOUT
-    return ACP_CHECK_TIMEOUT
-
-
-def _local_probe_total_budget() -> float:
-    """全量探测总闸（秒）：显式钳制值优先，否则随 ACP 口径派生（O1）。"""
-    if LOCAL_PROBE_MAX_TOTAL is not None:
-        return LOCAL_PROBE_MAX_TOTAL
-    return round(_local_probe_acp_timeout() * 2 + MODEL_CALL_TIMEOUT + 5, 1)
 
 # ===== Issue #4219：探活失败分级 =====
 # 现场（2026-11-24 <master-node>）：hermes 一次最小模型调用抖动 → healthy=0 →
@@ -138,16 +113,13 @@ def _probe_one(eng: dict) -> dict:
     if not args:
         from src.domains.runtime.engine.descriptor import get_registry
         args = get_registry().light_probe_args(eng.get("name"))
-    # ACP 握手型浅探（首个参数为 acp）按 ACP 口径给超时；--version 型维持 5s。
-    _is_acp_probe = bool(args) and str(args[0]).lower() == "acp"
-    _probe_timeout = _local_probe_acp_timeout() if _is_acp_probe else LOCAL_PROBE_TIMEOUT
     try:
-        res = subprocess.run([cli] + args, capture_output=True, text=True, timeout=_probe_timeout)
+        res = subprocess.run([cli] + args, capture_output=True, text=True, timeout=LOCAL_PROBE_TIMEOUT)
     except subprocess.TimeoutExpired:
         # Issue #4219：CLI 起得来但不应答（挂死）属结构性失败——保留 #9491 的
         # 「零输出挂死」保护，零窗口降级。
         return _probe_fail(eng, "spawn", latency_ms=int((time.monotonic() - _t0) * 1000),
-                           error=f"probe timeout ({_probe_timeout}s)")
+                           error=f"probe timeout ({LOCAL_PROBE_TIMEOUT}s)")
     except Exception as e:  # spawn 失败（CLI 被删/权限/EMFILE 等）
         return _probe_fail(eng, "spawn", latency_ms=int((time.monotonic() - _t0) * 1000),
                            error=f"probe spawn failed: {e}")
@@ -159,11 +131,9 @@ def _probe_one(eng: dict) -> dict:
                            error=(res.stderr or "").strip()[:200])
     if eng.get("acp_probe"):
         from src.domains.runtime.engine.acp_bootstrap import _acp_check
-        # Issue #1982 R1：握手等待显式传剩余预算——ACP 握手型浅探的预算口径
-        # 与浅探超时同源（_probe_timeout，默认 ACP_CHECK_TIMEOUT 20s），不再按
-        # --version 的 5s 扣减（冷启动 import 吃满后剩余预算 <1s 必炸，
-        # 8050 实测 probe timeout 误报 healthy=0）。
-        _budget = round(max(1.0, _probe_timeout - (time.monotonic() - _t0)), 2)
+        # Issue #1982 R1：握手等待显式传剩余预算（≤LOCAL_PROBE_TIMEOUT 单引擎口径），
+        # 不落 ACP_CHECK_TIMEOUT 默认 20s（服务端心跳口径，超出本机直连单引擎预算）。
+        _budget = round(max(1.0, LOCAL_PROBE_TIMEOUT - (time.monotonic() - _t0)), 2)
         try:
             healthy = _acp_check(cli, timeout=_budget)
         except Exception as e:
@@ -213,8 +183,7 @@ def probe_local_engines(engines: list | None = None) -> list[dict]:
     [acp, --check]：ACP 依赖缺失 → healthy=False，与 worker 注册口径一致，
     见 hermes-acp-auto-bootstrap-design.md）。probe.local_acp_deep_check=true
     的引擎浅探通过后追加深检（真实 ACP 握手 + 模型调用探针，见 _probe_one）。
-    线程池并发 + 单引擎超时（--version 5s / ACP 握手型随 ACP 口径）+ 总时长 ≤
-    _local_probe_total_budget()（超时未完成引擎置 healthy=False）。
+    线程池并发 + 单引擎 5s 超时 + 总时长 ≤ LOCAL_PROBE_MAX_TOTAL（超时未完成引擎置 healthy=False）。
     """
     if engines is None:
         from src.domains.runtime.engine.executor import discover_backends
@@ -232,12 +201,11 @@ def probe_local_engines(engines: list | None = None) -> list[dict]:
     ]
     if not engines:
         return []
-    _total_budget = _local_probe_total_budget()
     results: list[dict] = []
     with ThreadPoolExecutor(max_workers=min(len(engines), 8)) as ex:
         pending = {ex.submit(_probe_one, e): e for e in engines}
         try:
-            for fut in as_completed(pending, timeout=_total_budget):
+            for fut in as_completed(pending, timeout=LOCAL_PROBE_MAX_TOTAL):
                 try:
                     results.append(fut.result())
                 except Exception:
@@ -250,5 +218,5 @@ def probe_local_engines(engines: list | None = None) -> list[dict]:
                 if not fut.done():
                     results.append(_probe_fail(
                         eng, "budget_timeout",
-                        error=f"probe budget exceeded ({_total_budget}s)"))
+                        error=f"probe budget exceeded ({LOCAL_PROBE_MAX_TOTAL}s)"))
     return results

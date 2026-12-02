@@ -4,7 +4,6 @@ from datetime import datetime
 from src.kernel.session_manager import db, db_lock  # noqa: F401  (db_lock 供既有调用面保留)
 from src.domains.runtime import public as rt
 from src.domains.mgmt import public as mgmt
-from src.kernel.baseline_naming import is_local_baseline_sentinel
 from src.kernel.config import log
 from src.api.time_utils import normalize_event_time
 
@@ -53,32 +52,9 @@ def get_issue_stage(repo_key: str, issue_id: str) -> dict | None:
 
     Phase C3：`issue` 单表为权威（已收编 + 停写 issue_state），直接读 issue 卡片行；
     `issue_state` 仅作停写过渡期的兜底（存量未清理前的兼容）。
-
-    读失败与「无记录」都返回 None（既有调用方语义不变）；需要区分二者时用
-    ``get_issue_stage_read``（Issue #6072）。
     """
-    stage, _read_failed = _get_issue_stage_impl(repo_key, issue_id)
-    return stage
-
-
-def get_issue_stage_read(repo_key: str, issue_id: str) -> tuple[dict | None, bool]:
-    """读 Issue 阶段并区分「无记录」与「读失败」。
-
-    返回 ``(stage, read_failed)``：
-    - ``(dict, False)``：读到阶段；
-    - ``(None, False)``：权威读口正常返回但无该 Issue 记录（确定性无阶段）；
-    - ``(None, True)``：权威读口（provider / 卡片行）全部异常，结果不可信。
-
-    Issue #6072 复审：评论派发据此避免把瞬时读故障误判成 ``no_active_stage``
-    而静默丢评论——读失败时回退旧的上游路由行为。
-    """
-    return _get_issue_stage_impl(repo_key, issue_id)
-
-
-def _get_issue_stage_impl(repo_key: str, issue_id: str) -> tuple[dict | None, bool]:
     # 1. issue 单表（权威）
     _num = _issue_num_or_ident(issue_id)
-    _read_ok = False
     if _num:
         # 走 provider 通道（GSB）：同域 → Local 实例直接查；跨域且 GRAPE_PROVIDER_MODE=remote
         # → Remote 实例打 /internal/issues/.../card（一次 HTTP hop，同机实测 +0.3~0.8ms）。
@@ -86,9 +62,8 @@ def _get_issue_stage_impl(repo_key: str, issue_id: str) -> tuple[dict | None, bo
         try:
             from src.kernel.gsb.provider import get_service as _get_service
             _card = _get_service("runtime").get_issue_card(repo_key, _num)
-            _read_ok = True
             if _card:
-                return _card, False
+                return _card
         except Exception as _ge:  # noqa: BLE001
             # Issue #3999：provider 失败由 debug 提升为 warning，带 ident 与 repo_key，
             # 不再让 stage 解析降级完全不可见。
@@ -98,7 +73,6 @@ def _get_issue_stage_impl(repo_key: str, issue_id: str) -> tuple[dict | None, bo
             )
         try:
             row = rt.read_one_any("issue_card_row", (repo_key, _num))
-            _read_ok = True
             if row:
                 return {"id": None, "stage": row[0], "owner_agent": row[1],
                         "a2a_seq": row[2], "updated_at": row[3], "assignee": row[4] or "",
@@ -106,7 +80,7 @@ def _get_issue_stage_impl(repo_key: str, issue_id: str) -> tuple[dict | None, bo
                         "scene_user_id": row[6] or 0,
                         "parent_issue_id": row[7] or "",
                         "is_subtask_mode": row[8] or 0,
-                        "allow_scene_override": row[9] or 0}, False
+                        "allow_scene_override": row[9] or 0}
         except Exception as _fe:
             # Issue #3999：回退直读失败不再静默（原为 `pass`），带 ident 与 repo_key。
             log.warning(
@@ -115,14 +89,13 @@ def _get_issue_stage_impl(repo_key: str, issue_id: str) -> tuple[dict | None, bo
             )
     elif str(issue_id or "").strip():
         # Issue #3999：ident 无法归一为卡片主键（pr_* 伪 id / 垃圾形态）→ 不触达 provider，
-        # 计数 + debug 留痕，避免静默丢失可观测性。该形态确定性无卡片记录，不算读失败。
+        # 计数 + debug 留痕，避免静默丢失可观测性。
         from src.kernel.gsb.issue_card_metrics import observe_invalid_ident
         _provider = observe_invalid_ident(repo_key)
         log.debug(
             "session_store.get_issue_stage: ident not usable as card key, skip provider: "
             f"repo_key={repo_key} issue_id={issue_id!r} provider={_provider}"
         )
-        _read_ok = True
     # 2. issue_state 兜底（过渡期兼容）
     try:
         row = rt.read_one_any("issue_state_legacy_row", (repo_key, issue_id))
@@ -133,11 +106,10 @@ def _get_issue_stage_impl(repo_key: str, issue_id: str) -> tuple[dict | None, bo
                     "scene_user_id": row[7] or 0,
                     "parent_issue_id": row[8] or "",
                     "is_subtask_mode": row[9] or 0,
-                    "allow_scene_override": row[10] or 0}, False
+                    "allow_scene_override": row[10] or 0}
     except Exception:
         pass
-    # 有主键但 provider 与卡片直读均失败：结果不可信，标记读失败。
-    return None, (bool(_num) and not _read_ok)
+    return None
 
 
 def _sync_issue_fields(repo_key: str, issue_id: str, fields: dict, touch_updated_at: bool = True,
@@ -980,14 +952,7 @@ def get_scene_work_branch(repo_key: str, scene_id: str = "", issue_id: str = "")
         scene_id = resolve_scene_id(repo_key, issue_id)
     if not scene_id:
         return ""
-    raw = str(get_scene_advanced_options(repo_key, scene_id).get("work_branch", "") or "").strip()
-    # Issue #5325：历史脏值兼容——已落库的 local-* 是设备级工作区哨兵，读取侧
-    # 不得把它下发给任务 env / expected_baseline；返回空串使派发侧回落真实基线。
-    if is_local_baseline_sentinel(raw):
-        log.warning(f"get_scene_work_branch: local baseline sentinel '{raw}' ignored "
-                    f"(repo={repo_key} scene={scene_id}); fallback to runtime real baseline")
-        return ""
-    return raw
+    return str(get_scene_advanced_options(repo_key, scene_id).get("work_branch", "") or "").strip()
 
 
 def get_issue_status(repo_key: str, issue_id: str) -> str:

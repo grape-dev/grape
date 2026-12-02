@@ -335,14 +335,10 @@ class TestLocalProbeHermesArgs:
     def test_probe_one_hermes_uses_handshake(self):
         """hermes 探测：版本走 --version，健康走真实 ACP 握手。
 
-        2026-12-03（8050 实例 probe timeout (5s) 误报）口径修订：ACP 握手型
-        浅探的超时/预算与 acp_bootstrap.ACP_CHECK_TIMEOUT 同源（默认 20s，
-        RUNTIME_ACP_CHECK_TIMEOUT env 可覆盖）——不再按 --version 的 5s 扣减
-        （冷启动 import 吃满 5s 后剩余预算 <1s 必炸）。守卫：握手 timeout
-        落在 (0, ACP_CHECK_TIMEOUT] 且与浅探超时同口径。
+        Issue #1982 R1：握手等待显式传剩余预算 kwarg，且不超过单引擎
+        LOCAL_PROBE_TIMEOUT 口径（不得落入 ACP_CHECK_TIMEOUT 默认 20s）。
         """
-        from src.domains.runtime.engine.local_probe import _probe_one
-        from src.domains.runtime.engine.acp_bootstrap import ACP_CHECK_TIMEOUT
+        from src.domains.runtime.engine.local_probe import _probe_one, LOCAL_PROBE_TIMEOUT
         with patch("subprocess.run", return_value=_run_ok(0, stdout="0.9.0")), \
              patch("src.domains.runtime.engine.acp_bootstrap._acp_check", return_value=True) as chk:
             out = _probe_one({"name": "hermes", "cli_path": "/bin/hermes",
@@ -352,7 +348,7 @@ class TestLocalProbeHermesArgs:
         chk.assert_called_once()
         _args, _kwargs = chk.call_args
         assert _args[0] == "/bin/hermes"
-        assert 0 < _kwargs.get("timeout", 0) <= ACP_CHECK_TIMEOUT
+        assert 0 < _kwargs.get("timeout", LOCAL_PROBE_TIMEOUT + 1) <= LOCAL_PROBE_TIMEOUT
 
     def test_probe_one_non_hermes_version_only(self):
         from src.domains.runtime.engine.local_probe import _probe_one

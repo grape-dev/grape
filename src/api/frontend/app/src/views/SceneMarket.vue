@@ -18,22 +18,15 @@
         </div>
       </div>
       <div class="sm__body">
-        <!-- 子 Tab：场景作用域（官方市场 / 当前仓库已应用场景） -->
+        <!-- 子 Tab：场景市场(official) -->
         <div class="sm__subtab">
           <div class="seg-bar sm__seg">
-            <a
-              :class="{ ac: activeScope === 'official' }"
-              @click="setMarketScope('official')"
-              >{{ tt('scene_scope_official') }}</a
-            >
-            <a :class="{ ac: activeScope === 'repo' }" @click="setMarketScope('repo')">{{
-              tt('scene_scope_repo')
-            }}</a>
+            <a class="ac">{{ tt('scene_scope_official') }}</a>
           </div>
         </div>
 
         <!-- 精选场景 -->
-        <div v-if="activeScope === 'official' && featured.length" class="apple-card">
+        <div v-if="featured.length" class="apple-card">
           <div class="cd-h">
             <h2>🌟 {{ tt('featured_scenes') }}</h2>
           </div>
@@ -513,14 +506,6 @@
         }}</AGButton>
       </template>
     </AGModal>
-
-    <!-- ═══ 应用后凭据/缺件引导（Issue #5515）═══ -->
-    <SceneApplyGuideDialog
-      :open="applyGuide.open"
-      :guide="applyGuide.data"
-      @close="closeApplyGuide"
-      @go="goPluginDetail"
-    />
   </div>
 </template>
 
@@ -531,8 +516,6 @@ import AGButton from '@/components/ui/AGButton.vue'
 import AGModal from '@/components/ui/AGModal.vue'
 import AGInput from '@/components/ui/AGInput.vue'
 import AGSelect from '@/components/ui/AGSelect.vue'
-import SceneApplyGuideDialog from './SceneApplyGuideDialog.vue'
-import { buildGuide } from './scene-apply-guide'
 import { pluginsEnabled } from '@/lib/features'
 
 const G = globalThis
@@ -553,7 +536,6 @@ const keyDefaults = {
   market_intro_scene: '是多个技能按开发流程组合的开发模式',
   market_intro_skill: '是单个 Agent 的能力包',
   scene_scope_official: '场景市场',
-  scene_scope_repo: '仓库场景',
   featured_scenes: '精选场景',
   all_scenes: '全部场景',
   filter_all_l1: '全部一级分类',
@@ -694,7 +676,7 @@ const catTree = ref([])
 const activeL1 = ref(0)
 const activeL2 = ref(0)
 const l2Options = computed(function () {
-  const hit = catTree.value.filter(function (c) { return String(c.id) === String(activeL1.value) })[0]
+  var hit = catTree.value.filter(function (c) { return String(c.id) === String(activeL1.value) })[0]
   return (hit && hit.children) || []
 })
 const featured = ref([])
@@ -707,22 +689,10 @@ const sort = ref('latest')
 const page = ref(1)
 const pageSize = ref(20)
 const listLoading = ref(false)
-// Issue #6092 C：场景市场增加「仓库场景」作用域，让已应用（scope=repo）场景及其
-// health.all_offline 徽标真正进入列表；官方模板无引擎绑定，仍按 official 读取。
-const activeScope = ref('official')
 const catList = computed(() => [{ id: 0, name: tt('all_categories') }].concat(cats.value))
 const totalPages = computed(() => Math.max(1, Math.ceil(total.value / pageSize.value)))
 
 function loadList() {
-  var scope = activeScope.value
-  var repo = currentRepoFullName()
-  if (scope === 'repo' && !repo) {
-    // 无当前仓库上下文时后端会 fail-closed 返回空，避免展示跨仓场景。
-    scenes.value = []
-    total.value = 0
-    listLoading.value = false
-    return
-  }
   listLoading.value = true
   let qs =
     '?sort=' +
@@ -731,9 +701,7 @@ function loadList() {
     page.value +
     '&page_size=' +
     pageSize.value +
-    '&scope=' +
-    scope
-  if (scope === 'repo') qs += '&repo=' + encodeURIComponent(repo)
+    '&scope=official'
   if (q.value) qs += '&q=' + encodeURIComponent(q.value)
   if (activeCat.value) qs += '&category_id=' + activeCat.value
   if (activeL1.value) qs += '&cat_l1_id=' + activeL1.value
@@ -753,13 +721,24 @@ function loadList() {
     })
 }
 function stale() {
-  return G.window._currentView !== 'scene-market:' + activeScope.value
+  return G.window._currentView !== 'scene-market:official'
 }
 
-function loadFeatured() {
-  if (activeScope.value !== 'official') {
-    featured.value = []
-    return
+function loadMarket() {
+  scenes.value = []
+  total.value = 0
+  featured.value = []
+  listLoading.value = true
+  G.window._currentView = 'scene-market:official'
+  if (!cats.value.length) {
+    G.API.get('/scenes/market/categories')
+      .then(function (d) {
+        if (!stale()) {
+          cats.value = d.categories || []
+          catTree.value = d.tree || []
+        }
+      })
+      .catch(function () {})
   }
   G.API.get('/scenes/market?sort=latest&limit=4&featured_only=1&scope=official')
     .then(function (d) {
@@ -768,48 +747,6 @@ function loadFeatured() {
     .catch(function () {
       if (!stale()) featured.value = []
     })
-}
-
-function loadCategories() {
-  if (cats.value.length) return
-  G.API.get('/scenes/market/categories')
-    .then(function (d) {
-      if (!stale()) {
-        cats.value = d.categories || []
-        catTree.value = d.tree || []
-      }
-    })
-    .catch(function () {})
-}
-
-function loadMarket() {
-  scenes.value = []
-  total.value = 0
-  featured.value = []
-  listLoading.value = true
-  G.window._currentView = 'scene-market:' + activeScope.value
-  loadCategories()
-  loadFeatured()
-  loadList()
-}
-
-function setMarketScope(scope) {
-  if (scope === activeScope.value) return
-  activeScope.value = scope
-  page.value = 1
-  activeL1.value = 0
-  activeL2.value = 0
-  activeCat.value = 0
-  featured.value = []
-  G.window._currentView = 'scene-market:' + scope
-  if (scope === 'repo' && !currentRepoFullName()) {
-    scenes.value = []
-    total.value = 0
-    listLoading.value = false
-    G.app.showToast(tf('toast.select_repo_first', '请先选择仓库'))
-    return
-  }
-  loadFeatured()
   loadList()
 }
 function doSearch() {
@@ -1186,43 +1123,6 @@ function confirmApply() {
     sceneDisplayName
   )
 }
-// ── 应用后凭据/缺件引导（Issue #5515）──
-// 有缺件弹三段引导（可关闭不阻断，关闭即走原跳转）；无缺件保持原 toast + 跳转。
-const applyGuide = reactive({
-  open: false,
-  data: { credential: [], missing: [], empty: true },
-})
-let applyGuideProceed = null
-function consumeApplyGuide(r, proceed) {
-  let guide
-  try {
-    guide = buildGuide({
-      credential_required: r && r.credential_required,
-      missing_plugins: r && r.missing_plugins,
-    })
-  } catch (e) {
-    console.warn('build apply guide failed:', e)
-    guide = null
-  }
-  if (!guide || guide.empty) {
-    proceed()
-    return
-  }
-  applyGuide.data = guide
-  applyGuide.open = true
-  applyGuideProceed = proceed
-}
-function closeApplyGuide() {
-  applyGuide.open = false
-  const proceed = applyGuideProceed
-  applyGuideProceed = null
-  if (proceed) proceed()
-}
-function goPluginDetail(name) {
-  applyGuide.open = false
-  applyGuideProceed = null
-  if (name && G.app && typeof G.app.nav === 'function') G.app.nav('plugins', name)
-}
 function doApplyScene(sceneId, owner, repoName, workBranch, customFields, sceneDisplayName) {
   var repoFull = decodeURIComponent(owner) + '/' + decodeURIComponent(repoName)
   var reqBody = sceneDisplayName ? { display_name: sceneDisplayName } : {}
@@ -1256,15 +1156,11 @@ function doApplyScene(sceneId, owner, repoName, workBranch, customFields, sceneD
         }
       )
         .then(function () {
-          consumeApplyGuide(r, function () {
-            navAfter('')
-          })
+          navAfter('')
         })
         .catch(function (e) {
           console.warn('Advanced options save failed:', e)
-          consumeApplyGuide(r, function () {
-            navAfter('（高级选项保存失败）')
-          })
+          navAfter('（高级选项保存失败）')
         })
     })
     .catch(function (e) {

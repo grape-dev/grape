@@ -53,17 +53,4 @@ ENV_FILE="$HOME/.grape/runtime.env"
 if [ -f "$ENV_FILE" ]; then
   set -a; . "$ENV_FILE"; set +a
 fi
-# Issue #5370：每次启动自愈 codearts 安装器 wrapper（codearts 重装/镜像重建会覆盖）。
-# 与 install-worker.sh / systemd ExecStartPre 复用同一函数，单一实现：
-# scripts/codearts_cli_data_provision.sh。
-_CODEARTS_PROVISION="$SCRIPT_DIR/codearts_cli_data_provision.sh"
-[ -f "$_CODEARTS_PROVISION" ] || _CODEARTS_PROVISION="$WORKER_DIR/scripts/codearts_cli_data_provision.sh"
-if [ -f "$_CODEARTS_PROVISION" ]; then
-  # shellcheck source=codearts_cli_data_provision.sh
-  . "$_CODEARTS_PROVISION"
-  provision_codearts_cli_data_default || \
-    echo "[start-worker] warning: codearts KERNEL_DATA_DIR provisioning failed (worker still starts)"
-else
-  echo "[start-worker] warning: codearts_cli_data_provision.sh missing, skip KERNEL_DATA_DIR provisioning"
-fi
 exec "$PYTHON" -m src.domains.runtime.engine.agent

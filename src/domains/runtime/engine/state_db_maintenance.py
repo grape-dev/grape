@@ -606,13 +606,6 @@ def worker_metrics_snapshot() -> dict[str, Any]:
         snapshot.update(tmp_janitor_metrics_snapshot())
     except Exception:
         pass
-    # Issue #5370（PR #2879 第 4 轮复审 F1）：codearts per-task 数据目录残留
-    # （最近一轮 sweeper 扫描值），与 tmp janitor 同型随心跳落库并出指标。
-    try:
-        from src.domains.runtime.engine.cleanup import codearts_tasks_metrics_snapshot
-        snapshot.update(codearts_tasks_metrics_snapshot())
-    except Exception:
-        pass
     return snapshot
 
 

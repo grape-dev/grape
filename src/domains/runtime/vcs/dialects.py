@@ -84,7 +84,7 @@ class GitHubDialect(WebhookDialect):
             return ISSUE_OPENED
         if action in ("closed", "close"):
             return ISSUE_CLOSED
-        if action in ("reopened", "reopen"):
+        if action == "reopened":
             return ISSUE_REOPENED
         if action in ("updated", "update", "edit", "edited"):
             if "assignees" in changes or "assignee" in changes:
@@ -92,23 +92,18 @@ class GitHubDialect(WebhookDialect):
             if "labels" in changes:
                 return ISSUE_LABELED
             return ISSUE_UPDATED
-        if action in ("assigned", "assign", "unassigned", "unassign"):
+        if action == "assigned":
             return ISSUE_ASSIGNED
-        if action in ("labeled", "label", "unlabeled", "unlabel"):
+        if action == "labeled":
             return ISSUE_LABELED
         return ISSUE_UPDATED
 
     def _pr_type(self, action: str, payload: dict) -> str:
-        obj = payload.get("pull_request") or payload.get("pr") or {}
-        merged = obj.get("merged") if isinstance(obj, dict) else None
-        # Issue #5302：merged 只在「合并」这一个动作上是语义。已合并 PR 上后续
-        # 的 labeled / edited / reopened 等动作 payload 里 merged 仍为 true，
-        # 若按 `or merged` 归类会全部变成 pull_request_merged，命中默认规则
-        # (pull_request_merged, merge, allow) 而重跑合并流程。
-        if action in ("merge", "merged"):
+        merged = (payload.get("pull_request") or payload.get("pr") or {}).get("merged")
+        if action in ("closed", "close") and merged:
             return PR_MERGED
         if action in ("closed", "close"):
-            return PR_MERGED if merged else PR_CLOSED
+            return PR_CLOSED
         if action in ("opened", "open"):
             return PR_OPENED
         if action in ("synchronize", "updated", "edited"):
@@ -130,11 +125,8 @@ class GitHubDialect(WebhookDialect):
         elif evt in (PR_OPENED,) or _canon in ("pull_request", "merge_request"):
             evt = self._pr_type(action, payload)
         elif evt == ISSUE_COMMENT:
-            # gitee/github：PR 上的评论也有 issue_comment 头（pull_request_url 存在）；
-            # GitHub 的 issue_comment 还会把 PR 实体放在 payload.issue.pull_request。
-            _issue_obj = payload.get("issue") if isinstance(payload.get("issue"), dict) else {}
-            if (_first(payload, "pull_request_url", "pull_request")
-                    or (_issue_obj and _issue_obj.get("pull_request"))):
+            # gitee/github：PR 上的评论也有 issue_comment 头（pull_request_url 存在）
+            if _first(payload, "pull_request_url", "pull_request"):
                 evt = PR_COMMENT
 
         repo = payload.get("repository") or {}
@@ -200,11 +192,7 @@ class GitLabDialect(WebhookDialect):
             obj = payload.get("object_attributes") or {}
             return PR_COMMENT if str(obj.get("noteable_type", "")) == "MergeRequest" else ISSUE_COMMENT
         if object_kind == "merge_request":
-            # Issue #5302：state == "merged" 是**状态**而非动作，已合并 MR 上的
-            # update/approved/labeled 等动作都会带上它；只在动作缺失（部分平台不发
-            # action）时用状态兜底，避免后续动作被误归为 PR_MERGED。
-            if action == "merge" or (not action and
-                                     (payload.get("object_attributes") or {}).get("state") == "merged"):
+            if action == "merge" or (payload.get("object_attributes") or {}).get("state") == "merged":
                 return PR_MERGED
             if action == "close":
                 return PR_CLOSED
@@ -270,11 +258,8 @@ class GenericBackend(VcsBackend):
 
     def normalize(self, raw, event_header) -> dict:
         payload = self.decode_payload(raw)
-        evt = self.dialect.normalize(payload, event_header, self.card.provider,
+        return self.dialect.normalize(payload, event_header, self.card.provider,
                                       self.card.event_map_overrides)
-        from .canonical import build_canonical
-        return build_canonical(self.card.provider, evt,
-                               str(payload.get("action") or ""), card=self.card)
 
     def verify(self, headers: dict, raw_body: bytes, secret: str) -> "tuple[bool, str]":
         return self.dialect.verify(headers, raw_body, secret)

@@ -135,28 +135,6 @@ def _read_registry_plugins() -> list:
         return []
 
 
-def missing_plugin_names(names) -> list:
-    """逐项校验插件是否存在（Issue #5462，软引用降级告警用）。
-
-    存在 = 插件市场表 ``grape_t_plugin``（status='active'）或已安装注册表
-    ``grape_t_plugin_registry``（status='installed'）有名。查询异常/表缺失一律按
-    「存在」处理（返回空 missing），绝不因校验自身故障阻塞聊天提交。
-    """
-    wanted = [str(n).strip() for n in (names or []) if str(n).strip()]
-    if not wanted:
-        return []
-    try:
-        from src.domains.runtime import public as _rt
-        rows = _rt.read_all_any("plugin_known_names")
-    except Exception:
-        return []
-    known = {str(r[0]) for r in (rows or []) if r and r[0]}
-    if not known:
-        # 两张表都读不到（库/表不可用）→ 不能判定缺失，按存在处理
-        return []
-    return [n for n in wanted if n not in known]
-
-
 def get_installed_plugins(repo_key: str = "", runtime_id: int = 0) -> list:
     """读取已安装插件清单（源链：B5 物化表 → 绑定引擎自报 → 注册表 → 降级空）。
 

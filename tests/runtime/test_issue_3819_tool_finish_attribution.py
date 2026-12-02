@@ -311,9 +311,6 @@ class TestACPWrapper:
                             lambda content, tool="", tid="": emitted.append(
                                 {"kind": "tool_finish", "content": content,
                                  "tool": tool, "tool_call_id": tid}))
-        monkeypatch.setattr(aw, "emit_tool_result",
-                            lambda c: emitted.append(
-                                {"kind": "tool_result", "content": c}))
         monkeypatch.setattr(aw, "emit_text", lambda c: emitted.append(
             {"kind": "text", "content": c}))
         wrapper = aw.ACPWrapper(prompt="p", cwd=".", timeout=10)
@@ -352,58 +349,6 @@ class TestACPWrapper:
         self._notify(wrapper, _tool_call(title="write_file"))
         uses = [e for e in emitted if e["kind"] == "tool_use"]
         assert uses[0]["tool_call_id"] == "t1"
-
-    def test_update_completed_without_output_emits_tool_result(self, wrapper_env):
-        """Issue #5666：无 rawOutput 的 completed 也落 tool_result（status 摘要）。"""
-        wrapper, emitted = wrapper_env
-        self._notify(wrapper, _tool_call(title="terminal"))
-        self._notify(wrapper, _tool_call_update(status="completed", title=None))
-        results = [e for e in emitted if e["kind"] == "tool_result"]
-        assert results == [{"kind": "tool_result", "content": "Tool terminal completed"}]
-
-    def test_update_failed_without_output_emits_tool_result(self, wrapper_env):
-        """Issue #5666：无 rawOutput 的 failed 也落 tool_result（status 摘要）。"""
-        wrapper, emitted = wrapper_env
-        self._notify(wrapper, _tool_call(title="write_file"))
-        self._notify(wrapper, _tool_call_update(status="failed", title=None))
-        results = [e for e in emitted if e["kind"] == "tool_result"]
-        assert results == [{"kind": "tool_result", "content": "Tool write_file failed"}]
-
-    def test_update_with_output_keeps_single_result_no_duplicate(self, wrapper_env):
-        """有 rawOutput 时行为不回归：只落一条输出，不叠加 status 摘要帧。"""
-        wrapper, emitted = wrapper_env
-        self._notify(wrapper, _tool_call(title="terminal"))
-        self._notify(wrapper, {
-            "sessionUpdate": "tool_call_update", "toolCallId": "t1",
-            "status": "completed", "rawOutput": "ok",
-        })
-        results = [e for e in emitted if e["kind"] == "tool_result"]
-        assert results == [{"kind": "tool_result", "content": "ok"}]
-
-
-# ══════════════════════════════════════════════
-# 5b. cloud_worker 转发白名单（Issue #5666）
-# ══════════════════════════════════════════════
-
-class TestCloudWorkerToolFinishForward:
-    def test_whitelist_contains_tool_finish(self):
-        from src.domains.runtime.engine import cloud_worker as cw
-        assert "tool_finish" in cw._FORWARD_EVENT_TYPES
-
-    def test_tool_finish_payload_passes_through_intact(self):
-        """沙箱轮上报 messages 中 tool_finish 携带 tool/tool_call_id/text 原样透传。"""
-        from src.domains.runtime.engine import cloud_worker as cw
-        data = {"text": "Tool write_file completed", "tool": "write_file",
-                "tool_call_id": "call-1"}
-        msg = cw._forward_event_message("tool_finish", data)
-        assert msg == {"type": "tool_finish", "data": data}
-        assert msg["data"]["tool"] == "write_file"
-        assert msg["data"]["tool_call_id"] == "call-1"
-        assert msg["data"]["text"] == "Tool write_file completed"
-
-    def test_non_whitelisted_event_dropped(self):
-        from src.domains.runtime.engine import cloud_worker as cw
-        assert cw._forward_event_message("usage", {"tokens": 1}) is None
 
 
 # ══════════════════════════════════════════════

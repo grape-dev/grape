@@ -194,31 +194,6 @@ def _existing_seq_for_idempotency(repo_key: str, idempotency_key: str) -> int:
     return 0
 
 
-def is_live_event_seq(repo_key: str, seq) -> bool:
-    """``seq`` 是否为该仓 events 表（live 域）的真实事件序号（Issue #6072）。
-
-    跨段引用 seq 必须落在仓库实时事件序列上；archive 档案段另属一个域
-    （``seq_source=archive``，见 issues pipeline），其序号在 live events 表里
-    查不到。调用方据此把非 live 序号归一，避免把 380xx（archive）与 173xxx
-    （live）混写进同一台账引用导致无法对齐。
-    """
-    try:
-        seq_int = int(seq)
-    except (TypeError, ValueError):
-        return False
-    if seq_int <= 0 or not repo_key:
-        return False
-    try:
-        with db_lock:
-            c = db.cursor()
-            c.execute("SELECT 1 FROM events WHERE repo_key=? AND seq=? LIMIT 1",
-                      (repo_key, seq_int))
-            return c.fetchone() is not None
-    except Exception as e:  # noqa: BLE001 - 查询失败按非 live（不阻断派发）
-        log.warning(f"is_live_event_seq check failed repo={repo_key} seq={seq}: {e}")
-        return False
-
-
 def append_event(repo_key: str, event_type: str, title: str = "",
                  issue_id: str = "", agent_type: str = "", source: str = "gitcode",
                  actor: str = "", summary: str = "",
@@ -388,45 +363,6 @@ def find_event_by_idempotency_key(repo_key: str, idempotency_key: str) -> dict |
     except Exception as e:
         log.warning(f"find_event_by_idempotency_key failed: {e}")
         return None
-
-
-#: 不计入「已被受理」的证据事件状态（失败/跳过/取消/超时/阻塞均不代表交办成功）。
-#: 从 kernel 单一终态词表 ``TERMINAL_TASK_STATUSES`` 派生，再补齐 events 域专用别名：
-#: - ``timeout``：``events.status`` 的超时终态（见本模块 ``append_event`` 的终态集，
-#:   ``timeout_failed`` 仅是 ``agent_tasks`` 词表，不是 events.status 枚举值）；
-#: - ``skipped``：事件级跳过（与 ``_GUARD_TERMINAL_EVENT_STATUSES`` 对齐）。
-#: 这样 ``events``/``agent_tasks`` 两套词表的终态不再各维护一份、漏掉 ``timeout``。
-_A2A_REJECTED_EVENT_STATUSES = tuple(sorted(
-    (set(TERMINAL_TASK_STATUSES) - {"completed"}) | {"timeout", "skipped"}))
-
-
-def find_accepted_a2a_repo_key(repo_keys) -> str:
-    """在候选键里找出已有**被受理** a2a 事件的 repo_key（Issue #5193）。
-
-    用途：``a2a status`` 与 ``a2a handoff`` 共用同一托管判定——handoff 已受理
-    的仓库（事件以某个候选键落库）即使尚未落 ``managed_repos`` 行，也应视为
-    已知目标，不得在查询侧再报 ``A2A_TARGET_NOT_MANAGED``。失败/跳过/取消类
-    事件不算证据（交办并未成功），无命中返回空串。
-    """
-    keys = [str(k) for k in (repo_keys or []) if str(k)]
-    if not keys:
-        return ""
-    ph = ",".join(["?"] * len(keys))
-    rejected = ",".join(["?"] * len(_A2A_REJECTED_EVENT_STATUSES))
-    try:
-        with db_lock:
-            c = db.cursor()
-            c.execute(
-                "SELECT repo_key FROM events WHERE event_type='a2a_event' "
-                f"AND repo_key IN ({ph}) "
-                f"AND (status IS NULL OR status NOT IN ({rejected})) "
-                "ORDER BY seq DESC LIMIT 1",
-                tuple(keys) + tuple(_A2A_REJECTED_EVENT_STATUSES))
-            row = c.fetchone()
-        return str(row[0]) if row and row[0] else ""
-    except Exception as e:
-        log.warning(f"find_accepted_a2a_repo_key failed: {e}")
-        return ""
 
 
 def find_recent_same_event(repo_key: str, issue_id: str, agent_type: str,
@@ -2257,8 +2193,7 @@ def update_event_complete(seq: int, status: str, exit_code: int = None,
                           failure_info: dict = None,
                           revive_from_timeout_failed: bool = False,
                           allow_from_takeover: bool = False,
-                          task_id: str = "",
-                          raise_on_error: bool = False):
+                          task_id: str = ""):
     """写入执行结果（status, exit_code, duration, agent_logs, completed_at, result, structured_output）
 
     Issue #3927（审查修订）：终态保护锁按**事件维度统一**为 `t_ev:<seq>`（R1）——
@@ -2286,8 +2221,6 @@ def update_event_complete(seq: int, status: str, exit_code: int = None,
     调用方显式传入非空 result 仍优先使用。与 completed_at 兜底同层收口。
     Issue #3433：status=failed 时落结构化 failure_info（异常类型/失败阶段/报错摘要/
     runtime/agent）；调用方未提供时按 result/exit_code 自动兜底。成功/取消不写该字段。
-    Issue #6048 复审 R1：``raise_on_error=True`` 时，写库异常在记录日志后向上抛出
-    （默认 False 保持历史「吞异常不中断」语义）；供 `_fail_event` 做重试/补偿判定。
     """
     if not completed_at:
         from datetime import datetime, timezone as _tz
@@ -2428,11 +2361,6 @@ def update_event_complete(seq: int, status: str, exit_code: int = None,
                             _payload_mark_pending(seq)
                     except Exception as e:
                         log.warning(f"Failed to update event complete {seq}: {e}")
-                        # Issue #6048 复审 R1：默认吞异常保持既有宽容语义；调用方显式
-                        # raise_on_error=True 时向上抛出，供 fail-closed 重试/补偿判定。
-                        # 此前无此口子导致 _fail_event 依赖抛错的补偿路径在生产不可达。
-                        if raise_on_error:
-                            raise
     # Issue #2432：失败终态（执行失败/超时/重试耗尽）→ 异步通知飞书群，异常不阻断
     if _terminal_written and status == "failed" and _repo_key:
         mark_issue_failed_after_event(_repo_key, _issue_id, seq)
@@ -2690,13 +2618,8 @@ def find_active_coding_event_by_pr(repo_key: str, pr_number,
     """同 (repo, PR) 下仍在运行的 coding a2a 事件，无命中返回 {}。
 
     供 Issue #5132 的 QA 复审前置门禁判定「下游 coding running/queued」。
-    ``existing`` 返回 ``{seq, status, created_at, payload, blocking_seqs}``；
-    失败/取消/超时等终态不计入（允许在其结束后正常复审）。
-
-    Issue #5379：返回值额外带 ``blocking_seqs``（全部命中的活跃 coding seq，升序，
-    首项即最短等待约束）。QA 复审延迟/排队需要按**全部**活跃事件定位阻塞，避免只
-    等最新一条就提前补派。``exclude_seq`` 为发起方自身事件 seq（source=self），精确
-    排除后自身事件不再被误判成「下游 active」。
+    ``existing`` 返回 ``{seq, status, created_at, payload}``；失败/取消/超时等
+    终态不计入（允许在其结束后正常复审）。
     """
     _pr = str(pr_number or "").strip().lstrip("#")
     _issue = _normalize_issue_number(issue_number)
@@ -2719,7 +2642,6 @@ def find_active_coding_event_by_pr(repo_key: str, pr_number,
     except Exception as e:
         log.warning(f"find_active_coding_event_by_pr failed ({repo_key}/#{_pr}): {e}")
         return {}
-    _matches = []
     for row in rows:
         if _exclude and int(row[0] or 0) == _exclude:
             continue
@@ -2731,13 +2653,9 @@ def find_active_coding_event_by_pr(repo_key: str, pr_number,
             continue
         if _issue and _normalize_issue_number(payload.get("issue_number")) not in ("", _issue):
             continue
-        _matches.append({"seq": int(row[0] or 0), "status": status,
-                         "created_at": row[2] or "", "payload": payload})
-    if not _matches:
-        return {}
-    _primary = _matches[0]
-    _primary["blocking_seqs"] = sorted({int(m["seq"]) for m in _matches})
-    return _primary
+        return {"seq": int(row[0] or 0), "status": status,
+                "created_at": row[2] or "", "payload": payload}
+    return {}
 
 
 def _entity_type_where(entity_type: str, params: list) -> str:

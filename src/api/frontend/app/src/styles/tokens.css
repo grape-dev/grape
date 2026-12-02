@@ -17,14 +17,6 @@
   --c-danger: #ff3b30;
   --c-danger-soft: rgba(255, 59, 48, 0.12);
   --c-success: #34c759;
-  /* 边框 / 横幅渐变 / AI 强调光晕：详情页与编辑抽屉共用的语义令牌 */
-  --c-border: #ececf0;
-  --c-card: #fcfcfd;
-  --c-success-soft: rgba(29, 154, 75, 0.12);
-  --c-accent-glow: rgba(49, 104, 224, 0.2);
-  --c-banner-grad-1: #e9effb;
-  --c-banner-grad-2: #f4f5f8;
-  --c-banner-grad-3: #f7f7f9;
   --c-warning: #ff9500;
   --c-warning-soft: rgba(255, 149, 0, 0.12);
 
@@ -86,13 +78,6 @@
   --c-success: #30d158;
   --c-warning: #ff9f0a;
   --c-warning-soft: rgba(255, 159, 10, 0.18);
-  --c-border: rgba(255, 255, 255, 0.12);
-  --c-card: #2c2c2e;
-  --c-success-soft: rgba(48, 209, 88, 0.18);
-  --c-accent-glow: rgba(10, 132, 255, 0.35);
-  --c-banner-grad-1: rgba(10, 132, 255, 0.14);
-  --c-banner-grad-2: #232325;
-  --c-banner-grad-3: #2c2c2e;
 
   --glass-bg: rgba(44, 44, 46, 0.62);
   --glass-bg-strong: rgba(58, 58, 60, 0.82);

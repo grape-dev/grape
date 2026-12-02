@@ -178,17 +178,6 @@ groups:
           summary: "Cloud sandbox setup retry budget exhausted"
           description: "At least one task exhausted its capacity-retry budget and was failed — raise the CubeMaster quota or investigate leaked sandboxes."
 
-      # Issue #5400：容量预检排队 >900s 只告警不判死（任务留在池中，等槽位释放唤醒）。
-      # 与应用内 seed 规则 sandbox_setup_queued_long 同阈值/同窗口；持续命中说明
-      # provider 容量缺口或泄漏沙箱。
-      - alert: GrapeSandboxSetupQueuedLong
-        expr: increase(grape_sandbox_setup_queued_long_total[5m]) > 0
-        labels:
-          severity: warning
-        annotations:
-          summary: "Cloud sandbox task queued past long-queue threshold (provider={{ $labels.provider }})"
-          description: "At least one task has been queued >900s waiting for sandbox capacity; it stays queued (alert only). Sustained occurrences indicate a capacity shortfall or leaked sandboxes."
-
       # Issue #3963：同仓 repo-dispatch 租约争用（task enqueue busy）连续发生
       # 语义：入队侧等待预算（≈租约 TTL）耗尽仍未抢到租约 → execution 记
       # error_code=REPO_DISPATCH_BUSY 并 requeue 下一 tick（不判 failed、定时任务不丢）。
@@ -591,25 +580,6 @@ groups:
         annotations:
           summary: "Host /tmp (tmpfs) usage above 80% on {{ $labels.instance }}"
           description: "/tmp usage of the metrics-emitting host itself has been above 80% for 10 minutes (grape_tmpfs_used_ratio, scrape-time disk_usage). Run `df -h /tmp` and `du -sh /tmp/* | sort -h | tail -20`, check grape_tmp_janitor_removed_items_total / _bytes_total are advancing, and review long-lived agent temp dirs. See Issue #4445."
-
-      # Issue #5370：codearts per-task 数据目录（/var/cache/codearts-tasks/<task>/cli-data）
-      # 残留。正常由任务 dispose 删除，kill/重启/超时路径不触发 → 残留累积；per-task 目录
-      # 真正生效后会开始写 opencode.db/日志/checkpoint，单任务可达数百 MB。
-      # 指标通路（第 4 轮复审 F1 整改）：worker 最小依赖不含 prometheus_client、无 /metrics
-      # 端点 → 由心跳落 runtime_credentials 后，控制面转 grape_node_codearts_tasks_residual_*
-      # {host} 序列（同 #4445）。阈值口径（策略性初值，灰度实测后收敛）：>50 个目录 或
-      # >20GiB 占用 → warning；TTL 回收默认 3 天（SWEEPER_CODEARTS_TASKS_TTL_DAYS），
-      # 活跃任务（queued/running）豁免。
-      # 排查：`ls -1 /var/cache/codearts-tasks | wc -l`、`du -sh /var/cache/codearts-tasks`，
-      # 确认 sweeper 在跑（journalctl 搜 "codearts task dirs reclaimed"）。
-      - alert: GrapeCodeartsTasksResidualHigh
-        expr: grape_node_codearts_tasks_residual_dirs > 50 or grape_node_codearts_tasks_residual_bytes > (20 * 1024 * 1024 * 1024)
-        for: 15m
-        labels:
-          severity: warning
-        annotations:
-          summary: "codearts per-task data dirs piled up ({{ $value }} dirs / bytes above threshold)"
-          description: "More than 50 codearts per-task data directories (or more than 20GiB) are left under CODEARTS_TASKS_DIR for 15 minutes. Each active task holds a per-task cli-data dir (opencode.db, logs, checkpoints); leftovers usually mean tasks were killed/restarted/timed out and dispose never ran. Check `ls -1 /var/cache/codearts-tasks | wc -l` and `du -sh /var/cache/codearts-tasks`, confirm the sweeper is reclaiming (journalctl -u <worker> | grep 'codearts task dirs reclaimed'), and lower SWEEPER_CODEARTS_TASKS_TTL_DAYS only after verifying no queued/running task owns a directory (active task ids are exempt from the TTL sweep). See Issue #5370."
 
       - alert: GrapeHostTmpUsageCritical
         expr: grape_tmpfs_used_ratio{mount="/tmp"} > 0.9

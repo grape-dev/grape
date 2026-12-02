@@ -8,7 +8,7 @@
   * 分析副本:      {WORKSPACE_DIR}/{owner}/{repo}/project-info/codegraph-repo/  （生成器专用，非 bare）
   * 产物:          {WORKSPACE_DIR}/{owner}/{repo}/project-info/
 """
-import json, os, re, shutil, subprocess, hashlib, time
+import json, os, shutil, subprocess, hashlib, time
 from src.kernel.config import log, WORKSPACE_DIR
 from src.kernel.localfs import write_text as _atomic_write
 from src.kernel.repo_key import split_owner_repo, BASELINE_NAME_MAP, BASELINE_DESC_MAP, BASELINE_NAME_FALLBACK, BASELINE_DESC_FALLBACK, knowledge_obs_prefix
@@ -24,44 +24,6 @@ _KEY_FILES_CAP = int(os.environ.get("PROJECT_INFO_KEY_FILES_CAP", "8000"))
 _KEY_FILES_MAX_DEPTH = int(os.environ.get("PROJECT_INFO_FILES_MAX_DEPTH", "5"))
 _GRAPH_VERSION = 2
 _CODEGRAPH_UNINDEXED_MARKERS = ("no files indexed", "run codegraph index", "no relevant code found")
-
-# Issue #6078：Markdown 轻量索引（文档型仓库基线）。
-# 仅抽取标题层级 / 章节锚点 / 文件间链接，不做全文语义检索，成本可控。
-_DOC_FILE_EXTS = frozenset({".md", ".markdown", ".mdx"})
-# 已知的非代码资产（图片/字体/媒体/归档/文档产物），不参与代码/文档判定。
-_ASSET_FILE_EXTS = frozenset({
-    ".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".ico", ".bmp", ".tif",
-    ".tiff", ".woff", ".woff2", ".ttf", ".otf", ".eot",
-    ".mp4", ".webm", ".mov", ".avi", ".mkv", ".mp3", ".wav", ".ogg", ".flac",
-    ".zip", ".tar", ".gz", ".tgz", ".bz2", ".xz", ".7z", ".rar", ".jar", ".whl",
-    ".pdf", ".doc", ".docx", ".ppt", ".pptx", ".xls", ".xlsx",
-    ".class", ".pyc", ".pyo", ".o", ".obj", ".so", ".dll", ".dylib", ".a",
-    ".lib", ".exe", ".bin", ".dat", ".csv", ".tsv", ".txt", ".log",
-})
-# 无扩展名的项目元数据文件（许可/忽略规则等），不视为代码。
-_NON_CODE_BASENAMES = frozenset({
-    ".git", ".hg", ".svn",
-    ".gitignore", ".gitattributes", ".gitmodules", ".gitkeep", ".editorconfig",
-    ".mailmap", ".dockerignore", ".npmignore", ".prettierignore", ".eslintignore",
-    "codeowners", "license", "licence", "notice", "authors", "contributors",
-})
-_MD_SCAN_SKIP_DIRS = frozenset({
-    ".git", ".codegraph", ".codegraph-repo", "node_modules", "__pycache__",
-    ".venv", "venv", "env", "dist", "build", "target", ".next", ".cache",
-    ".pytest_cache", ".mypy_cache", ".ruff_cache", "vendor",
-})
-# 各节上限：惰性读取 env，避免导入期 int() 非数字崩溃。
-# 数值口径（平台待决策清单 / MR !3080 B2 占位法，policy bound 非实测最终值）：
-#   _DOCS_MAX_FILES_DEFAULT=200 <undecided: 需要仓库 docs 文件数分布（p95）实测
-#     来收敛（超限文档静默截断，影响 project-info 召回面）>
-#   _DOCS_MAX_FILE_BYTES_DEFAULT=262144 <undecided: 需要单文档字节数分布与读取
-#     耗时实测来收敛（256KiB 仅为工作值）>
-#   _DOCS_MAX_HEADINGS_DEFAULT=80 <undecided: 需要单文档标题数分布实测来收敛>
-# 已有 env override（PROJECT_INFO_DOCS_*），测量到位后收敛最终值
-# （见 docs/issue-*/pending-values.md）。
-_DOCS_MAX_FILES_DEFAULT = 200
-_DOCS_MAX_FILE_BYTES_DEFAULT = 262144
-_DOCS_MAX_HEADINGS_DEFAULT = 80
 _GRAPH_TEMPLATE = """# Project Graph: {owner}/{repo}
 
 > Last updated: {updated} | Branches: {branches_list} | Commit: {sha}
@@ -213,42 +175,6 @@ def _git_tree_paths(repo_key: str) -> list[str]:
                     if p and len(entries) < max_entries:
                         entries.append(p)
     return entries
-
-
-def _git_tree_paths_full(repo_key: str) -> list[str]:
-    """Issue #6078 QA：完整 tree 路径（递归），供文档型仓库判定使用。
-
-    与 `_git_tree_paths`（仅顶层 + 关键目录二级，用于降级候选展示）不同，
-    这里必须递归全树，否则多层代码仓（如 cmd/internal/*.go）会被误判为文档型。
-    """
-    base = _repo_base_dir(repo_key)
-    if not os.path.isdir(base):
-        return []
-    for ref in ("origin/HEAD", "origin/main", "origin/master"):
-        code, out, _e = _run(
-            ["git", "--git-dir", base, "ls-tree", "-r", "--name-only", ref], timeout=120)
-        if code == 0 and (out or "").strip():
-            return [l.strip() for l in out.splitlines() if l.strip()]
-    return []
-
-
-def _classify_file(path: str) -> str:
-    """文件类型判定：doc / asset / code。
-
-    仅已知文档扩展名与已知非代码资产视为非代码；未知扩展名一律按代码处理，
-    避免 IaC（.tf/.hcl）、科学计算（.jl/.f90）、notebook（.ipynb）等纯代码仓被误判为 docs。
-    """
-    name = os.path.basename(str(path))
-    ext = os.path.splitext(name)[1].lower()
-    if ext in _DOC_FILE_EXTS:
-        return "doc"
-    if ext in _ASSET_FILE_EXTS:
-        return "asset"
-    if not ext and name.lower() in _NON_CODE_BASENAMES:
-        return "asset"
-    # 未知扩展名（.tf/.hcl/.jl/.f90/.cu/.ipynb 等）一律按代码处理：
-    # 不做代码白名单，避免纯代码仓被误判降级为 docs。
-    return "code"
 
 
 def _api_tree_paths(repo_key: str, owner: str, rname: str, token: str = "") -> list[str]:
@@ -526,10 +452,6 @@ def _ensure_analysis_worktree(repo_key: str, token: str = "", default_branch: st
             code, out, err = _run(["codegraph", "init"], cwd=work, timeout=600)
             if code != 0:
                 log.warning(f"project-info codegraph init failed {repo_key}: {err[:200]}")
-                # Issue #6078：文档型仓库无代码可索引，init 失败不应丢弃可用的检出工作区，
-                # 否则 Markdown 文档基线无法生成；代码仓库保持原有失败语义。
-                if _is_docs_only(_scan_markdown(work, parse=False)):
-                    return work
                 return None
         else:
             code, out, err = _run(["codegraph", "sync"], cwd=work, timeout=120)
@@ -599,241 +521,6 @@ def _codegraph_engine_version() -> str:
 def _codegraph_callees(work: str, symbol: str, limit: int = 10) -> str:
     code, out, err = _run(["codegraph", "callees", "-l", str(limit), symbol], cwd=work, timeout=120)
     return out or err or ""
-
-
-def _docs_scan_limits() -> tuple[int, int, int]:
-    """Issue #6078：文档扫描上限，惰性读取 env（非数字回落默认，不崩溃）。"""
-    def _int(name: str, default: int) -> int:
-        raw = os.environ.get(name)
-        if raw is None:
-            return default
-        try:
-            return int(raw)
-        except (TypeError, ValueError):
-            log.warning(f"project-info: invalid {name} {raw!r}, falling back to default {default}")
-            return default
-    return (_int("PROJECT_INFO_DOCS_MAX_FILES", _DOCS_MAX_FILES_DEFAULT),
-            _int("PROJECT_INFO_DOCS_MAX_FILE_BYTES", _DOCS_MAX_FILE_BYTES_DEFAULT),
-            _int("PROJECT_INFO_DOCS_MAX_HEADINGS", _DOCS_MAX_HEADINGS_DEFAULT))
-
-
-def _md_anchor(text: str) -> str:
-    """GitHub 风格章节锚点：去格式符、保字母数字下划线连字符、空格转连字符。"""
-    s = re.sub(r"[`*~]", "", text or "")
-    s = re.sub(r"[^\w\s-]", "", s, flags=re.UNICODE)
-    s = re.sub(r"\s+", "-", s.strip().lower())
-    return s.strip("-")
-
-
-def _md_parse(text: str, max_headings: int) -> tuple[list, list]:
-    """解析单文件 Markdown 标题层级与文件间链接（跳过围栏代码块）。"""
-    headings: list = []
-    links: list = []
-    seen_anchors: dict = {}
-    in_fence = False
-    fence_marker = ""
-    for line in (text or "").splitlines():
-        stripped = line.strip()
-        if stripped.startswith("```") or stripped.startswith("~~~"):
-            marker = stripped[:3]
-            if not in_fence:
-                in_fence, fence_marker = True, marker
-            elif marker == fence_marker:
-                in_fence = False
-            continue
-        if in_fence:
-            continue
-        m = re.match(r"^(#{1,6})\s+(.+?)\s*#*\s*$", line)
-        if m:
-            level = len(m.group(1))
-            htext = m.group(2).strip()
-            anchor = _md_anchor(htext)
-            base = anchor or "section"
-            n = seen_anchors.get(base, 0)
-            seen_anchors[base] = n + 1
-            if n:
-                anchor = f"{base}-{n}"
-            if len(headings) < max_headings:
-                headings.append({"level": level, "text": htext, "anchor": anchor})
-        for lm in re.finditer(r"\[([^\]]*)\]\(([^)\s]+)(?:\s+[^)]*)?\)", line):
-            target = (lm.group(2) or "").strip()
-            if not target or target.startswith(("#", "http://", "https://", "mailto:", "tel:")):
-                continue
-            path, _, anchor = target.partition("#")
-            if not path:
-                continue
-            if os.path.splitext(path)[1].lower() not in _DOC_FILE_EXTS:
-                continue
-            links.append({"target": target, "path": path, "anchor": anchor})
-    return headings, links
-
-
-def _scan_markdown(work: str, parse: bool = True) -> dict:
-    """Issue #6078：扫描工作区 Markdown 文件，构建轻量文档索引。
-
-    - 文件类型判定统一走 `_classify_file`（未知扩展名按代码处理）；
-    - 发现任意代码文件即早退（非文档型仓库，代码索引路径不受影响）；
-    - parse=False 时只统计 doc/code 数量、不解析标题（供轻量判定复用，避免重复解析）；
-    - 仅解析标题层级 / 章节锚点 / 文件间链接，单文件与总数有上限。
-    返回 {"docs": [...], "doc_count": int, "code_count": int}。
-    """
-    result = {"docs": [], "doc_count": 0, "code_count": 0}
-    if not work or not os.path.isdir(work):
-        return result
-    max_files, max_bytes, max_headings = _docs_scan_limits()
-    for root, dirs, files in os.walk(work):
-        # 仅跳过精确命中的内部目录（.git 等）；.github 等需参与扫描（QA 复审）。
-        dirs[:] = sorted(d for d in dirs if d not in _MD_SCAN_SKIP_DIRS)
-        for fn in sorted(files):
-            kind = _classify_file(fn)
-            if kind == "code":
-                # 命中代码文件 → 非文档型仓库，早退（无需继续解析文档）
-                result["code_count"] += 1
-                return result
-            if kind != "doc":
-                continue
-            result["doc_count"] += 1
-            if not parse or len(result["docs"]) >= max_files:
-                continue
-            path = os.path.relpath(os.path.join(root, fn), work).replace(os.sep, "/")
-            try:
-                with open(os.path.join(root, fn), "r", encoding="utf-8", errors="replace") as f:
-                    raw = f.read(max_bytes)
-            except Exception as e:  # noqa: BLE001 - 单文件读取失败仅跳过
-                log.warning(f"project-info: markdown read failed {path}: {e}")
-                continue
-            headings, links = _md_parse(raw, max_headings)
-            title = ""
-            for h in headings:
-                if h["level"] == 1:
-                    title = h["text"]
-                    break
-            if not title:
-                title = headings[0]["text"] if headings else os.path.splitext(fn)[0]
-            resolved_links = []
-            for lk in links:
-                tgt = lk["path"]
-                if tgt.startswith("/"):
-                    resolved = os.path.normpath(tgt.lstrip("/"))
-                else:
-                    resolved = os.path.normpath(os.path.join(os.path.dirname(path), tgt))
-                resolved = resolved.replace(os.sep, "/")
-                resolved_links.append({
-                    "target": lk["target"], "path": resolved,
-                    "anchor": lk["anchor"], "resolved": resolved,
-                })
-            result["docs"].append({
-                "path": path, "title": title, "headings": headings,
-                "links": resolved_links,
-            })
-    result["docs"].sort(key=lambda d: d["path"])
-    return result
-
-
-def _is_docs_only(doc_index: dict | None = None, paths: list | None = None) -> bool:
-    """统一的文档型仓库判定：有 Markdown 文档且无任何代码文件。
-
-    两种输入共用同一谓词（QA 复审：合并原 `_is_docs_only` / `_paths_docs_only` 重复逻辑）：
-    - doc_index：`_scan_markdown` 扫描结果（工作区可用时）；
-    - paths：文件路径列表（完整 git tree，用于 codegraph/分析副本不可用时）。
-    """
-    if doc_index is not None:
-        return (bool(doc_index) and doc_index.get("doc_count", 0) > 0
-                and doc_index.get("code_count", 0) == 0)
-    docs = 0
-    for p in paths or []:
-        kind = _classify_file(p)
-        if kind == "code":
-            return False
-        if kind == "doc":
-            docs += 1
-    return docs > 0
-
-
-def _docs_note(doc_index: dict | None = None) -> str:
-    """统一的文档型仓库 note（QA 复审：合并原 degraded/baseline 两份重复文案）。
-
-    doc_index 为 None 表示 codegraph 不可用、未能生成 Markdown 基线；
-    否则给出已索引文件/章节/链接数量。两种情况都带替代命令。
-    """
-    prefix = "无代码文件，仅文档结构"
-    if doc_index:
-        docs = doc_index.get("docs", [])
-        total_headings = sum(len(d.get("headings", [])) for d in docs)
-        total_links = sum(len(d.get("links", [])) for d in docs)
-        body = (
-            f"{prefix}（baseline_kind=docs）：已索引 {doc_index.get('doc_count', 0)} 个 Markdown 文件、"
-            f"{total_headings} 个章节、{total_links} 条文件间链接。"
-        )
-        alt = (
-            "如需源码级分析请执行 `grape git-repo tree --depth single` 或 "
-            "`grape git-repo contents <path>`；文档全文可用 `grape git-repo contents <path> --raw` 获取。"
-        )
-    else:
-        body = f"{prefix}：codegraph 不可用，未能生成 Markdown 基线；"
-        alt = (
-            "替代命令 `grape git-repo tree --depth single` 或 "
-            "`grape git-repo contents <path>`（全文加 `--raw`）。"
-        )
-    return body + alt
-
-
-def _docs_graph_sections(doc_index: dict) -> tuple[str, str, str, str]:
-    """文档索引 → project-graph.md 的 Architecture / Modules / Chains / Key Files 段。"""
-    docs = doc_index.get("docs", [])
-    total_headings = sum(len(d.get("headings", [])) for d in docs)
-    arch_lines = [
-        f"文档型仓库（无代码文件）：轻量 Markdown 索引，共 {doc_index.get('doc_count', 0)} 个文档文件、"
-        f"{total_headings} 个章节。"
-    ]
-    for d in docs[:30]:
-        arch_lines.append(f"- `{d['path']}` — {d['title']}（{len(d.get('headings', []))} 个章节）")
-    architecture = "\n".join(arch_lines)
-
-    mod_lines = ["文档文件清单与章节层级（Markdown heading tree）："]
-    for d in docs:
-        mod_lines.append(f"- `{d['path']}`（{len(d.get('headings', []))} 章节）")
-        for h in d.get("headings", [])[:12]:
-            indent = "  " * max(0, h["level"] - 1)
-            mod_lines.append(f"{indent}- {'#' * h['level']} {h['text']} {{#{h['anchor']}}}")
-    modules = "\n".join(mod_lines)
-
-    chain_lines = []
-    for d in docs:
-        for lk in d.get("links", [])[:12]:
-            anchor = f"#{lk['anchor']}" if lk.get("anchor") else ""
-            chain_lines.append(f"- `{d['path']}` → `{lk['resolved']}{anchor}`")
-    chains = "\n".join(chain_lines) if chain_lines else "无文件间 Markdown 链接（仅章节锚点导航）"
-
-    key_files = "\n".join(f"- {d['path']} — {d['title']}" for d in docs)
-    return architecture, modules, chains, key_files
-
-
-def _docs_capability_sections(doc_index: dict) -> tuple[str, str, str, str]:
-    """文档索引 → project-capabilities.md 的 Tech / Features / API / Skills 段。"""
-    docs = doc_index.get("docs", [])
-    tech = "文档型仓库：无源代码文件，技术栈不适用（baseline_kind=docs）"
-    features_lines = []
-    seen = set()
-    for d in docs:
-        for h in d.get("headings", []):
-            if h["level"] == 2 and h["text"] not in seen:
-                seen.add(h["text"])
-                features_lines.append(f"- {h['text']}（`{d['path']}`）")
-    if not features_lines:
-        features_lines = [f"- {d['title']}（`{d['path']}`）" for d in docs]
-    features = "\n".join(features_lines[:60])
-    api = "N/A（文档型仓库，无 API 端点定义）"
-    skill_docs = [
-        d for d in docs
-        if d["path"].endswith("SKILL.md") or d["path"].startswith("skills/")
-        or "/skills/" in d["path"]
-    ]
-    if skill_docs:
-        skills_agents = "\n".join(f"- `{d['path']}` — {d['title']}" for d in skill_docs)
-    else:
-        skills_agents = "未发现 SKILL.md / skills/ 文档"
-    return tech, features, api, skills_agents
 
 
 def _fetch_branches(repo_key: str, owner: str, rname: str, token: str = "") -> tuple[list, str]:
@@ -958,10 +645,7 @@ def build_project_info(repo_key: str, token: str = "", lock_key: str = "", renew
         note = "codegraph unavailable, generated from README + GitCode API"
         if cand_source:
             note += f"; module candidates from {cand_source} (inferred)"
-            if _is_docs_only(paths=_git_tree_paths_full(repo_key)):
-                note = _docs_note()
         meta["note"] = note
-        meta["baseline_kind"] = "none"
         _write_meta(repo_key, meta)
         _write_file(repo_key, _GRAPH_FILE,
                     _build_graph_md(repo_key, meta, arch_md, modules_md, "N/A", key_files_md))
@@ -1037,37 +721,14 @@ def build_project_info(repo_key: str, token: str = "", lock_key: str = "", renew
     if default_branch:
         meta["default_branch"] = default_branch
 
-    # Issue #6078：文档型仓库（有 Markdown、无代码文件）改用文档基线，避免恒定 degraded。
-    doc_index = _scan_markdown(work)
-    docs_only = _is_docs_only(doc_index)
     unindexed = _codegraph_unindexed([files, arch, modules, chains])
-    if docs_only:
-        # 文档索引映射到 graph / capabilities 对应段（文件清单 + 章节层级 + 文件间链接）。
-        arch, modules, chains, files = _docs_graph_sections(doc_index)
-        tech, features, api, skagents = _docs_capability_sections(doc_index)
-        bg = "文档型仓库，无后台任务调度信息"
-        errh = "文档型仓库，无错误处理实现"
-        auth = "N/A（文档型仓库，无鉴权实现）"
-        deploy = "N/A（文档型仓库，无部署配置）"
-        integ = "N/A（文档型仓库，无外部集成定义）"
-        dmodel = "N/A（文档型仓库，无数据模型定义）"
-        cfg = "N/A（文档型仓库，无配置项定义）"
-        meta["baseline_kind"] = "docs"
-        meta["degraded"] = False
-        meta["note"] = _docs_note(doc_index)
-        meta["doc_files_indexed"] = doc_index.get("doc_count", 0)
-        meta["doc_headings_indexed"] = sum(len(d.get("headings", [])) for d in doc_index.get("docs", []))
-        log.info(f"project-info: docs baseline for {repo_key} "
-                 f"({doc_index.get('doc_count', 0)} markdown files)")
-    elif unindexed:
+    if unindexed:
         log.warning(f"project-info: codegraph index missing for {repo_key} (no files listed)")
         meta["degraded"] = True
         meta["note"] = "codegraph index missing (no files listed)"
-        meta["baseline_kind"] = "code"
     else:
         meta["degraded"] = False
         meta["note"] = ""
-        meta["baseline_kind"] = "code"
     meta["build_ms"] = int((time.perf_counter() - _build_start) * 1000)
     meta["sections_char_counts"] = {
         "graph_arch": len(arch), "graph_modules": len(modules), "graph_chains": len(chains),
@@ -1081,9 +742,6 @@ def build_project_info(repo_key: str, token: str = "", lock_key: str = "", renew
     caps_extra = {"integrations": integ, "skills_agents": skagents, "data_model": dmodel, "config": cfg}
     _write_file(repo_key, _GRAPH_FILE, _build_graph_md(repo_key, meta, arch, modules, chains, files, graph_extra))
     _write_file(repo_key, _CAP_FILE, _build_capabilities_md(repo_key, meta, tech, features, api, caps_extra))
-    if docs_only:
-        log.info(f"project-info regenerated for {repo_key} (docs baseline)")
-        return {"ok": True, "degraded": False, "reason": "docs"}
     if unindexed:
         return {"ok": True, "degraded": True, "reason": "codegraph index missing"}
     log.info(f"project-info regenerated for {repo_key} (codegraph)")

@@ -415,12 +415,7 @@ def _build_scene_advanced_options(repo_key: str, issue_id: str = "") -> str:
         # 3. 判断有哪些配置项（决定是否输出指引；自定义变量指引按 Issue #236 移除，使用方式见技能 SKILL.md）
         wb = opts.get("work_branch", "")
         fields = [f for f in (opts.get("custom_fields", []) or []) if f.get("name")]
-        # Issue #6101：仅声明目标实现仓（无 work_branch/custom_fields）时也需透出指引。
-        _has_target = bool(opts.get("target_repo")) or any(
-            isinstance(lr, dict) and str(lr.get("role") or "").strip().lower()
-            in ("target", "implementation", "impl", "实现")
-            for lr in (opts.get("linked_repos") or []))
-        has_any = bool(wb) or bool(fields) or _has_target
+        has_any = bool(wb) or bool(fields)
         if not has_any:
             return ""
         # 4. 输出固定指引文本（不暴露任何值）
@@ -428,10 +423,6 @@ def _build_scene_advanced_options(repo_key: str, issue_id: str = "") -> str:
         lines.append("Custom scene options are injected as environment variables. Before executing, you MUST read the following environment variables:")
         if wb:
             lines.append("- GRAPE_WORK_BRANCH: work baseline branch (printenv GRAPE_WORK_BRANCH)")
-        if _has_target:
-            lines.append("- GRAPE_TARGET_REPO / GRAPE_TARGET_REPO_BRANCH / GRAPE_TARGET_REPO_FULL_NAME: "
-                         "target implementation repo (printenv GRAPE_TARGET_REPO) — implementation "
-                         "landing point, may differ from the Issue host repo")
         lines.append("Read all configured options first, then start working.")
         result = "\n".join(lines)
         _advanced_options_cache[_cache_key] = (result, now)
@@ -852,10 +843,6 @@ Never include in the comment body: thinking narration ("让我…", "现在…",
 # 附件文件扩展名分类
 _ATTACH_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp"}
 
-# Issue #6070：图片分析指引文案单源，避免附件段与 user-images 段两处漂移
-_IMAGE_ANALYZE_GUIDE = ("Images: analyze the image content to get a description "
-                        "(analysis method is described in your current skill's SKILL.md).")
-
 # Issue #315: user-images 鉴权下载结果缓存（repo_key+issue 维度，TTL 一次流水线）
 _USER_IMAGE_CACHE: dict = {}
 
@@ -934,7 +921,7 @@ def _collect_user_images_for_injection(repo_key: str, owner: str, repo: str, iss
             for a in ok_items:
                 lines.append(f"- user image {a['filename']}: {a['url']}")
             if agent_type == "vod":
-                lines.append(_IMAGE_ANALYZE_GUIDE)
+                lines.append("Images: analyze the image content to get a description (analysis method is described in your current skill's SKILL.md).")
             elif agent_type == "coding":
                 lines.append("Images: download them into the current working directory and analyze them as requirement reference material.")
     if failed_items:
@@ -948,17 +935,8 @@ def _collect_user_images_for_injection(repo_key: str, owner: str, repo: str, iss
 
 _COMMENT_FILE_CACHE: dict = {}
 
-# 数值五源（架构闸 §9）：来源=本项目既有基线（本人已验证）+ 本项目实测
-# （evidence-v2/numeric_measurements.md 实验 3）。既有基线：同文件既有评论媒体
-# 缓存窗口为 600s（base 75088438b4 prompt_builder.py:2531 _COMMENT_MEDIA_CACHE_TTL，
-# 已验证），本缓存取其一半偏重新鲜度。实测：TTL 内缓存命中 0.001ms vs 冷路径
-# 53.3ms（含一次模拟 50ms 鉴权下载，n=30/200），缓存过期后半冷幂等回退 2.5ms
-# ——流水线多 agent 300s 内装配同一 issue 时每 agent 省全量下载，实测支持该值。
 _COMMENT_FILE_CACHE_TTL = 300  # 秒；评论附件落库后 5 分钟内复用，避免每 agent 重复下载
 
-# 数值五源（架构闸 §9）：来源=本项目既有基线（本人已验证）。base 75088438b4
-# prompt_builder.py:2533 _COMMENT_MEDIA_CACHE_MAX 同为 256——同文件、同目的（评论
-# 附件缓存）的既有容量上界；超限按 TTL 自然淘汰，不做额外逐出策略。
 _COMMENT_FILE_CACHE_MAX = 256
 
 
@@ -1071,56 +1049,32 @@ def _inject_attachments_by_role(parts, repo_key, issue_id, agent_type, runtime_i
     _files = [a for a in _attachments
               if not a.get("is_image") and not _is_comment_auto_attachment(a.get("filename"))]
 
-    # Issue #5988：附件段按实际附件清单门控（attachments_count == len(_attachments)）。
-    # count=0 / 清单为空时不渲染「## User Attachments」段，也不下发图片分析/转述指令，
-    # 避免无附件时误导 Agent 反复调用确认为空甚至编造图片描述。
-    # 本函数是 issue_opened / a2a_event / 澄清续办等全部 Issue 事件入口的统一注入点，
-    # 门控放在此处天然覆盖所有入口，无需逐入口修补。
-    # Issue #6070：在此门控基础上补齐数量口径与按附件类型的处理指引。
-    _has_generic_attachments = bool(_images or _files)
-    _attach_count = len(_images) + len(_files)
-    _images_analyzed_note = ("Image attachments have been analyzed by the VOD Agent; "
-                             "see the descriptions in the prior Agent summary.")
-
-    # --- VOD：强制读取所有附件（Issue #6070：仅有真实附件时才渲染附件段） ---
-    # 计数与列表双口径：count 由真实附件列表派生（单一事实源），避免事件侧
-    # attachments_count 与实际附件不一致时误报；列表为空则整段不渲染。
-    if agent_type == "vod" and _has_generic_attachments:
+    # --- VOD：强制读取所有附件 ---
+    if agent_type == "vod":
         _lines = []
         for a in _images:
             _lines.append(f"- image {a['filename']}: {a['url']}")
         for a in _files:
             _lines.append(f"- file {a['filename']}: {a['url']}")
-        _guide = []
-        if _images:
-            _guide.append("- " + _IMAGE_ANALYZE_GUIDE)
-            _guide.append(
-                "- After image analysis completes, include the image description in the "
-                "A2A handoff context for downstream Agents to reference.")
-        if _files:
-            _guide.append(
-                "- Text/code/documents: download them into the current working directory, "
-                "then read the content with the read tool.")
         parts.append(
             "\n## User Attachments\n"
-            f"The Issue contains {_attach_count} user-uploaded attachment(s); "
-            "read ALL of them to understand the user's requirement:\n"
+            "The Issue contains the following user-uploaded attachments; read ALL of them to understand the user's requirement:\n"
             + "\n".join(_lines) + "\n"
-            + "\n".join(_guide) + "\n"
+            "- Images: analyze the image content to get a description (analysis method is described in your current skill's SKILL.md).\n"
+            "- Text/code/documents: download them into the current working directory, then read the content with the read tool.\n"
+            "- After image analysis completes, include the image description in the A2A handoff context for downstream Agents to reference.\n"
         )
 
-    # --- Issue：只注入文件名清单（Issue #6070：仅按真实附件分段） ---
+    # --- Issue：只注入文件名清单 ---
     elif agent_type == "issue":
         _names = [a["filename"] for a in _files] + [a["filename"] for a in _images]
         if _names:
-            _lines = [f"The user uploaded {len(_names)} attachment(s): {', '.join(_names)}"]
-            if _images:
-                _lines.append(_images_analyzed_note)
-            if _files:
-                _lines.append(
-                    "Non-image attachments can be referenced by filename when "
-                    "handing off to the coding agent via A2A.")
-            parts.append("\n## User Attachments\n" + "\n".join(_lines) + "\n")
+            parts.append(
+                "\n## User Attachments\n"
+                f"The user uploaded the following attachments: {', '.join(_names)}\n"
+                "Image attachments have been analyzed by the VOD Agent; see the descriptions in the prior Agent summary. "
+                "Non-image attachments can be referenced by filename when handing off to the coding agent via A2A.\n"
+            )
 
     # --- Coding：非图片附件文件名 + URL + 强制读取指引 ---
     elif agent_type == "coding":
@@ -1128,17 +1082,10 @@ def _inject_attachments_by_role(parts, repo_key, issue_id, agent_type, runtime_i
             _lines = [f"- {a['filename']}: {a['url']}" for a in _files]
             parts.append(
                 "\n## User Attachments\n"
-                f"The following {len(_files)} user-uploaded file(s) must ALL be downloaded "
-                "into the current working directory and read with the read tool, "
+                "The following user-uploaded attachments must ALL be downloaded into the current working directory and read with the read tool, "
                 "as reference material for implementing the requirement:\n"
                 + "\n".join(_lines) + "\n"
-                + (_images_analyzed_note + "\n" if _images else "")
-            )
-        elif _images:
-            # 仅有图片附件：coding 不注入图片 URL（由 VOD 分析），但需显式提示已分析
-            parts.append(
-                "\n## User Attachments\n"
-                f"The Issue contains {len(_images)} image attachment(s); " + _images_analyzed_note + "\n"
+                "Image attachments have been analyzed by the VOD Agent; see the descriptions in the prior Agent summary.\n"
             )
 
     # --- Issue #315：GitCode 编辑器上传图片（user-images）鉴权下载结果注入 ---
@@ -1325,24 +1272,8 @@ def build_devops_agent_prompt(evt, history, oc_session_id, skills, feishu_ctx=No
         parts.append(f"本任务复核 PR #{_review_pr}：被审 head sha="
                      f"{_head_sha_r or '以 `grape git-repo pulls get` 返回的 head.sha 为准'}。\n")
         parts.append("- 会话 worktree 必须检出到该 head sha（HEAD sha == pulls head.sha），"
-                     "并在该 head 上复跑门禁；\n")
-        # Issue #5321：门禁入口按仓库实际形态选择，不无条件假设存在
-        # `scripts/run-checks.sh`（部分仓库无此脚本，硬编码会让 QA 空转/误报）。
-        # 无脚本时给出最小组成门禁（make lint = 导入/未定义名/重复定义等静态守卫；
-        # check-arch.py 架构环；check-openapi-endpoints.py 契约端点），只是下限，
-        # 并非 `scripts/check-all.sh` 的全量口径：后者另含 i18n/CSS/密钥/危险 DDL/
-        # F811/前端棘轮等门禁，且不含 make lint / check-arch.py。存在 check-all.sh
-        # 时应优先直接跑全量，不得把本最小清单当成等价全量。
-        parts.append("- 门禁入口按仓库形态判断是否存在 `scripts/run-checks.sh`：\n")
-        parts.append("  - 存在 → 直接执行该脚本（`scripts/run-checks.sh`），不要重复拼装组成门禁；\n")
-        parts.append("  - 不存在 → 至少执行以下组成门禁（最小集，非全量）：`make lint` + "
-                     "`python3 scripts/check-arch.py` + "
-                     "`python3 scripts/check-openapi-endpoints.py` + 相关 pytest；"
-                     "`scripts/check-all.sh` 另含 i18n/CSS/密钥/危险 DDL/F811/前端棘轮等门禁"
-                     "（且不含 make lint / check-arch.py），存在时应优先直接跑该脚本覆盖全量；\n")
-        parts.append("- 任务 env `GRAPE_REVIEW_HEAD_SHA` / `GRAPE_DELIVERY_SHA` 给出被审 ref"
-                     "（来源见 `GRAPE_REVIEW_HEAD_SHA_SOURCE`：`pulls.get:head.sha` 为派发时"
-                     "权威解析；`payload:*` 表示未取到权威值、可能滞后，以 `pulls get` 为准）；"
+                     "门禁 `scripts/run-checks.sh` 在该 head 上复跑；\n")
+        parts.append("- 任务 env `GRAPE_REVIEW_HEAD_SHA` / `GRAPE_DELIVERY_SHA` 给出被审 ref；"
                      "二者与 `pulls get` 的 head.sha 不一致时按显式失败上报，"
                      "不得静默沿用旧树；\n")
         # Issue #4842 J7：pulls get 抖动导致无法核验被审 head 时，必须显式标记未核验，
@@ -1364,33 +1295,18 @@ def build_devops_agent_prompt(evt, history, oc_session_id, skills, feishu_ctx=No
                      "`repogit.read_file_at_ref_via_api`（VCS contents API ref=<sha>），"
                      "不要用必然失败的 `git show`；\n")
         parts.append("  - 任一形态都应在结论中注明只读降级。\n")
-    # 关联仓库提示（QA/SRE agent 需要知道关联仓库信息以做联合验证/部署；
-    # Issue #6101 QA 复审：coding 也必须知道目标实现仓是其真实落点，否则只在宿主仓空跑）。
-    _env_extra_map = evt.get("_env_extra", {}) if isinstance(evt.get("_env_extra"), dict) else {}
-    _linked_repos_env = _env_extra_map.get("GRAPE_LINKED_REPOS", "") or os.environ.get("GRAPE_LINKED_REPOS", "")
-    _target_repo_env = _env_extra_map.get("GRAPE_TARGET_REPO", "") or os.environ.get("GRAPE_TARGET_REPO", "")
-    _target_branch_env = (_env_extra_map.get("GRAPE_TARGET_REPO_BRANCH", "")
-                          or os.environ.get("GRAPE_TARGET_REPO_BRANCH", ""))
-    if (_linked_repos_env or _target_repo_env) and agent_type in ("coding", "qa", "sre"):
+    # 关联仓库提示（QA/SRE agent 需要知道关联仓库信息以做联合验证/部署）
+    _linked_repos_env = evt.get("_env_extra", {}).get("GRAPE_LINKED_REPOS", "") or os.environ.get("GRAPE_LINKED_REPOS", "")
+    if _linked_repos_env and agent_type in ("qa", "sre"):
         try:
             _lr_list = json.loads(_linked_repos_env) if isinstance(_linked_repos_env, str) else _linked_repos_env
-            if _lr_list or _target_repo_env:
-                _lr_names = ", ".join(r.get("repo_key", "").replace("gitcode:", "") for r in (_lr_list or []) if isinstance(r, dict))
+            if _lr_list:
+                _lr_names = ", ".join(r.get("repo_key", "").replace("gitcode:", "") for r in _lr_list if isinstance(r, dict))
                 if _lr_names:
                     parts.append(f"\n## 关联仓库\n本 Issue 涉及多仓库开发，关联仓库: {_lr_names}\n")
                     if agent_type == "qa":
                         parts.append("请对每个关联仓库的 PR 也进行代码审查，并做联合验证（接口契约一致性、数据模型匹配等）。\n")
                     parts.append(f"环境变量 $GRAPE_LINKED_REPOS 和 $GRAPE_LINKED_WORKTREES 包含关联仓库的完整列表和 worktree 路径。\n")
-                if _target_repo_env and agent_type == "coding":
-                    _target_display = _target_repo_env.replace("gitcode:", "")
-                    _branch_display = f"（基础分支 `{_target_branch_env}`）" if _target_branch_env else ""
-                    parts.append(
-                        f"\n## 目标实现仓（MUST FOLLOW）\n"
-                        f"本 Issue 的实现落点是 `{_target_display}`{_branch_display}，"
-                        f"不是 Issue 宿主仓。请在目标实现仓的 worktree（见 $GRAPE_LINKED_WORKTREES）"
-                        f"完成代码改动，并在该仓 push + 创建 PR；本仓（宿主）仅承载 Issue/评审记录。\n"
-                        f"环境变量 $GRAPE_TARGET_REPO / $GRAPE_TARGET_REPO_BRANCH / "
-                        f"$GRAPE_TARGET_REPO_FULL_NAME 已注入目标实现仓信息。\n")
         except Exception:
             pass
 

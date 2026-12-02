@@ -34,11 +34,6 @@ MemoryAccounting=yes
 MemoryHigh=6G
 MemoryMax=8G
 # Issue #4203：launcher 预 bind（先监听再 lifespan），把 SIGKILL 后不可用窗口压到秒级
-# Issue #5370：启动前自愈 codearts 安装器 wrapper 的 KERNEL_DATA_DIR 行（无条件 export →
-#   默认值语义），与 scripts/install-worker.sh、scripts/start-worker.sh 复用同一函数
-#   （单一实现 scripts/codearts_cli_data_provision.sh）。`-` 前缀：第三方文件改写失败只
-#   留日志，不得阻断 worker 启动。
-ExecStartPre=-/opt/grape/scripts/codearts_cli_data_provision.sh
 ExecStart=/opt/grape/.venv/bin/python /opt/grape/scripts/start-worker.py
 # 停机：先标记 draining + 等待排空（≥5s），systemd 随后才 SIGTERM uvicorn。
 ExecStop=/opt/grape/deploy/systemd/grape-worker-drain.sh

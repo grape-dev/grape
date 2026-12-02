@@ -114,6 +114,5 @@
   "param_nothing": "没有要保存的参数值",
   "param_src_personal": "个人覆盖（A4 继承链）",
   "param_src_personal_tag": "个人",
-  "search_match": "命中",
-  "deeplink_not_found": "未在市场找到该插件"
+  "search_match": "命中"
 }

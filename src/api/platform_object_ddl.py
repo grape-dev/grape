@@ -75,11 +75,6 @@ CREATE TABLE IF NOT EXISTS grape_t_repo_platforms (
     user_images_base    TEXT NOT NULL DEFAULT '',      -- 用户图片基址（展示用）
     brand_color         TEXT NOT NULL DEFAULT '',      -- 品牌色（展示用）
     ca_bundle           TEXT NOT NULL DEFAULT '',      -- Issue #3580：实例 TLS CA（PEM 绝对路径，仅 git 传输）
-    webhook_action_map       TEXT NOT NULL DEFAULT '', -- F-C/#5302：平台动作 → canonical 事件类型（JSON）
-    webhook_body_paths       TEXT NOT NULL DEFAULT '', -- F-C/#5302：正文回显有序回退链（JSON 数组）
-    webhook_content_key_paths TEXT NOT NULL DEFAULT '',-- F-C/#5302：内容键有序回退链（JSON 数组）
-    webhook_redact_keys      TEXT NOT NULL DEFAULT '', -- F-C/#5302：入库前剥离的载荷键（JSON 数组）
-    webhook_object_family_paths TEXT NOT NULL DEFAULT '', -- F-C/#5302：对象族判定路径（JSON 数组）
     source              TEXT NOT NULL DEFAULT 'config',-- 行来源：config | manual
     config_hash         TEXT NOT NULL DEFAULT '',      -- 规范化内容 hash（行级）
     enabled             INTEGER NOT NULL DEFAULT 1,    -- 运行时开关（DB 权威）

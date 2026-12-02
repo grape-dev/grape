@@ -106,7 +106,6 @@ EXPECTED_PUBLIC = {
     "scenes_engine_selector_preview": ("post", "/api/scenes/engine-selector-preview"),
     "settings_bind_engine": ("post", "/api/settings/sandbox-templates/{tpl_id}/bind-engine"),
     "settings_llm_credential_create": ("post", "/api/settings/llm-credentials"),
-    "settings_llm_credential_toggle": ("put", "/api/settings/llm-credentials/{cred_id}/toggle"),
     "settings_llm_credential_delete": ("delete", "/api/settings/llm-credentials/{cred_id}"),
     "settings_llm_credentials": ("get", "/api/settings/llm-credentials"),
     "settings_llm_engine_types": ("get", "/api/settings/llm-engine-types"),
@@ -280,9 +279,6 @@ EXPECTED_PUBLIC = {
     "obs_alert_rule_threshold": ("post", "/api/obs/alerts/rules/{rule_id}/threshold"),
     "obs_alert_rule_toggle": ("post", "/api/obs/alerts/rules/{rule_id}/toggle"),
     "obs_alert_silence": ("post", "/api/obs/alerts/{event_id}/silence"),
-    # Issue #4888：沙箱资源/建箱观测端点（同期补齐登记缺口）
-    "obs_sandbox_resource": ("get", "/api/obs/sandbox-resource"),
-    "obs_sandbox_setup": ("get", "/api/obs/sandbox-setup"),
     "obs_alert_test_notify": ("post", "/api/obs/alerts/test-notify"),
     "obs_alerts": ("get", "/api/obs/alerts"),
     "obs_events": ("get", "/api/obs/events"),
@@ -578,12 +574,6 @@ EXPECTED_PUBLIC = {
     "gitrepo_issues_comments_get": ("get", "/api/git-repo/{owner}/{repo}/issues/{number}/comments/{comment_id}"),
     "repos_default_scene_set": ("put", "/api/repos/{owner}/{repo}/default-scene"),
     "scenes_node_skill_set": ("patch", "/api/scenes/{scene_id}/nodes/{node_id}/skill"),
-    # PR #3001 QA F1：insight track 两条认证通道与 version-gate 早已在 schema 中
-    # （基线自带登记缺口，本 PR 把 test_openapi.py 注册进 CI 后该缺口必红），
-    # 此处补齐锁死；collect-anon 为匿名通道（无 security），不在公开 schema。
-    "track_collect": ("post", "/api/track/collect"),
-    "track_device_token": ("post", "/api/track/device-token"),
-    "version_gate_get": ("get", "/api/version-gate"),
 }
 
 # 内部（会话认证）或管理类端点，不应出现在契约

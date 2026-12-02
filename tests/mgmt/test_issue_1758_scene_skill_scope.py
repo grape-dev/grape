@@ -83,7 +83,7 @@ class TestEvaluate:
             assert ev["actual_scope"] == "user"
             assert ev["expected_scope"] == "repo"
             assert "scope 不匹配" in ev["reason"]
-            assert "owner 对当前操作者/仓库属主不可用" in ev["reason"]
+            assert "含创建者本人" in ev["reason"]
             assert ev["source"] == "name"
         finally:
             _rm_skill(s)

@@ -13,7 +13,6 @@ __pycache__/
 .codegraph/
 .pytest_cache/
 .venv/
-.venv
 data/test_*
 data/backups/
 node_modules/
@@ -161,10 +160,8 @@ diag_*.py
 configs/scene-sync.json
 .coverage
 
-# 生成物落 src/api/frontend/shell/（= STATIC_DIR，服务从这里出；旧的 src/api/static/ 已删除）。
-# src/api/frontend/shell/help.html 与 src/api/frontend/shell/openapi.json **直接入仓**（部署即用），
-# 仅由显式构建命令/生产服务启动刷新；测试期（pytest、TestClient(app) 的 lifespan）不写回（Issue #5179）。
-# help/api/openapi.json 是本地再生成的规范副本（构建/启动期由 write_openapi_contract 落盘），不入仓。
+# help.html / openapi.json 生成物现在落 src/api/frontend/shell/（= STATIC_DIR，服务从这里出）
+# 这两份直接入仓（部署即用），启动期就地刷新；旧的 src/api/static/ 已删除
 help/api/openapi.json
 
 # grape-cli 已拆为独立仓库管理（本地 clone 目录不入仓）

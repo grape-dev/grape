@@ -322,12 +322,6 @@ class TestPlatformDirtAndLeaseAtomicity:
             "脏判定白名单必须与 PLATFORM_MATERIALIZED_DIRS 同源，防新增物化目录后漂移"
         assert repogit.WORKSPACE_LEASE + "." in repogit._DIRT_IGNORE_PREFIXES, \
             "租约原子写的临时文件不得被判脏"
-        # Issue #6017：工作区 `.tmp` 只排除交付/脏判定，不是平台保全资产
-        #（并入 PLATFORM_MATERIALIZED_DIRS 会让 _platform_assets_present 短路 #5044 恢复）。
-        assert ".tmp" not in wg.PLATFORM_MATERIALIZED_DIRS
-        assert ".tmp/" in repogit._DIRT_IGNORE_PREFIXES
-        assert ".tmp/" in wg._ARTIFACT_DIR_PREFIXES
-        assert ".tmp/" in wg._RESET_IGNORE_PREFIXES
 
     def test_org_context_not_counted_as_dirty(self):
         wt = _wt(num="5064")

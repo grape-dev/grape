@@ -318,32 +318,3 @@ def verify_time_index(conn: Any = None) -> None:
     if not ds._index_present(c, TABLE, TIME_INDEX):
         raise RuntimeError(
             f"202611250006 post_check 未收敛：{TIME_INDEX} 缺失（索引未建成，不盖章，下次启动重试）")
-
-
-def aggregate_recent(since_iso: str, reasons: "tuple[str, ...] | list[str]") -> List[Dict[str, Any]]:
-    """按仓聚合窗口内的密钥类拒绝（Issue #5374 复审 A11：跨域读走 owner 域接口）。
-
-    返回 ``[{"repo_key", "provider", "reason", "last_at", "count"}]``；表/连接不可用时
-    **抛出**（DomainUnavailable 等），由调用方计入 summary 错误——绝不返回空列表冒充
-    「没有拒绝」，否则对账任务空转且无人知道（本单 403 收敛依赖它）。
-    """
-    from src.kernel.db_registry import cursor_for
-
-    _reasons = tuple(reasons or ())
-    if not _reasons:
-        return []
-    _ph = ",".join("?" for _ in _reasons)
-    out: List[Dict[str, Any]] = []
-    with cursor_for("insight") as c:
-        c.execute(
-            f"SELECT repo_key, provider, reason, MAX(created_at), COUNT(*) "
-            f"FROM {TABLE} "
-            f"WHERE created_at >= ? AND reason IN ({_ph}) "
-            f"GROUP BY repo_key, provider, reason",
-            (since_iso, *_reasons),
-        )
-        for row in c.fetchall() or []:
-            out.append({"repo_key": str(row[0] or ""), "provider": str(row[1] or ""),
-                        "reason": str(row[2] or ""), "last_at": str(row[3] or ""),
-                        "count": int(row[4] or 0)})
-    return out

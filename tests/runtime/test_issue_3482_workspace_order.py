@@ -338,12 +338,3 @@ class TestDirectLastNodePendingReviewHook:
         assert finals == [("gitcode:owner/repo", "#3482", "issue", "exec")], (
             "direct 末节点完成必须触发 finalize_issue_to_pending_review(source=\"exec\") "
             "人工闸（与 worker complete_task() 同口径），不得随旧副本删除而断链")
-
-def test_dispatch_passes_author_pr_head_for_coding():
-    """Issue #6038：PR 触发的 coding 建树必须携带被审 PR head 与 author_pr_head 开关
-    （否则 worktree 停在基线 tip，Agent 需自行 checkout/reset）。"""
-    for src in (inspect.getsource(direct_executor._execute_agent_inner),
-                inspect.getsource(agent._execute_task_impl)):
-        assert "author_pr_head=" in src
-        assert "GRAPE_REVIEW_HEAD_SHA" in src
-        assert "GRAPE_REVIEW_HEAD_REF" in src

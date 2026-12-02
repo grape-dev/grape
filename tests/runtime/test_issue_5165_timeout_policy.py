@@ -27,108 +27,21 @@ from src.domains.runtime.engine.checkpoint import TaskCheckpoint
 # ── 档位与倍率 ────────────────────────────────────────────────
 
 class TestTierResolution:
-    def test_skill_coding_is_max(self):
-        tier, src = tp.resolve_tier({"skill": "coding"}, cfg={}, env={})
-        assert tier == "max"
+    def test_skill_coding_is_long(self):
+        tier, src = tp.resolve_tier({"skill": "coding"}, cfg={})
+        assert tier == "long"
         assert src == "skill:coding"
 
     def test_task_env_explicit_tier_wins(self):
         tier, src = tp.resolve_tier(
-            {"skill": "coding", "env": {"RUNTIME_TIMEOUT_TIER": "max"}},
-            cfg={}, env={})
+            {"skill": "coding", "env": {"RUNTIME_TIMEOUT_TIER": "max"}}, cfg={})
         assert tier == "max"
         assert src == "task-env"
 
     def test_unknown_defaults_to_standard(self):
-        tier, src = tp.resolve_tier({"skill": "unknown-skill"}, cfg={}, env={})
+        tier, src = tp.resolve_tier({"skill": "unknown-skill"}, cfg={})
         assert tier == "standard"
         assert src == "default"
-
-    def test_custom_skill_inherits_agent_type_qa(self):
-        """自定义 QA skill（如 atomic-pr-qa）未命中映射表 → agent_type 兜底 long(3600)。"""
-        tier, src = tp.resolve_tier(
-            {"skill": "atomic-pr-qa", "agent_type": "qa"}, cfg={}, env={})
-        assert tier == "long"
-        assert src == "agent:qa"
-
-    def test_custom_skill_inherits_agent_type_coding(self):
-        tier, src = tp.resolve_tier(
-            {"skill": "coding-mattpocock", "agent_type": "coding"}, cfg={}, env={})
-        assert tier == "max"
-        assert src == "agent:coding"
-
-    def test_custom_skill_inherits_agent_type_sre(self):
-        tier, src = tp.resolve_tier(
-            {"skill": "deploy-cli", "agent_type": "sre"}, cfg={}, env={})
-        assert tier == "long"
-        assert src == "agent:sre"
-
-    def test_agent_type_fallback_loses_to_scene_config(self):
-        tier, src = tp.resolve_tier(
-            {"skill": "atomic-pr-qa", "agent_type": "qa", "scene_id": "s-1"},
-            cfg={"per_scene_tier": {"s-1": "xlong"}}, env={})
-        assert tier == "xlong"
-        assert src == "scene:s-1"
-
-    def test_process_env_does_not_override_skill_or_agent(self):
-        """部署级进程 env 是兜底，不得旁路 skill 映射与 agent_type 兜底。"""
-        tier, src = tp.resolve_tier(
-            {"skill": "coding", "agent_type": "coding"},
-            cfg={}, env={"RUNTIME_TIMEOUT_TIER": "long"})
-        assert (tier, src) == ("max", "skill:coding")
-        tier, src = tp.resolve_tier(
-            {"skill": "atomic-pr-qa", "agent_type": "qa"},
-            cfg={}, env={"RUNTIME_TIMEOUT_TIER": "standard"})
-        assert (tier, src) == ("long", "agent:qa")
-
-    def test_process_env_is_last_resort_before_standard(self):
-        tier, src = tp.resolve_tier(
-            {"skill": "unknown-skill", "agent_type": "unknown-agent"},
-            cfg={}, env={"RUNTIME_TIMEOUT_TIER": "xlong"})
-        assert (tier, src) == ("xlong", "env")
-
-    def test_autopilot_task_gets_max_tier_7200(self):
-        """自动化任务（scheduler 注入 RUNTIME_TIMEOUT_TIER=max）→ 7200s。"""
-        p = tp.resolve_policy(
-            {"agent_type": "issue", "skill": "autopilot-report",
-             "env": {"RUNTIME_TIMEOUT_TIER": "max"}},
-            cfg={}, env={})
-        assert p["tier"] == "max"
-        assert p["task_timeout"] == 7200.0
-        assert p["silent_window"] == 2400.0
-
-    def test_autopilot_dispatch_injects_max_tier(self):
-        """源级守卫：setdefault 参数为常量，且位于 custom_fields 合并之后。
-
-        用 AST 而非字符串匹配，避免重构/引号变化造成假红；顺序断言保证运维用
-        同名 custom_field 显式降档/升档时不会被默认值抢占。
-        """
-        import ast
-        import inspect
-        from src.domains.runtime.engine import scheduler as sch
-        tree = ast.parse(inspect.getsource(sch._execute_autopilot_agent))
-        calls = [
-            n for n in ast.walk(tree)
-            if isinstance(n, ast.Call)
-            and isinstance(n.func, ast.Attribute)
-            and n.func.attr == "setdefault"
-            and n.args
-            and getattr(n.args[0], "value", None) == "RUNTIME_TIMEOUT_TIER"
-        ]
-        assert len(calls) == 1, "expected one RUNTIME_TIMEOUT_TIER setdefault"
-        call = calls[0]
-        assert [getattr(a, "value", None) for a in call.args] == [
-            "RUNTIME_TIMEOUT_TIER", "max"]
-        cf_if = [
-            n for n in ast.walk(tree)
-            if isinstance(n, ast.If)
-            and isinstance(n.test, ast.Name)
-            and n.test.id == "_task_custom_fields"
-        ]
-        assert len(cf_if) == 1
-        cf_end = cf_if[0].end_lineno or cf_if[0].lineno
-        assert call.lineno > cf_end, \
-            "timeout tier default must be injected after custom_fields merge"
 
     @pytest.mark.parametrize("tier,silent,task", [
         ("standard", 600.0, 1800.0),
@@ -160,8 +73,8 @@ class TestHeartbeatInterval:
 
     def test_policy_derives_all(self):
         p = tp.resolve_policy({"skill": "coding"}, cfg={}, env={})
-        assert p["tier"] == "max"
-        assert p["silent_window"] == 2400.0
+        assert p["tier"] == "long"
+        assert p["silent_window"] == 1200.0
         assert p["heartbeat_interval"] == 30.0
         assert p["stale_window"] == 90.0
 
@@ -421,53 +334,6 @@ class TestTimeoutAttribution:
         assert "[progress_snapshot]" in msg
         assert "last_step:" in msg
 
-    def test_failure_message_marks_explicit_env_override(self):
-        """M-1：显式 RUNTIME_TASK_TIMEOUT/AGENT_SILENT_WINDOW 优先且不乘档位，
-        归因串必须标出这个前提，避免「tier=max + timed out after 3600」误导。"""
-        msg = tp.build_timeout_failure_message(
-            {"skill": "coding", "agent_type": "coding"}, 3600,
-            env={"RUNTIME_TASK_TIMEOUT": "3600", "AGENT_SILENT_WINDOW": "1200"})
-        assert "tier=max" in msg
-        assert "overridden_by_env=RUNTIME_TASK_TIMEOUT,AGENT_SILENT_WINDOW" in msg
-        clean = tp.build_timeout_failure_message(
-            {"skill": "coding", "agent_type": "coding"}, 7200, env={})
-        assert "overridden_by_env" not in clean
-
-    def test_failure_message_env_none_reads_process_env(self, monkeypatch):
-        """生产调用形态 env=None：os.environ 是 os._Environ 而非 dict，
-        必须按 Mapping 判断，否则 overridden_by_env 永不输出（QA CS3-08）。"""
-        monkeypatch.setenv("RUNTIME_TASK_TIMEOUT", "3600")
-        monkeypatch.setenv("AGENT_SILENT_WINDOW", "1200")
-        msg = tp.build_timeout_failure_message(
-            {"skill": "coding", "agent_type": "coding"}, 3600)
-        assert "tier=max" in msg
-        assert "overridden_by_env=RUNTIME_TASK_TIMEOUT,AGENT_SILENT_WINDOW" in msg
-
-    def test_failure_message_no_env_tag_when_config_wins(self):
-        """M-1（第4轮）：配置段优先于部署 env 时不得标 overridden_by_env。"""
-        msg = tp.build_timeout_failure_message(
-            {"skill": "custom-x", "agent_type": "coding"}, 7200,
-            cfg={"agent_defaults": {"coding": 7200}},
-            env={"RUNTIME_TASK_TIMEOUT": "3600"})
-        assert "tier=max" in msg
-        assert "overridden_by_env" not in msg
-
-    def test_failure_message_no_tag_when_config_equals_env_value(self):
-        """第6轮 CS1-14：配置胜出且数值恰等于部署 env 时也不得误标。"""
-        msg = tp.build_timeout_failure_message(
-            {"skill": "custom-x", "agent_type": "coding"}, 3600,
-            cfg={"per_skill": {"custom-x": 3600}},
-            env={"RUNTIME_TASK_TIMEOUT": "3600"})
-        assert "overridden_by_env" not in msg
-
-    def test_failure_message_tags_env_when_task_env_invalid(self):
-        """第6轮 CS1-14：任务 env 非法、进程 env 实际胜出时仍要标出。"""
-        msg = tp.build_timeout_failure_message(
-            {"skill": "custom-x", "agent_type": "coding",
-             "env": {"RUNTIME_TASK_TIMEOUT": "abc"}}, 3600,
-            env={"RUNTIME_TASK_TIMEOUT": "3600"})
-        assert "overridden_by_env=RUNTIME_TASK_TIMEOUT" in msg
-
 
 # ── AC5：超时收尾 progress_snapshot ───────────────────────────
 
@@ -535,7 +401,7 @@ class TestPolicyDrivesRuntimeTimeouts:
         task = {"skill": "coding", "agent_type": "coding"}
         msg = tp.build_timeout_failure_message(task, 3600, env={})
         assert "task timed out after 3600s" in msg
-        assert "tier=max" in msg
+        assert "tier=long" in msg
 
 
 # ── 三轮复审：AC5 续跑消费 progress_snapshot ─────────────────
@@ -725,7 +591,7 @@ class TestInjectionPathProcEnv:
         msg = tp.build_timeout_failure_message(task, 7200)
         assert "task timed out after 7200s" in msg
         assert "silent_window=2000s" in msg, msg
-        assert "tier=max" in msg
+        assert "tier=long" in msg
 
     def test_attribution_matches_watchdog(self, monkeypatch):
         monkeypatch.setenv("RUNTIME_TASK_TIMEOUT", "7200")

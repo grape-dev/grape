@@ -333,32 +333,16 @@ _source_commit_cache: str | None = None
 
 
 def _source_commit() -> str:
-    """契约产物来源 commit：环境注入优先，git rev-parse 兜底，未知则 'unknown'。
-
-    git 兜底仅在「HEAD 钉在分支上」时采信：rebase 中途（HEAD detached 于
-    注定被改写的中间 commit）生成契约会把悬空 sha 写进 x-source-commit
-    （issue #5326 实测：2ae0e33b6a 生成后即被 rebase 改写，任何可达历史查无此
-    commit，来源声明不可验证）。此时宁可 'unknown' 也不发假 sha，由 rebaseline
-    收尾步骤补真 footer。
-
-    覆盖边界：本兜底只拦 rebase/cherry-pick 类 detached 形态；`git commit
-    --amend` 保持 HEAD attached，amend 后旧 tip 同样悬空——该场景不在此守卫
-    范围内，靠生成前显式注入 GRAPE_SOURCE_COMMIT、或 footer 漂移 lint
-    （tests/contracts/test_issue_5326_openapi_footer_drift.py）兜住。
-    """
+    """契约产物来源 commit：环境注入优先，git rev-parse 兜底，未知则 'unknown'。"""
     global _source_commit_cache
     if _source_commit_cache is None:
         v = os.environ.get("GRAPE_SOURCE_COMMIT") or os.environ.get("GIT_COMMIT")
         if not v:
             try:
-                # 未完成 rebase/拣选中 HEAD detached：symbolic-ref 失败即放弃兜底
-                on_branch = subprocess.run(
-                    ["git", "-C", _REPO_ROOT, "symbolic-ref", "-q", "HEAD"],
-                    capture_output=True, text=True, timeout=5)
                 out = subprocess.run(
                     ["git", "-C", _REPO_ROOT, "rev-parse", "--short", "HEAD"],
                     capture_output=True, text=True, timeout=5)
-                if on_branch.returncode == 0 and out.returncode == 0:
+                if out.returncode == 0:
                     v = out.stdout.strip()
             except Exception:
                 v = ""

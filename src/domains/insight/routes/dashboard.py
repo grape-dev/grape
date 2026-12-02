@@ -10,7 +10,10 @@ from src.api.deps import require_no_session_token, require_org_member
 from src.api.time_utils import normalize_event_time
 from src.domains.insight.observability.engine_probe import get_probe_results
 from src.kernel.config import log
-from src.domains.runtime.agents.failure_info import parse_failure_info
+
+from src.domains.insight.observability.engine_probe import get_probe_results
+
+from src.kernel.config import log
 
 # 看板是跨域只读聚合：SQL 在 runtime / mgmt 的 public，本模块不再持有其他域表名
 from src.domains.runtime import public as _rt_dash
@@ -76,35 +79,18 @@ def _load_error_code_i18n() -> dict:
         return _ERROR_CODE_I18N_CACHE
     import json as _json, os
     _result = {}
-    # 兼容源码树（src/domains/insight/routes → 3 级到 src）与安装布局（多一级），
-    # 逐个候选目录探测，避免路径差一级导致映射恒空。
-    _here = os.path.dirname(__file__)
-    _locales_dir = ""
-    for _ups in (("..", "..", ".."), ("..", "..", "..", "..")):
-        _api_root = os.path.join(_here, *_ups, "api")
-        for _sub in (("frontend", "shell", "locales"), ("static", "locales")):
-            _cand = os.path.join(_api_root, *_sub)
-            if os.path.isdir(_cand):
-                _locales_dir = _cand
-                break
-        if _locales_dir:
-            break
+    _api_root = os.path.join(os.path.dirname(__file__), "..", "..", "..", "..", "api")
+    _locales_dir = os.path.join(_api_root, "frontend", "shell", "locales")
+    if not os.path.isdir(_locales_dir):
+        _locales_dir = os.path.join(_api_root, "static", "locales")
     for _lang in ("zh", "en"):
         _path = os.path.join(_locales_dir, _lang, "app.json")
         try:
             with open(_path, "r", encoding="utf-8") as _f:
                 _data = _json.loads(_f.read())
-                # 既有多语言文件使用单数 "error" 键，新增文案也可能落复数 "errors"。
-                # 两个键必须**合并**（而非 else 回退）：复数键非空会短路单数键，
-                # 导致既有约 20 个错误码读不到（Issue #6026 QA Standards 2）。
-                _singular = _data.get("error", {})
-                _plural = _data.get("errors", {})
-                _merged = {}
-                if isinstance(_singular, dict):
-                    _merged.update(_singular)
-                if isinstance(_plural, dict):
-                    _merged.update(_plural)
-                _result[_lang] = _merged
+                _errors = _data.get("errors", {})
+                if isinstance(_errors, dict):
+                    _result[_lang] = _errors
         except Exception:
             _result[_lang] = {}
     _ERROR_CODE_I18N_CACHE = _result
@@ -658,11 +644,8 @@ def get_ops_overview(repo: str = "", user: dict = Depends(require_org_member)):
         c = db.cursor()
 
         # --- 任务队列状态分布（task 级别）---
-        # Issue #6026：blocked（需人工处理）是失败终态之一，必须纳入看板统计，
-        # 否则账号安全拦截等阻塞任务在状态分布里「凭空消失」。
         task_status_counts = {"queued": 0, "dispatched": 0, "running": 0,
-                              "completed": 0, "failed": 0, "blocked": 0,
-                              "cancelled": 0}
+                              "completed": 0, "failed": 0, "cancelled": 0}
         try:
             for status, count in _rt_dash.dashboard_task_status_counts(_repo_params, _filter_org_id):
                 if status in task_status_counts:
@@ -671,8 +654,7 @@ def get_ops_overview(repo: str = "", user: dict = Depends(require_org_member)):
             _note("tasks", _e)
 
         # --- Issue 级别统计（一个 issue = 一个任务）---
-        issue_stats = {"total": 0, "completed": 0, "in_progress": 0,
-                       "failed": 0, "blocked": 0}
+        issue_stats = {"total": 0, "completed": 0, "in_progress": 0, "failed": 0}
         try:
             # 每个 issue 取最新 task 的状态作为该 issue 的状态
             _issue_status_map = {}
@@ -681,10 +663,7 @@ def get_ops_overview(repo: str = "", user: dict = Depends(require_org_member)):
                 _issue_status_map[status] = count
             issue_stats["total"] = sum(_issue_status_map.values())
             issue_stats["completed"] = _issue_status_map.get("completed", 0)
-            # Issue #6026：blocked 与 failed 同为失败终态，KPI「failed」须合并两者。
-            issue_stats["blocked"] = _issue_status_map.get("blocked", 0)
-            issue_stats["failed"] = (_issue_status_map.get("failed", 0) +
-                                     issue_stats["blocked"])
+            issue_stats["failed"] = _issue_status_map.get("failed", 0)
             issue_stats["in_progress"] = (_issue_status_map.get("running", 0) +
                                           _issue_status_map.get("dispatched", 0) +
                                           _issue_status_map.get("queued", 0))
@@ -719,7 +698,6 @@ def get_ops_overview(repo: str = "", user: dict = Depends(require_org_member)):
                     _errors = [r[10]] if r[10] else []
                 # R16.2.2: error_code 映射本地化文案
                 _errors = _resolve_error_messages(_errors[:3])
-                _failure_info = parse_failure_info(r[11]) if len(r) > 11 else {}
                 failed_tasks.append({
                     "id": r[0], "agent_type": r[1] or "", "runtime_id": r[2],
                     "started_at": normalize_event_time(r[3]), "completed_at": normalize_event_time(r[4]),
@@ -727,20 +705,7 @@ def get_ops_overview(repo: str = "", user: dict = Depends(require_org_member)):
                     "result_text": (r[8] or "")[:200],
                     "exit_code": r[9],
                     "errors": _errors,
-                    "failure_info": _failure_info,
                 })
-        except Exception as _e:
-            _note("tasks", _e)
-
-        # --- Issue #6026：失败任务按 error_code 聚合（任务表/看板直接统计，
-        # 无需解析自由文本）。只统计近端失败明细，标签基数受错误码枚举约束。
-        error_code_counts = {}
-        try:
-            for _t in failed_tasks:
-                for _err in (_t.get("errors") or []):
-                    if isinstance(_err, dict) and _err.get("error_code"):
-                        _code = str(_err["error_code"])
-                        error_code_counts[_code] = error_code_counts.get(_code, 0) + 1
         except Exception as _e:
             _note("tasks", _e)
 
@@ -1067,15 +1032,9 @@ def get_ops_overview(repo: str = "", user: dict = Depends(require_org_member)):
                 _m = _rt.get("mode") or "unknown"
                 runtime_by_mode[_m] = runtime_by_mode.get(_m, 0) + 1
 
-        # --- provider 沙箱容量（Issue #4814 D）---
-        # Issue #4888 审查 F1（A9，2026-12-02）：原 sandbox_providers 段对任意登录
-        # 用户可见且前端零消费者（Vue 无渲染点），属越权暴露面——按运维视角收窄
-        # 移除；容量排障走 admin 管理接口（provider-configs / capacity snapshot）。
-        # 拒绝次数走 Prometheus grape_claim_rejected_total{reason="sandbox_capacity"}。
-
         # --- 今日任务统计（UTC 日期前缀匹配 created_at ISO 时间戳）---
         today_prefix = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-        today_stats = {"created": 0, "completed": 0, "failed": 0, "blocked": 0}
+        today_stats = {"created": 0, "completed": 0, "failed": 0}
         try:
             for status, count in _rt_dash.dashboard_today_status_counts(
                     today_prefix, _repo_params, _filter_org_id):
@@ -1093,7 +1052,6 @@ def get_ops_overview(repo: str = "", user: dict = Depends(require_org_member)):
             "stuck_count": len(stuck_tasks),
             "stuck_tasks": stuck_tasks,
             "failed_tasks": failed_tasks,
-            "error_code_counts": error_code_counts,
             "by_source": task_by_source,
             "today": today_stats,
         },
@@ -1103,8 +1061,6 @@ def get_ops_overview(repo: str = "", user: dict = Depends(require_org_member)):
             "offline": runtimes_total - runtimes_online,
             "by_mode": runtime_by_mode,
             "list": runtime_list,
-            # Issue #4888 审查 F1：原 sandbox_providers 段已移除（越权暴露面，
-            # 前端零消费者）；响应键不再下发，前端无渲染点故零破坏。
         },
         "workers": {
             "total": worker_total,
@@ -1384,22 +1340,16 @@ async def get_ops_timeline(repo: str = "", user: dict = Depends(require_org_memb
     # 该端点只读 runtime 归属表（events / agent_tasks / agent_runtimes）：三张表都归
     # runtime 域，取数一律走 runtime public 聚合原语（单库与三库独立拓扑同源）。
     from src.domains.runtime import public as runtime_public
-    from src.kernel.system_trace_events import SYSTEM_TRACE_EVENT_TYPES
 
     _COLS_A = ("seq, event_type, issue_id, title, actor, agent_type, skill, status, "
                "duration, created_at, payload, repo_key")
-    # 时间线留痕（重派/停滞/阻塞）不是执行事件（system_trace_events.SYSTEM_TRACE_EVENT_TYPES）：
-    # 不携带任务、终态由原事件收敛，出现在时序图/事件表/时长聚里都会扭曲口径，
-    # 在取数处一次排除，让表格、时序图、失败/时长聚合共用同一份事件集。
-    _trace_ph = ",".join("?" * len(SYSTEM_TRACE_EVENT_TYPES))
-    _no_trace = f"event_type NOT IN ({_trace_ph})"
     if _repo_keys:
         _where_A = ("repo_key IN (" + ",".join("?" * len(_repo_keys)) +
-                    f") AND issue_id IS NOT NULL AND issue_id <> '' AND {_no_trace}")
-        _params_A = tuple(_repo_keys) + tuple(SYSTEM_TRACE_EVENT_TYPES)
+                    ") AND issue_id IS NOT NULL AND issue_id <> ''")
+        _params_A = tuple(_repo_keys)
     else:
-        _where_A = f"issue_id IS NOT NULL AND issue_id <> '' AND {_no_trace}"
-        _params_A = tuple(SYSTEM_TRACE_EVENT_TYPES)
+        _where_A = "issue_id IS NOT NULL AND issue_id <> ''"
+        _params_A = ()
     rows = runtime_public.query_events_any(_COLS_A, _where_A, _params_A, "created_at")
 
     # (issue_id, event_seq) → (task_id, runtime_id) 映射（原语内部承载 agent_tasks 查询）

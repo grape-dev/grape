@@ -25,8 +25,7 @@
   "device_known": true,
   "capabilities": {
     "sandbox_installable": true,
-    "im_session_valid": true,
-    "session_resume": true
+    "im_session_valid": true
   },
   "is_default": true,
   "usage": {

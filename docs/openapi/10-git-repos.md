@@ -400,10 +400,6 @@ provider 透传（GitHub/GitCode 字段一致，Issue #632 对齐 #577）。
 
 **返回（200）**：单个 Issue 对象（结构同上）。**错误**：404。
 
-> **Issue #6086 同步缺口语义**：上游 404 但平台台账存在该 Issue 时，HTTP 状态码仍为 404，
-> detail 增补 `error_code=VCS_ISSUE_MISSING` / `reason=vcs_issue_missing` / `vcs_missing=true` /
-> `platform_issue` / `degradation`；平台台账也没有时原样透传普通 404。
-
 ### PATCH /api/git-repo/{owner}/{repo}/issues/{number}
 
 **入参 Body（JSON）**：
@@ -440,10 +436,6 @@ provider 透传（GitHub/GitCode 字段一致，Issue #632 对齐 #577）。
 
 - **GET**：返回评论数组 `[{"id":1,"body":"...","user":{"username":"x"},"created_at":"..."}]`
 - **POST**：Body `{body}`（必填）→ 返回（201）创建后的评论对象。
-  > **Issue #6086**：VCS 侧缺号时默认返回 404 + `error_code=VCS_ISSUE_MISSING`；
-  > Body 传 `allow_platform_fallback:true` 则把评论降级写入平台事件流，返回
-  > `{degraded:true, storage:"platform_event", vcs_missing:true, platform_event_seq}`；
-  > 降级写入失败（事件流未落库）返回 **502** + `error_code=PLATFORM_FALLBACK_COMMENT_FAILED`，不伪造成功。
 
 ### GET/DELETE /api/git-repo/{owner}/{repo}/issues/{number}/labels
 

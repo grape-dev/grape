@@ -424,21 +424,11 @@ def test_ac8_flow_control_delegates_to_shared_predicate(monkeypatch):
     from src.domains.runtime.routes import runtime as rt
 
     monkeypatch.setattr(mgmt_public, "sandbox_provider_owned_by", lambda *a, **k: True)
-    # Issue #4814：max/enabled 改经 sandbox_provider_capacity_config 单点取，
-    # 计数改经 cloud_sandboxes_capacity_count（台账活性 + 在途认领占位）。
-    monkeypatch.setattr(mgmt_public, "sandbox_provider_capacity_config",
-                        lambda pid: {"max": 10, "enabled": True, "configured": True})
+    monkeypatch.setattr(mgmt_public, "sandbox_provider_max_sandboxes", lambda pid: 10)
     monkeypatch.setattr(rt_public, "cloud_sandboxes_active_count", lambda pids: 2)
-    monkeypatch.setattr(rt_public, "cloud_sandboxes_capacity_count", lambda pids, exclude_task_ids=(): 2)
 
-    out = rt.runtime_provider_active_sandboxes("p1", cred=types.SimpleNamespace(id=1))
-    # Issue #4814：响应在原两字段之上增补容量闸口径（at_capacity / 最近拒绝次数）
-    assert out["active_count"] == 2 and out["max_sandboxes"] == 10
-    assert out["at_capacity"] is False
-    assert out["recent_capacity_rejections"] == 0
-    # QA 第 6 轮 M1：拒绝计数必须并列带出窗口（0=未配置），否则「窗口未配置」与
-    # 「真零拒绝」不可判别。
-    assert "reject_window_sec" in out
+    out = rt.runtime_provider_active_sandboxes("p1", types.SimpleNamespace(id=1))
+    assert out == {"active_count": 2, "max_sandboxes": 10}
 
 
 def test_ac8_count_failure_does_not_block_build(monkeypatch):
@@ -450,15 +440,13 @@ def test_ac8_count_failure_does_not_block_build(monkeypatch):
     from src.domains.runtime.routes import runtime as rt
 
     monkeypatch.setattr(mgmt_public, "sandbox_provider_owned_by", lambda *a, **k: True)
-    monkeypatch.setattr(mgmt_public, "sandbox_provider_capacity_config",
-                        lambda pid: {"max": 10, "enabled": True, "configured": True})
+    monkeypatch.setattr(mgmt_public, "sandbox_provider_max_sandboxes", lambda pid: 10)
 
-    def _boom(pids, exclude_task_ids=()):
+    def _boom(pids):
         raise RuntimeError("ledger unavailable")
 
     monkeypatch.setattr(rt_public, "cloud_sandboxes_active_count", _boom)
-    monkeypatch.setattr(rt_public, "cloud_sandboxes_capacity_count", _boom)
-    out = rt.runtime_provider_active_sandboxes("p1", cred=types.SimpleNamespace(id=1))
+    out = rt.runtime_provider_active_sandboxes("p1", types.SimpleNamespace(id=1))
     assert out["active_count"] == 0
 
 

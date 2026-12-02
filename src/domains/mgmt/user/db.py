@@ -1277,10 +1277,8 @@ def get_skill_scope_info(skill_name: str, repo_key: str = "",
 
     按 repo → official → user（任意 owner）顺序查 skill 表：
     - 命中 repo（owner_id=repo_key）或 official → matched=True（repo 级场景可引用）；
-    - 仅 user scope 存在 → found=True, matched=False（本函数只做档位匹配）；是否
-      放行由单一判官 ``scene_skill_scope.evaluate`` 决定——显式 skill_id（#4041）
-      或按名且 owner 对当前操作者/仓库属主/场景归属可用的显式绑定（#5187）放行，
-      否则按 scope 冲突拒绝；
+    - 仅 user scope 存在 → found=True, matched=False
+      （scope 不匹配：repo 级场景不可引用 user 级技能，无论 owner 是谁）；
     - 全部未命中 → found=False（技能不在 skill 表，如官方内置包形态，
       由调用方走内置包兜底/派发侧门禁，维持存量场景兼容）。
 
@@ -1614,9 +1612,6 @@ def add_managed_repo(repo_key: str, repo_owner: str, repo_name: str, webhook_id:
     # 平台由 repo_key 前缀承载），不触碰 managed_repos 列。
     _LOGICAL_CRED_KEYS = ("bot", "webhook")
 
-    _secret_before = ""
-    _final_secret = str(webhook_secret or "")
-
     def _cred_type_of(_key: str) -> str:
         # bot 列家族（bot_/bot）→ 'bot'；webhook 列家族 → 'webhook'
         if _key == "bot" or _key.startswith("bot_"):
@@ -1645,9 +1640,6 @@ def add_managed_repo(repo_key: str, repo_owner: str, repo_name: str, webhook_id:
             f"grape_t_repo_credentials cred_type 越界（bot 级专属，禁 *_pat）: {_bad_ct}——"
             f"用户 PAT 请走 set_credential(user_id, '<p>_pat')；新增 bot 类型须改 "
             f"_CRED_COLS 并走契约评审")
-    # Issue #5374 C1：写侧加密在锁外做完（A7/CS7-02：密钥环与 AES 不进 db_lock）；
-    # 未传值时走「保留已存值」分支，existing[1] 已是密文，直通不二次加密。
-    _enc_secret_param = _encode_webhook_secret(webhook_secret) if webhook_secret else ""
     try:
         with db_lock:
             c = _mg_db.cursor()
@@ -1661,7 +1653,6 @@ def add_managed_repo(repo_key: str, repo_owner: str, repo_name: str, webhook_id:
                 "FROM managed_repos WHERE repo_key=?", (repo_key,))
             existing = c.fetchone()
             if existing:
-                _secret_before = str(existing[1] or "")
                 # 已有记录——UPDATE（不覆盖 host_user_id/webhook_secret/bot_token，除非调用方显式传非空值）
                 _existing_host = existing[0] or ""
                 # R14.15: 路径 A 成功时（调用方传 bot_token 非空 + host_user_id 空）显式清空，
@@ -1676,9 +1667,7 @@ def add_managed_repo(repo_key: str, repo_owner: str, repo_name: str, webhook_id:
                     # 未传 bot token → 保留已有 host_user_id（路径 B rebind / scene 变更等）
                     _final_host = _existing_host
                 # R14.12: webhook_secret 空串时保留已有值（防覆盖路径 B 密钥）
-                # Issue #5374 C1：本次传入的是明文 → 落库前加密；未传值保留已存值（不二次加密）
-                _final_secret = (_enc_secret_param if webhook_secret
-                                 else (existing[1] or ""))
+                _final_secret = webhook_secret if webhook_secret else (existing[1] or "")
                 # 仓库大厅重新托管不能清掉已有组织归属；只有显式传 org_id 才变更。
                 _final_org = org_id if org_id else str(existing[4] or "")
                 # S82：凭据列冻结——UPDATE 不再写 managed_repos 凭据列
@@ -1707,9 +1696,7 @@ def add_managed_repo(repo_key: str, repo_owner: str, repo_name: str, webhook_id:
                          bot_username, _final_org, _final_host, _final_secret,
                          *_extra_vals, repo_key))
                 except Exception:
-                    # 列不存在时降级（兼容未迁移的库）——此时 webhook_secret 未写入，
-                    # 审计按「没变」处理，不留下假的「密钥已写」行。
-                    _final_secret = _secret_before
+                    # 列不存在时降级（兼容未迁移的库）
                     c.execute(
                         "UPDATE managed_repos SET repo_owner=?, repo_name=?, full_name=?, webhook_id=?, dev_scene=?, "
                         "bot_username=?, org_id=? WHERE repo_key=?",
@@ -1722,10 +1709,9 @@ def add_managed_repo(repo_key: str, repo_owner: str, repo_name: str, webhook_id:
                         "INSERT INTO managed_repos (repo_key, repo_owner, repo_name, full_name, webhook_id, dev_scene, bot_gitcode_token, gitcode_webhook_token, bot_username, github_webhook_token, bot_github_token, org_id, host_user_id, webhook_secret"
                         f"{', ' + ', '.join(_extra.keys()) if _extra else ''}) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?"
                         f"{', ' + ', '.join(['?'] * len(_extra)) if _extra else ''})",
-                        (repo_key, repo_owner, repo_name, full_name, webhook_id, dev_scene or "", "", "", bot_username, "", "", org_id, host_user_id, _enc_secret_param, *(_extra.values())))
+                        (repo_key, repo_owner, repo_name, full_name, webhook_id, dev_scene or "", "", "", bot_username, "", "", org_id, host_user_id, webhook_secret, *(_extra.values())))
                 except Exception:
-                    # 列不存在时降级——同上，webhook_secret 未写入
-                    _final_secret = _secret_before
+                    # 列不存在时降级
                     c.execute(
                         "INSERT INTO managed_repos (repo_key, repo_owner, repo_name, full_name, webhook_id, dev_scene, bot_gitcode_token, gitcode_webhook_token, bot_username, github_webhook_token, bot_github_token, org_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
                         (repo_key, repo_owner, repo_name, full_name, webhook_id, dev_scene or "", "", "", bot_username, "", "", org_id))
@@ -1768,18 +1754,7 @@ def add_managed_repo(repo_key: str, repo_owner: str, repo_name: str, webhook_id:
                     # 置空失败不阻断凭据主写（收敛是渐进目标；下次轮换再试）
                     log.warning(f"add_managed_repo: legacy column blank-out skipped ({_be})")
             _mg_db.commit()
-        # C3 补口（CS8-05）＋ CS7-02：密钥值真的变了才留痕（复用同值不刷链），
-        # 且必须落在 db_lock 临界区之外——`log_audit` 自己要拿锁 + 算哈希链 + 重试，
-        # 放在锁内会把全局临界区拉长（与同文件 clear/set 的锁外审计口径一致）。
-        # C1：前后值都是密文信封（nonce 随机），必须解密成明文再比，
-        # 否则「复用同值」每次都会被判成变更、白刷一条链（CS8-05 语义）。
-        # C3：after 取**实际落库值** `_final_secret`，不用调用方请求的明文——列缺失/
-        # 写库降级的分支里 webhook_secret 根本没写进去，按请求值判会落一条假的
-        # secret_written（可观测性语义错）。
-        _secret_before_plain = _decode_webhook_secret(_secret_before)
-        _secret_after_plain = _decode_webhook_secret(_final_secret)
-        _audit_managed_secret_change(repo_key, _secret_before_plain, _secret_after_plain)
-        return True
+            return True
     except Exception as e:
         # S74/D49 响亮失败：SQL/凭据写入硬失败一律 raise（原静默 return False
         # 与全仓调用点零返回值检查叠加，造成"托管成功但未落库"事故形状）。
@@ -2421,8 +2396,7 @@ def get_repo_bot_token_no_global(repo_key: str) -> str:
 # Issue #345: 全局 bot token 内存缓存——TTL 60 秒
 # bot token 变更频率极低（admin 偶尔改一次），60 秒 TTL 意味着最多 60 秒后所有实例看到新值。
 # 集群下不需要缓存失效通知（无 Redis），TTL 自然过期即可。
-_global_bot_cache: dict[object, tuple] = {}  # key → (value, expire_ts)；key 可为
-# 字符串（meta 键缓存）或 (类别, provider) 二元组（平台行/回填尝试缓存）。
+_global_bot_cache: dict[str, tuple] = {}  # key → (value, expire_ts)
 
 _GLOBAL_BOT_CACHE_TTL = 60
 
@@ -2484,6 +2458,35 @@ def _bot_seed_value(provider: str, kind: str) -> str:
         return ""
 
 
+def _read_gbt_file_field(field: str) -> str:
+    """从平台 bot 种子文件读取指定字段（库内无值时的一次性 fallback；D110 改名）。"""
+    import json, os
+    try:
+        from src.kernel.config import bot_seed_path
+
+        _gbt_path = bot_seed_path()
+        if os.path.exists(_gbt_path):
+            with open(_gbt_path, "r", encoding="utf-8") as f:
+                return json.load(f).get(field, "") or ""
+    except Exception as e:
+        log.warning(f"Failed to read {field} from bot seed file: {e}")
+    return ""
+
+def _read_gbt_file_usernames() -> str:
+    """从平台 bot 种子文件读取 bot_usernames（JSON 数组，返回原始字符串）。"""
+    import json, os
+    try:
+        from src.kernel.config import bot_seed_path
+
+        _gbt_path = bot_seed_path()
+        if os.path.exists(_gbt_path):
+            with open(_gbt_path, "r", encoding="utf-8") as f:
+                us = json.load(f).get("bot_usernames") or []
+                return json.dumps(us) if us else ""
+    except Exception:
+        pass
+    return ""
+
 def _platform_bot_row(provider: str) -> dict:
     """D110：平台行 bot 事实（username / token 密文 / 状态），60s 缓存；读不到返回 {}。
 
@@ -2500,13 +2503,10 @@ def _platform_bot_row(provider: str) -> dict:
     try:
         from sqlalchemy.orm import Session
 
-        # E7（Issue #5302）：平台行归 mgmt 域；事件/worker 进程的主库是运行域库，
-        # 直接 get_engine() 查 grape_t_repo_platforms 会 1146 并被吞成「无平台行」。
-        # 跨域一律走域感知引擎（本域/单库回落主库，三库按 mgmt DSN）。
-        from src.kernel.persistence.engine import get_domain_engine
+        from src.kernel.persistence.engine import get_engine
         from src.kernel.persistence.repositories_platform_object import RepoPlatformRepo
 
-        with Session(get_domain_engine("mgmt")) as s:
+        with Session(get_engine()) as s:
             row = RepoPlatformRepo.get(s, provider)
             if row is not None:
                 data = {
@@ -2550,142 +2550,47 @@ def global_bot_token_decrypt_failed(provider: str) -> bool:
         return True
 
 
-def _legacy_platform_bot_seed(provider: str, kind: str, *,
-                              use_cache: bool = True,
-                              with_source: bool = False) -> str | tuple[str, str]:
-    """F-C：legacy 单值源（meta → 种子文件）的**唯一**读取点。
-
-    只用于把历史值一次性回填到平台行（首次种子）。平台行是唯一可写事实；
-    业务读取一律经 `get_global_bot_token_for` / `get_global_bot_usernames_for`。
-
-    `with_source=True` 供 `global_bot_token_source` 归因：同时返回 `(value, source)`，
-    source 为 `meta` / `file` / `""`（空值），语义与旧实现一致。归因路径
-    `use_cache=False` 直读当次 meta/种子文件，避免 60s 缓存窗口把来源判错；
-    `_cached_get_meta` 仍只在本函数内调用（业务读取路径）。
-    """
-    key = f"global_bot_{provider}_{'token' if kind == 'token' else 'username'}"
-    if use_cache and not with_source:
-        return _cached_get_meta(
-            key, file_fallback_fn=lambda: _bot_seed_value(provider, kind))
-    value = get_meta_value(key) or ""
-    source = ""
-    if value:
-        source = "meta"
-    else:
-        try:
-            migrated = get_meta_value("global_bot_token_migrated") == "1"
-        except Exception:
-            migrated = False
-        if not migrated:
-            value = _bot_seed_value(provider, kind) or ""
-            if value:
-                source = "file"
-    if with_source:
-        return value, source
-    return value
-
-
-def _backfill_platform_bot(provider: str, *, token: str = "", username: str = "") -> None:
-    """把 legacy 值回填进平台行（仅为空值播种；失败不阻断读取）。
-
-    60s 内同一 provider 只尝试一次：平台行缺失/写入失败时，读路径（getter）
-    不再每次调用都新开 Session 重试（QA F6 读路径隐式写的 IO 放大）。
-    """
-    if not token and not username:
-        return
-    import time as _t
-
-    _attempt_key = ("platform_backfill", provider)
-    _now = _t.time()
-    _hit = _global_bot_cache.get(_attempt_key)
-    if _hit and _now < _hit[1]:
-        return
-    _global_bot_cache[_attempt_key] = (True, _now + _GLOBAL_BOT_CACHE_TTL)
-    try:
-        from sqlalchemy.orm import Session
-
-        from src.kernel.persistence.engine import get_domain_engine
-        from src.kernel.persistence.repositories_platform_object import RepoPlatformRepo
-
-        with Session(get_domain_engine("mgmt")) as s:
-            row = RepoPlatformRepo.get(s, provider)
-            if row is None:
-                return
-            changed = False
-            _seeded = []
-            if token and not (getattr(row, "bot_token_enc", "") or ""):
-                row.bot_token_enc = _encrypt_repo_secret(token)
-                row.bot_token_status = "unknown"
-                changed = True
-                _seeded.append("token")
-            if username and not (getattr(row, "bot_username", "") or ""):
-                row.bot_username = username
-                changed = True
-                _seeded.append("username")
-            if changed:
-                s.commit()
-                # 读路径隐式写：留一行可归因记录（值本身不落日志，只记字段名），
-                # 排障时不会看到「来源不明的平台行变更」。
-                log.info(f"_backfill_platform_bot({provider}): seeded {','.join(_seeded)} "
-                         f"from legacy source into the platform row")
-        _global_bot_cache.pop(("platform_bot", provider), None)
-    except Exception as e:  # noqa: BLE001 - 回填失败不应阻断业务读取
-        log.warning(f"_backfill_platform_bot({provider}) failed: {e}")
-
-
-def _platform_bot_username(provider: str) -> str:
-    """平台行 bot_username（唯一事实）；空时用 legacy 值播种后返回该值。"""
-    username = _platform_bot_row(provider).get("username") or ""
-    if username:
-        return username
-    username = _legacy_platform_bot_seed(provider, "username")
-    if username:
-        _backfill_platform_bot(provider, username=username)
-    return username
-
-
-def _card_bot_username(provider: str) -> str:
-    """卡默认 bot 身份（平台行为空时的兜底）。
-
-    卡构建/缺卡属**预期**降级（返回空串 = 该平台无卡默认 bot）；但失败必须留痕，
-    否则「卡故障」与「平台确实没有 bot 身份」不可区分（QA F3）。
-    """
-    from src.kernel.config import log
-
-    try:
-        from src.domains.runtime.public import get_platform_card
-
-        card = get_platform_card(provider)
-        return (card.bot_username or "") if card is not None else ""
-    except ValueError as e:
-        # PlatformCardError / PlatformCardMissingError 均为 ValueError 子类：
-        # 缺卡或整卡校验失败 → 该平台无卡默认 bot（预期降级，留痕）
-        log.warning(f"_card_bot_username({provider}) 平台卡不可用，按无卡默认处理: {e}")
-        return ""
-    except (ImportError, AttributeError) as e:
-        # 卡接口/字段缺失属于代码不一致，必须可见（不能吞成「无 bot 身份」）
-        log.warning(f"_card_bot_username({provider}) 卡接口/字段缺失: {e}")
-        return ""
-    except Exception as e:  # noqa: BLE001 - 本函数在 self-loop 判定热路径上
-        # 兜底仍降级（卡目录不可读/磁盘 IO 等非 ValueError 异常不能把 webhook
-        # 处理打断），但必须带 repr 留痕，否则又回到「卡故障 = 无 bot 身份」。
-        log.warning(f"_card_bot_username({provider}) 卡加载异常，按无卡默认处理: {e!r}")
-        return ""
-
-
 def get_global_gitcode_bot_token() -> str:
-    """兼容别名：统一走 `get_global_bot_token_for`（直读链只保留一处）。"""
-    return get_global_bot_token_for("gitcode")
+    """统一入口：平台行 → DB meta → 文件 fallback（60s 缓存）。
 
+    D110: grape_t_repo_platforms.bot_token_enc 是第 2 级来源（一平台一个 bot）；
+    meta / 文件只在平台行为空时兜底（向前兼容，迁移前后行为一致）。
+    """
+    _plat = _platform_bot_token("gitcode")
+    if _plat:
+        return _plat
+    return _cached_get_meta("global_bot_gitcode_token",
+                            file_fallback_fn=lambda: _bot_seed_value("gitcode", "token"))
 
 def get_global_github_bot_token() -> str:
-    """兼容别名：统一走 `get_global_bot_token_for`（直读链只保留一处）。"""
-    return get_global_bot_token_for("github")
-
+    """统一入口：平台行 → DB meta → 文件 fallback（60s 缓存，GitHub 版）。"""
+    _plat = _platform_bot_token("github")
+    if _plat:
+        return _plat
+    return _cached_get_meta("global_bot_github_token",
+                            file_fallback_fn=lambda: _bot_seed_value("github", "token"))
 
 def get_global_github_bot_username() -> str:
-    """兼容别名：平台行 → 卡默认（F-C 后不再直读 meta）。"""
-    return _platform_bot_username("github") or _card_bot_username("github")
+    """统一入口：github 卡 bot_username 优先 → meta 兜底（D15，2026-11-12）。
+
+    B 层收敛：GitHub bot 身份归仓库平台卡字段（get_platform_card("github").bot_username），
+    存量 meta global_bot_github_username（+文件 fallback）保留为卡空时的兜底
+    （兼容窗口）。消费方（event_pipeline self-comment / repos 解绑协作者）零改动。
+
+    Issue #345: DB 是权威源。文件 fallback 确保迁移失败或集群竞态时系统仍可用。
+    """
+    _plat = _platform_bot_row("github").get("username") or ""
+    if _plat:
+        return _plat
+    try:
+        from src.domains.runtime.public import get_platform_card
+        _card = get_platform_card("github")
+        if _card is not None and _card.bot_username:
+            return _card.bot_username
+    except Exception:
+        pass
+    return _cached_get_meta("global_bot_github_username",
+                            file_fallback_fn=lambda: _bot_seed_value("github", "username"))
 
 def get_global_bot_usernames() -> list[str]:
     """统一入口：各卡 bot_username 纯卡派生并集（D16→D22，2026-11-12 拍板）。
@@ -2699,11 +2604,10 @@ def get_global_bot_usernames() -> list[str]:
     try:
         from sqlalchemy.orm import Session
 
-        # E7（Issue #5302）：平台行归 mgmt 域，事件进程须走域感知引擎才读得到。
-        from src.kernel.persistence.engine import get_domain_engine
+        from src.kernel.persistence.engine import get_engine
         from src.kernel.persistence.repositories_platform_object import RepoPlatformRepo
 
-        with Session(get_domain_engine("mgmt")) as s:
+        with Session(get_engine()) as s:
             for _row in RepoPlatformRepo.list_all(s):
                 _u = getattr(_row, "bot_username", "") or ""
                 if _u and _u not in out:
@@ -2878,190 +2782,6 @@ def clear_managed_repo_webhook_token(repo_key: str, provider: str = "") -> bool:
         return False
 
 
-def _audit_webhook_secret_write(event_type: str, repo_key: str, action: str,
-                               ok: bool, actor_user_id="") -> None:
-    """`managed_repos.webhook_secret` 写入/清空的留痕（C3）。
-
-    覆盖面（**不是**「全部收敛到这两个原语」——常规托管写走 `add_managed_repo`）：
-      - `clear_managed_repo_webhook_secret`：四个托管入口 + 后台对齐的路径 A 清理，
-        全部经本原语，写一处即覆盖；
-      - `set_managed_repo_webhook_secret`：只有 `setup_github_webhook` 缺省密钥
-        分支在用（GitHub 建 hook 时自动生成并回写）；
-      - `add_managed_repo` 的常规写入：由 `_audit_managed_secret_change` 按
-        「值真的变了」补一行（复用同值不刷链），调用方无需逐个接线。
-
-    `user_id` 恒 0（webhook 操作对象是仓库，不是用户），操作者只落 `operator_id`；
-    detail 只记 repo_key/provider/action/result，**不记密钥值**；审计失败只告警。
-    """
-    try:
-        from src.domains.mgmt.auth.audit import log_audit as _log_audit
-        from src.kernel.repo_key import parse_repo_key as _parse
-
-        _log_audit(event_type, user_id=0, operator_id=actor_user_id or 0,
-                   detail={"repo_key": repo_key,
-                           "provider": _parse(repo_key or "")[0],
-                           "action": action,
-                           "result": "ok" if ok else "failed"})
-    except Exception as e:  # noqa: BLE001 - 审计绝不影响写结果
-        log.warning(f"webhook_secret audit failed ({event_type}/{action}): {e}")
-
-
-def _audit_managed_secret_change(repo_key: str, before: str, after: str) -> None:
-    """`add_managed_repo` 里 `webhook_secret` **值真的变了**才留痕（C3 / CS8-05）。
-
-    常规托管写入走 `add_managed_repo`（`INSERT`/`UPDATE` 同一句），此前无任何审计：
-    「哪次托管、谁把新密钥写进库」无从回答。这里按前后值比较补一行——复用同值
-    （纯 reuse 分支）不刷链，只有新建/重建/清理才落。
-    """
-    if str(before or "") == str(after or ""):
-        return
-    _audit_webhook_secret_write("webhook.rebuild", repo_key,
-                                "secret_written" if after else "secret_cleared", True)
-
-
-def clear_managed_repo_webhook_secret(repo_key: str, actor_user_id="") -> bool:
-    """清空 ``managed_repos.webhook_secret``（路径 A 专用显式清除）。
-
-    Issue #5374：路径 A 的 hook 密码由方言 token 承担，库内 ``webhook_secret`` 一旦
-    残留即成为「库新 VCS 旧」的脏值；而 ``add_managed_repo`` 对空值是「保留已存值」，
-    因此路径 A 重建/复用时必须显式清，不能靠写空串吞掉。读路径已是 secret 优先，
-    不清就会继续按 stale secret 验签 → 全量 403。
-    """
-    from src.kernel.repo_key import to_repo_key
-    repo_key = to_repo_key(repo_key)
-    if not repo_key:
-        return False
-    try:
-        # CS2-04/CS8-05：只有**值真的从非空变空**才算一次「清密钥」事件。此前无条件落行，
-        # path A 每次常规托管都会写一条假的 `secret_cleared`，审计链语义失真、噪音增加。
-        # 判据用「写前读到的值」而不是 `rowcount`：SQLite 的 rowcount 是**匹配行数**、
-        # MySQL 是**实际改变行数**，同值重写两边结论相反；先读值在两套方言下同义。
-        _prev_secret = ""
-        with db_lock:
-            c = _mg_db.cursor()
-            try:
-                c.execute("SELECT webhook_secret FROM managed_repos WHERE repo_key=?", (repo_key,))
-                _prev_row = c.fetchone()
-                _prev_secret = str((_prev_row[0] if _prev_row else "") or "")
-            except Exception:  # noqa: BLE001 - 未迁移库/列缺失：按无密钥处理，不阻断清理
-                _prev_secret = ""
-            c.execute("UPDATE managed_repos SET webhook_secret='' WHERE repo_key=?", (repo_key,))
-            _mg_db.commit()
-        if _prev_secret:
-            _audit_webhook_secret_write("webhook.stale_clear", repo_key, "secret_cleared", True,
-                                        actor_user_id=actor_user_id)
-        return True
-    except Exception as e:
-        log.warning(f"clear_managed_repo_webhook_secret: clear failed ({repo_key}): {e}")
-        _audit_webhook_secret_write("webhook.stale_clear", repo_key, "secret_clear_failed",
-                                    False, actor_user_id=actor_user_id)
-        return False
-
-
-def clear_managed_webhook_state(repo_key: str) -> bool:
-    """清空 hook 三件套里与上游一致性相关的两列（webhook_id / webhook_secret）。
-
-    Issue #5374 复审：对齐/对账走「先删旧、再建新」，若建新失败，上游已无该 hook，
-    而库里仍留着旧 id → 下一轮按旧 id 删旧必 404，反复 pending 永不收敛。失败分支
-    调本函数把状态退回「无 hook」，下一轮直接走 create。
-    """
-    from src.kernel.repo_key import to_repo_key
-    repo_key = to_repo_key(repo_key)
-    if not repo_key:
-        return False
-    try:
-        with db_lock:
-            c = _mg_db.cursor()
-            c.execute("UPDATE managed_repos SET webhook_id=0, webhook_secret='' WHERE repo_key=?",
-                      (repo_key,))
-            _mg_db.commit()
-        return True
-    except Exception as e:
-        log.warning(f"clear_managed_webhook_state: clear failed ({repo_key}): {e}")
-        return False
-
-
-def _owner_webhook_provider(provider: str) -> bool:
-    """该平台的验签密钥是否恒由「平台随机密钥」承担（`github_web` 方言）。
-
-    Issue #5374：GitHub 只允许仓库 admin 管理 hook，验签密钥恒为平台随机密钥，与
-    bot token 无关。写 bot token（手动设置 / auto_upgrade）时**不得清 webhook_secret**
-    ——否则读路径 secret 优先立刻退化为平台列 token，与上游 hook 的随机密钥错位 → 403。
-
-    这里刻意只按方言判定、不掺「是否配置了全局 bot token」：那一条只决定路径 A/B，
-    而路径 B 的 gitcode/gitee/gitlab 写入 bot token 后本就切到路径 A（hook 密码=bot
-    token），必须继续清 secret，不能一并跳过。
-    """
-    try:
-        from src.domains.mgmt.user.repo_manager import get_hosting_provider_config
-        cfg = get_hosting_provider_config(provider) or {}
-        return str(cfg.get("webhook_dialect") or "") == "github_web"
-    except Exception as e:  # noqa: BLE001 - 判定不出来按非 owner（保持存量行为）
-        log.warning(f"_owner_webhook_provider: resolve dialect failed ({provider}): {e}")
-        return False
-
-
-def get_platform_webhook_token(repo_key: str) -> str:
-    """读 managed_repos 的平台 webhook token 列（按 repo_key 前缀派生列名）。
-
-    Issue #5374 复审：S82 之后平台列已冻结、新值只进 rc，但历史 GitHub 仓的 admin
-    OAuth token 可能只留在这列里。存量对齐的令牌候选要把这一路算进去，否则
-    host_user_id 为空的仓只能回落 bot token（GitHub 用 bot 建 hook 被伪 404）。
-    列值按 N3 解密后返回；平台无物理列（卡派生空串）即返回空。
-    """
-    from src.kernel.repo_key import to_repo_key, parse_repo_key
-    repo_key = to_repo_key(repo_key)
-    if not repo_key:
-        return ""
-    try:
-        provider, _, _ = parse_repo_key(repo_key)
-        from src.domains.mgmt.vcs import create_provider
-        col = str(create_provider(provider).webhook_token_field() or "")
-        if not col or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", col):
-            return ""
-        with db_lock:
-            c = _mg_db.cursor()
-            c.execute(f"SELECT {col} FROM managed_repos WHERE repo_key=? LIMIT 1", (repo_key,))
-            row = c.fetchone()
-        return _decrypt_repo_secret(row[0] or "") if row else ""
-    except Exception as e:
-        log.warning(f"get_platform_webhook_token: read failed ({repo_key}): {e}")
-        return ""
-
-
-def set_managed_repo_webhook_secret(repo_key: str, secret: str, actor_user_id="") -> bool:
-    """写入 ``managed_repos.webhook_secret`` 并以回读确认（Issue #5374 C 档）。
-
-    调用方（GitHub 建 hook 缺省密钥时自动生成）必须确保「上游 hook 的密钥」与
-    「库内密钥」是同一次生成的值；写失败要能被判定，不能假装成功——否则上游用新
-    密钥验签、库内退回平台列 token，投递立刻 403。返回是否回读一致。
-    """
-    from src.kernel.repo_key import to_repo_key
-    repo_key = to_repo_key(repo_key)
-    if not repo_key or not secret:
-        return False
-    # Issue #5374 C1：落库为信封密文；回读比对先解密再比明文（不用 rowcount——
-    # SQLite 报「匹配行数」、MySQL 报「实际改变行数」，跨方言结论相反）。
-    _enc_secret = _encode_webhook_secret(secret)
-    try:
-        with db_lock:
-            c = _mg_db.cursor()
-            c.execute("UPDATE managed_repos SET webhook_secret=? WHERE repo_key=?",
-                      (_enc_secret, repo_key))
-            c.execute("SELECT webhook_secret FROM managed_repos WHERE repo_key=?", (repo_key,))
-            row = c.fetchone()
-            _mg_db.commit()
-        ok = bool(row and _decode_webhook_secret(str(row[0] or "")) == str(secret))
-        _audit_webhook_secret_write("webhook.rebuild", repo_key, "secret_written", ok,
-                                    actor_user_id=actor_user_id)
-        return ok
-    except Exception as e:
-        log.warning(f"set_managed_repo_webhook_secret: write failed ({repo_key}): {e}")
-        _audit_webhook_secret_write("webhook.rebuild", repo_key, "secret_write_failed",
-                                    False, actor_user_id=actor_user_id)
-        return False
-
-
 def get_webhook_secret(repo_key: str) -> str:
     """Issue #372: 查 managed_repos.webhook_secret（webhook 验证密钥，与 token 解耦）。
 
@@ -3071,7 +2791,6 @@ def get_webhook_secret(repo_key: str) -> str:
     repo_key = to_repo_key(repo_key)
     if not repo_key:
         return ""
-    _raw_ws = ""
     try:
         with db_lock:
             c = _mg_db.cursor()
@@ -3081,11 +2800,10 @@ def get_webhook_secret(repo_key: str) -> str:
             )
             row = c.fetchone()
             if row and row[0]:
-                # Issue #5374 C1：锁内只取快照，解密放锁外（A7/CS7-02）
-                _raw_ws = row[0]
+                return row[0]
     except Exception as e:
         log.warning(f"get_webhook_secret: query managed_repos failed: {e}")
-    return _decode_webhook_secret(_raw_ws)
+    return ""
 
 def get_webhook_verify_token(repo_key: str) -> str:
     """R20.12.1: 获取 webhook 验证用的 token/password。不走 TokenResolver，独立查询。
@@ -3099,21 +2817,15 @@ def get_webhook_verify_token(repo_key: str) -> str:
     if not repo_key:
         return ""
     # 1. 查 webhook_secret（路径 B 随机密钥，优先）
-    _raw_ws = ""
     try:
         with db_lock:
             c = _mg_db.cursor()
             c.execute("SELECT webhook_secret FROM managed_repos WHERE repo_key=? LIMIT 1", (repo_key,))
             row = c.fetchone()
             if row and row[0]:
-                _raw_ws = row[0]
+                return row[0]
     except Exception as e:
         log.warning(f"get_webhook_verify_token: query webhook_secret failed: {e}")
-    # Issue #5374 C1：锁外解密；解不开按未配置 → 继续回落平台列
-    if _raw_ws:
-        _dec_ws = _decode_webhook_secret(_raw_ws)
-        if _dec_ws:
-            return _dec_ws
     # 2. 查 webhook_token_field（路径 A bot token 写入的 webhook password）
     _is_github = repo_key.startswith("github:")
     _wt_field = "github_webhook_token" if _is_github else "gitcode_webhook_token"
@@ -3458,34 +3170,17 @@ def _update_repo_bot_token(repo_key: str, bot_token: str, provider: str = "gitco
             for _col in (_tok_col, _wt_col):
                 if not _re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", _col or ""):
                     raise ValueError(f"非法存储列名: {_col!r}")
-        # Issue #5374：owner 模式（github_web）的验签密钥是「平台随机密钥」，不随
-        # 调用方 token 漂移。这里保留既有列写口径（bot/webhook token 列 + hook id），
-        # 但**不清 webhook_secret**——否则读路径 secret 优先立刻退化为平台列 token，
-        # 与上游 hook 的随机密钥错位 → 投递全量 403。
-        _owner_mode = _owner_webhook_provider(provider)
         with db_lock:
             c = _mg_db.cursor()
             if _card_cols:
-                if _owner_mode:
-                    # Issue #5374 复审：owner 模式重建 hook 失败时调用方传 webhook_id=0，
-                    # 此时绝不能把库内 hook id 清掉——对齐任务按 webhook_id>0 筛选，
-                    # 清零=该仓从此扫不到；对账重建又会因 old_id=0 留出第二条旧 hook。
-                    c.execute(
-                        f"UPDATE managed_repos SET {_tok_col}=?, host_user_id='', "
-                        f"bot_token_status='', {_wt_col}=?, "
-                        f"webhook_id=COALESCE(NULLIF(?, 0), webhook_id) WHERE repo_key=?",
-                        (_encrypt_repo_secret(bot_token),
-                         _encrypt_repo_secret(webhook_token or bot_token),
-                         _wh_id, repo_key),
-                    )
-                else:
-                    # R14.1: 同步写入 <p>_webhook_token=bot_token, webhook_id, 清 webhook_secret
-                    c.execute(
-                        f"UPDATE managed_repos SET {_tok_col}=?, host_user_id='', webhook_secret='', "
-                        f"bot_token_status='', {_wt_col}=?, webhook_id=? WHERE repo_key=?",
-                        (_encrypt_repo_secret(bot_token), _encrypt_repo_secret(webhook_token or bot_token),
-                         _wh_id, repo_key),
-                    )
+                # R14.1: 同步写入 <p>_webhook_token=bot_token, webhook_id, 清 webhook_secret
+                # R16.3.3: 清 bot_token_status（N3：列值通道加密）
+                c.execute(
+                    f"UPDATE managed_repos SET {_tok_col}=?, host_user_id='', webhook_secret='', "
+                    f"bot_token_status='', {_wt_col}=?, webhook_id=? WHERE repo_key=?",
+                    (_encrypt_repo_secret(bot_token), _encrypt_repo_secret(webhook_token or bot_token),
+                     _wh_id, repo_key),
+                )
             else:
                 # F4/D106：rc 单写平台的基线列更新（token 值不进列）
                 c.execute(
@@ -3674,144 +3369,91 @@ def get_webhook_token_by_repo(full_name: str, provider: str = "") -> str:
     扫雷⑦（中危④）：provider 给定时精确平台行单查（gitcode:/github:/gitee:…），
     跨平台同名仓不互串预期 token；secret 列 → 平台 token 列（gitcode/github）→
     grape_t_repo_credentials('webhook') 逐级回落，全链只碰本平台 repo_key。
-
-    Issue #5374 C1 / A7：锁内**只取快照并决定来源**，解密与 rc 回落一律在锁外做
-    （密钥环加载与 AES 不在全局 db_lock 临界区内完成）。
     """
     from src.kernel.repo_key import to_repo_key
-    _kind, _raw, _rc_key = "", "", ""
     with db_lock:
         c = _mg_db.cursor()
         if provider:
             _pk = to_repo_key(full_name, provider=provider)
-            _rc_key = _pk
             try:
                 c.execute("SELECT webhook_secret FROM managed_repos WHERE repo_key=? LIMIT 1", (_pk,))
                 row = c.fetchone()
             except Exception:
                 row = None
             if row and row[0]:
-                _kind, _raw = "secret", row[0]
-            else:
-                # 2026-11-13 if/else 收口：平台 webhook token 存量列经卡能力位
-                # webhook_token_field 派生（空=无列平台，gitee/gitlab F4 终态）——
-                # 消除 `provider in (gitcode,github)` 二元枚举与列名映射硬编码；
-                # 有列平台（gitcode/github 派生列名）行为不变。
-                try:
-                    from src.domains.runtime.public import get_platform_card
-                    _wt_col = (getattr(get_platform_card(provider), "webhook_token_field", "") or "") \
-                        if provider else ""
-                    if _wt_col:
-                        c.execute(
-                            f"SELECT {_wt_col} FROM managed_repos "
-                            "WHERE repo_key=? LIMIT 1", (_pk,))
-                        row = c.fetchone()
-                        if row and row[0]:
-                            _kind, _raw = "column", row[0]
-                except Exception:
-                    pass
-                if not _kind:
-                    _kind = "rc"
-        # 同时查 gitcode: 和 github: 前缀
-        else:
-            gc_key = to_repo_key(full_name)  # 默认 gitcode:
-            gh_key = to_repo_key(full_name, provider="github")
-            _rc_key = gc_key
-            _cols = 3
+                return row[0]
+            # 2026-11-13 if/else 收口：平台 webhook token 存量列经卡能力位
+            # webhook_token_field 派生（空=无列平台，gitee/gitlab F4 终态）——
+            # 消除 `provider in (gitcode,github)` 二元枚举与列名映射硬编码；
+            # 有列平台（gitcode/github 派生列名）行为不变。
             try:
-                c.execute(
-                    "SELECT webhook_secret, gitcode_webhook_token, github_webhook_token FROM managed_repos WHERE repo_key IN (?, ?) ORDER BY webhook_secret DESC LIMIT 1",
-                    (gc_key, gh_key)
-                )
-                row = c.fetchone()
+                from src.domains.runtime.public import get_platform_card
+                _wt_col = (getattr(get_platform_card(provider), "webhook_token_field", "") or "") \
+                    if provider else ""
+                if _wt_col:
+                    c.execute(
+                        f"SELECT {_wt_col} FROM managed_repos "
+                        "WHERE repo_key=? LIMIT 1", (_pk,))
+                    row = c.fetchone()
+                    if row and row[0]:
+                        return _decrypt_repo_secret(row[0])
             except Exception:
-                # 列不存在时降级（兼容未迁移的库）
-                c.execute(
-                    "SELECT gitcode_webhook_token, github_webhook_token FROM managed_repos WHERE repo_key IN (?, ?) ORDER BY gitcode_webhook_token DESC LIMIT 1",
-                    (gc_key, gh_key)
-                )
-                row = c.fetchone()
-                _cols = 2
+                pass
+            return get_repo_credential_value(_pk, "webhook")
+        # 同时查 gitcode: 和 github: 前缀
+        gc_key = to_repo_key(full_name)  # 默认 gitcode:
+        gh_key = to_repo_key(full_name, provider="github")
+        try:
+            c.execute(
+                "SELECT webhook_secret, gitcode_webhook_token, github_webhook_token FROM managed_repos WHERE repo_key IN (?, ?) ORDER BY webhook_secret DESC LIMIT 1",
+                (gc_key, gh_key)
+            )
+            row = c.fetchone()
+        except Exception:
+            # 列不存在时降级（兼容未迁移的库）
+            c.execute(
+                "SELECT gitcode_webhook_token, github_webhook_token FROM managed_repos WHERE repo_key IN (?, ?) ORDER BY gitcode_webhook_token DESC LIMIT 1",
+                (gc_key, gh_key)
+            )
+            row = c.fetchone()
             if not row:
                 # S85/D60②：列冻结补漏——S82 后新仓凭据只在 rc
-                _kind = "rc"
-            elif _cols == 3:
-                # 优先 webhook_secret（路径 B），fallback 到 webhook_token（路径 A）
-                if row[0]:
-                    _kind, _raw = "secret", row[0]
-                else:
-                    _kind, _raw = "column", (row[2] or row[1] or "")
-            else:
-                _kind, _raw = "column", (row[1] or row[0] or "")
-    # ===== 锁外：解密 / rc 回落 =====
-    if _kind == "secret":
-        # Issue #5374 C1：读侧解密（历史明文原样返回；解不开按未配置 → 回落 rc）
-        _dec = _decode_webhook_secret(_raw)
-        if _dec:
-            return _dec
-        return get_repo_credential_value(_rc_key, "webhook") or ""
-    if _kind == "column":
+                _rc_w = get_repo_credential_value(gc_key, "webhook")  # D99 归一（平台由 repo_key 承载）
+                if _rc_w:
+                    return _rc_w
+                return ""
+            # N3：列值通道加密，读侧解密
+            return _decrypt_repo_secret(row[1] or row[0] or "")
+        if not row:
+            # S85/D60②：列冻结补漏（gitcode/github 侧）——S82 后新仓凭据只在 rc
+            _rc_w = get_repo_credential_value(gc_key, "webhook")  # D99 归一
+            if _rc_w:
+                return _rc_w
+            return ""
+        # 优先 webhook_secret（路径 B），fallback 到 webhook_token（路径 A）
+        webhook_secret = row[0] or ""
+        if webhook_secret:
+            return webhook_secret
+        # GitHub 仓库有 github_webhook_token，GitCode 有 gitcode_webhook_token
         # N3：列值通道加密，读侧解密；空值时 S85 列冻结补漏——rc 回落
-        _tok = _decrypt_repo_secret(_raw)
-        if _tok:
-            return _tok
-        return get_repo_credential_value(_rc_key, "webhook") or ""
-    return get_repo_credential_value(_rc_key, "webhook") or ""
-
-
-class RepoPrecheckError(RuntimeError):
-    """解绑前置检查（存在性校验）读库失败：可重试，不能折叠成 404「仓库未找到」。"""
-
-
-class RepoManagedRowDeleteError(RuntimeError):
-    """凭据已清、托管行删除失败（Issue #5464 复审 Informational-1）。
-
-    语义是「可重试的部分失败」，不能被当成 404「仓库未登记」——否则用户以为无事可做。
-    """
-
-
-class RepoCredentialCleanupError(RuntimeError):
-    """解绑时仓库级凭据清理失败（Issue #5464 复审 Required-1）。
-
-    单独成异常类型而不是返回 None：调用方需要把「凭据没清干净」和「仓库未找到」
-    分开报，后者是 404、前者是「保留了托管行、可重试」的可操作失败。
-    """
-
+        _tok = _decrypt_repo_secret(row[2] or row[1] or "")
+        if not _tok:
+            _tok = get_repo_credential_value(gc_key, "webhook")  # D99 归一
+        return _tok
 
 def remove_managed_repo(repo_key: str) -> dict | None:
     """删除仓库级托管行，返回被删除的记录（含 webhook_id）或 None；同时复位所有用户 is_join。
 
     R19.3.4: 删除仓库时清理 devops_agent_session 中的 token 字段。
-
-    Issue #5464：仓库级凭据（grape_t_repo_credentials）属于「托管身份」，解绑必须一起清。
-    顺序是**先清凭据、再删托管行**，且凭据清理失败直接 raise（fail-closed）：反过来
-    （先删行、凭据 best-effort）一旦中途失败就留下「托管行已删、rc 仍在」的分叉——
-    解绑接口此后一律 404，用户失去重试入口，重托管继续命中 source=rc 跳过邀请 → 403。
     """
     from src.kernel.repo_key import from_repo_key
-    # 0) 存在性校验前置、零副作用（复审 CS3-08）：没登记过的 repo_key 不得先清凭据，
-    #    否则调用方拿到 404「仓库未找到」时凭据其实已经不可逆地删了。
     try:
         with db_lock:
             c = _mg_db.cursor()
             c.execute("SELECT full_name, webhook_id FROM managed_repos WHERE repo_key=?", (repo_key,))
             row = c.fetchone()
-    except Exception as e:
-        log.warning(f"Remove managed repo precheck failed: {e}")
-        raise RepoPrecheckError(str(e)) from e
-    if not row:
-        return None
-    # 1) 先清仓库级凭据（bot+webhook 同行事务，CS3-08），跨库无法与 managed_repos 同事务
-    try:
-        from src.domains.insight import public as _insight_public
-        _insight_public.delete_repo_credentials(repo_key, ("bot", "webhook"))
-    except Exception as e:
-        log.warning(f"Remove repo credentials failed repo={repo_key}: {e}")
-        raise RepoCredentialCleanupError(str(e)) from e
-    # 2) 凭据已清干净，再删托管行
-    try:
-        with db_lock:
-            c = _mg_db.cursor()
+            if not row:
+                return None
             c.execute("DELETE FROM managed_repos WHERE repo_key=?", (repo_key,))
             c.execute("UPDATE user_repos SET is_join=0 WHERE repo_key=?", (repo_key,))
             # D101 方案三（T5）：解绑清理段删除——repo_gitcode_token/repo_github_token
@@ -3820,7 +3462,7 @@ def remove_managed_repo(repo_key: str) -> dict | None:
             return {"full_name": from_repo_key(repo_key), "webhook_id": row[1]}
     except Exception as e:
         log.warning(f"Remove managed repo failed: {e}")
-        raise RepoManagedRowDeleteError(str(e)) from e
+        return None
 
 def get_all_managed_repos() -> list[dict]:
     """Admin 用：获取所有托管记录（repo_key 带前缀，full_name 无前缀）"""
@@ -6765,19 +6407,17 @@ def _rebuild_webhook_url_for_provider(webhook_url: str, provider: str) -> str:
     return base.rstrip("/") + card.webhook_path
 
 def get_global_bot_token_for(provider: str) -> str:
-    """统一入口（F-C/Issue #5302）：任意平台的全局 bot token。
+    """统一入口（D15 抽象来源链）：任意平台的全局 bot token。
 
-    平台行 `bot_token_enc`（密文）是唯一可写事实；legacy meta / 种子文件只在
-    平台行为空时做一次「首次种子」回填（`_legacy_platform_bot_seed` 是本文件
-    唯一直接读 legacy 单值源的地方），此后业务读链不再依赖 meta。
+    meta key 按 provider 派生（与 VCSProvider.global_bot_meta_key 同模式）；
+    文件 fallback 仅存量两平台（历史迁移兼容）；config-only 平台走 meta。
     """
     _plat = _platform_bot_token(provider)
     if _plat:
         return _plat
-    legacy = _legacy_platform_bot_seed(provider, "token")
-    if legacy:
-        _backfill_platform_bot(provider, token=legacy)
-    return legacy
+    key = f"global_bot_{provider}_token"
+    # D110：种子文件按 provider 取值（不再限于 gitcode/github 两平台的历史字段名）
+    return _cached_get_meta(key, file_fallback_fn=lambda: _bot_seed_value(provider, "token"))
 
 #: 路径 A 全局 bot token 的来源标识（Issue #4351）
 #: `platform_row_undecryptable` 专指「平台行**有密文却解不开**」——与 `none`（三处皆空）
@@ -6794,8 +6434,6 @@ def global_bot_token_source(provider: str) -> str:
       2. `meta`         = meta `global_bot_<provider>_token` 有值；
       3. `file`         = 种子文件 `<provider>.token` 有值且迁移未完成窗口内生效；
       4. `none`         = 三处皆空 —— 路径 A 仓库必然无可用凭据。
-    第 2/3 档统一经 `_legacy_platform_bot_seed`（本文件唯一 legacy 读取点）判定，
-    本函数不再自行直读 meta/种子文件。
 
     第四档之前先判「有配置却拿不到」：平台行 `bot_token_enc` 有密文但解密失败时返回
     `platform_row_undecryptable`（复用 `global_bot_token_decrypt_failed` 的既有判据），
@@ -6810,10 +6448,11 @@ def global_bot_token_source(provider: str) -> str:
     try:
         if _platform_bot_token(provider):
             return "platform_row"
-        _legacy, _source = _legacy_platform_bot_seed(
-            provider, "token", use_cache=False, with_source=True)
-        if _source:
-            return _source
+        if get_meta_value(f"global_bot_{provider}_token"):
+            return "meta"
+        _migrated = get_meta_value("global_bot_token_migrated") == "1"
+        if not _migrated and _bot_seed_value(provider, "token"):
+            return "file"
         if global_bot_token_decrypt_failed(provider):
             return "platform_row_undecryptable"
     except Exception as e:
@@ -6822,26 +6461,45 @@ def global_bot_token_source(provider: str) -> str:
     return "none"
 
 def get_global_gitee_bot_username() -> str:
-    """兼容别名：平台行 → 卡默认（F-C 后不再直读 meta 单值源）。"""
-    return _platform_bot_username("gitee") or _card_bot_username("gitee")
+    """统一入口：DB meta 表读取（60s 缓存）。
 
+    扫雷⑦（中危②）：gitee 全局 bot username 单值源——与 token 链
+    get_global_bot_token_for("gitee")（meta 键 global_bot_gitee_token）同构，
+    单 bot 账号单值形态（参照 github，非 gitcode 多账号 pool）。
+    未配置返回空串（resolve_bot_username 回落卡 bot_identity）。
+    """
+    return _cached_get_meta("global_bot_gitee_username")
 
 def get_global_bot_usernames_for(provider: str) -> list[str]:
-    """按 provider 的 bot username 集合（self-loop 判定统一口径）。
+    """S87/D63：按 provider 的全局 bot username 集合（self-loop 判定统一口径）。
 
-    F-C（Issue #5302）：平台行 bot_username 是唯一可写事实；空时用卡文件
-    bot_username 作默认/首次种子（并回填平台行）。**不再回落跨平台 pool**——
-    把别家平台 bot 名当成本平台 bot 会造成漏派/串号（原 `_falls_back_to_pool`
-    分支已删除）。
+    github=独立 meta 键单值（global_bot_github_username）；gitee=专属单值
+    （global_bot_gitee_username，未配置回落 gitcode usernames 集合——存量
+    config-only 同源语义保持）；其余平台=gitcode usernames 集合。
+    D15 抽象不变量（test_guard_no_new_platform_branches）：按来源链/名单数据
+    派生，src/ 不得出现平台名 == 字面分支。
     """
-    username = _platform_bot_username(provider)
-    if username:
-        return [username]
-    username = _card_bot_username(provider)
-    if username:
-        _backfill_platform_bot(provider, username=username)
-        return [username]
+    _plat = _platform_bot_row(provider).get("username") or ""
+    if _plat:
+        return [_plat]
+    _src = GLOBAL_BOT_USERNAME_SOURCES.get(provider)
+    if _src is None:
+        return get_global_bot_usernames()
+    _vals = [u for u in _src() if u]
+    if _vals and provider in _BOT_USERNAME_SINGLE_VALUE_PROVIDERS:
+        return _vals[:1]
+    if _vals:
+        return _vals
+    # 单值源未配置：回落名单内平台走默认 pool（gitcode 同源语义），其余保持空
+    if provider in _BOT_USERNAME_FALLBACK_DEFAULT_POOL:
+        return get_global_bot_usernames()
     return []
+
+def _single(has_fallback: bool):
+    def _mark(fn):
+        fn._falls_back_to_pool = has_fallback
+        return fn
+    return _mark
 
 def _path_b_prefix_clause(provider: str) -> str:
     """D43/S63：路径 B 查询的 repo_key 前缀子句（目录派生）。
@@ -6897,15 +6555,10 @@ def get_webhook_secret_by_repo_key_any(full_name: str, provider: str = "") -> st
         with _uow() as session:
             if _rk:
                 # 串仓隔离：精确 repo_key 单查（不遍历其他平台行）
-                # Issue #5374 C1：kernel 层只做列映射（不引 domains 依赖），域内解密
-                _d_ws = _decode_webhook_secret(_mrr.get_webhook_secret(session, _rk) or "")
-                if _d_ws:
-                    return _d_ws
-                return ""
+                return _mrr.get_webhook_secret(session, _rk) or ""
             for d in _mrr.find_by_full_name_any_provider(session, full_name):
-                _d_ws = _decode_webhook_secret(d.webhook_secret or "")
-                if _d_ws:
-                    return _d_ws
+                if d.webhook_secret:
+                    return d.webhook_secret
     except Exception as e:
         log.warning(f"get_webhook_secret_by_repo_key_any ORM failed: {e}")
     return ""
@@ -6970,34 +6623,6 @@ def _encrypt_repo_secret(plaintext: str) -> str:
         return plaintext
     from src.domains.mgmt.auth.credential_crypto import encrypt
     return encrypt(plaintext)
-
-
-def _encode_webhook_secret(plain: str) -> str:
-    """Issue #5374 C1：`managed_repos.webhook_secret` **写侧**信封加密（空串直通）。
-
-    该列在本单被升格为验签单一事实源（直接参与 `X-Hub-Signature-256`），属可逆凭据
-    材料；同表平台 token 列早已走 `_encrypt_repo_secret`（N3 信封）。所有写入点
-    （add_managed_repo / set_managed_repo_webhook_secret / 全局换发）必须经本函数。
-    """
-    return _encrypt_repo_secret(plain or "")
-
-
-def _decode_webhook_secret(raw: str) -> str:
-    """Issue #5374 C1：`managed_repos.webhook_secret` **读侧**解密。
-
-    - 空串直通；无冒号即历史明文（`token_urlsafe(32)` 字符集不含冒号，信封必含两个），
-      因此**存量零迁移**可读；
-    - 解密失败（缺 kid / 坏信封）**fail-closed 返回空串**并告警，绝不把密文交给 HMAC：
-      那会让该仓投递全量 403 且日志里看不出原因。调用方据此按「未配置」回落。
-    """
-    if not raw:
-        return ""
-    try:
-        return _decrypt_repo_secret(raw)
-    except Exception as e:  # noqa: BLE001 - 验签读路径不得因密钥环问题抛错
-        log.warning(f"webhook_secret: decrypt failed, treated as unset "
-                    f"(kid missing or envelope broken): {type(e).__name__}")
-        return ""
 
 
 def _clear_repo_path_b_identity(rk: str):
@@ -7099,8 +6724,25 @@ _TASK_SERVICE_API_KEYS = {
     "a2a": "task_a2a_api_url",
 }
 
-# F-C（Issue #5302）：legacy 单值源 / 跨平台 pool 回落链已删除。
-# 平台行（grape_t_repo_platforms）是 bot 事实唯一来源；卡文件仅作默认/种子。
+_GLOBAL_BOT_FILE_FIELDS = {"gitcode": "gitcode_api_token", "github": "github_bot_token"}
+
+GLOBAL_BOT_USERNAME_SOURCES = {
+    "github": _single(has_fallback=False)(lambda: [get_global_github_bot_username()]),
+    "gitee": _single(has_fallback=True)(lambda: [get_global_gitee_bot_username()]),
+    "gitcode": get_global_bot_usernames,
+}
+
+# S87/D63：单值源平台 & 回落默认 pool——从 GLOBAL_BOT_USERNAME_SOURCES 的
+# 结构派生：callable 值=单值源；值属性 _falls_back_to_pool=True=未配置时回落
+# gitcode 池（github 独立键不回落，见 SOURCES 声明处的属性标记）。
+# 新增平台在 SOURCES 一处声明即被两个 frozenset 正确归类，零平台字面枚举。
+_BOT_USERNAME_SINGLE_VALUE_PROVIDERS = frozenset(
+    k for k, v in GLOBAL_BOT_USERNAME_SOURCES.items()
+    if hasattr(v, "_falls_back_to_pool"))
+
+_BOT_USERNAME_FALLBACK_DEFAULT_POOL = frozenset(
+    k for k, v in GLOBAL_BOT_USERNAME_SOURCES.items()
+    if callable(v) and getattr(v, "_falls_back_to_pool", False))
 
 
 def get_host_detail(repo_key: str) -> dict:
