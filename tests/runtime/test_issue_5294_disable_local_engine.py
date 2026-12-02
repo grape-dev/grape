@@ -421,12 +421,12 @@ class TestPipelineAutoPickGuard:
         assert "disable_recognize_local_engine" in reason
 
     def test_auto_pick_queries_consume_fragment(self):
-        """源级守卫：绑定内选机 + org 隔离两条查询都插入了排除片段（共 3 处）。"""
+        """源级守卫：绑定内选机 + org 隔离 + 智能推荐池共 4 处插入排除片段。"""
         import inspect
         from src.domains.runtime.pipeline import event_pipeline as ep
 
         src = inspect.getsource(ep.run_pipeline)
-        assert src.count("{_excl_local_5294}") == 3
+        assert src.count("{_excl_local_5294}") == 4
 
 
 class TestScenePrecheckSameCriterion:
@@ -456,3 +456,125 @@ class TestScenePrecheckSameCriterion:
 
         monkeypatch.setenv(ENV, "1")
         assert sp._available_engines([self._rows()[0]]) == []
+
+
+class TestFirstOnlineRuntimeBypass:
+    """F3（Required）：A2A ``engine_id=0`` 自动选机（first_online_runtime）不选本机行。
+
+    ``src/api/a2a_dispatch.py`` 的 auto/direct 兜底经 ``first_online_runtime()`` 选机后
+    直接在本机执行；开关开启后本机行已停止认领/执行，选中它即绕过「不识别本机引擎」。
+    """
+
+    def test_local_row_selected_when_off(self):
+        loc = _mk_engine("opencode", credential_id=0)
+        assert rt_public.first_online_runtime()[0] == loc
+
+    def test_local_row_skipped_when_on(self, monkeypatch):
+        _mk_engine("opencode", credential_id=0)
+        monkeypatch.setenv(ENV, "1")
+        assert rt_public.first_online_runtime() is None
+
+    def test_worker_row_kept_when_on(self, monkeypatch):
+        """排除本机行 ≠ 禁用自动选机：同名 worker 行仍可被选中。"""
+        cid = _mk_cred("worker-opencode")
+        worker = _mk_engine("opencode", credential_id=cid)
+        _mk_engine("opencode", credential_id=0)
+        monkeypatch.setenv(ENV, "1")
+        row = rt_public.first_online_runtime()
+        assert row and row[0] == worker
+
+    def test_a2a_empty_pick_reason_names_switch(self):
+        """源级守卫：A2A auto-select 空集文案随开关点明原因，不误报「机器掉线」。"""
+        import inspect
+        from src.api import a2a_dispatch as ad
+
+        src = inspect.getsource(ad)
+        assert "_local_engine_hidden_5294" in src
+        assert "本机直连引擎不参与派发" in src
+
+
+class TestSmartRecommendBroadcastPool:
+    """F3（Required）：智能推荐广播池排除本机行；无远端可认领时显式失败（不留 queued 黑洞）。"""
+
+    def test_pool_sql_excludes_local(self):
+        """源级守卫：opencode 池查询插入与自动选机同一排除片段。"""
+        import inspect
+        from src.domains.runtime.pipeline import event_pipeline as ep
+
+        src = inspect.getsource(ep.run_pipeline)
+        assert ("SELECT id FROM agent_runtimes WHERE name='opencode' \"" in src
+                or "name='opencode' " in src)
+        assert "AND status='online'{_excl_local_5294}" in src
+
+    def test_no_remote_online_engine_predicate(self, monkeypatch):
+        """开关关闭恒 False；开启且仅本机在线 → True；有远端在线 → False。"""
+        from src.domains.runtime.pipeline import event_pipeline as ep
+
+        _mk_engine("opencode", credential_id=0)
+        assert ep._no_remote_online_engine_5294() is False
+        monkeypatch.setenv(ENV, "1")
+        assert ep._no_remote_online_engine_5294() is True
+        cid = _mk_cred("worker-cred")
+        _mk_engine("codearts", credential_id=cid)
+        assert ep._no_remote_online_engine_5294() is False
+
+    def test_pool_black_hole_fails_instead_of_enqueue(self):
+        """源级守卫：无远端可认领 → failed + 明确 reason（不得落池等认领）。"""
+        import inspect
+        from src.domains.runtime.pipeline import event_pipeline as ep
+
+        src = inspect.getsource(ep.run_pipeline)
+        assert "_rec_no_claimant_5294" in src
+        assert "智能推荐任务无远端引擎可认领" in src
+
+
+class TestFailureWordingMentionsSwitch:
+    """Optional：开关态失败文案点明开关，不再只报「全部离线 / 请配置本机引擎」。"""
+
+    def test_pick_failure_reason_uses_single_source(self):
+        import inspect
+        from src.domains.runtime.pipeline import event_pipeline as ep
+
+        src = inspect.getsource(ep.run_pipeline)
+        assert "_fail_event(seq, _engine_unavailable_reason_5294())" in src
+
+    def test_scene_all_offline_reason_appends_switch(self):
+        import inspect
+        from src.domains.runtime.pipeline import event_pipeline as ep
+
+        src = inspect.getsource(ep.run_pipeline)
+        assert "_no_remote_online_engine_5294()" in src
+        assert "本机直连引擎不参与派发，请配置 worker 引擎后重派" in src
+
+    def test_scene_precheck_only_local_names_switch(self, monkeypatch):
+        from src.domains.runtime import scene_precheck as sp
+
+        loc = _mk_engine("opencode", credential_id=0)
+        cfg = sp._default_config()
+        problems: list = []
+        sp._check_engine_binding("coding", [loc], "scene-x", "grape-dev/grape",
+                                 set(), set(), cfg, problems)
+        # 开关关闭：本机行可用 → 预检通过，无问题项（现状不变）
+        assert problems == []
+
+        problems = []
+        monkeypatch.setenv(ENV, "1")
+        sp._check_engine_binding("coding", [loc], "scene-x", "grape-dev/grape",
+                                 set(), set(), cfg, problems)
+        assert problems and problems[0]["reason_code"] == "engine_all_offline"
+        assert "disable_recognize_local_engine" in problems[0]["message"]
+        assert "worker" in problems[0]["suggestion"]
+
+    def test_scene_precheck_offline_message_unchanged_for_worker_rows(self, monkeypatch):
+        """远端引擎真离线时保持原文案（不把开关塞进无关失败）。"""
+        from src.domains.runtime import scene_precheck as sp
+
+        cid = _mk_cred("worker-cred")
+        rid = _mk_engine("opencode", credential_id=cid, status="offline")
+        cfg = sp._default_config()
+        problems: list = []
+        monkeypatch.setenv(ENV, "1")
+        sp._check_engine_binding("coding", [rid], "scene-x", "grape-dev/grape",
+                                 set(), set(), cfg, problems)
+        assert problems and "全部离线或健康分不足" in problems[0]["message"]
+        assert "disable_recognize_local_engine" not in problems[0]["message"]
