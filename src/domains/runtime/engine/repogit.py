@@ -3122,6 +3122,17 @@ def _is_already_exists_collision(stderr: str) -> bool:
     return ("already exists" in text) or ("missing but locked worktree" in text)
 
 
+def _is_missing_registered_worktree(stderr: str) -> bool:
+    """Issue #5359：目录已缺失但登记仍存在（未 locked）时的 add 失败原文。
+
+    `git worktree add` 报 ``fatal: '<path>' is a missing but already registered
+    worktree; use 'add -f' to override, or 'prune'``。该错误与 `already exists`
+    / ``missing but locked`` 都不同：前者的恢复链走迁移+会话 gitdir 兜底，本形态
+    只需在仓库锁内 unlock（登记 locked 时）→ prune → 重放一次 add。
+    """
+    return "missing but already registered worktree" in (stderr or "").lower()
+
+
 def _session_git_config_args(repo_key: str, session: str, worktree: str) -> list:
     """会话 gitdir 的必要配置（工作区指向 + origin 凭据无关 URL）。"""
     return [
@@ -4064,6 +4075,67 @@ def prepare_worktree_target(repo_key: str, base: str, issue_dir: str,
     return out
 
 
+def _replay_worktree_add(base: str, issue_dir: str, branch: str, base_branch: str,
+                         branch_reused: bool, baseline_checkout: bool = False,
+                         token: str = ""):
+    """按首次 add 的同一口径重放一次（detach / --force 复用 / -b 新建）。"""
+    if baseline_checkout:
+        return _run_git(["-C", base, "worktree", "add", "--detach", issue_dir,
+                         f"origin/{base_branch}"], token=token)
+    if branch_reused:
+        return _run_git(["-C", base, "worktree", "add", "--force", issue_dir,
+                         branch], token=token)
+    return _run_git(["-C", base, "worktree", "add", issue_dir, "-b", branch,
+                     f"origin/{base_branch}"], token=token)
+
+
+def _recover_missing_registered_worktree(repo_key: str, issue_dir: str, base: str,
+                                         branch: str, base_branch: str,
+                                         branch_reused: bool,
+                                         baseline_checkout: bool = False,
+                                         token: str = "") -> dict:
+    """Issue #5359：`missing but already registered` 的建树自愈。
+
+    **调用方必须已持有 `_repo_lock(base)`**（与建树/清理同一临界区，prune 不得与
+    并发建树/清理竞争）。处置顺序：仅解锁**当前目标路径**的 locked 登记 → prune
+    回收失效登记 → **仅重放一次** add。重放仍失败则返回 ``ok=False``，由调用方按
+    原始 add 错误报错——真实冲突不进入循环，也不走会话 gitdir 兜底掩盖。
+
+    Returns:
+        ``{"ok": bool, "unlocked": bool, "pruned": int, "stderr": str}``
+    """
+    ctx = f"repo={repo_key or '-'} path={issue_dir}"
+    _ul = _unlock_worktree_registration(base, issue_dir, token=token)
+    if _ul.get("locked") and not _ul.get("unlocked"):
+        reason = (_ul.get("reason") or "git worktree unlock failed")[:200]
+        log.warning(f"repogit workspace.worktree_missing_registered_failed {ctx} "
+                    f"unlocked=false pruned=0 retried=0 reason={reason}")
+        return {"ok": False, "unlocked": False, "pruned": 0, "stderr": reason}
+    pruned = _prune_worktree_registrations(base, token=token)
+    if not baseline_checkout:
+        # 首次 `add -b` 在报 missing-registered 前可能已建出分支 ref；prune 后用
+        # `-b` 重放会撞同名分支。重放前重新核对分支是否已存在，存在则 --force 复用。
+        _br = _run_git(["-C", base, "show-ref", "--verify", "--quiet",
+                        f"refs/heads/{branch}"], token=token)
+        branch_reused = _br is not None and _br.returncode == 0
+    log.warning(f"repogit workspace.worktree_missing_registered_replay {ctx} "
+                f"locked={bool(_ul.get('locked'))} "
+                f"unlocked={bool(_ul.get('unlocked'))} pruned={pruned} "
+                f"branch_reused={branch_reused} retried=1")
+    r = _replay_worktree_add(base, issue_dir, branch, base_branch, branch_reused,
+                             baseline_checkout=baseline_checkout, token=token)
+    if r is not None and r.returncode == 0:
+        log.warning(f"repogit workspace.worktree_missing_registered_recovered {ctx} "
+                    f"pruned={pruned} retried=1")
+        return {"ok": True, "unlocked": bool(_ul.get("unlocked")),
+                "pruned": pruned, "stderr": ""}
+    stderr = ((r.stderr if r is not None else "git exec failed") or "")[:300]
+    log.warning(f"repogit workspace.worktree_missing_registered_failed {ctx} "
+                f"pruned={pruned} retried=1 stderr={stderr}")
+    return {"ok": False, "unlocked": bool(_ul.get("unlocked")),
+            "pruned": pruned, "stderr": stderr}
+
+
 def _recover_worktree_already_exists(repo_key: str, issue_dir: str, base: str,
                                       branch: str, base_branch: str,
                                       branch_reused: bool, token: str = "") -> bool:
@@ -4118,12 +4190,8 @@ def _recover_worktree_already_exists(repo_key: str, issue_dir: str, base: str,
             # 目标路径**解锁（未 locked 时是空操作），再 prune。
             _unlock_worktree_registration(base, issue_dir, token=token)
             _prune_worktree_registrations(base, token=token)
-            if branch_reused:
-                r = _run_git(["-C", base, "worktree", "add", "--force", issue_dir,
-                              branch], token=token)
-            else:
-                r = _run_git(["-C", base, "worktree", "add", issue_dir, "-b", branch,
-                              f"origin/{base_branch}"], token=token)
+            r = _replay_worktree_add(base, issue_dir, branch, base_branch,
+                                     branch_reused, token=token)
             if r is not None and r.returncode == 0:
                 if not _pre_absent:
                     _merge_collided_assets(backup, issue_dir)
@@ -5844,6 +5912,21 @@ def ensure_issue_worktree(repo_key: str, agent_type: str, issue_num, token: str 
                             stderr = ""
                         else:
                             stderr = (r.stderr if r is not None else "git exec failed") or ""
+                    # Issue #5359：目录已缺失但登记仍存在 → 仓库锁内 unlock→prune→重放一次。
+                    # 仍失败则保留**原始 add 错误**（不覆盖为自愈文本、不无限重试、不降级）。
+                    if stderr and _is_missing_registered_worktree(stderr):
+                        _heal = _recover_missing_registered_worktree(
+                            repo_key, issue_dir, base, branch, base_branch,
+                            _branch_reused, baseline_checkout=_baseline_checkout,
+                            token=token)
+                        if _heal.get("ok"):
+                            stderr = ""
+                        else:
+                            log.warning(
+                                f"repogit worktree add missing-registered self-heal "
+                                f"failed {repo_key} issue={issue_num} "
+                                f"agent={agent_type} task={task_id or '-'} "
+                                f"(keep original error)")
                     if stderr:
                         _record_worktree_failure(
                             repo_key,
