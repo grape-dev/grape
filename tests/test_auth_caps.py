@@ -18,6 +18,7 @@ from src.api.auth_caps import (
     AGENT_SELF, CAPABILITIES, INTERACTIVE_ONLY, PR_CREATE, REPO_MERGE, REPO_SESSION,
     REPO_PUSH, REVIEW_DECIDE, USER_SCOPE, has_capability, has_scope, is_api_key,
     is_internal, is_jwt_or_api_key, is_worker_or_api_key, is_worker_session,
+    session_can_write_repo,
 )
 from src.api.deps import require_jwt_only, require_no_session_token
 
@@ -152,6 +153,30 @@ def test_is_internal_and_is_api_key_helpers():
     assert is_internal(_user("jwt")) is False
     assert is_api_key(_user("api_key")) is True
     assert is_api_key(_user("session_token")) is False
+
+
+def _sess(auth_type: str = "session_token", repo_key: str = "gitcode:o/r") -> dict:
+    u = _user(auth_type)
+    u["repo_key"] = repo_key
+    return u
+
+
+def test_session_can_write_repo_matches_bound_repo():
+    """写侧仓库域判定：绑定仓、无前缀入参、大小写、接管会话都放行。"""
+    assert session_can_write_repo(_sess(), "gitcode:o/r") is True
+    assert session_can_write_repo(_sess(), "o/r") is True
+    assert session_can_write_repo(_sess(), "GITCODE:O/R") is True
+    assert session_can_write_repo(_sess("takeover"), "gitcode:o/r") is True
+
+
+def test_session_can_write_repo_fail_closed():
+    """跨仓、同名异 provider、空绑定、人类身份一律 False（不上抛、不默认放行）。"""
+    assert session_can_write_repo(_sess(), "gitcode:other/repo") is False
+    assert session_can_write_repo(_sess(), "github:o/r") is False
+    assert session_can_write_repo(_sess(repo_key=""), "gitcode:o/r") is False
+    assert session_can_write_repo(_sess(), "") is False
+    assert session_can_write_repo(_user("api_key"), "gitcode:o/r") is False
+    assert session_can_write_repo(None, "gitcode:o/r") is False
 
 
 def test_is_jwt_or_api_key_none_defaults_to_jwt():

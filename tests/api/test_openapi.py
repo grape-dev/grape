@@ -697,6 +697,8 @@ def test_x_token_scope_consistency():
                     "/api/issues/{owner}/{repo}": "post",
                     # skills upload（repo 技能上传会话可用）、详情与子技能（agent 运行时按需加载）为 dual
                     "/api/skills/upload": "post",
+                    # skills update（Issue #219 写口径对齐 upload：会话仅能更新其绑定仓库下的仓库技能）
+                    "/api/skills/by-id/{skill_id}/update": "post",
                     "/api/skills/by-id/{skill_id}": "get",
                     "/api/skills/{skill_id}/sub": "get",
                     # Issue 状态只读轮询（CLI wait 用）保持 dual
