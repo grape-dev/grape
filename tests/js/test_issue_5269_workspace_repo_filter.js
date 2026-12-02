@@ -132,4 +132,16 @@ ok(selectFn.includes('_renderRepoPickerList(sel)'), 'T7 选中后重绘弹层列
 ok((selectFn.match(/_renderRepoPickerList\(sel\)/g) || []).length >= 3,
    'T7 三条命中分支 + 兜底都重绘列表');
 
+// T8 无障碍/悬浮文案走 i18n（架构守护 D1）：title/aria-label 不得硬编码中文
+ok(/id="repoPickerBtn"[^>]*data-i18n-title="app\.repo\.select"/.test(html),
+   'T8 触发器 title 走 data-i18n-title');
+ok(/id="repoPickerPanel"[^>]*data-i18n-title="app\.repo\.select"/.test(html),
+   'T8 弹层 aria-label 走 data-i18n-title');
+ok(/id="repoSearchClear"[^>]*data-i18n-title="app\.repo\.search_clear"/.test(html),
+   'T8 清除搜索按钮走 data-i18n-title');
+const zh = JSON.parse(fs.readFileSync(path.join(SHELL, 'locales/zh/app.json'), 'utf8'));
+const en = JSON.parse(fs.readFileSync(path.join(SHELL, 'locales/en/app.json'), 'utf8'));
+ok(!!(zh.repo && zh.repo.search_clear) && !!(en.repo && en.repo.search_clear),
+   'T8 清除搜索词条 zh/en 双份存在');
+
 console.log(`PASS tests/js/test_issue_5269_workspace_repo_filter.js (${count} assertions)`);

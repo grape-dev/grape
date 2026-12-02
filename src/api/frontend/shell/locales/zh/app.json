@@ -377,7 +377,8 @@
     "search_placeholder": "搜索仓库名称",
     "no_match": "无匹配仓库",
     "org_project": "组织项目",
-    "provider_all": "全部"
+    "provider_all": "全部",
+    "search_clear": "清除搜索"
   },
   "toast": {
     "theme_switched_default": "已切换到默认风格",

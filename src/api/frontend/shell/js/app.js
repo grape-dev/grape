@@ -780,7 +780,14 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
   function _renderRepoProviderChips() {
     var wrap = $('repoProviderChips');
     if (!wrap) return;
-    var present = _providersOfRepoList(_sidebarReposAll);
+    // 与列表同作用域：来源标签只呈现当前组织作用域内真实可见的来源，
+    // 否则跨组织账号会看到「有该来源标签、筛选却是 0 条」（架构守护附加观察）。
+    var pool = _sidebarReposAll;
+    if (window.__orgsList && window.__orgsList.length) {
+      var _ctx = _orgContext();
+      pool = (pool || []).filter(function(r) { return _repoInOrgScope(r, _ctx); });
+    }
+    var present = _providersOfRepoList(pool);
     if (!present.length) { wrap.hidden = true; wrap.innerHTML = ''; return; }
     var order = (window.__REPO_PLATFORMS__ || [])
       .map(function(x) { return x && x.provider; })

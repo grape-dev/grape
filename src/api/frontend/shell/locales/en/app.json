@@ -377,7 +377,8 @@
     "search_placeholder": "Search repositories",
     "no_match": "No matching repositories",
     "org_project": "Organization project",
-    "provider_all": "All"
+    "provider_all": "All",
+    "search_clear": "Clear search"
   },
   "toast": {
     "theme_switched_default": "Switched to Default theme",
