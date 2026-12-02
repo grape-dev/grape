@@ -543,9 +543,12 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
   // 标签不再挂 data-i18n（避免被回写成占位），改在这里按新语言重算一次。
   window.addEventListener('grape:langchange', function() {
     try {
-      if (_sidebarReposAll && _sidebarReposAll.length) _paintSidebarRepoOptions();
-      else _syncRepoPickerTrigger();
-    } catch (_) {}
+      // 无条件重绘：select 的占位/“新增仓库托管”选项、chips 与列表都由 I18N.t 生成，
+      // 只 sync 标签会留下旧语言选项（空账号切 zh 时仍是 "Add new repository"）。
+      _paintSidebarRepoOptions();
+    } catch (_) {
+      _syncRepoPickerTrigger();
+    }
   });
   var _paintSelfHealDone = false;   // 下拉自检自愈只做一次
   var _sidebarEmptyConfirmed = false; // 账号确实 0 托管仓库（看门狗据此停止重试）
