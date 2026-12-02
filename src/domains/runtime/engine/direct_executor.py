@@ -618,7 +618,7 @@ def _execute_agent_inner(repo_key: str, seq: int, agent_type: str,
                 _fail_task(task_id, _wu_msg, exit_code=1)
             except Exception as _fte:
                 log.warning(f"Exec agent: fail_task for workspace unavailable failed: {_fte}")
-        _diag = {"code": "workspace_unavailable",
+        _diag = {"code": "workspace_unavailable", "phase": "workspace",
                  "agent_type": agent_type, "repo_key": repo_key,
                  "issue_number": str(_gnum), "reason": _wu_reason[:300]}
         if _wu_code:
@@ -720,7 +720,7 @@ def _execute_agent_inner(repo_key: str, seq: int, agent_type: str,
                     except Exception as _ge:
                         log.warning(f"Exec agent: mark delivery guard task failed failed: {_ge}")
                 _fail_event(seq, _msg, diag={
-                    "code": "delivery_baseline",
+                    "code": "delivery_baseline", "phase": "workspace",
                     "head_sha": _align.get("head_sha") or "",
                     "delivery_sha": _align.get("delivery_sha") or "",
                     "agent_type": agent_type, "repo_key": repo_key})
