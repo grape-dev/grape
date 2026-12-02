@@ -9817,7 +9817,9 @@ def _postcheck_seed_platform_bot_from_meta() -> None:
     - 每个平台行：meta 有 token/username 而平台行对应列仍为空 → 未播种到位；
     - 存在待播种 meta 值却没有 `platform_bot_seed_rollback_v1` 快照 → 缺回滚依据；
     - 快照可解析为 `{provider: {bot_username, bot_token_enc, meta_keys}}`，且不含
-      meta 明文令牌（只记迁移前平台行密文/空与键名，防二次泄露）。
+      meta 明文**令牌**（只记迁移前平台行密文/空与键名，防二次泄露）。用户名不在
+      扫描面：快照按设计就记录迁移前的平台行用户名，存量库上它与 meta 同值是常态
+      （202611170035 已播种），计入会永久误报。
     「幂等未重复写」由 fn 侧「平台行已有值不覆盖、快照已存在不重写」保证，
     本节只校验迁移后的收敛状态。
     """
@@ -9846,10 +9848,11 @@ def _postcheck_seed_platform_bot_from_meta() -> None:
             missing.append(f"{provider}.bot_token_enc")
         if username and not (cur_user or ""):
             missing.append(f"{provider}.bot_username")
+        # 只把令牌计入「明文」扫描：username 非敏感，且回滚快照按设计就要记录
+        # 迁移前的平台行用户名（存量库上它已由 202611170035 播种成与 meta 同值），
+        # 把 username 也塞进来会让每次启动都误报「快照复制了 meta 明文令牌」。
         if token:
             plaintexts.append(token)
-        if username:
-            plaintexts.append(username)
     if missing:
         raise RuntimeError(
             "202612020002 post_check 未收敛：平台行未按 meta 播种 "

@@ -47,6 +47,17 @@ _ACTION_BY_EVENT = {
     ISSUE_COMMENT: "comment",
 }
 
+# 同一 event_type 下仍需保留原动词的动作。
+# 规则表按 (event_type, action) 匹配，而 PR_OPENED 同时承载 open 与 reopen：
+# GitCode/GitLab 把 ``action=reopen`` 归一成 pull_request_opened，若再把动作折叠成
+# ``open``，reopen 就会命中 ``(pull_request_opened, open)=allow`` 而绕过
+# ``(pull_request_opened, reopen)=0`` 的拒绝项 —— 批次 1 承诺「不改判定语义」，
+# 因此这里对 reopen 保留原动词（GitHub 发的是 ``reopened``，不在保留集内，
+# 仍走 open，保持基线允许行为）。
+_PRESERVE_RAW_ACTIONS = {
+    PR_OPENED: ("reopen",),
+}
+
 # 事件族键别名（卡片动作词表可按 issue / pull_request 嵌套声明）
 _ISSUE_FAMILY_KEYS = ("issue", "issues", "issue_comment", "note")
 _PR_FAMILY_KEYS = ("pull_request", "pull_request_comment", "merge_request",
@@ -200,6 +211,9 @@ def build_canonical(provider: str, evt: dict, raw_action: str = "",
     canonical_body = first_path(payload, decl["webhook_body_paths"])
     canonical_content_key = first_path(payload, decl["webhook_content_key_paths"])
     canonical_action = _ACTION_BY_EVENT.get(event_type, raw_action)
+    if raw_action in _PRESERVE_RAW_ACTIONS.get(event_type, ()):
+        # 规则表按 (event_type, action) 匹配：可区分动作不得被折叠（见上表注释）
+        canonical_action = raw_action
 
     evt["type"] = event_type
     evt["canonical_event"] = event_type
