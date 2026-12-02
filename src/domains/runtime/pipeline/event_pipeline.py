@@ -2182,6 +2182,10 @@ def _issue_description_text(payload: dict) -> str:
     """
     if not isinstance(payload, dict):
         return ""
+    # D2/D3（Issue #5302）：归一化已产出 canonical_body，守卫优先读它。
+    canonical_body = payload.get("_canonical_body")
+    if canonical_body:
+        return str(canonical_body)
     oa = payload.get("object_attributes")
     if isinstance(oa, dict):
         desc = oa.get("description")
@@ -2219,11 +2223,14 @@ def resolve_issue_id(payload: dict) -> str:
     num = payload.get("issue_number", "")
     if num:
         return _norm_issue_id(num)
+    # D2/D3（Issue #5302）：对象族由归一化 canonical 出口判定（GitHub issue.pull_request /
+    # GitLab noteable_type / GitCode noteable_type）。PR 讨论的 issue.number 是 PR 号。
+    _family = payload.get("_canonical_object_family")
     # Issue 类事件（issue_comment 等）顶层 issue 对象。
     # GitHub PR 讨论的 issue.number 是 PR 号，不是 Issue 号（Issue #5302 A4）。
     obj = payload.get("issue", {})
     if isinstance(obj, dict):
-        if not obj.get("pull_request"):
+        if _family != "pr" and not obj.get("pull_request"):
             num = obj.get("number", obj.get("iid", ""))
             if num:
                 return _norm_issue_id(num)

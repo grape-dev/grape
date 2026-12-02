@@ -4771,6 +4771,78 @@ def _require_task_git_token(repo_key: str, user: dict) -> None:
         "settings_endpoint": "/api/settings/credentials"})
 
 
+def _internal_issue_trigger_contract(provider: str, owner: str, repo: str,
+                                    issue_num, title: str, assignee_login: str):
+    """内部同步触发（建单直调 run_pipeline）按**平台卡**构造载荷与事件头（D3）。
+
+    返回 (payload, headers)。payload 形态与对应平台真实 webhook 一致，使事件
+    ``source`` 记为真实 provider（此前 Gitee/GitLab 统一落 GitCode 头 → source=gitcode）。
+
+    - 专用后端（gitcode/github/gitlab）：沿用各自历史载荷形态；
+    - 纯配卡后端（gitee 等 GenericBackend）：按 ``card.webhook_dialect`` 取形态
+      （github_web=平铺 / gitee_v5=平铺 / gitlab_v4=嵌套 object_kind）。
+    """
+    from src.kernel.repo_key import parse_repo_key as _prk
+    _provider = provider or (_prk(f"{owner}/{repo}")[0] if owner or repo else "")
+    try:
+        from src.domains.runtime.vcs.platform_card import get_platform_card
+        _card = get_platform_card(_provider)
+    except Exception:
+        _card = None
+    _header_key = getattr(_card, "event_header", "") or f"X-{_provider.capitalize()}-Event"
+    _dialect = str(getattr(_card, "webhook_dialect", "") or "")
+
+    _user = {"login": assignee_login} if assignee_login else {}
+    # github_web：GitHub 平铺形态
+    if _dialect == "github_web":
+        payload = {
+            "action": "opened",
+            "issue": {"number": issue_num, "title": title, "user": _user},
+            "repository": {"full_name": f"{owner}/{repo}"},
+            "sender": dict(_user),
+        }
+        headers = {"Content-Type": "application/json", _header_key: "issues"}
+    elif _dialect == "gitlab_v4":
+        payload = {
+            "object_kind": "issue",
+            "object_attributes": {"iid": issue_num, "title": title, "action": "open"},
+            "project": {"path_with_namespace": f"{owner}/{repo}"},
+            "user": {"username": assignee_login} if assignee_login else {},
+        }
+        headers = {"Content-Type": "application/json", _header_key: "Issue Hook"}
+    else:
+        # gitee_v5：Gitee 真实 issue 载荷是平铺（action/issue/repository/sender）；
+        # GitCode 专用后端仍用 object_attributes 嵌套形态（其 backend 认该形态）。
+        try:
+            from src.domains.runtime.vcs.github import GitHubBackend as _GHB
+            from src.domains.runtime.vcs.dialects import GenericBackend as _GenericBackend
+            from src.domains.runtime.vcs.adapter import get_backend as _get_backend
+            _backend = _get_backend(_provider)
+        except Exception:
+            _backend = None
+        # GitHub 专用类与 github 方言的纯配卡后端都吃平铺载荷；GitCode 专用类
+        # 仍用 object_attributes 嵌套形态（其 backend 认该形态）。
+        if isinstance(_backend, (_GHB, _GenericBackend)):
+            payload = {
+                "action": "opened",
+                "issue": {"number": issue_num, "title": title, "user": _user},
+                "repository": {"full_name": f"{owner}/{repo}"},
+                "sender": dict(_user),
+            }
+            headers = {"Content-Type": "application/json", _header_key: "Issue Hook"}
+        else:
+            payload = {
+                "object_kind": "issue",
+                "object_attributes": {"iid": issue_num, "title": title, "action": "open"},
+                "project": {"path_with_namespace": f"{owner}/{repo}"},
+                "user": {"username": assignee_login} if assignee_login else {},
+            }
+            headers = {"Content-Type": "application/json", _header_key: "issue_opened"}
+    # Issue #453：内部同步触发标记（跳过台账判定——同步触发是我们自己要开工）
+    payload["_grape_internal_trigger"] = True
+    return payload, headers
+
+
 async def create_task_via_issue(body: TaskCreateBody, user: dict = Depends(get_current_user_or_api_key)):
     """Task Center 新建任务：同步在 GitCode 仓库创建 Issue，并按既有流程建档。
 
@@ -5527,29 +5599,10 @@ async def create_task_via_issue(body: TaskCreateBody, user: dict = Depends(get_c
             # Issue #343/#649: pipeline 创建人 = 创建者 external_login（_creator_login），
             # 与 assignee 解耦——不传 assignee 时创建人字段仍正确，不再回填 assignee
             _assign = _creator_login or ""
-            if _is_github:
-                _pipe_payload = {
-                    "action": "opened",
-                    # D102-O 同族收口：issue number 原生保形（gitee 等平台为字符串
-                    # ident，int() 强转会炸同步触发——实弹 IKTVZQ）；流水线进程内
-                    # ident 链已字符串化（D102-G），此处直传原生形态
-                    "issue": {"number": issue_num, "title": body.title.strip(),
-                              "user": {"login": _assign} if _assign else {}},
-                    "repository": {"full_name": f"{owner}/{rname}"},
-                    "sender": {"login": _assign} if _assign else {},
-                }
-                _pipe_headers = {"Content-Type": "application/json", "X-GitHub-Event": "issues"}
-                # Issue #453：内部同步触发标记（同 GitCode 分支，跳过台账判定）
-                _pipe_payload["_grape_internal_trigger"] = True
-            else:
-                _pipe_payload = {
-                    "object_kind": "issue",
-                    "object_attributes": {"iid": issue_num, "title": body.title.strip(),
-                                          "action": "open"},
-                    "project": {"path_with_namespace": f"{owner}/{rname}"},
-                    "user": {"username": _assign} if _assign else {},
-                }
-                _pipe_headers = {"Content-Type": "application/json", "X-Gitcode-Event": "issue_opened"}
+            # D3（Issue #5302）：内部同步触发按平台卡构造载荷/事件头——不再用
+            # 「GitHub vs 其余」二分（Gitee/GitLab 建单曾被记成 gitcode source）。
+            _pipe_payload, _pipe_headers = _internal_issue_trigger_contract(
+                _provider, owner, rname, issue_num, body.title.strip(), _assign)
             # Issue #453：建单直发同步触发——payload 为内部构造，非 webhook 回流。
             # 该 issue 已入台账（建单入账），台账检查会命中并拦掉这次触发；
             # _grape_internal_trigger 标记让读侧跳过台账判定（同步触发是我们自己要开工，

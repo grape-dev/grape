@@ -263,8 +263,11 @@ class GenericBackend(VcsBackend):
 
     def normalize(self, raw, event_header) -> dict:
         payload = self.decode_payload(raw)
-        return self.dialect.normalize(payload, event_header, self.card.provider,
+        evt = self.dialect.normalize(payload, event_header, self.card.provider,
                                       self.card.event_map_overrides)
+        from .canonical import build_canonical
+        return build_canonical(self.card.provider, evt,
+                               str(payload.get("action") or ""), card=self.card)
 
     def verify(self, headers: dict, raw_body: bytes, secret: str) -> "tuple[bool, str]":
         return self.dialect.verify(headers, raw_body, secret)

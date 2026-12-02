@@ -97,12 +97,24 @@ def _get_actor(payload: dict) -> str:
 
 
 def _resolve_action(payload: dict) -> str:
-    """从 payload 提取 action：优先 _raw_action（归一化后写入），其次 object_attributes.action。"""
-    action = payload.get("_raw_action", "")
+    """从 payload 提取 action（D2/D3，Issue #5302）。
+
+    归一化 canonical 出口产出 ``_canonical_action``（canonical 动词：open/update/
+    close/merge/reopen/comment）；守卫优先读它，其次兼容 ``_raw_action`` 与未归一
+    载荷的 ``object_attributes.action``。规则表按 canonical 存，平台动词在入口翻译。
+    """
+    if not isinstance(payload, dict):
+        return ""
+    action = payload.get("_canonical_action", "")
     if not action:
-        action_obj = (payload.get("object_attributes") or {}) if isinstance(payload, dict) else {}
+        action = payload.get("_raw_action", "")
+    if not action:
+        action_obj = payload.get("object_attributes") or {}
         action = str(action_obj.get("action") or "").lower() if isinstance(action_obj, dict) else ""
-    return action.lower()
+    if not action:
+        # GitHub 系顶层 action（未经归一化的原始载荷兜底）
+        action = str(payload.get("action") or "").lower()
+    return str(action).lower()
 
 
 def _resolve_changes(payload: dict) -> dict:

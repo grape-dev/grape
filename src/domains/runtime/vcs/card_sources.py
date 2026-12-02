@@ -45,6 +45,17 @@ from src.domains.runtime.vcs.card_contract import (
 )
 
 
+# D1（Issue #5302）：webhook 归一化声明位——表/契约整卡覆盖时，缺失即回落到
+# 文件卡声明（存量表行无这些列，升级不能因此静默丢失动作词表/正文路径）。
+_WEBHOOK_DECLARATION_FIELDS = (
+    "webhook_action_map",
+    "webhook_body_paths",
+    "webhook_content_key_paths",
+    "webhook_redact_keys",
+    "webhook_object_family_paths",
+)
+
+
 class PlatformCardSource(ABC):
     """一个平台卡来源（策略对象）：返回 {provider: 卡字段 raw}。"""
 
@@ -414,6 +425,14 @@ class PlatformCardAssembler:
                 merged[key] = base[key]
             else:
                 merged.pop(key, None)
+        # D1（Issue #5302）：归一化声明位是文件卡新增字段，存量表行没有这些列。
+        # 表/契约整卡覆盖时缺失即「未声明」——回落到文件卡声明，避免升级后
+        # 动作词表/正文路径静默丢失（与上面凭据列同一「显式声明优先」口径）。
+        for key in _WEBHOOK_DECLARATION_FIELDS:
+            value = merged.get(key)
+            undeclared = (key not in merged) or value is None or value == "" or value == ()
+            if undeclared and key in base:
+                merged[key] = base[key]
         return merged
 
     # ---- 2) 建卡（含非法回退） ----------------------------------------------

@@ -2503,10 +2503,13 @@ def _platform_bot_row(provider: str) -> dict:
     try:
         from sqlalchemy.orm import Session
 
-        from src.kernel.persistence.engine import get_engine
+        # E7（Issue #5302）：平台行归 mgmt 域；事件/worker 进程的主库是运行域库，
+        # 直接 get_engine() 查 grape_t_repo_platforms 会 1146 并被吞成「无平台行」。
+        # 跨域一律走域感知引擎（本域/单库回落主库，三库按 mgmt DSN）。
+        from src.kernel.persistence.engine import get_domain_engine
         from src.kernel.persistence.repositories_platform_object import RepoPlatformRepo
 
-        with Session(get_engine()) as s:
+        with Session(get_domain_engine("mgmt")) as s:
             row = RepoPlatformRepo.get(s, provider)
             if row is not None:
                 data = {
@@ -2604,10 +2607,11 @@ def get_global_bot_usernames() -> list[str]:
     try:
         from sqlalchemy.orm import Session
 
-        from src.kernel.persistence.engine import get_engine
+        # E7（Issue #5302）：平台行归 mgmt 域，事件进程须走域感知引擎才读得到。
+        from src.kernel.persistence.engine import get_domain_engine
         from src.kernel.persistence.repositories_platform_object import RepoPlatformRepo
 
-        with Session(get_engine()) as s:
+        with Session(get_domain_engine("mgmt")) as s:
             for _row in RepoPlatformRepo.list_all(s):
                 _u = getattr(_row, "bot_username", "") or ""
                 if _u and _u not in out:

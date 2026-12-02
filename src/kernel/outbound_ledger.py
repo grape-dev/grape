@@ -234,6 +234,11 @@ def extract_event_content_id(provider: str, payload: dict) -> str:
     """
     if not isinstance(payload, dict):
         return ""
+    # D2/D3（Issue #5302）：归一化已按平台卡 webhook_content_key_paths 产出内容键，
+    # 守卫优先读 canonical 字段，不再各分支自猜 comment.id / object_attributes.id。
+    _canonical = payload.get("_canonical_content_key")
+    if _canonical:
+        return str(_canonical)
     _oa = payload.get("object_attributes") if isinstance(payload.get("object_attributes"), dict) else {}
     _c = payload.get("comment") if isinstance(payload.get("comment"), dict) else {}
     return str(_c.get("id") or _oa.get("id") or "")
