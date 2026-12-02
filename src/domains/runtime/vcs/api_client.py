@@ -930,30 +930,33 @@ class VcsApiClient:
             data = {"description": body}
             if _title:
                 data["title"] = _title
-            return self._request("PUT", self._generic_path("", f"/issues/{issue_number}"),
-                                 data, timeout=timeout)
-        data = {"body": body}
-        if self._ability("issue_update_owner_path"):
-            data["repo"] = (self.repo if self._ability("issue_body_repo_bare")
-                            else f"{self.owner}/{self.repo}")
-            if not _title:
-                cur = self.get_issue(issue_number, timeout=timeout)
-                if isinstance(cur, dict) and "error" not in cur:
-                    _title = str(cur.get("title") or "").strip()
-            if _title:
-                data["title"] = _title
-            _resp = self._request(
-                "PATCH", f"/repos/{self.owner}/issues/{issue_number}", data,
-                form=getattr(card, "issue_write_form", "repo_path") == "owner_param",
-                timeout=timeout)
+            _resp = self._request("PUT", self._generic_path("", f"/issues/{issue_number}"),
+                                  data, timeout=timeout)
         else:
-            _resp = self._request(
-                "PATCH", self._generic_path(
-                    f"/repos/{self.owner}/{self.repo}/issues/{issue_number}",
-                    f"/issues/{issue_number}"),
-                data, timeout=timeout)
+            data = {"body": body}
+            if self._ability("issue_update_owner_path"):
+                data["repo"] = (self.repo if self._ability("issue_body_repo_bare")
+                                else f"{self.owner}/{self.repo}")
+                if not _title:
+                    cur = self.get_issue(issue_number, timeout=timeout)
+                    if isinstance(cur, dict) and "error" not in cur:
+                        _title = str(cur.get("title") or "").strip()
+                if _title:
+                    data["title"] = _title
+                _resp = self._request(
+                    "PATCH", f"/repos/{self.owner}/issues/{issue_number}", data,
+                    form=getattr(card, "issue_write_form", "repo_path") == "owner_param",
+                    timeout=timeout)
+            else:
+                _resp = self._request(
+                    "PATCH", self._generic_path(
+                        f"/repos/{self.owner}/{self.repo}/issues/{issue_number}",
+                        f"/issues/{issue_number}"),
+                    data, timeout=timeout)
         if isinstance(_resp, dict) and "error" not in _resp:
-            self._ledger("issue_meta", issue_number, issue_number)
+            # Issue #453：正文修改台账记 issue_edit（与 _patch_issue_body 同口径），
+            # 编辑回声按正文指纹对账；记 issue_meta 会漏对账。
+            self._ledger("issue_edit", issue_number, issue_number, body)
         return _resp
 
     # === Issue 关闭 ===
