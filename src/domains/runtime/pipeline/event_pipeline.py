@@ -2947,6 +2947,39 @@ def _promote_status_changed_new_issue(evt: dict, repo_key: str) -> bool:
     return True
 
 
+def _local_engine_hidden_5294() -> bool:
+    """Issue #5294：本机引擎识别是否已关闭（自动选机与失败原因共用的单一判定入口）。"""
+    from src.domains.runtime.engine.engine_select import disable_recognize_local_engine
+    return disable_recognize_local_engine()
+
+
+def _auto_pick_excl_local_sql_5294(hidden: bool | None = None) -> str:
+    """Issue #5294：engine_id=0 自动选机 SQL 排除本机直连行（credential_id=0）的片段。
+
+    开关关闭 → 空串（SQL 与现状逐字一致，默认零行为变化）；开关开启 → 追加谓词，
+    使自动选机选不到本机行，由调用方走显式 engine_unavailable，不回退本机行。
+    ``hidden`` 由调用方一次判定后传入，避免同一处反复读配置文件。
+    """
+    if hidden is None:
+        hidden = _local_engine_hidden_5294()
+    return " AND credential_id<>0" if hidden else ""
+
+
+def _engine_unavailable_reason_5294(hidden: bool | None = None) -> str:
+    """Issue #5294：engine_unavailable 的显式原因。
+
+    开关开启时必须点明「本机引擎不参与派发」，否则用户按原提示去配本机引擎，
+    拿到的仍是同一个空池（原因与结果不符）。
+    """
+    if hidden is None:
+        hidden = _local_engine_hidden_5294()
+    msg = "无可用引擎（engine_unavailable），请配置仓库/全局/本机引擎"
+    if hidden:
+        msg += ("；本机引擎识别已关闭（disable_recognize_local_engine），本机直连引擎"
+                "不参与派发，若需该机算力请以 worker 方式注册接入")
+    return msg
+
+
 def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
                  repo_key_override: str = "", replay: bool = False) -> dict:
     """事件处理管道入口：归一化 → 路由 → 存储 → 返回结果
@@ -4490,6 +4523,13 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
         return result
     # engine_id=0：plugin direct/auto 兜底 → 自动选一个本机在线引擎执行
     if not engine_id:
+        # Issue #5294：开关开启（不识别本机引擎）→ 自动选机一律排除本机直连行
+        # （credential_id=0）。执行侧 local_claimer 在开关开启时已停止认领，选中本机行
+        # 只会把任务留在 queued（无人认领的黑洞）；与读路径同源，选不到即走显式
+        # engine_unavailable 失败，不回退本机行、不静默改派。
+        _local_off_5294 = _local_engine_hidden_5294()
+        _excl_local_5294 = _auto_pick_excl_local_sql_5294(_local_off_5294)
+        _no_engine_msg_5294 = _engine_unavailable_reason_5294(_local_off_5294)
         # Issue #253 改动4：有显式绑定时 direct 自动选机只允许在绑定集合内挑（宁失败不跑飞）。
         # 原行为：全站 online/healthy 查询（opencode>codearts>其他），hermes 等池外引擎可被选中。
         _pool_ids_253 = []
@@ -4515,7 +4555,7 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
                     _ph253 = ",".join("?" * len(_pool_ids_253))
                     _c.execute(
                         f"SELECT id, name FROM agent_runtimes WHERE status='online' AND healthy=1 "
-                        f"AND id IN ({_ph253}) "
+                        f"AND id IN ({_ph253}){_excl_local_5294} "
                         f"ORDER BY CASE name WHEN 'opencode' THEN 0 WHEN 'codearts' THEN 1 ELSE 2 END LIMIT 1",
                         tuple(_pool_ids_253))
                     _row = _c.fetchone()
@@ -4534,7 +4574,9 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
                                     skill_path, skill_id, evt, issue_id, runtime_id or 0,
                                     pool_engine_source=_pool_source)
                 _fail_event(seq, f"场景绑定的引擎（{', '.join(sorted(set(_bind_names_253)))}）"
-                                 f"全部不可用，direct 模式无法选机（Issue #253）")
+                                 f"全部不可用，direct 模式无法选机（Issue #253）"
+                                 + ("；本机引擎识别已关闭（disable_recognize_local_engine），"
+                                    "本机直连引擎不参与派发" if _local_off_5294 else ""))
                 return result
         else:
             # 无绑定（空 pool）→ 原全站自动选机行为不变
@@ -4557,10 +4599,10 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
                     _is_personal = is_org_personal(_mr_org_id) if _mr_org_id else True
                     if _mr_org_id and not _is_personal:
                         # 非个人组织：只选 org_id 匹配的引擎（不含 global org_id=0）
-                        _c.execute("SELECT id, name FROM agent_runtimes WHERE status='online' AND healthy=1 AND org_id=? ORDER BY CASE name WHEN 'opencode' THEN 0 WHEN 'codearts' THEN 1 ELSE 2 END LIMIT 1", (_mr_org_id,))
+                        _c.execute(f"SELECT id, name FROM agent_runtimes WHERE status='online' AND healthy=1{_excl_local_5294} AND org_id=? ORDER BY CASE name WHEN 'opencode' THEN 0 WHEN 'codearts' THEN 1 ELSE 2 END LIMIT 1", (_mr_org_id,))
                     else:
                         # 个人组织/无组织：选 org_id=0 的本机引擎（兼容全局）
-                        _c.execute("SELECT id, name FROM agent_runtimes WHERE status='online' AND healthy=1 AND (org_id=0 OR org_id=?) ORDER BY CASE name WHEN 'opencode' THEN 0 WHEN 'codearts' THEN 1 ELSE 2 END LIMIT 1", (_mr_org_id,))
+                        _c.execute(f"SELECT id, name FROM agent_runtimes WHERE status='online' AND healthy=1{_excl_local_5294} AND (org_id=0 OR org_id=?) ORDER BY CASE name WHEN 'opencode' THEN 0 WHEN 'codearts' THEN 1 ELSE 2 END LIMIT 1", (_mr_org_id,))
                     _row = _c.fetchone()
                 log.info(f"Pipeline: engine query done, row={_row}, seq={seq}")
                 if _row:
@@ -4572,14 +4614,14 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
                     _create_failed_task(repo_key, seq, agent_type, backend or "", skill_name,
                                         skill_path, skill_id, evt, issue_id, runtime_id or 0,
                                         pool_engine_source=_pool_source)
-                    _fail_event(seq, "无可用引擎（engine_unavailable），请配置仓库/全局/本机引擎")
+                    _fail_event(seq, _no_engine_msg_5294)
                     return result
             except Exception as _e:
                 log.warning(f"Pipeline: auto-select engine failed: {_e}")
                 _create_failed_task(repo_key, seq, agent_type, backend or "", skill_name,
                                     skill_path, skill_id, evt, issue_id, runtime_id or 0,
                                     pool_engine_source=_pool_source)
-                _fail_event(seq, "无可用引擎（engine_unavailable），请配置仓库/全局/本机引擎")
+                _fail_event(seq, _no_engine_msg_5294)
                 return result
     try:
         # Issue #372 §12.7: dispatch 段包 try/except，异常时 _fail_event 释放 guard

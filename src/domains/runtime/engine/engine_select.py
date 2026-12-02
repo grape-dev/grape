@@ -1690,6 +1690,17 @@ def pick_engine(repo_key: str, agent_type: str, fallback_runtime_id: int = 0,
             return None     # 集合存在但无健康成员 → engine_unavailable
     # engine_runtime_ids 为空 → 回退会话主引擎（legacy）
     if fallback_runtime_id:
+        # Issue #5294：开关开启（不识别本机引擎）时，回退目标若是本机直连行
+        # （credential_id=0）则不可派发——执行侧 local_claimer 已停止认领，派给它
+        # 等于把任务送进无人认领的黑洞（queued 而非显式失败）。此处与读路径同源
+        # 判定：_engines_by_ids 在开关开启时已剔除本机行，命中空集即返回 None，
+        # 由调用方按 engine_unavailable 显式失败；不回退、也不静默改派其它引擎。
+        if not local_engine_recognition_enabled(cfg) and not _engines_by_ids(
+                [int(fallback_runtime_id)], repo, cfg):
+            _log_pick_decision("fallback", selected=None,
+                               reason="fallback_runtime_id_local_engine_hidden",
+                               members=all_members)
+            return None
         _log_pick_decision("fallback", selected=int(fallback_runtime_id),
                            reason="fallback_runtime_id", members=all_members)
         return int(fallback_runtime_id)
