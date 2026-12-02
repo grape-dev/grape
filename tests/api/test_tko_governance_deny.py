@@ -169,6 +169,37 @@ def test_session_token_governance_write_is_denied(monkeypatch):
     assert calls == ["denied"]
 
 
+def test_governance_denied_detail_is_actionable_for_issue_metadata():
+    """Issue #5307：403 文案必须点名 Issue 元数据/里程碑写，并给出降级路径。"""
+    detail = gra._governance_denied_detail()
+    assert detail["error_code"] == "takeover_governance_denied"
+    assert "labels/assignee/milestone_id" in detail["denied_writes"]
+    assert "里程碑创建/更新" in detail["denied_writes"]
+    assert "grape git-repo milestones" in detail["degradation"]
+    assert "评论建议" in detail["degradation"]
+    assert "grape_" in detail["message"]
+
+
+@pytest.mark.parametrize("method,path,body", [
+    ("PATCH", "/api/git-repo/example-user/demo/issues/1",
+     {"labels": "bug,P1", "assignee": "grape_bot"}),
+    ("PATCH", "/api/git-repo/example-user/demo/issues/1", {"milestone_id": 3}),
+    ("POST", "/api/git-repo/example-user/demo/milestones", {"title": "v1.0"}),
+])
+def test_session_token_issue_metadata_writes_return_actionable_403(method, path, body):
+    """Issue #5307：会话 token 的 labels/assignee/milestone 与里程碑创建稳定 403。"""
+    app.dependency_overrides[gra.get_current_user_or_api_key] = lambda: dict(_SESSION_USER)
+    app.dependency_overrides[gra._provider] = lambda: "gitcode"
+    try:
+        r = _client.request(method, path, json=body)
+    finally:
+        app.dependency_overrides.clear()
+    assert r.status_code == 403, r.text
+    detail = r.json()["detail"]
+    assert detail["error_code"] == "takeover_governance_denied"
+    assert "grape git-repo milestones" in detail["degradation"]
+
+
 def test_user_merge_resolves_user_token(monkeypatch):
     """人合入通道：USER_SCOPE 用本人 token，不回落 bot token。"""
     monkeypatch.setattr(
