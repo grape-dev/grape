@@ -172,10 +172,18 @@ def _read_health_scores(runtime_ids: list[int]) -> dict[int, int]:
         return {int(r[0]): int(r[1] or 0) for r in c.fetchall()}
 
 def _available_engines(rows: list[dict]) -> list[dict]:
-    """按派发链路同一把尺子判定可用：status/心跳 + 健康分阈值（只读）。"""
+    """按派发链路同一把尺子判定可用：本机引擎隐藏判据 + status/心跳 + 健康分阈值（只读）。
+
+    Issue #5294：开关开启（不识别本机引擎）时，本机直连行（``credential_id=0``）与派发池
+    一样不参与可用性判定——否则同一场景预检通过、实际派发空池，预检结论与派发结果相反。
+    过滤点复用 ``engine_select.hide_local_engine``（单一真源），不另立判据。
+    """
     if not rows:
         return []
-    from src.domains.runtime.engine.engine_select import _health_ok
+    from src.domains.runtime.engine.engine_select import _health_ok, hide_local_engine
+    rows = [r for r in rows if not hide_local_engine(r)]
+    if not rows:
+        return []
     healthy = [r for r in rows if _health_ok(r)]
     if not healthy:
         return []
