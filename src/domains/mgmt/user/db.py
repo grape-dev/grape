@@ -2524,15 +2524,39 @@ def global_bot_token_decrypt_failed(provider: str) -> bool:
         return True
 
 
-def _legacy_platform_bot_seed(provider: str, kind: str) -> str:
+def _legacy_platform_bot_seed(provider: str, kind: str, *,
+                              use_cache: bool = True,
+                              with_source: bool = False) -> str | tuple[str, str]:
     """F-C：legacy 单值源（meta → 种子文件）的**唯一**读取点。
 
     只用于把历史值一次性回填到平台行（首次种子）。平台行是唯一可写事实；
     业务读取一律经 `get_global_bot_token_for` / `get_global_bot_usernames_for`。
+
+    `with_source=True` 供 `global_bot_token_source` 归因：同时返回 `(value, source)`，
+    source 为 `meta` / `file` / `""`（空值），语义与旧实现一致。归因路径
+    `use_cache=False` 直读当次 meta/种子文件，避免 60s 缓存窗口把来源判错；
+    `_cached_get_meta` 仍只在本函数内调用（业务读取路径）。
     """
     key = f"global_bot_{provider}_{'token' if kind == 'token' else 'username'}"
-    return _cached_get_meta(
-        key, file_fallback_fn=lambda: _bot_seed_value(provider, kind))
+    if use_cache and not with_source:
+        return _cached_get_meta(
+            key, file_fallback_fn=lambda: _bot_seed_value(provider, kind))
+    value = get_meta_value(key) or ""
+    source = ""
+    if value:
+        source = "meta"
+    else:
+        try:
+            migrated = get_meta_value("global_bot_token_migrated") == "1"
+        except Exception:
+            migrated = False
+        if not migrated:
+            value = _bot_seed_value(provider, kind) or ""
+            if value:
+                source = "file"
+    if with_source:
+        return value, source
+    return value
 
 
 def _backfill_platform_bot(provider: str, *, token: str = "", username: str = "") -> None:
@@ -6418,6 +6442,8 @@ def global_bot_token_source(provider: str) -> str:
       2. `meta`         = meta `global_bot_<provider>_token` 有值；
       3. `file`         = 种子文件 `<provider>.token` 有值且迁移未完成窗口内生效；
       4. `none`         = 三处皆空 —— 路径 A 仓库必然无可用凭据。
+    第 2/3 档统一经 `_legacy_platform_bot_seed`（本文件唯一 legacy 读取点）判定，
+    本函数不再自行直读 meta/种子文件。
 
     第四档之前先判「有配置却拿不到」：平台行 `bot_token_enc` 有密文但解密失败时返回
     `platform_row_undecryptable`（复用 `global_bot_token_decrypt_failed` 的既有判据），
@@ -6432,11 +6458,10 @@ def global_bot_token_source(provider: str) -> str:
     try:
         if _platform_bot_token(provider):
             return "platform_row"
-        if get_meta_value(f"global_bot_{provider}_token"):
-            return "meta"
-        _migrated = get_meta_value("global_bot_token_migrated") == "1"
-        if not _migrated and _bot_seed_value(provider, "token"):
-            return "file"
+        _legacy, _source = _legacy_platform_bot_seed(
+            provider, "token", use_cache=False, with_source=True)
+        if _source:
+            return _source
         if global_bot_token_decrypt_failed(provider):
             return "platform_row_undecryptable"
     except Exception as e:
