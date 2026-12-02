@@ -3902,7 +3902,8 @@ function loadEngineMeta() {
     var list = (Array.isArray(window.__OAUTH_PROVIDERS__) && window.__OAUTH_PROVIDERS__.length)
       ? window.__OAUTH_PROVIDERS__
       : [];
-    return list.filter(function(p) { return p && p.provider; }).map(function(p) {
+    // Issue #5297：只列已配置渠道（configured=false 的渠道未接登录，选了也无法提交）。
+    return list.filter(function(p) { return p && p.provider && p.configured !== false; }).map(function(p) {
       return '<option value="' + _esc(p.provider) + '">' + _esc(p.name || p.provider) + '</option>';
     }).join('');
   }
@@ -3918,7 +3919,7 @@ function openBetaApply() {
       <div style="background:var(--c,#fff);border-radius:16px;padding:32px;width:480px;max-width:90vw;box-shadow:0 12px 48px rgba(0,0,0,0.15);max-height:90vh;overflow-y:auto">
         <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:20px">
           <h2 style="font-size:20px;font-weight:600">${I18N.t('app.login.beta_form_title')}</h2>
-          <span onclick="document.getElementById('betaApplyModal').remove()" style="cursor:pointer;font-size:20px;color:var(--t3,#86868b);line-height:1">×</span>
+          <span onclick="app.closeBetaApply()" style="cursor:pointer;font-size:20px;color:var(--t3,#86868b);line-height:1">×</span>
         </div>
         <div style="font-size:13px;font-weight:600;color:var(--t2,#5b667b);margin-bottom:10px;padding-bottom:6px;border-bottom:1px solid var(--b,#f0f1f5)">${I18N.t('app.login.beta_form_basic_info')}</div>
         <div style="display:flex;flex-direction:column;gap:12px">
@@ -3931,6 +3932,7 @@ function openBetaApply() {
           <div>
             <label style="display:block;font-size:12px;color:var(--t2,#5b667b);margin-bottom:4px">${I18N.t('app.login.beta_form_username')}</label>
             <input id="betaAccountName" type="text" placeholder="${I18N.t('app.login.beta_form_username_placeholder')}" style="width:100%;padding:10px 12px;border:1px solid var(--b,#e3e6ee);border-radius:8px;font-size:13px;background:var(--c,#fff);color:var(--t1,#1d1d1f);outline:none">
+            <div id="betaAccountHint" style="font-size:11px;margin-top:4px"></div>
           </div>
           <div>
             <label style="display:block;font-size:12px;color:var(--t2,#5b667b);margin-bottom:4px">${I18N.t('app.login.beta_form_email')}</label>
@@ -4080,19 +4082,133 @@ function openBetaApply() {
         window.__OAUTH_PROVIDERS__ = list;
         sel.innerHTML = _betaPlatformOptionsHtml();
         if (list.some(function(p) { return p.provider === cur; })) sel.value = cur;
+        _baScheduleAccountCheck();
       }).catch(function() { /* 保留兜底两项 */ });
     }
     // Issue #205: 移除遮罩点击关闭逻辑，仅通过 × 按钮关闭；表单数据 sessionStorage 持久化
     _baRestoreForm();
+    // Issue #5297：打开即对已恢复/预填的账号做一次存在性探测
+    _baAccountCheckStatus = '';
+    _baRenderAccountHint();
+    _baScheduleAccountCheck();
     // Issue #4481：系统邮件配置状态决定是否要求申请邮箱验证码（后端仍二次把关）
     _betaInitEmailCode();
-    overlay.addEventListener('input', _baSaveForm);
-    overlay.addEventListener('change', _baSaveForm);
+    overlay.addEventListener('input', function(ev) {
+      _baSaveForm();
+      if (ev.target && (ev.target.id === 'betaAccountName' || ev.target.id === 'betaPlatform')) _baScheduleAccountCheck();
+    });
+    overlay.addEventListener('change', function(ev) {
+      _baSaveForm();
+      if (ev.target && (ev.target.id === 'betaAccountName' || ev.target.id === 'betaPlatform')) _baScheduleAccountCheck();
+    });
   }  var _baIdentity = '';
   var _BA_FORM_KEY = 'beta_apply_form';
   // Issue #4481：null=未知（不阻塞提交，交给后端判定）、true=已配置、false=未配置
   var _baEmailConfigured = null;
   var _baCodeCooldown = null;
+  // Issue #5297：账号存在性探测状态（'' 未探测 / checking / found / not_found / unknown）。
+  // 仅 not_found 禁用「申请」；unknown（超时/429/无匿名端点，如华为）fail-open 不禁用。
+  var _baAccountCheckStatus = '';
+  var _baAccountCheckTimer = null;
+  var _baAccountCheckWatchdog = null;
+  var _baAccountCheckSeq = 0;
+  // 提交进行中标志：探测在提交返回前落地时不得把按钮重新启用（重复提交竞态）。
+  var _baSubmitting = false;
+
+  // 关闭弹窗时清掉探测防抖/超时与在途序号，避免关闭后回调再改状态。
+  function closeBetaApply() {
+    if (_baAccountCheckTimer) { clearTimeout(_baAccountCheckTimer); _baAccountCheckTimer = null; }
+    if (_baAccountCheckWatchdog) { clearTimeout(_baAccountCheckWatchdog); _baAccountCheckWatchdog = null; }
+    _baAccountCheckSeq++;
+    _baAccountCheckStatus = '';
+    _baSubmitting = false;
+    var modal = document.getElementById('betaApplyModal');
+    if (modal) modal.remove();
+  }
+
+  function _baPlatformName(provider) {
+    var list = (Array.isArray(window.__OAUTH_PROVIDERS__) && window.__OAUTH_PROVIDERS__.length)
+      ? window.__OAUTH_PROVIDERS__
+      : [];
+    for (var i = 0; i < list.length; i++) {
+      if (list[i] && list[i].provider === provider) return list[i].name || provider;
+    }
+    return provider;
+  }
+
+  function _baRenderAccountHint() {
+    var hint = document.getElementById('betaAccountHint');
+    if (hint) {
+      var platEl = document.getElementById('betaPlatform');
+      var st = _baAccountCheckStatus;
+      if (st === 'not_found') {
+        hint.style.color = 'var(--r,#dc2828)';
+        hint.textContent = I18N.t('app.login.beta_account_not_found',
+          { platform: _baPlatformName(platEl ? platEl.value : '') });
+      } else if (st === 'checking') {
+        hint.style.color = 'var(--t3,#86868b)';
+        hint.textContent = I18N.t('app.login.beta_account_checking');
+      } else if (st === 'unknown') {
+        hint.style.color = 'var(--t3,#86868b)';
+        hint.textContent = I18N.t('app.login.beta_account_check_unknown');
+      } else {
+        hint.textContent = '';
+      }
+    }
+    var btn = document.getElementById('betaSubmitBtn');
+    if (btn) {
+      var busy = _baSubmitting || _baAccountCheckStatus === 'checking' || _baAccountCheckStatus === 'not_found';
+      btn.disabled = busy;
+      btn.style.opacity = busy ? '0.6' : '';
+      btn.style.cursor = busy ? 'not-allowed' : 'pointer';
+    }
+  }
+
+  // Issue #5297 探测契约常量：与 BetaApply.vue 的 ACCOUNT_CHECK_* 同名同值（契约测试锁死）。
+  var _BA_ACCOUNT_CHECK_DEBOUNCE_MS = 600;
+  var _BA_ACCOUNT_CHECK_TIMEOUT_MS = 5000;
+  var _BA_ACCOUNT_CHECK_PATH = '/settings/beta-apply/check-account';
+
+  // 探测失败/网络异常一律按 unknown 处理（fail-open），不阻断申请。
+  function _baScheduleAccountCheck() {
+    if (_baAccountCheckTimer) clearTimeout(_baAccountCheckTimer);
+    if (_baAccountCheckWatchdog) clearTimeout(_baAccountCheckWatchdog);
+    var platEl = document.getElementById('betaPlatform');
+    var nameEl = document.getElementById('betaAccountName');
+    var type = platEl ? platEl.value : '';
+    var name = nameEl ? nameEl.value.trim() : '';
+    var seq = ++_baAccountCheckSeq;
+    if (!type || !name) {
+      _baAccountCheckStatus = '';
+      _baRenderAccountHint();
+      return;
+    }
+    _baAccountCheckStatus = 'checking';
+    _baRenderAccountHint();
+    _baAccountCheckTimer = setTimeout(function() {
+      // 网络挂起兜底：5s 未返回按 unknown 放行，避免 checking 永久禁用按钮。
+      _baAccountCheckWatchdog = setTimeout(function() {
+        if (seq !== _baAccountCheckSeq) return;
+        _baAccountCheckSeq++;
+        _baAccountCheckStatus = 'unknown';
+        _baRenderAccountHint();
+      }, _BA_ACCOUNT_CHECK_TIMEOUT_MS);
+      API.post(_BA_ACCOUNT_CHECK_PATH, { accountType: type, accountName: name })
+        .then(function(d) {
+          if (_baAccountCheckWatchdog) { clearTimeout(_baAccountCheckWatchdog); _baAccountCheckWatchdog = null; }
+          if (seq !== _baAccountCheckSeq) return;
+          var st = d && d.status ? d.status : 'unknown';
+          _baAccountCheckStatus = (st === 'found' || st === 'not_found') ? st : 'unknown';
+          _baRenderAccountHint();
+        })
+        .catch(function() {
+          if (_baAccountCheckWatchdog) { clearTimeout(_baAccountCheckWatchdog); _baAccountCheckWatchdog = null; }
+          if (seq !== _baAccountCheckSeq) return;
+          _baAccountCheckStatus = 'unknown';
+          _baRenderAccountHint();
+        });
+    }, _BA_ACCOUNT_CHECK_DEBOUNCE_MS);
+  }
 
   function _baShowCodeWrap(show) {
     var wrap = document.getElementById('betaCodeWrap');
@@ -4333,6 +4449,9 @@ function openBetaApply() {
     var phone = (document.getElementById('betaPhone')||{}).value ? document.getElementById('betaPhone').value.trim() : '';
     var reason = document.getElementById('betaReason').value.trim();
     if (!accountName) { showToast(I18N.t('app.login.beta_username_required')); return; }
+    // Issue #5297：探测明确判定账号不存在时不允许提交（服务端另有同口径闸兜底）
+    if (_baAccountCheckStatus === 'not_found') { showToast(I18N.t('app.login.beta_username_not_found')); return; }
+    if (_baAccountCheckStatus === 'checking') { showToast(I18N.t('app.login.beta_account_checking')); return; }
     if (!email) { showToast(I18N.t('app.login.beta_email_required')); return; }
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) { showToast(I18N.t('app.login.beta_email_invalid')); return; }
     // Issue #4481：确认「系统邮件已配置」时才在前端拦；状态未知交给后端判定
@@ -4368,6 +4487,7 @@ function openBetaApply() {
     // 草稿恢复路径同样走这里，不豁免）。判定必须早于下方 API.post。
     if (!reason) { showToast(I18N.t('app.login.beta_form_reason_required')); return; }
     var btn = document.getElementById('betaSubmitBtn');
+    _baSubmitting = true;
     btn.disabled = true; btn.textContent = I18N.t('app.login.beta_submitting');
     API.post('/settings/beta-apply/submit', {
       accountType: accountType, accountName: accountName, email: email,
@@ -4375,26 +4495,37 @@ function openBetaApply() {
       identityType: _baIdentity, phone: phone, reason: reason, surveyData: survey
     }).then(function(d) {
       if (d.success) {
+        _baSubmitting = false;
         showToast(d.message || I18N.t('app.login.beta_submitted'));
         _baClearForm();
-        document.getElementById('betaApplyModal').remove();
+        closeBetaApply();
       } else if (d.error) {
+        _baSubmitting = false;
         showToast(d.error);
-        btn.disabled = false; btn.textContent = I18N.t('app.login.beta_submit');
+        btn.textContent = I18N.t('app.login.beta_submit');
+        _baRenderAccountHint();
       } else {
+        _baSubmitting = false;
         showToast(d.message || I18N.t('app.login.beta_submitted'));
         _baClearForm();
-        document.getElementById('betaApplyModal').remove();
+        closeBetaApply();
       }
     }).catch(function(e) {
-      // Issue #4961：稳定 error_code 优先映射文案（handleResp 抛出的 Error 带 error_code；
+      _baSubmitting = false;
+      // Issue #4961/#5297：稳定 error_code 优先映射文案（handleResp 抛出的 Error 带 error_code；
       // 否则英文界面会直接吃后端中文 message）
       if (e && e.error_code === 'REASON_REQUIRED') {
         showToast(I18N.t('app.login.beta_form_reason_required'));
+      } else if (e && e.error_code === 'BETA_APPLY_USERNAME_NOT_FOUND') {
+        showToast(I18N.t('app.login.beta_username_not_found'));
       } else {
         showToast(I18N.t('app.login.beta_submit_failed_prefix') + (errMsg(e) || e));
       }
-      btn.disabled = false; btn.textContent = I18N.t('app.login.beta_submit');
+      btn.textContent = I18N.t('app.login.beta_submit');
+      if (e && e.error_code === 'BETA_APPLY_USERNAME_NOT_FOUND') {
+        _baAccountCheckStatus = 'not_found';
+      }
+      _baRenderAccountHint();
     });
   }
 
@@ -5503,7 +5634,7 @@ function openBetaApply() {
 
   // 注：`search` 已随旧版顶栏搜索框一起移除（全仓无调用方），不要再挂进导出表——
   // 悬空引用会让 IIFE 求值即抛 ReferenceError，window.app 永不出现（壳整页空白）。
-  return {nav, _openOrgManagement, refreshRepoLinks, syncAppPath: _syncAppPath, oauthLogin, renderOAuthButtons, openBetaApply, submitBetaApply, sendBetaApplyCode, baSelectIdentity, baToggleOther, logout, showToast, errMsg, openHelp, closeHelp, toggleHelpFullscreen, openHelpNewTab, switchRepo, filterSidebarRepos, toggleRepoPicker, closeRepoPicker, pickSidebarRepo, toggleRepoProvider, clearRepoProviders, clearSidebarRepoSearch, setRepoContext: _applyRepoState, switchOrg, goToRepos, currentRepo, showLogin, init, loadRepos, ensureCurrentRepo, _restoreNavAfterLogin, _openOrgDemandCenter, _forceSyncRepos, _renderBindingGuide, _rerenderReposView, _clearCachedReposData, _clearSensitiveModals, initSidebarRepos, _updateSidebarRepos, loadProfile, getTheme, getThemeMode, setTheme, setThemeMode, toggleGroup, toggleSidebar, showConfirm, closeConfirm, showModal, closeModal, showPrompt, _toggleOrgDropdown, _updateTbOrgName, _toggleLobbyOrgDropdown, _updateLobbyOrgName, _toggleUserMenu, _toggleLobbyUserMenu, _toggleTbUserMenu, _loadTbUserMenu, _accountGoBack, pwdLogin, _toggleLoginPwd, _blurValidateLogin, _clearLoginError, _submitValidateLogin, saveProfile, showChangePassword, doChangePassword, showSetPassword, sendSetPasswordCode, doSetPassword, showChangeEmail, sendChangeEmailCode, doChangeEmail, bindProvider, _openBindModal, deleteAccount, _daChoosePwd, _daChooseCode, sendDeleteAccountCode, doDeleteAccount, _checkOAuthCompletion, _dismissOAuthCompletion, _copyEngineCmd, _dismissEngineBanner, _gotoEnginePage, _checkEngineBanner};
+  return {nav, clearSidebarRepoSearch, clearRepoProviders, toggleRepoProvider, pickSidebarRepo, closeRepoPicker, toggleRepoPicker, sendBetaApplyCode, _openOrgManagement, refreshRepoLinks, syncAppPath: _syncAppPath, oauthLogin, renderOAuthButtons, openBetaApply, closeBetaApply, submitBetaApply, baSelectIdentity, baToggleOther, logout, showToast, errMsg, openHelp, closeHelp, toggleHelpFullscreen, openHelpNewTab, switchRepo, filterSidebarRepos, setRepoContext: _applyRepoState, switchOrg, goToRepos, currentRepo, showLogin, init, loadRepos, ensureCurrentRepo, _restoreNavAfterLogin, _openOrgDemandCenter, _forceSyncRepos, _renderBindingGuide, _rerenderReposView, _clearCachedReposData, _clearSensitiveModals, initSidebarRepos, _updateSidebarRepos, loadProfile, getTheme, getThemeMode, setTheme, setThemeMode, toggleGroup, toggleSidebar, showConfirm, closeConfirm, showModal, closeModal, showPrompt, _toggleOrgDropdown, _updateTbOrgName, _toggleLobbyOrgDropdown, _updateLobbyOrgName, _toggleUserMenu, _toggleLobbyUserMenu, _toggleTbUserMenu, _loadTbUserMenu, _accountGoBack, pwdLogin, _toggleLoginPwd, _blurValidateLogin, _clearLoginError, _submitValidateLogin, saveProfile, showChangePassword, doChangePassword, showSetPassword, sendSetPasswordCode, doSetPassword, showChangeEmail, sendChangeEmailCode, doChangeEmail, bindProvider, _openBindModal, deleteAccount, _daChoosePwd, _daChooseCode, sendDeleteAccountCode, doDeleteAccount, _checkOAuthCompletion, _dismissOAuthCompletion, _copyEngineCmd, _dismissEngineBanner, _gotoEnginePage, _checkEngineBanner};
 })();
 
 /** 根据 repo_key 生成 VCS 平台 URL（仓库/Issue 等通用）。 */

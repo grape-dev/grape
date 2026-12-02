@@ -39,6 +39,7 @@ SEND_CODE_RESULTS = (
 SUBMIT_RESULTS = (
     "ok",                     # 已转发 Admin Console（含未配邮箱时直接提交）
     "reason_required",        # 申请理由为空（Issue #4961，400 且不转发）
+    "username_not_found",     # 平台账号不存在（Issue #5297，400 且不转发/不留痕）
     "code_invalid",           # 验证码不正确/为空
     "rate_limited",           # 提交频率闸
     "forward_failed",         # 转发失败或上游业务拒绝（不烧码、不留痕）

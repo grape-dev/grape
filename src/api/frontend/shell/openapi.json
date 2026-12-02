@@ -14720,7 +14720,7 @@
           "skills"
         ],
         "summary": "Replace a skill package with a new ZIP (Issue #561)",
-        "description": "Overwrites an existing skill's content by uploading a new ZIP. Keeps skill id/scope/owner/scene refs/likes, refreshes content_hash and invalidates both cache levels. official skills cannot be updated; user scope requires ownership; repo scope requires the caller to manage the repo.",
+        "description": "Overwrites an existing skill's content by uploading a new ZIP. Keeps skill id/scope/owner/scene refs/likes, refreshes content_hash and invalidates both cache levels. official skills cannot be updated; user scope requires ownership; repo scope requires the caller to manage the repo. Session tokens (tk_/tko_) may only update repo-scoped skills whose owner is their bound repository (Issue #219 write scope).",
         "operationId": "skills_update",
         "parameters": [
           {
@@ -14774,7 +14774,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "user_only"
+        "x-token-scope": "dual"
       }
     },
     "/api/skills/{skill_id}": {
@@ -31713,6 +31713,22 @@
         ],
         "title": "BetaApplyBody"
       },
+      "BetaApplyCheckAccountBody": {
+        "properties": {
+          "accountType": {
+            "type": "string",
+            "title": "Accounttype",
+            "default": ""
+          },
+          "accountName": {
+            "type": "string",
+            "title": "Accountname",
+            "default": ""
+          }
+        },
+        "type": "object",
+        "title": "BetaApplyCheckAccountBody"
+      },
       "BetaApplySendCodeBody": {
         "properties": {
           "email": {
@@ -38058,6 +38074,6 @@
     "task",
     "tasks"
   ],
-  "x-source-commit": "958a22da4",
-  "x-generated-at": "2026-12-01T04:15:41.049979+00:00"
+  "x-source-commit": "ea9cc09f06",
+  "x-generated-at": "2026-12-02T14:56:43.117058+00:00"
 }

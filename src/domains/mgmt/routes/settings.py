@@ -3380,6 +3380,11 @@ def delete_event_action_rule(rule_id: int, user: dict = Depends(require_no_sessi
 class BetaApplySendCodeBody(BaseModel):
     email: str
 
+
+class BetaApplyCheckAccountBody(BaseModel):
+    accountType: str = ""
+    accountName: str = ""
+
 class BetaApplyBody(BaseModel):
     accountType: str
     accountName: str
@@ -3453,12 +3458,16 @@ def _submit_now() -> float:
     return time.time()
 
 
-def _submit_guard(ip: str, account_key: str) -> "dict | None":
-    """提交频率闸：超限返回拒绝 detail，放行返回 None。"""
+def _submit_guard(ip: str, account_key: str, ip_prefix: str = "ip") -> "dict | None":
+    """提交频率闸：超限返回拒绝 detail，放行返回 None。
+
+    ``ip_prefix`` 用于隔离不同用途的 IP 桶（如匿名账号探测用 ``check-ip``），
+    共享限值但互不吃配额。
+    """
     now = _submit_now()
     buckets = []
     if ip:
-        buckets.append(("ip:" + ip, _SUBMIT_MAX_PER_IP))
+        buckets.append((ip_prefix + ":" + ip, _SUBMIT_MAX_PER_IP))
     if account_key:
         buckets.append(("acct:" + account_key, _SUBMIT_MAX_PER_ACCOUNT))
     if not buckets:
@@ -3520,6 +3529,30 @@ def beta_apply_send_code(body: BetaApplySendCodeBody, request: Request = None):
         raise _verification_failure(verdict)
     return {"success": True, "email_configured": True}
 
+
+@router.post("/beta-apply/check-account")
+def beta_apply_check_account(body: BetaApplyCheckAccountBody, request: Request = None):
+    """匿名只读探测平台账号是否存在（Issue #5297）。
+
+    返回 ``{status: found|not_found|unknown, provider}``；不落任何记录。
+    复用提交频率闸，但使用独立桶（``check-ip:`` IP 桶 + ``check:`` 账户桶），
+    与正式提交的 ``ip:`` / ``acct:`` 桶隔离——探测不消耗正式提交配额。
+    """
+    from src.domains.mgmt.auth.client_ip import get_client_ip
+    from src.domains.mgmt.auth.providers import check_login_exists
+
+    account_type = (body.accountType or "").strip().lower()
+    account_name = (body.accountName or "").strip()
+    limited = _submit_guard(
+        get_client_ip(request),
+        f"check:{account_type}:{account_name.lower()}" if account_name else "",
+        ip_prefix="check-ip",
+    )
+    if limited:
+        raise HTTPException(status_code=429, detail=limited)
+    check = check_login_exists(account_type, account_name) if account_type and account_name else {}
+    return {"status": (check or {}).get("status") or "unknown", "provider": account_type}
+
 @router.post("/beta-apply/submit")
 def beta_apply_submit(body: BetaApplyBody, request: Request = None):
     """第三方内测申请提交——转发到 Admin Console 的 /api/admin/beta-apply/submit。
@@ -3574,6 +3607,19 @@ def beta_apply_submit(body: BetaApplyBody, request: Request = None):
     if limited:
         ba_metrics.record_submit("rate_limited")
         raise HTTPException(status_code=429, detail=limited)
+
+    # Issue #5297：账号存在性闸置于验码/转发之前——不存在时不转发、不烧验证码、
+    # 不写留痕；unknown（超时/429/无匿名端点）fail-open 放行，与审批侧同口径。
+    from src.domains.mgmt.auth.providers import check_login_exists
+    account_check = check_login_exists(account_type, (body.accountName or "").strip()) \
+        if account_type else {}
+    if (account_check or {}).get("status") == "not_found":
+        ba_metrics.record_submit("username_not_found")
+        raise HTTPException(status_code=400, detail={
+            "code": 400,
+            "error_code": "BETA_APPLY_USERNAME_NOT_FOUND",
+            "message": "该平台账号不存在，请检查后重试",
+        })
 
     email = (body.email or "").lower().strip()
     email_configured = is_email_configured()
