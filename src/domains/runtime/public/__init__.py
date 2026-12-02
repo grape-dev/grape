@@ -1724,8 +1724,8 @@ def upsert_local_runtimes(agents: list[dict], scope: str, owner_id: str, host_na
     # → 本机引擎落库入口整体短路：不新建、不刷新、不 prune、不 dedupe credential_id=0 行。
     # 历史行原样保留（不改 status/healthy、不删行），删除开关后下一轮探测即恢复刷新，
     # 因此回退无脏数据、无重复行。
-    from src.domains.runtime.engine.engine_select import disable_recognize_local_engine
-    if disable_recognize_local_engine():
+    from src.domains.runtime.engine.engine_select import local_engine_recognition_enabled
+    if not local_engine_recognition_enabled():
         out["skipped"] = True
         out["reason"] = "disable_recognize_local_engine"
         log.info("upsert_local_runtimes skipped: disable_recognize_local_engine is on "

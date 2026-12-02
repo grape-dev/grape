@@ -289,3 +289,70 @@ class TestWritePathAndRollback:
         with db_lock:
             row = db.cursor().execute("SELECT COUNT(*) FROM agent_runtimes WHERE credential_id=0").fetchone()
         assert row[0] == 0
+
+class TestNumericFlagTightening:
+    def test_numeric_values_other_than_one_keep_recognition(self):
+        """CS2-04：文档只认数字 1；2/-1/0.5 等脏数值按无法识别回落「不关闭」。"""
+        assert es.disable_recognize_local_engine({"disable_recognize_local_engine": 1}) is True
+        assert es.disable_recognize_local_engine({"disable_recognize_local_engine": 2}) is False
+        assert es.disable_recognize_local_engine({"disable_recognize_local_engine": -1}) is False
+        assert es.disable_recognize_local_engine({"disable_recognize_local_engine": 0.5}) is False
+
+
+class TestExecutionPaths:
+    def test_local_claimer_discovery_empty_when_disabled(self, monkeypatch):
+        """F1：常驻执行侧循环的引擎发现必须先过开关。"""
+        from src.domains.runtime.engine import local_claimer as lc
+
+        loc = _mk_engine("opencode", credential_id=0)
+        assert loc in lc._local_direct_engine_ids()
+        monkeypatch.setenv(ENV, "1")
+        assert lc._local_direct_engine_ids() == []
+
+    def test_touch_direct_engines_noop_when_disabled(self, monkeypatch):
+        """F1：presence touch 停写——历史本机行 last_seen_at 不再被刷新。"""
+        from src.domains.runtime.engine import local_claimer as lc
+
+        old = "2020-01-01T00:00:00+00:00"
+        loc = _mk_engine("opencode", credential_id=0, last_seen=old)
+        monkeypatch.setenv(ENV, "1")
+        assert lc._touch_direct_engines([loc]) == 0
+        with db_lock:
+            row = db.cursor().execute(
+                "SELECT last_seen_at FROM agent_runtimes WHERE id=?", (loc,)).fetchone()
+        assert row[0].startswith("2020-01-01")
+
+
+class TestDeviceViewFilter:
+    def test_runtime_devices_helper_drops_local(self, monkeypatch):
+        """F2：/runtime-devices 与 agent-runtimes 共用同一过滤出口。"""
+        from src.domains.mgmt.routes import settings as st
+
+        rows = [{"runtime_id": 1, "credential_id": 0},
+                {"runtime_id": 2, "credential_id": 7}]
+        assert st._hide_local_engine_runtimes(rows) == rows
+        monkeypatch.setenv(ENV, "1")
+        assert [r["runtime_id"] for r in st._hide_local_engine_runtimes(rows)] == [2]
+
+
+class TestMgmtCompatBypass:
+    def test_get_local_direct_runtime_id_disabled(self, monkeypatch):
+        """F3：mgmt 兼容层按名解析本机直连 id 时先过开关。"""
+        from src.domains.mgmt.user import db as user_db
+
+        _mk_engine("opencode", credential_id=0)
+        assert user_db.get_local_direct_runtime_id("opencode") is not None
+        monkeypatch.setenv(ENV, "1")
+        assert user_db.get_local_direct_runtime_id("opencode") is None
+
+    def test_ensure_default_runtime_disabled(self, monkeypatch):
+        """F3：已有同名本机行也不得被兼容层复用（不止「无历史行」时才 None）。"""
+        from src.domains.mgmt.user import db as user_db
+
+        loc = _mk_engine("opencode", credential_id=0)
+        monkeypatch.setenv(ENV, "1")
+        assert user_db.ensure_default_runtime("opencode") is None
+        with db_lock:
+            cnt = db.cursor().execute(
+                "SELECT COUNT(*) FROM agent_runtimes WHERE id=?", (loc,)).fetchone()[0]
+        assert cnt == 1

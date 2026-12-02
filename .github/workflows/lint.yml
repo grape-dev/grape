@@ -873,3 +873,11 @@ jobs:
         # 合入后同一下标漂移会静默回到 500。与 PR 描述「测试」段同一组命令。
         run: |
           python -m pytest -q tests/mgmt/test_issue_5011_provider_configs.py
+
+      - name: "Local engine recognition switch regression (issue #5294)"
+        # PR #2788 QA 复审 Required（F4）：本单 37 例新增回归此前只在本地跑过，
+        # lint.yml 为显式文件清单式 pytest，无本文件入口；合入后「开关取值安全缺省 /
+        # 写路径短路 / 读路径与派发零本机 / 回退无脏数据」四族静默回归不可见。
+        # 与 PR 描述「测试」段同一组命令，PR 上可直接复算用例数。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_5294_disable_local_engine.py

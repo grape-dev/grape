@@ -4997,7 +4997,13 @@ def get_local_direct_runtime_id(name: str) -> int | None:
 
     Chat backend 名解析专用：裸引擎名（如 'opencode'）可能同时存在本机直连与共享 worker，
     必须显式优先本机直连（chat-agent-backend-resolution-fix.md §方案A）。
+
+    Issue #5294：开关开启（不识别本机引擎）→ 本机直连 id 不参与解析（返回 None），
+    与 runtime 域读路径同源，避免 chat 默认引擎仍落到本机行。
     """
+    from src.domains.runtime.engine.engine_select import disable_recognize_local_engine
+    if disable_recognize_local_engine():
+        return None
     if not name:
         return None
     with db_lock:
@@ -5089,7 +5095,13 @@ def ensure_default_runtime(name: str = "opencode", scope: str = "global"):
     否则返回 None，不生成 credential_id=0 占位行。
     建行时 installed/healthy 按真实发现结果写入（不再硬编码 installed=1/healthy=1，
     见 engine-selection §7.3），使未安装引擎不会被 `only_installed/only_healthy` 过滤误选。
+
+    Issue #5294：开关开启（不识别本机引擎）→ 无论是否已有同名行都返回 None，
+    与 runtime 域 ``ensure_default_runtime`` 的 ``{"id":0,"disabled":true}`` 同语义。
     """
+    from src.domains.runtime.engine.engine_select import disable_recognize_local_engine
+    if disable_recognize_local_engine():
+        return None
     name = (name or "opencode").strip().lower() or "opencode"
     with db_lock:
         c = _mg_db.cursor()

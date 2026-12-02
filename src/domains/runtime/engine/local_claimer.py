@@ -73,7 +73,13 @@ def _local_direct_engine_ids() -> list[int]:
     与方案B的引擎发现同源（吸收自 _pool_only_local_direct 的查询）。
     unhealthy 的引擎照常返回——健康分拦截在 claim_by_tag 内完成
     （与远端 worker 同约束，低分引擎 claim 返回 None 不抢任务）。
+
+    Issue #5294：开关开启（不识别本机引擎）→ 直接返回空集，认领与 presence
+    touch 同时停（历史 credential_id=0 行保留在库、不再被发现）。
     """
+    from src.domains.runtime.engine.engine_select import disable_recognize_local_engine
+    if disable_recognize_local_engine():
+        return []
     try:
         from src.kernel.session_manager import db, db_lock
         with db_lock:
@@ -383,7 +389,13 @@ def _touch_direct_engines(ids: list) -> int:
     直连引擎（credential_id=0）没有独立 agent 进程，last_seen 原先只随探测写入
     （90-130s 一次），服务端按心跳间隔判活，监控里就显示成「心跳 336s」。
     这里每 15s 轻量 touch 一次，探测节奏不变。
+
+    Issue #5294：开关开启时 presence touch 同样停写，历史本机行状态不再被刷新
+    （否则监控里仍显示本机引擎在线，与「不识别」语义相反）。
     """
+    from src.domains.runtime.engine.engine_select import disable_recognize_local_engine
+    if disable_recognize_local_engine():
+        return 0
     if not ids:
         return 0
     _ids = [int(x) for x in ids if x]

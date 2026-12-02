@@ -254,8 +254,9 @@ def _all_engines_snapshot() -> list:
             "role_tags": r[9] or ""} for r in rows]
     # Issue #5294：开关开启后本机直连行（credential_id=0）不进入任何候选底表——
     # 场景引擎候选、命中预览、派发池都以本快照为底，此处分层过滤后下游零本机引擎。
+    # 判定在列表外取一次，避免逐成员重复读配置文件（快照是列表/派发热路径）。
     if disable_recognize_local_engine():
-        out = [m for m in out if (m.get("credential_id") or 0) != 0]
+        out = [m for m in out if not is_local_direct_member(m)]
     return out
 
 
@@ -554,7 +555,9 @@ def _flag_true(value) -> bool:
     if isinstance(value, bool):
         return value
     if isinstance(value, (int, float)):
-        return value != 0
+        # 与文档取值表对齐：仅数字 1 视为真；其余数字（2/-1 等）按无法识别
+        # 回落「不关闭」，避免脏数值把开关误开。
+        return value == 1
     return str(value if value is not None else "").strip().lower() in _TRUTHY_FLAGS
 
 
@@ -585,6 +588,25 @@ def local_engine_recognition_enabled(cfg: dict | None = None) -> bool:
     ``disable_recognize_local_engine`` 判定，禁止各处自行读环境变量或配置文件键。
     """
     return not disable_recognize_local_engine(cfg)
+
+
+def is_local_direct_credential(credential_id) -> bool:
+    """``credential_id`` 是否代表本机直连引擎（``0``/空）。
+
+    Issue #5294 / CS1-14：全仓统一用本谓词判断「本机直连」，不再散落
+    ``(credential_id or 0) == 0`` 的多份复制。
+    """
+    return (credential_id or 0) == 0
+
+
+def is_local_direct_member(m: dict) -> bool:
+    """引擎成员 dict 是否为本机直连引擎（``credential_id=0``）。"""
+    return is_local_direct_credential(m.get("credential_id"))
+
+
+def hide_local_engine(m: dict, cfg: dict | None = None) -> bool:
+    """开关开启时，本机直连成员是否应从当前出口隐藏（Issue #5294 单点判据）。"""
+    return is_local_direct_member(m) and disable_recognize_local_engine(cfg)
 
 
 def _norm_repo(repo_key: str) -> str:
@@ -721,10 +743,9 @@ def _apply_filters(members: list[dict], cfg: dict) -> list[dict]:
     _claimable = _backend_claimable(members)
     # Issue #5294：读路径兜底过滤——开关开启时本机直连成员一律退出候选集
     # （无论上游是 query_engines 还是 _engines_by_ids/_engines_by_uids 组装而来）。
-    _hide_local = disable_recognize_local_engine(cfg)
     out = []
     for m in members:
-        if _hide_local and (m.get("credential_id") or 0) == 0:
+        if hide_local_engine(m, cfg):
             continue
         if not m.get("enabled", True):
             continue
@@ -911,7 +932,7 @@ def _engines_by_ids(engine_ids: list[int], repo: str, cfg: dict) -> list[dict]:
         rid = r[0]
         # Issue #5294：场景唯一绑定本机引擎时，此处在候选组装阶段即剔除该行，
         # 下游按「全部无候选」走显式失败（严格模式 fail-closed），不静默改派。
-        if _hide_local and (r[5] or 0) == 0:
+        if _hide_local and is_local_direct_credential(r[5]):
             continue
         members.append({
             "runtime_id": rid, "name": r[1] or "", "status": r[2] or "offline", "healthy": bool(r[3]),
@@ -922,11 +943,13 @@ def _engines_by_ids(engine_ids: list[int], repo: str, cfg: dict) -> list[dict]:
     return members
 
 
-def _engines_by_uids(engine_uids: list, repo: str) -> list[dict]:
+def _engines_by_uids(engine_uids: list, repo: str, cfg: dict | None = None) -> list[dict]:
     """Issue #1011：按 engine_uid 列表查引擎详情（uid 池路径，字段同 _engines_by_ids）。
 
     uid 无效/未迁移（NULL uid）行不命中即排除——语义与 id 池一致；
     未迁移旧库（缺 engine_uid 列）返回空列表（调用方按全灭处理）。
+    ``cfg`` 与 ``_engines_by_ids`` 对齐：调用方已加载配置时直接传入，
+    开关判定不重复读配置文件（Issue #5294 / CS1-14）。
     """
     if not engine_uids:
         return []
@@ -950,9 +973,9 @@ def _engines_by_uids(engine_uids: list, repo: str) -> list[dict]:
         except Exception as e:
             log.warning(f"_engines_by_uids failed: {e}")
             return []
-    _hide_local = disable_recognize_local_engine()
+    _hide_local = disable_recognize_local_engine(cfg)
     for r in rows:
-        if _hide_local and (r[5] or 0) == 0:
+        if _hide_local and is_local_direct_credential(r[5]):
             continue
         members.append({
             "runtime_id": r[0], "name": r[1] or "", "status": r[2] or "offline", "healthy": bool(r[3]),
@@ -1802,7 +1825,8 @@ def get_scene_pool_engine_ids(scene_id: str, agent_type: str, repo_key: str = ""
             return ""
         if _bound_uids:
             # uid 池路径（#646 轨语义同款）：uid 解析 + 健康/角色同一把尺子（Issue #3396 去 SRE 特例）
-            members = dedupe_engines(_engines_by_uids(_bound_uids, _norm_repo(repo_key)))
+            members = dedupe_engines(_engines_by_uids(_bound_uids, _norm_repo(repo_key),
+                                                      load_engine_selection()))
             _decision_log("pool_engine_uids", repo_key=repo_key, agent_type=agent_type,
                           scene_id=scene_id, bound_engine_uids=_bound_uids,
                           healthy_ids=[m["runtime_id"] for m in members if _health_ok(m)],

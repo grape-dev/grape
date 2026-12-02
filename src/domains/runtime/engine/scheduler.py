@@ -1708,7 +1708,7 @@ def _probe_task_binding(task: dict, repo_key: str | None = None) -> dict:
         if uids:
             out["mode"] = "uid"
             out["uids"] = uids
-            out["members"] = _engines_by_uids(uids, _repo) or []
+            out["members"] = _engines_by_uids(uids, _repo, load_engine_selection()) or []
         else:
             out["mode"] = "ids"
             out["ids"] = ids
