@@ -1260,6 +1260,12 @@ def get_agent_runtimes(user: dict = Depends(require_org_member_or_platform_admin
     _visible_credential = _make_visible_credential_fn(uname, user_repos, repo_filter=repo)
 
     cached = user_db.get_agent_runtimes(scope=None)
+    # Issue #5294：开关开启（disable_recognize_local_engine / GRAPE_DISABLE_LOCAL_ENGINE）
+    # → 引擎列表与以其为源的设备视图（agent-runtimes / runtime-devices）零本机直连行。
+    # 历史行仍在库中（可回退），仅在本出口不识别、不下发。
+    from src.domains.runtime.engine.engine_select import disable_recognize_local_engine
+    if disable_recognize_local_engine():
+        cached = [rt for rt in (cached or []) if (rt.get("credential_id") or 0) != 0]
     # Issue #512：出口统一归一——last_seen_at/updated_at 与心跳链路同为 UTC ISO（带 +00:00）。
     # normalize_event_time 幂等：带 offset 值原样通过；MySQL 存量 naive CST 值按 CST 语义
     # 归一为 UTC（兜底未迁移/残留脏行，避免前端与健康判定 8h 偏差）

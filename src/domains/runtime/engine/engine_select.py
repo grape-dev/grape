@@ -247,11 +247,16 @@ def _all_engines_snapshot() -> list:
             except Exception as e2:
                 log.warning(f"_all_engines_snapshot failed: {e2}")
                 return []
-    return [{"runtime_id": r[0], "name": r[1] or "", "status": r[2] or "offline",
-             "healthy": bool(r[3]), "installed": bool(r[4]), "credential_id": r[5] or 0,
-             "last_seen_at": r[6] or "", "scope": (r[10] or r[7] or "global"),
-             "owner_id": (r[11] or r[8] or ""),
-             "role_tags": r[9] or ""} for r in rows]
+    out = [{"runtime_id": r[0], "name": r[1] or "", "status": r[2] or "offline",
+            "healthy": bool(r[3]), "installed": bool(r[4]), "credential_id": r[5] or 0,
+            "last_seen_at": r[6] or "", "scope": (r[10] or r[7] or "global"),
+            "owner_id": (r[11] or r[8] or ""),
+            "role_tags": r[9] or ""} for r in rows]
+    # Issue #5294：开关开启后本机直连行（credential_id=0）不进入任何候选底表——
+    # 场景引擎候选、命中预览、派发池都以本快照为底，此处分层过滤后下游零本机引擎。
+    if disable_recognize_local_engine():
+        out = [m for m in out if (m.get("credential_id") or 0) != 0]
+    return out
 
 
 def _selector_scope_blocks(m: dict, repo_key: str = "", user_id: int = 0) -> bool:
@@ -536,6 +541,52 @@ def load_engine_selection() -> dict:
         log.warning(f"load_engine_selection failed: {e}")
     return dict(_DEFAULT_CFG)
 
+_DISABLE_LOCAL_ENV = "GRAPE_DISABLE_LOCAL_ENGINE"
+_TRUTHY_FLAGS = {"1", "true", "on", "yes", "y"}
+
+
+def _flag_true(value) -> bool:
+    """开关取值解析（Issue #5294）：``1/true/on/yes``（含 JSON 里的字符串形态）= 真。
+
+    其余（``0/false/off/空/None``、无法识别的取值）一律为假——安全缺省，绝不因
+    解析异常把开关误开（误开会静默摘掉本机算力）。
+    """
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value != 0
+    return str(value if value is not None else "").strip().lower() in _TRUTHY_FLAGS
+
+
+def disable_recognize_local_engine(cfg: dict | None = None) -> bool:
+    """Issue #5294 单一真源：是否关闭「本机直连引擎」（``credential_id=0`` 行）的识别。
+
+    生效顺序（前者优先，任一为真即关闭；全仓只有本函数读这两个来源）：
+
+    1. 进程环境变量 ``GRAPE_DISABLE_LOCAL_ENGINE``（部署级，容器/进程环境注入即可）；
+    2. ``configs/engine-selection.json`` 顶层 ``disable_recognize_local_engine``
+       （复用引擎域既有配置文件，不新增独立文件）。
+
+    未设置 / ``0`` / ``false`` / ``off`` / 空 → **不关闭**，行为与现状完全一致。
+    配置文件每次调用都读（``load_engine_selection`` 无缓存），因此改配置在下一轮
+    读取即生效；本机探活/落库属周期任务，下一轮探测周期自然收敛。
+    """
+    if _flag_true(os.environ.get(_DISABLE_LOCAL_ENV)):
+        return True
+    if cfg is None:
+        cfg = load_engine_selection()
+    return _flag_true((cfg or {}).get("disable_recognize_local_engine", False))
+
+
+def local_engine_recognition_enabled(cfg: dict | None = None) -> bool:
+    """开关的反向读数：True = 仍识别本机引擎（默认）。
+
+    写路径（本机探测落库）与读路径（列表/设备/驾驶舱/场景候选/派发池）统一经
+    ``disable_recognize_local_engine`` 判定，禁止各处自行读环境变量或配置文件键。
+    """
+    return not disable_recognize_local_engine(cfg)
+
+
 def _norm_repo(repo_key: str) -> str:
     """仓库标识归一化为 owner/repo（与 runtime_credentials.owner_id 对齐）。"""
     from src.kernel.repo_key import from_repo_key
@@ -668,8 +719,13 @@ def _backend_blocked(m: dict, claimable: dict | None) -> bool:
 def _apply_filters(members: list[dict], cfg: dict) -> list[dict]:
     f = cfg.get("filters") or {}
     _claimable = _backend_claimable(members)
+    # Issue #5294：读路径兜底过滤——开关开启时本机直连成员一律退出候选集
+    # （无论上游是 query_engines 还是 _engines_by_ids/_engines_by_uids 组装而来）。
+    _hide_local = disable_recognize_local_engine(cfg)
     out = []
     for m in members:
+        if _hide_local and (m.get("credential_id") or 0) == 0:
+            continue
         if not m.get("enabled", True):
             continue
         # Issue #3928 R2：degraded / unavailable 在冷却期内不得被派发候选选中，
@@ -849,8 +905,14 @@ def _engines_by_ids(engine_ids: list[int], repo: str, cfg: dict) -> list[dict]:
         except Exception as e:
             log.warning(f"_engines_by_ids failed: {e}")
             return []
+    # 开关判定复用调用方已加载的 cfg（热路径不重复读配置文件）
+    _hide_local = disable_recognize_local_engine(cfg)
     for r in rows:
         rid = r[0]
+        # Issue #5294：场景唯一绑定本机引擎时，此处在候选组装阶段即剔除该行，
+        # 下游按「全部无候选」走显式失败（严格模式 fail-closed），不静默改派。
+        if _hide_local and (r[5] or 0) == 0:
+            continue
         members.append({
             "runtime_id": rid, "name": r[1] or "", "status": r[2] or "offline", "healthy": bool(r[3]),
             "installed": bool(r[4]), "credential_id": r[5] or 0, "last_seen_at": r[6] or "",
@@ -888,7 +950,10 @@ def _engines_by_uids(engine_uids: list, repo: str) -> list[dict]:
         except Exception as e:
             log.warning(f"_engines_by_uids failed: {e}")
             return []
+    _hide_local = disable_recognize_local_engine()
     for r in rows:
+        if _hide_local and (r[5] or 0) == 0:
+            continue
         members.append({
             "runtime_id": r[0], "name": r[1] or "", "status": r[2] or "offline", "healthy": bool(r[3]),
             "installed": bool(r[4]), "credential_id": r[5] or 0, "last_seen_at": r[6] or "",
@@ -1834,6 +1899,10 @@ def _pick_local_engine(user_id: int = 0, agent_type: str = "") -> int | None:
     resolve_local_engine 语义不变（local → global），chat 走 resolve_chat_engine
     （local → user → repo → global，用户裁定）。
     """
+    # Issue #5294：开关开启后 local 档位不可用（chat 四档兜底的 local 档直接跳过，
+    # 落到 user/repo/global；全无候选时调用方给「无可用引擎」明确提示）。
+    if disable_recognize_local_engine():
+        return None
     cand = query_engines("", "local")
     cand = _apply_filters([dict(m, scope="local") for m in cand], load_engine_selection())
     if agent_type:
@@ -1947,9 +2016,12 @@ def resolve_local_engine(user_id: int = 0, agent_type: str = "") -> int | None:
     结果缓存 30 秒——仅 user_id=0 且未指定 agent_type 的旧语义调用使用；
     带角色过滤的结果不缓存（改标签后 30s 内不得仍落不合规引擎）。
     """
+    # Issue #5294：开关开启时不读也不写 30s 结果缓存——缓存里可能留着开关关闭时
+    # 选中的本机引擎 id，开关翻转后继续返回它等于「读路径仍识别本机引擎」。
+    _hide_local = disable_recognize_local_engine()
     now = _time.time()
     _ck = _resolve_local_cache.get("expires", 0)
-    if _ck > now and not user_id and not agent_type:
+    if not _hide_local and _ck > now and not user_id and not agent_type:
         return _resolve_local_cache.get("result")
     # 本机档：抽到 _pick_local_engine（与 chat 四档兜底共用一份实现，避免规则漂移）
     _local_rid = _pick_local_engine(user_id, agent_type=agent_type)
@@ -1981,7 +2053,7 @@ def resolve_local_engine(user_id: int = 0, agent_type: str = "") -> int | None:
         result = _ids[_seed % len(_ids)]
     else:
         result = min(cand, key=lambda r: (r["runtime_id"]))["runtime_id"]
-    if not user_id and not agent_type:
+    if not user_id and not agent_type and not _hide_local:
         _resolve_local_cache["result"] = result
         _resolve_local_cache["expires"] = _time.time() + _RESOLVE_LOCAL_TTL
     return result
@@ -2075,6 +2147,10 @@ def query_engines(repo_key: str, scope: str, agent_type: str = "", username: str
                             "WHERE r.credential_id>0 AND rc.scope='repo' AND rc.status='active' "
                             f"AND rc.owner_id IN ({_ph2}) ORDER BY r.id", tuple(_repo_cands))
             elif scope == "local":
+                # Issue #5294：开关开启后本机直连档零候选（引擎列表/场景候选/chat
+                # 兜底均经本函数取 local 档，此处收口后下游不再出现本机引擎）。
+                if disable_recognize_local_engine():
+                    return []
                 # 本机引擎（credential_id=0）对所有人可见；host_name 区分多台主控机
                 # （per-user-random-default-engine 方案 A 靠它过滤"当前这台主控机"）
                 c.execute(

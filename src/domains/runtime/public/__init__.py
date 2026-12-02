@@ -1720,6 +1720,17 @@ def upsert_local_runtimes(agents: list[dict], scope: str, owner_id: str, host_na
     from src.domains.runtime.engine.health import derive_local_runtime_health
 
     out: dict[str, Any] = {"upserted": 0, "inserted": 0, "pruned": 0, "deduped": 0, "ids": {}}
+    # Issue #5294：开关开启（GRAPE_DISABLE_LOCAL_ENGINE / disable_recognize_local_engine）
+    # → 本机引擎落库入口整体短路：不新建、不刷新、不 prune、不 dedupe credential_id=0 行。
+    # 历史行原样保留（不改 status/healthy、不删行），删除开关后下一轮探测即恢复刷新，
+    # 因此回退无脏数据、无重复行。
+    from src.domains.runtime.engine.engine_select import disable_recognize_local_engine
+    if disable_recognize_local_engine():
+        out["skipped"] = True
+        out["reason"] = "disable_recognize_local_engine"
+        log.info("upsert_local_runtimes skipped: disable_recognize_local_engine is on "
+                 "(local direct engines are not recognized)")
+        return out
     names: list[str] = []
     with _any_tx() as c:  # 任意拓扑：自有 DSN 真事务；单库回落进程库 + db_lock
         try:
@@ -1949,7 +1960,15 @@ def upsert_local_runtimes(agents: list[dict], scope: str, owner_id: str, host_na
 def ensure_default_runtime(name: str, display_name: str, installed: int, cli_path: str,
                            version: str, healthy: int, pip_package: str,
                            scope: str) -> dict[str, Any]:
-    """确保存在默认引擎行（本机直连 credential_id=0），返回 {id, created}。"""
+    """确保存在默认引擎行（本机直连 credential_id=0），返回 {id, created}。
+
+    Issue #5294：开关开启（``disable_recognize_local_engine``）时不识别本机引擎——
+    既不复用也不新建 ``credential_id=0`` 占位行，返回 ``{"id": 0, "created": False,
+    "disabled": True}``；调用方（mgmt 兼容层）据此返回 None，与「无可用引擎」同语义。
+    """
+    from src.domains.runtime.engine.engine_select import disable_recognize_local_engine
+    if disable_recognize_local_engine():
+        return {"id": 0, "created": False, "disabled": True}
     with _any_tx() as c:  # 任意拓扑：自有 DSN 真事务；单库回落进程库 + db_lock
         c.execute("SELECT ar.id FROM agent_runtimes ar "
                   "LEFT JOIN runtime_credentials rc ON rc.id = ar.credential_id "
@@ -6266,7 +6285,14 @@ def dashboard_worker_rows(stale_cutoff: str, org_id=None, uname: str = "",
 
 
 def dashboard_local_runtimes(org_id=None) -> list[tuple]:
-    """本机直连引擎（credential_id=0）行。"""
+    """本机直连引擎（credential_id=0）行。
+
+    Issue #5294：开关开启后返回空集——驾驶舱据此既不展示本机引擎在线态，
+    也不追加「本机直连」设备卡片（消除本机引擎恒在线/失联的自相矛盾数据）。
+    """
+    from src.domains.runtime.engine.engine_select import disable_recognize_local_engine
+    if disable_recognize_local_engine():
+        return []
     sql = ("SELECT ar.id, ar.name, ar.status, ar.last_seen_at, ar.host_name, "
            "ar.healthy, ar.busy_slots, ar.max_concurrent FROM agent_runtimes ar "
            "WHERE ar.credential_id = 0")
