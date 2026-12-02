@@ -424,8 +424,9 @@ def _write_workspace_marker(issue_dir: str, issue_num, agent_type: str,
         })
         _device = _current_device_id()
         if _device:
-            # 设备一致性只做观测（不阻断）：工作区被跨设备搬运时哨兵闸门据此留痕。
-            marker["device"] = marker.get("device") or _device
+            # 设备一致性只做观测（不阻断）：每次刷新为当前设备，工作区迁移后不再
+            # 长期残留旧设备值导致 device_mismatch 持续告警（#5325 复审）。
+            marker["device"] = _device
         if branch_delivered is not None:
             marker["branch_delivered"] = bool(branch_delivered)
             if not branch_delivered and branch_delivered_hint:
