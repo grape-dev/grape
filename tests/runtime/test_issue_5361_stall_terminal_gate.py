@@ -142,3 +142,46 @@ def test_terminal_gate_helper_matches_stage_and_state():
     assert ps.is_issue_terminal(task_status="completed") is True
     assert ps.is_issue_terminal(stage="coding", task_status="processing",
                                 issue_state="open") is False
+
+
+# ---------- 4. 同一响应内顶层停滞与 observability 同口径（QA P2 回归） ----------
+
+def _patch_dashboard_observability(monkeypatch):
+    import src.domains.runtime.public as pub
+
+    monkeypatch.setattr(pub, "latest_task_progress_rows_any",
+                        lambda repo_keys, seqs=None: [
+                            ("t1", 1, "running", None, _old(1), None, "rt1")])
+    monkeypatch.setattr(pub, "latest_task_messages", lambda task_id, limit=200: [])
+    monkeypatch.setattr(pub, "runtime_snapshot", lambda runtime_id: {})
+    monkeypatch.setattr(pub, "stall_observe_enabled", lambda: True)
+    monkeypatch.setattr(pub, "stall_compute_progress_snapshot",
+                        lambda task, messages, snapshot: {"status": "running"})
+    monkeypatch.setattr(pub, "stall_threshold_sec", lambda task: (600, "default"))
+    monkeypatch.setattr(pub, "stall_effective_threshold", lambda snap, t: t)
+    monkeypatch.setattr(pub, "stall_evaluate",
+                        lambda snap, threshold_sec: {
+                            "stalled": True, "reason": "heartbeat",
+                            "effective_silent_sec": 9999,
+                            "threshold_sec": threshold_sec, "signal": ""})
+
+
+@pytest.mark.parametrize("issue_status", ["closed", "completed"])
+def test_dashboard_top_level_and_observability_not_stalled_for_terminal(
+        monkeypatch, issue_status):
+    """终态 Issue（stage 非终态）下，同一 pipeline 响应两处均不得报 stalled。"""
+    from src.domains.runtime.routes.pipeline import _get_issue_pipeline
+
+    _patch_dashboard_observability(monkeypatch)
+    seg = _seg(minutes=30)
+    seg.update({"issue_id": "#1", "title": "done", "repo_key": "owner/repo"})
+    pipeline = _get_issue_pipeline(
+        "owner/repo", "#1", [seg],
+        title_map={"#1": "done"},
+        stage_map={"#1": {"stage": "coding", "status": issue_status}},
+        bot_usernames=set(), feishu_name_cache={}, confirm_minutes=10)
+
+    assert pipeline["stalled"] is False
+    assert pipeline["stall_state"] != ps.STALL_STATE_STALLED
+    assert pipeline["observability"]["stalled"] is False
+    assert pipeline["observability"]["stall"]["stalled"] is False
