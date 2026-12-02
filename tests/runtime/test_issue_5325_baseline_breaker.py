@@ -164,6 +164,29 @@ class TestPersistentBreaker:
         assert len(breaker_env["label"]) == 1, "已升级链重启后不得重复告警/重复停派"
         assert len(breaker_env["pause"]) == 1
 
+    def test_different_reason_not_accumulated(self, breaker_env):
+        _fail_once(1)
+        _clear_memory()
+        _fail_once(2, BASELINE_TEXT.replace(
+            "reason=diverged_unaligned", "reason=head_unreachable"))
+        assert breaker_env["label"] == [], \
+            "持久化侧须按 reason 过滤，不同根因不得合并累计触发熔断"
+
+    def test_count_never_less_than_memory_when_persisted_stale(
+            self, breaker_env, monkeypatch):
+        monkeypatch.setattr(
+            service, "_persisted_baseline_failure_stats",
+            lambda *a, **k: {"count": 0, "first_at": 0, "last_at": 0,
+                             "escalated": False})
+        rec1 = service._record_baseline_failure(
+            NUM, "diverged_unaligned", task_id="t1", repo_key=REPO,
+            error_type="WORKSPACE_BASELINE_MISMATCH")
+        rec2 = service._record_baseline_failure(
+            NUM, "diverged_unaligned", task_id="t2", repo_key=REPO,
+            error_type="WORKSPACE_BASELINE_MISMATCH")
+        assert rec1["count"] == 1 and rec2["count"] == 2, \
+            "持久化面不可见本次写入时，计数须与内存取大，不能少计"
+
     def test_success_completion_resets_persisted_chain(self, breaker_env):
         _fail_once(1)
         # 成功后持久化链截断：完成时间晚于首次失败
