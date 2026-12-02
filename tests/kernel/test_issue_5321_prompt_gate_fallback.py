@@ -5,9 +5,10 @@
 改为按仓库形态判断：
 
 1. 存在 `scripts/run-checks.sh` → 直接执行该脚本；
-2. 不存在 → 执行组成门禁（`make lint` + `scripts/check-arch.py` +
-   `scripts/check-openapi-endpoints.py` + 相关 pytest），清单与
-   `scripts/check-all.sh` 口径一致。
+2. 不存在 → 至少执行组成门禁（`make lint` + `scripts/check-arch.py` +
+   `scripts/check-openapi-endpoints.py` + 相关 pytest），这只是最小集，
+   并非 `scripts/check-all.sh` 全量（后者另含 i18n/CSS/密钥/危险 DDL/F811/
+   前端棘轮等门禁，且不含 make lint / check-arch.py）。
 
 本用例覆盖两分支指引均在 prompt 中且不再有无条件引用。
 
@@ -53,14 +54,15 @@ def test_prompt_script_present_branch_runs_script():
 
 
 def test_prompt_script_absent_branch_runs_composed_gates():
-    """脚本不存在分支：执行组成门禁且与 check-all.sh 口径对齐。"""
+    """脚本不存在分支：执行最小组成门禁，且不宣称与 check-all.sh 全量等价。"""
     prompt = _prompt()
-    assert "不存在 → 执行组成门禁" in prompt
+    assert "不存在 → 至少执行以下组成门禁（最小集，非全量）" in prompt
     for gate in (
         "`make lint`",
         "`python3 scripts/check-arch.py`",
         "`python3 scripts/check-openapi-endpoints.py`",
         "相关 pytest",
-        "`scripts/check-all.sh` 口径一致",
+        "`scripts/check-all.sh` 另含 i18n/CSS/密钥/危险 DDL/F811/前端棘轮等门禁",
     ):
         assert gate in prompt, gate
+    assert "口径一致" not in prompt

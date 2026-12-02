@@ -1194,15 +1194,18 @@ def build_devops_agent_prompt(evt, history, oc_session_id, skills, feishu_ctx=No
                      "并在该 head 上复跑门禁；\n")
         # Issue #5321：门禁入口按仓库实际形态选择，不无条件假设存在
         # `scripts/run-checks.sh`（部分仓库无此脚本，硬编码会让 QA 空转/误报）。
-        # 组成门禁清单与 `scripts/check-all.sh` 口径对齐（make lint = 导入/未定义名/
-        # 重复定义等静态守卫；check-arch.py 架构环；check-openapi-endpoints.py 契约端点），
-        # 改 check-all.sh 时须同步本处，防止两套口径漂移。
+        # 无脚本时给出最小组成门禁（make lint = 导入/未定义名/重复定义等静态守卫；
+        # check-arch.py 架构环；check-openapi-endpoints.py 契约端点），只是下限，
+        # 并非 `scripts/check-all.sh` 的全量口径：后者另含 i18n/CSS/密钥/危险 DDL/
+        # F811/前端棘轮等门禁，且不含 make lint / check-arch.py。存在 check-all.sh
+        # 时应优先直接跑全量，不得把本最小清单当成等价全量。
         parts.append("- 门禁入口按仓库形态判断是否存在 `scripts/run-checks.sh`：\n")
         parts.append("  - 存在 → 直接执行该脚本（`scripts/run-checks.sh`），不要重复拼装组成门禁；\n")
-        parts.append("  - 不存在 → 执行组成门禁：`make lint` + "
+        parts.append("  - 不存在 → 至少执行以下组成门禁（最小集，非全量）：`make lint` + "
                      "`python3 scripts/check-arch.py` + "
                      "`python3 scripts/check-openapi-endpoints.py` + 相关 pytest；"
-                     "组成清单与 `scripts/check-all.sh` 口径一致；\n")
+                     "`scripts/check-all.sh` 另含 i18n/CSS/密钥/危险 DDL/F811/前端棘轮等门禁"
+                     "（且不含 make lint / check-arch.py），存在时应优先直接跑该脚本覆盖全量；\n")
         parts.append("- 任务 env `GRAPE_REVIEW_HEAD_SHA` / `GRAPE_DELIVERY_SHA` 给出被审 ref；"
                      "二者与 `pulls get` 的 head.sha 不一致时按显式失败上报，"
                      "不得静默沿用旧树；\n")
