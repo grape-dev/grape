@@ -4312,7 +4312,21 @@ def _post_github_issue(api_token: str, owner: str, repo: str, title: str,
         body["assignees"] = [assignee]
     return _github_req("POST", f"https://api.github.com/repos/{owner}/{repo}/issues", api_token, body)
 
-def _patch_issue_body(api_token: str, owner: str, repo: str, issue_num: int, body_text: str):
+def _record_issue_edit(repo_key: str, owner: str, repo: str, issue_num: int,
+                       body_text: str, fallback_provider: str) -> None:
+    """多任务模式 patch issue body → issue_edit 台账（provider 由 repo_key 派生）。"""
+    try:
+        from src.kernel.outbound_ledger import record_outbound, content_hash_md5
+        from src.kernel.repo_key import parse_repo_key, to_repo_key
+        provider = parse_repo_key(repo_key)[0] if repo_key else fallback_provider
+        record_outbound(provider, to_repo_key(f"{owner}/{repo}", provider), "issue_edit",
+                        str(issue_num), issue_number=str(issue_num),
+                        content_hash=content_hash_md5(body_text))
+    except Exception as _le:
+        log.warning(f"outbound_ledger record (_record_issue_edit) failed: {_le}")
+
+def _patch_issue_body(api_token: str, owner: str, repo: str, issue_num: int, body_text: str,
+                      repo_key: str = ""):
     """PATCH Issue body（追加多任务模式标记）。GitCode 版。"""
     import urllib.request as _ur, urllib.error as _uerr, json as _json
     url = f"https://gitcode.com/api/v5/repos/{owner}/{repo}/issues/{issue_num}?access_token={api_token}"
@@ -4325,30 +4339,27 @@ def _patch_issue_body(api_token: str, owner: str, repo: str, issue_num: int, bod
         raise
     # Issue #453 台账（S21，第六轮补漏）：多任务模式 patch issue body → issue_edit 记账，
     # 编辑回声对账（原先 marker 检测在 GitCode 必 miss）
-    try:
-        from src.kernel.outbound_ledger import record_outbound, content_hash_md5
-        from src.kernel.repo_key import to_repo_key
-        record_outbound("gitcode", to_repo_key(f"{owner}/{repo}", "gitcode"), "issue_edit",
-                        str(issue_num), issue_number=str(issue_num),
-                        content_hash=content_hash_md5(body_text))
-    except Exception as _le:
-        log.warning(f"outbound_ledger record (_patch_issue_body) failed: {_le}")
+    _record_issue_edit(repo_key, owner, repo, issue_num, body_text, "gitcode")
     return _out
 
-def _patch_github_issue_body(api_token: str, owner: str, repo: str, issue_num: int, body_text: str):
+def _patch_gitee_issue_body(api_token: str, owner: str, repo: str, issue_num: int, body_text: str,
+                            repo_key: str = ""):
+    """PATCH Issue body（Gitee v5：owner 路径 + body.repo，query access_token）。"""
+    from src.domains.runtime.vcs.providers import gitee as _gitee
+    _out = _gitee.request(
+        "PATCH", f"{_gitee.API_BASE}/repos/{owner}/issues/{issue_num}", api_token,
+        {"body": body_text, "repo": repo})
+    _record_issue_edit(repo_key, owner, repo, issue_num, body_text, "gitee")
+    return _out
+
+def _patch_github_issue_body(api_token: str, owner: str, repo: str, issue_num: int, body_text: str,
+                             repo_key: str = ""):
     """PATCH Issue body（GitHub 版）。"""
     from src.domains.mgmt.public import _github_req
     _out = _github_req("PATCH", f"https://api.github.com/repos/{owner}/{repo}/issues/{issue_num}",
                        api_token, {"body": body_text})
     # Issue #453 台账（S21，第六轮补漏）：GitHub 多任务模式 patch issue body → issue_edit 记账
-    try:
-        from src.kernel.outbound_ledger import record_outbound, content_hash_md5
-        from src.kernel.repo_key import to_repo_key
-        record_outbound("github", to_repo_key(f"{owner}/{repo}", "github"), "issue_edit",
-                        str(issue_num), issue_number=str(issue_num),
-                        content_hash=content_hash_md5(body_text))
-    except Exception as _le:
-        log.warning(f"outbound_ledger record (_patch_github_issue_body) failed: {_le}")
+    _record_issue_edit(repo_key, owner, repo, issue_num, body_text, "github")
     return _out
 
 def create_standard_task(repo_key: str, title: str, description: str,
@@ -5468,16 +5479,21 @@ async def create_task_via_issue(body: TaskCreateBody, user: dict = Depends(get_c
         try:
             _marker = "\n\n---\n[multi-task-mode] 本任务启用多任务模式，将由 Issue Agent 自动判断是否拆分为子任务执行。"
             # Issue #3349：PATCH 是同步 VCS 调用，卸载到工作线程（否则多任务模式建单同样阻塞事件循环）
-            if _is_github:
+            if _provider == "github":
                 # Issue #343: GitHub 写操作走 bot token
                 await asyncio.to_thread(
                     _patch_github_issue_body, api_token, owner, rname, issue_num,
-                    (body.description or "") + _marker)
+                    (body.description or "") + _marker, repo_key)
+            elif _provider == "gitee":
+                # A5：Gitee 写侧独立端点，不得落到 GitCode PATCH。
+                await asyncio.to_thread(
+                    _patch_gitee_issue_body, api_token, owner, rname, issue_num,
+                    (body.description or "") + _marker, repo_key)
             else:
                 # Issue #343: GitCode 写操作走 bot token
                 await asyncio.to_thread(
                     _patch_issue_body, api_token, owner, rname, issue_num,
-                    (body.description or "") + _marker)
+                    (body.description or "") + _marker, repo_key)
         except HTTPException:
             raise  # reauth_required 需要传递给前端
         except Exception as _e:

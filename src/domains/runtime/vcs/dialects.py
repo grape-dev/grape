@@ -84,7 +84,7 @@ class GitHubDialect(WebhookDialect):
             return ISSUE_OPENED
         if action in ("closed", "close"):
             return ISSUE_CLOSED
-        if action == "reopened":
+        if action in ("reopened", "reopen"):
             return ISSUE_REOPENED
         if action in ("updated", "update", "edit", "edited"):
             if "assignees" in changes or "assignee" in changes:
@@ -92,15 +92,17 @@ class GitHubDialect(WebhookDialect):
             if "labels" in changes:
                 return ISSUE_LABELED
             return ISSUE_UPDATED
-        if action == "assigned":
+        if action in ("assigned", "assign", "unassigned", "unassign"):
             return ISSUE_ASSIGNED
-        if action == "labeled":
+        if action in ("labeled", "label", "unlabeled", "unlabel"):
             return ISSUE_LABELED
         return ISSUE_UPDATED
 
     def _pr_type(self, action: str, payload: dict) -> str:
         merged = (payload.get("pull_request") or payload.get("pr") or {}).get("merged")
         if action in ("closed", "close") and merged:
+            return PR_MERGED
+        if action in ("merge", "merged") or merged:
             return PR_MERGED
         if action in ("closed", "close"):
             return PR_CLOSED
@@ -125,8 +127,11 @@ class GitHubDialect(WebhookDialect):
         elif evt in (PR_OPENED,) or _canon in ("pull_request", "merge_request"):
             evt = self._pr_type(action, payload)
         elif evt == ISSUE_COMMENT:
-            # gitee/github：PR 上的评论也有 issue_comment 头（pull_request_url 存在）
-            if _first(payload, "pull_request_url", "pull_request"):
+            # gitee/github：PR 上的评论也有 issue_comment 头（pull_request_url 存在）；
+            # GitHub 的 issue_comment 还会把 PR 实体放在 payload.issue.pull_request。
+            _issue_obj = payload.get("issue") if isinstance(payload.get("issue"), dict) else {}
+            if (_first(payload, "pull_request_url", "pull_request")
+                    or (_issue_obj and _issue_obj.get("pull_request"))):
                 evt = PR_COMMENT
 
         repo = payload.get("repository") or {}

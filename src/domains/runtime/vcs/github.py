@@ -63,6 +63,11 @@ class GitHubBackend(VcsBackend):
 
         # Issue comment
         if header == "issue_comment":
+            # PR 讨论也走 issue_comment，实体在 payload.issue.pull_request ——
+            # 归一为 note_hook_pr，避免按 issue 号派单（Issue #5302 A4）。
+            issue = payload.get("issue") if isinstance(payload.get("issue"), dict) else {}
+            if issue.get("pull_request"):
+                return PR_COMMENT
             return ISSUE_COMMENT
 
         # Pull request events
