@@ -240,6 +240,34 @@ class TestWorkerAutoUpgrade:
         result = asyncio.run(_run())
         assert result is False
 
+    def test_upgrade_success_clears_pending_without_loop(self):
+        """升级成功后必须清 pending_upgrade，不得在退避周期内反复重装。
+
+        2026-12-02 本机实证：成功分支漏清旗标 → 每 60~90s 重装一轮
+        （724 轮/天、每轮 35MB 下载 + 重启 runtime-agent）。
+        """
+        client = AsyncMock()
+        client.get_tags.return_value = []
+        client.claim_by_tag.return_value = None
+        client.claim.return_value = None
+        client.heartbeat.return_value = {
+            "status": "ok", "cancelled_tasks": [],
+            "latest_version": "h-newversion1234"
+        }
+
+        with patch("src.domains.runtime.engine.agent._read_local_worker_version", return_value="h-oldversion1234"), \
+             patch("src.domains.runtime.engine.agent._perform_upgrade",
+                   new=AsyncMock(return_value=True)) as m_upgrade, \
+             patch("src.domains.runtime.engine.agent._reregister",
+                   new=AsyncMock(return_value=([1], {}, []))), \
+             patch.dict("os.environ", {"RUNTIME_UPGRADE_BACKOFF_BASE": "0.05"}), \
+             patch("random.uniform", return_value=0):
+            asyncio.run(self._drive(ra._run_loop(
+                client, [1], poll_interval=0.01, heartbeat_interval=0.05, max_concurrent=4),
+                duration=1.2))
+            assert m_upgrade.await_count == 1, \
+                f"升级成功后不该重试，实际 {m_upgrade.await_count} 次"
+
     def test_heartbeat_none_skips_version_check(self):
         """心跳失败（None）时不执行版本对比（版本一致场景）。
 

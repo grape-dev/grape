@@ -5606,6 +5606,13 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                         _next = min(UPGRADE_BACKOFF_BASE * (2 ** upgrade_fail_count), UPGRADE_BACKOFF_MAX)
                         log.warning(f"Auto-upgrade failed (count={upgrade_fail_count}/{UPGRADE_MAX_RETRIES}), "
                                     f"will retry in {_next:.0f}s")
+                else:
+                    # 安装成功必须当场清旗标。漏掉的后果：pending_upgrade 一直为 True，
+                    # 退避 60s 到点又装一遍——2026-12-02 本机实证 724 轮/天、每轮 35MB
+                    # 下载 + 重启 runtime-agent。版本戳由安装脚本写入，下一轮比对自然对上。
+                    pending_upgrade = False
+                    upgrade_fail_count = 0
+                    log.info("Auto-upgrade: install succeeded, clearing pending_upgrade")
 
         # ---- sid 看门狗：清理幽灵 sid ----
         # active_tasks 里的任务如果已在服务端终态（failed/cancelled/completed/not_found），
