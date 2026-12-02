@@ -11,6 +11,7 @@ from datetime import datetime, timezone, timedelta
 
 from src.domains.insight.observability.bounded_writer import BoundedRowWriter
 from src.kernel.config import log
+from src.kernel.db_registry import cursor_for
 from src.kernel.session_manager import db, db_lock
 
 CST = timezone(timedelta(hours=8))
@@ -181,10 +182,14 @@ def record_rejects(day: str, pairs: list[tuple[str, str]]) -> None:
     for reason, name in pairs:
         counts[(reason, (name or "")[:64])] = counts.get((reason, (name or "")[:64]), 0) + 1
     try:
-        with db_lock:
+        # 走 cursor_for("insight")：本域有自有 DSN 时用域连接（autocommit），
+        # **不拿进程级 db_lock**；单库/测试拓扑才回落主库 + 锁（由 cursor_for 负责提交）。
+        # 拒收台账是高频热路径（拒收风暴时每条被拒事件都会进来），
+        # 挂全局锁会与写路径串行（历史上有批扫描占锁导致 504 的事故）。
+        with cursor_for("insight", write=True) as c:
             for (reason, name), cnt in counts.items():
                 reason = reason[:32]
-                cur = db.execute(
+                cur = c.execute(
                     "UPDATE obs_track_ingest_reject SET cnt = cnt + ? "
                     "WHERE day = ? AND reason = ? AND event_name = ?",
                     (cnt, day, reason, name),
@@ -192,19 +197,18 @@ def record_rejects(day: str, pairs: list[tuple[str, str]]) -> None:
                 if cur.rowcount:
                     continue
                 # 首见：先落 0 行（并发下可能被别人先插，IGNORE 掉），再统一累加
-                db.execute(
+                c.execute(
                     "INSERT OR IGNORE INTO obs_track_ingest_reject (day, reason, event_name, cnt) "
                     "VALUES (?, ?, ?, 0)",
                     (day, reason, name),
                 )
-                db.execute(
+                c.execute(
                     "UPDATE obs_track_ingest_reject SET cnt = cnt + ? "
                     "WHERE day = ? AND reason = ? AND event_name = ?",
                     (cnt, day, reason, name),
                 )
-            # 必须显式提交：这里的连接不是 autocommit（SQLite 与 MySQL 池都一样），
-            # 漏掉 commit 的表现就是「无异常、无日志、行始终不存在」——本缺陷最初就是这样被漏掉一轮。
-            db.commit()
+            # 自有 DSN 分支是 autocommit，无需 commit；单库回落分支由 cursor_for 提交。
+            # 漏提交的表现是「无异常、无日志、行始终不存在」——本缺陷最初就是这样漏掉一轮的。
     except Exception as e:  # noqa: BLE001 - 拒收台账失败不能影响主流程
         log.warning(f"obs-track: 拒收台账写入失败: {e}")
 
