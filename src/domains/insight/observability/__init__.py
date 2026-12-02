@@ -126,8 +126,9 @@ from src.kernel.session_scope_metrics import install as _install_session_scope_m
 # 查重把上游 403/超时折叠成 502 硬阻断建单时只有 ERROR 访问日志、无告警；
 # 收集器定义在 kernel（kernel 不依赖 domains），这里注册进本模块 registry。
 from src.kernel.issue_create_metrics import install as _install_issue_create_metrics
-# Issue #5302：入口语义补判指标（grape_issue_entry_promoted_total{reason}）——
-# 「状态变更型投递被提级为创建」此前只能 grep 日志，这里变成可巡检的计数器。
+# Issue #5302：入口语义补判指标（grape_issue_entry_check_total{outcome}，
+# outcome=promoted|probe_failed）——「状态变更型投递被提级为创建」与
+# 「卡片探针失败导致提级不生效」此前都只能 grep 日志，这里变成可巡检的计数器。
 from src.kernel.issue_entry_metrics import install as _install_issue_entry_metrics
 # Issue #4447：云沙箱状态上报失败指标（grape_sandbox_status_report_failed_total{status}）。
 # 此前 sandbox-status 422 只被吞成 WARNING，一个窗口无人发现；收集器定义在 kernel，

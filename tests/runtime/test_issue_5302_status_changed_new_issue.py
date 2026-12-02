@@ -122,7 +122,7 @@ def test_normalized_flat_payload_still_hits_promotion(monkeypatch):
     }
     evt = GitHubDialect().normalize(payload, "issues", "github")
     assert evt["type"] == "issue_updated", "flat status_changed must normalize to issue_updated"
-    evt.setdefault("payload", payload)
+    assert evt.get("payload") is payload, "normalize must carry the payload through"
     assert ep._promote_status_changed_new_issue(evt, RK) is True
     assert evt["type"] == "issue_opened"
 
@@ -168,3 +168,19 @@ def test_all_self_loop_entries_share_one_event_set():
         {"issue_comment", "note_hook_pr", "issue_updated", "issue_closed"}
     )
     assert "issue_opened" not in SELF_LOOP_EVENT_TYPES
+
+
+def test_self_loop_skip_record_is_written(monkeypatch):
+    """跳过副作用的行为覆盖：日志之外必须落 event_skipped(reason=self_loop)。"""
+    calls = []
+    import src.api.event_store as store
+
+    monkeypatch.setattr(
+        store, "append_skipped_event",
+        lambda *a, **k: calls.append((a, k)), raising=False,
+    )
+    ep._record_self_loop_skip(RK, "issue_closed", "grapedev-bot", "#42")
+    assert len(calls) == 1
+    args, kwargs = calls[0]
+    assert args[:4] == (RK, "issue_closed", "self_loop", "grapedev-bot")
+    assert kwargs.get("issue_id") == "#42"

@@ -2878,6 +2878,17 @@ def _should_skip_self_loop(event_type: str, is_bot_actor: bool) -> bool:
     return bool(is_bot_actor) and event_type in SELF_LOOP_EVENT_TYPES
 
 
+def _record_self_loop_skip(repo_key: str, event_type: str, actor: str, issue_id: str = "") -> None:
+    """自循环跳过：日志 + 落 event_skipped（reason=self_loop）。
+
+    副作用集中在此，行为用例可直接断言跳过记录被写入，不必拉起整条 run_pipeline。
+    """
+    log.info(f"Pipeline skip: self-loop detected (actor={actor} in bot_usernames, "
+             f"level-independent, repo={repo_key}, event_type={event_type})")
+    from src.api.event_store import append_skipped_event
+    append_skipped_event(repo_key, event_type, "self_loop", actor, issue_id=issue_id)
+
+
 def _promote_status_changed_new_issue(evt: dict, repo_key: str) -> bool:
     """把“新单以状态变更动词投递”补判为 issue_opened。
 
@@ -3209,9 +3220,7 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
             # （关单 → issue_updated → 交给 issue 角色 → 重开 + 重复答复）。
             # 状态变更不需要「开发者指令/澄清恢复」语义，直接跳过安全；issue_opened 不在
             # 名单里，bot 建单仍要走场景推荐。
-            log.info(f"Pipeline skip: self-loop detected (actor={actor} in bot_usernames, level-independent, repo={repo_key}, event_type={event_type})")
-            from src.api.event_store import append_skipped_event
-            append_skipped_event(repo_key, event_type, "self_loop", actor, issue_id=_pre_issue_id)
+            _record_self_loop_skip(repo_key, event_type, actor, _pre_issue_id or "")
             return result
         try:
             from src.kernel.token_resolver import TokenResolver, create_action_handler
