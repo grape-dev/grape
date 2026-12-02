@@ -2862,6 +2862,64 @@ def _resolve_issue_opened_agent(repo_key: str, evt: dict, attempts: int = 3,
     return (_org_entry or "vod", _existing_scene, _is_recommend)
 
 
+# 状态变更型投递的“创建语义”判据：只有首次出现的新单才可能被提级。
+# 600s 依据：issue 创建到 webhook 落库的观测延迟为个位数秒，取 600s 覆盖
+# 重试与时钟偏差；远超该窗口的投递按老单状态变更处理。
+_STATUS_CHANGED_NEW_ISSUE_WINDOW_SEC = 600
+
+
+def _promote_status_changed_new_issue(evt: dict, repo_key: str, event_type: str):
+    """把“新单以状态变更动词投递”补判为 issue_opened。
+
+    部分 VCS 方言把「新建」表达成状态迁移（action=status_changed），归一化只会落到
+    默认的 issue_updated，绕过 issue_opened 的创建分支（建卡 + 场景推荐），新单因此
+    拿不到场景绑定。四条同时满足才提级：
+
+      1) payload.action == status_changed
+      2) payload.issue.state == open
+      3) 该 issue 在本仓没有卡片行（首次出现）
+      4) payload.issue.created_at 距今 < _STATUS_CHANGED_NEW_ISSUE_WINDOW_SEC
+
+    后两条挡住「老单补投 / 卡片行缺失」被误判为新单。
+    """
+    payload = evt.get("payload") or {}
+    if str(payload.get("action") or "").strip().lower() != "status_changed":
+        return event_type, evt
+    issue = payload.get("issue") or {}
+    if str(issue.get("state") or "").strip().lower() != "open":
+        return event_type, evt
+    _num = issue.get("number")
+    if _num in (None, ""):
+        return event_type, evt
+    _num_s = str(_num).strip()
+    _created = str(issue.get("created_at") or "").strip()
+    if not _created:
+        return event_type, evt
+    try:
+        _c = datetime.fromisoformat(_created.replace("Z", "+00:00"))
+        if _c.tzinfo is None:
+            _c = _c.replace(tzinfo=timezone.utc)
+        _age = (datetime.now(timezone.utc) - _c).total_seconds()
+    except (TypeError, ValueError, OverflowError):
+        return event_type, evt
+    if _age > _STATUS_CHANGED_NEW_ISSUE_WINDOW_SEC or _age < 0:
+        return event_type, evt
+    try:
+        from src.domains.runtime.public import read_one_any
+        if read_one_any("issue_card_exists", (repo_key, _num_s)):
+            return event_type, evt
+    except Exception as _ce:  # noqa: BLE001 - 补判探针失败只能放行，不得阻断事件主链
+        log.warning(f"Pipeline: issue_card_exists probe failed ({repo_key}#{_num_s}): {_ce}")
+        return event_type, evt
+    evt["type"] = "issue_opened"
+    evt["_promoted_from_status_changed"] = True
+    from src.kernel import issue_entry_metrics as _entry_metrics
+    _entry_metrics.record_promoted()
+    log.info(f"Pipeline: status_changed promoted to issue_opened "
+             f"(new issue #{_num_s}, repo={repo_key})")
+    return "issue_opened", evt
+
+
 def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
                  repo_key_override: str = "", replay: bool = False) -> dict:
     """事件处理管道入口：归一化 → 路由 → 存储 → 返回结果
@@ -2894,6 +2952,14 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
     if not _normalize_account(account):
         evt["account"] = resolve_actor_account(evt, repo_key)
     event_type = evt.get("type", "unknown")
+
+    # 状态变更型投递的“创建语义”补判必须在场景/阶段路由之前完成：否则新单会按
+    # issue_updated 走更新分支，跳过建卡与场景推荐，场景绑定永远为空。
+    if event_type == "issue_updated":
+        try:
+            event_type, evt = _promote_status_changed_new_issue(evt, repo_key, event_type)
+        except Exception as _promo_e:  # noqa: BLE001 - 补判失败必须放行，保持原事件类型
+            log.warning(f"Pipeline: status_changed promote check failed: {_promo_e}")
 
     # Issue #3375：note_hook_pr 事件构建期预取 PR 作用域（PR 号 + 本次 diff 文件清单），
     # 供 prompt 输出作用域声明；fail-open，取不到不影响事件处理。
