@@ -414,15 +414,20 @@ STALL_STATE_GRACE = "grace"
 STALL_STATE_STALLED = "stalled"
 STALL_STATE_UNKNOWN = "unknown"
 
-# Issue #5361：Issue 原生终态集合（与 a2a closed 门禁同口径：closed 及平台变体）。
-TERMINAL_ISSUE_STATES = ("closed", "cancelled", "canceled", "done", "completed")
+# Issue #5361：Issue 原生终态词汇单源 = a2a closed 门禁（closed 及平台变体），
+# 不再在此保留第二份字面量，避免两处终态集合未来漂移（QA 判断项 S1）。
+from src.api.a2a_dispatch_idempotency import (
+    CLOSED_ISSUE_STATES as TERMINAL_ISSUE_STATES,
+    is_issue_closed_state,
+)
 
 
 def is_issue_terminal(*, stage="", task_status="", issue_state="") -> bool:
     """Issue #5361 统一终态判定（停滞终态前置门的单一判据）。
 
     命中任一即视为「需求已收口，不应再报停滞」：
-    - Issue 原生 state 已 closed/cancelled 等终态（VCS 权威，兼容 dict 形态）；
+    - Issue 原生 state 已 closed/cancelled 等终态（VCS 权威，归一逻辑复用
+      ``is_issue_closed_state``，兼容 dict 形态）；
     - 内部 ``stage`` 已落 TERMINAL_ISSUE_STAGES（done/pending_review/cancelled）；
     - 内部 ``task_status`` 已落 TERMINAL_TASK_STATUSES。
     ``pending_review`` 属人工闸门，同样不再报 stalled。
@@ -430,10 +435,7 @@ def is_issue_terminal(*, stage="", task_status="", issue_state="") -> bool:
     注意：仅「pipeline 最新事件 completed」不等于 Issue 终态——那正是
     Issue #4902 的 stage_not_advanced 场景（执行完成但需求仍在途），不得短路。
     """
-    state = issue_state
-    if isinstance(state, dict):
-        state = state.get("state") or state.get("status") or ""
-    if str(state or "").strip().lower() in TERMINAL_ISSUE_STATES:
+    if is_issue_closed_state(issue_state):
         return True
     return (str(stage or "").strip() in TERMINAL_ISSUE_STAGES
             or str(task_status or "").strip() in TERMINAL_TASK_STATUSES)
@@ -442,9 +444,10 @@ def is_issue_terminal(*, stage="", task_status="", issue_state="") -> bool:
 def resolve_stall_verdict(verdict, *, terminal=False):
     """Issue #5361 统一停滞判定入口的终态前置门。
 
-    顶层停滞字段与 ``observability.stall`` 共同调用本函数，收敛为同一口径：
-    终态时强制 ``stalled=False``、``stall_state`` 不为 ``stalled``；其余字段
-    （含 ``stalled_minutes``）原值保留，读侧字段契约不变。
+    ``observability.stall`` 经本函数收口；顶层停滞字段在 ``compute_stall_state``
+    内用同一 ``is_issue_terminal`` 判据短路。终态时强制 ``stalled=False``、
+    ``stall_state`` 不为 ``stalled``；其余字段（含 ``stalled_minutes``）原值保留，
+    读侧字段契约不变。
     """
     if not isinstance(verdict, dict) or not terminal:
         return verdict
@@ -517,14 +520,18 @@ def compute_stall_state(issue_events, stage, task_status="", confirm_minutes=Non
     if last_status in ("running", "dispatched", "queued", "pending"):
         out["stall_state"] = STALL_STATE_RUNNING
         return out
-    if stage in TERMINAL_ISSUE_STAGES or task_status in TERMINAL_TASK_STATUSES:
-        out["stall_state"] = STALL_STATE_COMPLETED
-        return out
+    # Issue #5361：终态判定只做一次（含 Issue 原生 state），全函数复用同一结果，
+    # 避免同输入多处判定漂移（QA 判断项 S3）。终态仍保留 stalled_minutes 原算值。
+    terminal = is_issue_terminal(
+        stage=stage, task_status=task_status, issue_state=issue_state)
     if last_status != "completed":
-        out["stall_state"] = STALL_STATE_UNKNOWN
+        out["stall_state"] = (STALL_STATE_COMPLETED if terminal
+                              else STALL_STATE_UNKNOWN)
         return out
     ts = _parse_stall_ts(last.get("completed_at") or "")
     if ts is None:
+        if terminal:
+            out["stall_state"] = STALL_STATE_COMPLETED
         return out
     minutes = max(0, int((datetime.now(timezone.utc) - ts).total_seconds() // 60))
     if confirm_minutes is None:
@@ -539,15 +546,16 @@ def compute_stall_state(issue_events, stage, task_status="", confirm_minutes=Non
     except (TypeError, ValueError):
         confirm_minutes = DEFAULT_CONFIRM_MINUTES
     out["stalled_minutes"] = minutes
+    if terminal:
+        out["stall_state"] = STALL_STATE_COMPLETED
+        return out
     if minutes >= max(confirm_minutes, 0):
         out["stall_state"] = STALL_STATE_STALLED
         out["stalled"] = True
     else:
         out["stall_state"] = STALL_STATE_GRACE
-    # Issue #5361：统一终态前置门（Issue 已 closed/cancelled → 非 stalled）。
-    return resolve_stall_verdict(
-        out, terminal=is_issue_terminal(
-            stage=stage, task_status=task_status, issue_state=issue_state))
+    # 非终态才走到这里；终态已用同一 terminal 结果短路，无需二次判定。
+    return out
 
 
 def attach_stall_state(target, issue_events, stage, task_status="", confirm_minutes=None,

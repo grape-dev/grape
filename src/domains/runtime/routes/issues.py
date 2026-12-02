@@ -611,6 +611,21 @@ def _issue_stage_status_by_id(issue_id) -> tuple[str, str] | None:
         return None
 
 
+def _issue_native_state(repo_key, number) -> str:
+    """Issue #5361：读 Issue 原生终态 state（closed/cancelled 等），失败降级空串。
+
+    详情与 pipeline 两个读路径复用同一 helper（QA 判断项 S2），避免重复
+    try/except + 降级日志；读取失败不阻断读侧。
+    """
+    try:
+        from src.api.a2a_dispatch_idempotency import check_issue_closed
+        _closed, _state, _ = check_issue_closed(repo_key, number)
+        return _state or ""
+    except Exception as _ce:  # noqa: BLE001 - 终态读取失败不阻断读侧
+        log.debug(f"issue closed-state read failed: {_ce}")
+        return ""
+
+
 def _issue_internal_id_by_number(repo_keys: list[str], number) -> int | None:
     """Issue #4024：按 issue number 在跨平台候选键内解析规范内部主键（issue.id）。
 
@@ -2063,12 +2078,7 @@ def get_issue_pipeline_by_id(issue_id: int, user: dict = Depends(require_no_sess
         "sre_result": _sre_result,
     }
     # Issue #5361：Issue 原生终态（closed/cancelled）喂给停滞判定，与 detail 同口径。
-    try:
-        from src.api.a2a_dispatch_idempotency import check_issue_closed
-        _closed, _issue_state, _ = check_issue_closed(repo_key, issue_number)
-    except Exception as _ce:  # noqa: BLE001 - 终态读取失败不阻断读侧
-        log.debug(f"issue pipeline-by-id closed-state read failed: {_ce}")
-        _issue_state = ""
+    _issue_state = _issue_native_state(repo_key, issue_number)
     attach_stall_state(_out, events, _biz_stage, _biz_status, issue_state=_issue_state)
     # Issue #4412：阻塞原因 / 阶段链 / 最后有效进展 / 心跳（无需询问 Agent 即可见）。
     try:
@@ -4189,12 +4199,7 @@ def get_issue_pipeline(owner: str, repo: str, number: str,
                 _biz_stage = _by_id_stage or _biz_stage
                 _biz_status = _by_id_status
     # Issue #5361：Issue 原生终态（closed/cancelled）喂给停滞/诊断判定，与 detail 同口径。
-    try:
-        from src.api.a2a_dispatch_idempotency import check_issue_closed
-        _closed, _issue_state, _ = check_issue_closed(repo_keys[0], num)
-    except Exception as _ce:  # noqa: BLE001 - 终态读取失败不阻断 pipeline 读侧
-        log.debug(f"issue pipeline closed-state read failed: {_ce}")
-        _issue_state = ""
+    _issue_state = _issue_native_state(repo_keys[0], num)
     enrich_pipeline_business_status(
         pipeline, _biz_stage, _biz_status,
         load_segment_task_refs(repo_keys, _pipeline_segment_seqs(pipeline)),
