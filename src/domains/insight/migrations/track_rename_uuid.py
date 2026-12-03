@@ -152,7 +152,9 @@ def migrate(conn: Any = None) -> int:
                         f"VALUES ({', '.join([ph] * (len(cols) + 1))})"
                     )
                 rows = cursor.execute(f"SELECT {sel} FROM {old_table}")
-                repo_idx = cols.index("repo_dim_id") if "repo_dim_id" in cols else -1
+                # values 里旧主键在最前（不在搬运列时），下标要整体后移一位
+                _off = 0 if pk_in_cols else 1
+                repo_idx = (cols.index("repo_dim_id") + _off) if "repo_dim_id" in cols else -1
                 batch: list[tuple] = []
                 for row in rows.fetchall():
                     values = list(row)

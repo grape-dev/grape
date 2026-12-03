@@ -117,7 +117,7 @@ def test_migration_moves_rows_and_drops_legacy_tables(legacy_db):
     rows = _q("SELECT id, event_id, repo_dim_id, node_kind FROM grape_t_obs_track_event ORDER BY event_id")
     assert [r[1] for r in rows] == ["e10", "e11"]
     for r in rows:
-        assert len(r[0]) == 36 and uuid.UUID(r[0])  # 字符串 UUID 主键
+        assert len(r[0]) in (32, 36) and uuid.UUID(r[0])  # uuid5().hex = 32 hex，列宽 VARCHAR(36) 兼容
         assert r[3] == ""  # 旧表没有 node_kind → 新表该列为空串，不因缺列失败
 
     expected = {mig._pk_uuid("obs_track_dim_repo", 1): "e10",
