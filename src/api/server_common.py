@@ -18,9 +18,11 @@ import uuid as _uuid
 import re as _re
 from datetime import datetime as _dt, timezone as _tz
 
+import asyncio as _asyncio
+
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.routing import APIRoute
 
@@ -51,6 +53,32 @@ __all__ = [
     "route_registry_conflicts",
     "RouteRegistryConflict",
 ]
+
+
+class IssueAttachmentStaticFiles(StaticFiles):
+    """Issue 附件静态服务（Issue #5347：历史 pending/ 链接 302 兜底）。
+
+    新链接已统一为 ``{owner}/{repo}/{issue_number}/{filename}``；旧正文里残留的
+    ``{owner}/{repo}/pending/{filename}`` 在文件已归档、pending 对象已删除后
+    仍会被访问——此时按文件名定位正式归档 URL 并 302 重定向，避免历史链接静默 404。
+    """
+
+    async def get_response(self, path, scope):  # noqa: D401 - Starlette hook
+        parts = str(path or "").strip("/").split("/")
+        if len(parts) == 4 and parts[2] == "pending":
+            owner, repo, filename = parts[0], parts[1], parts[3]
+            try:
+                from src.domains.runtime.issues_center import (
+                    resolve_pending_attachment_redirect)
+                target = await _asyncio.to_thread(
+                    resolve_pending_attachment_redirect, owner, repo, filename)
+            except Exception as e:
+                log.warning(f"issue attachment pending redirect failed "
+                            f"{owner}/{repo}/{filename}: {e}")
+                target = None
+            if target:
+                return RedirectResponse(target, status_code=302)
+        return await super().get_response(path, scope)
 
 
 def is_loopback(request: Request) -> bool:
@@ -770,7 +798,7 @@ def attach_frontend(app: FastAPI) -> None:
     # Issue 附件静态服务（Task Center 上传的文件）
     _ISSUE_ATTACH_DIR = os.path.join(_WS_DIR, "..", "data", "issue_attachments")
     os.makedirs(_ISSUE_ATTACH_DIR, exist_ok=True)
-    app.mount("/static/issue_attachments", StaticFiles(directory=_ISSUE_ATTACH_DIR), name="issue_attachments")
+    app.mount("/static/issue_attachments", IssueAttachmentStaticFiles(directory=_ISSUE_ATTACH_DIR), name="issue_attachments")
 
     # Community uploads (images for markdown posts)
     _COMMUNITY_UPLOAD_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "community_uploads")

@@ -7997,11 +7997,177 @@ def _baseline_issue_key(issue) -> str:
     return str(issue or "-").strip().lstrip("#") or "-"
 
 
-def _record_baseline_failure(issue, reason, task_id: str = "") -> dict:
+# Issue #5325：同因连续失败熔断的持久化口径。
+# 既有 `_baseline_failure_state` 是进程内字典，跨引擎/跨设备各自从 0 计数——#4373 在
+# 3 台不同引擎反复 mismatch 却始终未熔断。改为从持久化失败记录（agent_tasks.errors）
+# 按 (repo, issue, error_type) 统计窗口内次数；DB 不可用时回退进程内计数（测试兼容）。
+_BASELINE_ESCALATED_MARKER = "BASELINE_FAILURE_ESCALATED"
+_PERSISTED_BASELINE_SCAN_LIMIT = 500
+
+
+def _parse_task_ts(value) -> float:
+    """agent_tasks 时间列 → epoch 秒（兼容 ISO 带时区与 sqlite 'YYYY-MM-DD HH:MM:SS'）。"""
+    text = str(value or "").strip()
+    if not text:
+        return 0.0
+    try:
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except Exception:
+        pass
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S"):
+        try:
+            return datetime.strptime(text, fmt).replace(tzinfo=timezone.utc).timestamp()
+        except Exception:
+            continue
+    return 0.0
+
+
+def _errors_has_code(errors_raw, code: str, reason: str = "") -> bool:
+    """agent_tasks.errors（JSON 列表或原文）是否含指定 error_code。
+
+    ``reason`` 非空时按错误 JSON 的 ``reason`` 字段过滤（#5325 复审：持久化侧须与
+    进程内「同因」判据一致，避免不同根因被合并累计过早熔断）。字符串条目按
+    ``parse_baseline_error_text`` 还原 reason；无法确认原因时不命中。
+    """
+    if not code:
+        return False
+    vals = errors_raw
+    if isinstance(errors_raw, str):
+        try:
+            vals = json.loads(errors_raw)
+        except Exception:
+            if code not in errors_raw:
+                return False
+            if not reason:
+                return True
+            from src.domains.runtime.engine.repogit import parse_baseline_error_text
+            return str(parse_baseline_error_text(errors_raw).get("reason") or "") == reason
+    if not isinstance(vals, list):
+        vals = [str(vals or "")]
+    for entry in vals:
+        if isinstance(entry, dict):
+            if str(entry.get("error_code") or "") != code:
+                continue
+            if not reason or str(entry.get("reason") or "") == reason:
+                return True
+        elif isinstance(entry, str) and code in entry:
+            if not reason:
+                return True
+            from src.domains.runtime.engine.repogit import parse_baseline_error_text
+            if str(parse_baseline_error_text(entry).get("reason") or "") == reason:
+                return True
+    return False
+
+
+def _persisted_baseline_failure_stats(repo_key: str, issue, error_type: str,
+                                      window: float, reason: str = "") -> dict | None:
+    """从持久化失败记录统计窗口内同 repo+issue+error_type 失败次数。
+
+    成功完成任务（status=completed）作为「连续链」截断：只统计其完成时间之后的
+    失败，进程重启/换设备后仍按同一 DB 口径累计。返回 None = 持久化面不可用，
+    调用方回退进程内计数。
+    """
+    if not repo_key:
+        return None
+    issue_key = _baseline_issue_key(issue)
+    if issue_key == "-" or not error_type:
+        return None
+    now = time.time()
+    window_start = now - window
+    try:
+        # 只读扫描走独立读游标（多库拓扑锁外连接），不持进程级 db_lock 做批量读。
+        with _rt_read_ctx() as c:
+            c.execute(
+                "SELECT id, created_at, completed_at, status, errors FROM agent_tasks "
+                "WHERE repo_key=? AND issue_id IN (?, ?) "
+                "ORDER BY created_at DESC LIMIT ?",
+                (repo_key, issue_key, f"#{issue_key}",
+                 _PERSISTED_BASELINE_SCAN_LIMIT))
+            rows = c.fetchall() or []
+    except Exception as e:
+        log.warning(f"baseline breaker: persisted failure query failed repo={repo_key} "
+                    f"issue=#{issue_key}: {e}")
+        return None
+    success_at = 0.0
+    parsed = []
+    for row in rows:
+        created_at = _parse_task_ts(row[1])
+        completed_at = _parse_task_ts(row[2])
+        status = str(row[3] or "")
+        errors_raw = row[4]
+        parsed.append((str(row[0] or ""), created_at, status, errors_raw))
+        if status == "completed":
+            done = completed_at or created_at
+            if done > success_at:
+                success_at = done
+    count = 0
+    first_at = 0.0
+    last_at = 0.0
+    escalated = False
+    seen = set()
+    for tid, created_at, status, errors_raw in parsed:
+        if status not in ("failed", "timeout_failed", "blocked", "cancelled"):
+            continue
+        if created_at < window_start:
+            continue
+        if success_at and created_at <= success_at:
+            continue
+        if not _errors_has_code(errors_raw, error_type, reason):
+            continue
+        if tid in seen:
+            continue
+        seen.add(tid)
+        count += 1
+        first_at = created_at if not first_at else min(first_at, created_at)
+        last_at = max(last_at, created_at)
+        if _errors_has_code(errors_raw, _BASELINE_ESCALATED_MARKER):
+            escalated = True
+    return {"count": count, "first_at": first_at or now,
+            "last_at": last_at or now, "escalated": escalated}
+
+
+def _append_task_error_marker(task_id: str, code: str) -> str:
+    """把熔断标记写入该失败任务的 errors，作为跨进程/跨设备「本链已升级」凭据。"""
+    if not task_id:
+        return "no_task"
+    try:
+        with db_lock:
+            c = _rt_db.cursor()
+            c.execute("SELECT errors FROM agent_tasks WHERE id=?", (task_id,))
+            row = c.fetchone()
+            errs = []
+            if row and row[0]:
+                try:
+                    errs = json.loads(row[0])
+                    if not isinstance(errs, list):
+                        errs = [str(errs)]
+                except Exception:
+                    errs = [str(row[0])]
+            if any(isinstance(e, dict) and e.get("error_code") == code for e in errs):
+                return "present"
+            errs.append({"error_code": code,
+                         "message": "baseline failure breaker escalated once"})
+            # 首条保护式（与 #4023 失败原因落库同口径）：头部诊断不被挤掉
+            errs = errs[:1] + errs[1:][-4:] if len(errs) > 5 else errs
+            c.execute("UPDATE agent_tasks SET errors=? WHERE id=?",
+                      (json.dumps(errs), task_id))
+            _rt_db.commit()
+        return "appended"
+    except Exception as e:
+        log.warning(f"baseline breaker: append escalation marker failed task={task_id}: {e}")
+        return "failed"
+
+
+def _record_baseline_failure(issue, reason, task_id: str = "", repo_key: str = "",
+                             error_type: str = "") -> dict:
     """同 issue 连续同因失败计数（reason 变化或超窗即重置；同 task 去抖）。
 
-    返回本次计数与是否达阈值；跨进程不做聚合，打点语义为「单进程连续 N 次」，
-    跨进程聚合交由日志采集侧（与 Spec 风险声明一致）。
+    Issue #5325：计数优先读**持久化失败记录**（``repo_key`` + ``error_type`` 给定
+    时按 DB 统计窗口内次数），使进程重启/换设备后同因失败仍累计并触发熔断；
+    DB 面不可用（无 repo_key / 查询异常）时回退进程内计数，保持既有调用兼容。
 
     Issue #4410 增补：
     - ``task_id`` 去抖：同一 task 在同一窗口内重复上报同因失败只计一次
@@ -8028,21 +8194,44 @@ def _record_baseline_failure(issue, reason, task_id: str = "") -> dict:
             st["last_task"] = tid
         st["last_at"] = now
         _baseline_failure_state[key] = st
-        return {
-            "issue": key,
-            "reason": r,
+        memory = {
             "count": st["count"],
             "first_at": st["first_at"],
             "last_at": st["last_at"],
-            "window_seconds": window,
-            "threshold": threshold,
-            "triggered": st["count"] >= threshold,
-            "task_id": tid,
-            "deduped": deduped,
-            "escalate_threshold": esc_threshold,
             "escalated": bool(st.get("escalated")),
-            "escalate": st["count"] >= esc_threshold and not st.get("escalated"),
         }
+    persisted = _persisted_baseline_failure_stats(
+        repo_key, key, error_type, window, reason=r) if repo_key else None
+    if persisted is not None:
+        # 读写连接分离/读副本时刚写入的本次失败可能不可见 → 与内存计数取大，
+        # 避免持久化面少计一次（#5325 复审）。first_at 取更早者保持链起点语义。
+        count = max(int(persisted.get("count") or 0), int(memory["count"] or 0), 0)
+        first_candidates = [float(v) for v in
+                            (persisted.get("first_at"), memory["first_at"]) if v]
+        first_at = min(first_candidates) if first_candidates else now
+        last_at = max(float(persisted.get("last_at") or 0),
+                      float(memory["last_at"] or 0)) or now
+        escalated = bool(persisted.get("escalated")) or memory["escalated"]
+    else:
+        count = memory["count"]
+        first_at = memory["first_at"]
+        last_at = memory["last_at"]
+        escalated = memory["escalated"]
+    return {
+        "issue": key,
+        "reason": r,
+        "count": count,
+        "first_at": first_at,
+        "last_at": last_at,
+        "window_seconds": window,
+        "threshold": threshold,
+        "triggered": count >= threshold,
+        "task_id": tid,
+        "deduped": deduped,
+        "escalate_threshold": esc_threshold,
+        "escalated": escalated,
+        "escalate": count >= esc_threshold and not escalated,
+    }
 
 
 def _reset_baseline_failure(issue) -> None:
@@ -8146,6 +8335,10 @@ def _escalate_baseline_issue(task: dict, struct: dict, record: dict) -> dict:
         if not st or st.get("escalated"):
             return out
         st["escalated"] = True
+    # Issue #5325：把升级标记持久化到该失败任务的 errors——进程重启/换设备后
+    # 仍能识别「本链已升级」，避免重复告警与重复动作。
+    out["marker"] = _append_task_error_marker(
+        str((task or {}).get("id") or ""), _BASELINE_ESCALATED_MARKER)
     # ① 暂停自动重派（既有状态机：awaiting_input + 人工 stage）
     try:
         from src.domains.runtime.issues_center import mark_issue_manual_status
@@ -8685,7 +8878,9 @@ def fail_task(task_id, error, exit_code=-1, error_code: str = ""):
     if _err_struct:
         try:
             _repeat = _record_baseline_failure(
-                _err_struct.get("issue"), _err_struct.get("reason"), task_id=task_id)
+                _err_struct.get("issue"), _err_struct.get("reason"), task_id=task_id,
+                repo_key=str((task or {}).get("repo_key") or ""),
+                error_type="WORKSPACE_BASELINE_MISMATCH")
             if _repeat.get("triggered"):
                 _first_iso = datetime.fromtimestamp(
                     _repeat["first_at"], timezone.utc).isoformat()
