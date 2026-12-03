@@ -275,3 +275,46 @@ def test_resume_markers_never_evict_attempt_counter():
     assert next(e for e in entries
                 if e.get("error_code") == "HANDOFF_MISSING")["attempt"] == 1
     assert len(entries) <= 8
+
+
+def test_transient_requeue_carries_handoff_markers(monkeypatch):
+    """瞬时回炉不得清掉交接计数/续跑标记（否则续跑轮可再次续跑）。"""
+    from src.domains.runtime.engine import transient_retry as tr
+
+    _seed("t_r1", runtime_session_id="oc-abc")
+    with db_lock:
+        db.cursor().execute(
+            "UPDATE agent_tasks SET errors=? WHERE id='t_r1'",
+            (json.dumps([
+                {"error_code": "HANDOFF_MISSING", "attempt": 2},
+                {"error_code": "HANDOFF_RESUME", "attempt": 1, "source": "complete"},
+                {"error_code": "HANDOFF_ALERTED", "attempt": 2},
+                {"error_code": "HANDOFF_RESUME_SKIPPED", "reason": "requeue_failed"},
+                {"error_code": "NO_TOKEN", "reason": "x"},
+            ]),))
+        db.commit()
+    tr._do_requeue("t_r1")
+    entries = _errors_of(_row("t_r1"))
+    codes = [e.get("error_code") for e in entries if isinstance(e, dict)]
+    assert "TRANSIENT_RETRY" in codes
+    assert "NO_TOKEN" not in codes
+    missing = next(e for e in entries if e.get("error_code") == "HANDOFF_MISSING")
+    assert missing["attempt"] == 2                      # 计数不归零
+    assert "HANDOFF_RESUME" in codes
+    assert "HANDOFF_ALERTED" in codes
+    assert "HANDOFF_RESUME_SKIPPED" in codes
+
+
+def test_append_task_error_keeps_handoff_pins():
+    """普通错误追加到 5 槽上限时，交接计数/续跑标记不被挤出窗口。"""
+    from src.domains.runtime.engine import transient_retry as tr
+
+    _seed("t_r1", runtime_session_id="oc-abc",
+          errors=json.dumps([{"error_code": "HANDOFF_MISSING", "attempt": 1},
+                             {"error_code": "HANDOFF_RESUME", "attempt": 1}]))
+    for i in range(6):
+        tr._append_task_error("t_r1", {"error_code": "BUSINESS_ERR", "n": i})
+    entries = _errors_of(_row("t_r1"))
+    codes = [e.get("error_code") for e in entries if isinstance(e, dict)]
+    assert "HANDOFF_MISSING" in codes and "HANDOFF_RESUME" in codes
+    assert len(entries) <= 5

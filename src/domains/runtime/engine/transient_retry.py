@@ -364,6 +364,29 @@ def parse_task_errors(raw) -> list:
     return [str(v)]
 
 
+def _pin_codes() -> set:
+    """errors 裁剪窗口必须保留的条目码：模型配置计数 + 交接计数/续跑标记。"""
+    codes = {MODEL_CONFIG_ALERT}
+    try:
+        from src.domains.runtime.handoff_guard import HANDOFF_CARRY_CODES
+
+        codes.update(HANDOFF_CARRY_CODES)
+    except Exception:  # noqa: BLE001 - 导入失败只影响保活，不阻断重试主流程
+        pass
+    return codes
+
+
+def _prune_task_errors(entries, slots: int = TASK_ERROR_SLOTS) -> list:
+    """裁剪 errors 到 slots 条，但 pin 住的条目（模型配置/交接）永不挤出。"""
+    codes = _pin_codes()
+    pinned = [e for e in entries
+              if isinstance(e, dict) and e.get("error_code") in codes]
+    rest = [e for e in entries
+            if not (isinstance(e, dict) and e.get("error_code") in codes)]
+    budget = max(0, slots - len(pinned))
+    return (rest[-budget:] if budget else []) + pinned
+
+
 def _append_task_error(task_id, entry: dict):
     """R53：agent_tasks.errors 追加结构化条目（保留最近 TASK_ERROR_SLOTS 条）。"""
     with db_lock:
@@ -373,7 +396,7 @@ def _append_task_error(task_id, entry: dict):
         errs = parse_task_errors(row[0] if row else None)
         errs.append(entry)
         c.execute("UPDATE agent_tasks SET errors=? WHERE id=?",
-                  (json.dumps(errs[-TASK_ERROR_SLOTS:]), task_id))
+                  (json.dumps(_prune_task_errors(errs)), task_id))
         db.commit()
 
 
@@ -451,7 +474,7 @@ def record_model_config_error(task_id, reason: str = "", error_class: str = CONF
                 "reason": (reason or "")[:200],
             })
             c.execute("UPDATE agent_tasks SET errors=? WHERE id=?",
-                      (json.dumps(kept[-TASK_ERROR_SLOTS:]), task_id))
+                      (json.dumps(_prune_task_errors(kept)), task_id))
             db.commit()
     except Exception as e:
         log.warning(f"transient_retry: record model config error failed for {task_id}: {e}")
@@ -492,14 +515,16 @@ def _do_requeue(task_id):
             # 归档旧 errors 到事件侧 agent_logs（第 9 轮外审：note 声称 archived 但无实现）——
             # 旧诊断（NO_TOKEN/COMMENT_POST_FAILED 等）不随 5 槽清空丢失，任务详情外仍可查
             _archived = []
-            _carried = []          # Issue #3822：累计计数条目跨轮次保留（不归档、不清空）
+            _carried = []          # 累计计数/交接标记条目跨轮次保留（不归档、不清空）
             try:
                 _pe = json.loads(_prior_errors) if _prior_errors else []
                 if isinstance(_pe, list):
-                    _carried = [e for e in _pe if _is_model_config_alert(e)][-1:]
+                    _pin = _pin_codes()
+                    _carried = [e for e in _pe
+                                if isinstance(e, dict) and e.get("error_code") in _pin]
                     _archived = [e for e in _pe if not (
                         isinstance(e, dict) and str(e.get("error_code", "")).startswith("TRANSIENT_RETRY"))
-                        and not _is_model_config_alert(e)]
+                        and not (isinstance(e, dict) and e.get("error_code") in _pin)]
             except Exception:
                 pass
             # 归零 runtime_id 时回填 pool_tag/pool_agent_type（claim 兜底回收同款，

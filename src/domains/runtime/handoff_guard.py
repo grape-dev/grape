@@ -75,9 +75,16 @@ STATUS_MISSING = "missing"
 HANDOFF_MISSING_CODE = "HANDOFF_MISSING"
 HANDOFF_ALERTED_CODE = "HANDOFF_ALERTED"
 # 续跑编排（Issue #5425）：每任务只允许一次，成功/跳过各落一条结构化条目。
-# 只复用 agent_tasks.errors（经 transient_retry._append_task_error 统一裁剪），不新增列。
+# 只复用 agent_tasks.errors（由 _store_resume_entry 原地合并并 pin 到裁剪窗口），不新增列。
 HANDOFF_RESUME_CODE = "HANDOFF_RESUME"
 HANDOFF_RESUME_SKIPPED_CODE = "HANDOFF_RESUME_SKIPPED"
+# 跨轮携带的交接条目：transient 回炉重写 errors 时必须保留，否则计数/续跑标记清空。
+HANDOFF_CARRY_CODES = (
+    HANDOFF_MISSING_CODE,
+    HANDOFF_ALERTED_CODE,
+    HANDOFF_RESUME_CODE,
+    HANDOFF_RESUME_SKIPPED_CODE,
+)
 ESCALATE_AT = 2
 
 # 续跑跳过的结构化原因（写入 HANDOFF_RESUME_SKIPPED.reason，测试按枚举断言）
@@ -467,8 +474,7 @@ def register_missing_handoff(task: dict, alert_at: int = ESCALATE_AT) -> dict:
     if not task_id:
         return out
     try:
-        from src.domains.runtime.engine.transient_retry import (
-            _append_task_error, parse_task_errors)
+        from src.domains.runtime.engine.transient_retry import parse_task_errors
     except Exception as e:  # noqa: BLE001 - 计数失败不阻断自报流程
         log.warning(f"[handoff-guard] marker helpers unavailable task={task_id}: {e}")
         return out
@@ -682,8 +688,8 @@ def _store_resume_entry(task_id: str, entry: dict):
     形成无限续跑（且每次都会回队打断正在跑的会话）。
 
     这里按 error_code 原地合并（同类只保留最后一条），并把 HANDOFF_MISSING /
-    HANDOFF_ALERTED 始终保留在裁剪窗口内。只复用既有 errors 列，不新增列。
-    调用方已持有 db_lock 时（requeue 同事务路径）可传入 cursor。
+    HANDOFF_ALERTED / HANDOFF_RESUME / HANDOFF_RESUME_SKIPPED 始终保留在裁剪窗口内。
+    只复用既有 errors 列，不新增列。
     """
     code = (entry or {}).get("error_code") or ""
     if not task_id or not code:
@@ -699,8 +705,8 @@ def _store_resume_entry(task_id: str, entry: dict):
                    if isinstance(e, dict)]
         entries = [e for e in entries if e.get("error_code") != code]
         entries.append(entry)
-        # 保留最近 N-2 条 + 交接计数两条（计数条目丢失 = 续跑闸门失效）
-        keep_codes = {HANDOFF_MISSING_CODE, HANDOFF_ALERTED_CODE}
+        # 保留最近 N-2 条 + 交接计数/续跑标记（任一丢失 = 续跑闸门失效）
+        keep_codes = set(HANDOFF_CARRY_CODES)
         pinned = [e for e in entries if e.get("error_code") in keep_codes]
         rest = [e for e in entries if e.get("error_code") not in keep_codes]
         budget = max(0, TASK_ERROR_SLOTS - len(pinned))
