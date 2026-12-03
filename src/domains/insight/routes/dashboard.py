@@ -10,10 +10,7 @@ from src.api.deps import require_no_session_token, require_org_member
 from src.api.time_utils import normalize_event_time
 from src.domains.insight.observability.engine_probe import get_probe_results
 from src.kernel.config import log
-
-from src.domains.insight.observability.engine_probe import get_probe_results
-
-from src.kernel.config import log
+from src.domains.runtime.agents.failure_info import parse_failure_info
 
 # 看板是跨域只读聚合：SQL 在 runtime / mgmt 的 public，本模块不再持有其他域表名
 from src.domains.runtime import public as _rt_dash
@@ -698,7 +695,6 @@ def get_ops_overview(repo: str = "", user: dict = Depends(require_org_member)):
                     _errors = [r[10]] if r[10] else []
                 # R16.2.2: error_code 映射本地化文案
                 _errors = _resolve_error_messages(_errors[:3])
-                from src.domains.runtime.agents.failure_info import parse_failure_info
                 _failure_info = parse_failure_info(r[11]) if len(r) > 11 else {}
                 failed_tasks.append({
                     "id": r[0], "agent_type": r[1] or "", "runtime_id": r[2],

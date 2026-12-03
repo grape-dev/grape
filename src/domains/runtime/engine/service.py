@@ -8547,11 +8547,19 @@ def fail_task(task_id, error, exit_code=-1, error_code: str = ""):
                                    tokens=[_get_task_token(task)],
                                    issue_num_hint=task.get("issue_id") or "")
             from src.domains.runtime.agents.failure_info import failure_info_for_exit
-            _fail_msg = (_result_show or (error or ""))[:200]
+            # Issue #5380：只对展示用 result 截断到 200 字；阶段归因必须看完整
+            # error/errors（基线 reason= 常在 200 字之外），否则工作区阶段异常
+            # 会被误判成 ProcessKilled/terminated。
+            _fail_full = _result_show if _result_show is not None else (error or "")
+            _fail_msg = (_fail_full or "")[:200]
+            _fail_evidence = [error] if error else []
+            if error_code:
+                _fail_evidence.append({
+                    "error_code": str(error_code), "message": str(error or "")})
             # Issue #4767：worker 显式上报的 error_code 写入 failure_info，
             # events detail 可区分 LLM_CRED_MISSING 与 ENV_ASSEMBLY_*。
-            _fail_info = failure_info_for_exit([error] if error else None,
-                                               _fail_msg, exit_code)
+            _fail_info = failure_info_for_exit(_fail_evidence or None,
+                                               _fail_full, exit_code)
             if error_code:
                 _fail_info["error_code"] = str(error_code)[:120]
             update_event_complete(
