@@ -117,6 +117,9 @@ def migrate(conn: Any = None) -> int:
                 cursor.execute(create)
             cursor.execute(_ddl._OBS_TRACK_EVENT_DAY_IDX_DDL)
             cursor.execute(_ddl._OBS_TRACK_EVENT_PAGE_IDX_DDL)
+            # 审计表按 created_at 前缀清理；013 路径此前漏建该索引（双轨 CS1-17），
+            # 与 010/011 的 INDEXES 清单保持同一口径。
+            cursor.execute(_ddl._OBS_TRACK_AUDIT_IDX_DDL)
 
             # 旧仓库维度 id(整数) → 新 repo_dim_id(uuid)，先建映射再搬事件行。
             repo_map: dict[str, str] = {}
@@ -151,16 +154,28 @@ def migrate(conn: Any = None) -> int:
                         f"{ignore} INTO {new_table} ({pk_col}, {col_sql}) "
                         f"VALUES ({', '.join([ph] * (len(cols) + 1))})"
                     )
-                cursor.execute(f"SELECT {sel} FROM {old_table}")
                 # values 里旧主键在最前（不在搬运列时），下标要整体后移一位
                 _off = 0 if pk_in_cols else 1
                 repo_idx = (cols.index("repo_dim_id") + _off) if "repo_dim_id" in cols else -1
+                # 分块读：每页一条独立 SELECT + fetchall()，结果集读完即关闭。
+                # 同一个游标随后写新表就不会打断读取（双轨 CS4-17 Critical：共用游标
+                # 时 executemany 会重置未读完的结果集，>500 行直接静默丢行）。
+                # 用旧主键作 keyset 游标（ORDER BY + WHERE pk > last），不依赖 OFFSET。
+                last_pk = None
                 batch: list[tuple] = []
-                # 分块取而不是整表 fetchall()：事件表可能很大，边读边写才不会把内存和 GC 压到失控
                 while True:
-                    chunk = cursor.fetchmany(_MOVE_BATCH)
+                    if last_pk is None:
+                        cursor.execute(
+                            f"SELECT {sel} FROM {old_table} "
+                            f"ORDER BY {old_pk} LIMIT {_MOVE_BATCH}")
+                    else:
+                        cursor.execute(
+                            f"SELECT {sel} FROM {old_table} WHERE {old_pk} > {ph} "
+                            f"ORDER BY {old_pk} LIMIT {_MOVE_BATCH}", (last_pk,))
+                    chunk = cursor.fetchall()
                     if not chunk:
                         break
+                    last_pk = chunk[-1][pk_idx]
                     for row in chunk:
                         values = list(row)
                         old_id = values[pk_idx]

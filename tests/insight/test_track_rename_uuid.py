@@ -136,3 +136,32 @@ def test_migration_is_idempotent(legacy_db):
     assert mig.migrate(conn=db) == 9
     assert mig.migrate(conn=db) == 0  # 旧表已不在 → 无可搬，且不报错
     assert int(_q("SELECT COUNT(*) FROM grape_t_obs_track_event")[0][0]) == 2
+
+
+def test_migration_moves_rows_across_batches(legacy_db):
+    """>500 行（跨批次）必须全量搬迁：读写不能共用同一个游标（CS4-17 Critical）。
+
+    共用游标时 `executemany` 会重置未读完的结果集，第一页之后的行被静默丢弃；
+    013 是不可逆 DROP 旧表的破坏性迁移，丢行会被幂等盖章固化。这条用例用 600 行
+    事件把跨批路径钉住。
+    """
+    extra = 598
+    with db_lock:
+        db.executemany(
+            "INSERT INTO obs_track_event (id, event_id, day, name, type, app_id, app_version, "
+            "channel, user_id, org_id, device_id, session_id, page_id, repo_dim_id, anon, "
+            "props_json, sample_rate, client_ts, server_ts, ip_hash, source) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            [(100 + i, f"e{100 + i}", "2026-11-30", "config.save", "action", "grape-dsh",
+              "1.0.0", "cli", f"u{i}", "o1", "d1", "s1", "", 1, 0, "{}", 1.0, 0, 0,
+              "h", "client") for i in range(extra)],
+        )
+        db.commit()
+
+    assert mig.migrate(conn=db) == extra + 9  # 600 事件 + 9 条维度/目录/汇总行
+
+    total = int(_q("SELECT COUNT(*) FROM grape_t_obs_track_event")[0][0])
+    assert total == extra + 2, total
+    ids = {r[0] for r in _q("SELECT event_id FROM grape_t_obs_track_event")}
+    assert len(ids) == extra + 2, len(ids)
+    assert {"e10", "e11", "e100", "e697"} <= ids
