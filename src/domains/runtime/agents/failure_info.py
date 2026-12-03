@@ -204,7 +204,8 @@ def _stage_override(message: str, exit_code=None, upstream: str = "") -> dict:
     """工作区阶段异常统一归因；保留原始终止线索到 upstream_error_type / cause。"""
     cause = _term_cause_text(message, exit_code)
     if not upstream:
-        upstream = infer_error_type(exit_code, classify_phase(exit_code, message), message)
+        upstream = infer_error_type(
+            exit_code, classify_phase(exit_code, message, workspace_hint=False), message)
     out = {"error_type": WORKSPACE_SETUP_ERROR, "phase": WORKSPACE_PHASE}
     if upstream and upstream != WORKSPACE_SETUP_ERROR:
         out["upstream_error_type"] = upstream
@@ -274,12 +275,17 @@ def _clip(value, limit: int) -> str:
     return text[: max(0, limit - 1)] + "…"
 
 
-def classify_phase(exit_code=None, hint: str = "") -> str:
-    """按退出码与报错文本推断失败阶段（仅在调用方未显式指定时使用）。"""
+def classify_phase(exit_code=None, hint: str = "", *, workspace_hint: bool = True) -> str:
+    """按退出码与报错文本推断失败阶段（仅在调用方未显式指定时使用）。
+
+    Issue #5380：``workspace_hint=False`` 供阶段异常归因时计算「原始归因」用——
+    workspace 线索此时描述的正是待覆盖的阶段，不能再用它推断 upstream，否则终止
+    线索（ProcessKilled）会被自身覆盖丢失。
+    """
     text = str(hint or "").lower()
     if any(k in text for k in _TIMEOUT_HINTS):
         return "timeout"
-    if any(k in text for k in _WORKSPACE_HINTS):
+    if workspace_hint and any(k in text for k in _WORKSPACE_HINTS):
         return "workspace"
     if any(k in text for k in _TERMINATED_HINTS):
         return "terminated"
