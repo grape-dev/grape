@@ -74,6 +74,13 @@ _NAME_TIER_DEFAULTS: Dict[str, str] = {
 SKILL_TIERS: Mapping[str, str] = MappingProxyType(_NAME_TIER_DEFAULTS)
 AGENT_TIER_DEFAULTS: Mapping[str, str] = SKILL_TIERS
 
+#: 档位解析结果里的来源标签（归因判定用，避免魔数字符串散落 — CS2-01）。
+_SRC_TASK_ENV = "task-env"
+_SRC_ENV = "env"
+_SRC_RESOLVED = "resolved"
+#: 值相等判定的容差（秒）；归因只做展示，0.5s 足以吸收浮点/取整误差。
+_OVERRIDE_EPS = 0.5
+
 #: 任务级 env 键（显式手动调参，最高优先）。
 _ENV_SILENT_WINDOW = "AGENT_SILENT_WINDOW"
 _ENV_TASK_TIMEOUT = "RUNTIME_TASK_TIMEOUT"
@@ -457,14 +464,14 @@ def timeout_attribution(task: Optional[Dict[str, Any]] = None,
             # 优先信权威来源字段；只有 "resolved"（调用方把实际值当 base 传进来）
             # 才用值相等反推——否则「配置段恰好等于 env 值」会误标（QA 第6轮）：
             # task env 优先于进程 env（os.environ 需按 Mapping 读，不是 dict）。
-            _tagged = _src in ("task-env", "env")
-            if not _tagged and _src == "resolved":
+            _tagged = _src in (_SRC_TASK_ENV, _SRC_ENV)
+            if not _tagged and _src == _SRC_RESOLVED:
                 _raw = _tenv.get(_key)
                 if _positive_float(_raw) is None and isinstance(_scope, Mapping):
                     _raw = _scope.get(_key)
                 _val = _positive_float(_raw)
                 _tagged = (_val is not None
-                           and abs(float(_actual) - _val) < 0.5)
+                           and abs(float(_actual) - _val) < _OVERRIDE_EPS)
             if _tagged:
                 _explicit.append(_key)
         _override = (", overridden_by_env=" + ",".join(_explicit)

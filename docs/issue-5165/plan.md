@@ -13,9 +13,11 @@ Target branch: `weekly-mys`
 - 分档：standard 1× / long 2× / xlong 3× / max 4×；优先级为
   任务级显式 env > skill > per-skill 配置 > 场景 > 仓库 > agent_type 兜底 >
   进程级全局 env > standard，任务级显式 env 最高且不重复乘档位。
-- 部署级 `RUNTIME_TASK_TIMEOUT` / `AGENT_SILENT_WINDOW` 显式设置时同样优先且
-  不乘档位：此时档位只影响未显式项，超时归因串标注 `overridden_by_env=...`，
-  避免「tier=max + timed out after 3600」此类自相矛盾文案。
+- 部署级 `RUNTIME_TASK_TIMEOUT` / `AGENT_SILENT_WINDOW` 显式设置时优先于档位派生
+  且不乘档位，但**不高于**任务级 env；超时项还低于 per_skill/per_repo/
+  agent_defaults 配置（静默窗口低于任务级 env）。此时档位只影响未显式项，
+  超时归因串标注 `overridden_by_env=...`，避免「tier=max + timed out after 3600」
+  此类自相矛盾文案。
 - 派发路径（`agent.py` / `cloud_worker.py`）解析后 `setdefault` 注入
   `RUNTIME_TIMEOUT_TIER` / `AGENT_SILENT_WINDOW` / `RUNTIME_TASK_TIMEOUT` /
   `RUNTIME_HEARTBEAT_INTERVAL` / `RUNTIME_STALE_WINDOW`，worker（executor）、
