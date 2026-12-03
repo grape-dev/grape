@@ -200,7 +200,14 @@ def _scene_recommend_event(repo_key: str, event_seq: int) -> bool:
 
 
 def _parse_dt_safe(value):
-    """容错时间解析（ISO/空格分隔/带时区）——只在无 event_seq 的兜底路径用。"""
+    """容错时间解析（ISO/空格分隔/带时区）——只在无 event_seq 的兜底路径用。
+
+    naive（无时区）值按**存储层口径**补时区（MySQL=CST 墙钟 / SQLite=UTC，与
+    kernel.time_utils.normalize_event_time 同源）；带时区值零变化。混合口径下
+    （事件表墙钟 × 任务行 UTC ISO）把 naive 当 UTC 会产生 ±tz 偏移：任务自己的
+    派发事件被误判为「开始后的交接」→ guard 永久误 ok（#5425 全量模拟实测 +8h；
+    与 Issue #1487 同根因）。
+    """
     if not value:
         return None
     from datetime import datetime, timezone
@@ -213,6 +220,15 @@ def _parse_dt_safe(value):
     except (TypeError, ValueError):
         return None
     if dt.tzinfo is None:
+        # naive 按存储层口径补时区（MySQL=CST / SQLite=UTC）；口径工具异常回退旧
+        # 口径（naive=UTC），保持兜底路径 fail-open。
+        try:
+            from src.kernel.time_utils import normalize_event_time as _norm
+            _aware = datetime.fromisoformat(str(_norm(raw)))
+            if _aware.tzinfo is not None:
+                return _aware
+        except Exception:  # noqa: BLE001 - 口径工具失败回退保守解析
+            pass
         dt = dt.replace(tzinfo=timezone.utc)
     return dt
 
