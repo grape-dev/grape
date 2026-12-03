@@ -6,9 +6,20 @@
 2. C1（#1089 挂点④）真实契约：agent_runtimes.installed_plugins 设备注册自报
    （JSON [{name, version, status}]）。绑定引擎（runtime_id>0）读该行自报为
    事实源（空清单也权威）；行不存在/JSON 损坏 → 跳过下一来源。
-3. C1（#1089 挂点⑤）插件注册表：plugin 表 status='installed' 条目
-   （description 作能力说明）；广播（runtime_id=0）无引擎事实源时兜底。
+3. C1（#1089 挂点⑤）插件安装注册表：`grape_t_plugin_registry` 中
+   status='installed' 条目（description 作能力说明）；广播（runtime_id=0）
+   无引擎事实源时兜底。
 4. 全部来源不可用 → 空清单降级，绝不抛异常、不阻塞任务下发（降级先行）。
+
+判定纪律（Issue #5431 固化，改查询前先读）：
+- 市场表不答安装（在架≠已装）：`grape_t_plugin` 是市场表，status 枚举仅
+  active/superseded/revoked，只回答「是否在架」；安装事实只查安装注册表
+  `grape_t_plugin_registry`（status='installed' 才是已装）。本文件第 ③ 步
+  曾误查市场表，条件永不命中 → 兜底链恒空（#5431 根因）。
+- 引擎自报不答事实：`agent_runtimes.installed_plugins` 是设备自报，只作
+  健康/可用性信号，不得当作平台侧跨引擎的安装事实结论。
+- 健康不翻状态：探测失败只降健康分/健康态，不得翻转安装状态；安装事实的
+  增删只由 install/uninstall 链路改写。
 
 另有 C1 五类挂点声明（scene.json node.plugins 节点挂点）由 get_declared_plugins
 读取，与 installed 源在 collect_plugin_capabilities 合并（同名 installed 优先）。
@@ -110,15 +121,17 @@ def _read_self_report_plugins(runtime_id: int):
 
 
 def _read_registry_plugins() -> list:
-    """读取插件注册表 installed 条目（#1089 挂点⑤；description 作能力说明）。
+    """读取插件安装注册表 installed 条目（#1089 挂点⑤；description 作能力说明）。
 
+    数据源 = 安装注册表 `grape_t_plugin_registry`（安装事实）；市场表
+    `grape_t_plugin` 只答在架，不答已装（#5431）。
     表不存在/查询失败 → []（继续降级）。
     """
     try:
         from src.kernel.session_manager import db, db_lock
         with db_lock:
             rows = db.cursor().execute(
-                "SELECT name, display_name, version, description FROM grape_t_plugin "
+                "SELECT name, display_name, version, description FROM grape_t_plugin_registry "
                 "WHERE status='installed' ORDER BY name LIMIT ?",
                 (PLUGIN_LIST_MAX,)).fetchall()
         return [{

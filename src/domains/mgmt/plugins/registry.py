@@ -5,6 +5,17 @@
 
 挂点①（应用场景凭据协商）消费 credentials 声明：get_plugin() 供
 scenes._collect_plugin_credential_requirements 查询凭据字段。
+
+判定纪律（Issue #5431 固化，改查询前先读）：
+- 市场表不答安装（在架≠已装）：`grape_t_plugin` 是市场表，status 枚举仅
+  active/superseded/revoked，只回答「是否在架」；安装事实只查本模块维护的
+  安装注册表 `grape_t_plugin_registry`（status='installed' 才是已装）。
+  `plugin_skill_source_map` 曾 JOIN 市场表并过滤 status='installed'，条件
+  永不命中 → 技能来源标注恒 false（#5431 根因）。
+- 引擎自报不答事实：`agent_runtimes.installed_plugins` 是设备自报，只作
+  健康/可用性信号，不得当作平台侧跨引擎的安装事实结论。
+- 健康不翻状态：探测失败只降健康分/健康态，不得翻转安装状态；安装事实的
+  增删只由 install/uninstall 链路改写。
 """
 from datetime import datetime, timezone
 import json
@@ -259,10 +270,15 @@ def _row_to_plugin(row) -> dict:
 
 
 def plugin_skill_source_map() -> dict[str, str]:
-    """skill_name → 插件 display_name 映射（技能市场"来自插件 X"标注）。"""
+    """skill_name → 插件 display_name 映射（技能市场"来自插件 X"标注）。
+
+    来源 = 安装注册表 `grape_t_plugin_registry`（安装事实），不是市场表
+    `grape_t_plugin`（#5431：市场表 status 枚举无 installed，误 JOIN 恒空）。
+    """
     with db_lock:
         c = db.cursor()
         rows = c.execute(
             "SELECT ps.skill_name, p.display_name FROM grape_t_plugin_skill ps "
-            "JOIN grape_t_plugin p ON p.id=ps.plugin_id WHERE p.status='installed'").fetchall()
+            "JOIN grape_t_plugin_registry p ON p.id=ps.plugin_id "
+            "WHERE p.status='installed'").fetchall()
     return {r[0]: (r[1] or "") for r in rows}

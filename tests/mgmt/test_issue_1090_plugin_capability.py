@@ -11,6 +11,7 @@ import json
 import os
 import sys
 import time
+import uuid
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 os.environ["DEVOPS_DB_PATH"] = os.path.join(
@@ -37,9 +38,25 @@ def _bind_plugins_port():
 
 @pytest.fixture(autouse=True)
 def _clean_plugin_state():
-    """每个用例前后清理插件契约表 + 清空模块级缓存（防用例间污染）。"""
+    """每个用例前后清理插件契约表 + 清空模块级缓存（防用例间污染）。
+
+    #5431 起安装注册表是能力清单事实源：其他套件 install 落下的
+    `grape_t_plugin_registry` 行会让「空清单」断言误命中，故一并清理。
+    """
     from src.domains.runtime.engine import plugin_state
+
+    def _clear_registry():
+        try:
+            with db_lock:
+                c = db.cursor()
+                c.execute("DELETE FROM grape_t_plugin_skill")
+                c.execute("DELETE FROM grape_t_plugin_registry")
+                db.commit()
+        except Exception:
+            pass  # 表未建（降级用例 DROP 契约表）容忍缺失
+
     plugin_state.invalidate_plugin_cache()
+    _clear_registry()
     yield
     try:
         with db_lock:
@@ -48,6 +65,7 @@ def _clean_plugin_state():
             db.commit()
     except Exception:
         pass  # 降级用例会 DROP 契约表，容忍表缺失
+    _clear_registry()
     plugin_state.invalidate_plugin_cache()
 
 
@@ -378,6 +396,17 @@ def _ensure_runtime_contract_schema():
             " updated_at TEXT DEFAULT (datetime('now')),"
             " UNIQUE (name, scope, owner_id))"
         )
+        # 安装注册表（#5431：安装事实源；能力清单兜底/技能来源标注均读此表）
+        c.execute(
+            "CREATE TABLE IF NOT EXISTS grape_t_plugin_registry ("
+            " id TEXT PRIMARY KEY,"
+            " name TEXT NOT NULL UNIQUE,"
+            " version TEXT DEFAULT '1.0.0',"
+            " display_name TEXT DEFAULT '',"
+            " description TEXT DEFAULT '',"
+            " status TEXT DEFAULT 'installed',"
+            " created_at TEXT DEFAULT (datetime('now')))"
+        )
         db.commit()
 
 
@@ -385,9 +414,10 @@ def _mk_registry_plugin(name, status="installed", display="", desc=""):
     with db_lock:
         c = db.cursor()
         c.execute(
-            "INSERT OR REPLACE INTO grape_t_plugin (name, display_name, version, description, status)"
-            " VALUES (?,?,?,?,?)",
-            (name, display or name, "1.0.0", desc or f"{name} 能力说明", status))
+            "INSERT OR REPLACE INTO grape_t_plugin_registry (id, name, display_name, version,"
+            " description, status) VALUES (?,?,?,?,?,?)",
+            (uuid.uuid4().hex, name, display or name, "1.0.0",
+             desc or f"{name} 能力说明", status))
         db.commit()
 
 
@@ -414,6 +444,7 @@ def _cleanup_contract_rows():
     with db_lock:
         c = db.cursor()
         c.execute("DELETE FROM agent_runtimes WHERE name='plug-1090-engine'")
+        c.execute("DELETE FROM grape_t_plugin_registry WHERE name LIKE 'plug-1090-%'")
         c.execute("DELETE FROM grape_t_plugin WHERE name LIKE 'plug-1090-%'")
         db.commit()
 
