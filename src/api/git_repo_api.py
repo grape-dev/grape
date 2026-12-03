@@ -64,6 +64,10 @@ _TAKEOVER_ALLOWED_MUTATIONS = (
     ("PATCH", re.compile(r"/pulls/[^/]+/comments/[^/]+$"), PR_COMMENT),
     ("POST", re.compile(r"/issues/[^/]+/comments$"), ISSUE_COMMENT),
     ("PATCH", re.compile(r"/issues/[^/]+/comments/[^/]+$"), ISSUE_COMMENT),
+    # 建 Issue：与「干活动作」同档开放给会话 token。端点侧仍有 _capability_guard
+    # （CAP_ISSUES_CREATE）与 _release_guard_reject（正文主语锚点/跨单保护），
+    # 本表只回答「该动作是否登记」。
+    ("POST", re.compile(r"/issues$"), ISSUE_WRITE),
     # 端到端全 AI（安全 owner 裁决放行）：三个治理动作按「动作级 scope + 端点侧本任务绑定」开放。
     # 注意只挂**专用/字段受限**的端点，不放开 PATCH 的通用 state 通道（state=reopen 仍拒）：
     # - POST /issues/{n}/close：关闭能力走专用端点，端点内 _release_guard_reject 绑定本任务 Issue；
@@ -114,7 +118,8 @@ def _deny_takeover_mutations(request: Request,
 
     架构评审：权限规则挂在能力位，不按 token 类型散判。
     - USER_SCOPE（人）：放行，由各端点自己做用户级凭据校验；
-    - tk_ / tko_ / 未知类型：只允许建 PR + 评论，merge/close/patch/delete/clean 一律拒绝；
+    - tk_ / tko_ / 未知类型：只允许建 PR + 评论 + 建 Issue + 关单 + 改本任务 Issue 元数据，
+      merge/patch state/delete/clean 一律拒绝；
     - 未知类型因没有 USER_SCOPE 自动 fail-closed，不需要新增 if。
     """
     if has_capability(user, USER_SCOPE):
@@ -152,8 +157,8 @@ def _deny_takeover_mutations(request: Request,
     raise HTTPException(status_code=403, detail={
         "code": 403,
         "error_code": "takeover_governance_denied",
-        "message": ("会话 token 只能建 PR/评论；"
-                    "merge、close、patch state、删评论、清 artifacts 需用户级凭据"),
+        "message": ("会话 token 只能建 PR/评论/Issue、关本任务 Issue、改本任务 Issue 元数据；"
+                    "merge、patch state、删评论、清 artifacts、建仓库标签需用户级凭据"),
     })
 
 
