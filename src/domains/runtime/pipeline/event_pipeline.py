@@ -1939,6 +1939,11 @@ def _extract_pr_number(evt: dict, payload: dict, event_type: str) -> tuple[str, 
     # 单次解析只判定一次实体类型，避免重复解析（Issue #1802 复审）
     is_pr_entity = _is_pr_entity_event(event_type, payload)
     if is_pr_entity:
+        # GitHub PR 讨论的 issue_comment 把 PR 实体放在 issue 对象里，
+        # issue.number 即真实 PR 号（与 issue_id 解析刻意分离，Issue #5302 A4）。
+        issue_obj = payload.get("issue")
+        if isinstance(issue_obj, dict) and issue_obj.get("pull_request"):
+            candidates.append(issue_obj.get("number", issue_obj.get("iid")))
         if str(event_type or "").strip().lower() in _NOTE_HOOK_EVENT_TYPES:
             candidates.extend([
                 merge_req.get("iid"),
@@ -2170,6 +2175,39 @@ def _prefetch_pr_scope(evt: dict, repo_key: str) -> None:
         log.warning(f"Pipeline: note_hook_pr diff prefetch failed (repo={repo_key}): {e}")
 
 
+def _issue_description_text(payload: dict) -> str:
+    """issue_edit 读侧统一取正文：description → issue.body → changes.body.from|to。
+
+    GitCode/GitLab 在 object_attributes.description；GitHub 在 issue.body / changes.body；
+    Gitee 正文编辑两者皆可能缺，故按序回退。空值返回空串。
+    """
+    if not isinstance(payload, dict):
+        return ""
+    # D2/D3（Issue #5302）：归一化已产出 canonical_body，守卫优先读它。
+    canonical_body = payload.get("_canonical_body")
+    if canonical_body:
+        return str(canonical_body)
+    oa = payload.get("object_attributes")
+    if isinstance(oa, dict):
+        desc = oa.get("description")
+        if desc:
+            return str(desc)
+    issue = payload.get("issue")
+    if isinstance(issue, dict):
+        body = issue.get("body")
+        if body:
+            return str(body)
+    changes = payload.get("changes")
+    if isinstance(changes, dict):
+        body_change = changes.get("body")
+        if isinstance(body_change, dict):
+            for key in ("from", "to"):
+                value = body_change.get(key)
+                if value:
+                    return str(value)
+    return ""
+
+
 def resolve_issue_id(payload: dict) -> str:
     """从事件 payload 提取 Issue 编号。
 
@@ -2186,12 +2224,17 @@ def resolve_issue_id(payload: dict) -> str:
     num = payload.get("issue_number", "")
     if num:
         return _norm_issue_id(num)
-    # Issue 类事件（issue_comment 等）顶层 issue 对象
+    # D2/D3（Issue #5302）：对象族由归一化 canonical 出口判定（GitHub issue.pull_request /
+    # GitLab noteable_type / GitCode noteable_type）。PR 讨论的 issue.number 是 PR 号。
+    _family = payload.get("_canonical_object_family")
+    # Issue 类事件（issue_comment 等）顶层 issue 对象。
+    # GitHub PR 讨论的 issue.number 是 PR 号，不是 Issue 号（Issue #5302 A4）。
     obj = payload.get("issue", {})
     if isinstance(obj, dict):
-        num = obj.get("number", obj.get("iid", ""))
-        if num:
-            return _norm_issue_id(num)
+        if _family != "pr" and not obj.get("pull_request"):
+            num = obj.get("number", obj.get("iid", ""))
+            if num:
+                return _norm_issue_id(num)
     # Issue #89: 非 PR 事件优先查 object_attributes（当前 Issue 编号）
     # 旧逻辑先查 issues 列表 → 对含交叉引用的 Issue Hook 返回父任务编号
     _is_pr = _is_pr_payload(payload)
@@ -3482,7 +3525,7 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
             _provider_name = parse_repo_key(repo_key)[0] if repo_key else ""
             from src.kernel.outbound_ledger import is_our_outbound, content_hash_md5
             _oa_ed = _payload.get("object_attributes", {}) or {}
-            _desc_ed = str(_oa_ed.get("description") or "")
+            _desc_ed = _issue_description_text(_payload)
             _edit_key = str(_oa_ed.get("iid") or _oa_ed.get("number")
                             or (_payload.get("issue", {}) or {}).get("number") or "")
             if _desc_ed and _edit_key:
@@ -3496,12 +3539,7 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
             log.warning(f"Pipeline: outbound ledger issue_edit check failed (allow-through): {e}")
         try:
             _payload = evt.get("payload", {}) or {}
-            _oa = _payload.get("object_attributes", {}) or {}
-            _desc = str(_oa.get("description") or "")
-            if not _desc:
-                # GitHub: changes.body.from
-                _changes = _payload.get("changes", {}) or {}
-                _desc = str((_changes.get("body") or {}).get("from") or "")
+            _desc = _issue_description_text(_payload)
             if "<!-- grape-auto-comment -->" in _desc:
                 log.info(f"Pipeline skip: auto-comment marker in issue_updated description, event={event_type}")
                 from src.api.event_store import append_skipped_event

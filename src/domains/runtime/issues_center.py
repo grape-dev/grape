@@ -4312,7 +4312,21 @@ def _post_github_issue(api_token: str, owner: str, repo: str, title: str,
         body["assignees"] = [assignee]
     return _github_req("POST", f"https://api.github.com/repos/{owner}/{repo}/issues", api_token, body)
 
-def _patch_issue_body(api_token: str, owner: str, repo: str, issue_num: int, body_text: str):
+def _record_issue_edit(repo_key: str, owner: str, repo: str, issue_num: int,
+                       body_text: str, fallback_provider: str) -> None:
+    """多任务模式 patch issue body → issue_edit 台账（provider 由 repo_key 派生）。"""
+    try:
+        from src.kernel.outbound_ledger import record_outbound, content_hash_md5
+        from src.kernel.repo_key import parse_repo_key, to_repo_key
+        provider = parse_repo_key(repo_key)[0] if repo_key else fallback_provider
+        record_outbound(provider, to_repo_key(f"{owner}/{repo}", provider), "issue_edit",
+                        str(issue_num), issue_number=str(issue_num),
+                        content_hash=content_hash_md5(body_text))
+    except Exception as _le:
+        log.warning(f"outbound_ledger record (_record_issue_edit) failed: {_le}")
+
+def _patch_issue_body(api_token: str, owner: str, repo: str, issue_num: int, body_text: str,
+                      repo_key: str = ""):
     """PATCH Issue body（追加多任务模式标记）。GitCode 版。"""
     import urllib.request as _ur, urllib.error as _uerr, json as _json
     url = f"https://gitcode.com/api/v5/repos/{owner}/{repo}/issues/{issue_num}?access_token={api_token}"
@@ -4325,30 +4339,108 @@ def _patch_issue_body(api_token: str, owner: str, repo: str, issue_num: int, bod
         raise
     # Issue #453 台账（S21，第六轮补漏）：多任务模式 patch issue body → issue_edit 记账，
     # 编辑回声对账（原先 marker 检测在 GitCode 必 miss）
-    try:
-        from src.kernel.outbound_ledger import record_outbound, content_hash_md5
-        from src.kernel.repo_key import to_repo_key
-        record_outbound("gitcode", to_repo_key(f"{owner}/{repo}", "gitcode"), "issue_edit",
-                        str(issue_num), issue_number=str(issue_num),
-                        content_hash=content_hash_md5(body_text))
-    except Exception as _le:
-        log.warning(f"outbound_ledger record (_patch_issue_body) failed: {_le}")
+    _record_issue_edit(repo_key, owner, repo, issue_num, body_text, "gitcode")
     return _out
 
-def _patch_github_issue_body(api_token: str, owner: str, repo: str, issue_num: int, body_text: str):
-    """PATCH Issue body（GitHub 版）。"""
+def _patch_issue_body_by_card(api_token: str, owner: str, repo: str, issue_num: int, body_text: str,
+                              repo_key: str = "", provider: str = ""):
+    """按平台卡改写 Issue 正文（单一写实现，无平台名字面分支）。
+
+    路径/form/title 回取全部由 ``VcsApiClient.update_issue_body`` 按卡派生
+    （owner_param=form + repo + title；gitlab=description；github/gitcode=JSON）。
+    ``provider`` 由分派侧显式传入（不在本函数二次解析 repo_key，避免双真源）。
+
+    ``VcsApiClient`` 的失败面**返回** ``{"error": ...}`` 而不抛异常，因此这里必须
+    自己判定：失败时**不**记 ``issue_edit`` 台账（正文并未改写，记了会让编辑回声
+    永久等不到回流）、留 WARNING 并抛出，交调用方既有 ``patch issue body failed``
+    分支（旧实现抛 ``UpstreamAPIError``，语义一致）。
+    """
+    from src.domains.runtime.vcs.api_client import VcsApiClient
+    if not provider:
+        from src.kernel.repo_key import parse_repo_key
+        provider = parse_repo_key(repo_key)[0] if repo_key else ""
+    _out = VcsApiClient(provider, api_token, owner, repo).update_issue_body(issue_num, body_text)
+    if not isinstance(_out, dict) or "error" in _out:
+        _code = (_out or {}).get("error_code", "") if isinstance(_out, dict) else ""
+        log.warning(f"patch_issue_body: provider={provider or '?'} {owner}/{repo}#{issue_num} "
+                    f"failed (error_code={_code or 'unknown'}): {str(_out)[:200]}")
+        raise RuntimeError(f"issue body patch failed: {_out}")
+    _record_issue_edit(repo_key, owner, repo, issue_num, body_text, provider)
+    return _out
+
+
+def _issue_body_patch_writer(provider: str):
+    """按平台卡选择 Issue 正文写链（不出现平台名字面分支）。
+
+    - 有卡 → 卡驱动写链 ``_patch_issue_body_by_card``（``update_issue_body`` 按
+      ``dialect``/``issue_write_form`` 派生 form+title / description / JSON）；
+    - **已知平台但取卡失败**（卡被降级或装配抛错）→ 抛错，交调用方既有
+      ``patch issue body failed`` WARNING 分支。绝不回落到 GitCode 主机：那会把
+      Gitee/GitHub/GitLab 仓的 marker 连同别的平台 token 写到 gitcode.com；
+    - 真正未知平台（无卡且不在已知平台名单）→ ``_patch_issue_body``（GitCode 历史
+      写链，保持基线行为）。
+
+    口径说明（CS2-04）：这里的「已知」**不是**「有 VCS 卡」的同义词，而是平台域
+    公开契约 ``src.domains.platform.public.known_providers()``——存量三平台 ∪ 平台卡
+    ∪ 登录渠道 ∪ 表内平台。登录渠道（如纯 OAuth 渠道）没有 VCS 卡，因此对本函数是
+    「已知但无卡」→ 抛错（不回落到 GitCode）。调用方的 ``provider`` 来自
+    ``parse_repo_key(repo_key)``（仓库托管平台），不会传入纯登录渠道。
+
+    名单读取失败按 fail-closed 处理（CS3-08）：拿不到名单时无法区分「未知平台」与
+    「已知平台取卡失败」，此时回落 GitCode 写链会重开本守卫要关闭的错投路径——
+    一律抛错，交调用方 WARNING 分支。
+    """
+    card = None
+    _card_error = None
+    try:
+        from src.domains.runtime.vcs.platform_card import get_platform_card
+        card = get_platform_card(provider)
+    except Exception as _e:
+        _card_error = _e
+        log.warning(f"_issue_body_patch_writer: platform card lookup failed for "
+                    f"{provider!r}: {_e!r}")
+    if card is not None:
+        from functools import partial
+        return partial(_patch_issue_body_by_card, provider=provider)
+    try:
+        from src.domains.platform.public import known_providers
+        _known = provider in set(known_providers())
+    except Exception as _e:
+        raise RuntimeError(
+            f"issue body patch: known-platform lookup failed for {provider!r} ({_e!r})")
+    if _known:
+        raise RuntimeError(
+            f"issue body patch: platform card unavailable for known platform {provider!r}"
+            + (f" ({_card_error!r})" if _card_error is not None else ""))
+    return _patch_issue_body
+
+
+def _patch_issue_body_marker(api_token: str, provider: str, owner: str, repo: str,
+                             issue_num: int, body_text: str, repo_key: str = ""):
+    """多任务模式 marker 写入入口（在线程里执行）。
+
+    写链选择 + 已知平台判定可能读到平台表（``known_providers()``），所以整段落在线程里，
+    不在事件循环上同步触库；选链失败（已知平台取卡不可用）直接抛出，由
+    ``create_task_via_issue`` 既有 WARNING 分支留痕。
+    """
+    writer = _issue_body_patch_writer(provider)
+    return writer(api_token, owner, repo, issue_num, body_text, repo_key)
+
+
+def _patch_github_issue_body(api_token: str, owner: str, repo: str, issue_num: int, body_text: str,
+                             repo_key: str = ""):
+    """PATCH Issue body（GitHub 版）。
+
+    仅保留为**测试/历史兼容**入口（``test_issue_453_outbound_ledger`` 直调）；
+    生产写链已统一收敛到 ``_patch_issue_body_by_card``（经
+    ``VcsApiClient.update_issue_body`` 按卡派生形态），这里不再被
+    ``_issue_body_patch_writer`` 选中。
+    """
     from src.domains.mgmt.public import _github_req
     _out = _github_req("PATCH", f"https://api.github.com/repos/{owner}/{repo}/issues/{issue_num}",
                        api_token, {"body": body_text})
     # Issue #453 台账（S21，第六轮补漏）：GitHub 多任务模式 patch issue body → issue_edit 记账
-    try:
-        from src.kernel.outbound_ledger import record_outbound, content_hash_md5
-        from src.kernel.repo_key import to_repo_key
-        record_outbound("github", to_repo_key(f"{owner}/{repo}", "github"), "issue_edit",
-                        str(issue_num), issue_number=str(issue_num),
-                        content_hash=content_hash_md5(body_text))
-    except Exception as _le:
-        log.warning(f"outbound_ledger record (_patch_github_issue_body) failed: {_le}")
+    _record_issue_edit(repo_key, owner, repo, issue_num, body_text, "github")
     return _out
 
 def create_standard_task(repo_key: str, title: str, description: str,
@@ -4758,6 +4850,103 @@ def _require_task_git_token(repo_key: str, user: dict) -> None:
         "message": "当前用户未配置可用的 Git token；请先在设置中配置后再建单",
         "repo_key": repo_key,
         "settings_endpoint": "/api/settings/credentials"})
+
+
+def _flat_issue_payload(owner: str, repo: str, issue_num, title: str,
+                        user: dict) -> dict:
+    """平铺 issue 载荷（github_web 方言 / GitHub 专用后端 / gitee_v5 家族）。
+
+    三种入口此前各写一份同样的 dict；抽此处后新增字段只改一处（QA F2）。
+    """
+    return {
+        "action": "opened",
+        "issue": {"number": issue_num, "title": title, "user": dict(user)},
+        "repository": {"full_name": f"{owner}/{repo}"},
+        "sender": dict(user),
+    }
+
+
+def _nested_issue_payload(owner: str, repo: str, issue_num, title: str,
+                          assignee_login: str) -> dict:
+    """嵌套 issue 载荷（object_kind=issue：GitCode 专用后端 / gitlab_v4 方言）。"""
+    return {
+        "object_kind": "issue",
+        "object_attributes": {"iid": issue_num, "title": title, "action": "open"},
+        "project": {"path_with_namespace": f"{owner}/{repo}"},
+        "user": {"username": assignee_login} if assignee_login else {},
+    }
+
+
+def _internal_issue_trigger_contract(provider: str, owner: str, repo: str,
+                                    issue_num, title: str, assignee_login: str):
+    """内部同步触发（建单直调 run_pipeline）按**平台卡**构造载荷与事件头（D3）。
+
+    返回 (payload, headers)。payload 形态与对应平台真实 webhook 一致，使事件
+    ``source`` 记为真实 provider（此前 Gitee/GitLab 统一落 GitCode 头 → source=gitcode）。
+
+    - 专用后端（gitcode/github/gitlab）：沿用各自历史载荷形态；
+    - 纯配卡后端（gitee 等 GenericBackend）：按 ``card.webhook_dialect`` 取形态
+      （github_web=平铺 / gitee_v5=平铺 / gitlab_v4=嵌套 object_kind）。
+    """
+    from src.kernel.repo_key import parse_repo_key as _prk
+    _provider = provider or (_prk(f"{owner}/{repo}")[0] if owner or repo else "")
+    try:
+        from src.domains.runtime.vcs.platform_card import get_platform_card
+        _card = get_platform_card(_provider)
+    except (ImportError, AttributeError) as e:
+        # 代码不一致（模块/符号缺失）——与「该平台没建卡」不是一类，必须留痕
+        log.warning(f"_internal_issue_trigger_contract: platform card code mismatch "
+                    f"for provider={_provider!r} ({type(e).__name__}: {e!r}); "
+                    f"falling back to default event header")
+        _card = None
+    except Exception as e:
+        # 预期面：未登记/未建卡的 provider（get_platform_card 返回 None 或抛校验错）
+        log.warning(f"_internal_issue_trigger_contract: no usable platform card for "
+                    f"provider={_provider!r} ({type(e).__name__}: {e!r}); "
+                    f"falling back to default event header")
+        _card = None
+    _header_key = getattr(_card, "event_header", "") or f"X-{_provider.capitalize()}-Event"
+    _dialect = str(getattr(_card, "webhook_dialect", "") or "")
+
+    _user = {"login": assignee_login} if assignee_login else {}
+    # github_web：GitHub 平铺形态
+    if _dialect == "github_web":
+        payload = _flat_issue_payload(owner, repo, issue_num, title, _user)
+        headers = {"Content-Type": "application/json", _header_key: "issues"}
+    elif _dialect == "gitlab_v4":
+        payload = _nested_issue_payload(owner, repo, issue_num, title, assignee_login)
+        headers = {"Content-Type": "application/json", _header_key: "Issue Hook"}
+    else:
+        # gitee_v5：Gitee 真实 issue 载荷是平铺（action/issue/repository/sender）；
+        # GitCode 专用后端仍用 object_attributes 嵌套形态（其 backend 认该形态）。
+        try:
+            from src.domains.runtime.vcs.github import GitHubBackend as _GHB
+            from src.domains.runtime.vcs.dialects import GenericBackend as _GenericBackend
+            from src.domains.runtime.vcs.adapter import get_backend as _get_backend
+            _backend = _get_backend(_provider)
+        except (ImportError, AttributeError) as e:
+            # 代码不一致（后端类/工厂符号缺失）——载荷形态会静默退回嵌套分支，必须留痕
+            log.warning(f"_internal_issue_trigger_contract: backend code mismatch "
+                        f"for provider={_provider!r} ({type(e).__name__}: {e!r}); "
+                        f"falling back to nested issue payload")
+            _backend = None
+        except Exception as e:
+            # 预期面：未登记后端的 provider（按嵌套载荷兜底）
+            log.warning(f"_internal_issue_trigger_contract: no backend for "
+                        f"provider={_provider!r} ({type(e).__name__}: {e!r}); "
+                        f"falling back to nested issue payload")
+            _backend = None
+        # GitHub 专用类与 github 方言的纯配卡后端都吃平铺载荷；GitCode 专用类
+        # 仍用 object_attributes 嵌套形态（其 backend 认该形态）。
+        if isinstance(_backend, (_GHB, _GenericBackend)):
+            payload = _flat_issue_payload(owner, repo, issue_num, title, _user)
+            headers = {"Content-Type": "application/json", _header_key: "Issue Hook"}
+        else:
+            payload = _nested_issue_payload(owner, repo, issue_num, title, assignee_login)
+            headers = {"Content-Type": "application/json", _header_key: "issue_opened"}
+    # Issue #453：内部同步触发标记（跳过台账判定——同步触发是我们自己要开工）
+    payload["_grape_internal_trigger"] = True
+    return payload, headers
 
 
 async def create_task_via_issue(body: TaskCreateBody, user: dict = Depends(get_current_user_or_api_key)):
@@ -5468,16 +5657,12 @@ async def create_task_via_issue(body: TaskCreateBody, user: dict = Depends(get_c
         try:
             _marker = "\n\n---\n[multi-task-mode] 本任务启用多任务模式，将由 Issue Agent 自动判断是否拆分为子任务执行。"
             # Issue #3349：PATCH 是同步 VCS 调用，卸载到工作线程（否则多任务模式建单同样阻塞事件循环）
-            if _is_github:
-                # Issue #343: GitHub 写操作走 bot token
-                await asyncio.to_thread(
-                    _patch_github_issue_body, api_token, owner, rname, issue_num,
-                    (body.description or "") + _marker)
-            else:
-                # Issue #343: GitCode 写操作走 bot token
-                await asyncio.to_thread(
-                    _patch_issue_body, api_token, owner, rname, issue_num,
-                    (body.description or "") + _marker)
+            # A5/M-1（架构守护 PR #2854）：写链按平台卡分派，无平台名字面分支——
+            # 有卡 → 卡驱动写链（按卡派生 form/JSON/description）；无卡且未知平台 → GitCode 历史写链；
+            # 已知平台取卡失败 → 抛错（不回落到 GitCode 主机），由下方 WARNING 分支留痕。
+            await asyncio.to_thread(
+                _patch_issue_body_marker, api_token, _provider, owner, rname, issue_num,
+                (body.description or "") + _marker, repo_key)
         except HTTPException:
             raise  # reauth_required 需要传递给前端
         except Exception as _e:
@@ -5511,29 +5696,10 @@ async def create_task_via_issue(body: TaskCreateBody, user: dict = Depends(get_c
             # Issue #343/#649: pipeline 创建人 = 创建者 external_login（_creator_login），
             # 与 assignee 解耦——不传 assignee 时创建人字段仍正确，不再回填 assignee
             _assign = _creator_login or ""
-            if _is_github:
-                _pipe_payload = {
-                    "action": "opened",
-                    # D102-O 同族收口：issue number 原生保形（gitee 等平台为字符串
-                    # ident，int() 强转会炸同步触发——实弹 IKTVZQ）；流水线进程内
-                    # ident 链已字符串化（D102-G），此处直传原生形态
-                    "issue": {"number": issue_num, "title": body.title.strip(),
-                              "user": {"login": _assign} if _assign else {}},
-                    "repository": {"full_name": f"{owner}/{rname}"},
-                    "sender": {"login": _assign} if _assign else {},
-                }
-                _pipe_headers = {"Content-Type": "application/json", "X-GitHub-Event": "issues"}
-                # Issue #453：内部同步触发标记（同 GitCode 分支，跳过台账判定）
-                _pipe_payload["_grape_internal_trigger"] = True
-            else:
-                _pipe_payload = {
-                    "object_kind": "issue",
-                    "object_attributes": {"iid": issue_num, "title": body.title.strip(),
-                                          "action": "open"},
-                    "project": {"path_with_namespace": f"{owner}/{rname}"},
-                    "user": {"username": _assign} if _assign else {},
-                }
-                _pipe_headers = {"Content-Type": "application/json", "X-Gitcode-Event": "issue_opened"}
+            # D3（Issue #5302）：内部同步触发按平台卡构造载荷/事件头——不再用
+            # 「GitHub vs 其余」二分（Gitee/GitLab 建单曾被记成 gitcode source）。
+            _pipe_payload, _pipe_headers = _internal_issue_trigger_contract(
+                _provider, owner, rname, issue_num, body.title.strip(), _assign)
             # Issue #453：建单直发同步触发——payload 为内部构造，非 webhook 回流。
             # 该 issue 已入台账（建单入账），台账检查会命中并拦掉这次触发；
             # _grape_internal_trigger 标记让读侧跳过台账判定（同步触发是我们自己要开工，

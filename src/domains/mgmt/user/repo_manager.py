@@ -2192,38 +2192,22 @@ def _webhook_path_from_card(provider: str, fallback: str) -> str:
     return fallback
 
 def resolve_bot_username(provider: str) -> str:
-    """D15/S19：bot 身份统一来源链（抽象解，无平台分支）。
+    """bot 身份统一来源链（F-C/Issue #5302）。
 
-    S88/D64：来源链数据驱动（GLOBAL_BOT_USERNAME_SOURCES）——
-    github=独立单值源 / gitcode=pool / 其余已知平台=仅卡。
-    D105-17 fail-closed：未知/未配卡平台不再兜底 gitcode pool，显式
-    ValueError（消息含平台名 + 配卡指引）。已知平台来源链与卡均空时
-    返回 ""（= 该平台无 bot 协作能力，认领流按无 bot 降级，存量语义）。
+    平台行 `bot_username` 是唯一可写事实；空时用卡文件 `bot_username`
+    作默认/首次种子。**不再回落跨平台 pool / meta 单值源**（会串号）。
+    未知/未配卡平台 fail-closed 显式 ValueError（D105-17）。
     """
-    from src.domains.mgmt.user.db import GLOBAL_BOT_USERNAME_SOURCES
-    # D110：平台行是一级来源（一平台一个 bot），先于历史单值源/pool/卡；
-    # 否则 gitee 这类"来源链只认 meta 单值键"的平台会绕过管理面写的名字。
-    try:
-        from src.domains.mgmt.user.db import _platform_bot_row
+    from src.domains.mgmt.user.db import _platform_bot_username
 
-        _plat_name = (_platform_bot_row(provider) or {}).get("username") or ""
-        if _plat_name:
-            return _plat_name
-    except Exception:
-        pass
-    _src = GLOBAL_BOT_USERNAME_SOURCES.get(provider)
-    if _src is None and provider not in _KNOWN_VCS_PROVIDERS():
+    _plat_name = _platform_bot_username(provider)
+    if _plat_name:
+        return _plat_name
+    if provider not in _KNOWN_VCS_PROVIDERS():
         raise ValueError(
             f"未知 VCS 平台 '{provider}'：无 bot 身份来源且未配置平台卡。"
             f"请在平台卡（src/vcs/platform_card）中配置该平台（含 bot_username）后重试"
         )
-    if _src is not None:
-        # S19 修绿：来源链值过滤空串——未配置的单值源（如 gitee 专属
-        # global_bot_gitee_username）不遮蔽卡 bot_identity，回落卡（S88
-        # 「未配置时 gitee 仅走卡」口径与 test_mine7 行为锁一致）。
-        _us = [u for u in _src() if u]
-        if _us:
-            return _us[0]
     return _card_bot_username(provider)
 
 def _KNOWN_VCS_PROVIDERS():
@@ -2232,14 +2216,10 @@ def _KNOWN_VCS_PROVIDERS():
     return known_providers()
 
 def _card_bot_username(provider: str) -> str:
-    try:
-        from src.domains.runtime.public import get_platform_card
-        card = get_platform_card(provider)
-        if card is not None:
-            return card.bot_username
-    except Exception:
-        pass
-    return ""
+    """卡默认 bot 身份——**实现只有一处**（mgmt/user/db.py）；此处是保留既有
+    打桩点的转发别名，不复制失败语义（QA 第 2 轮：同名两实现会让异常口径分叉）。"""
+    from src.domains.mgmt.user.db import _card_bot_username as _impl
+    return _impl(provider)
 
 """GitCode 存量实现模块——平台通用能力请走 src/token_resolver 适配器端口。
 

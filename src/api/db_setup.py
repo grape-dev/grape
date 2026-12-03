@@ -9724,6 +9724,195 @@ register_migration(
     fn=_fn_run_id_registry,
     post_check=_postcheck_run_id_registry,
 )
+def _fn_platform_webhook_declaration_columns() -> None:
+    """F-C（Issue #5302）：webhook 五个声明位落平台行（唯一可写事实）。
+
+    批次 1 把 `webhook_action_map` 等写进卡文件，但平台行模型没有这些列：
+    `importer._validate` 会把它们判成「未知配置键」整条拒绝，随后
+    `mark_orphaned` 把平台行软删/禁用——配置导入静默失效。这里补列，
+    配置导入即可把卡文件当「首次种子」写入；之后平台行是事实源，
+    文件改动不再覆盖（`_SEED_ONCE_DEFINITION`）。
+    """
+    from src.kernel.session_manager import db as _db
+
+    cols = ("webhook_action_map", "webhook_body_paths",
+            "webhook_content_key_paths", "webhook_redact_keys",
+            "webhook_object_family_paths")
+    conn = _migration_conn("mgmt", default=_db)
+    c = conn.cursor()
+    for col in cols:
+        _ensure_column(c, "grape_t_repo_platforms", col,
+                       "TEXT NOT NULL DEFAULT ''", allow_copy=True,
+                       strict=True, force=True)
+    conn.commit()
+    present = {r[1] for r in c.execute("PRAGMA table_info(grape_t_repo_platforms)").fetchall()}
+    missing = sorted(set(cols) - present)
+    if missing:
+        raise RuntimeError(f"grape_t_repo_platforms 缺列 {missing}（迁移未完成，不盖章）")
+
+
+register_migration(
+    version="202612020001",
+    name="platform-webhook-declaration-columns",
+    kind="safe",
+    domains=("mgmt",),
+    fn=_fn_platform_webhook_declaration_columns,
+)
+
+
+def _fn_seed_platform_bot_from_meta() -> None:
+    """F-C（Issue #5302）：meta 明文 bot token/username 一次性搬进平台行。
+
+    平台行是唯一可写事实；meta 里的历史明文值只作迁移来源。回滚快照只记
+    **平台行迁移前状态（密文/空）+ meta 键名**，不复制明文令牌，避免二次泄露。
+    幂等：平台行已有值不覆盖，快照已存在不重写。
+
+    meta 归 runtime 域、平台行归 mgmt 域：分别经 `_migration_conn` 取 owner
+    连接（单库/测试时都回落进程库），不依赖进程角色。
+    """
+    import json as _json
+
+    from src.domains.mgmt.auth.credential_crypto import encrypt
+    from src.kernel.session_manager import db as _db
+
+    mgmt_conn = _migration_conn("mgmt", default=_db)
+    meta_conn = _migration_conn("runtime", default=_db)
+    c = mgmt_conn.cursor()
+    mc = meta_conn.cursor()
+
+    def _meta(key: str) -> str:
+        row = mc.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
+        return (row[0] or "") if row else ""
+
+    rows = c.execute("SELECT provider, bot_username, bot_token_enc "
+                     "FROM grape_t_repo_platforms").fetchall()
+    snapshot: dict = {}
+    changed: list = []
+    for provider, cur_user, cur_token in rows:
+        token = (_meta(f"global_bot_{provider}_token") or "").strip()
+        username = (_meta(f"global_bot_{provider}_username") or "").strip()
+        if not token and not username:
+            continue
+        snapshot[str(provider)] = {
+            "bot_username": cur_user or "",
+            "bot_token_enc": cur_token or "",
+            "meta_keys": [f"global_bot_{provider}_token",
+                          f"global_bot_{provider}_username"],
+        }
+        new_token = (cur_token or "") or (encrypt(token) if token else "")
+        new_user = (cur_user or "") or username
+        if (new_token, new_user) != ((cur_token or ""), (cur_user or "")):
+            c.execute(
+                "UPDATE grape_t_repo_platforms SET bot_token_enc=?, bot_username=?, "
+                "updated_at=datetime('now') WHERE provider=?",
+                (new_token, new_user, provider))
+            changed.append(provider)
+    mgmt_conn.commit()
+    if snapshot and not _meta("platform_bot_seed_rollback_v1"):
+        mc.execute("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
+                   ("platform_bot_seed_rollback_v1",
+                    _json.dumps(snapshot, ensure_ascii=False, sort_keys=True)))
+        meta_conn.commit()
+    log.info(f"202612020002 平台 bot 单一真源回填完成（写入 {changed or '无'}；"
+             "meta 快照 platform_bot_seed_rollback_v1）")
+
+
+def _postcheck_seed_platform_bot_from_meta() -> None:
+    """202612020002 post_check：平台行已按 meta 播种、回滚快照在位且未复制明文。
+
+    收敛判据（失败抛错 → 不盖章，下次启动重跑幂等 fn）：
+    - 每个平台行：meta 有 token/username 而平台行对应列仍为空 → 未播种到位；
+    - 存在待播种 meta 值却没有 `platform_bot_seed_rollback_v1` 快照 → 缺回滚依据；
+    - 快照可解析为 `{provider: {bot_username, bot_token_enc, meta_keys}}`，且不含
+      meta 明文**令牌**（只记迁移前平台行密文/空与键名，防二次泄露）。用户名不在
+      扫描面：快照按设计就记录迁移前的平台行用户名，存量库上它与 meta 同值是常态
+      （202611170035 已播种），计入会永久误报。
+    「幂等未重复写」由 fn 侧「平台行已有值不覆盖、快照已存在不重写」保证，
+    本节只校验迁移后的收敛状态。
+    """
+    import json as _json
+
+    from src.kernel.session_manager import db as _db
+
+    mgmt_conn = _migration_conn("mgmt", default=_db)
+    meta_conn = _migration_conn("runtime", default=_db)
+    c = mgmt_conn.cursor()
+    mc = meta_conn.cursor()
+
+    def _meta(key: str) -> str:
+        row = mc.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
+        return (row[0] or "") if row else ""
+
+    rows = c.execute("SELECT provider, bot_username, bot_token_enc "
+                     "FROM grape_t_repo_platforms").fetchall()
+    row_by_provider = {str(p): (u or "", t or "") for p, u, t in rows}
+    missing: list = []
+    plaintexts: list = []
+    for provider, cur_user, cur_token in rows:
+        token = (_meta(f"global_bot_{provider}_token") or "").strip()
+        username = (_meta(f"global_bot_{provider}_username") or "").strip()
+        if token and not (cur_token or ""):
+            missing.append(f"{provider}.bot_token_enc")
+        if username and not (cur_user or ""):
+            missing.append(f"{provider}.bot_username")
+        # 只把令牌计入「明文」扫描：username 非敏感，且回滚快照按设计就要记录
+        # 迁移前的平台行用户名（存量库上它已由 202611170035 播种成与 meta 同值），
+        # 把 username 也塞进来会让每次启动都误报「快照复制了 meta 明文令牌」。
+        if token:
+            plaintexts.append(token)
+    if missing:
+        raise RuntimeError(
+            "202612020002 post_check 未收敛：平台行未按 meta 播种 "
+            f"{sorted(missing)}（不盖章，下次启动重试）")
+
+    snapshot_raw = _meta("platform_bot_seed_rollback_v1")
+    if plaintexts and not snapshot_raw:
+        raise RuntimeError(
+            "202612020002 post_check 未收敛：存在待播种 meta 值但缺少回滚快照 "
+            "platform_bot_seed_rollback_v1（不盖章，下次启动重试）")
+    if snapshot_raw:
+        try:
+            snapshot = _json.loads(snapshot_raw)
+        except Exception as e:  # noqa: BLE001
+            raise RuntimeError(
+                f"202612020002 post_check 未收敛：回滚快照不是合法 JSON: {e}") from e
+        if not isinstance(snapshot, dict):
+            raise RuntimeError(
+                "202612020002 post_check 未收敛：回滚快照结构应为 provider -> 迁移前状态")
+        for provider, entry in snapshot.items():
+            if not isinstance(entry, dict) or not (
+                    {"bot_username", "bot_token_enc", "meta_keys"} <= set(entry)):
+                raise RuntimeError(
+                    "202612020002 post_check 未收敛：回滚快照缺少 "
+                    f"provider={provider} 的 bot_username/bot_token_enc/meta_keys")
+            # 幂等未重复写：迁移前已存在的值必须原样保留（快照即迁移前状态）
+            cur_user, cur_token = row_by_provider.get(str(provider), ("", ""))
+            pre_user = entry.get("bot_username") or ""
+            pre_token = entry.get("bot_token_enc") or ""
+            if pre_token and cur_token != pre_token:
+                raise RuntimeError(
+                    "202612020002 post_check 未收敛：平台行已有 bot_token_enc 被改写 "
+                    f"(provider={provider}，破坏幂等不覆盖语义)")
+            if pre_user and cur_user != pre_user:
+                raise RuntimeError(
+                    "202612020002 post_check 未收敛：平台行已有 bot_username 被改写 "
+                    f"(provider={provider}，破坏幂等不覆盖语义)")
+        if any(p and p in snapshot_raw for p in plaintexts):
+            raise RuntimeError(
+                "202612020002 post_check 未收敛：回滚快照复制了 meta 明文令牌"
+                "（快照只应记录迁移前平台行密文/空与 meta 键名）")
+    log.info("202612020002 post_check 通过：平台行已播种、回滚快照在位且不含明文")
+
+
+register_migration(
+    version="202612020002",
+    name="platform-bot-single-source-backfill",
+    kind="backfill",
+    domains=("mgmt",),
+    fn=_fn_seed_platform_bot_from_meta,
+    post_check=_postcheck_seed_platform_bot_from_meta,
+)
+
 register_migration(
     "202611080013", "issue-646-mysql-fks", "safe",
     lambda: _migration_646_mysql_fks(),

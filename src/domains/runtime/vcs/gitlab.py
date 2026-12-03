@@ -33,10 +33,10 @@ class GitLabBackend(VcsBackend):
         branch = self._extract_branch(payload)
         title = obj.get("title", "") if isinstance(obj, dict) else ""
 
-        payload["_raw_action"] = action
         payload["_changes"] = changes
 
-        return {
+        from .canonical import build_canonical
+        return build_canonical("gitlab", {
             "source": "gitlab",
             "type": evt_type,
             "repository": repo,
@@ -44,7 +44,7 @@ class GitLabBackend(VcsBackend):
             "actor": actor,
             "payload": payload,
             "title": title,
-        }
+        }, action)
 
     def verify(self, headers: dict, raw_body: bytes, secret: str) -> "tuple[bool, str]":
         """S70（实弹发现补齐）：GitLab webhook 验签——X-Gitlab-Token 头 = secret

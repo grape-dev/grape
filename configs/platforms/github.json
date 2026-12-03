@@ -39,5 +39,36 @@
   "brand_color": "#24292f",
   "legacy_token_symbol": "get_user_github_token_with_refresh",
   "bot_username": "",
-  "issue_write_form": "repo_path"
+  "issue_write_form": "repo_path",
+  "webhook_action_map": {
+    "issue": {
+      "opened": "issue_opened",
+      "closed": "issue_closed",
+      "reopened": "issue_reopened",
+      "edited": "issue_updated",
+      "assigned": "issue_assigned",
+      "unassigned": "issue_assigned",
+      "labeled": "issue_labeled",
+      "unlabeled": "issue_labeled"
+    },
+    "pull_request": {
+      "opened": "pull_request_opened",
+      "reopened": "pull_request_opened",
+      "edited": "pull_request_updated",
+      "synchronize": "pull_request_updated",
+      "merge": "pull_request_merged"
+    }
+  },
+  "webhook_body_paths": [
+    "object_attributes.description",
+    "issue.body",
+    "changes.body.from",
+    "changes.body.to"
+  ],
+  "webhook_content_key_paths": [
+    "comment.id",
+    "object_attributes.id"
+  ],
+  "webhook_object_family_paths": ["issue.pull_request"],
+  "webhook_redact_keys": ["password", "hook_password", "webhook_password"]
 }

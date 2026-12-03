@@ -61,7 +61,6 @@ from src.api.issues_center import (  # noqa: F401
     _get_task_issue_info,
     _get_user_id_by_gitcode,
     _get_gitcode_user_by_user_id,
-    _patch_github_issue_body,
     _patch_issue_body,
     _post_gitcode_issue,
     _post_github_issue,

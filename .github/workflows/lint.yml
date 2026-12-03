@@ -195,6 +195,18 @@ jobs:
         # 状态变更族缺守卫时自家回单只是多跑一轮。都要有 CI 入口。
         run: |
           python -m pytest -q tests/runtime/test_issue_5302_status_changed_new_issue.py
+      - name: Multi-platform webhook canonical exit and single-source platform cards (issue #5302)
+        # 批次 1（canonical 出口 / 对象族 / 动作词表）+ 批次 5（bot 身份单一真源、
+        # meta→平台行回填迁移）。全部是静默分支：reopen 被折叠成 open 只会多跑一次
+        # 流水线、迁移后置校验误报只会让迁移永不盖章，没有 CI 入口就看不见。
+        # 迁移与 bot 读链的行为级用例同批登记（此前只有 status_changed 一条在 CI）。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_5302_canonical_batch1.py \
+                            tests/runtime/test_issue_5302_webhook_normalization_parity.py \
+                            tests/runtime/test_issue_5302_pr_reopen_rule_decision.py \
+                            tests/runtime/test_issue_5302_batch5_single_source.py \
+                            tests/mgmt/test_issue_5302_platform_bot_postcheck.py \
+                            tests/mgmt/test_global_bot_token_db.py
       - name: Engine broadcast participation switch regression (issue #5326)
         # 广播开关（agent_runtimes.broadcast_enabled）的认领侧过滤全是静默分支：
         # 关闭时池任务不该被本引擎领、定向/bound 任务必须照常领、重开要能恢复。

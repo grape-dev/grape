@@ -141,8 +141,8 @@ BASELINE_RAW = {
     ('domains/runtime/engine/bot_token_health.py', 'provider: "gitcode" 或 "github"'): 1,
     ('domains/runtime/engine/service.py', '_expired_provider = _provider.provider_name  # "gitcode" / "github"'): 1,
     ('api/event_pipeline.py', 'D29/S49：评论投递族原先的 "github"/"gitcode" 字面量统一收敛到此。'): 1,
-    # ── domains/mgmt/user/db.py：D15 全局 bot token 文件字段映射 + 路径 B 存量 provider 分支（D71 冻结）──
-    ('domains/mgmt/user/db.py', '_GLOBAL_BOT_FILE_FIELDS = {"gitcode": "gitcode_api_token", "github": "github_bot_token"}'): 1,
+    # ── domains/mgmt/user/db.py：F-C（Issue #5302 批次 5）起 bot 身份单一真源，
+    #    '_GLOBAL_BOT_FILE_FIELDS' 基线点随符号删除一并摘除；路径 B 存量 provider 分支（D71 冻结）──
     # ── vcs 方言注册：github/gitlab 显式注册（gitcode 走默认方言，S107 后卡驱动选择）──
     ('domains/runtime/vcs/dialects.py', '_DIALECTS = {"github": GitHubDialect, "gitlab": GitLabDialect}'): 1,
     ('domains/runtime/vcs/platform_card.py', '_VALID_DIALECTS = ("github", "gitlab")'): 1,
