@@ -419,6 +419,18 @@ class TestTimeoutAttribution:
         assert "[progress_snapshot]" in msg
         assert "last_step:" in msg
 
+    def test_failure_message_marks_explicit_env_override(self):
+        """M-1：显式 RUNTIME_TASK_TIMEOUT/AGENT_SILENT_WINDOW 优先且不乘档位，
+        归因串必须标出这个前提，避免「tier=max + timed out after 3600」误导。"""
+        msg = tp.build_timeout_failure_message(
+            {"skill": "coding", "agent_type": "coding"}, 3600,
+            env={"RUNTIME_TASK_TIMEOUT": "3600", "AGENT_SILENT_WINDOW": "1200"})
+        assert "tier=max" in msg
+        assert "overridden_by_env=RUNTIME_TASK_TIMEOUT,AGENT_SILENT_WINDOW" in msg
+        clean = tp.build_timeout_failure_message(
+            {"skill": "coding", "agent_type": "coding"}, 7200, env={})
+        assert "overridden_by_env" not in clean
+
 
 # ── AC5：超时收尾 progress_snapshot ───────────────────────────
 
