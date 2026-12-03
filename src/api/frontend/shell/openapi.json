@@ -7097,23 +7097,6 @@
             }
           }
         ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "anyOf": [
-                  {
-                    "$ref": "#/components/schemas/RedispatchBody"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ],
-                "title": "Body"
-              }
-            }
-          }
-        },
         "responses": {
           "200": {
             "description": "Successful Response",
@@ -35437,23 +35420,6 @@
         "title": "RecoverOrphansBody",
         "description": "Issue #1750：worker 自报活跃任务白名单（可选）。\n\n调用方（worker）在请求体里显式携带内存 active_tasks 的 task id；命中白名单的\n任务视为「worker 自认仍在执行」，直接 skipped_active，优先于年龄闸门与活跃窗口。\n旧版 worker 发空 body → 默认空列表，行为等同现状（字段可选、平滑兼容）。"
       },
-      "RedispatchBody": {
-        "properties": {
-          "clear_self_loop": {
-            "type": "boolean",
-            "title": "Clear Self Loop",
-            "default": false
-          },
-          "reason": {
-            "type": "string",
-            "title": "Reason",
-            "default": ""
-          }
-        },
-        "type": "object",
-        "title": "RedispatchBody",
-        "description": "Issue #4965：重派可选请求体。\n\nclear_self_loop=True 表示调用方要求执行「owner 受控清除自循环标记并重派」；\nreason 为该动作的必填原因（写审计）。不传 body 时保持既有重派语义。"
-      },
       "RegisterSendCodeBody": {
         "properties": {
           "username": {
@@ -38075,6 +38041,85 @@
         },
         "type": "object",
         "title": "ProgressBody"
+      },
+      "FeedbackBody": {
+        "properties": {
+          "seq": {
+            "type": "integer",
+            "title": "Seq"
+          },
+          "feedback_type": {
+            "type": "string",
+            "title": "Feedback Type",
+            "default": "create_issue"
+          },
+          "comment": {
+            "type": "string",
+            "title": "Comment",
+            "default": ""
+          }
+        },
+        "type": "object",
+        "required": [
+          "seq"
+        ],
+        "title": "FeedbackBody"
+      },
+      "ConfigBody": {
+        "properties": {
+          "sandbox_mode": {
+            "type": "string",
+            "title": "Sandbox Mode",
+            "default": "required"
+          },
+          "degrade_policy": {
+            "type": "string",
+            "title": "Degrade Policy",
+            "default": "compatible"
+          }
+        },
+        "type": "object",
+        "title": "ConfigBody",
+        "description": "沙箱配置 body。"
+      },
+      "WhitelistBody": {
+        "properties": {
+          "backend_name": {
+            "type": "string",
+            "title": "Backend Name"
+          },
+          "domain": {
+            "type": "string",
+            "title": "Domain"
+          },
+          "method": {
+            "type": "string",
+            "title": "Method"
+          },
+          "path_prefix": {
+            "type": "string",
+            "title": "Path Prefix",
+            "default": "*"
+          },
+          "scheme": {
+            "type": "string",
+            "title": "Scheme",
+            "default": "https"
+          },
+          "port": {
+            "type": "integer",
+            "title": "Port",
+            "default": 443
+          }
+        },
+        "type": "object",
+        "required": [
+          "backend_name",
+          "domain",
+          "method"
+        ],
+        "title": "WhitelistBody",
+        "description": "五维白名单规则 body。"
       }
     },
     "securitySchemes": {
@@ -38193,6 +38238,8 @@
     "task",
     "tasks"
   ],
-  "x-source-commit": "934f5935c",
-  "x-generated-at": "2026-12-03T06:52:14.669489+00:00"
+  "x-source-commit": "8612230c92",
+  "x-generated-at": "2026-12-02T16:39:43.922278+00:00",
+  "tags": [],
+  "x-contract-complete": true
 }

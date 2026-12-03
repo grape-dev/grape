@@ -37,6 +37,7 @@ from src.domains.runtime.agents.acp_tool_names import (  # noqa: F401
     ACPToolNameCache,
     _tool_name_from_title,
     resolve_tool_name,
+    tool_name_from_call_id,
 )
 from src.domains.runtime.agents.sandbox.backends.api import (
     TransportTimeout, TransportClosed, ACPTransport,
@@ -190,6 +191,9 @@ class _ACPSimpleClient:
         # tool_call_update 缺 title 时按 id 取名）；client 每次执行新建，实例
         # 销毁即清理，不跨任务串名。
         self._tool_name_cache = ACPToolNameCache()
+        # Issue #5377：已发过 tool_use 的 toolCallId 集合，供 edit-approval 等
+        # 「仅发 tool_call_update、无前置 tool_call」的调用幂等补齐 use 事件。
+        self._tool_use_ids: set[str] = set()
         # Issue #5054：toolCallId → 原始命令缓存。openagent-go 仅 pending tool_call
         # 带 rawInput，completed tool_call_update 不带；单命令 `--no-wrap` 需按 id 回查。
         self._tool_command_cache: dict[str, str] = {}
@@ -542,10 +546,19 @@ class _ACPSimpleClient:
             status = update.get("status", "")
             title = update.get("title", update.get("name", ""))
             tool_call_id = update.get("toolCallId", "")
-            # issue #3819：取名优先级 缓存 → title 解析 → title 原文 → unknown，
+            # issue #3819：取名优先级 缓存 → title 解析 → toolCallId 前缀 → title 原文 → unknown，
             # 空名恒回落 unknown（与 #976 口径一致），杜绝 "Tool  failed" 双空格。
-            tool_name = resolve_tool_name(self._tool_name_cache.lookup(tool_call_id), title)
+            tool_name = resolve_tool_name(
+                self._tool_name_cache.lookup(tool_call_id), title, tool_call_id)
             if status in ("completed", "failed"):
+                # Issue #5377：edit-approval 仅发 tool_call_update、无前置 tool_call，
+                # 按 toolCallId 幂等补齐 tool_use，形成完整 use/finish 事件对。
+                if (tool_call_id and tool_call_id not in self._tool_use_ids
+                        and tool_name_from_call_id(tool_call_id)):
+                    self.on_message("tool_use", {"tool": tool_name,
+                                                 "input": self._tool_input_from_update(update),
+                                                 "tool_call_id": tool_call_id})
+                    self._tool_use_ids.add(tool_call_id)
                 # unknown 不回写缓存：同 id 后续带 title 的 update 应命中 title 而非 unknown。
                 if tool_name != UNKNOWN_TOOL:
                     self._tool_name_cache.remember(tool_call_id, tool_name)
@@ -598,6 +611,17 @@ class _ACPSimpleClient:
             # issue #3819：tool_use 透传 tool_call_id，供前端/日志按 id 关联 tool_finish。
             self.on_message("tool_use", {"tool": tool_name, "input": raw_input,
                                          "tool_call_id": tool_call_id})
+            if tool_call_id:
+                self._tool_use_ids.add(tool_call_id)
+
+    def _tool_input_from_update(self, update: dict) -> dict:
+        """补发 tool_use 时的入参提取 hook（Issue #5377）。
+
+        默认按 ACP 常见字段读取（hwcloud/aishell 语义）；hermes 子类覆写为
+        #976 的增强提取（content diff 块），保证补齐的 use 事件也带编辑内容。
+        """
+        return (update.get("rawInput") or update.get("input")
+                or update.get("parameters") or {})
 
     def _decorate_tool_output(self, output_text: str, update: dict) -> tuple[str, dict]:
         """工具输出 hook（Issue #5054）：返回 (回显文本, 结构化字段)。
