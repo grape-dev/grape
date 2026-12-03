@@ -308,3 +308,93 @@ def test_mcp_without_tools_falls_back_to_single_command_with_warning():
     assert [c["name"] for c in package.plugin_json["commands"]] == ["weather-mcp"]
     assert any("tools/list" in w.reason for w in package.warnings)
     assert _a1_errors(package.plugin_json) == []
+
+
+# ── 切片 4：Skill 源 → bundled_skills 结构 ──────────────────────────────────
+
+SKILL_MD = """---
+name: weather-helper
+description: 天气查询技能
+---
+
+# 天气助手
+
+## 用法
+
+1. 调用 hcloud 查询天气
+2. 汇总结果
+"""
+
+
+def _skill_meta(**overrides):
+    meta = {
+        "id": 4242,
+        "name": "Weather Helper",
+        "display_name": "天气助手",
+        "description": "天气查询技能",
+        "agent_type": "coding",
+        "scope": "user",
+    }
+    meta.update(overrides)
+    return meta
+
+
+def _materialize(package, root):
+    from pathlib import Path
+
+    base = Path(root)
+    for rel, content in package.files.items():
+        target = base / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+    return base
+
+
+def test_skill_conversion_bundles_skill_md(tmp_path):
+    from src.domains.mgmt.plugin_market import skill_converter
+
+    package = skill_converter.convert_skill_to_plugin(_skill_meta(), SKILL_MD)
+    bundled = package.plugin_json["bundled_skills"]
+
+    assert bundled == [{"name": "weather-helper", "path": "skills/weather-helper/SKILL.md"}]
+    assert package.files["skills/weather-helper/SKILL.md"] == SKILL_MD
+    # 路径安全核验（validator._check_bundled_skill_paths 同口径，零 error）
+    from src.domains.mgmt.plugin_market.validator import _check_bundled_skill_paths
+
+    assert _check_bundled_skill_paths(package.plugin_json) == []
+    assert _a1_errors(package.plugin_json) == []
+    assert verify_package(package) == []
+    assert package.manifest["entry"] == compat.derive_market_manifest(package.plugin_json)["entry"]
+
+
+def test_skill_plugin_is_callable_mcp_stdio_server(tmp_path):
+    """生成物真可跑：随包 stdio MCP server 能响应 tools/list（L0 免凭据探测同口径）。"""
+    from src.domains.mgmt.plugin_market import skill_converter
+    from src.domains.mgmt.plugin_market.validator import PROBE_OK, probe_mcp_stdio
+
+    package = skill_converter.convert_skill_to_plugin(_skill_meta(), SKILL_MD)
+    root = _materialize(package, tmp_path)
+
+    result = probe_mcp_stdio("python3", ["wrapper/skill_server.py"], cwd=str(root), timeout=15)
+    assert result.status == PROBE_OK, result.reason
+
+
+def test_skill_source_sanitizes_unsafe_names():
+    """技能名含路径分隔/穿越字符：归一化到包内相对路径，绝不出包。"""
+    from src.domains.mgmt.plugin_market import skill_converter
+
+    package = skill_converter.convert_skill_to_plugin(
+        _skill_meta(name="../../etc/passwd"), SKILL_MD)
+    path = package.plugin_json["bundled_skills"][0]["path"]
+
+    assert ".." not in path and not path.startswith("/")
+    assert path.startswith("skills/")
+
+
+def test_skill_source_requires_content():
+    from src.domains.mgmt.plugin_market import skill_converter
+    from src.domains.mgmt.plugin_market.compat import PluginGenerationError
+
+    with pytest.raises(PluginGenerationError) as exc:
+        skill_converter.convert_skill_to_plugin(_skill_meta(), "   ")
+    assert exc.value.errors[0].code == "skill.empty_content"
