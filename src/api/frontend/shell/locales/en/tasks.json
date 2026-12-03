@@ -182,5 +182,7 @@
     "status": "Status",
     "empty": "Not dispatched yet",
     "personal_hint": "Personal workspace has no organization dispatches"
-  }
+  },
+  "retry_record": "Retry trace",
+  "retry_badge": "Redispatched"
 }

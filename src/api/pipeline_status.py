@@ -57,6 +57,89 @@ DONE_STAGES = ("done", "pending_review")
 # 携带真实 agent_type 仅供审计定位。
 DEDUP_LEFTOVER_STATUSES = ("skipped", "deduped")
 
+# 系统留痕事件类型（重派 / 停滞 / 阻塞的时间线记录）——由
+# `stall_observe.record_observability_timeline` 写入，天生不带任务、没有引擎与日志；
+# 真正的执行挂在 payload.event_seq 指向的原事件上。它们不是执行载体，不能当作
+# 节点「最新事件」参与状态聚合，否则一条重派记录会把原节点的真实状态覆盖掉。
+SYSTEM_TRACE_EVENT_TYPES = ("runtime_retry", "runtime_stalled", "runtime_blocked")
+
+
+def is_system_trace_event(e) -> bool:
+    """判断事件是否为系统留痕（非执行载体）。
+
+    写入方固定为 `record_observability_timeline`（source=system、
+    actor=grape-runtime）；读侧两列任一命中即认定，避免老行缺列时漏判。
+    """
+    if not isinstance(e, dict):
+        return False
+    if str(e.get("event_type") or "") not in SYSTEM_TRACE_EVENT_TYPES:
+        return False
+    return (
+        str(e.get("actor") or "") == "grape-runtime"
+        or str(e.get("source") or "") == "system"
+    )
+
+
+def _trace_origin_seq(e) -> int:
+    """从留痕事件的 payload 里取它指向的原事件 seq；取不到返回 0。"""
+    pl = e.get("payload") if isinstance(e, dict) else None
+    if isinstance(pl, str):
+        try:
+            pl = _json.loads(pl) if pl.strip() else {}
+        except (TypeError, ValueError):
+            return 0
+    if not isinstance(pl, dict):
+        return 0
+    try:
+        return int(pl.get("event_seq") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def attach_trace_origins(events, payload_loader=None) -> None:
+    """回填系统留痕事件的原事件归属（原地修改，零 DB 查询）。
+
+    payload 不在行内时（get_events 只回 files/guard_impact 视图），由 payload_loader
+    按 seq 列表补查原始 payload；loader 抛错按降级处理，不影响主查询。
+    留痕事件 payload 形如 ``{"event_seq": <原事件>, ...}``：原事件也在本次列表里时
+    前端整条折叠、把重派次数挂到原事件行；不在窗口内时只补 origin_event_seq，
+    由前端降级成一条可跳转的紧凑行。展示增强，任何解析失败都不抛。
+    """
+    if not events:
+        return
+    by_seq = {}
+    for e in events:
+        if isinstance(e, dict) and e.get("seq") is not None:
+            by_seq[int(e["seq"])] = e
+    missing = [seq for seq, e in by_seq.items()
+               if is_system_trace_event(e) and not _trace_origin_seq(e)]
+    if missing and payload_loader is not None:
+        try:
+            extra = payload_loader(missing) or {}
+        except Exception:  # noqa: BLE001 - 展示增强，loader 失败不得影响主查询
+            extra = {}
+        for seq, pl in extra.items():
+            try:
+                row = by_seq.get(int(seq))
+            except (TypeError, ValueError):
+                continue
+            if row is not None and pl:
+                row["payload"] = pl
+    retries = {}
+    for e in list(by_seq.values()):
+        if not is_system_trace_event(e):
+            continue
+        origin = _trace_origin_seq(e)
+        if not origin:
+            continue
+        e["origin_event_seq"] = origin
+        if str(e.get("event_type") or "") == "runtime_retry":
+            retries[origin] = retries.get(origin, 0) + 1
+    for origin, n in retries.items():
+        target = by_seq.get(origin)
+        if target is not None:
+            target["retry_count"] = n
+
 
 def is_dedup_leftover_event(e) -> bool:
     """Issue #3444：判断事件是否为去重/跳过留痕（不参与节点状态聚合）。
@@ -136,7 +219,10 @@ def compute_node_statuses(nodes, issue_events, current_stage,
     for e in sorted(issue_events, key=lambda x: x.get("seq") or 0):
         at = e.get("agent_type", "")
         if (at and str(e.get("status") or "") != "skipped_takeover"
-                and not is_dedup_leftover_event(e)):
+                and not is_dedup_leftover_event(e)
+                # 系统留痕（重派/停滞/阻塞记录）不是执行载体：混进来会把原节点
+                # 的真实状态覆盖成「已完成/失败」，与「没有引擎执行」是同一类误读。
+                and not is_system_trace_event(e)):
             events_by_agent[at] = e
 
     statuses = []

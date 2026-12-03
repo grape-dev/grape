@@ -1,4 +1,5 @@
 """Pipeline 路由：Issue 工作流聚合展示"""
+import json
 import time
 from fastapi import APIRouter, Depends, Query
 from src.api.deps import require_no_session_token
@@ -595,6 +596,31 @@ def _pipeline_window(repo_keys: list, scene_filter: str, need: int):
     return ordered, total, failed
 
 
+def _attach_trace_origins(db, db_lock, repo_keys, events) -> None:
+    """给系统留痕事件回填原事件 seq，并把重派次数回填到原事件行（原地修改）。
+
+    本路由的 events 查询不带 payload，这里按 seq 补查留痕行的 payload，随后交给
+    `pipeline_status.attach_trace_origins` 统一回填——与需求详情页（IssuesView）
+    共用同一套归属口径，避免两处实现分叉。
+
+    失败只降级不抛：时间线归属是展示增强，不得让流水线主查询整体失败。
+    """
+    if not events:
+        return
+    from src.api.pipeline_status import attach_trace_origins
+
+    def _load(seqs):
+        with db_lock:
+            c = db.cursor()
+            c.execute(
+                "SELECT seq, payload FROM events WHERE seq IN ({})".format(
+                    ",".join("?" * len(seqs))),
+                tuple(seqs))
+            return {int(r[0]): r[1] for r in c.fetchall()}
+
+    attach_trace_origins(events, payload_loader=_load)
+
+
 @router.get("/{owner}/{repo}", operation_id="pipeline_get", summary="Repository pipeline roadmap", description="Repository pipeline roadmap (stage/nodes/events) for the current user. Issue #542: `history_limit` (default 50) caps the returned history items (most recent first); `history_total` carries the untruncated count. Issue #1077-S: optional `scene_id` scopes the whole response (active/history/stats/history_total) to one scene, so the scene detail page is no longer limited by the repo-wide recent window.")
 def get_pipeline(owner: str, repo: str,
                  history_limit: int = Query(50, ge=1, le=500, description="history 截断条数（最近优先），默认 50"),
@@ -693,6 +719,11 @@ def get_pipeline(owner: str, repo: str,
          "failed_node": (r[13] or "") if len(r) > 13 else ""}
         for r in rows
     ]
+
+    # 系统留痕事件（重派/停滞/阻塞）不是执行载体：给前端补上它指向的原事件 seq，
+    # 并把「被重派次数」回填到原事件上，让需求时间线把它们折叠成原事件的一条
+    # 备注，而不是当成一个「没有引擎」的事件平铺展示（用户投诉的误读形态）。
+    _attach_trace_origins(db, db_lock, _repo_keys, events)
 
     issue_ids = (_win_ids if _pushdown_ok else list(dict.fromkeys(e["issue_id"] for e in events if e["issue_id"])))
 

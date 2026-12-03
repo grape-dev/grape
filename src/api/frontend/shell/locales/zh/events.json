@@ -138,5 +138,6 @@
   "fail_actions": "建议操作",
   "btn_fail_retry": "重试",
   "btn_contact_human": "联系人工",
-  "back_to_requirement": "返回需求详情"
+  "back_to_requirement": "返回需求详情",
+  "trace_no_engine": "无独立引擎（系统留痕）"
 }
