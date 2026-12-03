@@ -277,3 +277,157 @@ def test_route_detail_empty_scope_returns_empty():
         assert j["total"] == 0 and j["items"] == []
     finally:
         _drop_override()
+
+
+# ---------------------------------------------------------------- Seam A：覆盖矩阵
+
+def _mk_cred(name, scope="global", owner_name=""):
+    import hashlib
+    from src.kernel.session_manager import db, db_lock
+    h = hashlib.sha256(name.encode()).hexdigest()
+    with db_lock:
+        c = db.cursor()
+        c.execute("INSERT INTO runtime_credentials (token_hash, name, device_name, scope, owner_name, status)"
+                  " VALUES (?,?,?,?,?,'active')", (h, MARK + name, "dev-" + MARK, scope, owner_name))
+        db.commit()
+        c.execute("SELECT id FROM runtime_credentials WHERE token_hash=?", (h,))
+        return int(c.fetchone()[0])
+
+
+def _mk_engine(cred_id, name, display_name="", installed=1, status="online",
+               healthy=1, last_seen=None):
+    from src.kernel.session_manager import db, db_lock
+    full = MARK + "-" + name
+    with db_lock:
+        c = db.cursor()
+        c.execute("INSERT INTO agent_runtimes (credential_id, name, display_name, `binary`,"
+                  " version, healthy, installed, status, last_seen_at, scope, owner_id)"
+                  " VALUES (?,?,?,?,?,?,?,?,?,?,'')",
+                  (cred_id, full, display_name, "", "1.0", healthy, installed,
+                   status, last_seen or _iso(NOW), "global"))
+        db.commit()
+        c.execute("SELECT id FROM agent_runtimes WHERE name=?", (full,))
+        return int(c.fetchone()[0])
+
+
+def _mk_registry(name, version="1.0.0", display_name="", status="installed"):
+    from src.kernel.session_manager import db, db_lock
+    with db_lock:
+        c = db.cursor()
+        c.execute("INSERT INTO grape_t_plugin_registry (name, version, display_name, status, source)"
+                  " VALUES (?,?,?,?,'market')", (MARK + "-" + name, version, display_name, status))
+        db.commit()
+
+
+def _self_report_cols():
+    from src.kernel.session_manager import db, db_lock
+    with db_lock:
+        return [r[1] for r in db.cursor().execute("PRAGMA table_info(agent_runtimes)").fetchall()]
+
+
+def _set_self_report(runtime_id, payload):
+    import json as _json
+    from src.kernel.session_manager import db, db_lock
+    with db_lock:
+        c = db.cursor()
+        c.execute("UPDATE agent_runtimes SET installed_plugins=? WHERE id=?",
+                  (_json.dumps(payload), runtime_id))
+        db.commit()
+
+
+def test_route_coverage_registry_rows_and_missing_cells_without_self_report():
+    """行=安装注册表（安装事实）；自报列缺失（B5 契约未落库）→ 全格 missing + 自报 source。"""
+    cred = _mk_cred("cov1")
+    _mk_engine(cred, "eng1", display_name="Engine One")
+    _mk_registry("cov-a", version="1.2.0", display_name="Cov A")
+    _mk_registry("cov-b", status="disabled")
+    # 前置：本用例要求自报列缺失（默认 DDL 即无）；加列由后续用例负责恢复
+    if "installed_plugins" in _self_report_cols():
+        pytest.skip("installed_plugins 列已存在（前置用例未恢复），缺列态无法验证")
+    cli = _client(_user())
+    try:
+        r = cli.get("/api/obs/plugin-coverage")
+        assert r.status_code == 200, r.text
+        j = r.json()
+        assert len(j["engines"]) == 1
+        eng = j["engines"][0]
+        assert eng["runtime_id"] > 0 and eng["engine_name"] == "Engine One"
+        assert eng["status"] == "online" and eng["healthy"] is True and eng["last_seen_at"]
+        by_name = {row["plugin"]: row for row in j["rows"]}
+        assert MARK + "-cov-a" in by_name
+        assert MARK + "-cov-b" not in by_name, "include_disabled=false 默认剔除 disabled"
+        row = by_name[MARK + "-cov-a"]
+        assert row["version"] == "1.2.0" and row["status"] == "installed"
+        cell = row["cells"][str(eng["runtime_id"])]
+        assert cell == {"presence": "missing", "version": "", "source": "runtime_self_report"}
+    finally:
+        _drop_override()
+
+
+def test_route_coverage_self_report_present_and_include_disabled():
+    """自报命中 → present+version；include_disabled=true → disabled 行带 status 标出。"""
+    import json as _json
+    from src.kernel.session_manager import db, db_lock
+    cred = _mk_cred("cov2")
+    e1 = _mk_engine(cred, "eng2", display_name="Engine Two")
+    # 他人私有凭据 + 未安装引擎：都不得出现在矩阵列里
+    other_cred = _mk_cred("cov3", scope="user", owner_name="someone-else")
+    _mk_engine(other_cred, "eng3")
+    _mk_engine(cred, "eng4", installed=0, status="offline", healthy=0)
+    _mk_registry("cov-c")
+    _mk_registry("cov-d", status="disabled")
+    try:
+        with db_lock:
+            c = db.cursor()
+            cols = _self_report_cols()
+            if "installed_plugins" not in cols:
+                c.execute("ALTER TABLE agent_runtimes ADD COLUMN installed_plugins TEXT DEFAULT '[]'")
+            db.commit()
+        _set_self_report(e1, [{"name": MARK + "-cov-c", "version": "9.9.9"}])
+        cli = _client(_user())
+        try:
+            r = cli.get("/api/obs/plugin-coverage")
+            assert r.status_code == 200, r.text
+            j = r.json()
+            engine_ids = [e["runtime_id"] for e in j["engines"]]
+            assert len(j["engines"]) == 1, "他人凭据引擎与 installed=0 引擎不得出现"
+            assert engine_ids == [e1]
+            by_name = {row["plugin"]: row for row in j["rows"]}
+            cell = by_name[MARK + "-cov-c"]["cells"][str(e1)]
+            assert cell == {"presence": "present", "version": "9.9.9",
+                            "source": "runtime_self_report"}, "自报只是线索，安装事实仍在注册表行"
+            assert MARK + "-cov-d" not in by_name
+            # include_disabled=true → disabled 行出现且 status=disabled 标出
+            r = cli.get("/api/obs/plugin-coverage", params={"include_disabled": "true"})
+            j2 = r.json()
+            by_name2 = {row["plugin"]: row for row in j2["rows"]}
+            d = by_name2[MARK + "-cov-d"]
+            assert d["status"] == "disabled"
+            assert d["cells"][str(e1)]["presence"] == "missing"
+            assert by_name2[MARK + "-cov-c"]["cells"][str(e1)]["presence"] == "present"
+            # 越权 repo → 404
+            r = cli.get("/api/obs/plugin-coverage", params={"repo": "org/pg-theirs"})
+            assert r.status_code == 404, r.text
+        finally:
+            _drop_override()
+    finally:
+        # 恢复缺列基线（后续用例/其它套件不受影响；老 sqlite 不支持 DROP 时容忍）
+        try:
+            with db_lock:
+                c = db.cursor()
+                c.execute("ALTER TABLE agent_runtimes DROP COLUMN installed_plugins")
+                db.commit()
+        except Exception:
+            pass
+
+
+def test_route_coverage_empty_state():
+    """空态：无注册表行/无可见引擎 → 200 + 空结构（不 5xx）。"""
+    cli = _client(_user())
+    try:
+        r = cli.get("/api/obs/plugin-coverage")
+        assert r.status_code == 200, r.text
+        j = r.json()
+        assert j["engines"] == [] and j["rows"] == []
+    finally:
+        _drop_override()

@@ -4897,6 +4897,44 @@ def runtimes_credential_ids_any(ids) -> dict[int, int]:
     return out
 
 
+# Issue #5516：覆盖矩阵引擎行（含 installed_plugins 自报探测）——语句固定在本域，
+# insight 侧只传凭据 id 列表，不接受拼接 SQL。
+_PLUGIN_COVERAGE_ENGINE_COLS = (
+    "id, name, display_name, status, healthy, last_seen_at")
+
+
+def plugin_coverage_engine_rows_any(cred_ids) -> list[tuple]:
+    """覆盖矩阵的引擎行（任意拓扑），按 id 升序。
+
+    行形 ``[(id, name, display_name, status, healthy, last_seen_at, self_report_json)]``；
+    只取 ``installed=1`` 且 ``credential_id IN (...)``（矩阵列 = 已安装引擎，Spec 风险
+    缓解：N×M 控制在列侧）。``agent_runtimes.installed_plugins`` 列缺失（B5 #1088 契约
+    未落库，当前 DDL 即无该列）→ 第 7 项恒 ``None``，调用方按「引擎未自报」处理
+    （presence=missing），与 ``plugin_state._read_self_report_plugins`` 缺列降级同口径。
+    凭据 id 超过 400 个按块分批；块间按 id 去重排序（结果与单条 SQL 等价）。
+    """
+    vals = [int(x) for x in (cred_ids or []) if x]
+    if not vals:
+        return []
+    rows: dict[int, tuple] = {}
+    for start in range(0, len(vals), _RUNTIME_ID_CHUNK):
+        chunk = vals[start:start + _RUNTIME_ID_CHUNK]
+        ph = ", ".join(["?"] * len(chunk))
+        with _any_cursor() as c:
+            try:
+                has_col = _table_has_column(c, "agent_runtimes", "installed_plugins")
+            except Exception as e:  # 表缺失（测试库/极老库）：矩阵列降级为空
+                log.debug(f"agent_runtimes column probe skipped (plugin coverage): {e}")
+                has_col = False
+            cols = _PLUGIN_COVERAGE_ENGINE_COLS + (", installed_plugins" if has_col else "")
+            c.execute(f"SELECT {cols} FROM agent_runtimes"
+                      f" WHERE installed=1 AND credential_id IN ({ph})",
+                      tuple(chunk))
+            for r in (c.fetchall() or []):
+                rows[int(r[0])] = tuple(r) if has_col else tuple(r) + (None,)
+    return [rows[k] for k in sorted(rows)]
+
+
 def delete_autopilot_executions_by_task_any(task_id) -> int:
     """删除某巡检任务的执行记录（任意拓扑），返回删除行数。"""
     return exec_any("autopilot_executions_delete_by_task", (int(task_id),))

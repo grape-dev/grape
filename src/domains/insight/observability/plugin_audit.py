@@ -420,6 +420,131 @@ def stats(user: Dict[str, Any], range_hours: int = 24, ts_end: str = "",
             "total_failed": sum(p["failed"] for p in plugins)}
 
 
+# ---------------------------------------------------------------- 覆盖矩阵（Issue #5516）
+
+#: 自报单元格的来源常量（契约：不得据此断言安装事实，只作线索）
+SELF_REPORT_SOURCE = "runtime_self_report"
+
+
+def _parse_self_report(raw: Any) -> Dict[str, Dict[str, str]]:
+    """agent_runtimes.installed_plugins 自报 JSON → {插件名: {version}}。
+
+    条目宽松适配（与 plugin_state._read_self_report_plugins 同口径）：
+    dict 条目取 name/version；字符串条目 version 置空。损坏/空值 → 空字典。
+    """
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except Exception:
+            return {}
+    if not isinstance(raw, list):
+        return {}
+    out: Dict[str, Dict[str, str]] = {}
+    for item in raw:
+        if isinstance(item, dict):
+            name = str(item.get("name") or "").strip()
+            if not name:
+                continue
+            out[name] = {"version": str(item.get("version") or "").strip()}
+        elif isinstance(item, str):
+            name = item.strip()
+            if name:
+                out[name] = {"version": ""}
+    return out
+
+
+def coverage(user: Dict[str, Any], repo: str = "",
+             include_disabled: bool = False) -> Dict[str, Any]:
+    """全引擎插件安装覆盖矩阵（Issue #5516；`GET /api/obs/plugin-coverage` 数据源）。
+
+    边界（#5431 / #5490 固化纪律）：
+    - **行集合 = 安装注册表** ``grape_t_plugin_registry``（安装事实唯一来源）；
+      引擎自报不答安装，格值只作线索（source=runtime_self_report）。
+    - **disabled 过滤单点**：``include_disabled=False`` 时经
+      ``plugin_state._read_disabled_plugin_names`` 剔除（#5490 单点语义，
+      不在本模块另写第二套过滤）；=True 时行保留并按注册表 status 原样标出。
+    - **可见性**：引擎列 = 调用者可见凭据下的已安装引擎（installed=1）；越权
+      ``repo`` 抛 RepoNotVisible（路由转 404）。行集合是平台侧安装事实，不受
+      引擎可见性影响（无可见引擎时 rows 仍在、cells 为空）。
+    - **自报缺格**：引擎自报未列出该插件（或 installed_plugins 列缺失，B5 #1088
+      契约未落库）→ presence=missing（不混淆「未自报」与「未安装」）。
+    """
+    from src.domains.insight.observability.overview import _scope_keys
+
+    repo_keys = _scope_keys(user, repo)
+
+    engines: List[Dict[str, Any]] = []
+    try:
+        from src.domains.insight.observability.overview import is_personal_scope
+        from src.domains.runtime import public as runtime_public
+        org_id = str(user.get("org_id") or "")
+        cred_ids = runtime_public.credential_ids_visible(
+            org_id=org_id, personal_org=is_personal_scope(org_id),
+            uname=str(user.get("username") or ""), repo_keys=repo_keys)
+        for rid, name, display, status, healthy, last_seen, self_report in \
+                runtime_public.plugin_coverage_engine_rows_any(cred_ids):
+            engines.append({
+                "runtime_id": int(rid),
+                "engine_name": str(display or name or ""),
+                "status": str(status or "offline"),
+                "healthy": bool(int(healthy or 0)),
+                "last_seen_at": (str(last_seen) if last_seen else None),
+                "_report": _parse_self_report(self_report),
+            })
+    except Exception as e:
+        log.warning(f"plugin coverage engines failed: {e}")
+
+    disabled: set = set()
+    if not include_disabled:
+        try:
+            from src.domains.runtime.engine.plugin_state import _read_disabled_plugin_names
+            disabled = _read_disabled_plugin_names()
+        except Exception as e:
+            # 名单读失败降级空集（fail-open 只影响展示，不阻塞端点）；#5490 单点仍唯一
+            log.warning(f"plugin coverage disabled names failed: {e}")
+
+    rows: List[Dict[str, Any]] = []
+    try:
+        from src.kernel.session_manager import db, db_lock
+        with db_lock:
+            c = db.cursor()
+            c.execute("SELECT name, version, display_name, status FROM grape_t_plugin_registry"
+                      " ORDER BY name")
+            for name, version, display_name, status in c.fetchall():
+                pname = str(name or "")
+                if not pname or (not include_disabled and pname in disabled):
+                    continue
+                cells: Dict[str, Dict[str, str]] = {}
+                for eng in engines:
+                    reported = (eng["_report"] or {}).get(pname)
+                    if reported is not None:
+                        cells[str(eng["runtime_id"])] = {
+                            "presence": "present",
+                            "version": reported.get("version") or "",
+                            "source": SELF_REPORT_SOURCE,
+                        }
+                    else:
+                        cells[str(eng["runtime_id"])] = {
+                            "presence": "missing",
+                            "version": "",
+                            "source": SELF_REPORT_SOURCE,
+                        }
+                rows.append({
+                    "plugin": pname,
+                    "display_name": str(display_name or ""),
+                    "version": str(version or ""),
+                    "status": str(status or "installed"),
+                    "cells": cells,
+                })
+    except Exception as e:
+        log.warning(f"plugin coverage registry rows failed: {e}")
+
+    for eng in engines:
+        eng.pop("_report", None)
+    return {"engines": engines, "rows": rows,
+            "include_disabled": bool(include_disabled), "repo": str(repo or "")}
+
+
 def runtime_stats(runtime_id: int, window_hours: int = 1) -> Dict[str, Any]:
     """per-runtime 窗口统计（health_scorer 插件因子消费）。
 

@@ -756,6 +756,39 @@ def obs_plugin_calls(
         raise HTTPException(status_code=500, detail={"code": 500, "message": "plugin calls failed"})
 
 
+@router.get(
+    "/plugin-coverage",
+    operation_id="obs_plugin_coverage",
+    summary="Plugin install coverage matrix (registry facts x engine self-reports)",
+    description=(
+        "Cross-engine plugin coverage matrix for the Observability plugins section. "
+        "Rows come from the install registry grape_t_plugin_registry (the only source of "
+        "install facts); each cell reflects the engine's self-reported installed_plugins "
+        "(source=runtime_self_report) as a HINT only — it never overrides the registry "
+        "fact, and an engine that did not report a plugin yields presence=missing. "
+        "Columns are the installed engines bound to the caller's visible credentials; "
+        "include_disabled=true keeps disabled rows (marked status=disabled), the default "
+        "filters them via the single disabled-plugin entry point. An out-of-scope ?repo "
+        "returns 404."
+    ),
+)
+def obs_plugin_coverage(
+    include_disabled: bool = False,
+    repo: str = "",
+    user: dict = Depends(require_org_member),
+):
+    """插件安装覆盖矩阵（plugin_audit.coverage 直出：安装事实 × 引擎自报）。"""
+    from src.domains.insight.observability import plugin_audit as pa
+    from src.domains.insight.observability.overview import RepoNotVisible
+    try:
+        return pa.coverage(user, repo=repo, include_disabled=bool(include_disabled))
+    except RepoNotVisible:
+        raise HTTPException(status_code=404, detail={"code": 404, "message": "repo not found"})
+    except Exception as e:
+        log.warning(f"obs/plugin-coverage failed user={user.get('id')} repo={repo!r}: {e}")
+        raise HTTPException(status_code=500, detail={"code": 500, "message": "plugin coverage failed"})
+
+
 from src.kernel.repo_key import repo_key_candidates  # S94/D69：候选集统一
 
 
