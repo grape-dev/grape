@@ -10,9 +10,9 @@
   节点 ``next`` 关系补发下游；
 - 补派载荷带 ``compensated_by=auto:{task_id}``（**同时进 context**——a2a 端点只把
   context 落进事件，标记不进 context 就不可审计）；
-- 复用规范交棒键 ``handoff:{task_id}:{target_agent}`` 做端点级幂等，并在
-  ``agent_tasks.errors`` 预写认领标记（``COMPLETED_NO_HANDOFF`` + ``dispatching``）
-  防同一任务被两条收尾路径各派一次；
+- 复用规范交棒键 ``handoff:{task_id}:{target_agent}`` 做端点级幂等（真正阻止重复
+  派发的是端点对同键/活跃事件的去重）；并在 ``agent_tasks.errors`` 原子预写认领标记
+  （``COMPLETED_NO_HANDOFF`` + ``dispatching``）减少同一任务被两条收尾路径同时尝试；
 - 开关 ``handoff:auto_compensate``（meta）**默认开**：关掉后只告警不补派
   （``status=disabled``），回退到既有 handoff gate 行为。
 
@@ -156,6 +156,36 @@ def _claimed(task_id: str) -> bool:
                 and str(entry.get("status") or "") in _CLAIMED_STATUSES):
             return True
     return False
+
+
+def _try_claim(task_id: str, entry: dict) -> bool:
+    """原子认领：在 db_lock 内重读 errors，未认领才追加 dispatching 标记并提交。
+
+    两条收尾路径可能同时通过外层 ``_claimed`` 快判；这里再做一次「读-判-写」，
+    保证同一时刻只有一条能写入认领标记（进程内并发；跨进程仍以端点幂等键为准）。
+    """
+    try:
+        from src.domains.runtime.engine.transient_retry import (
+            TASK_ERROR_SLOTS, parse_task_errors)
+
+        db, lock = _rt()
+        with lock:
+            c = db.cursor()
+            row = c.execute("SELECT errors FROM agent_tasks WHERE id=?", (task_id,)).fetchone()
+            entries = parse_task_errors(row[0] if row else None)
+            for existing in entries:
+                if (isinstance(existing, dict)
+                        and existing.get("error_code") == COMPLETED_NO_HANDOFF
+                        and str(existing.get("status") or "") in _CLAIMED_STATUSES):
+                    return False
+            entries.append(entry)
+            c.execute("UPDATE agent_tasks SET errors=? WHERE id=?",
+                      (json.dumps(entries[-TASK_ERROR_SLOTS:]), task_id))
+            db.commit()
+            return True
+    except Exception as e:  # noqa: BLE001 - 认领写失败按失败处理（可重试）
+        log.warning(f"[handoff-auto] atomic claim failed task={task_id}: {e}")
+        return False
 
 
 def _observe(result: str) -> None:
@@ -331,8 +361,40 @@ def _run_awaitable(coro_factory):
     return box["res"]
 
 
+#: 端点「交棒已发生」类结构化跳过（不是机器失败）。按 a2a 响应字段判定，
+#: 不再依赖自由文本子串（文案一变就会把已派发误记 failed，而 failed 才是告警口径）。
+_IDEMPOTENT_SKIP_KINDS = frozenset({
+    "duplicate_handoff", "duplicate_a2a", "duplicate_key", "duplicate_fingerprint",
+    "active_dispatch", "downstream_running", "cross_channel_active", "queued",
+})
+
+
+def _response_to_dict(res):
+    """把 a2a 端点响应统一成 dict（成功返回 dict，跳过/幂等命中返回 JSONResponse）。"""
+    if isinstance(res, dict):
+        return res
+    body = getattr(res, "body", None)
+    if isinstance(body, (bytes, bytearray, memoryview)):
+        try:
+            body = bytes(body).decode("utf-8")
+        except Exception:  # noqa: BLE001 - 无法解码按未知响应失败
+            return {"ok": False, "error": "unexpected_response"}
+    if isinstance(body, str):
+        try:
+            parsed = json.loads(body)
+        except (ValueError, TypeError):
+            return {"ok": False, "error": "unexpected_response"}
+        if isinstance(parsed, dict):
+            return parsed
+    return {"ok": False, "error": "unexpected_response"}
+
+
 def dispatch_via_a2a(request: dict):
-    """默认派发适配器：直调既有 a2a 端点（与 a2a redo / 巡检补偿同一条路）。"""
+    """默认派发适配器：直调既有 a2a 端点（与 a2a redo / 巡检补偿同一条路）。
+
+    端点成功路径返回 dict，跳过/幂等命中返回 ``JSONResponse``；统一解码成 dict，
+    让上层按结构化字段（skipped/idempotent/handoff_result）分桶。
+    """
     from src.domains.runtime.routes.webhook import A2AHandoffBody, a2a_endpoint
 
     body = A2AHandoffBody(
@@ -344,7 +406,7 @@ def dispatch_via_a2a(request: dict):
     async def _call():
         return await a2a_endpoint(None, body, request.get("user"))
 
-    return _run_awaitable(_call)
+    return _response_to_dict(_run_awaitable(_call))
 
 
 def auto_compensate_missing_handoff(
@@ -422,13 +484,17 @@ def auto_compensate_missing_handoff(
         out["detail"] = str(e)
         return out
 
-    # ⑤ 认领先写（并发双触发下的唯一防线），失败则回写 failed 允许下次重试
+    # ⑤ 原子认领（读-判-写在同一 db_lock 内，避免两条收尾路径都通过 _claimed 后
+    #    各写一次 dispatching）；失败则回写 failed 允许下次重试。重复派发的最终防线
+    #    仍是端点规范交棒键去重，认领标记只减少并发重复尝试。
     at = _now_iso()
-    if not _append_marker(task_id, {"error_code": COMPLETED_NO_HANDOFF, "at": at,
-                                    "status": "dispatching", "marker": marker,
-                                    "target": target, "idempotency_key": idem_key}):
-        out["status"] = STATUS_FAILED
-        out["reason"] = "claim_failed"
+    if not _try_claim(task_id, {"error_code": COMPLETED_NO_HANDOFF, "at": at,
+                                "status": "dispatching", "marker": marker,
+                                "target": target, "idempotency_key": idem_key}):
+        _observe(STATUS_SKIPPED)
+        out["status"] = STATUS_SKIPPED
+        out["reason"] = "already_compensated"
+        out["idempotency_key"] = _existing_key(task_id)
         return out
 
     fn = dispatcher or dispatch_via_a2a
@@ -443,13 +509,22 @@ def auto_compensate_missing_handoff(
         out["detail"] = str(e)
         return out
 
-    ok = bool(isinstance(res, dict) and res.get("ok"))
+    res = _response_to_dict(res)
+    # 端点成功路径回 ``{status: ok, handoff_result: ok, seq: N}``（无顶层 ``ok`` 键）；
+    # fake/跨流水线适配器可能回 ``{ok: True}``。两者都算派发成功，避免把正常补派
+    # 误分桶成 idempotent（会让 compensated/idempotent 指标口径失真）。
+    ok = (res.get("ok") is True
+          or (str(res.get("status") or "") == "ok"
+              and res.get("handoff_result") == "ok"))
     if not ok:
-        detail = str((res or {}).get("error") or (res or {}).get("skipped") or "not_ok")
-        # 端点「交棒已发生」类跳过（duplicate_handoff / 幂等命中 / active_dispatch）不是
-        # 机器失败：说明原生交棒或本键先到，正确分桶是 idempotent（与巡检补偿同口径）。
-        _dup = ("duplicate_handoff" in detail or "idempotent" in detail.lower()
-                or "already" in detail.lower() or "active_dispatch" in detail)
+        # 端点「交棒已发生」类跳过不是机器失败：说明原生交棒/人工 a2a 或本键先到，
+        # 正确分桶是 idempotent（与巡检补偿同口径）。只认结构化字段，不匹配文案。
+        _skip = str(res.get("skipped") or res.get("error") or "")
+        _dup = (bool(res.get("idempotent"))
+                or res.get("handoff_result") == "ok"
+                or _skip in _IDEMPOTENT_SKIP_KINDS)
+        detail = str(res.get("error") or res.get("skipped")
+                     or res.get("reason") or res.get("message") or "not_ok")
         if _dup:
             _update_marker(task_id, at, {"status": STATUS_COMPENSATED,
                                          "idempotent": True, "detail": detail[:300]})
@@ -465,7 +540,7 @@ def auto_compensate_missing_handoff(
         out["detail"] = detail
         return out
 
-    idem_hit = bool(isinstance(res, dict) and res.get("idempotent"))
+    idem_hit = bool(res.get("idempotent"))
     _update_marker(task_id, at, {"status": STATUS_COMPENSATED,
                                  "idempotent": idem_hit})
     _observe("idempotent" if idem_hit else STATUS_COMPENSATED)

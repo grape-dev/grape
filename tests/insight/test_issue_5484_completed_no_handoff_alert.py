@@ -186,3 +186,21 @@ class TestLifecycle:
         al.evaluate_rules()
         assert _events(status="firing") == [], "完成滑出窗口后必须收口"
         assert len(_events(status="resolved")) == 1
+
+    def test_resolves_after_completion_leaves_window_without_repo_activity(self):
+        """P1 回归：仓库无后续活动时，存在期维度按 0 值求值 → 必须 resolved。
+
+        真实场景是告警仓库完成任务后不再产生任何指标；旧实现只遍历本轮有指标的
+        仓库，维度消失后事件永久 firing。存在期（2h）比统计窗口（1h）长，完成滑出
+        窗口后仍参与求值，值 0 → resolved。
+        """
+        tid = _insert(16)
+        al.evaluate_rules()
+        assert len(_events(status="firing")) == 1
+        old = (datetime.now(timezone.utc) - timedelta(minutes=90)).isoformat()
+        with db_lock:
+            db.cursor().execute("UPDATE agent_tasks SET completed_at=? WHERE id=?", (old, tid))
+            db.commit()
+        al.evaluate_rules()
+        assert _events(status="firing") == [], "存在期内滑出统计窗口必须收口"
+        assert len(_events(status="resolved")) == 1

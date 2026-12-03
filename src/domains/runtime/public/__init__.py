@@ -7167,6 +7167,29 @@ def alerts_completed_no_handoff(
         return [tuple(r) for r in (c.fetchall() or [])]
 
 
+def alerts_completed_no_handoff_split(
+        window_cutoff: str, presence_cutoff: str,
+        signature: str = COMPLETED_NO_HANDOFF_SIGNATURE) -> list[tuple]:
+    """按「存在期」保留维度、按「统计窗口」计数：[(repo_key, window_count)]。
+
+    Issue #5484 P1：告警求值器只遍历本轮有指标的仓库；若某仓库的缺交接完成后
+    滑出 1h 统计窗口就从维度集合里消失，已 firing 的事件永远等不到 resolved。
+    这里用更长的存在期（必须 > 统计窗口）保留仓库维度，窗口计数可为 0——求值器
+    据此走 0 值 → resolved 分支，与 #3750 webhook 拒绝的 PRESENCE 同型。
+    """
+    like = f"%{signature}%"
+    with _any_cursor() as c:
+        c.execute(
+            "SELECT repo_key, SUM(CASE WHEN completed_at >= ? THEN 1 ELSE 0 END)"
+            " FROM agent_tasks"
+            " WHERE repo_key IS NOT NULL AND repo_key != ''"
+            "   AND status='completed'"
+            "   AND completed_at IS NOT NULL AND completed_at != '' AND completed_at >= ?"
+            "   AND errors LIKE ?"
+            " GROUP BY repo_key", (window_cutoff, presence_cutoff, like))
+        return [(r[0], int(r[1] or 0)) for r in (c.fetchall() or [])]
+
+
 #: 配置故障升级标记（Issue #3822）：与 `runtime.engine.transient_retry.MODEL_CONFIG_ALERT`
 #: 同一字面量；跨域不 import 对方内部模块，常量在本域单独声明，改动需两侧同步。
 MODEL_CONFIG_ALERT_SIGNATURE = "MODEL_CONFIG_ALERT"

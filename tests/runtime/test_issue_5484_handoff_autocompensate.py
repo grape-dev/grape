@@ -262,6 +262,23 @@ def test_duplicate_handoff_skip_is_classified_idempotent():
     assert '"idempotent": true' in errors
 
 
+def test_endpoint_success_shape_is_classified_compensated_not_idempotent():
+    """真实 a2a 成功回执无顶层 ok，按 status/handoff_result 识别为已派发。"""
+    _seed()
+
+    def fake(request):
+        return {"status": "ok", "seq": 42, "agent": request["agent"],
+                "handoff_result": "ok"}
+
+    out = _call(fake)
+    assert out["status"] == "compensated"
+    assert out["reason"] == "dispatched"
+    with db_lock:
+        errors = db.cursor().execute(
+            "SELECT errors FROM agent_tasks WHERE id=?", (TASK,)).fetchone()[0] or ""
+    assert '"idempotent": false' in errors
+
+
 def test_start_auto_compensation_runs_in_background(monkeypatch):
     """接线入口：后台线程执行补派、判定不符先短路（不阻塞收尾）。"""
     import time
@@ -301,3 +318,72 @@ def test_start_auto_compensation_off_switch_still_records_disabled(monkeypatch):
         time.sleep(0.01)
     assert '"status": "disabled"' in errors
     assert fake.calls == []
+
+
+def test_atomic_claim_blocks_concurrent_second_writer(monkeypatch):
+    """并发双触发：两条路径都通过外层 _claimed 快判时，原子认领只允许一个落标记。"""
+    _seed()
+    fake = _Dispatcher()
+    rep = _missing_report()   # 两条收尾路径在补派落库前各自拿到同一份 missing 报告
+    # 模拟两条收尾路径在同一瞬间都看到「未认领」的竞态。
+    monkeypatch.setattr(hac, "_claimed", lambda _tid: False)
+    first = hac.auto_compensate_missing_handoff(
+        _task(), rep, dispatcher=fake, identity=IDENTITY)
+    second = hac.auto_compensate_missing_handoff(
+        _task(), rep, dispatcher=fake, identity=IDENTITY)
+    assert first["status"] == "compensated"
+    assert second["status"] == "skipped"
+    assert second["reason"] == "already_compensated"
+    assert len(fake.calls) == 1, "原子认领必须挡住第二发"
+
+
+def test_real_a2a_endpoint_same_key_dedupe_classified_idempotent(monkeypatch):
+    """行为级：真实 a2a 端点对同规范键（人工已交棒）幂等命中 → 不重复派发。
+
+    与 fake dispatcher 用例互补：这里走 ``dispatch_via_a2a`` → 真实 ``a2a_endpoint``
+    的幂等命中分支（返回 JSONResponse），验证适配器解码 + 结构化分桶，且下游派发
+    函数不会被调用（人工 a2a 已先行交棒，自动补派不得并发重复派发）。
+    """
+    import asyncio  # noqa: F401 - 端点内部协程由 dispatch_via_a2a 驱动
+    _seed()
+    from src.domains.runtime.routes import webhook
+    from src.domains.runtime.a2a_repo_scope import RepoKeyResolution
+    import src.api.session_store as session_store
+    import src.api.event_store as api_event_store
+    import src.domains.mgmt.public as mgmt_public
+
+    monkeypatch.setattr(mgmt_public, "get_managed_repos",
+                        lambda uid: [{"repo_key": REPO}])
+    monkeypatch.setattr(
+        webhook, "_resolve_a2a_repo_scope",
+        lambda repository: RepoKeyResolution(
+            repository="ac/repo", candidates=(REPO,),
+            repo_key=REPO, resolved=True, resolution_source="managed_repos"))
+    monkeypatch.setattr(webhook, "_authorize_a2a",
+                        lambda request, repo_key: {"user_id": 9, "username": "u"})
+    monkeypatch.setattr(webhook, "_a2a_repo_fallback_check", lambda repo_key, hint: "ok")
+    monkeypatch.setattr(webhook, "_a2a_register_repo", lambda repo_key: None)
+    monkeypatch.setattr(webhook, "_issue_exists_in_db", lambda repo_key, issue_number: True)
+    monkeypatch.setattr(webhook, "_scene_node_check",
+                        lambda repo_key, issue_number, agent_name: {"in_scene": True})
+    monkeypatch.setattr(session_store, "is_agent_enabled", lambda repo_key, agent: True)
+    idem = f"handoff:{TASK}:qa"
+    monkeypatch.setattr(api_event_store, "find_event_by_idempotency_key",
+                        lambda repo_key, key: (
+                            {"seq": 777, "status": "running", "agent_type": "qa"}
+                            if key == idem else None))
+    dispatched: list = []
+    monkeypatch.setattr(webhook, "run_a2a_dispatch",
+                        lambda *a, **kw: dispatched.append(True) or {
+                            "status": "ok", "seq": 778, "agent": "qa"})
+
+    out = hac.auto_compensate_missing_handoff(
+        _task(), _missing_report(), dispatcher=hac.dispatch_via_a2a, identity=IDENTITY)
+
+    assert out["status"] == "compensated"
+    assert out["reason"] == "idempotent_hit"
+    assert dispatched == [], "幂等命中不得再创建下游派发"
+    with db_lock:
+        errors = db.cursor().execute(
+            "SELECT errors FROM agent_tasks WHERE id=?", (TASK,)).fetchone()[0] or ""
+    assert '"idempotent": true' in errors

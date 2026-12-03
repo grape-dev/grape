@@ -114,12 +114,15 @@ A2A 事件判定用 `seq > 任务源事件 seq`，并用"事件时间晚于任�
 ### 观测
 
 - 应用内规则 `completed_no_handoff`（`alerts.SEED_RULES`，user 级 / 1h 窗口 / gt 0）：
-  指标由 `runtime.public.alerts_completed_no_handoff(cutoff)` 按仓库统计
-  `status='completed'` 且 errors 含 `COMPLETED_NO_HANDOFF` 的任务数；命中出
-  `obs_alert_events`（`dim_key=repo:<repo_key>`），驾驶舱/仓库视图可见，滑出窗口后 resolved。
+  指标由 `runtime.public.alerts_completed_no_handoff_split(window, presence)` 按仓库统计
+  `status='completed'` 且 errors 含 `COMPLETED_NO_HANDOFF` 的任务数；仓库维度按 2h
+  存在期保留，完成滑出 1h 统计窗口后按 0 值求值并 resolved（避免维度消失导致永久
+  firing）。命中出 `obs_alert_events`（`dim_key=repo:<repo_key>`），驾驶舱/仓库视图可见。
 - Prometheus：`grape_completed_no_handoff_total{result}`（compensated / idempotent /
-  disabled / failed / skipped / no_identity），`deploy/alerts.yml` 的
-  `GrapeCompletedNoHandoff` 与之对齐（1h 内 >0 告警，warning）。
+  disabled / failed / skipped / no_identity）只有 result 枚举标签、无 repo 标签，故
+  `deploy/alerts.yml` 的 `GrapeCompletedNoHandoff` 按全局求和；只对
+  `failed|disabled|no_identity`（补派失败/关闭/无托管身份）告警，compensated/idempotent
+  是成功口径不告警。仓库级定位看应用内规则（事件带 repo_key）。
 - 验证：`tests/runtime/test_issue_5484_handoff_autocompensate.py`（开关/标记/幂等/失败语义）、
   `tests/runtime/test_handoff_complete_endpoint.py`（两条完成路径接线）、
   `tests/insight/test_issue_5484_completed_no_handoff_alert.py`（指标口径/种子规则/事件生命周期）。
