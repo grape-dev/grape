@@ -960,6 +960,14 @@ def _zip_files(zf: zipfile.ZipFile, name: str, warnings: list[str]) -> dict[str,
         if not rel:
             _warn_once(warnings, "skill_files_rejected")
             continue
+        # OBS 技能 zip 的规范根是 `{skill_name}/`；必须剥掉顶层目录，才能与
+        # 内联/本地目录/`materialize_skill_files_atomic` 的扁平键契约一致。
+        _parts = rel.split("/")
+        if len(_parts) > 1 and _parts[0] == name:
+            rel = "/".join(_parts[1:])
+            if not rel:
+                _warn_once(warnings, "skill_files_rejected")
+                continue
         # 设计说明：zip 中央目录的 file_size 只是声明值，
         # `zf.read` 不受它约束——声明写小、实际解压大仍会把整条读进内存绕过上限。
         # 这里按「声明值与剩余预算中较小者 + 1」读取，用**实际字节数**判限。

@@ -58,7 +58,7 @@ def test_skill_assets_resolves_obs_reference(monkeypatch):
     assets = takeover._skill_assets(task, {"id": "u1"}, warnings)
     assert assets["mode"] == "inline"
     assert assets["zip_url"] == "https://obs.example/qa-cli.zip?sig=x"
-    assert assets["files"]["qa-cli/references/cli.md"] == "# cli\n"
+    assert assets["files"]["references/cli.md"] == "# cli\n"
     assert assets["has_references"] is True
     assert "skill_no_references" not in warnings
 
@@ -141,7 +141,7 @@ def test_skill_assets_uses_read_file_production_path(monkeypatch):
             "skill_files": json.dumps({"qa-cli": {"__obs_key__": "skills/qa-cli/qa-cli.zip"}})}
     assets = takeover._skill_assets(task, {"id": "u1"}, warnings)
     assert assets["has_references"] is True
-    assert assets["files"]["qa-cli/references/cli.md"] == "# cli\n"
+    assert assets["files"]["references/cli.md"] == "# cli\n"
     assert st.read_file_calls == 1
     assert st.read_bytes_calls == 0
 
@@ -212,7 +212,7 @@ def test_zip_directory_entries_are_skipped(monkeypatch):
     task = {"skill": "qa-cli",
             "skill_files": json.dumps({"qa-cli": {"__obs_key__": "skills/qa-cli/qa-cli.zip"}})}
     assets = takeover._skill_assets(task, {"id": "u1"}, warnings)
-    assert set(assets["files"]) == {"qa-cli/SKILL.md", "qa-cli/references/cli.md"}
+    assert set(assets["files"]) == {"SKILL.md", "references/cli.md"}
     assert "skill_files_rejected" not in warnings, warnings
     assert "skill_files_skipped" not in warnings, warnings
     assert assets["has_references"] is True
@@ -263,8 +263,8 @@ def test_oversized_file_is_skipped_with_stable_code(monkeypatch):
             "skill_files": json.dumps({"qa-cli": {"__obs_key__": "skills/qa-cli/qa-cli.zip"}})}
     assets = takeover._skill_assets(task, {"id": "u1"}, warnings)
     assert "skill_files_skipped" in warnings, warnings
-    assert "qa-cli/big.md" not in assets["files"]
-    assert assets["files"]["qa-cli/SKILL.md"] == "# ok\n"
+    assert "big.md" not in assets["files"]
+    assert assets["files"]["SKILL.md"] == "# ok\n"
 
 
 def test_budget_exhaustion_truncates_remaining_entries(monkeypatch):
@@ -294,8 +294,48 @@ def test_non_utf8_entry_is_skipped(monkeypatch):
             "skill_files": json.dumps({"qa-cli": {"__obs_key__": "skills/qa-cli/qa-cli.zip"}})}
     assets = takeover._skill_assets(task, {"id": "u1"}, warnings)
     assert "skill_files_skipped" in warnings, warnings
-    assert "qa-cli/bin.dat" not in assets["files"]
-    assert assets["files"]["qa-cli/SKILL.md"] == "# ok\n"
+    assert "bin.dat" not in assets["files"]
+    assert assets["files"]["SKILL.md"] == "# ok\n"
+
+
+def test_obs_zip_strips_skill_root_into_flat_keys(monkeypatch):
+    """A5 契约：OBS zip 以 `{skill}/` 为根，提取后必须变成扁平键。
+
+    `materialize_skill_files_atomic` 只认 `SKILL.md` 和 `references/...`；
+    保留 `qa-cli/` 前缀会让“已解析”的文件实际无法物化。
+    """
+    import src.domains.runtime.storage as storage_mod
+
+    monkeypatch.setattr(storage_mod, "get_skill_storage",
+                        lambda: _FileStorage(payload=_zip_bytes()))
+    warnings = []
+    task = {"skill": "qa-cli",
+            "skill_files": json.dumps({"qa-cli": {"__obs_key__": "skills/qa-cli/qa-cli.zip"}})}
+    assets = takeover._skill_assets(task, {"id": "u1"}, warnings)
+    assert assets["files"] == {"SKILL.md": "# qa-cli\n",
+                               "references/cli.md": "# cli\n"}, assets["files"]
+
+
+def test_zip_entry_unreadable_continues_to_next_entry(monkeypatch):
+    """CS8-02：单条目 BadZipFile 只跳过该条，后续条目仍必须读取。"""
+
+    class _BadThenGoodZip:
+        def __init__(self):
+            self._entries = [_FakeInfo("qa-cli/bad.md", 1, b"x"),
+                             _FakeInfo("qa-cli/SKILL.md", 6, b"# ok\n")]
+
+        def infolist(self):
+            return self._entries
+
+        def open(self, info):
+            if info.filename.endswith("bad.md"):
+                raise zipfile.BadZipFile("corrupt entry")
+            return _FakeEntryReader(info._actual)
+
+    warnings = []
+    files = takeover._zip_files(_BadThenGoodZip(), "qa-cli", warnings)  # type: ignore[arg-type]
+    assert files == {"SKILL.md": "# ok\n"}
+    assert "skill_obs_read_failed" in warnings
 
 
 def test_inline_payload_parse_failure_is_logged_and_falls_through(monkeypatch):
@@ -356,7 +396,7 @@ def test_actual_decompressed_size_beats_declared_size(monkeypatch):
         _FakeZip([("qa-cli/SKILL.md", 6, b"# ok\n"),
                   ("qa-cli/big.md", 1, b"x" * 500)]),
         "qa-cli", warnings)
-    assert files == {"qa-cli/SKILL.md": "# ok\n"}
+    assert files == {"SKILL.md": "# ok\n"}
     assert "skill_files_skipped" in warnings, warnings
 
 
@@ -366,7 +406,7 @@ def test_actual_size_within_limit_is_kept_even_if_declared_larger(monkeypatch):
     warnings = []
     files = takeover._zip_files(
         _FakeZip([("qa-cli/ok.md", 999, b"small")]), "qa-cli", warnings)
-    assert files == {"qa-cli/ok.md": "small"}
+    assert files == {"ok.md": "small"}
     assert "skill_files_skipped" not in warnings
 
 
