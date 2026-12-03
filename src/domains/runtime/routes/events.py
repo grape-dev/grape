@@ -9,7 +9,7 @@ from src.kernel.config import log
 from src.kernel.issue_ident import (  # Issue #3055；Issue #4162 归一化收敛内核
     native_issue_number, canonical_issue_ref, issue_id_candidates, is_pr_subscription_ref,
 )
-from src.kernel.event_scope import SELF_LOOP_EVENT_TYPES as _SELF_LOOP_EVENT_TYPES
+from src.kernel.event_scope import LEDGER_EVENT_TYPES as _LEDGER_EVENT_TYPES
 
 
 def _task_pr_number(task) -> str:
@@ -297,7 +297,7 @@ def _self_loop_event_meta(evt: dict) -> tuple[str, str, str]:
     """
     try:
         evt_type = evt.get("event_type", "") or ""
-        if evt_type not in _SELF_LOOP_EVENT_TYPES:
+        if evt_type not in _LEDGER_EVENT_TYPES:
             return ("", "", "")
         pl = _self_loop_payload(evt)
         if not pl or pl.get("_grape_internal_trigger"):
@@ -345,7 +345,7 @@ def _self_loop_block_info(evt: dict) -> dict:
     info = {"blocked": False, "reason": "", "source": "",
             "provider": "", "content_type": "", "content_id": ""}
     evt_type = evt.get("event_type", "") or ""
-    if evt_type not in _SELF_LOOP_EVENT_TYPES:
+    if evt_type not in _LEDGER_EVENT_TYPES:
         return info
     prov, ct, cid = _self_loop_event_meta(evt)
     info.update(provider=prov, content_type=ct, content_id=cid)

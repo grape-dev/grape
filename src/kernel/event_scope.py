@@ -1,15 +1,28 @@
-"""事件类型分组单源常量（Issue #4965）。
+"""事件类型分组单源常量（Issue #4965 / #5325 QA）。
 
-评论族与自循环护栏覆盖的事件类型在此集中定义，避免 event_pipeline 的
-``_COMMENT_EVENT_TYPES`` 与 events 路由的 ``_SELF_LOOP_EVENT_TYPES`` 各写一份。
-纯常量、无依赖，供 pipeline / routes 双向安全引用。
+评论族与自循环拦截集合统一取自 ``kernel.self_loop_guard``，本模块不再重复定义，
+避免两处同名集合成员漂移。台账/受控清除覆盖的事件族显式另命名，
+不与「自循环拦截集合」混用同名常量。
 """
 
-COMMENT_EVENT_TYPES = ("issue_comment", "note_hook_pr")
+from src.kernel.self_loop_guard import (
+    COMMENT_EVENT_TYPES,
+    SELF_LOOP_EVENT_TYPES,
+)
 
-ISSUE_EVENT_TYPES = (
+# bot 可代发、需进台账/受控清除的 issue 事件族（建单/编辑/关闭/重开/指派/标签）
+OUTBOUND_ISSUE_EVENT_TYPES = (
     "issue_opened", "issue_updated", "issue_closed",
     "issue_reopened", "issue_assigned", "issue_labeled",
 )
 
-SELF_LOOP_EVENT_TYPES = COMMENT_EVENT_TYPES + ISSUE_EVENT_TYPES
+# 台账命中 / 受控清除可见的事件族 = 自循环拦截集合 ∪ 可代发 issue 事件族。
+# 仅用于「台账坐标提取 / 是否已被拦截」的读写侧，不用于自循环拦截决策。
+LEDGER_EVENT_TYPES = SELF_LOOP_EVENT_TYPES | frozenset(OUTBOUND_ISSUE_EVENT_TYPES)
+
+__all__ = [
+    "COMMENT_EVENT_TYPES",
+    "SELF_LOOP_EVENT_TYPES",
+    "OUTBOUND_ISSUE_EVENT_TYPES",
+    "LEDGER_EVENT_TYPES",
+]
