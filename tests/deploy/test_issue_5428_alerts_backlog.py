@@ -35,8 +35,8 @@ def _rules():
 
 def _rule_block(alert):
     """取规则原文块（含其上方整段连续注释），供注释口径断言。"""
-    raw = open(ALERTS, encoding="utf-8").read()
-    lines = raw.splitlines(keepends=True)
+    with open(ALERTS, encoding="utf-8") as f:
+        lines = f.read().splitlines(keepends=True)
     idx = next(i for i, ln in enumerate(lines) if f"- alert: {alert}" in ln)
     start = idx
     while start > 0 and lines[start - 1].lstrip().startswith("#"):
