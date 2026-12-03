@@ -3331,6 +3331,12 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
         # 解析返回 session → SessionTokenHandler.is_self_loop_actor 降级不检测 → bot 评论闭环死循环。
         # 本拦截在 2.0b 之后（保留开发者指令/澄清恢复处理），覆盖评论族与状态变更族；
         # issue_opened 的「## 父任务」子任务豁免与 1.5 PR 订阅预匹配（pull_request_* 族）不受影响。
+        # Issue #5365：账号级 bot 自写评论同样标 self_generated，与 L1 正文
+        # 前缀识别口径一致（Spec 技术方案 1），便于审计区分来源。
+        if event_type in _COMMENT_EVENT_TYPES and _is_bot_actor:
+            if isinstance(evt.get("payload"), dict):
+                evt["payload"]["self_generated"] = True
+                evt["payload"]["self_generated_role"] = str(actor or "")
         # 事件集合与路径 B / handler fallback 共用 kernel.SELF_LOOP_EVENT_TYPES（单一事实源）；
         # issue_opened 刻意不在集合内——入口补判把 status_changed 提级成 issue_opened 后，
         # bot 建单仍要走场景推荐。
@@ -3628,8 +3634,11 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
             log.warning(f"Pipeline: issue_updated label-only check failed: {e}")
 
     # 2.15 Issue #5365：评论族环路 parent/loop 元数据 + 阈值终止。
-    # 常规评论无 parent/loop 字段 → 空 meta，不改变行为；携带 loop_depth 且达阈值
-    # 的回执链在派发前终止并留痕，作为去重（#1667/#4088/#4909）之外的双保险。
+    # 来源契约（见 event_scope 模块 docstring）：原生 note hook 不携带线程祖先，
+    # 平台不臆造 loop 深度；仅当携带祖先信息的调用方在 payload/object_attributes
+    # 显式提供 parent_comment_id/loop_depth 时才参与判定。常规评论无该字段 → 空
+    # meta，不改变行为；达阈值者派发前终止并留痕，作为 L1 前缀过滤/派发去重之外
+    # 的可选双保险。
     if event_type in _COMMENT_EVENT_TYPES:
         try:
             from src.kernel.event_scope import (
@@ -3665,7 +3674,12 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
         if _d["decision"] == "skip":
             log.info(f"Pipeline skip: {_d['reason']} (event_action_filter, actor={_d['actor_type']})")
             from src.api.event_store import append_skipped_event
-            append_skipped_event(repo_key, event_type, _d["reason"], issue_id=_pre_issue_id)
+            _skip_detail = ""
+            if _d.get("self_generated"):
+                _skip_detail = (f"self_generated=true "
+                                f"role={_d.get('self_generated_role', '')}")
+            append_skipped_event(repo_key, event_type, _d["reason"],
+                                 detail=_skip_detail, issue_id=_pre_issue_id)
             return result
         if _d["decision"] == "side_effect":
             # 执行副作用后短路：close → close_issue_tasks

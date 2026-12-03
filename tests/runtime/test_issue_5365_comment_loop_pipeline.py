@@ -4,8 +4,9 @@
 覆盖：
 - 非 bot 账号但正文以 ``[<Role> Agent]`` 开头的回执评论在 L1 被 skip，
   并落 ``event_skipped``（reason=``agent_self_comment_prefix``）；
-- 携带 ``loop_depth`` 达阈值的评论链在派发前终止，落
-  ``event_skipped``（reason=``comment_loop_exceeded``）。
+- 原生 note hook 不携带 parent/loop 字段，不触发 loop 终止（来源契约）；
+- 携带线程祖先的调用方显式提供 ``loop_depth`` 达阈值时，评论链在派发前终止，
+  落 ``event_skipped``（reason=``comment_loop_exceeded``）。
 """
 import json
 import sqlite3
@@ -136,6 +137,14 @@ def test_agent_prefixed_comment_skipped():
     _run("[Coding Agent] 已完成实现，请审查。")
     # L1 准入过滤走既有通道留痕（event_skipped），不建派发事件。
     assert any(r.startswith("agent_self_comment_prefix") for r in _skills()), _skills()
+
+
+def test_native_note_hook_without_loop_fields_not_terminated():
+    _clean()
+    _seed_issue()
+    result = _run("请确认这个行为是否正常", username="realuser", cid=90003)
+    assert result.get("skipped") != "comment_loop_exceeded", result
+    assert "comment_loop_exceeded" not in _skills(), _skills()
 
 
 def test_loop_depth_exceeded_terminates():

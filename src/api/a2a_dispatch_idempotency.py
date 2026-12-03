@@ -80,7 +80,6 @@ __all__ = [
     "A2A_TASK_CANCELLED_ERROR_CODE",
     "A2A_TASK_FAILED_ERROR_CODE",
     "canonical_payload",
-    "trigger_comment_id",
     "compute_dispatch_fingerprint",
     "fingerprint_window_seconds",
     "find_fingerprint_duplicate",
@@ -251,46 +250,16 @@ def canonical_payload(payload) -> str:
                       separators=(",", ":"))
 
 
-_TRIGGER_COMMENT_KEYS = (
-    "trigger_comment_id", "comment_id", "source_comment_id", "note_id",
-)
-
-
-def trigger_comment_id(payload) -> str:
-    """提取本次派发的触发评论 id（Issue #5365：去重键「issue+触发评论+Agent 域」）。
-
-    兼容 payload 顶层键与 ``object_attributes``/``comment``/``note`` 嵌套形态；
-    取不到返回空串（保持既有「issue+agent+payload」维度，不改变历史指纹）。
-    """
-    if not isinstance(payload, dict):
-        return ""
-    for key in _TRIGGER_COMMENT_KEYS:
-        _v = payload.get(key)
-        if _v not in (None, ""):
-            return str(_v).strip()
-    for nest in ("object_attributes", "comment", "note"):
-        _obj = payload.get(nest)
-        if isinstance(_obj, dict):
-            for key in ("id", "noteable_id", "comment_id"):
-                _v = _obj.get(key)
-                if _v not in (None, ""):
-                    return str(_v).strip()
-    return ""
-
-
 def compute_dispatch_fingerprint(repository, issue_number, agent, payload) -> str:
-    """派发 fingerprint：``a2afp:<sha256(repository|issue|agent|trigger_comment|payload)>``。
+    """派发 fingerprint：``a2afp:<sha256(repository|issue|agent|canonical payload)>``。
 
     返回 32 位十六进制摘要（``a2afp:`` 前缀 40 位，落在台账 80 位上界内）。
-    Issue #5365：payload 携带触发评论 id 时纳入摘要，使同一 issue 不同触发评论的
-    派发相互独立（细粒度避免误伤正常协作）；无评论 id 时摘要与历史口径一致。
     """
+    import re
     repo = str(repository or "").strip().lower()
     num = str(issue_number or "").strip().lstrip("#")
     role = str(agent or "").strip().lower()
-    _cid = trigger_comment_id(payload)
-    _cid_part = f"|c:{_cid}" if _cid else ""
-    raw = f"{repo}|{num}|{role}{_cid_part}|{canonical_payload(payload)}"
+    raw = f"{repo}|{num}|{role}|{canonical_payload(payload)}"
     digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
     return "a2afp:" + digest
 
