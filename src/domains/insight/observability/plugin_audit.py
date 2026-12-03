@@ -286,12 +286,43 @@ def _failed_sum_sql() -> str:
     return f"SUM(CASE WHEN outcome IN ({ph}) THEN 1 ELSE 0 END)", list(FAILED_OUTCOMES)
 
 
+#: 窗口小时数上限（与 stats 的 range_hours 钳制一致：720h = 30 天）
+MAX_RANGE_HOURS = 24 * 30
+#: 序列粒度自动切换阈值：≤72h 小时桶，>72h 天桶（Spec：按 range 自动选粒度）
+_SERIES_HOURLY_MAX_HOURS = 72
+
+
+def _series_width_seconds(range_hours: int, buckets: int) -> int:
+    """时间桶序列的桶宽（秒）：粒度下限自动选，buckets 只允许把桶变得更粗。
+
+    - 粒度（Spec 决策）：range ≤ 72h → 3600s；> 72h → 86400s；
+    - buckets>0 且自然桶数 span/width 超过请求桶数 → 桶宽加粗到 span/buckets
+      （请求更细的桶数不生效，粒度规则是权威）。
+    """
+    span = max(1, int(range_hours)) * 3600
+    width = 3600 if range_hours <= _SERIES_HOURLY_MAX_HOURS else 86400
+    if buckets and buckets > 0:
+        natural = (span + width - 1) // width
+        if natural > int(buckets):
+            width = max(width, (span + int(buckets) - 1) // int(buckets))
+    return max(1, width)
+
+
 def stats(user: Dict[str, Any], range_hours: int = 24, ts_end: str = "",
-          repo: str = "") -> Dict[str, Any]:
+          repo: str = "", include_last_called: bool = False,
+          include_series: bool = False, buckets: int = 0) -> Dict[str, Any]:
     """用户面用量/失败率统计：per-plugin 聚合（**只统计调用者可见仓库**）。
 
     返回 {range_hours, plugins: [{plugin, calls, failed, failure_rate, avg_duration_ms}],
           total_calls, total_failed}。机器级调用（无 repo）不进用户面统计（对齐 query 边界）。
+
+    Issue #5516 扩展（默认关闭，向后兼容——既有返回形状一字不动）：
+    - ``include_last_called=True`` → 每个插件条目新增 ``last_called_at``
+      （窗口内最近一次调用的 ts，MAX 聚合）；
+    - ``include_series=True`` 或 ``buckets>0`` → 每个插件条目额外携带
+      ``series: [{bucket, calls, failed}]``（全桶零填充）；
+      粒度按 range 自动选（≤72h 小时、>72h 天），``buckets`` 只允许把桶加粗
+      （见 ``_series_width_seconds``）。
     """
     from src.domains.insight.observability.overview import RepoNotVisible
     from src.kernel.repo_key import to_repo_key
@@ -303,12 +334,15 @@ def stats(user: Dict[str, Any], range_hours: int = 24, ts_end: str = "",
         if not hit:
             raise RepoNotVisible(repo)
         visible = set(hit)
-    _range = max(1, min(int(range_hours or 24), 24 * 30))
+    _range = max(1, min(int(range_hours or 24), MAX_RANGE_HOURS))
     end_s = str(ts_end or "").strip()
     end_dt = datetime.fromisoformat(end_s) if end_s else datetime.now(timezone.utc)
     if end_dt.tzinfo is None:
         end_dt = end_dt.replace(tzinfo=timezone.utc)
-    start = (end_dt - timedelta(hours=_range)).isoformat()
+    start_dt = end_dt - timedelta(hours=_range)
+    start = start_dt.isoformat()
+    want_series = bool(include_series) or int(buckets or 0) > 0
+    want_last_called = bool(include_last_called) or want_series
 
     empty = {"range_hours": _range, "plugins": [], "total_calls": 0, "total_failed": 0}
     if not visible:
@@ -316,7 +350,8 @@ def stats(user: Dict[str, Any], range_hours: int = 24, ts_end: str = "",
     ph = ",".join("?" * len(visible))
     fail_sql, fail_params = _failed_sum_sql()
     sql = ("SELECT plugin, COUNT(*), " + fail_sql + ", AVG(duration_ms)"
-           " FROM grape_t_plugin_call_logs WHERE repo_key IN (" + ph + ") AND ts >= ? AND ts <= ?"
+           + (", MAX(ts)" if want_last_called else "")
+           + " FROM grape_t_plugin_call_logs WHERE repo_key IN (" + ph + ") AND ts >= ? AND ts <= ?"
            " GROUP BY plugin ORDER BY 2 DESC")
     # 占位符顺序：IN(?,?)（SELECT 聚合里）→ 仓库 IN → 时间窗两端
     params = fail_params + sorted(visible) + [start, end_dt.isoformat()]
@@ -326,18 +361,60 @@ def stats(user: Dict[str, Any], range_hours: int = 24, ts_end: str = "",
         with db_lock:
             c = db.cursor()
             c.execute(sql, tuple(params))
-            for name, calls, failed, avg_ms in c.fetchall():
+            for row in c.fetchall():
+                name, calls, failed, avg_ms = row[:4]
                 calls_i, failed_i = int(calls or 0), int(failed or 0)
-                plugins.append({
+                entry = {
                     "plugin": name,
                     "calls": calls_i,
                     "failed": failed_i,
                     "failure_rate": round(failed_i / calls_i, 4) if calls_i else 0.0,
                     "avg_duration_ms": int(avg_ms or 0),
-                })
+                }
+                if want_last_called:
+                    entry["last_called_at"] = str(row[4] or "") or None
+                plugins.append(entry)
     except Exception as e:
         log.warning(f"grape_t_plugin_call_logs stats failed: {e}")
         return empty
+    if want_series:
+        width = _series_width_seconds(_range, int(buckets or 0))
+        n = max(1, (int((end_dt - start_dt).total_seconds()) + width - 1) // width)
+        series_map: Dict[str, List[Dict[str, Any]]] = {
+            p["plugin"]: [{"bucket": (start_dt + timedelta(seconds=i * width)).isoformat(),
+                           "calls": 0, "failed": 0} for i in range(n)]
+            for p in plugins
+        }
+        try:
+            from src.kernel.session_manager import db, db_lock
+            with db_lock:
+                c = db.cursor()
+                c.execute("SELECT plugin, ts, outcome FROM grape_t_plugin_call_logs"
+                          f" WHERE repo_key IN ({ph}) AND ts >= ? AND ts <= ?",
+                          tuple(sorted(visible) + [start, end_dt.isoformat()]))
+                rows = c.fetchall()
+            for name, ts, outcome in rows or []:
+                pl = series_map.get(str(name))
+                if pl is None:
+                    continue
+                try:
+                    dt = datetime.fromisoformat(str(ts))
+                except (TypeError, ValueError):
+                    continue
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                delta = (dt - start_dt).total_seconds()
+                if delta < 0 or delta > int((end_dt - start_dt).total_seconds()):
+                    continue
+                idx = min(int(delta // width), n - 1)
+                pl[idx]["calls"] += 1
+                if str(outcome) in FAILED_OUTCOMES:
+                    pl[idx]["failed"] += 1
+        except Exception as e:
+            # 序列失败不连累聚合数：保持零填充序列（聚合口径仍来自上一条 SQL）
+            log.warning(f"grape_t_plugin_call_logs stats series failed: {e}")
+        for p in plugins:
+            p["series"] = series_map.get(p["plugin"], [])
     return {"range_hours": _range, "plugins": plugins,
             "total_calls": sum(p["calls"] for p in plugins),
             "total_failed": sum(p["failed"] for p in plugins)}

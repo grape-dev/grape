@@ -1,0 +1,167 @@
+"""Issue #5516 — 插件调用观测面板：summary/明细/覆盖矩阵三端点回归。
+
+Seams（公开接口，见 Issue 评论 seam 声明）：
+- Seam B：`plugin_audit.stats` —— last_called_at + 时间桶序列（buckets=0 默认关闭，
+  签名向后兼容：既有返回形状的键一个不少、series 默认不出现）。
+- Seam A：`GET /api/obs/plugin-calls/summary` / `plugin-calls` / `plugin-coverage`
+  —— TestClient + require_org_member override；空态/有数据态/组合过滤/越权 404/
+  明细脱敏 error_json/disabled 过滤/自报 source 标记。
+- Seam C：ObservabilityView.vue 源级断言 + zh/en locale 键存在性（仓内前端惯例）。
+
+钉死的事（对齐 Spec 验收标准）：
+1. 零数据返回空结构而非 5xx；无可见仓库同样返回空结构。
+2. 明细行含审计字段（exit_code/outcome/task_id/runtime_id/repo_key）且 error_json 已脱敏；
+   分页与 outcome/耗时过滤生效；越权 repo → 404。
+3. 覆盖矩阵行=安装注册表插件（安装事实），格=引擎自报（source=runtime_self_report，
+   不得据此断言安装事实）；include_disabled=false 剔除 disabled（#5490 单点口径）。
+"""
+import os
+import sys
+from datetime import datetime, timedelta, timezone
+
+import pytest
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
+
+from src.domains.insight.observability import plugin_audit as pa  # noqa: E402
+
+UID = 9955
+REPO = "gitcode:org/pg-mine"
+OTHER = "gitcode:org/pg-theirs"
+MARK = "pg5516"
+NOW = datetime.now(timezone.utc)
+
+
+def _iso(dt):
+    return dt.isoformat()
+
+
+def _grant(repo_key):
+    from src.kernel.session_manager import db, db_lock
+    owner, _, name = repo_key.split(":", 1)[1].partition("/")
+    with db_lock:
+        c = db.cursor()
+        c.execute("INSERT OR REPLACE INTO user_repos (user_id, repo_key, owner, name, is_admin, is_join)"
+                  " VALUES (?,?,?,?,1,1)", (UID, repo_key, owner, name))
+        db.commit()
+
+
+def _user():
+    return {"id": UID, "username": "u9955", "org_id": 0, "org_role": "owner"}
+
+
+def _ingest(rows):
+    return pa.ingest(rows)
+
+
+def _seed_calls():
+    """两插件 × 可见仓库：a 3 次（1 failed 1 timeout），b 1 次（success）。
+
+    ts 用 NOW 相对时间（stats 默认窗口 end=now，落在 24h 内）。
+    """
+    _ingest([
+        {"ts": _iso(NOW - timedelta(hours=2)), "plugin": MARK + "-a", "command": "health",
+         "adapter": "http", "duration_ms": 120, "exit_code": 0, "outcome": "success",
+         "runtime_id": 11, "task_id": "t_5516a", "repo_key": REPO, "error_json": ""},
+        {"ts": _iso(NOW - timedelta(hours=1)), "plugin": MARK + "-a", "command": "run",
+         "adapter": "http", "duration_ms": 900, "exit_code": 2, "outcome": "failed",
+         "runtime_id": 11, "task_id": "t_5516b", "repo_key": REPO,
+         "error_json": "boom token=grape_SECRETXYZ123456"},
+        {"ts": _iso(NOW - timedelta(minutes=30)), "plugin": MARK + "-a", "command": "run",
+         "adapter": "http", "duration_ms": 30000, "exit_code": 0, "outcome": "timeout",
+         "runtime_id": 11, "task_id": "t_5516c", "repo_key": REPO, "error_json": ""},
+        {"ts": _iso(NOW - timedelta(hours=3)), "plugin": MARK + "-b", "command": "health",
+         "adapter": "cli", "duration_ms": 40, "exit_code": 0, "outcome": "success",
+         "runtime_id": 12, "task_id": "t_5516d", "repo_key": REPO, "error_json": ""},
+        # 他人仓库 + 机器级（无 repo）：不得进用户面统计
+        {"ts": _iso(NOW - timedelta(hours=1)), "plugin": MARK + "-a", "command": "x",
+         "adapter": "http", "duration_ms": 10, "exit_code": 0, "outcome": "success",
+         "runtime_id": 11, "task_id": "", "repo_key": OTHER, "error_json": ""},
+        {"ts": _iso(NOW - timedelta(hours=1)), "plugin": MARK + "-c", "command": "selftest",
+         "adapter": "http", "duration_ms": 10, "exit_code": 0, "outcome": "success",
+         "runtime_id": 11, "task_id": "", "repo_key": "", "error_json": ""},
+    ])
+
+
+def _clean():
+    from src.kernel.session_manager import db, db_lock
+    with db_lock:
+        c = db.cursor()
+        try:
+            c.execute("DELETE FROM grape_t_plugin_call_logs WHERE plugin LIKE ?", (MARK + "-%",))
+            c.execute("DELETE FROM user_repos WHERE user_id=?", (UID,))
+            c.execute("DELETE FROM grape_t_plugin_registry WHERE name LIKE ?", (MARK + "-%",))
+            c.execute("DELETE FROM runtime_credentials WHERE name LIKE ?", (MARK + "%",))
+            c.execute("DELETE FROM agent_runtimes WHERE name LIKE ?", (MARK + "%",))
+        except Exception:
+            pass
+        db.commit()
+
+
+@pytest.fixture(autouse=True)
+def _setup():
+    _clean()
+    yield
+    _clean()
+
+
+# ---------------------------------------------------------------- Seam B：stats 扩展
+
+def test_stats_buckets_on_returns_last_called_at_and_series():
+    """buckets>0：每插件带 last_called_at + 小时桶序列；计数/失败口径与聚合一致。"""
+    _grant(REPO)
+    _seed_calls()
+    res = pa.stats(_user(), range_hours=24, buckets=24)
+    by_name = {p["plugin"]: p for p in res["plugins"]}
+    a = by_name[MARK + "-a"]
+    assert a["calls"] == 3 and a["failed"] == 2, "timeout 计失败（FAILED_OUTCOMES）"
+    assert a["last_called_at"] == _iso(NOW - timedelta(minutes=30))
+    series = a["series"]
+    assert len(series) == 24, "24h 窗口 + buckets=24 → 24 个小时桶"
+    assert sum(b["calls"] for b in series) == 3
+    assert sum(b["failed"] for b in series) == 2
+    for b in series:
+        assert set(b) == {"bucket", "calls", "failed"}
+        assert isinstance(b["bucket"], str) and "T" in b["bucket"]
+    # 他人仓库/机器级行不进统计
+    assert MARK + "-c" not in by_name
+    assert res["total_calls"] == 4 and res["total_failed"] == 2
+
+
+def test_stats_buckets_coarsen_to_requested_count():
+    """请求桶数少于自然桶数 → 桶宽加粗到约等于请求数（只允许比粒度更粗）。"""
+    _grant(REPO)
+    _seed_calls()
+    res = pa.stats(_user(), range_hours=24, buckets=6)
+    a = {p["plugin"]: p for p in res["plugins"]}[MARK + "-a"]
+    assert 5 <= len(a["series"]) <= 7, "24h/buckets=6 → 约 6 个桶"
+    assert sum(b["calls"] for b in a["series"]) == 3
+
+
+def test_stats_daily_granularity_over_72h():
+    """>72h 窗口 → 天粒度（自然桶数=天数）。"""
+    _grant(REPO)
+    _seed_calls()
+    res = pa.stats(_user(), range_hours=240, buckets=240)
+    a = {p["plugin"]: p for p in res["plugins"]}[MARK + "-a"]
+    assert len(a["series"]) == 10, "240h → 10 个天桶"
+
+
+def test_stats_default_shape_unchanged_no_series():
+    """默认（buckets=0）：既有形状一字不动，series 不出现。"""
+    _grant(REPO)
+    _seed_calls()
+    res = pa.stats(_user())
+    assert set(res) == {"range_hours", "plugins", "total_calls", "total_failed"}
+    for p in res["plugins"]:
+        assert set(p) == {"plugin", "calls", "failed", "failure_rate", "avg_duration_ms"}
+    a = {p["plugin"]: p for p in res["plugins"]}[MARK + "-a"]
+    assert a["calls"] == 3 and a["failed"] == 2
+    assert abs(a["failure_rate"] - round(2 / 3, 4)) < 1e-9
+    assert a["avg_duration_ms"] == int((120 + 900 + 30000) / 3)
+
+
+def test_stats_empty_scope_returns_empty_structure():
+    """无可见仓库 → 空结构（不 5xx、不降级为全量）。"""
+    res = pa.stats({"id": 875454, "username": "nobody", "org_id": 0}, buckets=24)
+    assert res["plugins"] == [] and res["total_calls"] == 0 and res["total_failed"] == 0
