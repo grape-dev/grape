@@ -283,3 +283,53 @@ def test_both_routes_share_the_same_loaders():
         assert "trace_payload_loader(" in src
         assert "trace_task_seq_loader(" in src
         assert "SELECT seq, payload FROM events" not in src, "路由里仍有重复的补查 SQL"
+
+
+def test_latest_event_consumers_also_exclude_trace_rows():
+    """F-2：除 compute_node_statuses 外，末节点全绿检测与 A2A 最新事件判定也按
+    MAX(seq) 取最新事件——必须同口径排除留痕，否则留痕行会顶替原节点真实终态。"""
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[2]
+    center = (root / "src/domains/runtime/issues_center.py").read_text(encoding="utf-8")
+    pub = (root / "src/domains/runtime/public/__init__.py").read_text(encoding="utf-8")
+
+    body = center[center.index("def _issue_latest_event_status_by_agent("):]
+    body = body[:body.index("\ndef ", 10)]
+    assert "SYSTEM_TRACE_EVENT_TYPES" in body, "末节点全绿检测未排除留痕"
+    assert body.count("event_type NOT IN ({_trace_ph})") == 2, "内外层只排除了一个"
+
+    brief = pub[pub.index("def latest_event_brief("):]
+    brief = brief[:brief.index("\ndef ", 10)]
+    assert "SYSTEM_TRACE_EVENT_TYPES" in brief, "A2A 最新事件判定未排除留痕"
+    assert "event_type NOT IN ({_trace_ph})" in brief
+
+
+def test_trace_constants_are_named_not_literal():
+    """CS2-01：判定用的 actor/source 用具名常量，别处复用不靠裸字符串。"""
+    from src.api import pipeline_status as ps
+
+    assert ps.TRACE_ACTOR == "grape-runtime"
+    assert ps.TRACE_SOURCE == "system"
+    src = __import__("pathlib").Path(
+        __file__).resolve().parents[2].joinpath("src/api/pipeline_status.py").read_text(encoding="utf-8")
+    body = src[src.index("def is_system_trace_event("):]
+    body = body[:body.index("\ndef ", 10)]
+    assert "TRACE_ACTOR" in body and "TRACE_SOURCE" in body
+    assert '"grape-runtime"' not in body, "判定仍在用裸字符串"
+
+
+def test_degraded_lookup_is_logged():
+    """CS3-02：loader 失败要留可观测信号，不能静默吞掉。"""
+    from src.api import pipeline_status as ps
+
+    events = [{"seq": 801, "event_type": "runtime_retry", "actor": "grape-runtime"}]
+
+    def boom(seqs):
+        raise RuntimeError("db down")
+
+    ps.attach_trace_origins(events, payload_loader=boom)
+    assert "origin_event_seq" not in events[0]
+    src = __import__("pathlib").Path(
+        __file__).resolve().parents[2].joinpath("src/api/pipeline_status.py").read_text(encoding="utf-8")
+    assert "log.debug(f\"trace origins" in src or "log.warning(f\"trace origins" in src, "降级无日志"
