@@ -137,6 +137,7 @@ EVENT_TYPES = frozenset({
     # 一律被「Unknown audit event type」丢弃 = 写了等于没写。逐条按调用点用途登记。
     "repos_connection_bind",        # 平台 PAT 绑定（repos.py::put_connection，写 user_repos/path A）
     "repos_connection_clear",       # 平台 PAT 解绑（repos.py::delete_connection）
+    "repos_unmanage",               # 解除托管 + 仓库级凭据清理（Issue #5464 审计补齐）
     "repos_bot_token_bind",         # 仓库级 bot token 显式绑定（Issue #3427：PUT /{owner}/{repo}/bot-token）
     "repo_workflows_capability_set",  # 能力落键（Issue #4301：/repos/bot-token 与 /settings/gitcode-repo 两入口）
     "admin_repo_platform_bot_bind",   # 平台级 bot 置位/轮换（Issue #4301 审计补齐；仓库级已有 repos_bot_token_bind）

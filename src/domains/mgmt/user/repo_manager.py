@@ -541,22 +541,23 @@ def _extract_http_code(err: Exception) -> int:
 # 可重试的限流/服务端瞬时错误
 _RETRYABLE_CODES = {429, 500, 502, 503, 504}
 
-def get_member_permission(token: str, owner: str, repo: str, username: str,
-                          _retries: int = 3) -> dict | None:
-    """查看仓库成员权限详情（GET /collaborators/{username}/permission）。
+def get_member_permission_status(token: str, owner: str, repo: str, username: str,
+                                 _retries: int = 3) -> dict:
+    """带上游状态码的成员权限查询：``{"status": int, "data": dict | None}``。
 
-    token 传全局 bot token（grape_bot 自查自身权限）。
-    返回含 access_level（30=Developer，40=Maintainer）、role_name、permission 等。
-    429/5xx 退避重试（1s/2s/4s）；确定性失败（403/404 等）返回 None。
+    Issue #5464 复审 CS3-01：`get_member_permission` 把确定性 403/404 吞成 None，
+    调用方无法区分「明确无权限」与「没探到」，导致「机器人已被移出仓库」被当成
+    瞬时故障。本函数保留真实状态码（200/401/403/404，网络错误为 0），限流/5xx
+    重试耗尽仍抛 `_RateLimitedError`（语义与旧函数一致）。
     """
     if not username or not token:
-        return None
+        return {"status": 0, "data": None}
     import time
     url = f"{API_BASE}/repos/{owner}/{urllib.parse.quote(repo, safe='')}/collaborators/{urllib.parse.quote(username, safe='')}/permission"
     last = None
     for i in range(_retries):
         try:
-            return _req("GET", url, token)
+            return {"status": 200, "data": _req("GET", url, token)}
         except RuntimeError as e:
             code = _extract_http_code(e) or 0
             if code in _RETRYABLE_CODES or "too large" in str(e) or "429" in str(e):
@@ -565,9 +566,21 @@ def get_member_permission(token: str, owner: str, repo: str, username: str,
                 time.sleep(2 ** i)
                 continue
             log.warning(f"get_member_permission failed: {e}")
-            return None
-    # 重试耗尽：抛限流标记，供调用方区分「未判定」vs「确认无权限」
+            return {"status": code, "data": None}
     raise _RateLimitedError(f"GitCode API rate limited: {last}")
+
+
+def get_member_permission(token: str, owner: str, repo: str, username: str,
+                          _retries: int = 3) -> dict | None:
+    """查看仓库成员权限详情（GET /collaborators/{username}/permission）。
+
+    token 传全局 bot token（grape_bot 自查自身权限）。
+    返回含 access_level（30=Developer，40=Maintainer）、role_name、permission 等。
+    429/5xx 退避重试（1s/2s/4s）；确定性失败（403/404 等）返回 None。
+    （需要区分「确认无权限」时用 `get_member_permission_status`，本函数保持旧契约。）
+    """
+    res = get_member_permission_status(token, owner, repo, username, _retries=_retries)
+    return res["data"] if res["status"] == 200 else None
 
 class _RateLimitedError(RuntimeError):
     """GitCode API 限流标记（重试耗尽后抛出），调用方可捕获以提示"稍后重试"。"""
@@ -2049,23 +2062,32 @@ def accept_github_invite(api_token: str, owner: str, repo: str) -> bool:
         log.warning(f"accept_github_invite failed: {e}")
         return False
 
+def get_github_collaborator_permission_status(api_token: str, owner: str, repo: str,
+                                              username: str) -> dict:
+    """GitHub 成员权限 + 上游状态：``{"status": int, "role": str}``（CS3-01）。
+
+    旧函数把 401/403/404 吞成 ""，调用方无法判断「确定无权限」。这里保留状态码
+    （200/401/403/404，网络错误 0），role 取 role_name 或 permission。
+    """
+    if not username or not api_token:
+        return {"status": 0, "role": ""}
+    url = f"{_GITHUB_API_BASE}/repos/{owner}/{urllib.parse.quote(repo, safe='')}/collaborators/{urllib.parse.quote(username, safe='')}/permission"
+    try:
+        data = _github_req("GET", url, api_token)
+        role = (data.get("role_name") or data.get("permission") or "")
+        return {"status": 200, "role": str(role)}
+    except RuntimeError as e:
+        log.warning(f"get_github_collaborator_permission failed: {e}")
+        return {"status": _extract_http_code(e) or 0, "role": ""}
+
+
 def get_github_collaborator_permission(api_token: str, owner: str, repo: str, username: str) -> str:
     """查看 GitHub 仓库成员权限（GET /repos/{owner}/{repo}/collaborators/{username}/permission）。
     
     返回 permission role_name（如 admin/maintain/push），失败返回空字符串。
     注意：需要 admin 权限的 token（通常用仓库 owner 的 token，不是 bot 自己的 token）。
     """
-    if not username or not api_token:
-        return ""
-    url = f"{_GITHUB_API_BASE}/repos/{owner}/{urllib.parse.quote(repo, safe='')}/collaborators/{urllib.parse.quote(username, safe='')}/permission"
-    try:
-        data = _github_req("GET", url, api_token)
-        perm = data.get("permission") or ""
-        role = data.get("role_name") or ""
-        return role or perm or ""
-    except RuntimeError as e:
-        log.warning(f"get_github_collaborator_permission failed: {e}")
-        return ""
+    return get_github_collaborator_permission_status(api_token, owner, repo, username)["role"]
 
 def check_github_is_collaborator(api_token: str, owner: str, repo: str, username: str) -> bool:
     """检查用户是否已是仓库 collaborator（GET /repos/{owner}/{repo}/collaborators/{username}）。
@@ -2413,6 +2435,66 @@ def vcs_user_login(provider: str, token: str) -> str:
     # login 是跨平台口径；GitLab 原生字段是 username，适配器未归一的历史实现也要兼容
     return str(info.get("login") or info.get("username") or "")
 
+
+
+def vcs_token_login_status(provider: str, token: str) -> dict:
+    """令牌持有者登录名 + 上游状态码：``{"status": int, "login": str}``（Issue #5464 Finding-A）。
+
+    用于仓库级凭据未登记 bot_username 的老数据：失效令牌恰恰 probe 不出 login，
+    此时不能直接判 ``unknown`` 而放过自愈——先看令牌本身是否还有效。
+    """
+    _prov = (provider or "").strip().lower()
+    try:
+        if _prov == "github":
+            data = _github_req("GET", "https://api.github.com/user", token)
+        elif _prov == "gitcode":
+            data = _req("GET", f"{API_BASE}/user", token)
+        else:
+            return {"status": 0, "login": ""}
+    except Exception as e:
+        return {"status": _extract_http_code(e) or 0, "login": ""}
+    return {"status": 200, "login": str((data or {}).get("login") or "")}
+
+
+def vcs_user_permission_status(provider: str, token: str, owner: str, repo: str,
+                               login: str) -> dict:
+    """归一化某用户权限 **并保留三态**：``{"state", "is_maintainer", "role", "access_level"}``。
+
+    state（Issue #5464 复审 CS3-01）：
+    - ``ok``     上游 200，权限数据有效；
+    - ``denied`` 上游明确 401/403/404（离仓、令牌失效、仓库不可见）；
+    - ``unknown`` 网络错误/无限流状态/方言不支持——瞬时故障，调用方不得据此删凭据。
+    """
+    # 复审 Finding-2：权限探针**只对 provider=gitcode / github 成立**。
+    # gitee 与 gitcode 共用 gitee_v5 方言，但 get_member_permission_status 固定打 GitCode 的
+    # API_BASE——拿 gitee 令牌去问 GitCode 必然 401/404，会把有效凭据判 denied 后误删；
+    # 其它方言（gitlab 等）同理没有探针。因此按 **provider** 白名单，未支持的一律 unknown（保守不删）。
+    _prov = (provider or "").strip().lower()
+    if _prov not in ("gitcode", "github"):
+        return {"state": "unknown", "is_maintainer": False, "role": "", "access_level": 0}
+    _wd = _dialect_of(provider)
+    if _wd == "github_web":
+        res = get_github_collaborator_permission_status(token, owner, repo, login)
+        role = (res.get("role") or "").lower()
+        if res.get("status") == 200:
+            return {"state": "ok", "is_maintainer": role in ("admin", "maintain"),
+                    "role": role, "access_level": 0}
+        if res.get("status") in (401, 403, 404):
+            return {"state": "denied", "is_maintainer": False, "role": "", "access_level": 0}
+        return {"state": "unknown", "is_maintainer": False, "role": "", "access_level": 0}
+    res = get_member_permission_status(token, owner, repo, login)
+    data = res.get("data") or {}
+    if res.get("status") == 200:
+        try:
+            lvl = int(data.get("access_level", 0) or 0)
+        except (TypeError, ValueError):
+            lvl = 0
+        ok = lvl >= 40 or str(data.get("permission", "") or "").lower() == "admin"
+        return {"state": "ok", "is_maintainer": ok,
+                "role": str(data.get("role_name", "") or ""), "access_level": lvl}
+    if res.get("status") in (401, 403, 404):
+        return {"state": "denied", "is_maintainer": False, "role": "", "access_level": 0}
+    return {"state": "unknown", "is_maintainer": False, "role": "", "access_level": 0}
 
 
 def vcs_user_permission(provider: str, token: str, owner: str, repo: str, login: str) -> dict:

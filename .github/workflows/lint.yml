@@ -55,6 +55,12 @@ jobs:
         # 30s 看门狗的三条判据：登录页已渲染不误报；登录卡没渲染出来 / 入口脚本没执行
         # 都必须照常报（否则白屏无提示、无 RUM）。PR #2629。
         run: node tests/js/test_boot_watchdog_login_flag.js
+      - name: Issue #5464 rehost-after-unbind regression (pytest)
+        # PR 复审 Required-5：本 PR 的回归文件此前只在本地跑过，没进任何 CI 白名单。
+        # 解绑清凭据（fail-closed）、rc 命中先验权限、错误分层三类行为此后有门禁。
+        run: |
+          python -m pytest -q tests/mgmt/test_issue_5464_rehost_after_unbind.py \
+                            tests/mgmt/test_host_owner_token_identity.py
       - name: Issue timeline trace-event fold (pytest)
         # Trace rows carry no payload in the detail-page feed; the route must
         # resolve origin_event_seq / retry_count before the frontend folds them.

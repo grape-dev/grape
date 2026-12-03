@@ -897,7 +897,19 @@ def _probe_stale_repos(user_id):
         except RepoCleanupError as e:
             log.warning(f"managed repos: cascade cleanup {repo_key} failed (rolled back): {e}")
             continue  # 保留 managed 记录，下次探活重试
-        user_db.remove_managed_repo(repo_key)
+        from src.domains.mgmt.user.db import (RepoCredentialCleanupError, RepoManagedRowDeleteError,
+                                         RepoPrecheckError)
+        try:
+            user_db.remove_managed_repo(repo_key)
+        except (RepoCredentialCleanupError, RepoManagedRowDeleteError, RepoPrecheckError) as e:
+            # 「凭据清理失败」与「凭据已清但托管行删除失败」都是单仓可重试的部分失败：
+            # 保留托管行、跳过本仓，下一轮探活继续；不得让整轮批量清理中止（复审 CS1-17）。
+            log.warning(f"managed repos: remove {repo_key} deferred "
+                        f"({type(e).__name__}): {e}")
+            continue
+        except Exception:
+            # 其它异常（编程错误/DB 结构问题）继续上抛，不要伪装成 cleanup 降级（复审 CS3-02）。
+            raise
         # FR-20.14: 清理后确认日志
         log.info(f"managed repos: CLEANUP_DONE repo={repo_key} removed_managed=true "
                  f"signals=[user_token_404, bot_token_404]")
@@ -2057,6 +2069,158 @@ def _classify_host_failure(err: Exception, dialect: str = "") -> str:
     return _classify_host_error(err)
 
 
+# Issue #5464：命中这些失败码的是「权限/凭据」类可操作错误，不能再折成
+# 502「托管服务暂时不可用」——否则用户看到的永远是混合文案、无从下手。
+_HOST_PERMISSION_CODES = frozenset({
+    "permission_denied", "webhook_permission_denied", "webhook_credential_expired",
+})
+
+
+def _host_failure_exception(stage: str, err: Exception, code: str) -> HTTPException:
+    """托管异常 → 分层 HTTPException（Issue #5464）。
+
+    权限/凭据类：403 + 可操作指引，retryable=False；
+    其余（网络/5xx/限流）：沿用 502 结构化 detail，retryable 由上游状态决定。
+    上游原文仍只落日志，不进响应体。
+    """
+    if code in _HOST_PERMISSION_CODES:
+        return HTTPException(status_code=403, detail=_vcs_error_map.host_permission_detail(
+            stage, _host_error_text(code),
+            upstream_status=_upstream_status_code(err), step=stage))
+    return HTTPException(status_code=502, detail=_host_502_detail(
+        stage, err, message=_host_error_text(code)))
+
+
+def _existing_webhook_decision(stored_secret: str, owner_mode: bool) -> str:
+    """已存在 webhook 的自愈策略：``reuse`` 或 ``rebuild``（Issue #5464）。
+
+    `owner_mode` = 路径 B 或 github_web 方言（两者任一成立即「以所有者身份建 hook」，
+    复审 CS1-18：旧签名把 `use_path_b` 与 `owner_webhook` 并列传入，值恒等价）。
+
+    - owner 模式：库里有密钥 → 复用并校准；没有 → 旧 hook 可能是「令牌当密钥」
+      的旧形态，删旧重建。
+    - 路径 A：库里有 webhook_secret 残留说明上次走过路径 B（密钥与 bot token
+      不一致）→ 删旧重建；没有残留则同 bot token 的 hook 可继续复用。
+    """
+    if owner_mode:
+        return "reuse" if stored_secret else "rebuild"
+    return "rebuild" if stored_secret else "reuse"
+
+
+def _rc_bot_permission_state(provider: str, bot_token: str, owner: str, repo_name: str,
+                             bot_username: str) -> str:
+    """仓库级 rc 机器人对仓库的真实权限状态（Issue #5464 复审 Required-2 / CS3-01）。
+
+    返回三态：
+    - ``valid``：上游 200 且为 maintainer/admin；
+    - ``invalid``：上游明确 401/403/404，或 200 但权限低于 maintainer（离仓/令牌失效）；
+    - ``unknown``：网络、5xx、限流、方言不支持——**瞬时故障，不得据此删除凭据**。
+
+    必须走 `vcs_user_permission_status`：旧的 `vcs_user_permission` 把确定性
+    403/404 归一成 `access_level=0 / role=""`，无法与「没探到」区分，会把
+    「机器人已被移出仓库」误判成 unknown 而继续复用失效 rc。
+    """
+    if not bot_token:
+        return "unknown"
+    if not bot_username:
+        # Finding-A：老 rc 行没登记 bot_username，而失效令牌恰恰 probe 不出 login。
+        # 先探令牌本身：401/403/404 = 令牌失效 → invalid（可自愈）；探不到 → unknown。
+        from src.domains.mgmt.user.repo_manager import vcs_token_login_status
+        _lu = vcs_token_login_status(provider, bot_token)
+        if _lu["status"] in (401, 403, 404):
+            return "invalid"
+        bot_username = _lu["login"]
+        if not bot_username:
+            return "unknown"
+    try:
+        from src.domains.mgmt.user.repo_manager import vcs_user_permission_status
+        _res = vcs_user_permission_status(provider, bot_token, owner, repo_name, bot_username) or {}
+    except Exception as e:
+        code = _upstream_status_code(e)
+        return "invalid" if code in (401, 403, 404) else "unknown"
+    _state = _res.get("state")
+    if _state == "denied":
+        return "invalid"
+    if _state == "ok":
+        return "valid" if _res.get("is_maintainer") else "invalid"
+    return "unknown"
+
+
+def _apply_stale_rc_fallback(provider: str, *, repo_key: str, api_token: str,
+                             owner: str, repo_name: str, cred_login: str,
+                             use_path_b: bool, global_bot_token: str,
+                             owner_token: str, webhook_token: str) -> dict:
+    """rc 命中但机器人已无权限时：清失效凭据 + 换令牌（Issue #5464 Required-2/CS1-17）。
+
+    返回 ``{"invalidated": bool, "api_token": str, "webhook_token": str, "state": str}``
+    （``state`` 为三态结论 valid/invalid/unknown，供调用方判断是否走了自愈）。
+    单独成函数是为了让「自愈分支」有可驱动、可断言的入口（复审 CS8-02/CS8-03），
+    而不是只能靠 inspect.getsource 的文本断言。
+    """
+    bot_login = _bound_repo_bot_username(repo_key, api_token, cred_login or "")
+    state = _rc_bot_permission_state(provider, api_token, owner, repo_name, bot_login)
+    out = {"invalidated": False, "api_token": api_token, "webhook_token": webhook_token}
+    if state != "invalid":
+        out["state"] = state
+        return out
+    log.warning(
+        f"host: rc bot {bot_login or '?'} has no maintainer permission on "
+        f"{owner}/{repo_name} (residual after unbind), clearing rc and re-inviting")
+    _audit_rc = {"repo_key": repo_key, "bot_login": bot_login, "state": state,
+                 "credentials": ["bot"]}
+    try:
+        from src.domains.insight.public import delete_repo_credential_value as _rc_del
+        _rc_del(repo_key, "bot")
+        log_audit("repos_unmanage", detail={**_audit_rc, "result": "stale_rc_invalidated"})
+    except Exception as _rc_del_e:
+        log.warning(f"host: clear stale rc bot credential failed repo={repo_key}: {_rc_del_e}")
+        log_audit("repos_unmanage",
+                  detail={**_audit_rc, "result": "stale_rc_cleanup_failed",
+                          "error": str(_rc_del_e)[:200]})
+    # 失效的 rc 令牌不能再当 bot 身份用（邀请接受、bot 自查都会 403）。
+    _new_api = global_bot_token or owner_token or api_token
+    _new_wh = webhook_token
+    if not _new_wh or _new_wh == api_token:
+        _new_wh = (owner_token or "") if use_path_b else (global_bot_token or "")
+    out.update({"invalidated": True, "api_token": _new_api, "webhook_token": _new_wh,
+                "state": state})
+    return out
+
+
+def _raise_unbind_precheck_failed(user: dict, repo_key: str, err) -> None:
+    """解绑前置检查失败的唯一出口（复审 CS1-14）：502 可重试 + 审计留痕。"""
+    log.warning(f"repos/remove: precheck failed repo={repo_key}: {err}")
+    log_audit("repos_unmanage", user_id=user["id"], operator_id=user["id"],
+              detail={"repo_key": repo_key, "result": "precheck_failed",
+                      "error": str(err)[:200]})
+    raise HTTPException(status_code=502, detail={
+        "code": 502, "error_code": "UNBIND_PRECHECK_FAILED",
+        "message": "解绑前置检查失败（未做任何清理）；请稍后重试",
+        "host_status": "unknown", "missing": [], "step": "precheck",
+        "retryable": True,
+    })
+
+
+def _unbind_cleanup_detail(code: int, *, message: str, retryable: bool,
+                           retry_hint: str, upstream_status: int = 0) -> dict:
+    """解绑失败 detail 的唯一构造点（复审 CS1-14）。
+
+    403/502 两处内联结构字段同源，避免后续改错误码/文案时只改一处而漂移。
+    """
+    return {
+        "code": code,
+        "error_code": "PERMISSION_DENIED" if code == 403 else "UNBIND_REMOTE_CLEANUP_FAILED",
+        "message": message,
+        "host_status": "partial",
+        "missing": ["webhook"],
+        "step": "remove_webhook",
+        "upstream": {"stage": "remove_webhook", "status": upstream_status or None,
+                     "retryable": retryable},
+        "retryable": retryable,
+        "retry_hint": retry_hint,
+    }
+
+
 def _host_http_error_code(detail) -> str:
     """从 HTTPException.detail 提取稳定失败码（兼容 error_code/detail.code）。"""
     if not isinstance(detail, dict):
@@ -2518,8 +2682,8 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
             _gh_code = _classify_host_failure(e, "github_web")
             _gh_mark("partial", "github_host", _host_error_text(_gh_code))
             log.warning(f"host_repo GitHub failed: {e}")
-            raise HTTPException(status_code=502, detail=_host_502_detail(
-                "github_host", e, message=_host_error_text(_gh_code)))
+            # Issue #5464：权限类 403 可操作，暂时性错误才 502 可重试
+            raise _host_failure_exception("github_host", e, _gh_code)
 
     # ===== GitCode 仓库托管 =====
     # Issue #345: 改用统一入口读取全局 bot 配置
@@ -2597,6 +2761,18 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
         # 回归修复：邀请是「以仓库所有者身份」的动作，只能用 owner 令牌；
         # 解析器命中 rc（仓库已显式绑定 bot）时跳过全局 bot 邀请——
         # 与 GitHub 分支 `_gh_source != "rc"` 同口径，绑定接口已校验 bot 权限。
+        if _vcs_source == "rc":
+            # Issue #5464（复审 Required-2）：rc 不是免检通行证，先验真实权限再决定是否复用。
+            _fb = _apply_stale_rc_fallback(
+                provider, repo_key=repo_key, api_token=api_token, owner=owner,
+                repo_name=repo_name, cred_login=getattr(_cred, "login", "") or "",
+                use_path_b=_use_path_b, global_bot_token=global_bot_token,
+                owner_token=_owner_token, webhook_token=webhook_token)
+            if _fb["invalidated"]:
+                api_token = _fb["api_token"]
+                webhook_token = _fb["webhook_token"]
+                _vcs_source = ""
+                _mark("partial", "rebind_bot", "仓库级机器人凭据已失效，已重新邀请机器人")
         if _vcs_source == "rc":
             _bot_usable = True
             log.info(f"host: repo bound to repo-level bot (source=rc), skip global bot invite {owner}/{repo_name}")
@@ -2683,13 +2859,21 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
                 "step": "query_webhook",
             })
         if existing_id:
-            # Issue #372 R6.2: 路径 B 复用已有 webhook 时密钥不匹配 → 删旧重建
-            if _use_path_b:
+            # Issue #5464：上次托管/解绑残留的 hook 不能盲目复用——按是否
+            # 有可校准的库内密钥决定「复用」还是「先删后建」。
+            _wh_owner_mode = _owner_webhook_mode(_hcfg, _use_path_b)
+            _stored_wh_secret = user_db.get_webhook_secret(repo_key)
+            if _existing_webhook_decision(_stored_wh_secret, bool(_use_path_b or _wh_owner_mode)) == "reuse":
+                if _wh_owner_mode:
+                    _webhook_secret = _stored_wh_secret
+                    log.info(f"host_repo: reuse existing webhook {existing_id} "
+                             f"with stored secret for {owner}/{repo_name}")
+            else:
                 try:
                     _hcfg["remove_webhook"](webhook_token, owner, repo_name, existing_id)
                     existing_id = None
                 except Exception as _re:
-                    log.warning(f"host_repo GitCode: remove old webhook failed (will reuse): {_re}")
+                    log.warning(f"host_repo: remove old webhook failed (will reuse): {_re}")
                     _webhook_secret = ""  # P1-1: 删失败时不写新密钥
                     webhook_token = ""  # §31: 也不写用户 token（刷新后 stale），让验证 loud fail
         if existing_id:
@@ -2743,15 +2927,15 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
         raise
     except Exception as e:
         # 兜底：失败但 webhook 可能已建，标记状态避免死循环，仍可进入项目
+        _outer_code = _classify_host_error(e)
         try:
-            _mark("partial", "host_setup", _host_error_text(_classify_host_error(e)))
+            _mark("partial", "host_setup", _host_error_text(_outer_code))
         except Exception:
             pass
         log.warning(f"host_repo failed (outer): {e}")
-        # 不再用固定「托管服务暂时不可用」吞掉真因——
-        # 403/401 显示权限提示、5xx/网络保留平台不可用文案；原文仍只落日志。
-        raise HTTPException(status_code=502, detail=_host_502_detail(
-            "host_setup", e, message=_host_error_text(_classify_host_error(e))))
+        # Issue #5464：权限/凭据类 → 403 可操作；网络/5xx → 502 可重试。
+        # 不再把权限文案塞进 502「托管服务暂时不可用」的混合壳里。
+        raise _host_failure_exception("host_setup", e, _outer_code)
 
 
 def _bot_db_fields(cfg: dict, usable: "bool | None" = None) -> tuple:
@@ -4029,8 +4213,9 @@ def remove_managed_repo(body: RepoAction, user: dict = Depends(require_no_sessio
             row0 = c0.fetchone()
         if row0 and row0[0]:
             _repo_exists = True
-    except Exception:
-        pass  # 测试环境（mock）走默认前缀
+    except Exception as _pk_err:
+        # 读库失败不能折叠成 404「仓库未找到」（否则用户以为无事可做）。
+        _raise_unbind_precheck_failed(user, repo_key, _pk_err)
 
     # 不存在的仓库直接 404（避免对未托管仓库做无意义的 VCS 权限调用）
     if not _repo_exists:
@@ -4048,38 +4233,91 @@ def remove_managed_repo(body: RepoAction, user: dict = Depends(require_no_sessio
     _check_unmanage_vcs_permission(user, owner, repo_name, repo_provider)
 
     # B 批（2026-11-13）：token 与全局 bot 回落都按 provider 派生，零平台分支
-    api_token = get_user_token_for(user["username"], user_id=str(user.get("id") or ""), provider=repo_provider)
+    from src.domains.mgmt.user.db import get_global_bot_token_for, get_host_user_id
+    owner_token = get_user_token_for(user["username"], user_id=str(user.get("id") or ""), provider=repo_provider)
+    api_token = owner_token
     if not api_token:
         api_token = get_bot_token(repo_owner=owner, repo_name=repo_name)
+    global_bot_token = get_global_bot_token_for(repo_provider)
     if not api_token:
-        # Issue #345 + D15：全局 bot token 走卡驱动来源链（meta key 按 provider 派生）
-        from src.domains.mgmt.user.db import get_global_bot_token_for
-        api_token = get_global_bot_token_for(repo_provider)
+        api_token = global_bot_token
 
-    # 删除 webhook（B 批：卡驱动函数集，零平台分支）
-    if api_token:
-        try:
-            from src.domains.mgmt.user.repo_manager import _get_managed_webhook, get_hosting_provider_config
-            wh_id = _get_managed_webhook(repo_key)
-            if wh_id:
-                _cfg_del = get_hosting_provider_config(repo_provider)
-                _cfg_del["remove_webhook"](api_token, owner, repo_name, wh_id)
-        except Exception:
-            pass
-
-    # 解除托管：移除 bot 协作者身份（失败仅记日志）
+    # 先读取该仓库的 repo bot 身份/凭据（后面删 managed_repos 就取不到了）
+    repo_bot_token = ""
+    repo_bot_username = ""
+    for _r in user_db.get_managed_repos(user["id"]):
+        if _r["repo_key"] == repo_key:
+            repo_bot_token = _r.get("bot_gitcode_token", "") or _r.get("bot_github_token", "") or ""
+            repo_bot_username = _r.get("bot_username", "") or ""
+            break
     try:
-        import json, os as _os
-        # 读取该仓库配置的 repo bot（先取，再删 managed_repos）
-        repo_bot_token = ""
-        repo_bot_username = ""
-        for _r in user_db.get_managed_repos(user["id"]):
-            if _r["repo_key"] == repo_key:
-                repo_bot_token = _r.get("bot_gitcode_token", "") or _r.get("bot_github_token", "") or ""
-                repo_bot_username = _r.get("bot_username", "") or ""
+        # S82 起凭据权威在 grape_t_repo_credentials，旧列可能已被置空
+        repo_bot_token = user_db.get_repo_credential_value(repo_key, "bot") or repo_bot_token
+    except Exception as _rc_e:
+        log.warning(f"remove_managed_repo: read repo bot credential failed: {_rc_e}")
+
+    # 删除远端 webhook：必须成功（或确认远端已不存在），才允许删本地托管行，
+    # 避免「DB 已删、远端 webhook 仍在」分叉（Issue #5464）。
+    from src.domains.mgmt.user.repo_manager import (
+        _get_managed_webhook, get_hosting_provider_config,
+    )
+    wh_id = _get_managed_webhook(repo_key)
+    if wh_id:
+        _cfg_del = get_hosting_provider_config(repo_provider)
+        _candidates = []
+        for _t in (owner_token, repo_bot_token, global_bot_token, api_token):
+            if _t and _t not in _candidates:
+                _candidates.append(_t)
+        _last_err = None
+        _removed_ok = False
+        _del_codes = []
+        for _t in _candidates:
+            try:
+                _cfg_del["remove_webhook"](_t, owner, repo_name, wh_id)
+                _removed_ok = True
                 break
-        # 全局 bot 用户名
-        # Issue #345: 改用统一入口
+            except Exception as _we:
+                _last_err = _we
+                _del_codes.append(_upstream_status_code(_we))
+                if _upstream_status_code(_we) == 404:
+                    # 复审 CS3-08：404 只有对「已确认有管理权限的候选」才算幂等成功。
+                    # 所有者令牌是解绑前经过 _check_unmanage_vcs_permission 校验的；
+                    # 其它候选（bot / 解析令牌）在 GitHub 等平台对「无仓权限」也回 404，
+                    # 若一律当「远端已不存在」，会在 hook 仍在时删掉本地托管行。
+                    if owner_token and _t == owner_token:
+                        _removed_ok = True
+                        break
+                    log.warning(f"remove_managed_repo: candidate returned 404 for "
+                                f"{repo_key} but is not the verified owner token; trying next")
+                    continue
+                log.warning(f"remove_managed_repo: delete webhook {wh_id} failed "
+                            f"(token candidate): {_we}")
+        if not _removed_ok:
+            log.warning(f"remove_managed_repo: webhook {wh_id} still present for "
+                        f"{repo_key}: {_last_err}")
+            # Issue #5464（复审 Required-3）：与托管侧同口径分层——权限类不可盲重试，
+            # 网络/5xx 才是可重试。**全部候选**都是 401/403 才判权限类（复审
+            # Informational-2：混合态如 owner 500 + bot 403 不应被判成「换凭据也没用」）。
+            _del_code = _upstream_status_code(_last_err)
+            log_audit("repos_unmanage", user_id=user["id"], operator_id=user["id"],
+                      detail={"repo_key": repo_key, "webhook_id": wh_id,
+                              "result": "remote_webhook_failed",
+                              "upstream_status": _del_code or None})
+            if _del_codes and all(c in (401, 403) for c in _del_codes):
+                raise HTTPException(status_code=403, detail=_unbind_cleanup_detail(
+                    403, upstream_status=_del_code,
+                    message="无权删除远端 webhook：请使用仓库管理员/所有者凭据后重试",
+                    retryable=False,
+                    retry_hint="请用对该仓库有管理权限的账号重新登录或绑定凭据；权限类失败重试无效"))
+            raise HTTPException(status_code=502, detail=_unbind_cleanup_detail(
+                502, upstream_status=_del_code,
+                message="远端 webhook 删除失败，已保留托管记录；请稍后重试",
+                retryable=True,
+                retry_hint="上游暂时不可用时可稍后重试；也可使用「修复托管」重建 webhook"))
+
+    # 解除托管：移除 bot 协作者身份（失败仅记日志——bot 残留不影响重托管，
+    # 重托管会幂等邀请/复用；webhook 才是重托管的关键残留物）
+    try:
         # 全局 bot 用户名（B 批：统一来源链 resolve_bot_username，卡驱动 + 存量族派生）
         from src.domains.mgmt.user.repo_manager import resolve_bot_username as _resolve_bot
         try:
@@ -4087,10 +4325,7 @@ def remove_managed_repo(body: RepoAction, user: dict = Depends(require_no_sessio
         except Exception as _rb_e:
             log.warning(f"remove_managed_repo: resolve_bot_username({repo_provider}) failed: {_rb_e}")
             global_bot_username = ""
-        # owner token 按 provider 派生（B 批：统一入口，零平台分支）
-        owner_token = get_user_token_for(user["username"], user_id=str(user.get("id") or ""), provider=repo_provider)
         # Issue #372: 路径 B 仓库（无 bot token）跳过 bot 协作者移除——托管时未邀请 bot
-        from src.domains.mgmt.user.db import get_host_user_id
         _is_path_b = (not repo_bot_token and not global_bot_username and get_host_user_id(repo_key) > 0)
         # B 批：协作者函数对按卡方言解析一次，两个 bot 分支共用（解析失败仅降级不做移除）
         _remove_f = None
@@ -4120,7 +4355,37 @@ def remove_managed_repo(body: RepoAction, user: dict = Depends(require_no_sessio
     except Exception:
         pass
 
-    removed = user_db.remove_managed_repo(repo_key)
+    from src.domains.mgmt.user.db import (RepoCredentialCleanupError,
+                                          RepoManagedRowDeleteError, RepoPrecheckError)
+    try:
+        removed = user_db.remove_managed_repo(repo_key)
+    except RepoPrecheckError as _pk_e:
+        _raise_unbind_precheck_failed(user, repo_key, _pk_e)
+    except RepoManagedRowDeleteError as _mr_e:
+        # 凭据已清、托管行删除失败（复审 Informational-1）：是可重试的部分失败，不是 404。
+        log.warning(f"repos/remove: managed row delete failed repo={repo_key}: {_mr_e}")
+        log_audit("repos_unmanage", user_id=user["id"], operator_id=user["id"],
+                  detail={"repo_key": repo_key, "webhook_id": wh_id,
+                          "result": "managed_row_delete_failed",
+                          "error": str(_mr_e)[:200]})
+        raise HTTPException(status_code=502, detail={
+            "code": 502, "error_code": "UNBIND_MANAGED_ROW_DELETE_FAILED",
+            "message": "托管记录删除失败（仓库凭据已清理）；请稍后重试",
+            "host_status": "partial", "missing": [], "step": "delete_managed_row",
+            "retryable": True,
+        })
+    except RepoCredentialCleanupError as _cc_e:
+        # 凭据没清干净 → 托管行保留，用户可重试（fail-closed，不留半清状态）
+        log.warning(f"repos/remove: credential cleanup failed repo={repo_key}: {_cc_e}")
+        log_audit("repos_unmanage", user_id=user["id"], operator_id=user["id"],
+                  detail={"repo_key": repo_key, "webhook_id": wh_id,
+                          "result": "credential_cleanup_failed",
+                          "error": str(_cc_e)[:200]})
+        raise HTTPException(status_code=502, detail={
+            "code": 502, "error_code": "UNBIND_CREDENTIAL_CLEANUP_FAILED",
+            "message": "仓库级凭据清理失败，已保留托管记录；请稍后重试",
+            "host_status": "partial", "step": "remove_credentials", "retryable": True,
+        })
     if not removed:
         raise HTTPException(status_code=404, detail={"code": 404, "message": "仓库未找到"})
     # 写后联想：解除托管后立即失效 user_repos 缓存，仓库马上落进「未托管」表
@@ -4138,6 +4403,9 @@ def remove_managed_repo(body: RepoAction, user: dict = Depends(require_no_sessio
         # 故返回明确错误提示用户重试清理）
         raise HTTPException(status_code=500, detail={
             "code": 500, "message": f"关联数据清理失败（已回滚，无半清理），请重试: {e}"})
+    log_audit("repos_unmanage", user_id=user["id"], operator_id=user["id"],
+              detail={"repo_key": repo_key, "webhook_id": wh_id,
+                      "credentials": ["bot", "webhook"], "result": "ok"})
     return {"message": "已移除仓库，并已清空全部相关数据"}
 
 
