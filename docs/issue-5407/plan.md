@@ -7,10 +7,10 @@
 | 文件 | 类型 | 内容 |
 |------|------|------|
 | `src/kernel/repo_rename.py` | 新增 | 仓库 id 主键的旧名→新名映射缓存（TTL + 容量上限 + 线程安全） |
-| `src/kernel/upstream_http.py` | 修改 | `_FollowOnceRedirect`：301/302/303/307/308 原样重放、仅同源、仅一次；`strip_credentials` 二道防线 |
+| `src/kernel/upstream_http.py` | 修改 | `_FollowOnceRedirect`：301/302/307/308 原样重放、仅同源、仅一次；303 写请求不重放（RFC 7231 §6.4.4）；`strip_credentials` 二道防线 |
 | `src/domains/mgmt/user/repo_manager.py` | 修改 | `_github_req_with_headers` 走统一入口；落点解析规范 `owner/repo`；3xx 可操作错误 |
 | `src/domains/runtime/agents/executor.py` | 修改 | `REPO_*` 注入前按改名缓存取规范名并回写 |
-| `src/domains/runtime/routes/webhook.py` | 修改 | `repository` + `action=renamed` 主动刷新（缓存 + `migrate_repo_key`） |
+| `src/domains/runtime/routes/webhook.py` | 修改 | `repository` + `action=renamed` 主动刷新（先 `migrate_repo_key`，成功后写缓存） |
 | `tests/runtime/test_issue_5407_repo_rename_redirect.py` | 新增 | 全部验收场景用例 |
 
 ## 分步实现（每步一个原子提交）
@@ -25,7 +25,7 @@
 - kernel 层只 import `src.kernel.repo_key`（零 domains 依赖，满足 check-arch R1）。
 
 ### 2. `src/kernel/upstream_http.py`（收口层跟随一次）
-- `_REDIRECT_CODES = (301, 302, 303, 307, 308)`、`_CREDENTIAL_HEADERS`。
+- `_REDIRECT_CODES = (301, 302, 303, 307, 308)`、`_CREDENTIAL_HEADERS`；303 的写请求在 `redirect_request` 直接返回 `None`（不重放写操作）。
 - `_origin(url)`/`same_origin(a, b)`：scheme + host + 默认端口归一（http 80 / https 443）。
 - `strip_credentials(headers, cross_origin=True)`：异域剔除 `Authorization`/`PRIVATE-TOKEN`/`Cookie`。
 - `_FollowOnceRedirect(HTTPRedirectHandler)`：
@@ -57,8 +57,8 @@
 - `_handle_repo_renamed(payload, provider)`：
   - 新名取 `repository.full_name`；旧名取 `changes.repository.name.from`（owner 变更时拼
     `changes.repository.owner.from`），缺失不猜；
-  - `remember_rename(provider, repository.id, old, new)`；
-  - `migrate_repo_key(old_repo_key, new_owner, new_repo)` 刷新托管登记（失败记 `rename_refresh_failed`，事件仍入库）。
+  - `migrate_repo_key(old_repo_key, new_owner, new_repo)` 刷新托管登记（失败记 `rename_refresh_failed`，事件仍入库）；
+  - **迁移成功后**才 `remember_rename(provider, repository.id, old, new)`（避免新名注入与旧登记并存）。
 - 三处 `_is_repo_delete_event` 判定点之后紧邻加改名判定（gitcode / github / 通用 provider）。
 
 ## 测试计划（`tests/runtime/test_issue_5407_repo_rename_redirect.py`）
@@ -70,6 +70,10 @@
 | T3 | 跨域 307：不跟随；`strip_credentials` 剔除 Authorization（token 不外带异域） |
 | T4 | GitLab 方言回归：`policy_for` 仍返回 `follow=False`，`_NoRedirect` 语义不变 |
 | T5 | 301/302 POST 也是原样重放（不降级 GET、不丢 body） |
+| T5b | 303 的 POST/PUT/PATCH/DELETE 不重放（落点零请求，`HTTPError` 303 上抛） |
+| T5c | 303 的 GET 按原方法跟随（无 body） |
+| T5d | 308 POST 重放（Python ≥3.11 才派发到 `redirect_request`） |
+| T5e | 307 PATCH 重放（method/body 不变） |
 | T6 | repo_manager：`/repos/old/repo/issues/1/comments` 307 → `/repositories/{id}/…`，落点 id 回查得新名 → 旧名→新名入缓存，请求成功返回 |
 | T7 | repo_manager：Location 形如 `/repos/new/repo/…` → 直接解析新名入缓存 |
 | T8 | 无 Location 的 3xx → `UpstreamAPIError` 文案含「仓库可能已改名」，`str()` 不含 `HTTP Error 307` |

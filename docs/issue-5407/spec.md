@@ -27,7 +27,7 @@
 ## Scope
 
 ### In Scope
-1. `src/kernel/upstream_http.py`：重定向跟随策略——301/302/303/307/308 保留 method/body/请求头**重放同一请求**、**仅跟随一次**、**仅同源跟随**（异域剥离凭据后也不跟随，交调用方出可操作提示）。
+1. `src/kernel/upstream_http.py`：重定向跟随策略——301/302/307/308 保留 method/body/请求头**重放同一请求**、**仅跟随一次**、**仅同源跟随**（异域剥离凭据后也不跟随，交调用方出可操作提示）。**303 例外**：RFC 7231 §6.4.4 下原请求已被上游处理，写请求（POST/PUT/PATCH/DELETE）不重放（重放 = 二次提交），仅 GET/HEAD 跟随；308 依赖 Python ≥3.11 的 `http_error_308`（部署镜像 3.12）。
 2. `src/kernel/repo_rename.py`（新增）：**以仓库 id 为主键**的旧名→新名映射缓存（进程内 TTL + 容量上限），旧名查询、id 查询、repo_key 规范化。
 3. `src/domains/mgmt/user/repo_manager.py::_github_req_with_headers`：接入统一入口，从 `Location` 落点解析规范 `owner/repo`（`/repositories/{id}` 落点按 id 回查 `full_name`），成功后写入改名缓存；无法跟随时抛可操作错误（含「仓库可能已改名，请核对 owner/repo」），不出现裸 `HTTP Error 307`。
 4. `src/domains/runtime/agents/executor.py`：注入 `REPO_*` 前优先取规范名并回写（同源三元组，不覆盖未知映射）。
@@ -76,8 +76,8 @@ repo_manager._github_req_with_headers
 
 | Risk | Impact | Mitigation |
 |------|--------|-----------|
-| 重放导致写操作重复提交 | High | 仅对「未被上游受理的重定向响应」重放（3xx 未落地），并以幂等语义测试覆盖 |
+| 重放导致写操作重复提交 | High | 仅对「未被上游受理的重定向响应」重放（3xx 未落地）；303 的写请求一律不重放（RFC 7231 §6.4.4），303/308/PATCH 均有专门用例 |
 | token 泄漏到异域 | High | 同源校验 + 跨域不跟随 + `strip_credentials` 二道防线，逐项测试 |
 | GitLab 方言回归 | Med | `policy_for` 方言语义不变，`_NoRedirect` 保留，加回归断言 |
 | executor 改写 REPO_KEY 导致凭据查找落空 | High | 只改写 REPO_* 三元组，REPO_KEY 保持平台登记值 |
-| 改名 webhook 迁移过重拖慢回调 | Med | 迁移失败只记录并返回 `rename_refresh_failed`，缓存已生效、不阻断事件入库 |
+| 改名 webhook 迁移过重拖慢回调 | Med | 先迁移登记、成功后才写改名缓存；失败返回 `rename_refresh_failed` 且不宣告新名（避免新名与旧登记并存），不阻断事件入库 |
