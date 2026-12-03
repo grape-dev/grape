@@ -8,7 +8,9 @@ wrapper/rest_client.py），产出经 package 校验后交 plugin-tester 契约�
 
 公开 seam：
 - analyze_capabilities(openapi_doc) -> CapabilitySurface
-- convert_openapi_to_plugin(openapi_doc, name, ..., out_dir=None) -> PluginPackage
+- convert_openapi_to_plugin(openapi_doc, name｜url, ..., out_dir=None) -> PluginPackage
+  （Issue #5518 起同一包同时产出 B1 manifest.json 与 A1 plugin.json，
+   A1 由 capabilities.tools 机械投影，见 plugin_market/compat.project_a1_manifest）
 """
 from __future__ import annotations
 
@@ -17,14 +19,22 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from src.domains.mgmt.plugin_market.compat import (
+    A1_FULL_ENGINES,
+    network_host,
+    project_a1_manifest,
+)
 from src.domains.mgmt.plugin_market.manifest import (
     DEFAULT_CATEGORY,
     MANIFEST_SCHEMA_VERSION,
+    ManifestValidationError,
     build_manifest,
 )
 
 _HTTP_METHODS = ("get", "put", "post", "delete", "options", "head", "patch", "trace")
 _TOOL_NAME_RE = re.compile(r"[^a-zA-Z0-9_]+")
+# A1 schema adapter.url pattern：仅 https 绝对端点（含 host）
+_HTTPS_ENDPOINT_RE = re.compile(r"^https://[A-Za-z0-9.:/_%~#?=&+\-@\[\]]+$")
 
 
 @dataclass
@@ -53,10 +63,11 @@ class CapabilitySurface:
 
 @dataclass
 class PluginPackage:
-    """插件封装包：manifest + 包内文件（相对路径 → 文本内容）。"""
+    """插件封装包：B1 manifest + A1 plugin_json + 包内文件（相对路径 → 文本内容）。"""
 
     manifest: dict
     files: dict = field(default_factory=dict)
+    plugin_json: dict = field(default_factory=dict)
 
 
 def _sanitize_tool_name(raw: str) -> str:
@@ -206,13 +217,22 @@ def convert_openapi_to_plugin(
     description: str = "",
     out_dir: str | None = None,
 ) -> PluginPackage:
-    """从 OpenAPI 文档长出可上架插件封装包。
+    """从 OpenAPI 文档长出可上架插件封装包（B1 + A1 双清单）。
 
-    - manifest：source=openapi，entry=rest(base_url)，capabilities.tools=操作清单
-    - files：manifest.json / openapi.json（原文档规范化落盘）/ CAPABILITY.md / wrapper/rest_client.py
+    - manifest（B1）：source=openapi，entry=rest(base_url)，capabilities.tools=操作清单
+    - plugin_json（A1）：adapters=[http] + commands=capabilities.tools 机械投影
+      （Issue #5518；`contracts/plugin.schema.json` 只允许 https 远端端点，
+      非 https/相对 base_url 直接拒绝——不产出必然被 L0 拒的清单）
+    - files：manifest.json / plugin.json / openapi.json（原文档规范化落盘）/
+      CAPABILITY.md / wrapper/rest_client.py
     - out_dir 提供时同步写盘（物料目录生成用）
     """
     surface = analyze_capabilities(openapi_doc)
+    if not _HTTPS_ENDPOINT_RE.match(surface.base_url or ""):
+        raise ManifestValidationError([
+            "base_url: 需为绝对 https 端点（contracts/plugin.schema.json 仅允许 https "
+            f"远端端点），实际 {surface.base_url or '缺失'}——请补全 OpenAPI servers[0].url",
+        ])
 
     source_ref = ((openapi_doc.get("info") or {}).get("contact") or {}).get("url", "")
     manifest = build_manifest(
@@ -233,16 +253,34 @@ def convert_openapi_to_plugin(
         },
     )
 
+    # A1 由 B1 能力面机械投影；投影后过 schema（error 级）自检
+    host = network_host(surface.base_url)
+    plugin_json = project_a1_manifest(
+        manifest,
+        adapter={
+            "id": "rest-api",
+            "transport": "http",
+            "url": surface.base_url,
+            "compat": {"engines": list(A1_FULL_ENGINES)},
+        },
+        permissions={"network": [host]} if host else None,
+    )
+
     normalized_doc = json.loads(json.dumps(openapi_doc, ensure_ascii=False, sort_keys=True))
     normalized_doc["_meta"] = {"generated_by": "grape-plugin-market"}
+    # 文档名可能与 A1 归一化后的插件名不同（A1 name 只允许小写连字符），
+    # wrapper 里的 class 注释跟随 A1 实名，保证两份清单口径一致
+    plugin_name = plugin_json["name"]
 
     package = PluginPackage(
         manifest=manifest,
+        plugin_json=plugin_json,
         files={
             "manifest.json": json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
+            "plugin.json": json.dumps(plugin_json, ensure_ascii=False, indent=2) + "\n",
             "openapi.json": json.dumps(normalized_doc, ensure_ascii=False, indent=2) + "\n",
             "CAPABILITY.md": _generate_capability_md(surface, manifest),
-            "wrapper/rest_client.py": _generate_client(_CLIENT_TEMPLATE, name, surface),
+            "wrapper/rest_client.py": _generate_client(_CLIENT_TEMPLATE, plugin_name, surface),
         },
     )
 

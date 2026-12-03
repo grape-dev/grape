@@ -28,8 +28,14 @@ B1 为准（派生层不参与，见 routes.plugins._extract_plugin_package）�
 `bundled_skills`/`permissions` 仍以包内 A1 plugin.json 为权威，市场详情
 （`GET /api/plugins/by-id/{id}`）透出 `plugin_json` 原文，install 侧按 C1
 口径从该 A1 透传 credentials/bundled_skills（见 registry.parse_plugin_manifest）。
+
+反向投影（Issue #5518 无代码生成向导）：平台自己生成插件包时，
+`project_a1_manifest` 把 B1 能力面（`capabilities.tools`）机械投影成 A1
+plugin.json 并立刻过 schema 自检——生成器只产出**双清单一致**的包。
 """
 from __future__ import annotations
+
+import re
 
 from src.domains.mgmt.plugin_market.manifest import (
     DEFAULT_CATEGORY,
@@ -37,7 +43,7 @@ from src.domains.mgmt.plugin_market.manifest import (
     ManifestValidationError,
     build_manifest,
 )
-from src.domains.mgmt.plugin_market.validator import check_schema
+from src.domains.mgmt.plugin_market.validator import SEVERITY_ERROR, check_schema
 
 # A1 category 值 → B1 六枚举 slug。产品集成类无对应 B1 品类，收敛到 other
 # （List 非穷举；未识别值一律 other，派生不因未知分类失败）。
@@ -145,3 +151,135 @@ def derive_market_manifest(plugin_json: dict) -> dict:
         entry=derive_entry(plugin_json.get("adapters")),
         capabilities={"tools": derive_tools(plugin_json.get("commands"))},
     )
+
+# ══════════════════════════════════════════════════════════════════════════
+# 反向投影：B1 能力面 → A1 plugin.json（Issue #5518 无代码生成向导）
+#
+# 上面 derive_market_manifest 解决「只产出 A1 的包如何上架」；本段解决
+# 「平台自己生成插件包时如何同时产出两份清单」——A1 由 B1 `capabilities.tools`
+# 机械投影（无人工判断），保证同一份能力面在两套口径下逐条对齐。
+# ══════════════════════════════════════════════════════════════════════════
+
+# D7 引擎全集：schema 对 cli/http/script 三型要求 compat.engines minItems 6
+A1_FULL_ENGINES = ("opencode", "codearts", "hermes", "codex", "dsh", "hwcloud")
+# MCP 两型（mcp-stdio/mcp-remote）schema 限定 engines items const codex
+A1_MCP_ENGINES = ("codex",)
+
+# 首版规约（#1795）：源文档版本非 semver 时回落 0.0.1，不静默编造版本号
+A1_FIRST_VERSION = "0.0.1"
+A1_DEFAULT_NAME = "generated-plugin"
+A1_DEFAULT_COMMAND = "run"
+A1_MAX_COMMANDS = 128          # plugin.schema.json commands.maxItems
+A1_MAX_DESCRIPTION = 2000      # plugin.schema.json description.maxLength
+A1_MAX_COMMAND_DESCRIPTION = 1000
+
+_PLUGIN_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
+_COMMAND_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,62}$")
+_SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$")
+_NETWORK_DOMAIN_RE = re.compile(
+    r"^(\*\.)?[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$")
+
+
+def normalize_plugin_name(raw, fallback: str = A1_DEFAULT_NAME) -> str:
+    """任意名 → A1 `name`（`^[a-z0-9][a-z0-9-]{0,62}$`）；不可归一化回落 fallback。"""
+    text = re.sub(r"[^a-z0-9-]+", "-", str(raw or "").strip().lower())
+    text = re.sub(r"-{2,}", "-", text).strip("-")[:63]
+    return text if _PLUGIN_NAME_RE.match(text) else fallback
+
+
+def normalize_command_name(raw, fallback: str = A1_DEFAULT_COMMAND) -> str:
+    """任意 operationId/tool 名 → A1 `command.name`（`^[a-z0-9][a-z0-9_.-]{0,62}$`）。"""
+    text = re.sub(r"[^a-z0-9_.-]+", "_", str(raw or "").strip().lower())
+    text = re.sub(r"_{2,}", "_", text).strip("_.-")[:63]
+    return text if _COMMAND_NAME_RE.match(text) else fallback
+
+
+def normalize_version(raw, fallback: str = A1_FIRST_VERSION) -> str:
+    """源版本 → semver；非 semver（如 "1.2"）回落首版规约 0.0.1（不编造补位）。"""
+    text = str(raw or "").strip()
+    return text if _SEMVER_RE.match(text) else fallback
+
+
+def network_host(url: str) -> str:
+    """URL → 出网域名（permissions.network 条目）；不合 schema 域名规则时返回空串。"""
+    host = str(url or "").split("://", 1)[-1].split("/")[0].split("@")[-1]
+    host = host.split(":", 1)[0].strip().lower()
+    return host if _NETWORK_DOMAIN_RE.match(host) else ""
+
+
+def _command_entries(tools, adapter_id: str, fallback: str) -> list:
+    """capabilities.tools[] → commands[]（名字归一化、去重、描述截断）。"""
+    commands: list = []
+    seen: set = set()
+    for tool in tools or []:
+        if isinstance(tool, dict):
+            raw_name = tool.get("name")
+            description = tool.get("description") or tool.get("summary") or ""
+        else:
+            raw_name, description = tool, ""
+        name = normalize_command_name(raw_name, fallback=fallback)
+        if name in seen:
+            suffix = 2
+            while f"{name}_{suffix}" in seen:
+                suffix += 1
+            name = f"{name}_{suffix}"
+        seen.add(name)
+        commands.append({
+            "name": name,
+            "description": str(description or "")[:A1_MAX_COMMAND_DESCRIPTION],
+            "adapters": [adapter_id],
+        })
+        if len(commands) >= A1_MAX_COMMANDS:
+            break
+    return commands
+
+
+def project_a1_manifest(
+    manifest: dict,
+    *,
+    adapter: dict,
+    tools=None,
+    permissions: dict | None = None,
+    bundled_skills: list | None = None,
+    credentials: dict | None = None,
+) -> dict:
+    """B1 能力面 manifest → A1 plugin.json 机械投影（Issue #5518）。
+
+    - `name`/`version`/`description` 直映，但按 A1 口径归一化
+      （name 小写连字符、version semver，非法版本回落 0.0.1）；
+    - `adapter` 由调用方按源构造（transport/url/command + compat.engines）；
+    - `commands` 由 `capabilities.tools[]` 逐条投影（名字归一化 + 描述截断 + 单 adapter），
+      tools 为空时命令面为空 → 拒绝生成（A1 schema commands.minItems=1）；
+    - 投影结果立刻过 `check_schema`（error 级），不过即抛 ManifestValidationError：
+      生成器不允许把坏清单交到上传链。
+    """
+    if not isinstance(manifest, dict):
+        raise ManifestValidationError(["(root): 能力面 manifest 必须是对象"])
+    if not isinstance(adapter, dict) or not adapter.get("id") or not adapter.get("transport"):
+        raise ManifestValidationError(["adapters[0]: 生成器必须提供含 id/transport 的 adapter"])
+
+    tools_list = tools if tools is not None else list(
+        (manifest.get("capabilities") or {}).get("tools") or [])
+    commands = _command_entries(tools_list, str(adapter["id"]), A1_DEFAULT_COMMAND)
+    if not commands:
+        raise ManifestValidationError(
+            ["commands: 能力面为空（capabilities.tools 无条目），无法生成 A1 命令面"])
+
+    plugin_json: dict = {
+        "name": normalize_plugin_name(manifest.get("name")),
+        "version": normalize_version(manifest.get("version")),
+        "description": str(manifest.get("description") or "")[:A1_MAX_DESCRIPTION],
+        "adapters": [dict(adapter)],
+        "commands": commands,
+    }
+    if permissions:
+        plugin_json["permissions"] = dict(permissions)
+    if bundled_skills:
+        plugin_json["bundled_skills"] = list(bundled_skills)
+    if credentials:
+        plugin_json["credentials"] = dict(credentials)
+
+    errors = [e for e in check_schema(plugin_json) if e.severity == SEVERITY_ERROR]
+    if errors:
+        raise ManifestValidationError([f"{e.path}: {e.reason}" for e in errors])
+    return plugin_json
