@@ -21672,6 +21672,78 @@
         "x-token-scope": "user_only"
       }
     },
+    "/api/runtime/runtimes/{runtime_id}/broadcast": {
+      "put": {
+        "tags": [
+          "runtime"
+        ],
+        "summary": "Set broadcast participation",
+        "description": "Sets whether an engine participates in the broadcast pool (Issue #5326). Enabled engines claim broadcast/tag pool tasks (agent_tasks.runtime_id=0); disabled engines stop claiming pool tasks but still receive task-level bound/directed work (runtime_id=<id>). Write permission is the same layered check as role-tag editing (require_runtime_owner_or_admin): locally-attached engines accept any authenticated user; credential-backed engines accept only a platform admin, the credential owner, or an owner/admin of the credential's org; session_token is always 403. Missing runtime -> 404, invalid runtime_id -> 400.",
+        "operationId": "runtime_broadcast_set",
+        "parameters": [
+          {
+            "name": "runtime_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Runtime Id"
+            }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Authorization"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BroadcastBody"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "user_only"
+      }
+    },
     "/api/runtime/runtimes/{runtime_id}/max-concurrent": {
       "put": {
         "tags": [
@@ -32337,6 +32409,17 @@
         ],
         "title": "BotTokenBody"
       },
+      "BroadcastBody": {
+        "properties": {
+          "enabled": {
+            "type": "boolean",
+            "title": "Enabled",
+            "default": true
+          }
+        },
+        "type": "object",
+        "title": "BroadcastBody"
+      },
       "CancelBody": {
         "properties": {
           "task_id": {
@@ -38154,9 +38237,7 @@
   "x-changelog": {
     "version": "2.3.1a1",
     "added": [
-      "/api/track/collect",
-      "/api/track/device-token",
-      "/api/version-gate"
+      "/api/runtime/runtimes/{runtime_id}/broadcast"
     ],
     "removed": [],
     "deprecated": [
@@ -38215,7 +38296,7 @@
     ],
     "breaking_version": "2.3.1a1"
   },
-  "x-endpoint-count": 417,
+  "x-endpoint-count": 418,
   "x-groups": [
     "a2a",
     "agents",
@@ -38254,8 +38335,8 @@
     "track",
     "version"
   ],
-  "x-source-commit": "b4afccbe2f",
-  "x-generated-at": "2026-12-03T05:45:41.472430+00:00",
-  "change_reason": "feat(track): add /api/track collect, device-token and version-gate endpoints",
-  "updated_at": "2026-12-03T05:45:41.477188+00:00"
+  "x-source-commit": "655fccd970",
+  "x-generated-at": "2026-12-03T06:43:38.279114+00:00",
+  "change_reason": "merge dev 75088438 into track branch (endpoints from dev included)",
+  "updated_at": "2026-12-03T06:43:38.283508+00:00"
 }

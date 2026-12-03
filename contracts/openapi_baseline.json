@@ -1,7 +1,7 @@
 {
   "contract_version": "2.3.1a1",
-  "endpoint_count": 417,
-  "min_endpoint_count": 375,
+  "endpoint_count": 418,
+  "min_endpoint_count": 376,
   "groups": [
     "a2a",
     "agents",
@@ -40,6 +40,6 @@
     "track",
     "version"
   ],
-  "change_reason": "feat(track): add /api/track collect, device-token and version-gate endpoints",
-  "source_commit": "b4afccbe2f"
+  "change_reason": "merge dev 75088438 into track branch (endpoints from dev included)",
+  "source_commit": "655fccd970"
 }
