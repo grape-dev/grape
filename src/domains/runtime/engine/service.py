@@ -906,7 +906,8 @@ from src.kernel.config import get_task_recover_stale_seconds as _get_recover_sta
 _TASK_RECOVER_STALE_SECONDS = _get_recover_stale_cfg()
 
 
-def _recover_cutoff_for_agent(agent_type: str) -> str:
+def _recover_cutoff_for_agent(agent_type: str,
+                              task_env: dict | None = None) -> str:
     """Issue #516 M1 / #5165：running 任务回收阈值与 worker 档位看门狗同源。
 
     worker 侧任务超时已由 ``timeout_policy.resolve_policy`` 按 skill 档位派生
@@ -914,6 +915,9 @@ def _recover_cutoff_for_agent(agent_type: str) -> str:
     running 任务，会在 worker 本地仍在执行时重派 → 双跑，也会与档位割裂。
     此处以同一 ``resolve_policy`` 解析该 agent 的超时上限，再加固定余量
     （对齐旧部署约定 TASK_RECOVER_STALE_SECONDS >= worker 超时）。
+    ``task_env`` 传任务自身的 env（agent_tasks.env_extra）：autopilot 等任务级
+    注入（如 RUNTIME_TIMEOUT_TIER=max）在 worker 侧生效，回收侧必须看到同一
+    份 env 才能算出同一阈值，否则 max 任务在 3600s 被回炉、本地却跑到 7200s。
     解析失败回退旧固定阈值（行为不回退）。
     """
     _grace = max(_TASK_RECOVER_STALE_SECONDS - _WORKER_TASK_TIMEOUT_DEFAULT, 0)
@@ -926,7 +930,11 @@ def _recover_cutoff_for_agent(agent_type: str) -> str:
         # resolve_policy 以 os.environ 为底并叠加任务 env；此处若硬传 {} 会忽略部署级
         # RUNTIME_TASK_TIMEOUT，导致部署调大看门狗后回收阈值仍停在档位基准值，
         # 旧 worker 无心跳兜底时出现「回收重派 vs 本地仍在跑」双跑窗口。
-        _policy = resolve_policy(task={"agent_type": _at, "skill": _at})
+        _task: dict = {"agent_type": _at, "skill": _at}
+        if isinstance(task_env, dict) and task_env:
+            _task["env"] = {str(k): str(v) for k, v in task_env.items()
+                            if v is not None}
+        _policy = resolve_policy(task=_task)
         _to = float(_policy["task_timeout"])
         return (datetime.now(timezone.utc) - timedelta(seconds=_to + _grace)).isoformat()
     except Exception:
@@ -9065,13 +9073,24 @@ def reap_stale_runtimes() -> dict:
                 _wide_cutoff = (datetime.now(timezone.utc) - timedelta(
                     seconds=min(_min_to, _TASK_RECOVER_STALE_SECONDS))).isoformat()
                 c.execute(
-                    "SELECT id, agent_type, started_at FROM agent_tasks"
+                    "SELECT id, agent_type, started_at, env_extra FROM agent_tasks"
                     " WHERE runtime_id=? AND status='running'"
                     "   AND (started_at IS NULL OR started_at='' OR started_at < ?)",
                     (rid, _wide_cutoff)
                 )
-                for _task_id, _agent_t, _started_at in c.fetchall():
-                    _cut = _recover_cutoff_for_agent(_agent_t or "")
+                for _task_id, _agent_t, _started_at, _task_env_raw in c.fetchall():
+                    # Issue #5165 C-1：任务级 env 参与回收阈值解析。autopilot 注入
+                    # RUNTIME_TIMEOUT_TIER=max 后 worker 本地 7200s，只看 agent_type
+                    # 会在 3600s 回炉，与仍在跑的本地进程双跑。
+                    _task_env = None
+                    if _task_env_raw:
+                        try:
+                            _task_env = (json.loads(_task_env_raw)
+                                         if isinstance(_task_env_raw, str)
+                                         else _task_env_raw)
+                        except Exception:
+                            _task_env = None
+                    _cut = _recover_cutoff_for_agent(_agent_t or "", _task_env)
                     if _started_at and _cut and _started_at >= _cut:
                         continue  # 该 agent 超时更宽（如 coding 7200s），未到其回收点
                     # Issue #1071（P3）：回炉前查活性。引擎心跳断 ≠ 任务死——worker 还在

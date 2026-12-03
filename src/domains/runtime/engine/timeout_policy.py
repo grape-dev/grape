@@ -24,7 +24,8 @@ import re
 import subprocess
 import threading
 import time
-from typing import Any, Dict, Optional, Tuple
+from types import MappingProxyType
+from typing import Any, Dict, Mapping, Optional, Tuple
 
 #: 全局基准静默窗口（秒）——Issue #5165 Spec 基准值。
 DEFAULT_SILENT_WINDOW_SECONDS = 600.0
@@ -68,8 +69,9 @@ _NAME_TIER_DEFAULTS: Dict[str, str] = {
 }
 
 #: 单一来源的两个视图：skill 名命中 / 自定义 skill 未命中时的 agent_type 兜底。
-SKILL_TIERS = _NAME_TIER_DEFAULTS
-AGENT_TIER_DEFAULTS = _NAME_TIER_DEFAULTS
+#: 用只读视图暴露，防止外部 import 后就地改写导致两张语义同时漂移（QA I-2）。
+SKILL_TIERS: Mapping[str, str] = MappingProxyType(_NAME_TIER_DEFAULTS)
+AGENT_TIER_DEFAULTS: Mapping[str, str] = SKILL_TIERS
 
 #: 任务级 env 键（显式手动调参，最高优先）。
 _ENV_SILENT_WINDOW = "AGENT_SILENT_WINDOW"
@@ -442,8 +444,20 @@ def timeout_attribution(task: Optional[Dict[str, Any]] = None,
     try:
         p = resolve_policy(task=task, env=env, cfg=cfg,
                            base_task_timeout=base_task_timeout)
+        # 显式部署/任务 env（RUNTIME_TASK_TIMEOUT / AGENT_SILENT_WINDOW）优先且
+        # 不乘档位：此时档位只影响未显式项。归因必须标出这个前提，否则会出现
+        # 「tier=max + timed out after 3600」这种自相矛盾的串（QA M-1）。
+        _explicit = []
+        _scope = os.environ if env is None else env
+        _tenv = (task or {}).get("env") if isinstance(task, dict) else None
+        for _key in (_ENV_TASK_TIMEOUT, _ENV_SILENT_WINDOW):
+            if (_scope.get(_key) if isinstance(_scope, dict) else None) \
+                    or (isinstance(_tenv, dict) and _tenv.get(_key)):
+                _explicit.append(_key)
+        _override = (", overridden_by_env=" + ",".join(_explicit)
+                     if _explicit else "")
         return (f", tier={p['tier']}, "
-                f"silent_window={int(round(p['silent_window']))}s, "
+                f"silent_window={int(round(p['silent_window']))}s{_override}, "
                 f"task_type={timeout_task_type(task)}")
     except Exception:
         return f", task_type={timeout_task_type(task)}"
