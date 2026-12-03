@@ -49,7 +49,7 @@
 
 ## 四、实测记录（A3/A4）
 
-压测环境：本机 insight 进程（`127.0.0.1:38084`）+ stage MySQL（`grape_dev_insight`），
+压测环境：单进程 insight（本机回环端口）+ 测试环境 MySQL（insight 库），
 请求走 `POST /api/track/collect`（认证通道，Bearer API Key），单客户端 8 并发、持续 60s。
 
 | 目标 | 结果 |
@@ -62,7 +62,7 @@
 
 ### 压测结果
 
-环境：本机 insight 进程（单进程 ASGI，`uvicorn` 127.0.0.1:39123），库 `grape_dev_insight`（MySQL RDS），
+环境：单进程 insight（ASGI/uvicorn，本机回环端口），库为测试环境 insight 实例（MySQL），
 写入走 `cursor_for("insight")` 真实批量落库（`batch_size=200`，writer 后台线程），认证依赖用测试内 mock 注入，
 事件为目录内的 `config.save`（props `{"changed_fields":20,"ok":true}`），载荷形状 `{"app":{...},"batch":[...]}`。
 

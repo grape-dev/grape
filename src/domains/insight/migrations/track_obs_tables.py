@@ -2,7 +2,7 @@
 
 背景：埋点收数（`src/domains/insight/track/`）的 DDL 原先只登记在
 `src/api/db_setup.py::_NEW_TABLES`，而 `_NEW_TABLES` 只在新装库首跑；insight 是
-既有库（`grape_dev_insight` 等），因此运行期 `grape_t_obs_track_event` 不存在，
+既有库（各环境的 insight 库），因此运行期 `grape_t_obs_track_event` 不存在，
 后台写线程报 `(1146, "Table '<db>.grape_t_obs_track_event' doesn't exist")`，
 health 里 `failed` 持续增长而 `written` 恒为 0。
 
