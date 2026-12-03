@@ -217,6 +217,30 @@ logging.basicConfig(
 log = logging.getLogger("devops-bot")
 log.addFilter(_RequestIdFilter())
 
+
+def env_int(name: str, default: int, *, minimum: int = 1, why: str = "") -> int:
+    """受控读取整型环境变量：非法/越界一律回退默认值并告警，绝不在 import 期抛错。
+
+    CS3-08 整改（PR #2871）：`int(os.environ.get(...))` 直接写在模块顶层时，运维把
+    env 填成 `100MB` / 空串会抛 ValueError，连带导入该模块的路由整体启动失败。
+    上限类的 env（如 `SKILL_MAX_EXTRACT_BYTES`）由多个模块共用，统一走本函数，
+    保证同一枚 env 在各处解析结果一致。
+    """
+    raw = os.environ.get(name)
+    if raw is None or str(raw).strip() == "":
+        return default
+    try:
+        val = int(str(raw).strip())
+    except (TypeError, ValueError):
+        log.warning(f"config: env {name}={raw!r} 不是整数，回退默认值 {default}"
+                    + (f"（{why}）" if why else ""))
+        return default
+    if val < minimum:
+        log.warning(f"config: env {name}={val} 小于下界 {minimum}，按 {minimum} 处理"
+                    + (f"（{why}）" if why else ""))
+        return minimum
+    return val
+
 # ====== 目录常量 ======
 SKILLS_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".grape", "skills"))
 CONFIG_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "configs"))

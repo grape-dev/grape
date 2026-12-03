@@ -28,7 +28,7 @@ import zipfile
 from datetime import datetime, timezone
 from typing import Any
 
-from src.kernel.config import log
+from src.kernel.config import env_int, log
 from src.kernel.auth_sdk.auth_token import is_takeover_session
 from src.kernel.issue_ident import native_issue_number  # Issue #3055
 from src.kernel.lock import acquire_lock, release_lock
@@ -837,7 +837,10 @@ def _segments(repo_key: str, issue_id: str) -> list[dict]:
 SKILL_FILE_MAX_BYTES = 512 * 1024  # 单文件上限：与 issue #5348 本地 references 预算一致
 SKILL_TOTAL_BYTES_BUDGET = 512 * 1024  # 技能 references 总字节预算：与本地目录模式同口径
 SKILL_MAX_FILES = 50  # references 文件条数上限：与本地目录模式同口径
-SKILL_ZIP_MAX_BYTES = int(os.environ.get("SKILL_MAX_EXTRACT_BYTES", str(100 * 1024 * 1024)))  # zip 包体积上限；与上传侧同源 env，避免运维调上限后接管侧漂移
+SKILL_ZIP_MAX_BYTES = env_int("SKILL_MAX_EXTRACT_BYTES", 100 * 1024 * 1024,
+                              why="技能 zip 包原始体积上限，与上传侧解压总字节上限共用同一 env")
+# 说明（CS3-08 整改）：env 解析走 src.kernel.config.env_int——填错（如 100MB / 空串 / 负数）
+# 只告警回退默认，不会在 import 期抛 ValueError 拖垮接管路由。
 
 
 def _warn_once(warnings: list[str], code: str) -> None:
@@ -946,14 +949,14 @@ def _flat_assets(files: dict[str, str], warnings: list[str]) -> dict:
     has_refs = _has_skill_refs(files)
     if files and not has_refs:
         _warn_once(warnings, "skill_no_references")
-    return {"files": files, "has_references": has_refs}
+    return {"files": files, "has_references": has_refs, "references_verified": True}
 
 
 def _skill_assets(task: dict, user: dict, warnings: list[str]) -> dict:
     """技能交付：内联 skill_files（入队时已有）→ OBS zip → 本地目录。"""
     name = (task.get("skill") or "").strip()
     assets: dict[str, Any] = {"name": name, "mode": "none", "files": {}, "zip_url": "",
-                              "has_references": False}
+                              "has_references": False, "references_verified": False}
     if not name:
         return assets
     # ① 入队时下发的内联包（worker 也是用这个兜底）
@@ -985,11 +988,16 @@ def _skill_assets(task: dict, user: dict, warnings: list[str]) -> dict:
                     assets.update({"mode": "inline" if obs_files else "zip",
                                    "zip_url": url, **flat})
                     if url and not obs_files:
+                        # I-3 整改（PR #2871）：zip 未解析出任何文件时无从判断 references，
+                        # 不再凭空认定已核验。has_references 保持 True（worker 仍需下载 zip，
+                        # 旧行为不回退），同时显式标 references_verified=false + 稳定告警码。
                         assets["has_references"] = True
+                        assets["references_verified"] = False
+                        _warn_once(warnings, "skill_references_unverified")
                 else:
                     _warn_once(warnings, "skill_obs_unavailable")
                 return assets
-            assets.update({"mode": "inline", "files": files})
+            assets.update({"mode": "inline", "files": files, "references_verified": True})
             assets["has_references"] = _has_skill_refs(files)
             if not assets["has_references"]:
                 _warn_once(warnings, "skill_no_references")
@@ -1021,9 +1029,11 @@ def _skill_assets(task: dict, user: dict, warnings: list[str]) -> dict:
                 zip_url = storage.temporary_url(obj_key)
             except Exception:
                 zip_url = ""
+            # I-3 整改：只有 zip_url 时 references 未核验（包内条目没读过），显式标注。
             assets.update({"mode": "zip" if zip_url else "inline",
                            "files": {"SKILL.md": content} if content else {},
-                           "zip_url": zip_url, "has_references": bool(zip_url)})
+                           "zip_url": zip_url, "has_references": bool(zip_url),
+                           "references_verified": bool(not zip_url)})
             if not zip_url:
                 warnings.append("skill_inline_only")
             return assets
@@ -1066,7 +1076,8 @@ def _skill_assets(task: dict, user: dict, warnings: list[str]) -> dict:
             except Exception as e:
                 log.warning(f"takeover: read local skill failed: {e}")
             has_refs = any(k.startswith("references/") for k in files)
-            assets.update({"mode": "inline", "files": files, "has_references": has_refs})
+            assets.update({"mode": "inline", "files": files, "has_references": has_refs,
+                           "references_verified": True})
             if not has_refs:
                 warnings.append("skill_no_references")
             return assets

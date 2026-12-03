@@ -32,6 +32,7 @@ _SYSTEM_AGENT_TAGS = {"vod", "issue", "coding", "qa", "sre", "chat", "auto",
 
 # skill 归运行域：列表/统计/单行读取走该域原语或具名查询
 from src.domains.runtime import public as _rt_skills
+from src.kernel.config import env_int  # CS3-08：整型 env 统一受控解析（与接管侧共用）
 from src.api.auth_caps import bound_repo_key, is_repo_session, session_can_write_repo
 # 会话作用域拒绝码的规范来源（git-repo 透传层同一枚码），本文件只用别名，别再写裸字面量
 from src.api.session_repo_scope import ERROR_CODE as SESSION_REPO_SCOPE_ERROR
@@ -41,7 +42,10 @@ SESSION_SCOPE_NOT_REPO_ERROR = "REPO_SCOPE_NOT_SESSION_WRITABLE"
 router = APIRouter(prefix="/api/skills", tags=["skills"])
 
 # 解压后总大小上限（zip 炸弹防护，见 obs-skill-storage-design.md §7）
-MAX_EXTRACT_BYTES = int(os.environ.get("SKILL_MAX_EXTRACT_BYTES", str(100 * 1024 * 1024)))
+MAX_EXTRACT_BYTES = env_int("SKILL_MAX_EXTRACT_BYTES", 100 * 1024 * 1024,
+                            why="zip 解压后总字节上限（zip 炸弹防护，见 obs-skill-storage-design.md §7）")
+# CS3-08 整改（PR #2871）：与接管侧 SKILL_ZIP_MAX_BYTES 共用同一解析（config.env_int），
+# env 填错只告警回退默认，不在 import 期抛错。
 
 #: 合规 repo 参数：owner/repo，可带已注册 provider 前缀（Issue #1790/#1786 移植）
 _REPO_PARAM_RE = re.compile(r"^(?:([a-z][a-z0-9_-]{0,20}):)?[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
