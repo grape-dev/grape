@@ -238,3 +238,39 @@ def test_selector_track_all_busy_not_graced_and_fails_immediately(monkeypatch):
     assert status == "failed", f"selector all_busy 不得宽限，应直接判死，实际 {status}"
     assert svc._UNCLAIMED_GRACE_MARKER not in (errors or ""), (
         "selector all_busy 不适用宽限，不得写宽限标记")
+
+# ===== 6. 诊断通道近上限时 marker 仍必须可见（防宽限反复授予、永不到期） =====
+
+def test_append_diag_keeps_marker_when_plain_text_near_limit():
+    """历史纯文本 errors 接近 8000 上限时，新追加的宽限 marker 不得被截断丢弃。"""
+    from src.domains.runtime.engine import queue_starve as qs
+
+    raw = "x" * (qs._MAX_ERRORS_TEXT - 10)
+    diag = "unclaimed_grace_at=2026-12-03T15:00:00+00:00 [unclaimed_grace] id 轨"
+    out = qs.append_diag(raw, diag)
+
+    assert len(out) <= qs._MAX_ERRORS_TEXT
+    assert "unclaimed_grace_at=" in out, f"新 marker 被截断丢弃，out 尾部={out[-80:]!r}"
+
+
+def test_request_claim_now_reports_delivery(monkeypatch):
+    """无运行循环 → 返回 False；有循环/事件且投递成功 → 返回 True。"""
+    import src.domains.runtime.engine.local_claimer as lc
+
+    monkeypatch.setattr(lc, "_WAKE_LOOP", None)
+    monkeypatch.setattr(lc, "_WAKE_EVENT", None)
+    assert lc.request_claim_now() is False, "无循环时不得谎报已投递"
+
+    class _Loop:
+        def __init__(self):
+            self.called = 0
+
+        def call_soon_threadsafe(self, fn):
+            self.called += 1
+            fn()
+
+    loop = _Loop()
+    monkeypatch.setattr(lc, "_WAKE_LOOP", loop)
+    monkeypatch.setattr(lc, "_WAKE_EVENT", type("E", (), {"set": lambda self: None})())
+    assert lc.request_claim_now() is True, "投递成功应返回 True"
+    assert loop.called == 1
