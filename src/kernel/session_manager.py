@@ -795,18 +795,32 @@ def join_feishu_chat(chat_id: str, conv_id: str, user_id: "int | str") -> bool:
 
 # ====== chat_messages CRUD ======
 
-def add_message(conversation_id: str, role: str, content: str, task_id: str = "", generate_status: int = None) -> int:
+def add_message(conversation_id: str, role: str, content: str, task_id: str = "", generate_status: int = None,
+                plugins=None) -> int:
     # chat_messages 归运行域：写原语返回自增主键（任意拓扑，两条插入分支保持在 owner 域）
-    return _im.append_chat_message(conversation_id, role, content, task_id, generate_status)
+    # Issue #5462：plugins 记录本条消息实际携带插件（JSON 字符串数组）
+    return _im.append_chat_message(conversation_id, role, content, task_id, generate_status, plugins)
 
 
 _MSG_COLS = "id, conversation_id, role, content, created_at, task_id, generate_status, deleted"
 
 
+def _parse_plugins(raw) -> list:
+    """JSON 字符串 → 插件名列表；空值/非法值降级空数组（Issue #5462）。"""
+    if not raw:
+        return []
+    try:
+        val = json.loads(raw) if isinstance(raw, str) else raw
+        return [str(x) for x in val if isinstance(x, str) and x.strip()] if isinstance(val, list) else []
+    except Exception:
+        return []
+
+
 def _row_to_msg(r) -> dict:
     return {"id": r[0], "conversation_id": r[1], "role": r[2], "content": r[3],
             "created_at": normalize_event_time(r[4]), "task_id": r[5] or "",
-            "generate_status": r[6], "deleted": int(r[7] or 0)}
+            "generate_status": r[6], "deleted": int(r[7] or 0),
+            "plugins": _parse_plugins(r[8]) if len(r) > 8 else []}
 
 
 def get_message(msg_id: int) -> dict | None:
@@ -1081,6 +1095,17 @@ def _pick_chat_config_row(user_id: int) -> tuple:
     return rid, (0,) + cand[1:], "", (first_reason or "engine_missing")
 
 
+def _read_chat_config_plugins(row_id) -> list:
+    """读配置行的会话默认插件（Issue #5462）；缺列/异常降级空数组。"""
+    if not row_id:
+        return []
+    try:
+        row = _im.read_one_any("chat_config_plugins_by_row", (row_id,))
+        return _parse_plugins(row[0]) if row else []
+    except Exception:
+        return []
+
+
 def get_chat_config(user_id: int) -> dict:
     """获取用户全局 Chat 配置（repo_key='' 表示全局配置行）。
 
@@ -1114,6 +1139,7 @@ def get_chat_config(user_id: int) -> dict:
         # 本机直连 runtime_id 只是兜底执行引擎，不代表「配置已绑定」。
         cfg["bound"] = False
         cfg["reason"] = "unbound"
+        cfg["plugins"] = []
         return cfg
     if picked_id != f"sess-cfg-{user_id}" and backend_name:
         # 命中历史遗留行（写路径碰不到它）——仍需迁移合并，见诊断报告第三步
@@ -1122,6 +1148,7 @@ def get_chat_config(user_id: int) -> dict:
     cfg = _chat_config_with_local_backend(backend_name, row[0] or 0, row[1] or "", row[2] or 0,
                                           "", engine_uid=(row[3] or "") if len(row) > 3 else "",
                                           user_id=user_id)
+    cfg["plugins"] = _read_chat_config_plugins(picked_id)
     if reason in ("engine_missing", "unbound"):
         cfg["bound"] = False
         cfg["reason"] = reason
@@ -1206,12 +1233,14 @@ def _chat_config_engine_uid_rt(runtime_id: int) -> str:
         return ""
 
 
-def _write_chat_config_row(user_id: int, runtime_id: int = 0, skill: str = "", skill_id: int = 0):
+def _write_chat_config_row(user_id: int, runtime_id: int = 0, skill: str = "", skill_id: int = 0,
+                           plugins=None):
     # 写前收敛重复 + upsert 在 owner 域同一事务内（见 runtime public.upsert_chat_config_row）：
     # 同 user 的 repo_key='' 行只保留 'sess-cfg-{user_id}'（账号迁移残留行一并清理）。
     # Issue #868 (T10)：engine_uid 双写（runtime_id 的 uid 镜像，任意拓扑具名查询）。
+    # Issue #5462：plugins 会话默认插件同事务落库（旧库缺列自动降级）。
     _im.upsert_chat_config_row(user_id, runtime_id=runtime_id, skill=skill, skill_id=skill_id,
-                               engine_uid=_chat_config_engine_uid_rt(runtime_id))
+                               engine_uid=_chat_config_engine_uid_rt(runtime_id), plugins=plugins)
 
 
 def set_chat_config(user_id: int, **kwargs):
@@ -1220,7 +1249,7 @@ def set_chat_config(user_id: int, **kwargs):
     runtime_id 优先级：显式传入（前端带 id，方案 B）> 由 backend 名解析（方案 A）。
     """
     # A2 收尾：im_* 不再经 chat 配置落库（凭证只走 grape_t_channel_installation）
-    allowed = {"backend", "runtime_id", "skill", "skill_id"}
+    allowed = {"backend", "runtime_id", "skill", "skill_id", "plugins"}
     data = get_chat_config(user_id)
     for k, v in kwargs.items():
         if k in allowed and v is not None:
@@ -1240,4 +1269,4 @@ def set_chat_config(user_id: int, **kwargs):
         data["skill_id"] = _tokens.resolve_skill_id(data["skill"], user_id=user_id,
                                                     allow_user=True)
     _write_chat_config_row(user_id, runtime_id=runtime_id, skill=data["skill"],
-                           skill_id=data.get("skill_id", 0))
+                           skill_id=data.get("skill_id", 0), plugins=data.get("plugins") or [])

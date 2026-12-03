@@ -2894,7 +2894,7 @@ def set_meta_value(key: str, value: str) -> None:
 
 # 会话/消息列清单（具名查询共用；列序即调用方取值的下标，改动必须同步所有消费者）
 _CONV_COLS_SQL = ", ".join(_CONV_COLS)
-_MSG_COLS = "id, conversation_id, role, content, created_at, task_id, generate_status, deleted"
+_MSG_COLS = "id, conversation_id, role, content, created_at, task_id, generate_status, deleted, plugins"
 
 # Issue #3813：failed-dispatch LIKE 谓词单源（候选查询与探针共用；漂移=短路漏扫）
 _A2A_FAILED_DISPATCH_LIKE_PRED = (
@@ -2958,14 +2958,30 @@ _ANY_QUERIES: dict[str, str] = {
         "UPDATE chat_agent_session SET runtime_id=? WHERE id=? AND runtime_id=?"),
     'chat_config_upsert_uid': (
         "INSERT OR REPLACE INTO chat_agent_session (id, user_id, repo_key, runtime_id, engine_uid, skill, "
-        "skill_id, created_at, last_active_at) "
-        "VALUES (?,?,?,?,?,?,?,datetime('now'),datetime('now'))"),
+        "skill_id, plugins, created_at, last_active_at) "
+        "VALUES (?,?,?,?,?,?,?,?,datetime('now'),datetime('now'))"),
     'chat_config_delete_others': (
         "DELETE FROM chat_agent_session WHERE user_id=? AND (repo_key='' OR repo_key IS NULL) AND id!=?"),
+    # Issue #5462：旧库缺 plugins / engine_uid 列时的降级 upsert 变体
+    'chat_config_upsert_uid_legacy': (
+        "INSERT OR REPLACE INTO chat_agent_session (id, user_id, repo_key, runtime_id, engine_uid, skill, "
+        "skill_id, created_at, last_active_at) "
+        "VALUES (?,?,?,?,?,?,?,datetime('now'),datetime('now'))"),
+    'chat_config_upsert_plugins': (
+        "INSERT OR REPLACE INTO chat_agent_session (id, user_id, repo_key, runtime_id, skill, "
+        "skill_id, plugins, created_at, last_active_at) "
+        "VALUES (?,?,?,?,?,?,?,datetime('now'),datetime('now'))"),
     'chat_config_upsert': (
         "INSERT OR REPLACE INTO chat_agent_session (id, user_id, repo_key, runtime_id, skill, "
-        "skill_id, created_at, last_active_at) "
-        "VALUES (?,?,?,?,?,?,datetime('now'),datetime('now'))"),
+        "skill_id, plugins, created_at, last_active_at) "
+        "VALUES (?,?,?,?,?,?,?,datetime('now'),datetime('now'))"),
+    # Issue #5462：配置行插件回读（旧库缺列时由调用侧 except 降级空数组）
+    'chat_config_plugins_by_row': (
+        "SELECT plugins FROM chat_agent_session WHERE id=?"),
+    # Issue #5462：插件存在性只读查询（市场 active ∪ 注册表 installed），供提交软引用校验
+    'plugin_known_names': (
+        "SELECT name FROM grape_t_plugin WHERE status='active' "
+        "UNION SELECT name FROM grape_t_plugin_registry WHERE status='installed'"),
     # chat_conversations
     'conversation_insert': (
         "INSERT INTO chat_conversations (id, user_id, agent_session_id, runtime_session_id, "
@@ -3000,10 +3016,10 @@ _ANY_QUERIES: dict[str, str] = {
     'conversation_delete': 'DELETE FROM chat_conversations WHERE id=?',
     # chat_messages
     'message_insert_with_task': (
-        "INSERT INTO chat_messages (conversation_id, role, content, task_id, generate_status) "
-        "VALUES (?,?,?,?,?)"),
+        "INSERT INTO chat_messages (conversation_id, role, content, task_id, generate_status, plugins) "
+        "VALUES (?,?,?,?,?,?)"),
     'message_insert': (
-        "INSERT INTO chat_messages (conversation_id, role, content) VALUES (?,?,?)"),
+        "INSERT INTO chat_messages (conversation_id, role, content, plugins) VALUES (?,?,?,?)"),
     'message_by_id': f"SELECT {_MSG_COLS} FROM chat_messages WHERE id=?",
     'message_recall': 'UPDATE chat_messages SET deleted=1 WHERE id=? AND deleted=0',
     # 任务维度取该轮全部消息（chat 任务状态/SSE 兜底：跨机器或进程重启后内存无常驻任务）
@@ -5580,25 +5596,35 @@ def reconcile_engine_references(runtime_ids: list, keep_id: int = 0, reason: str
 
 
 def upsert_chat_config_row(user_id: int, runtime_id: int = 0, skill: str = "",
-                           skill_id: int = 0, engine_uid: str = "") -> None:
+                           skill_id: int = 0, engine_uid: str = "", plugins=None) -> None:
     """写用户全局 Chat 配置行（`sess-cfg-<uid>`）：先收敛同用户其它配置行，再 upsert。
 
     Issue #868 (T10)：engine_uid 双写（runtime_id 的 uid 镜像）；旧库缺列降级 legacy upsert。
+    Issue #5462：plugins 会话默认插件（JSON 字符串数组）；缺列时同样降级。
     """
     sid = f"sess-cfg-{user_id}"
+    _plugins_json = json.dumps(list(plugins or []), ensure_ascii=False)
     with _any_tx() as c:
         c.execute(_any_sql("chat_config_delete_others"), (user_id, sid))
-        _uid_ready = False
         try:
-            _uid_ready = "engine_uid" in {r[1] for r in c.execute(
+            _cols = {r[1] for r in c.execute(
                 "PRAGMA table_info(chat_agent_session)").fetchall()}
         except Exception:
-            _uid_ready = False
-        if _uid_ready:
+            _cols = set()
+        _uid_ready = "engine_uid" in _cols
+        _plugins_ready = "plugins" in _cols
+        if _uid_ready and _plugins_ready:
             c.execute(_any_sql("chat_config_upsert_uid"),
+                      (sid, user_id, "", runtime_id, engine_uid or "", skill, skill_id, _plugins_json))
+        elif _uid_ready:
+            c.execute(_any_sql("chat_config_upsert_uid_legacy"),
                       (sid, user_id, "", runtime_id, engine_uid or "", skill, skill_id))
+        elif _plugins_ready:
+            c.execute(_any_sql("chat_config_upsert_plugins"),
+                      (sid, user_id, "", runtime_id, skill, skill_id, _plugins_json))
         else:
-            c.execute(_any_sql("chat_config_upsert"), (sid, user_id, "", runtime_id, skill, skill_id))
+            c.execute(_any_sql("chat_config_upsert"),
+                      (sid, user_id, "", runtime_id, skill, skill_id))
 
 
 def join_feishu_chat(chat_id: str, conv_id: str, user_id) -> bool:
@@ -5637,14 +5663,16 @@ def update_conversation_fields(conv_id: str, fields: dict) -> int:
 
 
 def append_chat_message(conversation_id: str, role: str, content: str, task_id: str = "",
-                        generate_status=None) -> int:
+                        generate_status=None, plugins=None) -> int:
     """追加一条会话消息，返回自增主键（task_id 为空走三列插入，与原实现分支一致）。"""
+    _plugins_json = json.dumps(list(plugins or []), ensure_ascii=False)
     with _any_cursor(write=True) as c:
         if task_id:
             cur = c.execute(_any_sql("message_insert_with_task"),
-                            (conversation_id, role, content, task_id, generate_status))
+                            (conversation_id, role, content, task_id, generate_status, _plugins_json))
         else:
-            cur = c.execute(_any_sql("message_insert"), (conversation_id, role, content))
+            cur = c.execute(_any_sql("message_insert"),
+                            (conversation_id, role, content, _plugins_json))
         return int(getattr(cur, "lastrowid", 0) or 0)
 
 
@@ -5674,7 +5702,8 @@ CHAT_AGENT_SESSION_TABLE_SQL = """
         runtime TEXT DEFAULT 'opencode',
         skill TEXT DEFAULT '',
         event_history MEDIUMTEXT DEFAULT '[]',
-        created_at TEXT, last_active_at TEXT
+        created_at TEXT, last_active_at TEXT,
+        plugins TEXT DEFAULT ''
     )
 """
 
@@ -5703,6 +5732,8 @@ _CHAT_SESSION_LEGACY_COLUMNS = (
     ("runtime_session_id", "TEXT DEFAULT ''"),
     # Issue #868 (T10)：engine_uid 双读列（runtime_id 的 uid 引用）；新库走迁移 202611030005
     ("engine_uid", "VARCHAR(36) DEFAULT NULL"),
+    # Issue #5462：会话默认插件（JSON 字符串数组）；迁移 202612030001
+    ("plugins", "TEXT DEFAULT ''"),
 )
 _REPO_IM_LEGACY_COLUMNS = (
     ("auto_impl_enabled", "INTEGER DEFAULT 0"),
