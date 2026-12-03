@@ -935,8 +935,14 @@ def _collect_user_images_for_injection(repo_key: str, owner: str, repo: str, iss
 
 _COMMENT_FILE_CACHE: dict = {}
 
+# 数值五源（架构闸 §9）：来源=明确业务要求。Issue #5316：评论附件落库后复用窗口
+# 避免每 agent 重复下载；TTL=5min（300s）取值 rationale=单次任务装配的时间跨度
+# 内命中即可，超过则重新拉取保证新鲜度。
 _COMMENT_FILE_CACHE_TTL = 300  # 秒；评论附件落库后 5 分钟内复用，避免每 agent 重复下载
 
+# 数值五源（架构闸 §9）：来源=明确业务要求。Issue #5316：MAX=256 取值 rationale=
+# 单 issue 评论附件量级上界（一个 issue 的评论数 × 每条评论附件数的实际上界），
+# 超限按 TTL 自然淘汰，不做额外逐出策略。
 _COMMENT_FILE_CACHE_MAX = 256
 
 

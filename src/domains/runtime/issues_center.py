@@ -5822,6 +5822,8 @@ def _attach_base_dir(owner: str, repo: str, issue_number) -> str:
     """附件本地存储目录（OBS 未启用时使用）：data/issue_attachments/{owner}/{repo}/{issue_number}/"""
     return os.path.join(WORKSPACE_DIR, "..", "data", "issue_attachments", owner, repo, str(issue_number))
 
+# 数值五源（架构闸 §9）：来源=明确业务要求。Issue #5347：附件归档 URL 有效期 7 天，
+# 与 _attach_url 注释口径一致——OBS 预签名惯例窗口，超期由正文渲染重签兜底。
 _ATTACH_URL_EXPIRES = 7 * 24 * 3600
 _ATTACH_STORAGE_UNSET = object()
 
@@ -5994,6 +5996,8 @@ def rewrite_pending_attachment_urls(body_text: str, owner: str, repo: str,
 _ATTACH_BODY_REPAIR_SEEN: set = set()
 _ATTACH_BODY_REPAIR_INFLIGHT: set = set()
 _ATTACH_BODY_REPAIR_LOCK = threading.Lock()
+# 数值五源（架构闸 §9）：来源=本项目既有基线。批量转存回写 seen 集上限 5000：
+# 单进程全量 issue 量级上界（超出整体 clear 重算，代价可忽略），沿用既有回执缓存口径。
 _ATTACH_BODY_REPAIR_MAX = 5000
 
 
@@ -6069,6 +6073,9 @@ def repair_issue_pending_attachment_links(repo_key: str, owner: str, repo: str,
 
 _PENDING_REDIRECT_CACHE: dict = {}
 _PENDING_REDIRECT_LOCK = threading.Lock()
+# 数值五源（架构闸 §9）：来源=本项目既有基线。#5347 归档重定向回执缓存 TTL：
+# 命中（重定向目标已可解析）缓存 1 小时；未命中 30s 后允许重试——沿用本函数
+# 历史既有口径，防止每次正文渲染都全量重算归档重定向。
 _PENDING_REDIRECT_TTL_HIT = 3600.0
 _PENDING_REDIRECT_TTL_MISS = 30.0
 

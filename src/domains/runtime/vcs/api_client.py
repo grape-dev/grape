@@ -524,6 +524,8 @@ _COMMENT_ATTACHMENT_PROXY_SECRET = (
 )
 _COMMENT_ATTACHMENT_PROXY_PURPOSE = "comment_attachment_proxy:v1"
 COMMENT_ATTACHMENT_PROXY_TTL = 600  # 10 分钟；仅用于失败回执里的临时只读地址
+# 数值五源（架构闸 §9）：来源=明确业务要求。Issue #5316 业务要求：附件只读代理
+# 地址有效期 10 分钟——与 #5347 归档重定向窗口对齐（短窗口限制签名地址外泄面）。
 
 
 def sign_comment_attachment_proxy(owner: str, repo: str, source_url: str,
