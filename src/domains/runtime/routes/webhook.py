@@ -12,7 +12,10 @@ from src.kernel.issue_ident import (
 from src.kernel.repo_key import (  # noqa: E402
     A2A_AGENT_NOT_IN_SCENE,
     A2A_ALREADY_TAKEN_OVER,
+    A2A_ISSUE_CLOSED,
     A2A_MISSING_CROSS_PIPELINE_FIELDS,
+    A2A_TASK_CANCELLED,
+    A2A_TASK_FAILED,
     A2A_TARGET_INVALID_PROVIDER,
     A2A_TARGET_LOOKUP_FAILED,
     A2A_TARGET_NOT_MANAGED,
@@ -1018,8 +1021,15 @@ def _a2a_qa_review_skip_response(repo_key: str, issue_number, agent_name: str,
 
 
 _A2A_SKIP_REASON_STATIC = {
-    "task_cancelled": "Issue #{issue_number} 处于 cancelled 状态，A2A 已拒绝；如需继续请先恢复该 Issue。",
-    "issue_closed": "Issue #{issue_number} 已关闭（closed），A2A 已拒绝且未创建任务；如需继续请先重新打开该 Issue。",
+    "task_cancelled": ("Issue #{issue_number} 的当前任务已被终止（task_status=cancelled），"
+                       "A2A 已拒绝且未创建任务；如需继续请重新触发该环节"
+                       "（重新派发任务），或由人工恢复任务后重试。"),
+    "task_failed": ("Issue #{issue_number} 的当前任务已失败（task_status=failed），"
+                    "A2A 已拒绝且未创建任务；请先排查失败原因并重新触发该环节，"
+                    "或人工恢复任务后重试。"),
+    "issue_closed": ("Issue #{issue_number} 已关闭（issue_state=closed），"
+                     "A2A 已拒绝且未创建任务；如需继续请先重新打开该 Issue（reopen），"
+                     "或新建 Issue 后再交办。"),
     "repo_mismatch": ("payload.repository 与 Issue 归属不一致："
                       "该 Issue 属于 {expected_repository}，本次收到 {actual_repository}；"
                       "请改用实际归属仓库重试。"),
@@ -1062,6 +1072,8 @@ _A2A_SKIP_REASON_CODES = {
     "event_store_failed": "event_store_failed",
     "repo_mismatch": "repo_mismatch",
     "task_cancelled": "task_cancelled",
+    "task_failed": "task_failed",
+    "issue_closed": "issue_closed",
     "pr_subscription_a2a_disabled": "pr_subscription_a2a_disabled",
     "sre_subscribed": "sre_subscribed",
     "dispatch_failed": "dispatch_failed",
@@ -1071,7 +1083,8 @@ _A2A_SKIP_REASON_CODES = {
 _A2A_NON_RETRYABLE_SKIPS = {
     "not_in_scene", "node_disabled", "skill_unresolvable",
     "target_scene_not_found", "target_scene_missing_node",
-    "task_cancelled", "repo_mismatch", "pr_subscription_a2a_disabled",
+    "task_cancelled", "task_failed", "issue_closed", "repo_mismatch",
+    "pr_subscription_a2a_disabled",
     "sre_subscribed", "forward_skip_rejected", "already_taken_over",
 }
 """这些跳过原因需修正目标/单号/权限后才能重试，直接重试无意义。"""
@@ -1132,6 +1145,20 @@ def _a2a_skip_reason(skipped: str, *, issue_number=None, agent: str = "",
         return _template
 
 
+# Issue #5357：生命周期失败码 → 可执行恢复指引（机器可读 hint，补充中文 message）。
+_A2A_LIFECYCLE_HINTS = {
+    "task_cancelled": ("重新触发该环节（重新派发任务）；或由人工恢复任务后重试。"
+                       "原样重试会再次被拒绝。"),
+    "task_failed": ("先排查任务失败原因并重新触发该环节；或人工恢复任务后重试。"),
+    "issue_closed": ("先重新打开 Issue（reopen）或新建 Issue 后再交办；"
+                     "不要对已关闭 Issue 原样重试。"),
+}
+
+
+def _a2a_lifecycle_hint(code: str) -> str:
+    return _A2A_LIFECYCLE_HINTS.get(str(code or ""), "")
+
+
 _A2A_SKIP_RESERVED_KEYS = (
     "status", "seq", "agent", "ok", "skipped", "reason", "detail", "message",
     "handoff_result", "source_seq",
@@ -1139,6 +1166,8 @@ _A2A_SKIP_RESERVED_KEYS = (
     "error_code", "repo_key", "resolution_source", "idempotency_key",
     # Issue #4922：409/跳过响应必须透出可读原因、缺失字段与可执行提示。
     "error_message", "missing_fields", "hint", "example",
+    # Issue #5357：失败码细分后回填的生命周期上下文只由构造器写。
+    "task_status", "issue_state",
     # Issue #4811：统一失败信封字段只由构造器写，extra 不得覆盖。
     "code", "reason_code", "retryable", "queue", "details",
     # Issue #5339：去重原因码与结构化恢复建议只由构造器写。
@@ -1202,6 +1231,8 @@ def _a2a_skip_response(skipped: str, *, reason: str = "", detail: dict | None = 
                        suggested_actions: list | None = None,
                        dedup_reason_code: str = "",
                        mirror_message_to_detail: bool = False,
+                       task_status: str = "",
+                       issue_state: str = "",
                        handoff_result: str = HANDOFF_RESULT_REJECTED) -> JSONResponse:
     """Issue #2555：A2A 跳过响应单点收口（只增不删，既有键保持原值）。
 
@@ -1266,6 +1297,11 @@ def _a2a_skip_response(skipped: str, *, reason: str = "", detail: dict | None = 
         if suggested_actions:
             _detail.setdefault("suggested_actions", list(suggested_actions))
         _details.update(_detail)
+    # Issue #5357：生命周期门禁失败时回填上下文，调用方无需回查 issues detail。
+    if task_status:
+        content["task_status"] = str(task_status)
+    if issue_state:
+        content["issue_state"] = str(issue_state)
     if original_event:
         content["original_event"] = original_event
     if error_code:
@@ -3860,32 +3896,68 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
         if not _source_seq and _a2a_ref_seq:
             _source_seq = int(_a2a_ref_seq)
 
-        # Issue #4909：closed Issue 派发门禁——派发前实时读取状态，closed 即拒绝
-        # 并落 event_skipped(reason=issue_closed)，禁止静默建任务（含跨流水线）。
+        # Issue #4909 / #5357：Issue 生命周期派发门禁——把「任务被终止/失败」与
+        # 「Issue 已关闭」拆成 task_cancelled / task_failed / issue_closed，分别回填
+        # task_status / issue_state 与可执行恢复指引；禁止静默建任务（含跨流水线）。
         if issue_number:
             from src.api.a2a_dispatch_idempotency import (
-                check_issue_closed, record_issue_closed_skip)
+                check_issue_lifecycle, record_dispatch_block_skip)
             import asyncio as _aio_closed
-            _closed, _closed_state, _closed_source = await _aio_closed.to_thread(
-                check_issue_closed, repo_key, issue_number)
-            if _closed:
-                _closed_detail = record_issue_closed_skip(
-                    repo_key, issue_number, agent_name,
-                    state=_closed_state or "closed", source=_closed_source)
+            _lifecycle = await _aio_closed.to_thread(
+                check_issue_lifecycle, repo_key, issue_number)
+            _block_code = str((_lifecycle or {}).get("code") or "")
+            if _block_code:
+                # Issue #4933：Issue 虽被级联取消，但上游真实交付已落盘时允许下游
+                # a2a 继续（自动恢复），与既有取消门禁同口径，避免被本前置门禁误杀。
+                _cancelled_recoverable = False
+                if _block_code == "task_cancelled":
+                    try:
+                        from src.domains.runtime.engine import cascade_resume as _cr
+                        _cancelled_recoverable = _cr.issue_cancelled_recoverable(
+                            repo_key, issue_number)
+                    except Exception as _cre:  # noqa: BLE001 - 探测失败按不可恢复处理
+                        log.warning(
+                            f"A2A #5357: cascade resume probe failed "
+                            f"issue=#{issue_number}: {_cre}")
+                    if _cancelled_recoverable:
+                        log.info(
+                            f"A2A #5357: cancelled issue #{issue_number} has delivered "
+                            f"upstream conclusion → auto-recover handoff to {agent_name} "
+                            f"(Issue #4933)")
+            if _block_code and not _cancelled_recoverable:
+                _task_status = str(_lifecycle.get("task_status") or "")
+                _issue_state = str(_lifecycle.get("issue_state") or "")
+                _state_source = str(_lifecycle.get("state_source") or "")
+                _block_detail = record_dispatch_block_skip(
+                    repo_key, issue_number, agent_name, _block_code,
+                    task_status=_task_status, issue_state=_issue_state,
+                    source=_state_source)
+                _block_error_code = {
+                    "task_cancelled": A2A_TASK_CANCELLED,
+                    "task_failed": A2A_TASK_FAILED,
+                    "issue_closed": A2A_ISSUE_CLOSED,
+                }.get(_block_code, A2A_ISSUE_CLOSED)
                 log.info(
-                    f"A2A #4909: rejected — issue closed, code=issue_closed "
+                    f"A2A #5357: rejected — {_block_code} "
                     f"issue=#{issue_number} repository={repository} "
-                    f"agent={agent_name} state={_closed_state} "
-                    f"source={_closed_source}")
+                    f"agent={agent_name} task_status={_task_status} "
+                    f"issue_state={_issue_state} source={_state_source}")
                 return _a2a_stamp_degraded(_a2a_skip_response(
-                    "issue_closed", agent=agent_name, source_seq=_source_seq,
-                    status="skipped",
+                    _block_code, agent=agent_name, source_seq=_source_seq,
+                    status="skipped", status_code=200, retryable=False,
+                    queue=False, error_code=_block_error_code,
+                    hint=_a2a_lifecycle_hint(_block_code),
+                    task_status=_task_status, issue_state=_issue_state,
                     detail={
                         "issue_number": native_issue_number(issue_number),
                         "repository": repository,
-                        "issue_user_state": _closed_state or "closed",
-                        "state_source": _closed_source or "",
-                        "audit": _closed_detail,
+                        "task_status": _task_status,
+                        "issue_state": _issue_state,
+                        "issue_user_state": _issue_state,
+                        "status": _task_status,
+                        "recoverable": False,
+                        "state_source": _state_source,
+                        "audit": _block_detail,
                     }), _a2a_degraded)
 
         if target_scene_id and issue_number:
@@ -4041,10 +4113,15 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
                         f"reason={_cancel_reason}")
                     return _a2a_stamp_degraded(_a2a_skip_response(
                         "task_cancelled", agent=agent_name, source_seq=_source_seq,
-                        reason=_cancel_reason,
+                        reason=_cancel_reason, retryable=False, queue=False,
+                        error_code=A2A_TASK_CANCELLED,
+                        hint=_a2a_lifecycle_hint("task_cancelled"),
+                        task_status="cancelled", issue_state="",
                         detail={
                             "issue_number": native_issue_number(issue_number),
                             "repository": repository,
+                            "task_status": "cancelled",
+                            "issue_state": "",
                             "status": "cancelled",
                             "recoverable": False,
                         }), _a2a_degraded)

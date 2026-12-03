@@ -706,6 +706,38 @@ def attach_completion_mismatch(pipeline, stage, task_status, issue_state=""):
     return pipeline
 
 
+def attach_seq_domain_mismatch(pipeline, latest_event=None):
+    """Issue #5378：读数域与最新事件域不一致时输出独立可判定信号。
+
+    与 #4902 的 completion `mismatch`（completed 未交付）分字段，避免语义混用：
+    - `seq_domain_mismatch`：本次 pipeline 读数域未包含仍存在的 live 事件域；
+    - `seq_domain_mismatch_reasons`：可判定原因（显式枚举，不靠自由文本）。
+
+    判据仅为「读数域（`seq_sources`）不含 live，且该 Issue 仍有 live 事件」——两个
+    序列域各自独立，本函数**不比较两域 seq 的时序大小**，故 reason 采用中性命名。
+    典型触发：`seq_domain=archive` 显式只读档案域，但同一 Issue 已有 live 事件。
+    默认 `auto` 在两域并存时走跨域合并（`seq_sources` 含 live），不触发。
+    """
+    if not isinstance(pipeline, dict):
+        return pipeline
+    sources = pipeline.get("seq_sources")
+    if sources is None:
+        _src = pipeline.get("seq_source")
+        sources = [_src] if _src else []
+    sources = {str(s) for s in sources if s}
+    latest_source = str((latest_event or {}).get("seq_source") or "live")
+    reasons = []
+    live_present = pipeline.get("live_latest_seq") is not None
+    if live_present and "live" not in sources:
+        if "archive" in sources and latest_source == "live":
+            reasons.append("archive_read_domain_excludes_live_events")
+        else:
+            reasons.append("read_domain_excludes_live_events")
+    pipeline["seq_domain_mismatch"] = bool(reasons)
+    pipeline["seq_domain_mismatch_reasons"] = reasons
+    return pipeline
+
+
 def enrich_pipeline_business_status(pipeline, stage, task_status, task_refs=None,
                                     issue_state=""):
     """就地叠加需求级业务状态与阶段任务/结果引用（全部新增可选字段）。
