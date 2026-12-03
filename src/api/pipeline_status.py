@@ -88,53 +88,105 @@ def is_system_trace_event(e) -> bool:
     )
 
 
-def _trace_origin_seq(e) -> int:
-    """从留痕事件的 payload 里取它指向的原事件 seq；取不到返回 0。"""
-    pl = e.get("payload") if isinstance(e, dict) else None
+def _payload_dict(pl) -> dict:
+    """把 payload（dict 或 JSON 文本）规整成 dict；解析不了返回 {}。"""
     if isinstance(pl, str):
         try:
             pl = _json.loads(pl) if pl.strip() else {}
         except (TypeError, ValueError):
-            return 0
-    if not isinstance(pl, dict):
+            return {}
+    return pl if isinstance(pl, dict) else {}
+
+
+def _trace_payload_of(e, extra: dict, seq) -> dict:
+    """留痕行的 payload 视图：行内有 dict 就用行内的，否则用补查结果。
+
+    补查结果只参与归属解析，**不回写响应行**——`payload` 是对外投影
+    （payload_view 仅 files/guard_impact），写回原始列值会改变响应契约
+    （QA #5402 第三轮 F-1）。
+    """
+    inline = _payload_dict(e.get("payload"))
+    raw = _payload_dict(extra.get(seq))
+    if not raw:
+        return inline
+    # 行内的 payload 是对外投影（只有 files/guard_impact），补查结果才带归属字段；
+    # 合并供解析用，冲突时以行内为准（投影已脱敏）。
+    merged = dict(raw)
+    merged.update(inline)
+    return merged
+
+
+def _trace_origin_seq(e, extra=None) -> int:
+    """从留痕事件 payload 里取它指向的原事件 seq；取不到返回 0。"""
+    if not isinstance(e, dict):
         return 0
+    pl = _trace_payload_of(e, extra or {}, e.get("seq"))
     try:
         return int(pl.get("event_seq") or 0)
     except (TypeError, ValueError):
         return 0
 
 
-def _trace_task_id(e) -> str:
+def _trace_task_id(e, extra=None) -> str:
     """从留痕事件 payload 里取它指向的任务 id；取不到返回空串。
 
-    写入侧契约不一致（QA #5402 第二轮）：`runtime_retry` 的 payload 带
+    写入侧契约不一致（QA #5402 第二轮 CS8-05）：`runtime_retry` 的 payload 带
     `event_seq`，而 `runtime_stalled` / `runtime_blocked` 只带 `task_id`
     （stall_observe.record_observability_timeline 三种 payload 形态）。
     因此除 event_seq 外还必须能按 task_id 反查原事件。
     """
-    pl = e.get("payload") if isinstance(e, dict) else None
-    if isinstance(pl, str):
-        try:
-            pl = _json.loads(pl) if pl.strip() else {}
-        except (TypeError, ValueError):
-            return ""
-    if not isinstance(pl, dict):
+    if not isinstance(e, dict):
         return ""
+    pl = _trace_payload_of(e, extra or {}, e.get("seq"))
     return str(pl.get("task_id") or "")
+
+
+def trace_payload_loader(db, db_lock):
+    """构造 `seq -> 原始 payload 列` 的批量补查器（只供归属解析，不回写响应行）。"""
+    def _load(seqs):
+        with db_lock:
+            c = db.cursor()
+            try:
+                c.execute(
+                    "SELECT seq, payload FROM events WHERE seq IN ({})".format(
+                        ",".join("?" * len(seqs))),
+                    tuple(seqs))
+                return {int(r[0]): r[1] for r in c.fetchall()}
+            finally:
+                c.close()
+    return _load
+
+
+def trace_task_seq_loader(db, db_lock):
+    """构造 `task_id -> event_seq` 的批量反查器（stalled/blocked 只有 task_id）。"""
+    def _load(task_ids):
+        ids = [t for t in task_ids if t]
+        if not ids:
+            return {}
+        with db_lock:
+            c = db.cursor()
+            try:
+                c.execute(
+                    "SELECT id, event_seq FROM agent_tasks WHERE id IN ({})".format(
+                        ",".join("?" * len(ids))),
+                    tuple(ids))
+                return {str(r[0]): int(r[1]) for r in c.fetchall() if r[1] is not None}
+            finally:
+                c.close()
+    return _load
 
 
 def attach_trace_origins(events, payload_loader=None, task_seq_loader=None) -> None:
     """回填系统留痕事件的原事件归属，并给留痕行打上 `is_trace` / `trace_kind`。
 
-    payload 不在行内时（get_events 只回 files/guard_impact 视图），由 payload_loader
-    按 seq 列表补查原始 payload；loader 抛错按降级处理，不影响主查询。
+    只写展示字段（`is_trace` / `trace_kind` / `origin_event_seq` / `trace_marks` /
+    `retry_count`），**绝不改写 `events[].payload`**：那是对外投影，退回原始列文本
+    会让 dict 消费者（CLI `grape issues pipeline detail`、脚本、旧前端 chunk）
+    在留痕行上炸 `'str' object has no attribute 'get'`（QA #5402 第三轮 F-1）。
 
-    原事件的定位优先用 payload.event_seq；取不到时用 payload.task_id 经
-    `task_seq_loader(task_ids)` 批量反查 `agent_tasks.id -> event_seq`（stalled /
-    blocked 只有 task_id）。两个 loader 任一缺失或抛错都只降级，绝不抛。
-
-    原事件也在本次列表里时，前端整条折叠、把留痕按 `trace_kind` 挂到原事件行的
-    `trace_marks` 上；不在窗口内时只补 origin_event_seq，由前端降级成紧凑行。
+    payload 不在行内时由 payload_loader 按 seq 批量补查，只用于解析；
+    原事件的定位优先 `event_seq`，取不到时用 `task_id` 经 task_seq_loader 反查。
+    任一 loader 缺失或抛错都只降级（留痕行保留无 origin 形态），绝不抛。
     """
     if not events:
         return
@@ -150,6 +202,7 @@ def attach_trace_origins(events, payload_loader=None, task_seq_loader=None) -> N
         e["trace_kind"] = TRACE_KIND_BY_EVENT_TYPE.get(
             str(e.get("event_type") or ""), "blocked")
 
+    extra = {}
     missing = [seq for seq, e in by_seq.items()
                if is_system_trace_event(e) and not _trace_origin_seq(e)]
     if missing and payload_loader is not None:
@@ -157,35 +210,24 @@ def attach_trace_origins(events, payload_loader=None, task_seq_loader=None) -> N
             extra = payload_loader(missing) or {}
         except Exception:  # noqa: BLE001 - 展示增强，loader 失败不得影响主查询
             extra = {}
-        for seq, pl in extra.items():
-            try:
-                row = by_seq.get(int(seq))
-            except (TypeError, ValueError):
-                continue
-            if row is not None and pl:
-                row["payload"] = pl
     # task_id 兜底：只对仍未定位到原事件的留痕行批量反查（一次 SQL，按需触发）。
     unresolved = [e for e in traces
-                  if not _trace_origin_seq(e) and _trace_task_id(e)]
+                  if not _trace_origin_seq(e, extra) and _trace_task_id(e, extra)]
+    origins = {}
     if unresolved and task_seq_loader is not None:
-        task_ids = sorted({_trace_task_id(e) for e in unresolved})
+        task_ids = sorted({_trace_task_id(e, extra) for e in unresolved})
         try:
-            task_seqs = task_seq_loader(task_ids) or {}
+            origins = task_seq_loader(task_ids) or {}
         except Exception:  # noqa: BLE001 - 同上，降级不影响主查询
-            task_seqs = {}
-        for e in unresolved:
-            try:
-                origin = int(task_seqs.get(_trace_task_id(e)) or 0)
-            except (TypeError, ValueError):
-                origin = 0
-            if origin:
-                e.setdefault("origin_event_seq", origin)
-                e["_trace_origin_resolved_by"] = "task_id"
+            origins = {}
     marks = {}
     for e in traces:
-        origin = _trace_origin_seq(e)
+        origin = _trace_origin_seq(e, extra)
         if not origin:
-            origin = int(e.get("origin_event_seq") or 0)
+            try:
+                origin = int(origins.get(_trace_task_id(e, extra)) or 0)
+            except (TypeError, ValueError):
+                origin = 0
         if not origin:
             continue
         e["origin_event_seq"] = origin

@@ -597,48 +597,23 @@ def _pipeline_window(repo_keys: list, scene_filter: str, need: int):
 
 
 def _attach_trace_origins(db, db_lock, events) -> None:
-    """给系统留痕事件回填原事件 seq，并把留痕标记/次数回填到原事件行（原地修改）。
+    """给系统留痕事件回填原事件 seq 与留痕标记（原地修改，只写展示字段）。
 
-    本路由的 events 查询不带 payload，这里按 seq 补查留痕行的 payload，随后交给
-    `pipeline_status.attach_trace_origins` 统一回填——与需求详情页（IssuesView）
-    共用同一套归属口径，避免两处实现分叉。
+    本路由的 events 查询不带宽 payload（payload 是对外投影），这里只把两个批量
+    补查器注入给 `pipeline_status.attach_trace_origins`：读侧逻辑与需求详情页
+    共用同一份实现，避免两处口径分叉。
 
     失败只降级不抛：时间线归属是展示增强，不得让流水线主查询整体失败。
     """
     if not events:
         return
-    from src.api.pipeline_status import attach_trace_origins
+    from src.api.pipeline_status import (attach_trace_origins,
+                                        trace_payload_loader,
+                                        trace_task_seq_loader)
 
-    def _load(seqs):
-        with db_lock:
-            c = db.cursor()
-            try:
-                c.execute(
-                    "SELECT seq, payload FROM events WHERE seq IN ({})".format(
-                        ",".join("?" * len(seqs))),
-                    tuple(seqs))
-                return {int(r[0]): r[1] for r in c.fetchall()}
-            finally:
-                c.close()
-
-    def _load_task_seqs(task_ids):
-        """task_id -> event_seq：stalled/blocked 的 payload 没有 event_seq。"""
-        ids = [t for t in task_ids if t]
-        if not ids:
-            return {}
-        with db_lock:
-            c = db.cursor()
-            try:
-                c.execute(
-                    "SELECT id, event_seq FROM agent_tasks WHERE id IN ({})".format(
-                        ",".join("?" * len(ids))),
-                    tuple(ids))
-                return {str(r[0]): int(r[1]) for r in c.fetchall() if r[1] is not None}
-            finally:
-                c.close()
-
-    attach_trace_origins(events, payload_loader=_load,
-                         task_seq_loader=_load_task_seqs)
+    attach_trace_origins(events,
+                         payload_loader=trace_payload_loader(db, db_lock),
+                         task_seq_loader=trace_task_seq_loader(db, db_lock))
 
 
 @router.get("/{owner}/{repo}", operation_id="pipeline_get", summary="Repository pipeline roadmap", description="Repository pipeline roadmap (stage/nodes/events) for the current user. Issue #542: `history_limit` (default 50) caps the returned history items (most recent first); `history_total` carries the untruncated count. Issue #1077-S: optional `scene_id` scopes the whole response (active/history/stats/history_total) to one scene, so the scene detail page is no longer limited by the repo-wide recent window.")
