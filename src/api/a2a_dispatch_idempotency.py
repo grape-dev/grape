@@ -74,6 +74,11 @@ __all__ = [
     "A2A_FINGERPRINT_WINDOW_SECONDS",
     "A2A_FINGERPRINT_DUPLICATE_REASON",
     "A2A_ISSUE_CLOSED_REASON",
+    "A2A_TASK_CANCELLED_REASON",
+    "A2A_TASK_FAILED_REASON",
+    "A2A_ISSUE_CLOSED_ERROR_CODE",
+    "A2A_TASK_CANCELLED_ERROR_CODE",
+    "A2A_TASK_FAILED_ERROR_CODE",
     "canonical_payload",
     "compute_dispatch_fingerprint",
     "fingerprint_window_seconds",
@@ -83,10 +88,19 @@ __all__ = [
     "release_dispatch_fingerprint",
     "record_fingerprint_skip",
     "record_issue_closed_skip",
+    "record_dispatch_block_skip",
     "is_issue_closed_state",
     "CLOSED_ISSUE_STATES",
     "check_issue_closed",
+    "check_issue_lifecycle",
+    "ISSUE_TASK_BLOCK_CODES",
 ]
+
+from src.kernel.repo_key import (  # noqa: E402
+    A2A_ISSUE_CLOSED as A2A_ISSUE_CLOSED_ERROR_CODE,
+    A2A_TASK_CANCELLED as A2A_TASK_CANCELLED_ERROR_CODE,
+    A2A_TASK_FAILED as A2A_TASK_FAILED_ERROR_CODE,
+)
 
 # Issue #4913：fingerprint 去重窗口默认 1800s。
 # 数值来源（同族常量对齐）：标准档任务超时基线 DEFAULT_TASK_TIMEOUT_SECONDS = 1800s
@@ -100,6 +114,16 @@ __all__ = [
 A2A_FINGERPRINT_WINDOW_SECONDS = 1800
 A2A_FINGERPRINT_DUPLICATE_REASON = "duplicate_fingerprint"
 A2A_ISSUE_CLOSED_REASON = "issue_closed"
+# Issue #5357：把「任务被终止/失败」从「Issue 已关闭」中拆出。两者同属
+# Issue 生命周期终态，但触发方与恢复动作不同，调用方必须能分支处理。
+A2A_TASK_CANCELLED_REASON = "task_cancelled"
+A2A_TASK_FAILED_REASON = "task_failed"
+ISSUE_TASK_BLOCK_CODES = (
+    A2A_TASK_CANCELLED_REASON,
+    A2A_TASK_FAILED_REASON,
+    A2A_ISSUE_CLOSED_REASON,
+)
+"""A2A 因 Issue 任务/Issue 生命周期被拒的稳定原因码（task_failed 同族预留）。"""
 
 # 参与 fingerprint 的 payload 摘要必须剔除易变字段：同一 payload 1s 内两次
 # 派发只因 source_seq/时间戳不同不应被判为不同请求。idempotency_key /
@@ -512,14 +536,29 @@ def record_fingerprint_skip(repo_key: str, issue_number, agent: str,
 def record_issue_closed_skip(repo_key: str, issue_number, agent: str,
                              state: str = "closed", source: str = "") -> str:
     """closed Issue 拒绝派发留痕（event_skipped + 日志）。"""
-    detail = f"target={agent} issue_state={state} source={source}"
+    return record_dispatch_block_skip(
+        repo_key, issue_number, agent, A2A_ISSUE_CLOSED_REASON,
+        task_status=state, issue_state="closed", source=source)
+
+
+def record_dispatch_block_skip(repo_key: str, issue_number, agent: str,
+                               code: str, *, task_status: str = "",
+                               issue_state: str = "", source: str = "") -> str:
+    """Issue #5357：任务/Issue 生命周期拒绝派发的统一留痕。
+
+    ``code`` ∈ ``ISSUE_TASK_BLOCK_CODES``；detail 固定带 task_status / issue_state，
+    调用方与巡检可直接区分「任务被终止」与「Issue 已关闭」。
+    """
+    _code = str(code or A2A_ISSUE_CLOSED_REASON)
+    detail = (f"target={agent} reason={_code} task_status={task_status or ''} "
+              f"issue_state={issue_state or ''} source={source or ''}")
     try:
         from src.api.event_store import append_skipped_event
         append_skipped_event(
-            repo_key, "a2a_event", A2A_ISSUE_CLOSED_REASON, detail,
+            repo_key, "a2a_event", _code, detail,
             issue_id=f"#{_issue_num(issue_number)}" if issue_number else "")
     except Exception as exc:  # noqa: BLE001
-        log.warning(f"a2a fingerprint: record closed skip failed: {exc}")
+        log.warning(f"a2a fingerprint: record {_code} skip failed: {exc}")
     return detail
 
 
@@ -577,3 +616,83 @@ def check_issue_closed(repo_key: str, issue_number, state_reader=None) -> tuple:
     except Exception as exc:  # noqa: BLE001
         log.warning(f"a2a closed gate: vcs state read failed: {exc}")
     return False, "", ""
+
+
+def _read_issue_lifecycle_status(repo_key: str, issue_number) -> tuple:
+    """读取运行库 Issue 生命周期 ``(status, completed_reason)``（失败返回空串）。"""
+    try:
+        from src.kernel.db_registry import cursor_for
+        with cursor_for("runtime") as c:
+            c.execute(
+                "SELECT status, completed_reason FROM issue "
+                "WHERE repo_key=? AND issue_number=? LIMIT 1",
+                (repo_key, _issue_num(issue_number)))
+            row = c.fetchone()
+        if row:
+            return (str(row[0] or "").strip().lower(),
+                    str(row[1] or "").strip().lower())
+    except Exception as exc:  # noqa: BLE001
+        log.warning(f"a2a lifecycle gate: local status read failed: {exc}")
+    return "", ""
+
+
+def _vcs_issue_state(repo_key: str, issue_number) -> str:
+    """best-effort 读取 Issue 仓库态（open/closed）；读不到返回 unknown。"""
+    try:
+        from src.domains.runtime.issues_center import _issue_repo_state_closed
+        return "closed" if _issue_repo_state_closed(repo_key, issue_number) else "open"
+    except Exception as exc:  # noqa: BLE001
+        log.debug(f"a2a lifecycle gate: vcs state read failed: {exc}")
+        return "unknown"
+
+
+def check_issue_lifecycle(repo_key: str, issue_number, state_reader=None) -> dict:
+    """Issue #5357：派发前区分「任务终止/失败」与「Issue 已关闭」。
+
+    返回 ``{"code", "task_status", "issue_state", "state_source",
+    "completed_reason"}``；``code`` 为空表示放行。
+
+    优先级（保持既有 closed 门禁 fail-open 语义）：
+    1. 运行库 ``issue.status=cancelled`` → ``task_cancelled``；若 VCS 同时确认 Issue
+       已 closed，则升级为 ``issue_closed``（真实关闭更终态）。
+    2. ``check_issue_closed``（DB closed/done/completed 或 VCS closed）→ ``issue_closed``。
+    3. 其余放行（``failed`` 属可重试失败态，只预留 ``task_failed`` 常量，不拦截）。
+
+    原先把 DB ``status=cancelled`` 一律并入 ``issue_closed``（#4913）导致「人工终止任务」
+    与「Issue 关闭」同码；此处分流后调用方拿到真实 ``task_status``/``issue_state``。
+    """
+    out = {"code": "", "task_status": "", "issue_state": "",
+           "state_source": "", "completed_reason": ""}
+    if not (repo_key and issue_number):
+        return out
+
+    status, completed_reason = _read_issue_lifecycle_status(repo_key, issue_number)
+    out["completed_reason"] = completed_reason
+    # 任务被人工/级联终止 → task_cancelled。``failed`` 属于可重试失败态（#4909
+    # 同族口径：failed/cancelled 允许重派），这里只预留 task_failed 常量，不拦截，
+    # 避免把「失败后可重试」误判成永久终态。
+    if status in ("cancelled", "canceled"):
+        _issue_state = _vcs_issue_state(repo_key, issue_number)
+        out.update({
+            "code": (A2A_ISSUE_CLOSED_REASON if _issue_state == "closed"
+                     else A2A_TASK_CANCELLED_REASON),
+            "task_status": "cancelled",
+            "issue_state": _issue_state,
+            "state_source": "issue.status",
+        })
+        return out
+
+    if state_reader is not None:
+        closed, state, source = check_issue_closed(
+            repo_key, issue_number, state_reader)
+    else:
+        closed, state, source = check_issue_closed(repo_key, issue_number)
+    if closed:
+        _task_status = status or str(state or "").strip().lower()
+        out.update({
+            "code": A2A_ISSUE_CLOSED_REASON,
+            "task_status": _task_status,
+            "issue_state": "closed",
+            "state_source": source,
+        })
+    return out
