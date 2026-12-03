@@ -27,13 +27,9 @@ deterministic_only=True），领取 runtime_id 绑定到本机引擎的 queued �
 """
 
 import asyncio
-
 import json
-
 import os
-
 import random
-
 import threading
 from datetime import datetime, timezone
 
@@ -58,7 +54,6 @@ except ValueError:
 # 3s 轮询的睡眠提前唤醒，缩短「空闲引擎已存在但 claimer 尚未拉取」的窗口。
 # 无运行中的 claimer 循环（纯 worker 部署/单测）时只置标志并返回，不报错。
 _WAKE_LOCK = threading.Lock()
-_WAKE_REQUESTED = False
 _WAKE_LOOP = None
 _WAKE_EVENT = None
 
@@ -66,11 +61,9 @@ _WAKE_EVENT = None
 def request_claim_now() -> bool:
     """Issue #5360：请求本机 claimer 立即拉取一次 claim（跨线程安全，幂等）。
 
-    returns True 表示已投递（有循环时会被唤醒；无循环时仅置标志）。
+    returns True 表示已投递（有循环时会被唤醒；无循环时无副作用，不报错）。
     """
-    global _WAKE_REQUESTED
     with _WAKE_LOCK:
-        _WAKE_REQUESTED = True
         _loop = _WAKE_LOOP
         _event = _WAKE_EVENT
     if _loop is not None and _event is not None:
@@ -83,7 +76,6 @@ def request_claim_now() -> bool:
 
 async def _wait_next_claim_cycle() -> None:
     """等待下一轮（CLAIM_INTERVAL + jitter），可被 request_claim_now 提前唤醒。"""
-    global _WAKE_REQUESTED
     _timeout = CLAIM_INTERVAL + random.uniform(0, 1)
     _event = _WAKE_EVENT
     if _event is None:
@@ -95,8 +87,6 @@ async def _wait_next_claim_cycle() -> None:
         pass
     finally:
         _event.clear()
-        with _WAKE_LOCK:
-            _WAKE_REQUESTED = False
 
 
 def _claimer_enabled() -> bool:

@@ -5,7 +5,7 @@
    拉取，宽限内可被正常认领。
 2. 真无 claimer → 宽限用尽后 failed，原因明确（已复查/宽限次数）。
 3. all_busy 等非 unclaimed 判死不宽限、不覆盖既有口径。
-4. selector 轨与 id 轨同语义（可达但无人认领宽限一次；用尽后判死）。
+4. selector 轨与 id 轨同语义（仅 unclaimed 宽限一次，用尽后判死；all_busy 不宽限）。
 """
 import json
 import os
@@ -187,8 +187,11 @@ def test_selector_track_gets_one_grace_then_fails(monkeypatch):
     from src.domains.runtime.engine import service as svc
     import src.domains.runtime.engine.engine_select as es
 
+    _healthy(monkeypatch)
     monkeypatch.setattr(es, "selector_enqueue_failure_reason", lambda *a, **kw: "")
     monkeypatch.setattr(svc, "_check_pool_selector_reachable", lambda *a, **kw: True)
+    # 空闲引擎存在（unclaimed）→ selector 轨应复用分类尺子后给一次宽限。
+    _mk_engine(53604, tag="coding")
 
     _mk_task("t_i5360_sel", "queued",
              ago=svc._STALE_QUEUED_HARD_THRESHOLD + 60,
@@ -209,3 +212,29 @@ def test_selector_track_gets_one_grace_then_fails(monkeypatch):
         f"selector 安全网文案缺失，实际 errors={errors!r}")
     assert "Issue #5360" in (errors or ""), (
         f"selector 判死原因必须说明已复查/宽限，实际 errors={errors!r}")
+
+
+# ===== 5. selector 轨 all_busy 不宽限：与 id 轨同尺，满槽不算 unclaimed =====
+
+def test_selector_track_all_busy_not_graced_and_fails_immediately(monkeypatch):
+    from src.domains.runtime.engine import service as svc
+    import src.domains.runtime.engine.engine_select as es
+
+    _healthy(monkeypatch)
+    monkeypatch.setattr(es, "selector_enqueue_failure_reason", lambda *a, **kw: "")
+    monkeypatch.setattr(svc, "_check_pool_selector_reachable", lambda *a, **kw: True)
+    # 引擎满槽（max_concurrent=1，已有 running 占满）→ 分类为 all_busy，不得宽限。
+    _mk_engine(53605, tag="coding", max_concurrent=1)
+    _mk_task("t_i5360_sel_busy_hold", "running", ago=5, tag="coding",
+             isid=SID + "-sel-busy-holder", runtime_id=53605)
+    _mk_task("t_i5360_sel_busy", "queued",
+             ago=svc._STALE_QUEUED_HARD_THRESHOLD + 60,
+             pool=None, isid=SID + "-sel-busy")
+    _set_selector("t_i5360_sel_busy", ["coding"])
+
+    svc._check_stale_queued_tasks()
+
+    status, _rt, errors, _rid = _row("t_i5360_sel_busy")
+    assert status == "failed", f"selector all_busy 不得宽限，应直接判死，实际 {status}"
+    assert svc._UNCLAIMED_GRACE_MARKER not in (errors or ""), (
+        "selector all_busy 不适用宽限，不得写宽限标记")
