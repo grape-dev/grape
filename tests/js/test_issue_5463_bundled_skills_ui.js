@@ -59,4 +59,12 @@ check('i18n 兜底：两个视图的 KEY_DEFAULTS 均登记新文案', function 
   assert.ok(/from_plugin:\s*'/.test(SKILLS), 'SkillsView KEY_DEFAULTS 缺 from_plugin');
 });
 
-console.log('\n#5463 捆绑技能前端契约通过 (' + passed + '/4)');
+check('tp 兜底串与 I18N.t 同口径替换 {{param}}', function () {
+  const i = MARKET.indexOf('function tp(');
+  assert.ok(i >= 0, '应存在 tp');
+  const seg = MARKET.slice(i, MARKET.indexOf('const KEY_DEFAULTS', i));
+  assert.ok(seg.indexOf("split('{{' + k + '}}')") >= 0,
+            '缺语言包时兜底串也须把 {{name}} 替换成实参（否则回显字面占位符）');
+});
+
+console.log('\n#5463 捆绑技能前端契约通过 (' + passed + '/5)');

@@ -587,7 +587,16 @@ const G = globalThis
 function tp(key, params) {
   const full = 'plugins.' + key
   const v = G.I18N.t(full, params)
-  return v && v !== full ? v : KEY_DEFAULTS[key] || key
+  if (v && v !== full) return v
+  // 兜底串与 I18N.t 同口径做 {{param}} 实参替换（Issue #5463 QA 判断项：
+  // 缺语言包时 bundled_source 曾回显字面 {{name}}）。
+  let s = KEY_DEFAULTS[key] || key
+  if (params) {
+    Object.keys(params).forEach(function (k) {
+      s = s.split('{{' + k + '}}').join(params[k])
+    })
+  }
+  return s
 }
 const KEY_DEFAULTS = {
   scope_official: '官方插件',
