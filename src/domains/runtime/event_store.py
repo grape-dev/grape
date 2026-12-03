@@ -2618,8 +2618,13 @@ def find_active_coding_event_by_pr(repo_key: str, pr_number,
     """同 (repo, PR) 下仍在运行的 coding a2a 事件，无命中返回 {}。
 
     供 Issue #5132 的 QA 复审前置门禁判定「下游 coding running/queued」。
-    ``existing`` 返回 ``{seq, status, created_at, payload}``；失败/取消/超时等
-    终态不计入（允许在其结束后正常复审）。
+    ``existing`` 返回 ``{seq, status, created_at, payload, blocking_seqs}``；
+    失败/取消/超时等终态不计入（允许在其结束后正常复审）。
+
+    Issue #5379：返回值额外带 ``blocking_seqs``（全部命中的活跃 coding seq，升序，
+    首项即最短等待约束）。QA 复审延迟/排队需要按**全部**活跃事件定位阻塞，避免只
+    等最新一条就提前补派。``exclude_seq`` 为发起方自身事件 seq（source=self），精确
+    排除后自身事件不再被误判成「下游 active」。
     """
     _pr = str(pr_number or "").strip().lstrip("#")
     _issue = _normalize_issue_number(issue_number)
@@ -2642,6 +2647,7 @@ def find_active_coding_event_by_pr(repo_key: str, pr_number,
     except Exception as e:
         log.warning(f"find_active_coding_event_by_pr failed ({repo_key}/#{_pr}): {e}")
         return {}
+    _matches = []
     for row in rows:
         if _exclude and int(row[0] or 0) == _exclude:
             continue
@@ -2653,9 +2659,13 @@ def find_active_coding_event_by_pr(repo_key: str, pr_number,
             continue
         if _issue and _normalize_issue_number(payload.get("issue_number")) not in ("", _issue):
             continue
-        return {"seq": int(row[0] or 0), "status": status,
-                "created_at": row[2] or "", "payload": payload}
-    return {}
+        _matches.append({"seq": int(row[0] or 0), "status": status,
+                         "created_at": row[2] or "", "payload": payload})
+    if not _matches:
+        return {}
+    _primary = _matches[0]
+    _primary["blocking_seqs"] = sorted({int(m["seq"]) for m in _matches})
+    return _primary
 
 
 def _entity_type_where(entity_type: str, params: list) -> str:
