@@ -416,5 +416,6 @@
       "uploadAiFail": "Uploaded, but AI analysis failed — retry on the detail page",
       "aiUnavailable": "AI settings are not ready — refresh the page and try again"
     }
-  }
+  },
+  "from_plugin": "From plugin {{name}}"
 }

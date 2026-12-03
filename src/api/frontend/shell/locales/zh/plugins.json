@@ -114,5 +114,11 @@
   "param_nothing": "没有要保存的参数值",
   "param_src_personal": "个人覆盖（A4 继承链）",
   "param_src_personal_tag": "个人",
-  "search_match": "命中"
+  "search_match": "命中",
+  "bundled_title": "捆绑技能",
+  "bundled_hint": "安装插件时自动创建，卸载插件时联动移除",
+  "bundled_empty": "无捆绑技能",
+  "bundled_failed": "捆绑技能加载失败",
+  "bundled_source": "来自插件 {{name}}",
+  "bundled_unannotated": "来源标注待同步"
 }

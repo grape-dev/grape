@@ -252,6 +252,33 @@
             }}</div>
           </div>
         </div>
+        <!-- ═══ 捆绑技能分区（Issue #5463：GET /api/plugins/{name}/skills）═══ -->
+        <div class="fn-card pm__cfg-card">
+          <div class="fn-label">
+            {{ tp('bundled_title') }}
+            <span class="pm__cfg-sub">{{ tp('bundled_hint') }}</span>
+          </div>
+          <div v-if="bundledLoading" class="pm__cfg-loading">{{ tp('loading') }}</div>
+          <div v-else-if="bundledError" class="pm__credempty">{{ tp('bundled_failed') }}</div>
+          <div v-else-if="!bundledSkills.length" class="pm__credempty">{{ tp('bundled_empty') }}</div>
+          <template v-else>
+            <div v-for="sk in bundledSkills" :key="sk.skill_name" class="pm__credrow">
+              <span class="pm__bundle-name">{{ sk.display_name || sk.skill_name }}</span>
+              <span class="pm__mono pm__bundle-id">{{ sk.skill_name }}</span>
+              <span v-if="sk.agent_type" class="tg pm__bundle-agent">{{ sk.agent_type }}</span>
+              <span
+                class="pm__bundle-src"
+                :class="{ 'pm__bundle-src--pending': !sk.annotated }"
+              >
+                {{
+                  sk.annotated
+                    ? tp('bundled_source', { name: sk.source_plugin || (detail && detail.name) || '' })
+                    : tp('bundled_unannotated')
+                }}
+              </span>
+            </div>
+          </template>
+        </div>
         <div class="fn-card">
           <div class="fn-label">{{ tp('manifest') }}</div>
           <pre class="pm__manifest">{{ prettyManifest }}</pre>
@@ -654,6 +681,13 @@ const KEY_DEFAULTS = {
   cred_free_pending: '自由行凭据待后端迁移，本次会话生效',
   cred_saved_session: '已保存；自由行凭据待后端迁移，本次会话生效',
   detail_forbidden: '无权访问该插件（仅作者/所属仓库可见）',
+  // Issue #5463：详情抽屉「捆绑技能」分区（安装自动创建 / 卸载联动移除）
+  bundled_title: '捆绑技能',
+  bundled_hint: '安装插件时自动创建，卸载插件时联动移除',
+  bundled_empty: '无捆绑技能',
+  bundled_failed: '捆绑技能加载失败',
+  bundled_source: '来自插件 {{name}}',
+  bundled_unannotated: '来源标注待同步',
 }
 
 // 详情/表格硬编码文案（plugins.detail.* 走 I18N，缺失回退中文）
@@ -879,6 +913,10 @@ const versions = ref([])
 const installedNames = ref([])
 const installing = ref(false)
 const uninstalling = ref(false)
+// Issue #5463：详情抽屉「捆绑技能」分区状态
+const bundledSkills = ref([])
+const bundledLoading = ref(false)
+const bundledError = ref(false)
 
 const prettyManifest = computed(function () {
   const raw = (detail.value && detail.value.manifest) || ''
@@ -1258,6 +1296,7 @@ function loadDetail(id) {
       detailLoading.value = false
       loadVersions(d.id)
       loadInstalled()
+      loadBundledSkills(d.name)
       credState.value.declared = parseManifestCreds(manifestObj(d)).map(function (f) {
         return { key: f.key, label: f.label, required: f.required, inject: f.inject, value: '', dirty: false, show: false }
       })
@@ -1285,6 +1324,27 @@ function loadVersions(id) {
     })
     .catch(function () {
       versions.value = []
+    })
+}
+
+// Issue #5463：捆绑技能分区（契约：GET /api/plugins/{name}/skills → {plugin, skills[]}，
+// 每项含 skill_name/display_name/agent_type/source_plugin/annotated）。
+// 未安装/查无插件时端点可能返回空列表或 404 → 分区按空态处理，不弹全局错误。
+function loadBundledSkills(name) {
+  bundledSkills.value = []
+  bundledError.value = false
+  bundledLoading.value = false
+  if (!name) return
+  bundledLoading.value = true
+  G.API.get('/plugins/' + encodeURIComponent(name) + '/skills')
+    .then(function (d) {
+      bundledSkills.value = (d && d.skills) || []
+      bundledLoading.value = false
+    })
+    .catch(function (e) {
+      bundledLoading.value = false
+      bundledSkills.value = []
+      bundledError.value = !(e && e.status === 404)
     })
 }
 
@@ -1393,6 +1453,9 @@ function openDetail(id) {
   versions.value = []
   resetCredState()
   resetParamState()
+  bundledSkills.value = []
+  bundledError.value = false
+  bundledLoading.value = false
   detailOpen.value = true
   loadDetail(id)
 }
@@ -1404,6 +1467,9 @@ function closeDetail() {
   versions.value = []
   resetCredState()
   resetParamState()
+  bundledSkills.value = []
+  bundledError.value = false
+  bundledLoading.value = false
   G.window._currentView = 'plugins:' + tab.value
 }
 
@@ -1765,6 +1831,30 @@ onBeforeUnmount(function () {
   font-size: 12px;
   color: var(--t2);
   padding: 8px 0;
+}
+/* Issue #5463：捆绑技能分区行 */
+.pm__bundle-name {
+  flex: none;
+  font-size: 13px;
+  font-weight: 600;
+}
+.pm__bundle-id {
+  flex: none;
+  font-size: 11px;
+  color: var(--t2);
+}
+.pm__bundle-agent {
+  flex: none;
+  font-size: 10px;
+}
+.pm__bundle-src {
+  flex: none;
+  margin-left: auto;
+  font-size: 11px;
+  color: var(--t2);
+}
+.pm__bundle-src--pending {
+  opacity: 0.6;
 }
 .pm__credrow {
   display: flex;

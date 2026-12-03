@@ -73,7 +73,9 @@ FROZEN = {
     # 插件市场页（#3355 首次登记）：值 = tp()/td() 的 zh 兜底串（KEY_DEFAULTS/D
     # 字典），与 SkillsView/LoginView 同款模式——键走 plugins.* 语言包，兜底串仅缺包时可见
     # 复审返工（QA 202045541）：删死词条 D.back(-1) + 新增 4 个兜底串(+4)=103
-    "PluginMarketView.vue": 103,
+    # #5463（2026-12-03）：详情抽屉「捆绑技能」分区 6 个 tp() 兜底串(+6)=109
+    # （键已同步 locales/{zh,en}/plugins.json），只减不增。
+    "PluginMarketView.vue": 109,
     # LLM 凭据管理页 / 沙箱页（PR#1507 sandbox-uuid 线新增，2026-11-17 登记）：
     # 值 = t() 的 zh 兜底串（与 Login/Register 卡片同款口径），只减不增
     "LlmCredManager.vue": 15, "SandboxView.vue": 0,

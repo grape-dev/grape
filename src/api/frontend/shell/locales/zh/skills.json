@@ -416,5 +416,6 @@
       "uploadAiFail": "上传成功，AI 分析失败，可在详情页重试",
       "aiUnavailable": "AI 配置未就绪，请刷新页面后重试"
     }
-  }
+  },
+  "from_plugin": "来自插件 {{name}}"
 }
