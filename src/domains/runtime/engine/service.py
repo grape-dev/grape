@@ -2866,6 +2866,31 @@ def _issue_num(issue_id) -> int:
     return int(m.group(1)) if m else 0
 
 
+def _runtime_broadcast_enabled(cursor, runtime_id) -> bool:
+    """本引擎是否参与广播池认领（Issue #5326）。
+
+    读 `agent_runtimes.broadcast_enabled`（1=参与），只影响池分支（runtime_id=0）：
+    关闭后 claim / claim_by_tag 不再认领池任务，定向/绑定（runtime_id=?）不受影响。
+    **fail-open**：列缺失/读异常/值为空一律按 1（照旧参与广播），避免一次性把所有
+    引擎摘出池（Spec 失败取向）。
+    """
+    try:
+        cursor.execute(
+            "SELECT broadcast_enabled FROM agent_runtimes WHERE id=?", (runtime_id,))
+        row = cursor.fetchone()
+    except Exception:
+        return True
+    if not row:
+        return True
+    val = row[0]
+    if val is None or val == "":
+        return True
+    try:
+        return int(val) != 0
+    except Exception:
+        return True
+
+
 def claim(runtime_id, expected_task_id=None, expected_event_seq=None, deterministic_only: bool = False) -> dict | None:
     """原子抢单 + 串行槽（见 multi-issue-isolation-design.md §3.3 / concurrency-design.md §2.3）。
 
@@ -2894,6 +2919,15 @@ def claim(runtime_id, expected_task_id=None, expected_event_seq=None, determinis
                     return None
             except Exception as _bhe:
                 log.warning(f"claim: backend health gate failed for {runtime_id}: {_bhe}")
+            # Issue #5326：引擎级广播开关（fail-open）。关闭时只认领定向/绑定任务，
+            # 池分支（runtime_id=0）一律跳过，定向任务不受影响。显式 bound claim
+            # （expected_task_id）是许可链对号入座、不是广播抢单，仍按池骨架匹配
+            # （复审 F2：与端点 description/PR 自述「bound/directed 不受影响」一致）。
+            _allow_broadcast = _runtime_broadcast_enabled(c, runtime_id)
+            if expected_task_id is not None or _allow_broadcast:
+                _pool_match_sql = "(runtime_id=? OR (runtime_id=0 AND pool_agent_type != ''))"
+            else:
+                _pool_match_sql = "runtime_id=?"
             # ---- 兜底回收（M1：dispatched 超时自动重排，防 worker 丢弃任务死循环）----
             # worker 端 max_concurrent 满时 claim 后可能丢弃任务（不 start 不释放），
             # 导致 dispatched 任务永久卡死、busy_slots 泄漏。这里在每次 claim 前
@@ -3006,7 +3040,7 @@ def claim(runtime_id, expected_task_id=None, expected_event_seq=None, determinis
                 c.execute(f"""
                     SELECT id FROM agent_tasks
                     WHERE id=? AND event_seq=? AND status='queued'
-                      AND (runtime_id=? OR (runtime_id=0 AND pool_agent_type != ''))
+                      AND {_pool_match_sql}
                       AND {_session_serial_guard_sql('agent_tasks', 'a2')}
                     LIMIT 1
                 """, (expected_task_id, expected_event_seq, runtime_id))
@@ -3052,7 +3086,7 @@ def claim(runtime_id, expected_task_id=None, expected_event_seq=None, determinis
                     _is_plugin = is_plugin_mode()
                 except Exception:
                     pass
-                if not _is_plugin and not deterministic_only:
+                if not _is_plugin and not deterministic_only and _allow_broadcast:
                     c.execute(f"""
                         SELECT id FROM agent_tasks
                         WHERE runtime_id=0 AND pool_agent_type != '' AND status='queued'
@@ -3145,7 +3179,7 @@ def claim(runtime_id, expected_task_id=None, expected_event_seq=None, determinis
                         _is_plugin = is_plugin_mode()
                     except Exception:
                         pass
-                    if not _is_plugin and not deterministic_only:
+                    if not _is_plugin and not deterministic_only and _allow_broadcast:
                         c.execute(
                             f"SELECT id FROM agent_tasks "
                             f"WHERE runtime_id=0 AND pool_agent_type != '' AND status='queued' "
@@ -3844,8 +3878,10 @@ def _prefetch_placeholder_stages(candidate_ids, allow_queue: bool) -> None:
 def _claim_by_tag_plan(tag: str, runtime_id: int, allow_queue: bool, expected_task_id):
     """db_lock 之外的准备：能力/scope 解析 + 候选枚举 + placeholder stage 预热。
 
-    返回 dict(scope/owner_id/owner_name/has_event_type/candidates)；None = 本引擎无该 tag 能力。
-    candidates=None 表示绑定型认领（expected_task_id），身份原子校验仍在锁内完成。
+    返回 dict(scope/owner_id/owner_name/has_event_type/candidates/broadcast_enabled)；
+    None = 本引擎无该 tag 能力。candidates=None 表示绑定型认领（expected_task_id），
+    身份原子校验仍在锁内完成。broadcast_enabled 与候选枚举共用同一次锁外只读游标
+    （复审 F1：不得另开 _rt_read_ctx() 把 db_lock 带回空队列轮询）。
     """
     # 锁外读走 _rt_read_ctx（审查 F-02）：多库拓扑是线程本地 autocommit 只读连接，
     # 单库/测试拓扑自动回落「db_lock + 主连接」的原路径——两条路径都不会与写事务交织。
@@ -3858,6 +3894,12 @@ def _claim_by_tag_plan(tag: str, runtime_id: int, allow_queue: bool, expected_ta
             "WHERE ec.runtime_id=? AND ec.enabled=1 AND (ec.tag=? OR ec.tag='all')",
             (runtime_id, tag))
         row = c.fetchone()
+        # Issue #5326（复审 F1）：广播开关读取并入本次锁外只读游标——此前在
+        # claim_by_tag 头部另开一次 _rt_read_ctx()，单库/非默认 runtime 拓扑下
+        # 会回落到 db_lock，把进程级锁带回空队列轮询与健康闸之前
+        # （tests/runtime/test_claim_health_gate_lockfree.py 锁纪律被破坏）。
+        # 同一游标只多一次单行 SELECT；缺列/读异常由 helper fail-open 成「参与广播」。
+        _broadcast_enabled = _runtime_broadcast_enabled(c, runtime_id)
     if not row:
         return None
     scope = row[1] or "global"
@@ -3884,7 +3926,8 @@ def _claim_by_tag_plan(tag: str, runtime_id: int, allow_queue: bool, expected_ta
         with db_lock:
             _has_event_type = "event_type" in _table_columns("agent_tasks")
     plan = {"scope": scope, "owner_id": owner_id, "owner_name": owner_name, "uid": _uid,
-            "has_event_type": _has_event_type, "candidates": None}
+            "has_event_type": _has_event_type, "candidates": None,
+            "broadcast_enabled": _broadcast_enabled}
     if expected_task_id is not None:
         return plan
     from src.domains.runtime.engine.takeover_window import PLACEHOLDER_EVENT_TYPE as _PET
@@ -4008,6 +4051,12 @@ def claim_by_tag(tag: str, runtime_id: int, expected_task_id=None, expected_even
     # 旧库/测试独立 schema 可能没有 event_type 列：缺列时无从排除，保持原 SQL。
     _has_event_type = _plan["has_event_type"]
     _candidate_ids = _plan["candidates"]
+    # Issue #5326：引擎级广播开关（fail-open，已在 _claim_by_tag_plan 的锁外游标内读到）。
+    # 关闭后不认领广播池任务；显式 bound claim（expected_task_id）是许可链对号入座，
+    # 不属于广播抢单 → 不受开关影响（复审 F2：与端点 description/PR 自述一致）。
+    if expected_task_id is None and not _plan.get("broadcast_enabled", True):
+        log.info(f"claim_by_tag: engine {runtime_id} broadcast disabled, skip pool claim")
+        return None
     _ph_guard_t = "" if (allow_queue or not _has_event_type) else (
         f" AND COALESCE(t.event_type,'') <> '{PLACEHOLDER_EVENT_TYPE}'")
     _ph_guard = "" if (allow_queue or not _has_event_type) else (

@@ -1334,6 +1334,12 @@ def get_agent_runtimes(user: dict = Depends(require_org_member_or_platform_admin
                 if not is_org_personal(rt_org_id):
                     continue
         rt["health"] = _runtime_health(rt, now)
+        # Issue #5326：引擎级「是否参与广播」开关回显（默认 1）。所有登录用户可读，
+        # 无写权限时前端只读展示当前状态。
+        try:
+            rt["broadcast_enabled"] = int(rt.get("broadcast_enabled", 1))
+        except (TypeError, ValueError):
+            rt["broadcast_enabled"] = 1
         cid = rt.get("credential_id") or 0
         cred = cred_map.get(cid) or {"name": "", "device_name": "", "scope": "global",
                                      "owner_name": "", "owner_id": "", "last_ip": ""}

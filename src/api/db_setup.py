@@ -14033,3 +14033,20 @@ register_migration(
     fn=_fn_model_alignment_columns,
     post_check=_post_model_alignment_columns,
 )
+
+# ===== Issue #5326：引擎卡片「是否参与广播」开关（202611280008）=====
+# 引擎级准入位：关闭后该引擎不认领广播池（claim 池分支）与按标签匹配的池任务
+# （claim_by_tag）；任务级绑定/定向调度（runtime_id=?）不受影响。默认 1（存量引擎
+# 迁移后零行为变化）。补列 SQL 住属主域 runtime/migrations，这里只做登记接线。
+from src.domains.runtime.migrations.broadcast_enabled_column import (  # noqa: E402
+    add_broadcast_enabled_column as _fn_broadcast_enabled_column,
+    verify_broadcast_enabled_column as _post_broadcast_enabled_column,
+)
+register_migration(
+    version="202611280008",
+    name="issue5326-broadcast-enabled-column",
+    kind="safe",
+    domains=("runtime",),
+    fn=_fn_broadcast_enabled_column,
+    post_check=_post_broadcast_enabled_column,
+)

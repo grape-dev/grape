@@ -4239,6 +4239,43 @@ def set_runtime_tags(runtime_id: int, body: dict, request: Request,
     return {"tags": tags}
 
 
+class BroadcastBody(BaseModel):
+    enabled: bool = True
+
+
+@router.put("/runtimes/{runtime_id}/broadcast", operation_id="runtime_broadcast_set", summary="Set broadcast participation", description="Sets whether an engine participates in the broadcast pool (Issue #5326). Enabled engines claim broadcast/tag pool tasks (agent_tasks.runtime_id=0); disabled engines stop claiming pool tasks but still receive task-level bound/directed work (runtime_id=<id>). Write permission is the same layered check as role-tag editing (require_runtime_owner_or_admin): locally-attached engines accept any authenticated user; credential-backed engines accept only a platform admin, the credential owner, or an owner/admin of the credential's org; session_token is always 403. Missing runtime -> 404, invalid runtime_id -> 400.")
+def set_runtime_broadcast(runtime_id: int, body: BroadcastBody, request: Request,
+                          user: dict = Depends(require_runtime_owner_or_admin)):
+    """设置引擎级「是否参与广播」开关（默认开）。
+
+    - 关闭后：`service.claim` 池分支与 `service.claim_by_tag` 不再认领池任务；
+    - 任务级绑定/定向调度（`runtime_id=?`）不受影响；
+    - 写权限与角色标签修改接口共用 `require_runtime_owner_or_admin`（tk_ 403、404 一致）。
+    """
+    _enabled = 1 if body.enabled else 0
+    with _runtime_cursor() as c:
+        c.execute("SELECT 1 FROM agent_runtimes WHERE id=?", (runtime_id,))
+        if not c.fetchone():
+            raise HTTPException(status_code=404, detail={"code": 404, "message": "runtime not found"})
+        c.execute("UPDATE agent_runtimes SET broadcast_enabled=? WHERE id=?",
+                  (_enabled, runtime_id))
+        if not _dbreg.uses_own_dsn("runtime"):
+            db.commit()
+    log.info(f"Runtime broadcast set: rid={runtime_id} broadcast_enabled={_enabled}")
+    # Issue #3396 F2（C3）同口径审计：经 mgmt public 写（runtime 域不直连 audit_logs）。
+    try:
+        from src.domains.mgmt.public import log_audit as _log_audit
+        _log_audit("engine_broadcast_change", operator_id=user.get("id") or 0,
+                   ip=_client_ip(request),
+                   detail={"runtime_id": runtime_id, "action": "set",
+                           "broadcast_enabled": _enabled,
+                           "operator": user.get("username") or "",
+                           "source": "runtime_broadcast_set"})
+    except Exception as _ae:
+        log.warning(f"Runtime broadcast audit failed: rid={runtime_id}: {_ae}")
+    return {"runtime_id": runtime_id, "broadcast_enabled": _enabled}
+
+
 class MaxConcurrentBody(BaseModel):
     max_concurrent: int = 20
 

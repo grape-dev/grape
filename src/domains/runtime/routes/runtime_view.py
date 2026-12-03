@@ -120,6 +120,14 @@ def _register_runtime_views() -> None:
                 "engine_capabilities is the single source; agent_tags is the derived cache. "
                 "Write is restricted to the credential owner (user/org owner+admin) "
                 "or platform admin (Issue #3396)."))),
+        ("put", "/runtimes/{runtime_id}/broadcast", "set_runtime_broadcast", dict(
+            operation_id="runtime_broadcast_set",
+            summary="Set broadcast participation",
+            description=(
+                "Sets whether an engine participates in the broadcast pool (Issue #5326). "
+                "Disabled engines stop claiming pool tasks (claim/claim_by_tag, runtime_id=0) "
+                "but still receive task-level bound/directed work. Write permission is the "
+                "same layered check as role-tag editing (require_runtime_owner_or_admin)."))),
         ("put", "/runtimes/{runtime_id}/max-concurrent", "set_runtime_max_concurrent", dict(
             operation_id="runtime_max_concurrent_set",
             summary="Set max concurrent",
