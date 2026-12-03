@@ -2196,6 +2196,14 @@ def _format_chat_failure_text(enqueue_tid: str) -> str:
         hint, action = "任务执行失败", "请稍后重试，必要时联系管理员查看 worker 日志"
     return f"查询失败：{hint}；{action}"
 
+
+#: 任务 completed 但 result_text 为空时的兜底文案（2026-12-03 部署事故回归）：
+#: codearts-acp 等 ACP 引擎「只出思考、不出正文」的轮次以 completed+空文本收尾，
+#: 此前三处写死 "Done"，用户误以为模型真的回了 done。文案明确指向「引擎未产出
+#: 正文」，不再冒充模型答复。
+_EMPTY_RESULT_TEXT = "本轮未生成答复（引擎返回了空结果），请重试或检查引擎配置"
+
+
 @router.post("/submit", operation_id="chat_submit", summary="Submit (task scenario)", description="Submits a chat query and immediately returns {task_id, conversation_id, status}; the agent runs in the background.")
 async def chat_submit(body: ChatMessage, user: dict = Depends(require_no_session_token)):
     """提交 chat 查询 → 立即返回 {task_id, conversation_id, status}。
@@ -2490,7 +2498,7 @@ async def chat_submit(body: ChatMessage, user: dict = Depends(require_no_session
                 if tk and tk.get("status") in ("completed", "failed", "cancelled"):
                     _final_text = tk.get("result_text") or ""
                     if not _final_text and tk.get("status") == "completed":
-                        _final_text = "Done"
+                        _final_text = _EMPTY_RESULT_TEXT
                     elif tk.get("status") == "failed":
                         _final_text = _format_chat_failure_text(enqueue_tid)
                     break
@@ -2776,7 +2784,7 @@ async def _poll_worker(chat_task_id: str, enqueue_task_id: str, conv_id: str, pl
         if tk and tk.get("status") in ("completed", "failed", "cancelled"):
             final_text = tk.get("result_text") or ""
             if not final_text and tk.get("status") == "completed":
-                final_text = "Done"
+                final_text = _EMPTY_RESULT_TEXT
             elif tk.get("status") == "failed":
                 final_text = _format_chat_failure_text(enqueue_task_id)
             add_message(conv_id, "agent", final_text, plugins=plugins)
@@ -2891,7 +2899,7 @@ def _execute_chat_task(task_id: str):
                 if tk and tk.get("status") in ("completed", "failed", "cancelled"):
                     final_text = tk.get("result_text") or ""
                     if not final_text and tk.get("status") == "completed":
-                        final_text = "Done"
+                        final_text = _EMPTY_RESULT_TEXT
                     elif tk.get("status") == "failed":
                         final_text = _format_chat_failure_text(tid)
                     break
