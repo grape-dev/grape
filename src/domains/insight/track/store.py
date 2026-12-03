@@ -15,7 +15,7 @@ from collections import OrderedDict
 from datetime import datetime, timezone, timedelta
 
 from src.domains.insight.observability.bounded_writer import BoundedRowWriter
-from src.domains.insight.track import ddl
+from src.domains.insight.track import ddl, privacy
 from src.kernel.config import log
 from src.kernel.db_registry import cursor_for
 
@@ -168,6 +168,8 @@ def build_row(evt: dict, meta: dict, *, user_id: str = "", org_id: str = "",
     - `node_kind`：事件携带 `props.node`（或 `repo_ref` 之外的原始节点标识）时归一到标准枚举；
       原始值仍留在 `props_json`（只进不查）。
     - `client_ts`：偏差超过 7 天按服务器时间落库，并记一次 `clock_skew` 拒收计数。
+    - 隐私（C1）：`user_id / org_id / device_id` 入库前统一走 `privacy.*_ref`
+      做 PBKDF2 伪名化，库内不落明文标识；同一标识摘要确定，去重与聚合口径不变。
     """
     app_id = meta.get("app_id", "")
     dim = repo_dim_id(evt.get("repo_ref", ""))
@@ -185,9 +187,9 @@ def build_row(evt: dict, meta: dict, *, user_id: str = "", org_id: str = "",
         app_id,
         meta.get("app_version", ""),
         meta.get("channel", ""),
-        user_id,
-        org_id,
-        meta.get("device_id", ""),
+        privacy.user_ref(user_id),
+        privacy.org_ref(org_id),
+        privacy.device_ref(meta.get("device_id", "")),
         meta.get("session_id", ""),
         evt.get("page_id", ""),
         dim,
@@ -260,8 +262,8 @@ def audit(event_type: str, *, actor_user_id: str = "", app_id: str = "",
                 f"INSERT OR IGNORE INTO {ddl.TABLE_AUDIT} "
                 "(id, event_type, actor_user_id, app_id, device_id, ip, detail_json) "
                 "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (uuid.uuid4().hex, event_type[:48], actor_user_id[:32], app_id[:32],
-                 device_id[:40], ip[:64],
+                (uuid.uuid4().hex, event_type[:48], privacy.user_ref(actor_user_id)[:32],
+                 app_id[:32], privacy.device_ref(device_id)[:40], ip[:64],
                  json.dumps(detail or {}, ensure_ascii=False, sort_keys=True)),
             )
     except Exception as e:  # noqa: BLE001

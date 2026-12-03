@@ -17,6 +17,10 @@
 | `issue_ip_hour` | 30 次/小时 | ③ 正常设备一年取 1 次（每天限 1 次）；30/小时只挡脚本刷 | 出现批量装机场景 |
 | `_ISSUE_DEVICE_PER_DAY` | 1 次/天 | ③ 令牌 TTL 24h，每天一次足够；换 device_id 才有新额度 | TTL 改短 |
 | `_GLOBAL_QPS`（env `GRAPE_TRACK_QPS`） | 200 | ④ 实测见文末「压测结果」；默认 200 按单进程 4 倍余量预留 | 集群多副本 / 单进程超 200 |
+| `retry_after`（全局 QPS 过载） | 5s | ⑤ 过载是瞬时限流；5s 让客户端赶在下一个 30s 上报周期前快速重试一次，避免直接丢批次 | 客户端上报间隔 < 5s |
+| `retry_after`（收数队列已满） | 60s | ④ 压测实测队列排空 ~8.5s；60s 留 7 倍余量，避免客户端连撞把队列顶死 | 队列容量或 QPS 调整 |
+| `retry_after`（签发 IP 配额用尽） | 3600s | ③ 与签发窗口 `issue_ip_hour`（1h）同长，窗口到期即可再试 | 签发窗口改短 |
+| `retry_after`（该设备今日已签） | 86400s | ③ 与 `_ISSUE_DEVICE_PER_DAY`（1 次/天）及令牌 TTL 24h 对齐 | TTL 或每日次数调整 |
 | `_QUEUE_HINT` | 0.80 | ④ 实测见文末「压测结果」（80% 起写入延迟上升） | 写入批量调大 |
 | `_QUEUE_STOP` | 1.00 | ④ 队列满即拒，认证通道回 503 | — |
 | `_MAX_KEYS` | 50000 | ④ 单键状态 ~200B，50000 键 ≈ 10MB 上限；再大与 insight 进程内存预算冲突 | 部署内存 < 512MB |
@@ -45,7 +49,10 @@
 | `CLOCK_SKEW_MS` | 7 天 | ③ 客户端离线队列上限 24h；7 天覆盖「关机一周再开机」而不放任伪造历史分区 | 离线队列变长 |
 | `TTL_SEC`（env `GRAPE_TRACK_DEVICE_TTL_SEC`） | 86400s | ③ 与客户端离线队列 24h 对齐；更长只是在放大令牌泄漏窗口 | 队列 TTL 调整 |
 | `MIN_KEY_LEN` | 16 字节 | ③ HMAC-SHA256 密钥最小可用长度；短于它即视为未配置（fail-closed） | — |
-| `ip_hash` 截断 | 16 hex（64 位） | ④ 限流/排障只需等值比较；64 位碰撞概率在 10^6 量级 IP 下可忽略 | 需要更强唯一性 |
+| `ip_hash` 截断 | 16 hex（64 位，PBKDF2 摘要前 16 hex） | ④ 限流/排障只需等值比较；64 位碰撞概率在 10^6 量级 IP 下可忽略 | 需要更强唯一性 |
+| `PBKDF2_ITERATIONS` | 120000 次 | ④ 本机实测：21.9ms/次、单批 4 次 87.6ms（冷启）、命中 LRU 后近 0；⑤ A4 要求新增接口 <200ms。OWASP 600k 面向低熵口令离线爆破，不适用于收数热路径 | 收数 P95 > 100ms 或安全评审要求 600k |
+| PBKDF2 `dklen` | 16 字节（32 hex） | ③ 覆盖 `VARCHAR(32)` 列宽；IP 列取前 16 hex | 列宽调整 |
+| PBKDF2 摘要缓存 `maxsize` | 2048 键 | ④ 单键 ~50B（32 hex 值 + 输入串），2048 ≈ 100KB；只需覆盖活跃用户/设备热点 | 活跃用户 > 2048 |
 
 ## 四、实测记录（A3/A4）
 
@@ -89,17 +96,22 @@ window_s 60  qps_over_window 50.4  drain_s 8.5
 2. 事件目录新增多 props 事件 → 重算 `MAX_EVENT_BYTES` / `MAX_BODY`
 3. 部署形态从单进程变多副本 → `_GLOBAL_QPS` 换共享计数并重新压测
 4. 看板窗口超过 90 天 → 调整 `RETENTION_DAYS` 或把长周期查询切到 rollup
-## 隐私字段口径（C1 复核答复）
+## 隐私字段口径（C1）
 
-审计表 `grape_t_obs_track_audit.ip` 只存 IP 的 HMAC-SHA256 截断值（16 hex，不可逆），库内不落明文 IP。
+统一出口 `src/domains/insight/track/privacy.py`：**PBKDF2-HMAC-SHA256**（迭代 120000，见 §三；
+dklen 16 → 32 hex），密钥 `token.key_material("privacy")`（与设备令牌域隔离），
+密钥未配置时 fail-closed（写空串，绝不回落可逆哈希）。
 
-事件表 `grape_t_obs_track_event` 的 `user_id / org_id / device_id` 为**明文**，登记为例外，理由三条：
+| 字段 | 存储形态 | 说明 |
+|---|---|---|
+| `grape_t_obs_track_event.user_id / org_id` | 32 hex PBKDF2 伪名 | 确定性摘要（同值同摘要），按用户/组织去重与聚合口径不变；库内不可反推 |
+| `grape_t_obs_track_event.device_id` | 32 hex PBKDF2 伪名（列宽 VARCHAR(40)） | 同上；令牌绑定仍在内存用明文，落库即伪名 |
+| `grape_t_obs_track_event.ip_hash` / `grape_t_obs_track_audit.ip` | 16 hex PBKDF2 截断（64 位） | 只用于限流与排障的等值比较，不存明文 IP |
+| `grape_t_obs_track_audit.actor_user_id` | 32 hex PBKDF2 伪名 | 追责按「同值同摘要」比对，不回显明文 |
 
-1. 这三列是宿主业务标识（账号/组织/设备），不是凭据，明文是查询维度；做哈希会让「按用户看板」与去重口径同时失效。
-2. 写入面只有 insight 域，读面限于运维看板与排障查询，不出仓、不外发；导出与接口层不做自由文本透出。
-3. 生命周期与事件表一致（90 天保留 + 按 day 清理），到期即随事件行一并删除。
-
-未采用 PBKDF2 的原因：PBKDF2 是为**低熵口令**设计的慢哈希（迭代抬高单次成本）；此处输入是 IP，取值空间小且需要按请求高频计算，PBKDF2 既挡不住穷举（IPv4 全空间可离线枚举），又会让收数热路径付出迭代成本。用「服务端密钥 + HMAC-SHA256 + 截断」满足不可逆与去关联，且保持恒定开销；密钥缺失时 fail-closed（不写审计行）。
+**存量数据未回填**：改造前写入的 772 行（`user_id/org_id/device_id` 明文、`ip_hash` 为旧
+HMAC-SHA256 值）保留原样。就地改写属不可逆数据变更，需单独批准后按批次执行；
+新写入一律走伪名，查询侧不再按明文匹配历史行。
 
 ## 两个不进程契约的端点（A2 复核答复）
 

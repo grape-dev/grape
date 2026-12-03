@@ -19,8 +19,6 @@
 4. **全局 QPS 上限** + **队列水位分级降级**（80% 起匿名拒绝，100% 回 503）。
 5. 数值出处统一登记在 docs/track-ingest-budget.md（B2 口径：每个常量都能回到一行 rationale）。
 """
-import hashlib
-import hmac as _hmac
 import os
 import threading
 import time
@@ -32,7 +30,7 @@ from fastapi.responses import JSONResponse
 from src.api.deps import get_current_user_or_api_key
 from src.kernel.config import log
 
-from . import store, token
+from . import privacy, store, token
 from .validate import MAX_BODY, check_payload
 
 router = APIRouter(prefix="/api/track", tags=["track"])
@@ -159,15 +157,12 @@ def _client_ip(request: Request) -> str:
 
 
 def _ip_hash(request: Request) -> str:
-    """IP 的不可逆短哈希（C1：HMAC-SHA256，密钥缺失即空串，绝不回落明文盐）。
+    """IP 的不可逆伪名（C1：PBKDF2-HMAC-SHA256，密钥缺失即空串，绝不回落明文盐）。
 
-    无盐/固定盐的 sha256(ip) 在 IPv4 2^32 空间里可直接枚举反推；带密钥的 HMAC 让
-    「拿到库也反推不出 IP」。密钥缺失时返回空串（宁可不记，也不存可逆哈希）。
+    无盐/固定盐的 sha256(ip) 在 IPv4 2^32 空间里可直接枚举反推；PBKDF2 + 服务端密钥让
+    「拿到库也反推不出 IP」。口径与迭代数统一在 `privacy.py`，见 docs/track-ingest-budget.md §三。
     """
-    ip = _client_ip(request)
-    if not ip or not token.configured():
-        return ""
-    return _hmac.new(token.key_material("ip-hash"), ip.encode("utf-8"), hashlib.sha256).hexdigest()[:16]
+    return privacy.ip_ref(_client_ip(request))
 
 
 def _err(status: int, code: str, message: str = "", **extra) -> JSONResponse:

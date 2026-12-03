@@ -53,9 +53,9 @@ CREATE TABLE IF NOT EXISTS grape_t_obs_track_event (
     app_id       VARCHAR(32) NOT NULL DEFAULT '' COMMENT '应用标识，来自上报头 x-grape-app',
     app_version  VARCHAR(32) DEFAULT '' COMMENT '客户端版本号',
     channel      VARCHAR(16) DEFAULT '' COMMENT '来源渠道：web / desktop / cli',
-    user_id      VARCHAR(32) DEFAULT '' COMMENT '宿主内部用户ID（明文，例外口径见 docs/track-ingest-budget.md「隐私字段」），匿名通道为空',
-    org_id       VARCHAR(32) DEFAULT '' COMMENT '组织ID，匿名通道上报时为空',
-    device_id    VARCHAR(40) DEFAULT '' COMMENT '设备ID，客户端本地生成的随机标识（非硬件指纹）',
+    user_id      VARCHAR(32) DEFAULT '' COMMENT '宿主用户ID的PBKDF2伪名（32hex，不可反推，口径见 docs/track-ingest-budget.md「隐私字段」），匿名通道为空',
+    org_id       VARCHAR(32) DEFAULT '' COMMENT '组织ID的PBKDF2伪名（32hex），匿名通道上报时为空',
+    device_id    VARCHAR(40) DEFAULT '' COMMENT '设备ID的PBKDF2伪名（32hex，客户端原始值不入库）',
     session_id   VARCHAR(40) DEFAULT '' COMMENT '会话ID，一次访问一个',
     page_id      VARCHAR(48) DEFAULT '' COMMENT '页面或面板标识，pageview 类事件必填',
     repo_dim_id  VARCHAR(36) DEFAULT '' COMMENT '仓库维度ID（UUID），指向 grape_t_obs_track_dim_repo，空串=未关联仓库',
@@ -65,7 +65,7 @@ CREATE TABLE IF NOT EXISTS grape_t_obs_track_event (
     sample_rate  REAL NOT NULL DEFAULT 1 COMMENT '采样率，1表示未采样；小于1表示按比例保留',
     client_ts    BIGINT NOT NULL DEFAULT 0 COMMENT '客户端时间戳（毫秒），与服务器时间偏差超过7天会被钳制',
     server_ts    TEXT DEFAULT (datetime('now')) COMMENT '服务端接收时间',
-    ip_hash      VARCHAR(16) DEFAULT '' COMMENT '客户端IP的短哈希（HMAC），用于限流与排障，不存明文IP',
+    ip_hash      VARCHAR(16) DEFAULT '' COMMENT '客户端IP的PBKDF2伪名（16hex），用于限流与排障，不存明文IP',
     source       VARCHAR(16) NOT NULL DEFAULT 'client' COMMENT '来源：client 客户端自采 / server 服务端补采',
     UNIQUE (event_id)
 )
@@ -146,9 +146,9 @@ _OBS_TRACK_AUDIT_DDL_MYSQL = """
 CREATE TABLE IF NOT EXISTS grape_t_obs_track_audit (
     id            VARCHAR(36) PRIMARY KEY COMMENT '主键，应用侧生成的 UUID4，禁自增',
     event_type    VARCHAR(48) NOT NULL DEFAULT '' COMMENT '审计事件类型，如 device_token_issued',
-    actor_user_id VARCHAR(32) DEFAULT '' COMMENT '操作者（宿主）用户ID',
+    actor_user_id VARCHAR(32) DEFAULT '' COMMENT '操作者（宿主）用户ID的PBKDF2伪名（32hex）',
     app_id        VARCHAR(32) DEFAULT '' COMMENT '应用标识',
-    device_id     VARCHAR(40) DEFAULT '' COMMENT '被签发令牌的设备ID',
+    device_id     VARCHAR(40) DEFAULT '' COMMENT '被签发令牌的设备ID的PBKDF2伪名（32hex）',
     ip            VARCHAR(64) DEFAULT '' COMMENT '来源IP的 HMAC-SHA256 截断值（16 hex，不可逆；禁存明文IP）',
     detail_json   TEXT DEFAULT '' COMMENT '附加信息JSON，禁含令牌/正文/内网地址',
     created_at    TEXT DEFAULT (datetime('now')) COMMENT '记录时间'

@@ -14,7 +14,7 @@ from fastapi.testclient import TestClient
 
 from src.api.deps import get_current_user_or_api_key
 from src.domains.insight.migrations.track_obs_tables import ensure_track_tables
-from src.domains.insight.track import routes, store, token
+from src.domains.insight.track import privacy, routes, store, token
 from src.domains.insight.track import validate as val
 from src.kernel.session_manager import db, db_lock
 
@@ -70,12 +70,13 @@ def test_device_token_binds_app_and_is_audited(monkeypatch):
     bad, why2, _ = token.verify(issued, device, "other-app")
     assert not bad and why2 == "app_mismatch", why2
 
-    # C3：审计表里有这一行，且不含令牌本身
+    # C3：审计表里有这一行，且不含令牌本身（C1：actor/device 落库为 PBKDF2 伪名）
     with db_lock:
         row = db.execute(
             "SELECT event_type, actor_user_id, app_id, device_id, detail_json, ip "
-            "FROM grape_t_obs_track_audit WHERE device_id=?", (device,)).fetchone()
-    assert row and row[0] == "device_token_issued" and row[1] == "u-a9" and row[2] == APP_ID
+            "FROM grape_t_obs_track_audit WHERE device_id=?", (privacy.device_ref(device),)).fetchone()
+    assert row and row[0] == "device_token_issued" and row[1] == privacy.user_ref("u-a9") and row[2] == APP_ID
+    assert device not in str(row[3]), "审计里不能落明文 device_id"
     assert issued not in (row[4] or ""), "审计里不能落令牌本身"
     # C1：审计里的 ip 只许是空串或 HMAC 截断值（16 hex），绝不允许明文 IP
     ip = row[5] or ""
