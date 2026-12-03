@@ -4370,28 +4370,50 @@ def _patch_issue_body_by_card(api_token: str, owner: str, repo: str, issue_num: 
 
 
 def _issue_body_patch_writer(provider: str):
-    """按平台卡能力位选 Issue 正文写链（不出现平台名字面分支）。
+    """按平台卡选择 Issue 正文写链（不出现平台名字面分支）。
 
-    - 有卡（gitee/gitcode/github/gitlab 及任何新接入平台）→ ``_patch_issue_body_by_card``：
-      ``update_issue_body`` 已按 ``dialect``/``issue_write_form`` 覆盖 owner_param 的
-      form+title、GitLab 的 ``description``、GitHub/GitCode 的 JSON；
-    - 无卡或未知平台 → 保留 ``_patch_issue_body``（GitCode 历史写链，与基线一致，
-      不新增失败面；``_patch_github_issue_body`` 同为其兼容入口）。
+    - 有卡 → 卡驱动写链 ``_patch_issue_body_by_card``（``update_issue_body`` 按
+      ``dialect``/``issue_write_form`` 派生 form+title / description / JSON）；
+    - **已知平台但取卡失败**（卡被降级或装配抛错）→ 抛错，交调用方既有
+      ``patch issue body failed`` WARNING 分支。绝不回落到 GitCode 主机：那会把
+      Gitee/GitHub/GitLab 仓的 marker 连同别的平台 token 写到 gitcode.com；
+    - 真正未知平台（无卡且不在已知平台名单）→ ``_patch_issue_body``（GitCode 历史
+      写链，保持基线行为）。
     """
     card = None
+    _card_error = None
     try:
         from src.domains.runtime.vcs.platform_card import get_platform_card
         card = get_platform_card(provider)
     except Exception as _e:
-        log.warning(f"_issue_body_patch_writer: platform card unavailable for {provider!r} ({_e!r})")
+        _card_error = _e
+        log.warning(f"_issue_body_patch_writer: platform card lookup failed for "
+                    f"{provider!r}: {_e!r}")
     if card is not None:
         from functools import partial
         return partial(_patch_issue_body_by_card, provider=provider)
+    _known = False
+    try:
+        from src.domains.runtime.vcs.platform_card import known_vcs_platforms
+        _known = provider in set(known_vcs_platforms())
+    except Exception as _e:
+        log.warning(f"_issue_body_patch_writer: known platform lookup failed: {_e!r}")
+    if _known:
+        raise RuntimeError(
+            f"issue body patch: platform card unavailable for known platform {provider!r}"
+            + (f" ({_card_error!r})" if _card_error is not None else ""))
     return _patch_issue_body
+
 
 def _patch_github_issue_body(api_token: str, owner: str, repo: str, issue_num: int, body_text: str,
                              repo_key: str = ""):
-    """PATCH Issue body（GitHub 版）。"""
+    """PATCH Issue body（GitHub 版）。
+
+    仅保留为**测试/历史兼容**入口（``test_issue_453_outbound_ledger`` 直调）；
+    生产写链已统一收敛到 ``_patch_issue_body_by_card``（经
+    ``VcsApiClient.update_issue_body`` 按卡派生形态），这里不再被
+    ``_issue_body_patch_writer`` 选中。
+    """
     from src.domains.mgmt.public import _github_req
     _out = _github_req("PATCH", f"https://api.github.com/repos/{owner}/{repo}/issues/{issue_num}",
                        api_token, {"body": body_text})
@@ -5613,9 +5635,9 @@ async def create_task_via_issue(body: TaskCreateBody, user: dict = Depends(get_c
         try:
             _marker = "\n\n---\n[multi-task-mode] 本任务启用多任务模式，将由 Issue Agent 自动判断是否拆分为子任务执行。"
             # Issue #3349：PATCH 是同步 VCS 调用，卸载到工作线程（否则多任务模式建单同样阻塞事件循环）
-            # A5/M-1（架构守护 PR #2854）：写链按平台卡能力位分派，不再出现平台名字面分支——
-            # owner_param（Gitee 系 v5）→ 卡驱动 form + title + repo；token_header（GitHub）
-            # → Issue #343 bot token 写链；其余（GitCode）→ repo_path + query token 写链。
+            # A5/M-1（架构守护 PR #2854）：写链按平台卡分派，无平台名字面分支——
+            # 有卡 → 卡驱动写链（按卡派生 form/JSON/description）；无卡且未知平台 → GitCode 历史写链；
+            # 已知平台取卡失败 → 抛错（不回落到 GitCode 主机），由下方 WARNING 分支留痕。
             _patch_writer = _issue_body_patch_writer(_provider)
             await asyncio.to_thread(
                 _patch_writer, api_token, owner, rname, issue_num,

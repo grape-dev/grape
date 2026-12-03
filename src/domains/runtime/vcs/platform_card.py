@@ -1164,6 +1164,21 @@ def list_vcs_platforms() -> list[str]:
     return sorted(_CACHE.keys())
 
 
+def known_vcs_platforms() -> list[str]:
+    """已知平台名单（内置卡 + 当前生效卡）。
+
+    卡装配降级时 ``_CACHE`` 可能为空，但内置卡名单仍是「这个平台我们认识」的
+    唯一事实来源——调用方用它区分「未知平台（本当回落）」与「已知平台取卡失败
+    （通道坏了，不能把写请求改投别的平台）」。
+    """
+    try:
+        loaded = list_vcs_platforms()
+    except Exception as e:
+        log.warning(f"known_vcs_platforms: list_vcs_platforms failed: {e!r}")
+        loaded = []
+    return sorted(set(_DEFAULT_CARDS_RAW) | set(loaded))
+
+
 def display_name_for_repo_key(repo_key: str) -> str:
     """S76/D51：平台展示名按 repo_key 前缀取卡 name（无卡回退存量二分
     默认——裸键=gitcode）。替代 chat/IM 展示层的 "GitHub"/"GitCode" 字面

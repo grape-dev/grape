@@ -363,3 +363,65 @@ def test_gitlab_body_patch_via_card_uses_description(monkeypatch):
     url, _method, data, _headers = puts[0]
     assert "/projects/grp%2Fproj/issues/7" in url, url
     assert data == {"description": "new body"}
+
+
+def test_writer_raises_for_known_platform_without_card(monkeypatch):
+    """已知平台取卡失败（降级/异常）→ 抛错，绝不能回落到 GitCode 主机写链。"""
+    from src.domains.runtime import issues_center as ic
+    import src.domains.runtime.vcs.platform_card as platform_card
+
+    monkeypatch.setattr(platform_card, "get_platform_card", lambda p: None)
+    monkeypatch.setattr(platform_card, "known_vcs_platforms",
+                        lambda: ["gitcode", "gitee", "github", "gitlab"], raising=False)
+    with pytest.raises(RuntimeError) as exc:
+        ic._issue_body_patch_writer("gitee")
+    assert "known platform" in str(exc.value), exc.value
+
+
+def test_writer_raises_when_card_lookup_fails_for_known_platform(monkeypatch):
+    """取卡抛异常 + 已知平台 → 同样抛错（不得把别的平台 token 写入 gitcode.com）。"""
+    from src.domains.runtime import issues_center as ic
+    import src.domains.runtime.vcs.platform_card as platform_card
+
+    def _boom(provider):
+        raise RuntimeError("card build failed")
+
+    monkeypatch.setattr(platform_card, "get_platform_card", _boom)
+    monkeypatch.setattr(platform_card, "known_vcs_platforms", lambda: ["gitee"], raising=False)
+    with pytest.raises(RuntimeError) as exc:
+        ic._issue_body_patch_writer("gitee")
+    assert "card build failed" in str(exc.value), exc.value
+
+
+def test_writer_falls_back_only_for_unknown_platform(monkeypatch):
+    """真正未知平台（无卡 + 不在已知名单）才回落 GitCode 历史写链。"""
+    from src.domains.runtime import issues_center as ic
+    import src.domains.runtime.vcs.platform_card as platform_card
+
+    monkeypatch.setattr(platform_card, "get_platform_card", lambda p: None)
+    monkeypatch.setattr(platform_card, "known_vcs_platforms", lambda: ["gitee"], raising=False)
+    assert ic._issue_body_patch_writer("mystery-vcs") is ic._patch_issue_body
+
+    def _boom(provider):
+        raise RuntimeError("card build failed")
+
+    monkeypatch.setattr(platform_card, "get_platform_card", _boom)
+    assert ic._issue_body_patch_writer("mystery-vcs") is ic._patch_issue_body
+
+
+def test_build_canonical_logs_card_lookup_failure(monkeypatch, caplog):
+    """canonical 取卡异常也要留痕（与 _internal_issue_trigger_contract 同口径）。"""
+    import logging
+
+    from src.domains.runtime.vcs import canonical
+    import src.domains.runtime.vcs.platform_card as platform_card
+
+    def _boom(provider):
+        raise RuntimeError("card boom")
+
+    monkeypatch.setattr(platform_card, "get_platform_card", _boom)
+    with caplog.at_level(logging.WARNING):
+        canonical.build_canonical("gitee", {"type": "issue_opened", "payload": {}},
+                                  raw_action="open")
+    assert any("no usable platform card" in r.getMessage() for r in caplog.records), \
+        [r.getMessage() for r in caplog.records]

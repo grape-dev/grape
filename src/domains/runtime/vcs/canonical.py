@@ -126,6 +126,15 @@ def _event_family(event_type: str) -> str:
     return ""
 
 
+# canonical_object_family 的单一枚举：PR 族对外只写 "pr"（消费方 `resolve_issue_id`
+# 等只按 "pr" 判定）。动作词表族键仍用 _event_family 的 "pull_request"，两者不混用。
+_OBJECT_FAMILY_NAMES = {"pull_request": "pr", "issue": "issue"}
+
+
+def _object_family_name(family: str) -> str:
+    return _OBJECT_FAMILY_NAMES.get(family, family)
+
+
 def _resolve_object_family(payload: dict, specs) -> str:
     """对象族判定：命中声明路径（存在/值相等）→ pr；未命中 → 空串。
 
@@ -204,7 +213,19 @@ def build_canonical(provider: str, evt: dict, raw_action: str = "",
         try:
             from src.domains.runtime.vcs.platform_card import get_platform_card
             card = get_platform_card(provider)
-        except Exception:
+        except (ImportError, AttributeError) as e:
+            # 代码不一致（模块/符号缺失）——与「该平台没建卡」不是一类
+            from src.kernel.config import log
+            log.warning(f"canonicalize_event: platform card code mismatch for "
+                        f"provider={provider!r} ({type(e).__name__}: {e!r}); "
+                        f"continuing with empty declarations")
+            card = None
+        except Exception as e:
+            # 预期面：未登记/未建卡的 provider（按空声明继续归一化）
+            from src.kernel.config import log
+            log.warning(f"canonicalize_event: no usable platform card for "
+                        f"provider={provider!r} ({type(e).__name__}: {e!r}); "
+                        f"continuing with empty declarations")
             card = None
     decl = _card_declarations(card)
 
@@ -217,7 +238,7 @@ def build_canonical(provider: str, evt: dict, raw_action: str = "",
     if event_type == ISSUE_COMMENT and object_family == "pr":
         event_type = PR_COMMENT
     if not object_family:
-        object_family = _event_family(event_type)
+        object_family = _object_family_name(_event_family(event_type))
 
     canonical_body = first_path(payload, decl["webhook_body_paths"])
     canonical_content_key = first_path(payload, decl["webhook_content_key_paths"])

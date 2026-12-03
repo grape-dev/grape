@@ -9,6 +9,8 @@
 - **D1**：平台卡新增五个声明位 `webhook_action_map` / `webhook_body_paths` /
   `webhook_content_key_paths` / `webhook_redact_keys` / `webhook_object_family_paths`；
   Builder 校验值域（未知事件类型整卡拒绝），四张卡各跑 `get_platform_card()` 自检。
+  注：`webhook_redact_keys` 本批只做声明位与落库（模型/DDL/卡），**消费点由 C2 批次接线**；
+  接线前它不产生脱敏效果，运维不要依赖该声明判断「已脱敏」。
 - **D2**：`vcs/canonical.py` 统一产出 `canonical_event` / `canonical_action` /
   `canonical_content_key` / `canonical_body` / `canonical_object_family`；四个归一化入口
   都经同一出口写 `_raw_action`。A1–A5 的方言/对象族/正文/写侧改动由卡数据 + canonical 出口承接。

@@ -320,3 +320,15 @@ def test_gitlab_merged_mr_follow_up_action_is_not_merged():
     }, "Merge Request Hook")
     assert evt["type"] != "pull_request_merged"
     assert evt["canonical_action"] != "merge"
+
+
+def test_object_family_fallback_uses_single_enum():
+    """I3：无声明位命中时按事件类型兜底，PR 族也必须写 ``pr``（消费方只认它）。"""
+    from src.domains.runtime.vcs import canonical
+
+    pr_evt = canonical.build_canonical("not-a-platform", {"type": "pull_request_updated", "payload": {}})
+    assert pr_evt["canonical_object_family"] == "pr", pr_evt["canonical_object_family"]
+    issue_evt = canonical.build_canonical("not-a-platform", {"type": "issue_opened", "payload": {}})
+    assert issue_evt["canonical_object_family"] == "issue", issue_evt["canonical_object_family"]
+    push_evt = canonical.build_canonical("not-a-platform", {"type": "push", "payload": {}})
+    assert push_evt["canonical_object_family"] == "", push_evt["canonical_object_family"]
