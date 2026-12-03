@@ -5772,6 +5772,35 @@ def _scene_pool_gate(scene_id: str, agent_type: str, repo_key: str = "",
                     "pool_engine_source": _src.get("pool_engine_source", "")}, None
 
 
+def _mark_scene_recommend_event(seq) -> bool:
+    """回填「本事件是智能推荐派发」的标记到事件 payload。
+
+    智能推荐任务（issue_opened 无显式场景 → vod 判定 scene_id）的交接不由 agent
+    完成：任务收尾后平台在 `_redispatch_vod_after_recommend` 里补建 a2a_event。
+    handoff guard 若按普通节点要求 agent 交棒，判定时事件通常还没落库（实测差
+    0.9~2 秒），每一单都会误报未交接。标记落库后 guard 直接按「平台代交棒」跳过；
+    推荐完成但始终没有重派的异常仍由巡检确认窗（10 分钟）兜底。
+
+    回填失败只留痕，不影响派发（与 `_land_scene_missing_payload` 同口径）。
+    """
+    try:
+        _seq = int(seq or 0)
+    except (TypeError, ValueError):
+        return False
+    if _seq <= 0:
+        return False
+    try:
+        from src.domains.runtime.event_store import merge_event_payload
+
+        ok = merge_event_payload(_seq, {"scene_recommend": True})
+        if not ok:
+            log.warning(f"Pipeline: land scene_recommend payload skipped seq={_seq}")
+        return bool(ok)
+    except Exception as _e:  # noqa: BLE001 - 只影响 guard 跳过判定，最坏退回旧行为
+        log.warning(f"Pipeline: land scene_recommend payload failed seq={_seq}: {_e}")
+        return False
+
+
 def _land_scene_missing_payload(seq, repo_key: str, scene_id: str, agent_type: str) -> bool:
     """Issue #3790：把 scene_missing 结构化来源回填到派发事件 payload。
 
@@ -5856,6 +5885,11 @@ def _enqueue_pipeline_task(repo_key, seq, agent_type, backend, skill_name, evt,
     payload，供事件中心按字段筛选。`scene_id` 为可选显式场景（A2A/事件驱动 evt
     可能不带 scene_id 键），用于 payload 回填时补齐事件中心筛选维度。
     """
+    # 智能推荐任务：交棒由平台在任务结束后补建 a2a_event（_redispatch_vod_after_recommend），
+    # agent 本身没有交接动作。把标记回填到派发事件 payload，handoff guard 据此跳过交接义务，
+    # 避免「流结束瞬间事件还没落库」造成的必然误报（课题：智能推荐任务误报未交接）。
+    if is_scene_recommend:
+        _mark_scene_recommend_event(seq)
     # Issue #657/#1758：派发前统一 scope 门禁（单一判官）。
     # 所有派发路径（issue / PR 订阅 / fallback / vod / 订阅）都经由本函数入队，
     # 在此兜底校验；arch 移植版只搬了 _evaluate_skill_scope/_fail_skill_resolve_event

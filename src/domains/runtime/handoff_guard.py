@@ -13,6 +13,10 @@
   `handoff='complete'` / `next='done'` 的末节点**不要求**交接——`auto_finalize`
   会自己收尾；若要求它挂 `pending_review`，自动结单首判即 `noop:pending_review`，
   全平台自动结单会大面积失效（这是本功能最大的影响面红线）。
+- **智能推荐任务不要求交接**：源事件 payload 带 `scene_recommend` 时，交棒由平台
+  在任务收尾后补建 a2a_event（`_redispatch_vod_after_recommend`），agent 没有
+  交接动作。按普通节点判会在流结束瞬间必然缺失（事件晚约 1 秒落库）→ 每单误报。
+  跳过只作用于 agent 侧义务，推荐后始终没有重派的异常仍由巡检确认窗兜底。
 - **出口（满足任一即算交接完成）**：
   1. `a2a`：本任务源事件之后，同 issue 出现 `a2a_event` / `cross_scene_handoff`
      事件（排队态 `status=queued` 也是事件行，算已交）；
@@ -37,6 +41,7 @@
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 from src.kernel.config import log
@@ -144,6 +149,34 @@ def _handoff_event_exists(repo_key: str, ident: str, event_seq: int) -> bool:
             )
             return c.fetchone() is not None
     return False
+
+
+def _scene_recommend_event(repo_key: str, event_seq: int) -> bool:
+    """本任务的源事件是否是智能推荐派发（平台代交棒，agent 无交接义务）。
+
+    智能推荐任务只负责判定 scene_id，任务收尾后平台在
+    `_redispatch_vod_after_recommend` 里补建 a2a_event。要求 agent 自己交棒会在
+    流结束那一刻必然缺失（事件通常晚约 1 秒落库），即每单固定误报。
+    推荐完成但始终没有重派的异常仍由巡检确认窗兜底，这里只跳过 agent 侧义务。
+    """
+    if event_seq <= 0:
+        return False
+    try:
+        db, lock = _rt()
+        with lock:
+            c = db.cursor()
+            c.execute("SELECT payload FROM events WHERE repo_key=? AND seq=?",
+                      (repo_key, int(event_seq)))
+            row = c.fetchone()
+        raw = row[0] if row else None
+        if not raw:
+            return False
+        payload = json.loads(raw) if isinstance(raw, str) else raw
+        return bool(isinstance(payload, dict) and payload.get("scene_recommend"))
+    except Exception as e:  # noqa: BLE001 - 读不到标记按旧口径判定（不静默放宽）
+        log.warning(f"[handoff-guard] scene_recommend flag read failed "
+                    f"repo={repo_key} seq={event_seq}: {e}")
+        return False
 
 
 def _parse_dt_safe(value):
@@ -271,6 +304,13 @@ def check_task_handoff(task: dict, *, event_seq: int | None = None) -> dict:
             report["reason"] = f"issue_waiting:{status}"
             return report
 
+        seq = int(event_seq if event_seq is not None
+                  else (task.get("event_seq") or 0) or 0)
+        if _scene_recommend_event(repo_key, seq):
+            # 智能推荐任务：交棒由平台在任务收尾后补建（见 _scene_recommend_event）。
+            report["reason"] = "scene_recommend_platform_handoff"
+            return report
+
         node = resolve_node(repo_key, scene_id, agent_type)
         if not node:
             report["reason"] = "node_unresolved"
@@ -281,8 +321,6 @@ def check_task_handoff(task: dict, *, event_seq: int | None = None) -> dict:
             return report
         report["target_agent"] = target_agent
 
-        seq = int(event_seq if event_seq is not None
-                  else (task.get("event_seq") or 0) or 0)
         if _handoff_event_exists(repo_key, ident, seq):
             report["status"] = STATUS_OK
             report["reason"] = "a2a_event"
