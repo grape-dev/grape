@@ -577,6 +577,9 @@ EXPECTED_PUBLIC = {
     "gitrepo_issues_comments_get": ("get", "/api/git-repo/{owner}/{repo}/issues/{number}/comments/{comment_id}"),
     "repos_default_scene_set": ("put", "/api/repos/{owner}/{repo}/default-scene"),
     "scenes_node_skill_set": ("patch", "/api/scenes/{scene_id}/nodes/{node_id}/skill"),
+    # —— Issue #5461：场景节点插件配置 ——
+    "scenes_plugins_for_agent": ("get", "/api/scenes/plugins/{agent_type}"),
+    "scenes_node_plugins_set": ("patch", "/api/scenes/{scene_id}/nodes/{node_id}/plugins"),
 }
 
 # 内部（会话认证）或管理类端点，不应出现在契约

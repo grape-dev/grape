@@ -123,8 +123,10 @@ def test_patch_node_plugins_writes_back_and_audits(monkeypatch):
 
     monkeypatch.setattr(scenes, "_resolve_repo_key", lambda repo: _REPO)
     monkeypatch.setattr(deps, "check_repo_access", lambda user, repo_key: None)
-    monkeypatch.setattr(pipeline_config, "_query_scene_by_id",
-                        lambda scene_id, repo_key="": {"id": scene_id, "nodes": nodes})
+    def _read_scene(scene_id, repo_key=""):
+        return {"id": scene_id, "nodes": captured.get("nodes", nodes)}
+
+    monkeypatch.setattr(pipeline_config, "_query_scene_by_id", _read_scene)
     monkeypatch.setattr(pipeline_config, "invalidate_scene_cache", lambda: None)
 
     def _update(scene_id=None, repo_key=None, nodes=None, **kw):

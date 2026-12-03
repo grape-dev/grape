@@ -1443,6 +1443,8 @@ def apply_market_scene(market_id: int, user: dict = Depends(require_no_session_t
     # Issue #4041：市场模板里的个人技能不跨仓携带——剥离为 skill_pending 并在回执列出。
     _stripped_personal = _strip_personal_skills(
         nodes, repo_key, f"market:{market_id}")
+    _strip_personal_plugins(nodes, repo_key, f"market:{market_id}",
+                            user.get("id") or "")
 
     # Issue #1758：应用市场模板前复核技能 scope——repo 级场景**按名**引用 user
     # 技能一律拒绝（含创建者本人），显式有效 skill_id 已在上一步剥离。
@@ -1816,6 +1818,8 @@ async def experience_market_scene(market_id: int, user: dict = Depends(require_n
     # Issue #4041：体验市场模板同样不携带他人个人技能，剥离回执随响应返回。
     _stripped_personal = _strip_personal_skills(
         nodes, experience_repo_key, f"market:{market_id}")
+    _strip_personal_plugins(nodes, experience_repo_key, f"market:{market_id}",
+                            user.get("id") or "")
     nodes_json_str = json.dumps(nodes, ensure_ascii=False)
 
     # display_name 查重：仓库内不能有同名场景（排除自己）
@@ -2786,6 +2790,100 @@ def list_skills_for_agent(agent_type: str, user: dict = Depends(get_current_user
         skills.append({"skill_id": r[0], "skill_name": r[1], "display_name": r[2] or r[1], "scope": r[3], "owner_id": r[4] or "", "description": r[5] or "", "agent_type": r[6] or ""})
     return {"skills": skills, "total": total}
 
+
+@router.get("/plugins/{agent_type}", operation_id="scenes_plugins_for_agent",
+            summary="List plugins for agent type",
+            description=("Issue #5461: selectable plugins for a scene node (search + scope filter). "
+                         "Each item exposes (plugin_name, scope) as the unique selection key plus "
+                         "`installed` (registered server-side). scope=installed marks registry-only "
+                         "plugins; official/repo/user follow the plugin market visibility rules."))
+def list_plugins_for_agent(agent_type: str, user: dict = Depends(get_current_user_or_api_key),
+                           q: str = "", scope: str = "", repo: str = ""):
+    """返回场景节点可配置的插件候选（已安装 / 官方 / 仓库 / 个人四档聚合）。
+
+    选择键契约（对标技能端点 Issue #978）：``(plugin_name, scope)`` 唯一；
+    同名插件可能同时存在于 official/repo/user 三档，前端不得只用 plugin_name 作键。
+    ``installed`` 表示服务端 C1 插件注册表已登记（复用于保存时引导安装）。
+    """
+    from src.kernel.session_manager import db, db_lock
+    repo_key = _resolve_scene_repo_key(repo or "", user)
+    user_id = str(user.get("id") or "")
+    plugins = []
+    seen = set()
+
+    try:
+        with db_lock:
+            _cur = db.execute(
+                "SELECT name, display_name, description, scope, owner_id FROM grape_t_plugin "
+                "WHERE status='active' AND (scope='official' OR "
+                "(scope='repo' AND owner_id=?) OR (scope='user' AND owner_id=?))",
+                (repo_key, user_id))
+            rows = [tuple(r) for r in _cur]
+    except Exception as _e:  # noqa: BLE001 - 市场读失败降级到注册表清单
+        log.warning(f"scenes_plugins_for_agent: market query failed: {_e}")
+        rows = []
+    for r in rows or []:
+        name = r[0] or ""
+        if not name:
+            continue
+        key = (name, r[3] or "official")
+        if key in seen:
+            continue
+        seen.add(key)
+        plugins.append({
+            "plugin_name": name, "name": name,
+            "display_name": r[1] or name,
+            "description": r[2] or "",
+            "scope": r[3] or "official",
+            "owner_id": r[4] or "",
+            "installed": False,
+            "agent_type": agent_type or "",
+        })
+
+    try:
+        from src.domains.mgmt.plugins.registry import list_plugins as _list_installed
+        installed = {p.get("name"): p for p in (_list_installed() or []) if p.get("name")}
+    except Exception as _e:  # noqa: BLE001
+        log.warning(f"scenes_plugins_for_agent: registry query failed: {_e}")
+        installed = {}
+    for p in plugins:
+        _row = installed.get(p["plugin_name"])
+        if _row:
+            p["installed"] = True
+            if not p.get("display_name") or p["display_name"] == p["plugin_name"]:
+                p["display_name"] = _row.get("display_name") or p["display_name"]
+    for name, p in installed.items():
+        if any(x["plugin_name"] == name for x in plugins):
+            continue
+        plugins.append({
+            "plugin_name": name, "name": name,
+            "display_name": p.get("display_name") or name,
+            "description": p.get("description") or "",
+            "scope": "installed", "owner_id": "",
+            "installed": True, "agent_type": agent_type or "",
+        })
+
+    try:
+        from src.domains.mgmt.plugins.resolver import get_agent_plugins
+        _defaults = set(get_agent_plugins((agent_type or "").strip().lower()))
+    except Exception:  # noqa: BLE001
+        _defaults = set()
+    for p in plugins:
+        p["agent_default"] = p["plugin_name"] in _defaults
+
+    _q = (q or "").strip().lower()
+    _scope = (scope or "").strip()
+    if _q:
+        plugins = [p for p in plugins
+                   if _q in " ".join([p["plugin_name"], p["display_name"],
+                                      p["description"]]).lower()]
+    if _scope:
+        plugins = [p for p in plugins if p["scope"] == _scope]
+    order = {"installed": 0, "official": 1, "repo": 2, "user": 3}
+    plugins.sort(key=lambda p: (order.get(p["scope"], 9), p["plugin_name"]))
+    return {"plugins": plugins, "total": len(plugins)}
+
+
 class SceneNodeInput(BaseModel):
     id: str
     tag: str = ""
@@ -3218,6 +3316,8 @@ def create_scene(body: CreateSceneRequest, user: dict = Depends(require_no_sessi
 
     # Issue #1758: 保存即拦截——repo 级场景**按名**引用 user 技能一律拒绝（含创建者本人）→ 400
     _validate_scene_skill_scope(nodes_json, repo_key)
+    # Issue #5461：插件 scope 判官（user 档需显式确认；未安装降级 plugin_pending）
+    _validate_scene_plugin_scope(nodes_json, repo_key, user_id=user.get("id") or "")
 
     scene_id = body.scene_id or str(uuid.uuid4())
     # Issue #3789：解析并固化节点 skill_id（派发以 id 为权威，消除名字降级告警）
@@ -3438,6 +3538,8 @@ def copy_scene(scene_id: str, body: CopySceneRequest | None = None,
 
     # Issue #4041：复制即剥离个人技能为 skill_pending（显式 id 也不带走；同仓复制同口径）。
     cleared_skills = _strip_personal_skills(nodes, repo_key, f"copy:{scene_id}")
+    cleared_plugins = _strip_personal_plugins(nodes, repo_key, f"copy:{scene_id}",
+                                              user.get("id") or "")
 
     # 技能：复用 arch 侧既有 scope 判官（_collect_scene_skill_scope_violations，repo 场景口径），
     # 冲突节点保留原名到 skill_pending，复制不中断（不再自建第二份判定）
@@ -3718,6 +3820,8 @@ def update_scene(scene_id: str, body: UpdateSceneRequest, user: dict = Depends(r
     # Issue #1758: 保存即拦截——repo 级场景**按名**引用 user 技能一律拒绝（含创建者本人）→ 400
     if repo_key and body.nodes:
         _validate_scene_skill_scope(_update_nodes, repo_key)
+        # Issue #5461：插件 scope 判官（user 档需显式确认；未安装降级 plugin_pending）
+        _validate_scene_plugin_scope(_update_nodes, repo_key, user_id=user.get("id") or "")
         # Issue #3789：保存时解析并固化 skill_id（派发以 id 为权威）
         _persist_scene_skill_ids(_update_nodes, repo_key, scene_id)
         _audit_scene_user_skill_bindings(_update_nodes, repo_key, scene_id, user, request)
@@ -3800,6 +3904,70 @@ def _project_scene_scope_violation(v: dict) -> dict:
     """对外 violations[] 的唯一裁剪点（Issue #1564）：去掉内部 owner_id 等字段。"""
     return {k: v[k] for k in _SCENE_SCOPE_VIOLATION_FIELDS}
 
+def _project_scene_plugin_violation(v: dict) -> dict:
+    """Issue #5461：插件 scope violations[] 对外裁剪（字段与技能侧同构）。"""
+    fields = ("node_id", "node_tag", "plugin", "actual_scope", "expected_scope")
+    return {k: v[k] for k in fields}
+
+
+def _collect_scene_plugin_scope_violations(nodes: list, repo_key: str,
+                                           expected_scope: str = "repo",
+                                           user_id: str | int = "") -> list:
+    """Issue #5461：收集节点插件 scope 冲突，同时同步 plugin_pending 降级标记。
+
+    判定统一走单一判官 ``scene_plugin_scope.evaluate``：
+    - repo 场景按名引用 user 档插件 → 冲突（400）；
+    - 显式确认标记（node.plugin_user_confirmed / 条目 confirmed）→ 放行；
+    - 未安装/不在市场 → 降级 ``plugin_pending``，不阻塞保存。
+    """
+    from src.api.scene_plugin_scope import evaluate, sync_plugin_pending
+    violations = []
+    for node in nodes or []:
+        if not isinstance(node, dict):
+            continue
+        for entry in (node.get("plugins") or []):
+            result = evaluate(entry, repo_key, expected_scope or "repo",
+                              node=node, user_id=user_id)
+            sync_plugin_pending(node, result)
+            if result["ok"]:
+                continue
+            violations.append({
+                "node_id": node.get("id") or node.get("tag") or "",
+                "node_tag": node.get("tag") or node.get("id") or "",
+                "plugin": result.get("plugin") or "",
+                "actual_scope": result.get("actual_scope") or "",
+                "expected_scope": result.get("expected_scope") or expected_scope,
+                "owner_id": result.get("owner_id") or "",
+                "reason": result.get("reason") or "",
+                "source": result.get("source") or "",
+            })
+    return violations
+
+
+def _validate_scene_plugin_scope(nodes: list, repo_key: str,
+                                 expected_scope: str = "repo",
+                                 user_id: str | int = "") -> None:
+    """Issue #5461：保存/应用前插件 scope 校验；冲突抛 HTTPException(400)。"""
+    violations = _collect_scene_plugin_scope_violations(
+        nodes, repo_key, expected_scope=expected_scope, user_id=user_id)
+    if not violations:
+        return
+    _msgs = [f"节点 {v['node_tag']} 引用插件 '{v['plugin']}' scope 不匹配："
+             f"插件 scope={v['actual_scope'] or '-'}，场景 scope="
+             f"{v['expected_scope'] or 'repo'}（{v['reason']}）"
+             for v in violations]
+    _first = violations[0]
+    raise HTTPException(status_code=400, detail={
+        "code": 400,
+        "message": "；".join(_msgs),
+        "plugin": _first["plugin"],
+        "actual_scope": _first["actual_scope"],
+        "expected_scope": _first["expected_scope"],
+        "plugin_scope": _first["actual_scope"],
+        "scene_scope": _first["expected_scope"],
+        "violations": [_project_scene_plugin_violation(v) for v in violations],
+    })
+
 def _strip_personal_skills(nodes: list, repo_key: str,
                            scene_id: str = "") -> list:
     """Issue #4041：复制/市场应用/体验前剥离 user 档个人技能节点。
@@ -3846,6 +4014,48 @@ def _strip_personal_skills(nodes: list, repo_key: str,
             node["skill_display_name"] = ""
         stripped.append({"node_id": _tag, "skill": _orig,
                          "owner": (result or {}).get("owner_id") or ""})
+    return stripped
+
+
+def _strip_personal_plugins(nodes: list, repo_key: str, scene_id: str = "",
+                           user_id: str | int = "") -> list:
+    """Issue #5461：复制/应用/体验前剥离 user 档个人插件（对标 _strip_personal_skills）。
+
+    跨仓库搬运场景时个人插件不可移植：从节点 ``plugins`` 移除并写入
+    ``plugin_pending``（待目标仓库重新选择/安装），判定走单一判官
+    ``scene_plugin_scope.evaluate``。返回被剥离清单供回执展示。
+    """
+    if not nodes:
+        return []
+    from src.api.scene_plugin_scope import evaluate
+    stripped = []
+    for node in nodes:
+        if not isinstance(node, dict):
+            continue
+        kept, pending, removed = [], [], []
+        _probe = dict(node)
+        _probe["enabled"] = True
+        for entry in (node.get("plugins") or []):
+            result = evaluate(entry, repo_key, "repo", node=_probe, user_id=user_id)
+            _name = result.get("plugin") or ""
+            if result.get("actual_scope") == "user" or result.get("source") == "db_error":
+                removed.append({"plugin": _name,
+                                "owner": result.get("owner_id") or ""})
+                if _name:
+                    pending.append(_name)
+            else:
+                kept.append(entry)
+        if not removed:
+            continue
+        node["plugins"] = kept
+        if pending:
+            node["plugin_pending"] = pending
+        node.pop("plugin_user_confirmed", None)
+        stripped.extend([{"node_id": node.get("id") or node.get("tag") or "",
+                          **r} for r in removed])
+        log.info(f"_strip_personal_plugins: scene={scene_id or '-'} "
+                 f"node={node.get('id') or node.get('tag') or '-'} "
+                 f"stripped={[r['plugin'] for r in removed]}")
     return stripped
 
 
@@ -4066,6 +4276,8 @@ def apply_scene(owner: str, repo: str, body: ApplySceneRequest,
     # Issue #657: 节点技能 scope 校验（repo 级场景不可按名引用 user 级技能；
     # 显式有效 skill_id 的 user 技能放行，见 Issue #4041），Pass 1 只读阶段拦截
     _validate_scene_skill_scope(nodes, repo_key)
+    # Issue #5461：应用前插件 scope 判官（未安装降级 plugin_pending，不阻塞应用）
+    _validate_scene_plugin_scope(nodes, repo_key, user_id=user.get("id") or "")
     # Issue #3789：应用时同样解析并固化 skill_id；有变更则回写场景配置
     if _persist_scene_skill_ids(nodes, repo_key, body.scene_id):
         try:
@@ -4387,6 +4599,107 @@ def set_scene_node_skill(scene_id: str, node_id: str, body: SceneNodeSkillBody,
         "scene_id": scene_id,
         "node": node_after or {"id": target, "skill": skill_name, "skill_id": int(body.skill_id)},
         "before": before,
+        "nodes": after_nodes,
+    }
+
+
+class SceneNodePluginsBody(BaseModel):
+    """节点级插件改绑：只改一个节点的插件清单，其余节点与字段原样保留。"""
+    plugins: list = []           # 插件名列表（可为空 = 解绑全部）
+    confirmed: list = []         # 个人档插件显式确认名单（repo 场景共享个人资产）
+
+
+@router.patch("/{scene_id}/nodes/{node_id}/plugins", operation_id="scenes_node_plugins_set",
+              summary="Set one scene node's plugins",
+              description=("Issue #5461: replaces the plugin list bound to a single node and leaves "
+                           "every other node untouched. Unknown plugins degrade to plugin_pending "
+                           "(never block save); a repo-scoped scene cannot reference a user-scope "
+                           "plugin unless explicitly confirmed. Reads the scene back and writes a "
+                           "`scene_node_plugins_set` audit entry."))
+def set_scene_node_plugins(scene_id: str, node_id: str, body: SceneNodePluginsBody,
+                           user: dict = Depends(require_no_session_token), repo: str = ""):
+    """节点级插件改绑（对标 skills 单点改绑：只动目标节点 + 写后回读 + 审计）。"""
+    from src.api.pipeline_config import (
+        update_custom_scene, _query_scene_by_id, invalidate_scene_cache,
+        _query_scenes_from_db,
+    )
+    from src.domains.mgmt.plugins.resolver import normalize_plugin_names
+
+    repo_arg = (repo or "").strip()
+    if not repo_arg:
+        raise HTTPException(status_code=400, detail={
+            "code": 400, "message": "需要选择仓库（repo=owner/name）"})
+    repo_key = _resolve_repo_key(repo_arg)
+    from src.api.deps import check_repo_access
+    check_repo_access(user, repo_key)
+    existing = _query_scene_by_id(scene_id, repo_key=repo_key)
+    if not existing:
+        raise HTTPException(status_code=404, detail={
+            "code": 404,
+            "message": (f"仓库 {repo_arg} 下没有场景 '{scene_id}'：节点插件只能改在仓库级"
+                        f"场景副本上（先应用市场场景生成 custom-xxxxxxxx）。"),
+            "scene_ids": [s.get("id", "") for s in
+                          (_query_scenes_from_db(repo_key=repo_key) or [])][:10],
+        })
+
+    nodes = [dict(n) for n in (existing.get("nodes") or []) if isinstance(n, dict)]
+    target = (node_id or "").strip()
+    idx = next((i for i, n in enumerate(nodes)
+                if target and target in (str(n.get("id") or ""),
+                                         str(n.get("tag") or ""))), None)
+    if idx is None:
+        raise HTTPException(status_code=404, detail={
+            "code": 404,
+            "message": f"场景 '{scene_id}' 没有节点 '{node_id}'",
+            "node_ids": [str(n.get("id") or n.get("tag") or "") for n in nodes],
+        })
+
+    plugins = normalize_plugin_names(body.plugins or [])
+    confirmed = normalize_plugin_names(body.confirmed or [])
+    before = {"id": nodes[idx].get("id"), "tag": nodes[idx].get("tag"),
+              "plugins": list(nodes[idx].get("plugins") or []),
+              "plugin_pending": list(nodes[idx].get("plugin_pending") or [])}
+    nodes[idx]["plugins"] = plugins
+    if confirmed:
+        nodes[idx]["plugin_user_confirmed"] = confirmed
+    else:
+        nodes[idx].pop("plugin_user_confirmed", None)
+
+    _validate_scene_plugin_scope(nodes, repo_key, user_id=user.get("id") or "")
+
+    update_custom_scene(scene_id=scene_id, repo_key=repo_key, nodes=nodes)
+    try:
+        invalidate_scene_cache()
+    except Exception as _e:  # noqa: BLE001
+        log.warning(f"set_scene_node_plugins: invalidate_scene_cache failed: {_e}")
+
+    after = _query_scene_by_id(scene_id, repo_key=repo_key) or {}
+    after_nodes = [n for n in (after.get("nodes") or []) if isinstance(n, dict)]
+    node_after = next((n for n in after_nodes
+                       if target in (str(n.get("id") or ""),
+                                     str(n.get("tag") or ""))), None)
+    pending = list((node_after or {}).get("plugin_pending") or [])
+    log.info(f"scene node plugins set: scene={scene_id} repo={repo_key} node={target} "
+             f"{before.get('plugins')}->{plugins} by={user.get('username')}")
+    try:
+        from src.domains.mgmt.auth import audit as auth_audit
+        auth_audit.log_audit(
+            "scene_node_plugins_set", operator_id=user.get("id") or 0,
+            detail={"scene_id": scene_id, "repo_key": repo_key, "node": target,
+                    "before_plugins": before.get("plugins"),
+                    "after_plugins": plugins,
+                    "plugin_pending": pending,
+                    "operator": user.get("username") or ""})
+    except Exception as _ae:  # noqa: BLE001 - 审计失败不回滚写操作
+        log.warning(f"scene_node_plugins_set audit failed (write kept): {_ae}")
+    return {
+        "message": f"节点 {before.get('id') or target} 的插件已更新（{len(plugins)} 个）",
+        "scene_id": scene_id,
+        "node": node_after or {"id": target, "plugins": plugins,
+                               "plugin_pending": pending},
+        "before": before,
+        "plugins": plugins,
+        "plugin_pending": pending,
         "nodes": after_nodes,
     }
 

@@ -412,18 +412,47 @@
                   </template>
                   <span v-else class="ap-nd-none">none</span>
                 </div>
-                <!-- #3355：节点插件标签（display_name 展示，缺失回落 name） -->
-                <div v-if="nodePlugins(node).length" class="ap-nd-plugbox">
+                <!-- #3355 / #5461：节点插件行——编辑态可配置插件，标签 ✕ 直删 -->
+                <div class="ap-nd-plugbox">
                   <div class="ap-nd-lbl">{{ t('label_plugins') }}</div>
-                  <div class="ap-nd-plugtags">
-                    <span
-                      v-for="pn in nodePlugins(node)"
-                      :key="pn"
-                      class="ap-nd-plugtag"
-                      :title="pn"
-                      >🧩 {{ pluginLabel(pn) }}</span
+                  <template v-if="node.enabled !== false">
+                    <button
+                      v-if="flowEditing"
+                      type="button"
+                      class="ap-nd-engbtn dbv-skillbtn"
+                      :class="{ 'is-unset': !nodePlugins(node).length }"
+                      @click.stop="openPluginModal(node.id)"
                     >
-                  </div>
+                      <span class="dbv-skillbtn-t">{{
+                        nodePlugins(node).length
+                          ? t('dv2.plugin_configure_count', { count: nodePlugins(node).length })
+                          : t('dv2.plugin_configure')
+                      }}</span>
+                    </button>
+                    <div v-if="nodePlugins(node).length" class="ap-nd-plugtags">
+                      <span
+                        v-for="pn in nodePlugins(node)"
+                        :key="pn"
+                        class="ap-nd-plugtag"
+                        :class="{ 'is-pending': (node.plugin_pending || []).includes(pn) }"
+                        :title="pn"
+                        >🧩 {{ pluginLabel(pn) }}
+                        <span
+                          v-if="(node.plugin_pending || []).includes(pn)"
+                          class="ap-nd-plugpending"
+                          >{{ t('dv2.plugin_pending_badge') }}</span
+                        >
+                        <span
+                          v-if="flowEditing"
+                          class="ap-nd-plugdel"
+                          :title="t('dv2.plugin_remove')"
+                          @click.stop="removeNodePlugin(node, pn)"
+                          >✕</span
+                        ></span
+                      >
+                    </div>
+                  </template>
+                  <span v-else class="ap-nd-none">none</span>
                 </div>
               </div>
               <span v-if="i < (flowEditing ? editNodes : viewNodes).length - 1" class="ap-arr"
@@ -959,6 +988,97 @@
           <button type="button" class="skm-cta" @click="confirmSkillPick()">
             {{ t('confirm') }}
           </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- ═══ Issue #5461：插件选择弹窗（对标技能弹窗：分组 + 搜索 + 确定才落草稿） ═══ -->
+    <div v-if="pluginPanel.open" class="rtv-modal-ov" @click.self="closePluginModal()">
+      <div class="dbv-skillmodal">
+        <div class="skm-head">
+          <div class="skm-kicker">{{ t('dv2.plugin_kicker') }}</div>
+          <h3 class="skm-title">{{ t('dv2.plugin_select_title') }}</h3>
+          <div class="skm-sub">
+            <span class="skm-agent">{{ agentLabel(pluginPanel.agentType) }}</span>
+            <span class="skm-dash">—</span>
+            <span class="skm-count">{{ pluginPanel.selected.length }}</span>
+            <span class="skm-unit">{{ t('dv2.plugin_unit') }}</span>
+          </div>
+        </div>
+        <div class="skm-search">
+          <input
+            v-model="pluginPanel.q"
+            class="skm-input"
+            :placeholder="t('dv2.plugin_search_placeholder')"
+          />
+          <span v-if="pluginPanel.q" class="skm-qclear" @click="pluginPanel.q = ''">✕</span>
+        </div>
+        <div class="skm-well">
+          <div class="skm-list">
+            <template v-if="pluginGroups.length">
+              <template v-for="g in pluginGroups" :key="g.key">
+                <div class="skm-group">
+                  <span class="skm-glabel">{{ g.label }}</span>
+                  <i class="skm-gline"></i>
+                  <span class="skm-gcount">{{ String(g.items.length).padStart(2, '0') }}</span>
+                </div>
+                <div v-if="g.key === 'user'" class="skm-risk">
+                  {{ t('dv2.plugin_user_risk') }}
+                </div>
+                <button
+                  v-for="(p, pi) in g.items"
+                  :key="pluginKeyOf(p)"
+                  type="button"
+                  class="skm-row"
+                  :class="{ on: pluginIsSelected(p) }"
+                  @click="togglePluginPick(p)"
+                >
+                  <span class="skm-num">{{ String(pi + 1).padStart(2, '0') }}</span>
+                  <span class="skm-body">
+                    <span class="skm-line1">
+                      <span class="skm-name">{{ p.display_name || p.plugin_name }}</span>
+                      <span
+                        v-if="p.display_name && p.display_name !== p.plugin_name"
+                        class="skm-alias"
+                        >{{ p.plugin_name }}</span
+                      >
+                      <span v-if="p.installed" class="skm-badge">{{
+                        t('dv2.plugin_installed_badge')
+                      }}</span>
+                      <span v-if="p.scope === 'user'" class="skm-badge">{{
+                        t('dv2.plugin_user_badge', { owner: p.owner_id || '-' })
+                      }}</span>
+                    </span>
+                    <span v-if="p.description" class="skm-desc">{{ p.description }}</span>
+                  </span>
+                  <span class="skm-tick"></span>
+                </button>
+              </template>
+            </template>
+            <div v-else class="skm-empty">{{ t('dv2.plugin_no_match') }}</div>
+          </div>
+        </div>
+        <div class="skm-foot">
+          <button type="button" class="skm-ghost" @click="closePluginModal()">
+            {{ t('cancel') }}
+          </button>
+          <button type="button" class="skm-cta" @click="confirmPluginPick()">
+            {{ t('confirm') }}
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 个人插件绑定二次确认（Issue #5461） -->
+    <div v-if="pluginConfirm.open" class="rtv-modal-ov" @click.self="cancelPersonalPlugin()">
+      <div class="dbv-copymodal">
+        <h3>{{ t('dv2.plugin_user_confirm_title') }}</h3>
+        <p class="dbv-copy-hint">
+          {{ t('dv2.plugin_user_confirm_hint', { names: pluginConfirm.names }) }}
+        </p>
+        <div class="dbv-copy-btns">
+          <button class="ap-btn" @click="cancelPersonalPlugin()">{{ t('cancel') }}</button>
+          <button class="ap-btn" @click="confirmPersonalPlugin()">{{ t('confirm') }}</button>
         </div>
       </div>
     </div>
@@ -1716,6 +1836,45 @@ function skillIsSelected(s) {
     (skillPanel.nameCounts[s.skill_name] || 0) === 1
   )
 }
+// ═══ Issue #5461：场景节点插件选择弹窗 ═══
+const pluginPanel = reactive({
+  open: false,
+  agentType: '',
+  q: '',
+  plugins: [],
+  selected: [],
+})
+const pluginPickCache = {}
+const pluginConfirm = reactive({ open: false, names: '' })
+function pluginKeyOf(p) {
+  return (p.scope || 'official') + ':' + p.plugin_name
+}
+function pluginIsSelected(p) {
+  return pluginPanel.selected.includes(p.plugin_name)
+}
+const pluginGroups = computed(() => {
+  const q = pluginPanel.q.toLowerCase().trim()
+  const list = q
+    ? pluginPanel.plugins.filter((p) =>
+        [p.plugin_name, p.display_name, p.description].join(' ').toLowerCase().includes(q)
+      )
+    : pluginPanel.plugins.slice()
+  const groups = [
+    { key: 'installed', label: t('dv2.plugin_installed') },
+    { key: 'official', label: t('dv2.plugin_official') },
+    { key: 'repo', label: t('dv2.plugin_repo') },
+    { key: 'user', label: t('dv2.plugin_user') },
+  ]
+  return groups
+    .map(function (g) {
+      return {
+        key: g.key,
+        label: g.label,
+        items: list.filter((p) => (p.scope || 'official') === g.key),
+      }
+    })
+    .filter((g) => g.items.length)
+})
 // 引擎弹窗
 // 两模式弹窗同尺寸几何在 CSS .dbv-engmodal（640×min(90vh,760)），切换只换内容不跳尺寸
 const engineModal = reactive({
@@ -2928,6 +3087,8 @@ function serializeNodes(nodes) {
       enabled: n.enabled,
       engine_runtime_ids: n.engine_runtime_ids,
       plugins: n.plugins || [],
+      plugin_pending: n.plugin_pending || [],
+      plugin_user_confirmed: n.plugin_user_confirmed || [],
       // Issue #1208：草稿全量透传三模式字段（uids/selector），引擎选择确认后 F5 不丢
       engine_runtime_uids: n.engine_runtime_uids || [],
       engine_selector: n.engine_selector || {},
@@ -2950,6 +3111,8 @@ function applyDraftNodes(draft) {
       en.skill_owner = dn.skill_owner || ''
       en.engine_runtime_ids = dn.engine_runtime_ids || []
       en.plugins = dn.plugins || []
+      en.plugin_pending = dn.plugin_pending || []
+      en.plugin_user_confirmed = dn.plugin_user_confirmed || []
       en.engine_runtime_uids = dn.engine_runtime_uids || []
       en.engine_selector = dn.engine_selector || {}
       en.engine_priorities = dn.engine_priorities || {}
@@ -3161,6 +3324,8 @@ function buildNodesPayload(nodes) {
       skip: n.skip || [],
       enabled: true,
       plugins: n.plugins || [],
+      plugin_pending: n.plugin_pending || [],
+      plugin_user_confirmed: n.plugin_user_confirmed || [],
       // uids 与 selector 互斥随 node 全量透传；已绑 ids 且全部有 uid 时按 D11 输出 uids 清 ids
       engine_runtime_ids: (n.engine_runtime_uids || []).length ? [] : (n.engine_runtime_ids || []),
       engine_runtime_uids: n.engine_runtime_uids || [],
@@ -3449,6 +3614,118 @@ function closeSkillModal() {
   skillPanel.open = false
 }
 
+function closePluginModal() {
+  pluginPanel.open = false
+}
+function openPluginModal(agentType) {
+  pluginPanel.agentType = agentType
+  const node = editNodes.value.find((n) => n.id === agentType)
+  pluginPanel.selected = ((node && node.plugins) || []).slice()
+  pluginPanel.q = ''
+  pluginPanel.plugins = []
+  pluginPanel.open = true
+  const repo = currentRepo()
+  const repoParam =
+    '?page_size=100' + (repo && repo.fullName ? '&repo=' + encodeURIComponent(repo.fullName) : '')
+  API()
+    .get('/scenes/plugins/' + agentType + repoParam)
+    .then(function (r) {
+      pluginPanel.plugins = r.plugins || []
+      pluginPanel.plugins.forEach(function (p) {
+        pluginPickCache[p.plugin_name] = {
+          name: p.plugin_name,
+          display: p.display_name || p.plugin_name,
+          scope: p.scope || 'official',
+          owner: p.owner_id || '',
+          installed: !!p.installed,
+        }
+      })
+      applyPluginNames(pluginPanel.plugins)
+    })
+    .catch(function () {
+      pluginPanel.plugins = []
+      app().showToast(t('dv2.plugin_load_failed') || '插件列表加载失败')
+    })
+}
+function togglePluginPick(p) {
+  const name = p.plugin_name
+  const idx = pluginPanel.selected.indexOf(name)
+  if (idx >= 0) pluginPanel.selected.splice(idx, 1)
+  else pluginPanel.selected.push(name)
+}
+function _selectedUserPlugins() {
+  const node = editNodes.value.find((n) => n.id === pluginPanel.agentType)
+  const confirmed = (node && node.plugin_user_confirmed) || []
+  return pluginPanel.selected.filter(function (name) {
+    const entry = pluginPickCache[name] || {}
+    return entry.scope === 'user' && !confirmed.includes(name)
+  })
+}
+function confirmPluginPick() {
+  const needConfirm = _selectedUserPlugins()
+  if (needConfirm.length) {
+    pluginConfirm.open = true
+    pluginConfirm.names = needConfirm.join('、')
+    return
+  }
+  applyPluginPick([])
+}
+function cancelPersonalPlugin() {
+  pluginConfirm.open = false
+  pluginConfirm.names = ''
+}
+function confirmPersonalPlugin() {
+  const needConfirm = _selectedUserPlugins()
+  pluginConfirm.open = false
+  applyPluginPick(needConfirm)
+}
+function applyPluginPick(userNames) {
+  const node = editNodes.value.find((n) => n.id === pluginPanel.agentType)
+  if (node) {
+    node.plugins = pluginPanel.selected.slice()
+    const confirmed = (node.plugin_user_confirmed || []).slice()
+    ;(userNames || []).forEach(function (name) {
+      if (!confirmed.includes(name)) confirmed.push(name)
+    })
+    node.plugin_user_confirmed = confirmed.filter(function (name) {
+      return node.plugins.includes(name)
+    })
+    // 选择列表中不存在的插件 → 标 plugin_pending（后端保存时会再判定一次）
+    const pending = (node.plugin_pending || []).filter(function (name) {
+      return node.plugins.includes(name)
+    })
+    node.plugins.forEach(function (name) {
+      if (!pluginPickCache[name] && !pending.includes(name)) pending.push(name)
+      if (pluginPickCache[name]) {
+        const pi = pending.indexOf(name)
+        if (pi >= 0) pending.splice(pi, 1)
+      }
+    })
+    node.plugin_pending = pending
+    if (!node.plugin_pending.length) delete node.plugin_pending
+    if (!node.plugin_user_confirmed.length) delete node.plugin_user_confirmed
+  }
+  pluginPanel.open = false
+  pluginConfirm.open = false
+  if (mode.value === 'create') saveCreateDraft()
+  else if (flowEditing.value) saveEditDraft(detail.value ? detail.value.id : '')
+}
+function removeNodePlugin(node, name) {
+  node.plugins = (node.plugins || []).filter(function (x) {
+    return x !== name
+  })
+  node.plugin_pending = (node.plugin_pending || []).filter(function (x) {
+    return x !== name
+  })
+  node.plugin_user_confirmed = (node.plugin_user_confirmed || []).filter(function (x) {
+    return x !== name
+  })
+  if (!node.plugin_pending.length) delete node.plugin_pending
+  if (!node.plugin_user_confirmed.length) delete node.plugin_user_confirmed
+  if (mode.value === 'create') saveCreateDraft()
+  else if (flowEditing.value) saveEditDraft(detail.value ? detail.value.id : '')
+}
+
 // ═══ 未保存改动的离开守卫（2026-11-19）═══
 // 场景编辑态下的改动只在前端 + 本地草稿，直接点侧栏/返回离开既不落库也不提示，
 // 用户会以为「改了没生效」。这里包一层 app.nav：有未保存改动先弹确认；
@@ -3503,6 +3780,8 @@ function discardUnsavedEdit() {
   editBaseline.value = ''
   // 关掉可能开着的选择弹窗，避免它挂到下一个页面
   skillPanel.open = false
+  pluginPanel.open = false
+  pluginConfirm.open = false
   engineModal.open = false
 }
 function confirmLeaveDirty() {
@@ -4059,6 +4338,8 @@ function buildEditNodes(originalNodes, ags) {
         enabled: node.enabled !== false,
         engine_runtime_ids: node.engine_runtime_ids || a.engine_runtime_ids || [],
         plugins: node.plugins || [],
+        plugin_pending: node.plugin_pending || [],
+        plugin_user_confirmed: node.plugin_user_confirmed || [],
         engine_runtime_uids: node.engine_runtime_uids || a.engine_runtime_uids || [],
         engine_selector: node.engine_selector || a.engine_selector || {},
         engine_priorities: node.engine_priorities || {},
@@ -4077,6 +4358,8 @@ function buildEditNodes(originalNodes, ags) {
       enabled: false,
       engine_runtime_ids: [],
       plugins: [],
+      plugin_pending: [],
+      plugin_user_confirmed: [],
       engine_runtime_uids: [],
       engine_selector: {},
       engine_priorities: {},
@@ -5220,6 +5503,22 @@ onBeforeUnmount(function () {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+.ap-nd-plugtag.is-pending {
+  color: #b45309;
+  background: rgba(245, 158, 11, 0.12);
+}
+.ap-nd-plugpending {
+  margin-left: 4px;
+  font-size: 9px;
+}
+.ap-nd-plugdel {
+  margin-left: 4px;
+  cursor: pointer;
+  opacity: 0.6;
+}
+.ap-nd-plugdel:hover {
+  opacity: 1;
 }
 .dbv-skillname {
   font-size: 11px;
