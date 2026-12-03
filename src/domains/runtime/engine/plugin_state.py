@@ -135,7 +135,7 @@ def _read_registry_plugins() -> list:
         return []
 
 
-def missing_plugin_names(names, repo_key: str = "") -> list:
+def missing_plugin_names(names) -> list:
     """逐项校验插件是否存在（Issue #5462，软引用降级告警用）。
 
     存在 = 插件市场表 ``grape_t_plugin``（status='active'）或已安装注册表
