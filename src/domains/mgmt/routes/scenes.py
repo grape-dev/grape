@@ -4677,6 +4677,15 @@ def set_scene_node_plugins(scene_id: str, node_id: str, body: SceneNodePluginsBo
               "plugins": list(nodes[idx].get("plugins") or []),
               "plugin_pending": list(nodes[idx].get("plugin_pending") or [])}
     nodes[idx]["plugins"] = plugins
+    # PATCH 是整体替换该节点插件清单：被移出新清单的旧 plugin_pending 已失去
+    # 绑定关系，必须一并剔除，否则写后回读/响应仍会带出残留 pending（QA 复审）。
+    _new_plugin_names = set(plugins)
+    _kept_pending = [str(x).strip() for x in (nodes[idx].get("plugin_pending") or [])
+                     if str(x).strip() in _new_plugin_names]
+    if _kept_pending:
+        nodes[idx]["plugin_pending"] = _kept_pending
+    else:
+        nodes[idx].pop("plugin_pending", None)
     if confirmed:
         nodes[idx]["plugin_user_confirmed"] = confirmed
     else:
