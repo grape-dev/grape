@@ -99,3 +99,56 @@ __all__ = [
     "comment_loop_metadata",
     "is_comment_loop_exceeded",
 ]
+
+# Issue #5365：评论事件的 parent/loop 上下文元数据键（挂在 event payload 上）。
+PARENT_COMMENT_ID_KEY = "parent_comment_id"
+LOOP_DEPTH_KEY = "loop_depth"
+# 同一回执链的默认允许深度；超过即视为自激环路终止派发（可经 env 覆盖）。
+MAX_COMMENT_LOOP_DEPTH = 3
+
+
+def _max_comment_loop_depth() -> int:
+    """环路深度阈值（env ``COMMENT_LOOP_MAX_DEPTH`` 可覆盖，非法/非正回落默认）。"""
+    raw = str(os.environ.get("COMMENT_LOOP_MAX_DEPTH") or "").strip()
+    if not raw:
+        return MAX_COMMENT_LOOP_DEPTH
+    try:
+        val = int(raw)
+    except ValueError:
+        return MAX_COMMENT_LOOP_DEPTH
+    return val if val > 0 else MAX_COMMENT_LOOP_DEPTH
+
+
+def _as_int(value) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return 0
+
+
+def comment_loop_metadata(payload) -> dict:
+    """从评论事件 payload 提取 ``{parent_comment_id, loop_depth}``。
+
+    仅读取调用方显式提供的线程祖先信息（见模块 docstring 来源契约）；
+    无 parent/loop 信息返回空 dict（真人评论/原生 note hook 不受影响）。
+    兼容 payload 顶层键与 object_attributes 两种来源。
+    """
+    if not isinstance(payload, dict):
+        return {}
+    _oa = payload.get("object_attributes")
+    _oa = _oa if isinstance(_oa, dict) else {}
+    parent = payload.get(PARENT_COMMENT_ID_KEY) or _oa.get(PARENT_COMMENT_ID_KEY)
+    depth = payload.get(LOOP_DEPTH_KEY)
+    if depth is None:
+        depth = _oa.get(LOOP_DEPTH_KEY)
+    meta = {}
+    if parent:
+        meta[PARENT_COMMENT_ID_KEY] = str(parent)
+    if depth is not None:
+        meta[LOOP_DEPTH_KEY] = _as_int(depth)
+    return meta
+
+
+def is_comment_loop_exceeded(loop_depth) -> bool:
+    """环路深度是否已达终止阈值（未知/非正深度视为未超限）。"""
+    return _as_int(loop_depth) >= _max_comment_loop_depth()
