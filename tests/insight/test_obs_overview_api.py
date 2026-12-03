@@ -172,6 +172,43 @@ def test_response_has_no_platform_infrastructure_fields():
     _reset(uid)
 
 
+# ------------------------------------------------------------------ 时间窗（2026-12-03 Token 卡片）
+
+def test_tokens_and_model_share_follow_range_window():
+    """Token 卡片 / 模型占比必须按选择的窗口算，不是「建库以来累计」。
+
+    事故（2026-12-03）：`tokens_total` 与 `model_agg` 的累加写在 `if start <= cdt <= now`
+    之外，SQL 也没有时间条件 —— 切 1h/6h/24h 时卡片纹丝不动（dev 实测全量 2310 亿 vs 24h 79 亿），
+    并且每次刷新都把整张 20 万行的表捞进 Python 再过滤。
+    """
+    uid = 4242
+    _reset(uid)
+    _grant_repo(uid, "gitcode:org/mine")
+    user = {"id": uid, "username": "u4242", "org_id": 0}
+    now = datetime.now(timezone.utc)
+    # 窗口内一条（30 分钟前，110 token）+ 窗口外一条（3 天前，9999 token）
+    _make_usage("t_obsov_recent", "gitcode:org/mine", "glm-5.3", 100, 10,
+                created=_iso(now - timedelta(minutes=30)))
+    _make_usage("t_obsov_old", "gitcode:org/mine", "deepseek-v4-flash-0731", 9000, 999,
+                created=_iso(now - timedelta(days=3)))
+
+    got_1h = ov.build_overview(user, repo="", range_str="1h")
+    got_24h = ov.build_overview(user, repo="", range_str="24h")
+    got_7d = ov.build_overview(user, repo="", range_str="7d")
+
+    assert got_1h["kpis"]["tokens"] == 110, got_1h["kpis"]
+    assert got_24h["kpis"]["tokens"] == 110, got_24h["kpis"]
+    assert got_7d["kpis"]["tokens"] == 10109, got_7d["kpis"]
+
+    # 模型占比同窗口口径：24h 只该出现近模型，7d 两个都在
+    ms_24h = got_24h["charts"]["model_share"]
+    assert [m["model"] for m in ms_24h] == ["glm-5.3"], ms_24h
+    assert ms_24h[0]["share"] == 100.0, ms_24h
+    ms_7d = got_7d["charts"]["model_share"]
+    assert {m["model"] for m in ms_7d} == {"glm-5.3", "deepseek-v4-flash-0731"}, ms_7d
+    assert round(sum(m["share"] for m in ms_7d), 1) == 100.0, ms_7d
+    _reset(uid)
+
 # ------------------------------------------------------------------ 路由层
 
 def test_route_maps_out_of_scope_to_404_and_returns_json():
