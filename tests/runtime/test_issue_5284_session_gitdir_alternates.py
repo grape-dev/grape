@@ -22,7 +22,7 @@ REPO = "gitcode:owner/repo"
 
 
 def _git(args, cwd):
-    return subprocess.run(["git", "-C", cwd] + args, capture_output=True, text=True)
+    return subprocess.run(["git", "-C", cwd] + args, capture_output=True, check=False, text=True)
 
 
 def _commit(repo, name, text):
@@ -136,10 +136,10 @@ def test_align_fetches_missing_delivery_object_from_base(tmp_path):
     src = _src_repo(tmp_path)
     base = tmp_path / "base"
     assert subprocess.run(["git", "clone", str(src), str(base)],
-                          capture_output=True, text=True).returncode == 0
+                          capture_output=True, check=False, text=True).returncode == 0
     wt = tmp_path / "wt"
     assert subprocess.run(["git", "clone", str(src), str(wt)],
-                          capture_output=True, text=True).returncode == 0
+                          capture_output=True, check=False, text=True).returncode == 0
     _git(["config", "user.email", "base@example.com"], str(base))
     _git(["config", "user.name", "Base"], str(base))
     _git(["checkout", "-b", "feat/delivery"], str(base))
@@ -155,7 +155,7 @@ def test_align_failure_logs_warning_and_reason_checkout_failed(tmp_path, caplog)
     src = _src_repo(tmp_path)
     wt = tmp_path / "wt"
     assert subprocess.run(["git", "clone", str(src), str(wt)],
-                          capture_output=True, text=True).returncode == 0
+                          capture_output=True, check=False, text=True).returncode == 0
     missing_sha = "1" * 40
     caplog.set_level(logging.WARNING)
 
@@ -173,7 +173,7 @@ def test_relocate_on_shallow_base_writes_alternates_and_sees_post_commit(tmp_pat
     base = tmp_path / "base"
     r = subprocess.run(
         ["git", "clone", "--depth", "1", "file://" + str(src), str(base)],
-        capture_output=True, text=True)
+        capture_output=True, check=False, text=True)
     assert r.returncode == 0, r.stderr
     _git(["config", "user.email", "base@example.com"], str(base))
     _git(["config", "user.name", "Base"], str(base))
@@ -203,7 +203,7 @@ def test_session_worktree_gitdir_writes_alternates_on_shallow_base(tmp_path):
     base = tmp_path / "base.git"
     r = subprocess.run(
         ["git", "clone", "--bare", "--depth", "1", "file://" + str(src), str(base)],
-        capture_output=True, text=True)
+        capture_output=True, check=False, text=True)
     assert r.returncode == 0, r.stderr
     _git(["config", "user.email", "base@example.com"], str(base))
     _git(["config", "user.name", "Base"], str(base))
@@ -234,7 +234,7 @@ def test_bring_delivery_object_uses_repo_key_fallback(tmp_path, monkeypatch):
     wt = tmp_path / "wt"
     for dest in (base, wt):
         assert subprocess.run(["git", "clone", str(src), str(dest)],
-                              capture_output=True, text=True).returncode == 0
+                              capture_output=True, check=False, text=True).returncode == 0
     _git(["config", "user.email", "base@example.com"], str(base))
     _git(["config", "user.name", "Base"], str(base))
     _git(["checkout", "-b", "feat/delivery"], str(base))
@@ -280,7 +280,9 @@ def test_baseline_error_reason_keeps_checkout_failed(tmp_path, monkeypatch):
 
 def test_workspace_preflight_failure_is_not_process_killed():
     from src.domains.runtime.agents.failure_info import (
-        classify_phase, failure_info_for_exit)
+        classify_phase,
+        failure_info_for_exit,
+    )
 
     fi = failure_info_for_exit(
         ["workspace baseline mismatch: issue=#5284 reason=head_mismatch"],

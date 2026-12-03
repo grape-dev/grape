@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """Issue #5359 回归：已登记但目录缺失的 worktree 自愈（仓库锁内 unlock → prune → 重放一次）。
 
 生产形态：工作树目录已被清理，但 base 仓的 `git worktree` 登记仍在（未 locked）。
@@ -29,7 +28,7 @@ REPO = "gitcode:owner/repo"
 
 
 def _git(args, cwd):
-    return subprocess.run(["git", "-C", cwd] + args, capture_output=True, text=True)
+    return subprocess.run(["git", "-C", cwd] + args, capture_output=True, check=False, text=True)
 
 
 class _Result:
