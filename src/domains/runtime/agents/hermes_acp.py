@@ -937,12 +937,20 @@ class _HermesACPSimpleClient(_ACPSimpleClientBase):
         if tool_name:
             self.on_message("tool_use", {"tool": tool_name, "input": raw_input,
                                          "tool_call_id": tool_call_id})
+            if tool_call_id:
+                self._tool_use_ids.add(tool_call_id)
         else:
             # issue #976：name/title 皆解析不到时不静默丢弃，产出占位 tool_use 事件，
             # 消费方（任务日志 /api/task-logs/{id}/messages）可感知缺口。
             self.on_message("tool_use", {"tool": "unknown", "input": raw_input,
                                          "title": title or "",
                                          "tool_call_id": tool_call_id})
+            if tool_call_id:
+                self._tool_use_ids.add(tool_call_id)
+
+    def _tool_input_from_update(self, update: dict) -> dict:
+        """Issue #5377：补齐 edit-approval 的 tool_use 时沿用 #976 入参提取口径。"""
+        return _extract_tool_call_input(update)
 
 
 

@@ -31298,19 +31298,19 @@
           "queue": {
             "type": "boolean",
             "title": "Queue",
-            "description": "仅排队，不立即派发：命中同 issue+scene+agent 活跃事件时把本次交办排队，前序事件终态后自动派发；不越过 downstream_running 门禁。Issue #5379：QA 复审命中 qa_review_downstream_coding_active 时，queue=true 会把复审落 queued 事件（阻塞前序=全部活跃 coding seq），coding 终态后自动补派；未声明 queue 则返回 retryable/retry_after/blocking_seqs 供程序化等待。也可放 payload.queue（body 顶层优先）。",
+            "description": "仅排队，不立即派发：命中同 issue+scene+agent 活跃事件时把本次交办排队，前序事件终态后自动派发；不越过 downstream_running 门禁。也可放 payload.queue（body 顶层优先）。",
             "default": false
           },
           "force": {
             "type": "boolean",
             "title": "Force",
-            "description": "立即派发：越过 downstream_running / duplicate_key / active_dispatch 三类派发门禁并立即新建事件。顶层 force（body 顶层）与 payload.force=true 语义等价，任一处为 true 即生效。Issue #2248：idempotency_key 命中终态旧事件（completed/failed/cancelled/timeout）时，force=true 同样越过幂等命中短路，按派生新轮次键落库；活跃事件命中仍返回原事件。注意：对派发门禁（issue+scene+agent 时间窗）更换 idempotency_key 无效。修复轮建议使用带轮次/PR head sha 的新键（如 issue-<N>-a2a-qa-r<轮次>-<sha7>）。Issue #5379：force=true 同时放行 QA 复审的 qa_review_* 门禁（合法重审/人工强制场景），不绕过真实并发保护。",
+            "description": "立即派发：越过 downstream_running / duplicate_key / active_dispatch 三类派发门禁并立即新建事件。顶层 force（body 顶层）与 payload.force=true 语义等价，任一处为 true 即生效。Issue #2248：idempotency_key 命中终态旧事件（completed/failed/cancelled/timeout）时，force=true 同样越过幂等命中短路，按派生新轮次键落库；活跃事件命中仍返回原事件。注意：对派发门禁（issue+scene+agent 时间窗）更换 idempotency_key 无效。修复轮建议使用带轮次/PR head sha 的新键（如 issue-<N>-a2a-qa-r<轮次>-<sha7>）。",
             "default": false
           },
           "source_event_seq": {
             "type": "integer",
             "title": "Source Event Seq",
-            "description": "Issue #2050：源段事件 seq（结构化 handoff 调用必带）。用于审计交棒来源段与幂等键派生；兼容 payload.source_event_seq / payload.source_seq。Issue #5379：该 seq 同时用于下游 active 守卫的 source=self 排除——会话 token 不可反查时，显式传入可避免自身 running 事件造成自我阻塞。",
+            "description": "Issue #2050：源段事件 seq（结构化 handoff 调用必带）。用于审计交棒来源段与幂等键派生；兼容 payload.source_event_seq / payload.source_seq。",
             "default": 0
           },
           "allow_queue": {
@@ -38193,6 +38193,6 @@
     "task",
     "tasks"
   ],
-  "x-source-commit": "4c0b4321c",
-  "x-generated-at": "2026-12-03T06:47:24.587954+00:00"
+  "x-source-commit": "934f5935c",
+  "x-generated-at": "2026-12-03T06:52:14.669489+00:00"
 }

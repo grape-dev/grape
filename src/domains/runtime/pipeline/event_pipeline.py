@@ -3288,13 +3288,19 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
         # 解析返回 session → SessionTokenHandler.is_self_loop_actor 降级不检测 → bot 评论闭环死循环。
         # 本拦截在 2.0b 之后（保留开发者指令/澄清恢复处理），覆盖评论族与状态变更族；
         # issue_opened 的「## 父任务」子任务豁免与 1.5 PR 订阅预匹配（pull_request_* 族）不受影响。
+        # Issue #5365：账号级 bot 自写评论同样标 self_generated，与 L1 正文
+        # 前缀识别口径一致（Spec 技术方案 1），便于审计区分来源。
+        if event_type in _COMMENT_EVENT_TYPES and _is_bot_actor:
+            if isinstance(evt.get("payload"), dict):
+                evt["payload"]["self_generated"] = True
+                evt["payload"]["self_generated_role"] = str(actor or "")
         # 事件集合与路径 B / handler fallback 共用 kernel.SELF_LOOP_EVENT_TYPES（单一事实源）；
         # issue_opened 刻意不在集合内——入口补判把 status_changed 提级成 issue_opened 后，
         # bot 建单仍要走场景推荐。
         if _should_skip_self_loop(event_type, _is_bot_actor):
-            # #4965: authorized owner clear-redispatch replay bypasses the guard
-            # once (one-shot pass coordinates), before the skip/record side effects.
-            if _self_loop_clear_bypass_allows(evt, repo_key, event_type):
+            # Issue #4965：owner 受控清除重派的一次性放行只覆盖评论族；
+            # 状态变更族（issue_updated / issue_closed）仍直接拦截。
+            if event_type in _COMMENT_EVENT_TYPES and _self_loop_clear_bypass_allows(evt, repo_key, event_type):
                 log.info(f"Pipeline: self-loop guard bypassed for authorized clear redispatch "
                          f"(actor={actor}, repo={repo_key})")
             else:
@@ -3589,6 +3595,37 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
         except Exception as e:
             log.warning(f"Pipeline: issue_updated label-only check failed: {e}")
 
+    # 2.15 Issue #5365：评论族环路 parent/loop 元数据 + 阈值终止。
+    # 来源契约（见 event_scope 模块 docstring）：原生 note hook 不携带线程祖先，
+    # 平台不臆造 loop 深度；仅当携带祖先信息的调用方在 payload/object_attributes
+    # 显式提供 parent_comment_id/loop_depth 时才参与判定。常规评论无该字段 → 空
+    # meta，不改变行为；达阈值者派发前终止并留痕，作为 L1 前缀过滤/派发去重之外
+    # 的可选双保险。
+    if event_type in _COMMENT_EVENT_TYPES:
+        try:
+            from src.kernel.event_scope import (
+                comment_loop_metadata, is_comment_loop_exceeded)
+            _loop_payload = evt.get("payload", {}) or {}
+            _loop_meta = comment_loop_metadata(_loop_payload)
+            if _loop_meta:
+                _loop_payload.setdefault("_loop", {}).update(_loop_meta)
+                evt["payload"] = _loop_payload
+                if is_comment_loop_exceeded(_loop_meta.get("loop_depth", 0)):
+                    from src.api.event_store import append_skipped_event
+                    append_skipped_event(
+                        repo_key, event_type, "comment_loop_exceeded",
+                        detail=(f"parent_comment_id="
+                                f"{_loop_meta.get('parent_comment_id', '')} "
+                                f"loop_depth={_loop_meta.get('loop_depth', 0)}"),
+                        issue_id=_pre_issue_id)
+                    result["skipped"] = "comment_loop_exceeded"
+                    log.info(f"Pipeline skip: comment loop depth exceeded "
+                             f"(event={event_type}, issue={_pre_issue_id}, "
+                             f"loop_depth={_loop_meta.get('loop_depth', 0)}, repo={repo_key})")
+                    return result
+        except Exception as _loop_e:
+            log.warning(f"Pipeline: comment loop metadata check failed (allow-through): {_loop_e}")
+
     # 2.2 L1 事件准入过滤（Issue #49，可配置规则 event_action_filter）
     # 按 action + 操作者 + changes 判定：过滤无意义动作、edit 需 description 变更、PR update 按操作者、
     # close 副作用-only（执行关闭后短路不进入 agent）。
@@ -3599,7 +3636,12 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
         if _d["decision"] == "skip":
             log.info(f"Pipeline skip: {_d['reason']} (event_action_filter, actor={_d['actor_type']})")
             from src.api.event_store import append_skipped_event
-            append_skipped_event(repo_key, event_type, _d["reason"], issue_id=_pre_issue_id)
+            _skip_detail = ""
+            if _d.get("self_generated"):
+                _skip_detail = (f"self_generated=true "
+                                f"role={_d.get('self_generated_role', '')}")
+            append_skipped_event(repo_key, event_type, _d["reason"],
+                                 detail=_skip_detail, issue_id=_pre_issue_id)
             return result
         if _d["decision"] == "side_effect":
             # 执行副作用后短路：close → close_issue_tasks
