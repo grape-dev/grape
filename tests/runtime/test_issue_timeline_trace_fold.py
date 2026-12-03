@@ -32,6 +32,9 @@ class _FakeCursor:
     def fetchall(self):
         return self._rows
 
+    def close(self):
+        return None
+
 
 class _FakeDb:
     def __init__(self, rows):
@@ -115,7 +118,7 @@ def test_pipeline_route_uses_same_loader_contract():
 
     events = [{"seq": 201, "event_type": "runtime_retry", "actor": "grape-runtime"}]
     _attach_trace_origins(_FakeDb([(201, '{"event_seq": 200}')]), contextlib.nullcontext(),
-                          ["gitcode:o/r"], events)
+                          events)
     assert events[0]["origin_event_seq"] == 200
 
 
@@ -174,5 +177,71 @@ def test_trace_origins_noop_on_empty_input():
     from src.domains.runtime.routes.pipeline import _attach_trace_origins
 
     events = []
-    _attach_trace_origins(_FakeDb([]), contextlib.nullcontext(), ["gitcode:o/r"], events)
+    _attach_trace_origins(_FakeDb([]), contextlib.nullcontext(), events)
     assert events == []
+
+
+def test_trace_kind_is_emitted_for_every_trace_row():
+    """口径单一来源（CS1-11）：后端给每一行留痕下发 is_trace / trace_kind，
+    前端只消费，不再维护自己的事件类型表。"""
+    from src.api.pipeline_status import attach_trace_origins
+
+    events = [
+        {"seq": 1, "event_type": "runtime_retry", "actor": "grape-runtime",
+         "payload": {"event_seq": 1}},
+        {"seq": 2, "event_type": "runtime_stalled", "actor": "grape-runtime",
+         "payload": {"event_seq": 1}},
+        {"seq": 3, "event_type": "runtime_blocked", "source": "system",
+         "payload": {"event_seq": 1}},
+        {"seq": 4, "event_type": "issue_opened", "actor": "gitcode"},
+    ]
+    attach_trace_origins(events)
+    assert events[0]["is_trace"] is True and events[0]["trace_kind"] == "retry"
+    assert events[1]["is_trace"] is True and events[1]["trace_kind"] == "stalled"
+    assert events[2]["is_trace"] is True and events[2]["trace_kind"] == "blocked"
+    assert "is_trace" not in events[3]
+    assert events[0]["trace_marks"] == {"retry": 1, "stalled": 1, "blocked": 1}
+    assert events[0]["retry_count"] == 1
+
+
+def test_stalled_blocked_resolve_origin_by_task_id():
+    """写入侧契约不一致（CS8-05）：stalled/blocked 的 payload 只有 task_id，
+    必须能按 agent_tasks.id -> event_seq 反查到原事件，否则折叠落空。"""
+    from src.api.pipeline_status import attach_trace_origins
+
+    events = [
+        {"seq": 500, "event_type": "agent_execution", "actor": "grape-bot"},
+        {"seq": 501, "event_type": "runtime_stalled", "actor": "grape-runtime",
+         "payload": {"task_id": "t_stall", "stall": {}}},
+        {"seq": 502, "event_type": "runtime_blocked", "source": "system",
+         "payload": {"task_id": "t_block", "blocked_reason": {}}},
+        {"seq": 503, "event_type": "runtime_blocked", "source": "system",
+         "payload": {"task_id": "t_missing"}},
+    ]
+    asked = []
+
+    def task_loader(ids):
+        asked.append(sorted(ids))
+        return {"t_stall": 500, "t_block": 500}
+
+    attach_trace_origins(events, task_seq_loader=task_loader)
+    by_seq = {e["seq"]: e for e in events}
+    assert asked == [["t_block", "t_missing", "t_stall"]]
+    assert by_seq[501]["origin_event_seq"] == 500
+    assert by_seq[502]["origin_event_seq"] == 500
+    assert "origin_event_seq" not in by_seq[503]
+    assert by_seq[500]["trace_marks"] == {"stalled": 1, "blocked": 1}
+    assert "retry_count" not in by_seq[500]
+
+
+def test_task_loader_failure_is_silent():
+    from src.api.pipeline_status import attach_trace_origins
+
+    events = [{"seq": 601, "event_type": "runtime_stalled", "actor": "grape-runtime",
+               "payload": {"task_id": "t1"}}]
+
+    def boom(ids):
+        raise RuntimeError("db down")
+
+    attach_trace_origins(events, task_seq_loader=boom)
+    assert "origin_event_seq" not in events[0]

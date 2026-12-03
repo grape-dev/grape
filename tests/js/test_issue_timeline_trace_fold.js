@@ -2,15 +2,18 @@
  * 系统留痕事件（runtime_retry / runtime_stalled / runtime_blocked）展示契约
  *
  * 背景：这类行由 record_observability_timeline 写入，天生没有引擎、没有任务、
- * 没有执行日志；真正的执行挂在 payload.event_seq 指向的原事件上。此前前端把它
- * 当普通事件平铺渲染，用户点进去看到「无引擎 / 无日志」，读成「派了个没人接的任务」。
+ * 没有执行日志；真正的执行挂在原事件上。此前前端把它当普通事件平铺渲染，
+ * 用户点进去看到「无引擎 / 无日志」，读成「派了个没人接的任务」。
  *
- * 本守卫锁三条行为：
- *   1. 判定口径：只有 system 来源的这三类才算留痕（真实事件同名不算）；
- *   2. 需求时间线折叠：能定位原事件的留痕行不单独成行，原事件行尾补重派徽标；
- *      定位不到时降级成一条可跳转到原事件的紧凑行（点击落到原事件 seq）；
- *   3. 事件详情页：留痕行给出说明条与跳转，且不提供「重新派发 / A2A 重做」
- *      （在留痕行上重派会建出挂错 event_seq 的任务）。
+ * 口径单一来源（QA #5402 第二轮 CS1-11）：后端 attach_trace_origins 下发
+ * `is_trace` / `trace_kind` / `trace_marks` / `origin_event_seq`，前端只消费，
+ * 不再各自维护事件类型表。本守卫锁四条行为：
+ *   1. 前端判定只认后端字段（不再按 event_type + actor 自行推断）；
+ *   2. 需求时间线折叠：能定位原事件的留痕行不单独成行，原事件行尾按种类补徽标；
+ *      定位不到时降级成一条可跳转到原事件的紧凑行；
+ *   3. 事件详情页：留痕行直接重定向到原事件，且不提供「重新派发 / A2A 重做」；
+ *   4. 后端：留痕不进节点状态聚合、三类留痕都能定位原事件（event_seq 或
+ *      task_id 反查）、两个路由共用同一回填入口。
  */
 const assert = require('assert');
 const fs = require('fs');
@@ -27,6 +30,8 @@ const enTasks = JSON.parse(read('src/api/frontend/shell/locales/en/tasks.json'))
 const zhEvents = JSON.parse(read('src/api/frontend/shell/locales/zh/events.json'));
 const enEvents = JSON.parse(read('src/api/frontend/shell/locales/en/events.json'));
 const PIPELINE_STATUS = read('src/api/pipeline_status.py');
+const PIPE_ROUTE = read('src/domains/runtime/routes/pipeline.py');
+const ISSUES_ROUTE = read('src/domains/runtime/routes/issues.py');
 
 let passed = 0;
 function check(name, fn) {
@@ -35,56 +40,67 @@ function check(name, fn) {
   console.log('  ✓ ' + name);
 }
 
-// ── 1. 判定口径：从两个视图里抠出同一段判定逻辑并实跑 ──
-function extractTracePredicate(src, label) {
-  const types = src.match(/const TRACE_EVENT_TYPES = \[([^\]]+)\]/);
-  assert.ok(types, label + ' 缺少 TRACE_EVENT_TYPES');
+// ── 1. 判定口径：前端只消费后端字段 ──
+function extractPredicate(src, label) {
   const fnMatch =
     src.match(/function isSystemTraceEvent\(e\) \{[\s\S]*?\n\}/) ||
     src.match(/function isTraceRow\(d\) \{[\s\S]*?\n\}/);
   assert.ok(fnMatch, label + ' 缺少留痕判定（isSystemTraceEvent / isTraceRow）');
-  const body = fnMatch[0].replace('function isTraceRow(d)', 'function isSystemTraceEvent(d)');
-  const code = 'const TRACE_EVENT_TYPES = [' + types[1] + '];\n' + body + '\nTRACE_EVENT_TYPES;';
-  const fn = vm.runInNewContext(
-    '(function () {\n' + code + '\nreturn isSystemTraceEvent;\n})()'
-  );
-  return fn;
+  const body = fnMatch[0].replace(/function isTraceRow\(d\)/, 'function isSystemTraceEvent(d)');
+  const code = body + '\nreturn isSystemTraceEvent;';
+  return vm.runInNewContext('(function () {\n' + code + '\n})()');
 }
 
-const isTraceIssues = extractTracePredicate(ISSUES, 'IssuesView.vue');
-const isTraceEvent = extractTracePredicate(EVENT, 'EventView.vue');
+const isTraceIssues = extractPredicate(ISSUES, 'IssuesView.vue');
+const isTraceEvent = extractPredicate(EVENT, 'EventView.vue');
 
-check('三类系统留痕事件被判为留痕', () => {
-  ['runtime_retry', 'runtime_stalled', 'runtime_blocked'].forEach((t) => {
-    assert.strictEqual(isTraceIssues({ event_type: t, actor: 'grape-runtime' }), true, t);
-    assert.strictEqual(isTraceEvent({ event_type: t, source: 'system' }), true, t);
+check('三类留痕由后端 is_trace 标记判定', () => {
+  ['retry', 'stalled', 'blocked'].forEach((k) => {
+    assert.strictEqual(isTraceIssues({ is_trace: true, trace_kind: k }), true, k);
+    assert.strictEqual(isTraceEvent({ is_trace: true, trace_kind: k }), true, k);
   });
 });
 
-check('同名但非 system 来源的事件不算留痕', () => {
-  assert.strictEqual(isTraceIssues({ event_type: 'runtime_retry', actor: 'gitcode' }), false);
-  assert.strictEqual(isTraceEvent({ event_type: 'runtime_blocked', source: 'a2a' }), false);
-});
-
-check('普通事件不算留痕', () => {
-  ['issue_opened', 'pull_request_updated', 'a2a_event'].forEach((t) => {
+check('前端不再按 event_type 自行推断留痕（口径唯一）', () => {
+  ['runtime_retry', 'runtime_stalled', 'runtime_blocked'].forEach((t) => {
     assert.strictEqual(isTraceIssues({ event_type: t, actor: 'grape-runtime' }), false, t);
+    assert.strictEqual(isTraceEvent({ event_type: t, source: 'system' }), false, t);
   });
   assert.strictEqual(isTraceIssues(null), false);
+  assert.strictEqual(isTraceEvent({}), false);
+});
+
+check('两个视图都不再维护本地事件类型表', () => {
+  assert.ok(!/TRACE_EVENT_TYPES/.test(ISSUES), 'IssuesView 仍有本地事件类型表');
+  assert.ok(!/TRACE_EVENT_TYPES/.test(EVENT), 'EventView 仍有本地事件类型表');
 });
 
 // ── 2. 需求时间线折叠 ──
-check('时间线折叠留痕行并给原事件补重派徽标', () => {
+check('时间线折叠留痕行并给原事件补徽标', () => {
   assert.ok(/_visibleSeq\[String\(e\.seq\)\]/.test(ISSUES), '缺少可见事件索引');
   assert.ok(/if \(origin && _visibleSeq\[origin\]\) return/.test(ISSUES), '缺少折叠早退');
   assert.ok(/_rows\.push\(\{ e: e, trace: true \}\)/.test(ISSUES), '缺少无法归属时的降级行');
-  assert.ok(/isk-retry-badge/.test(ISSUES), '缺少原事件行的重派徽标');
+  assert.ok(/isk-retry-badge/.test(ISSUES), '缺少原事件行的留痕徽标');
   assert.ok(/const evSeq = isTrace\s*\n?\s*\? e\.origin_event_seq/.test(ISSUES), '留痕行必须跳到原事件 seq');
-  assert.ok(/retry_record/.test(ISSUES), '降级行需要「重派留痕」标签');
+});
+
+check('徽标按 trace_marks 里的种类分别计数（不再一律「已重派」）', () => {
+  const fn = ISSUES.slice(ISSUES.indexOf('function traceBadges(e)'));
+  const head = fn.slice(0, fn.indexOf('\n}') + 2);
+  assert.ok(/e\.trace_marks/.test(head), '徽标未消费 trace_marks');
+  ['retry', 'stalled', 'blocked'].forEach((k) => {
+    assert.ok(head.indexOf("'" + k + "'") !== -1, '徽标漏了 ' + k + ' 种类');
+  });
+  const label = ISSUES.slice(ISSUES.indexOf('function traceKindLabel(kind)'));
+  const lhead = label.slice(0, label.indexOf('\n}') + 2);
+  ['stalled', 'blocked'].forEach((k) => {
+    assert.ok(lhead.indexOf("kind === '" + k + "'") !== -1, '文案未区分 ' + k);
+  });
+  assert.ok(/return t\(\s*'retry_badge'\s*\)/.test(lhead), '重派文案缺失（默认分支）');
 });
 
 check('时间线折叠后不再用 events.length 判定行尾竖线', () => {
-  const seg = ISSUES.slice(ISSUES.indexOf('系统留痕行折叠'), ISSUES.indexOf('html += \'</div>\'\n  }\n  html += \'</div>'));
+  const seg = ISSUES.slice(ISSUES.indexOf('系统留痕行折叠'), ISSUES.indexOf("html += '</div>'\n  }\n  html += '</div>'"));
   assert.ok(/const isLast = i === _rows\.length - 1/.test(seg), '行尾判定必须基于折叠后的行数');
   assert.ok(!/i === events\.length - 1/.test(seg), '仍在使用未折叠的事件数');
 });
@@ -95,7 +111,6 @@ check('留痕事件页重定向到原事件（不渲染空页）', () => {
   const fn = EVENT.slice(EVENT.indexOf('function redirectIfTrace(d)'));
   assert.ok(/navEvent\(origin\)/.test(fn.slice(0, 400)), '未跳转到原事件');
   assert.ok(/String\(origin\) === String\(\(d && d\.seq\)/.test(fn.slice(0, 400)), '缺少自跳保护');
-  // 三个入口都要接：导航、入口就地更新、首次挂载
   const nav = EVENT.slice(EVENT.indexOf("G.API.get('/events/detail/' + seq)"));
   assert.ok(/if \(redirectIfTrace\(d\)\) return/.test(nav.slice(0, 400)), 'navEvent 未重定向');
   const apply = EVENT.slice(EVENT.indexOf('G.window.__eventViewApply = function (d)'));
@@ -103,6 +118,13 @@ check('留痕事件页重定向到原事件（不渲染空页）', () => {
   const mount = EVENT.slice(EVENT.indexOf('onMounted(function () {'));
   assert.ok(/if \(redirectIfTrace\(data\.value\)\) return/.test(mount.slice(0, 900)), '首次挂载未重定向');
   assert.ok(!/ev__tracebanner/.test(EVENT), '不应再有留痕说明条（直接跳走）');
+});
+
+check('留痕行的原事件 seq 只取后端解析结果', () => {
+  const fn = EVENT.slice(EVENT.indexOf('function traceOriginSeq(d)'));
+  const head = fn.slice(0, fn.indexOf('\n}') + 2);
+  assert.ok(/d\.origin_event_seq/.test(head), '未消费 origin_event_seq');
+  assert.ok(!/payload/.test(head), '又在本地解析 payload（stalled/blocked 会解析不到）');
 });
 
 check('留痕行不提供重新派发 / A2A 重做入口', () => {
@@ -122,7 +144,7 @@ check('留痕行的引擎行不再显示「未派发引擎」', () => {
 
 // ── 4. 语言包：zh/en 双包齐备 ──
 check('新增词条 zh/en 双包齐备', () => {
-  ['retry_record', 'retry_badge'].forEach((k) => {
+  ['retry_record', 'retry_badge', 'stalled_badge', 'blocked_badge'].forEach((k) => {
     assert.ok(zhTasks[k], 'zh tasks.json 缺 ' + k);
     assert.ok(enTasks[k], 'en tasks.json 缺 ' + k);
   });
@@ -130,14 +152,13 @@ check('新增词条 zh/en 双包齐备', () => {
     assert.ok(zhEvents[k], 'zh events.json 缺 ' + k);
     assert.ok(enEvents[k], 'en events.json 缺 ' + k);
   });
-  // 已删除的说明条词条不得回流（页面直接跳走，不需要它）
   ['trace_record_banner', 'trace_goto_origin'].forEach((k) => {
     assert.ok(!zhEvents[k], 'zh events.json 不应再有 ' + k);
     assert.ok(!enEvents[k], 'en events.json 不应再有 ' + k);
   });
 });
 
-// ── 5. 后端：留痕不参与节点状态聚合 ──
+// ── 5. 后端契约 ──
 check('节点状态聚合排除系统留痕事件', () => {
   assert.ok(/SYSTEM_TRACE_EVENT_TYPES = \("runtime_retry", "runtime_stalled", "runtime_blocked"\)/.test(PIPELINE_STATUS));
   assert.ok(/def is_system_trace_event\(/.test(PIPELINE_STATUS));
@@ -145,24 +166,37 @@ check('节点状态聚合排除系统留痕事件', () => {
   assert.ok(/and not is_system_trace_event\(e\)/.test(agg.slice(0, 900)), '节点聚合仍会吃留痕行');
 });
 
-check('pipeline 接口回填原事件 seq 与重派次数', () => {
-  const PIPE = read('src/domains/runtime/routes/pipeline.py');
-  assert.ok(/def _attach_trace_origins\(/.test(PIPE));
-  assert.ok(/_attach_trace_origins\(db, db_lock, _repo_keys, events\)/.test(PIPE), '未接入事件构建流程');
-  // 归属口径只有一份：路由补 payload，回填逻辑在 pipeline_status
-  assert.ok(/attach_trace_origins\(events, payload_loader=_load\)/.test(PIPE), '未复用统一回填');
+check('后端下发 is_trace / trace_kind / trace_marks', () => {
   assert.ok(/def attach_trace_origins\(/.test(PIPELINE_STATUS), 'pipeline_status 缺统一回填入口');
-  assert.ok(/origin_event_seq/.test(PIPELINE_STATUS), '未回填 origin_event_seq');
-  assert.ok(/retry_count/.test(PIPELINE_STATUS), '未回填 retry_count');
+  ['is_trace', 'trace_kind', 'trace_marks', 'origin_event_seq', 'retry_count'].forEach((f) => {
+    assert.ok(new RegExp('\\b' + f + '\\b').test(PIPELINE_STATUS), '未下发 ' + f);
+  });
+  assert.ok(/TRACE_KIND_BY_EVENT_TYPE = \{/.test(PIPELINE_STATUS), '缺少留痕种类单一来源');
 });
 
-check('需求详情页路由也走同一回填（IssuesView 时间线才有数据）', () => {
-  const ISSUES = read('src/domains/runtime/routes/issues.py');
-  const bodyStart = ISSUES.indexOf('def get_issue_pipeline_by_id(');
-  const bodyEnd = ISSUES.indexOf('\ndef ', bodyStart + 10);
-  const body = ISSUES.slice(bodyStart, bodyEnd);
-  assert.ok(/attach_trace_origins\(events, payload_loader=_load_trace_payloads\)/.test(body),
-    '详情页路由未回填 origin_event_seq，前端折叠永远拿不到字段');
+check('stalled/blocked 能按 task_id 反查原事件', () => {
+  assert.ok(/def _trace_task_id\(/.test(PIPELINE_STATUS), '缺少 task_id 解析');
+  assert.ok(/task_seq_loader/.test(PIPELINE_STATUS), '缺少 task_id 兜底 loader');
+  const pipe = PIPE_ROUTE.slice(PIPE_ROUTE.indexOf('def _attach_trace_origins('));
+  assert.ok(/task_seq_loader=_load_task_seqs/.test(pipe.slice(0, 2000)), 'pipeline 路由未接 task_id 兜底');
+  const issue = ISSUES_ROUTE.slice(ISSUES_ROUTE.indexOf('def get_issue_pipeline_by_id('));
+  const body = issue.slice(0, issue.indexOf('\ndef ', 10));
+  assert.ok(/attach_trace_origins\(events, payload_loader=_load_trace_payloads/.test(body),
+    '详情页路由未回填 origin_event_seq');
+  assert.ok(/task_seq_loader=_load_trace_task_seqs/.test(body), '详情页路由未接 task_id 兜底');
+});
+
+check('补查 cursor 显式关闭（不留资源回收时机不确定）', () => {
+  const pipe = PIPE_ROUTE.slice(PIPE_ROUTE.indexOf('def _attach_trace_origins('));
+  assert.ok(/finally:\s*\n\s*c\.close\(\)/.test(pipe.slice(0, 2000)), 'pipeline 补查 cursor 未在 finally 关闭');
+  const issue = ISSUES_ROUTE.slice(ISSUES_ROUTE.indexOf('def get_issue_pipeline_by_id('));
+  const body = issue.slice(0, issue.indexOf('\ndef ', 10));
+  assert.ok(/finally:\s*\n\s*_tc\.close\(\)/.test(body), '详情页补查 cursor 未在 finally 关闭');
+});
+
+check('回填函数不再有未使用的 repo_keys 参数', () => {
+  assert.ok(/def _attach_trace_origins\(db, db_lock, events\)/.test(PIPE_ROUTE), '签名仍带 repo_keys');
+  assert.ok(/_attach_trace_origins\(db, db_lock, events\)/.test(PIPE_ROUTE), '调用点仍传 repo_keys');
 });
 
 console.log('\n' + passed + '/' + passed + ' passed');
