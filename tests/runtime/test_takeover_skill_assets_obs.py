@@ -307,3 +307,82 @@ def test_inline_payload_parse_failure_is_logged_and_falls_through(monkeypatch):
     # 后续平台链路查库：技能不存在（本用例没建表数据）→ 明确告警而非静默空壳
     assert assets["mode"] == "none"
     assert "skill_not_found" in warnings or "skill_assets_error" in warnings, warnings
+
+
+class _FakeInfo:
+    """伪造的 zip 条目：声明体积可与实际内容不一致（模拟中央目录被篡改）。"""
+
+    def __init__(self, filename: str, declared: int, actual: bytes):
+        self.filename = filename
+        self.file_size = declared
+        self._actual = actual
+
+    def is_dir(self) -> bool:
+        return False
+
+
+class _FakeEntryReader:
+    def __init__(self, payload: bytes):
+        self._buf = io.BytesIO(payload)
+
+    def __enter__(self):
+        return self._buf
+
+    def __exit__(self, *exc):
+        return False
+
+
+class _FakeZip:
+    def __init__(self, entries: list[tuple[str, int, bytes]]):
+        self._entries = [_FakeInfo(n, d, a) for n, d, a in entries]
+
+    def infolist(self):
+        return self._entries
+
+    def open(self, info):
+        # 实际内容按 _actual 返回，与 info.file_size（声明值）无关
+        return _FakeEntryReader(info._actual)
+
+
+def test_actual_decompressed_size_beats_declared_size(monkeypatch):
+    """CS3-08 整改：判限用实际解压字节，不信中央目录声明体积。
+
+    声明 1 字节、实际 500 字节的条目必须被跳过（否则恶意/损坏包可绕过
+    SKILL_FILE_MAX_BYTES 把整条读进内存）。
+    """
+    monkeypatch.setattr(takeover, "SKILL_FILE_MAX_BYTES", 100)
+    warnings = []
+    files = takeover._zip_files(
+        _FakeZip([("qa-cli/SKILL.md", 6, b"# ok\n"),
+                  ("qa-cli/big.md", 1, b"x" * 500)]),
+        "qa-cli", warnings)
+    assert files == {"qa-cli/SKILL.md": "# ok\n"}
+    assert "skill_files_skipped" in warnings, warnings
+
+
+def test_actual_size_within_limit_is_kept_even_if_declared_larger(monkeypatch):
+    """反向：声明体积虚高但实际很小 → 按实际字节收下，不误杀。"""
+    monkeypatch.setattr(takeover, "SKILL_FILE_MAX_BYTES", 100)
+    warnings = []
+    files = takeover._zip_files(
+        _FakeZip([("qa-cli/ok.md", 999, b"small")]), "qa-cli", warnings)
+    assert files == {"qa-cli/ok.md": "small"}
+    assert "skill_files_skipped" not in warnings
+
+
+def test_local_directory_budget_counts_utf8_bytes(tmp_path, monkeypatch):
+    """CS1-14 整改：本地目录模式预算按 UTF-8 字节计，与 OBS 路径同口径。
+
+    中文 references 若按字符截断会交付约 3 倍于预算的字节量；本用例把预算压到 40 字节，
+    断言落盘体积 ≤ 40 字节（而不是 ≤ 40 个字符）。
+    """
+    skill = tmp_path / "qa-cli"
+    (skill / "references").mkdir(parents=True)
+    (skill / "SKILL.md").write_text("# qa-cli\n", encoding="utf-8")
+    (skill / "references" / "zh.md").write_text("测试" * 50, encoding="utf-8")
+    monkeypatch.setattr(takeover, "SKILL_TOTAL_BYTES_BUDGET", 40)
+    files = takeover._local_skill_files(str(skill / "SKILL.md"))
+    got = files.get("references/zh.md", "")
+    assert got, files
+    assert len(got.encode("utf-8")) <= 40, len(got.encode("utf-8"))
+    assert len(got) < 100  # 字符数明显小于原内容（100 字符 / 300 字节）

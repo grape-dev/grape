@@ -25,6 +25,7 @@ import secrets
 import tempfile
 import time
 import zipfile
+import zlib
 from datetime import datetime, timezone
 from typing import Any
 
@@ -897,6 +898,20 @@ def _fetch_obs_to_temp(storage: Any, key: str, tmp_path: str, warnings: list[str
     return True
 
 
+def _take_bytes(text: str, budget: int) -> str:
+    """按 UTF-8 字节预算截断文本（本地目录与 OBS 两条链路同一口径）。
+
+    CS1-14 整改（PR #2871 第 6 轮）：本地目录模式此前按字符截断（`text[:budget]`），
+    中文 references 实际可交付约 3 倍于预算的字节量，与 OBS 路径按字节计量不一致，
+    同一份技能走两条链路体积不同、预算失去约束力。统一到字节预算，常量单点定义
+    `SKILL_TOTAL_BYTES_BUDGET`。
+    """
+    raw = text.encode("utf-8")
+    if len(raw) <= budget:
+        return text
+    return raw[:max(budget, 0)].decode("utf-8", "ignore")
+
+
 def _zip_files(zf: zipfile.ZipFile, name: str, warnings: list[str]) -> dict[str, str]:
     """从已打开的 zip 取条目：目录/越界/单文件超限/解码失败各自跳过并留稳定 code。"""
     files: dict[str, str] = {}
@@ -913,23 +928,31 @@ def _zip_files(zf: zipfile.ZipFile, name: str, warnings: list[str]) -> dict[str,
         if not rel:
             _warn_once(warnings, "skill_files_rejected")
             continue
-        if info.file_size > SKILL_FILE_MAX_BYTES:
-            log.warning(f"takeover: skill file too large skill={name} file={rel} bytes={info.file_size}")
+        # CS3-08 整改（PR #2871 第 6 轮）：zip 中央目录的 file_size 只是声明值，
+        # `zf.read` 不受它约束——声明写小、实际解压大仍会把整条读进内存绕过上限。
+        # 这里按「声明值与剩余预算中较小者 + 1」读取，用**实际字节数**判限。
+        want = max(min(SKILL_FILE_MAX_BYTES, budget), 0)
+        try:
+            with zf.open(info) as fp:
+                raw = fp.read(want + 1)
+        except (zipfile.BadZipFile, OSError, EOFError, RuntimeError, zlib.error) as e:
+            log.warning(f"takeover: skill zip entry unreadable skill={name} file={rel}: {e}")
+            _warn_once(warnings, "skill_obs_read_failed")
+            break
+        if len(raw) > SKILL_FILE_MAX_BYTES:
+            log.warning(f"takeover: skill file too large skill={name} file={rel} bytes>{SKILL_FILE_MAX_BYTES}"
+                        f" declared={info.file_size}")
             _warn_once(warnings, "skill_files_skipped")
             continue
-        if info.file_size > budget:
+        if len(raw) > budget:
             _warn_once(warnings, "skill_files_truncated")
             break
         try:
-            text = zf.read(info).decode("utf-8")
+            text = raw.decode("utf-8")
         except UnicodeDecodeError as e:
             log.warning(f"takeover: skill file decode failed skill={name} file={rel}: {e}")
             _warn_once(warnings, "skill_files_skipped")
             continue
-        except (zipfile.BadZipFile, OSError, EOFError) as e:
-            log.warning(f"takeover: skill zip entry unreadable skill={name} file={rel}: {e}")
-            _warn_once(warnings, "skill_obs_read_failed")
-            break
         files[rel] = text
         budget -= len(text.encode("utf-8"))
     return files
@@ -1051,8 +1074,11 @@ def _local_skill_files(md_path: str) -> dict[str, str]:
             except OSError as e:
                 log.debug(f"takeover: skip unreadable local reference {rel}: {e}")
                 continue
-            files[rel] = text[:budget]
-            budget -= len(files[rel])
+            piece = _take_bytes(text, budget)
+            if not piece:
+                return files
+            files[rel] = piece
+            budget -= len(piece.encode("utf-8"))
             count += 1
     return files
 
