@@ -11,6 +11,7 @@ from src.kernel.ports import vcs_cards as _vcs_cards
 from src.kernel.ports import plugins as _plugins
 from src.kernel.ports import repos as _repos
 from src.kernel.ports import pipeline as _pipeline
+from src.kernel import review_gate as _review_gate
 
 # 部署根目录（历史遗留路径 devops-bot 已迁至 grape；统一由 DB_PATH 推导）
 _DEPLOY_ROOT = os.path.dirname(os.path.dirname(DB_PATH))
@@ -440,6 +441,30 @@ def _build_scene_advanced_options(repo_key: str, issue_id: str = "") -> str:
     except Exception as _e:
         _log_safe("warning", f"prompt_builder: inject advanced options failed: {_e}")
         return ""
+
+def _resolve_review_gate_mapping(repo_key: str, issue_id: str = "") -> list:
+    """Issue #5409：解析「仓库 → 门禁命令」映射，优先于自动探测。
+
+    优先级：场景高级选项 ``review_gate_commands``（场景层）> 模板层映射文件
+    ``configs/review-gate-mapping.json``。均未配置返回空列表，由 prompt 输出
+    探测回退链。读取失败一律降级为空，不阻断 prompt 生成。
+    """
+    try:
+        from src.api.session_store import resolve_scene_id, get_scene_advanced_options
+        scene_id = resolve_scene_id(repo_key, issue_id)
+        if scene_id:
+            opts = get_scene_advanced_options(repo_key, scene_id) or {}
+            cmds = _review_gate.normalize_mapping_commands(opts.get("review_gate_commands"))
+            if cmds:
+                return cmds
+    except Exception as _e:
+        _log_safe("debug", f"prompt_builder: scene review gate mapping failed: {_e}")
+    try:
+        return _review_gate.load_repo_gate_mapping(repo_key)
+    except Exception as _e:
+        _log_safe("debug", f"prompt_builder: repo review gate mapping failed: {_e}")
+        return []
+
 
 def _build_cross_pipeline_baseline(repo_key: str, issue_id: str = "") -> str:
     """Issue #1753: 承接侧基线一致性校验指引。
@@ -1431,6 +1456,13 @@ def build_devops_agent_prompt(evt, history, oc_session_id, skills, feishu_ctx=No
                      "`repogit.read_file_at_ref_via_api`（VCS contents API ref=<sha>），"
                      "不要用必然失败的 `git show`；\n")
         parts.append("  - 任一形态都应在结论中注明只读降级。\n")
+# Issue #5409：门禁段由固定脚本名改为「映射优先 + 探测回退链」，
+        # 无 run-checks.sh 的仓库不再整体降级。
+        _gate_mapping = _resolve_review_gate_mapping(
+            _rk or f"{evt.get('source', '')}:{evt.get('repository', '')}",
+            evt.get("issue_id", "") or "")
+        parts.append(_review_gate.render_gate_section(
+            _review_gate.mapped_gate_plan(_gate_mapping)))
     # 关联仓库提示（QA/SRE agent 需要知道关联仓库信息以做联合验证/部署；
     # Issue #6101 QA 复审：coding 也必须知道目标实现仓是其真实落点，否则只在宿主仓空跑）。
     _env_extra_map = evt.get("_env_extra", {}) if isinstance(evt.get("_env_extra"), dict) else {}
