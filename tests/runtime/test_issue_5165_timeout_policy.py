@@ -443,6 +443,15 @@ class TestTimeoutAttribution:
         assert "tier=max" in msg
         assert "overridden_by_env=RUNTIME_TASK_TIMEOUT,AGENT_SILENT_WINDOW" in msg
 
+    def test_failure_message_no_env_tag_when_config_wins(self):
+        """M-1（第4轮）：配置段优先于部署 env 时不得标 overridden_by_env。"""
+        msg = tp.build_timeout_failure_message(
+            {"skill": "custom-x", "agent_type": "coding"}, 7200,
+            cfg={"agent_defaults": {"coding": 7200}},
+            env={"RUNTIME_TASK_TIMEOUT": "3600"})
+        assert "tier=max" in msg
+        assert "overridden_by_env" not in msg
+
 
 # ── AC5：超时收尾 progress_snapshot ───────────────────────────
 

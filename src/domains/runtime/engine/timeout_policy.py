@@ -451,11 +451,17 @@ def timeout_attribution(task: Optional[Dict[str, Any]] = None,
         _explicit = []
         _scope = os.environ if env is None else env
         _tenv = _task_env(task)
-        for _key in (_ENV_TASK_TIMEOUT, _ENV_SILENT_WINDOW):
-            # os.environ 是 os._Environ（MutableMapping，不是 dict），生产路径
-            # env=None 必须按 Mapping 判定，否则标记永不输出（QA CS3-08）。
-            if ((isinstance(_scope, Mapping) and _scope.get(_key))
-                    or _tenv.get(_key)):
+        for _key, _actual in ((_ENV_TASK_TIMEOUT, p["task_timeout"]),
+                              (_ENV_SILENT_WINDOW, p["silent_window"])):
+            # 按「实际生效值」判定，而非按键存在性：配置段（per_skill /
+            # agent_defaults）优先于部署 env 时，标 overridden_by_env 会指错来源
+            # （QA 第4轮 M-1）。任务 env 优先于进程 env（与 resolve_policy 同序）；
+            # os.environ 是 os._Environ，不是 dict，必须按 Mapping 读（CS3-08）。
+            _raw = _tenv.get(_key)
+            if not _raw and isinstance(_scope, Mapping):
+                _raw = _scope.get(_key)
+            _val = _positive_float(_raw)
+            if _val is not None and abs(float(_actual) - _val) < 0.5:
                 _explicit.append(_key)
         _override = (", overridden_by_env=" + ",".join(_explicit)
                      if _explicit else "")
