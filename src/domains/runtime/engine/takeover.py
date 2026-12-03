@@ -24,6 +24,7 @@ import os
 import secrets
 import tempfile
 import time
+import zipfile
 from datetime import datetime, timezone
 from typing import Any
 
@@ -836,7 +837,7 @@ def _segments(repo_key: str, issue_id: str) -> list[dict]:
 SKILL_FILE_MAX_BYTES = 512 * 1024  # 单文件上限：与 issue #5348 本地 references 预算一致
 SKILL_TOTAL_BYTES_BUDGET = 512 * 1024  # 技能 references 总字节预算：与本地目录模式同口径
 SKILL_MAX_FILES = 50  # references 文件条数上限：与本地目录模式同口径
-SKILL_ZIP_MAX_BYTES = 100 * 1024 * 1024  # 与技能上传解压上限 SKILL_MAX_EXTRACT_BYTES 同口径
+SKILL_ZIP_MAX_BYTES = int(os.environ.get("SKILL_MAX_EXTRACT_BYTES", str(100 * 1024 * 1024)))  # zip 包体积上限；与上传侧同源 env，避免运维调上限后接管侧漂移
 
 
 def _warn_once(warnings: list[str], code: str) -> None:
@@ -879,7 +880,6 @@ def _read_obs_skill(storage: Any, key: str, name: str, warnings: list[str]) -> d
     先落临时文件再打开，避免 read_bytes 把整个包读进进程内存；单文件/总预算在
     解析后按条目再裁一次。
     """
-    import zipfile
     fd, tmp_path = tempfile.mkstemp(prefix="grape-skill-", suffix=".zip")
     os.close(fd)
     try:
@@ -889,7 +889,7 @@ def _read_obs_skill(storage: Any, key: str, name: str, warnings: list[str]) -> d
                 if not ok:
                     _warn_once(warnings, "skill_obs_read_failed")
                     return {}
-            else:  # 兼容测试桩
+            else:  # 兼容仅实现 read_bytes 的测试桩
                 raw = storage.read_bytes(key)
                 if not raw:
                     _warn_once(warnings, "skill_obs_read_failed")
@@ -904,6 +904,8 @@ def _read_obs_skill(storage: Any, key: str, name: str, warnings: list[str]) -> d
             seen = 0
             with zipfile.ZipFile(tmp_path) as zf:
                 for info in zf.infolist():
+                    if info.is_dir():
+                        continue
                     seen += 1
                     if seen > SKILL_MAX_FILES or budget <= 0:
                         _warn_once(warnings, "skill_files_truncated")
@@ -913,6 +915,7 @@ def _read_obs_skill(storage: Any, key: str, name: str, warnings: list[str]) -> d
                         _warn_once(warnings, "skill_files_rejected")
                         continue
                     if info.file_size > SKILL_FILE_MAX_BYTES:
+                        log.warning(f"takeover: skill file too large skill={name} file={rel} bytes={info.file_size}")
                         _warn_once(warnings, "skill_files_skipped")
                         continue
                     if info.file_size > budget:
@@ -934,8 +937,8 @@ def _read_obs_skill(storage: Any, key: str, name: str, warnings: list[str]) -> d
     finally:
         try:
             os.unlink(tmp_path)
-        except OSError:
-            pass
+        except OSError as e:
+            log.debug(f"takeover: remove temp skill zip failed path={tmp_path}: {e}")
 
 
 def _flat_assets(files: dict[str, str], warnings: list[str]) -> dict:
