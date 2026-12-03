@@ -4609,7 +4609,8 @@ onBeforeUnmount(function () {
 .isk :deep(.isk-retry-badge) {
   font-size: 9px;
   color: var(--t3, #86868b);
-  background: rgba(0, 0, 0, 0.05);
+  /* 用既有灰阶令牌派生底色：暗色档与卡片同色，硬编码 rgba(0,0,0,.05) 会看不见 */
+  background: color-mix(in srgb, var(--t3, #86868b) 12%, transparent);
   border-radius: 999px;
   padding: 1px 6px;
 }

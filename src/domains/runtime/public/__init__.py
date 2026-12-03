@@ -535,12 +535,21 @@ def latest_task_status(repo_key: str, issue_id: str) -> str:
 
 
 def latest_event_brief(repo_key: str, issue_id: str) -> dict[str, Any] | None:
-    """某 Issue 最新事件（seq/event_type/status/result）。"""
+    """某 Issue 最新事件（seq/event_type/status/result）。
+
+    系统留痕行（重派/停滞/阻塞）不是执行载体，按 MAX(seq) 选中会顶替原节点真实
+    状态（QA #5402 F-2）；这里与 `pipeline_status.is_system_trace_event` 同口径排除。
+    """
+    from src.api.pipeline_status import SYSTEM_TRACE_EVENT_TYPES
+    _trace = tuple(SYSTEM_TRACE_EVENT_TYPES)
+    _trace_ph = ",".join("?" for _ in _trace)
     with _any_cursor() as c:
         c.execute(
             "SELECT seq, event_type, status, result FROM events "
-            "WHERE repo_key=? AND issue_id=? ORDER BY seq DESC LIMIT 1",
-            (repo_key, str(issue_id)),
+            "WHERE repo_key=? AND issue_id=? "
+            f"AND event_type NOT IN ({_trace_ph}) "
+            "ORDER BY seq DESC LIMIT 1",
+            (repo_key, str(issue_id), *_trace),
         )
         row = c.fetchone()
     if not row:
