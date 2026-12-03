@@ -1025,8 +1025,14 @@ def _extract_plugin_package(content: bytes, filename: str) -> tuple:
 
     校验链：大小上限 → zip 解压（含解压总量上限）→ 空包/杂项包 →
     manifest.json 所在目录定位（#1502 项3：插件根 = manifest 所在目录）→
-    manifest JSON 解析。返回 (tmp_dir, plugin_dir, manifest_text, manifest)，
+    manifest JSON 解析。返回
+    (tmp_dir, plugin_dir, manifest_text, manifest, manifest_derived)，
     调用方 finally 负责 shutil.rmtree(tmp_dir)。
+
+    Issue #5430（三清单口径统一）：zip 仅含 A1 plugin.json 时，按
+    `plugin_market.compat.derive_market_manifest` 机械派生 B1 manifest.json
+    并落到插件目录（随包存储，市场详情/安装读到同一份）；两份同存时以
+    显式 B1 为准（不派生）。manifest_derived 标记本次是否走派生路径。
     """
     if len(content) > MAX_UPLOAD_BYTES:
         raise HTTPException(status_code=400, detail={
@@ -1061,19 +1067,53 @@ def _extract_plugin_package(content: bytes, filename: str) -> tuple:
 
     # Issue #1502 项3：插件根判定 = manifest.json 所在目录（不再取第一个条目）。
     # 兼容根平铺与 <插件名>/ 单子目录前缀；多条 manifest.json 取最浅层级。
-    manifest_path = None
-    plugin_dir = extract_dir
-    for _root, _dirs, _files in os.walk(extract_dir):
-        _dirs[:] = [d for d in _dirs
-                    if d not in ("__MACOSX", ".DS_Store", ".git") and not d.startswith(".")]
-        if "manifest.json" in _files:
-            manifest_path = os.path.join(_root, "manifest.json")
-            plugin_dir = os.path.abspath(_root)
-            break
+    def _find_in_package(basename: str) -> str:
+        for _root, _dirs, _files in os.walk(extract_dir):
+            _dirs[:] = [d for d in _dirs
+                        if d not in ("__MACOSX", ".DS_Store", ".git") and not d.startswith(".")]
+            if basename in _files:
+                return os.path.join(_root, basename)
+        return ""
+
+    manifest_path = _find_in_package("manifest.json")
+    manifest_derived = False
+    if not manifest_path:
+        # Issue #5430：A1-only 包兼容——仅含 plugin.json 时机械派生 B1 manifest.json。
+        # 双清单时上面已命中 manifest.json → 显式 B1 优先，此处不参与。
+        plugin_json_path = _find_in_package("plugin.json")
+        if plugin_json_path:
+            plugin_dir = os.path.abspath(os.path.dirname(plugin_json_path))
+            try:
+                with open(plugin_json_path, encoding="utf-8-sig") as f:
+                    plugin_json = json.loads(f.read())
+            except Exception as e:
+                raise HTTPException(status_code=400, detail={
+                    "code": 400, "error_code": "PLUGIN_PLUGIN_JSON_INVALID",
+                    "message": f"plugin.json 不是合法 JSON: {e}"})
+            from src.domains.mgmt.plugin_market.compat import (
+                derive_market_manifest)
+            from src.domains.mgmt.plugin_market.manifest import ManifestValidationError
+            try:
+                derived = derive_market_manifest(plugin_json)
+            except ManifestValidationError as e:
+                raise HTTPException(status_code=400, detail={
+                    "code": 400, "error_code": "PLUGIN_PLUGIN_JSON_INVALID",
+                    "message": "plugin.json 无法派生 B1 manifest.json",
+                    "errors": list(e.errors)})
+            manifest_path = os.path.join(plugin_dir, "manifest.json")
+            try:
+                with open(manifest_path, "w", encoding="utf-8") as f:
+                    f.write(json.dumps(derived, ensure_ascii=False, indent=2))
+            except OSError as e:
+                raise HTTPException(status_code=400, detail={
+                    "code": 400,
+                    "message": f"派生 manifest.json 写入插件目录失败: {e}"})
+            manifest_derived = True
     if not manifest_path:
         raise HTTPException(status_code=400, detail={
             "code": 400, "error_code": "PLUGIN_MANIFEST_MISSING",
-            "message": "插件目录缺少 manifest.json（须位于插件目录根）"})
+            "message": "插件目录缺少 manifest.json 或 plugin.json（须位于插件目录根）"})
+    plugin_dir = os.path.abspath(os.path.dirname(manifest_path))
     try:
         with open(manifest_path, encoding="utf-8-sig") as f:
             manifest_text = f.read()
@@ -1082,11 +1122,13 @@ def _extract_plugin_package(content: bytes, filename: str) -> tuple:
         raise HTTPException(status_code=400, detail={
             "code": 400, "error_code": "PLUGIN_MANIFEST_INVALID",
             "message": f"manifest.json 不是合法 JSON: {e}"})
-    return tmp_dir, plugin_dir, manifest_text, manifest
+    return tmp_dir, plugin_dir, manifest_text, manifest, manifest_derived
 
 
 @router.post("/upload", operation_id="plugins_upload", summary="Upload plugin (user personal / repo)",
-             description="Uploads a plugin ZIP (manifest.json required in plugin dir). "
+             description="Uploads a plugin ZIP (manifest.json required in plugin dir; "
+                         "A1 plugin.json-only packages are accepted — the server derives "
+                         "the B1 manifest.json, Issue #5430). "
                          "scope=user stores a personal plugin; scope=repo requires repo. "
                          "L0 validation runs synchronously (A1 adapter; builtin minimal fallback when A1 not merged).")
 async def upload_plugin(file: UploadFile = File(...), user: dict = Depends(get_current_user_or_api_key),
@@ -1096,7 +1138,9 @@ async def upload_plugin(file: UploadFile = File(...), user: dict = Depends(get_c
                         source_branch: str = Form("")):
     """上传插件 ZIP。scope=user 存个人插件；scope=repo 存仓库插件（需指定 repo）。
 
-    manifest.json 必须位于插件目录根（必填字段 name/version，完整 schema 属 A1 #1079）。
+    manifest.json 必须位于插件目录根（必填字段 name/version，完整 schema 属 A1 #1079）；
+    Issue #5430：仅含 A1 plugin.json 的包亦接受——服务端机械派生 B1 manifest.json
+    （映射见 plugin_market.compat），双清单时以显式 B1 为准。
     上传时同步 L0 校验（适配层），非法 manifest 4xx + 明确错误码，不入库。
     Issue #1798：声明 source_repo/source_ref（40 位 commit sha）时做来源一致性
     门控（scope=repo 必须声明；非 HEAD 产物 409 PLUGIN_SOURCE_MISMATCH 拦截）；
@@ -1130,8 +1174,8 @@ async def upload_plugin(file: UploadFile = File(...), user: dict = Depends(get_c
 
     tmp_dir = ""
     try:
-        tmp_dir, plugin_dir, manifest_text, manifest = _extract_plugin_package(
-            content, file.filename)
+        (tmp_dir, plugin_dir, manifest_text, manifest,
+         manifest_derived) = _extract_plugin_package(content, file.filename)
         plugin_name = os.path.basename(plugin_dir)
 
         # L0 校验（适配层，上传时同步；非法不入库）
@@ -1234,7 +1278,10 @@ async def upload_plugin(file: UploadFile = File(...), user: dict = Depends(get_c
             except Exception as e:
                 raise HTTPException(status_code=502, detail={"code": 502, "message": f"插件上传存储失败: {e}"})
             resp = {"message": f"插件 {m_name}@{m_version} 上传成功", "plugin_id": plugin_id,
-                    "l0_validator": l0["validator"], "consistency": consistency}
+                    "l0_validator": l0["validator"], "consistency": consistency,
+                    # Issue #5430：A1-only 包由服务端派生 B1 manifest（随包存储）
+                    "manifest_derived": manifest_derived,
+                    "manifest_source": "plugin.json" if manifest_derived else "manifest.json"}
             if l0["degraded"]:
                 resp["l0_degraded_hint"] = l0_degraded_hint()
             # Issue #1795：L0 软提示（新插件首版建议 0.0.1）随成功响应返回，不阻断
@@ -1282,8 +1329,8 @@ async def validate_plugin_consistency(file: UploadFile = File(...),
     tmp_dir = ""
     try:
         # zip→manifest 流水与 /upload 共用同一实现（QA 修复⑧：口径一致零复制）
-        tmp_dir, plugin_dir, _manifest_text, manifest = _extract_plugin_package(
-            content, file.filename)
+        (tmp_dir, plugin_dir, _manifest_text, manifest,
+         _manifest_derived) = _extract_plugin_package(content, file.filename)
 
         consistency = await _evaluate_source_gate(scope, source_repo, source_ref,
                                                  plugin_dir, manifest,
