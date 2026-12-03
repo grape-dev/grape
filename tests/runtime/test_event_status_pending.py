@@ -217,3 +217,25 @@ class TestMigrateEventStatusPending:
         with db_lock:
             evt = db.cursor().execute("SELECT status FROM events WHERE seq=?", (seq,)).fetchone()
         assert evt[0] == "pending"
+
+    def test_migrate_skips_system_timeline_events(self):
+        """系统时间线留痕事件（重派/停摆/阻塞）不携带任务，不得迁移为 pending。
+
+        它们自身 seq 无 agent_tasks 关联（任务挂在 payload 指向的原事件上），
+        旧判据会把它们当成「入队后从未被认领」，显示成排队中的执行事件。
+        """
+        from src.api.db_setup import _migrate_event_status_pending
+        seq = 96305
+        with db_lock:
+            c = db.cursor()
+            c.execute(
+                "INSERT INTO events (seq, repo_key, event_type, agent_type, title, actor,"
+                " summary, payload, status, result, created_at, started_at) "
+                "VALUES (?, 'gitcode:test/pend', 'runtime_retry', 'qa', 't', 'grape-runtime',"
+                " 's', '{}', 'running', '', datetime('now'), '')",
+                (seq,))
+            db.commit()
+        _migrate_event_status_pending()
+        with db_lock:
+            evt = db.cursor().execute("SELECT status FROM events WHERE seq=?", (seq,)).fetchone()
+        assert evt[0] == "running", "时间线留痕事件不得被迁移为 pending（会被当成排队执行）"

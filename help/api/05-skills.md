@@ -1,9 +1,15 @@
 # Skills 技能接口（/api/skills）
 
 > 对外公开，认证：`get_current_user_or_api_key`。
-> scope（x-token-scope）：多数 = **user_only**（`grape_` API Key / JWT；`tk_` → 403）；
-> `skills_upload`、`skills_list`、`skills_detail` 与**子技能三端点**（`sub`/`sub get`/`package-sub`）为 **dual**
-> （会话 token 可调，agent 运行时按需加载）；其余均为 **user_only**。
+> scope（x-token-scope）：**读端点 = dual**（会话 token `tk_` 可调），**写端点以 user_only 为主**，
+> 例外是两条「会话可写自己仓库技能包」的入口：`skills_upload` 与 `skills_update`（见下）。
+> 2026-11-30 改判（原 2026-09-15 "batch A" 把只读端点一起收紧为 user_only，agent 任务里恒 403）：
+> dual = `skills_list`、`skills_detail`、**子技能三端点**（`sub`/`sub get`/`package-sub`）、
+> `skills_search`、`skills_stats`、`skills_agent_stats`、`skills_featured`、`skills_categories`、
+> `skills_tag_suggest`、`skills_download`、`skills_upload`、`skills_update`；
+> user_only = 删除/转档/元信息/点赞/评论等其余**写**动作（`skills_upload`/`skills_update` 对会话只开放
+> 令牌绑定仓库下的仓库技能，个人与官方技能仍只认人类身份）。
+> 改判依据见 `docs/weekly-13/read-scope-reclassification.md`。
 
 ## GET /api/skills — 技能列表
 
@@ -30,7 +36,7 @@
 
 ## GET /api/skills/categories — 技能分类
 
-> scope（x-token-scope）：**user_only**（`grape_` API Key / JWT；`tk_` → 403）
+> scope（x-token-scope）：**dual**（会话 token `tk_` 可读；2026-11-30 由 user_only 改判——只读端点不要求 user_scope）
 > CLI：`grape skills categories`（operation_id=`skills_categories`）。
 
 | 出参 | `{categories: [...], tree: [...]}`（`categories` 为 Issue #179 旧一级列表；`tree` 为 Issue #2761 统一分类树） |
@@ -40,7 +46,7 @@
 
 ## GET /api/skills/tag-suggest — 技能标签推荐
 
-> scope（x-token-scope）：**user_only**（`grape_` API Key / JWT；`tk_` → 403）
+> scope（x-token-scope）：**dual**（会话 token `tk_` 可读；2026-11-30 由 user_only 改判——只读端点不要求 user_scope）
 
 | Query | 类型 | 必填 | 说明 |
 |------|------|:---:|------|
@@ -65,7 +71,7 @@
 
 ## GET /api/skills/featured — 精选技能
 
-> scope（x-token-scope）：**user_only**（`grape_` API Key / JWT；`tk_` → 403）
+> scope（x-token-scope）：**dual**（会话 token `tk_` 可读；2026-11-30 由 user_only 改判——只读端点不要求 user_scope）
 > CLI：`grape skills featured`（operation_id=`skills_featured`）。
 
 | Query | `limit`（可选，默认 5）、`repo`（可选，scope 过滤） |
@@ -75,7 +81,7 @@
 ---
 
 ## GET /api/skills/stats — 技能统计
-> scope（x-token-scope）：**user_only**（`grape_` API Key / JWT；`tk_` → 403）
+> scope（x-token-scope）：**dual**（会话 token `tk_` 可读；2026-11-30 由 user_only 改判——只读端点不要求 user_scope）
 > CLI：`grape skills stats`。
 
 | 出参 | `{skill_name: {scene_count: N, repo_count: N}}`（scene_skill_ref 聚合） |
@@ -84,7 +90,7 @@
 ---
 
 ## GET /api/skills/search — 搜索技能
-> scope（x-token-scope）：**user_only**（`grape_` API Key / JWT；`tk_` → 403）
+> scope（x-token-scope）：**dual**（会话 token `tk_` 可读；2026-11-30 由 user_only 改判——只读端点不要求 user_scope）
 > CLI：`grape skills search`。
 
 | Query | `q`（必填） |
@@ -104,7 +110,8 @@
 ---
 
 ## GET /api/skills/by-id/{skill_id}/download — 下载技能 ZIP
-> scope（x-token-scope）：**user_only**（`grape_` API Key / JWT；`tk_` → 403）
+> scope（x-token-scope）：**dual**（会话 token `tk_` 可读；2026-11-30 由 user_only 改判——只读端点不要求 user_scope）
+> 会话 token 下载按**绑定仓库**收窄：`repo` 缺省取 token 的 `repo_key`，显式传别的仓 → 403 `REPO_OUT_OF_SESSION_SCOPE`。
 > CLI：`grape skills download --id {skill_id}`（operation_id=`skills_download`）。
 
 | Path | `{skill_id}` |
@@ -170,7 +177,10 @@
 > scope（x-token-scope）：**user_only**（`grape_` API Key / JWT；`tk_` → 403）
 > operation_id=`skills_patch_meta`（Issue #3202：tags/summary/description/category/agent_type
 > 原地更新，不产生新版本行；与 `POST /api/skills/by-id/{skill_id}/update`（需重传 ZIP 包）
-> 互补，权限口径一致：official 403、user 本人、repo 托管人）。
+> 互补：official 403、user 本人、repo 托管人）。
+>
+> 注意二者 scope 已不同：`update` 为 **dual**——会话 token（`tk_`/`tko_`）可更新**其绑定仓库**下的
+> 仓库技能（scope=repo 且 owner 等于绑定仓库，其它一律 403）；`patch_meta` 仍是 user_only。
 
 | Path | `{skill_id}` |
 | Body | `{tags?, summary?, description?, category_id?, cat_l1_id?, cat_l2_id?, agent_type?, clear_category?, intro?}`（至少一项） |

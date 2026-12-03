@@ -15,6 +15,42 @@
 - `pull_request_opened` → 执行 Step A1 配置检查。
 - `pull_request_updated` / `push` / `note_hook_pr` → 跳过配置检查（已在创建时查过）。
 
+### Step A0b · 工作分支交付状态校验（对齐结果优先，Issue #5139）
+> 判定口径：`feat/issue-$ISSUE_NUMBER` 是 coding 的交付分支。**远端不存在（`commits --sha` 返回 404）= coding 未推送，视为未交付**；此时工作区可能已检出基线分支，本地存在同名分支也不等于已交付。平台在建树前已探测远端分支，缺失时工作区元数据落 `branch_delivered=false` 并注入环境变量。
+>
+> ⚠️ **判定优先级（对齐证据优先；marker `branch_delivered=true` 仅表示「远端交付分支存在」，不等于已按被审 head 对齐）**：
+> 1. **已对齐证据**：存在有效 `GRAPE_DELIVERY_SHA`（非空且 `git rev-parse --verify` 可解析）**且** `GRAPE_DELIVERY_HEAD_CHECK` 不是 `degraded_unverified` / `degraded_readonly`（或元数据 `branch_delivered_aligned=true`）→ 工作区已按被审 PR head sha 对齐，**视为已交付**，不再凭第 2 步 `feat/issue-N` 404 判未交付。
+> 2. **分支存在但 head 未核验/降级**：marker `branch_delivered=true` 只说明远端交付分支存在；若 `GRAPE_DELIVERY_SHA` 为空 / 不可解析，或 `GRAPE_DELIVERY_HEAD_CHECK=degraded_unverified`（`pulls get` 抖动），必须**先重取 `grape git-repo pulls get` 的 head.sha 并对齐/核验**，不得直接把 marker true 当已交付继续验收（#4842 J7）；`degraded_readonly` 按提示的替代读取方式处理。
+> 3. **未交付证据**：仅当既无已对齐证据（无有效 `GRAPE_DELIVERY_SHA` 且元数据 `branch_delivered_aligned` 非 true），**且** `branch_delivered=false` / 第 2 步 `commits --sha` 返回 404 时，判「未交付」。
+> 即：交付分支缺失但已按 PR head 对齐（有效 `GRAPE_DELIVERY_SHA` 且 HEAD_CHECK 非 degraded）时，属于本 Issue 要支持的「已交付」形态，不得回退；反之 marker true 但 head 未核验时，重取为先。
+
+```bash
+# 1) 先读平台探测/对齐结论（worktree 初始化时写入，机读优先）
+echo "branch_delivered=${GRAPE_BRANCH_DELIVERED:-unknown}"
+echo "branch_delivered_hint=${GRAPE_BRANCH_DELIVERED_HINT:-}"
+jq '{branch_delivered, branch_delivered_hint, baseline}' \
+  "$(grape git rev-parse --show-toplevel)/.grape-workspace.json" 2>/dev/null
+# 有效交付 sha（已按被审 PR head 对齐）= 已交付证据
+if [ -n "${GRAPE_DELIVERY_SHA:-}" ] \
+  && grape git rev-parse --verify --quiet "${GRAPE_DELIVERY_SHA}^{commit}" >/dev/null; then
+  echo "aligned_delivery_sha=${GRAPE_DELIVERY_SHA}（已对齐，按已交付处理）"
+fi
+
+# 2) 独立复核远端交付分支是否存在（不存在 = 上游 404，coding 未交付）
+DELIVERY_BRANCH="feat/issue-$ISSUE_NUMBER"
+grape git-repo commits --owner "$REPO_OWNER" --repo "$REPO_NAME" --sha "$DELIVERY_BRANCH" --per_page 1 --json-out
+# 返回 404 / 错误包络 → 未交付（仅在对齐证据缺失时采信）；返回 commit 列表 → 已交付
+
+# 3) 本地分支名不足以证明交付：远端 404 时本地 feat/issue-N 只是占位
+grape git rev-parse --abbrev-ref HEAD
+grape git ls-remote origin "refs/heads/$DELIVERY_BRANCH"
+```
+- **对齐证据存在**（有效 `GRAPE_DELIVERY_SHA` 且 `GRAPE_DELIVERY_HEAD_CHECK` 非 degraded，或元数据 `branch_delivered_aligned=true`）→ 按「已交付」继续验收；第 2 步即使返回 404（交付分支已删/未保留）也不得据此回退，以对齐结果为准。
+- **marker `branch_delivered=true` 但无有效 `GRAPE_DELIVERY_SHA` / `GRAPE_DELIVERY_HEAD_CHECK=degraded_unverified`** → 分支存在但被审 head 未核验：先重取 `grape git-repo pulls get` 的 head.sha 对齐后再判定，不得直接当已交付（#4842 J7）。
+- **对齐证据缺失且** `branch_delivered=false` / 复核 404 → **不得按「coding 已交付」继续验收**：记录「coding 未推送交付分支」结论并回退（评论说明、按流水线交回 coding），不要在该工作区产出通过/驳回的业务 finding。
+- 环境变量/元数据缺失（旧版本工位）且复核命令网络失败（非 404）→ 按「无法核实」处理，重试复核；不得把网络错误当作未交付。
+- `branch_delivered` 缺省（旧版本未注入）且无有效 `GRAPE_DELIVERY_SHA` 时，以第 2 步 `commits --sha` 的 404 为准。
+
 ### Step A1 · PR 配置检查（仅首次 `pull_request_opened`）
 ```bash
 # 取 PR 详情；同时解析目标合入分支（PR 的 base）供 Step 4 工作流审查核对基准

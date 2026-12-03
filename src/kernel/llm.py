@@ -23,17 +23,20 @@ import urllib.request
 
 DEFAULT_MODEL = "deepseek-v4.1-flash-1017"
 
-# AI 填写默认调用参数（Issue #3976 QA B2 登记）。
-# 五源登记：AI_FILL_MAX_TOKENS = <undecided: 需要真实 SKILL.md 样本上「摘要+描述+五槽」
-#           输出的 token 分布与合法 JSON 率实测>，暂用 1200；
-#           AI_FILL_TEMPERATURE = <undecided: 同输入多次输出字段可用率实测>，暂用 0.2；
-#           AI_FILL_TIMEOUT_SECONDS = <undecided: 上游 p95/p99 时延实测并与前端/网关
-#           超时对齐>，暂用 60。
+# AI 填写默认调用参数（Issue #3976 QA B2 登记；2026-11-30 本地实测后回填定值）。
+# 实测口径（weekly-13 本地冒烟，glm-5.3 / opengw 网关）：网关不响应
+# thinking:{type:disabled}，推理 token 稳定消耗 4k-9k；max_tokens=1200/4000 时
+# 推理吃满预算、content 为空串（finish_reason=length，out_chars=0），ai-fill
+# 必然 502——AI_FILL_MAX_TOKENS 定为 16000（≥ 峰值推理 + 完整 JSON 产出）。
+# 五源登记：AI_FILL_TEMPERATURE = <undecided: 同输入多次输出字段可用率实测>，
+#           暂用 0.2（沿既有值，未做多样本可用率测量，改动前先补测）。
 # 均可用环境变量覆盖（GRAPE_AI_FILL_*）；此处为单一来源，调用方不得再各自硬编码。
 # 与 autopilot 润色的 1000/0.3/30 是两套独立口径，互不混用。
-AI_FILL_MAX_TOKENS = int(os.environ.get("GRAPE_AI_FILL_MAX_TOKENS", "1200"))
+AI_FILL_MAX_TOKENS = int(os.environ.get("GRAPE_AI_FILL_MAX_TOKENS", "16000"))
 AI_FILL_TEMPERATURE = float(os.environ.get("GRAPE_AI_FILL_TEMPERATURE", "0.2"))
-AI_FILL_TIMEOUT_SECONDS = int(os.environ.get("GRAPE_AI_FILL_TIMEOUT_SECONDS", "60"))
+# 实测同上：glm-5.3 本 prompt 完整产出耗时 ~90s（60s 会超时），放宽到 180s
+# （≈2× 实测 p 峰）；deepseek-v4.1-flash-1017 同 prompt 实测 3-5s，取宽不取窄。
+AI_FILL_TIMEOUT_SECONDS = int(os.environ.get("GRAPE_AI_FILL_TIMEOUT_SECONDS", "180"))
 
 _log = logging.getLogger("grape.llm")
 

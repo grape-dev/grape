@@ -66,6 +66,17 @@ def to_repo_key(owner_repo: str, provider: str = "") -> str:
     return f"{_p}:{owner_repo}"
 
 
+def bare_matches(bound_repo_key: str, repo: str) -> bool:
+    """无前缀 repo 是否就是 bound 仓库（只比 owner/repo，忽略 provider）。
+
+    会话收窄要在解析前先用它判断：否则 to_repo_key 会把无前缀 repo 默认成
+    gitcode 前缀，非 gitcode 绑定（github:o/r）的合法请求被误判越权。
+    """
+    if not bound_repo_key or not repo or ":" in repo:
+        return False
+    return repo.strip().lower() == from_repo_key(bound_repo_key).strip().lower()
+
+
 def from_repo_key(repo_key: str) -> str:
     """gitcode:owner/repo → owner/repo（前端展示 / URL / API 输出）。"""
     if not repo_key:
@@ -774,11 +785,15 @@ A2A_MISSING_CROSS_PIPELINE_FIELDS = "A2A_MISSING_CROSS_PIPELINE_FIELDS"
 A2A_GATE_DUPLICATE_FINGERPRINT = "A2A_GATE_DUPLICATE_FINGERPRINT"
 """Issue #4909：同 payload fingerprint 窗口内已派发 → 派发门禁跳过。"""
 
+A2A_GATE_CROSS_CHANNEL_ACTIVE = "A2A_GATE_CROSS_CHANNEL_ACTIVE"
+"""Issue #5119：同 Issue 同阶段已有 issue_updated/a2a 在跑 → 跨通道互斥跳过并复用。"""
+
 A2A_GATE_ERROR_CODES = {
     "downstream_running": A2A_GATE_DOWNSTREAM_RUNNING,
     "active_dispatch": A2A_GATE_ACTIVE_DISPATCH,
     "duplicate_key": A2A_GATE_DUPLICATE_KEY,
     "duplicate_fingerprint": A2A_GATE_DUPLICATE_FINGERPRINT,
+    "cross_channel_active": A2A_GATE_CROSS_CHANNEL_ACTIVE,
 }
 """派发门禁 kind → 结构化错误码（禁止在调用点拼 ``A2A_GATE_{kind}``）。"""
 
@@ -808,6 +823,7 @@ A2A_ERROR_CODES = (
     A2A_TARGET_SCENE_MISSING_NODE,
     A2A_MISSING_CROSS_PIPELINE_FIELDS,
     A2A_GATE_DUPLICATE_FINGERPRINT,
+    A2A_GATE_CROSS_CHANNEL_ACTIVE,
 )
 """全部 A2A 目标仓/门禁错误码（事件终态 / 响应 detail 的唯一枚举）。"""
 

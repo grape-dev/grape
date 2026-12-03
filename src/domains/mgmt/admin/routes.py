@@ -11,6 +11,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, Field
 from typing import Optional
 from src.domains.mgmt.admin import db as admin_db
+from src.domains.mgmt.admin import runtime_credentials_routes as _gcred_routes  # [A8] #2644 全局凭据控制台子路由
 from src.api.deps import require_admin
 from src.kernel.config import log
 from src.kernel.auth_sdk.cookie_utils import _cookie_secure
@@ -1044,3 +1045,6 @@ for _obj_router in (
     _views_routes,
 ):
     router.include_router(_obj_router.router)
+
+# [架构守护 3.0 · #2644 A8] 全局凭据控制台独立子路由（循环外单次挂载）
+router.include_router(_gcred_routes.router)

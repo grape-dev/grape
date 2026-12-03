@@ -781,6 +781,27 @@ def own_process_contract_gate(schema: dict) -> None:
         raise RuntimeError(f"contract integrity check error: {e}")
 
 
+# Issue #5182（QA 复审 M-1 / A8）：侧进程「契约前缀 → 属主进程 → 路由模块」的
+# **单一事实源**。两处消费本常量：
+#   · 本文件 `custom_openapi` 的合并（只补 schema，Mgmt 进程不新增真实端点）；
+#   · `src.api.openapi_merge._prune_unmounted_whitelisted_paths` 的挂载面剔除
+#     （属主 peer 路由表里一条都没有 → 该前缀下 path 整组剔除 → 端点数偏离基线 →
+#     `enforce_contract_integrity` 拦下）。
+# 新增侧进程路由族只改这一处。两处各自再抄一份清单必然漂移：合并侧补了 schema、剔除侧
+# 不认识该前缀，属主进程漏挂载时端点数仍等于基线，回到 Issue #5182 的「CI 绿、部署降级」。
+# 一致性守卫：tests/api/test_contract_groups_cover_baseline.py。
+SIDE_PROCESS_CONTRACT_GROUPS: tuple[tuple[str, str, str], ...] = (
+    # webhook(/api/a2a，Issue #9427)：交办命令缺失，流水线停在 issue 节点
+    ("/api/a2a", "event", "src.domains.runtime.routes.webhook"),
+    # runtime 全量（标签/别名/接管等用户态操作）
+    ("/api/runtime", "worker", "src.domains.runtime.routes.runtime"),
+    # 可观测性 L1 视图
+    ("/api/obs", "insight", "src.domains.insight.routes.observability"),
+    # runs 只读反查（Issue #5182：仅挂 legacy 时四进程合并契约缺 runs 组、恒降级）
+    ("/api/runs", "worker", "src.domains.runtime.routes.runs"),
+)
+
+
 def custom_openapi(app, check_baseline: bool = True):
     """定制 /openapi.json 渲染：注入 securitySchemes + 只保留对外安全路由 + 逐操作 security。"""
     if app.openapi_schema:
@@ -826,9 +847,7 @@ def custom_openapi(app, check_baseline: bool = True):
 
     # 契约完整性（四进程模式）：下列路由只注册在各自进程，但 CLI/agent 按 Mgmt 的
     # /openapi.json 生成命令 —— 不并入就会出现「端点在跑但命令不存在」。
-    #   · /api/a2a      → Event 进程（Issue #9427：交办命令缺失，流水线停在 issue 节点）
-    #   · /api/runtime  → Worker 进程（runtime 全量：标签/别名/接管等用户态操作）
-    #   · /api/obs      → Insight 进程（可观测性 L1 视图）
+    # 前缀/属主/模块清单一律取自 SIDE_PROCESS_CONTRACT_GROUPS（单一事实源，见其注释）。
     # 仅合并 schema，Mgmt 进程不新增真实端点。
     def _merge_router(router, prefixes):
         _paths, _schemas = _side_process_openapi_paths(router, prefixes)
@@ -841,21 +860,14 @@ def custom_openapi(app, check_baseline: bool = True):
             if existing:
                 paths[_p] = existing
 
-    try:
-        from src.domains.runtime.routes import webhook as _a2a_mod
-        _merge_router(_a2a_mod.router, ("/api/a2a",))
-    except Exception:
-        pass
-    try:
-        from src.domains.runtime.routes import runtime as _runtime_mod
-        _merge_router(_runtime_mod.router, ("/api/runtime",))
-    except Exception:
-        pass
-    try:
-        from src.domains.insight.routes import observability as _obs_mod
-        _merge_router(_obs_mod.router, ("/api/obs",))
-    except Exception:
-        pass
+    from importlib import import_module
+
+    for _prefix, _role, _module in SIDE_PROCESS_CONTRACT_GROUPS:
+        try:
+            _merge_router(import_module(_module).router, (_prefix,))
+        except Exception:
+            # 半套代码/模块缺失时跳过该族（既有 fail-open 口径）：缺组由合并后门禁兜底。
+            pass
 
     schema["paths"] = paths
     # Issue #2784：契约根透出 x-changelog（版本 -> 新增/删除/弃用端点清单），

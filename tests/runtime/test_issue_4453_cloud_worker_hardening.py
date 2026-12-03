@@ -499,7 +499,7 @@ def test_sc4_revoke_gate_reconciles_before_counting():
     """S-C4：门禁调用序 = reconcile → count，且保留 fail-open。"""
     from src.domains.mgmt.routes import settings as st
 
-    src = inspect.getsource(st.revoke_runtime_credential)
+    src = inspect.getsource(st._revoke_runtime_credential_impl)
     _code = [ln.split("#", 1)[0] for ln in src.splitlines()]
     _calls = [ln for ln in _code if "_rt_cnt." in ln]
     assert _calls, "门禁必须经 runtime public"
@@ -528,7 +528,7 @@ def test_a9_owner_check_precedes_tenant_writes():
     """
     from src.domains.mgmt.routes import settings as st
 
-    src = inspect.getsource(st.revoke_runtime_credential)
+    src = inspect.getsource(st._revoke_runtime_credential_impl)
     _code = [ln.split("#", 1)[0] for ln in src.splitlines()]
     _joined = "\n".join(_code)
     _owner_at = _joined.index("仅凭据 owner 可吊销")
@@ -1197,7 +1197,7 @@ def test_ac31_server_accepts_confirm_and_logs_forced_revoke():
 
     sig = inspect.signature(st.revoke_runtime_credential)
     assert "confirm" in sig.parameters
-    src = inspect.getsource(st.revoke_runtime_credential)
+    src = inspect.getsource(st._revoke_runtime_credential_impl)
     assert "_active > 0 and not confirm" in src
     assert "_active > 0 and confirm" in src
     assert "FORCED with" in src

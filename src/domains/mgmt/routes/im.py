@@ -39,7 +39,9 @@ def _audit_im(user: dict, request: Request | None, action: str, *,
               extra: dict | None = None) -> None:
     """IM 安装变更审计（F3/C3）：只记动作与标识，绝不记 secret/模板明文。"""
     try:
-        from src.auth import audit as auth_audit
+        # 2026-12：`src.auth` 已随 domains 分层下线（模块不存在 → 每次变更都
+        # ImportError 被吞掉，IM 启停/凭证变更审计静默丢失）。改走现行真源。
+        from src.domains.mgmt.auth import audit as auth_audit
         ip = ""
         try:
             ip = (request.client.host if request and request.client else "") or ""

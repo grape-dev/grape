@@ -1984,29 +1984,83 @@ def _env_int(name, default):
         return int(default)
 
 
-def _validate_opencode_registration() -> str:
-    """注册阶段模型校验（Issue #3820）。
+def _validate_engine_model_registration(engine_name: str) -> dict:
+    """注册阶段模型校验（Issue #3820 opencode / Issue #4526 hermes 同口径）。
 
-    misaligned（配置模型名不在 `/v1/models` 可用列表）→ 返回差异文案并大声告警，
-    调用方据此把 healthy 置 False（= 拒绝健康注册，服务端不再派单）；
-    网关不可达/无配置/已关闭 → 返回空串放行（风险缓解：不误拒）。
+    misaligned（配置模型名不在 `/v1/models` 可用列表）→ 返回 `status=misaligned`
+    与差异文案，调用方把**该引擎** healthy 置 False（只拦受影响引擎，不影响同机
+    其它引擎，也不影响代码升级）；网关不可达/无配置/已关闭 → 放行（不误拒）。
+    校验器自身故障按 skipped 上报（不得阻断注册）。
     """
+    name = str(engine_name or "").strip().lower()
     try:
         from src.domains.runtime.engine.registry import validate_registration_model
-        res = validate_registration_model("opencode")
+        res = validate_registration_model(name)
     except Exception as e:  # noqa: BLE001 - 校验自身故障不得阻断注册
-        log.warning(f"opencode model registration check failed: {e}")
-        return ""
-    status = res.get("status")
+        log.warning(f"{name} model registration check failed: {e}")
+        return {"engine": name, "status": "skipped", "message": f"check failed: {e}"}
+    status = str(res.get("status") or "skipped")
     message = str(res.get("message") or "")
     if status == "misaligned":
-        log.error(f"[model-check] opencode 拒绝健康注册：{message}")
-        return message or "opencode 配置模型名不在网关可用列表"
-    if status == "unreachable":
+        log.error(f"[model-check] {name} 拒绝健康注册（仅该引擎受影响）：{message}")
+    elif status == "unreachable":
         log.warning(f"[model-check] {message}")
     elif status == "ok":
         log.info(f"[model-check] {message}")
-    return ""
+    return {"engine": name, "status": status, "message": message}
+
+
+def _model_gate_state_file_candidates() -> list[str]:
+    """安装期模型门状态文件候选路径（Issue #4526 C 档）。
+
+    `install-worker.sh` 写 `<CFG_DIR>/model_gate_failures`：普通用户 = `~/.grape`，
+    root = `/etc/grape`，沙箱 = `<INSTALL_DIR>/etc`；worker 进程的 HOME 与安装期
+    可能不同，故按候选列表取第一个存在的文件。
+    """
+    name = "model_gate_failures"
+    out: list[str] = []
+    env_path = (os.environ.get("GRAPE_MODEL_GATE_STATE_FILE") or "").strip()
+    if env_path:
+        out.append(env_path)
+    try:
+        from src.domains.runtime.engine.os_adapter import config_dir
+        out.append(os.path.join(config_dir(), name))
+    except Exception:
+        pass
+    # 沙箱/自定义安装形态：`install-worker.sh:208` 的 `CFG_DIR="$INSTALL_DIR/etc"`。
+    # 安装目录优先取显式 `RUNTIME_INSTALL_DIR`，否则按本模块位置回推（与
+    # `agent._auto_upgrade` 同口径：engine/ → runtime/ → domains/ → src/ → 安装根）。
+    install_dir = (os.environ.get("RUNTIME_INSTALL_DIR") or "").strip()
+    if not install_dir:
+        # engine/ → runtime/ → domains/ → src/ → 安装根（与 `_auto_upgrade` 同口径）
+        install_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(
+            os.path.dirname(os.path.abspath(__file__))))))
+    out.append(os.path.join(install_dir, "etc", name))
+    out.append(os.path.join("/etc/grape", name))
+    return out
+
+
+def _model_gate_consecutive_failures() -> int:
+    """读安装期「同因连续失败」计数（首列数字）；读不到 → 0（不影响注册）。"""
+    for path in _model_gate_state_file_candidates():
+        try:
+            if not os.path.isfile(path):
+                continue
+            with open(path, encoding="utf-8") as f:
+                head = (f.readline() or "").split("\t")[0].strip()
+            return max(0, int(head)) if head.isdigit() else 0
+        except Exception:
+            continue
+    return 0
+
+
+def _model_alignment_payload(status: str, message: str) -> dict:
+    """注册上报的模型对齐结论（落 agent_runtimes.model_alignment 三列）。"""
+    from datetime import datetime, timezone
+    return {"status": str(status or "skipped"),
+            "reason": str(message or "")[:255],
+            "checked_at": datetime.now(timezone.utc).isoformat(),
+            "consecutive_failures": _model_gate_consecutive_failures()}
 
 
 def _discover_local_runtimes() -> list[dict]:
@@ -2038,11 +2092,20 @@ def _discover_local_runtimes() -> list[dict]:
         # hermes：ACP 握手通过才算真健康（失败只诊断，不自动补装）
         if healthy and (r["name"] or "").lower() == "hermes":
             healthy = _ensure_hermes_acp(cli)
-        # Issue #3820：opencode 模型名 vs /v1/models 校验——misaligned → healthy=False
-        # （服务端 engine_select 只挑 healthy，等价拒绝健康注册）并输出差异。
-        if healthy and (r["name"] or "").lower().startswith("opencode"):
-            if _validate_opencode_registration():
+        # Issue #3820 / #4526：模型名 vs /v1/models 校验——misaligned → 该引擎
+        # healthy=False（服务端 engine_select 只挑 healthy，等价拒绝健康注册），
+        # 结论同时随注册上报（agent_runtimes.model_alignment，平台可查询）。
+        # hermes 与 opencode 同口径：只拦受影响引擎，其它引擎与代码升级不受影响。
+        _model_alignment = None
+        _engine_lname = (r["name"] or "").strip().lower()
+        if healthy and (_engine_lname.startswith("opencode") or _engine_lname == "hermes"):
+            _engine_key = "opencode" if _engine_lname.startswith("opencode") else "hermes"
+            _reg_res = _validate_engine_model_registration(_engine_key)
+            _reg_status = str(_reg_res.get("status") or "")
+            _reg_msg = str(_reg_res.get("message") or "")
+            if _reg_status == "misaligned":
                 healthy = False
+            _model_alignment = _model_alignment_payload(_reg_status, _reg_msg)
         # Issue #4346：LLM provider 前置校验——本地配置明确缺 provider 时拒绝健康
         # 注册（派发期不会再收到 `No LLM provider configured` 500）；结果随注册上报，
         # 服务端落 llm_provider_ok=0 并把存量引擎摘出调度池。
@@ -2070,7 +2133,7 @@ def _discover_local_runtimes() -> list[dict]:
         out.append({"name": r["name"], "display_name": (_dn.capitalize() if _dn else r["name"]),
                     "version": version, "healthy": healthy, "cli_path": cli,
                     "installed": r.get("installed", False), "backend_capability": _cap,
-                    "llm_provider": _llm_state})
+                    "llm_provider": _llm_state, "model_alignment": _model_alignment})
     return out
 
 
@@ -4018,6 +4081,21 @@ async def _execute_task_impl(client, task, engine_name: str = ""):
     # 自动重试时加载注入续跑上下文（见下方 resume 段）。成功/异常路径随 dispose 清理。
     from src.domains.runtime.engine.checkpoint import TaskCheckpoint
     _ckpt = TaskCheckpoint(tid)
+    # Issue #5165：快照携带可续跑工作快照（worktree diff / todo / 最后步骤），
+    # 超时收尾 result 与重试续跑上下文共用同一份 progress_snapshot。
+    # 复审：计数由流式事件实时累计（executor 的 step_start/tool_use），不再写死 0；
+    # 读取走 TaskCheckpoint 公共访问器，不再耦合 ``_ckpt._events`` 私有属性。
+    _progress_counts = {"step": 0, "tool": 0}
+    try:
+        from src.domains.runtime.engine.timeout_policy import build_progress_snapshot
+
+        def _progress_provider(_ckpt=_ckpt, _cwd=cwd, _counts=_progress_counts):
+            return build_progress_snapshot(
+                _cwd, _ckpt.recent_text(), _counts["step"], _counts["tool"])
+
+        _ckpt.set_snapshot_provider(_progress_provider)
+    except Exception as _spe:
+        log.warning(f"task {tid}: progress snapshot provider skipped: {_spe}")
     _res.track_checkpoint(_ckpt)
     # Register known tmp patterns for cleanup on any exit path
     for pat in [
@@ -4076,11 +4154,27 @@ async def _execute_task_impl(client, task, engine_name: str = ""):
     # setdefault 语义：上层 env_extra / fresh_env 已显式设置（手动调参）时不覆盖。
     # 注入到局部 env dict（并发安全，不写 os.environ 避免 async 交错竞态，见 L1774 注释），
     # 经 env_extra → stream_agent env.update(env_extra) → 各 backend 读 env 生效。
-    _ag_silent = _AGENT_SILENT_TIMEOUTS.get((task.get("agent_type") or "").lower())
-    if _ag_silent:
-        env.setdefault("AGENT_SILENT_WINDOW", str(_ag_silent))
-        env.setdefault("HERMES_SILENT_TIMEOUT", str(_ag_silent))
-        env.setdefault("RUNTIME_TOOL_SILENT_TIMEOUT", str(_ag_silent))
+    # Issue #5165：超时/心跳策略单一来源（timeout_policy）优先——先解析再注入，
+    # 档位倍率（standard 1x / long 2x / xlong 3x / max 4x）真实驱动 worker 静默窗口
+    # 与任务超时；worker(executor)/ACP 全局超时/scheduler 读同一口径。
+    # setdefault 不覆盖 env_extra 显式手动调参（任务级 env 最高优先，且不乘档位）。
+    # Issue #5165（QA 复审 S1）：以 os.environ 为底叠加任务 env 解析——否则部署级
+    # RUNTIME_TASK_TIMEOUT/AGENT_SILENT_WINDOW 在注入路径被忽略，看门狗（读
+    # os.environ）与实际注入值同任务两套值。注入逻辑抽到 timeout_policy 单一实现，
+    # 避免 agent.py / cloud_worker.py 双写漂移（QA 五轮 S2）。
+    try:
+        from src.domains.runtime.engine import timeout_policy as _tp
+        _policy = _tp.apply_policy_env(env, task=task)
+    except Exception as _pe:
+        _policy = None
+        log.warning(f"task {tid}: timeout policy inject skipped: {_pe}")
+    if _policy is None:
+        # 策略解析失败时的旧链路兜底（不应发生；保留差异化静默超时）。
+        _ag_silent = _AGENT_SILENT_TIMEOUTS.get((task.get("agent_type") or "").lower())
+        if _ag_silent:
+            env.setdefault("AGENT_SILENT_WINDOW", str(_ag_silent))
+            env.setdefault("HERMES_SILENT_TIMEOUT", str(_ag_silent))
+            env.setdefault("RUNTIME_TOOL_SILENT_TIMEOUT", str(_ag_silent))
     # Issue #2225：会话级唯一暂存目录——平台已下发路径则创建校验；缺失/不可写时回退
     # mktemp -d 并告警，禁止静默退回固定名 /tmp/opencode/body.md。
     try:
@@ -4174,7 +4268,11 @@ async def _execute_task_impl(client, task, engine_name: str = ""):
                 delivery_sha=(env.get("GRAPE_REVIEW_HEAD_SHA") or "").strip()
                 if _is_inspector else "",
                 delivery_ref=(env.get("GRAPE_REVIEW_HEAD_REF") or "").strip()
-                if _is_inspector else "")
+                if _is_inspector else "",
+                no_progress_task={"repo_key": task.get("repo_key") or "",
+                                  "skill": task.get("skill") or "",
+                                  "env_extra": env},
+                event_seq=task.get("event_seq"))
             # Issue #3752：建树成功后会话 cwd 收敛到该 worktree——后续 .skills/
             # .project-info 物化、git 操作与 GRAPE_GIT_DIR 必须同源，否则「工作区建好了、
             # 会话却还在别的目录」会再次复现本单现场。
@@ -4188,6 +4286,22 @@ async def _execute_task_impl(client, task, engine_name: str = ""):
                         _obj.cwd = cwd
                     except Exception:
                         pass
+            # Issue #5161 QA R2：AGENTS.md 修复必须在 claim/执行侧的本机工位完成——
+            # 远端 worker 的 cwd 按 _remap_cwd 落到各自 home，调度宿主预检准备的
+            # 目录不共享。复用 repogit 对象库读取（bare 基线无工作树文件）。
+            if _wt:
+                try:
+                    _ag = repogit.ensure_agents_md_present(
+                        cwd, source_dirs=(repogit.repo_base_dir(_wt_repo_key),),
+                        token=_get_task_token(task))
+                    if _ag.get("restored"):
+                        log.info(f"task {tid}: restored AGENTS.md at claim/execution side "
+                                 f"(source={_ag.get('source') or '-'})")
+                    elif _ag.get("base_has") and not _ag.get("present"):
+                        log.warning(f"task {tid}: AGENTS.md missing and restore failed: "
+                                    f"{_ag.get('detail') or '-'}")
+                except Exception as _ag_e:
+                    log.warning(f"task {tid}: AGENTS.md claim-side repair failed: {_ag_e}")
             # Issue #3713：建树没成且凭据侧不可用 → 把 stage 带进 task errors 并阻断，
             # 不再放任 agent 以「git 元数据只读」自述降级、零交付仍 completed。
             if not _wt:
@@ -4202,15 +4316,16 @@ async def _execute_task_impl(client, task, engine_name: str = ""):
                 # Issue #3482（C）：关闭 fail-open——需要工作区却没建起来 = 错误，
                 # 不得让任务以「只读会话」跑完再 completed（缺交付物却无报错）。
                 # （合并注：#3713 凭据侧不可用已在上面临断，此处为非凭据失败的兜底阻断。）
-                # Issue #4353：真冲突（拒绝降级）带稳定 error_code，供上游聚合/告警。
-                _refused = repogit.degrade_refused(
+                # Issue #4353/#5006：真冲突 → WORKSPACE_WORKTREE_CONFLICT；repo_base
+                # 网络/超时失败 → GIT_FETCH_TIMEOUT/GIT_FETCH_NETWORK，二者可区分。
+                _wt_code = repogit.worktree_failure_code(
                     task.get("repo_key") or "", issue_num=_num,
                     agent_type=task.get("agent_type") or "")
                 _wt_msg = (f"[workspace_unavailable] Issue #{_num} "
                            f"{task.get('agent_type') or ''} 工作区不可用：git worktree 创建失败；"
                            f"任务置 failed，不以只读 completed 收尾")
-                if _refused:
-                    _wt_msg += f"；error_code={_refused.get('code')}"
+                if _wt_code:
+                    _wt_msg += f"；error_code={_wt_code}"
                 log.error(f"task {tid} {_wt_msg}")
                 _res.dispose()
                 return {"_error": _wt_msg, "_started": False}
@@ -4359,6 +4474,13 @@ async def _execute_task_impl(client, task, engine_name: str = ""):
                 log.warning(f"task {tid}: {_gw_msg}")
     except Exception as _gwe:
         log.warning(f"task {tid}: git write context inject failed: {_gwe}")
+    # Issue #5044：任务进入执行态 → 在工作区写租约（含 .skills 物化期）。巡检/僵尸
+    # 回收读取租约，执行期一律跳过；任务终态清理（_cleanup_task_workdir）时释放。
+    if _wt:
+        try:
+            repogit.begin_workspace_lease(_wt, task_id=tid, owner=_wt_agent)
+        except Exception as _lease_e:
+            log.warning(f"task {tid}: workspace lease write failed {_wt}: {_lease_e}")
     # Issue #607：技能物化块提取为 _materialize_worker_skill（可单测）；物化失败分支
     # 向 .skills/<skill>/ 写入 FALLBACK.md 降级指引 + log.warning 结构化留痕。
     prompt = _materialize_worker_skill(task, env, prompt, skill_dir)
@@ -4480,6 +4602,14 @@ async def _execute_task_impl(client, task, engine_name: str = ""):
         ):
             if evt_type == "done":
                 done = data
+                # Issue #5165 AC5：消费 executor 产出的权威 progress_snapshot
+                # （worktree diff/todo/真实计数），落进 checkpoint 供超时/重试续跑读取。
+                try:
+                    if isinstance(data, dict):
+                        _ckpt.record_snapshot(data.get("progress_snapshot"))
+                    _ckpt.flush()
+                except Exception:
+                    pass
                 continue
             # 流式引擎的用量(目前只有 codex)随事件带出，喂给采集器
             _usage_col.feed(evt_type, data)
@@ -4505,6 +4635,12 @@ async def _execute_task_impl(client, task, engine_name: str = ""):
             batch.append({"type": evt_type, "data": data if not isinstance(data, str) else data})
             # Issue #516 M2：进度快照——喂流式事件（内存 tail + 周期原子落盘）
             try:
+                # Issue #5165：真实步数/工具数（executor 的 step_start/tool_use）随快照上报，
+                # 不再写死 0；provider 读公共访问器，避免耦合私有 _events。
+                if evt_type == "step_start":
+                    _progress_counts["step"] += 1
+                elif evt_type == "tool_use":
+                    _progress_counts["tool"] += 1
                 _ckpt.feed(evt_type, data)
             except Exception:
                 pass  # 快照是尽力而为的优化，绝不影响主执行链路
@@ -5122,12 +5258,18 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                 hermes_active_tids.add(tid)
 
             async def _wrap_inner(t=task, _tid=tid, s=sid, e=engine_by_rid.get(rid, "")):
-                # Issue #516 M1：超时上限配置化——读取链 per-skill > per-repo > agent 默认
-                # （coding=7200）> 全局 env RUNTIME_TASK_TIMEOUT > 3600，见 src/domains/runtime/engine/task_timeout.py。
-                # （#470 任务级 env_extra 优先语义已包含：链条第 1 优先级即任务级显式 env。）
-                from src.domains.runtime.engine.task_timeout import (resolve_task_timeout, timeout_retry_count,
+                # Issue #516 M1 / #5165：超时上限单一来源见 timeout_policy.resolve_policy——
+                # 任务 env > per-skill/per-repo 显式配置 > 全局 env > 档位基准 × 倍率，
+                # 档位驱动与 executor 静默窗口、fail 归因同源。
+                from src.domains.runtime.engine.task_timeout import (timeout_retry_count,
                                                       retry_backoff_sec)
-                task_timeout, _timeout_src = resolve_task_timeout(t)
+                # Issue #5165：任务超时与静默窗口同源（timeout_policy）——档位倍率真实
+                # 驱动看门狗超时（standard/long/xlong/max），不再走独立 agent-default 链路，
+                # 避免 fail 归因（tier）与真实执行值分叉。
+                from src.domains.runtime.engine.timeout_policy import resolve_policy as _resolve_policy
+                _to_policy = _resolve_policy(task=t)
+                task_timeout = float(_to_policy["task_timeout"])
+                _timeout_src = str(_to_policy.get("task_timeout_source") or "")
                 # Issue #516 M2：超时失败有限次自动重试（默认 1 次，可配置禁用）
                 _retry_max = timeout_retry_count(t)
                 _retry_backoff = retry_backoff_sec()
@@ -5274,9 +5416,37 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                             # 超时：透传负数 exit_code，服务端死 session 检测（连续3次负数）才能触发。
                             # Issue #516 M2：保留 "timed out after" 签名（M3 观测聚合依赖），
                             # 追加尝试数（含自动重试）便于排障。
-                            _to_msg = f"task timed out after {task_timeout}s"
-                            if _timeout_attempts > 1:
-                                _to_msg += f" (attempts: {_timeout_attempts}, retries: {_retry_max})"
+                            # Issue #5165：失败文案带超时归因（档位 / 静默窗口 / 任务类型）
+                            # 与可续跑工作快照（worktree diff / todo）；归因值由
+                            # timeout_policy 单一来源解析，避免与 executor 实际窗口分叉。
+                            _ps_txt = ""
+                            try:
+                                from src.domains.runtime.engine.checkpoint import TaskCheckpoint
+                                from src.domains.runtime.engine.timeout_policy import (
+                                    render_progress_snapshot_text)
+                                _snap = TaskCheckpoint(_tid).load() or {}
+                                _ps_txt = render_progress_snapshot_text(
+                                    _snap.get("progress_snapshot")) or ""
+                            except Exception:
+                                _ps_txt = ""
+                            try:
+                                from src.domains.runtime.engine.timeout_policy import (
+                                    build_timeout_failure_message)
+                                # Issue #5165（QA 五轮 AC3）：不传 env（None）——任务 env
+                                # 由 task 内的 env 字段读取，进程 env 走 os.environ，
+                                # 与看门狗 / 注入路径同源；传 {} 会静默忽略部署级配置。
+                                _to_msg = build_timeout_failure_message(
+                                    t, task_timeout,
+                                    attempts=_timeout_attempts,
+                                    retries=_retry_max,
+                                    snapshot_text=_ps_txt)
+                            except Exception:
+                                _to_msg = f"task timed out after {task_timeout}s"
+                                if _timeout_attempts > 1:
+                                    _to_msg += (f" (attempts: {_timeout_attempts}, "
+                                                f"retries: {_retry_max})")
+                                if _ps_txt:
+                                    _to_msg += "\n" + _ps_txt
                             # Issue #4448：超时语义已由 "timed out after" 签名承载（服务端
                             # classify_phase → timeout），登记消费清理防泄漏
                             take_task_term_cause(_tid)
@@ -5895,31 +6065,41 @@ def _check_opencode_api_keys():
 
 
 def _check_opencode_model_alignment():
-    """启动早期模型名对齐校验（Issue #3820）。
+    """启动早期模型名对齐校验（Issue #3820 opencode / Issue #4526 hermes）。
 
     配置模型名不在网关 key 的 `/v1/models` 可用列表 → 启动日志即输出「配置模型名 vs
     可用列表」差异（后续 `_discover_local_runtimes` 会把该引擎以 healthy=False 注册，
-    等价拒绝健康注册）。网关不可达/无配置只告警，不阻断 worker 启动——同机其它引擎
-    与运维离线场景不受影响。
+    等价拒绝健康注册，且只拦该引擎）。网关不可达/无配置只告警，不阻断 worker 启动——
+    同机其它引擎与运维离线场景不受影响。
     """
+    for _engine in ("opencode", "hermes"):
+        _check_one_engine_model_alignment(_engine)
+
+
+def _check_one_engine_model_alignment(engine_name: str):
+    """单引擎启动期模型对齐校验（日志只诊断，不阻断启动）。"""
     try:
         from src.domains.runtime.engine.registry import validate_registration_model
-        res = validate_registration_model("opencode")
+        res = validate_registration_model(engine_name)
     except Exception as e:  # noqa: BLE001 - 启动检查失败不得阻断 worker
-        log.warning(f"[model-check] opencode 模型校验执行失败（跳过）：{e}")
+        log.warning(f"[model-check] {engine_name} 模型校验执行失败（跳过）：{e}")
         return
     status = res.get("status")
     message = str(res.get("message") or "")
     if status == "misaligned":
-        log.error(f"[model-check] 配置模型名不在网关可用列表，opencode 将拒绝健康注册：{message}")
-        log.error("[model-check] 修复：把 ~/.config/opencode/opencode.json 的 model/provider "
-                  "改为可用列表中的模型，或换用覆盖该模型的 key")
+        log.error(f"[model-check] 配置模型名不在网关可用列表，{engine_name} 将拒绝健康注册（仅该引擎）：{message}")
+        if engine_name.startswith("opencode"):
+            log.error("[model-check] 修复：把 ~/.config/opencode/opencode.json 的 model/provider "
+                      "改为可用列表中的模型，或换用覆盖该模型的 key")
+        else:
+            log.error("[model-check] 修复：把 ~/.hermes/config.yaml 的 model.default / "
+                      "model_aliases / custom_providers 改为可用列表中的模型，或换用覆盖该模型的 key")
     elif status == "unreachable":
         log.warning(f"[model-check] {message}")
     elif status == "ok":
         log.info(f"[model-check] {message}")
     else:
-        log.info(f"[model-check] opencode 模型校验跳过：{message}")
+        log.info(f"[model-check] {engine_name} 模型校验跳过：{message}")
 
 
 def _start_cli_version_check(log_sink=None):

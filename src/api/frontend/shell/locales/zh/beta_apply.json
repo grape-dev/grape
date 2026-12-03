@@ -6,7 +6,7 @@
   "step_reason": "申请理由",
   "lbl_platform": "平台",
   "lbl_username": "用户名",
-  "ph_username": "GitCode 或 GitHub 用户名",
+  "ph_username": "请输入对应平台的用户名",
   "lbl_email": "邮箱",
   "lbl_phone": "手机号",
   "ph_phone_optional": "选填",
@@ -106,5 +106,9 @@
   "err_code_rate_limited": "发送太频繁，请稍后再试",
   "err_code_send_failed": "验证码发送失败，请稍后重试",
   "err_code_store_failed": "验证码保存失败，请重新发送",
-  "err_crypto_unavailable": "申请服务暂不可用，请联系管理员"
+  "err_crypto_unavailable": "申请服务暂不可用，请联系管理员",
+  "err_account_not_found": "该 {platform} 账号不存在，请检查后重试",
+  "err_username_not_found": "该平台账号不存在，请检查后重试",
+  "account_check_unknown": "暂无法校验该账号，可直接提交",
+  "account_checking": "正在校验账号…"
 }

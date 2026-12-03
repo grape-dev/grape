@@ -300,13 +300,13 @@ class TestNoProgressSweep:
         assert codes.count("NO_PROGRESS_EXHAUSTED") == 1
         assert codes.count("NO_PROGRESS_FAILED") == 1
 
-    def test_heartbeat_stall_verdict_drives_requeue(self, monkeypatch):
-        """Issue #4902 复审：双判据 stall_verdict 必须真正驱动 sweeper。
+    def test_stale_heartbeat_alone_does_not_requeue_active_task(self, monkeypatch):
+        """Issue #5165 双轨 AND 口径：心跳缺失但执行流仍有进展 → 不回炉。
 
-        即便执行流刚有消息（活跃度判据不命中），心跳缺失（heartbeat_missing）
-        也要被判 stalled 并走回炉，证明生产路径不再只靠单一信号。
+        旧口径（#4902）心跳缺失即 stalled；本单收敛为「进程存活/心跳/stdout
+        皆无才判无进展」，避免健康长任务因单信号抖动被误杀。
         """
-        tid, seq = "t_i2793_np_hbstall", SEQ_BASE + 18
+        tid, seq = "t_i2793_np_hbstall_recent", SEQ_BASE + 18
         _seed_task(tid, seq, started_secs_ago=900, runtime_id=7)
         _seed_message(tid, 1, 5)
 
@@ -314,6 +314,22 @@ class TestNoProgressSweep:
             return {"stalled": True, "finish_reason": "stalled",
                     "stall_reason": "heartbeat_missing", "terminal": False,
                     "heartbeat_age": 900.0, "progress_age": 5.0}
+
+        monkeypatch.setattr(scheduler, "_task_stall_verdict", _fake_verdict)
+        n = scheduler._sweep_no_progress_tasks(now_epoch=time.time())
+        assert n == 0
+        assert _task_row(tid)[0] == "running"
+
+    def test_no_progress_and_stale_heartbeat_drives_requeue(self, monkeypatch):
+        """Issue #5165 双轨 AND 口径：无 stdout 进展且无新心跳 → 回炉。"""
+        tid, seq = "t_i2793_np_hbstall", SEQ_BASE + 28
+        _seed_task(tid, seq, started_secs_ago=900, runtime_id=7)
+        _seed_message(tid, 1, 900)
+
+        def _fake_verdict(cursor, task_id, runtime_id, now_epoch, exec_mode=None):
+            return {"stalled": True, "finish_reason": "stalled",
+                    "stall_reason": "heartbeat_missing", "terminal": False,
+                    "heartbeat_age": 900.0, "progress_age": 900.0}
 
         monkeypatch.setattr(scheduler, "_task_stall_verdict", _fake_verdict)
         n = scheduler._sweep_no_progress_tasks(now_epoch=time.time())

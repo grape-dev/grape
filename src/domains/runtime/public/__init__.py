@@ -71,7 +71,18 @@ _RUNTIME_COLS = (
     # Issue #4349：/runtimes 详情需透出 DB 行 engine_uid（与 _rows_to_runtimes
     # r[26] 既有口径对齐；此前两路 SELECT 均缺列，出口恒空串）。
     "engine_uid",
+    # Issue #4526：模型对齐状态（worker 注册上报；平台可查询/展示）
+    "model_alignment", "model_alignment_reason", "model_checked_at",
+    # Issue #4526 复审 Critical：`_rows_to_runtimes` 一直承诺出口 credential_uid
+    # （agent_runtimes.credential_uid，#646 列），但两路 SELECT 从没取过该列——出口
+    # 恒空，且新增三列后该键盘位落到 `model_alignment`。补在**队尾**（不插中间，
+    # 既有下标不位移），并让读写两侧共用下方 RUNTIME_COL_INDEX 取下标。
+    "credential_uid",
 )
+
+#: 列名 → 行内下标（行序唯一真源）。写侧 SQL 由本元组拼、读侧下标由本映射取，
+#: 两侧不可能再各写一份数字而下标错位（Issue #4526 复审 Critical 的成因）。
+RUNTIME_COL_INDEX = {name: idx for idx, name in enumerate(_RUNTIME_COLS)}
 
 
 def list_runtimes_rows(scope: str | None = "global", owner_id: str = "") -> list[tuple]:
@@ -1709,6 +1720,17 @@ def upsert_local_runtimes(agents: list[dict], scope: str, owner_id: str, host_na
     from src.domains.runtime.engine.health import derive_local_runtime_health
 
     out: dict[str, Any] = {"upserted": 0, "inserted": 0, "pruned": 0, "deduped": 0, "ids": {}}
+    # Issue #5294：开关开启（GRAPE_DISABLE_LOCAL_ENGINE / disable_recognize_local_engine）
+    # → 本机引擎落库入口整体短路：不新建、不刷新、不 prune、不 dedupe credential_id=0 行。
+    # 历史行原样保留（不改 status/healthy、不删行），删除开关后下一轮探测即恢复刷新，
+    # 因此回退无脏数据、无重复行。
+    from src.domains.runtime.engine.engine_select import local_engine_recognition_enabled
+    if not local_engine_recognition_enabled():
+        out["skipped"] = True
+        out["reason"] = "disable_recognize_local_engine"
+        log.info("upsert_local_runtimes skipped: disable_recognize_local_engine is on "
+                 "(local direct engines are not recognized)")
+        return out
     names: list[str] = []
     with _any_tx() as c:  # 任意拓扑：自有 DSN 真事务；单库回落进程库 + db_lock
         try:
@@ -1938,7 +1960,15 @@ def upsert_local_runtimes(agents: list[dict], scope: str, owner_id: str, host_na
 def ensure_default_runtime(name: str, display_name: str, installed: int, cli_path: str,
                            version: str, healthy: int, pip_package: str,
                            scope: str) -> dict[str, Any]:
-    """确保存在默认引擎行（本机直连 credential_id=0），返回 {id, created}。"""
+    """确保存在默认引擎行（本机直连 credential_id=0），返回 {id, created}。
+
+    Issue #5294：开关开启（``disable_recognize_local_engine``）时不识别本机引擎——
+    既不复用也不新建 ``credential_id=0`` 占位行，返回 ``{"id": 0, "created": False,
+    "disabled": True}``；调用方（mgmt 兼容层）据此返回 None，与「无可用引擎」同语义。
+    """
+    from src.domains.runtime.engine.engine_select import disable_recognize_local_engine
+    if disable_recognize_local_engine():
+        return {"id": 0, "created": False, "disabled": True}
     with _any_tx() as c:  # 任意拓扑：自有 DSN 真事务；单库回落进程库 + db_lock
         c.execute("SELECT ar.id FROM agent_runtimes ar "
                   "LEFT JOIN runtime_credentials rc ON rc.id = ar.credential_id "
@@ -2129,7 +2159,8 @@ _READ_QUERIES: dict[str, str] = {
     "runtime_exists": "SELECT 1 FROM agent_runtimes WHERE id=%s LIMIT 1",
     "runtimes_by_credential": (
         "SELECT id, name, version, healthy, installed, status, last_seen_at, local_skills, "
-        "skill_scan_result, worker_version FROM agent_runtimes WHERE credential_id=%s"),
+        "skill_scan_result, worker_version, scene_tags, alias "
+        "FROM agent_runtimes WHERE credential_id=%s"),
     "runtime_ids_by_credential": "SELECT id FROM agent_runtimes WHERE credential_id=%s",
     "runtime_ages": "SELECT id, last_seen_at, updated_at FROM agent_runtimes",
     # 能力标签
@@ -2166,6 +2197,9 @@ _READ_QUERIES: dict[str, str] = {
     "agent_runtimes_e6e235": "SELECT MIN(updated_at) FROM agent_runtimes",
     "agent_runtimes_808985": "SELECT ar.id FROM agent_runtimes ar LEFT JOIN runtime_credentials rc ON rc.id = ar.credential_id WHERE lower(ar.name)=%s AND ar.scope=%s AND ar.owner_id='' AND (ar.credential_id=0 OR rc.status IS NULL OR rc.status='active') ORDER BY CASE WHEN ar.status='online' THEN 0 ELSE 1 END, ar.last_seen_at DESC LIMIT 1",
     "agent_runtimes_145cfe": "SELECT ar.id FROM agent_runtimes ar LEFT JOIN runtime_credentials rc ON rc.id = ar.credential_id WHERE lower(ar.name)=%s AND ar.scope=%s AND ar.owner_id=%s AND (ar.credential_id=0 OR rc.status IS NULL OR rc.status='active') ORDER BY CASE WHEN ar.status='online' THEN 0 ELSE 1 END, ar.last_seen_at DESC LIMIT 1",
+    # Issue #5294：开关开启（不识别本机引擎）时 `get_runtime_id_by_name` 的 lib 变体，
+    # 仅把本机直连行（credential_id=0）摘出可命中集合，同名的 worker 行仍可命中。
+    "agent_runtimes_145cfe_excl_local": "SELECT ar.id FROM agent_runtimes ar LEFT JOIN runtime_credentials rc ON rc.id = ar.credential_id WHERE lower(ar.name)=%s AND ar.scope=%s AND ar.owner_id=%s AND ar.credential_id<>0 AND (rc.status IS NULL OR rc.status='active') ORDER BY CASE WHEN ar.status='online' THEN 0 ELSE 1 END, ar.last_seen_at DESC LIMIT 1",
     "agent_runtimes_b84e88": "SELECT id FROM agent_runtimes WHERE lower(name)=%s AND credential_id=0 AND installed=1 ORDER BY id LIMIT 1",
     "agent_runtimes_874081": "SELECT id FROM agent_runtimes WHERE name=%s AND scope=%s AND owner_id=%s AND credential_id=0 AND (host_name=%s OR host_name='' OR host_name IS NULL) ORDER BY CASE WHEN host_name=%s THEN 0 ELSE 1 END, id LIMIT 1",
     "runtime_credentials_619821": "SELECT rc.id, rc.device_name, rc.cpu_percent, rc.memory_percent, rc.disk_percent, rc.bandwidth_percent, COALESCE(hs.health_score, 0), rc.status, rc.last_seen_at FROM runtime_credentials rc LEFT JOIN runtime_health_scores hs ON hs.runtime_id = rc.id WHERE rc.status != 'revoked'",
@@ -2739,6 +2773,30 @@ def list_runtime_credentials(org_id: str = "", personal_org: bool = True) -> lis
             for r in rows]
 
 
+def count_online_engines_by_credential() -> dict[int, int]:
+    """[Issue #4422 管理台] 按凭据聚合在线引擎数（credential_id → count）。
+
+    供 mgmt 域管理台吊销面板展示「吊销会影响多少在线引擎」。跨域取数必须走
+    本 public 原语（A11：mgmt 路由不得直开 runtime 域连接）；读路径用锁外
+    只读连接 `read_cursor_for`（单库拓扑下不占进程级 db_lock，避免管理台
+    刷新列表与写路径串行）。聚合失败时返回空 dict，调用方按 0 展示。
+    """
+    counts: dict[int, int] = {}
+    try:
+        if db_registry.db_lock_held():
+            _ctx = db_registry.cursor_for("runtime")
+        else:
+            _ctx = db_registry.read_cursor_for("runtime")
+        with _ctx as c:
+            c.execute(
+                "SELECT credential_id, COUNT(*) FROM agent_runtimes "
+                "WHERE credential_id IS NOT NULL AND status='online' GROUP BY credential_id")
+            counts = {int(k or 0): int(v) for k, v in c.fetchall()}
+    except Exception as e:  # noqa: BLE001 - 聚合失败不阻断列表展示
+        log.warning("count_online_engines_by_credential failed: %s", e)
+    return counts
+
+
 _AUTOPILOT_EXEC_PAGE_COLS = (
     "e.id, e.task_id, e.status, e.retry_count, e.result, e.error, e.started_at, "
     "e.completed_at, e.created_at, e.agent_type, e.findings_json")
@@ -3151,7 +3209,8 @@ _ANY_QUERIES: dict[str, str] = {
     "runtime_credential_owner_name": "SELECT owner_name FROM runtime_credentials WHERE id=?",
     "runtimes_by_credential_full": (
         "SELECT id, name, version, healthy, installed, status, last_seen_at, local_skills, "
-        "skill_scan_result, worker_version FROM agent_runtimes WHERE credential_id=?"),
+        "skill_scan_result, worker_version, scene_tags, alias "
+        "FROM agent_runtimes WHERE credential_id=?"),
     "runtime_exists_any": "SELECT 1 FROM agent_runtimes WHERE id=?",
     # Issue #3396 F3：api 层鉴权（require_runtime_owner_or_admin）读运行域归属的具名查询，
     # 收敛 `agent_runtimes←api` / `runtime_credentials←api` 的裸 SQL 跨域引用。
@@ -3563,18 +3622,10 @@ _ANY_QUERIES: dict[str, str] = {
         + str(_SKILL_RELATED_POOL_SIZE) + ""),
     # agent_runtimes
     "runtimes_all": (
-        "SELECT id, name, display_name, installed, cli_path, version, healthy, pip_package, "
-        "updated_at, scope, owner_id, credential_id, status, last_seen_at, local_skills, "
-        "skill_scan_result, agent_tags, host_name, max_concurrent, scene_tags, alias, "
-        "worker_version, org_id, spawn_fail_degraded_at, detached_from_scenes_at, "
-        "probe_spawn_fail_count, engine_uid FROM agent_runtimes ORDER BY name"),
+        f"SELECT {', '.join(_RUNTIME_COLS)} FROM agent_runtimes ORDER BY name"),
     "runtimes_by_scope": (
-        "SELECT id, name, display_name, installed, cli_path, version, healthy, pip_package, "
-        "updated_at, scope, owner_id, credential_id, status, last_seen_at, local_skills, "
-        "skill_scan_result, agent_tags, host_name, max_concurrent, scene_tags, alias, "
-        "worker_version, org_id, spawn_fail_degraded_at, detached_from_scenes_at, "
-        "probe_spawn_fail_count, engine_uid FROM agent_runtimes WHERE scope=? AND (owner_id=? OR owner_id='') "
-        "ORDER BY name"),
+        f"SELECT {', '.join(_RUNTIME_COLS)} FROM agent_runtimes "
+        "WHERE scope=? AND (owner_id=? OR owner_id='') ORDER BY name"),
     "runtime_id_local_direct": (
         "SELECT id FROM agent_runtimes WHERE lower(name)=? AND credential_id=0 AND installed=1 "
         "ORDER BY id LIMIT 1"),
@@ -3589,6 +3640,18 @@ _ANY_QUERIES: dict[str, str] = {
         "LEFT JOIN runtime_credentials rc ON rc.id = ar.credential_id "
         "WHERE lower(ar.name)=? AND ar.scope=? AND ar.owner_id='' "
         "AND (ar.credential_id=0 OR rc.status IS NULL OR rc.status='active') "
+        "ORDER BY CASE WHEN ar.status='online' THEN 0 ELSE 1 END, ar.last_seen_at DESC LIMIT 1"),
+    # Issue #5294：开关开启（不识别本机引擎）时的同形变体——谓词与上面两条逐字一致，
+    # 仅把本机直连行（credential_id=0）从可命中集合里摘掉，命名查询仍可回落到同名的
+    # worker 行（而不是整条返回 None），保持「排除本机行」而非「禁用按名解析」。
+    # 只登记有实际调用方的档位（`get_runtime_id_by_name` 的 owner 档，owner_id 参数化即
+    # 覆盖 shared 形态）；无调用方的同形键不登记，避免三库拓扑下才暴露 KeyError 的死键。
+    "runtime_id_by_name_scope_owner_excl_local": (
+        "SELECT ar.id FROM agent_runtimes ar "
+        "LEFT JOIN runtime_credentials rc ON rc.id = ar.credential_id "
+        "WHERE lower(ar.name)=? AND ar.scope=? AND ar.owner_id=? "
+        "AND ar.credential_id<>0 "
+        "AND (rc.status IS NULL OR rc.status='active') "
         "ORDER BY CASE WHEN ar.status='online' THEN 0 ELSE 1 END, ar.last_seen_at DESC LIMIT 1"),
     "runtime_age": "SELECT MIN(updated_at) FROM agent_runtimes",
     # skill 写
@@ -4460,19 +4523,23 @@ def latest_task_messages(task_id, limit: int = 200) -> list[dict]:
     """
     if not task_id:
         return []
-    from src.kernel.session_manager import db, db_lock
-    with db_lock:
-        c = db.cursor()
-        try:
-            c.execute(
-                "SELECT type, tool, input_json, content, created_at, seq FROM task_messages "
-                "WHERE task_id=? ORDER BY seq DESC LIMIT ?", (task_id, int(limit)))
+    # task_messages 归 runtime 域（configs/table_ownership.json）。mgmt 进程的默认库
+    # 只有本域表、三库拓扑下也没有跨域视图，直接用进程库查询每轮必失败
+    # （"Table 'grape_prod_mgmt.task_messages' doesn't exist" 刷 warning）。
+    # 统一走仓内唯一路由原语 `_any_cursor()`（Issue #4375 收口）：domain → 域连接，
+    # local（单库/本域进程）→ 进程主库，三库缺 DSN → 显式 DomainUnavailable，
+    # 绝不静默回落进程库——调用方看到的是明确的失败留痕，而不是「表为空」。
+    _sql = ("SELECT type, tool, input_json, content, created_at, seq FROM task_messages "
+            "WHERE task_id=? ORDER BY seq DESC LIMIT ?")
+    try:
+        with _any_cursor() as c:
+            c.execute(_sql, (task_id, int(limit)))
             rows = c.fetchall() or []
-        except Exception as exc:
-            # Issue #4412（QA 第三轮）：查询失败需留痕——调用方（stall_observe）
-            # 对 [] 只是降级，外层 try 捕获不到静默 return，不能丢可观测性。
-            log.warning(f"latest_task_messages: query failed task={task_id}: {exc}")
-            return []
+    except Exception as exc:
+        # Issue #4412（QA 第三轮）：查询失败需留痕——调用方（stall_observe）对 [] 只是
+        # 降级，外层 try 捕获不到这里的 return，静默返回等于丢可观测性。
+        log.warning(f"latest_task_messages: query failed task={task_id}: {exc}")
+        return []
     out = [{"type": r[0], "tool": r[1], "input_json": r[2], "content": r[3],
             "created_at": r[4], "seq": r[5]} for r in rows]
     out.reverse()
@@ -6237,7 +6304,14 @@ def dashboard_worker_rows(stale_cutoff: str, org_id=None, uname: str = "",
 
 
 def dashboard_local_runtimes(org_id=None) -> list[tuple]:
-    """本机直连引擎（credential_id=0）行。"""
+    """本机直连引擎（credential_id=0）行。
+
+    Issue #5294：开关开启后返回空集——驾驶舱据此既不展示本机引擎在线态，
+    也不追加「本机直连」设备卡片（消除本机引擎恒在线/失联的自相矛盾数据）。
+    """
+    from src.domains.runtime.engine.engine_select import disable_recognize_local_engine
+    if disable_recognize_local_engine():
+        return []
     sql = ("SELECT ar.id, ar.name, ar.status, ar.last_seen_at, ar.host_name, "
            "ar.healthy, ar.busy_slots, ar.max_concurrent FROM agent_runtimes ar "
            "WHERE ar.credential_id = 0")
@@ -7833,10 +7907,20 @@ def event_issue_id_by_seq(repo_key: str, seq):
 
 
 def first_online_runtime():
-    """当前在线且健康的引擎 (id, name)，opencode/codearts 优先；无则 None。"""
+    """当前在线且健康的引擎 (id, name)，opencode/codearts 优先；无则 None。
+
+    Issue #5294：开关开启（不识别本机引擎）时排除本机直连行（``credential_id=0``）。
+    这是 A2A 派发 ``engine_id=0`` 自动选机的单一入口（``src/api/a2a_dispatch.py``）——
+    本机行在开关开启后已停止认领/执行，选中它等于把任务投进无人认领的黑洞，
+    因此这里与派发池、场景预检同源收敛：选不到即返回 None，由调用方显式报
+    engine_unavailable，绝不回退本机行。
+    """
+    from src.domains.runtime.engine.engine_select import disable_recognize_local_engine
+    _excl = " AND credential_id<>0" if disable_recognize_local_engine() else ""
     with _any_cursor() as c:
         c.execute(
-            "SELECT id, name FROM agent_runtimes WHERE status='online' AND healthy=1 "
+            "SELECT id, name FROM agent_runtimes WHERE status='online' AND healthy=1"
+            f"{_excl} "
             "ORDER BY CASE name WHEN 'opencode' THEN 0 WHEN 'codearts' THEN 1 ELSE 2 END "
             "LIMIT 1")
         return c.fetchone()

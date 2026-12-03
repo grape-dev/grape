@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Agentic DevOps API",
-    "version": "2.3.0",
+    "version": "2.3.1a1",
     "x-grape-local-cli-commands": [
       "git",
       "refresh",
@@ -2418,7 +2418,7 @@
           "repos"
         ],
         "summary": "One-shot git platform credential (CLI internal, TTL)",
-        "description": "One-shot short-lived platform credential for local git via CLI (in-process, never persisted). gitcode uses Basic auth with username x-access-token and the configured gitcode token as password. Repo-session-only (tk_ worker / tko_ takeover).",
+        "description": "One-shot short-lived platform credential for local git via CLI (in-process, never persisted). tko_ takeover returns GRAPE_GIT_PROXY_BASE + tko_ itself (never the upstream bot PAT); tk_ worker keeps the existing platform credential path. Repo-session-only (tk_ worker / tko_ takeover).",
         "operationId": "repos_git_credential",
         "parameters": [
           {
@@ -13889,7 +13889,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "user_only"
+        "x-token-scope": "dual"
       }
     },
     "/api/skills/agent-stats": {
@@ -13953,7 +13953,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "user_only"
+        "x-token-scope": "dual"
       }
     },
     "/api/skills/stats": {
@@ -13985,7 +13985,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "user_only"
+        "x-token-scope": "dual"
       }
     },
     "/api/skills/categories": {
@@ -14017,7 +14017,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "user_only"
+        "x-token-scope": "dual"
       }
     },
     "/api/skills/tag-suggest": {
@@ -14081,7 +14081,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "user_only"
+        "x-token-scope": "dual"
       }
     },
     "/api/skills/search": {
@@ -14135,7 +14135,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "user_only"
+        "x-token-scope": "dual"
       }
     },
     "/api/skills/by-id/{skill_id}/download": {
@@ -14202,7 +14202,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "user_only"
+        "x-token-scope": "dual"
       }
     },
     "/api/skills/by-id/{skill_id}": {
@@ -15444,7 +15444,7 @@
           "a2a"
         ],
         "summary": "Verify whether an A2A handoff event exists (Issue #544 L3)",
-        "description": "Idempotency verification endpoint: query by idempotency_key (exact) and/or request fingerprint (repository+issue_number+agent). Use after a timed-out POST /api/a2a to check whether the handoff event was already created before retrying. Accepts JWT/session token/API key (public) plus internal bot-token.",
+        "description": "Idempotency verification endpoint: query by event (seq), idempotency_key (exact), or issue dimension (repository+issue_number[/agent]). `agent` may be omitted: with an issue it lists every A2A event of that Issue. Use after a timed-out POST /api/a2a to check whether the handoff event was already created before retrying. Accepts JWT/session token/API key (public) plus internal bot-token.",
         "operationId": "a2a_status",
         "parameters": [
           {
@@ -15485,6 +15485,26 @@
               "type": "string",
               "default": "",
               "title": "Idempotency Key"
+            }
+          },
+          {
+            "name": "event",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Event"
+            }
+          },
+          {
+            "name": "issue",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Issue"
             }
           }
         ],
@@ -15734,7 +15754,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "user_only"
+        "x-token-scope": "dual"
       },
       "post": {
         "tags": [
@@ -15901,7 +15921,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "user_only"
+        "x-token-scope": "dual"
       }
     },
     "/api/scenes/{scene_id}/pin": {
@@ -16037,7 +16057,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "user_only"
+        "x-token-scope": "dual"
       }
     },
     "/api/scenes/engine-selector-preview": {
@@ -16121,7 +16141,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "user_only"
+        "x-token-scope": "dual"
       }
     },
     "/api/scenes/market": {
@@ -16277,7 +16297,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "user_only"
+        "x-token-scope": "dual"
       },
       "post": {
         "tags": [
@@ -16403,7 +16423,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "user_only"
+        "x-token-scope": "dual"
       }
     },
     "/api/scenes/market/{market_id}": {
@@ -16420,7 +16440,7 @@
             "in": "path",
             "required": true,
             "schema": {
-              "type": "integer",
+              "type": "string",
               "title": "Market Id"
             }
           }
@@ -16456,7 +16476,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "user_only"
+        "x-token-scope": "dual"
       },
       "put": {
         "tags": [
@@ -16641,7 +16661,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "user_only"
+        "x-token-scope": "dual"
       }
     },
     "/api/scenes/market/{market_id}/apply": {
@@ -16794,7 +16814,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "user_only"
+        "x-token-scope": "dual"
       }
     },
     "/api/scenes/market/{market_id}/experience": {
@@ -17601,7 +17621,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "user_only"
+        "x-token-scope": "dual"
       }
     },
     "/api/scenes/{scene_id}/copy": {
@@ -18475,13 +18495,67 @@
         "x-token-scope": "session_only"
       }
     },
+    "/api/tasks/preflight": {
+      "get": {
+        "tags": [
+          "tasks"
+        ],
+        "summary": "Preflight Git credential before starting a task",
+        "description": "Checks whether the current user has a usable VCS token for the task repository. Returns 200 when ready and 424 with a structured error_code when the user must configure a token first. Session tokens (tk_) are always ready because the runtime injects the task-scoped token.",
+        "operationId": "tasks_preflight",
+        "parameters": [
+          {
+            "name": "repo_key",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "title": "Repo Key"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
     "/api/tasks/complete": {
       "post": {
         "tags": [
           "tasks"
         ],
         "summary": "Self-report task complete",
-        "description": "Agent self-reports completion of an execution instance. With a session token the task id is derived from session_key; JWT/API key requires task_id. Structured fields build a structured result_text.",
+        "description": "Agent self-reports completion of an execution instance. body.task_id takes priority; a session token falls back to session_key when task_id is absent, and the task must belong to that session (403 otherwise). A user-level caller needs task_id, or issue_number + node for an external node report. overwrite=true rewrites the stored terminal result via CAS on expected_result_text (409 on mismatch). Structured fields build a structured result_text.",
         "operationId": "tasks_complete",
         "requestBody": {
           "content": {
@@ -24185,7 +24259,7 @@
           "feedback"
         ],
         "summary": "My feedback list",
-        "description": "Paged feedback submitted by the current user (user-only, tk_ -> 403).",
+        "description": "Paged feedback submitted by the current user (user-only, tk_ -> 403). Pagination is 1-based: page starts at 1; valid range 1..total_pages. Page 0 is rejected (422) and page > total_pages returns an empty list.",
         "operationId": "feedback_mine",
         "parameters": [
           {
@@ -24194,10 +24268,12 @@
             "required": false,
             "schema": {
               "type": "integer",
-              "minimum": 0,
-              "default": 0,
+              "minimum": 1,
+              "description": "页码，从 1 开始（1-based），合法范围 1..total_pages",
+              "default": 1,
               "title": "Page"
-            }
+            },
+            "description": "页码，从 1 开始（1-based），合法范围 1..total_pages"
           },
           {
             "name": "size",
@@ -33544,6 +33620,11 @@
             "type": "string",
             "title": "Run Token",
             "default": ""
+          },
+          "error_code": {
+            "type": "string",
+            "title": "Error Code",
+            "default": ""
           }
         },
         "type": "object",
@@ -33569,6 +33650,11 @@
           "run_token": {
             "type": "string",
             "title": "Run Token",
+            "default": ""
+          },
+          "error_code": {
+            "type": "string",
+            "title": "Error Code",
             "default": ""
           },
           "engine_uid": {
@@ -33725,6 +33811,23 @@
         },
         "type": "object",
         "title": "GitHubOAuthConfig"
+      },
+      "GlobalCredBody": {
+        "properties": {
+          "name": {
+            "type": "string",
+            "title": "Name",
+            "default": ""
+          },
+          "cred_type": {
+            "type": "string",
+            "title": "Cred Type",
+            "default": "worker"
+          }
+        },
+        "type": "object",
+        "title": "GlobalCredBody",
+        "description": "小管理台发放全局级 worker 设备凭据（Issue #4422 global 收口的管理台 UI 通道）。"
       },
       "HTTPValidationError": {
         "properties": {
@@ -35460,6 +35563,23 @@
         "type": "object",
         "title": "RequestFinishBody"
       },
+      "RequeueBody": {
+        "properties": {
+          "force": {
+            "type": "boolean",
+            "title": "Force",
+            "default": false
+          },
+          "run_token": {
+            "type": "string",
+            "title": "Run Token",
+            "default": ""
+          }
+        },
+        "type": "object",
+        "title": "RequeueBody",
+        "description": "Issue #4449：容量预检排队回队。`force=True` 跳过 #1071 活跃度守卫。\n\n`run_token`（= 认领时刻 `started_at`，与 FailBody 同语义）：代次乐观条件，\n防止 requeue 的客户端重试（retries=4）在任务被重新 claim 后再次回队。"
+      },
       "ResetPasswordBody": {
         "properties": {
           "password": {
@@ -35472,6 +35592,17 @@
           "password"
         ],
         "title": "ResetPasswordBody"
+      },
+      "RevokeBody": {
+        "properties": {
+          "confirm": {
+            "type": "boolean",
+            "title": "Confirm",
+            "default": false
+          }
+        },
+        "type": "object",
+        "title": "RevokeBody"
       },
       "RollbackBody": {
         "properties": {
@@ -35755,7 +35886,14 @@
       "SandboxStatusBody": {
         "properties": {
           "issue_id": {
-            "type": "string",
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "string"
+              }
+            ],
             "title": "Issue Id",
             "default": ""
           },
@@ -35800,7 +35938,14 @@
             "default": ""
           },
           "provider_id": {
-            "type": "string",
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "string"
+              }
+            ],
             "title": "Provider Id",
             "default": ""
           },
@@ -36338,6 +36483,16 @@
           "client_version": {
             "type": "string",
             "title": "Client Version",
+            "default": ""
+          },
+          "overwrite": {
+            "type": "boolean",
+            "title": "Overwrite",
+            "default": false
+          },
+          "expected_result_text": {
+            "type": "string",
+            "title": "Expected Result Text",
             "default": ""
           }
         },
@@ -37336,6 +37491,26 @@
             "type": "string",
             "title": "Feedback Kind",
             "default": ""
+          },
+          "client_channel": {
+            "type": "string",
+            "title": "Client Channel",
+            "default": ""
+          },
+          "plugin_version": {
+            "type": "string",
+            "title": "Plugin Version",
+            "default": ""
+          },
+          "client_os": {
+            "type": "string",
+            "title": "Client Os",
+            "default": ""
+          },
+          "client_version": {
+            "type": "string",
+            "title": "Client Version",
+            "default": ""
           }
         },
         "type": "object",
@@ -37787,8 +37962,10 @@
     }
   },
   "x-changelog": {
-    "version": "2.3.0",
-    "added": [],
+    "version": "2.3.1a1",
+    "added": [
+      "/api/tasks/preflight"
+    ],
     "removed": [],
     "deprecated": [
       "/api/dashboard/efficiency"
@@ -37834,11 +38011,19 @@
         "now": "同依赖 get_current_user_or_api_key_or_admin；3855 守卫上移到 _skill_read_access 谓词层（admin 仅 official，detail/files/versions/related/comments/sub 全族同口径，非官方 403）",
         "reason": "守卫位置从单端点上移到读授权单一谓词（Issue #4018 收口的延续），行为语义与 base 一致：管理台仍可读官方技能 200、读非官方 403；普通用户侧无变化",
         "migration": "无迁移——管理台行为与 base 完全一致（此前 round-10 误删守卫造成的 401 窗口已回补）"
+      },
+      {
+        "operationId": "feedback_mine",
+        "field": "page 分页基数",
+        "was": "0-based：page minimum=0 / default=0，page=0 返回首页",
+        "now": "1-based：page minimum=1 / default=1，page=0 被拒为 422；合法范围 1..total_pages",
+        "reason": "#5012 按 1..total_pages 遍历整页会漏掉最新 feedback（0-based 首页=page 0 未覆盖）——静默漏数据",
+        "migration": "显式传 page 的调用方把 0（首页）改为 1，并按 1..total_pages 遍历；不传 page 的调用方行为不变"
       }
     ],
-    "breaking_version": "2.3.0"
+    "breaking_version": "2.3.1a1"
   },
-  "x-endpoint-count": 413,
+  "x-endpoint-count": 414,
   "x-groups": [
     "a2a",
     "agents",
@@ -37875,8 +38060,8 @@
     "task",
     "tasks"
   ],
-  "x-source-commit": "9d065d63c9",
-  "x-generated-at": "2026-11-30T01:20:55.232393+00:00",
-  "change_reason": "Issue #4962: DELETE /api/repos/favorite allows removing a favorite whose repo is no longer visible",
-  "updated_at": "2026-11-30T01:20:55.237099+00:00"
+  "x-source-commit": "94ede8707",
+  "x-generated-at": "2026-12-01T03:59:16.022292+00:00",
+  "change_reason": "Issue #5012: paginate GET /api/feedback/mine as 1-based (page minimum/default 0->1; page=0 now 422); contract bumps to 2.3.1a1",
+  "updated_at": "2026-12-01T03:59:16.027802+00:00"
 }

@@ -34,9 +34,13 @@ def _client(monkeypatch, captured):
     from fastapi.testclient import TestClient
 
     import src.kernel.config as kernel_config
+    import src.domains.mgmt.auth.providers as providers_module
     from src.domains.mgmt.auth import email_service as email_service_module
     from src.domains.mgmt.routes import settings as settings_route
 
+    # Issue #5297：提交前新增账号存在性闸；本文件只测理由必填，统一按 unknown 放行。
+    monkeypatch.setattr(providers_module, "check_login_exists", lambda *a, **k: {
+        "status": "unknown", "verified": False, "http_status": 0, "reason": ""})
     monkeypatch.setattr(kernel_config, "ADMIN_CONSOLE_URL", "http://admin.test", raising=False)
     monkeypatch.setattr(kernel_config, "ADMIN_BETA_APPLY_API_KEY", "test-key", raising=False)
     # Rate-limit bucket is keyed by client IP; this file only covers input hygiene.

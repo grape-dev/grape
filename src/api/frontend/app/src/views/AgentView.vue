@@ -152,6 +152,55 @@ const pageSize = ref(props.data.events_page_size || 10)
 const keyword = ref('')
 let searchTimer = null
 
+// Issue #4919: 事件历史搜索状态按「Agent 名称 + 仓库」写入 sessionStorage，
+// 从详情返回（组件重新挂载）时恢复关键词/页码/每页条数并重新拉取同条件结果。
+const EVENT_SEARCH_PREFIX = 'agentEventSearch:'
+const EVENT_PAGE_SIZES = [10, 20, 50]
+function eventSearchKey() {
+  const repo = G.app.currentRepo()
+  if (!repo || !props.name) return ''
+  return EVENT_SEARCH_PREFIX + props.name + ':' + repo.owner + '/' + repo.name
+}
+function saveEventSearch() {
+  const key = eventSearchKey()
+  if (!key) return
+  try {
+    if (!keyword.value.trim()) {
+      sessionStorage.removeItem(key)
+      return
+    }
+    sessionStorage.setItem(
+      key,
+      JSON.stringify({ keyword: keyword.value, page: page.value, pageSize: pageSize.value })
+    )
+  } catch (e) {
+    /* sessionStorage 不可用（隐私模式）时降级为不持久化 */
+  }
+}
+function restoreEventSearch() {
+  const key = eventSearchKey()
+  if (!key) return false
+  try {
+    const raw = sessionStorage.getItem(key)
+    if (!raw) return false
+    const saved = JSON.parse(raw)
+    if (!saved || !saved.keyword || !String(saved.keyword).trim()) {
+      sessionStorage.removeItem(key)
+      return false
+    }
+    keyword.value = saved.keyword
+    const size = Number(saved.pageSize)
+    if (EVENT_PAGE_SIZES.indexOf(size) > -1) pageSize.value = size
+    const savedPage = Number(saved.page)
+    if (Number.isInteger(savedPage) && savedPage >= 1) {
+      page.value = Math.min(savedPage, totalPages.value)
+    }
+    return true
+  } catch (e) {
+    return false
+  }
+}
+
 function t(key, params) {
   return G.I18N.t(key, params)
 }
@@ -272,6 +321,8 @@ function nextPage() {
 // Issue #127: debounced search
 function searchDebounced() {
   if (searchTimer) clearTimeout(searchTimer)
+  // Issue #4919: 关键词被清空时立即清理已保存状态，避免防抖窗口内返回残留旧条件
+  if (!keyword.value.trim()) saveEventSearch()
   searchTimer = setTimeout(searchNow, 350)
 }
 function searchNow() {
@@ -284,6 +335,7 @@ function searchNow() {
 function reload() {
   const repo = G.app.currentRepo()
   if (!repo || !props.name) return
+  saveEventSearch()
   let qs = '?page=' + page.value + '&page_size=' + pageSize.value
   if (keyword.value.trim()) qs += '&keyword=' + encodeURIComponent(keyword.value.trim())
   try {
@@ -338,6 +390,8 @@ function unbindVodIm() {
 import { onMounted } from 'vue'
 onMounted(function () {
   loadEngineMeta() // [P0b B6] 引擎徽标元数据（/api/engines/meta，descriptor 派生）
+  // Issue #4919: 挂载时恢复上次搜索条件，并以同一条件重新拉取结果列表
+  if (restoreEventSearch()) reload()
   if (highlightId.value) {
     setTimeout(function () {
       const el = document.querySelector('.hl-flash')

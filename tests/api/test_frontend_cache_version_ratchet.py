@@ -20,17 +20,17 @@ APP = Path(__file__).resolve().parent.parent.parent / "src" / "api" / "frontend"
 FROZEN = {
     'index.html': {
         'account-view.js': '72',
-        'agent-view.js': '54',
-        'all-views.css': '120',
+        'agent-view.js': '55',
+        'all-views.css': '128',
         'api.js': '46',
         'app.css': '12',
-        'app.js': '343',
+        'app.js': '350',
         'auth.css': '1',
         'auto-recovery.js': '2',
-        'autopilot-view.js': '81',
+        'autopilot-view.js': '82',
         'browser-check.js': '1',
-        'chat-view.js': '65',
-        'dashboard-view.js': '113',
+        'chat-view.js': '66',
+        'dashboard-view.js': '115',
         'repo-search.js': '1',
         'deeplink.js': '1',
         'event-view.js': '73',
@@ -41,27 +41,27 @@ FROZEN = {
         'issues-view.js': '88',
         'knowledge-view.js': '49',
         'login-view.js': '2',
-        'my-feedback-detail.js': '52',
-        'my-feedback.js': '52',
+        'my-feedback-detail.js': '53',
+        'my-feedback.js': '53',
         'oauth-buttons.js': '2',
         'observability-view.js': '65',
         'onboarding-view.js': '14',
         'organizations.js': '91',
-        'pipeline.js': '60',
+        'pipeline.js': '61',
         'platform-icons.js': '2',
         'plugins.js': '58',
         'pwd-blocklist.js': '3',
         'repos-view.js': '77',
-        'runtimes-view.js': '102',
+        'runtimes-view.js': '103',
         'sandbox-view.js': '17',
-        'scene-market.js': '63',
-        'skills-view.js': '67',
+        'scene-market.js': '64',
+        'skills-view.js': '69',
         'tokens.css': '2',
         'worker-name.js': '2',
     },
     'admin.html': {
-        'admin-view.css': '4',
-        'admin-view.js': '63',
+        'admin-view.css': '8',
+        'admin-view.js': '64',
         'pwd-blocklist.js': '3',
         'tokens.css': '2',
     },
@@ -167,7 +167,7 @@ def test_register_and_forgot_agree():
 # （版本, 指纹）对与上方 FROZEN（同一次提交）。
 
 # all-views.css 与其源的（页面版本, 内容指纹）配对登记
-ALL_VIEWS = ('120', '22ede45aa9961043')
+ALL_VIEWS = ('128', '13f800a7b554bef3')
 
 # admin 三件：AdminView.vue（非 scoped，样式走 admin-view.css）+ 只被 admin chunk
 # 引用的 AdminChannels/AdminPlatforms（其 CSS 并入 admin-view.css，不进 all-views）

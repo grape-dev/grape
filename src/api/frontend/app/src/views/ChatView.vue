@@ -1033,7 +1033,12 @@ function dedupeMessages(list) {
       if (seenId.has(k)) return
       seenId.add(k)
     }
-    if (m.role === 'agent' && m.task_id != null) {
+    // Only agent messages that belong to an execution round carry a non-empty
+    // task_id. Session-synced Issue comments, task assignment cards and approval
+    // notices have an empty task_id (the backend normalizes NULL to ""), and
+    // folding them by task_id would collapse every such message into the last
+    // one, leaving a single bubble per conversation.
+    if (m.role === 'agent' && m.task_id) {
       const idx = out.findIndex(function (x) {
         return x.role === 'agent' && x.task_id === m.task_id
       })

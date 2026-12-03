@@ -47,9 +47,11 @@ _ROLE = (os.environ.get("GRAPE_PROCESS_ROLE") or "").strip().lower()
 _RENDER_TPL = (
     "import json,sys;"
     "from importlib import import_module;"
-    "from src.api.openapi import custom_openapi;"
+    "from src.api.openapi import custom_openapi, _registered_pairs;"
     "m=import_module(sys.argv[1]);"
-    "print(json.dumps(custom_openapi(m.app, check_baseline=False), ensure_ascii=False))"
+    "s=custom_openapi(m.app, check_baseline=False);"
+    "s['x-routes']=sorted(_registered_pairs(m.app));"
+    "print(json.dumps(s, ensure_ascii=False))"
 )
 
 # 契约根上的降级标注（Issue #4326：fail-open 落盘时供运维/CLI 直接读取）。
@@ -57,6 +59,30 @@ X_CONTRACT_COMPLETE = "x-contract-complete"
 X_MISSING_GROUPS = "x-contract-missing-groups"
 X_MISSING_OPERATIONS = "x-contract-missing-operations"
 X_DEGRADED_REASON = "x-contract-degraded-reason"
+
+# Issue #5182（I-2）：合并白名单只给各 peer「补 schema」，因此 peer 进程漏挂载
+# 时合并契约仍然完整、生产门禁（endpoint_count 精确相等）对真实挂载面不敏感。
+# 这里按 peer 的子进程路由表（`_RENDER_TPL` 带回的 `x-routes`）校验白名单前缀：
+# 某前缀在本进程路由表里一条都没有 → 该前缀下的 path 整组从合并结果剔除，
+# 端点数随即偏离基线，enforce_contract_integrity 自然拦下。peer 未带回路由表
+# （旧版本 peer / 测试替身）时不做剔除，保持既有 fail-open 行为。
+X_MOUNT_MISSING = "x-contract-mount-missing"
+X_ROUTES_PROBE = "x-routes"
+
+
+def _whitelist_prefix_role() -> tuple[tuple[str, str], ...]:
+    """白名单「前缀 → 属主进程」的**唯一来源**（Issue #5182 QA 复审 M-1 / A8）。
+
+    取自 `src.api.openapi.SIDE_PROCESS_CONTRACT_GROUPS`——契约合并（openapi）与挂载面
+    剔除（本模块）消费同一常量，本模块不得再维护第二份前缀清单：两处清单漂移时，
+    新路由族的合并侧照常补 schema、剔除侧不认识该前缀，属主进程漏挂载也不会让端点数
+    偏离基线，本次刚建立的挂载面敏感门禁对该族静默失效。
+
+    延迟 import：`openapi` 在渲染/合并路径上按需 import 本模块，模块级反向 import 会造环。
+    """
+    from src.api.openapi import SIDE_PROCESS_CONTRACT_GROUPS
+
+    return tuple((prefix, role) for prefix, role, _module in SIDE_PROCESS_CONTRACT_GROUPS)
 
 
 def _repo_root() -> str:
@@ -149,6 +175,42 @@ class ContractDumpResult:
 _DUMPED = False
 
 
+def _prune_unmounted_whitelisted_paths(merged: dict,
+                                       routes_by_role: dict[str, list]) -> list[str]:
+    """剔除「白名单补进合并契约、但属主 peer 进程并未挂载」的 path。
+
+    返回被剔除的 `<prefix> -> <role>` 清单（空 = 白名单四组全部在场）。
+    `routes_by_role` 缺某 role（peer 没带回 `x-routes`）时跳过该校验：旧版本 peer
+    或测试替身无从判定，保持既有 fail-open 行为，不因校验缺失而误降级。
+
+    「没回报」与「明确回报空路由表」是两件事（QA 复审 I-1）：前者是拿不到证据，
+    后者是属主进程**确实什么都没有挂**的证据——后者必须按缺挂载剔除，否则路由表为空
+    时剔除对该 role 静默失效，白名单前缀照样留在合并契约里。
+
+    生效路径（QA 复审 I-2）：本剔除只作用于 `compose_contract` 产出的**落盘合并契约**。
+    mgmt 进程自身的 `/openapi.json` 走 `custom_openapi` + `own_process_contract_gate`
+    （宽松口径：只比缺失组/缺失操作），对挂载面不敏感；判断"线上契约是否降级"以落盘
+    合并契约（`/static/openapi.json` 与 `build_contract`）为准。
+    """
+    missing: list[str] = []
+    paths = merged.get("paths")
+    if not isinstance(paths, dict):
+        return missing
+    for prefix, role in _whitelist_prefix_role():
+        pairs = routes_by_role.get(role)
+        if pairs is None:
+            # 拿不到路由表（旧版本 peer / 测试替身）→ 不判降级，保持 fail-open。
+            continue
+        if any(str(_p).startswith(prefix) for _p, *_rest in pairs):
+            continue
+        victims = [p for p in paths if p.startswith(prefix)]
+        for p in victims:
+            paths.pop(p, None)
+        if victims:
+            missing.append(f"{prefix} -> {role}")
+    return missing
+
+
 def compose_contract(own_app) -> dict:
     """构造对外契约（无门禁）：非 mgmt 进程返回自身 spec；mgmt 合并四进程 + legacy 补齐。
 
@@ -162,12 +224,17 @@ def compose_contract(own_app) -> dict:
         return own
 
     sources: list[dict] = []
+    routes_by_role: dict[str, list] = {}
     for role, module in ENTRY_MODULES.items():
         if role == "mgmt":
             continue
         spec = render_peer_spec(module)
-        if spec:
-            sources.append(spec)
+        if not spec:
+            continue
+        pairs = spec.pop(X_ROUTES_PROBE, None)
+        if isinstance(pairs, list):
+            routes_by_role[role] = pairs
+        sources.append(spec)
     if not sources:
         log.warning("OpenAPI merge: no peer specs collected, publishing own spec only")
 
@@ -178,6 +245,16 @@ def compose_contract(own_app) -> dict:
         log.warning("OpenAPI merge: legacy-only spec empty (plugin/plugins/sandbox 组可能缺失)")
 
     merged = merge_specs(own, sources, version=CONTRACT_VERSION)
+    # Issue #5182（I-2）：白名单只并 schema，删掉 peer 的 include_router 后合并契约仍然
+    # 「完整」。这里按 peer 真实路由表剔除未挂载的白名单组，端点数随即偏离基线，
+    # 生产门禁（enforce_contract_integrity）重新对挂载面敏感。
+    missing_mounts = _prune_unmounted_whitelisted_paths(merged, routes_by_role)
+    if missing_mounts:
+        merged.setdefault("info", {})[X_MOUNT_MISSING] = missing_mounts
+        log.error(
+            "OpenAPI merge: whitelisted groups not mounted on the owning process: %s "
+            "(paths pruned; contract will be reported degraded)",
+            ", ".join(missing_mounts))
     # Issue #4326：x-groups / x-endpoint-count 必须按**合并结果**重算——否则落盘契约的
     # x-groups 会停在 mgmt 单进程的 28 组（症状之一：CLI 读到的组清单不含 tasks 等）。
     attach_contract_meta(merged)

@@ -1815,8 +1815,17 @@ def _start_takeover(*, repo_key: str, issue_number: str, user: dict,
         # 任何异常不阻断 claim。
         _run_id = ""
         try:
-            from src.domains.runtime.engine.run_identity import ensure_task_run
-            _run_id = ensure_task_run(task_id)[0]
+            from src.domains.runtime.engine.run_identity import (
+                RunIdConflictError, ensure_task_run)
+            # Issue #4913：claim 侧要求 run_id 唯一；冲突显式映射 RUN_ID_CONFLICT，
+            # 禁止静默降级为空 run_id 复用。
+            _run_id = ensure_task_run(task_id, strict=True)[0]
+        except RunIdConflictError as _rc:
+            revoke_takeover_token(task_id)
+            raise TakeoverError(
+                409, "run_id_conflict",
+                f"run_id 分配冲突（{_rc.code}），请重试接管",
+                extra={"error_code": _rc.code}) from _rc
         except Exception as _re:
             log.warning(f"takeover: ensure_task_run failed task={task_id} (ignored): {_re}")
         try:

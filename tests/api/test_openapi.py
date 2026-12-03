@@ -485,6 +485,7 @@ EXPECTED_PUBLIC = {
     "tasks_complete": ("post", "/api/tasks/complete"),
     "tasks_current": ("get", "/api/tasks/current"),
     "tasks_notify": ("post", "/api/tasks/notify"),
+    "tasks_preflight": ("get", "/api/tasks/preflight"),
     # Issue #4362：run_id 只读反查（takeover/commit/PR → run 全链路）
     "runs_status": ("get", "/api/runs/{run_id}"),
     "transfer_bind_api_auth_transfer_bind_post": ("post", "/api/auth/transfer-bind"),
@@ -674,8 +675,6 @@ def test_x_token_scope_consistency():
                          # 用户操作类：状态写/会话预检禁止 tk_（避免 Agent 干扰 pipeline）
                          "/api/issues/{issue_id}/status": "put",
                          "/api/issues/{issue_id}/start": "post",
-                         # skills agent-stats：仅 Web UI/用户级消费，禁 session
-                         "/api/skills/agent-stats": "get", "/api/skills/stats": "get",
                          # 意见反馈 user_only（Agent tk_ submit 为 dual）
                          "/api/feedback/mine": "get", "/api/feedback/{fid}": "delete"}
     for path, method in user_only_samples.items():
@@ -687,11 +686,19 @@ def test_x_token_scope_consistency():
 
     dual_samples = {"/api/issues/{owner}/{repo}": "get", "/api/a2a": "post",
                     "/api/skills": "get",
+                    # 2026-11-30 read-scope：只读端点改判 dual（agent 任务里必须能读）
+                    "/api/skills/search": "get", "/api/skills/stats": "get",
+                    "/api/skills/agent-stats": "get",
+                    "/api/skills/by-id/{skill_id}/download": "get",
+                    "/api/scenes": "get", "/api/scenes/with-pipeline": "get",
+                    "/api/scenes/market": "get",
                     "/api/dashboard/ops/overview": "get", "/api/issues/mine": "get",
                     # issues create 亦为 require_org_member（组织隔离统一入口鉴权）→ dual
                     "/api/issues/{owner}/{repo}": "post",
                     # skills upload（repo 技能上传会话可用）、详情与子技能（agent 运行时按需加载）为 dual
                     "/api/skills/upload": "post",
+                    # skills update（Issue #219 写口径对齐 upload：会话仅能更新其绑定仓库下的仓库技能）
+                    "/api/skills/by-id/{skill_id}/update": "post",
                     "/api/skills/by-id/{skill_id}": "get",
                     "/api/skills/{skill_id}/sub": "get",
                     # Issue 状态只读轮询（CLI wait 用）保持 dual

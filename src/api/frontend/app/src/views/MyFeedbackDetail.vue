@@ -180,7 +180,7 @@ onMounted(function () {
     loading.value = false
     return
   }
-  G.API.get('/feedback/mine?page=0&size=100')
+  G.API.get('/feedback/mine?page=1&size=100')
     .then(function (resp) {
       const items = resp.items || []
       for (let i = 0; i < items.length; i++) {

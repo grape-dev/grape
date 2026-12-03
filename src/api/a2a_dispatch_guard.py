@@ -366,8 +366,9 @@ def append_guarded_a2a_event(repo_key: str, issue_number, target_agent: str,
                              scene_id: str, *, title: str, summary: str,
                              payload: dict, actor: str = "", status: str = "running",
                              context_key: str = "", idempotency_key: str = "",
+                             fingerprint: str = "",
                              window_seconds: int | None = None,
-                             exclude_seq: int = 0, fingerprint: str = ""):
+                             exclude_seq: int = 0):
     """原子「门禁复查 + 事件落库」（Issue #1770 审查 P4）。
 
     在同一 ``db_lock``（RLock）内先复查时间窗/活跃重复，再调用 ``append_event``
@@ -380,7 +381,9 @@ def append_guarded_a2a_event(repo_key: str, issue_number, target_agent: str,
     - ``("duplicate_key", {...})``：时间窗内已有 completed 或同上下文活跃事件；
     - ``("active_dispatch", {...})``：短窗内已有不同上下文的活跃事件；
     - ``("duplicate_fingerprint", {...})``：Issue #4909 同 payload fingerprint
-      在窗口内已派发（含并发同键只有一路落库）。
+      在窗口内已派发（含并发同键只有一路落库）；
+    - ``("cross_channel_active", {...})``：Issue #5119 同 Issue 同阶段已有
+      issue_updated/a2a 在跑事件持有阶段守卫，复用已有执行、不新建事件。
 
     Issue #4909：``fingerprint`` 非空时在落库前做台账原子占位
     （``UNIQUE(repo_key, fingerprint)``），成功后绑定本次事件 seq；落库失败释放
@@ -405,6 +408,19 @@ def append_guarded_a2a_event(repo_key: str, issue_number, target_agent: str,
             window_seconds, include_same_context=True, exclude_seq=exclude_seq)
         if _same:
             return "duplicate_key", _same
+        # Issue #5119：跨通道阶段在跑互斥。issue_updated 落库侧已抢占同一张
+        # event_active_guard；a2a 通道此前无条件豁免，导致双通道可各起一个
+        # runtime。这里与 issue_updated 共用 claim_stage_guard：抢不到即复用已有
+        # 执行（返回 cross_channel_active + holder），不再新建事件/任务。
+        _issue_ref = f"#{issue_number}" if issue_number else "#0"
+        _guard_claimed = False
+        if target_agent:
+            from src.api.event_store import claim_stage_guard
+            _guard_ok, _guard_holder = claim_stage_guard(
+                repo_key, _issue_ref, target_agent)
+            if not _guard_ok:
+                return "cross_channel_active", _guard_holder
+            _guard_claimed = True
         # Issue #4909：fingerprint 台账原子占位（唯一约束兜底并发同键双落库）。
         _fp_kind, _fp_info = "claimed", 0
         if fingerprint:
@@ -412,6 +428,9 @@ def append_guarded_a2a_event(repo_key: str, issue_number, target_agent: str,
             _fp_kind, _fp_info = claim_dispatch_fingerprint(
                 repo_key, issue_number, target_agent, fingerprint)
             if _fp_kind == "duplicate":
+                if _guard_claimed:
+                    from src.api.event_store import release_event_guard
+                    release_event_guard(repo_key, _issue_ref, target_agent, 0)
                 return "duplicate_fingerprint", _fp_info
         try:
             seq = append_event(
@@ -432,6 +451,9 @@ def append_guarded_a2a_event(repo_key: str, issue_number, target_agent: str,
             if fingerprint:
                 from src.api.a2a_dispatch_idempotency import release_dispatch_fingerprint
                 release_dispatch_fingerprint(repo_key, fingerprint)
+            if _guard_claimed:
+                from src.api.event_store import release_event_guard
+                release_event_guard(repo_key, _issue_ref, target_agent, 0)
             raise
         if fingerprint and int(seq or 0) > 0:
             from src.api.a2a_dispatch_idempotency import bind_dispatch_fingerprint
@@ -439,7 +461,37 @@ def append_guarded_a2a_event(repo_key: str, issue_number, target_agent: str,
         elif fingerprint and int(seq or 0) <= 0:
             from src.api.a2a_dispatch_idempotency import release_dispatch_fingerprint
             release_dispatch_fingerprint(repo_key, fingerprint)
+        if _guard_claimed:
+            from src.api.event_store import update_event_guard_seq, release_event_guard
+            if int(seq or 0) > 0:
+                update_event_guard_seq(repo_key, _issue_ref, target_agent, int(seq))
+            else:
+                release_event_guard(repo_key, _issue_ref, target_agent, 0)
         return "ok", seq
+
+
+def claim_stage_guard_or_record_override(repo_key: str, issue_number,
+                                         target_agent: str) -> tuple:
+    """Issue #5119 P1：``force=true`` 路径的阶段守卫处理。
+
+    force 语义允许人工越过门禁，但不得静默复现「双通道同阶段重叠」：
+    - 抢到守卫 → 返回 ``(True, holder)``，调用方落库后回填 seq，供后续非 force
+      派发感知；
+    - 抢不到（已有 issue_updated/a2a 在跑）→ 显式写 ``event_skipped``
+      （reason=``force_stage_guard_override``）记录豁免后再强制派发，保留可审计性。
+    """
+    from src.api.event_store import claim_stage_guard
+    _iid = f"#{issue_number}" if issue_number else "#0"
+    ok, holder = claim_stage_guard(repo_key, _iid, target_agent)
+    if not ok:
+        record_skip(
+            repo_key, issue_number, target_agent,
+            "force_stage_guard_override",
+            detail=(f"force=true bypassed stage guard; held by "
+                    f"seq={int((holder or {}).get('seq') or 0)} "
+                    f"event_type={(holder or {}).get('event_type', '')} "
+                    f"status={(holder or {}).get('status', '')}"))
+    return ok, holder
 
 
 def record_terminal_replay_skip(repo_key: str, issue_number, target_agent: str,

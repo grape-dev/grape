@@ -205,6 +205,10 @@
     "skip": "跳过",
     "link_platform_first": "请先绑定代码托管平台",
     "beta_username_required": "请填写用户名",
+    "beta_username_not_found": "该平台账号不存在，请检查后重试",
+    "beta_account_not_found": "该 {{platform}} 账号不存在，请检查后重试",
+    "beta_account_checking": "正在校验账号…",
+    "beta_account_check_unknown": "暂无法校验该账号，可直接提交",
     "beta_email_required": "请填写邮箱",
     "beta_email_invalid": "邮箱格式不正确",
     "beta_select_identity": "请选择身份",
@@ -258,7 +262,7 @@
     "beta_form_basic_info": "基础信息",
     "beta_form_platform": "平台 <span style=\"color:var(--r,#dc2828)\">*</span>",
     "beta_form_username": "用户名 <span style=\"color:var(--r,#dc2828)\">*</span>",
-    "beta_form_username_placeholder": "GitCode 或 GitHub 用户名",
+    "beta_form_username_placeholder": "请输入所选平台的用户名",
     "beta_form_email": "邮箱 <span style=\"color:var(--r,#dc2828)\">*</span>",
     "beta_form_phone": "手机号",
     "beta_form_optional_lower": "选填",
@@ -357,6 +361,7 @@
     "beta_form_email_code": "邮箱验证码",
     "beta_form_email_code_placeholder": "请输入验证码",
     "beta_form_send_code": "发送验证码",
+    "beta_form_sending": "发送中…",
     "beta_form_resend_code": "{n}s 后重发",
     "beta_form_code_sent": "验证码已发送，请查收邮箱",
     "beta_form_send_code_failed": "验证码发送失败：",
@@ -376,7 +381,9 @@
     "org_group": "组织",
     "search_placeholder": "搜索仓库名称",
     "no_match": "无匹配仓库",
-    "org_project": "组织项目"
+    "org_project": "组织项目",
+    "provider_all": "全部",
+    "search_clear": "清除搜索"
   },
   "toast": {
     "theme_switched_default": "已切换到默认风格",

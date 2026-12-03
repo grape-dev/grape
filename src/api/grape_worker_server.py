@@ -93,8 +93,12 @@ app = server_common.build_app(
 )
 
 # Worker API 路由（设计 §5.3）：runtime 全量（POST 协议 + GET 轮询/安装/健康）
-from src.domains.runtime.routes import runtime, tasks, chat
+from src.domains.runtime.routes import runtime, tasks, chat, runs
 app.include_router(runtime.router)
+
+# Issue #5182：runs 只读反查（GET /api/runs/{run_id}）归 runtime 域，读 db_pair("runtime")。
+# 此前仅挂 legacy 单进程，四进程 worker 缺该路由 → 契约恒降级 + 裸 404。
+app.include_router(runs.router)
 
 # tasks：Agent 自报完成（POST /complete）、通知（POST /notify）、当前任务自省（GET /current）
 app.include_router(tasks.router)

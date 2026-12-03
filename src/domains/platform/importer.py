@@ -316,9 +316,14 @@ def scan_and_apply(
     platforms, e2 = load_repo_platforms(config_dir)
     report.warnings.extend(e1 + e2)
 
-    # 历史双面字段：渠道卡里的 pat_create_url 属于平台卡（2026-11-14 前经 caps 归位），丢弃
+    # 渠道登录能力位：pat_create_url / existence_url / org_existence_url 由登录域直接读
+    # 渠道卡（providers.builtin_channels()），不属于 OAuthChannelModel 列。必须在此剥离，
+    # 否则 _validate 会「未知配置键」整条拒绝渠道 → 启动导入后 mark_orphaned 把登录渠道
+    # 置 orphaned/enabled=0（与 2026-11-20 平台卡事故同型）。
     for fields in channels.values():
         fields.pop("pat_create_url", None)
+        fields.pop("existence_url", None)
+        fields.pop("org_existence_url", None)
 
     # 平台卡里的 `owner_identity_token_fallback` 是历史键名：落到平台行同名语义列
     for fields in platforms.values():

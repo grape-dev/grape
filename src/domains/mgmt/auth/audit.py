@@ -58,8 +58,10 @@ EVENT_TYPES = frozenset({
     "session_token_key_widen",      # session_api_tokens.session_key 列宽对齐（同一 detail 形状）
     "issue_admin_confirmed",        # 仓库 admin 确认需求完成（Issue #393：人工终审留痕）
     "issue_reverted_to_pending_review",  # 需求属主撤销已完成需求回待审核（Issue #1408）
+    "task_result_overwritten",        # 自报冲正 CAS 覆盖终态 result_text（Issue #3604 / PR !2663 QA C3：系统态写须留痕，detail 只放 task_id/旧值摘要）
     "credential_reveal",            # 凭据明文按需取回（Issue #474 方案A：二次确认后当次返回，detail 含 provider/field，不落明文）
     "runtime_credential_issued",     # worker 凭据发放留痕（Issue #4422 global 收口 · QA C3：管理台发放全平台可用的 global 凭据属最高特权路径，必须可归因取证；detail 只记 cred_id/name/scope/operator，不落 token 明文/哈希）
+    "runtime_credential_revoked",    # 凭据吊销留痕（Issue #4422 管理台吊销 global：删除式吊销不可逆且级联清理引擎行，管理动作必须可归因；detail 只记 cred_id/scope/proxy_owner）（Issue #4422 global 收口 · QA C3：管理台发放全平台可用的 global 凭据属最高特权路径，必须可归因取证；detail 只记 cred_id/name/scope/operator，不落 token 明文/哈希）
     "credential_decrypt_failed",    # 渠道表凭据密文解密失败（Issue #3054 P1-3：密钥事故显式化，detail 只记 provider/field/column/kid/error，不落密文与明文）
     "scene_secret_reveal",          # 场景自定义变量密钥明文按需取回（Issue #885：二次确认后当次返回，detail 含 scene_id/repo_key/name，不落明文）
     "scene_pin",                    # 场景置顶/取消置顶（Issue #1735：仓库共享状态变更留痕，detail 含 scene_id/repo_key/pinned）
@@ -123,6 +125,7 @@ EVENT_TYPES = frozenset({
     "issue_review_decided",         # 审核决策留痕（Issue #4359：tko_ review_decide，detail 含 repo_key/issue_id/issue_number/decision/target/result/changed/auth_type/task_id，不含 secret）
     "git_proxy_access",             # Git smart-HTTP 代理访问（P0-1：detail 含 repo_key/session_key/task_id/method/path/status，不含 token/PAT）
     "git_repo_write",               # Git 仓库写动作（P0-2 审计：detail 含 repo_key/session_key/method/path/result，不含 secret）
+    "git_repo_bot_credential_used",   # 平台任务回落平台 bot PAT（api/git_repo_api.py::_audit_bot_credential；detail 含 repo_key/provider/session_key/task_id/agent_type/credential_source，不含 token）
     "takeover_aborted",             # 接管会话被外部取消/abort（S-3/S-4：detail 含 repo_key/session_id/task_id/reason/actor，不含 secret）
     "takeover_started",             # 接管会话创建（S-3：detail 含 repo_key/session_id/task_id/issue_id/agent_type/host，不含 secret）
     "skill_comment_posted",          # 技能详情页发表评论（Issue #3168 D11：detail 含 skill_id/comment_id/字数，不落评论原文）

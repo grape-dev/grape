@@ -34,6 +34,11 @@ _STATIC_DIR = os.path.join(os.path.dirname(__file__), "..", "..", "src", "api", 
 REPO_KEY = "gitcode:test-scene-paging/repo"
 
 
+def _sess() -> dict:
+    """会话 token 用户桩：必须带绑定仓库（收窄判定以绑定仓库为基准，空绑定按 fail-closed 拒绝）。"""
+    return {"auth_type": "session_token", "repo_key": REPO_KEY}
+
+
 def _read_file(rel_path):
     full = os.path.join(_STATIC_DIR, rel_path)
     with open(full, encoding="utf-8") as f:
@@ -72,7 +77,7 @@ class TestScenesListPagination:
         """No page param -> full list (backward compatible), total present."""
         from src.domains.mgmt.routes.scenes import list_scenes
 
-        resp = list_scenes(user={"auth_type": "session_token"}, repo="test-scene-paging/repo")
+        resp = list_scenes(user=_sess(), repo="test-scene-paging/repo")
         assert len(resp["scenes"]) == 25
         assert resp.get("total") == 25
 
@@ -81,7 +86,7 @@ class TestScenesListPagination:
         from src.domains.mgmt.routes.scenes import list_scenes
 
         resp = list_scenes(
-            user={"auth_type": "session_token"}, repo="test-scene-paging/repo",
+            user=_sess(), repo="test-scene-paging/repo",
             page=1, page_size=20,
         )
         assert len(resp["scenes"]) == 20
@@ -94,7 +99,7 @@ class TestScenesListPagination:
         from src.domains.mgmt.routes.scenes import list_scenes
 
         resp = list_scenes(
-            user={"auth_type": "session_token"}, repo="test-scene-paging/repo",
+            user=_sess(), repo="test-scene-paging/repo",
             page=2, page_size=20,
         )
         assert len(resp["scenes"]) == 5
@@ -104,7 +109,7 @@ class TestScenesListPagination:
         from src.domains.mgmt.routes.scenes import list_scenes
 
         resp = list_scenes(
-            user={"auth_type": "session_token"}, repo="test-scene-paging/repo",
+            user=_sess(), repo="test-scene-paging/repo",
             page=9, page_size=20,
         )
         assert resp["scenes"] == []
@@ -119,7 +124,7 @@ class TestWithPipelinePagination:
         from src.domains.mgmt.routes.scenes import list_scenes_with_pipeline
 
         resp = list_scenes_with_pipeline(
-            user={"auth_type": "session_token"}, repo="test-scene-paging/repo",
+            user=_sess(), repo="test-scene-paging/repo",
             page=1, page_size=10,
         )
         assert len(resp["scenes"]) == 10
@@ -132,7 +137,7 @@ class TestWithPipelinePagination:
         from src.domains.mgmt.routes.scenes import list_scenes_with_pipeline
 
         resp = list_scenes_with_pipeline(
-            user={"auth_type": "session_token"}, repo="test-scene-paging/repo"
+            user=_sess(), repo="test-scene-paging/repo"
         )
         assert len(resp["scenes"]) == 25
         assert resp.get("total") == 25
@@ -146,7 +151,7 @@ class TestWithPipelinePagination:
         from src.domains.mgmt.routes.scenes import list_scenes_with_pipeline
 
         resp = list_scenes_with_pipeline(
-            user={"auth_type": "session_token"}, repo="test-scene-paging/repo",
+            user=_sess(), repo="test-scene-paging/repo",
             page=1, page_size=5,
         )
         for s in resp["scenes"]:
@@ -159,7 +164,7 @@ class TestWithPipelinePagination:
         from src.domains.mgmt.routes.scenes import get_scene_engine_status
 
         st = get_scene_engine_status(
-            "pg-001", user={"auth_type": "session_token"}, repo="test-scene-paging/repo")
+            "pg-001", user=_sess(), repo="test-scene-paging/repo")
         assert st["scene_id"] == "pg-001"
         assert st["all_offline"] is False
         assert st["offline_nodes"] == []
@@ -246,7 +251,7 @@ class TestDeepReviewFixes:
         from src.domains.mgmt.routes.scenes import get_scene_engine_status
 
         st = get_scene_engine_status(
-            "no-such-scene-xyz", user={"auth_type": "session_token"}, repo="test-scene-paging/repo")
+            "no-such-scene-xyz", user=_sess(), repo="test-scene-paging/repo")
         assert st["all_offline"] is False
         assert st["sre_unbound"] is False
         assert st["offline_nodes"] == []
@@ -257,7 +262,7 @@ class TestDeepReviewFixes:
         from src.domains.mgmt.routes.scenes import list_scenes_with_pipeline
 
         resp = list_scenes_with_pipeline(
-            user={"auth_type": "session_token"}, repo="test-scene-paging/repo",
+            user=_sess(), repo="test-scene-paging/repo",
             page=1, page_size=5)
         assert resp["scenes"], "seeded scenes expected"
         for s in resp["scenes"]:
@@ -297,12 +302,12 @@ class TestPagingIntegrity:
         from src.domains.mgmt.routes.scenes import list_scenes
 
         full = list_scenes(
-            user={"auth_type": "session_token"}, repo="test-scene-paging/repo")["scenes"]
+            user=_sess(), repo="test-scene-paging/repo")["scenes"]
         paged = []
         p = 1
         while True:
             resp = list_scenes(
-                user={"auth_type": "session_token"}, repo="test-scene-paging/repo",
+                user=_sess(), repo="test-scene-paging/repo",
                 page=p, page_size=7)
             if not resp["scenes"]:
                 break
@@ -326,12 +331,12 @@ class TestPagingIntegrity:
             db.commit()
         try:
             resp = list_scenes(
-                user={"auth_type": "session_token"}, repo="test-scene-paging/repo",
+                user=_sess(), repo="test-scene-paging/repo",
                 page=1, page_size=100)
             assert resp["total"] == 25
             assert all(s["id"] != "pg-dead" for s in resp["scenes"])
             full = list_scenes(
-                user={"auth_type": "session_token"}, repo="test-scene-paging/repo")
+                user=_sess(), repo="test-scene-paging/repo")
             assert full["total"] == 25
             assert all(s["id"] != "pg-dead" for s in full["scenes"])
         finally:
@@ -355,7 +360,7 @@ class TestPagingIntegrity:
             db.commit()
         try:
             resp = list_scenes(
-                user={"auth_type": "session_token"}, repo="test-scene-paging/repo",
+                user=_sess(), repo="test-scene-paging/repo",
                 page=1, page_size=100)
             assert resp["total"] == 25
             assert all(s["id"] != "other-001" for s in resp["scenes"])
@@ -369,11 +374,11 @@ class TestPagingIntegrity:
         """page_size=1 最小边界：每页恰好 1 条，total 不变。"""
         from src.domains.mgmt.routes.scenes import list_scenes
 
-        r1 = list_scenes(user={"auth_type": "session_token"},
+        r1 = list_scenes(user=_sess(),
                          repo="test-scene-paging/repo", page=1, page_size=1)
-        r25 = list_scenes(user={"auth_type": "session_token"},
+        r25 = list_scenes(user=_sess(),
                           repo="test-scene-paging/repo", page=25, page_size=1)
-        r26 = list_scenes(user={"auth_type": "session_token"},
+        r26 = list_scenes(user=_sess(),
                           repo="test-scene-paging/repo", page=26, page_size=1)
         assert len(r1["scenes"]) == 1 and r1["total"] == 25
         assert len(r25["scenes"]) == 1
@@ -393,10 +398,10 @@ class TestPagingIntegrity:
             db.commit()
         try:
             paged = list_scenes_with_pipeline(
-                user={"auth_type": "session_token"}, repo="test-scene-paging/repo",
+                user=_sess(), repo="test-scene-paging/repo",
                 page=1, page_size=5)["scenes"]
             full = list_scenes_with_pipeline(
-                user={"auth_type": "session_token"}, repo="test-scene-paging/repo")["scenes"]
+                user=_sess(), repo="test-scene-paging/repo")["scenes"]
             p3_paged = next(s for s in paged if s["id"] == "pg-003")
             p3_full = next(s for s in full if s["id"] == "pg-003")
             assert p3_paged["pipeline"]["nodes"] == p3_full["pipeline"]["nodes"]
@@ -430,7 +435,7 @@ class TestSceneSearch:
         """q 命中 name 子串：name-02* 共 6 条（020-025），total 同步为命中数。"""
         from src.domains.mgmt.routes.scenes import list_scenes
 
-        resp = list_scenes(user={"auth_type": "session_token"},
+        resp = list_scenes(user=_sess(),
                            repo="test-scene-paging/repo", q="name-02")
         assert resp["total"] == 6
         assert len(resp["scenes"]) == 6
@@ -447,10 +452,10 @@ class TestSceneSearch:
             c.execute("UPDATE devops_pipeline_scene SET description='staging deploy chain' WHERE scene_id='pg-002'")
             db.commit()
         try:
-            r1 = list_scenes(user={"auth_type": "session_token"},
+            r1 = list_scenes(user=_sess(),
                              repo="test-scene-paging/repo", q="生产发布")
             assert r1["total"] == 1 and r1["scenes"][0]["id"] == "pg-001"
-            r2 = list_scenes(user={"auth_type": "session_token"},
+            r2 = list_scenes(user=_sess(),
                              repo="test-scene-paging/repo", q="staging")
             assert r2["total"] == 1 and r2["scenes"][0]["id"] == "pg-002"
         finally:
@@ -464,7 +469,7 @@ class TestSceneSearch:
     def test_t6_03_q_no_hit_returns_empty_with_zero_total(self):
         from src.domains.mgmt.routes.scenes import list_scenes
 
-        resp = list_scenes(user={"auth_type": "session_token"},
+        resp = list_scenes(user=_sess(),
                            repo="test-scene-paging/repo", q="zzz-no-hit")
         assert resp["total"] == 0
         assert resp["scenes"] == []
@@ -473,11 +478,11 @@ class TestSceneSearch:
         """q + page 组合：命中 6 条，page_size=4 → 第 1 页 4 条、第 2 页 2 条，页内不重不漏。"""
         from src.domains.mgmt.routes.scenes import list_scenes
 
-        p1 = list_scenes(user={"auth_type": "session_token"},
+        p1 = list_scenes(user=_sess(),
                          repo="test-scene-paging/repo", q="name-02", page=1, page_size=4)
-        p2 = list_scenes(user={"auth_type": "session_token"},
+        p2 = list_scenes(user=_sess(),
                          repo="test-scene-paging/repo", q="name-02", page=2, page_size=4)
-        p3 = list_scenes(user={"auth_type": "session_token"},
+        p3 = list_scenes(user=_sess(),
                          repo="test-scene-paging/repo", q="name-02", page=3, page_size=4)
         ids = [s["id"] for s in p1["scenes"]] + [s["id"] for s in p2["scenes"]]
         assert (len(p1["scenes"]), len(p2["scenes"])) == (4, 2)
@@ -488,9 +493,9 @@ class TestSceneSearch:
         """with-pipeline 与 /scenes 同 q 语义：同命中集、同 total。"""
         from src.domains.mgmt.routes.scenes import list_scenes, list_scenes_with_pipeline
 
-        a = list_scenes(user={"auth_type": "session_token"},
+        a = list_scenes(user=_sess(),
                         repo="test-scene-paging/repo", q="name-02")
-        b = list_scenes_with_pipeline(user={"auth_type": "session_token"},
+        b = list_scenes_with_pipeline(user=_sess(),
                                       repo="test-scene-paging/repo", q="name-02")
         assert b["total"] == a["total"] == 6
         assert [s["id"] for s in b["scenes"]] == [s["id"] for s in a["scenes"]]
@@ -499,10 +504,10 @@ class TestSceneSearch:
         """sort=latest：按 created_at 倒序（fixture created_at 随 id 递增 → 逆序）；默认 id 序不受影响。"""
         from src.domains.mgmt.routes.scenes import list_scenes
 
-        r = list_scenes(user={"auth_type": "session_token"},
+        r = list_scenes(user=_sess(),
                         repo="test-scene-paging/repo", page=1, page_size=3, sort="latest")
         assert [s["id"] for s in r["scenes"]] == ["pg-025", "pg-024", "pg-023"]
-        rid = list_scenes(user={"auth_type": "session_token"},
+        rid = list_scenes(user=_sess(),
                           repo="test-scene-paging/repo", page=1, page_size=3)
         assert [s["id"] for s in rid["scenes"]] == ["pg-001", "pg-002", "pg-003"]
 
@@ -617,7 +622,7 @@ class TestSingleSourceAndMinimal:
             db.commit()
         try:
             resp = list_scenes_with_pipeline(
-                user={"auth_type": "session_token"}, repo="test-scene-paging/repo",
+                user=_sess(), repo="test-scene-paging/repo",
                 page=1, page_size=5)
             s1 = next(s for s in resp["scenes"] if s["id"] == "pg-001")
             assert s1.get("icon") == "🚀"
@@ -632,9 +637,9 @@ class TestSingleSourceAndMinimal:
         """C：fields=minimal 时 items 不带 nodes（跳过 nodes_json 反序列化），total/字段面不变。"""
         from src.domains.mgmt.routes.scenes import list_scenes
 
-        r_min = list_scenes(user={"auth_type": "session_token"},
+        r_min = list_scenes(user=_sess(),
                             repo="test-scene-paging/repo", fields="minimal")
-        r_full = list_scenes(user={"auth_type": "session_token"},
+        r_full = list_scenes(user=_sess(),
                              repo="test-scene-paging/repo")
         assert r_min["total"] == r_full["total"] == 25
         assert all(s.get("nodes") in ([], None) for s in r_min["scenes"])

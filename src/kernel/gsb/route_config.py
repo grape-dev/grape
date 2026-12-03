@@ -207,7 +207,7 @@ PUBLIC_PRIMITIVES: dict[str, tuple[str, ...]] = {
         "oauth_token_status_any", "official_scene_id_any", "official_scene_row_any",
         "org_by_id", "org_by_slug", "org_dispatch_terminal_statuses", "org_member",
         "outbound_ledger_ddl", "outbound_ledger_has_edit", "outbound_ledger_has_id",
-        "outbound_ledger_has_within", "outbound_ledger_row_by_hash",
+        "outbound_ledger_has_within", "outbound_ledger_origin_task", "outbound_ledger_row_by_hash",
         "patrol_finding_claim", "patrol_finding_mark", "patrol_finding_row",
         "patrol_findings_delete_terminal", "patrol_findings_insert_many",
         "patrol_findings_insert_one", "patrol_findings_known",

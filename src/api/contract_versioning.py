@@ -24,15 +24,19 @@ import os
 import re
 from typing import NamedTuple
 
-#: 当前测试线契约版本（未部署现网 → 预发布后缀；转正后改为 "2.3.0"）。
+#: 当前测试线契约版本（未部署现网 → 预发布后缀；转正后改为 "2.3.1"）。
 # 2.3.0（2026-11-27 发布负责人拍板转正，promote(2.3.0a1)：5 条 breaking 变更随本版落定，
 # 发布公告人工携带 breaking 明细；此后语义变更必须走 2.3.1a1 递进）：
 # - issues update labels: str|list → 仅字符串数组（422，#4323——字符串静默错挂修复）
 # - issues comments list: 顶层数组 → 信封 {comments,total,page,per_page,has_more,truncated}
 #   （shape=array 兼容期逃生口保留，#4092——静默截断修复）
 # - contents 根目录+非法 ref: 200[] → 404 带三态归因（#3317/#3518/#4455——静默空修复）
+# 2.3.1a1（Issue #5012）：公开端点 GET /api/feedback/mine 分页基数由 0-based 统一为
+# 1-based——page minimum/default 0 → 1，page=0 由「返回首页」变为 422；默认不传 page
+# 的调用方行为不变（OFFSET (page-1)*size 与默认 0 等价）。CLI/调用方按 1..total_pages
+# 遍历即可覆盖全部反馈，不再漏最新一页。
 # 迁移说明见 contracts/required_operations.json 的 breaking_changes 段与 help/api/10-git-repos.md。
-CONTRACT_VERSION = "2.3.0"
+CONTRACT_VERSION = "2.3.1a1"
 
 #: 现网（已发布）契约版本，来自 help/api/openapi-baseline.json 的发布快照。
 # 2026-11-27 promote：2.3.0 发布冻结快照落盘（contracts/released/2.3.0.json，release_index=2），

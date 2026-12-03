@@ -453,6 +453,177 @@ def seed_official_skill_if_missing(skill_name: str, display_name: str, descripti
         return False
 
 
+#: 官方精选技能清单（单一真源，runtime 域自持）：db_setup._init_skill_featured
+#: （legacy 迁移段）与本模块的时序兜底重放共用同一份，防两处清单漂移。
+FEATURED_OFFICIAL_SKILLS = ["vod", "issue-advance", "implementation", "pr"]
+
+_seed_meta_reapplied = False
+
+
+def reapply_official_seed_meta() -> None:
+    """全新库首启时序兜底（数据自愈，成功后每进程至多一次）。
+
+    背景（本地新库 2026-11-30 实测）：legacy 全量迁移段跑在官方技能入库之前——
+    `_init_skill_featured` 与 runtime 迁移 202611230002 分类挂靠在空 skill 表上
+    空转，而 legacy-stamp 盖帽把 backfill 结果一并盖章（_LEGACY_BLOCKED_DDL 只
+    覆盖破坏性 DDL，backfill raise 不阻止打帽），迁移层从此永不重试。结果是
+    新部署的技能市场「全部技能无分类 + 精选为空」，与存量库（现网）表现分叉。
+
+    本函数在官方技能 DB 同步完成后就地重放这两条幂等种子：
+    - is_featured=1（FEATURED_OFFICIAL_SKILLS，仅对当前为 0 的行 UPDATE）；
+    - 分类挂靠 cutover_official_skills(conn=runtime 库连接)（幂等；官方名单与
+      映射表漂移时 raise，只记 WARNING 不阻断同步，下轮同步重试）。
+
+    架构守护 A11（PR #2654 审查）：skill 归 runtime 域，而 skill sync 可能被
+    mgmt 进程（grape_server）调度——必须走 owner 域连接 `db_pair("runtime")`，
+    不能用进程库 session_manager.db（三库拓扑下没有 skill 表，SELECT 直接
+    「表不存在」且被吞）。同时重放失败不置成功位，下轮同步重试。
+    """
+    global _seed_meta_reapplied
+    if _seed_meta_reapplied:
+        return
+    try:
+        from src.kernel.owner_db import db_pair as _db_pair
+        from src.domains.runtime import migrations_ddl as _rt_mig
+        _db, _db_lock = _db_pair("runtime")
+        featured_added = 0
+        with _db_lock:
+            c = _db.cursor()
+            for skill_name in FEATURED_OFFICIAL_SKILLS:
+                row = c.execute(
+                    "SELECT is_featured FROM skill WHERE skill_name=? AND scope='official'",
+                    (skill_name,)).fetchone()
+                if row and not int(row[0] or 0):
+                    c.execute(_rt_mig.UPDATE_SKILL, (skill_name,))
+                    featured_added += 1
+            _db.commit()
+        if featured_added:
+            logger.info(f"skill sync: replayed featured seed, is_featured=1 for {featured_added} officials")
+        from src.domains.runtime.migrations.skill_category_cutover import cutover_official_skills
+        cutover_official_skills(conn=_db)
+        _seed_meta_reapplied = True
+    except Exception as e:  # noqa: BLE001 - 种子重放失败不阻断同步主流程，下轮同步重试
+        logger.warning(f"skill sync: official seed meta replay failed (retry next sync cycle): {e}")
+
+
+def _sync_official_skill_versions(data: dict, synced_names: set | None = None) -> int:
+    """官方技能版本号对账（详情页版本历史 vs SKILL.md frontmatter version）。
+
+    用户口径：官方技能 SKILL.md 携带版本号，定期同步时若与「技能详情页版本历史
+    最新记录」不一致，则以 SKILL.md 为准补一条版本历史（内容已随目录/OBS 同步
+    更新，历史补齐后详情页版本与「版本历史」Tab 即一致）。
+
+    规则（append 新行 / refresh 最新行，均不覆盖历史旧行）：
+    - 版本历史为空 → 直接补录 SKILL.md 版本（缺失字段按既有口径回落 1.0.0）；
+    - 历史最新 == SKILL.md 版本 且本轮目录内容有变化（synced_names 命中）→
+      **原地刷新最新行** uploaded_at/uploaded_by，标记「该版本内容已更新」；
+      内容无变化 → 不动（否则每 30 分钟空转刷时间戳，历史失真）；
+    - 历史最新 != SKILL.md 版本 且该版本号未出现过 → 追加一行（change_note 注明
+      来源为官方同步；UNIQUE(skill_id, version) 兜底防重）；
+    - 该版本号已在历史中出现过（如历史回退场景）→ 不重复补录、不改旧行。
+
+    skill 归 runtime 域：写库走 owner 域连接（与 _sync_skills_to_db 同口径）。
+    返回写操作条数（append + refresh）；任何异常只 WARNING 不阻断同步主流程。
+    """
+    import re as _re
+    from datetime import datetime as _dt
+    from src.kernel.owner_db import db_pair as _db_pair
+    from src.kernel.id_gen import uuid7_str
+
+    synced_names = synced_names or set()
+    _db, _db_lock = _db_pair("runtime")
+    writes = 0
+    try:
+        with _db_lock:
+            c = _db.cursor()
+            for skill_name, info in data.items():
+                try:
+                    skill_path = info.get("path", skill_name)
+                    if ".." in skill_path or skill_path.startswith("/"):
+                        continue
+                    md_path = os.path.join(SKILLS_DIR, skill_path, "SKILL.md")
+                    if not os.path.isfile(md_path):
+                        continue
+                    with open(md_path, encoding="utf-8") as f:
+                        head = f.read(_SKILL_MD_HEAD_BYTES)
+                    m = _re.match(r"^---\s*\n([\s\S]*?)\n---", head)
+                    if not m:
+                        continue
+                    md_version = ""
+                    for line in m.group(1).splitlines():
+                        if line.strip().startswith("version:"):
+                            md_version = line.split(":", 1)[1].strip().strip('"').strip("'")
+                            break
+                    md_version = md_version.strip()
+                    # 列宽截断提前到解析处（VARCHAR(64)）：比较与写入用同一截断值，
+                    # 否则超 64 字符的版本号每轮都判「历史无此版本」重复尝试 append
+                    # 并撞 UNIQUE(skill_id, version)。
+                    md_version = md_version[:_VERSION_ROW_MAX]
+                    if not md_version:
+                        continue
+                    row = c.execute(
+                        "SELECT id FROM skill WHERE skill_name=? AND scope='official'",
+                        (skill_name,)).fetchone()
+                    if not row:
+                        continue
+                    skill_id = int(row[0])
+                    latest = c.execute(
+                        "SELECT id, version FROM grape_t_skill_version WHERE skill_id=? "
+                        "ORDER BY uploaded_at DESC, id DESC LIMIT 1",
+                        (skill_id,)).fetchone()
+                    if not latest:
+                        c.execute(
+                            "INSERT INTO grape_t_skill_version (id, skill_id, version, change_note, "
+                            "uploaded_at, uploaded_by) VALUES (?,?,?,?,?,?)",
+                            (uuid7_str(), skill_id, md_version,
+                             "官方技能同步：版本历史缺失，按 SKILL.md 补录",
+                             _dt.now().strftime("%Y-%m-%d %H:%M:%S"), "skill-sync"))
+                        writes += 1
+                        continue
+                    if (latest[1] or "").strip() == md_version:
+                        # 版本号未变：仅当本轮内容实际更新时原地刷新最新行的时间戳
+                        # （不追加同版本行——UNIQUE 约束；不动任何历史旧行）。
+                        if skill_name in synced_names:
+                            c.execute(
+                                "UPDATE grape_t_skill_version SET uploaded_at=?, uploaded_by='skill-sync' "
+                                "WHERE id=?",
+                                (_dt.now().strftime("%Y-%m-%d %H:%M:%S"), latest[0]))
+                            writes += 1
+                        continue
+                    exists = c.execute(
+                        "SELECT 1 FROM grape_t_skill_version WHERE skill_id=? AND version=? LIMIT 1",
+                        (skill_id, md_version)).fetchone()
+                    if exists:
+                        continue
+                    c.execute(
+                        "INSERT INTO grape_t_skill_version (id, skill_id, version, change_note, "
+                        "uploaded_at, uploaded_by) VALUES (?,?,?,?,?,?)",
+                        (uuid7_str(), skill_id, md_version,
+                         "官方技能同步：SKILL.md 版本与版本历史不一致，按 SKILL.md 补录",
+                         _dt.now().strftime("%Y-%m-%d %H:%M:%S"), "skill-sync"))
+                    writes += 1
+                except Exception as exc:  # noqa: BLE001 - 单技能失败不影响其余
+                    logger.warning(f"skill sync: version reconcile failed for {skill_name}: {exc}")
+            if writes:
+                _db.commit()
+                logger.info(f"skill sync: official version reconcile, {writes} write(s) "
+                            f"(append/refresh, history rows untouched)")
+    except Exception as exc:  # noqa: BLE001 - 版本对账失败不阻断同步
+        logger.warning(f"skill sync: official version reconcile failed: {exc}")
+    return writes
+
+
+#: 版本对账读 SKILL.md 头部的字节数：frontmatter（name/description/version 等
+#: 少量字段）实测均 <1KB，4096B 覆盖含注释/扩展字段的头部且远小于正文起点；
+#: 只为解析 version，截断不影响正确性。
+_SKILL_MD_HEAD_BYTES = 4096
+
+
+#: 版本历史行 version 列宽（grape_t_skill_version.version VARCHAR(64) 的
+#: runtime 域具名引用；写入侧截断口径与此常量绑定）。
+_VERSION_ROW_MAX = 64
+
+
 async def sync_official_skills() -> dict:
     """完整同步：远程下载 → DB 同步（含 stale 检测）→ OBS 同步 → 串行场景同步。
 
@@ -467,10 +638,12 @@ async def sync_official_skills() -> dict:
     from src.domains.runtime.storage.scene_sync import _download_repo_zip_with_retry, _get_sync_token
 
     result = {"json_merged": 0, "dirs_synced": 0, "dirs_skipped": 0, "db_synced": 0,
-              "obs_added": 0, "obs_updated": 0, "obs_skipped": 0, "stale_skill": 0}
+              "obs_added": 0, "obs_updated": 0, "obs_skipped": 0, "stale_skill": 0,
+              "version_refreshed": 0}
     _cycle_start = _time.monotonic()
 
     repo_root = None  # path to the extracted ZIP root directory
+    synced_names: set = set()  # 本轮目录内容实际变化的官方技能（版本历史刷新的判据）
 
     # §3.5 whole-body try/finally：唯一清理点，覆盖所有退出路径
     # （包括步骤 1-3 的 except handler 自身抛异常的情况——P45 同类 bug 的预防）。
@@ -555,6 +728,7 @@ async def sync_official_skills() -> dict:
                                 # Issue #3229：拷入后统一剥 BOM，保证本地目录与后续 OBS zip 无 BOM
                                 _normalize_skill_dir_bom(local_skill_dir)
                                 result["dirs_synced"] += 1
+                                synced_names.add(skill_name)
                                 logger.info(f"skill sync: synced directory {skill_name}")
                     finally:
                         release_lock(_LOCK_KEY)
@@ -583,6 +757,13 @@ async def sync_official_skills() -> dict:
                         data = json.load(f)
                     result["db_synced"] = _sync_skills_to_db(data)
                     db_sync_complete = True
+                    # 新库时序兜底：官方技能刚入库，重放被迁移时序空转掉的
+                    # 精选/分类种子（幂等、每进程一次、失败不阻断）。
+                    reapply_official_seed_meta()
+                    # 版本对账：SKILL.md version 与版本历史最新不一致 → 按
+                    # SKILL.md 补录；版本未变但内容本轮有更新 → 原地刷新最新行
+                    # 时间戳（append/refresh 均不覆盖历史旧行）。
+                    result["version_refreshed"] = _sync_official_skill_versions(data, synced_names)
                     # P46.4：以合并后 json 键集为准只读检测（铁律 1.0：零 DB 写）
                     result["stale_skill"] = _detect_stale_official_skills(set(data.keys()), db_sync_complete)
             except Exception as e:

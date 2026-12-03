@@ -1,7 +1,7 @@
 """Issue #3855 技能显示名称独立化：后端校验 / 编辑 / 重新上传保留测试。
 
 覆盖：
-- 名称必填、去首尾空格、≤20 Unicode 码点（汉字/emoji）；
+- 名称必填、去首尾空格、≤60 Unicode 码点（汉字/emoji）；
 - 同 scope 重名（空格/大小写变体）阻断、跨 scope 同名放行、自身排除；
 - PATCH 免传包编辑 display_name（官方仅放开名称、其余元信息仍 403）；
 - 重新上传/同步保留已录入名称，存量空名回填源名称（不清洗）。
@@ -144,18 +144,18 @@ def test_validate_rejects_empty_or_whitespace():
 
 
 def test_validate_length_boundary_unicode():
-    ok = "测" * 20
+    ok = "测" * 60
     assert skills_route._validate_skill_display_name(ok, scope="user", owner_id="7") == ok
     with pytest.raises(Exception) as ei:
-        skills_route._validate_skill_display_name("测" * 21, scope="user", owner_id="7")
+        skills_route._validate_skill_display_name("测" * 61, scope="user", owner_id="7")
     assert getattr(ei.value, "status_code", 0) == 400
 
 
 def test_validate_counts_emoji_as_one():
-    ok = "😀" * 20
+    ok = "😀" * 60
     assert skills_route._validate_skill_display_name(ok, scope="user", owner_id="7") == ok
     with pytest.raises(Exception) as ei:
-        skills_route._validate_skill_display_name("😀" * 21, scope="user", owner_id="7")
+        skills_route._validate_skill_display_name("😀" * 61, scope="user", owner_id="7")
     assert getattr(ei.value, "status_code", 0) == 400
 
 
@@ -210,9 +210,9 @@ def test_patch_rejects_duplicate_display_name(sdb):
 
 def test_patch_boundary_and_unicode(sdb):
     sid = _seed(sdb, display_name="Old")
-    assert _patch(sid, {"display_name": "😀" * 20})["display_name"] == "😀" * 20
+    assert _patch(sid, {"display_name": "😀" * 60})["display_name"] == "😀" * 60
     with pytest.raises(Exception) as ei:
-        _patch(sid, {"display_name": "😀" * 21})
+        _patch(sid, {"display_name": "😀" * 61})
     assert getattr(ei.value, "status_code", 0) == 400
 
 
@@ -447,8 +447,8 @@ def test_convert_preserves_source_display_name(sdb, monkeypatch):
 
 
 def test_convert_clamps_overlong_legacy_source_name(sdb, monkeypatch):
-    # 存量源名称可超过 20 字：convert 回退时不得把超长名称写进新行 display_name。
-    long_name = "存量超长技能名称" * 4
+    # 存量源名称可超过 60 字：convert 回退时不得把超长名称写进新行 display_name。
+    long_name = "存量超长技能名称" * 10
     assert len(long_name) > skills_route.SKILL_DISPLAY_NAME_MAX
     _seed(sdb, name=long_name, display_name="", file_path="obs/long.zip")
     storage = _MemStorage()

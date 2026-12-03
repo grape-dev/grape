@@ -58,6 +58,9 @@
           <a :class="{ act: view === 'platforms' }" @click="view = 'platforms'"
             ><span class="ic">🧩</span><span>{{ t('nav.platforms') }}</span></a
           >
+          <a :class="{ act: view === 'gcred' }" @click="showGcred"
+            ><span class="ic">🛡</span><span>{{ t('nav.gcred') }}</span></a
+          >
           <div class="grp">{{ t('nav.user_management') }}</div>
           <a :class="{ act: view === 'users' }" @click="showUsers(1)"
             ><span class="ic">👥</span><span>{{ t('nav.user_list') }}</span></a
@@ -103,6 +106,7 @@
             <b v-else-if="view === 'lwl'">{{ t('login_whitelist.title') }}</b>
             <b v-else-if="view === 'channels'">{{ t('nav.channels') }}</b>
             <b v-else-if="view === 'platforms'">{{ t('nav.platforms') }}</b>
+            <b v-else-if="view === 'gcred'">{{ t('gcred.title') }}</b>
           </div>
           <div v-if="view === 'users'" class="tb-tools">
             <div class="search-wrap">
@@ -120,6 +124,58 @@
           </div>
         </div>
 
+        <div v-if="view === 'gcred'" class="ct admv-gcred">
+          <p class="admv-gcred-tip">{{ t('gcred.tip') }}</p>
+          <div class="admv-gcred-form">
+            <input
+              v-model="gcredName"
+              class="ipt"
+              :placeholder="t('gcred.name_ph')"
+              @keydown.enter="issueGcred"
+            />
+            <button class="btn" :disabled="gcredBusy || !gcredName.trim()" @click="issueGcred">
+              {{ t('gcred.issue') }}
+            </button>
+          </div>
+          <p v-if="gcredErr" class="admv-gcred-err">{{ gcredErr }}</p>
+          <div v-if="gcredToken" class="admv-gcred-result">
+            <p class="lbl">{{ t('gcred.token_lbl') }}</p>
+            <div class="admv-gcred-token-row">
+              <code class="admv-gcred-token">{{ gcredToken }}</code>
+              <button class="btn btn-o btn-sm" @click="copyGcredToken">{{ t('gcred.copy') }}</button>
+            </div>
+            <p class="admv-gcred-once">{{ t('gcred.once') }}</p>
+          </div>
+
+          <div class="admv-gcred-list">
+            <p class="admv-gcred-lt">{{ t('gcred.list_title') }}</p>
+            <table v-if="gcredRows.length" class="tbl admv-gcred-tbl">
+              <thead>
+                <tr>
+                  <th>{{ t('gcred.col_name') }}</th>
+                  <th>{{ t('gcred.col_owner') }}</th>
+                  <th>{{ t('gcred.col_engines') }}</th>
+                  <th>{{ t('gcred.col_created') }}</th>
+                  <th></th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="r in gcredRows" :key="r.id">
+                  <td>{{ r.name }}</td>
+                  <td class="td-sub">{{ (r.owner || '').replace(/^admin:/, '') || '—' }}</td>
+                  <td>{{ r.online_engines }}</td>
+                  <td class="td-sub">{{ r.created_at || '—' }}</td>
+                  <td>
+                    <button class="btn btn-o btn-sm admv-gcred-revoke" @click="revokeGcred(r)">
+                      {{ t('gcred.revoke') }}
+                    </button>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+            <p v-else class="admv-gcred-empty">{{ t('gcred.list_empty') }}</p>
+          </div>
+        </div>
         <AdminChannels v-if="view === 'channels'" :api="api" class="ct" />
         <AdminPlatforms v-if="view === 'platforms'" :api="api" class="ct" />
         <div v-if="view === 'cfg'" class="ct">
@@ -794,6 +850,68 @@ function searchUsersDebounced() {
   searchTimer = setTimeout(() => {
     showUsers(1)
   }, 300)
+}
+
+// ---------- global credential (admin console) ----------
+const gcredName = ref('')
+const gcredToken = ref('')
+const gcredErr = ref('')
+const gcredBusy = ref(false)
+
+const gcredRows = ref([])
+
+function showGcred() {
+  view.value = 'gcred'
+  gcredToken.value = ''
+  gcredErr.value = ''
+  loadGcredList()
+}
+
+function loadGcredList() {
+  api('/runtime-credentials/global')
+    .then((d) => { gcredRows.value = (d && d.credentials) || [] })
+    .catch((e) => { gcredErr.value = errMsg(e) })
+}
+
+function revokeGcred(r) {
+  if (!r || !r.id) return
+  if (!G.confirm(t('gcred.revoke_confirm', { name: r.name }))) return
+  api('/runtime-credentials/global/' + r.id + '/revoke', { method: 'POST' })
+    .then(() => {
+      toast(t('gcred.revoke_ok', { name: r.name }), true)
+      loadGcredList()
+    })
+    .catch((e) => { gcredErr.value = errMsg(e) })
+}
+
+function issueGcred() {
+  const name = gcredName.value.trim()
+  if (!name || gcredBusy.value) return
+  gcredBusy.value = true
+  gcredErr.value = ''
+  gcredToken.value = ''
+  api('/runtime-credentials/global', { method: 'POST', body: { name } })
+    .then((d) => {
+      gcredToken.value = d.token || ''
+      gcredName.value = ''
+      toast(t('gcred.issue_ok'), true)
+    })
+    .catch((e) => {
+      gcredErr.value = errMsg(e)
+    })
+    .finally(() => { gcredBusy.value = false })
+}
+
+function copyGcredToken() {
+  if (!gcredToken.value) return
+  try {
+    G.navigator.clipboard.writeText(gcredToken.value).then(
+      () => toast(t('gcred.copied'), true),
+      () => toast(t('gcred.copy_fail'), false)
+    )
+  } catch (e) {
+    toast(t('gcred.copy_fail'), false)
+  }
 }
 
 function showUsers(page) {
@@ -1930,4 +2048,20 @@ if (getToken()) {
   background: var(--ah, #0077ed);
   filter: brightness(1.06);
 }
+.admv-gcred { max-width: 640px; }
+.admv-gcred-tip { font-size: 13px; color: var(--t2, #86868b); margin: 0 0 14px; line-height: 1.6; }
+.admv-gcred-form { display: flex; gap: 10px; }
+.admv-gcred-form .ipt { flex: 1; }
+.admv-gcred-err { color: var(--r, #dc2828); font-size: 13px; margin: 10px 0 0; }
+.admv-gcred-result { margin-top: 18px; padding: 14px; border: 1px solid var(--auth-border, rgba(0,0,0,.1)); border-radius: 10px; background: var(--auth-bg-surface, rgba(0,0,0,.02)); }
+.admv-gcred-result .lbl { font-size: 12px; color: var(--t2, #86868b); margin: 0 0 8px; }
+.admv-gcred-token-row { display: flex; gap: 10px; align-items: center; }
+.admv-gcred-token { flex: 1; word-break: break-all; font-size: 12px; padding: 8px 10px; background: var(--bg, #f5f6f8); border-radius: 6px; white-space: nowrap; overflow-x: auto; }
+.admv-gcred-once { font-size: 12px; color: var(--r, #dc2828); margin: 10px 0 0; }
+.admv-gcred-list { margin-top: 24px; }
+.admv-gcred-lt { font-size: 13px; font-weight: 600; margin: 0 0 10px; }
+.admv-gcred-tbl { width: 100%; font-size: 13px; }
+.admv-gcred-tbl td { vertical-align: middle; }
+.admv-gcred-revoke { color: var(--r, #dc2828); border-color: var(--r, #dc2828); }
+.admv-gcred-empty { font-size: 13px; color: var(--t2, #86868b); margin: 0; }
 </style>

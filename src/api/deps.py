@@ -14,6 +14,7 @@ from src.kernel.config import log
 from src.api.auth_caps import TAKEOVER
 from src.kernel.auth_sdk.auth_token import is_takeover_session
 from src.api.auth_caps import is_worker_or_api_key, is_worker_session
+from src.api.auth_caps import USER_SCOPE, USER_SCOPE_MESSAGE
 
 def _parse_utc_timestamp(s: str) -> int:
     """FR-13: 将 TEXT 格式的时间戳按 UTC 解释为 epoch int。
@@ -371,10 +372,13 @@ def require_no_session_token(user: dict = Depends(get_current_user_or_api_key)) 
     session_token（tk_）与 takeover（tko_）都没有 user_scope → 403；API Key / JWT / internal 放行。
     保留函数名是为了不动 30+ 处既有 import 与路由签名。
     """
-    from src.api.auth_caps import USER_SCOPE, has_capability
+    from src.api.auth_caps import USER_SCOPE, USER_SCOPE_MESSAGE, has_capability
     if not has_capability(user, USER_SCOPE):
         raise HTTPException(status_code=403, detail={"code": 403,
-                                                     "message": "Session token not allowed on this endpoint (account/platform management)"})
+                                                     "error_code": "CAPABILITY_REQUIRED",
+                                                     "capability": USER_SCOPE,
+                                                     "auth_type": str(user.get("auth_type") or ""),
+                                                     "message": USER_SCOPE_MESSAGE})
     return user
 
 
@@ -387,10 +391,13 @@ def require_no_session_token_or_admin(
     """
     if str(user.get("token_type") or "") == TOKEN_TYPE_ADMIN:
         return user
-    from src.api.auth_caps import USER_SCOPE, has_capability
+    from src.api.auth_caps import USER_SCOPE, USER_SCOPE_MESSAGE, has_capability
     if not has_capability(user, USER_SCOPE):
         raise HTTPException(status_code=403, detail={"code": 403,
-                                                     "message": "Session token not allowed on this endpoint (account/platform management)"})
+                                                     "error_code": "CAPABILITY_REQUIRED",
+                                                     "capability": USER_SCOPE,
+                                                     "auth_type": str(user.get("auth_type") or ""),
+                                                     "message": USER_SCOPE_MESSAGE})
     return user
 
 
@@ -509,7 +516,10 @@ def _check_runtime_owner_or_admin(runtime_id: int, user: dict) -> dict:
     """
     if is_worker_session(user):
         raise HTTPException(status_code=403, detail={"code": 403,
-                                                     "message": "Session token not allowed on this endpoint (account/platform management)"})
+                                                     "error_code": "CAPABILITY_REQUIRED",
+                                                     "capability": USER_SCOPE,
+                                                     "auth_type": str(user.get("auth_type") or ""),
+                                                     "message": USER_SCOPE_MESSAGE})
     # 存在性校验：读到行即放行，读不到按 404（跨域读走运行域具名查询，保持棘轮基线）
     from src.domains.runtime.public import read_one_any as _runtime_read_one
     row = _runtime_read_one("runtime_credential_ref_any", (runtime_id,))

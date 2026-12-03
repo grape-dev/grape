@@ -148,6 +148,33 @@ def _engine_scope_extra(repo_bare: str, account_id) -> tuple[str, list]:
     return extra + ")", params
 
 
+def _local_engine_switch_on() -> bool:
+    """Issue #5294：重派选台/直跑判据——开关开启时不识别本机直连引擎（``credential_id=0``）。
+
+    重派路由的选台 SQL 与直跑触发统一以此为准：开关开启时本机 ``local_claimer`` 已停止
+    认领，把任务回退给本机直连行等于送进无人认领的黑洞，且绕过「主控只做调度面」语义。
+    因此不再做本机回退，无远端引擎即 ``runtime_id=0`` + 显式 ``engine_unavailable`` 日志。
+    判定异常回落「关闭」，与 ``engine_select.disable_recognize_local_engine`` 的安全缺省一致。
+    """
+    try:
+        from src.domains.runtime.engine.engine_select import disable_recognize_local_engine
+        return bool(disable_recognize_local_engine())
+    except Exception:
+        return False
+
+
+def _runtime_is_local_direct(runtime_id) -> bool:
+    """``runtime_id`` 是否本机直连引擎（``credential_id=0``）；查询失败按「非本机」处理。"""
+    try:
+        if not runtime_id:
+            return False
+        from src.domains.runtime.engine.service import runtime_credential_id
+        from src.domains.runtime.engine.engine_select import is_local_direct_credential
+        return bool(is_local_direct_credential(runtime_credential_id(runtime_id)))
+    except Exception:
+        return False
+
+
 def _audit_admin_action(repo_key: str, target_seq: int, action: str, user: dict,
                          task_id: str = "", error: str = "",
                          extra: dict | None = None):
@@ -259,6 +286,12 @@ def get_event_detail(seq: int, user: dict = Depends(get_current_user_or_api_key)
         _a2a_sha_echo = build_event_sha_echo(payload)
     except Exception as _sha_echo_e:
         log.warning(f"event detail a2a sha echo failed seq={seq}: {_sha_echo_e}")
+    # Issue #4913：附件清单读侧归一化（排序/去重/统一 url-name-size 键），
+    # 不改写 events.payload 存量形状，避免破坏按字符串读取的历史消费方。
+    if isinstance(payload, dict) and isinstance(payload.get("attachments"), (list, tuple)):
+        from src.kernel.time_utils import canonical_attachments
+        payload = dict(payload)
+        payload["attachments"] = canonical_attachments(payload["attachments"])
 
     # Issue #4366：处理记录从 append-only 子表读（<=256KB/<=500 条），并与旧列合并
     from src.domains.runtime.event_store import get_agent_logs
@@ -1480,9 +1513,10 @@ def _build_enqueue_kwargs(old: dict, *, runtime_id: int, cwd: str, env_extra,
         skill=old.get("skill") or "",
         skill_id=old.get("skill_id") or 0,
         # Issue #4040：重派沿用旧任务的按名解析口径（场景任务 False 不得在重派时
-        # 退回默认 True 重新绑定同名个人技能）。
+        # 退回默认 True 重新绑定同名个人技能）。缺列/无值按默认安全方向取 0
+        # （只认 repo→official）——个人档必须显式开启，与 resolve_skill_id 同向。
         allow_user=bool(int(old.get("skill_allow_user")
-                            if old.get("skill_allow_user") is not None else 1)),
+                            if old.get("skill_allow_user") is not None else 0)),
         prompt=old.get("prompt") or "",
         cwd=cwd,
         runtime_session_id=old.get("runtime_session_id") or "",
@@ -1865,6 +1899,8 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
         if _is_plugin:
             # Plugin mode: requeue + reassign to an engine with the right tag atomically
             _new_rid = 0
+            # Issue #5294：开关开启时不识别本机直连引擎——本分支不做本机回退、不触发直跑。
+            _hide_local_engine = _local_engine_switch_on()
             with db_lock:
                 c2 = db.cursor()
                 # Get pool_tag + pool_engine_ids + pool_selector + repo_key + user_id for scope filtering
@@ -1935,8 +1971,9 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
                             (_ptag, *_scope_params)
                         )
                         _new_rid_row = c2.fetchone()
-                        if not _new_rid_row:
+                        if not _new_rid_row and not _hide_local_engine:
                             # No remote engine with this tag, try local direct
+                            # （Issue #5294：开关开启时不回退本机直连——见下方 else）
                             c2.execute(
                                 "SELECT ar.id, ar.credential_id FROM agent_runtimes ar "
                                 "JOIN engine_capabilities ec ON ec.runtime_id=ar.id AND ec.enabled=1 "
@@ -1954,11 +1991,20 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
                             log.info(f"[redispatch] seq={seq} plugin: reassigned task {task_id} to rid={_new_rid} (tag={_ptag})")
                         else:
                             c2.execute("UPDATE agent_tasks SET runtime_id=0 WHERE id=?", (task_id,))
-                            log.warning(f"[redispatch] seq={seq} plugin: no engine with tag={_ptag}, cleared runtime_id")
+                            if _hide_local_engine:
+                                # Issue #5294：本机引擎识别已关闭 → 无远端候选即 engine_unavailable，
+                                # 显式点明开关，不再回退本机直跑（runtime_id=0 等远端认领/前端可见）。
+                                log.warning(
+                                    f"[redispatch] seq={seq} plugin: no remote engine with tag={_ptag} "
+                                    f"(engine_unavailable); local engine recognition disabled by "
+                                    f"disable_recognize_local_engine, runtime_id=0")
+                            else:
+                                log.warning(f"[redispatch] seq={seq} plugin: no engine with tag={_ptag}, cleared runtime_id")
                 db.commit()
 
             # If reassigned to a local direct engine, trigger direct execution
-            if _new_rid:
+            # （Issue #5294：开关开启时不识别本机直连 → 不触发本地直跑）
+            if _new_rid and not _hide_local_engine:
                 try:
                     from src.domains.runtime.engine.service import runtime_credential_id
                     _cid = runtime_credential_id(_new_rid) or 0
@@ -2040,6 +2086,11 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
         except Exception:
             _q_is_plugin = False
         _q_rid = old.get("runtime_id") or 0
+        # Issue #5294：开关开启时不识别本机直连引擎——旧的本机绑定不再有效（置 0 重新贴证 /
+        # 显式失败），池内选台不回退本机，也不触发本地直跑。
+        _q_hide_local = _local_engine_switch_on()
+        if _q_hide_local and _runtime_is_local_direct(_q_rid):
+            _q_rid = 0
         if _q_is_plugin and (old.get("pool_tag") or ""):
             # 池任务：按 tag+scope 重新选定在线引擎（与 dispatched/running 重派分支口径一致）；
             # 选不到 → runtime_id=0 贴证广播，等池内引擎 claim_by_tag 认领（#253 语义，绑定字段不动）
@@ -2075,7 +2126,8 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
                         (old.get("pool_tag"), *_q_scope_params)
                     )
                     _q_row = cq.fetchone()
-                    if not _q_row:
+                    if not _q_row and not _q_hide_local:
+                        # Issue #5294：开关开启时不回退本机直连（远端无候选即 engine_unavailable）
                         cq.execute(
                             "SELECT ar.id FROM agent_runtimes ar "
                             "JOIN engine_capabilities ec ON ec.runtime_id=ar.id AND ec.enabled=1 "
@@ -2091,6 +2143,11 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
                     _q_rid = _q_row[0]
                 else:
                     _q_rid = 0
+                    if _q_hide_local:
+                        log.warning(
+                            f"[redispatch] seq={seq} queued reuse: no remote engine with "
+                            f"tag={old.get('pool_tag')} (engine_unavailable); local engine "
+                            f"recognition disabled by disable_recognize_local_engine, runtime_id=0")
             except Exception:
                 pass
         else:
@@ -2112,6 +2169,8 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
                                      fallback_runtime_id=_q_rid) or 0
             except Exception:
                 _q_rid = old.get("runtime_id") or 0
+                if _q_hide_local and _runtime_is_local_direct(_q_rid):
+                    _q_rid = 0
             if not _q_rid and not _q_is_plugin:
                 raise HTTPException(status_code=409, detail={"code": 409, "message": "无可用引擎，无法重派"})
         # 原子收敛：单事务校验仍为 queued 并复用原任务行（防领取竞态；被领取 → 409，无半状态）
@@ -2128,7 +2187,8 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
                 "message": "任务刚被引擎领取（状态已流转），请稍后重试重派"})
         log.info(f"[redispatch] seq={seq} queued reuse: task {task_id} reassigned rid={_q_rid}")
         # 本机 direct 引擎（cid=0 且 rid>0）→ 直接触发执行，复用行无需 worker 认领
-        if _q_rid > 0:
+        # （Issue #5294：开关开启时不识别本机直连 → 不触发本地直跑）
+        if _q_rid > 0 and not _q_hide_local:
             try:
                 from src.domains.runtime.engine.service import runtime_credential_id
                 if (runtime_credential_id(_q_rid) or 0) == 0:
@@ -2190,6 +2250,9 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
                 _pool_253_authoritative = False     # True = 场景存在且重读成功（以场景为准）
                 _pool_ids_253, _rp_sel_253, _scene_253, _scene_uid_253, _auth_253 = \
                     _redispatch_pool_columns(old)
+                # Issue #5294：开关开启时不识别本机直连引擎——旧绑定/贴证链不得再把任务
+                # 落到 credential_id=0 行并直跑（本机 local_claimer 已停止认领）。
+                _hide_local_engine_253 = _local_engine_switch_on()
                 if _pool_ids_253 is None:
                     # 绑定全灭 → 宁失败不跑飞：事件保持 failed + 人话原因（#259 通路）。
                     # 早退在函数末尾 reset_event_terminal 之前 → 事件不会被掰回 running 悬挂。
@@ -2230,6 +2293,10 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
                 # 重派时重新解析路由：旧 task 快照的 runtime_id 可能为 0（120s 超时回收产物）。
                 # fallback 链：task.runtime_id → session.runtime_id → 拒派。
                 _rid = old.get("runtime_id") or 0
+                # Issue #5294：开关开启时旧的本机直连绑定失效（置 0 → 重新贴证 / 显式失败，
+                # 绝不把任务交给已停止认领的本机并直跑）。
+                if _hide_local_engine_253 and _runtime_is_local_direct(_rid):
+                    _rid = 0
                 # [#1208 selector 重派修复 2026-11-11 ②贴证旁路] selector 任务跳过贴证链
                 # （old.runtime_id→session→pick_engine 全程无视 selector 圈池，实测 selector
                 # 任务重派被贴证到本机 global 引擎并直跑，claim 侧 selector 守卫被完全旁路）。
@@ -2304,13 +2371,17 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
                             _scope_extra2, _scope_params2 = _engine_scope_extra(_repo_bare2, _old_uid)
                         with db_lock:
                             c3 = db.cursor()
+                            # Issue #5294：开关开启时贴证候选仅限远端引擎（credential_id>0），
+                            # 本机直连行不参与选台。
+                            _cid_guard2 = (" AND ar.credential_id > 0"
+                                           if _hide_local_engine_253 else "")
                             c3.execute(
                                 "SELECT ar.id FROM agent_runtimes ar "
                                 "JOIN engine_capabilities ec ON ec.runtime_id=ar.id AND ec.enabled=1 "
                                 "AND (ec.tag=? OR ec.tag='all') "
                                 "LEFT JOIN runtime_credentials rc ON rc.id = ar.credential_id "
                                 "WHERE ar.status='online' AND ar.healthy=1"
-                                + _scope_extra2 +
+                                + _cid_guard2 + _scope_extra2 +
                                 " ORDER BY ar.busy_slots ASC LIMIT 1",
                                 (old.get("pool_tag"), *_scope_params2)
                             )
@@ -2328,7 +2399,8 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
                     _cid = runtime_credential_id(_rid) or 0
                 except Exception:
                     _cid = -1
-                _is_local_direct = (_cid == 0)
+                # Issue #5294：开关开启时不识别本机直连 → 不进入本机直跑路径
+                _is_local_direct = (_cid == 0) and not _hide_local_engine_253
                 # cwd
                 try:
                     from src.domains.runtime.pipeline.event_pipeline import get_agent_workdir
@@ -2371,6 +2443,19 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
                 # Issue #4412（QA 第二轮）：旧任务快照交给回执，retry_preview 基于
                 # 旧任务生成（historical_attempts / 幂等键不随新任务归零）。
                 _prior_task = old
+                # Issue #4933：仅当被重派的旧任务**本身带 resume-from-cascade 标记**
+                # （即系统 report_missing 级联取消，而非用户主动终止）时，才给新任务
+                # 补写同一溯源标记。用户取消的旧任务无标记 → 新任务照常执行但不复活。
+                if (task_status or "") == "cancelled":
+                    try:
+                        from src.domains.runtime.engine import cascade_resume as _cr
+                        if _cr.task_has_resume_marker_by_id(task_id):
+                            _cr.mark_resume_from_cascade(
+                                _new_task_id,
+                                reason=f"redispatch of cascade-cancelled task {task_id}",
+                                trigger="events_redispatch", only_cancelled=False)
+                    except Exception as _cme:  # noqa: BLE001 - 标记失败不阻断重派
+                        log.warning(f"[redispatch] seq={seq} mark resume-from-cascade failed: {_cme}")
                 # If local direct engine, trigger direct execution (no worker will claim)
                 # Issue #253 改动1 守卫：_rid=0 时禁止触发直跑。runtime_credential_id(0) 返回 None，
                 # None or 0 → _cid=0 → _is_local_direct 误判 True → 空 engine_id=0 直跑。

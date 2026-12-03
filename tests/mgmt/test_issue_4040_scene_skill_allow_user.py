@@ -2,8 +2,8 @@
 """Issue #4040：场景技能解析单一化（按名禁个人档 + 显式 id 权威 + 存量回填修复）。
 
 覆盖：
-  R1 resolve_skill_id / resolve_skill_dispatch 的 allow_user 开关（默认 True 保持
-     #367；False 只认 repo→official）；
+  R1 resolve_skill_id / resolve_skill_dispatch 的 allow_user 开关（默认 False 只认
+     repo→official；True 才回到 #367 的个人优先）；
   R2 4 条名字通道（apply_scene 落 session / 市场模板应用 / Autopilot 入队预解析 /
      派发名字降级）显式传 allow_user=False；
   R3 幂等 migration：user 档 skill_id → 同名 repo/official 改写；否则清 id +
@@ -146,16 +146,18 @@ def _cleanup_scene(repo_key, scene_id):
 
 
 class TestAllowUserSwitch:
-    """R1：allow_user 默认保持 #367，False 只认 repo→official。"""
+    """R1：默认 False 只认 repo→official，个人档必须显式 allow_user=True。"""
 
-    def test_default_user_priority_preserved(self):
+    def test_default_excludes_user_scope(self):
         repo_key = _repo_key()
         sname = f"au4040_{_unique()}"
         try:
             sid_u = _mk_skill("user", "424242", sname)
             sid_o = _mk_skill("official", "", sname)
+            # 默认（漏传 allow_user）：不命中个人档，落到 official
             assert udb.resolve_skill_id(sname, repo_key=repo_key,
-                                        user_id="424242") == sid_u
+                                        user_id="424242") == sid_o
+            # 个人上下文显式开启：回到 #367 个人优先
             assert udb.resolve_skill_id(sname, repo_key=repo_key,
                                         user_id="424242", allow_user=True) == sid_u
             assert udb.resolve_skill_id(sname, repo_key=repo_key) == sid_o

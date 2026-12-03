@@ -711,158 +711,180 @@
       </div>
     </div>
 
-    <!-- ═══ 引擎选择弹窗 ═══ -->
+    <!-- ═══ 引擎选择弹窗（与场景详情编辑模式同一套版式） ═══ -->
     <div v-if="engPicker.open" class="apv-modal-ov" @click.self="engPicker.open = false">
-      <div class="apv-pickmodal">
+      <div class="dbv-engmodal">
         <h3>{{ tt('engine_picker.title') }}</h3>
-        <div class="apv-pick-sub">
+        <div class="dbv-eng-sub">
           {{ tt('engine_picker.available_count', { count: engines.length }) }}
         </div>
-        <div class="apv-pick-tags">
+        <div class="dbv-engfilters">
+          <span v-if="engAvailTypes.length" class="dbv-enggrp">{{ tt('engine_picker.fgrp_type') }}</span>
           <span
-            v-for="t in engAvailTypes"
-            :key="'t' + t"
-            :class="{ on: engPicker.type === t }"
-            @click="engPicker.type = engPicker.type === t ? '' : t"
-            >{{ t }}</span
+            v-for="ty in engAvailTypes"
+            :key="'t' + ty"
+            :class="{ on: engPicker.type === ty }"
+            @click="engPicker.type = engPicker.type === ty ? '' : ty"
+            >{{ ty }}</span
           >
-          <span v-if="engAvailTypes.length" class="apv-tag-sep"></span>
+          <span v-if="engAvailScopes.length" class="dbv-engsep"></span>
+          <span v-if="engAvailScopes.length" class="dbv-enggrp">{{ tt('engine_picker.fgrp_scope') }}</span>
           <span
-            v-for="s in engAvailScopes"
-            :key="'s' + s"
-            :class="{ on: engPicker.scope === s }"
-            @click="engPicker.scope = engPicker.scope === s ? '' : s"
-            >{{ scopeLabel(s) }}</span
+            v-for="sc in engAvailScopes"
+            :key="'s' + sc"
+            :class="{ on: engPicker.scope === sc }"
+            @click="engPicker.scope = engPicker.scope === sc ? '' : sc"
+            >{{ scopeLabel(sc) }}</span
           >
-          <span style="flex: 1"></span>
-          <span class="apv-tag-clear" @click="selectedEngines.clear()">{{
-            tt('engine_picker.clear_all')
-          }}</span>
+          <span class="dbv-engspacer"></span>
+          <span class="dbv-engclear" @click="selectedEngines.clear()">{{ tt('engine_picker.clear_all') }}</span>
         </div>
         <input
           v-model="engPicker.q"
-          class="apv-pick-search"
+          class="dbv-engsearch"
           :placeholder="tt('engine_picker.search_placeholder')"
         />
-        <div class="apv-pick-list">
-          <div v-if="!engFiltered.length" class="apv-pick-empty">
+        <div class="dbv-englist">
+          <div
+            v-if="!engFiltered.length"
+            style="padding: 20px 0; text-align: center; color: var(--t3); font-size: 13px"
+          >
             {{ tt('engine_picker.no_engines') }}
           </div>
-          <template v-for="s in SCOPE_ORDER" :key="'grp' + s">
-            <template v-if="engByScope[s]">
-              <div class="apv-pick-group">{{ scopeLabel(s) }} ({{ engByScope[s].length }})</div>
+          <template v-for="sc in SCOPE_ORDER" :key="'grp' + sc">
+            <template v-if="engByScope[sc]">
+              <div class="dbv-enggroup">{{ scopeLabel(sc) }} ({{ engByScope[sc].length }})</div>
               <label
-                v-for="e in engByScope[s]"
+                v-for="e in engByScope[sc]"
                 :key="e.id"
-                class="apv-pick-item"
-                :class="{ on: selectedEngines.has(engineKey(e)) }"
+                :class="['dbv-engitem', { on: selectedEngines.has(engineKey(e)) }]"
               >
                 <input
                   type="checkbox"
                   :checked="selectedEngines.has(engineKey(e))"
                   @change="toggleEngine(engineKey(e))"
                 />
-                <div class="apv-pick-body">
-                  <div class="apv-pick-name">
+                <div class="dbv-engbody">
+                  <div class="dbv-engname">
                     {{ e.alias || engineDisplayName(e) }}
-                    <span v-if="e.alias" class="apv-pick-alias">({{ engineDisplayName(e) }})</span>
+                    <span v-if="e.alias" class="dbv-engalias">({{ engineDisplayName(e) }})</span>
                     <span
                       v-for="tg in e.tags || []"
                       :key="tg"
-                      class="apv-engtag"
+                      class="dbv-engtag"
                       :style="{ background: tagColor(tg) }"
                       >{{ tgTag(tg) }}</span
                     >
-                    <span class="apv-scopetag" :style="{ background: scopeColor(e.scope) }">{{
+                    <span class="dbv-engtag" :style="{ background: scopeColor(e.scope) }">{{
                       scopeLabel(e.scope)
                     }}</span>
                   </div>
-                  <div class="apv-pick-meta">
+                  <div class="dbv-engmeta">
                     {{ engineDisplayName(e) !== e.name ? engineDisplayName(e) + ' · ' : ''
                     }}{{ e.host_name || e.worker_name || e.name }}
                   </div>
                 </div>
-                <span class="apv-pick-online">{{ tt('engine_picker.online') }}</span>
+                <span class="dbv-engstatus" style="color: var(--g)">{{ tt('engine_picker.online') }}</span>
               </label>
             </template>
           </template>
           <!-- Issue #486：编辑态原绑定但已超出当前可见范围的引擎，仅可移除 -->
           <template v-if="detachedEngineKeys.length">
-            <div class="apv-pick-group apv-detached-g">
+            <div class="dbv-enggroup">
               {{ tt('engine_picker.detached_group') }} ({{ detachedEngineKeys.length }})
             </div>
-            <label
-              v-for="eid in detachedEngineKeys"
-              :key="'detached-' + eid"
-              class="apv-pick-item apv-detached"
-              :class="{ on: true }"
-            >
+            <label v-for="eid in detachedEngineKeys" :key="'detached-' + eid" class="dbv-engitem on">
               <input type="checkbox" :checked="true" @change="toggleEngine(eid)" />
-              <div class="apv-pick-body">
-                <div class="apv-pick-name">#{{ eid }}</div>
-                <div class="apv-pick-meta">{{ tt('engine_picker.detached_hint') }}</div>
+              <div class="dbv-engbody">
+                <div class="dbv-engname">#{{ eid }}</div>
+                <div class="dbv-engmeta">{{ tt('engine_picker.detached_hint') }}</div>
               </div>
-              <span class="apv-pick-online apv-detached-warn">⚠️</span>
+              <span class="dbv-engstatus">⚠️</span>
             </label>
           </template>
         </div>
-        <div class="apv-pick-foot">
-          <button class="bt bt-o" @click="engPicker.open = false">{{ tc('cancel') }}</button>
-          <button class="bt bt-p" @click="engPicker.open = false">{{ tc('confirm') }}</button>
+        <div class="dbv-engfoot">
+          <button class="skm-ghost" @click="engPicker.open = false">{{ tc('cancel') }}</button>
+          <button class="skm-cta" @click="engPicker.open = false">{{ tc('confirm') }}</button>
         </div>
       </div>
     </div>
 
-    <!-- ═══ 技能选择弹窗 ═══ -->
+    <!-- ═══ 技能选择弹窗（与场景详情编辑模式同一套版式） ═══ -->
     <div v-if="skillPicker.open" class="apv-modal-ov" @click.self="skillPicker.open = false">
-      <div class="apv-pickmodal short">
-        <h3>{{ tt('skill_picker.title') }}</h3>
-        <div class="apv-pick-sub">
-          {{ tt('skill_picker.available_count', { count: autoSkills.length }) }}
-        </div>
-        <input
-          v-model="skillPicker.q"
-          class="apv-pick-search"
-          :placeholder="tt('skill_picker.search_placeholder')"
-        />
-        <div class="apv-pick-list">
-          <div v-if="!skillFiltered.length" class="apv-pick-empty">
-            {{ tt('skill_picker.no_skills') }}
+      <div class="dbv-skillmodal">
+        <div class="skm-head">
+          <div class="skm-kicker">{{ tt('skill_picker.kicker') }}</div>
+          <h3 class="skm-title">{{ tt('skill_picker.title') }}</h3>
+          <div class="skm-sub">
+            <span class="skm-agent">{{ tt('skill_picker.agent_auto') }}</span>
+            <span class="skm-dash">—</span>
+            <span class="skm-count">{{ autoSkills.length }}</span>
+            <span class="skm-unit">{{ tt('skill_picker.unit') }}</span>
           </div>
-          <label class="apv-pick-item" :class="{ on: !selectedSkill }" @click="pickSkill('')">
-            <input type="radio" :checked="!selectedSkill" name="apSkillRadio" />
-            <div class="apv-pick-body">
-              <div class="apv-pick-name">{{ tt('skill_picker.no_selection') }}</div>
-              <div class="apv-pick-meta">{{ tt('skill_picker.no_selection_desc') }}</div>
-            </div>
-          </label>
-          <label
-            v-for="s in skillFiltered"
-            :key="s.skill_name"
-            class="apv-pick-item"
-            :class="{ on: selectedSkill === s.skill_name }"
-            @click="pickSkill(s.skill_name)"
-          >
-            <input type="radio" :checked="selectedSkill === s.skill_name" name="apSkillRadio" />
-            <div class="apv-pick-body">
-              <div class="apv-pick-name">
-                {{ s.display_name }}
-                <span
-                  v-if="s.scope"
-                  class="apv-scopetag"
-                  :style="{ background: skillScopeColor(s.scope) }"
-                  >{{ skillScopeLabel(s.scope) }}</span
-                >
-                <span class="apv-pick-alias">({{ s.skill_name }})</span>
-              </div>
-              <div class="apv-pick-meta">
-                {{ s.description || tt('skill_picker.no_description') }}
-              </div>
-            </div>
-          </label>
         </div>
-        <div class="apv-pick-foot">
-          <button class="bt bt-p" @click="skillPicker.open = false">{{ tc('confirm') }}</button>
+        <div class="skm-search">
+          <input
+            v-model="skillPicker.q"
+            class="skm-input"
+            :placeholder="tt('skill_picker.search_placeholder')"
+          />
+          <span v-if="skillPicker.q" class="skm-qclear" @click="skillPicker.q = ''">✕</span>
+        </div>
+        <div class="skm-well">
+          <div class="skm-list">
+            <button
+              type="button"
+              class="skm-row skm-row--none"
+              :class="{ on: !selectedSkill }"
+              @click="pickSkill('')"
+            >
+              <span class="skm-num">—</span>
+              <span class="skm-body">
+                <span class="skm-name">{{ tt('skill_picker.no_selection') }}</span>
+                <span class="skm-desc">{{ tt('skill_picker.no_selection_desc') }}</span>
+              </span>
+              <span class="skm-tick"></span>
+            </button>
+            <template v-for="g in skillAutoGroups" :key="g.key">
+              <div class="skm-group">
+                <span class="skm-glabel">{{ g.label }}</span>
+                <i class="skm-gline"></i>
+                <span class="skm-gcount">{{ String(g.items.length).padStart(2, '0') }}</span>
+              </div>
+              <button
+                v-for="(sk, si) in g.items"
+                :key="sk.skill_name"
+                type="button"
+                class="skm-row"
+                :class="{ on: selectedSkill === sk.skill_name }"
+                @click="pickSkill(sk.skill_name)"
+              >
+                <span class="skm-num">{{ String(si + 1).padStart(2, '0') }}</span>
+                <span class="skm-body">
+                  <span class="skm-line1">
+                    <span class="skm-name">{{ sk.display_name || sk.skill_name }}</span>
+                    <span
+                      v-if="sk.display_name && sk.display_name !== sk.skill_name"
+                      class="skm-alias"
+                      >{{ sk.skill_name }}</span
+                    >
+                  </span>
+                  <span v-if="sk.description" class="skm-desc">{{ sk.description }}</span>
+                </span>
+                <span class="skm-tick"></span>
+              </button>
+            </template>
+            <div v-if="!skillFiltered.length" class="skm-empty">{{ tt('skill_picker.no_skills') }}</div>
+          </div>
+        </div>
+        <div class="skm-foot">
+          <button type="button" class="skm-ghost" @click="skillPicker.open = false">
+            {{ tc('cancel') }}
+          </button>
+          <button type="button" class="skm-cta" @click="skillPicker.open = false">
+            {{ tc('confirm') }}
+          </button>
         </div>
       </div>
     </div>
@@ -2750,6 +2772,23 @@ function skillScopeLabel(s) {
   const v = tt('skill_picker.scope_' + s)
   return v && v !== 'autopilot.skill_picker.scope_' + s ? v : s
 }
+const SKILL_GROUP_ORDER = ['official', 'repo', 'user']
+// 与场景详情编辑模式一致：按来源分组、组内保持接口顺序，组头带数量
+const skillAutoGroups = computed(() => {
+  const buckets = {}
+  skillFiltered.value.forEach(function (sk) {
+    const sc = sk.scope || 'official'
+    if (!buckets[sc]) buckets[sc] = []
+    buckets[sc].push(sk)
+  })
+  const order = SKILL_GROUP_ORDER.filter(function (k) { return buckets[k] })
+  Object.keys(buckets).forEach(function (k) {
+    if (order.indexOf(k) < 0) order.push(k)
+  })
+  return order.map(function (k) {
+    return { key: k, label: skillScopeLabel(k), items: buckets[k] }
+  })
+})
 const skillFiltered = computed(() => {
   const q = skillPicker.q.toLowerCase().trim()
   if (!q) return autoSkills.value
@@ -4100,5 +4139,749 @@ onBeforeUnmount(function () {
 }
 .ev__tl-body .apv-muted {
   color: #8b96a8;
+}
+</style>
+
+<!-- 复用场景详情页编辑模式的弹窗版式（skm-* / dbv-eng*），非 scoped：
+     本文件是唯一使用这些类的视图，随本视图 CSS 一起下发。 -->
+<style>
+.skm-badge {
+  display: inline-block;
+  margin-left: 8px;
+  padding: 0 8px;
+  border-radius: 999px;
+  font-size: 10px;
+  line-height: 16px;
+  color: var(--g);
+  border: 1px solid var(--g);
+  white-space: nowrap;
+}
+.skm-risk {
+  margin: 2px 8px 6px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--t2);
+  background: color-mix(in srgb, var(--g) 8%, transparent);
+  border: 1px solid color-mix(in srgb, var(--g) 35%, transparent);
+}
+/* ═══ 技能选择弹窗（2026-11-18 · 保时捷/香奈儿式排版 + 明确的可点框）═══
+ * 三层底色，一眼看清「哪里能点」：
+ *   ① 弹窗面板 var(--c) 实心面（不再透出页面，避免底色发灰）
+ *   ② 列表底槽 var(--bg) + 内描边 hairline，框住可滚动区域
+ *   ③ 每一行是 var(--c) 的圆角小卡 + 1px 描边；hover 描边转强调色，选中再加 3px 左缘实心条
+ * 排版仍是编辑式：微字距小标 + 负字距大标题 + tabular 规格行 + 单一实心 CTA。
+ * 滚动条与全局同一几何（6px / 圆角 3px），只是把颜色换成主题感知的 t3 透明度，
+ * 避免全局 rgba(0,0,0,.15) 在暗色玻璃上几乎看不见。 */
+.dbv-skillmodal {
+  width: min(620px, calc(100vw - 32px));
+  max-height: min(88vh, 780px);
+  display: flex;
+  flex-direction: column;
+  background: var(--c);
+  border: 1px solid var(--hairline);
+  border-radius: 18px;
+  box-shadow:
+    0 32px 80px rgba(0, 0, 0, 0.32),
+    0 2px 10px rgba(0, 0, 0, 0.14);
+  overflow: hidden;
+}
+.skm-head {
+  padding: 30px 32px 0;
+  flex-shrink: 0;
+}
+.skm-kicker {
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.34em;
+  color: var(--t3);
+  text-transform: uppercase;
+}
+.skm-title {
+  margin: 13px 0 0;
+  font-size: 26px;
+  font-weight: 600;
+  letter-spacing: -0.9px;
+  line-height: 1.1;
+  color: var(--t);
+}
+.skm-sub {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  margin-top: 10px;
+  font-size: 12px;
+  color: var(--t3);
+}
+.skm-agent {
+  font-weight: 500;
+  color: var(--t2, var(--t));
+  letter-spacing: 0.02em;
+}
+.skm-dash {
+  opacity: 0.45;
+}
+.skm-count {
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--t);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.02em;
+}
+.skm-unit {
+  font-size: 10px;
+  letter-spacing: 0.2em;
+  color: var(--t3);
+}
+.skm-search {
+  position: relative;
+  margin: 18px 32px 0;
+  flex-shrink: 0;
+}
+.skm-search::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 1px;
+  background: var(--hairline);
+  transition: background 0.2s ease;
+}
+.skm-search:focus-within::after {
+  background: var(--a);
+}
+.skm-input {
+  width: 100%;
+  box-sizing: border-box;
+  border: 1px solid var(--hairline);
+  border-radius: 10px;
+  background: var(--bg);
+  color: var(--t);
+  font-family: inherit;
+  font-size: 13px;
+  letter-spacing: 0.01em;
+  padding: 10px 28px 10px 12px;
+  outline: none;
+}
+.skm-input::placeholder {
+  color: var(--t3);
+  letter-spacing: 0.06em;
+}
+.skm-search:focus-within .skm-input {
+  border-color: var(--a);
+  background: var(--c);
+}
+.skm-qclear {
+  position: absolute;
+  right: 10px;
+  top: 50%;
+  transform: translateY(-50%);
+  font-size: 11px;
+  line-height: 1;
+  color: var(--t3);
+  cursor: pointer;
+  padding: 3px;
+}
+.skm-qclear:hover {
+  color: var(--t);
+}
+/* 底槽：把可滚动区域框出来 */
+.skm-well {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  margin: 14px 32px 0;
+  border: 1px solid var(--hairline);
+  border-radius: 14px;
+  background: var(--bg);
+  overflow: hidden;
+}
+.skm-list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 8px;
+  scrollbar-width: thin;
+  scrollbar-color: color-mix(in srgb, var(--t3) 45%, transparent) transparent;
+}
+.skm-list::-webkit-scrollbar {
+  width: 6px;
+}
+.skm-list::-webkit-scrollbar-track {
+  background: transparent;
+}
+.skm-list::-webkit-scrollbar-thumb {
+  background: color-mix(in srgb, var(--t3) 45%, transparent);
+  border-radius: 3px;
+}
+.skm-list::-webkit-scrollbar-thumb:hover {
+  background: color-mix(in srgb, var(--t3) 68%, transparent);
+}
+/* 每一行 = 明确可点的小卡 */
+.skm-row {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 12px 14px;
+  margin: 0 0 8px;
+  border: 1px solid var(--hairline);
+  border-radius: 12px;
+  background: var(--c);
+  text-align: left;
+  cursor: pointer;
+  font-family: inherit;
+  transition:
+    border-color 0.16s ease,
+    background 0.16s ease,
+    box-shadow 0.16s ease;
+}
+.skm-row:last-child {
+  margin-bottom: 0;
+}
+.skm-row:hover {
+  border-color: color-mix(in srgb, var(--a) 40%, var(--hairline));
+  background: var(--hover-card, var(--c));
+}
+.skm-row:focus-visible {
+  outline: 2px solid var(--a);
+  outline-offset: 2px;
+}
+.skm-row.on {
+  border-color: color-mix(in srgb, var(--a) 62%, transparent);
+  background: color-mix(in srgb, var(--a) 7%, var(--c));
+  box-shadow: inset 3px 0 0 var(--a);
+}
+.skm-row--none {
+  background: transparent;
+  border-style: dashed;
+}
+.skm-row--none:hover {
+  background: var(--hover-card, var(--c));
+}
+.skm-num {
+  flex-shrink: 0;
+  width: 22px;
+  font-size: 10px;
+  letter-spacing: 0.08em;
+  color: var(--t3);
+  font-variant-numeric: tabular-nums;
+}
+.skm-body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.skm-line1 {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+}
+.skm-name {
+  font-size: 13.5px;
+  font-weight: 500;
+  letter-spacing: -0.1px;
+  color: var(--t);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  transition: color 0.16s ease;
+}
+.skm-row.on .skm-name {
+  font-weight: 600;
+  color: var(--a-text);
+}
+.skm-alias {
+  flex-shrink: 0;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 9.5px;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: var(--t3);
+}
+.skm-desc {
+  font-size: 11.5px;
+  color: var(--t3);
+  line-height: 1.45;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.skm-tick {
+  flex-shrink: 0;
+  width: 16px;
+  text-align: right;
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--a-text);
+}
+.skm-row.on .skm-tick::after {
+  content: '✓';
+}
+.skm-group {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 14px 8px 8px;
+}
+.skm-group:first-child {
+  padding-top: 6px;
+}
+.skm-glabel {
+  flex-shrink: 0;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.28em;
+  color: var(--t3);
+}
+.skm-gline {
+  flex: 1;
+  height: 1px;
+  background: var(--hairline);
+}
+.skm-gcount {
+  flex-shrink: 0;
+  font-size: 10px;
+  letter-spacing: 0.12em;
+  color: var(--t3);
+  font-variant-numeric: tabular-nums;
+}
+.skm-empty {
+  padding: 44px 0;
+  text-align: center;
+  font-size: 11.5px;
+  letter-spacing: 0.16em;
+  color: var(--t3);
+}
+.skm-foot {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 16px 32px 20px;
+}
+.skm-ghost {
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--t3);
+  font-family: inherit;
+  font-size: 12.5px;
+  letter-spacing: 0.06em;
+  padding: 9px 16px;
+  border-radius: 999px;
+  cursor: pointer;
+  transition:
+    color 0.16s ease,
+    background 0.16s ease,
+    border-color 0.16s ease;
+}
+.skm-ghost:hover {
+  color: var(--t);
+  border-color: var(--hairline);
+  background: var(--bg);
+}
+.skm-cta {
+  border: none;
+  background: var(--a);
+  color: var(--on-accent);
+  font-family: inherit;
+  font-size: 12.5px;
+  font-weight: 600;
+  letter-spacing: 0.1em;
+  padding: 10px 28px;
+  border-radius: 999px;
+  cursor: pointer;
+  box-shadow: 0 6px 18px color-mix(in srgb, var(--a) 28%, transparent);
+  transition:
+    transform 0.16s ease,
+    box-shadow 0.16s ease,
+    background 0.16s ease;
+}
+.skm-cta:hover {
+  background: var(--ah, var(--a));
+  transform: translateY(-1px);
+  box-shadow: 0 10px 26px color-mix(in srgb, var(--a) 36%, transparent);
+}
+.skm-cta:active {
+  transform: translateY(0) scale(0.99);
+}
+.skm-head {
+    padding: 24px 20px 0;
+  }
+.skm-search {
+    margin: 14px 20px 0;
+  }
+.skm-well {
+    margin: 12px 20px 0;
+  }
+.skm-foot {
+    padding: 14px 20px 18px;
+  }
+.skm-title {
+    font-size: 22px;
+  }
+.skm-row,
+  .skm-name,
+  .skm-cta,
+  .skm-ghost,
+  .skm-search::after {
+    transition: none !important;
+  }
+/* ── Issue #1208 selector 两模式弹窗 ── */
+.dbv-engmodes {
+  display: flex;
+  gap: 18px;
+  align-items: center;
+  flex-shrink: 0;
+  margin-bottom: 10px;
+  padding: 10px 12px;
+  background: var(--bg, #f5f5f7);
+  border-radius: 12px;
+}
+.dbv-engmodes label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--t1, var(--t, #1d1d1f));
+}
+.dbv-engmodes label.on {
+  font-weight: 600;
+  color: var(--a, #0071e3);
+}
+.dbv-engmodes input {
+  accent-color: var(--a, #0071e3);
+}
+.dbv-selpanel {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+}
+.dbv-selhint {
+  font-size: 11.5px;
+  color: var(--t3, #86868b);
+  line-height: 1.6;
+  margin-bottom: 8px;
+  flex-shrink: 0;
+}
+.dbv-engmodal {
+  background: var(--glass-hero-strong);
+  backdrop-filter: blur(20px);
+  border-radius: 18px;
+  padding: 28px;
+  /* Issue #1208 用户口径 2026-11-09：两模式同尺寸（640×min(90vh,760)），切换只换内容不跳尺寸 */
+  width: min(640px, calc(100vw - 32px));
+  height: min(90vh, 760px);
+  box-shadow: 0 8px 32px rgba(0, 0, 0, 0.12);
+  display: flex;
+  flex-direction: column;
+}
+.dbv-engmodal h3 {
+  margin: 0 0 4px;
+  font-size: 17px;
+  font-weight: 600;
+  color: var(--t);
+  letter-spacing: -0.3px;
+}
+.dbv-eng-sub {
+  font-size: 12px;
+  color: var(--t3);
+  margin-bottom: 12px;
+}
+.dbv-engfilters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 10px;
+  flex-shrink: 0;
+  align-items: center;
+}
+.dbv-engfilters > span {
+  cursor: pointer;
+  font-size: 11px;
+  padding: 3px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--hairline);
+  color: var(--t);
+  background: var(--bg);
+  font-weight: 500;
+}
+.dbv-engfilters > span.on {
+  border-color: var(--a-text);
+  color: var(--on-accent);
+  background: var(--a);
+}
+.dbv-engsep {
+  width: 1px;
+  height: 14px;
+  background: var(--hairline);
+  margin: 0 4px;
+  padding: 0 !important;
+  border: none !important;
+  cursor: default !important;
+}
+/* 右侧弹簧：`.dbv-engfilters > span` 的胶囊样式会给空 span 画出长条，必须整类摘掉 */
+.dbv-engspacer {
+  flex: 1;
+  border: none !important;
+  background: none !important;
+  padding: 0 !important;
+  cursor: default !important;
+}
+/* 分组标题（类型 / 归属）：不能被 `.dbv-engfilters > span` 的胶囊样式收编 */
+/* 选择器必须带 .dbv-engfilters 前缀提高优先级：`.dbv-engfilters > span` 也是 (0,1,1)，
+   只写 .dbv-enggrp 会被它的胶囊字色/字重盖掉（只有 !important 的几何生效） */
+.dbv-engfilters > .dbv-enggrp {
+  font-size: 11px;
+  color: var(--t2);
+  font-weight: 600;
+  white-space: nowrap;
+  border: none !important;
+  background: none !important;
+  padding: 0 !important;
+  margin-right: 2px;
+  cursor: default !important;
+}
+/* 场景多选下拉（实例面板） */
+.dbv-engfilters .dbv-ddwrap {
+  position: relative;
+  display: inline-block;
+}
+.dbv-engfilters .dbv-engdd {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  cursor: pointer;
+  font-size: 11px;
+  padding: 3px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--hairline);
+  color: var(--t);
+  background: var(--bg);
+  font-weight: 500;
+}
+.dbv-engfilters .dbv-engdd.on {
+  border-color: var(--a-text);
+  color: var(--on-accent);
+  background: var(--a);
+}
+.dbv-engclear {
+  color: var(--t3) !important;
+}
+.dbv-engsearch {
+  width: 100%;
+  padding: 8px 12px;
+  border: none;
+  border-radius: 12px;
+  font-size: 13px;
+  background: var(--bg);
+  color: var(--t);
+  outline: none;
+  margin-bottom: 12px;
+  flex-shrink: 0;
+  font-family: inherit;
+}
+.dbv-englist {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  flex: 1;
+  overflow-y: auto;
+  min-height: 0;
+}
+.dbv-enggroup {
+  margin-top: 12px;
+  margin-bottom: 4px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--t3);
+  text-transform: uppercase;
+}
+.dbv-engpersonalhint {
+  font-size: 10px;
+  color: var(--t3);
+  font-weight: 400;
+  margin-left: 6px;
+  text-transform: none;
+}
+.dbv-engitem {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 16px;
+  border: none;
+  border-radius: 14px;
+  cursor: pointer;
+  background: var(--bg);
+  transition: all 0.2s ease;
+}
+.dbv-engitem.on {
+  background: color-mix(in srgb, var(--a) 10%, transparent);
+}
+.dbv-engitem input {
+  width: 18px;
+  height: 18px;
+  cursor: pointer;
+  accent-color: var(--a-text);
+}
+.dbv-engbody {
+  flex: 1;
+  min-width: 0;
+}
+.dbv-engname {
+  font-weight: 600;
+  font-size: 13px;
+  color: var(--t);
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+}
+.dbv-engalias {
+  font-size: 10px;
+  color: var(--t3);
+  font-weight: 400;
+  margin-left: 4px;
+}
+.dbv-engmeta {
+  font-size: 10px;
+  color: var(--t3);
+  margin-top: 3px;
+}
+.dbv-engtag {
+  font-size: 9px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  color: var(--on-accent);
+  margin-left: 4px;
+  font-weight: 500;
+}
+.dbv-engstatus {
+  font-size: 11px;
+  font-weight: 500;
+  flex-shrink: 0;
+}
+.dbv-engfoot {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 16px;
+  flex-shrink: 0;
+}
+/* ═══ 引擎选择弹窗：视觉与技能弹窗同步（2026-11-18）═══
+ * 只改配色/描边/字体，不动结构、尺寸、两模式、筛选、分组折叠与底部按钮。
+ * 层级同技能弹窗：实心面板 → var(--bg) 底槽 → 每行 var(--c) 小卡。
+ * §23 全局「弹窗统一」用 !important 把 .dbv-engmodal 压成玻璃，这里用「遮罩>面板」双类 + !important 夺回控制权。 */
+.rtv-modal-ov .dbv-engmodal {
+  background: var(--c) !important;
+  -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
+  border: 1px solid var(--hairline) !important;
+  border-radius: 18px !important;
+  box-shadow:
+    0 32px 80px rgba(0, 0, 0, 0.32),
+    0 2px 10px rgba(0, 0, 0, 0.14) !important;
+}
+.rtv-modal-ov .dbv-engmodal h3 {
+  font-size: 26px;
+  font-weight: 600;
+  letter-spacing: -0.9px;
+  margin: 0 0 2px;
+}
+.dbv-eng-sub {
+  margin-bottom: 14px;
+  letter-spacing: 0.01em;
+}
+/* 两模式切换：细线分段控件（radio 仍可见，交互不变） */
+.dbv-engmodes {
+  background: var(--bg);
+  border: 1px solid var(--hairline);
+  border-radius: 10px;
+  padding: 3px 4px;
+  gap: 2px;
+}
+.dbv-engmodes label {
+  padding: 6px 12px;
+  border-radius: 8px;
+  transition: background 0.16s ease;
+}
+.dbv-engmodes label.on {
+  background: var(--c);
+  color: var(--a-text);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.08);
+}
+/* 列表底槽：把可滚区框出来 */
+.dbv-englist,
+.dbv-selpanel {
+  background: var(--bg);
+  border: 1px solid var(--hairline);
+  border-radius: 14px;
+}
+.dbv-englist {
+  gap: 8px;
+  padding: 8px;
+}
+.dbv-selpanel {
+  padding: 10px 8px 8px;
+}
+/* 每行 = 明确可点的小卡 */
+.dbv-engitem {
+  background: var(--c);
+  border: 1px solid var(--hairline);
+  border-radius: 12px;
+  transition:
+    border-color 0.16s ease,
+    background 0.16s ease,
+    box-shadow 0.16s ease;
+}
+.dbv-engitem:hover {
+  border-color: color-mix(in srgb, var(--a) 40%, var(--hairline));
+  background: var(--hover-card, var(--c));
+}
+.dbv-engitem.on {
+  border-color: color-mix(in srgb, var(--a) 62%, transparent);
+  background: color-mix(in srgb, var(--a) 7%, var(--c));
+  box-shadow: inset 3px 0 0 var(--a);
+}
+/* 分组小标：同一套字距 */
+.dbv-enggroup,
+.dbv-selgroup-t,
+.dbv-selprevtitle {
+  font-size: 10px;
+  letter-spacing: 0.28em;
+  color: var(--t3);
+}
+.dbv-enggroup {
+  margin: 12px 8px 6px;
+}
+/* 搜索框：灰底细描边，聚焦转强调色 */
+.dbv-engsearch {
+  border: 1px solid var(--hairline);
+  border-radius: 10px;
+  padding: 10px 12px;
+  transition:
+    border-color 0.16s ease,
+    background 0.16s ease;
+}
+.dbv-engsearch:focus {
+  border-color: var(--a);
+  background: var(--c);
+}
+.dbv-selhint,
+.dbv-selsummary {
+  letter-spacing: 0.02em;
+}
+/* 底部：一条细线收口，按钮本身不动 */
+.dbv-engfoot {
+  border-top: 1px solid var(--hairline);
+  margin-top: 12px;
+  padding-top: 16px;
 }
 </style>

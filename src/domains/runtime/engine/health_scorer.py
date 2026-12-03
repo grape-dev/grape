@@ -413,40 +413,74 @@ def _fetch_task_stats(runtime_id: int) -> dict:
 
 
 def _fetch_heartbeat(runtime_id: int) -> bool:
-    """查询 agent_runtimes 表的心跳状态（Issue #135）。
+    """查询 agent_runtimes 的可达性（心跳 + 状态 + 探活；Issue #135 / #5126）。
 
     本机直连引擎（credential_id=0）与远端 worker（credential_id>0）判定口径不同：
     - 本机 direct 引擎：其 last_seen_at 只由 local probe 每 600s 刷新一次，若按心跳超时
       阈值（_HEARTBEAT_STALE_SECONDS，默认 100s）判定会长期误判失联 → 健康分强制 0 →
-      claim_by_tag 永不认领本机引擎（seq#2310 队列停摆根因）。改为按 status=online +
-      probe 结果判定：online 即视为活跃（probe 线程每 10min 真实探测 --version 并刷新 healthy）。
-    - 远端 worker：维持原语义——last_seen_at 为 NULL / 超阈值 → 失联。
+      claim_by_tag 永不认领本机引擎（seq#2310 队列停摆根因）。localhost 探活写侧
+      （public.upsert_local_runtimes）无论成败都写 status=online，硬失败只落
+      healthy=0 + probe_status=failed——故此分支 6 列行可用时按 installed+healthy
+      真值判定并叠加探活硬失败闸（与远端同一 `PROBE_FAILURE_STATUSES` 口径）；
+      仅 3 列旧库回退保留 status==online 口径（不因列缺失判死）。
+    - 远端 worker：复用 `health.is_engine_reachable` 单一真源——status ∈ {online,active}
+      + healthy==1 + 心跳新鲜 + probe_status 非失败。旧实现只判 last_seen_at，
+      导致「status=offline / 探活失败 + last_seen 新鲜 → 心跳 True → total=0 → 100 分」
+      掩盖真实不可用（Issue #5126 现场 18049/18050）。
 
-    返回 True 表示心跳正常，False 表示失联。
+    返回 True 表示可达，False 表示失联/不可用。旧库缺 healthy/installed/probe_status
+    列时回退 3 列快照（只判心跳，行为与改动前一致），不因列缺失把全部引擎判死。
     """
-    from src.domains.runtime.engine.health import parse_dt
+    from src.domains.runtime.engine.health import (
+        PROBE_FAILURE_STATUSES,
+        engine_health_ok,
+        is_engine_reachable,
+    )
     try:
         with _lock():
             c = _db().cursor()
-            c.execute(
-                "SELECT credential_id, status, last_seen_at FROM agent_runtimes WHERE id=?",
-                (runtime_id,))
+            try:
+                c.execute(
+                    "SELECT credential_id, status, last_seen_at, healthy, installed, "
+                    "probe_status FROM agent_runtimes WHERE id=?",
+                    (runtime_id,))
+            except Exception:
+                c.execute(
+                    "SELECT credential_id, status, last_seen_at "
+                    "FROM agent_runtimes WHERE id=?",
+                    (runtime_id,))
             row = c.fetchone()
         if not row:
             return False  # 引擎不存在 → 失联
         credential_id = row[0] or 0
         status = (row[1] or "") if row[1] is not None else ""
         last_seen_at = row[2]
+        # 旧库回退（3 列）→ healthy/installed/probe 未知，仅此旧口径补 healthy=1
+        # 跳过健康闸，维持改动前的 last_seen 心跳口径；新库列存在但值为 NULL 属
+        # 「列缺失值」而非「旧库」，交 engine_health_ok 判 unhealthy（Issue #5126
+        # Optional：避免 NULL 被 fail-open 归为健康）。
+        if len(row) > 3:
+            healthy = row[3]
+            installed = row[4] if len(row) > 4 else None
+            probe_status = row[5] if len(row) > 5 else None
+        else:
+            healthy, installed, probe_status = 1, None, None
         if credential_id == 0:
             # 本机直连引擎：last_seen_at 写节奏慢（local probe 600s），不按心跳超时判失联。
-            # 只要 status=online 即视为活跃（online 状态由 local probe 维护，probe 失败会转 offline）。
-            return status == "online"
-        if not last_seen_at:
-            return False  # NULL / 空 → 从未上线 → 失联
-        ts = parse_dt(last_seen_at)
-        if ts is None:
-            return False  # 解析失败 → 保守判为失联
-        return (time.time() - ts) <= _heartbeat_stale_threshold()
+            # 6 列行可用时改用 installed+healthy 真值（online 状态由 local probe 维护但
+            # 探活硬失败仍写 online，故不能只看 status），并叠加探活硬失败闸；3 列旧库
+            # 回退保留 status==online 口径，不因列缺失判死（Issue #5126 Required）。
+            if len(row) <= 3:
+                return status == "online"
+            if (probe_status or "").strip().lower() in PROBE_FAILURE_STATUSES:
+                return False
+            return engine_health_ok(
+                0, status, healthy, installed, last_seen_at,
+                stale_seconds=_heartbeat_stale_threshold())
+        return is_engine_reachable(
+            credential_id, status, healthy, installed, last_seen_at,
+            probe_status=probe_status,
+            stale_seconds=_heartbeat_stale_threshold())
     except Exception as e:
         log.warning(f"health_scorer: fetch_heartbeat failed for runtime={runtime_id}: {e}")
         return False

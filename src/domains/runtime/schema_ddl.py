@@ -203,6 +203,10 @@ CREATE TABLE IF NOT EXISTS agent_runtimes (
     session_last_success_at VARCHAR(64) DEFAULT '', -- 最近一次建会话成功时间
     llm_provider_ok INTEGER DEFAULT 1,              -- 注册/启用期 provider 校验（0=不进池）
     llm_provider_reason VARCHAR(255) DEFAULT '',    -- provider 缺失原因
+    -- Issue #4526：模型名 vs 网关 /v1/models 对齐结论（worker 注册上报；平台可查询）
+    model_alignment VARCHAR(32) DEFAULT '',         -- ok/misaligned/unreachable/skipped（空=未上报）
+    model_alignment_reason VARCHAR(255) DEFAULT '', -- 差异文案 / 跳过原因 / 连续失败次数
+    model_checked_at VARCHAR(64) DEFAULT '',        -- 最近一次检查时间（UTC ISO）
     -- 2026-11-18：7794d05ee 的沙箱/引擎改造在 7 处代码里引用了这两列，却没加进表里，
     -- 导致 claim 查询 1054（Unknown column）→ 引擎进程从未 spawn → 任务挂到超时判 failed。
     -- 老库由迁移 202611180002 补列；这里让新库建表即带。

@@ -2754,6 +2754,12 @@ _ANY_QUERIES: dict[str, str] = {
     "outbound_ledger_row_by_hash": (
         "SELECT content_id FROM outbound_content_ledger WHERE provider=? "
         "AND content_hash=? AND repo_key=? LIMIT 1"),
+    # 端到端全 AI：PR 代发台账的 origin_task 即「建这条 PR 的任务」——供 merge 端点判定
+    # 「同任务自审自合」（PR 由本任务创建 → 本任务不得合并）。老台账行 origin_task 为空，
+    # 调用方按「无记录」处理（fail-open + 告警），不追溯存量。
+    "outbound_ledger_origin_task": (
+        "SELECT origin_task FROM outbound_content_ledger WHERE provider=? AND repo_key=? "
+        "AND content_type=? AND content_id=? LIMIT 1"),
     # ── 反馈状态联动（api/feedback_status.py；user_feedback 归 mgmt）───────────
     # 原实现在 api 进程主库直发 SQL：三库拓扑下 user_feedback 在 mgmt 库（视图 0）→
     # 1146 被两处顶层 except 吞成「0 条更新」，反馈状态联动（#673）整体静默失效。
@@ -4134,6 +4140,20 @@ def outbound_ledger_has_id(provider: str, repo_key: str, content_type: str,
     row = read_one_any("outbound_ledger_exists_id",
                        (provider, repo_key, content_type, content_id))
     return bool(row)
+
+
+def outbound_ledger_origin_task(provider: str, repo_key: str, content_type: str,
+                                content_id: str) -> str:
+    """取该代发内容由哪个任务创建（origin_task）；无行或旧台账空列返回空串。
+
+    端到端全 AI：merge 端点用它判定「同任务自审自合」（自己建的 PR 不得自己合）。
+    查无记录返回空串 = 存量/外部 PR，调用方按 fail-open + 告警处理，不做拦截。
+    """
+    row = read_one_any("outbound_ledger_origin_task",
+                       (provider, repo_key, content_type, content_id))
+    if not row:
+        return ""
+    return str(row[0] or "")
 
 
 def outbound_ledger_row_by_hash(provider: str, content_hash: str, repo_key: str):

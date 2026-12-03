@@ -97,6 +97,7 @@ from src.kernel.issue_ident import (
 )
 # Issue #4065：结果评论投递指标（reason 限枚举 + 连续失败告警），kernel 可安装收集器
 from src.kernel import comment_metrics as _comment_metrics
+from src.kernel.self_loop_guard import SELF_LOOP_EVENT_TYPES
 
 from src.domains.runtime.engine.direct_executor import (  # noqa: F401 — Phase 3 (#699) 迁往 direct_executor
     _DIRECT_FUTURES, _DIRECT_FUTURES_LOCK,
@@ -483,8 +484,8 @@ def _is_path_b_self_loop(repo_key: str, actor: str, event_type: str, issue_id: s
     """
     if not actor or not repo_key:
         return False
-    # 条件 3: event_type 检查
-    if event_type not in ("issue_comment", "note_hook_pr", "issue_updated"):
+    # 条件 3: event_type 检查（与路径 A 共用同一集合，避免扩一处漏两处）
+    if event_type not in SELF_LOOP_EVENT_TYPES:
         return False
     # 条件 1: 路径 B 仓库（level == "user"）
     try:
@@ -1974,6 +1975,53 @@ def _extract_pr_number(evt: dict, payload: dict, event_type: str) -> tuple[str, 
     return "", ""
 
 
+# Issue #5112：review_point.references 中的 PR 引用标记（仅该字段，不扫正文）。
+# 兼容 `PR #39` / `PR#39` 等书写；多个引用依次取首个有效编号。
+_REVIEW_REF_PR_RE = re.compile(r"PR\s*#\s*(\d+)", re.IGNORECASE)
+
+
+def _pr_number_from_review_references(references) -> str:
+    """从 review_point.references 提取首个 `PR #<n>` 编号；无有效编号返回空串。
+
+    只解析传入的 references 字段（不从 Issue 正文/标题猜号）；`PR #0` 等非法
+    编号跳过，继续找下一个有效引用（Issue #5112）。
+    """
+    for _match in _REVIEW_REF_PR_RE.finditer(str(references or "")):
+        _num = _numeric_value(_match.group(1))
+        if _num:
+            return _num
+    return ""
+
+
+def _read_review_point_references(repo_key: str, issue_number) -> str:
+    """读取 Issue 聚合的在位 review_point.references（Issue #5112）。
+
+    与 `issues detail.review_point.references` 同口径（Issue #4063）：仅
+    ``status=pending_review`` 的在位审核点返回 references；非在位返回空串，
+    已流转审核点的历史参考不得被当作当前 PR 上下文注入。
+    """
+    _n = _native_issue_number(issue_number)
+    if not repo_key or not _n:
+        return ""
+    try:
+        with db_lock:
+            c = _rt_db.cursor()
+            c.execute(
+                "SELECT status, review_refs FROM issue "
+                "WHERE repo_key=? AND issue_number=?",
+                (repo_key, _n))
+            row = c.fetchone()
+        if not row:
+            return ""
+        if str(row[0] or "").strip() != "pending_review":
+            return ""
+        return str(row[1] or "").strip()
+    except Exception as e:
+        log.warning(f"Pipeline env: read review_point.references failed "
+                    f"(repo={repo_key}, issue=#{issue_number}): {e}")
+        return ""
+
+
 def _inject_issue_pr_env(env_extra: dict, evt: dict, repo_key: str) -> None:
     """Issue #528：ISSUE_NUMBER/PR_NUMBER 仅注入纯数字值。
 
@@ -2029,10 +2077,28 @@ def _inject_issue_pr_env(env_extra: dict, evt: dict, repo_key: str) -> None:
         log.warning(f"Pipeline env: PR #{_pr_num} resolved from event URL does not exist "
                     f"(issue=#{_issue_num or '-'} repo={repo_key}); skip PR_NUMBER injection")
         _pr_num, _pr_source = "", ""
+    # Issue #5112：issue_comment 事件未从 payload 拿到 PR 号时，回退 Issue 聚合的
+    # 在位 review_point.references（`PR #<n>`）。QA 等技能依赖 PR_NUMBER，此前只能
+    # 自行调 issues detail 解析。仅该事件类型、仅该字段，避免影响其它事件语义。
+    if not _pr_num and str(_event_type or "").strip().lower() == "issue_comment":
+        _refs = _read_review_point_references(repo_key, _issue_num)
+        _ref_pr = _pr_number_from_review_references(_refs)
+        if _ref_pr:
+            _pr_num, _pr_source = _ref_pr, "review_references"
+        elif _refs:
+            log.info(f"Pipeline env: issue_comment review_point.references has no usable "
+                     f"PR number (issue=#{_issue_num or '-'}, repo={repo_key}); "
+                     f"PR_NUMBER stays empty")
+        else:
+            log.info(f"Pipeline env: issue_comment has no in-place review_point.references "
+                     f"(issue=#{_issue_num or '-'}, repo={repo_key}); PR_NUMBER stays empty")
     if _pr_num:
         env_extra["PR_NUMBER"] = _pr_num
         if _pr_source == "url":
             log.info(f"Pipeline env: PR #{_pr_num} resolved from event URL (Issue #1579)")
+        elif _pr_source == "review_references":
+            log.info(f"Pipeline env: PR #{_pr_num} resolved from issue_comment "
+                     f"review_point.references (issue=#{_issue_num or '-'}, repo={repo_key})")
         # Issue #4842：把被审 PR 的 head ref / head sha 注入任务 env。QA（及所有复核
         # 被审 PR 的 agent）物化会话 worktree 必须以该 sha 为检出锚点，不能只凭分支名
         # 复用落后本地 ref（旧树跑门禁会把未触碰文件报成 new finding）。
@@ -2797,6 +2863,143 @@ def _resolve_issue_opened_agent(repo_key: str, evt: dict, attempts: int = 3,
     return (_org_entry or "vod", _existing_scene, _is_recommend)
 
 
+# 状态变更型投递的“创建语义”判据：只有首次出现的新单才可能被提级。
+# 600s 依据：issue 创建到 webhook 落库的观测延迟为个位数秒，取 600s 覆盖
+# 重试与时钟偏差；远超该窗口的投递按老单状态变更处理。
+_STATUS_CHANGED_NEW_ISSUE_WINDOW_SEC = 600
+
+
+def _should_skip_self_loop(event_type: str, is_bot_actor: bool) -> bool:
+    """自循环守卫判定：自家动作（bot / 主机账号）+ 评论族或状态变更族。
+
+    ``issue_opened`` 不在集合内：bot 建单仍要走场景推荐，入口补判把
+    status_changed 提级成 issue_opened 后也走这条放行路径。
+    """
+    return bool(is_bot_actor) and event_type in SELF_LOOP_EVENT_TYPES
+
+
+def _record_self_loop_skip(repo_key: str, event_type: str, actor: str, issue_id: str = "") -> None:
+    """自循环跳过：日志 + 落 event_skipped（reason=self_loop）。
+
+    副作用集中在此，行为用例可直接断言跳过记录被写入，不必拉起整条 run_pipeline。
+    """
+    log.info(f"Pipeline skip: self-loop detected (actor={actor} in bot_usernames, "
+             f"level-independent, repo={repo_key}, event_type={event_type})")
+    from src.api.event_store import append_skipped_event
+    append_skipped_event(repo_key, event_type, "self_loop", actor, issue_id=issue_id)
+
+
+def _promote_status_changed_new_issue(evt: dict, repo_key: str) -> bool:
+    """把“新单以状态变更动词投递”补判为 issue_opened。
+
+    部分 VCS 方言把「新建」表达成状态迁移（action=status_changed），归一化只会落到
+    默认的 issue_updated，绕过 issue_opened 的创建分支（建卡 + 场景推荐），新单因此
+    拿不到场景绑定。四条同时满足才提级：
+
+      1) payload.action == status_changed
+      2) payload.issue.state == open
+      3) 该 issue 在本仓没有卡片行（首次出现）
+      4) payload.issue.created_at 距今 < _STATUS_CHANGED_NEW_ISSUE_WINDOW_SEC
+
+    后两条挡住「老单补投 / 卡片行缺失」被误判为新单。
+
+    返回是否提级；提级时改写 evt["type"]（下游路由与落库都读 evt）。
+    提级后的 issue_opened 落在自循环守卫集合（kernel.SELF_LOOP_EVENT_TYPES）之外，
+    由 bot 建单路径统一放行——两处边界相邻，改动任一侧都要重新核对这个交互。
+    """
+    from src.kernel import issue_entry_metrics as _entry_metrics
+
+    payload = evt.get("payload") or {}
+    if str(payload.get("action") or "").strip().lower() != "status_changed":
+        return False
+    issue = payload.get("issue") or {}
+    if str(issue.get("state") or "").strip().lower() != "open":
+        return False
+    _num = issue.get("number")
+    if _num in (None, ""):
+        return False
+    _num_s = str(_num).strip()
+    _created = str(issue.get("created_at") or "").strip()
+    if not _created:
+        return False
+    try:
+        _c = datetime.fromisoformat(_created.replace("Z", "+00:00"))
+        if _c.tzinfo is None:
+            _c = _c.replace(tzinfo=timezone.utc)
+        _age = (datetime.now(timezone.utc) - _c).total_seconds()
+    except (TypeError, ValueError, OverflowError):
+        return False
+    if _age > _STATUS_CHANGED_NEW_ISSUE_WINDOW_SEC or _age < 0:
+        return False
+    try:
+        from src.domains.runtime.public import read_one_any
+        if read_one_any("issue_card_exists", (repo_key, _num_s)):
+            return False
+    except Exception as _ce:  # noqa: BLE001 - 补判探针失败只能放行，不得阻断事件主链
+        log.warning(f"Pipeline: issue_card_exists probe failed ({repo_key}#{_num_s}): {_ce}")
+        _entry_metrics.record(_entry_metrics.OUTCOME_PROBE_FAILED)
+        return False
+    evt["type"] = "issue_opened"
+    evt["_promoted_from_status_changed"] = True
+    _entry_metrics.record(_entry_metrics.OUTCOME_PROMOTED)
+    log.info(f"Pipeline: status_changed promoted to issue_opened "
+             f"(new issue #{_num_s}, repo={repo_key})")
+    return True
+
+
+def _local_engine_hidden_5294() -> bool:
+    """Issue #5294：本机引擎识别是否已关闭（自动选机与失败原因共用的单一判定入口）。"""
+    from src.domains.runtime.engine.engine_select import disable_recognize_local_engine
+    return disable_recognize_local_engine()
+
+
+def _auto_pick_excl_local_sql_5294(hidden: bool | None = None) -> str:
+    """Issue #5294：engine_id=0 自动选机 SQL 排除本机直连行（credential_id=0）的片段。
+
+    开关关闭 → 空串（SQL 与现状逐字一致，默认零行为变化）；开关开启 → 追加谓词，
+    使自动选机选不到本机行，由调用方走显式 engine_unavailable，不回退本机行。
+    ``hidden`` 由调用方一次判定后传入，避免同一处反复读配置文件。
+    """
+    if hidden is None:
+        hidden = _local_engine_hidden_5294()
+    return " AND credential_id<>0" if hidden else ""
+
+
+def _engine_unavailable_reason_5294(hidden: bool | None = None) -> str:
+    """Issue #5294：engine_unavailable 的显式原因。
+
+    开关开启时必须点明「本机引擎不参与派发」，否则用户按原提示去配本机引擎，
+    拿到的仍是同一个空池（原因与结果不符）。
+    """
+    if hidden is None:
+        hidden = _local_engine_hidden_5294()
+    msg = "无可用引擎（engine_unavailable），请配置仓库/全局/本机引擎"
+    if hidden:
+        msg += ("；本机引擎识别已关闭（disable_recognize_local_engine），本机直连引擎"
+                "不参与派发，若需该机算力请以 worker 方式注册接入")
+    return msg
+
+
+def _no_remote_online_engine_5294() -> bool:
+    """Issue #5294：开关开启且全站已无任何「非本机」在线引擎（远端池为空）。
+
+    用于失败文案与广播池兜底的诚实判定：开关开启后本机直连行不再认领/执行，
+    「全站只剩本机在线行」等于没有可认领方——此时不能再报「引擎全部离线」或把任务
+    留在 queued（黑洞），必须点明开关并显式失败。
+    """
+    if not _local_engine_hidden_5294():
+        return False
+    try:
+        with db_lock:
+            c = _rt_db.cursor()
+            c.execute("SELECT COUNT(*) FROM agent_runtimes "
+                      "WHERE status='online' AND credential_id<>0")
+            return int((c.fetchone() or [0])[0] or 0) == 0
+    except Exception as _e:
+        log.warning(f"Pipeline: remote online engine count failed (assume none): {_e}")
+        return False
+
+
 def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
                  repo_key_override: str = "", replay: bool = False) -> dict:
     """事件处理管道入口：归一化 → 路由 → 存储 → 返回结果
@@ -2829,6 +3032,17 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
     if not _normalize_account(account):
         evt["account"] = resolve_actor_account(evt, repo_key)
     event_type = evt.get("type", "unknown")
+
+    # 状态变更型投递的“创建语义”补判必须在场景/阶段路由之前完成：否则新单会按
+    # issue_updated 走更新分支，跳过建卡与场景推荐，场景绑定永远为空。
+    if event_type == "issue_updated":
+        try:
+            if _promote_status_changed_new_issue(evt, repo_key):
+                # 提级后的 issue_opened 不在自循环守卫集合内，由 bot 建单路径统一放行；
+                # 两处边界相邻，改守卫名单时要一起核这里（见守卫处注释）。
+                event_type = evt["type"]
+        except Exception as _promo_e:  # noqa: BLE001 - 补判失败必须放行，保持原事件类型
+            log.warning(f"Pipeline: status_changed promote check failed: {_promo_e}")
 
     # Issue #3375：note_hook_pr 事件构建期预取 PR 作用域（PR 号 + 本次 diff 文件清单），
     # 供 prompt 输出作用域声明；fail-open，取不到不影响事件处理。
@@ -3048,12 +3262,18 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
         # + 全局 bot）即自循环，不依赖 resolve_config_level 的级别分派。背景：issue-372 的
         # read_stored_token() 会把托管人 PAT 抄写进 devops_agent_session，使新托管仓库的级别
         # 解析返回 session → SessionTokenHandler.is_self_loop_actor 降级不检测 → bot 评论闭环死循环。
-        # 本拦截在 2.0b 之后（保留开发者指令/澄清恢复处理），仅覆盖评论族 issue_comment/note_hook_pr；
+        # 本拦截在 2.0b 之后（保留开发者指令/澄清恢复处理），覆盖评论族与状态变更族；
         # issue_opened 的「## 父任务」子任务豁免与 1.5 PR 订阅预匹配（pull_request_* 族）不受影响。
-        if event_type in ("issue_comment", "note_hook_pr") and _is_bot_actor:
-            log.info(f"Pipeline skip: self-loop detected (actor={actor} in bot_usernames, level-independent, repo={repo_key})")
-            from src.api.event_store import append_skipped_event
-            append_skipped_event(repo_key, event_type, "self_loop", actor, issue_id=_pre_issue_id)
+        # 事件集合与路径 B / handler fallback 共用 kernel.SELF_LOOP_EVENT_TYPES（单一事实源）；
+        # issue_opened 刻意不在集合内——入口补判把 status_changed 提级成 issue_opened 后，
+        # bot 建单仍要走场景推荐。
+        if _should_skip_self_loop(event_type, _is_bot_actor):
+            # 状态变更族（issue_updated / issue_closed）一并拦截：bot 关单/改状态后，VCS 会把
+            # 该动作作为状态变更事件回投，若只拦评论族，自家关单会被当成外部事件再派一轮
+            # （关单 → issue_updated → 交给 issue 角色 → 重开 + 重复答复）。
+            # 状态变更不需要「开发者指令/澄清恢复」语义，直接跳过安全；issue_opened 不在
+            # 名单里，bot 建单仍要走场景推荐。
+            _record_self_loop_skip(repo_key, event_type, actor, _pre_issue_id or "")
             return result
         try:
             from src.kernel.token_resolver import TokenResolver, create_action_handler
@@ -3170,8 +3390,12 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
     # 回流对账（老问题 3/26 顺手覆盖）。查表异常一律放行，PR 订阅预匹配（1.5 节）不受影响。
     # S19：issue_reopened / issue_assigned / issue_labeled 元数据回声——update_issue
     # 非 body 修改记 issue_meta（编号键），命中即拦（bot 接管/reopen/打标签回声）。
-    # S24 例外（对齐 1.5 预匹配语义）：bot 建的 PR 必须放行给 QA 审查——PR opened 是
-    # 流水线必需环节（coding→qa），bot 动作回流默认拦唯独此通道保留（问题 3 原设计）。
+    # S24 精确语义（修订）：PR opened 是"新的合入请求"，一律放行给审查——不再按 actor
+    # 区分。旧口径只豁免 bot actor，于是经平台代建、用发起人 token 建出来的 PR
+    # （回流 actor 是人）在台账命中后被当回声吞掉，三条审查一条都不派（实测事故形态）。
+    # 台账对 PR 族只保留 updated/merged 的用途：拦"纯文本编辑回声"与"我们自动合并的回流"。
+    # 重复派发由派发侧承担——订阅通道按 (repo, pr, head_sha, skill) 去重闸门，主路由有
+    # 阶段/活跃事件闸门，故 opened 放行不会造成同轮重复审查。
     # S26/E2 精确语义：pull_request_updated 命中台账时若有新 commit（oldrev/commits）
     # 放行给 qa 复审（Issue #46 QA↔coding 回流闭环）——拦回声（纯文本编辑）不拦流转。
     # Issue #4185：目标分支变化属人工动作（非系统回声），与「有新 commit」同等放行，
@@ -3182,7 +3406,9 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
                       "issue_reopened", "issue_assigned", "issue_labeled"):
         try:
             _payload = evt.get("payload", {}) or {}
-            _pr_opened_exempt = (event_type == "pull_request_opened" and _is_bot_actor)
+            # 任何作者新开的 PR 都要送审：代建 PR 用的是发起人 token，回流 actor 是人，
+            # 旧口径（仅 bot 豁免）会把这类 PR 的 opened 当回声吞掉。见上方 S24 修订说明。
+            _pr_opened_exempt = (event_type == "pull_request_opened")
             # Issue #4185：单点触发判定（有新 commit 或目标分支变化），与 1.5 预匹配/主路由同口径
             _pr_update_triggers = (event_type == "pull_request_updated"
                                    and _pr_update_triggers_subscription(_payload))
@@ -3844,19 +4070,23 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
     # 5.1+6 去重检查 + 写入事件（合并到同一个 db_lock 临界区，消除竞态窗口）
     # 原因：GitHub 对同一 Issue 创建会发多个 webhook（opened/assigned/labeled 等），
     # 如果 action 不细分会导致同一 issue 产生重复任务。
-    # 豁免：a2a_event（已有自己的去重）
+    # Issue #5119：取消 a2a_event 的无条件豁免——a2a 与 issue_updated 共用
+    # event_active_guard，跨通道同阶段在跑时后到者被跳过（a2a 直派路径的抢占在
+    # append_guarded_a2a_event）。
     _scene_id_for_event = evt.get("_pr_sub_scene_id", "") or _issue_scene
     _seq = 0
     # issue_comment 豁免 webhook 去重（issue-comment-stage-owner-routing-design.md §3.3）：
     # 评论是人操作、频率低，被「同 (issue,agent) 有 running 事件」的 dedup 挡掉会导致评论丢失；
     # 改为始终新建事件 + 入队（agent_tasks），由 issue_agent_session 的串行执行自然排队，
     # 待当前事件终态后再跑，不丢弃。bot 自评回声/系统回帖已在上游过滤，不会因豁免循环触发。
-    if issue_id and agent_type and event_type not in (("a2a_event",) + _COMMENT_EVENT_TYPES):
+    if issue_id and agent_type and event_type not in _COMMENT_EVENT_TYPES:
         # 方案 A/C（duplicate-issue-opened-event-fix-design.md）：
         # - A：event_active_guard 唯一约束原子抢占（跨进程互斥，替代依赖进程内 db_lock 的
         #   "同 (repo,issue,agent) 无 running 事件" SELECT）；
         # - C：近 60s 同类事件（含已终态）也视为重复，处理 webhook 重发/终态后二次投递。
         # 解决 GitCode/GitHub 双 webhook 或 create_task 同步补发 + 真实 webhook 并发双投。
+        # Issue #5119：a2a_event 参与原子守卫，但其自有 #1667/#4909 去重窗口更精确，
+        # 不叠加通用 60s 同 event_type 窗（否则会过度拦截合法重派）。
         from src.api.event_store import append_skipped_event, _utc_now_str, payload_size_guard
         try:
             with db_lock:
@@ -3872,6 +4102,17 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
                     append_skipped_event(repo_key, event_type,
                                          f"dedup:active_{agent_type}_for_{issue_id}",
                                          issue_id=issue_id)
+                    # Issue #5119 P4：与 a2a 路径对齐返回持有者 seq（早到者可据此
+                    # 复用已有执行）；seq=0 表示已抢占但事件尚未绑定（极短在途窗口）。
+                    _dc.execute(
+                        "SELECT seq FROM event_active_guard WHERE repo_key=? AND issue_id=? "
+                        "AND agent_type=? LIMIT 1",
+                        (repo_key, issue_id or "#0", agent_type))
+                    _guard_row = _dc.fetchone()
+                    result["existing_seq"] = int(_guard_row[0] or 0) if _guard_row else 0
+                    # Issue #5119 P4：seq=0 = 已抢占但事件尚未回填，与 webhook 门禁
+                    # 同口径标注 pending_claim，调用方不把 existing_seq=0 误判为无前序。
+                    result["pending_claim"] = result["existing_seq"] <= 0
                     result["skipped"] = "duplicate_active_task"
                     return result
                 # ② 近窗去重：同 (repo,issue,agent) 且同 event_type 60s 内已存在（含已终态）→ 跳过
@@ -3879,24 +4120,29 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
                 # strftime 落库，而 _utc_now_str 返回 UTC —— UTC+8 下两者差 8 小时，字符串比较
                 # 恒成立，60s 窗口实际变成 8 小时，同 issue 的任何重复触发/重派都被判「最近」而
                 # 静默跳过（事件 #71/#74 重放全部 duplicate_recent_window 的根因）。
-                from datetime import datetime as _dt_local, timedelta as _td_local
-                _window_floor = (_dt_local.now() + _td_local(seconds=-60)).strftime("%Y-%m-%d %H:%M:%S")
-                _dc.execute(
-                    "SELECT seq FROM events WHERE repo_key=? AND issue_id=? AND agent_type=? "
-                    "AND event_type=? AND created_at >= ? ORDER BY seq DESC LIMIT 1",
-                    (repo_key, issue_id or "#0", agent_type, event_type, _window_floor))
-                if _dc.fetchone():
-                    log.info(f"Pipeline: dedup skip — recent {event_type} event within 60s "
-                             f"for (issue,agent)=({issue_id},{agent_type})")
-                    append_skipped_event(repo_key, event_type,
-                                         f"dedup:recent_{event_type}_60s_for_{agent_type}",
-                                         issue_id=issue_id)
+                if event_type != "a2a_event":
+                    from datetime import datetime as _dt_local, timedelta as _td_local
+                    _window_floor = (_dt_local.now() + _td_local(seconds=-60)).strftime("%Y-%m-%d %H:%M:%S")
                     _dc.execute(
-                        "DELETE FROM event_active_guard WHERE repo_key=? AND issue_id=? AND agent_type=?",
-                        (repo_key, issue_id or "#0", agent_type))
-                    _rt_db.commit()
-                    result["skipped"] = "duplicate_recent_window"
-                    return result
+                        "SELECT seq FROM events WHERE repo_key=? AND issue_id=? AND agent_type=? "
+                        "AND event_type=? AND created_at >= ? ORDER BY seq DESC LIMIT 1",
+                        (repo_key, issue_id or "#0", agent_type, event_type, _window_floor))
+                    _recent_row = _dc.fetchone()
+                    if _recent_row:
+                        log.info(f"Pipeline: dedup skip — recent {event_type} event within 60s "
+                                 f"for (issue,agent)=({issue_id},{agent_type})")
+                        append_skipped_event(repo_key, event_type,
+                                             f"dedup:recent_{event_type}_60s_for_{agent_type}",
+                                             issue_id=issue_id)
+                        _dc.execute(
+                            "DELETE FROM event_active_guard WHERE repo_key=? AND issue_id=? AND agent_type=?",
+                            (repo_key, issue_id or "#0", agent_type))
+                        _rt_db.commit()
+                        # Spec AC3：去重命中必须返回已有事件 seq（查询已 SELECT 到 seq），
+                        # 早到者可据此复用已有执行，不再只回一个 skipped 字符串。
+                        result["existing_seq"] = int(_recent_row[0] or 0)
+                        result["skipped"] = "duplicate_recent_window"
+                        return result
                 # ⑧ 去重通过 → 直接 INSERT（不再调 append_event 函数，避免重复加锁开销）
                 # Issue #4339 R1：裸 INSERT 必须先过与 append_event 同一份字节守卫。
                 # issue_opened/issue_updated/pull_request_* 带 issue_id+agent_type 时正是
@@ -3947,7 +4193,9 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
             except Exception:
                 pass
     else:
-        # a2a_event 或无 issue_id/agent_type：直接写入（评论族先做内容判重）
+        # 评论族或无 issue_id/agent_type：直接写入（评论族先做内容判重）。
+        # Issue #5119：a2a_event 带 issue/agent 时已在上方守卫分支参与原子抢占，
+        # 此分支不再承载 a2a（仅缺 issue/agent 的 a2a 才走直写）。
         from src.api.event_store import append_event
         _comment_cid = ""
         _idem_key = ""
@@ -4210,7 +4458,7 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
         if _scene_missing:
             _fail_event(seq, _scene_missing_failure_reason(_issue_scene, agent_type, repo_key))
         else:
-            _fail_event(seq, "无可用引擎（engine_unavailable），请配置仓库/全局/本机引擎")
+            _fail_event(seq, _engine_unavailable_reason_5294())
         return result
     # Plugin 模式 + engine_id=0：无主池任务（广播），多个引擎通过 claim_by_tag 竞争认领。
     # 非 direct 模式均走广播（queue_remote + auto）；仅 direct 模式走本机 direct（自动选引擎）。
@@ -4226,6 +4474,11 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
                             skill_path, skill_id, evt, issue_id, runtime_id or 0,
                             pool_engine_source=_pool_source)
         _reason_offline = f"场景绑定的引擎全部离线（scene={_issue_scene}, agent={agent_type}），请检查引擎在线状态"
+        # Issue #5294：开关开启后本机直连行不再参与派发/认领——若全站已无远端在线引擎，
+        # 「全部离线」与「请配置本机引擎」都是误导（用户照做仍拿到同一个空池），点明开关。
+        if _no_remote_online_engine_5294():
+            _reason_offline += ("；本机引擎识别已关闭（disable_recognize_local_engine），"
+                                "本机直连引擎不参与派发，请配置 worker 引擎后重派")
         # Issue #3790：场景未登记时不得归档成「引擎全部离线」，先报仓内不存在（原因码 scene_missing）
         if _scene_missing:
             _reason_offline = _scene_missing_failure_reason(_issue_scene, agent_type, repo_key)
@@ -4256,20 +4509,39 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
     if engine_id == 0 and is_plugin_mode() and get_execution_mode() != EXEC_MODE_DIRECT:
         _be = backend or "opencode"
         # 智能推荐模式：强制限定 opencode 引擎认领（推荐任务轻量，opencode 最快）
+        _rec_no_claimant_5294 = False
         if _is_scene_recommend:
             try:
                 import json as _json
+                # Issue #5294：本机直连行（credential_id=0）在开关开启后停止认领，
+                # 广播池必须同源排除——否则任务写进池子无人认领，永停 queued。
+                _local_off_5294 = _local_engine_hidden_5294()
+                _excl_local_5294 = _auto_pick_excl_local_sql_5294(_local_off_5294)
                 with db_lock:
                     c = _rt_db.cursor()
-                    c.execute("SELECT id FROM agent_runtimes WHERE name='opencode' AND status='online'")
+                    c.execute("SELECT id FROM agent_runtimes WHERE name='opencode' "
+                              f"AND status='online'{_excl_local_5294}")
                     _oc_ids = [r[0] for r in c.fetchall()]
                 if _oc_ids:
                     _pool_engine_ids = _json.dumps(_oc_ids)
                     log.info(f"Pipeline (plugin broadcast): 智能推荐限定 opencode engines={_oc_ids}")
+                elif _local_off_5294 and _no_remote_online_engine_5294():
+                    # 无远端 opencode 且全站只剩本机在线行 → 「兜底放行」也是黑洞
+                    _rec_no_claimant_5294 = True
+                    log.warning("Pipeline (plugin broadcast): 智能推荐无远端可认领引擎 "
+                                "(disable_recognize_local_engine=on), seq=%s", seq)
                 else:
                     log.info("Pipeline (plugin broadcast): 智能推荐无 online opencode，不限定（兜底放行）")
             except Exception as _oe:
                 log.warning(f"Pipeline: 智能推荐 opencode 过滤失败: {_oe}")
+        if _rec_no_claimant_5294:
+            _create_failed_task(repo_key, seq, agent_type, backend or "", skill_name,
+                                skill_path, skill_id, evt, issue_id, runtime_id or 0,
+                                pool_engine_source=_pool_source)
+            _fail_event(seq, "无可用引擎（engine_unavailable）：智能推荐任务无远端引擎可认领"
+                             "（本机引擎识别已关闭 disable_recognize_local_engine，"
+                             "本机直连引擎不参与派发），请配置 worker 引擎后重派")
+            return result
         log.info(f"Pipeline (plugin broadcast): engine_id=0 pool_tag={agent_type} pool_engine_ids={_pool_engine_ids} seq={seq}")
         if _be and seq > 0 and (skill_name or _is_scene_recommend):
             # local-claimer 设计：场景绑定 → 'scene'（#253 硬约束，全灭不降级）；
@@ -4295,6 +4567,13 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
         return result
     # engine_id=0：plugin direct/auto 兜底 → 自动选一个本机在线引擎执行
     if not engine_id:
+        # Issue #5294：开关开启（不识别本机引擎）→ 自动选机一律排除本机直连行
+        # （credential_id=0）。执行侧 local_claimer 在开关开启时已停止认领，选中本机行
+        # 只会把任务留在 queued（无人认领的黑洞）；与读路径同源，选不到即走显式
+        # engine_unavailable 失败，不回退本机行、不静默改派。
+        _local_off_5294 = _local_engine_hidden_5294()
+        _excl_local_5294 = _auto_pick_excl_local_sql_5294(_local_off_5294)
+        _no_engine_msg_5294 = _engine_unavailable_reason_5294(_local_off_5294)
         # Issue #253 改动4：有显式绑定时 direct 自动选机只允许在绑定集合内挑（宁失败不跑飞）。
         # 原行为：全站 online/healthy 查询（opencode>codearts>其他），hermes 等池外引擎可被选中。
         _pool_ids_253 = []
@@ -4320,7 +4599,7 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
                     _ph253 = ",".join("?" * len(_pool_ids_253))
                     _c.execute(
                         f"SELECT id, name FROM agent_runtimes WHERE status='online' AND healthy=1 "
-                        f"AND id IN ({_ph253}) "
+                        f"AND id IN ({_ph253}){_excl_local_5294} "
                         f"ORDER BY CASE name WHEN 'opencode' THEN 0 WHEN 'codearts' THEN 1 ELSE 2 END LIMIT 1",
                         tuple(_pool_ids_253))
                     _row = _c.fetchone()
@@ -4339,7 +4618,9 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
                                     skill_path, skill_id, evt, issue_id, runtime_id or 0,
                                     pool_engine_source=_pool_source)
                 _fail_event(seq, f"场景绑定的引擎（{', '.join(sorted(set(_bind_names_253)))}）"
-                                 f"全部不可用，direct 模式无法选机（Issue #253）")
+                                 f"全部不可用，direct 模式无法选机（Issue #253）"
+                                 + ("；本机引擎识别已关闭（disable_recognize_local_engine），"
+                                    "本机直连引擎不参与派发" if _local_off_5294 else ""))
                 return result
         else:
             # 无绑定（空 pool）→ 原全站自动选机行为不变
@@ -4362,10 +4643,10 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
                     _is_personal = is_org_personal(_mr_org_id) if _mr_org_id else True
                     if _mr_org_id and not _is_personal:
                         # 非个人组织：只选 org_id 匹配的引擎（不含 global org_id=0）
-                        _c.execute("SELECT id, name FROM agent_runtimes WHERE status='online' AND healthy=1 AND org_id=? ORDER BY CASE name WHEN 'opencode' THEN 0 WHEN 'codearts' THEN 1 ELSE 2 END LIMIT 1", (_mr_org_id,))
+                        _c.execute(f"SELECT id, name FROM agent_runtimes WHERE status='online' AND healthy=1{_excl_local_5294} AND org_id=? ORDER BY CASE name WHEN 'opencode' THEN 0 WHEN 'codearts' THEN 1 ELSE 2 END LIMIT 1", (_mr_org_id,))
                     else:
                         # 个人组织/无组织：选 org_id=0 的本机引擎（兼容全局）
-                        _c.execute("SELECT id, name FROM agent_runtimes WHERE status='online' AND healthy=1 AND (org_id=0 OR org_id=?) ORDER BY CASE name WHEN 'opencode' THEN 0 WHEN 'codearts' THEN 1 ELSE 2 END LIMIT 1", (_mr_org_id,))
+                        _c.execute(f"SELECT id, name FROM agent_runtimes WHERE status='online' AND healthy=1{_excl_local_5294} AND (org_id=0 OR org_id=?) ORDER BY CASE name WHEN 'opencode' THEN 0 WHEN 'codearts' THEN 1 ELSE 2 END LIMIT 1", (_mr_org_id,))
                     _row = _c.fetchone()
                 log.info(f"Pipeline: engine query done, row={_row}, seq={seq}")
                 if _row:
@@ -4377,14 +4658,14 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
                     _create_failed_task(repo_key, seq, agent_type, backend or "", skill_name,
                                         skill_path, skill_id, evt, issue_id, runtime_id or 0,
                                         pool_engine_source=_pool_source)
-                    _fail_event(seq, "无可用引擎（engine_unavailable），请配置仓库/全局/本机引擎")
+                    _fail_event(seq, _no_engine_msg_5294)
                     return result
             except Exception as _e:
                 log.warning(f"Pipeline: auto-select engine failed: {_e}")
                 _create_failed_task(repo_key, seq, agent_type, backend or "", skill_name,
                                     skill_path, skill_id, evt, issue_id, runtime_id or 0,
                                     pool_engine_source=_pool_source)
-                _fail_event(seq, "无可用引擎（engine_unavailable），请配置仓库/全局/本机引擎")
+                _fail_event(seq, _no_engine_msg_5294)
                 return result
     try:
         # Issue #372 §12.7: dispatch 段包 try/except，异常时 _fail_event 释放 guard
@@ -4932,6 +5213,23 @@ _A2A_DRAIN_LOCK = threading.Lock()
 _A2A_PRIOR_ACTIVE = ("running", "dispatched", "queued")
 
 
+def _rt_claim_stage_guard(c, repo_key: str, issue_id: str, agent_type: str,
+                          allow_seq: int = 0):
+    """在 runtime 域连接上原子抢占阶段守卫（事件派发层不自持跨域读）。
+
+    返回 ``(True, 0)`` 抢占成功/同一事件重入；``(False, holder_seq)`` 同阶段在跑。
+    抢占/回读/陈旧回收复用 ``event_store.claim_stage_guard_on_cursor`` 单一原语
+    （与全局 ``claim_stage_guard`` 同一实现与终态常量），此处仅做返回形态适配。
+    """
+    from src.domains.runtime.event_store import claim_stage_guard_on_cursor
+    _ok, _holder = claim_stage_guard_on_cursor(
+        c, repo_key, issue_id, agent_type, allow_seq=allow_seq,
+        now=datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"))
+    if _ok:
+        return True, 0
+    return False, int((_holder or {}).get("seq") or 0)
+
+
 def _aggregate_recheck_max_attempts() -> int:
     try:
         return max(1, int(os.environ.get("GRAPE_ORG_AGGREGATE_MAX_ATTEMPTS", "3")))
@@ -5041,6 +5339,16 @@ def _claim_and_dispatch_queued(qseq: int, repo_key: str, agent_type: str, issue_
     try:
         with db_lock:
             c = _rt_db.cursor()
+            # Issue #5119：补派前与直派共用同阶段守卫，避免在 issue_updated 在跑时
+            # 由 drain 再起第二个 runtime；抢不到保持 queued，等下一轮巡检补派。
+            _guard_ok, _holder_seq = _rt_claim_stage_guard(
+                c, repo_key, issue_id, agent_type, allow_seq=qseq)
+            _rt_db.commit()
+            if not _guard_ok:
+                log.info(
+                    f"a2a queue drain: stage guard held by seq={_holder_seq} "
+                    f"(issue={issue_id} agent={agent_type}); keep queue_seq={qseq} queued")
+                return False
             c.execute(
                 "UPDATE events SET status='running', started_at=? "
                 "WHERE seq=? AND status='queued'", (now_iso, qseq))
@@ -5050,6 +5358,16 @@ def _claim_and_dispatch_queued(qseq: int, repo_key: str, agent_type: str, issue_
                 payload["_a2a_queue"] = qinfo
                 c.execute("UPDATE events SET payload=? WHERE seq=?",
                           (json.dumps(payload, ensure_ascii=False), qseq))
+                c.execute(
+                    "UPDATE event_active_guard SET seq=? WHERE repo_key=? AND issue_id=? "
+                    "AND agent_type=? AND seq=0",
+                    (qseq, repo_key, issue_id or "#0", agent_type))
+            else:
+                # 未抢到事件（已被其它路径派发/终态）：释放本次可能新占的守卫占位。
+                c.execute(
+                    "DELETE FROM event_active_guard WHERE repo_key=? AND issue_id=? "
+                    "AND agent_type=? AND seq=0",
+                    (repo_key, issue_id or "#0", agent_type))
             _rt_db.commit()
     except Exception as _ce:
         log.warning(f"a2a queue drain: claim failed queue_seq={qseq}: {_ce}")

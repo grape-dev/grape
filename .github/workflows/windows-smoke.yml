@@ -332,6 +332,18 @@ jobs:
         env:
           GITCODE_API_TOKEN: test_token
         run: python -m pytest tests/kernel/test_issue_4925_worker_package_fingerprint.py -v
+
+      - name: Worker install guard tests (PR #2695 QA M1 / issue #2092)
+        # PR #2695 架构守护 M1（Required）：修复后的 ASCII/BOM/PYTHONUTF8 守护用例
+        # tests/runtime/test_runtime_install.py 此前未接入任何 CI step——守护只存在于
+        # 本地 pytest 中，后续提交再向 requirements-worker.txt 写入非 ASCII 注释时 CI
+        # 仍绿，会在 zh-CN Windows（GBK locale）上重演 #1409（pip auto_decode
+        # UnicodeDecodeError，worker 依赖安装失败）。接入 linux-backend 门禁（先例
+        # #1613/#1982/#2133/#2245/#3490 均由 QA 要求补齐）。
+        env:
+          GITCODE_API_TOKEN: test_token
+        run: python -m pytest tests/runtime/test_runtime_install.py -v
+
       - name: Skills repo param + auth route regression tests (issues #1790/#1786)
         # Issue #1790/#1786 移植用例（repo 参数三态校验）与 tests/api/test_auth_routes.py
         # 此前未接入 linux-backend 门禁，回退只能靠人工 pytest；本 PR 修复 NameError 后

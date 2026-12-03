@@ -110,7 +110,60 @@ def out_track_id(user_id: int | str, kind: str, repo_key: str, issue_number: int
     return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:_TRACK_ID_LEN]
 
 
+class _SharedConn:
+    """共享域连接的薄包装：委托 execute/commit，close() 为 no-op。
+
+    `db_registry.domain_db` 返回的是按线程缓存的域连接，由 registry 统一管理生命周期；
+    outbox 的调用点习惯 `conn = _conn() ... finally: conn.close()`，包装后关闭动作变成
+    空操作，避免把共享连接关掉。
+    """
+
+    def __init__(self, conn):
+        self._c = conn
+
+    def execute(self, *args, **kwargs) -> Any:
+        # 三库拓扑下 domain_db 返回的是 DBAPI 连接（如 _CompatConn / pymysql.Connection，
+        # 只有 cursor().execute，没有 .execute），直接委托会让 outbox 消费循环每轮抛
+        # AttributeError（'Connection' object has no attribute 'execute'），
+        # 每秒一条 warning 且投递全停。此处按 cursor 兜底，sqlite/兼容连接保持原路。
+        ex = getattr(self._c, "execute", None)
+        if callable(ex):
+            return ex(*args, **kwargs)
+        cur = self._c.cursor()
+        cur.execute(*args, **kwargs)
+        return cur
+
+    def commit(self):
+        return self._c.commit()
+
+    def rollback(self):
+        return self._c.rollback()
+
+    def close(self):
+        return None
+
+    def __getattr__(self, name):
+        return getattr(self._c, name)
+
+
 def _conn():
+    """outbox 表（归 mgmt）的**唯一**连接入口：三库拓扑下读写/状态机一律走归属库。
+
+    表归属见 configs/table_ownership.json。dev/prod 三库拓扑下 worker 进程默认库是
+    runtime：只用进程连接会让「写 mgmt、读/认领 runtime」分叉——行写进去无人认领，
+    状态流转又打在另一份库上（架构守护 A11）。因此整表（enqueue/claim/mark_*/get_row/
+    counts）统一经 `domain_db("mgmt")` 取归属连接；单库/共库拓扑（含测试进程内库）
+    `domain_route` 返回 process，直接用进程连接，零回归。
+    """
+    try:
+        from src.kernel.db_registry import domain_db, domain_route
+
+        if domain_route("mgmt") == "owner":
+            shared = domain_db("mgmt")
+            if shared is not None:
+                return _SharedConn(shared)
+    except Exception as e:  # noqa: BLE001 - 归属库不可用时退回进程库，绝不阻断投递
+        log.warning(f"[outbox] mgmt owner conn unavailable, fallback to process db: {e}")
     from src.domains.runtime.im.engine_wiring import _connect, default_db_path
     return _connect(default_db_path())
 
@@ -131,6 +184,7 @@ def enqueue(*, out_track_id: str, installation_id: str, channel_type: str,
     """
     now = _now_str()
     verb = "INSERT OR REPLACE INTO" if replace else "INSERT OR IGNORE INTO"
+    # 连接统一由 _conn() 解析（表归 mgmt：三库拓扑走归属库，单库/测试走进程库）
     conn = _conn()
     try:
         cur = conn.execute(

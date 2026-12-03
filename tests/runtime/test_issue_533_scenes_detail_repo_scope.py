@@ -102,9 +102,10 @@ def test_detail_explicit_repo_takes_precedence(client):
     _seed(SID, REPO_A, NODES)
     with patch("src.api.pipeline_config._load_pipelines_file", return_value={}), \
          patch("src.api.pipeline_config._load_official_scene_from_market", return_value=None):
-        # 显式 repo 指向 REPO_B（无该场景）→ 404，不被会话仓库 REPO_A 兜底误命中
+        # 会话 token 显式 repo 指向别的仓 → 403（read-scope：tk_ 无跨仓能力）
         r = client.get(f"/api/scenes/{SID}", params={"repo": "i533/repo-b"})
-        assert r.status_code == 404
+        assert r.status_code == 403
+        assert r.json()["detail"]["error_code"] == "REPO_OUT_OF_SESSION_SCOPE"
     # 显式 repo 指向 REPO_A → 命中
     r = client.get(f"/api/scenes/{SID}", params={"repo": "i533/repo-a"})
     assert r.status_code == 200

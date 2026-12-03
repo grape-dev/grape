@@ -84,11 +84,20 @@ __all__ = [
     "record_fingerprint_skip",
     "record_issue_closed_skip",
     "is_issue_closed_state",
+    "CLOSED_ISSUE_STATES",
     "check_issue_closed",
 ]
 
-# 窗口默认 120s，与 a2a_dispatch_guard 的幂等窗口同口径；允许 1–3600 覆盖。
-A2A_FINGERPRINT_WINDOW_SECONDS = 120
+# Issue #4913：fingerprint 去重窗口默认 1800s。
+# 数值来源（同族常量对齐）：标准档任务超时基线 DEFAULT_TASK_TIMEOUT_SECONDS = 1800s
+# （src/domains/runtime/engine/timeout_policy.py:30）。窗口取值 = 任务从派发到终态
+# 的最长在途时距，保证「同一执行轮内的重试/重放」始终命中去重（AC：跨 120s 窗口仍
+# 合并，docs/issue-4913/spec.md AC1）；窗口之外的同语义派发视为合法新一轮（dup_of
+# 不再指向旧事件）。long/xlong/max 档任务建议经 env 同步放大窗口。
+# 精确值 <undecided: 需要线上「派发→终态在途时距分布」实测后校准>——1800 为
+# 与任务超时基线对齐的估计默认值；可经 A2A_FINGERPRINT_WINDOW_SECONDS 在 1–3600
+# 覆盖；窗口外视为合法新一轮派发。
+A2A_FINGERPRINT_WINDOW_SECONDS = 1800
 A2A_FINGERPRINT_DUPLICATE_REASON = "duplicate_fingerprint"
 A2A_ISSUE_CLOSED_REASON = "issue_closed"
 
@@ -97,8 +106,10 @@ A2A_ISSUE_CLOSED_REASON = "issue_closed"
 # fingerprint 本身是幂等元数据，不参与摘要（避免「换 key 绕过去重」）。
 _VOLATILE_KEYS = frozenset({
     "source_seq", "source_event_seq", "ref_seq", "event_seq", "seq",
-    "exclude_event_seq", "timestamp", "created_at", "updated_at", "started_at",
-    "completed_at", "idempotency_key", "fingerprint", "dispatch_fingerprint",
+    "exclude_event_seq", "timestamp", "ts", "time", "created_at", "updated_at",
+    "started_at", "completed_at", "request_id", "req_id", "trace_id", "span_id",
+    "delivery_id", "attempt", "retry_count",
+    "idempotency_key", "fingerprint", "dispatch_fingerprint",
     "force", "queue", "allow_queue", "run_id", "generation", "nonce",
     "_a2a_queue", "_not_before", "_reissue", "_reissue_from",
 })
@@ -183,10 +194,23 @@ def fingerprint_window_seconds() -> int:
 
 
 def _canon(value):
-    """递归规范化：dict 按 key 排序并剔除易变键；list 保持顺序。"""
+    """递归规范化：dict 按 key 排序并剔除易变键；list 保持顺序。
+
+    Issue #4913：``attachments`` 先走 ``canonical_attachments``（排序 + 去重 + 统一
+    url/name/size 键），使同一组附件仅因来源顺序不同不产生不同指纹。
+    """
     if isinstance(value, dict):
-        return {str(k): _canon(v) for k, v in sorted(value.items())
-                if str(k) not in _VOLATILE_KEYS}
+        out = {}
+        for k, v in sorted(value.items(), key=lambda kv: str(kv[0])):
+            key_s = str(k)
+            if key_s in _VOLATILE_KEYS:
+                continue
+            if key_s == "attachments" and isinstance(v, (list, tuple)):
+                from src.kernel.time_utils import canonical_attachments
+                out[key_s] = canonical_attachments(v)
+            else:
+                out[key_s] = _canon(v)
+        return out
     if isinstance(value, (list, tuple)):
         return [_canon(v) for v in value]
     if isinstance(value, (bytes, bytearray)):
@@ -289,7 +313,9 @@ def _find_fingerprint_duplicate_impl(repo_key: str, issue_number, agent: str,
         if dt is None or dt < cutoff:
             continue
         return {"seq": int(seq or 0), "status": str(status or ""),
-                "created_at": created_at, "fingerprint": fingerprint}
+                "created_at": created_at, "fingerprint": fingerprint,
+                "dup_of": int(seq or 0), "handoff_seq": int(seq or 0),
+                "dedup_reason": "fingerprint"}
     return {}
 
 
@@ -368,7 +394,9 @@ def _claim_dispatch_fingerprint_impl(repo_key: str, issue_number, agent: str,
             # 占位尚未绑定事件（seq=0/claimed）→ 视为同窗口在途，返回幂等。
             if _seq <= 0:
                 return "duplicate", {"seq": _seq, "status": _status or "claimed",
-                                     "fingerprint": fingerprint}
+                                     "fingerprint": fingerprint,
+                                     "dup_of": _seq, "handoff_seq": _seq,
+                                     "dedup_reason": "fingerprint"}
             # 台账行可能指向已被清理/删除的事件（窗口过期清理、测试库 reset、
             # 历史 task 清理）→ 回读事件真实状态：
             # 活跃/完成才判重复；failed/cancelled/timeout 或事件不存在 → 重新占位放行。
@@ -394,7 +422,9 @@ def _claim_dispatch_fingerprint_impl(repo_key: str, issue_number, agent: str,
                         (_event_status, now, repo_key, fingerprint))
                     db.commit()
                 return "duplicate", {"seq": _seq, "status": _event_status,
-                                     "fingerprint": fingerprint}
+                                     "fingerprint": fingerprint,
+                                     "dup_of": _seq, "handoff_seq": _seq,
+                                     "dedup_reason": "fingerprint"}
             # 可重试/已失效 → 原子回收占位（条件 event_seq=旧值，避免与并发抢占打架）。
             db, lock = _rt_pair()
             with lock:
@@ -409,7 +439,9 @@ def _claim_dispatch_fingerprint_impl(repo_key: str, issue_number, agent: str,
             if _ok:
                 return "claimed", 0
             return "duplicate", {"seq": _seq, "status": _event_status or _status,
-                                 "fingerprint": fingerprint}
+                                 "fingerprint": fingerprint,
+                                 "dup_of": _seq, "handoff_seq": _seq,
+                                 "dedup_reason": "fingerprint"}
         return "claimed", 0
     except Exception as exc:  # noqa: BLE001 - 台账异常退化到事件扫描/放行
         log.warning(f"a2a fingerprint: claim ledger degraded (allow-through): {exc}")
@@ -495,11 +527,16 @@ def record_issue_closed_skip(repo_key: str, issue_number, agent: str,
 # closed Issue 门禁
 # ---------------------------------------------------------------------------
 
+# Issue #4913：Issue 原生 state 的终态集合（closed 及平台 done/cancelled/completed
+# 变体）。统一小写归一；命中即按 closed 门禁拒发（reason=issue_closed），不建 task。
+CLOSED_ISSUE_STATES = ("closed", "cancelled", "canceled", "done", "completed")
+
+
 def is_issue_closed_state(state) -> bool:
-    """Issue 状态是否 closed（大小写/空白归一；兼容 dict 形态）。"""
+    """Issue 状态是否 closed/终态（大小写/空白归一；兼容 dict 形态）。"""
     if isinstance(state, dict):
         state = state.get("state") or state.get("status") or ""
-    return str(state or "").strip().lower() == "closed"
+    return str(state or "").strip().lower() in CLOSED_ISSUE_STATES
 
 
 def check_issue_closed(repo_key: str, issue_number, state_reader=None) -> tuple:

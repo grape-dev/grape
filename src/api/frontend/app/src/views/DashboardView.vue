@@ -127,66 +127,39 @@
         </div>
         <div class="adv-row">
           <span class="adv-label">{{ t('work_branch') }}</span>
-          <div class="dbv-branch-searchwrap">
-            <input
-              v-model="existingBranchSearch"
-              type="search"
-              :aria-label="t('branch_search_placeholder')"
-              :placeholder="t('branch_search_placeholder')"
-              class="dbv-branch-search"
-            />
-            <button
-              v-if="existingBranchSearch"
-              class="dbv-branch-search-clear"
-              :aria-label="t('scene_search_clear')"
-              @click="clearBranchSearch('existing')"
-            >
-              ✕
-            </button>
-          </div>
-          <select v-model="advWorkBranch" class="adv-select">
-            <option v-if="!branches.length" value="main">main</option>
-            <option v-else-if="!filteredBranches.length" disabled value="">
-              {{ t('branch_no_match') }}
-            </option>
-            <option v-for="br in filteredBranches" :key="br.name" :value="br.name">
-              {{ br.name }}{{ br.protected ? ' 🔒' : '' }}
-            </option>
-          </select>
+          <AGSearchSelect
+            v-model="advWorkBranch"
+            class="adv-branchsel"
+            :options="branchOptions"
+            :placeholder="t('branch_search_placeholder')"
+            :loading="branchesLoading"
+            :loading-text="t('branches_loading')"
+            :error-text="branchesError ? t('branches_load_failed') : ''"
+            :retry-text="t('retry')"
+            :empty-text="t('branch_no_match')"
+            @retry="retryBranches()"
+            @open="onBranchMenuOpen"
+          />
           <button class="ap-btn" @click="newBranchOpen = !newBranchOpen">
-            {{ t('create_branch') }}
+            {{ newBranchOpen ? t('cancel') : t('create_branch') }}
           </button>
         </div>
         <div v-if="newBranchOpen" class="dbv-newbranch">
           <input v-model="newBranchName" :placeholder="t('branch_name')" class="dbv-nb-input" />
-          <div class="dbv-nb-searchwrap">
-            <input
-              v-model="newBranchRefSearch"
-              type="search"
-              :aria-label="t('branch_search_placeholder')"
-              :placeholder="t('branch_search_placeholder')"
-              class="dbv-nb-search"
-            />
-            <button
-              v-if="newBranchRefSearch"
-              class="dbv-nb-search-clear"
-              :aria-label="t('scene_search_clear')"
-              @click="clearBranchSearch('new')"
-            >
-              ✕
-            </button>
-          </div>
-          <select v-model="newBranchRef" class="dbv-nb-sel">
-            <option v-if="!branches.length" value="main">main</option>
-            <option v-else-if="!filteredNewBranchRefs.length" disabled value="">
-              {{ t('branch_no_match') }}
-            </option>
-            <option v-for="br in filteredNewBranchRefs" :key="br.name" :value="br.name">
-              {{ br.name }}
-            </option>
-          </select>
+          <AGSearchSelect
+            v-model="newBranchRef"
+            class="dbv-nb-sel"
+            :options="branchOptions"
+            :placeholder="t('branch_search_placeholder')"
+            :loading="branchesLoading"
+            :loading-text="t('branches_loading')"
+            :error-text="branchesError ? t('branches_load_failed') : ''"
+            :retry-text="t('retry')"
+            :empty-text="t('branch_no_match')"
+            @retry="retryBranches()"
+            @open="onBranchMenuOpen"
+          />
           <button class="ap-btn" @click="createNewBranch()">{{ t('create') }}</button>
-          <button class="ap-btn" @click="newBranchOpen = false">{{ t('cancel') }}</button>
         </div>
         <div class="dbv-advsec">
           <div class="dbv-advsec-t">{{ t('custom_config') }}</div>
@@ -221,38 +194,16 @@
         <div class="dbv-advsec dbv-advsep">
           <div class="dbv-advsec-t">{{ t('linked_repo_title') }}</div>
           <div class="dbv-advsec-d">{{ t('linked_repo_hint') }}</div>
-          <div class="dbv-lrsearchwrap">
-            <input
-              v-model="linkedRepoSearch"
-              type="search"
-              class="dbv-lrsearch"
-              :aria-label="t('linked_repo_search_placeholder')"
-              :placeholder="t('linked_repo_search_placeholder')"
-            />
-            <button
-              v-if="linkedRepoSearch"
-              class="dbv-branch-search-clear"
-              :aria-label="t('scene_search_clear')"
-              @click="linkedRepoSearch = ''"
-            >
-              ✕
-            </button>
-          </div>
           <div class="dbv-cflist">
             <div v-for="(lr, i) in linkedRepos" :key="i" class="dbv-lrrow">
-              <select v-model="lr.repoKey" class="dbv-lrrepo" @change="loadLinkedBranches(i)">
-                <option value="">{{ t('linked_repo_select') }}</option>
-                <option v-if="!linkedRepoFilteredOptions.length" disabled value="">
-                  {{ t('linked_repo_no_match') }}
-                </option>
-                <option
-                  v-for="r in linkedRepoFilteredOptions"
-                  :key="r.repo_key || r.full_name"
-                  :value="r.repo_key || r.full_name"
-                >
-                  {{ r.is_favorite ? '★ ' : '' }}{{ r.full_name }}
-                </option>
-              </select>
+              <AGSearchSelect
+                :model-value="lr.repoKey"
+                class="dbv-lrrepo"
+                :options="linkedRepoPickerOptions"
+                :placeholder="t('linked_repo_select')"
+                :empty-text="t('linked_repo_no_match')"
+                @update:model-value="(v) => pickLinkedRepo(i, v)"
+              />
               <select v-model="lr.branch" class="dbv-lrbranch">
                 <option value="">分支（默认 main）</option>
                 <option v-for="br in lr.branches" :key="br.name" :value="br.name">
@@ -508,68 +459,39 @@
           </div>
           <div class="adv-row">
             <span class="adv-label">{{ t('work_branch') }}</span>
-            <div class="dbv-branch-searchwrap">
-              <input
-                v-model="existingBranchSearch"
-                type="search"
-                :aria-label="t('branch_search_placeholder')"
-                :placeholder="t('branch_search_placeholder')"
-                class="dbv-branch-search"
-              />
-              <button
-                v-if="existingBranchSearch"
-                class="dbv-branch-search-clear"
-                :aria-label="t('scene_search_clear')"
-                @click="clearBranchSearch('existing')"
-              >
-                ✕
-              </button>
-            </div>
-            <select v-model="advWorkBranch" class="adv-select">
-              <option v-if="!branches.length" :value="detailWorkBranch || 'main'">
-                {{ detailWorkBranch || 'main' }}
-              </option>
-              <option v-else-if="!filteredBranches.length" disabled value="">
-                {{ t('branch_no_match') }}
-              </option>
-              <option v-for="br in filteredBranches" :key="br.name" :value="br.name">
-                {{ br.name }}{{ br.protected ? ' 🔒' : '' }}
-              </option>
-            </select>
+            <AGSearchSelect
+              v-model="advWorkBranch"
+              class="adv-branchsel"
+              :options="branchOptions"
+              :placeholder="t('branch_search_placeholder')"
+              :loading="branchesLoading"
+              :loading-text="t('branches_loading')"
+              :error-text="branchesError ? t('branches_load_failed') : ''"
+              :retry-text="t('retry')"
+              :empty-text="t('branch_no_match')"
+              @retry="retryBranches()"
+              @open="onBranchMenuOpen"
+            />
             <button class="ap-btn" @click="newBranchOpen = !newBranchOpen">
-              {{ t('create_branch') }}
+              {{ newBranchOpen ? t('cancel') : t('create_branch') }}
             </button>
           </div>
           <div v-if="newBranchOpen" class="dbv-newbranch">
             <input v-model="newBranchName" :placeholder="t('branch_name')" class="dbv-nb-input" />
-            <div class="dbv-nb-searchwrap">
-              <input
-                v-model="newBranchRefSearch"
-                type="search"
-                :aria-label="t('branch_search_placeholder')"
-                :placeholder="t('branch_search_placeholder')"
-                class="dbv-nb-search"
-              />
-              <button
-                v-if="newBranchRefSearch"
-                class="dbv-nb-search-clear"
-                :aria-label="t('scene_search_clear')"
-                @click="clearBranchSearch('new')"
-              >
-                ✕
-              </button>
-            </div>
-            <select v-model="newBranchRef" class="dbv-nb-sel">
-              <option v-if="!branches.length" value="main">main</option>
-              <option v-else-if="!filteredNewBranchRefs.length" disabled value="">
-                {{ t('branch_no_match') }}
-              </option>
-              <option v-for="br in filteredNewBranchRefs" :key="br.name" :value="br.name">
-                {{ br.name }}
-              </option>
-            </select>
+            <AGSearchSelect
+              v-model="newBranchRef"
+              class="dbv-nb-sel"
+              :options="branchOptions"
+              :placeholder="t('branch_search_placeholder')"
+              :loading="branchesLoading"
+              :loading-text="t('branches_loading')"
+              :error-text="branchesError ? t('branches_load_failed') : ''"
+              :retry-text="t('retry')"
+              :empty-text="t('branch_no_match')"
+              @retry="retryBranches()"
+              @open="onBranchMenuOpen"
+            />
             <button class="ap-btn" @click="createNewBranch()">{{ t('create') }}</button>
-            <button class="ap-btn" @click="newBranchOpen = false">{{ t('cancel') }}</button>
           </div>
           <div class="dbv-advsec">
             <div class="dbv-advsec-t">{{ t('custom_config') }}</div>
@@ -625,38 +547,16 @@
           <div class="dbv-advsec dbv-advsep">
             <div class="dbv-advsec-t">{{ t('linked_repo_title') }}</div>
             <div class="dbv-advsec-d">{{ t('linked_repo_hint') }}</div>
-            <div class="dbv-lrsearchwrap">
-              <input
-                v-model="linkedRepoSearch"
-                type="search"
-                class="dbv-lrsearch"
-                :aria-label="t('linked_repo_search_placeholder')"
-                :placeholder="t('linked_repo_search_placeholder')"
-              />
-              <button
-                v-if="linkedRepoSearch"
-                class="dbv-branch-search-clear"
-                :aria-label="t('scene_search_clear')"
-                @click="linkedRepoSearch = ''"
-              >
-                ✕
-              </button>
-            </div>
             <div class="dbv-cflist">
               <div v-for="(lr, i) in linkedRepos" :key="i" class="dbv-lrrow">
-                <select v-model="lr.repoKey" class="dbv-lrrepo" @change="loadLinkedBranches(i)">
-                  <option value="">{{ t('linked_repo_select') }}</option>
-                  <option v-if="!linkedRepoFilteredOptions.length" disabled value="">
-                    {{ t('linked_repo_no_match') }}
-                  </option>
-                  <option
-                    v-for="r in linkedRepoFilteredOptions"
-                    :key="r.repo_key || r.full_name"
-                    :value="r.repo_key || r.full_name"
-                  >
-                    {{ r.is_favorite ? '★ ' : '' }}{{ r.full_name }}
-                  </option>
-                </select>
+                <AGSearchSelect
+                  :model-value="lr.repoKey"
+                  class="dbv-lrrepo"
+                  :options="linkedRepoPickerOptions"
+                  :placeholder="t('linked_repo_select')"
+                  :empty-text="t('linked_repo_no_match')"
+                  @update:model-value="(v) => pickLinkedRepo(i, v)"
+                />
                 <select v-model="lr.branch" class="dbv-lrbranch">
                   <option value="">分支（默认 main）</option>
                   <option v-for="br in lr.branches" :key="br.name" :value="br.name">
@@ -874,6 +774,9 @@
               <div class="scn-row-mid">
                 <div style="display: flex; align-items: center; gap: 8px">
                   <span class="scn-row-name">{{ s.display_name || s.name }}</span>
+                  <span v-if="s.is_pinned" class="dbv-pin-badge" :title="t('scene_pinned')">
+                    {{ t('scene_pinned') }}
+                  </span>
                   <span v-if="s.created_by" class="dbv-scene-owner">@{{ s.created_by }}</span>
                   <span v-if="sceneUserSkillBadge(s)" class="dbv-skill-badge">{{
                     sceneUserSkillBadge(s)
@@ -892,6 +795,31 @@
                 </template>
               </div>
               <div class="scn-row-right">
+                <button
+                  class="scn-pin-toggle"
+                  :class="{ on: s.is_pinned }"
+                  :title="s.is_pinned ? t('scene_unpin') : t('scene_pin')"
+                  :aria-label="s.is_pinned ? t('scene_unpin') : t('scene_pin')"
+                  :disabled="!(dashOwner && dashName)"
+                  @click.stop="toggleScenePin(s)"
+                >
+                  <svg
+                    width="14"
+                    height="14"
+                    viewBox="0 0 24 24"
+                    :fill="s.is_pinned ? 'currentColor' : 'none'"
+                    stroke="currentColor"
+                    stroke-width="2"
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                    aria-hidden="true"
+                  >
+                    <path d="M12 17v5" />
+                    <path
+                      d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"
+                    />
+                  </svg>
+                </button>
                 <span v-if="s.pr_subscription_enabled" class="dbv-pr-badge">已开启 PR 订阅</span>
                 <span class="scn-branch-tag">🌿 {{ s.work_branch || 'main' }}</span>
               </div>
@@ -1477,7 +1405,8 @@
 <script setup>
 import { providerFromRepoKey } from '../lib/repo-provider.js'
 import { stripRepoPrefix as stripRepoPrefixShared } from '../lib/repo-key.js'
-import { filterBranchesByPrefix, reconcileBranchSelection } from '../lib/branchFilter.js'
+import { reconcileBranchSelection } from '../lib/branchFilter.js'
+import AGSearchSelect from '../components/AGSearchSelect.vue'
 import { pluginsEnabled } from '../lib/features.js'
 import { ref, reactive, computed, onMounted, onBeforeUnmount, watch } from 'vue'
 
@@ -1590,6 +1519,31 @@ function sceneGotoPage(p) {
   G.window._sceneListPage = p
   reloadSceneList()
 }
+// Toggle the repo-shared pin flag of a scene. Pinned scenes sort first (is_pinned desc,
+// pinned_at desc), so the list is re-sorted locally after a successful update.
+function toggleScenePin(s) {
+  if (!s || !s.id || !dashOwner.value || !dashName.value) return
+  const next = !(s.is_pinned || 0)
+  API()
+    .post(
+      '/scenes/' + encodeURIComponent(s.id) + '/pin?repo=' +
+        encodeURIComponent(dashOwner.value + '/' + dashName.value),
+      { pinned: next }
+    )
+    .then(function () {
+      s.is_pinned = next ? 1 : 0
+      s.pinned_at = next ? new Date().toISOString() : ''
+      scenes.value = scenes.value.slice().sort(function (a, b) {
+        const d = (b.is_pinned || 0) - (a.is_pinned || 0)
+        if (d) return d
+        return String(b.pinned_at || '').localeCompare(String(a.pinned_at || ''))
+      })
+      app().showToast(next ? t('scene_pinned') : t('scene_unpinned'))
+    })
+    .catch(function (e) {
+      app().showToast(t('scene_pin_failed', { msg: (e && e.message) || '' }))
+    })
+}
 function reloadSceneList() {
   // 与 app.js 的局部重载契约对接：切走页面时不得把用户拉回 dash
   if (typeof G.window._sceneReload === 'function' && G.window._currentView === 'dash') {
@@ -1647,23 +1601,29 @@ const inlineName = ref('')
 const inlineDesc = ref('')
 // 高级选项
 const branches = ref([])
-const existingBranchSearch = ref('')
-const newBranchRefSearch = ref('')
-const filteredBranches = computed(() =>
-  filterBranchesByPrefix(branches.value, existingBranchSearch.value)
-)
-const filteredNewBranchRefs = computed(() =>
-  filterBranchesByPrefix(branches.value, newBranchRefSearch.value)
+// 分支列表异步加载态：列表没回来时搜索框在过滤 0 条数据，必须显式告知，
+// 否则用户会认为「搜索框没作用」（只看到下拉里一个兜底分支）。
+const branchesLoading = ref(false)
+const branchesError = ref('')
+// Issue #5137：搜索框收进下拉面板，这里只准备选项（label 带受保护标记，name 供面板内匹配）
+const branchOptions = computed(() =>
+  branches.value
+    .filter((br) => br && br.name)
+    .map((br) => ({
+      value: String(br.name),
+      name: String(br.name),
+      label: String(br.name) + (br.protected ? ' 🔒' : ''),
+    }))
 )
 const advWorkBranch = ref('main')
 const detailWorkBranch = ref('')
 const newBranchOpen = ref(false)
 const newBranchName = ref('')
 const newBranchRef = ref('main')
-// Issue #4372：选项集变化（搜索/加载）后对账选中值，确保所见即所保存/所创建，
-// 不提交被过滤隐藏的旧基准；无可选项时清空绑定值并交由提交前校验拦截。
+// Issue #4372：分支列表变化后对账选中值，不提交已不存在的旧分支。
+// Issue #5137：搜索收进面板内部、关面板即失效，所以对账只认完整列表。
 watch(
-  [filteredBranches, advWorkBranch],
+  [branches, advWorkBranch],
   ([list, selected]) => {
     if (!branches.value.length) return
     const next = reconcileBranchSelection(selected, list)
@@ -1672,7 +1632,7 @@ watch(
   { immediate: true }
 )
 watch(
-  [filteredNewBranchRefs, newBranchRef],
+  [branches, newBranchRef],
   ([list, selected]) => {
     if (!branches.value.length) return
     const next = reconcileBranchSelection(selected, list)
@@ -1680,37 +1640,58 @@ watch(
   },
   { immediate: true }
 )
-function clearBranchSearch(which) {
-  if (which === 'existing') existingBranchSearch.value = ''
-  else newBranchRefSearch.value = ''
+// 点开分支下拉时，列表没回来（或上次失败）就顺手重拉，避免面板里空着
+function onBranchMenuOpen() {
+  if (!branches.value.length && !branchesLoading.value) retryBranches()
 }
 const advFields = ref([])
 const linkedRepos = ref([])
 const linkedRepoOptions = ref([])
 // Issue #4962：关联仓库下拉支持按名称搜索 + 关注优先
-const linkedRepoSearch = ref('')
-const linkedRepoFilteredOptions = computed(() => {
-  // Issue #4962：匹配规则收口到 shell 的 window.grapeRepoMatchesQuery（js/repo-search.js），
-  // 与侧边栏「仓库」下拉、服务端 ?q= 同口径（name / full_name / repo_key，大小写不敏感、trim）。
-  // helper 未加载时不过滤——宁可多显示，也不把仓库藏起来。
-  const q = linkedRepoSearch.value
-  const matchFn = typeof window.grapeRepoMatchesQuery === 'function' ? window.grapeRepoMatchesQuery : null
-  let list = linkedRepoOptions.value.slice()
-  if (q) {
-    list = matchFn ? list.filter((r) => matchFn(r, q)) : list
-  }
-  return list.sort((a, b) => {
-    if (!!a.is_favorite !== !!b.is_favorite) return a.is_favorite ? -1 : 1
-    if (a.is_favorite && b.is_favorite) {
-      const fa = a.favorite_at || ''
-      const fb = b.favorite_at || ''
-      if (fa !== fb) return fa < fb ? 1 : -1
-    }
-    if (!!a.is_org_repo !== !!b.is_org_repo) return a.is_org_repo ? -1 : 1
-    return 0
+// Issue #5137：关联仓库下拉改成与工作台左上角同款——点开才搜，按平台分组、组内关注优先，
+// 每条前面带平台图标，用户能看出这条仓库来自 GitCode / GitHub / Gitee / GitLab。
+const linkedRepoPickerOptions = computed(() => {
+  const win = (typeof window !== 'undefined' && window) || {}
+  const labelOf = (p) => (typeof win.platformLabel === 'function' ? win.platformLabel(p) : p || '')
+  const iconOf = (p) => (typeof win.platformIcon === 'function' ? win.platformIcon(p, 13) : '')
+  const rows = (linkedRepoOptions.value || [])
+    .slice()
+    .sort((a, b) => {
+      if (!!a.is_favorite !== !!b.is_favorite) return a.is_favorite ? -1 : 1
+      if (a.is_favorite && b.is_favorite) {
+        const ta = String(a.favorite_at || '')
+        const tb = String(b.favorite_at || '')
+        if (ta !== tb) return ta < tb ? 1 : -1
+      }
+      return 0
+    })
+  const byProvider = {}
+  rows.forEach((r) => {
+    const provider = providerFromRepoKey(r.repo_key || '') || String(r.provider || '')
+    ;(byProvider[provider] = byProvider[provider] || []).push(r)
   })
+  const out = []
+  Object.keys(byProvider).forEach((p) => {
+    byProvider[p].forEach((r) => {
+      const value = r.repo_key || r.full_name
+      if (!value) return
+      out.push({
+        value,
+        name: String(r.full_name || value),
+        label: (r.is_favorite ? '★ ' : '') + String(r.full_name || value),
+        group: labelOf(p),
+        icon: iconOf(p),
+      })
+    })
+  })
+  return out
 })
-// 技能选择弹窗
+function pickLinkedRepo(i, value) {
+  const lr = linkedRepos.value[i]
+  if (!lr) return
+  lr.repoKey = value
+  loadLinkedBranches(i)
+}// 技能选择弹窗
 const skillPanel = reactive({
   open: false,
   agentType: '',
@@ -2163,8 +2144,11 @@ function t(key, vars) {
     work_branch: '工作分支',
     create_branch: '新建分支',
     branch_name: '分支名',
-    branch_search_placeholder: '搜索分支（前缀匹配，忽略大小写）',
+    branch_search_placeholder: '搜索分支（名称包含，忽略大小写）',
     branch_no_match: '无匹配分支',
+    branches_loading: '分支列表加载中...',
+    branches_load_failed: '分支列表加载失败',
+    branch_match_count: '命中 {n} / {total} 个分支',
     custom_config: '自定义配置',
     add_config: '添加配置项',
     label_skill: '技能',
@@ -3048,6 +3032,14 @@ function enterCreateMode() {
   advFields.value = []
   linkedRepos.value = []
   advWorkBranch.value = 'main'
+  // Issue #5137：新建分支面板/草稿/搜索词不能跨页面残留（场景详情 ↔ 新建场景共用一份状态，
+  // 不重置会让另一处一进来就是展开态，看着像「新建分支常驻开启」）。
+  resetNewBranchState()
+}
+function resetNewBranchState() {
+  newBranchOpen.value = false
+  newBranchName.value = ''
+  newBranchRef.value = 'main'
 }
 function exitCreateMode() {
   G.window._dashboardEditing = false
@@ -3183,16 +3175,24 @@ function collectLinkedRepos() {
 }
 function loadBranches(owner, name) {
   if (!owner || !name) return
+  branchesLoading.value = true
+  branchesError.value = ''
   API()
     .get('/scenes/branches/' + owner + '/' + name + branchQS(owner, name))
     .then(function (b) {
       branches.value = (b && b.branches) || []
-      existingBranchSearch.value = ''
-      newBranchRefSearch.value = ''
     })
     .catch(function () {
       branches.value = []
+      branchesError.value = 'load_failed'
     })
+    .then(function () {
+      branchesLoading.value = false
+    })
+}
+function retryBranches() {
+  const [owner, name] = resolveOwnerName(dashData.value || {})
+  loadBranches(dashOwner.value || owner, dashName.value || name)
 }
 function createNewBranch() {
   if (!newBranchName.value.trim()) {
@@ -3229,8 +3229,6 @@ function createNewBranch() {
       branches.value = (b && b.branches) || []
       advWorkBranch.value = newBranchName.value.trim()
       newBranchName.value = ''
-      newBranchRefSearch.value = ''
-      existingBranchSearch.value = ''
       newBranchOpen.value = false
     })
     .catch(function (e) {
@@ -3766,6 +3764,8 @@ function loadSceneDetail(sceneId) {
   detail.value = null
   detailError.value = ''
   flowEditing.value = false
+  // Issue #5137：进场景详情也复位「新建分支」展开态与搜索词，避免上一处残留。
+  resetNewBranchState()
   const data = dashData.value || {}
   const [owner, name] = resolveOwnerName(data)
   dashOwner.value = owner
@@ -4790,6 +4790,48 @@ onBeforeUnmount(function () {
   font-size: 10px;
   color: var(--t3);
 }
+/* Repo-shared pin state: badge for pinned scenes, toggle on the row. */
+.dbv-pin-badge {
+  font-size: 10px;
+  font-weight: 500;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(255, 159, 10, 0.12);
+  color: #c77b00;
+  border: 1px solid rgba(255, 159, 10, 0.25);
+  white-space: nowrap;
+}
+.scn-pin-toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--t3);
+  cursor: pointer;
+  transition:
+    color 0.15s,
+    background 0.15s,
+    border-color 0.15s;
+}
+.scn-pin-toggle:hover {
+  color: var(--t);
+  background: rgba(127, 127, 127, 0.12);
+  border-color: var(--line, rgba(0, 0, 0, 0.12));
+}
+.scn-pin-toggle.on {
+  color: #c77b00;
+  background: rgba(255, 159, 10, 0.1);
+  border-color: rgba(255, 159, 10, 0.3);
+}
+.scn-pin-toggle:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
 .scn-row-mid {
   flex: 0 1 30%;
   min-width: 0;
@@ -5432,6 +5474,7 @@ onBeforeUnmount(function () {
   cursor: pointer;
   font-family: inherit;
 }
+
 .dbv-newbranch {
   padding: var(--s-2) 0 var(--s-1) 92px;
   display: flex;
@@ -5641,6 +5684,11 @@ onBeforeUnmount(function () {
   display: flex;
   gap: 8px;
   align-items: center;
+}
+/* 关联仓库下拉：沿用下拉组件的浮层，但行内宽度固定，不抢分支下拉的位置 */
+.dbv-lrrow .dbv-lrrepo.agss {
+  flex: 0 0 220px;
+  max-width: 220px;
 }
 .dbv-lrrepo {
   flex: 0 0 200px;

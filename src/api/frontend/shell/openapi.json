@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Agentic DevOps API",
-    "version": "2.3.0",
+    "version": "2.3.1a1",
     "x-grape-local-cli-commands": [
       "git",
       "refresh",
@@ -13889,7 +13889,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "user_only"
+        "x-token-scope": "dual"
       }
     },
     "/api/skills/agent-stats": {
@@ -13953,7 +13953,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "user_only"
+        "x-token-scope": "dual"
       }
     },
     "/api/skills/stats": {
@@ -13985,7 +13985,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "user_only"
+        "x-token-scope": "dual"
       }
     },
     "/api/skills/categories": {
@@ -14017,7 +14017,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "user_only"
+        "x-token-scope": "dual"
       }
     },
     "/api/skills/tag-suggest": {
@@ -14081,7 +14081,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "user_only"
+        "x-token-scope": "dual"
       }
     },
     "/api/skills/search": {
@@ -14135,7 +14135,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "user_only"
+        "x-token-scope": "dual"
       }
     },
     "/api/skills/by-id/{skill_id}/download": {
@@ -14202,7 +14202,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "user_only"
+        "x-token-scope": "dual"
       }
     },
     "/api/skills/by-id/{skill_id}": {
@@ -14720,7 +14720,7 @@
           "skills"
         ],
         "summary": "Replace a skill package with a new ZIP (Issue #561)",
-        "description": "Overwrites an existing skill's content by uploading a new ZIP. Keeps skill id/scope/owner/scene refs/likes, refreshes content_hash and invalidates both cache levels. official skills cannot be updated; user scope requires ownership; repo scope requires the caller to manage the repo.",
+        "description": "Overwrites an existing skill's content by uploading a new ZIP. Keeps skill id/scope/owner/scene refs/likes, refreshes content_hash and invalidates both cache levels. official skills cannot be updated; user scope requires ownership; repo scope requires the caller to manage the repo. Session tokens (tk_/tko_) may only update repo-scoped skills whose owner is their bound repository (Issue #219 write scope).",
         "operationId": "skills_update",
         "parameters": [
           {
@@ -14774,7 +14774,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "user_only"
+        "x-token-scope": "dual"
       }
     },
     "/api/skills/{skill_id}": {
@@ -15754,7 +15754,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "user_only"
+        "x-token-scope": "dual"
       },
       "post": {
         "tags": [
@@ -15921,7 +15921,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "user_only"
+        "x-token-scope": "dual"
       }
     },
     "/api/scenes/{scene_id}/pin": {
@@ -16057,7 +16057,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "user_only"
+        "x-token-scope": "dual"
       }
     },
     "/api/scenes/engine-selector-preview": {
@@ -16141,7 +16141,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "user_only"
+        "x-token-scope": "dual"
       }
     },
     "/api/scenes/market": {
@@ -16297,7 +16297,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "user_only"
+        "x-token-scope": "dual"
       },
       "post": {
         "tags": [
@@ -16423,7 +16423,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "user_only"
+        "x-token-scope": "dual"
       }
     },
     "/api/scenes/market/{market_id}": {
@@ -16440,7 +16440,7 @@
             "in": "path",
             "required": true,
             "schema": {
-              "type": "integer",
+              "type": "string",
               "title": "Market Id"
             }
           }
@@ -16476,7 +16476,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "user_only"
+        "x-token-scope": "dual"
       },
       "put": {
         "tags": [
@@ -16661,7 +16661,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "user_only"
+        "x-token-scope": "dual"
       }
     },
     "/api/scenes/market/{market_id}/apply": {
@@ -16814,7 +16814,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "user_only"
+        "x-token-scope": "dual"
       }
     },
     "/api/scenes/market/{market_id}/experience": {
@@ -17621,7 +17621,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "user_only"
+        "x-token-scope": "dual"
       }
     },
     "/api/scenes/{scene_id}/copy": {
@@ -18555,7 +18555,7 @@
           "tasks"
         ],
         "summary": "Self-report task complete",
-        "description": "Agent self-reports completion of an execution instance. With a session token the task id is derived from session_key; JWT/API key requires task_id. Structured fields build a structured result_text.",
+        "description": "Agent self-reports completion of an execution instance. body.task_id takes priority; a session token falls back to session_key when task_id is absent, and the task must belong to that session (403 otherwise). A user-level caller needs task_id, or issue_number + node for an external node report. overwrite=true rewrites the stored terminal result via CAS on expected_result_text (409 on mismatch). Structured fields build a structured result_text.",
         "operationId": "tasks_complete",
         "requestBody": {
           "content": {
@@ -24259,7 +24259,7 @@
           "feedback"
         ],
         "summary": "My feedback list",
-        "description": "Paged feedback submitted by the current user (user-only, tk_ -> 403).",
+        "description": "Paged feedback submitted by the current user (user-only, tk_ -> 403). Pagination is 1-based: page starts at 1; valid range 1..total_pages. Page 0 is rejected (422) and page > total_pages returns an empty list.",
         "operationId": "feedback_mine",
         "parameters": [
           {
@@ -24268,10 +24268,12 @@
             "required": false,
             "schema": {
               "type": "integer",
-              "minimum": 0,
-              "default": 0,
+              "minimum": 1,
+              "description": "页码，从 1 开始（1-based），合法范围 1..total_pages",
+              "default": 1,
               "title": "Page"
-            }
+            },
+            "description": "页码，从 1 开始（1-based），合法范围 1..total_pages"
           },
           {
             "name": "size",
@@ -31711,6 +31713,22 @@
         ],
         "title": "BetaApplyBody"
       },
+      "BetaApplyCheckAccountBody": {
+        "properties": {
+          "accountType": {
+            "type": "string",
+            "title": "Accounttype",
+            "default": ""
+          },
+          "accountName": {
+            "type": "string",
+            "title": "Accountname",
+            "default": ""
+          }
+        },
+        "type": "object",
+        "title": "BetaApplyCheckAccountBody"
+      },
       "BetaApplySendCodeBody": {
         "properties": {
           "email": {
@@ -33810,6 +33828,23 @@
         "type": "object",
         "title": "GitHubOAuthConfig"
       },
+      "GlobalCredBody": {
+        "properties": {
+          "name": {
+            "type": "string",
+            "title": "Name",
+            "default": ""
+          },
+          "cred_type": {
+            "type": "string",
+            "title": "Cred Type",
+            "default": "worker"
+          }
+        },
+        "type": "object",
+        "title": "GlobalCredBody",
+        "description": "小管理台发放全局级 worker 设备凭据（Issue #4422 global 收口的管理台 UI 通道）。"
+      },
       "HTTPValidationError": {
         "properties": {
           "detail": {
@@ -35574,6 +35609,17 @@
         ],
         "title": "ResetPasswordBody"
       },
+      "RevokeBody": {
+        "properties": {
+          "confirm": {
+            "type": "boolean",
+            "title": "Confirm",
+            "default": false
+          }
+        },
+        "type": "object",
+        "title": "RevokeBody"
+      },
       "RollbackBody": {
         "properties": {
           "version": {
@@ -36453,6 +36499,16 @@
           "client_version": {
             "type": "string",
             "title": "Client Version",
+            "default": ""
+          },
+          "overwrite": {
+            "type": "boolean",
+            "title": "Overwrite",
+            "default": false
+          },
+          "expected_result_text": {
+            "type": "string",
+            "title": "Expected Result Text",
             "default": ""
           }
         },
@@ -37902,6 +37958,85 @@
         },
         "type": "object",
         "title": "ProgressBody"
+      },
+      "FeedbackBody": {
+        "properties": {
+          "seq": {
+            "type": "integer",
+            "title": "Seq"
+          },
+          "feedback_type": {
+            "type": "string",
+            "title": "Feedback Type",
+            "default": "create_issue"
+          },
+          "comment": {
+            "type": "string",
+            "title": "Comment",
+            "default": ""
+          }
+        },
+        "type": "object",
+        "required": [
+          "seq"
+        ],
+        "title": "FeedbackBody"
+      },
+      "ConfigBody": {
+        "properties": {
+          "sandbox_mode": {
+            "type": "string",
+            "title": "Sandbox Mode",
+            "default": "required"
+          },
+          "degrade_policy": {
+            "type": "string",
+            "title": "Degrade Policy",
+            "default": "compatible"
+          }
+        },
+        "type": "object",
+        "title": "ConfigBody",
+        "description": "沙箱配置 body。"
+      },
+      "WhitelistBody": {
+        "properties": {
+          "backend_name": {
+            "type": "string",
+            "title": "Backend Name"
+          },
+          "domain": {
+            "type": "string",
+            "title": "Domain"
+          },
+          "method": {
+            "type": "string",
+            "title": "Method"
+          },
+          "path_prefix": {
+            "type": "string",
+            "title": "Path Prefix",
+            "default": "*"
+          },
+          "scheme": {
+            "type": "string",
+            "title": "Scheme",
+            "default": "https"
+          },
+          "port": {
+            "type": "integer",
+            "title": "Port",
+            "default": 443
+          }
+        },
+        "type": "object",
+        "required": [
+          "backend_name",
+          "domain",
+          "method"
+        ],
+        "title": "WhitelistBody",
+        "description": "五维白名单规则 body。"
       }
     },
     "securitySchemes": {
@@ -37922,10 +38057,8 @@
     }
   },
   "x-changelog": {
-    "version": "2.3.0",
-    "added": [
-      "/api/tasks/preflight"
-    ],
+    "version": "2.3.1a1",
+    "added": [],
     "removed": [],
     "deprecated": [
       "/api/dashboard/efficiency"
@@ -37971,9 +38104,17 @@
         "now": "同依赖 get_current_user_or_api_key_or_admin；3855 守卫上移到 _skill_read_access 谓词层（admin 仅 official，detail/files/versions/related/comments/sub 全族同口径，非官方 403）",
         "reason": "守卫位置从单端点上移到读授权单一谓词（Issue #4018 收口的延续），行为语义与 base 一致：管理台仍可读官方技能 200、读非官方 403；普通用户侧无变化",
         "migration": "无迁移——管理台行为与 base 完全一致（此前 round-10 误删守卫造成的 401 窗口已回补）"
+      },
+      {
+        "operationId": "feedback_mine",
+        "field": "page 分页基数",
+        "was": "0-based：page minimum=0 / default=0，page=0 返回首页",
+        "now": "1-based：page minimum=1 / default=1，page=0 被拒为 422；合法范围 1..total_pages",
+        "reason": "#5012 按 1..total_pages 遍历整页会漏掉最新 feedback（0-based 首页=page 0 未覆盖）——静默漏数据",
+        "migration": "显式传 page 的调用方把 0（首页）改为 1，并按 1..total_pages 遍历；不传 page 的调用方行为不变"
       }
     ],
-    "breaking_version": "2.3.0"
+    "breaking_version": "2.3.1a1"
   },
   "x-endpoint-count": 414,
   "x-groups": [
@@ -38012,6 +38153,8 @@
     "task",
     "tasks"
   ],
-  "x-source-commit": "54762bbe8",
-  "x-generated-at": "2026-11-30T11:56:50.822107+00:00"
+  "x-source-commit": "8612230c92",
+  "x-generated-at": "2026-12-02T16:39:43.922278+00:00",
+  "tags": [],
+  "x-contract-complete": true
 }

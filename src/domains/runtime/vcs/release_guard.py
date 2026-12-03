@@ -364,6 +364,54 @@ def authorize_cross_issue(*, task_issue, target_issue, scope_ok=None, issue_exis
     return True, "", ""
 
 
+def chain_authorized(*, session_key: str = "", task_issue=None, target_issue=None,
+                     repo_key: str = "") -> bool:
+    """Issue #4933：同 worker 关联链（同一 ``issue_session_id``）的隐式跨单授权。
+
+    背景：同一 worker 上并发跑 #321/#322/#323 链时，活 session 给关联单发评论/自报会被
+    跨单一致性断言拦截，必须每次手传 ``allow_cross_issue=true``。链内归属本应是天然
+    授权——``agent_tasks.issue_session_id`` 相同即同一需求链。
+
+    放行条件（全部满足才 True，否则 False 保持既有 409）：
+    - 当前会话可定位到任务，且该任务 ``issue_session_id`` 非空；
+    - 目标 Issue 在**同一仓库**下也有任务，且 ``issue_session_id`` 与之相同。
+
+    只读``agent_tasks``；查询失败 / 缺字段一律 False（fail-closed）。
+    """
+    _task = _as_int(task_issue)
+    _target = _as_int(target_issue)
+    if not session_key or _task is None or _target is None or _task == _target:
+        return False
+    try:
+        from src.kernel.db_registry import cursor_for
+
+        with cursor_for("runtime") as c:
+            row = c.execute(
+                "SELECT issue_session_id FROM agent_tasks WHERE id=?", (session_key,)
+            ).fetchone()
+            _chain = str((row[0] if row else "") or "").strip()
+            if not _chain:
+                return False
+            _repo = str(repo_key or "").strip()
+            if not _repo:
+                cur_repo = c.execute(
+                    "SELECT repo_key FROM agent_tasks WHERE id=?", (session_key,)
+                ).fetchone()
+                _repo = str((cur_repo[0] if cur_repo else "") or "").strip()
+            if not _repo:
+                return False
+            hit = c.execute(
+                "SELECT 1 FROM agent_tasks WHERE repo_key=? AND issue_id IN (?,?) "
+                "AND issue_session_id=? LIMIT 1",
+                (_repo, str(_target), f"#{_target}", _chain),
+            ).fetchone()
+            return bool(hit)
+    except Exception as e:  # noqa: BLE001 - 链授权探测失败按不放行（保持 409）
+        log.warning(f"release guard chain authorization probe failed "
+                    f"(session={session_key} target=#{_target}): {e}")
+        return False
+
+
 def check_issue_consistency(*, task_issue, target_issue=None, title: str = "", body: str = "",
                             related_issue_nums=None, allow_cross_issue: bool = False,
                             operation: str = "write", with_reason: bool = False) -> tuple:

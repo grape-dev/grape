@@ -508,8 +508,9 @@ CREATE TABLE IF NOT EXISTS grape_t_comment_dispatch_guard (
     PRIMARY KEY (repo_key, agent_type, comment_id)
 )"""),
     # ===== PR 审查 fan-out 去重原子抢占守卫（Issue #4385）=====
-    # 判重 SELECT 与事件落库之间不是同一事务，且 a2a_event 豁免 event_active_guard，
-    # 并发相同 webhook 可同时判空并重复派发。这里用 (repo_key, dedupe_hash) 唯一约束
+    # 判重 SELECT 与事件落库之间不是同一事务（阶段守卫只按 issue+agent 互斥，不覆盖
+    # 同 agent 不同去重键的在途窗口），并发相同 webhook 可同时判空并重复派发。
+    # 这里用 (repo_key, dedupe_hash) 唯一约束
     # INSERT OR IGNORE 原子抢占；dedupe_hash 为四元组键 sha256（定长，避开 MySQL
     # TEXT 索引长度限制），dedupe_key 保留可读文本用于排障。事件 payload 账本仍是
     # 窗口去重/报告复用的状态来源，本表只负责 in-flight 互斥。
@@ -1951,15 +1952,16 @@ def _init_scene_skill_ref():
 def _init_skill_featured():
     """初始化 skill 表的 is_featured 精选标记（幂等）。
 
-    4 个技能设 is_featured=1（vod/issue-advance/implementation/pr）。
+    4 个技能设 is_featured=1。清单单一真源在 runtime 域 skill_sync 模块
+    （FEATURED_OFFICIAL_SKILLS）——本函数只服务存量库/老轨首跑；全新库的
+    时序兜底（官方技能入库晚于迁移段）由 skill_sync.reapply_official_seed_meta
+    在 DB 同步后重放，两处共用同一清单防漂移。
     """
     try:
         from src.domains.mgmt.user.db import get_meta_value, set_meta_value
+        from src.domains.runtime.storage.skill_sync import FEATURED_OFFICIAL_SKILLS as featured_skills
         if get_meta_value("skill_featured_seeded") == "1":
             return
-        featured_skills = [
-            "vod", "issue-advance", "implementation", "pr",
-        ]
         with db_lock:
             c = db.cursor()
             updated = 0
@@ -9721,6 +9723,22 @@ register_migration(
     domains=("runtime",),
     post_check=_verify_a2a_fp_table,
 )
+# Issue #4913：run_id 全局唯一注册表（run_id PRIMARY KEY）。并发生成 run_id 时
+# 以注册表原子占位，冲突显式报 RunIdConflictError；缺表退化为跨表存在性检查。
+# 版本号 202611280004：原 202611260018 与基线 Issue #4040 场景技能 pending 修复撞号，
+# 刷新基线后顺延改号（迁移函数本身幂等，改号后重跑无副作用）。
+from src.domains.runtime.migrations.run_id_registry_table import (
+    _ensure_run_id_registry_table as _fn_run_id_registry,
+    _verify_run_id_registry_table as _postcheck_run_id_registry,
+)
+register_migration(
+    version="202611280004",
+    name="issue4913-run-id-registry-table",
+    kind="safe",
+    domains=("runtime",),
+    fn=_fn_run_id_registry,
+    post_check=_postcheck_run_id_registry,
+)
 register_migration(
     "202611080013", "issue-646-mysql-fks", "safe",
     lambda: _migration_646_mysql_fks(),
@@ -13830,6 +13848,26 @@ register_migration(
 )
 
 
+# ===== Issue #4526：安装期模型门降级后的「模型对齐状态」落库（202611270006）=====
+# worker 自升级此前把「模型名 vs 网关 /v1/models」接成整机硬门，一处配置漂移即停版；
+# 修复后安装期只 WARN，结论随注册上报，平台落 agent_runtimes.model_alignment /
+# model_alignment_reason / model_checked_at 三列（misaligned 只把该引擎 healthy 置 0）。
+# 版本号 202611270006：基线 weekly-13-zj 尖端已占 202611270001/003/004/005（005 =
+# feedback-issue-dedupe-quota），取号前已 fetch + grep 核对，按 #3759 口径顺延一个空闲号；
+# 同号会被台账判「已执行」而永久跳过 DDL。补列 SQL 住属主域 runtime/migrations，这里只做登记接线。
+from src.domains.runtime.migrations.model_alignment_columns import (  # noqa: E402
+    add_model_alignment_columns as _fn_model_alignment_columns,
+    verify_model_alignment_columns as _post_model_alignment_columns,
+)
+register_migration(
+    version="202611270006",
+    name="issue4526-model-alignment-columns",
+    kind="safe",
+    domains=("runtime",),
+    fn=_fn_model_alignment_columns,
+    post_check=_post_model_alignment_columns,
+)
+
 # ===== 埋点收数（grape-track）：insight 域 7 张表补建 =====
 # 表归 insight（写路径 src/domains/insight/track/store.py 同域读写），故 domains=("insight",)。
 # 背景：这批 DDL 原先只在 _NEW_TABLES（新装库首跑）里登记，既有 insight 库拿不到表，
@@ -13985,3 +14023,4 @@ register_migration(
     fn=_fn_add_track_column_comments,
     post_check=_postcheck_track_column_comments,
 )
+

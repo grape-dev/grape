@@ -95,6 +95,7 @@
 | `HERMES_HOME` | hermes 主目录 | `~/.hermes` | `config.py` |
 | `HERMES_TOOL_PROGRESS_MODE` | hermes 进度模式 | 代码默认 | `runtime/hermes.py` |
 | `GRAPE_LOCAL_CLAIMER` | 本地 claimer 模式 | 代码默认 | `runtime/local_claimer.py` |
+| `GRAPE_DISABLE_LOCAL_ENGINE` | 关闭「本机直连引擎」（`credential_id=0`）识别：`1/true/on/yes` 生效，`0/false/off/空` 保持现状；等价于 `configs/engine-selection.json` 的 `disable_recognize_local_engine`（env 优先） | 空（= 识别本机引擎） | `runtime/engine/engine_select.py` |
 
 ## 六、流水线 / 事件
 
