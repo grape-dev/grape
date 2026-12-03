@@ -230,3 +230,96 @@ def test_injection_filters_auto_comment_files_from_generic_list(monkeypatch):
     generic = out.split("## Comment File Attachments", 1)[0]
     assert normal in generic
     assert auto not in generic
+
+# ---------- QA 复审新增：Content-Type 判定 / 结构化元数据 / 失败回执 / 代理签名 ----------
+
+NOEXT = "https://gitcode.com/user-attachments/files/9/raw"
+
+
+def test_collect_no_extension_uses_content_type(monkeypatch):
+    calls, saved = _patch_collect(monkeypatch, downloads={
+        NOEXT: {"content": b"# doc", "content_type": "text/markdown", "size": 5},
+    })
+    r = _collect_issue_comment_file_attachments(
+        "grape-dev", "grape", 5316, [{"id": 10, "body": f"见 {NOEXT}"}])
+    assert r["failed"] == []
+    assert r["ok"][0]["filename"].endswith(".md")
+    assert calls["download"] == 1 and saved
+
+
+def test_collect_persists_structured_metadata(monkeypatch):
+    import src.domains.runtime.issues_center as ic
+    _patch_collect(monkeypatch, downloads={
+        MD: {"content": b"# spec", "content_type": "text/markdown", "size": 6},
+    })
+    store = {}
+    monkeypatch.setattr(ic, "_load_comment_attachment_meta",
+                        lambda o, r, n: dict(store), raising=False)
+    monkeypatch.setattr(ic, "_save_comment_attachment_meta",
+                        lambda o, r, n, entries: store.update(entries), raising=False)
+    r = _collect_issue_comment_file_attachments(
+        "grape-dev", "grape", 5316, [{"id": 206239385, "body": MD}])
+    key = "\x00".join(("206239385", "11461441", "spec.md"))
+    assert key in store
+    entry = store[key]
+    assert entry["filename"] == r["ok"][0]["filename"]
+    assert entry["comment_id"] == "206239385"
+    assert entry["file_key"] == "11461441"
+    assert entry["original_name"] == "spec.md"
+    assert entry["issue_number"] == "5316"
+
+
+def test_failure_receipt_records_event_and_posts_once(monkeypatch):
+    import src.domains.runtime.issues_center as ic
+    events, comments = [], []
+    monkeypatch.setattr(
+        "src.domains.runtime.event_store.append_event",
+        lambda **kw: (events.append(kw), 123)[1], raising=False)
+    monkeypatch.setattr(
+        "src.domains.mgmt.public.get_gitcode_token",
+        lambda repo_key="": "tk", raising=False)
+
+    class _C:
+        def post_issue_comment(self, num, body):
+            comments.append((num, body))
+            return {}
+
+    monkeypatch.setattr(
+        "src.domains.runtime.vcs.api_client.create_client",
+        lambda repo_key, token="": _C(), raising=False)
+    result = {"ok": [], "failed": [
+        {"url": MD, "comment_id": "1", "reason": "HTTP 401", "proxy_url": "http://x/proxy"}]}
+    ic._comment_attachment_failure_receipt(
+        "grape-dev", "grape", 5316, "gitcode:grape-dev/grape", result)
+    assert len(events) == 1
+    assert events[0]["idempotency_key"].startswith("comment-attachment-receipt:5316:")
+    assert len(comments) == 1
+    assert comments[0][0] == 5316 and "HTTP 401" in comments[0][1]
+
+    monkeypatch.setattr(
+        "src.domains.runtime.event_store.append_event", lambda **kw: -1, raising=False)
+    ic._comment_attachment_failure_receipt(
+        "grape-dev", "grape", 5316, "gitcode:grape-dev/grape", result)
+    assert len(comments) == 1  # 幂等命中，不重复刷屏
+
+
+def test_proxy_signature_roundtrip_and_rejections():
+    from src.domains.runtime.vcs.api_client import (
+        sign_comment_attachment_proxy, verify_comment_attachment_proxy,
+    )
+    exp, sig = sign_comment_attachment_proxy("grape-dev", "grape", MD)
+    assert verify_comment_attachment_proxy("grape-dev", "grape", MD, exp, sig)
+    assert not verify_comment_attachment_proxy("grape-dev", "other", MD, exp, sig)
+    assert not verify_comment_attachment_proxy("grape-dev", "grape", ZIP, exp, sig)
+    assert not verify_comment_attachment_proxy("grape-dev", "grape", MD, exp, "bad")
+    assert not verify_comment_attachment_proxy("grape-dev", "grape", MD, exp - 1, sig)
+
+
+def test_proxy_route_has_auth_dependency():
+    """QA Standards#1 回归：代理端点必须挂认证依赖，杜绝未认证跨仓 IDOR。"""
+    from src.domains.runtime.routes.issues import router
+    hit = [r for r in router.routes
+           if "comment-attachments/proxy" in getattr(r, "path", "")]
+    assert len(hit) == 1
+    dep_names = [getattr(d.call, "__name__", "") for d in hit[0].dependant.dependencies]
+    assert "get_user_or_none" in dep_names
