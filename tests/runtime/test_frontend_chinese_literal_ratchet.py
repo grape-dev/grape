@@ -26,6 +26,10 @@ en 模式回落 zh——英文用户直接看到中文。本守卫把各页面�
     Organizations 11→12 / ReposView 18→19 / SkillsView 179→186 / TemplatesView 34→35 /
     AdminPlatforms 1→22 均为 arch-weekly-11 刷新带入的存量，本批 diff 未触及这些
     文件，按「现状重刷、此后只减不增」如实入账，不视为本批新增。
+    现状重刷（2026-12-03，weekly-mys→dev 变基并集）：EventView 114→125 为
+    #4965/#5378 自循环清除与读数域 UI 的 zh 兜底串（键已同步
+    locales/{zh,en}/events.json；weekly-mys 侧原登记 124，并集后实测 125），
+    按「现状重刷、此后只减不增」如实入账。
 """
 import re
 from pathlib import Path
@@ -37,7 +41,7 @@ ZH = re.compile(r"['\"]([^'\"]*[\u4e00-\u9fff][^'\"]*)['\"]")
 FROZEN = {
     "AccountView.vue": 102, "AdminView.vue": 1, "AgentView.vue": 0,
     "AutopilotView.vue": 13, "ChatView.vue": 80, "DashboardView.vue": 122,
-    "EventView.vue": 114, "FeedbackDialog.vue": 36, "ImChannel.vue": 0,
+    "EventView.vue": 125, "FeedbackDialog.vue": 36, "ImChannel.vue": 0,
     "IssuesView.vue": 180, "KnowledgeView.vue": 11, "MyFeedback.vue": 0,
     "MyFeedbackDetail.vue": 0, "ObservabilityView.vue": 3, "Organizations.vue": 17,
     "Pipeline.vue": 5, "ReposView.vue": 19, "RuntimesView.vue": 19,
