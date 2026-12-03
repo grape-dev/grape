@@ -9,6 +9,7 @@ from src.kernel.config import log
 from src.kernel.issue_ident import (  # Issue #3055；Issue #4162 归一化收敛内核
     native_issue_number, canonical_issue_ref, issue_id_candidates, is_pr_subscription_ref,
 )
+from src.kernel.event_scope import LEDGER_EVENT_TYPES as _LEDGER_EVENT_TYPES
 
 
 def _task_pr_number(task) -> str:
@@ -241,6 +242,252 @@ def _audit_admin_action(repo_key: str, target_seq: int, action: str, user: dict,
         )
     except Exception as e:
         log.warning(f"_audit_admin_action failed ({action} event #{target_seq}): {e}")
+
+
+# ===== Issue #4965：自循环拦截事件的 owner/维护者受控清除并重派 =====
+# 护栏（自循环检测/拦截判定）保持不变；只在既有重派拦截点旁新增一个受控分支：
+# 事件所属仓库 owner/维护者显式二次确认 + 填写原因后，清除该事件的拦截留痕与
+# 代发台账命中记录，再复用既有重派逻辑。任何未授权的调用仍按原 409 拒绝，且
+# 错误体携带可点击的自助入口标识，便于前端引导有权限的 owner 处理。
+_SELF_LOOP_REASONS = ("self_loop", "self_loop_path_b", "outbound_ledger_hit")
+# 单源拼装 IN 列表（避免 SQL 与常量各写一份字面量漂移）
+_SELF_LOOP_REASONS_SQL = "(" + ",".join("?" for _ in _SELF_LOOP_REASONS) + ")"
+_SELF_SERVICE_ACTION = "clear_self_loop_redispatch"
+# Issue 族（非评论）台账坐标：content_type 必须与读侧护栏（event_pipeline）及写侧
+# record_outbound 同源；content_id 是 issue 编号（iid/number），不是 VCS 内部 id。
+_ISSUE_LEDGER_CONTENT_TYPES = {
+    "issue_opened": "issue",
+    "issue_updated": "issue_edit",
+    "issue_closed": "issue_close",
+    "issue_reopened": "issue_meta",
+    "issue_assigned": "issue_meta",
+    "issue_labeled": "issue_meta",
+}
+
+
+def _self_loop_payload(evt: dict) -> dict:
+    pl = evt.get("payload") or {}
+    if isinstance(pl, str):
+        import json as _pj
+        try:
+            pl = _pj.loads(pl)
+        except Exception:
+            pl = {}
+    return pl if isinstance(pl, dict) else {}
+
+
+def _self_loop_issue_number(payload: dict) -> str:
+    _oa = payload.get("object_attributes")
+    _oa = _oa if isinstance(_oa, dict) else {}
+    _issue = payload.get("issue")
+    _issue = _issue if isinstance(_issue, dict) else {}
+    return str(_oa.get("iid") or _oa.get("number") or _issue.get("number") or "")
+
+
+def _self_loop_event_meta(evt: dict) -> tuple[str, str, str]:
+    """返回 (provider, content_type, content_id)：供台账命中核对与受控清除使用。
+
+    与读写两侧同源（Issue #4965 QA 第 6/7 轮）：
+    - issue_opened→issue / issue_updated→issue_edit / issue_closed→issue_close /
+      issue_reopened|assigned|labeled→issue_meta，content_id = issue 编号（iid/number）；
+      issue_opened/updated/closed 的 ``object_attributes`` 只有 iid/number、没有 ``id``，
+      若复用评论态 ``extract_event_content_id`` 会得到空串，台账行永远清不掉。
+    - issue_comment / note_hook_pr 仍按评论/Note ID 提取。
+    仅做坐标提取，不参与是否拦截的判定。
+    """
+    try:
+        evt_type = evt.get("event_type", "") or ""
+        if evt_type not in _LEDGER_EVENT_TYPES:
+            return ("", "", "")
+        pl = _self_loop_payload(evt)
+        if not pl or pl.get("_grape_internal_trigger"):
+            return ("", "", "")
+        from src.kernel.repo_key import parse_repo_key
+        prov = parse_repo_key(evt.get("repo_key", "") or "")[0]
+        ct = _ISSUE_LEDGER_CONTENT_TYPES.get(evt_type)
+        if ct:
+            return (prov, ct, _self_loop_issue_number(pl))
+        from src.kernel.outbound_ledger import extract_event_content_id
+        cid = extract_event_content_id(prov, pl)
+        return (prov, "issue_comment", str(cid or ""))
+    except Exception as e:  # noqa: BLE001 - 坐标提取失败不参与拦截判定
+        log.warning(f"[self-loop-clear] event meta extract failed: {e}")
+        return ("", "", "")
+
+
+def _self_loop_replay_bypass(evt: dict) -> dict:
+    """受控清除重派的「一次性放行坐标」（Issue #4965 Spec-P1）。
+
+    被拦事件在入队前就 return、没有 agent_task，重派只能走 no-task 的
+    run_pipeline(replay=True)。若等重派成功后再清除，重放同一内容必然再次命中
+    未清除的留痕/台账 → 永远 409。故向 replay 传坐标，让本次重放通过既有护栏；
+    清除仍只在重派成功后执行（失败时留痕/台账原样保留，无需补偿）。
+    """
+    prov, ct, cid = _self_loop_event_meta(evt)
+    return {
+        "repo_key": evt.get("repo_key", "") or "",
+        "event_type": evt.get("event_type", "") or "",
+        "issue_id": evt.get("issue_id", "") or "",
+        "provider": prov,
+        "content_type": ct,
+        "content_id": cid,
+        "reasons": list(_SELF_LOOP_REASONS),
+    }
+
+
+def _self_loop_block_info(evt: dict) -> dict:
+    """判定事件是否被自循环护栏拦截，返回可读拦截信息（与重派拦截点同口径）。
+
+    - event_skipped 留痕优先（与既有 1.0a 判定顺序一致）；
+    - 无留痕时核对代发台账命中（30 天窗口内）；
+    - 查询异常一律按「未拦截」处理（与原 allow-through 语义一致）。
+    """
+    info = {"blocked": False, "reason": "", "source": "",
+            "provider": "", "content_type": "", "content_id": ""}
+    evt_type = evt.get("event_type", "") or ""
+    if evt_type not in _LEDGER_EVENT_TYPES:
+        return info
+    prov, ct, cid = _self_loop_event_meta(evt)
+    info.update(provider=prov, content_type=ct, content_id=cid)
+    try:
+        from src.kernel.session_manager import db_lock
+        with db_lock:
+            c = _rt_db.cursor()
+            c.execute("SELECT reason FROM event_skipped WHERE repo_key=? AND issue_id=? "
+                      f"AND event_type=? AND reason IN {_SELF_LOOP_REASONS_SQL} LIMIT 1",
+                      (evt.get("repo_key", "") or "", evt.get("issue_id", "") or "", evt_type,
+                       *_SELF_LOOP_REASONS))
+            row = c.fetchone()
+        if row:
+            info.update(blocked=True, reason=row[0] or "", source="event_skipped")
+            return info
+        if prov and cid:
+            from src.kernel.outbound_ledger import is_our_outbound, content_hash_md5
+            # issue_edit 读侧要求「编号 + 正文字数指纹」双命中才拦（防误拦用户编辑同号 issue），
+            # 这里与读侧同源传入同一指纹，否则仅有台账命中时永远判不出 blocked，清除也会被跳过。
+            _hash = ""
+            if ct == "issue_edit":
+                _oa = _self_loop_payload(evt).get("object_attributes")
+                _desc = str((_oa if isinstance(_oa, dict) else {}).get("description") or "")
+                _hash = content_hash_md5(_desc) if _desc else ""
+            if is_our_outbound(prov, evt.get("repo_key", "") or "", ct, cid,
+                               content_hash=_hash):
+                info.update(blocked=True, reason="outbound_ledger_hit", source="ledger")
+    except Exception as e:  # noqa: BLE001 - 与既有拦截点一致：查询异常放行
+        log.warning(f"[self-loop-clear] block info check failed (allow-through): {e}")
+    return info
+
+
+def _user_can_manage_event_repo(user: dict, repo_key: str) -> bool:
+    """事件所属仓库 owner/维护者判定（托管人或 user_repos.is_admin=1，fail-closed）。"""
+    if not repo_key:
+        return False
+    uid = str((user or {}).get("id") or "").strip()
+    if not uid:
+        return False
+    try:
+        from src.domains.mgmt.public import user_can_manage_repo
+        return bool(user_can_manage_repo(uid, repo_key))
+    except Exception as e:  # noqa: BLE001 - 判定不出按无权
+        log.warning(f"[self-loop-clear] manage check failed user={uid} repo={repo_key}: {e}")
+        return False
+
+
+def _self_service_detail(seq: int, evt: dict, user: dict, info: dict) -> dict:
+    """自助入口标识（失败响应/事件详情共用，前端据此渲染可点击入口）。"""
+    return {
+        "action": _SELF_SERVICE_ACTION,
+        "event_seq": seq,
+        "allowed": _user_can_manage_event_repo(user, evt.get("repo_key", "") or ""),
+        "blocked": bool(info.get("blocked")),
+        "reason_code": info.get("reason", "") or "",
+        "requires_reason": True,
+    }
+
+
+def _clear_self_loop_markers(evt: dict, info: dict) -> dict:
+    """清除该事件的自循环拦截留痕（event_skipped）与代发台账命中记录。
+
+    影响面（Spec-P2 显式标注）：`event_skipped` 无事件 seq 列，无法精确到单条事件，
+    因此删除口径与既有拦截判定同源、为「repo_key + issue_id + event_type + 拦截 reason」
+    **事件类型级**——会一并清除同 issue 同类型（如 issue_comment）的全部自循环留痕。
+    这是有意的：拦截判定本身即事件类型级，若只删单条会残留同坐标兄弟留痕导致重派仍被 409。
+    代发台账则按精确内容坐标 `(provider, repo_key, content_type, content_id)` 删除。
+    返回值带 `clear_scope` 供审计显式留痕该影响面。
+    """
+    repo_key = evt.get("repo_key", "") or ""
+    issue_id = evt.get("issue_id", "") or ""
+    evt_type = evt.get("event_type", "") or ""
+    cleared_skipped = 0
+    from src.kernel.session_manager import db_lock
+    with db_lock:
+        c = _rt_db.cursor()
+        c.execute(f"DELETE FROM event_skipped WHERE repo_key=? AND issue_id=? AND event_type=? "
+                  f"AND reason IN {_SELF_LOOP_REASONS_SQL}",
+                  (repo_key, issue_id, evt_type, *_SELF_LOOP_REASONS))
+        cleared_skipped = int(c.rowcount or 0)
+        _rt_db.commit()
+    cleared_ledger = 0
+    prov = info.get("provider", "") or ""
+    ct = info.get("content_type", "") or ""
+    cid = info.get("content_id", "") or ""
+    if prov and ct and cid:
+        try:
+            from src.kernel.outbound_ledger import forget_outbound
+            cleared_ledger = int(forget_outbound(prov, repo_key, ct, cid) or 0)
+        except Exception as e:  # noqa: BLE001 - 台账清除失败仍以留痕清除为准
+            log.warning(f"[self-loop-clear] ledger clear failed seq={evt.get('seq')}: {e}")
+    return {"cleared_skipped": cleared_skipped, "cleared_ledger": cleared_ledger,
+            "clear_scope": "issue_type_level"}
+
+
+def _audit_self_loop_clear(repo_key: str, seq: int, user: dict, reason: str,
+                           counts: dict) -> None:
+    """owner 受控清除动作审计：actor/repo_key/seq/时间/原因（审计链 + 事件留痕双写）。"""
+    _extra = {"reason": reason, "repo_key": repo_key, **counts}
+    _audit_admin_action(repo_key, seq, _SELF_SERVICE_ACTION, user, extra=_extra)
+    try:
+        from src.domains.mgmt.public import log_audit
+        log_audit("event_self_loop_cleared", operator_id=(user or {}).get("id") or 0,
+                  detail={
+                      "actor": (user or {}).get("username", "") or "unknown",
+                      "repo_key": repo_key,
+                      "event_seq": seq,
+                      "reason": reason,
+                      **counts,
+                  })
+    except Exception as e:  # noqa: BLE001 - 审计链写失败不影响主流程（事件留痕已写）
+        log.warning(f"[self-loop-clear] log_audit failed seq={seq}: {e}")
+
+
+def _finalize_self_loop_clear(seq: int, user: dict, reason: str) -> dict:
+    """重派成功后再执行受控清除（Spec-P1：不产生「已清除未重派」半完成态）。
+
+    调用方必须先完成权限/原因校验并确认重派真正成功（重放期间由一次性放行坐标通过
+    既有护栏），再进入本函数；失败路径不调用，故标记在重派失败时原样保留，无需补偿。
+    清除本身 best-effort：重派已成功，清除异常不能反转结果，只记日志，供 owner 重试。
+    """
+    _reason = (reason or "").strip()
+    if not _reason:
+        return {}
+    try:
+        evt = _load_event(seq)
+        if not evt:
+            return {}
+        info = _self_loop_block_info(evt)
+        if not info.get("blocked"):
+            return {}
+        if not _user_can_manage_event_repo(user, evt.get("repo_key", "") or ""):
+            log.warning(f"[self-loop-clear] seq={seq} post-dispatch permission lost, skip clear")
+            return {}
+        counts = _clear_self_loop_markers(evt, info)
+        _audit_self_loop_clear(evt.get("repo_key", "") or "", seq, user, _reason, counts)
+        log.info(f"[redispatch] seq={seq} self-loop marker cleared after redispatch "
+                 f"by {user.get('username', '') or user.get('id', '')}: {counts}")
+        return counts
+    except Exception as e:  # noqa: BLE001 - 重派已成功，清除失败不得反转结果
+        log.warning(f"[self-loop-clear] seq={seq} post-dispatch clear failed: {e}")
+        return {}
 
 
 @router.get("/detail/{seq}", operation_id="events_detail", summary="Event detail (result/log)", description="Event detail with payload/agent_logs/result for a seq.")
@@ -615,6 +862,26 @@ def get_event_detail(seq: int, user: dict = Depends(get_current_user_or_api_key)
     result["engine_model"] = _ms.get("model", "")
     result["engine_model_source"] = _ms.get("source", "unknown")
     result["engine_models"] = _ms.get("models", [])
+
+    # Issue #4965：自循环拦截状态 + owner 自助清除入口（前端按 allowed 渲染，
+    # 后端重派时仍做服务端强校验，前端仅做展示控制）。
+    try:
+        _ss_evt = {
+            "seq": row[0], "repo_key": row[1] or "", "issue_id": row[2] or "",
+            "event_type": row[3] or "", "payload": payload,
+        }
+        _ss_block = _self_loop_block_info(_ss_evt)
+        result["self_loop_blocked"] = bool(_ss_block.get("blocked"))
+        result["self_loop_reason"] = _ss_block.get("reason", "") or ""
+        result["self_service"] = _self_service_detail(seq, _ss_evt, user, _ss_block)
+    except Exception as _ss_e:  # noqa: BLE001 - 展示信息失败不影响详情主流程
+        log.warning(f"[self-loop-clear] detail self_service assemble failed seq={seq}: {_ss_e}")
+        result["self_loop_blocked"] = False
+        result["self_loop_reason"] = ""
+        result["self_service"] = {
+            "action": _SELF_SERVICE_ACTION, "event_seq": seq, "allowed": False,
+            "blocked": False, "reason_code": "", "requires_reason": True,
+        }
 
     return result
 
@@ -1257,9 +1524,25 @@ def _emit_redispatch_plugin_event(bus, event, *, seq: int, task_id: str = "",
     return True
 
 
-def _run_redispatch(seq: int, *, local_only: bool, user: dict, skip_debounce: bool):
-    """重派公共执行体（公共路由 / 内部通道共用）：回放 → 执行 → 单点审计 + 单点日志。"""
-    if not skip_debounce:
+class RedispatchBody(BaseModel):
+    """Issue #4965：重派可选请求体。
+
+    clear_self_loop=True 表示调用方要求执行「owner 受控清除自循环标记并重派」；
+    reason 为该动作的必填原因（写审计）。不传 body 时保持既有重派语义。
+    """
+    clear_self_loop: bool = False
+    reason: str = ""
+
+
+def _run_redispatch(seq: int, *, local_only: bool, user: dict, skip_debounce: bool,
+                    clear_self_loop: bool = False, reason: str = ""):
+    """重派公共执行体（公共路由 / 内部通道共用）：回放 → 执行 → 单点审计 + 单点日志。
+
+    Issue #4965：受控清除并重派（clear_self_loop=True）必须跳过 30s 回放缓存——否则
+    普通重派刚被 409 拦截并写入回放缓存，owner 30s 内的清除请求会直接回放旧 409，
+    清除分支根本执行不到。清除动作也不写回放缓存，避免把 409/403 结论缓存给后续调用。
+    """
+    if not skip_debounce and not clear_self_loop:
         _replay = _redispatch_replay_lookup(seq, local_only=local_only)
         if _replay:
             _code, _body = _replay
@@ -1269,15 +1552,22 @@ def _run_redispatch(seq: int, *, local_only: bool, user: dict, skip_debounce: bo
     _repo_key = ""
     try:
         _repo_key = _redispatch_audit_repo_key(seq)
-        _result = _redispatch_event(seq=seq, local_only=local_only, user=user,
-                                    skip_debounce=skip_debounce)
+        if clear_self_loop:
+            _result = _redispatch_event(seq=seq, local_only=local_only, user=user,
+                                        skip_debounce=True, clear_self_loop=True,
+                                        reason=reason)
+        else:
+            # 兼容既有内部调用/测试替身：普通重派保持原调用签名（不传清除参数）。
+            _result = _redispatch_event(seq=seq, local_only=local_only, user=user,
+                                        skip_debounce=skip_debounce)
     except HTTPException as _he:
         _detail = _he.detail
         _audit_admin_action(_repo_key or _redispatch_audit_repo_key(seq), seq,
                             "redispatch_failed", user,
                             error=str(_detail)[:200],
                             extra=_redispatch_audit_fields(_detail))
-        if _he.status_code in _REDISPATCH_REPLAY_STATUSES and not skip_debounce:
+        if (_he.status_code in _REDISPATCH_REPLAY_STATUSES and not skip_debounce
+                and not clear_self_loop):
             _redispatch_replay_store(seq, _he.status_code, _detail, local_only=local_only)
             _redispatch_log_failure(seq, _detail)
         raise
@@ -1288,22 +1578,29 @@ def _run_redispatch(seq: int, *, local_only: bool, user: dict, skip_debounce: bo
                             "redispatch_failed", user,
                             error=str(_detail["message"])[:200],
                             extra=_redispatch_audit_fields(_detail))
-        if not skip_debounce:
+        if not skip_debounce and not clear_self_loop:
             _redispatch_replay_store(seq, 500, _detail, local_only=local_only)
             _redispatch_log_failure(seq, _detail)
         # 转成 HTTPException：避免裸异常冒泡到 ASGI 再落一条无 seq 的 error 行（幽灵双写）。
         raise HTTPException(status_code=500, detail=_detail) from _e
+    # Issue #4965（Spec-P1）：重派真正成功后才清除自循环标记并写审计，避免
+    # 「已清除未重派」半完成态；重派失败在上一段已 raise，标记保持原样。
+    if clear_self_loop:
+        _cleared = _finalize_self_loop_clear(seq, user, reason)
+        if _cleared and isinstance(_result, dict):
+            _result = {**_result, "self_loop_cleared": _cleared}
     _audit_admin_action(_repo_key or _redispatch_audit_repo_key(seq), seq,
                         "redispatch", user,
                         task_id=str((_result or {}).get("task_id") or ""),
                         extra={"dispatch": "ok"})
-    if not skip_debounce:
+    if not skip_debounce and not clear_self_loop:
         _redispatch_replay_store(seq, 200, _result, local_only=local_only)
     return _result
 
 
 @router.post("/{seq}/redispatch", operation_id="events_redispatch", summary="Redispatch event", description="Manually redispatches an event task (for tasks stuck running>10min or failed). Non-terminal tasks are requeued; terminal/missing tasks are marked failed and re-enqueued. local_only forces the original runtime.")
-def redispatch_event(seq: int, local_only: bool = False, user: dict = Depends(require_no_session_token)):
+def redispatch_event(seq: int, local_only: bool = False, body: RedispatchBody | None = None,
+                     user: dict = Depends(require_no_session_token)):
     """手动重新派发事件任务（卡死 running>10min / failed 时人工收敛）。
 
     见 event-redispatch-design.md §4.1.2：
@@ -1319,7 +1616,10 @@ def redispatch_event(seq: int, local_only: bool = False, user: dict = Depends(re
     Issue #4345：失败审计记 redispatch_failed + dispatch=failed（附 reason/
     candidate_base_url），成功仅在真正派发成功时记 dispatch=ok；失败日志单点 emit。
     """
-    return _run_redispatch(seq, local_only=local_only, user=user, skip_debounce=False)
+    return _run_redispatch(
+        seq, local_only=local_only, user=user, skip_debounce=False,
+        clear_self_loop=bool(getattr(body, "clear_self_loop", False)),
+        reason=str(getattr(body, "reason", "") or ""))
 
 
 def redispatch_event_internal(seq: int, user: dict):
@@ -1535,7 +1835,8 @@ def _build_enqueue_kwargs(old: dict, *, runtime_id: int, cwd: str, env_extra,
     )
 
 def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
-                      skip_debounce: bool = False):
+                      skip_debounce: bool = False, clear_self_loop: bool = False,
+                      reason: str = ""):
     """重派实现（公共路由 redispatch_event 与内部通道 redispatch_event_internal 共用）。
 
     skip_debounce=True 只允许服务内调用传入（takeover abort 的原子重派）；HTTP 路径恒为 False。
@@ -1603,42 +1904,42 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
     # 正常重派。S29-G3 修正：留痕表无保留期（永久），补 outbound_ledger_hit 后该守卫不再
     # 受台账 30 天保留期约束——路径 B 用户身份回声（bot 名单拦不住）30 天后也无法经人工
     # 重派复活）；② 台账命中（该事件内容是我们代发的，30 天内）。任一命中 → 409 拒绝。
-    try:
-        _evt_type = evt.get("event_type", "") or ""
-        if _evt_type in ("issue_comment", "note_hook_pr", "issue_opened", "issue_updated",
-                         "issue_closed", "issue_reopened", "issue_assigned", "issue_labeled"):
-            from src.kernel.session_manager import db_lock as _dbl
-            _db = _rt_db
-            with _dbl:
-                _c = _db.cursor()
-                _c.execute("SELECT reason FROM event_skipped WHERE repo_key=? AND issue_id=? "
-                           "AND event_type=? AND reason IN ('self_loop','self_loop_path_b','outbound_ledger_hit') LIMIT 1",
-                           (evt.get("repo_key", "") or "", evt.get("issue_id", "") or "", _evt_type))
-                _blocked = _c.fetchone()
-            if _blocked:
-                raise HTTPException(status_code=409, detail={"code": 409,
-                    "message": "事件曾被自循环检测拦截（" + _blocked[0] + "），重派需管理台人工处置"})
-            _pl = evt.get("payload") or {}
-            if isinstance(_pl, str):
-                try:
-                    import json as _pj
-                    _pl = _pj.loads(_pl)
-                except Exception:
-                    _pl = {}
-            if isinstance(_pl, dict) and not _pl.get("_grape_internal_trigger"):
-                from src.kernel.repo_key import parse_repo_key
-                from src.kernel.outbound_ledger import is_our_outbound, extract_event_content_id, content_hash_md5
-                _prov = parse_repo_key(evt.get("repo_key", "") or "")[0]
-                _cid = extract_event_content_id(_prov, _pl)
-                _ct = ("issue" if _evt_type == "issue_opened" else
-                       "issue_edit" if _evt_type == "issue_updated" else "issue_comment")
-                if _cid and is_our_outbound(_prov, evt.get("repo_key", ""), _ct, _cid):
-                    raise HTTPException(status_code=409, detail={"code": 409,
-                        "message": "事件内容为系统代发（台账命中），重派会复活自循环，已拒绝"})
-    except HTTPException:
-        raise
-    except Exception as _e:
-        log.warning(f"[redispatch] ledger/skip check failed (allow-through): {_e}")
+    #
+    # Issue #4965：拦截判定本身不变；只是在拦截命中时提供 owner/维护者的受控清除分支
+    # （clear_self_loop=True + 必填 reason + 仓库 owner/维护者强校验）。被拦事件无 agent_task，
+    # 重派只能走 no-task 的 run_pipeline(replay=True)，故向本次重放传一次性放行坐标打破
+    # 「清除等重派成功 / 重派等清除标记」死锁（详见 _self_loop_replay_bypass）；重派成功后
+    # 再由 _run_redispatch 调 _finalize_self_loop_clear 清除标记并写审计（失败路径不删标记，
+    # 无需补偿，避免「已清除未重派」半完成态）。
+    # 未携带清除意图的调用仍按原行为 409 拒绝，并在错误体携带自助入口标识。
+    _blk = _self_loop_block_info(evt)
+    # 仅在「确实被拦截 + owner/维护者校验通过 + 原因非空」时才授予一次性放行；
+    # 未拦截事件即使携带 clear_self_loop 也不放行（否则普通仓库成员可借清除参数
+    # 绕过重放期间的 self-loop/marker 护栏）。
+    _clear_authorized = False
+    if _blk.get("blocked"):
+        _self_service = _self_service_detail(seq, evt, user, _blk)
+        if clear_self_loop:
+            if not _self_service.get("allowed"):
+                raise HTTPException(status_code=403, detail={
+                    "code": 403, "error_code": "repo_role_required",
+                    "message": "仅该事件所属仓库的 owner/维护者可清除自循环标记并重派",
+                    "self_service": _self_service,
+                })
+            if not (reason or "").strip():
+                raise HTTPException(status_code=400, detail={
+                    "code": 400, "error_code": "reason_required",
+                    "message": "清除自循环标记前必须填写原因",
+                    "self_service": _self_service,
+                })
+            _clear_authorized = True
+        else:
+            _msg = ("事件曾被自循环检测拦截（" + (_blk.get("reason") or "") + "），重派需管理台人工处置"
+                    if _blk.get("source") == "event_skipped" else
+                    "事件内容为系统代发（台账命中），重派会复活自循环，已拒绝")
+            raise HTTPException(status_code=409, detail={
+                "code": 409, "message": _msg, "self_service": _self_service,
+            })
 
     # 1.0b）Issue #4088：评论族事件重派的派发幂等守卫——(repo, agent, comment_id)
     # 命中且 event_seq 不同（跨 seq 重放）→ 拒绝重派并回显命中事件 seq（该评论
@@ -1662,7 +1963,7 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
                 from src.kernel.outbound_ledger import extract_event_content_id as _xid4088
                 from src.api.event_store import comment_dispatch_guard_allows_redispatch
                 _prov4088 = _prk4088(evt.get("repo_key", "") or "")[0]
-                _cid4088 = extract_event_content_id(_prov4088, _pl_4088)
+                _cid4088 = _xid4088(_prov4088, _pl_4088)
                 if _cid4088:
                     _gate4088 = comment_dispatch_guard_allows_redispatch(
                         evt.get("repo_key", "") or "",
@@ -2550,7 +2851,9 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
                 _header = _header_map.get(_event_type, _event_type)
                 _rp_result = _rp(_fake_raw, {"X-GitCode-Event": _header},
                                  account=evt.get("account", ""), repo_key_override=evt.get("repo_key", ""),
-                                 replay=True)
+                                 replay=True,
+                                 self_loop_clear_bypass=(
+                                     _self_loop_replay_bypass(evt) if _clear_authorized else None))
                 if _rp_result.get("ok"):
                     log.info(f"[redispatch] seq={seq} re-run_pipeline ok, new seq={_rp_result.get('seq')}")
                     # Issue #600：原事件标记 cancelled（被新事件接管，非失败态）
