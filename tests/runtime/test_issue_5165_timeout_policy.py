@@ -452,6 +452,22 @@ class TestTimeoutAttribution:
         assert "tier=max" in msg
         assert "overridden_by_env" not in msg
 
+    def test_failure_message_no_tag_when_config_equals_env_value(self):
+        """第6轮 CS1-14：配置胜出且数值恰等于部署 env 时也不得误标。"""
+        msg = tp.build_timeout_failure_message(
+            {"skill": "custom-x", "agent_type": "coding"}, 3600,
+            cfg={"per_skill": {"custom-x": 3600}},
+            env={"RUNTIME_TASK_TIMEOUT": "3600"})
+        assert "overridden_by_env" not in msg
+
+    def test_failure_message_tags_env_when_task_env_invalid(self):
+        """第6轮 CS1-14：任务 env 非法、进程 env 实际胜出时仍要标出。"""
+        msg = tp.build_timeout_failure_message(
+            {"skill": "custom-x", "agent_type": "coding",
+             "env": {"RUNTIME_TASK_TIMEOUT": "abc"}}, 3600,
+            env={"RUNTIME_TASK_TIMEOUT": "3600"})
+        assert "overridden_by_env=RUNTIME_TASK_TIMEOUT" in msg
+
 
 # ── AC5：超时收尾 progress_snapshot ───────────────────────────
 
