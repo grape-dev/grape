@@ -2,6 +2,7 @@
 
 RED→GREEN 覆盖：
 - 上游收口层跟随一次且原样重放（method/body/头），同源带 token、异域不外带；
+- 303 写请求不重放（RFC 7231 §6.4.4），仅 GET/HEAD 跟随；308/PATCH 覆盖；
 - 仅跟随一次（第二次 3xx 不跟随，防循环）；
 - GitLab 方言「带 token 不跟随」零回归；
 - repo_manager 从 Location 落点解析规范 owner/repo（含 /repositories/{id} 落点）；
@@ -14,6 +15,7 @@ RED→GREEN 覆盖：
 from __future__ import annotations
 
 import json
+import sys
 import threading
 import urllib.error
 import urllib.request
@@ -119,6 +121,19 @@ def echo_server():
                 if path.startswith("/redirect/loop/second"):
                     self._send(307, {}, location="/redirect/loop/third")
                     return
+                if path.startswith("/redirect/see-other"):
+                    # 303：原请求已被上游处理，写请求不得重放（RFC 7231 §6.4.4）
+                    self._send(303, {}, location="/sink/after303")
+                    return
+                if path.startswith("/sink/after303"):
+                    self._send(200, {"ok": True})
+                    return
+                if path.startswith("/redirect/perm-308"):
+                    self._send(308, {}, location="/sink/after308")
+                    return
+                if path.startswith("/sink/after308"):
+                    self._send(200, {"ok": True})
+                    return
                 if path.startswith("/redirect/nolocation"):
                     # 3xx 无 Location：不可跟随
                     self._send(307, {"message": "moved"})
@@ -200,6 +215,15 @@ def _post(url: str, body: dict, token: str = "t0ken") -> tuple[dict, str]:
         return json.loads(resp.read().decode()), resp.geturl()
 
 
+def _request(method: str, url: str, body: "dict | None" = None,
+             token: str = "t0ken") -> tuple[dict, str]:
+    headers = {"Content-Type": "application/json", "Authorization": f"Bearer {token}"}
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    with upstream_http.open_with_policy(req, timeout=10) as resp:
+        return json.loads(resp.read().decode()), resp.geturl()
+
+
 # ---------- 上游收口层：跟随一次 + 重放同一请求 ----------
 
 
@@ -232,6 +256,53 @@ def test_301_post_keeps_method_and_body(echo_server):
     assert payload["id"] == 2
     assert final_url.endswith("/repos/Sinkear/NewRepo/issues/2/comments")
     assert recorder.last()["method"] == "POST"
+
+
+@pytest.mark.parametrize("method", ["POST", "PUT", "PATCH", "DELETE"])
+def test_303_write_request_is_not_replayed(echo_server, method):
+    """T5b：303 表示原请求已被上游处理（RFC 7231 §6.4.4），写请求不得重放。
+
+    重放 POST/PUT/PATCH/DELETE = 二次提交写操作，故落点必须零请求、以 HTTPError 303 上抛。
+    """
+    base, recorder = echo_server
+    with pytest.raises(urllib.error.HTTPError) as ei:
+        _request(method, f"{base}/redirect/see-other", {"x": 1})
+    assert ei.value.code == 303
+    assert not [h for h in recorder.hits if h["path"].startswith("/sink/after303")], \
+        f"{method} 被重放到 303 落点（重复提交）: {recorder.hits}"
+
+
+def test_303_get_is_followed_without_body(echo_server):
+    """T5c：GET 的 303 按原方法跟随一次（无 body，不构成二次写）。"""
+    base, recorder = echo_server
+    payload, final_url = _request("GET", f"{base}/redirect/see-other")
+    assert payload == {"ok": True}
+    assert final_url.endswith("/sink/after303")
+    assert recorder.last()["method"] == "GET"
+    assert recorder.last()["body"] == ""
+
+
+@pytest.mark.skipif(sys.version_info < (3, 11),
+                    reason="stdlib HTTPRedirectHandler.http_error_308 于 Python 3.11 引入")
+def test_308_post_keeps_method_and_body(echo_server):
+    """T5d：308 POST 与 307 同口径——重放同一 method/body（3.11+ 才派发到 redirect_request）。"""
+    base, recorder = echo_server
+    payload, final_url = _request("POST", f"{base}/redirect/perm-308", {"n": 308})
+    assert payload == {"ok": True}
+    assert final_url.endswith("/sink/after308")
+    assert recorder.last()["method"] == "POST"
+    assert json.loads(recorder.last()["body"]) == {"n": 308}
+
+
+def test_307_patch_is_replayed_with_method_and_body(echo_server):
+    """T5e：PATCH 走同一代码路径——307 后仍是 PATCH + 原 body（此前无用例）。"""
+    base, recorder = echo_server
+    payload, final_url = _request(
+        "PATCH", f"{base}/repos/Sinkear/FlowLoop/issues/1/comments", {"body": "edit"})
+    assert payload["id"] == 1
+    assert final_url.endswith("/repositories/1445031888/issues/1/comments")
+    assert recorder.last()["method"] == "PATCH"
+    assert json.loads(recorder.last()["body"]) == {"body": "edit"}
 
 
 def test_cross_origin_redirect_is_not_followed(echo_server, other_origin_server):

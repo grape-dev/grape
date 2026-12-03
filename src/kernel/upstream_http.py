@@ -15,9 +15,14 @@ Issue #5407（仓库改名 307/308）：
 
 3. **跟随一次 + 重放同一请求**：urllib 默认语义对 307/308 的 POST 直接抛 `HTTPError`，
    301/302 的 POST 又会降级成 GET（丢 body）——仓库改名后写操作（评论/建单/推送）因此
-   全链路断流。允许跟随的方言族改由 `_FollowOnceRedirect` 处理：301/302/303/307/308
-   一律按**原 method + 原 body + 原请求头**重放（有意偏离 RFC 的 GET 降级：改名重定向
+   全链路断流。允许跟随的方言族改由 `_FollowOnceRedirect` 处理：301/302/307/308
+   按**原 method + 原 body + 原请求头**重放（有意偏离 RFC 的 GET 降级：改名重定向
    只表达「资源换了地址」，不代表方法可以改变）。
+   **303 例外**：RFC 7231 §6.4.4 的 303 表示「原请求已被上游受理并处理」，写请求
+   （POST/PUT/PATCH/DELETE）再重放等于二次提交，故一律不跟随（`HTTPError` 上抛，
+   调用方出可操作错误）；只有 GET/HEAD 的 303 才按原方法跟随一次。
+   备注：308 依赖解释器 `HTTPRedirectHandler.http_error_308`（Python ≥3.11 提供；
+   3.10 无此方法，308 仍以 `HTTPError` 上抛）——部署镜像 3.12 可用。
 4. **仅跟随一次、仅同源**：请求带 `_grape_redirect_hops` 标记，已跟过一次再遇 3xx 即不
    跟随（防循环，交调用方出可操作提示）；跨域落点一律不跟随（Out of Scope），
    `strip_credentials` 作为二道防线保证即便跟随也不外带 `Authorization`/`PRIVATE-TOKEN`/`Cookie`。
@@ -112,9 +117,11 @@ def location_of(headers) -> str:
 
 
 class _FollowOnceRedirect(urllib.request.HTTPRedirectHandler):
-    """301/302/303/307/308：原样重放一次，仅同源（Issue #5407）。
+    """301/302/307/308 原样重放一次，仅同源（Issue #5407）。
 
     - method / body / 请求头全部保留（含同源 `Authorization`）；
+    - **303 不重放写请求**（RFC 7231 §6.4.4：原请求已处理，重放 POST = 二次提交）；
+      只有 GET/HEAD 的 303 按原方法跟随；
     - 每条链只跟一次（`_grape_redirect_hops` 标记），第二次 3xx 返回 None →
       urllib 抛 `HTTPError`，由调用方按「仓库可能已改名」给出可操作提示；
     - 跨域落点不跟随（Out of Scope）：同样返回 None 上抛，绝不把 token 带去异域。
@@ -126,6 +133,13 @@ class _FollowOnceRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: D102
         if not is_redirect_code(code):
             return None
+        if int(code) == 303:
+            _method = str(req.get_method() or "GET").upper()
+            if _method not in ("GET", "HEAD"):
+                # 303 = 「原请求已处理、结果在 Location」：写请求重放会重复提交
+                log.warning("upstream_http: 303 on %s not replayed "
+                            "(request already processed upstream)", _method)
+                return None
         if int(getattr(req, "_grape_redirect_hops", 0) or 0) >= 1:
             # 已跟过一次：不再跟随（防循环 / 防多跳链）
             return None
