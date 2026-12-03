@@ -2587,15 +2587,22 @@ def _backfill_platform_bot(provider: str, *, token: str = "", username: str = ""
             if row is None:
                 return
             changed = False
+            _seeded = []
             if token and not (getattr(row, "bot_token_enc", "") or ""):
                 row.bot_token_enc = _encrypt_repo_secret(token)
                 row.bot_token_status = "unknown"
                 changed = True
+                _seeded.append("token")
             if username and not (getattr(row, "bot_username", "") or ""):
                 row.bot_username = username
                 changed = True
+                _seeded.append("username")
             if changed:
                 s.commit()
+                # 读路径隐式写：留一行可归因记录（值本身不落日志，只记字段名），
+                # 排障时不会看到「来源不明的平台行变更」。
+                log.info(f"_backfill_platform_bot({provider}): seeded {','.join(_seeded)} "
+                         f"from legacy source into the platform row")
         _global_bot_cache.pop(("platform_bot", provider), None)
     except Exception as e:  # noqa: BLE001 - 回填失败不应阻断业务读取
         log.warning(f"_backfill_platform_bot({provider}) failed: {e}")

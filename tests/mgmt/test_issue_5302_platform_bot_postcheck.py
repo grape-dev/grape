@@ -114,3 +114,45 @@ def test_backfill_is_idempotent_and_keeps_existing_values(conn):
 
     assert row == ("gitee_bot", "enc:v1:kid:nonce:cipher")
     assert first == second
+
+
+def test_backfill_platform_bot_logs_seeded_fields(monkeypatch, caplog):
+    """读路径隐式写平台行时必须留一行可归因日志（架构守护 PR #2854 I2）。"""
+    import logging
+
+    import sqlalchemy.orm as sa_orm
+
+    import src.kernel.persistence.engine as engine_mod
+    import src.kernel.persistence.repositories_platform_object as repo_mod
+    from src.domains.mgmt.user import db as udb
+
+    class _Row:
+        bot_token_enc = ""
+        bot_username = ""
+        bot_token_status = ""
+
+    class _Session:
+        def __init__(self, *args, **kwargs):
+            self.committed = False
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def commit(self):
+            self.committed = True
+
+    monkeypatch.setattr(sa_orm, "Session", _Session)
+    monkeypatch.setattr(engine_mod, "get_domain_engine", lambda domain: object())
+    monkeypatch.setattr(repo_mod.RepoPlatformRepo, "get", staticmethod(lambda s, provider: _Row()))
+    monkeypatch.setattr(udb, "_encrypt_repo_secret", lambda value: "enc")
+    udb._global_bot_cache.clear()
+
+    with caplog.at_level(logging.INFO):
+        udb._backfill_platform_bot("gitee", token="tok-value", username="gitee_bot")
+
+    messages = [r.getMessage() for r in caplog.records]
+    assert any("seeded token,username" in m for m in messages), messages
+    assert not any("tok-value" in m for m in messages), messages
