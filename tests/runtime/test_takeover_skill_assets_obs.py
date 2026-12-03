@@ -187,3 +187,56 @@ def test_warn_once_deduplicates():
     takeover._warn_once(warnings, "skill_files_skipped")
     takeover._warn_once(warnings, "skill_files_rejected")
     assert warnings == ["skill_files_skipped", "skill_files_rejected"]
+
+
+def _zip_with_dir_entry() -> bytes:
+    """带目录条目的技能 zip：条目 `qa-cli/references/` 只有 0 字节且以 / 结尾。"""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("qa-cli/", "")
+        zf.writestr("qa-cli/references/", "")
+        zf.writestr("qa-cli/SKILL.md", "# qa-cli\n")
+        zf.writestr("qa-cli/references/cli.md", "# cli\n")
+    return buf.getvalue()
+
+
+def test_zip_directory_entries_are_skipped(monkeypatch):
+    """CS8-02 整改：zip 目录条目不得被当成非法路径（误报 skill_files_rejected），
+
+    也不计入 SKILL_MAX_FILES 条数——删掉 `if info.is_dir(): continue` 本用例必须红。
+    """
+    import src.domains.runtime.storage as storage_mod
+    st = _FileStorage(payload=_zip_with_dir_entry())
+    monkeypatch.setattr(storage_mod, "get_skill_storage", lambda: st)
+    warnings = []
+    task = {"skill": "qa-cli",
+            "skill_files": json.dumps({"qa-cli": {"__obs_key__": "skills/qa-cli/qa-cli.zip"}})}
+    assets = takeover._skill_assets(task, {"id": "u1"}, warnings)
+    assert set(assets["files"]) == {"qa-cli/SKILL.md", "qa-cli/references/cli.md"}
+    assert "skill_files_rejected" not in warnings, warnings
+    assert "skill_files_skipped" not in warnings, warnings
+    assert assets["has_references"] is True
+    assert assets["references_verified"] is True
+
+    # 目录条目不计条数：上限 2 时真实文件刚好 2 条，不应触发截断
+    monkeypatch.setattr(takeover, "SKILL_MAX_FILES", 2)
+    warnings2 = []
+    takeover._skill_assets(task, {"id": "u1"}, warnings2)
+    assert "skill_files_truncated" not in warnings2, warnings2
+
+
+def test_zip_url_only_assets_are_marked_unverified(monkeypatch):
+    """I-3 整改：只拿到 zip_url、包内没解析出文件时，references 必须显式标「未核验」。"""
+    import src.domains.runtime.storage as storage_mod
+    st = _FileStorage(ok=False)  # temporary_url 可用，但 read_file 失败 → 无文件
+    monkeypatch.setattr(storage_mod, "get_skill_storage", lambda: st)
+    warnings = []
+    task = {"skill": "qa-cli",
+            "skill_files": json.dumps({"qa-cli": {"__obs_key__": "skills/qa-cli/qa-cli.zip"}})}
+    assets = takeover._skill_assets(task, {"id": "u1"}, warnings)
+    assert assets["mode"] == "zip"
+    assert assets["zip_url"] == "https://obs.example/qa-cli.zip?sig=x"
+    assert assets["has_references"] is True  # 旧行为保留：worker 仍需下载 zip
+    assert assets["references_verified"] is False
+    assert "skill_references_unverified" in warnings
+    assert "skill_obs_read_failed" in warnings
