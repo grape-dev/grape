@@ -34,12 +34,14 @@ def _rules():
 
 
 def _rule_block(alert):
-    """取规则原文块（含其上方注释），供注释口径断言。"""
+    """取规则原文块（含其上方整段连续注释），供注释口径断言。"""
     raw = open(ALERTS, encoding="utf-8").read()
-    start = raw.rfind("#", 0, raw.index(f"- alert: {alert}"))
-    end = raw.find("\n      - alert:", raw.index(f"- alert: {alert}"))
-    block = raw[start:] if start >= 0 else raw[raw.index(f"- alert: {alert}"):]
-    return block if end < 0 else block[:end - start]
+    lines = raw.splitlines(keepends=True)
+    idx = next(i for i, ln in enumerate(lines) if f"- alert: {alert}" in ln)
+    start = idx
+    while start > 0 and lines[start - 1].lstrip().startswith("#"):
+        start -= 1
+    return "".join(lines[start:idx + 1])
 
 
 def _dashboard_target_exprs(title):
@@ -108,6 +110,24 @@ class TestDashboardQueries:
         assert exprs["A"] == 'max by (source)(grape_task_queued{env=~"$env"})', exprs["A"]
         assert exprs["B"] == 'max by (source)(grape_task_running{env=~"$env"})', exprs["B"]
         assert exprs["C"] == 'max by (source)(grape_task_stuck{env=~"$env"})', exprs["C"]
+
+    def test_all_rule_exprs_and_dashboard_queries_are_valid_promql(self):
+        """PromQL 语法校验（promtool 不可用环境下的结构化兜底；QA/SRE 可用 promtool 复核）。
+
+        dashboard 表达式中的 Grafana 变量 $env 用占位值替换后解析。
+        """
+        promql_parser = pytest.importorskip("promql_parser")
+        yaml_mod = pytest.importorskip("yaml")
+        with open(ALERTS, encoding="utf-8") as f:
+            for g in yaml_mod.safe_load(f)["groups"]:
+                for r in g["rules"]:
+                    promql_parser.parse(r["expr"])
+        with open(DASHBOARD, encoding="utf-8") as f:
+            for panel in json.load(f).get("panels", []):
+                for t in panel.get("targets", []):
+                    expr = (t.get("expr") or "").replace("$env", "placeholder")
+                    if expr:
+                        promql_parser.parse(expr)
 
     def test_dashboard_json_and_alerts_yaml_parse(self):
         pytest.importorskip("yaml")
