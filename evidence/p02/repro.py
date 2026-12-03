@@ -25,15 +25,15 @@ A1_PLUGIN_JSON = {
     "name": "ev5430-a1-demo",
     "version": "1.0.0",
     "description": "A1 creator 产出示例",
-    "display_name": "A1 演示插件",
-    "author": "plugin-creator",
-    "category": "product-integration",
+    # A1 schema（contracts/plugin.schema.json）additionalProperties=false：
+    # display_name/author/category 不是合法字段，creator 不应产出（QA 复审判断项③）
     "compat": {"engines": ["dsh"]},
     "adapters": [{
         "id": "http-api",
         "transport": "http",
         "url": "https://api.example.com/v1",
-        "compat": {"engines": ["dsh"]},
+        "compat": {"engines": ["opencode", "codearts", "hermes",
+                               "codex", "dsh", "hwcloud"]},
     }],
     "commands": [
         {"name": "search", "adapters": ["http-api"]},
@@ -75,12 +75,15 @@ def main() -> int:
                  manifest.get("name") == A1_PLUGIN_JSON["name"]
                  and manifest.get("version") == A1_PLUGIN_JSON["version"],
                  f"{manifest.get('name')}@{manifest.get('version')}")
-        ev.check("display_name/author 直映",
-                 manifest.get("display_name") == A1_PLUGIN_JSON["display_name"]
-                 and manifest.get("author") == A1_PLUGIN_JSON["author"],
-                 f"{manifest.get('display_name')} / {manifest.get('author')}")
+        ev.check("display_name 回落 name / author 空（A1 无这两字段）",
+                 manifest.get("display_name") == A1_PLUGIN_JSON["name"]
+                 and manifest.get("author") == "",
+                 f"{manifest.get('display_name')} / {manifest.get('author')!r}")
+        from src.domains.mgmt.plugin_market.compat import map_category
         ev.check("category 映射六枚举 slug（product-integration→other）",
-                 manifest.get("category") == "other", f"category={manifest.get('category')!r}")
+                 map_category("product-integration") == "other"
+                 and manifest.get("category") == "other",
+                 f"category={manifest.get('category')!r}")
         ev.check("entry 由首个 http adapter 推导（rest + base_url）",
                  manifest.get("entry", {}).get("kind") == "rest"
                  and manifest.get("entry", {}).get("base_url") == "https://api.example.com/v1",
@@ -88,6 +91,16 @@ def main() -> int:
         ev.check("capabilities.tools 由 commands[].name 推导",
                  manifest.get("capabilities", {}).get("tools") == ["search", "fetch"],
                  f"tools={manifest.get('capabilities', {}).get('tools')!r}")
+        # Issue #5430 QA 复审判断项②：派生 B1 只是卡片投影，详情透出 A1 原文
+        pj = d.json().get("plugin_json") or ""
+        try:
+            pj_obj = json.loads(pj)
+        except Exception:
+            pj_obj = {}
+        ev.check("市场详情透出 A1 plugin.json（credentials/adapters 完整）",
+                 pj_obj.get("credentials") == A1_PLUGIN_JSON["credentials"]
+                 and pj_obj.get("adapters") == A1_PLUGIN_JSON["adapters"],
+                 f"plugin_json.credentials={pj_obj.get('credentials')!r}")
 
         # 3) 存储包内含派生 manifest.json
         from src.kernel.session_manager import db, db_lock

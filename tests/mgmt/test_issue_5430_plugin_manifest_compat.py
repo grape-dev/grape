@@ -53,6 +53,12 @@ def teardown_module():
             (str(_uid["id"]),)).fetchall()]
         db.execute("DELETE FROM grape_t_plugin WHERE scope='user' AND owner_id=?",
                    (str(_uid["id"]),))
+        # repo scope 回归用例（TestRepoScopeDerivedSourceGate）清理
+        names += [r[0] for r in db.execute(
+            "SELECT name FROM grape_t_plugin WHERE scope='repo' "
+            "AND owner_id LIKE ?", ("%i5430-repo%",)).fetchall()]
+        db.execute("DELETE FROM grape_t_plugin WHERE scope='repo' "
+                   "AND owner_id LIKE ?", ("%i5430-repo%",))
         for n in names:
             db.execute("DELETE FROM grape_t_plugin_registry WHERE name=?", (n,))
         db.execute("DELETE FROM grape_t_plugin_registry WHERE name LIKE 'i5430-%'")
@@ -126,20 +132,24 @@ def _make_fake_storage(storage_mod):
 
 
 def _a1_plugin_json(name: str = "i5430-a1-demo", **overrides) -> dict:
-    """A1 plugin.json（creator 权威产出形态）。"""
+    """A1 plugin.json（creator 权威产出形态）。
+
+    严格遵循 contracts/plugin.schema.json：顶层 additionalProperties=false，
+    不含 display_name/author/category（QA 复审：旧夹具含 schema 禁止字段会
+    掩盖非法 A1）；http adapter 的 compat.engines 须为全 6 引擎（schema
+    allOf：cli/http/script minItems 6）。
+    """
     manifest = {
         "name": name,
         "version": "1.0.0",
         "description": "A1 插件描述",
-        "display_name": "A1 演示插件",
-        "author": "plugin-creator",
-        "category": "product-integration",
         "compat": {"engines": ["dsh"]},
         "adapters": [{
             "id": "http-api",
             "transport": "http",
             "url": "https://api.example.com/v1",
-            "compat": {"engines": ["dsh"]},
+            "compat": {"engines": ["opencode", "codearts", "hermes",
+                                   "codex", "dsh", "hwcloud"]},
         }],
         "commands": [
             {"name": "search", "adapters": ["http-api"]},
@@ -203,13 +213,13 @@ class TestUploadA1OnlyDerivesB1:
 
         m = _detail_manifest(body["plugin_id"])
         assert m["schema_version"] == "1.0"
-        # 直映字段
+        # 直映字段（A1 schema 不含 display_name/author：展示名回落 name，作者空）
         assert m["name"] == a1["name"]
         assert m["version"] == a1["version"]
-        assert m["display_name"] == a1["display_name"]
+        assert m["display_name"] == a1["name"]
         assert m["description"] == a1["description"]
-        assert m["author"] == a1["author"]
-        # category 映射到 B1 六枚举 slug
+        assert m["author"] == ""
+        # A1 无 category 字段 → B1 默认 other
         assert m["category"] == "other"
         # entry 由首个 http adapter 推导
         assert m["entry"]["kind"] == "rest"
@@ -217,8 +227,14 @@ class TestUploadA1OnlyDerivesB1:
         # capabilities.tools 由 commands[].name 推导
         assert m["capabilities"]["tools"] == ["search", "fetch"]
 
+        # Issue #5430 QA 复审判断项②：派生 B1 只是卡片投影，A1 原文随详情透出
+        detail_body = client.get(f"/api/plugins/by-id/{body['plugin_id']}",
+                                 headers=_headers).json()
+        assert json.loads(detail_body["plugin_json"])["credentials"] == a1["credentials"]
+        assert json.loads(detail_body["plugin_json"])["adapters"] == a1["adapters"]
+
     def test_derived_manifest_lands_in_package(self, _fake_storage):
-        a1 = _a1_plugin_json(name="i5430-a1-pack", display_name="打包派生")
+        a1 = _a1_plugin_json(name="i5430-a1-pack")
         zip_bytes = _zip({"plugin.json": json.dumps(a1, ensure_ascii=False),
                           "README.md": "# demo"}, root="i5430-a1-pack")
         r = _upload(zip_bytes)
@@ -234,7 +250,7 @@ class TestUploadA1OnlyDerivesB1:
             names = zf.namelist()
         assert "i5430-a1-pack/manifest.json" in names, names
         # 入库 manifest 与包内 manifest 同源（派生 B1）
-        assert json.loads(row[1])["display_name"] == "打包派生"
+        assert json.loads(row[1])["display_name"] == "i5430-a1-pack"
 
     @pytest.mark.parametrize("adapter,expected", [
         ({"id": "mcp-r", "transport": "mcp-remote", "url": "https://mcp.example.com/sse",
@@ -246,7 +262,9 @@ class TestUploadA1OnlyDerivesB1:
     ])
     def test_entry_derived_from_mcp_adapter(self, adapter, expected):
         name = f"i5430-{adapter['id']}"
-        a1 = _a1_plugin_json(name=name, adapters=[adapter])
+        a1 = _a1_plugin_json(
+            name=name, adapters=[adapter],
+            commands=[{"name": "ping", "adapters": [adapter["id"]]}])
         r = _upload(_zip({"plugin.json": json.dumps(a1)}, root=name))
         assert r.status_code == 200, r.text
         m = _detail_manifest(r.json()["plugin_id"])
@@ -260,7 +278,7 @@ class TestUploadThreeForms:
 
     def test_both_manifests_b1_wins(self):
         name = "i5430-both"
-        a1 = _a1_plugin_json(name=name, version="1.0.0", category="product-integration")
+        a1 = _a1_plugin_json(name=name, version="1.0.0")
         b1 = _b1_manifest(name=name, version="2.0.0",
                           display_name="显式 B1", category="dev-tools",
                           entry={"kind": "rest", "base_url": "https://b1.example.com"},
@@ -360,3 +378,95 @@ class TestInstallBundledSkillsDualForm:
         bundled = self._installed(name)["bundled_skills"]
         assert bundled == [{"skill_name": "i5430-bs-b", "display_name": "i5430-bs-b",
                             "description": "", "agent_type": ""}]
+
+
+class TestA1SchemaValidation:
+    """Issue #5430 QA 复审判断项①：A1 先过 contracts/plugin.schema.json，非法 400。"""
+
+    def test_missing_version_is_400_not_defaulted(self):
+        a1 = _a1_plugin_json(name="i5430-inv-nover")
+        a1.pop("version")
+        r = _upload(_zip({"plugin.json": json.dumps(a1)}, root="i5430-inv-nover"))
+        assert r.status_code == 400, r.text
+        detail = r.json()["detail"]
+        assert detail.get("error_code") == "PLUGIN_JSON_INVALID"
+        assert any("version" in e for e in detail.get("errors") or []), detail
+
+    def test_schema_forbidden_extra_field_is_400(self):
+        a1 = _a1_plugin_json(name="i5430-inv-extra")
+        a1["display_name"] = "schema 禁止字段"
+        r = _upload(_zip({"plugin.json": json.dumps(a1)}, root="i5430-inv-extra"))
+        assert r.status_code == 400, r.text
+        detail = r.json()["detail"]
+        assert detail.get("error_code") == "PLUGIN_JSON_INVALID"
+        assert any("display_name" in e for e in detail.get("errors") or []), detail
+
+    def test_malformed_plugin_json_is_400(self):
+        r = _upload(_zip({"plugin.json": "{not-json"}, root="i5430-inv-json"))
+        assert r.status_code == 400, r.text
+        assert r.json()["detail"].get("error_code") == "PLUGIN_JSON_INVALID"
+
+    def test_category_mapping_rule_unit(self):
+        """A1 schema 无 category：映射规则以纯函数 seam 单测锁死。"""
+        from src.domains.mgmt.plugin_market.compat import map_category
+        assert map_category("product-integration") == "other"
+        assert map_category("dev-tools") == "dev-tools"
+        assert map_category("unknown-category") == "other"
+        assert map_category(None) == "other"
+
+
+class TestRepoScopeDerivedSourceGate:
+    """Issue #5430 QA 复审阻断项：repo scope + source_ref 的 A1-only 包不得 409。
+
+    派生包必须用包内原始 plugin.json 与 HEAD plugin.json 比对（A1 字段），
+    不得拿派生 B1 投影（display_name/author/category/entry）比 HEAD A1。
+    """
+
+    REPO = "grape-dev/i5430-repo"
+    SHA = "a" * 40
+
+    def _repo_upload(self, zip_bytes: bytes, name: str):
+        return client.post(
+            "/api/plugins/upload",
+            files={"file": (f"{name}.zip", zip_bytes, "application/zip")},
+            data={"scope": "repo", "repo": self.REPO,
+                  "source_repo": "grape-dev/plugin-src",
+                  "source_ref": self.SHA},
+            headers=_headers)
+
+    def _patch_snapshot(self, monkeypatch, plugin_json: dict):
+        import src.domains.mgmt.plugin_market.source_consistency as sc
+        head_bytes = json.dumps(plugin_json, ensure_ascii=False, indent=2).encode()
+        monkeypatch.setattr(sc, "fetch_source_repo_snapshot", lambda *a, **k: {
+            "ok": True, "head_sha": self.SHA, "default_branch": "main",
+            "files": {"plugin.json": head_bytes}})
+
+    def test_repo_scope_a1_only_upload_passes(self, monkeypatch):
+        name = "i5430-repo-a1"
+        head = _a1_plugin_json(name=name)
+        self._patch_snapshot(monkeypatch, head)
+        # 包内 plugin.json 与 HEAD 语义相同、字节可不同（缩进/ensure_ascii）
+        package_bytes = _zip({"plugin.json": json.dumps(
+            _a1_plugin_json(name=name), ensure_ascii=True, separators=(",", ":"))},
+            root=name)
+        r = self._repo_upload(package_bytes, name)
+        assert r.status_code == 200, r.text
+        body = r.json()
+        assert body["manifest_derived"] is True
+        consistency = body["consistency"]
+        assert consistency["status"] == "pass", consistency
+        assert consistency["manifest_compared"] == "plugin.json"
+        assert consistency["manifest_diff"] == []
+        assert consistency["source_ref"] == self.SHA
+
+    def test_repo_scope_derived_plugin_json_drift_still_409(self, monkeypatch):
+        name = "i5430-repo-drift"
+        self._patch_snapshot(monkeypatch, _a1_plugin_json(name=name))
+        tampered = _a1_plugin_json(name=name, version="1.0.1")
+        r = self._repo_upload(
+            _zip({"plugin.json": json.dumps(tampered)}, root=name), name)
+        assert r.status_code == 409, r.text
+        detail = r.json()["detail"]
+        assert detail.get("error_code") == "PLUGIN_SOURCE_MISMATCH"
+        diff = detail["consistency"]["manifest_diff"]
+        assert [d["field"] for d in diff] == ["version"], diff

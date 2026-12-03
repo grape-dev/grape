@@ -6,7 +6,6 @@
 挂点①（应用场景凭据协商）消费 credentials 声明：get_plugin() 供
 scenes._collect_plugin_credential_requirements 查询凭据字段。
 
-"""
 判定纪律（Issue #5431 固化，改查询前先读）：
 - 市场表不答安装（在架≠已装）：`grape_t_plugin` 是市场表，status 枚举仅
   active/superseded/revoked，只回答「是否在架」；安装事实只查本模块维护的
@@ -24,7 +23,6 @@ Issue #5430（三清单口径统一·install 兼容层）：install 接受的清
   `{"NAME": {required,inject,scope,expiry}}`（A1 对象表）→ 一律 `{key,label,required}`；
 - bundled_skills：`[{skill_name,...}]`（注册表）｜`[{name,path}]`（A1）→
   一律 `{skill_name,display_name,description,agent_type}`。
-"""
 """
 from datetime import datetime, timezone
 import json

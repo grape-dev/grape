@@ -13,6 +13,7 @@
   A1 未合入时内置最小校验 + 降级提示，非法 manifest 不入库（4xx + 明确错误码）。
 """
 import hashlib
+import io
 import json
 import os
 import re
@@ -344,7 +345,8 @@ async def _evaluate_source_gate(scope: str, source_repo: str, source_ref: str,
                                  plugin_dir: str, manifest: dict,
                                  source_branch: str = "",
                                  user: dict | None = None,
-                                 upload_repo_key: str = "") -> dict:
+                                 upload_repo_key: str = "",
+                                 manifest_derived: bool = False) -> dict:
     """来源一致性评估（Issue #1798，不做 409 映射——upload 拦截 / dry-run 自检共用
     同一评估内核，保证 dry-run 返回同一份 diff 结果）。
 
@@ -353,7 +355,8 @@ async def _evaluate_source_gate(scope: str, source_repo: str, source_ref: str,
     - scope=user 未声明：unverified + 告警放行（兼容无仓库第三方插件）；
     - 平台凭据读不了来源仓：unverified 降级 + 显式告警（Spec 风险口径，不静默放行）；
     - 平台凭据授权门：仅请求者成员/归属仓库可动用凭据（QA 安全修复②）；
-    - source_branch：目标分支声明位（QA Spec 修复③，空 = 默认分支）。
+    - source_branch：目标分支声明位（QA Spec 修复③，空 = 默认分支）；
+    - manifest_derived（Issue #5430）：派生包改比包内原始 plugin.json 与 HEAD。
     """
     pre = _source_gate_form_contract(scope, source_repo, source_ref, source_branch)
     if pre is not None:
@@ -368,14 +371,15 @@ async def _evaluate_source_gate(scope: str, source_repo: str, source_ref: str,
     from fastapi.concurrency import run_in_threadpool
     return await run_in_threadpool(
         evaluate_source_consistency, plugin_dir, manifest, s_repo, s_ref,
-        s_branch, authorized)
+        s_branch, authorized, manifest_derived)
 
 
 async def _check_source_consistency(scope: str, source_repo: str, source_ref: str,
                                     plugin_dir: str, manifest: dict,
                                     source_branch: str = "",
                                     user: dict | None = None,
-                                    upload_repo_key: str = "") -> dict:
+                                    upload_repo_key: str = "",
+                                    manifest_derived: bool = False) -> dict:
     """上传链路门控包装：评估 + mismatch → 409 PLUGIN_SOURCE_MISMATCH（含 diff 清单）。
 
     拦截先于任何存储写入（非 HEAD 产物不入对象存储不入库）。
@@ -383,7 +387,8 @@ async def _check_source_consistency(scope: str, source_repo: str, source_ref: st
     consistency = await _evaluate_source_gate(scope, source_repo, source_ref,
                                               plugin_dir, manifest,
                                               source_branch=source_branch,
-                                              user=user, upload_repo_key=upload_repo_key)
+                                              user=user, upload_repo_key=upload_repo_key,
+                                              manifest_derived=manifest_derived)
     if consistency.get("status") == "mismatch":
         raise HTTPException(status_code=409, detail={
             "code": 409, "error_code": "PLUGIN_SOURCE_MISMATCH",
@@ -625,6 +630,7 @@ def get_plugin_detail(plugin_id: str, user: dict = Depends(get_current_user_or_a
     # content_hash 恒时比对——不一致 409 拒发（不给绕过完整性校验的临时 URL）；
     # 存量空指纹放行（Spec 存量口径：下次上传补算）。
     zip_url = ""
+    plugin_json_text = ""
     storage = _get_plugin_storage()
     if storage is not None and object_key:
         from src.domains.mgmt.plugin_market.security import verify_content_hash
@@ -638,6 +644,9 @@ def get_plugin_detail(plugin_id: str, user: dict = Depends(get_current_user_or_a
                     "code": 409,
                     "message": f"插件包完整性校验失败（content_hash 与包内容不一致，疑似被篡改）: "
                                f"{name}@{version}"})
+            # Issue #5430：派生包的 A1 权威清单随包透出（credentials/adapters/
+            # bundled_skills 不在 B1 投影内，install 侧按此原文透传）
+            plugin_json_text = _read_package_plugin_json(data)
             try:
                 zip_url = storage.temporary_url(object_key) or ""
             except Exception:
@@ -652,6 +661,9 @@ def get_plugin_detail(plugin_id: str, user: dict = Depends(get_current_user_or_a
         "description": description or "",
         "manifest": manifest_text or "{}",
         "manifest_hash": manifest_hash or "",
+        # Issue #5430：A1 权威清单原文（包内无 plugin.json 时为空串；派生包
+        # 市场卡片投影之外的 credentials/adapters/bundled_skills 以此为准）
+        "plugin_json": plugin_json_text,
         "author": author or "",
         "created_by": created_by or "",
         "scope": scope or "",
@@ -1019,6 +1031,25 @@ def toggle_plugin_like(plugin_id: str, user: dict = Depends(require_org_member))
     return {"liked": liked, "like_count": like_count or 0}
 
 
+def _read_package_plugin_json(zip_bytes: bytes) -> str:
+    """从存储包中读出 A1 plugin.json 原文（无 / 不可读 → 空串）。
+
+    Issue #5430：派生 B1 只是市场卡片/列表的最小投影，credentials、adapters、
+    bundled_skills、permissions 仍以包内 A1 plugin.json 为权威。详情透出该原文，
+    install 侧据此按 C1 口径透传 credentials/bundled_skills（无需 DB 迁移）。
+    """
+    try:
+        with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as zf:
+            candidates = [n for n in zf.namelist()
+                          if n == "plugin.json" or n.endswith("/plugin.json")]
+            if not candidates:
+                return ""
+            candidates.sort(key=lambda n: (n.count("/"), len(n)))
+            return zf.read(candidates[0]).decode("utf-8-sig")
+    except Exception:
+        return ""
+
+
 def _extract_plugin_package(content: bytes, filename: str) -> tuple:
     """上传 zip → 解压 + 插件根定位 + manifest 解析（upload 与 dry-run 共用流水，
     QA 修复⑧：两入口 ~45 行复制提取为单一实现，400 口径完全一致）。
@@ -1088,7 +1119,7 @@ def _extract_plugin_package(content: bytes, filename: str) -> tuple:
                     plugin_json = json.loads(f.read())
             except Exception as e:
                 raise HTTPException(status_code=400, detail={
-                    "code": 400, "error_code": "PLUGIN_PLUGIN_JSON_INVALID",
+                    "code": 400, "error_code": "PLUGIN_JSON_INVALID",
                     "message": f"plugin.json 不是合法 JSON: {e}"})
             from src.domains.mgmt.plugin_market.compat import (
                 derive_market_manifest)
@@ -1097,8 +1128,9 @@ def _extract_plugin_package(content: bytes, filename: str) -> tuple:
                 derived = derive_market_manifest(plugin_json)
             except ManifestValidationError as e:
                 raise HTTPException(status_code=400, detail={
-                    "code": 400, "error_code": "PLUGIN_PLUGIN_JSON_INVALID",
-                    "message": "plugin.json 无法派生 B1 manifest.json",
+                    "code": 400, "error_code": "PLUGIN_JSON_INVALID",
+                    "message": "plugin.json 未通过 contracts/plugin.schema.json "
+                               "校验，无法派生 B1 manifest.json",
                     "errors": list(e.errors)})
             manifest_path = os.path.join(plugin_dir, "manifest.json")
             try:
@@ -1217,7 +1249,8 @@ async def upload_plugin(file: UploadFile = File(...), user: dict = Depends(get_c
         consistency = await _check_source_consistency(
             scope, source_repo, source_ref, plugin_dir, manifest,
             source_branch=source_branch, user=user,
-            upload_repo_key=(upload_repo_key if scope == "repo" else ""))
+            upload_repo_key=(upload_repo_key if scope == "repo" else ""),
+            manifest_derived=manifest_derived)
 
         from src.domains.mgmt.routes.skills import (
             _normalize_skill_zip, _read_prev_bytes_for_rollback,
@@ -1330,12 +1363,13 @@ async def validate_plugin_consistency(file: UploadFile = File(...),
     try:
         # zip→manifest 流水与 /upload 共用同一实现（QA 修复⑧：口径一致零复制）
         (tmp_dir, plugin_dir, _manifest_text, manifest,
-         _manifest_derived) = _extract_plugin_package(content, file.filename)
+         manifest_derived) = _extract_plugin_package(content, file.filename)
 
         consistency = await _evaluate_source_gate(scope, source_repo, source_ref,
                                                  plugin_dir, manifest,
                                                  source_branch=source_branch,
-                                                 user=user)
+                                                 user=user,
+                                                 manifest_derived=manifest_derived)
         return {"dry_run": True, "consistency": consistency}
     except HTTPException:
         raise
@@ -1374,7 +1408,9 @@ def list_runtime_plugins_api(user: dict = Depends(require_org_member)):
 
 
 @router.post("/install", operation_id="plugins_runtime_install", summary="Install plugin",
-             description="Installs (registers) a plugin from its plugin.json manifest; bundled_skills linkage: missing skills are created and annotated, existing skills only annotated (#1089 hook ⑤).")
+             description="Installs (registers) a plugin from its plugin.json manifest; bundled_skills linkage: missing skills are created and annotated, existing skills only annotated (#1089 hook ⑤). "
+                         "Issue #5430: credentials accepts registry {key,label,required}, A1 list [{name,...}] and A1 object-table forms; bundled_skills accepts registry and A1 {name,path} forms. "
+                         "For A1 plugin.json-only market packages (derived B1 manifest), credentials/bundled_skills are not part of the B1 projection — the caller passes them from the package's A1 plugin.json (also exposed as `plugin_json` in GET /api/plugins/by-id/{id}).")
 def install_runtime_plugin_api(body: PluginInstallBody, user: dict = Depends(require_no_session_token)):
     from src.domains.mgmt.plugins.registry import install_plugin
     out = install_plugin(body.model_dump())

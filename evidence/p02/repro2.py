@@ -27,13 +27,12 @@ B1_MANIFEST = {
 A1_SIDE = {
     "name": "ev5430-both",
     "version": "1.0.0",
-    "display_name": "A1 侧（应被忽略）",
     "description": "A1 侧描述",
-    "author": "plugin-creator",
-    "category": "product-integration",
     "compat": {"engines": ["dsh"]},
     "adapters": [{"id": "http-api", "transport": "http",
-                  "url": "https://a1.example.com", "compat": {"engines": ["dsh"]}}],
+                  "url": "https://a1.example.com",
+                  "compat": {"engines": ["opencode", "codearts", "hermes",
+                                         "codex", "dsh", "hwcloud"]}}],
     "commands": [{"name": "a1_cmd", "adapters": ["http-api"]}],
 }
 
