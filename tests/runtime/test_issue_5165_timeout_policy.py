@@ -28,46 +28,64 @@ from src.domains.runtime.engine.checkpoint import TaskCheckpoint
 
 class TestTierResolution:
     def test_skill_coding_is_max(self):
-        tier, src = tp.resolve_tier({"skill": "coding"}, cfg={})
+        tier, src = tp.resolve_tier({"skill": "coding"}, cfg={}, env={})
         assert tier == "max"
         assert src == "skill:coding"
 
     def test_task_env_explicit_tier_wins(self):
         tier, src = tp.resolve_tier(
-            {"skill": "coding", "env": {"RUNTIME_TIMEOUT_TIER": "max"}}, cfg={})
+            {"skill": "coding", "env": {"RUNTIME_TIMEOUT_TIER": "max"}},
+            cfg={}, env={})
         assert tier == "max"
         assert src == "task-env"
 
     def test_unknown_defaults_to_standard(self):
-        tier, src = tp.resolve_tier({"skill": "unknown-skill"}, cfg={})
+        tier, src = tp.resolve_tier({"skill": "unknown-skill"}, cfg={}, env={})
         assert tier == "standard"
         assert src == "default"
 
     def test_custom_skill_inherits_agent_type_qa(self):
         """自定义 QA skill（如 atomic-pr-qa）未命中映射表 → agent_type 兜底 long(3600)。"""
         tier, src = tp.resolve_tier(
-            {"skill": "atomic-pr-qa", "agent_type": "qa"}, cfg={})
+            {"skill": "atomic-pr-qa", "agent_type": "qa"}, cfg={}, env={})
         assert tier == "long"
         assert src == "agent:qa"
 
     def test_custom_skill_inherits_agent_type_coding(self):
         tier, src = tp.resolve_tier(
-            {"skill": "coding-mattpocock", "agent_type": "coding"}, cfg={})
+            {"skill": "coding-mattpocock", "agent_type": "coding"}, cfg={}, env={})
         assert tier == "max"
         assert src == "agent:coding"
 
     def test_custom_skill_inherits_agent_type_sre(self):
         tier, src = tp.resolve_tier(
-            {"skill": "deploy-cli", "agent_type": "sre"}, cfg={})
+            {"skill": "deploy-cli", "agent_type": "sre"}, cfg={}, env={})
         assert tier == "long"
         assert src == "agent:sre"
 
     def test_agent_type_fallback_loses_to_scene_config(self):
         tier, src = tp.resolve_tier(
             {"skill": "atomic-pr-qa", "agent_type": "qa", "scene_id": "s-1"},
-            cfg={"per_scene_tier": {"s-1": "xlong"}})
+            cfg={"per_scene_tier": {"s-1": "xlong"}}, env={})
         assert tier == "xlong"
         assert src == "scene:s-1"
+
+    def test_process_env_does_not_override_skill_or_agent(self):
+        """部署级进程 env 是兜底，不得旁路 skill 映射与 agent_type 兜底。"""
+        tier, src = tp.resolve_tier(
+            {"skill": "coding", "agent_type": "coding"},
+            cfg={}, env={"RUNTIME_TIMEOUT_TIER": "long"})
+        assert (tier, src) == ("max", "skill:coding")
+        tier, src = tp.resolve_tier(
+            {"skill": "atomic-pr-qa", "agent_type": "qa"},
+            cfg={}, env={"RUNTIME_TIMEOUT_TIER": "standard"})
+        assert (tier, src) == ("long", "agent:qa")
+
+    def test_process_env_is_last_resort_before_standard(self):
+        tier, src = tp.resolve_tier(
+            {"skill": "unknown-skill", "agent_type": "unknown-agent"},
+            cfg={}, env={"RUNTIME_TIMEOUT_TIER": "xlong"})
+        assert (tier, src) == ("xlong", "env")
 
     def test_autopilot_task_gets_max_tier_7200(self):
         """自动化任务（scheduler 注入 RUNTIME_TIMEOUT_TIER=max）→ 7200s。"""
@@ -80,11 +98,35 @@ class TestTierResolution:
         assert p["silent_window"] == 2400.0
 
     def test_autopilot_dispatch_injects_max_tier(self):
-        """源级守卫：autopilot 派发点必须显式注入 max 档（否则回落到 agent 默认）。"""
+        """源级守卫：setdefault 参数为常量，且位于 custom_fields 合并之后。
+
+        用 AST 而非字符串匹配，避免重构/引号变化造成假红；顺序断言保证运维用
+        同名 custom_field 显式降档/升档时不会被默认值抢占。
+        """
+        import ast
         import inspect
         from src.domains.runtime.engine import scheduler as sch
-        src = inspect.getsource(sch._execute_autopilot_agent)
-        assert 'env_extra.setdefault("RUNTIME_TIMEOUT_TIER", "max")' in src
+        tree = ast.parse(inspect.getsource(sch._execute_autopilot_agent))
+        calls = [
+            n for n in ast.walk(tree)
+            if isinstance(n, ast.Call)
+            and isinstance(n.func, ast.Attribute)
+            and n.func.attr == "setdefault"
+        ]
+        assert len(calls) == 1, "expected exactly one env_extra.setdefault call"
+        call = calls[0]
+        assert [getattr(a, "value", None) for a in call.args] == [
+            "RUNTIME_TIMEOUT_TIER", "max"]
+        cf_if = [
+            n for n in ast.walk(tree)
+            if isinstance(n, ast.If)
+            and isinstance(n.test, ast.Name)
+            and n.test.id == "_task_custom_fields"
+        ]
+        assert len(cf_if) == 1
+        cf_end = cf_if[0].end_lineno or cf_if[0].lineno
+        assert call.lineno > cf_end, \
+            "timeout tier default must be injected after custom_fields merge"
 
     @pytest.mark.parametrize("tier,silent,task", [
         ("standard", 600.0, 1800.0),
