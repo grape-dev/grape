@@ -15039,6 +15039,17 @@
             }
           }
         ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": true,
+                "title": "Body"
+              }
+            }
+          }
+        },
         "responses": {
           "200": {
             "description": "Successful Response",
@@ -38333,6 +38344,6 @@
     "track",
     "version"
   ],
-  "x-source-commit": "6ec9c604a3",
-  "x-generated-at": "2026-12-03T08:40:36.077777+00:00"
+  "x-source-commit": "7077fdb1a2",
+  "x-generated-at": "2026-12-03T08:52:12.553008+00:00"
 }
