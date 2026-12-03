@@ -9165,6 +9165,20 @@ def _unclaimed_grace_granted_epoch(errors_text: str):
         return None
 
 
+def _request_claim_pull() -> bool:
+    """Issue #5360：唤醒本机 claimer 立即拉取一次 claim（集中 import/try-except）。
+
+    claim 唤醒是尽力而为，失败只影响「提前拉取」不影响宽限判定，故吞异常并留 debug。
+    """
+    try:
+        from src.domains.runtime.engine.local_claimer import request_claim_now
+        request_claim_now()
+        return True
+    except Exception as _e:
+        log.debug(f"_check_stale_queued_tasks: request_claim_now failed: {_e}")
+        return False
+
+
 def _grant_unclaimed_grace(c, task_id: str, track: str, errors_text: str) -> bool:
     """授予一次宽限（marker 写 errors，无 DDL），随后主动触发 claim 拉取。
 
@@ -9178,6 +9192,12 @@ def _grant_unclaimed_grace(c, task_id: str, track: str, errors_text: str) -> boo
     try:
         from src.domains.runtime.engine.queue_starve import append_diag
         _new = append_diag(errors_text, _note)
+        # 写后校验：marker 必须真的落进 errors，否则下一轮会判「未授予」反复宽限、
+        # 永不到期（fail-open）。无法确认 → 拒绝授予，调用方按 disabled 立即判死。
+        if _UNCLAIMED_GRACE_MARKER not in (_new or ""):
+            log.warning(f"_check_stale_queued_tasks: grace marker not persisted for {task_id} "
+                        f"-> refuse grant (fail-closed)")
+            return False
         c.execute("UPDATE agent_tasks SET errors=? WHERE id=? AND status='queued'",
                   (_new, task_id))
         if c.rowcount <= 0:
@@ -9186,11 +9206,7 @@ def _grant_unclaimed_grace(c, task_id: str, track: str, errors_text: str) -> boo
     except Exception as _e:
         log.warning(f"_check_stale_queued_tasks: grant unclaimed grace failed for {task_id}: {_e}")
         return False
-    try:
-        from src.domains.runtime.engine.local_claimer import request_claim_now
-        request_claim_now()
-    except Exception as _e:
-        log.debug(f"_check_stale_queued_tasks: request_claim_now failed: {_e}")
+    _request_claim_pull()
     log.warning(f"_check_stale_queued_tasks: task {task_id} hard-window unclaimed -> "
                 f"granted one {_UNCLAIMED_GRACE_SECONDS}s grace + triggered claim pull "
                 f"(Issue #5360)")
@@ -9217,11 +9233,7 @@ def _unclaimed_grace_decision(c, task_id: str, track: str) -> str:
     if _granted is None:
         return "exhausted"
     if time.time() < _granted + _UNCLAIMED_GRACE_SECONDS:
-        try:
-            from src.domains.runtime.engine.local_claimer import request_claim_now
-            request_claim_now()
-        except Exception:
-            pass
+        _request_claim_pull()
         return "waiting"
     return "exhausted"
 

@@ -61,23 +61,27 @@ _WAKE_EVENT = None
 def request_claim_now() -> bool:
     """Issue #5360：请求本机 claimer 立即拉取一次 claim（跨线程安全，幂等）。
 
-    returns True 表示已投递（有循环时会被唤醒；无循环时无副作用，不报错）。
+    returns True 仅在唤醒请求确实投递到运行中的 claimer 循环；无循环/投递失败返回
+    False，调用方据此判断是否真正投递（不再恒 True 误导调用方）。
     """
     with _WAKE_LOCK:
         _loop = _WAKE_LOOP
         _event = _WAKE_EVENT
-    if _loop is not None and _event is not None:
-        try:
-            _loop.call_soon_threadsafe(_event.set)
-        except Exception as _e:
-            log.debug(f"local_claimer: wake request failed: {_e}")
+    if _loop is None or _event is None:
+        return False
+    try:
+        _loop.call_soon_threadsafe(_event.set)
+    except Exception as _e:
+        log.debug(f"local_claimer: wake request failed: {_e}")
+        return False
     return True
 
 
 async def _wait_next_claim_cycle() -> None:
     """等待下一轮（CLAIM_INTERVAL + jitter），可被 request_claim_now 提前唤醒。"""
     _timeout = CLAIM_INTERVAL + random.uniform(0, 1)
-    _event = _WAKE_EVENT
+    with _WAKE_LOCK:
+        _event = _WAKE_EVENT
     if _event is None:
         await asyncio.sleep(_timeout)
         return
@@ -467,11 +471,8 @@ def _touch_direct_engines(ids: list) -> int:
         return 0
 
 
-async def local_claimer_loop():
-    """本机 direct 引擎认领主循环——语义与 worker 的 claim 循环对齐。"""
-    global _WAKE_LOOP, _WAKE_EVENT
-    _WAKE_LOOP = asyncio.get_running_loop()
-    _WAKE_EVENT = asyncio.Event()
+async def _local_claimer_loop_impl():
+    """本机 direct 引擎认领主循环实现主体（唤醒状态由 local_claimer_loop 登记/清理）。"""
     log.info("Local claimer loop started (3s interval) — local direct engines now "
              "first-class broadcast claimers (see local-claimer-first-class-broadcast-design.md)")
     _disabled_logged = False
@@ -541,13 +542,29 @@ async def local_claimer_loop():
                     await _execute_claimed_locally(claimed, rid)
                     break  # 本轮已领到任务，下轮再继续（与 worker 单任务循环节奏一致）
         except asyncio.CancelledError:
-            _WAKE_LOOP = None
-            _WAKE_EVENT = None
             log.info("Local claimer loop cancelled")
             raise
         except Exception as e:
             log.warning(f"local_claimer loop error: {e}")
         await _wait_next_claim_cycle()
+
+
+async def local_claimer_loop():
+    """本机 direct 引擎认领主循环——语义与 worker 的 claim 循环对齐。
+
+    唤醒原语的登记/清理统一在本函数 try/finally 内持 ``_WAKE_LOCK`` 完成：
+    循环以任何方式退出（取消/异常/正常返回）都不会残留已关闭 loop/event 引用。
+    """
+    global _WAKE_LOOP, _WAKE_EVENT
+    with _WAKE_LOCK:
+        _WAKE_LOOP = asyncio.get_running_loop()
+        _WAKE_EVENT = asyncio.Event()
+    try:
+        await _local_claimer_loop_impl()
+    finally:
+        with _WAKE_LOCK:
+            _WAKE_LOOP = None
+            _WAKE_EVENT = None
 
 def start_local_claimer():
     """幂等启动（双 lifespan 调用安全）。返回 task 或 None。"""

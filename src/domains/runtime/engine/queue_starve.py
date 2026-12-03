@@ -341,7 +341,10 @@ def _append_diag(errors_text: str, diag: str) -> str:
             _parsed.pop(0)
         return json.dumps([{"diagnostic": True, "note": str(diag)[:_MAX_DIAG_NOTE]}],
                           ensure_ascii=False)[:_MAX_ERRORS_TEXT]
-    return f"{_raw}\n{diag}"[:_MAX_ERRORS_TEXT]
+    _diag = str(diag)[:_MAX_DIAG_NOTE]
+    # 非 JSON 历史纯文本：保留最新尾段（含本次 diag/marker）。旧实现的头截断在头部
+    # 占满 8000 时会丢弃刚追加的 marker，导致宽限反复授予、永不判死（Issue #5360）。
+    return f"{_raw}\n{_diag}"[-_MAX_ERRORS_TEXT:]
 
 
 def append_diag(errors_text: str, diag: str) -> str:
