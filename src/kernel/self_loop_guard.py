@@ -14,14 +14,10 @@
 """
 from __future__ import annotations
 
-# 评论族（评论 / Note），供 event_scope 等复用，避免各自维护一份同名集合。
-COMMENT_EVENT_TYPES: frozenset[str] = frozenset({
+# 评论族 + 状态变更族。状态变更不需要「开发者指令 / 澄清恢复」语义，跳过安全。
+SELF_LOOP_EVENT_TYPES: frozenset[str] = frozenset({
     "issue_comment",
     "note_hook_pr",
-})
-
-# 评论族 + 状态变更族。状态变更不需要「开发者指令 / 澄清恢复」语义，跳过安全。
-SELF_LOOP_EVENT_TYPES: frozenset[str] = COMMENT_EVENT_TYPES | frozenset({
     "issue_updated",
     "issue_closed",
 })

@@ -335,7 +335,7 @@ def test_c_stale_queued_healthy_by_score_but_unreachable_fails(setup_db, monkeyp
 
 
 def test_c_stale_queued_hard_window_fails_unclaimed_task(setup_db, monkeypatch):
-    """健康且可达，但超过硬窗口仍无人认领 → 先一次宽限，用尽后诚实失败（防永久挂单）。"""
+    """健康且可达，但超过硬窗口仍无人认领 → 诚实失败（防永久挂单）。"""
     from src.domains.runtime.engine import service as svc
     import src.domains.runtime.engine.health_scorer as hs
     monkeypatch.setattr(hs, "is_healthy", lambda eid: True, raising=False)
@@ -345,19 +345,10 @@ def test_c_stale_queued_hard_window_fails_unclaimed_task(setup_db, monkeypatch):
              ago=svc._STALE_QUEUED_HARD_THRESHOLD + 60)
     setup_db.commit()
 
-    # Issue #5360：硬窗口命中 unclaimed 时先给一次宽限（空闲引擎存在），不立即判死。
-    svc._check_stale_queued_tasks()
-    row = c.execute("SELECT status, errors FROM agent_tasks WHERE id='t_c2'").fetchone()
-    assert row[0] == "queued", f"硬窗口命中 unclaimed 应先给一次宽限，实际 {row[0]}"
-    assert svc._UNCLAIMED_GRACE_MARKER in (row[1] or ""), (
-        f"授予宽限必须留下持久化标记，实际: {row[1]}")
-
-    # 宽限用尽仍无人认领 → 才判死，文案明确且不误报不可达。
-    monkeypatch.setattr(svc, "_UNCLAIMED_GRACE_SECONDS", 0)
     svc._check_stale_queued_tasks()
 
     row = c.execute("SELECT status, errors FROM agent_tasks WHERE id='t_c2'").fetchone()
-    assert row[0] == "failed", f"宽限用尽仍无人认领应判失败，实际 {row[0]}"
+    assert row[0] == "failed", f"硬窗口到期应判失败，实际 {row[0]}"
     msg = row[1] or ""
     assert "未被认领" in msg, f"文案应说明排队超时，实际: {msg}"
     assert "排队超时" in msg or "Issue #1487" in msg, f"应可归因到排队超时口径，实际: {msg}"

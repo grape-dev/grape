@@ -161,8 +161,8 @@ class TestIssuesEventsSeqSource:
             assert seg["seq_source"] == "live"
 
     def test_issue_detail_pipeline_segments_tagged_archive_when_from_archive(self, _seed, monkeypatch):
-        # Issue #5378：archive 与 live 并存时不再 archive 短路，默认跨域合并——
-        # archive 段与 live 段各自保留 seq_source，两序列域并存且可区分。
+        # 有 archive 档案时 detail pipeline 走 _pipeline_from_archive → seq_source=archive；
+        # 同一响应内本地 events 条目仍标 live（两序列域并存且可区分）
         _arch = {
             "issue": {"number": int(NUM)},
             "summary": "arch summary",
@@ -179,11 +179,9 @@ class TestIssuesEventsSeqSource:
         assert r.status_code == 200
         d = r.json()
         segs = d["pipeline"]["segments"]
-        assert len(segs) == 4
-        assert [s["seq_source"] for s in segs[:2]] == ["archive", "archive"]
-        assert all(s["seq_source"] == "live" for s in segs[2:])
-        assert d["pipeline"]["seq_source"] == "merged"
-        assert d["pipeline"]["seq_sources"] == ["archive", "live"]
+        assert len(segs) == 2
+        for seg in segs:
+            assert seg["seq_source"] == "archive"
         for ev in d["events"]:
             assert ev["seq_source"] == "live"
 
