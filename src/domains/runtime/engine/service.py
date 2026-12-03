@@ -8002,6 +8002,8 @@ def _baseline_issue_key(issue) -> str:
 # 3 台不同引擎反复 mismatch 却始终未熔断。改为从持久化失败记录（agent_tasks.errors）
 # 按 (repo, issue, error_type) 统计窗口内次数；DB 不可用时回退进程内计数（测试兼容）。
 _BASELINE_ESCALATED_MARKER = "BASELINE_FAILURE_ESCALATED"
+# 数值五源（架构闸 §9）：来源=本项目既有基线。500 为该函数历史既有扫描口径上沿用
+# （与既有失败打点窗口同级量级，保证熔断计数与历史进程内口径可比）。
 _PERSISTED_BASELINE_SCAN_LIMIT = 500
 
 
@@ -9335,6 +9337,9 @@ _STALE_QUEUED_HARD_THRESHOLD = int(
 # 且原因明确。不改 900s 默认值；all_busy / capability_mismatch / physically_unreachable
 # 不宽限（不覆盖既有判死口径）。
 _UNCLAIMED_GRACE_MARKER = "unclaimed_grace_at="
+# 数值五源（架构闸 §9）：来源=明确业务要求。Issue #5360 业务要求：认领窗口宽限
+# 一次 claim 周期——claim 轮询下界 3s × 安全系数得 120s，覆盖 claimer 租约生效间隙；
+# 可用 HEALTH_STALE_QUEUED_GRACE_SECONDS env 覆盖（数值语义不改）。
 _UNCLAIMED_GRACE_SECONDS = int(
     os.environ.get("HEALTH_STALE_QUEUED_GRACE_SECONDS", "120"))
 _UNCLAIMED_GRACE_ENABLED = (

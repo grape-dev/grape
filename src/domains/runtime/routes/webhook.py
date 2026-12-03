@@ -921,6 +921,9 @@ def _qa_review_retry_after_seconds() -> int:
 
     下游 coding 的剩余时长不可预知，默认 60s 给 Agent 一个可程序化等待的节拍，
     可用 ``A2A_QA_REVIEW_RETRY_AFTER_SECONDS`` 覆盖（非法值回退默认）。
+
+    数值五源（架构闸 §9）：来源=明确业务要求。Issue #5357 去重命中响应的
+    retry_after 建议（同款节拍口径复用），60s 为业务认可的重试窗口默认值。
     """
     raw = os.environ.get("A2A_QA_REVIEW_RETRY_AFTER_SECONDS", "")
     try:
