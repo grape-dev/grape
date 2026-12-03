@@ -64,6 +64,16 @@
   "redispatch_desc": "This will re-queue the stuck or failed task for execution, which may cause duplicate execution.<br>Recommended only after confirming the task is genuinely abnormal.",
   "redispatch_cancel": "Cancel",
   "redispatch_confirm": "Confirm Dispatch",
+  "btn_clear_self_loop": "🧹 Clear self-loop mark & redispatch",
+  "clear_self_loop_title": "Clear self-loop mark and redispatch",
+  "clear_self_loop_desc": "This event was blocked by self-loop detection ({reason}). Clearing the mark will redispatch immediately and may trigger the loop again; the scope covers the self-loop traces of this issue and this event type in the current repository. A reason is required and will be written to the audit log.",
+  "clear_self_loop_reason_label": "Reason (required)",
+  "clear_self_loop_reason_placeholder": "Explain why you are clearing the mark; written to audit…",
+  "clear_self_loop_cancel": "Cancel",
+  "clear_self_loop_confirm": "Clear & redispatch",
+  "clear_self_loop_reason_required": "Please provide a reason",
+  "clear_self_loop_toast_success": "Self-loop mark cleared and redispatched",
+  "clear_self_loop_toast_failed": "Clear & redispatch failed: {{msg}}",
   "redispatch_toast_success": "Redispatched, waiting for worker to re-execute",
   "redispatch_token_stale": "Redispatched, but the task credential was not refreshed: the rerun cannot call the grape CLI (git-repo / issues / a2a). Rebuild the task and retry.",
   "redispatch_toast_failed": "Redispatch failed: {{msg}}",
@@ -138,5 +148,6 @@
   "fail_actions": "Suggested actions",
   "btn_fail_retry": "Retry",
   "btn_contact_human": "Contact support",
-  "back_to_requirement": "Back to Requirement"
+  "back_to_requirement": "Back to Requirement",
+  "clear_self_loop_toast_not_cleared": "Redispatch finished, but the mark clearing was not confirmed. Please retry later."
 }

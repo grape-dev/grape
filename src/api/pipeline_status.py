@@ -195,6 +195,48 @@ STALL_STATE_GRACE = "grace"
 STALL_STATE_STALLED = "stalled"
 STALL_STATE_UNKNOWN = "unknown"
 
+# Issue #5361：Issue 原生终态词汇单源 = a2a closed 门禁（closed 及平台变体），
+# 不再在此保留第二份字面量，避免两处终态集合未来漂移（QA 判断项 S1）。
+from src.api.a2a_dispatch_idempotency import (
+    CLOSED_ISSUE_STATES as TERMINAL_ISSUE_STATES,
+    is_issue_closed_state,
+)
+
+
+def is_issue_terminal(*, stage="", task_status="", issue_state="") -> bool:
+    """Issue #5361 统一终态判定（停滞终态前置门的单一判据）。
+
+    命中任一即视为「需求已收口，不应再报停滞」：
+    - Issue 原生 state 已 closed/cancelled 等终态（VCS 权威，归一逻辑复用
+      ``is_issue_closed_state``，兼容 dict 形态）；
+    - 内部 ``stage`` 已落 TERMINAL_ISSUE_STAGES（done/pending_review/cancelled）；
+    - 内部 ``task_status`` 已落 TERMINAL_TASK_STATUSES。
+    ``pending_review`` 属人工闸门，同样不再报 stalled。
+
+    注意：仅「pipeline 最新事件 completed」不等于 Issue 终态——那正是
+    Issue #4902 的 stage_not_advanced 场景（执行完成但需求仍在途），不得短路。
+    """
+    if is_issue_closed_state(issue_state):
+        return True
+    return (str(stage or "").strip() in TERMINAL_ISSUE_STAGES
+            or str(task_status or "").strip() in TERMINAL_TASK_STATUSES)
+
+
+def resolve_stall_verdict(verdict, *, terminal=False):
+    """Issue #5361 统一停滞判定入口的终态前置门。
+
+    ``observability.stall`` 经本函数收口；顶层停滞字段在 ``compute_stall_state``
+    内用同一 ``is_issue_terminal`` 判据短路。终态时强制 ``stalled=False``、
+    ``stall_state`` 不为 ``stalled``；其余字段（含 ``stalled_minutes``）原值保留，
+    读侧字段契约不变。
+    """
+    if not isinstance(verdict, dict) or not terminal:
+        return verdict
+    verdict["stalled"] = False
+    if str(verdict.get("stall_state") or "") == STALL_STATE_STALLED:
+        verdict["stall_state"] = STALL_STATE_COMPLETED
+    return verdict
+
 
 def _pipeline_segments(issue_events):
     """取流水线段事件（排除 admin_action / assignee_changed 等非段事件）。
@@ -224,7 +266,8 @@ def _parse_stall_ts(value):
         return None
 
 
-def compute_stall_state(issue_events, stage, task_status="", confirm_minutes=None):
+def compute_stall_state(issue_events, stage, task_status="", confirm_minutes=None,
+                        issue_state=""):
     """判定流水线是否「完成但未接力（stalled）」并给出停滞时长（分钟）。
 
     判据与巡检兜底一致：末个流水线段（a2a_event）completed、issue 未到终态，
@@ -235,6 +278,10 @@ def compute_stall_state(issue_events, stage, task_status="", confirm_minutes=Non
     缺少 completed_at 时不回退 created_at（后者含任务运行时长，会高估停滞时长）
     ——数据异常返回 unknown。返回新增可选字段（旧字段语义不变）：
     ``stall_state`` / ``stalled`` / ``stalled_minutes``。
+
+    Issue #5361：末尾经统一终态前置门 ``resolve_stall_verdict`` 收口——Issue
+    原生 state 已 closed/cancelled 时强制非 stalled（``stalled_minutes`` 仍保留
+    原算值，读侧契约不变），与 ``observability.stall`` 同源。
     """
     stage = (stage or "").strip()
     task_status = (task_status or "").strip()
@@ -254,14 +301,18 @@ def compute_stall_state(issue_events, stage, task_status="", confirm_minutes=Non
     if last_status in ("running", "dispatched", "queued", "pending"):
         out["stall_state"] = STALL_STATE_RUNNING
         return out
-    if stage in TERMINAL_ISSUE_STAGES or task_status in TERMINAL_TASK_STATUSES:
-        out["stall_state"] = STALL_STATE_COMPLETED
-        return out
+    # Issue #5361：终态判定只做一次（含 Issue 原生 state），全函数复用同一结果，
+    # 避免同输入多处判定漂移（QA 判断项 S3）。终态仍保留 stalled_minutes 原算值。
+    terminal = is_issue_terminal(
+        stage=stage, task_status=task_status, issue_state=issue_state)
     if last_status != "completed":
-        out["stall_state"] = STALL_STATE_UNKNOWN
+        out["stall_state"] = (STALL_STATE_COMPLETED if terminal
+                              else STALL_STATE_UNKNOWN)
         return out
     ts = _parse_stall_ts(last.get("completed_at") or "")
     if ts is None:
+        if terminal:
+            out["stall_state"] = STALL_STATE_COMPLETED
         return out
     minutes = max(0, int((datetime.now(timezone.utc) - ts).total_seconds() // 60))
     if confirm_minutes is None:
@@ -276,19 +327,25 @@ def compute_stall_state(issue_events, stage, task_status="", confirm_minutes=Non
     except (TypeError, ValueError):
         confirm_minutes = DEFAULT_CONFIRM_MINUTES
     out["stalled_minutes"] = minutes
+    if terminal:
+        out["stall_state"] = STALL_STATE_COMPLETED
+        return out
     if minutes >= max(confirm_minutes, 0):
         out["stall_state"] = STALL_STATE_STALLED
         out["stalled"] = True
     else:
         out["stall_state"] = STALL_STATE_GRACE
+    # 非终态才走到这里；终态已用同一 terminal 结果短路，无需二次判定。
     return out
 
 
-def attach_stall_state(target, issue_events, stage, task_status="", confirm_minutes=None):
+def attach_stall_state(target, issue_events, stage, task_status="", confirm_minutes=None,
+                       issue_state=""):
     """把停滞态字段叠加到 pipeline/详情响应对象（dict 或无操作）。"""
     if not isinstance(target, dict):
         return target
-    target.update(compute_stall_state(issue_events, stage, task_status, confirm_minutes))
+    target.update(compute_stall_state(issue_events, stage, task_status, confirm_minutes,
+                                      issue_state=issue_state))
     return target
 
 
@@ -614,12 +671,19 @@ def _pipeline_has_delivery_stage(pipeline) -> bool:
         if isinstance(seg, dict))
 
 
-def attach_completion_mismatch(pipeline, stage, task_status):
-    """Issue #4902：completed 但未交付时显式暴露 mismatch（不再静默）。"""
+def attach_completion_mismatch(pipeline, stage, task_status, issue_state=""):
+    """Issue #4902：completed 但未交付时显式暴露 mismatch（不再静默）。
+
+    Issue #5361：Issue 终态（closed/cancelled 或 stage/task_status 终态）时抑制
+    mismatch（``mismatch_reasons`` 不含 ``stage_not_advanced``），且 ``stage_not_advanced``
+    仅作诊断项，不再复用 stalled 语义（不回写 ``stalled``/``stall_state``）。
+    """
     if not isinstance(pipeline, dict):
         return pipeline
     from src.domains.runtime.public import completion_mismatch
     review = pipeline.get("review_status") or derive_review_status(stage, task_status)
+    terminal = is_issue_terminal(
+        stage=stage, task_status=task_status, issue_state=issue_state)
     verdict = completion_mismatch(
         pipeline_status=pipeline.get("status") or "",
         review_status=review,
@@ -633,48 +697,17 @@ def attach_completion_mismatch(pipeline, stage, task_status):
             REVIEW_STATUS_CANCELLED,
             REVIEW_STATUS_AWAITING_INPUT,
         ),
+        # Issue #5361：Issue 已终态（含 VCS closed）只抑制 stage_not_advanced，
+        # no_delivery 等真实交付诊断保留。
+        terminal=terminal,
     )
     pipeline["mismatch"] = bool(verdict["mismatch"])
     pipeline["mismatch_reasons"] = list(verdict["mismatch_reasons"])
-    if verdict["stalled"]:
-        pipeline["stalled"] = True
-        pipeline["stall_state"] = STALL_STATE_STALLED
     return pipeline
 
 
-def attach_seq_domain_mismatch(pipeline, latest_event=None):
-    """Issue #5378：读数域与最新事件域不一致时输出独立可判定信号。
-
-    与 #4902 的 completion `mismatch`（completed 未交付）分字段，避免语义混用：
-    - `seq_domain_mismatch`：本次 pipeline 读数域未包含仍存在的 live 事件域；
-    - `seq_domain_mismatch_reasons`：可判定原因（显式枚举，不靠自由文本）。
-
-    判据仅为「读数域（`seq_sources`）不含 live，且该 Issue 仍有 live 事件」——两个
-    序列域各自独立，本函数**不比较两域 seq 的时序大小**，故 reason 采用中性命名。
-    典型触发：`seq_domain=archive` 显式只读档案域，但同一 Issue 已有 live 事件。
-    默认 `auto` 在两域并存时走跨域合并（`seq_sources` 含 live），不触发。
-    """
-    if not isinstance(pipeline, dict):
-        return pipeline
-    sources = pipeline.get("seq_sources")
-    if sources is None:
-        _src = pipeline.get("seq_source")
-        sources = [_src] if _src else []
-    sources = {str(s) for s in sources if s}
-    latest_source = str((latest_event or {}).get("seq_source") or "live")
-    reasons = []
-    live_present = pipeline.get("live_latest_seq") is not None
-    if live_present and "live" not in sources:
-        if "archive" in sources and latest_source == "live":
-            reasons.append("archive_read_domain_excludes_live_events")
-        else:
-            reasons.append("read_domain_excludes_live_events")
-    pipeline["seq_domain_mismatch"] = bool(reasons)
-    pipeline["seq_domain_mismatch_reasons"] = reasons
-    return pipeline
-
-
-def enrich_pipeline_business_status(pipeline, stage, task_status, task_refs=None):
+def enrich_pipeline_business_status(pipeline, stage, task_status, task_refs=None,
+                                    issue_state=""):
     """就地叠加需求级业务状态与阶段任务/结果引用（全部新增可选字段）。
 
     旧字段（issue/summary/status/segments[].output.conclusion 等）语义与
@@ -711,8 +744,9 @@ def enrich_pipeline_business_status(pipeline, stage, task_status, task_refs=None
         else:
             out["task_ref"] = dict(_UNAVAILABLE_TASK_REF)
             out["result_ref"] = dict(_UNAVAILABLE_RESULT_REF)
-    attach_stall_state(pipeline, pipeline.get("segments") or [], stage, task_status)
-    attach_completion_mismatch(pipeline, stage, task_status)
+    attach_stall_state(pipeline, pipeline.get("segments") or [], stage, task_status,
+                       issue_state=issue_state)
+    attach_completion_mismatch(pipeline, stage, task_status, issue_state=issue_state)
     return pipeline
 
 
@@ -744,11 +778,14 @@ def extract_blocked_reason(errors) -> dict:
     return {}
 
 
-def load_pipeline_observability(repo_keys, events):
+def load_pipeline_observability(repo_keys, events, terminal=False):
     """取最新流水线段任务的进展快照（阻塞原因 + 阶段链 + 最后有效进展 + 心跳）。
 
     只读、best-effort：无任务/查询失败 → 返回 `{"available": False, ...}` 显式标注，
     不用空值冒充「无异常」。
+
+    Issue #5361：``terminal`` 为 Issue 终态时，``stalled``/``stall`` 经统一入口
+    ``resolve_stall_verdict`` 强制非 stalled，与顶层停滞字段同口径。
     """
     out = {"available": False, "blocked": False, "blocked_reason": {},
            "stalled": False, "progress": {}}
@@ -794,6 +831,8 @@ def load_pipeline_observability(repo_keys, events):
                 "id": task.get("id"), "repo_key": (repo_keys[0] if repo_keys else ""),
                 "skill": ""})
             stall = evaluate_stall(snapshot, threshold_sec=effective_threshold(snapshot, threshold))
+            # Issue #5361：终态前置门与顶层停滞判定共用同一入口。
+            stall = resolve_stall_verdict(stall, terminal=terminal)
             out["stalled"] = bool(stall.get("stalled"))
             out["progress"] = snapshot
             out["stall"] = stall
@@ -803,17 +842,23 @@ def load_pipeline_observability(repo_keys, events):
     return out
 
 
-def attach_observability(target, repo_keys, events):
+def attach_observability(target, repo_keys, events, issue_state="", stage="",
+                         task_status=""):
     """把 Issue #4412 可观测性叠加到 pipeline/详情响应（新增可选字段，旧字段不变）。
 
     阻塞可达性（QA #4412 第二轮）：issue.status 不扩散 blocked 新枚举（cascade
     侧事件/需求状态维持既有词汇），需求级 ``review_status=blocked`` 在此叠加——
     最新任务为 blocked 终态且当前 review_status 非终态时同步标注，让
     ``derive_review_status`` 的 blocked 分支真实可达。
+
+    Issue #5361：传入 Issue 终态信息时，``observability.stalled`` 与顶层停滞字段
+    经同一终态前置门收口（终态 → false）。
     """
     if not isinstance(target, dict):
         return target
-    obs = load_pipeline_observability(repo_keys, events)
+    terminal = is_issue_terminal(
+        stage=stage, task_status=task_status, issue_state=issue_state)
+    obs = load_pipeline_observability(repo_keys, events, terminal=terminal)
     target["observability"] = obs
     if obs.get("blocked"):
         holders = [target]
