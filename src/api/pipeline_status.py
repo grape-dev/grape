@@ -144,41 +144,6 @@ def _trace_task_id(e, extra=None) -> str:
     return str(pl.get("task_id") or "")
 
 
-def trace_payload_loader(db, db_lock):
-    """构造 `seq -> 原始 payload 列` 的批量补查器（只供归属解析，不回写响应行）。"""
-    def _load(seqs):
-        with db_lock:
-            c = db.cursor()
-            try:
-                c.execute(
-                    "SELECT seq, payload FROM events WHERE seq IN ({})".format(
-                        ",".join("?" * len(seqs))),
-                    tuple(seqs))
-                return {int(r[0]): r[1] for r in c.fetchall()}
-            finally:
-                c.close()
-    return _load
-
-
-def trace_task_seq_loader(db, db_lock):
-    """构造 `task_id -> event_seq` 的批量反查器（stalled/blocked 只有 task_id）。"""
-    def _load(task_ids):
-        ids = [t for t in task_ids if t]
-        if not ids:
-            return {}
-        with db_lock:
-            c = db.cursor()
-            try:
-                c.execute(
-                    "SELECT id, event_seq FROM agent_tasks WHERE id IN ({})".format(
-                        ",".join("?" * len(ids))),
-                    tuple(ids))
-                return {str(r[0]): int(r[1]) for r in c.fetchall() if r[1] is not None}
-            finally:
-                c.close()
-    return _load
-
-
 def _mark_trace_rows(traces) -> None:
     """给留痕行打上 `is_trace` / `trace_kind`（前端只消费这两个字段）。"""
     for e in traces:
@@ -187,49 +152,86 @@ def _mark_trace_rows(traces) -> None:
             str(e.get("event_type") or ""), "blocked")
 
 
-def _fetch_payloads(by_seq, payload_loader) -> dict:
-    """行内 payload 缺归属字段时批量补查；返回 `seq -> 原始 payload 列`（不写回行）。"""
-    missing = [seq for seq, e in by_seq.items()
-               if is_system_trace_event(e) and not _trace_origin_seq(e)]
-    if not missing or payload_loader is None:
-        return {}
-    try:
-        return payload_loader(missing) or {}
-    except (TypeError, ValueError, KeyError) as exc:
-        log.debug(f"trace origins: payload lookup degraded: {exc!r}")
-        return {}
-    except Exception as exc:  # noqa: BLE001 - 展示增强，DB 故障不得影响主查询
-        log.warning(f"trace origins: payload lookup failed: {exc!r}")
-        return {}
+def trace_origin_resolver(db, db_lock):
+    """构造 `seq -> 原事件 seq` 的批量解析器（**一次** db_lock 内完成两步查询）。
+
+    留痕行的 payload 既不在响应投影里（payload_view 只回 files/guard_impact），
+    三种写入形态还不一致：`runtime_retry` 带 event_seq，`stalled`/`blocked` 只带
+    task_id。因此在同一把锁里先取 payload 列，再按 task_id 批量反查
+    `agent_tasks.event_seq`，避免请求路径上抢两次进程级全局锁（QA #5402 CS7-02）。
+    """
+    def _resolve(seqs):
+        if not seqs:
+            return {}
+        with db_lock:
+            c = db.cursor()
+            try:
+                c.execute(
+                    "SELECT seq, payload FROM events WHERE seq IN ({})".format(
+                        ",".join("?" * len(seqs))),
+                    tuple(seqs))
+                payloads = {int(r[0]): r[1] for r in c.fetchall()}
+                origins, task_ids = {}, {}
+                for seq, rp in payloads.items():
+                    pl = _payload_dict(rp)
+                    try:
+                        origin = int(pl.get("event_seq") or 0)
+                    except (TypeError, ValueError):
+                        origin = 0
+                    if origin:
+                        origins[seq] = origin
+                        continue
+                    tid = str(pl.get("task_id") or "")
+                    if tid:
+                        task_ids[seq] = tid
+                if task_ids:
+                    ids = sorted(set(task_ids.values()))
+                    c.execute(
+                        "SELECT id, event_seq FROM agent_tasks WHERE id IN ({})".format(
+                            ",".join("?" * len(ids))),
+                        tuple(ids))
+                    by_task = {str(r[0]): int(r[1]) for r in c.fetchall()
+                               if r[1] is not None}
+                    for seq, tid in task_ids.items():
+                        if by_task.get(tid):
+                            origins[seq] = by_task[tid]
+                return origins
+            finally:
+                c.close()
+    return _resolve
 
 
-def _fetch_task_origins(traces, extra, task_seq_loader) -> dict:
-    """`task_id -> event_seq` 兜底（stalled/blocked 的 payload 没有 event_seq）。"""
-    unresolved = [e for e in traces
-                  if not _trace_origin_seq(e, extra) and _trace_task_id(e, extra)]
-    if not unresolved or task_seq_loader is None:
-        return {}
-    task_ids = sorted({_trace_task_id(e, extra) for e in unresolved})
-    try:
-        return task_seq_loader(task_ids) or {}
-    except (TypeError, ValueError, KeyError) as exc:
-        log.debug(f"trace origins: task lookup degraded: {exc!r}")
-        return {}
-    except Exception as exc:  # noqa: BLE001 - 同上，降级不影响主查询
-        log.warning(f"trace origins: task lookup failed: {exc!r}")
-        return {}
+def _resolve_origins(traces, extra, origin_loader) -> dict:
+    """给还没有原事件的留痕行解析 origin：行内 payload 优先，否则批量补查一次。"""
+    resolved, missing = {}, []
+    for e in traces:
+        origin = _trace_origin_seq(e, extra)
+        if origin:
+            resolved[id(e)] = origin
+        else:
+            missing.append(e)
+    if missing and origin_loader is not None:
+        try:
+            extra_origins = origin_loader([int(e["seq"]) for e in missing
+                                           if e.get("seq") is not None]) or {}
+        except (TypeError, ValueError, KeyError) as exc:
+            log.debug(f"trace origins: lookup degraded: {exc!r}")
+            extra_origins = {}
+        except Exception as exc:  # noqa: BLE001 - 展示增强，DB 故障不得影响主查询
+            log.warning(f"trace origins: lookup failed: {exc!r}")
+            extra_origins = {}
+        for e in missing:
+            origin = extra_origins.get(int(e.get("seq") or 0)) or 0
+            if origin:
+                resolved[id(e)] = int(origin)
+    return resolved
 
 
-def _aggregate_trace_marks(traces, extra, task_origins, by_seq) -> None:
+def _aggregate_trace_marks(traces, resolved, by_seq) -> None:
     """把每类留痕按原事件聚合成 `trace_marks`，并给原事件行补 `retry_count`。"""
     marks = {}
     for e in traces:
-        origin = _trace_origin_seq(e, extra)
-        if not origin:
-            try:
-                origin = int(task_origins.get(_trace_task_id(e, extra)) or 0)
-            except (TypeError, ValueError):
-                origin = 0
+        origin = resolved.get(id(e))
         if not origin:
             continue
         e["origin_event_seq"] = origin
@@ -246,7 +248,7 @@ def _aggregate_trace_marks(traces, extra, task_origins, by_seq) -> None:
             target["retry_count"] = counts["retry"]
 
 
-def attach_trace_origins(events, payload_loader=None, task_seq_loader=None) -> None:
+def attach_trace_origins(events, origin_loader=None) -> None:
     """回填系统留痕事件的原事件归属，并给留痕行打上 `is_trace` / `trace_kind`。
 
     只写展示字段（`is_trace` / `trace_kind` / `origin_event_seq` / `trace_marks` /
@@ -254,9 +256,8 @@ def attach_trace_origins(events, payload_loader=None, task_seq_loader=None) -> N
     会让 dict 消费者（CLI `grape issues pipeline detail`、脚本、旧前端 chunk）
     在留痕行上炸 `'str' object has no attribute 'get'`（QA #5402 F-1）。
 
-    payload 不在行内时由 payload_loader 按 seq 批量补查，只用于解析；
-    原事件的定位优先 `event_seq`，取不到时用 `task_id` 经 task_seq_loader 反查。
-    任一 loader 缺失或抛错都只降级（留痕行保留无 origin 形态），绝不抛。
+    `origin_loader(seqs)` 负责在库里解析仍在窗口外的归属（见 trace_origin_resolver）；
+    缺失或抛错都只降级（留痕行保留无 origin 形态），绝不抛。
     """
     if not events:
         return
@@ -268,9 +269,8 @@ def attach_trace_origins(events, payload_loader=None, task_seq_loader=None) -> N
     if not traces:
         return
     _mark_trace_rows(traces)
-    extra = _fetch_payloads(by_seq, payload_loader)
-    task_origins = _fetch_task_origins(traces, extra, task_seq_loader)
-    _aggregate_trace_marks(traces, extra, task_origins, by_seq)
+    resolved = _resolve_origins(traces, {}, origin_loader)
+    _aggregate_trace_marks(traces, resolved, by_seq)
 
 
 def is_dedup_leftover_event(e) -> bool:

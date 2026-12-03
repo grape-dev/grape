@@ -1,5 +1,4 @@
 """Pipeline 路由：Issue 工作流聚合展示"""
-import json
 import time
 from fastapi import APIRouter, Depends, Query
 from src.api.deps import require_no_session_token
@@ -599,21 +598,16 @@ def _pipeline_window(repo_keys: list, scene_filter: str, need: int):
 def _attach_trace_origins(db, db_lock, events) -> None:
     """给系统留痕事件回填原事件 seq 与留痕标记（原地修改，只写展示字段）。
 
-    本路由的 events 查询不带宽 payload（payload 是对外投影），这里只把两个批量
-    补查器注入给 `pipeline_status.attach_trace_origins`：读侧逻辑与需求详情页
-    共用同一份实现，避免两处口径分叉。
+    读侧逻辑与需求详情页共用 `pipeline_status`：这里只注入一次锁内批量解析器，
+    不自己拼 SQL，避免两条读路径口径分叉。
 
     失败只降级不抛：时间线归属是展示增强，不得让流水线主查询整体失败。
     """
     if not events:
         return
-    from src.api.pipeline_status import (attach_trace_origins,
-                                        trace_payload_loader,
-                                        trace_task_seq_loader)
+    from src.api.pipeline_status import attach_trace_origins, trace_origin_resolver
 
-    attach_trace_origins(events,
-                         payload_loader=trace_payload_loader(db, db_lock),
-                         task_seq_loader=trace_task_seq_loader(db, db_lock))
+    attach_trace_origins(events, origin_loader=trace_origin_resolver(db, db_lock))
 
 
 @router.get("/{owner}/{repo}", operation_id="pipeline_get", summary="Repository pipeline roadmap", description="Repository pipeline roadmap (stage/nodes/events) for the current user. Issue #542: `history_limit` (default 50) caps the returned history items (most recent first); `history_total` carries the untruncated count. Issue #1077-S: optional `scene_id` scopes the whole response (active/history/stats/history_total) to one scene, so the scene detail page is no longer limited by the repo-wide recent window.")

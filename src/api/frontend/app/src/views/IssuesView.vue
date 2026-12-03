@@ -1012,7 +1012,6 @@ const TASK_DEFAULTS = {
   pipeline_scene: '流水线',
   event_history: '事件历史',
   // 系统留痕折叠：原事件行尾的重派徽标 / 无法归属原事件时的紧凑行标签
-  retry_record: '重派留痕',
   retry_badge: '已重派',
   stalled_badge: '停滞留痕',
   blocked_badge: '阻塞留痕',
