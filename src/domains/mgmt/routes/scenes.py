@@ -1443,12 +1443,15 @@ def apply_market_scene(market_id: int, user: dict = Depends(require_no_session_t
     # Issue #4041：市场模板里的个人技能不跨仓携带——剥离为 skill_pending 并在回执列出。
     _stripped_personal = _strip_personal_skills(
         nodes, repo_key, f"market:{market_id}")
-    _strip_personal_plugins(nodes, repo_key, f"market:{market_id}",
-                            user.get("id") or "")
+    _stripped_plugins = _strip_personal_plugins(
+        nodes, repo_key, f"market:{market_id}", user.get("id") or "")
 
     # Issue #1758：应用市场模板前复核技能 scope——repo 级场景**按名**引用 user
     # 技能一律拒绝（含创建者本人），显式有效 skill_id 已在上一步剥离。
     _validate_scene_skill_scope(nodes, repo_key)
+    # Issue #5461：应用前复核插件 scope——未安装/不在市场降级 plugin_pending，
+    # user 档已在剥离阶段移除，残留冲突仍按 400 阻断。
+    _validate_scene_plugin_scope(nodes, repo_key, user_id=user.get("id") or "")
 
     # 检查场景引用的 skill 是否都存在（基于 scene_skill_ref 的 skill_id 查 skill 表）
     from src.kernel.session_manager import db, db_lock
@@ -1555,7 +1558,8 @@ def apply_market_scene(market_id: int, user: dict = Depends(require_no_session_t
         credential_required = []
     return {"message": f"场景 '{scene['display_name']}' 已创建", "scene_id": scene_id,
             "credential_required": credential_required,
-            "cleared_skills": _stripped_personal}
+            "cleared_skills": _stripped_personal,
+            "cleared_plugins": _stripped_plugins}
 
 @router.get("/market/{market_id}/experience-check", operation_id="scenes_market_experience_check", summary="Market scene experience pre-check", description="Pre-check before experiencing: {repo_exists, scene_applied, full_name, scene_name}.")
 def check_market_scene_experience(market_id: int, user: dict = Depends(get_current_user_or_api_key)):
@@ -1818,8 +1822,11 @@ async def experience_market_scene(market_id: int, user: dict = Depends(require_n
     # Issue #4041：体验市场模板同样不携带他人个人技能，剥离回执随响应返回。
     _stripped_personal = _strip_personal_skills(
         nodes, experience_repo_key, f"market:{market_id}")
-    _strip_personal_plugins(nodes, experience_repo_key, f"market:{market_id}",
-                            user.get("id") or "")
+    _stripped_plugins = _strip_personal_plugins(
+        nodes, experience_repo_key, f"market:{market_id}", user.get("id") or "")
+    # Issue #5461：体验路径同样按单一判官复核插件 scope（未安装降级 plugin_pending）。
+    _validate_scene_plugin_scope(
+        nodes, experience_repo_key, user_id=user.get("id") or "")
     nodes_json_str = json.dumps(nodes, ensure_ascii=False)
 
     # display_name 查重：仓库内不能有同名场景（排除自己）
@@ -1889,7 +1896,8 @@ async def experience_market_scene(market_id: int, user: dict = Depends(require_n
     return {"full_name": full_name, "scene_id": scene_id,
             "already_exists": already_exists, "hosted": hosted,
             "host_error": host_error, "message": msg,
-            "cleared_skills": _stripped_personal}
+            "cleared_skills": _stripped_personal,
+            "cleared_plugins": _stripped_plugins}
 
 @router.post("/market/{market_id}/like", operation_id="scenes_market_like_toggle", summary="Toggle scene like", description="Toggles a scene like.")
 def toggle_scene_like(market_id: int, user: dict = Depends(require_no_session_token)):
@@ -2897,6 +2905,8 @@ class SceneNodeInput(BaseModel):
     enabled: bool = True
     engine_runtime_ids: list = []
     plugins: list = []  # Issue #1089 挂点①：节点级插件多选（软引用，应用场景时协商凭据）
+    plugin_pending: list = []  # Issue #5461：未安装/不在市场插件降级标记（对标 skill_pending）
+    plugin_user_confirmed: list = []  # Issue #5461：个人档插件显式确认名单（全仓共享）
     # Issue #1208：uid 池（D12 姊妹字段，与 ids 双非空拒绝）+ selector 标签池
     # （三模式同 node 互斥，D7；保存端为权威校验点）
     engine_runtime_uids: list = []
@@ -3679,6 +3689,7 @@ def copy_scene(scene_id: str, body: CopySceneRequest | None = None,
                     "secret_field_count": sum(1 for f in custom_fields if f.get("is_secret")),
                     "dropped_engine_count": len(dropped_engines),
                     "cleared_skill_count": len(cleared_skills),
+                    "cleared_plugin_count": len(cleared_plugins),
                     "dropped_linked_repo_count": len(dropped_linked_repos),
                     "pr_subscription_disabled": pr_disabled})
     except Exception as _audit_err:
@@ -3690,6 +3701,7 @@ def copy_scene(scene_id: str, body: CopySceneRequest | None = None,
         "is_creator": is_creator,
         "redacted_fields": redacted_fields,
         "cleared_skills": cleared_skills,
+        "cleared_plugins": cleared_plugins,
         "dropped_engines": dropped_engines,
         "dropped_linked_repos": dropped_linked_repos,
         "pr_subscription_disabled": pr_disabled,
@@ -4049,7 +4061,12 @@ def _strip_personal_plugins(nodes: list, repo_key: str, scene_id: str = "",
             continue
         node["plugins"] = kept
         if pending:
-            node["plugin_pending"] = pending
+            _existing_pending = [str(x).strip() for x in (node.get("plugin_pending") or [])
+                                 if str(x).strip()]
+            for _name in pending:
+                if _name not in _existing_pending:
+                    _existing_pending.append(_name)
+            node["plugin_pending"] = _existing_pending
         node.pop("plugin_user_confirmed", None)
         stripped.extend([{"node_id": node.get("id") or node.get("tag") or "",
                           **r} for r in removed])

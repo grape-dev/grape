@@ -29,10 +29,6 @@ def plugin_name(entry) -> str:
     return str(entry or "").strip()
 
 
-def _canonical_name(entry) -> str:
-    return plugin_name(entry)
-
-
 def _entry_confirmed(node: dict, entry) -> bool:
     name = plugin_name(entry)
     if not name:
@@ -41,30 +37,6 @@ def _entry_confirmed(node: dict, entry) -> bool:
         return True
     confirmed = node.get("plugin_user_confirmed") or []
     return name in {str(x).strip() for x in confirmed if str(x).strip()}
-
-
-def _pick_row(rows, repo_key: str, user_id: str):
-    """Pick the most specific visible plugin row for this repo/user context."""
-    if not rows:
-        return None
-    for scope in ("official", "installed"):
-        for row in rows:
-            if (row[2] or "") == scope:
-                return row
-    if repo_key:
-        for row in rows:
-            if (row[2] or "") == "repo" and (row[3] or "") == repo_key:
-                return row
-    if user_id:
-        for row in rows:
-            if (row[2] or "") == "user" and str(row[3] or "") == str(user_id):
-                return row
-    # Not owned by this context: return something so the caller can report the
-    # actual scope mismatch instead of silently degrading to pending.
-    for row in rows:
-        if (row[2] or "") == "repo":
-            return row
-    return rows[0]
 
 
 def get_plugin_scope_info(name: str, repo_key: str = "", user_id: str = "") -> dict:

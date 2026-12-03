@@ -172,3 +172,134 @@ def test_patch_node_plugins_blocks_user_scope(monkeypatch):
             user={"id": _USER, "username": "u5461", "auth_type": "api_key"},
             repo="org/plugin-5461")
     assert exc.value.status_code == 400
+
+
+def _http_client(monkeypatch):
+    """TestClient + 依赖覆盖；隔离引擎校验，聚焦请求体→模型→落库边界。"""
+    from fastapi.testclient import TestClient
+    from src.api.main import app
+    from src.api.deps import require_no_session_token
+    from src.domains.mgmt.routes import scenes
+
+    user = {"id": int(_USER), "username": "u5461", "auth_type": "jwt"}
+    app.dependency_overrides[require_no_session_token] = lambda: dict(user)
+    monkeypatch.setattr(scenes, "_resolve_repo_key", lambda repo: _REPO)
+    monkeypatch.setattr(scenes, "_validate_scene_engine_ids", lambda *a, **k: None)
+    monkeypatch.setattr(scenes, "_validate_scene_pool_capability", lambda *a, **k: None)
+    return TestClient(app), app, require_no_session_token
+
+
+def _scene_nodes(scene_id, repo_key=_REPO):
+    import json
+    with db_lock:
+        c = db.cursor()
+        row = c.execute(
+            "SELECT nodes_json FROM devops_pipeline_scene WHERE scene_id=? AND repo_key=?",
+            (scene_id, repo_key)).fetchone()
+    assert row, "场景未落库"
+    return json.loads(row[0])
+
+
+def test_create_scene_over_http_persists_plugin_confirmation(monkeypatch):
+    """QA 阻断复现：POST 请求体里的个人档确认标记必须穿过模型层落库。"""
+    tc, app, dep = _http_client(monkeypatch)
+    try:
+        r = tc.post("/api/scenes?repo=org/plugin-5461", json={
+            "name": "i5461-http-create",
+            "nodes": [{
+                "id": "coding", "tag": "coding", "skill": "s",
+                "next": "done", "handoff": "complete",
+                "plugins": ["p5461-user"],
+                "plugin_user_confirmed": ["p5461-user"],
+            }],
+        })
+        assert r.status_code == 200, r.text
+        node = _scene_nodes(r.json()["scene_id"])[0]
+        assert node["plugins"] == ["p5461-user"]
+        assert node["plugin_user_confirmed"] == ["p5461-user"]
+    finally:
+        app.dependency_overrides.pop(dep, None)
+
+
+def test_update_scene_over_http_persists_plugin_confirmation(monkeypatch):
+    """PUT 保存同样不得丢弃个人档确认标记（SceneNodeInput.model_dump 边界）。"""
+    from src.api.pipeline_config import create_custom_scene, invalidate_scene_cache
+    import uuid
+
+    scene_id = "i5461-http-update-" + uuid.uuid4().hex[:8]
+    create_custom_scene(
+        scene_id=scene_id, name=scene_id, description="",
+        repo_key=_REPO, nodes=[{"id": "coding", "tag": "coding",
+                                "skill": "", "next": "done", "handoff": "complete"}],
+        created_by="u5461")
+    invalidate_scene_cache(scene_id, _REPO)
+
+    tc, app, dep = _http_client(monkeypatch)
+    try:
+        r = tc.put(f"/api/scenes/{scene_id}?repo=org/plugin-5461", json={
+            "nodes": [{
+                "id": "coding", "tag": "coding", "skill": "s",
+                "next": "done", "handoff": "complete",
+                "plugins": ["p5461-user"],
+                "plugin_user_confirmed": ["p5461-user"],
+            }],
+        })
+        assert r.status_code == 200, r.text
+        node = _scene_nodes(scene_id)[0]
+        assert node["plugins"] == ["p5461-user"]
+        assert node["plugin_user_confirmed"] == ["p5461-user"]
+    finally:
+        app.dependency_overrides.pop(dep, None)
+
+
+def test_strip_personal_plugins_merges_existing_pending():
+    """Standards：剥离个人插件时不得覆盖已有的 plugin_pending。"""
+    from src.domains.mgmt.routes.scenes import _strip_personal_plugins
+
+    nodes = [{"id": "coding", "tag": "coding",
+              "plugins": ["p5461-user", "p5461-official"],
+              "plugin_pending": ["p5461-missing-existing"]}]
+    stripped = _strip_personal_plugins(nodes, _REPO, "copy:i5461", user_id=_USER)
+    assert [x["plugin"] for x in stripped] == ["p5461-user"]
+    assert nodes[0]["plugins"] == ["p5461-official"]
+    assert set(nodes[0]["plugin_pending"]) == {
+        "p5461-missing-existing", "p5461-user"}
+
+
+def test_market_apply_returns_cleared_plugins_and_pending(monkeypatch):
+    """Spec 中 3：市场应用回执含 cleared_plugins，未安装插件落 plugin_pending。"""
+    import json
+    import src.api.pipeline_config as pipeline_config
+    import src.domains.mgmt.user.db as user_db
+    from src.domains.mgmt.routes import scenes
+
+    monkeypatch.setattr(scenes, "_resolve_repo_key", lambda repo: _REPO)
+    monkeypatch.setattr(
+        user_db, "get_scene_market_by_id",
+        lambda mid: {
+            "display_name": "i5461-market", "name": "i5461-market",
+            "description": "", "onboarding": "repo-onboarding",
+            "scope": "public", "preset_custom_fields": "[]",
+            "nodes_json": json.dumps([{
+                "id": "coding", "tag": "coding", "skill": "",
+                "next": "done", "handoff": "complete",
+                "plugins": ["p5461-user", "p5461-missing"],
+            }]),
+        })
+    captured = {}
+
+    def _create(**kw):
+        captured.update(kw)
+        return 1
+
+    monkeypatch.setattr(pipeline_config, "create_custom_scene", _create)
+    monkeypatch.setattr(pipeline_config, "update_custom_scene", lambda **kw: True)
+
+    out = scenes.apply_market_scene(
+        9001, user={"id": int(_USER), "username": "u5461"},
+        owner="org", repo="plugin-5461")
+    assert [x["plugin"] for x in out["cleared_plugins"]] == ["p5461-user"]
+    node = captured["nodes"][0]
+    assert node["plugins"] == ["p5461-missing"]
+    # 剥离的个人插件与未安装插件都进入 pending（各自待重选/安装）
+    assert set(node["plugin_pending"]) == {"p5461-user", "p5461-missing"}

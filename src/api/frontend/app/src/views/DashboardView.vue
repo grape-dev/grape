@@ -1849,8 +1849,12 @@ const pluginConfirm = reactive({ open: false, names: '' })
 function pluginKeyOf(p) {
   return (p.scope || 'official') + ':' + p.plugin_name
 }
+function pluginKeyName(key) {
+  const sep = (key || '').indexOf(':')
+  return sep >= 0 ? key.slice(sep + 1) : (key || '')
+}
 function pluginIsSelected(p) {
-  return pluginPanel.selected.includes(p.plugin_name)
+  return pluginPanel.selected.includes(pluginKeyOf(p))
 }
 const pluginGroups = computed(() => {
   const q = pluginPanel.q.toLowerCase().trim()
@@ -3619,8 +3623,7 @@ function closePluginModal() {
 }
 function openPluginModal(agentType) {
   pluginPanel.agentType = agentType
-  const node = editNodes.value.find((n) => n.id === agentType)
-  pluginPanel.selected = ((node && node.plugins) || []).slice()
+  pluginPanel.selected = []
   pluginPanel.q = ''
   pluginPanel.plugins = []
   pluginPanel.open = true
@@ -3632,7 +3635,7 @@ function openPluginModal(agentType) {
     .then(function (r) {
       pluginPanel.plugins = r.plugins || []
       pluginPanel.plugins.forEach(function (p) {
-        pluginPickCache[p.plugin_name] = {
+        pluginPickCache[pluginKeyOf(p)] = {
           name: p.plugin_name,
           display: p.display_name || p.plugin_name,
           scope: p.scope || 'official',
@@ -3641,25 +3644,57 @@ function openPluginModal(agentType) {
         }
       })
       applyPluginNames(pluginPanel.plugins)
+      _restorePluginSelection(agentType)
     })
     .catch(function () {
       pluginPanel.plugins = []
+      _restorePluginSelection(agentType)
       app().showToast(t('dv2.plugin_load_failed') || '插件列表加载失败')
     })
 }
+function _restorePluginSelection(agentType) {
+  const node = editNodes.value.find((n) => n.id === agentType)
+  const names = (node && node.plugins) || []
+  const confirmed = (node && node.plugin_user_confirmed) || []
+  const selected = []
+  names.forEach(function (name) {
+    const matches = pluginPanel.plugins.filter(function (p) {
+      return p.plugin_name === name
+    })
+    if (!matches.length) {
+      const pendingKey = 'pending:' + name
+      if (!selected.includes(pendingKey)) selected.push(pendingKey)
+      return
+    }
+    let pick = null
+    if (confirmed.includes(name)) {
+      pick = matches.find(function (p) { return p.scope === 'user' }) || null
+    }
+    if (!pick) {
+      pick = matches.find(function (p) { return p.scope !== 'user' }) || matches[0]
+    }
+    const key = pluginKeyOf(pick)
+    if (!selected.includes(key)) selected.push(key)
+  })
+  pluginPanel.selected = selected
+}
 function togglePluginPick(p) {
-  const name = p.plugin_name
-  const idx = pluginPanel.selected.indexOf(name)
+  const key = pluginKeyOf(p)
+  const idx = pluginPanel.selected.indexOf(key)
   if (idx >= 0) pluginPanel.selected.splice(idx, 1)
-  else pluginPanel.selected.push(name)
+  else pluginPanel.selected.push(key)
 }
 function _selectedUserPlugins() {
   const node = editNodes.value.find((n) => n.id === pluginPanel.agentType)
   const confirmed = (node && node.plugin_user_confirmed) || []
-  return pluginPanel.selected.filter(function (name) {
-    const entry = pluginPickCache[name] || {}
-    return entry.scope === 'user' && !confirmed.includes(name)
+  const out = []
+  pluginPanel.selected.forEach(function (key) {
+    const entry = pluginPickCache[key]
+    if (!entry || entry.scope !== 'user') return
+    if (confirmed.includes(entry.name)) return
+    if (!out.includes(entry.name)) out.push(entry.name)
   })
+  return out
 }
 function confirmPluginPick() {
   const needConfirm = _selectedUserPlugins()
@@ -3682,7 +3717,13 @@ function confirmPersonalPlugin() {
 function applyPluginPick(userNames) {
   const node = editNodes.value.find((n) => n.id === pluginPanel.agentType)
   if (node) {
-    node.plugins = pluginPanel.selected.slice()
+    const names = []
+    pluginPanel.selected.forEach(function (key) {
+      const entry = pluginPickCache[key]
+      const name = entry ? entry.name : pluginKeyName(key)
+      if (name && !names.includes(name)) names.push(name)
+    })
+    node.plugins = names
     const confirmed = (node.plugin_user_confirmed || []).slice()
     ;(userNames || []).forEach(function (name) {
       if (!confirmed.includes(name)) confirmed.push(name)
@@ -3691,12 +3732,17 @@ function applyPluginPick(userNames) {
       return node.plugins.includes(name)
     })
     // 选择列表中不存在的插件 → 标 plugin_pending（后端保存时会再判定一次）
+    const knownNames = {}
+    ;(pluginPanel.plugins || []).forEach(function (p) {
+      if (p && p.plugin_name) knownNames[p.plugin_name] = true
+    })
     const pending = (node.plugin_pending || []).filter(function (name) {
       return node.plugins.includes(name)
     })
     node.plugins.forEach(function (name) {
-      if (!pluginPickCache[name] && !pending.includes(name)) pending.push(name)
-      if (pluginPickCache[name]) {
+      const known = !!knownNames[name]
+      if (!known && !pending.includes(name)) pending.push(name)
+      if (known) {
         const pi = pending.indexOf(name)
         if (pi >= 0) pending.splice(pi, 1)
       }
