@@ -368,6 +368,35 @@ class TestWrapperOverriddenDiagnosticFlag:
             "死赋值（全仓无读取方）必须删除"
 
 
+class TestWorkerPrSubscriptionExemption:
+    """PR #2879 QA 第 2 轮新观察 1：worker 侧零产出门禁与 direct 同口径豁免 PR 订阅任务。"""
+
+    def test_pseudo_id_detection(self):
+        """行为断言：worker 任务行的 PR 订阅伪 issue_id 必须被判出（豁免判据本体）。"""
+        from src.domains.runtime.engine.delivery_verify import is_pr_subscription_issue_id
+        assert is_pr_subscription_issue_id("#pr_2025")
+        assert is_pr_subscription_issue_id("#pr_2025_scene-7d5bbf8e")
+        assert is_pr_subscription_issue_id("pr_2025")
+        assert not is_pr_subscription_issue_id("#5370")
+        assert not is_pr_subscription_issue_id("5370")
+        assert not is_pr_subscription_issue_id("")
+        assert not is_pr_subscription_issue_id(None)
+
+    def test_worker_gate_consumes_the_marker(self):
+        """守卫：agent.py worker 侧门禁条件必须消费 is_pr_subscription_issue_id。
+
+        内联门禁条件无法脱离 6000 行执行链单测，按仓内「顺序/条件约束落
+        源级守卫」惯例锚定 `_write_denied = False` 后的判定段。
+        """
+        import inspect
+        from src.domains.runtime.engine import agent
+        src = inspect.getsource(agent)
+        i = src.index("_write_denied = False")
+        gate = src[i:i + 1200]
+        assert "is_pr_subscription_issue_id" in gate, \
+            "worker 侧门禁必须按伪 issue_id 豁免 PR 订阅任务（与 direct 同口径）"
+
+
 class TestWorkerCompleteTaskDemotion:
     def test_write_denied_demotes_to_failed(self, _worker_hooks):
         _complete(write_denied=True)

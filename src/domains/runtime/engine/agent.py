@@ -5530,7 +5530,14 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                                 # 随 complete 上报 write_denied，服务端复用 delivery_verify
                                 # 的 fail-closed 结构改记 codearts_write_denied。
                                 _write_denied = False
-                                if (t.get("agent_type") or "") == "coding":
+                                # PR #2879 QA 第 2 轮新观察 1：PR 订阅任务（伪 issue_id
+                                # #pr_<n>）与 direct 侧 evt._pr_sub_pr_number 豁免同口径——
+                                # 该类任务只回帖交付、工作区天然不产生 commit，按「零产出」
+                                # 判会误杀（worker/direct 双口径必须一致）。
+                                from src.domains.runtime.engine.delivery_verify import (
+                                    is_pr_subscription_issue_id)
+                                if ((t.get("agent_type") or "") == "coding"
+                                        and not is_pr_subscription_issue_id(t.get("issue_id"))):
                                     try:
                                         from src.domains.runtime.engine.delivery_verify import (
                                             detect_codearts_write_denied)

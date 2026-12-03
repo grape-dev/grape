@@ -189,7 +189,6 @@ class TestDirectWriteDeniedGate:
         该类任务只回帖交付、工作区天然不产生 commit——按「零产出」判会误杀。
         """
         _run_direct(pr_sub=2025)
-        print("WS:", subprocess.run(["git","-C",str(_direct_env["ws"]),"status","--porcelain"],capture_output=True,text=True).stdout)
         tid, status, kw = _direct_env["statuses"][-1]
         assert status == "completed", "PR 订阅任务不得被零产出门禁误判 failed"
         assert kw.get("exit_code", 0) == 0
