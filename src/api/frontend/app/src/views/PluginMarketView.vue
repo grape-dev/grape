@@ -89,6 +89,14 @@
           >
             {{ tp('upload_plugin') }}
           </button>
+          <!-- Issue #5518：「上传」旁的无代码创建向导（OpenAPI URL / MCP 地址 / 现有 Skill） -->
+          <button
+            v-if="tab !== 'official'"
+            class="bt bt-o bt-s pm__create-btn"
+            @click="openWizard"
+          >
+            {{ tp('create_plugin') }}
+          </button>
         </div>
       </div>
 
@@ -641,6 +649,159 @@
         }}</AGButton>
         <AGButton size="sm" :disabled="installing" @click="doInstallConfirm">
           {{ installing ? tp('installing_short') : tp('install') }}
+
+    <!-- ═══ 创建插件向导（Issue #5518：源 → 生成包 → 预览编辑 → 校验上架）═══ -->
+    <AGModal :open="showWizard" :title="tp('wizard.title')" @close="closeWizard">
+      <div class="pm__form pm__wizard">
+        <div class="pm__wsteps">
+          <span :class="['pm__wstep', wizardStep === 1 ? 'is-on' : '']">
+            1 {{ tp('wizard.step_source') }}
+          </span>
+          <span :class="['pm__wstep', wizardStep === 2 ? 'is-on' : '']">
+            2 {{ tp('wizard.step_preview') }}
+          </span>
+          <span :class="['pm__wstep', wizardStep === 3 ? 'is-on' : '']">
+            3 {{ tp('wizard.step_publish') }}
+          </span>
+        </div>
+
+        <!-- 第一步：选源（OpenAPI 文档地址 / MCP 地址 / 现有技能） -->
+        <div v-if="wizardStep === 1" class="pm__wstep-body">
+          <div class="srow pm__srow">
+            <label>{{ tp('wizard.source_type_label') }}</label>
+            <AGSelect v-model="wizardSourceType" :options="wizardSourceOpts" class="pm__f1" />
+          </div>
+          <div class="srow pm__srow">
+            <label>{{ tp('wizard.source_label') }}</label>
+            <input
+              v-model="wizardSource"
+              class="pm__srcinput"
+              :placeholder="wizardSourcePlaceholder"
+            />
+          </div>
+          <div class="pm__whint">{{ tp('wizard.source_hint_' + wizardSourceType) }}</div>
+        </div>
+
+        <!-- 第二步：生成物预览（可编辑后重新生成；命令面可勾选） -->
+        <div v-if="wizardStep === 2 && wizardPreview" class="pm__wstep-body">
+          <div class="pm__wsum">
+            <span class="pm__wsum-name">{{ wizardForm.name || tp('wizard.name_label') }}</span>
+            <span class="pm__wsum-ver">v{{ wizardPreview.plugin_json.version }}</span>
+            <span class="tg tg-i pm__wsum-cat">{{ wizardForm.category }}</span>
+          </div>
+          <div class="srow pm__srow">
+            <label>{{ tp('wizard.name_label') }}</label>
+            <input v-model="wizardForm.name" class="pm__srcinput" />
+          </div>
+          <div class="srow pm__srow">
+            <label>{{ tp('wizard.display_name_label') }}</label>
+            <input v-model="wizardForm.displayName" class="pm__srcinput" />
+          </div>
+          <div class="srow pm__srow">
+            <label>{{ tp('wizard.category_label') }}</label>
+            <AGSelect v-model="wizardForm.category" :options="wizardCategoryOpts" class="pm__f1" />
+          </div>
+          <div class="srow pm__srow">
+            <label>{{ tp('wizard.description_label') }}</label>
+            <input v-model="wizardForm.description" class="pm__srcinput" />
+          </div>
+          <div class="pm__wcmds">
+            <div class="pm__wcmds-title">
+              {{ tp('wizard.commands_label', { count: wizardSelectedCommands.length }) }}
+            </div>
+            <div class="pm__wcmds-list">
+              <label
+                v-for="cmd in wizardPreview.commands || []"
+                :key="cmd.name"
+                class="pm__wcmd"
+              >
+                <input v-model="wizardSelectedCommands" type="checkbox" :value="cmd.name" />
+                <span class="pm__wcmd-name">{{ cmd.name }}</span>
+                <span v-if="cmd.description" class="pm__wcmd-desc">{{ cmd.description }}</span>
+              </label>
+            </div>
+            <div class="pm__whint">{{ tp('wizard.commands_hint') }}</div>
+          </div>
+          <div class="pm__wfiles">
+            <div class="pm__wfiles-title">
+              {{ tp('wizard.files_label', { count: wizardFileList.length }) }}
+            </div>
+            <span v-for="f in wizardFileList" :key="f" class="pm__wfile">{{ f }}</span>
+          </div>
+          <!-- 生成期软提示（如 MCP 对端未暴露 tools/list 的回落说明）不静默吞掉 -->
+          <div v-if="wizardWarnings.length" class="pm__wwarn">
+            <div class="pm__wwarn-title">{{ tp('wizard.warnings_title', { count: wizardWarnings.length }) }}</div>
+            <div v-for="(w, i) in wizardWarnings" :key="i" class="pm__wwarn-item">
+              {{ w.reason }}
+            </div>
+          </div>
+          <div v-if="wizardPreview.l0 && wizardPreview.l0.valid" class="pm__whint">
+            ✅ {{ tp('wizard.l0_ok') }}
+          </div>
+        </div>
+
+        <!-- 第三步：作用域/分类确认后走既有 L0 门禁 + 上传链 -->
+        <div v-if="wizardStep === 3" class="pm__wstep-body">
+          <div class="srow pm__srow">
+            <label>{{ tp('wizard.scope_label') }}</label>
+            <AGSelect
+              v-model="wizardUpload.scope"
+              :options="[
+                { value: 'user', label: tp('scope_user') },
+                { value: 'repo', label: tp('scope_repo') },
+              ]"
+              class="pm__f1"
+            />
+          </div>
+          <div v-if="wizardUpload.scope === 'repo'" class="srow pm__srow">
+            <label>{{ tp('upload.repo_label') }}</label>
+            <span>{{ currentRepo || tp('no_repo_selected') }}</span>
+          </div>
+          <div class="srow pm__srow">
+            <label>{{ tp('wizard.db_category_label') }}</label>
+            <AGSelect v-model="wizardUpload.categoryId" :options="categoryOpts" class="pm__f1" />
+          </div>
+          <div v-if="wizardPct > 0 && wizardBusy" class="pm__upload-prog">
+            <div class="pm__upload-txt">{{ tp('upload.uploading') }} {{ wizardPct }}%</div>
+            <div class="pm__upload-bar"><div :style="{ width: wizardPct + '%' }"></div></div>
+          </div>
+          <div class="pm__whint">{{ tp('wizard.publish_hint') }}</div>
+        </div>
+
+        <!-- 生成/上架失败：复用 L0 结构化错误面板（check/code/path/reason/hint 逐条） -->
+        <div v-if="wizardErrors.length" class="pm__l0err">
+          <div class="pm__l0err-title">
+            {{ tp('wizard.l0_errors_title', { count: wizardErrors.length }) }}
+          </div>
+          <div class="pm__l0err-list">
+            <div v-for="(err, i) in wizardErrors" :key="i" class="pm__l0err-item">
+              <div class="pm__l0err-row">
+                <span class="tg tg-i pm__l0check">{{ err.check || '—' }}</span>
+                <span class="pm__l0code">{{ err.code || '—' }}</span>
+                <span class="pm__l0path">{{ err.path || '(root)' }}</span>
+              </div>
+              <div class="pm__l0reason">{{ err.reason || err.message || '' }}</div>
+              <div v-if="err.hint" class="pm__l0hint">💡 {{ err.hint }}</div>
+            </div>
+          </div>
+        </div>
+      </div>
+      <template #footer>
+        <AGButton size="sm" variant="plain" @click="closeWizard">{{ tp('cancel') }}</AGButton>
+        <AGButton v-if="wizardStep > 1" size="sm" variant="plain" :disabled="wizardBusy" @click="wizardStep = wizardStep - 1">
+          {{ tp('wizard.prev') }}
+        </AGButton>
+        <AGButton v-if="wizardStep === 1" size="sm" :disabled="wizardBusy" @click="generatePreview">
+          {{ wizardBusy ? tp('wizard.generating') : tp('wizard.generate') }}
+        </AGButton>
+        <AGButton v-if="wizardStep === 2" size="sm" variant="plain" :disabled="wizardBusy" @click="generatePreview">
+          {{ tp('wizard.regenerate') }}
+        </AGButton>
+        <AGButton v-if="wizardStep === 2" size="sm" :disabled="wizardBusy" @click="wizardStep = 3">
+          {{ tp('wizard.next') }}
+        </AGButton>
+        <AGButton v-if="wizardStep === 3" size="sm" :disabled="wizardBusy" @click="submitWizard">
+          {{ wizardBusy ? tp('wizard.submitting') : tp('wizard.submit') }}
         </AGButton>
       </template>
     </AGModal>
@@ -681,6 +842,7 @@ const KEY_DEFAULTS = {
   find_plugin: '查找插件',
   reset_filters: '重置',
   upload_plugin: '上传插件',
+  create_plugin: '创建',
   no_repo_selected: '请先选择仓库',
   no_plugins: '暂无插件',
   all_categories: '全部分类',
@@ -767,6 +929,54 @@ const KEY_DEFAULTS = {
   'upload.toast_upload_success': '上传成功',
   'upload.toast_upload_failed': '上传失败',
   'upload.l0_errors_title': 'L0 校验未通过（{count} 项）',
+  // Issue #5518：创建向导（无代码：源 → 生成包 → 预览编辑 → 校验上架）
+  'wizard.title': '创建插件（无需代码）',
+  'wizard.step_source': '选择来源',
+  'wizard.step_preview': '预览编辑',
+  'wizard.step_publish': '校验上架',
+  'wizard.source_type_label': '来源类型',
+  'wizard.source_label': '来源',
+  'wizard.source_openapi': 'OpenAPI 文档地址',
+  'wizard.source_mcp': 'MCP Server 地址',
+  'wizard.source_skill': '现有技能',
+  'wizard.placeholder_openapi': 'https://example.com/openapi.json（JSON / YAML）',
+  'wizard.placeholder_mcp': 'https://mcp.example.com/tools',
+  'wizard.placeholder_skill': '技能 ID（技能库里的数字 id）',
+  'wizard.source_hint_openapi': '抓取文档并生成清单 + wrapper；只允许公网 https 地址，不跟随重定向。',
+  'wizard.source_hint_mcp': '对 MCP 端点做 tools/list 发现并生成 mcp_http 插件；只允许公网 https 地址。',
+  'wizard.source_hint_skill': '把现有技能的 SKILL.md 封装成插件（随包 stdio MCP server 暴露为一个工具）。',
+  'wizard.generate': '生成预览',
+  'wizard.generating': '生成中...',
+  'wizard.regenerate': '重新生成',
+  'wizard.next': '下一步',
+  'wizard.prev': '上一步',
+  'wizard.submit': '校验并上架',
+  'wizard.submitting': '校验中...',
+  'wizard.name_label': '插件名（小写连字符）',
+  'wizard.display_name_label': '显示名',
+  'wizard.category_label': '市场品类',
+  'wizard.description_label': '描述',
+  'wizard.commands_label': '命令面（已选 {count} 条）',
+  'wizard.commands_hint': '取消勾选的命令不会写进 A1/B1 两份清单（上架后不可调用）。',
+  'wizard.files_label': '包内文件（{count} 个）',
+  'wizard.warnings_title': '生成提示（{count} 条）',
+  'wizard.l0_ok': '静态自检通过（schema + 包完整性）',
+  'wizard.l0_errors_title': '生成/上架未通过（{count} 项）',
+  'wizard.scope_label': '作用域',
+  'wizard.db_category_label': '展示分类',
+  'wizard.publish_hint': '提交后先过 L0 门禁再上传：失败会逐条列出 check/code/path/reason/hint。',
+  'wizard.toast_need_source': '请先填写来源',
+  'wizard.toast_need_preview': '请先生成预览',
+  'wizard.toast_need_commands': '至少保留一条命令',
+  'wizard.toast_generate_failed': '生成失败',
+  'wizard.toast_upload_success': '插件已上架',
+  'wizard.toast_upload_failed': '上架失败',
+  'wizard.category_dev_tools': '开发工具',
+  'wizard.category_deploy_ops': '部署运维',
+  'wizard.category_testing': '测试',
+  'wizard.category_data_processing': '数据处理',
+  'wizard.category_collaboration': '协作',
+  'wizard.category_other': '其他',
   // 复审返工（QA 202045541 P1-2/P1-3/P3-7）
   cred_free_remove: '删除',
   cred_free_pending: '自由行凭据待后端迁移，本次会话生效',
@@ -1778,6 +1988,220 @@ function doUploadAfterGate() {
     })
 }
 
+// ── 创建向导（Issue #5518：OpenAPI URL / MCP 地址 / 现有 Skill → 生成包 → 预览编辑 → 上架）──
+// 生成走 POST /api/plugin-market/convert（后端纯预览：不入库、不落盘），
+// 上架复用既有链：validate-package 门禁先行 → POST /api/plugins/upload。
+const showWizard = ref(false)
+const wizardStep = ref(1)
+const wizardBusy = ref(false)
+const wizardPct = ref(0)
+const wizardErrors = ref([])
+const wizardWarnings = ref([])
+const wizardSourceType = ref('openapi_url')
+const wizardSource = ref('')
+const wizardPreview = ref(null)
+const wizardSelectedCommands = ref([])
+const wizardForm = ref({ name: '', displayName: '', category: 'other', description: '' })
+const wizardUpload = ref({ scope: 'user', categoryId: '0' })
+
+const wizardSourceOpts = computed(function () {
+  return [
+    { value: 'openapi_url', label: tp('wizard.source_openapi') },
+    { value: 'mcp_url', label: tp('wizard.source_mcp') },
+    { value: 'skill_id', label: tp('wizard.source_skill') },
+  ]
+})
+
+const wizardSourcePlaceholder = computed(function () {
+  return tp('wizard.placeholder_' + wizardSourceType.value)
+})
+
+// B1 市场品类六枚举（清单口径；与下面上传用的 DB 分类不是一回事）
+const wizardCategoryOpts = computed(function () {
+  return [
+    { value: 'dev-tools', label: tp('wizard.category_dev_tools') },
+    { value: 'deploy-ops', label: tp('wizard.category_deploy_ops') },
+    { value: 'testing', label: tp('wizard.category_testing') },
+    { value: 'data-processing', label: tp('wizard.category_data_processing') },
+    { value: 'collaboration', label: tp('wizard.category_collaboration') },
+    { value: 'other', label: tp('wizard.category_other') },
+  ]
+})
+
+const wizardFileList = computed(function () {
+  const p = wizardPreview.value
+  if (!p || !p.files) return []
+  return Object.keys(p.files).sort()
+})
+
+function openWizard() {
+  showWizard.value = true
+  wizardStep.value = 1
+  wizardBusy.value = false
+  wizardPct.value = 0
+  wizardErrors.value = []
+  wizardWarnings.value = []
+  wizardSource.value = ''
+  wizardSourceType.value = 'openapi_url'
+  wizardPreview.value = null
+  wizardSelectedCommands.value = []
+  wizardForm.value = { name: '', displayName: '', category: 'other', description: '' }
+  wizardUpload.value = {
+    scope: tab.value === 'repo' ? 'repo' : 'user',
+    categoryId: '0',
+  }
+}
+
+function closeWizard() {
+  showWizard.value = false
+}
+
+// 生成期错误与上传期错误同构（check/code/path/reason/hint）；仅 {code,message} 时降级单条
+function pushWizardError(e) {
+  if (e && e.errors && Array.isArray(e.errors) && e.errors.length) {
+    wizardErrors.value = e.errors
+    return true
+  }
+  const d = (e && e.detail) || {}
+  const msg = d.message || (e && e.message) || ''
+  if (!msg) return false
+  wizardErrors.value = [
+    { check: '', code: d.code || (e && e.status) || '', path: '', reason: msg, hint: '' },
+  ]
+  return true
+}
+
+// 预览编辑项 → overrides（空值不下发，避免把生成物默认值覆盖成空）
+function wizardPayload() {
+  const overrides = { category: wizardForm.value.category }
+  if (wizardForm.value.name) overrides.name = wizardForm.value.name
+  if (wizardForm.value.displayName) overrides.display_name = wizardForm.value.displayName
+  if (wizardForm.value.description) overrides.description = wizardForm.value.description
+  // 命令勾选：只有用户真的裁剪过才下发（全选 = 不限制，避免误判成「只留一条」）
+  const all = (wizardPreview.value && wizardPreview.value.commands) || []
+  if (all.length && wizardSelectedCommands.value.length !== all.length) {
+    overrides.commands = wizardSelectedCommands.value.slice()
+  }
+  return {
+    source_type: wizardSourceType.value,
+    source: String(wizardSource.value || '').trim(),
+    overrides: overrides,
+  }
+}
+
+function generatePreview() {
+  const payload = wizardPayload()
+  if (!payload.source) {
+    G.app.showToast(tp('wizard.toast_need_source'))
+    return
+  }
+  wizardBusy.value = true
+  wizardErrors.value = []
+  G.API.post('/plugin-market/convert', payload)
+    .then(function (r) {
+      wizardBusy.value = false
+      wizardPreview.value = r || null
+      wizardWarnings.value = (r && r.warnings) || []
+      wizardErrors.value = (r && r.l0 && r.l0.errors) || []
+      wizardSelectedCommands.value = ((r && r.commands) || []).map(function (c) {
+        return c.name
+      })
+      // 首次生成用生成物回填编辑项；用户已填的值不覆盖
+      if (r && r.plugin_json) {
+        if (!wizardForm.value.name) wizardForm.value.name = r.plugin_json.name || ''
+        const m = r.manifest || {}
+        if (!wizardForm.value.displayName) wizardForm.value.displayName = m.display_name || ''
+        if (!wizardForm.value.description) wizardForm.value.description = m.description || ''
+        if (m.category) wizardForm.value.category = m.category
+      }
+      wizardStep.value = 2
+    })
+    .catch(function (e) {
+      wizardBusy.value = false
+      if (pushWizardError(e)) return
+      G.app.showToast((e && e.message) || tp('wizard.toast_generate_failed'))
+    })
+}
+
+// base64 生成包 → 可上传的 zip Blob（不经磁盘，纯内存还原；文件名在 append 时给）
+function base64ToZipBlob(b64) {
+  const bin = window.atob(b64)
+  const bytes = new Uint8Array(bin.length)
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i)
+  return new Blob([bytes], { type: 'application/zip' })
+}
+
+function submitWizard() {
+  const preview = wizardPreview.value
+  if (!preview || !preview.package || !preview.package.base64) {
+    G.app.showToast(tp('wizard.toast_need_preview'))
+    return
+  }
+  if (!wizardSelectedCommands.value.length) {
+    G.app.showToast(tp('wizard.toast_need_commands'))
+    return
+  }
+  if (wizardUpload.value.scope === 'repo' && !currentRepo.value) {
+    G.app.showToast(tp('upload.toast_scope_repo_required'))
+    return
+  }
+  const filename = preview.package.filename || 'plugin.zip'
+  const file = base64ToZipBlob(preview.package.base64)
+  wizardBusy.value = true
+  wizardPct.value = 0
+  wizardErrors.value = []
+
+  // ① L0 门禁先行（与手动上传同一端点/同一 multipart 口径）
+  const vfd = new FormData()
+  vfd.append('file', file, filename)
+  G.API.upload('/plugin-market/validate-package', vfd)
+    .then(function (report) {
+      if (report && report.valid === false) {
+        wizardBusy.value = false
+        wizardErrors.value = report.errors || []
+        return
+      }
+      wizardUploadPackage(file, filename)
+    })
+    .catch(function (e) {
+      // 门禁端暂不可用（未合入/404）→ 不阻断主链路，由 upload 的 400 口径兜底
+      if (e && (e.status === 404 || e.status === 405)) {
+        wizardUploadPackage(file, filename)
+        return
+      }
+      wizardBusy.value = false
+      if (pushWizardError(e)) return
+      G.app.showToast((e && e.message) || tp('wizard.toast_upload_failed'))
+    })
+}
+
+// ② 上架：POST /api/plugins/upload（字段与手动上传一致；生成包无来源仓库三件套）
+function wizardUploadPackage(file, filename) {
+  const fd = new FormData()
+  fd.append('file', file, filename)
+  fd.append('scope', wizardUpload.value.scope)
+  if (wizardUpload.value.scope === 'repo' && currentRepo.value) {
+    fd.append('repo', currentRepo.value)
+  }
+  fd.append('category_id', String(parseInt(wizardUpload.value.categoryId, 10)))
+  G.API.upload('/plugins/upload', fd, function (pct) {
+    wizardPct.value = pct
+  })
+    .then(function (r) {
+      wizardBusy.value = false
+      showWizard.value = false
+      G.app.showToast((r && r.message) || tp('wizard.toast_upload_success'))
+      page.value = 1
+      loadAll()
+    })
+    .catch(function (e) {
+      wizardBusy.value = false
+      wizardPct.value = 0
+      if (pushWizardError(e)) return
+      G.app.showToast((e && e.message) || tp('wizard.toast_upload_failed'))
+    })
+}
+
 onMounted(function () {
   loadAll()
 })
@@ -1892,6 +2316,110 @@ onBeforeUnmount(function () {
   color: var(--on-accent);
   background: var(--g-fill);
   border-color: var(--g-fill);
+}
+.pm__create-btn {
+  color: var(--a);
+  border-color: var(--a);
+}
+
+/* ═══ 创建向导（Issue #5518）：步骤条 + 预览编辑 + 命令勾选 ═══ */
+.pm__wsteps {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+.pm__wstep {
+  font-size: 11px;
+  color: var(--t2);
+  border: 1px solid var(--b);
+  border-radius: 999px;
+  padding: 2px 10px;
+}
+.pm__wstep.is-on {
+  color: var(--on-accent);
+  background: var(--a);
+  border-color: var(--a);
+}
+.pm__wstep-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.pm__whint {
+  font-size: 11px;
+  color: var(--t2);
+  line-height: 1.5;
+}
+.pm__wsum {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 12px;
+}
+.pm__wsum-ver {
+  color: var(--t2);
+}
+.pm__wcmds {
+  border: 1px solid var(--b);
+  border-radius: 10px;
+  padding: 8px 10px;
+}
+.pm__wcmds-title,
+.pm__wfiles-title,
+.pm__wwarn-title {
+  font-size: 12px;
+  font-weight: 600;
+  margin-bottom: 6px;
+}
+.pm__wcmds-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 200px;
+  overflow-y: auto;
+  margin-bottom: 6px;
+}
+.pm__wcmd {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+}
+.pm__wcmd-name {
+  font-family: var(--font-mono, monospace);
+}
+.pm__wcmd-desc {
+  color: var(--t2);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.pm__wfiles {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 11px;
+}
+.pm__wfile {
+  border: 1px solid var(--b);
+  border-radius: 6px;
+  padding: 1px 6px;
+  color: var(--t2);
+}
+.pm__wwarn {
+  border: 1px solid rgba(230, 160, 20, 0.35);
+  border-radius: 10px;
+  padding: 8px 10px;
+  background: rgba(230, 160, 20, 0.06);
+  font-size: 11px;
+}
+.pm__wwarn-item {
+  color: var(--t2);
+  line-height: 1.5;
 }
 .pm__norepo {
   padding: 12px;
