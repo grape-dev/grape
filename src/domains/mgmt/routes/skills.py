@@ -786,6 +786,8 @@ def _decorate_skill_detail(payload: dict, user: dict, scope: str, content: str) 
     payload["created_by"] = (extra[4] if extra else "") or ""
     payload["updated_by"] = (extra[5] if extra else "") or ""
     payload["summary"] = _clean_summary(summary or payload.get("description") or "")
+    # Issue #5463：详情同口径附带来源插件标注（与列表共用一次批量映射）。
+    payload["source_plugin"] = _plugin_source_map().get(payload.get("name") or "", "")
     # Issue #3855：前端编辑入口与后端鉴权同源——官方技能仅管理员可改名。
     payload["can_edit_display_name"] = (
         scope != "official") or _is_official_skill_admin(user)
@@ -836,6 +838,21 @@ def _version_from_content(content: str) -> str:
 # 2026-11-20 修复：合并冲突时定义被吃掉、只留下调用 → list_skills NameError 500。
 REPO_PARAM_FORMAT_MESSAGE = "repo 参数格式应为 owner/repo"
 REPO_PARAM_PROVIDER_PREFIXES = ("gitcode", "github")
+
+
+def _plugin_source_map() -> dict[str, str]:
+    """Issue #5463：技能 → 来源插件标注映射（skill_name → 插件 display_name）。
+
+    一次批量 JOIN（`registry.plugin_skill_source_map()`），列表/详情共用；
+    标注是增量字段，映射查询故障时降级为空标注（log 留痕），不影响主体数据。
+    """
+    try:
+        from src.domains.mgmt.plugins.registry import plugin_skill_source_map
+        return plugin_skill_source_map() or {}
+    except Exception:
+        from src.kernel.config import log
+        log.exception("skills: plugin_skill_source_map failed (来源标注降级为空)")
+        return {}
 
 
 def _validate_repo_param(repo: str) -> None:
@@ -995,6 +1012,11 @@ def list_skills(user: dict = Depends(require_org_member), repo: Annotated[str, Q
         s["scene_count"] = stats.get("scene_count", 0)
         s["repo_count"] = stats.get("repo_count", 0)
         s["scenes"] = scenes_map.get(s["id"], [])
+
+    # Issue #5463：技能市场「来自插件 X」来源标注——整页一次批量映射（无 N+1）。
+    source_map = _plugin_source_map()
+    for s in skills:
+        s["source_plugin"] = source_map.get(s["name"], "")
 
     if use_paging:
         return {"skills": skills, "total": total, "page": page, "page_size": page_size}
