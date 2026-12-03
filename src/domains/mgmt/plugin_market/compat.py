@@ -283,3 +283,28 @@ def project_a1_manifest(
     if errors:
         raise ManifestValidationError([f"{e.path}: {e.reason}" for e in errors])
     return plugin_json
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# 生成期结构化错误（Issue #5518）：convert 内核只抛这一种异常，
+# 薄端点据此统一 4xx + ValidationError 清单（前端 L0 错误面板零分支复用）。
+# ══════════════════════════════════════════════════════════════════════════
+
+class PluginGenerationError(Exception):
+    """插件生成失败：携带 check/code/path/reason/hint 结构化错误清单。"""
+
+    def __init__(self, errors):
+        self.errors = [e for e in errors if e is not None]
+        super().__init__("; ".join(e.reason for e in self.errors))
+
+
+def source_error(code: str, reason: str, hint: str, *, check: str = "source",
+                 path: str = "source") -> "object":
+    """构造一条结构化生成错误（validator.ValidationError，error 级）。
+
+    check 默认 `source`（源/文档/开关类问题），SSRF/可达性类沿用 `probe`
+    （与 L0 探测器同一口径，前端展示同一套字段）。
+    """
+    from src.domains.mgmt.plugin_market.validator import ValidationError
+
+    return ValidationError(check=check, code=code, path=path, reason=reason, hint=hint)

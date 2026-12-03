@@ -63,11 +63,12 @@ class CapabilitySurface:
 
 @dataclass
 class PluginPackage:
-    """插件封装包：B1 manifest + A1 plugin_json + 包内文件（相对路径 → 文本内容）。"""
+    """插件封装包：B1 manifest + A1 plugin_json + 包内文件 + 生成期软提示。"""
 
     manifest: dict
     files: dict = field(default_factory=dict)
     plugin_json: dict = field(default_factory=dict)
+    warnings: list = field(default_factory=list)
 
 
 def _sanitize_tool_name(raw: str) -> str:

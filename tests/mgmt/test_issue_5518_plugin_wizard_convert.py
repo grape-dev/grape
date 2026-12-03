@@ -111,3 +111,200 @@ def test_openapi_without_https_endpoint_is_rejected_structurally():
         with pytest.raises(ManifestValidationError) as exc:
             convert_openapi_to_plugin(_openapi_doc(servers=servers), name="weather-api")
         assert any("base_url" in e for e in exc.value.errors), exc.value.errors
+
+# ── 切片 2：远程源抓取（SSRF 拒止 / 超时 / 2MB 上限 / 仅文本解析）──────────────
+
+
+@pytest.fixture()
+def _source_server():
+    """本地源站：正常文档 / 超限响应 / 重定向 / 404（allow_private=True 供测试）。"""
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    doc = json.dumps(_openapi_doc()).encode("utf-8")
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path.startswith("/openapi.json"):
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(doc)))
+                self.end_headers()
+                self.wfile.write(doc)
+            elif self.path == "/big":
+                body = b"x" * 4096
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            elif self.path == "/redirect":
+                self.send_response(302)
+                self.send_header("Location", "/openapi.json")
+                self.end_headers()
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length") or 0)
+            payload = self.rfile.read(length)
+            body = json.dumps({
+                "jsonrpc": "2.0",
+                "id": json.loads(payload or b"{}").get("id", 1),
+                "result": {"tools": [{"name": "lookup_weather"}, {"name": "list_cities"}]},
+            }).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    srv = HTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        yield "http://127.0.0.1:%d" % srv.server_port
+    finally:
+        srv.shutdown()
+
+
+def test_fetch_text_rejects_private_and_link_local_addresses():
+    """SSRF：私网/环回/链路本地一律拒止（结构化 probe.private_address）。"""
+    from src.domains.mgmt.plugin_market import source_fetch
+    from src.domains.mgmt.plugin_market.compat import PluginGenerationError
+
+    for url in ("http://127.0.0.1/doc.json", "http://10.0.0.5/doc.json",
+                "http://169.254.169.254/latest/meta-data", "http://[::1]/doc.json"):
+        with pytest.raises(PluginGenerationError) as exc:
+            source_fetch.fetch_text(url, timeout=2)
+        error = exc.value.errors[0]
+        assert error.check == "probe"
+        assert error.code == "probe.private_address"
+        assert error.reason and error.hint
+
+
+def test_fetch_text_rejects_non_http_scheme():
+    from src.domains.mgmt.plugin_market import source_fetch
+    from src.domains.mgmt.plugin_market.compat import PluginGenerationError
+
+    with pytest.raises(PluginGenerationError) as exc:
+        source_fetch.fetch_text("file:///etc/passwd")
+    assert exc.value.errors[0].code == "probe.url_scheme"
+
+
+def test_fetch_text_reads_document_and_enforces_limits(_source_server):
+    """正常读取；响应体超上限 / 3xx / 4xx 一律结构化错误（不抛裸异常）。"""
+    from src.domains.mgmt.plugin_market import source_fetch
+    from src.domains.mgmt.plugin_market.compat import PluginGenerationError
+
+    text = source_fetch.fetch_text(_source_server + "/openapi.json", allow_private=True)
+    assert json.loads(text)["info"]["title"] == "Weather API"
+
+    with pytest.raises(PluginGenerationError) as exc:
+        source_fetch.fetch_text(_source_server + "/big", allow_private=True, max_bytes=512)
+    assert exc.value.errors[0].code == "source.too_large"
+
+    with pytest.raises(PluginGenerationError) as exc:
+        source_fetch.fetch_text(_source_server + "/redirect", allow_private=True)
+    assert exc.value.errors[0].code == "source.redirect"
+
+    with pytest.raises(PluginGenerationError) as exc:
+        source_fetch.fetch_text(_source_server + "/missing", allow_private=True)
+    assert exc.value.errors[0].code == "source.http_status"
+
+
+def test_parse_openapi_document_supports_json_and_yaml():
+    from src.domains.mgmt.plugin_market import source_fetch
+    from src.domains.mgmt.plugin_market.compat import PluginGenerationError
+
+    assert source_fetch.parse_openapi_document('{"openapi": "3.0.3", "paths": {}}')["openapi"] == "3.0.3"
+    yaml_text = (
+        "openapi: 3.0.3\n"
+        "info:\n  title: Yaml API\n  version: '2.0.0'\n"
+        "servers:\n  - url: https://yaml.example.com\n"
+        "paths: {}\n"
+    )
+    parsed = source_fetch.parse_openapi_document(yaml_text)
+    assert parsed["info"]["title"] == "Yaml API"
+
+    for bad in ("not-a-doc: [", "[]"):
+        with pytest.raises(PluginGenerationError):
+            source_fetch.parse_openapi_document(bad)
+
+
+# ── 切片 3：MCP 地址 → mcp_http adapter + commands（失败结构化）────────────────
+
+MCP_URL = "https://mcp.example.com/tools"
+
+
+def _mcp_poster(tools):
+    """MCP tools/list 桩：返回 JSON-RPC 2.0 响应。"""
+    def _poster(url, payload, timeout=10.0):
+        assert payload["method"] == "tools/list"
+        return {"jsonrpc": "2.0", "id": payload.get("id", 1),
+                "result": {"tools": [{"name": t} for t in tools]}}
+    return _poster
+
+
+def test_mcp_conversion_generates_mcp_http_entry_and_commands():
+    from src.domains.mgmt.plugin_market import mcp_converter
+
+    package = mcp_converter.convert_mcp_to_plugin(
+        MCP_URL, name="weather-mcp", poster=_mcp_poster(["lookup_weather", "listCities"]))
+
+    assert _a1_errors(package.plugin_json) == [], _a1_errors(package.plugin_json)
+    adapter = package.plugin_json["adapters"][0]
+    assert adapter["transport"] == "mcp-remote"
+    assert adapter["url"] == MCP_URL
+    assert adapter["compat"]["engines"] == ["codex"]        # schema：mcp 两型仅 codex
+    assert [c["name"] for c in package.plugin_json["commands"]] == ["lookup_weather", "listcities"]
+    assert package.manifest["entry"] == {"kind": "mcp_http", "url": MCP_URL}
+    assert json.loads(package.files["plugin.json"]) == package.plugin_json
+    assert verify_package(package) == []
+
+
+def test_mcp_entry_matches_a1_derivation():
+    """双清单一致：B1 entry 与 compat 由 A1 派生的 entry 完全相同。"""
+    from src.domains.mgmt.plugin_market import mcp_converter
+
+    package = mcp_converter.convert_mcp_to_plugin(
+        MCP_URL, name="weather-mcp", poster=_mcp_poster(["lookup_weather"]))
+    assert package.manifest["entry"] == compat.derive_market_manifest(package.plugin_json)["entry"]
+
+
+def test_mcp_discovery_failure_returns_structured_error():
+    """对端不可达 / 非 JSON-RPC：抛结构化错误（check/code/reason/hint），非裸异常。"""
+    from src.domains.mgmt.plugin_market import mcp_converter
+    from src.domains.mgmt.plugin_market.compat import PluginGenerationError
+
+    def _bad_poster(url, payload, timeout=10.0):
+        return {"detail": "not mcp"}
+
+    with pytest.raises(PluginGenerationError) as exc:
+        mcp_converter.convert_mcp_to_plugin(MCP_URL, name="weather-mcp", poster=_bad_poster)
+    assert exc.value.errors[0].code == "mcp.protocol"
+    assert exc.value.errors[0].hint
+
+
+def test_mcp_requires_https_endpoint():
+    from src.domains.mgmt.plugin_market import mcp_converter
+    from src.domains.mgmt.plugin_market.compat import PluginGenerationError
+
+    with pytest.raises(PluginGenerationError) as exc:
+        mcp_converter.convert_mcp_to_plugin("http://mcp.example.com/tools", name="weather-mcp",
+                                            poster=_mcp_poster(["x"]))
+    assert exc.value.errors[0].code == "mcp.url_scheme"
+
+
+def test_mcp_without_tools_falls_back_to_single_command_with_warning():
+    """对端未暴露工具：回落单命令 + warning（预览可见），仍产出合法双清单。"""
+    from src.domains.mgmt.plugin_market import mcp_converter
+
+    package = mcp_converter.convert_mcp_to_plugin(
+        MCP_URL, name="weather-mcp", poster=_mcp_poster([]))
+
+    assert [c["name"] for c in package.plugin_json["commands"]] == ["weather-mcp"]
+    assert any("tools/list" in w.reason for w in package.warnings)
+    assert _a1_errors(package.plugin_json) == []
