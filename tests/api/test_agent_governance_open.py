@@ -170,3 +170,21 @@ class TestMergeBinding:
 
     def test_origin_task_empty_when_absent(self):
         assert gra._pr_origin_task("gitcode", "example-user", "demo", 987654) == ""
+
+
+class TestIssueCreateAllowlist:
+    """2026-12-03：会话 token 建 Issue 动作登记（此前一律 403，只能人工建单）。"""
+
+    def test_session_token_can_create_issue(self):
+        assert gra._takeover_mutation_allowed(
+            "POST", "/example-user/demo/issues", dict(_SESSION_USER)) is True
+
+    def test_repo_label_create_still_denied(self):
+        # 建仓库标签属仓库管理动作，不随建 Issue 一起放开。
+        assert gra._takeover_mutation_allowed(
+            "POST", "/example-user/demo/labels", dict(_SESSION_USER)) is False
+
+    def test_issue_list_post_is_not_issue_create(self):
+        # 只有 /issues 尾段是建单；/issues/{n}/xxx 不因这条规则被放宽。
+        assert gra._takeover_mutation_allowed(
+            "POST", "/example-user/demo/issues/7/reopen", dict(_SESSION_USER)) is False
