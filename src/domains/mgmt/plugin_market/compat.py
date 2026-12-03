@@ -176,6 +176,9 @@ A1_MAX_COMMAND_DESCRIPTION = 1000
 _PLUGIN_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
 _COMMAND_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,62}$")
 _SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$")
+
+# A1 schema adapters[].url pattern：仅 https 绝对端点（http/mcp-remote 两型共用同一门禁）
+HTTPS_ENDPOINT_RE = re.compile(r"^https://[A-Za-z0-9.:/_%~#?=&+\-@\[\]]+$")
 _NETWORK_DOMAIN_RE = re.compile(
     r"^(\*\.)?[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$")
 

@@ -24,6 +24,7 @@ import re
 from src.domains.mgmt.plugin_market import source_fetch
 from src.domains.mgmt.plugin_market.compat import (
     A1_MCP_ENGINES,
+    HTTPS_ENDPOINT_RE,
     PluginGenerationError,
     derive_market_manifest,
     network_host,
@@ -33,9 +34,6 @@ from src.domains.mgmt.plugin_market.compat import (
 )
 from src.domains.mgmt.plugin_market.manifest import DEFAULT_CATEGORY, build_manifest
 from src.domains.mgmt.plugin_market.openapi_converter import PluginPackage
-
-# A1 schema adapter.url pattern（仅 https 绝对端点）
-_HTTPS_ENDPOINT_RE = re.compile(r"^https://[A-Za-z0-9.:/_%~#?=&+\-@\[\]]+$")
 
 _MCP_TOOLS_LIST_REQUEST = {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}
 
@@ -119,7 +117,7 @@ def convert_mcp_to_plugin(
     - `tools` 显式传入时跳过发现（预览用户改动/离线生成用）；
       否则 POST `tools/list` 发现，失败结构化错误、空结果回落单命令 + warning。
     """
-    if not _HTTPS_ENDPOINT_RE.match(str(url or "")):
+    if not HTTPS_ENDPOINT_RE.match(str(url or "")):
         raise PluginGenerationError([source_error(
             "mcp.url_scheme",
             f"MCP 地址需为绝对 https 端点（清单 schema 仅允许 https），实际: {url or '缺失'}",

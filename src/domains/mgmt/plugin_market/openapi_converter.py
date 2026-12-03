@@ -22,6 +22,7 @@ from urllib.parse import urlparse
 
 from src.domains.mgmt.plugin_market.compat import (
     A1_FULL_ENGINES,
+    HTTPS_ENDPOINT_RE,
     network_host,
     normalize_plugin_name,
     project_a1_manifest,
@@ -35,8 +36,6 @@ from src.domains.mgmt.plugin_market.manifest import (
 
 _HTTP_METHODS = ("get", "put", "post", "delete", "options", "head", "patch", "trace")
 _TOOL_NAME_RE = re.compile(r"[^a-zA-Z0-9_]+")
-# A1 schema adapter.url pattern：仅 https 绝对端点（含 host）
-_HTTPS_ENDPOINT_RE = re.compile(r"^https://[A-Za-z0-9.:/_%~#?=&+\-@\[\]]+$")
 
 
 @dataclass
@@ -231,7 +230,7 @@ def convert_openapi_to_plugin(
     - out_dir 提供时同步写盘（物料目录生成用）
     """
     surface = analyze_capabilities(openapi_doc)
-    if not _HTTPS_ENDPOINT_RE.match(surface.base_url or ""):
+    if not HTTPS_ENDPOINT_RE.match(surface.base_url or ""):
         raise ManifestValidationError([
             "base_url: 需为绝对 https 端点（contracts/plugin.schema.json 仅允许 https "
             f"远端端点），实际 {surface.base_url or '缺失'}——请补全 OpenAPI servers[0].url",

@@ -649,6 +649,9 @@
         }}</AGButton>
         <AGButton size="sm" :disabled="installing" @click="doInstallConfirm">
           {{ installing ? tp('installing_short') : tp('install') }}
+        </AGButton>
+      </template>
+    </AGModal>
 
     <!-- ═══ 创建插件向导（Issue #5518：源 → 生成包 → 预览编辑 → 校验上架）═══ -->
     <AGModal :open="showWizard" :title="tp('wizard.title')" @close="closeWizard">
