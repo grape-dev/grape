@@ -7248,6 +7248,27 @@ def _collect_issue_comment_file_attachments(owner: str, repo: str, issue_number,
                 result["ok"].append(outcome["ok"])
         if meta_changed:
             _save_comment_attachment_meta(owner, repo, issue_number, entries)
+        # 架构闸 C3（Issue #5316）：转存结果补审计留痕——复用统一 log_audit 入口
+        # （与 issue_status_failed_backfill 同款局部 import 形态），成功/失败逐项可追溯。
+        try:
+            from src.domains.mgmt.public import log_audit
+            log_audit("issue_comment_attachment_transfer",
+                      detail={
+                          "repo_key": repo_key,
+                          "issue_number": str(issue_number),
+                          "ok": [{"comment_id": it.get("comment_id", ""),
+                                  "file_key": it.get("file_key", ""),
+                                  "filename": it.get("filename", ""),
+                                  "size": it.get("size", 0)} for it in result["ok"]],
+                          "failed": [{"comment_id": it.get("comment_id", ""),
+                                      "file_key": it.get("file_key", ""),
+                                      "url": it.get("url", ""),
+                                      "reason": str(it.get("reason", ""))}
+                                     for it in result["failed"]],
+                          "error": str(result.get("error") or ""),
+                      })
+        except Exception as _ae:
+            log.warning(f"comment attachment transfer audit failed: {_ae}")
     except Exception as e:
         result["error"] = str(e)
         log.warning(f"_collect_issue_comment_file_attachments failed: "
