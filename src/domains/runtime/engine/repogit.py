@@ -13,6 +13,7 @@ import base64, errno, glob, inspect, json, os, re, shutil, subprocess, sys, temp
 from datetime import datetime, timezone
 
 from src.kernel import config
+from src.kernel.baseline_naming import is_local_baseline_sentinel
 
 from src.kernel.config import log
 
@@ -405,6 +406,13 @@ def _write_workspace_marker(issue_dir: str, issue_num, agent_type: str,
     「分支存在但 head 未核验（degraded_unverified）」与「已对齐」。
     """
     from datetime import datetime, timezone
+    if baseline and is_local_baseline_sentinel(baseline):
+        # Issue #5325：local-* 是设备级哨兵，不得落进工作区归属标记（消费侧会误读为
+        # 共享基线）。建树侧已回落真实基线；此处兜底防绕过路径把脏值写回来。
+        log.warning(f"workspace.baseline_sentinel stage=marker_write "
+                    f"issue=#{issue_num} agent={agent_type} path={issue_dir} "
+                    f"baseline={baseline} action=clear_sentinel_marker")
+        baseline = ""
     try:
         marker = _read_workspace_marker(issue_dir)
         marker.update({
@@ -414,6 +422,11 @@ def _write_workspace_marker(issue_dir: str, issue_num, agent_type: str,
             "task_id": task_id or marker.get("task_id", ""),
             "created_at": marker.get("created_at") or datetime.now(timezone.utc).isoformat(),
         })
+        _device = _current_device_id()
+        if _device:
+            # 设备一致性只做观测（不阻断）：每次刷新为当前设备，工作区迁移后不再
+            # 长期残留旧设备值导致 device_mismatch 持续告警（#5325 复审）。
+            marker["device"] = _device
         if branch_delivered is not None:
             marker["branch_delivered"] = bool(branch_delivered)
             if not branch_delivered and branch_delivered_hint:
@@ -432,6 +445,54 @@ def _write_workspace_marker(issue_dir: str, issue_num, agent_type: str,
             json.dump(marker, f, ensure_ascii=False, indent=1)
     except Exception as e:
         log.warning(f"workspace marker write failed {issue_dir}: {e}")
+
+
+def _current_device_id() -> str:
+    """当前设备标识（设备一致性观测用）；取不到返回空串，不阻断。"""
+    for _key in ("GRAPE_DEVICE_ID", "GRAPE_HOSTNAME", "HOSTNAME"):
+        _v = (os.environ.get(_key) or "").strip()
+        if _v:
+            return _v
+    try:
+        import socket
+        return (socket.gethostname() or "").strip()
+    except Exception:
+        return ""
+
+
+def _validate_baseline_sentinel_workspace(issue_dir, issue_num, agent_type, expected,
+                                         requested: str = "", repo_key: str = "") -> None:
+    """Issue #5325：命中 local-* 哨兵时只校验工作区归属与设备一致性，**不比对 SHA**。
+
+    哨兵语义天然不等于任何共享 head；若仍做 ahead/behind 比对，必然判分叉并
+    `WORKSPACE_BASELINE_MISMATCH`（#4373 恒失败根因）。此处留
+    `workspace.baseline_sentinel` 事件，不抛 WorkspaceBaselineError。
+    """
+    marker = _read_workspace_marker(issue_dir)
+    marker_issue = str(marker.get("issue_number", "") or "")
+    marker_agent = str(marker.get("agent", "") or "")
+    owner_ok = bool(marker) and marker_issue == str(issue_num) \
+        and marker_agent == str(agent_type)
+    marker_device = str(marker.get("device", "") or "")
+    current_device = _current_device_id()
+    device_ok = (not marker_device) or (not current_device) \
+        or marker_device == current_device
+    log.warning(
+        f"workspace.baseline_sentinel issue=#{issue_num} agent={agent_type} "
+        f"path={issue_dir} expected_baseline={expected} requested={requested or '-'} "
+        f"repo={repo_key or '-'} action=skip_sha_compare "
+        f"marker_owner_ok={owner_ok} device_ok={device_ok} "
+        f"marker_device={marker_device or '-'} current_device={current_device or '-'}")
+    if marker and not owner_ok:
+        log.warning(
+            f"workspace.baseline_sentinel_owner_mismatch issue=#{issue_num} "
+            f"agent={agent_type} path={issue_dir} marker_issue={marker_issue or '-'} "
+            f"marker_agent={marker_agent or '-'} (skip sha compare, non-fatal)")
+    if marker_device and current_device and marker_device != current_device:
+        log.warning(
+            f"workspace.baseline_sentinel_device_mismatch issue=#{issue_num} "
+            f"agent={agent_type} path={issue_dir} marker_device={marker_device} "
+            f"current_device={current_device} (skip sha compare, non-fatal)")
 
 
 def _exclude_marker_in_git(issue_dir: str, token: str = "") -> None:
@@ -898,6 +959,16 @@ def _resolve_base_branch(base: str, token: str = "", repo_key: str = "",
             requested = (_read_scene_work_branch(repo_key) or "").strip()
         except Exception:
             requested = ""
+    # Issue #5325：local-* 是设备级工作区哨兵，按「非基线」处理并回落真实基线。
+    # 关键：不能把哨兵继续交给 _default_base_branch 的候选校验——只要 mirror 里存在
+    # refs/remotes/origin/local-*，它就会被当合法候选再次返回（#4373 根因）。
+    if is_local_baseline_sentinel(requested):
+        log.warning(f"workspace.baseline_sentinel stage=resolve repo={repo_key or '-'} "
+                    f"requested={requested} action=fallback_to_real_baseline")
+        resolved = _default_base_branch(base, token, repo_key, "")
+        log.warning(f"workspace.baseline_fallback requested={requested} "
+                    f"resolved={resolved} reason=local_sentinel")
+        return resolved, requested, "local_sentinel"
     reason = ""
     if requested:
         r = _run_git(["-C", base, "show-ref", "--verify", "--quiet",
@@ -1104,6 +1175,13 @@ def _validate_issue_baseline(issue_dir, issue_num, agent_type, expected,
     inspector（qa）工作区 HEAD 会被对齐到交付 sha，不走基线闸门。
     """
     if not expected:
+        return
+    # Issue #5325：即使绕过 _resolve_base_branch 直接传 local-* 哨兵，也绝不做
+    # ahead/behind 与 SHA 比对——只校验归属标记/设备一致性并留痕。
+    if is_local_baseline_sentinel(expected):
+        _validate_baseline_sentinel_workspace(
+            issue_dir, issue_num, agent_type, expected,
+            requested=requested, repo_key=repo_key)
         return
     if is_inspector_agent(agent_type):
         log.info(f"workspace baseline gate skipped for inspector agent={agent_type} "
@@ -2517,6 +2595,28 @@ def resolve_work_branch(repo_key: str, configured: str, token: str = "") -> tupl
     cfg = (configured or "").strip()
     if not cfg:
         return "", ""
+    # Issue #5325：local-* 是设备级哨兵，不是共享基线。派发/承接写入前必须归一为
+    # 目标分支的真实 ref（仓库默认分支），并留痕「原值 → 归一值」，避免脏值继续
+    # 落进任务 env / expected_baseline。
+    if is_local_baseline_sentinel(cfg):
+        try:
+            branches, default = list_repo_branches(repo_key, token=token)
+        except Exception as _be:
+            branches, default = None, ""
+            log.warning(f"work_branch: resolve default for local sentinel failed "
+                        f"repo={repo_key}: {_be}")
+        fallback = pick_default_branch(branches or set(), default)
+        if fallback:
+            note = (f"configured work_branch '{cfg}' is a local workspace sentinel "
+                    f"(local-*), normalized to real baseline '{fallback}'")
+            log.warning(f"workspace.baseline_sentinel stage=work_branch repo={repo_key} "
+                        f"requested={cfg} normalized={fallback}")
+            return fallback, note
+        note = (f"configured work_branch '{cfg}' is a local workspace sentinel "
+                f"(local-*); real baseline unresolved, cleared configured value")
+        log.warning(f"workspace.baseline_sentinel stage=work_branch repo={repo_key} "
+                    f"requested={cfg} normalized='' (default branch unresolved)")
+        return "", note
     exists, default, branches = _classify_work_branch(repo_key, cfg, token=token)
     if exists is None:
         log.warning(f"work_branch: cannot verify '{cfg}' for repo={repo_key} "
@@ -2710,6 +2810,12 @@ def _default_base_branch(base: str, token: str = "", repo_key: str = "",
     # 2. 环境变量没有 → 读本地 DB（API 服务器直连 MySQL 时有效）
     if not _wb and repo_key:
         _wb = _read_scene_work_branch(repo_key)
+    # Issue #5325 纵深防御：任何入口进来的 local-* 哨兵都不能参与候选校验——
+    # `origin/local-*` 在 mirror 里存在时会被 show-ref 判「合法」并原样返回。
+    if is_local_baseline_sentinel(_wb):
+        log.warning(f"workspace.baseline_sentinel stage=default_base repo={repo_key or '-'} "
+                    f"requested={_wb} action=ignore_sentinel")
+        _wb = ""
     candidates = ("main", "master")
     details = {}
     if _wb:
