@@ -6,6 +6,7 @@
 挂点①（应用场景凭据协商）消费 credentials 声明：get_plugin() 供
 scenes._collect_plugin_credential_requirements 查询凭据字段。
 
+"""
 判定纪律（Issue #5431 固化，改查询前先读）：
 - 市场表不答安装（在架≠已装）：`grape_t_plugin` 是市场表，status 枚举仅
   active/superseded/revoked，只回答「是否在架」；安装事实只查本模块维护的
@@ -16,6 +17,14 @@ scenes._collect_plugin_credential_requirements 查询凭据字段。
   健康/可用性信号，不得当作平台侧跨引擎的安装事实结论。
 - 健康不翻状态：探测失败只降健康分/健康态，不得翻转安装状态；安装事实的
   增删只由 install/uninstall 链路改写。
+
+Issue #5430（三清单口径统一·install 兼容层）：install 接受的清单既可能是注册表
+口径，也可能是 A1 plugin.json 原始形态，解析时统一归一化到注册表存储口径：
+- credentials：`[{key,label,required}]`（注册表）｜`[{name,...}]`（A1 列表）｜
+  `{"NAME": {required,inject,scope,expiry}}`（A1 对象表）→ 一律 `{key,label,required}`；
+- bundled_skills：`[{skill_name,...}]`（注册表）｜`[{name,path}]`（A1）→
+  一律 `{skill_name,display_name,description,agent_type}`。
+"""
 """
 from datetime import datetime, timezone
 import json
@@ -33,6 +42,38 @@ except Exception:  # pragma: no cover - worker 独立进程可能无主控 DB
 _PLUGIN_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 
 
+def _credential_identity(item: dict) -> str:
+    """凭据条目标识：注册表口径 `key` 优先，A1 口径回落 `name`。"""
+    return str(item.get("key") or item.get("name") or "").strip()
+
+
+def _credential_label(item: dict, key: str) -> str:
+    """凭据展示名：`label` → `display_name` → `description` → 键名。"""
+    for field in ("label", "display_name", "description"):
+        value = str(item.get(field) or "").strip()
+        if value:
+            return value
+    return key
+
+
+def _normalize_credentials_input(raw_creds) -> list:
+    """credentials 双形态归一化：A1 对象表展开为逐条列表（非法原样返回交校验）。"""
+    if isinstance(raw_creds, dict):
+        expanded = []
+        for name, spec in raw_creds.items():
+            if isinstance(spec, dict):
+                expanded.append({**spec, "name": str(name)})
+            else:  # 极简 A1 写法 {"NAME": true}
+                expanded.append({"name": str(name), "required": bool(spec)})
+        return expanded
+    return raw_creds
+
+
+def _bundled_skill_identity(item: dict) -> str:
+    """捆绑技能标识：注册表口径 `skill_name` 优先，A1 口径回落 `name`。"""
+    return str(item.get("skill_name") or item.get("name") or "").strip()
+
+
 def parse_plugin_manifest(manifest: dict) -> tuple[dict, list[str]]:
     """解析并校验 plugin.json 清单，返回 (规范化 manifest, 错误列表)。
 
@@ -40,6 +81,9 @@ def parse_plugin_manifest(manifest: dict) -> tuple[dict, list[str]]:
       name(必填, 小写-连字符) / version / display_name / description / author
       credentials: [{key(必填), label, required}]（凭据声明，应用场景时协商配置）
       bundled_skills: [{skill_name(必填), display_name, description, agent_type}]
+
+    Issue #5430：credentials / bundled_skills 同时接受 A1 plugin.json 形态
+    （`{name,...}`、对象表、`{name,path}`），归一化到上面的注册表存储口径。
     """
     errors: list[str] = []
     if not isinstance(manifest, dict):
@@ -52,23 +96,26 @@ def parse_plugin_manifest(manifest: dict) -> tuple[dict, list[str]]:
     version = str(manifest.get("version", "") or "1.0.0").strip()
 
     credentials = []
-    raw_creds = manifest.get("credentials") or []
+    raw_creds = _normalize_credentials_input(manifest.get("credentials") or [])
     if not isinstance(raw_creds, list):
-        errors.append("credentials 必须是数组")
+        errors.append("credentials 必须是数组或 A1 对象表")
     else:
         seen_keys: set[str] = set()
         for item in raw_creds:
-            if not isinstance(item, dict) or not str(item.get("key", "")).strip():
-                errors.append("credentials 条目缺少 key")
+            if not isinstance(item, dict):
+                errors.append("credentials 条目缺少 key 或 name")
                 continue
-            key = str(item["key"]).strip()
+            key = _credential_identity(item)
+            if not key:
+                errors.append("credentials 条目缺少 key 或 name")
+                continue
             if key in seen_keys:
                 errors.append(f"credentials key 重复: {key}")
                 continue
             seen_keys.add(key)
             credentials.append({
                 "key": key,
-                "label": str(item.get("label", "") or key),
+                "label": _credential_label(item, key),
                 "required": bool(item.get("required", False)),
             })
 
@@ -79,10 +126,13 @@ def parse_plugin_manifest(manifest: dict) -> tuple[dict, list[str]]:
     else:
         seen_skills: set[str] = set()
         for item in raw_bundled:
-            if not isinstance(item, dict) or not str(item.get("skill_name", "")).strip():
-                errors.append("bundled_skills 条目缺少 skill_name")
+            if not isinstance(item, dict):
+                errors.append("bundled_skills 条目缺少 skill_name 或 name")
                 continue
-            sn = str(item["skill_name"]).strip()
+            sn = _bundled_skill_identity(item)
+            if not sn:
+                errors.append("bundled_skills 条目缺少 skill_name 或 name")
+                continue
             if sn in seen_skills:
                 errors.append(f"bundled_skills skill_name 重复: {sn}")
                 continue
