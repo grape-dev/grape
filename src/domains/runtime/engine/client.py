@@ -274,7 +274,7 @@ class RuntimeClient:
         except ValueError:
             # body 非 JSON（网关 HTML / 被截断的 200 字符）：退化为「去空格后子串匹配」。
             # 两侧必须同一归一化——haystack 去空格后是 "notfound"，needle 仍带空格时
-            # 该分支恒不命中，任务级 404 会被当成网络错误继续重投（QA CS1-17）。
+            # 该分支恒不命中，任务级 404 会被当成网络错误继续重投。
             return '"detail":"notfound"' in _text.replace(" ", "")
         if isinstance(data, dict):
             # 区分大小写比较：task_access 是 "not found"，Starlette 是 "Not Found"

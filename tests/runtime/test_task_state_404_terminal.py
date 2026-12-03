@@ -133,22 +133,29 @@ def test_report_messages_stops_when_state_says_terminal(monkeypatch):
     assert any(p.endswith("/state") for p in calls)
 
 
-def _members_of_in_tuples(src: str, key: str) -> set[str]:
-    """AST 取 `Name in (常量...)` 比较元组的字符串成员（不依赖源码写法/换行）。"""
+def _in_tuple_members(src: str, key: str | None = None) -> set[str]:
+    """AST 取 `in (成员...)` 比较的成员名（字符串常量 + 裸 Name），不依赖源码写法/换行。
+
+    key=None → 收集全部 `in (<tuple>)` 比较；key="x" → 只收左值为 Name x 的比较，
+    用于「某看门狗变量被拿来与终态元组比较」这类守卫。
+    """
     import ast
 
     members: set[str] = set()
     for node in ast.walk(ast.parse(src)):
-        if not isinstance(node, ast.Compare) or not isinstance(node.left, ast.Name):
+        if not isinstance(node, ast.Compare):
             continue
-        if node.left.id != key:
+        if key is not None and (
+            not isinstance(node.left, ast.Name) or node.left.id != key
+        ):
             continue
         for op, comp in zip(node.ops, node.comparators):
             if isinstance(op, ast.In) and isinstance(comp, ast.Tuple):
-                members.update(
-                    e.value for e in comp.elts
-                    if isinstance(e, ast.Constant) and isinstance(e.value, str)
-                )
+                for e in comp.elts:
+                    if isinstance(e, ast.Constant) and isinstance(e.value, str):
+                        members.add(e.value)
+                    elif isinstance(e, ast.Name):
+                        members.add(e.id)
     return members
 
 
@@ -156,34 +163,24 @@ def test_watchdogs_treat_not_found_as_terminal():
     """两个看门狗（僵尸回收 / sid 看门狗）都必须把 not_found 放进终态集合。
 
     AST 级守卫：get_task_state 新语义只有被消费方接住才生效，漏接即回到无限重试；
-    断言比较元组的字符串成员，agent.py 的格式/换行重排不会造成假红。
+    断言比较元组的成员，agent.py 的格式/换行重排不会造成假红。
     """
     from src.domains.runtime.engine import agent as agent_mod
 
     with open(agent_mod.__file__, encoding="utf-8") as fh:
         src = fh.read()
-    assert "not_found" in _members_of_in_tuples(src, "_zstate")
-    assert "not_found" in _members_of_in_tuples(src, "_state")
+    assert "not_found" in _in_tuple_members(src, "_zstate")
+    assert "not_found" in _in_tuple_members(src, "_state")
 
 
 def test_cloud_worker_uses_task_not_found_constant():
     """心跳中断比较必须消费常量而非字面量，常量改值时不会静默失配。"""
-    import ast
-
     from src.domains.runtime.engine import cloud_worker as cw_mod
 
     with open(cw_mod.__file__, encoding="utf-8") as fh:
-        tree = ast.parse(fh.read())
-    hits = [
-        node for node in ast.walk(tree)
-        if isinstance(node, ast.Compare)
-        and any(
-            isinstance(op, ast.In) and isinstance(comp, ast.Tuple)
-            and any(isinstance(e, ast.Name) and e.id == "TASK_NOT_FOUND" for e in comp.elts)
-            for op, comp in zip(node.ops, node.comparators)
-        )
-    ]
-    assert hits, "cloud_worker 心跳未消费 TASK_NOT_FOUND 常量"
+        src = fh.read()
+    assert "TASK_NOT_FOUND" in _in_tuple_members(src), \
+        "cloud_worker 心跳未消费 TASK_NOT_FOUND 常量"
 
 
 def test_task_access_deny_body_matches_client_judgement():
