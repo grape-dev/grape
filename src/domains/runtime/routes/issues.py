@@ -1150,6 +1150,9 @@ def _pipeline_from_events(repo_key: str, number: str, events: list[dict]) -> dic
 # Issue #5378：detail 与 pipeline 共用同一套「读数域 + 读数时点」组装口径。
 # 可选显式域：auto（默认，两域并存时跨域合并）/ live / archive / merged。
 _SEQ_DOMAIN_CHOICES = ("auto", "live", "archive", "merged")
+_SEQ_DOMAIN_QUERY_DESC = (
+    "Issue #5378 readout domain: auto (default, cross-domain merge when "
+    "live+archive coexist) / live / archive / merged")
 
 
 def _readout_seq_of(seg) -> int | None:
@@ -1216,8 +1219,12 @@ def _pipeline_readout(repo_keys: list[str], number: str, events: list[dict] | No
     live_latest = _readout_latest_seq(live_segments)
     archive_latest = _readout_latest_seq(archive_segments)
     if seq_source == "archive":
-        latest = archive_latest if archive_latest is not None else live_latest
-    elif seq_source in ("live", "merged"):
+        # 单域读数（含 merged 仅剩 archive）：latest_seq 取 archive 最新；archive
+        # 无段即 None，不跨域回落到 live 序号（Issue #5378 复审：所选域为空 ⇒ None）。
+        latest = archive_latest
+    elif seq_source == "live":
+        latest = live_latest
+    elif seq_source == "merged":
         # 两域序号不可直接比大小（各自独立序列）；merged 下 latest_seq 取当前
         # live 域最新序号，archive 最新序号由 archive_latest_seq 单独给出。
         latest = live_latest if live_latest is not None else archive_latest
@@ -1242,17 +1249,28 @@ def _pipeline_readout(repo_keys: list[str], number: str, events: list[dict] | No
 def _attach_detail_readout(out: dict, pipeline: dict, latest_event: dict | None) -> dict:
     """Issue #5378：detail 顶层补读数域/时点（stage/owner_agent/events 读自 live 域）。
 
-    顶层读数是 issue 行 + events 表的 live 口径；pipeline 可能跨域合并，故顶层
-    `seq_sources` 透出 pipeline 参与域，`seq_domain_mismatch` 供调用方直接判别。
+    顶层读数是 issue 行 + events 表的 live 口径；有 live 事件时 `seq_source=live`；
+    无 live 事件（如 archive-only）时 `seq_source` 跟随 pipeline 实际读数域。pipeline
+    可能跨域合并，故顶层 `seq_sources` 透出 pipeline 参与域，`seq_domain_mismatch`
+    供调用方直接判别。
     """
     if not isinstance(out, dict):
         return out
     pipeline = pipeline if isinstance(pipeline, dict) else {}
-    latest_seq = (latest_event or {}).get("seq")
-    out["seq_source"] = "live"
+    latest_event = latest_event if isinstance(latest_event, dict) else None
+    # 有 live 事件 → 顶层读 live 域最新事件；无 live 事件（如 archive-only）→
+    # 顶层 `seq_source` 跟随 pipeline 实际读数域，避免 `seq_source=live` 却回落到
+    # archive 序号的语义矛盾（Issue #5378 复审）。
+    if latest_event is not None:
+        latest_seq = latest_event.get("seq")
+        out["seq_source"] = str(latest_event.get("seq_source") or "live")
+        out["latest_seq"] = (
+            latest_seq if latest_seq is not None else pipeline.get("latest_seq"))
+    else:
+        out["seq_source"] = pipeline.get("seq_source") or "live"
+        out["latest_seq"] = pipeline.get("latest_seq")
     out["seq_sources"] = list(pipeline.get("seq_sources") or [])
     out["as_of"] = pipeline.get("as_of")
-    out["latest_seq"] = latest_seq if latest_seq is not None else pipeline.get("latest_seq")
     out["seq_domain_mismatch"] = bool(pipeline.get("seq_domain_mismatch"))
     out["seq_domain_mismatch_reasons"] = list(
         pipeline.get("seq_domain_mismatch_reasons") or [])
@@ -3961,11 +3979,9 @@ def _issue_state_labels(owner: str, repo: str, number: str, user: dict) -> tuple
     return "", []
 
 
-@router.get("/{owner}/{repo}/{number}", operation_id="issues_detail", summary="Issue detail (stage+events+pipeline)", description="Single issue detail: base fields + events (seq asc) + pipeline segments + read-only `review_point` (Issue #4063: `review_point.status`/`review_point.references`; status is a projection of the authoritative `issue.status`, identical to `task_status` and `issues status get.status` — no separate review-point state column). Response carries `id`/`issue_number` aliases aligned with `issues status get` (`id` = internal card id, `issue_number` = platform issue number; `number`/`issue_id` kept for compatibility, Issue #4063 In Scope 3 / #3981). D105 string-ident: `number` accepts numeric idents and platform string idents (gitee IK*, # prefix tolerated). Issue #5378: top-level `seq_source`/`as_of`/`latest_seq` label the live readout; `pipeline` carries `seq_source` (`live`/`archive`/`merged`)/`seq_sources`/`as_of`/`latest_seq`; optional query `seq_domain` (auto/live/archive/merged) selects the readout domain, and `seq_domain_mismatch`/`seq_domain_mismatch_reasons` is set when the chosen domain excludes newer live events.")
+@router.get("/{owner}/{repo}/{number}", operation_id="issues_detail", summary="Issue detail (stage+events+pipeline)", description="Single issue detail: base fields + events (seq asc) + pipeline segments + read-only `review_point` (Issue #4063: `review_point.status`/`review_point.references`; status is a projection of the authoritative `issue.status`, identical to `task_status` and `issues status get.status` — no separate review-point state column). Response carries `id`/`issue_number` aliases aligned with `issues status get` (`id` = internal card id, `issue_number` = platform issue number; `number`/`issue_id` kept for compatibility, Issue #4063 In Scope 3 / #3981). D105 string-ident: `number` accepts numeric idents and platform string idents (gitee IK*, # prefix tolerated). Issue #5378: top-level `seq_source`/`as_of`/`latest_seq` label the current readout (live when live events exist, otherwise the selected/archive domain); `pipeline` carries `seq_source` (`live`/`archive`/`merged`)/`seq_sources`/`as_of`/`latest_seq`; optional query `seq_domain` (auto/live/archive/merged) selects the readout domain, and `seq_domain_mismatch`/`seq_domain_mismatch_reasons` is set when the chosen domain excludes existing live events.")
 def get_issue_detail(owner: str, repo: str, number: str,
-                     seq_domain: str = Query(
-                         "auto",
-                         description="Issue #5378 readout domain: auto (default, cross-domain merge when live+archive coexist) / live / archive / merged"),
+                     seq_domain: str = Query("auto", description=_SEQ_DOMAIN_QUERY_DESC),
                      user: dict = Depends(get_current_user_or_api_key)):
     repo_keys = _repo_keys_of(owner, repo)
     _enforce_session_repo_scope(user, repo_keys)
@@ -4013,8 +4029,12 @@ def get_issue_detail(owner: str, repo: str, number: str,
                 _fb_group_map = IssueEventGroups()
                 _fb_read_error = True
         _fb_events = _issue_group_events(_fb_group_map, repo_keys, num) or []
-        # Issue #5378：VCS 兜底出口与主出口共用读数域组装口径。
-        _fb_pipeline = _pipeline_readout(repo_keys, num, _fb_events)
+        # Issue #5378：兜底 events 条目与主出口同口径标注 live 域。
+        for _ev in _fb_events:
+            if isinstance(_ev, dict):
+                _ev.setdefault("seq_source", "live")
+        # Issue #5378：VCS 兜底出口与主出口共用读数域组装口径（含显式 seq_domain）。
+        _fb_pipeline = _pipeline_readout(repo_keys, num, _fb_events, seq_domain=seq_domain)
         _fb_latest = _fb_events[-1] if _fb_events else None
         _fb_out = {
             "number": _fb_native_num,
@@ -4178,9 +4198,7 @@ def get_issue_events(owner: str, repo: str, number: str,
 
 @router.get("/{owner}/{repo}/{number}/pipeline", operation_id="issues_pipeline", summary="Issue pipeline roadmap", description="Pipeline roadmap of an issue: issue + summary + status + segments. Issue #539: top-level `status` means event execution finished (not requirement completion); business status is exposed via optional `issue_stage`/`issue_task_status`/`review_status`, and each segment output carries optional `task_ref`/`result_ref` (explicit enums: available/pending/unavailable; no restricted logs or credentials). Issue #3891: shares the main resource's resolution chain — an issue that exists on the VCS side but is not registered internally (issue_id=null) returns 200 with an empty pipeline plus `diagnostics{exists:true, has_pipeline_data:false, reason:\"issue_unregistered\", source:\"vcs\"}`; only a confirmed-missing issue returns 404, where `detail.error_code`/`detail.reason` (`issue_not_found` vs `internal_sync_missing`) distinguishes 'does not exist' from 'exists but unverifiable/no pipeline data'. Issue #5378: `segments[].seq_source` labels each segment domain; top-level `seq_source` (`live`/`archive`/`merged`), `seq_sources`, `as_of`, `latest_seq` describe the readout; optional query `seq_domain` (auto/live/archive/merged) selects the domain and `seq_domain_mismatch`/`seq_domain_mismatch_reasons` flags archive-only reads while live events exist.")
 def get_issue_pipeline(owner: str, repo: str, number: str,
-                       seq_domain: str = Query(
-                           "auto",
-                           description="Issue #5378 readout domain: auto (default, cross-domain merge when live+archive coexist) / live / archive / merged"),
+                       seq_domain: str = Query("auto", description=_SEQ_DOMAIN_QUERY_DESC),
                        user: dict = Depends(get_current_user_or_api_key)):
     repo_keys = _repo_keys_of(owner, repo)
     # D105 字符串 ident（gitee IK*）：与 issues_detail 同口径（number: int 对 IK* 422）。

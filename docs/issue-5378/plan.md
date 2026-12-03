@@ -14,7 +14,8 @@
 3. detail 顶层用 `_attach_detail_readout` 叠加 live 读数域/时点与 pipeline mismatch。
 4. `pipeline_status.attach_seq_domain_mismatch`：读数域（`seq_sources`）不含 live 而
    live 仍有事件 → `seq_domain_mismatch=true`，reason 枚举
-   `archive_read_domain_with_newer_live_events` / `read_domain_excludes_latest_live_event`。
+   `archive_read_domain_excludes_live_events` / `read_domain_excludes_live_events`
+   （中性命名：仅判「域是否含 live」，不比较两域序号时序）。
 5. 文档与测试同步。
 
 ## 兼容性

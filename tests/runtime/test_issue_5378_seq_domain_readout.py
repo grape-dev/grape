@@ -182,6 +182,10 @@ class TestDetailReadout:
         assert p["latest_seq"] == _ARCHIVE_LATEST
         assert p["live_latest_seq"] is None
         assert d["seq_domain_mismatch"] is False
+        # Issue #5378 复审：无 live 事件时顶层 seq_source 跟随实际读数域（archive），
+        # 不得出现 `seq_source=live` 却回落 archive 序号的语义矛盾。
+        assert d["seq_source"] == "archive"
+        assert d["latest_seq"] == _ARCHIVE_LATEST
 
 
 class TestPipelineReadout:
@@ -206,7 +210,7 @@ class TestPipelineReadout:
         assert d["seq_sources"] == ["archive"]
         assert all(s["seq_source"] == "archive" for s in d["segments"])
         assert d["seq_domain_mismatch"] is True
-        assert "archive_read_domain_with_newer_live_events" in d["seq_domain_mismatch_reasons"]
+        assert "archive_read_domain_excludes_live_events" in d["seq_domain_mismatch_reasons"]
 
     def test_explicit_live_domain_ignores_archive(self, monkeypatch):
         _seed_live_coding()
@@ -218,3 +222,72 @@ class TestPipelineReadout:
         assert all(s["seq_source"] == "live" for s in d["segments"])
         assert d["archive_latest_seq"] == _ARCHIVE_LATEST
         assert d["seq_domain_mismatch"] is False
+
+    def test_explicit_archive_without_archive_does_not_fall_back_to_live(self, monkeypatch):
+        # Issue #5378 复审：所选域为空 ⇒ latest_seq=None，不得串用另一域序号。
+        _seed_live_coding()
+        monkeypatch.setattr("src.api.event_archive.load_event_json",
+                            lambda rk, num: None)
+        d = client.get(f"{PIPELINE_URL}?seq_domain=archive", headers=_headers).json()
+        assert d["seq_source"] == "archive"
+        assert d["seq_sources"] == []
+        assert d["segments"] == []
+        assert d["latest_seq"] is None
+        assert d["live_latest_seq"] is not None
+
+    def test_explicit_live_without_live_does_not_fall_back_to_archive(self, monkeypatch):
+        from src.api.session_store import set_issue_stage
+        set_issue_stage(REPO_KEY, f"#{NUM}", "coding", "coding", assignee="grape_bot")
+        monkeypatch.setattr("src.api.event_archive.load_event_json",
+                            lambda rk, num: _archive_json())
+        d = client.get(f"{PIPELINE_URL}?seq_domain=live", headers=_headers).json()
+        assert d["seq_source"] == "live"
+        assert d["seq_sources"] == []
+        assert d["segments"] == []
+        assert d["latest_seq"] is None
+        assert d["archive_latest_seq"] == _ARCHIVE_LATEST
+
+
+class TestVcsFallbackReadout:
+    """Issue #5378 复审：[HARD] VCS 兜底出口与主路径同口径。"""
+
+    def _fallback(self, monkeypatch, archive):
+        from src.domains.runtime.routes import issues as issues_mod
+
+        orig = issues_mod._group_events_by_issue
+        calls = {"n": 0}
+
+        def _flaky(repo_keys, numbers=None):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return issues_mod.IssueEventGroups(read_failed=True)
+            return orig(repo_keys, numbers=numbers)
+
+        monkeypatch.setattr(issues_mod, "_group_events_by_issue", _flaky)
+        monkeypatch.setattr(
+            issues_mod, "_vcs_issue_lookup",
+            lambda owner, repo, number, user: {
+                "provider": "gitcode",
+                "issue": {"id": 1, "number": int(NUM), "title": "vcs fallback"}})
+        monkeypatch.setattr("src.api.event_archive.load_event_json",
+                            lambda rk, num: archive)
+
+    def test_fallback_events_and_pipeline_tag_live(self, monkeypatch):
+        _seed_live_coding()
+        self._fallback(monkeypatch, None)
+        d = client.get(DETAIL_URL, headers=_headers).json()
+        assert d["source"] == "vcs"
+        assert d["events"] and all(ev["seq_source"] == "live" for ev in d["events"])
+        assert d["pipeline"]["seq_source"] == "live"
+        assert d["pipeline"]["latest_seq"] == d["events"][-1]["seq"]
+
+    def test_fallback_honours_explicit_seq_domain(self, monkeypatch):
+        _seed_live_coding()
+        self._fallback(monkeypatch, _archive_json())
+        d = client.get(f"{DETAIL_URL}?seq_domain=archive", headers=_headers).json()
+        assert d["source"] == "vcs"
+        assert d["pipeline"]["seq_source"] == "archive"
+        assert d["pipeline"]["seq_sources"] == ["archive"]
+        assert d["pipeline"]["latest_seq"] == _ARCHIVE_LATEST
+        assert d["pipeline"]["seq_domain_mismatch"] is True
+        assert all(ev["seq_source"] == "live" for ev in d["events"])
