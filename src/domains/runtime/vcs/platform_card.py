@@ -29,6 +29,7 @@ from src.domains.runtime.vcs.card_defaults import (  # noqa: E402
     DEFAULT_BODY_PATHS,
     DEFAULT_CONTENT_KEY_PATHS,
     DEFAULT_OBJECT_FAMILY_PATHS,
+    DEFAULT_REDACT_KEYS,
     NON_EVENT_TYPE_VALUES,
 )
 
@@ -856,12 +857,15 @@ _DEFAULT_WEBHOOK_DECLARATIONS: dict[str, dict] = {
         },
     },
 }
+# 建卡默认值不得写字面量：统一引用 card_defaults（唯一默认源），否则改一处
+# 另一处会静默分叉（架构守护 PR #2854 A8）。
 _DEFAULT_WEBHOOK_PATHS = {
-    "webhook_body_paths": ("object_attributes.description", "issue.body",
-                           "changes.body.from", "changes.body.to"),
-    "webhook_content_key_paths": ("comment.id", "object_attributes.id"),
-    "webhook_redact_keys": ("password", "hook_password", "webhook_password"),
+    "webhook_body_paths": DEFAULT_BODY_PATHS,
+    "webhook_content_key_paths": DEFAULT_CONTENT_KEY_PATHS,
+    "webhook_redact_keys": DEFAULT_REDACT_KEYS,
 }
+# 对象族声明是「按平台」的卡侧数据（card_defaults 里的 DEFAULT_OBJECT_FAMILY_PATHS 是
+# 通用空默认，不属于同一份清单），因此这张按平台表留在这里，不是重复定义。
 _DEFAULT_OBJECT_FAMILY = {
     "gitcode": ({"path": "object_attributes.noteable_type", "equals": "MergeRequest"},),
     "gitlab": ({"path": "object_attributes.noteable_type", "equals": "MergeRequest"},),

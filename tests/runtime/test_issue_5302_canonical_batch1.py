@@ -332,3 +332,23 @@ def test_object_family_fallback_uses_single_enum():
     assert issue_evt["canonical_object_family"] == "issue", issue_evt["canonical_object_family"]
     push_evt = canonical.build_canonical("not-a-platform", {"type": "push", "payload": {}})
     assert push_evt["canonical_object_family"] == "", push_evt["canonical_object_family"]
+
+
+def test_builtin_card_webhook_defaults_come_from_card_defaults():
+    """A8：建卡默认值必须引用 card_defaults 同一常量对象，不能再写字面量副本。"""
+    from src.domains.runtime.vcs import card_defaults
+    from src.domains.runtime.vcs import platform_card as pc
+
+    pairs = (
+        ("webhook_body_paths", "DEFAULT_BODY_PATHS"),
+        ("webhook_content_key_paths", "DEFAULT_CONTENT_KEY_PATHS"),
+        ("webhook_redact_keys", "DEFAULT_REDACT_KEYS"),
+    )
+    for key, const_name in pairs:
+        const = getattr(card_defaults, const_name, None)
+        assert const is not None, f"card_defaults.{const_name} 未定义（默认源缺少该声明位）"
+        assert pc._DEFAULT_WEBHOOK_PATHS[key] == const, key
+        assert pc._DEFAULT_WEBHOOK_PATHS[key] is const, (
+            f"{key} 必须是 card_defaults 的同一对象（写字面量副本会静默分叉）")
+        for provider, raw in pc._DEFAULT_CARDS_RAW.items():
+            assert tuple(raw.get(key) or ()) == tuple(const), (provider, key)
