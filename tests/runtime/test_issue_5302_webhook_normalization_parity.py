@@ -442,6 +442,24 @@ def test_writer_falls_back_only_for_unknown_platform(monkeypatch):
     assert ic._issue_body_patch_writer("mystery-vcs") is ic._patch_issue_body
 
 
+def test_writer_fails_closed_when_known_list_unavailable(monkeypatch):
+    """名单取不到时必须 fail-closed（CS3-08）：无法区分未知平台与取卡失败，回落 GitCode 写链
+    等于重开「把别的平台 marker 写到 gitcode.com」的路径。"""
+    from src.domains.runtime import issues_center as ic
+    import src.domains.runtime.vcs.platform_card as platform_card
+    import src.domains.platform.capabilities as caps
+
+    monkeypatch.setattr(platform_card, "get_platform_card", lambda p: None)
+
+    def _boom():
+        raise RuntimeError("providers boom")
+
+    monkeypatch.setattr(caps, "known_providers", _boom, raising=False)
+    with pytest.raises(RuntimeError) as exc:
+        ic._issue_body_patch_writer("mystery-vcs")
+    assert "known-platform lookup failed" in str(exc.value), exc.value
+
+
 def test_build_canonical_logs_card_lookup_failure(monkeypatch, caplog):
     """canonical 取卡异常也要留痕（与 _internal_issue_trigger_contract 同口径）。"""
     import logging

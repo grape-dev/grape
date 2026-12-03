@@ -4379,6 +4379,16 @@ def _issue_body_patch_writer(provider: str):
       Gitee/GitHub/GitLab 仓的 marker 连同别的平台 token 写到 gitcode.com；
     - 真正未知平台（无卡且不在已知平台名单）→ ``_patch_issue_body``（GitCode 历史
       写链，保持基线行为）。
+
+    口径说明（CS2-04）：这里的「已知」**不是**「有 VCS 卡」的同义词，而是平台域
+    公开契约 ``src.domains.platform.public.known_providers()``——存量三平台 ∪ 平台卡
+    ∪ 登录渠道 ∪ 表内平台。登录渠道（如纯 OAuth 渠道）没有 VCS 卡，因此对本函数是
+    「已知但无卡」→ 抛错（不回落到 GitCode）。调用方的 ``provider`` 来自
+    ``parse_repo_key(repo_key)``（仓库托管平台），不会传入纯登录渠道。
+
+    名单读取失败按 fail-closed 处理（CS3-08）：拿不到名单时无法区分「未知平台」与
+    「已知平台取卡失败」，此时回落 GitCode 写链会重开本守卫要关闭的错投路径——
+    一律抛错，交调用方 WARNING 分支。
     """
     card = None
     _card_error = None
@@ -4392,12 +4402,12 @@ def _issue_body_patch_writer(provider: str):
     if card is not None:
         from functools import partial
         return partial(_patch_issue_body_by_card, provider=provider)
-    _known = False
     try:
         from src.domains.platform.public import known_providers
         _known = provider in set(known_providers())
     except Exception as _e:
-        log.warning(f"_issue_body_patch_writer: known platform lookup failed: {_e!r}")
+        raise RuntimeError(
+            f"issue body patch: known-platform lookup failed for {provider!r} ({_e!r})")
     if _known:
         raise RuntimeError(
             f"issue body patch: platform card unavailable for known platform {provider!r}"
