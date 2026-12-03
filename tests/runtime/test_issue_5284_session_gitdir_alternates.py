@@ -295,3 +295,44 @@ def test_workspace_preflight_failure_is_not_process_killed():
     # 真正的信号终止仍保持 terminated/ProcessKilled。
     assert classify_phase(-9) == "terminated"
     assert classify_phase(-9, "process killed by SIGKILL") == "terminated"
+
+
+def test_reused_session_worktree_repairs_missing_baseline_ref(workspace):
+    """#5284 之前建出的 .git-session 工位没有 origin/*，复用时要能补引用后检出基线。
+
+    复现线上口径：会话 gitdir 里 `refs/remotes/origin/main` 缺失时，
+    `git checkout --detach origin/main` 报 `--detach does not take a path`。
+    补引用后同一命令应成功，HEAD 落在基线 tip。
+    """
+    _src, wt = workspace
+    gitdir = repogit.resolve_gitdir(wt)
+    common = repogit.git_common_dir(gitdir)
+    moved = repogit._relocate_gitdir_to_session(REPO, wt, gitdir, common)
+    assert moved.get("ok"), moved
+
+    _git(["update-ref", "-d", "refs/remotes/origin/main"], wt)
+    assert _git(["rev-parse", "--verify", "--quiet",
+                 "refs/remotes/origin/main^{commit}"], wt).returncode != 0
+    base = repogit.repo_base_dir(REPO)
+    base_sha = _git(["rev-parse", "main"], base).stdout.strip()
+
+    err = repogit._ensure_baseline_tracking_ref(wt, base, "main")
+    assert err == ""
+    assert _git(["rev-parse", "refs/remotes/origin/main^{commit}"],
+                wt).stdout.strip() == base_sha
+    co = _git(["checkout", "--detach", "origin/main"], wt)
+    assert co.returncode == 0, co.stderr
+    assert _git(["rev-parse", "HEAD"], wt).stdout.strip() == base_sha
+
+
+def test_missing_baseline_ref_returns_reason_when_base_has_no_ref(tmp_path):
+    """base 与工位都没有可复制的基线 ref 时返回原因，不伪造 SHA。"""
+    issue = tmp_path / "issue"
+    base = tmp_path / "base-empty"
+    for d in (issue, base):
+        d.mkdir()
+        _git(["init"], str(d))
+    err = repogit._ensure_baseline_tracking_ref(str(issue), str(base), "weekly-13")
+    assert "missing and not repairable" in err
+    assert _git(["rev-parse", "--verify", "--quiet",
+                 "refs/remotes/origin/weekly-13"], str(issue)).returncode != 0

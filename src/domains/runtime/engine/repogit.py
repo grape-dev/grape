@@ -4136,6 +4136,57 @@ def _recover_missing_registered_worktree(repo_key: str, issue_dir: str, base: st
             "pruned": pruned, "stderr": stderr}
 
 
+def _ensure_baseline_tracking_ref(issue_dir: str, base: str, base_branch: str,
+                                  token: str = "") -> str:
+    """Issue #5284 续：复用会话工位检出基线前，确保 ``origin/<base>`` 可解析。
+
+    #5284 在**建树/迁移时**把 base 的 remote-tracking refs 拷进会话 gitdir；
+    但此前已经存在的 ``.git-session`` 工位没有这些 refs，``git checkout --detach
+    origin/<base>`` 会把分支名当路径拒绝（``--detach does not take a path``）。
+    这里在检出前补引用，只复制真实存在的 ref，不猜 SHA：
+
+    1. 工位已能解析 → 无需处理；
+    2. 用 base 的 ``refs/remotes/origin/<base>`` 写入工位；
+    3. 用 base 的 ``refs/heads/<base>`` 写入工位（同时补 remote-tracking 形态）；
+    4. 都取不到 → 返回原因，调用方保持原有 failed 口径（不改写错误、不降级）。
+
+    补引用成功返回空串。gitdir 只读时 update-ref 会失败，同样返回原因，随后
+    原有 checkout/只读降级路径照旧处理。
+    """
+    ref = f"refs/remotes/origin/{base_branch}"
+    target = f"{ref}^{{commit}}"
+    probe = _run_git(["-C", issue_dir, "rev-parse", "--verify", "--quiet", target],
+                     token=token, timeout=60)
+    if probe is not None and probe.returncode == 0:
+        return ""
+    sources = (
+        (base, ref, "base-remote"),
+        (base, f"refs/heads/{base_branch}", "base-head"),
+    )
+    for repo_dir, src_ref, label in sources:
+        if not repo_dir:
+            continue
+        got = _run_git(["-C", repo_dir, "rev-parse", "--verify", "--quiet",
+                        f"{src_ref}^{{commit}}"], token=token, timeout=60)
+        if got is None or got.returncode != 0:
+            continue
+        sha = (got.stdout or "").strip()
+        if not sha:
+            continue
+        upd = _run_git(["-C", issue_dir, "update-ref", ref, sha],
+                       token=token, timeout=60)
+        if upd is not None and upd.returncode == 0:
+            log.warning(f"issue5139: repaired missing baseline ref {ref} "
+                        f"path={issue_dir} source={label} sha={sha[:12]}")
+            return ""
+        _err = ((upd.stderr if upd is not None else "git exec failed") or "").strip()
+        log.warning(f"issue5139: repair baseline ref failed {ref} "
+                    f"path={issue_dir} source={label}: {_err[:200]}")
+        break
+    return (f"baseline ref {ref} missing and not repairable "
+            f"(base={base or '-'} branch={base_branch})")
+
+
 def _recover_worktree_already_exists(repo_key: str, issue_dir: str, base: str,
                                       branch: str, base_branch: str,
                                       branch_reused: bool, token: str = "") -> bool:
@@ -6006,6 +6057,12 @@ def ensure_issue_worktree(repo_key: str, agent_type: str, issue_num, token: str 
             # 此处强制检出基线，保证 marker/hint 宣称的「已改检出基线」与真实 HEAD 一致；
             # PR 维度 `pulls get` 抖动（pr_query_failed）走同一机制。
             if _baseline_checkout and reuse:
+                _ref_err = _ensure_baseline_tracking_ref(
+                    issue_dir, base, base_branch, token=token)
+                if _ref_err:
+                    log.warning(f"issue5139: baseline tracking ref unavailable "
+                                f"issue={issue_num} agent={agent_type} "
+                                f"path={issue_dir}: {_ref_err[:200]}")
                 _co = _run_git(["-C", issue_dir, "checkout", "--detach",
                                 f"origin/{base_branch}"], token=token)
                 if _co is None or _co.returncode != 0:
