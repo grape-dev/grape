@@ -16,10 +16,12 @@ import src.kernel.db_registry as db_registry
 import src.kernel.session_manager as session_manager
 from src.domains.insight.track import store
 
+_TABLE = "grape_t_obs_track_ingest_reject"
+
 _DDL = (
-    "CREATE TABLE obs_track_ingest_reject ("
-    "day TEXT NOT NULL, reason TEXT NOT NULL, event_name TEXT NOT NULL, "
-    "cnt INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (day, reason, event_name))"
+    f"CREATE TABLE {_TABLE} ("
+    "id TEXT PRIMARY KEY, day TEXT NOT NULL, reason TEXT NOT NULL, event_name TEXT NOT NULL, "
+    "cnt INTEGER NOT NULL DEFAULT 0, UNIQUE (day, reason, event_name))"
 )
 
 
@@ -54,7 +56,7 @@ def test_domain_route_writes_without_process_lock(monkeypatch, conn):
     store.record_rejects("2026-12-02", [("unknown_event", "x.y"), ("unknown_event", "x.y")])
 
     assert conn.execute(
-        "SELECT cnt FROM obs_track_ingest_reject WHERE day='2026-12-02' AND event_name='x.y'"
+        f"SELECT cnt FROM {_TABLE} WHERE day='2026-12-02' AND event_name='x.y'"
     ).fetchone()[0] == 2
 
 
@@ -70,7 +72,7 @@ def test_domain_route_first_seen_then_accumulate(monkeypatch, conn):
     store.record_rejects("2026-12-02", [("enum_mismatch", "grape.pin.add")] * 3)
 
     row = conn.execute(
-        "SELECT cnt FROM obs_track_ingest_reject WHERE event_name='grape.pin.add'"
+        f"SELECT cnt FROM {_TABLE} WHERE event_name='grape.pin.add'"
     ).fetchone()
     assert row[0] == 4, "首见落 0 + 累加，第二次必须 UPDATE 到 4"
 
@@ -105,7 +107,7 @@ def test_main_route_falls_back_to_process_lock_and_commits(monkeypatch, conn):
     assert entered == [1], "回落分支必须拿进程锁"
     assert fake_db.commits == 1, "回落分支必须由 cursor_for 提交"
     assert conn.execute(
-        "SELECT cnt FROM obs_track_ingest_reject WHERE event_name='grape.chat'"
+        f"SELECT cnt FROM {_TABLE} WHERE event_name='grape.chat'"
     ).fetchone()[0] == 1
 
 

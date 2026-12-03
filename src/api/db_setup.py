@@ -25,15 +25,7 @@ from src.domains.insight.schema_ddl import (
 )
 
 # 埋点域（insight）：DDL 常量放在 track 子模块，归属本域
-from src.domains.insight.track.ddl import (
-    _OBS_TRACK_EVENT_DDL,
-    _OBS_TRACK_UV_DAY_DDL,
-    _OBS_TRACK_ROLLUP_DDL,
-    _OBS_TRACK_DIM_REPO_DDL,
-    _OBS_TRACK_DIM_NODE_DDL,
-    _OBS_TRACK_EVENT_CATALOG_DDL,
-    _OBS_TRACK_INGEST_REJECT_DDL,
-)
+from src.domains.insight.track.ddl import OBS_TRACK_DDL_LIST
 from src.domains.mgmt.schema_ddl import (
     _EVENT_ROUTE_CONFIG_DDL,
     _PATROL_FINDINGS_DDL,
@@ -710,16 +702,9 @@ _NEW_TABLES.extend([
     ("grape_t_obs_runtime_credential_rejects", _OBS_RUNTIME_CREDENTIAL_REJECTS_DDL),
 ])
 
-# 埋点收数表（grape-track）：7 张，全部归属 insight 域
-_NEW_TABLES.extend([
-    ("obs_track_event", _OBS_TRACK_EVENT_DDL),
-    ("obs_track_uv_day", _OBS_TRACK_UV_DAY_DDL),
-    ("obs_track_rollup", _OBS_TRACK_ROLLUP_DDL),
-    ("obs_track_dim_repo", _OBS_TRACK_DIM_REPO_DDL),
-    ("obs_track_dim_node", _OBS_TRACK_DIM_NODE_DDL),
-    ("obs_track_event_catalog", _OBS_TRACK_EVENT_CATALOG_DDL),
-    ("obs_track_ingest_reject", _OBS_TRACK_INGEST_REJECT_DDL),
-])
+# 埋点收数表（grape-track）：8 张（7 张业务表 + 1 张域内审计表），全部归属 insight 域
+# 表名/主键口径见 src/domains/insight/track/ddl.py（A6 grape_t_ 前缀 + A12 UUID 主键）
+_NEW_TABLES.extend(OBS_TRACK_DDL_LIST)
 
 # 需要 org_id 列的核心表
 _ORG_ID_TABLES = [
@@ -13888,32 +13873,36 @@ register_migration(
 )
 
 
-# ===== 埋点收数（grape-track）：obs_track_event.node_kind 补列 =====
+# ===== 埋点收数（grape-track）：grape_t_obs_track_event.node_kind 补列 =====
 # P0-2：事件表需要承载"归一后的标准节点"，原值仍留在 props_json（只进不查）。
 # 新装库由 track/ddl.py 的建表语句自带该列；存量库（含本地与各环境既有库）靠本条补。
 # 取号 202611300011：紧随 202611300010（同批埋点表），源内与该库台账均未占用。
 def _fn_add_obs_track_node_kind() -> None:
+    from src.domains.insight.track.ddl import TABLE_EVENT
+
     with db_lock:
         c = db.cursor()
-        if not _table_present(c, "obs_track_event"):
-            # 表还没建（迁移 202611300010 会建）；不 here 报错：post_check 同样放行
-            log.info("obs_track_event 不在本库，跳过 node_kind 补列（由 202611300010/新装库负责）")
+        if not _table_present(c, TABLE_EVENT):
+            # 表还没建（迁移 202611300010 / 202611300013 会建）；不 here 报错：post_check 同样放行
+            log.info(f"{TABLE_EVENT} 不在本库，跳过 node_kind 补列（由 202611300010/新装库负责）")
             return
-        _ensure_column(c, "obs_track_event", "node_kind",
+        _ensure_column(c, TABLE_EVENT, "node_kind",
                        "VARCHAR(16) NOT NULL DEFAULT ''", allow_copy=True, strict=True)
         db.commit()
 
 
 def _postcheck_obs_track_node_kind() -> None:
+    from src.domains.insight.track.ddl import TABLE_EVENT
+
     with db_lock:
         c = db.cursor()
-        if not _table_present(c, "obs_track_event"):
+        if not _table_present(c, TABLE_EVENT):
             return
-        if not _uc_has_column(c, "obs_track_event", "node_kind"):
+        if not _uc_has_column(c, TABLE_EVENT, "node_kind"):
             raise RuntimeError(
-                "202611300011 post_check 未收敛：obs_track_event 缺列 node_kind"
+                f"202611300011 post_check 未收敛：{TABLE_EVENT} 缺列 node_kind"
                 "（不盖章，下次启动重试）")
-    log.info("202611300011 post_check 通过：obs_track_event.node_kind 在位")
+    log.info(f"202611300011 post_check 通过：{TABLE_EVENT}.node_kind 在位")
 
 
 register_migration(
@@ -14022,5 +14011,25 @@ register_migration(
     domains=("insight",),
     fn=_fn_add_track_column_comments,
     post_check=_postcheck_track_column_comments,
+)
+
+
+# ===== 埋点收数（grape-track）：旧表 obs_track_* → grape_t_obs_track_*（UUID 主键）=====
+# 背景（架构守护 3.0 复审 A6/A12 BLOCKED）：表名必须 grape_t_ 前缀，主键禁自增。
+# 已有库（本地与各环境）的 010/011/012 已盖章，改 DDL 常量不会重跑，故用本条做一次性重建：
+# 建新表 → 旧表行按 uuid5 确定性搬入（重试幂等）→ 删旧表（走 _destructive_ddl 门槛）→ 复核主键。
+# 新装库由 202611300010 直接建新名，本条为空操作（幂等）。
+# 取号 202611300013：紧随 202611300012（同批埋点），源内与该库台账均未占用。
+from src.domains.insight.migrations.track_rename_uuid import (  # noqa: E402
+    migrate as _fn_track_rename_uuid,
+    converged as _postcheck_track_rename_uuid,
+)
+register_migration(
+    version="202611300013",
+    name="track-rename-uuid",
+    kind="cleanup",
+    domains=("insight",),
+    fn=_fn_track_rename_uuid,
+    post_check=_postcheck_track_rename_uuid,
 )
 

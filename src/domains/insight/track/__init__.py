@@ -28,10 +28,11 @@ def bootstrap() -> None:
     from src.kernel.config import log
 
     try:
-        from src.kernel.session_manager import db, db_lock
+        # A11：域表只许域连接取数——播种走 cursor_for("insight")，不再拿进程主库 + db_lock
+        from src.kernel.db_registry import cursor_for
 
-        with db_lock:
-            added = seed(db)
+        with cursor_for("insight", write=True) as c:
+            added = seed(c)
         log.info(f"obs-track: 事件目录播种完成（新增 {added} 条）")
     except Exception as e:  # noqa: BLE001 - 播种失败不该阻断进程启动
         log.warning(f"obs-track: 事件目录播种失败: {e}")

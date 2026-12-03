@@ -16,7 +16,7 @@
 兜底 fail-open：键缺失/值非法/读 meta 异常 → 空串 + WARNING，不返 5xx。
 这是运营开关不是安全边界——读不到就全员「请升级」的代价更大。
 
-方案：my-project-test/grape/arch/plan/2026-12-01-版本更新闸门-方案.md
+方案与判定口径：docs/version-gate.md（仓内）。
 """
 from __future__ import annotations
 

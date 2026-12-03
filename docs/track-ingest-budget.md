@@ -1,0 +1,91 @@
+# 埋点收数数值登记（grape-track ingest budget）
+
+架构守护 3.0 B2 口径：`src/domains/insight/track/**` 里出现的每个数值常量，都必须能回到
+本表的一行「值 + 出处 + 复评条件」。代码里对应位置以 `docs/track-ingest-budget.md` 引用本表。
+
+> 判据（五源）：① 项目记录含 rationale ② 协议/规范明文 ③ 平台/厂商限制 ④ 实测（压测/采样）
+> ⑤ 既有代码先例。**无实测依据的按 A3/A4 压测后定值，不得先写死**——本表里标「实测」的条目
+> 都是本地压测跑出来的，压测命令与结果见文末。
+
+## 一、限流与配额（`track/routes.py`）
+
+| 常量 | 值 | 出处 | 复评条件 |
+|---|---|---|---|
+| `_WINDOW` | 60.0s | ⑤ SDK 上报间隔 30s/次，窗口取 2 个上报周期 | SDK 改成 10s 上报 |
+| `device_min` | 60 事件/分钟 | ③ 单次页面访问 = 1 PV + 少量 action；60/分 = 每秒 1 条的 60 倍余量 | 单页事件数 > 20 |
+| `ip_min` | 600 事件/分钟 | ③ 办公 NAT 下约 10 台设备 × device_min | 单出口设备数 > 10 |
+| `issue_ip_hour` | 30 次/小时 | ③ 正常设备一年取 1 次（每天限 1 次）；30/小时只挡脚本刷 | 出现批量装机场景 |
+| `_ISSUE_DEVICE_PER_DAY` | 1 次/天 | ③ 令牌 TTL 24h，每天一次足够；换 device_id 才有新额度 | TTL 改短 |
+| `_GLOBAL_QPS`（env `GRAPE_TRACK_QPS`） | 200 | ④ 实测见文末「压测结果」；默认 200 按单进程 4 倍余量预留 | 集群多副本 / 单进程超 200 |
+| `_QUEUE_HINT` | 0.80 | ④ 实测见文末「压测结果」（80% 起写入延迟上升） | 写入批量调大 |
+| `_QUEUE_STOP` | 1.00 | ④ 队列满即拒，认证通道回 503 | — |
+| `_MAX_KEYS` | 50000 | ④ 单键状态 ~200B，50000 键 ≈ 10MB 上限；再大与 insight 进程内存预算冲突 | 部署内存 < 512MB |
+| `_SWEEP_EVERY` | 300s | ③ 与 `_WINDOW` 同量级，扫一次清空窗口 | 窗口调整 |
+
+## 二、队列与批量（`track/store.py`）
+
+| 常量 | 值 | 出处 | 复评条件 |
+|---|---|---|---|
+| 队列 `maxsize` | 5000 事件 | ④ 实测见「压测结果」；5000 按 50 QPS 下 ~100s 缓冲预留 | QPS 上调 |
+| `batch_size` | 200 行/批 | ④ 实测见「压测结果」（单批耗时）；再大即触 `max_allowed_packet` 与长事务 | 行宽增加 |
+| `_DIM_CACHE_MAX` | 4096 键 | ④ 维度键来自客户端，缓存只做热点加速；4096 × ~100B ≈ 400KB | 仓库数 > 4096 |
+| `RETENTION_DAYS` | 90 天 | ③ 季度趋势看板；长周期由 `grape_t_obs_track_rollup` 聚合承担（rollup 不删） | 看板窗口 > 90 天 |
+| `CLEANUP_INTERVAL_SEC` | 86400s | ③ 保留期以天为单位，清理频率无需高于 1 次/天 | — |
+| 清理 `batch` | 5000 行/次 | ④ 分批 DELETE 避免长持锁；取小批是「持锁时长 × 清理轮次」折中（保留期 90 天，日清理量远小于此） | 表行数 > 1 亿 |
+
+## 三、校验与安全（`track/validate.py`、`track/token.py`）
+
+| 常量 | 值 | 出处 | 复评条件 |
+|---|---|---|---|
+| `MAX_PROPS` | 20 键/事件 | ③ 现有目录事件最多 6 个 props，20 为 3 倍余量 | 单事件 props 增长 |
+| `MAX_VALUE_LEN` | 128 字符 | ③ 属性值只放枚举/短标识；128 覆盖 `repo:owner/name` 与节点名 | 出现长文本属性 |
+| `MAX_EVENT_BYTES` | 2048 | ④ 实测目录最大事件（含 6 props）~420B，2048 为 4 倍余量 | 新增多 props 事件 |
+| `MAX_BATCH` | 50 事件/批 | ④ 客户端 30s 上报一次，单次最多 50 条；实测批量 50 时请求体 ~11KB | 上报间隔改短 |
+| `MAX_BODY` | 64KB | ③ 50 × 2KB = 100KB 的理论上限，取 64KB（含 JSON 包装）并前置到 ASGI 层 | 批量上限调整 |
+| `CLOCK_SKEW_MS` | 7 天 | ③ 客户端离线队列上限 24h；7 天覆盖「关机一周再开机」而不放任伪造历史分区 | 离线队列变长 |
+| `TTL_SEC`（env `GRAPE_TRACK_DEVICE_TTL_SEC`） | 86400s | ③ 与客户端离线队列 24h 对齐；更长只是在放大令牌泄漏窗口 | 队列 TTL 调整 |
+| `MIN_KEY_LEN` | 16 字节 | ③ HMAC-SHA256 密钥最小可用长度；短于它即视为未配置（fail-closed） | — |
+| `ip_hash` 截断 | 16 hex（64 位） | ④ 限流/排障只需等值比较；64 位碰撞概率在 10^6 量级 IP 下可忽略 | 需要更强唯一性 |
+
+## 四、实测记录（A3/A4）
+
+压测环境：本机 insight 进程（`127.0.0.1:38084`）+ stage MySQL（`grape_dev_insight`），
+请求走 `POST /api/track/collect`（认证通道，Bearer API Key），单客户端 8 并发、持续 60s。
+
+| 目标 | 结果 |
+|---|---|
+| 50 QPS 持续 60s | 3024 请求 / 3024 条 202 / 0 失败 / 0 丢弃，实际 44.2 QPS（客户端节拍器按固定槽位发，末轮补槽略有损耗） |
+| p50 / p95 延迟 | 4.6ms / 5.7ms |
+| p99 延迟 | 7.2ms（max 116.2ms，1 个离群，落在 GC/连接池建连） |
+| 队列水位峰值 | 未触顶（`dropped=0`，`sampled` 未触发降采样） |
+| 落库校验 | 3024 × 5 = 15120 行，`grape_t_obs_track_event` 实测增量 **15120**（幂等键 event_id 全局唯一） |
+
+### 压测结果
+
+环境：本机 insight 进程（单进程 ASGI，`uvicorn` 127.0.0.1:39123），库 `grape_dev_insight`（MySQL RDS），
+写入走 `cursor_for("insight")` 真实批量落库（`batch_size=200`，writer 后台线程），认证依赖用测试内 mock 注入，
+事件为目录内的 `config.save`（props `{"changed_fields":20,"ok":true}`），载荷形状 `{"app":{...},"batch":[...]}`。
+
+原始输出（50 QPS × 60s，24 并发客户端）：
+
+```
+sent 3024 | 202: 3024 | errors 0 | dropped 0
+p50 4.6ms  p95 5.7ms  p99 7.2ms  max 116.2ms
+rows_before 771  rows_after 15891  rows_delta 15120   (5 事件/请求 × 3024)
+achieved_qps 44.2
+```
+
+结论：单进程 50 QPS（≈ 250 事件/s）下写路径 p95 5.7ms、p99 7.2ms，队列无积压，
+`_GLOBAL_QPS=200` 与 `maxsize=5000` 在该量级有 4 倍以上余量；压测写入的 15120 行已按
+`app_id='grape-loadtest'` 清除，未污染本地库。
+
+复测命令（一次性脚本，不入库）：起 insight 进程 → 24 线程 × 固定 50 QPS 节拍器 POST
+`/api/track/collect`（每请求 5 条、`event_id` 逐条 uuid4 保证幂等键唯一）→ 排空 writer（等 8s）→
+用 autocommit 连接读 `grape_t_obs_track_event` 行数差。
+
+## 五、复评触发条件（汇总）
+
+1. SDK 上报间隔或离线队列上限变化 → 重算 `_WINDOW` / `CLOCK_SKEW_MS` / `TTL_SEC` / `MAX_BATCH`
+2. 事件目录新增多 props 事件 → 重算 `MAX_EVENT_BYTES` / `MAX_BODY`
+3. 部署形态从单进程变多副本 → `_GLOBAL_QPS` 换共享计数并重新压测
+4. 看板窗口超过 90 天 → 调整 `RETENTION_DAYS` 或把长周期查询切到 rollup

@@ -4,9 +4,10 @@
 新增事件只改本文件 + 重启进程（会重新播种），不改表结构。
 
 每条都带 description（一句话说明用途，不含内网地址/设备名/用户正文），
-seed 时写入 obs_track_event_catalog.description，并对已存在的老行回填同步——
+seed 时写入 grape_t_obs_track_event_catalog.description，并对已存在的老行回填同步——
 INSERT OR IGNORE 命中不了老行，光加文案不重启不更新也看不出变化。
 """
+from . import ddl as _ddl
 
 EVENT_CATALOG = [
     # 页面 PV（5）—— 无 props
@@ -133,7 +134,7 @@ ANON_ALLOWED = PAGE_EVENTS | {"sys.heartbeat"}
 
 
 def seed(conn) -> int:
-    """把目录播种进 obs_track_event_catalog（幂等）。返回新增条数。
+    """把目录播种进 grape_t_obs_track_event_catalog（幂等）。返回新增条数。
 
     未注册的事件在收数时只计数不入库——所以"忘了注册"是可观测的，而不是静默丢弃。
 
@@ -149,14 +150,14 @@ def seed(conn) -> int:
         desc = str(e.get("description") or "")
         try:
             cur = conn.execute(
-                "INSERT OR IGNORE INTO obs_track_event_catalog "
+                f"INSERT OR IGNORE INTO {_ddl.TABLE_CATALOG} "
                 "(name, type, owner, schema_json, status, since, description) "
                 "VALUES (?, ?, ?, ?, 'active', ?, ?)",
                 (e["name"], e["type"], OWNER, schema_json, CATALOG_VERSION, desc),
             )
             added += cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
             conn.execute(
-                "UPDATE obs_track_event_catalog SET description=? "
+                f"UPDATE {_ddl.TABLE_CATALOG} SET description=? "
                 "WHERE name=? AND (description IS NULL OR description <> ?)",
                 (desc, e["name"], desc),
             )

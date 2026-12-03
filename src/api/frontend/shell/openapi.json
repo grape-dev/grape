@@ -31183,6 +31183,180 @@
         ],
         "x-token-scope": "dual"
       }
+    },
+    "/api/track/collect": {
+      "post": {
+        "tags": [
+          "track"
+        ],
+        "summary": "上报埋点批次（认证通道）",
+        "description": "认证收数：Bearer `grape_` API Key / JWT；`tk_` 会话 token 明确拒绝。",
+        "operationId": "track_collect",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": true,
+                "type": "object",
+                "title": "Payload"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "202": {
+            "description": "已接收"
+          },
+          "400": {
+            "description": "报文非法"
+          },
+          "403": {
+            "description": "凭证类型不允许"
+          },
+          "429": {
+            "description": "配额用尽"
+          },
+          "503": {
+            "description": "过载"
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/track/device-token": {
+      "post": {
+        "tags": [
+          "track"
+        ],
+        "summary": "为设备换取上报令牌",
+        "description": "已认证宿主为设备换令牌：A9 口径——签发必须有 grape 认证，令牌绑 device+app+用户。",
+        "operationId": "track_device_token",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": true,
+                "type": "object",
+                "title": "Payload"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "签发成功",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "400": {
+            "description": "参数缺失"
+          },
+          "403": {
+            "description": "凭证类型不允许"
+          },
+          "404": {
+            "description": "通道未启用"
+          },
+          "429": {
+            "description": "签发配额用尽"
+          },
+          "503": {
+            "description": "过载"
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/version-gate": {
+      "get": {
+        "tags": [
+          "version-gate"
+        ],
+        "summary": "Version gate for grape clients",
+        "description": "Read-only version gate for the two first-party clients (grape-dsh, grape-kit). Values come from runtime meta (version_gate:<service>:<recommend|required>_min_version) and take effect on the next request without a redeploy. Comparison rule for clients: parse the first three numeric segments (1.1.9+track2 -> 1.1.9, 1.1 -> 1.1.0); installed < required_min_version means the client must upgrade (feature unavailable); installed < recommend_min_version means an upgrade is suggested (dismissible). An empty string means no limit for that tier. Fail-open: missing keys, malformed values or a meta read error return empty strings, never 5xx.",
+        "operationId": "version_gate_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Version Gate Get"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
     }
   },
   "components": {
@@ -38116,7 +38290,7 @@
     ],
     "breaking_version": "2.3.1a1"
   },
-  "x-endpoint-count": 414,
+  "x-endpoint-count": 417,
   "x-groups": [
     "a2a",
     "agents",
@@ -38151,10 +38325,12 @@
     "skills",
     "takeover",
     "task",
-    "tasks"
+    "tasks",
+    "track",
+    "version"
   ],
-  "x-source-commit": "8612230c92",
-  "x-generated-at": "2026-12-02T16:39:43.922278+00:00",
+  "x-source-commit": "b4afccbe2f",
+  "x-generated-at": "2026-12-03T06:34:57.685461+00:00",
   "tags": [],
   "x-contract-complete": true
 }

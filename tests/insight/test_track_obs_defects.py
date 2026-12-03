@@ -28,7 +28,8 @@ def _col(name: str) -> int:
     """按 _INSERT_SQL 的列序取下标（列序与 build_row 的约定）。"""
     cols = store._INSERT_SQL.split("(", 1)[1].split(")", 1)[0]
     names = [c.strip() for c in cols.split(",")]
-    return names.index(name)
+    # id 由 writer 用 uuid 补在最前，build_row 不返回它 → 下标要减 1
+    return names.index(name) - (1 if names and names[0] == "id" else 0)
 
 
 def _row_int(sql: str, args: tuple) -> int:
@@ -46,21 +47,21 @@ def _schema():
 def test_reject_counter_accumulates():
     day, name = "2099-01-01", "test.evt.p01"
     with db_lock:
-        db.execute("DELETE FROM obs_track_ingest_reject WHERE day LIKE '2099-%' OR event_name LIKE 'test.%'")
+        db.execute("DELETE FROM grape_t_obs_track_ingest_reject WHERE day LIKE '2099-%' OR event_name LIKE 'test.%'")
         db.commit()
 
     for _ in range(3):
         store.record_rejects(day, [("unknown_event", name)])
 
     assert _row_int(
-        "SELECT cnt FROM obs_track_ingest_reject WHERE day=? AND reason=? AND event_name=?",
+        "SELECT cnt FROM grape_t_obs_track_ingest_reject WHERE day=? AND reason=? AND event_name=?",
         (day, "unknown_event", name),
     ) == 3
 
     # 跨天各记各的
     store.record_rejects("2099-01-02", [("unknown_event", name)])
     assert _row_int(
-        "SELECT cnt FROM obs_track_ingest_reject WHERE day=? AND reason=? AND event_name=?",
+        "SELECT cnt FROM grape_t_obs_track_ingest_reject WHERE day=? AND reason=? AND event_name=?",
         ("2099-01-02", "unknown_event", name),
     ) == 1
 
@@ -72,7 +73,7 @@ def test_reject_writes_are_committed():
     with db_lock:
         db.rollback()          # 未提交的事务会被丢弃；已提交的不受影响
     assert _row_int(
-        "SELECT cnt FROM obs_track_ingest_reject WHERE day=? AND reason=? AND event_name=?",
+        "SELECT cnt FROM grape_t_obs_track_ingest_reject WHERE day=? AND reason=? AND event_name=?",
         (day, "unknown_event", name),
     ) == 1
 
@@ -91,7 +92,7 @@ def test_node_kind_written_to_event_row():
     row2 = store.build_row(_evt("takeover.start", {"node": raw}), META)
     assert row2[_col("node_kind")] == "other"
     assert _row_int(
-        "SELECT COUNT(*) FROM obs_track_dim_node WHERE app_id=? AND raw_node=? AND node_kind='other'",
+        "SELECT COUNT(*) FROM grape_t_obs_track_dim_node WHERE app_id=? AND raw_node=? AND node_kind='other'",
         ("grape-dsh", raw[:64]),
     ) == 1
 
@@ -177,7 +178,7 @@ def test_collect_response_carries_sampled_flag(monkeypatch):
 
     batch = [{"event_id": f"test-sample-{i}", "name": "grape.panel.live", "type": "pageview",
               "ts": int(time.time() * 1000), "page": {"id": "panel"}} for i in range(6)]
-    resp = TestClient(app).post("/api/track/v1/collect", json={
+    resp = TestClient(app).post("/api/track/collect", json={
         "app": {"id": "grape-dsh", "version": "0.0.0"}, "batch": batch,
     })
     assert resp.status_code == 202, resp.text
@@ -202,7 +203,7 @@ def test_collect_response_clean_when_not_pressured(monkeypatch):
 
     batch = [{"event_id": f"test-nosample-{i}", "name": "grape.panel.live", "type": "pageview",
               "ts": int(time.time() * 1000), "page": {"id": "panel"}} for i in range(2)]
-    body = TestClient(app).post("/api/track/v1/collect", json={
+    body = TestClient(app).post("/api/track/collect", json={
         "app": {"id": "grape-dsh", "version": "0.0.0"}, "batch": batch,
     }).json()
     assert "sampled" not in body and body.get("accepted") == 2
@@ -212,7 +213,7 @@ def test_collect_response_clean_when_not_pressured(monkeypatch):
 def test_clock_skew_falls_back_to_server_day():
     today = store.local_day(0)
     before = _row_int(
-        "SELECT cnt FROM obs_track_ingest_reject WHERE day=? AND reason='clock_skew' AND event_name=?",
+        "SELECT cnt FROM grape_t_obs_track_ingest_reject WHERE day=? AND reason='clock_skew' AND event_name=?",
         (today, "takeover.start"),
     )
 
@@ -222,7 +223,7 @@ def test_clock_skew_falls_back_to_server_day():
     assert abs(row[_col("client_ts")] / 1000 - time.time()) < 60
 
     after = _row_int(
-        "SELECT cnt FROM obs_track_ingest_reject WHERE day=? AND reason='clock_skew' AND event_name=?",
+        "SELECT cnt FROM grape_t_obs_track_ingest_reject WHERE day=? AND reason='clock_skew' AND event_name=?",
         (today, "takeover.start"),
     )
     assert after == before + 1, "时钟钳制必须记一次 clock_skew"

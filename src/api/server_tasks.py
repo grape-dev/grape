@@ -1030,6 +1030,13 @@ async def start_insight_tasks(app, include_table_maintenance: bool = True) -> di
                     _ncc = await asyncio.to_thread(_cred_rejects.maybe_cleanup)
                     if _ncc:
                         log.info(f"Observability runtime credential rejects cleaned: {_ncc} rows")
+                    # 埋点收数保留期（A7）：事件/拒收台账/域内审计按 90 天分批清理，
+                    # 模块内 24h 限流（maybe_cleanup），不另起线程。
+                    from src.domains.insight.track import store as _track_store
+                    _ntc = await asyncio.to_thread(_track_store.maybe_cleanup)
+                    if _ntc:
+                        log.info(f"obs-track retention cleaned: {_ntc} rows")
+                        _obs_loops.beat("obs_track_cleanup")
                     _obs_loops.beat("obs_sample")
                 except Exception as e:
                     _obs_loops.fail("obs_sample", e)

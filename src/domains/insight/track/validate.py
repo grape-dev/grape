@@ -17,6 +17,42 @@ MAX_BODY = 64 * 1024
 
 REDACTED = "[redacted]"
 
+#: 拒收原因的**固定枚举**（双轨 CS1：表注释、观测面板、台账聚合三处必须同一套取值；
+#: 之前注释只写 3 个、代码却产出 `bad_enum:node` 这类带键名拼接值，面板按枚举过滤永远为空）。
+REJECT_REASONS = frozenset({
+    "unknown_event",          # 事件未在目录登记 / 已 retired
+    "enum_mismatch",          # props 枚举越界（含 catalog 声明的 min/max 越界）
+    "bad_type",               # props 类型不符
+    "bad_shape",              # 报文/事件形状不合法（非对象、缺 page、批次超限、名字不合法）
+    "too_large",              # 单事件 props 超体积
+    "missing_event_id",       # 缺幂等键
+    "not_allowed_on_anon",    # 匿名通道不允许的 action 事件
+    "app_mismatch",           # 头部 app 与报文 app 不一致
+    "clock_skew",             # 客户端时间戳偏差超窗口
+})
+
+_REASON_ALIAS = {
+    "bad_enum": "enum_mismatch",
+    "bad_props": "bad_shape",
+    "not_object": "bad_shape",
+    "bad_name": "bad_shape",
+    "bad_payload": "bad_shape",
+    "bad_batch": "bad_shape",
+    "page_id_required": "bad_shape",
+    "event_too_large": "too_large",
+    "action_not_allowed_on_anon": "not_allowed_on_anon",
+}
+
+
+def normalize_reason(why: str) -> str:
+    """把内部细粒度原因收口成 `REJECT_REASONS` 里的固定枚举。"""
+    if not why:
+        return "bad_shape"
+    base = why.split(":", 1)[0]
+    if base in REJECT_REASONS:
+        return base
+    return _REASON_ALIAS.get(base, "bad_shape")
+
 # 与 SDK 保持同一份黑名单（纵深防御，不是重复劳动）
 KEY_HINTS = (
     "title", "body", "description", "prompt", "content", "message",
@@ -95,7 +131,22 @@ def redact_props(props, schema=None):
                 return clean, rejected, redacted, f"bad_type:{k}"
             if t == "string" and not isinstance(v, str):
                 return clean, rejected, redacted, f"bad_type:{k}"
+            # CS8：catalog 里声明的 min/max 必须真的执行——只写不校验等于给下游一个假契约
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                lo, hi = rule.get("min"), rule.get("max")
+                if (lo is not None and v < lo) or (hi is not None and v > hi):
+                    return clean, rejected, redacted, f"bad_enum:{k}"
+            # 字符串的 max 是长度上限（catalog 里 node 声明的 max:64 就是这个语义）
+            if isinstance(v, str) and isinstance(rule.get("max"), int) and len(v) > rule["max"]:
+                clean[k] = v[:rule["max"]]
     return clean, rejected, redacted, None
+
+
+def _clamp_sample(v) -> float:
+    """采样率钳制到 (0, 1]：客户端传 0/负数/超大值都不该把落库比例带偏（附加观察项）。"""
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return 1.0
+    return max(0.0001, min(1.0, float(v)))
 
 
 def check_event(evt, anon: bool = False):
@@ -134,7 +185,7 @@ def check_event(evt, anon: bool = False):
         "page_id": (page or {}).get("id", "")[:48] if page else "",
         "props": props,
         "repo_ref": evt.get("repo_ref") if isinstance(evt.get("repo_ref"), str) else "",
-        "sample": evt.get("sample") if isinstance(evt.get("sample"), (int, float)) else 1,
+        "sample": _clamp_sample(evt.get("sample")),
         "rejected_props": rej,
         "redacted_props": red,
     }
@@ -172,7 +223,8 @@ def check_payload(payload, anon: bool = False):
     for raw in batch:
         evt, why = check_event(raw, anon=anon)
         if why:
-            rejected.append((why, (raw or {}).get("name") if isinstance(raw, dict) else ""))
+            rejected.append((normalize_reason(why),
+                             (raw or {}).get("name") if isinstance(raw, dict) else ""))
             continue
         events.append(evt)
     return meta, events, rejected

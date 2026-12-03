@@ -2,13 +2,16 @@
 
 背景：埋点收数（`src/domains/insight/track/`）的 DDL 原先只登记在
 `src/api/db_setup.py::_NEW_TABLES`，而 `_NEW_TABLES` 只在新装库首跑；insight 是
-既有库（`grape_dev_insight` 等），因此运行期 `obs_track_event` 不存在，
-后台写线程报 `(1146, "Table 'grape_dev_insight.obs_track_event' doesn't exist")`，
+既有库（`grape_dev_insight` 等），因此运行期 `grape_t_obs_track_event` 不存在，
+后台写线程报 `(1146, "Table '<db>.grape_t_obs_track_event' doesn't exist")`，
 health 里 `failed` 持续增长而 `written` 恒为 0。
 
 归属：7 张表全部归 insight 域（写路径 `src/domains/insight/track/store.py` 同域读写），
 故 `domains=("insight",)`——只有 insight 角色的进程会跑这条。
 `configs/table_ownership.json` 里已把这 7 张表登记为 insight 归属。
+
+命名口径：架构守护 3.0 A6/A12 —— 表名 `grape_t_obs_track_*`，主键为应用侧 UUID4
+（`VARCHAR(36)`）。旧名 `obs_track_*`（整数自增主键）由迁移 202611300013 搬行后删除。
 
 版本号 202611300010：取号前核对过源内已登记号的最大值为 202611280003，
 insight 库 `grape_t_schema_migrations` 现值为 202611260009，本号在源内与该库均未占用
@@ -20,33 +23,23 @@ insight 库 `grape_t_schema_migrations` 现值为 202611260009，本号在源内
 """
 from __future__ import annotations
 
-from src.domains.insight.track.ddl import (
-    _OBS_TRACK_DIM_NODE_DDL,
-    _OBS_TRACK_DIM_REPO_DDL,
-    _OBS_TRACK_EVENT_CATALOG_DDL,
-    _OBS_TRACK_EVENT_DDL,
-    _OBS_TRACK_EVENT_DAY_IDX_DDL,
-    _OBS_TRACK_EVENT_PAGE_IDX_DDL,
-    _OBS_TRACK_INGEST_REJECT_DDL,
-    _OBS_TRACK_ROLLUP_DDL,
-    _OBS_TRACK_UV_DAY_DDL,
-)
+from src.domains.insight.track import ddl as _ddl
 
 #: 表名 → 建表 DDL（顺序即建表顺序：维度/目录表在前，事实表在后，便于人工排查）。
 TABLES = (
-    ("obs_track_dim_repo", _OBS_TRACK_DIM_REPO_DDL),
-    ("obs_track_dim_node", _OBS_TRACK_DIM_NODE_DDL),
-    ("obs_track_event_catalog", _OBS_TRACK_EVENT_CATALOG_DDL),
-    ("obs_track_event", _OBS_TRACK_EVENT_DDL),
-    ("obs_track_uv_day", _OBS_TRACK_UV_DAY_DDL),
-    ("obs_track_rollup", _OBS_TRACK_ROLLUP_DDL),
-    ("obs_track_ingest_reject", _OBS_TRACK_INGEST_REJECT_DDL),
+    (_ddl.TABLE_DIM_REPO, _ddl._OBS_TRACK_DIM_REPO_DDL),
+    (_ddl.TABLE_DIM_NODE, _ddl._OBS_TRACK_DIM_NODE_DDL),
+    (_ddl.TABLE_CATALOG, _ddl._OBS_TRACK_EVENT_CATALOG_DDL),
+    (_ddl.TABLE_EVENT, _ddl._OBS_TRACK_EVENT_DDL),
+    (_ddl.TABLE_UV_DAY, _ddl._OBS_TRACK_UV_DAY_DDL),
+    (_ddl.TABLE_ROLLUP, _ddl._OBS_TRACK_ROLLUP_DDL),
+    (_ddl.TABLE_REJECT, _ddl._OBS_TRACK_INGEST_REJECT_DDL),
 )
 
 #: 索引：建表之后追加（依赖事实表存在）。
 INDEXES = (
-    ("ix_obs_track_event_day_name", _OBS_TRACK_EVENT_DAY_IDX_DDL),
-    ("ix_obs_track_event_day_page", _OBS_TRACK_EVENT_PAGE_IDX_DDL),
+    ("ix_grape_t_obs_track_event_day_name", _ddl._OBS_TRACK_EVENT_DAY_IDX_DDL),
+    ("ix_grape_t_obs_track_event_day_page", _ddl._OBS_TRACK_EVENT_PAGE_IDX_DDL),
 )
 
 EXPECTED = tuple(name for name, _ in TABLES)
