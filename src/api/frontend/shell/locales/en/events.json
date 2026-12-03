@@ -138,5 +138,8 @@
   "fail_actions": "Suggested actions",
   "btn_fail_retry": "Retry",
   "btn_contact_human": "Contact support",
-  "back_to_requirement": "Back to Requirement"
+  "back_to_requirement": "Back to Requirement",
+  "trace_notice_title": "Timeline trace only — not an execution event",
+  "trace_notice_desc": "Type {type}: records the redispatch / stall / blocked action itself; the execution result lives on the referenced task and original event.",
+  "trace_link_origin": "Original event"
 }

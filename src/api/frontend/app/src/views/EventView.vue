@@ -17,8 +17,19 @@
       class="ev__grid"
       :style="{ gridTemplateColumns: convPanelVisible ? '1fr 300px' : '1fr' }"
     >
+      <!-- 时间线留痕行（runtime_retry/stalled/blocked）：不是执行事件，不展示执行详情/操作 -->
+      <div v-if="traceEvent" class="cd ev__main" style="padding:18px">
+        <div class="ev-trace-title">{{ t('trace_notice_title') }}</div>
+        <div class="ev-trace-desc">
+          {{ t('trace_notice_desc', { type: data.event_type }) }}
+          <template v-if="traceRefSeq"> {{ t('trace_link_origin') }}
+            <a href="#" style="color:var(--a)" @click.prevent="navEvent(traceRefSeq)">#{{ traceRefSeq }}</a>.
+          </template>
+        </div>
+        <div style="margin-top:12px;color:var(--t3)">{{ data.title || data.summary || '' }}</div>
+      </div>
       <!-- 左栏大框 -->
-      <div class="cd ev__main">
+      <div v-else class="cd ev__main">
         <!-- 顶部导航栏 -->
         <div class="ev__navbar">
           <button
@@ -577,6 +588,17 @@ function esc(s) {
 // ── props & 数据 ──
 const props = defineProps({ initialData: { type: Object, default: null } })
 const data = ref(props.initialData || {})
+// 系统时间线留痕事件（判定与清单同源：lib/eventTypes.js ← 后端 cleanup._TIMELINE_EVENT_TYPES）：
+// 自身不携带任务，status 由被引用任务终态收敛而来；详情页不给执行语义（终止/重派都无意义）。
+const traceEvent = computed(() => isTimelineTrace(data.value))
+const traceRefSeq = computed(() => {
+  try {
+    const p = typeof data.value.payload === 'string' ? JSON.parse(data.value.payload) : data.value.payload
+    return (p && (p.event_seq || p.target_event_seq)) || ''
+  } catch (e) {
+    return ''
+  }
+})
 const agentType = computed(() => data.value.agent_type || 'vod')
 const agentName = computed(() => {
   const at = data.value.agent_type
@@ -2071,6 +2093,10 @@ onMounted(function () {
 </script>
 
 <style scoped>
+/* 时间线留痕说明块（非执行事件）：沿用主题令牌，zh/en 文案由 events.* 提供 */
+.ev-trace-title { font-size: 15px; font-weight: 600; margin-bottom: 8px; }
+.ev-trace-desc { line-height: 1.7; color: var(--t2); }
+
 .ev {
   min-height: 100%;
 }

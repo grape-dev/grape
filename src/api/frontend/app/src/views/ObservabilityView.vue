@@ -537,7 +537,7 @@
                         </thead>
                         <tbody>
                           <tr
-                            v-for="ev in iss.events"
+                            v-for="ev in withoutTimelineTrace(iss.events)"
                             :key="ev.seq"
                             :style="ev.taskId ? { cursor: 'pointer' } : {}"
                             @click="onEvRowClick(ev, iss)"
@@ -1843,6 +1843,7 @@ const ECHARTS_INIT_OPTS = {
   devicePixelRatio: Math.min(typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1, 1.5),
 }
 
+import { withoutTimelineTrace } from '../lib/eventTypes.js'
 import { ref, reactive, computed, onMounted, onBeforeUnmount, watch, nextTick } from 'vue'
 
 const G = globalThis
@@ -3258,9 +3259,10 @@ function loadEvents(append) {
       if (append) {
         const cur = eventsData.value.events || []
         eventsData.value = d
-        eventsData.value.events = cur.concat(d.events || [])
+        eventsData.value.events = cur.concat(withoutTimelineTrace(d.events))
       } else {
         eventsData.value = d
+        eventsData.value.events = withoutTimelineTrace(d.events)
       }
       evCursor.value = d.next_cursor || null
       evMore.value = !!d.next_cursor
@@ -3284,7 +3286,7 @@ function eventSoftRefresh() {
       known.forEach((x) => {
         seen[x.key] = 1
       })
-      evNew.value = ((d || {}).events || []).filter((x) => !seen[x.key])
+      evNew.value = withoutTimelineTrace((d || {}).events).filter((x) => !seen[x.key])
     })
     .catch(() => {})
 }

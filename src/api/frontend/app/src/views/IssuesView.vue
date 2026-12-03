@@ -401,10 +401,7 @@
                 {{ t('loading') }}...
               </div>
               <template
-                v-else-if="
-                  pipeline.data &&
-                  (pipeline.data.nodes || []).length + (pipeline.data.events || []).length > 0
-                "
+                v-else-if="pipelineHasContent"
               >
                 <div @click="onPipelineClick($event)" v-html="pipelineCardHtml"></div>
               </template>
@@ -730,10 +727,7 @@
             {{ t('loading') }}...
           </div>
           <template
-            v-else-if="
-              pipeline.data &&
-              (pipeline.data.nodes || []).length + (pipeline.data.events || []).length > 0
-            "
+            v-else-if="pipelineHasContent"
           >
             <div @click="onPipelineClick($event)" v-html="pipelineCardHtml"></div>
           </template>
@@ -876,6 +870,7 @@
 </template>
 
 <script setup>
+import { withoutTimelineTrace } from '../lib/eventTypes.js'
 import {
   ref, shallowRef, reactive, computed, onMounted, onBeforeUnmount, watch, nextTick } from 'vue'
 import { stripRepoPrefix } from '../lib/repo-key.js'
@@ -2037,10 +2032,19 @@ function pipelineData() {
   if (tk && pipeline.taskId !== null && String(pipeline.taskId) !== String(tk.id)) return {}
   return pipeline.data || {}
 }
+// 空态判定与卡片渲染必须同一口径：只剩留痕行时 pipelineCardHtml 会返回空串，
+// 若空态仍按未过滤的事件数判真，就会渲染一张空卡片（架构审查 CS1-11①）。
+const pipelineHasContent = computed(() => {
+  const data = pipelineData()
+  const nodes = data.nodes || []
+  const events = withoutTimelineTrace(data.events)
+  return nodes.length + events.length > 0
+})
 const pipelineCardHtml = computed(() => {
   const data = pipelineData()
   const nodes = data.nodes || []
-  const events = data.events || []
+  // 时间线留痕（重派/停摆/阻塞）不是执行事件，不参与事件历史渲染
+  const events = withoutTimelineTrace(data.events)
   if (!nodes.length && !events.length) return ''
   let html = '<div class="isk-card isk-card-click" data-isk-act="pipepage">'
   html += '<div class="isk-card-tt">' + esc(t('pipeline_scene')) + '</div>'

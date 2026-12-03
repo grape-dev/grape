@@ -138,5 +138,8 @@
   "fail_actions": "建议操作",
   "btn_fail_retry": "重试",
   "btn_contact_human": "联系人工",
-  "back_to_requirement": "返回需求详情"
+  "back_to_requirement": "返回需求详情",
+  "trace_notice_title": "该记录是时间线留痕，不是执行事件",
+  "trace_notice_desc": "类型 {type}：只记录「重派 / 停摆 / 阻塞」这一动作本身，执行结果看它引用的任务与原事件。",
+  "trace_link_origin": "原事件"
 }
