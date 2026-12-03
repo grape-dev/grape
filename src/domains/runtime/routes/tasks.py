@@ -690,7 +690,8 @@ def self_complete_task(body: TaskSelfCompleteBody, user: dict = Depends(get_curr
         c = db.cursor()
         c.execute("SELECT id, repo_key, status, self_reported, agent_type, issue_id, "
                   "skill, prompt, result_text, env_extra, runtime_id, "
-                  "event_seq, started_at, created_at, server_url "
+                  "event_seq, started_at, created_at, server_url, "
+                  "agent_session_id, issue_session_id, runtime_session_id, errors, stream_ended "
                   "FROM agent_tasks WHERE id=?", (task_id,))
         row = c.fetchone()
     if not row:
@@ -706,7 +707,11 @@ def self_complete_task(body: TaskSelfCompleteBody, user: dict = Depends(get_curr
                   "event_seq": row[11] or 0,
                   "started_at": row[12] or "", "created_at": row[13] or "",
                   # 交接告警深链要用的公网基址（agent 回连地址）
-                  "server_url": row[14] or ""}
+                  "server_url": row[14] or "",
+                  # 续跑编排（Issue #5425）要用的会话指针与计数载体
+                  "agent_session_id": row[15] or "", "issue_session_id": row[16] or "",
+                  "runtime_session_id": row[17] or "", "errors": row[18] or "",
+                  "stream_ended": row[19] or 0}
 
     if is_worker_session(user):
         if user.get("session_key") != task_id or user.get("repo_key") != _repo:
@@ -802,11 +807,39 @@ def self_complete_task(body: TaskSelfCompleteBody, user: dict = Depends(get_curr
             and _status not in _svc.TASK_TERMINAL_STATUSES:
         _miss = {"attempt": 0, "should_alert": False, "alerted": False, "notified": False}
         _gate_on = False
+        _resume = {"started": False, "reason": ""}
         try:
             from src.domains.runtime import handoff_guard as _hg
             _gate_on = _hg.gate_active(getattr(body, "client_version", ""))
             _miss.update(_hg.register_missing_handoff(_gate_task) or {})
+            # R1（Issue #5425）：首次缺交接先尝试「原会话续跑一次」。
+            # 成功 → 不落终态、不写 self_reported，任务已回队由续跑轮自行收尾；
+            # 不可续跑（无能力/无会话/会话占用/回队失败）→ 走既有闸门行为
+            # （版本门内拒绝、老客户端放行），响应带 handoff_resume.reason 供排查。
+            if (_miss.get("attempt") or 0) == 1 and not _miss.get("should_alert"):
+                _resume = _hg.resume_missing_handoff(
+                    _gate_task, dict(_handoff, attempt=_miss.get("attempt") or 1),
+                    source="complete") or _resume
+                try:
+                    from src.kernel.handoff_metrics import observe_resume
+
+                    observe_resume("started" if _resume.get("started")
+                                   else (_resume.get("reason") or "skipped"))
+                except Exception:  # noqa: BLE001 - 指标失败不影响自报
+                    pass
+                if _resume.get("started"):
+                    log.warning(f"handoff resume started task={task_id} "
+                                f"node={_handoff.get('node')} target={_handoff.get('target_agent')}")
+                    return {"ok": True, "task_id": task_id, "status": "queued",
+                            "self_reported": False, "pending_finalize": True,
+                            "handoff_required": True,
+                            "handoff_resume": {"started": True},
+                            "attempt": _miss.get("attempt") or 1,
+                            "artifacts_warnings": _gate_warnings,
+                            "handoff": dict(_handoff, attempt=_miss.get("attempt") or 1)}
+                _handoff = dict(_handoff, resume_reason=_resume.get("reason") or "")
             if _miss.get("should_alert"):
+                _handoff = dict(_handoff, attempt=_miss.get("attempt") or 0)
                 if _hg.notify_missing_handoff(_gate_task, _handoff):
                     _hg.mark_alerted(_gate_task, _miss.get("attempt") or 0)
                     _miss["notified"] = True
@@ -820,17 +853,25 @@ def self_complete_task(body: TaskSelfCompleteBody, user: dict = Depends(get_curr
             log.warning(f"handoff gate failed task={task_id}: {_he}")
         if _gate_on and not _miss.get("should_alert") and not _miss.get("alerted"):
             _handoff = dict(_handoff, handoff_required=True,
-                            attempt=_miss.get("attempt") or 0)
+                            attempt=_miss.get("attempt") or 0,
+                            resume_reason=_resume.get("reason") or "")
             return {"ok": True, "task_id": task_id, "status": _status,
                     "self_reported": False, "pending_finalize": True,
                     "handoff_required": True,
                     "attempt": _miss.get("attempt") or 0,
+                    "handoff_resume": {"started": False,
+                                       "reason": _resume.get("reason") or ""},
                     "artifacts_warnings": _gate_warnings, "handoff": _handoff}
         # 已升级（或老客户端放行）：继续走正常完成路径，响应带 handoff 块与 escalated 标记
         if _miss.get("alerted") or _miss.get("notified"):
             _handoff = dict(_handoff or {},
                             escalated=True, notified=bool(_miss.get("notified")))
+        if _resume.get("reason"):
+            _handoff = dict(_handoff or {}, resume_reason=_resume.get("reason") or "")
         _handoff_kv = {"handoff": _handoff}
+        if _resume.get("reason"):
+            _handoff_kv["handoff_resume"] = {"started": False,
+                                             "reason": _resume.get("reason") or ""}
 
     # 单信号（C，stream-end-finalize-single-signal-design.md）：
     # 自报 = 记录权威结构化结论（产物而非闸门）；终态由引擎流结束(finalize_by_stream_end)定案。

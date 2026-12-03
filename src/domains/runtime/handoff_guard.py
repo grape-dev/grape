@@ -74,7 +74,20 @@ STATUS_MISSING = "missing"
 # 缺交接自报的「第二次」升级（写 agent_tasks.errors 结构化条目，不新增列/状态）
 HANDOFF_MISSING_CODE = "HANDOFF_MISSING"
 HANDOFF_ALERTED_CODE = "HANDOFF_ALERTED"
+# 续跑编排（Issue #5425）：每任务只允许一次，成功/跳过各落一条结构化条目。
+# 只复用 agent_tasks.errors（经 transient_retry._append_task_error 统一裁剪），不新增列。
+HANDOFF_RESUME_CODE = "HANDOFF_RESUME"
+HANDOFF_RESUME_SKIPPED_CODE = "HANDOFF_RESUME_SKIPPED"
 ESCALATE_AT = 2
+
+# 续跑跳过的结构化原因（写入 HANDOFF_RESUME_SKIPPED.reason，测试按枚举断言）
+RESUME_SKIP_REASONS = (
+    "engine_no_resume",     # 引擎不具备会话续跑能力
+    "no_session",           # 任务行没有任何可用会话指针
+    "session_busy",         # 同会话仍有 running/dispatched 兄弟
+    "status_not_active",    # 任务不在 running/dispatched
+    "requeue_failed",       # 回队失败（代次/状态竞态）
+)
 
 
 def _rt():
@@ -473,7 +486,8 @@ def register_missing_handoff(task: dict, alert_at: int = ESCALATE_AT) -> dict:
             elif entry.get("error_code") == HANDOFF_ALERTED_CODE:
                 alerted = True
         attempt += 1
-        _append_task_error(task_id, {
+        # 计数条目必须保活（不被 errors 5 条窗口挤掉），否则 attempt 归 1 → 无限续跑。
+        _store_resume_entry(task_id, {
             "error_code": HANDOFF_MISSING_CODE, "attempt": attempt,
             "at": _now_iso(),
         })
@@ -486,24 +500,332 @@ def register_missing_handoff(task: dict, alert_at: int = ESCALATE_AT) -> dict:
         return out
 
 
+# ---------------------------------------------------------------- 续跑编排（R1）
+
+def _task_row(task_id: str) -> dict:
+    """读续跑需要的任务行（会话指针/代次/状态/引擎）；读不到返回 {}。"""
+    db, lock = _rt()
+    with lock:
+        row = db.cursor().execute(
+            "SELECT status, started_at, runtime_id, agent_session_id, issue_session_id, "
+            "runtime_session_id, errors FROM agent_tasks WHERE id=?",
+            (task_id,)).fetchone()
+    if not row:
+        return {}
+    return {
+        "status": row[0] or "", "started_at": row[1] or "",
+        "runtime_id": row[2] or 0, "agent_session_id": row[3] or "",
+        "issue_session_id": row[4] or "", "runtime_session_id": row[5] or "",
+        "errors": row[6] or "",
+    }
+
+
+def _error_entries(raw) -> list:
+    try:
+        from src.domains.runtime.engine.transient_retry import parse_task_errors
+
+        return parse_task_errors(raw)
+    except Exception:  # noqa: BLE001 - 标记解析失败按无标记处理
+        return []
+
+
+def _has_resume_marker(task: dict, row_errors=None) -> bool:
+    """任务是否已发起过续跑（只看结构化条目，不看业务原因文本）。"""
+    entries = _error_entries(row_errors if row_errors is not None
+                             else (task or {}).get("errors"))
+    return any(isinstance(e, dict) and e.get("error_code") == HANDOFF_RESUME_CODE
+               for e in entries)
+
+
+def _resume_reason(engine_name: str, row: dict) -> tuple[str, str]:
+    """续跑可行性 → (可行标记, 跳过原因)；原因枚举见 RESUME_SKIP_REASONS。"""
+    status = (row.get("status") or "").strip().lower()
+    if status not in ("running", "dispatched"):
+        return "", "status_not_active"
+    if not (row.get("runtime_session_id") or row.get("issue_session_id")):
+        return "", "no_session"
+    if engine_name:
+        from src.domains.runtime.engine.descriptor import supports_session_resume
+
+        if not supports_session_resume(engine_name):
+            return "", "engine_no_resume"
+    return "ok", ""
+
+
+def _engine_name(runtime_id) -> str:
+    if not runtime_id:
+        return ""
+    try:
+        from src.domains.runtime.engine.instances import runtime_instance_name
+
+        return runtime_instance_name(runtime_id) or ""
+    except Exception:  # noqa: BLE001 - 反查失败由 _resume_reason 兜底
+        return ""
+
+
+def _issue_session_pointer(task: dict, row: dict) -> str:
+    """回填该 Issue 会话当前 runtime_session_id（沿用引擎守卫口径）。
+
+    优先读 issue_agent_session（最新产出者权威），缺失时返回任务行原值。
+    引擎名不一致时不回填（跨引擎续接会假成功 → 引擎开新会话）。
+    """
+    isid = row.get("issue_session_id") or ""
+    if not isid:
+        return row.get("runtime_session_id") or ""
+    try:
+        from src.api.session_store import get_issue_session
+        from src.domains.runtime.engine.instances import canonical_engine
+
+        repo_key = (task or {}).get("repo_key") or ""
+        agent_type = (task or {}).get("agent_type") or ""
+        ident = _issue_ident((task or {}).get("issue_id"))
+        if not (repo_key and agent_type and ident):
+            return row.get("runtime_session_id") or ""
+        isess = get_issue_session(repo_key, agent_type, f"#{ident}")
+        if not isess:
+            return row.get("runtime_session_id") or ""
+        sid = isess.get("runtime_session_id") or ""
+        if not sid:
+            return row.get("runtime_session_id") or ""
+        ptr_engine = isess.get("session_engine") or ""
+        engine_name = _engine_name(row.get("runtime_id"))
+        if ptr_engine and engine_name and (
+                canonical_engine(ptr_engine) != canonical_engine(engine_name)):
+            return row.get("runtime_session_id") or ""
+        return sid
+    except Exception as e:  # noqa: BLE001 - 指针回填失败退回原指针，不阻断续跑
+        log.debug(f"[handoff-guard] issue session pointer read failed: {e}")
+        return row.get("runtime_session_id") or ""
+
+
+def resume_missing_handoff(task: dict, report: dict, *, source: str = "complete") -> dict:
+    """首次缺交接 → 用原会话重派原任务续跑一次（R1，Issue #5425）。
+
+    前置（任一不满足 → {started:false, reason}，不重试、不抛错）：
+      1. attempt == 1（每任务只续跑一次；attempt≥2 直接升级）；
+      2. errors 无 HANDOFF_RESUME（跨进程防重：回队后旧流又走到这里也不二次续跑）；
+      3. 任务 status ∈ running/dispatched；
+      4. 引擎具备会话续跑能力（descriptor 单源 supports_session_resume）；
+      5. 任务行有 runtime_session_id 或 issue_session_id。
+
+    并发守卫：db_lock 内用 _session_serial_holder 确认同会话无 running/dispatched
+    兄弟后，再以 started_at 代次乐观条件 requeue_task(force=True, resume_prompt=…,
+    resume_session_id=…)。回队与续跑载荷（prompt=guidance、会话指针、
+    stream_ended/self_reported 复位）在**同一条 UPDATE** 落库——分成两次提交会让
+    另一进程 worker 在窗口内认领并读到旧 prompt，续跑退化成原任务重跑。
+    成功 → {started:true}；失败 → {started:false, reason}（枚举见 RESUME_SKIP_REASONS）。
+
+    只改 agent_tasks（status/prompt/started_at/stream_ended/self_reported/errors），
+    不改 issue 状态、不派发新任务行、不新增列。
+    """
+    task_id = str((task or {}).get("id") or "")
+    if not task_id:
+        return {"started": False, "reason": "status_not_active"}
+    try:
+        attempt = int((report or {}).get("attempt") or 0)
+        guidance = str((report or {}).get("guidance") or "")
+        row = _task_row(task_id)
+        if not row:
+            return {"started": False, "reason": "status_not_active"}
+        if _has_resume_marker(task, row.get("errors")):
+            # 已发起过续跑（跨进程幂等）：不重复、不再写 SKIPPED（不是环境失败）。
+            return {"started": False, "reason": "status_not_active"}
+        if attempt != 1:
+            return {"started": False, "reason": "status_not_active"}
+        if not guidance:
+            return {"started": False, "reason": "no_session"}
+        engine_name = _engine_name(row.get("runtime_id"))
+        _ok, skip = _resume_reason(engine_name, row)
+        if skip:
+            _mark_resume_skipped(task_id, skip)
+            log.info(f"[handoff-guard] resume skipped task={task_id} reason={skip} "
+                     f"engine={engine_name or '-'}")
+            return {"started": False, "reason": skip}
+
+        from src.domains.runtime.engine import service as svc
+
+        pointer = _issue_session_pointer(task, row)
+        started_at = row.get("started_at") or ""
+        # 锁口径与 claim/requeue 一致：进程级 db_lock（RLock，requeue_task 内可重入）。
+        # 不用域 owner 锁——它与 db_lock 不是同一把，交错获取会与写路径死锁。
+        from src.kernel.session_manager import db_lock as _db_lock
+
+        db, _domain_lock = _rt()
+        with _db_lock:
+            if not _session_free(svc, task_id, db):
+                _mark_resume_skipped(task_id, "session_busy")
+                return {"started": False, "reason": "session_busy"}
+            requeued = svc.requeue_task(
+                task_id, force=True, expect_started_at=started_at or None,
+                resume_prompt=guidance, resume_session_id=pointer or None)
+            if not requeued:
+                _mark_resume_skipped(task_id, "requeue_failed")
+                log.info(f"[handoff-guard] resume requeue failed task={task_id}")
+                return {"started": False, "reason": "requeue_failed"}
+        _append_resume_marker(task, source)
+        log.warning(f"[handoff-guard] resume scheduled task={task_id} source={source} "
+                    f"engine={engine_name or '-'} pointer={bool(pointer)}")
+        return {"started": True}
+    except Exception as e:  # noqa: BLE001 - 续跑编排失败 → 升级告警兜底
+        log.warning(f"[handoff-guard] resume failed task={task_id}: {e}")
+        _mark_resume_skipped(task_id, "requeue_failed")
+        return {"started": False, "reason": "requeue_failed"}
+
+
+def _store_resume_entry(task_id: str, entry: dict):
+    """把续跑相关条目合并进 agent_tasks.errors（保活 HANDOFF_MISSING，防无限续跑）。
+
+    为什么不能直接用 _append_task_error：#5425 的续跑在 attempt=1 之后追加
+    HANDOFF_RESUME；而 transient_retry 的 errors 只保留最近 5 条，续跑轮再命中
+    HANDOFF_RESUME_SKIPPED / RECENT_FORCE_REQUEUE / 业务错误后，**HANDOFF_MISSING
+    计数条目会被挤出窗口** → 续跑轮再自报时 attempt 重新从 1 开始 → 每轮都续跑，
+    形成无限续跑（且每次都会回队打断正在跑的会话）。
+
+    这里按 error_code 原地合并（同类只保留最后一条），并把 HANDOFF_MISSING /
+    HANDOFF_ALERTED 始终保留在裁剪窗口内。只复用既有 errors 列，不新增列。
+    调用方已持有 db_lock 时（requeue 同事务路径）可传入 cursor。
+    """
+    code = (entry or {}).get("error_code") or ""
+    if not task_id or not code:
+        return
+    from src.domains.runtime.engine.transient_retry import (
+        TASK_ERROR_SLOTS, parse_task_errors)
+
+    db, lock = _rt()
+    with lock:
+        c = db.cursor()
+        row = c.execute("SELECT errors FROM agent_tasks WHERE id=?", (task_id,)).fetchone()
+        entries = [e for e in parse_task_errors(row[0] if row else None)
+                   if isinstance(e, dict)]
+        entries = [e for e in entries if e.get("error_code") != code]
+        entries.append(entry)
+        # 保留最近 N-2 条 + 交接计数两条（计数条目丢失 = 续跑闸门失效）
+        keep_codes = {HANDOFF_MISSING_CODE, HANDOFF_ALERTED_CODE}
+        pinned = [e for e in entries if e.get("error_code") in keep_codes]
+        rest = [e for e in entries if e.get("error_code") not in keep_codes]
+        budget = max(0, TASK_ERROR_SLOTS - len(pinned))
+        final = (rest[-budget:] if budget else []) + pinned
+        c.execute("UPDATE agent_tasks SET errors=? WHERE id=?",
+                  (json.dumps(final, ensure_ascii=False), task_id))
+        db.commit()
+
+
+def _append_resume_marker(task: dict, source: str) -> None:
+    """落 HANDOFF_RESUME{attempt:1, source, at}；原 prompt 只记长度 + hash 摘要。"""
+    task_id = str((task or {}).get("id") or "")
+    if not task_id:
+        return
+    try:
+        orig = str((task or {}).get("prompt") or "")
+        _store_resume_entry(task_id, {
+            "error_code": HANDOFF_RESUME_CODE, "attempt": 1, "source": source,
+            "at": _now_iso(), "prompt_chars": len(orig),
+            "prompt_sha256_12": _digest12(orig),
+        })
+    except Exception as e:  # noqa: BLE001 - 标记失败只影响可见性/防重，回队已生效
+        log.warning(f"[handoff-guard] append resume marker failed task={task_id}: {e}")
+
+
+def _session_free(svc, task_id: str, db) -> bool:
+    """同会话并发守卫：db_lock 内无 running/dispatched 兄弟（查询异常 → 不续跑）。"""
+    try:
+        holder = svc._session_serial_holder(db.cursor(), task_id)
+    except Exception:
+        return False
+    return not holder
+
+
+def _mark_resume_skipped(task_id: str, reason: str) -> None:
+    """落 HANDOFF_RESUME_SKIPPED{reason}（幂等：同任务同原因只保留最后一条）。"""
+    try:
+        _store_resume_entry(task_id, {
+            "error_code": HANDOFF_RESUME_SKIPPED_CODE, "reason": reason, "at": _now_iso(),
+        })
+    except Exception as e:  # noqa: BLE001 - 标记失败只影响可见性
+        log.debug(f"[handoff-guard] mark resume skipped failed task={task_id}: {e}")
+
+
+def _digest12(text: str) -> str:
+    """原文摘要（续跑条目只记长度 + hash 前 12 位，不存第二份 prompt）。"""
+    if not text:
+        return ""
+    import hashlib
+
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:12]
+
+
+def resume_pending(task: dict) -> bool:
+    """任务是否「已发起续跑、续跑轮尚未收尾」（stale 客户端收尾保护用）。
+
+    判据：errors 有 HANDOFF_RESUME 且 status 非 running 且非终态
+    （回队后排 queued/dispatched 等待续跑轮）。续跑轮已被认领（running）= 新执行
+    在跑，必须允许它自己定案；终态任务一律不算 pending。
+    """
+    if (task or {}).get("status") in ("completed", "failed", "cancelled",
+                                      "timeout_failed", "blocked", "running"):
+        return False
+    return _has_resume_marker(task)
+
+
 def mark_alerted(task: dict, attempt: int = 0) -> bool:
     """通知**成功之后**落 HANDOFF_ALERTED 标记（失败不落，下一次还能再告警）。"""
     task_id = str((task or {}).get("id") or "")
     if not task_id:
         return False
     try:
-        from src.domains.runtime.engine.transient_retry import _append_task_error
-
-        _append_task_error(task_id, {"error_code": HANDOFF_ALERTED_CODE,
-                                     "attempt": int(attempt or 0)})
+        _store_resume_entry(task_id, {"error_code": HANDOFF_ALERTED_CODE,
+                                      "attempt": int(attempt or 0)})
         return True
     except Exception as e:  # noqa: BLE001 - 标记失败只影响去重，不影响已送达事实
         log.warning(f"[handoff-guard] mark alerted failed task={task_id}: {e}")
         return False
 
 
+def _alert_fields(task: dict, report: dict, attempt: int) -> list[tuple[str, str]]:
+    """升级告警的结构化字段（仓库/Issue/节点/下一棒/连续次数/建议下一步）。"""
+    repo_key = str((task or {}).get("repo_key") or "")
+    ident = _issue_ident((task or {}).get("issue_id"))
+    node = str((report or {}).get("node") or (task or {}).get("agent_type") or "")
+    target = str((report or {}).get("target_agent") or "")
+    fields = [
+        ("📦 仓库", _repo_full(repo_key) or "—"),
+        ("🎯 Issue", f"#{ident}" if ident else "—"),
+        ("🧩 节点", node or "—"),
+        ("➡️ 下一棒", target or "无（需人工决定下一步）"),
+        ("🔁 连续自报", f"{int(attempt or ESCALATE_AT)} 次"),
+        ("🧭 建议下一步", f"核对节点产物后手工交接给 {target}" if target
+         else "核对节点产物后手工挂待审核/待澄清"),
+    ]
+    return fields
+
+
+def _alert_text(task: dict, report: dict, attempt: int) -> str:
+    """升级告警正文（纯文本渠道 fallback 的唯一来源，卡片正文同源）。"""
+    repo_key = str((task or {}).get("repo_key") or "")
+    ident = _issue_ident((task or {}).get("issue_id"))
+    node = str((report or {}).get("node") or (task or {}).get("agent_type") or "")
+    target = str((report or {}).get("target_agent") or "")
+    lines = [
+        f"该任务已连续 {int(attempt or ESCALATE_AT)} 次自报完成，但既没交下一棒、"
+        f"也没挂待审核/待澄清，平台不会自动推进，请人工处理。",
+        f"仓库：{_repo_full(repo_key)} / Issue：#{ident} / 节点：{node}"
+        f"{('（下一棒 ' + target + '）') if target else ''}",
+        f"建议下一步：{'核对节点产物后手工交接给 ' + target if target else '核对节点产物后手工挂待审核/待澄清'}",
+    ]
+    url = event_detail_url(task)
+    if url:
+        lines.append(f"事件详情：{url}")
+    return "\n".join(lines)
+
+
 def notify_missing_handoff(task: dict, report: dict) -> bool:
-    """缺交接升级告警：给 Issue 归属人发固定文案（渠道无关，飞书只是其中一渠）。"""
+    """缺交接升级告警：给 Issue 归属人发结构化卡片（非富文本渠道由 render_text 兜底）。
+
+    签名固定两参（既有调用方与测试桩均为 ``(task, report)``）：
+    report 可带 ``attempt``/``node``，缺省 attempt=ESCALATE_AT、node 取
+    ``report.node`` → ``task.agent_type``。深链 = task.event_seq → 事件详情页；
+    拿不到公网基址时正文不带链接（不给死链）。
+    """
     try:
         from src.domains.runtime.im.notify import notify_issue_event
 
@@ -511,18 +833,17 @@ def notify_missing_handoff(task: dict, report: dict) -> bool:
         ident = _issue_ident((task or {}).get("issue_id"))
         if not repo_key or not ident:
             return False
-        node = str((report or {}).get("node") or (task or {}).get("agent_type") or "")
-        target = str((report or {}).get("target_agent") or "")
-        text = (
-            f"该任务已连续 {ESCALATE_AT} 次自报完成，但既没交下一棒、也没挂待审核/待澄清，"
-            f"平台不会自动推进，请人工处理。\n"
-            f"仓库：{_repo_full(repo_key)} / Issue：#{ident} / 节点：{node}"
-            f"{('（下一棒 ' + target + '）') if target else ''}"
-        )
+        rep = dict(report or {})
+        _attempt = int(rep.get("attempt") or ESCALATE_AT)
+        fields = _alert_fields(task, rep, _attempt)
+        text = _alert_text(task, rep, _attempt)
         url = event_detail_url(task)
-        notify_issue_event(repo_key, int(ident), "handoff_alert", text, event_url=url)
+        notify_issue_event(repo_key, int(ident) if ident.isdigit() else ident,
+                           "handoff_alert", text,
+                           event_url=url, fields=fields, attempt=_attempt)
         log.warning(f"[handoff-guard] escalate alert sent repo={repo_key} issue=#{ident} "
-                    f"node={node} task={task.get('id')} url={url or '-'}")
+                    f"node={rep.get('node')} attempt={_attempt} task={task.get('id')} "
+                    f"url={url or '-'}")
         return True
     except Exception as e:  # noqa: BLE001 - 告警失败不影响自报流程
         log.warning(f"[handoff-guard] escalate alert failed task={(task or {}).get('id')}: {e}")

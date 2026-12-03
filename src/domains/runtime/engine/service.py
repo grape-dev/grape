@@ -5960,7 +5960,9 @@ def cancel_task(task_id):
         log.warning(f"cancel_task: abort active takeover failed task={task_id}: {e}")
 
 
-def requeue_task(task_id, force: bool = False, expect_started_at: str | None = None):
+def requeue_task(task_id, force: bool = False, expect_started_at: str | None = None,
+                 resume_prompt: str | None = None,
+                 resume_session_id: str | None = None):
     """将 dispatched/running 任务重置回 queued（客户端并发冲突跳过时回滚，避免任务悬空卡死）。
 
     见 seq#622 教训：客户端 _run_loop 因并发槽冲突 skip 任务后，服务端任务仍停留 dispatched，
@@ -5975,6 +5977,12 @@ def requeue_task(task_id, force: bool = False, expect_started_at: str | None = N
     run_token = 认领时刻 `started_at`）。`client.requeue` 带 retries=4，响应丢失后的
     重试可能在任务已被重新 claim 后再次回队 → 把正在跑的新一轮打回 queued。
     传了该值即要求 `started_at` 未变，变了返回 False（不回队）。
+
+    `resume_prompt` / `resume_session_id`（Issue #5425 缺交接续跑）：续跑载荷必须与
+    回队 **同一条 UPDATE** 落库。分成「先回队、再写 prompt」两次提交时，另一进程
+    worker 可在两次提交之间 claim 任务并读到旧 prompt（旧会话结束语），续跑退化成
+    原任务重跑；同事务写死后，claim 只能看到已换好的 guidance。同时复位
+    stream_ended/self_reported，让续跑轮按「新执行」重新自报与定案。
     """
     with db_lock:
         c = _rt_db.cursor()
@@ -5998,13 +6006,27 @@ def requeue_task(task_id, force: bool = False, expect_started_at: str | None = N
         if expect_started_at:
             _where += " AND started_at=?"
             _params.append(expect_started_at)
+        _resume_sql, _resume_param = "", ()
+        if resume_prompt is not None or resume_session_id is not None:
+            # 续跑载荷与回队同事务（见 docstring：跨进程 claim 窗口）。
+            _resume_sql = ", stream_ended=0, self_reported=0"
+            _resume_param_list = []
+            if resume_prompt is not None:
+                _resume_sql += ", prompt=?"
+                _resume_param_list.append(resume_prompt)
+            if resume_session_id is not None:
+                _resume_sql += ", runtime_session_id=?"
+                _resume_param_list.append(resume_session_id)
+            _resume_param = tuple(_resume_param_list)
         if force:
             c.execute(f"UPDATE agent_tasks SET status='queued', started_at=NULL, created_at=?"
-                      + _qbs_sql + f" WHERE {_where}",
-                      (datetime.now(timezone.utc).isoformat(), *_qbs_param, *_params))
+                      + _qbs_sql + _resume_sql + f" WHERE {_where}",
+                      (datetime.now(timezone.utc).isoformat(), *_qbs_param,
+                       *_resume_param, *_params))
         else:
             c.execute(f"UPDATE agent_tasks SET status='queued', started_at=NULL"
-                      + _qbs_sql + f" WHERE {_where}", _qbs_param + tuple(_params))
+                      + _qbs_sql + _resume_sql + f" WHERE {_where}",
+                      (*_qbs_param, *_resume_param, *_params))
         ret = c.rowcount > 0
         if ret and row and row[0]:
             release_busy_slot(row[0], cursor=c)
@@ -6027,6 +6049,8 @@ def requeue_task(task_id, force: bool = False, expect_started_at: str | None = N
         # auto-fix 侧 TTL 判断惰性失效，不新增定时任务。
         if ret and force:
             try:
+                # 续跑同批（#5425）：续跑轮 prompt 是 guidance，不是被队列消息；
+                # RECENT_FORCE_REQUEUE 保护窗口仍适用（拦旧会话端到端「queued+消息翻 running」）。
                 _mark_requeue_guard(c, task_id)
             except Exception as _ge:
                 log.warning(f"requeue_task: mark requeue guard failed for {task_id}: {_ge}")
@@ -6050,8 +6074,15 @@ def _mark_requeue_guard(cursor, task_id: str) -> None:
         "until": (datetime.now(timezone.utc) + timedelta(seconds=max(1, int(os.environ.get("GRAPE_FORCE_REQUEUE_GUARD_S", "60"))))).isoformat(),
         "marked_at": datetime.now(timezone.utc).isoformat(),
     })
+    # Issue #5425：交接计数/续跑条目必须保活——续跑走 force 回队，若这里按 kept[-5:]
+    # 截断，HANDOFF_MISSING 会被 RECENT_FORCE_REQUEUE 挤掉 → attempt 归 1 → 无限续跑。
+    _pin = {"HANDOFF_MISSING", "HANDOFF_ALERTED", "HANDOFF_RESUME",
+            "HANDOFF_RESUME_SKIPPED"}
+    _pinned = [e for e in kept if isinstance(e, dict) and e.get("error_code") in _pin]
+    _rest = [e for e in kept if not (isinstance(e, dict) and e.get("error_code") in _pin)]
+    _final = _rest[-max(0, 5 - len(_pinned)):] + _pinned
     c.execute("UPDATE agent_tasks SET errors=? WHERE id=?",
-              (json.dumps(kept[-5:], ensure_ascii=False), task_id))
+              (json.dumps(_final[-8:], ensure_ascii=False), task_id))
 
 
 def recently_force_requeued(task_id: str) -> bool:
@@ -7135,6 +7166,19 @@ def complete_task(task_id, result_text, exit_code=0, usage=None,
     except Exception:
         pass
     task = get_task(task_id)
+    # Issue #5425：续跑等待态（已发起 HANDOFF_RESUME 且 status 非 running）不接受
+    # 迟到收尾——旧流/旧客户端 complete 会杀掉还在排队的续跑轮。续跑轮自身（running）
+    # 及未发起续跑的任务完全不受影响。
+    if task and task.get("status") != "running":
+        try:
+            from src.domains.runtime.handoff_guard import resume_pending
+
+            if resume_pending(task):
+                log.info(f"Task {task_id} awaits handoff resume (status={task.get('status')}), "
+                         f"skip stale complete_task (result={(result_text or '')[:60]})")
+                return
+        except Exception as _rp:  # noqa: BLE001 - 保护判定失败保持既有行为
+            log.debug(f"complete_task resume guard skipped task={task_id}: {_rp}")
     # 可见性（P1）：引擎「疑似提前结束」（模型输出后静默、无收尾记录）时任务仍算
     # completed（exit 0），但把标记显式落到 agent_tasks.errors + 事件 result 前缀，
     # 让「跑绿了但可能没干完」在任务详情/事件列表里一眼可见。
@@ -7602,14 +7646,34 @@ def finalize_by_stream_end(task_id: str, fallback_text: str = "", exit_code: int
         return False
     # 交接闸门（与 /api/tasks/complete 同口径）：流已经结束，再拦也没有意义——
     # 缺交接 → 立即告警（alert_at=1），然后**照常收尾**，不把任务挂在 running。
+    # Issue #5425 R1：首次缺交接先尝试「原会话续跑一次」；续跑轮尚未收尾时
+    # 旧流的收尾信号不得把任务定案（否则会杀掉正在等待认领的续跑轮）。
     try:
         from src.domains.runtime import handoff_guard as _hg
         _rep = _hg.check_task_handoff(task)
         if _rep.get("status") == _hg.STATUS_MISSING:
             _miss = _hg.register_missing_handoff(task, alert_at=1) or {}
             _sent = False
+            # 流结束路径 alert_at=1 会让首次缺交接立即 should_alert；续跑优先于告警：
+            # 先尝试续跑一次，成功则不收尾、不告警；不可续跑才升级（既有行为）。
+            if (_miss.get("attempt") or 0) == 1:
+                _resume = _hg.resume_missing_handoff(
+                    task, dict(_rep, attempt=1), source="stream_end") or {}
+                try:
+                    from src.kernel.handoff_metrics import observe_resume
+
+                    observe_resume("started" if _resume.get("started")
+                                   else (_resume.get("reason") or "skipped"))
+                except Exception:  # noqa: BLE001 - 指标失败不影响收尾
+                    pass
+                if _resume.get("started"):
+                    log.info(f"finalize_by_stream_end: task {task_id} requeued for "
+                             f"handoff resume (node={_rep.get('node')})")
+                    return False
+                _miss["should_alert"] = True   # 续跑不可用 → 按既有 alert_at=1 升级
             if _miss.get("should_alert"):
-                _sent = bool(_hg.notify_missing_handoff(task, _rep))
+                _sent = bool(_hg.notify_missing_handoff(
+                    task, dict(_rep, attempt=_miss.get("attempt") or 0)))
                 if _sent:
                     _hg.mark_alerted(task, _miss.get("attempt") or 0)
             try:  # 指标与端点路径同口径（A13）
@@ -7636,6 +7700,26 @@ def finalize_by_stream_end(task_id: str, fallback_text: str = "", exit_code: int
             pass
     complete_task(task_id, result_text, exit_code, usage=usage or {})
     return True
+
+
+def _handoff_resume_pending(task_id: str) -> bool:
+    """任务是否已发起续跑、续跑轮尚未收尾（Issue #5425 stale 收尾保护）。
+
+    续跑回队后 status=queued（或已被续跑轮认领 = running），errors 带 HANDOFF_RESUME。
+    此时旧流/旧客户端的 complete 是「被续跑轮取代的执行」的迟到信号：放行会
+    把任务写成 completed，续跑轮 claim 落空（rowcount=0）→ 交接补救静默丢失。
+    只跳过「非 running 的续跑等待态」；续跑轮自己（running）照常定案。
+    """
+    task = get_task(task_id)
+    if not task:
+        return False
+    try:
+        from src.domains.runtime.handoff_guard import resume_pending
+
+        return resume_pending(task)
+    except Exception as e:  # noqa: BLE001 - 保护判定失败按不保护（保持既有语义）
+        log.debug(f"_handoff_resume_pending skipped task={task_id}: {e}")
+        return False
 
 
 def _is_pending_self_report_timeout(task: dict) -> bool:
