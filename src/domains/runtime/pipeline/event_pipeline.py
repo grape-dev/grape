@@ -3667,40 +3667,44 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
     # 2.2 L1 事件准入过滤（Issue #49，可配置规则 event_action_filter）
     # 按 action + 操作者 + changes 判定：过滤无意义动作、edit 需 description 变更、PR update 按操作者、
     # close 副作用-only（执行关闭后短路不进入 agent）。
-    try:
-        from src.api.event_rule import evaluate_event_action
-        _vcs_source = evt.get("source", "") or ""
-        _d = evaluate_event_action(event_type, evt.get("payload", {}) or {}, vcs_source=_vcs_source)
-        if _d["decision"] == "skip":
-            log.info(f"Pipeline skip: {_d['reason']} (event_action_filter, actor={_d['actor_type']})")
-            from src.api.event_store import append_skipped_event
-            _skip_detail = ""
-            if _d.get("self_generated"):
-                _skip_detail = (f"self_generated=true "
-                                f"role={_d.get('self_generated_role', '')}")
-            append_skipped_event(repo_key, event_type, _d["reason"],
-                                 detail=_skip_detail, issue_id=_pre_issue_id)
-            return result
-        if _d["decision"] == "side_effect":
-            # 执行副作用后短路：close → close_issue_tasks
-            if _d.get("side_effect") == "close_issue_tasks":
-                try:
-                    from src.api.issues_center import close_issue_tasks
-                    _ce_id = (evt.get("payload", {}) or {}).get("object_attributes", {}) or {}
-                    _ce_num = str(_ce_id.get("iid") or _ce_id.get("number") or "").lstrip("#")
-                    if is_actionable_issue_number(_ce_num):
-                        _ce_n = close_issue_tasks(repo_key, native_issue_number(_ce_num))
-                        log.info(f"Pipeline (L1 side_effect): closed tasks for issue #{_ce_num} ({_ce_n} rows)")
-                except Exception as _ce:
-                    log.warning(f"Pipeline L1 side_effect close_issue_tasks failed: {_ce}")
-            else:
-                log.info(f"Pipeline side_effect: {_d['side_effect'] or 'n/a'} (event_action_filter)")
-            from src.api.event_store import append_skipped_event
-            append_skipped_event(repo_key, event_type, f"side_effect:{_d.get('side_effect', '')}",
-                                 issue_id=_pre_issue_id)
-            return result
-    except Exception as e:
-        log.warning(f"Pipeline: event_action_filter check failed: {e}")
+    # Issue #2381/#4965 并集：replay=True 是 redispatch 对历史事件的重放（清除自循环
+    # 后必须真实重建派发），不是新的用户输入——L1「无变化/无意义动作」过滤只针对
+    # 新 webhook 输入，重放不得在此被静默吞掉。
+    if not replay:
+        try:
+            from src.api.event_rule import evaluate_event_action
+            _vcs_source = evt.get("source", "") or ""
+            _d = evaluate_event_action(event_type, evt.get("payload", {}) or {}, vcs_source=_vcs_source)
+            if _d["decision"] == "skip":
+                log.info(f"Pipeline skip: {_d['reason']} (event_action_filter, actor={_d['actor_type']})")
+                from src.api.event_store import append_skipped_event
+                _skip_detail = ""
+                if _d.get("self_generated"):
+                    _skip_detail = (f"self_generated=true "
+                                    f"role={_d.get('self_generated_role', '')}")
+                append_skipped_event(repo_key, event_type, _d["reason"],
+                                     detail=_skip_detail, issue_id=_pre_issue_id)
+                return result
+            if _d["decision"] == "side_effect":
+                # 执行副作用后短路：close → close_issue_tasks
+                if _d.get("side_effect") == "close_issue_tasks":
+                    try:
+                        from src.api.issues_center import close_issue_tasks
+                        _ce_id = (evt.get("payload", {}) or {}).get("object_attributes", {}) or {}
+                        _ce_num = str(_ce_id.get("iid") or _ce_id.get("number") or "").lstrip("#")
+                        if is_actionable_issue_number(_ce_num):
+                            _ce_n = close_issue_tasks(repo_key, native_issue_number(_ce_num))
+                            log.info(f"Pipeline (L1 side_effect): closed tasks for issue #{_ce_num} ({_ce_n} rows)")
+                    except Exception as _ce:
+                        log.warning(f"Pipeline L1 side_effect close_issue_tasks failed: {_ce}")
+                else:
+                    log.info(f"Pipeline side_effect: {_d['side_effect'] or 'n/a'} (event_action_filter)")
+                from src.api.event_store import append_skipped_event
+                append_skipped_event(repo_key, event_type, f"side_effect:{_d.get('side_effect', '')}",
+                                     issue_id=_pre_issue_id)
+                return result
+        except Exception as e:
+            log.warning(f"Pipeline: event_action_filter check failed: {e}")
 
     # 3. 路由判定（D9 阶段矩阵 + 非 Issue 静态映射，替代 agent_type.subscribe_events，见 vod-skill-upgrade-plan §3.0.4）
     _is_scene_recommend = False  # 智能推荐模式标记
