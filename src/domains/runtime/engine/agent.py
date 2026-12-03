@@ -5541,7 +5541,14 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                                     try:
                                         from src.domains.runtime.engine.delivery_verify import (
                                             detect_codearts_write_denied)
-                                        _wd = detect_codearts_write_denied(
+                                        # CS4-09（PR #2851 双轨第 4 轮 Required，
+                                        # #2879 未随迁）：判定内部最多 4 次同步
+                                        # subprocess.run（单次超时 10s），直接在事件
+                                        # 循环里跑最坏阻塞 ~40s——并发 20/心跳 15s
+                                        # 同循环全被拖住。卸载到线程池，fail-closed
+                                        # 语义不变（异常仍回落 False）。
+                                        _wd = await asyncio.to_thread(
+                                            detect_codearts_write_denied,
                                             _text, t.get("cwd") or "", e,
                                             since=(t.get("started_at") or ""))
                                         _write_denied = bool(_wd.get("denied"))

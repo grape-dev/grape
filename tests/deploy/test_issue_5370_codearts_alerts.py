@@ -32,3 +32,19 @@ def test_residual_alert_uses_heartbeat_derived_node_series():
     assert "> 50" in rule["expr"]
     assert "(20 * 1024 * 1024 * 1024)" in rule["expr"]
     assert rule["labels"]["severity"] == "warning"
+
+
+def test_annotations_render_with_prometheus_builtin_templates_only():
+    """PR #2851 架构第 5 轮 F-1 回归钉：注解只允许 Prometheus 内建模板。
+
+    ``GrapeCodeartsTasksResidualHigh`` 的 summary 曾用 Helm/Sprig 的 ``default``
+    管道函数——Prometheus 模板函数集没有它，触发时注解渲染抛
+    ``function "default" not defined``、通知不可送达、``promtool check rules`` 红。
+    """
+    rule = _rules()["GrapeCodeartsTasksResidualHigh"]
+    #: Prometheus/Alertmanager 模板没有的 Helm(Sprig) 扩展函数——出现即渲染失败。
+    forbidden = ("default ", "toYaml", "b64enc", "required ")
+    for field in ("summary", "description"):
+        tpl = str(rule["annotations"].get(field, ""))
+        for fn in forbidden:
+            assert fn not in tpl, f"{field} 使用了非法模板函数 {fn.strip()!r}"

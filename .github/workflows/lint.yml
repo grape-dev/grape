@@ -138,6 +138,8 @@ jobs:
                             tests/deploy/test_issue_5370_codearts_alerts.py \
                             tests/insight/test_issue_5370_codearts_node_metrics.py \
                             tests/runtime/test_issue_5370_delivery_platform_artifacts.py
+          # PR #2851 换基恢复项守卫：CS4-09 to_thread 卸载 + F1② master 改判计数
+          python -m pytest -q tests/runtime/test_issue_5370_pr2851_restore.py
       - name: Faro disconnect + global handler regression (issue #4248)
         # Issue #4248：客户端中断 → 499、全局兜底日志带异常类名、handler 单一来源。
         # 纳入 CI 才能让 PR 描述的用例计数可复算（新用例不能只跑在本地）。

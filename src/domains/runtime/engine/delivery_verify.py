@@ -493,6 +493,10 @@ def codearts_write_denied_result(reason: str = "") -> dict:
     ``detect_codearts_write_denied`` 中核实；服务端只做终态改判，故这里直接给出
     ``denied=True`` 的判定结果，字段与 detect 的返回同形（便于复用错误码/文案构造）。
     """
+    # F1②（PR #2851 架构第 4 轮，#2879 未随迁）：worker 上报 write_denied 的主要
+    # 路径（complete_task 改判）此前不产生计数——master 侧按判定单点自增，灰度期
+    # 才能量化止损效果。
+    _bump_codearts_write_denied_metric()
     return {
         "applies": True,
         "denied": True,
