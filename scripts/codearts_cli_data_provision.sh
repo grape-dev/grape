@@ -15,6 +15,12 @@
 #       KERNEL_DATA_DIR="${KERNEL_DATA_DIR:-$HOME/.codeartsdoer/cli-data}"
 #   平台注入优先；未注入时默认值仍是宿主机目录 —— 与修复前行为逐字等价。
 #
+#   - 改写保留原 RHS（PR #2879 QA CS5-16）：默认值取该行原有的值（去外层引号），
+#     不硬编码 $HOME/.codeartsdoer/cli-data —— 自定义默认目录不得被静默替换；
+#     行尾内联注释一并保留。空/非常规 RHS 记 warning 并回退标准默认值。
+#   - 判定语义（PR #2879 QA CS3-08）：只要存在任一无条件赋值行就判 unconditional
+#     并逐行改写（运行时 shell 的「最后一条赋值生效」——若前面有无条件 export、
+#     后面才是 default 行，注入值仍被覆盖；只认 default 行存在即合规会漏掉该形态）。
 # 幂等：已合规（`${KERNEL_DATA_DIR:-` 默认值语义）直接 no-op；只有无条件 export/赋值行被改写。
 # 固化（单一实现，禁止各处各写一份）：
 #   - scripts/install-worker.sh（安装/升级期，section 5.8b）
@@ -34,8 +40,6 @@
 # 退出码：0 = 已合规 / 已改写 / wrapper 不存在或无需处理；1 = 改写后自检仍未合规。
 #   systemd 侧用 `ExecStartPre=-...` 忽略失败（第三方文件问题不得阻断 worker 启动）。
 
-CODEARTS_WRAPPER_ENV="CODEARTS_WRAPPER"
-CODEARTS_DEFAULT_CLI_DATA_ENV="CODEARTS_DEFAULT_CLI_DATA"
 CODEARTS_PER_TASK_DATA_ENV="CODEARTS_PER_TASK_DATA"
 
 _codearts_provision_log() {
@@ -92,8 +96,10 @@ _codearts_wrapper_state() {
     if [[ "$_cws_line" =~ ^[[:space:]]*(export[[:space:]]+)?KERNEL_DATA_DIR=(.*)$ ]]; then
       _cws_value="${BASH_REMATCH[2]}"
       if [[ "$_cws_value" == *'${KERNEL_DATA_DIR:-'* ]]; then
-        _cws_state="default"
-      elif [ "$_cws_state" != "default" ]; then
+        [ "$_cws_state" = "unconditional" ] || _cws_state="default"
+      else
+        # PR #2879 QA CS3-08：任一无条件赋值行即不合规（前 export 后 default 的
+        # 多赋值形态下，运行时最后一条生效前的无条件 export 仍会覆盖注入值）。
         _cws_state="unconditional"
       fi
     fi
@@ -137,11 +143,33 @@ provision_codearts_cli_data_default() {
   _pcpd_changed=0
   while IFS= read -r _pcpd_line || [ -n "$_pcpd_line" ]; do
     if [[ "$_pcpd_line" =~ ^([[:space:]]*(export[[:space:]]+)?)KERNEL_DATA_DIR=(.*)$ ]]; then
-      if [[ "${BASH_REMATCH[3]}" == *'${KERNEL_DATA_DIR:-'* ]]; then
+      _pcpd_prefix="${BASH_REMATCH[1]}"
+      _pcpd_rhs="${BASH_REMATCH[3]}"
+      if [[ "$_pcpd_rhs" == *'${KERNEL_DATA_DIR:-'* ]]; then
         printf '%s\n' "$_pcpd_line" >> "$_pcpd_tmp"
       else
-        printf '%sKERNEL_DATA_DIR="${KERNEL_DATA_DIR:-%s}"\n' \
-          "${BASH_REMATCH[1]}" "$_pcpd_literal" >> "$_pcpd_tmp"
+        # PR #2879 QA CS5-16：默认值取原行 RHS（去外层引号），保留行尾内联注释；
+        # 空值/非常规 RHS（含引号拼接/替换）回退标准默认值并记 warning。
+        _pcpd_val=""
+        _pcpd_tail=""
+        if [[ "$_pcpd_rhs" =~ ^\"([^\"]*)\"([[:space:]]+\#.*)?$ ]]; then
+          _pcpd_val="${BASH_REMATCH[1]}"
+          _pcpd_tail="${BASH_REMATCH[2]}"
+        elif [[ "$_pcpd_rhs" =~ ^\'([^\']*)\'([[:space:]]+\#.*)?$ ]]; then
+          _pcpd_val="${BASH_REMATCH[1]}"
+          _pcpd_tail="${BASH_REMATCH[2]}"
+        elif [[ "$_pcpd_rhs" =~ ^([^[:space:]]*)([[:space:]]+\#.*)?$ ]]; then
+          _pcpd_val="${BASH_REMATCH[1]}"
+          _pcpd_tail="${BASH_REMATCH[2]}"
+        fi
+        if [ -z "$_pcpd_val" ] || [[ "$_pcpd_val" == *'"'* || "$_pcpd_val" == *"'"* ]]; then
+          _codearts_provision_log "warning: non-standard KERNEL_DATA_DIR value '$_pcpd_rhs' -> falling back to default '$_pcpd_literal'"
+          _pcpd_val="$_pcpd_literal"
+        elif [ "$_pcpd_val" != "$_pcpd_literal" ]; then
+          _codearts_provision_log "note: preserving wrapper's own default '$_pcpd_val' (differs from standard '$_pcpd_literal')"
+        fi
+        printf '%sKERNEL_DATA_DIR="${KERNEL_DATA_DIR:-%s}"%s\n' \
+          "$_pcpd_prefix" "$_pcpd_val" "$_pcpd_tail" >> "$_pcpd_tmp"
         _pcpd_changed=1
       fi
     else

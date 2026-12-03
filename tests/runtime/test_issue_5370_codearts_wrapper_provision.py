@@ -104,6 +104,78 @@ class TestProvisioningIdempotent:
         assert "CODEARTS_PER_TASK_DATA" in r.stdout
 
 
+class TestPreserveOriginalRhs:
+    """PR #2879 QA CS5-16：改写默认值取原行 RHS，自定义默认目录不得被静默替换。"""
+
+    def _write_custom(self, wrapper: Path, rhs: str, tail: str = ""):
+        wrapper.write_text(
+            "#!/usr/bin/env bash\n"
+            f'export KERNEL_DATA_DIR="{rhs}"{tail}\n'
+            'exec "$HOME/.codeartsdoer/installers/bin/codearts" "$@"\n',
+            encoding="utf-8")
+        wrapper.chmod(0o755)
+
+    def test_custom_default_dir_preserved(self, tmp_path):
+        wrapper = tmp_path / "codearts"
+        self._write_custom(wrapper, "/data/custom/cli-data", "  # installer default")
+        r = _run_provision(wrapper)
+        assert r.returncode == 0, r.stderr
+        content = wrapper.read_text(encoding="utf-8")
+        assert 'KERNEL_DATA_DIR="${KERNEL_DATA_DIR:-/data/custom/cli-data}"' in content, \
+            "改写默认值必须取原行 RHS（QA CS5-16）"
+        assert "/data/custom/cli-data" in r.stdout, "非标准默认值须留可核对输出"
+        # 行尾内联注释保留
+        assert '# installer default' in content
+
+    def test_empty_rhs_falls_back_with_warning(self, tmp_path):
+        wrapper = tmp_path / "codearts"
+        wrapper.write_text(
+            "#!/usr/bin/env bash\nKERNEL_DATA_DIR=\n"
+            'exec "$HOME/.codeartsdoer/installers/bin/codearts" "$@"\n',
+            encoding="utf-8")
+        wrapper.chmod(0o755)
+        r = _run_provision(wrapper)
+        assert r.returncode == 0, r.stderr
+        assert "warning: non-standard KERNEL_DATA_DIR value" in r.stdout
+        content = wrapper.read_text(encoding="utf-8")
+        assert 'KERNEL_DATA_DIR="${KERNEL_DATA_DIR:-' in content
+
+
+class TestMultiAssignmentSemantics:
+    """PR #2879 QA CS3-08：任一无条件赋值行即不合规（sticky），逐行改写。"""
+
+    def _write_multi(self, wrapper: Path):
+        """前无条件 export、后 default 行——运行时注入值仍被前面覆盖的形态。"""
+        wrapper.write_text(
+            "#!/usr/bin/env bash\n"
+            'export KERNEL_DATA_DIR="$HOME/.codeartsdoer/cli-data"\n'
+            'KERNEL_DATA_DIR="${KERNEL_DATA_DIR:-$HOME/.codeartsdoer/cli-data}"\n'
+            'exec "$HOME/.codeartsdoer/installers/bin/codearts" "$@"\n',
+            encoding="utf-8")
+        wrapper.chmod(0o755)
+
+    def test_shell_judges_unconditional_and_rewrites(self, tmp_path):
+        wrapper = tmp_path / "codearts"
+        self._write_multi(wrapper)
+        r = _run_provision(wrapper)
+        assert r.returncode == 0, r.stderr
+        content = wrapper.read_text(encoding="utf-8")
+        assert 'KERNEL_DATA_DIR="${KERNEL_DATA_DIR:-$HOME/.codeartsdoer/cli-data}"' in content
+        # 无条件行必须被逐行改写（保留其自身默认值），default 行原样保留且不重复
+        assert content.count('KERNEL_DATA_DIR=') == 2
+        assert 'KERNEL_DATA_DIR="$HOME/.codeartsdoer/cli-data"' not in content, \
+            "无条件行残留即注入值仍被覆盖"
+
+    def test_python_probe_judges_unconditional(self, tmp_path):
+        from src.domains.runtime.engine.codearts import probe_wrapper_kernel_data_dir
+        wrapper = tmp_path / "codearts"
+        self._write_multi(wrapper)
+        probe = probe_wrapper_kernel_data_dir(str(wrapper))
+        assert probe["status"] == "unconditional", \
+            "存在无条件赋值行即 overridden（QA CS3-08）"
+        assert "KERNEL_DATA_DIR" in probe["line"]
+
+
 class TestDefaultValueSemanticsTwoStates:
     """改写后的行在「未注入 / 已注入」两态下的取值（直接执行 wrapper 变量赋值语义）。"""
 

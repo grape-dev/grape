@@ -123,6 +123,18 @@ class TestWorkdirEvidence:
         plain.mkdir()
         assert workdir_has_delivery_evidence(str(plain))[0] is False
 
+    def test_probe_failure_is_third_state_not_clean(self, tmp_path, monkeypatch):
+        """PR #2879 QA CS3-08：探测失败 ≠ 工作区干净（第三态，原因可区分）。"""
+        from src.domains.runtime.engine import delivery_verify as dv
+        probe_dir = tmp_path / "any"
+        probe_dir.mkdir()
+        monkeypatch.setattr(dv, "_git_probe",
+                            lambda wd, *a: (-1, "TimeoutExpired: timeout after 10s"))
+        has, why = dv.workdir_has_delivery_evidence(str(probe_dir))
+        assert has is False
+        assert why.startswith("git 探测失败"), why
+        assert "TimeoutExpired" in why, "探测失败原因要带原始异常便于排障"
+
 
 # ===== 判定入口 =====
 
@@ -163,6 +175,20 @@ class TestDetectCodeartsWriteDenied:
         from src.domains.runtime.engine.delivery_verify import detect_codearts_write_denied
         r = detect_codearts_write_denied("permission requested: write", "/tmp", "codearts-acp")
         assert r["applies"] is False and r["denied"] is False
+
+    def test_probe_failure_not_demoted_and_attributed(self, tmp_path, monkeypatch):
+        """PR #2879 QA CS3-08：探测失败不降级、不误归因为白名单缺陷。"""
+        from src.domains.runtime.engine import delivery_verify as dv
+        probe_dir = tmp_path / "ws"
+        probe_dir.mkdir()
+        monkeypatch.setattr(dv, "_git_probe",
+                            lambda wd, *a: (-1, "TimeoutExpired: timeout after 10s"))
+        r = dv.detect_codearts_write_denied(
+            "permission requested: write src/a.py", str(probe_dir), "codearts")
+        assert r["applies"] is True and r["denied"] is False, \
+            "探测失败无法核实零产出，不得降级"
+        assert "探测失败" in r["reason"], r["reason"]
+        assert "白名单" in r["reason"], "原因须显式说明不降级理由（避免误归因）"
 
     def test_commit_inside_clock_tolerance_counts_as_delivery(self, tmp_path):
         """Issue #5370 架构复审 B2：started_at 前 60s 容差内的 HEAD commit 算本次产出。"""
@@ -315,20 +341,31 @@ def _complete(skill=PLAIN_SKILL, agent_type="coding", exit_code=0, write_denied=
 
 class TestWrapperOverriddenDiagnosticFlag:
     def test_overridden_error_entry_is_marked_diagnostic(self):
-        """PR #2856 QA Optional：#2790 约定诊断条目须带 diagnostic: True。
+        """PR #2879 QA CS8-03：改为行为断言——直接断言单一真源 helper 的返回值。
 
-        源级守卫：该条目不影响任务终态（仅可见性标注），不得与真实失败归因
-        （CODEARTS_WRITE_DENIED 等）在「任务失败归因」视图混排。
+        #2790 约定诊断条目须带 diagnostic: True；本条目仅可见性标注，不与
+        CODEARTS_WRITE_DENIED 等真实失败归因混排在「任务失败归因」视图。
         """
+        from src.domains.runtime.engine.codearts import (
+            codearts_data_dir_overridden_error_entry)
+        entry = codearts_data_dir_overridden_error_entry(
+            {"line": 'export KERNEL_DATA_DIR="$HOME/.codeartsdoer/cli-data"'},
+            "codearts_data_dir_overridden")
+        assert entry["error_code"] == "codearts_data_dir_overridden"
+        assert entry["diagnostic"] is True, "诊断条目必须显式带 diagnostic: True"
+        assert entry["code"] == "codearts_data_dir_overridden"
+        assert "KERNEL_DATA_DIR" in entry["message"]
+
+    def test_agent_consumes_shared_helper_no_dead_store(self):
+        """F6 配套：agent 侧消费单一真源 helper，且不再写无读取方的
+        task["_codearts_data_dir_overridden"] 死赋值。"""
         import inspect
         from src.domains.runtime.engine import agent
         src = inspect.getsource(agent)
-        anchor = '"error_code": "codearts_data_dir_overridden"'
-        i = src.find(anchor)
-        assert i > 0, "codearts_data_dir_overridden 条目必须存在"
-        entry = src[i:i + 400]
-        assert '"diagnostic": True' in entry, \
-            "该诊断条目必须显式带 diagnostic: True（#2790 约定）"
+        assert "codearts_data_dir_overridden_error_entry" in src, \
+            "诊断条目必须复用 codearts.py 的单一真源 helper"
+        assert '"_codearts_data_dir_overridden"' not in src, \
+            "死赋值（全仓无读取方）必须删除"
 
 
 class TestWorkerCompleteTaskDemotion:

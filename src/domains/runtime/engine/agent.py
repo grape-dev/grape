@@ -4564,22 +4564,17 @@ async def _execute_task_impl(client, task, engine_name: str = ""):
                 if _wd_probe.get("status") == WRAPPER_STATE_OVERRIDDEN:
                     _overridden_reason = note_wrapper_overridden(_wd_probe)
                     if _overridden_reason:
-                        task["_codearts_data_dir_overridden"] = _overridden_reason
-                        # PR #2856 QA Optional：该标注此前只写不读，任务详情看不到。
-                        # 落 agent_tasks.errors 结构化条目（不改任务终态，仅可见性）。
+                        # PR #2879 QA CS1-17：不再写无读取方的 task 级覆盖标注键（死赋值）；
+                        # 任务详情可见性由下方 errors 条目承担，
+                        # 条目形态的单一真源在 codearts.codearts_data_dir_overridden_error_entry。
                         try:
                             from src.domains.runtime.engine.transient_retry import (
                                 _append_task_error)
-                            _append_task_error(tid, {
-                                "error_code": "codearts_data_dir_overridden",
-                                # PR #2856 QA Optional：#2790 约定诊断类条目须显式标记，
-                                # 不与真实失败归因混排在「任务失败归因」视图里。
-                                "diagnostic": True,
-                                "code": _overridden_reason,
-                                "message": (f"codearts installer wrapper unconditionally overrides "
-                                            f"KERNEL_DATA_DIR ({_wd_probe.get('line') or ''}); "
-                                            f"per-task write allowlist is ignored"),
-                            })
+                            from src.domains.runtime.engine.codearts import (
+                                codearts_data_dir_overridden_error_entry)
+                            _append_task_error(
+                                tid, codearts_data_dir_overridden_error_entry(
+                                    _wd_probe, _overridden_reason))
                         except Exception as _oae:
                             log.warning(f"codearts data-dir-overridden error record failed: {_oae}")
             except Exception as e:

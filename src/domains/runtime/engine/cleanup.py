@@ -1564,6 +1564,36 @@ def _codearts_tasks_base() -> str:
     return (os.environ.get("CODEARTS_TASKS_DIR") or "").strip() or "/var/cache/codearts-tasks"
 
 
+def _codearts_dir_size(path: str) -> int:
+    """目录体积统计（PR #2879 QA CS1-01：从 _sweep_codearts_task_dirs 抽出）。
+
+    统计失败返回 0——体积只影响指标，不影响回收决策。
+    """
+    try:
+        return int(_tmp_janitor_size(path))
+    except Exception:  # noqa: BLE001 - 体积统计失败不影响回收
+        return 0
+
+
+def _reclaim_codearts_dir(path: str, ttl: float, now: float) -> bool:
+    """回收单个 per-task 目录（PR #2879 QA CS1-01：从 _sweep_codearts_task_dirs 抽出）。
+
+    mtime 未超 TTL / 删除失败 → False（保留计残留）；删除成功 → True。
+    """
+    import shutil as _shutil
+    try:
+        if now - os.path.getmtime(path) < ttl:
+            return False
+        _shutil.rmtree(path, ignore_errors=True)
+        if os.path.exists(path):
+            log.warning(f"sweeper codearts task dir not fully removed: {path}")
+            return False
+    except Exception as e:  # noqa: BLE001 - 单目录失败不影响其它目录
+        log.warning(f"sweeper codearts task dir cleanup failed {path}: {e}")
+        return False
+    return True
+
+
 def _sweep_codearts_task_dirs(now: float | None = None, roots=None, probe=None) -> int:
     """Issue #5370：回收 CODEARTS_TASKS_DIR 下超过 TTL 的 per-task 数据目录。
 
@@ -1579,7 +1609,6 @@ def _sweep_codearts_task_dirs(now: float | None = None, roots=None, probe=None) 
     Returns:
         本轮删除的目录数。
     """
-    import shutil as _shutil
     ttl_days = _sweeper_env_int("SWEEPER_CODEARTS_TASKS_TTL_DAYS", 3, minimum=1)
     ttl = ttl_days * 86400
     _now = time.time() if now is None else float(now)
@@ -1603,11 +1632,7 @@ def _sweep_codearts_task_dirs(now: float | None = None, roots=None, probe=None) 
                     continue
             except OSError:
                 continue
-            size = 0
-            try:
-                size = int(_tmp_janitor_size(path))
-            except Exception:  # noqa: BLE001 - 体积统计失败不影响回收
-                size = 0
+            size = _codearts_dir_size(path)
             # PR #2856 QA Optional：活跃任务目录不计入 residual 残留指标——
             # 告警语义是「残留」（应被回收的堆积），活跃目录属正常在场，计入会让
             # 忙节点提前触达 >50 目录 / >20GiB 阈值。探测故障（_lookup_ok=False）
@@ -1618,19 +1643,10 @@ def _sweep_codearts_task_dirs(now: float | None = None, roots=None, probe=None) 
             residual_bytes += size
             if not _lookup_ok:
                 continue
-            try:
-                if _now - os.path.getmtime(path) < ttl:
-                    continue
-                _shutil.rmtree(path, ignore_errors=True)
-                if os.path.exists(path):
-                    log.warning(f"sweeper codearts task dir not fully removed: {path}")
-                    continue
-            except Exception as e:  # noqa: BLE001 - 单目录失败不影响其它目录
-                log.warning(f"sweeper codearts task dir cleanup failed {path}: {e}")
-                continue
-            cleaned += 1
-            residual_dirs -= 1
-            residual_bytes -= size
+            if _reclaim_codearts_dir(path, ttl, _now):
+                cleaned += 1
+                residual_dirs -= 1
+                residual_bytes -= size
     _codearts_residual_snapshot["codearts_tasks_residual_dirs"] = residual_dirs
     _codearts_residual_snapshot["codearts_tasks_residual_bytes"] = residual_bytes
     if _codearts_residual_dirs_gauge is not None:

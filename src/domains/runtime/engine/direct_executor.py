@@ -1156,7 +1156,10 @@ def _execute_agent_inner(repo_key: str, seq: int, agent_type: str,
     # 证据 ∧ 工作区无 git 改动/commit」同时成立时，成功终态改判 failed + 原因码
     # codearts_write_denied；成功路径钩子（回帖/pending_review/自动推进）因非 completed 不触发。
     _wd_failed = False
-    if new_status == "completed" and agent_type == "coding":
+    # PR #2879 QA CS5-16：PR 订阅任务（无 Issue / 只回帖交付）与 #4440 门禁同口径
+    # 豁免——其工作区天然不产生 commit，按「零产出」判会把正常回帖任务误判 failed。
+    if (new_status == "completed" and agent_type == "coding"
+            and not evt.get("_pr_sub_pr_number")):
         from src.domains.runtime.engine.delivery_verify import (
             codearts_write_denied_error_entry, codearts_write_denied_message,
             detect_codearts_write_denied)

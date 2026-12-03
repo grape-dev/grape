@@ -99,7 +99,6 @@ def write_trust_settings(data_dir: str, trusted_dirs: list[str]) -> None:
 # log.error + 指标 + 任务上下文标注 codearts_data_dir_overridden，让失效可见。
 CODEARTS_WRAPPER_ENV = "CODEARTS_WRAPPER"
 CODEARTS_PER_TASK_DATA_ENV = "CODEARTS_PER_TASK_DATA"
-CODEARTS_DEFAULT_CLI_DATA_ENV = "CODEARTS_DEFAULT_CLI_DATA"
 WRAPPER_STATE_MISSING = "missing"
 WRAPPER_STATE_NO_LINE = "no-line"
 WRAPPER_STATE_DEFAULT = "default"
@@ -152,17 +151,24 @@ def probe_wrapper_kernel_data_dir(path: str = "") -> dict:
     if not target or not os.path.isfile(target):
         return out
     out["status"] = WRAPPER_STATE_NO_LINE
+    # PR #2879 QA CS3-08：任一无条件赋值行即不合规（sticky）——多赋值形态下
+    # （前面无条件 export、后面才是 default 行），运行时「最后一条生效」之前的
+    # 无条件 export 仍会覆盖注入值；只认出现 default 行即合规会漏掉该形态，
+    # 与 scripts/codearts_cli_data_provision.sh 的 _codearts_wrapper_state 同口径。
+    _seen_unconditional = False
     try:
         with open(target, encoding="utf-8", errors="replace") as f:
             for raw in f:
                 m = _WRAPPER_ASSIGN_RE.match(raw.rstrip("\n"))
                 if not m:
                     continue
-                if "${KERNEL_DATA_DIR:-" in m.group("value"):
-                    out["status"] = WRAPPER_STATE_DEFAULT
-                elif out["status"] != WRAPPER_STATE_DEFAULT:
+                is_default = "${KERNEL_DATA_DIR:-" in m.group("value")
+                if not is_default:
+                    _seen_unconditional = True
                     out["status"] = WRAPPER_STATE_OVERRIDDEN
                     out["line"] = raw.strip()
+                elif not _seen_unconditional:
+                    out["status"] = WRAPPER_STATE_DEFAULT
     except OSError as e:
         log.warning(f"codearts wrapper probe failed ({target}): {e}")
         return out
@@ -187,6 +193,26 @@ def note_wrapper_overridden(probe: dict) -> str:
         except Exception:  # noqa: BLE001 - 埋点失败不改变任务执行
             log.warning("codearts data-dir-overridden metric bump failed")
     return CODEARTS_DATA_DIR_OVERRIDDEN_REASON
+
+
+def codearts_data_dir_overridden_error_entry(probe: dict, reason: str = "") -> dict:
+    """Issue #5370：wrapper 无条件覆盖命中的 agent_tasks.errors 结构化诊断条目。
+
+    单一真源（PR #2879 QA CS8-03）：诊断条目字段形态只在本函数定义，agent 侧
+    直接消费——测试按行为断言本函数返回值，不再扫源码字符窗口。
+
+    #2790 约定：诊断类条目须显式 ``diagnostic: True``，不与真实失败归因
+    （CODEARTS_WRITE_DENIED 等）混排在「任务失败归因」视图里；本条目仅可见性
+    标注，不改变任务终态。
+    """
+    return {
+        "error_code": "codearts_data_dir_overridden",
+        "diagnostic": True,
+        "code": reason or CODEARTS_DATA_DIR_OVERRIDDEN_REASON,
+        "message": (f"codearts installer wrapper unconditionally overrides "
+                    f"KERNEL_DATA_DIR ({(probe or {}).get('line') or ''}); "
+                    f"per-task write allowlist is ignored"),
+    }
 
 
 def probe_env(cwd: str = "") -> dict:

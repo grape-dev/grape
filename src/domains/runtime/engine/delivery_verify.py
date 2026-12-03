@@ -340,30 +340,47 @@ def workdir_has_delivery_evidence(workdir: str, since: str = "") -> tuple:
     1. ``git status --porcelain`` 非空（未提交改动）；
     2. 本次执行窗口内产生过 commit（``since`` 来自任务 started_at）；
     3. 存在未推送到任何远端的分支 commit（``HEAD --not --remotes``）；
-    4. 工作区不是 git 仓库/探测失败 → 保守返回 ``(False, 原因)``（fail-closed：
-       已验证拒绝写证据时按零产出处理）。
+    4. 工作区不是 git 仓库 → 保守返回 ``(False, 原因)``（fail-closed）。
+    5. 探测失败（git 缺失/超时等异常，returncode=-1）且未找到任何证据 → 返回
+       ``(False, "git 探测失败…")``——第三态（PR #2879 QA CS3-08）：调用方须把
+       「探测失败」与「工作区干净」区分开，不得把探测故障归因为白名单缺陷。
     """
     wd = str(workdir or "").strip()
     if not wd or not os.path.isdir(wd):
         return False, f"workdir 不可用（{wd or '<empty>'}）"
+    _probe_failures = []
     rc, out = _git_probe(wd, "rev-parse", "--is-inside-work-tree")
+    if rc == -1:
+        _probe_failures.append(out)
     if rc != 0 or out != "true":
+        if _probe_failures:
+            return False, f"git 探测失败（{_probe_failures[0][:120]}），无法确认工作区交付状态"
         return False, f"workdir 非 git 仓库（{(out or '')[:80]}）"
     rc, out = _git_probe(wd, "status", "--porcelain")
-    if rc == 0 and out:
+    if rc == -1:
+        _probe_failures.append(out)
+    elif rc == 0 and out:
         return True, f"git status 有 {len(out.splitlines())} 条改动"
     since_epoch = _iso_to_epoch(since)
     if since_epoch:
         # 用 commit 时间戳直接比较（不走 `git log --since`：未来时间戳会被 git 归一为
         # now，把窗口前的 commit 也判成窗口内，2026-12-03 单测实测）。
         rc, out = _git_probe(wd, "log", "-1", "--format=%H %ct")
-        _parts = (out or "").split()
-        if rc == 0 and len(_parts) >= 2 and _parts[1].isdigit():
-            if int(_parts[1]) >= int(since_epoch) - commit_clock_tolerance_seconds():
-                return True, f"本次执行窗口内有 commit {_parts[0][:12]}"
+        if rc == -1:
+            _probe_failures.append(out)
+        else:
+            _parts = (out or "").split()
+            if rc == 0 and len(_parts) >= 2 and _parts[1].isdigit():
+                if int(_parts[1]) >= int(since_epoch) - commit_clock_tolerance_seconds():
+                    return True, f"本次执行窗口内有 commit {_parts[0][:12]}"
     rc, out = _git_probe(wd, "rev-list", "--count", "HEAD", "--not", "--remotes")
-    if rc == 0 and out.isdigit() and int(out) > 0:
+    if rc == -1:
+        _probe_failures.append(out)
+    elif rc == 0 and out.isdigit() and int(out) > 0:
         return True, f"有 {out} 个未推送 commit"
+    if _probe_failures:
+        return False, (f"git 探测失败（{_probe_failures[0][:120]}），"
+                       f"无法确认工作区交付状态")
     return False, "工作区干净且无本次执行产生的 commit"
 
 
@@ -396,6 +413,14 @@ def detect_codearts_write_denied(result_text, workdir: str = "", engine: str = "
     if has_evidence:
         result["reason"] = f"拒绝写证据存在但工作区已有交付（{why}），不判零产出"
         log.info(f"codearts write-denied: not demoting, worktree has evidence ({why})")
+        return result
+    if why.startswith("git 探测失败"):
+        # PR #2879 QA CS3-08：探测失败 ≠ 工作区干净。git 缺失/超时/大仓慢盘时
+        # 无法核实零产出，改判 failed 会把探测故障误归因为白名单缺陷——
+        # 本态不降级（denied=False），reason 显式标注探测失败供日志/复盘核对。
+        result["denied"] = False
+        result["reason"] = f"拒绝写证据存在但 {why}，不降级（避免把探测故障误归因为白名单缺陷）"
+        log.warning(f"codearts write-denied: probe failed, not demoting ({why})")
         return result
     result.update(denied=True, code=CODEARTS_WRITE_DENIED_CODE,
                   reason=("输出含拒绝写证据且工作区无 git 改动/commit"
