@@ -398,3 +398,190 @@ def test_skill_source_requires_content():
     with pytest.raises(PluginGenerationError) as exc:
         skill_converter.convert_skill_to_plugin(_skill_meta(), "   ")
     assert exc.value.errors[0].code == "skill.empty_content"
+
+
+# ── 切片 5：薄端点 POST /api/plugin-market/convert（三源 / 纯预览 / 结构化错误）──
+
+from fastapi.testclient import TestClient  # noqa: E402
+
+from src.api import auth_token  # noqa: E402
+from src.api.db_setup import init_database  # noqa: E402
+from src.api.main import app  # noqa: E402
+from src.kernel.session_manager import db, db_lock  # noqa: E402
+
+init_database()
+client = TestClient(app)
+
+
+def _token():
+    return auth_token.issue_session_token(
+        session_key="t_pm_convert", repo_key="gitcode:org/u-repo", agent_type="coding")
+
+
+def _post_convert(payload, token=None):
+    return client.post("/api/plugin-market/convert", json=payload,
+                       headers={"Authorization": f"Bearer {token or _token()}"})
+
+
+@pytest.fixture(autouse=True)
+def _clean_convert_tokens():
+    with db_lock:
+        db.cursor().execute("DELETE FROM session_api_tokens WHERE session_key LIKE 't_pm_%'")
+        db.commit()
+    yield
+    with db_lock:
+        db.cursor().execute("DELETE FROM session_api_tokens WHERE session_key LIKE 't_pm_%'")
+        db.commit()
+
+
+def _plugin_count():
+    with db_lock:
+        return db.cursor().execute("SELECT COUNT(*) FROM grape_t_plugin").fetchone()[0]
+
+
+def test_convert_requires_auth():
+    assert client.post("/api/plugin-market/convert",
+                       json={"source_type": "mcp_url", "source": MCP_URL}).status_code == 401
+
+
+def test_convert_openapi_url_preview(monkeypatch):
+    """OpenAPI URL 源：抓取 → 生成物预览（A1+B1+命令面），不入库。"""
+    from src.domains.mgmt.routes import plugin_market as route
+
+    monkeypatch.setattr(route, "_fetch_source_text",
+                        lambda url, **kw: json.dumps(_openapi_doc()))
+    before = _plugin_count()
+    r = _post_convert({"source_type": "openapi_url",
+                       "source": "https://docs.example.com/openapi.json"})
+
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["source_type"] == "openapi_url"
+    assert body["manifest"]["entry"] == {"kind": "rest", "base_url": "https://api.weather.example.com/v1"}
+    assert body["plugin_json"]["name"] == "weather-api"
+    assert [c["name"] for c in body["plugin_json"]["commands"]] == ["getweather", "listcities"]
+    assert "plugin.json" in body["files"] and "manifest.json" in body["files"]
+    assert body["l0"]["valid"] is True
+    assert body["package"]["base64"]
+    assert _plugin_count() == before, "convert 为纯预览：不得入库"
+
+
+def test_convert_openapi_private_url_rejected():
+    """SSRF：私网文档地址被拒，且错误清单是 check/code/path/reason/hint 结构化形态。"""
+    r = _post_convert({"source_type": "openapi_url",
+                       "source": "http://169.254.169.254/latest/meta-data"})
+
+    assert r.status_code == 400, r.text
+    errors = r.json()["detail"]["errors"]
+    assert errors and errors[0]["code"] == "probe.private_address"
+    for key in ("check", "code", "path", "reason", "hint"):
+        assert key in errors[0]
+
+
+def test_convert_mcp_url_preview(monkeypatch):
+    from src.domains.mgmt.routes import plugin_market as route
+
+    monkeypatch.setattr(route, "_discover_mcp_tools",
+                        lambda url, **kw: ["lookup_weather", "listCities"])
+    r = _post_convert({"source_type": "mcp_url", "source": MCP_URL})
+
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["manifest"]["entry"] == {"kind": "mcp_http", "url": MCP_URL}
+    assert body["plugin_json"]["adapters"][0]["transport"] == "mcp-remote"
+    assert [c["name"] for c in body["plugin_json"]["commands"]] == ["lookup_weather", "listcities"]
+
+
+def test_convert_mcp_unreachable_is_structured(monkeypatch):
+    from src.domains.mgmt.routes import plugin_market as route
+    from src.domains.mgmt.plugin_market.compat import PluginGenerationError, source_error
+
+    def _boom(url, **kw):
+        raise PluginGenerationError([source_error(
+            "source.unreachable", "源地址连接失败: timeout", "确认 URL 可达", check="probe")])
+
+    monkeypatch.setattr(route, "_discover_mcp_tools", _boom)
+    r = _post_convert({"source_type": "mcp_url", "source": MCP_URL})
+
+    assert r.status_code == 400
+    assert r.json()["detail"]["errors"][0]["code"] == "source.unreachable"
+
+
+def test_convert_skill_preview(monkeypatch):
+    from src.domains.mgmt.routes import plugin_market as route
+
+    monkeypatch.setattr(route, "_load_skill_source",
+                        lambda skill_id, user: (_skill_meta(), SKILL_MD))
+    r = _post_convert({"source_type": "skill_id", "source": "4242"})
+
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["plugin_json"]["bundled_skills"] == [
+        {"name": "weather-helper", "path": "skills/weather-helper/SKILL.md"}]
+    assert body["files"]["skills/weather-helper/SKILL.md"].startswith("---")
+    assert body["plugin_json"]["adapters"][0]["transport"] == "mcp-stdio"
+
+
+def test_convert_overrides_command_selection_keeps_lists_consistent(monkeypatch):
+    from src.domains.mgmt.routes import plugin_market as route
+
+    monkeypatch.setattr(route, "_fetch_source_text",
+                        lambda url, **kw: json.dumps(_openapi_doc()))
+    r = _post_convert({"source_type": "openapi_url",
+                       "source": "https://docs.example.com/openapi.json",
+                       "overrides": {"name": "team-weather",
+                                     "display_name": "团队天气",
+                                     "category": "dev-tools",
+                                     "commands": ["getweather"]}})
+
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["plugin_json"]["name"] == "team-weather"
+    assert [c["name"] for c in body["plugin_json"]["commands"]] == ["getweather"]
+    assert [t["name"] for t in body["manifest"]["capabilities"]["tools"]] == ["getWeather"]
+    assert body["manifest"]["display_name"] == "团队天气"
+    assert body["manifest"]["category"] == "dev-tools"
+
+
+def test_convert_empty_command_selection_is_rejected(monkeypatch):
+    from src.domains.mgmt.routes import plugin_market as route
+
+    monkeypatch.setattr(route, "_fetch_source_text",
+                        lambda url, **kw: json.dumps(_openapi_doc()))
+    r = _post_convert({"source_type": "openapi_url",
+                       "source": "https://docs.example.com/openapi.json",
+                       "overrides": {"commands": []}})
+
+    assert r.status_code == 400
+    assert r.json()["detail"]["errors"][0]["code"] == "override.no_commands"
+
+
+def test_generated_package_passes_validate_package_gate(monkeypatch):
+    """生成包 zip 经既有 L0 包门禁（validate-package）不被拒——上架链路可走通。"""
+    import base64
+    import io as _io
+    import zipfile as _zipfile
+
+    from src.domains.mgmt.routes import plugin_market as route
+
+    monkeypatch.setattr(route, "_fetch_source_text",
+                        lambda url, **kw: json.dumps(_openapi_doc()))
+    body = _post_convert({"source_type": "openapi_url",
+                          "source": "https://docs.example.com/openapi.json"}).json()
+    zip_bytes = base64.b64decode(body["package"]["base64"])
+
+    with _zipfile.ZipFile(_io.BytesIO(zip_bytes)) as zf:
+        names = set(zf.namelist())
+        assert {"plugin.json", "manifest.json", "openapi.json", "CAPABILITY.md",
+                "wrapper/rest_client.py"} <= names
+
+    r = client.post("/api/plugin-market/validate-package",
+                    files={"file": ("plugin.zip", zip_bytes, "application/zip")},
+                    headers={"Authorization": f"Bearer {_token()}"})
+    assert r.status_code == 200, r.text
+    assert r.json()["valid"] is True, r.json()
+
+
+def test_convert_rejects_unknown_source_type():
+    r = _post_convert({"source_type": "ftp_url", "source": "whatever"})
+    assert r.status_code == 422

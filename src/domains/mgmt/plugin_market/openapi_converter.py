@@ -18,10 +18,12 @@ import json
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
+from urllib.parse import urlparse
 
 from src.domains.mgmt.plugin_market.compat import (
     A1_FULL_ENGINES,
     network_host,
+    normalize_plugin_name,
     project_a1_manifest,
 )
 from src.domains.mgmt.plugin_market.manifest import (
@@ -293,3 +295,39 @@ def convert_openapi_to_plugin(
             target.write_text(content, encoding="utf-8")
 
     return package
+
+
+def convert_openapi_from_url(
+    url: str,
+    name: str = "",
+    author: str = "",
+    category: str = DEFAULT_CATEGORY,
+    display_name: str | None = None,
+    description: str = "",
+    fetcher=None,
+) -> PluginPackage:
+    """OpenAPI 文档 URL → 插件封装包（Issue #5518 无代码生成向导）。
+
+    链路：抓取文本（`source_fetch.fetch_text`：SSRF 门禁 + 10s 超时 + 2MB 上限 +
+    不跟随重定向）→ JSON/YAML 解析 → `convert_openapi_to_plugin` 双清单生成。
+
+    `fetcher` 可注入（测试/stub，签名 (url) -> text）；`name` 缺省时取文档
+    `info.title`，再回落文档地址主机名（A1 name 口径：小写连字符）。
+    """
+    from src.domains.mgmt.plugin_market import source_fetch
+
+    fetcher = fetcher or source_fetch.fetch_text
+    document = source_fetch.parse_openapi_document(fetcher(url))
+
+    info = document.get("info") or {}
+    fallback = normalize_plugin_name((urlparse(url).hostname or ""), fallback="openapi-plugin")
+    plugin_name = normalize_plugin_name(name or info.get("title") or fallback,
+                                       fallback=fallback)
+    return convert_openapi_to_plugin(
+        document,
+        name=plugin_name,
+        author=author,
+        category=category,
+        display_name=display_name,
+        description=description,
+    )

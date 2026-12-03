@@ -550,6 +550,8 @@ EXPECTED_PUBLIC = {
     "orgs_ov_credentials_list": ("get", "/api/orgs/{org_id}/ov-credentials"),
     "plugin_market_validate": ("post", "/api/plugin-market/validate"),
     "plugin_market_validate_package": ("post", "/api/plugin-market/validate-package"),
+    # Issue #5518：无代码生成向导薄端点（OpenAPI URL / MCP 地址 / 现有 Skill → 插件包预览）
+    "plugin_market_convert": ("post", "/api/plugin-market/convert"),
     "plugins_agent_installed": ("get", "/api/plugins/agent/installed"),
     "plugins_agent_report_missing": ("post", "/api/plugins/agent/report-missing"),
     "plugins_categories": ("get", "/api/plugins/categories"),
