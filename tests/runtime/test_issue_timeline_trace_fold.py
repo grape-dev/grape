@@ -1,0 +1,178 @@
+"""系统留痕事件（runtime_retry/stalled/blocked）时间线口径。
+
+留痕行由 record_observability_timeline 写入：source=system、actor=grape-runtime，
+payload 指向原事件（event_seq）。它们没有任务、没有引擎、没有执行日志，因此：
+
+1. 不能作为节点「最新事件」参与 compute_node_statuses 聚合（会把原节点真实状态
+   覆盖成完成/失败）；
+2. 流水线接口要把 payload.event_seq 回填成 origin_event_seq，并把重派次数回填到
+   原事件行，供前端折叠展示。
+"""
+import os
+
+os.environ.setdefault(
+    "DEVOPS_DB_PATH",
+    os.path.join(os.path.dirname(__file__), "..", "..", "data", "test_sessions.db"),
+)
+
+import contextlib
+
+from src.api.pipeline_status import STATUS_COMPLETED, compute_node_statuses
+
+
+class _FakeCursor:
+    def __init__(self, rows):
+        self._rows = rows
+
+    def execute(self, sql, params=None):
+        self.sql = sql
+        self.params = params
+        return self
+
+    def fetchall(self):
+        return self._rows
+
+
+class _FakeDb:
+    def __init__(self, rows):
+        self._cur = _FakeCursor(rows)
+
+    def cursor(self, *args, **kwargs):
+        return self._cur
+
+
+def test_trace_event_types_are_the_three_system_records():
+    from src.api.pipeline_status import SYSTEM_TRACE_EVENT_TYPES
+
+    assert SYSTEM_TRACE_EVENT_TYPES == (
+        "runtime_retry",
+        "runtime_stalled",
+        "runtime_blocked",
+    )
+
+
+def test_is_system_trace_event_truth_table():
+    from src.api.pipeline_status import SYSTEM_TRACE_EVENT_TYPES, is_system_trace_event
+
+    for t in SYSTEM_TRACE_EVENT_TYPES:
+        assert is_system_trace_event({"event_type": t, "actor": "grape-runtime"})
+        assert is_system_trace_event({"event_type": t, "source": "system"})
+        # 同名但非系统写入的（人工/外部平台）不算留痕
+        assert not is_system_trace_event({"event_type": t, "actor": "gitcode"})
+    assert not is_system_trace_event({"event_type": "issue_opened", "source": "system"})
+    assert not is_system_trace_event(None)
+
+
+def test_node_status_ignores_trace_event_when_real_event_exists():
+    nodes = [{"id": "qa", "tag": "qa"}]
+    events = [
+        {"seq": 10, "agent_type": "qa", "event_type": "pull_request_updated",
+         "status": "failed"},
+        # 重派留痕：状态跟着任务终态走（completed），但不能顶替 qa 的真实失败
+        {"seq": 11, "agent_type": "qa", "event_type": "runtime_retry",
+         "actor": "grape-runtime", "source": "system", "status": "completed"},
+    ]
+    got, _statuses = compute_node_statuses(nodes, events, "qa")
+    assert got[0]["latest_event"]["seq"] == 10
+    assert got[0]["node_status"] != STATUS_COMPLETED
+
+
+def test_trace_origins_and_retry_count_are_backfilled():
+    """生产形态：详情页 events 不带 payload（get_events 只回 files/guard_impact），
+    留痕行靠 payload_loader 补查；原事件不在窗口内只补 origin、不建行。"""
+    events = [
+        {"seq": 100, "event_type": "pull_request_updated", "actor": "gitcode"},
+        {"seq": 101, "event_type": "runtime_retry", "actor": "grape-runtime"},
+        {"seq": 102, "event_type": "runtime_stalled", "actor": "grape-runtime"},
+        {"seq": 103, "event_type": "runtime_blocked", "source": "system"},
+    ]
+    rows = {
+        101: '{"event_seq": 100, "task_id": "t_new", "prior_task_id": "t_old"}',
+        102: '{"event_seq": 99}',   # 原事件不在本窗口
+        103: "not-json",            # 坏的 payload 不得抛
+    }
+    from src.api.pipeline_status import attach_trace_origins
+
+    seen = {}
+
+    def load(seqs):
+        seen["seqs"] = sorted(seqs)
+        return rows
+
+    attach_trace_origins(events, payload_loader=load)
+    by_seq = {e["seq"]: e for e in events}
+    assert seen["seqs"] == [101, 102, 103]
+    assert by_seq[101]["origin_event_seq"] == 100
+    assert by_seq[102]["origin_event_seq"] == 99
+    assert by_seq[100]["retry_count"] == 1
+    assert 99 not in by_seq  # 原事件不在列表里，不凭空建行
+    assert all("retry_count" not in e for e in events if e["seq"] != 100)
+
+
+def test_pipeline_route_uses_same_loader_contract():
+    """仓库流水线页与详情页共用 attach_trace_origins，不得各写一套。"""
+    from src.domains.runtime.routes.pipeline import _attach_trace_origins
+
+    events = [{"seq": 201, "event_type": "runtime_retry", "actor": "grape-runtime"}]
+    _attach_trace_origins(_FakeDb([(201, '{"event_seq": 200}')]), contextlib.nullcontext(),
+                          ["gitcode:o/r"], events)
+    assert events[0]["origin_event_seq"] == 200
+
+
+def test_trace_origins_loader_failure_is_silent():
+    from src.api.pipeline_status import attach_trace_origins
+
+    events = [{"seq": 301, "event_type": "runtime_retry", "actor": "grape-runtime"}]
+
+    def boom(seqs):
+        raise RuntimeError("db down")
+
+    attach_trace_origins(events, payload_loader=boom)
+    assert "origin_event_seq" not in events[0]
+
+
+def test_trace_origins_inline_payload_zero_query():
+    """payload 已在行内时不应该再触发补查（详情页里人工补过的行）。"""
+    from src.api.pipeline_status import attach_trace_origins
+
+    events = [
+        {"seq": 10, "event_type": "agent_execution", "agent_type": "coding",
+         "actor": "grape-bot", "payload": "{}"},
+        {"seq": 11, "event_type": "runtime_retry", "agent_type": "coding",
+         "actor": "grape-runtime", "payload": '{"event_seq": 10, "task_id": "t2"}'},
+        {"seq": 12, "event_type": "runtime_retry", "agent_type": "coding",
+         "actor": "grape-runtime", "payload": {"event_seq": 10, "task_id": "t3"}},
+    ]
+    called = []
+
+    def load(seqs):
+        called.append(seqs)
+        return {}
+
+    attach_trace_origins(events, payload_loader=load)
+    assert called == []
+    assert events[1]["origin_event_seq"] == 10
+    assert events[2]["origin_event_seq"] == 10
+    assert events[0]["retry_count"] == 2
+    assert "origin_event_seq" not in events[0]
+
+
+def test_issue_detail_route_wires_trace_origins():
+    """详情页路由必须真的调用 attach_trace_origins——不改这一行，前端折叠永远拿不到字段。"""
+    src_path = os.path.join(os.path.dirname(__file__), "..", "..",
+                            "src", "domains", "runtime", "routes", "issues.py")
+    with open(src_path, encoding="utf-8") as f:
+        src = f.read()
+    body_start = src.index("def get_issue_pipeline_by_id(")
+    body_end = src.index("\ndef ", body_start + 10)  # 顶层下一个函数（嵌套 def 有缩进）
+    body = src[body_start:body_end]
+    assert "attach_trace_origins(events" in body
+    assert "_load_trace_payloads" in body
+
+
+def test_trace_origins_noop_on_empty_input():
+    from src.domains.runtime.routes.pipeline import _attach_trace_origins
+
+    events = []
+    _attach_trace_origins(_FakeDb([]), contextlib.nullcontext(), ["gitcode:o/r"], events)
+    assert events == []
