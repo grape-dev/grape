@@ -4187,22 +4187,27 @@ function openBetaApply() {
     _baRenderAccountHint();
     _baAccountCheckTimer = setTimeout(function() {
       // 网络挂起兜底：5s 未返回按 unknown 放行，避免 checking 永久禁用按钮。
-      _baAccountCheckWatchdog = setTimeout(function() {
+      // 看门狗绑定到本次请求闭包（QA CS7-10）：陈旧响应/陈旧看门狗只能清自己的，
+      // 否则「新请求已起、旧请求才返回」会把新请求的看门狗清掉 → 新请求挂起时
+      // 状态永远停在 checking、提交按钮持续禁用。
+      var wd = setTimeout(function() {
         if (seq !== _baAccountCheckSeq) return;
+        if (_baAccountCheckWatchdog === wd) _baAccountCheckWatchdog = null;
         _baAccountCheckSeq++;
         _baAccountCheckStatus = 'unknown';
         _baRenderAccountHint();
       }, _BA_ACCOUNT_CHECK_TIMEOUT_MS);
+      _baAccountCheckWatchdog = wd;
       API.post(_BA_ACCOUNT_CHECK_PATH, { accountType: type, accountName: name })
         .then(function(d) {
-          if (_baAccountCheckWatchdog) { clearTimeout(_baAccountCheckWatchdog); _baAccountCheckWatchdog = null; }
+          if (_baAccountCheckWatchdog === wd) { clearTimeout(wd); _baAccountCheckWatchdog = null; }
           if (seq !== _baAccountCheckSeq) return;
           var st = d && d.status ? d.status : 'unknown';
           _baAccountCheckStatus = (st === 'found' || st === 'not_found') ? st : 'unknown';
           _baRenderAccountHint();
         })
         .catch(function() {
-          if (_baAccountCheckWatchdog) { clearTimeout(_baAccountCheckWatchdog); _baAccountCheckWatchdog = null; }
+          if (_baAccountCheckWatchdog === wd) { clearTimeout(wd); _baAccountCheckWatchdog = null; }
           if (seq !== _baAccountCheckSeq) return;
           _baAccountCheckStatus = 'unknown';
           _baRenderAccountHint();

@@ -3385,6 +3385,7 @@ class BetaApplyCheckAccountBody(BaseModel):
     accountType: str = ""
     accountName: str = ""
 
+
 class BetaApplyBody(BaseModel):
     accountType: str
     accountName: str

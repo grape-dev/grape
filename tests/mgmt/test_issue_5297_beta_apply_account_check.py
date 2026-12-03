@@ -555,6 +555,22 @@ def test_frontend_probe_has_timeout_fallback():
     assert "}, _BA_ACCOUNT_CHECK_TIMEOUT_MS)" in app
 
 
+def test_shell_watchdog_is_scoped_to_its_own_request():
+    """QA CS7-10：陈旧响应不得清掉新请求的看门狗（共享变量必须先比对再清）。
+
+    老实现 `.then` 里无条件 `clearTimeout(_baAccountCheckWatchdog)`：请求 A 慢、
+    请求 B 已起时，A 返回会把 B 的 5s 看门狗清掉；若 B 再挂起就永久停在 checking、
+    提交按钮一直禁用。修法：看门狗 id 绑到请求闭包（wd），只清自己那份。
+    """
+    app = SHELL_APP.read_text(encoding="utf-8")
+    assert "var wd = setTimeout(function() {" in app
+    assert "if (_baAccountCheckWatchdog === wd) { clearTimeout(wd); _baAccountCheckWatchdog = null; }" in app
+    # 只允许「新请求开始时清上一轮」，then/catch 里必须比对 wd 再清（旧实现无条件清）
+    after_post = app.split("API.post(_BA_ACCOUNT_CHECK_PATH", 1)[1]
+    assert "if (_baAccountCheckWatchdog) {" not in after_post, \
+        "陈旧响应仍无条件清共享看门狗"
+
+
 def test_shell_username_placeholder_covers_all_platforms():
     zh = json.loads((LOCALES / "zh/app.json").read_text(encoding="utf-8"))["login"]
     en = json.loads((LOCALES / "en/app.json").read_text(encoding="utf-8"))["login"]
