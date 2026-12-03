@@ -151,7 +151,10 @@ _QA_NEG_CN_LEADING_RE = re.compile(
 # Issue #5334：统一「需修改项计数」识别——兼容 N Required / Required N /
 # 必修改 N 项，全角半角数字、冒号、量词（条/项/个）均可选。
 _QA_ITEM_QTY_RE = re.compile(
-    r"(?:(?P<n>\d+)\s*(?:条|项|个)?\s*(?:的)?\s*)?"
+    # 前置数量不得是标识符内数字（PR/Issue 编号如 #2815/#618、单词尾部数字），
+    # 否则“PR #2815 Required 0”会把 2815 误计为 Required 项数（#5334 回归）。
+    # 仅排除 ASCII 标识符字符，中文前导计数（如“共20 Required”）仍需识别。
+    r"(?:(?<![#A-Za-z0-9_])(?P<n>\d+)\s*(?:条|项|个)?\s*(?:的)?\s*)?"
     r"(?:\b(?:critical|required)\b|必修改)"
     r"(?:\s*(?:问题|项|缺陷|items?|issues?|fix(?:es)?))?"
     r"(?:\s*[:：=]?\s*(?P<m>\d+)\s*(?:条|项|个)?)?",

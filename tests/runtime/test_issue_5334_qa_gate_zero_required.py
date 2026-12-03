@@ -23,6 +23,10 @@ def test_seq_156446_is_pass():
 
 
 @pytest.mark.parametrize("text", [
+    # 标识符内数字（PR/Issue 编号）不得被当作前置项数（#5334 回归）
+    "复审通过：PR #2815 Required 0 / Optional 0",
+    "PR #618 Required 0 项，Optional 0 项，可合入。",
+    "结论：通过（PR #618 Required 0）",
     "0 Required",
     "Required 0",
     "必修改 0 项",
@@ -34,6 +38,15 @@ def test_seq_156446_is_pass():
 ])
 def test_zero_required_is_pass(text):
     assert _classify(text) == "pass"
+
+
+def test_identifier_digits_not_counted_as_leading_qty():
+    """#编号 内的数字不计入项数，只按关键词后的真实数量计数。"""
+    from src.api.qa_gate import _qa_unresolved_items
+    assert _qa_unresolved_items("PR #2815 Required 2") == 2
+    assert _qa_unresolved_items("Issue #618 Required 1 项") == 1
+    # 中文前导计数仍需识别
+    assert _qa_unresolved_items("共20 Required") == 20
 
 
 @pytest.mark.parametrize("text", [
