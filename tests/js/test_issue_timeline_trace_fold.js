@@ -144,7 +144,7 @@ check('留痕行的引擎行不再显示「未派发引擎」', () => {
 
 // ── 4. 语言包：zh/en 双包齐备 ──
 check('新增词条 zh/en 双包齐备', () => {
-  ['retry_record', 'retry_badge', 'stalled_badge', 'blocked_badge'].forEach((k) => {
+  ['retry_badge', 'stalled_badge', 'blocked_badge'].forEach((k) => {
     assert.ok(zhTasks[k], 'zh tasks.json 缺 ' + k);
     assert.ok(enTasks[k], 'en tasks.json 缺 ' + k);
   });
@@ -175,21 +175,22 @@ check('后端下发 is_trace / trace_kind / trace_marks', () => {
 });
 
 check('stalled/blocked 能按 task_id 反查原事件', () => {
-  assert.ok(/def _trace_task_id\(/.test(PIPELINE_STATUS), '缺少 task_id 解析');
-  assert.ok(/task_seq_loader/.test(PIPELINE_STATUS), '缺少 task_id 兜底 loader');
+  assert.ok(/def trace_origin_resolver\(/.test(PIPELINE_STATUS), '缺少统一解析器工厂');
+  assert.ok(/FROM agent_tasks WHERE id IN/.test(PIPELINE_STATUS), '缺少 task_id 反查');
   const issue = ISSUES_ROUTE.slice(ISSUES_ROUTE.indexOf('def get_issue_pipeline_by_id('));
   const body = issue.slice(0, issue.indexOf('\ndef ', 10));
   assert.ok(/attach_trace_origins\(/.test(body), '详情页路由未回填 origin_event_seq');
-  assert.ok(/trace_task_seq_loader\(/.test(body), '详情页路由未接 task_id 兜底');
+  assert.ok(/trace_origin_resolver\(/.test(body), '详情页路由未接统一解析器');
   const pipe = PIPE_ROUTE.slice(PIPE_ROUTE.indexOf('def _attach_trace_origins('));
-  assert.ok(/trace_task_seq_loader\(/.test(pipe.slice(0, 2000)), 'pipeline 路由未接 task_id 兜底');
+  assert.ok(/trace_origin_resolver\(/.test(pipe.slice(0, 2000)), 'pipeline 路由未接统一解析器');
 });
 
-check('补查 cursor 显式关闭（不留资源回收时机不确定）', () => {
-  const factories = PIPELINE_STATUS.slice(PIPELINE_STATUS.indexOf('def trace_payload_loader('));
-  const body = factories.slice(0, factories.indexOf('def attach_trace_origins('));
-  const closes = body.match(/finally:\s*\n\s*c\.close\(\)/g) || [];
-  assert.strictEqual(closes.length, 2, '两个补查工厂都要在 finally 关闭 cursor');
+check('补查只抢一次锁且 cursor 显式关闭', () => {
+  const body = PIPELINE_STATUS.slice(PIPELINE_STATUS.indexOf('def trace_origin_resolver('),
+                                     PIPELINE_STATUS.indexOf('def _resolve_origins('));
+  assert.strictEqual((body.match(/with db_lock:/g) || []).length, 1,
+    '两次补查必须在同一把锁里完成（CS7-02）');
+  assert.ok(/finally:\s*\n\s*c\.close\(\)/.test(body), '补查 cursor 未在 finally 关闭');
 });
 
 check('响应行的 payload 投影不被改写（对外契约不变）', () => {

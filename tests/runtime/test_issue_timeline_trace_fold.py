@@ -1,12 +1,11 @@
 """系统留痕事件（runtime_retry/stalled/blocked）时间线口径。
 
 留痕行由 record_observability_timeline 写入：source=system、actor=grape-runtime，
-payload 指向原事件（event_seq）。它们没有任务、没有引擎、没有执行日志，因此：
+payload 指向原事件。它们没有任务、没有引擎、没有执行日志，因此：
 
-1. 不能作为节点「最新事件」参与 compute_node_statuses 聚合（会把原节点真实状态
-   覆盖成完成/失败）；
-2. 流水线接口要把 payload.event_seq 回填成 origin_event_seq，并把重派次数回填到
-   原事件行，供前端折叠展示。
+1. 不能作为节点「最新事件」参与任何状态聚合（会把原节点真实状态覆盖成完成/失败）；
+2. 流水线/详情接口要回填 origin_event_seq，并把留痕标记与次数挂到原事件行，
+   供前端折叠展示；回填只写展示字段，绝不改写 payload 投影。
 """
 import os
 
@@ -21,12 +20,19 @@ from src.api.pipeline_status import STATUS_COMPLETED, compute_node_statuses
 
 
 class _FakeCursor:
-    def __init__(self, rows):
-        self._rows = rows
+    def __init__(self, rows_by_sql=(), default_rows=()):
+        self._rows_by_sql = list(rows_by_sql)
+        self._default_rows = list(default_rows)
+        self._rows = []
+        self.queries = []
 
     def execute(self, sql, params=None):
-        self.sql = sql
-        self.params = params
+        self.queries.append((sql, params))
+        for needle, rows in self._rows_by_sql:
+            if needle in sql:
+                self._rows = list(rows)
+                return self
+        self._rows = list(self._default_rows)
         return self
 
     def fetchall(self):
@@ -37,11 +43,22 @@ class _FakeCursor:
 
 
 class _FakeDb:
-    def __init__(self, rows):
-        self._cur = _FakeCursor(rows)
+    def __init__(self, cursor):
+        self._cur = cursor
 
     def cursor(self, *args, **kwargs):
         return self._cur
+
+
+class _CountingLock:
+    def __init__(self):
+        self.uses = 0
+
+    def __enter__(self):
+        self.uses += 1
+
+    def __exit__(self, *a):
+        return False
 
 
 def test_trace_event_types_are_the_three_system_records():
@@ -81,45 +98,42 @@ def test_node_status_ignores_trace_event_when_real_event_exists():
 
 
 def test_trace_origins_and_retry_count_are_backfilled():
-    """生产形态：详情页 events 不带 payload（get_events 只回 files/guard_impact），
-    留痕行靠 payload_loader 补查；原事件不在窗口内只补 origin、不建行。"""
+    """生产形态：详情页 events 不带宽 payload，留痕行靠 origin_loader 补查；
+    原事件不在窗口内只补 origin、不建行。"""
     events = [
         {"seq": 100, "event_type": "pull_request_updated", "actor": "gitcode"},
         {"seq": 101, "event_type": "runtime_retry", "actor": "grape-runtime"},
         {"seq": 102, "event_type": "runtime_stalled", "actor": "grape-runtime"},
         {"seq": 103, "event_type": "runtime_blocked", "source": "system"},
     ]
-    rows = {
-        101: '{"event_seq": 100, "task_id": "t_new", "prior_task_id": "t_old"}',
-        102: '{"event_seq": 99}',   # 原事件不在本窗口
-        103: "not-json",            # 坏的 payload 不得抛
-    }
     from src.api.pipeline_status import attach_trace_origins
 
     seen = {}
 
     def load(seqs):
         seen["seqs"] = sorted(seqs)
-        return rows
+        return {101: 100, 102: 99}
 
-    attach_trace_origins(events, payload_loader=load)
+    attach_trace_origins(events, origin_loader=load)
     by_seq = {e["seq"]: e for e in events}
     assert seen["seqs"] == [101, 102, 103]
     assert by_seq[101]["origin_event_seq"] == 100
     assert by_seq[102]["origin_event_seq"] == 99
+    assert "origin_event_seq" not in by_seq[103]
     assert by_seq[100]["retry_count"] == 1
     assert 99 not in by_seq  # 原事件不在列表里，不凭空建行
     assert all("retry_count" not in e for e in events if e["seq"] != 100)
 
 
-def test_pipeline_route_uses_same_loader_contract():
-    """仓库流水线页与详情页共用 attach_trace_origins，不得各写一套。"""
+def test_pipeline_route_uses_the_shared_resolver():
+    """仓库流水线页与详情页共用同一 resolver，不得各写一套。"""
     from src.domains.runtime.routes.pipeline import _attach_trace_origins
 
+    cur = _FakeCursor([("FROM events", [(201, '{"event_seq": 200}')])])
     events = [{"seq": 201, "event_type": "runtime_retry", "actor": "grape-runtime"}]
-    _attach_trace_origins(_FakeDb([(201, '{"event_seq": 200}')]), contextlib.nullcontext(),
-                          events)
+    _attach_trace_origins(_FakeDb(cur), contextlib.nullcontext(), events)
     assert events[0]["origin_event_seq"] == 200
+    assert events[0]["is_trace"] is True and events[0]["trace_kind"] == "retry"
 
 
 def test_trace_origins_loader_failure_is_silent():
@@ -130,12 +144,12 @@ def test_trace_origins_loader_failure_is_silent():
     def boom(seqs):
         raise RuntimeError("db down")
 
-    attach_trace_origins(events, payload_loader=boom)
+    attach_trace_origins(events, origin_loader=boom)
     assert "origin_event_seq" not in events[0]
 
 
 def test_trace_origins_inline_payload_zero_query():
-    """payload 已在行内时不应该再触发补查（详情页里人工补过的行）。"""
+    """payload 已在行内时不应该再触发补查。"""
     from src.api.pipeline_status import attach_trace_origins
 
     events = [
@@ -152,7 +166,7 @@ def test_trace_origins_inline_payload_zero_query():
         called.append(seqs)
         return {}
 
-    attach_trace_origins(events, payload_loader=load)
+    attach_trace_origins(events, origin_loader=load)
     assert called == []
     assert events[1]["origin_event_seq"] == 10
     assert events[2]["origin_event_seq"] == 10
@@ -170,21 +184,19 @@ def test_issue_detail_route_wires_trace_origins():
     body_end = src.index("\ndef ", body_start + 10)  # 顶层下一个函数（嵌套 def 有缩进）
     body = src[body_start:body_end]
     assert "attach_trace_origins(" in body
-    assert "trace_payload_loader(" in body
-    assert "trace_task_seq_loader(" in body
+    assert "trace_origin_resolver(" in body
 
 
 def test_trace_origins_noop_on_empty_input():
     from src.domains.runtime.routes.pipeline import _attach_trace_origins
 
     events = []
-    _attach_trace_origins(_FakeDb([]), contextlib.nullcontext(), events)
+    _attach_trace_origins(_FakeDb(_FakeCursor()), contextlib.nullcontext(), events)
     assert events == []
 
 
 def test_trace_kind_is_emitted_for_every_trace_row():
-    """口径单一来源（CS1-11）：后端给每一行留痕下发 is_trace / trace_kind，
-    前端只消费，不再维护自己的事件类型表。"""
+    """口径单一来源：后端给每一行留痕下发 is_trace / trace_kind。"""
     from src.api.pipeline_status import attach_trace_origins
 
     events = [
@@ -205,52 +217,38 @@ def test_trace_kind_is_emitted_for_every_trace_row():
     assert events[0]["retry_count"] == 1
 
 
-def test_stalled_blocked_resolve_origin_by_task_id():
-    """写入侧契约不一致（CS8-05）：stalled/blocked 的 payload 只有 task_id，
-    必须能按 agent_tasks.id -> event_seq 反查到原事件，否则折叠落空。"""
-    from src.api.pipeline_status import attach_trace_origins
+def test_resolver_links_stalled_blocked_through_agent_tasks():
+    """stalled/blocked 的 payload 只有 task_id，必须能在同一把锁里反查 event_seq。"""
+    from src.api.pipeline_status import trace_origin_resolver
 
-    events = [
-        {"seq": 500, "event_type": "agent_execution", "actor": "grape-bot"},
-        {"seq": 501, "event_type": "runtime_stalled", "actor": "grape-runtime",
-         "payload": {"task_id": "t_stall", "stall": {}}},
-        {"seq": 502, "event_type": "runtime_blocked", "source": "system",
-         "payload": {"task_id": "t_block", "blocked_reason": {}}},
-        {"seq": 503, "event_type": "runtime_blocked", "source": "system",
-         "payload": {"task_id": "t_missing"}},
-    ]
-    asked = []
-
-    def task_loader(ids):
-        asked.append(sorted(ids))
-        return {"t_stall": 500, "t_block": 500}
-
-    attach_trace_origins(events, task_seq_loader=task_loader)
-    by_seq = {e["seq"]: e for e in events}
-    assert asked == [["t_block", "t_missing", "t_stall"]]
-    assert by_seq[501]["origin_event_seq"] == 500
-    assert by_seq[502]["origin_event_seq"] == 500
-    assert "origin_event_seq" not in by_seq[503]
-    assert by_seq[500]["trace_marks"] == {"stalled": 1, "blocked": 1}
-    assert "retry_count" not in by_seq[500]
+    cur = _FakeCursor([
+        ("FROM events", [
+            (501, '{"task_id": "t_stall"}'),
+            (502, '{"task_id": "t_block"}'),
+            (503, '{"task_id": "t_missing"}'),
+            (504, '{"event_seq": 500}'),
+        ]),
+        ("FROM agent_tasks", [("t_stall", 500), ("t_block", 500)]),
+    ])
+    lock = _CountingLock()
+    got = trace_origin_resolver(_FakeDb(cur), lock)([501, 502, 503, 504])
+    assert got == {501: 500, 502: 500, 504: 500}
+    assert lock.uses == 1, "两次补查必须在同一把锁内完成（CS7-02）"
+    assert len([q for q, _ in cur.queries if "FROM agent_tasks" in q]) == 1, \
+        "task_id 反查应合并成一次查询"
 
 
-def test_task_loader_failure_is_silent():
-    from src.api.pipeline_status import attach_trace_origins
+def test_resolver_skips_task_query_when_payload_has_event_seq():
+    from src.api.pipeline_status import trace_origin_resolver
 
-    events = [{"seq": 601, "event_type": "runtime_stalled", "actor": "grape-runtime",
-               "payload": {"task_id": "t1"}}]
-
-    def boom(ids):
-        raise RuntimeError("db down")
-
-    attach_trace_origins(events, task_seq_loader=boom)
-    assert "origin_event_seq" not in events[0]
+    cur = _FakeCursor([("FROM events", [(601, '{"event_seq": 600}')])])
+    got = trace_origin_resolver(_FakeDb(cur), contextlib.nullcontext())([601])
+    assert got == {601: 600}
+    assert not [q for q, _ in cur.queries if "FROM agent_tasks" in q]
 
 
 def test_payload_projection_is_never_overwritten():
-    """对外投影不变（QA #5402 第三轮 F-1）：补查到的原始 payload 文本只用于解析归属，
-    绝不写回 events[].payload——否则 dict 消费者会在留痕行上 `str.get` 崩整条详情。"""
+    """对外投影不变（F-1）：解析结果只用于回填展示字段，绝不动 events[].payload。"""
     from src.api.pipeline_status import attach_trace_origins
 
     events = [
@@ -259,9 +257,8 @@ def test_payload_projection_is_never_overwritten():
         {"seq": 701, "event_type": "runtime_retry", "actor": "grape-runtime",
          "payload": {"files": []}},
     ]
-    raw = '{"event_seq": 700, "task_id": "t1", "prior_task_id": "t0", "engine_instance": "i-9"}'
 
-    attach_trace_origins(events, payload_loader=lambda seqs: {701: raw})
+    attach_trace_origins(events, origin_loader=lambda seqs: {701: 700})
     assert events[1]["payload"] == {"files": []}, "留痕行 payload 被原始列文本覆盖"
     assert all(isinstance(e.get("payload"), dict) for e in events), "响应内 payload 类型不一致"
     assert "task_id" not in events[1]["payload"], "原始 payload 字段泄漏到投影"
@@ -270,8 +267,8 @@ def test_payload_projection_is_never_overwritten():
     assert events[0]["retry_count"] == 1
 
 
-def test_both_routes_share_the_same_loaders():
-    """补查闭包只应有一份（QA #5402 第三轮 I-1）：两条路由都注入 pipeline_status 的工厂。"""
+def test_both_routes_share_the_same_resolver():
+    """补查闭包只应有一份：两条路由都注入 pipeline_status 的解析器工厂。"""
     from pathlib import Path
 
     root = Path(__file__).resolve().parents[2]
@@ -280,14 +277,13 @@ def test_both_routes_share_the_same_loaders():
     body = issues[issues.index("def get_issue_pipeline_by_id("):]
     body = body[:body.index("\ndef ", 10)]
     for src in (pipe, body):
-        assert "trace_payload_loader(" in src
-        assert "trace_task_seq_loader(" in src
+        assert "trace_origin_resolver(" in src
         assert "SELECT seq, payload FROM events" not in src, "路由里仍有重复的补查 SQL"
 
 
 def test_latest_event_consumers_also_exclude_trace_rows():
-    """F-2：除 compute_node_statuses 外，末节点全绿检测与 A2A 最新事件判定也按
-    MAX(seq) 取最新事件——必须同口径排除留痕，否则留痕行会顶替原节点真实终态。"""
+    """F-2：末节点全绿检测与 A2A 最新事件判定也按 MAX(seq) 取最新事件，
+    必须同口径排除留痕，否则留痕行会顶替原节点真实终态。"""
     from pathlib import Path
 
     root = Path(__file__).resolve().parents[2]
@@ -307,12 +303,14 @@ def test_latest_event_consumers_also_exclude_trace_rows():
 
 def test_trace_constants_are_named_not_literal():
     """CS2-01：判定用的 actor/source 用具名常量，别处复用不靠裸字符串。"""
+    from pathlib import Path
+
     from src.api import pipeline_status as ps
 
     assert ps.TRACE_ACTOR == "grape-runtime"
     assert ps.TRACE_SOURCE == "system"
-    src = __import__("pathlib").Path(
-        __file__).resolve().parents[2].joinpath("src/api/pipeline_status.py").read_text(encoding="utf-8")
+    src = Path(__file__).resolve().parents[2].joinpath(
+        "src/api/pipeline_status.py").read_text(encoding="utf-8")
     body = src[src.index("def is_system_trace_event("):]
     body = body[:body.index("\ndef ", 10)]
     assert "TRACE_ACTOR" in body and "TRACE_SOURCE" in body
@@ -321,6 +319,8 @@ def test_trace_constants_are_named_not_literal():
 
 def test_degraded_lookup_is_logged():
     """CS3-02：loader 失败要留可观测信号，不能静默吞掉。"""
+    from pathlib import Path
+
     from src.api import pipeline_status as ps
 
     events = [{"seq": 801, "event_type": "runtime_retry", "actor": "grape-runtime"}]
@@ -328,8 +328,8 @@ def test_degraded_lookup_is_logged():
     def boom(seqs):
         raise RuntimeError("db down")
 
-    ps.attach_trace_origins(events, payload_loader=boom)
+    ps.attach_trace_origins(events, origin_loader=boom)
     assert "origin_event_seq" not in events[0]
-    src = __import__("pathlib").Path(
-        __file__).resolve().parents[2].joinpath("src/api/pipeline_status.py").read_text(encoding="utf-8")
-    assert "log.debug(f\"trace origins" in src or "log.warning(f\"trace origins" in src, "降级无日志"
+    src = Path(__file__).resolve().parents[2].joinpath(
+        "src/api/pipeline_status.py").read_text(encoding="utf-8")
+    assert "trace origins: lookup failed" in src, "降级无日志"
