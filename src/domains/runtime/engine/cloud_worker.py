@@ -152,6 +152,18 @@ def _result_is_error(result) -> bool:
     from src.domains.runtime.engine.result_flags import result_is_error
     return result_is_error(result)
 
+
+# Issue #5666：沙箱轮向上转发白名单——与直连执行同口径落 tool_finish
+#（tool/tool_call_id/text 原样透传），供 agent_logs 按 id 与 tool_use join。
+_FORWARD_EVENT_TYPES = ("step_start", "tool_use", "tool_result", "tool_finish", "error")
+
+
+def _forward_event_message(evt_type, data):
+    """把可转发的引擎事件包成 task_messages 项；不在白名单内返回 None。"""
+    if evt_type in _FORWARD_EVENT_TYPES:
+        return {"type": evt_type, "data": data}
+    return None
+
 # Python 版本守卫（和 agent.py 一致）
 if sys.version_info < (3, 10):
     print(f"cloud_worker requires Python >= 3.10 (got {sys.version.split()[0]}).", file=sys.stderr)
@@ -1631,8 +1643,9 @@ async def _cloud_execute_task(client, task, engine_name: str = ""):
                 if not await _report_messages([{"type": _flush_type, "data": _merged}]):
                     _result = dict(_GONE_RESULT)
                     break
-            if evt_type in ("step_start", "tool_use", "tool_result", "error"):
-                if not await _report_messages([{"type": evt_type, "data": data}]):
+            _fwd_msg = _forward_event_message(evt_type, data)
+            if _fwd_msg is not None:
+                if not await _report_messages([_fwd_msg]):
                     _result = dict(_GONE_RESULT)
                     break
 
