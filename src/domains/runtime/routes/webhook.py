@@ -4580,6 +4580,12 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
                 )
                 _qr_markers = qa_review_gate_markers(_qa_review_gate)
                 _qr_existing = min(_qa_review_delay_blockers)
+                # 响应里的 downstream_event 必须与 downstream_status 指向同一条
+                # primary 事件：existing_seq 取最早阻塞用于等待，而状态取自门禁
+                # 判定的 primary（最新）事件，不能用 existing_seq 配 primary 状态。
+                _qr_primary_seq = int(_qa_review_gate.get("downstream_seq") or 0)
+                if _qr_primary_seq <= 0:
+                    _qr_primary_seq = _qr_existing
                 _qr_qseq = _enqueue_a2a_queued(
                     repo_key, issue_number, agent_name,
                     repository=repository, account=account,
@@ -4626,7 +4632,7 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
                     scene_id=_guard_scene, existing_seq=_qr_existing,
                     blocking_seqs=_qa_review_delay_blockers,
                     queue_seq=_qr_qseq,
-                    downstream_event={"seq": _qr_existing,
+                    downstream_event={"seq": _qr_primary_seq,
                                       "status": _qa_review_gate.get("downstream_status")
                                       or "", "agent": "coding"},
                     idempotent=_qr_idem, source_seq=_source_seq,

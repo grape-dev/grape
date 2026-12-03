@@ -172,6 +172,25 @@ class TestQAReviewSelfDispatch5379(A2AGuardTestBase):
         assert len(rows) == 1 and rows[0][1] == "running", \
             f"阻塞 coding 终态后应自动补派 QA 复审: {rows}"
 
+    def test_queue_true_multi_active_response_uses_same_primary_event(
+            self, monkeypatch):
+        """多活跃阻塞时 downstream_event 的 seq/status 必须指向同一条 primary。"""
+        client = self._setup()
+        self._patch_live_head(monkeypatch)
+        coding_seq_early = self._seed_coding(status="running")
+        coding_seq_primary = self._seed_coding(status="running")
+
+        resp = client.post("/api/a2a", json=self._body(queue=True))
+        assert resp.status_code == 200, resp.text
+        data = resp.json()
+        assert data["skipped"] == "queued", data
+        assert data["blocking_seqs"] == sorted(
+            [coding_seq_early, coding_seq_primary]), data
+        assert data["existing_seq"] == min(
+            coding_seq_early, coding_seq_primary), data
+        assert data["downstream_event"]["seq"] == coding_seq_primary, data
+        assert data["downstream_event"]["status"] == "running", data
+
     def test_guard_returns_all_blocking_seqs_for_multi_active(self, monkeypatch):
         from src.domains.runtime.engine import qa_review_dispatch_guard as guard
         from src.domains.runtime import event_store

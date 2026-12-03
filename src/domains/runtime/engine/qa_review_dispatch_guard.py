@@ -51,8 +51,11 @@ def evaluate_qa_review_dispatch(repo_key: str, pr_number, issue_number=None,
     """QA 复审派发前门禁判定。
 
     返回 ``{action, reason, head_sha, last_qa_seq, last_qa_head_sha,
-    downstream_seq, downstream_status}``；``action`` ∈ allow/dedupe/delay。
-    状态读取/解析异常均 fail-open（action=allow）并告警。
+    downstream_seq, downstream_status, blocking_seqs}``；``action`` ∈
+    allow/dedupe/delay。``downstream_seq``/``downstream_status`` 取自同一条
+    primary 活跃 coding 事件（最新）；``blocking_seqs`` 为全部活跃 coding 事件
+    seq（升序），供拒绝响应/排队精确定位全部阻塞。状态读取/解析异常均
+    fail-open（action=allow）并告警。
     """
     out = {"action": "allow", "reason": "", "head_sha": "",
            "last_qa_seq": 0, "last_qa_head_sha": "",
