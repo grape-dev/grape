@@ -146,7 +146,7 @@ def _validate_plugins(plugins, repo_key: str = "") -> list[str]:
         return []
     try:
         from src.domains.runtime.engine.plugin_state import missing_plugin_names
-        missing = missing_plugin_names(plugins, repo_key=repo_key)
+        missing = missing_plugin_names(plugins)
     except Exception as _e:  # noqa: BLE001 - 校验自身异常按存在处理
         log.warning(f"Chat plugins validation unavailable: {_e}")
         return []
@@ -854,7 +854,7 @@ async def send_message(body: ChatMessage, user: dict = Depends(require_no_sessio
     kind = runtime_execution_kind(_rid)
     if kind != EXEC_MODE_DIRECT:
         # M2 D5：入队 + 前端轮询任务状态（打字机效果降级）
-        return _enqueue_chat(user, conv_id, body.message, repo_key, skill_name, skill_id, gitcode_token, body.image_data, body.video_data, body.plugins)
+        return _enqueue_chat(user, conv_id, body.message, repo_key, skill_name, skill_id, gitcode_token, body.image_data, body.video_data, _plugins)
 
     from src.domains.runtime.engine.executor import stream_chat_agent
     loop = asyncio.get_event_loop()

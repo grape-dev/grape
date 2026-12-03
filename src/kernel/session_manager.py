@@ -802,9 +802,6 @@ def add_message(conversation_id: str, role: str, content: str, task_id: str = ""
     return _im.append_chat_message(conversation_id, role, content, task_id, generate_status, plugins)
 
 
-_MSG_COLS = "id, conversation_id, role, content, created_at, task_id, generate_status, deleted"
-
-
 def _parse_plugins(raw) -> list:
     """JSON 字符串 → 插件名列表；空值/非法值降级空数组（Issue #5462）。"""
     if not raw:

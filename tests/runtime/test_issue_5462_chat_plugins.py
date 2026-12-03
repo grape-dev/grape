@@ -105,3 +105,12 @@ class TestSubmitPluginValidation:
     def test_validate_empty_is_noop(self):
         assert _validate_plugins([], "") == []
         assert _validate_plugins(None, "") == []
+
+    def test_send_enqueue_uses_resolved_plugins(self):
+        # /send 远端/队列分支必须传已解析的 _plugins（缺省回退会话默认），
+        # 不能把原始 body.plugins 直接交给 _enqueue_chat（Issue #5462 复审）。
+        import inspect
+        from src.domains.runtime.routes.chat import send_message
+        src = inspect.getsource(send_message)
+        assert "body.video_data, _plugins)" in src
+        assert "body.video_data, body.plugins)" not in src
