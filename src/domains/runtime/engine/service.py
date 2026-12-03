@@ -7694,6 +7694,15 @@ def finalize_by_stream_end(task_id: str, fallback_text: str = "", exit_code: int
             log.info(f"finalize_by_stream_end: task {task_id} completes with missing handoff "
                      f"(attempt={_miss.get('attempt')}, should_alert={_miss.get('should_alert')}, "
                      f"notified={_sent}, node={_rep.get('node')})")
+            # Issue #5484：完成时点缺交接 → 默认自动补派下游（开关 handoff:auto_compensate）。
+            # 后台线程执行，不阻塞收尾；关闭时只告警不补派。
+            try:
+                from src.domains.runtime import handoff_autocompensate as _hac
+
+                _hac.compensate_after_alert(task, _rep, _miss)
+            except Exception as _ace:  # noqa: BLE001 - 补派失败不影响收尾
+                log.warning(f"finalize_by_stream_end: auto-compensate skipped "
+                            f"task={task_id}: {_ace}")
     except Exception as e:  # noqa: BLE001 - 闸门异常不得阻断正常收尾
         log.warning(f"finalize_by_stream_end: handoff gate skipped task={task_id}: {e}")
     result_text = fallback_text or ""
