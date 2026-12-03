@@ -169,8 +169,9 @@ def test_issue_detail_route_wires_trace_origins():
     body_start = src.index("def get_issue_pipeline_by_id(")
     body_end = src.index("\ndef ", body_start + 10)  # 顶层下一个函数（嵌套 def 有缩进）
     body = src[body_start:body_end]
-    assert "attach_trace_origins(events" in body
-    assert "_load_trace_payloads" in body
+    assert "attach_trace_origins(" in body
+    assert "trace_payload_loader(" in body
+    assert "trace_task_seq_loader(" in body
 
 
 def test_trace_origins_noop_on_empty_input():
@@ -245,3 +246,40 @@ def test_task_loader_failure_is_silent():
 
     attach_trace_origins(events, task_seq_loader=boom)
     assert "origin_event_seq" not in events[0]
+
+
+def test_payload_projection_is_never_overwritten():
+    """对外投影不变（QA #5402 第三轮 F-1）：补查到的原始 payload 文本只用于解析归属，
+    绝不写回 events[].payload——否则 dict 消费者会在留痕行上 `str.get` 崩整条详情。"""
+    from src.api.pipeline_status import attach_trace_origins
+
+    events = [
+        {"seq": 700, "event_type": "agent_execution", "actor": "grape-bot",
+         "payload": {"files": ["a.py"]}},
+        {"seq": 701, "event_type": "runtime_retry", "actor": "grape-runtime",
+         "payload": {"files": []}},
+    ]
+    raw = '{"event_seq": 700, "task_id": "t1", "prior_task_id": "t0", "engine_instance": "i-9"}'
+
+    attach_trace_origins(events, payload_loader=lambda seqs: {701: raw})
+    assert events[1]["payload"] == {"files": []}, "留痕行 payload 被原始列文本覆盖"
+    assert all(isinstance(e.get("payload"), dict) for e in events), "响应内 payload 类型不一致"
+    assert "task_id" not in events[1]["payload"], "原始 payload 字段泄漏到投影"
+    assert events[1]["origin_event_seq"] == 700
+    assert events[1]["is_trace"] is True and events[1]["trace_kind"] == "retry"
+    assert events[0]["retry_count"] == 1
+
+
+def test_both_routes_share_the_same_loaders():
+    """补查闭包只应有一份（QA #5402 第三轮 I-1）：两条路由都注入 pipeline_status 的工厂。"""
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[2]
+    pipe = (root / "src/domains/runtime/routes/pipeline.py").read_text(encoding="utf-8")
+    issues = (root / "src/domains/runtime/routes/issues.py").read_text(encoding="utf-8")
+    body = issues[issues.index("def get_issue_pipeline_by_id("):]
+    body = body[:body.index("\ndef ", 10)]
+    for src in (pipe, body):
+        assert "trace_payload_loader(" in src
+        assert "trace_task_seq_loader(" in src
+        assert "SELECT seq, payload FROM events" not in src, "路由里仍有重复的补查 SQL"

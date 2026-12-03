@@ -177,21 +177,32 @@ check('后端下发 is_trace / trace_kind / trace_marks', () => {
 check('stalled/blocked 能按 task_id 反查原事件', () => {
   assert.ok(/def _trace_task_id\(/.test(PIPELINE_STATUS), '缺少 task_id 解析');
   assert.ok(/task_seq_loader/.test(PIPELINE_STATUS), '缺少 task_id 兜底 loader');
-  const pipe = PIPE_ROUTE.slice(PIPE_ROUTE.indexOf('def _attach_trace_origins('));
-  assert.ok(/task_seq_loader=_load_task_seqs/.test(pipe.slice(0, 2000)), 'pipeline 路由未接 task_id 兜底');
   const issue = ISSUES_ROUTE.slice(ISSUES_ROUTE.indexOf('def get_issue_pipeline_by_id('));
   const body = issue.slice(0, issue.indexOf('\ndef ', 10));
-  assert.ok(/attach_trace_origins\(events, payload_loader=_load_trace_payloads/.test(body),
-    '详情页路由未回填 origin_event_seq');
-  assert.ok(/task_seq_loader=_load_trace_task_seqs/.test(body), '详情页路由未接 task_id 兜底');
+  assert.ok(/attach_trace_origins\(/.test(body), '详情页路由未回填 origin_event_seq');
+  assert.ok(/trace_task_seq_loader\(/.test(body), '详情页路由未接 task_id 兜底');
+  const pipe = PIPE_ROUTE.slice(PIPE_ROUTE.indexOf('def _attach_trace_origins('));
+  assert.ok(/trace_task_seq_loader\(/.test(pipe.slice(0, 2000)), 'pipeline 路由未接 task_id 兜底');
 });
 
 check('补查 cursor 显式关闭（不留资源回收时机不确定）', () => {
-  const pipe = PIPE_ROUTE.slice(PIPE_ROUTE.indexOf('def _attach_trace_origins('));
-  assert.ok(/finally:\s*\n\s*c\.close\(\)/.test(pipe.slice(0, 2000)), 'pipeline 补查 cursor 未在 finally 关闭');
+  const factories = PIPELINE_STATUS.slice(PIPELINE_STATUS.indexOf('def trace_payload_loader('));
+  const body = factories.slice(0, factories.indexOf('def attach_trace_origins('));
+  const closes = body.match(/finally:\s*\n\s*c\.close\(\)/g) || [];
+  assert.strictEqual(closes.length, 2, '两个补查工厂都要在 finally 关闭 cursor');
+});
+
+check('响应行的 payload 投影不被改写（对外契约不变）', () => {
+  const body = PIPELINE_STATUS.slice(PIPELINE_STATUS.indexOf('def attach_trace_origins('),
+                                     PIPELINE_STATUS.indexOf('def is_dedup_leftover_event('));
+  assert.ok(!/\[["']payload["']\]\s*=/.test(body), 'resolver 仍在写回 events[].payload');
+});
+
+check('补查 SQL 只在 pipeline_status 里有一份', () => {
   const issue = ISSUES_ROUTE.slice(ISSUES_ROUTE.indexOf('def get_issue_pipeline_by_id('));
   const body = issue.slice(0, issue.indexOf('\ndef ', 10));
-  assert.ok(/finally:\s*\n\s*_tc\.close\(\)/.test(body), '详情页补查 cursor 未在 finally 关闭');
+  assert.ok(!/SELECT seq, payload FROM events/.test(body), '详情页路由仍有重复补查 SQL');
+  assert.ok(!/SELECT seq, payload FROM events/.test(PIPE_ROUTE), 'pipeline 路由仍有重复补查 SQL');
 });
 
 check('回填函数不再有未使用的 repo_keys 参数', () => {
