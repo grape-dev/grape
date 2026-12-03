@@ -446,6 +446,9 @@ def test_selector_track_has_hard_window_safety_net(monkeypatch):
     monkeypatch.setattr(es, "selector_enqueue_failure_reason", lambda *a, **kw: "")
     monkeypatch.setattr(svc, "_check_pool_selector_reachable", lambda *a, **kw: True)
 
+    # Issue #5360：分类尺子依赖真实候选引擎，空闲引擎存在才判为 unclaimed（可宽限）。
+    _mk_engine(36356, tag="coding")
+
     _mk_task("t_i3635_sel", "queued",
              ago=svc._STALE_QUEUED_HARD_THRESHOLD + 60, pool=None, isid=SID + "-sel")
     with db_lock:

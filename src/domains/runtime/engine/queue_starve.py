@@ -344,6 +344,11 @@ def _append_diag(errors_text: str, diag: str) -> str:
     return f"{_raw}\n{diag}"[:_MAX_ERRORS_TEXT]
 
 
+def append_diag(errors_text: str, diag: str) -> str:
+    """跨模块追加诊断行（Issue #5360 对外公开入口，语义同 _append_diag）。"""
+    return _append_diag(errors_text, diag)
+
+
 def converge_queued_task(cursor, *, task_id: str, final_status: str, text: str,
                          log_scope: str, diag: str = "", commit=None) -> bool:
     """把 `queued` 任务收敛到终态 + 回写关联事件（幂等：仅 `status='queued'` 命中）。

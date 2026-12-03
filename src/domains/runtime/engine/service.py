@@ -1501,6 +1501,23 @@ def _check_pool_selector_reachable(selector: dict, tag: str, repo_key: str = "",
     return False
 
 
+def _classify_selector_unclaimed_reason(c, selector: dict, tag: str, repo_key: str = "",
+                                        task_user_id: int = 0) -> str:
+    """Issue #5360：selector 轨复用 id 轨 ``_classify_unclaimed_reason`` 同一把尺子。
+
+    先按 selector 圈出候选引擎（selector/role/健康/scope/能力与认领同尺），再交给
+    ``_classify_unclaimed_reason`` 分类；调用方仅对 ``unclaimed`` 给宽限，
+    all_busy / capability_mismatch / physically_unreachable 保持既有口径立即判死。
+    Lock contract：调用方已持有 db_lock。
+    """
+    from src.domains.runtime.engine.engine_select import selector_candidate_engines
+    _matched, _ = selector_candidate_engines(
+        selector, tag or "", repo_key=repo_key, user_id=task_user_id)
+    _ids = [m.get("runtime_id") for m in _matched if m.get("runtime_id")]
+    return _classify_unclaimed_reason(
+        c, _ids, tag or "", repo_key=repo_key, task_user_id=task_user_id)
+
+
 def _fail_task_selector(c, task_id: str, reason: str):
     """Issue #1208：selector 任务判死（配置死/瞬时死文案分流，单函数封装）。
 
@@ -9315,7 +9332,6 @@ _UNCLAIMED_GRACE_SECONDS = int(
 _UNCLAIMED_GRACE_ENABLED = (
     os.environ.get("HEALTH_STALE_QUEUED_GRACE_ENABLED", "1").strip().lower()
     not in ("0", "false", "off", "no"))
-_GRACE_ERRORS_MAX = 8000
 
 _UNCLAIMED_GRACE_EXHAUSTED_NOTE = (
     "已复查同会话占槽与 claimer 可认领性并延长一次宽限，宽限用尽仍未被认领（Issue #5360）")
@@ -9355,8 +9371,8 @@ def _grant_unclaimed_grace(c, task_id: str, track: str, errors_text: str) -> boo
              f"claimer 可认领性（存在空闲引擎），延长 {_UNCLAIMED_GRACE_SECONDS}s 宽限并"
              f"主动触发 claim 拉取（Issue #5360）")
     try:
-        from src.domains.runtime.engine.queue_starve import _append_diag
-        _new = _append_diag(errors_text, _note)[:_GRACE_ERRORS_MAX]
+        from src.domains.runtime.engine.queue_starve import append_diag
+        _new = append_diag(errors_text, _note)
         c.execute("UPDATE agent_tasks SET errors=? WHERE id=? AND status='queued'",
                   (_new, task_id))
         if c.rowcount <= 0:
@@ -9578,17 +9594,29 @@ def _check_stale_queued_tasks():
                     if not _reason or _reachable:
                         if not _sel_hard_expired:
                             continue
-                        # Issue #5360：selector 池可达（存在空闲引擎）但无人认领 →
-                        # 判死前给一次宽限并主动触发 claim 拉取；宽限用尽才判死。
+                        # Issue #5360：selector 轨复用 id 轨同一把 _classify_unclaimed_reason
+                        # 尺子。仅 unclaimed（存在空闲引擎但无人拉取）给一次宽限并主动触发
+                        # claim 拉取；all_busy/capability_mismatch/physically_unreachable
+                        # 保持既有口径立即判死，不宽限。
+                        _gd = "disabled"
                         if _reachable:
-                            _gd = _unclaimed_grace_decision(c, tid, "selector")
-                            if _gd in ("granted", "waiting"):
-                                continue
-                            if _gd == "exhausted":
-                                _fail_task_selector(
-                                    c, tid, _selector_hard_reason + "；"
-                                    + _UNCLAIMED_GRACE_EXHAUSTED_NOTE)
-                                continue
+                            try:
+                                _sel_bucket = _classify_selector_unclaimed_reason(
+                                    c, _sel, task_tag or "", repo_key=task_repo or "",
+                                    task_user_id=task_uid or 0)
+                            except Exception as _bs:
+                                log.warning(f"_check_stale_queued_tasks: selector bucket "
+                                            f"failed for {tid}: {_bs}")
+                                _sel_bucket = ""
+                            if _sel_bucket == "unclaimed":
+                                _gd = _unclaimed_grace_decision(c, tid, "selector")
+                                if _gd in ("granted", "waiting"):
+                                    continue
+                        if _gd == "exhausted":
+                            _fail_task_selector(
+                                c, tid, _selector_hard_reason + "；"
+                                + _UNCLAIMED_GRACE_EXHAUSTED_NOTE)
+                            continue
                         _fail_task_selector(c, tid, _selector_hard_reason)
                         continue
                     _fail_task_selector(c, tid, _reason)
