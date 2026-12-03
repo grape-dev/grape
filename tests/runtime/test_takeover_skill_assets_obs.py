@@ -240,3 +240,70 @@ def test_zip_url_only_assets_are_marked_unverified(monkeypatch):
     assert assets["references_verified"] is False
     assert "skill_references_unverified" in warnings
     assert "skill_obs_read_failed" in warnings
+
+
+def _zip_custom(entries: list[tuple[str, bytes]]) -> bytes:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        for name, payload in entries:
+            zf.writestr(name, payload)
+    return buf.getvalue()
+
+
+def test_oversized_file_is_skipped_with_stable_code(monkeypatch):
+    """CS8-02：单文件超上限 → 跳过该文件并亮 skill_files_skipped（不得整包丢）。"""
+    import src.domains.runtime.storage as storage_mod
+    payload = _zip_custom([("qa-cli/SKILL.md", b"# ok\n"),
+                           ("qa-cli/big.md", b"x" * 40)])
+    monkeypatch.setattr(storage_mod, "get_skill_storage",
+                        lambda: _FileStorage(payload=payload))
+    monkeypatch.setattr(takeover, "SKILL_FILE_MAX_BYTES", 20)
+    warnings = []
+    task = {"skill": "qa-cli",
+            "skill_files": json.dumps({"qa-cli": {"__obs_key__": "skills/qa-cli/qa-cli.zip"}})}
+    assets = takeover._skill_assets(task, {"id": "u1"}, warnings)
+    assert "skill_files_skipped" in warnings, warnings
+    assert "qa-cli/big.md" not in assets["files"]
+    assert assets["files"]["qa-cli/SKILL.md"] == "# ok\n"
+
+
+def test_budget_exhaustion_truncates_remaining_entries(monkeypatch):
+    """CS8-02：总字节预算耗尽 → 后续条目截断并亮 skill_files_truncated。"""
+    import src.domains.runtime.storage as storage_mod
+    payload = _zip_custom([("qa-cli/SKILL.md", b"# ok\n")])
+    monkeypatch.setattr(storage_mod, "get_skill_storage",
+                        lambda: _FileStorage(payload=payload))
+    monkeypatch.setattr(takeover, "SKILL_TOTAL_BYTES_BUDGET", 4)
+    warnings = []
+    task = {"skill": "qa-cli",
+            "skill_files": json.dumps({"qa-cli": {"__obs_key__": "skills/qa-cli/qa-cli.zip"}})}
+    assets = takeover._skill_assets(task, {"id": "u1"}, warnings)
+    assert "skill_files_truncated" in warnings, warnings
+    assert assets["files"] == {}
+
+
+def test_non_utf8_entry_is_skipped(monkeypatch):
+    """CS8-02：非 UTF-8 条目解码失败 → 跳过并亮 skill_files_skipped（不炸整包）。"""
+    import src.domains.runtime.storage as storage_mod
+    payload = _zip_custom([("qa-cli/SKILL.md", b"# ok\n"),
+                           ("qa-cli/bin.dat", b"\xff\xfe\x00\x01")])
+    monkeypatch.setattr(storage_mod, "get_skill_storage",
+                        lambda: _FileStorage(payload=payload))
+    warnings = []
+    task = {"skill": "qa-cli",
+            "skill_files": json.dumps({"qa-cli": {"__obs_key__": "skills/qa-cli/qa-cli.zip"}})}
+    assets = takeover._skill_assets(task, {"id": "u1"}, warnings)
+    assert "skill_files_skipped" in warnings, warnings
+    assert "qa-cli/bin.dat" not in assets["files"]
+    assert assets["files"]["qa-cli/SKILL.md"] == "# ok\n"
+
+
+def test_inline_payload_parse_failure_is_logged_and_falls_through(monkeypatch):
+    """CS3-07 整改：内联包 JSON 坏了要 warning + 稳定 code，并继续走后续链路。"""
+    warnings = []
+    task = {"skill": "qa-cli", "skill_files": "{not-json"}
+    assets = takeover._skill_assets(task, {"id": "u1"}, warnings)
+    assert "skill_files_parse_failed" in warnings, warnings
+    # 后续平台链路查库：技能不存在（本用例没建表数据）→ 明确告警而非静默空壳
+    assert assets["mode"] == "none"
+    assert "skill_not_found" in warnings or "skill_assets_error" in warnings, warnings
