@@ -553,7 +553,8 @@ jobs:
         # without a CI step the verdict matrix, read-only side-effect assertions,
         # alert windowing and the new detector would only run locally.
         run: |
-          python -m pytest -q tests/runtime/test_handoff_guard.py \
+          python -m pytest -q tests/runtime/test_handoff_scene_recommend.py \
+                            tests/runtime/test_handoff_guard.py \
                             tests/runtime/test_handoff_complete_endpoint.py \
                             tests/kernel/test_handoff_metrics.py \
                             tests/mgmt/test_patrol_no_handoff.py \

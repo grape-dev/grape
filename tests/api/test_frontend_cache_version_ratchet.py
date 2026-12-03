@@ -19,9 +19,11 @@ APP = Path(__file__).resolve().parent.parent.parent / "src" / "api" / "frontend"
 # 页面 → {模块: 冻结版本}（2026-11-13 缓存版本回填/统一后快照）
 FROZEN = {
     'index.html': {
+        '.min.css': '1',
+        '.min.js': '1',
         'account-view.js': '72',
         'agent-view.js': '55',
-        'all-views.css': '131',
+        'all-views.css': '147',
         'api.js': '46',
         'app.css': '12',
         'app.js': '351',
@@ -31,16 +33,20 @@ FROZEN = {
         'browser-check.js': '1',
         'chat-view.js': '66',
         'dashboard-view.js': '115',
-        'repo-search.js': '1',
         'deeplink.js': '1',
+        'echarts.min.js': '1',
         'event-view.js': '73',
+        'faro-web-sdk.iife.js': '1',
+        'faro-web-tracing.iife.js': '1',
         'faro.js': '9',
         'feedback-dialog.js': '50',
         'host-status.js': '1',
         'im-channel.js': '58',
         'issues-view.js': '88',
+        'jquery.min.js': '1',
         'knowledge-view.js': '49',
         'login-view.js': '2',
+        'marked.min.js': '1',
         'my-feedback-detail.js': '53',
         'my-feedback.js': '53',
         'oauth-buttons.js': '2',
@@ -51,12 +57,15 @@ FROZEN = {
         'platform-icons.js': '2',
         'plugins.js': '58',
         'pwd-blocklist.js': '3',
+        'qrcode.min.js': '1',
+        'repo-search.js': '1',
         'repos-view.js': '77',
         'runtimes-view.js': '106',
         'sandbox-view.js': '17',
         'scene-market.js': '64',
-        'skills-view.js': '69',
+        'skills-view.js': '102',
         'tokens.css': '2',
+        'vue.global.prod.min.js': '1',
         'worker-name.js': '2',
     },
     'admin.html': {
@@ -71,14 +80,14 @@ FROZEN = {
         'auth.css': '1',
         'auth.js': '8',
         'pwd-blocklist.js': '3',
-        'register-view.js': '1',
+        'register-view.js': '3',
     },
     'forgot.html': {
         'api.js': '46',
         'app.css': '11',
         'auth.css': '1',
         'auth.js': '8',
-        'forgot-view.js': '3',
+        'forgot-view.js': '5',
         'pwd-blocklist.js': '3',
     },
 }
@@ -167,7 +176,7 @@ def test_register_and_forgot_agree():
 # （版本, 指纹）对与上方 FROZEN（同一次提交）。
 
 # all-views.css 与其源的（页面版本, 内容指纹）配对登记
-ALL_VIEWS = ('131', '17132c843292f297')
+ALL_VIEWS = ('147', '2efca57110d0d0d6')
 
 # admin 三件：AdminView.vue（非 scoped，样式走 admin-view.css）+ 只被 admin chunk
 # 引用的 AdminChannels/AdminPlatforms（其 CSS 并入 admin-view.css，不进 all-views）

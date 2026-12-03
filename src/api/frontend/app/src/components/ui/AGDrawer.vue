@@ -3,7 +3,7 @@
     <Transition name="a-drawer">
       <div v-if="open" class="a-drawer__mask" @click.self="closeOnMask && $emit('close')">
         <div
-          :class="['a-drawer', wide && 'a-drawer--wide']"
+          :class="['a-drawer', wide && 'a-drawer--wide', xwide && 'a-drawer--xwide']"
           role="dialog"
           aria-modal="true"
         >
@@ -34,6 +34,8 @@ defineProps({
   subtitle: { type: String, default: '' },
   // 宽抽屉：560px；默认 480px。长表单用宽档
   wide: { type: Boolean, default: false },
+  // 超宽档（900px）：字段多、需要行内左右分栏的编辑表单
+  xwide: { type: Boolean, default: false },
   // 点遮罩是否关闭：表单类抽屉默认关掉（防误点丢已填内容），只允许 ✕/取消关闭
   closeOnMask: { type: Boolean, default: false },
 })
@@ -63,6 +65,10 @@ defineEmits(['close'])
 }
 .a-drawer--wide {
   width: 560px;
+}
+.a-drawer--xwide {
+  width: min(94vw, 900px);
+  max-width: 94vw;
 }
 .a-drawer__head {
   display: flex;
