@@ -156,9 +156,14 @@ Issue 对象字段：
 > `issues events`（total）同口径同源；VCS 兜底分支不再硬编码 `events_count=0/events=[]`——
 > 本地存在该 number 的事件时收窄重查回填真实条数与事件（无事件才为 0）。DB 聚合读失败
 > 经收窄重查仍失败时，响应携带 `events_read_error: true` 可区分标识（不伪装成「0 条」假阴性）。
-> **seq 来源标注**：`events[]` 条目带 `seq_source: "live"`（本部署 events 表全局单调序号，
-> 与 `events list/detail` 同一序列，可按 seq 精确互查）；`pipeline.segments[]` 带
-> `seq_source: "live"`（events 表重构）或 `"archive"`（event.json 档案，另属一个序列域，不得与本地 seq 混淆）。
+> **seq 来源 / 读数时点（Issue #4162 / #5378）**：`events[]` 条目带 `seq_source: "live"`（本部署
+> events 表全局单调序号，与 `events list/detail` 同一序列，可按 seq 精确互查）。顶层另带
+> `seq_source`（stage/owner_agent/events 的 live 读数域）、`seq_sources`（pipeline 参与域）、
+> `as_of`（读数时点）与 `latest_seq`（live 域最新事件序号）。`pipeline.segments[]` 保留各自
+> `seq_source: "live"`（events 表重构）或 `"archive"`（event.json 档案，另属一个序列域，不得与
+> 本地 seq 混淆）；live 与 archive 并存时默认跨域合并（`pipeline.seq_source=merged`），不再
+> archive 短路。可用 query `seq_domain=auto|live|archive|merged` 显式选择读数域；读数域未包含
+> 最新 live 事件时 `seq_domain_mismatch=true`，原因见 `seq_domain_mismatch_reasons`。
 
 > **404 语义区分与兜底解析（Issue #667）**：内部三表（issue/issue_state/events）未命中时，服务端按
 > `owner/repo + number` 调 VCS API 核实 Issue 存在性：存在 → 自动补建内部需求卡行并正常返回
@@ -200,9 +205,17 @@ Issue 对象字段：
 | `issue` | object | 关联 Issue（number） |
 | `summary` | string | pipeline 汇总 |
 | `status` | string | 终态 |
-| `segments` | Segment[] | 分段链（seq/agent/event_type/status/runtime/skill/output） |
+| `segments` | Segment[] | 分段链（seq/agent/event_type/status/runtime/skill/output）；每段带 `seq_source`（live/archive） |
+| `seq_source` | string | 读数域：`live` / `archive` / `merged`（Issue #5378） |
+| `seq_sources` | string[] | 参与读数的域（如 `["archive","live"]`，Issue #5378） |
+| `as_of` | string | 本次读数时点（UTC ISO，Issue #5378） |
+| `latest_seq` | int\|null | 所读域最新序号（merged 取 live 最新，Issue #5378） |
+| `live_latest_seq` / `archive_latest_seq` | int\|null | 两域各自最新序号，供跨域对账（Issue #5378） |
+| `seq_domain_mismatch` | bool | 读数域未包含最新 live 事件（如 archive-only 而 live 有新事件，Issue #5378） |
+| `seq_domain_mismatch_reasons` | string[] | 显式原因枚举（Issue #5378） |
 
-> 无 event.json 档案时降级由 `events` 表重构（summary/status 降级）。
+> Issue #5378：live 与 archive 并存时默认跨域合并（`seq_source=merged`，各段保留 `seq_source`），
+> 不再 archive 短路覆盖 live；无 live 事件时降级 archive，无档案时由 `events` 表重构。
 
 ---
 
@@ -244,6 +257,13 @@ Issue 对象字段：
 > 200 + `events_read_error: true`（`segments` 可能为空，语义是「读不到」而非
 > 「Issue 不存在」）；archive 档案段的 `seq_source=archive` 仍照常下发。
 
+> **Issue #5378：读数域 + 读数时点**——顶层新增 `seq_source`（`live`/`archive`/`merged`）、
+> `seq_sources`、`as_of`、`latest_seq`、`live_latest_seq`/`archive_latest_seq`；`segments[]`
+> 各自保留 `seq_source`。live 与 archive 并存时默认跨域合并，不再 archive 短路覆盖 live；
+> 可用 query `seq_domain=auto|live|archive|merged` 显式选择。读数域未包含最新 live 事件时
+> `seq_domain_mismatch=true`，原因见 `seq_domain_mismatch_reasons`（与 #4902 completion
+> `mismatch` 分字段，语义不混用）。
+
 `segments[].output`：
 
 | 字段 | 类型 | 说明 |
@@ -266,7 +286,9 @@ Issue 对象字段：
 
 > 典型场景：SRE（末节点）执行完成后需求进入 `pending_review` 待人工确认，此时顶层 `status=completed` 仅表示事件执行结束，`review_status=pending_review` 才表示需求仍等待人审/发布（真实样本 #428）。旧字段语义与结构不变，新增字段均为可选，旧客户端无破坏；摘要仅含脱敏 conclusion，不透出受限日志与凭据。
 
-> 优先读 event.json 档案；无档案时降级由 `events` 重构。
+> Issue #5378：live（events 表）与 archive（event.json 档案）并存时默认跨域合并
+> （`seq_source=merged`，各段保留 `seq_source`），不再 archive 短路；可用 `seq_domain` 显式
+> 选择单域。无 live 事件时降级 archive，无档案时由 `events` 重构。
 
 ---
 
@@ -707,9 +729,14 @@ Issue 对象字段：
 > `issues events`（total）同口径同源；VCS 兜底分支不再硬编码 `events_count=0/events=[]`——
 > 本地存在该 number 的事件时收窄重查回填真实条数与事件（无事件才为 0）。DB 聚合读失败
 > 经收窄重查仍失败时，响应携带 `events_read_error: true` 可区分标识（不伪装成「0 条」假阴性）。
-> **seq 来源标注**：`events[]` 条目带 `seq_source: "live"`（本部署 events 表全局单调序号，
-> 与 `events list/detail` 同一序列，可按 seq 精确互查）；`pipeline.segments[]` 带
-> `seq_source: "live"`（events 表重构）或 `"archive"`（event.json 档案，另属一个序列域，不得与本地 seq 混淆）。
+> **seq 来源 / 读数时点（Issue #4162 / #5378）**：`events[]` 条目带 `seq_source: "live"`（本部署
+> events 表全局单调序号，与 `events list/detail` 同一序列，可按 seq 精确互查）。顶层另带
+> `seq_source`（stage/owner_agent/events 的 live 读数域）、`seq_sources`（pipeline 参与域）、
+> `as_of`（读数时点）与 `latest_seq`（live 域最新事件序号）。`pipeline.segments[]` 保留各自
+> `seq_source: "live"`（events 表重构）或 `"archive"`（event.json 档案，另属一个序列域，不得与
+> 本地 seq 混淆）；live 与 archive 并存时默认跨域合并（`pipeline.seq_source=merged`），不再
+> archive 短路。可用 query `seq_domain=auto|live|archive|merged` 显式选择读数域；读数域未包含
+> 最新 live 事件时 `seq_domain_mismatch=true`，原因见 `seq_domain_mismatch_reasons`。
 
 > **404 语义区分与兜底解析（Issue #667）**：内部三表（issue/issue_state/events）未命中时，服务端按
 > `owner/repo + number` 调 VCS API 核实 Issue 存在性：存在 → 自动补建内部需求卡行并正常返回
@@ -751,9 +778,17 @@ Issue 对象字段：
 | `issue` | object | 关联 Issue（number） |
 | `summary` | string | pipeline 汇总 |
 | `status` | string | 终态 |
-| `segments` | Segment[] | 分段链（seq/agent/event_type/status/runtime/skill/output） |
+| `segments` | Segment[] | 分段链（seq/agent/event_type/status/runtime/skill/output）；每段带 `seq_source`（live/archive） |
+| `seq_source` | string | 读数域：`live` / `archive` / `merged`（Issue #5378） |
+| `seq_sources` | string[] | 参与读数的域（如 `["archive","live"]`，Issue #5378） |
+| `as_of` | string | 本次读数时点（UTC ISO，Issue #5378） |
+| `latest_seq` | int\|null | 所读域最新序号（merged 取 live 最新，Issue #5378） |
+| `live_latest_seq` / `archive_latest_seq` | int\|null | 两域各自最新序号，供跨域对账（Issue #5378） |
+| `seq_domain_mismatch` | bool | 读数域未包含最新 live 事件（如 archive-only 而 live 有新事件，Issue #5378） |
+| `seq_domain_mismatch_reasons` | string[] | 显式原因枚举（Issue #5378） |
 
-> 无 event.json 档案时降级由 `events` 表重构（summary/status 降级）。
+> Issue #5378：live 与 archive 并存时默认跨域合并（`seq_source=merged`，各段保留 `seq_source`），
+> 不再 archive 短路覆盖 live；无 live 事件时降级 archive，无档案时由 `events` 表重构。
 
 ---
 
@@ -795,6 +830,13 @@ Issue 对象字段：
 > 200 + `events_read_error: true`（`segments` 可能为空，语义是「读不到」而非
 > 「Issue 不存在」）；archive 档案段的 `seq_source=archive` 仍照常下发。
 
+> **Issue #5378：读数域 + 读数时点**——顶层新增 `seq_source`（`live`/`archive`/`merged`）、
+> `seq_sources`、`as_of`、`latest_seq`、`live_latest_seq`/`archive_latest_seq`；`segments[]`
+> 各自保留 `seq_source`。live 与 archive 并存时默认跨域合并，不再 archive 短路覆盖 live；
+> 可用 query `seq_domain=auto|live|archive|merged` 显式选择。读数域未包含最新 live 事件时
+> `seq_domain_mismatch=true`，原因见 `seq_domain_mismatch_reasons`（与 #4902 completion
+> `mismatch` 分字段，语义不混用）。
+
 `segments[].output`：
 
 | 字段 | 类型 | 说明 |
@@ -817,7 +859,9 @@ Issue 对象字段：
 
 > 典型场景：SRE（末节点）执行完成后需求进入 `pending_review` 待人工确认，此时顶层 `status=completed` 仅表示事件执行结束，`review_status=pending_review` 才表示需求仍等待人审/发布（真实样本 #428）。旧字段语义与结构不变，新增字段均为可选，旧客户端无破坏；摘要仅含脱敏 conclusion，不透出受限日志与凭据。
 
-> 优先读 event.json 档案；无档案时降级由 `events` 重构。
+> Issue #5378：live（events 表）与 archive（event.json 档案）并存时默认跨域合并
+> （`seq_source=merged`，各段保留 `seq_source`），不再 archive 短路；可用 `seq_domain` 显式
+> 选择单域。无 live 事件时降级 archive，无档案时由 `events` 重构。
 
 ---
 
