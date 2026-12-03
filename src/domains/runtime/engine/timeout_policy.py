@@ -12,7 +12,7 @@
 - 无进展 stale 阈值 ``stale_window``（默认 3× 心跳周期 = 90s）。
 
 分档（standard 1× / long 2× / xlong 3× / max 4×）由 skill / agent_type 兜底 / 场景 / 全局优先级解析；
-默认口径与 Task-Timeout 文档一致：coding=7200（max）、其余 agent=3600（long），
+默认口径见 docs/issue-516/spec.md：coding=7200（max）、其余 agent=3600（long），
 自定义 skill 名未命中映射表时按 agent_type 兜底，不再静默落到 standard=1800。
 所有数值都允许任务级 env 显式覆盖（手动调参最高优先，且不再重复乘档位）。
 配置文件复用 ``task_timeout.load_timeout_config``（坏配置静默回落默认）。
@@ -46,9 +46,12 @@ TIER_MULTIPLIERS: Dict[str, float] = {
     "max": 4.0,
 }
 
-#: skill → 档位默认映射（skill 覆盖最高优先级；未命中走 agent_type 兜底/场景/全局）。
-#: 默认值口径（Task-Timeout 文档）：coding=7200（max），其余 agent=3600（long）。
-SKILL_TIERS: Dict[str, str] = {
+#: skill 名 → 档位映射（命中即最高优先，覆盖场景/仓库配置与 agent_type 兜底）。
+#: 优先级全貌见 ``resolve_tier`` docstring；任务级显式 env 仍在其上。
+#: 数值口径见 docs/issue-516/spec.md：coding=7200（max），其余 agent=3600（long）。
+#: 与 AGENT_TIER_DEFAULTS 共用同一份表，新增/调整只改这里，避免 skill 命中与
+#: agent_type 兜底两套口径分叉（历史和故障形态就是两处各改一半）。
+_NAME_TIER_DEFAULTS: Dict[str, str] = {
     "coding": "max",
     "coding-cli": "max",
     "coding-cli-1": "max",
@@ -64,22 +67,9 @@ SKILL_TIERS: Dict[str, str] = {
     "vod-cli": "long",
 }
 
-#: agent_type → 档位兜底（skill 名未命中映射表时使用，如自定义 skill
-#: ``atomic-pr-qa`` / ``coding-mattpocock``）。保持与 SKILL_TIERS 同口径：
-#: coding=7200（max），其余 agent=3600（long）。显式 per_skill_tier / 场景 /
-#: 仓库配置与任务级 env 仍在更高优先级，不受本兜底影响。
-AGENT_TIER_DEFAULTS: Dict[str, str] = {
-    "coding": "max",
-    "coding-cli": "max",
-    "coding-cli-1": "max",
-    "qa": "long",
-    "qa-cli": "long",
-    "sre": "long",
-    "vod": "long",
-    "vod-cli": "long",
-    "issue": "long",
-    "issue-cli": "long",
-}
+#: 单一来源的两个视图：skill 名命中 / 自定义 skill 未命中时的 agent_type 兜底。
+SKILL_TIERS = _NAME_TIER_DEFAULTS
+AGENT_TIER_DEFAULTS = _NAME_TIER_DEFAULTS
 
 #: 任务级 env 键（显式手动调参，最高优先）。
 _ENV_SILENT_WINDOW = "AGENT_SILENT_WINDOW"
@@ -165,7 +155,10 @@ def resolve_tier(task: Optional[Dict[str, Any]] = None,
         except Exception:
             cfg = {}
 
-    v = normalize_tier(tenv.get(_ENV_TIER) or proc_env.get(_ENV_TIER))
+    # 只有任务级 env 在此最高优先；进程级 env 是部署默认值，必须排在
+    # skill/场景/仓库/agent_type 之后（见下方兜底），否则部署一旦设了
+    # RUNTIME_TIMEOUT_TIER，coding=7200 等映射会被整批旁路。
+    v = normalize_tier(tenv.get(_ENV_TIER))
     if v:
         return v, "task-env"
 
