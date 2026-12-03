@@ -22,6 +22,7 @@ const vm = require('vm');
 
 const ROOT = path.resolve(__dirname, '../..');
 const read = (p) => fs.readFileSync(path.join(ROOT, p), 'utf8');
+const KERNEL = read('src/kernel/system_trace_events.py'); // 清单唯一口径
 
 const ISSUES = read('src/api/frontend/app/src/views/IssuesView.vue');
 const EVENT = read('src/api/frontend/app/src/views/EventView.vue');
@@ -160,8 +161,10 @@ check('新增词条 zh/en 双包齐备', () => {
 
 // ── 5. 后端契约 ──
 check('节点状态聚合排除系统留痕事件', () => {
-  assert.ok(/SYSTEM_TRACE_EVENT_TYPES = \("runtime_retry", "runtime_stalled", "runtime_blocked"\)/.test(PIPELINE_STATUS));
-  assert.ok(/def is_system_trace_event\(/.test(PIPELINE_STATUS));
+  // 清单与判定本体在 kernel（唯一口径），业务层只引用
+  assert.ok(/SYSTEM_TRACE_EVENT_TYPES = \("runtime_retry", "runtime_stalled", "runtime_blocked"\)/.test(KERNEL));
+  assert.ok(/def is_system_trace_event\(/.test(KERNEL));
+  assert.ok(/from src\.kernel\.system_trace_events import/.test(PIPELINE_STATUS), '未从 kernel 引用口径');
   const agg = PIPELINE_STATUS.slice(PIPELINE_STATUS.indexOf('events_by_agent = {}'));
   assert.ok(/and not is_system_trace_event\(e\)/.test(agg.slice(0, 900)), '节点聚合仍会吃留痕行');
 });
@@ -171,7 +174,7 @@ check('后端下发 is_trace / trace_kind / trace_marks', () => {
   ['is_trace', 'trace_kind', 'trace_marks', 'origin_event_seq', 'retry_count'].forEach((f) => {
     assert.ok(new RegExp('\\b' + f + '\\b').test(PIPELINE_STATUS), '未下发 ' + f);
   });
-  assert.ok(/TRACE_KIND_BY_EVENT_TYPE = \{/.test(PIPELINE_STATUS), '缺少留痕种类单一来源');
+  assert.ok(/TRACE_KIND_BY_EVENT_TYPE = \{/.test(KERNEL), '缺少留痕种类单一来源');
 });
 
 check('stalled/blocked 能按 task_id 反查原事件', () => {
@@ -179,10 +182,9 @@ check('stalled/blocked 能按 task_id 反查原事件', () => {
   assert.ok(/FROM agent_tasks WHERE id IN/.test(PIPELINE_STATUS), '缺少 task_id 反查');
   const issue = ISSUES_ROUTE.slice(ISSUES_ROUTE.indexOf('def get_issue_pipeline_by_id('));
   const body = issue.slice(0, issue.indexOf('\ndef ', 10));
-  assert.ok(/attach_trace_origins\(/.test(body), '详情页路由未回填 origin_event_seq');
-  assert.ok(/trace_origin_resolver\(/.test(body), '详情页路由未接统一解析器');
+  assert.ok(/attach_trace_origins_for\(/.test(body), '详情页路由未回填 origin_event_seq');
   const pipe = PIPE_ROUTE.slice(PIPE_ROUTE.indexOf('def _attach_trace_origins('));
-  assert.ok(/trace_origin_resolver\(/.test(pipe.slice(0, 2000)), 'pipeline 路由未接统一解析器');
+  assert.ok(/attach_trace_origins_for\(/.test(pipe.slice(0, 2000)), 'pipeline 路由未接统一装配入口');
 });
 
 check('补查只抢一次锁且 cursor 显式关闭', () => {
