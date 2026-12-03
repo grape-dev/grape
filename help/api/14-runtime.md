@@ -182,8 +182,9 @@
 ```
 ---
 
-## GET /api/version-gate（operation_id=version_gate_get） — 客户端版本闸门（只读）
+## GET /api/version-gate — 客户端版本闸门（只读）
 > scope（x-token-scope）：**user_only**（`grape_` API Key / JWT）
+> operation_id：`version_gate_get`
 
 > 用途：`grape-dsh` / `grape-kit` 启动时取「建议升级 / 必须升级」门限，判定在客户端做。
 > 门限真源是运行域 meta（`version_gate:<service>:recommend_min_version` / `required_min_version`），

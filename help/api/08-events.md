@@ -168,8 +168,9 @@ Event 字段：`seq / repo_key / issue_id / event_type / source / agent_type / t
 | CLI | `grape events chat task stream --task_id {task_id}`（SSE） |
 ---
 
-## POST /api/track/collect（operation_id=track_collect） — 上报埋点批次（认证通道）
+## POST /api/track/collect — 上报埋点批次（认证通道）
 > scope（x-token-scope）：**user_only**（`grape_` API Key / JWT；`tk_` 会话 token → 403 `TOKEN_TYPE_NOT_ALLOWED`）
+> operation_id：`track_collect`
 
 > 调用方：grape-dsh / grape-kit / WebUI 的埋点上报。事件目录在服务端（未登记事件整批拒收），
 > 客户端不得自造事件名；`feedback.*` / `machine.*` 只允许枚举与布尔 props。
@@ -180,8 +181,9 @@ Event 字段：`seq / repo_key / issue_id / event_type / source / agent_type / t
 | 去重 | 同一 `event_id` 重复上报由 `INSERT IGNORE` 吞掉，`accepted` 仍计客户端视角已接收 |
 | 事件名 | 取 `src/domains/insight/track/catalog.py` 的 `EVENT_CATALOG`（如 `config.save`、`sys.heartbeat`、`ui.error`） |
 
-## POST /api/track/device-token（operation_id=track_device_token） — 为设备换取匿名上报令牌
+## POST /api/track/device-token — 为设备换取匿名上报令牌
 > scope（x-token-scope）：**user_only**（`grape_` API Key / JWT）
+> operation_id：`track_device_token`
 
 > 用途：客户端先换取令牌，再用它走 `/api/track/collect-anon`（匿名通道只收 pageview 与心跳）。
 
