@@ -27,6 +27,12 @@ jobs:
           pip install -e ".[all,dev]"
       - name: make lint (import / F821 / duplicate-defs / F811 / async-blocking)
         run: make lint
+      - name: Worktree session refs and stale registration regression
+        # Session gitdir object visibility, stale worktree registration, and
+        # missing baseline refs otherwise surface only on worker hosts.
+        run: |
+          python -m pytest -q tests/runtime/test_issue_5284_session_gitdir_alternates.py \
+            tests/runtime/test_issue_5359_missing_registered_worktree.py
       - name: Organization frontend source-level regression (tests/js)
         # PR #2337 QA I-1：组织下派/分支选择等源级断言此前只在本地跑，CI 无入口。
         # 仅登记本 PR 相关套件，避免把既有基线红的全量 tests/js 拖进 CI。

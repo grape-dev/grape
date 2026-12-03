@@ -134,6 +134,22 @@ class TestWorkerPackageManifest:
         with pytest.raises(RuntimeError):
             wp.assert_worker_import_coverage(manifest=["src/__init__.py"])
 
+    def test_manifest_covers_contracts_wiring(self):
+        """Issue #4484（承 #4218）：守卫钩子内端口自愈的入口模块必须随包下发。
+
+        守卫进程懒加载 ``src.api.contracts_wiring`` 来绑定 pipeline 端口，漏列时
+        钩子恒 cannot-verify，默认 fail-closed 会阻断全部 ``grape git push``。
+        """
+        from src.kernel import worker_package as wp
+
+        assert "src/api/contracts_wiring.py" in wp.MANIFEST
+        assert "src.api.contracts_wiring" in wp.WORKER_REQUIRED_IMPORTS
+        # 缺该条目时打包期 fail-fast 必须报错（不能等运行期 ModuleNotFoundError）。
+        with pytest.raises(RuntimeError, match="contracts_wiring"):
+            wp.assert_worker_import_coverage(
+                manifest=[m for m in wp.MANIFEST if m != "src/api/contracts_wiring.py"])
+        wp.assert_worker_import_coverage()
+
 
 class TestRequireCardAttribution:
     def test_card_resolution_failure_keeps_port_and_cause(self, monkeypatch):

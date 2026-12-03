@@ -16670,7 +16670,7 @@
           "scenes"
         ],
         "summary": "Apply market scene",
-        "description": "Applies a market scene to the repo-level pipeline scene. Idempotent per market_scene_id + repo_key. Issue weekly-09: scene_id is a fresh custom-{uuid} per application so multiple users can apply the same template independently; display_name is user-editable (falls back to template display_name).",
+        "description": "Applies a market scene to the repo-level pipeline scene. Each application creates an independent repo-scoped scene with a fresh scene_id, so the same template can be applied multiple times in the same repo; only a duplicate scene name in the same repo returns 409. Scene names are owner-editable (falling back to the template display_name).",
         "operationId": "scenes_market_apply",
         "parameters": [
           {
