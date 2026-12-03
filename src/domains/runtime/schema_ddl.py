@@ -251,7 +251,8 @@ CREATE TABLE IF NOT EXISTS chat_messages (
     created_at TEXT DEFAULT (datetime('now')),
     task_id TEXT,
     generate_status INTEGER DEFAULT NULL,
-    deleted INTEGER DEFAULT 0
+    deleted INTEGER DEFAULT 0,
+    plugins TEXT DEFAULT ''
 )
 """
 

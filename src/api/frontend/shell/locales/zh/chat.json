@@ -227,7 +227,15 @@
     "clear": "清除全部",
     "source_installed": "已安装",
     "source_market": "市场",
-    "degraded_hint": "清单可能含未安装插件"
+    "degraded_hint": "清单可能含未安装插件",
+    "search_placeholder": "搜索插件",
+    "no_match": "没有匹配的插件",
+    "group_installed": "已安装",
+    "group_official": "官方",
+    "group_repo": "仓库",
+    "group_user": "个人",
+    "set_default": "设为会话默认",
+    "install_guide": "所选包含未安装插件，请先在插件市场安装"
   },
   "engine": {
     "unavailable": "该引擎当前不可用，请选择在线引擎",
