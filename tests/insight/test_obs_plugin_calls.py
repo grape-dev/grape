@@ -250,6 +250,11 @@ def test_route_detail_audit_fields_redaction_filters_pagination():
         r = cli.get("/api/obs/plugin-calls", params={"duration_min": 1000})
         assert r.json()["total"] == 1
         assert r.json()["items"][0]["task_id"] == "t_5516c"
+        # 时间窗过滤：since 只留最近 45 分钟（t_5516c），until 只留 90 分钟前以前（a+b）
+        r = cli.get("/api/obs/plugin-calls", params={"since": _iso(NOW - timedelta(minutes=45))})
+        assert r.json()["total"] == 1 and r.json()["items"][0]["task_id"] == "t_5516c"
+        r = cli.get("/api/obs/plugin-calls", params={"until": _iso(NOW - timedelta(minutes=90))})
+        assert r.json()["total"] == 2
         # 关键字 + plugin 过滤
         r = cli.get("/api/obs/plugin-calls",
                     params={"plugin": MARK + "-b", "q": "health"})
