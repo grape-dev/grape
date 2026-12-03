@@ -715,6 +715,10 @@ def _execute_autopilot_agent(repo_key: str, task: dict, exec_id: int):
         # 的业务命令免 --base-url 可用（direct 模式注入本机回环同样正确）。
         **resolve_task_server_env(engine_id),
     }
+    # 自动化任务（autopilot）默认给最长档 max（超时 7200s / 静默 2400s）：
+    # 巡检、报表聚合、批量分析类自动化常需 >1h，默认 3600 会拦腰截断。
+    # setdefault 语义：任务级 env_extra / custom_fields 显式设置仍最高优先。
+    env_extra.setdefault("RUNTIME_TIMEOUT_TIER", "max")
     # 注入 custom_fields（自定义环境变量）和 work_branch
     # Issue #4066：不再逐条 WARNING（一条执行会把整批 custom_fields 刷成多行噪声），
     # 改为一次执行一条 info 汇总（injected/skipped + 变量名）。非法/保留项写侧已 400

@@ -69,6 +69,23 @@ class TestTierResolution:
         assert tier == "xlong"
         assert src == "scene:s-1"
 
+    def test_autopilot_task_gets_max_tier_7200(self):
+        """自动化任务（scheduler 注入 RUNTIME_TIMEOUT_TIER=max）→ 7200s。"""
+        p = tp.resolve_policy(
+            {"agent_type": "issue", "skill": "autopilot-report",
+             "env": {"RUNTIME_TIMEOUT_TIER": "max"}},
+            cfg={}, env={})
+        assert p["tier"] == "max"
+        assert p["task_timeout"] == 7200.0
+        assert p["silent_window"] == 2400.0
+
+    def test_autopilot_dispatch_injects_max_tier(self):
+        """源级守卫：autopilot 派发点必须显式注入 max 档（否则回落到 agent 默认）。"""
+        import inspect
+        from src.domains.runtime.engine import scheduler as sch
+        src = inspect.getsource(sch._execute_autopilot_agent)
+        assert 'env_extra.setdefault("RUNTIME_TIMEOUT_TIER", "max")' in src
+
     @pytest.mark.parametrize("tier,silent,task", [
         ("standard", 600.0, 1800.0),
         ("long", 1200.0, 3600.0),
