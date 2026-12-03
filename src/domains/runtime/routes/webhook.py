@@ -858,6 +858,20 @@ def _a2a_qa_verdict_skip_response(repo_key: str, issue_number, agent_name: str,
         error_code=error_code, repo_key=repo_key, source_seq=int(source_seq or 0))
 
 
+def _qa_review_retry_after_seconds() -> int:
+    """Issue #5379：下游 coding 占用时建议的重试间隔（秒）。
+
+    下游 coding 的剩余时长不可预知，默认 60s 给 Agent 一个可程序化等待的节拍，
+    可用 ``A2A_QA_REVIEW_RETRY_AFTER_SECONDS`` 覆盖（非法值回退默认）。
+    """
+    raw = os.environ.get("A2A_QA_REVIEW_RETRY_AFTER_SECONDS", "")
+    try:
+        val = int(raw) if raw not in (None, "") else 60
+    except (TypeError, ValueError):
+        val = 60
+    return max(1, val)
+
+
 def _a2a_qa_review_skip_response(repo_key: str, issue_number, agent_name: str,
                                  gate: dict, pr_number) -> JSONResponse:
     """Issue #5132：QA 复审幂等/延迟门禁命中响应（先留痕，再返回）。
@@ -903,6 +917,38 @@ def _a2a_qa_review_skip_response(repo_key: str, issue_number, agent_name: str,
         "gate": qa_review_gate_markers(gate),
         "message": message,
     }
+    _retryable = None
+    _queue = None
+    _status = "ok"
+    _hint = ""
+    if kind != "dedupe":
+        # Issue #5379：拒绝路径必须给出可程序化解析的重试信号，避免 Agent 固定
+        # 重试 3 次后放弃。retry_after 是节拍建议；blocking_seqs 精确定位全部
+        # 下游 coding 占用；queue=true 可改为入队，前序终态后自动补派。
+        _blocking = [int(s) for s in ((gate or {}).get("blocking_seqs") or [])
+                     if int(s or 0) > 0]
+        if down_seq and down_seq not in _blocking:
+            _blocking.append(down_seq)
+        _blocking = sorted(set(_blocking))
+        extra.update({
+            "queueable": True,
+            "retry_with_queue": True,
+            "action": "retry_with_queue_true",
+            "retry_after": _qa_review_retry_after_seconds(),
+            "blocking_seqs": _blocking,
+            "blocking_event": {"seq": down_seq, "agent": "coding",
+                               "status": down_status},
+            "downstream_event": {"seq": down_seq, "agent": "coding",
+                                 "status": down_status},
+            "queued": False,
+        })
+        _retryable = True
+        _queue = True
+        _status = "not_queued"
+        _hint = ("If the blocker is your own running event (source=self), pass "
+                 "source_event_seq=<your event seq>; to wait programmatically use "
+                 "queue=true (queued until the blocking coding event is terminal) "
+                 "or retry after retry_after seconds/force=true for a legal re-review.")
     record_skip(repo_key, issue_number, agent_name, reason, detail=detail)
     try:
         detect_dispatch_storm(repo_key, issue_number, agent_name, upcoming=0)
@@ -912,7 +958,8 @@ def _a2a_qa_review_skip_response(repo_key: str, issue_number, agent_name: str,
              f"agent={agent_name} pr=#{pr_number} reason={reason}")
     return _a2a_skip_response(
         skipped, agent=agent_name, reason=reason, extra=extra,
-        error_code=error_code, repo_key=repo_key)
+        error_code=error_code, repo_key=repo_key, status=_status,
+        retryable=_retryable, queue=_queue, hint=_hint)
 
 
 _A2A_SKIP_REASON_STATIC = {
@@ -2212,7 +2259,10 @@ class A2AHandoffBody(BaseModel):
         default=False,
         description="仅排队，不立即派发：命中同 issue+scene+agent 活跃事件时把本次交办"
                     "排队，前序事件终态后自动派发；不越过 downstream_running 门禁。"
-                    "也可放 payload.queue（body 顶层优先）。")
+                    "Issue #5379：QA 复审命中 qa_review_downstream_coding_active 时，"
+                    "queue=true 会把复审落 queued 事件（阻塞前序=全部活跃 coding seq），"
+                    "coding 终态后自动补派；未声明 queue 则返回 retryable/retry_after/"
+                    "blocking_seqs 供程序化等待。也可放 payload.queue（body 顶层优先）。")
     force: bool = Field(
         default=False,
         description="立即派发：越过 downstream_running / duplicate_key / active_dispatch "
@@ -2221,11 +2271,15 @@ class A2AHandoffBody(BaseModel):
                     "旧事件（completed/failed/cancelled/timeout）时，force=true 同样越过幂等"
                     "命中短路，按派生新轮次键落库；活跃事件命中仍返回原事件。注意：对派发"
                     "门禁（issue+scene+agent 时间窗）更换 idempotency_key 无效。修复轮建议"
-                    "使用带轮次/PR head sha 的新键（如 issue-<N>-a2a-qa-r<轮次>-<sha7>）。")
+                    "使用带轮次/PR head sha 的新键（如 issue-<N>-a2a-qa-r<轮次>-<sha7>）。"
+                    "Issue #5379：force=true 同时放行 QA 复审的 qa_review_* 门禁（合法重审/"
+                    "人工强制场景），不绕过真实并发保护。")
     source_event_seq: int = Field(
         default=0,
         description="Issue #2050：源段事件 seq（结构化 handoff 调用必带）。"
-                    "用于审计交棒来源段与幂等键派生；兼容 payload.source_event_seq / payload.source_seq。")
+                    "用于审计交棒来源段与幂等键派生；兼容 payload.source_event_seq / payload.source_seq。"
+                    "Issue #5379：该 seq 同时用于下游 active 守卫的 source=self 排除——"
+                    "会话 token 不可反查时，显式传入可避免自身 running 事件造成自我阻塞。")
     allow_queue: Optional[bool] = Field(
         default=None,
         description="Issue #4360：允许本地绑定引擎接管当前 stage 的 queued 节点。"
@@ -3720,6 +3774,11 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
         # Issue #1948 / #1973：解析调用方自身事件 seq，供派发门禁精确排除自身
         # running 事件（下游 qa 打回上游 coding 时不能把自己判成「下游 running」自锁）。
         _a2a_ref_seq = _a2a_source_event_seq(_a2a_session_info)
+        # Issue #5379：显式 body/payload source_event_seq 是调用方自报的「自身事件」，
+        # 会话反查失败（bot/跨仓 token 通道无身份）时必须回退用它做 self-exclusion，
+        # 否则自身 running 事件仍会把 coding→qa 重审判成 qa_review_downstream_*。
+        if not _a2a_ref_seq and _source_seq:
+            _a2a_ref_seq = int(_source_seq)
         # Issue #2050：结构化 handoff 必带源段 seq。显式 body/payload 优先；
         # 缺省时用会话反查到的调用方 event_seq 兜底，保证所有经 agent 会话发起的
         # A2A 都落结构化 source_seq（供巡检直接判定「已交棒」，文本仅降级）。
@@ -4016,6 +4075,9 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
         # Issue #5034：QA verdict/PR head 对齐门禁（鉴权与目标仓校验之后、
         # 幂等命中之前）。qa 派发落被审 head sha 供后续比对；coding 派发读取最新
         # 一轮 verdict + 实时 PR head，命中「pass 且 head 一致」阻断，fail 同轮幂等。
+        # Issue #5379：QA 复审被下游 coding 占用且显式 queue=true 时，延后到
+        # 场景/技能解析完成后统一入队（阻塞前序=全部活跃 coding seq）。
+        _qa_review_delay_blockers = []
         if pr_number and agent_name in ("qa", "coding"):
             from src.domains.runtime.engine.qa_verdict_dispatch_guard import (
                 evaluate_coding_dispatch, persist_review_head,
@@ -4029,10 +4091,19 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
                 _qa_review_gate = await _aio.to_thread(
                     evaluate_qa_review_dispatch, repo_key, pr_number,
                     issue_number, _a2a_ref_seq, _force)
-                if _qa_review_gate.get("action") in ("dedupe", "delay"):
+                _qa_review_action = str(_qa_review_gate.get("action") or "")
+                if _qa_review_action == "dedupe" or (
+                        _qa_review_action == "delay" and not _queue):
                     return _a2a_stamp_degraded(_a2a_qa_review_skip_response(
                         repo_key, issue_number, agent_name,
                         _qa_review_gate, pr_number), _a2a_degraded)
+                if _qa_review_action == "delay":
+                    # queue=true：落 queued 事件，等全部阻塞 coding 终态后补派。
+                    _qa_review_delay_blockers = sorted({
+                        int(s) for s in (
+                            _qa_review_gate.get("blocking_seqs")
+                            or [_qa_review_gate.get("downstream_seq") or 0])
+                        if int(s or 0) > 0})
                 # 门禁已解析到实时 head，直接回填，避免 persist_review_head 再外呼一次。
                 _gate_head = str(_qa_review_gate.get("head_sha") or "").strip()
                 if _gate_head and isinstance(payload, dict) and not any(
@@ -4501,6 +4572,68 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
                 return _a2a_stamp_degraded(_a2a_qa_verdict_skip_response(
                     repo_key, issue_number, agent_name,
                     _qa_dispatch_gate, pr_number, source_seq=_source_seq), _a2a_degraded)
+            if _qa_review_delay_blockers:
+                # Issue #5379：显式 queue=true 的 QA 复审不硬拒，落 queued 事件，
+                # 阻塞前序为全部活跃 coding seq；coding 终态后由 drain 自动补派。
+                from src.domains.runtime.engine.qa_review_dispatch_guard import (
+                    qa_review_gate_markers,
+                )
+                _qr_markers = qa_review_gate_markers(_qa_review_gate)
+                _qr_existing = min(_qa_review_delay_blockers)
+                _qr_qseq = _enqueue_a2a_queued(
+                    repo_key, issue_number, agent_name,
+                    repository=repository, account=account,
+                    pr_number=pr_number, context=context,
+                    carried_context=carried_context,
+                    target_scene_id=target_scene_id,
+                    engine_config=engine_config,
+                    ref_seq=_a2a_ref_seq, idem_key=_idem_key,
+                    fingerprint=_fingerprint, context_key=_a2a_ctx_key,
+                    existing_seq=_qr_existing,
+                    reason="qa_review_downstream_coding_active",
+                    runtime_id=runtime_id, backend=backend,
+                    skill_name=skill_name, skill_id=skill_id,
+                    skill_path=skill_path, evt=evt,
+                    summary=(f"A2A: → {agent_name} "
+                             "(queued: qa_review_downstream_coding_active)"),
+                    blocking_seqs=_qa_review_delay_blockers,
+                    qa_verdict_markers=_qr_markers)
+                if _qr_qseq == 0:
+                    log.error(f"A2A #5379: qa review queue store failed "
+                              f"agent={agent_name} issue=#{issue_number}")
+                    return _a2a_stamp_degraded(_a2a_event_store_failed_response(
+                        _source_seq, agent=agent_name,
+                        detail=({"issue_number": native_issue_number(issue_number)}
+                                if issue_number else {})), _a2a_degraded)
+                _qr_idem = _qr_qseq < 0
+                if _qr_idem:
+                    _qr_qseq = -_qr_qseq
+                _advance_a2a_issue_stage(repo_key, issue_number, agent_name,
+                                         context=(context or ""))
+                try:
+                    from src.domains.runtime.pipeline.event_pipeline import (
+                        reconcile_queued_a2a,
+                    )
+                    reconcile_queued_a2a(repo_key)
+                except Exception as _qrr:
+                    log.warning(f"A2A #5379: qa review queue reconcile failed: {_qrr}")
+                log.info(f"A2A #5379: qa review queued behind active coding "
+                         f"(issue=#{issue_number} agent={agent_name} "
+                         f"queue_seq={_qr_qseq} blocking={_qa_review_delay_blockers})")
+                return _a2a_stamp_degraded(_queued_a2a_response(
+                    agent_name, issue_number,
+                    reason="qa_review_downstream_coding_active",
+                    scene_id=_guard_scene, existing_seq=_qr_existing,
+                    blocking_seqs=_qa_review_delay_blockers,
+                    queue_seq=_qr_qseq,
+                    downstream_event={"seq": _qr_existing,
+                                      "status": _qa_review_gate.get("downstream_status")
+                                      or "", "agent": "coding"},
+                    idempotent=_qr_idem, source_seq=_source_seq,
+                    message=("downstream coding is still running/queued; this QA "
+                             "re-review is queued and will be dispatched automatically "
+                             "after all blocking coding events are terminal")),
+                    _a2a_degraded)
             _down = find_running_downstream(
                 repo_key, issue_number, agent_name, _guard_scene, _guard_nodes,
                 exclude_seq=_a2a_ref_seq)
