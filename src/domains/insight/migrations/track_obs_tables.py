@@ -1,4 +1,4 @@
-"""建 insight 埋点域 7 张表（迁移 202611300010，埋点收数 grape-track）。
+"""建 insight 埋点域 8 张表（迁移 202611300010，埋点收数 grape-track）。
 
 背景：埋点收数（`src/domains/insight/track/`）的 DDL 原先只登记在
 `src/api/db_setup.py::_NEW_TABLES`，而 `_NEW_TABLES` 只在新装库首跑；insight 是
@@ -6,9 +6,9 @@
 后台写线程报 `(1146, "Table '<db>.grape_t_obs_track_event' doesn't exist")`，
 health 里 `failed` 持续增长而 `written` 恒为 0。
 
-归属：7 张表全部归 insight 域（写路径 `src/domains/insight/track/store.py` 同域读写），
+归属：8 张表全部归 insight 域（写路径 `src/domains/insight/track/store.py` 同域读写），
 故 `domains=("insight",)`——只有 insight 角色的进程会跑这条。
-`configs/table_ownership.json` 里已把这 7 张表登记为 insight 归属。
+`configs/table_ownership.json` 里已把这 8 张表登记为 insight 归属。
 
 命名口径：架构守护 3.0 A6/A12 —— 表名 `grape_t_obs_track_*`，主键为应用侧 UUID4
 （`VARCHAR(36)`）。旧名 `obs_track_*`（整数自增主键）由迁移 202611300013 搬行后删除。
@@ -26,6 +26,8 @@ from __future__ import annotations
 from src.domains.insight.track import ddl as _ddl
 
 #: 表名 → 建表 DDL（顺序即建表顺序：维度/目录表在前，事实表在后，便于人工排查）。
+#: 审计表与业务表同批建：INDEXES 里有 `ix_grape_t_obs_track_audit_created`，
+#: 建表清单缺它会让存量库首跑在 CREATE INDEX 处报 1146（不盖章、013 也不执行）。
 TABLES = (
     (_ddl.TABLE_DIM_REPO, _ddl._OBS_TRACK_DIM_REPO_DDL),
     (_ddl.TABLE_DIM_NODE, _ddl._OBS_TRACK_DIM_NODE_DDL),
@@ -34,6 +36,7 @@ TABLES = (
     (_ddl.TABLE_UV_DAY, _ddl._OBS_TRACK_UV_DAY_DDL),
     (_ddl.TABLE_ROLLUP, _ddl._OBS_TRACK_ROLLUP_DDL),
     (_ddl.TABLE_REJECT, _ddl._OBS_TRACK_INGEST_REJECT_DDL),
+    (_ddl.TABLE_AUDIT, _ddl._OBS_TRACK_AUDIT_DDL),
 )
 
 #: 索引：建表之后追加（依赖事实表存在）。
@@ -63,7 +66,7 @@ def _table_present(c, name: str) -> bool:
 
 
 def ensure_track_tables() -> None:
-    """在 owner 域（insight）库建 7 张表 + 2 个索引；幂等。失败抛出（不吞）。"""
+    """在 owner 域（insight）库建 8 张表 + 3 个索引；幂等。失败抛出（不吞）。"""
     from src.kernel.config import log
     from src.kernel.session_manager import db, db_lock
 
@@ -94,7 +97,7 @@ def ensure_track_tables() -> None:
 
 
 def verify_track_tables() -> None:
-    """后置校验：7 张表都在位才盖章；缺任意一张则抛错（不盖章，下次启动重试）。"""
+    """后置校验：8 张表都在位才盖章；缺任意一张则抛错（不盖章，下次启动重试）。"""
     from src.kernel.config import log
     from src.kernel.session_manager import db, db_lock
 
