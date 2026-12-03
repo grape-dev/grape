@@ -4467,6 +4467,16 @@ def _repo_platform_token(owner: str, repo: str, user: dict, provider: str = "git
     # 空 token（用户凭据解析全线失效）。这里显式绑定。
     from src.kernel.user_ids import has_user_id
     rk = to_repo_key(f"{owner}/{repo}", provider=provider)
+    # Issue #5407：仓库改名后 managed_repos 会迁到新键，旧 URL 换券必须能回落到新键，
+    # 否则 `grape git push` 对新旧 URL 行为不一致（旧名 424、新名 200）。
+    # 只作用于**凭据查找**：作用域/接管仓级校验仍用调用方原始键，避免越权面变化。
+    _rk_rename_fallback = ""
+    try:
+        from src.kernel.repo_rename import canonical_repo_key as _canonical_repo_key
+
+        _rk_rename_fallback = _canonical_repo_key(rk)
+    except Exception as _cr_err:  # noqa: BLE001 - 映射不可用即无回落（零回归）
+        log.debug(f"git_credential rename fallback skipped: {_cr_err}")
     if is_takeover_session(user):
         # Issue #3620 复审（2026-11-23）：tko_ 仓级严格校验必须先于场景策略判定——
         # 同是拒绝也由更具体的仓级口径出「仅限其任务仓库」消息，此前被前置场景
@@ -4504,7 +4514,12 @@ def _repo_platform_token(owner: str, repo: str, user: dict, provider: str = "git
             try:
                 import importlib
                 _mod, _fn = _getters["bot"]
-                return getattr(importlib.import_module(_mod), _fn)(repo_key=_rk) or "", "", None
+                _getter = getattr(importlib.import_module(_mod), _fn)
+                _t = _getter(repo_key=_rk) or ""
+                if not _t and _rk_rename_fallback:
+                    # Issue #5407：旧名键下已无凭据（改名迁移）→ 回落规范名一次
+                    _t = _getter(repo_key=_rk_rename_fallback) or ""
+                return _t, "", None
             except Exception as e:
                 return _fail(_GIT_CREDENTIAL_STAGE_BOT, e)
 
@@ -4562,6 +4577,10 @@ def _repo_platform_token(owner: str, repo: str, user: dict, provider: str = "git
                 from src.kernel.token_resolver import TokenResolver
                 from src.domains.mgmt.vcs import create_provider
                 _sel = TokenResolver(create_provider(provider)).resolve_exec_token(rk)
+                if not (_sel.token or "") and _rk_rename_fallback:
+                    # Issue #5407：改名后旧名键下已无凭据 → 回落规范名一次
+                    _sel = TokenResolver(create_provider(provider)).resolve_exec_token(
+                        _rk_rename_fallback)
                 return _sel.token, (_sel.stage or ""), None
             except Exception as e:
                 return _fail(_GIT_CREDENTIAL_STAGE_BOT, e)
@@ -4784,6 +4803,14 @@ def get_repo_git_credential(owner: str, repo: str, user: dict = Depends(get_curr
     clone_params = _runtime_public.clone_params
 
     _repo_key_obj = _to_repo_key(f"{p}:{_o}/{repo}")
+    # Issue #5407：改名后登记/凭据在规范名下——clone 地址同步取新名，返回给 CLI 的
+    # 新旧 URL 行为一致（旧名 push 不再落到已失效的旧地址）。
+    try:
+        from src.kernel.repo_rename import canonical_repo_key as _canon_clone_key
+
+        _repo_key_obj = _canon_clone_key(_repo_key_obj) or _repo_key_obj
+    except Exception as _cc_err:  # noqa: BLE001 - 映射不可用即沿用原键（零回归）
+        log.debug(f"git_credential rename clone key skipped: {_cc_err}")
     try:
         _cp = clone_params(_repo_key_obj)
     except CloneEndpointError as e:
