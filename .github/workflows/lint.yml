@@ -189,6 +189,18 @@ jobs:
         # 状态变更族缺守卫时自家回单只是多跑一轮。都要有 CI 入口。
         run: |
           python -m pytest -q tests/runtime/test_issue_5302_status_changed_new_issue.py
+      - name: Multi-platform webhook canonical exit and single-source platform cards (issue #5302)
+        # 批次 1（canonical 出口 / 对象族 / 动作词表）+ 批次 5（bot 身份单一真源、
+        # meta→平台行回填迁移）。全部是静默分支：reopen 被折叠成 open 只会多跑一次
+        # 流水线、迁移后置校验误报只会让迁移永不盖章，没有 CI 入口就看不见。
+        # 迁移与 bot 读链的行为级用例同批登记（此前只有 status_changed 一条在 CI）。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_5302_canonical_batch1.py \
+                            tests/runtime/test_issue_5302_webhook_normalization_parity.py \
+                            tests/runtime/test_issue_5302_pr_reopen_rule_decision.py \
+                            tests/runtime/test_issue_5302_batch5_single_source.py \
+                            tests/mgmt/test_issue_5302_platform_bot_postcheck.py \
+                            tests/mgmt/test_global_bot_token_db.py
       - name: Prod hotfix backport regression (issues cache, health cache, detail narrowing, template precheck)
         # 生产热修上收（2026-11-27）：四条止血/性能改动此前只在部署树里，仓库无任何
         # commit 也没有 CI 入口。本步骤守住四个不变量：

@@ -99,13 +99,16 @@ class GitHubDialect(WebhookDialect):
         return ISSUE_UPDATED
 
     def _pr_type(self, action: str, payload: dict) -> str:
-        merged = (payload.get("pull_request") or payload.get("pr") or {}).get("merged")
-        if action in ("closed", "close") and merged:
-            return PR_MERGED
-        if action in ("merge", "merged") or merged:
+        obj = payload.get("pull_request") or payload.get("pr") or {}
+        merged = obj.get("merged") if isinstance(obj, dict) else None
+        # Issue #5302：merged 只在「合并」这一个动作上是语义。已合并 PR 上后续
+        # 的 labeled / edited / reopened 等动作 payload 里 merged 仍为 true，
+        # 若按 `or merged` 归类会全部变成 pull_request_merged，命中默认规则
+        # (pull_request_merged, merge, allow) 而重跑合并流程。
+        if action in ("merge", "merged"):
             return PR_MERGED
         if action in ("closed", "close"):
-            return PR_CLOSED
+            return PR_MERGED if merged else PR_CLOSED
         if action in ("opened", "open"):
             return PR_OPENED
         if action in ("synchronize", "updated", "edited"):
@@ -197,7 +200,11 @@ class GitLabDialect(WebhookDialect):
             obj = payload.get("object_attributes") or {}
             return PR_COMMENT if str(obj.get("noteable_type", "")) == "MergeRequest" else ISSUE_COMMENT
         if object_kind == "merge_request":
-            if action == "merge" or (payload.get("object_attributes") or {}).get("state") == "merged":
+            # Issue #5302：state == "merged" 是**状态**而非动作，已合并 MR 上的
+            # update/approved/labeled 等动作都会带上它；只在动作缺失（部分平台不发
+            # action）时用状态兜底，避免后续动作被误归为 PR_MERGED。
+            if action == "merge" or (not action and
+                                     (payload.get("object_attributes") or {}).get("state") == "merged"):
                 return PR_MERGED
             if action == "close":
                 return PR_CLOSED

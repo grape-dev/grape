@@ -2216,14 +2216,10 @@ def _KNOWN_VCS_PROVIDERS():
     return known_providers()
 
 def _card_bot_username(provider: str) -> str:
-    try:
-        from src.domains.runtime.public import get_platform_card
-        card = get_platform_card(provider)
-        if card is not None:
-            return card.bot_username
-    except Exception:
-        pass
-    return ""
+    """卡默认 bot 身份——**实现只有一处**（mgmt/user/db.py）；此处是保留既有
+    打桩点的转发别名，不复制失败语义（QA 第 2 轮：同名两实现会让异常口径分叉）。"""
+    from src.domains.mgmt.user.db import _card_bot_username as _impl
+    return _impl(provider)
 
 """GitCode 存量实现模块——平台通用能力请走 src/token_resolver 适配器端口。
 

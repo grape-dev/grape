@@ -23,6 +23,15 @@ from dataclasses import dataclass, field
 from src.kernel.config import log
 from src.kernel.repo_key import parse_repo_key  # S85/D60③：provider 派生单一入口
 
+# F-C（Issue #5302）：webhook 归一化声明位的默认值只有一份（card_defaults），
+# canonical 出口与平台卡 Builder 共用，避免两处各自维护而相互漂移。
+from src.domains.runtime.vcs.card_defaults import (  # noqa: E402
+    DEFAULT_BODY_PATHS,
+    DEFAULT_CONTENT_KEY_PATHS,
+    DEFAULT_OBJECT_FAMILY_PATHS,
+    NON_EVENT_TYPE_VALUES,
+)
+
 
 _VALID_DIALECTS = ("github", "gitlab")
 _VALID_API_AUTH = {"query_token", "bearer_header", "token_header", "private_token"}
@@ -427,17 +436,6 @@ def _build_resources(provider: str, raw: dict) -> dict:
     out["rules"] = dict(rules)
     return out
 
-
-# F-C（Issue #5302）：webhook 归一化声明位的默认值只有一份（card_defaults），
-# canonical 出口与平台卡 Builder 共用，避免两处漂移。
-from .card_defaults import (  # noqa: E402  (常量模块，无依赖)
-    DEFAULT_BODY_PATHS,
-    DEFAULT_CONTENT_KEY_PATHS,
-    DEFAULT_OBJECT_FAMILY_PATHS,
-    NON_EVENT_TYPE_VALUES,
-)
-
-# event_types.py 未登记、但归一化结果里合法出现的占位值见 NON_EVENT_TYPE_VALUES。
 
 # 构建期算一次：此前每校验一个动作词表条目就重建一次集合（F4-23 重复计算）。
 _CANONICAL_EVENT_NAMES: frozenset | None = None

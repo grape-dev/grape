@@ -56,6 +56,25 @@ _WEBHOOK_DECLARATION_FIELDS = (
 )
 
 
+_ABSENT_SCALARS = (None, "")
+
+
+def _declaration_absent(raw: dict, key: str) -> bool:
+    """声明位是否「未声明」：缺键、None/空串，或空容器（{} / [] / ()）。
+
+    空容器必须算未声明：表行里 `webhook_action_map` 落成 `{}` 与「这行没配」
+    在语义上等价，若不算缺失，空对象会把文件卡里的真实声明遮蔽掉（D1 口径）。
+    """
+    if key not in raw:
+        return True
+    value = raw.get(key)
+    if isinstance(value, str):
+        return value.strip() == ""
+    if isinstance(value, (dict, list, tuple, set, frozenset)):
+        return len(value) == 0
+    return value in _ABSENT_SCALARS
+
+
 class PlatformCardSource(ABC):
     """一个平台卡来源（策略对象）：返回 {provider: 卡字段 raw}。"""
 
@@ -417,22 +436,16 @@ class PlatformCardAssembler:
         merged = dict(raw)
         base = base_raw or {}
         for key in SEMANTIC_EMPTY_KEYS:
-            value = merged.get(key)
-            undeclared = (key not in merged) or (
-                isinstance(value, str) and value.strip() == "")
-            if not undeclared:
-                continue
-            if key in base:
-                merged[key] = base[key]
-            else:
-                merged.pop(key, None)
+            if _declaration_absent(merged, key):
+                if key in base:
+                    merged[key] = base[key]
+                else:
+                    merged.pop(key, None)
         # D1（Issue #5302）：归一化声明位是文件卡新增字段，存量表行没有这些列。
         # 表/契约整卡覆盖时缺失即「未声明」——回落到文件卡声明，避免升级后
         # 动作词表/正文路径静默丢失（与上面凭据列同一「显式声明优先」口径）。
         for key in _WEBHOOK_DECLARATION_FIELDS:
-            value = merged.get(key)
-            undeclared = (key not in merged) or value is None or value == "" or value == ()
-            if undeclared and key in base:
+            if _declaration_absent(merged, key) and key in base:
                 merged[key] = base[key]
         return merged
 

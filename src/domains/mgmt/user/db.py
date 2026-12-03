@@ -2634,6 +2634,11 @@ def _card_bot_username(provider: str) -> str:
         # 卡接口/字段缺失属于代码不一致，必须可见（不能吞成「无 bot 身份」）
         log.warning(f"_card_bot_username({provider}) 卡接口/字段缺失: {e}")
         return ""
+    except Exception as e:  # noqa: BLE001 - 本函数在 self-loop 判定热路径上
+        # 兜底仍降级（卡目录不可读/磁盘 IO 等非 ValueError 异常不能把 webhook
+        # 处理打断），但必须带 repr 留痕，否则又回到「卡故障 = 无 bot 身份」。
+        log.warning(f"_card_bot_username({provider}) 卡加载异常，按无卡默认处理: {e!r}")
+        return ""
 
 
 def get_global_gitcode_bot_token() -> str:

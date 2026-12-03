@@ -261,3 +261,62 @@ def test_gitcode_note_hook_object_family_from_card():
     assert pr["canonical_object_family"] == "pr"
     assert issue["type"] == "issue_comment"
     assert issue["canonical_object_family"] == "issue"
+
+# ── 已合并 PR 上的后续动作不得折叠成 merge（Issue #5302 复审 Required）──────────
+# payload 里 pull_request.merged 合并后一直为 true；按 `or merged` 归类时
+# labeled/edited/reopened 全部变成 pull_request_merged，命中默认规则
+# ("pull_request_merged", "merge", allow) 就会重跑合并流程。
+@pytest.mark.parametrize("action", ["labeled", "unlabeled", "edited", "reopened"])
+def test_github_merged_pr_later_actions_are_not_merged(action):
+    payload = {
+        "action": action,
+        "pull_request": {"number": 42, "title": "T", "merged": True,
+                         "base": {"ref": "main"}},
+        "label": {"name": "x"},
+        "repository": {"full_name": "o/r"},
+        "sender": {"login": "u"},
+    }
+    evt = _norm("github", payload, "pull_request")
+    assert evt["type"] != "pull_request_merged", (
+        f"{action} 落在已合并 PR 上被归成 merged：{evt['type']}")
+    assert evt["canonical_action"] != "merge", (
+        f"{action} 的 canonical action 被折叠成 merge：{evt['canonical_action']}")
+
+
+def test_github_closed_merged_pr_is_still_merged():
+    """收窄不能把真正的合并信号弄丢：closed + merged 仍是 pull_request_merged。"""
+    evt = _norm("github", {
+        "action": "closed",
+        "pull_request": {"number": 42, "title": "T", "merged": True,
+                         "base": {"ref": "main"}},
+        "repository": {"full_name": "o/r"},
+        "sender": {"login": "u"},
+    }, "pull_request")
+    assert evt["type"] == "pull_request_merged"
+    assert evt["canonical_action"] == "merge"
+
+
+def test_gitcode_merge_action_stays_merged():
+    """GitCode/Gitee 用 action=merge 表达合并，必须仍是 pull_request_merged。"""
+    evt = _norm("gitcode", {
+        "action": "merge",
+        "object_attributes": {"iid": 42, "title": "T", "action": "merge",
+                              "state": "merged", "target_branch": "main"},
+        "repository": {"full_name": "o/r"},
+        "user": {"username": "u"},
+    }, "Merge Request Hook")
+    assert evt["type"] == "pull_request_merged"
+    assert evt["canonical_action"] == "merge"
+
+
+def test_gitlab_merged_mr_follow_up_action_is_not_merged():
+    """已合并 MR 上的 update（state 仍为 merged）不得归成 PR_MERGED。"""
+    evt = _norm("gitlab", {
+        "object_kind": "merge_request",
+        "object_attributes": {"iid": 42, "title": "T", "action": "update",
+                              "state": "merged", "target_branch": "main"},
+        "project": {"path_with_namespace": "o/r"},
+        "user": {"username": "u"},
+    }, "Merge Request Hook")
+    assert evt["type"] != "pull_request_merged"
+    assert evt["canonical_action"] != "merge"

@@ -289,3 +289,34 @@ def test_global_bot_token_source_routes_through_legacy_seed(monkeypatch):
 
     assert udb.global_bot_token_source("gitee") == "meta"
     assert calls == [("gitee", "token", False, True)]
+
+def test_empty_container_declarations_fall_back_to_file_card():
+    """表行声明位落成 {} / [] 也是「未声明」，不得遮蔽文件卡声明（D1 口径）。
+
+    表行里的空对象与「这行没配」在语义上等价；若只把 None/""/() 当未声明，
+    空 dict/list 会把文件卡里真实的动作词表/正文路径盖掉。
+    """
+    from src.domains.runtime.vcs.card_sources import PlatformCardAssembler
+
+    file_card = {
+        "webhook_action_map": {"opened": "issue_opened"},
+        "webhook_body_paths": ["issue.body"],
+        "webhook_content_key_paths": ["comment.id"],
+        "token_storage_field": "bot_gitee_token",
+    }
+    table_row = {
+        "webhook_action_map": {},
+        "webhook_body_paths": [],
+        "webhook_content_key_paths": {},
+        "token_storage_field": "",
+    }
+    merged = PlatformCardAssembler._credential_fields_from_base(table_row, file_card)
+    assert merged["webhook_action_map"] == {"opened": "issue_opened"}
+    assert merged["webhook_body_paths"] == ["issue.body"]
+    assert merged["webhook_content_key_paths"] == ["comment.id"]
+    assert merged["token_storage_field"] == "bot_gitee_token"
+
+    # 非空表值仍然优先（显式声明优先，不能因为开了「空容器即未声明」就翻转）
+    table_wins = PlatformCardAssembler._credential_fields_from_base(
+        {"webhook_action_map": {"labeled": "issue_labeled"}}, file_card)
+    assert table_wins["webhook_action_map"] == {"labeled": "issue_labeled"}
