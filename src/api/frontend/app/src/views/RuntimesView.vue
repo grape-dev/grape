@@ -797,12 +797,17 @@
                         v-for="d in rtvPluginDesired"
                         :key="d"
                         :class="['rtv-plugin-dpill', rtvPluginHealth && rtvPluginHealth.missing.includes(d) ? '--miss' : '--ok']"
+                        :title="isSeedRtDesired(d) ? t('label.plugin_seed_hint') : ''"
                       >
                         {{ d }}
+                        <span v-if="isSeedRtDesired(d)" class="rtv-plugin-seed">{{
+                          t('label.plugin_seed_hint')
+                        }}</span>
                         <span v-if="isPluginQueued(d)" class="rtv-plugin-queue">{{
                           t('label.plugin_queued')
                         }}</span>
                         <button
+                          v-if="!isSeedRtDesired(d)"
                           class="rtv-plugin-remove"
                           :disabled="rtvPluginSaving"
                           :title="t('label.plugin_remove')"
@@ -2272,6 +2277,8 @@ function renderEngineDetail(rt) {
 //     healthy = missing 为空（多装 extra 不扣健康）
 const rtvPluginInstalled = ref([])
 const rtvPluginDesired = ref([])
+const rtvPluginDesiredSeed = ref([])
+const rtvPluginDesiredConsole = ref([])
 const rtvPluginHealth = ref(null)
 const rtvPluginLoading = ref(false)
 const rtvPluginError = ref('')
@@ -2315,6 +2322,18 @@ function isPluginQueued(name) {
   return (rtvPluginRequests.value || []).some(function (r) {
     return r.plugin_name === name && r.status === 'queued'
   })
+}
+// 种子来源（角色标签 → agent-defaults）的期望不可从控制台移除：后端详情 GET
+// 恒做 seed ∪ console，删控制台列后种子仍会并回。仅控制台来源可增删。
+function isSeedRtDesired(name) {
+  return (rtvPluginDesiredSeed.value || []).indexOf(name) >= 0
+}
+function mergeDesiredSources(seed, consoleNames) {
+  const out = []
+  ;(seed || []).concat(consoleNames || []).forEach(function (n) {
+    if (n && out.indexOf(n) < 0) out.push(n)
+  })
+  return out
 }
 function mergeRtPluginRows(caps, registry) {
   const byName = {}
@@ -2369,16 +2388,29 @@ function loadRtPlugins(rt) {
       return []
     })
   // desired_plugins 由 runtime 详情接口下发（Spec 四.4：身份标签种子 ∪ 控制台声明）；
-  // 列表项未带该字段时回查详情，避免前端自行按 agent-defaults 重算而漏控制台来源。
-  const desiredP = Array.isArray(rt.desired_plugins)
-    ? Promise.resolve(rt.desired_plugins)
+  // 同时下发 seed / console 分源，前端可把种子标为不可移除且只回写控制台列。
+  // 列表项未带分源字段时回查详情，避免前端自行按 agent-defaults 重算而漏控制台来源。
+  const hasDesiredSources =
+    Array.isArray(rt.desired_plugins) &&
+    Array.isArray(rt.desired_plugins_seed) &&
+    Array.isArray(rt.desired_plugins_console)
+  const desiredP = hasDesiredSources
+    ? Promise.resolve({
+        desired: rt.desired_plugins,
+        seed: rt.desired_plugins_seed,
+        console: rt.desired_plugins_console
+      })
     : API()
         .get('/settings/agent-runtimes/' + encodeURIComponent(rid) + repoQs())
         .then(function (d) {
-          return (d && d.desired_plugins) || []
+          return {
+            desired: (d && d.desired_plugins) || [],
+            seed: (d && d.desired_plugins_seed) || [],
+            console: (d && d.desired_plugins_console) || []
+          }
         })
         .catch(function () {
-          return []
+          return { desired: [], seed: [], console: [] }
         })
   const registryP = API()
     .get('/plugins/installed')
@@ -2404,7 +2436,9 @@ function loadRtPlugins(rt) {
     rtvPluginCapabilityNames.value = r[0].map(function (p) { return p.name })
     rtvPluginRegistryNames.value = r[2].map(function (p) { return p.name })
     rtvPluginInstalled.value = mergeRtPluginRows(r[0], r[2])
-    rtvPluginDesired.value = r[1] || []
+    rtvPluginDesiredSeed.value = (r[1] && r[1].seed) || []
+    rtvPluginDesiredConsole.value = (r[1] && r[1].console) || []
+    rtvPluginDesired.value = (r[1] && r[1].desired) || []
     rtvPluginRequests.value = r[3] || []
     const installedNames = new Set(rtvPluginCapabilityNames.value)
     const missing = rtvPluginDesired.value.filter(function (d) { return !installedNames.has(d) })
@@ -2423,9 +2457,13 @@ function saveRtDesiredPlugins(names) {
       { plugins: names }
     )
     .then(function (d) {
-      rtvPluginDesired.value = (d && d.desired_plugins) || []
-      if (engineDetail.value && engineDetail.value.id === rt.id)
+      rtvPluginDesiredConsole.value = (d && d.desired_plugins) || []
+      rtvPluginDesired.value = mergeDesiredSources(
+        rtvPluginDesiredSeed.value, rtvPluginDesiredConsole.value)
+      if (engineDetail.value && engineDetail.value.id === rt.id) {
         engineDetail.value.desired_plugins = rtvPluginDesired.value
+        engineDetail.value.desired_plugins_console = rtvPluginDesiredConsole.value
+      }
       refreshRtPluginHealth()
       app().showToast(t('toast.plugin_desired_saved'))
     })
@@ -2435,8 +2473,9 @@ function saveRtDesiredPlugins(names) {
     .finally(function () { rtvPluginSaving.value = false })
 }
 function removeRtDesiredPlugin(name) {
+  if (isSeedRtDesired(name)) return
   saveRtDesiredPlugins(
-    rtvPluginDesired.value.filter(function (n) { return n !== name })
+    (rtvPluginDesiredConsole.value || []).filter(function (n) { return n !== name })
   )
 }
 function openRtPluginPicker() {
@@ -2444,7 +2483,7 @@ function openRtPluginPicker() {
   if (!rt) return
   rtvPluginPicker.open = true
   rtvPluginPicker.q = ''
-  rtvPluginPicker.selected = rtvPluginDesired.value.slice()
+  rtvPluginPicker.selected = (rtvPluginDesiredConsole.value || []).slice()
   rtvPluginPicker.plugins = []
   const rk = repoKeyValue()
   const qs = '?page_size=100' + (rk ? '&repo=' + encodeURIComponent(rk) : '')
@@ -4597,6 +4636,14 @@ onBeforeUnmount(function () {
   padding: 0 5px;
   border-radius: 999px;
   background: rgba(142, 142, 147, 0.16);
+  color: var(--t3);
+}
+.rtv-plugin-seed {
+  margin-left: 4px;
+  font-size: 9px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: rgba(142, 142, 147, 0.12);
   color: var(--t3);
 }
 .rtv-plugin-missing {

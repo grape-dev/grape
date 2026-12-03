@@ -21,6 +21,12 @@ from __future__ import annotations
 _TABLE = "plugin_install_requests"
 _RUNTIME_TABLE = "agent_runtimes"
 _COLUMN = ("desired_plugins", "TEXT DEFAULT '[]'")
+# 入队/读取依赖的必需列：存量库若已有残缺同表（列缺失），post_check 必须拦下，
+# 否则放行盖章后 INSERT/SELECT 失败被 `_enqueue_unified_queue` 吞成 comment 降级。
+_QUEUE_REQUIRED_COLUMNS = (
+    "plugin_name", "version", "source", "runtime_id", "repo_key",
+    "agent_type", "status", "created_at", "updated_at",
+)
 
 VERSION = "202612040001"
 
@@ -53,6 +59,12 @@ def _verify_desired_plugins_and_queue() -> None:
     if not ds._table_present(c, _TABLE):
         raise RuntimeError(
             f"{VERSION} post_check 未收敛：{_TABLE} 不在库（不盖章，下次启动重试）")
+    queue_cols = set(table_columns(c, _TABLE))
+    missing = [col for col in _QUEUE_REQUIRED_COLUMNS if col not in queue_cols]
+    if missing:
+        raise RuntimeError(
+            f"{VERSION} post_check 未收敛：{_TABLE} 缺列 {', '.join(missing)}"
+            "（不盖章，下次启动重试）")
     if ds._table_present(c, _RUNTIME_TABLE):
         cols = set(table_columns(c, _RUNTIME_TABLE))
         if _COLUMN[0] not in cols:

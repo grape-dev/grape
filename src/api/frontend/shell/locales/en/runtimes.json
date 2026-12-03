@@ -131,6 +131,7 @@
     "plugin_desired_empty": "No desired plugins yet — click Add to declare",
     "plugin_add": "+ Add desired plugin",
     "plugin_remove": "Remove",
+    "plugin_seed_hint": "Role-tag seed — not removable",
     "plugin_enable": "Enable",
     "plugin_disable": "Disable",
     "plugin_disabled": "Disabled",

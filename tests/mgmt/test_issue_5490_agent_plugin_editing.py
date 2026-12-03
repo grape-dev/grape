@@ -29,14 +29,16 @@ PREFIX = "plug5490-"
 
 # ── fixtures ────────────────────────────────────────────────────────────────
 
-def _mk_runtime(name, cid=0, scope="global", owner_id=""):
+def _mk_runtime(name, cid=0, scope="global", owner_id="", tags=None):
     with db_lock:
         c = db.cursor()
         c.execute(
             "INSERT INTO agent_runtimes "
-            "(name, display_name, credential_id, status, healthy, installed, scope, owner_id) "
-            "VALUES (?,?,?,'online',1,1,?,?)",
-            (PREFIX + name, PREFIX + name, cid, scope, owner_id))
+            "(name, display_name, credential_id, status, healthy, installed, scope, owner_id, "
+            "agent_tags) "
+            "VALUES (?,?,?,'online',1,1,?,?,?)",
+            (PREFIX + name, PREFIX + name, cid, scope, owner_id,
+             json.dumps(tags or [])))
         rid = c.lastrowid
         db.commit()
         return rid
@@ -132,6 +134,32 @@ class TestDesiredPluginsWrite:
         assert client.put("/api/settings/agent-runtimes/999999999/desired-plugins",
                           json={"plugins": ["ok-name"]}).status_code == 404
 
+    def test_seed_and_console_desired_sources_are_separated(self, user, monkeypatch):
+        """Spec-1：详情分源下发种子/控制台；PUT 只覆盖控制台列，种子不随移除复活。"""
+        from src.domains.mgmt.plugins import resolver
+        monkeypatch.setattr(
+            resolver, "desired_plugins_for_tags",
+            lambda tags: ["seed-only"] if "coding" in (tags or []) else [])
+        rid = _mk_runtime("desired-seed", tags=["coding"])
+        client = self._client(user)
+        r = client.put(f"/api/settings/agent-runtimes/{rid}/desired-plugins",
+                       json={"plugins": ["console-a"]})
+        assert r.status_code == 200, r.text
+        assert r.json()["desired_plugins"] == ["console-a"]
+
+        detail = client.get(f"/api/settings/agent-runtimes/{rid}").json()
+        assert detail["desired_plugins_seed"] == ["seed-only"]
+        assert detail["desired_plugins_console"] == ["console-a"]
+        assert detail["desired_plugins"] == ["console-a", "seed-only"]
+
+        # 前端不会把种子回写；即使控制台清空，种子仍在（后端 seed∪console 语义）
+        assert client.put(f"/api/settings/agent-runtimes/{rid}/desired-plugins",
+                          json={"plugins": []}).status_code == 200
+        detail2 = client.get(f"/api/settings/agent-runtimes/{rid}").json()
+        assert detail2["desired_plugins_seed"] == ["seed-only"]
+        assert detail2["desired_plugins_console"] == []
+        assert detail2["desired_plugins"] == ["seed-only"]
+
 
 # ── 2. registry 启停状态机 ─────────────────────────────────────────────────
 
@@ -178,13 +206,35 @@ class TestRegistryStatus:
 class TestDisabledFilter:
     @pytest.fixture(autouse=True)
     def _no_materialized(self):
+        # 只用「暂时无 B5 物化表」形态；临时改名而非 DROP，用例结束恢复原表与数据，
+        # 避免跨模块污染（S1 测试卫生）。
         from src.domains.runtime.engine import plugin_state
         plugin_state.invalidate_plugin_cache()
+        _bak = "installed_plugins__5490_bak"
         with db_lock:
             c = db.cursor()
-            c.execute("DROP TABLE IF EXISTS installed_plugins")
+            has_bak = c.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+                (_bak,)).fetchone()
+            if has_bak:  # 上一轮异常残留，先还原
+                c.execute("DROP TABLE IF EXISTS installed_plugins")
+                c.execute(f"ALTER TABLE {_bak} RENAME TO installed_plugins")
+            has_tbl = c.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='installed_plugins'"
+            ).fetchone()
+            if has_tbl:
+                c.execute(f"ALTER TABLE installed_plugins RENAME TO {_bak}")
             db.commit()
         yield
+        with db_lock:
+            c = db.cursor()
+            bak = c.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+                (_bak,)).fetchone()
+            if bak:
+                c.execute("DROP TABLE IF EXISTS installed_plugins")
+                c.execute(f"ALTER TABLE {_bak} RENAME TO installed_plugins")
+            db.commit()
         plugin_state.invalidate_plugin_cache()
 
     def test_disabled_plugin_filtered_and_reenable_restores(self):
@@ -237,6 +287,28 @@ class TestSchemaAndQueue:
             assert col in ddl, col
         versions = {m.version for m in db_setup._MIGRATIONS}
         assert "202612040001" in versions, "队列表迁移未登记"
+
+    def test_migration_post_check_requires_queue_columns(self, monkeypatch):
+        """Spec-2：存量库若有残缺同表，post_check 必须拦下（不能放行盖章）。"""
+        from src.domains.runtime import schema_ddl
+        from src.domains.runtime.migrations import (
+            plugin_desired_plugins_and_install_queue as mig)
+        from src.kernel import ddl_safety
+        with db_lock:
+            c = db.cursor()
+            c.execute(schema_ddl._PLUGIN_INSTALL_REQUESTS_DDL)
+            db.commit()
+        original = ddl_safety.table_columns
+
+        def _fake(c_, table):
+            cols = set(original(c_, table))
+            if table == mig._TABLE:
+                cols.discard("status")
+            return list(cols)
+
+        monkeypatch.setattr(ddl_safety, "table_columns", _fake)
+        with pytest.raises(RuntimeError):
+            mig._verify_desired_plugins_and_queue()
 
     def test_enqueue_and_list_install_requests(self):
         from src.domains.runtime.engine import plugin_negotiation
@@ -314,12 +386,26 @@ class TestFrontendEditing:
         body = _fn_body(vue, "saveRtDesiredPlugins")
         assert ".put(" in body and "plugins:" in body
 
+    def test_seed_desired_not_removable_and_only_console_written_back(self):
+        """Spec-1：种子 pill 不渲染移除入口，回写/选择器只操作控制台来源。"""
+        vue = _vue()
+        tpl = vue[:vue.index("<script")]
+        assert "isSeedRtDesired(d)" in tpl
+        remove_body = _fn_body(vue, "removeRtDesiredPlugin")
+        assert "isSeedRtDesired" in remove_body
+        assert "rtvPluginDesiredConsole" in remove_body
+        picker_body = _fn_body(vue, "openRtPluginPicker")
+        assert "rtvPluginDesiredConsole" in picker_body
+        load_body = _fn_body(vue, "loadRtPlugins")
+        assert "desired_plugins_seed" in load_body and "desired_plugins_console" in load_body
+
     def test_i18n_keys_present_in_both_packs(self):
         for lang in ("zh", "en"):
             path = os.path.join(_FE, "shell", "locales", lang, "runtimes.json")
             with open(path, encoding="utf-8") as f:
                 data = json.load(f)
-            for key in ("plugin_add", "plugin_remove", "plugin_enable", "plugin_disable",
+            for key in ("plugin_add", "plugin_remove", "plugin_seed_hint",
+                        "plugin_enable", "plugin_disable",
                         "plugin_disabled", "plugin_request_install", "plugin_queued",
                         "plugin_desired_saved", "plugin_status_saved"):
                 assert data["label"].get(key) or data["toast"].get(key), \

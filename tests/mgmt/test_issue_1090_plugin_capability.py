@@ -57,6 +57,7 @@ def _clean_plugin_state():
 
     plugin_state.invalidate_plugin_cache()
     _clear_registry()
+    _clear_request_queue_rows()
     yield
     try:
         with db_lock:
@@ -66,7 +67,21 @@ def _clean_plugin_state():
     except Exception:
         pass  # 降级用例会 DROP 契约表，容忍表缺失
     _clear_registry()
+    _clear_request_queue_rows()
     plugin_state.invalidate_plugin_cache()
+
+
+def _clear_request_queue_rows():
+    """清理本套件写入的统一确认队列行（含 @huawei/* 协商用例），防跨用例污染。"""
+    try:
+        with db_lock:
+            c = db.cursor()
+            c.execute(
+                "DELETE FROM plugin_install_requests "
+                "WHERE plugin_name LIKE 'plug-1090-%' OR plugin_name LIKE '@huawei/%'")
+            db.commit()
+    except Exception:
+        pass  # 降级用例会 DROP 队列表，容忍表缺失
 
 
 def _create_installed_plugins_table():

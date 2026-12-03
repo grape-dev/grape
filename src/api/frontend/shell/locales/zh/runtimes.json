@@ -131,6 +131,7 @@
     "plugin_desired_empty": "暂无期望插件，点击「添加」声明",
     "plugin_add": "＋ 添加期望插件",
     "plugin_remove": "移除",
+    "plugin_seed_hint": "角色标签种子，不可移除",
     "plugin_enable": "启用",
     "plugin_disable": "停用",
     "plugin_disabled": "已停用",

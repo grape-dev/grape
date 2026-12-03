@@ -2158,21 +2158,25 @@ def user_db_get_backend_agents_alias():
     from src.domains.mgmt.user import db as user_db
     return user_db.get_backend_agents()
 
-def _runtime_desired_plugins(rt: dict) -> list[str]:
-    """引擎详情下发 desired_plugins（Issue #3169 P2，Spec 四.4）。
+def _runtime_seed_desired_plugins(rt: dict) -> list[str]:
+    """角色标签 → Agent 类型种子期望（Issue #5490：种子与控制台声明分源下发）。
 
-    口径与后端 derive_plugin_health 同源：角色标签 → Agent 类型种子默认
-    （resolver.desired_plugins_for_tags）∪ 控制台远程安装期望
-    （agent_runtimes.desired_plugins，挂点④）。前端直接消费本字段，
-    不再自行按 agent-defaults 重算，避免漏掉控制台来源而多报 missing。
+    种子来自 agent-defaults，不受控制台写入影响；前端据此把种子 pill 标为
+    不可移除，避免「移除后详情 GET 又并回」的复活假象。
     """
-    from src.domains.mgmt.plugins.resolver import (
-        desired_plugins_for_tags, normalize_plugin_names)
-    out: set[str] = set()
+    from src.domains.mgmt.plugins.resolver import desired_plugins_for_tags
     try:
-        out.update(desired_plugins_for_tags(rt.get("agent_tags") or []))
+        return desired_plugins_for_tags(rt.get("agent_tags") or [])
     except Exception:
-        pass
+        return []
+
+
+def _runtime_console_desired_plugins(rt: dict) -> list[str]:
+    """控制台声明的期望插件（agent_runtimes.desired_plugins，挂点④）。
+
+    PUT desired-plugins 的整体覆盖口径；仅为控制台列，不含角色标签种子。
+    """
+    from src.domains.mgmt.plugins.resolver import normalize_plugin_names
     try:
         from src.kernel.session_manager import db, db_lock
         with db_lock:
@@ -2181,10 +2185,24 @@ def _runtime_desired_plugins(rt: dict) -> list[str]:
                 (rt.get("id"),)).fetchone()
         if row and row[0]:
             data = json.loads(row[0])
-            out.update(normalize_plugin_names(
-                [(p.get("name") if isinstance(p, dict) else p) for p in data]))
+            return normalize_plugin_names(
+                [(p.get("name") if isinstance(p, dict) else p) for p in data])
     except Exception:
         pass
+    return []
+
+
+def _runtime_desired_plugins(rt: dict) -> list[str]:
+    """引擎详情下发 desired_plugins（Issue #3169 P2，Spec 四.4）。
+
+    口径与后端 derive_plugin_health 同源：角色标签种子默认
+    （resolver.desired_plugins_for_tags）∪ 控制台远程安装期望
+    （agent_runtimes.desired_plugins，挂点④）。前端直接消费本字段，
+    不再自行按 agent-defaults 重算，避免漏掉控制台来源而多报 missing。
+    Issue #5490：详情同时下发种子/控制台两个来源，前端可区分不可移除的种子。
+    """
+    out = set(_runtime_seed_desired_plugins(rt))
+    out.update(_runtime_console_desired_plugins(rt))
     return sorted(out)
 
 
@@ -2200,6 +2218,8 @@ def get_agent_runtime_detail(rid: int, user: dict = Depends(require_org_member_o
     result = get_agent_runtimes(user=user, page=1, page_size=0, scope="", repo=repo)
     for rt in result.get("runtimes", []):
         if rt.get("id") == rid:
+            rt["desired_plugins_seed"] = _runtime_seed_desired_plugins(rt)
+            rt["desired_plugins_console"] = _runtime_console_desired_plugins(rt)
             rt["desired_plugins"] = _runtime_desired_plugins(rt)
             return rt
     raise HTTPException(status_code=404, detail={"code": 404, "message": "引擎不存在或不可见"})
