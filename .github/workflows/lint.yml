@@ -27,6 +27,12 @@ jobs:
           pip install -e ".[all,dev]"
       - name: make lint (import / F821 / duplicate-defs / F811 / async-blocking)
         run: make lint
+      - name: Worktree session refs and stale registration regression
+        # Session gitdir object visibility, stale worktree registration, and
+        # missing baseline refs otherwise surface only on worker hosts.
+        run: |
+          python -m pytest -q tests/runtime/test_issue_5284_session_gitdir_alternates.py \
+            tests/runtime/test_issue_5359_missing_registered_worktree.py
       - name: Organization frontend source-level regression (tests/js)
         # PR #2337 QA I-1：组织下派/分支选择等源级断言此前只在本地跑，CI 无入口。
         # 仅登记本 PR 相关套件，避免把既有基线红的全量 tests/js 拖进 CI。
@@ -189,6 +195,12 @@ jobs:
         # 状态变更族缺守卫时自家回单只是多跑一轮。都要有 CI 入口。
         run: |
           python -m pytest -q tests/runtime/test_issue_5302_status_changed_new_issue.py
+      - name: Engine broadcast participation switch regression (issue #5326)
+        # 广播开关（agent_runtimes.broadcast_enabled）的认领侧过滤全是静默分支：
+        # 关闭时池任务不该被本引擎领、定向/bound 任务必须照常领、重开要能恢复。
+        # 没有 CI 入口时，过滤退化为「一律拦截」或「一律放行」都照样全绿。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_5326_broadcast_enabled.py
       - name: Prod hotfix backport regression (issues cache, health cache, detail narrowing, template precheck)
         # 生产热修上收（2026-11-27）：四条止血/性能改动此前只在部署树里，仓库无任何
         # commit 也没有 CI 入口。本步骤守住四个不变量：

@@ -1355,16 +1355,16 @@ def check_market_scene_applied(market_id: int, user: dict = Depends(get_current_
 class MarketApplyBody(BaseModel):
     display_name: str = ""
 
-@router.post("/market/{market_id}/apply", operation_id="scenes_market_apply", summary="Apply market scene", description="Applies a market scene to the repo-level pipeline scene. Idempotent per market_scene_id + repo_key. Issue weekly-09: scene_id is a fresh custom-{uuid} per application so multiple users can apply the same template independently; display_name is user-editable (falls back to template display_name).")
+@router.post("/market/{market_id}/apply", operation_id="scenes_market_apply", summary="Apply market scene", description="Applies a market scene to the repo-level pipeline scene. Each application creates an independent repo-scoped scene with a fresh scene_id, so the same template can be applied multiple times in the same repo; only a duplicate scene name in the same repo returns 409. Scene names are owner-editable (falling back to the template display_name).")
 def apply_market_scene(market_id: int, user: dict = Depends(require_no_session_token),
                        owner: str = "", repo: str = "", repo_key: str = "",
                        body: MarketApplyBody | None = None):
     """应用场景：从市场复制配置到仓库级 devops_pipeline_scene。
 
     - scope='repo'（方案 B：场景只与仓库关联，无 user 级）
-    - 幂等：同一仓库同一市场场景不重复创建（按 market_scene_id + repo_key 查重）
-    - scene_id 用 name 或 custom-{uuid}
-    - 同时调 apply_scene 更新当前仓库的 agent 配置
+    - 每次应用都创建独立的 custom-{uuid} 场景，应用后归用户所有；market_scene_id 仅作来源标记，不参与查重
+    - 唯一冲突判定：同一仓库内已存在同名场景 → 409（应用弹窗可改名）
+    - display_name 为空时回退模板 display_name，再回退模板 name
     """
     import uuid
     from src.domains.mgmt.user.db import get_scene_market_by_id
@@ -1426,25 +1426,10 @@ def apply_market_scene(market_id: int, user: dict = Depends(require_no_session_t
             if missing:
                 raise HTTPException(status_code=400, detail={"code": 400, "message": f"场景引用了已删除的技能: {', '.join(sorted(missing))}，无法应用"})
 
-    # weekly-09 修订 + P3 契约对齐：scope=repo 的场景无 user 维度，同一仓库对同一
-    # 市场模板只需一份——OpenAPI 声明的幂等（见下）即为最终语义；market_scene_id
-    # 兼作来源标记与幂等键。
-
-    # P3 小项一 契约对齐（OpenAPI 声明 Idempotent per market_scene_id + repo_key）：
-    # 同一 market_scene_id + repo_key 已存在活跃场景 → 200 复用既有场景，不重复创建。
-    # weekly-09 的"每次应用全新 custom-{uuid}"仍适用于首次应用及不同模板/不同仓库。
-    with db_lock:
-        c = db.cursor()
-        c.execute(
-            "SELECT scene_id, name FROM devops_pipeline_scene "
-            "WHERE market_scene_id=? AND repo_key=? AND is_active=1 LIMIT 1",
-            (market_id, repo_key),
-        )
-        existing = c.fetchone()
-    if existing:
-        log.info(f"Market scene idempotent reuse: market_id={market_id}, scene_id={existing[0]}, repo={repo_key}")
-        return {"message": f"场景 '{existing[1]}' 已应用于该仓库，复用既有场景",
-                "scene_id": existing[0], "reused": True}
+    # weekly-09 决策（平台主人确认）：scope=repo 的场景每次应用都是一个全新场景
+    # （custom-{uuid}），同一仓库基于同一模板创建多份自己的场景是正当需求，不能被
+    # 幂等复用挡住（应用后场景归用户所有，可自由改名/改配置）。market_scene_id 仅作
+    # 来源标记，不参与查重；唯一冲突判定是"仓库内同名场景"（见下）。
 
     # display_name 来源：用户输入（应用弹窗可编辑）→ 模板 display_name → 模板 name。
     # weekly-09：每次应用都弹窗让用户确认/改名；撞名 409 让用户改名重试。
@@ -1458,8 +1443,7 @@ def apply_market_scene(market_id: int, user: dict = Depends(require_no_session_t
         )
         conflict = c.fetchone()
     if conflict:
-        # P3 小项一：明确这是「同名冲突」（另一个场景已占用该名称），而非重复 apply 同一市场场景
-        raise HTTPException(status_code=409, detail={"code": 409, "message": f"同名冲突：仓库中已存在名为'{display_name}'的场景（非重复应用，重复 apply 同一市场场景会幂等复用），请更换名称后重试", "field": "display_name"})
+        raise HTTPException(status_code=409, detail={"code": 409, "message": f"仓库中已存在名为'{display_name}'的场景，请更换名称后重试", "field": "display_name"})
 
     # 新建（scope='repo'）。
     # weekly-09：scene_id 不再用模板 name（扁平命名空间会互相覆盖/409 挡路），

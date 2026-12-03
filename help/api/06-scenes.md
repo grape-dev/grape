@@ -215,8 +215,10 @@
 
 | Path | `{market_id}` |
 | Query | `repo` |
-| 出参 | `{"ok": true, "scene_id", "credential_required": [...], "cleared_skills": [{node_id, skill, owner}]}`（Issue #4041：模板中的 user 档个人技能被剥离为节点 `skill_pending`，列表回执被剥离节点） |
-| 返回 | 200；400 冲突 |
+| 出参 | `{"message", "scene_id", "credential_required": [...], "cleared_skills": [{node_id, skill, owner}]}`（Issue #4041：模板中的 user 档个人技能被剥离为节点 `skill_pending`，列表回执被剥离节点） |
+| 返回 | 200；400（技能/绑定冲突）；409（同仓库同名场景） |
+
+> 每次 apply 都创建独立的仓库级场景（`scene_id=custom-*`）；同一市场模板可在同一仓库重复应用，各自生成新场景，`market_scene_id` 仅作来源标记；只有场景名在同一仓库已存在时返回 409。
 
 ---
 

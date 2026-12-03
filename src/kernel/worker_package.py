@@ -116,6 +116,12 @@ MANIFEST = [
     "src/api/session_store.py",
     "src/api/knowledge.py",
     "src/api/merge_gate.py",  # Issue #752: worktree_guard 依赖（冲突标记扫描）
+    # Issue #4484（承 #4218）：pre-push branch_guard 在钩子进程内的端口自愈
+    # ``_ensure_guard_ports_bound()`` 惰性 ``from src.api import contracts_wiring``
+    # 并调 ``ensure_bound()`` 绑定 pipeline 端口。漏列时 worker 端守卫恒
+    # cannot-verify → 默认 fail-closed 阻断所有 ``grape git push``。
+    # 单文件随包（其域实现目标均由 "src/domains/" 条目覆盖），勿改整目录引入。
+    "src/api/contracts_wiring.py",
     # worker 侧 otel 实现在 src/domains/insight/observability/，已由 "src/domains/" 覆盖
     "src/domains/runtime/agents/",
     "src/domains/runtime/engine/",
@@ -1064,6 +1070,10 @@ def _cached_pkg_code_version() -> str:
 #: ModuleNotFoundError（A2A 去重回查 pipeline_status 是实锤路径）。
 WORKER_REQUIRED_IMPORTS = (
     "src.api.pipeline_status",
+    # Issue #4484（承 #4218）：pre-push 守卫钩子内端口自愈的入口模块。守卫进程
+    # 懒加载它，不在 agent 顶层 import 闭包里；漏列 = 钩子恒 cannot-verify，
+    # 全量 push 被 fail-closed 阻断，故列入打包期 fail-fast。
+    "src.api.contracts_wiring",
 )
 
 

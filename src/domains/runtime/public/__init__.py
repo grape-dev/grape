@@ -78,6 +78,8 @@ _RUNTIME_COLS = (
     # 恒空，且新增三列后该键盘位落到 `model_alignment`。补在**队尾**（不插中间，
     # 既有下标不位移），并让读写两侧共用下方 RUNTIME_COL_INDEX 取下标。
     "credential_uid",
+    # Issue #5326：引擎级「是否参与广播」开关（1=参与，默认开）。补在队尾，既有下标不位移。
+    "broadcast_enabled",
 )
 
 #: 列名 → 行内下标（行序唯一真源）。写侧 SQL 由本元组拼、读侧下标由本映射取，

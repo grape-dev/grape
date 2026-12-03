@@ -47,6 +47,7 @@ _ATTRIBUTION_KEYS = ("module", "port", "first_frame")
 PHASE_LABELS = {
     "dispatch": "派发阶段",
     "prompt": "提示词构建阶段",
+    "workspace": "工作区准备阶段",
     "execution": "执行阶段",
     "exception": "派发异常",
     "stream": "结果收尾阶段",
@@ -88,6 +89,12 @@ _TERMINATED_HINTS = ("sigkill", "sigterm", "killed", "被 kill", "被kill", "ter
                      "terminate", "shutdown", "进程被", "强制中止")
 _CANCELLED_HINTS = ("用户手动终止", "人工终止", "cancelled", "canceled")
 _DISPATCH_HINTS = ("dispatch", "派发", "入队", "no available engine", "engine offline")
+# Issue #5284：agent 尚未进入执行（基线闸门 / 建树 / 工作区不可用）≠ 进程被杀。
+# worker 对这些前置失败历史上以 exit_code=-1 上报，按负数退出码会被误判
+# terminated/ProcessKilled；先按工作区阶段特征收口。
+_WORKSPACE_HINTS = ("workspace baseline mismatch", "workspace_unavailable",
+                    "[workspace_unavailable]", "worktree_failed",
+                    "git worktree 创建失败", "git worktree ensure failed")
 # Issue #4887：上游 agent 运行时/模型网关把未捕获异常压成通用文案（本仓不产出该
 # 字符串，实际来自外部运行时），单独归为 UpstreamServerError，避免被当成普通
 # 退出码失败而丢失「不是本进程执行阶段崩溃」的语义。
@@ -111,6 +118,8 @@ def classify_phase(exit_code=None, hint: str = "") -> str:
     text = str(hint or "").lower()
     if any(k in text for k in _TIMEOUT_HINTS):
         return "timeout"
+    if any(k in text for k in _WORKSPACE_HINTS):
+        return "workspace"
     if any(k in text for k in _TERMINATED_HINTS):
         return "terminated"
     if any(k in text for k in _CANCELLED_HINTS):
@@ -138,6 +147,8 @@ def infer_error_type(exit_code=None, phase: str = "", hint: str = "") -> str:
         return "CancelledByUser"
     if phase == "dispatch":
         return "DispatchError"
+    if phase == "workspace":
+        return "WorkspaceSetupError"
     if is_generic_upstream_error(hint):
         return "UpstreamServerError"
     text = str(hint or "").lower()

@@ -5358,7 +5358,7 @@ function openBetaApply() {
         return r.json();
       }).then(function(t) {
         localStorage.setItem('token', t.token);
-        localStorage.setItem('app_cache_ver', '48');
+        localStorage.setItem('app_cache_ver', '49');
         localStorage.removeItem('repo_member_cache');
         localStorage.removeItem('currentRepo');
         localStorage.removeItem('current_org_id');
@@ -5518,7 +5518,7 @@ function openBetaApply() {
         return r.json();
       }).then(d => {
         localStorage.setItem('token', d.token);
-        localStorage.setItem('app_cache_ver', '48');
+        localStorage.setItem('app_cache_ver', '49');
         localStorage.removeItem(REPO_CACHE_KEY);
         localStorage.removeItem('currentRepo');
         localStorage.removeItem('current_org_id');
@@ -5546,7 +5546,7 @@ function openBetaApply() {
     const urlToken = p.get('token');
     if (urlToken) {
       localStorage.setItem('token', urlToken);
-      localStorage.setItem('app_cache_ver', '48');
+      localStorage.setItem('app_cache_ver', '49');
       // 每次 OAuth 登录都清除上一个用户的仓库缓存+选择+组织上下文——防止切换账号后看到旧数据或 403
       localStorage.removeItem(REPO_CACHE_KEY);
       localStorage.removeItem('currentRepo');
@@ -5575,14 +5575,14 @@ function openBetaApply() {
     }
 
     // Cache version check - only clear if version mismatch AND not in OAuth flow
-    // 同版本比较（原实现写 '48' 判 '47'，导致每次非 OAuth 加载都清一次 localStorage）
-    if (localStorage.getItem('app_cache_ver') !== '48') {
+    // 同版本比较（Issue #5326 升到 '49'；版本号写两侧一致，避免每次非 OAuth 加载都清一次 localStorage）
+    if (localStorage.getItem('app_cache_ver') !== '49') {
       const oldToken = localStorage.getItem('token');
       const oldUser = localStorage.getItem('user');
       localStorage.clear();
       if (oldToken) localStorage.setItem('token', oldToken);
       if (oldUser) localStorage.setItem('user', oldUser);
-      localStorage.setItem('app_cache_ver', '48');
+      localStorage.setItem('app_cache_ver', '49');
     }
 
     const token = localStorage.getItem('token');
