@@ -96,6 +96,7 @@ def observe_alert(result) -> str:
             inst["alert"].labels(result=r).inc()
     return r
 
+
 def observe_compensation(result) -> str:
     """记录一次「完成时点缺交接」的处置结果（Issue #5484），返回归一后的枚举值。"""
     r = _norm(result, COMPENSATE_RESULTS)

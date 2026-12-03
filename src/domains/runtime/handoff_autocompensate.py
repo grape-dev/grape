@@ -39,7 +39,20 @@ AUTO_COMPENSATE_META = "handoff:auto_compensate"
 COMPLETED_NO_HANDOFF = "COMPLETED_NO_HANDOFF"
 
 #: 进行中/已完成两态算「已认领」，第二次触发直接跳过（幂等）。
+#: ``dispatching`` 只在 ``_CLAIM_TTL_SEC`` 内有效（见 ``_claim_is_live``）。
 _CLAIMED_STATUSES = ("dispatching", "compensated")
+
+#: ``_try_claim`` 三态返回值：认领成功 / 已有有效认领 / 认领本身写失败。
+#: 后两者必须分开——写失败既没派发也没落标记，按 failed 记账才可告警/可重试。
+CLAIM_OK = "claimed"
+CLAIM_TAKEN = "taken"
+CLAIM_ERROR = "error"
+
+#: ``dispatching`` 认领的有效期（秒）。进程崩溃或 ``_update_marker`` 写失败会让标记
+#: 永久停在 dispatching，若不做超时回退，后续触发恒 skipped、补派永久断链。
+#: 120s > 派发超时 (_DISPATCH_TIMEOUT_SEC=30s) 留足线程调度余量；重复派发的最终
+#: 防线仍是端点规范交棒键去重。
+_CLAIM_TTL_SEC = 120
 
 #: 补派身份降级/失败等不派发结论
 STATUS_COMPENSATED = "compensated"
@@ -150,19 +163,58 @@ def _update_marker(task_id: str, at: str, patch: dict) -> bool:
         return False
 
 
+def _parse_at(raw) -> Any:
+    """标记里的 ``at``（ISO 8601）→ 带时区 datetime；缺失/坏值返回 None。"""
+    txt = str(raw or "").strip()
+    if not txt:
+        return None
+    try:
+        from datetime import datetime, timezone
+
+        parsed = datetime.fromisoformat(txt.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
+
+def _claim_is_live(entry: dict) -> bool:
+    """认领是否仍然有效：``compensated`` 永久有效，``dispatching`` 只在 TTL 内有效。
+
+    超时回退是崩溃自愈的必需品：进程在派发中途崩溃、或 ``_update_marker`` 写失败时，
+    标记会永远停在 dispatching。若无 TTL，后续每次触发都判「已认领」→ 补派永久断链
+    （巡检不读该标记，没人会来重置它）。真正的重复派发由端点规范交棒键兜底。
+    """
+    status = str(entry.get("status") or "")
+    if status == STATUS_COMPENSATED:
+        return True
+    if status not in _CLAIMED_STATUSES:
+        return False
+    at = _parse_at(entry.get("at"))
+    if at is None:
+        # 无时间戳无法判龄 → 保守当作仍持有（宁可少派一次，端点幂等键兜底）
+        return True
+    from datetime import datetime, timezone
+
+    age = (datetime.now(timezone.utc) - at).total_seconds()
+    return age < _CLAIM_TTL_SEC
+
+
 def _claimed(task_id: str) -> bool:
     for entry in _entries(task_id):
-        if (entry.get("error_code") == COMPLETED_NO_HANDOFF
-                and str(entry.get("status") or "") in _CLAIMED_STATUSES):
+        if entry.get("error_code") == COMPLETED_NO_HANDOFF and _claim_is_live(entry):
             return True
     return False
 
 
-def _try_claim(task_id: str, entry: dict) -> bool:
-    """原子认领：在 db_lock 内重读 errors，未认领才追加 dispatching 标记并提交。
+def _try_claim(task_id: str, entry: dict) -> str:
+    """原子认领：在 db_lock 内重读-判-写，返回 ``CLAIM_OK`` / ``CLAIM_TAKEN`` / ``CLAIM_ERROR``。
 
     两条收尾路径可能同时通过外层 ``_claimed`` 快判；这里再做一次「读-判-写」，
     保证同一时刻只有一条能写入认领标记（进程内并发；跨进程仍以端点幂等键为准）。
+
+    「已有有效认领」与「认领写失败」必须分开返回：写失败时既没派发、也没落任何标记，
+    若并入 TAKEN，调用方会记 ``already_compensated``，而 deploy 告警只消费 ``failed``
+    → 补派断链被静默。写失败按 failed 记账才能告警且可重试。
     """
     try:
         from src.domains.runtime.engine.transient_retry import (
@@ -176,16 +228,16 @@ def _try_claim(task_id: str, entry: dict) -> bool:
             for existing in entries:
                 if (isinstance(existing, dict)
                         and existing.get("error_code") == COMPLETED_NO_HANDOFF
-                        and str(existing.get("status") or "") in _CLAIMED_STATUSES):
-                    return False
+                        and _claim_is_live(existing)):
+                    return CLAIM_TAKEN
             entries.append(entry)
             c.execute("UPDATE agent_tasks SET errors=? WHERE id=?",
                       (json.dumps(entries[-TASK_ERROR_SLOTS:]), task_id))
             db.commit()
-            return True
-    except Exception as e:  # noqa: BLE001 - 认领写失败按失败处理（可重试）
+            return CLAIM_OK
+    except Exception as e:  # noqa: BLE001 - 认领写失败按 failed 记账（可重试），不吞成 skipped
         log.warning(f"[handoff-auto] atomic claim failed task={task_id}: {e}")
-        return False
+        return CLAIM_ERROR
 
 
 def _observe(result: str) -> None:
@@ -198,7 +250,14 @@ def _observe(result: str) -> None:
 
 
 def _record_outcome(task_id: str, status: str, **extra) -> bool:
-    """落「完成时点缺交接」结果标记 + 指标（A13：补派 outcome 必须可巡检）。"""
+    """落「完成时点缺交接」结果标记 + 指标（A13：补派 outcome 必须可巡检）。
+
+    同一任务同一结论只记一次：两条收尾路径/重复触发（例如无托管身份每次都会重走
+    ``no_identity`` 分支）不得把指标刷大，errors 里也不堆同义条目（QA 复审判断项）。
+    """
+    if any(e.get("error_code") == COMPLETED_NO_HANDOFF
+           and str(e.get("status") or "") == status for e in _entries(task_id)):
+        return True
     entry = {"error_code": COMPLETED_NO_HANDOFF, "at": _now_iso(), "status": status}
     entry.update(extra)
     ok = _append_marker(task_id, entry)
@@ -485,16 +544,28 @@ def auto_compensate_missing_handoff(
         return out
 
     # ⑤ 原子认领（读-判-写在同一 db_lock 内，避免两条收尾路径都通过 _claimed 后
-    #    各写一次 dispatching）；失败则回写 failed 允许下次重试。重复派发的最终防线
-    #    仍是端点规范交棒键去重，认领标记只减少并发重复尝试。
+    #    各写一次 dispatching）；认领本身写失败 → 按 failed 记账允许下次重试。
+    #    重复派发的最终防线仍是端点规范交棒键去重，认领标记只减少并发重复尝试。
     at = _now_iso()
-    if not _try_claim(task_id, {"error_code": COMPLETED_NO_HANDOFF, "at": at,
-                                "status": "dispatching", "marker": marker,
-                                "target": target, "idempotency_key": idem_key}):
+    claim = _try_claim(task_id, {"error_code": COMPLETED_NO_HANDOFF, "at": at,
+                                 "status": "dispatching", "marker": marker,
+                                 "target": target, "idempotency_key": idem_key})
+    if claim == CLAIM_TAKEN:
         _observe(STATUS_SKIPPED)
         out["status"] = STATUS_SKIPPED
         out["reason"] = "already_compensated"
         out["idempotency_key"] = _existing_key(task_id)
+        return out
+    if claim == CLAIM_ERROR:
+        # 认领写失败：既没派发、也没有任何标记 → 必须落 failed（deploy 告警只消费
+        # failed 分桶，归到 skipped 会让补派断链静默），并留给下一次触发/巡检重试。
+        _record_outcome(task_id, STATUS_FAILED, marker=marker, target=target,
+                        reason="claim_write_failed")
+        out["status"] = STATUS_FAILED
+        out["reason"] = "claim_write_failed"
+        out["detail"] = "claim marker write failed (retryable)"
+        log.warning(f"[handoff-auto] claim write failed task={task_id} "
+                    f"target={target} → recorded failed")
         return out
 
     fn = dispatcher or dispatch_via_a2a

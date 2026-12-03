@@ -93,6 +93,11 @@ def _cutoff():
         seconds=al.COMPLETED_NO_HANDOFF_WINDOW_SEC)).isoformat()
 
 
+def _count(cutoff):
+    """生产口径计数：存在期与统计窗口取同一截点（只统计窗口内命中）。"""
+    return runtime_public.alerts_completed_no_handoff_split(cutoff, cutoff)
+
+
 class TestMetric:
     def setup_method(self):
         _setup()
@@ -102,28 +107,28 @@ class TestMetric:
 
     def test_completed_task_with_marker_is_counted(self):
         _insert(1)
-        assert runtime_public.alerts_completed_no_handoff(_cutoff()) == [(REPO, 1)]
+        assert _count(_cutoff()) == [(REPO, 1)]
         assert al._repo_metrics()[REPO]["completed_no_handoff"] == 1.0
 
     def test_task_without_marker_is_not_counted(self):
         _insert(2, errors="")
-        assert runtime_public.alerts_completed_no_handoff(_cutoff()) == []
+        assert _count(_cutoff()) == []
         assert al._repo_metrics().get(REPO, {}).get("completed_no_handoff") == 0.0
 
     def test_failed_task_with_marker_is_not_counted(self):
         """只有「完成」才计入；失败任务缺交接不是本规则口径（另有失败率规则）。"""
         _insert(3, status="failed")
-        assert runtime_public.alerts_completed_no_handoff(_cutoff()) == []
+        assert _count(_cutoff()) == []
 
     def test_completion_outside_window_is_not_counted(self):
         _insert(4, minutes_ago=120)
-        assert runtime_public.alerts_completed_no_handoff(_cutoff()) == []
+        assert _count(_cutoff()) == []
 
     def test_counts_all_marker_statuses(self):
         """开关关闭（status=disabled）也算「完成时点缺交接」的事实。"""
         _insert(5, errors='{"error_code": "COMPLETED_NO_HANDOFF", "status": "disabled"}')
         _insert(6, errors='{"error_code": "COMPLETED_NO_HANDOFF", "status": "failed"}')
-        assert runtime_public.alerts_completed_no_handoff(_cutoff()) == [(REPO, 2)]
+        assert _count(_cutoff()) == [(REPO, 2)]
 
 
 class TestSeedRule:

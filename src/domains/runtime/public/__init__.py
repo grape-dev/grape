@@ -7145,37 +7145,22 @@ def alerts_task_timeout(fail_cutoff: str, signature: str) -> list[tuple]:
 COMPLETED_NO_HANDOFF_SIGNATURE = "COMPLETED_NO_HANDOFF"
 
 
-def alerts_completed_no_handoff(
-        cutoff: str,
-        signature: str = COMPLETED_NO_HANDOFF_SIGNATURE) -> list[tuple]:
-    """窗口内「完成时点缺交接」任务按仓库计数 [(repo_key, count)]。
-
-    口径：`status='completed'` + `completed_at` 时间下界 + errors 里出现
-    `COMPLETED_NO_HANDOFF` 结构化标记（handoff 自动补派链路在完成时点写入，
-    开关关闭也写，status 为 compensated/disabled/failed/no_identity 均计入）。
-    失败任务的缺交接不计入本规则（失败率另有 task_failure_rate）。
-    """
-    like = f"%{signature}%"
-    with _any_cursor() as c:
-        c.execute(
-            "SELECT repo_key, COUNT(*) FROM agent_tasks"
-            " WHERE repo_key IS NOT NULL AND repo_key != ''"
-            "   AND status='completed'"
-            "   AND completed_at IS NOT NULL AND completed_at != '' AND completed_at >= ?"
-            "   AND errors LIKE ?"
-            " GROUP BY repo_key", (cutoff, like))
-        return [tuple(r) for r in (c.fetchall() or [])]
-
-
 def alerts_completed_no_handoff_split(
         window_cutoff: str, presence_cutoff: str,
         signature: str = COMPLETED_NO_HANDOFF_SIGNATURE) -> list[tuple]:
     """按「存在期」保留维度、按「统计窗口」计数：[(repo_key, window_count)]。
 
+    口径：`status='completed'` + `completed_at` 时间下界 + errors 里出现
+    `COMPLETED_NO_HANDOFF` 结构化标记（handoff 自动补派链路在完成时点写入，
+    开关关闭也写，status 为 compensated/disabled/failed/no_identity 均计入）。
+    失败任务的缺交接不计入本规则（失败率另有 task_failure_rate）。
+
     Issue #5484 P1：告警求值器只遍历本轮有指标的仓库；若某仓库的缺交接完成后
     滑出 1h 统计窗口就从维度集合里消失，已 firing 的事件永远等不到 resolved。
     这里用更长的存在期（必须 > 统计窗口）保留仓库维度，窗口计数可为 0——求值器
     据此走 0 值 → resolved 分支，与 #3750 webhook 拒绝的 PRESENCE 同型。
+    **本函数是唯一生产口径**：早先只看统计窗口的同名计数版已删除（它返回的维度
+    会随窗口漂移，告警事件收不了口），新增调用方一律走这里。
     """
     like = f"%{signature}%"
     with _any_cursor() as c:

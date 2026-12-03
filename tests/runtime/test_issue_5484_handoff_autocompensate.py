@@ -387,3 +387,90 @@ def test_real_a2a_endpoint_same_key_dedupe_classified_idempotent(monkeypatch):
         errors = db.cursor().execute(
             "SELECT errors FROM agent_tasks WHERE id=?", (TASK,)).fetchone()[0] or ""
     assert '"idempotent": true' in errors
+
+
+# ------------------------------------------------- S3 认领失败/超时/指标去重（QA 复审整改）
+
+
+def _seed_marker(entry):
+    """直接把一条 COMPLETED_NO_HANDOFF 标记写进任务 errors（模拟历史/崩溃残留）。"""
+    with db_lock:
+        db.cursor().execute("UPDATE agent_tasks SET errors=? WHERE id=?",
+                            (json.dumps([entry], ensure_ascii=False), TASK))
+        db.commit()
+
+
+def _task_errors():
+    with db_lock:
+        return db.cursor().execute(
+            "SELECT errors FROM agent_tasks WHERE id=?", (TASK,)).fetchone()[0] or ""
+
+
+def test_claim_write_failure_is_reported_failed_not_skipped(monkeypatch):
+    """认领标记写失败（DB 故障）→ 必须按 failed 记账，不得静默成 already_compensated。
+
+    deploy 告警只消费 ``result=failed``；把「写失败」归到 skipped 会让补派断链静默——
+    既没有下游派发，也没有失败证据（巡检/告警都看不见）。
+    """
+    _seed()
+    fake = _Dispatcher()
+
+    def boom():
+        raise RuntimeError("db is locked")
+
+    monkeypatch.setattr(hac, "_rt", boom)
+    out = _call(fake)
+
+    assert out["status"] == "failed"
+    assert out["reason"] == "claim_write_failed"
+    assert fake.calls == [], "认领失败不得派发（无标记派发会造成重复下游）"
+    assert '"status": "failed"' in _task_errors(), "写失败必须落 failed 标记供告警消费"
+
+
+def test_stale_dispatching_claim_allows_retry_after_ttl():
+    """dispatching 标记超时（进程崩溃 / _update_marker 写失败）→ 允许下一次重试。"""
+    from datetime import datetime, timedelta, timezone
+
+    _seed()
+    stale_at = (datetime.now(timezone.utc)
+                - timedelta(seconds=hac._CLAIM_TTL_SEC + 1)).isoformat()
+    _seed_marker({"error_code": hac.COMPLETED_NO_HANDOFF, "at": stale_at,
+                  "status": "dispatching", "marker": f"auto:{TASK}", "target": "qa"})
+    fake = _Dispatcher()
+    out = _call(fake)
+
+    assert out["status"] == "compensated", f"过期认领不得永久挡死补派：{out}"
+    assert len(fake.calls) == 1
+
+
+def test_fresh_dispatching_claim_still_blocks_retry():
+    """未过期的 dispatching 仍算已认领（并发双触发只派一次）。"""
+    from datetime import datetime, timezone
+
+    _seed()
+    fresh_at = (datetime.now(timezone.utc).isoformat())
+    _seed_marker({"error_code": hac.COMPLETED_NO_HANDOFF, "at": fresh_at,
+                  "status": "dispatching", "marker": f"auto:{TASK}", "target": "qa"})
+    fake = _Dispatcher()
+    out = _call(fake)
+
+    assert out["status"] == "skipped"
+    assert out["reason"] == "already_compensated"
+    assert fake.calls == []
+
+
+def test_repeat_no_identity_records_metric_once(monkeypatch):
+    """无托管身份每次触发都会走到，但同一任务同一结论只记一次（避免指标被放大）。"""
+    _seed()
+    seen: list = []
+    monkeypatch.setattr(hac, "_observe", lambda r: seen.append(r))
+
+    first = hac.auto_compensate_missing_handoff(
+        _task(), _missing_report(), dispatcher=_Dispatcher(), identity=None)
+    second = hac.auto_compensate_missing_handoff(
+        _task(), _missing_report(), dispatcher=_Dispatcher(), identity=None)
+
+    assert first["status"] == second["status"] == "no_identity"
+    assert seen == ["no_identity"], f"重复自报不得重复计数：{seen}"
+    entries = [e for e in hac._entries(TASK) if e.get("status") == "no_identity"]
+    assert len(entries) == 1, f"同一结论只落一条标记：{entries}"
