@@ -112,8 +112,10 @@ class TestTierResolution:
             if isinstance(n, ast.Call)
             and isinstance(n.func, ast.Attribute)
             and n.func.attr == "setdefault"
+            and n.args
+            and getattr(n.args[0], "value", None) == "RUNTIME_TIMEOUT_TIER"
         ]
-        assert len(calls) == 1, "expected exactly one env_extra.setdefault call"
+        assert len(calls) == 1, "expected one RUNTIME_TIMEOUT_TIER setdefault"
         call = calls[0]
         assert [getattr(a, "value", None) for a in call.args] == [
             "RUNTIME_TIMEOUT_TIER", "max"]
@@ -430,6 +432,16 @@ class TestTimeoutAttribution:
         clean = tp.build_timeout_failure_message(
             {"skill": "coding", "agent_type": "coding"}, 7200, env={})
         assert "overridden_by_env" not in clean
+
+    def test_failure_message_env_none_reads_process_env(self, monkeypatch):
+        """生产调用形态 env=None：os.environ 是 os._Environ 而非 dict，
+        必须按 Mapping 判断，否则 overridden_by_env 永不输出（QA CS3-08）。"""
+        monkeypatch.setenv("RUNTIME_TASK_TIMEOUT", "3600")
+        monkeypatch.setenv("AGENT_SILENT_WINDOW", "1200")
+        msg = tp.build_timeout_failure_message(
+            {"skill": "coding", "agent_type": "coding"}, 3600)
+        assert "tier=max" in msg
+        assert "overridden_by_env=RUNTIME_TASK_TIMEOUT,AGENT_SILENT_WINDOW" in msg
 
 
 # ── AC5：超时收尾 progress_snapshot ───────────────────────────

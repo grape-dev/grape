@@ -152,6 +152,22 @@ class TestRecoverCutoffAlignment:
         age = (datetime.now(timezone.utc) - datetime.fromisoformat(cut_iso)).total_seconds()
         assert age >= 7200, f"带 tier=max 的任务回收阈值应 ≥7200s，实际 {age}"
 
+    def test_encrypted_env_extra_extends_cutoff(self, monkeypatch):
+        """C-1 现网形态：env_extra 落库为 enc:v1 信封，必须解密后才能取到档位。
+
+        直接 json.loads 信封会静默失败 → 回收侧退回 agent_type 3600s，与本地
+        7200s 双跑；本用例覆盖「密文 → 解密 → 阈值」整段。"""
+        from src.domains.runtime.engine.env_extra_security import encrypt_env_extra
+        monkeypatch.delenv("TASK_RECOVER_STALE_SECONDS", raising=False)
+        monkeypatch.delenv("RUNTIME_TASK_TIMEOUT", raising=False)
+        raw = encrypt_env_extra({"RUNTIME_TIMEOUT_TIER": "max"})
+        env = service._parse_reap_task_env(raw, "t_c1_enc")
+        assert env and env["RUNTIME_TIMEOUT_TIER"] == "max"
+        cut_iso = service._recover_cutoff_for_agent("issue", env)
+        age = (datetime.now(timezone.utc) - datetime.fromisoformat(cut_iso)).total_seconds()
+        assert age >= 7200, f"密文 env_extra 回收阈值应 ≥7200s，实际 {age}"
+        assert service._parse_reap_task_env("not-a-json", "t_c1_bad") is None
+
     def test_deploy_env_matches_worker_watchdog(self, monkeypatch):
         """QA 五轮四轮 S3 回归：部署级 RUNTIME_TASK_TIMEOUT 下回收阈值须跟随看门狗。
 
