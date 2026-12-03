@@ -3627,6 +3627,34 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
         except Exception as e:
             log.warning(f"Pipeline: issue_updated label-only check failed: {e}")
 
+    # 2.15 Issue #5365：评论族环路 parent/loop 元数据 + 阈值终止。
+    # 常规评论无 parent/loop 字段 → 空 meta，不改变行为；携带 loop_depth 且达阈值
+    # 的回执链在派发前终止并留痕，作为去重（#1667/#4088/#4909）之外的双保险。
+    if event_type in _COMMENT_EVENT_TYPES:
+        try:
+            from src.kernel.event_scope import (
+                comment_loop_metadata, is_comment_loop_exceeded)
+            _loop_payload = evt.get("payload", {}) or {}
+            _loop_meta = comment_loop_metadata(_loop_payload)
+            if _loop_meta:
+                _loop_payload.setdefault("_loop", {}).update(_loop_meta)
+                evt["payload"] = _loop_payload
+                if is_comment_loop_exceeded(_loop_meta.get("loop_depth", 0)):
+                    from src.api.event_store import append_skipped_event
+                    append_skipped_event(
+                        repo_key, event_type, "comment_loop_exceeded",
+                        detail=(f"parent_comment_id="
+                                f"{_loop_meta.get('parent_comment_id', '')} "
+                                f"loop_depth={_loop_meta.get('loop_depth', 0)}"),
+                        issue_id=_pre_issue_id)
+                    result["skipped"] = "comment_loop_exceeded"
+                    log.info(f"Pipeline skip: comment loop depth exceeded "
+                             f"(event={event_type}, issue={_pre_issue_id}, "
+                             f"loop_depth={_loop_meta.get('loop_depth', 0)}, repo={repo_key})")
+                    return result
+        except Exception as _loop_e:
+            log.warning(f"Pipeline: comment loop metadata check failed (allow-through): {_loop_e}")
+
     # 2.2 L1 事件准入过滤（Issue #49，可配置规则 event_action_filter）
     # 按 action + 操作者 + changes 判定：过滤无意义动作、edit 需 description 变更、PR update 按操作者、
     # close 副作用-only（执行关闭后短路不进入 agent）。

@@ -10,10 +10,17 @@
 参见 issue-49-multi-vcs-extension-design.md §3.6
 """
 import json
+import re
 import time as _time
 
 from src.kernel.config import log
+from src.kernel.event_scope import COMMENT_EVENT_TYPES as _COMMENT_EVENT_TYPES
 from src.domains.runtime.vcs.event_types import pr_update_triggers_subscription
+
+# Issue #5365：Agent 自写回执评论前缀（正文以 ``[<Role> Agent]`` 开头）。
+# 严格锚定正文起始（允许前导空白），角色名限 1–80 个非换行/右括号字符，
+# 以 `` Agent]`` 收尾，避免误伤真人正文中偶然出现的中括号。
+AGENT_SELF_COMMENT_PREFIX_RE = re.compile(r"^\s*\[([^\]\n]{1,80}?)\s+Agent\]", re.IGNORECASE)
 
 # 规则缓存（进程内 TTL，避免每次事件都查库）
 # 结构: {(vcs_source, event_type): {action: rule}}
@@ -96,6 +103,25 @@ def _get_actor(payload: dict) -> str:
     return "bot" if actor_name in bots else "user"
 
 
+def extract_comment_body(payload: dict) -> str:
+    """评论正文（GitCode/GitHub/Gitee payload 形态统一取值）。"""
+    if not isinstance(payload, dict):
+        return ""
+    _oa = payload.get("object_attributes") or {}
+    if not isinstance(_oa, dict):
+        _oa = {}
+    _cm = payload.get("comment") or {}
+    if not isinstance(_cm, dict):
+        _cm = {}
+    return str(_oa.get("note") or _cm.get("body") or payload.get("body") or "")
+
+
+def detect_agent_self_comment(payload: dict) -> str:
+    """正文命中 ``[<Role> Agent]`` 前缀时返回角色名，否则返回空串。"""
+    m = AGENT_SELF_COMMENT_PREFIX_RE.match(extract_comment_body(payload))
+    return m.group(1).strip() if m else ""
+
+
 def _resolve_action(payload: dict) -> str:
     """从 payload 提取 action（D2/D3，Issue #5302）。
 
@@ -139,6 +165,16 @@ def evaluate_event_action(event_type: str, payload: dict, vcs_source: str = "") 
       - "no_rule"    → 无匹配规则，按放行处理（保守：不因缺规则误杀）
     """
     rules = load_event_action_rule()
+
+    # Issue #5365：评论族内置来源过滤——正文以 ``[<Role> Agent]`` 开头的 Agent 自写
+    # 回执评论不派发（与账号级 bot 自循环护栏互补：actor 不在 bot 名单时仍能兜底）。
+    # 该判定先于规则匹配，即使无匹配规则（no_rule 默认放行）也按 skip 处理。
+    if event_type in _COMMENT_EVENT_TYPES:
+        _role = detect_agent_self_comment(payload)
+        if _role:
+            return {"decision": "skip",
+                    "reason": f"agent_self_comment_prefix:{_role}",
+                    "actor_type": _get_actor(payload), "side_effect": ""}
 
     # 优先匹配平台专属规则
     evt_rules = rules.get((vcs_source, event_type))
