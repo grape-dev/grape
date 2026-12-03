@@ -431,3 +431,71 @@ def test_route_coverage_empty_state():
         assert j["engines"] == [] and j["rows"] == []
     finally:
         _drop_override()
+
+
+# ---------------------------------------------------------------- Seam C：前端源级
+
+_FRONTEND = os.path.join(os.path.dirname(__file__), "..", "..",
+                         "src", "api", "frontend")
+OBS_VUE = os.path.join(_FRONTEND, "app", "src", "views", "ObservabilityView.vue")
+LOCALES = os.path.join(_FRONTEND, "shell", "locales")
+
+
+def _vue_src():
+    with open(OBS_VUE, encoding="utf-8") as fh:
+        return fh.read()
+
+
+def test_vue_plugins_section_calls_three_endpoints():
+    """分区 'plugins' 注册进大 Tab 与 onMounted 白名单，且三端点都被调用。"""
+    src = _vue_src()
+    assert "'overview', 'devices', 'inspect', 'plugins'" in src, "大 Tab 清单未注册 plugins"
+    assert "'overview', 'devices', 'inspect', 'plugins'].includes(" in src, \
+        "onMounted initialSection 白名单未放行 plugins"
+    assert "'/obs/plugin-calls/summary?" in src
+    assert "'/obs/plugin-calls?" in src, "明细端点未调用"
+    assert "'/obs/plugin-coverage'" in src
+
+
+def test_vue_plugins_block_no_hardcoded_chinese():
+    """插件分区模板文案全走 t()：剔除 HTML 注释后块内不得出现裸中文。
+
+    口径对齐仓内中文 literal 棘轮（注释豁免；用户可见文案必须走 i18n）。
+    """
+    import re
+    src = _vue_src()
+    block = src.split("section === 'plugins'", 1)[1].split("</template>", 1)[0]
+    visible = "\n".join(ln for ln in block.splitlines() if "<!--" not in ln)
+    assert not re.search(r"[\u4e00-\u9fff]", visible), "插件分区模板出现硬编码中文"
+
+
+_PG_KEYS = (
+    "title", "hint", "kpi_calls", "kpi_failed", "kpi_plugins", "kpi_fail_rate",
+    "chart_trend", "chart_calls", "chart_failed",
+    "stats_title", "stats_plugin", "stats_calls", "stats_failed", "stats_rate",
+    "stats_avg", "stats_last",
+    "detail_title", "detail_hint", "col_time", "col_plugin", "col_command",
+    "col_adapter", "col_duration", "col_exit", "col_outcome", "col_task",
+    "col_engine", "col_repo", "col_error",
+    "filter_plugin", "filter_all", "filter_outcome", "search_ph", "count_text",
+    "prev_page", "next_page", "empty",
+    "cov_title", "cov_hint", "cov_col_plugin", "cov_col_version", "cov_col_status",
+    "cov_show_disabled", "cov_present", "cov_missing", "cov_no_engines", "cov_offline",
+    "cov_empty",
+    "outcome_success", "outcome_failed", "outcome_timeout",
+)
+
+
+@pytest.mark.parametrize("lang", ["zh", "en"])
+def test_locale_pg_keys_present(lang):
+    """zh/en observability.json 均含插件分区全部词条（缺键 = 界面显示裸 key）。"""
+    import json
+    path = os.path.join(LOCALES, lang, "observability.json")
+    with open(path, encoding="utf-8") as fh:
+        data = json.load(fh)
+    assert data["section"]["plugins"], f"{lang}: section.plugins 缺失"
+    assert data["view_hint"]["plugins"], f"{lang}: view_hint.plugins 缺失"
+    pg = data["pg"]
+    for key in _PG_KEYS:
+        assert isinstance(pg.get(key), str) and pg[key].strip(), \
+            f"{lang}/observability.json 缺 pg.{key}"

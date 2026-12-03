@@ -22,8 +22,8 @@
         </div>
         <div v-else class="obv-headtools">
           <span class="ts t3">{{ lastUpdate }}</span>
-          <button class="bt bt-o bt-s" @click="refreshObs()">{{ t('refresh') }}</button>
-          <label class="ts t3 obv-autolbl"
+          <button class="bt bt-o bt-s" @click="headerRefresh()">{{ t('refresh') }}</button>
+          <label v-if="section !== 'plugins'" class="ts t3 obv-autolbl"
             ><input v-model="autoOn" type="checkbox" style="margin: 0" @change="toggleAuto" />{{
               t('auto_refresh')
             }}</label
@@ -31,15 +31,15 @@
         </div>
       </div>
 
-      <!-- ═══ 页内大 Tab（三视图） ═══ -->
+      <!-- ═══ 页内大 Tab（四视图） ═══ -->
       <div class="obv-bigtabs">
         <a
-          v-for="v in ['overview', 'devices', 'inspect']"
+          v-for="v in ['overview', 'devices', 'inspect', 'plugins']"
           :key="v"
           :class="{ on: section === v }"
           @click="switchSection(v)"
         >
-          <div class="obv-tab-ic">{{ { overview: '📊', devices: '💻', inspect: '▶' }[v] }}</div>
+          <div class="obv-tab-ic">{{ { overview: '📊', devices: '💻', inspect: '▶', plugins: '🧩' }[v] }}</div>
           <div class="obv-tab-t">{{ t('section.' + v) }}</div>
           <div class="obv-tab-h">{{ t('view_hint.' + v) }}</div>
         </a>
@@ -398,6 +398,274 @@
           <button class="bt bt-o bt-s" @click="sbxNext()">›</button>
         </div>
       </template>
+        </template>
+
+        <!-- 插件观测（Issue #5516：趋势 + 明细分页 + 全引擎覆盖矩阵） -->
+        <template v-else-if="section === 'plugins'">
+          <div v-if="pgLoading" class="loading">{{ t('loading') }}</div>
+          <div v-else-if="pgError" class="error">{{ pgError }}</div>
+          <template v-else>
+            <!-- 趋势工具行：窗口选择 + 覆盖矩阵开关 -->
+            <div class="obv-logfilter">
+              <span class="stabs obv-rangbar">
+                <a
+                  v-for="r in ['24h', '72h', '7d', '30d']"
+                  :key="r"
+                  :class="{ ac: pgRange === r }"
+                  @click="setPgRange(r)"
+                  >{{ r }}</a
+                >
+              </span>
+              <label class="ts t3 obv-autolbl"
+                ><input
+                  v-model="pgIncludeDisabled"
+                  type="checkbox"
+                  style="margin: 0"
+                  @change="loadPgCoverage()"
+                />{{ t('pg.cov_show_disabled') }}</label
+              >
+            </div>
+            <!-- KPI -->
+            <div class="obv-kpigrid">
+              <div class="cd obv-kpi">
+                <div class="ts t3">{{ t('pg.kpi_calls') }}</div>
+                <div class="obv-kpi-v">{{ (pgSummary.total_calls || 0).toLocaleString() }}</div>
+              </div>
+              <div class="cd obv-kpi">
+                <div class="ts t3">{{ t('pg.kpi_failed') }}</div>
+                <div class="obv-kpi-v">{{ (pgSummary.total_failed || 0).toLocaleString() }}</div>
+              </div>
+              <div class="cd obv-kpi">
+                <div class="ts t3">{{ t('pg.kpi_plugins') }}</div>
+                <div class="obv-kpi-v">{{ (pgSummary.plugins || []).length }}</div>
+              </div>
+              <div class="cd obv-kpi">
+                <div class="ts t3">{{ t('pg.kpi_fail_rate') }}</div>
+                <div class="obv-kpi-v">{{ pgFailRateText }}</div>
+              </div>
+            </div>
+            <!-- 调用趋势（叠柱：调用/失败） -->
+            <div class="cd obv-chartbox">
+              <div class="ts t3 obv-chart-lbl">{{ t('pg.chart_trend') }}</div>
+              <div :ref="(el) => setChartEl('chartPgTrend', el)" class="obv-chart220"></div>
+            </div>
+            <!-- 按插件统计 -->
+            <div class="cd">
+              <div class="cd-h">
+                <h2 class="ts t2">{{ t('pg.stats_title') }}</h2>
+              </div>
+              <div v-if="!pgStatsRows.length" class="ts t2" style="padding: 20px; text-align: center">
+                {{ t('pg.empty') }}
+              </div>
+              <div v-else class="tw">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>{{ t('pg.stats_plugin') }}</th>
+                      <th>{{ t('pg.stats_calls') }}</th>
+                      <th>{{ t('pg.stats_failed') }}</th>
+                      <th>{{ t('pg.stats_rate') }}</th>
+                      <th>{{ t('pg.stats_avg') }}</th>
+                      <th>{{ t('pg.stats_last') }}</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr v-for="p in pgStatsRows" :key="p.plugin">
+                      <td style="font-weight: 600">{{ p.plugin }}</td>
+                      <td>{{ p.calls }}</td>
+                      <td :style="{ color: p.failed ? 'var(--r)' : 'var(--t2)' }">{{ p.failed }}</td>
+                      <td>{{ pgRateText(p) }}</td>
+                      <td class="ts t2">{{ p.avg_duration_ms }}</td>
+                      <td class="ts t2">{{ pgFmtTime(p.last_called_at) }}</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+            <!-- 调用明细（分页 + 组合筛选） -->
+            <div class="cd">
+              <div class="cd-h">
+                <h2 class="ts t2">{{ t('pg.detail_title') }}</h2>
+                <span class="ts t3">{{ t('pg.detail_hint') }}</span>
+              </div>
+              <div class="obv-logfilter">
+                <select v-model="pgFacetPlugin" class="obv-logsel" @change="pgApplyFilters()">
+                  <option value="">{{ t('pg.filter_plugin') }}</option>
+                  <option v-for="p in pgFacetPlugins" :key="p" :value="p">{{ p }}</option>
+                </select>
+                <select v-model="pgOutcome" class="obv-logsel" @change="pgApplyFilters()">
+                  <option value="">{{ t('pg.filter_outcome') }}</option>
+                  <option
+                    v-for="oc in ['success', 'failed', 'timeout']"
+                    :key="oc"
+                    :value="oc"
+                    >{{ t('pg.outcome_' + oc) }}</option
+                  >
+                </select>
+                <input
+                  v-model="pgQ"
+                  type="text"
+                  class="obv-logq"
+                  :placeholder="t('pg.search_ph')"
+                  @keydown.enter.exact.prevent="pgApplyFilters()"
+                />
+                <button class="bt bt-o bt-s" @click="pgApplyFilters()">{{ t('search') }}</button>
+                <span class="ts t3">{{
+                  t('pg.count_text', {
+                    page: pgPage + 1,
+                    pages: pgTotalPages,
+                    total: pgTotal,
+                  })
+                }}</span>
+              </div>
+              <div v-if="pgDetailLoading" class="loading">{{ t('loading') }}</div>
+              <div
+                v-else-if="!pgItems.length"
+                class="ts t2"
+                style="padding: 20px; text-align: center"
+              >
+                {{ t('pg.empty') }}
+              </div>
+              <div v-else class="tw">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>{{ t('pg.col_time') }}</th>
+                      <th>{{ t('pg.col_plugin') }}</th>
+                      <th>{{ t('pg.col_command') }}</th>
+                      <th>{{ t('pg.col_adapter') }}</th>
+                      <th>{{ t('pg.col_outcome') }}</th>
+                      <th>{{ t('pg.col_duration') }}</th>
+                      <th>{{ t('pg.col_exit') }}</th>
+                      <th>{{ t('pg.col_task') }}</th>
+                      <th>{{ t('pg.col_engine') }}</th>
+                      <th>{{ t('pg.col_repo') }}</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <template v-for="it in pgItems" :key="it.id">
+                      <tr @click="pgToggleRow(it.id)" style="cursor: pointer">
+                        <td class="ts t2">{{ pgFmtTime(it.ts) }}</td>
+                        <td style="font-weight: 600">{{ it.plugin }}</td>
+                        <td>{{ it.command || '—' }}</td>
+                        <td class="ts t2">{{ it.adapter || '—' }}</td>
+                        <td :style="{ color: pgOutcomeColor(it.outcome), fontWeight: 'bold' }">
+                          {{ t('pg.outcome_' + (it.outcome || 'success')) }}
+                        </td>
+                        <td>{{ it.duration_ms }}</td>
+                        <td :style="{ color: it.exit_code ? 'var(--r)' : 'var(--t2)' }">
+                          {{ it.exit_code }}
+                        </td>
+                        <td class="ts t2">{{ it.task_id || '—' }}</td>
+                        <td class="ts t2">{{ it.runtime_id || '—' }}</td>
+                        <td class="ts t2" :title="it.repo_key">{{ shortRepo(it.repo_key) }}</td>
+                      </tr>
+                      <tr v-if="pgOpenRows.has(it.id)">
+                        <td :colspan="10" style="background: var(--bg)">
+                          <div class="obv-logbox">
+                            <div class="obv-logline">
+                              <span class="obv-logsrc">[{{ it.plugin }}]</span>
+                              <span class="obv-logmsg">{{ it.error_json || '—' }}</span>
+                            </div>
+                          </div>
+                        </td>
+                      </tr>
+                    </template>
+                  </tbody>
+                </table>
+              </div>
+              <div v-if="pgTotalPages > 1" class="obv-pager">
+                <button class="bt bt-o bt-s" :disabled="pgPage <= 0" @click="pgGoPage(-1)">
+                  {{ t('pg.prev_page') }}
+                </button>
+                <span class="ts t3">{{ pgPage + 1 }} / {{ pgTotalPages }}</span>
+                <button
+                  class="bt bt-o bt-s"
+                  :disabled="pgPage >= pgTotalPages - 1"
+                  @click="pgGoPage(1)"
+                >
+                  {{ t('pg.next_page') }}
+                </button>
+              </div>
+            </div>
+            <!-- 覆盖矩阵 -->
+            <div class="cd">
+              <div class="cd-h">
+                <h2 class="ts t2">{{ t('pg.cov_title') }}</h2>
+                <span class="ts t3">{{ t('pg.cov_hint') }}</span>
+              </div>
+              <div
+                v-if="!pgCovRows.length"
+                class="ts t2"
+                style="padding: 20px; text-align: center"
+              >
+                {{ t('pg.cov_empty') }}
+              </div>
+              <div
+                v-else-if="!pgCovEngines.length"
+                class="ts t2"
+                style="padding: 20px; text-align: center"
+              >
+                {{ t('pg.cov_no_engines') }}
+              </div>
+              <div v-else class="tw">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>{{ t('pg.cov_col_plugin') }}</th>
+                      <th>{{ t('pg.cov_col_version') }}</th>
+                      <th>{{ t('pg.cov_col_status') }}</th>
+                      <th
+                        v-for="e in pgCovEngines"
+                        :key="e.runtime_id"
+                        :title="pgEngineTitle(e)"
+                      >
+                        <span :style="{ color: e.status === 'online' ? 'var(--g)' : 'var(--t3)' }"
+                          >●</span
+                        >
+                        {{ e.engine_name || '#' + e.runtime_id }}
+                      </th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr
+                      v-for="row in pgCovRows"
+                      :key="row.plugin"
+                      :style="{ opacity: row.status === 'disabled' ? 0.55 : 1 }"
+                    >
+                      <td style="font-weight: 600">
+                        {{ row.display_name || row.plugin
+                        }}<span v-if="row.status === 'disabled'" class="ts t3"> · {{ t('off') }}</span>
+                      </td>
+                      <td class="ts t2">{{ row.version || '—' }}</td>
+                      <td>
+                        <span
+                          :style="{
+                            color: row.status === 'disabled' ? 'var(--y)' : 'var(--g)',
+                            fontWeight: 500,
+                          }"
+                          >{{ row.status }}</span
+                        >
+                      </td>
+                      <td
+                        v-for="e in pgCovEngines"
+                        :key="e.runtime_id"
+                        :title="pgCellTitle(row, e.runtime_id)"
+                        style="text-align: center"
+                      >
+                        <span
+                          v-if="pgCell(row, e.runtime_id) === 'present'"
+                          style="color: var(--g); font-weight: 600"
+                          >✓</span
+                        >
+                        <span v-else style="color: var(--r); font-weight: 600">✗</span>
+                      </td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </template>
         </template>
 
         <!-- 任务与日志 -->
@@ -2113,6 +2381,9 @@ function switchSection(v) {
   stopAuto()
   if (v === 'overview') {
     loadOverview()
+  } else if (v === 'plugins') {
+    // 插件观测：一次性拉三端点；手动刷新（与总览一致，不进 10s 轮询）
+    loadPluginAll()
   } else {
     refreshObs()
     if (autoOn.value) startAuto()
@@ -3482,6 +3753,242 @@ function logLevelColor(level) {
   return level === 'ERROR' || level === 'CRITICAL' ? '#dc2828' : '#d49c0f'
 }
 
+// ═══ 插件观测（Issue #5516：/obs/plugin-calls summary + detail + coverage）═══
+const pgRange = ref('24h')
+const PG_RANGE_HOURS = { '24h': 24, '72h': 72, '7d': 168, '30d': 720 }
+const pgSummary = ref({})
+const pgLoading = ref(false)
+const pgError = ref('')
+const pgDetail = ref({})
+const pgDetailLoading = ref(false)
+const pgFacetPlugin = ref('')
+const pgOutcome = ref('')
+const pgQ = ref('')
+const pgPage = ref(0)
+const pgPageSize = ref(10)
+const pgOpenRows = reactive(new Set())
+const pgCoverage = ref({})
+const pgIncludeDisabled = ref(false)
+
+const pgStatsRows = computed(() => (pgSummary.value || {}).plugins || [])
+const pgItems = computed(() => (pgDetail.value || {}).items || [])
+const pgTotal = computed(() => (pgDetail.value || {}).total || 0)
+const pgFacetPlugins = computed(
+  () => ((pgDetail.value || {}).facets || {}).plugins || []
+)
+const pgTotalPages = computed(() => Math.max(1, Math.ceil(pgTotal.value / pgPageSize.value)))
+const pgCovRows = computed(() => (pgCoverage.value || {}).rows || [])
+const pgCovEngines = computed(() => (pgCoverage.value || {}).engines || [])
+const pgFailRateText = computed(() => {
+  const s = pgSummary.value || {}
+  if (!s.total_calls) return '—'
+  return Math.round((s.total_failed / s.total_calls) * 1000) / 10 + '%'
+})
+
+function headerRefresh() {
+  if (section.value === 'plugins') {
+    loadPluginAll()
+    return
+  }
+  refreshObs()
+}
+function setPgRange(r) {
+  if (pgRange.value === r) return
+  pgRange.value = r
+  loadPgSummary()
+}
+function pgRepoParam() {
+  const full = repoFull()
+  return full ? 'repo=' + encodeURIComponent(full) : ''
+}
+function loadPluginAll() {
+  loadPgSummary()
+  loadPgDetail()
+  loadPgCoverage()
+  lastUpdate.value = new Date().toLocaleTimeString('zh-CN')
+}
+function loadPgSummary() {
+  const qp = ['range_hours=' + (PG_RANGE_HOURS[pgRange.value] || 24), 'buckets=24']
+  const rp = pgRepoParam()
+  if (rp) qp.push(rp)
+  pgLoading.value = true
+  API()
+    .get('/obs/plugin-calls/summary?' + qp.join('&'))
+    .then(function (d) {
+      pgSummary.value = d || {}
+      pgLoading.value = false
+      pgError.value = ''
+      nextTick(function () {
+        renderPgTrend()
+      })
+    })
+    .catch(function (e) {
+      pgLoading.value = false
+      pgError.value = t('load_failed', { msg: e.message || e })
+    })
+}
+function loadPgDetail() {
+  const qp = ['limit=' + pgPageSize.value, 'offset=' + pgPage.value * pgPageSize.value]
+  if (pgFacetPlugin.value) qp.push('plugin=' + encodeURIComponent(pgFacetPlugin.value))
+  if (pgOutcome.value) qp.push('outcome=' + encodeURIComponent(pgOutcome.value))
+  if (pgQ.value) qp.push('q=' + encodeURIComponent(pgQ.value))
+  const rp = pgRepoParam()
+  if (rp) qp.push(rp)
+  pgDetailLoading.value = true
+  API()
+    .get('/obs/plugin-calls?' + qp.join('&'))
+    .then(function (d) {
+      pgDetail.value = d || {}
+      pgDetailLoading.value = false
+    })
+    .catch(function () {
+      pgDetailLoading.value = false
+    })
+}
+function loadPgCoverage() {
+  const qp = []
+  if (pgIncludeDisabled.value) qp.push('include_disabled=true')
+  const rp = pgRepoParam()
+  if (rp) qp.push(rp)
+  API()
+    .get('/obs/plugin-coverage' + (qp.length ? '?' + qp.join('&') : ''))
+    .then(function (d) {
+      pgCoverage.value = d || {}
+    })
+    .catch(function () {})
+}
+function pgApplyFilters() {
+  pgPage.value = 0
+  loadPgDetail()
+}
+function pgGoPage(delta) {
+  const np = pgPage.value + delta
+  if (np < 0 || np >= pgTotalPages.value) return
+  pgPage.value = np
+  loadPgDetail()
+}
+function pgToggleRow(id) {
+  if (pgOpenRows.has(id)) pgOpenRows.delete(id)
+  else pgOpenRows.add(id)
+}
+function pgRateText(p) {
+  const n = Number(p && p.failure_rate)
+  if (!isFinite(n)) return '—'
+  return Math.round(n * 1000) / 10 + '%'
+}
+function pgOutcomeColor(oc) {
+  return oc === 'success' ? 'var(--g)' : 'var(--r)'
+}
+function pgFmtTime(s) {
+  return String(s || '').replace('T', ' ').substring(0, 19) || '—'
+}
+function pgCell(row, rid) {
+  const c = (row.cells || {})[String(rid)]
+  return c ? String(c.presence) : ''
+}
+function pgCellTitle(row, rid) {
+  const c = (row.cells || {})[String(rid)]
+  if (!c) return ''
+  if (c.presence === 'present') {
+    return t('pg.cov_present') + (c.version ? ' · v' + c.version : '')
+  }
+  return t('pg.cov_missing')
+}
+function pgEngineTitle(e) {
+  if (!e) return ''
+  const st = e.status === 'online' ? '🟢' : '⚫ ' + t('pg.cov_offline')
+  return st + ' · ' + (e.engine_name || '#' + e.runtime_id)
+}
+function pgFmtAxis(iso) {
+  const d = new Date(iso)
+  if (isNaN(d.getTime())) return ''
+  const hm = String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0')
+  return pgRange.value === '24h' || pgRange.value === '72h' ? hm : d.getMonth() + 1 + '/' + d.getDate() + ' ' + hm
+}
+function renderPgTrend() {
+  const echarts = G.echarts
+  const el = chartRefsEl('chartPgTrend')
+  if (!el) return
+  if (!echarts) {
+    el.innerHTML = '<div class="ts t3" style="padding: 20px 0">' + t('ov.charts_unavailable') + '</div>'
+    return
+  }
+  const plugins = pgStatsRows.value
+  const first = plugins.length ? plugins[0].series || [] : []
+  const buckets = first.map(function (b) {
+    return b.bucket
+  })
+  const calls = []
+  const failed = []
+  for (let i = 0; i < first.length; i++) {
+    let c = 0
+    let f = 0
+    plugins.forEach(function (p) {
+      const s = p.series || []
+      if (s[i]) {
+        c += Number(s[i].calls || 0)
+        f += Number(s[i].failed || 0)
+      }
+    })
+    calls.push(c)
+    failed.push(f)
+  }
+  let ch
+  try {
+    const prevInst = echarts.getInstanceByDom && echarts.getInstanceByDom(el)
+    if (prevInst) prevInst.dispose()
+    ch = echarts.init(el, null, ECHARTS_INIT_OPTS)
+    const option = {
+      animation: false,
+      tooltip: {
+        trigger: 'axis',
+        renderMode: 'richText',
+        confine: true,
+        transitionDuration: 0,
+        animation: false,
+      },
+      legend: {
+        top: 0,
+        right: 0,
+        itemWidth: 10,
+        itemHeight: 8,
+        textStyle: { fontSize: 11 },
+        data: [t('pg.chart_calls'), t('pg.chart_failed')],
+      },
+      grid: { left: 42, right: 20, top: 28, bottom: 24 },
+      xAxis: {
+        type: 'category',
+        data: buckets.map(pgFmtAxis),
+        axisLabel: { fontSize: 10 },
+        axisLine: { lineStyle: { color: '#888' } },
+      },
+      yAxis: [{ type: 'value', minInterval: 1, axisLabel: { fontSize: 10 } }],
+      series: [
+        {
+          name: t('pg.chart_calls'),
+          type: 'bar',
+          stack: 'pg',
+          barMaxWidth: 18,
+          itemStyle: { color: '#4a7fd1' },
+          data: calls,
+        },
+        {
+          name: t('pg.chart_failed'),
+          type: 'bar',
+          stack: 'pg',
+          barMaxWidth: 18,
+          itemStyle: { color: '#d64545' },
+          data: failed,
+        },
+      ],
+    }
+    ch.setOption(option)
+    chartRefs['pgTrend' + Math.random()] = ch
+  } catch (e) {
+    el.innerHTML = '<div class="ts t3" style="padding: 20px 0">' + t('ov.chart_failed') + '</div>'
+  }
+}
+
 // ═══ Token 卡（tasks Tab） ═══
 const tokCardHtml = computed(() => {
   const items = Object.keys(tokEngines.value).map(function (id) {
@@ -3943,7 +4450,7 @@ onMounted(function () {
   }
   const sec = deepSbx
     ? 'devices'
-    : props.initialSection && ['overview', 'devices', 'inspect'].includes(props.initialSection)
+    : props.initialSection && ['overview', 'devices', 'inspect', 'plugins'].includes(props.initialSection)
       ? props.initialSection
       : 'overview'
   section.value = sec
@@ -3963,6 +4470,8 @@ onMounted(function () {
   }
   if (sec === 'overview') {
     loadOverview()
+  } else if (sec === 'plugins') {
+    loadPluginAll()
   } else {
     refreshObs()
     if (autoOn.value) startAuto()

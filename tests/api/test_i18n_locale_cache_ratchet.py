@@ -22,11 +22,11 @@ import pytest
 SHELL = pathlib.Path(__file__).resolve().parent.parent.parent / "src" / "api" / "frontend" / "shell"
 LOCALES = SHELL / "locales"
 
-LOCALE_FINGERPRINT = 'd6b3227a313a5e98'
+LOCALE_FINGERPRINT = '0df4f3289fbc393f'
 
 # 页面 → (当前 cacheVer, 历史下界=base 分支 arch-weekly-11 取值)
 CACHE_VER = {
-    'index.html': ('142', '53'),
+    'index.html': ('143', '53'),
     'admin.html': ('20261203-6', '20261114-23'),
     'register.html': ('104', '45'),
     'forgot.html': ('104', '45'),
