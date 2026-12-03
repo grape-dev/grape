@@ -59,6 +59,9 @@ _qps = {"sec": 0, "n": 0}
 #: 限流状态硬上限：换 IP / 换 device 扫描是零成本攻击，涨的是 insight 进程内存
 #: （连带观测与看板一起受影响）。到顶后**不再为新键分配状态**——宁可少限流，也不让内存涨。
 _MAX_KEYS = 50000
+#: 键表打满后按不限流放行，但每这么久留一条 WARNING（60s，够排障又不刷日志）
+_OVERFLOW_WARN_EVERY = 60
+_overflow_warn = {"at": 0.0}
 #: 过期状态清理周期（秒）；由 _allow 节流触发，不另起线程。
 _SWEEP_EVERY = 300.0
 _sweep_at = {"ts": 0.0}
@@ -101,6 +104,11 @@ def _allow(key: str, limit: int, window: float = _WINDOW) -> bool:
         dq = _buckets.get(key)
         if dq is None:
             if len(_buckets) >= _MAX_KEYS:
+                if now - _overflow_warn["at"] > _OVERFLOW_WARN_EVERY:
+                    _overflow_warn["at"] = now
+                    log.warning(
+                        "obs-track: 限流键表已达上限 %d，新来源按不限流放行（每 %ds 提示一次）",
+                        _MAX_KEYS, _OVERFLOW_WARN_EVERY)
                 return True
             dq = deque(maxlen=max(1, int(limit)))
             _buckets[key] = dq
@@ -183,6 +191,44 @@ def _app_id(request: Request, meta: dict) -> str:
 
 
 # ── 认证通道 ────────────────────────────────────────────────────
+def _finish_ingest(events, meta, app_id, rejected, *, anon: bool, user=None,
+                  ip_hash: str = "", pressure: float = 0.0) -> JSONResponse:
+    """两条收数通道共用的落库段（双轨 CS1-14：避免 collect/collect-anon 逐句复制）。
+
+    差异只有三处，用 `anon` 一个开关表达：认证通道记录宿主 user/org 并做队列降采样；
+    匿名通道只记 IP 哈希、队列满即停（不降采样，避免匿名数据被「抽样」掩盖）。
+    """
+    rejected = list(rejected)
+    if rejected:
+        store.record_rejects(store.local_day(0), rejected)
+
+    sampled_dropped = 0
+    if not anon:
+        events, sampled_dropped = _downgrade(events, pressure)
+    user_id = "" if anon else str((user or {}).get("id") or "")[:32]
+    org_id = "" if anon else str((user or {}).get("org_id") or "")[:32]
+
+    accepted = 0
+    for evt in events:
+        row = store.build_row(evt, meta, anon=anon, user_id=user_id, org_id=org_id,
+                              ip_hash=ip_hash)
+        if not store.writer.enqueue(row):
+            if anon:
+                break
+            continue
+        accepted += 1
+
+    body = {"accepted": accepted, "rejected": len(rejected), "app_id": app_id}
+    if sampled_dropped:
+        body["sampled"] = True
+        body["dropped"] = sampled_dropped
+    if accepted < len(events):
+        return JSONResponse(status_code=503, content={
+            **body, "code": "OVERLOADED", "message": "队列满，已接收部分批次", "retry_after": 60,
+        })
+    return JSONResponse(status_code=202, content=body)
+
+
 @router.post("/collect", summary="上报埋点批次（认证通道）", operation_id="track_collect",
              responses={202: {"description": "已接收"}, 400: {"description": "报文非法"},
                         403: {"description": "凭证类型不允许"},
@@ -221,34 +267,9 @@ def collect(
         rejected.append(("app_mismatch", meta["app_id"]))
     meta["app_id"] = app_id
 
-    day = store.local_day(0)
-    if rejected:
-        store.record_rejects(day, rejected)
-
     # ≥80%：二次采样（sample_rate 之外的强制降采样），并把丢弃数如实回给客户端
-    events, sampled_dropped = _downgrade(events, pressure)
-
-    user_id = str((user or {}).get("id") or "")[:32]
-    org_id = str((user or {}).get("org_id") or "")[:32]
-    ip_hash = _ip_hash(request)
-
-    accepted = 0
-    for evt in events:
-        row = store.build_row(evt, meta, user_id=user_id, org_id=org_id, ip_hash=ip_hash)
-        if store.writer.enqueue(row):
-            accepted += 1
-
-    body = {"accepted": accepted, "rejected": len(rejected), "app_id": app_id}
-    if sampled_dropped:
-        body["sampled"] = True
-        body["dropped"] = sampled_dropped
-
-    if accepted < len(events):
-        return JSONResponse(status_code=503, content={
-            **body, "code": "OVERLOADED", "message": "队列满，已接收部分批次", "retry_after": 60,
-        })
-
-    return JSONResponse(status_code=202, content=body)
+    return _finish_ingest(events, meta, app_id, rejected, anon=False, user=user,
+                          ip_hash=_ip_hash(request), pressure=pressure)
 
 
 # ── 匿名通道：设备令牌 ─────────────────────────────────────────
@@ -294,13 +315,14 @@ def device_token(
 
     user_id = str((user or {}).get("id") or "")[:32]
     issued = token.issue(device_id, app_id, user_id)
-    # C3：签发是非查询类写操作，必须留审计（不记令牌本身，只记绑定关系与来源 IP）
+    # C3：签发是非查询类写操作，必须留审计（不记令牌本身，只记绑定关系与来源 IP 哈希；
+    # C1：库内不落明文 IP，HMAC 密钥缺失时该列为空串，宁可缺字段也不存可逆值）
     store.audit(
         "device_token_issued",
         actor_user_id=user_id,
         app_id=app_id,
         device_id=device_id,
-        ip=_client_ip(request),
+        ip=_ip_hash(request),
         detail={"ttl": token.TTL_SEC},
     )
     return {"device_token": issued, "expires_in": token.TTL_SEC, "app_id": app_id}
@@ -351,22 +373,7 @@ def collect_anon(request: Request, payload: dict = Body(...)):
     if not _allow(f"i:{ip_hash or _client_ip(request)}", _LIMITS["ip_min"]):
         return _err(429, "RATE_LIMITED", "该来源上报过于频繁", retry_after=60)
 
-    if rejected:
-        store.record_rejects(store.local_day(0), rejected)
-
-    accepted = 0
-    for evt in events:
-        row = store.build_row(evt, meta, anon=True, ip_hash=ip_hash)
-        if store.writer.enqueue(row):
-            accepted += 1
-        else:
-            break
-    body = {"accepted": accepted, "rejected": len(rejected), "app_id": app_id}
-    if accepted < len(events):
-        return JSONResponse(status_code=503, content={
-            **body, "code": "OVERLOADED", "message": "队列满，已接收部分批次", "retry_after": 60,
-        })
-    return JSONResponse(status_code=202, content=body)
+    return _finish_ingest(events, meta, app_id, rejected, anon=True, ip_hash=ip_hash)
 
 
 @router.get("/health", summary="收数健康与队列水位", operation_id="track_health")

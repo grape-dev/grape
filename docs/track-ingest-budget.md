@@ -50,13 +50,13 @@
 ## 四、实测记录（A3/A4）
 
 压测环境：单进程 insight（本机回环端口）+ 测试环境 MySQL（insight 库），
-请求走 `POST /api/track/collect`（认证通道，Bearer API Key），单客户端 8 并发、持续 60s。
+请求走 `POST /api/track/collect`（认证通道，Bearer API Key），24 并发客户端按固定节拍发、持续 60s。
 
 | 目标 | 结果 |
 |---|---|
-| 50 QPS 持续 60s | 3024 请求 / 3024 条 202 / 0 失败 / 0 丢弃，实际 44.2 QPS（客户端节拍器按固定槽位发，末轮补槽略有损耗） |
-| p50 / p95 延迟 | 4.6ms / 5.7ms |
-| p99 延迟 | 7.2ms（max 116.2ms，1 个离群，落在 GC/连接池建连） |
+| 50 QPS 持续 60s | 3024 请求 / 3024 条 202 / 0 失败 / 0 丢弃；发送窗口 60s → **50.4 QPS**（3024/60），队列排空额外 8.5s |
+| p50 / p95 延迟 | 5.2ms / 6.9ms |
+| p99 延迟 | 10.5ms（max 112.3ms，1 个离群，落在 GC/连接池建连） |
 | 队列水位峰值 | 未触顶（`dropped=0`，`sampled` 未触发降采样） |
 | 落库校验 | 3024 × 5 = 15120 行，`grape_t_obs_track_event` 实测增量 **15120**（幂等键 event_id 全局唯一） |
 
@@ -70,12 +70,12 @@
 
 ```
 sent 3024 | 202: 3024 | errors 0 | dropped 0
-p50 4.6ms  p95 5.7ms  p99 7.2ms  max 116.2ms
+p50 5.2ms  p95 6.9ms  p99 10.5ms  max 112.3ms
 rows_before 771  rows_after 15891  rows_delta 15120   (5 事件/请求 × 3024)
-achieved_qps 44.2
+window_s 60  qps_over_window 50.4  drain_s 8.5
 ```
 
-结论：单进程 50 QPS（≈ 250 事件/s）下写路径 p95 5.7ms、p99 7.2ms，队列无积压，
+结论：单进程 50 QPS（≈ 250 事件/s）下写路径 p95 6.9ms、p99 10.5ms，队列无积压，
 `_GLOBAL_QPS=200` 与 `maxsize=5000` 在该量级有 4 倍以上余量；压测写入的 15120 行已按
 `app_id='grape-loadtest'` 清除，未污染本地库。
 

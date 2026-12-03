@@ -23,6 +23,9 @@ from typing import Any
 
 log = logging.getLogger(__name__)
 
+#: 搬行批大小：攒满一次 executemany，避免逐行往返把持锁时间放大（双轨 CS4-13）。
+_MOVE_BATCH = 500
+
 #: 派生主键的固定命名空间：与旧表名 + 旧行 id 一起决定新主键，保证重试落到同一主键。
 _ID_NAMESPACE = uuid.UUID("3f2a1c88-4d1e-5b6a-9c27-0e5d7a9b1f42")
 
@@ -78,6 +81,22 @@ def _table_exists(cursor: Any, name: str) -> bool:
     return bool(row and int(row[0] or 0))
 
 
+def _columns(cursor: Any, table: str) -> set[str]:
+    """旧表实际有哪些列——最早版本的 obs_track_event 没有 node_kind，
+    写死列清单会让 `SELECT ... node_kind` 在存量库上永久失败（1054）不盖章。"""
+    from src.kernel.session_manager import _is_mysql_backend
+
+    if _is_mysql_backend():
+        cursor.execute(
+            "SELECT COLUMN_NAME FROM information_schema.columns "
+            "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=%s", (table,))
+        rows = cursor.fetchall()
+        return {str(r[0]) for r in rows}
+    # PRAGMA table_info 的第 0 列是 cid，列名在第 1 列（按 0 取会把 int 当列名）
+    cursor.execute(f"PRAGMA table_info({table})")
+    return {str(r[1]) for r in cursor.fetchall()}
+
+
 def migrate(conn: Any = None) -> int:
     """建新表 + 搬行（派生 UUID 主键）+ 删旧表；返回搬运行数。"""
     from src.api import db_setup as _ds
@@ -108,6 +127,12 @@ def migrate(conn: Any = None) -> int:
             for old_table, new_table, cols in LEGACY:
                 if not _table_exists(cursor, old_table):
                     continue
+                # 只搬旧表真有的列（各环境部署的旧版本列集不同）
+                have = _columns(cursor, old_table)
+                cols = tuple(c for c in cols if c in have)
+                if not cols:
+                    log.warning(f"track rename: {old_table} 没有可搬的列，跳过")
+                    continue
                 pk_col = _PK_COLUMN.get(new_table, "id")
                 old_pk = _LEGACY_PK.get(old_table, "id")
                 col_sql = ", ".join(cols)
@@ -127,21 +152,28 @@ def migrate(conn: Any = None) -> int:
                         f"VALUES ({', '.join([ph] * (len(cols) + 1))})"
                     )
                 rows = cursor.execute(f"SELECT {sel} FROM {old_table}")
+                repo_idx = cols.index("repo_dim_id") if "repo_dim_id" in cols else -1
+                batch: list[tuple] = []
                 for row in rows.fetchall():
                     values = list(row)
                     old_id = values[pk_idx]
-                    if old_table == "obs_track_event":
-                        # 第 13 列（0 起）是 repo_dim_id，旧的整数换成新 UUID
-                        idx = cols.index("repo_dim_id")
-                        values[idx] = repo_map.get(str(values[idx]), "")
+                    if repo_idx >= 0:
+                        # 旧仓库维度 id(整数) → 新 UUID；映射不到（维度行缺失）就记空串
+                        values[repo_idx] = repo_map.get(str(values[repo_idx]), "")
                     new_pk = _pk_uuid(old_table, old_id)
                     if new_pk_in_cols:
-                        cursor.execute(insert_sql, tuple(values))
+                        batch.append(tuple(values))
                     else:
                         # 旧主键单独取出后要从 values 里剔掉，否则参数比占位符多一个
                         values.pop(pk_idx)
-                        cursor.execute(insert_sql, (new_pk, *values))
-                    moved += int(getattr(cursor, "rowcount", 0) or 0)
+                        batch.append((new_pk, *values))
+                    if len(batch) >= _MOVE_BATCH:
+                        cursor.executemany(insert_sql, batch)
+                        moved += len(batch)
+                        batch.clear()
+                if batch:
+                    cursor.executemany(insert_sql, batch)
+                    moved += len(batch)
 
             for old_table, _new_table, _cols in LEGACY:
                 if not _table_exists(cursor, old_table):

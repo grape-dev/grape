@@ -53,9 +53,9 @@ CREATE TABLE IF NOT EXISTS grape_t_obs_track_event (
     app_id       VARCHAR(32) NOT NULL DEFAULT '' COMMENT '应用标识，来自上报头 x-grape-app',
     app_version  VARCHAR(32) DEFAULT '' COMMENT '客户端版本号',
     channel      VARCHAR(16) DEFAULT '' COMMENT '来源渠道：web / desktop / cli',
-    user_id      VARCHAR(32) DEFAULT '' COMMENT '用户ID，匿名通道上报时为空',
+    user_id      VARCHAR(32) DEFAULT '' COMMENT '宿主内部用户ID（明文，例外口径见 docs/track-ingest-budget.md「隐私字段」），匿名通道为空',
     org_id       VARCHAR(32) DEFAULT '' COMMENT '组织ID，匿名通道上报时为空',
-    device_id    VARCHAR(40) DEFAULT '' COMMENT '设备ID，客户端本地生成',
+    device_id    VARCHAR(40) DEFAULT '' COMMENT '设备ID，客户端本地生成的随机标识（非硬件指纹）',
     session_id   VARCHAR(40) DEFAULT '' COMMENT '会话ID，一次访问一个',
     page_id      VARCHAR(48) DEFAULT '' COMMENT '页面或面板标识，pageview 类事件必填',
     repo_dim_id  VARCHAR(36) DEFAULT '' COMMENT '仓库维度ID（UUID），指向 grape_t_obs_track_dim_repo，空串=未关联仓库',
@@ -149,7 +149,7 @@ CREATE TABLE IF NOT EXISTS grape_t_obs_track_audit (
     actor_user_id VARCHAR(32) DEFAULT '' COMMENT '操作者（宿主）用户ID',
     app_id        VARCHAR(32) DEFAULT '' COMMENT '应用标识',
     device_id     VARCHAR(40) DEFAULT '' COMMENT '被签发令牌的设备ID',
-    ip            VARCHAR(64) DEFAULT '' COMMENT '来源IP（仅运维排障用，按保留期清理）',
+    ip            VARCHAR(64) DEFAULT '' COMMENT '来源IP的 HMAC-SHA256 截断值（16 hex，不可逆；禁存明文IP）',
     detail_json   TEXT DEFAULT '' COMMENT '附加信息JSON，禁含令牌/正文/内网地址',
     created_at    TEXT DEFAULT (datetime('now')) COMMENT '记录时间'
 )

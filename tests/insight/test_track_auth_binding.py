@@ -73,10 +73,14 @@ def test_device_token_binds_app_and_is_audited(monkeypatch):
     # C3：审计表里有这一行，且不含令牌本身
     with db_lock:
         row = db.execute(
-            "SELECT event_type, actor_user_id, app_id, device_id, detail_json "
+            "SELECT event_type, actor_user_id, app_id, device_id, detail_json, ip "
             "FROM grape_t_obs_track_audit WHERE device_id=?", (device,)).fetchone()
     assert row and row[0] == "device_token_issued" and row[1] == "u-a9" and row[2] == APP_ID
     assert issued not in (row[4] or ""), "审计里不能落令牌本身"
+    # C1：审计里的 ip 只许是空串或 HMAC 截断值（16 hex），绝不允许明文 IP
+    ip = row[5] or ""
+    assert ip == "" or (len(ip) == 16 and all(c in "0123456789abcdef" for c in ip)), ip
+    assert ip not in ("127.0.0.1", "::1", "testclient"), "审计里不能落明文 IP"
 
 
 def test_expired_device_token_rejected():

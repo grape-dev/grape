@@ -166,3 +166,26 @@ Event 字段：`seq / repo_key / issue_id / event_type / source / agent_type / t
 | 出参 | SSE 流（回放历史 + 实时追帧） |
 | 返回 | 200 |
 | CLI | `grape events chat task stream --task_id {task_id}`（SSE） |
+---
+
+## POST /api/track/collect（operation_id=track_collect） — 上报埋点批次（认证通道）
+> scope（x-token-scope）：**user_only**（`grape_` API Key / JWT；`tk_` 会话 token → 403 `TOKEN_TYPE_NOT_ALLOWED`）
+
+> 调用方：grape-dsh / grape-kit / WebUI 的埋点上报。事件目录在服务端（未登记事件整批拒收），
+> 客户端不得自造事件名；`feedback.*` / `machine.*` 只允许枚举与布尔 props。
+
+| Body | `{"app": {"id", "channel", "version"}, "batch": [{"event_id", "name", "props", "ts"}]}`；`batch` 1~50 条，`event_id` 每条唯一（幂等键） |
+| 出参 | 202 `{"accepted", "rejected", "app_id"}`；队列 ≥80% 时附 `{"sampled": true, "dropped": n}`；队列满 → 503 且可能只收部分 |
+| 4xx | 400 `BAD_REQUEST` / `APP_REQUIRED`；403 `TOKEN_TYPE_NOT_ALLOWED`；413 `TOO_LARGE`；429 `RATE_LIMITED`；503 `OVERLOADED`（带 `retry_after`） |
+| 去重 | 同一 `event_id` 重复上报由 `INSERT IGNORE` 吞掉，`accepted` 仍计客户端视角已接收 |
+| 事件名 | 取 `src/domains/insight/track/catalog.py` 的 `EVENT_CATALOG`（如 `config.save`、`sys.heartbeat`、`ui.error`） |
+
+## POST /api/track/device-token（operation_id=track_device_token） — 为设备换取匿名上报令牌
+> scope（x-token-scope）：**user_only**（`grape_` API Key / JWT）
+
+> 用途：客户端先换取令牌，再用它走 `/api/track/collect-anon`（匿名通道只收 pageview 与心跳）。
+
+| Body | `{"device_id": "<客户端生成的随机标识>"}`；缺失 → 400 `DEVICE_ID_REQUIRED` |
+| 出参 | 200 `{"device_token", "expires_in", "app_id"}`；令牌绑定 `app + device + 签发用户`，TTL 由 `GRAPE_TRACK_DEVICE_TTL_SEC` 控制（默认 86400s） |
+| 4xx | 401 未认证；404 `NOT_ENABLED`（匿名通道未启用，`GRAPE_TRACK_DEVICE_KEY` 未配置）；429 `ISSUE_RATE_LIMITED`（同设备当日已签发） |
+| 审计 | 落 `grape_t_obs_track_audit`（`device_token_issued`），只记绑定关系与 IP 哈希，不记令牌本身 |
