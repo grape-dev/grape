@@ -420,3 +420,41 @@ def test_all_emitted_warning_codes_are_registered(monkeypatch):
     unseen = seen - takeover.SKILL_ASSET_WARNING_CODES
     assert not unseen, f"未登记的 warnings code: {sorted(unseen)}（须同步 SKILL_ASSET_WARNING_CODES）"
     assert seen, "本用例没有触发任何告警，断言形同虚设"
+
+
+def test_local_empty_reference_does_not_abort_following_files(tmp_path):
+    """CS3-01: 零字节 references 合法；不能静默中止后续文件。"""
+    skill = tmp_path / "qa-cli"
+    (skill / "references").mkdir(parents=True)
+    (skill / "SKILL.md").write_text("# qa-cli\n", encoding="utf-8")
+    (skill / "references" / "a-empty.md").write_text("", encoding="utf-8")
+    (skill / "references" / "b-after.md").write_text("# after\n", encoding="utf-8")
+    warnings = []
+    files = takeover._local_skill_files(str(skill / "SKILL.md"), warnings)
+    assert files["references/a-empty.md"] == ""
+    assert files["references/b-after.md"] == "# after\n"
+    assert "skill_files_truncated" not in warnings
+
+
+def test_local_file_limit_emits_truncated_warning(tmp_path, monkeypatch):
+    """CS3-01: 本地目录到条数上限必须与 OBS 路径一样亮稳定 code。"""
+    skill = tmp_path / "qa-cli"
+    (skill / "references").mkdir(parents=True)
+    (skill / "SKILL.md").write_text("# qa-cli\n", encoding="utf-8")
+    for i in range(3):
+        (skill / "references" / f"r{i}.md").write_text(f"# {i}\n", encoding="utf-8")
+    monkeypatch.setattr(takeover, "SKILL_MAX_FILES", 1)
+    warnings = []
+    takeover._local_skill_files(str(skill / "SKILL.md"), warnings)
+    assert "skill_files_truncated" in warnings
+
+
+def test_obs_mkstemp_failure_degrades_with_warning(monkeypatch):
+    """CS3-08: 临时目录不可写时降级为空并亮 code，不能把异常抛给接管路由。"""
+    def boom(*a, **k):
+        raise OSError("no temp space")
+    monkeypatch.setattr(takeover.tempfile, "mkstemp", boom)
+    warnings = []
+    files = takeover._read_obs_skill(object(), "skills/qa-cli/qa-cli.zip", "qa-cli", warnings)
+    assert files == {}
+    assert "skill_obs_read_failed" in warnings

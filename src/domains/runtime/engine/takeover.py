@@ -996,12 +996,23 @@ def _read_obs_skill(storage: Any, key: str, name: str, warnings: list[str]) -> d
     先落临时文件再打开，避免 read_bytes 把整个包读进进程内存；单文件/总预算在
     解析后按条目再裁一次（见 `_zip_files`）。
     """
-    fd, tmp_path = tempfile.mkstemp(prefix="grape-skill-", suffix=".zip")
-    os.close(fd)
+    try:
+        fd, tmp_path = tempfile.mkstemp(prefix="grape-skill-", suffix=".zip")
+        os.close(fd)
+    except OSError as e:
+        log.warning(f"takeover: create temp skill zip failed skill={name}: {e}")
+        _warn_once(warnings, "skill_obs_read_failed")
+        return {}
     try:
         if not _fetch_obs_to_temp(storage, key, tmp_path, warnings):
             return {}
-        if os.path.getsize(tmp_path) > SKILL_ZIP_MAX_BYTES:
+        try:
+            zip_size = os.path.getsize(tmp_path)
+        except OSError as e:
+            log.warning(f"takeover: stat temp skill zip failed skill={name}: {e}")
+            _warn_once(warnings, "skill_obs_read_failed")
+            return {}
+        if zip_size > SKILL_ZIP_MAX_BYTES:
             _warn_once(warnings, "skill_zip_too_large")
             return {}
         try:
@@ -1085,8 +1096,9 @@ def _obs_key_assets(assets: dict, files: dict, name: str, warnings: list[str]) -
     return assets
 
 
-def _local_skill_files(md_path: str) -> dict[str, str]:
+def _local_skill_files(md_path: str, warnings: list[str] | None = None) -> dict[str, str]:
     """读本地目录模式的 SKILL.md + references/（预算与条数上限同 OBS 路径）。"""
+    warnings = warnings if warnings is not None else []
     files: dict[str, str] = {}
     with open(md_path, "r", encoding="utf-8", errors="replace") as f:
         files["SKILL.md"] = f.read()
@@ -1097,6 +1109,7 @@ def _local_skill_files(md_path: str) -> dict[str, str]:
     for root, _dirs, names in os.walk(ref_dir):
         for fn in sorted(names):
             if count >= SKILL_MAX_FILES or budget <= 0:
+                _warn_once(warnings, "skill_files_truncated")
                 return files
             fp = os.path.join(root, fn)
             rel = os.path.relpath(fp, os.path.dirname(md_path)).replace(os.sep, "/")
@@ -1108,7 +1121,10 @@ def _local_skill_files(md_path: str) -> dict[str, str]:
                 continue
             piece = _take_bytes(text, budget)
             if not piece:
-                return files
+                # 零字节 references 也是合法交付；不能因此中止后续文件。
+                files[rel] = piece
+                count += 1
+                continue
             files[rel] = piece
             budget -= len(piece.encode("utf-8"))
             count += 1
@@ -1154,7 +1170,7 @@ def _platform_assets(task: dict, user: dict, assets: dict, name: str, warnings: 
             warnings.append("skill_inline_only")
             return assets
         try:
-            files = _local_skill_files(md_path)
+            files = _local_skill_files(md_path, warnings)
         except OSError as e:
             log.warning(f"takeover: read local skill failed: {e}")
             files = {}
