@@ -7139,6 +7139,34 @@ def alerts_task_timeout(fail_cutoff: str, signature: str) -> list[tuple]:
         return [tuple(r) for r in (c.fetchall() or [])]
 
 
+#: 完成时点缺交接标记（Issue #5484）：与
+#: `runtime.handoff_autocompensate.COMPLETED_NO_HANDOFF` 同一字面量；跨域不 import 对方
+#: 内部模块，常量在本域单独声明，改动需两侧同步。
+COMPLETED_NO_HANDOFF_SIGNATURE = "COMPLETED_NO_HANDOFF"
+
+
+def alerts_completed_no_handoff(
+        cutoff: str,
+        signature: str = COMPLETED_NO_HANDOFF_SIGNATURE) -> list[tuple]:
+    """窗口内「完成时点缺交接」任务按仓库计数 [(repo_key, count)]。
+
+    口径：`status='completed'` + `completed_at` 时间下界 + errors 里出现
+    `COMPLETED_NO_HANDOFF` 结构化标记（handoff 自动补派链路在完成时点写入，
+    开关关闭也写，status 为 compensated/disabled/failed/no_identity 均计入）。
+    失败任务的缺交接不计入本规则（失败率另有 task_failure_rate）。
+    """
+    like = f"%{signature}%"
+    with _any_cursor() as c:
+        c.execute(
+            "SELECT repo_key, COUNT(*) FROM agent_tasks"
+            " WHERE repo_key IS NOT NULL AND repo_key != ''"
+            "   AND status='completed'"
+            "   AND completed_at IS NOT NULL AND completed_at != '' AND completed_at >= ?"
+            "   AND errors LIKE ?"
+            " GROUP BY repo_key", (cutoff, like))
+        return [tuple(r) for r in (c.fetchall() or [])]
+
+
 #: 配置故障升级标记（Issue #3822）：与 `runtime.engine.transient_retry.MODEL_CONFIG_ALERT`
 #: 同一字面量；跨域不 import 对方内部模块，常量在本域单独声明，改动需两侧同步。
 MODEL_CONFIG_ALERT_SIGNATURE = "MODEL_CONFIG_ALERT"

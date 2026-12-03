@@ -64,3 +64,19 @@ def test_install_is_idempotent_per_registry():
         assert hm.install(reg) is False
     finally:
         hm._INSTALLS[:] = [i for i in hm._INSTALLS if i["registry"] is not reg]
+
+def test_compensation_results_are_split_by_label():
+    """Issue #5484：完成时点缺交接的处置结果按枚举分流（驾驶舱分母/命中率）。"""
+    reg = CollectorRegistry()
+    assert hm.install(reg) is True
+    try:
+        hm.observe_compensation("compensated")
+        hm.observe_compensation("idempotent")
+        hm.observe_compensation("disabled")
+        for result in ("compensated", "idempotent", "disabled"):
+            assert reg.get_sample_value(hm.COMPENSATE_TOTAL_METRIC,
+                                        {"result": result}) == 1.0
+        assert reg.get_sample_value(hm.COMPENSATE_TOTAL_METRIC,
+                                    {"result": "failed"}) is None
+    finally:
+        hm._INSTALLS[:] = [i for i in hm._INSTALLS if i["registry"] is not reg]

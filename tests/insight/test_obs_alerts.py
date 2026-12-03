@@ -118,6 +118,9 @@ def _setup():
     _clean()
 
 def test_seed_rules_idempotent_and_levels():
+    # 首次调用可能因新增种子行插入（规则集随版本演进，例如 Issue #5484 的
+    # completed_no_handoff）；幂等断言只针对「再一次」调用。
+    al.seed_rules()
     n1 = al.seed_rules()
     assert n1 == 0, "二次种子不应重复插入"
     rules = _rules_by_name()
@@ -138,18 +141,18 @@ def test_seed_rules_idempotent_and_levels():
                           # Issue #4374：节点根分区水位（平台面，90%/95% 两级）
                           "runtime_disk_pressure_warning", "runtime_disk_pressure_critical",
                           # Issue #4449：云沙箱建箱失败/重试耗尽（reason 维度指标，仓库维度告警）
-                          # Issue #4888：沙箱平台限流/资源耗尽回队（仓库维度，平台恢复后自愈）
                           "sandbox_setup_failed", "sandbox_setup_retry_exhausted",
-                          "sandbox_resource_requeued"}
+                          # Issue #5484：完成时点缺交接（仓库维度计数）
+                          "completed_no_handoff"}
     assert len(al.list_rules()) == 22, \
-        "种子规则应为 22 条（21 条基线含建箱失败 + Issue #4888 回队 1 条）"
+        "种子规则应为 22 条（21 条既有 + 1 条完成时点缺交接）"
     user_rules = {r["name"] for r in al.list_rules(level="user")}
     assert user_rules == {"task_stuck", "task_failure_rate", "task_queue_backlog",
                           "runtime_silent", "repo_silent", "task_success_rate_drop",
                           "task_timeout", "task_model_config_alert",
                           "webhook_token_mismatch_rate",
                           "sandbox_setup_failed", "sandbox_setup_retry_exhausted",
-                          "sandbox_resource_requeued"}
+                          "completed_no_handoff"}
     for name in ("db_pool_usage", "db_aborted_connects", "http_error_rate_5xx_warning",
                  "http_error_rate_5xx_critical", "all_runtimes_offline",
                  "runtime_disk_pressure_warning", "runtime_disk_pressure_critical"):

@@ -91,6 +91,39 @@ A2A 事件判定用 `seq > 任务源事件 seq`，并用"事件时间晚于任�
 
 标签取值全是枚举常量，不含仓库名/任务 id/错误文本。
 
+## 完成时点自动补派（Issue #5484）
+
+两段式只解决「提示 + 告警」；完成时点仍然缺交接时，平台**默认自己把棒交出去**，
+消除「完成即断链」（#5430 / #5431 / #5463 实证：只能人工 `a2a redo` 救活）。
+
+- **触发点**：只有两个「完成时点已定案」的时机——`POST /api/tasks/complete` 第二次命中
+  （告警升级）、引擎流结束 `finalize_by_stream_end`。第一次缺交接仍留给 agent 自己补动作
+  （端点返回 `handoff_required` 引导），此时补派会抢走本应由 agent 做的交棒。
+- **动作**：按场景节点 `next` 关系直调既有 `a2a_endpoint`（与 a2a redo / 巡检补偿同一条路），
+  载荷带 `compensated_by=auto:{task_id}`（同时写进 `context`——a2a 端点只把 context 落进
+  事件，标记不进 context 就不可审计），并在后台线程执行，不阻塞任务收尾。
+- **幂等**：复用规范交棒键 `handoff:{task_id}:{target_agent}`（端点唯一索引语义），
+  另在 `agent_tasks.errors` 预写 `COMPLETED_NO_HANDOFF` + `status=dispatching` 认领标记，
+  两条收尾路径并发命中同一任务也只派一次。
+- **开关**：meta `handoff:auto_compensate`（默认开）。写 `0/false/no` 关闭后回退为「只告警
+  不补派」；关闭时仍落 `status=disabled` 标记——缺交接是事实，开关只决定是否补派。
+- **失败语义**：派发失败/无托管身份/子任务父单缺失只落标记（`failed` / `no_identity` /
+  `skipped`），不改任务终态、不抛给收尾；剩余由巡检补偿兜底。身份与巡检补偿同口径
+  （托管用户 → 仓库管理员映射），无主体绝不冒用无关身份。
+
+### 观测
+
+- 应用内规则 `completed_no_handoff`（`alerts.SEED_RULES`，user 级 / 1h 窗口 / gt 0）：
+  指标由 `runtime.public.alerts_completed_no_handoff(cutoff)` 按仓库统计
+  `status='completed'` 且 errors 含 `COMPLETED_NO_HANDOFF` 的任务数；命中出
+  `obs_alert_events`（`dim_key=repo:<repo_key>`），驾驶舱/仓库视图可见，滑出窗口后 resolved。
+- Prometheus：`grape_completed_no_handoff_total{result}`（compensated / idempotent /
+  disabled / failed / skipped / no_identity），`deploy/alerts.yml` 的
+  `GrapeCompletedNoHandoff` 与之对齐（1h 内 >0 告警，warning）。
+- 验证：`tests/runtime/test_issue_5484_handoff_autocompensate.py`（开关/标记/幂等/失败语义）、
+  `tests/runtime/test_handoff_complete_endpoint.py`（两条完成路径接线）、
+  `tests/insight/test_issue_5484_completed_no_handoff_alert.py`（指标口径/种子规则/事件生命周期）。
+
 ## 上线节奏
 
 1. 只读观察一周：只落 finding，不配 webhook（等于不推送），看命中量是否符合预期；

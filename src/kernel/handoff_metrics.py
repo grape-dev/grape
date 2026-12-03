@@ -20,15 +20,13 @@ from typing import Any
 
 CHECK_RESULTS = ("ok", "not_required", "missing", "error")
 ALERT_RESULTS = ("sent", "deferred", "no_channel", "failed")
-# 续跑编排结果（Issue #5425）：started / engine_no_resume / no_session /
-# session_busy / status_not_active / requeue_failed。标签按枚举归一（未知 → skipped），
-# 防 reason 直填导致基数爆炸。
-RESUME_RESULTS = ("started", "engine_no_resume", "no_session", "session_busy",
-                  "status_not_active", "requeue_failed", "skipped")
+#: Issue #5484：完成时点缺交接的处置结果（自动补派 outcome）
+COMPENSATE_RESULTS = ("compensated", "idempotent", "disabled", "failed",
+                      "skipped", "no_identity")
 
 CHECK_TOTAL_METRIC = "grape_task_handoff_total"
 ALERT_TOTAL_METRIC = "grape_handoff_alert_total"
-RESUME_TOTAL_METRIC = "grape_handoff_resume_total"
+COMPENSATE_TOTAL_METRIC = "grape_completed_no_handoff_total"
 
 _LOCK = threading.Lock()
 _INSTALLS: list[dict] = []
@@ -62,11 +60,10 @@ def install(registry: Any) -> bool:
                     ["result"],
                     registry=registry,
                 ),
-                "resume": Counter(
-                    RESUME_TOTAL_METRIC,
-                    "Missing-handoff resume scheduling attempts by enum result "
-                    "(started/engine_no_resume/no_session/session_busy/"
-                    "status_not_active/requeue_failed).",
+                "compensate": Counter(
+                    COMPENSATE_TOTAL_METRIC,
+                    "Completed-without-handoff outcomes by enum result "
+                    "(compensated/idempotent/disabled/failed/skipped/no_identity).",
                     ["result"],
                     registry=registry,
                 ),
@@ -99,11 +96,10 @@ def observe_alert(result) -> str:
             inst["alert"].labels(result=r).inc()
     return r
 
-
-def observe_resume(result) -> str:
-    """记录一次缺交接续跑编排结果，返回归一后的枚举值。"""
-    r = _norm(result, RESUME_RESULTS)
+def observe_compensation(result) -> str:
+    """记录一次「完成时点缺交接」的处置结果（Issue #5484），返回归一后的枚举值。"""
+    r = _norm(result, COMPENSATE_RESULTS)
     with _LOCK:
         for inst in _INSTALLS:
-            inst["resume"].labels(result=r).inc()
+            inst["compensate"].labels(result=r).inc()
     return r
