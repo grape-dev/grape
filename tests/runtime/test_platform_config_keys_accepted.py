@@ -38,6 +38,32 @@ def test_platform_configs_are_accepted_by_the_importer():
     assert {"gitcode", "github"} <= set(report.platforms and [c.provider for c in report.platforms])
 
 
+def test_channel_login_capability_keys_are_tolerated_by_importer():
+    """渠道卡 existence_url / org_existence_url 是登录域能力位，不是 OAuthChannelModel 列。
+
+    importer 必须在写表前剥离（与 pat_create_url 同处理），否则 `_validate` 会「未知配置键」
+    整条拒绝渠道 → 启动导入后 mark_orphaned 把 gitcode/github/gitee 登录渠道置
+    orphaned/enabled=0（Issue #5297 复审硬阻塞）。
+    """
+    from sqlalchemy.orm import Session
+    from src.kernel.persistence.engine import get_engine
+    from src.domains.platform import importer
+
+    fields, errors = importer.load_oauth_channels()
+    assert not errors, f"渠道卡解析失败: {errors}"
+    assert fields["gitcode"].get("existence_url")
+    assert fields["gitee"].get("org_existence_url")
+
+    with Session(get_engine()) as s:
+        report = importer.scan_and_apply(s, apply=False)
+    channel_failures = [f for f in report.failed if f.startswith("channel:")]
+    assert channel_failures == [], (
+        "渠道卡登录能力位被导入器整条拒绝（该渠道会 orphaned/enabled=0）："
+        + "; ".join(channel_failures)
+    )
+    assert {"gitcode", "github", "gitee"} <= {c.provider for c in report.channels}
+
+
 @pytest.mark.parametrize(
     "column",
     ["create_repo_options", "branch_create_form", "issue_write_form", "issue_search",

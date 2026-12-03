@@ -64,6 +64,15 @@ def _client_deps():
 
 
 @pytest.fixture(autouse=True)
+def _stub_account_existence():
+    """Issue #5297：提交前新增账号存在性闸，本文件聚焦邮箱链路，统一按 unknown 放行。"""
+    with patch("src.domains.mgmt.auth.providers.check_login_exists",
+               return_value={"status": "unknown", "verified": False,
+                             "http_status": 0, "reason": ""}):
+        yield
+
+
+@pytest.fixture(autouse=True)
 def _clean_beta_rows():
     """逐用例清理申请表，避免用例间串记录。"""
 

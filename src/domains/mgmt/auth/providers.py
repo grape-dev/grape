@@ -71,6 +71,13 @@ _CHANNEL_CARD_FIELDS = {
     # 渠道自足字段：登录页/绑定弹窗用（PAT 创建页直达链接）。缺失时回落平台卡的
     # pat_create_url（过渡兼容），渠道卡显式声明后登录域不再依赖托管配置。
     "pat_create_url",
+    # Issue #5297：匿名账号存在性探测端点（`{login}` 占位）。声明=可判账号是否存在，
+    # 未声明（如华为无公开端点）= check_login_exists 返回 unknown（fail-open）。
+    "existence_url",
+    # 组织命名空间的补充探测端点（如 gitee `/api/v5/orgs/{login}`）：
+    # `/users/{login}` 对组织名返回 404，只认它会误判组织账号不存在。仅在用户端点
+    # 404/410 时补探，200 即 found；补探失败仍 fail-open。
+    "org_existence_url",
     "idp_sso_url", "attribute_map",     # SAML 类协议预留（由渠道策略消费）
 }
 _REQUIRED_CHANNEL_CARD_FIELDS = ("auth_url", "token_url", "user_url")
@@ -819,6 +826,25 @@ def _get_client_secret(provider: str) -> str:
 def channel_configured(provider: str) -> bool:
     """``configured`` 判定：与运行时同一取凭据入口（Issue #3054 P1-1）。"""
     return provider_credentials.configured(provider)
+
+
+# ── 账号存在性探测兼容层（Issue #5219 / #5297）──────────────────────────────
+# 唯一实现已收口到 ``account_existence``（dict 契约，含 org_existence_url 补探与
+# 文件卡回落）。本模块不本地定义同名函数，仅以模块级显式 re-export 暴露公开名，
+# 供 ``providers.check_login_exists`` 等旧 import 路径继续使用。
+#
+# AGENTS.md §5：兼容层 re-export 必须静态可读、不依赖 import 顺序——禁止再用
+# ``globals().update`` 影子回填（动态覆盖会让「后定义顶掉前定义」的实现顺序漂移，
+# 且 duplicate-defs / F811 门禁看不见）。合并约束：#5219（PR #2713）曾在本模块带入
+# 同名本地 def，合入时必须删除该本地 def、改走本处显式 import，否则静态门禁会拦截。
+from src.domains.mgmt.auth.account_existence import (  # noqa: F401 - 旧 import 路径 re-export
+    check_login_exists,
+    existence_url,
+    mask_login_name,
+    whitelist_verify_enabled,
+    whitelist_verify_timeout,
+)
+
 
 def get_redirect_uri(request, provider: str = "") -> str:
     """获取 OAuth 回调 URI。

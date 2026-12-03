@@ -5,6 +5,8 @@
     "auth_url": "https://gitcode.com/oauth/authorize",
     "token_url": "https://gitcode.com/oauth/token",
     "user_url": "https://gitcode.com/api/v5/user",
+    "existence_url": "https://gitcode.com/api/v5/users/{login}",
+    "org_existence_url": "https://gitcode.com/api/v5/orgs/{login}",
     "scope": "all",
     "id_field": "id",
     "login_field": "login",
@@ -20,6 +22,7 @@
     "auth_url": "https://github.com/login/oauth/authorize",
     "token_url": "https://github.com/login/oauth/access_token",
     "user_url": "https://api.github.com/user",
+    "existence_url": "https://api.github.com/users/{login}",
     "scope": "read:user user:email repo workflow admin:repo_hook",
     "id_field": "id",
     "login_field": "login",
@@ -36,6 +39,8 @@
     "auth_url": "https://gitee.com/oauth/authorize",
     "token_url": "https://gitee.com/oauth/token",
     "user_url": "https://gitee.com/api/v5/user",
+    "existence_url": "https://gitee.com/api/v5/users/{login}",
+    "org_existence_url": "https://gitee.com/api/v5/orgs/{login}",
     "scope": "user_info",
     "id_field": "id",
     "login_field": "login",
@@ -127,6 +132,8 @@
       "what": "请求用户信息时的 Accept 头。",
       "values": "如 application/vnd.github+json",
       "note": "GitHub 不设会拿到旧版字段结构。"
-    }
+    },
+    "existence_url": "匿名账号存在性探测端点（可选，`{login}` 占位）。声明=可判账号是否存在；不声明（如华为无公开端点）=探测结果 unknown，内测申请按 fail-open 放行。",
+    "org_existence_url": "组织命名空间补充探测端点（可选，`{login}` 占位）。`/users/{login}` 对组织名返回 404 的平台（如 gitee）声明；仅在用户端点 404/410 时补探。"
   }
 }
