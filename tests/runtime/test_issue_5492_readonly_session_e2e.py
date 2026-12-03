@@ -10,7 +10,9 @@
 - 迁移失败会话：交付 clone 内 add/commit/push 至真实远端可用；
 - worker（agent.py）与 direct（direct_executor.py）两端都接线注入。
 """
+import ast
 import errno
+import inspect
 import os
 import subprocess
 
@@ -107,13 +109,60 @@ class TestReadonlySessionInjection:
         assert calls == {"relocate": 1, "clone": 1}, calls
 
     def test_worker_and_direct_both_wire_injection(self):
-        import inspect
         from src.domains.runtime.engine import agent, direct_executor
 
         for mod in (agent, direct_executor):
-            src = inspect.getsource(mod)
-            assert "inject_git_write_context(" in src, mod.__name__
-            assert "worktree_dir" in src, mod.__name__
+            _assert_inject_call_args(mod)
+
+
+def _assigned_dict_keys(tree, var):
+    keys = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Assign):
+            continue
+        for target in node.targets:
+            if isinstance(target, ast.Name) and target.id == var:
+                if isinstance(node.value, ast.Dict):
+                    keys |= _dict_literal_keys(node.value)
+            elif (isinstance(target, ast.Subscript)
+                  and isinstance(target.value, ast.Name)
+                  and target.value.id == var
+                  and isinstance(target.slice, ast.Constant)
+                  and isinstance(target.slice.value, str)):
+                keys.add(target.slice.value)
+    return keys
+
+
+def _dict_literal_keys(node):
+    keys = set()
+    for key in node.keys:
+        if isinstance(key, ast.Constant) and isinstance(key.value, str):
+            keys.add(key.value)
+    return keys
+
+
+def _assert_inject_call_args(module):
+    tree = ast.parse(inspect.getsource(module))
+    calls = [
+        node for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and ((isinstance(node.func, ast.Name) and node.func.id == "inject_git_write_context")
+             or getattr(node.func, "attr", "") == "inject_git_write_context")
+    ]
+    assert len(calls) == 1, (module.__name__, "需要且仅需一处注入调用")
+    call = calls[0]
+    # 明确校验调用实参：三个位置参数 (task_view, env, prompt) + token 关键字。
+    assert len(call.args) == 3, (module.__name__, "注入调用应传 (task_view, env, prompt)")
+    assert any(kw.arg == "token" for kw in call.keywords), module.__name__
+    # 第一个位置参数（task view）必须携带 worktree_dir，否则注入链读到空工作区。
+    first = call.args[0]
+    if isinstance(first, ast.Name):
+        keys = _assigned_dict_keys(tree, first.id)
+    elif isinstance(first, ast.Dict):
+        keys = _dict_literal_keys(first)
+    else:
+        keys = set()
+    assert "worktree_dir" in keys, (module.__name__, sorted(keys))
 
 
 class TestWritableSessionChain:
