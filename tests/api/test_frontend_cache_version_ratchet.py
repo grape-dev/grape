@@ -50,7 +50,7 @@ FROZEN = {
         'my-feedback-detail.js': '53',
         'my-feedback.js': '53',
         'oauth-buttons.js': '2',
-        'observability-view.js': '66',
+        'observability-view.js': '67',
         'onboarding-view.js': '14',
         'organizations.js': '91',
         'pipeline.js': '61',
@@ -176,7 +176,7 @@ def test_register_and_forgot_agree():
 # （版本, 指纹）对与上方 FROZEN（同一次提交）。
 
 # all-views.css 与其源的（页面版本, 内容指纹）配对登记
-ALL_VIEWS = ('152', 'b3ec687fcad03f1c')
+ALL_VIEWS = ('152', 'bcda18c5eb5083dc')
 
 # admin 三件：AdminView.vue（非 scoped，样式走 admin-view.css）+ 只被 admin chunk
 # 引用的 AdminChannels/AdminPlatforms（其 CSS 并入 admin-view.css，不进 all-views）

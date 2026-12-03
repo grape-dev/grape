@@ -1340,16 +1340,22 @@ async def get_ops_timeline(repo: str = "", user: dict = Depends(require_org_memb
     # 该端点只读 runtime 归属表（events / agent_tasks / agent_runtimes）：三张表都归
     # runtime 域，取数一律走 runtime public 聚合原语（单库与三库独立拓扑同源）。
     from src.domains.runtime import public as runtime_public
+    from src.kernel.system_trace_events import SYSTEM_TRACE_EVENT_TYPES
 
     _COLS_A = ("seq, event_type, issue_id, title, actor, agent_type, skill, status, "
                "duration, created_at, payload, repo_key")
+    # 时间线留痕（重派/停滞/阻塞）不是执行事件（system_trace_events.SYSTEM_TRACE_EVENT_TYPES）：
+    # 不携带任务、终态由原事件收敛，出现在时序图/事件表/时长聚里都会扭曲口径，
+    # 在取数处一次排除，让表格、时序图、失败/时长聚合共用同一份事件集。
+    _trace_ph = ",".join("?" * len(SYSTEM_TRACE_EVENT_TYPES))
+    _no_trace = f"event_type NOT IN ({_trace_ph})"
     if _repo_keys:
         _where_A = ("repo_key IN (" + ",".join("?" * len(_repo_keys)) +
-                    ") AND issue_id IS NOT NULL AND issue_id <> ''")
-        _params_A = tuple(_repo_keys)
+                    f") AND issue_id IS NOT NULL AND issue_id <> '' AND {_no_trace}")
+        _params_A = tuple(_repo_keys) + tuple(SYSTEM_TRACE_EVENT_TYPES)
     else:
-        _where_A = "issue_id IS NOT NULL AND issue_id <> ''"
-        _params_A = ()
+        _where_A = f"issue_id IS NOT NULL AND issue_id <> '' AND {_no_trace}"
+        _params_A = tuple(SYSTEM_TRACE_EVENT_TYPES)
     rows = runtime_public.query_events_any(_COLS_A, _where_A, _params_A, "created_at")
 
     # (issue_id, event_seq) → (task_id, runtime_id) 映射（原语内部承载 agent_tasks 查询）
