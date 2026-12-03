@@ -1,8 +1,8 @@
 {
- "generated_at": "2026-11-27",
+ "generated_at": "2026-12-03",
  "source": "src/api/db_setup.py",
  "note": "已发布迁移的 版本号→名字 快照。规则：已在此快照中的版本号不得改名/改号；新迁移号必须大于 max_version。刷新需在发布评审时执行并单独提交。",
- "max_version": "202611260015",
+ "max_version": "202612020002",
  "versions": {
   "202611020001": "create-patrol-findings-table",
   "202611020002": "rebuild-patrol-findings-unique-with-issue-id",
@@ -182,6 +182,23 @@
   "202611260012": "issue4362-agent-run-columns",
   "202611260013": "takeover-lease-generation-columns",
   "202611260014": "ensure-pr-review-dedupe-guard-table",
-  "202611260015": "issue3349_issue_repo_title_index"
+  "202611260015": "issue3349_issue_repo_title_index",
+  "202611260016": "issue4040-agent-tasks-skill-allow-user",
+  "202611260017": "issue3635-agent-tasks-serial-wait-redispatch",
+  "202611260018": "scene-skill-user-reference-pending-repair",
+  "202611270001": "org-dispatch-skip-terminal-sre",
+  "202611270003": "org-dispatch-issue-skip-terminal-sre",
+  "202611270004": "org-dispatch-closure-revision-and-comment-outbox",
+  "202611270005": "feedback-issue-dedupe-quota",
+  "202611270006": "issue4526-model-alignment-columns",
+  "202611270007": "issue4588-user-feedback-client-context-columns",
+  "202611270008": "issue4588-user-feedback-client-context-indexes",
+  "202611280001": "issue4481-create-beta-apply-email-table",
+  "202611280002": "backfill-event-action-filter-defaults",
+  "202611280003": "ensure-a2a-dispatch-fingerprint-table",
+  "202611280004": "issue4913-run-id-registry-table",
+  "202611280008": "issue5326-broadcast-enabled-column",
+  "202612020001": "platform-webhook-declaration-columns",
+  "202612020002": "platform-bot-single-source-backfill"
  }
 }
