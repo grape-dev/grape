@@ -832,6 +832,22 @@ def _segments(repo_key: str, issue_id: str) -> list[dict]:
         return []
 
 
+SKILL_FILE_MAX_BYTES = 512 * 1024  # 单文件上限：与 issue #5348 本地 references 预算一致
+SKILL_TOTAL_BYTES_BUDGET = 512 * 1024  # 技能 references 总字节预算：与本地目录模式同口径
+SKILL_MAX_FILES = 50  # references 文件条数上限：与本地目录模式同口径
+
+
+def _safe_skill_rel(name: str) -> str:
+    """规范化 zip 内相对路径；拒绝绝对路径、父目录逃逸和盘符前缀。"""
+    rel = str(name or "").replace("\\", "/")
+    while rel.startswith("./"):
+        rel = rel[2:]
+    if (not rel or rel.endswith("/") or rel.startswith("/") or rel.startswith("../")
+            or "/../" in rel or rel.startswith("__MACOSX/") or ":" in rel.split("/", 1)[0]):
+        return ""
+    return rel
+
+
 def _skill_assets(task: dict, user: dict, warnings: list[str]) -> dict:
     """技能交付：内联 skill_files（入队时已有）→ OBS zip → 本地目录。"""
     name = (task.get("skill") or "").strip()
@@ -859,13 +875,14 @@ def _skill_assets(task: dict, user: dict, warnings: list[str]) -> dict:
                          for v in files.values() if isinstance(v, dict)]
             _obs_keys = [k for k in _obs_keys if k]
             if _obs_keys:
+                _storage = None
+                _url = ""
                 try:
                     from src.domains.runtime.storage import get_skill_storage
                     _storage = get_skill_storage()
                     _url = _storage.temporary_url(_obs_keys[0]) if _storage is not None else ""
                 except Exception as _e:
                     log.warning(f"takeover: OBS skill url failed skill={name}: {_e}")
-                    _url = ""
                 _files: dict[str, str] = {}
                 if _storage is not None:
                     try:
@@ -873,19 +890,31 @@ def _skill_assets(task: dict, user: dict, warnings: list[str]) -> dict:
                         if _raw:
                             import io as _io
                             import zipfile as _zipfile
+                            _budget = SKILL_TOTAL_BYTES_BUDGET
                             with _zipfile.ZipFile(_io.BytesIO(_raw)) as _zf:
                                 for _info in _zf.infolist():
-                                    _rel = (_info.filename or "").replace("\\", "/").lstrip("./")
-                                    if not _rel or _rel.endswith("/") or _rel.startswith("__MACOSX/"):
+                                    _rel = _safe_skill_rel(_info.filename)
+                                    if not _rel:
+                                        warnings.append("skill_file_path_rejected")
                                         continue
-                                    if _info.file_size > 512 * 1024:
+                                    if len(_files) >= SKILL_MAX_FILES or _budget <= 0:
+                                        break
+                                    if _info.file_size > SKILL_FILE_MAX_BYTES:
+                                        warnings.append(f"skill_file_too_large:{_rel}")
                                         continue
+                                    if _info.file_size > _budget:
+                                        break
                                     try:
-                                        _files[_rel] = _zf.read(_info).decode("utf-8")
-                                    except Exception:
+                                        _text = _zf.read(_info).decode("utf-8")
+                                    except Exception as _e:
+                                        log.warning(f"takeover: skill file decode failed skill={name} file={_rel}: {_e}")
+                                        warnings.append(f"skill_file_decode_failed:{_rel}")
                                         continue
+                                    _files[_rel] = _text
+                                    _budget -= len(_text.encode("utf-8"))
                     except Exception as _e:
-                        log.debug(f"takeover: skill zip read skipped skill={name}: {_e}")
+                        log.warning(f"takeover: skill zip read failed skill={name}: {_e}")
+                        warnings.append("skill_obs_read_failed")
                 _has_refs = any(("/references/" in k) or ("/reference/" in k)
                                 or k.startswith("references/") or k.startswith("reference/")
                                 for k in _files)
@@ -954,10 +983,10 @@ def _skill_assets(task: dict, user: dict, warnings: list[str]) -> dict:
                     files["SKILL.md"] = f.read()
                 ref_dir = os.path.join(os.path.dirname(md_path), "references")
                 if os.path.isdir(ref_dir):
-                    budget, count = 512 * 1024, 0
+                    budget, count = SKILL_TOTAL_BYTES_BUDGET, 0
                     for root, _dirs, names in os.walk(ref_dir):
                         for fn in sorted(names):
-                            if count >= 50 or budget <= 0:
+                            if count >= SKILL_MAX_FILES or budget <= 0:
                                 break
                             fp = os.path.join(root, fn)
                             rel = os.path.relpath(fp, os.path.dirname(md_path)).replace(os.sep, "/")

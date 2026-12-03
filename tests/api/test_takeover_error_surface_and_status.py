@@ -208,6 +208,12 @@ def test_tko_can_read_own_session_for_git_credential(client):
 
     _seed()
     sid = _start(client).json()["takeover_id"]
+    _seed(issue_number=102, task_id="t_err_102", seq=9102)
+    other = client.post("/api/takeover/sessions", json={
+        "repo_key": REPO, "issue_number": "102", "platform": "dsh", "host": "test-host",
+    })
+    assert other.status_code == 200, other.text
+    other_sid = other.json()["takeover_id"]
     _as(client, 1, "tester")
     # 模拟 tko_ 身份：同一 task_id 的 session_key 必须放行；写入仍另有 progress/finish 校验。
     app.dependency_overrides[get_current_user_or_api_key] = lambda: {
@@ -218,9 +224,14 @@ def test_tko_can_read_own_session_for_git_credential(client):
     own = client.get(f"/api/takeover/sessions/{sid}")
     assert own.status_code == 200, own.text
     assert own.json()["session"]["id"] == sid
-    # 不属于该 tko_ 的会话必须拒绝
-    other = client.get("/api/takeover/sessions/tkos_not_this_task")
-    assert other.status_code == 404 or other.status_code == 403, other.text
+    # 不属于该 tko_ 的真实会话必须 403 not_owner，而不是靠 404 侥幸通过
+    denied = client.get(f"/api/takeover/sessions/{other_sid}")
+    assert denied.status_code == 403, denied.text
+    assert denied.json()["code"] == "not_owner"
+    # tko_ 不允许续期：200 但不返回 renew 字段
+    renewed = client.get(f"/api/takeover/sessions/{sid}", params={"renew": 1})
+    assert renewed.status_code == 200, renewed.text
+    assert "renew" not in renewed.json()
 
 
 UUID_USER = "00000000-0000-4000-8000-0000000000aa"  # 合成 uuid（RFC 4122 v4 形态）
