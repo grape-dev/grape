@@ -581,6 +581,24 @@ groups:
           summary: "Host /tmp (tmpfs) usage above 80% on {{ $labels.instance }}"
           description: "/tmp usage of the metrics-emitting host itself has been above 80% for 10 minutes (grape_tmpfs_used_ratio, scrape-time disk_usage). Run `df -h /tmp` and `du -sh /tmp/* | sort -h | tail -20`, check grape_tmp_janitor_removed_items_total / _bytes_total are advancing, and review long-lived agent temp dirs. See Issue #4445."
 
+      # Issue #5370：codearts per-task 数据目录（/var/cache/codearts-tasks/<task>/cli-data）
+      # 残留。正常由任务 dispose 删除，kill/重启/超时路径不触发 → 残留累积；per-task 目录
+      # 真正生效后会开始写 opencode.db/日志/checkpoint，单任务可达数百 MB。
+      # 指标由 sweeper 每轮（15min）扫描 CODEARTS_TASKS_DIR 后 set：
+      #   grape_codearts_tasks_residual_dirs / grape_codearts_tasks_residual_bytes
+      # 阈值口径（策略性初值，灰度实测后收敛）：>50 个目录 或 >20GiB 占用 → warning；
+      # TTL 回收默认 3 天（SWEEPER_CODEARTS_TASKS_TTL_DAYS），活跃任务（queued/running）豁免。
+      # 排查：`ls -1 /var/cache/codearts-tasks | wc -l`、`du -sh /var/cache/codearts-tasks`，
+      # 确认 sweeper 在跑（journalctl 搜 "codearts task dirs reclaimed"）。
+      - alert: GrapeCodeartsTasksResidualHigh
+        expr: grape_codearts_tasks_residual_dirs > 50 or grape_codearts_tasks_residual_bytes > (20 * 1024 * 1024 * 1024)
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "codearts per-task data dirs piled up ({{ $value }} dirs / bytes above threshold)"
+          description: "More than 50 codearts per-task data directories (or more than 20GiB) are left under CODEARTS_TASKS_DIR for 15 minutes. Each active task holds a per-task cli-data dir (opencode.db, logs, checkpoints); leftovers usually mean tasks were killed/restarted/timed out and dispose never ran. Check `ls -1 /var/cache/codearts-tasks | wc -l` and `du -sh /var/cache/codearts-tasks`, confirm the sweeper is reclaiming (journalctl -u <worker> | grep 'codearts task dirs reclaimed'), and lower SWEEPER_CODEARTS_TASKS_TTL_DAYS only after verifying no queued/running task owns a directory (active task ids are exempt from the TTL sweep). See Issue #5370."
+
       - alert: GrapeHostTmpUsageCritical
         expr: grape_tmpfs_used_ratio{mount="/tmp"} > 0.9
         for: 5m

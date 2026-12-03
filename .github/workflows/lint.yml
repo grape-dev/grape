@@ -112,6 +112,15 @@ jobs:
                             tests/deploy/test_issue_4203_deploy_config.py \
                             tests/scripts/test_issue_4203_start_worker.py \
                             tests/runtime/test_issue_4203_msg_outbox.py
+      - name: codearts KERNEL_DATA_DIR / zero-output regression (issue #5370)
+        # PR #2856 QA Required F2：三套新增回归此前只在本地跑（`make lint` 只跑 AST
+        # 门禁），改坏 provisioning / 拒绝写判定不会变红。本步把它们挂进 CI：
+        # wrapper 改写幂等与默认值语义两态、per-task 目录 TTL + 活跃豁免、
+        # 「拒绝写 ∧ 无 git 改动」判非成功（worker/direct 两条收尾路径）。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_5370_codearts_wrapper_provision.py \
+                            tests/runtime/test_issue_5370_codearts_sweep.py \
+                            tests/runtime/test_issue_5370_write_denied.py
       - name: Faro disconnect + global handler regression (issue #4248)
         # Issue #4248：客户端中断 → 499、全局兜底日志带异常类名、handler 单一来源。
         # 纳入 CI 才能让 PR 描述的用例计数可复算（新用例不能只跑在本地）。

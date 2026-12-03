@@ -1151,6 +1151,31 @@ def _execute_agent_inner(repo_key: str, seq: int, agent_type: str,
                     _append_task_error(task_id, delivery_unverified_error_entry(_dv, skill_name))
             except Exception as _dve:
                 log.warning(f"Exec agent: delivery error record failed for seq={seq}: {_dve}")
+    # Issue #5370：codearts 拒绝写 + 零产出（direct 收尾路径）——与 worker 端
+    # service.complete_task 共用 delivery_verify 的 fail-closed 结构：判定「输出含拒绝写
+    # 证据 ∧ 工作区无 git 改动/commit」同时成立时，成功终态改判 failed + 原因码
+    # codearts_write_denied；成功路径钩子（回帖/pending_review/自动推进）因非 completed 不触发。
+    _wd_failed = False
+    if new_status == "completed" and agent_type == "coding":
+        from src.domains.runtime.engine.delivery_verify import (
+            codearts_write_denied_error_entry, codearts_write_denied_message,
+            detect_codearts_write_denied)
+        _wd = detect_codearts_write_denied(result_text, ws, backend, since=started_at)
+        if _wd.get("denied"):
+            _wd_failed = True
+            new_status = "failed"
+            exit_code = 1
+            _wd_msg = codearts_write_denied_message(_wd)
+            result_text = (f"{_wd_msg}\n{result_text}" if (result_text or "").strip()
+                           else _wd_msg)
+            log.warning(f"Exec agent: seq={seq} codearts write-denied with zero output "
+                        f"(code={_wd.get('code')}), demoting to failed")
+            try:
+                from src.domains.runtime.engine.transient_retry import _append_task_error
+                if task_id:
+                    _append_task_error(task_id, codearts_write_denied_error_entry(_wd, skill_name))
+            except Exception as _wde:
+                log.warning(f"Exec agent: write-denied error record failed for seq={seq}: {_wde}")
     # R21.7.1: 成功副作用（session status='idle'）必须在交付核实通过后执行——
     # 未交付仍重置会话成功态会误导 session 兜底判定（#4440 Spec）。
     if new_status == "completed":
@@ -1161,7 +1186,7 @@ def _execute_agent_inner(repo_key: str, seq: int, agent_type: str,
     # 交付核实未通过（#4440）不是上游抖动，不进瞬时重试，直接判死留痕。
     _retry_info = {}
     _dv_transient = {}
-    if new_status == "failed" and task_id and not _dv_failed:
+    if new_status == "failed" and task_id and not _dv_failed and not _wd_failed:
         try:
             from src.domains.runtime.engine.transient_retry import retry_transient_task
             _err_txt = " ".join(str(e) for e in (_exec_done_errors or [])) + " " + str(_exec_done_stderr or "")

@@ -1002,7 +1002,8 @@ class RuntimeClient:
 
     async def complete(self, task_id: str, result_text: str, exit_code: int, session_id: str = "",
                        work_dir: str = "", engine: str = "", run_token: str = "",
-                       engine_uid: str = "", error_sink: dict | None = None):
+                       engine_uid: str = "", error_sink: dict | None = None,
+                       write_denied: bool = False):
         # 必须 return：补报队列以 "resp is not None" 作为 ack 判据（漏 return 会导致条目
         # 永不出队、每 10s 无限重放，2026-10-19 补报重放事故根因）。
         # Issue #1011：engine_uid 非空时 v2-first（按 uid 校验归属，不一致 403 → 回退 v1）。
@@ -1012,7 +1013,10 @@ class RuntimeClient:
                 "POST", f"/api/runtime/tasks/{task_id}/complete-v2",
                 {"result_text": result_text, "exit_code": exit_code,
                  "session_id": session_id, "work_dir": work_dir,
-                 "engine": engine, "run_token": run_token, "engine_uid": _uid}, retries=1)
+                 "engine": engine, "run_token": run_token, "engine_uid": _uid,
+                 # Issue #5370：worker 侧「拒绝写 ∧ 无 git 改动」判定结果；旧服务端
+                 # 忽略未知字段，向后兼容。
+                 "write_denied": bool(write_denied)}, retries=1)
             if status == 200:
                 return data or {}
             if self._is_blank_not_found(status, data, text):
@@ -1021,7 +1025,8 @@ class RuntimeClient:
         return await self._request("POST", f"/api/runtime/tasks/{task_id}/complete",
                                    {"result_text": result_text, "exit_code": exit_code,
                                     "session_id": session_id, "work_dir": work_dir,
-                                    "engine": engine, "run_token": run_token}, retries=4,
+                                    "engine": engine, "run_token": run_token,
+                                    "write_denied": bool(write_denied)}, retries=4,
                                    error_sink=error_sink)
 
     async def fail(self, task_id: str, error: str, exit_code: int = -1, run_token: str = "",

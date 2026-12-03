@@ -1214,6 +1214,23 @@ PYEOF
 }
 provision_codearts_trust
 
+# ===== 5.8b codearts run 模式 KERNEL_DATA_DIR 启动期自愈（Issue #5370）=====
+# 安装器 wrapper（~/.codeartsdoer/installers/codearts）无条件 export
+# KERNEL_DATA_DIR="$HOME/.codeartsdoer/cli-data"，覆盖平台为 per-task 数据目录注入的
+# 值 → 预写的写权限白名单（global.json write/edit=allow）从未生效，无 TTY 下
+# Write/Edit 一律被拒而任务仍记 completed。这里把该行改写为默认值语义
+# （KERNEL_DATA_DIR="${KERNEL_DATA_DIR:-$HOME/.codeartsdoer/cli-data}"）：平台注入优先、
+# 未注入行为不变。codearts 重装会重建 wrapper，故运行期由 start-worker.sh 与 systemd
+# ExecStartPre 复用同一函数自愈（单一实现 = scripts/codearts_cli_data_provision.sh）。
+if [ -f "$INSTALL_DIR/scripts/codearts_cli_data_provision.sh" ]; then
+  # shellcheck source=scripts/codearts_cli_data_provision.sh
+  . "$INSTALL_DIR/scripts/codearts_cli_data_provision.sh"
+  provision_codearts_cli_data_default || \
+    log "Warning: codearts KERNEL_DATA_DIR provisioning reported failure (does not affect worker registration)"
+else
+  log "Warning: scripts/codearts_cli_data_provision.sh missing from package (skip codearts KERNEL_DATA_DIR provisioning)"
+fi
+
 # ===== 5.9 codegraph 预装（Issue #666 M4：project-info 分析引擎，best-effort 不阻断注册）=====
 # 分发形式：npm 平台二进制包 @colbymchenry/codegraph（自包含 node 运行时 + Rust 内核，非 pip 包）。
 # 优先级：已装跳过 → npm 在线安装 → 随包 install-codegraph.sh 离线安装（需 tgz）→ 告警跳过。
@@ -1624,6 +1641,13 @@ export PATH="$INSTALL_DIR/.venv/bin:\$HOME/.opencode/bin:\$HOME/.local/bin:\$HOM
 # 按 euid 放行；非 root 安装不受影响（守卫只在 root 下生效）。
 if [ "\$(id -u)" = "0" ]; then export GRAPE_ALLOW_ROOT_ENGINE=1; fi
 set -a; . "$ENV_FILE"; set +a
+# Issue #5370：每次启动自愈 codearts 安装器 wrapper 的 KERNEL_DATA_DIR 行
+# （codearts 重装/镜像重建会覆盖为无条件 export）。单一实现：
+# scripts/codearts_cli_data_provision.sh（与 systemd ExecStartPre 同源）。
+if [ -f "$INSTALL_DIR/scripts/codearts_cli_data_provision.sh" ]; then
+  . "$INSTALL_DIR/scripts/codearts_cli_data_provision.sh"
+  provision_codearts_cli_data_default || echo "[start-worker] warning: codearts KERNEL_DATA_DIR provisioning failed (worker still starts)"
+fi
 exec "$VENV/bin/python" -m ${WORKER_MODULE}
 EOF
   chmod +x "$START_SCRIPT"

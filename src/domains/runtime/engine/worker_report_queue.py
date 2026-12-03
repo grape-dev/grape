@@ -173,7 +173,8 @@ async def replay_pending_reports(client, queue: WorkerReportQueue):
                                              session_id=entry.get("session_id") or "",
                                              work_dir=entry.get("work_dir") or "",
                                              engine=entry.get("engine") or "",
-                                             run_token=run_token, engine_uid=_euid, error_sink=_sink)
+                                             run_token=run_token, engine_uid=_euid, error_sink=_sink,
+                                             write_denied=bool(entry.get("write_denied")))
             if resp is not None:
                 queue.remove(task_id)
                 log.info(f"worker_report_queue: replayed {task_id} ({entry.get('status')})")

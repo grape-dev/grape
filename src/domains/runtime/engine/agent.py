@@ -4541,14 +4541,49 @@ async def _execute_task_impl(client, task, engine_name: str = ""):
     # 通过 env_extra 传给 stream_agent → env.update(env_extra) 覆盖 get_env 的默认值。
     _engine = engine_name or ""
     if "codearts" in _engine.lower():
-        try:
-            env["KERNEL_DATA_DIR"] = _prepare_codearts_data_dir(tid, cwd)
-            # 注册清理：task 结束时删除临时目录
-            _tasks_base = _os.environ.get("CODEARTS_TASKS_DIR", "/var/cache/codearts-tasks")
-            _res.track_tmp_pattern(f"{_tasks_base}/{tid}")
-            log.info(f"[Agent:{task.get('agent_type') or ''}] codearts data dir: {env['KERNEL_DATA_DIR']}")
-        except Exception as e:
-            log.warning(f"codearts data dir setup failed: {e}")
+        from src.domains.runtime.engine.codearts import (
+            CODEARTS_PER_TASK_DATA_ENV, WRAPPER_STATE_OVERRIDDEN,
+            codearts_per_task_data_enabled, note_wrapper_overridden,
+            probe_wrapper_kernel_data_dir)
+        if not codearts_per_task_data_enabled():
+            # Issue #5370 回滚开关：CODEARTS_PER_TASK_DATA=0 → 回落宿主机 cli-data
+            # （per-task 目录与 wrapper 补丁都不参与），用于灰度快速止损。
+            log.info(f"[Agent:{task.get('agent_type') or ''}] codearts per-task data dir "
+                     f"disabled ({CODEARTS_PER_TASK_DATA_ENV}=0), host cli-data in use")
+        else:
+            try:
+                env["KERNEL_DATA_DIR"] = _prepare_codearts_data_dir(tid, cwd)
+                # 注册清理：task 结束时删除临时目录
+                _tasks_base = _os.environ.get("CODEARTS_TASKS_DIR", "/var/cache/codearts-tasks")
+                _res.track_tmp_pattern(f"{_tasks_base}/{tid}")
+                log.info(f"[Agent:{task.get('agent_type') or ''}] codearts data dir: {env['KERNEL_DATA_DIR']}")
+                # Issue #5370：任务启动前静态校验安装器 wrapper 是否仍无条件 export
+                # KERNEL_DATA_DIR（覆盖上一条注入值 → per-task 写白名单失效）。
+                # 命中 → log.error + 指标 +1 + 任务 errors 落结构化条目（任务详情可见）。
+                _wd_probe = probe_wrapper_kernel_data_dir()
+                if _wd_probe.get("status") == WRAPPER_STATE_OVERRIDDEN:
+                    _overridden_reason = note_wrapper_overridden(_wd_probe)
+                    if _overridden_reason:
+                        task["_codearts_data_dir_overridden"] = _overridden_reason
+                        # PR #2856 QA Optional：该标注此前只写不读，任务详情看不到。
+                        # 落 agent_tasks.errors 结构化条目（不改任务终态，仅可见性）。
+                        try:
+                            from src.domains.runtime.engine.transient_retry import (
+                                _append_task_error)
+                            _append_task_error(tid, {
+                                "error_code": "codearts_data_dir_overridden",
+                                # PR #2856 QA Optional：#2790 约定诊断类条目须显式标记，
+                                # 不与真实失败归因混排在「任务失败归因」视图里。
+                                "diagnostic": True,
+                                "code": _overridden_reason,
+                                "message": (f"codearts installer wrapper unconditionally overrides "
+                                            f"KERNEL_DATA_DIR ({_wd_probe.get('line') or ''}); "
+                                            f"per-task write allowlist is ignored"),
+                            })
+                        except Exception as _oae:
+                            log.warning(f"codearts data-dir-overridden error record failed: {_oae}")
+            except Exception as e:
+                log.warning(f"codearts data dir setup failed: {e}")
 
     done = None
     batch = []
@@ -5384,6 +5419,8 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                            "session_id": kw.get("session_id", ""),
                            "work_dir": kw.get("work_dir", ""),
                            "engine": kw.get("engine", e),
+                           # Issue #5370：零产出判非成功证据随补报重放一起持久化
+                           "write_denied": bool(kw.get("write_denied")),
                            "engine_uid": _task_engine_uid})
                     try:
                         if kind == "failed":
@@ -5493,9 +5530,26 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                                 # regex 搜索式解析，前置不破坏结构化收尾识别（有完整收尾
                                 # 时 override completed，cause 前缀不影响结论展示）
                                 _text = apply_term_cause_to_report(_tid, _exit, _text, _errs)
+                                # Issue #5370：codearts 拒绝写证据 + 无 git 改动/commit →
+                                # 零产出不得记纯成功。判定在工作区所在节点（本机）完成，
+                                # 随 complete 上报 write_denied，服务端复用 delivery_verify
+                                # 的 fail-closed 结构改记 codearts_write_denied。
+                                _write_denied = False
+                                if (t.get("agent_type") or "") == "coding":
+                                    try:
+                                        from src.domains.runtime.engine.delivery_verify import (
+                                            detect_codearts_write_denied)
+                                        _wd = detect_codearts_write_denied(
+                                            _text, t.get("cwd") or "", e,
+                                            since=(t.get("started_at") or ""))
+                                        _write_denied = bool(_wd.get("denied"))
+                                    except Exception as _wde:
+                                        log.warning(f"task {_tid}: write-denied detection failed: {_wde}")
+                                        _write_denied = False
                                 await _do_report("completed", _text, _exit,
                                                  session_id=_result.get("oc_session_id", ""),
-                                                 work_dir=t.get("cwd") or ".", engine=e)
+                                                 work_dir=t.get("cwd") or ".", engine=e,
+                                                 write_denied=_write_denied)
                         else:
                             await _do_report("failed", "no done event", -1)
                     except Exception as _ce:

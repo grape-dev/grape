@@ -7067,6 +7067,24 @@ def complete_task(task_id, result_text, exit_code=0, usage=None,
         exit_code = 1
         log.warning(f"Task {task_id}: coding delivery unverified "
                     f"(code={_dv_result['code']}), overriding exit_code to 1")
+    # Issue #5370：codearts 拒绝写 + 零产出（worker 侧已核实「输出含拒绝写证据 ∧ 工作区
+    # 无 git 改动/commit」，随 complete 上报 write_denied）→ 不得记为纯成功。复用 #4440
+    # 的 fail-closed 结构：exit_code=1 + 结构化错误码 CODEARTS_WRITE_DENIED + 原因码
+    # codearts_write_denied，成功路径自动推进/回帖等钩子因非 completed 全部不触发。
+    _wd_failed = False
+    _wd_result = None
+    # PR #2856 QA Optional-2：零产出与「Coding 未交付」两个根因可同时成立，任何一方
+    # 都不得抑制另一方——这里不再以 `not _dv_failed` 为前提，两个结构化错误项并存，
+    # 事件 result 前缀同时带两条原因（保留 codearts_write_denied 可判性）。
+    if (isinstance(usage, dict) and usage.get("write_denied")
+            and task and (task.get("agent_type") or "") == "coding"):
+        from src.domains.runtime.engine.delivery_verify import (
+            CODEARTS_WRITE_DENIED_CODE, codearts_write_denied_result)
+        _wd_result = codearts_write_denied_result()
+        _wd_failed = True
+        exit_code = 1
+        log.warning(f"Task {task_id}: codearts writes denied with zero output "
+                    f"(code={CODEARTS_WRITE_DENIED_CODE}), overriding exit_code to 1")
     # Issue #3928：任务成功 = 后端实际可执行 → 释放熔断/半开；须在交付核实通过后
     # 执行（#4440 Spec：成功副作用不得先于核实）。
     if task and exit_code == 0:
@@ -7085,7 +7103,7 @@ def complete_task(task_id, result_text, exit_code=0, usage=None,
     # 调用方据此统一落 exit_code=1 + 「Coding 未交付」前缀（否则沿用原 exit_code=-1
     # 且事件 result 无前缀，与 AC 的双路径同口径不符——#4440 复审 Spec 3）。
     _dv_transient = {}
-    if exit_code != 0 and not _dv_failed:
+    if exit_code != 0 and not _dv_failed and not _wd_failed:
         try:
             from src.domains.runtime.engine.transient_retry import retry_transient_task
             if retry_transient_task(task_id, exit_code, "",
@@ -7112,7 +7130,7 @@ def complete_task(task_id, result_text, exit_code=0, usage=None,
             # → hermes ACP 进程被 SIGTERM 清理后 proc.returncode=-15，任务实际已完成
             # Issue #4440：交付核实未通过的覆盖不适用——结构化自述不是 PR 交付证据。
             if (exit_code != 0 and output and output.get("actions")
-                    and output.get("conclusion") and not _dv_failed):
+                    and output.get("conclusion") and not _dv_failed and not _wd_failed):
                 log.info(f"Task {task_id}: exit_code {exit_code} but has structured output, "
                          f"overriding to 0 (reason=cleanup_after_structured_output)")
                 exit_code = 0
@@ -7151,6 +7169,11 @@ def complete_task(task_id, result_text, exit_code=0, usage=None,
             if _dv_failed:
                 from src.domains.runtime.engine.delivery_verify import not_delivered_message
                 _result_show = f"{not_delivered_message(_dv_result)}｜{_result_show}"
+            # Issue #5370：零产出 → 事件 result 前缀带原因码（用户/机器一眼可判）
+            if _wd_failed:
+                from src.domains.runtime.engine.delivery_verify import (
+                    codearts_write_denied_message)
+                _result_show = f"{codearts_write_denied_message(_wd_result)}｜{_result_show}"
             # Issue #4448：exit<0（信号终止）强制留因——_sig_cause 为函数级计算值
             # （worker 前缀标签优先，无标签兜底 sandbox_evict）；无结构化收尾
             # （_conclusion 为空）时统一文案前置进事件 result。
@@ -7205,6 +7228,12 @@ def complete_task(task_id, result_text, exit_code=0, usage=None,
         from src.domains.runtime.engine.delivery_verify import delivery_unverified_error_entry
         _err_items.append(delivery_unverified_error_entry(
             _dv_result, (task or {}).get("skill") or ""))
+    # Issue #5370：零产出结构化错误项（机器可判，不与交付核实码混淆）
+    if _wd_failed:
+        from src.domains.runtime.engine.delivery_verify import (
+            codearts_write_denied_error_entry)
+        _err_items.append(codearts_write_denied_error_entry(
+            _wd_result, (task or {}).get("skill") or ""))
     _err_kw = ({"errors": json.dumps(_err_items, ensure_ascii=False)}
                if _err_items else {})
     update_task_status(task_id, "completed" if exit_code == 0 else "failed",

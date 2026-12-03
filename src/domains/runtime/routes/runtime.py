@@ -1003,6 +1003,9 @@ class CompleteBody(BaseModel):
     work_dir: str = ""
     engine: str = ""
     run_token: str = ""  # Step 4：认领时刻 started_at，补报守卫
+    # Issue #5370：worker 侧已核实「输出含拒绝写证据 ∧ 工作区无 git 改动/commit」。
+    # 服务端据此按 fail-closed 改记 codearts_write_denied（旧 worker 不传 = False，行为不变）。
+    write_denied: bool = False
 
 
 class FailBody(BaseModel):
@@ -2829,7 +2832,8 @@ def runtime_task_complete_v2(task_id: str, body: CompleteBodyV2,
     _validate_task_engine_uid(task_id, body.engine_uid)
     v1_body = CompleteBody(result_text=body.result_text, exit_code=body.exit_code,
                            session_id=body.session_id, work_dir=body.work_dir,
-                           engine=body.engine, run_token=body.run_token)
+                           engine=body.engine, run_token=body.run_token,
+                           write_denied=body.write_denied)
     return runtime_task_complete(task_id, v1_body, credential_id)
 
 
@@ -3042,7 +3046,9 @@ def runtime_task_complete(task_id: str, body: CompleteBody, credential_id: int =
         if _guard == "stale":
             raise HTTPException(status_code=409, detail={"code": 409,
                                                          "message": "stale report (run_token mismatch), task likely requeued or rerun"})
-    _usage = {"session_id": body.session_id, "work_dir": body.work_dir, "engine": body.engine}
+    _usage = {"session_id": body.session_id, "work_dir": body.work_dir, "engine": body.engine,
+              # Issue #5370：零产出判非成功的 worker 侧证据（complete_task 消费）
+              "write_denied": bool(body.write_denied)}
     service.set_task_signal(task_id, "stream_ended")
     service.finalize_by_stream_end(task_id, body.result_text or "", body.exit_code, usage=_usage)
     return {"status": "completed"}

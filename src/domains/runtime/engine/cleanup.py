@@ -1525,6 +1525,127 @@ def _mark_local_disk_pressure(state: str) -> int:
         return 0
 
 
+# ===== Issue #5370：codearts per-task 数据目录残留回收 =====
+# per-task 目录（/var/cache/codearts-tasks/<task>/cli-data）正常由任务 dispose 删除，
+# kill/重启/超时路径不触发 → 存量已出现残留；per-task 目录真正生效后会开始产生
+# opencode.db/日志/checkpoint，不清理会持续累积。这里按 mtime TTL（默认 3 天）兜底回收，
+# 并暴露残留目录数/字节数（告警见 deploy/alerts.yml GrapeCodeartsTasksResidualHigh）。
+_codearts_residual_dirs_gauge = None
+_codearts_residual_bytes_gauge = None
+try:  # pragma: no cover - worker 包无 prometheus_client，降级分支难在单测覆盖
+    from prometheus_client import Gauge as _Gauge
+    from src.domains.insight import public as _obs_public
+    _codearts_residual_dirs_gauge = _Gauge(
+        "grape_codearts_tasks_residual_dirs",
+        "codearts per-task data directories present under CODEARTS_TASKS_DIR (issue #5370)",
+        registry=_obs_public.prometheus_registry())
+    _codearts_residual_bytes_gauge = _Gauge(
+        "grape_codearts_tasks_residual_bytes",
+        "bytes occupied by codearts per-task data directories under CODEARTS_TASKS_DIR "
+        "(issue #5370)",
+        registry=_obs_public.prometheus_registry())
+except Exception as _e:  # noqa: BLE001
+    _codearts_residual_dirs_gauge = None
+    _codearts_residual_bytes_gauge = None
+    log.warning(f"sweeper: codearts tasks gauges unavailable: {type(_e).__name__}: {_e}")
+
+# 最近一轮扫描结果（无 prometheus 的 worker 节点/单测可直接读）
+_codearts_residual_snapshot = {"codearts_tasks_residual_dirs": 0,
+                               "codearts_tasks_residual_bytes": 0}
+
+
+def codearts_tasks_metrics_snapshot() -> dict:
+    """最近一轮 codearts per-task 目录残留快照（目录数 / 字节数）。"""
+    return dict(_codearts_residual_snapshot)
+
+
+def _codearts_tasks_base() -> str:
+    """codearts per-task 数据根目录（CODEARTS_TASKS_DIR，默认 /var/cache/codearts-tasks）。"""
+    return (os.environ.get("CODEARTS_TASKS_DIR") or "").strip() or "/var/cache/codearts-tasks"
+
+
+def _sweep_codearts_task_dirs(now: float | None = None, roots=None, probe=None) -> int:
+    """Issue #5370：回收 CODEARTS_TASKS_DIR 下超过 TTL 的 per-task 数据目录。
+
+    - TTL：``SWEEPER_CODEARTS_TASKS_TTL_DAYS``（默认 3 天，与 ``SWEEPER_ZOMBIE_TTL_DAYS``
+      同量级），按目录 mtime 判定——活跃任务持续写盘会刷新 mtime，不会误删；
+    - 活跃豁免：目录名 ∈ queued/dispatched/running 的 task_id → 跳过（长时间不写盘的
+      活跃任务也不会被回收）；
+    - 活跃探测真故障（连接/权限/锁）→ 本轮只统计不删除（fail-closed，宁漏删不误删）；
+    - 只处理真实目录：符号链接不跟随、不删除；非目录条目不动；
+    - ``roots`` / ``now`` / ``probe`` 可注入便于单测（与 ``_sweep_opencode_tmpdirs`` 同款）；
+    - 每轮刷新 ``grape_codearts_tasks_residual_dirs`` / ``_bytes`` 与进程内快照。
+
+    Returns:
+        本轮删除的目录数。
+    """
+    import shutil as _shutil
+    ttl_days = _sweeper_env_int("SWEEPER_CODEARTS_TASKS_TTL_DAYS", 3, minimum=1)
+    ttl = ttl_days * 86400
+    _now = time.time() if now is None else float(now)
+    bases = list(roots) if roots is not None else [_codearts_tasks_base()]
+    _lookup_ok, active = probe if probe is not None else _query_active_task_ids()
+    cleaned = 0
+    residual_dirs = 0
+    residual_bytes = 0
+    for base in bases:
+        if not os.path.isdir(base):
+            continue
+        try:
+            names = sorted(os.listdir(base))
+        except OSError as e:
+            log.warning(f"sweeper codearts tasks scan failed {base}: {e}")
+            continue
+        for name in names:
+            path = os.path.join(base, name)
+            try:
+                if os.path.islink(path) or not os.path.isdir(path):
+                    continue
+            except OSError:
+                continue
+            size = 0
+            try:
+                size = int(_tmp_janitor_size(path))
+            except Exception:  # noqa: BLE001 - 体积统计失败不影响回收
+                size = 0
+            # PR #2856 QA Optional：活跃任务目录不计入 residual 残留指标——
+            # 告警语义是「残留」（应被回收的堆积），活跃目录属正常在场，计入会让
+            # 忙节点提前触达 >50 目录 / >20GiB 阈值。探测故障（_lookup_ok=False）
+            # 无法区分活跃与否，保持计入（fail-closed：查不到 ≠ 没有活跃任务）。
+            if _lookup_ok and name in active:
+                continue
+            residual_dirs += 1
+            residual_bytes += size
+            if not _lookup_ok:
+                continue
+            try:
+                if _now - os.path.getmtime(path) < ttl:
+                    continue
+                _shutil.rmtree(path, ignore_errors=True)
+                if os.path.exists(path):
+                    log.warning(f"sweeper codearts task dir not fully removed: {path}")
+                    continue
+            except Exception as e:  # noqa: BLE001 - 单目录失败不影响其它目录
+                log.warning(f"sweeper codearts task dir cleanup failed {path}: {e}")
+                continue
+            cleaned += 1
+            residual_dirs -= 1
+            residual_bytes -= size
+    _codearts_residual_snapshot["codearts_tasks_residual_dirs"] = residual_dirs
+    _codearts_residual_snapshot["codearts_tasks_residual_bytes"] = residual_bytes
+    if _codearts_residual_dirs_gauge is not None:
+        try:
+            _codearts_residual_dirs_gauge.set(residual_dirs)
+            if _codearts_residual_bytes_gauge is not None:
+                _codearts_residual_bytes_gauge.set(residual_bytes)
+        except Exception:  # noqa: BLE001 - 埋点失败不影响回收
+            log.warning("sweeper: codearts tasks gauge update failed")
+    if cleaned or residual_dirs:
+        log.info(f"sweeper: codearts task dirs reclaimed={cleaned} "
+                 f"residual={residual_dirs} bytes={residual_bytes} ttl={ttl_days}d")
+    return cleaned
+
+
 def sweep_disk_retention_once() -> dict:
     """一轮 bundle/构建缓存回收；失败即摘流，成功即恢复。
 
@@ -1540,6 +1661,12 @@ def sweep_disk_retention_once() -> dict:
         except Exception as e:  # noqa: BLE001 - 单类失败不影响另一类，但要摘流
             failed += 1
             log.warning(f"sweeper {name} retention failed: {e}")
+    # Issue #5370：codearts per-task 目录 TTL 回收（本节点每轮照跑）。失败只告警，
+    # 计入 cleaned，不计入 failed——第三方目录清理失败不得把节点摘流（cleanup_failed）。
+    try:
+        cleaned += _sweep_codearts_task_dirs()
+    except Exception as e:  # noqa: BLE001
+        log.warning(f"sweeper codearts tasks sweep failed: {e}")
     state = "cleanup_failed" if failed else ""
     try:
         _mark_local_disk_pressure(state)
