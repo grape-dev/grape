@@ -49,10 +49,12 @@ export function mergeInstalledRows(capabilities, registry, desired) {
       name: p.name,
       version: p.version || '',
       status: p.status || 'installed',
+      scope: p.scope || 'org',
+      owner_id: p.owner_id || '',
       health: '',
       fingerprint: '',
       toggleable: true,
-      global: true,
+      global: (p.scope || 'org') === 'org',
     }
   })
   ;(capabilities || []).forEach(function (p) {
@@ -61,6 +63,8 @@ export function mergeInstalledRows(capabilities, registry, desired) {
       name: p.name,
       version: '',
       status: p.status || 'installed',
+      scope: '',
+      owner_id: '',
       health: '',
       fingerprint: '',
       toggleable: false,

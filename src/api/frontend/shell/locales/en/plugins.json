@@ -30,6 +30,7 @@
   "takedown_confirm": "Takedown this plugin? It will no longer appear in the market (installed rows are kept).",
   "takedown_success": "Taken down",
   "takedown_failed": "Takedown failed: {{msg}}",
+  "no_market_entry": "This plugin has no manageable market entry (it may have been installed from a shelf package).",
   "disabled": "Disabled",
   "install_failed": "Install failed: {{msg}}",
   "install_success": "Installed",

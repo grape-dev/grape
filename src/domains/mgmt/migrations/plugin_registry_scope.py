@@ -198,11 +198,5 @@ def verify_plugin_registry_scope(conn=None) -> None:
             f"（实际 {_unique_key_columns(c)}，不盖章）")
 
 
-MIGRATION = {
-    "version": "202612040002",
-    "name": "issue5509-plugin-registry-scope",
-    "kind": "cleanup",
-    "fn": add_plugin_registry_scope,
-    "domains": ("mgmt",),
-    "post_check": verify_plugin_registry_scope,
-}
+# 迁移注册的唯一真源在 src/api/db_setup.py 的 register_migration（字面量登记，
+# AGENTS §7）；这里不再维护第二份 MIGRATION dict，避免版本号/函数两处漂移。

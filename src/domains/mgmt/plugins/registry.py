@@ -30,6 +30,8 @@ import re
 
 from src.kernel.config import log
 from src.kernel.id_gen import uuid7_str
+from src.kernel.plugin_scope import (INSTALL_SCOPE_BY_MARKET, normalize_scope_owner,
+                                     visibility_sql as _visibility_sql)
 
 try:
     from src.kernel.session_manager import db, db_lock
@@ -154,29 +156,16 @@ def parse_plugin_manifest(manifest: dict) -> tuple[dict, list[str]]:
     return normalized, errors
 
 
-def _visibility_sql(repo_key: str = "", user_id: str = "") -> tuple[str, list]:
-    """安装行可见性：org 全量 + repo 本仓 + user 本人（Issue #5509 三档）。
+def _invalidate_capability_cache() -> None:
+    """安装/卸载/启停后清能力清单缓存（Issue #5509 Spec 技术要求 4）。
 
-    历史行 scope 为空时按 org 处理（迁移前的存量语义即全局可见）。未提供
-    某类 context 时该档条件为假（fail-closed，不把个人插件泄漏给他人）。
+    worker 独立进程可能没有能力缓存模块（导入失败），失败不改变业务结果。
     """
-    clauses = ["scope='org'", "scope IS NULL", "TRIM(scope)=''"]
-    params: list = []
-    if repo_key:
-        clauses.append("(scope='repo' AND owner_id=?)")
-        params.append(str(repo_key))
-    if user_id:
-        clauses.append("(scope='user' AND owner_id=?)")
-        params.append(str(user_id))
-    return "(" + " OR ".join(clauses) + ")", params
-
-
-def _scope_owner(scope: str, owner_id) -> tuple[str, str]:
-    scope = str(scope or "org").strip() or "org"
-    owner = str(owner_id or "").strip()
-    if scope == "org":
-        owner = ""
-    return scope, owner
+    try:
+        from src.domains.runtime.engine.plugin_state import invalidate_plugin_cache
+        invalidate_plugin_cache()
+    except Exception:  # pragma: no cover - worker 独立进程无能力缓存
+        pass
 
 
 def install_plugin(manifest: dict, source: str = "market",
@@ -199,7 +188,7 @@ def install_plugin(manifest: dict, source: str = "market",
     normalized, errors = parse_plugin_manifest(manifest)
     if errors:
         return {"ok": False, "errors": errors}
-    scope, owner_id = _scope_owner(scope, owner_id)
+    scope, owner_id = normalize_scope_owner(scope, owner_id)
     now = datetime.now(timezone.utc).isoformat()
     with db_lock:
         c = db.cursor()
@@ -243,6 +232,7 @@ def install_plugin(manifest: dict, source: str = "market",
         db.commit()
     log.info(f"plugin installed: {normalized['name']} v{normalized['version']} "
              f"scope={scope} owner={owner_id or '-'}")
+    _invalidate_capability_cache()
     _repo_key = owner_id if scope == "repo" else ""
     _user_id = owner_id if scope == "user" else ""
     return {"ok": True, "plugin": get_plugin(normalized["name"], _repo_key, _user_id)}
@@ -303,29 +293,30 @@ def uninstall_plugin(name: str, scope: str = "", owner_id: str = "") -> dict:
         if not rows:
             return {"ok": False, "errors": [f"插件不存在: {name}"]}
         plugin_ids = [r[0] for r in rows]
-        placeholders = ",".join("?" for _ in plugin_ids)
+        id_placeholders = ",".join("?" for _ in plugin_ids)
         c.execute(
             "SELECT DISTINCT ps.skill_name FROM grape_t_plugin_skill ps "
-            f"WHERE ps.plugin_id IN ({placeholders}) AND ps.created_by_plugin=1 "
+            f"WHERE ps.plugin_id IN ({id_placeholders}) AND ps.created_by_plugin=1 "
             "AND NOT EXISTS ("
             "  SELECT 1 FROM grape_t_plugin_skill ps2 "
             "  WHERE ps2.skill_name=ps.skill_name AND ps2.plugin_id NOT IN ("
-            f"    {placeholders}))",
-            tuple(plugin_ids) * 2)
+            f"    {id_placeholders}))",
+            (*plugin_ids, *plugin_ids))
         created_skills = [r[0] for r in c]
     # 场景引用检查放锁外（只读扫描，避免长事务占写锁）
     protected = _scene_referenced_skills(created_skills)
     removable = [sn for sn in created_skills if sn not in protected]
     with db_lock:
         c = db.cursor()
-        placeholders = ",".join("?" for _ in plugin_ids)
+        id_placeholders = ",".join("?" for _ in plugin_ids)
         for sn in removable:
             c.execute("DELETE FROM skill WHERE skill_name=? AND scope='official'", (sn,))
-        c.execute(f"DELETE FROM grape_t_plugin_skill WHERE plugin_id IN ({placeholders})",
+        c.execute(f"DELETE FROM grape_t_plugin_skill WHERE plugin_id IN ({id_placeholders})",
                   tuple(plugin_ids))
-        c.execute(f"DELETE FROM grape_t_plugin_registry WHERE id IN ({placeholders})",
+        c.execute(f"DELETE FROM grape_t_plugin_registry WHERE id IN ({id_placeholders})",
                   tuple(plugin_ids))
         db.commit()
+    _invalidate_capability_cache()
     log.info(f"plugin uninstalled: {name} (rows={len(plugin_ids)}, "
              f"bundled skill rows removed: {len(removable)}, "
              f"kept for scene references: {sorted(protected)})")
@@ -375,13 +366,35 @@ def set_plugin_status(name: str, status: str, scope: str = "",
             db.commit()
     changed = bool(changed_ids)
     if changed:
-        try:
-            from src.domains.runtime.engine.plugin_state import invalidate_plugin_cache
-            invalidate_plugin_cache()
-        except Exception:  # pragma: no cover - worker 独立进程无能力缓存
-            pass
+        _invalidate_capability_cache()
         log.info(f"plugin status changed: {name} -> {status}")
     return {"ok": True, "name": name, "status": status, "changed": changed}
+
+
+def sync_installed_version(name: str, market_scope: str, owner_id: str,
+                           version: str) -> int:
+    """市场版本族切换后回写安装注册表 version（Issue #5509 QA c3）。
+
+    回滚/版本切换只改市场表 ``grape_t_plugin``，已装行仍指向旧版本 → 「我的插件」
+    版本列与能力注入版本滞后。按市场归属映射到安装注册表三档后同步；无匹配
+    安装行（未安装）时返回 0，不影响回滚结果。
+    """
+    reg_scope = INSTALL_SCOPE_BY_MARKET.get(str(market_scope or ""), "org")
+    version = str(version or "").strip()
+    if db is None or db_lock is None or not version:
+        return 0
+    _, owner = normalize_scope_owner(reg_scope, owner_id)
+    now = datetime.now(timezone.utc).isoformat()
+    with db_lock:
+        cur = db.cursor().execute(
+            "UPDATE grape_t_plugin_registry SET version=?, updated_at=? "
+            "WHERE name=? AND scope=? AND owner_id=?",
+            (version, now, name, reg_scope, owner))
+        db.commit()
+        rowcount = cur.rowcount or 0
+    if rowcount:
+        _invalidate_capability_cache()
+    return rowcount
 
 
 def get_plugin(name: str, repo_key: str = "", user_id: str = "") -> dict | None:

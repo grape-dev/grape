@@ -2401,7 +2401,7 @@ function loadRtPlugins(rt) {
           return { desired: [], seed: [], console: [] }
         })
   const registryP = API()
-    .get('/plugins/installed')
+    .get('/plugins/installed' + (rk ? '?repo=' + encodeURIComponent(rk) : ''))
     .then(function (d) {
       return (d && d.plugins) || []
     })
@@ -2497,16 +2497,19 @@ function confirmRtPluginPicker() {
 }
 function toggleRtPlugin(p, ev) {
   const next = ev && ev.target && ev.target.checked ? 'installed' : 'disabled'
-  // 安装注册表是全局事实（无引擎/仓库 scope 列），启停会影响所有引擎；
-  // 本面板只列出与本引擎相关的行，但改状态前仍须明确告知并二次确认。
+  // 安装注册表按 (name, scope, owner_id) 分档（Issue #5509）：必须带 scope/repo，
+  // 否则同名插件的其它归属行会被一起改状态，破坏「同名并存互不干扰」。
   if (p.global && !window.confirm(t('label.plugin_global_confirm', { name: p.name }))) {
     if (ev && ev.target) ev.target.checked = p.status !== 'disabled'
     return
   }
   const rt = engineDetail.value
+  const body = { status: next }
+  if (p.scope) body.scope = p.scope
+  if (p.scope === 'repo') body.repo = repoKeyValue()
   rtvPluginSaving.value = true
   API()
-    .put('/plugins/' + encodeURIComponent(p.name) + '/status', { status: next })
+    .put('/plugins/' + encodeURIComponent(p.name) + '/status', body)
     .then(function (d) {
       p.status = (d && d.status) || next
       app().showToast(t('toast.plugin_status_saved'))

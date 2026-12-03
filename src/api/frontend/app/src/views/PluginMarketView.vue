@@ -1534,14 +1534,23 @@ function doInstallConfirm() {
 
 // 「我的插件」版本族更新：复用详情抽屉（含版本族列表与 rollback）
 function manageVersions(mp) {
-  if (!mp || !mp.market_plugin_id) return
+  if (!mp) return
+  if (!mp.market_plugin_id) {
+    // c2：货架装到 user/repo 档可能没有同归属市场行 → 显式提示，不再静默 no-op
+    G.app.showToast(tp('no_market_entry'))
+    return
+  }
   openDetail(mp.market_plugin_id)
 }
 
 // 「我的插件」下架（Issue #5509：市场软删 DELETE /api/plugins/by-id/{id}，
 // 与 runtime 卸载 DELETE /api/plugins/{name} 语义区分，不混用）
 function takedownMy(mp) {
-  if (!mp || !mp.market_plugin_id) return
+  if (!mp) return
+  if (!mp.market_plugin_id) {
+    G.app.showToast(tp('no_market_entry'))
+    return
+  }
   G.app.showConfirm(tp('takedown_confirm'), function () {
     G.API.del('/plugins/by-id/' + encodeURIComponent(mp.market_plugin_id))
       .then(function () {

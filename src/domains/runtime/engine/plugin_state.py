@@ -35,6 +35,8 @@
 import json
 import time
 
+from src.kernel.plugin_scope import visibility_sql as _visibility_sql
+
 # 归一化条目上限（防 Prompt 膨胀，Spec Risks：能力清单条目设上限）
 PLUGIN_LIST_MAX = 20
 
@@ -134,19 +136,6 @@ def _resolve_user_id(user_id: str = "") -> str:
         return ""
 
 
-def _visibility_sql(repo_key: str = "", user_id: str = "") -> tuple[str, list]:
-    """安装行可见性（Issue #5509）：org 全量 + repo 本仓 + user 本人。"""
-    clauses = ["scope='org'", "scope IS NULL", "TRIM(scope)=''"]
-    params: list = []
-    if repo_key:
-        clauses.append("(scope='repo' AND owner_id=?)")
-        params.append(str(repo_key))
-    if user_id:
-        clauses.append("(scope='user' AND owner_id=?)")
-        params.append(str(user_id))
-    return "(" + " OR ".join(clauses) + ")", params
-
-
 def _read_registry_plugins(repo_key: str = "", user_id: str = "") -> list:
     """读取插件安装注册表 installed 条目（#1089 挂点⑤；description 作能力说明）。
 
@@ -202,19 +191,16 @@ def _hidden_plugin_names(repo_key: str = "", user_id: str = "") -> set:
     try:
         from src.kernel.session_manager import db
         visible, params = _visibility_sql(repo_key, user_id)
+        # 合并单查（QA Standards-major 的另一选项）：任一 NOT EXISTS 同名可见行即隐藏。
+        # 单条只读 SQL 自带一致快照，无需 db_lock，也不破坏「请求路径不排队」约定。
         rows = db.cursor().execute(
-            "SELECT DISTINCT name FROM grape_t_plugin_registry "
-            f"WHERE scope IN ('user','repo') AND NOT ({visible})",
-            tuple(params)).fetchall()
-        hidden = {r[0] for r in rows if r and r[0]}
-        if not hidden:
-            return set()
-        placeholders = ",".join("?" for _ in hidden)
-        shown = db.cursor().execute(
-            "SELECT DISTINCT name FROM grape_t_plugin_registry "
-            f"WHERE name IN ({placeholders}) AND {visible}",
-            (*hidden, *params)).fetchall()
-        return hidden - {r[0] for r in shown if r and r[0]}
+            "SELECT DISTINCT r.name FROM grape_t_plugin_registry r "
+            f"WHERE r.scope IN ('user','repo') AND NOT ({visible}) "
+            "AND NOT EXISTS ("
+            "  SELECT 1 FROM grape_t_plugin_registry v "
+            f"  WHERE v.name=r.name AND {visible})",
+            (*params, *params)).fetchall()
+        return {r[0] for r in rows if r and r[0]}
     except Exception:
         return set()
 

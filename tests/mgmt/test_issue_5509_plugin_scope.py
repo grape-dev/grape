@@ -137,6 +137,28 @@ class TestPluginStateContext:
         assert PREFIX + "cache-user" not in _names(
             plugin_state.collect_plugin_capabilities(REPO_A, user_id="u2"))
 
+    def test_install_and_uninstall_invalidate_capability_cache(self):
+        """a1：安装/卸载必须立即失效能力清单缓存（否则同仓成员被 TTL 挡住）。"""
+        plugin_state.invalidate_plugin_cache()
+        assert PREFIX + "cache-install" not in _names(
+            plugin_state.collect_plugin_capabilities(REPO_A, user_id="u2"))
+        _install("cache-install", scope="repo", owner=REPO_A)
+        assert PREFIX + "cache-install" in _names(
+            plugin_state.collect_plugin_capabilities(REPO_A, user_id="u2"))
+        registry.uninstall_plugin(PREFIX + "cache-install", scope="repo", owner_id=REPO_A)
+        assert PREFIX + "cache-install" not in _names(
+            plugin_state.collect_plugin_capabilities(REPO_A, user_id="u2"))
+
+
+class TestVersionSync:
+    def test_rollback_version_writeback_to_registry(self):
+        """c3：市场版本切换后安装注册表 version 同步（我的插件列/注入版本不滞后）。"""
+        _install("sync-ver", scope="user", owner="u1")
+        assert registry.sync_installed_version(
+            PREFIX + "sync-ver", "user", "u1", "2.0.0") == 1
+        assert registry.get_plugin(
+            PREFIX + "sync-ver", user_id="u1")["version"] == "2.0.0"
+
 
 def _seed_member(user_id, repo_key):
     with db_lock:
@@ -156,6 +178,16 @@ def _client(user_id):
 
 
 class TestInstallApi:
+    def test_scope_missing_defaults_to_legacy_org(self):
+        """c1：缺省 scope 沿用旧客户端「全局安装」语义（org），不得降为个人档。"""
+        client = _client("p1")
+        r = client.post("/api/plugins/install", json=_manifest("api-noscope"))
+        assert r.status_code == 200, r.text
+        assert r.json()["plugin"]["scope"] == "org"
+        # org 档全量可见（其他用户不带 repo 也能看到）
+        got = _client("p2").get("/api/plugins/installed")
+        assert PREFIX + "api-noscope" in [p["name"] for p in got.json()["plugins"]]
+
     def test_scope_invalid_400(self):
         client = _client("p1")
         r = client.post("/api/plugins/install", json={**_manifest("api-bad"), "scope": "org"})
@@ -204,6 +236,52 @@ class TestInstallApi:
 
 
 class TestMigrationIdempotent:
+    def test_rebuild_from_legacy_unique_name_schema(self, tmp_path):
+        """a3：旧表 UNIQUE(name) 真正走重建/搬数/交换（不是早退分支）。"""
+        import sqlite3
+        from src.domains.mgmt.migrations.plugin_registry_scope import (
+            add_plugin_registry_scope, _unique_key_columns, BAK_TABLE)
+
+        conn = sqlite3.connect(str(tmp_path / "legacy.db"))
+        conn.execute(
+            "CREATE TABLE grape_t_plugin_registry ("
+            "id TEXT PRIMARY KEY, name TEXT NOT NULL, "
+            "version TEXT DEFAULT '1.0.0', display_name TEXT DEFAULT '', "
+            "description TEXT DEFAULT '', author TEXT DEFAULT '', "
+            "credentials_json TEXT DEFAULT '[]', bundled_skills_json TEXT DEFAULT '[]', "
+            "status TEXT DEFAULT 'installed', source TEXT DEFAULT 'market', "
+            "created_at TEXT DEFAULT (datetime('now')), updated_at TEXT DEFAULT (datetime('now')), "
+            "UNIQUE(name))")
+        legacy = [
+            ("id-1", PREFIX + "legacy-a", "1.0.0", "legacy A"),
+            ("id-2", PREFIX + "legacy-b", "2.0.0", "legacy B"),
+        ]
+        conn.executemany(
+            "INSERT INTO grape_t_plugin_registry (id, name, version, display_name) "
+            "VALUES (?,?,?,?)", legacy)
+        conn.commit()
+
+        add_plugin_registry_scope(conn=conn)
+
+        cols = {r[1] for r in conn.execute(
+            "PRAGMA table_info(grape_t_plugin_registry)").fetchall()}
+        assert {"scope", "owner_id"} <= cols
+        assert ("name", "scope", "owner_id") in _unique_key_columns(conn.cursor())
+        rows = conn.execute(
+            "SELECT id, name, version, scope, owner_id FROM grape_t_plugin_registry "
+            "ORDER BY id").fetchall()
+        assert [(r[0], r[1], r[2]) for r in rows] == [
+            (r[0], r[1], r[2]) for r in legacy]
+        assert all(r[3] == "org" and r[4] == "" for r in rows)
+        # 交换后备份表已清理；同名不同归属可并存（旧 UNIQUE(name) 已解除）
+        assert conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE name=?", (BAK_TABLE,)).fetchone() is None
+        conn.execute(
+            "INSERT INTO grape_t_plugin_registry (id, name, scope, owner_id) "
+            "VALUES (?,?,?,?)", ("id-3", PREFIX + "legacy-a", "repo", REPO_A))
+        conn.commit()
+        conn.close()
+
     def test_repeat_migration_keeps_schema_and_rows(self):
         from src.domains.mgmt.migrations.plugin_registry_scope import (
             add_plugin_registry_scope, _unique_key_columns)

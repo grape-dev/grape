@@ -30,6 +30,7 @@
   "takedown_confirm": "确认下架此插件？下架后市场不再展示（已安装行保留）",
   "takedown_success": "已下架",
   "takedown_failed": "下架失败: {{msg}}",
+  "no_market_entry": "该插件没有可管理的市场条目（可能由货架插件安装而来）",
   "disabled": "已停用",
   "install_failed": "安装失败: {{msg}}",
   "install_success": "安装成功",

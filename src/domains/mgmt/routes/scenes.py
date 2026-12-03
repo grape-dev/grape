@@ -1043,7 +1043,8 @@ def _normalize_scene_category(cat_l1_id: int, cat_l2_id: int) -> tuple[int, int]
     return normalize_category_pair(cat_l1_id, cat_l2_id)
 
 
-def _collect_plugin_credential_requirements(nodes: list, user_id: int | str = 0) -> list[dict]:
+def _collect_plugin_credential_requirements(nodes: list, user_id: int | str = 0,
+                                            repo_key: str = "") -> list[dict]:
     """收集场景插件中"凭据未配置"的协商清单（Issue #1089 挂点①，应用场景时弹凭据配置）。
 
     继承链合并生效（Issue #1089 验收3，A4 #1082 契约 seam）：
@@ -1076,7 +1077,7 @@ def _collect_plugin_credential_requirements(nodes: list, user_id: int | str = 0)
     requirements = []
     for entry in merge_plugin_scopes(node=node_plugins, agent=agent_plugins):
         name = entry["name"]
-        plugin = get_plugin(name)
+        plugin = get_plugin(name, repo_key=repo_key, user_id=str(user_id or ""))
         if not plugin:
             continue  # 软引用：未注册插件不阻塞
         declared = plugin.get("credentials") or []
@@ -1552,7 +1553,8 @@ def apply_market_scene(market_id: int, user: dict = Depends(require_no_session_t
     log.info(f"Market scene applied: market_id={market_id}, scene_id={scene_id}, repo={repo_key}")
     # Issue #1089 挂点①：应用市场场景时按模板 nodes.plugins 协商插件凭据
     try:
-        credential_required = _collect_plugin_credential_requirements(nodes, user.get("id", 0))
+        credential_required = _collect_plugin_credential_requirements(
+            nodes, user.get("id", 0), repo_key=repo_key)
     except Exception as _e:
         log.warning(f"apply_market_scene: collect plugin credential requirements failed: {_e}")
         credential_required = []
@@ -4432,7 +4434,8 @@ def apply_scene(owner: str, repo: str, body: ApplySceneRequest,
 
     # Issue #1089 挂点①：节点插件凭据协商（应用场景时弹凭据配置；软引用不阻塞）
     try:
-        credential_required = _collect_plugin_credential_requirements(nodes, user.get("id", 0))
+        credential_required = _collect_plugin_credential_requirements(
+            nodes, user.get("id", 0), repo_key=repo_key)
     except Exception as _e:
         log.warning(f"apply_scene: collect plugin credential requirements failed: {_e}")
         credential_required = []

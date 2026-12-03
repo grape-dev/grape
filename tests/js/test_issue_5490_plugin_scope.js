@@ -90,6 +90,30 @@ check('Spec-2：全局注册表行标 global，能力链独有行不标', functi
   assert.strictEqual(capsOnly[0].toggleable, false);
 });
 
+check('Spec-2：注册表行携带三档 scope，仅 org 行需全局确认', function () {
+  const registry = [
+    { name: 'org-row', version: '1.0.0', status: 'installed', scope: 'org' },
+    { name: 'repo-row', version: '1.0.0', status: 'installed', scope: 'repo', owner_id: 'gitcode:o/r' },
+    { name: 'user-row', version: '1.0.0', status: 'installed', scope: 'user', owner_id: 'u1' },
+  ];
+  const rows = M.mergeInstalledRows([], registry, ['org-row', 'repo-row', 'user-row']);
+  const byName = {};
+  rows.forEach((r) => { byName[r.name] = r; });
+  assert.strictEqual(byName['org-row'].global, true);
+  assert.strictEqual(byName['repo-row'].global, false);
+  assert.strictEqual(byName['repo-row'].scope, 'repo');
+  assert.strictEqual(byName['user-row'].global, false);
+  assert.strictEqual(byName['user-row'].scope, 'user');
+
+  const view = fs.readFileSync(VIEW, 'utf8');
+  const body = view.slice(view.indexOf('function toggleRtPlugin('),
+    view.indexOf('function toggleRtPlugin(') + 1200);
+  assert.ok(/body\.scope = p\.scope/.test(body),
+    '启停必须带 scope，避免改到同名其它归属行');
+  assert.ok(/body\.repo = repoKeyValue\(\)/.test(body),
+    '仓库档启停必须带 repo');
+});
+
 check('看护 RuntimesView.vue 委托 runtime-plugin-scope.js', function () {
   const view = fs.readFileSync(VIEW, 'utf8');
   assert.ok(view.indexOf("from './runtime-plugin-scope.js'") >= 0,
@@ -101,4 +125,4 @@ check('看护 RuntimesView.vue 委托 runtime-plugin-scope.js', function () {
     '不得再用「仅能力链」算 missing');
 });
 
-console.log('\n#5490 plugin scope 全部通过 (' + passed + '/6)');
+console.log('\n#5490 plugin scope 全部通过 (' + passed + '/7)');

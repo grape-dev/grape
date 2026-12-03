@@ -587,14 +587,16 @@ def _build_chat_prompt_for(cfg: dict, user: dict, acc: dict | None, history: lis
         prompt = build_issue_chat_prompt(message, repo_key, history, conv,
                                          account=account, runtime_id=runtime_id,
                                          has_valid_session=has_valid_session,
-                                         plugins=plugins)
+                                         plugins=plugins,
+                                         user_id=str(user.get("id") or ""))
     else:
         prompt = build_general_chat_prompt(message, repo_key, history, skill_name, skill_id,
                                            runtime_id=runtime_id,
                                            backend_name=backend_name,
                                            user_info=_build_web_user_info(user, acc),
                                            has_valid_session=has_valid_session,
-                                           plugins=plugins)
+                                           plugins=plugins,
+                                           user_id=str(user.get("id") or ""))
     return prompt, runtime_session_id
 
 def _save_chat_images(image_data: str, conv_id: str) -> list:

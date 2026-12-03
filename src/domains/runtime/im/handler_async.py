@@ -1192,7 +1192,8 @@ async def _bind_repo(ctx, egress, chat_id, msg_id, repo_key, uid_str):
 
 def _build_feishu_chat_prompt(text: str, repo_key: str, history, skills, exec_account: str,
                               chat_runtime_id: int, conv_id: str, user_info: str = "",
-                              has_valid_session: bool = False) -> str:
+                              has_valid_session: bool = False,
+                              user_id: str = "") -> str:
     """按当前加入会话的 conv_type 分支构建 Feishu chat prompt（feishu-web-chat-unified-design.md §11）。
 
     task 会话 → build_issue_chat_prompt（会话消息 get_messages 作历史，与 web chat 一致）；
@@ -1215,7 +1216,7 @@ def _build_feishu_chat_prompt(text: str, repo_key: str, history, skills, exec_ac
             conv_history = get_messages(conv_id, limit=20)
         except Exception:
             conv_history = []
-        body = build_issue_chat_prompt(text, repo_key, conv_history, conv_obj, account=exec_account, runtime_id=chat_runtime_id, user_info=user_info, has_valid_session=has_valid_session)
+        body = build_issue_chat_prompt(text, repo_key, conv_history, conv_obj, account=exec_account, runtime_id=chat_runtime_id, user_info=user_info, has_valid_session=has_valid_session, user_id=user_id)
     else:
         # general chat：用 chat_messages 表的历史（格式 {role, content}），与 task 会话一致；
         # 不用 event_history（格式 {type, stdout}，与 _append_chat_history 的 role/content 不匹配）
@@ -1228,7 +1229,8 @@ def _build_feishu_chat_prompt(text: str, repo_key: str, history, skills, exec_ac
                 pass
         body = build_chat_prompt(text, repo_key, conv_history, skills=skills,
                                  runtime_id=chat_runtime_id, user_info=user_info,
-                                 has_valid_session=has_valid_session)
+                                 has_valid_session=has_valid_session,
+                                 user_id=user_id)
     return body
 
 async def _handle_selection(ctx: "BotContext", egress: "HandlerEgress", chat_id: str, msg_id: str,
@@ -1855,7 +1857,8 @@ async def _process_chat_inner_async(ctx: "BotContext", egress: "HandlerEgress",
 
         prompt = _build_feishu_chat_prompt(text, repo_key, history, skills, exec_account,
                                            chat_runtime_id, conv_id, user_info=user_info,
-                                           has_valid_session=has_valid_session)
+                                           has_valid_session=has_valid_session,
+                                           user_id=str(user_id or ""))
         # 图片理解描述注入 prompt
         if image_description:
             prompt = prompt + "\n\n" + image_description

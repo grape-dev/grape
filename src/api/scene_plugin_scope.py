@@ -68,18 +68,25 @@ def get_plugin_scope_info(name: str, repo_key: str = "", user_id: str = "") -> d
                 "display_name": row[1] or row[0] or name,
                 "scope": row[2] or "", "owner_id": row[3] or "",
                 "source": "market"}
-    # Registry (C1 installed) rows have no scope: treat as server-installed and
-    # therefore repo-compatible.
+    # Registry (C1 installed) rows are three-tier now (Issue #5509): resolve with
+    # the caller's repo/user context so repo-scoped rows stay repo-compatible and
+    # user-scoped rows are only found by their owner.
     try:
         from src.domains.mgmt.plugins.registry import get_plugin
-        installed = get_plugin(name)
+        installed = get_plugin(name, repo_key=repo_key, user_id=str(user_id or ""))
     except Exception as e:  # noqa: BLE001
         log.warning(f"scene_plugin_scope: registry lookup failed (plugin={name}): {e}")
         installed = None
     if installed:
+        _reg_scope = installed.get("scope") or "org"
+        if _reg_scope == "org":
+            # 存量/全局安装语义 = 平台内置（repo 级场景可引用），沿用旧 "installed" 档位
+            _scope, _owner = "installed", ""
+        else:
+            _scope, _owner = _reg_scope, installed.get("owner_id") or ""
         return {"found": True, "name": installed.get("name") or name,
                 "display_name": installed.get("display_name") or name,
-                "scope": "installed", "owner_id": "",
+                "scope": _scope, "owner_id": _owner,
                 "source": "registry"}
     return {"found": False, "name": name, "scope": "", "owner_id": "",
             "source": "unresolved"}
@@ -133,11 +140,11 @@ def evaluate(name, repo_key: str, scene_scope: str | None = SCENE_SCOPE_REPO,
         if scope == "repo" and repo_key and owner and owner != repo_key:
             return _result(
                 _name, expected_scope, ok=False, scope=scope, owner_id=owner,
-                display_name=display, source=info.get("source"),
+                display_name=display, source=info.get("source") or "",
                 reason=(f"插件 '{_name}' 归属仓库 '{owner}' 与场景仓库 '{repo_key}' "
                         f"不一致，保存/派发均会阻断"))
         return _result(_name, expected_scope, ok=True, scope=scope, owner_id=owner,
-                       display_name=display, source=info.get("source"),
+                       display_name=display, source=info.get("source") or "",
                        reason=f"插件 '{_name}' scope={scope or '-'} 与场景 scope 兼容")
     if scope == "user":
         if _entry_confirmed(_node, name):
@@ -148,12 +155,12 @@ def evaluate(name, repo_key: str, scene_scope: str | None = SCENE_SCOPE_REPO,
                         f"全仓共享后放行"))
         return _result(
             _name, expected_scope, ok=False, scope="user", owner_id=owner,
-            display_name=display, source=info.get("source"),
+            display_name=display, source=info.get("source") or "",
             reason=(f"插件 '{_name}' scope 不匹配（插件 scope=user，场景 scope="
                     f"{expected_scope or SCENE_SCOPE_REPO}）：repo 级场景不可按名引用"
                     f"user 档插件；如确需共享请显式确认个人插件风险"))
     return _result(_name, expected_scope, ok=False, scope=scope, owner_id=owner,
-                   display_name=display, source=info.get("source"),
+                   display_name=display, source=info.get("source") or "",
                    reason=f"插件 '{_name}' scope={scope or '-'} 与场景 scope "
                           f"{expected_scope or SCENE_SCOPE_REPO} 不兼容")
 

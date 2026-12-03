@@ -62,10 +62,18 @@ check('安装契约：POST /api/plugins/install（manifest 清单透传）', fun
   assert.ok(/manifest/i.test(b), 'body 应透传 manifest 清单');
 });
 
-check('已安装契约：GET /api/plugins/installed；卸载 DELETE /api/plugins/{name}', function () {
-  assert.ok(/\/plugins\/installed/.test(VUE), '应调 GET /plugins/installed');
+check('已安装契约：GET /api/plugins/installed?repo=；卸载 DELETE /api/plugins/{name}?scope=', function () {
+  const inst = bodyAfter("function loadInstalled(");
+  assert.ok(/API\.get\(url\)/.test(inst), '应调 GET /plugins/installed（URL 变量）');
+  assert.ok(/'\/plugins\/installed'/.test(inst), 'URL 基址应为 /plugins/installed');
+  assert.ok(/repo=' \+ encodeURIComponent\(currentRepo\.value\)/.test(inst),
+    '应按当前仓拼 repo 参数（三档 context）');
   const b = bodyAfter("function doUninstall(");
-  assert.ok(/API\.del\(/.test(b), "应调 DELETE '/plugins/{name}'");
+  assert.ok(/API\.del\(url\)/.test(b), '应调 DELETE /plugins/{name}（URL 变量）');
+  assert.ok(/'scope=' \+ encodeURIComponent\(scope\)/.test(b),
+    '卸载应带 scope，避免同名其它归属行被连带删除');
+  assert.ok(/repo=' \+ encodeURIComponent\(currentRepo\.value\)/.test(b),
+    '仓库档卸载应带 repo');
 });
 
 check('详情返回：#3355 抽屉化后关闭仅复位抽屉态（列表保持，不再整页跳转/改 hash）', function () {

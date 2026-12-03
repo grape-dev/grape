@@ -155,6 +155,15 @@ def _get_issue_creator(repo_key: str, issue_number: str) -> str:
         return ""
 
 
+def get_issue_owner_id(repo_key: str, issue_number: str) -> str:
+    """公开端口符号：Issue 当前承接人 user id（Issue #5509）。
+
+    原 `_get_issue_owner_id` 为 runtime 私有实现，prompt_builder 经端口调用
+    私有名不在契约面；这里提供稳定公开名，实现仍复用同一解析。
+    """
+    return _get_issue_owner_id(repo_key, issue_number)
+
+
 def _get_issue_owner_id(repo_key: str, issue_number: str) -> str:
     """读取**团队组织**需求的归属用户 id（``issue.user_id``）。
 
