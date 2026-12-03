@@ -9899,7 +9899,7 @@ def _postcheck_seed_platform_bot_from_meta() -> None:
 
 register_migration(
     version="202612020002",
-    name="seed-platform-bot-from-meta",
+    name="platform-bot-single-source-backfill",
     kind="backfill",
     domains=("mgmt",),
     fn=_fn_seed_platform_bot_from_meta,

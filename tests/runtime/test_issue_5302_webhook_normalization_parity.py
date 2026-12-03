@@ -7,7 +7,7 @@
 - Gitee record_outbound 平台派生与多任务模式 body patch 端点。
 """
 import json
-from unittest.mock import MagicMock, patch
+import urllib.parse
 
 import pytest
 
@@ -138,23 +138,228 @@ def test_issue_edit_ledger_provider_derived_from_repo_key(monkeypatch):
 
 
 def test_gitee_multi_task_body_patch_hits_gitee_endpoint(monkeypatch):
+    """Gitee 多任务模式 marker 走卡驱动写路径：form 编码 + repo + title（实弹观测形态）。
+
+    红相（修复前）：直接 ``_gitee.request`` 发 JSON、不带 title → Gitee v5 写接口
+    400 "body不能为空"，marker 写不进 Issue 正文。
+    """
     from src.domains.runtime import issues_center as ic
+    from src.domains.runtime.vcs.api_client import VcsApiClient
 
     calls = []
     monkeypatch.setattr(
         "src.kernel.outbound_ledger.record_outbound",
         lambda *a, **k: calls.append((a, k)) or True,
     )
-    fake_resp = MagicMock()
-    fake_resp.__enter__.return_value = fake_resp
-    fake_resp.read.return_value = b'{"number": 7}'
-    with patch("urllib.request.urlopen", return_value=fake_resp) as urlopen:
-        ic._patch_gitee_issue_body(
-            "tok", "o", "r", 7, "body\n---\n[multi-task-mode]", repo_key="gitee:o/r")
-    req = urlopen.call_args.args[0]
-    assert req.get_method() == "PATCH"
-    assert req.full_url.startswith("https://gitee.com/api/v5/repos/o/issues/7?")
-    body = json.loads(req.data.decode())
-    assert body["body"] == "body\n---\n[multi-task-mode]"
-    assert body["repo"] == "r"
-    assert calls and calls[0][0][0] == "gitee"
+    seen = []
+
+    def _fake_do_request(url, method, data=None, headers=None, **kwargs):
+        seen.append((url, method, data, headers or {}))
+        if method == "GET":
+            return {"number": 7, "title": "多任务 Issue"}
+        return {"number": 7}
+
+    monkeypatch.setattr(VcsApiClient, "_do_request", staticmethod(_fake_do_request))
+    # 回归护栏：不得绕过卡驱动写路径直连 gitee.request（旧实现形态；会真的打上游）
+    import src.domains.runtime.vcs.providers.gitee as gitee_provider
+
+    def _must_not_bypass(*args, **kwargs):
+        raise AssertionError(f"gitee.request bypassed VcsApiClient: {args[:2]}")
+
+    monkeypatch.setattr(gitee_provider, "request", _must_not_bypass)
+    ic._patch_issue_body_by_card(
+        "tok", "o", "r", 7, "body\n---\n[multi-task-mode]", repo_key="gitee:o/r")
+
+    patches = [s for s in seen if s[1] == "PATCH"]
+    assert patches, f"no PATCH issued: {seen}"
+    url, _method, data, headers = patches[0]
+    assert url.startswith("https://gitee.com/api/v5/repos/o/issues/7?access_token=")
+    assert headers.get("Content-Type") == "application/x-www-form-urlencoded"
+    form = {k: v[0] for k, v in urllib.parse.parse_qs(data).items()}
+    assert form["body"] == "body\n---\n[multi-task-mode]"
+    assert form["repo"] == "r"
+    assert form["title"] == "多任务 Issue"
+
+
+def test_internal_trigger_logs_card_resolution_failure(monkeypatch, caplog):
+    """内部同步触发：平台卡解析异常必须留痕（此前 `except Exception: None` 静默回落）。"""
+    import logging
+    from src.domains.runtime import issues_center as ic
+    import src.domains.runtime.vcs.platform_card as platform_card
+
+    def _boom(provider):
+        raise RuntimeError("card boom")
+
+    monkeypatch.setattr(platform_card, "get_platform_card", _boom)
+    with caplog.at_level(logging.WARNING):
+        ic._internal_issue_trigger_contract("gitee", "o", "r", 7, "title", "me")
+    assert any("no usable platform card" in r.getMessage() for r in caplog.records), \
+        [r.getMessage() for r in caplog.records]
+
+
+def test_internal_trigger_logs_backend_resolution_failure(monkeypatch, caplog):
+    """内部同步触发：后端解析异常必须留痕（此前 `except Exception: None` 静默回落）。"""
+    import logging
+    from src.domains.runtime import issues_center as ic
+    from src.domains.runtime.vcs import adapter
+
+    def _boom(provider):
+        raise RuntimeError("backend boom")
+
+    monkeypatch.setattr(adapter, "get_backend", _boom)
+    # 无卡 → 走 gitee_v5 else 分支（会再解析 backend）
+    with caplog.at_level(logging.WARNING):
+        ic._internal_issue_trigger_contract("gitee", "o", "r", 7, "title", "me")
+    assert any("no backend for" in r.getMessage() for r in caplog.records), \
+        [r.getMessage() for r in caplog.records]
+
+
+def test_real_cards_pick_expected_issue_body_writer():
+    """有卡的平台一律走卡驱动写链（含 GitLab），只有无卡/未知平台回落 GitCode 写链。"""
+    from functools import partial
+
+    from src.domains.runtime import issues_center as ic
+
+    for provider in ("gitee", "gitcode", "github", "gitlab"):
+        writer = ic._issue_body_patch_writer(provider)
+        assert isinstance(writer, partial), provider
+        assert writer.func is ic._patch_issue_body_by_card, provider
+        assert writer.keywords.get("provider") == provider, provider
+    assert ic._issue_body_patch_writer("not-a-platform") is ic._patch_issue_body
+
+
+def test_issue_body_writer_is_card_driven_not_name_driven(monkeypatch):
+    """能力位分派（架构守护 PR #2854 M-1）：写链由「有没有卡」决定，与平台名无关。"""
+    from functools import partial
+    from types import SimpleNamespace
+
+    from src.domains.runtime import issues_center as ic
+    import src.domains.runtime.vcs.platform_card as platform_card
+
+    for card in (SimpleNamespace(issue_write_form="owner_param", api_auth="query_token"),
+                 SimpleNamespace(issue_write_form="repo_path", api_auth="token_header"),
+                 SimpleNamespace(issue_write_form="repo_path", api_auth="private_token")):
+        monkeypatch.setattr(platform_card, "get_platform_card", lambda p, _c=card: _c)
+        writer = ic._issue_body_patch_writer("never-heard-of-it")
+        assert isinstance(writer, partial), writer
+        assert writer.func is ic._patch_issue_body_by_card, writer
+
+    monkeypatch.setattr(platform_card, "get_platform_card", lambda p: None)
+    assert ic._issue_body_patch_writer("never-heard-of-it") is ic._patch_issue_body
+
+
+def test_multi_task_body_patch_has_no_platform_literal_branch():
+    """静态守卫（M-1 / A8）：多任务模式 PATCH 不得再按平台名字面量三分支。"""
+    import inspect
+
+    from src.domains.runtime import issues_center as ic
+
+    src = inspect.getsource(ic.create_task_via_issue)
+    assert '_provider == "github"' not in src
+    assert '_provider == "gitee"' not in src
+    assert "_issue_body_patch_writer(" in src
+
+
+def test_vcs_write_success_emits_interface_log(monkeypatch, caplog):
+    """C-3（架构守护 C-1）：外部 VCS 写成功也要留接口日志（方法 + 脱敏 URL + 耗时 + 状态码）。"""
+    import logging
+
+    from src.domains.runtime.vcs.api_client import VcsApiClient
+    import src.kernel.upstream_http as upstream_http
+
+    class _Resp:
+        status = 200
+
+        def read(self):
+            return b'{"number": 7}'
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    monkeypatch.setattr(upstream_http, "open_with_policy", lambda req, timeout=30: _Resp())
+    with caplog.at_level(logging.INFO):
+        out = VcsApiClient._do_request(
+            "https://gitee.com/api/v5/repos/o/issues/7?access_token=secret-token",
+            "PATCH", '{"body": "x"}',
+            {"Content-Type": "application/x-www-form-urlencoded"})
+    assert out == {"number": 7}
+    lines = [r.getMessage() for r in caplog.records if "VcsApiClient: PATCH" in r.getMessage()]
+    assert lines, [r.getMessage() for r in caplog.records]
+    line = lines[0]
+    assert "200" in line and "ms)" in line, line
+    assert "secret-token" not in line, line
+
+
+def test_card_patch_error_dict_raises_and_skips_ledger(monkeypatch):
+    """上游失败（返回 error dict）不得记 issue_edit 台账，且要抛给调用方既有 WARNING 分支。"""
+    from src.domains.runtime import issues_center as ic
+    from src.domains.runtime.vcs.api_client import VcsApiClient
+
+    ledger = []
+    monkeypatch.setattr("src.kernel.outbound_ledger.record_outbound",
+                        lambda *a, **k: ledger.append(a) or True)
+    monkeypatch.setattr(VcsApiClient, "_do_request",
+                        staticmethod(lambda *a, **k: {"error": "HTTP 400", "error_code": "http_error"}))
+
+    with pytest.raises(RuntimeError) as exc:
+        ic._patch_issue_body_by_card("tok", "o", "r", 7, "body", repo_key="gitee:o/r")
+    assert "HTTP 400" in str(exc.value), exc.value
+    assert ledger == [], ledger
+
+
+def test_gitee_body_patch_skips_write_when_title_unavailable(monkeypatch):
+    """title 回取失败（error dict）时不得发带空 title 的 PATCH（Gitee 会把 title 清空）。"""
+    from src.domains.runtime.vcs.api_client import VcsApiClient
+
+    seen = []
+
+    def _fake_do_request(url, method, data=None, headers=None, **kwargs):
+        seen.append((url, method))
+        return {"error": "HTTP 401", "status_code": 401}
+
+    monkeypatch.setattr(VcsApiClient, "_do_request", staticmethod(_fake_do_request))
+    out = VcsApiClient("gitee", "tok", "o", "r").update_issue_body(7, "body")
+    assert out.get("error") == "issue_title_unavailable", out
+    assert [s for s in seen if s[1] == "PATCH"] == [], seen
+
+
+def test_github_body_patch_via_card_sends_json(monkeypatch):
+    """GitHub 写链收敛到卡驱动后仍是 JSON + token 头（不再走平台专用副本）。"""
+    from src.domains.runtime.vcs.api_client import VcsApiClient
+
+    seen = []
+
+    def _fake_do_request(url, method, data=None, headers=None, **kwargs):
+        seen.append((url, method, data, headers or {}))
+        return {"number": 7}
+
+    monkeypatch.setattr(VcsApiClient, "_do_request", staticmethod(_fake_do_request))
+    VcsApiClient("github", "bot-token", "o", "r").update_issue_body(7, "new body")
+    patches = [s for s in seen if s[1] == "PATCH"]
+    assert patches, seen
+    url, _method, data, headers = patches[0]
+    assert url.startswith("https://api.github.com/repos/o/r/issues/7")
+    assert headers.get("Authorization") == "token bot-token"
+    assert data == {"body": "new body"}
+
+
+def test_gitlab_body_patch_via_card_uses_description(monkeypatch):
+    """GitLab 写链走卡驱动 PUT description（此前会落到 GitCode 的 /repos/{o}/{r} 端点）。"""
+    from src.domains.runtime.vcs.api_client import VcsApiClient
+
+    seen = []
+
+    def _fake_do_request(url, method, data=None, headers=None, **kwargs):
+        seen.append((url, method, data, headers or {}))
+        return {"iid": 7}
+
+    monkeypatch.setattr(VcsApiClient, "_do_request", staticmethod(_fake_do_request))
+    VcsApiClient("gitlab", "pt", "grp", "proj").update_issue_body(7, "new body")
+    puts = [s for s in seen if s[1] == "PUT"]
+    assert puts, seen
+    url, _method, data, _headers = puts[0]
+    assert "/projects/grp%2Fproj/issues/7" in url, url
+    assert data == {"description": "new body"}

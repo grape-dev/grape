@@ -125,3 +125,73 @@ def test_github_pr_reopen_keeps_existing_allow(real_rule_engine):
     evt = _github_pr("reopened")
     decision = real_rule_engine.evaluate_event_action(evt["type"], evt["payload"], "github")
     assert decision["decision"] in ("no_rule", "allow"), decision
+
+
+def _github_pr_push(action: str, before: str, after: str) -> dict:
+    """真实 GitHub pull_request 载荷形态：顶层 before/after，无 commits 数组。"""
+    payload = {
+        "action": action,
+        "before": before,
+        "after": after,
+        "number": 42,
+        "pull_request": {
+            "number": 42,
+            "title": "t",
+            "body": "b",
+            "merged": False,
+            "state": "open",
+            "user": {"login": "hu-qi"},
+            "head": {"ref": "feat", "sha": after},
+            "base": {"ref": "main"},
+            "commits": 2,
+        },
+        "repository": {"full_name": "o/r"},
+        "sender": {"login": "hu-qi"},
+    }
+    return GitHubBackend().normalize(json.dumps(payload).encode(), "pull_request")
+
+
+def test_github_pr_synchronize_with_new_commit_is_not_skipped(real_rule_engine):
+    """GitHub 真推新提交（synchronize）不得被判「无新提交」而跳过复审。
+
+    canonical 出口把 synchronize 归一成 update，闸门原先只认 commits/oldrev，
+    GitHub 两者都没有 → skip:no_commit_on_pr_update（基线是 no_rule 放行）。
+    """
+    evt = _github_pr_push("synchronize", "a" * 40, "b" * 40)
+    payload = evt["payload"]
+    assert payload["_raw_action"] == "synchronize"
+    assert payload["_canonical_action"] == "update"
+    decision = real_rule_engine.evaluate_event_action(evt["type"], payload, "github")
+    assert decision["reason"] != "no_commit_on_pr_update", decision
+    assert decision["decision"] == "allow", decision
+
+
+def test_github_pr_metadata_edit_keeps_baseline_decision(real_rule_engine):
+    """纯元数据编辑（edited）保持基线判定：保留原动词 → 无规则命中 → 放行。
+
+    基线（dev）对 GitHub ``edited`` 是 no_rule 放行；canonical 折叠成 ``update``
+    后会落进 ``no_commit_on_pr_update`` 门变 skip，属判定语义变化（架构守护 B-1）。
+    """
+    evt = _github_pr_push("edited", "a" * 40, "a" * 40)
+    payload = evt["payload"]
+    assert payload["_raw_action"] == "edited"
+    decision = real_rule_engine.evaluate_event_action(evt["type"], payload, "github")
+    assert decision["reason"] != "no_commit_on_pr_update", decision
+    assert decision["decision"] in ("no_rule", "allow"), decision
+
+
+def test_github_pr_review_actions_keep_baseline_decision(real_rule_engine):
+    """GitHub review 事件（submitted/edited/dismissed）保持基线放行，不被 review=0 规则收紧。"""
+    for action in ("submitted", "edited", "dismissed"):
+        payload = {
+            "action": action,
+            "review": {"state": "approved"},
+            "pull_request": {"number": 42, "title": "t", "merged": False},
+            "repository": {"full_name": "o/r"},
+            "sender": {"login": "hu-qi"},
+        }
+        evt = GitHubBackend().normalize(json.dumps(payload).encode(), "pull_request_review")
+        assert evt["type"] == "pull_request_review", (action, evt["type"])
+        assert evt["payload"]["_canonical_action"] == action, evt["payload"]
+        decision = real_rule_engine.evaluate_event_action(evt["type"], evt["payload"], "github")
+        assert decision["decision"] in ("no_rule", "allow"), (action, decision)

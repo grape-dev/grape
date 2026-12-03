@@ -857,6 +857,43 @@ class VcsApiClient:
             self._ledger("issue_close", issue_number, issue_number)
         return _resp
 
+    # === Issue 正文写（多任务模式 marker）===
+
+    def update_issue_body(self, issue_number: int, body: str, timeout: int = 30) -> dict:
+        """改写 Issue 正文（D41/S61：写端点形态按平台卡派生）。
+
+        Gitee 系 v5 实弹观测（``issue_write_form=owner_param``）：``PATCH
+        /repos/{owner}/issues/{n}`` 只认 ``x-www-form-urlencoded``（JSON body 会 400
+        "body不能为空"，同 ``_post_gitcode_issue`` 建单观测），且 owner 级端点必须带
+        ``repo`` 与 ``title``（title 回取，与 ``close_issue`` 同款）。
+
+        GitHub / GitCode（repo_path + JSON）与 GitLab（``description``）形态保持既有语义。
+        title 回取失败（``get_issue`` 返回 error dict / 非 dict / 空标题）时**不**发写请求：
+        Gitee v5 会把空 ``title`` 当覆盖值，宁可不改正文也不能清空标题（``add_issue_labels``
+        对 issue_read_failed 即同口径）。
+        """
+        card = self._platform_card()
+        if card is None:
+            return self._unsupported()
+        if self._dialect_is_gitlab():
+            return self._request("PUT", self._generic_path("", f"/issues/{issue_number}"),
+                                 {"description": body}, timeout=timeout)
+        if getattr(card, "issue_write_form", "repo_path") == "owner_param":
+            _info = self.get_issue(issue_number, timeout=timeout)
+            _title = str(_info.get("title") or "").strip() if isinstance(_info, dict) else ""
+            if not isinstance(_info, dict) or "error" in _info or not _title:
+                detail = str(_info)[:200] if not isinstance(_info, dict) or "error" in _info \
+                    else "empty title"
+                log.warning(f"VcsApiClient.update_issue_body: title unavailable "
+                            f"({self.provider}/{self.owner}/{self.repo}#{issue_number}): {detail}")
+                return {"error": "issue_title_unavailable", "detail": detail}
+            return self._request("PATCH", f"/repos/{self.owner}/issues/{issue_number}",
+                                 {"body": body, "repo": self.repo, "title": _title},
+                                 form=True, timeout=timeout)
+        return self._request("PATCH", self._generic_path(
+            f"/repos/{self.owner}/{self.repo}/issues/{issue_number}",
+            f"/issues/{issue_number}"), {"body": body}, timeout=timeout)
+
     # === Issue 查重（D36/S56 端口方法）===
 
     def find_open_issue_by_title(self, title: str, max_pages: int = 1000,
@@ -1493,6 +1530,7 @@ class VcsApiClient:
         with external_call_span("vcs", _span_target,
                                 {"vcs.method": method, "vcs.path": _span_target}) as _span:
             try:
+                _t0 = time.monotonic()
                 if isinstance(data, (bytes, str)):
                     body = data.encode("utf-8") if isinstance(data, str) else data
                 else:
@@ -1507,11 +1545,22 @@ class VcsApiClient:
                 # Issue #3580：上游 HTTP 唯一入口（平台卡私有 CA + 带 token 请求不跟随重定向）
                 from src.kernel.upstream_http import open_with_policy as _open_policy
                 with _open_policy(req, timeout=timeout) as resp:
+                    _status = int(getattr(resp, "status", 200) or 200)
                     payload = json.loads(resp.read().decode("utf-8"))
                     if _span is not None:
-                        _span.set_attribute("http.status_code", 200)
+                        _span.set_attribute("http.status_code", _status)
                         _span.set_attribute("vcs.result", "ok" if "error" not in payload else "api_error")
-                    return payload
+                # C-3（架构闸）：外部 VCS **成功**调用也要留一行接口日志（方法 + 脱敏 URL
+                # + 耗时 + 状态码）——此前成功路径只有 OTel span，限流/慢调用没有时间线。
+                # 写操作 info（每次写都需可归因），读操作 debug（避免轮询刷屏）。
+                _elapsed_ms = (time.monotonic() - _t0) * 1000
+                _ok_line = (f"VcsApiClient: {method} {redact_url(url)} → {_status} "
+                            f"({_elapsed_ms:.0f}ms)")
+                if str(method or "").upper() in ("GET", "HEAD", "OPTIONS"):
+                    log.debug(_ok_line)
+                else:
+                    log.info(_ok_line)
+                return payload
             except urllib.error.HTTPError as e:
                 # Issue #4343：错误 dict 增补 error_code 分类（404→not_found /
                 # 401,403→auth_failed / >=500→upstream_error / 其余 http_error），

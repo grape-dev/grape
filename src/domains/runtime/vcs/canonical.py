@@ -59,8 +59,21 @@ _ACTION_BY_EVENT = {
 # ``(pull_request_opened, reopen)=0`` 的拒绝项 —— 批次 1 承诺「不改判定语义」，
 # 因此这里对 reopen 保留原动词（GitHub 发的是 ``reopened``，不在保留集内，
 # 仍走 open，保持基线允许行为）。
+#
+# PR_UPDATED / PR_REVIEW 同理（架构守护 PR #2854 B-1 复核）：
+# - GitHub ``edited`` 折叠成 ``update`` 后会落进 ``no_commit_on_pr_update`` 门
+#   （``pr_update_triggers_subscription``）→ 基线（no_rule 放行）变 skip；
+# - GitHub ``pull_request_review`` 发 ``submitted/edited/dismissed``，折叠成
+#   ``review`` 后命中默认规则 ``(pull_request_review, review)=0`` → 基线放行变 skip；
+#   GitCode 的 ``review``/``approve`` 不走保留集，仍按规则表拒绝。
+# 两者都是基线「无规则命中 → 放行」的行为，保留原动词即保持基线判定不变
+# （判定语义是否收紧应作为独立改动，经 shadow compare 后交维护者拍板）。
+# 真推新提交（``synchronize``）不在此列——它折叠成 ``update`` 是想要的 canonical
+# 语义，由 ``pr_update_triggers_subscription`` 读 before/after 放回主路由。
 _PRESERVE_RAW_ACTIONS = {
     PR_OPENED: ("reopen",),
+    PR_UPDATED: ("edited",),
+    PR_REVIEW: ("submitted", "created", "dismissed", "edited"),
 }
 
 # 事件族键别名（卡片动作词表可按 issue / pull_request 嵌套声明）

@@ -450,6 +450,8 @@ def _canonical_event_names() -> frozenset:
             PUSH, TAG_CREATED, RELEASE_CREATED, BUILD_START, BUILD_FAILURE,
             DEPLOY_START, DEPLOY_FINISH,
         )
+        # NON_EVENT_TYPE_VALUES（card_defaults.py）= event_types.py 未登记但归一化结果里
+        # 合法出现的占位值（ping/tag_push/unknown），卡文件声明这些值不得被判非法。
         _CANONICAL_EVENT_NAMES = frozenset(
             set(ALL_ISSUE_EVENTS) | set(ALL_PR_EVENTS) | {
                 PUSH, TAG_CREATED, RELEASE_CREATED, BUILD_START, BUILD_FAILURE,
