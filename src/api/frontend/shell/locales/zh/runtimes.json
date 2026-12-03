@@ -151,7 +151,10 @@
     "roles_disabled_tip": "该引擎的角色标签已全部停用（enabled=0），当前不会被任何任务选中；打开「角色标签」勾选并保存即可重新启用",
     "engine_uid": "引擎 UID",
     "engine_uid_stale": "上报 UID 失效",
-    "engine_uid_stale_tip": "引擎上报的 engine_uid 未命中平台记录（近期失效上报：{{uids}}）。重新注册引擎可回填新 UID。"
+    "engine_uid_stale_tip": "引擎上报的 engine_uid 未命中平台记录（近期失效上报：{{uids}}）。重新注册引擎可回填新 UID。",
+    "plugin_global_badge": "全局",
+    "plugin_global_hint": "安装注册表为全局状态，启停会影响所有引擎",
+    "plugin_global_confirm": "插件 {name} 是全局安装状态，启停会影响所有引擎，确定继续？"
   },
   "empty": {
     "no_engines": "暂无引擎",

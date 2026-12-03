@@ -151,7 +151,10 @@
     "roles_disabled_tip": "All role tags on this engine are turned off (enabled=0), so no task will pick it. Open Role tags, tick a role and save to enable it again",
     "engine_uid": "Engine UID",
     "engine_uid_stale": "stale uid reported",
-    "engine_uid_stale_tip": "The engine-reported engine_uid has no platform record (recent stale reports: {{uids}}). Re-register the engine to obtain a fresh uid."
+    "engine_uid_stale_tip": "The engine-reported engine_uid has no platform record (recent stale reports: {{uids}}). Re-register the engine to obtain a fresh uid.",
+    "plugin_global_badge": "Global",
+    "plugin_global_hint": "Install registry is global; enable/disable affects all engines",
+    "plugin_global_confirm": "Plugin {name} is global; enable/disable affects all engines. Continue?"
   },
   "empty": {
     "no_engines": "No engines",

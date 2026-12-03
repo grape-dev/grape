@@ -160,6 +160,39 @@ class TestDesiredPluginsWrite:
         assert detail2["desired_plugins_console"] == []
         assert detail2["desired_plugins"] == ["seed-only"]
 
+    def test_full_chain_desired_then_disable_enable(self, monkeypatch):
+        """AC-1 可复现全链：设期望 → 停用（能力链剔除）→ 启用（恢复）→ 移除期望。
+
+        浏览器手工验收的核心写入/注入链在本用例以同一公开端点复跑，作为
+        `evidence/p03/manual_acceptance.md` 的机器证据。
+        """
+        from src.domains.mgmt.plugins import registry
+        from src.domains.runtime.engine import plugin_state
+        name = PREFIX + "fullchain"
+        _install(name)
+        rid = _mk_runtime("fullchain")
+        client = self._client(user={"id": 5490, "username": "plug5490-user",
+                                    "auth_type": "jwt"})
+        base = "/api/settings/agent-runtimes/" + str(rid)
+
+        r = client.put(base + "/desired-plugins", json={"plugins": [name]})
+        assert r.status_code == 200, r.text
+        assert name in client.get(base).json()["desired_plugins"]
+
+        registry.set_plugin_status(name, "disabled")
+        plugin_state.invalidate_plugin_cache()
+        installed = [p["name"] for p in plugin_state.get_installed_plugins("gitcode:o/r")]
+        assert name not in installed
+
+        registry.set_plugin_status(name, "installed")
+        plugin_state.invalidate_plugin_cache()
+        installed = [p["name"] for p in plugin_state.get_installed_plugins("gitcode:o/r")]
+        assert name in installed
+
+        assert client.put(base + "/desired-plugins",
+                          json={"plugins": []}).status_code == 200
+        assert name not in client.get(base).json()["desired_plugins"]
+
 
 # ── 2. registry 启停状态机 ─────────────────────────────────────────────────
 
@@ -269,6 +302,28 @@ class TestDisabledFilter:
         merged = plugin_state.collect_plugin_capabilities("gitcode:o/r", scene_id="s5490")
         assert PREFIX + "declared" not in [p["name"] for p in merged]
 
+    def test_cache_hit_filters_latest_disabled_without_invalidation(self):
+        """Spec S2：跨进程 TTL 窗口内停用也必须在下一次下发即生效。
+
+        模拟另一进程（worker）已缓存能力清单、本进程不调 invalidate_plugin_cache：
+        直接改注册表 status=disabled 后，缓存命中路径仍应剔除该插件。
+        """
+        from src.domains.runtime.engine import plugin_state
+        _install(PREFIX + "cacheoff")
+        merged = plugin_state.collect_plugin_capabilities("gitcode:o/r")
+        assert PREFIX + "cacheoff" in [p["name"] for p in merged]
+
+        # 绕过 registry.set_plugin_status（它会清本进程缓存），模拟其它进程写库
+        with db_lock:
+            c = db.cursor()
+            c.execute(
+                "UPDATE grape_t_plugin_registry SET status='disabled' WHERE name=?",
+                (PREFIX + "cacheoff",))
+            db.commit()
+
+        merged2 = plugin_state.collect_plugin_capabilities("gitcode:o/r")
+        assert PREFIX + "cacheoff" not in [p["name"] for p in merged2]
+
 
 # ── 4. DDL 与队列表 ───────────────────────────────────────────────────────
 
@@ -310,6 +365,34 @@ class TestSchemaAndQueue:
         with pytest.raises(RuntimeError):
             mig._verify_desired_plugins_and_queue()
 
+    def test_migration_repairs_missing_queue_columns(self, monkeypatch):
+        """Spec S1：残缺同表必须能自愈补列，不能永久不盖章 + 启动 ERROR 重试。"""
+        from src.domains.runtime import schema_ddl
+        from src.domains.runtime.migrations import (
+            plugin_desired_plugins_and_install_queue as mig)
+        from src.kernel.ddl_safety import table_columns
+
+        table = "plug5490_queue_repair"
+        legacy_ddl = (f"CREATE TABLE IF NOT EXISTS {table} "
+                      "(id INTEGER PRIMARY KEY AUTOINCREMENT, plugin_name TEXT)")
+        with db_lock:
+            c = db.cursor()
+            c.execute(f"DROP TABLE IF EXISTS {table}")
+            c.execute(legacy_ddl)
+            db.commit()
+        monkeypatch.setattr(schema_ddl, "_PLUGIN_INSTALL_REQUESTS_DDL", legacy_ddl)
+        monkeypatch.setattr(mig, "_TABLE", table)
+        try:
+            mig._ensure_desired_plugins_and_queue()
+            with db_lock:
+                cols = set(table_columns(db.cursor(), table))
+            assert set(mig._QUEUE_REQUIRED_COLUMNS) <= cols, cols
+        finally:
+            with db_lock:
+                c = db.cursor()
+                c.execute(f"DROP TABLE IF EXISTS {table}")
+                db.commit()
+
     def test_enqueue_and_list_install_requests(self):
         from src.domains.runtime.engine import plugin_negotiation
         request = {"type": "plugin_install_request",
@@ -325,6 +408,30 @@ class TestSchemaAndQueue:
         assert [r["plugin_name"] for r in rows] == [PREFIX + "queued"]
         assert rows[0]["status"] == "queued"
         assert rows[0]["source"] == "console"
+
+    def test_enqueue_dedup_scoped_by_runtime_id(self):
+        """Spec-3：同仓库不同 runtime 各自排队，不能被全局按名 dedup 吞掉。"""
+        from src.domains.runtime.engine import plugin_negotiation
+        name = PREFIX + "runtime-dedup"
+        request = {"type": "plugin_install_request",
+                   "items": [{"name": name, "version": "latest"}],
+                   "source_task": "console:1", "channel": "confirmation_card"}
+
+        def submit(rid):
+            return plugin_negotiation.submit_install_request(
+                request, repo_key="gitcode:o/r", agent_type="coding",
+                runtime_id=rid, source="console")
+
+        first = submit(101)
+        assert name in first.get("queued", []), first
+        second = submit(102)
+        assert name in second.get("queued", []), second
+        again = submit(101)
+        assert name in again.get("deduped", []), again
+
+        rows = plugin_negotiation.list_install_requests(
+            repo_key="gitcode:o/r", plugin_name=name)
+        assert sorted(r["runtime_id"] for r in rows) == [101, 102], rows
 
     def test_console_queue_endpoints(self):
         user = {"id": 5490, "username": "plug5490-user", "auth_type": "jwt",
@@ -407,6 +514,8 @@ class TestFrontendEditing:
             for key in ("plugin_add", "plugin_remove", "plugin_seed_hint",
                         "plugin_enable", "plugin_disable",
                         "plugin_disabled", "plugin_request_install", "plugin_queued",
+                        "plugin_global_badge", "plugin_global_hint",
+                        "plugin_global_confirm",
                         "plugin_desired_saved", "plugin_status_saved"):
                 assert data["label"].get(key) or data["toast"].get(key), \
                     f"{lang} 缺少 {key}"

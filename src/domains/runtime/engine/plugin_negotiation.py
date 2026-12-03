@@ -100,7 +100,9 @@ def _enqueue_unified_queue(request: dict, repo_key: str = "", agent_type: str = 
     """入 #1089 统一确认队列 plugin_install_requests（B3 确认单落地队列）。
 
     - source：agent_report（D1-a Agent 主动上报）/ console（#5490 控制台请求安装）；
-    - 幂等：同插件同来源同作用域已存在 queued 请求 → deduped，不重复入队；
+    - 幂等：同插件同来源同作用域同 runtime 已存在 queued 请求 → deduped，不重复入队；
+      runtime_id 必须入去重键：#5490 面板按 runtime_id 读队列，同仓库不同引擎各自
+      排队才不会互相吞掉（否则 runtime B 的请求 deduped 且无任何排队反馈）。
     - 表未就绪/写库异常 → {"ok": False}，由调用方继续降级。
     - 队列归属 runtime 域（迁移 202612040001 建表），读写统一走
       `db_pair("runtime")`，保证 mgmt 路由/worker 进程都落到 owner 库。
@@ -119,8 +121,8 @@ def _enqueue_unified_queue(request: dict, repo_key: str = "", agent_type: str = 
                     continue
                 dup = c.execute(
                     "SELECT 1 FROM plugin_install_requests WHERE plugin_name=? "
-                    "AND source=? AND repo_key=? AND status='queued' LIMIT 1",
-                    (name, source, repo_key or "")).fetchone()
+                    "AND source=? AND repo_key=? AND runtime_id=? AND status='queued' LIMIT 1",
+                    (name, source, repo_key or "", runtime_id or 0)).fetchone()
                 if dup:
                     deduped.append(name)
                     continue

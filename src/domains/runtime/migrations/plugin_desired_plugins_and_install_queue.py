@@ -27,6 +27,20 @@ _QUEUE_REQUIRED_COLUMNS = (
     "plugin_name", "version", "source", "runtime_id", "repo_key",
     "agent_type", "status", "created_at", "updated_at",
 )
+# 存量库若已有残缺同表，除 post_check 拦截外必须能自愈补列，否则「永不盖章 +
+# 每次启动 ERROR 重试」。补列 DDL 用常量默认值（SQLite ALTER ADD COLUMN 不接受
+# 非常量默认），与 post_check/INSERT 依赖的列一一对应。
+_QUEUE_COLUMN_DDL = {
+    "plugin_name": "TEXT DEFAULT ''",
+    "version": "TEXT DEFAULT ''",
+    "source": "TEXT DEFAULT 'skill_ref'",
+    "runtime_id": "INTEGER DEFAULT 0",
+    "repo_key": "TEXT DEFAULT ''",
+    "agent_type": "TEXT DEFAULT ''",
+    "status": "TEXT DEFAULT 'queued'",
+    "created_at": "TEXT DEFAULT ''",
+    "updated_at": "TEXT DEFAULT ''",
+}
 
 VERSION = "202612040001"
 
@@ -41,6 +55,10 @@ def _ensure_desired_plugins_and_queue() -> None:
     with lock:
         c = db.cursor()
         c.execute(_PLUGIN_INSTALL_REQUESTS_DDL)
+        if ds._table_present(c, _TABLE):
+            for col in _QUEUE_REQUIRED_COLUMNS:
+                ds._ensure_column(c, _TABLE, col, _QUEUE_COLUMN_DDL[col],
+                                  allow_copy=True, strict=True)
         if ds._table_present(c, _RUNTIME_TABLE):
             col, ddl = _COLUMN
             ds._ensure_column(c, _RUNTIME_TABLE, col, ddl, allow_copy=True, strict=True)

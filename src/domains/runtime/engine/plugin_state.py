@@ -28,7 +28,9 @@
 - 以 B5 物化状态为唯一事实源，不做运行时二次探测（决策：数据来源 A）；
 - 任何读取异常一律降级为空清单，不抛异常、不阻塞任务下发（降级先行）；
 - 进程内 TTL 缓存减少任务下发 DB 查询；补装完成后 invalidate_plugin_cache()
-  使下一次任务下发读到新能力（恢复闭环）。
+  使下一次任务下发读到新能力（恢复闭环）。缓存命中时仍按最新 disabled 名单过滤，
+  使「停用」在其它进程（worker）下一次下发立即生效（跨进程只读现查，无需广播）；
+  「启用」恢复跨进程最长受 TTL（60s）窗口约束。
 """
 import json
 import time
@@ -287,8 +289,13 @@ def collect_plugin_capabilities(repo_key: str = "", runtime_id: int = 0,
     cache_key = (repo_key, scene_id, runtime_id)
     now = time.time()
     cached = _CAP_CACHE.get(cache_key)
+    # Issue #5490（QA S2）：disabled 名单每次读取时现查，缓存命中也要按最新名单过滤。
+    # set_plugin_status 只能清本进程缓存，worker 另有 60s TTL；停用必须在其它进程
+    # 的下一次任务下发即生效，不能等 TTL 到期后还在注入已停用插件。
+    # 反向的「启用恢复」仍受进程内 TTL 约束（最长 _CAP_CACHE_TTL 秒），属可接受窗口。
+    disabled = _read_disabled_plugin_names()
     if cached and now - cached[0] < _CAP_CACHE_TTL:
-        return list(cached[1])
+        return [x for x in cached[1] if x and x.get("name") not in disabled][:PLUGIN_LIST_MAX]
     try:
         installed = get_installed_plugins(repo_key, runtime_id)
     except Exception:
@@ -298,7 +305,6 @@ def collect_plugin_capabilities(repo_key: str = "", runtime_id: int = 0,
     except Exception:
         declared = []
     merged, seen = [], set()
-    disabled = _read_disabled_plugin_names()  # Issue #5490：声明来源也剔除 disabled
     for item in installed + declared:
         name = item.get("name")
         if not name or name in seen or name in disabled:

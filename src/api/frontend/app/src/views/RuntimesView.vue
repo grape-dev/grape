@@ -770,6 +770,12 @@
                             :class="['rtv-plugin-hbadge', p.health === 'ok' ? '--ok' : p.health === 'fail' ? '--fail' : '']"
                             >{{ p.health || 'unknown' }}</span
                           >
+                          <span
+                            v-if="p.global"
+                            class="rtv-plugin-hbadge rtv-plugin-hbadge--global"
+                            :title="t('label.plugin_global_hint')"
+                            >{{ t('label.plugin_global_badge') }}</span
+                          >
                           <label v-if="p.toggleable" class="rtv-plugin-toggle">
                             <input
                               type="checkbox"
@@ -1428,6 +1434,11 @@ import {
   toPayload,
   droppedByScene,
 } from './runtime-tag-link.js'
+import {
+  computeMissing as computeRtPluginMissing,
+  computeHealth as computeRtPluginHealth,
+  mergeInstalledRows as mergeRtPluginRows,
+} from './runtime-plugin-scope.js'
 import { ref, reactive, computed, onMounted, onBeforeUnmount, watch } from 'vue'
 import { pluginsEnabled } from '@/lib/features'
 import { engineWatermark, loadEngineMeta } from '@/lib/engineMeta.js'
@@ -2300,11 +2311,11 @@ const rtvPluginPickerFiltered = computed(function () {
 })
 // 真缺件（既不在注册表、也不在能力链）才可「请求安装」；disabled 仍在注册表 → 只走启停
 const rtvPluginMissing = computed(function () {
-  const registry = new Set(rtvPluginRegistryNames.value)
-  const caps = new Set(rtvPluginCapabilityNames.value)
-  return rtvPluginDesired.value.filter(function (n) {
-    return !registry.has(n) && !caps.has(n)
-  })
+  return computeRtPluginMissing(
+    rtvPluginDesired.value,
+    rtvPluginRegistryNames.value,
+    rtvPluginCapabilityNames.value
+  )
 })
 const rtvPluginUnqueuedMissing = computed(function () {
   return rtvPluginMissing.value.filter(function (n) { return !isPluginQueued(n) })
@@ -2335,35 +2346,12 @@ function mergeDesiredSources(seed, consoleNames) {
   })
   return out
 }
-function mergeRtPluginRows(caps, registry) {
-  const byName = {}
-  ;(registry || []).forEach(function (p) {
-    if (!p || !p.name) return
-    byName[p.name] = {
-      name: p.name,
-      version: p.version || '',
-      status: p.status || 'installed',
-      health: '',
-      fingerprint: '',
-      toggleable: true,
-    }
-  })
-  ;(caps || []).forEach(function (p) {
-    if (!p || !p.name) return
-    const row = byName[p.name] || (byName[p.name] = {
-      name: p.name, version: '', status: p.status || 'installed',
-      health: '', fingerprint: '', toggleable: false,
-    })
-    row.version = p.version || row.version
-    row.health = p.health || row.health
-    row.fingerprint = p.fingerprint || row.fingerprint
-  })
-  return Object.keys(byName).map(function (k) { return byName[k] })
-}
 function refreshRtPluginHealth() {
-  const installedNames = new Set(rtvPluginCapabilityNames.value)
-  const missing = rtvPluginDesired.value.filter(function (d) { return !installedNames.has(d) })
-  rtvPluginHealth.value = { missing: missing, healthy: missing.length === 0 }
+  rtvPluginHealth.value = computeRtPluginHealth(
+    rtvPluginDesired.value,
+    rtvPluginRegistryNames.value,
+    rtvPluginCapabilityNames.value
+  )
 }
 
 function loadRtPlugins(rt) {
@@ -2435,14 +2423,13 @@ function loadRtPlugins(rt) {
     rtvPluginError.value = loadErr
     rtvPluginCapabilityNames.value = r[0].map(function (p) { return p.name })
     rtvPluginRegistryNames.value = r[2].map(function (p) { return p.name })
-    rtvPluginInstalled.value = mergeRtPluginRows(r[0], r[2])
     rtvPluginDesiredSeed.value = (r[1] && r[1].seed) || []
     rtvPluginDesiredConsole.value = (r[1] && r[1].console) || []
     rtvPluginDesired.value = (r[1] && r[1].desired) || []
+    rtvPluginInstalled.value = mergeRtPluginRows(
+      r[0], r[2], rtvPluginDesired.value)
     rtvPluginRequests.value = r[3] || []
-    const installedNames = new Set(rtvPluginCapabilityNames.value)
-    const missing = rtvPluginDesired.value.filter(function (d) { return !installedNames.has(d) })
-    rtvPluginHealth.value = { missing: missing, healthy: missing.length === 0 }
+    refreshRtPluginHealth()
   })
 }
 
@@ -2510,6 +2497,12 @@ function confirmRtPluginPicker() {
 }
 function toggleRtPlugin(p, ev) {
   const next = ev && ev.target && ev.target.checked ? 'installed' : 'disabled'
+  // 安装注册表是全局事实（无引擎/仓库 scope 列），启停会影响所有引擎；
+  // 本面板只列出与本引擎相关的行，但改状态前仍须明确告知并二次确认。
+  if (p.global && !window.confirm(t('label.plugin_global_confirm', { name: p.name }))) {
+    if (ev && ev.target) ev.target.checked = p.status !== 'disabled'
+    return
+  }
   const rt = engineDetail.value
   rtvPluginSaving.value = true
   API()
@@ -4592,6 +4585,10 @@ onBeforeUnmount(function () {
 .rtv-plugin-hbadge--off {
   background: rgba(142, 142, 147, 0.14);
   color: var(--t3);
+}
+.rtv-plugin-hbadge--global {
+  background: rgba(0, 122, 255, 0.12);
+  color: var(--b, #007aff);
 }
 .rtv-plugin-toggle {
   display: inline-flex;
