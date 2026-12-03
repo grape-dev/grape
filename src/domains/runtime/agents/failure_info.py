@@ -100,6 +100,78 @@ _WORKSPACE_HINTS = ("workspace baseline mismatch", "workspace_unavailable",
 # 退出码失败而丢失「不是本进程执行阶段崩溃」的语义。
 _GENERIC_UPSTREAM_HINTS = ("unexpected server error",)
 
+# Issue #5380：工作区阶段异常（基线失配 / 无可校验基线）的归因口径。这些异常发生在
+# Agent 引擎启动前（agent_logs 0 行），却可能因 exit_code<0 被误判成进程被终止；
+# 归因入口统一识别该文本，恒归 WorkspaceSetupError + phase=workspace。
+WORKSPACE_SETUP_ERROR = "WorkspaceSetupError"
+WORKSPACE_PHASE = "workspace"
+_WORKSPACE_BASELINE_UNAVAILABLE_CODE = "WORKSPACE_BASELINE_UNAVAILABLE"
+
+
+def is_workspace_stage_error(text) -> bool:
+    """失败文本是否为可识别的工作区阶段异常。
+
+    复用 repogit.parse_baseline_error_text（要求 issue + reason 齐备，半截截断文本
+    不会被误判）；另识别 #5056 的无可校验基线错误码。导入失败时保守返回 False。
+    """
+    s = str(text or "")
+    if not s:
+        return False
+    try:
+        from src.domains.runtime.engine.repogit import parse_baseline_error_text
+        if parse_baseline_error_text(s):
+            return True
+    except Exception:  # noqa: BLE001 - 归因降级：解析器不可用时不影响失败落库
+        pass
+    return f"error_code={_WORKSPACE_BASELINE_UNAVAILABLE_CODE}" in s
+
+
+def _term_cause_text(message: str, exit_code=None) -> str:
+    """阶段异常被包装成终止时，保留原始信号/终止线索（Issue #5380）。"""
+    sig = signal_name_for_exit(exit_code)
+    label = parse_term_cause(message)
+    if not label:
+        try:
+            code = int(exit_code) if exit_code is not None else None
+        except (TypeError, ValueError):
+            code = None
+        if code is not None and code < 0:
+            label = infer_term_cause(exit_code, message)
+    if label and sig:
+        return f"{sig}(cause={label})"
+    if label:
+        return f"cause={label}"
+    return sig
+
+
+def _stage_override(message: str, exit_code=None, upstream: str = "") -> dict:
+    """工作区阶段异常统一归因；保留原始终止线索到 upstream_error_type / cause。"""
+    cause = _term_cause_text(message, exit_code)
+    if not upstream:
+        upstream = infer_error_type(exit_code, classify_phase(exit_code, message), message)
+    out = {"error_type": WORKSPACE_SETUP_ERROR, "phase": WORKSPACE_PHASE}
+    if upstream and upstream != WORKSPACE_SETUP_ERROR:
+        out["upstream_error_type"] = upstream
+    if cause:
+        out["cause"] = cause
+    return out
+
+
+def classify_root_cause(info) -> str:
+    """Issue #5380：把 failure_info 归成可分流根因类别 workspace / engine / dispatch。"""
+    data = info if isinstance(info, dict) else parse_failure_info(info)
+    if not data:
+        return ""
+    error_type = str(data.get("error_type") or "")
+    phase = str(data.get("phase") or "")
+    if error_type == WORKSPACE_SETUP_ERROR or phase == WORKSPACE_PHASE:
+        return "workspace"
+    if error_type in ("WorkspaceBaselineError", "WorkspaceBaselineUnavailableError"):
+        return "workspace"
+    if error_type == "DispatchError" or phase in ("dispatch", "prompt", "exception"):
+        return "dispatch"
+    return "engine"
+
 
 def is_generic_upstream_error(text) -> bool:
     lowered = str(text or "").lower()
@@ -175,7 +247,8 @@ def _message_attribution(message: str) -> dict:
 def build_failure_info(*, error_type: str = "", phase: str = "", message: str = "",
                        runtime: str = "", agent: str = "", exit_code=None,
                        phase_label: str = "", module: str = "", port: str = "",
-                       first_frame: str = "", error_code: str = "") -> dict:
+                       first_frame: str = "", error_code: str = "",
+                       upstream_error_type: str = "", cause: str = "") -> dict:
     """构造结构化失败原因；字段统一截断，便于落库与前端分字段展示。
 
     Issue #4887：message 若带 PortNotBound / ModuleNotFoundError 特征，自动补齐
@@ -207,6 +280,12 @@ def build_failure_info(*, error_type: str = "", phase: str = "", message: str = 
     _ec = _clip(error_code, MAX_ERROR_TYPE)
     if _ec:
         info["error_code"] = _ec
+    _upstream = _clip(upstream_error_type, MAX_ERROR_TYPE)
+    if _upstream and _upstream != info["error_type"]:
+        info["upstream_error_type"] = _upstream
+    _cause = _clip(cause, MAX_MESSAGE)
+    if _cause:
+        info["cause"] = _cause
     if exit_code is not None:
         info["exit_code"] = exit_code
     return info
@@ -228,10 +307,10 @@ def parse_failure_info(raw) -> dict:
     # Issue #4767：error_code（机器可读失败码）随结构化字段一并保留，
     # 供 events detail 的 failure_info 区分 LLM_CRED_MISSING / ENV_ASSEMBLY_*。
     for key in ("error_type", "phase", "phase_label", "message", "runtime", "agent",
-                "error_code"):
+                "error_code", "upstream_error_type", "cause"):
         val = data.get(key)
         if val is not None and str(val).strip():
-            out[key] = _clip(val, MAX_MESSAGE if key == "message" else MAX_ACTOR)
+            out[key] = _clip(val, MAX_MESSAGE if key in ("message", "cause") else MAX_ACTOR)
     _attr_caps = {"module": MAX_MODULE, "port": MAX_ACTOR,
                   "first_frame": MAX_FIRST_FRAME}
     for key in _ATTRIBUTION_KEYS:
@@ -262,8 +341,26 @@ def finalize_failure_info(raw, *, result: str = "", exit_code=None,
     """
     info = parse_failure_info(raw)
     message = info.get("message") or _clip(result, MAX_MESSAGE)
-    phase = info.get("phase") or classify_phase(exit_code, message)
-    error_type = info.get("error_type") or infer_error_type(exit_code, phase, message)
+    cause_label = parse_term_cause(info.get("cause", "")) or parse_term_cause(message)
+    upstream = info.get("upstream_error_type", "")
+    cause = info.get("cause", "")
+    if cause_label in TERM_CAUSES:
+        phase = info.get("phase") or _CAUSE_PHASE_ERROR_TYPE[cause_label][0]
+        error_type = info.get("error_type") or _CAUSE_PHASE_ERROR_TYPE[cause_label][1]
+        if not cause:
+            cause = _term_cause_text(message, info.get("exit_code", exit_code))
+    elif is_workspace_stage_error(message):
+        stage = _stage_override(message, info.get("exit_code", exit_code),
+                                upstream=info.get("error_type") or upstream)
+        error_type = stage["error_type"]
+        phase = stage["phase"]
+        upstream = stage.get("upstream_error_type", upstream)
+        cause = cause or stage.get("cause", "")
+    else:
+        phase = info.get("phase") or classify_phase(exit_code, message)
+        error_type = info.get("error_type") or infer_error_type(exit_code, phase, message)
+        if not cause and (_is_negative(exit_code) or phase == "terminated"):
+            cause = _term_cause_text(message, exit_code)
     return build_failure_info(
         error_type=error_type,
         phase=phase,
@@ -276,6 +373,8 @@ def finalize_failure_info(raw, *, result: str = "", exit_code=None,
         port=info.get("port", ""),
         first_frame=info.get("first_frame", ""),
         error_code=info.get("error_code", ""),
+        upstream_error_type=upstream,
+        cause=cause,
     )
 
 
@@ -283,15 +382,41 @@ def fallback_failure_info(result: str = "", exit_code=None, agent: str = "",
                           runtime: str = "", phase: str = "") -> dict:
     """按事件 result / exit_code 生成兜底失败原因（统一收尾入口使用）。"""
     text = str(result or "").strip()
-    _phase = phase or classify_phase(exit_code, text)
+    cause_label = parse_term_cause(text)
+    upstream = ""
+    cause = ""
+    if cause_label in TERM_CAUSES:
+        _phase = phase or _CAUSE_PHASE_ERROR_TYPE[cause_label][0]
+        error_type = _CAUSE_PHASE_ERROR_TYPE[cause_label][1]
+        cause = _term_cause_text(text, exit_code)
+    elif is_workspace_stage_error(text):
+        stage = _stage_override(text, exit_code)
+        _phase = stage["phase"]
+        error_type = stage["error_type"]
+        upstream = stage.get("upstream_error_type", "")
+        cause = stage.get("cause", "")
+    else:
+        _phase = phase or classify_phase(exit_code, text)
+        error_type = infer_error_type(exit_code, _phase, text)
+        if _is_negative(exit_code) or _phase == "terminated":
+            cause = _term_cause_text(text, exit_code)
     return build_failure_info(
-        error_type=infer_error_type(exit_code, _phase, text),
+        error_type=error_type,
         phase=_phase,
         message=text or DEFAULT_MESSAGE,
         runtime=runtime,
         agent=agent,
         exit_code=exit_code,
+        upstream_error_type=upstream,
+        cause=cause,
     )
+
+
+def _is_negative(exit_code) -> bool:
+    try:
+        return int(exit_code) < 0
+    except (TypeError, ValueError):
+        return False
 
 
 def signal_name_for_exit(exit_code) -> str:
@@ -388,22 +513,40 @@ def failure_info_for_exit(errors=None, result: str = "", exit_code=None,
             message=message or "引擎正常退出但无可信产出，判定为未完成",
             exit_code=exit_code)
     _cause = str(cause or "").strip() or parse_term_cause(result, errors)
+    upstream = ""
+    cause_text = ""
     if _cause in TERM_CAUSES:
         phase, error_type = _CAUSE_PHASE_ERROR_TYPE[_cause]
         try:
             _neg = int(exit_code) if exit_code is not None else None
         except (TypeError, ValueError):
             _neg = None
-        if _neg is not None and _neg < 0 and f"cause={_cause}" not in message:
-            message = f"{build_term_cause_text(_cause, exit_code)} | {message}"
+        if _neg is not None and _neg < 0:
+            cause_text = build_term_cause_text(_cause, exit_code)
+            upstream = infer_error_type(exit_code, classify_phase(exit_code, message),
+                                        message)
+            if f"cause={_cause}" not in message:
+                message = f"{cause_text} | {message}"
+        else:
+            cause_text = f"cause={_cause}"
+    elif is_workspace_stage_error(message):
+        stage = _stage_override(message, exit_code, upstream=upstream)
+        phase = stage["phase"]
+        error_type = stage["error_type"]
+        upstream = stage.get("upstream_error_type", "")
+        cause_text = stage.get("cause", "")
     else:
         phase = classify_phase(exit_code, message)
         error_type = infer_error_type(exit_code, phase, message)
+        if _is_negative(exit_code) or phase == "terminated":
+            cause_text = _term_cause_text(message, exit_code)
     return build_failure_info(
         error_type=error_type,
         phase=phase,
         message=message or f"任务失败（exit_code={exit_code}）",
-        exit_code=exit_code)
+        exit_code=exit_code,
+        upstream_error_type=upstream,
+        cause=cause_text)
 
 
 def failure_info_for_stream(status: str, errors=None, result: str = "",
@@ -431,14 +574,26 @@ def failure_info_from_exception(exc, tb: str = "", *, phase: str = "execution",
         attribution = attribution_for_exception(exc)
     except Exception:  # noqa: BLE001 - 归因失败保留原文案
         attribution = {}
+    message = f"{exc}\n{(tb or '')[-600:]}"
+    error_type = type(exc).__name__
+    upstream = ""
+    cause = ""
+    if is_workspace_stage_error(message):
+        stage = _stage_override(message, exit_code, upstream=error_type)
+        error_type = stage["error_type"]
+        phase = stage["phase"]
+        upstream = stage.get("upstream_error_type", "")
+        cause = stage.get("cause", "")
     return build_failure_info(
-        error_type=type(exc).__name__,
+        error_type=error_type,
         phase=phase,
-        message=f"{exc}\n{(tb or '')[-600:]}",
+        message=message,
         exit_code=exit_code,
         module=attribution.get("module", ""),
         port=attribution.get("port", ""),
-        first_frame=attribution.get("first_frame", ""))
+        first_frame=attribution.get("first_frame", ""),
+        upstream_error_type=upstream,
+        cause=cause)
 
 
 def failure_info_for_cascade(*, task_status: str = "", result: str = "",
@@ -451,18 +606,38 @@ def failure_info_for_cascade(*, task_status: str = "", result: str = "",
     - 其余普通失败无超时/终止线索时归 ``recover``（回收判死，而非执行阶段异常）。
     """
     _task_status = (task_status or "").strip()
-    _phase = phase or ("timeout" if _task_status == "timeout_failed" else "")
-    if not _phase:
-        _phase = classify_phase(exit_code, result)
-        if _phase in ("execution", "unknown"):
-            _phase = "recover"
+    text = str(result or "")
+    cause_label = parse_term_cause(text)
+    upstream = ""
+    cause = ""
+    if cause_label in TERM_CAUSES:
+        _phase = _CAUSE_PHASE_ERROR_TYPE[cause_label][0]
+        error_type = _CAUSE_PHASE_ERROR_TYPE[cause_label][1]
+        cause = _term_cause_text(text, exit_code)
+    elif is_workspace_stage_error(text):
+        stage = _stage_override(text, exit_code)
+        _phase = stage["phase"]
+        error_type = stage["error_type"]
+        upstream = stage.get("upstream_error_type", "")
+        cause = stage.get("cause", "")
+    else:
+        _phase = phase or ("timeout" if _task_status == "timeout_failed" else "")
+        if not _phase:
+            _phase = classify_phase(exit_code, text)
+            if _phase in ("execution", "unknown"):
+                _phase = "recover"
+        error_type = infer_error_type(exit_code, _phase, text)
+        if _is_negative(exit_code) or _phase == "terminated":
+            cause = _term_cause_text(text, exit_code)
     return build_failure_info(
-        error_type=infer_error_type(exit_code, _phase, result),
+        error_type=error_type,
         phase=_phase,
         message=result,
         runtime=runtime,
         agent=agent,
-        exit_code=exit_code)
+        exit_code=exit_code,
+        upstream_error_type=upstream,
+        cause=cause)
 
 
 def failure_info_json(info: dict) -> str:

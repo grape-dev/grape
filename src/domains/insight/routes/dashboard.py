@@ -698,6 +698,8 @@ def get_ops_overview(repo: str = "", user: dict = Depends(require_org_member)):
                     _errors = [r[10]] if r[10] else []
                 # R16.2.2: error_code 映射本地化文案
                 _errors = _resolve_error_messages(_errors[:3])
+                from src.domains.runtime.agents.failure_info import parse_failure_info
+                _failure_info = parse_failure_info(r[11]) if len(r) > 11 else {}
                 failed_tasks.append({
                     "id": r[0], "agent_type": r[1] or "", "runtime_id": r[2],
                     "started_at": normalize_event_time(r[3]), "completed_at": normalize_event_time(r[4]),
@@ -705,6 +707,7 @@ def get_ops_overview(repo: str = "", user: dict = Depends(require_org_member)):
                     "result_text": (r[8] or "")[:200],
                     "exit_code": r[9],
                     "errors": _errors,
+                    "failure_info": _failure_info,
                 })
         except Exception as _e:
             _note("tasks", _e)
