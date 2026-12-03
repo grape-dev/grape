@@ -294,21 +294,12 @@
                 <span class="rtv-k">{{ t('label.tags') }}</span
                 ><span v-html="engineTagSummary(rt.agent_tags)"></span>
               </div>
-              <!-- Issue #5326：引擎级「是否参与广播」开关（默认开；无权限只读回显） -->
-              <div class="rtv-kv">
+              <!-- Issue #5326：网格卡片仅展示「参与广播」状态文本（只读），修改入口在详情弹窗 -->
+              <div class="rtv-kv" :title="t('label.broadcast_enabled_hint')">
                 <span class="rtv-k">{{ t('label.broadcast_enabled') }}</span>
-                <label
-                  class="rtv-broadcast"
-                  :title="canEditTags(rt) ? t('label.broadcast_enabled_hint') : t('label.broadcast_no_permission')"
-                >
-                  <input
-                    type="checkbox"
-                    :checked="isBroadcastEnabled(rt)"
-                    :disabled="!canEditTags(rt)"
-                    @change="toggleBroadcast(rt, $event)"
-                  />
-                  <span>{{ isBroadcastEnabled(rt) ? t('label.broadcast_on') : t('label.broadcast_off') }}</span>
-                </label>
+                <span :class="isBroadcastEnabled(rt) ? 'rtv-bc-on' : 'rtv-bc-off'">{{
+                  isBroadcastEnabled(rt) ? t('label.broadcast_on') : t('label.broadcast_off')
+                }}</span>
               </div>
               <div class="rtv-kv">
                 <span class="rtv-k">{{ t('label.installed') }}</span>
@@ -588,6 +579,27 @@
               >
             </div>
           </div>
+        </div>
+        <!-- Issue #5326：引擎级「是否参与广播」开关（默认开；无权限只读回显）。
+             裁定：开关只在详情弹窗内可改，网格卡片不再内嵌（卡片点击本身是打开详情，
+             内嵌 checkbox 与「点卡片开详情」手势互相干扰）。 -->
+        <div class="rtv-ed-sec">
+          <div class="rtv-ed-sechead">
+            <span>{{ t('label.broadcast_enabled') }}</span>
+            <span class="rtv-ts">{{ t('label.broadcast_enabled_hint') }}</span>
+          </div>
+          <label
+            class="rtv-broadcast rtv-ed-broadcast"
+            :title="canEditTags(engineDetail) ? t('label.broadcast_enabled_hint') : t('label.broadcast_no_permission')"
+          >
+            <input
+              type="checkbox"
+              :checked="isBroadcastEnabled(engineDetail)"
+              :disabled="!canEditTags(engineDetail)"
+              @change="toggleBroadcast(engineDetail, $event)"
+            />
+            <span>{{ isBroadcastEnabled(engineDetail) ? t('label.broadcast_on') : t('label.broadcast_off') }}</span>
+          </label>
         </div>
         <!-- 场景标签 -->
         <div class="rtv-ed-sec">
@@ -3771,6 +3783,21 @@ onBeforeUnmount(function () {
 }
 .rtv-broadcast input:disabled {
   cursor: not-allowed;
+}
+/* Issue #5326：开关移入详情弹窗后的区块间距（对齐 rtv-ed-sec 内其他控件行） */
+.rtv-ed-broadcast {
+  margin-top: 4px;
+  font-size: 13px;
+  color: var(--t2);
+}
+/* Issue #5326：网格卡片只读状态文本（开=常规绿点语义，关=警示色，一眼区分） */
+.rtv-bc-on {
+  color: var(--g);
+  font-weight: 600;
+}
+.rtv-bc-off {
+  color: var(--rtv-warn);
+  font-weight: 600;
 }
 /* Issue #4349：引擎详情弹窗的 engine_uid stale 标记（引擎上报 uid 失效） */
 .rtv-uid-stale {
