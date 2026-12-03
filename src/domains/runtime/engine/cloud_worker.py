@@ -1274,8 +1274,11 @@ async def _cloud_execute_task(client, task, engine_name: str = ""):
             # 3 天后沙箱仍占 2C2G）
             try:
                 _state = await client.get_task_state(tid)
-                if _state == "cancelled":
-                    log.warning(f"{_engine_tag}task cancelled by server, breaking execution loop (state=cancelled)")
+                # cancelled = 用户终止；not_found = 任务已不存在/已被别的 runtime 接管
+                # （get_task_state 已把任务级 404 映射成 TASK_NOT_FOUND）。两者都必须
+                # 中断执行 → finally 杀沙箱，否则沙箱空转烧钱且回报全被 404 拒绝。
+                if _state in ("cancelled", "not_found"):
+                    log.warning(f"{_engine_tag}task {_state} on server, breaking execution loop (state={_state})")
                     _task_cancelled.set()
                     _heartbeat_stop.set()
                     break

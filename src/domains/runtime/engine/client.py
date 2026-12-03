@@ -59,7 +59,16 @@ class RetryableError(Exception):
 
 
 class RuntimeGoneError(Exception):
-    pass
+    """404 且请求路径含 ``runtime``：调用方应重注册。
+
+    ``text`` 保留响应体原文——任务级归属校验拒绝也走 404（Issue #4422），
+    只有拿到 body 才能区分「任务不是我的」与「端点不存在/服务端重启」。
+    """
+
+    def __init__(self, path: str = "", text: str = ""):
+        super().__init__(path)
+        self.path = path
+        self.text = text
 
 
 class CredentialRevokedError(Exception):
@@ -83,6 +92,13 @@ class ReportBatchError(Exception):
 # Issue #975：4xx 中「非批次级失败」的状态码——已有专属语义（401 凭据吊销 /
 # 404 runtime gone / 408+429 可重试），不得进入 ReportBatchError 拆批降级分支
 NON_BATCH_4XX_STATUSES = (401, 404, 408, 429)
+
+# 任务已不存在 / 已不归属本凭据：服务端 task_access 归属校验拒绝时固定回
+# 404 {"detail": "not found"}（Issue #4422 IDOR 修复，故意与「任务不存在」同形）。
+# 必须与「网络错误、拿不到结论」区分开——前者是终态（调用方应清理本地会话），
+# 后者只是本轮查不到。历史上 404 被当成网络错误无限重试，导致外部 worker 上的
+# 幽灵会话每 0.5s 对已不归自己的任务刷日志（2026-12-03 404 风暴：峰值 200+ QPS）。
+TASK_NOT_FOUND = "not_found"
 
 
 class RuntimeClient:
@@ -241,6 +257,29 @@ class RuntimeClient:
         return True
 
     @staticmethod
+    def _is_task_scoped_404(status: int, text: str) -> bool:
+        """404 是否来自任务级归属校验（任务不存在 / 不归属本凭据）而非「路由不存在」。
+
+        服务端归属校验拒绝固定回 404 {"detail": "not found"}（小写 not，Issue #4422
+        故意与「任务不存在」同形）；FastAPI/Starlette 路由不存在/旧服务端则是
+        {"detail": "Not Found"}（大写 N）。大小写是两者唯一可辨的差异，故用**区分大小写**
+        的精确比较：只有确实来自任务级校验的 404 才算终态，避免升级期旧服务端缺端点
+        被误判成「任务没了」而杀掉健康任务。
+        """
+        if status != 404:
+            return False
+        _text = text or ""
+        try:
+            import json as _json
+            data = _json.loads(_text)
+        except ValueError:
+            return '"detail":"not found"' in _text.replace(" ", "")
+        if isinstance(data, dict):
+            # 区分大小写比较：task_access 是 "not found"，Starlette 是 "Not Found"
+            return data.get("detail") == "not found"
+        return False
+
+    @staticmethod
     def _is_uid_stale(data, text: str) -> bool:
         """body 带明确错误码 UNKNOWN_ENGINE_UID = 服务端支持 v2 但 uid 已漂移。"""
         if isinstance(data, dict):
@@ -360,7 +399,14 @@ class RuntimeClient:
                     if resp.status in (408, 429) or resp.status >= 500:
                         raise RetryableError(f"http {resp.status}")
                     if resp.status == 404 and "runtime" in path:
-                        raise RuntimeGoneError(path)
+                        # 保留 body：任务级归属校验拒绝（Issue #4422）与「端点不存在/
+                        # 服务端重启」都是 404，只有 body 能区分终态与「下轮再查」。
+                        _404txt = ""
+                        try:
+                            _404txt = (await resp.text())[:200]
+                        except Exception as _e:  # noqa: BLE001 - best effort, falls back to "unknown"
+                            log.debug(f"runtime 404 body read failed: {_e}")
+                        raise RuntimeGoneError(path, _404txt)
                     if resp.status == 401:
                         txt = (await resp.text())[:200]
                         log.warning(f"RuntimeClient {method} {path} -> 401 (credential revoked): {txt}")
@@ -382,9 +428,9 @@ class RuntimeClient:
                         return {}
             except CredentialRevokedError:
                 raise  # 凭据失效不重试，直接上抛——调用方决定退出
-            except RuntimeGoneError:
+            except RuntimeGoneError as _rge:
                 log.warning(f"runtime_gone: {path}, clearing and re-registering")
-                _record(404, "runtime gone")
+                _record(404, getattr(_rge, "text", "") or "runtime gone")
                 return None  # 调用方处理重注册
             except RetryableError:
                 if attempt >= retries or (_budget > 0 and _monotonic() - _started >= _budget):
@@ -975,11 +1021,18 @@ class RuntimeClient:
                 # 不得返回 {} 冒充成功（原缺陷根因，Issue #975）
                 if 400 <= _status < 500 and _status not in NON_BATCH_4XX_STATUSES:
                     raise ReportBatchError(_status, _err.get("text") or "")
+                # 任务级归属拒绝（404 {"detail":"not found"}）= 任务已不存在/已被接管：
+                # 立刻按终态返回 None，停止本次上报与后续 flush。历史缺陷：这里把它当
+                # 「网络错误」返回 {}，调用方保留批次下个窗口重投，造成幽灵会话无限重试。
+                if self._is_task_scoped_404(_status, _err.get("text") or ""):
+                    log.warning(f"report_messages: task {task_id} no longer ours/gone (404), "
+                                f"returning None to stop reporting")
+                    return None
                 # 其余（网络错误/重试耗尽/404 runtime gone）：查一次任务状态区分终态
                 try:
-                    state = await self._request("GET", f"/api/runtime/tasks/{task_id}/state", retries=1)
-                    if state and state.get("status") in ("failed", "cancelled", "completed"):
-                        log.info(f"report_messages: task {task_id} is {state.get('status')} on server, returning None")
+                    _state = await self.get_task_state(task_id)
+                    if _state in ("failed", "cancelled", "completed", TASK_NOT_FOUND):
+                        log.info(f"report_messages: task {task_id} is {_state} on server, returning None")
                         return None  # task truly terminated
                 except CredentialRevokedError:
                     raise  # 401 二次确认也吊销——上抛让执行中止
@@ -1076,11 +1129,26 @@ class RuntimeClient:
         hang 住时永远不执行 → sid 永久泄漏。主循环定期调本方法查 active_tasks
         里的 task 是否已在服务端终态（failed/cancelled/completed/not_found），
         是则主动清理 active_sessions。
+
+        **三态返回（不能只回状态串或空串）**：
+        - 具体状态（queued/running/completed/failed/cancelled …）；
+        - ``TASK_NOT_FOUND``：服务端任务级归属校验拒绝（404 {"detail":"not found"}）
+          ——**终态语义**，调用方必须清理本地会话并杀掉残留引擎进程；
+        - ``""``：网络错误/重试耗尽，本轮拿不到结论——调用方跳过，下轮再查，
+          绝不能当终态（服务重启期间误杀正在跑的任务）。
+
+        历史缺陷：404 被归入「查询失败」返回空串，两个看门狗都走「下轮再查」分支，
+        幽灵会话永远不会被清理 → 每 0.5s 重投一次已不归自己的任务（2026-12-03 404 风暴）。
         """
-        data = await self._request("GET", f"/api/runtime/tasks/{task_id}/state", retries=1)
-        if not data:
-            return ""
-        return data.get("status") or ""
+        _sink: dict = {}
+        data = await self._request("GET", f"/api/runtime/tasks/{task_id}/state",
+                                   retries=1, error_sink=_sink)
+        if data:
+            return data.get("status") or ""
+        _err = _sink or getattr(self, "last_http_error", None) or {}
+        if self._is_task_scoped_404(int(_err.get("status") or 0), _err.get("text") or ""):
+            return TASK_NOT_FOUND
+        return ""
 
     async def recover_orphans(self, runtime_id: int, active_task_ids: list[str] | None = None) -> dict:
         """清理该 runtime 遗留任务（Issue #1750：可携带 worker 自报活跃白名单）。
