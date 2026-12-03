@@ -4867,6 +4867,10 @@ def inject_git_write_context(task: dict, env: dict, prompt: str,
             f"{_degrade_hint} "
             "grape git config/fetch/commit/push stay unavailable until a writable git "
             "directory is available; write-type work must follow the degradation path above. "
+            "Do NOT retry git add/commit/fetch/push in this read-only worktree: every write "
+            "attempt fails with EROFS, and retries waste the session without changing the "
+            "mount semantics. Issue #5492: switch to the provided writable target (delivery "
+            "clone if present) and perform git writes there exactly once. "
             "Machine-readable context: GRAPE_GIT_WRITABLE=false, GRAPE_GIT_READONLY=true.\n"
         )
         block += _fb_block
