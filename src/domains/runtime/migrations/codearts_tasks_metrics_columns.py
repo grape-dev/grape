@@ -73,13 +73,3 @@ def verify_codearts_tasks_metrics_columns(conn=None) -> None:
             f"（不盖章，下次启动重试）")
     log.info(f"202612030001 post_check 通过：{TABLE} codearts tasks 指标列齐全"
              f"（{len(COLUMNS)} 列）")
-
-
-MIGRATION = {
-    "version": "202612030001",
-    "name": "issue5370-codearts-tasks-metrics-columns",
-    "kind": "safe",
-    "fn": add_codearts_tasks_metrics_columns,
-    "domains": ("runtime",),
-    "post_check": verify_codearts_tasks_metrics_columns,
-}

@@ -30,7 +30,12 @@ try:
 except Exception:  # pragma: no cover - worker 包路径
     from src.domains.insight.observability import Gauge  # noqa: F401  (no-op 桩)
 
-from src.domains.insight.observability import tmp_usage as _tmp
+# 节点序列的时效判定与摘除逻辑收敛在 observability.node_series（单一真源；
+# 第 5 轮 QA CS1-14/CS1-20：不再跨模块私用 tmp_usage 的实现）。
+from src.domains.insight.observability.node_series import (
+    drop_node_series as _drop_node_series_shared,
+    last_seen_stale as _last_seen_stale,
+)
 
 _local_dirs_gauge = None
 _local_bytes_gauge = None
@@ -85,15 +90,8 @@ def collect_codearts_tasks_metrics() -> None:
 
 
 def _drop_node_series(host: str) -> None:
-    """摘掉某 host 的节点序列（不存在/无 remove 时静默）。"""
-    for _gauge in (_node_dirs_gauge, _node_bytes_gauge):
-        _remove = getattr(_gauge, "remove", None)
-        if _remove is None:
-            continue
-        try:
-            _remove(host)
-        except Exception:
-            continue
+    """摘掉某 host 的节点序列（实现收敛在 observability.node_series）。"""
+    _drop_node_series_shared((_node_dirs_gauge, _node_bytes_gauge), host)
 
 
 def _collect_node_metrics() -> None:
@@ -111,7 +109,7 @@ def _collect_node_metrics() -> None:
         values = list(row) + [None] * 5
         device_name, name, dirs, bytes_val, last_seen = values[:5]
         host = str(device_name or name or "unknown")
-        if _tmp._last_seen_stale(last_seen):
+        if _last_seen_stale(last_seen):
             continue
         try:
             rank = float(bytes_val or 0)

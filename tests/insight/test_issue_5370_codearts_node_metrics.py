@@ -65,23 +65,31 @@ def test_node_series_are_exposed_in_metrics_payload():
 
 
 def test_stale_host_is_not_exported(monkeypatch):
-    """worker 失联节点不再暴露序列，避免告警永久挂住（口径同 #4445 QA 教训）。"""
-    from datetime import datetime, timedelta, timezone
+    """worker 失联节点不再暴露序列，避免告警永久挂住（口径同 #4445 QA 教训）。
 
+    第 5 轮 QA CS8-03：不用 ``labels(host=...)`` 取值判——对不存在的 host 调
+    ``labels()`` 反而会新建序列，断言恒绿；改为对 /metrics 文本断言。
+    """
+    pytest.importorskip("prometheus_client")
+    from datetime import datetime, timedelta, timezone
+    from prometheus_client import generate_latest
+
+    from src.domains.insight import observability as obs
     from src.domains.runtime import public as rt_public
 
     fresh = (datetime.now(timezone.utc) - timedelta(seconds=30)).isoformat()
     stale = (datetime.now(timezone.utc) - timedelta(hours=6)).isoformat()
     rows = [
-        ("nodeLive", "worker", 51, 10 * 1024 * 1024 * 1024, fresh),
-        ("nodeGone", "worker", 99, 30 * 1024 * 1024 * 1024, stale),
+        ("nodeLive5", "worker", 51, 10 * 1024 * 1024 * 1024, fresh),
+        ("nodeGone5", "worker", 99, 30 * 1024 * 1024 * 1024, stale),
     ]
     monkeypatch.setattr(rt_public, "read_all_any", lambda _name: rows)
 
     codearts_tasks._collect_node_metrics()
 
-    assert codearts_tasks._node_dirs_gauge.labels(host="nodeLive")._value.get() == 51
-    codearts_tasks._node_dirs_gauge.labels(host="nodeGone")._value.get()  # 无该 host 序列，不抛
+    body = generate_latest(obs.registry).decode("utf-8", "replace")
+    assert 'host="nodeLive5"' in body
+    assert 'host="nodeGone5"' not in body
 
 
 def test_disappeared_host_series_removed(monkeypatch):

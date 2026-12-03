@@ -119,11 +119,19 @@ jobs:
         # 「拒绝写 ∧ 无 git 改动」判非成功（worker/direct 两条收尾路径）。
         # PR #2879 QA 整改新增：direct 收尾门禁（PR 订阅豁免 / 零产出改判 / 探测失败第三态）
         # 用例在独立文件（带隔离 DB 与 direct harness），与上面三套分开跑避免 env 串扰。
+        # 第 5 轮 CS8-02：第 4 轮新增的 4 个用例文件 + 心跳写侧行为用例此前只在本地跑
+        # （CI 显式清单制，#2092/#2856 同款 Required）——本步并入：迁移列、告警契约、
+        # 控制面节点指标采样、平台物化过滤、心跳「携带才写 / None 不覆盖」。
         run: |
           python -m pytest -q tests/runtime/test_issue_5370_codearts_wrapper_provision.py \
                             tests/runtime/test_issue_5370_codearts_sweep.py \
                             tests/runtime/test_issue_5370_write_denied.py
           python -m pytest -q tests/runtime/test_issue_5370_direct_gate.py
+          python -m pytest -q tests/api/test_issue_5370_codearts_metrics_columns.py \
+                            tests/api/test_issue_5370_codearts_heartbeat_write.py \
+                            tests/deploy/test_issue_5370_codearts_alerts.py \
+                            tests/insight/test_issue_5370_codearts_node_metrics.py \
+                            tests/runtime/test_issue_5370_delivery_platform_artifacts.py
       - name: Faro disconnect + global handler regression (issue #4248)
         # Issue #4248：客户端中断 → 499、全局兜底日志带异常类名、handler 单一来源。
         # 纳入 CI 才能让 PR 描述的用例计数可复算（新用例不能只跑在本地）。

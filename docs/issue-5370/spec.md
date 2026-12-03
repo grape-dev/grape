@@ -23,7 +23,7 @@
 | 固化 | `scripts/install-worker.sh`（5.8b）、`scripts/start-worker.sh`、生成的 worker 启动脚本、`deploy/systemd/grape-worker-server.service` 的 `ExecStartPre` | 全部复用同一函数（单一实现） |
 | 失效可见 | `src/domains/runtime/engine/codearts.py::probe_wrapper_kernel_data_dir` + `agent.py` | 任务启动前静态校验；命中无条件 export → `log.error` + `grape_codearts_data_dir_overridden_total` + 任务上下文标注 `codearts_data_dir_overridden` |
 | 零产出判非成功 | `delivery_verify.py::detect_codearts_write_denied` + `service.complete_task` / `direct_executor` | 拒绝写证据 ∧ 无 git 改动/commit → `failed` + 原因码 `codearts_write_denied`（复用 #4440 fail-closed 结构） |
-| 残留回收 | `src/domains/runtime/engine/cleanup.py::_sweep_codearts_task_dirs` | mtime TTL 3 天（`SWEEPER_CODEARTS_TASKS_TTL_DAYS`）+ 活跃任务豁免 + 探测故障 fail-closed；指标 `grape_codearts_tasks_residual_dirs` / `_bytes` |
+| 残留回收 | `src/domains/runtime/engine/cleanup.py::_sweep_codearts_task_dirs` | mtime TTL 3 天（`SWEEPER_CODEARTS_TASKS_TTL_DAYS`）+ 活跃任务豁免 + 探测故障 fail-closed；指标通路（worker 最小依赖无 prometheus_client、无 /metrics）：worker 快照 → 心跳落 `runtime_credentials.codearts_tasks_residual_*` → 控制面按 host 采样导出 `grape_node_codearts_tasks_residual_dirs/_bytes{host}`（告警 `GrapeCodeartsTasksResidualHigh` 用该 node 序列） |
 | 告警 | `deploy/alerts.yml` | `GrapeCodeartsTasksResidualHigh`（>50 个 或 >20GiB，warning，15m） |
 | 回滚 | `CODEARTS_PER_TASK_DATA=0` | 平台不注入 per-task 目录、provisioning no-op，回落宿主机 cli-data |
 
