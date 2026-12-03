@@ -3575,10 +3575,10 @@ def list_repo_issues(owner: str, repo: str,
     # 旁路。未核验（vcs_checked_at 空）不进过滤——fail-open 不隐藏。
     if not include_deleted:
         clauses.append("NOT (vcs_exists=0 AND vcs_checked_at IS NOT NULL AND vcs_checked_at!='')")
-    if status:
-        clauses.append("status=?")
-        params.append(status)
     # Issue #926：多状态服务端过滤（白名单校验，防注入）
+    # M-1 整改（PR #2871）：互斥判定在构造期完成——statuses 合法则只压 IN 子句、忽略单
+    # status，否则只压单 status。此前两条条件按 SQL AND 叠加，双参数同给时取交集
+    # （实测恒空 total=0），与契约「statuses 优先」及 PR 伪卡片口径都矛盾。
     statuses_set = set()
     if statuses:
         _allowed = {"active", "processing", "awaiting_input", "pending_review", "completed", "cancelled", "failed"}
@@ -3590,6 +3590,9 @@ def list_repo_issues(owner: str, repo: str,
                 "code": 400, "message": "statuses 参数不含任何合法状态值（active/processing/awaiting_input/pending_review/completed/cancelled/failed）"})
         clauses.append(f"status IN ({','.join('?' * len(statuses_set))})")
         params.extend(sorted(statuses_set))
+    elif status:
+        clauses.append("status=?")
+        params.append(status)
     # Issue #926：q 搜索（标题/编号子串，大小写不敏感）
     if q:
         clauses.append("(LOWER(title) LIKE ? OR CAST(issue_number AS TEXT) LIKE ?)")

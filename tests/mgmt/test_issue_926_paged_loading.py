@@ -139,6 +139,24 @@ class TestIssue926PagedLoading:
                     == {it["issue_number"] for it in d_sts["issues"]}), (
                 f"--status {status} 与 --statuses {status} 返回集合不一致")
 
+    def test_status_and_statuses_both_given_statuses_wins(self):
+        """M-1 整改（PR #2871）：双参数同给时按契约以 statuses 为准（互斥，不取交集）。
+
+        回归场景：`status=cancelled&statuses=completed` 旧实现把两个条件按 SQL AND
+        叠加 → 恒空集合 total=0、无告警，与契约「statuses 优先」和 PR 伪卡片口径
+        都不一致。本用例锁死「双参数结果 == 仅 statuses 结果」，且 PR 卡同口径。
+        """
+        self._mk_many(6800, 3, "cancelled")
+        self._mk_many(6810, 2, "completed")
+        self._mk_pr_events([51], status="completed")
+        only_sts = self._get("?mode=time&per_page=50&statuses=completed").json()
+        both = self._get("?mode=time&per_page=50&status=cancelled&statuses=completed").json()
+        assert both["total"] == only_sts["total"] and both["total"] > 0, (
+            f"双参数取交集了：both.total={both['total']} only_statuses.total={only_sts['total']}")
+        assert ({it["issue_number"] for it in both["issues"]}
+                == {it["issue_number"] for it in only_sts["issues"]})
+        assert all(it["status"] == "completed" for it in both["issues"])
+
     def test_paged_attachments_slimmed(self):
         self._mk_many(6300, 3, "processing")
         d = self._get("?mode=time&per_page=2&page=1").json()

@@ -65,7 +65,9 @@
 >
 > **Issue #4923：`status` 精确过滤语义**——单值 `status` 为 `issue.status` 精确匹配，
 > completed/failed/cancelled 各自独立、**不再归并为终态桶**；同一过滤同时作用于并入的
-> PR 伪卡片，故 `status=<x>` 与 `statuses=<x>` 返回集合一致（`statuses` 优先）。
+> PR 伪卡片，故 `status=<x>` 与 `statuses=<x>` 返回集合一致（`statuses` 优先：两者同时
+> 给出时 `status` 被忽略，**不取交集**——`status=cancelled&statuses=completed` 等价于
+> `statuses=completed`）。
 >
 > **Issue #995：VCS 存在性过滤**——服务端按 provider（`gitcode:`/`github:` 分别对齐）批量拉取 VCS issue 编号
 > （进程内 TTL 缓存 300s）并回写 `issue.vcs_exists`，默认隐藏 `vcs_exists=0`（VCS 侧 404）的卡片；
