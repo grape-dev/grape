@@ -298,9 +298,23 @@ class TestPluginNegotiation:
         assert request["source_task"] == "#1090"
         assert request["channel"] == "confirmation_card"
 
-    def test_submit_degrades_without_market_api(self):
-        """B3/市场服务端未合入（契约模块缺失）→ 降级 comment 通道、不抛异常。"""
+    def test_submit_uses_unified_queue_without_market_api(self):
+        """B3/市场服务端未合入（契约模块缺失）→ 入统一确认队列（#5490 已补建表）。"""
         from src.domains.runtime.engine import plugin_negotiation
+        request = {"type": "plugin_install_request", "items": [{"name": "@huawei/obs"}],
+                   "source_task": "#1090", "channel": "confirmation_card"}
+        result = plugin_negotiation.submit_install_request(request)
+        assert result["submitted"] is True
+        assert result["channel"] == "unified_queue"
+        assert "@huawei/obs" in result["queued"]
+        assert result["request"] == request
+
+    def test_submit_degrades_to_comment_when_queue_unavailable(self, monkeypatch):
+        """队列也未就绪/写入失败 → 降级 comment 通道、不抛异常。"""
+        from src.domains.runtime.engine import plugin_negotiation
+        monkeypatch.setattr(
+            plugin_negotiation, "_enqueue_unified_queue",
+            lambda *a, **k: {"ok": False, "queued": [], "deduped": []})
         request = {"type": "plugin_install_request", "items": [{"name": "@huawei/obs"}],
                    "source_task": "#1090", "channel": "confirmation_card"}
         result = plugin_negotiation.submit_install_request(request)
