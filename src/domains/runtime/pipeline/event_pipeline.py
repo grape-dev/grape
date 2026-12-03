@@ -3292,9 +3292,9 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
         # issue_opened 刻意不在集合内——入口补判把 status_changed 提级成 issue_opened 后，
         # bot 建单仍要走场景推荐。
         if _should_skip_self_loop(event_type, _is_bot_actor):
-            # Issue #4965：owner 受控清除重派对同一被拦事件一次性放行，打破
-            # 「清除等重派成功、重派等清除标记」死锁。
-            if _self_loop_clear_bypass_allows(evt, repo_key, event_type):
+            # Issue #4965：owner 受控清除重派的一次性放行只覆盖评论族；
+            # 状态变更族（issue_updated / issue_closed）仍直接拦截。
+            if event_type in _COMMENT_EVENT_TYPES and _self_loop_clear_bypass_allows(evt, repo_key, event_type):
                 log.info(f"Pipeline: self-loop guard bypassed for authorized clear redispatch "
                          f"(actor={actor}, repo={repo_key})")
             else:
