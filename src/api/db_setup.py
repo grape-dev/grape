@@ -9694,6 +9694,20 @@ from src.domains.runtime.migrations.ensure_pr_review_dedupe_guard_table import (
     MIGRATION as _M_PR_REVIEW_DEDUPE_GUARD,
 )
 register_migration(**_M_PR_REVIEW_DEDUPE_GUARD)
+# Issue #5490：agent_runtimes.desired_plugins 纳入新装库结构 + 缺件安装队列
+# plugin_install_requests 建表（存量库此前无该表，入队异常被吞 → 队列恒不可用）。
+from src.domains.runtime.migrations.plugin_desired_plugins_and_install_queue import (
+    _ensure_desired_plugins_and_queue as _fn_issue5490_plugin_queue,
+    _verify_desired_plugins_and_queue as _postcheck_issue5490_plugin_queue,
+)
+register_migration(
+    version="202612040001",
+    name="issue5490-desired-plugins-and-install-queue",
+    kind="safe",
+    domains=("runtime",),
+    fn=_fn_issue5490_plugin_queue,
+    post_check=_postcheck_issue5490_plugin_queue,
+)
 # Issue #4909：A2A 派发 fingerprint 幂等台账表。注册式建表（同 #4385 判例：
 # 只进冻结老轨 _NEW_TABLES 对存量库无效 → 并发去重静默失效）。
 from src.domains.runtime.migrations.a2a_dispatch_fingerprint import (

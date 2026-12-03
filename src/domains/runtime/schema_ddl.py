@@ -171,6 +171,9 @@ CREATE TABLE IF NOT EXISTS agent_runtimes (
     scope TEXT DEFAULT 'global',
     owner_id TEXT DEFAULT '',
     local_skills TEXT DEFAULT '[]',
+    -- Issue #1089 挂点④ / #5490：控制台声明的期望插件（JSON 数组），可编辑写入；
+    -- 与角色标签种子默认在详情/注册响应合并下发（resolver.desired_plugins_for_tags）。
+    desired_plugins TEXT DEFAULT '[]',
     pending_skill_scan INTEGER DEFAULT 0,
     skill_scan_result TEXT DEFAULT '',
     agent_tags TEXT DEFAULT '[]',
@@ -805,5 +808,24 @@ CREATE TABLE IF NOT EXISTS grape_t_event_agent_logs_backup (
     agent_logs MEDIUMTEXT,
     created_at VARCHAR(64) DEFAULT '',
     PRIMARY KEY (event_seq)
+)
+"""
+
+# Issue #5490：缺件插件请求的统一确认队列（B3 契约 / #1089 挂点）。
+# `plugin_negotiation._enqueue_unified_queue` 已 INSERT，此前 schema 无该表 →
+# 每次入队异常被吞成 comment 通道降级。列形态与既有测试/INSERT 逐字对齐；
+# 归属 runtime 域（queue 由 runtime 侧 owner_db("runtime") 读写）。
+_PLUGIN_INSTALL_REQUESTS_DDL = """
+CREATE TABLE IF NOT EXISTS plugin_install_requests (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    plugin_name TEXT NOT NULL,
+    version     TEXT DEFAULT '',
+    source      TEXT DEFAULT 'skill_ref',
+    runtime_id  INTEGER DEFAULT 0,
+    repo_key    TEXT DEFAULT '',
+    agent_type  TEXT DEFAULT '',
+    status      TEXT DEFAULT 'queued',
+    created_at  TEXT DEFAULT (datetime('now')),
+    updated_at  TEXT DEFAULT (datetime('now'))
 )
 """

@@ -277,6 +277,43 @@ def uninstall_plugin(name: str) -> dict:
             "kept_skill_names": sorted(protected)}
 
 
+_PLUGIN_STATUSES = ("installed", "disabled")
+
+
+def set_plugin_status(name: str, status: str) -> dict:
+    """启停插件（Issue #5490）：只改安装注册表 status，不删行、不卸载。
+
+    - `installed` ↔ `disabled` 可逆状态机；重复设置同值幂等（changed=False）；
+    - 非法状态/插件不存在 → `{"ok": False, "errors": [...]}`；
+    - 状态变化后清能力清单缓存，避免任务 prompt 仍注入已停用插件（下次下发生效）。
+    """
+    if status not in _PLUGIN_STATUSES:
+        return {"ok": False, "errors": [f"非法插件状态: {status}（允许 installed/disabled）"]}
+    if db is None:
+        return {"ok": False, "errors": ["插件注册表不可用"]}
+    now = datetime.now(timezone.utc).isoformat()
+    with db_lock:
+        c = db.cursor()
+        row = c.execute(
+            "SELECT id, status FROM grape_t_plugin_registry WHERE name=?", (name,)).fetchone()
+        if not row:
+            return {"ok": False, "errors": [f"插件不存在: {name}"]}
+        changed = (row[1] or "installed") != status
+        if changed:
+            c.execute(
+                "UPDATE grape_t_plugin_registry SET status=?, updated_at=? WHERE id=?",
+                (status, now, row[0]))
+            db.commit()
+    if changed:
+        try:
+            from src.domains.runtime.engine.plugin_state import invalidate_plugin_cache
+            invalidate_plugin_cache()
+        except Exception:  # pragma: no cover - worker 独立进程无能力缓存
+            pass
+        log.info(f"plugin status changed: {name} -> {status}")
+    return {"ok": True, "name": name, "status": status, "changed": changed}
+
+
 def get_plugin(name: str) -> dict | None:
     """按名称查插件（含解析后的 credentials / bundled_skills）。"""
     with db_lock:

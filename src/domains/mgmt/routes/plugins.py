@@ -1400,6 +1400,20 @@ class PluginInstallBody(BaseModel):
     name: str = ""
 
 
+class PluginStatusBody(BaseModel):
+    """启停插件（Issue #5490）：installed ↔ disabled，不卸载。"""
+    status: str = ""
+
+
+class PluginInstallRequestCreateBody(BaseModel):
+    """控制台缺件请求安装（Issue #5490）：整体落队，按名去重。"""
+    plugins: list[str] = []
+    reason: str = ""
+    repo_key: str = ""
+    agent_type: str = ""
+    runtime_id: int = 0
+
+
 @router.get("/installed", operation_id="plugins_runtime_list", summary="List plugins",
             description="Lists installed plugins (plugin.json manifests registered server-side, #1089).")
 def list_runtime_plugins_api(user: dict = Depends(require_org_member)):
@@ -1429,6 +1443,69 @@ def runtime_plugins_agent_defaults_api(user: dict = Depends(require_org_member))
     except Exception:
         types = []
     return {"defaults": [{"agent_type": t, "plugins": get_agent_plugins(t)} for t in types]}
+
+
+# ═══ Issue #5490：缺件请求安装队列（console 入口）+ 插件启停 ═══
+# 这些固定路径必须注册在 `GET /{name}` 之前，否则会被当作插件名匹配。
+
+@router.get("/install-requests", operation_id="plugins_install_requests_list",
+            summary="List plugin install requests",
+            description=("Issue #5490: reads the unified plugin install queue "
+                         "(`plugin_install_requests`) for console queue-state rendering. "
+                         "Filters by repo_key/runtime_id/plugin_name; newest first."))
+def list_plugin_install_requests_api(repo_key: str = "", runtime_id: int = 0,
+                                     plugin_name: str = "",
+                                     user: dict = Depends(require_org_member)):
+    from src.domains.runtime.engine.plugin_negotiation import list_install_requests
+    rows = list_install_requests(repo_key=repo_key, runtime_id=runtime_id,
+                                 plugin_name=plugin_name)
+    return {"requests": rows, "total": len(rows)}
+
+
+@router.post("/install-requests", operation_id="plugins_install_requests_create",
+             summary="Enqueue plugin install requests",
+             description=("Issue #5490: console 'request install' for desired-but-missing "
+                          "plugins. Enqueues into the unified confirmation queue "
+                          "(source=console, idempotent per plugin/repo/source); never blocks "
+                          "the console path when the queue is unavailable."))
+def create_plugin_install_request_api(body: PluginInstallRequestCreateBody,
+                                      user: dict = Depends(require_org_member)):
+    from src.domains.runtime.engine.plugin_negotiation import (
+        build_install_request, submit_install_request)
+    names = []
+    for raw in body.plugins or []:
+        name = str(raw or "").strip()
+        if name and name not in names:
+            names.append(name)
+    report = {"missing": [{"name": n, "reason": body.reason or "requested from console"}
+                          for n in names], "task_ref": f"console:{body.runtime_id or 0}"}
+    request = build_install_request(report, task_ref=f"console:{body.runtime_id or 0}")
+    out = submit_install_request(request, repo_key=body.repo_key,
+                                 agent_type=body.agent_type, runtime_id=body.runtime_id,
+                                 source="console")
+    if out.get("submitted"):
+        _audit_write("plugin_install_request", user, plugins=",".join(names),
+                     channel=out.get("channel", ""))
+    return {"queued": out.get("queued", []), "deduped": out.get("deduped", []),
+            "submitted": bool(out.get("submitted")), "channel": out.get("channel", "")}
+
+
+@router.put("/{name}/status", operation_id="plugins_runtime_status",
+            summary="Enable/disable installed plugin",
+            description=("Issue #5490: installed <-> disabled state machine on "
+                         "grape_t_plugin_registry; disabling keeps the row and does not "
+                         "uninstall. Disabled plugins are filtered out of the capability "
+                         "injection chain until re-enabled."))
+def set_runtime_plugin_status_api(name: str, body: PluginStatusBody,
+                                  user: dict = Depends(require_no_session_token)):
+    from src.domains.mgmt.plugins.registry import set_plugin_status
+    out = set_plugin_status(name, (body.status or "").strip())
+    if not out.get("ok"):
+        raise HTTPException(status_code=400, detail={
+            "code": 400, "message": "; ".join(out.get("errors") or ["插件状态更新失败"])})
+    if out.get("changed"):
+        _audit_write("plugin_status", user, plugin=name, status=out.get("status", ""))
+    return out
 
 
 @router.get("/{name}", operation_id="plugins_runtime_detail", summary="Plugin detail",

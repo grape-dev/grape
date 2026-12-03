@@ -96,16 +96,19 @@ def build_install_request(report: dict, task_ref: str = "") -> dict:
 
 
 def _enqueue_unified_queue(request: dict, repo_key: str = "", agent_type: str = "",
-                           runtime_id: int = 0) -> dict:
+                           runtime_id: int = 0, source: str = "agent_report") -> dict:
     """入 #1089 统一确认队列 plugin_install_requests（B3 确认单落地队列）。
 
-    - source='agent_report'（D1-a 口径，与 skill_ref/console/scene 并列来源）；
+    - source：agent_report（D1-a Agent 主动上报）/ console（#5490 控制台请求安装）；
     - 幂等：同插件同来源同作用域已存在 queued 请求 → deduped，不重复入队；
-    - 表未就绪（#1089 未合入）/写库异常 → {"ok": False}，由调用方继续降级。
+    - 表未就绪/写库异常 → {"ok": False}，由调用方继续降级。
+    - 队列归属 runtime 域（迁移 202612040001 建表），读写统一走
+      `db_pair("runtime")`，保证 mgmt 路由/worker 进程都落到 owner 库。
     """
     queued, deduped = [], []
     try:
-        from src.kernel.session_manager import db, db_lock
+        from src.kernel.owner_db import db_pair
+        db, db_lock = db_pair("runtime")
         with db_lock:
             c = db.cursor()
             for it in (request or {}).get("items", []):
@@ -116,8 +119,8 @@ def _enqueue_unified_queue(request: dict, repo_key: str = "", agent_type: str = 
                     continue
                 dup = c.execute(
                     "SELECT 1 FROM plugin_install_requests WHERE plugin_name=? "
-                    "AND source='agent_report' AND repo_key=? AND status='queued' LIMIT 1",
-                    (name, repo_key or "")).fetchone()
+                    "AND source=? AND repo_key=? AND status='queued' LIMIT 1",
+                    (name, source, repo_key or "")).fetchone()
                 if dup:
                     deduped.append(name)
                     continue
@@ -125,7 +128,7 @@ def _enqueue_unified_queue(request: dict, repo_key: str = "", agent_type: str = 
                     "INSERT INTO plugin_install_requests "
                     "(plugin_name, version, source, runtime_id, repo_key, agent_type, status) "
                     "VALUES (?,?,?,?,?,?,'queued')",
-                    (name, str(it.get("version", "") or ""), "agent_report",
+                    (name, str(it.get("version", "") or ""), source,
                      runtime_id or 0, repo_key or "", agent_type or ""))
                 queued.append(name)
             db.commit()
@@ -136,15 +139,52 @@ def _enqueue_unified_queue(request: dict, repo_key: str = "", agent_type: str = 
     return {"ok": True, "queued": queued, "deduped": deduped}
 
 
+def list_install_requests(runtime_id: int = 0, repo_key: str = "",
+                          plugin_name: str = "", limit: int = 200) -> list[dict]:
+    """读取缺件安装队列（控制台排队态渲染 / 排障；Issue #5490）。
+
+    支持按 runtime_id / repo_key / plugin_name 过滤，最新在前；表未就绪或
+    读取异常 → []（降级先行，不影响页面其余数据）。
+    """
+    try:
+        from src.kernel.owner_db import db_pair
+        db, _db_lock = db_pair("runtime")
+        where, params = [], []
+        if runtime_id:
+            where.append("runtime_id=?")
+            params.append(int(runtime_id))
+        if repo_key:
+            where.append("repo_key=?")
+            params.append(repo_key)
+        if plugin_name:
+            where.append("plugin_name=?")
+            params.append(plugin_name)
+        sql = ("SELECT plugin_name, version, source, runtime_id, repo_key, agent_type, "
+               "status, created_at, updated_at FROM plugin_install_requests")
+        if where:
+            sql += " WHERE " + " AND ".join(where)
+        sql += " ORDER BY id DESC LIMIT ?"
+        params.append(max(1, min(int(limit or 200), 500)))
+        # 单条只读查询不持 db_lock（避免请求路径排队）
+        rows = db.cursor().execute(sql, tuple(params)).fetchall()
+        return [{
+            "plugin_name": r[0], "version": r[1] or "", "source": r[2] or "",
+            "runtime_id": r[3] or 0, "repo_key": r[4] or "", "agent_type": r[5] or "",
+            "status": r[6] or "queued", "created_at": r[7] or "", "updated_at": r[8] or "",
+        } for r in rows]
+    except Exception:
+        return []
+
+
 def submit_install_request(request: dict, repo_key: str = "", agent_type: str = "",
-                           runtime_id: int = 0) -> dict:
+                           runtime_id: int = 0, source: str = "agent_report") -> dict:
     """提交补装请求（契约对接 + 降级先行，绝不抛异常）。
 
     提交源链（命中即返回）：
     1. B3 市场服务端契约：src.api.plugin_market.create_plugin_install_request(request)
        （B1/B3 合入后提供；返回统一确认单引用 dict）→ channel=confirmation_card；
-    2. #1089 统一确认队列：plugin_install_requests 入队（source=agent_report，
-       幂等去重）→ channel=unified_queue；
+    2. #1089 统一确认队列：plugin_install_requests 入队（source 可指定，幂等去重）
+       → channel=unified_queue；
     3. 均未就绪/失败 → 降级 comment 通道：
        {"submitted": False, "channel": "comment", "reason": ..., "request": ...}
        Agent 将协商文本回帖/写入报告，用户确认后走补装——不阻塞核心链路。
@@ -161,7 +201,7 @@ def submit_install_request(request: dict, repo_key: str = "", agent_type: str = 
         logger.debug("plugin_market create_plugin_install_request failed, "
                      "degrading to next source: %s", exc, exc_info=True)
     enq = _enqueue_unified_queue(request, repo_key=repo_key, agent_type=agent_type,
-                                 runtime_id=runtime_id)
+                                 runtime_id=runtime_id, source=source)
     if enq.get("ok"):
         return {"submitted": True, "channel": "unified_queue",
                 "queued": enq.get("queued", []), "deduped": enq.get("deduped", []),

@@ -148,6 +148,23 @@ def _read_registry_plugins() -> list:
         return []
 
 
+def _read_disabled_plugin_names() -> set:
+    """读取安装注册表中被停用的插件名（Issue #5490 单点过滤 disabled）。
+
+    注册表 `status='disabled'` = 已安装但停用（不卸载）；能力注入链必须在
+    所有来源（B5 物化/引擎自报/注册表/场景声明）统一剔除。读取失败 → 空集
+    （降级先行，不阻塞任务下发）。
+    """
+    try:
+        from src.kernel.session_manager import db
+        # 单条只读查询不持 db_lock（避免请求路径排队；与 owner_db 读侧约定一致）
+        rows = db.cursor().execute(
+            "SELECT name FROM grape_t_plugin_registry WHERE status='disabled'").fetchall()
+        return {r[0] for r in rows if r and r[0]}
+    except Exception:
+        return set()
+
+
 def get_installed_plugins(repo_key: str = "", runtime_id: int = 0) -> list:
     """读取已安装插件清单（源链：B5 物化表 → 绑定引擎自报 → 注册表 → 降级空）。
 
@@ -155,7 +172,13 @@ def get_installed_plugins(repo_key: str = "", runtime_id: int = 0) -> list:
     - 绑定引擎（runtime_id>0）自报可读 → 该行即事实源（空清单也权威）；
     - 其余（广播/行缺失/自报损坏）→ plugin 注册表 installed 兜底；
     - 全部不可用 → []，不抛异常不阻塞。
+    - Issue #5490：所有来源统一剔除注册表 `status='disabled'` 的插件（停用不卸载）。
     """
+    disabled = _read_disabled_plugin_names()
+
+    def _drop_disabled(items):
+        return [x for x in items if x and x.get("name") not in disabled]
+
     # ① B5 物化表（契约形态一）：表存在且有匹配行即采用；表存在但无行 → 继续源链
     try:
         from src.kernel.session_manager import db, db_lock
@@ -176,7 +199,7 @@ def get_installed_plugins(repo_key: str = "", runtime_id: int = 0) -> list:
             sql += " ORDER BY id LIMIT ?"
             _params.append(PLUGIN_LIST_MAX)
             rows = c.execute(sql, tuple(_params)).fetchall()
-        items = [x for x in (_normalize_installed_row(r, columns) for r in rows) if x]
+        items = _drop_disabled([x for x in (_normalize_installed_row(r, columns) for r in rows) if x])
         if items:
             return items[:PLUGIN_LIST_MAX]
     except Exception:
@@ -202,11 +225,11 @@ def get_installed_plugins(repo_key: str = "", runtime_id: int = 0) -> list:
                     if _wrow:
                         _w_report = _read_self_report_plugins(_wrow[0])
                         if _w_report:
-                            return _w_report[:PLUGIN_LIST_MAX]
+                            return _drop_disabled(_w_report)[:PLUGIN_LIST_MAX]
             except Exception:
                 pass
         if self_report is not None:
-            return self_report[:PLUGIN_LIST_MAX]
+            return _drop_disabled(self_report)[:PLUGIN_LIST_MAX]
     # ③ 注册表兜底（#1089 挂点⑤）/ ④ 全部不可用 → []
     return _read_registry_plugins()
 
@@ -275,9 +298,10 @@ def collect_plugin_capabilities(repo_key: str = "", runtime_id: int = 0,
     except Exception:
         declared = []
     merged, seen = [], set()
+    disabled = _read_disabled_plugin_names()  # Issue #5490：声明来源也剔除 disabled
     for item in installed + declared:
         name = item.get("name")
-        if not name or name in seen:
+        if not name or name in seen or name in disabled:
             continue
         seen.add(name)
         merged.append(item)

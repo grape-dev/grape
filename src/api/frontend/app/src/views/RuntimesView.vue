@@ -726,67 +726,173 @@
             </div>
           </div>
         </div>
-        <!-- Issue #3169：插件面板（installed_plugins 版本/指纹/自检 + desired_plugins 协商状态） -->
-        <div v-if="showPlugins" class="rtv-ed-sec rtv-ed-last">
-          <div class="rtv-ed-sechead">
-            <span>
-              {{ t('label.plugin_panel') }}
-              <span class="rtv-skcount">{{
-                t('label.plugin_count_paren', { count: rtvPluginInstalled.length })
-              }}</span>
-              <span
-                v-if="rtvPluginHealth && rtvPluginHealth.healthy"
-                class="rtv-plugin-badge rtv-plugin-badge--ok"
-                >✓ {{ t('label.plugin_selfcheck_ok') }}</span
-              >
-              <span
-                v-else-if="rtvPluginHealth && rtvPluginHealth.missing.length"
-                class="rtv-plugin-badge rtv-plugin-badge--miss"
-                >⚠ {{ t('label.plugin_missing', { count: rtvPluginHealth.missing.length }) }}</span
-              >
-            </span>
-            <button class="bt bt-o" :disabled="rtvPluginLoading" @click="loadRtPlugins(engineDetail)">
-              {{ rtvPluginLoading ? '⟳' : '⟳ ' + t('action.refresh') }}
-            </button>
-          </div>
-          <div v-if="rtvPluginLoading" class="rtv-muted">{{ t('empty.loading') }}</div>
-          <template v-else>
-            <div v-if="rtvPluginError === 'repo_required'" class="rtv-muted">
-              {{ t('empty.plugin_repo_required') }}
-            </div>
-            <div v-else-if="!rtvPluginInstalled.length" class="rtv-muted">
-              {{ t('empty.no_installed_plugin') }}
-            </div>
-            <div v-else class="rtv-plugin-list">
-              <div v-for="p in rtvPluginInstalled" :key="p.name" class="rtv-plugin-item">
-                <div class="rtv-plugin-name">
-                  {{ p.name }}
-                  <span class="rtv-plugin-ver">v{{ p.version || '—' }}</span>
-                  <span
-                    :class="['rtv-plugin-hbadge', p.health === 'ok' ? '--ok' : p.health === 'fail' ? '--fail' : '']"
-                    >{{ p.health || 'unknown' }}</span
-                  >
+        <!-- Issue #3169 / #5490：插件面板（installed 启停 + desired 可编辑 + 缺件请求安装排队态） -->
+                <div v-if="showPlugins" class="rtv-ed-sec rtv-ed-last">
+                  <div class="rtv-ed-sechead">
+                    <span>
+                      {{ t('label.plugin_panel') }}
+                      <span class="rtv-skcount">{{ t('label.plugin_count_paren', { count: rtvPluginInstalled.length }) }}</span>
+                      <span
+                        v-if="rtvPluginHealth && rtvPluginHealth.healthy"
+                        class="rtv-plugin-badge rtv-plugin-badge--ok"
+                        >✓ {{ t('label.plugin_selfcheck_ok') }}</span
+                      >
+                      <span
+                        v-else-if="rtvPluginHealth && rtvPluginHealth.missing.length"
+                        class="rtv-plugin-badge rtv-plugin-badge--miss"
+                        >⚠ {{ t('label.plugin_missing', { count: rtvPluginHealth.missing.length }) }}</span
+                      >
+                    </span>
+                    <button class="bt bt-o" :disabled="rtvPluginLoading" @click="loadRtPlugins(engineDetail)">
+                      {{ rtvPluginLoading ? '⟳' : '⟳ ' + t('action.refresh') }}
+                    </button>
+                  </div>
+                  <div v-if="rtvPluginLoading" class="rtv-muted">{{ t('empty.loading') }}</div>
+                  <template v-else>
+                    <div v-if="rtvPluginError === 'repo_required'" class="rtv-muted">
+                      {{ t('empty.plugin_repo_required') }}
+                    </div>
+                    <div v-else-if="!rtvPluginInstalled.length" class="rtv-muted">
+                      {{ t('empty.no_installed_plugin') }}
+                    </div>
+                    <div v-else class="rtv-plugin-list">
+                      <div v-for="p in rtvPluginInstalled" :key="p.name" class="rtv-plugin-item">
+                        <div class="rtv-plugin-name">
+                          {{ p.name }}
+                          <span class="rtv-plugin-ver">v{{ p.version || '—' }}</span>
+                          <span
+                            v-if="p.status === 'disabled'"
+                            class="rtv-plugin-hbadge rtv-plugin-hbadge--off"
+                            >{{ t('label.plugin_disabled') }}</span
+                          >
+                          <span
+                            v-else
+                            :class="['rtv-plugin-hbadge', p.health === 'ok' ? '--ok' : p.health === 'fail' ? '--fail' : '']"
+                            >{{ p.health || 'unknown' }}</span
+                          >
+                          <label v-if="p.toggleable" class="rtv-plugin-toggle">
+                            <input
+                              type="checkbox"
+                              :checked="p.status !== 'disabled'"
+                              :disabled="rtvPluginSaving"
+                              @change="toggleRtPlugin(p, $event)"
+                            />
+                            <span>{{
+                              p.status === 'disabled' ? t('label.plugin_enable') : t('label.plugin_disable')
+                            }}</span>
+                          </label>
+                        </div>
+                        <div class="rtv-plugin-fp" :title="p.fingerprint || ''">
+                          {{ p.fingerprint ? p.fingerprint.slice(0, 16) + '…' : '—' }}
+                        </div>
+                      </div>
+                    </div>
+                    <!-- desired_plugins 可编辑（整体覆盖 PUT） -->
+                    <div class="rtv-plugin-desired">
+                      <div class="rtv-plugin-desired-h">{{ t('label.plugin_desired') }}</div>
+                      <span v-if="!rtvPluginDesired.length" class="rtv-muted">{{
+                        t('label.plugin_desired_empty')
+                      }}</span>
+                      <span
+                        v-for="d in rtvPluginDesired"
+                        :key="d"
+                        :class="['rtv-plugin-dpill', rtvPluginHealth && rtvPluginHealth.missing.includes(d) ? '--miss' : '--ok']"
+                      >
+                        {{ d }}
+                        <span v-if="isPluginQueued(d)" class="rtv-plugin-queue">{{
+                          t('label.plugin_queued')
+                        }}</span>
+                        <button
+                          class="rtv-plugin-remove"
+                          :disabled="rtvPluginSaving"
+                          :title="t('label.plugin_remove')"
+                          @click="removeRtDesiredPlugin(d)"
+                        >
+                          ✕
+                        </button>
+                      </span>
+                      <button
+                        class="rtv-plugin-add"
+                        :disabled="rtvPluginSaving"
+                        @click="openRtPluginPicker"
+                      >
+                        {{ t('label.plugin_add') }}
+                      </button>
+                    </div>
+                    <!-- 缺件请求安装（落队后显示排队态） -->
+                    <div v-if="rtvPluginMissing.length" class="rtv-plugin-missing">
+                      <span class="rtv-plugin-missing-h">{{
+                        t('label.plugin_missing_hint', { count: rtvPluginMissing.length })
+                      }}</span>
+                      <button
+                        class="rtv-plugin-request"
+                        :disabled="rtvPluginSaving || !rtvPluginUnqueuedMissing.length"
+                        @click="requestMissingPlugins"
+                      >
+                        {{
+                          rtvPluginUnqueuedMissing.length
+                            ? t('label.plugin_request_install')
+                            : t('label.plugin_queued')
+                        }}
+                      </button>
+                    </div>
+                  </template>
                 </div>
-                <div class="rtv-plugin-fp" :title="p.fingerprint || ''">
-                  {{ p.fingerprint ? p.fingerprint.slice(0, 16) + '…' : '—' }}
                 </div>
               </div>
             </div>
-            <!-- desired_plugins 协商状态 -->
-            <div v-if="rtvPluginDesired.length" class="rtv-plugin-desired">
-              <div class="rtv-plugin-desired-h">{{ t('label.plugin_desired') }}</div>
-              <span
-                v-for="d in rtvPluginDesired"
-                :key="d"
-                :class="['rtv-plugin-dpill', rtvPluginHealth && rtvPluginHealth.missing.includes(d) ? '--miss' : '--ok']"
-                >{{ d }}</span
-              >
+
+            <!-- Issue #5490：期望插件选择弹窗（复用 #5461 分组/搜索/确定落库模式） -->
+            <div v-if="rtvPluginPicker.open" class="rtv-modal-ov" @click.self="closeRtPluginPicker()">
+              <div class="rtv-plugin-picker">
+                <div class="rtv-plugin-picker-head">
+                  <h3>{{ t('label.plugin_picker_title') }}</h3>
+                  <span class="rtv-plugin-picker-count">{{ rtvPluginPicker.selected.length }}</span>
+                </div>
+                <div class="rtv-plugin-picker-selected">
+                  <span v-if="!rtvPluginPicker.selected.length" class="rtv-muted">{{
+                    t('label.plugin_desired_empty')
+                  }}</span>
+                  <span
+                    v-for="n in rtvPluginPicker.selected"
+                    :key="'sel-' + n"
+                    class="rtv-plugin-dpill rtv-plugin-dpill--ok"
+                  >
+                    {{ n }}
+                    <button class="rtv-plugin-remove" @click="toggleRtPluginPick(n)">✕</button>
+                  </span>
+                </div>
+                <input
+                  v-model="rtvPluginPicker.q"
+                  class="rtv-plugin-picker-search"
+                  :placeholder="t('label.plugin_picker_search')"
+                />
+                <div class="rtv-plugin-picker-list">
+                  <button
+                    v-for="p in rtvPluginPickerFiltered"
+                    :key="'pk-' + p.plugin_name"
+                    type="button"
+                    class="rtv-plugin-picker-row"
+                    :class="{ on: rtvPluginPicker.selected.includes(p.plugin_name) }"
+                    @click="toggleRtPluginPick(p.plugin_name)"
+                  >
+                    <span class="rtv-plugin-picker-name">{{ p.display_name || p.plugin_name }}</span>
+                    <span v-if="p.installed" class="rtv-plugin-hbadge rtv-plugin-hbadge--ok">{{
+                      t('label.plugin_installed_badge')
+                    }}</span>
+                  </button>
+                  <div v-if="!rtvPluginPickerFiltered.length" class="rtv-muted">{{
+                    t('label.plugin_picker_empty')
+                  }}</div>
+                </div>
+                <div class="rtv-plugin-picker-foot">
+                  <button class="bt bt-o" @click="closeRtPluginPicker()">{{ tc('cancel') }}</button>
+                  <button class="bt" :disabled="rtvPluginSaving" @click="confirmRtPluginPicker()">
+                    {{ tc('confirm') }}
+                  </button>
+                </div>
+              </div>
             </div>
-          </template>
-        </div>
-        </div>
-      </div>
-    </div>
 
     <!-- ═══ 技能详情弹窗 ═══ -->
     <div v-if="skillDetail" class="rtv-modal-ov" @click.self="skillDetail = null">
@@ -2155,20 +2261,91 @@ function renderEngineDetail(rt) {
   loadRtPlugins(rt)
 }
 
-// ═══ Issue #3169：插件面板（installed_plugins 版本/指纹/自检 + desired_plugins 协商状态）═══
-// 契约（!1666）：
-//   - GET /api/plugins/agent/installed?runtime_id={id} → B5 物化/引擎自报/C1 注册表降级链，
+// ═══ Issue #3169 / #5490：插件面板（installed 启停 + desired 可编辑 + 缺件排队）═══
+// 契约：
+//   - GET /api/plugins/agent/installed?runtime_id={id} → 能力注入链（已剔除 disabled），
 //     条目含 name/version/capabilities/hooks/status/health/fingerprint
-//   - GET /api/plugins/agent-defaults → agent-description.json 各 agent 类型种子默认
-//   - desired 派生口径（对齐后端 desired_plugins_for_tags）：引擎角色标签（agent_tags，
-//     排除 'all'）∪ 各类型默认插件；'all'/无标签不注入种子
-//   - 协商健康口径（对齐后端 derive_plugin_health）：missing = desired - installed；
+//   - GET /api/plugins/installed → 安装注册表全量（含 disabled，用于启停开关/可逆）
+//   - GET /api/plugins/install-requests → 缺件安装队列（排队态）
+//   - desired_plugins 由 runtime 详情接口下发（角色标签种子 ∪ 控制台声明）
+//   - 协商健康口径（对齐后端 derive_plugin_health）：missing = desired - 能力链 installed；
 //     healthy = missing 为空（多装 extra 不扣健康）
 const rtvPluginInstalled = ref([])
 const rtvPluginDesired = ref([])
 const rtvPluginHealth = ref(null)
 const rtvPluginLoading = ref(false)
 const rtvPluginError = ref('')
+const rtvPluginSaving = ref(false)
+const rtvPluginCapabilityNames = ref([])
+const rtvPluginRegistryNames = ref([])
+const rtvPluginRequests = ref([])
+const rtvPluginPicker = reactive({ open: false, q: '', plugins: [], selected: [] })
+
+const rtvPluginPickerFiltered = computed(function () {
+  const q = rtvPluginPicker.q.toLowerCase().trim()
+  return (rtvPluginPicker.plugins || []).filter(function (p) {
+    if (!q) return true
+    return [p.plugin_name, p.display_name, p.description]
+      .join(' ')
+      .toLowerCase()
+      .includes(q)
+  })
+})
+// 真缺件（既不在注册表、也不在能力链）才可「请求安装」；disabled 仍在注册表 → 只走启停
+const rtvPluginMissing = computed(function () {
+  const registry = new Set(rtvPluginRegistryNames.value)
+  const caps = new Set(rtvPluginCapabilityNames.value)
+  return rtvPluginDesired.value.filter(function (n) {
+    return !registry.has(n) && !caps.has(n)
+  })
+})
+const rtvPluginUnqueuedMissing = computed(function () {
+  return rtvPluginMissing.value.filter(function (n) { return !isPluginQueued(n) })
+})
+
+function rtPluginAgentType(rt) {
+  const tags = (rt && rt.agent_tags) || []
+  for (let i = 0; i < tags.length; i++) {
+    const t0 = String(tags[i] || '').trim()
+    if (t0 && t0 !== 'all') return t0
+  }
+  return 'all'
+}
+function isPluginQueued(name) {
+  return (rtvPluginRequests.value || []).some(function (r) {
+    return r.plugin_name === name && r.status === 'queued'
+  })
+}
+function mergeRtPluginRows(caps, registry) {
+  const byName = {}
+  ;(registry || []).forEach(function (p) {
+    if (!p || !p.name) return
+    byName[p.name] = {
+      name: p.name,
+      version: p.version || '',
+      status: p.status || 'installed',
+      health: '',
+      fingerprint: '',
+      toggleable: true,
+    }
+  })
+  ;(caps || []).forEach(function (p) {
+    if (!p || !p.name) return
+    const row = byName[p.name] || (byName[p.name] = {
+      name: p.name, version: '', status: p.status || 'installed',
+      health: '', fingerprint: '', toggleable: false,
+    })
+    row.version = p.version || row.version
+    row.health = p.health || row.health
+    row.fingerprint = p.fingerprint || row.fingerprint
+  })
+  return Object.keys(byName).map(function (k) { return byName[k] })
+}
+function refreshRtPluginHealth() {
+  const installedNames = new Set(rtvPluginCapabilityNames.value)
+  const missing = rtvPluginDesired.value.filter(function (d) { return !installedNames.has(d) })
+  rtvPluginHealth.value = { missing: missing, healthy: missing.length === 0 }
+}
 
 function loadRtPlugins(rt) {
   if (!showPlugins) return
@@ -2191,7 +2368,7 @@ function loadRtPlugins(rt) {
       loadErr = rk ? 'load_failed' : 'repo_required'
       return []
     })
-  // desired_plugins 由 runtime 详情接口下发（Spec 四.4：身份标签种子 ∪ 控制台远装期望）；
+  // desired_plugins 由 runtime 详情接口下发（Spec 四.4：身份标签种子 ∪ 控制台声明）；
   // 列表项未带该字段时回查详情，避免前端自行按 agent-defaults 重算而漏控制台来源。
   const desiredP = Array.isArray(rt.desired_plugins)
     ? Promise.resolve(rt.desired_plugins)
@@ -2203,20 +2380,136 @@ function loadRtPlugins(rt) {
         .catch(function () {
           return []
         })
-  Promise.all([installedP, desiredP]).then(function (r) {
+  const registryP = API()
+    .get('/plugins/installed')
+    .then(function (d) {
+      return (d && d.plugins) || []
+    })
+    .catch(function () {
+      return []
+    })
+  const queueP = API()
+    .get('/plugins/install-requests' + qs)
+    .then(function (d) {
+      return (d && d.requests) || []
+    })
+    .catch(function () {
+      return []
+    })
+  Promise.all([installedP, desiredP, registryP, queueP]).then(function (r) {
     // 先复位加载态，再做详情切换守卫（否则切走后按钮永久卡 ⟳）
     rtvPluginLoading.value = false
     if (!engineDetail.value || engineDetail.value.id !== rid) return
     rtvPluginError.value = loadErr
-    rtvPluginInstalled.value = r[0]
-    rtvPluginDesired.value = r[1]
-    const installedNames = new Set(r[0].map(function (p) { return p.name }))
-    const missing = r[1].filter(function (d) { return !installedNames.has(d) })
+    rtvPluginCapabilityNames.value = r[0].map(function (p) { return p.name })
+    rtvPluginRegistryNames.value = r[2].map(function (p) { return p.name })
+    rtvPluginInstalled.value = mergeRtPluginRows(r[0], r[2])
+    rtvPluginDesired.value = r[1] || []
+    rtvPluginRequests.value = r[3] || []
+    const installedNames = new Set(rtvPluginCapabilityNames.value)
+    const missing = rtvPluginDesired.value.filter(function (d) { return !installedNames.has(d) })
     rtvPluginHealth.value = { missing: missing, healthy: missing.length === 0 }
   })
 }
+
+// desired 整体覆盖写（面板 pills 全量快照；后端名称白名单校验）
+function saveRtDesiredPlugins(names) {
+  const rt = engineDetail.value
+  if (!rt) return
+  rtvPluginSaving.value = true
+  API()
+    .put(
+      '/settings/agent-runtimes/' + encodeURIComponent(rt.id) + '/desired-plugins' + repoQs(),
+      { plugins: names }
+    )
+    .then(function (d) {
+      rtvPluginDesired.value = (d && d.desired_plugins) || []
+      if (engineDetail.value && engineDetail.value.id === rt.id)
+        engineDetail.value.desired_plugins = rtvPluginDesired.value
+      refreshRtPluginHealth()
+      app().showToast(t('toast.plugin_desired_saved'))
+    })
+    .catch(function (e) {
+      app().showToast(t('toast.save_failed', { msg: e.message }))
+    })
+    .finally(function () { rtvPluginSaving.value = false })
+}
+function removeRtDesiredPlugin(name) {
+  saveRtDesiredPlugins(
+    rtvPluginDesired.value.filter(function (n) { return n !== name })
+  )
+}
+function openRtPluginPicker() {
+  const rt = engineDetail.value
+  if (!rt) return
+  rtvPluginPicker.open = true
+  rtvPluginPicker.q = ''
+  rtvPluginPicker.selected = rtvPluginDesired.value.slice()
+  rtvPluginPicker.plugins = []
+  const rk = repoKeyValue()
+  const qs = '?page_size=100' + (rk ? '&repo=' + encodeURIComponent(rk) : '')
+  API()
+    .get('/scenes/plugins/' + encodeURIComponent(rtPluginAgentType(rt)) + qs)
+    .then(function (d) { rtvPluginPicker.plugins = (d && d.plugins) || [] })
+    .catch(function () {
+      rtvPluginPicker.plugins = []
+      app().showToast(t('toast.load_failed'))
+    })
+}
+function closeRtPluginPicker() {
+  rtvPluginPicker.open = false
+}
+function toggleRtPluginPick(name) {
+  const idx = rtvPluginPicker.selected.indexOf(name)
+  if (idx >= 0) rtvPluginPicker.selected.splice(idx, 1)
+  else rtvPluginPicker.selected.push(name)
+}
+function confirmRtPluginPicker() {
+  const names = rtvPluginPicker.selected.slice()
+  closeRtPluginPicker()
+  saveRtDesiredPlugins(names)
+}
+function toggleRtPlugin(p, ev) {
+  const next = ev && ev.target && ev.target.checked ? 'installed' : 'disabled'
+  const rt = engineDetail.value
+  rtvPluginSaving.value = true
+  API()
+    .put('/plugins/' + encodeURIComponent(p.name) + '/status', { status: next })
+    .then(function (d) {
+      p.status = (d && d.status) || next
+      app().showToast(t('toast.plugin_status_saved'))
+      loadRtPlugins(rt)
+    })
+    .catch(function (e) {
+      app().showToast(t('toast.save_failed', { msg: e.message }))
+      loadRtPlugins(rt)
+    })
+    .finally(function () { rtvPluginSaving.value = false })
+}
+function requestMissingPlugins() {
+  const rt = engineDetail.value
+  const names = rtvPluginUnqueuedMissing.value.slice()
+  if (!rt || !names.length) return
+  rtvPluginSaving.value = true
+  API()
+    .post('/plugins/install-requests', {
+      plugins: names,
+      repo_key: repoKeyValue(),
+      agent_type: rtPluginAgentType(rt),
+      runtime_id: rt.id,
+    })
+    .then(function () {
+      app().showToast(t('toast.plugin_request_queued'))
+      loadRtPlugins(rt)
+    })
+    .catch(function (e) {
+      app().showToast(t('toast.save_failed', { msg: e.message }))
+    })
+    .finally(function () { rtvPluginSaving.value = false })
+}
 function closeEngineDetail() {
   engineDetail.value = null
+  rtvPluginPicker.open = false
   if (skillScanDirty) {
     skillScanDirty = false
     refreshRuntimes()
@@ -4255,6 +4548,164 @@ onBeforeUnmount(function () {
 .rtv-plugin-dpill--miss {
   background: rgba(212, 156, 15, 0.12);
   color: var(--y);
+}
+/* Issue #5490：期望编辑 / 启停 / 排队态 */
+.rtv-plugin-hbadge--off {
+  background: rgba(142, 142, 147, 0.14);
+  color: var(--t3);
+}
+.rtv-plugin-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 10px;
+  color: var(--t3);
+  cursor: pointer;
+  user-select: none;
+}
+.rtv-plugin-toggle input {
+  cursor: pointer;
+}
+.rtv-plugin-remove {
+  border: 0;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  padding: 0 0 0 4px;
+  font-size: 10px;
+  opacity: 0.8;
+}
+.rtv-plugin-remove:hover {
+  opacity: 1;
+}
+.rtv-plugin-add {
+  border: 1px dashed var(--b);
+  background: transparent;
+  color: var(--t3);
+  cursor: pointer;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 10px;
+}
+.rtv-plugin-add:hover {
+  color: var(--t);
+  border-color: var(--t3);
+}
+.rtv-plugin-queue {
+  margin-left: 4px;
+  font-size: 9px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: rgba(142, 142, 147, 0.16);
+  color: var(--t3);
+}
+.rtv-plugin-missing {
+  margin-top: 10px;
+  padding: 8px 12px;
+  border: 1px dashed rgba(212, 156, 15, 0.5);
+  border-radius: 8px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.rtv-plugin-missing-h {
+  font-size: 11px;
+  color: var(--y);
+}
+.rtv-plugin-request {
+  border: 1px solid var(--y);
+  background: rgba(212, 156, 15, 0.1);
+  color: var(--y);
+  cursor: pointer;
+  padding: 3px 10px;
+  border-radius: 6px;
+  font-size: 11px;
+}
+.rtv-plugin-request:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+.rtv-plugin-picker {
+  background: var(--c);
+  border-radius: 12px;
+  box-shadow: 0 8px 30px rgba(0, 0, 0, 0.25);
+  width: 520px;
+  max-width: 92vw;
+  max-height: 80vh;
+  display: flex;
+  flex-direction: column;
+  padding: 18px 20px;
+  gap: 10px;
+}
+.rtv-plugin-picker-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.rtv-plugin-picker-head h3 {
+  margin: 0;
+  font-size: 15px;
+}
+.rtv-plugin-picker-count {
+  font-size: 11px;
+  color: var(--t3);
+}
+.rtv-plugin-picker-selected {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  max-height: 96px;
+  overflow: auto;
+}
+.rtv-plugin-picker-search {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 7px 10px;
+  border: 1px solid var(--b);
+  border-radius: 7px;
+  background: var(--bg);
+  color: var(--t);
+  font-size: 12px;
+}
+.rtv-plugin-picker-list {
+  flex: 1;
+  min-height: 120px;
+  overflow: auto;
+  border: 1px solid var(--b);
+  border-radius: 8px;
+  padding: 6px;
+}
+.rtv-plugin-picker-row {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 9px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--t);
+  cursor: pointer;
+  text-align: left;
+  font-size: 12px;
+}
+.rtv-plugin-picker-row:hover {
+  background: var(--bg);
+}
+.rtv-plugin-picker-row.on {
+  background: rgba(28, 164, 76, 0.12);
+}
+.rtv-plugin-picker-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.rtv-plugin-picker-foot {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
 }
 /* 技能详情 */
 .rtv-skilldetail {

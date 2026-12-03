@@ -1,0 +1,71 @@
+"""期望插件列 + 缺件安装队列表（迁移 202612040001，Issue #5490）。
+
+背景：
+- `agent_runtimes.desired_plugins` 此前只由 202611200006 补列、未进 schema_ddl
+  （新装库依赖迁移时序）；本迁移把该列纳入 runtime 域结构定义，并复用
+  `schema_ddl._AGENT_RUNTIMES_DDL` 作为单一 DDL 事实源。
+- 缺件协商 `plugin_negotiation._enqueue_unified_queue` 已 INSERT
+  `plugin_install_requests`，但 schema 从未建表 → 入队异常被吞，队列恒不可用
+  （fallback comment 通道）。本迁移按 `CREATE TABLE IF NOT EXISTS` 幂等建表。
+
+归属：agent_runtimes 归 runtime（configs/table_ownership.json），缺件队列由
+`plugin_negotiation` 经 `db_pair("runtime")` 读写，同属 runtime 库。迁移登记
+`domains=("runtime",)`；连接走 `db_pair("runtime")`（三库模式落 runtime 库，
+单库模式回落进程默认库）。
+
+失败语义：建表/补列失败直接抛出（不盖章，下次启动重试）；post_check 断言表与
+列均在场才盖章。
+"""
+from __future__ import annotations
+
+_TABLE = "plugin_install_requests"
+_RUNTIME_TABLE = "agent_runtimes"
+_COLUMN = ("desired_plugins", "TEXT DEFAULT '[]'")
+
+VERSION = "202612040001"
+
+
+def _ensure_desired_plugins_and_queue() -> None:
+    from src.api import db_setup as ds
+    from src.domains.runtime.schema_ddl import _PLUGIN_INSTALL_REQUESTS_DDL
+    from src.kernel.config import log
+    from src.kernel.owner_db import db_pair
+
+    db, lock = db_pair("runtime")
+    with lock:
+        c = db.cursor()
+        c.execute(_PLUGIN_INSTALL_REQUESTS_DDL)
+        if ds._table_present(c, _RUNTIME_TABLE):
+            col, ddl = _COLUMN
+            ds._ensure_column(c, _RUNTIME_TABLE, col, ddl, allow_copy=True, strict=True)
+        db.commit()
+    log.info(f"{VERSION}: ensured {_TABLE} + {_RUNTIME_TABLE}.{_COLUMN[0]}")
+
+
+def _verify_desired_plugins_and_queue() -> None:
+    from src.api import db_setup as ds
+    from src.kernel.owner_db import db_pair
+
+    from src.kernel.ddl_safety import table_columns
+
+    db, _lock = db_pair("runtime")
+    c = db.cursor()
+    if not ds._table_present(c, _TABLE):
+        raise RuntimeError(
+            f"{VERSION} post_check 未收敛：{_TABLE} 不在库（不盖章，下次启动重试）")
+    if ds._table_present(c, _RUNTIME_TABLE):
+        cols = set(table_columns(c, _RUNTIME_TABLE))
+        if _COLUMN[0] not in cols:
+            raise RuntimeError(
+                f"{VERSION} post_check 未收敛：{_RUNTIME_TABLE} 缺列 {_COLUMN[0]}"
+                "（不盖章，下次启动重试）")
+
+
+MIGRATION = {
+    "version": VERSION,
+    "name": "issue5490-desired-plugins-and-install-queue",
+    "kind": "safe",
+    "fn": _ensure_desired_plugins_and_queue,
+    "domains": ("runtime",),
+    "post_check": _verify_desired_plugins_and_queue,
+}
