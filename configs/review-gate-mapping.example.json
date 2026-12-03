@@ -1,8 +1,11 @@
 {
-  "_comment": "Issue #5409: 模板层「仓库 → PR 审查门禁命令」映射（可选）。存在时优先于自动探测；仓库键精确匹配，default 兜底。场景高级选项 advanced_options.review_gate_commands 优先级更高。复制为 review-gate-mapping.json 生效。",
+  "_comment": "Issue #5409: 模板层「仓库 → PR 审查门禁命令」映射（可选）。存在时优先于自动探测；仓库键精确匹配，default 兜底。场景高级选项 custom_fields 中 REVIEW_GATE_COMMANDS 优先级更高（如 name=REVIEW_GATE_COMMANDS, value='make lint,make test'）。复制为 review-gate-mapping.json 生效。",
   "gitcode:example/repo": [
     "make lint",
     "make test"
+  ],
+  "gitcode:VodTeam/VOD-Project": [
+    "bash scripts/check-flyway.sh"
   ],
   "default": []
 }

@@ -9,8 +9,8 @@ from src.kernel.ports import engines as _engines
 from src.kernel.ports import tokens as _tokens
 from src.kernel.ports import vcs_cards as _vcs_cards
 from src.kernel.ports import plugins as _plugins
-from src.kernel.ports import repos as _repos
 from src.kernel.ports import pipeline as _pipeline
+from src.kernel.ports import repos as _repos
 from src.kernel import review_gate as _review_gate
 
 # 部署根目录（历史遗留路径 devops-bot 已迁至 grape；统一由 DB_PATH 推导）
@@ -376,14 +376,36 @@ def _has_manual_ref(repo_key: str, agent_type: str = "", issue_num: int = 0, sce
         return False
 
 _advanced_options_cache: dict = {}  # (repo_key, issue_id) -> (options_str, timestamp)
+_gate_asset_cache: dict = {}  # repo_key -> (present_paths | None, timestamp)
+_GATE_ASSET_CACHE_TTL = 300
+
+
+def _scene_advanced_options(repo_key: str, issue_id: str = "") -> tuple[dict, str]:
+    """Issue #5409：统一解析 Issue 绑定场景并读取 advanced_options。
+
+    webhook / repogit / prompt_builder 共用 session_store 的 resolve_scene_id +
+    get_scene_advanced_options；此前 prompt_builder 内两处重复做 scene_id 解析与
+    options 读取，场景层门禁映射与自定义字段读取口径因此分叉。查询失败返回空。
+    """
+    if not repo_key:
+        return {}, ""
+    try:
+        from src.api.session_store import resolve_scene_id, get_scene_advanced_options
+        scene_id = resolve_scene_id(repo_key, issue_id)
+        if not scene_id:
+            return {}, ""
+        opts = get_scene_advanced_options(repo_key, scene_id) or {}
+        return (opts if isinstance(opts, dict) else {}), scene_id
+    except Exception as _e:
+        _log_safe("debug", f"prompt_builder: scene advanced options failed: {_e}")
+        return {}, ""
+
 
 def _build_scene_advanced_options(repo_key: str, issue_id: str = "") -> str:
     """注入场景高级选项指引（仅执行类 agent coding/qa/sre）。
 
     值不暴露在 prompt 文本里——通过环境变量注入（GRAPE_WORK_BRANCH / 自定义变量名），
     prompt 只输出固定指引文本，agent 自行 printenv 读取。
-
-    优先读 issue_state.scene_id（Issue 级快照），空则回退 managed_repos.dev_scene。
     60s TTL 内存缓存减少 DB 查询，缓存 key 为 (repo_key, issue_id)。
     """
     import time as _time
@@ -393,28 +415,10 @@ def _build_scene_advanced_options(repo_key: str, issue_id: str = "") -> str:
     if cached and now - cached[1] < 60:
         return cached[0]
     try:
-        # 1. 优先读 issue_state.scene_id（Issue 级快照），空则回退 managed_repos.dev_scene
-        scene_id = ""
-        if issue_id:
-            try:
-                from src.api.session_store import get_issue_scene
-                scene_id, _ = get_issue_scene(repo_key, issue_id)
-            except Exception:
-                scene_id = ""
-        if not scene_id:
-            scene_id = _tokens.repo_dev_scene(repo_key)
-        if not scene_id:
-            return ""
-        # 2. 读 devops_pipeline_scene.advanced_options
-        # Issue #1753：统一走 session_store 公共 helper，避免与 webhook/repogit 重复查询。
-        from src.api.session_store import resolve_scene_id, get_scene_advanced_options
-        scene_id = resolve_scene_id(repo_key, issue_id)
-        if not scene_id:
-            return ""
-        opts = get_scene_advanced_options(repo_key, scene_id)
+        opts, _scene_id = _scene_advanced_options(repo_key, issue_id)
         if not opts:
             return ""
-        # 3. 判断有哪些配置项（决定是否输出指引；自定义变量指引按 Issue #236 移除，使用方式见技能 SKILL.md）
+        # 判断有哪些配置项（决定是否输出指引；自定义变量指引按 Issue #236 移除，使用方式见技能 SKILL.md）
         wb = opts.get("work_branch", "")
         fields = [f for f in (opts.get("custom_fields", []) or []) if f.get("name")]
         # Issue #6101：仅声明目标实现仓（无 work_branch/custom_fields）时也需透出指引。
@@ -425,7 +429,7 @@ def _build_scene_advanced_options(repo_key: str, issue_id: str = "") -> str:
         has_any = bool(wb) or bool(fields) or _has_target
         if not has_any:
             return ""
-        # 4. 输出固定指引文本（不暴露任何值）
+        # 输出固定指引文本（不暴露任何值）
         lines = ["\n## Scene Custom Options"]
         lines.append("Custom scene options are injected as environment variables. Before executing, you MUST read the following environment variables:")
         if wb:
@@ -442,21 +446,45 @@ def _build_scene_advanced_options(repo_key: str, issue_id: str = "") -> str:
         _log_safe("warning", f"prompt_builder: inject advanced options failed: {_e}")
         return ""
 
+
+def _review_gate_commands_from_opts(opts: dict) -> list:
+    """Issue #5409：从场景高级选项提取门禁命令。
+
+    场景写入口只持久化 work_branch/custom_fields/linked_repos，自定义字段名强制
+    大写，因此可写路径是 ``custom_fields`` 里的 ``REVIEW_GATE_COMMANDS``；顶层
+    ``review_gate_commands`` 仅为历史/手工配置兼容。
+    """
+    if not isinstance(opts, dict):
+        return []
+    cmds = _review_gate.normalize_mapping_commands(opts.get("review_gate_commands"))
+    if cmds:
+        return cmds
+    for field in opts.get("custom_fields") or []:
+        if not isinstance(field, dict):
+            continue
+        name = str(field.get("name") or "").strip().upper()
+        if name == "REVIEW_GATE_COMMANDS":
+            raw = field.get("value")
+            if isinstance(raw, str):
+                raw = [line.strip() for line in raw.replace(",", "\n").splitlines()]
+            cmds = _review_gate.normalize_mapping_commands(raw)
+            if cmds:
+                return cmds
+    return []
+
+
 def _resolve_review_gate_mapping(repo_key: str, issue_id: str = "") -> list:
     """Issue #5409：解析「仓库 → 门禁命令」映射，优先于自动探测。
 
-    优先级：场景高级选项 ``review_gate_commands``（场景层）> 模板层映射文件
-    ``configs/review-gate-mapping.json``。均未配置返回空列表，由 prompt 输出
-    探测回退链。读取失败一律降级为空，不阻断 prompt 生成。
+    优先级：场景高级选项 ``REVIEW_GATE_COMMANDS`` 自定义字段（场景层）> 模板层
+    映射文件 ``configs/review-gate-mapping.json``。均未配置返回空列表，由 prompt
+    输出探测结果或回退链。读取失败一律降级为空，不阻断 prompt 生成。
     """
     try:
-        from src.api.session_store import resolve_scene_id, get_scene_advanced_options
-        scene_id = resolve_scene_id(repo_key, issue_id)
-        if scene_id:
-            opts = get_scene_advanced_options(repo_key, scene_id) or {}
-            cmds = _review_gate.normalize_mapping_commands(opts.get("review_gate_commands"))
-            if cmds:
-                return cmds
+        opts, _scene_id = _scene_advanced_options(repo_key, issue_id)
+        cmds = _review_gate_commands_from_opts(opts)
+        if cmds:
+            return cmds
     except Exception as _e:
         _log_safe("debug", f"prompt_builder: scene review gate mapping failed: {_e}")
     try:
@@ -464,6 +492,38 @@ def _resolve_review_gate_mapping(repo_key: str, issue_id: str = "") -> list:
     except Exception as _e:
         _log_safe("debug", f"prompt_builder: repo review gate mapping failed: {_e}")
         return []
+
+
+def _probe_repo_gate_assets(repo_key: str):
+    """Issue #5409：生成时预探测仓库门禁候选资产（经 pipeline 端口，5 分钟缓存）。
+
+    返回存在的相对路径列表；探测不可用（端口未绑定/网络/鉴权失败）返回 ``None``，
+    由调用方回退到通用探测指引，不得把探测失败误判成「仓库无门禁」。
+    """
+    import time as _time
+    now = _time.time()
+    cached = _gate_asset_cache.get(repo_key)
+    if cached and now - cached[1] < _GATE_ASSET_CACHE_TTL:
+        return cached[0]
+    try:
+        present = _pipeline.probe_repo_gate_assets(repo_key)
+    except Exception as _e:
+        _log_safe("debug", f"prompt_builder: repo gate asset probe failed: {_e}")
+        present = None
+    _gate_asset_cache[repo_key] = (present, now)
+    return present
+
+
+def _resolve_review_gate_plan(repo_key: str, issue_id: str = ""):
+    """Issue #5409：门禁判定统一入口——映射优先，否则用生成时资产探测结果。"""
+    mapped = _review_gate.mapped_gate_plan(
+        _resolve_review_gate_mapping(repo_key, issue_id))
+    if mapped:
+        return mapped
+    present = _probe_repo_gate_assets(repo_key)
+    if present is not None:
+        return _review_gate.probe_gate_plan(present)
+    return None
 
 
 def _build_cross_pipeline_baseline(repo_key: str, issue_id: str = "") -> str:
@@ -1456,13 +1516,12 @@ def build_devops_agent_prompt(evt, history, oc_session_id, skills, feishu_ctx=No
                      "`repogit.read_file_at_ref_via_api`（VCS contents API ref=<sha>），"
                      "不要用必然失败的 `git show`；\n")
         parts.append("  - 任一形态都应在结论中注明只读降级。\n")
-# Issue #5409：门禁段由固定脚本名改为「映射优先 + 探测回退链」，
+        # Issue #5409：门禁段由固定脚本名改为「映射优先 + 探测回退链」，
         # 无 run-checks.sh 的仓库不再整体降级。
-        _gate_mapping = _resolve_review_gate_mapping(
+        _gate_plan = _resolve_review_gate_plan(
             _rk or f"{evt.get('source', '')}:{evt.get('repository', '')}",
             evt.get("issue_id", "") or "")
-        parts.append(_review_gate.render_gate_section(
-            _review_gate.mapped_gate_plan(_gate_mapping)))
+        parts.append(_review_gate.render_gate_section(_gate_plan))
     # 关联仓库提示（QA/SRE agent 需要知道关联仓库信息以做联合验证/部署；
     # Issue #6101 QA 复审：coding 也必须知道目标实现仓是其真实落点，否则只在宿主仓空跑）。
     _env_extra_map = evt.get("_env_extra", {}) if isinstance(evt.get("_env_extra"), dict) else {}

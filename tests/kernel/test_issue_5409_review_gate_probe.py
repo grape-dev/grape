@@ -44,6 +44,14 @@ def test_probe_falls_back_to_check_all_and_check_arch():
     assert only_all["commands"] == ["bash scripts/check-all.sh"]
 
 
+def test_probe_falls_back_to_flyway():
+    """分支二：只有 scripts/check-flyway.sh（VOD-Project 实际门禁）→ 执行该脚本。"""
+    plan = rg.probe_gate_plan({"scripts/check-flyway.sh", "scripts/check-flyway.sql"})
+    assert plan["source"] == rg.SOURCE_PROBE
+    assert plan["commands"] == ["bash scripts/check-flyway.sh"]
+    assert plan["not_observed"] == []
+
+
 def test_probe_degrades_when_no_gate_asset():
     """分支三：仓库没有任何约定门禁 → 标准降级，不声称通过。"""
     plan = rg.probe_gate_plan({"README.md", "src/main.py"})
@@ -62,6 +70,13 @@ def test_mapping_normalization_and_priority():
     assert rg.mapped_gate_plan([]) is None
     assert rg.mapped_gate_plan("   ") is None
     assert rg.normalize_mapping_commands(None) == []
+
+
+def test_normalize_mapping_commands_rejects_invalid_items():
+    """Issue #5409 复审：dict 元素不得被 str() 成伪命令。"""
+    assert rg.normalize_mapping_commands([{"cmd": "make lint"}, {"command": "make test"}]) == \
+        ["make lint", "make test"]
+    assert rg.normalize_mapping_commands([{"foo": "bar"}, 123, ""]) == []
 
 
 def test_load_repo_gate_mapping_prefers_repo_then_default(tmp_path):
@@ -93,6 +108,23 @@ def test_render_mapping_section_lists_commands():
     assert "`make lint`" in text and "`make test`" in text
 
 
+def test_render_probe_section_lists_concrete_commands():
+    """生成侧探测命中 → 直接列出该仓可执行命令，不再只给通用指引。"""
+    plan = rg.probe_gate_plan({"scripts/check-flyway.sh"})
+    text = rg.render_gate_section(plan)
+    assert "已按仓库资产预探测" in text
+    assert "`bash scripts/check-flyway.sh`" in text
+    assert "`make lint`" not in text
+    assert "gate_source:" in text
+
+
+def test_render_degraded_section_lists_not_observed():
+    plan = rg.probe_gate_plan({"README.md"})
+    text = rg.render_gate_section(plan)
+    assert "标准降级" in text
+    assert "unit/integration test suite" in text
+
+
 # ---------------------------------------------------------------- prompt 集成
 
 
@@ -111,22 +143,43 @@ def _qa_review_evt():
 
 
 def test_qa_prompt_emits_probe_gate_section(monkeypatch):
-    """无映射 → QA prompt 注入探测回退链，旧硬编码措辞消失。"""
+    """无映射且探测不可用 → QA prompt 注入通用探测回退链，旧硬编码措辞消失。"""
     monkeypatch.setattr(
         "src.kernel.prompt_builder._resolve_review_gate_mapping", lambda *a, **k: [])
+    monkeypatch.setattr(
+        "src.kernel.prompt_builder._probe_repo_gate_assets", lambda *a, **k: None)
     from src.kernel.prompt_builder import build_devops_agent_prompt
 
     prompt = build_devops_agent_prompt(_qa_review_evt(), [], "", ["qa"], agent_type="qa")
     assert "PR 审查门禁（探测式门禁链，Issue #5409）" in prompt
     assert "门禁 `scripts/run-checks.sh` 在该 head 上复跑" not in prompt
+    assert "按以下顺序探测" in prompt
     assert "标准降级" in prompt
 
 
+def test_qa_prompt_uses_probed_repo_assets(monkeypatch):
+    """生成时预探测命中 VOD 的 check-flyway.sh → prompt 给出该仓可执行命令。"""
+    monkeypatch.setattr(
+        "src.kernel.prompt_builder._resolve_review_gate_mapping", lambda *a, **k: [])
+    monkeypatch.setattr(
+        "src.kernel.prompt_builder._probe_repo_gate_assets",
+        lambda *a, **k: ["scripts/check-flyway.sh"])
+    from src.kernel.prompt_builder import build_devops_agent_prompt
+
+    prompt = build_devops_agent_prompt(_qa_review_evt(), [], "", ["qa"], agent_type="qa")
+    assert "已按仓库资产预探测" in prompt
+    assert "`bash scripts/check-flyway.sh`" in prompt
+    assert "标准降级" not in prompt
+
+
 def test_qa_prompt_prefers_scene_mapping(monkeypatch):
-    """映射存在 → prompt 列出映射命令并声明优先于自动探测。"""
+    """映射存在 → prompt 列出映射命令并声明优先于自动探测（不再探测）。"""
     monkeypatch.setattr(
         "src.kernel.prompt_builder._resolve_review_gate_mapping",
         lambda *a, **k: ["mvn -o compile", "bash scripts/check-flyway.sh"])
+    monkeypatch.setattr(
+        "src.kernel.prompt_builder._probe_repo_gate_assets",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("mapped plan must skip probe")))
     from src.kernel.prompt_builder import build_devops_agent_prompt
 
     prompt = build_devops_agent_prompt(_qa_review_evt(), [], "", ["qa"], agent_type="qa")
@@ -135,9 +188,36 @@ def test_qa_prompt_prefers_scene_mapping(monkeypatch):
     assert "`bash scripts/check-flyway.sh`" in prompt
 
 
+def test_scene_custom_field_review_gate_commands(monkeypatch):
+    """场景高级选项 custom_fields.REVIEW_GATE_COMMANDS 可写路径端到端可读。"""
+    import src.kernel.prompt_builder as pb
+    monkeypatch.setattr("src.api.session_store.resolve_scene_id", lambda *a, **k: "scene-x")
+    monkeypatch.setattr(
+        "src.api.session_store.get_scene_advanced_options",
+        lambda *a, **k: {"work_branch": "main", "custom_fields": [
+            {"name": "REVIEW_GATE_COMMANDS", "value": "make lint,make test"}]})
+    assert pb._resolve_review_gate_mapping("gitcode:VodTeam/VOD-Project", "") == \
+        ["make lint", "make test"]
+
+
+def test_file_mapping_read_end_to_end(monkeypatch, tmp_path):
+    """无场景配置时，模板层映射文件读取可用（VOD 映射 check-flyway）。"""
+    import src.kernel.prompt_builder as pb
+    cfg = tmp_path / "review-gate-mapping.json"
+    cfg.write_text(json.dumps({
+        "gitcode:VodTeam/VOD-Project": ["bash scripts/check-flyway.sh"],
+    }), encoding="utf-8")
+    monkeypatch.setattr(pb._review_gate, "MAPPING_CONFIG_PATH", str(cfg))
+    monkeypatch.setattr(pb, "_scene_advanced_options", lambda *a, **k: ({}, ""))
+    assert pb._resolve_review_gate_mapping("gitcode:VodTeam/VOD-Project", "") == \
+        ["bash scripts/check-flyway.sh"]
+
+
 def test_gate_section_only_for_qa(monkeypatch):
     monkeypatch.setattr(
         "src.kernel.prompt_builder._resolve_review_gate_mapping", lambda *a, **k: [])
+    monkeypatch.setattr(
+        "src.kernel.prompt_builder._probe_repo_gate_assets", lambda *a, **k: None)
     from src.kernel.prompt_builder import build_devops_agent_prompt
 
     prompt = build_devops_agent_prompt(_qa_review_evt(), [], "", ["sre"], agent_type="sre")

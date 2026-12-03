@@ -9111,6 +9111,42 @@ def probe_gate_entry(repo_key: str, ref: str, candidates=None,
     return result
 
 
+def probe_repo_gate_assets(repo_key: str, ref: str = "", token: str = "") -> list | None:
+    """Issue #5409：生成侧预探测仓库门禁候选资产。
+
+    对 :data:`src.kernel.review_gate.PROBE_CANDIDATES` 中的仓库相对路径逐个走
+    VCS contents API 判断是否存在（文件非空即视为存在）。返回存在的路径列表；
+    当客户端创建失败或所有候选读取都返回错误（网络/鉴权）时返回 ``None``，
+    由调用方回退到通用探测指引，避免把「探测失败」误判成「仓库无门禁」。
+    """
+    if not repo_key:
+        return None
+    from src.kernel.review_gate import PROBE_CANDIDATES
+    try:
+        from src.domains.runtime.vcs.api_client import create_client
+        client = create_client(repo_key, token)
+    except Exception as e:  # noqa: BLE001 - 探测失败交回调用方降级
+        log.warning(f"repogit gate asset probe client failed {repo_key}: {e}")
+        return None
+    present: list[str] = []
+    errors = 0
+    for path in PROBE_CANDIDATES:
+        try:
+            data = client.get_file(path, ref=ref)
+        except Exception as e:  # noqa: BLE001 - 单候选取不到按不存在处理，全失败才算探测失败
+            errors += 1
+            log.debug(f"repogit gate asset probe error {repo_key}: path={path} err={e}")
+            continue
+        if not isinstance(data, dict) or data.get("error"):
+            errors += 1
+            continue
+        if str(data.get("content") or "") != "":
+            present.append(path)
+    if errors == len(PROBE_CANDIDATES):
+        return None
+    return present
+
+
 def _delivery_info(sha: str = "", aligned: bool = False, old_sha: str = "",
                    new_sha: str = "", reason: str = "", ref: str = "") -> dict:
     """单点装配交付对齐结果（保证 delivery_info 写回协议一致）。
