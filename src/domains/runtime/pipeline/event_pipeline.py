@@ -3292,16 +3292,17 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
         # issue_opened 刻意不在集合内——入口补判把 status_changed 提级成 issue_opened 后，
         # bot 建单仍要走场景推荐。
         if _should_skip_self_loop(event_type, _is_bot_actor):
-            # 状态变更族（issue_updated / issue_closed）一并拦截：bot 关单/改状态后，VCS 会把
-            # 该动作作为状态变更事件回投，若只拦评论族，自家关单会被当成外部事件再派一轮
-            # （关单 → issue_updated → 交给 issue 角色 → 重开 + 重复答复）。
-            # 状态变更不需要「开发者指令/澄清恢复」语义，直接跳过安全；issue_opened 不在
-            # 名单里，bot 建单仍要走场景推荐。
-            # Issue #4965：owner 受控清除重派时对同一被拦事件一次性放行，不改变普通守卫语义。
-            if _self_loop_clear_bypass_allows(evt, repo_key, event_type):
+            # Issue #4965：owner 受控清除重派的一次性放行只覆盖评论族；
+            # 状态变更族（issue_updated / issue_closed）仍直接拦截。
+            if event_type in _COMMENT_EVENT_TYPES and _self_loop_clear_bypass_allows(evt, repo_key, event_type):
                 log.info(f"Pipeline: self-loop guard bypassed for authorized clear redispatch "
-                         f"(actor={actor}, repo={repo_key}, event_type={event_type})")
+                         f"(actor={actor}, repo={repo_key})")
             else:
+                # 状态变更族（issue_updated / issue_closed）一并拦截：bot 关单/改状态后，VCS 会把
+                # 该动作作为状态变更事件回投，若只拦评论族，自家关单会被当成外部事件再派一轮
+                # （关单 → issue_updated → 交给 issue 角色 → 重开 + 重复答复）。
+                # 状态变更不需要「开发者指令/澄清恢复」语义，直接跳过安全；issue_opened 不在
+                # 名单里，bot 建单仍要走场景推荐。
                 _record_self_loop_skip(repo_key, event_type, actor, _pre_issue_id or "")
                 return result
         try:

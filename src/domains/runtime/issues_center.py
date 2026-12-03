@@ -16,6 +16,8 @@ import contextlib
 
 import os
 
+import re
+
 import threading
 
 import time
@@ -6685,6 +6687,421 @@ def _collect_issue_media_attachments(owner: str, repo: str, issue_number, texts,
         prefilter=is_media_attachment_url,
         analyzer=_analyze_media_attachment if analyze else None)
 
+
+# ===== Issue #5316：评论中的非媒体 user-attachments 附件（.md/.pdf/代码包等）=====
+# Issue #1748 只转存评论媒体（图片/视频）；用户常把补丁/文档/压缩包放在评论里，
+# 匿名直链 401，任务装配拿不到关键输入。本组函数补齐非媒体附件的解析、转存、
+# 幂等（file_key + comment_id 决定文件名）与失败回执。
+_COMMENT_ATTACHMENT_FILENAME_PREFIX = "user-comment-attachment-"
+# 落盘扩展名白名单沿用上传附件允许集，但排除 .html（评论者可控内容进公开静态目录的 XSS 面）。
+_COMMENT_ATTACHMENT_ALLOWED_EXTS = _ATTACH_ALL_EXTS - {".html"}
+# 结构化元数据清单（Issue #5316 QA Spec#2）：独立对象键，不混入 issue 附件清单。
+_COMMENT_ATTACHMENT_META_OBJECT = "issue_comment_attachment_meta"
+
+
+def parse_comment_attachment_links(text: "str | None") -> list[dict]:
+    """Issue #5316：解析评论正文中的 user-attachments 链接为 file_key + original_name。
+
+    统一复用 api_client 的 URL 提取与解析（单一事实源）；去重键为
+    (file_key, original_name)（同一评论重复贴同一链接只保留一条），保序。
+    """
+    if not text:
+        return []
+    from src.domains.runtime.vcs.api_client import (
+        extract_gitcode_user_attachment_urls, parse_gitcode_user_attachment,
+    )
+    out: list[dict] = []
+    seen: set = set()
+    for url in extract_gitcode_user_attachment_urls(str(text)):
+        info = parse_gitcode_user_attachment(url)
+        if not info:
+            continue
+        key = (info["file_key"], info["original_name"])
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(info)
+    return out
+
+
+def _comment_attachment_ext(original_name: str, content_type: str = "") -> str:
+    """Issue #5316：取评论附件落盘扩展名，仅接受白名单；非法返回空串（拒绝落盘）。"""
+    from src.domains.runtime.vcs.api_client import _attachment_ext
+    return _attachment_ext(original_name, content_type,
+                           allowed_exts=_COMMENT_ATTACHMENT_ALLOWED_EXTS)
+
+
+def _comment_attachment_filename(comment_id: str, file_key: str, original_name: str,
+                                 ext: str) -> str:
+    """Issue #5316：确定性文件名——完整幂等键的短哈希防截断碰撞，重复拉取即命中。"""
+    import hashlib
+    _full = "\x00".join((str(comment_id or ""), str(file_key or ""), str(original_name or "")))
+    _digest = hashlib.sha256(_full.encode("utf-8")).hexdigest()[:8]
+    cid = re.sub(r"[^A-Za-z0-9_.-]", "_", str(comment_id or "0"))[:48]
+    fkey = re.sub(r"[^A-Za-z0-9_.-]", "_", str(file_key or "0"))[:48]
+    stem = os.path.splitext(original_name or "")[0]
+    stem = re.sub(r"[^A-Za-z0-9_.-]", "_", stem)[:60] or "attachment"
+    return f"{_COMMENT_ATTACHMENT_FILENAME_PREFIX}{cid}-{fkey}-{stem}-{_digest}{ext}"
+
+
+def _comment_attachment_proxy_url(owner: str, repo: str, source_url: str) -> str:
+    """Issue #5316：转存失败时的平台代理只读临时地址（短 TTL 签名，见 issues 路由）。"""
+    from urllib.parse import quote
+    from src.domains.runtime.vcs.api_client import sign_comment_attachment_proxy
+    try:
+        from src.domains.mgmt.public import get_browser_callback_url
+        base = (get_browser_callback_url() or "").rstrip("/")
+    except Exception:
+        base = ""
+    try:
+        exp, sig = sign_comment_attachment_proxy(owner, repo, source_url or "")
+    except Exception as e:
+        # 签名失败不产出裸 URL（避免未签名端点被复用），代理地址直接缺席。
+        log.warning(f"comment attachment proxy sign failed: {e}")
+        return ""
+    return (f"{base}/api/issues/{owner}/{repo}/comment-attachments/proxy"
+            f"?url={quote(source_url or '', safe='')}&exp={exp}&sig={sig}")
+
+
+def _comment_attachment_meta_key(owner: str, repo: str, issue_number) -> str:
+    """Issue #5316：评论附件结构化元数据的对象键（独立前缀，不混入附件目录）。"""
+    from src.kernel.config import OBS_PREFIX
+    prefix = (OBS_PREFIX or "").strip("/")
+    return f"{prefix}/{_COMMENT_ATTACHMENT_META_OBJECT}/{owner}/{repo}/{issue_number}.json"
+
+
+def _load_comment_attachment_meta(owner: str, repo: str, issue_number) -> dict:
+    """Issue #5316：读取评论附件元数据清单；缺失/损坏一律降级为空（不阻塞装配）。"""
+    import json as _json
+    raw = None
+    try:
+        from src.domains.runtime.storage import get_storage
+        storage = get_storage()
+        if storage:
+            raw = storage.read_bytes(_comment_attachment_meta_key(owner, repo, issue_number))
+        else:
+            path = os.path.join(WORKSPACE_DIR, "..", "data", _COMMENT_ATTACHMENT_META_OBJECT,
+                                owner, repo, str(issue_number) + ".json")
+            if os.path.isfile(path):
+                with open(path, "rb") as f:
+                    raw = f.read()
+    except Exception as e:
+        log.warning(f"comment attachment meta read failed {owner}/{repo}/#{issue_number}: {e}")
+        return {}
+    if not raw:
+        return {}
+    try:
+        data = _json.loads(raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else raw)
+    except Exception:
+        return {}
+    entries = data.get("entries") if isinstance(data, dict) else None
+    return entries if isinstance(entries, dict) else {}
+
+
+def _save_comment_attachment_meta(owner: str, repo: str, issue_number, entries: dict) -> None:
+    """Issue #5316：写回评论附件元数据清单（best-effort，失败仅告警）。"""
+    import json as _json
+    try:
+        payload = _json.dumps({"entries": entries}, ensure_ascii=False,
+                              sort_keys=True).encode("utf-8")
+        from src.domains.runtime.storage import get_storage
+        storage = get_storage()
+        if storage:
+            storage.save_bytes(_comment_attachment_meta_key(owner, repo, issue_number), payload)
+        else:
+            path = os.path.join(WORKSPACE_DIR, "..", "data", _COMMENT_ATTACHMENT_META_OBJECT,
+                                owner, repo, str(issue_number) + ".json")
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "wb") as f:
+                f.write(payload)
+    except Exception as e:
+        log.warning(f"comment attachment meta write failed {owner}/{repo}/#{issue_number}: {e}")
+
+
+def _comment_attachment_meta_id(entry: dict) -> tuple:
+    """Issue #5316：元数据条目的幂等键（完整 comment_id + file_key + original_name）。"""
+    return (str(entry.get("comment_id") or ""), str(entry.get("file_key") or ""),
+            str(entry.get("original_name") or ""))
+
+
+def _comment_id_of(comment) -> str:
+    if not isinstance(comment, dict):
+        return ""
+    for _k in ("id", "comment_id", "note_id"):
+        _v = comment.get(_k)
+        if _v not in (None, ""):
+            return str(_v)
+    return ""
+
+
+def _comment_body_of(comment) -> str:
+    if not isinstance(comment, dict):
+        return ""
+    return str(comment.get("body") or comment.get("note") or comment.get("content") or "")
+
+
+def _comment_attachment_failed(owner: str, repo: str, item: dict, reason: str) -> dict:
+    """Issue #5316：构造统一失败回执项（消除四处重复 failed dict 字面量）。"""
+    return {
+        "url": item.get("url", ""),
+        "comment_id": item.get("comment_id", ""),
+        "reason": reason,
+        "proxy_url": _comment_attachment_proxy_url(owner, repo, item.get("url", "")),
+    }
+
+
+def _comment_attachment_ok_item(entry: dict, url: str, size, reused: bool = False) -> dict:
+    """Issue #5316：构造统一成功项，回传结构化关联元数据（issue/评论/file_key/原名）。"""
+    item = {
+        "filename": entry.get("filename", ""),
+        "url": url,
+        "size": size,
+        "kind": "file",
+        "comment_id": entry.get("comment_id", ""),
+        "file_key": entry.get("file_key", ""),
+        "original_name": entry.get("original_name", ""),
+        "source_url": entry.get("source_url", ""),
+    }
+    if reused:
+        item["reused"] = True
+    return item
+
+
+def _transfer_comment_attachment(client, owner: str, repo: str, issue_number,
+                                 p: dict, existing: dict, entry: dict) -> dict:
+    """Issue #5316：单个评论附件的下载/保存编排（主函数只负责遍历与汇总）。
+
+    返回 {"skip": True} 表示媒体交由 #1748；{"failed": {...}} 表示显式失败回执；
+    {"ok": {...}, "entry": {...}} 表示成功/复用及更新后的结构化元数据条目。
+    """
+    from src.domains.runtime.vcs.api_client import (
+        USER_ATTACHMENT_IMAGE_EXTS, USER_ATTACHMENT_VIDEO_EXTS,
+        USER_ATTACHMENT_MAX_SIZE, USER_ATTACHMENT_TIMEOUT,
+    )
+    _raw_ext = os.path.splitext(p["original_name"] or "")[1].lower()
+    if _raw_ext in USER_ATTACHMENT_IMAGE_EXTS or _raw_ext in USER_ATTACHMENT_VIDEO_EXTS:
+        # 媒体附件由 Issue #1748 媒体链路转存，避免同源重复落盘。
+        return {"skip": True}
+    if _raw_ext and _raw_ext not in _COMMENT_ATTACHMENT_ALLOWED_EXTS:
+        # 显式非法扩展名（.html/.php/.js 等）直接拒绝，不下发外部内容。
+        return {"failed": _comment_attachment_failed(owner, repo, p, "unsupported file type")}
+
+    ext = _comment_attachment_ext(p["original_name"])
+    dl = None
+    if not ext and not entry.get("filename"):
+        # Issue #5316 Spec#3：无扩展名时先下载，按响应 Content-Type 判定合法文档类型。
+        dl = client.download_user_attachment_file(
+            p["url"], max_size=USER_ATTACHMENT_MAX_SIZE, timeout=USER_ATTACHMENT_TIMEOUT)
+        if "error" in (dl or {}):
+            return {"failed": _comment_attachment_failed(owner, repo, p, str(dl.get("error")))}
+        ext = _comment_attachment_ext(p["original_name"], dl.get("content_type"))
+        if not ext:
+            return {"failed": _comment_attachment_failed(
+                owner, repo, p, "unsupported file type")}
+
+    filename = entry.get("filename") or _comment_attachment_filename(
+        p["comment_id"], p["file_key"], p["original_name"], ext)
+    _base = {"filename": filename, "comment_id": p["comment_id"],
+             "file_key": p["file_key"], "original_name": p["original_name"],
+             "issue_number": str(issue_number), "source_url": p["url"]}
+    if filename in existing:
+        _att = existing[filename]
+        entry.update(_base)
+        entry["size"] = _att.get("size", 0)
+        return {"ok": _comment_attachment_ok_item(
+            entry, _att.get("url", ""), _att.get("size", 0), reused=True), "entry": entry}
+
+    if not ext:
+        ext = os.path.splitext(filename)[1].lower()
+    if dl is None:
+        dl = client.download_user_attachment_file(
+            p["url"], max_size=USER_ATTACHMENT_MAX_SIZE, timeout=USER_ATTACHMENT_TIMEOUT)
+        if "error" in (dl or {}):
+            return {"failed": _comment_attachment_failed(owner, repo, p, str(dl.get("error")))}
+    try:
+        url = _attach_save(owner, repo, issue_number, filename, dl["content"])
+    except Exception as e:
+        return {"failed": _comment_attachment_failed(owner, repo, p, f"save failed: {e}")}
+    entry.update(_base)
+    entry["size"] = dl.get("size", len(dl.get("content") or b""))
+    entry["saved_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    return {"ok": _comment_attachment_ok_item(entry, url, entry["size"]), "entry": entry}
+
+
+def _collect_issue_comment_file_attachments(owner: str, repo: str, issue_number,
+                                            comments, repo_key: str = "") -> dict:
+    """Issue #5316：评论内非媒体 user-attachments 鉴权下载 + 转存 + issue/comment 关联。
+
+    - 解析/扩展名复用 api_client 单一事实源；无扩展名附件按 Content-Type 判定。
+    - 幂等/关联：结构化元数据清单按 (comment_id, file_key, original_name) 关联；
+      确定性文件名内嵌完整幂等键的短哈希，避免截断碰撞。
+    - 失败：401/410/超时/保存失败均写入 failed（含平台代理只读临时地址），绝不静默。
+    - 媒体扩展名交由 Issue #1748 媒体链路处理，本函数跳过，避免重复转存。
+    """
+    from src.domains.runtime.vcs.api_client import (
+        USER_ATTACHMENT_IMAGE_EXTS, USER_ATTACHMENT_VIDEO_EXTS,
+        USER_ATTACHMENT_MAX_SIZE, USER_ATTACHMENT_TIMEOUT,
+    )
+    result: dict = {"ok": [], "failed": []}
+    try:
+        pairs: list[dict] = []
+        seen: set = set()
+        for c in comments or []:
+            cid = _comment_id_of(c)
+            body = _comment_body_of(c)
+            if not body:
+                continue
+            for link in parse_comment_attachment_links(body):
+                key = (cid, link["file_key"], link["original_name"])
+                if key in seen:
+                    continue
+                seen.add(key)
+                item = dict(link)
+                item["comment_id"] = cid
+                pairs.append(item)
+        if not pairs:
+            return result
+
+        repo_key = repo_key or f"gitcode:{owner}/{repo}"
+        try:
+            existing_list = _attach_list(owner, repo, issue_number) or []
+        except Exception:
+            existing_list = []
+        existing = {a.get("filename"): a for a in existing_list if a.get("filename")}
+        entries = _load_comment_attachment_meta(owner, repo, issue_number)
+        meta_changed = False
+
+        token = ""
+        try:
+            from src.domains.mgmt.public import get_gitcode_token
+            token = get_gitcode_token(repo_key=repo_key) or ""
+        except Exception:
+            token = ""
+        if not token:
+            result["failed"] = [
+                _comment_attachment_failed(owner, repo, p, "no repo token") for p in pairs]
+            return result
+
+        from src.domains.runtime.vcs.api_client import create_client
+        client = create_client(repo_key, token)
+        for p in pairs:
+            meta_key = "\x00".join((p["comment_id"], p["file_key"], p["original_name"]))
+            entry = entries.get(meta_key) if isinstance(entries.get(meta_key), dict) else {}
+            outcome = _transfer_comment_attachment(
+                client, owner, repo, issue_number, p, existing, entry)
+            if outcome.get("failed") is not None:
+                result["failed"].append(outcome["failed"])
+            elif outcome.get("ok") is not None:
+                entries[meta_key] = outcome["entry"]
+                meta_changed = True
+                result["ok"].append(outcome["ok"])
+        if meta_changed:
+            _save_comment_attachment_meta(owner, repo, issue_number, entries)
+    except Exception as e:
+        result["error"] = str(e)
+        log.warning(f"_collect_issue_comment_file_attachments failed: "
+                    f"{owner}/{repo}/{issue_number} -> {e}")
+    return result
+
+
+def _comment_attachment_failure_receipt(owner: str, repo: str, issue_number,
+                                        repo_key: str, result: dict) -> None:
+    """Issue #5316 Spec#1：失败落事件记录 + 向 Issue 评论回执（幂等，不重复刷屏）。
+
+    事件以 (issue + 失败指纹) 为幂等键；仅在新写入事件时回评，已记录过则跳过。
+    """
+    import hashlib
+    import json as _json
+    failed = list(result.get("failed") or [])
+    err = str(result.get("error") or "")
+    if not failed and not err:
+        return
+    # 指纹只取稳定字段（url/comment_id/reason），排除会随生成时间变化的 proxy 签名。
+    fp_src = _json.dumps(
+        [{"url": f.get("url", ""), "comment_id": f.get("comment_id", ""),
+          "reason": f.get("reason", "")} for f in failed] + [err],
+        ensure_ascii=False, sort_keys=True)
+    fp = hashlib.sha256(fp_src.encode("utf-8")).hexdigest()[:16]
+    idem = f"comment-attachment-receipt:{issue_number}:{fp}"
+    try:
+        from src.domains.runtime.event_store import append_event
+        seq = append_event(
+            repo_key=repo_key, event_type="comment_attachment_receipt",
+            title="评论附件转存失败回执", issue_id=f"#{issue_number}",
+            source="platform", actor="grape_bot",
+            summary=f"{len(failed)} 个评论附件转存失败",
+            payload={"failed": failed, "collect_error": err},
+            status="completed", idempotency_key=idem)
+    except Exception as e:
+        log.warning(f"comment attachment receipt event failed {owner}/{repo}/"
+                    f"#{issue_number}: {e}")
+        return
+    if seq <= 0:
+        # 已记录过（负 seq=幂等命中）或写入失败 → 不重复回评。
+        return
+    try:
+        from src.domains.mgmt.public import get_gitcode_token
+        from src.domains.runtime.vcs.api_client import create_client
+        token = get_gitcode_token(repo_key=repo_key or f"gitcode:{owner}/{repo}") or ""
+        if not token:
+            return
+        lines = ["[Grape 平台] ⚠️ 评论附件转存失败回执", "",
+                 "以下评论附件无法转存，Agent 可能读不到内容，请重新上传或改为粘贴到正文/评论："]
+        for f in failed[:20]:
+            _u = str(f.get("url") or "")
+            if len(_u) > 120:
+                _u = _u[:117] + "..."
+            lines.append(f"- 评论 {f.get('comment_id') or '-'}：{_u}（原因：{f.get('reason')}）")
+            _proxy = f.get("proxy_url") or ""
+            if _proxy:
+                lines.append(f"  - 临时只读代理（短时有效）：{_proxy}")
+        if err:
+            lines.append(f"- 采集异常：{err}")
+        _num = issue_number
+        try:
+            _num = int(str(issue_number).lstrip("#"))
+        except Exception:
+            pass
+        create_client(repo_key or f"gitcode:{owner}/{repo}", token).post_issue_comment(
+            _num, "\n".join(lines))
+        log.info(f"comment attachment receipt posted {owner}/{repo}/#{issue_number} "
+                 f"failed={len(failed)}")
+    except Exception as e:
+        log.warning(f"comment attachment receipt comment failed {owner}/{repo}/"
+                    f"#{issue_number}: {e}")
+
+
+def _collect_issue_comment_files_all(owner: str, repo: str, issue_number,
+                                     repo_key: str = "") -> dict:
+    """Issue #5316：拉取 Issue 全部评论后聚合转存其非媒体附件（任务装配入口）。
+
+    拉取失败降级为空评论（不阻塞装配）；转存/回执语义见
+    `_collect_issue_comment_file_attachments`。
+    """
+    comments: list = []
+    try:
+        from src.domains.mgmt.public import get_gitcode_token
+        from src.domains.runtime.vcs.api_client import create_client
+        token = get_gitcode_token(repo_key=repo_key) or ""
+        if token:
+            _num = issue_number
+            try:
+                _num = int(str(issue_number).lstrip("#"))
+            except Exception:
+                pass
+            comments = create_client(repo_key, token).list_issue_comments(_num) or []
+    except Exception as e:
+        log.warning(f"list comments for attachments failed: "
+                    f"{owner}/{repo}/{issue_number} -> {e}")
+        comments = []
+    result = _collect_issue_comment_file_attachments(owner, repo, issue_number, comments, repo_key)
+    try:
+        _comment_attachment_failure_receipt(
+            owner, repo, issue_number, repo_key or f"gitcode:{owner}/{repo}", result)
+    except Exception as e:
+        log.warning(f"comment attachment receipt failed {owner}/{repo}/#{issue_number}: {e}")
+    return result
+
 """需求中心（Issues Center）领域逻辑（issues_center）。
 
 从 src/domains/runtime/routes/tasks.py 拆分（tasks-module-refactor-and-task-id-disambiguation-design.md）：
@@ -6694,9 +7111,10 @@ def _collect_issue_media_attachments(owner: str, repo: str, issue_number, texts,
 """
 
 # Issue #1748 补充：平台自动转存媒体的文件名形态——#315 = user-image-<n>.<ext>；
-# #1748 = <uuid32>.<媒体扩展名>（UUID 命名由 spec 约定）。只回收这两类，
-# 用户手工上传的附件一律保留。
-_AUTO_TRANSFER_PREFIXES = ("user-image-", "user-attachment-")
+# #1748 = <uuid32>.<媒体扩展名>（UUID 命名由 spec 约定）。
+# Issue #5316：评论非媒体附件 = user-comment-attachment-<comment_id>-<file_key>-<name>.<ext>。
+# 只回收这几类自动转存文件，用户手工上传的附件一律保留。
+_AUTO_TRANSFER_PREFIXES = ("user-image-", "user-attachment-", "user-comment-attachment-")
 
 # Issue #4238：可取消集合与「人工处置可恢复」同源（含 failed）。
 _CANCELLABLE_ISSUE_STATUSES = RESUMABLE_ISSUE_STATUSES
