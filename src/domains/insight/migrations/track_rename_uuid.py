@@ -151,28 +151,33 @@ def migrate(conn: Any = None) -> int:
                         f"{ignore} INTO {new_table} ({pk_col}, {col_sql}) "
                         f"VALUES ({', '.join([ph] * (len(cols) + 1))})"
                     )
-                rows = cursor.execute(f"SELECT {sel} FROM {old_table}")
+                cursor.execute(f"SELECT {sel} FROM {old_table}")
                 # values 里旧主键在最前（不在搬运列时），下标要整体后移一位
                 _off = 0 if pk_in_cols else 1
                 repo_idx = (cols.index("repo_dim_id") + _off) if "repo_dim_id" in cols else -1
                 batch: list[tuple] = []
-                for row in rows.fetchall():
-                    values = list(row)
-                    old_id = values[pk_idx]
-                    if repo_idx >= 0:
-                        # 旧仓库维度 id(整数) → 新 UUID；映射不到（维度行缺失）就记空串
-                        values[repo_idx] = repo_map.get(str(values[repo_idx]), "")
-                    new_pk = _pk_uuid(old_table, old_id)
-                    if new_pk_in_cols:
-                        batch.append(tuple(values))
-                    else:
-                        # 旧主键单独取出后要从 values 里剔掉，否则参数比占位符多一个
-                        values.pop(pk_idx)
-                        batch.append((new_pk, *values))
-                    if len(batch) >= _MOVE_BATCH:
-                        cursor.executemany(insert_sql, batch)
-                        moved += len(batch)
-                        batch.clear()
+                # 分块取而不是整表 fetchall()：事件表可能很大，边读边写才不会把内存和 GC 压到失控
+                while True:
+                    chunk = cursor.fetchmany(_MOVE_BATCH)
+                    if not chunk:
+                        break
+                    for row in chunk:
+                        values = list(row)
+                        old_id = values[pk_idx]
+                        if repo_idx >= 0:
+                            # 旧仓库维度 id(整数) → 新 UUID；映射不到（维度行缺失）就记空串
+                            values[repo_idx] = repo_map.get(str(values[repo_idx]), "")
+                        new_pk = _pk_uuid(old_table, old_id)
+                        if new_pk_in_cols:
+                            batch.append(tuple(values))
+                        else:
+                            # 旧主键单独取出后要从 values 里剔掉，否则参数比占位符多一个
+                            values.pop(pk_idx)
+                            batch.append((new_pk, *values))
+                        if len(batch) >= _MOVE_BATCH:
+                            cursor.executemany(insert_sql, batch)
+                            moved += len(batch)
+                            batch.clear()
                 if batch:
                     cursor.executemany(insert_sql, batch)
                     moved += len(batch)

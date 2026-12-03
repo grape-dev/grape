@@ -40,6 +40,8 @@ TABLES = (
 INDEXES = (
     ("ix_grape_t_obs_track_event_day_name", _ddl._OBS_TRACK_EVENT_DAY_IDX_DDL),
     ("ix_grape_t_obs_track_event_day_page", _ddl._OBS_TRACK_EVENT_PAGE_IDX_DDL),
+    # 审计表按 created_at 前缀清理（保留期与事件表一致），没索引会全表扫
+    ("ix_grape_t_obs_track_audit_created", _ddl._OBS_TRACK_AUDIT_IDX_DDL),
 )
 
 EXPECTED = tuple(name for name, _ in TABLES)

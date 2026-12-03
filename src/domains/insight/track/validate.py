@@ -177,6 +177,11 @@ def check_event(evt, anon: bool = False):
     if why:
         return None, why
 
+    # repo_ref 落 dim_repo.repo_key（VARCHAR(256)）：超长会导致每次换码都失败并逐条告警打库
+    repo_ref = evt.get("repo_ref") if isinstance(evt.get("repo_ref"), str) else ""
+    if len(repo_ref) > 256:
+        return None, "bad_shape"
+
     out = {
         "event_id": evt.get("event_id"),
         "name": name,
@@ -184,7 +189,7 @@ def check_event(evt, anon: bool = False):
         "client_ts": evt.get("ts") if isinstance(evt.get("ts"), int) else 0,
         "page_id": (page or {}).get("id", "")[:48] if page else "",
         "props": props,
-        "repo_ref": evt.get("repo_ref") if isinstance(evt.get("repo_ref"), str) else "",
+        "repo_ref": repo_ref,
         "sample": _clamp_sample(evt.get("sample")),
         "rejected_props": rej,
         "redacted_props": red,

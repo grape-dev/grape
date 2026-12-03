@@ -2,7 +2,7 @@
 
 对外只暴露四样，接线就四处：
 
-- `OBS_TRACK_DDL_LIST`  给 `db_setup` 建表（7 张表）
+- `OBS_TRACK_DDL_LIST`  给 `db_setup` 建表（8 张，含审计表）
 - `router`              给 `grape_insight_server` include_router
 - `bootstrap()`         insight 进程启动时调用：播种目录 + 启动写入线程（幂等）
 - `stats()`             运维视角的队列水位/丢弃计数

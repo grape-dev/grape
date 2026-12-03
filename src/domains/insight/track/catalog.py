@@ -7,7 +7,11 @@
 seed 时写入 grape_t_obs_track_event_catalog.description，并对已存在的老行回填同步——
 INSERT OR IGNORE 命中不了老行，光加文案不重启不更新也看不出变化。
 """
+import logging
+
 from . import ddl as _ddl
+
+log = logging.getLogger(__name__)
 
 EVENT_CATALOG = [
     # 页面 PV（5）—— 无 props
@@ -142,6 +146,7 @@ def seed(conn) -> int:
     另跑一条 UPDATE 同步，值不同才写——改文案只需改本文件 + 重启，不必手改库。
     """
     added = 0
+    failed = 0
     for e in EVENT_CATALOG:
         schema_json = "{}"
         if e.get("props"):
@@ -161,6 +166,10 @@ def seed(conn) -> int:
                 "WHERE name=? AND (description IS NULL OR description <> ?)",
                 (desc, e["name"], desc),
             )
-        except Exception:  # noqa: BLE001 - 播种失败不该阻断启动
-            pass
+        except Exception as e:  # noqa: BLE001 - 播种失败不该阻断启动，但必须留痕
+            failed += 1
+            log.warning(f"obs-track catalog: 播种事件 {e.get('name')} 失败: {e!r}")
+    if failed:
+        # 目录为空会让所有事件被判 unknown_event 整批拒收，静默失败会把故障藏起来
+        log.warning(f"obs-track catalog: 播种失败 {failed} 条（成功新增 {added} 条）")
     return added
