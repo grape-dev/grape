@@ -7702,26 +7702,6 @@ def finalize_by_stream_end(task_id: str, fallback_text: str = "", exit_code: int
     return True
 
 
-def _handoff_resume_pending(task_id: str) -> bool:
-    """任务是否已发起续跑、续跑轮尚未收尾（Issue #5425 stale 收尾保护）。
-
-    续跑回队后 status=queued（或已被续跑轮认领 = running），errors 带 HANDOFF_RESUME。
-    此时旧流/旧客户端的 complete 是「被续跑轮取代的执行」的迟到信号：放行会
-    把任务写成 completed，续跑轮 claim 落空（rowcount=0）→ 交接补救静默丢失。
-    只跳过「非 running 的续跑等待态」；续跑轮自己（running）照常定案。
-    """
-    task = get_task(task_id)
-    if not task:
-        return False
-    try:
-        from src.domains.runtime.handoff_guard import resume_pending
-
-        return resume_pending(task)
-    except Exception as e:  # noqa: BLE001 - 保护判定失败按不保护（保持既有语义）
-        log.debug(f"_handoff_resume_pending skipped task={task_id}: {e}")
-        return False
-
-
 def _is_pending_self_report_timeout(task: dict) -> bool:
     """判死来源是否为「兜底超时」（sweep），而不是业务失败。
 
