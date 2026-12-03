@@ -216,12 +216,19 @@ def list_takeovers(repo_key: str, issue_id: str = "", status: str = "active", li
 @router.get("/sessions/{session_id}", operation_id="takeover_get",
             summary="Get takeover session (optionally renew token)")
 def get_takeover(session_id: str, renew: int = 0,
-                 user: dict = Depends(require_no_session_token)):
+                 user: dict = Depends(require_user_or_takeover)):
     try:
         sess = svc.get_session(session_id)
         if not sess:
             raise svc.TakeoverError(404, "not_found", "接管会话不存在")
-        if not svc.same_user(sess.get("user_id"), user):
+        if is_takeover_session(user):
+            # tko_ 只可读取自己那条会话：客户端换 git 券前需要确认 session/repo 绑定，
+            # 这条只读查询必须放行；写路径仍由 progress/request-finish 的归属校验兜住。
+            from src.kernel.auth_sdk.auth_token import takeover_session_key as _tko_key
+            if str(user.get("session_key") or "") != _tko_key(sess.get("task_id") or ""):
+                raise svc.TakeoverError(403, "not_owner", "该接管 token 不属于此会话",
+                                        {"required_auth": "user", "session_id": session_id})
+        elif not svc.same_user(sess.get("user_id"), user):
             raise svc.TakeoverError(403, "not_owner", "该接管会话不属于当前用户",
                                     {"required_auth": "user", "session_id": session_id})
         # Issue #4361：status 查询即心跳——active 会话刷新租约（失败不阻断查询）。
@@ -239,7 +246,7 @@ def get_takeover(session_id: str, renew: int = 0,
                "generation": sess.get("generation") or 0,
                "skipped_dispatches": _skipped,
                "skipped_message": svc.skipped_dispatch_message(_skipped)}
-        if renew:
+        if renew and not is_takeover_session(user):
             out["renew"] = svc.renew_takeover_session(session_id=session_id, user=user)
         return out
     except svc.TakeoverError as e:

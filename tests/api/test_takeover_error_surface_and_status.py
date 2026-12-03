@@ -202,6 +202,27 @@ def test_list_and_get_session_endpoints_are_200(client):
     assert got.json()["session"]["id"] == sid
 
 
+def test_tko_can_read_own_session_for_git_credential(client):
+    """tko_ 可读自己那条接管会话（工具换券前的 takeoverGet），但不能读别的会话。"""
+    from src.kernel.auth_sdk.auth_token import takeover_session_key
+
+    _seed()
+    sid = _start(client).json()["takeover_id"]
+    _as(client, 1, "tester")
+    # 模拟 tko_ 身份：同一 task_id 的 session_key 必须放行；写入仍另有 progress/finish 校验。
+    app.dependency_overrides[get_current_user_or_api_key] = lambda: {
+        "id": 1, "username": "tester", "auth_type": "takeover",
+        "session_kind": "takeover", "session_key": takeover_session_key("t_err_101"),
+        "token": "tko_x",
+    }
+    own = client.get(f"/api/takeover/sessions/{sid}")
+    assert own.status_code == 200, own.text
+    assert own.json()["session"]["id"] == sid
+    # 不属于该 tko_ 的会话必须拒绝
+    other = client.get("/api/takeover/sessions/tkos_not_this_task")
+    assert other.status_code == 404 or other.status_code == 403, other.text
+
+
 UUID_USER = "00000000-0000-4000-8000-0000000000aa"  # 合成 uuid（RFC 4122 v4 形态）
 
 
