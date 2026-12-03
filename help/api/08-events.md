@@ -191,3 +191,6 @@ Event 字段：`seq / repo_key / issue_id / event_type / source / agent_type / t
 | 出参 | 200 `{"device_token", "expires_in", "app_id"}`；令牌绑定 `app + device + 签发用户`，TTL 由 `GRAPE_TRACK_DEVICE_TTL_SEC` 控制（默认 86400s） |
 | 4xx | 401 未认证；404 `NOT_ENABLED`（匿名通道未启用，`GRAPE_TRACK_DEVICE_KEY` 未配置）；429 `ISSUE_RATE_LIMITED`（同设备当日已签发） |
 | 审计 | 落 `grape_t_obs_track_audit`（`device_token_issued`），只记绑定关系与 IP 哈希，不记令牌本身 |
+
+> 说明：本端点与 `GET /api/track/health` 不进入 OpenAPI 契约（凭据在请求体/仅运维用），
+> 见 `docs/track-ingest-budget.md`「两个不进契约的端点」。

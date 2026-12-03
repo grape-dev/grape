@@ -89,3 +89,23 @@ window_s 60  qps_over_window 50.4  drain_s 8.5
 2. 事件目录新增多 props 事件 → 重算 `MAX_EVENT_BYTES` / `MAX_BODY`
 3. 部署形态从单进程变多副本 → `_GLOBAL_QPS` 换共享计数并重新压测
 4. 看板窗口超过 90 天 → 调整 `RETENTION_DAYS` 或把长周期查询切到 rollup
+## 隐私字段口径（C1 复核答复）
+
+审计表 `grape_t_obs_track_audit.ip` 只存 IP 的 HMAC-SHA256 截断值（16 hex，不可逆），库内不落明文 IP。
+
+事件表 `grape_t_obs_track_event` 的 `user_id / org_id / device_id` 为**明文**，登记为例外，理由三条：
+
+1. 这三列是宿主业务标识（账号/组织/设备），不是凭据，明文是查询维度；做哈希会让「按用户看板」与去重口径同时失效。
+2. 写入面只有 insight 域，读面限于运维看板与排障查询，不出仓、不外发；导出与接口层不做自由文本透出。
+3. 生命周期与事件表一致（90 天保留 + 按 day 清理），到期即随事件行一并删除。
+
+未采用 PBKDF2 的原因：PBKDF2 是为**低熵口令**设计的慢哈希（迭代抬高单次成本）；此处输入是 IP，取值空间小且需要按请求高频计算，PBKDF2 既挡不住穷举（IPv4 全空间可离线枚举），又会让收数热路径付出迭代成本。用「服务端密钥 + HMAC-SHA256 + 截断」满足不可逆与去关联，且保持恒定开销；密钥缺失时 fail-closed（不写审计行）。
+
+## 两个不进程契约的端点（A2 复核答复）
+
+`POST /api/track/collect-anon` 与 `GET /api/track/health` 按设计**不收录**进 OpenAPI 契约：
+
+- `collect-anon` 的凭据是请求体内的 device_token（不是 Authorization 头），FastAPI 依赖链里没有对外认证依赖，契约的 `x-token-scope` 无法表达「设备令牌」这一类，硬塞进 `user_only/dual` 会误导调用方。
+- `health` 是进程内运维探针（队列水位/丢弃计数），只给部署与监控用，不对第三方开放。
+
+两者都在 `help/api` 有端点块，说明鉴权方式与出参；CLI 侧同样不提供命令（与「CLI 只暴露面向人的操作」一致）。
