@@ -165,3 +165,115 @@ def test_stats_empty_scope_returns_empty_structure():
     """无可见仓库 → 空结构（不 5xx、不降级为全量）。"""
     res = pa.stats({"id": 875454, "username": "nobody", "org_id": 0}, buckets=24)
     assert res["plugins"] == [] and res["total_calls"] == 0 and res["total_failed"] == 0
+
+
+# ---------------------------------------------------------------- Seam A：HTTP 路由
+
+def _client(user):
+    """TestClient + require_org_member override（口径同 test_obs_logs 路由用例）。"""
+    from fastapi.testclient import TestClient
+    from src.api.deps import require_org_member
+    from src.api.main import app
+    app.dependency_overrides[require_org_member] = lambda: user
+    return TestClient(app)
+
+
+def _drop_override():
+    from src.api.deps import require_org_member
+    from src.api.main import app
+    app.dependency_overrides.pop(require_org_member, None)
+
+
+def test_route_summary_empty_scope_returns_empty_not_5xx():
+    """无可见仓库 → 200 + 空结构（Spec：空数据不报错）。"""
+    cli = _client({"id": 875454, "username": "nobody", "org_id": 0})
+    try:
+        r = cli.get("/api/obs/plugin-calls/summary")
+        assert r.status_code == 200, r.text
+        j = r.json()
+        assert j["plugins"] == [] and j["total_calls"] == 0 and j["total_failed"] == 0
+    finally:
+        _drop_override()
+
+
+def test_route_summary_with_data_out_of_scope_404():
+    """有数据态出数（calls/失败率/last_called_at/序列）；越权 repo → 404。"""
+    _grant(REPO)
+    _seed_calls()
+    cli = _client(_user())
+    try:
+        r = cli.get("/api/obs/plugin-calls/summary")
+        assert r.status_code == 200, r.text
+        j = r.json()
+        by_name = {p["plugin"]: p for p in j["plugins"]}
+        a = by_name[MARK + "-a"]
+        assert a["calls"] == 3 and a["failed"] == 2
+        assert a["failure_rate"] == round(2 / 3, 4)
+        assert a["last_called_at"]
+        assert len(a["series"]) == 24, "默认 buckets=24 → 24 个小时桶"
+        assert j["total_calls"] == 4 and j["total_failed"] == 2
+        # 越权仓库 → 404（不给 403，避免探测存在性）
+        r = cli.get("/api/obs/plugin-calls/summary", params={"repo": "org/pg-theirs"})
+        assert r.status_code == 404, r.text
+        # 可见仓库正常收敛到该仓
+        r = cli.get("/api/obs/plugin-calls/summary",
+                    params={"repo": "org/pg-mine", "range_hours": 720, "buckets": 10})
+        assert r.status_code == 200, r.text
+        a2 = {p["plugin"]: p for p in r.json()["plugins"]}[MARK + "-a"]
+        assert len(a2["series"]) == 10, "720h+buckets=10 → 10 个加粗桶"
+    finally:
+        _drop_override()
+
+
+def test_route_detail_audit_fields_redaction_filters_pagination():
+    """明细：审计字段齐 + error_json 已脱敏 + 组合过滤/分页生效 + 越权 404。"""
+    _grant(REPO)
+    _seed_calls()
+    cli = _client(_user())
+    try:
+        r = cli.get("/api/obs/plugin-calls")
+        assert r.status_code == 200, r.text
+        j = r.json()
+        assert j["total"] == 4, "他人仓库/机器级行不得进用户面"
+        row = next(it for it in j["items"] if it["task_id"] == "t_5516b")
+        # 审计字段（Spec 验收：verified_uri 之外的审计字段）
+        for k in ("exit_code", "outcome", "task_id", "runtime_id", "repo_key", "error_json"):
+            assert k in row, f"明细行缺审计字段 {k}"
+        assert row["outcome"] == "failed" and row["exit_code"] == 2
+        assert row["repo_key"] == REPO and row["runtime_id"] == 11
+        assert "grape_SECRETXYZ123456" not in row["error_json"], "error_json 必须已脱敏"
+        assert "***" in row["error_json"]
+        # outcome 过滤
+        r = cli.get("/api/obs/plugin-calls", params={"outcome": "success"})
+        assert r.json()["total"] == 2
+        # 耗时区间过滤（ms）
+        r = cli.get("/api/obs/plugin-calls", params={"duration_min": 1000})
+        assert r.json()["total"] == 1
+        assert r.json()["items"][0]["task_id"] == "t_5516c"
+        # 关键字 + plugin 过滤
+        r = cli.get("/api/obs/plugin-calls",
+                    params={"plugin": MARK + "-b", "q": "health"})
+        assert r.json()["total"] == 1
+        # 分页
+        p1 = cli.get("/api/obs/plugin-calls", params={"limit": 2, "offset": 0}).json()
+        p2 = cli.get("/api/obs/plugin-calls", params={"limit": 2, "offset": 2}).json()
+        assert len(p1["items"]) == 2 and len(p2["items"]) == 2
+        assert {it["id"] for it in p1["items"]}.isdisjoint({it["id"] for it in p2["items"]})
+        # facets 齐备（筛选条下拉）
+        assert MARK + "-a" in p1["facets"]["plugins"]
+        # 越权 404
+        r = cli.get("/api/obs/plugin-calls", params={"repo": "org/pg-theirs"})
+        assert r.status_code == 404, r.text
+    finally:
+        _drop_override()
+
+
+def test_route_detail_empty_scope_returns_empty():
+    cli = _client({"id": 875454, "username": "nobody", "org_id": 0})
+    try:
+        r = cli.get("/api/obs/plugin-calls")
+        assert r.status_code == 200, r.text
+        j = r.json()
+        assert j["total"] == 0 and j["items"] == []
+    finally:
+        _drop_override()

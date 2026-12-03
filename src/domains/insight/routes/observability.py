@@ -664,6 +664,98 @@ def obs_tokens_stages(range: str = "24h", repo: str = "", user: dict = Depends(r
         log.warning(f"obs/tokens/stages failed user={user.get('id')}: {e}")
         raise HTTPException(status_code=500, detail={"code": 500, "message": "tokens failed"})
 
+
+# ---------------------------------------------------------------- 插件调用观测（Issue #5516）
+
+#: summary 窗口与序列桶的钳制上限（Spec 契约：range_hours 1–720；桶数上限远超
+#: 粒度自然上限——≤72h 小时桶 72 个、>72h 天桶 30 个，钳制只防异常入参）
+_PLUGIN_RANGE_MAX_HOURS = 720
+_PLUGIN_BUCKETS_MAX = 240
+
+
+@router.get(
+    "/plugin-calls/summary",
+    operation_id="obs_plugin_calls_summary",
+    summary="Plugin call aggregates (per-plugin usage / failure rate / trend)",
+    description=(
+        "Aggregated plugin call stats for the Observability plugins section: per-plugin "
+        "calls, failed (outcome failed|timeout), failure rate, avg duration, last call "
+        "time and a bucketed trend series (auto granularity: hourly <= 72h, daily above; "
+        "?buckets only coarsens). Default buckets=24 so the trend card renders out of the "
+        "box; buckets=0 disables the series. Scope is always the caller's visible "
+        "repositories; machine-level calls without a repo are excluded; an out-of-scope "
+        "?repo returns 404."
+    ),
+)
+def obs_plugin_calls_summary(
+    range_hours: int = 24,
+    repo: str = "",
+    ts_end: str = "",
+    buckets: int = 24,
+    user: dict = Depends(require_org_member),
+):
+    """插件调用聚合（薄路由层：参数钳制 + 复用 plugin_audit.stats）。"""
+    from src.domains.insight.observability import plugin_audit as pa
+    from src.domains.insight.observability.overview import RepoNotVisible
+    try:
+        _rh = max(1, min(int(range_hours or 24), _PLUGIN_RANGE_MAX_HOURS))
+        _bk = max(0, min(int(buckets or 0), _PLUGIN_BUCKETS_MAX))
+        return pa.stats(user, range_hours=_rh, ts_end=ts_end, repo=repo,
+                        include_last_called=True, include_series=True, buckets=_bk)
+    except RepoNotVisible:
+        raise HTTPException(status_code=404, detail={"code": 404, "message": "repo not found"})
+    except Exception as e:
+        log.warning(f"obs/plugin-calls/summary failed user={user.get('id')}"
+                    f" repo={repo!r} range={range_hours}: {e}")
+        raise HTTPException(status_code=500, detail={"code": 500, "message": "plugin calls failed"})
+
+
+@router.get(
+    "/plugin-calls",
+    operation_id="obs_plugin_calls",
+    summary="Plugin call audit detail (paged, redacted)",
+    description=(
+        "Paged plugin call audit rows for the Observability plugins section. Each row "
+        "carries the audit fields (plugin / command / adapter / outcome / exit_code / "
+        "task_id / runtime_id / repo_key) and a redacted error_json; secrets are masked "
+        "before storage and masked again on the way out. Filters: plugin, command, "
+        "adapter, outcome, repo, task_id, keyword, time range, duration min/max (ms), "
+        "limit/offset. Scope is the caller's visible repositories (machine-level calls "
+        "are excluded); an out-of-scope ?repo returns 404."
+    ),
+)
+def obs_plugin_calls(
+    plugin: str = "",
+    command: str = "",
+    adapter: str = "",
+    outcome: str = "",
+    repo: str = "",
+    task_id: str = "",
+    q: str = "",
+    since: str = "",
+    until: str = "",
+    duration_min: int | None = None,
+    duration_max: int | None = None,
+    limit: int = 100,
+    offset: int = 0,
+    user: dict = Depends(require_org_member),
+):
+    """插件调用明细（plugin_audit.query 直出：组合筛选 + facets + 分页）。"""
+    from src.domains.insight.observability import plugin_audit as pa
+    from src.domains.insight.observability.overview import RepoNotVisible
+    try:
+        return pa.query(user, plugin=plugin, command=command, adapter=adapter,
+                        outcome=outcome, repo=repo, task_id=task_id, q=q,
+                        since=since, until=until,
+                        duration_min=duration_min, duration_max=duration_max,
+                        limit=limit, offset=offset)
+    except RepoNotVisible:
+        raise HTTPException(status_code=404, detail={"code": 404, "message": "repo not found"})
+    except Exception as e:
+        log.warning(f"obs/plugin-calls failed user={user.get('id')}: {e}")
+        raise HTTPException(status_code=500, detail={"code": 500, "message": "plugin calls failed"})
+
+
 from src.kernel.repo_key import repo_key_candidates  # S94/D69：候选集统一
 
 
