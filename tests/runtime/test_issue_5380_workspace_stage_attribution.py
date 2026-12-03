@@ -36,7 +36,8 @@ def test_four_entrypoints_all_collapse_baseline_mismatch():
         assert info["phase"] == fi.WORKSPACE_PHASE
         assert info["phase_label"] == "工作区准备阶段"
         assert info["upstream_error_type"] == "ProcessKilled"
-        assert info["cause"]
+        # exit_code=-1 是 fail_task 哨兵而非真实信号，不得伪造 SIGHUP/cause。
+        assert not info.get("cause")
         assert "workspace baseline mismatch" in info["message"]
 
 
@@ -99,3 +100,48 @@ def test_classify_root_cause_buckets():
     assert fi.classify_root_cause({"error_type": "DispatchError",
                                    "phase": "dispatch"}) == "dispatch"
     assert fi.classify_root_cause({}) == ""
+
+REAL_TRUNCATED_MSG = (
+    "workspace baseline mismatch: issue=#5380 "
+    "path=/data/workspaces/grape-dev/grape/issues/5380/pr-2866/coding "
+    "expected_baseline=weekly-mys "
+    "actual_head=572187d1f97fc0c7ef59062d6f627643907b68a9 "
+    "ahead=1 behind=1 reason=head_mismatch "
+    "recovery_endpoint=/api/workspace/reset"
+)[:200]
+REAL_FULL_MSG = (
+    "workspace baseline mismatch: issue=#5380 "
+    "path=/data/workspaces/grape-dev/grape/issues/5380/pr-2866/coding "
+    "expected_baseline=weekly-mys "
+    "actual_head=572187d1f97fc0c7ef59062d6f627643907b68a9 "
+    "ahead=1 behind=1 reason=head_mismatch "
+    "recovery_endpoint=/api/workspace/reset"
+)
+
+
+def test_real_200_char_truncated_result_detected_from_full_errors():
+    # 真实回放：result 展示文本被 [:200] 截断且不含 reason=；完整 error 在 errors。
+    assert len(REAL_TRUNCATED_MSG) == 200
+    assert "workspace baseline mismatch:" in REAL_TRUNCATED_MSG
+    assert "reason=" not in REAL_TRUNCATED_MSG
+    info = fi.failure_info_for_exit([REAL_FULL_MSG], REAL_TRUNCATED_MSG, -1)
+    assert info["error_type"] == fi.WORKSPACE_SETUP_ERROR
+    assert info["phase"] == fi.WORKSPACE_PHASE
+    assert info["upstream_error_type"] == "ProcessKilled"
+    assert not info.get("cause")
+
+
+def test_structured_error_code_detected_even_with_truncated_message():
+    evidence = {"error_code": "WORKSPACE_BASELINE_MISMATCH",
+                "message": REAL_TRUNCATED_MSG}
+    info = fi.failure_info_for_exit([evidence], REAL_TRUNCATED_MSG, -1)
+    assert info["error_type"] == fi.WORKSPACE_SETUP_ERROR
+    assert info["phase"] == fi.WORKSPACE_PHASE
+
+
+def test_sentinel_exit_minus_one_does_not_fabricate_signal_cause():
+    info = fi.failure_info_for_exit(None, "任务失败", -1)
+    assert info["phase"] == "terminated"
+    assert info["error_type"] == "ProcessKilled"
+    assert not info.get("cause")
+    assert "SIGHUP" not in info["message"]
