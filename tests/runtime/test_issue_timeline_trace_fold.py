@@ -183,8 +183,7 @@ def test_issue_detail_route_wires_trace_origins():
     body_start = src.index("def get_issue_pipeline_by_id(")
     body_end = src.index("\ndef ", body_start + 10)  # 顶层下一个函数（嵌套 def 有缩进）
     body = src[body_start:body_end]
-    assert "attach_trace_origins(" in body
-    assert "trace_origin_resolver(" in body
+    assert "attach_trace_origins_for(" in body
 
 
 def test_trace_origins_noop_on_empty_input():
@@ -277,7 +276,7 @@ def test_both_routes_share_the_same_resolver():
     body = issues[issues.index("def get_issue_pipeline_by_id("):]
     body = body[:body.index("\ndef ", 10)]
     for src in (pipe, body):
-        assert "trace_origin_resolver(" in src
+        assert "attach_trace_origins_for(" in src
         assert "SELECT seq, payload FROM events" not in src, "路由里仍有重复的补查 SQL"
 
 
@@ -310,11 +309,15 @@ def test_trace_constants_are_named_not_literal():
     assert ps.TRACE_ACTOR == "grape-runtime"
     assert ps.TRACE_SOURCE == "system"
     src = Path(__file__).resolve().parents[2].joinpath(
-        "src/api/pipeline_status.py").read_text(encoding="utf-8")
+        "src/kernel/system_trace_events.py").read_text(encoding="utf-8")
     body = src[src.index("def is_system_trace_event("):]
-    body = body[:body.index("\ndef ", 10)]
     assert "TRACE_ACTOR" in body and "TRACE_SOURCE" in body
     assert '"grape-runtime"' not in body, "判定仍在用裸字符串"
+    # 业务层只从 kernel 引用，不再自己声明一份
+    api = Path(__file__).resolve().parents[2].joinpath(
+        "src/api/pipeline_status.py").read_text(encoding="utf-8")
+    assert "from src.kernel.system_trace_events import" in api
+    assert "def is_system_trace_event(" not in api
 
 
 def test_degraded_lookup_is_logged():
@@ -333,3 +336,96 @@ def test_degraded_lookup_is_logged():
     src = Path(__file__).resolve().parents[2].joinpath(
         "src/api/pipeline_status.py").read_text(encoding="utf-8")
     assert "trace origins: lookup failed" in src, "降级无日志"
+
+
+def test_trace_type_list_has_a_single_python_source():
+    """F-5：留痕类型清单只允许一份 Python 声明（kernel），其余引用它。"""
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[2]
+    decl = '("runtime_retry", "runtime_stalled", "runtime_blocked")'
+    hits = []
+    for path in (root / "src").rglob("*.py"):
+        text = path.read_text(encoding="utf-8", errors="ignore")
+        if decl in text:
+            hits.append(str(path.relative_to(root)))
+    assert hits == ["src/kernel/system_trace_events.py"], f"清单存在多份声明: {hits}"
+
+    cleanup = (root / "src/domains/runtime/engine/cleanup.py").read_text(encoding="utf-8")
+    assert "_TIMELINE_EVENT_TYPES = SYSTEM_TRACE_EVENT_TYPES" in cleanup
+    ddl = (root / "src/domains/runtime/migrations_ddl.py").read_text(encoding="utf-8")
+    assert "src/kernel/system_trace_events.py" in ddl, "SQL 字面量处缺口径指针注释"
+
+
+def test_event_detail_route_attaches_trace_fields():
+    """F-1：/api/events/detail/{seq} 必须下发 is_trace / origin_event_seq，
+    否则详情页的重定向分支永远不可达（留痕 seq 仍渲染空页）。"""
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[2]
+    src = (root / "src/domains/runtime/routes/events.py").read_text(encoding="utf-8")
+    body = src[src.index("def get_event_detail("):]
+    body = body[:body.index("\ndef ", 10)]
+    assert "attach_trace_origins_for(" in body, "事件详情路由未下发留痕字段"
+    assert 'result["failure_info"]' in body
+
+
+def test_redispatch_and_a2a_reject_trace_targets():
+    """F-2：接口层必须自己拒绝留痕 seq（UI 隐藏按钮不构成语义保证）。"""
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[2]
+    src = (root / "src/domains/runtime/routes/events.py").read_text(encoding="utf-8")
+    assert "def _guard_trace_target(" in src
+    guard = src[src.index("def _guard_trace_target("):]
+    guard = guard[:guard.index("\ndef ", 10)]
+    assert 'error_code": "TRACE_EVENT_NOT_EXECUTABLE"' in guard
+    assert "origin_event_seq" in guard, "拒绝时未给出原事件引导"
+    red = src[src.index("def redispatch_event("):]
+    red = red[:red.index("def redispatch_event_internal(")]
+    assert "_guard_trace_target(seq)" in red, "重派入口未守留痕"
+    a2a = src[src.index("async def a2a_redo_event("):]
+    a2a = a2a[:a2a.index("\ndef ", 10)] if "\ndef " in a2a else a2a
+    assert "_guard_trace_target(seq)" in a2a, "A2A 入口未守留痕"
+
+
+def test_guard_rejects_trace_and_allows_real_event():
+    """守卫行为：留痕 seq → 409（带原事件号）；普通事件 → 放行。"""
+    from src.domains.runtime.routes import events as ev_mod
+
+    class _Cur:
+        def __init__(self, row):
+            self._row = row
+
+        def execute(self, *a, **k):
+            return self
+
+        def fetchone(self):
+            return self._row
+
+        def close(self):
+            return None
+
+    class _Db:
+        def __init__(self, row):
+            self._cur = _Cur(row)
+
+        def cursor(self, *a, **k):
+            return self._cur
+
+    real = {"event_type": "issue_opened", "source": "gitcode", "actor": "user"}
+    trace = {"event_type": "runtime_retry", "source": "system", "actor": "grape-runtime"}
+    orig_db = ev_mod._rt_db
+    try:
+        ev_mod._rt_db = _Db((real["event_type"], real["source"], real["actor"]))
+        ev_mod._guard_trace_target(1)  # 普通事件放行
+
+        ev_mod._rt_db = _Db((trace["event_type"], trace["source"], trace["actor"]))
+        import pytest
+        from fastapi import HTTPException
+        with pytest.raises(HTTPException) as ei:
+            ev_mod._guard_trace_target(2)
+        assert ei.value.status_code == 409
+        assert ei.value.detail["error_code"] == "TRACE_EVENT_NOT_EXECUTABLE"
+    finally:
+        ev_mod._rt_db = orig_db
