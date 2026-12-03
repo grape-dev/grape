@@ -154,6 +154,48 @@ def test_patch_node_plugins_writes_back_and_audits(monkeypatch):
         "p5461-official", "p5461-missing"]
 
 
+def test_patch_node_plugins_drops_stale_pending_on_rebind(monkeypatch):
+    """QA 复审：单点改绑替换 plugins 后，被移出新清单的旧 plugin_pending 必须清除。"""
+    from src.domains.mgmt.routes import scenes
+    import src.api.deps as deps
+    import src.api.pipeline_config as pipeline_config
+
+    nodes = [{"id": "coding", "tag": "coding",
+              "plugins": ["p5461-stale-missing"],
+              "plugin_pending": ["p5461-stale-missing"]}]
+    captured = {}
+
+    monkeypatch.setattr(scenes, "_resolve_repo_key", lambda repo: _REPO)
+    monkeypatch.setattr(deps, "check_repo_access", lambda user, repo_key: None)
+    monkeypatch.setattr(pipeline_config, "_query_scene_by_id",
+                        lambda scene_id, repo_key="": {
+                            "id": scene_id, "nodes": captured.get("nodes", nodes)})
+    monkeypatch.setattr(pipeline_config, "invalidate_scene_cache", lambda: None)
+
+    def _update(scene_id=None, repo_key=None, nodes=None, **kw):
+        captured["nodes"] = nodes
+        return True
+
+    monkeypatch.setattr(pipeline_config, "update_custom_scene", _update)
+    user = {"id": _USER, "username": "u5461", "auth_type": "api_key"}
+
+    # 改绑到已安装插件：旧清单里的 pending 不再相关
+    out = scenes.set_scene_node_plugins(
+        _SCENE, "coding", scenes.SceneNodePluginsBody(plugins=["p5461-official"]),
+        user=user, repo="org/plugin-5461")
+    assert captured["nodes"][0]["plugins"] == ["p5461-official"]
+    assert not captured["nodes"][0].get("plugin_pending")
+    assert out["plugin_pending"] == []
+
+    # 清空清单：不得残留任何旧 pending
+    out = scenes.set_scene_node_plugins(
+        _SCENE, "coding", scenes.SceneNodePluginsBody(plugins=[]),
+        user=user, repo="org/plugin-5461")
+    assert captured["nodes"][0]["plugins"] == []
+    assert not captured["nodes"][0].get("plugin_pending")
+    assert out["plugin_pending"] == []
+
+
 def test_patch_node_plugins_blocks_user_scope(monkeypatch):
     from fastapi import HTTPException
     from src.domains.mgmt.routes import scenes
