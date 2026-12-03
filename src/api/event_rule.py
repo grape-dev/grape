@@ -160,9 +160,15 @@ def evaluate_event_action(event_type: str, payload: dict, vcs_source: str = "") 
     if event_type in _COMMENT_EVENT_TYPES:
         _role = detect_agent_self_comment(payload)
         if _role:
+            # Spec 技术方案 1：命中 Agent 自署名回执时在事件 payload 上落
+            # ``self_generated=true`` 标记，供后续派发/审计按来源识别。
+            if isinstance(payload, dict):
+                payload["self_generated"] = True
+                payload["self_generated_role"] = _role
             return {"decision": "skip",
                     "reason": f"agent_self_comment_prefix:{_role}",
-                    "actor_type": _get_actor(payload), "side_effect": ""}
+                    "actor_type": _get_actor(payload), "side_effect": "",
+                    "self_generated": True, "self_generated_role": _role}
 
     # 优先匹配平台专属规则
     evt_rules = rules.get((vcs_source, event_type))
