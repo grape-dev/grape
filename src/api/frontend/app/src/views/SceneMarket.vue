@@ -506,6 +506,14 @@
         }}</AGButton>
       </template>
     </AGModal>
+
+    <!-- ═══ 应用后凭据/缺件引导（Issue #5515）═══ -->
+    <SceneApplyGuideDialog
+      :open="applyGuide.open"
+      :guide="applyGuide.data"
+      @close="closeApplyGuide"
+      @go="goPluginDetail"
+    />
   </div>
 </template>
 
@@ -516,6 +524,8 @@ import AGButton from '@/components/ui/AGButton.vue'
 import AGModal from '@/components/ui/AGModal.vue'
 import AGInput from '@/components/ui/AGInput.vue'
 import AGSelect from '@/components/ui/AGSelect.vue'
+import SceneApplyGuideDialog from './SceneApplyGuideDialog.vue'
+import { buildGuide } from './scene-apply-guide'
 import { pluginsEnabled } from '@/lib/features'
 
 const G = globalThis
@@ -1123,6 +1133,44 @@ function confirmApply() {
     sceneDisplayName
   )
 }
+// ── 应用后凭据/缺件引导（Issue #5515）──
+// 有缺件弹三段引导（可关闭不阻断，关闭即走原跳转）；无缺件保持原 toast + 跳转。
+const applyGuide = reactive({
+  open: false,
+  data: { credential: [], missing: [], cleared: [], empty: true },
+})
+let applyGuideProceed = null
+function consumeApplyGuide(r, proceed) {
+  let guide
+  try {
+    guide = buildGuide({
+      credential_required: r && r.credential_required,
+      missing_plugins: r && r.missing_plugins,
+      cleared_plugins: r && r.cleared_plugins,
+    })
+  } catch (e) {
+    console.warn('build apply guide failed:', e)
+    guide = null
+  }
+  if (!guide || guide.empty) {
+    proceed()
+    return
+  }
+  applyGuide.data = guide
+  applyGuide.open = true
+  applyGuideProceed = proceed
+}
+function closeApplyGuide() {
+  applyGuide.open = false
+  const proceed = applyGuideProceed
+  applyGuideProceed = null
+  if (proceed) proceed()
+}
+function goPluginDetail(name) {
+  applyGuide.open = false
+  applyGuideProceed = null
+  if (name && G.app && typeof G.app.nav === 'function') G.app.nav('plugins', name)
+}
 function doApplyScene(sceneId, owner, repoName, workBranch, customFields, sceneDisplayName) {
   var repoFull = decodeURIComponent(owner) + '/' + decodeURIComponent(repoName)
   var reqBody = sceneDisplayName ? { display_name: sceneDisplayName } : {}
@@ -1156,11 +1204,15 @@ function doApplyScene(sceneId, owner, repoName, workBranch, customFields, sceneD
         }
       )
         .then(function () {
-          navAfter('')
+          consumeApplyGuide(r, function () {
+            navAfter('')
+          })
         })
         .catch(function (e) {
           console.warn('Advanced options save failed:', e)
-          navAfter('（高级选项保存失败）')
+          consumeApplyGuide(r, function () {
+            navAfter('（高级选项保存失败）')
+          })
         })
     })
     .catch(function (e) {

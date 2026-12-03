@@ -335,6 +335,21 @@
   "convert_title": "Confirm Scope Conversion",
   "convert_name": "Confirm conversion of \"{name}\"",
   "retry": "Retry",
+  "scene_apply_guide": {
+    "title": "Scene applied with items to finish",
+    "credential_title": "Plugin credentials not configured",
+    "credential_desc": "These installed plugins are missing credentials; configure them so related nodes can run.",
+    "credential_secondary": "This plugin also lacks credentials; complete them after installation.",
+    "missing_title": "Plugins not installed",
+    "missing_desc": "The scene nodes reference these plugins; install them so related nodes can run.",
+    "cleared_title": "Personal plugins removed",
+    "cleared_desc": "Personal plugins are not carried across repositories. The following plugins were removed; reselect or install them in the target repository.",
+    "go_config": "Configure",
+    "go_install": "Install",
+    "unknown_plugin": "Not in marketplace",
+    "required_tag": "required",
+    "later": "Later"
+  },
   "error_param_missing": "Scene parameters missing; returned to scene list",
   "error_scene_not_found": "Scene not found",
   "v2": {

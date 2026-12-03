@@ -335,6 +335,21 @@
   "convert_title": "确认转换作用域",
   "convert_name": "确认转换「{name}」",
   "retry": "重试",
+  "scene_apply_guide": {
+    "title": "场景已应用，还有待完善项",
+    "credential_title": "插件凭据未配置",
+    "credential_desc": "以下插件已安装但缺少凭据，配置后相关节点才能正常运行。",
+    "credential_secondary": "该插件同时缺少凭据，安装后请补齐。",
+    "missing_title": "插件未安装",
+    "missing_desc": "场景节点引用了以下插件，安装后相关节点才能正常运行。",
+    "cleared_title": "个人插件已清理",
+    "cleared_desc": "跨仓库应用时不携带个人插件，以下插件已被移除，请在目标仓库重新选择或安装。",
+    "go_config": "去配置",
+    "go_install": "去安装",
+    "unknown_plugin": "市场未收录",
+    "required_tag": "必填",
+    "later": "稍后处理"
+  },
   "error_param_missing": "场景参数缺失，已返回场景列表",
   "error_scene_not_found": "场景不存在",
   "v2": {

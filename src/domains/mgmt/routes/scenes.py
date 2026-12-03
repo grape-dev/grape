@@ -1001,6 +1001,79 @@ def _normalize_scene_category(cat_l1_id: int, cat_l2_id: int) -> tuple[int, int]
     return normalize_category_pair(cat_l1_id, cat_l2_id)
 
 
+def _iter_scene_plugins(nodes: list) -> list[dict]:
+    """场景节点声明的插件清单（Issue #5515）。
+
+    复用 ``merge_plugin_scopes`` 的统一继承链口径：节点级多选 + Agent 类型种子
+    默认（按节点 tag 读取 agent-description.json）合并去重，保留最高优先级来源。
+    返回 ``[{"name": 插件名, "scope": "node"|"agent"}]``；采集异常由调用方兜底。
+    """
+    from src.domains.mgmt.plugins.resolver import get_agent_plugins, merge_plugin_scopes
+    node_plugins: list[str] = []
+    agent_plugins: list[str] = []
+    for node in nodes or []:
+        if not isinstance(node, dict):
+            continue
+        for p in node.get("plugins") or []:
+            if isinstance(p, str) and p.strip():
+                node_plugins.append(p.strip())
+        tag = (node.get("tag") or "").strip().lower()
+        if tag:
+            agent_plugins.extend(get_agent_plugins(tag))
+    return merge_plugin_scopes(node=node_plugins, agent=agent_plugins)
+
+
+def _lookup_plugin_market(name: str) -> tuple[object, str, str]:
+    """查插件市场在架记录（Issue #5515）。
+
+    返回 ``(market_id, market_status, display_name)``：market_status 为
+    ``"listed"``（市场 ``status='active'`` 可安装）/``"unknown"``（市场未收录）。
+    market_id 缺失为 None；市场表 id 为 TEXT（uuid）时按原值返回，数字 id 统一转 int。
+    """
+    from src.kernel.session_manager import db, db_lock
+    with db_lock:
+        row = db.execute(
+            "SELECT id, display_name FROM grape_t_plugin WHERE name=? AND status='active' "
+            "ORDER BY updated_at DESC, id DESC LIMIT 1", (name,)).fetchone()
+    if not row:
+        return None, "unknown", ""
+    market_id = row[0]
+    try:
+        market_id = int(market_id)
+    except (TypeError, ValueError):
+        pass
+    return market_id, "listed", row[1] or ""
+
+
+def _collect_missing_plugins(nodes: list) -> list[dict]:
+    """收集场景声明但未安装的插件清单（Issue #5515）。
+
+    安装事实源 = ``grape_t_plugin_registry``（``get_plugin`` 含 disabled）：
+    registry 无命中即缺件；命中但 ``disabled`` 不算缺件（与 #5490 口径一致）。
+    市场表（``grape_t_plugin``，``status='active'``）在售补 ``market_id`` +
+    ``market_status='listed'``，未收录为 ``unknown``。采集异常由调用方兜底 ``[]``，
+    不阻塞 apply。
+    """
+    from src.domains.mgmt.plugins.registry import get_plugin
+    missing: list[dict] = []
+    for entry in _iter_scene_plugins(nodes):
+        name = entry.get("name") or ""
+        if not name:
+            continue
+        installed = get_plugin(name)
+        if installed:
+            continue
+        market_id, market_status, market_display_name = _lookup_plugin_market(name)
+        missing.append({
+            "name": name,
+            "display_name": market_display_name or name,
+            "scope": entry.get("scope") or "node",
+            "market_id": market_id,
+            "market_status": market_status,
+        })
+    return missing
+
+
 def _collect_plugin_credential_requirements(nodes: list, user_id: int | str = 0) -> list[dict]:
     """收集场景插件中"凭据未配置"的协商清单（Issue #1089 挂点①，应用场景时弹凭据配置）。
 
@@ -1018,21 +1091,9 @@ def _collect_plugin_credential_requirements(nodes: list, user_id: int | str = 0)
     """
     from src.domains.mgmt.user.db import get_credential
     from src.domains.mgmt.plugins.registry import get_plugin
-    from src.domains.mgmt.plugins.resolver import (
-        get_agent_plugins, merge_plugin_scopes, resolve_plugin_credentials)
-    node_plugins: list[str] = []
-    agent_plugins: list[str] = []
-    for node in nodes or []:
-        if not isinstance(node, dict):
-            continue
-        for p in node.get("plugins") or []:
-            if isinstance(p, str) and p.strip():
-                node_plugins.append(p.strip())
-        tag = (node.get("tag") or "").strip().lower()
-        if tag:
-            agent_plugins.extend(get_agent_plugins(tag))
+    from src.domains.mgmt.plugins.resolver import resolve_plugin_credentials
     requirements = []
-    for entry in merge_plugin_scopes(node=node_plugins, agent=agent_plugins):
+    for entry in _iter_scene_plugins(nodes):
         name = entry["name"]
         plugin = get_plugin(name)
         if not plugin:
@@ -1509,8 +1570,15 @@ def apply_market_scene(market_id: int, user: dict = Depends(require_no_session_t
     except Exception as _e:
         log.warning(f"apply_market_scene: collect plugin credential requirements failed: {_e}")
         credential_required = []
+    # Issue #5515：节点声明但未安装的插件清单（采集异常兜底 []，不阻塞 apply）
+    try:
+        missing_plugins = _collect_missing_plugins(nodes)
+    except Exception as _e:
+        log.warning(f"apply_market_scene: collect missing plugins failed: {_e}")
+        missing_plugins = []
     return {"message": f"场景 '{scene['display_name']}' 已创建", "scene_id": scene_id,
             "credential_required": credential_required,
+            "missing_plugins": missing_plugins,
             "cleared_skills": _stripped_personal}
 
 @router.get("/market/{market_id}/experience-check", operation_id="scenes_market_experience_check", summary="Market scene experience pre-check", description="Pre-check before experiencing: {repo_exists, scene_applied, full_name, scene_name}.")
@@ -4165,6 +4233,12 @@ def apply_scene(owner: str, repo: str, body: ApplySceneRequest,
     except Exception as _e:
         log.warning(f"apply_scene: collect plugin credential requirements failed: {_e}")
         credential_required = []
+    # Issue #5515：节点声明但未安装的插件清单（采集异常兜底 []，不阻塞 apply）
+    try:
+        missing_plugins = _collect_missing_plugins(nodes)
+    except Exception as _e:
+        log.warning(f"apply_scene: collect missing plugins failed: {_e}")
+        missing_plugins = []
 
     return {
         "message": f"场景 '{cfg.get('name', body.scene_id)}' 已应用",
@@ -4174,6 +4248,7 @@ def apply_scene(owner: str, repo: str, body: ApplySceneRequest,
         "skipped": skipped_cnt,
         "failed": failed_cnt,
         "credential_required": credential_required,
+        "missing_plugins": missing_plugins,
     }
 
 def app_current_repo():
