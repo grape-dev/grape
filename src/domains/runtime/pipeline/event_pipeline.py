@@ -2990,6 +2990,59 @@ def _promote_status_changed_new_issue(evt: dict, repo_key: str) -> bool:
     return True
 
 
+def _local_engine_hidden_5294() -> bool:
+    """Issue #5294：本机引擎识别是否已关闭（自动选机与失败原因共用的单一判定入口）。"""
+    from src.domains.runtime.engine.engine_select import disable_recognize_local_engine
+    return disable_recognize_local_engine()
+
+
+def _auto_pick_excl_local_sql_5294(hidden: bool | None = None) -> str:
+    """Issue #5294：engine_id=0 自动选机 SQL 排除本机直连行（credential_id=0）的片段。
+
+    开关关闭 → 空串（SQL 与现状逐字一致，默认零行为变化）；开关开启 → 追加谓词，
+    使自动选机选不到本机行，由调用方走显式 engine_unavailable，不回退本机行。
+    ``hidden`` 由调用方一次判定后传入，避免同一处反复读配置文件。
+    """
+    if hidden is None:
+        hidden = _local_engine_hidden_5294()
+    return " AND credential_id<>0" if hidden else ""
+
+
+def _engine_unavailable_reason_5294(hidden: bool | None = None) -> str:
+    """Issue #5294：engine_unavailable 的显式原因。
+
+    开关开启时必须点明「本机引擎不参与派发」，否则用户按原提示去配本机引擎，
+    拿到的仍是同一个空池（原因与结果不符）。
+    """
+    if hidden is None:
+        hidden = _local_engine_hidden_5294()
+    msg = "无可用引擎（engine_unavailable），请配置仓库/全局/本机引擎"
+    if hidden:
+        msg += ("；本机引擎识别已关闭（disable_recognize_local_engine），本机直连引擎"
+                "不参与派发，若需该机算力请以 worker 方式注册接入")
+    return msg
+
+
+def _no_remote_online_engine_5294() -> bool:
+    """Issue #5294：开关开启且全站已无任何「非本机」在线引擎（远端池为空）。
+
+    用于失败文案与广播池兜底的诚实判定：开关开启后本机直连行不再认领/执行，
+    「全站只剩本机在线行」等于没有可认领方——此时不能再报「引擎全部离线」或把任务
+    留在 queued（黑洞），必须点明开关并显式失败。
+    """
+    if not _local_engine_hidden_5294():
+        return False
+    try:
+        with db_lock:
+            c = _rt_db.cursor()
+            c.execute("SELECT COUNT(*) FROM agent_runtimes "
+                      "WHERE status='online' AND credential_id<>0")
+            return int((c.fetchone() or [0])[0] or 0) == 0
+    except Exception as _e:
+        log.warning(f"Pipeline: remote online engine count failed (assume none): {_e}")
+        return False
+
+
 def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
                  repo_key_override: str = "", replay: bool = False) -> dict:
     """事件处理管道入口：归一化 → 路由 → 存储 → 返回结果
@@ -3380,8 +3433,12 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
     # 回流对账（老问题 3/26 顺手覆盖）。查表异常一律放行，PR 订阅预匹配（1.5 节）不受影响。
     # S19：issue_reopened / issue_assigned / issue_labeled 元数据回声——update_issue
     # 非 body 修改记 issue_meta（编号键），命中即拦（bot 接管/reopen/打标签回声）。
-    # S24 例外（对齐 1.5 预匹配语义）：bot 建的 PR 必须放行给 QA 审查——PR opened 是
-    # 流水线必需环节（coding→qa），bot 动作回流默认拦唯独此通道保留（问题 3 原设计）。
+    # S24 精确语义（修订）：PR opened 是"新的合入请求"，一律放行给审查——不再按 actor
+    # 区分。旧口径只豁免 bot actor，于是经平台代建、用发起人 token 建出来的 PR
+    # （回流 actor 是人）在台账命中后被当回声吞掉，三条审查一条都不派（实测事故形态）。
+    # 台账对 PR 族只保留 updated/merged 的用途：拦"纯文本编辑回声"与"我们自动合并的回流"。
+    # 重复派发由派发侧承担——订阅通道按 (repo, pr, head_sha, skill) 去重闸门，主路由有
+    # 阶段/活跃事件闸门，故 opened 放行不会造成同轮重复审查。
     # S26/E2 精确语义：pull_request_updated 命中台账时若有新 commit（oldrev/commits）
     # 放行给 qa 复审（Issue #46 QA↔coding 回流闭环）——拦回声（纯文本编辑）不拦流转。
     # Issue #4185：目标分支变化属人工动作（非系统回声），与「有新 commit」同等放行，
@@ -3392,7 +3449,9 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
                       "issue_reopened", "issue_assigned", "issue_labeled"):
         try:
             _payload = evt.get("payload", {}) or {}
-            _pr_opened_exempt = (event_type == "pull_request_opened" and _is_bot_actor)
+            # 任何作者新开的 PR 都要送审：代建 PR 用的是发起人 token，回流 actor 是人，
+            # 旧口径（仅 bot 豁免）会把这类 PR 的 opened 当回声吞掉。见上方 S24 修订说明。
+            _pr_opened_exempt = (event_type == "pull_request_opened")
             # Issue #4185：单点触发判定（有新 commit 或目标分支变化），与 1.5 预匹配/主路由同口径
             _pr_update_triggers = (event_type == "pull_request_updated"
                                    and _pr_update_triggers_subscription(_payload))
@@ -4437,7 +4496,7 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
         if _scene_missing:
             _fail_event(seq, _scene_missing_failure_reason(_issue_scene, agent_type, repo_key))
         else:
-            _fail_event(seq, "无可用引擎（engine_unavailable），请配置仓库/全局/本机引擎")
+            _fail_event(seq, _engine_unavailable_reason_5294())
         return result
     # Plugin 模式 + engine_id=0：无主池任务（广播），多个引擎通过 claim_by_tag 竞争认领。
     # 非 direct 模式均走广播（queue_remote + auto）；仅 direct 模式走本机 direct（自动选引擎）。
@@ -4453,6 +4512,11 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
                             skill_path, skill_id, evt, issue_id, runtime_id or 0,
                             pool_engine_source=_pool_source)
         _reason_offline = f"场景绑定的引擎全部离线（scene={_issue_scene}, agent={agent_type}），请检查引擎在线状态"
+        # Issue #5294：开关开启后本机直连行不再参与派发/认领——若全站已无远端在线引擎，
+        # 「全部离线」与「请配置本机引擎」都是误导（用户照做仍拿到同一个空池），点明开关。
+        if _no_remote_online_engine_5294():
+            _reason_offline += ("；本机引擎识别已关闭（disable_recognize_local_engine），"
+                                "本机直连引擎不参与派发，请配置 worker 引擎后重派")
         # Issue #3790：场景未登记时不得归档成「引擎全部离线」，先报仓内不存在（原因码 scene_missing）
         if _scene_missing:
             _reason_offline = _scene_missing_failure_reason(_issue_scene, agent_type, repo_key)
@@ -4483,20 +4547,39 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
     if engine_id == 0 and is_plugin_mode() and get_execution_mode() != EXEC_MODE_DIRECT:
         _be = backend or "opencode"
         # 智能推荐模式：强制限定 opencode 引擎认领（推荐任务轻量，opencode 最快）
+        _rec_no_claimant_5294 = False
         if _is_scene_recommend:
             try:
                 import json as _json
+                # Issue #5294：本机直连行（credential_id=0）在开关开启后停止认领，
+                # 广播池必须同源排除——否则任务写进池子无人认领，永停 queued。
+                _local_off_5294 = _local_engine_hidden_5294()
+                _excl_local_5294 = _auto_pick_excl_local_sql_5294(_local_off_5294)
                 with db_lock:
                     c = _rt_db.cursor()
-                    c.execute("SELECT id FROM agent_runtimes WHERE name='opencode' AND status='online'")
+                    c.execute("SELECT id FROM agent_runtimes WHERE name='opencode' "
+                              f"AND status='online'{_excl_local_5294}")
                     _oc_ids = [r[0] for r in c.fetchall()]
                 if _oc_ids:
                     _pool_engine_ids = _json.dumps(_oc_ids)
                     log.info(f"Pipeline (plugin broadcast): 智能推荐限定 opencode engines={_oc_ids}")
+                elif _local_off_5294 and _no_remote_online_engine_5294():
+                    # 无远端 opencode 且全站只剩本机在线行 → 「兜底放行」也是黑洞
+                    _rec_no_claimant_5294 = True
+                    log.warning("Pipeline (plugin broadcast): 智能推荐无远端可认领引擎 "
+                                "(disable_recognize_local_engine=on), seq=%s", seq)
                 else:
                     log.info("Pipeline (plugin broadcast): 智能推荐无 online opencode，不限定（兜底放行）")
             except Exception as _oe:
                 log.warning(f"Pipeline: 智能推荐 opencode 过滤失败: {_oe}")
+        if _rec_no_claimant_5294:
+            _create_failed_task(repo_key, seq, agent_type, backend or "", skill_name,
+                                skill_path, skill_id, evt, issue_id, runtime_id or 0,
+                                pool_engine_source=_pool_source)
+            _fail_event(seq, "无可用引擎（engine_unavailable）：智能推荐任务无远端引擎可认领"
+                             "（本机引擎识别已关闭 disable_recognize_local_engine，"
+                             "本机直连引擎不参与派发），请配置 worker 引擎后重派")
+            return result
         log.info(f"Pipeline (plugin broadcast): engine_id=0 pool_tag={agent_type} pool_engine_ids={_pool_engine_ids} seq={seq}")
         if _be and seq > 0 and (skill_name or _is_scene_recommend):
             # local-claimer 设计：场景绑定 → 'scene'（#253 硬约束，全灭不降级）；
@@ -4522,6 +4605,13 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
         return result
     # engine_id=0：plugin direct/auto 兜底 → 自动选一个本机在线引擎执行
     if not engine_id:
+        # Issue #5294：开关开启（不识别本机引擎）→ 自动选机一律排除本机直连行
+        # （credential_id=0）。执行侧 local_claimer 在开关开启时已停止认领，选中本机行
+        # 只会把任务留在 queued（无人认领的黑洞）；与读路径同源，选不到即走显式
+        # engine_unavailable 失败，不回退本机行、不静默改派。
+        _local_off_5294 = _local_engine_hidden_5294()
+        _excl_local_5294 = _auto_pick_excl_local_sql_5294(_local_off_5294)
+        _no_engine_msg_5294 = _engine_unavailable_reason_5294(_local_off_5294)
         # Issue #253 改动4：有显式绑定时 direct 自动选机只允许在绑定集合内挑（宁失败不跑飞）。
         # 原行为：全站 online/healthy 查询（opencode>codearts>其他），hermes 等池外引擎可被选中。
         _pool_ids_253 = []
@@ -4547,7 +4637,7 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
                     _ph253 = ",".join("?" * len(_pool_ids_253))
                     _c.execute(
                         f"SELECT id, name FROM agent_runtimes WHERE status='online' AND healthy=1 "
-                        f"AND id IN ({_ph253}) "
+                        f"AND id IN ({_ph253}){_excl_local_5294} "
                         f"ORDER BY CASE name WHEN 'opencode' THEN 0 WHEN 'codearts' THEN 1 ELSE 2 END LIMIT 1",
                         tuple(_pool_ids_253))
                     _row = _c.fetchone()
@@ -4566,7 +4656,9 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
                                     skill_path, skill_id, evt, issue_id, runtime_id or 0,
                                     pool_engine_source=_pool_source)
                 _fail_event(seq, f"场景绑定的引擎（{', '.join(sorted(set(_bind_names_253)))}）"
-                                 f"全部不可用，direct 模式无法选机（Issue #253）")
+                                 f"全部不可用，direct 模式无法选机（Issue #253）"
+                                 + ("；本机引擎识别已关闭（disable_recognize_local_engine），"
+                                    "本机直连引擎不参与派发" if _local_off_5294 else ""))
                 return result
         else:
             # 无绑定（空 pool）→ 原全站自动选机行为不变
@@ -4589,10 +4681,10 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
                     _is_personal = is_org_personal(_mr_org_id) if _mr_org_id else True
                     if _mr_org_id and not _is_personal:
                         # 非个人组织：只选 org_id 匹配的引擎（不含 global org_id=0）
-                        _c.execute("SELECT id, name FROM agent_runtimes WHERE status='online' AND healthy=1 AND org_id=? ORDER BY CASE name WHEN 'opencode' THEN 0 WHEN 'codearts' THEN 1 ELSE 2 END LIMIT 1", (_mr_org_id,))
+                        _c.execute(f"SELECT id, name FROM agent_runtimes WHERE status='online' AND healthy=1{_excl_local_5294} AND org_id=? ORDER BY CASE name WHEN 'opencode' THEN 0 WHEN 'codearts' THEN 1 ELSE 2 END LIMIT 1", (_mr_org_id,))
                     else:
                         # 个人组织/无组织：选 org_id=0 的本机引擎（兼容全局）
-                        _c.execute("SELECT id, name FROM agent_runtimes WHERE status='online' AND healthy=1 AND (org_id=0 OR org_id=?) ORDER BY CASE name WHEN 'opencode' THEN 0 WHEN 'codearts' THEN 1 ELSE 2 END LIMIT 1", (_mr_org_id,))
+                        _c.execute(f"SELECT id, name FROM agent_runtimes WHERE status='online' AND healthy=1{_excl_local_5294} AND (org_id=0 OR org_id=?) ORDER BY CASE name WHEN 'opencode' THEN 0 WHEN 'codearts' THEN 1 ELSE 2 END LIMIT 1", (_mr_org_id,))
                     _row = _c.fetchone()
                 log.info(f"Pipeline: engine query done, row={_row}, seq={seq}")
                 if _row:
@@ -4604,14 +4696,14 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
                     _create_failed_task(repo_key, seq, agent_type, backend or "", skill_name,
                                         skill_path, skill_id, evt, issue_id, runtime_id or 0,
                                         pool_engine_source=_pool_source)
-                    _fail_event(seq, "无可用引擎（engine_unavailable），请配置仓库/全局/本机引擎")
+                    _fail_event(seq, _no_engine_msg_5294)
                     return result
             except Exception as _e:
                 log.warning(f"Pipeline: auto-select engine failed: {_e}")
                 _create_failed_task(repo_key, seq, agent_type, backend or "", skill_name,
                                     skill_path, skill_id, evt, issue_id, runtime_id or 0,
                                     pool_engine_source=_pool_source)
-                _fail_event(seq, "无可用引擎（engine_unavailable），请配置仓库/全局/本机引擎")
+                _fail_event(seq, _no_engine_msg_5294)
                 return result
     try:
         # Issue #372 §12.7: dispatch 段包 try/except，异常时 _fail_event 释放 guard

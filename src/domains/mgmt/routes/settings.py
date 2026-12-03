@@ -36,6 +36,19 @@ from src.domains.runtime import public as _rt
 
 router = APIRouter(prefix="/api/settings", tags=["settings"])
 
+
+def _hide_local_engine_runtimes(runtimes):
+    """Issue #5294：开关开启时不识别本机引擎，设备/引擎读面统一剔除 credential_id=0 行。
+
+    agent-runtimes 与 runtime-devices 两个出口共用本函数，避免开关只覆盖其中一处
+    （QA F2：设备视图此前仍全量下发本机直连引擎）。
+    """
+    from src.domains.runtime.engine.engine_select import (
+        disable_recognize_local_engine, is_local_direct_member)
+    if not disable_recognize_local_engine():
+        return runtimes
+    return [rt for rt in (runtimes or []) if not is_local_direct_member(rt)]
+
 # 稳定的 warning code（响应里只回 code，文案由前端按 code 本地化；
 # 具体异常原文只进服务端日志，避免内部信息直出与中文字面量硬编码）
 SANDBOX_PROVIDER_REGISTRATION_FAILED = "sandbox_provider_registration_failed"
@@ -1259,7 +1272,10 @@ def get_agent_runtimes(user: dict = Depends(require_org_member_or_platform_admin
     cred_map = _build_cred_map(db, db_lock)
     _visible_credential = _make_visible_credential_fn(uname, user_repos, repo_filter=repo)
 
-    cached = user_db.get_agent_runtimes(scope=None)
+    # Issue #5294：开关开启（disable_recognize_local_engine / GRAPE_DISABLE_LOCAL_ENGINE）
+    # → 引擎列表与以其为源的设备视图（agent-runtimes / runtime-devices）零本机直连行。
+    # 历史行仍在库中（可回退），仅在本出口不识别、不下发。
+    cached = _hide_local_engine_runtimes(user_db.get_agent_runtimes(scope=None))
     # Issue #512：出口统一归一——last_seen_at/updated_at 与心跳链路同为 UTC ISO（带 +00:00）。
     # normalize_event_time 幂等：带 offset 值原样通过；MySQL 存量 naive CST 值按 CST 语义
     # 归一为 UTC（兜底未迁移/残留脏行，避免前端与健康判定 8h 偏差）
@@ -1993,7 +2009,7 @@ def get_runtime_devices(user: dict = Depends(require_org_member), page: int = 1,
             pass
 
     # 本机引擎列表（一次性查询，传入 _build_runtime_devices 复用，消除 N+1 二次全量查询）
-    _local_runtimes = user_db.get_agent_runtimes(scope=None)
+    _local_runtimes = _hide_local_engine_runtimes(user_db.get_agent_runtimes(scope=None))
 
     # 组织隔离：非个人组织只显示 org_id 匹配的引擎/凭据
     from src.domains.mgmt.user.org_db import is_org_personal
@@ -2258,6 +2274,11 @@ def refresh_agent_runtimes(user: dict = Depends(require_org_member)):
         # api/server_tasks.py 的 10 分钟周期循环同口径（此前两处各写一份，口径分叉：
         # 已卸载引擎的 installed 不会回落 0，本机直连设备卡片该隐藏却不隐藏）。
         # 响应仍只回已安装引擎，保持既有刷新口径。
+        # Issue #5294：开关开启时写库已短路，响应同样置空（不把本次探测到的本机
+        # 引擎回给前端，否则与「不识别」口径不一致）。
+        from src.domains.runtime.engine.engine_select import disable_recognize_local_engine
+        if disable_recognize_local_engine():
+            return {"runtimes": [], "disabled": True}
         return {"runtimes": probe_and_persist_local_runtimes()["installed"]}
     except Exception as e:
         log.warning(f"refresh_agent_runtimes failed: {e}")

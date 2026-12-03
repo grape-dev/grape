@@ -5056,7 +5056,13 @@ def get_local_direct_runtime_id(name: str) -> int | None:
 
     Chat backend 名解析专用：裸引擎名（如 'opencode'）可能同时存在本机直连与共享 worker，
     必须显式优先本机直连（chat-agent-backend-resolution-fix.md §方案A）。
+
+    Issue #5294：开关开启（不识别本机引擎）→ 本机直连 id 不参与解析（返回 None），
+    与 runtime 域读路径同源，避免 chat 默认引擎仍落到本机行。
     """
+    from src.domains.runtime.engine.engine_select import disable_recognize_local_engine
+    if disable_recognize_local_engine():
+        return None
     if not name:
         return None
     with db_lock:
@@ -5075,19 +5081,31 @@ def get_runtime_id_by_name(name: str, scope: str = "global", owner_id: str = "")
 
     凭据已吊销（revoked）的行排除（2026-08-17 修复）：revoke 后旧 agent_runtimes 行
     保留但不可用，不参与解析，避免配置落到已注销的引擎上。
+
+    Issue #5294：开关开启（不识别本机引擎）→ 具名查询切到 ``*_excl_local`` 变体，
+    把本机直连行（``credential_id=0``，本机行 ``scope='global'``、``owner_id=''``）从
+    可命中集合里摘掉；同名的 worker 行仍可命中。调用链
+    ``session_manager`` / ``routes/agents`` / ``api/session_store`` 按名解析时因此
+    不会再落到无人认领的本机行（执行侧 ``local_claimer`` 已停止认领 = 黑洞任务）。
     """
     if not name:
         return None
+    from src.domains.runtime.engine.engine_select import disable_recognize_local_engine
+    _skip_local = disable_recognize_local_engine()
     name = name.strip().lower()
     with db_lock:
         c = _mg_db.cursor()
         from src.kernel.domain_read import runtime_lib as _ru_lib_145cfe_f
         _ru_lib_145cfe = _ru_lib_145cfe_f(foreign_only=True)
         if _ru_lib_145cfe is not None:
-            row = _ru_lib_145cfe.read_one("agent_runtimes_145cfe", (name, scope, owner_id))
+            row = _ru_lib_145cfe.read_one(
+                "agent_runtimes_145cfe_excl_local" if _skip_local else "agent_runtimes_145cfe",
+                (name, scope, owner_id))
         else:
             # agent_runtimes 归运行域：具名查询（含凭据吊销过滤与 online 优先排序，任意拓扑）
-            row = _rt.read_one_any("runtime_id_by_name_scope_owner", (name, scope, owner_id))
+            row = _rt.read_one_any(
+                "runtime_id_by_name_scope_owner_excl_local" if _skip_local
+                else "runtime_id_by_name_scope_owner", (name, scope, owner_id))
         return row[0] if row else None
 
 def ensure_default_backend(name: str = "opencode", scope: str = "global"):
@@ -5148,7 +5166,13 @@ def ensure_default_runtime(name: str = "opencode", scope: str = "global"):
     否则返回 None，不生成 credential_id=0 占位行。
     建行时 installed/healthy 按真实发现结果写入（不再硬编码 installed=1/healthy=1，
     见 engine-selection §7.3），使未安装引擎不会被 `only_installed/only_healthy` 过滤误选。
+
+    Issue #5294：开关开启（不识别本机引擎）→ 无论是否已有同名行都返回 None，
+    与 runtime 域 ``ensure_default_runtime`` 的 ``{"id":0,"disabled":true}`` 同语义。
     """
+    from src.domains.runtime.engine.engine_select import disable_recognize_local_engine
+    if disable_recognize_local_engine():
+        return None
     name = (name or "opencode").strip().lower() or "opencode"
     with db_lock:
         c = _mg_db.cursor()

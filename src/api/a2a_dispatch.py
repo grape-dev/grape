@@ -908,8 +908,16 @@ def run_a2a_dispatch(repo_key: str, seq: int, agent_name: str, evt: dict,
                 log.info(f"A2A: engine_id=0 no online engine for {agent_name}, seq={seq}, skip")
                 # Issue #418：auto-select 空集早退统一走 _fail_event（完整诊断回写）
                 try:
-                    from src.domains.runtime.pipeline.event_pipeline import _fail_event
-                    _fail_event(seq, f"A2A 派发失败：无可用引擎（auto-select 空集，无在线本机引擎，agent={agent_name}）")
+                    from src.domains.runtime.pipeline.event_pipeline import (
+                        _fail_event, _local_engine_hidden_5294)
+                    _msg_a2a = (f"A2A 派发失败：无可用引擎（auto-select 空集，"
+                                f"无在线本机引擎，agent={agent_name}）")
+                    # Issue #5294：开关态下「无在线本机引擎」是开关生效的结果，不是机器
+                    # 掉线——文案必须点明，否则用户会继续去配本机引擎（同一个空池）。
+                    if _local_engine_hidden_5294():
+                        _msg_a2a += ("；本机引擎识别已关闭（disable_recognize_local_engine），"
+                                     "本机直连引擎不参与派发，请改配 worker 引擎")
+                    _fail_event(seq, _msg_a2a)
                 except Exception:
                     pass
                 return {"status": "ok", "seq": 0, "agent": agent_name}
