@@ -108,7 +108,7 @@ UPDATE_EVENTS__MIGRATE_EVENT_STATUS_PENDING = (
     # 系统时间线留痕事件（重派/停摆/阻塞）本身不带任务，执行归属在 payload
     # 指向的任务与原事件上；改成 pending 会被当成「排队中的执行事件」。
     # 类型清单与 domains/runtime/engine/cleanup._TIMELINE_EVENT_TYPES 同源。
-    "AND event_type NOT IN ('runtime_retry','runtime_stalled','runtime_blocked')"
+    "AND event_type NOT IN ('runtime_retry','runtime_stalled','runtime_blocked')"  # 口径见 src/kernel/system_trace_events.py
 )
 
 # ── 自 db_setup._cleanup_dup_chat_config_rows() 下沉 ─────────────────

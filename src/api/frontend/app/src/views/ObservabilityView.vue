@@ -2223,6 +2223,10 @@ function loadEventGap() {
 function switchOvRange(r) {
   ovRange.value = r
   loadOverview()
+  // 表格里的「按引擎/按任务」Token 列也要跟当前时间窗联动（原先写死 24h / 7d，
+  // 切 1h 或 7d 时这两列与卡片口径不一致）；缓存按 range 失效，同窗内仍 60s 一次。
+  tokColAt = 0
+  loadTokCols(true)
 }
 function toggleAuto() {
   if (autoOn.value) startAuto()
@@ -2874,7 +2878,7 @@ function loadTokCols(force) {
   const full = repoFull()
   const repoQ = full ? '&repo=' + encodeURIComponent(full) : ''
   API()
-    .get('/obs/tokens/engines?range=24h' + repoQ)
+    .get('/obs/tokens/engines?range=' + ovRange.value + repoQ)
     .then(function (d) {
       const m = {}
       ;((d || {}).engines || []).forEach((e) => {
@@ -2884,7 +2888,7 @@ function loadTokCols(force) {
     })
     .catch(() => {})
   API()
-    .get('/obs/tokens/tasks?range=7d&limit=500' + repoQ)
+    .get('/obs/tokens/tasks?range=' + ovRange.value + '&limit=500' + repoQ)
     .then(function (d) {
       const m = {}
       ;((d || {}).tasks || []).forEach((tk) => {
@@ -3254,9 +3258,10 @@ function loadEvents(append) {
       if (append) {
         const cur = eventsData.value.events || []
         eventsData.value = d
-        eventsData.value.events = cur.concat(d.events || [])
+        eventsData.value.events = cur.concat(d.events)
       } else {
         eventsData.value = d
+        eventsData.value.events = d.events
       }
       evCursor.value = d.next_cursor || null
       evMore.value = !!d.next_cursor
@@ -3280,7 +3285,7 @@ function eventSoftRefresh() {
       known.forEach((x) => {
         seen[x.key] = 1
       })
-      evNew.value = ((d || {}).events || []).filter((x) => !seen[x.key])
+      evNew.value = (d || {}).events.filter((x) => !seen[x.key])
     })
     .catch(() => {})
 }

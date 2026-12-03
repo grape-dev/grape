@@ -13,6 +13,7 @@ from src.kernel.config import log, CHAT_CWD_BASE
 
 from src.kernel.session_manager import db, db_lock
 from src.domains.runtime.engine import repogit
+from src.kernel.system_trace_events import SYSTEM_TRACE_EVENT_TYPES
 
 _SWEEP_INTERVAL = int(os.environ.get("SWEEPER_INTERVAL_SECONDS", "900"))  # 15min
 
@@ -196,7 +197,7 @@ _TIMEOUT_TXT = "中断：running 超时无活跃任务执行记录（sweeper 兜
 #: 「无任务 ⇒ 疑似创建任务失败」判死路径之外——否则创建满阈值就被改写成假原因
 #: 并置 failed（实测 runtime_retry/runtime_stalled 全部中招，而对应任务仍在跑）。
 #: 收敛由 _converge_timeline_events 按被引用任务的终态完成。
-_TIMELINE_EVENT_TYPES = ("runtime_retry", "runtime_stalled", "runtime_blocked")
+_TIMELINE_EVENT_TYPES = SYSTEM_TRACE_EVENT_TYPES  # 唯一口径：src.kernel.system_trace_events
 _TIMELINE_REF_TXT = ("时间线留痕（非执行事件）：关联任务 {tid} 终态 {st}；"
                      "本行只记录重派/停摆/阻塞诊断，执行结果看该任务与原事件。")
 
