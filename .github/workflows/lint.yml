@@ -48,10 +48,18 @@ jobs:
           # Issue #4481 补修：内联 handler 必须挂在 window.app 导出表上
           # （线上事故：申请内测弹窗 app.sendBetaApplyCode is not a function）
           node tests/js/test_beta_apply_inline_handlers.js
+          # System trace events (runtime_retry/stalled/blocked) are not execution
+          # carriers: the issue timeline must fold them into the originating event.
+          node tests/js/test_issue_timeline_trace_fold.js
       - name: Boot watchdog login-state guard (tests/js)
         # 30s 看门狗的三条判据：登录页已渲染不误报；登录卡没渲染出来 / 入口脚本没执行
         # 都必须照常报（否则白屏无提示、无 RUM）。PR #2629。
         run: node tests/js/test_boot_watchdog_login_flag.js
+      - name: Issue timeline trace-event fold (pytest)
+        # Trace rows carry no payload in the detail-page feed; the route must
+        # resolve origin_event_seq / retry_count before the frontend folds them.
+        run: |
+          python -m pytest -q tests/runtime/test_issue_timeline_trace_fold.py
       - name: Vue view ref shadow guard (tests/js)
         # A template `ref="x"` sharing a name with `const x = ref(<non-null>)`
         # makes Vue overwrite the reactive state with the DOM node: lists render

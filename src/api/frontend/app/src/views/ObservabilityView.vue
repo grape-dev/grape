@@ -1843,7 +1843,6 @@ const ECHARTS_INIT_OPTS = {
   devicePixelRatio: Math.min(typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1, 1.5),
 }
 
-import { withoutTimelineTrace } from '../lib/eventTypes.js'
 import { ref, reactive, computed, onMounted, onBeforeUnmount, watch, nextTick } from 'vue'
 
 const G = globalThis
@@ -1966,6 +1965,17 @@ let timelineCache = null
 let diagramRefs = {}
 const mermaidRendered = reactive({})
 // 事件视图
+// 时间线留痕（重派/停滞/阻塞）不是执行事件：优先用后端 is_trace 标记，
+// 该端点尚未回填时按类型名兜底（清单与后端 cleanup._TIMELINE_EVENT_TYPES 同源）。
+// 事件流首屏/翻页/软刷新与按 issue 的事件表都要走这里，避免同一条留痕出现两次。
+const TRACE_EVENT_TYPES = ['runtime_retry', 'runtime_stalled', 'runtime_blocked']
+function withoutTimelineTrace(list) {
+  return (Array.isArray(list) ? list : []).filter(function (ev) {
+    if (!ev) return false
+    return !(ev.is_trace === true || TRACE_EVENT_TYPES.indexOf(String(ev.event_type || '')) >= 0)
+  })
+}
+
 const eventsData = ref({})
 const eventsLoading = ref(false)
 const evSource = ref('')

@@ -1996,7 +1996,13 @@ def get_issue_pipeline_by_id(issue_id: int, user: dict = Depends(require_no_sess
     if issue_key:
         events = get_events(repo_key, issue_id=issue_key, limit=30, include_payload=True)
     # 统一计算节点状态（与菜单流水线页一致；compute_node_statuses 兼算 latest_event）
-    from src.api.pipeline_status import compute_node_statuses
+    from src.api.pipeline_status import attach_trace_origins, compute_node_statuses
+
+    # 系统留痕事件（重派/停滞/阻塞）不是执行载体：回填它指向的原事件 seq，并把留痕
+    # 标记/次数挂到原事件行。详情页时间线据此整条折叠，用户不再看到「没有引擎」的空事件。
+    from src.api.pipeline_status import attach_trace_origins_for
+    attach_trace_origins_for(_rt_db, db_lock, events)
+
     nodes, _ = compute_node_statuses(
         nodes, events, _current_stage, repo_key=repo_key, issue_id=issue_key)
     # Issue #329: extract carried_context for cross-pipeline continuation source annotation

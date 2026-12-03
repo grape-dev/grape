@@ -1869,21 +1869,28 @@ def _issue_latest_event_status_by_agent(repo_key: str, issue_id_tag: str) -> dic
     if not _num_s:
         return out
     try:
-        from src.api.pipeline_status import DEDUP_LEFTOVER_STATUSES
+        from src.api.pipeline_status import (DEDUP_LEFTOVER_STATUSES,
+                                            SYSTEM_TRACE_EVENT_TYPES)
         _leftover = tuple(DEDUP_LEFTOVER_STATUSES)
         _leftover_ph = ",".join("?" for _ in _leftover)
+        # 系统留痕（重派/停滞/阻塞）不是执行载体：与 pipeline_status 同口径排除，
+        # 否则它会顶替原节点的真实终态（QA #5402 F-2）。
+        _trace = tuple(SYSTEM_TRACE_EVENT_TYPES)
+        _trace_ph = ",".join("?" for _ in _trace)
         with db_lock:
             c = _rt_db.cursor()
             c.execute(
                 "SELECT agent_type, status, seq FROM events e WHERE repo_key=? "
                 "AND issue_id IN (?, ?) "
                 f"AND status NOT IN ({_leftover_ph}) "
+                f"AND event_type NOT IN ({_trace_ph}) "
                 "AND seq = (SELECT MAX(seq) FROM events e2 "
                 "WHERE e2.repo_key=e.repo_key AND e2.issue_id IN (?, ?) "
                 "AND e2.agent_type=e.agent_type "
-                f"AND e2.status NOT IN ({_leftover_ph}))",
-                (repo_key, f"#{_num_s}", _num_s, *_leftover,
-                 f"#{_num_s}", _num_s, *_leftover))
+                f"AND e2.status NOT IN ({_leftover_ph}) "
+                f"AND e2.event_type NOT IN ({_trace_ph}))",
+                (repo_key, f"#{_num_s}", _num_s, *_leftover, *_trace,
+                 f"#{_num_s}", _num_s, *_leftover, *_trace))
             for _ag, _st, _seq in c.fetchall():
                 if _ag:
                     _st = _st or ""
