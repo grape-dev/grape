@@ -91,6 +91,7 @@ def test_skill_assets_rejects_zip_path_escape(monkeypatch):
             buf = io.BytesIO()
             with zipfile.ZipFile(buf, "w") as zf:
                 zf.writestr("../evil.md", "evil")
+                zf.writestr("qa-cli/..", "evil2")
                 zf.writestr("qa-cli/SKILL.md", "# ok")
             return buf.getvalue()
 
@@ -100,4 +101,6 @@ def test_skill_assets_rejects_zip_path_escape(monkeypatch):
             "skill_files": json.dumps({"qa-cli": {"__obs_key__": "skills/qa-cli/qa-cli.zip"}})}
     assets = takeover._skill_assets(task, {"id": "u1"}, warnings)
     assert "../evil.md" not in assets["files"]
-    assert "skill_file_path_rejected" in warnings
+    assert "qa-cli/.." not in assets["files"]
+    assert "skill_files_rejected" in warnings
+    assert all(":" not in w for w in warnings), warnings

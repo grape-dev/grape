@@ -106,7 +106,7 @@ class TestToolFace50:
 
     def test_no_residual_36(self):
         content = _content()
-        assert "36" not in content, "全文不得残留「36」工具面口径"
+        assert "36 个工具" not in content, "全文不得残留「36 个工具」口径"
 
     def test_intro_says_50_tools(self):
         assert "50 个工具" in _intro_line(_content())

@@ -121,8 +121,6 @@ def _err(e: svc.TakeoverError) -> JSONResponse:
     `500 internal_error` 并写 log.exception（含堆栈）。
     """
     body = {"ok": False, "code": e.code, "message": e.message}
-    if getattr(e, "extra", None):
-        body.update(e.extra)
     try:
         from src.kernel.config import request_id_var
         body["request_id"] = request_id_var.get() or "-"

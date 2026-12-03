@@ -22,6 +22,7 @@ from __future__ import annotations
 import json
 import os
 import secrets
+import tempfile
 import time
 from datetime import datetime, timezone
 from typing import Any
@@ -835,17 +836,114 @@ def _segments(repo_key: str, issue_id: str) -> list[dict]:
 SKILL_FILE_MAX_BYTES = 512 * 1024  # 单文件上限：与 issue #5348 本地 references 预算一致
 SKILL_TOTAL_BYTES_BUDGET = 512 * 1024  # 技能 references 总字节预算：与本地目录模式同口径
 SKILL_MAX_FILES = 50  # references 文件条数上限：与本地目录模式同口径
+SKILL_ZIP_MAX_BYTES = 100 * 1024 * 1024  # 与技能上传解压上限 SKILL_MAX_EXTRACT_BYTES 同口径
+
+
+def _warn_once(warnings: list[str], code: str) -> None:
+    """warnings 只放稳定 code，且同一 code 只出现一次（客户端/测试据此幂等判断）。"""
+    if code not in warnings:
+        warnings.append(code)
 
 
 def _safe_skill_rel(name: str) -> str:
-    """规范化 zip 内相对路径；拒绝绝对路径、父目录逃逸和盘符前缀。"""
+    """规范化 zip 内相对路径；拒绝绝对路径、任一父目录段和盘符前缀。"""
     rel = str(name or "").replace("\\", "/")
     while rel.startswith("./"):
         rel = rel[2:]
-    if (not rel or rel.endswith("/") or rel.startswith("/") or rel.startswith("../")
-            or "/../" in rel or rel.startswith("__MACOSX/") or ":" in rel.split("/", 1)[0]):
+    parts = rel.split("/")
+    if (not rel or rel.endswith("/") or rel.startswith("/")
+            or any(p == ".." for p in parts) or rel.startswith("__MACOSX/")
+            or ":" in parts[0]):
         return ""
     return rel
+
+
+def _unwrap_skill_files(files: dict) -> dict:
+    """把 worker 的 {skill: {path: content}} 包装解成 {path: content}。"""
+    if (len(files) == 1 and isinstance(next(iter(files.values())), dict)
+            and "__obs_key__" not in next(iter(files.values()))):
+        wrapped = next(iter(files.values()))
+        if wrapped and all(isinstance(v, str) for v in wrapped.values()):
+            return wrapped
+    return files
+
+
+def _has_skill_refs(files: dict[str, str]) -> bool:
+    return any(("/references/" in k) or ("/reference/" in k)
+               or k.startswith("references/") or k.startswith("reference/") for k in files)
+
+
+def _read_obs_skill(storage: Any, key: str, name: str, warnings: list[str]) -> dict[str, str]:
+    """按 zip 解析 OBS 技能包；失败/超限退化为空，告警只留稳定 code。
+
+    先落临时文件再打开，避免 read_bytes 把整个包读进进程内存；单文件/总预算在
+    解析后按条目再裁一次。
+    """
+    import zipfile
+    fd, tmp_path = tempfile.mkstemp(prefix="grape-skill-", suffix=".zip")
+    os.close(fd)
+    try:
+        try:
+            if hasattr(storage, "read_file"):
+                ok = storage.read_file(key, tmp_path)
+                if not ok:
+                    _warn_once(warnings, "skill_obs_read_failed")
+                    return {}
+            else:  # 兼容测试桩
+                raw = storage.read_bytes(key)
+                if not raw:
+                    _warn_once(warnings, "skill_obs_read_failed")
+                    return {}
+                with open(tmp_path, "wb") as f:
+                    f.write(raw)
+            if os.path.getsize(tmp_path) > SKILL_ZIP_MAX_BYTES:
+                _warn_once(warnings, "skill_zip_too_large")
+                return {}
+            files: dict[str, str] = {}
+            budget = SKILL_TOTAL_BYTES_BUDGET
+            seen = 0
+            with zipfile.ZipFile(tmp_path) as zf:
+                for info in zf.infolist():
+                    seen += 1
+                    if seen > SKILL_MAX_FILES or budget <= 0:
+                        _warn_once(warnings, "skill_files_truncated")
+                        break
+                    rel = _safe_skill_rel(info.filename)
+                    if not rel:
+                        _warn_once(warnings, "skill_files_rejected")
+                        continue
+                    if info.file_size > SKILL_FILE_MAX_BYTES:
+                        _warn_once(warnings, "skill_files_skipped")
+                        continue
+                    if info.file_size > budget:
+                        _warn_once(warnings, "skill_files_truncated")
+                        break
+                    try:
+                        text = zf.read(info).decode("utf-8")
+                    except Exception as e:
+                        log.warning(f"takeover: skill file decode failed skill={name} file={rel}: {e}")
+                        _warn_once(warnings, "skill_files_skipped")
+                        continue
+                    files[rel] = text
+                    budget -= len(text.encode("utf-8"))
+            return files
+        except Exception as e:
+            log.warning(f"takeover: skill zip read failed skill={name}: {e}")
+            _warn_once(warnings, "skill_obs_read_failed")
+            return {}
+    finally:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+
+
+def _flat_assets(files: dict[str, str], warnings: list[str]) -> dict:
+    """把已解出的文件表转成 assets，并统一 references 告警。"""
+    has_refs = _has_skill_refs(files)
+    if files and not has_refs:
+        _warn_once(warnings, "skill_no_references")
+    return {"files": files, "has_references": has_refs}
 
 
 def _skill_assets(task: dict, user: dict, warnings: list[str]) -> dict:
@@ -860,75 +958,38 @@ def _skill_assets(task: dict, user: dict, warnings: list[str]) -> dict:
         raw = task.get("skill_files") or "{}"
         files = json.loads(raw) if isinstance(raw, str) else (raw or {})
         if isinstance(files, dict) and files:
-            # Issue #5348：兼容两种入队格式：
-            #   {path: content}                 ← takeover 期望的扁平格式
-            #   {skill: {path: content}}        ← worker/skill 下发实际格式
-            if (len(files) == 1 and isinstance(next(iter(files.values())), dict)
-                    and "__obs_key__" not in next(iter(files.values()))):
-                _wrapped = next(iter(files.values()))
-                if _wrapped and all(isinstance(_v, str) for _v in _wrapped.values()):
-                    files = _wrapped
-            # Issue #5348：入队降级格式是 {skill: {"__obs_key__": "..."}}。
-            # 这不是内联文件，必须换签名 URL（或下载），否则会误报 skill_no_references
-            # 且客户端永远拿不到 references/。
-            _obs_keys = [str(v.get("__obs_key__") or "").strip()
-                         for v in files.values() if isinstance(v, dict)]
-            _obs_keys = [k for k in _obs_keys if k]
-            if _obs_keys:
-                _storage = None
-                _url = ""
+            # Issue #5348：兼容两种入队格式：扁平 {path: content} 与 {skill: {path: content}}
+            files = _unwrap_skill_files(files)
+            # 入队降级格式 {skill: {"__obs_key__": "..."}} 不是内联文件，必须换券/下载。
+            obs_keys = [str(v.get("__obs_key__") or "").strip()
+                        for v in files.values() if isinstance(v, dict)]
+            obs_keys = [k for k in obs_keys if k]
+            if obs_keys:
+                storage = None
+                url = ""
                 try:
                     from src.domains.runtime.storage import get_skill_storage
-                    _storage = get_skill_storage()
-                    _url = _storage.temporary_url(_obs_keys[0]) if _storage is not None else ""
-                except Exception as _e:
-                    log.warning(f"takeover: OBS skill url failed skill={name}: {_e}")
-                _files: dict[str, str] = {}
-                if _storage is not None:
-                    try:
-                        _raw = _storage.read_bytes(_obs_keys[0])
-                        if _raw:
-                            import io as _io
-                            import zipfile as _zipfile
-                            _budget = SKILL_TOTAL_BYTES_BUDGET
-                            with _zipfile.ZipFile(_io.BytesIO(_raw)) as _zf:
-                                for _info in _zf.infolist():
-                                    _rel = _safe_skill_rel(_info.filename)
-                                    if not _rel:
-                                        warnings.append("skill_file_path_rejected")
-                                        continue
-                                    if len(_files) >= SKILL_MAX_FILES or _budget <= 0:
-                                        break
-                                    if _info.file_size > SKILL_FILE_MAX_BYTES:
-                                        warnings.append(f"skill_file_too_large:{_rel}")
-                                        continue
-                                    if _info.file_size > _budget:
-                                        break
-                                    try:
-                                        _text = _zf.read(_info).decode("utf-8")
-                                    except Exception as _e:
-                                        log.warning(f"takeover: skill file decode failed skill={name} file={_rel}: {_e}")
-                                        warnings.append(f"skill_file_decode_failed:{_rel}")
-                                        continue
-                                    _files[_rel] = _text
-                                    _budget -= len(_text.encode("utf-8"))
-                    except Exception as _e:
-                        log.warning(f"takeover: skill zip read failed skill={name}: {_e}")
-                        warnings.append("skill_obs_read_failed")
-                _has_refs = any(("/references/" in k) or ("/reference/" in k)
-                                or k.startswith("references/") or k.startswith("reference/")
-                                for k in _files)
-                if _url or _files:
-                    assets.update({"mode": "inline" if _files else "zip",
-                                   "files": _files, "zip_url": _url,
-                                   "has_references": bool(_has_refs or (_url and not _files))})
+                    storage = get_skill_storage()
+                    url = storage.temporary_url(obs_keys[0]) if storage is not None else ""
+                except Exception as e:
+                    log.warning(f"takeover: OBS skill url failed skill={name}: {e}")
+                if len(obs_keys) > 1:
+                    log.warning(f"takeover: multiple OBS skill keys skill={name} count={len(obs_keys)}")
+                    _warn_once(warnings, "skill_obs_multiple_keys")
+                obs_files = _read_obs_skill(storage, obs_keys[0], name, warnings) if storage is not None else {}
+                if url or obs_files:
+                    flat = _flat_assets(obs_files, warnings)
+                    assets.update({"mode": "inline" if obs_files else "zip",
+                                   "zip_url": url, **flat})
+                    if url and not obs_files:
+                        assets["has_references"] = True
                 else:
-                    warnings.append("skill_obs_unavailable")
+                    _warn_once(warnings, "skill_obs_unavailable")
                 return assets
-            assets.update({"mode": "inline", "files": files,
-                           "has_references": any(k.startswith("references/") for k in files)})
+            assets.update({"mode": "inline", "files": files})
+            assets["has_references"] = _has_skill_refs(files)
             if not assets["has_references"]:
-                warnings.append("skill_no_references")
+                _warn_once(warnings, "skill_no_references")
             return assets
     except Exception as _e:
         log.debug(f"takeover.py best-effort skipped: {_e}")
