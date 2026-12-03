@@ -11,7 +11,9 @@
 - 心跳周期 ``heartbeat_interval``（默认 30s，下限 10s / 上限 120s，且 ≤ silent_window/10）；
 - 无进展 stale 阈值 ``stale_window``（默认 3× 心跳周期 = 90s）。
 
-分档（standard 1× / long 2× / xlong 3× / max 4×）由 skill / 场景 / 全局优先级解析。
+分档（standard 1× / long 2× / xlong 3× / max 4×）由 skill / agent_type 兜底 / 场景 / 全局优先级解析；
+默认口径与 Task-Timeout 文档一致：coding=7200（max）、其余 agent=3600（long），
+自定义 skill 名未命中映射表时按 agent_type 兜底，不再静默落到 standard=1800。
 所有数值都允许任务级 env 显式覆盖（手动调参最高优先，且不再重复乘档位）。
 配置文件复用 ``task_timeout.load_timeout_config``（坏配置静默回落默认）。
 """
@@ -44,20 +46,39 @@ TIER_MULTIPLIERS: Dict[str, float] = {
     "max": 4.0,
 }
 
-#: skill → 档位默认映射（skill 覆盖最高优先级；未命中走场景/全局）。
+#: skill → 档位默认映射（skill 覆盖最高优先级；未命中走 agent_type 兜底/场景/全局）。
+#: 默认值口径（Task-Timeout 文档）：coding=7200（max），其余 agent=3600（long）。
 SKILL_TIERS: Dict[str, str] = {
-    "coding": "long",
-    "coding-cli": "long",
-    "coding-cli-1": "long",
+    "coding": "max",
+    "coding-cli": "max",
+    "coding-cli-1": "max",
     "qa": "long",
     "qa-cli": "long",
-    "sre": "standard",
+    # 文档口径“其余 agent=3600”：sre 由 standard 提升到 long。
+    "sre": "long",
     # vod/issue 保留既有 1200s 静默窗口（长工作流 2.5h/30+ 轮，见
     # agent._AGENT_SILENT_TIMEOUTS），映射到 long 避免档位接入后反而缩短窗口。
     "issue": "long",
     "issue-cli": "long",
     "vod": "long",
     "vod-cli": "long",
+}
+
+#: agent_type → 档位兜底（skill 名未命中映射表时使用，如自定义 skill
+#: ``atomic-pr-qa`` / ``coding-mattpocock``）。保持与 SKILL_TIERS 同口径：
+#: coding=7200（max），其余 agent=3600（long）。显式 per_skill_tier / 场景 /
+#: 仓库配置与任务级 env 仍在更高优先级，不受本兜底影响。
+AGENT_TIER_DEFAULTS: Dict[str, str] = {
+    "coding": "max",
+    "coding-cli": "max",
+    "coding-cli-1": "max",
+    "qa": "long",
+    "qa-cli": "long",
+    "sre": "long",
+    "vod": "long",
+    "vod-cli": "long",
+    "issue": "long",
+    "issue-cli": "long",
 }
 
 #: 任务级 env 键（显式手动调参，最高优先）。
@@ -132,7 +153,8 @@ def resolve_tier(task: Optional[Dict[str, Any]] = None,
                  env: Optional[Dict[str, str]] = None) -> Tuple[str, str]:
     """解析任务档位，返回 ``(tier, source)``。
 
-    优先级（高 → 低）：任务级显式 env > skill 映射 > 场景配置 > 全局 env > standard。
+    优先级（高 → 低）：任务级显式 env > skill 映射 > skill 配置 > 场景配置 >
+    仓库配置 > agent_type 兜底 > 全局 env > standard。
     """
     tenv = _task_env(task)
     proc_env = os.environ if env is None else env
@@ -164,6 +186,12 @@ def resolve_tier(task: Optional[Dict[str, Any]] = None,
         v = normalize_tier(_lookup_section(cfg, "per_repo_tier", repo))
         if v:
             return v, f"repo:{repo}"
+
+    # skill 名未命中（自定义 skill 如 atomic-pr-qa / coding-mattpocock）时按
+    # agent_type 兜底，避免静默落到 standard=1800（文档口径 coding=7200/其余 3600）。
+    agent = str((task or {}).get("agent_type") or "").strip().lower()
+    if agent and agent in AGENT_TIER_DEFAULTS:
+        return AGENT_TIER_DEFAULTS[agent], f"agent:{agent}"
 
     v = normalize_tier(proc_env.get(_ENV_TIER))
     if v:

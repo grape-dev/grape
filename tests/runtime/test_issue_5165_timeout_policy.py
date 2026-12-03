@@ -27,9 +27,9 @@ from src.domains.runtime.engine.checkpoint import TaskCheckpoint
 # ── 档位与倍率 ────────────────────────────────────────────────
 
 class TestTierResolution:
-    def test_skill_coding_is_long(self):
+    def test_skill_coding_is_max(self):
         tier, src = tp.resolve_tier({"skill": "coding"}, cfg={})
-        assert tier == "long"
+        assert tier == "max"
         assert src == "skill:coding"
 
     def test_task_env_explicit_tier_wins(self):
@@ -42,6 +42,32 @@ class TestTierResolution:
         tier, src = tp.resolve_tier({"skill": "unknown-skill"}, cfg={})
         assert tier == "standard"
         assert src == "default"
+
+    def test_custom_skill_inherits_agent_type_qa(self):
+        """自定义 QA skill（如 atomic-pr-qa）未命中映射表 → agent_type 兜底 long(3600)。"""
+        tier, src = tp.resolve_tier(
+            {"skill": "atomic-pr-qa", "agent_type": "qa"}, cfg={})
+        assert tier == "long"
+        assert src == "agent:qa"
+
+    def test_custom_skill_inherits_agent_type_coding(self):
+        tier, src = tp.resolve_tier(
+            {"skill": "coding-mattpocock", "agent_type": "coding"}, cfg={})
+        assert tier == "max"
+        assert src == "agent:coding"
+
+    def test_custom_skill_inherits_agent_type_sre(self):
+        tier, src = tp.resolve_tier(
+            {"skill": "deploy-cli", "agent_type": "sre"}, cfg={})
+        assert tier == "long"
+        assert src == "agent:sre"
+
+    def test_agent_type_fallback_loses_to_scene_config(self):
+        tier, src = tp.resolve_tier(
+            {"skill": "atomic-pr-qa", "agent_type": "qa", "scene_id": "s-1"},
+            cfg={"per_scene_tier": {"s-1": "xlong"}})
+        assert tier == "xlong"
+        assert src == "scene:s-1"
 
     @pytest.mark.parametrize("tier,silent,task", [
         ("standard", 600.0, 1800.0),
@@ -73,8 +99,8 @@ class TestHeartbeatInterval:
 
     def test_policy_derives_all(self):
         p = tp.resolve_policy({"skill": "coding"}, cfg={}, env={})
-        assert p["tier"] == "long"
-        assert p["silent_window"] == 1200.0
+        assert p["tier"] == "max"
+        assert p["silent_window"] == 2400.0
         assert p["heartbeat_interval"] == 30.0
         assert p["stale_window"] == 90.0
 
@@ -401,7 +427,7 @@ class TestPolicyDrivesRuntimeTimeouts:
         task = {"skill": "coding", "agent_type": "coding"}
         msg = tp.build_timeout_failure_message(task, 3600, env={})
         assert "task timed out after 3600s" in msg
-        assert "tier=long" in msg
+        assert "tier=max" in msg
 
 
 # ── 三轮复审：AC5 续跑消费 progress_snapshot ─────────────────
@@ -591,7 +617,7 @@ class TestInjectionPathProcEnv:
         msg = tp.build_timeout_failure_message(task, 7200)
         assert "task timed out after 7200s" in msg
         assert "silent_window=2000s" in msg, msg
-        assert "tier=long" in msg
+        assert "tier=max" in msg
 
     def test_attribution_matches_watchdog(self, monkeypatch):
         monkeypatch.setenv("RUNTIME_TASK_TIMEOUT", "7200")
