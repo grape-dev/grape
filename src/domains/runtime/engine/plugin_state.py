@@ -122,20 +122,46 @@ def _read_self_report_plugins(runtime_id: int):
         return None
 
 
-def _read_registry_plugins() -> list:
+def _resolve_user_id(user_id: str = "") -> str:
+    """user_id 缺省时取请求上下文（middleware 设置 user_var），保持调用方兼容。"""
+    uid = str(user_id or "").strip()
+    if uid:
+        return uid
+    try:
+        from src.kernel.config import user_var
+        return str(user_var.get() or "").strip()
+    except Exception:
+        return ""
+
+
+def _visibility_sql(repo_key: str = "", user_id: str = "") -> tuple[str, list]:
+    """安装行可见性（Issue #5509）：org 全量 + repo 本仓 + user 本人。"""
+    clauses = ["scope='org'", "scope IS NULL", "TRIM(scope)=''"]
+    params: list = []
+    if repo_key:
+        clauses.append("(scope='repo' AND owner_id=?)")
+        params.append(str(repo_key))
+    if user_id:
+        clauses.append("(scope='user' AND owner_id=?)")
+        params.append(str(user_id))
+    return "(" + " OR ".join(clauses) + ")", params
+
+
+def _read_registry_plugins(repo_key: str = "", user_id: str = "") -> list:
     """读取插件安装注册表 installed 条目（#1089 挂点⑤；description 作能力说明）。
 
     数据源 = 安装注册表 `grape_t_plugin_registry`（安装事实）；市场表
     `grape_t_plugin` 只答在架，不答已装（#5431）。
-    表不存在/查询失败 → []（继续降级）。
+    Issue #5509：按当前仓 + 当前用户过滤三档归属；表不存在/查询失败 → []。
     """
     try:
         from src.kernel.session_manager import db, db_lock
+        visible, params = _visibility_sql(repo_key, user_id)
         with db_lock:
             rows = db.cursor().execute(
                 "SELECT name, display_name, version, description FROM grape_t_plugin_registry "
-                "WHERE status='installed' ORDER BY name LIMIT ?",
-                (PLUGIN_LIST_MAX,)).fetchall()
+                f"WHERE status='installed' AND {visible} ORDER BY name LIMIT ?",
+                (*params, PLUGIN_LIST_MAX)).fetchall()
         return [{
             "name": r[0],
             "version": r[2] or "",
@@ -150,19 +176,45 @@ def _read_registry_plugins() -> list:
         return []
 
 
-def _read_disabled_plugin_names() -> set:
-    """读取安装注册表中被停用的插件名（Issue #5490 单点过滤 disabled）。
+def _read_disabled_plugin_names(repo_key: str = "", user_id: str = "") -> set:
+    """读取当前 context 可见的被停用插件名（Issue #5490 / #5509）。
 
-    注册表 `status='disabled'` = 已安装但停用（不卸载）；能力注入链必须在
-    所有来源（B5 物化/引擎自报/注册表/场景声明）统一剔除。读取失败 → 空集
-    （降级先行，不阻塞任务下发）。
+    只按可见归属行取 disabled：同一名字的个人停用不应影响他人/本仓的 org 行。
+    读取失败 → 空集（降级先行，不阻塞任务下发）。
     """
     try:
         from src.kernel.session_manager import db
+        visible, params = _visibility_sql(repo_key, user_id)
         # 单条只读查询不持 db_lock（避免请求路径排队；与 owner_db 读侧约定一致）
         rows = db.cursor().execute(
-            "SELECT name FROM grape_t_plugin_registry WHERE status='disabled'").fetchall()
+            f"SELECT name FROM grape_t_plugin_registry WHERE status='disabled' AND {visible}",
+            tuple(params)).fetchall()
         return {r[0] for r in rows if r and r[0]}
+    except Exception:
+        return set()
+
+
+def _hidden_plugin_names(repo_key: str = "", user_id: str = "") -> set:
+    """当前 context 不可见的 user/repo 安装名（防止 B5/自报跨用户串味）。
+
+    同名存在任一可见行时不隐藏；org 行始终可见。
+    """
+    try:
+        from src.kernel.session_manager import db
+        visible, params = _visibility_sql(repo_key, user_id)
+        rows = db.cursor().execute(
+            "SELECT DISTINCT name FROM grape_t_plugin_registry "
+            f"WHERE scope IN ('user','repo') AND NOT ({visible})",
+            tuple(params)).fetchall()
+        hidden = {r[0] for r in rows if r and r[0]}
+        if not hidden:
+            return set()
+        placeholders = ",".join("?" for _ in hidden)
+        shown = db.cursor().execute(
+            "SELECT DISTINCT name FROM grape_t_plugin_registry "
+            f"WHERE name IN ({placeholders}) AND {visible}",
+            (*hidden, *params)).fetchall()
+        return hidden - {r[0] for r in shown if r and r[0]}
     except Exception:
         return set()
 
@@ -188,7 +240,8 @@ def missing_plugin_names(names, repo_key: str = "") -> list:
     return [n for n in wanted if n not in known]
 
 
-def get_installed_plugins(repo_key: str = "", runtime_id: int = 0) -> list:
+def get_installed_plugins(repo_key: str = "", runtime_id: int = 0,
+                          user_id: str = "") -> list:
     """读取已安装插件清单（源链：B5 物化表 → 绑定引擎自报 → 注册表 → 降级空）。
 
     - B5 物化表存在且有匹配行 → 直接采用（最精确）；
@@ -196,11 +249,15 @@ def get_installed_plugins(repo_key: str = "", runtime_id: int = 0) -> list:
     - 其余（广播/行缺失/自报损坏）→ plugin 注册表 installed 兜底；
     - 全部不可用 → []，不抛异常不阻塞。
     - Issue #5490：所有来源统一剔除注册表 `status='disabled'` 的插件（停用不卸载）。
+    - Issue #5509：按 repo_key + user_id 过滤三档归属（个人档不跨用户泄漏）。
     """
-    disabled = _read_disabled_plugin_names()
+    user_id = _resolve_user_id(user_id)
+    disabled = _read_disabled_plugin_names(repo_key, user_id)
+    hidden = _hidden_plugin_names(repo_key, user_id)
 
     def _drop_disabled(items):
-        return [x for x in items if x and x.get("name") not in disabled]
+        return [x for x in items
+                if x and x.get("name") not in disabled and x.get("name") not in hidden]
 
     # ① B5 物化表（契约形态一）：表存在且有匹配行即采用；表存在但无行 → 继续源链
     try:
@@ -254,7 +311,7 @@ def get_installed_plugins(repo_key: str = "", runtime_id: int = 0) -> list:
         if self_report is not None:
             return _drop_disabled(self_report)[:PLUGIN_LIST_MAX]
     # ③ 注册表兜底（#1089 挂点⑤）/ ④ 全部不可用 → []
-    return _read_registry_plugins()
+    return _read_registry_plugins(repo_key, user_id)
 
 
 def get_declared_plugins(scene_id: str = "", repo_key: str = "") -> list:
@@ -302,23 +359,25 @@ def get_declared_plugins(scene_id: str = "", repo_key: str = "") -> list:
 
 
 def collect_plugin_capabilities(repo_key: str = "", runtime_id: int = 0,
-                                scene_id: str = "") -> list:
+                                scene_id: str = "", user_id: str = "") -> list:
     """汇总插件能力清单（installed + declared 合并去重，同名 installed 优先）。
 
-    任何异常降级为空清单；结果按 (repo_key, scene_id) 进程内 TTL 缓存。
+    任何异常降级为空清单；结果按 (repo_key, user_id, scene_id, runtime_id)
+    进程内 TTL 缓存——缓存键必须带 context 防跨用户串味（Issue #5509）。
     """
-    cache_key = (repo_key, scene_id, runtime_id)
+    user_id = _resolve_user_id(user_id)
+    cache_key = (repo_key, str(user_id or ""), scene_id, runtime_id)
     now = time.time()
     cached = _CAP_CACHE.get(cache_key)
     # Issue #5490（QA S2）：disabled 名单每次读取时现查，缓存命中也要按最新名单过滤。
     # set_plugin_status 只能清本进程缓存，worker 另有 60s TTL；停用必须在其它进程
     # 的下一次任务下发即生效，不能等 TTL 到期后还在注入已停用插件。
     # 反向的「启用恢复」仍受进程内 TTL 约束（最长 _CAP_CACHE_TTL 秒），属可接受窗口。
-    disabled = _read_disabled_plugin_names()
+    disabled = _read_disabled_plugin_names(repo_key, user_id)
     if cached and now - cached[0] < _CAP_CACHE_TTL:
         return [x for x in cached[1] if x and x.get("name") not in disabled][:PLUGIN_LIST_MAX]
     try:
-        installed = get_installed_plugins(repo_key, runtime_id)
+        installed = get_installed_plugins(repo_key, runtime_id, user_id)
     except Exception:
         installed = []
     try:

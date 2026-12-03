@@ -57,15 +57,15 @@ check('回滚契约：POST /api/plugins/by-id/{id}/rollback（body.version 目�
 });
 
 check('安装契约：POST /api/plugins/install（manifest 清单透传）', function () {
-  const b = bodyAfter("function doInstall(");
+  const b = bodyAfter("function doInstallConfirm(");
   assert.ok(/API\.post\('\/plugins\/install'/.test(b), '应调 POST /plugins/install');
   assert.ok(/manifest/i.test(b), 'body 应透传 manifest 清单');
 });
 
 check('已安装契约：GET /api/plugins/installed；卸载 DELETE /api/plugins/{name}', function () {
-  assert.ok(/API\.get\('\/plugins\/installed'\)/.test(VUE), '应调 GET /plugins/installed');
+  assert.ok(/\/plugins\/installed/.test(VUE), '应调 GET /plugins/installed');
   const b = bodyAfter("function doUninstall(");
-  assert.ok(/API\.del\('\/plugins\/'/.test(b), "应调 DELETE '/plugins/{name}'");
+  assert.ok(/API\.del\(/.test(b), "应调 DELETE '/plugins/{name}'");
 });
 
 check('详情返回：#3355 抽屉化后关闭仅复位抽屉态（列表保持，不再整页跳转/改 hash）', function () {

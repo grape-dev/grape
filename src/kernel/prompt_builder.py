@@ -1039,7 +1039,8 @@ def _inject_attachments_by_role(parts, repo_key, issue_id, agent_type, runtime_i
 
 
 def _build_plugin_capability_section(repo_key: str, agent_type: str = "",
-                                     scene_id: str = "", runtime_id: int = 0) -> str:
+                                     scene_id: str = "", runtime_id: int = 0,
+                                     user_id: str = "") -> str:
     """插件能力清单段（Issue #1090 C2）：任务下发时注入当前可用插件能力。
 
     - 数据来源：B5（#1088）物化 installed_plugins + C1（#1089）挂点声明
@@ -1052,7 +1053,8 @@ def _build_plugin_capability_section(repo_key: str, agent_type: str = "",
     plugins = []
     _degraded_read = False
     try:
-        plugins = _plugins.collect_plugin_capabilities(repo_key, runtime_id=runtime_id, scene_id=scene_id) or []
+        plugins = _plugins.collect_plugin_capabilities(
+            repo_key, runtime_id=runtime_id, scene_id=scene_id, user_id=user_id) or []
     except Exception:
         plugins = []
         _degraded_read = True
@@ -1430,9 +1432,22 @@ def build_devops_agent_prompt(evt, history, oc_session_id, skills, feishu_ctx=No
                 _pc_scene_id, _ = _gis(_rk, evt.get("issue_id", "") or "")
             except Exception:
                 _pc_scene_id = ""
+            _plugin_uid = ""
+            try:
+                _pl = evt.get("payload") if isinstance(evt, dict) else {}
+                _plugin_uid = str((evt.get("user_id") if isinstance(evt, dict) else "")
+                                  or ((_pl or {}).get("user_id") if isinstance(_pl, dict) else "")
+                                  or "")
+                if not _plugin_uid:
+                    from src.kernel.ports import pipeline as _pipeline_port
+                    _plugin_uid = str(_pipeline_port._get_issue_owner_id(
+                        _rk, evt.get("issue_id", "") or "") or "")
+            except Exception:
+                _plugin_uid = ""
             _pc = _build_plugin_capability_section(_rk, agent_type=agent_type,
                                                    scene_id=_pc_scene_id or "",
-                                                   runtime_id=runtime_id)
+                                                   runtime_id=runtime_id,
+                                                   user_id=_plugin_uid)
             if _pc:
                 parts.append(_pc)
         except Exception as _e:

@@ -10,6 +10,49 @@
       </div>
     </div>
 
+    <!-- 「我的插件」管理行（Issue #5509：个人/仓库页签；更新=版本族，下架=市场软删） -->
+    <div
+      v-if="tab !== 'official' && myPlugins.length && !(tab === 'repo' && !currentRepo)"
+      class="apple-card pm__mine-card"
+    >
+      <div class="cd-h">
+        <h2>
+          {{ tp('my_plugins') }}
+          <span class="pm__count">{{ myPlugins.length }}</span>
+        </h2>
+      </div>
+      <div class="tw">
+        <table>
+          <thead>
+            <tr>
+              <th>{{ tp('mine_col_plugin') }}</th>
+              <th>{{ td('version') }}</th>
+              <th>{{ td('status') }}</th>
+              <th>{{ td('action') }}</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="mp in myPlugins" :key="mp.id">
+              <td>{{ mp.display_name || mp.name }}</td>
+              <td>v{{ mp.version || '—' }}</td>
+              <td>
+                <span v-if="mp.status === 'disabled'" class="tg tg-d">{{ tp('disabled') }}</span>
+                <span v-else class="tg tg-c">{{ tp('installed') }}</span>
+              </td>
+              <td>
+                <button class="bt bt-o bt-s" @click="manageVersions(mp)">
+                  {{ tp('manage_versions') }}
+                </button>
+                <button class="bt bt-o bt-s pm__del-btn" @click="takedownMy(mp)">
+                  {{ tp('takedown') }}
+                </button>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+
     <!-- 全部插件 -->
     <div class="apple-card">
       <div class="cd-h apple-search pm__search">
@@ -209,7 +252,7 @@
               v-if="!installedNames.length || !installedNames.includes(detail.name)"
               class="bt bt-p bt-s"
               :disabled="installing"
-              @click="doInstall(detail)"
+              @click="openInstall(detail)"
             >
               {{ installing ? tp('installing_short') : tp('install') }}
             </button>
@@ -572,6 +615,35 @@
         </AGButton>
       </template>
     </AGModal>
+
+    <!-- ═══ 安装插件弹窗（Issue #5509：装到 仓库/个人）═══ -->
+    <AGModal :open="showInstall" :title="tp('install_title')" @close="showInstall = false">
+      <div class="pm__form">
+        <div class="srow pm__srow">
+          <label>{{ tp('install_target_label') }}</label>
+          <AGSelect
+            v-model="installForm.scope"
+            :options="[
+              { value: 'repo', label: tp('scope_repo') },
+              { value: 'user', label: tp('scope_user') },
+            ]"
+            class="pm__f1"
+          />
+        </div>
+        <div v-if="installForm.scope === 'repo'" class="srow pm__srow">
+          <label>{{ tp('upload.repo_label') }}</label>
+          <span>{{ currentRepo || tp('no_repo_selected') }}</span>
+        </div>
+      </div>
+      <template #footer>
+        <AGButton size="sm" variant="plain" @click="showInstall = false">{{
+          tp('cancel')
+        }}</AGButton>
+        <AGButton size="sm" :disabled="installing" @click="doInstallConfirm">
+          {{ installing ? tp('installing_short') : tp('install') }}
+        </AGButton>
+      </template>
+    </AGModal>
   </div>
 </template>
 
@@ -620,6 +692,16 @@ const KEY_DEFAULTS = {
   per_page_suffix: '/页',
   like_failed: '操作失败',
   install: '安装',
+  install_title: '安装插件',
+  install_target_label: '装到',
+  my_plugins: '我的插件',
+  mine_col_plugin: '插件',
+  manage_versions: '版本族',
+  takedown: '下架',
+  takedown_confirm: '确认下架此插件？下架后市场不再展示（已安装行保留）',
+  takedown_success: '已下架',
+  takedown_failed: '下架失败: {{msg}}',
+  disabled: '已停用',
   installed: '已安装',
   install_failed: '安装失败',
   install_success: '安装成功',
@@ -794,6 +876,7 @@ function loadAll() {
   initRepo()
   loadCategories()
   loadPlugins()
+  loadInstalled()
 }
 
 function switchTab(t) {
@@ -920,7 +1003,18 @@ const detailOpen = ref(false)
 const detailLoading = ref(false)
 const versions = ref([])
 const installedNames = ref([])
+const installedPlugins = ref([])
 const installing = ref(false)
+const showInstall = ref(false)
+const installTarget = ref(null)
+const installForm = ref({ scope: 'user' })
+
+const myPlugins = computed(function () {
+  if (tab.value === 'official') return []
+  return installedPlugins.value.filter(function (p) {
+    return p && p.scope === tab.value
+  })
+})
 const uninstalling = ref(false)
 // Issue #5463：详情抽屉「捆绑技能」分区状态
 const bundledSkills = ref([])
@@ -1006,7 +1100,7 @@ function sameDetail(name) {
 function loadCreds(name) {
   credState.value.configuredKeys = []
   credState.value.loading = true
-  G.API.get('/plugins/' + encodeURIComponent(name) + '/credentials')
+  G.API.get(pluginNameUrl(name, '/credentials'))
     .then(function (d) {
       if (!sameDetail(name)) return
       credState.value.configuredKeys = (d && d.configured_keys) || []
@@ -1121,7 +1215,7 @@ function saveCreds() {
   const jobs = []
   if (Object.keys(declared).length) {
     jobs.push(
-      G.API.post('/plugins/' + encodeURIComponent(p.name) + '/credentials', {
+      G.API.post(pluginNameUrl(p.name, '/credentials'), {
         config: declared,
       })
     )
@@ -1229,7 +1323,7 @@ function parseManifestParams(mf) {
 // 个人覆盖值回填：GET /api/plugins/{name}/config（未配置返回空对象 → 全默认）
 function loadParams(name) {
   paramState.value.loading = true
-  G.API.get('/plugins/' + encodeURIComponent(name) + '/config')
+  G.API.get(pluginNameUrl(name, '/config'))
     .then(function (d) {
       if (!sameDetail(name)) return
       const cfg = (d && d.config) || {}
@@ -1274,7 +1368,7 @@ function saveParams() {
     return
   }
   paramState.value.saving = true
-  G.API.put('/plugins/' + encodeURIComponent(p.name) + '/config', { config: config })
+  G.API.put(pluginNameUrl(p.name, '/config'), { config: config })
     .then(function () {
       paramState.value.saving = false
       paramState.value.rows.forEach(function (r) {
@@ -1345,7 +1439,7 @@ function loadBundledSkills(name) {
   bundledLoading.value = false
   if (!name) return
   bundledLoading.value = true
-  G.API.get('/plugins/' + encodeURIComponent(name) + '/skills')
+  G.API.get(pluginNameUrl(name, '/skills'))
     .then(function (d) {
       bundledSkills.value = (d && d.skills) || []
       bundledLoading.value = false
@@ -1372,22 +1466,48 @@ function doRollback(v) {
     })
 }
 
-// C1 已安装清单（契约：GET /api/plugins/installed）——驱动安装/卸载按钮切换
+// 按名资源 URL：附当前仓 context（repo 档插件详情/凭据/参数/技能均需）
+function pluginNameUrl(name, suffix) {
+  let u = '/plugins/' + encodeURIComponent(name) + (suffix || '')
+  if (currentRepo.value) {
+    u += (u.indexOf('?') >= 0 ? '&' : '?') + 'repo=' + encodeURIComponent(currentRepo.value)
+  }
+  return u
+}
+
+// C1 已安装清单（契约：GET /api/plugins/installed?repo=）——按当前 context 返回
 function loadInstalled() {
-  G.API.get('/plugins/installed')
+  const params = []
+  if (currentRepo.value) params.push('repo=' + encodeURIComponent(currentRepo.value))
+  const url = '/plugins/installed' + (params.length ? '?' + params.join('&') : '')
+  G.API.get(url)
     .then(function (d) {
-      installedNames.value = (d.plugins || []).map(function (p) {
+      installedPlugins.value = d.plugins || []
+      installedNames.value = installedPlugins.value.map(function (p) {
         return p.name
       })
     })
     .catch(function () {
+      installedPlugins.value = []
       installedNames.value = []
     })
 }
 
-// 安装（契约：POST /api/plugins/install，body = manifest 清单透传）
-function doInstall(p) {
+// 安装入口（Issue #5509：先选「装到 仓库/个人」再提交 manifest）
+function openInstall(p) {
   if (!p) return
+  installTarget.value = p
+  installForm.value = { scope: tab.value === 'repo' ? 'repo' : 'user' }
+  showInstall.value = true
+}
+
+function doInstallConfirm() {
+  const p = installTarget.value
+  if (!p) return
+  if (installForm.value.scope === 'repo' && !currentRepo.value) {
+    G.app.showToast(tp('upload.toast_scope_repo_required'))
+    return
+  }
   let manifest
   try {
     manifest = JSON.parse(p.manifest || '{}') || {}
@@ -1396,10 +1516,13 @@ function doInstall(p) {
   }
   if (!manifest.name) manifest.name = p.name
   if (!manifest.version) manifest.version = p.version
+  manifest.scope = installForm.value.scope
+  if (installForm.value.scope === 'repo') manifest.repo = currentRepo.value
   installing.value = true
   G.API.post('/plugins/install', manifest)
     .then(function () {
       installing.value = false
+      showInstall.value = false
       G.app.showToast(tp('install_success'))
       loadInstalled()
     })
@@ -1409,12 +1532,43 @@ function doInstall(p) {
     })
 }
 
+// 「我的插件」版本族更新：复用详情抽屉（含版本族列表与 rollback）
+function manageVersions(mp) {
+  if (!mp || !mp.market_plugin_id) return
+  openDetail(mp.market_plugin_id)
+}
+
+// 「我的插件」下架（Issue #5509：市场软删 DELETE /api/plugins/by-id/{id}，
+// 与 runtime 卸载 DELETE /api/plugins/{name} 语义区分，不混用）
+function takedownMy(mp) {
+  if (!mp || !mp.market_plugin_id) return
+  G.app.showConfirm(tp('takedown_confirm'), function () {
+    G.API.del('/plugins/by-id/' + encodeURIComponent(mp.market_plugin_id))
+      .then(function () {
+        G.app.showToast(tp('takedown_success'))
+        loadInstalled()
+        loadPlugins()
+      })
+      .catch(function (e) {
+        G.app.showToast(tp('takedown_failed', { msg: (e && e.message) || '' }))
+      })
+  })
+}
+
 // 卸载（契约：DELETE /api/plugins/{name}；随插件创建的捆绑技能联动移除）
 function doUninstall(p) {
   if (!p) return
   G.app.showConfirm(tp('uninstall_confirm'), function () {
     uninstalling.value = true
-    G.API.del('/plugins/' + encodeURIComponent(p.name))
+    const params = []
+    const scope = p.scope === 'official' ? 'org' : p.scope
+    if (scope) params.push('scope=' + encodeURIComponent(scope))
+    if (scope === 'repo' && currentRepo.value) {
+      params.push('repo=' + encodeURIComponent(currentRepo.value))
+    }
+    const url = '/plugins/' + encodeURIComponent(p.name) +
+      (params.length ? '?' + params.join('&') : '')
+    G.API.del(url)
       .then(function () {
         uninstalling.value = false
         G.app.showToast(tp('uninstall_success'))

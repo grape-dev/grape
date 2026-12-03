@@ -1392,17 +1392,24 @@ from src.kernel.config import log
 class PluginInstallBody(BaseModel):
     """安装请求体 = plugin.json 清单透传（QA Standards-7：Pydantic body）。
 
-    清单字段权威校验归 registry.parse_plugin_manifest（credentials/
-    bundled_skills 等结构化字段由其校验），这里 extra="allow" 保持
-    plugin.json 全字段透传，仅约束必须为 JSON 对象。
+    Issue #5509：新增 scope/repo（装到仓库/个人）。清单字段权威校验仍归
+    registry.parse_plugin_manifest（credentials/bundled_skills 等结构化字段
+    由其校验），这里 extra="allow" 保持 plugin.json 全字段透传。
     """
     model_config = ConfigDict(extra="allow")
     name: str = ""
+    scope: str = ""
+    repo: str = ""
 
 
 class PluginStatusBody(BaseModel):
-    """启停插件（Issue #5490）：installed ↔ disabled，不卸载。"""
+    """启停插件（Issue #5490）：installed ↔ disabled，不卸载。
+
+    Issue #5509：scope/repo 用于定位三档归属中的具体安装行。
+    """
     status: str = ""
+    scope: str = ""
+    repo: str = ""
 
 
 class PluginInstallRequestCreateBody(BaseModel):
@@ -1414,23 +1421,94 @@ class PluginInstallRequestCreateBody(BaseModel):
     runtime_id: int = 0
 
 
+def _plugin_context(user: dict, repo: str = "") -> tuple[str, str]:
+    """解析插件 API 的 context：返回 (repo_key, user_id)。"""
+    repo_key = _resolve_repo_key(repo) if str(repo or "").strip() else ""
+    user_id = str((user or {}).get("id") or "")
+    return repo_key, user_id
+
+
+def _attach_market_plugin_ids(plugins: list[dict], repo_key: str, user_id: str) -> list[dict]:
+    """为已装行补市场表 `market_plugin_id`（前端「我的插件」版本族/下架入口）。
+
+    org 档对应市场 official；repo/user 档按 (name,scope,owner_id) 精确匹配
+    status=active 的市场行。匹配失败不影响已装清单（仅缺管理入口）。
+    """
+    if not plugins:
+        return plugins
+    names = sorted({p.get("name") for p in plugins if p.get("name")})
+    if not names:
+        return plugins
+    mapping: dict[tuple[str, str, str], str] = {}
+    try:
+        from src.kernel.session_manager import db, db_lock
+        placeholders = ",".join("?" for _ in names)
+        with db_lock:
+            rows = list(db.cursor().execute(
+                f"SELECT id, name, scope, owner_id FROM grape_t_plugin WHERE status=? "
+                f"AND name IN ({placeholders})",
+                (STATUS_ACTIVE, *names)))
+        for pid, name, scope, owner in rows:
+            mapping[(name, scope or "", owner or "")] = pid
+    except Exception:
+        return plugins
+    scope_map = {"org": "official", "repo": "repo", "user": "user"}
+    for p in plugins:
+        reg_scope = p.get("scope") or "org"
+        owner = p.get("owner_id") or ""
+        if reg_scope == "org":
+            owner = ""
+        elif reg_scope == "repo":
+            owner = repo_key or owner
+        elif reg_scope == "user":
+            owner = user_id or owner
+        p["market_plugin_id"] = mapping.get(
+            (p.get("name"), scope_map.get(reg_scope, reg_scope), owner), "")
+    return plugins
+
+
 @router.get("/installed", operation_id="plugins_runtime_list", summary="List plugins",
-            description="Lists installed plugins (plugin.json manifests registered server-side, #1089).")
-def list_runtime_plugins_api(user: dict = Depends(require_org_member)):
+            description="Lists installed plugins visible to the current context "
+                        "(org all + repo current repo + user self, Issue #5509; #1089).")
+def list_runtime_plugins_api(repo: str = "", user: dict = Depends(require_org_member)):
     from src.domains.mgmt.plugins.registry import list_plugins
-    return {"plugins": list_plugins()}
+    repo_key, user_id = _plugin_context(user, repo)
+    plugins = list_plugins(repo_key=repo_key, user_id=user_id)
+    return {"plugins": _attach_market_plugin_ids(plugins, repo_key, user_id)}
 
 
 @router.post("/install", operation_id="plugins_runtime_install", summary="Install plugin",
              description="Installs (registers) a plugin from its plugin.json manifest; bundled_skills linkage: missing skills are created and annotated, existing skills only annotated (#1089 hook ⑤). "
+                         "Issue #5509: scope=repo requires repo (must be a member) and is visible to all repo members; scope=user is visible to the caller only. org writes are not accepted. "
                          "Issue #5430: credentials accepts registry {key,label,required}, A1 list [{name,...}] and A1 object-table forms; bundled_skills accepts registry and A1 {name,path} forms. "
                          "For A1 plugin.json-only market packages (derived B1 manifest), credentials/bundled_skills are not part of the B1 projection — the caller passes them from the package's A1 plugin.json (also exposed as `plugin_json` in GET /api/plugins/by-id/{id}).")
 def install_runtime_plugin_api(body: PluginInstallBody, user: dict = Depends(require_no_session_token)):
     from src.domains.mgmt.plugins.registry import install_plugin
-    out = install_plugin(body.model_dump())
+    payload = body.model_dump()
+    scope = str(payload.get("scope") or "").strip() or "user"
+    repo = str(payload.get("repo") or "").strip()
+    if scope not in ("repo", "user"):
+        raise HTTPException(status_code=400, detail={
+            "code": 400, "message": f"scope 必须为 repo 或 user（org 档不接受写入），got={scope}"})
+    owner_id = ""
+    if scope == "repo":
+        if not repo:
+            raise HTTPException(status_code=400, detail={
+                "code": 400, "message": "仓库插件必须指定 repo"})
+        owner_id = _resolve_repo_key(repo, strict=True)
+        from src.domains.mgmt.user.db import get_user_repos
+        allowed = {r["repo_key"] for r in (get_user_repos(user.get("id")) or [])}
+        if owner_id not in allowed:
+            raise HTTPException(status_code=403, detail={
+                "code": 403, "message": f"无权安装到仓库 {owner_id}（非本仓成员）"})
+    else:
+        owner_id = str(user.get("id") or "")
+    payload.pop("repo", None)
+    out = install_plugin(payload, scope=scope, owner_id=owner_id)
     if not out.get("ok"):
         raise HTTPException(status_code=400, detail={"code": 400, "message": "插件清单校验失败: " + "; ".join(out.get("errors") or [])})
-    _audit_write("plugin_install", user, plugin=body.name or out.get("name", ""))
+    _audit_write("plugin_install", user, plugin=body.name or out.get("name", ""),
+                 scope=scope, repo=owner_id if scope == "repo" else "")
     return out
 
 
@@ -1499,7 +1577,17 @@ def create_plugin_install_request_api(body: PluginInstallRequestCreateBody,
 def set_runtime_plugin_status_api(name: str, body: PluginStatusBody,
                                   user: dict = Depends(require_no_session_token)):
     from src.domains.mgmt.plugins.registry import set_plugin_status
-    out = set_plugin_status(name, (body.status or "").strip())
+    scope = str(body.scope or "").strip()
+    owner_id = ""
+    if scope == "repo":
+        owner_id = _resolve_repo_key(body.repo, strict=True) if body.repo else ""
+        if not owner_id:
+            raise HTTPException(status_code=400, detail={
+                "code": 400, "message": "仓库插件必须指定 repo"})
+    elif scope == "user":
+        owner_id = str(user.get("id") or "")
+    out = set_plugin_status(name, (body.status or "").strip(),
+                            scope=scope, owner_id=owner_id)
     if not out.get("ok"):
         raise HTTPException(status_code=400, detail={
             "code": 400, "message": "; ".join(out.get("errors") or ["插件状态更新失败"])})
@@ -1510,9 +1598,11 @@ def set_runtime_plugin_status_api(name: str, body: PluginStatusBody,
 
 @router.get("/{name}", operation_id="plugins_runtime_detail", summary="Plugin detail",
             description="Returns one installed plugin by name (credentials / bundled_skills resolved).")
-def runtime_plugin_detail_api(name: str, user: dict = Depends(require_org_member)):
+def runtime_plugin_detail_api(name: str, repo: str = "",
+                              user: dict = Depends(require_org_member)):
     from src.domains.mgmt.plugins.registry import get_plugin
-    plugin = get_plugin(name)
+    repo_key, user_id = _plugin_context(user, repo)
+    plugin = get_plugin(name, repo_key=repo_key, user_id=user_id)
     if not plugin:
         raise HTTPException(status_code=404, detail={"code": 404, "message": f"插件不存在: {name}"})
     return plugin
@@ -1520,9 +1610,11 @@ def runtime_plugin_detail_api(name: str, user: dict = Depends(require_org_member
 
 @router.get("/{name}/skills", operation_id="plugins_runtime_bundled_skills", summary="Plugin bundled skills",
             description="Returns the plugin's bundled_skills with skill-market rows (annotation state).")
-def runtime_plugin_bundled_skills_api(name: str, user: dict = Depends(require_org_member)):
+def runtime_plugin_bundled_skills_api(name: str, repo: str = "",
+                                      user: dict = Depends(require_org_member)):
     from src.domains.mgmt.plugins.registry import get_plugin, plugin_skill_source_map
-    plugin = get_plugin(name)
+    repo_key, user_id = _plugin_context(user, repo)
+    plugin = get_plugin(name, repo_key=repo_key, user_id=user_id)
     if not plugin:
         raise HTTPException(status_code=404, detail={"code": 404, "message": f"插件不存在: {name}"})
     source_map = plugin_skill_source_map()
@@ -1539,9 +1631,21 @@ def runtime_plugin_bundled_skills_api(name: str, user: dict = Depends(require_or
 
 @router.delete("/{name}", operation_id="plugins_runtime_uninstall", summary="Uninstall plugin",
                description="Uninstalls a plugin; bundled skills created by the plugin are removed, pre-existing skills keep but lose the source annotation (#1089 hook ⑤).")
-def uninstall_runtime_plugin_api(name: str, user: dict = Depends(require_no_session_token)):
+def uninstall_runtime_plugin_api(name: str, scope: str = "", repo: str = "",
+                                 user: dict = Depends(require_no_session_token)):
     from src.domains.mgmt.plugins.registry import uninstall_plugin
-    out = uninstall_plugin(name)
+    _scope = str(scope or "").strip()
+    owner_id = ""
+    if _scope == "repo":
+        owner_id = _resolve_repo_key(repo, strict=True) if repo else ""
+        if not owner_id:
+            raise HTTPException(status_code=400, detail={
+                "code": 400, "message": "仓库插件必须指定 repo"})
+    elif _scope == "user":
+        owner_id = str(user.get("id") or "")
+    elif _scope == "org":
+        owner_id = ""
+    out = uninstall_plugin(name, scope=_scope, owner_id=owner_id)
     if not out.get("ok"):
         raise HTTPException(status_code=404, detail={"code": 404, "message": "; ".join(out.get("errors") or ["插件不存在"])})
     log.info(f"plugin uninstalled via API: {name} operator={user.get('username') or user.get('id')}")
@@ -1551,11 +1655,13 @@ def uninstall_runtime_plugin_api(name: str, user: dict = Depends(require_no_sess
 
 @router.post("/{name}/credentials", operation_id="plugins_runtime_save_credentials", summary="Save plugin credentials",
              description="Saves the current user's credentials for a plugin (user_credentials provider=plugin:{name}); consumed by the scene-apply credential negotiation (#1089 hook ①). Values are write-only; GET returns existence only.")
-def save_runtime_plugin_credentials_api(name: str, body: dict, user: dict = Depends(require_no_session_token)):
+def save_runtime_plugin_credentials_api(name: str, body: dict, repo: str = "",
+                                        user: dict = Depends(require_no_session_token)):
     from src.domains.mgmt.user.db import set_credential
     from src.domains.mgmt.plugins.registry import get_plugin
     from src.kernel.session_manager import db as _cdb, db_lock as _cdblock
-    if not get_plugin(name):
+    _repo_key, _user_id = _plugin_context(user, repo)
+    if not get_plugin(name, _repo_key, _user_id):
         # 归并缝补（B2×C1）：市场上架（plugin 表）与 C1 注册表（grape_t_plugin_registry）是两张表，
         # 市场插件未走 C1 安装流程时 registry 无行——回退查市场表
         with _cdblock:
@@ -1573,7 +1679,8 @@ def save_runtime_plugin_credentials_api(name: str, body: dict, user: dict = Depe
     if _mrow2 and _mrow2[0]:
         try: _mkt_manifest = json.loads(_mrow2[0])
         except Exception: pass
-    _declared_creds = (get_plugin(name) or {}).get("credentials") or _mkt_manifest.get("credentials") or []
+    _declared_creds = (get_plugin(name, _repo_key, _user_id) or {}).get(
+        "credentials") or _mkt_manifest.get("credentials") or []
     declared_keys = {f.get("key") or f.get("name") for f in _declared_creds if f.get("key") or f.get("name")}
     cleaned = {str(k): ("" if v is None else str(v)) for k, v in config.items() if k in declared_keys}
     if not set_credential(user.get("id", 0), f"plugin:{name}", cleaned):
@@ -1623,11 +1730,13 @@ def put_plugin_config(name: str, body: dict, user: dict = Depends(get_current_us
 
 @router.get("/{name}/credentials", operation_id="plugins_runtime_get_credentials", summary="Plugin credential existence",
             description="Returns which credential keys are configured for the current user (no values — privacy parity with /credentials).")
-def get_runtime_plugin_credentials_api(name: str, user: dict = Depends(require_org_member)):
+def get_runtime_plugin_credentials_api(name: str, repo: str = "",
+                                       user: dict = Depends(require_org_member)):
     from src.domains.mgmt.user.db import get_credential
     from src.domains.mgmt.plugins.registry import get_plugin
     from src.kernel.session_manager import db as _gdb, db_lock as _gdblock
-    plugin = get_plugin(name)
+    _repo_key, _user_id = _plugin_context(user, repo)
+    plugin = get_plugin(name, _repo_key, _user_id)
     if not plugin:
         # B2×C1 归并缝补：市场插件（plugin 表）未走 C1 安装流程时 registry 无行
         with _gdblock:

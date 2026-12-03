@@ -51,7 +51,7 @@ check('类型化控件：boolean 复选 / enum 下拉 / number 数字框 / strin
 check('回填：GET /api/plugins/{name}/config 个人覆盖值 + 来源标注', function () {
   const seg = fnSeg('loadParams', 1200);
   assert.ok(
-    /G\.API\.get\('\/plugins\/' \+ encodeURIComponent\(name\) \+ '\/config'\)/.test(seg),
+    /G\.API\.get\(pluginNameUrl\(name, '\/config'\)\)/.test(seg),
     '应 GET /plugins/{name}/config'
   );
   assert.ok(/hasOwnProperty/.test(seg) || /in cfg/.test(seg), '应按参数键回填个人覆盖值');
@@ -62,7 +62,7 @@ check('回填：GET /api/plugins/{name}/config 个人覆盖值 + 来源标注', 
 check('保存：PUT /api/plugins/{name}/config，仅提交被改动且非空的键（diff 原值）', function () {
   const seg = fnSeg('saveParams');
   assert.ok(
-    /G\.API\.put\('\/plugins\/' \+ encodeURIComponent\([a-zA-Z]+\.name\) \+ '\/config'/.test(seg),
+    /G\.API\.put\(pluginNameUrl\([a-zA-Z]+\.name, '\/config'\)/.test(seg),
     '应 PUT /plugins/{name}/config'
   );
   assert.ok(/config: config/.test(seg), 'body 应为 {config: 改动键值}');

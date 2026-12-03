@@ -244,6 +244,8 @@ _PLUGIN_REGISTRY_DDL = """
 CREATE TABLE IF NOT EXISTS grape_t_plugin_registry (
     id          TEXT PRIMARY KEY,
     name        TEXT NOT NULL,  -- 插件唯一名（小写字母/数字/连字符）
+    scope       TEXT NOT NULL DEFAULT 'org',  -- 安装归属：org（全量）/ repo（本仓）/ user（本人）
+    owner_id    TEXT NOT NULL DEFAULT '',     -- repo 档=repo_key；user 档=user_id；org 档=''
     version     TEXT DEFAULT '1.0.0',
     display_name TEXT DEFAULT '',
     description TEXT DEFAULT '',
@@ -254,7 +256,7 @@ CREATE TABLE IF NOT EXISTS grape_t_plugin_registry (
     source      TEXT DEFAULT 'market',
     created_at  TEXT DEFAULT (datetime('now')),
     updated_at  TEXT DEFAULT (datetime('now')),
-    UNIQUE (name)
+    UNIQUE (name, scope, owner_id)
 )
 """
 
@@ -14329,4 +14331,20 @@ register_migration(
     domains=("runtime",),
     fn=_fn_chat_plugins_columns,
     post_check=_post_chat_plugins_columns,
+)
+
+# ===== Issue #5509：插件安装归属三档（202612040002）=====
+# grape_t_plugin_registry 补 scope/owner_id，唯一键改 (name,scope,owner_id)，
+# 存量行归一 org 档（全量可见不变）。重建表迁移住 mgmt 域 migrations。
+from src.domains.mgmt.migrations.plugin_registry_scope import (  # noqa: E402
+    add_plugin_registry_scope as _fn_plugin_registry_scope,
+    verify_plugin_registry_scope as _post_plugin_registry_scope,
+)
+register_migration(
+    version="202612040002",
+    name="issue5509-plugin-registry-scope",
+    kind="cleanup",
+    domains=("mgmt",),
+    fn=_fn_plugin_registry_scope,
+    post_check=_post_plugin_registry_scope,
 )

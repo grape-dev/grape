@@ -1,0 +1,226 @@
+"""Issue #5509 — 插件安装归属三档（org/repo/user）+「我的插件」管理接线。
+
+测试 seam（公开接口/用户可见行为）：
+- `registry.install_plugin(manifest, scope, owner_id)` / `uninstall_plugin(name, scope, owner_id)`
+- `registry.list_plugins(repo_key, user_id)` / `get_plugin(name, repo_key, user_id)`
+- `plugin_state.get_installed_plugins(repo_key, user_id=...)`（能力注入过滤 + 缓存 context）
+- `POST /api/plugins/install`（scope 校验 400 / repo 缺参 400 / 非成员 403）
+- `GET /api/plugins/installed?repo=`（按 context 返回）
+- 迁移 `add_plugin_registry_scope` 幂等（重复执行不报错、唯一键三元）
+"""
+import os
+
+os.environ["DEVOPS_DB_PATH"] = os.path.join(
+    os.path.dirname(__file__), "..", "..", "data", "test_sessions.db")
+
+import pytest  # noqa: E402
+from fastapi.testclient import TestClient  # noqa: E402
+
+from src.api.deps import require_no_session_token, require_org_member  # noqa: E402
+from src.api.main import app  # noqa: E402
+from src.domains.mgmt.plugins import registry  # noqa: E402
+from src.domains.runtime.engine import plugin_state  # noqa: E402
+from src.kernel.session_manager import db, db_lock  # noqa: E402
+
+PREFIX = "issue5509-"
+REPO_A = "gitcode:issue5509/repo-a"
+REPO_B = "gitcode:issue5509/repo-b"
+
+
+def _manifest(name, version="1.0.0"):
+    return {"name": PREFIX + name, "version": version,
+            "display_name": name, "description": f"{name} cap"}
+
+
+def _clean():
+    plugin_state.invalidate_plugin_cache()
+    with db_lock:
+        c = db.cursor()
+        c.execute("DELETE FROM grape_t_plugin_skill WHERE plugin_id IN "
+                  "(SELECT id FROM grape_t_plugin_registry WHERE name LIKE ?)",
+                  (PREFIX + "%",))
+        c.execute("DELETE FROM grape_t_plugin_registry WHERE name LIKE ?",
+                  (PREFIX + "%",))
+        c.execute("DELETE FROM skill WHERE skill_name LIKE ?", (PREFIX + "%",))
+        c.execute("DELETE FROM grape_t_plugin WHERE name LIKE ?", (PREFIX + "%",))
+        db.commit()
+
+
+@pytest.fixture(autouse=True)
+def _isolation():
+    _clean()
+    yield
+    _clean()
+    for dep in (require_no_session_token, require_org_member):
+        app.dependency_overrides.pop(dep, None)
+
+
+def _install(name, scope="org", owner=""):
+    out = registry.install_plugin(_manifest(name), scope=scope, owner_id=owner)
+    assert out["ok"], out
+    return out
+
+
+def _names(items):
+    return [i["name"] for i in items]
+
+
+class TestRegistryTiers:
+    def test_org_visible_to_all_contexts(self):
+        _install("org-all", scope="org")
+        assert PREFIX + "org-all" in _names(registry.list_plugins())
+        assert PREFIX + "org-all" in _names(registry.list_plugins(REPO_A, "u1"))
+        assert PREFIX + "org-all" in _names(registry.list_plugins(REPO_B, "u2"))
+
+    def test_repo_visible_only_to_same_repo(self):
+        _install("repo-a", scope="repo", owner=REPO_A)
+        assert PREFIX + "repo-a" in _names(registry.list_plugins(REPO_A, "u2"))
+        assert PREFIX + "repo-a" not in _names(registry.list_plugins(REPO_B, "u2"))
+        assert PREFIX + "repo-a" not in _names(registry.list_plugins())
+        assert registry.get_plugin(PREFIX + "repo-a", REPO_A, "u2") is not None
+        assert registry.get_plugin(PREFIX + "repo-a", REPO_B, "u2") is None
+
+    def test_user_visible_only_to_owner(self):
+        _install("user-a", scope="user", owner="u1")
+        assert PREFIX + "user-a" in _names(registry.list_plugins(REPO_A, "u1"))
+        assert PREFIX + "user-a" not in _names(registry.list_plugins(REPO_A, "u2"))
+        # 个人档跟随本人而非仓库：同一用户切到另一个仓仍可见
+        assert PREFIX + "user-a" in _names(registry.list_plugins(REPO_B, "u1"))
+        assert registry.get_plugin(PREFIX + "user-a", "", "u1") is not None
+        assert registry.get_plugin(PREFIX + "user-a", "", "u2") is None
+
+    def test_same_name_repo_and_user_coexist_and_uninstall_one(self):
+        _install("same-name", scope="repo", owner=REPO_A)
+        _install("same-name", scope="user", owner="u1")
+        rows = registry.list_plugins(REPO_A, "u1")
+        same = [r for r in rows if r["name"] == PREFIX + "same-name"]
+        assert len(same) == 2, same
+        # 个人档优先命中（同名覆盖）
+        preferred = registry.get_plugin(PREFIX + "same-name", REPO_A, "u1")
+        assert preferred["scope"] == "user"
+        out = registry.uninstall_plugin(PREFIX + "same-name", scope="user", owner_id="u1")
+        assert out["ok"], out
+        remaining = [r for r in registry.list_plugins(REPO_A, "u1")
+                     if r["name"] == PREFIX + "same-name"]
+        assert len(remaining) == 1 and remaining[0]["scope"] == "repo"
+
+    def test_uninstall_by_name_removes_all_tiers(self):
+        _install("all-tiers", scope="repo", owner=REPO_A)
+        _install("all-tiers", scope="user", owner="u1")
+        out = registry.uninstall_plugin(PREFIX + "all-tiers")
+        assert out["ok"], out
+        assert not [r for r in registry.list_plugins(REPO_A, "u1")
+                    if r["name"] == PREFIX + "all-tiers"]
+
+
+class TestPluginStateContext:
+    def test_repo_scope_visible_and_user_scope_filtered(self):
+        _install("state-org", scope="org")
+        _install("state-repo", scope="repo", owner=REPO_A)
+        _install("state-user", scope="user", owner="u1")
+        names_u1 = _names(plugin_state.get_installed_plugins(REPO_A, user_id="u1"))
+        assert PREFIX + "state-org" in names_u1
+        assert PREFIX + "state-repo" in names_u1
+        assert PREFIX + "state-user" in names_u1
+        names_u2 = _names(plugin_state.get_installed_plugins(REPO_A, user_id="u2"))
+        assert PREFIX + "state-user" not in names_u2
+        names_b = _names(plugin_state.get_installed_plugins(REPO_B, user_id="u1"))
+        assert PREFIX + "state-repo" not in names_b
+        assert PREFIX + "state-user" in names_b
+
+    def test_cache_key_includes_user_context(self):
+        _install("cache-user", scope="user", owner="u1")
+        plugin_state.invalidate_plugin_cache()
+        assert PREFIX + "cache-user" in _names(
+            plugin_state.collect_plugin_capabilities(REPO_A, user_id="u1"))
+        # 同一 repo/scene 的第二次调用来自不同用户：缓存键带 context，不得串味
+        assert PREFIX + "cache-user" not in _names(
+            plugin_state.collect_plugin_capabilities(REPO_A, user_id="u2"))
+
+
+def _seed_member(user_id, repo_key):
+    with db_lock:
+        c = db.cursor()
+        c.execute("DELETE FROM user_repos WHERE user_id=? AND repo_key=?",
+                  (str(user_id), repo_key))
+        c.execute("INSERT INTO user_repos (user_id, repo_key) VALUES (?,?)",
+                  (str(user_id), repo_key))
+        db.commit()
+
+
+def _client(user_id):
+    user = {"id": user_id, "username": f"u{user_id}", "auth_type": "jwt"}
+    app.dependency_overrides[require_no_session_token] = lambda: user
+    app.dependency_overrides[require_org_member] = lambda: user
+    return TestClient(app)
+
+
+class TestInstallApi:
+    def test_scope_invalid_400(self):
+        client = _client("p1")
+        r = client.post("/api/plugins/install", json={**_manifest("api-bad"), "scope": "org"})
+        assert r.status_code == 400, r.text
+
+    def test_repo_missing_400(self):
+        client = _client("p1")
+        r = client.post("/api/plugins/install", json={**_manifest("api-norepo"), "scope": "repo"})
+        assert r.status_code == 400, r.text
+
+    def test_non_member_403(self):
+        client = _client("p2")
+        r = client.post("/api/plugins/install", json={
+            **_manifest("api-forbidden"), "scope": "repo", "repo": REPO_A})
+        assert r.status_code == 403, r.text
+
+    def test_repo_install_visible_to_same_repo_and_installed_api(self):
+        _seed_member("p3", REPO_A)
+        client = _client("p3")
+        r = client.post("/api/plugins/install", json={
+            **_manifest("api-repo"), "scope": "repo", "repo": REPO_A})
+        assert r.status_code == 200, r.text
+        got = client.get("/api/plugins/installed", params={"repo": REPO_A})
+        assert got.status_code == 200, got.text
+        row = next(p for p in got.json()["plugins"] if p["name"] == PREFIX + "api-repo")
+        assert row["scope"] == "repo" and row["owner_id"] == REPO_A
+        # 同仓其他成员可见
+        client4 = _client("p4")
+        _seed_member("p4", REPO_A)
+        got4 = client4.get("/api/plugins/installed", params={"repo": REPO_A})
+        assert PREFIX + "api-repo" in [p["name"] for p in got4.json()["plugins"]]
+        # 其它仓不可见
+        got_b = client4.get("/api/plugins/installed", params={"repo": REPO_B})
+        assert PREFIX + "api-repo" not in [p["name"] for p in got_b.json()["plugins"]]
+
+    def test_user_install_only_self_visible(self):
+        client = _client("p5")
+        r = client.post("/api/plugins/install", json={
+            **_manifest("api-user"), "scope": "user"})
+        assert r.status_code == 200, r.text
+        got = client.get("/api/plugins/installed", params={"repo": REPO_A})
+        assert PREFIX + "api-user" in [p["name"] for p in got.json()["plugins"]]
+        client6 = _client("p6")
+        got6 = client6.get("/api/plugins/installed", params={"repo": REPO_A})
+        assert PREFIX + "api-user" not in [p["name"] for p in got6.json()["plugins"]]
+
+
+class TestMigrationIdempotent:
+    def test_repeat_migration_keeps_schema_and_rows(self):
+        from src.domains.mgmt.migrations.plugin_registry_scope import (
+            add_plugin_registry_scope, _unique_key_columns)
+        _install("mig-row", scope="org")
+        with db_lock:
+            before = db.cursor().execute(
+                "SELECT COUNT(*) FROM grape_t_plugin_registry WHERE name LIKE ?",
+                (PREFIX + "%",)).fetchone()[0]
+        add_plugin_registry_scope()
+        add_plugin_registry_scope()
+        with db_lock:
+            c = db.cursor()
+            after = c.execute(
+                "SELECT COUNT(*) FROM grape_t_plugin_registry WHERE name LIKE ?",
+                (PREFIX + "%",)).fetchone()[0]
+            assert ("name", "scope", "owner_id") in _unique_key_columns(c)
+            assert c.execute(
+                "SELECT scope, owner_id FROM grape_t_plugin_registry WHERE name=?",
+                (PREFIX + "mig-row",)).fetchone() == ("org", "")
+        assert before == after

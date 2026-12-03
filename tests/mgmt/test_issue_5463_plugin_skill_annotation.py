@@ -132,7 +132,8 @@ def test_bundled_skills_endpoint_marks_annotation(monkeypatch):
                            {"skill_name": "missing-b", "display_name": "B",
                             "agent_type": "qa"}],
     }
-    monkeypatch.setattr(plugin_registry, "get_plugin", lambda name: plugin)
+    monkeypatch.setattr(plugin_registry, "get_plugin",
+                        lambda name, *args, **kwargs: plugin)
     monkeypatch.setattr(plugin_registry, "plugin_skill_source_map",
                         lambda: {"bundled-a": "Demo Plugin"})
 
