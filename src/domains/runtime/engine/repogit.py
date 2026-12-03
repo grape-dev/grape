@@ -2843,6 +2843,10 @@ def _install_branch_guard_hook(issue_dir: str, repo_key: str, branch: str) -> No
 # （clone --shared + alternates 共享对象，不复制对象库）→ 仍不可写则标注只读并给出提示。
 _SESSION_GITDIR_NAME = ".git-session"
 _GIT_WRITE_PROBE_TIMEOUT = 60
+# Delivery object fetch/checkout reuse the existing clone/fetch budget
+# (DEFAULT_GIT_CLONE_TIMEOUT, 120s by default, overridable through
+# GRAPE_GIT_CLONE_TIMEOUT); no separate number is introduced here.
+_GIT_DELIVERY_ALIGN_TIMEOUT = int(DEFAULT_GIT_CLONE_TIMEOUT)
 
 
 def _is_git_dir(path: str) -> bool:
@@ -3231,8 +3235,12 @@ def _copy_base_tracking_refs(session: str, source_common: str,
         sha, ref = parts
         if not ref.startswith(("refs/remotes/", "refs/tags/")):
             continue
-        _run_git(["-C", session, "update-ref", ref, sha],
-                 token=token, timeout=_GIT_WRITE_PROBE_TIMEOUT)
+        upd = _run_git(["-C", session, "update-ref", ref, sha],
+                       token=token, timeout=_GIT_WRITE_PROBE_TIMEOUT)
+        if upd is None or upd.returncode != 0:
+            _err = ((upd.stderr if upd is not None else "git exec failed") or "").strip()
+            log.warning(f"repogit relocate: copy base tracking ref failed {ref} "
+                        f"session={session}: {_err[:200]}")
 
 
 def _alternates_missing_targets(gitdir: str, common_dir: str = "") -> list:
@@ -3280,6 +3288,12 @@ def _repair_session_alternates(repo_key: str, gitdir: str, common_dir: str = "")
     if common_dir and os.path.isfile(
             os.path.join(common_dir, "objects", "info", "alternates")):
         link_dir = common_dir
+    # A shared base gitdir may itself carry alternates for its own upstream.
+    # Rewriting that file in place would either self-reference or drop the
+    # upstream targets and affect every worktree using the base. Do not touch
+    # it; return a reason so the caller can fall back to read-only handling.
+    if os.path.abspath(link_dir) == os.path.abspath(base):
+        return "shared base alternates must not be rewritten in place"
     err = _write_session_alternates(link_dir, base)
     if err:
         return err
@@ -4156,7 +4170,7 @@ def _ensure_baseline_tracking_ref(issue_dir: str, base: str, base_branch: str,
     ref = f"refs/remotes/origin/{base_branch}"
     target = f"{ref}^{{commit}}"
     probe = _run_git(["-C", issue_dir, "rev-parse", "--verify", "--quiet", target],
-                     token=token, timeout=60)
+                     token=token, timeout=_GIT_WRITE_PROBE_TIMEOUT)
     if probe is not None and probe.returncode == 0:
         return ""
     sources = (
@@ -4167,14 +4181,15 @@ def _ensure_baseline_tracking_ref(issue_dir: str, base: str, base_branch: str,
         if not repo_dir:
             continue
         got = _run_git(["-C", repo_dir, "rev-parse", "--verify", "--quiet",
-                        f"{src_ref}^{{commit}}"], token=token, timeout=60)
+                        f"{src_ref}^{{commit}}"], token=token,
+                       timeout=_GIT_WRITE_PROBE_TIMEOUT)
         if got is None or got.returncode != 0:
             continue
         sha = (got.stdout or "").strip()
         if not sha:
             continue
         upd = _run_git(["-C", issue_dir, "update-ref", ref, sha],
-                       token=token, timeout=60)
+                       token=token, timeout=_GIT_WRITE_PROBE_TIMEOUT)
         if upd is not None and upd.returncode == 0:
             log.warning(f"issue5139: repaired missing baseline ref {ref} "
                         f"path={issue_dir} source={label} sha={sha[:12]}")
@@ -7282,7 +7297,8 @@ def _bring_delivery_object_to_worktree(wt_dir: str, sha: str, base: str = "",
     detail = ""
     try:
         fr = _run_git(["-C", wt_dir, "fetch", "--no-tags", base,
-                       f"{tmp_ref}:{tmp_ref}"], token=token, timeout=120)
+                       f"{tmp_ref}:{tmp_ref}"], token=token,
+                      timeout=_GIT_DELIVERY_ALIGN_TIMEOUT)
         if fr is None or fr.returncode != 0:
             detail = ((fr.stderr if fr is not None else "git exec failed") or "")[:300]
     finally:
@@ -7350,7 +7366,7 @@ def align_worktree_to_delivery(wt_dir: str, delivery_sha: str, token: str = "",
             log.info(f"repogit: delivery object {delivery_sha[:12]} fetched into "
                      f"worktree {wt_dir} before checkout")
     r = _run_git(["-C", wt_dir, "checkout", "--detach", delivery_sha],
-                 token=token, timeout=120)
+                 token=token, timeout=_GIT_DELIVERY_ALIGN_TIMEOUT)
     if r is None or r.returncode != 0:
         out["reason"] = "checkout_failed"
         out["stderr"] = out["stderr"] or (

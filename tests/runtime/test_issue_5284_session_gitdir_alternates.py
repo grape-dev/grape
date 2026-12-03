@@ -299,6 +299,22 @@ def test_workspace_preflight_failure_is_not_process_killed():
     assert classify_phase(-9, "process killed by SIGKILL") == "terminated"
 
 
+def test_repair_session_alternates_refuses_shared_base_rewrite(tmp_path, monkeypatch):
+    base = tmp_path / "codebase"
+    (base / "objects" / "info").mkdir(parents=True)
+    alt = base / "objects" / "info" / "alternates"
+    alt.write_text("/upstream/objects\n", encoding="utf-8")
+    monkeypatch.setattr(repogit, "repo_base_dir", lambda _key: str(base))
+
+    reason = repogit._repair_session_alternates(REPO, str(base), "")
+    assert "must not be rewritten" in reason
+    assert alt.read_text(encoding="utf-8") == "/upstream/objects\n"
+
+    reason = repogit._repair_session_alternates(REPO, str(tmp_path / "wt"), str(base))
+    assert "must not be rewritten" in reason
+    assert alt.read_text(encoding="utf-8") == "/upstream/objects\n"
+
+
 def test_reused_session_worktree_repairs_missing_baseline_ref(workspace):
     """#5284 之前建出的 .git-session 工位没有 origin/*，复用时要能补引用后检出基线。
 
