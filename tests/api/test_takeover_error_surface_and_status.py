@@ -228,10 +228,14 @@ def test_tko_can_read_own_session_for_git_credential(client):
     denied = client.get(f"/api/takeover/sessions/{other_sid}")
     assert denied.status_code == 403, denied.text
     assert denied.json()["code"] == "not_owner"
-    # tko_ 不允许续期：200 但不返回 renew 字段
+    # tko_ 不允许续期：200 但不返回 renew 字段，且显式回 renew_supported=false
+    # （I-2 整改：不再静默忽略，客户端据 renew_supported 判断而非看 200）
     renewed = client.get(f"/api/takeover/sessions/{sid}", params={"renew": 1})
     assert renewed.status_code == 200, renewed.text
-    assert "renew" not in renewed.json()
+    _body = renewed.json()
+    assert "renew" not in _body
+    assert _body["renew_supported"] is False
+    assert "不可续期" in _body["renew_message"]
 
 
 UUID_USER = "00000000-0000-4000-8000-0000000000aa"  # 合成 uuid（RFC 4122 v4 形态）
