@@ -1528,28 +1528,17 @@ def _mark_local_disk_pressure(state: str) -> int:
 # ===== Issue #5370：codearts per-task 数据目录残留回收 =====
 # per-task 目录（/var/cache/codearts-tasks/<task>/cli-data）正常由任务 dispose 删除，
 # kill/重启/超时路径不触发 → 存量已出现残留；per-task 目录真正生效后会开始产生
-# opencode.db/日志/checkpoint，不清理会持续累积。这里按 mtime TTL（默认 3 天）兜底回收，
-# 并暴露残留目录数/字节数（告警见 deploy/alerts.yml GrapeCodeartsTasksResidualHigh）。
-_codearts_residual_dirs_gauge = None
-_codearts_residual_bytes_gauge = None
-try:  # pragma: no cover - worker 包无 prometheus_client，降级分支难在单测覆盖
-    from prometheus_client import Gauge as _Gauge
-    from src.domains.insight import public as _obs_public
-    _codearts_residual_dirs_gauge = _Gauge(
-        "grape_codearts_tasks_residual_dirs",
-        "codearts per-task data directories present under CODEARTS_TASKS_DIR (issue #5370)",
-        registry=_obs_public.prometheus_registry())
-    _codearts_residual_bytes_gauge = _Gauge(
-        "grape_codearts_tasks_residual_bytes",
-        "bytes occupied by codearts per-task data directories under CODEARTS_TASKS_DIR "
-        "(issue #5370)",
-        registry=_obs_public.prometheus_registry())
-except Exception as _e:  # noqa: BLE001
-    _codearts_residual_dirs_gauge = None
-    _codearts_residual_bytes_gauge = None
-    log.warning(f"sweeper: codearts tasks gauges unavailable: {type(_e).__name__}: {_e}")
-
-# 最近一轮扫描结果（无 prometheus 的 worker 节点/单测可直接读）
+# opencode.db/日志/checkpoint，不清理会持续累积。这里按 mtime TTL（默认 3 天）兜底回收。
+#
+# 残留指标通路（PR #2879 第 4 轮复审 F1 整改）：worker 最小依赖不含 prometheus_client
+# （Issue #2923）、agent 进程无 /metrics 端点——进程内 Gauge 在真实拓扑永不暴露。
+# 现改为 #4445（tmp janitor）同型：最近一轮扫描值存进程内快照，经
+# state_db_maintenance 心跳指标快照随 /api/runtime/heartbeat 上报，控制面落
+# runtime_credentials.codearts_tasks_residual_*（迁移 202612030001），
+# insight 按 host 采样转 grape_node_codearts_tasks_residual_*{host} 序列
+# （告警 GrapeCodeartsTasksResidualHigh 用该序列）。
+#
+# 最近一轮扫描结果（worker 端唯一真源；单测/巡检可直接读）
 _codearts_residual_snapshot = {"codearts_tasks_residual_dirs": 0,
                                "codearts_tasks_residual_bytes": 0}
 
@@ -1604,7 +1593,8 @@ def _sweep_codearts_task_dirs(now: float | None = None, roots=None, probe=None) 
     - 活跃探测真故障（连接/权限/锁）→ 本轮只统计不删除（fail-closed，宁漏删不误删）；
     - 只处理真实目录：符号链接不跟随、不删除；非目录条目不动；
     - ``roots`` / ``now`` / ``probe`` 可注入便于单测（与 ``_sweep_opencode_tmpdirs`` 同款）；
-    - 每轮刷新 ``grape_codearts_tasks_residual_dirs`` / ``_bytes`` 与进程内快照。
+    - 每轮刷新进程内快照（``codearts_tasks_metrics_snapshot()``，随心跳上报，见
+      模块头注释的 #4445 同型通路）。
 
     Returns:
         本轮删除的目录数。
@@ -1649,13 +1639,6 @@ def _sweep_codearts_task_dirs(now: float | None = None, roots=None, probe=None) 
                 residual_bytes -= size
     _codearts_residual_snapshot["codearts_tasks_residual_dirs"] = residual_dirs
     _codearts_residual_snapshot["codearts_tasks_residual_bytes"] = residual_bytes
-    if _codearts_residual_dirs_gauge is not None:
-        try:
-            _codearts_residual_dirs_gauge.set(residual_dirs)
-            if _codearts_residual_bytes_gauge is not None:
-                _codearts_residual_bytes_gauge.set(residual_bytes)
-        except Exception:  # noqa: BLE001 - 埋点失败不影响回收
-            log.warning("sweeper: codearts tasks gauge update failed")
     if cleaned or residual_dirs:
         log.info(f"sweeper: codearts task dirs reclaimed={cleaned} "
                  f"residual={residual_dirs} bytes={residual_bytes} ttl={ttl_days}d")

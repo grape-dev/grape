@@ -584,14 +584,15 @@ groups:
       # Issue #5370：codearts per-task 数据目录（/var/cache/codearts-tasks/<task>/cli-data）
       # 残留。正常由任务 dispose 删除，kill/重启/超时路径不触发 → 残留累积；per-task 目录
       # 真正生效后会开始写 opencode.db/日志/checkpoint，单任务可达数百 MB。
-      # 指标由 sweeper 每轮（15min）扫描 CODEARTS_TASKS_DIR 后 set：
-      #   grape_codearts_tasks_residual_dirs / grape_codearts_tasks_residual_bytes
-      # 阈值口径（策略性初值，灰度实测后收敛）：>50 个目录 或 >20GiB 占用 → warning；
-      # TTL 回收默认 3 天（SWEEPER_CODEARTS_TASKS_TTL_DAYS），活跃任务（queued/running）豁免。
+      # 指标通路（第 4 轮复审 F1 整改）：worker 最小依赖不含 prometheus_client、无 /metrics
+      # 端点 → 由心跳落 runtime_credentials 后，控制面转 grape_node_codearts_tasks_residual_*
+      # {host} 序列（同 #4445）。阈值口径（策略性初值，灰度实测后收敛）：>50 个目录 或
+      # >20GiB 占用 → warning；TTL 回收默认 3 天（SWEEPER_CODEARTS_TASKS_TTL_DAYS），
+      # 活跃任务（queued/running）豁免。
       # 排查：`ls -1 /var/cache/codearts-tasks | wc -l`、`du -sh /var/cache/codearts-tasks`，
       # 确认 sweeper 在跑（journalctl 搜 "codearts task dirs reclaimed"）。
       - alert: GrapeCodeartsTasksResidualHigh
-        expr: grape_codearts_tasks_residual_dirs > 50 or grape_codearts_tasks_residual_bytes > (20 * 1024 * 1024 * 1024)
+        expr: grape_node_codearts_tasks_residual_dirs > 50 or grape_node_codearts_tasks_residual_bytes > (20 * 1024 * 1024 * 1024)
         for: 15m
         labels:
           severity: warning

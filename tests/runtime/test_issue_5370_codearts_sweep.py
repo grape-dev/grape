@@ -127,12 +127,18 @@ class TestResidualMetrics:
 
     def test_metrics_names_match_alert_contract(self):
         src = (ROOT / "deploy" / "alerts.yml").read_text(encoding="utf-8")
-        assert "grape_codearts_tasks_residual_dirs" in src
-        assert "grape_codearts_tasks_residual_bytes" in src
+        # 第 4 轮复审 F1：告警必须走心跳派生的节点序列（worker 进程内 gauge 不可达）
+        assert "grape_node_codearts_tasks_residual_dirs" in src
+        assert "grape_node_codearts_tasks_residual_bytes" in src
+        # 节点系列由 insight 模块注册（读心跳落库列），worker 侧只留进程内快照
+        insight_src = (ROOT / "src" / "domains" / "insight" / "observability"
+                       / "codearts_tasks.py").read_text(encoding="utf-8")
+        assert "grape_node_codearts_tasks_residual_dirs" in insight_src
+        assert "grape_node_codearts_tasks_residual_bytes" in insight_src
         cleanup_src = (ROOT / "src" / "domains" / "runtime" / "engine" / "cleanup.py").read_text(
             encoding="utf-8")
-        assert "grape_codearts_tasks_residual_dirs" in cleanup_src
-        assert "grape_codearts_tasks_residual_bytes" in cleanup_src
+        # worker 侧快照仍是数据源；不再有进程内 prometheus Gauge（worker 无 prometheus_client）
+        assert "codearts_tasks_metrics_snapshot" in cleanup_src
 
 
 class TestSweepWiring:

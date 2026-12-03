@@ -948,6 +948,10 @@ class HeartbeatBody(BaseModel):
     # 默认 0 会被每 15~20s 的最小心跳刷掉 janitor 累计量（同 cpu/mem 的「全 0 抖动」根因）。
     tmp_janitor_removed_items_total: int | None = None
     tmp_janitor_removed_bytes_total: float | None = None
+    # Issue #5370（PR #2879 第 4 轮复审 F1）：codearts per-task 数据目录残留
+    # （最近一轮 sweeper 扫描值）。None=本次心跳没上报，不覆盖旧值（口径同 #4445）。
+    codearts_tasks_residual_dirs: int | None = None
+    codearts_tasks_residual_bytes: float | None = None
     log_lines: list[LogLineBody] = []
     probe_results: dict = {}  # {engine_name: {status, latency, last_probe, error}}
 
@@ -1565,6 +1569,15 @@ def _heartbeat_impl(body: HeartbeatBody, request: Request, credential_id: int):
             if _jan_val is not None:
                 _set.append(f"{_jan_col}=?")
                 _vals.append(_jan_val)
+        # Issue #5370（第 4 轮复审 F1）：codearts 残留快照同口径——只在携带时写，
+        # 避免最小在线态心跳把 sweeper 的最近扫描值清零（列由迁移 202612030001 补）。
+        for _ca_col, _ca_val in (("codearts_tasks_residual_dirs",
+                                  body.codearts_tasks_residual_dirs),
+                                 ("codearts_tasks_residual_bytes",
+                                  body.codearts_tasks_residual_bytes)):
+            if _ca_val is not None:
+                _set.append(f"{_ca_col}=?")
+                _vals.append(_ca_val)
         c.execute(f"UPDATE runtime_credentials SET {', '.join(_set)} WHERE id=?",
                   _vals + [credential_id])
         if body.runtime_ids:

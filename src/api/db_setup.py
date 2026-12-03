@@ -13042,6 +13042,24 @@ register_migration(
     post_check=_post_tmp_janitor_metrics_columns,
 )
 
+# Issue #5370（PR #2879 第 4 轮复审 F1）：codearts per-task 目录残留指标列。
+# worker 最小依赖不含 prometheus_client（Issue #2923）且无 /metrics 端点——
+# 进程内 Gauge 在真实拓扑永不暴露，GrapeCodeartsTasksResidualHigh 永不触发。
+# 按 #4445 同型改心跳落库：worker 每轮 sweeper 扫描后随 heartbeat 上报残留
+# 目录数/字节数，insight 侧转 grape_node_codearts_tasks_residual_*{host} 序列。
+from src.domains.runtime.migrations.codearts_tasks_metrics_columns import (
+    add_codearts_tasks_metrics_columns as _fn_codearts_tasks_metrics_columns,
+    verify_codearts_tasks_metrics_columns as _post_codearts_tasks_metrics_columns,
+)
+register_migration(
+    version="202612030001",
+    name="issue5370-codearts-tasks-metrics-columns",
+    kind="safe",
+    fn=_fn_codearts_tasks_metrics_columns,
+    domains=("runtime",),
+    post_check=_post_codearts_tasks_metrics_columns,
+)
+
 # ===== Issue #4374：节点磁盘容量列（水位指标 / claim 派发预检）=====
 # 同 #3731/#3773 口径：新增列只登记注册式迁移，不写冻结老轨（已盖 legacy-stamp 的
 # 存量库不会执行老轨 → 心跳 UPDATE 1054 Unknown column）。

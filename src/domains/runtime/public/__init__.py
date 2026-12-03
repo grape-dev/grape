@@ -3833,6 +3833,14 @@ _ANY_QUERIES: dict[str, str] = {
         "SELECT device_name, name, tmp_percent, tmp_janitor_removed_items_total,"
         " tmp_janitor_removed_bytes_total, last_seen_at"
         " FROM runtime_credentials WHERE status != 'revoked'"),
+    # ── 节点 codearts per-task 目录残留（insight/observability/codearts_tasks.py；Issue #5370）──
+    # worker 最小依赖不含 prometheus_client且无 /metrics 端点 → 心跳落库是唯一通路；
+    # 控制面 scrape 时按 host 采样转 grape_node_codearts_tasks_residual_* 序列（同 #4445）。
+    # last_seen_at 供 insight 侧做时效判定（worker 失联后避免把最后值永久钉在 gauge 上）。
+    "runtime_credentials_codearts_tasks_rows": (
+        "SELECT device_name, name, codearts_tasks_residual_dirs,"
+        " codearts_tasks_residual_bytes, last_seen_at"
+        " FROM runtime_credentials WHERE status != 'revoked'"),
     "agent_task_activity_rows": (
         "SELECT repo_key, created_at, started_at, completed_at FROM agent_tasks"
         " WHERE repo_key IS NOT NULL AND repo_key != ''"),

@@ -333,6 +333,58 @@ def _iso_to_epoch(value) -> float:
         return 0.0
 
 
+def _delivery_platform_dirt() -> tuple:
+    """平台物化产物（不作为「交付证据」）的名字/前缀，复用 repogit 脏检测白名单单一真源。
+
+    平台在任务执行期间会往工作区写自有辅助文件（租约标记、.skills/ 等物化目录、
+    askpass 脚本），它们以未跟踪条目出现在 ``git status --porcelain`` 里——据此判
+    「有交付」会把平台自产物当成交付证据，零产出门禁（#5370）因此漏判
+    （第 4 轮复审 F2）。口径与 repogit 工作区脏检测完全一致，避免两处漂移。
+    返回 ``(names, prefixes)``：names 为顶层文件精确匹配，prefixes 为目录/带后缀前缀。
+    """
+    from src.domains.runtime.engine import repogit as _rg
+    return tuple(_rg._DIRT_IGNORE_NAMES), tuple(_rg._DIRT_IGNORE_PREFIXES)
+
+
+def _porcelain_paths(line: str) -> list:
+    """从 ``git status --porcelain`` 一行里提取涉及的路径（rename 两侧都返回）。
+
+    格式：``XY PATH``（X/Y 为状态字母，空格占位），rename 为 ``R  ORIG -> DEST``，
+    PATH 可能带引号（含空格/特殊字符时）。只做前缀判据所需的粗解析，不追求转义解码。
+    """
+    s = (line or "")[3:] if len(line or "") > 3 else ""
+    out = []
+    for part in s.split(" -> "):
+        part = part.strip()
+        if not part:
+            continue
+        if part.startswith('"') and part.endswith('"') and len(part) >= 2:
+            part = part[1:-1]
+        out.append(part)
+    return out
+
+
+def _filter_platform_artifacts(porcelain_lines) -> list:
+    """过滤掉「平台物化产物」行，返回真实交付改动行。"""
+    names, prefixes = _delivery_platform_dirt()
+    kept = []
+    for line in porcelain_lines or []:
+        if not isinstance(line, str) or not line.strip():
+            continue
+        paths = _porcelain_paths(line)
+        if not paths:
+            kept.append(line)
+            continue
+        is_platform = False
+        for p in paths:
+            if p in names or any(p.startswith(pr) for pr in prefixes):
+                is_platform = True
+                break
+        if not is_platform:
+            kept.append(line)
+    return kept
+
+
 def workdir_has_delivery_evidence(workdir: str, since: str = "") -> tuple:
     """工作区是否已有交付证据（``(has_evidence, 依据)``，只读探测，不修改仓库）。
 
@@ -360,7 +412,11 @@ def workdir_has_delivery_evidence(workdir: str, since: str = "") -> tuple:
     if rc == -1:
         _probe_failures.append(out)
     elif rc == 0 and out:
-        return True, f"git status 有 {len(out.splitlines())} 条改动"
+        # 第 4 轮复审 F2：平台物化产物（.grape-workspace-lease.json / .skills/ 等）
+        # 不算交付证据——过滤后再判「有改动」，否则零产出门禁会把平台自产物误当交付。
+        _real = _filter_platform_artifacts(out.splitlines())
+        if _real:
+            return True, f"git status 有 {len(_real)} 条改动（过滤平台物化产物后）"
     since_epoch = _iso_to_epoch(since)
     if since_epoch:
         # 用 commit 时间戳直接比较（不走 `git log --since`：未来时间戳会被 git 归一为
