@@ -838,10 +838,42 @@ def _segments(repo_key: str, issue_id: str) -> list[dict]:
 SKILL_FILE_MAX_BYTES = 512 * 1024  # 单文件上限：与 issue #5348 本地 references 预算一致
 SKILL_TOTAL_BYTES_BUDGET = 512 * 1024  # 技能 references 总字节预算：与本地目录模式同口径
 SKILL_MAX_FILES = 50  # references 文件条数上限：与本地目录模式同口径
-SKILL_ZIP_MAX_BYTES = env_int("SKILL_MAX_EXTRACT_BYTES", 100 * 1024 * 1024,
-                              why="技能 zip 包原始体积上限，与上传侧解压总字节上限共用同一 env")
-# 说明（CS3-08 整改）：env 解析走 src.kernel.config.env_int——填错（如 100MB / 空串 / 负数）
-# 只告警回退默认，不会在 import 期抛 ValueError 拖垮接管路由。
+def _skill_zip_max_bytes() -> int:
+    """接管侧技能 zip **原始包体积**上限（与上传侧「解压后总字节」是两个物理量）。
+
+    CS3-08 / 第 6 轮整改（PR #2871）：此前直接复用上传侧的 `SKILL_MAX_EXTRACT_BYTES`，
+    一枚 env 同时表达「解压后总量」与「压缩包原始体积」两种语义——运维为省内存调小上传
+    上限，会连带把接管侧可接受的包体积压到不合理；反之调大又会放大接管侧临时文件落盘量。
+    现在默认仍回落到上传侧同值（单点运维、不产生静默漂移），但可用
+    `SKILL_TAKEOVER_ZIP_MAX_BYTES` 单独收紧/放宽接管侧，两种语义从此解耦。
+    """
+    return env_int(
+        "SKILL_TAKEOVER_ZIP_MAX_BYTES",
+        env_int("SKILL_MAX_EXTRACT_BYTES", 100 * 1024 * 1024,
+                why="上传侧技能 zip 解压后总字节上限（zip 炸弹防护）"),
+        why="接管侧技能 zip 原始包体积上限；未单独配置时沿用 SKILL_MAX_EXTRACT_BYTES")
+
+
+SKILL_ZIP_MAX_BYTES = _skill_zip_max_bytes()
+
+#: 技能资产 warnings 的**对外稳定 code 契约**（客户端按 code 映射文案，勿随意改名）。
+#: 第 6 轮整改：把「客户端消费面」显式登记成单一常量，改名必须同步改这里（测试守护），
+#: 而不是散落在各处字符串里靠 review 记。
+SKILL_ASSET_WARNING_CODES = frozenset({
+    "skill_not_found",              # 平台技能表无此技能
+    "skill_inline_only",            # 只有 SKILL.md，没有 references 可交付
+    "skill_no_references",          # 有文件但没有 references/
+    "skill_obs_unavailable",        # OBS 不可用（storage 未配置/构造失败）
+    "skill_obs_read_failed",        # OBS 取件或 zip 打开失败
+    "skill_obs_multiple_keys",      # 入队包里有多个 __obs_key__，只取了第一个
+    "skill_zip_too_large",          # zip 原始体积超过 SKILL_ZIP_MAX_BYTES
+    "skill_files_truncated",        # 条数上限/总字节预算触发截断
+    "skill_files_rejected",         # 条目路径越界（../、绝对路径等）
+    "skill_files_skipped",          # 单文件超限 / 非 UTF-8 / 解码失败
+    "skill_files_parse_failed",     # 入队内联 skill_files JSON 解析失败
+    "skill_references_unverified",  # 只拿到 zip_url、包内容未解析，references 未核验
+    "skill_assets_error",           # 未能归类的兜底失败
+})
 
 
 def _warn_once(warnings: list[str], code: str) -> None:

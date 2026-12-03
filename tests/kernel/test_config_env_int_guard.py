@@ -33,11 +33,28 @@ def test_env_int_clamps_below_minimum(monkeypatch):
     assert config.env_int("GRAPE_TEST_ENV_INT", 99, minimum=1) == 1
 
 
-def test_skill_limits_share_one_parser():
-    """上传侧与接管侧必须同源解析同一枚 env（CS1-14/CS3-08 的耦合点）。"""
-    from src.domains.mgmt.routes import skills as skills_route
+def test_skill_limits_default_to_the_upload_cap(monkeypatch):
+    """未单独配置接管侧 env 时，沿用上传侧 SKILL_MAX_EXTRACT_BYTES（不产生静默漂移）。"""
     from src.domains.runtime.engine import takeover as takeover_engine
 
-    assert skills_route.MAX_EXTRACT_BYTES == takeover_engine.SKILL_ZIP_MAX_BYTES
-    assert skills_route.MAX_EXTRACT_BYTES == config.env_int(
-        "SKILL_MAX_EXTRACT_BYTES", 100 * 1024 * 1024)
+    monkeypatch.delenv("SKILL_TAKEOVER_ZIP_MAX_BYTES", raising=False)
+    monkeypatch.setenv("SKILL_MAX_EXTRACT_BYTES", "1234")
+    assert takeover_engine._skill_zip_max_bytes() == 1234
+
+
+def test_takeover_zip_cap_can_be_decoupled(monkeypatch):
+    """接管侧「原始包体积」可独立于上传侧「解压后总量」配置（第 6 轮整改）。"""
+    from src.domains.runtime.engine import takeover as takeover_engine
+
+    monkeypatch.setenv("SKILL_MAX_EXTRACT_BYTES", "1000000")
+    monkeypatch.setenv("SKILL_TAKEOVER_ZIP_MAX_BYTES", "4096")
+    assert takeover_engine._skill_zip_max_bytes() == 4096
+
+
+def test_takeover_zip_cap_falls_back_when_dirty(monkeypatch):
+    """接管侧 env 填脏值 → 回落到上传侧上限，不抛错。"""
+    from src.domains.runtime.engine import takeover as takeover_engine
+
+    monkeypatch.setenv("SKILL_MAX_EXTRACT_BYTES", "2048")
+    monkeypatch.setenv("SKILL_TAKEOVER_ZIP_MAX_BYTES", "4MB")
+    assert takeover_engine._skill_zip_max_bytes() == 2048

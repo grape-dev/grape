@@ -386,3 +386,37 @@ def test_local_directory_budget_counts_utf8_bytes(tmp_path, monkeypatch):
     assert got, files
     assert len(got.encode("utf-8")) <= 40, len(got.encode("utf-8"))
     assert len(got) < 100  # 字符数明显小于原内容（100 字符 / 300 字节）
+
+
+def test_all_emitted_warning_codes_are_registered(monkeypatch):
+    """warnings 是对外稳定 code 契约：发出的每个 code 都必须在 SKILL_ASSET_WARNING_CODES 里。
+
+    第 6 轮整改点（「code 是否有下游依赖」）的工程解法——把契约登记成单一常量，
+    新增/改名 code 时测试强制同步，客户端消费面不再靠 review 记住。
+    """
+    import src.domains.runtime.storage as storage_mod
+    seen = set()
+
+    payload = _zip_custom([("qa-cli/SKILL.md", b"# ok\n"),
+                           ("qa-cli/bin.dat", b"\xff\xfe"),
+                           ("qa-cli/big.md", b"x" * 40),
+                           ("../escape.md", b"x")])
+    monkeypatch.setattr(storage_mod, "get_skill_storage",
+                        lambda: _FileStorage(payload=payload))
+    monkeypatch.setattr(takeover, "SKILL_FILE_MAX_BYTES", 20)
+    warnings: list = []
+    takeover._skill_assets({"skill": "qa-cli",
+                            "skill_files": json.dumps({"qa-cli": {"__obs_key__":
+                                                                  "skills/qa-cli/qa-cli.zip"}})},
+                           {"id": "u1"}, warnings)
+    seen.update(warnings)
+
+    # 另一条链路：内联包 JSON 坏 + 技能不存在
+    warnings2: list = []
+    takeover._skill_assets({"skill": "no-such-skill", "skill_files": "{bad"},
+                           {"id": "u1"}, warnings2)
+    seen.update(warnings2)
+
+    unseen = seen - takeover.SKILL_ASSET_WARNING_CODES
+    assert not unseen, f"未登记的 warnings code: {sorted(unseen)}（须同步 SKILL_ASSET_WARNING_CODES）"
+    assert seen, "本用例没有触发任何告警，断言形同虚设"
