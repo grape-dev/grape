@@ -841,7 +841,7 @@ SKILL_MAX_FILES = 50  # references 文件条数上限：与本地目录模式同
 def _skill_zip_max_bytes() -> int:
     """接管侧技能 zip **原始包体积**上限（与上传侧「解压后总字节」是两个物理量）。
 
-    CS3-08 / 第 6 轮整改（PR #2871）：此前直接复用上传侧的 `SKILL_MAX_EXTRACT_BYTES`，
+    设计说明：此前直接复用上传侧的 `SKILL_MAX_EXTRACT_BYTES`，
     一枚 env 同时表达「解压后总量」与「压缩包原始体积」两种语义——运维为省内存调小上传
     上限，会连带把接管侧可接受的包体积压到不合理；反之调大又会放大接管侧临时文件落盘量。
     现在默认仍回落到上传侧同值（单点运维、不产生静默漂移），但可用
@@ -857,7 +857,7 @@ def _skill_zip_max_bytes() -> int:
 SKILL_ZIP_MAX_BYTES = _skill_zip_max_bytes()
 
 #: 技能资产 warnings 的**对外稳定 code 契约**（客户端按 code 映射文案，勿随意改名）。
-#: 第 6 轮整改：把「客户端消费面」显式登记成单一常量，改名必须同步改这里（测试守护），
+#: 契约维护：把「客户端消费面」显式登记成单一常量，改名必须同步改这里（测试守护），
 #: 而不是散落在各处字符串里靠 review 记。
 SKILL_ASSET_WARNING_CODES = frozenset({
     "skill_not_found",              # 平台技能表无此技能
@@ -933,7 +933,7 @@ def _fetch_obs_to_temp(storage: Any, key: str, tmp_path: str, warnings: list[str
 def _take_bytes(text: str, budget: int) -> str:
     """按 UTF-8 字节预算截断文本（本地目录与 OBS 两条链路同一口径）。
 
-    CS1-14 整改（PR #2871 第 6 轮）：本地目录模式此前按字符截断（`text[:budget]`），
+    CS1-14 设计说明：本地目录模式此前按字符截断（`text[:budget]`），
     中文 references 实际可交付约 3 倍于预算的字节量，与 OBS 路径按字节计量不一致，
     同一份技能走两条链路体积不同、预算失去约束力。统一到字节预算，常量单点定义
     `SKILL_TOTAL_BYTES_BUDGET`。
@@ -960,7 +960,7 @@ def _zip_files(zf: zipfile.ZipFile, name: str, warnings: list[str]) -> dict[str,
         if not rel:
             _warn_once(warnings, "skill_files_rejected")
             continue
-        # CS3-08 整改（PR #2871 第 6 轮）：zip 中央目录的 file_size 只是声明值，
+        # 设计说明：zip 中央目录的 file_size 只是声明值，
         # `zf.read` 不受它约束——声明写小、实际解压大仍会把整条读进内存绕过上限。
         # 这里按「声明值与剩余预算中较小者 + 1」读取，用**实际字节数**判限。
         want = max(min(SKILL_FILE_MAX_BYTES, budget), 0)
@@ -970,7 +970,7 @@ def _zip_files(zf: zipfile.ZipFile, name: str, warnings: list[str]) -> dict[str,
         except (zipfile.BadZipFile, OSError, EOFError, RuntimeError, zlib.error) as e:
             log.warning(f"takeover: skill zip entry unreadable skill={name} file={rel}: {e}")
             _warn_once(warnings, "skill_obs_read_failed")
-            break
+            continue
         if len(raw) > SKILL_FILE_MAX_BYTES:
             log.warning(f"takeover: skill file too large skill={name} file={rel} bytes>{SKILL_FILE_MAX_BYTES}"
                         f" declared={info.file_size}")
@@ -1087,7 +1087,7 @@ def _obs_key_assets(assets: dict, files: dict, name: str, warnings: list[str]) -
     assets.update({"mode": "inline" if obs_files else "zip", "zip_url": url,
                    **_flat_assets(obs_files, warnings)})
     if url and not obs_files:
-        # I-3 整改（PR #2871）：zip 未解析出任何文件时无从判断 references，不再凭空认定
+        # 设计说明：zip 未解析出任何文件时无从判断 references，不再凭空认定
         # 已核验。has_references 保持 True（worker 仍需下载 zip，旧行为不回退），同时显式
         # 标 references_verified=false + 稳定告警码。
         assets["has_references"] = True
@@ -1157,7 +1157,7 @@ def _platform_assets(task: dict, user: dict, assets: dict, name: str, warnings: 
                 zip_url = storage.temporary_url(obj_key)
             except (OSError, RuntimeError, ValueError, AttributeError):
                 zip_url = ""
-            # I-3 整改：只有 zip_url 时 references 未核验（包内条目没读过），显式标注。
+            # 设计说明：只有 zip_url 时 references 未核验（包内条目没读过），显式标注。
             assets.update({"mode": "zip" if zip_url else "inline",
                            "files": {"SKILL.md": content} if content else {},
                            "zip_url": zip_url, "has_references": bool(zip_url),

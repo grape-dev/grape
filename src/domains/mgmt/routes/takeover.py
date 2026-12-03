@@ -30,7 +30,7 @@ router = APIRouter(prefix="/api/takeover", tags=["takeover"])
 
 
 def _not_owner(session_id: str, message: str) -> "svc.TakeoverError":
-    """403 not_owner 统一形状（CS1-14 整改：两条分支共用，避免 detail 拼装漂移）。
+    """403 not_owner 统一形状（两条分支共用，避免 detail 拼装漂移）。
 
     两类调用方各有一条 403：`tko_` 被拿去读别人的会话、会话不属于当前用户。
     客户端据 `required_auth` 决定该换哪种凭据，`session_id` 回显便于排障——两者
@@ -254,7 +254,7 @@ def get_takeover(session_id: str, renew: int = 0,
                "skipped_dispatches": _skipped,
                "skipped_message": svc.skipped_dispatch_message(_skipped)}
         if renew:
-            # I-2 整改（PR #2871）：续期只能由用户凭据授权。`tko_` 带 renew=1 时不再静默
+            # 约束：续期只能由用户凭据授权。`tko_` 带 renew=1 时不再静默
             # 忽略——显式回 `renew_supported=false`，客户端据此不会把 200 误判成续期成功；
             # 用户凭据路径行为不变（`renew` 子对象 + renew_supported=true）。
             if is_takeover_session(user):
