@@ -38236,9 +38236,7 @@
   },
   "x-changelog": {
     "version": "2.3.1a1",
-    "added": [
-      "/api/runtime/runtimes/{runtime_id}/broadcast"
-    ],
+    "added": [],
     "removed": [],
     "deprecated": [
       "/api/dashboard/efficiency"
@@ -38335,8 +38333,8 @@
     "track",
     "version"
   ],
-  "x-source-commit": "655fccd970",
-  "x-generated-at": "2026-12-03T06:43:38.279114+00:00",
-  "change_reason": "merge dev 75088438 into track branch (endpoints from dev included)",
-  "updated_at": "2026-12-03T06:43:38.283508+00:00"
+  "x-source-commit": "c2954dfa2a",
+  "x-generated-at": "2026-12-03T07:39:31.912147+00:00",
+  "change_reason": "merge dev c089b02c8b (issue-5302 routes included)",
+  "updated_at": "2026-12-03T07:39:31.916575+00:00"
 }
