@@ -603,18 +603,16 @@ const isPR = computed(() => String(data.value.issue_id || '').startsWith('#pr_')
 // 系统留痕事件（重派/停滞/阻塞时间线）：本身没有引擎、没有任务、没有执行日志，
 // 真正的执行挂在 payload.event_seq 指向的原事件上。详情页必须点明这一点，
 // 否则用户会以为「派了一个没人接的任务」，还会在这一行上点重派/重做。
-const TRACE_EVENT_TYPES = ['runtime_retry', 'runtime_stalled', 'runtime_blocked']
+// 口径单一来源：后端 attach_trace_origins 在事件上写 `is_trace` / `trace_kind`，
+// 前端只消费，不再各自维护事件类型表（QA #5402 第二轮 CS1-11）。
 function isTraceRow(d) {
-  if (!d || TRACE_EVENT_TYPES.indexOf(String(d.event_type || '')) === -1) return false
-  return d.actor === 'grape-runtime' || d.source === 'system'
+  return !!(d && d.is_trace === true)
 }
 const isTraceEvent = computed(() => isTraceRow(data.value))
-// 留痕行对应的原事件（payload.event_seq）。取不到说明是老数据/异常载荷。
+// 留痕行对应的原事件：后端已解析好 origin_event_seq（event_seq 或 task_id 反查）。
 function traceOriginSeq(d) {
   if (!isTraceRow(d)) return 0
-  const pl = d.payload
-  const seq = pl && typeof pl === 'object' ? pl.event_seq : 0
-  return Number(seq) || 0
+  return Number(d.origin_event_seq) || 0
 }
 // 留痕行不该单独成页：直接换成原事件（replaceState，历史里不留这张空页）。
 // 取不到原事件号时不跳，按普通事件页展示（引擎行会注明这是系统留痕）。

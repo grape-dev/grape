@@ -1014,6 +1014,8 @@ const TASK_DEFAULTS = {
   // 系统留痕折叠：原事件行尾的重派徽标 / 无法归属原事件时的紧凑行标签
   retry_record: '重派留痕',
   retry_badge: '已重派',
+  stalled_badge: '停滞留痕',
+  blocked_badge: '阻塞留痕',
   scene_default_badge: '默认',
   multi_task_badge: '多任务',
   single_task_badge: '单任务',
@@ -1129,10 +1131,31 @@ function esc(s) {
 // 系统留痕事件（重派/停滞/阻塞时间线）——由后端 record_observability_timeline 写入，
 // 天生没有引擎、没有执行日志；真正的执行挂在 payload.event_seq 指向的原事件上。
 // 列表里必须折叠到原事件上，否则用户会把它读成「派了一个没人接的任务」。
-const TRACE_EVENT_TYPES = ['runtime_retry', 'runtime_stalled', 'runtime_blocked']
+// 口径单一来源：后端 attach_trace_origins 在事件上写 `is_trace` / `trace_kind` /
+// `trace_marks`，前端只消费，不再各自维护事件类型表（QA #5402 第二轮 CS1-11）。
 function isSystemTraceEvent(e) {
-  if (!e || TRACE_EVENT_TYPES.indexOf(String(e.event_type || '')) === -1) return false
-  return e.actor === 'grape-runtime' || e.source === 'system'
+  return !!(e && e.is_trace === true)
+}
+function traceKindLabel(kind) {
+  if (kind === 'stalled') return t('stalled_badge')
+  if (kind === 'blocked') return t('blocked_badge')
+  return t('retry_badge')
+}
+// 原事件行尾的留痕徽标：按种类分别计数（重派/停滞/阻塞），不再一律写成「已重派」。
+function traceBadges(e) {
+  const marks = e && e.trace_marks
+  if (!marks || typeof marks !== 'object') {
+    // 兼容老响应：只有 retry_count 时仍按重派徽标渲染。
+    return e && e.retry_count > 0
+      ? ' <span class="isk-retry-badge">↻ ' + esc(t('retry_badge')) + ' ×' + Number(e.retry_count) + '</span>'
+      : ''
+  }
+  return ['retry', 'stalled', 'blocked']
+    .filter(function (k) { return Number(marks[k]) > 0 })
+    .map(function (k) {
+      return ' <span class="isk-retry-badge">↻ ' + esc(traceKindLabel(k)) + ' ×' + Number(marks[k]) + '</span>'
+    })
+    .join('')
 }
 function currentRepo() {
   return app().currentRepo ? app().currentRepo() : null
@@ -2183,17 +2206,14 @@ const pipelineCardHtml = computed(() => {
         isCrossScene && e.scene_id
           ? ' <span class="isk-cross-badge">' + esc(e.scene_id) + '</span>'
           : ''
-      const retryBadge =
-        e.retry_count > 0
-          ? ' <span class="isk-retry-badge">↻ ' + esc(t('retry_badge')) + ' ×' + Number(e.retry_count) + '</span>'
-          : ''
+      const retryBadge = traceBadges(e)
       // 留痕行点击落到它指向的原事件（那里才有引擎与执行日志）
       const evSeq = isTrace
         ? e.origin_event_seq || e.seq || ''
         : e.seq || ''
       const evAttr = evSeq ? ` data-isk-jump="${evSeq}"` : ''
       const typeLabel = isTrace
-        ? t('retry_record') + (e.origin_event_seq ? ' → #' + e.origin_event_seq : '')
+        ? traceKindLabel(e.trace_kind) + (e.origin_event_seq ? ' → #' + e.origin_event_seq : '')
         : e.agent_type || e.event_type || ''
       html += `<div class="isk-evrow"${evAttr}>`
       html += '<div class="isk-ev-left">'

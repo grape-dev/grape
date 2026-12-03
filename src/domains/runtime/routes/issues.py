@@ -2002,15 +2002,35 @@ def get_issue_pipeline_by_id(issue_id: int, user: dict = Depends(require_no_sess
         """留痕行补查原始 payload：get_events(include_payload=True) 只回 files/guard_impact。"""
         with db_lock:
             _tc = _rt_db.cursor()
-            _tc.execute(
-                "SELECT seq, payload FROM events WHERE seq IN ({})".format(
-                    ",".join("?" * len(seqs))),
-                tuple(seqs))
-            return {int(r[0]): r[1] for r in _tc.fetchall()}
+            try:
+                _tc.execute(
+                    "SELECT seq, payload FROM events WHERE seq IN ({})".format(
+                        ",".join("?" * len(seqs))),
+                    tuple(seqs))
+                return {int(r[0]): r[1] for r in _tc.fetchall()}
+            finally:
+                _tc.close()
 
-    # 系统留痕事件（重派/停滞/阻塞）不是执行载体：回填它指向的原事件 seq，并把重派
-    # 次数挂到原事件行。详情页时间线据此整条折叠，用户不再看到「没有引擎」的空事件。
-    attach_trace_origins(events, payload_loader=_load_trace_payloads)
+    def _load_trace_task_seqs(task_ids):
+        """task_id -> event_seq：stalled/blocked 的 payload 只带 task_id。"""
+        _ids = [t for t in task_ids if t]
+        if not _ids:
+            return {}
+        with db_lock:
+            _tc = _rt_db.cursor()
+            try:
+                _tc.execute(
+                    "SELECT id, event_seq FROM agent_tasks WHERE id IN ({})".format(
+                        ",".join("?" * len(_ids))),
+                    tuple(_ids))
+                return {str(r[0]): int(r[1]) for r in _tc.fetchall() if r[1] is not None}
+            finally:
+                _tc.close()
+
+    # 系统留痕事件（重派/停滞/阻塞）不是执行载体：回填它指向的原事件 seq，并把留痕
+    # 标记/次数挂到原事件行。详情页时间线据此整条折叠，用户不再看到「没有引擎」的空事件。
+    attach_trace_origins(events, payload_loader=_load_trace_payloads,
+                         task_seq_loader=_load_trace_task_seqs)
     nodes, _ = compute_node_statuses(
         nodes, events, _current_stage, repo_key=repo_key, issue_id=issue_key)
     # Issue #329: extract carried_context for cross-pipeline continuation source annotation

@@ -596,8 +596,8 @@ def _pipeline_window(repo_keys: list, scene_filter: str, need: int):
     return ordered, total, failed
 
 
-def _attach_trace_origins(db, db_lock, repo_keys, events) -> None:
-    """给系统留痕事件回填原事件 seq，并把重派次数回填到原事件行（原地修改）。
+def _attach_trace_origins(db, db_lock, events) -> None:
+    """给系统留痕事件回填原事件 seq，并把留痕标记/次数回填到原事件行（原地修改）。
 
     本路由的 events 查询不带 payload，这里按 seq 补查留痕行的 payload，随后交给
     `pipeline_status.attach_trace_origins` 统一回填——与需求详情页（IssuesView）
@@ -612,13 +612,33 @@ def _attach_trace_origins(db, db_lock, repo_keys, events) -> None:
     def _load(seqs):
         with db_lock:
             c = db.cursor()
-            c.execute(
-                "SELECT seq, payload FROM events WHERE seq IN ({})".format(
-                    ",".join("?" * len(seqs))),
-                tuple(seqs))
-            return {int(r[0]): r[1] for r in c.fetchall()}
+            try:
+                c.execute(
+                    "SELECT seq, payload FROM events WHERE seq IN ({})".format(
+                        ",".join("?" * len(seqs))),
+                    tuple(seqs))
+                return {int(r[0]): r[1] for r in c.fetchall()}
+            finally:
+                c.close()
 
-    attach_trace_origins(events, payload_loader=_load)
+    def _load_task_seqs(task_ids):
+        """task_id -> event_seq：stalled/blocked 的 payload 没有 event_seq。"""
+        ids = [t for t in task_ids if t]
+        if not ids:
+            return {}
+        with db_lock:
+            c = db.cursor()
+            try:
+                c.execute(
+                    "SELECT id, event_seq FROM agent_tasks WHERE id IN ({})".format(
+                        ",".join("?" * len(ids))),
+                    tuple(ids))
+                return {str(r[0]): int(r[1]) for r in c.fetchall() if r[1] is not None}
+            finally:
+                c.close()
+
+    attach_trace_origins(events, payload_loader=_load,
+                         task_seq_loader=_load_task_seqs)
 
 
 @router.get("/{owner}/{repo}", operation_id="pipeline_get", summary="Repository pipeline roadmap", description="Repository pipeline roadmap (stage/nodes/events) for the current user. Issue #542: `history_limit` (default 50) caps the returned history items (most recent first); `history_total` carries the untruncated count. Issue #1077-S: optional `scene_id` scopes the whole response (active/history/stats/history_total) to one scene, so the scene detail page is no longer limited by the repo-wide recent window.")
@@ -723,7 +743,7 @@ def get_pipeline(owner: str, repo: str,
     # 系统留痕事件（重派/停滞/阻塞）不是执行载体：给前端补上它指向的原事件 seq，
     # 并把「被重派次数」回填到原事件上，让需求时间线把它们折叠成原事件的一条
     # 备注，而不是当成一个「没有引擎」的事件平铺展示（用户投诉的误读形态）。
-    _attach_trace_origins(db, db_lock, _repo_keys, events)
+    _attach_trace_origins(db, db_lock, events)
 
     issue_ids = (_win_ids if _pushdown_ok else list(dict.fromkeys(e["issue_id"] for e in events if e["issue_id"])))
 

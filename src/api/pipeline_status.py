@@ -63,6 +63,14 @@ DEDUP_LEFTOVER_STATUSES = ("skipped", "deduped")
 # 节点「最新事件」参与状态聚合，否则一条重派记录会把原节点的真实状态覆盖掉。
 SYSTEM_TRACE_EVENT_TYPES = ("runtime_retry", "runtime_stalled", "runtime_blocked")
 
+# 留痕种类（下发给前端的唯一口径）：前端只按 `trace_kind` 选文案与徽标，
+# 不再各自维护事件类型表，避免新增留痕类型时前后端判定分叉。
+TRACE_KIND_BY_EVENT_TYPE = {
+    "runtime_retry": "retry",
+    "runtime_stalled": "stalled",
+    "runtime_blocked": "blocked",
+}
+
 
 def is_system_trace_event(e) -> bool:
     """判断事件是否为系统留痕（非执行载体）。
@@ -96,14 +104,37 @@ def _trace_origin_seq(e) -> int:
         return 0
 
 
-def attach_trace_origins(events, payload_loader=None) -> None:
-    """回填系统留痕事件的原事件归属（原地修改，零 DB 查询）。
+def _trace_task_id(e) -> str:
+    """从留痕事件 payload 里取它指向的任务 id；取不到返回空串。
+
+    写入侧契约不一致（QA #5402 第二轮）：`runtime_retry` 的 payload 带
+    `event_seq`，而 `runtime_stalled` / `runtime_blocked` 只带 `task_id`
+    （stall_observe.record_observability_timeline 三种 payload 形态）。
+    因此除 event_seq 外还必须能按 task_id 反查原事件。
+    """
+    pl = e.get("payload") if isinstance(e, dict) else None
+    if isinstance(pl, str):
+        try:
+            pl = _json.loads(pl) if pl.strip() else {}
+        except (TypeError, ValueError):
+            return ""
+    if not isinstance(pl, dict):
+        return ""
+    return str(pl.get("task_id") or "")
+
+
+def attach_trace_origins(events, payload_loader=None, task_seq_loader=None) -> None:
+    """回填系统留痕事件的原事件归属，并给留痕行打上 `is_trace` / `trace_kind`。
 
     payload 不在行内时（get_events 只回 files/guard_impact 视图），由 payload_loader
     按 seq 列表补查原始 payload；loader 抛错按降级处理，不影响主查询。
-    留痕事件 payload 形如 ``{"event_seq": <原事件>, ...}``：原事件也在本次列表里时
-    前端整条折叠、把重派次数挂到原事件行；不在窗口内时只补 origin_event_seq，
-    由前端降级成一条可跳转的紧凑行。展示增强，任何解析失败都不抛。
+
+    原事件的定位优先用 payload.event_seq；取不到时用 payload.task_id 经
+    `task_seq_loader(task_ids)` 批量反查 `agent_tasks.id -> event_seq`（stalled /
+    blocked 只有 task_id）。两个 loader 任一缺失或抛错都只降级，绝不抛。
+
+    原事件也在本次列表里时，前端整条折叠、把留痕按 `trace_kind` 挂到原事件行的
+    `trace_marks` 上；不在窗口内时只补 origin_event_seq，由前端降级成紧凑行。
     """
     if not events:
         return
@@ -111,6 +142,14 @@ def attach_trace_origins(events, payload_loader=None) -> None:
     for e in events:
         if isinstance(e, dict) and e.get("seq") is not None:
             by_seq[int(e["seq"])] = e
+    traces = [e for e in by_seq.values() if is_system_trace_event(e)]
+    if not traces:
+        return
+    for e in traces:
+        e["is_trace"] = True
+        e["trace_kind"] = TRACE_KIND_BY_EVENT_TYPE.get(
+            str(e.get("event_type") or ""), "blocked")
+
     missing = [seq for seq, e in by_seq.items()
                if is_system_trace_event(e) and not _trace_origin_seq(e)]
     if missing and payload_loader is not None:
@@ -125,20 +164,42 @@ def attach_trace_origins(events, payload_loader=None) -> None:
                 continue
             if row is not None and pl:
                 row["payload"] = pl
-    retries = {}
-    for e in list(by_seq.values()):
-        if not is_system_trace_event(e):
-            continue
+    # task_id 兜底：只对仍未定位到原事件的留痕行批量反查（一次 SQL，按需触发）。
+    unresolved = [e for e in traces
+                  if not _trace_origin_seq(e) and _trace_task_id(e)]
+    if unresolved and task_seq_loader is not None:
+        task_ids = sorted({_trace_task_id(e) for e in unresolved})
+        try:
+            task_seqs = task_seq_loader(task_ids) or {}
+        except Exception:  # noqa: BLE001 - 同上，降级不影响主查询
+            task_seqs = {}
+        for e in unresolved:
+            try:
+                origin = int(task_seqs.get(_trace_task_id(e)) or 0)
+            except (TypeError, ValueError):
+                origin = 0
+            if origin:
+                e.setdefault("origin_event_seq", origin)
+                e["_trace_origin_resolved_by"] = "task_id"
+    marks = {}
+    for e in traces:
         origin = _trace_origin_seq(e)
+        if not origin:
+            origin = int(e.get("origin_event_seq") or 0)
         if not origin:
             continue
         e["origin_event_seq"] = origin
-        if str(e.get("event_type") or "") == "runtime_retry":
-            retries[origin] = retries.get(origin, 0) + 1
-    for origin, n in retries.items():
+        kind = str(e.get("trace_kind") or "")
+        bucket = marks.setdefault(origin, {})
+        bucket[kind] = bucket.get(kind, 0) + 1
+    for origin, counts in marks.items():
         target = by_seq.get(origin)
-        if target is not None:
-            target["retry_count"] = n
+        if target is None:
+            continue
+        # retry_count 保留（前端徽标历史字段），trace_marks 覆盖三类留痕。
+        target["trace_marks"] = counts
+        if counts.get("retry"):
+            target["retry_count"] = counts["retry"]
 
 
 def is_dedup_leftover_event(e) -> bool:
