@@ -578,8 +578,12 @@ def test_handle_repo_renamed_without_old_name_does_not_guess(monkeypatch):
     assert calls == []
 
 
-def test_handle_repo_renamed_migrate_failure_keeps_cache(monkeypatch):
-    """T11（降级）：迁移失败仍保留缓存映射并如实返回失败原因，不阻断事件入库。"""
+def test_handle_repo_renamed_migrate_failure_does_not_advertise_new_name(monkeypatch):
+    """T11（降级，复审 F4）：迁移失败不写缓存——不留「新名注入 + 旧登记」并存窗口。
+
+    改名事实已由上游 webhook 声明，但登记未迁移时对外仍用旧名：下一次旧名请求由
+    上游 3xx 跟随路径继续自愈，且 webhook 照常 200、不阻断事件入库。
+    """
     from src.domains.runtime.routes import webhook as wh
 
     def _boom(*a, **kw):
@@ -592,4 +596,5 @@ def test_handle_repo_renamed_migrate_failure_keeps_cache(monkeypatch):
                "changes": {"repository": {"name": {"from": "FlowLoop"}}}}
     result = wh._handle_repo_renamed(payload, "github")
     assert result["status"] == "rename_refresh_failed"
-    assert repo_rename.canonical_full_name("github", "Sinkear/FlowLoop") == "Sinkear/WorkLoop"
+    assert repo_rename.canonical_full_name("github", "Sinkear/FlowLoop") == "", \
+        "迁移失败时不得对外宣告新名（避免与旧登记并存）"

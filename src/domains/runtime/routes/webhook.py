@@ -373,12 +373,15 @@ def _is_repo_rename_event(event_header: str, payload: dict) -> bool:
 
 
 def _handle_repo_renamed(payload: dict, provider: str) -> dict:
-    """仓库改名事件处理：写「旧名→新名」缓存并迁移托管登记（Issue #5407）。
+    """仓库改名事件处理：迁移托管登记并写「旧名→新名」缓存（Issue #5407）。
 
-    顺序有讲究：
-    1. 先写 id 主键改名缓存——即使登记迁移失败，后续任务注入与上游请求也能立刻用新名；
-    2. 再迁移托管登记（`migrate_repo_key`，与 #540 转仓同一条原子改写链路）；
-    3. 迁移失败如实返回 ``rename_refresh_failed``，不阻断 webhook 入队（改名事实已生效）。
+    顺序有讲究（Issue #5407 复审 F4）：
+    1. **先迁移托管登记**（`migrate_repo_key`，与 #540 转仓同一条原子改写链路）——
+       登记是 `REPO_KEY` 的主键来源，先写缓存后迁移会在失败时留下「注入新名、
+       登记仍旧名」的并存窗口（凭据/登记按旧键，用户面按新名）；
+    2. 迁移成功后才写 id 主键改名缓存，新名从此刻起对任务注入与上游请求生效；
+    3. 迁移失败如实返回 ``rename_refresh_failed``，**不写缓存**：保持旧名一套口径，
+       不阻断 webhook 入队（下一次旧名请求由上游 3xx 跟随路径继续自愈）。
 
     旧名只从 ``changes.repository.name.from``（owner 变更时再拼
     ``changes.repository.owner.from``）取——取不到宁可跳过，绝不猜（猜错会把别的
@@ -419,8 +422,6 @@ def _handle_repo_renamed(payload: dict, provider: str) -> dict:
     prov = str(provider or "").strip().lower()
     from src.kernel import repo_rename
 
-    repo_rename.remember_rename(prov, repo_id, old_full, new_full, source="webhook")
-
     new_owner, _, new_repo = new_full.partition("/")
     old_repo_key = f"{prov}:{old_full}"
     result = {"status": "repo_renamed", "repo_key": f"{prov}:{new_full}",
@@ -432,12 +433,16 @@ def _handle_repo_renamed(payload: dict, provider: str) -> dict:
         stats = migrate_repo_key(to_repo_key(old_repo_key), new_owner, new_repo,
                                  operator_id=0)
         result["migrated"] = stats
-        log.info(f"Webhook repo-renamed: {old_repo_key} -> {prov}:{new_full} refreshed "
-                 f"(id={repo_id or '-'}): {stats}")
-    except Exception as e:  # noqa: BLE001 - 缓存已生效；迁移失败留给人工/轮询收敛
+    except Exception as e:  # noqa: BLE001 - 登记迁移失败：不写缓存，留给旧名请求自愈
         log.warning(f"Webhook repo-renamed: refresh managed repo {old_repo_key} -> "
                     f"{prov}:{new_full} failed: {e}")
         result.update({"status": "rename_refresh_failed", "message": str(e)[:200]})
+        return result
+
+    # 登记已迁移成功，再让新名对外生效（避免「新名注入 + 旧登记」并存窗口）
+    repo_rename.remember_rename(prov, repo_id, old_full, new_full, source="webhook")
+    log.info(f"Webhook repo-renamed: {old_repo_key} -> {prov}:{new_full} refreshed "
+             f"(id={repo_id or '-'}): {stats}")
     return result
 
 
