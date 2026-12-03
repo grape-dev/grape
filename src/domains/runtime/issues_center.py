@@ -4394,8 +4394,8 @@ def _issue_body_patch_writer(provider: str):
         return partial(_patch_issue_body_by_card, provider=provider)
     _known = False
     try:
-        from src.domains.runtime.vcs.platform_card import known_vcs_platforms
-        _known = provider in set(known_vcs_platforms())
+        from src.domains.platform.public import known_providers
+        _known = provider in set(known_providers())
     except Exception as _e:
         log.warning(f"_issue_body_patch_writer: known platform lookup failed: {_e!r}")
     if _known:
@@ -4403,6 +4403,18 @@ def _issue_body_patch_writer(provider: str):
             f"issue body patch: platform card unavailable for known platform {provider!r}"
             + (f" ({_card_error!r})" if _card_error is not None else ""))
     return _patch_issue_body
+
+
+def _patch_issue_body_marker(api_token: str, provider: str, owner: str, repo: str,
+                             issue_num: int, body_text: str, repo_key: str = ""):
+    """多任务模式 marker 写入入口（在线程里执行）。
+
+    写链选择 + 已知平台判定可能读到平台表（``known_providers()``），所以整段落在线程里，
+    不在事件循环上同步触库；选链失败（已知平台取卡不可用）直接抛出，由
+    ``create_task_via_issue`` 既有 WARNING 分支留痕。
+    """
+    writer = _issue_body_patch_writer(provider)
+    return writer(api_token, owner, repo, issue_num, body_text, repo_key)
 
 
 def _patch_github_issue_body(api_token: str, owner: str, repo: str, issue_num: int, body_text: str,
@@ -5638,9 +5650,8 @@ async def create_task_via_issue(body: TaskCreateBody, user: dict = Depends(get_c
             # A5/M-1（架构守护 PR #2854）：写链按平台卡分派，无平台名字面分支——
             # 有卡 → 卡驱动写链（按卡派生 form/JSON/description）；无卡且未知平台 → GitCode 历史写链；
             # 已知平台取卡失败 → 抛错（不回落到 GitCode 主机），由下方 WARNING 分支留痕。
-            _patch_writer = _issue_body_patch_writer(_provider)
             await asyncio.to_thread(
-                _patch_writer, api_token, owner, rname, issue_num,
+                _patch_issue_body_marker, api_token, _provider, owner, rname, issue_num,
                 (body.description or "") + _marker, repo_key)
         except HTTPException:
             raise  # reauth_required 需要传递给前端

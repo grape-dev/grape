@@ -257,7 +257,8 @@ def test_multi_task_body_patch_has_no_platform_literal_branch():
     src = inspect.getsource(ic.create_task_via_issue)
     assert '_provider == "github"' not in src
     assert '_provider == "gitee"' not in src
-    assert "_issue_body_patch_writer(" in src
+    assert "_patch_issue_body_marker" in src
+    assert "asyncio.to_thread(" in src
 
 
 def test_vcs_write_success_emits_interface_log(monkeypatch, caplog):
@@ -369,25 +370,56 @@ def test_writer_raises_for_known_platform_without_card(monkeypatch):
     """已知平台取卡失败（降级/异常）→ 抛错，绝不能回落到 GitCode 主机写链。"""
     from src.domains.runtime import issues_center as ic
     import src.domains.runtime.vcs.platform_card as platform_card
+    import src.domains.platform.capabilities as caps
 
     monkeypatch.setattr(platform_card, "get_platform_card", lambda p: None)
-    monkeypatch.setattr(platform_card, "known_vcs_platforms",
-                        lambda: ["gitcode", "gitee", "github", "gitlab"], raising=False)
+    monkeypatch.setattr(caps, "known_providers",
+                        lambda: {"gitcode", "gitee", "github", "gitlab"}, raising=False)
     with pytest.raises(RuntimeError) as exc:
         ic._issue_body_patch_writer("gitee")
     assert "known platform" in str(exc.value), exc.value
+
+
+def test_writer_raises_for_table_registered_platform(monkeypatch):
+    """表/契约登记但非内置卡、且卡缓存降级为空 → 仍是已知平台，必须抛错而非回落 GitCode。
+
+    架构守护 PR #2854 M-1：已知平台名单只有平台域 ``known_providers()`` 一套口径
+    （含表内平台），不在 runtime 再建第二套。
+    """
+    from src.domains.runtime import issues_center as ic
+    import src.domains.runtime.vcs.platform_card as platform_card
+    import src.domains.platform.capabilities as caps
+
+    monkeypatch.setattr(platform_card, "get_platform_card", lambda p: None)
+    monkeypatch.setattr(caps, "known_providers", lambda: {"acme-vcs"}, raising=False)
+    with pytest.raises(RuntimeError) as exc:
+        ic._issue_body_patch_writer("acme-vcs")
+    assert "known platform" in str(exc.value), exc.value
+
+
+def test_marker_entry_raises_instead_of_misrouting(monkeypatch):
+    """create_task 实际调用的入口（线程内执行）同样不得把已登记平台的 marker 写到 GitCode。"""
+    from src.domains.runtime import issues_center as ic
+    import src.domains.runtime.vcs.platform_card as platform_card
+    import src.domains.platform.capabilities as caps
+
+    monkeypatch.setattr(platform_card, "get_platform_card", lambda p: None)
+    monkeypatch.setattr(caps, "known_providers", lambda: {"gitee"}, raising=False)
+    with pytest.raises(RuntimeError):
+        ic._patch_issue_body_marker("tok", "gitee", "o", "r", 7, "body", "gitee:o/r")
 
 
 def test_writer_raises_when_card_lookup_fails_for_known_platform(monkeypatch):
     """取卡抛异常 + 已知平台 → 同样抛错（不得把别的平台 token 写入 gitcode.com）。"""
     from src.domains.runtime import issues_center as ic
     import src.domains.runtime.vcs.platform_card as platform_card
+    import src.domains.platform.capabilities as caps
 
     def _boom(provider):
         raise RuntimeError("card build failed")
 
     monkeypatch.setattr(platform_card, "get_platform_card", _boom)
-    monkeypatch.setattr(platform_card, "known_vcs_platforms", lambda: ["gitee"], raising=False)
+    monkeypatch.setattr(caps, "known_providers", lambda: {"gitee"}, raising=False)
     with pytest.raises(RuntimeError) as exc:
         ic._issue_body_patch_writer("gitee")
     assert "card build failed" in str(exc.value), exc.value
@@ -397,9 +429,10 @@ def test_writer_falls_back_only_for_unknown_platform(monkeypatch):
     """真正未知平台（无卡 + 不在已知名单）才回落 GitCode 历史写链。"""
     from src.domains.runtime import issues_center as ic
     import src.domains.runtime.vcs.platform_card as platform_card
+    import src.domains.platform.capabilities as caps
 
     monkeypatch.setattr(platform_card, "get_platform_card", lambda p: None)
-    monkeypatch.setattr(platform_card, "known_vcs_platforms", lambda: ["gitee"], raising=False)
+    monkeypatch.setattr(caps, "known_providers", lambda: {"gitee"}, raising=False)
     assert ic._issue_body_patch_writer("mystery-vcs") is ic._patch_issue_body
 
     def _boom(provider):
