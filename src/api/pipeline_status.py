@@ -57,38 +57,27 @@ DONE_STAGES = ("done", "pending_review")
 # 携带真实 agent_type 仅供审计定位。
 DEDUP_LEFTOVER_STATUSES = ("skipped", "deduped")
 
-# 系统留痕事件类型（重派 / 停滞 / 阻塞的时间线记录）——由
-# `stall_observe.record_observability_timeline` 写入，天生不带任务、没有引擎与日志；
-# 真正的执行挂在 payload.event_seq 指向的原事件上。它们不是执行载体，不能当作
-# 节点「最新事件」参与状态聚合，否则一条重派记录会把原节点的真实状态覆盖掉。
-SYSTEM_TRACE_EVENT_TYPES = ("runtime_retry", "runtime_stalled", "runtime_blocked")
+# 系统留痕事件（重派 / 停滞 / 阻塞）的唯一口径在 `src.kernel.system_trace_events`：
+# 它们不是执行载体，不能当作节点「最新事件」参与状态聚合，否则一条重派记录会把
+# 原节点的真实状态覆盖掉；也不能作为重派/A2A 的目标。
+from src.kernel.system_trace_events import (  # noqa: E402  (常量集中区，放在业务函数前)
+    SYSTEM_TRACE_EVENT_TYPES,
+    TRACE_ACTOR,
+    TRACE_KIND_BY_EVENT_TYPE,
+    TRACE_SOURCE,
+    is_system_trace_event,
+)
 
-# 留痕种类（下发给前端的唯一口径）：前端只按 `trace_kind` 选文案与徽标，
-# 不再各自维护事件类型表，避免新增留痕类型时前后端判定分叉。
-TRACE_KIND_BY_EVENT_TYPE = {
-    "runtime_retry": "retry",
-    "runtime_stalled": "stalled",
-    "runtime_blocked": "blocked",
-}
-# write-side identity of record_observability_timeline（判定用的具名常量）
-TRACE_ACTOR = "grape-runtime"
-TRACE_SOURCE = "system"
-
-
-def is_system_trace_event(e) -> bool:
-    """判断事件是否为系统留痕（非执行载体）。
-
-    写入方固定为 `record_observability_timeline`（source=system、
-    actor=grape-runtime）；读侧两列任一命中即认定，避免老行缺列时漏判。
-    """
-    if not isinstance(e, dict):
-        return False
-    if str(e.get("event_type") or "") not in SYSTEM_TRACE_EVENT_TYPES:
-        return False
-    return (
-        str(e.get("actor") or "") == TRACE_ACTOR
-        or str(e.get("source") or "") == TRACE_SOURCE
-    )
+__all__ = [
+    "SYSTEM_TRACE_EVENT_TYPES",
+    "TRACE_ACTOR",
+    "TRACE_KIND_BY_EVENT_TYPE",
+    "TRACE_SOURCE",
+    "is_system_trace_event",
+    "attach_trace_origins",
+    "attach_trace_origins_for",
+    "trace_origin_resolver",
+]
 
 
 def _payload_dict(pl) -> dict:
@@ -263,14 +252,26 @@ def attach_trace_origins(events, origin_loader=None) -> None:
         return
     by_seq = {}
     for e in events:
-        if isinstance(e, dict) and e.get("seq") is not None:
+        if not isinstance(e, dict) or e.get("seq") is None:
+            continue
+        try:
             by_seq[int(e["seq"])] = e
+        except (TypeError, ValueError):
+            continue  # 非数字 seq 的行不参与归属解析（绝不抛，见函数契约）
     traces = [e for e in by_seq.values() if is_system_trace_event(e)]
     if not traces:
         return
     _mark_trace_rows(traces)
     resolved = _resolve_origins(traces, {}, origin_loader)
     _aggregate_trace_marks(traces, resolved, by_seq)
+
+
+def attach_trace_origins_for(db, db_lock, events) -> None:
+    """三条读路径（仓库流水线 / 需求详情 / 事件详情）的唯一装配入口。
+
+    路由只需一行：解析器与锁都由这里决定，新增读路径不必再抄一遍 loader 构造。
+    """
+    attach_trace_origins(events, origin_loader=trace_origin_resolver(db, db_lock))
 
 
 def is_dedup_leftover_event(e) -> bool:

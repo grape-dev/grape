@@ -2000,9 +2000,8 @@ def get_issue_pipeline_by_id(issue_id: int, user: dict = Depends(require_no_sess
 
     # 系统留痕事件（重派/停滞/阻塞）不是执行载体：回填它指向的原事件 seq，并把留痕
     # 标记/次数挂到原事件行。详情页时间线据此整条折叠，用户不再看到「没有引擎」的空事件。
-    from src.api.pipeline_status import trace_origin_resolver
-    attach_trace_origins(
-        events, origin_loader=trace_origin_resolver(_rt_db, db_lock))
+    from src.api.pipeline_status import attach_trace_origins_for
+    attach_trace_origins_for(_rt_db, db_lock, events)
 
     nodes, _ = compute_node_statuses(
         nodes, events, _current_stage, repo_key=repo_key, issue_id=issue_key)

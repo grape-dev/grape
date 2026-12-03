@@ -336,6 +336,14 @@ def get_event_detail(seq: int, user: dict = Depends(get_current_user_or_api_key)
         except Exception:
             _failure_info = None
     result["failure_info"] = _failure_info
+    # 系统留痕（重派/停滞/阻塞）不是执行载体：详情页据此重定向到原事件，
+    # 否则直接打开留痕 seq 仍是「无引擎 / 无日志」空页（QA #5402 F-1）。
+    # 只补展示字段，不改 payload 投影。
+    try:
+        from src.api.pipeline_status import attach_trace_origins_for
+        attach_trace_origins_for(db, db_lock, [result])
+    except Exception as _trace_e:  # noqa: BLE001 - 展示增强，不得影响详情读取
+        log.debug(f"event detail trace origins skipped seq={seq}: {_trace_e!r}")
     # Issue #574：Skill 展示改 display_name（与场景选择处同款查询条件；display_name 为空时前端回退 Skill ID）
     _skill_display_name = ""
     try:
@@ -1302,6 +1310,38 @@ def _run_redispatch(seq: int, *, local_only: bool, user: dict, skip_debounce: bo
     return _result
 
 
+def _guard_trace_target(seq: int) -> None:
+    """留痕事件不是执行载体：重派 / A2A 目标必须是真正的事件行。
+
+    前端已隐藏这两个入口，但接口语义必须自己守：否则 CLI / 脚本 / 旧缓存 chunk
+    对留痕 seq 建任务，会把任务挂到留痕行而不是原事件（QA #5402 F-2）。
+    """
+    from src.api.pipeline_status import is_system_trace_event, trace_origin_resolver
+    from src.kernel.session_manager import db_lock
+    with db_lock:
+        c = _rt_db.cursor()
+        try:
+            c.execute("SELECT event_type, source, actor FROM events WHERE seq=?", (seq,))
+            row = c.fetchone()
+        finally:
+            c.close()
+    if not row:
+        return  # 不存在交给原有 404 路径处理
+    if not is_system_trace_event({"event_type": row[0], "source": row[1], "actor": row[2]}):
+        return
+    origin = 0
+    try:
+        origin = int(trace_origin_resolver(_rt_db, db_lock)([seq]).get(seq) or 0)
+    except Exception:  # noqa: BLE001 - 只用于错误提示，解析失败不影响拒绝语义
+        origin = 0
+    raise HTTPException(status_code=409, detail={
+        "code": 409,
+        "error_code": "TRACE_EVENT_NOT_EXECUTABLE",
+        "message": "该事件是系统留痕（重派/停滞/阻塞），没有任务可重派；请在原事件上操作",
+        "origin_event_seq": origin,
+    })
+
+
 @router.post("/{seq}/redispatch", operation_id="events_redispatch", summary="Redispatch event", description="Manually redispatches an event task (for tasks stuck running>10min or failed). Non-terminal tasks are requeued; terminal/missing tasks are marked failed and re-enqueued. local_only forces the original runtime.")
 def redispatch_event(seq: int, local_only: bool = False, user: dict = Depends(require_no_session_token)):
     """手动重新派发事件任务（卡死 running>10min / failed 时人工收敛）。
@@ -1319,6 +1359,7 @@ def redispatch_event(seq: int, local_only: bool = False, user: dict = Depends(re
     Issue #4345：失败审计记 redispatch_failed + dispatch=failed（附 reason/
     candidate_base_url），成功仅在真正派发成功时记 dispatch=ok；失败日志单点 emit。
     """
+    _guard_trace_target(seq)
     return _run_redispatch(seq, local_only=local_only, user=user, skip_debounce=False)
 
 
@@ -2678,6 +2719,7 @@ async def a2a_redo_event(seq: int, body: A2ARedoBody, user: dict = Depends(requi
     if agent_name not in ("vod", "issue", "coding", "qa", "sre"):
         raise HTTPException(status_code=400, detail={"code": 400, "message": "无效的目标 Agent"})
 
+    _guard_trace_target(seq)
     # 1) 事件存在 + completed + 真实 Issue（PR 订阅伪 Issue 不允许 A2A）
     evt = _load_event(seq)
     if evt.get("status") != "completed":
