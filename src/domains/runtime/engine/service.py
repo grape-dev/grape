@@ -906,6 +906,28 @@ from src.kernel.config import get_task_recover_stale_seconds as _get_recover_sta
 _TASK_RECOVER_STALE_SECONDS = _get_recover_stale_cfg()
 
 
+def _parse_reap_task_env(raw, task_id: str = "") -> dict | None:
+    """回读 agent_tasks.env_extra 供回收阈值使用（enc:v1 信封）。
+
+    Issue #2423 起该列以加密信封落库，直接 json.loads 必失败；#5165 C-1 的
+    任务级档位对现网行就永远不可见。这里走统一解密入口（与 get_task 同口径）：
+    明文脏值只告警不回写（回收循环持有写事务，嵌套自愈会放大锁），解不开回
+    None，由调用方退回 agent_type 口径。
+    """
+    if isinstance(raw, dict):
+        return raw or None
+    if not raw or not isinstance(raw, str):
+        return None
+    try:
+        from src.domains.runtime.engine.env_extra_security import decrypt_env_extra
+        env = decrypt_env_extra(raw, task_id=task_id, plaintext_policy="report")
+        return env if isinstance(env, dict) and env else None
+    except Exception as e:
+        log.warning(f"reap_stale_runtimes: decrypt env_extra failed "
+                    f"task={task_id}: {e}")
+        return None
+
+
 def _recover_cutoff_for_agent(agent_type: str,
                               task_env: dict | None = None) -> str:
     """Issue #516 M1 / #5165：running 任务回收阈值与 worker 档位看门狗同源。
@@ -9081,15 +9103,9 @@ def reap_stale_runtimes() -> dict:
                 for _task_id, _agent_t, _started_at, _task_env_raw in c.fetchall():
                     # Issue #5165 C-1：任务级 env 参与回收阈值解析。autopilot 注入
                     # RUNTIME_TIMEOUT_TIER=max 后 worker 本地 7200s，只看 agent_type
-                    # 会在 3600s 回炉，与仍在跑的本地进程双跑。
-                    _task_env = None
-                    if _task_env_raw:
-                        try:
-                            _task_env = (json.loads(_task_env_raw)
-                                         if isinstance(_task_env_raw, str)
-                                         else _task_env_raw)
-                        except Exception:
-                            _task_env = None
+                    # 会在 3600s 回炉，与仍在跑的本地进程双跑。env_extra 是 enc:v1
+                    # 信封（#2423），必须经解密入口回读，json.loads 会静默失败。
+                    _task_env = _parse_reap_task_env(_task_env_raw, _task_id)
                     _cut = _recover_cutoff_for_agent(_agent_t or "", _task_env)
                     if _started_at and _cut and _started_at >= _cut:
                         continue  # 该 agent 超时更宽（如 coding 7200s），未到其回收点

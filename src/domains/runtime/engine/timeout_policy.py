@@ -24,8 +24,9 @@ import re
 import subprocess
 import threading
 import time
+from collections.abc import Mapping
 from types import MappingProxyType
-from typing import Any, Dict, Mapping, Optional, Tuple
+from typing import Any, Dict, Optional, Tuple
 
 #: 全局基准静默窗口（秒）——Issue #5165 Spec 基准值。
 DEFAULT_SILENT_WINDOW_SECONDS = 600.0
@@ -449,10 +450,12 @@ def timeout_attribution(task: Optional[Dict[str, Any]] = None,
         # 「tier=max + timed out after 3600」这种自相矛盾的串（QA M-1）。
         _explicit = []
         _scope = os.environ if env is None else env
-        _tenv = (task or {}).get("env") if isinstance(task, dict) else None
+        _tenv = _task_env(task)
         for _key in (_ENV_TASK_TIMEOUT, _ENV_SILENT_WINDOW):
-            if (_scope.get(_key) if isinstance(_scope, dict) else None) \
-                    or (isinstance(_tenv, dict) and _tenv.get(_key)):
+            # os.environ 是 os._Environ（MutableMapping，不是 dict），生产路径
+            # env=None 必须按 Mapping 判定，否则标记永不输出（QA CS3-08）。
+            if ((isinstance(_scope, Mapping) and _scope.get(_key))
+                    or _tenv.get(_key)):
                 _explicit.append(_key)
         _override = (", overridden_by_env=" + ",".join(_explicit)
                      if _explicit else "")
