@@ -47,6 +47,23 @@ _FAILURE_RE = re.compile(
     re.IGNORECASE,
 )
 
+#: 任务结论文本里的「评论/回帖发布被账号安全策略拦截」强句式（Sentence-level 精确判定）。
+#:
+#: 仅用于 runtime 收尾从自由文本识别——泛化的「安全词 + 失败词」匹配会把**讨论该主题的
+#: 成功任务**（coding 结论 / QA 报告 / 文档）误判成被拦截并置 blocked（Issue #6026 验收 2
+#: 回归失败）。这里要求同一句话里同时出现「发布动作（评论/回帖/回复…）→ 被 → 账号安全策略
+#: → 拦截/拒绝」四个要素，且安全词限定为账号/账户级（不含泛化「上游安全策略」）。
+_PUBLICATION_BLOCKED_RE = re.compile(
+    r"(?:评论|回帖|回复|答复|留言|comment|reply|post|commenting|posting)"
+    r"[^。；;，,\n]{0,30}?"
+    r"(?:被|因|由于|遭到|受到|was|were|is|been|got)"
+    r"[^。；;，,\n]{0,30}?"
+    r"(?:账号安全|账户安全|账号风险|账户风险|account\s+security)"
+    r"[^。；;，,\n]{0,40}?"
+    r"(?:拦截|拒绝|受限|禁止|blocked|rejected|denied|forbidden|prevented)",
+    re.IGNORECASE,
+)
+
 #: 上游响应里显式声明的账号名（若有）。
 _ACCOUNT_PATTERNS = (
     re.compile(r"(?:受影响账号|被拦截账号|账号|账户|account)\s*[:：=]\s*"
@@ -61,14 +78,23 @@ EXCERPT_LIMIT = 300
 def _text(value) -> str:
     if value is None:
         return ""
-    if isinstance(value, (dict, list)):
-        import json
+    import json
 
+    if isinstance(value, (dict, list)):
         try:
             return json.dumps(value, ensure_ascii=False)
         except Exception:
             return str(value)
-    return str(value)
+    body = str(value)
+    # 任务 result_text 常是 json.dumps 产物（默认 ensure_ascii=True，中文被转义）；
+    # 解析后按 UTF-8 重放，避免「评论被账号安全策略拦截」等中文特征因 \uXXXX 漏判。
+    stripped = body.strip()
+    if stripped[:1] in ("{", "["):
+        try:
+            return json.dumps(json.loads(stripped), ensure_ascii=False)
+        except (json.JSONDecodeError, TypeError, ValueError):
+            pass
+    return body
 
 
 def is_account_security_blocked(status_code=None, text: str = "") -> bool:
@@ -167,7 +193,77 @@ def detect_in_task_text(text: str = "") -> dict | None:
 
     用于 runtime 收尾：Agent 把「评论被安全策略拦截」写进 conclusion/result_text，
     但进程仍 exit 0。命中后调用方须把任务改为「需人工处理」并落 errors。
+
+    判定只用**强句式**（评论/回帖发布被账号安全策略拦截），不使用泛化「安全词+失败词」，
+    否则「讨论该主题的成功任务」（coding 结论 / QA 报告 / 文档）会被误置 blocked，
+    违反 Issue #6026 验收 2（正常任务行为不变）。结构化信号优先由
+    :func:`find_structured_error` 从 agent_tasks.errors 读取。
     """
-    if not is_account_security_blocked(None, text):
+    blob = _text(text)
+    if not blob.strip() or not _PUBLICATION_BLOCKED_RE.search(blob):
         return None
-    return build_task_error(None, text, extract_affected_account(text))
+    return build_task_error(None, blob, extract_affected_account(blob))
+
+
+def find_structured_error(entries) -> dict | None:
+    """从 agent_tasks.errors（list / JSON 字符串）提取 ACCOUNT_SECURITY_BLOCKED 条目。
+
+    这是首选信号：VCS 适配层已产出结构化 error_code 时无需再猜自由文本。
+    """
+    if not entries:
+        return None
+    items = entries
+    if isinstance(entries, str):
+        import json
+
+        try:
+            items = json.loads(entries)
+        except (json.JSONDecodeError, TypeError):
+            items = [entries]
+    if not isinstance(items, list):
+        items = [items]
+    for item in items:
+        if isinstance(item, dict):
+            if str(item.get("error_code") or "") != ACCOUNT_SECURITY_BLOCKED:
+                continue
+            out = dict(item)
+            out.setdefault("retryable", RETRYABLE)
+            out.setdefault("message", build_message(None, str(item.get("message") or "")))
+            out.setdefault("action", build_action(str(item.get("account") or "")))
+            out.setdefault("account", (str(item.get("account") or "").strip()
+                                       or DEFAULT_ACCOUNT_LABEL))
+            return out
+        elif ACCOUNT_SECURITY_BLOCKED in str(item):
+            return build_task_error(None, str(item))
+    return None
+
+
+def block_result_text(reason: dict, seq, conclusion: str = "") -> str:
+    """事件/任务可见的「原因｜事件 seq｜结论」前缀（service 与 direct 双路径共用）。"""
+    _reason = dict(reason or {})
+    return (f"⚠️ {_reason.get('message') or '账号安全策略拦截回帖'}"
+            f"｜事件 seq={seq if seq not in (None, '') else '-'}"
+            f"｜结论：{conclusion}")
+
+
+def block_failure_info(reason: dict, exit_code) -> dict:
+    """事件 failure_info 结构化卡片（service 与 direct 双路径共用，杜绝口径漂移）。"""
+    _reason = dict(reason or {})
+    return {
+        "error_type": "AccountSecurityBlocked",
+        "phase": "completion_gate",
+        "phase_label": "完成校验阶段",
+        "error_code": _reason.get("error_code"),
+        "message": _reason.get("message") or "",
+        "action": _reason.get("action") or "",
+        "account": _reason.get("account") or "",
+        "retryable": False,
+        "exit_code": exit_code,
+    }
+
+
+def block_post_text(reason: dict, conclusion: str = "") -> str:
+    """降级发布到 Issue 的文案（原因 + 结论正文，不泄漏原始 JSON）。"""
+    _reason = dict(reason or {})
+    return (f"{_reason.get('message') or '账号安全策略拦截回帖'}"
+            f"｜结论：{conclusion}")

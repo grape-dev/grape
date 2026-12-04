@@ -847,8 +847,5 @@
     "watchdog_body": "服务端响应较慢，已等待 {secs} 秒。可以再等一下，或点下方按钮重试。",
     "watchdog_retry": "重试",
     "watchdog_clear": "清除缓存并重载"
-  },
-  "errors": {
-    "ACCOUNT_SECURITY_BLOCKED": "评论被上游账号安全策略拦截：请到该平台完成邮箱验证、开启两步验证或绑定第三方账号后重试。"
   }
 }

@@ -53,6 +53,32 @@ class TestClassifier:
         assert reason["retryable"] is False
         assert "受影响账号" in reason["action"]
 
+    def test_success_text_discussing_topic_not_blocked(self):
+        """验收 2 回归：仅讨论该主题的成功任务（coding 结论/QA 报告/文档）不得误判。"""
+        from src.kernel.account_security import detect_in_task_text
+        # QA 复现实例：coding 任务结论描述「已结构化 / 终态 blocked」而非本任务回帖被拦截
+        assert detect_in_task_text(
+            "账号安全策略拦截已结构化（ACCOUNT_SECURITY_BLOCKED），任务终态 blocked；"
+            "已新增特征匹配、VCS 映射与看板统计，全部测试通过") is None
+        # QA 审查报告 / Spec 文本
+        assert detect_in_task_text(
+            "Spec 风险：泛化安全词+失败词会把讨论该主题的成功任务误置 blocked；"
+            "ACCOUNT_SECURITY_BLOCKED 已落 errors，验收通过") is None
+        # 单纯成功描述
+        assert detect_in_task_text("已开启两步验证，评论发布成功") is None
+
+    def test_structured_error_preferred(self):
+        from src.kernel.account_security import find_structured_error
+        entries = [
+            "普通诊断",
+            {"error_code": "ACCOUNT_SECURITY_BLOCKED", "message": "上游 400",
+             "account": "bot_acct"},
+        ]
+        reason = find_structured_error(entries)
+        assert reason and reason["error_code"] == "ACCOUNT_SECURITY_BLOCKED"
+        assert reason["account"] == "bot_acct"
+        assert find_structured_error(["nothing here"]) is None
+
 
 # ── 2. VcsApiClient 错误映射 ────────────────────────────────
 class TestVcsClient:
@@ -69,6 +95,26 @@ class TestVcsClient:
         assert out["error_code"] == "ACCOUNT_SECURITY_BLOCKED"
         assert out["retryable"] is False
         assert "两步验证" in out["action"]
+
+    def test_security_400_not_retried(self):
+        """验收 1：账号安全拦截确定性失败，只发 1 次、无同身份重试。"""
+        from src.domains.runtime.vcs.api_client import VcsApiClient
+        client = VcsApiClient("gitcode", "tok", "owner", "repo")
+        body = b'{"message":"account security rating too low, complete 2FA"}'
+        calls = []
+
+        def _raise(req, timeout=0):
+            calls.append(1)
+            err = urllib.error.HTTPError(
+                "https://example.test/x", 400, "Bad Request", {}, None)
+            err.read = lambda: body
+            raise err
+
+        with patch("src.kernel.upstream_http.open_with_policy", side_effect=_raise):
+            out = client._do_request("https://example.test/x", "POST", {"body": "hi"})
+        assert out["error_code"] == "ACCOUNT_SECURITY_BLOCKED"
+        assert out["retryable"] is False
+        assert len(calls) == 1, f"账号安全拦截不得重试，实际请求 {len(calls)} 次"
 
 
 # ── 3. stall_observe 阻塞分类 ───────────────────────────────
@@ -243,3 +289,105 @@ class TestDegradedPublish:
             repo_key="gitcode:acme/demo")
         assert ok is True
         assert tried == ["bot-token", "caller-token"]
+
+    def test_both_identities_fail_raises(self, monkeypatch):
+        """验收 5：机器人 + 调用方身份皆失败 → 抛错交由上层落 RESULT_CARD_FALLBACK。"""
+        from src.domains.runtime.pipeline import event_pipeline as ep
+        import src.domains.runtime.vcs.api_client as api_client
+
+        tried = []
+
+        class _FakeClient:
+            owner = "acme"
+            repo = "demo"
+
+            def __init__(self, token):
+                self.token = token
+
+            @staticmethod
+            def _generic_path(path, fallback):
+                return path
+
+            def _request(self, method, path, data=None, **kw):
+                tried.append(self.token)
+                return {"error": "HTTP 400", "status_code": 400,
+                        "detail": "账号安全评级不足，请完成两步验证"}
+
+        monkeypatch.setattr("src.kernel.token_service.get_bot_identity_token",
+                            lambda rk: "bot-token")
+        monkeypatch.setattr(api_client, "create_client",
+                            lambda rk, tok: _FakeClient(tok))
+        monkeypatch.setattr(ep, "_ledger_record_comment", lambda *a, **k: None)
+        with pytest.raises(RuntimeError):
+            ep._post_issue_comment_ledgered(
+                "acme/demo", "1", "结论正文", "caller-token",
+                repo_key="gitcode:acme/demo")
+        assert tried == ["bot-token", "caller-token"]
+
+    def test_fallback_record_has_event_deeplink(self, monkeypatch):
+        """验收 5：两级皆失败落 RESULT_CARD_FALLBACK，event_url 用仓库深链规范。"""
+        from src.domains.runtime.pipeline import event_pipeline as ep
+        import src.domains.runtime.handoff_guard as hg
+
+        captured = {}
+        monkeypatch.setattr(hg, "_public_base", lambda: "https://app.example.com")
+        monkeypatch.setattr(
+            ep, "_append_task_error_record",
+            lambda rec, *a, **k: captured.update(rec))
+
+        ep._record_result_card_fallback(
+            "结论正文", "gitcode:acme/demo", "1", "coding", "t_1", 42,
+            reason="account_security_blocked",
+            detail="HTTP 400 账号安全策略拦截", event_seq=42)
+
+        assert captured["error_code"] == "RESULT_CARD_FALLBACK"
+        assert captured["event_seq"] == 42
+        assert captured["event_url"] == \
+            "https://app.example.com/app/acme/demo/#event/42"
+        assert captured["conclusion"] == "结论正文"
+
+
+# ── 7. direct 双路径收尾（Issue #6026 Spec 4）────────────────
+class TestDirectExecutorBlocked:
+    def test_direct_marks_blocked_on_strong_phrase(self):
+        from src.domains.runtime.engine.direct_executor import (
+            _apply_account_security_blocked)
+        result = json.dumps({
+            "actions": ["回帖"],
+            "conclusion": "评论发布被账号安全策略拦截（HTTP 400，需 2FA 或第三方绑定）",
+        })
+        reason, new_text = _apply_account_security_blocked(result, [], "", 7)
+        assert reason and reason["error_code"] == "ACCOUNT_SECURITY_BLOCKED"
+        assert new_text.startswith("⚠️")
+        assert "事件 seq=7" in new_text
+        assert "评论发布被账号安全策略拦截" in new_text
+
+    def test_direct_structured_error_wins(self):
+        from src.domains.runtime.engine.direct_executor import (
+            _apply_account_security_blocked)
+        errors = [{"error_code": "ACCOUNT_SECURITY_BLOCKED",
+                   "message": "上游 400", "account": "bot_acct"}]
+        reason, new_text = _apply_account_security_blocked(
+            "任务完成", errors, "", 3)
+        assert reason and reason["account"] == "bot_acct"
+        assert "事件 seq=3" in new_text
+
+    def test_direct_discussion_not_blocked(self):
+        from src.domains.runtime.engine.direct_executor import (
+            _apply_account_security_blocked)
+        text = "账号安全策略拦截已结构化（ACCOUNT_SECURITY_BLOCKED），任务终态 blocked"
+        reason, new_text = _apply_account_security_blocked(text, [], "", 1)
+        assert reason is None
+        assert new_text == text
+
+
+# ── 8. dashboard i18n 合并（Standards 2）────────────────────
+class TestDashboardI18n:
+    def test_error_and_errors_keys_both_read(self, monkeypatch):
+        from src.domains.insight.routes import dashboard
+        monkeypatch.setattr(dashboard, "_ERROR_CODE_I18N_CACHE", None)
+        table = dashboard._load_error_code_i18n()
+        zh = table.get("zh", {})
+        # 既有单数 error 块 ~47 个码与新文案都必须可读（不能因复数块非空被短路）
+        assert "ACCOUNT_DEACTIVATED" in zh
+        assert "ACCOUNT_SECURITY_BLOCKED" in zh

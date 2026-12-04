@@ -8286,7 +8286,15 @@ def _record_result_card_fallback(conclusion, repo_key, issue_ident, agent_type, 
         _rec["detail"] = str(detail)[:500]
     if _event_seq not in (None, ""):
         _rec["event_seq"] = _event_seq
-        _rec["event_url"] = f"#event/{_event_seq}"
+        # 深链必须复用仓库唯一约定 handoff_guard.event_detail_url()：
+        # /app/<owner>/<repo>/#event/<seq>。裸 hash 会被登录/仓库上下文吞掉落到首页。
+        try:
+            from src.domains.runtime.handoff_guard import event_detail_url
+            _url = event_detail_url({"event_seq": _event_seq, "repo_key": _rk})
+            if _url:
+                _rec["event_url"] = _url
+        except Exception as _ue:  # noqa: BLE001 - 链接缺失不影响结论留痕
+            log.debug(f"RESULT_CARD_FALLBACK event_url skipped: {_ue}")
     _append_task_error_record(
         _rec, task_id, seq, _rk, _ident,
         idem_key=f"fallback:{reason}:{_ident}:{_event_seq or ''}")

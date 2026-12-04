@@ -7,7 +7,7 @@
 1. 归类为结构化错误码 `ACCOUNT_SECURITY_BLOCKED`，`retryable=false`，不进入普通重试；
 2. 失败写入 `agent_tasks.errors`（错误码、原因、动作、受影响账号、上游原文摘要）；
 3. 任务终态为 `blocked`（需人工处理），不得记为 `completed`；
-4. 结论按降级链发布：机器人身份 → 平台内可见记录 + 事件链接；
+4. 结论按降级链发布：机器人身份 → 调用方身份 → 平台内可见记录（`RESULT_CARD_FALLBACK`）+ 事件深链；
 5. 事件/任务详情可见结论正文、失败原因、可执行动作与受影响账号；
 6. 已开启 2FA 的正常回帖路径保持不变。
 
@@ -19,7 +19,11 @@
 - `src/api/git_repo_api.py`：网关层 `_vcs_req` 同一映射（CLI 回帖路径）。
 - `src/domains/runtime/engine/stall_observe.py`：阻塞分类新增 `account_security`。
 - `src/domains/runtime/engine/service.py` / `direct_executor.py`：收尾改终态、errors、事件可见、降级发布。
-- `src/domains/runtime/pipeline/event_pipeline.py`：机器人身份失败时落平台内记录（含事件链接）。
+- `src/domains/runtime/pipeline/event_pipeline.py`：降级链「机器人身份 → 调用方身份 → 平台内记录（含事件深链）」。
+  说明：调用方身份一跳为 QA 复审后补充（机器人身份被账号安全策略拒绝时换用户令牌），
+  属相对初版 Spec 的显式范围扩展，此处登记以免被视为 scope creep。
+- 受影响账号提取：上游错误体显式给出时取真实账号；无法提取时回落「当前用于回帖的平台账号」
+  （部分满足验收 3，已在任务/事件文案中标注为兜底）。
 - `src/domains/insight/routes/dashboard.py`：失败任务按 `error_code` 聚合。
 - `tests/runtime/test_issue_6026_account_security_blocked.py`：分类、网关、收尾、回归覆盖。
 

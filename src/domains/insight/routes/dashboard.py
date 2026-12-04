@@ -76,21 +76,35 @@ def _load_error_code_i18n() -> dict:
         return _ERROR_CODE_I18N_CACHE
     import json as _json, os
     _result = {}
-    _api_root = os.path.join(os.path.dirname(__file__), "..", "..", "..", "..", "api")
-    _locales_dir = os.path.join(_api_root, "frontend", "shell", "locales")
-    if not os.path.isdir(_locales_dir):
-        _locales_dir = os.path.join(_api_root, "static", "locales")
+    # 兼容源码树（src/domains/insight/routes → 3 级到 src）与安装布局（多一级），
+    # 逐个候选目录探测，避免路径差一级导致映射恒空。
+    _here = os.path.dirname(__file__)
+    _locales_dir = ""
+    for _ups in (("..", "..", ".."), ("..", "..", "..", "..")):
+        _api_root = os.path.join(_here, *_ups, "api")
+        for _sub in (("frontend", "shell", "locales"), ("static", "locales")):
+            _cand = os.path.join(_api_root, *_sub)
+            if os.path.isdir(_cand):
+                _locales_dir = _cand
+                break
+        if _locales_dir:
+            break
     for _lang in ("zh", "en"):
         _path = os.path.join(_locales_dir, _lang, "app.json")
         try:
             with open(_path, "r", encoding="utf-8") as _f:
                 _data = _json.loads(_f.read())
-                _errors = _data.get("errors", {})
-                if not isinstance(_errors, dict) or not _errors:
-                    # 既有多语言文件使用单数 "error" 键；两个键都读，避免映射恒空。
-                    _errors = _data.get("error", {})
-                if isinstance(_errors, dict):
-                    _result[_lang] = _errors
+                # 既有多语言文件使用单数 "error" 键，新增文案也可能落复数 "errors"。
+                # 两个键必须**合并**（而非 else 回退）：复数键非空会短路单数键，
+                # 导致既有约 20 个错误码读不到（Issue #6026 QA Standards 2）。
+                _singular = _data.get("error", {})
+                _plural = _data.get("errors", {})
+                _merged = {}
+                if isinstance(_singular, dict):
+                    _merged.update(_singular)
+                if isinstance(_plural, dict):
+                    _merged.update(_plural)
+                _result[_lang] = _merged
         except Exception:
             _result[_lang] = {}
     _ERROR_CODE_I18N_CACHE = _result
@@ -644,8 +658,11 @@ def get_ops_overview(repo: str = "", user: dict = Depends(require_org_member)):
         c = db.cursor()
 
         # --- 任务队列状态分布（task 级别）---
+        # Issue #6026：blocked（需人工处理）是失败终态之一，必须纳入看板统计，
+        # 否则账号安全拦截等阻塞任务在状态分布里「凭空消失」。
         task_status_counts = {"queued": 0, "dispatched": 0, "running": 0,
-                              "completed": 0, "failed": 0, "cancelled": 0}
+                              "completed": 0, "failed": 0, "blocked": 0,
+                              "cancelled": 0}
         try:
             for status, count in _rt_dash.dashboard_task_status_counts(_repo_params, _filter_org_id):
                 if status in task_status_counts:
@@ -654,7 +671,8 @@ def get_ops_overview(repo: str = "", user: dict = Depends(require_org_member)):
             _note("tasks", _e)
 
         # --- Issue 级别统计（一个 issue = 一个任务）---
-        issue_stats = {"total": 0, "completed": 0, "in_progress": 0, "failed": 0}
+        issue_stats = {"total": 0, "completed": 0, "in_progress": 0,
+                       "failed": 0, "blocked": 0}
         try:
             # 每个 issue 取最新 task 的状态作为该 issue 的状态
             _issue_status_map = {}
@@ -663,7 +681,10 @@ def get_ops_overview(repo: str = "", user: dict = Depends(require_org_member)):
                 _issue_status_map[status] = count
             issue_stats["total"] = sum(_issue_status_map.values())
             issue_stats["completed"] = _issue_status_map.get("completed", 0)
-            issue_stats["failed"] = _issue_status_map.get("failed", 0)
+            # Issue #6026：blocked 与 failed 同为失败终态，KPI「failed」须合并两者。
+            issue_stats["blocked"] = _issue_status_map.get("blocked", 0)
+            issue_stats["failed"] = (_issue_status_map.get("failed", 0) +
+                                     issue_stats["blocked"])
             issue_stats["in_progress"] = (_issue_status_map.get("running", 0) +
                                           _issue_status_map.get("dispatched", 0) +
                                           _issue_status_map.get("queued", 0))
@@ -1054,7 +1075,7 @@ def get_ops_overview(repo: str = "", user: dict = Depends(require_org_member)):
 
         # --- 今日任务统计（UTC 日期前缀匹配 created_at ISO 时间戳）---
         today_prefix = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-        today_stats = {"created": 0, "completed": 0, "failed": 0}
+        today_stats = {"created": 0, "completed": 0, "failed": 0, "blocked": 0}
         try:
             for status, count in _rt_dash.dashboard_today_status_counts(
                     today_prefix, _repo_params, _filter_org_id):

@@ -7472,10 +7472,14 @@ def complete_task(task_id, result_text, exit_code=0, usage=None,
     # （blocked），并落结构化 errors（error_code 可聚合、含原因/动作/受影响账号）。
     _asb_reason = None
     try:
-        from src.kernel.account_security import detect_in_task_text
-        _asb_reason = detect_in_task_text(result_text or "")
-        if not _asb_reason and task and task.get("errors"):
-            _asb_reason = detect_in_task_text(str(task.get("errors") or ""))
+        from src.kernel.account_security import (
+            detect_in_task_text, find_structured_error)
+        # 首选结构化信号：VCS 适配层已产出 error_code 时不再猜自由文本；
+        # 文本兜底只认「评论/回帖发布被账号安全策略拦截」强句式（验收 2 回归）。
+        if task and task.get("errors"):
+            _asb_reason = find_structured_error(task.get("errors"))
+        if not _asb_reason:
+            _asb_reason = detect_in_task_text(result_text or "")
         if _asb_reason:
             exit_code = 1
             _asb_reason.setdefault("at", datetime.now(timezone.utc).isoformat())
@@ -7594,10 +7598,9 @@ def complete_task(task_id, result_text, exit_code=0, usage=None,
             _result_show = _conclusion or (result_text or "")[:200]
             if _asb_reason:
                 # 事件详情直接可见：结论正文 + 失败原因 + 可执行动作 + 受影响账号
-                _result_show = (
-                    f"⚠️ {_asb_reason.get('message') or '账号安全策略拦截回帖'}"
-                    f"｜事件 seq={task.get('event_seq') or '-'}"
-                    f"｜结论：{_result_show}")
+                from src.kernel.account_security import block_result_text
+                _result_show = block_result_text(
+                    _asb_reason, task.get("event_seq"), _result_show)
             if _premature:
                 # 事件列表/详情直接看到「没走到收尾」，不必翻完整 result_text
                 _result_show = f"⚠️ {_pm} 疑似提前结束（未走到收尾）：{_result_show}"
@@ -7627,17 +7630,8 @@ def complete_task(task_id, result_text, exit_code=0, usage=None,
                     None, result_text or _result_show, exit_code, cause=_sig_cause)
             if _asb_reason:
                 # 看板/任务表可按 error_code 聚合；详情可见结论、原因、动作与账号
-                _failure_info = {
-                    "error_type": "AccountSecurityBlocked",
-                    "phase": "completion_gate",
-                    "phase_label": "完成校验阶段",
-                    "error_code": _asb_reason.get("error_code"),
-                    "message": _asb_reason.get("message") or "",
-                    "action": _asb_reason.get("action") or "",
-                    "account": _asb_reason.get("account") or "",
-                    "retryable": False,
-                    "exit_code": exit_code,
-                }
+                from src.kernel.account_security import block_failure_info
+                _failure_info = block_failure_info(_asb_reason, exit_code)
             update_event_complete(task["event_seq"], status, exit_code=exit_code,
                                   duration=duration,
                                   completed_at=datetime.now(timezone.utc).isoformat(),
@@ -7759,8 +7753,8 @@ def complete_task(task_id, result_text, exit_code=0, usage=None,
                     _concl = ((_parse_asb_out(_result_text) or {}).get("conclusion") or "")
                 except Exception:
                     _concl = ""
-                _post_text = (f"{_asb_reason.get('message') or '账号安全策略拦截回帖'}"
-                              f"｜结论：{_concl or _result_text}")
+                from src.kernel.account_security import block_post_text
+                _post_text = block_post_text(_asb_reason, _concl or _result_text)
             # 0. 多任务模式：父 Issue Agent 完成 → stage=done
             if _agent_type == "issue" and not _asb_reason:
                 try:
