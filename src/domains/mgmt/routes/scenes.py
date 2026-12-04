@@ -536,7 +536,10 @@ def list_scenes_with_pipeline(user: dict = Depends(get_current_user_or_api_key),
     # 不再被 official 映射一律覆盖成官方名。
     from src.api.skill_display import build_skill_display_map, resolve_node_skill_display
     _uid_ctx = user.get("id", "")
-    skill_display_map = build_skill_display_map(repo_key=repo_key, user_id=_uid_ctx)
+    # 与派发侧 resolve_skill_id 同口径：场景节点展示不含个人档（allow_user=False），
+    # 避免「执行绑 repo 档、列表显示某人个人档名字」。
+    skill_display_map = build_skill_display_map(repo_key=repo_key, user_id=_uid_ctx,
+                                                allow_user=False)
 
     from src.api.scene_targets import _attach_node_scope_checks
     result = []
@@ -556,7 +559,8 @@ def list_scenes_with_pipeline(user: dict = Depends(get_current_user_or_api_key),
                 continue
             _sid = n.get("skill_id") or 0
             n["skill_display_name"] = resolve_node_skill_display(
-                _sk, _sid, skill_display_map, repo_key=repo_key, user_id=_uid_ctx)
+                _sk, _sid, skill_display_map, repo_key=repo_key, user_id=_uid_ctx,
+                allow_user=False)
         # Issue #4041：场景列表卡「个人技能·所有者」徽标需要节点级投影，
         # 判定复用 scene_targets 的单一投影（evaluate 结果），不在此重复推导。
         cfg["nodes"] = _attach_node_scope_checks(
@@ -641,11 +645,16 @@ def _engine_health_entry(runtime_id, node_tag: str) -> dict:
     - reason：可读异常原因——物理不可达 / 健康分不足 / 查询降级，其余为空串。
 
     单引擎查询异常只降级该条目（reason=健康数据暂不可用），不中断整体响应。
+
+    Issue #4506：健康分读取失败另置 health_degraded/health_error，日志提到 error 级并
+    固定带 runtime id 与 "health_scorer" 前缀——2026-11-26T16:17:07Z 半部署事故里
+    24 条只有 warning、无法检索、聚合判空，本次修复让失败在响应与 obs 两侧都可见。
     """
     try:
         rid = int(runtime_id)
     except (TypeError, ValueError):
         return {"id": runtime_id, "name": str(runtime_id), "health_score": None,
+                "health_degraded": False, "health_error": "",
                 "reachability": "unknown", "reason": "引擎 ID 非法", "node": node_tag}
     name = f"引擎#{rid}"
     health_score = None
@@ -655,6 +664,10 @@ def _engine_health_entry(runtime_id, node_tag: str) -> dict:
     row = None
     query_failed = False
     health_reason = ""
+    # Issue #4506：健康分读取失败的结构化降级标记（与 query_failed 分开：
+    # 前者是 health_scorer 不可用，后者是健康行查询失败，两者都可能同时发生）
+    health_degraded = False
+    health_error = ""
     try:
         # runtime_health_row 走运行域 public 的 any-cursor（三库独立拓扑下
         # mgmt 进程不直连 runtime 库；get_runtime 的 db_registry 通道仅限
@@ -663,7 +676,8 @@ def _engine_health_entry(runtime_id, node_tag: str) -> dict:
     except Exception as _ge:
         # Issue #3508 复审：查询抛错 ≠ 引擎不存在——库抖动不能把全部节点
         # 误报为物理不可达（reachability=unknown，且不计入 offline_nodes）。
-        log.warning(f"engine-status: runtime_health_row({rid}) failed: {_ge}")
+        # Issue #4506：降级不再只留 warning——error 级 + runtime id。
+        log.error(f"engine-status: runtime_health_row failed runtime={rid}: {_ge}")
         query_failed = True
     if row:
         name = row[0] or row[1] or name
@@ -676,7 +690,11 @@ def _engine_health_entry(runtime_id, node_tag: str) -> dict:
                 reason = f"物理不可达（引擎状态：{_state}，心跳/探活失败）"
                 health_reason = "unreachable"
         except Exception as _he:
-            log.warning(f"engine-status: reachability derive failed runtime={rid}: {_he}")
+            # Issue #4506 复审 Optional：可达性派生失败同属健康数据缺失，
+            # 必须与健康分读取失败同口径落入 degraded_nodes，不能被聚合判空。
+            health_degraded = True
+            health_error = f"{type(_he).__name__}: {_he}"
+            log.error(f"engine-status: reachability derive failed runtime={rid}: {_he}")
             reason = "健康数据暂不可用（可达性判定失败）"
             health_reason = "health_unavailable"
     else:
@@ -713,12 +731,22 @@ def _engine_health_entry(runtime_id, node_tag: str) -> dict:
                     elif health_abnormal:
                         reason = f"引擎健康异常（原因：{_hr or '未知'}）"
         except Exception as _se:
-            log.warning(f"engine-status: health_score read failed runtime={rid}: {_se}")
+            # Issue #4506：健康分读取失败必须显式降级——2026-11-26T16:17:07Z 部署包
+            # 瞬时缺 src/domains/runtime/engine/health_scorer.py 时，24 条日志只有
+            # warning、聚合判空，派发前预检「看不见」这次数据缺失。error 级 + 固定
+            # "health_scorer" 前缀，保证 obs q=health_scorer 可检索（异常文案本身
+            # 可能不含模块名，如库错误）。
+            health_degraded = True
+            health_error = f"{type(_se).__name__}: {_se}"
+            log.error("engine-status: health_scorer health_score read failed "
+                      f"runtime={rid}: {_se}")
             if not reason:
                 reason = "健康数据暂不可用（健康分查询失败）"
+            if not health_reason:
                 health_reason = "health_unavailable"
     return {"id": rid, "name": name, "health_score": health_score,
             "health_abnormal": health_abnormal, "query_failed": query_failed,
+            "health_degraded": health_degraded, "health_error": health_error,
             "reachability": reachability, "reason": reason,
             "health_reason": health_reason, "node": node_tag}
 
@@ -747,9 +775,19 @@ def _scene_engine_status(scene_id: str, cfg_nodes: list, repo_key: str = "",
       覆盖「可达低分 + 物理不可达混合」「一低分多健康」等多引擎节点）；
     - uid 轨（#1208 D11）节点的绑定值以 engine_runtime_uids 为权威，先解析为
       runtime_id 再逐引擎取健康条目。
+
+    Issue #4506 降级口径（健康数据缺失 ≠ 引擎异常）：
+    - degraded_nodes：节点下存在健康行查询失败或健康分读取失败的引擎；
+    - health_unavailable：本场景健康数据不可用——要么 degraded_nodes 非空，
+      要么整体查询失败（全局 fallback 分支 degraded=True）。消费方应先看该布尔，
+      再看 degraded/degraded_nodes 区分「局部降级」与「全局不可用」；
+    - 降级引擎本身**不计入** offline_nodes / low_score_nodes，避免把「数据缺失」当
+      「物理不可达/低分」误报；同一多引擎节点内若有其它可达引擎真实低分，该节点仍
+      会单列进 low_score_nodes（降级与低分是两条并行口径，不是互斥分类）。
     """
     offline_nodes: list[str] = []
     low_score_nodes: list[str] = []
+    degraded_nodes: list[str] = []
     engines: list[dict] = []
     sre_unbound: bool = False  # Issue #3396：保留字段恒 False（API 兼容，禁广播特例已删）
     selector_dead_nodes: list[str] = []
@@ -816,6 +854,10 @@ def _scene_engine_status(scene_id: str, cfg_nodes: list, repo_key: str = "",
                 _node_entries.append(_entry)
             if not _node_entries:
                 continue
+            # Issue #4506：健康数据缺失节点单列降级，不参与 offline/low_score 口径
+            if any(e.get("health_degraded") or e.get("query_failed")
+                   for e in _node_entries):
+                degraded_nodes.append(str(_tag))
             # 双指标分列（覆盖多引擎混合场景）：
             # - 全部引擎物理不可达 → offline_nodes
             # - 有可达引擎但其中任一健康分不足/连败 → low_score_nodes
@@ -842,12 +884,14 @@ def _scene_engine_status(scene_id: str, cfg_nodes: list, repo_key: str = "",
             "all_offline": bool(offline_nodes) or sre_unbound
                            or bool(selector_dead_nodes) or bool(selector_offline_nodes),
             "low_score_nodes": low_score_nodes,
+            "degraded_nodes": degraded_nodes,
+            "health_unavailable": bool(degraded_nodes),
             "engines": engines}
 
 
 @router.get("/{scene_id}/engine-status", operation_id="scenes_engine_status",
             summary="Scene engine online status",
-            description="On-demand engine probe for one scene (moved out of /scenes/with-pipeline, Issue #501). Returns offline_nodes / sre_unbound / all_offline for the given scene; probe failures degrade to no-warning. Issue #3508: adds per-engine structured health entries engines:[{id, name, health_score, reachability, reason, node}] plus low_score_nodes (engines reachable but below health threshold, distinct from physically unreachable offline_nodes); internal query errors degrade to 2xx {degraded, error} instead of a raw 500.")
+            description="On-demand engine probe for one scene (moved out of /scenes/with-pipeline, Issue #501). Returns offline_nodes / sre_unbound / all_offline for the given scene; probe failures degrade to no-warning. Issue #3508: adds per-engine structured health entries engines:[{id, name, health_score, reachability, reason, node}] plus low_score_nodes (engines reachable but below health threshold, distinct from physically unreachable offline_nodes); internal query errors degrade to 2xx {degraded, error} instead of a raw 500. Issue #4506: health-score read failures are marked explicitly — engines[] carry health_degraded/health_error, the payload adds degraded_nodes/health_unavailable, and degraded engines are never counted as offline/low-score. health_unavailable is the scene-wide flag: true when degraded_nodes is non-empty, and also true on the global-failure fallback where the whole status query failed (degraded=true, degraded_nodes empty).")
 def get_scene_engine_status(scene_id: str, user: dict = Depends(get_current_user_or_api_key), repo: str = ""):
     """返回单个场景的引擎在线状态（需求中心弹窗选中场景时按需调用，1 场景 × M 节点）。
 
@@ -861,6 +905,7 @@ def get_scene_engine_status(scene_id: str, user: dict = Depends(get_current_user
     # Issue #3508：健康提示功能自身不允许裸 500——配置读取/状态计算任一异常
     # 都降级为 2xx + {degraded, error}，前端据此展示可读错误 + 重试入口。
     _degraded = {"scene_id": scene_id, "offline_nodes": [], "low_score_nodes": [],
+                 "degraded_nodes": [], "health_unavailable": True,
                  "engines": [], "sre_unbound": False, "all_offline": False,
                  "degraded": True, "error": "引擎健康状态查询失败，请稍后重试"}
     # P3（Issue #501 深审）：与 /scenes 列表同一会话级 repo 解析（#534），
@@ -885,6 +930,7 @@ def get_scene_engine_status(scene_id: str, user: dict = Depends(get_current_user
     # 与请求不一致）时按「场景不存在」处理：不标记、不拦创建入口。
     if cfg.get("fallback") or (cfg.get("scene_id") and cfg.get("scene_id") != scene_id):
         return {"scene_id": scene_id, "offline_nodes": [], "low_score_nodes": [],
+                "degraded_nodes": [], "health_unavailable": False,
                 "engines": [], "sre_unbound": False, "all_offline": False}
     cfg_nodes = cfg.get("nodes") or []
     try:
@@ -997,6 +1043,79 @@ def _normalize_scene_category(cat_l1_id: int, cat_l2_id: int) -> tuple[int, int]
     return normalize_category_pair(cat_l1_id, cat_l2_id)
 
 
+def _iter_scene_plugins(nodes: list) -> list[dict]:
+    """场景节点声明的插件清单（Issue #5515）。
+
+    复用 ``merge_plugin_scopes`` 的统一继承链口径：节点级多选 + Agent 类型种子
+    默认（按节点 tag 读取 agent-description.json）合并去重，保留最高优先级来源。
+    返回 ``[{"name": 插件名, "scope": "node"|"agent"}]``；采集异常由调用方兜底。
+    """
+    from src.domains.mgmt.plugins.resolver import get_agent_plugins, merge_plugin_scopes
+    node_plugins: list[str] = []
+    agent_plugins: list[str] = []
+    for node in nodes or []:
+        if not isinstance(node, dict):
+            continue
+        for p in node.get("plugins") or []:
+            if isinstance(p, str) and p.strip():
+                node_plugins.append(p.strip())
+        tag = (node.get("tag") or "").strip().lower()
+        if tag:
+            agent_plugins.extend(get_agent_plugins(tag))
+    return merge_plugin_scopes(node=node_plugins, agent=agent_plugins)
+
+
+def _lookup_plugin_market(name: str) -> tuple[object, str, str]:
+    """查插件市场在架记录（Issue #5515）。
+
+    返回 ``(market_id, market_status, display_name)``：market_status 为
+    ``"listed"``（市场 ``status='active'`` 可安装）/``"unknown"``（市场未收录）。
+    market_id 缺失为 None；市场表 id 为 TEXT（uuid）时按原值返回，数字 id 统一转 int。
+    """
+    from src.kernel.session_manager import db, db_lock
+    with db_lock:
+        row = db.execute(
+            "SELECT id, display_name FROM grape_t_plugin WHERE name=? AND status='active' "
+            "ORDER BY updated_at DESC, id DESC LIMIT 1", (name,)).fetchone()
+    if not row:
+        return None, "unknown", ""
+    market_id = row[0]
+    try:
+        market_id = int(market_id)
+    except (TypeError, ValueError):
+        pass
+    return market_id, "listed", row[1] or ""
+
+
+def _collect_missing_plugins(nodes: list) -> list[dict]:
+    """收集场景声明但未安装的插件清单（Issue #5515）。
+
+    安装事实源 = ``grape_t_plugin_registry``（``get_plugin`` 含 disabled）：
+    registry 无命中即缺件；命中但 ``disabled`` 不算缺件（与 #5490 口径一致）。
+    市场表（``grape_t_plugin``，``status='active'``）在售补 ``market_id`` +
+    ``market_status='listed'``，未收录为 ``unknown``。采集异常由调用方兜底 ``[]``，
+    不阻塞 apply。
+    """
+    from src.domains.mgmt.plugins.registry import get_plugin
+    missing: list[dict] = []
+    for entry in _iter_scene_plugins(nodes):
+        name = entry.get("name") or ""
+        if not name:
+            continue
+        installed = get_plugin(name)
+        if installed:
+            continue
+        market_id, market_status, market_display_name = _lookup_plugin_market(name)
+        missing.append({
+            "name": name,
+            "display_name": market_display_name or name,
+            "scope": entry.get("scope") or "node",
+            "market_id": market_id,
+            "market_status": market_status,
+        })
+    return missing
+
+
 def _collect_plugin_credential_requirements(nodes: list, user_id: int | str = 0) -> list[dict]:
     """收集场景插件中"凭据未配置"的协商清单（Issue #1089 挂点①，应用场景时弹凭据配置）。
 
@@ -1014,21 +1133,9 @@ def _collect_plugin_credential_requirements(nodes: list, user_id: int | str = 0)
     """
     from src.domains.mgmt.user.db import get_credential
     from src.domains.mgmt.plugins.registry import get_plugin
-    from src.domains.mgmt.plugins.resolver import (
-        get_agent_plugins, merge_plugin_scopes, resolve_plugin_credentials)
-    node_plugins: list[str] = []
-    agent_plugins: list[str] = []
-    for node in nodes or []:
-        if not isinstance(node, dict):
-            continue
-        for p in node.get("plugins") or []:
-            if isinstance(p, str) and p.strip():
-                node_plugins.append(p.strip())
-        tag = (node.get("tag") or "").strip().lower()
-        if tag:
-            agent_plugins.extend(get_agent_plugins(tag))
+    from src.domains.mgmt.plugins.resolver import resolve_plugin_credentials
     requirements = []
-    for entry in merge_plugin_scopes(node=node_plugins, agent=agent_plugins):
+    for entry in _iter_scene_plugins(nodes):
         name = entry["name"]
         plugin = get_plugin(name)
         if not plugin:
@@ -1180,15 +1287,27 @@ def suggest_scene_tags(name: str = "", description: str = "",
 
 
 @router.get("/market/{market_id}", operation_id="scenes_market_detail", summary="Get market scene detail", description="Scene market detail: full intro + skill chain + recommended template + used repo list.")
-def get_scene_market_detail(market_id: int, user: dict = Depends(get_current_user_or_api_key)):
-    """场景详情：完整介绍 + 技能链路详解 + 推荐模板 + 在用仓库列表"""
+def get_scene_market_detail(market_id: str, user: dict = Depends(get_current_user_or_api_key)):
+    """场景详情：完整介绍 + 技能链路详解 + 推荐模板 + 在用仓库列表
+
+    Issue #5002：market_id 改由字符串自行解析——非法标识返回 400「场景标识无效」，
+    合法但不存在返回 404，不再向用户暴露 Pydantic 422 校验明细。
+    """
     from src.domains.mgmt.user.db import (get_scene_market_by_id, is_scene_liked,
                              get_scene_repos, get_scene_category)
     from src.kernel.session_manager import db, db_lock
 
+    try:
+        market_id_int = int(market_id)
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail={
+            "code": 400, "error_code": "SCENE_ID_INVALID", "message": "场景标识无效"})
+    market_id = market_id_int
+
     scene = get_scene_market_by_id(market_id)
     if not scene:
-        raise HTTPException(status_code=404, detail={"code": 404, "message": "场景不存在"})
+        raise HTTPException(status_code=404, detail={
+            "code": 404, "error_code": "SCENE_NOT_FOUND", "message": "场景不存在"})
 
     # 解析 nodes_json，批量查 scene_skill_ref + skill 表（避免 N+1）
     skills_detail = []
@@ -1339,16 +1458,16 @@ def check_market_scene_applied(market_id: int, user: dict = Depends(get_current_
 class MarketApplyBody(BaseModel):
     display_name: str = ""
 
-@router.post("/market/{market_id}/apply", operation_id="scenes_market_apply", summary="Apply market scene", description="Applies a market scene to the repo-level pipeline scene. Idempotent per market_scene_id + repo_key. Issue weekly-09: scene_id is a fresh custom-{uuid} per application so multiple users can apply the same template independently; display_name is user-editable (falls back to template display_name).")
+@router.post("/market/{market_id}/apply", operation_id="scenes_market_apply", summary="Apply market scene", description="Applies a market scene to the repo-level pipeline scene. Each application creates an independent repo-scoped scene with a fresh scene_id, so the same template can be applied multiple times in the same repo; only a duplicate scene name in the same repo returns 409. Scene names are owner-editable (falling back to the template display_name).")
 def apply_market_scene(market_id: int, user: dict = Depends(require_no_session_token),
                        owner: str = "", repo: str = "", repo_key: str = "",
                        body: MarketApplyBody | None = None):
     """应用场景：从市场复制配置到仓库级 devops_pipeline_scene。
 
     - scope='repo'（方案 B：场景只与仓库关联，无 user 级）
-    - 幂等：同一仓库同一市场场景不重复创建（按 market_scene_id + repo_key 查重）
-    - scene_id 用 name 或 custom-{uuid}
-    - 同时调 apply_scene 更新当前仓库的 agent 配置
+    - 每次应用都创建独立的 custom-{uuid} 场景，应用后归用户所有；market_scene_id 仅作来源标记，不参与查重
+    - 唯一冲突判定：同一仓库内已存在同名场景 → 409（应用弹窗可改名）
+    - display_name 为空时回退模板 display_name，再回退模板 name
     """
     import uuid
     from src.domains.mgmt.user.db import get_scene_market_by_id
@@ -1410,25 +1529,10 @@ def apply_market_scene(market_id: int, user: dict = Depends(require_no_session_t
             if missing:
                 raise HTTPException(status_code=400, detail={"code": 400, "message": f"场景引用了已删除的技能: {', '.join(sorted(missing))}，无法应用"})
 
-    # weekly-09 修订 + P3 契约对齐：scope=repo 的场景无 user 维度，同一仓库对同一
-    # 市场模板只需一份——OpenAPI 声明的幂等（见下）即为最终语义；market_scene_id
-    # 兼作来源标记与幂等键。
-
-    # P3 小项一 契约对齐（OpenAPI 声明 Idempotent per market_scene_id + repo_key）：
-    # 同一 market_scene_id + repo_key 已存在活跃场景 → 200 复用既有场景，不重复创建。
-    # weekly-09 的"每次应用全新 custom-{uuid}"仍适用于首次应用及不同模板/不同仓库。
-    with db_lock:
-        c = db.cursor()
-        c.execute(
-            "SELECT scene_id, name FROM devops_pipeline_scene "
-            "WHERE market_scene_id=? AND repo_key=? AND is_active=1 LIMIT 1",
-            (market_id, repo_key),
-        )
-        existing = c.fetchone()
-    if existing:
-        log.info(f"Market scene idempotent reuse: market_id={market_id}, scene_id={existing[0]}, repo={repo_key}")
-        return {"message": f"场景 '{existing[1]}' 已应用于该仓库，复用既有场景",
-                "scene_id": existing[0], "reused": True}
+    # weekly-09 决策（平台主人确认）：scope=repo 的场景每次应用都是一个全新场景
+    # （custom-{uuid}），同一仓库基于同一模板创建多份自己的场景是正当需求，不能被
+    # 幂等复用挡住（应用后场景归用户所有，可自由改名/改配置）。market_scene_id 仅作
+    # 来源标记，不参与查重；唯一冲突判定是"仓库内同名场景"（见下）。
 
     # display_name 来源：用户输入（应用弹窗可编辑）→ 模板 display_name → 模板 name。
     # weekly-09：每次应用都弹窗让用户确认/改名；撞名 409 让用户改名重试。
@@ -1442,8 +1546,7 @@ def apply_market_scene(market_id: int, user: dict = Depends(require_no_session_t
         )
         conflict = c.fetchone()
     if conflict:
-        # P3 小项一：明确这是「同名冲突」（另一个场景已占用该名称），而非重复 apply 同一市场场景
-        raise HTTPException(status_code=409, detail={"code": 409, "message": f"同名冲突：仓库中已存在名为'{display_name}'的场景（非重复应用，重复 apply 同一市场场景会幂等复用），请更换名称后重试", "field": "display_name"})
+        raise HTTPException(status_code=409, detail={"code": 409, "message": f"仓库中已存在名为'{display_name}'的场景，请更换名称后重试", "field": "display_name"})
 
     # 新建（scope='repo'）。
     # weekly-09：scene_id 不再用模板 name（扁平命名空间会互相覆盖/409 挡路），
@@ -1509,8 +1612,15 @@ def apply_market_scene(market_id: int, user: dict = Depends(require_no_session_t
     except Exception as _e:
         log.warning(f"apply_market_scene: collect plugin credential requirements failed: {_e}")
         credential_required = []
+    # Issue #5515：节点声明但未安装的插件清单（采集异常兜底 []，不阻塞 apply）
+    try:
+        missing_plugins = _collect_missing_plugins(nodes)
+    except Exception as _e:
+        log.warning(f"apply_market_scene: collect missing plugins failed: {_e}")
+        missing_plugins = []
     return {"message": f"场景 '{scene['display_name']}' 已创建", "scene_id": scene_id,
             "credential_required": credential_required,
+            "missing_plugins": missing_plugins,
             "cleared_skills": _stripped_personal}
 
 @router.get("/market/{market_id}/experience-check", operation_id="scenes_market_experience_check", summary="Market scene experience pre-check", description="Pre-check before experiencing: {repo_exists, scene_applied, full_name, scene_name}.")
@@ -4165,6 +4275,12 @@ def apply_scene(owner: str, repo: str, body: ApplySceneRequest,
     except Exception as _e:
         log.warning(f"apply_scene: collect plugin credential requirements failed: {_e}")
         credential_required = []
+    # Issue #5515：节点声明但未安装的插件清单（采集异常兜底 []，不阻塞 apply）
+    try:
+        missing_plugins = _collect_missing_plugins(nodes)
+    except Exception as _e:
+        log.warning(f"apply_scene: collect missing plugins failed: {_e}")
+        missing_plugins = []
 
     return {
         "message": f"场景 '{cfg.get('name', body.scene_id)}' 已应用",
@@ -4174,6 +4290,7 @@ def apply_scene(owner: str, repo: str, body: ApplySceneRequest,
         "skipped": skipped_cnt,
         "failed": failed_cnt,
         "credential_required": credential_required,
+        "missing_plugins": missing_plugins,
     }
 
 def app_current_repo():

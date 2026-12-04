@@ -37,4 +37,6 @@ def engines_meta(user: dict = Depends(require_org_member)):
             "probe": {"mode": d.get("probe", {}).get("mode", "none")},
             "capabilities": d.get("capabilities", {}),
         })
-    return {"engines": engines}
+    return {"engines": engines, "invalid": [
+        {"canonical": name, "reason": reason}
+        for name, reason in sorted(reg.invalid.items())]}

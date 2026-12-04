@@ -6,7 +6,7 @@
   "step_reason": "Why apply",
   "lbl_platform": "Platform",
   "lbl_username": "Username",
-  "ph_username": "GitCode or GitHub username",
+  "ph_username": "Enter your username on the selected platform",
   "lbl_email": "Email",
   "lbl_phone": "Phone",
   "ph_phone_optional": "Optional",
@@ -106,5 +106,9 @@
   "err_code_rate_limited": "Too many requests, please try again later",
   "err_code_send_failed": "Failed to send the code, please try again later",
   "err_code_store_failed": "Could not save the code, please send it again",
-  "err_crypto_unavailable": "Applications are temporarily unavailable, please contact the administrator"
+  "err_crypto_unavailable": "Applications are temporarily unavailable, please contact the administrator",
+  "err_account_not_found": "The {platform} account does not exist. Please check and try again.",
+  "err_username_not_found": "This platform account does not exist. Please check and try again.",
+  "account_check_unknown": "Unable to verify the account right now; you may still submit.",
+  "account_checking": "Checking the account…"
 }

@@ -6,13 +6,14 @@
 - 对超 TTL 未活跃的僵尸 workdir 兜底清理；
 - 对 chat / feishu / vod / history 目录做 TTL 清理（无活跃会话时删除）。
 """
-import asyncio, contextlib, fnmatch, os, re, shutil, tempfile, time
+import asyncio, contextlib, fnmatch, json, os, re, shutil, tempfile, time
 
 from src.kernel import config, db_registry
 from src.kernel.config import log, CHAT_CWD_BASE
 
 from src.kernel.session_manager import db, db_lock
 from src.domains.runtime.engine import repogit
+from src.kernel.system_trace_events import SYSTEM_TRACE_EVENT_TYPES
 
 _SWEEP_INTERVAL = int(os.environ.get("SWEEPER_INTERVAL_SECONDS", "900"))  # 15min
 
@@ -190,6 +191,16 @@ _DUAL_SIGNAL_TXT = "中断：双信号已齐（stream_ended+self_reported）但�
 _NO_TASK_TXT = "中断：running 超时无任务执行记录，且 agent_tasks 无任何关联行——疑似创建任务失败（create_direct_task/enqueue 未落行，请查服务端日志）"
 _TIMEOUT_TXT = "中断：running 超时无活跃任务执行记录（sweeper 兜底回收）"
 
+#: 系统时间线留痕事件类型（stall_observe / 人工重派写入，actor=grape-runtime）。
+#: 这类行**不携带任务**：执行归属在 payload.task_id / payload.event_seq 指向的
+#: 真实任务与原事件上，自身 seq 恒查不到 agent_tasks。因此它们必须排除在
+#: 「无任务 ⇒ 疑似创建任务失败」判死路径之外——否则创建满阈值就被改写成假原因
+#: 并置 failed（实测 runtime_retry/runtime_stalled 全部中招，而对应任务仍在跑）。
+#: 收敛由 _converge_timeline_events 按被引用任务的终态完成。
+_TIMELINE_EVENT_TYPES = SYSTEM_TRACE_EVENT_TYPES  # 唯一口径：src.kernel.system_trace_events
+_TIMELINE_REF_TXT = ("时间线留痕（非执行事件）：关联任务 {tid} 终态 {st}；"
+                     "本行只记录重派/停摆/阻塞诊断，执行结果看该任务与原事件。")
+
 # pending_self_report 任务的执行流活跃窗：主控重启会把「worker 还在跑」的 REMOTE 任务转成
 # pending_self_report（等 worker 自报），此后任务不再属于 queued/dispatched/running。
 # 事件层回收若只认这三个状态（见 sweep_stuck_events_once），就会把仍在产执行流的事件判
@@ -300,7 +311,10 @@ class _ReplicaLock:
             return True
         conn = None
         try:
-            conn = db_registry.new_connection("runtime", autocommit=True)
+            # 池外通道（pooled=False）：这条连接要跨整轮清扫持有 MySQL 命名锁，
+            # GET_LOCK 是连接级锁，若随 close() 还进池，会话以 Sleep 驻留会把锁带进
+            # 后续请求，其它副本 GET_LOCK(name, 0) 恒返回 0 → 清扫静默跳过。
+            conn = db_registry.new_connection("runtime", autocommit=True, pooled=False)
             cur = conn.cursor()
             cur.execute("SELECT GET_LOCK(?, 0)", (self.key,))
             row = cur.fetchone()
@@ -500,9 +514,28 @@ def _zombie_issue_dirs(ttl: float) -> list[str]:
     """
     out = []
     now = time.time()
+    # Issue #5044：僵尸 TTL 是「超期兜底」，绝不能碰执行态工作区。两道判据：
+    # ① 执行态租约未过期；② DB 有 dispatched/running 任务。任一命中 → 跳过。
+    try:
+        _active = _active_issue_sessions()
+    except Exception as _ae:
+        log.debug(f"sweeper zombie active-session probe skipped: {_ae}")
+        _active = None  # 探测失败 → 未知，repogit.workspace_in_flight fail-closed
+    from src.domains.runtime.engine import repogit as _rg
+
+    def _in_flight(p: str) -> bool:
+        # 与 patrol 共用同一谓词（租约 + DB 活跃集合），异常统一 fail-closed。
+        try:
+            from src.domains.runtime.engine.worktree_guard import parse_issue_workdir
+            rk, num, ag = parse_issue_workdir(p)
+            return _rg.workspace_in_flight(p, rk, num, ag, active=_active)
+        except Exception:
+            return True  # 解析/判定异常 → 保守保留
 
     def _check(p: str):
         if not os.path.isdir(p):
+            return
+        if _in_flight(p):
             return
         try:
             mtime = os.path.getmtime(p)
@@ -932,6 +965,76 @@ def _recover_stuck_events(dead: list, terminal_by_seq: dict, now_iso: str) -> in
                       f"{_bulk_seqs}: {_be}")
     return fixed
 
+
+def _converge_timeline_events(no_start_minutes: int = 10) -> int:
+    """系统时间线留痕事件按被引用任务的终态收敛（替代「无任务 ⇒ 判死」）。
+
+    留痕行（runtime_retry / runtime_stalled / runtime_blocked）自身 seq 没有
+    agent_tasks 关联，payload 里带 task_id（重派另带 event_seq）。判据：
+    - 被引用任务已终态（completed/failed/cancelled/timeout_failed）→ 留痕行镜像
+      该终态，并写明「非执行事件」；result 为空时补一句可读说明，不覆盖既有诊断正文；
+    - 被引用任务仍非终态 / payload 解析不出引用 → 保持 running，等下一轮；
+    - 任务行已不存在 → 按原事件（payload.event_seq）的终态镜像；两者都没有则保持。
+    终态口径：任务侧用 timeout_failed、事件侧用 timeout（event_store 视其为终态），
+    镜像到事件行时统一折算成 timeout，避免把任务状态词汇写进 events.status。
+    返回本轮收敛条数。
+    """
+    from datetime import datetime, timezone
+    fixed = 0
+    try:
+        now_local = datetime.now()
+        cut = (now_local - timedelta(minutes=no_start_minutes)).strftime("%Y-%m-%d %H:%M:%S")
+        ph = ",".join("?" * len(_TIMELINE_EVENT_TYPES))
+        with _sweep_cursor() as c:
+            c.execute(
+                "SELECT seq, event_type, payload, result FROM events "
+                "WHERE status IN ('pending','running') AND event_type IN (" + ph + ") "
+                "AND (started_at IS NULL OR started_at='') AND created_at < ?",
+                (*_TIMELINE_EVENT_TYPES, cut))
+            rows = c.fetchall()
+        if not rows:
+            return 0
+        _terminal = ("completed", "failed", "cancelled", "timeout", "timeout_failed")
+        now_iso = datetime.now(timezone.utc).isoformat()
+        for seq, _etype, payload, result in rows:
+            ref_task, ref_seq, st = "", 0, ""
+            try:
+                _p = json.loads(payload or "{}")
+                if isinstance(_p, dict):
+                    ref_task = str(_p.get("task_id") or "")
+                    ref_seq = int(_p.get("event_seq") or 0)
+            except Exception as _pe:  # noqa: BLE001 - 坏 payload 按无引用处理
+                log.debug(f"sweeper: timeline payload unparsable seq={seq}: {_pe}")
+            try:
+                with _sweep_cursor() as c:
+                    if ref_task:
+                        c.execute("SELECT status FROM agent_tasks WHERE id=?", (ref_task,))
+                        _r = c.fetchone()
+                        st = str((_r[0] if _r else "") or "")
+                    if not st and ref_seq:
+                        c.execute("SELECT status FROM events WHERE seq=?", (int(ref_seq),))
+                        _r = c.fetchone()
+                        st = str((_r[0] if _r else "") or "")
+                    if st not in _terminal:
+                        continue  # 真实执行还没结束 → 留痕行保持 running
+                    if st == "timeout_failed":
+                        st = "timeout"  # 任务侧词汇折算成事件侧终态
+                    _txt = result or _TIMELINE_REF_TXT.format(tid=ref_task or f"seq={ref_seq}",
+                                                              st=st)
+                    c.execute(
+                        "UPDATE events SET status=?, completed_at=?, result=? "
+                        "WHERE seq=? AND status IN ('pending','running')",
+                        (st, now_iso, _txt, seq))
+                    fixed += c.rowcount if c.rowcount and c.rowcount > 0 else 0
+            except Exception as e:  # noqa: BLE001 - 单条失败不影响整轮
+                log.warning(f"sweeper: timeline converge failed seq={seq}: {e}")
+        if fixed:
+            _commit()
+    except Exception as e:  # noqa: BLE001
+        log.warning(f"sweeper: timeline converge scan failed: {e}")
+    return fixed
+
+
 def sweep_stuck_events_once(no_start_minutes: int = 10, stale_minutes: int = 30) -> int:
     """兜底回收：running 事件超时且无 agent_tasks 活跃任务支撑 → 置 failed（防卡 running 僵尸）。
 
@@ -960,21 +1063,29 @@ def sweep_stuck_events_once(no_start_minutes: int = 10, stale_minutes: int = 30)
         no_start_cut = (now_local - timedelta(minutes=no_start_minutes)).strftime("%Y-%m-%d %H:%M:%S")
         now_utc = datetime.now(timezone.utc)
         stale_cut = (now_utc - timedelta(minutes=stale_minutes)).isoformat()
+        # 系统时间线留痕事件（重派/停摆/阻塞）先按被引用任务的终态收敛，
+        # 且不进入下面的「无活跃任务 ⇒ 判死」查询（见 _TIMELINE_EVENT_TYPES）。
+        fixed += _converge_timeline_events(no_start_minutes)
+        _tl = _TIMELINE_EVENT_TYPES
+        _tl_ph = ",".join("?" * len(_tl))
         with _sweep_cursor() as c:
             # 方案 E：入队为 pending，功能上等同旧的"未开始 running"——超时无活跃任务同样回收
             c.execute(
                 "SELECT seq FROM events WHERE status IN ('pending','running') AND "
-                "(started_at IS NULL OR started_at='') AND created_at < ?",
-                (no_start_cut,))
+                "(started_at IS NULL OR started_at='') AND created_at < ? "
+                "AND event_type NOT IN (" + _tl_ph + ")",
+                (no_start_cut, *_tl))
             seqs = [r[0] for r in c.fetchall()]
             c.execute(
                 "SELECT seq FROM events WHERE status IN ('pending','running') AND started_at != '' "
-                "AND started_at IS NOT NULL AND started_at < ?",
-                (stale_cut,))
+                "AND started_at IS NOT NULL AND started_at < ? "
+                "AND event_type NOT IN (" + _tl_ph + ")",
+                (stale_cut, *_tl))
             seqs += [r[0] for r in c.fetchall()]
         seqs = list(dict.fromkeys(seqs))
         if not seqs:
-            return 0
+            # 本轮没有别的待回收事件：已收敛的留痕事件数不能丢（只影响 cleaned 计数/日志）
+            return fixed
         ph = ",".join("?" * len(seqs))
         with _sweep_cursor() as c:
             c.execute(
@@ -1414,6 +1525,126 @@ def _mark_local_disk_pressure(state: str) -> int:
         return 0
 
 
+# ===== Issue #5370：codearts per-task 数据目录残留回收 =====
+# per-task 目录（/var/cache/codearts-tasks/<task>/cli-data）正常由任务 dispose 删除，
+# kill/重启/超时路径不触发 → 存量已出现残留；per-task 目录真正生效后会开始产生
+# opencode.db/日志/checkpoint，不清理会持续累积。这里按 mtime TTL（默认 3 天）兜底回收。
+#
+# 残留指标通路（PR #2879 第 4 轮复审 F1 整改）：worker 最小依赖不含 prometheus_client
+# （Issue #2923）、agent 进程无 /metrics 端点——进程内 Gauge 在真实拓扑永不暴露。
+# 现改为 #4445（tmp janitor）同型：最近一轮扫描值存进程内快照，经
+# state_db_maintenance 心跳指标快照随 /api/runtime/heartbeat 上报，控制面落
+# runtime_credentials.codearts_tasks_residual_*（迁移 202612030001），
+# insight 按 host 采样转 grape_node_codearts_tasks_residual_*{host} 序列
+# （告警 GrapeCodeartsTasksResidualHigh 用该序列）。
+#
+# 最近一轮扫描结果（worker 端唯一真源；单测/巡检可直接读）
+_codearts_residual_snapshot = {"codearts_tasks_residual_dirs": 0,
+                               "codearts_tasks_residual_bytes": 0}
+
+
+def codearts_tasks_metrics_snapshot() -> dict:
+    """最近一轮 codearts per-task 目录残留快照（目录数 / 字节数）。"""
+    return dict(_codearts_residual_snapshot)
+
+
+def _codearts_tasks_base() -> str:
+    """codearts per-task 数据根目录（CODEARTS_TASKS_DIR，默认 /var/cache/codearts-tasks）。"""
+    return (os.environ.get("CODEARTS_TASKS_DIR") or "").strip() or "/var/cache/codearts-tasks"
+
+
+def _codearts_dir_size(path: str) -> int:
+    """目录体积统计（PR #2879 QA CS1-01：从 _sweep_codearts_task_dirs 抽出）。
+
+    统计失败返回 0——体积只影响指标，不影响回收决策。
+    """
+    try:
+        return int(_tmp_janitor_size(path))
+    except Exception:  # noqa: BLE001 - 体积统计失败不影响回收
+        return 0
+
+
+def _reclaim_codearts_dir(path: str, ttl: float, now: float) -> bool:
+    """回收单个 per-task 目录（PR #2879 QA CS1-01：从 _sweep_codearts_task_dirs 抽出）。
+
+    mtime 未超 TTL / 删除失败 → False（保留计残留）；删除成功 → True。
+    """
+    import shutil as _shutil
+    try:
+        if now - os.path.getmtime(path) < ttl:
+            return False
+        _shutil.rmtree(path, ignore_errors=True)
+        if os.path.exists(path):
+            log.warning(f"sweeper codearts task dir not fully removed: {path}")
+            return False
+    except Exception as e:  # noqa: BLE001 - 单目录失败不影响其它目录
+        log.warning(f"sweeper codearts task dir cleanup failed {path}: {e}")
+        return False
+    return True
+
+
+def _sweep_codearts_task_dirs(now: float | None = None, roots=None, probe=None) -> int:
+    """Issue #5370：回收 CODEARTS_TASKS_DIR 下超过 TTL 的 per-task 数据目录。
+
+    - TTL：``SWEEPER_CODEARTS_TASKS_TTL_DAYS``（默认 3 天，与 ``SWEEPER_ZOMBIE_TTL_DAYS``
+      同量级），按目录 mtime 判定——活跃任务持续写盘会刷新 mtime，不会误删；
+    - 活跃豁免：目录名 ∈ queued/dispatched/running 的 task_id → 跳过（长时间不写盘的
+      活跃任务也不会被回收）；
+    - 活跃探测真故障（连接/权限/锁）→ 本轮只统计不删除（fail-closed，宁漏删不误删）；
+    - 只处理真实目录：符号链接不跟随、不删除；非目录条目不动；
+    - ``roots`` / ``now`` / ``probe`` 可注入便于单测（与 ``_sweep_opencode_tmpdirs`` 同款）；
+    - 每轮刷新进程内快照（``codearts_tasks_metrics_snapshot()``，随心跳上报，见
+      模块头注释的 #4445 同型通路）。
+
+    Returns:
+        本轮删除的目录数。
+    """
+    ttl_days = _sweeper_env_int("SWEEPER_CODEARTS_TASKS_TTL_DAYS", 3, minimum=1)
+    ttl = ttl_days * 86400
+    _now = time.time() if now is None else float(now)
+    bases = list(roots) if roots is not None else [_codearts_tasks_base()]
+    _lookup_ok, active = probe if probe is not None else _query_active_task_ids()
+    cleaned = 0
+    residual_dirs = 0
+    residual_bytes = 0
+    for base in bases:
+        if not os.path.isdir(base):
+            continue
+        try:
+            names = sorted(os.listdir(base))
+        except OSError as e:
+            log.warning(f"sweeper codearts tasks scan failed {base}: {e}")
+            continue
+        for name in names:
+            path = os.path.join(base, name)
+            try:
+                if os.path.islink(path) or not os.path.isdir(path):
+                    continue
+            except OSError:
+                continue
+            size = _codearts_dir_size(path)
+            # PR #2856 QA Optional：活跃任务目录不计入 residual 残留指标——
+            # 告警语义是「残留」（应被回收的堆积），活跃目录属正常在场，计入会让
+            # 忙节点提前触达 >50 目录 / >20GiB 阈值。探测故障（_lookup_ok=False）
+            # 无法区分活跃与否，保持计入（fail-closed：查不到 ≠ 没有活跃任务）。
+            if _lookup_ok and name in active:
+                continue
+            residual_dirs += 1
+            residual_bytes += size
+            if not _lookup_ok:
+                continue
+            if _reclaim_codearts_dir(path, ttl, _now):
+                cleaned += 1
+                residual_dirs -= 1
+                residual_bytes -= size
+    _codearts_residual_snapshot["codearts_tasks_residual_dirs"] = residual_dirs
+    _codearts_residual_snapshot["codearts_tasks_residual_bytes"] = residual_bytes
+    if cleaned or residual_dirs:
+        log.info(f"sweeper: codearts task dirs reclaimed={cleaned} "
+                 f"residual={residual_dirs} bytes={residual_bytes} ttl={ttl_days}d")
+    return cleaned
+
+
 def sweep_disk_retention_once() -> dict:
     """一轮 bundle/构建缓存回收；失败即摘流，成功即恢复。
 
@@ -1429,6 +1660,12 @@ def sweep_disk_retention_once() -> dict:
         except Exception as e:  # noqa: BLE001 - 单类失败不影响另一类，但要摘流
             failed += 1
             log.warning(f"sweeper {name} retention failed: {e}")
+    # Issue #5370：codearts per-task 目录 TTL 回收（本节点每轮照跑）。失败只告警，
+    # 计入 cleaned，不计入 failed——第三方目录清理失败不得把节点摘流（cleanup_failed）。
+    try:
+        cleaned += _sweep_codearts_task_dirs()
+    except Exception as e:  # noqa: BLE001
+        log.warning(f"sweeper codearts tasks sweep failed: {e}")
     state = "cleanup_failed" if failed else ""
     try:
         _mark_local_disk_pressure(state)

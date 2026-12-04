@@ -513,7 +513,10 @@ if (-not (Test-Path $VenvPip) -or -not (_VenvPipOk)) {
 # Windows 装机后任务链路 `stream failed: No module named 'fastapi'`（实测 11-19 21:36/21:38）。
 # Issue #3874: add pyyaml — worker-side engine_model prefers it for hermes config.yaml;
 # without it the bundled offline install misses a declared worker dependency.
-$workerDeps = @("aiohttp", "bcrypt", "click", "httpx", "cubesandbox", "requests", "cryptography", "fastapi", "pyyaml")
+# Issue #2092: add pymysql — src/kernel/mysql_compat.py imports it at module level and
+# ships in the worker package; the task path also reaches the mgmt public face
+# (controller domain DB) so a missing pymysql fails the task stream on packed workers.
+$workerDeps = @("aiohttp", "bcrypt", "click", "httpx", "cubesandbox", "requests", "cryptography", "fastapi", "pyyaml", "pymysql", "dbutils")
 $pyprojectFile = Join-Path $Dir "pyproject.toml"
 if (Test-Path $pyprojectFile) {
     $pipIndex = $env:PIP_INDEX_URL
@@ -592,6 +595,7 @@ RUNTIME_DEVICE_NAME=$Device
 RUNTIME_MAX_CONCURRENT_TASKS=20
 RUNTIME_POLL_INTERVAL=3
 RUNTIME_HEARTBEAT_INTERVAL=15
+# GRAPE_MODEL_CHECK_DISABLED=1  # emergency: skip install-time model check (hermes engine only; skip is always logged explicitly)
 "@
 
 if ($preservedKeys.Count -gt 0) {
@@ -680,6 +684,23 @@ if (-not (Test-Path $canonicalAgent)) {
 # Issue #3874: model config validation is non-blocking. "Cannot validate" (missing
 # pyyaml / unsupported config structure / gateway unreachable) must not abort the
 # install. --SkipEngineCheck skips the check entirely and only registers opencode.
+# Issue #4526 复审 Minor：安装期逃生门也从 runtime.env 取值（与 sh 侧 read_env_flag 同口径）。
+# 此前 ps1 只认进程环境 / -SkipEngineCheck，模板里 `# GRAPE_MODEL_CHECK_DISABLED=1` 启用后
+# 安装期不生效——用户以为写进 runtime.env 就管用，实际只有 worker 进程（会 source）生效。
+if (-not $env:GRAPE_MODEL_CHECK_DISABLED -and (Test-Path $EnvFile)) {
+    $_flagLine = Get-Content $EnvFile -ErrorAction SilentlyContinue |
+        Where-Object { $_ -match '^\s*(export\s+)?GRAPE_MODEL_CHECK_DISABLED\s*=' } |
+        Select-Object -Last 1
+    if ($_flagLine) {
+        # 先剥 `#` 起的行内注释，再剥引号/空白（CRLF 的 runtime.env 一并去掉）
+        $_flagVal = ($_flagLine -replace '^\s*(export\s+)?GRAPE_MODEL_CHECK_DISABLED\s*=', '') -replace '#.*$', ''
+        $_flagVal = $_flagVal.Trim().Trim('"').Trim("'")
+        if ($_flagVal) {
+            $env:GRAPE_MODEL_CHECK_DISABLED = $_flagVal
+            Log "Model check escape hatch picked up from $EnvFile (GRAPE_MODEL_CHECK_DISABLED=$_flagVal)"
+        }
+    }
+}
 $_hermes_home = if ($env:HERMES_HOME) { $env:HERMES_HOME } else { "$HOME\.hermes" }
 if ($SkipEngineCheck) {
     Log "Skipping hermes model config validation (-SkipEngineCheck); only registering opencode"
@@ -697,7 +718,7 @@ if ($SkipEngineCheck) {
         Pop-Location
     }
     if ($_gate_exit -ne 0) {
-        Log "Warning: hermes model config validation FAILED: model name(s) not in gateway /v1/models (non-blocking, install continues; fix config.yaml or switch key, or re-run with -SkipEngineCheck; see docs/deployment/model-gateway-alignment.md)"
+        Log "Warning: hermes model config validation FAILED: model name(s) not in gateway /v1/models (non-blocking, install continues; hermes engine only - other engines and the code upgrade are NOT affected; fix config.yaml or switch key, or re-run with -SkipEngineCheck, or set GRAPE_MODEL_CHECK_DISABLED=1 as explicit escape hatch; see docs/deployment/model-gateway-alignment.md in the install dir)"
     } else {
         Log "hermes model config validation passed"
     }

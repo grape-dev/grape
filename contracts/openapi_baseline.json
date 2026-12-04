@@ -1,7 +1,7 @@
 {
-  "contract_version": "2.3.0",
-  "endpoint_count": 413,
-  "min_endpoint_count": 371,
+  "contract_version": "2.3.1a1",
+  "endpoint_count": 421,
+  "min_endpoint_count": 378,
   "groups": [
     "a2a",
     "agents",
@@ -36,8 +36,10 @@
     "skills",
     "takeover",
     "task",
-    "tasks"
+    "tasks",
+    "track",
+    "version"
   ],
-  "change_reason": "Issue #4962: DELETE /api/repos/favorite allows removing a favorite whose repo is no longer visible",
-  "source_commit": "9d065d63c9"
+  "change_reason": "merge origin/dev: 保留 org 升级端点 /api/orgs/{org_id}/provision/upgrade，端点 420→421",
+  "source_commit": "fc538a5a28"
 }

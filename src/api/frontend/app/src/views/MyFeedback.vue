@@ -58,14 +58,14 @@
     </AGCard>
 
     <div v-if="totalPages > 1" class="myfb__pager">
-      <span>{{ t('page_info', { cur: page + 1, total: totalPages }) }}</span>
-      <AGButton variant="plain" size="sm" :disabled="page <= 0" @click="turn(page - 1)">
+      <span>{{ t('page_info', { cur: page, total: totalPages }) }}</span>
+      <AGButton variant="plain" size="sm" :disabled="page <= 1" @click="turn(page - 1)">
         {{ t('prev_page') }}
       </AGButton>
       <AGButton
         variant="plain"
         size="sm"
-        :disabled="page >= totalPages - 1"
+        :disabled="page >= totalPages"
         @click="turn(page + 1)"
       >
         {{ t('next_page') }}
@@ -81,7 +81,7 @@ const G = globalThis
 import AGCard from '@/components/ui/AGCard.vue'
 import AGButton from '@/components/ui/AGButton.vue'
 
-const page = ref(0)
+const page = ref(1)
 const size = 10
 const items = ref([])
 const total = ref(0)

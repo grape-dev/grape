@@ -2186,7 +2186,9 @@ _ANY_QUERIES: dict[str, str] = {
         "pr_comment_endpoint, "
         "pr_labels_via_issues, workflows_write, legacy_token_symbol, pat_create_url, "
         "token_storage_field, webhook_token_field, bot_username, bot_token_status, "
-        "bot_checked_at, owner_fallback, download_base, user_images_base, brand_color, ca_bundle "
+        "bot_checked_at, owner_fallback, download_base, user_images_base, brand_color, ca_bundle, "
+        "webhook_action_map, webhook_body_paths, webhook_content_key_paths, "
+        "webhook_redact_keys, webhook_object_family_paths "
         "FROM grape_t_repo_platforms WHERE enabled=1 ORDER BY provider"),
     "repo_platform_cards_all": (
         "SELECT provider, name, dialect, host, api_base, api_auth, webhook_path, event_header, "
@@ -2195,7 +2197,9 @@ _ANY_QUERIES: dict[str, str] = {
         "pr_comment_endpoint, "
         "pr_labels_via_issues, workflows_write, legacy_token_symbol, pat_create_url, "
         "token_storage_field, webhook_token_field, bot_username, bot_token_status, "
-        "bot_checked_at, owner_fallback, download_base, user_images_base, brand_color, ca_bundle "
+        "bot_checked_at, owner_fallback, download_base, user_images_base, brand_color, ca_bundle, "
+        "webhook_action_map, webhook_body_paths, webhook_content_key_paths, "
+        "webhook_redact_keys, webhook_object_family_paths "
         "FROM grape_t_repo_platforms ORDER BY provider"),
     "repo_platform_bot_status_set": (
         "UPDATE grape_t_repo_platforms SET bot_token_status=?, bot_checked_at=?, updated_at=? "
@@ -2742,6 +2746,10 @@ _ANY_QUERIES: dict[str, str] = {
         "VALUES (?,?,?,?,?,?,?,?,?,?)"),
     "outbound_ledger_purge_before": (
         "DELETE FROM outbound_content_ledger WHERE created_at < ?"),
+    # Issue #4965：owner 受控清除自循环标记时按事件坐标删除对应台账命中行。
+    "outbound_ledger_delete_by_cid": (
+        "DELETE FROM outbound_content_ledger WHERE provider=? AND repo_key=? "
+        "AND content_type=? AND content_id=?"),
     "outbound_ledger_exists_edit": (
         "SELECT 1 FROM outbound_content_ledger WHERE provider=? AND repo_key=? "
         "AND content_type=? AND content_id=? AND content_hash=? LIMIT 1"),
@@ -2754,6 +2762,12 @@ _ANY_QUERIES: dict[str, str] = {
     "outbound_ledger_row_by_hash": (
         "SELECT content_id FROM outbound_content_ledger WHERE provider=? "
         "AND content_hash=? AND repo_key=? LIMIT 1"),
+    # 端到端全 AI：PR 代发台账的 origin_task 即「建这条 PR 的任务」——供 merge 端点判定
+    # 「同任务自审自合」（PR 由本任务创建 → 本任务不得合并）。老台账行 origin_task 为空，
+    # 调用方按「无记录」处理（fail-open + 告警），不追溯存量。
+    "outbound_ledger_origin_task": (
+        "SELECT origin_task FROM outbound_content_ledger WHERE provider=? AND repo_key=? "
+        "AND content_type=? AND content_id=? LIMIT 1"),
     # ── 反馈状态联动（api/feedback_status.py；user_feedback 归 mgmt）───────────
     # 原实现在 api 进程主库直发 SQL：三库拓扑下 user_feedback 在 mgmt 库（视图 0）→
     # 1146 被两处顶层 except 吞成「0 条更新」，反馈状态联动（#673）整体静默失效。
@@ -3027,6 +3041,8 @@ _PLATFORM_CARD_COLUMNS = (
     "pat_create_url", "token_storage_field", "webhook_token_field", "bot_username",
     "bot_token_status", "bot_checked_at", "owner_fallback", "download_base",
     "user_images_base", "brand_color", "ca_bundle",
+    "webhook_action_map", "webhook_body_paths", "webhook_content_key_paths",
+    "webhook_redact_keys", "webhook_object_family_paths",
 )
 
 
@@ -3737,6 +3753,14 @@ def sandbox_provider_credential_ids(provider_ids) -> dict:
         return {r[0]: (r[1] or 0) for r in c.fetchall()}
 
 
+def sandbox_providers_all() -> list[tuple]:
+    """(id, platform, max_sandboxes) —— 全部启用 Provider（看板展示 active/max）。"""
+    with db_registry.cursor("mgmt") as c:
+        c.execute("SELECT id, platform, max_sandboxes FROM grape_t_sandbox_provider_config "
+                  "WHERE enabled=1")
+        return [tuple(r) for r in c.fetchall()]
+
+
 def sandbox_provider_platform(provider_id: str) -> str:
     """provider 的 platform 键（沙箱杀灭时用来查后端工厂）。"""
     with db_registry.cursor("mgmt") as c:
@@ -3946,12 +3970,53 @@ def sandbox_provider_owned_by(provider_id: str, credential_id: int) -> bool:
         return c.fetchone() is not None
 
 
-def sandbox_provider_max_sandboxes(provider_id: str) -> int:
-    """provider 允许的最大沙箱数（缺行返回 0）。"""
+def sandbox_provider_capacity_config(provider_id: str) -> dict:
+    """provider 容量配置（Issue #4814 唯一口径）：``{max, enabled, configured}``。
+
+    缺行 → ``{"max": 0, "enabled": False, "configured": False}``。认领准入容量闸、
+    容量看板、``active-sandboxes`` 流控接口三处**必须**经本函数取 max/enabled，
+    禁止各自写 `max_sandboxes or 10` / 只取 `enabled=1` 行等分叉口径
+    （缺行在准入侧是 fail-open，不能被观测侧画成「满」或「未配置的 10」）。
+    """
+    pid = str(provider_id or "").strip()
+    if not pid:
+        return {"max": 0, "enabled": False, "configured": False}
     with db_registry.cursor("mgmt") as c:
-        c.execute("SELECT max_sandboxes FROM grape_t_sandbox_provider_config WHERE id=%s", (provider_id,))
+        # 占位符用 ?：mgmt 域无自有 DSN 时 cursor("mgmt") 回落进程主库，SQLite 后端
+        # 是裸 sqlite3 游标（%s 直接 OperationalError → 容量闸读 max 恒 fail-open）；
+        # MySQL 侧由 mysql_compat / _CompatCursor 统一翻译，两拓扑同构。
+        c.execute("SELECT max_sandboxes, enabled FROM grape_t_sandbox_provider_config "
+                  "WHERE id=?", (pid,))
         row = c.fetchone()
-        return int((row or [0])[0] or 0)
+    if not row:
+        return {"max": 0, "enabled": False, "configured": False}
+    return {"max": int((row[0] if row[0] is not None else 0) or 0),
+            "enabled": bool(row[1] if row[1] is not None else 1),
+            "configured": True}
+
+
+def sandbox_provider_max_sandboxes(provider_id: str) -> int:
+    """provider 允许的最大沙箱数（缺行 / 未启用返回 0 → 认领侧 fail-open）。"""
+    cfg = sandbox_provider_capacity_config(provider_id)
+    return int(cfg["max"]) if cfg["enabled"] else 0
+
+
+def sandbox_provider_capacity_rows(provider_ids=None) -> list[tuple]:
+    """容量看板用：(id, platform, max_sandboxes)——enabled provider 行（Issue #4814 D）。
+
+    ``provider_ids`` 为空 → 全量 enabled 行（运营看板）；给了列表 → 只取这些 id
+    （调用方已按凭据/权限圈定范围，本函数不再做归属校验）。
+    """
+    keys = [str(x) for x in (provider_ids or []) if str(x or "").strip()]
+    with db_registry.cursor("mgmt") as c:
+        if keys:
+            ph = ",".join(["?"] * len(keys))
+            c.execute("SELECT id, platform, max_sandboxes FROM grape_t_sandbox_provider_config "
+                      f"WHERE enabled=1 AND id IN ({ph})", tuple(keys))
+        else:
+            c.execute("SELECT id, platform, max_sandboxes FROM grape_t_sandbox_provider_config "
+                      "WHERE enabled=1 ORDER BY platform, id")
+        return [(r[0], r[1] or "", int(r[2] or 0)) for r in (c.fetchall() or [])]
 
 
 def sandbox_template_candidates(engine_like: str) -> list[tuple]:
@@ -4112,6 +4177,16 @@ def purge_outbound_ledger_before(cutoff: str) -> int:
     return exec_any("outbound_ledger_purge_before", (cutoff,))
 
 
+def delete_outbound_ledger_by_cid(provider: str, repo_key: str, content_type: str,
+                                  content_id: str) -> int:
+    """Issue #4965：按事件坐标删除代发台账命中行（owner 受控清除自循环标记用）。
+
+    只删精确 (provider, repo_key, content_type, content_id) 一行/多行，不做范围清除。
+    """
+    return exec_any("outbound_ledger_delete_by_cid",
+                    (provider, repo_key, content_type, content_id))
+
+
 def outbound_ledger_has_edit(provider: str, repo_key: str, content_type: str,
                              content_id: str, content_hash: str) -> bool:
     """issue_edit 回声判定：ID（issue 编号，共享键）+ 指纹双命中才算命中。"""
@@ -4134,6 +4209,20 @@ def outbound_ledger_has_id(provider: str, repo_key: str, content_type: str,
     row = read_one_any("outbound_ledger_exists_id",
                        (provider, repo_key, content_type, content_id))
     return bool(row)
+
+
+def outbound_ledger_origin_task(provider: str, repo_key: str, content_type: str,
+                                content_id: str) -> str:
+    """取该代发内容由哪个任务创建（origin_task）；无行或旧台账空列返回空串。
+
+    端到端全 AI：merge 端点用它判定「同任务自审自合」（自己建的 PR 不得自己合）。
+    查无记录返回空串 = 存量/外部 PR，调用方按 fail-open + 告警处理，不做拦截。
+    """
+    row = read_one_any("outbound_ledger_origin_task",
+                       (provider, repo_key, content_type, content_id))
+    if not row:
+        return ""
+    return str(row[0] or "")
 
 
 def outbound_ledger_row_by_hash(provider: str, content_hash: str, repo_key: str):

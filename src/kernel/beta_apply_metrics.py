@@ -39,6 +39,7 @@ SEND_CODE_RESULTS = (
 SUBMIT_RESULTS = (
     "ok",                     # 已转发 Admin Console（含未配邮箱时直接提交）
     "reason_required",        # 申请理由为空（Issue #4961，400 且不转发）
+    "username_not_found",     # 平台账号不存在（Issue #5297，400 且不转发/不留痕）
     "code_invalid",           # 验证码不正确/为空
     "rate_limited",           # 提交频率闸
     "forward_failed",         # 转发失败或上游业务拒绝（不烧码、不留痕）
@@ -54,11 +55,20 @@ SYNC_ACTIONS = (
     "failed",     # 异常
 )
 
+CHECK_RESULTS = (
+    "found",          # 平台账号存在
+    "not_found",      # 平台明确不存在（404/410）
+    "unknown",        # 无端点 / 超时 / 上游 5xx / 429 → fail-open
+    "rate_limited",   # 探测频率闸拦截（本端点 429）
+    "invalid",        # 参数缺失（accountType/accountName 为空）
+)
+
 # ===== 收集器（install 前为 None，调用点全部 no-op）=====
 
 _SEND_CODE: Any = None
 _SUBMIT: Any = None
 _SYNC: Any = None
+_CHECK: Any = None
 _INSTALL_REGISTRY: Any = None
 
 
@@ -69,7 +79,7 @@ def install(registry: Any) -> None:
     换一个 registry（测试里常见）则重新绑定，避免旧 registry 的计数继续被读到
     （与 ``claim_metrics.install`` 同口径）。
     """
-    global _SEND_CODE, _SUBMIT, _SYNC, _INSTALL_REGISTRY
+    global _SEND_CODE, _SUBMIT, _SYNC, _CHECK, _INSTALL_REGISTRY
     from prometheus_client import Counter
 
     if _INSTALL_REGISTRY is registry and _SEND_CODE is not None:
@@ -93,11 +103,20 @@ def install(registry: Any) -> None:
             ["action", "reason"],
             registry=registry,
         )
+        # A13（PR #2840 审查）：匿名存在性探测是账号安全敏感判定的输入闸，
+        # 命中率直接决定「这道闸是否误伤真实用户」，只落日志同样等于不可观测。
+        _new_check = Counter(
+            "grape_beta_apply_check_total",
+            "Beta apply account existence checks by result (Issue #5297).",
+            ["result"],
+            registry=registry,
+        )
     except ValueError:  # pragma: no cover - 同一 registry 重复注册（幂等）
         return
     _SEND_CODE = _new_send_code
     _SUBMIT = _new_submit
     _SYNC = _new_sync
+    _CHECK = _new_check
     _INSTALL_REGISTRY = registry
 
 
@@ -118,6 +137,11 @@ def record_send_code(result: str) -> None:
 def record_submit(result: str) -> None:
     """记一次申请提交结果（result 取 ``SUBMIT_RESULTS`` 之一）。"""
     _inc(_SUBMIT, result=str(result or "failed"))
+
+
+def record_check(result: str) -> None:
+    """记一次匿名账号存在性探测结果（result 取 ``CHECK_RESULTS`` 之一）。"""
+    _inc(_CHECK, result=str(result or "unknown"))
 
 
 def record_sync(action: str, reason: str = "") -> None:

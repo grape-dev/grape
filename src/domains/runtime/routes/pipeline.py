@@ -475,12 +475,19 @@ def _get_issue_pipeline(repo_key: str, issue_id: str, events: list,
         "duration": round(total_duration, 1) if total_duration > 0 else None,
         "parent_issue_id": parent_issue_id,
     }
-    attach_stall_state(_out, issue_events, stage, (_st.get("status") if _st else "") or "",
-                       confirm_minutes=confirm_minutes)
+    # Issue #5361：同一响应内顶层停滞与 observability 必须共用同一组终态入参
+    # （stage + task_status + Issue 原生 state），否则 task_status 终态 / VCS closed
+    # 但 stage 非终态时两处口径仍会分叉（QA P2）。
+    _issue_native_state = (_st.get("status") if _st else "") or ""
+    attach_stall_state(_out, issue_events, stage, _issue_native_state,
+                       confirm_minutes=confirm_minutes, issue_state=_issue_native_state)
     # Issue #4412：阻塞原因 / 阶段链 / 最后有效进展 / 心跳（无需询问 Agent 即可见）。
     try:
         from src.api.pipeline_status import attach_observability
-        attach_observability(_out, [repo_key], issue_events)
+        # Issue #5361：终态前置门与顶层停滞判定同口径（补齐 task_status/issue_state）。
+        attach_observability(_out, [repo_key], issue_events,
+                             issue_state=_issue_native_state, stage=stage,
+                             task_status=_issue_native_state)
     except Exception as _obe:
         log.warning(f"issue pipeline observability attach failed: {_obe}")
     return _out
@@ -595,6 +602,19 @@ def _pipeline_window(repo_keys: list, scene_filter: str, need: int):
     return ordered, total, failed
 
 
+def _attach_trace_origins(db, db_lock, events) -> None:
+    """给系统留痕事件回填原事件 seq 与留痕标记（原地修改，只写展示字段）。
+
+    装配与解析都收在 `pipeline_status.attach_trace_origins_for`：三条读路径
+    （仓库流水线 / 需求详情 / 事件详情）共用一份实现，这里只做一行接线。
+    """
+    if not events:
+        return
+    from src.api.pipeline_status import attach_trace_origins_for
+
+    attach_trace_origins_for(db, db_lock, events)
+
+
 @router.get("/{owner}/{repo}", operation_id="pipeline_get", summary="Repository pipeline roadmap", description="Repository pipeline roadmap (stage/nodes/events) for the current user. Issue #542: `history_limit` (default 50) caps the returned history items (most recent first); `history_total` carries the untruncated count. Issue #1077-S: optional `scene_id` scopes the whole response (active/history/stats/history_total) to one scene, so the scene detail page is no longer limited by the repo-wide recent window.")
 def get_pipeline(owner: str, repo: str,
                  history_limit: int = Query(50, ge=1, le=500, description="history 截断条数（最近优先），默认 50"),
@@ -693,6 +713,11 @@ def get_pipeline(owner: str, repo: str,
          "failed_node": (r[13] or "") if len(r) > 13 else ""}
         for r in rows
     ]
+
+    # 系统留痕事件（重派/停滞/阻塞）不是执行载体：给前端补上它指向的原事件 seq，
+    # 并把「被重派次数」回填到原事件上，让需求时间线把它们折叠成原事件的一条
+    # 备注，而不是当成一个「没有引擎」的事件平铺展示（用户投诉的误读形态）。
+    _attach_trace_origins(db, db_lock, events)
 
     issue_ids = (_win_ids if _pushdown_ok else list(dict.fromkeys(e["issue_id"] for e in events if e["issue_id"])))
 

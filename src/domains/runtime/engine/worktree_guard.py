@@ -431,6 +431,10 @@ RESET_ARCHIVE_DIRNAME = os.path.join(".grape", "archive")
 BUNDLE_NAME = "worktree.bundle"
 MANIFEST_NAME = "manifest.json"
 UNTRACKED_SNAPSHOT_DIR = "untracked"
+# Issue #5044：平台物化目录（.skills 等）被 .gitignore 忽略，git 证据链看不到；
+# 归档时额外做文件系统级快照，归档不完整即拒绝删除。
+PLATFORM_SNAPSHOT_DIR = "platform"
+PLATFORM_MATERIALIZED_DIRS = (".skills", ".project-info", ".knowledge", ".org-context")
 DIRTY_PATCH_NAME = "dirty.patch"
 
 # 脏检测白名单：平台物化的轻文件与凭据辅助脚本不是「待保全改动」，不触发归档
@@ -859,6 +863,34 @@ def _snapshot_untracked(wt_dir: str, archive_dir: str, untracked: list,
     return copied, skipped, excluded
 
 
+def _snapshot_platform_assets(wt_dir: str, archive_dir: str) -> tuple:
+    """Issue #5044：快照 `.skills` 等被 .gitignore 忽略的平台物化目录。
+
+    返回 (entries, error)：entries=[{"name","files"}]；error 非空 = 快照不完整，
+    调用方必须置 ok=False 拒绝删除（宁可残留，不可丢 .skills 与未跟踪改动）。
+    """
+    names = [d for d in PLATFORM_MATERIALIZED_DIRS
+             if os.path.isdir(os.path.join(wt_dir, d))]
+    if not names:
+        return [], ""
+    dst_root = os.path.join(archive_dir, PLATFORM_SNAPSHOT_DIR)
+    entries = []
+    try:
+        _ensure_private_dir(dst_root)
+        for name in names:
+            src = os.path.join(wt_dir, name)
+            dst = os.path.join(dst_root, name)
+            # symlinks=True：保留链接本身而不跟随，避免把工作区外内容拷入归档
+            # （与 repogit.archive_workspace_platform_assets 同一策略）
+            shutil.copytree(src, dst, symlinks=True)
+            count = sum(len(files) for _r, _d, files in os.walk(dst))
+            entries.append({"name": name, "files": count})
+        return entries, ""
+    except Exception as e:
+        log.warning(f"worktree reset guard: platform snapshot failed {wt_dir}: {e}")
+        return [], f"platform asset snapshot failed: {e}"
+
+
 def _build_reset_record(risk: dict, repo_key: str, issue_num, agent_type: str,
                         bundle_path: str, dirty_patch: str,
                         snap_files: list, snap_skipped: list, archived_at: str,
@@ -928,9 +960,20 @@ def _archive_worktree_before_reset_impl(wt_dir: str, repo_key: str, issue_num,
         return res
     risk = collect_reset_risk(wt_dir, token=token, base_branch=base_branch,
                               repo_key=repo_key)
-    res["risk"] = risk["risk"]
-    if not risk["risk"]:
+    # Issue #5044：.skills/.project-info/.knowledge/.org-context 被
+    # _ARTIFACT_DIR_PREFIXES 排除在 git 风险之外，tracked 干净且无未推送提交的
+    # 闲置工作区会在此被误判「无内容可丢」。平台物化目录存在即必须纳入风险，
+    # 走归档快照，否则僵尸 TTL / 终态清理会无快照 rmtree 掉 .skills。
+    _plat_present = [d for d in PLATFORM_MATERIALIZED_DIRS
+                     if os.path.isdir(os.path.join(wt_dir, d))]
+    res["risk"] = bool(risk["risk"] or _plat_present)
+    if not res["risk"]:
         return res
+    if not risk["risk"]:
+        # 仅平台物化目录需保全：git 证据链无内容，补齐 risk 语义后继续归档。
+        risk = dict(risk)
+        risk["risk"] = True
+        risk["platform_assets_only"] = True
     if risk.get("scan_failed"):
         # 工作区扫描失败（index.lock/索引损坏/超时/权限/守卫异常）：dirty/
         # untracked 清单不可枚举，bundle 只含已提交对象、归档无从保全未提交
@@ -994,10 +1037,19 @@ def _archive_worktree_before_reset_impl(wt_dir: str, repo_key: str, issue_num,
     snap_files, snap_skipped, snap_excluded = _snapshot_untracked(
         wt_dir, archive_dir, risk["untracked"],
         overflow=risk.get("untracked_overflow") or 0)
+    plat_entries, plat_err = _snapshot_platform_assets(wt_dir, archive_dir)
+    if plat_err:
+        res.update({"ok": False, "archive_dir": archive_dir,
+                    "bundle_path": bundle_path, "error": plat_err})
+        log.warning(f"worktree reset guard: platform snapshot incomplete {repo_key} "
+                    f"issue={issue_num} agent={agent_type} -> refuse reset")
+        return res
     record = _build_reset_record(risk, repo_key, issue_num, agent_type,
                                  bundle_path, dirty_patch, snap_files, snap_skipped,
                                  archived_at, reason, task_id,
                                  snap_excluded=snap_excluded)
+    record["platform_assets"] = plat_entries
+    record["platform_snapshot"] = PLATFORM_SNAPSHOT_DIR if plat_entries else ""
     manifest_path = os.path.join(archive_dir, MANIFEST_NAME)
     if not _atomic_json_write(manifest_path, record):
         res["ok"] = False
@@ -1299,6 +1351,37 @@ def guard_issue_workdir_removal(path: str, reason: str = "zombie_ttl",
         return False
 
 
+def restore_platform_assets(archive_dir: str, wt_dir: str) -> dict:
+    """Issue #5044：从归档目录的 platform/ 快照恢复 .skills 等物化目录。
+
+    返回 {"ok": bool, "restored": [...], "error": str}；快照缺失/复制失败 → ok=False。
+    """
+    out = {"ok": False, "restored": [], "error": ""}
+    try:
+        src_root = os.path.join(archive_dir, PLATFORM_SNAPSHOT_DIR)
+        if not archive_dir or not os.path.isdir(src_root) or not os.path.isdir(wt_dir):
+            out["error"] = "platform snapshot or target dir missing"
+            return out
+        names = [n for n in PLATFORM_MATERIALIZED_DIRS
+                 if os.path.isdir(os.path.join(src_root, n))]
+        if not names:
+            out["error"] = "platform snapshot empty"
+            return out
+        for name in names:
+            shutil.copytree(os.path.join(src_root, name),
+                            os.path.join(wt_dir, name),
+                            symlinks=True, dirs_exist_ok=True)
+            out["restored"].append(name)
+        out["ok"] = True
+        log.info(f"worktree reset guard: platform assets restored {archive_dir} -> "
+                 f"{wt_dir} (dirs={', '.join(out['restored'])})")
+        return out
+    except Exception as e:
+        out["error"] = str(e)
+        log.warning(f"worktree reset guard: platform restore failed {archive_dir}: {e}")
+        return out
+
+
 def mark_worktree_restored(repo_key: str, issue_num, agent_type: str,
                            head: str = "", bundle_path: str = "",
                            source: str = "bundle") -> bool:
@@ -1327,6 +1410,30 @@ def mark_worktree_restored(repo_key: str, issue_num, agent_type: str,
         return False
     log.info(f"worktree reset guard: worktree auto-restored ({rec['auto_restored_source']}) "
              f"(repo={repo_key} issue={issue_num} agent={agent_type} head={head[:12]})")
+    return True
+
+
+def mark_platform_assets_restored(repo_key: str, issue_num, agent_type: str,
+                                  dirs: list, snapshot: str = "") -> bool:
+    """Issue #5044：把「已从快照恢复平台物化目录」写回最新重置记录。
+
+    恢复发生在 ensure_issue_worktree 重建工作区之后；写回记录让下一轮可区分
+    「.skills 已找回」与「仍未找回」，并提供审计依据。失败仅告警。
+    """
+    from datetime import datetime, timezone
+    rec = load_reset_record(repo_key, issue_num, agent_type)
+    if not rec:
+        return False
+    rec["platform_assets_restored"] = list(dirs or [])
+    rec["platform_assets_restored_at"] = datetime.now(timezone.utc).isoformat()
+    rec["platform_assets_restored_from"] = snapshot or ""
+    path = reset_record_path(repo_key, issue_num, agent_type)
+    if not _atomic_json_write(path, rec):
+        log.warning(f"worktree reset guard: mark platform restore failed {path}")
+        return False
+    log.info(f"worktree reset guard: platform assets restored "
+             f"(repo={repo_key} issue={issue_num} agent={agent_type} "
+             f"dirs={', '.join(dirs or [])})")
     return True
 
 

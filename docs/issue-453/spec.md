@@ -414,6 +414,7 @@ tag/release 写点（旧矩阵写点 15/16）：**S24 轮归因修正**——tag
 | 项 | 核验结论 / 处置 |
 |----|----------------|
 | bot 建的 PR 必须放行（矩阵唯一系统性例外） | **实测发现真缺口并已修**：PR opened + bot actor → 跳过台账判定（S24 豁免，对齐 1.5 预匹配的 Issue #318 语义）。此前无豁免时，1.5 预匹配未命中的仓 bot PR 会被台账拦断 QA 流水线 |
+| 代建 PR（发起人 token，回流 actor 是人）opened 被台账吞 | **实测缺口并已修**：平台代建的 PR 在台账必有一条 `pr` 记录，而 opened 回流 actor 是发起人本人（非 bot 名），旧口径「仅 bot actor 豁免」于是把它当回声拦掉，PR 订阅三条审查一条都不派。修订：opened 一律放行（台账对 PR 族只保留 updated/merged 用途），重复派发由派发侧 `(repo, pr, head_sha, skill)` 去重闸门承担 |
 | issue_labeled 的 label 写点（矩阵待查证项） | **查证无需新写点**：打 label 走 update_issue 端点（PATCH issues 带 labels，无 body）→ S19 的 issue_meta 键已覆盖，labeled 回声可拦。LabelCreateBody 是建仓库标签定义非打标签 |
 | tag_created / release_created（矩阵"台账命中"） | **矩阵归因有误，已修正**：三类事件（push/tag/release）不在 _STAGE_EVENT_AGENT_MAP——本来就没有任务路径（纯 summary 记录），不是台账拦的。sre 打 tag 走 git 协议 push（worktree 命令行）不经 VCS API，无写点可埋，无需行动项 |
 | grape_bot 一周 10297 条 comment | 事故元凶场景，台账上线后全拦（S1/S11） |
@@ -422,13 +423,13 @@ tag/release 写点（旧矩阵写点 15/16）：**S24 轮归因修正**——tag
 
 | 用例 | 场景 | 期望 |
 |------|------|------|
-| S24-1 | bot 建 PR（台账必有记录）→ pull_request_opened 回流 | **放行**（S24 豁免）——QA 审查流水线不断；非 bot 的 PR 台账命中（如外部自动化用我们 API 建）仍拦 |
+| S24-1 | 任意作者新开 PR（台账必有记录，含平台代建）→ pull_request_opened 回流 | **放行**（S24 修订：opened 不再按 actor 区分）——代建 PR 用发起人 token，回流 actor 是人，旧的「仅 bot 豁免」会把它当回声吞掉、审查一条不派；重复派发由派发侧按 (repo, pr, head_sha, skill) 去重 |
 | S24-2 | 用户/外部贡献者 PR → 回流 | 无记录放行 ✅（同矩阵） |
 | S24-3 | sre agent 打 tag 回流 | 不派任务（stage matrix 无路径，现状即正确）——无需台账参与 |
 
 ### S25 判定用例矩阵（U/S/E/I 系列，第十一轮终版归档，2026-10-23）
 
-判定总原则：**处理的唯一合法触发 = 真人真实意图**；我们自己的动静一律不处理；唯一系统性例外 = coding 建的 PR 必须放行给 qa。
+判定总原则：**处理的唯一合法触发 = 真人真实意图**；我们自己的动静一律不处理；唯一系统性例外 = PR opened 必须放行给审查（不按作者区分：代建 PR 的 actor 是发起人，台账记录不代表这轮不需要审）。
 
 U 系列（用户动作，全部 ✅ 处理）：
 
@@ -557,7 +558,7 @@ S28b 场景：第三方自动回复 bot（F2 边界登记，本期无系统性�
 | 用例 | 前置/步骤 | 预期 | 测试代码 |
 |------|----------|------|---------|
 | S29-UC1 | 经网关端点发 PR 评论（响应含评论 ID）→ note_hook_pr 回流 | 入账（issue_comment 键）→ 台账命中 → 拦 | test_gateway_pr_comment_ledgered |
-| S29-UC2 | 经网关端点建 PR（响应含 number）→ pull_request_opened 回流，actor 为外部用户（非 bot） | 入账（pr 键）→ 台账命中 → 拦 | test_gateway_create_pull_ledgered |
+| S29-UC2 | 经网关端点建 PR（响应含 number）→ pull_request_opened 回流，actor 为外部用户（非 bot） | 入账（pr 键）保留（updated/merged 对账仍需要）；opened 回流按 S24 修订放行送审，不按台账拦 | test_gateway_create_pull_ledgered（只核入账）+ test_human_author_pr_opened_ledger_hit_allows_review（核放行） |
 | S29-UC3 | 经网关端点建 PR → 回流 actor 命中 bot 名单（我方 coding agent 经网关建 PR 的假设形态） | 入账，但 S24 豁免（pull_request_opened + bot actor）先于台账判定 → 放行给 QA，红线不断 | test_gateway_create_pull_bot_exempt（S24 豁免回归钉子） |
 | S29-UC4 | 端点响应不含 ID（provider 边角） | record_outbound 返回 False，端点响应/状态码零变化（best-effort 兜底回落基线行为） | test_gateway_pr_write_idempotent_on_missing_id |
 

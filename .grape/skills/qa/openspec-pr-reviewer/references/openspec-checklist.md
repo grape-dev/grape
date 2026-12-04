@@ -14,7 +14,7 @@
 |---|--------|------|
 | 0-1 | PR 是否引入新的真实凭据/密钥（策略：凭据先吊销、仓库零真实凭据） | 引入 → 不符合 |
 | 0-2 | PR 是否新增绕过「仅开源分支」策略的 refs/强推操作 | 引入 → 不符合（一般不适用） |
-| 0-3 | 作者身份/提交策略是否与基线一致（无新增内部真实身份暴露） | 暴露内部真实姓名/邮箱别名 → 不符合或需人工复核 |
+| 0-3 | **本 PR 新增 commit/文档** 是否暴露内部真实姓名/邮箱别名 | 本 PR 引入 → 不符合或需人工复核；**历史 commit 的 author → 遗留项跟踪（待开源前 author 统一清洗），不判** |
 
 ## §1 敏感信息审计（核心章，逐项必查）
 
@@ -22,7 +22,7 @@
 
 | # | 类型 | 匹配模式（典型形态） | 存放位置侧重 |
 |---|------|---------------------|-------------|
-| 1-1 | 云厂商密钥 | `AKIA…`、`Add_Auth_Token`、密钥 PEM/JSON 文件、`BEGIN (RSA\|OPENSSH\|EC) PRIVATE KEY` | configs/、.env*、settings*、cli/ |
+| 1-1 | 云厂商密钥 | `AKIA…`、`AK…`（华为云 AK，10-20 位大写字母数字）、`SK…`（华为云 SK，20-64 位）、`access_key=…`/`secret_key=…` 赋值、`Add_Auth_Token`、密钥 PEM/JSON 文件、`BEGIN (RSA\|OPENSSH\|EC) PRIVATE KEY` | configs/、.env*、settings*、cli/ |
 | 1-2 | GitHub/GitLab PAT | `ghp_…`（≥20 位）、`glpat-…`、`oauth2:…` | 脚本、CI 配置、yaml |
 | 1-3 | 数据库口令 | `password=…`、连接串明文（`user:pwd@host`） | 初始化/迁移脚本、测试夹具 |
 | 1-4 | SSH/服务器口令 | 部署脚本内嵌 root 密码 | deploy*、*.sh、runbook md |
@@ -49,7 +49,9 @@
 | 1-12 | 应脱敏保留结构的值是否已替换占位符（`ghp_<REDACTED>`、`YOUR_DB_PASSWORD`、`YOUR_SSH_PASSWORD`、内网 IP→`127.0.0.1`、内网域名→`example.com`） | 未替换 → 不符合 |
 | 1-13 | 示例配置是否用 `.example` 而非真实值 | 用真实值 → 不符合 |
 
-## §2 提交记录统一英文 + Conventional Commits（逐条校验 PR 全部 commit message）
+## §2 提交记录统一英文 + Conventional Commits（逐条校验 **本 PR 范围内（base..head）** 的 commit message）
+
+> ⚠️ 增量口径：仅校验本 PR 引入的 commit。分支历史中早已存在的非英文/非规范 commit **不在本轮判定范围**——如发现，列入报告"遗留项跟踪"区（状态：待开源前统一清洗），不计入"不符合"。
 
 格式基线：
 
@@ -64,8 +66,8 @@ chore(scope): bump xxx
 
 | # | 检查项 | 判定 |
 |---|--------|------|
-| 2-1 | message 全英文（无中文/拼音混杂） | 非英文 → 不符合（附 commit sha） |
-| 2-2 | Conventional Commits 格式：`type(scope): subject`，type ∈ feat/fix/docs/refactor/chore 等 | 不符 → 不符合 |
+| 2-1 | **本 PR 新增 commit** message 全英文（无中文/拼音混杂） | 非英文 → 不符合（附 commit sha）；**历史 commit 非英文 → 遗留项跟踪，不判** |
+| 2-2 | Conventional Commits 格式：`type(scope): subject`，type ∈ feat/fix/docs/refactor/chore 等 | 不符 → 不符合（仅限本 PR 新增 commit） |
 | 2-3 | 原 `Closes #N` / `Issue #N` 关联后缀是否保留 | 丢失 → 不符合 |
 | 2-4 | PR 是否引入 commitlint/husky/CI 校验防反弹（涉及工程配置时） | 有 → 符合；未涉及 → 不适用 |
 
@@ -79,7 +81,7 @@ chore(scope): bump xxx
 | 3-4 | `.gitignore` 覆盖 `temp/ data/ logs/ build/ dist/ wheels/ *.env .env* *.pem *.key`，与已跟踪文件无矛盾 | 新增应忽略文件且未 ignore → 不符合 |
 | 3-5 | 配置目录只留 `.example` 与必要默认值 | 真实配置入库 → 不符合 |
 | 3-6 | CI/CD：Dependabot/Secret Scanning/push protection/lint/单测/构建 | 涉及 CI 改动时对照；未涉及 → 不适用 |
-| 3-7 | 文档分层：对外文档进公开仓、内部文档（拓扑/事故/周报）留私仓 | 内部文档入公开范围 → 不符合或需人工复核 |
+| 3-7 | 文档分层：对外文档进公开仓、内部文档（拓扑/事故/周报）留私仓 | **本 PR 新增/移动**的内部文档入公开范围 → 不符合或需人工复核；**分支既有内部文档（非本 PR 引入）→ 遗留项跟踪，不判** |
 | 3-8 | 版权头/模板残留、内部绝对路径（`D:\`、`/root/`、`C:\Users\`） | 命中 → 不符合 |
 | 3-9 | 清洗后初始版本标签 `v0.x.0`（涉及发布时） | 按需 |
 
@@ -92,18 +94,28 @@ chore(scope): bump xxx
 ## 报告模板（PR 评论 body，前缀 `[QA Agent]`）
 
 ```markdown
-[QA Agent] PR #{N} 开源合规审查报告（head sha: {sha8}）
+[QA Agent] PR #{N} 开源合规审查报告（第{X}轮·增量，head sha: {sha8}）
 
 ## 总体结论
-{✅ 通过：0 项不符合 / ❌ 不通过：N 项不符合，M 项需人工复核}
+{✅ 通过：0 项不符合 / ❌ 不通过：N 项不符合，M 项需人工复核}（仅由本轮增量决定）
 
-## 逐项明细
+## 本轮增量
+base {sha8}..head {sha8}：{F} 文件变更，{C} 个新增 commit
+
+## 逐项明细（仅审本 PR 引入内容）
 | 规范章节 | 检查项 | 结论 | 证据定位 |
 |---|---|---|---|
 | §1.1-1-2 | GitHub PAT 泄露 | ❌ 不符合 | `src/foo.py:+12`（`ghp_****`） |
 | §2-2 | commit 非英文 | ❌ 不符合 | commit {sha8}「修复登录…」 |
 | §1.1-1-5 | 内网网段 | 🔍 需人工复核 | `docs/a.md:+3`（疑似测试地址） |
 | §3-1 | LICENSE | ⚪ 不适用 | PR 未涉及 |
+
+## 遗留项跟踪（不计入本轮结论）
+| 问题 | 首轮指认 | 当前状态 |
+|---|---|---|
+| 历史中文 commit（N 个） | 第{Y}轮 | 待开源前统一清洗 |
+| 分支既有内部文档 | 第{Y}轮 | 未整改 |
+（无遗留项时省略本节；从前轮报告继承并更新状态，不重新判定）
 
 ## 整改建议
 1. （§1）删除 `configs/prod.yaml` 真实配置或改 `.example`；内网 IP 按 §1.4 替换占位符
@@ -113,6 +125,8 @@ chore(scope): bump xxx
 
 ## 判定红线
 
+- **增量口径**：总体结论仅由本 PR 引入的问题决定；分支历史存量问题只进"遗留项跟踪"，不判不符合、不影响结论。
+- **遗留项不复读**：前轮已指认的遗留项，本轮仅更新状态，不作为新发现重复指认。
 - 无证据不判「不符合」；证据不足 → 需人工复核。
 - 敏感值掩码输出，不复述原文。
 - 纯审查：报告之外零写操作。

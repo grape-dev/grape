@@ -1,6 +1,10 @@
 """Worker 安装包 + 下发端点测试（见 worker-server-delivery-design.md）。"""
-
 import hashlib, io, os, re, subprocess, sys, tarfile
+
+try:
+    import tomllib  # Python 3.11+
+except ImportError:  # Python 3.10（pyproject requires-python 下限）无 tomllib
+    tomllib = None
 
 import pytest
 
@@ -48,7 +52,17 @@ class TestWorkerPackage:
         assert "grape-worker/src/domains/runtime/engine/branch_guard.py" in names
         assert "grape-worker/src/__init__.py" in names
         assert "grape-worker/src/domains/runtime/engine/agent.py" in names
+        # Issue #5370：codearts 安装器 wrapper KERNEL_DATA_DIR 幂等改写脚本必须随包
+        # 下发——install-worker.sh / start-worker.sh / systemd ExecStartPre 三个自愈
+        # 入口都只 source $INSTALL_DIR/scripts/ 下这份文件；漏列时设备侧仅告警跳过
+        # （E2E 2026-12-03 实测：旧部署发包无此脚本 → 无头新装 worker 静默回退，
+        # 验收标准 5 不通过）。
+        assert "grape-worker/scripts/codearts_cli_data_provision.sh" in names
         assert "grape-worker/src/api/merge_gate.py" in names
+        # Issue #4484（承 #4218）：pre-push 守卫钩子内端口自愈依赖
+        # src.api.contracts_wiring.ensure_bound() 惰性绑定 pipeline 端口；漏列即
+        # worker 端守卫恒 cannot-verify、默认 fail-closed 阻断全部 grape git push。
+        assert "grape-worker/src/api/contracts_wiring.py" in names
         assert "grape-worker/src/domains/runtime/engine/worktree_guard.py" in names
         assert "grape-worker/src/domains/runtime/agents/executor.py" in names
         assert "grape-worker/pyproject.toml" in names
@@ -141,6 +155,9 @@ class TestWorkerPackage:
             "import sys\n"
             "sys.path.insert(0, sys.argv[1])\n"
             "import src.kernel.config\n"           # 启动链第一环（事故死因）
+            "import src.kernel.mysql_compat\n"     # Issue #2092: 模块级 import pymysql，必须随包可用
+            "import src.kernel.session_manager\n"  # Issue #2092: worker 会话层，MySQL 后端的导入入口
+            # 依赖可用性由 TestWorkerDependencyConsistency 兜底，此处只验证 MANIFEST 文件闭包。
             "import src.domains.runtime.engine.agent\n"    # worker 主模块全量闭包
             "import src.domains.insight.observability.otel\n"  # PR #1077：worker 侧 span/中继依赖（漏打=静默失效）
             # 架构守护 F1（2026-11-10）：prompt_builder 在包内且新增顶层
@@ -286,6 +303,133 @@ class TestEnsureWheelsMultiPlatform:
         (wd / "cubesandbox-0.8.0-py3-none-any.whl").write_text("x", encoding="utf-8")
         assert "cubesandbox>=0.7" not in wp._missing_dep_wheels(str(wd))
         assert "aiohttp>=3.9" in wp._missing_dep_wheels(str(wd))
+
+class TestWorkerDependencyConsistency:
+    """Issue #2092: worker 依赖声明必须同源，防止「打包清单发出去、依赖清单没声明」。
+    根因：src/kernel/mysql_compat.py 是无保护模块级 ``import pymysql``，但
+    requirements-worker.txt / pyproject [worker] / WORKER_DEPS / 安装脚本五处都没声明；
+    而 install-worker.sh/.ps1 根本不读 requirements-worker.txt，单改该文件线上仍会崩。
+    """
+
+    # Python 3.10 无 tomllib（3.11+ 标准库），解析 pyproject 的对账用例跳过——
+    # CI 固定 3.12 不受影响；3.10 开发机其余用例照常收集运行。
+    pytestmark = pytest.mark.skipif(tomllib is None, reason="tomllib requires Python 3.11+")
+
+    @staticmethod
+    def _names(specs: list[str]) -> set[str]:
+        names = set()
+        for spec in specs:
+            spec = spec.strip()
+            if not spec or spec.startswith("#"):
+                continue
+            m = re.match(r"([A-Za-z0-9][A-Za-z0-9._-]*)", spec)
+            assert m, f"invalid requirement: {spec!r}"
+            names.add(m.group(1).lower().replace("_", "-"))
+        return names
+
+    @staticmethod
+    def _pymysql_spec(specs: list[str]) -> str:
+        for spec in specs:
+            stripped = spec.strip()
+            if re.match(r"pymysql\b", stripped, re.IGNORECASE):
+                return stripped
+        raise AssertionError("pymysql not declared")
+
+    def _declarations(self):
+        """读取五个依赖声明点，返回 {来源: 原始 requirement 列表}。"""
+        from src.kernel.worker_package import WORKER_DEPS
+
+        root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        with open(os.path.join(root, "pyproject.toml"), "rb") as f:
+            pyproject = tomllib.load(f)
+        pyproject_specs = list(
+            pyproject["project"]["optional-dependencies"]["worker"]
+        )
+
+        with open(os.path.join(root, "scripts", "install-worker.sh"), encoding="utf-8") as f:
+            shell = f.read()
+        m = re.search(r'^WORKER_DEPS="([^"]*)"', shell, re.M)
+        assert m, "install-worker.sh 缺少 WORKER_DEPS"
+        shell_specs = m.group(1).split()
+
+        with open(os.path.join(root, "scripts", "install-worker.ps1"), encoding="utf-8") as f:
+            ps1 = f.read()
+        m = re.search(r"^\$workerDeps\s*=\s*@\(([^)]*)\)", ps1, re.M)
+        assert m, "install-worker.ps1 缺少 $workerDeps"
+        ps1_specs = re.findall(r'"([^"]+)"', m.group(1))
+
+        with open(os.path.join(root, "requirements-worker.txt"), encoding="utf-8") as f:
+            requirements = f.read()
+        requirements_specs = [
+            line.strip() for line in requirements.splitlines()
+            if line.strip() and not line.strip().startswith("#")
+        ]
+
+        return {
+            "pyproject [worker]": pyproject_specs,
+            "worker_package.WORKER_DEPS": list(WORKER_DEPS),
+            "scripts/install-worker.sh": shell_specs,
+            "scripts/install-worker.ps1": ps1_specs,
+            "requirements-worker.txt": requirements_specs,
+        }
+
+    def test_pymysql_declared_in_all_worker_install_paths(self):
+        """五处声明点都必须含 pymysql；带版本约束的三处必须 >=1.1。"""
+        declarations = self._declarations()
+        for source, specs in declarations.items():
+            assert "pymysql" in self._names(specs), f"{source} 未声明 pymysql"
+        for source in (
+            "pyproject [worker]",
+            "worker_package.WORKER_DEPS",
+            "requirements-worker.txt",
+        ):
+            spec = self._pymysql_spec(declarations[source])
+            assert re.search(r">=\s*1\.1\b", spec), f"{source} pymysql 版本约束应为 >=1.1，实际 {spec!r}"
+
+    def test_cryptography_declared_in_all_worker_install_paths(self):
+        """五处声明点都必须含 cryptography（MySQL 8 caching_sha2_password 运行期依赖）。"""
+        declarations = self._declarations()
+        for source, specs in declarations.items():
+            assert "cryptography" in self._names(specs), f"{source} 未声明 cryptography"
+
+    def test_install_paths_share_the_same_dependency_set(self):
+        """五处「实际安装来源」集合必须完全一致；requirements-worker.txt 为其超集。"""
+        declarations = self._declarations()
+        install_sources = (
+            "pyproject [worker]",
+            "worker_package.WORKER_DEPS",
+            "scripts/install-worker.sh",
+            "scripts/install-worker.ps1",
+        )
+        sets = {source: self._names(declarations[source]) for source in install_sources}
+        baseline_source = install_sources[0]
+        for source in install_sources[1:]:
+            assert sets[source] == sets[baseline_source], (
+                f"worker 依赖声明漂移：{source}={sorted(sets[source])} != "
+                f"{baseline_source}={sorted(sets[baseline_source])}"
+            )
+        missing = sets[baseline_source] - self._names(declarations["requirements-worker.txt"])
+        assert not missing, f"requirements-worker.txt 缺少安装路径声明过的依赖：{sorted(missing)}"
+
+    def test_requirements_hash_tracks_wheel_download_requirements(self, monkeypatch, tmp_path):
+        """仅改 WHEEL 下载需求文本也必须改变 wheels 缓存指纹。"""
+        import src.kernel.worker_package as wp
+        monkeypatch.setattr(wp, "PYPROJECT_PATH", str(tmp_path / "missing.toml"))
+        monkeypatch.setattr(wp, "_wheel_download_requirements", lambda: ["demo==1"])
+        first = wp._requirements_hash()
+        monkeypatch.setattr(wp, "_wheel_download_requirements", lambda: ["demo==2"])
+        assert first != wp._requirements_hash()
+
+    def test_offline_wheel_bundle_covers_pymysql_and_cryptography(self):
+        """三平台离线 wheel 下载集必须覆盖 pymysql 及 MySQL 8 认证依赖 cryptography。"""
+        import src.kernel.worker_package as wp
+        names = self._names(wp._wheel_download_requirements())
+        assert "pymysql" in names, "离线 wheel 下载集缺 pymysql"
+        assert "cryptography" in names, "离线 wheel 下载集缺 cryptography（caching_sha2_password）"
+        # 三平台矩阵保持不变
+        platforms = [p for p, _ in wp.WHEEL_PLATFORMS]
+        assert platforms == ["manylinux2014_x86_64", "manylinux2014_aarch64", "win_amd64"]
+
 
 class TestGrapeCliWheel:
     def test_other_wheels_untouched_during_grape_build(self, monkeypatch, tmp_path):
@@ -738,6 +882,54 @@ class TestRuntimeStateExclusion:
                      "grape-worker/src/domains/runtime/config/models.json",
                      "grape-worker/VERSION", "grape-worker/pyproject.toml"):
             assert wp._tar_filter(ti(name)) is not None, f"不应排除: {name}"
+
+    def test_manifest_ignores_backup_artifacts(self):
+        """原位改树留下的 .bak/.orig/.rej/~ 残留不得进入清单指纹。
+
+        2026-12-01 Windows 安装事故：一台主控的 src/domains 下留了 5 个
+        `*.py.bak-<ts>` 备份（不是 git 跟踪文件），清单哈希因此与另一台分叉 →
+        `/install/latest` 回一份版本、下载包里的 VERSION 是另一份，安装必报
+        "expected VERSION=... but got ..."。
+        """
+        import src.kernel.worker_package as wp
+
+        before = wp._manifest_version()
+        eng_dir = os.path.join(wp.ROOT, "src", "domains", "runtime", "engine")
+        created = []
+        try:
+            os.makedirs(eng_dir, exist_ok=True)
+            for fname in ("service.py.bak-20261201163139", "agent.py.orig", "probe.py.rej"):
+                fp = os.path.join(eng_dir, fname)
+                with open(fp, "w", encoding="utf-8") as fh:
+                    fh.write("# 原位改树备份残留\n")
+                created.append(fp)
+            assert wp._manifest_version() == before, "备份残留不应影响代码指纹"
+        finally:
+            for fp in created:
+                try:
+                    os.remove(fp)
+                except OSError:
+                    pass
+        assert wp._manifest_version() == before
+
+    def test_backup_artifacts_filtered_from_tar(self):
+        """打包同样要排掉备份残留，否则会把 .bak 发到 worker 机器上。"""
+        import tarfile
+
+        import src.kernel.worker_package as wp
+
+        def ti(name):
+            return tarfile.TarInfo(name)
+
+        for name in ("grape-worker/src/domains/runtime/engine/service.py.bak-20261201163139",
+                     "grape-worker/src/domains/runtime/im/notify.py.orig",
+                     "grape-worker/src/domains/runtime/routes/tasks.py.rej",
+                     "grape-worker/src/domains/runtime/engine/agent.py~"):
+            assert wp._tar_filter(ti(name)) is None, f"备份残留不应进包: {name}"
+        for name in ("grape-worker/src/domains/runtime/engine/service.py",
+                     "grape-worker/pyproject.toml",
+                     "grape-worker/src/domains/runtime/config/models.json"):
+            assert wp._tar_filter(ti(name)) is not None, f"不应误排: {name}"
 
     def test_built_package_contains_no_runtime_state(self):
         """真打一个包，断言包内无 data/ 等运行期状态条目（M2 验收）。"""

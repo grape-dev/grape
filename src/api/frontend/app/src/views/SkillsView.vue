@@ -2,7 +2,7 @@
   <div class="sk">
     <!-- ═══ 技能市场主页 ═══ -->
     <!-- 一级 Tab：场景 / 技能 -->
-    <div class="sk__top">
+    <div v-if="!detail" class="sk__top">
       <div class="seg-bar sk__seg">
         <a @click="G.app.nav('scene-market')">🏪 {{ tt('scenes_tab') }}</a>
         <a class="ac">⚙ {{ tt('skills_tab') }}</a>
@@ -182,26 +182,6 @@
                 >{{ c.name }}
               </a>
             </div>
-            <div v-if="categories.length" class="sk__tags">
-              <a
-                :class="['skill-tag-filter', { ac: activeTag === 'all' }]"
-                href="javascript:void(0)"
-                :style="tagStyle(activeTag === 'all')"
-                @click="switchTag('all', '')"
-                >{{ tt('all_categories') }}</a
-              >
-              <a
-                v-for="c in categories"
-                :key="c.id"
-                :class="['skill-tag-filter', { ac: activeTagId === String(c.id) }]"
-                href="javascript:void(0)"
-                :style="tagStyle(activeTagId === String(c.id))"
-                @click="switchTag(c.name, String(c.id))"
-              >
-                <span v-if="c.icon" class="sk__tag-ic">{{ c.icon }}</span
-                >{{ c.name }}
-              </a>
-            </div>
             <div class="sk__gridwrap">
               <div v-if="listLoading" class="scn-loading"><span class="scn-spinner"></span></div>
               <div v-else-if="!skills.length" class="ts t3 sk__empty">
@@ -316,7 +296,7 @@
     <template v-else-if="detail">
       <button class="skd-back" @click="backFromDetail">← {{ tc('back') }}</button>
       <div class="skd-page">
-        <div class="skd-card skd-head">
+        <div class="skd-card skd-head skd-head--banner">
           <span
             class="skd-ico"
             :style="{ '--fg1': gradient(detail).g1, '--fg2': gradient(detail).g2 }"
@@ -325,7 +305,7 @@
           <div class="skd-head-main">
             <div class="skd-name-row">
               <h1 class="skd-name">{{ detail.display_name || detail.name }}</h1>
-              <span class="agent-badge">{{ agentMeta(detail).label }}</span>
+              <span class="agent-badge">{{ agentLabel(detail) }}</span>
               <span v-if="detail.is_featured" class="skd-badge">★ {{ tt('featured_badge') }}</span>
             </div>
             <div v-if="detailSummaryTitle" class="skd-head-summary" :title="detailSummaryTitle">
@@ -336,28 +316,28 @@
             </div>
             <div v-else class="skd-meta"><span>{{ tt('no_tags') }} —</span></div>
             <div class="skd-meta">
-              <span class="skd-chip">v{{ detailVersion }}</span>
+              <span>v{{ detailVersion }}</span>
               <span>{{ scopeLabel }}</span>
               <span>{{ tt('updated_at') }} {{ formatDate(detail.updated_at) }}</span>
               <span>⬇ {{ detail.download_count || 0 }} {{ tt('downloads') }}</span>
-              <span>{{ tt('orchestrated_in') }} {{ sceneCount(detail) }} {{ tt('scenes_unit') }}</span>
-              <span v-if="detail.created_by" class="skd-contributor">{{ detail.created_by }}</span>
+              <span v-if="creatorLabel(detail)" class="skd-contributor">{{ creatorLabel(detail) }}</span>
             </div>
           </div>
           <div class="skd-head-actions">
+            <!-- 右上角操作：下载为主动作；官方技能同样保留下载；♥ 收藏已移除 -->
             <button
-              v-if="detail.scope !== 'user'"
-              :class="['skd-btn', 'skd-like', { liked: detail.liked_by_me }]"
-              @click="onLike(detail)"
-            >
-              {{ detail.liked_by_me ? '❤️' : '🤍' }} {{ detail.like_count || 0 }}
-            </button>
-            <button
-              v-if="detail.is_obs || detail.zip_url"
-              class="skd-btn skd-dl"
+              v-if="detail.scope === 'official' || detail.is_obs || detail.zip_url"
+              class="skd-btn skd-btn-primary skd-dl"
               @click="downloadZip(detail.id)"
             >
               {{ tt('download_skill') }}
+            </button>
+            <button
+              v-if="detail.scope !== 'official' || detail.can_edit_display_name"
+              class="skd-btn"
+              @click="askEditMeta(detail)"
+            >
+              {{ tt2('action.edit_meta') }}
             </button>
             <button
               v-if="detail.scope === 'repo'"
@@ -374,22 +354,8 @@
               {{ tt2('action.convert_to_repo') }}
             </button>
             <button
-              v-if="detail.scope !== 'official' || detail.can_edit_display_name"
-              class="skd-btn"
-              @click="askEditMeta(detail)"
-            >
-              {{ tt2('action.edit_meta') }}
-            </button>
-            <button
               v-if="detail.scope !== 'official'"
-              class="skd-btn"
-              @click="askUpdate(detail)"
-            >
-              {{ tt2('action.update_skill') }}
-            </button>
-            <button
-              v-if="detail.scope !== 'official'"
-              class="skd-btn"
+              class="skd-btn skd-btn-danger"
               @click="askDelete(detail)"
             >
               {{ tt2('action.delete') }}
@@ -409,29 +375,25 @@
         </div>
 
         <!-- 概览 -->
-        <div v-if="skdTab === 'overview'" class="skd-panel">
-          <div class="skd-card skd-metatable">
-            <div class="skd-row"><span>{{ tt('info_scenes') }}</span><div class="skd-scene-chips">
-              <a v-for="sc in sceneChips" :key="'sc-' + sc.id" class="skd-chip skd-chip-link" @click="openScene(sc)">{{ sc.name }}</a>
-              <span v-if="!sceneChips.length">—</span>
-            </div></div>
+        <div v-if="skdTab === 'overview'" class="skd-panel skd-ov-grid">
+          <div class="skd-card skd-metatable skd-ov-side">
             <div class="skd-row"><span>{{ tt('info_category') }}</span><b>{{ catPath(detail) || detail.category_name || '—' }}</b></div>
             <div class="skd-row"><span>{{ tt('info_version') }}</span><b>v{{ detailVersion }}</b></div>
             <div class="skd-row"><span>{{ tt('info_author') }}</span><b>{{ detail.created_by || '—' }}</b></div>
             <div class="skd-row"><span>{{ tt('updated_at') }}</span><b>{{ formatDate(detail.updated_at) }}</b></div>
           </div>
-          <div class="skd-card">
+          <div class="skd-card skd-ov-main">
             <h2 class="skd-h2">{{ tt('skill_overview') }}</h2>
             <p class="skd-desc">{{ detail.description || '—' }}</p>
           </div>
-          <div v-if="hasOverview" class="skd-card skd-overview">
+          <div v-if="hasOverview" class="skd-card skd-overview skd-ov-full">
             <h2 class="skd-h2">{{ tt('skill_intro') }}</h2>
             <div v-for="slot in overviewSlots" :key="'ov-' + slot.key" class="skd-ov-slot">
               <h3 class="skd-h3">{{ slot.title }}</h3>
-              <p class="skd-ov-text">{{ slot.text }}</p>
+              <p class="skd-ov-text">{{ formatOverviewText(slot.text) }}</p>
             </div>
           </div>
-          <div class="skd-card skd-comments">
+          <div class="skd-card skd-comments skd-ov-full">
             <h2 class="skd-h2">
               {{ tt('user_comments') }}<span class="skd-count">{{ skdComments.total }}</span>
             </h2>
@@ -614,99 +576,148 @@
         </div>
       </div>
     </template>
-    <!-- ═══ 上传技能弹窗 ═══ -->
-    <AGModal :open="showUpload" :title="tt2('upload.title')" @close="showUpload = false">
-      <div class="sk__form">
-        <div class="srow sk__srow">
-          <label>{{ tt2('upload.type') }}</label
-          ><span>{{ tab === 'repo' ? td('scope_repo') : td('scope_user') }}</span>
+    <!-- ═══ 上传技能弹窗：单次一个包 · 六态（初始/已选/上传中/AI/完成/失败） ═══ -->
+    <AGModal :open="showUpload" :title="tt2('upload.title')" @close="closeUpload">
+      <div class="up">
+        <div class="up-ctx">
+          <span class="up-ctx-pill">{{ tab === 'repo' ? tt2('scope.repo') : tt2('scope.user') }}</span>
+          <span class="up-ctx-dot">·</span>
+          <span>{{ tt2('v2.upload.subtitle') }}</span>
         </div>
-        <div v-if="tab === 'repo'" class="srow sk__srow">
-          <label>{{ tt2('upload.repo') }}</label
-          ><span>{{ currentRepo }}</span>
-        </div>
-        <div class="srow sk__srow">
-          <label>{{ tt('upload_display_name') }}</label>
-          <div class="sk__f1 sk__summary-fld">
-            <input
-              v-model="uploadForm.displayName"
-              class="sk__f1"
-              :placeholder="tt('upload_display_name_ph')"
-            />
-            <span class="sk__counter">{{ displayNameLen(uploadForm.displayName) }}/{{ SKILL_DISPLAY_NAME_MAX }}</span>
+
+        <!-- 模板下载：醒目条，置顶 -->
+        <div v-if="uploadStage !== 'done'" class="up-tpl">
+          <div class="up-tpl-ic">⤓</div>
+          <div class="up-tpl-tx">
+            <div class="up-tpl-t1">{{ tt2('v2.upload.tplTitle') }}</div>
+            <div class="up-tpl-t2">{{ tt2('v2.upload.tplDesc') }}</div>
           </div>
+          <AGButton size="sm" variant="plain" @click="downloadTemplate">{{ tt2('v2.upload.tplBtn') }}</AGButton>
         </div>
-        <div class="srow sk__srow">
-          <label>{{ tt2('upload.agent_type') }}</label>
-          <AGSelect
-            v-model="uploadForm.agentType"
-            :options="agentOpts"
-            :placeholder="tt2('upload.select_agent')"
-            class="sk__f1"
+
+        <!-- 选择文件：选中后此框消失 -->
+        <div
+          v-if="!uploadForm.file"
+          class="up-drop"
+          :class="{ 'up-drop--over': dragOver }"
+          @dragover.prevent="dragOver = true"
+          @dragenter.prevent="dragOver = true"
+          @dragleave.prevent="dragOver = false"
+          @drop.prevent="onDropFile"
+        >
+          <div class="up-drop-ic">⬆</div>
+          <div class="up-drop-t1">{{ tt2('v2.upload.dropA') }} <em>.zip</em>{{ tt2('v2.upload.dropB') }}</div>
+          <div class="up-drop-t2">{{ tt2('v2.upload.dropHint') }}</div>
+          <!-- 覆盖整块的透明文件框：点击走原生选择（display:none 的 input 在部分环境 click() 会被拦） -->
+          <input
+            ref="upFileInput"
+            type="file"
+            accept=".zip"
+            class="up-drop-input"
+            @change="onUploadFileChange"
           />
         </div>
-        <div v-if="categoryOpts.length > 1" class="srow sk__srow">
-          <label>{{ tt2('upload.category') }}</label>
-          <AGSelect v-model="uploadForm.categoryId" :options="categoryOpts" class="sk__f1" />
+
+        <!-- 文件卡 -->
+        <div v-if="uploadForm.file" class="up-file" :class="{ 'up-file--bad': uploadFailed }">
+          <div class="up-file-fz">ZIP</div>
+          <div class="up-file-main">
+            <div class="up-file-fn">{{ uploadFileMeta.name }}</div>
+            <div class="up-file-fm">
+              {{ uploadFileMeta.sizeText }} · {{ uploadStage === 'uploading' ? tt2('v2.upload.uploading') : (uploadFailed ? tt2('v2.upload.fileBad') : tt2('v2.upload.fileReady')) }}
+            </div>
+          </div>
+          <span v-if="!uploadFailed" class="up-file-ok">{{ tt2('v2.upload.okChip') }}</span>
+          <span v-else class="up-file-bad">{{ tt2('v2.upload.badChip') }}</span>
+          <button class="up-file-rm" :disabled="stageLocked" @click="resetUploadFile">{{ tt2('v2.upload.remove') }}</button>
         </div>
-        <div class="srow sk__srow">
-          <label>{{ tt('upload_cat_l1') }}</label>
-          <AGSelect v-model="uploadForm.catL1" :options="l1Opts" class="sk__f1" />
+
+        <!-- 失败清单：先数量、再清单、最后支持格式 -->
+        <div v-if="uploadErrors.length" class="up-err">
+          <div class="up-err-h">{{ tt2('v2.upload.failTitle') }}<template v-if="uploadErrCount">{{ tt2('v2.upload.failCountPre') }}{{ uploadErrCount }}{{ tt2('v2.upload.failCountPost') }}</template></div>
+          <div v-for="(line, i) in uploadErrors" :key="'ue' + i" class="up-err-line">{{ line }}</div>
+          <div class="up-err-fmt">{{ tt2('v2.upload.failFmt') }}</div>
         </div>
-        <div class="srow sk__srow">
-          <label>{{ tt('upload_cat_l2') }}</label>
-          <AGSelect v-model="uploadForm.catL2" :options="uploadL2Opts" class="sk__f1" />
-        </div>
-        <div class="srow sk__srow">
-          <label>{{ tt('upload_tags') }}</label>
-          <div class="sk__f1 sk__chip-input">
-            <span v-for="(t, i) in uploadForm.tagsArr" :key="'ut' + i" class="sk__chip sk__chip--edit">
-              {{ t.name }}<a class="sk__chip-x" @click="removeTag(uploadForm, i)">×</a>
+
+        <template v-if="uploadForm.file && uploadStage !== 'done'">
+          <div class="up-divider"></div>
+
+          <!-- 名称 + Agent 类型并排（均必填） -->
+          <div class="up-grid">
+            <div class="up-f">
+              <label>{{ tt2('v2.upload.nameLabel') }} <span class="up-req">*</span></label>
+              <input
+                v-model="uploadForm.displayName"
+                class="up-ipt"
+                :disabled="stageLocked"
+                :placeholder="tt('upload_display_name_ph')"
+              />
+              <span class="up-cnt">{{ displayNameLen(uploadForm.displayName) }}/{{ SKILL_DISPLAY_NAME_MAX }}</span>
+            </div>
+            <div class="up-f">
+              <label>{{ tt2('v2.upload.agentLabel') }} <span class="up-req">*</span></label>
+              <AGSelect
+                v-model="uploadForm.agentType"
+                :options="agentOpts"
+                :placeholder="tt2('upload.select_agent')"
+                :disabled="stageLocked"
+              />
+            </div>
+          </div>
+
+          <!-- AI 分析勾选 -->
+          <label class="up-ck" :class="{ 'up-ck--off': stageLocked }">
+            <input type="checkbox" v-model="uploadForm.aiAnalyze" :disabled="stageLocked" />
+            <span>
+              <span class="up-ck-t">{{ tt2('v2.upload.aiTitle') }}</span>
+              <span class="up-ck-s">{{ tt2('v2.upload.aiDesc') }}</span>
             </span>
-            <input
-              v-if="uploadForm.tagsArr.length < SKILL_MAX_TAGS"
-              v-model="uploadForm.tagDraft"
-              class="sk__chip-entry"
-              :placeholder="tt('upload_tags_ph')"
-              @keydown="onTagKeydown($event, uploadForm)"
-              @blur="commitTag(uploadForm)"
-            />
+          </label>
+        </template>
+
+        <!-- 上传进度 -->
+        <div v-if="uploadStage === 'uploading'" class="up-prog">
+          <div class="up-prog-bar"><div :style="{ width: uploadPct + '%' }"></div></div>
+          <span class="up-prog-t">{{ uploadPct }}%</span>
+        </div>
+
+        <!-- AI 分析中 -->
+        <div v-if="uploadStage === 'ai'" class="up-ai">
+          <span class="up-dots"><i></i><i></i><i></i></span>
+          {{ tt2('v2.upload.aiAnalyzing') }}
+        </div>
+
+        <!-- 完成（含 AI 结果） -->
+        <div v-if="uploadStage === 'done'" class="up-done">
+          <div class="up-done-ic">✓</div>
+          <div class="up-done-t">
+            {{ aiMeta ? tt2('v2.upload.doneAiTitle') : tt2('v2.upload.doneTitle') }}
           </div>
-        </div>
-        <div class="srow sk__srow">
-          <label>{{ tt('upload_summary') }}</label>
-          <div class="sk__f1 sk__summary-fld">
-            <input
-              v-model="uploadForm.summary"
-              :maxlength="SKILL_SUMMARY_MAX"
-              class="sk__f1"
-              :placeholder="tt('upload_summary_ph')"
-            />
-            <span class="sk__counter">{{ (uploadForm.summary || '').length }}/50</span>
+          <div class="up-done-s">
+            {{ aiMeta ? tt2('v2.upload.doneAiSub') : tt2('v2.upload.doneSub') }}
           </div>
-        </div>
-        <div class="sk__file-fld">
-          <label>{{ tt2('upload.file_label') }}</label>
-          <input type="file" accept=".zip" class="sk__file" @change="onUploadFileChange($event)" />
-        </div>
-        <div class="sk__fmt-hint">
-          {{ tt2('upload.format_req') }}
-          <a class="sk__tpl-link" @click="downloadTemplate">{{
-            tt2('action.download_template')
-          }}</a>
-        </div>
-        <div v-if="uploadPct > 0 && !uploadDone" class="sk__upload-prog">
-          <div class="sk__upload-txt">{{ tt2('upload.uploading') }} {{ uploadPct }}%</div>
-          <div class="sk__upload-bar"><div :style="{ width: uploadPct + '%' }"></div></div>
+          <div v-if="aiMeta" class="up-ai-box">
+            <div class="up-ai-box-h">{{ tt2('v2.upload.aiBoxTitle') }}</div>
+            <div class="up-ai-box-t">{{ aiMeta.description || aiMeta.summary }}</div>
+            <div v-if="aiMeta.tags && aiMeta.tags.length" class="up-ai-tags">
+              <span v-for="(t, i) in aiMeta.tags" :key="'ait' + i" class="up-tag">{{ t.name || t }}</span>
+            </div>
+          </div>
         </div>
       </div>
       <template #footer>
-        <AGButton size="sm" variant="plain" @click="showUpload = false">{{
-          tt2('action.cancel')
-        }}</AGButton>
-        <AGButton size="sm" :disabled="uploading" @click="doUpload">{{
-          uploading ? tt2('upload.uploading') : tt2('action.upload')
-        }}</AGButton>
+        <template v-if="uploadStage === 'done'">
+          <AGButton size="sm" variant="plain" @click="closeUpload">{{ tt2('v2.upload.close') }}</AGButton>
+          <AGButton size="sm" @click="goUploadedDetail">{{ aiMeta ? tt2('v2.upload.goEdit') : tt2('v2.upload.goDetail') }}</AGButton>
+        </template>
+        <template v-else>
+          <AGButton size="sm" variant="plain" :disabled="stageLocked" @click="closeUpload">
+            {{ tt2('action.cancel') }}
+          </AGButton>
+          <AGButton size="sm" :disabled="stageLocked || !uploadForm.file" @click="doUpload">
+            {{ uploadStage === 'uploading' ? tt2('v2.upload.btnUploading') + uploadPct + '%' : (uploadStage === 'ai' ? tt2('v2.upload.btnAi') : (uploadFailed ? tt2('v2.upload.btnRetry') : tt2('action.upload'))) }}
+          </AGButton>
+        </template>
       </template>
     </AGModal>
 
@@ -779,112 +790,156 @@
       :open="metaCtx.open"
       :title="tt('edit_meta') + (metaCtx.name ? ' — ' + metaCtx.name : '')"
       :subtitle="editMetaSubtitle"
-      wide
+      xwide
       @close="metaCtx.open = false"
     >
-      <div class="sk__form sk__meta-form">
-        <div class="sk__ai-row">
-          <AGButton
-            size="sm"
-            variant="plain"
-            :disabled="metaCtx.aiBusy || metaCtx.scope === 'official' || metaCtx.busy"
-            @click="aiFillMeta"
+      <div class="me">
+        <!-- 顶部：AI 指令条（W1） -->
+        <div class="me-cmd">
+          <div class="me-cmd-ic">✦</div>
+          <input
+            v-model="metaCtx.aiPrompt"
+            class="me-cmd-i"
+            :maxlength="aiCfg.instructionMax"
+            :disabled="metaCtx.aiBusy || metaCtx.scope === 'official' || !aiReady"
+            :placeholder="tt2('v2.edit.promptPh')"
+            @keyup.enter="aiFillMeta('all')"
+          />
+          <span class="me-cmd-cnt">{{ (metaCtx.aiPrompt || '').length }}{{ aiCfg.instructionMax ? '/' + aiCfg.instructionMax : '' }}</span>
+          <button
+            class="me-cmd-run"
+            :disabled="metaCtx.aiBusy || metaCtx.scope === 'official' || metaCtx.busy || !aiReady"
+            @click="aiFillMeta('all')"
           >
-            {{ metaCtx.aiBusy ? tt2('action.ai_filling') : tt2('action.ai_fill') }}
-          </AGButton>
-          <span class="sk__ai-hint">{{ tt('ai_fill_hint') }}</span>
+            {{ metaCtx.aiBusy && metaCtx.aiTarget === 'all' ? tt2('v2.edit.regenBusy') : tt2('v2.edit.regenAll') }}
+          </button>
         </div>
-        <div class="sk__grp">
-          <div class="sk__grp-title">{{ tt('edit_grp_base') }}</div>
-          <div class="sk__fld">
-            <label>{{ tt('upload_display_name') }}</label>
-            <div class="sk__summary-fld">
-              <input
-                v-model="metaCtx.displayName"
-                :placeholder="tt('upload_display_name_ph')"
-              />
-              <span class="sk__counter">{{ displayNameLen(metaCtx.displayName) }}/{{ SKILL_DISPLAY_NAME_MAX }}</span>
+        <div class="me-cmd-hint">
+          <span class="me-cmd-lb">{{ tt2('v2.edit.tryLabel') }}</span>
+          <button
+            v-for="(q, i) in AI_QUICK_PROMPTS"
+            :key="'q' + i"
+            class="me-q"
+            :disabled="metaCtx.aiBusy || metaCtx.scope === 'official' || !aiReady"
+            @click="aiFillMeta('all', tt2('v2.edit.quick' + (i + 1)))"
+          >
+            {{ tt2('v2.edit.quick' + (i + 1)) }}
+          </button>
+          <span class="me-tip">{{ tt2('v2.edit.tipPre') }}{{ aiCfg.instructionMax || '' }}{{ tt2('v2.edit.tipPost') }}</span>
+        </div>
+
+        <!-- 基本信息 -->
+        <div class="me-card">
+          <div class="me-hd">
+            <span class="me-hd-t">{{ tt2('v2.edit.secBasic') }}</span>
+            <button
+              class="me-sec-ai"
+              :disabled="metaCtx.aiBusy || metaCtx.scope === 'official' || !aiReady"
+              @click="aiFillMeta('base')"
+            >
+              {{ metaCtx.aiBusy && metaCtx.aiTarget === 'base' ? tt2('v2.edit.busy') : tt2('v2.edit.secAi') }}
+            </button>
+          </div>
+          <div class="me-row">
+            <div class="me-l">{{ tt2('v2.edit.lblName') }} <em>*</em></div>
+            <div class="me-r">
+              <input v-model="metaCtx.displayName" class="me-i" :placeholder="tt('upload_display_name_ph')" />
+              <span class="me-cnt">{{ displayNameLen(metaCtx.displayName) }}/{{ SKILL_DISPLAY_NAME_MAX }}</span>
+              <div class="me-hint">{{ tt2('v2.edit.nameHint') }}</div>
             </div>
           </div>
-          <div class="sk__fld">
-            <label>{{ tt2('upload.agent_type') }}</label>
-            <AGSelect v-model="metaCtx.agentType" :options="agentOpts" />
+          <div class="me-row">
+            <div class="me-l">{{ tt2('v2.edit.lblAgent') }} <em>*</em></div>
+            <div class="me-r">
+              <AGSelect v-model="metaCtx.agentType" :options="agentOpts" />
+              <div class="me-hint">{{ tt2('v2.edit.agentHint') }}</div>
+            </div>
           </div>
-          <div class="sk__fld">
-            <label>{{ tt('upload_summary') }}</label>
-            <div class="sk__summary-fld">
+          <div class="me-row">
+            <div class="me-l">{{ tt2('v2.edit.lblSummary') }}</div>
+            <div class="me-r">
               <input
                 v-model="metaCtx.summary"
+                class="me-i"
                 :maxlength="SKILL_SUMMARY_MAX"
                 :placeholder="tt('upload_summary_ph')"
               />
-              <span class="sk__counter">{{ (metaCtx.summary || '').length }}/50</span>
+              <span class="me-cnt">{{ (metaCtx.summary || '').length }}/50</span>
+              <div class="me-hint">{{ tt2('v2.edit.summaryHint') }}</div>
             </div>
           </div>
-          <div class="sk__fld">
-            <label>{{ tt('field_description') }}</label>
-            <textarea v-model="metaCtx.description" class="sk__textarea" rows="5"></textarea>
+          <div class="me-row">
+            <div class="me-l">{{ tt2('v2.edit.lblDesc') }}</div>
+            <div class="me-r">
+              <textarea v-model="metaCtx.description" class="me-i me-ta" rows="3"></textarea>
+            </div>
           </div>
         </div>
 
-        <div class="sk__grp">
-          <div class="sk__grp-title">{{ tt('edit_grp_class') }}</div>
-          <div class="sk__grp-2col">
-            <div class="sk__fld">
-              <label>{{ tt('upload_cat_l1') }}</label>
+        <!-- 分类与标签 -->
+        <div class="me-card">
+          <div class="me-hd">
+            <span class="me-hd-t">{{ tt2('v2.edit.secGen') }}</span>
+            <button
+              class="me-sec-ai"
+              :disabled="metaCtx.aiBusy || metaCtx.scope === 'official' || !aiReady"
+              @click="aiFillMeta('tags')"
+            >
+              {{ metaCtx.aiBusy && metaCtx.aiTarget === 'tags' ? tt2('v2.edit.busy') : tt2('v2.edit.retag') }}
+            </button>
+          </div>
+          <div class="me-row">
+            <div class="me-l">{{ tt2('v2.edit.lblDomain') }}</div>
+            <div class="me-r me-two">
               <AGSelect v-model="metaCtx.catL1" :options="l1Opts" />
-            </div>
-            <div class="sk__fld">
-              <label>{{ tt('upload_cat_l2') }}</label>
               <AGSelect v-model="metaCtx.catL2" :options="metaL2Opts" />
             </div>
           </div>
-          <div class="sk__fld">
-            <label>{{ tt('upload_tags') }}</label>
-            <div class="sk__chip-input">
-              <span v-for="(t, i) in metaCtx.tagsArr" :key="'mt' + i" class="sk__chip sk__chip--edit">
-                {{ t.name }}<a class="sk__chip-x" @click="removeTag(metaCtx, i)">×</a>
-              </span>
-              <input
-                v-if="metaCtx.tagsArr.length < SKILL_MAX_TAGS"
-                v-model="metaCtx.tagDraft"
-                class="sk__chip-entry"
-                :placeholder="tt('upload_tags_ph')"
-                @keydown="onTagKeydown($event, metaCtx)"
-                @blur="commitTag(metaCtx)"
-              />
+          <div class="me-row">
+            <div class="me-l">{{ tt2('v2.edit.lblTags') }}</div>
+            <div class="me-r">
+              <div class="sk__chip-input">
+                <span v-for="(t, i) in metaCtx.tagsArr" :key="'mt' + i" class="sk__chip sk__chip--edit">
+                  {{ t.name }}<a class="sk__chip-x" @click="removeTag(metaCtx, i)">×</a>
+                </span>
+                <input
+                  v-if="metaCtx.tagsArr.length < SKILL_MAX_TAGS"
+                  v-model="metaCtx.tagDraft"
+                  class="sk__chip-entry"
+                  :placeholder="tt('upload_tags_ph')"
+                  @keydown="onTagKeydown($event, metaCtx)"
+                  @blur="commitTag(metaCtx)"
+                />
+              </div>
             </div>
           </div>
         </div>
 
-        <div class="sk__grp">
-          <div class="sk__grp-title">
-            {{ tt('skill_intro') }}<span class="sk__grp-hint">{{ tt('intro_edit_hint') }}</span>
+        <!-- 技能介绍五段：每段悬浮 ✦ -->
+        <div class="me-card">
+          <div class="me-hd">
+            <span class="me-hd-t">{{ tt2('v2.edit.secIntro') }}</span>
+            <button
+              class="me-sec-ai"
+              :disabled="metaCtx.aiBusy || metaCtx.scope === 'official' || !aiReady"
+              @click="aiFillMeta('intro')"
+            >
+              {{ metaCtx.aiBusy && metaCtx.aiTarget === 'intro' ? tt2('v2.edit.busy') : tt2('v2.edit.rewriteIntro') }}
+            </button>
           </div>
-          <div class="sk__fld">
-            <label>{{ tt('ov_scope') }}</label>
-            <textarea v-model="metaCtx.intro.scope" class="sk__textarea sk__textarea--sm" rows="3"></textarea>
-          </div>
-          <div class="sk__fld">
-            <label>{{ tt('ov_steps') }}</label>
-            <textarea v-model="metaCtx.intro.steps" class="sk__textarea sk__textarea--sm" rows="3"></textarea>
-          </div>
-          <div class="sk__fld">
-            <label>{{ tt('ov_products') }}</label>
-            <textarea v-model="metaCtx.intro.products" class="sk__textarea sk__textarea--sm" rows="3"></textarea>
-          </div>
-          <div class="sk__fld">
-            <label>{{ tt('ov_constraints') }}</label>
-            <textarea v-model="metaCtx.intro.constraints" class="sk__textarea sk__textarea--sm" rows="3"></textarea>
-          </div>
-          <div class="sk__fld">
-            <label>{{ tt('ov_review') }}</label>
-            <textarea
-              v-model="metaCtx.intro.review"
-              class="sk__textarea sk__textarea--sm"
-              rows="3"
-              :placeholder="tt('ov_review_ph')"
-            ></textarea>
+          <div v-for="slot in introSlots" :key="'is-' + slot.key" class="me-row me-row--ai">
+            <div class="me-l">{{ tt2(slot.labelKey) }}</div>
+            <div class="me-r">
+              <textarea v-model="metaCtx.intro[slot.key]" class="me-i me-ta me-ta--intro" :rows="slot.rows"></textarea>
+            </div>
+            <button
+              class="me-row-ai"
+              :title="tt2('v2.edit.fieldAiTip')"
+              :disabled="metaCtx.aiBusy || metaCtx.scope === 'official' || !aiReady"
+              @click="aiFillMeta(slot.key)"
+            >
+              {{ metaCtx.aiBusy && metaCtx.aiTarget === slot.key ? '…' : '✦' }}
+            </button>
           </div>
         </div>
       </div>
@@ -1002,10 +1057,10 @@ const KEY_DEFAULTS = {
   upload_tags_ph: '输入后回车或逗号确认',
   upload_summary: '摘要（必填，≤50 字）',
   upload_summary_ph: '一句话说明用途，不要使用 → 或 -> 流程链',
-  upload_display_name: '名称（必填，≤20 字）',
+  upload_display_name: '名称（必填，≤60 字）',
   upload_display_name_ph: '技能名称，可直接用于卡片与详情展示',
   display_name_required: '名称不能为空',
-  display_name_too_long: '名称不能超过 20 个字符',
+  display_name_too_long: '名称不能超过 60 个字符',
   edit_meta: '编辑信息',
   ai_fill_hint: 'AI 识别 SKILL.md 自动填写，仅填充空白项',
   edit_grp_base: '基本信息',
@@ -1164,10 +1219,23 @@ const FEAT_GRADIENT = {
 }
 const agentList = ['vod', 'issue', 'coding', 'qa', 'sre', 'chat', 'auto']
 //: 技能标签上限（Issue #3202；场景市场仍为 3）
-const SKILL_DISPLAY_NAME_MAX = 20
+const SKILL_DISPLAY_NAME_MAX = 60
 const SKILL_MAX_TAGS = 5
 const SKILL_MAX_TAG_LEN = 12
 const SKILL_SUMMARY_MAX = 120
+// 横幅用：把 Agent 类型显示成完整叫法（Chat → Chat Agent）
+function agentLabel(detail) {
+  var label = (agentMeta(detail) || {}).label || ''
+  if (!label) return ''
+  return /agent/i.test(label) ? label : label + ' Agent'
+}
+// 个人技能的 created_by 是 owner uuid（不是人名），不打出来污染横幅
+function creatorLabel(detail) {
+  var v = String((detail && detail.created_by) || '').trim()
+  if (!v) return ''
+  if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(v)) return ''
+  return v
+}
 function agentMeta(s) {
   return AGENT_META[s.agent_type] || {}
 }
@@ -1312,73 +1380,69 @@ function removeTag(form, idx) {
   form.tagsArr.splice(idx, 1)
 }
 // C7：从技能包 SKILL.md frontmatter description 首句预填摘要（用户可改）
-function firstSentenceOfSkillMd(text) {
-  var raw = stripLeadingBom(text).replace(/\r/g, '')
-  var m = raw.match(/^---\s*\n([\s\S]*?)\n---/)
-  var desc = ''
-  if (m) {
-    m[1].split('\n').forEach(function (line) {
-      var i = line.indexOf(':')
-      if (i <= 0) return
-      var k = line.slice(0, i).trim()
-      var v = line.slice(i + 1).trim().replace(/^["']|["']$/g, '')
-      if (k === 'description') desc = v
-    })
-  }
-  if (!desc) desc = raw.replace(/^---[\s\S]*?---/, '').trim()
-  var head = desc.split(/[。！？!?\n]/)[0].trim()
-  return Array.from(head).slice(0, SKILL_SUMMARY_MAX).join('')
+function pickUploadFile() {
+  if (stageLocked.value) return
+  if (upFileInput.value) upFileInput.value.click()
 }
-function readSkillMdFromZip(file) {
-  return file.arrayBuffer().then(function (ab) {
-    var buf = new Uint8Array(ab)
-    var view = new DataView(buf.buffer)
-    var eocd = -1
-    for (var i = buf.length - 22; i >= Math.max(0, buf.length - 65557); i--) {
-      if (view.getUint32(i, true) === 0x06054b50) {
-        eocd = i
-        break
-      }
-    }
-    if (eocd < 0) return ''
-    var count = view.getUint16(eocd + 10, true)
-    var p = view.getUint32(eocd + 16, true)
-    for (var n = 0; n < count; n++) {
-      if (view.getUint32(p, true) !== 0x02014b50) break
-      var method = view.getUint16(p + 10, true)
-      var csize = view.getUint32(p + 20, true)
-      var nameLen = view.getUint16(p + 28, true)
-      var extraLen = view.getUint16(p + 30, true)
-      var commentLen = view.getUint16(p + 32, true)
-      var localOffset = view.getUint32(p + 42, true)
-      var name = new TextDecoder().decode(buf.subarray(p + 46, p + 46 + nameLen))
-      p += 46 + nameLen + extraLen + commentLen
-      if (!/(^|\/)SKILL\.md$/i.test(name)) continue
-      if (view.getUint32(localOffset, true) !== 0x04034b50) return ''
-      var lNameLen = view.getUint16(localOffset + 26, true)
-      var lExtraLen = view.getUint16(localOffset + 28, true)
-      var start = localOffset + 30 + lNameLen + lExtraLen
-      var data = buf.subarray(start, start + csize)
-      if (method === 0) return new TextDecoder().decode(data)
-      if (method === 8 && typeof G.window.DecompressionStream !== 'undefined') {
-        var stream = new Blob([data]).stream().pipeThrough(new G.window.DecompressionStream('deflate-raw'))
-        return new G.window.Response(stream).text()
-      }
-      return ''
-    }
-    return ''
-  })
+// 拖拽落文件：只取第一个 .zip（单次一个包）
+function onDropFile(e) {
+  dragOver.value = false
+  if (stageLocked.value) return
+  var files = (e && e.dataTransfer && e.dataTransfer.files) || []
+  var f = files[0]
+  if (!f) return
+  if (!/\.zip$/i.test(f.name)) {
+    uploadFailed.value = true
+    uploadErrors.value = [tt2('v2.toast.zipOnlyDrop') + f.name]
+    uploadErrCount.value = 0
+    return
+  }
+  uploadForm.file = f
+  uploadFileMeta.name = f.name
+  uploadFileMeta.sizeText = f.size >= 1024 ? (f.size / 1024).toFixed(1) + ' KB' : f.size + ' B'
+  uploadFailed.value = false
+  uploadErrors.value = []
+  uploadErrCount.value = 0
+  uploadStage.value = 'ready'
 }
 function onUploadFileChange(e) {
-  uploadForm.file = (e.target.files && e.target.files[0]) || null
-  if (!uploadForm.file || uploadForm.summary) return
-  readSkillMdFromZip(uploadForm.file)
-    .then(function (text) {
-      if (!text || uploadForm.summary) return
-      var s = firstSentenceOfSkillMd(text)
-      if (s) uploadForm.summary = s
-    })
-    .catch(function () {})
+  var f = (e.target.files && e.target.files[0]) || null
+  if (f && !/\.zip$/i.test(f.name)) {
+    uploadForm.file = null
+    uploadFailed.value = true
+    uploadErrors.value = [tt2('v2.toast.zipOnlyPick') + f.name]
+    uploadErrCount.value = 0
+    if (upFileInput.value) upFileInput.value.value = ''
+    return
+  }
+  uploadForm.file = f
+  uploadFailed.value = false
+  uploadErrors.value = []
+  uploadErrCount.value = 0
+  if (!f) {
+    uploadStage.value = 'idle'
+    uploadFileMeta.name = ''
+    uploadFileMeta.sizeText = ''
+    return
+  }
+  uploadFileMeta.name = f.name
+  uploadFileMeta.sizeText = f.size >= 1024 ? (f.size / 1024).toFixed(1) + ' KB' : f.size + ' B'
+  uploadStage.value = 'ready'
+}
+function resetUploadFile() {
+  if (stageLocked.value) return
+  uploadForm.file = null
+  uploadFileMeta.name = ''
+  uploadFileMeta.sizeText = ''
+  uploadFailed.value = false
+  uploadErrors.value = []
+  uploadErrCount.value = 0
+  uploadStage.value = 'idle'
+  if (upFileInput.value) upFileInput.value.value = ''
+}
+function closeUpload() {
+  if (stageLocked.value) return
+  showUpload.value = false
 }
 
 // ── 列表状态 ──
@@ -1408,17 +1472,7 @@ const l1Opts = computed(function () {
   })
   return opts
 })
-const uploadL2Opts = computed(function () {
-  var hit = catTree.value.filter(function (c) { return String(c.id) === String(uploadForm.catL1) })[0]
-  var opts = [{ value: '0', label: '未分类' }]
-  ;((hit && hit.children) || []).forEach(function (c) {
-    opts.push({ value: String(c.id), label: (c.icon || '') + ' ' + c.name })
-  })
-  return opts
-})
 const activeAgent = ref(-1)
-const activeTag = ref('all')
-const activeTagId = ref('')
 const listLoading = ref(false)
 const currentRepo = ref('')
 const totalPages = computed(() => Math.max(1, Math.ceil(pageTotal.value / pageSize.value)))
@@ -1434,6 +1488,10 @@ function loadCategories() {
     .then(function (d) {
       categories.value = d.categories || []
       catTree.value = d.tree || []
+      // AI 填写契约由后端下发（instruction_max_chars / timeout_seconds），前端不写字面量
+      var cfg = d.ai_fill || {}
+      if (cfg.instruction_max_chars) aiCfg.instructionMax = Number(cfg.instruction_max_chars)
+      if (cfg.timeout_seconds) aiCfg.timeoutMs = Number(cfg.timeout_seconds) * 1000
     })
     .catch(function () {})
 }
@@ -1460,7 +1518,6 @@ function loadSkills() {
   if (q.value) params.push('q=' + encodeURIComponent(q.value))
   if (activeAgent.value >= 0 && agentList[activeAgent.value])
     params.push('agent_type=' + agentList[activeAgent.value])
-  if (activeTagId.value) params.push('category_id=' + encodeURIComponent(activeTagId.value))
   if (activeL1.value) params.push('cat_l1_id=' + activeL1.value)
   if (activeL2.value) params.push('cat_l2_id=' + activeL2.value)
   params.push('page=' + page.value)
@@ -1510,27 +1567,15 @@ function switchTab(t) {
   tab.value = t
   page.value = 1
   activeAgent.value = -1
-  activeTag.value = 'all'
-  activeTagId.value = ''
   loadAll()
 }
 function switchAgent(i) {
   activeAgent.value = activeAgent.value === i ? -1 : i
-  activeTag.value = 'all'
-  activeTagId.value = ''
-  page.value = 1
-  loadSkills()
-}
-function switchTag(label, id) {
-  activeTag.value = label
-  activeTagId.value = id || ''
   page.value = 1
   loadSkills()
 }
 function resetFilters() {
   activeAgent.value = -1
-  activeTag.value = 'all'
-  activeTagId.value = ''
   q.value = ''
   qDraft.value = ''
   page.value = 1
@@ -1655,6 +1700,23 @@ const detailHtml = computed(function () {
   })
 })
 const INTRO_SLOT_KEYS = ['scope', 'steps', 'products', 'constraints', 'review']
+// 技能介绍分条展示：AI 生成（或存量)文本常见「分号长句串」或「\n 分行」，统一
+// 归一为 1. 2. 3. 编号 + 换行；单段纯文本保持原样（不硬拆）。
+function formatOverviewText(text) {
+  var t = String(text || '').trim()
+  if (!t) return ''
+  var lines = t.split(/\n+/).map(function (s) { return s.trim() }).filter(Boolean)
+  if (lines.length <= 1) {
+    // 单行：按分号拆句，只有 ≥2 段才编号（适用范围等散文不受影响）
+    lines = t.split(/；/).map(function (s) { return s.trim() }).filter(Boolean)
+    if (lines.length <= 1) return t
+  }
+  return lines
+    .map(function (s, i) {
+      return /^[(\[]?\d+[.、)）]/.test(s) ? s : (i + 1) + '. ' + s
+    })
+    .join('\n')
+}
 const overviewSlots = computed(function () {
   var slots = extractOverview(detail.value)
   var ov = (detail.value && detail.value.intro_override) || {}
@@ -2172,11 +2234,7 @@ function openDetail(id, tabKey) {
 // 组件内不覆盖——旧实例闭包在 unmount 后不会更新 DOM（批4同款坑）
 function backFromDetail() {
   const from = G.window._skillDetailFrom
-  if (!from || !from.view) {
-    G.app.nav('scene-market')
-    return
-  }
-  if (from.view === 'scene-detail' && from.param) {
+  if (from && from.view === 'scene-detail' && from.param) {
     G.window.renderSceneDetail && G.window.renderSceneDetail(from.param)
     try {
       G.window.history.replaceState(
@@ -2187,19 +2245,21 @@ function backFromDetail() {
     } catch (e) {
       /* replaceState 在隐私模式等场景可能抛错，忽略（与老代码一致） */
     }
-  } else {
-    // 回技能列表
-    detail.value = null
-    pkg.value = null
-    subSkill.value = null
-    G.window._currentView = 'skills:' + tab.value
-    try {
-      G.window.history.replaceState({ view: 'skills' }, '', '#skills')
-    } catch (e) {
-      /* ignore */
-    }
-    loadAll()
+    return
   }
+  // 其余情况一律回技能市场列表（此前误跳 scene-market）：
+  // 列表筛选状态（领域/场景/Agent/搜索词/页码）是同一组件实例的 ref，未销毁，
+  // loadAll() 按原状态重拉，即回到进入详情前的分类筛选页面。
+  detail.value = null
+  pkg.value = null
+  subSkill.value = null
+  G.window._currentView = 'skills:' + tab.value
+  try {
+    G.window.history.replaceState({ view: 'skills' }, '', '#skills')
+  } catch (e) {
+    /* ignore */
+  }
+  loadAll()
 }
 
 // ── 华为云包 ──
@@ -2349,34 +2409,48 @@ const uploadPct = ref(0)
 const uploadForm = reactive({
   agentType: '',
   displayName: '',
-  categoryId: '0',
-  catL1: '0',
-  catL2: '0',
-  tagsArr: [],
-  tagDraft: '',
-  summary: '',
   file: null,
+  // 单次上传只处理一个包；勾选后上传完成自动跑 AI 分析（复用详情页 AI 填写）
+  aiAnalyze: true,
 })
-// 一级分类变更时重置二级，避免提交旧一级下的二级形成跨父级组合
-watch(
-  () => uploadForm.catL1,
-  function (next, prev) {
-    if (next !== prev) uploadForm.catL2 = '0'
-  }
-)
+const uploadFileMeta = reactive({ name: '', sizeText: '' })
+// 六态：idle（未选文件）→ ready → uploading → ai → done；失败时 uploadFailed=true 回到 ready
+const uploadStage = ref('idle')
+const uploadFailed = ref(false)
+const uploadErrors = ref([])
+const uploadErrCount = ref(0)
+const upFileInput = ref(null)
+const dragOver = ref(false)
+const aiMeta = ref(null)
+const uploadedId = ref(0)
+const stageLocked = computed(function () {
+  return uploadStage.value === 'uploading' || uploadStage.value === 'ai'
+})
 const agentOpts = agentList.map(function (at) {
   return { value: at, label: (AGENT_META[at] ? AGENT_META[at].label : at) + ' Agent' }
 })
-const categoryOpts = computed(function () {
-  var opts = [{ value: '0', label: KEY2_DEFAULTS['upload.uncategorized'] }]
-  categories.value.forEach(function (c) {
-    opts.push({ value: String(c.id), label: (c.icon || '') + ' ' + c.name })
-  })
-  return opts
-})
 function downloadTemplate() {
+  // 以 blob 方式触发浏览器下载（Content-Disposition attachment）；
+  // 不再 window.open 新开标签——部分环境会直接弹出 url 而不是落盘下载。
   var token = encodeURIComponent(G.window.localStorage.getItem('token') || '')
-  G.window.open('/api/skills/template?token=' + token, '_blank')
+  fetch('/api/skills/template?token=' + token)
+    .then(function (r) {
+      if (!r.ok) throw new Error('HTTP ' + r.status)
+      return r.blob()
+    })
+    .then(function (blob) {
+      var url = URL.createObjectURL(blob)
+      var a = document.createElement('a')
+      a.href = url
+      a.download = 'skill-template.zip'
+      document.body.appendChild(a)
+      a.click()
+      a.remove()
+      URL.revokeObjectURL(url)
+    })
+    .catch(function () {
+      G.app.showToast(tt2('toast.download_failed'))
+    })
 }
 // Issue #3855：显示名称统一口径——去首尾空格、按 Unicode 码点计数（emoji 计 1）。
 function displayNameLen(v) {
@@ -2396,15 +2470,22 @@ function validateDisplayName(v) {
 }
 function openUpload() {
   uploadForm.displayName = ''
+  uploadForm.agentType = ''
+  uploadForm.file = null
+  uploadForm.aiAnalyze = true
+  uploadFileMeta.name = ''
+  uploadFileMeta.sizeText = ''
+  uploadStage.value = 'idle'
+  uploadFailed.value = false
+  uploadErrors.value = []
+  uploadErrCount.value = 0
+  aiMeta.value = null
   showUpload.value = true
 }
 function doUpload() {
+  if (stageLocked.value) return
   if (!uploadForm.file) {
-    G.app.showToast(
-      KEY2_DEFAULTS['upload.file_label'] === 'upload.file_label'
-        ? '请选择 ZIP 文件'
-        : '请选择 ZIP 文件'
-    )
+    G.app.showToast(tt2('v2.toast.pickZip'))
     return
   }
   var displayName = validateDisplayName(uploadForm.displayName)
@@ -2413,42 +2494,101 @@ function doUpload() {
     G.app.showToast('请选择 Agent 类型')
     return
   }
-  if (!String(uploadForm.summary || '').trim()) {
-    tagToast('summary_required')
-    return
-  }
-  commitTag(uploadForm)
   var fd = new FormData()
   fd.append('file', uploadForm.file)
   fd.append('display_name', displayName)
   fd.append('scope', tab.value)
   fd.append('agent_type', uploadForm.agentType)
-  fd.append('category_id', String(parseInt(uploadForm.categoryId, 10)))
-  fd.append('cat_l1_id', String(parseInt(uploadForm.catL1, 10) || 0))
-  fd.append('cat_l2_id', String(parseInt(uploadForm.catL2, 10) || 0))
-  fd.append('tags', JSON.stringify(uploadForm.tagsArr || []))
-  fd.append('summary', uploadForm.summary || '')
   if (tab.value === 'repo' && currentRepo.value) fd.append('repo', currentRepo.value)
-  uploading.value = true
+  uploadFailed.value = false
+  uploadErrors.value = []
+  uploadErrCount.value = 0
+  uploadStage.value = 'uploading'
   uploadPct.value = 0
-  uploadDone.value = false
   G.API.upload('/skills/upload', fd, function (pct) {
     uploadPct.value = pct
   })
     .then(function (r) {
-      uploading.value = false
-      uploadDone.value = true
-      showUpload.value = false
-      G.app.showToast(r.message || '上传成功')
-      loadAll()
+      uploadPct.value = 100
+      uploadedId.value = (r && (r.id || r.skill_id)) || 0
+      if (uploadForm.aiAnalyze && uploadedId.value) {
+        runUploadAiFill(uploadedId.value)
+      } else {
+        uploadStage.value = 'done'
+        G.app.showToast((r && r.message) || tt2('v2.toast.uploadOk'))
+        loadAll()
+      }
     })
     .catch(function (e) {
-      uploading.value = false
+      uploadStage.value = 'ready'
+      uploadFailed.value = true
       uploadPct.value = 0
+      var list = (e && e.errors && Array.isArray(e.errors)) ? e.errors.slice() : []
       var msg = (e && e.message) || '上传失败'
-      if (e && e.errors && Array.isArray(e.errors) && e.errors.length > 0) msg = e.errors.join('；')
+      if (!list.length) list = [msg]
+      // 后端错误行可能自带「；支持的文件格式：…」——格式清单由界面统一给，这里截掉避免重复
+      uploadErrors.value = list.map(function (line) {
+        var cut = String(line).split('；支持的文件格式')
+        return cut[0]
+      })
+      // 数量：累加各行「共 N 个」；取不到时按条目数降级
+      var total = 0
+      uploadErrors.value.forEach(function (line) {
+        var m = /共\s*(\d+)\s*个/.exec(line)
+        if (m && /文件|类型|可执行/.test(line)) total += parseInt(m[1], 10)
+      })
+      // 非文件类错误（版本号、重名等）不报「N 个文件」
+      uploadErrCount.value = total
+      // 兼容旧接口：错误在 detail 内（{message, errors}）
+      if (!uploadErrors.value.length && e && e.detail && e.detail.errors) {
+        uploadErrors.value = e.detail.errors
+      }
       G.app.showToast(msg)
     })
+}
+// 上传成功后：勾选了 AI 分析 → 先建议再写回（复用详情页 AI 填写 + 元信息 PATCH）
+function runUploadAiFill(sid) {
+  if (!aiReady.value) {
+    // 契约未就绪：不发起 AI 请求，直接进入完成态（技能已入库）
+    uploadStage.value = 'done'
+    G.app.showToast(tt2('v2.toast.aiUnavailable'))
+    loadAll()
+    return
+  }
+  uploadStage.value = 'ai'
+  G.API.post('/skills/by-id/' + encodeURIComponent(sid) + '/ai-fill', {}, aiCfg.timeoutMs)
+    .then(function (meta) {
+      if (!meta || (!meta.description && !meta.summary)) {
+        uploadStage.value = 'done'
+        G.app.showToast(tt2('v2.toast.uploadOkNoAi'))
+        loadAll()
+        return
+      }
+      var patch = {}
+      if (meta.summary) patch.summary = meta.summary
+      if (meta.description) patch.description = meta.description
+      if (meta.intro && typeof meta.intro === 'object') patch.intro = meta.intro
+      if (meta.tags && meta.tags.length) patch.tags = meta.tags
+      return G.API.patch('/skills/' + encodeURIComponent(sid), patch).then(function () {
+        aiMeta.value = meta
+        uploadStage.value = 'done'
+        G.app.showToast(tt2('v2.toast.uploadOkAi'))
+        loadAll()
+      })
+    })
+    .catch(function () {
+      // AI 失败不阻断上传本身：技能已入库，提示后可在详情页重试
+      uploadStage.value = 'done'
+      aiMeta.value = null
+      G.app.showToast(tt2('v2.toast.uploadAiFail'))
+      loadAll()
+    })
+}
+function goUploadedDetail() {
+  var id = uploadedId.value
+  showUpload.value = false
+  if (id) openDetail(id)
+  loadAll()
 }
 
 // ── Issue #561：上传更新技能（覆盖当前内容，ID/场景引用/点赞保留） ──
@@ -2521,6 +2661,22 @@ function doUpdate() {
 }
 
 // ── C8：免传包编辑元信息（PATCH /api/skills/{id}） ──
+const INTRO_SLOTS = [
+  { key: 'scope', labelKey: 'v2.edit.slotScope', rows: 5 },
+  { key: 'steps', labelKey: 'v2.edit.slotSteps', rows: 5 },
+  { key: 'products', labelKey: 'v2.edit.slotProducts', rows: 5 },
+  { key: 'constraints', labelKey: 'v2.edit.slotConstraints', rows: 5 },
+  { key: 'review', labelKey: 'v2.edit.slotReview', rows: 5 },
+]
+// W1 指令条的快捷示例
+const AI_QUICK_PROMPTS = ['语气更专业', '内容更精简', '内容更详细']
+const introSlots = INTRO_SLOTS
+// AI 填写契约：全部来自后端 GET /skills/categories 的 ai_fill 字段。
+// 未拿到契约时 fail-closed（按钮禁用 + 提示刷新），前端不写任何兜底数值或网络余量。
+const aiCfg = reactive({ instructionMax: null, timeoutMs: null })
+const aiReady = computed(function () {
+  return !!(aiCfg.instructionMax && aiCfg.timeoutMs)
+})
 const metaCtx = reactive({
   open: false,
   id: 0,
@@ -2537,6 +2693,8 @@ const metaCtx = reactive({
   intro: { scope: '', steps: '', products: '', constraints: '', review: '' },
   busy: false,
   aiBusy: false,
+  aiTarget: '',
+  aiPrompt: '',
 })
 // 抽屉头部的归属上下文：scope · 仓库 · 元信息编辑不覆盖 SKILL.md 正文
 const editMetaSubtitle = computed(function () {
@@ -2585,37 +2743,90 @@ function askEditMeta(s) {
   metaCtx.aiBusy = false
 }
 // Issue #3976：AI 填写——异步识别 SKILL.md，只回填当前为空的字段，失败不清空已填内容。
-function aiFillMeta() {
+function aiFillMeta(target, instruction) {
+  var scope = target || 'all'
+  var extra = String(instruction == null ? (scope === 'all' ? metaCtx.aiPrompt : '') : instruction || '').trim()
   if (metaCtx.scope === 'official' || metaCtx.aiBusy) return
   metaCtx.aiBusy = true
-  G.API.post('/skills/by-id/' + encodeURIComponent(metaCtx.id) + '/ai-fill', {})
+  metaCtx.aiTarget = scope
+  // 前端超时完全取后端契约 timeout_seconds（无前端自造余量）；
+  // glm 系模型完整产出实测 ~90s，默认契约 180s 足够，可用 env 调整
+  var payload = extra ? { instruction: extra } : {}
+  // 「全部重新生成」：先清空概述/描述/五段/标签，再回填；失败时原样恢复，避免白丢内容
+  var snapshot = scope === 'all' ? {
+    summary: metaCtx.summary,
+    description: metaCtx.description,
+    intro: Object.assign({}, metaCtx.intro),
+    tags: metaCtx.tagsArr.slice(),
+  } : null
+  if (scope === 'all') {
+    metaCtx.summary = ''
+    metaCtx.description = ''
+    Object.keys(metaCtx.intro || {}).forEach(function (k) { metaCtx.intro[k] = '' })
+    metaCtx.tagsArr.length = 0
+  }
+  G.API.post('/skills/by-id/' + encodeURIComponent(metaCtx.id) + '/ai-fill', payload, aiCfg.timeoutMs)
     .then(function (r) {
       metaCtx.aiBusy = false
+      metaCtx.aiTarget = ''
       if (!r) return
-      if (!String(metaCtx.summary || '').trim() && r.summary) metaCtx.summary = r.summary
-      if (!String(metaCtx.description || '').trim() && r.description) {
-        metaCtx.description = r.description
-      }
       var intro = r.intro || {}
-      Object.keys(metaCtx.intro || {}).forEach(function (k) {
-        if (!String(metaCtx.intro[k] || '').trim() && intro[k]) {
-          metaCtx.intro[k] = String(intro[k])
-        }
-      })
-      ;(r.tags || []).forEach(function (t) {
-        var name = String((t && t.name) || t || '').trim()
-        if (!name || metaCtx.tagsArr.length >= SKILL_MAX_TAGS) return
-        var exists = metaCtx.tagsArr.some(function (x) {
-          return String(x.name || '').toLowerCase() === name.toLowerCase()
+      // 领域/子领域也按 AI 建议回填（后端已按分类树校验，0=未选）
+      // 先落领域，等二级选项按新领域渲染出来后再落子领域，否则会被空格子值冲回 0
+      if (r.cat_l1_id) {
+        metaCtx.catL1 = String(r.cat_l1_id)
+        metaCtx.catL2 = '0'
+        var pendingL2 = r.cat_l2_id ? String(r.cat_l2_id) : ''
+        setTimeout(function () {
+          if (pendingL2) metaCtx.catL2 = pendingL2
+        }, 60)
+      }
+      if (scope === 'all') {
+        // 全部重新生成：清空过的内容整体回填（指令只影响生成口径，不改变覆盖范围）
+        if (r.summary) metaCtx.summary = r.summary
+        if (r.description) metaCtx.description = r.description
+        Object.keys(intro).forEach(function (k) { if (intro[k]) metaCtx.intro[k] = String(intro[k]) })
+        mergeAiTags(r.tags)
+      } else if (scope === 'base') {
+        // 本节：覆盖摘要与描述
+        if (r.summary) metaCtx.summary = r.summary
+        if (r.description) metaCtx.description = r.description
+      } else if (scope === 'intro') {
+        Object.keys(intro).forEach(function (k) {
+          if (intro[k]) metaCtx.intro[k] = String(intro[k])
         })
-        if (!exists) metaCtx.tagsArr.push({ name: name, source: 'manual' })
-      })
+      } else if (scope === 'tags') {
+        metaCtx.tagsArr.length = 0
+        mergeAiTags(r.tags)
+      } else if (metaCtx.intro && Object.prototype.hasOwnProperty.call(metaCtx.intro, scope)) {
+        // 单个槽位：只覆盖这一段
+        if (intro[scope]) metaCtx.intro[scope] = String(intro[scope])
+      }
       G.app.showToast(tt2('toast.ai_filled'))
     })
     .catch(function (e) {
       metaCtx.aiBusy = false
+      metaCtx.aiTarget = ''
+      if (snapshot) {
+        metaCtx.summary = snapshot.summary
+        metaCtx.description = snapshot.description
+        Object.keys(snapshot.intro).forEach(function (k) { metaCtx.intro[k] = snapshot.intro[k] })
+        metaCtx.tagsArr.length = 0
+        snapshot.tags.forEach(function (t) { metaCtx.tagsArr.push(t) })
+      }
       G.app.showToast(tt2('toast.ai_fill_failed').replace('{{msg}}', (e && e.message) || ''))
     })
+}
+// AI 建议标签并入（去重、受上限约束）
+function mergeAiTags(tags) {
+  ;(tags || []).forEach(function (t) {
+    var name = String((t && t.name) || t || '').trim()
+    if (!name || metaCtx.tagsArr.length >= SKILL_MAX_TAGS) return
+    var exists = metaCtx.tagsArr.some(function (x) {
+      return String(x.name || '').toLowerCase() === name.toLowerCase()
+    })
+    if (!exists) metaCtx.tagsArr.push({ name: name, source: 'manual' })
+  })
 }
 function doEditMeta() {
   var displayName = validateDisplayName(metaCtx.displayName)
@@ -3550,16 +3761,6 @@ onMounted(function () {
 }
 
 /* ===== Issue #3168 技能详情页（skd-* 隔离，D12 规范） ===== */
-.skd-back {
-  margin-bottom: 12px;
-  border: 1px solid var(--hairline);
-  background: var(--c);
-  border-radius: var(--rd);
-  padding: 6px 14px;
-  font-size: 12px;
-  color: var(--t2);
-  cursor: pointer;
-}
 .skd-page {
   display: flex;
   flex-direction: column;
@@ -3576,6 +3777,21 @@ onMounted(function () {
   .skd-card {
     padding: 16px;
   }
+}
+.skd-back {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  border: none;
+  background: transparent;
+  color: var(--t2);
+  font-size: 12.5px;
+  padding: 2px 4px;
+  margin-bottom: 10px;
+  cursor: pointer;
+}
+.skd-back:hover {
+  color: var(--t);
 }
 .skd-head {
   display: flex;
@@ -3676,9 +3892,6 @@ onMounted(function () {
   background: var(--a);
   border-color: var(--a);
   color: var(--sk-on-accent);
-}
-.skd-like.liked {
-  color: var(--a);
 }
 .skd-tabs {
   position: sticky;
@@ -3785,6 +3998,7 @@ onMounted(function () {
 }
 .skd-ov-text {
   margin: 0;
+  white-space: pre-line;
   font-size: 13px;
   line-height: 1.7;
   color: var(--t2);
@@ -4117,5 +4331,885 @@ onMounted(function () {
   padding: 10px 8px;
   border-bottom: 1px solid var(--hairline);
   vertical-align: top;
+}
+
+/* ═══ 上传技能弹窗（A 方案 · 六态） ═══ */
+.up {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.up-ctx {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--t2);
+}
+.up-ctx-pill {
+  padding: 1px 8px;
+  border-radius: 99px;
+  background: var(--a-soft, var(--c-accent-soft));
+  color: var(--a);
+  font-weight: 500;
+}
+.up-ctx-dot {
+  color: var(--t3);
+}
+/* 模板下载条：置顶醒目 */
+.up-tpl {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  border: 1px solid var(--b);
+  border-radius: 9px;
+  background: var(--c-bg-elevated);
+  padding: 9px 12px;
+}
+.up-tpl-ic {
+  width: 26px;
+  height: 26px;
+  border-radius: 7px;
+  background: var(--c-accent-soft);
+  color: var(--a);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 14px;
+  font-weight: 700;
+  flex-shrink: 0;
+}
+.up-tpl-tx {
+  min-width: 0;
+}
+.up-tpl-t1 {
+  font-size: 11.5px;
+  font-weight: 600;
+}
+.up-tpl-t2 {
+  font-size: 10.5px;
+  color: var(--t3);
+  margin-top: 1px;
+}
+/* 拖拽区（仅有未选文件时出现） */
+.up-drop {
+  position: relative;
+  border: 1.5px dashed var(--c-border);
+  border-radius: 10px;
+  background: var(--c-bg-elevated);
+  padding: 24px 18px;
+  text-align: center;
+  cursor: pointer;
+  transition: all 0.15s;
+}
+.up-drop:hover,
+.up-drop--over {
+  border-color: var(--a);
+  background: var(--c-accent-soft);
+}
+.up-drop-input {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  opacity: 0;
+  cursor: pointer;
+}
+.up-drop-ic {
+  width: 36px;
+  height: 36px;
+  border-radius: 9px;
+  background: var(--c-bg-elevated);
+  border: 1px solid var(--b);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  margin: 0 auto 8px;
+  color: var(--t2);
+  font-size: 15px;
+}
+.up-drop-t1 {
+  font-size: 12.5px;
+  font-weight: 550;
+}
+.up-drop-t1 em {
+  font-style: normal;
+  color: var(--a);
+}
+.up-drop-t2 {
+  font-size: 11px;
+  color: var(--t3);
+  margin-top: 3px;
+}
+.up-hidden {
+  display: none;
+}
+/* 文件卡 */
+.up-file {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 12px;
+  border: 1px solid var(--b);
+  border-radius: 9px;
+}
+.up-file--bad {
+  border-color: var(--c-danger-soft);
+  background: var(--c-danger-soft);
+}
+.up-file-fz {
+  width: 30px;
+  height: 30px;
+  border-radius: 7px;
+  background: var(--c-accent-soft);
+  color: var(--a);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 9px;
+  font-weight: 700;
+  flex-shrink: 0;
+}
+.up-file--bad .up-file-fz {
+  background: var(--c-danger-soft);
+  color: var(--r);
+}
+.up-file-main {
+  min-width: 0;
+}
+.up-file-fn {
+  font-size: 12px;
+  font-weight: 550;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.up-file-fm {
+  font-size: 10.5px;
+  color: var(--t3);
+}
+.up-file-ok {
+  color: var(--g);
+  font-size: 11px;
+  margin-left: auto;
+}
+.up-file-bad {
+  color: var(--r);
+  font-size: 11px;
+  margin-left: auto;
+}
+.up-file-rm {
+  border: none;
+  background: none;
+  color: var(--t3);
+  cursor: pointer;
+  font-size: 11px;
+  padding: 2px 6px;
+  border-radius: 5px;
+}
+.up-file-rm:hover:not(:disabled) {
+  background: var(--bg);
+  color: var(--t);
+}
+.up-file-rm:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+/* 失败清单 */
+.up-err {
+  border: 1px solid var(--c-danger-soft);
+  background: var(--c-danger-soft);
+  border-radius: 9px;
+  padding: 11px 13px;
+}
+.up-err-h {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--r);
+}
+.up-err-line {
+  font-size: 11.5px;
+  color: var(--t2);
+  line-height: 1.75;
+  margin-top: 4px;
+}
+.up-err-fmt {
+  font-size: 11px;
+  color: var(--t3);
+  margin-top: 7px;
+  line-height: 1.6;
+}
+.up-divider {
+  height: 1px;
+  background: var(--b);
+  margin: 2px 0;
+}
+/* 字段：名称 + Agent 并排 */
+.up-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px 14px;
+}
+.up-f {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+.up-f > label {
+  font-size: 11px;
+  color: var(--t2);
+  font-weight: 500;
+  width: auto;
+}
+.up-req {
+  color: var(--r);
+}
+.up-ipt {
+  padding: 7px 10px;
+  border: 1px solid var(--b);
+  border-radius: 7px;
+  font-size: 12px;
+  background: var(--c);
+  outline: none;
+  color: var(--t);
+  width: 100%;
+  font-family: inherit;
+}
+.up-ipt:focus {
+  border-color: var(--a);
+}
+.up-ipt:disabled {
+  background: var(--c-bg-elevated);
+  color: var(--t2);
+  cursor: not-allowed;
+}
+.up-cnt {
+  font-size: 10.5px;
+  color: var(--t3);
+  align-self: flex-end;
+  margin-top: -2px;
+}
+/* AI 勾选 */
+.up-ck {
+  display: flex;
+  gap: 9px;
+  align-items: flex-start;
+  cursor: pointer;
+}
+.up-ck input[type='checkbox'] {
+  width: 15px;
+  height: 15px;
+  margin-top: 2px;
+  accent-color: var(--a);
+  flex-shrink: 0;
+  cursor: pointer;
+}
+.up-ck--off {
+  opacity: 0.7;
+  cursor: not-allowed;
+}
+.up-ck-t {
+  display: block;
+  font-size: 12px;
+  font-weight: 550;
+  color: var(--t);
+}
+.up-ck-s {
+  display: block;
+  font-size: 10.5px;
+  color: var(--t3);
+  line-height: 1.55;
+  margin-top: 2px;
+}
+/* 进度 */
+.up-prog {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.up-prog-bar {
+  flex: 1;
+  height: 6px;
+  background: var(--bg);
+  border-radius: 99px;
+  overflow: hidden;
+}
+.up-prog-bar > div {
+  height: 100%;
+  background: var(--a);
+  border-radius: 99px;
+  transition: width 0.2s;
+}
+.up-prog-t {
+  font-size: 11px;
+  color: var(--t2);
+  width: 42px;
+  text-align: right;
+}
+/* AI 分析中 */
+.up-ai {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  justify-content: center;
+  font-size: 11px;
+  color: var(--t3);
+  padding: 2px 0;
+}
+.up-dots {
+  display: inline-flex;
+  gap: 3px;
+}
+.up-dots i {
+  width: 4px;
+  height: 4px;
+  border-radius: 50%;
+  background: var(--a);
+  opacity: 0.45;
+  animation: upPl 1.2s infinite;
+}
+.up-dots i:nth-child(2) {
+  animation-delay: 0.2s;
+}
+.up-dots i:nth-child(3) {
+  animation-delay: 0.4s;
+}
+@keyframes upPl {
+  0%, 80%, 100% {
+    opacity: 0.35;
+    transform: scale(0.9);
+  }
+  40% {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+/* 完成态 */
+.up-done {
+  text-align: center;
+  padding: 18px 4px 6px;
+}
+.up-done-ic {
+  width: 40px;
+  height: 40px;
+  border-radius: 50%;
+  background: var(--c-success);
+  color: var(--g);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  margin: 0 auto 10px;
+  font-size: 19px;
+  font-weight: 700;
+}
+.up-done-t {
+  font-size: 14px;
+  font-weight: 650;
+}
+.up-done-s {
+  font-size: 11.5px;
+  color: var(--t2);
+  margin-top: 4px;
+}
+.up-ai-box {
+  border: 1px solid var(--b);
+  border-radius: 9px;
+  background: var(--c-bg-elevated);
+  padding: 11px 13px;
+  margin-top: 14px;
+  text-align: left;
+}
+.up-ai-box-h {
+  font-size: 10.5px;
+  color: var(--t3);
+  font-weight: 600;
+  letter-spacing: 0.4px;
+  margin-bottom: 5px;
+}
+.up-ai-box-t {
+  font-size: 12px;
+  line-height: 1.75;
+  white-space: pre-line;
+}
+.up-ai-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 9px;
+}
+.up-tag {
+  padding: 2px 8px;
+  border-radius: 5px;
+  background: var(--bg);
+  border: 1px solid var(--b);
+  color: var(--t2);
+  font-size: 11px;
+}
+@media (max-width: 560px) {
+  .up-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+/* ═══ 编辑信息 W2：Apple 瓦片 + 每节 AI ═══ */
+.me {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding-bottom: 4px;
+}
+.me-cmd {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  background: var(--c-bg);
+  border-radius: 22px;
+  padding: 8px;
+}
+.me-cmd-ic {
+  width: 38px;
+  height: 38px;
+  border-radius: 12px;
+  background: var(--c-bg-elevated);
+  color: var(--a);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 16px;
+  flex-shrink: 0;
+}
+.me-cmd-i {
+  flex: 1;
+  min-width: 0;
+  border: none;
+  outline: none;
+  background: none;
+  font-family: inherit;
+  font-size: 14px;
+  color: var(--t);
+  padding: 0 4px;
+}
+.me-cmd-i::placeholder {
+  color: var(--c-text-3);
+}
+.me-cmd-cnt {
+  font-size: 10.5px;
+  color: var(--c-text-3);
+  margin-right: 4px;
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
+}
+.me-cmd-run {
+  padding: 10px 20px;
+  border-radius: 980px;
+  border: none;
+  background: var(--a);
+  color: var(--c-bg-elevated);
+  font-size: 13px;
+  font-weight: 600;
+  font-family: inherit;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.me-cmd-run:hover:not(:disabled) {
+  background: var(--ah);
+}
+.me-cmd-run:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+.me-cmd-hint {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  padding: 0 4px 2px;
+}
+.me-cmd-lb {
+  font-size: 11.5px;
+  color: var(--c-text-3);
+}
+.me-q {
+  padding: 4px 11px;
+  border-radius: 980px;
+  border: none;
+  background: var(--c-bg);
+  color: var(--c-text-2);
+  font-size: 11.5px;
+  font-family: inherit;
+  cursor: pointer;
+}
+.me-q:hover {
+  background: var(--c-border);
+  color: var(--t);
+}
+.me-tip {
+  font-size: 11.5px;
+  color: var(--t3);
+  line-height: 1.45;
+}
+.me-top .a-btn {
+  margin-left: auto;
+}
+/* 瓦片：24px 圆角、浅灰底、无边框（Apple 采样值） */
+.me-card {
+  background: var(--c-bg);
+  border-radius: 24px;
+  padding: 6px 0 4px;
+}
+.me-hd {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 14px 24px 4px;
+}
+.me-hd-t {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--c-text-3);
+  letter-spacing: 0.03em;
+}
+/* 每节 AI 胶囊 */
+.me-sec-ai {
+  margin-left: auto;
+  padding: 5px 12px;
+  border-radius: 980px;
+  border: none;
+  background: var(--c-accent-soft);
+  color: var(--a);
+  font-size: 11.5px;
+  font-weight: 600;
+  font-family: inherit;
+  cursor: pointer;
+  transition: 0.15s;
+}
+.me-sec-ai:hover:not(:disabled) {
+  background: var(--c-accent-glow);
+}
+.me-sec-ai:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+.me-row {
+  position: relative;
+  display: flex;
+  gap: 22px;
+  padding: 12px 24px;
+  align-items: flex-start;
+}
+.me-l {
+  width: 116px;
+  flex-shrink: 0;
+  font-size: 13px;
+  color: var(--c-text-2);
+  padding-top: 11px;
+  line-height: 1.4;
+}
+.me-l em {
+  font-style: normal;
+  color: var(--c-danger);
+  margin-left: 2px;
+}
+.me-r {
+  flex: 1;
+  min-width: 0;
+}
+.me-r.me-two {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+}
+/* 输入：白底、无边框、12px 圆角，聚焦出蓝光圈 */
+.me-i {
+  width: 100%;
+  background: var(--c-bg-elevated);
+  border: 1px solid transparent;
+  border-radius: 12px;
+  padding: 9px 13px;
+  font-size: 13px;
+  font-family: inherit;
+  color: var(--t);
+  outline: none;
+  transition: 0.15s;
+}
+.me-i:hover {
+  border-color: var(--c-border);
+}
+.me-i:focus {
+  border-color: var(--a);
+  box-shadow: 0 0 0 4px var(--c-accent-glow);
+}
+.me-ta {
+  resize: vertical;
+  line-height: 1.65;
+}
+/* 五段介绍统一按 5 行高显示（min-height ≈ 5 × 13px × 1.65 + padding） */
+.me-ta--intro {
+  min-height: 122px;
+}
+.me-cnt {
+  float: right;
+  margin-top: 4px;
+  font-size: 10.5px;
+  color: var(--c-text-3);
+  font-variant-numeric: tabular-nums;
+}
+.me-hint {
+  font-size: 11px;
+  color: var(--c-text-3);
+  margin-top: 4px;
+  line-height: 1.45;
+}
+/* 段落悬浮出现的单段 ✦ */
+.me-row-ai {
+  position: absolute;
+  right: 16px;
+  top: 9px;
+  padding: 3px 9px;
+  border-radius: 980px;
+  border: 1px solid var(--c-accent-glow);
+  background: var(--c-bg-elevated);
+  color: var(--a);
+  font-size: 10.5px;
+  font-weight: 600;
+  font-family: inherit;
+  cursor: pointer;
+  opacity: 0;
+  transition: 0.12s;
+}
+.me-row--ai:hover .me-row-ai,
+.me-row--ai:focus-within .me-row-ai {
+  opacity: 1;
+}
+.me-row-ai:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+/* ═══ 详情页 E 方案：横幅 + bento 概览 ═══ */
+.skd-head.skd-head--banner {
+  background: linear-gradient(150deg, var(--c-banner-grad-1) 0%, var(--c-banner-grad-2) 55%, var(--c-banner-grad-3) 100%);
+  border: 1px solid var(--hairline);
+  border-radius: 22px;
+  padding: 20px 26px;
+  display: flex;
+  gap: 20px;
+  /* 文字块与右侧操作列等高居中，避免底部一大片空白 */
+  align-items: stretch;
+}
+.skd-head--banner .skd-head-main {
+  display: flex;
+  flex-direction: column;
+  /* 名称固定在顶部与图标齐平；下面几行保持轻间隔 */
+  justify-content: flex-start;
+  gap: 2px;
+}
+.skd-head--banner .skd-head-summary {
+  margin-top: 7px;
+}
+.skd-head--banner .skd-tags {
+  margin: 2px 0 0;
+}
+.skd-head--banner .skd-meta {
+  margin-top: 8px;
+  font-size: 11.5px;
+  color: var(--c-text-3);
+  gap: 12px;
+}
+.skd-head--banner .skd-ico {
+  width: 72px;
+  height: 72px;
+  border-radius: 18px;
+  font-size: 28px;
+  /* 图标贴顶，与标题首行同高 */
+  align-self: flex-start;
+  margin-top: 2px;
+  box-shadow: 0 6px 18px var(--c-accent-glow);
+}
+.skd-head--banner .skd-name {
+  font-size: 25px;
+  letter-spacing: -0.02em;
+}
+.skd-head--banner .skd-head-summary {
+  max-width: 620px;
+}
+.skd-head--banner .skd-tags .skd-chip {
+  background: var(--glass-bg-strong);
+}
+/* 右上角操作：竖排、编辑信息置顶为主按钮 */
+.skd-head--banner .skd-head-actions {
+  flex-direction: column;
+  justify-content: center;
+  width: 158px;
+  gap: 4px;
+  margin-left: auto;
+}
+.skd-head--banner .skd-head-actions .skd-btn {
+  width: 100%;
+  justify-content: center;
+  border-radius: 999px;
+  padding: 6px 12px;
+}
+.skd-btn-edit {
+  font-weight: 600;
+}
+.skd-btn-danger {
+  color: var(--c-danger);
+  border-color: var(--c-danger);
+}
+/* 概览：两块并排 + 通栏五段 + 通栏评论 */
+.skd-ov-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 2fr) minmax(0, 1fr);
+  gap: 14px;
+  /* 两张卡等高：右侧信息卡随左侧概述一起拉满，边线对齐不突兀 */
+  align-items: stretch;
+}
+.skd-ov-main,
+.skd-ov-side {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+}
+/* 信息栏行数少时均分高度，避免底部一大片空白 */
+.skd-ov-side.skd-metatable .skd-row {
+  flex: 1;
+  align-items: center;
+}
+.skd-ov-grid > .skd-card {
+  margin: 0;
+}
+.skd-ov-main {
+  grid-column: 1;
+  grid-row: 1;
+}
+.skd-ov-side {
+  grid-column: 2;
+  grid-row: 1;
+}
+.skd-ov-full {
+  grid-column: 1 / -1;
+}
+.skd-ov-grid .skd-comments {
+  padding-bottom: 18px;
+}
+@media (max-width: 860px) {
+  .skd-ov-grid {
+    grid-template-columns: 1fr;
+  }
+  .skd-ov-main,
+  .skd-ov-side {
+    grid-column: 1;
+    grid-row: auto;
+  }
+  .skd-head.skd-head--banner {
+    flex-wrap: wrap;
+  }
+  .skd-head--banner .skd-head-actions {
+    width: 100%;
+    margin-left: 0;
+  }
+}
+
+/* ═══ 详情页视觉对齐预览稿（更松、更圆、更轻） ═══ */
+.skd-page {
+  gap: 18px;
+}
+/* 卡片：16px 圆角 + 更软的边线与阴影 */
+/* B 方案：近白卡 + 轻影无边框（灰底上自然浮起） */
+.skd-card {
+  border-radius: 16px;
+  border: 1px solid transparent;
+  background: var(--c-card);
+  box-shadow: var(--shadow-1);
+  padding: 18px 20px;
+}
+/* 横幅：更柔和的渐变 + 轻投影 */
+.skd-head.skd-head--banner {
+  border-radius: 22px;
+  border-color: var(--c-accent-soft);
+  padding: 22px 26px;
+  box-shadow: var(--shadow-2);
+}
+.skd-head--banner .skd-name {
+  font-size: 26px;
+  letter-spacing: -0.02em;
+}
+.skd-head--banner .skd-head-summary {
+  font-size: 13.5px;
+  color: var(--c-text-2);
+  line-height: 1.6;
+}
+/* 横幅内标签：白底胶囊，更干净 */
+.skd-head--banner .skd-chip,
+.skd-head--banner .skd-tags .skd-chip {
+  background: var(--c-bg-elevated);
+  border: 1px solid var(--c-border);
+  color: var(--t2);
+}
+.skd-head--banner .agent-badge {
+  background: var(--c-accent-soft);
+  color: var(--a);
+  border: none;
+  font-weight: 600;
+}
+.skd-head--banner .skd-badge {
+  background: var(--c-success-soft);
+  color: var(--c-success);
+}
+/* 横幅内按钮：胶囊形，主按钮更醒目 */
+.skd-head--banner .skd-head-actions .skd-btn {
+  border-radius: 999px;
+  padding: 7px 14px;
+  font-size: 12.5px;
+  border-color: var(--c-border);
+}
+.skd-head--banner .skd-head-actions .skd-btn-primary {
+  border-color: var(--a);
+  box-shadow: var(--shadow-2);
+}
+.skd-head--banner .skd-head-actions .skd-btn-danger {
+  border-color: var(--c-danger);
+}
+/* Tab 条：胶囊容器 + 更轻的边界 */
+.skd-tabs {
+  border-radius: 14px;
+  border-color: var(--c-border);
+  padding: 4px 8px;
+  gap: 2px;
+}
+.skd-tab {
+  padding: 10px 14px;
+  border-radius: 10px 10px 0 0;
+}
+.skd-tab.on {
+  color: var(--t);
+  border-bottom-color: var(--t);
+}
+/* 标题与正文排版 */
+.skd-h2 {
+  font-size: 15px;
+  font-weight: 650;
+  letter-spacing: -0.01em;
+  margin-bottom: 10px;
+}
+.skd-desc,
+.skd-ov-text {
+  font-size: 13.5px;
+  line-height: 1.8;
+  color: var(--t2);
+}
+/* 评论区：更宽松 */
+.skd-comments .skd-textarea {
+  border-radius: 12px;
+  background: var(--c-bg-elevated);
+}
+.skd-comment {
+  padding: 12px 0;
+}
+.skd-comment-body {
+  font-size: 13px;
+  line-height: 1.7;
 }
 </style>

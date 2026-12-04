@@ -99,6 +99,14 @@
     "obs_llm_usage": "insight",
     "obs_llm_usage_archive": "insight",
     "obs_log": "insight",
+    "grape_t_obs_track_event": "insight",
+    "grape_t_obs_track_uv_day": "insight",
+    "grape_t_obs_track_rollup": "insight",
+    "grape_t_obs_track_dim_repo": "insight",
+    "grape_t_obs_track_dim_node": "insight",
+    "grape_t_obs_track_event_catalog": "insight",
+    "grape_t_obs_track_ingest_reject": "insight",
+    "grape_t_obs_track_audit": "insight",
     "obs_metric_rollup": "insight",
     "grape_t_obs_runtime_credential_rejects": "insight",
     "obs_runtime_samples": "insight",
@@ -167,7 +175,8 @@
     "grape_t_event_agent_logs": "runtime",
     "grape_t_event_agent_logs_backup": "runtime",
     "grape_t_org_dispatch_closure": "mgmt",
-    "grape_t_org_dispatch_comment_outbox": "mgmt"
+    "grape_t_org_dispatch_comment_outbox": "mgmt",
+    "grape_t_run_id_registry": "runtime"
   },
   "views": {
     "admin_accounts": [

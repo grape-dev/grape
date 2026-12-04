@@ -52,6 +52,7 @@ from src.domains.runtime.agents.acp_tool_names import (  # noqa: E402
     UNKNOWN_TOOL,
     _tool_name_from_title,
     resolve_tool_name,
+    tool_name_from_call_id,
 )
 
 # aishell 默认 trial 路由（无凭据必失败，见模块 docstring ①）
@@ -739,14 +740,28 @@ class _AishellACPClient(_ACPSimpleClient):
                 self._tool_name_cache.remember(tool_call_id, tool_name)
                 self.on_message("tool_use", {"tool": tool_name, "input": raw_input,
                                              "tool_call_id": tool_call_id})
+                if tool_call_id:
+                    self._tool_use_ids.add(tool_call_id)
         elif update_type_norm == "tool_call_update":
             tool_call_id = update.get("toolCallId", "")
             status = update.get("status", "")
             title = update.get("title", update.get("name", ""))
-            # issue #3819：取名优先级 缓存 → title 解析 → title 原文 → unknown，
-            # 空名恒回落 unknown（与 #976 口径一致），杜绝 "Tool  failed" 双空格。
-            tool_name = resolve_tool_name(self._tool_name_cache.lookup(tool_call_id), title)
+            # issue #3819：取名优先级 缓存 → title 解析 → toolCallId 前缀 → title 原文
+            # → unknown，空名恒回落 unknown，杜绝 "Tool  failed" 双空格。
+            tool_name = resolve_tool_name(
+                self._tool_name_cache.lookup(tool_call_id), title, tool_call_id)
             if status in ("completed", "failed"):
+                # Issue #5377：edit-approval 仅发 tool_call_update、无前置 tool_call，
+                # 按 toolCallId 幂等补齐 tool_use，形成完整 use/finish 事件对。
+                if (tool_call_id and tool_call_id not in self._tool_use_ids
+                        and tool_name_from_call_id(tool_call_id)):
+                    self.on_message("tool_use", {
+                        "tool": tool_name,
+                        "input": (update.get("rawInput") or update.get("input")
+                                  or update.get("parameters") or {}),
+                        "tool_call_id": tool_call_id,
+                    })
+                    self._tool_use_ids.add(tool_call_id)
                 # unknown 不回写缓存：同 id 后续带 title 的 update 应命中 title 而非 unknown。
                 if tool_name != UNKNOWN_TOOL:
                     self._tool_name_cache.remember(tool_call_id, tool_name)

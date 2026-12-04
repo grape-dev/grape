@@ -60,6 +60,32 @@ def _ttl_key(provider: str, repo_key: str, content_type: str, content_id: str) -
     return f"{provider}|{repo_key}|{content_type}|{content_id}"
 
 
+# Issue #4965（Spec-P2）：跨进程清除墓碑。forget_outbound 只弹本进程 _TTL_SET，
+# 而部署默认多 worker（scripts/start-worker.py _DEFAULT_WORKERS=2）——其它进程
+# 在 300s 内仍会命中自己的 TTL。故在持久 meta 里写清除时间戳，TTL 命中时核对：
+# 墓碑时间 >= 该 TTL 条目写入时间（expire-300）→ 视为已清除，忽略 TTL。
+_FORGOTTEN_KEY_PREFIX = "outbound_forgotten:"
+
+
+def _forgotten_meta_key(provider: str, repo_key: str, content_type: str,
+                        content_id: str) -> str:
+    return _FORGOTTEN_KEY_PREFIX + _ttl_key(provider, repo_key, content_type, content_id)
+
+
+def _outbound_forgotten_after(provider: str, repo_key: str, content_type: str,
+                              content_id: str, since_ts: float) -> bool:
+    """该坐标在 since_ts 之后是否被受控清除（跨进程）。读失败一律按未清除（保留 TTL 命中）。"""
+    try:
+        _raw = _pipeline.get_meta_value_any(
+            _forgotten_meta_key(provider, repo_key, content_type, content_id))
+        if not _raw:
+            return False
+        return float(_raw) >= float(since_ts)
+    except Exception as e:  # noqa: BLE001 - 墓读失败不得改变既有 TTL 语义
+        log.warning(f"outbound_ledger forgotten tombstone read failed: {e}")
+        return False
+
+
 def _ensure_table():
     """幂等建表的调用方缓存（表结构与索引引导归 mgmt 域）。
 
@@ -132,6 +158,36 @@ def record_outbound(provider: str, repo_key: str, content_type: str, content_id:
         return False
 
 
+def forget_outbound(provider: str, repo_key: str, content_type: str,
+                    content_id: str) -> int:
+    """Issue #4965：清除一条代发记录的内存 TTL 标记 + 持久台账行 + 跨进程清除墓碑。
+
+    仅供「事件所属仓库 owner/维护者受控清除自循环标记」调用；返回删除的台账行数。
+    步骤：① 弹本进程 TTL；② 写持久清除墓碑（让其它 worker 进程的 TTL 也失效）；
+    ③ 删持久台账行。墓碑写失败记日志但不阻断（本进程 TTL 已清、持久行仍会删）。
+    """
+    _cid = str(content_id or "")
+    if not provider or not repo_key or not content_type or not _cid:
+        return 0
+    with _TTL_LOCK:
+        _TTL_SET.pop(_ttl_key(provider, repo_key, content_type, _cid), None)
+    try:
+        _pipeline.set_meta_value_any(
+            _forgotten_meta_key(provider, repo_key, content_type, _cid),
+            str(time.time()))
+    except Exception as e:  # noqa: BLE001 - 墓碑写失败仅影响跨进程 300s 窗口
+        log.warning(f"outbound_ledger forget tombstone write failed "
+                    f"(provider={provider}, repo={repo_key}, type={content_type}, id={_cid}): {e}")
+    try:
+        _ensure_table()
+        return int(_pipeline.delete_outbound_ledger_by_cid(
+            provider, repo_key, content_type, _cid) or 0)
+    except Exception as e:  # noqa: BLE001 - 台账清理失败记日志，不阻断重派
+        log.warning(f"outbound_ledger forget failed (provider={provider}, "
+                    f"repo={repo_key}, type={content_type}, id={_cid}): {e}")
+        return 0
+
+
 def is_our_outbound(provider: str, repo_key: str, content_type: str, content_id: str,
                     content_hash: str = "", require_hash_for_edit: bool = True) -> bool:
     """读侧对账（S13）：命中 = 我们发的。查询异常一律返回 False（放行，零误杀）。
@@ -165,10 +221,18 @@ def is_our_outbound(provider: str, repo_key: str, content_type: str, content_id:
     # 1) TTL 集合（INSERT 未落盘的竞态窗口）——issue_edit 不走 TTL（编号非唯一键，
     #    TTL 命中无法区分"我们的编辑回声"与"用户编辑同号 issue"）
     if not _is_edit:
+        _ttl_exp = 0.0
         with _TTL_LOCK:
             for k in [k for k, exp in _TTL_SET.items() if exp < now]:
                 _TTL_SET.pop(k, None)
-            if _TTL_SET.get(_ttl_key(provider, repo_key, content_type, _cid), 0) > now:
+            _ttl_exp = float(_TTL_SET.get(
+                _ttl_key(provider, repo_key, content_type, _cid), 0) or 0)
+        if _ttl_exp > now:
+            # Issue #4965：TTL 命中时核对跨进程清除墓碑——其它 worker 进程在
+            # forget_outbound 后仍持有本进程 TTL，墓碑晚于 TTL 写入则视为已清除。
+            if not _outbound_forgotten_after(
+                    provider, repo_key, content_type, _cid,
+                    _ttl_exp - _TTL_SECONDS):
                 return True
     # 2) 持久表（SQL 在 mgmt 域：outbound_content_ledger 归 mgmt）
     try:
@@ -198,6 +262,23 @@ def is_our_outbound(provider: str, repo_key: str, content_type: str, content_id:
     except Exception as e:
         log.warning(f"outbound_ledger lookup failed (allow-through): {e}")
         return False
+
+
+def origin_task_of(provider: str, repo_key: str, content_type: str, content_id: str) -> str:
+    """该代发内容由哪个任务创建（台账 origin_task）；无记录返回空串。
+
+    仅供 merge 端点判「同任务自审自合」用：查询异常一律返回空串（fail-open），
+    由调用方记告警——台账是旁证，不承担唯一拦截职责。
+    """
+    if not provider or not repo_key or not content_type or not content_id:
+        return ""
+    try:
+        _ensure_table()
+        return _pipeline.outbound_ledger_origin_task(
+            provider, repo_key, content_type, str(content_id))
+    except Exception as e:
+        log.warning(f"outbound_ledger origin_task lookup failed (fail-open): {e}")
+        return ""
 
 
 def extract_content_id(resp, content_type: str = "issue_comment") -> str:
@@ -234,6 +315,11 @@ def extract_event_content_id(provider: str, payload: dict) -> str:
     """
     if not isinstance(payload, dict):
         return ""
+    # D2/D3（Issue #5302）：归一化已按平台卡 webhook_content_key_paths 产出内容键，
+    # 守卫优先读 canonical 字段，不再各分支自猜 comment.id / object_attributes.id。
+    _canonical = payload.get("_canonical_content_key")
+    if _canonical:
+        return str(_canonical)
     _oa = payload.get("object_attributes") if isinstance(payload.get("object_attributes"), dict) else {}
     _c = payload.get("comment") if isinstance(payload.get("comment"), dict) else {}
     return str(_c.get("id") or _oa.get("id") or "")

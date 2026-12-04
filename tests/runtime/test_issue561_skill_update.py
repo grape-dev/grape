@@ -174,11 +174,11 @@ def _seed_user_skill(wdb, user_id=7, name="my-skill", content="# v1", with_refs=
     return sid, key
 
 
-def _call_update(wdb, skill_id, zip_bytes, zip_name="s.zip", user_id=7, agent_type="", category_id=""):
+def _call_update(wdb, skill_id, zip_bytes, zip_name="s.zip", user_id=7, agent_type="", category_id="", user=None):
     from src.domains.mgmt.routes.skills import update_skill_by_id
     from fastapi import UploadFile
     uf = UploadFile(file=io.BytesIO(zip_bytes), filename=zip_name)
-    user = {"id": user_id, "auth_type": "api_key"}
+    user = user or {"id": user_id, "auth_type": "api_key"}
     return asyncio.run(update_skill_by_id(
         skill_id=skill_id, file=uf, user=user, agent_type=agent_type,
         category_id=category_id, cat_l1_id=0, cat_l2_id=0,
@@ -276,6 +276,127 @@ def test_u6_repo_managed_success(wdb):
         assert wdb["storage"].objects[key] != zip_bytes, "repo scope 存储对象应被覆盖更新"
     finally:
         monkey.undo()
+
+
+# ---------------------------------------------------------------------------
+# U7 会话 token（tk_/tko_）写口径：仅限绑定仓库下的仓库技能（Issue #219 parity）
+# ---------------------------------------------------------------------------
+
+def _tk(repo_key="gitcode:o/r"):
+    return {"id": 0, "auth_type": "session_token", "session_key": "s1",
+            "agent_type": "coding", "repo_key": repo_key}
+
+
+def _seed_repo_skill(wdb, name="r-1", owner="gitcode:o/r"):
+    """预置一条 scope=repo 技能并写入存储对象，返回 (skill_id, object_key, zip_bytes)。"""
+    from src.domains.runtime.storage import skill_key
+    conn = wdb["conn"]
+    key = skill_key("repo", owner, name)
+    zip_bytes = _make_zip(name, "# v1")
+    cur = conn.execute(
+        "INSERT INTO skill (skill_name, agent_type, file_path, scope, owner_id, is_active, content_hash) "
+        "VALUES (?,'coding',?,'repo',?,1,?)",
+        (name, key, owner, hashlib.sha256(zip_bytes).hexdigest()))
+    conn.commit()
+    wdb["storage"].objects[key] = zip_bytes
+    return cur.lastrowid, key, zip_bytes
+
+
+def test_u7_session_same_repo_success_without_membership_lookup(wdb):
+    """绑定仓库==技能归属仓库 → 放行；且不得依赖 get_user_repos（匿名 tk_ user_id=0）。"""
+    import src.domains.mgmt.user.db as user_db
+    sid, key, old_bytes = _seed_repo_skill(wdb)
+    monkey = pytest.MonkeyPatch()
+
+    def _boom(uid):  # 会话路径不应走到「托管仓库」查询
+        raise AssertionError("session token path must not consult get_user_repos")
+
+    monkey.setattr(user_db, "get_user_repos", _boom)
+    try:
+        r = _call_update(wdb, sid, _make_zip("r-1", "# v2 by agent"), user=_tk())
+        assert r["skill_id"] == sid
+        assert wdb["storage"].objects[key] != old_bytes, "会话更新应覆盖存储对象"
+    finally:
+        monkey.undo()
+
+
+def test_u7_session_cross_repo_forbidden(wdb):
+    sid, key, old_bytes = _seed_repo_skill(wdb)
+    with pytest.raises(Exception) as ei:
+        _call_update(wdb, sid, _make_zip("r-1", "# v2"), user=_tk("gitcode:other/repo"))
+    assert getattr(ei.value, "status_code", 0) == 403
+    assert wdb["storage"].objects[key] == old_bytes, "越权拒绝时不得改写存储"
+
+
+def test_u7_session_personal_skill_forbidden(wdb):
+    sid, _key = _seed_user_skill(wdb)
+    with pytest.raises(Exception) as ei:
+        _call_update(wdb, sid, _make_zip("my-skill", "# v2"), user=_tk())
+    assert getattr(ei.value, "status_code", 0) == 403
+    assert "仓库技能" in getattr(ei.value, "detail", {}).get("message", "")
+
+
+def test_u7_session_unbound_repo_forbidden(wdb):
+    sid, key, old_bytes = _seed_repo_skill(wdb)
+    with pytest.raises(Exception) as ei:
+        _call_update(wdb, sid, _make_zip("r-1", "# v2"), user=_tk(""))
+    assert getattr(ei.value, "status_code", 0) == 403
+    assert getattr(ei.value, "detail", {}).get("error_code") == "REPO_OUT_OF_SESSION_SCOPE"
+    assert wdb["storage"].objects[key] == old_bytes
+
+
+def test_u7_session_same_owner_other_provider_forbidden(wdb):
+    """同名 owner/repo 但 provider 不同也算跨仓（same_repo_key 不忽略 provider）。"""
+    sid, key, old_bytes = _seed_repo_skill(wdb, owner="gitcode:o/r")
+    with pytest.raises(Exception) as ei:
+        _call_update(wdb, sid, _make_zip("r-1", "# v2"), user=_tk("github:o/r"))
+    assert getattr(ei.value, "status_code", 0) == 403
+    assert wdb["storage"].objects[key] == old_bytes
+
+
+def _takeover(repo_key="gitcode:o/r"):
+    u = _tk(repo_key)
+    u["auth_type"] = "takeover"
+    return u
+
+
+def test_u7_takeover_session_same_repo_success(wdb):
+    """接管会话（tko_，能力位 repo_session）与 worker 会话同权：绑定仓库内可更新。"""
+    sid, key, old_bytes = _seed_repo_skill(wdb)
+    r = _call_update(wdb, sid, _make_zip("r-1", "# v2 by takeover"), user=_takeover())
+    assert r["skill_id"] == sid
+    assert wdb["storage"].objects[key] != old_bytes
+
+
+def test_u7_takeover_session_cross_repo_forbidden(wdb):
+    sid, key, old_bytes = _seed_repo_skill(wdb)
+    with pytest.raises(Exception) as ei:
+        _call_update(wdb, sid, _make_zip("r-1", "# v2"), user=_takeover("gitcode:other/repo"))
+    assert getattr(ei.value, "status_code", 0) == 403
+    assert wdb["storage"].objects[key] == old_bytes
+
+
+def test_u7_session_official_skill_keeps_official_message(wdb):
+    """会话写官方技能：文案必须是「官方技能不允许更新」，不能被 scope 判据盖掉。"""
+    conn = wdb["conn"]
+    key = "grape/skills/official/off-1/off-1.zip"
+    cur = conn.execute(
+        "INSERT INTO skill (skill_name, agent_type, file_path, scope, owner_id, is_active, content_hash) "
+        "VALUES ('off-1','coding',?,'official','official',1,?)", (key, "0" * 64))
+    conn.commit()
+    with pytest.raises(Exception) as ei:
+        _call_update(wdb, cur.lastrowid, _make_zip("off-1", "# v2"), user=_tk())
+    assert getattr(ei.value, "status_code", 0) == 403
+    assert "官方技能" in getattr(ei.value, "detail", {}).get("message", "")
+
+
+def test_u7_session_non_repo_scope_stable_error_code(wdb):
+    """个人技能对会话是稳定错误码，客户端不必匹配中文文案。"""
+    sid, _key = _seed_user_skill(wdb)
+    with pytest.raises(Exception) as ei:
+        _call_update(wdb, sid, _make_zip("my-skill", "# v2"), user=_tk())
+    assert getattr(ei.value, "status_code", 0) == 403
+    assert getattr(ei.value, "detail", {}).get("error_code") == "REPO_SCOPE_NOT_SESSION_WRITABLE"
 
 
 # ---------------------------------------------------------------------------

@@ -870,7 +870,10 @@ fi
 # 2026-11-20：补 fastapi——pyproject [worker] 与 WORKER_DEPS 早已声明，脚本硬列表
 # 没跟上，Windows 装机后任务链路 `stream failed: No module named 'fastapi'`
 # （`src.domains.mgmt.public` 的历史导入面）。三处清单必须同源。
-WORKER_DEPS="aiohttp bcrypt click httpx cubesandbox requests cryptography fastapi pyyaml"
+# Issue #2092：补 pymysql——src/kernel/mysql_compat.py 模块级 import 且随包下发；
+# 任务路径再经 mgmt public 面连主控域库（platform_card/git write context/skill
+# scope resolve），装包 worker 缺它 → 任务流 `stream failed: No module named 'pymysql'`。
+WORKER_DEPS="aiohttp bcrypt click httpx cubesandbox requests cryptography fastapi pyyaml pymysql dbutils"
 if [ -f "$INSTALL_DIR/pyproject.toml" ]; then
   # pip 镜像：默认清华（国内网络 pypi.org 直连常超时），可用 PIP_INDEX_URL 或 --pip-index 覆盖
   PIP_INDEX="${PIP_INDEX_URL:-https://pypi.tuna.tsinghua.edu.cn/simple}"
@@ -1058,6 +1061,12 @@ RUNTIME_POLL_INTERVAL=3
 RUNTIME_HEARTBEAT_INTERVAL=15
 EOF
 fi
+# Issue #4526（A 档）：安装期模型校验逃生门模板（注释示例，默认不启用）。
+# 启用后 engine_model --check 会显式打印「模型检查已跳过（人工指定）」，绝不静默通过；
+# 该键写进 ENV_FILE 后安装脚本也会读取（见 §5.9 hermes_model_gate 前的抬升逻辑）。
+if ! grep -q '^# GRAPE_MODEL_CHECK_DISABLED=' "$ENV_FILE" 2>/dev/null; then
+  printf '# GRAPE_MODEL_CHECK_DISABLED=1  # emergency: skip install-time model check (hermes engine only; skip is always logged explicitly)\n' >> "$ENV_FILE"
+fi
 # root 安装必须把放行写进 ENV_FILE（Issue #3602）：agent.py 在 geteuid()==0 且没有
 # GRAPE_ALLOW_ROOT_ENGINE=1 时以退出码 78 拒绝启动。原先放行只写进两处 ——
 # systemd drop-in 30-allow-root.conf 和生成的 start-worker.sh —— 而这两份文件
@@ -1205,6 +1214,23 @@ PYEOF
 }
 provision_codearts_trust
 
+# ===== 5.8b codearts run 模式 KERNEL_DATA_DIR 启动期自愈（Issue #5370）=====
+# 安装器 wrapper（~/.codeartsdoer/installers/codearts）无条件 export
+# KERNEL_DATA_DIR="$HOME/.codeartsdoer/cli-data"，覆盖平台为 per-task 数据目录注入的
+# 值 → 预写的写权限白名单（global.json write/edit=allow）从未生效，无 TTY 下
+# Write/Edit 一律被拒而任务仍记 completed。这里把该行改写为默认值语义
+# （KERNEL_DATA_DIR="${KERNEL_DATA_DIR:-$HOME/.codeartsdoer/cli-data}"）：平台注入优先、
+# 未注入行为不变。codearts 重装会重建 wrapper，故运行期由 start-worker.sh 与 systemd
+# ExecStartPre 复用同一函数自愈（单一实现 = scripts/codearts_cli_data_provision.sh）。
+if [ -f "$INSTALL_DIR/scripts/codearts_cli_data_provision.sh" ]; then
+  # shellcheck source=scripts/codearts_cli_data_provision.sh
+  . "$INSTALL_DIR/scripts/codearts_cli_data_provision.sh"
+  provision_codearts_cli_data_default || \
+    log "Warning: codearts KERNEL_DATA_DIR provisioning reported failure (does not affect worker registration)"
+else
+  log "Warning: scripts/codearts_cli_data_provision.sh missing from package (skip codearts KERNEL_DATA_DIR provisioning)"
+fi
+
 # ===== 5.9 codegraph 预装（Issue #666 M4：project-info 分析引擎，best-effort 不阻断注册）=====
 # 分发形式：npm 平台二进制包 @colbymchenry/codegraph（自包含 node 运行时 + Rust 内核，非 pip 包）。
 # 优先级：已装跳过 → npm 在线安装 → 随包 install-codegraph.sh 离线安装（需 tgz）→ 告警跳过。
@@ -1289,6 +1315,108 @@ start_background_detached() {
   printf '%s\n' "$_pid"
   return 0
 }
+
+# ===== 5.9 hermes 模型配置对齐校验（Issue #2545 + Issue #4526：非阻断软门）=====
+# Issue #2545：config.yaml 模型名不在 key 所属网关可用列表会让 chat 404；
+# Issue #4526：把该检查接成「安装失败」是错的——配置漂移不该否决整机代码升级
+# （实测一台 worker 因此停版 3 天、69 次重试）。本段语义：
+#   - 模型名不对齐 → WARN + 继续安装（对齐 Windows install-worker.ps1 的 #3874 软门）；
+#     结论落 $CFG_DIR/model_gate_failures，由 worker 注册上报
+#     agent_runtimes.model_alignment（平台可查询），真正拦截在引擎接活/探活侧；
+#   - 逃生门 GRAPE_MODEL_CHECK_DISABLED=1 → 模块显式打印「模型检查已跳过（人工指定）」；
+#   - 网关不可达 → 模块降级告警（exit 0），不误伤离线安装；
+#   - 无 config.yaml（本机不用 hermes）→ 跳过。
+# ⚠️ 任何分支都不得 fail/中止：fail() 不回滚备份，中止会留下「新代码已解压 + 旧进程在跑」
+# 的混合态（Spec 硬约束）。本段位置仍在「杀旧起新」之前——软门不让旧进程承担风险。
+MODEL_GATE_STATE_FILE="$CFG_DIR/model_gate_failures"
+# C 档兜底：同一原因连续 N 次不对齐 → 显式告警（放行本就是默认行为，告警给平台/运维取证）。
+# N=3 的来源：Issue #4526「期望改动 C」明确「同一 worker 因同一原因连续失败 N 次（建议 3）
+# 后放行安装并保留显式告警」，验收标准 6 亦以「连续第 3 次」为断言口径；服务端
+# model_alignment.CONSECUTIVE_FAILURE_ALERT_THRESHOLD 与之同值，改一处必须同步另一处
+# （tests/test_worker_install_model_gate_2545.py 断言本字面量）。
+MODEL_GATE_ALERT_THRESHOLD=3
+
+# Issue #4526 复审 Required：从 ENV_FILE 读布尔开关的取值（安装期不 source 该文件）。
+# 模板行是 `# GRAPE_MODEL_CHECK_DISABLED=1  # emergency: skip ...`，人工启用时通常只去掉
+# 行首 `# `，行内注释会跟着取值一起进来 → `_is_truthy("1#emergency:skip...")` 不成立，
+# 逃生门在安装期静默失效（worker 进程 source 该文件时却正常，两口径分裂）。
+# 故：① 允许 `export KEY=` 前缀；② 取最后一个赋值；③ 先剥 `#` 起的行内注释，
+# 再剥引号/空白/CR（CRLF 的 runtime.env）。
+read_env_flag() {
+  _ref_key="$1"
+  _ref_file="$2"
+  [ -f "$_ref_file" ] || return 0
+  sed -n -e "s/^[[:space:]]*export[[:space:]][[:space:]]*${_ref_key}=//p" \
+         -e "s/^[[:space:]]*${_ref_key}=//p" "$_ref_file" 2>/dev/null \
+    | tail -1 \
+    | sed -e 's/#.*$//' \
+    | tr -d "\"' \t\r" || true
+}
+
+hermes_model_gate() {
+  _hg_home="${HERMES_HOME:-$HOME/.hermes}"
+  _hg_state="${MODEL_GATE_STATE_FILE:-$CFG_DIR/model_gate_failures}"
+  _hg_threshold="${MODEL_GATE_ALERT_THRESHOLD:-3}"
+  if [ ! -f "$_hg_home/config.yaml" ]; then
+    log "No hermes config found ($_hg_home/config.yaml), skipping model validation"
+    rm -f "$_hg_state" 2>/dev/null || true
+    return 0
+  fi
+  log "Validating hermes model config against gateway /v1/models ($_hg_home/config.yaml, Issue #2545)..."
+  log "  Scope: this check only affects the hermes engine -- other engines on this machine and this worker's code upgrade are NOT affected (Issue #4526)"
+  _hg_out="$(mktemp)"
+  _hg_rc=0
+  ( cd "$INSTALL_DIR" && "$VENV/bin/python" -m src.domains.runtime.engine.engine_model --check --hermes-home "$_hg_home" ) >"$_hg_out" 2>&1 || _hg_rc=$?
+  while IFS= read -r _hg_line; do log "  $_hg_line"; done < "$_hg_out"
+  if [ "$_hg_rc" -eq 0 ]; then
+    if grep -qF "模型检查已跳过（人工指定）" "$_hg_out" 2>/dev/null; then
+      log "hermes model config validation SKIPPED by GRAPE_MODEL_CHECK_DISABLED (explicit escape hatch, Issue #4526)"
+      printf '0\tskipped\tGRAPE_MODEL_CHECK_DISABLED\n' > "$_hg_state" 2>/dev/null || true
+    elif grep -qi 'unreachable\|response unusable\|nothing to validate' "$_hg_out" 2>/dev/null; then
+      log "hermes model config validation DEGRADED (gateway unreachable/unusable) -- install continues; re-run the self-check when the network is back"
+      printf '0\tunreachable\tgateway-unreachable\n' > "$_hg_state" 2>/dev/null || true
+    else
+      log "hermes model config validation passed (models aligned with gateway /v1/models)"
+      rm -f "$_hg_state" 2>/dev/null || true
+    fi
+  else
+    # B 档：WARN 且继续（绝不 fail，避免混合态与每小时死循环重试）
+    _hg_reason="$(grep -m1 'missing from gateway:' "$_hg_out" 2>/dev/null | sed -e 's/.*missing from gateway:[[:space:]]*//' -e 's/[[:space:]]*$//' | cut -c1-120 || true)"
+    [ -n "$_hg_reason" ] || _hg_reason="unknown"
+    _hg_streak=0
+    _hg_prev=""
+    if [ -f "$_hg_state" ]; then
+      IFS=$'\t' read -r _hg_streak _hg_prev _hg_tail < "$_hg_state" 2>/dev/null || true
+    fi
+    case "$_hg_streak" in ''|*[!0-9]*) _hg_streak=0 ;; esac
+    if [ "$_hg_streak" -gt 0 ] && [ "$_hg_prev" = "$_hg_reason" ]; then
+      _hg_streak=$((_hg_streak + 1))
+    else
+      _hg_streak=1
+    fi
+    printf '%s\t%s\t%s\n' "$_hg_streak" "$_hg_reason" "misaligned" > "$_hg_state" 2>/dev/null || true
+    log "Warning: hermes model config validation FAILED: configured model name(s) not in the gateway /v1/models list (non-blocking, install continues; hermes engine only; emergency bypass: GRAPE_MODEL_CHECK_DISABLED=1; see $INSTALL_DIR/docs/deployment/model-gateway-alignment.md)"
+    if [ "$_hg_streak" -ge "$_hg_threshold" ]; then
+      log "[model-gate] ALERT: hermes model misalignment repeated $_hg_streak consecutive installs (missing: $_hg_reason) -- this round is bypassed by design (Issue #4526 B tier); platform records model_alignment=misaligned (Engines view). Fix config.yaml: model.default / model_aliases / custom_providers."
+    fi
+  fi
+  rm -f "$_hg_out" 2>/dev/null || true
+  return 0
+}
+
+# Issue #4526（A 档）：安装期 shell 没有 source runtime.env（只有 worker 进程会），
+# 已写进 runtime.env 的逃生门此前对安装期无效。这里显式抬进本次安装环境。
+# 取值统一走 read_env_flag（剥行内注释），否则模板行启用后得到 `1#emergency:...`
+# → 非 truthy → 逃生门静默失效（复审 Required）。
+if [ -z "${GRAPE_MODEL_CHECK_DISABLED:-}" ] && [ -f "$ENV_FILE" ]; then
+  _hg_disabled="$(read_env_flag GRAPE_MODEL_CHECK_DISABLED "$ENV_FILE")"
+  if [ -n "$_hg_disabled" ]; then
+    export GRAPE_MODEL_CHECK_DISABLED="$_hg_disabled"
+    log "Model check escape hatch picked up from $ENV_FILE (GRAPE_MODEL_CHECK_DISABLED=$_hg_disabled)"
+  fi
+  unset _hg_disabled
+fi
+hermes_model_gate || log "Warning: model gate internal error (ignored, install continues; see Issue #4526)"
 
 # ===== 6. 生成启动脚本并启动（Issue #3418：只作用于本实例）=====
 # _has_systemd 已在第 0 节定义（容器环境 PID 1 非 systemd → root 也回退 nohup）。
@@ -1513,29 +1641,16 @@ export PATH="$INSTALL_DIR/.venv/bin:\$HOME/.opencode/bin:\$HOME/.local/bin:\$HOM
 # 按 euid 放行；非 root 安装不受影响（守卫只在 root 下生效）。
 if [ "\$(id -u)" = "0" ]; then export GRAPE_ALLOW_ROOT_ENGINE=1; fi
 set -a; . "$ENV_FILE"; set +a
+# Issue #5370：每次启动自愈 codearts 安装器 wrapper 的 KERNEL_DATA_DIR 行
+# （codearts 重装/镜像重建会覆盖为无条件 export）。单一实现：
+# scripts/codearts_cli_data_provision.sh（与 systemd ExecStartPre 同源）。
+if [ -f "$INSTALL_DIR/scripts/codearts_cli_data_provision.sh" ]; then
+  . "$INSTALL_DIR/scripts/codearts_cli_data_provision.sh"
+  provision_codearts_cli_data_default || echo "[start-worker] warning: codearts KERNEL_DATA_DIR provisioning failed (worker still starts)"
+fi
 exec "$VENV/bin/python" -m ${WORKER_MODULE}
 EOF
   chmod +x "$START_SCRIPT"
-# ===== 5.9 hermes 模型配置对齐校验（Issue #2545：模型名 vs 网关 /v1/models）=====
-# chat 切 hermes 引擎 404 Model not found 的根因是 config.yaml 模型名不在 key
-# 所属网关可用列表——安装期即拦截（而非运行时透传 404 给用户）。
-# 统一走包内 src/domains/runtime/engine/engine_model.py（与探针/Windows 侧同一实现）：
-#   - 模型名不对齐 → 模块打印「配置模型名 vs 可用列表」对照并 exit 1 → 安装失败；
-#   - 网关不可达 → 模块降级告警 exit 0（不误伤离线安装）；
-#   - 无 config.yaml（本机不用 hermes）→ 跳过。
-# ⚠️ 必须在「杀旧起新」之前：校验失败时不能杀掉正在运行的旧 worker。
-_hermes_home="${HERMES_HOME:-$HOME/.hermes}"
-if [ -f "$_hermes_home/config.yaml" ]; then
-  log "Validating hermes model config against gateway /v1/models ($_hermes_home/config.yaml, Issue #2545)..."
-  if ( cd "$INSTALL_DIR" && "$VENV/bin/python" -m src.domains.runtime.engine.engine_model --check --hermes-home "$_hermes_home" ); then
-    log "hermes model config validation passed (models aligned with gateway /v1/models)"
-  else
-    fail "hermes model config validation FAILED: configured model name(s) not in the gateway /v1/models list (see comparison above; fix model.default/model_aliases in config.yaml or switch key, then re-run install. See docs/deployment/model-gateway-alignment.md)"
-  fi
-else
-  log "No hermes config found ($_hermes_home/config.yaml), skipping model validation"
-fi
-unset _hermes_home
 
   # 停掉本实例旧进程（daemon + agent）：unit / PIDFile / venv 前缀 + 模块右边界，
   # 三条限域都只覆盖本安装目录——同机其他 worker（不同 VENV、不同入口模块、

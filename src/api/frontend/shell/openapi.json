@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Agentic DevOps API",
-    "version": "2.3.0",
+    "version": "2.3.1a1",
     "x-grape-local-cli-commands": [
       "git",
       "refresh",
@@ -7097,6 +7097,23 @@
             }
           }
         ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/RedispatchBody"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
         "responses": {
           "200": {
             "description": "Successful Response",
@@ -14720,7 +14737,7 @@
           "skills"
         ],
         "summary": "Replace a skill package with a new ZIP (Issue #561)",
-        "description": "Overwrites an existing skill's content by uploading a new ZIP. Keeps skill id/scope/owner/scene refs/likes, refreshes content_hash and invalidates both cache levels. official skills cannot be updated; user scope requires ownership; repo scope requires the caller to manage the repo.",
+        "description": "Overwrites an existing skill's content by uploading a new ZIP. Keeps skill id/scope/owner/scene refs/likes, refreshes content_hash and invalidates both cache levels. official skills cannot be updated; user scope requires ownership; repo scope requires the caller to manage the repo. Session tokens (tk_/tko_) may only update repo-scoped skills whose owner is their bound repository (Issue #219 write scope).",
         "operationId": "skills_update",
         "parameters": [
           {
@@ -14774,7 +14791,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "user_only"
+        "x-token-scope": "dual"
       }
     },
     "/api/skills/{skill_id}": {
@@ -15039,6 +15056,17 @@
             }
           }
         ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": true,
+                "title": "Body"
+              }
+            }
+          }
+        },
         "responses": {
           "200": {
             "description": "Successful Response",
@@ -16003,7 +16031,7 @@
           "scenes"
         ],
         "summary": "Scene engine online status",
-        "description": "On-demand engine probe for one scene (moved out of /scenes/with-pipeline, Issue #501). Returns offline_nodes / sre_unbound / all_offline for the given scene; probe failures degrade to no-warning. Issue #3508: adds per-engine structured health entries engines:[{id, name, health_score, reachability, reason, node}] plus low_score_nodes (engines reachable but below health threshold, distinct from physically unreachable offline_nodes); internal query errors degrade to 2xx {degraded, error} instead of a raw 500.",
+        "description": "On-demand engine probe for one scene (moved out of /scenes/with-pipeline, Issue #501). Returns offline_nodes / sre_unbound / all_offline for the given scene; probe failures degrade to no-warning. Issue #3508: adds per-engine structured health entries engines:[{id, name, health_score, reachability, reason, node}] plus low_score_nodes (engines reachable but below health threshold, distinct from physically unreachable offline_nodes); internal query errors degrade to 2xx {degraded, error} instead of a raw 500. Issue #4506: health-score read failures are marked explicitly — engines[] carry health_degraded/health_error, the payload adds degraded_nodes/health_unavailable, and degraded engines are never counted as offline/low-score. health_unavailable is the scene-wide flag: true when degraded_nodes is non-empty, and also true on the global-failure fallback where the whole status query failed (degraded=true, degraded_nodes empty).",
         "operationId": "scenes_engine_status",
         "parameters": [
           {
@@ -16440,7 +16468,7 @@
             "in": "path",
             "required": true,
             "schema": {
-              "type": "integer",
+              "type": "string",
               "title": "Market Id"
             }
           }
@@ -16670,7 +16698,7 @@
           "scenes"
         ],
         "summary": "Apply market scene",
-        "description": "Applies a market scene to the repo-level pipeline scene. Idempotent per market_scene_id + repo_key. Issue weekly-09: scene_id is a fresh custom-{uuid} per application so multiple users can apply the same template independently; display_name is user-editable (falls back to template display_name).",
+        "description": "Applies a market scene to the repo-level pipeline scene. Each application creates an independent repo-scoped scene with a fresh scene_id, so the same template can be applied multiple times in the same repo; only a duplicate scene name in the same repo returns 409. Scene names are owner-editable (falling back to the template display_name).",
         "operationId": "scenes_market_apply",
         "parameters": [
           {
@@ -18555,7 +18583,7 @@
           "tasks"
         ],
         "summary": "Self-report task complete",
-        "description": "Agent self-reports completion of an execution instance. With a session token the task id is derived from session_key; JWT/API key requires task_id. Structured fields build a structured result_text.",
+        "description": "Agent self-reports completion of an execution instance. body.task_id takes priority; a session token falls back to session_key when task_id is absent, and the task must belong to that session (403 otherwise). A user-level caller needs task_id, or issue_number + node for an external node report. overwrite=true rewrites the stored terminal result via CAS on expected_result_text (409 on mismatch). Structured fields build a structured result_text.",
         "operationId": "tasks_complete",
         "requestBody": {
           "content": {
@@ -20457,7 +20485,7 @@
           "issues"
         ],
         "summary": "Issue detail (stage+events+pipeline)",
-        "description": "Single issue detail: base fields + events (seq asc) + pipeline segments + read-only `review_point` (Issue #4063: `review_point.status`/`review_point.references`; status is a projection of the authoritative `issue.status`, identical to `task_status` and `issues status get.status` — no separate review-point state column). Response carries `id`/`issue_number` aliases aligned with `issues status get` (`id` = internal card id, `issue_number` = platform issue number; `number`/`issue_id` kept for compatibility, Issue #4063 In Scope 3 / #3981). D105 string-ident: `number` accepts numeric idents and platform string idents (gitee IK*, # prefix tolerated).",
+        "description": "Single issue detail: base fields + events (seq asc) + pipeline segments + read-only `review_point` (Issue #4063: `review_point.status`/`review_point.references`; status is a projection of the authoritative `issue.status`, identical to `task_status` and `issues status get.status` — no separate review-point state column). Response carries `id`/`issue_number` aliases aligned with `issues status get` (`id` = internal card id, `issue_number` = platform issue number; `number`/`issue_id` kept for compatibility, Issue #4063 In Scope 3 / #3981). D105 string-ident: `number` accepts numeric idents and platform string idents (gitee IK*, # prefix tolerated). Issue #5378: top-level `seq_source`/`as_of`/`latest_seq` label the current readout (live when live events exist, otherwise the selected/archive domain); `pipeline` carries `seq_source` (`live`/`archive`/`merged`)/`seq_sources`/`as_of`/`latest_seq`; optional query `seq_domain` (auto/live/archive/merged) selects the readout domain, and `seq_domain_mismatch`/`seq_domain_mismatch_reasons` is set when the chosen domain excludes existing live events.",
         "operationId": "issues_detail",
         "parameters": [
           {
@@ -20486,6 +20514,18 @@
               "type": "string",
               "title": "Number"
             }
+          },
+          {
+            "name": "seq_domain",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "Issue #5378 readout domain: auto (default, cross-domain merge when live+archive coexist) / live / archive / merged",
+              "default": "auto",
+              "title": "Seq Domain"
+            },
+            "description": "Issue #5378 readout domain: auto (default, cross-domain merge when live+archive coexist) / live / archive / merged"
           }
         ],
         "responses": {
@@ -20599,7 +20639,7 @@
           "issues"
         ],
         "summary": "Issue pipeline roadmap",
-        "description": "Pipeline roadmap of an issue: issue + summary + status + segments. Issue #539: top-level `status` means event execution finished (not requirement completion); business status is exposed via optional `issue_stage`/`issue_task_status`/`review_status`, and each segment output carries optional `task_ref`/`result_ref` (explicit enums: available/pending/unavailable; no restricted logs or credentials). Issue #3891: shares the main resource's resolution chain — an issue that exists on the VCS side but is not registered internally (issue_id=null) returns 200 with an empty pipeline plus `diagnostics{exists:true, has_pipeline_data:false, reason:\"issue_unregistered\", source:\"vcs\"}`; only a confirmed-missing issue returns 404, where `detail.error_code`/`detail.reason` (`issue_not_found` vs `internal_sync_missing`) distinguishes 'does not exist' from 'exists but unverifiable/no pipeline data'.",
+        "description": "Pipeline roadmap of an issue: issue + summary + status + segments. Issue #539: top-level `status` means event execution finished (not requirement completion); business status is exposed via optional `issue_stage`/`issue_task_status`/`review_status`, and each segment output carries optional `task_ref`/`result_ref` (explicit enums: available/pending/unavailable; no restricted logs or credentials). Issue #3891: shares the main resource's resolution chain — an issue that exists on the VCS side but is not registered internally (issue_id=null) returns 200 with an empty pipeline plus `diagnostics{exists:true, has_pipeline_data:false, reason:\"issue_unregistered\", source:\"vcs\"}`; only a confirmed-missing issue returns 404, where `detail.error_code`/`detail.reason` (`issue_not_found` vs `internal_sync_missing`) distinguishes 'does not exist' from 'exists but unverifiable/no pipeline data'. Issue #5378: `segments[].seq_source` labels each segment domain; top-level `seq_source` (`live`/`archive`/`merged`), `seq_sources`, `as_of`, `latest_seq` describe the readout; optional query `seq_domain` (auto/live/archive/merged) selects the domain and `seq_domain_mismatch`/`seq_domain_mismatch_reasons` flags archive-only reads while live events exist.",
         "operationId": "issues_pipeline",
         "parameters": [
           {
@@ -20628,6 +20668,18 @@
               "type": "string",
               "title": "Number"
             }
+          },
+          {
+            "name": "seq_domain",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "Issue #5378 readout domain: auto (default, cross-domain merge when live+archive coexist) / live / archive / merged",
+              "default": "auto",
+              "title": "Seq Domain"
+            },
+            "description": "Issue #5378 readout domain: auto (default, cross-domain merge when live+archive coexist) / live / archive / merged"
           }
         ],
         "responses": {
@@ -21638,6 +21690,78 @@
             }
           }
         ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "user_only"
+      }
+    },
+    "/api/runtime/runtimes/{runtime_id}/broadcast": {
+      "put": {
+        "tags": [
+          "runtime"
+        ],
+        "summary": "Set broadcast participation",
+        "description": "Sets whether an engine participates in the broadcast pool (Issue #5326). Enabled engines claim broadcast/tag pool tasks (agent_tasks.runtime_id=0); disabled engines stop claiming pool tasks but still receive task-level bound/directed work (runtime_id=<id>). Write permission is the same layered check as role-tag editing (require_runtime_owner_or_admin): locally-attached engines accept any authenticated user; credential-backed engines accept only a platform admin, the credential owner, or an owner/admin of the credential's org; session_token is always 403. Missing runtime -> 404, invalid runtime_id -> 400.",
+        "operationId": "runtime_broadcast_set",
+        "parameters": [
+          {
+            "name": "runtime_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Runtime Id"
+            }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Authorization"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BroadcastBody"
+              }
+            }
+          }
+        },
         "responses": {
           "200": {
             "description": "Successful Response",
@@ -24259,7 +24383,7 @@
           "feedback"
         ],
         "summary": "My feedback list",
-        "description": "Paged feedback submitted by the current user (user-only, tk_ -> 403).",
+        "description": "Paged feedback submitted by the current user (user-only, tk_ -> 403). Pagination is 1-based: page starts at 1; valid range 1..total_pages. Page 0 is rejected (422) and page > total_pages returns an empty list.",
         "operationId": "feedback_mine",
         "parameters": [
           {
@@ -24268,10 +24392,12 @@
             "required": false,
             "schema": {
               "type": "integer",
-              "minimum": 0,
-              "default": 0,
+              "minimum": 1,
+              "description": "页码，从 1 开始（1-based），合法范围 1..total_pages",
+              "default": 1,
               "title": "Page"
-            }
+            },
+            "description": "页码，从 1 开始（1-based），合法范围 1..total_pages"
           },
           {
             "name": "size",
@@ -30492,6 +30618,134 @@
         "x-token-scope": "dual"
       }
     },
+    "/api/obs/sandbox-setup": {
+      "get": {
+        "tags": [
+          "observability"
+        ],
+        "summary": "Cloud sandbox setup failures/retries by reason and provider (visible scope)",
+        "description": "云沙箱建箱失败/重试指标（Issue #4449）：按 reason × provider 维度。\n\n数据源是 `agent_tasks.errors` 的累计条目 `SANDBOX_SETUP_STATS`（每次建箱尝试计数，\n容量类抖动被退避吸收的轮次也在内），因此能看到「抖动被吸收」与「持续容量不足」的区别。\n可见范围后端强制：只返回调用者可见仓库的行。",
+        "operationId": "obs_sandbox_setup",
+        "parameters": [
+          {
+            "name": "window_sec",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 300,
+              "title": "Window Sec"
+            }
+          },
+          {
+            "name": "repo",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Repo"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/obs/sandbox-resource": {
+      "get": {
+        "tags": [
+          "observability"
+        ],
+        "summary": "Sandbox platform throttling/resource exhaustion requeues (visible repos only)",
+        "description": "沙箱平台限流/资源不足指标（Issue #4888）。\n\n- `rows`：`agent_tasks.errors` 累计条目 `SANDBOX_RESOURCE_STATS` 按\n  仓库 × reason × provider 聚合（回队次数 / throttled / 资源码），只返回调用者可见仓库。\n- Issue #4888 审查 F1（A9，2026-12-02）：原 `providers` 段（各 provider\n  active/max 容量水位）对任意登录用户可见且无任何前端消费者，属越权暴露\n  面——已按运维视角收窄移除；排障请走 admin 管理接口（provider-configs）。\n  仓库维度 rows 的 provider 列保留（调用者本就只看得到自己仓库的回队）。",
+        "operationId": "obs_sandbox_resource",
+        "parameters": [
+          {
+            "name": "window_sec",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 300,
+              "title": "Window Sec"
+            }
+          },
+          {
+            "name": "repo",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Repo"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
     "/api/patrol/findings": {
       "get": {
         "tags": [
@@ -31234,6 +31488,180 @@
         ],
         "x-token-scope": "dual"
       }
+    },
+    "/api/track/collect": {
+      "post": {
+        "tags": [
+          "track"
+        ],
+        "summary": "上报埋点批次（认证通道）",
+        "description": "认证收数：Bearer `grape_` API Key / JWT；`tk_` 会话 token 明确拒绝。",
+        "operationId": "track_collect",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": true,
+                "type": "object",
+                "title": "Payload"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "202": {
+            "description": "已接收"
+          },
+          "400": {
+            "description": "报文非法"
+          },
+          "403": {
+            "description": "凭证类型不允许"
+          },
+          "429": {
+            "description": "配额用尽"
+          },
+          "503": {
+            "description": "过载"
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/track/device-token": {
+      "post": {
+        "tags": [
+          "track"
+        ],
+        "summary": "为设备换取上报令牌",
+        "description": "已认证宿主为设备换令牌：A9 口径——签发必须有 grape 认证，令牌绑 device+app+用户。",
+        "operationId": "track_device_token",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": true,
+                "type": "object",
+                "title": "Payload"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "签发成功",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "400": {
+            "description": "参数缺失"
+          },
+          "403": {
+            "description": "凭证类型不允许"
+          },
+          "404": {
+            "description": "通道未启用"
+          },
+          "429": {
+            "description": "签发配额用尽"
+          },
+          "503": {
+            "description": "过载"
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/version-gate": {
+      "get": {
+        "tags": [
+          "version-gate"
+        ],
+        "summary": "Version gate for grape clients",
+        "description": "Read-only version gate for the two first-party clients (grape-dsh, grape-kit). Values come from runtime meta (version_gate:<service>:<recommend|required>_min_version) and take effect on the next request without a redeploy. Comparison rule for clients: parse the first three numeric segments (1.1.9+track2 -> 1.1.9, 1.1 -> 1.1.0); installed < required_min_version means the client must upgrade (feature unavailable); installed < recommend_min_version means an upgrade is suggested (dismissible). An empty string means no limit for that tier. Fail-open: missing keys, malformed values or a meta read error return empty strings, never 5xx.",
+        "operationId": "version_gate_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Version Gate Get"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
     }
   },
   "components": {
@@ -31260,19 +31688,19 @@
           "queue": {
             "type": "boolean",
             "title": "Queue",
-            "description": "仅排队，不立即派发：命中同 issue+scene+agent 活跃事件时把本次交办排队，前序事件终态后自动派发；不越过 downstream_running 门禁。也可放 payload.queue（body 顶层优先）。",
+            "description": "仅排队，不立即派发：命中同 issue+scene+agent 活跃事件时把本次交办排队，前序事件终态后自动派发；不越过 downstream_running 门禁。Issue #5379：QA 复审命中 qa_review_downstream_coding_active 时，queue=true 会把复审落 queued 事件（阻塞前序=全部活跃 coding seq），coding 终态后自动补派；未声明 queue 则返回 retryable/retry_after/blocking_seqs 供程序化等待。也可放 payload.queue（body 顶层优先）。",
             "default": false
           },
           "force": {
             "type": "boolean",
             "title": "Force",
-            "description": "立即派发：越过 downstream_running / duplicate_key / active_dispatch 三类派发门禁并立即新建事件。顶层 force（body 顶层）与 payload.force=true 语义等价，任一处为 true 即生效。Issue #2248：idempotency_key 命中终态旧事件（completed/failed/cancelled/timeout）时，force=true 同样越过幂等命中短路，按派生新轮次键落库；活跃事件命中仍返回原事件。注意：对派发门禁（issue+scene+agent 时间窗）更换 idempotency_key 无效。修复轮建议使用带轮次/PR head sha 的新键（如 issue-<N>-a2a-qa-r<轮次>-<sha7>）。",
+            "description": "立即派发：越过 downstream_running / duplicate_key / active_dispatch 三类派发门禁并立即新建事件。顶层 force（body 顶层）与 payload.force=true 语义等价，任一处为 true 即生效。Issue #2248：idempotency_key 命中终态旧事件（completed/failed/cancelled/timeout）时，force=true 同样越过幂等命中短路，按派生新轮次键落库；活跃事件命中仍返回原事件。注意：对派发门禁（issue+scene+agent 时间窗）更换 idempotency_key 无效。修复轮建议使用带轮次/PR head sha 的新键（如 issue-<N>-a2a-qa-r<轮次>-<sha7>）。Issue #5379：force=true 同时放行 QA 复审的 qa_review_* 门禁（合法重审/人工强制场景），不绕过真实并发保护。",
             "default": false
           },
           "source_event_seq": {
             "type": "integer",
             "title": "Source Event Seq",
-            "description": "Issue #2050：源段事件 seq（结构化 handoff 调用必带）。用于审计交棒来源段与幂等键派生；兼容 payload.source_event_seq / payload.source_seq。",
+            "description": "Issue #2050：源段事件 seq（结构化 handoff 调用必带）。用于审计交棒来源段与幂等键派生；兼容 payload.source_event_seq / payload.source_seq。Issue #5379：该 seq 同时用于下游 active 守卫的 source=self 排除——会话 token 不可反查时，显式传入可避免自身 running 事件造成自我阻塞。",
             "default": 0
           },
           "allow_queue": {
@@ -31764,6 +32192,22 @@
         ],
         "title": "BetaApplyBody"
       },
+      "BetaApplyCheckAccountBody": {
+        "properties": {
+          "accountType": {
+            "type": "string",
+            "title": "Accounttype",
+            "default": ""
+          },
+          "accountName": {
+            "type": "string",
+            "title": "Accountname",
+            "default": ""
+          }
+        },
+        "type": "object",
+        "title": "BetaApplyCheckAccountBody"
+      },
       "BetaApplySendCodeBody": {
         "properties": {
           "email": {
@@ -32198,6 +32642,17 @@
         ],
         "title": "BotTokenBody"
       },
+      "BroadcastBody": {
+        "properties": {
+          "enabled": {
+            "type": "boolean",
+            "title": "Enabled",
+            "default": true
+          }
+        },
+        "type": "object",
+        "title": "BroadcastBody"
+      },
       "CancelBody": {
         "properties": {
           "task_id": {
@@ -32324,12 +32779,18 @@
             "default": ""
           },
           "plugins": {
-            "items": {
-              "type": "string"
-            },
-            "type": "array",
-            "title": "Plugins",
-            "default": []
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Plugins"
           }
         },
         "type": "object",
@@ -32391,6 +32852,11 @@
             "type": "string",
             "title": "Run Token",
             "default": ""
+          },
+          "write_denied": {
+            "type": "boolean",
+            "title": "Write Denied",
+            "default": false
           }
         },
         "type": "object",
@@ -32427,6 +32893,11 @@
             "type": "string",
             "title": "Run Token",
             "default": ""
+          },
+          "write_denied": {
+            "type": "boolean",
+            "title": "Write Denied",
+            "default": false
           },
           "engine_uid": {
             "type": "string",
@@ -34071,6 +34542,28 @@
             ],
             "title": "Tmp Janitor Removed Bytes Total"
           },
+          "codearts_tasks_residual_dirs": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Codearts Tasks Residual Dirs"
+          },
+          "codearts_tasks_residual_bytes": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Codearts Tasks Residual Bytes"
+          },
           "log_lines": {
             "items": {
               "$ref": "#/components/schemas/LogLineBody"
@@ -34267,6 +34760,28 @@
               }
             ],
             "title": "Tmp Janitor Removed Bytes Total"
+          },
+          "codearts_tasks_residual_dirs": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Codearts Tasks Residual Dirs"
+          },
+          "codearts_tasks_residual_bytes": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Codearts Tasks Residual Bytes"
           },
           "log_lines": {
             "items": {
@@ -35371,6 +35886,23 @@
         "type": "object",
         "title": "RecoverOrphansBody",
         "description": "Issue #1750：worker 自报活跃任务白名单（可选）。\n\n调用方（worker）在请求体里显式携带内存 active_tasks 的 task id；命中白名单的\n任务视为「worker 自认仍在执行」，直接 skipped_active，优先于年龄闸门与活跃窗口。\n旧版 worker 发空 body → 默认空列表，行为等同现状（字段可选、平滑兼容）。"
+      },
+      "RedispatchBody": {
+        "properties": {
+          "clear_self_loop": {
+            "type": "boolean",
+            "title": "Clear Self Loop",
+            "default": false
+          },
+          "reason": {
+            "type": "string",
+            "title": "Reason",
+            "default": ""
+          }
+        },
+        "type": "object",
+        "title": "RedispatchBody",
+        "description": "Issue #4965：重派可选请求体。\n\nclear_self_loop=True 表示调用方要求执行「owner 受控清除自循环标记并重派」；\nreason 为该动作的必填原因（写审计）。不传 body 时保持既有重派语义。"
       },
       "RegisterSendCodeBody": {
         "properties": {
@@ -36534,6 +37066,16 @@
           "client_version": {
             "type": "string",
             "title": "Client Version",
+            "default": ""
+          },
+          "overwrite": {
+            "type": "boolean",
+            "title": "Overwrite",
+            "default": false
+          },
+          "expected_result_text": {
+            "type": "string",
+            "title": "Expected Result Text",
             "default": ""
           }
         },
@@ -38003,11 +38545,8 @@
     }
   },
   "x-changelog": {
-    "version": "2.3.0",
-    "added": [
-      "/api/orgs/{org_id}/provision/upgrade",
-      "/api/tasks/preflight"
-    ],
+    "version": "2.3.1a1",
+    "added": [],
     "removed": [],
     "deprecated": [
       "/api/dashboard/efficiency"
@@ -38053,11 +38592,19 @@
         "now": "同依赖 get_current_user_or_api_key_or_admin；3855 守卫上移到 _skill_read_access 谓词层（admin 仅 official，detail/files/versions/related/comments/sub 全族同口径，非官方 403）",
         "reason": "守卫位置从单端点上移到读授权单一谓词（Issue #4018 收口的延续），行为语义与 base 一致：管理台仍可读官方技能 200、读非官方 403；普通用户侧无变化",
         "migration": "无迁移——管理台行为与 base 完全一致（此前 round-10 误删守卫造成的 401 窗口已回补）"
+      },
+      {
+        "operationId": "feedback_mine",
+        "field": "page 分页基数",
+        "was": "0-based：page minimum=0 / default=0，page=0 返回首页",
+        "now": "1-based：page minimum=1 / default=1，page=0 被拒为 422；合法范围 1..total_pages",
+        "reason": "#5012 按 1..total_pages 遍历整页会漏掉最新 feedback（0-based 首页=page 0 未覆盖）——静默漏数据",
+        "migration": "显式传 page 的调用方把 0（首页）改为 1，并按 1..total_pages 遍历；不传 page 的调用方行为不变"
       }
     ],
-    "breaking_version": "2.3.0"
+    "breaking_version": "2.3.1a1"
   },
-  "x-endpoint-count": 415,
+  "x-endpoint-count": 421,
   "x-groups": [
     "a2a",
     "agents",
@@ -38092,8 +38639,10 @@
     "skills",
     "takeover",
     "task",
-    "tasks"
+    "tasks",
+    "track",
+    "version"
   ],
-  "x-source-commit": "d4a54138c",
-  "x-generated-at": "2026-12-01T01:06:40.032262+00:00"
+  "x-source-commit": "fc538a5a28",
+  "x-generated-at": "2026-12-04T08:50:00.926111+00:00"
 }

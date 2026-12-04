@@ -272,6 +272,21 @@ def delete_repo_credential_value(repo_key: str, cred_type: str) -> int:
         return int(getattr(cur, "rowcount", 0) or 0)
 
 
+def delete_repo_credentials(repo_key: str, cred_types: list[str] | tuple[str, ...]) -> int:
+    """**多行同事务**删除：一次 `_any_tx()` 内清掉多个 cred_type（返回总删除行数）。
+
+    为什么需要（Issue #5464 复审 CS3-08）：解绑要同时删 `bot` 与 `webhook` 两行，
+    拆成两次 `delete_repo_credential_value` 就是两个独立事务，中途失败会留下
+    「bot 已删、webhook 仍在」的半清状态。与 `upsert_repo_credentials` 对称。
+    """
+    total = 0
+    with _any_tx() as c:
+        for cred_type in cred_types:
+            cur = c.execute(_any_sql("repo_cred_delete"), (repo_key, cred_type))
+            total += int(getattr(cur, "rowcount", 0) or 0)
+    return total
+
+
 def upsert_repo_credentials(repo_key: str, items: list[tuple[str, str]],
                             updated_at: str) -> list[dict]:
     """**多行同事务**幂等 upsert：一次 `_any_tx()` 内写多条 (cred_type, value)。

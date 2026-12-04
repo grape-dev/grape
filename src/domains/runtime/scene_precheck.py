@@ -172,10 +172,18 @@ def _read_health_scores(runtime_ids: list[int]) -> dict[int, int]:
         return {int(r[0]): int(r[1] or 0) for r in c.fetchall()}
 
 def _available_engines(rows: list[dict]) -> list[dict]:
-    """按派发链路同一把尺子判定可用：status/心跳 + 健康分阈值（只读）。"""
+    """按派发链路同一把尺子判定可用：本机引擎隐藏判据 + status/心跳 + 健康分阈值（只读）。
+
+    Issue #5294：开关开启（不识别本机引擎）时，本机直连行（``credential_id=0``）与派发池
+    一样不参与可用性判定——否则同一场景预检通过、实际派发空池，预检结论与派发结果相反。
+    过滤点复用 ``engine_select.hide_local_engine``（单一真源），不另立判据。
+    """
     if not rows:
         return []
-    from src.domains.runtime.engine.engine_select import _health_ok
+    from src.domains.runtime.engine.engine_select import _health_ok, hide_local_engine
+    rows = [r for r in rows if not hide_local_engine(r)]
+    if not rows:
+        return []
     healthy = [r for r in rows if _health_ok(r)]
     if not healthy:
         return []
@@ -350,11 +358,22 @@ def _check_engine_binding(tag: str, eids: list[int], scene_id: str,
 
     available = _available_engines(existing)
     if not available:
-        _append_problem(
-            problems, cfg, "engine_all_offline", tag, [r["runtime_id"] for r in existing],
-            message=f"节点 {tag} 绑定的引擎全部离线或健康分不足："
-                    f"{[r['runtime_id'] for r in existing]}",
-            suggestion="启动引擎或重新选择在线机器后重试")
+        # Issue #5294：开关开启时「全部离线」文案会把「本机行被开关隐藏」误报成机器掉线，
+        # 用户按提示去启机器/选本机仍是同一个空池——只绑本机行时点明开关与替代路径。
+        from src.domains.runtime.engine.engine_select import (
+            disable_recognize_local_engine, is_local_direct_member)
+        _ids = [r["runtime_id"] for r in existing]
+        if disable_recognize_local_engine() and all(is_local_direct_member(r) for r in existing):
+            _append_problem(
+                problems, cfg, "engine_all_offline", tag, _ids,
+                message=f"节点 {tag} 仅绑定了本机直连引擎，而本机引擎识别已关闭"
+                        f"（disable_recognize_local_engine）：{_ids}",
+                suggestion="为该场景绑定 worker 引擎，或关闭 disable_recognize_local_engine 后重试")
+        else:
+            _append_problem(
+                problems, cfg, "engine_all_offline", tag, _ids,
+                message=f"节点 {tag} 绑定的引擎全部离线或健康分不足：{_ids}",
+                suggestion="启动引擎或重新选择在线机器后重试")
 
 def _check_skill(node: dict, tag: str, repo_key: str,
                  cfg: dict, problems: list, user_id: str = "") -> None:

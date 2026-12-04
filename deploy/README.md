@@ -26,6 +26,14 @@
 （`--ports mgmt=38080,event=38081,worker=38082`）校验，只防 `/api/runtime*` 漂移；
 新部署请勿使用。
 
+**必备 location 在场性口径（Issue #5182）**：预检对**在用四进程模板**逐前缀点名缺失
+（`/api/tasks/`、`/api/runs/`、`/api/chat/`、`/api/a2a`、`/api/dashboard/`、`/api/obs/`、
+`/api/search/`、`/api/latency/`、`/api/pipeline/handoff` 等，`/api/runtime*` 另有硬失败
+断言），但只记 `WARN(缺 location …)`、不改预检整体 PASS/FAIL——**发布硬拦以 CI 为准**：
+`tests/api/test_contract_groups_cover_baseline.py` 对在用模板断言 `/api/runs/` 必须反代
+worker，漏改任一份即红。已废弃三进程模板按其**文件头** `[DEPRECATED]` 声明跳过该项
+（正文注释里提到旧布局不算声明）。
+
 **关键约束**：`/api/runtime*`（含 `/api/runtime/install`、
 `/api/runtime/tasks/.../status`）的 `proxy_pass` 上游必须是 **worker** 进程端口
 （基线 38083）。指到业务 API 端口 8181 或其他进程端口会在 claim/install 上表现为

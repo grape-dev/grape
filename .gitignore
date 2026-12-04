@@ -13,6 +13,7 @@ __pycache__/
 .codegraph/
 .pytest_cache/
 .venv/
+.venv
 data/test_*
 data/backups/
 node_modules/
@@ -229,3 +230,6 @@ docs/engine-run-as-task-owner.md
 worker-engine-uids.json
 # 本机部署脚本（含内部拓扑），属运维私有材料，不入公开仓（开源合规 §1.4-1-10）
 scripts/grape-arch-run.sh
+
+# openapi 生成本地产物（sqlite 迁移报告），不入库
+genapi.db*.json

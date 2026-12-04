@@ -227,7 +227,15 @@
     "clear": "Clear all",
     "source_installed": "Installed",
     "source_market": "Market",
-    "degraded_hint": "List may contain uninstalled plugins"
+    "degraded_hint": "List may contain uninstalled plugins",
+    "search_placeholder": "Search plugins",
+    "no_match": "No matching plugins",
+    "group_installed": "Installed",
+    "group_official": "Official",
+    "group_repo": "Repository",
+    "group_user": "Personal",
+    "set_default": "Set as conversation default",
+    "install_guide": "Selection includes uninstalled plugins; install them from the Plugin Market first"
   },
   "engine": {
     "unavailable": "This engine is currently unavailable; pick an online one",

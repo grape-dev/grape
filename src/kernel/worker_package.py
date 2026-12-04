@@ -116,12 +116,22 @@ MANIFEST = [
     "src/api/session_store.py",
     "src/api/knowledge.py",
     "src/api/merge_gate.py",  # Issue #752: worktree_guard 依赖（冲突标记扫描）
+    # Issue #4484（承 #4218）：pre-push branch_guard 在钩子进程内的端口自愈
+    # ``_ensure_guard_ports_bound()`` 惰性 ``from src.api import contracts_wiring``
+    # 并调 ``ensure_bound()`` 绑定 pipeline 端口。漏列时 worker 端守卫恒
+    # cannot-verify → 默认 fail-closed 阻断所有 ``grape git push``。
+    # 单文件随包（其域实现目标均由 "src/domains/" 条目覆盖），勿改整目录引入。
+    "src/api/contracts_wiring.py",
     # worker 侧 otel 实现在 src/domains/insight/observability/，已由 "src/domains/" 覆盖
     "src/domains/runtime/agents/",
     "src/domains/runtime/engine/",
     # S112/D84：engine/service.py 与 api/session_store.py 顶层 import
     # src.domains.runtime.vcs；缺该目录存量 worker 升级后启动即 ModuleNotFoundError。
     "src/domains/runtime/vcs/",
+    # Issue #4526（A③）：安装期失败文案引用的部署规范必须在设备侧可读。此前只存在于
+    # 仓库里（MANIFEST 不含 docs/），设备 ls 不到 → 文案指向一份不存在的文档。
+    # 单文件随包携带（绝不整目录引入，防配置/凭据扩散）。
+    "docs/deployment/model-gateway-alignment.md",
 
     # grape CLI 已拆为独立项目 grape-cli（gitcode.com/grape-dev/grape-cli），
     # 由 install-worker.sh 以 pip git 方式安装（2026-09-08 起不再随包内置）
@@ -134,6 +144,10 @@ MANIFEST = [
     # 不依赖文件系统），故不推翻该安全决定。文件卡仍由运维按需铺到部署目录。
     # Issue #666 (M4): 随包下发 codegraph 离线安装脚本（降级/离线环境的预装入口）
     "scripts/install-codegraph.sh",
+    # Issue #5370：codearts 安装器 wrapper 的 KERNEL_DATA_DIR 幂等改写脚本。安装期由
+    # install-worker.sh 调用、每次启动由 start-worker.sh / systemd ExecStartPre 调用
+    # （单一实现）；漏列时设备侧只能告警跳过，codearts 重装后无自愈能力。
+    "scripts/codearts_cli_data_provision.sh",
 ]
 
 #: 默认清单快照（Issue #4887）：``build_package`` 只在仍是这份默认清单时校验
@@ -212,6 +226,8 @@ def _is_excluded_arcname(arcname: str) -> bool:
 
 def _tar_filter(ti: tarfile.TarInfo):
     if "__pycache__" in ti.name or ti.name.endswith(".pyc"):
+        return None
+    if _is_backup_artifact(ti.name.rsplit("/", 1)[-1]):
         return None
     if _is_excluded_arcname(ti.name):
         return None
@@ -317,6 +333,22 @@ _EXCLUDE_FILE_SUFFIXES = (
 # 运行时状态类 json（如 *_state.json / state-*.json / card_mode.json），配置模板不受影响
 _EXCLUDE_JSON_RE = re.compile(r"(^|[._-])(state|runtime_state|mode|status)([._-]|$)", re.IGNORECASE)
 
+# 原位改树留下的备份/补丁残留（如 service.py.bak-20261201163139 / x.orig / y.py.rej / z~）。
+# 它们不是 git 跟踪内容，却落在 MANIFEST 目录里：双主各自留不同备份 → 清单指纹分叉 →
+# /install/latest 回一份版本、下载的包里 VERSION 是另一份，安装/升级必报
+# "expected VERSION=... but got ..."（2026-12-01 Windows 安装事故）。故指纹与打包统一排除。
+_BACKUP_ARTIFACT_RE = re.compile(r"(\.bak|\.orig|\.rej)([.-]|$)", re.IGNORECASE)
+
+
+def _is_backup_artifact(name: str) -> bool:
+    """是否为编辑器/补丁工具的备份残留（不进代码指纹、不进 worker 包）。"""
+    n = (name or "").strip()
+    if not n:
+        return False
+    if n.endswith("~"):
+        return True
+    return bool(_BACKUP_ARTIFACT_RE.search(n))
+
 
 def _is_runtime_state_file(path: str, name: str) -> bool:
     """判断是否为运行期状态文件（不进代码指纹、不进 worker 包）。
@@ -333,6 +365,8 @@ def _is_runtime_state_file(path: str, name: str) -> bool:
         if any(seg in _EXCLUDE_DIR_NAMES for seg in segs):
             return True
     if name.endswith(_EXCLUDE_FILE_SUFFIXES):
+        return True
+    if _is_backup_artifact(name):
         return True
     if name.endswith(".json") and _EXCLUDE_JSON_RE.search(name[: -len(".json")]):
         return True
@@ -420,13 +454,14 @@ def _manifest_version() -> str:
 
 
 def _requirements_hash() -> str:
-    """pyproject.toml [worker] extra 内容指纹（变更即重新下载 wheels）。"""
+    """pyproject.toml + wheel 下载需求文本指纹（任一变更即重新下载 wheels）。"""
     h = hashlib.sha256()
     try:
         if os.path.isfile(PYPROJECT_PATH):
             h.update(open(PYPROJECT_PATH, "rb").read())
     except Exception:
         pass
+    h.update("\n".join(_wheel_download_requirements()).encode("utf-8"))
     return h.hexdigest()[:16]
 
 
@@ -650,12 +685,20 @@ WHEEL_PLATFORMS = [
 # runtime.public 触发 API 层导入，缺包时任务 `stream failed`。根因已改成
 # TYPE_CHECKING（运行期不再需要），此处仍随包下发：多一层保险，且与
 # pyproject [worker] extra 保持一致（parity 由测试守护）。
+# Issue #2092：pymysql 进清单——src/kernel/mysql_compat.py 模块级 import 且随包下发；
+# worker 任务路径另经 mgmt public 面连主控域库（platform_card/git write context/
+# skill scope resolve），装包 worker 缺它 → 任务流 `stream failed: No module named
+# 'pymysql'`（.17 沙箱 worker 实测 2026-12-01）。cryptography 亦为 MySQL 8
+# caching_sha2_password 运行时所需（pymysql 未硬声明），已在清单内。
 WORKER_DEPS = ["aiohttp>=3.9", "bcrypt>=4.0", "click>=8.0", "httpx>=0.24",
                "cubesandbox>=0.7", "requests>=2.31", "cryptography>=42",
                "fastapi>=0.110",
                # Issue #3874：worker 侧 engine_model 优先解析 pyyaml；声明后随
                # 平台矩阵（含 win_amd64）下载 wheels，Windows onboard 不缺依赖。
-               "pyyaml>=6.0"]
+               "pyyaml>=6.0",
+               # Issue #2092：见上方注释——mysql_compat 模块级 import + mgmt public 面任务路径。
+               "pymysql>=1.1",
+               "DBUtils>=3.0"]
 
 
 def _dep_base_name(dep: str) -> str:
@@ -731,12 +774,17 @@ def _log_platform_wheel_gaps() -> None:
             f"(check PIP_INDEX={PIP_INDEX} has a compatible wheel for this Python version)")
 
 
+def _wheel_download_requirements() -> list[str]:
+    """Requirements for the offline wheel bundle (same set the installers consume)."""
+    return list(WORKER_DEPS)
+
+
 def _pip_download_wheels(dest: str, platform_args: list[str], py_version: str) -> int:
     """pip download 依赖 wheels 到 dest（可带跨平台 --platform 参数），返回退出码。
 
     失败仅告警不抛异常：单平台失败由安装端在线兜底（见 install-worker.sh/ps1）。
     """
-    cmd = [sys.executable, "-m", "pip", "download"] + WORKER_DEPS + [
+    cmd = [sys.executable, "-m", "pip", "download"] + _wheel_download_requirements() + [
            "-d", dest,
            "--only-binary=:all:", "--retries", "3", "--timeout", "30",
            "-i", PIP_INDEX]
@@ -1026,6 +1074,10 @@ def _cached_pkg_code_version() -> str:
 #: ModuleNotFoundError（A2A 去重回查 pipeline_status 是实锤路径）。
 WORKER_REQUIRED_IMPORTS = (
     "src.api.pipeline_status",
+    # Issue #4484（承 #4218）：pre-push 守卫钩子内端口自愈的入口模块。守卫进程
+    # 懒加载它，不在 agent 顶层 import 闭包里；漏列 = 钩子恒 cannot-verify，
+    # 全量 push 被 fail-closed 阻断，故列入打包期 fail-fast。
+    "src.api.contracts_wiring",
 )
 
 

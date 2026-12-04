@@ -18,6 +18,15 @@
       <div class="beta__field">
         <label>{{ t('lbl_username') }} <span class="beta__req">*</span></label>
         <input v-model="form.fAccountName" type="text" :placeholder="t('ph_username')" />
+        <p v-if="accountCheckStatus === 'not_found'" class="beta__hint beta__hint--error">
+          {{ t('err_account_not_found', { platform: accountPlatformName }) }}
+        </p>
+        <p v-else-if="accountCheckStatus === 'unknown'" class="beta__hint">
+          {{ t('account_check_unknown') }}
+        </p>
+        <p v-else-if="accountCheckStatus === 'checking'" class="beta__hint">
+          {{ t('account_checking') }}
+        </p>
       </div>
       <div class="beta__field">
         <label>{{ t('lbl_email') }} <span class="beta__req">*</span></label>
@@ -284,7 +293,13 @@
         ></textarea>
       </div>
 
-      <AGButton block size="lg" :disabled="submitting" class="beta__submit" @click="submitForm">
+      <AGButton
+        block
+        size="lg"
+        :disabled="submitting || accountCheckStatus === 'checking' || accountCheckStatus === 'not_found'"
+        class="beta__submit"
+        @click="submitForm"
+      >
         {{ submitting ? t('submitting') : t('submit') }}
       </AGButton>
     </AGCard>
@@ -304,7 +319,7 @@
 </template>
 
 <script setup>
-import { reactive, ref, watch, onMounted, onBeforeUnmount } from 'vue'
+import { reactive, ref, computed, watch, onMounted, onBeforeUnmount } from 'vue'
 
 const G = globalThis
 import AGCard from '@/components/ui/AGCard.vue'
@@ -370,6 +385,17 @@ const form = reactive({
   fOtherDesc: '',
 })
 const identity = ref('')
+
+// Issue #5297：账号存在性探测状态（'' 未探测 / checking / found / not_found / unknown）。
+// 仅 not_found 禁用「申请」；unknown（超时/429/无匿名端点，如华为）fail-open 不禁用。
+const accountCheckStatus = ref('')
+const accountPlatformName = computed(() => {
+  const hit = platformOptions.value.find((p) => p.provider === form.fAccountType)
+  return hit ? hit.name : form.fAccountType
+})
+let accountCheckTimer = null
+let accountCheckSeq = 0
+let accountCheckAbort = null
 
 // Issue #4481：邮箱验证码（系统邮件已配置时提交前必须先验；未配置时整块隐藏）。
 // emailConfigured=null 表示尚未取到：验证码框照常展示，但**不在前端拦截**——
@@ -484,8 +510,10 @@ async function loadPlatformOptions() {
     // Issue #4481：与登录渠道同源判定「系统邮件是否可用」，决定是否要求申请邮箱验证码
     if (d && typeof d.email_configured === 'boolean') emailConfigured.value = d.email_configured
     const list = (d && d.providers) || []
-    // 只认有 provider 的条目；保持服务端返回的展示序
-    const opts = list.filter((p) => p && p.provider).map((p) => ({ provider: p.provider, name: p.name || p.provider }))
+    // Issue #5297：只列已配置渠道（configured=true），未配置渠道不可选；保持服务端展示序
+    const opts = list
+      .filter((p) => p && p.provider && p.configured !== false)
+      .map((p) => ({ provider: p.provider, name: p.name || p.provider }))
     if (opts.length) {
       platformOptions.value = opts
       // 当前值不在目录里（例如目录新增/移除）→ 落到第一个渠道，避免提交一个不存在的平台
@@ -496,8 +524,57 @@ async function loadPlatformOptions() {
   }
 }
 
+// Issue #5297 探测契约常量：与老壳 shell/js/app.js 的 _BA_ACCOUNT_CHECK_* 同名同值。
+// 两套前端运行时不同（Vue ESM / 老壳 IIFE）无法共享模块，靠同名常量 + 契约测试锁死。
+const ACCOUNT_CHECK_DEBOUNCE_MS = 600
+const ACCOUNT_CHECK_TIMEOUT_MS = 5000
+const ACCOUNT_CHECK_ENDPOINT = '/api/settings/beta-apply/check-account'
+
+// 防抖后调匿名探测端点；返回三态（found / not_found / unknown）。
+// 探测失败/网络异常一律按 unknown 处理（fail-open），不阻断申请。
+function scheduleAccountCheck() {
+  if (accountCheckTimer) clearTimeout(accountCheckTimer)
+  if (accountCheckAbort) { accountCheckAbort.abort(); accountCheckAbort = null }
+  const type = form.fAccountType
+  const name = form.fAccountName.trim()
+  const seq = ++accountCheckSeq
+  if (!type || !name) {
+    accountCheckStatus.value = ''
+    return
+  }
+  accountCheckStatus.value = 'checking'
+  accountCheckTimer = setTimeout(() => {
+    // 网络挂起兜底：5s 未返回即 abort 并按 unknown 放行，避免 checking 永久禁用按钮。
+    const controller = new AbortController()
+    accountCheckAbort = controller
+    const abortTimer = setTimeout(() => controller.abort(), ACCOUNT_CHECK_TIMEOUT_MS)
+    fetch(ACCOUNT_CHECK_ENDPOINT, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ accountType: type, accountName: name }),
+      signal: controller.signal,
+    })
+      .then(async (r) => ({ ok: r.ok, data: await r.json() }))
+      .then(({ ok, data }) => {
+        if (seq !== accountCheckSeq) return
+        const st = ok && data && data.status ? data.status : 'unknown'
+        accountCheckStatus.value = st === 'found' || st === 'not_found' ? st : 'unknown'
+      })
+      .catch(() => {
+        if (seq === accountCheckSeq) accountCheckStatus.value = 'unknown'
+      })
+      .finally(() => {
+        clearTimeout(abortTimer)
+        if (accountCheckAbort === controller) accountCheckAbort = null
+      })
+  }, ACCOUNT_CHECK_DEBOUNCE_MS)
+}
+watch([() => form.fAccountType, () => form.fAccountName], () => scheduleAccountCheck())
+
 onBeforeUnmount(() => {
   if (codeTimer) clearInterval(codeTimer)
+  if (accountCheckTimer) clearTimeout(accountCheckTimer)
+  if (accountCheckAbort) { accountCheckAbort.abort(); accountCheckAbort = null }
 })
 
 onMounted(async () => {
@@ -570,6 +647,7 @@ function startCooldown(sec) {
 // 提交失败的错误码 → i18n key（后端 error_code 是稳定契约，message 仅供兜底）
 const _SUBMIT_ERROR_KEYS = {
   REASON_REQUIRED: 'err_reason',
+  BETA_APPLY_USERNAME_NOT_FOUND: 'err_username_not_found',
 }
 
 // 发码失败的错误码 → i18n key（后端 error_code 是稳定契约，message 仅供兜底）
@@ -659,6 +737,8 @@ function submitForm() {
   const accountName = form.fAccountName.trim()
   const email = form.fEmail.trim()
   if (!accountName) return showToast(t('err_username'))
+  // Issue #5297：探测明确判定账号不存在时不允许提交（服务端另有同口径闸兜底）
+  if (accountCheckStatus.value === 'not_found') return showToast(t('err_username_not_found'))
   if (!email) return showToast(t('err_email'))
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return showToast(t('err_email_format'))
   // 确认「系统邮件已配置」时才在前端拦；状态未知交给后端判定（后端缺码回 400）
@@ -843,6 +923,9 @@ function submitForm() {
 }
 .beta__hint--field {
   margin: 0 0 var(--s-3) 0;
+}
+.beta__hint--error {
+  color: var(--c-danger);
 }
 .beta__success-note {
   margin-top: var(--s-2);

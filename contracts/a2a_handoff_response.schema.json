@@ -2,35 +2,136 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://grape.dev/contracts/a2a_handoff_response.schema.json",
   "title": "A2A structured handoff response",
-  "description": "Issue #2050: structured handoff response contract for POST /api/a2a. handoff_result is the machine-checkable outcome callers must inspect: ok = event created and dispatched; rejected = gate/policy/scene check intentionally blocked; failed = dispatch chain failed (no engine / event store failure / exception). source_seq echoes the effective source pipeline segment seq. Issue #2555: every skipped response (a blocked or rejected handoff) also carries ok=false, reason (why-skipped + next step) and detail (code-specific locator fields, possibly {}). Queued responses are not skipped responses: they set skipped=queued as a queue marker together with handoff_result=ok, and therefore do not carry ok/detail. Issue #2555 skip codes use human-readable Chinese reasons: task_cancelled (detail: issue_number/repository/status) | repo_mismatch (detail: issue_number/expected_repository/actual_repository; emitted only when this repo has no such DB row, another repo holds the number, and this repo's VCS also answers 404 — an unsynced new issue or an unknown VCS verdict never yields this code) | target_scene_not_found / target_scene_missing_node (detail: target_node) | target_scene_not_in_repo (answered as HTTP 409; detail: requested_scene_id/available_scenes/target_node; emitted only when the scene resolves but this repository has no applied copy, so the caller must either apply the scene here or hand off to an applied one) | not_in_scene (detail: agent) | pr_subscription_a2a_disabled / sre_subscribed (detail: issue_number). duplicate_handoff also uses a human-readable Chinese reason, but unlike the codes above its detail is {} and the prior event reference is carried in original_event (not detail.existing_seq). Pre-existing dedup/dispatch-guard codes keep their machine-readable reason format '<kind>[:<seq>]' for backward compatibility, and now also carry ok=false + detail: duplicate_a2a | downstream_running / duplicate_key / active_dispatch (detail: existing_seq, plus locator fields). Existing codes keep their meaning; new codes may be added, so skipped is intentionally not narrowed to an enum.",
+  "description": "Issue #2050: structured handoff response contract for POST /api/a2a. handoff_result is the machine-checkable outcome callers must inspect: ok = event created and dispatched; rejected = gate/policy/scene check intentionally blocked; failed = dispatch chain failed (no engine / event store failure / exception). source_seq echoes the effective source pipeline segment seq. Issue #2555: every skipped response (a blocked or rejected handoff) also carries ok=false, reason (why-skipped + next step) and detail (code-specific locator fields, possibly {}). Queued responses are not skipped responses: they set skipped=queued as a queue marker together with handoff_result=ok, and therefore do not carry ok/detail. Issue #2555 skip codes use human-readable Chinese reasons: task_cancelled (detail: issue_number/repository/status) | repo_mismatch (detail: issue_number/expected_repository/actual_repository; emitted only when this repo has no such DB row, another repo holds the number, and this repo's VCS also answers 404 — an unsynced new issue or an unknown VCS verdict never yields this code) | target_scene_not_found / target_scene_missing_node (detail: target_node) | target_scene_not_in_repo (answered as HTTP 409; detail: requested_scene_id/available_scenes/target_node; emitted only when the scene resolves but this repository has no applied copy, so the caller must either apply the scene here or hand off to an applied one) | not_in_scene (detail: agent) | pr_subscription_a2a_disabled / sre_subscribed (detail: issue_number). duplicate_handoff also uses a human-readable Chinese reason, but unlike the codes above its detail is {} and the prior event reference is carried in original_event (not detail.existing_seq). Pre-existing dedup/dispatch-guard codes keep their machine-readable reason format '<kind>[:<seq>]' for backward compatibility, and now also carry ok=false + detail: duplicate_a2a | downstream_running / duplicate_key / active_dispatch (detail: existing_seq, plus locator fields). Existing codes keep their meaning; new codes may be added, so skipped is intentionally not narrowed to an enum. Issue #4913: duplicate merges additionally carry dup_of, handoff_seq and dedup_reason. Closed/terminal issues are rejected before task creation with a readable reason and an event_skipped audit row. Issue #5357: lifecycle rejections are split into task_cancelled (current task terminated; response carries task_status=cancelled, issue_state and recovery guidance, error_code=A2A_TASK_CANCELLED) and issue_closed (issue itself closed; task_status/issue_state=closed, error_code=A2A_ISSUE_CLOSED, reopen/new-issue guidance), aligned with #5260. task_failed is reserved for the same family; failed issues stay retryable and are not blocked by this gate.",
   "type": "object",
   "properties": {
-    "status": {"type": "string"},
-    "seq": {"type": "integer"},
-    "agent": {"type": "string"},
-    "handoff_result": {"type": "string", "enum": ["ok", "failed", "rejected"]},
-    "source_seq": {"type": "integer", "minimum": 0},
-    "idempotent": {"type": "boolean"},
-    "existing_status": {"type": "string", "description": "Issue #2248: status of the existing event returned on an idempotency_key hit."},
-    "replayable": {"type": "boolean", "description": "Issue #2248: true when the idempotency hit is a terminal event and may be replayed with force=true or a new round key."},
-    "skipped": {"type": "string", "description": "Skip code; 'queued' is a queue marker for a queued (not skipped) handoff, see queued."},
-    "queued": {"type": "boolean", "description": "Issue #2555: true when the handoff was queued rather than skipped; queued responses carry handoff_result=ok and no ok/detail."},
-    "event": {"type": "object"},
-    "ok": {"type": "boolean", "description": "Issue #2555: false on every skipped response; existing ok paths keep their value."},
-    "reason": {"type": "string", "description": "Issue #2555: why the handoff was skipped + next step. Human-readable Chinese for the Issue #2555 skip codes; pre-existing dedup/dispatch-guard codes keep '<kind>[:<seq>]'. Never contains tokens, internal paths, scene ids or node lists for the Issue #2555 codes."},
-    "detail": {"type": "object", "additionalProperties": true, "description": "Issue #2555 legacy locator field kept for backward compatibility. On skip responses it carries the branch-specific locator fields; on HTTPException envelopes it is the enriched envelope copy (code/reason/reason_code/message/...). details may add structured locator fields on top, so prefer details when both are present."},
-    "error_code": {"type": "string", "description": "Issue #4091: structured failure/gate code from src.kernel.repo_key.A2A_ERROR_CODES (e.g. A2A_TARGET_NOT_MANAGED, A2A_UPSTREAM_NOT_FOUND, A2A_GATE_DUPLICATE_KEY). Present on failed/rejected responses so callers never infer the failure from reason text."},
-    "repo_key": {"type": "string", "description": "Issue #4091: effective target repo_key. A dispatchable key only appears when resolution_source is explicit or managed_repos; on resolution failure the HTTP 400 detail carries a diagnostic probe attempt key in this field (never dispatchable - the candidate set is in detail.attempted_keys), and skipped responses omit the field entirely when unset."},
-    "resolution_source": {"type": "string", "description": "Issue #4091: how the target repo_key was resolved: explicit = caller-supplied provider prefix; managed_repos = bare owner/repo hit the registry; empty/absent = resolution failed and nothing was dispatched."},
-    "idempotency_key": {"type": "string", "description": "Issue #4091: original caller idempotency key preserved on skipped/rejected responses (including 409 already_taken_over / not_in_scene) so retries keep the same key and never rewrite the repo key."},
-    "code": {"type": "integer", "description": "Issue #4811: HTTP status code mirrored into the failure envelope. 200 = legacy gate-skip for non-conflict skip codes; 400 = target resolution/validation; 403 = disabled/unauthorized; 409 = scene/conflict sub-reasons; 422 = forward-skip rejected; 500 = processing/event-store failure."},
-    "message": {"type": "string", "description": "Issue #4811: human-readable, actionable failure message. On HTTPException envelopes reason equals reason_code while message carries the readable text, so the two may differ; on skip responses message defaults to reason but branches may supply a distinct actionable message. Never a request-body len/sha256 summary."},
-    "reason_code": {"type": "string", "description": "Issue #4811: stable machine-readable sub-reason. Current emitted set: agent_not_in_scene | node_disabled | skill_unresolvable | target_scene_unresolvable | downstream_running | active_dispatch | duplicate_dispatch | duplicate_handoff | already_taken_over | agent_disabled | forward_skip_rejected | processing_failed | event_store_failed | repo_mismatch | task_cancelled | pr_subscription_a2a_disabled | sre_subscribed | dispatch_failed | invalid_event | missing_query | invalid_repository | invalid_issue | invalid_agent | missing_agent | missing_repository | missing_issue | invalid_idempotency_key | repo_forbidden | repo_not_bound | invalid_token | issue_not_found | missing_target_scene | status_lookup_failed, plus the A2A_* target-resolution codes (A2A_TARGET_NOT_MANAGED, A2A_TARGET_ACCOUNT_OWNER, A2A_TARGET_INVALID_KEY, A2A_TARGET_INVALID_PROVIDER, A2A_MANAGED_LOOKUP_FAILED, A2A_UPSTREAM_NOT_FOUND, A2A_UPSTREAM_FORBIDDEN, A2A_UPSTREAM_UNREACHABLE). Unregistered skip codes are passed through verbatim for forward compatibility; treat unknown codes as non-retryable."},
-    "retryable": {"type": "boolean", "description": "Issue #4811: true when retrying with the same/corrected input may succeed; false when the caller must first change target/repo/issue."},
-    "queue": {"type": "boolean", "description": "Issue #4811: hint that the handoff may be queued (downstream_running / active_dispatch / duplicate_a2a). Hint only - the server never queues implicitly; the caller must send queue=true explicitly."},
-    "hint": {"type": "string", "description": "Issue #4811: actionable retry hint on failure envelopes (e.g. 500 processing_failed: retry with the same idempotency_key, or verify via GET /api/a2a/status). Matches the documented 500 envelope example in docs/openapi/12-a2a.md."},
-    "details": {"type": "object", "additionalProperties": true, "description": "Issue #4811: structured locator fields (conflict_reason/valid_targets/agent/existing_seq/fingerprint/etc), kept alongside the legacy detail field for backward compatibility. details starts from detail and may add or override locator keys (e.g. valid_targets only live in details), so the two fields can differ; callers should prefer details when both are present."}
+    "status": {
+      "type": "string"
+    },
+    "seq": {
+      "type": "integer"
+    },
+    "agent": {
+      "type": "string"
+    },
+    "handoff_result": {
+      "type": "string",
+      "enum": [
+        "ok",
+        "failed",
+        "rejected"
+      ]
+    },
+    "source_seq": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "idempotent": {
+      "type": "boolean"
+    },
+    "existing_status": {
+      "type": "string",
+      "description": "Issue #2248: status of the existing event returned on an idempotency_key hit."
+    },
+    "replayable": {
+      "type": "boolean",
+      "description": "Issue #2248: true when the idempotency hit is a terminal event and may be replayed with force=true or a new round key."
+    },
+    "skipped": {
+      "type": "string",
+      "description": "Skip code; 'queued' is a queue marker for a queued (not skipped) handoff, see queued."
+    },
+    "queued": {
+      "type": "boolean",
+      "description": "Issue #2555: true when the handoff was queued rather than skipped; queued responses carry handoff_result=ok and no ok/detail."
+    },
+    "event": {
+      "type": "object"
+    },
+    "ok": {
+      "type": "boolean",
+      "description": "Issue #2555: false on every skipped response; existing ok paths keep their value."
+    },
+    "reason": {
+      "type": "string",
+      "description": "Issue #2555: why the handoff was skipped + next step. Human-readable Chinese for the Issue #2555 skip codes; pre-existing dedup/dispatch-guard codes keep '<kind>[:<seq>]'. Never contains tokens, internal paths, scene ids or node lists for the Issue #2555 codes."
+    },
+    "detail": {
+      "type": "object",
+      "additionalProperties": true,
+      "description": "Issue #2555 legacy locator field kept for backward compatibility. On skip responses it carries the branch-specific locator fields; on HTTPException envelopes it is the enriched envelope copy (code/reason/reason_code/message/...). details may add structured locator fields on top, so prefer details when both are present."
+    },
+    "error_code": {
+      "type": "string",
+      "description": "Issue #4091: structured failure/gate code from src.kernel.repo_key.A2A_ERROR_CODES (e.g. A2A_TARGET_NOT_MANAGED, A2A_UPSTREAM_NOT_FOUND, A2A_GATE_DUPLICATE_KEY). Present on failed/rejected responses so callers never infer the failure from reason text."
+    },
+    "repo_key": {
+      "type": "string",
+      "description": "Issue #4091: effective target repo_key. A dispatchable key only appears when resolution_source is explicit or managed_repos; on resolution failure the HTTP 400 detail carries a diagnostic probe attempt key in this field (never dispatchable - the candidate set is in detail.attempted_keys), and skipped responses omit the field entirely when unset."
+    },
+    "resolution_source": {
+      "type": "string",
+      "description": "Issue #4091: how the target repo_key was resolved: explicit = caller-supplied provider prefix; managed_repos = bare owner/repo hit the registry; empty/absent = resolution failed and nothing was dispatched."
+    },
+    "idempotency_key": {
+      "type": "string",
+      "description": "Issue #4091: original caller idempotency key preserved on skipped/rejected responses (including 409 already_taken_over / not_in_scene) so retries keep the same key and never rewrite the repo key."
+    },
+    "code": {
+      "type": "integer",
+      "description": "Issue #4811: HTTP status code mirrored into the failure envelope. 200 = legacy gate-skip for non-conflict skip codes; 400 = target resolution/validation; 403 = disabled/unauthorized; 409 = scene/conflict sub-reasons; 422 = forward-skip rejected; 500 = processing/event-store failure."
+    },
+    "message": {
+      "type": "string",
+      "description": "Issue #4811: human-readable, actionable failure message. On HTTPException envelopes reason equals reason_code while message carries the readable text, so the two may differ; on skip responses message defaults to reason but branches may supply a distinct actionable message. Never a request-body len/sha256 summary."
+    },
+    "reason_code": {
+      "type": "string",
+      "description": "Issue #4811: stable machine-readable sub-reason. Current emitted set: agent_not_in_scene | node_disabled | skill_unresolvable | target_scene_unresolvable | downstream_running | active_dispatch | duplicate_dispatch | duplicate_handoff | already_taken_over | agent_disabled | forward_skip_rejected | processing_failed | event_store_failed | repo_mismatch | task_cancelled | pr_subscription_a2a_disabled | sre_subscribed | dispatch_failed | invalid_event | missing_query | invalid_repository | invalid_issue | invalid_agent | missing_agent | missing_repository | missing_issue | invalid_idempotency_key | repo_forbidden | repo_not_bound | invalid_token | issue_not_found | missing_target_scene | status_lookup_failed, plus the A2A_* target-resolution codes (A2A_TARGET_NOT_MANAGED, A2A_TARGET_ACCOUNT_OWNER, A2A_TARGET_INVALID_KEY, A2A_TARGET_INVALID_PROVIDER, A2A_MANAGED_LOOKUP_FAILED, A2A_UPSTREAM_NOT_FOUND, A2A_UPSTREAM_FORBIDDEN, A2A_UPSTREAM_UNREACHABLE). Unregistered skip codes are passed through verbatim for forward compatibility; treat unknown codes as non-retryable."
+    },
+    "retryable": {
+      "type": "boolean",
+      "description": "Issue #4811: true when retrying with the same/corrected input may succeed; false when the caller must first change target/repo/issue."
+    },
+    "queue": {
+      "type": "boolean",
+      "description": "Issue #4811: hint that the handoff may be queued (downstream_running / active_dispatch / duplicate_a2a). Hint only - the server never queues implicitly; the caller must send queue=true explicitly."
+    },
+    "hint": {
+      "type": "string",
+      "description": "Issue #4811: actionable retry hint on failure envelopes (e.g. 500 processing_failed: retry with the same idempotency_key, or verify via GET /api/a2a/status). Matches the documented 500 envelope example in docs/openapi/12-a2a.md."
+    },
+    "details": {
+      "type": "object",
+      "additionalProperties": true,
+      "description": "Issue #4811: structured locator fields (conflict_reason/valid_targets/agent/existing_seq/fingerprint/etc), kept alongside the legacy detail field for backward compatibility. details starts from detail and may add or override locator keys (e.g. valid_targets only live in details), so the two fields can differ; callers should prefer details when both are present."
+    },
+    "task_status": {
+      "type": "string",
+      "description": "Issue #5357: current task lifecycle status echoed on task_cancelled/task_failed/issue_closed rejections (e.g. cancelled, failed, completed)."
+    },
+    "issue_state": {
+      "type": "string",
+      "description": "Issue #5357: issue lifecycle state echoed on lifecycle rejections: closed for issue_closed, open/unknown for a cancelled task whose Issue is still open."
+    },
+    "dup_of": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Issue #4913: seq of the original handoff event this dispatch was merged into. Present on stable-fingerprint / window dedup hits; 0/absent means no duplicate merge."
+    },
+    "handoff_seq": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Issue #4913: canonical handoff event seq. On a successful dispatch it equals seq; on a duplicate merge it points at the original event (same as dup_of), so callers never treat a merged retry as a second execution."
+    },
+    "dedup_reason": {
+      "type": "string",
+      "description": "Issue #4913: why a duplicate handoff was merged: fingerprint (stable payload semantic digest, cross-window) | window (120s idempotency window) | active (same-context active event) | empty when not a dedup hit."
+    }
   },
-  "required": ["handoff_result", "source_seq"],
+  "required": [
+    "handoff_result",
+    "source_seq"
+  ],
   "additionalProperties": true
 }

@@ -16,7 +16,9 @@ registry 调 ``install(registry)`` 注入，口径与 ``src/kernel/db_lock_metri
 标签基数有界：``runtime_id`` 是整数行 id，``reason`` 取自固定枚举
 （``not_installed`` / ``probe_pending`` / ``probe_failed`` / ``spawn_failed`` /
 ``degraded_denied`` / ``model_unreachable`` / ``backend_unavailable`` /
-``backend_degraded`` / ``unhealthy`` / ``no_executor``）。
+``backend_degraded`` / ``unhealthy`` / ``no_executor`` / ``sandbox_capacity``）。
+其中 ``sandbox_capacity``（Issue #4814）表示「云沙箱引擎的 provider 容量已满，
+本轮不认领」——它是背压信号，不是引擎故障：任务保持 queued，等 provider 腾出槽位。
 
 install 前全部 no-op（worker 包不带 prometheus_client 也能 import）。
 """

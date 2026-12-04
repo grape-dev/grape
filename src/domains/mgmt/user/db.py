@@ -1139,18 +1139,23 @@ def update_skill_content_hash(skill_id: int, content_hash: str, file_path: str =
 
 def resolve_skill_id(skill_name: str, owner_id: str = "",
                      repo_key: str = "", user_id: str | int = "",
-                     allow_user: bool = True) -> int:
+                     allow_user: bool = False) -> int:
     """按 skill_name 匹配 skill 表拿主键 id。
 
-    查询顺序（Issue #367 个人优先）：user scope（按 user_id，owner_id 强匹配）
-    → repo scope（按 repo_key）→ official。
-    user_id 缺失时按 repo → official 降级（等同旧无用户上下文行为）。
+    查询顺序：**默认只看 repo → official**；user 档（按 user_id，owner_id 强匹配）
+    必须先传 ``allow_user=True`` 才会被查询。
+    user_id 缺失时同样按 repo → official 降级（等同旧无用户上下文行为）。
     owner_id 参数兼容旧调用（非空时等价于 repo_key=owner_id）。
 
-    Issue #4040：``allow_user=False`` 时跳过 user 档，只走 repo → official。
-    场景（仓库级共享配置）的按名解析通道一律传 False——同名个人档不得被
-    静默绑定到 repo 级场景。默认 True 严格保持 #367 的 user→repo→official
-    顺序，chat/agent 会话行为零变化。
+    Issue #367 的「个人优先」仍保留给**个人上下文**，但改成显式开启：
+    chat/agent 会话（``kernel/session_manager.py``）、用户自助按名查自己技能
+    （``mgmt/routes/skills.py``）传 ``allow_user=True``。
+
+    为什么默认改成 False（Issue #4040 之后收紧）：三档同名时「个人档盖掉仓库档」
+    是危险失败（仓库级场景静默绑到某人的个人副本，改仓库版不生效）；反过来
+    「默认不含个人档」的最坏后果是个人技能查不到（安全失败，且调用方一般持有
+    显式 skill_id）。场景/自动化/门禁/迁移等共享配置通道因此无需再逐点传参，
+    新写的调用点也不会因为「忘了传」而复活同一个 bug。
     """
     if not skill_name:
         return 0
@@ -2391,7 +2396,8 @@ def get_repo_bot_token_no_global(repo_key: str) -> str:
 # Issue #345: 全局 bot token 内存缓存——TTL 60 秒
 # bot token 变更频率极低（admin 偶尔改一次），60 秒 TTL 意味着最多 60 秒后所有实例看到新值。
 # 集群下不需要缓存失效通知（无 Redis），TTL 自然过期即可。
-_global_bot_cache: dict[str, tuple] = {}  # key → (value, expire_ts)
+_global_bot_cache: dict[object, tuple] = {}  # key → (value, expire_ts)；key 可为
+# 字符串（meta 键缓存）或 (类别, provider) 二元组（平台行/回填尝试缓存）。
 
 _GLOBAL_BOT_CACHE_TTL = 60
 
@@ -2453,35 +2459,6 @@ def _bot_seed_value(provider: str, kind: str) -> str:
         return ""
 
 
-def _read_gbt_file_field(field: str) -> str:
-    """从平台 bot 种子文件读取指定字段（库内无值时的一次性 fallback；D110 改名）。"""
-    import json, os
-    try:
-        from src.kernel.config import bot_seed_path
-
-        _gbt_path = bot_seed_path()
-        if os.path.exists(_gbt_path):
-            with open(_gbt_path, "r", encoding="utf-8") as f:
-                return json.load(f).get(field, "") or ""
-    except Exception as e:
-        log.warning(f"Failed to read {field} from bot seed file: {e}")
-    return ""
-
-def _read_gbt_file_usernames() -> str:
-    """从平台 bot 种子文件读取 bot_usernames（JSON 数组，返回原始字符串）。"""
-    import json, os
-    try:
-        from src.kernel.config import bot_seed_path
-
-        _gbt_path = bot_seed_path()
-        if os.path.exists(_gbt_path):
-            with open(_gbt_path, "r", encoding="utf-8") as f:
-                us = json.load(f).get("bot_usernames") or []
-                return json.dumps(us) if us else ""
-    except Exception:
-        pass
-    return ""
-
 def _platform_bot_row(provider: str) -> dict:
     """D110：平台行 bot 事实（username / token 密文 / 状态），60s 缓存；读不到返回 {}。
 
@@ -2498,10 +2475,13 @@ def _platform_bot_row(provider: str) -> dict:
     try:
         from sqlalchemy.orm import Session
 
-        from src.kernel.persistence.engine import get_engine
+        # E7（Issue #5302）：平台行归 mgmt 域；事件/worker 进程的主库是运行域库，
+        # 直接 get_engine() 查 grape_t_repo_platforms 会 1146 并被吞成「无平台行」。
+        # 跨域一律走域感知引擎（本域/单库回落主库，三库按 mgmt DSN）。
+        from src.kernel.persistence.engine import get_domain_engine
         from src.kernel.persistence.repositories_platform_object import RepoPlatformRepo
 
-        with Session(get_engine()) as s:
+        with Session(get_domain_engine("mgmt")) as s:
             row = RepoPlatformRepo.get(s, provider)
             if row is not None:
                 data = {
@@ -2545,47 +2525,142 @@ def global_bot_token_decrypt_failed(provider: str) -> bool:
         return True
 
 
-def get_global_gitcode_bot_token() -> str:
-    """统一入口：平台行 → DB meta → 文件 fallback（60s 缓存）。
+def _legacy_platform_bot_seed(provider: str, kind: str, *,
+                              use_cache: bool = True,
+                              with_source: bool = False) -> str | tuple[str, str]:
+    """F-C：legacy 单值源（meta → 种子文件）的**唯一**读取点。
 
-    D110: grape_t_repo_platforms.bot_token_enc 是第 2 级来源（一平台一个 bot）；
-    meta / 文件只在平台行为空时兜底（向前兼容，迁移前后行为一致）。
+    只用于把历史值一次性回填到平台行（首次种子）。平台行是唯一可写事实；
+    业务读取一律经 `get_global_bot_token_for` / `get_global_bot_usernames_for`。
+
+    `with_source=True` 供 `global_bot_token_source` 归因：同时返回 `(value, source)`，
+    source 为 `meta` / `file` / `""`（空值），语义与旧实现一致。归因路径
+    `use_cache=False` 直读当次 meta/种子文件，避免 60s 缓存窗口把来源判错；
+    `_cached_get_meta` 仍只在本函数内调用（业务读取路径）。
     """
-    _plat = _platform_bot_token("gitcode")
-    if _plat:
-        return _plat
-    return _cached_get_meta("global_bot_gitcode_token",
-                            file_fallback_fn=lambda: _bot_seed_value("gitcode", "token"))
+    key = f"global_bot_{provider}_{'token' if kind == 'token' else 'username'}"
+    if use_cache and not with_source:
+        return _cached_get_meta(
+            key, file_fallback_fn=lambda: _bot_seed_value(provider, kind))
+    value = get_meta_value(key) or ""
+    source = ""
+    if value:
+        source = "meta"
+    else:
+        try:
+            migrated = get_meta_value("global_bot_token_migrated") == "1"
+        except Exception:
+            migrated = False
+        if not migrated:
+            value = _bot_seed_value(provider, kind) or ""
+            if value:
+                source = "file"
+    if with_source:
+        return value, source
+    return value
 
-def get_global_github_bot_token() -> str:
-    """统一入口：平台行 → DB meta → 文件 fallback（60s 缓存，GitHub 版）。"""
-    _plat = _platform_bot_token("github")
-    if _plat:
-        return _plat
-    return _cached_get_meta("global_bot_github_token",
-                            file_fallback_fn=lambda: _bot_seed_value("github", "token"))
 
-def get_global_github_bot_username() -> str:
-    """统一入口：github 卡 bot_username 优先 → meta 兜底（D15，2026-11-12）。
+def _backfill_platform_bot(provider: str, *, token: str = "", username: str = "") -> None:
+    """把 legacy 值回填进平台行（仅为空值播种；失败不阻断读取）。
 
-    B 层收敛：GitHub bot 身份归仓库平台卡字段（get_platform_card("github").bot_username），
-    存量 meta global_bot_github_username（+文件 fallback）保留为卡空时的兜底
-    （兼容窗口）。消费方（event_pipeline self-comment / repos 解绑协作者）零改动。
-
-    Issue #345: DB 是权威源。文件 fallback 确保迁移失败或集群竞态时系统仍可用。
+    60s 内同一 provider 只尝试一次：平台行缺失/写入失败时，读路径（getter）
+    不再每次调用都新开 Session 重试（QA F6 读路径隐式写的 IO 放大）。
     """
-    _plat = _platform_bot_row("github").get("username") or ""
-    if _plat:
-        return _plat
+    if not token and not username:
+        return
+    import time as _t
+
+    _attempt_key = ("platform_backfill", provider)
+    _now = _t.time()
+    _hit = _global_bot_cache.get(_attempt_key)
+    if _hit and _now < _hit[1]:
+        return
+    _global_bot_cache[_attempt_key] = (True, _now + _GLOBAL_BOT_CACHE_TTL)
+    try:
+        from sqlalchemy.orm import Session
+
+        from src.kernel.persistence.engine import get_domain_engine
+        from src.kernel.persistence.repositories_platform_object import RepoPlatformRepo
+
+        with Session(get_domain_engine("mgmt")) as s:
+            row = RepoPlatformRepo.get(s, provider)
+            if row is None:
+                return
+            changed = False
+            _seeded = []
+            if token and not (getattr(row, "bot_token_enc", "") or ""):
+                row.bot_token_enc = _encrypt_repo_secret(token)
+                row.bot_token_status = "unknown"
+                changed = True
+                _seeded.append("token")
+            if username and not (getattr(row, "bot_username", "") or ""):
+                row.bot_username = username
+                changed = True
+                _seeded.append("username")
+            if changed:
+                s.commit()
+                # 读路径隐式写：留一行可归因记录（值本身不落日志，只记字段名），
+                # 排障时不会看到「来源不明的平台行变更」。
+                log.info(f"_backfill_platform_bot({provider}): seeded {','.join(_seeded)} "
+                         f"from legacy source into the platform row")
+        _global_bot_cache.pop(("platform_bot", provider), None)
+    except Exception as e:  # noqa: BLE001 - 回填失败不应阻断业务读取
+        log.warning(f"_backfill_platform_bot({provider}) failed: {e}")
+
+
+def _platform_bot_username(provider: str) -> str:
+    """平台行 bot_username（唯一事实）；空时用 legacy 值播种后返回该值。"""
+    username = _platform_bot_row(provider).get("username") or ""
+    if username:
+        return username
+    username = _legacy_platform_bot_seed(provider, "username")
+    if username:
+        _backfill_platform_bot(provider, username=username)
+    return username
+
+
+def _card_bot_username(provider: str) -> str:
+    """卡默认 bot 身份（平台行为空时的兜底）。
+
+    卡构建/缺卡属**预期**降级（返回空串 = 该平台无卡默认 bot）；但失败必须留痕，
+    否则「卡故障」与「平台确实没有 bot 身份」不可区分（QA F3）。
+    """
+    from src.kernel.config import log
+
     try:
         from src.domains.runtime.public import get_platform_card
-        _card = get_platform_card("github")
-        if _card is not None and _card.bot_username:
-            return _card.bot_username
-    except Exception:
-        pass
-    return _cached_get_meta("global_bot_github_username",
-                            file_fallback_fn=lambda: _bot_seed_value("github", "username"))
+
+        card = get_platform_card(provider)
+        return (card.bot_username or "") if card is not None else ""
+    except ValueError as e:
+        # PlatformCardError / PlatformCardMissingError 均为 ValueError 子类：
+        # 缺卡或整卡校验失败 → 该平台无卡默认 bot（预期降级，留痕）
+        log.warning(f"_card_bot_username({provider}) 平台卡不可用，按无卡默认处理: {e}")
+        return ""
+    except (ImportError, AttributeError) as e:
+        # 卡接口/字段缺失属于代码不一致，必须可见（不能吞成「无 bot 身份」）
+        log.warning(f"_card_bot_username({provider}) 卡接口/字段缺失: {e}")
+        return ""
+    except Exception as e:  # noqa: BLE001 - 本函数在 self-loop 判定热路径上
+        # 兜底仍降级（卡目录不可读/磁盘 IO 等非 ValueError 异常不能把 webhook
+        # 处理打断），但必须带 repr 留痕，否则又回到「卡故障 = 无 bot 身份」。
+        log.warning(f"_card_bot_username({provider}) 卡加载异常，按无卡默认处理: {e!r}")
+        return ""
+
+
+def get_global_gitcode_bot_token() -> str:
+    """兼容别名：统一走 `get_global_bot_token_for`（直读链只保留一处）。"""
+    return get_global_bot_token_for("gitcode")
+
+
+def get_global_github_bot_token() -> str:
+    """兼容别名：统一走 `get_global_bot_token_for`（直读链只保留一处）。"""
+    return get_global_bot_token_for("github")
+
+
+def get_global_github_bot_username() -> str:
+    """兼容别名：平台行 → 卡默认（F-C 后不再直读 meta）。"""
+    return _platform_bot_username("github") or _card_bot_username("github")
 
 def get_global_bot_usernames() -> list[str]:
     """统一入口：各卡 bot_username 纯卡派生并集（D16→D22，2026-11-12 拍板）。
@@ -2599,10 +2674,11 @@ def get_global_bot_usernames() -> list[str]:
     try:
         from sqlalchemy.orm import Session
 
-        from src.kernel.persistence.engine import get_engine
+        # E7（Issue #5302）：平台行归 mgmt 域，事件进程须走域感知引擎才读得到。
+        from src.kernel.persistence.engine import get_domain_engine
         from src.kernel.persistence.repositories_platform_object import RepoPlatformRepo
 
-        with Session(get_engine()) as s:
+        with Session(get_domain_engine("mgmt")) as s:
             for _row in RepoPlatformRepo.list_all(s):
                 _u = getattr(_row, "bot_username", "") or ""
                 if _u and _u not in out:
@@ -3436,19 +3512,59 @@ def get_webhook_token_by_repo(full_name: str, provider: str = "") -> str:
             _tok = get_repo_credential_value(gc_key, "webhook")  # D99 归一
         return _tok
 
+class RepoPrecheckError(RuntimeError):
+    """解绑前置检查（存在性校验）读库失败：可重试，不能折叠成 404「仓库未找到」。"""
+
+
+class RepoManagedRowDeleteError(RuntimeError):
+    """凭据已清、托管行删除失败（Issue #5464 复审 Informational-1）。
+
+    语义是「可重试的部分失败」，不能被当成 404「仓库未登记」——否则用户以为无事可做。
+    """
+
+
+class RepoCredentialCleanupError(RuntimeError):
+    """解绑时仓库级凭据清理失败（Issue #5464 复审 Required-1）。
+
+    单独成异常类型而不是返回 None：调用方需要把「凭据没清干净」和「仓库未找到」
+    分开报，后者是 404、前者是「保留了托管行、可重试」的可操作失败。
+    """
+
+
 def remove_managed_repo(repo_key: str) -> dict | None:
     """删除仓库级托管行，返回被删除的记录（含 webhook_id）或 None；同时复位所有用户 is_join。
 
     R19.3.4: 删除仓库时清理 devops_agent_session 中的 token 字段。
+
+    Issue #5464：仓库级凭据（grape_t_repo_credentials）属于「托管身份」，解绑必须一起清。
+    顺序是**先清凭据、再删托管行**，且凭据清理失败直接 raise（fail-closed）：反过来
+    （先删行、凭据 best-effort）一旦中途失败就留下「托管行已删、rc 仍在」的分叉——
+    解绑接口此后一律 404，用户失去重试入口，重托管继续命中 source=rc 跳过邀请 → 403。
     """
     from src.kernel.repo_key import from_repo_key
+    # 0) 存在性校验前置、零副作用（复审 CS3-08）：没登记过的 repo_key 不得先清凭据，
+    #    否则调用方拿到 404「仓库未找到」时凭据其实已经不可逆地删了。
     try:
         with db_lock:
             c = _mg_db.cursor()
             c.execute("SELECT full_name, webhook_id FROM managed_repos WHERE repo_key=?", (repo_key,))
             row = c.fetchone()
-            if not row:
-                return None
+    except Exception as e:
+        log.warning(f"Remove managed repo precheck failed: {e}")
+        raise RepoPrecheckError(str(e)) from e
+    if not row:
+        return None
+    # 1) 先清仓库级凭据（bot+webhook 同行事务，CS3-08），跨库无法与 managed_repos 同事务
+    try:
+        from src.domains.insight import public as _insight_public
+        _insight_public.delete_repo_credentials(repo_key, ("bot", "webhook"))
+    except Exception as e:
+        log.warning(f"Remove repo credentials failed repo={repo_key}: {e}")
+        raise RepoCredentialCleanupError(str(e)) from e
+    # 2) 凭据已清干净，再删托管行
+    try:
+        with db_lock:
+            c = _mg_db.cursor()
             c.execute("DELETE FROM managed_repos WHERE repo_key=?", (repo_key,))
             c.execute("UPDATE user_repos SET is_join=0 WHERE repo_key=?", (repo_key,))
             # D101 方案三（T5）：解绑清理段删除——repo_gitcode_token/repo_github_token
@@ -3457,7 +3573,7 @@ def remove_managed_repo(repo_key: str) -> dict | None:
             return {"full_name": from_repo_key(repo_key), "webhook_id": row[1]}
     except Exception as e:
         log.warning(f"Remove managed repo failed: {e}")
-        return None
+        raise RepoManagedRowDeleteError(str(e)) from e
 
 def get_all_managed_repos() -> list[dict]:
     """Admin 用：获取所有托管记录（repo_key 带前缀，full_name 无前缀）"""
@@ -4927,27 +5043,61 @@ def get_agent_runtimes(scope: str | None = "global", owner_id: str = "") -> list
     return _rows_to_runtimes(_rt.read_all_any("runtimes_by_scope", (scope, owner_id)))
 
 def _rows_to_runtimes(rows) -> list[dict]:
-    """将 DB 行列表转为 runtime dict 列表（供 get_agent_runtimes / paged 复用）。"""
+    """将 DB 行列表转为 runtime dict 列表（供 get_agent_runtimes / paged 复用）。
+
+    Issue #4526 复审 Critical：取下标一律查 ``RUNTIME_COL_INDEX``（runtime 域的列序
+    唯一真源，写侧 SQL 也由同一个 ``_RUNTIME_COLS`` 元组拼），**不在这里写死数字**。
+    此前这里写死 ``r[28..30]``，而两路查询实际只有 30 列（``engine_uid=26``、
+    ``model_alignment=27``、``reason=28``、``checked_at=29``，且从未 SELECT
+    ``credential_uid``）→ 出口 ``credential_uid`` 取到 ``model_alignment`` 值、
+    ``model_alignment_reason`` 取到时间戳，B 档「平台可查询」验收不成立。
+    """
     # AIShell 显示名（2026-10-13）：出口统一转换 name/display_name（内部键不变）
     from src.domains.runtime.public import to_display as _td
+    from src.domains.runtime.public import RUNTIME_COL_INDEX as _rci
+
+    def _col(r, name, default=""):
+        """按列名取行内值；旧库/短行（缺列）→ default，不越界。"""
+        idx = _rci.get(name)
+        if idx is None or len(r) <= idx:
+            return default
+        value = r[idx]
+        return default if value is None else value
+
+    def _json_col(r, name, default):
+        raw = _col(r, name)
+        return json.loads(raw) if raw else default
+
     return [
-        {"id": r[0], "name": _td(r[1]), "display_name": _td(r[2] or r[1]), "installed": bool(r[3]),
-         "cli_path": r[4], "version": r[5], "healthy": bool(r[6]),
-         "pip_package": r[7], "updated_at": r[8], "scope": r[9], "owner_id": r[10],
-         "credential_id": r[11] or 0, "status": r[12] or "", "last_seen_at": r[13],
-         "local_skills": json.loads(r[14] or "[]") if r[14] else [],
-         "skill_scan_result": json.loads(r[15] or "[]") if r[15] else [],
-         "agent_tags": json.loads(r[16]) if r[16] else [],
-         "host_name": r[17] or "",
-         "max_concurrent": r[18] or 20,
-         "scene_tags": json.loads(r[19]) if r[19] else ["default"],
-         "alias": r[20] or "",
-         "worker_version": r[21] or "",
-         "org_id": r[22] or 0,
-         "spawn_fail_degraded_at": r[23] or "",
-         "detached_from_scenes_at": r[24] or "",
-         "probe_spawn_fail_count": int(r[25] or 0) if len(r) > 25 else 0,
-         "engine_uid": r[26] if len(r) > 26 else "" or "", "credential_uid": r[27] if len(r) > 27 else "" or ""}
+        {"id": r[0], "name": _td(_col(r, "name")),
+         "display_name": _td(_col(r, "display_name") or _col(r, "name")),
+         "installed": bool(_col(r, "installed", 0)),
+         "cli_path": _col(r, "cli_path"), "version": _col(r, "version"),
+         "healthy": bool(_col(r, "healthy", 0)),
+         "pip_package": _col(r, "pip_package"), "updated_at": _col(r, "updated_at"),
+         "scope": _col(r, "scope"), "owner_id": _col(r, "owner_id"),
+         "credential_id": _col(r, "credential_id", 0) or 0,
+         "status": _col(r, "status"), "last_seen_at": _col(r, "last_seen_at"),
+         "local_skills": _json_col(r, "local_skills", []),
+         "skill_scan_result": _json_col(r, "skill_scan_result", []),
+         "agent_tags": _json_col(r, "agent_tags", []),
+         "host_name": _col(r, "host_name"),
+         "max_concurrent": _col(r, "max_concurrent", 0) or 20,
+         "scene_tags": _json_col(r, "scene_tags", ["default"]),
+         "alias": _col(r, "alias"),
+         "worker_version": _col(r, "worker_version"),
+         "org_id": _col(r, "org_id", 0) or 0,
+         "spawn_fail_degraded_at": _col(r, "spawn_fail_degraded_at"),
+         "detached_from_scenes_at": _col(r, "detached_from_scenes_at"),
+         "probe_spawn_fail_count": int(_col(r, "probe_spawn_fail_count", 0) or 0),
+         "engine_uid": _col(r, "engine_uid"),
+         "credential_uid": _col(r, "credential_uid"),
+         # Issue #4526：模型对齐状态（worker 注册上报；旧库/旧 worker 缺列恒空串）
+         "model_alignment": _col(r, "model_alignment"),
+         "model_alignment_reason": _col(r, "model_alignment_reason"),
+         "model_checked_at": _col(r, "model_checked_at"),
+         # Issue #5326：引擎级广播开关；旧库/短行缺列按 1（默认参与）兜底
+         "broadcast_enabled": int(_col(r, "broadcast_enabled", 1))}
         for r in rows
     ]
 
@@ -4960,7 +5110,13 @@ def get_local_direct_runtime_id(name: str) -> int | None:
 
     Chat backend 名解析专用：裸引擎名（如 'opencode'）可能同时存在本机直连与共享 worker，
     必须显式优先本机直连（chat-agent-backend-resolution-fix.md §方案A）。
+
+    Issue #5294：开关开启（不识别本机引擎）→ 本机直连 id 不参与解析（返回 None），
+    与 runtime 域读路径同源，避免 chat 默认引擎仍落到本机行。
     """
+    from src.domains.runtime.engine.engine_select import disable_recognize_local_engine
+    if disable_recognize_local_engine():
+        return None
     if not name:
         return None
     with db_lock:
@@ -4979,19 +5135,31 @@ def get_runtime_id_by_name(name: str, scope: str = "global", owner_id: str = "")
 
     凭据已吊销（revoked）的行排除（2026-08-17 修复）：revoke 后旧 agent_runtimes 行
     保留但不可用，不参与解析，避免配置落到已注销的引擎上。
+
+    Issue #5294：开关开启（不识别本机引擎）→ 具名查询切到 ``*_excl_local`` 变体，
+    把本机直连行（``credential_id=0``，本机行 ``scope='global'``、``owner_id=''``）从
+    可命中集合里摘掉；同名的 worker 行仍可命中。调用链
+    ``session_manager`` / ``routes/agents`` / ``api/session_store`` 按名解析时因此
+    不会再落到无人认领的本机行（执行侧 ``local_claimer`` 已停止认领 = 黑洞任务）。
     """
     if not name:
         return None
+    from src.domains.runtime.engine.engine_select import disable_recognize_local_engine
+    _skip_local = disable_recognize_local_engine()
     name = name.strip().lower()
     with db_lock:
         c = _mg_db.cursor()
         from src.kernel.domain_read import runtime_lib as _ru_lib_145cfe_f
         _ru_lib_145cfe = _ru_lib_145cfe_f(foreign_only=True)
         if _ru_lib_145cfe is not None:
-            row = _ru_lib_145cfe.read_one("agent_runtimes_145cfe", (name, scope, owner_id))
+            row = _ru_lib_145cfe.read_one(
+                "agent_runtimes_145cfe_excl_local" if _skip_local else "agent_runtimes_145cfe",
+                (name, scope, owner_id))
         else:
             # agent_runtimes 归运行域：具名查询（含凭据吊销过滤与 online 优先排序，任意拓扑）
-            row = _rt.read_one_any("runtime_id_by_name_scope_owner", (name, scope, owner_id))
+            row = _rt.read_one_any(
+                "runtime_id_by_name_scope_owner_excl_local" if _skip_local
+                else "runtime_id_by_name_scope_owner", (name, scope, owner_id))
         return row[0] if row else None
 
 def ensure_default_backend(name: str = "opencode", scope: str = "global"):
@@ -5052,7 +5220,13 @@ def ensure_default_runtime(name: str = "opencode", scope: str = "global"):
     否则返回 None，不生成 credential_id=0 占位行。
     建行时 installed/healthy 按真实发现结果写入（不再硬编码 installed=1/healthy=1，
     见 engine-selection §7.3），使未安装引擎不会被 `only_installed/only_healthy` 过滤误选。
+
+    Issue #5294：开关开启（不识别本机引擎）→ 无论是否已有同名行都返回 None，
+    与 runtime 域 ``ensure_default_runtime`` 的 ``{"id":0,"disabled":true}`` 同语义。
     """
+    from src.domains.runtime.engine.engine_select import disable_recognize_local_engine
+    if disable_recognize_local_engine():
+        return None
     name = (name or "opencode").strip().lower() or "opencode"
     with db_lock:
         c = _mg_db.cursor()
@@ -6344,17 +6518,19 @@ def _rebuild_webhook_url_for_provider(webhook_url: str, provider: str) -> str:
     return base.rstrip("/") + card.webhook_path
 
 def get_global_bot_token_for(provider: str) -> str:
-    """统一入口（D15 抽象来源链）：任意平台的全局 bot token。
+    """统一入口（F-C/Issue #5302）：任意平台的全局 bot token。
 
-    meta key 按 provider 派生（与 VCSProvider.global_bot_meta_key 同模式）；
-    文件 fallback 仅存量两平台（历史迁移兼容）；config-only 平台走 meta。
+    平台行 `bot_token_enc`（密文）是唯一可写事实；legacy meta / 种子文件只在
+    平台行为空时做一次「首次种子」回填（`_legacy_platform_bot_seed` 是本文件
+    唯一直接读 legacy 单值源的地方），此后业务读链不再依赖 meta。
     """
     _plat = _platform_bot_token(provider)
     if _plat:
         return _plat
-    key = f"global_bot_{provider}_token"
-    # D110：种子文件按 provider 取值（不再限于 gitcode/github 两平台的历史字段名）
-    return _cached_get_meta(key, file_fallback_fn=lambda: _bot_seed_value(provider, "token"))
+    legacy = _legacy_platform_bot_seed(provider, "token")
+    if legacy:
+        _backfill_platform_bot(provider, token=legacy)
+    return legacy
 
 #: 路径 A 全局 bot token 的来源标识（Issue #4351）
 #: `platform_row_undecryptable` 专指「平台行**有密文却解不开**」——与 `none`（三处皆空）
@@ -6371,6 +6547,8 @@ def global_bot_token_source(provider: str) -> str:
       2. `meta`         = meta `global_bot_<provider>_token` 有值；
       3. `file`         = 种子文件 `<provider>.token` 有值且迁移未完成窗口内生效；
       4. `none`         = 三处皆空 —— 路径 A 仓库必然无可用凭据。
+    第 2/3 档统一经 `_legacy_platform_bot_seed`（本文件唯一 legacy 读取点）判定，
+    本函数不再自行直读 meta/种子文件。
 
     第四档之前先判「有配置却拿不到」：平台行 `bot_token_enc` 有密文但解密失败时返回
     `platform_row_undecryptable`（复用 `global_bot_token_decrypt_failed` 的既有判据），
@@ -6385,11 +6563,10 @@ def global_bot_token_source(provider: str) -> str:
     try:
         if _platform_bot_token(provider):
             return "platform_row"
-        if get_meta_value(f"global_bot_{provider}_token"):
-            return "meta"
-        _migrated = get_meta_value("global_bot_token_migrated") == "1"
-        if not _migrated and _bot_seed_value(provider, "token"):
-            return "file"
+        _legacy, _source = _legacy_platform_bot_seed(
+            provider, "token", use_cache=False, with_source=True)
+        if _source:
+            return _source
         if global_bot_token_decrypt_failed(provider):
             return "platform_row_undecryptable"
     except Exception as e:
@@ -6398,45 +6575,26 @@ def global_bot_token_source(provider: str) -> str:
     return "none"
 
 def get_global_gitee_bot_username() -> str:
-    """统一入口：DB meta 表读取（60s 缓存）。
+    """兼容别名：平台行 → 卡默认（F-C 后不再直读 meta 单值源）。"""
+    return _platform_bot_username("gitee") or _card_bot_username("gitee")
 
-    扫雷⑦（中危②）：gitee 全局 bot username 单值源——与 token 链
-    get_global_bot_token_for("gitee")（meta 键 global_bot_gitee_token）同构，
-    单 bot 账号单值形态（参照 github，非 gitcode 多账号 pool）。
-    未配置返回空串（resolve_bot_username 回落卡 bot_identity）。
-    """
-    return _cached_get_meta("global_bot_gitee_username")
 
 def get_global_bot_usernames_for(provider: str) -> list[str]:
-    """S87/D63：按 provider 的全局 bot username 集合（self-loop 判定统一口径）。
+    """按 provider 的 bot username 集合（self-loop 判定统一口径）。
 
-    github=独立 meta 键单值（global_bot_github_username）；gitee=专属单值
-    （global_bot_gitee_username，未配置回落 gitcode usernames 集合——存量
-    config-only 同源语义保持）；其余平台=gitcode usernames 集合。
-    D15 抽象不变量（test_guard_no_new_platform_branches）：按来源链/名单数据
-    派生，src/ 不得出现平台名 == 字面分支。
+    F-C（Issue #5302）：平台行 bot_username 是唯一可写事实；空时用卡文件
+    bot_username 作默认/首次种子（并回填平台行）。**不再回落跨平台 pool**——
+    把别家平台 bot 名当成本平台 bot 会造成漏派/串号（原 `_falls_back_to_pool`
+    分支已删除）。
     """
-    _plat = _platform_bot_row(provider).get("username") or ""
-    if _plat:
-        return [_plat]
-    _src = GLOBAL_BOT_USERNAME_SOURCES.get(provider)
-    if _src is None:
-        return get_global_bot_usernames()
-    _vals = [u for u in _src() if u]
-    if _vals and provider in _BOT_USERNAME_SINGLE_VALUE_PROVIDERS:
-        return _vals[:1]
-    if _vals:
-        return _vals
-    # 单值源未配置：回落名单内平台走默认 pool（gitcode 同源语义），其余保持空
-    if provider in _BOT_USERNAME_FALLBACK_DEFAULT_POOL:
-        return get_global_bot_usernames()
+    username = _platform_bot_username(provider)
+    if username:
+        return [username]
+    username = _card_bot_username(provider)
+    if username:
+        _backfill_platform_bot(provider, username=username)
+        return [username]
     return []
-
-def _single(has_fallback: bool):
-    def _mark(fn):
-        fn._falls_back_to_pool = has_fallback
-        return fn
-    return _mark
 
 def _path_b_prefix_clause(provider: str) -> str:
     """D43/S63：路径 B 查询的 repo_key 前缀子句（目录派生）。
@@ -6661,25 +6819,8 @@ _TASK_SERVICE_API_KEYS = {
     "a2a": "task_a2a_api_url",
 }
 
-_GLOBAL_BOT_FILE_FIELDS = {"gitcode": "gitcode_api_token", "github": "github_bot_token"}
-
-GLOBAL_BOT_USERNAME_SOURCES = {
-    "github": _single(has_fallback=False)(lambda: [get_global_github_bot_username()]),
-    "gitee": _single(has_fallback=True)(lambda: [get_global_gitee_bot_username()]),
-    "gitcode": get_global_bot_usernames,
-}
-
-# S87/D63：单值源平台 & 回落默认 pool——从 GLOBAL_BOT_USERNAME_SOURCES 的
-# 结构派生：callable 值=单值源；值属性 _falls_back_to_pool=True=未配置时回落
-# gitcode 池（github 独立键不回落，见 SOURCES 声明处的属性标记）。
-# 新增平台在 SOURCES 一处声明即被两个 frozenset 正确归类，零平台字面枚举。
-_BOT_USERNAME_SINGLE_VALUE_PROVIDERS = frozenset(
-    k for k, v in GLOBAL_BOT_USERNAME_SOURCES.items()
-    if hasattr(v, "_falls_back_to_pool"))
-
-_BOT_USERNAME_FALLBACK_DEFAULT_POOL = frozenset(
-    k for k, v in GLOBAL_BOT_USERNAME_SOURCES.items()
-    if callable(v) and getattr(v, "_falls_back_to_pool", False))
+# F-C（Issue #5302）：legacy 单值源 / 跨平台 pool 回落链已删除。
+# 平台行（grape_t_repo_platforms）是 bot 事实唯一来源；卡文件仅作默认/种子。
 
 
 def get_host_detail(repo_key: str) -> dict:

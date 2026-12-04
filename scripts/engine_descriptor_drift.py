@@ -54,6 +54,14 @@ def collect_drift() -> list[str]:
     """收集全部漂移项（空列表 = 零漂移）。"""
     problems: list[str] = []
     reg = get_registry()
+    # [#5126 QA Required] 隔离改造（坏 descriptor 跳过进 invalid）后，shipped 树
+    # 的非法 descriptor 不再让构造抛异常 → drift/L0 以 registry 全量为输入时
+    # 会静默少一个引擎。CI 守护点前移到这：对账基线必须零 invalid，非法
+    # descriptor 入树时 drift 直接报红；运行期单文件损坏仍由隔离保护。
+    if reg.invalid:
+        for name, reason in sorted(reg.invalid.items()):
+            problems.append(f"shipped descriptor invalid（合入前必须修复）: "
+                            f"{name}: {reason}")
     all_engines = set(reg.all().keys())
 
     # 1. executor known 表

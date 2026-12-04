@@ -33,10 +33,150 @@ log = logging.getLogger("cloud_worker")
 # P1-4 修复：fire-and-forget task 引用集，防 GC 回收
 _pending_state_reports: set = set()
 
+# [Issue #4802] 空载荷 error 帧观测：结构化日志 + 指标
+# worker_error_frame_empty_total{engine,error_code}。注册失败降级 None，不阻断 dispatch；
+# 重导入复用 registry 锚点，避免 DuplicateTimeseries 把计数置 None。
+_WORKER_ERROR_FRAME_EMPTY_ANCHOR = "_grape_runtime_worker_error_frame_empty_total"
+_worker_error_frame_empty_total = None
+# error_code 归一化白名单：未知值统一归 other，避免维度基数膨胀。
+_ERROR_CODE_ALLOWLIST = frozenset({
+    "empty_payload", "engine_error", "timeout", "killed", "oom", "crash", "other",
+})
+
+
+def _get_error_frame_empty_counter():
+    global _worker_error_frame_empty_total
+    if _worker_error_frame_empty_total is not None:
+        return _worker_error_frame_empty_total
+    try:
+        from src.domains.insight import public as _obs_public
+        _reg = _obs_public.prometheus_registry()
+        _existing = getattr(_reg, _WORKER_ERROR_FRAME_EMPTY_ANCHOR, None)
+        if _existing is not None:
+            _worker_error_frame_empty_total = _existing
+            return _existing
+        from prometheus_client import Counter
+        _counter = Counter(
+            "worker_error_frame_empty_total",
+            "engine error frames received with empty payload (issue #4802)",
+            ["engine", "error_code"], registry=_reg)
+        try:
+            setattr(_reg, _WORKER_ERROR_FRAME_EMPTY_ANCHOR, _counter)
+        except Exception:  # noqa: BLE001 - 锚点失败不影响计数实例
+            pass
+        _worker_error_frame_empty_total = _counter
+    except Exception as _e:  # noqa: BLE001 - 观测不可用不阻断任务
+        log.warning(f"worker_error_frame_empty_total counter unavailable: "
+                    f"{type(_e).__name__}: {_e}")
+        _worker_error_frame_empty_total = None
+    return _worker_error_frame_empty_total
+
+
+def _inc_error_frame_empty(engine: str, error_code: str) -> None:
+    _counter = _get_error_frame_empty_counter()
+    if _counter is None:
+        return
+    try:
+        _counter.labels(
+            engine=str(engine or "").strip() or "unknown",
+            error_code=_normalize_error_code(error_code)).inc()
+    except Exception:  # noqa: BLE001 - 埋点失败不改变失败判定
+        pass
+
+
+def _normalize_error_code(code) -> str:
+    _c = str(code or "").strip().lower()
+    return _c if _c in _ERROR_CODE_ALLOWLIST else "other"
+
+
+def _build_error_frame_result(data) -> dict:
+    """把 error 帧转成「载荷可空但语义非空」的失败结果（Issue #4802）。
+
+    - 空载荷：合成含 raw_type / 截断原始帧（≤500B）/ stderr 尾部（≤2000B）的可读消息，
+      不再产出空 ``_error`` 而被上游真值判据吞掉。
+    - 非空载荷：保留原文（行为不变），仅补充原始帧与失败语义标记。
+
+    复审口径（PR #2744）：
+    - ``None`` / 空串 / 空容器一律按空载荷归因——``str(None) == "None"`` 不是可读失败原因，
+      旧判据会把它算成非空 ``engine_error`` 而漏计空帧指标。
+    - ``_error`` / ``_raw_frame`` 会进入对外 failure_info，原始帧与 stderr 先过
+      ``payload_guard.redact``（口令/token、预签名 query、AK/SK、Bearer、私钥打码），
+      再按上限截断，避免沙箱 stderr 里的凭据外泄。
+    """
+    from src.domains.runtime.engine.payload_guard import redact as _redact
+    _raw_frame = _redact(repr(data))[:500]
+    if isinstance(data, dict):
+        _raw_text = str(data.get("message") or data.get("error") or "").strip()
+        _error_code = str(data.get("error_code") or "").strip()
+        # [PR #2744 复审 Optional-1 脱敏顺序] 必须「先全文打码再取尾部」：先截断后打码时，
+        # 截断点若落在凭据值内部，键名被截掉，而 ``_REDACT_KV_RE`` 依赖键名匹配 →
+        # 值片段原样外泄（实跑 stderr="token=<18 位值>"+1990×"z" 复现）。
+        # 打码后的尾部天然 ≤2000B（占位符不含凭据），长度上限不变。
+        _stderr_hint = _redact(str(data.get("stderr") or "").strip())[-2000:]
+    else:
+        # None / 空串 / 空容器属空载荷：repr 形态（"None"/"[]"/"{}"）不是失败原因。
+        _blank = data is None or (
+            isinstance(data, (str, bytes, list, tuple, set, frozenset)) and not data)
+        _raw_text = "" if _blank else str(data).strip()
+        _error_code = ""
+        _stderr_hint = ""
+    _empty = not _raw_text
+    if _empty:
+        _error_code = _error_code or "empty_payload"
+        _msg = (f"engine error frame with empty payload "
+                f"(raw_type={type(data).__name__}, raw={_raw_frame})")
+    else:
+        _error_code = _error_code or "engine_error"
+        _msg = _redact(_raw_text)
+    if _stderr_hint:
+        _msg = f"{_msg} | stderr: {_stderr_hint}"
+    return {
+        "_error": _msg,
+        "_raw_frame": _raw_frame,
+        "_error_frame": True,
+        "_error_frame_empty": _empty,
+        "_error_code": _normalize_error_code(_error_code),
+    }
+
+
+def _result_is_error(result) -> bool:
+    """结果是否代表失败：已收到 error 帧即失败，不再仅凭 ``_error`` 真值（Issue #4802）。
+
+    [PR #2744 复审 Required-1 判据同源] 判据实现在中立模块
+    ``result_flags.result_is_error``，与云端结果的消费面 ``agent._run_loop`` 共用同一份；
+    本函数只做转发，保留既有调用点与测试锚点。延迟 import 与模块内其余
+    ``src.*`` 依赖同风格，避免脚本/评测模式下的 import 顺序副作用。
+    """
+    from src.domains.runtime.engine.result_flags import result_is_error
+    return result_is_error(result)
+
 # Python 版本守卫（和 agent.py 一致）
 if sys.version_info < (3, 10):
     print(f"cloud_worker requires Python >= 3.10 (got {sys.version.split()[0]}).", file=sys.stderr)
     sys.exit(1)
+
+
+def probe_retry_wait(*, pending: int, backoff: int, evidence_age: float,
+                     evidence_ttl: int, evidence_refresh: int) -> int:
+    """本轮 probe 重试前应等待的秒数（Issue #4888 恢复 SLA；纯函数，行为可直接测）。
+
+    probe 证据（`agent_runtimes.probe_last/probe_ok_streak`）只在**模板探测成功**并
+    随 `sandbox-provider-report` 落库时才刷新，而健康分只认 TTL 内的证据。因此重试
+    退避不能把「平台恢复后的第一次成功探测」推到 TTL 之外——否则平台恢复了引擎还在
+    排除态里等下一轮，超出 Issue #4888 验收「平台恢复后 10 分钟内自愈」。
+
+    - `pending>0` 且证据仍在 TTL 内：沿用指数退避（`backoff`，上限由调用方封顶）——
+      这类重试（截断模板 / 单次上报失败）不阻塞派发，没必要高频建箱；
+    - `pending>0` 且证据已过期：压到 `evidence_refresh`（默认 300s，硬上限 300s）——
+      证据过期即引擎已被判死，恢复探测必须落在 10 分钟窗口内；
+    - `pending==0`：退避不适用（看护态走事件等待），返回本轮 `backoff` 原值。
+    """
+    _wait = max(int(backoff or 0), 1)
+    if not pending:
+        return _wait
+    if float(evidence_age or 0) >= max(int(evidence_ttl or 0), 1):
+        return min(_wait, max(int(evidence_refresh or 0), 1))
+    return _wait
 
 
 def _load_config() -> dict:
@@ -942,7 +1082,7 @@ async def _cloud_execute_task(client, task, engine_name: str = ""):
     if _provider_id:
         _max_sandboxes = _provider_configs.get(_provider_id, {}).get("max_sandboxes", 10)
         try:
-            _throttle = await client.get_provider_active_sandboxes(_provider_id)
+            _throttle = await client.get_provider_active_sandboxes(_provider_id, task_id=tid)
             _active = _throttle.get("active_count", 0)
             # Issue #4449 v3（PR #2313 审查 Optional-1）：预检判定抽成纯函数，便于行为级用例
             # （预检超限 = 排队，不是任务失败；max 脏值/缺失按 10 兜底，不把缺失当恒满）。
@@ -969,9 +1109,14 @@ async def _cloud_execute_task(client, task, engine_name: str = ""):
                 _requeued = isinstance(_rq, dict) and bool(_rq.get("recycled"))
                 if _requeued:
                     # 已回队：本协程不得再上报 failed（否则守卫拒收后任务同时被标 failed）
+                    # Issue #4888：结构化 requeued/infra 标记——worker 已回队，本协程
+                    # 不得上报 failed；agent 侧依 _requeued/_infra 短路（_skip_terminal
+                    # 保留兼容旧调用方）。
                     return {"_error": "throttled: provider capacity full "
                                       f"(provider_id={_provider_id} active={_active}/{_max})",
-                            "_skip_terminal": True, "sandbox_id": ""}
+                            "_skip_terminal": True, "_requeued": True, "_infra": True,
+                            "_sandbox_metric": {"active_count": _active, "max_sandboxes": _max},
+                            "sandbox_id": ""}
                 # 回队被拒：本函数仍然往下走建箱（fail-open），失败会带 reason 上报由
                 # fail_task 钩子接手——文案如实说明，不再谎称「reporting failure」。
                 log.warning(f"{_engine_tag}precheck requeue rejected "
@@ -1256,6 +1401,7 @@ async def _cloud_execute_task(client, task, engine_name: str = ""):
     _task_cancelled = asyncio.Event()
 
     async def _heartbeat_loop():
+        from src.domains.runtime.engine.client import TASK_NOT_FOUND
         while not _heartbeat_stop.is_set():
             try:
                 await asyncio.wait_for(_heartbeat_stop.wait(), timeout=120)
@@ -1274,8 +1420,11 @@ async def _cloud_execute_task(client, task, engine_name: str = ""):
             # 3 天后沙箱仍占 2C2G）
             try:
                 _state = await client.get_task_state(tid)
-                if _state == "cancelled":
-                    log.warning(f"{_engine_tag}task cancelled by server, breaking execution loop (state=cancelled)")
+                # cancelled = 用户终止；not_found = 任务已不存在/已被别的 runtime 接管
+                # （get_task_state 已把任务级 404 映射成 TASK_NOT_FOUND）。两者都必须
+                # 中断执行 → finally 杀沙箱，否则沙箱空转烧钱且回报全被 404 拒绝。
+                if _state in ("cancelled", TASK_NOT_FOUND):
+                    log.warning(f"{_engine_tag}task {_state} on server, breaking execution loop (state={_state})")
                     _task_cancelled.set()
                     _heartbeat_stop.set()
                     break
@@ -1332,14 +1481,25 @@ async def _cloud_execute_task(client, task, engine_name: str = ""):
         # 云沙箱任务此前恒为默认 300s（实测 vod <task_id redacted>：executor 已接线
         # tool_idle_timeout=_silent_timeout_for(proc_env)，但 env 无值 → 301s 被杀）。
         # 口径与 agent.py #378 完全一致：按 agent_type setdefault，手动调参不覆盖。
+        # Issue #5165：超时/心跳策略单一来源注入（与 agent.py 同口径，scheduler 同源）。
+        # 先解析再注入，档位倍率真实驱动云沙箱静默窗口与任务超时；env_extra 显式值优先。
+        _policy = None
         try:
-            from src.domains.runtime.engine.agent import _AGENT_SILENT_TIMEOUTS
-            _cw_silent = _AGENT_SILENT_TIMEOUTS.get((task.get("agent_type") or "").lower())
-            if _cw_silent:
-                env.setdefault("AGENT_SILENT_WINDOW", str(_cw_silent))
-                env.setdefault("HERMES_SILENT_TIMEOUT", str(_cw_silent))
+            from src.domains.runtime.engine import timeout_policy as _tp
+            # Issue #5165（QA 复审 S1/S2）：注入逻辑由 timeout_policy 单一实现，
+            # 以 os.environ 为底叠加任务 env 解析，与看门狗 / executor 同源。
+            _policy = _tp.apply_policy_env(env, task=task)
         except Exception:
-            pass
+            _policy = None
+        if _policy is None:
+            try:
+                from src.domains.runtime.engine.agent import _AGENT_SILENT_TIMEOUTS
+                _cw_silent = _AGENT_SILENT_TIMEOUTS.get((task.get("agent_type") or "").lower())
+                if _cw_silent:
+                    env.setdefault("AGENT_SILENT_WINDOW", str(_cw_silent))
+                    env.setdefault("HERMES_SILENT_TIMEOUT", str(_cw_silent))
+            except Exception:
+                pass
 
         # 通过 _dispatch_execution 执行（统一分叉：云沙箱 → _run_cloud_sandbox）
         # backend 从 ctx.engine_type 取（注册时声明，不靠引擎名前缀匹配）
@@ -1354,8 +1514,10 @@ async def _cloud_execute_task(client, task, engine_name: str = ""):
             await _log("fail", f"get_backend failed: backend_name={backend_name} err={e}")
             return {"_error": f"unknown backend: {backend_name}"}
 
-        # M-3 修复：max_exec_seconds 用 task_timeout（默认 3600），不用 _dispatch_execution 的 600
-        _task_timeout = int(os.environ.get("RUNTIME_TASK_TIMEOUT", "3600"))
+        # M-3 修复：max_exec_seconds 用 task_timeout，不用 _dispatch_execution 的 600。
+        # Issue #5165：优先用档位策略解析值（与 watchdog/scheduler 同源），未解析时回退 env。
+        _task_timeout = int(round(_policy["task_timeout"])) if _policy else int(
+            os.environ.get("RUNTIME_TASK_TIMEOUT", "3600"))
 
         # 用量采集器（与 worker/direct 同口径）：backend 已确定才建——记录的 source
         # 就是引擎名（辅助调用带 :suffix），turn 用采集器单调轮次，服务端据此算稳定
@@ -1401,11 +1563,21 @@ async def _cloud_execute_task(client, task, engine_name: str = ""):
                 await _log("exec_done", f"result_keys={list(data.keys()) if isinstance(data, dict) else type(data).__name__}")
                 break
             if evt_type == "error":
-                _result = {"_error": str(data)}
+                # Issue #4802：空载荷 error 帧合成可读失败原因，不再产出空 _error 被吞。
+                _result = _build_error_frame_result(data)
                 if _text_buf:
                     await _report_messages([{"type": _buf_type or "text", "data": "".join(_text_buf)}])
                     _text_buf.clear()
-                await _log("exec_error", f"err={data}")
+                if _result.get("_error_frame_empty"):
+                    _inc_error_frame_empty(
+                        backend_name or engine_name, _result.get("_error_code"))
+                    await _log(
+                        "exec_error_empty",
+                        f"raw_type={type(data).__name__} raw={_result.get('_raw_frame')} "
+                        f"sandbox_id={getattr(_sandbox, '_sandbox_id', '') or ''} "
+                        f"task={tid} error_code={_result.get('_error_code')}")
+                else:
+                    await _log("exec_error", f"err={_result.get('_error')}")
                 break
             # report progress messages
             # text/reasoning 事件合并：ACP 流式输出会将一条消息拆成多个 chunk，合并后上报避免前端展示错位
@@ -1562,8 +1734,10 @@ async def _cloud_execute_task(client, task, engine_name: str = ""):
             pass
 
     # 上报最终状态（complete/fail）
-    if _result and isinstance(_result, dict) and _result.get("_error"):
-        await _log("fail", f"error={_result['_error']}")
+    # Issue #4802：判定收敛为「收到 error 帧即失败」，不再仅凭 _error 真值，
+    # 防止空载荷 error 帧被误判为正常完成（complete）。
+    if _result_is_error(_result):
+        await _log("fail", f"error={_result.get('_error') or _result.get('_raw_frame')}")
     else:
         await _log("complete", f"task={tid}")
 
@@ -2639,6 +2813,13 @@ def main():
         # 可能同时触发，无锁会让同一批模板被建箱两次——平台配额双耗 + 泄漏箱翻倍。
         _probe_once_lock = asyncio.Lock()
 
+        # [Issue #4888 证据刷新] probe 证据年龄锚点：服务端只在**上报里携带了引擎**时才
+        # 写 probe_last（见 sandbox-provider-report），因此这里只在「本轮上报成功且至少
+        # 一个模板探出引擎」时刷新。全轮零证据 = 沙箱平台建不了箱（130597 资源耗尽等）
+        # → 证据年龄持续增长，重试节拍被压到 PROBE_EVIDENCE_REFRESH_SECONDS 内，平台恢复
+        # 后 ≤300s 就能产生新证据（10 分钟自愈验收）。锚点必须在函数定义前就位。
+        _evidence_anchor = {"ts": time.monotonic()}
+
         async def _report_providers_once() -> int:
             async with _probe_once_lock:
                 return await _report_providers_once_locked()
@@ -2714,6 +2895,11 @@ def main():
                         log.info(f"sandbox provider reported: provider_id={_rep.get('provider_id', '')} "
                                  f"templates={_rep.get('templates_upserted', 0)} "
                                  f"engines_detected={_rep.get('engines_detected', 0)}")
+                        # [Issue #4888] 只有「上报成功 + 携带引擎」才刷新了服务端 probe
+                        # 证据（probe_last），此时锚点归零；零证据轮次不让锚点前进。
+                        if any(_te.get("engines") for _te in (_tpl_engines or [])
+                               if isinstance(_te, dict)):
+                            _evidence_anchor["ts"] = time.monotonic()
                     else:
                         # The client swallows 5xx/timeout into an empty dict, so this used
                         # to log "reported: templates=0" as if it had worked while the
@@ -2751,9 +2937,24 @@ def main():
         # （平台不可达等）不丢发现机会。修复「重试循环退出后新模板永不被自动发现、
         # 只能重启 worker」缺口（此前唯一的自动发现机制是'真无引擎模板永远差 1'的
         # 病态重试，本批已消）。
+        # [Issue #4888 证据刷新 SLA] 上面 2026-11-10 的 1800s 封顶解决的是「非证据阻塞
+        # 的重试别高频建箱」。但 probe 证据（probe_last）一旦过期，引擎就被判死排除派发，
+        # 平台恢复后的下一次成功探测若还要等 1800s，Issue #4888 验收「恢复后 10 分钟内
+        # 自愈」直接不成立（旧节拍最坏 ≈30 分钟）。故：**证据过期时**本轮退避压到
+        # probe_evidence_refresh_seconds()（默认且硬上限 300s），证据仍在 TTL 内时保留
+        # 指数退避与 1800s 封顶（截断模板/单次上报失败这类非证据阻塞的重试照旧）。
+        # TTL / 刷新上限统一由 sandbox_resource 单一入口读取，health_scorer 同源。
+        from src.domains.runtime.engine.sandbox_resource import (
+            PROBE_EVIDENCE_TTL_SECONDS as _probe_evidence_ttl,
+            probe_evidence_refresh_seconds as _probe_refresh_seconds,
+        )
         _probe_max_backoff = int(os.environ.get("PROBE_RETRY_MAX_BACKOFF", "1800"))
+        _probe_evidence_refresh = _probe_refresh_seconds()
         # 默认 600s <undecided: 需模板变更到达间隔分布测量定兜底周期>
-        _probe_watch_interval = int(os.environ.get("PROBE_WATCH_INTERVAL", "600"))
+        # 看护态同样不允许超过证据刷新上限：稳态下（负缓存挡住已探模板）一轮只做
+        # list_templates，600s 兜底会让新证据的年龄顶到 TTL 边缘。
+        _probe_watch_interval = min(
+            int(os.environ.get("PROBE_WATCH_INTERVAL", "600")), _probe_evidence_refresh)
         _watch_evt: asyncio.Event = config.setdefault("probe_watch_trigger", asyncio.Event())
         async def _probe_retry_loop():
             # 探测失败重试起始退避（临时默认，env 可覆盖，登记于 issue-4453 spec §5）
@@ -2794,6 +2995,19 @@ def main():
                         _backoff = _probe_max_backoff
                     else:
                         _backoff = min(_backoff * 2, _probe_max_backoff)
+                    # [Issue #4888] 证据过期 → 压到 ≤300s（10 分钟自愈 SLA）
+                    _evidence_age = time.monotonic() - _evidence_anchor["ts"]
+                    _capped = probe_retry_wait(
+                        pending=_pending, backoff=_backoff,
+                        evidence_age=_evidence_age,
+                        evidence_ttl=_probe_evidence_ttl,
+                        evidence_refresh=_probe_evidence_refresh)
+                    if _capped < _backoff:
+                        log.info(f"[engine-probe] probe evidence expired "
+                                 f"({_evidence_age:.0f}s > {_probe_evidence_ttl}s): "
+                                 f"accelerating retry {_backoff}s -> {_capped}s "
+                                 f"(recovery SLA)")
+                        _backoff = _capped
                     # _pending counts both unprobed templates and whole-report
                     # failures, so the log must not call every unit a template.
                     log.info(f"[engine-probe] retry scheduled: {_pending} pending item(s) "

@@ -462,6 +462,13 @@ async def lifespan(app: FastAPI):
     from src.domains.mgmt.auth.credential_crypto import startup_audit
     startup_audit()
 
+    # 埋点域：播种事件目录 + 启动后台写入线程（单进程模式同样承载 /api/track/*）
+    try:
+        from src.domains.insight.track import bootstrap as _track_bootstrap
+        _track_bootstrap()
+    except Exception as _track_err:
+        log.warning(f"obs-track bootstrap failed: {_track_err}")
+
     # Issue #3749：worker trace 中继启动自检（单进程模式由本进程承接 POST /api/runtime/traces）。OTLP_RELAY_TARGET 为空时
     # 启动期 WARN 一次并说明 503 语义，配置存在则打印生效端点；自检失败不阻断启动。
     try:
@@ -841,6 +848,14 @@ server_common.attach_health(
 # 此前挂 runtime 版，两个新增端点只在四进程 A 上存在（架构守护 Medium-2）。
 from src.domains.mgmt.routes import im as im_api
 app.include_router(im_api.router)
+
+# 埋点收数 + 版本闸门：四进程分别由 insight / mgmt 进程挂载；单进程入口必须挂同一份，
+# 否则契约合并口径（compose_contract）比 legacy 渲染多端点，部署时契约降级（A2 门禁）。
+from src.domains.insight.track import router as track_api
+from src.domains.mgmt.routes import version_gate as version_gate_api
+app.include_router(track_api)
+app.include_router(version_gate_api.router)
+
 server_common.attach_frontend(app)
 
 from fastapi.middleware.cors import CORSMiddleware

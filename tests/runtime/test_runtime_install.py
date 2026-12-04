@@ -161,7 +161,7 @@ class TestInstallPs1Bom:
         """requirements-worker.txt 随 worker 包分发，必须纯 ASCII——pip auto_decode
         在非 UTF-8 locale（如中文 Windows GBK）下按系统首选编码解码该文件，
         非 ASCII 字节会直接 UnicodeDecodeError（Issue #1409 实测）。"""
-        p = os.path.join(os.path.dirname(__file__), "..", "requirements-worker.txt")
+        p = os.path.join(os.path.dirname(__file__), "..", "..", "requirements-worker.txt")
         raw = open(p, "rb").read()
         bad = sorted({b for b in raw if b > 0x7F})
         assert not bad, (

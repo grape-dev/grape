@@ -279,6 +279,9 @@ EXPECTED_PUBLIC = {
     "obs_alert_rule_threshold": ("post", "/api/obs/alerts/rules/{rule_id}/threshold"),
     "obs_alert_rule_toggle": ("post", "/api/obs/alerts/rules/{rule_id}/toggle"),
     "obs_alert_silence": ("post", "/api/obs/alerts/{event_id}/silence"),
+    # Issue #4888：沙箱资源/建箱观测端点（同期补齐登记缺口）
+    "obs_sandbox_resource": ("get", "/api/obs/sandbox-resource"),
+    "obs_sandbox_setup": ("get", "/api/obs/sandbox-setup"),
     "obs_alert_test_notify": ("post", "/api/obs/alerts/test-notify"),
     "obs_alerts": ("get", "/api/obs/alerts"),
     "obs_events": ("get", "/api/obs/events"),
@@ -359,6 +362,8 @@ EXPECTED_PUBLIC = {
     "repos_workspace": ("get", "/api/repos/{owner}/{repo}/workspace"),
     "runtime_alias_set": ("put", "/api/runtime/runtimes/{runtime_id}/alias"),
     "runtime_batch_recover": ("post", "/api/runtime/admin/batch-recover"),
+    # Issue #5326：引擎级「是否参与广播」开关（同族 tags_set / max_concurrent_set 一并锁契约）
+    "runtime_broadcast_set": ("put", "/api/runtime/runtimes/{runtime_id}/broadcast"),
     "runtime_credential_tasks": ("get", "/api/runtime/credentials/{cid}/tasks"),
     "runtime_engine_onboarding": ("get", "/api/runtime/engine-onboarding"),
     "runtime_event_bus": ("get", "/api/runtime/admin/event-bus"),
@@ -485,6 +490,7 @@ EXPECTED_PUBLIC = {
     "tasks_complete": ("post", "/api/tasks/complete"),
     "tasks_current": ("get", "/api/tasks/current"),
     "tasks_notify": ("post", "/api/tasks/notify"),
+    "tasks_preflight": ("get", "/api/tasks/preflight"),
     # Issue #4362：run_id 只读反查（takeover/commit/PR → run 全链路）
     "runs_status": ("get", "/api/runs/{run_id}"),
     "transfer_bind_api_auth_transfer_bind_post": ("post", "/api/auth/transfer-bind"),
@@ -696,6 +702,8 @@ def test_x_token_scope_consistency():
                     "/api/issues/{owner}/{repo}": "post",
                     # skills upload（repo 技能上传会话可用）、详情与子技能（agent 运行时按需加载）为 dual
                     "/api/skills/upload": "post",
+                    # skills update（Issue #219 写口径对齐 upload：会话仅能更新其绑定仓库下的仓库技能）
+                    "/api/skills/by-id/{skill_id}/update": "post",
                     "/api/skills/by-id/{skill_id}": "get",
                     "/api/skills/{skill_id}/sub": "get",
                     # Issue 状态只读轮询（CLI wait 用）保持 dual

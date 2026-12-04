@@ -560,7 +560,10 @@ def _execute_agent_inner(repo_key: str, seq: int, agent_type: str,
                 delivery_sha=(env_extra.get("GRAPE_REVIEW_HEAD_SHA") or "").strip()
                 if _is_inspector else "",
                 delivery_ref=(env_extra.get("GRAPE_REVIEW_HEAD_REF") or "").strip()
-                if _is_inspector else "")
+                if _is_inspector else "",
+                no_progress_task={"repo_key": repo_key, "skill": skill_name or "",
+                                  "env_extra": env_extra},
+                event_seq=seq)
             if _is_inspector and _wt:
                 # Issue #1954 / #4423：direct 与 worker 共用 repogit 交付段的唯一装配实现
                 # （GRAPE_CASE_DIR / 交付 ref / 交付 sha / 产出方工作区 四键同源同口径）。
@@ -586,27 +589,22 @@ def _execute_agent_inner(repo_key: str, seq: int, agent_type: str,
     # 不是「只读会话」。任务置 failed 并在 completed_reason（result_text/errors）写明
     # workspace 不可用及原因，杜绝「工作区没建起来 → 标只读 → 任务 completed 缺交付物」。
     if _wt_wanted and not _wt:
-        _wu_reason = _wt_err
-        # Issue #4353：真冲突（拒绝降级）必须带稳定 error_code 上报，供调度侧聚合/告警；
-        # 同时**不**标只读——拒绝降级与只读标记互斥。
-        _conflict = {}
+        # Issue #4353/#5006：真冲突 → WORKSPACE_WORKTREE_CONFLICT；repo_base 网络/
+        # 超时失败 → GIT_FETCH_TIMEOUT/GIT_FETCH_NETWORK，二者必须可区分。
+        # 未抛异常而是返回 None 时，从失败现场补出 git 原文，避免错误面只剩泛化文案
+        # （Issue #5056 复审：与 worktree_failure_error() 同口径，不得只剩泛化占位文案）。
+        _wu_code = ""
+        _wu_detail = ""
         try:
-            from src.domains.runtime.engine import repogit as _rg4353
-            _conflict = _rg4353.degrade_refused(repo_key, issue_num=_gnum,
-                                               agent_type=agent_type)
-        except Exception as _crf:
-            log.warning(f"Exec agent: degrade refusal lookup failed: {_crf}")
-        if not _wu_reason:
-            # Issue #5056 复审：ensure_issue_worktree 返回 None（而非抛异常）时，
-            # 从失败现场还原阶段事实，让「无可校验基线」等原文进入 fail_task 文案，
-            # 与 worktree_failure_error() 同口径（不得只剩泛化占位文案）。
-            try:
-                _wu_reason = _rg4353.worktree_failure_error(
+            from src.domains.runtime.engine import repogit as _rg_code
+            _wu_code = _rg_code.worktree_failure_code(
+                repo_key, issue_num=_gnum, agent_type=agent_type)
+            if not _wt_err:
+                _wu_detail = _rg_code.worktree_failure_error(
                     repo_key, issue_num=_gnum, agent_type=agent_type)
-            except Exception as _wfe:
-                log.warning(f"Exec agent: worktree failure reason lookup failed: {_wfe}")
-        _wu_reason = _wu_reason or "ensure_issue_worktree returned no workspace"
-        _wu_code = (_conflict or {}).get("code") or ""
+        except Exception as _crf:
+            log.warning(f"Exec agent: worktree failure detail lookup failed: {_crf}")
+        _wu_reason = _wt_err or _wu_detail or "ensure_issue_worktree returned no workspace"
         _wu_msg = (f"[workspace_unavailable] Issue #{_gnum} {agent_type} 工作区不可用："
                    f"git worktree 创建失败（{_wu_reason[:300]}）；任务置 failed，"
                    f"不以只读 completed 收尾"
@@ -620,7 +618,7 @@ def _execute_agent_inner(repo_key: str, seq: int, agent_type: str,
                 _fail_task(task_id, _wu_msg, exit_code=1)
             except Exception as _fte:
                 log.warning(f"Exec agent: fail_task for workspace unavailable failed: {_fte}")
-        _diag = {"code": "workspace_unavailable",
+        _diag = {"code": "workspace_unavailable", "phase": "workspace",
                  "agent_type": agent_type, "repo_key": repo_key,
                  "issue_number": str(_gnum), "reason": _wu_reason[:300]}
         if _wu_code:
@@ -634,6 +632,22 @@ def _execute_agent_inner(repo_key: str, seq: int, agent_type: str,
         log.warning(f"Exec agent: rebind session cwd to issue worktree "
                     f"{ws} -> {_wt} (repo={repo_key or '-'})")
         ws = _wt
+    # Issue #5161 QA R2：与 worker 同源，在 claim/执行侧修复活工位缺失的 AGENTS.md
+    # （远端工位不共享调度宿主目录；bare 基线按 HEAD 对象库读取）。
+    if _wt:
+        try:
+            from src.domains.runtime.engine import repogit as _rg_agents
+            _ag = _rg_agents.ensure_agents_md_present(
+                ws, source_dirs=(_rg_agents.repo_base_dir(repo_key),),
+                token=repo_gitcode_token)
+            if _ag.get("restored"):
+                log.info(f"Exec agent: restored AGENTS.md at claim/execution side "
+                         f"task={task_id or '-'} source={_ag.get('source') or '-'}")
+            elif _ag.get("base_has") and not _ag.get("present"):
+                log.warning(f"Exec agent: AGENTS.md missing and restore failed "
+                            f"task={task_id or '-'}: {_ag.get('detail') or '-'}")
+        except Exception as _ag_e:
+            log.warning(f"Exec agent: AGENTS.md claim-side repair failed: {_ag_e}")
     try:
         from src.domains.runtime.engine import repogit as _rg_bind
         _bind_block = _rg_bind.repo_session_mismatch_block(ws, repo_key, agent_type, _gnum)
@@ -654,6 +668,14 @@ def _execute_agent_inner(repo_key: str, seq: int, agent_type: str,
             "agent_type": agent_type, "repo_key": repo_key,
             "issue_number": str(_gnum), "reason": _bind_msg[:300]})
         return
+
+    # Issue #5044：任务进入执行态 → 在工作区写租约（含 .skills 物化期）。巡检/僵尸
+    # 回收读取租约，执行期一律跳过；任务终态清理时释放。
+    if _wt:
+        try:
+            repogit.begin_workspace_lease(_wt, task_id=task_id, owner=agent_type)
+        except Exception as _lease_e:
+            log.warning(f"Exec agent: workspace lease write failed {_wt}: {_lease_e}")
 
     # Issue #3482（A）：物化整体下移到建树之后——`.skills` / `.project-info` /
     # `.knowledge` 与 `_skill_consistency` 校验一并搬（不能只移一半），否则目标目录
@@ -698,7 +720,7 @@ def _execute_agent_inner(repo_key: str, seq: int, agent_type: str,
                     except Exception as _ge:
                         log.warning(f"Exec agent: mark delivery guard task failed failed: {_ge}")
                 _fail_event(seq, _msg, diag={
-                    "code": "delivery_baseline",
+                    "code": "delivery_baseline", "phase": "workspace",
                     "head_sha": _align.get("head_sha") or "",
                     "delivery_sha": _align.get("delivery_sha") or "",
                     "agent_type": agent_type, "repo_key": repo_key})
@@ -1129,6 +1151,34 @@ def _execute_agent_inner(repo_key: str, seq: int, agent_type: str,
                     _append_task_error(task_id, delivery_unverified_error_entry(_dv, skill_name))
             except Exception as _dve:
                 log.warning(f"Exec agent: delivery error record failed for seq={seq}: {_dve}")
+    # Issue #5370：codearts 拒绝写 + 零产出（direct 收尾路径）——与 worker 端
+    # service.complete_task 共用 delivery_verify 的 fail-closed 结构：判定「输出含拒绝写
+    # 证据 ∧ 工作区无 git 改动/commit」同时成立时，成功终态改判 failed + 原因码
+    # codearts_write_denied；成功路径钩子（回帖/pending_review/自动推进）因非 completed 不触发。
+    _wd_failed = False
+    # PR #2879 QA CS5-16：PR 订阅任务（无 Issue / 只回帖交付）与 #4440 门禁同口径
+    # 豁免——其工作区天然不产生 commit，按「零产出」判会把正常回帖任务误判 failed。
+    if (new_status == "completed" and agent_type == "coding"
+            and not evt.get("_pr_sub_pr_number")):
+        from src.domains.runtime.engine.delivery_verify import (
+            codearts_write_denied_error_entry, codearts_write_denied_message,
+            detect_codearts_write_denied)
+        _wd = detect_codearts_write_denied(result_text, ws, backend, since=started_at)
+        if _wd.get("denied"):
+            _wd_failed = True
+            new_status = "failed"
+            exit_code = 1
+            _wd_msg = codearts_write_denied_message(_wd)
+            result_text = (f"{_wd_msg}\n{result_text}" if (result_text or "").strip()
+                           else _wd_msg)
+            log.warning(f"Exec agent: seq={seq} codearts write-denied with zero output "
+                        f"(code={_wd.get('code')}), demoting to failed")
+            try:
+                from src.domains.runtime.engine.transient_retry import _append_task_error
+                if task_id:
+                    _append_task_error(task_id, codearts_write_denied_error_entry(_wd, skill_name))
+            except Exception as _wde:
+                log.warning(f"Exec agent: write-denied error record failed for seq={seq}: {_wde}")
     # R21.7.1: 成功副作用（session status='idle'）必须在交付核实通过后执行——
     # 未交付仍重置会话成功态会误导 session 兜底判定（#4440 Spec）。
     if new_status == "completed":
@@ -1139,7 +1189,7 @@ def _execute_agent_inner(repo_key: str, seq: int, agent_type: str,
     # 交付核实未通过（#4440）不是上游抖动，不进瞬时重试，直接判死留痕。
     _retry_info = {}
     _dv_transient = {}
-    if new_status == "failed" and task_id and not _dv_failed:
+    if new_status == "failed" and task_id and not _dv_failed and not _wd_failed:
         try:
             from src.domains.runtime.engine.transient_retry import retry_transient_task
             _err_txt = " ".join(str(e) for e in (_exec_done_errors or [])) + " " + str(_exec_done_stderr or "")

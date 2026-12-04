@@ -294,6 +294,13 @@
                 <span class="rtv-k">{{ t('label.tags') }}</span
                 ><span v-html="engineTagSummary(rt.agent_tags)"></span>
               </div>
+              <!-- Issue #5326：网格卡片仅展示「参与广播」状态文本（只读），修改入口在详情弹窗 -->
+              <div class="rtv-kv" :title="t('label.broadcast_enabled_hint')">
+                <span class="rtv-k">{{ t('label.broadcast_enabled') }}</span>
+                <span :class="isBroadcastEnabled(rt) ? 'rtv-bc-on' : 'rtv-bc-off'">{{
+                  isBroadcastEnabled(rt) ? t('label.broadcast_on') : t('label.broadcast_off')
+                }}</span>
+              </div>
               <div class="rtv-kv">
                 <span class="rtv-k">{{ t('label.installed') }}</span>
                 {{ rt.installed ? t('label.yes') : t('label.no') }}
@@ -572,6 +579,27 @@
               >
             </div>
           </div>
+        </div>
+        <!-- Issue #5326：引擎级「是否参与广播」开关（默认开；无权限只读回显）。
+             裁定：开关只在详情弹窗内可改，网格卡片不再内嵌（卡片点击本身是打开详情，
+             内嵌 checkbox 与「点卡片开详情」手势互相干扰）。 -->
+        <div class="rtv-ed-sec">
+          <div class="rtv-ed-sechead">
+            <span>{{ t('label.broadcast_enabled') }}</span>
+            <span class="rtv-ts">{{ t('label.broadcast_enabled_hint') }}</span>
+          </div>
+          <label
+            class="rtv-broadcast rtv-ed-broadcast"
+            :title="canEditTags(engineDetail) ? t('label.broadcast_enabled_hint') : t('label.broadcast_no_permission')"
+          >
+            <input
+              type="checkbox"
+              :checked="isBroadcastEnabled(engineDetail)"
+              :disabled="!canEditTags(engineDetail)"
+              @change="toggleBroadcast(engineDetail, $event)"
+            />
+            <span>{{ isBroadcastEnabled(engineDetail) ? t('label.broadcast_on') : t('label.broadcast_off') }}</span>
+          </label>
         </div>
         <!-- 场景标签 -->
         <div class="rtv-ed-sec">
@@ -2320,6 +2348,38 @@ function saveEngineTags(rt) {
     })
     .catch((e) => app().showToast(t('toast.save_failed', { msg: e.message })))
 }
+// Issue #5326：引擎级「是否参与广播」开关。字段缺失/旧后端按默认开（1）回显，
+// 避免刷新/重连后误显示为关闭。写权限与角色标签接口一致（复用 can_edit_tags 能力位）。
+function isBroadcastEnabled(rt) {
+  if (!rt || rt.broadcast_enabled === undefined || rt.broadcast_enabled === null) return true
+  return Number(rt.broadcast_enabled) !== 0
+}
+function toggleBroadcast(rt, ev) {
+  if (!canEditTags(rt)) {
+    app().showToast(t('toast.broadcast_no_permission'))
+    return
+  }
+  const enabled = !!(ev && ev.target && ev.target.checked)
+  API()
+    .put('/runtime/runtimes/' + rt.id + '/broadcast', { enabled: enabled })
+    .then(function (d) {
+      function syncRow(r) {
+        if (!r) return
+        r.broadcast_enabled = d.broadcast_enabled
+      }
+      syncRow(runtimes.value.find((r) => r.id === rt.id))
+      devices.value.forEach(function (dev) {
+        syncRow((dev.runtimes || []).find((x) => x.id === rt.id))
+      })
+      if (engineDetail.value && engineDetail.value.id === rt.id) syncRow(engineDetail.value)
+      app().showToast(t('toast.broadcast_saved'))
+    })
+    .catch(function (e) {
+      // 失败回滚开关视觉状态，避免与服务端不一致
+      if (ev && ev.target) ev.target.checked = isBroadcastEnabled(rt)
+      app().showToast(t('toast.save_failed', { msg: e.message }))
+    })
+}
 function saveMaxConcurrent(rt) {
   const val = parseInt(edMaxConcurrent.value, 10)
   if (!val || val < 1 || val > 100) {
@@ -3710,6 +3770,34 @@ onBeforeUnmount(function () {
   display: flex;
   align-items: center;
   gap: 4px;
+}
+/* Issue #5326：引擎卡片「是否参与广播」开关 */
+.rtv-broadcast {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  cursor: pointer;
+}
+.rtv-broadcast input {
+  cursor: pointer;
+}
+.rtv-broadcast input:disabled {
+  cursor: not-allowed;
+}
+/* Issue #5326：开关移入详情弹窗后的区块间距（对齐 rtv-ed-sec 内其他控件行） */
+.rtv-ed-broadcast {
+  margin-top: 4px;
+  font-size: 13px;
+  color: var(--t2);
+}
+/* Issue #5326：网格卡片只读状态文本（开=常规绿点语义，关=警示色，一眼区分） */
+.rtv-bc-on {
+  color: var(--g);
+  font-weight: 600;
+}
+.rtv-bc-off {
+  color: var(--rtv-warn);
+  font-weight: 600;
 }
 /* Issue #4349：引擎详情弹窗的 engine_uid stale 标记（引擎上报 uid 失效） */
 .rtv-uid-stale {

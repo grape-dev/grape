@@ -8,7 +8,7 @@ db, db_lock = db_pair("runtime")
 from src.kernel.lock_instrument import task_lock, lock_owner, event_lock
 from src.kernel.config import log
 from src.kernel.issue_ident import is_actionable_issue_number, normalize_issue_ident  # Issue #3055
-from src.kernel.time_utils import normalize_event_time
+from src.kernel.time_utils import normalize_event_time, utc_now_iso
 from src.kernel.event_payload_view import payload_view_from_json
 from src.kernel.a2a_context import a2a_event_context_key
 from src.kernel.context_digest import build_digest, render_compact
@@ -246,8 +246,7 @@ def append_event(repo_key: str, event_type: str, title: str = "",
     _seq = 0
     # Issue #1497：终态 INSERT 同事务写 completed_at（已有非空值由调用方显式传入保留）
     if status in ("completed", "failed", "cancelled", "timeout") and not completed_at:
-        from datetime import datetime, timezone as _tz
-        completed_at = datetime.now(_tz.utc).isoformat()
+        completed_at = utc_now_iso()
     with db_lock:
         c = db.cursor()
         try:
@@ -432,6 +431,272 @@ def release_event_guard(repo_key: str, issue_id: str, agent_type: str, seq: int)
             db.commit()
     except Exception as e:
         log.warning(f"release_event_guard failed seq={seq}: {e}")
+
+
+# ===== Issue #5119：跨通道阶段在跑互斥（issue_updated / a2a_event 共用）=====
+# event_active_guard 的 (repo_key, issue_id, agent_type) 主键即「同 Issue 同阶段」唯一
+# 约束。历史实现只有 issue_updated 走这个守卫，a2a_event 无条件豁免，两个通道可以
+# 各起一个 runtime。这里把抢占/持有者读取/陈旧回收收敛成共用原语，供 a2a 直派、
+# 排队 drain 与巡检复用。
+_GUARD_TERMINAL_EVENT_STATUSES = frozenset(
+    {"completed", "failed", "cancelled", "timeout_failed", "skipped"})
+_GUARD_MISSING_EVENT = "__missing__"
+# seq=0 残留守卫的 in-band 回收年龄：与 purge_stale_event_guards 的 30min TTL 同口径。
+# purge 的 keyset 从 seq>0 起扫，seq=0（已抢占但事件尚未回填即崩溃）永远不会被它清掉。
+_STAGE_GUARD_STALE_SECONDS = 1800
+
+
+def stage_dispatch_key(repo_key: str, issue_id: str, agent_type: str) -> str:
+    """规范化阶段派发键：`issue-stage:<repo>:<issue>:<agent>`（日志/审计用）。
+
+    唯一约束仍由 `event_active_guard` 主键承担；本键只提供跨通道可读标识，
+    不区分触发源（issue_updated / a2a_event）。
+    """
+    return f"issue-stage:{repo_key}:{issue_id or '#0'}:{agent_type or ''}"
+
+
+def get_event_guard_holder(repo_key: str, issue_id: str, agent_type: str) -> dict:
+    """读取当前 (repo, issue, agent) 阶段守卫持有者。
+
+    返回 ``{seq, created_at, agent, event_type, status, stage_key}``；无守卫返回 ``{}``。
+    ``seq=0`` 表示已抢占但事件尚未绑定（极短在途窗口）。
+    """
+    if not (repo_key and agent_type):
+        return {}
+    iid = issue_id or "#0"
+    try:
+        with db_lock:
+            c = db.cursor()
+            c.execute(
+                "SELECT seq, created_at FROM event_active_guard "
+                "WHERE repo_key=? AND issue_id=? AND agent_type=? LIMIT 1",
+                (repo_key, iid, agent_type))
+            row = c.fetchone()
+            if not row:
+                return {}
+            hseq = int(row[0] or 0)
+            info = {"seq": hseq, "created_at": row[1] or "", "agent": agent_type,
+                    "event_type": "", "status": "",
+                    "stage_key": stage_dispatch_key(repo_key, iid, agent_type)}
+            if hseq > 0:
+                c.execute(
+                    "SELECT event_type, status, created_at FROM events WHERE seq=? LIMIT 1",
+                    (hseq,))
+                er = c.fetchone()
+                if er:
+                    info["event_type"] = er[0] or ""
+                    info["status"] = er[1] or ""
+                    info["created_at"] = er[2] or info["created_at"]
+                else:
+                    info["status"] = _GUARD_MISSING_EVENT
+            return info
+    except Exception as e:  # noqa: BLE001 - 读失败按无持有者放行，不阻断派发
+        log.warning(f"get_event_guard_holder failed ({repo_key}, {issue_id}, {agent_type}): {e}")
+        return {}
+
+
+def claim_stage_guard_on_cursor(c, repo_key: str, issue_id: str, agent_type: str,
+                                allow_seq: int = 0, now: str = "") -> tuple:
+    """在调用方持有的游标/事务上原子抢占阶段守卫（共享原语）。
+
+    全局 ``claim_stage_guard``（event_store）与事件派发层的 ``_rt_claim_stage_guard``
+    （event_pipeline）都走这里，避免「抢占→回读→陈旧回收→重抢」两份实现与终态
+    常量单边漂移。调用方负责 ``commit``/事务边界。
+
+    返回 ``(True, {})`` 表示本路获得执行权；``(False, holder)`` 表示同阶段已有
+    在跑持有者。``allow_seq`` 允许同一事件 seq 幂等重入（redispatch / drain 自身）。
+
+    陈旧自愈：持有行绑定的 seq 已终态或事件行缺失（旁路直接 SQL 写终态、任务清理）
+    时回收并重试一次，避免残留守卫把同阶段后续派发阻塞到 TTL（30min）。
+    """
+    iid = issue_id or "#0"
+    _now = now or _utc_now_str()
+    c.execute(
+        "INSERT OR IGNORE INTO event_active_guard "
+        "(repo_key, issue_id, agent_type, seq, created_at) VALUES (?,?,?,0,?)",
+        (repo_key, iid, agent_type, _now))
+    if c.rowcount == 1:
+        return True, {}
+    c.execute(
+        "SELECT seq, created_at FROM event_active_guard "
+        "WHERE repo_key=? AND issue_id=? AND agent_type=? LIMIT 1",
+        (repo_key, iid, agent_type))
+    row = c.fetchone()
+    if not row:
+        # 并发释放后消失：重抢一次。
+        c.execute(
+            "INSERT OR IGNORE INTO event_active_guard "
+            "(repo_key, issue_id, agent_type, seq, created_at) VALUES (?,?,?,0,?)",
+            (repo_key, iid, agent_type, _now))
+        return (c.rowcount == 1), {}
+    hseq = int(row[0] or 0)
+    if hseq == 0 and row[1] and str(row[1]) < _utc_now_str(-_STAGE_GUARD_STALE_SECONDS):
+        # QA 复审：seq=0 是「已抢占但事件尚未回填」的极短在途窗口，进程崩溃即残留；
+        # purge_stale_event_guards 只扫 seq>0，无法自愈。这里对超龄 seq=0 做 in-band
+        # 回收并重抢一次，避免只能等 TTL 之外的永久阻塞。
+        c.execute(
+            "DELETE FROM event_active_guard WHERE repo_key=? AND issue_id=? "
+            "AND agent_type=? AND seq=0",
+            (repo_key, iid, agent_type))
+        c.execute(
+            "INSERT OR IGNORE INTO event_active_guard "
+            "(repo_key, issue_id, agent_type, seq, created_at) VALUES (?,?,?,0,?)",
+            (repo_key, iid, agent_type, _now))
+        if c.rowcount == 1:
+            return True, {}
+        c.execute(
+            "SELECT seq, created_at FROM event_active_guard "
+            "WHERE repo_key=? AND issue_id=? AND agent_type=? LIMIT 1",
+            (repo_key, iid, agent_type))
+        row = c.fetchone()
+        if not row:
+            return True, {}
+        hseq = int(row[0] or 0)
+    if allow_seq and hseq == int(allow_seq):
+        return True, {"seq": hseq, "created_at": row[1] or "",
+                      "agent": agent_type, "event_type": "", "status": "",
+                      "stage_key": stage_dispatch_key(repo_key, iid, agent_type)}
+    event_type, status, created_at = "", "", row[1] or ""
+    if hseq > 0:
+        c.execute(
+            "SELECT event_type, status, created_at FROM events WHERE seq=? LIMIT 1",
+            (hseq,))
+        er = c.fetchone()
+        if er:
+            event_type, status = er[0] or "", er[1] or ""
+            created_at = er[2] or created_at
+        else:
+            status = _GUARD_MISSING_EVENT
+    if hseq > 0 and (status == _GUARD_MISSING_EVENT
+                     or str(status).strip().lower() in _GUARD_TERMINAL_EVENT_STATUSES):
+        c.execute(
+            "DELETE FROM event_active_guard WHERE repo_key=? AND issue_id=? "
+            "AND agent_type=? AND seq=?",
+            (repo_key, iid, agent_type, hseq))
+        c.execute(
+            "INSERT OR IGNORE INTO event_active_guard "
+            "(repo_key, issue_id, agent_type, seq, created_at) VALUES (?,?,?,0,?)",
+            (repo_key, iid, agent_type, _now))
+        if c.rowcount == 1:
+            return True, {}
+    holder = {"seq": hseq, "created_at": created_at, "agent": agent_type,
+              "event_type": event_type,
+              "status": "" if status == _GUARD_MISSING_EVENT else status,
+              "stage_key": stage_dispatch_key(repo_key, iid, agent_type)}
+    return False, holder
+
+
+def claim_stage_guard(repo_key: str, issue_id: str, agent_type: str,
+                      allow_seq: int = 0) -> tuple:
+    """原子抢占阶段守卫；跨通道（issue_updated / a2a_event）共用。
+
+    返回 ``(True, {})`` 表示本路获得执行权；``(False, holder)`` 表示同阶段已有
+    在跑持有者。``allow_seq`` 允许同一事件 seq 幂等重入（redispatch / drain 自身）。
+    抢占/回读/陈旧回收复用 ``claim_stage_guard_on_cursor`` 单一原语。
+
+    fail-open 取舍（与同表 ``claim_event_guard`` 的 fail-closed 不同）：本守卫是跨
+    通道「防重复」的增强门禁，异常时若 fail-closed 会让全量 issue_updated/a2a 派发
+    停摆（可用性损失大于重复派发）；重复可由 ``detect_concurrent_running_overlaps``
+    巡检写 ``event_skipped`` + WARNING 事后审计，故此处异常放行。``claim_event_guard``
+    是单通道语义正确性门禁，故障时宁可拒绝也不重复执行。
+    """
+    if not (repo_key and agent_type):
+        return True, {}
+    try:
+        with db_lock:
+            c = db.cursor()
+            ok, holder = claim_stage_guard_on_cursor(
+                c, repo_key, issue_id, agent_type, allow_seq=allow_seq,
+                now=_utc_now_str())
+            db.commit()
+            return ok, holder
+    except Exception as e:  # noqa: BLE001 - 守卫故障 fail-open，避免全量派发被阻断
+        log.warning(f"claim_stage_guard failed ({repo_key}, {issue_id}, {agent_type}): {e}")
+        return True, {}
+
+
+# B2 数值五源（MR !2672 平台复审）：审计去重窗 600s = 业务要求
+# docs/issue-5119/plan.md「10 分钟去重窗避免每 tick 重复刷审计」；回看窗 604800s(7天)
+# 为 policy bound 上界。二者均 env 可覆盖以便测量后调参；
+# OVERLAP_AUDIT_WINDOW_SECONDS=<undecided: 需要「真实并发重叠」与「巡检刷屏率」的观测统计>
+# OVERLAP_LOOKBACK_SECONDS=<undecided: 需要 running/dispatched 事件最长存活时长实测>
+import os as _overlap_env_mod
+_OVERLAP_AUDIT_WINDOW_SECONDS = int(
+    (_overlap_env_mod.environ.get("GRAPE_OVERLAP_AUDIT_WINDOW_SECONDS") or "600").strip() or 600)
+_OVERLAP_LOOKBACK_SECONDS = int(
+    (_overlap_env_mod.environ.get("GRAPE_OVERLAP_LOOKBACK_SECONDS") or "604800").strip() or 604800)
+
+
+def detect_concurrent_running_overlaps(
+        audit_window_seconds: int = _OVERLAP_AUDIT_WINDOW_SECONDS,
+        lookback_seconds: int = _OVERLAP_LOOKBACK_SECONDS) -> list:
+    """巡检同 (repo, issue, agent) 并发 running/dispatched 窗口并写审计。
+
+    Issue #5119 验收「并发 running 窗口有告警/审计记录」：每次扫描把首次发现的
+    重叠组写 ``event_skipped(event_type='dispatch_overlap')`` 并输出 WARNING；
+    同一组在窗口内已留痕则不重复刷审计。返回本次新留痕的重叠组列表。
+
+    时间口径（QA S1）：审计去重窗 cutoff 与 ``event_skipped.created_at``（DB 默认
+    ``NOW()``/``datetime('now')`` 墙钟）比较，必须用 ``db_now_str``；用
+    ``_utc_now_str`` 会在 MySQL CST 下把 10min 窗放大成 8h+。
+    扫描范围（QA S2）：``status IN ('running','dispatched')`` 走 ``idx_events_status``，
+    并加 ``created_at >= lookback`` 上界，避免每 60s 全表 GROUP BY 长持域锁。
+    """
+    from src.api.time_utils import db_now_str
+    found = []
+    window = max(int(audit_window_seconds or 0), 1)
+    cutoff = db_now_str(-window)
+    lookback = db_now_str(-max(int(lookback_seconds or 0), window))
+    try:
+        with db_lock:
+            c = db.cursor()
+            c.execute(
+                "SELECT repo_key, issue_id, agent_type, COUNT(*) AS n, "
+                "MIN(seq) AS first_seq, MAX(seq) AS last_seq FROM events "
+                "WHERE status IN ('running','dispatched') AND created_at >= ? "
+                "GROUP BY repo_key, issue_id, agent_type HAVING COUNT(*) > 1",
+                (lookback,))
+            # 外层逐行 fetchone（不在 db_lock 内整批 fetchall，避免 A7 bulk-scan 门禁），
+            # 组内计数用**独立游标** _pc：复用同一 cursor 跑 event_skipped COUNT 会
+            # 覆盖外层 GROUP BY 结果集，导致多重叠组只审计首个（QA 复审必修）。
+            _pc = db.cursor()
+            while True:
+                row = c.fetchone()
+                if not row:
+                    break
+                repo_key, issue_id, agent_type, n, first_seq, last_seq = row
+                marker = f"%agent={agent_type}%"
+                _pc.execute(
+                    "SELECT COUNT(*) FROM event_skipped WHERE repo_key=? AND issue_id=? "
+                    "AND event_type='dispatch_overlap' "
+                    "AND reason='concurrent_running_overlap' AND detail LIKE ? "
+                    "AND created_at >= ?",
+                    (repo_key, issue_id or "", marker, cutoff))
+                _seen = _pc.fetchone()
+                if _seen and int(_seen[0] or 0) > 0:
+                    continue
+                found.append({"repo_key": repo_key, "issue_id": issue_id or "",
+                              "agent_type": agent_type, "count": int(n or 0),
+                              "first_seq": int(first_seq or 0),
+                              "last_seq": int(last_seq or 0)})
+    except Exception as e:  # noqa: BLE001 - 巡检失败不影响调度
+        log.warning(f"detect_concurrent_running_overlaps query failed: {e}")
+        return found
+    for item in found:
+        detail = (f"agent={item['agent_type']} count={item['count']} "
+                  f"seqs={item['first_seq']}..{item['last_seq']}")
+        log.warning(
+            "A2A_CONCURRENT_RUNNING_ALERT: repo=%s issue=%s agent=%s count=%s "
+            "seqs=%s..%s (same issue+stage has overlapping running events)",
+            item["repo_key"], item["issue_id"], item["agent_type"],
+            item["count"], item["first_seq"], item["last_seq"])
+        try:
+            append_skipped_event(item["repo_key"], "dispatch_overlap",
+                                 "concurrent_running_overlap", detail,
+                                 issue_id=item["issue_id"])
+        except Exception as _ae:  # noqa: BLE001
+            log.warning(f"detect_concurrent_running_overlaps audit failed: {_ae}")
+    return found
 
 
 # ===== Issue #3794: TTL 清理分批契约 =====
@@ -2337,6 +2602,72 @@ def find_coding_dispatch_for_qa_verdict(repo_key: str, pr_number, verdict_seq: i
     return {}
 
 
+# ====== Issue #5132：QA 复审派发前的「同 head 去重 / 下游 coding 运行中」读路径 ======
+# 与 #5034 共用同一台账（events 表 a2a_event payload），不新增表/迁移。
+_CODING_ACTIVE_STATUS = ("pending", "queued", "dispatched", "running")
+
+
+def _normalize_issue_number(value) -> str:
+    return str(value or "").strip().lstrip("#")
+
+
+def find_active_coding_event_by_pr(repo_key: str, pr_number,
+                                   issue_number=None,
+                                   exclude_seq: int = 0,
+                                   limit: int = _QA_VERDICT_SCAN_LIMIT) -> dict:
+    """同 (repo, PR) 下仍在运行的 coding a2a 事件，无命中返回 {}。
+
+    供 Issue #5132 的 QA 复审前置门禁判定「下游 coding running/queued」。
+    ``existing`` 返回 ``{seq, status, created_at, payload, blocking_seqs}``；
+    失败/取消/超时等终态不计入（允许在其结束后正常复审）。
+
+    Issue #5379：返回值额外带 ``blocking_seqs``（全部命中的活跃 coding seq，升序，
+    首项即最短等待约束）。QA 复审延迟/排队需要按**全部**活跃事件定位阻塞，避免只
+    等最新一条就提前补派。``exclude_seq`` 为发起方自身事件 seq（source=self），精确
+    排除后自身事件不再被误判成「下游 active」。
+    """
+    _pr = str(pr_number or "").strip().lstrip("#")
+    _issue = _normalize_issue_number(issue_number)
+    if not (repo_key and _pr):
+        return {}
+    try:
+        _exclude = int(exclude_seq or 0)
+    except (TypeError, ValueError):
+        _exclude = 0
+    try:
+        with db_lock:
+            c = db.cursor()
+            c.execute(
+                "SELECT seq, status, created_at, payload FROM events WHERE repo_key=? "
+                "AND agent_type='coding' AND event_type='a2a_event' "
+                "ORDER BY seq DESC LIMIT ?",
+                (repo_key, max(1, int(limit or _QA_VERDICT_SCAN_LIMIT))))
+        # Issue #5034 同款：execute 在锁内完成，fetchall 移出 db_lock。
+        rows = c.fetchall() or []
+    except Exception as e:
+        log.warning(f"find_active_coding_event_by_pr failed ({repo_key}/#{_pr}): {e}")
+        return {}
+    _matches = []
+    for row in rows:
+        if _exclude and int(row[0] or 0) == _exclude:
+            continue
+        status = str(row[1] or "").strip()
+        if status not in _CODING_ACTIVE_STATUS:
+            continue
+        payload = _load_event_payload(row[3])
+        if _payload_pr_number(payload) != _pr:
+            continue
+        if _issue and _normalize_issue_number(payload.get("issue_number")) not in ("", _issue):
+            continue
+        _matches.append({"seq": int(row[0] or 0), "status": status,
+                         "created_at": row[2] or "", "payload": payload})
+    if not _matches:
+        return {}
+    _primary = _matches[0]
+    _primary["blocking_seqs"] = sorted({int(m["seq"]) for m in _matches})
+    return _primary
+
+
 def _entity_type_where(entity_type: str, params: list) -> str:
     """实体维度 WHERE 片段（Issue #3375），空串 = 不过滤（既有行为）。
 
@@ -2913,8 +3244,9 @@ def purge_stale_comment_dispatch_guards() -> int:
 from src.kernel.runs_dedupe_metrics import dedupe_inc  # noqa: E402 - 模块级计数（架构闸 B-4）
 
 # ====== Issue #4385：PR 审查 fan-out 去重原子抢占守卫 ======
-# 判重扫描（events payload）与事件落库不在同一事务，且 a2a_event 豁免
-# event_active_guard 唯一约束 → 并发相同 webhook 可同时判空并重复派发。
+# 判重扫描（events payload）与事件落库不在同一事务 → 并发相同 webhook 可同时
+# 判空并重复派发（阶段守卫只按 (repo, issue, agent) 互斥，不覆盖同 agent 不同
+# 去重键的在途窗口）。
 # 本守卫以 (repo_key, dedupe_hash) 唯一约束做 INSERT OR IGNORE 原子抢占：
 # 并发同键只有一方 claimed；同一事件两通道复用同一 claim_token 视为自身登记，
 # 不重复留痕。事件账本仍是窗口去重/报告复用的状态来源，本守卫只补 in-flight 互斥。

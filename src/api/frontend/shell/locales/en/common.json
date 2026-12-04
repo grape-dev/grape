@@ -127,5 +127,6 @@
   "host_status_webhook_stale_compact": "webhook URL drifted",
   "host_status_partial": "Hosting setup for this project is incomplete; some Grape features are unavailable",
   "host_status_partial_compact": "Hosting partially completed",
-  "host_status_fallback": "Hosting setup for this project is incomplete; some Grape features are unavailable"
+  "host_status_fallback": "Hosting setup for this project is incomplete; some Grape features are unavailable",
+  "invalid_scene_param": "Scene parameters missing; returned to scene list"
 }

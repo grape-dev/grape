@@ -86,6 +86,12 @@ worker = [
     # Issue #3874：worker 侧 engine_model 优先用 pyyaml 解析 hermes config.yaml，
     # 缺包会走降级解析器（不支持 sequences）。与 requirements-worker.txt 同源。
     "pyyaml>=6.0",
+    # Issue #2092: src/kernel/mysql_compat.py imports pymysql at module level;
+    # the worker task path also reaches the mgmt public face (platform_card /
+    # git write context / skill scope resolve) which connects to the controller
+    # domain DB — a missing pymysql fails the task stream on every packed worker.
+    "pymysql>=1.1",
+    "DBUtils>=3.0",
 ]
 # Development / testing
 dev = [

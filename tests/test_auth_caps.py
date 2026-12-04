@@ -15,9 +15,11 @@ import pytest
 from fastapi import HTTPException
 
 from src.api.auth_caps import (
-    AGENT_SELF, CAPABILITIES, INTERACTIVE_ONLY, PR_CREATE, REPO_MERGE, REPO_SESSION,
+    AGENT_SELF, CAPABILITIES, INTERACTIVE_ONLY, ISSUE_CLOSE, ISSUE_WRITE, PR_CREATE,
+    REPO_MERGE, REPO_SESSION,
     REPO_PUSH, REVIEW_DECIDE, USER_SCOPE, has_capability, has_scope, is_api_key,
     is_internal, is_jwt_or_api_key, is_worker_or_api_key, is_worker_session,
+    session_can_write_repo,
 )
 from src.api.deps import require_jwt_only, require_no_session_token
 
@@ -116,12 +118,23 @@ class TestInteractiveGuard:
 class TestActionScopes:
     """S-2：动作级 scope 必须比四能力位更细。"""
 
-    @pytest.mark.parametrize("auth_type", ["session_token", "takeover"])
-    def test_agents_can_create_pr_and_push_but_not_merge(self, auth_type):
-        u = _user(auth_type)
+    def test_worker_session_can_create_pr_push_and_act_on_own_issue(self):
+        """端到端全 AI：tk_ 登记了关单/元数据写/合并三个动作（端点侧仍绑本任务目标）。"""
+        u = _user("session_token")
+        assert has_scope(u, PR_CREATE) is True
+        assert has_scope(u, REPO_PUSH) is True
+        assert has_scope(u, REPO_MERGE) is True
+        assert has_scope(u, ISSUE_WRITE) is True
+        assert has_scope(u, ISSUE_CLOSE) is True
+
+    def test_takeover_cannot_merge_or_close(self):
+        """接管会话（tko_）仍只做建 PR/评论：治理写不随 tk_ 一并放开。"""
+        u = _user("takeover")
         assert has_scope(u, PR_CREATE) is True
         assert has_scope(u, REPO_PUSH) is True
         assert has_scope(u, REPO_MERGE) is False
+        assert has_scope(u, ISSUE_WRITE) is False
+        assert has_scope(u, ISSUE_CLOSE) is False
 
     @pytest.mark.parametrize("auth_type", ["api_key", "jwt"])
     def test_users_can_merge_but_not_agent_actions(self, auth_type):
@@ -152,6 +165,30 @@ def test_is_internal_and_is_api_key_helpers():
     assert is_internal(_user("jwt")) is False
     assert is_api_key(_user("api_key")) is True
     assert is_api_key(_user("session_token")) is False
+
+
+def _sess(auth_type: str = "session_token", repo_key: str = "gitcode:o/r") -> dict:
+    u = _user(auth_type)
+    u["repo_key"] = repo_key
+    return u
+
+
+def test_session_can_write_repo_matches_bound_repo():
+    """写侧仓库域判定：绑定仓、无前缀入参、大小写、接管会话都放行。"""
+    assert session_can_write_repo(_sess(), "gitcode:o/r") is True
+    assert session_can_write_repo(_sess(), "o/r") is True
+    assert session_can_write_repo(_sess(), "GITCODE:O/R") is True
+    assert session_can_write_repo(_sess("takeover"), "gitcode:o/r") is True
+
+
+def test_session_can_write_repo_fail_closed():
+    """跨仓、同名异 provider、空绑定、人类身份一律 False（不上抛、不默认放行）。"""
+    assert session_can_write_repo(_sess(), "gitcode:other/repo") is False
+    assert session_can_write_repo(_sess(), "github:o/r") is False
+    assert session_can_write_repo(_sess(repo_key=""), "gitcode:o/r") is False
+    assert session_can_write_repo(_sess(), "") is False
+    assert session_can_write_repo(_user("api_key"), "gitcode:o/r") is False
+    assert session_can_write_repo(None, "gitcode:o/r") is False
 
 
 def test_is_jwt_or_api_key_none_defaults_to_jwt():

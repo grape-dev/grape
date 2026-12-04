@@ -36,6 +36,19 @@ from src.domains.runtime import public as _rt
 
 router = APIRouter(prefix="/api/settings", tags=["settings"])
 
+
+def _hide_local_engine_runtimes(runtimes):
+    """Issue #5294：开关开启时不识别本机引擎，设备/引擎读面统一剔除 credential_id=0 行。
+
+    agent-runtimes 与 runtime-devices 两个出口共用本函数，避免开关只覆盖其中一处
+    （QA F2：设备视图此前仍全量下发本机直连引擎）。
+    """
+    from src.domains.runtime.engine.engine_select import (
+        disable_recognize_local_engine, is_local_direct_member)
+    if not disable_recognize_local_engine():
+        return runtimes
+    return [rt for rt in (runtimes or []) if not is_local_direct_member(rt)]
+
 # 稳定的 warning code（响应里只回 code，文案由前端按 code 本地化；
 # 具体异常原文只进服务端日志，避免内部信息直出与中文字面量硬编码）
 SANDBOX_PROVIDER_REGISTRATION_FAILED = "sandbox_provider_registration_failed"
@@ -1259,7 +1272,10 @@ def get_agent_runtimes(user: dict = Depends(require_org_member_or_platform_admin
     cred_map = _build_cred_map(db, db_lock)
     _visible_credential = _make_visible_credential_fn(uname, user_repos, repo_filter=repo)
 
-    cached = user_db.get_agent_runtimes(scope=None)
+    # Issue #5294：开关开启（disable_recognize_local_engine / GRAPE_DISABLE_LOCAL_ENGINE）
+    # → 引擎列表与以其为源的设备视图（agent-runtimes / runtime-devices）零本机直连行。
+    # 历史行仍在库中（可回退），仅在本出口不识别、不下发。
+    cached = _hide_local_engine_runtimes(user_db.get_agent_runtimes(scope=None))
     # Issue #512：出口统一归一——last_seen_at/updated_at 与心跳链路同为 UTC ISO（带 +00:00）。
     # normalize_event_time 幂等：带 offset 值原样通过；MySQL 存量 naive CST 值按 CST 语义
     # 归一为 UTC（兜底未迁移/残留脏行，避免前端与健康判定 8h 偏差）
@@ -1318,6 +1334,12 @@ def get_agent_runtimes(user: dict = Depends(require_org_member_or_platform_admin
                 if not is_org_personal(rt_org_id):
                     continue
         rt["health"] = _runtime_health(rt, now)
+        # Issue #5326：引擎级「是否参与广播」开关回显（默认 1）。所有登录用户可读，
+        # 无写权限时前端只读展示当前状态。
+        try:
+            rt["broadcast_enabled"] = int(rt.get("broadcast_enabled", 1))
+        except (TypeError, ValueError):
+            rt["broadcast_enabled"] = 1
         cid = rt.get("credential_id") or 0
         cred = cred_map.get(cid) or {"name": "", "device_name": "", "scope": "global",
                                      "owner_name": "", "owner_id": "", "last_ip": ""}
@@ -1993,7 +2015,7 @@ def get_runtime_devices(user: dict = Depends(require_org_member), page: int = 1,
             pass
 
     # 本机引擎列表（一次性查询，传入 _build_runtime_devices 复用，消除 N+1 二次全量查询）
-    _local_runtimes = user_db.get_agent_runtimes(scope=None)
+    _local_runtimes = _hide_local_engine_runtimes(user_db.get_agent_runtimes(scope=None))
 
     # 组织隔离：非个人组织只显示 org_id 匹配的引擎/凭据
     from src.domains.mgmt.user.org_db import is_org_personal
@@ -2258,6 +2280,11 @@ def refresh_agent_runtimes(user: dict = Depends(require_org_member)):
         # api/server_tasks.py 的 10 分钟周期循环同口径（此前两处各写一份，口径分叉：
         # 已卸载引擎的 installed 不会回落 0，本机直连设备卡片该隐藏却不隐藏）。
         # 响应仍只回已安装引擎，保持既有刷新口径。
+        # Issue #5294：开关开启时写库已短路，响应同样置空（不把本次探测到的本机
+        # 引擎回给前端，否则与「不识别」口径不一致）。
+        from src.domains.runtime.engine.engine_select import disable_recognize_local_engine
+        if disable_recognize_local_engine():
+            return {"runtimes": [], "disabled": True}
         return {"runtimes": probe_and_persist_local_runtimes()["installed"]}
     except Exception as e:
         log.warning(f"refresh_agent_runtimes failed: {e}")
@@ -3359,6 +3386,12 @@ def delete_event_action_rule(rule_id: int, user: dict = Depends(require_no_sessi
 class BetaApplySendCodeBody(BaseModel):
     email: str
 
+
+class BetaApplyCheckAccountBody(BaseModel):
+    accountType: str = ""
+    accountName: str = ""
+
+
 class BetaApplyBody(BaseModel):
     accountType: str
     accountName: str
@@ -3432,12 +3465,16 @@ def _submit_now() -> float:
     return time.time()
 
 
-def _submit_guard(ip: str, account_key: str) -> "dict | None":
-    """提交频率闸：超限返回拒绝 detail，放行返回 None。"""
+def _submit_guard(ip: str, account_key: str, ip_prefix: str = "ip") -> "dict | None":
+    """提交频率闸：超限返回拒绝 detail，放行返回 None。
+
+    ``ip_prefix`` 用于隔离不同用途的 IP 桶（如匿名账号探测用 ``check-ip``），
+    共享限值但互不吃配额。
+    """
     now = _submit_now()
     buckets = []
     if ip:
-        buckets.append(("ip:" + ip, _SUBMIT_MAX_PER_IP))
+        buckets.append((ip_prefix + ":" + ip, _SUBMIT_MAX_PER_IP))
     if account_key:
         buckets.append(("acct:" + account_key, _SUBMIT_MAX_PER_ACCOUNT))
     if not buckets:
@@ -3499,6 +3536,39 @@ def beta_apply_send_code(body: BetaApplySendCodeBody, request: Request = None):
         raise _verification_failure(verdict)
     return {"success": True, "email_configured": True}
 
+
+@router.post("/beta-apply/check-account")
+def beta_apply_check_account(body: BetaApplyCheckAccountBody, request: Request = None):
+    """匿名只读探测平台账号是否存在（Issue #5297）。
+
+    返回 ``{status: found|not_found|unknown, provider}``；不落任何记录。
+    复用提交频率闸，但使用独立桶（``check-ip:`` IP 桶 + ``check:`` 账户桶），
+    与正式提交的 ``ip:`` / ``acct:`` 桶隔离——探测不消耗正式提交配额。
+    """
+    from src.domains.mgmt.auth.client_ip import get_client_ip
+    from src.domains.mgmt.auth.providers import check_login_exists
+    from src.kernel import beta_apply_metrics as ba_metrics
+
+    account_type = (body.accountType or "").strip().lower()
+    account_name = (body.accountName or "").strip()
+    limited = _submit_guard(
+        get_client_ip(request),
+        f"check:{account_type}:{account_name.lower()}" if account_name else "",
+        ip_prefix="check-ip",
+    )
+    if limited:
+        ba_metrics.record_check("rate_limited")
+        raise HTTPException(status_code=429, detail=limited)
+    if not account_type or not account_name:
+        ba_metrics.record_check("invalid")
+        return {"status": "unknown", "provider": account_type}
+    check = check_login_exists(account_type, account_name) or {}
+    status = str(check.get("status") or "unknown")
+    # A13（PR #2840 审查）：探测口径必须可观测——found/not_found/unknown 三类结果
+    # 决定「账号存在性闸」的误伤率，只落日志等于看不见（同 Issue #4219 的教训）。
+    ba_metrics.record_check(status if status in ba_metrics.CHECK_RESULTS else "unknown")
+    return {"status": status, "provider": account_type}
+
 @router.post("/beta-apply/submit")
 def beta_apply_submit(body: BetaApplyBody, request: Request = None):
     """第三方内测申请提交——转发到 Admin Console 的 /api/admin/beta-apply/submit。
@@ -3553,6 +3623,19 @@ def beta_apply_submit(body: BetaApplyBody, request: Request = None):
     if limited:
         ba_metrics.record_submit("rate_limited")
         raise HTTPException(status_code=429, detail=limited)
+
+    # Issue #5297：账号存在性闸置于验码/转发之前——不存在时不转发、不烧验证码、
+    # 不写留痕；unknown（超时/429/无匿名端点）fail-open 放行，与审批侧同口径。
+    from src.domains.mgmt.auth.providers import check_login_exists
+    account_check = check_login_exists(account_type, (body.accountName or "").strip()) \
+        if account_type else {}
+    if (account_check or {}).get("status") == "not_found":
+        ba_metrics.record_submit("username_not_found")
+        raise HTTPException(status_code=400, detail={
+            "code": 400,
+            "error_code": "BETA_APPLY_USERNAME_NOT_FOUND",
+            "message": "该平台账号不存在，请检查后重试",
+        })
 
     email = (body.email or "").lower().strip()
     email_configured = is_email_configured()
@@ -4753,33 +4836,43 @@ def list_provider_configs(user: dict = Depends(require_no_session_token)):
     GET 不需要 admin 权限——登录用户即可查看（api_key 已脱敏）。
     """
     from src.kernel.bulk_read import reader
+    from src.kernel.ddl_safety import table_columns
     with reader() as c:
         # [provider 列已删 2026-11-06 修复] 列表 SQL 仍引用已物理删除的 provider 列
         # （500 no such column: provider，E2E 校准实证）——改按 platform 展示 +
         # LEFT JOIN 凭据名做展示名 + runtime_credential_id 供前端深链
+        # [Issue #5011] provider_uid 是后加列——旧库（迁移前启动）缺列时 SQL 直接引用
+        # 会 1146/no such column，故先探列再决定 SELECT 表达式，缺列降级常量 ''。
+        _cols = set(table_columns(c, "grape_t_sandbox_provider_config"))
+        _uid_expr = "p.provider_uid" if "provider_uid" in _cols else "'' AS provider_uid"
         c.execute(
             "SELECT p.id, p.platform, p.endpoint, p.api_key_enc, p.extra_config, "
-            "p.enabled, p.updated_at, p.runtime_credential_id, p.provider_uid "
+            "p.enabled, p.updated_at, p.runtime_credential_id, "
+            f"{_uid_expr} "
             "FROM grape_t_sandbox_provider_config p "
             "ORDER BY p.id"
         )
-        rows = c.fetchall()
+        # [Issue #5011] 按 cursor.description 映射列名取值——原硬编码下标在补列后
+        # 漏改（读 r[9] 越界 IndexError → 500），映射后加列不再漂移。
+        _names = [d[0] for d in c.description]
+        rows = [dict(zip(_names, r)) for r in c.fetchall()]
     # G-02：runtime_credentials 归 runtime——凭据名经 brief map 合并（mgmt 不直连）
     _brief = _sb_cred_brief_map()
     result = []
     for r in rows:
-        extra = json.loads(r[4]) if r[4] else {}
+        extra = json.loads(r["extra_config"]) if r["extra_config"] else {}
+        _cid = r["runtime_credential_id"] or 0
         result.append({
-            "id": r[0],
-            "provider": r[1],
-            "name": (_brief.get(int(r[7]), ("",))[0] if r[7] else "") or "",
-            "endpoint": r[2],
-            "api_key": "***" if r[3] else "",
+            "id": r["id"],
+            "provider": r["platform"],
+            "name": (_brief.get(int(_cid), ("",))[0] if _cid else "") or "",
+            "endpoint": r["endpoint"],
+            "api_key": "***" if r["api_key_enc"] else "",
             "extra_config": extra,
-            "enabled": r[5],
-            "updated_at": str(r[6]) if r[6] else "",
-            "runtime_credential_id": r[7] or 0,
-            "provider_uid": r[9] or "",
+            "enabled": r["enabled"],
+            "updated_at": str(r["updated_at"]) if r["updated_at"] else "",
+            "runtime_credential_id": _cid,
+            "provider_uid": r.get("provider_uid") or "",
         })
     return {"configs": result}
 

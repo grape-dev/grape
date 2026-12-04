@@ -37,6 +37,7 @@ from src.domains.runtime.agents.acp_tool_names import (  # noqa: F401
     ACPToolNameCache,
     _tool_name_from_title,
     resolve_tool_name,
+    tool_name_from_call_id,
 )
 from src.domains.runtime.agents.sandbox.backends.api import (
     TransportTimeout, TransportClosed, ACPTransport,
@@ -116,6 +117,34 @@ def _normalize_update_type(t: str) -> str:
     return _UPDATE_TYPE_MAP.get(key, "")
 
 
+def _coerce_tool_output_text(output) -> str:
+    """把引擎 tool output（str 或 dict）归一为回显文本。
+
+    Issue #5054：openagent-go StreamToolResult 以 `RawOutput={"result": <content>}`
+    发送，进程快照正文在 result/content/text 中。先取原文再过 JSON 包裹与 500
+    字符截断——截断会切断 `── output files ──` 段，导致快照解析恒为空。
+    """
+    if isinstance(output, str):
+        return output
+    if isinstance(output, dict):
+        for key in ("result", "content", "text", "output"):
+            value = output.get(key)
+            if isinstance(value, str):
+                return value
+            if value is not None:
+                return json.dumps(value, ensure_ascii=False)[:500]
+    return json.dumps(output, ensure_ascii=False)[:500]
+
+
+def _command_from_raw_input(raw) -> str:
+    """从 tool_call 入参取出原始命令（command/cmd；字符串入参原样返回）。"""
+    if isinstance(raw, dict):
+        return str(raw.get("command") or raw.get("cmd") or "")
+    if isinstance(raw, str):
+        return raw
+    return ""
+
+
 # issue #3819：tool title → 工具名解析收敛到 acp_tool_names（唯一实现，模块顶部 import），
 # 本模块 re-export 该名字，供 hermes/hwcloud 薄子类的旧 import 路径继续可用。
 
@@ -162,6 +191,12 @@ class _ACPSimpleClient:
         # tool_call_update 缺 title 时按 id 取名）；client 每次执行新建，实例
         # 销毁即清理，不跨任务串名。
         self._tool_name_cache = ACPToolNameCache()
+        # Issue #5377：已发过 tool_use 的 toolCallId 集合，供 edit-approval 等
+        # 「仅发 tool_call_update、无前置 tool_call」的调用幂等补齐 use 事件。
+        self._tool_use_ids: set[str] = set()
+        # Issue #5054：toolCallId → 原始命令缓存。openagent-go 仅 pending tool_call
+        # 带 rawInput，completed tool_call_update 不带；单命令 `--no-wrap` 需按 id 回查。
+        self._tool_command_cache: dict[str, str] = {}
         # reader 线程生命周期管理（transport 模式用）
         self._reader_thread: threading.Thread | None = None
         self._running = False
@@ -511,22 +546,39 @@ class _ACPSimpleClient:
             status = update.get("status", "")
             title = update.get("title", update.get("name", ""))
             tool_call_id = update.get("toolCallId", "")
-            # issue #3819：取名优先级 缓存 → title 解析 → title 原文 → unknown，
+            # issue #3819：取名优先级 缓存 → title 解析 → toolCallId 前缀 → title 原文 → unknown，
             # 空名恒回落 unknown（与 #976 口径一致），杜绝 "Tool  failed" 双空格。
-            tool_name = resolve_tool_name(self._tool_name_cache.lookup(tool_call_id), title)
+            tool_name = resolve_tool_name(
+                self._tool_name_cache.lookup(tool_call_id), title, tool_call_id)
             if status in ("completed", "failed"):
+                # Issue #5377：edit-approval 仅发 tool_call_update、无前置 tool_call，
+                # 按 toolCallId 幂等补齐 tool_use，形成完整 use/finish 事件对。
+                if (tool_call_id and tool_call_id not in self._tool_use_ids
+                        and tool_name_from_call_id(tool_call_id)):
+                    self.on_message("tool_use", {"tool": tool_name,
+                                                 "input": self._tool_input_from_update(update),
+                                                 "tool_call_id": tool_call_id})
+                    self._tool_use_ids.add(tool_call_id)
                 # unknown 不回写缓存：同 id 后续带 title 的 update 应命中 title 而非 unknown。
                 if tool_name != UNKNOWN_TOOL:
                     self._tool_name_cache.remember(tool_call_id, tool_name)
-                self.on_message("tool_finish", {
+                # 提取 output；Issue #5054：先过引擎 hook 做尾部回显/结构化补充，
+                # 再一次性发 tool_finish（附带结构化字段）与 tool_result。
+                output = update.get("rawOutput") or update.get("output")
+                output_text = ""
+                extra = {}
+                if output:
+                    output_text = _coerce_tool_output_text(output)
+                    output_text, extra = self._decorate_tool_output(output_text, update)
+                finish = {
                     "text": f"Tool {tool_name} {status}",
                     "tool": tool_name,
                     "tool_call_id": tool_call_id,
-                })
-                # 提取 output
-                output = update.get("rawOutput") or update.get("output")
-                if output:
-                    output_text = output if isinstance(output, str) else json.dumps(output, ensure_ascii=False)[:500]
+                }
+                if extra:
+                    finish.update(extra)
+                self.on_message("tool_finish", finish)
+                if output_text:
                     self.on_message("tool_result", output_text)
         elif update_type_norm == "turn_end":
             # 提取 stopReason
@@ -549,11 +601,35 @@ class _ACPSimpleClient:
         name = update.get("name", "")
         title = update.get("title", "")
         raw_input = update.get("rawInput") or update.get("input") or update.get("parameters") or {}
+        # Issue #5054：pending tool_call 阶段记住原始命令，供 completed update
+        #（openagent-go 不带 rawInput）按 toolCallId 回查单命令 `--no-wrap`。
+        _command = _command_from_raw_input(raw_input)
+        if tool_call_id and _command:
+            self._tool_command_cache[tool_call_id] = _command
         tool_name = _tool_name_from_title(title) or name
         if tool_name:
             # issue #3819：tool_use 透传 tool_call_id，供前端/日志按 id 关联 tool_finish。
             self.on_message("tool_use", {"tool": tool_name, "input": raw_input,
                                          "tool_call_id": tool_call_id})
+            if tool_call_id:
+                self._tool_use_ids.add(tool_call_id)
+
+    def _tool_input_from_update(self, update: dict) -> dict:
+        """补发 tool_use 时的入参提取 hook（Issue #5377）。
+
+        默认按 ACP 常见字段读取（hwcloud/aishell 语义）；hermes 子类覆写为
+        #976 的增强提取（content diff 块），保证补齐的 use 事件也带编辑内容。
+        """
+        return (update.get("rawInput") or update.get("input")
+                or update.get("parameters") or {})
+
+    def _decorate_tool_output(self, output_text: str, update: dict) -> tuple[str, dict]:
+        """工具输出 hook（Issue #5054）：返回 (回显文本, 结构化字段)。
+
+        默认原样返回（hermes/aishell 不改变行为）；hwcloud 子类对长命令进程快照
+        追加 stdout/stderr 尾部 N 行、日志路径与 exit_code。
+        """
+        return output_text, {}
 
     def _process_extra_update(self, update_type_norm: str, update: dict):
         """引擎私有 update 类型 hook。默认丢弃（各引擎现网对未知类型即丢弃）。"""

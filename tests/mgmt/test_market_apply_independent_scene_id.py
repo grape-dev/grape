@@ -2,7 +2,7 @@
 
 覆盖验收：
 1. 首次应用 → scene_id 为 custom-*（不再是模板名），name 为用户输入
-2. 同仓库重复应用同一市场场景（幂等命中）→ 200 复用既有场景（reused=true，scene_id 不变，不新增行）
+2. 同仓库重复应用同一市场场景 → 每次都是独立新场景（custom-*，scene_id 不同，各自成行；应用后场景归用户所有）
 3. 撞名 → 409，message 引导换名
 4. 未传 display_name → 回退模板 display_name
 5. 同仓库应用另一模板（模拟另一用户）→ 独立行，互不影响
@@ -62,17 +62,19 @@ def test_apply_generates_unique_scene_id_and_editable_name():
             row = c.fetchone()
         assert row and row[0] == sid1 and row[1] == "小明的VOD", row
 
-        # 2) 同仓库重复应用同一市场场景 → 幂等复用（P3 契约对齐 OpenAPI：
-        #    Idempotent per market_scene_id + repo_key，200 复用既有场景）
+        # 2) 同仓库重复应用同一市场场景 → 独立新场景（weekly-09：每次应用都生成
+        #    全新 custom-{uuid}，同一模板可建多份；应用后场景归用户所有，允许改配置）
         r2 = client.post(f"/api/scenes/market/{mid}/apply{qs}", json={"display_name": "小明的VOD2号"})
         assert r2.status_code == 200, r2.text
         body2 = r2.json()
-        assert body2.get("reused") is True, f"重复 apply 应标记 reused=true: {body2}"
-        assert body2["scene_id"] == sid1, f"重复 apply 应复用首个场景, got {body2['scene_id']} vs {sid1}"
+        sid2 = body2["scene_id"]
+        assert sid2 != sid1, "重复应用应为全新场景（不是幂等复用）"
+        assert sid2.startswith("custom-"), f"scene_id should be custom-*, got {sid2}"
+        assert "reused" not in body2, f"重复 apply 不应复用既有场景: {body2}"
         with db_lock:
             c = db.cursor()
             c.execute("SELECT COUNT(*) FROM devops_pipeline_scene WHERE repo_key='gitcode:t/r1'")
-            assert c.fetchone()[0] == 1, "同仓库重复 apply 不应新增行"
+            assert c.fetchone()[0] == 2, "同仓库两次应用应各自独立成行"
 
         # 3) 撞名 → 409（r2 仓库先应用一次造出同名场景，再用另一模板对 r2 应用同名）
         r3a = client.post(f"/api/scenes/market/{mid}/apply?owner=t&repo=r2&repo_key=gitcode:t/r2",
@@ -115,7 +117,7 @@ def test_apply_generates_unique_scene_id_and_editable_name():
         with db_lock:
             c = db.cursor()
             c.execute("SELECT COUNT(*) FROM devops_pipeline_scene WHERE repo_key='gitcode:t/r1'")
-            assert c.fetchone()[0] == 2, "r1 仓库应用2次（同模板1次+另一模板1次）各自独立成行"
+            assert c.fetchone()[0] == 3, "r1 仓库应有 3 条独立场景（同模板2次 + 另一模板1次）"
 
         print("ALL PASS")
     finally:

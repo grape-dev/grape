@@ -25,6 +25,11 @@ agent_task 因 `timed out after 3600` 触顶）。
 
 健壮性约定（与 observability 配置读取一致）：文件缺失/损坏/字段非法一律静默
 回退默认，不抛异常——超时配置坏不能拖垮任务执行主链路。
+
+注意：运行时任务超时以 ``timeout_policy.resolve_policy`` 的档位为准
+（coding=max=7200、其余 agent=long=3600；自定义 skill 未命中映射表时按
+agent_type 兜底）。本模块的解析链供配置读取/兼容路径使用，默认值口径与
+档位保持一致，不在两处各自漂移。
 """
 from __future__ import annotations
 
@@ -186,6 +191,11 @@ def resolve_task_timeout(task: Dict[str, Any], cfg: Optional[Dict[str, Any]] = N
                          process_env: Optional[Dict[str, str]] = None
                          ) -> Tuple[float, str]:
     """解析单任务超时上限（秒）。返回 (timeout, source)。
+
+    兼容保留的配置解析器（含 agent_defaults 旧链路）。Issue #5165 起运行时任务
+    超时/静默窗口的单一来源是 ``timeout_policy.resolve_policy``（档位派生 +
+    per_skill/per_repo 覆盖），生产代码不再并行调用本函数；保留供配置链测试与
+    外部兼容读取。
 
     `task`：claim 下发的任务 dict（用 env_extra / skill / repo_key / agent_type）。
     `cfg`：注入配置（测试用）；缺省自动加载配置文件。

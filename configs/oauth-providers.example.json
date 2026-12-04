@@ -37,7 +37,9 @@
     "redirect_uri": "可选。留空=由 server_base_url 派生 /api/auth/callback/<provider>；显式写必须与平台后台登记逐字节一致",
     "idp_sso_url": "SAML 模式专用：IdP 单点登录地址（必填）",
     "attribute_map": "SAML 模式专用：断言属性 → 身份字段映射（至少映射 external_id）",
-    "pat_create_url": "渠道自足可选：PAT 创建页直达链接（登录页绑定弹窗用）；不写则回落平台卡同名键（过渡兼容）"
+    "pat_create_url": "渠道自足可选：PAT 创建页直达链接（登录页绑定弹窗用）；不写则回落平台卡同名键（过渡兼容）",
+    "existence_url": "匿名账号存在性探测端点（可选，`{login}` 占位）。声明=可判账号是否存在；不声明（如华为无公开端点）=探测结果 unknown，内测申请按 fail-open 放行。",
+    "org_existence_url": "组织命名空间补充探测端点（可选，`{login}` 占位）。`/users/{login}` 对组织名返回 404 的平台（如 gitee）声明；仅在用户端点 404/410 时补探。"
   },
   "_huawei_impl": {
     "_comment": "华为账号在代码里的既有适配点（写卡时别改坏这几处）：",
@@ -56,6 +58,8 @@
     "auth_url": "https://gitcode.com/oauth/authorize",
     "token_url": "https://gitcode.com/oauth/token",
     "user_url": "https://gitcode.com/api/v5/user",
+    "existence_url": "https://gitcode.com/api/v5/users/{login}",
+    "org_existence_url": "https://gitcode.com/api/v5/orgs/{login}",
     "scope": "all",
     "id_field": "id",
     "login_field": "login",
@@ -76,6 +80,7 @@
     "auth_url": "https://github.com/login/oauth/authorize",
     "token_url": "https://github.com/login/oauth/access_token",
     "user_url": "https://api.github.com/user",
+    "existence_url": "https://api.github.com/users/{login}",
     "scope": "read:user user:email repo workflow admin:repo_hook",
     "id_field": "id",
     "login_field": "login",
@@ -97,6 +102,8 @@
     "auth_url": "https://gitee.com/oauth/authorize",
     "token_url": "https://gitee.com/oauth/token",
     "user_url": "https://gitee.com/api/v5/user",
+    "existence_url": "https://gitee.com/api/v5/users/{login}",
+    "org_existence_url": "https://gitee.com/api/v5/orgs/{login}",
     "scope": "user_info",
     "id_field": "id",
     "login_field": "login",

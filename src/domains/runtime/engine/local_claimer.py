@@ -27,12 +27,10 @@ deterministic_only=True），领取 runtime_id 绑定到本机引擎的 queued �
 """
 
 import asyncio
-
 import json
-
 import os
-
 import random
+import threading
 from datetime import datetime, timezone
 
 from src.kernel.config import log
@@ -50,6 +48,50 @@ try:
     CLAIM_BACKSTOP_DELAY = float(os.environ.get("GRAPE_LOCAL_CLAIMER_DELAY", "15"))
 except ValueError:
     CLAIM_BACKSTOP_DELAY = 15.0
+
+# ===== Issue #5360：主动触发 claim 拉取（线程安全的唤醒原语） =====
+# 调度 sweep 在 900s 硬窗口命中 unclaimed 时会调用 request_claim_now()，把本循环
+# 3s 轮询的睡眠提前唤醒，缩短「空闲引擎已存在但 claimer 尚未拉取」的窗口。
+# 无运行中的 claimer 循环（纯 worker 部署/单测）时只置标志并返回，不报错。
+_WAKE_LOCK = threading.Lock()
+_WAKE_LOOP = None
+_WAKE_EVENT = None
+
+
+def request_claim_now() -> bool:
+    """Issue #5360：请求本机 claimer 立即拉取一次 claim（跨线程安全，幂等）。
+
+    returns True 仅在唤醒请求确实投递到运行中的 claimer 循环；无循环/投递失败返回
+    False，调用方据此判断是否真正投递（不再恒 True 误导调用方）。
+    """
+    with _WAKE_LOCK:
+        _loop = _WAKE_LOOP
+        _event = _WAKE_EVENT
+    if _loop is None or _event is None:
+        return False
+    try:
+        _loop.call_soon_threadsafe(_event.set)
+    except Exception as _e:
+        log.debug(f"local_claimer: wake request failed: {_e}")
+        return False
+    return True
+
+
+async def _wait_next_claim_cycle() -> None:
+    """等待下一轮（CLAIM_INTERVAL + jitter），可被 request_claim_now 提前唤醒。"""
+    _timeout = CLAIM_INTERVAL + random.uniform(0, 1)
+    with _WAKE_LOCK:
+        _event = _WAKE_EVENT
+    if _event is None:
+        await asyncio.sleep(_timeout)
+        return
+    try:
+        await asyncio.wait_for(_event.wait(), timeout=_timeout)
+    except (asyncio.TimeoutError, TimeoutError):
+        pass
+    finally:
+        _event.clear()
+
 
 def _claimer_enabled() -> bool:
     """循环内实时读取开关（QA 审查建议：支持运行态热切换，无需 reload/restart）。"""
@@ -73,7 +115,13 @@ def _local_direct_engine_ids() -> list[int]:
     与方案B的引擎发现同源（吸收自 _pool_only_local_direct 的查询）。
     unhealthy 的引擎照常返回——健康分拦截在 claim_by_tag 内完成
     （与远端 worker 同约束，低分引擎 claim 返回 None 不抢任务）。
+
+    Issue #5294：开关开启（不识别本机引擎）→ 直接返回空集，认领与 presence
+    touch 同时停（历史 credential_id=0 行保留在库、不再被发现）。
     """
+    from src.domains.runtime.engine.engine_select import disable_recognize_local_engine
+    if disable_recognize_local_engine():
+        return []
     try:
         from src.kernel.session_manager import db, db_lock
         with db_lock:
@@ -383,7 +431,13 @@ def _touch_direct_engines(ids: list) -> int:
     直连引擎（credential_id=0）没有独立 agent 进程，last_seen 原先只随探测写入
     （90-130s 一次），服务端按心跳间隔判活，监控里就显示成「心跳 336s」。
     这里每 15s 轻量 touch 一次，探测节奏不变。
+
+    Issue #5294：开关开启时 presence touch 同样停写，历史本机行状态不再被刷新
+    （否则监控里仍显示本机引擎在线，与「不识别」语义相反）。
     """
+    from src.domains.runtime.engine.engine_select import disable_recognize_local_engine
+    if disable_recognize_local_engine():
+        return 0
     if not ids:
         return 0
     _ids = [int(x) for x in ids if x]
@@ -417,8 +471,8 @@ def _touch_direct_engines(ids: list) -> int:
         return 0
 
 
-async def local_claimer_loop():
-    """本机 direct 引擎认领主循环——语义与 worker 的 claim 循环对齐。"""
+async def _local_claimer_loop_impl():
+    """本机 direct 引擎认领主循环实现主体（唤醒状态由 local_claimer_loop 登记/清理）。"""
     log.info("Local claimer loop started (3s interval) — local direct engines now "
              "first-class broadcast claimers (see local-claimer-first-class-broadcast-design.md)")
     _disabled_logged = False
@@ -492,7 +546,25 @@ async def local_claimer_loop():
             raise
         except Exception as e:
             log.warning(f"local_claimer loop error: {e}")
-        await asyncio.sleep(CLAIM_INTERVAL + random.uniform(0, 1))
+        await _wait_next_claim_cycle()
+
+
+async def local_claimer_loop():
+    """本机 direct 引擎认领主循环——语义与 worker 的 claim 循环对齐。
+
+    唤醒原语的登记/清理统一在本函数 try/finally 内持 ``_WAKE_LOCK`` 完成：
+    循环以任何方式退出（取消/异常/正常返回）都不会残留已关闭 loop/event 引用。
+    """
+    global _WAKE_LOOP, _WAKE_EVENT
+    with _WAKE_LOCK:
+        _WAKE_LOOP = asyncio.get_running_loop()
+        _WAKE_EVENT = asyncio.Event()
+    try:
+        await _local_claimer_loop_impl()
+    finally:
+        with _WAKE_LOCK:
+            _WAKE_LOOP = None
+            _WAKE_EVENT = None
 
 def start_local_claimer():
     """幂等启动（双 lifespan 调用安全）。返回 task 或 None。"""

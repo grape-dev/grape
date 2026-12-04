@@ -10,10 +10,7 @@ from src.api.deps import require_no_session_token, require_org_member
 from src.api.time_utils import normalize_event_time
 from src.domains.insight.observability.engine_probe import get_probe_results
 from src.kernel.config import log
-
-from src.domains.insight.observability.engine_probe import get_probe_results
-
-from src.kernel.config import log
+from src.domains.runtime.agents.failure_info import parse_failure_info
 
 # 看板是跨域只读聚合：SQL 在 runtime / mgmt 的 public，本模块不再持有其他域表名
 from src.domains.runtime import public as _rt_dash
@@ -698,6 +695,7 @@ def get_ops_overview(repo: str = "", user: dict = Depends(require_org_member)):
                     _errors = [r[10]] if r[10] else []
                 # R16.2.2: error_code 映射本地化文案
                 _errors = _resolve_error_messages(_errors[:3])
+                _failure_info = parse_failure_info(r[11]) if len(r) > 11 else {}
                 failed_tasks.append({
                     "id": r[0], "agent_type": r[1] or "", "runtime_id": r[2],
                     "started_at": normalize_event_time(r[3]), "completed_at": normalize_event_time(r[4]),
@@ -705,6 +703,7 @@ def get_ops_overview(repo: str = "", user: dict = Depends(require_org_member)):
                     "result_text": (r[8] or "")[:200],
                     "exit_code": r[9],
                     "errors": _errors,
+                    "failure_info": _failure_info,
                 })
         except Exception as _e:
             _note("tasks", _e)
@@ -1032,6 +1031,12 @@ def get_ops_overview(repo: str = "", user: dict = Depends(require_org_member)):
                 _m = _rt.get("mode") or "unknown"
                 runtime_by_mode[_m] = runtime_by_mode.get(_m, 0) + 1
 
+        # --- provider 沙箱容量（Issue #4814 D）---
+        # Issue #4888 审查 F1（A9，2026-12-02）：原 sandbox_providers 段对任意登录
+        # 用户可见且前端零消费者（Vue 无渲染点），属越权暴露面——按运维视角收窄
+        # 移除；容量排障走 admin 管理接口（provider-configs / capacity snapshot）。
+        # 拒绝次数走 Prometheus grape_claim_rejected_total{reason="sandbox_capacity"}。
+
         # --- 今日任务统计（UTC 日期前缀匹配 created_at ISO 时间戳）---
         today_prefix = datetime.now(timezone.utc).strftime("%Y-%m-%d")
         today_stats = {"created": 0, "completed": 0, "failed": 0}
@@ -1061,6 +1066,8 @@ def get_ops_overview(repo: str = "", user: dict = Depends(require_org_member)):
             "offline": runtimes_total - runtimes_online,
             "by_mode": runtime_by_mode,
             "list": runtime_list,
+            # Issue #4888 审查 F1：原 sandbox_providers 段已移除（越权暴露面，
+            # 前端零消费者）；响应键不再下发，前端无渲染点故零破坏。
         },
         "workers": {
             "total": worker_total,
@@ -1340,16 +1347,22 @@ async def get_ops_timeline(repo: str = "", user: dict = Depends(require_org_memb
     # 该端点只读 runtime 归属表（events / agent_tasks / agent_runtimes）：三张表都归
     # runtime 域，取数一律走 runtime public 聚合原语（单库与三库独立拓扑同源）。
     from src.domains.runtime import public as runtime_public
+    from src.kernel.system_trace_events import SYSTEM_TRACE_EVENT_TYPES
 
     _COLS_A = ("seq, event_type, issue_id, title, actor, agent_type, skill, status, "
                "duration, created_at, payload, repo_key")
+    # 时间线留痕（重派/停滞/阻塞）不是执行事件（system_trace_events.SYSTEM_TRACE_EVENT_TYPES）：
+    # 不携带任务、终态由原事件收敛，出现在时序图/事件表/时长聚里都会扭曲口径，
+    # 在取数处一次排除，让表格、时序图、失败/时长聚合共用同一份事件集。
+    _trace_ph = ",".join("?" * len(SYSTEM_TRACE_EVENT_TYPES))
+    _no_trace = f"event_type NOT IN ({_trace_ph})"
     if _repo_keys:
         _where_A = ("repo_key IN (" + ",".join("?" * len(_repo_keys)) +
-                    ") AND issue_id IS NOT NULL AND issue_id <> ''")
-        _params_A = tuple(_repo_keys)
+                    f") AND issue_id IS NOT NULL AND issue_id <> '' AND {_no_trace}")
+        _params_A = tuple(_repo_keys) + tuple(SYSTEM_TRACE_EVENT_TYPES)
     else:
-        _where_A = "issue_id IS NOT NULL AND issue_id <> ''"
-        _params_A = ()
+        _where_A = f"issue_id IS NOT NULL AND issue_id <> '' AND {_no_trace}"
+        _params_A = tuple(SYSTEM_TRACE_EVENT_TYPES)
     rows = runtime_public.query_events_any(_COLS_A, _where_A, _params_A, "created_at")
 
     # (issue_id, event_seq) → (task_id, runtime_id) 映射（原语内部承载 agent_tasks 查询）
@@ -1712,7 +1725,9 @@ def get_dashboard(owner: str, repo: str, user: dict = Depends(require_org_member
     # 不再被 official 映射一律覆盖成官方名。
     from src.api.skill_display import build_skill_display_map, resolve_node_skill_display
     _uid_ctx = user.get("id", "")
-    skill_display_map = build_skill_display_map(repo_key=repo_key, user_id=_uid_ctx)
+    # 与派发侧 resolve_skill_id 同口径：dashboard 展示场景节点时不含个人档（allow_user=False）。
+    skill_display_map = build_skill_display_map(repo_key=repo_key, user_id=_uid_ctx,
+                                                allow_user=False)
     for ag in agent_sessions:
         at = ag.get("agent_type", "")
         node = scene_by_agent.get(at)
@@ -1722,7 +1737,8 @@ def get_dashboard(owner: str, repo: str, user: dict = Depends(require_org_member
             if _sk:
                 _sid = node.get("skill_id") or 0
                 ag["skill_display_name"] = resolve_node_skill_display(
-                    _sk, _sid, skill_display_map, repo_key=repo_key, user_id=_uid_ctx)
+                    _sk, _sid, skill_display_map, repo_key=repo_key, user_id=_uid_ctx,
+                    allow_user=False)
             else:
                 ag["skill_display_name"] = ""
             ag["enabled_in_scene"] = node.get("enabled", True)

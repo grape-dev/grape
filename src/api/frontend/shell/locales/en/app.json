@@ -205,6 +205,10 @@
     "skip": "Skip",
     "link_platform_first": "Please link a code platform first",
     "beta_username_required": "Username is required",
+    "beta_username_not_found": "This platform account does not exist. Please check and try again.",
+    "beta_account_not_found": "The {{platform}} account does not exist. Please check and try again.",
+    "beta_account_checking": "Checking the account…",
+    "beta_account_check_unknown": "Unable to verify the account right now; you may still submit.",
     "beta_email_required": "Email is required",
     "beta_email_invalid": "Invalid email",
     "beta_select_identity": "Please select identity",
@@ -258,7 +262,7 @@
     "beta_form_basic_info": "Basic Info",
     "beta_form_platform": "Platform <span style=\"color:var(--r,#dc2828)\">*</span>",
     "beta_form_username": "Username <span style=\"color:var(--r,#dc2828)\">*</span>",
-    "beta_form_username_placeholder": "GitCode or GitHub username",
+    "beta_form_username_placeholder": "Username on the selected platform",
     "beta_form_email": "Email <span style=\"color:var(--r,#dc2828)\">*</span>",
     "beta_form_phone": "Phone",
     "beta_form_optional_lower": "optional",
@@ -357,6 +361,7 @@
     "beta_form_email_code": "Email verification code",
     "beta_form_email_code_placeholder": "Enter the code",
     "beta_form_send_code": "Send code",
+    "beta_form_sending": "Sending…",
     "beta_form_resend_code": "Resend in {n}s",
     "beta_form_code_sent": "Verification code sent, please check your inbox",
     "beta_form_send_code_failed": "Failed to send the code: ",
@@ -376,7 +381,9 @@
     "org_group": "Organization",
     "search_placeholder": "Search repositories",
     "no_match": "No matching repositories",
-    "org_project": "Organization project"
+    "org_project": "Organization project",
+    "provider_all": "All",
+    "search_clear": "Clear search"
   },
   "toast": {
     "theme_switched_default": "Switched to Default theme",
