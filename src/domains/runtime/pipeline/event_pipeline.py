@@ -86,7 +86,7 @@ _rt_db = _DomainDbProxy()
 
 from src.domains.runtime.vcs.adapter import normalize_event, get_event_header
 from src.domains.runtime.vcs.event_types import pr_update_triggers_subscription as _pr_update_triggers_subscription
-from src.api.routing import NON_ISSUE_EVENT_ROUTE, PR_DEFAULT_AGENT, ISSUE_EVENT_TYPES, PR_EVENT_TYPES
+from src.api.routing import NON_ISSUE_EVENT_ROUTE, PR_DEFAULT_AGENT, ISSUE_EVENT_TYPES, PR_EVENT_TYPES, ISSUE_CLOSED
 from src.api.event_store import get_issue_summary
 from src.kernel.session_manager import db, db_lock
 from src.kernel.token_service import is_auth_401_error
@@ -3600,6 +3600,41 @@ def _no_remote_online_engine_5294() -> bool:
         return False
 
 
+def _maybe_autoclose_issue_closed(repo_key: str, event_type: str, evt: dict,
+                                  issue_id: str) -> dict:
+    """Issue #6020：``issue_closed`` 的真实入口（单一接入点）。
+
+    canonical 归一后，close 统一为 ``issue_closed``；该事件既不在
+    ``_STAGE_EVENT_AGENT_MAP``（路由为空、会在 3.2 前 return），现网 L1 规则库也无
+    ``issue_closed/close`` 副作用，因此必须独立接入，不能依赖 L1/3.2 兜底。
+
+    仅在 ``issue_closed`` 且命中自动收口（含重复事件短路）时返回 ``handled=True``；
+    开关关闭 / 存在在跑节点或代码产物 / 非本事件类型一律 ``handled=False``，调用方
+    继续原有逻辑，行为与现状一致。
+    """
+    _out = {"enabled": False, "applied": False, "skip_existing_close": False,
+            "handled": False, "reason": ""}
+    if event_type != ISSUE_CLOSED:
+        _out["reason"] = "not_issue_closed"
+        return _out
+    _num = str(issue_id or "").lstrip("#")
+    if not is_actionable_issue_number(_num):
+        _out["reason"] = "invalid_issue"
+        return _out
+    try:
+        from src.domains.runtime.issue_closed_autoclose import (
+            handle_issue_closed_event)
+        result = handle_issue_closed_event(repo_key, native_issue_number(_num), evt)
+    except Exception as e:  # noqa: BLE001 - 自动收口失败降级为原逻辑，不阻塞事件
+        log.warning(f"Pipeline: issue_closed autoclose failed "
+                    f"{repo_key}/#{_num}: {e}")
+        _out["reason"] = "error"
+        return _out
+    _out.update(result or {})
+    _out["handled"] = bool(_out.get("skip_existing_close"))
+    return _out
+
+
 def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
                  repo_key_override: str = "", replay: bool = False,
                  self_loop_clear_bypass: dict = None) -> dict:
@@ -4221,6 +4256,23 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
         except Exception as _loop_e:
             log.warning(f"Pipeline: comment loop metadata check failed (allow-through): {_loop_e}")
 
+    # Issue #6020：issue_closed 的真实入口——必须在阶段路由早退（无路由）与 L1
+    # 规则库之外独立接入，否则「开关开启→自动收口」在真实事件路径不可达。
+    # 仅命中收口/重复事件时短路；开关关闭或存在在跑节点/代码产物时 handled=False，
+    # 继续后续 L1/路由逻辑，行为与现状一致。
+    if event_type == ISSUE_CLOSED:
+        _ac = _maybe_autoclose_issue_closed(repo_key, event_type, evt, _pre_issue_id)
+        if _ac.get("handled"):
+            log.info(f"Pipeline: issue_closed autoclose "
+                     f"{repo_key}/#{_pre_issue_id} reason={_ac.get('reason')} "
+                     f"(skip remaining pipeline)")
+            from src.api.event_store import append_skipped_event
+            append_skipped_event(repo_key, event_type,
+                                 f"issue_closed_autoclose:{_ac.get('reason')}",
+                                 issue_id=_pre_issue_id)
+            result["skipped"] = f"issue_closed_autoclose:{_ac.get('reason')}"
+            return result
+
     # 2.2 L1 事件准入过滤（Issue #49，可配置规则 event_action_filter）
     # 按 action + 操作者 + changes 判定：过滤无意义动作、edit 需 description 变更、PR update 按操作者、
     # close 副作用-only（执行关闭后短路不进入 agent）。
@@ -4254,20 +4306,8 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
                         _ce_id = (evt.get("payload", {}) or {}).get("object_attributes", {}) or {}
                         _ce_num = str(_ce_id.get("iid") or _ce_id.get("number") or "").lstrip("#")
                         if is_actionable_issue_number(_ce_num):
-                            _ce_int = native_issue_number(_ce_num)
-                            _auto_close = None
-                            try:
-                                from src.domains.runtime.issue_closed_autoclose import (
-                                    handle_issue_closed_event)
-                                _auto_close = handle_issue_closed_event(repo_key, _ce_int, evt)
-                            except Exception as _ac_e:
-                                log.warning(f"Pipeline L1 issue_closed autoclose failed: {_ac_e}")
-                            if _auto_close and _auto_close.get("skip_existing_close"):
-                                log.info(f"Pipeline (L1 side_effect): issue #{_ce_num} "
-                                         f"auto-close {_auto_close.get('reason')} (skip close_issue_tasks)")
-                            else:
-                                _ce_n = close_issue_tasks(repo_key, _ce_int)
-                                log.info(f"Pipeline (L1 side_effect): closed tasks for issue #{_ce_num} ({_ce_n} rows)")
+                            _ce_n = close_issue_tasks(repo_key, native_issue_number(_ce_num))
+                            log.info(f"Pipeline (L1 side_effect): closed tasks for issue #{_ce_num} ({_ce_n} rows)")
                     except Exception as _ce:
                         log.warning(f"Pipeline L1 side_effect close_issue_tasks failed: {_ce}")
                 else:
@@ -4520,25 +4560,9 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
                 _o3 = _p3.get("object_attributes", {}) or {}
                 _act3 = str(_o3.get("action", "") or "").lower()
                 _closed = _act3 in ("close", "closed") or str(_o3.get("state", "") or "").lower() == "closed"
-                # Issue #6020：GitHub 等平台把 close 归一为 issue_closed（payload 无
-                # object_attributes），同样要进入自动收口判定；既有 close_issue_tasks
-                # 仍只在 _closed 成立时执行，开关关闭时行为不变。
-                _is_closed_event = _closed or event_type == "issue_closed"
-                if _is_closed_event:
-                    _n3_int = native_issue_number(_num3)
-                    _auto_close = None
-                    try:
-                        from src.domains.runtime.issue_closed_autoclose import (
-                            handle_issue_closed_event)
-                        _auto_close = handle_issue_closed_event(repo_key, _n3_int, evt)
-                    except Exception as _ac_e:
-                        log.warning(f"Pipeline: issue_closed autoclose failed: {_ac_e}")
-                    if _auto_close and _auto_close.get("skip_existing_close"):
-                        log.info(f"Pipeline: issue closed -> auto-close "
-                                 f"#{_num3} {_auto_close.get('reason')} (skip close_issue_tasks)")
-                    elif _closed:
-                        _n3 = close_issue_tasks(repo_key, _n3_int)
-                        log.info(f"Pipeline: issue closed -> complete tasks #{_num3} ({_n3} rows)")
+                if _closed:
+                    _n3 = close_issue_tasks(repo_key, native_issue_number(_num3))
+                    log.info(f"Pipeline: issue closed -> complete tasks #{_num3} ({_n3} rows)")
                 elif event_type in ISSUE_EVENT_TYPES:
                     _asg3 = ""
                     try:

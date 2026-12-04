@@ -7,8 +7,10 @@
 触发来源与时间。
 
 边界（与既有逻辑严格解耦）：
-- 开关默认关闭 → 行为与现状完全一致（仍走 ``close_issue_tasks`` 转 pending_review）；
-- 开关开启但存在在跑节点或代码产物 → 跳过自动收口（仍走既有 close_issue_tasks）；
+- 开关默认关闭 → 行为与现状完全一致；
+- 开关开启但存在在跑节点或代码产物 → 跳过自动收口，继续原有流水线逻辑；
+- 仅 ``active`` / ``processing`` 的「处理中」卡片可取消；``pending_review`` /
+  ``failed`` / ``awaiting_input`` 属人工处置或失败待处置态，不自动收口；
 - 不改变 confirm-done / cancel 人工动作语义，也不改写 terminal-disposition 的
   「载体 PR 终态折叠 Issue」逻辑，仅复用其 ``record_disposition`` 留痕通道。
 
@@ -25,7 +27,12 @@ from src.kernel.issue_ident import native_issue_number
 
 AUTOCLOSE_COMPLETED_REASON = "issue_closed_autoclose"
 AUTOCLOSE_SOURCE = "issue_closed"
-DISPOSITION_ACTION = "close"
+# 留痕动作对齐「已取消」语义：terminal-disposition 的 ``close`` 专指
+# confirm_issue_done 收敛关闭，此处卡片被置 cancelled，不能复用 ``close`` 口径。
+DISPOSITION_ACTION = "auto_cancel"
+# 仅「处理中」僵尸卡片可自动取消；pending_review / failed / awaiting_input
+# 属人工处置或失败待处置态，不在本开关意图内（复用 RESUMABLE 会越权取消）。
+CANCELLABLE_ISSUE_STATUSES = ("active", "processing")
 
 _SWITCH_PREFIX = "issue-closed-autoclose:switch"
 _HANDLED_PREFIX = "issue-closed-autoclose:handled"
@@ -44,8 +51,11 @@ def _meta_get(key: str) -> str:
 
 
 def _meta_set(key: str, value: str) -> None:
-    from src.domains.mgmt.user.db import set_meta_value
+    """写入并回读自检：底层 set_meta_value 吞异常只告警，必须主动确认已落库。"""
+    from src.domains.mgmt.user.db import get_meta_value, set_meta_value
     set_meta_value(key, value)
+    if str(get_meta_value(key) or "").strip() != str(value).strip():
+        raise RuntimeError(f"issue-closed-autoclose: meta write not persisted ({key})")
 
 
 def _parse_switch(raw: str):
@@ -242,11 +252,10 @@ def check_eligibility(repo_key: str, issue_number):
 
     返回 ``(eligible: bool, reason: str)``。
     """
-    from src.api.pipeline_constants import RESUMABLE_ISSUE_STATUSES
     _status = _issue_status(repo_key, issue_number)
     if not _status:
         return False, "card_missing"
-    if _status not in RESUMABLE_ISSUE_STATUSES:
+    if _status not in CANCELLABLE_ISSUE_STATUSES:
         return False, f"status_{_status}"
     if has_active_pipeline_nodes(repo_key, issue_number):
         return False, "active_pipeline_node"
@@ -268,10 +277,9 @@ def _resolve_scene_id(repo_key: str, issue_number) -> str:
 
 def _cancel_card(repo_key: str, issue_number, event_key: str) -> int:
     """把卡片置「已取消」并留痕；返回受影响行数（幂等）。"""
-    from src.api.pipeline_constants import RESUMABLE_ISSUE_STATUSES
     from src.kernel.owner_db import db_pair
     _num = native_issue_number(issue_number)
-    _ph = ",".join("?" for _ in RESUMABLE_ISSUE_STATUSES)
+    _ph = ",".join("?" for _ in CANCELLABLE_ISSUE_STATUSES)
     db, lock = db_pair("runtime")
     with lock:
         c = db.cursor()
@@ -279,7 +287,7 @@ def _cancel_card(repo_key: str, issue_number, event_key: str) -> int:
             "UPDATE issue SET status='cancelled', completed_reason=?, "
             "completed_at=datetime('now') WHERE repo_key=? AND issue_number=? "
             f"AND status IN ({_ph})",
-            (AUTOCLOSE_COMPLETED_REASON, repo_key, _num, *RESUMABLE_ISSUE_STATUSES))
+            (AUTOCLOSE_COMPLETED_REASON, repo_key, _num, *CANCELLABLE_ISSUE_STATUSES))
         affected = c.rowcount or 0
         db.commit()
     if not affected:

@@ -8,7 +8,8 @@
 - `issue_closed` 事件到达时判定：无进行中流水线节点 **且** 无代码产物（分支/PR）才收口。
 - 收口动作：卡片置「已取消」，复用 terminal-disposition `record_disposition` 留痕触发来源与时间。
 - 事件唯一键幂等：重复事件短路，不重复变更或报错。
-- 开关关闭、存在在跑节点或代码产物时行为与现状完全一致（仍走既有 `close_issue_tasks`）。
+- 开关关闭、存在在跑节点或代码产物时行为与现状完全一致。
+- 仅 `active` / `processing` 的「处理中」卡片可自动取消，`pending_review` / `failed` 等人工处置态不越权收口。
 
 ## 非目标
 - 不改变 confirm-done / cancel 人工动作语义。

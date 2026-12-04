@@ -3,10 +3,10 @@
 ## 实现
 1. 新增 `src/domains/runtime/issue_closed_autoclose.py`
    - 开关解析：仓库级 meta 优先 → 场景级 meta → 默认关闭。
-   - 资格判定：`issue.status` 可取消、`agent_tasks` 无 `ACTIVE_TASK_STATUSES`、无 PR 事件/开发分支。
+   - 资格判定：`issue.status` ∈ {`active`,`processing`}、`agent_tasks` 无 `ACTIVE_TASK_STATUSES`、无 PR 事件/开发分支。
    - 收口：`status='cancelled'`，`completed_reason='issue_closed_autoclose'`，经 `terminal_disposition.record_disposition` 留痕。
    - 幂等：`issue-closed-autoclose:handled:<repo>:<issue>` 存事件唯一键，重复短路。
-2. 事件接入：`event_pipeline` 的 L1 close 副作用与 3.2 closed 兜底两处先调用自动收口；命中收口/重复时跳过 `close_issue_tasks`，否则维持原逻辑。
+2. 事件接入：`event_pipeline` 在阶段路由早退之前接入**单一真实入口**（canonical 归一后的 `issue_closed`；该事件无 L1 副作用规则、阶段矩阵也不路由）。命中收口/重复时短路；开关关闭或存在在跑节点/产物时继续原逻辑。
 3. 配置入口：`repos.py` 新增 GET/PUT `/{owner}/{repo}/issue-closed-autoclose`，支持仓库级与场景级开关。
 
 ## 风险控制
