@@ -409,9 +409,14 @@ def apply_a2a_sha_authority(repo_key: str, seq: int, agent_name: str,
             ext = evt.get("_env_extra")
             if not isinstance(ext, dict):
                 ext = {}
-            ext.setdefault("GRAPE_REVIEW_HEAD_SHA", fields["delivery_sha"])
+            # Issue #5931：权威 delivery_sha 可用时必须覆盖事件阶段由 webhook payload
+            # 推出的旧 head。旧实现用 setdefault，旧值已存在时永远不会被刷新，任务
+            # env 停留在上一轮已归档的 head（QA 在旧树上复跑）。
+            ext["GRAPE_REVIEW_HEAD_SHA"] = fields["delivery_sha"]
+            ext["GRAPE_REVIEW_HEAD_SHA_SOURCE"] = (
+                fields.get("delivery_sha_source") or "pulls.get:head.sha")
             if fields.get("delivery_ref"):
-                ext.setdefault("GRAPE_REVIEW_HEAD_REF", fields["delivery_ref"])
+                ext["GRAPE_REVIEW_HEAD_REF"] = fields["delivery_ref"]
             evt["_env_extra"] = ext
     if int(seq or 0) > 0:
         try:

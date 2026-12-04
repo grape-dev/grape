@@ -1248,7 +1248,7 @@ def _create_direct_task(repo_key, seq, agent_type, backend, skill_name,
             _snapshot_env.update(_ext_env)
         if repo_key:
             _snapshot_env.setdefault("REPO_KEY", repo_key)
-        _inject_issue_pr_env(_snapshot_env, evt, repo_key)
+        _inject_issue_pr_env(_snapshot_env, evt, repo_key, agent_type)
     except Exception as _env_e:  # noqa: BLE001 - 组装失败仍建任务（快照降级为空，不阻断派发）
         log.warning(f"create_direct_task: env snapshot assemble failed task={task_id}: {_env_e}")
         _snapshot_env = {}
@@ -1424,7 +1424,7 @@ def _create_failed_task(repo_key, seq, agent_type, backend, skill_name,
                                    workspace_strict=_ws_from_evt(evt) or "")
         if repo_key:
             env_extra.setdefault("REPO_KEY", repo_key)
-        _inject_issue_pr_env(env_extra, evt, repo_key)
+        _inject_issue_pr_env(env_extra, evt, repo_key, agent_type)
         # Issue #4087：事件携带 REPO_FULL_NAME 时来源为 invoked（build_task_env 默认
         # 只有 repo_key → fallback），让任务终态的身份来源可审计。
         _repository = evt.get("repository", "") or ""
@@ -1446,7 +1446,7 @@ def _create_failed_task(repo_key, seq, agent_type, backend, skill_name,
                 env_extra["REPO_KEY"] = repo_key
             if _resolved_account:
                 env_extra["ACCOUNT"] = _resolved_account
-            _inject_issue_pr_env(env_extra, evt, repo_key)
+            _inject_issue_pr_env(env_extra, evt, repo_key, agent_type)
         except Exception as _min_e:  # noqa: BLE001 - 降级再失败只丢扩展项
             log.warning(f"create_failed_task: degraded env snapshot failed seq={seq}: {_min_e}")
 
@@ -2179,7 +2179,8 @@ def _read_review_point_references(repo_key: str, issue_number) -> str:
         return ""
 
 
-def _inject_issue_pr_env(env_extra: dict, evt: dict, repo_key: str) -> None:
+def _inject_issue_pr_env(env_extra: dict, evt: dict, repo_key: str,
+                         agent_type: str = "") -> None:
     """Issue #528：ISSUE_NUMBER/PR_NUMBER 仅注入纯数字值。
 
     PR 订阅场景（PR 无关联 Issue）事件 issue_id 为伪 id（#pr_{PR号}_{scene_id}，
@@ -2259,12 +2260,57 @@ def _inject_issue_pr_env(env_extra: dict, evt: dict, repo_key: str) -> None:
         # Issue #4842：把被审 PR 的 head ref / head sha 注入任务 env。QA（及所有复核
         # 被审 PR 的 agent）物化会话 worktree 必须以该 sha 为检出锚点，不能只凭分支名
         # 复用落后本地 ref（旧树跑门禁会把未触碰文件报成 new finding）。
+        #
+        # Issue #5931：事件 payload 的 head 仅作**初值**。A2A 派发已把 pulls.get 解析的
+        # 权威 delivery_sha 合并进 env_extra 时，不得用滞后的 payload head 覆盖；PR 订阅
+        # 等未经过 A2A 派发的路径，检出方（inspector）在这里以 pulls.get:head.sha 为准。
         _head_sha = resolve_pr_head_sha(evt)
         _head_ref = resolve_pr_head_ref(evt)
-        if _head_sha:
-            env_extra["GRAPE_REVIEW_HEAD_SHA"] = _head_sha
-        if _head_ref:
-            env_extra["GRAPE_REVIEW_HEAD_REF"] = _head_ref
+        _existing_sha = str(env_extra.get("GRAPE_REVIEW_HEAD_SHA") or "").strip()
+        if _existing_sha:
+            env_extra.setdefault(
+                "GRAPE_REVIEW_HEAD_SHA_SOURCE",
+                str(env_extra.get("GRAPE_REVIEW_HEAD_SHA_SOURCE") or "pulls.get:head.sha"))
+            if _head_ref and not str(env_extra.get("GRAPE_REVIEW_HEAD_REF") or "").strip():
+                env_extra["GRAPE_REVIEW_HEAD_REF"] = _head_ref
+        else:
+            _inspector = False
+            try:
+                from src.domains.runtime.engine.repogit import is_inspector_agent
+                _inspector = bool(is_inspector_agent(agent_type))
+            except Exception:  # noqa: BLE001 - 判定失败按非 inspector，沿用 payload
+                _inspector = False
+            _live_sha = ""
+            _live_ref = ""
+            _head_source = "payload"
+            if _inspector:
+                try:
+                    from src.domains.runtime.engine.repogit import resolve_pr_head_from_api
+                    _live = resolve_pr_head_from_api(repo_key, _pr_num) or {}
+                    _live_sha = str(_live.get("sha") or "").strip()
+                    _live_ref = str(_live.get("ref") or "").strip()
+                    if _live_sha:
+                        _head_source = "pulls.get:head.sha"
+                    else:
+                        _reason = str(_live.get("reason") or "no_head_sha")
+                        _head_source = f"payload:degraded:{_reason}"
+                        log.warning(
+                            f"Pipeline env: PR #{_pr_num} live head unresolved "
+                            f"(issue=#{_issue_num or '-'} repo={repo_key}): {_reason}; "
+                            f"keep payload head {(_head_sha or '-')[:12]}")
+                except Exception as _he:  # noqa: BLE001 - 查询失败降级保留 payload 初值
+                    _head_source = f"payload:degraded:pr_query_failed: {_he}"
+                    log.warning(
+                        f"Pipeline env: PR #{_pr_num} live head query failed "
+                        f"(issue=#{_issue_num or '-'} repo={repo_key}): {_he}; "
+                        f"keep payload head {(_head_sha or '-')[:12]}")
+            _final_sha = _live_sha or _head_sha
+            _final_ref = _live_ref or _head_ref
+            if _final_sha:
+                env_extra["GRAPE_REVIEW_HEAD_SHA"] = _final_sha
+                env_extra["GRAPE_REVIEW_HEAD_SHA_SOURCE"] = _head_source
+            if _final_ref:
+                env_extra["GRAPE_REVIEW_HEAD_REF"] = _final_ref
     elif _is_pr_entity_event(_event_type, _payload):
         log.warning(f"Pipeline env: {_event_type or 'pr'} PR number parse failed "
                     f"(issue=#{_issue_num or '-'}, title={evt.get('title', '') or '-'})")
@@ -6428,7 +6474,7 @@ def _enqueue_pipeline_task(repo_key, seq, agent_type, backend, skill_name, evt,
     # Issue #573：BOT_USERNAME/AGENT_NAME 注入全部 devops agent（原仅 coding 注 BOT_USERNAME，
     # issue-runbook Step 4 机器人接管 assignee 拿不到值）；源/兜底见 _inject_bot_agent_env。
     _inject_bot_agent_env(env_extra, repo_key, agent_type)
-    _inject_issue_pr_env(env_extra, evt, repo_key)
+    _inject_issue_pr_env(env_extra, evt, repo_key, agent_type)
 
     # 方案 D 防御：有关联 Issue 时，Issue 级会话指针不得指向其他 Issue 的 workdir（防 cwd/session 错位回归）
     try:

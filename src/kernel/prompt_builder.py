@@ -1304,7 +1304,9 @@ def build_devops_agent_prompt(evt, history, oc_session_id, skills, feishu_ctx=No
                      "`python3 scripts/check-openapi-endpoints.py` + 相关 pytest；"
                      "`scripts/check-all.sh` 另含 i18n/CSS/密钥/危险 DDL/F811/前端棘轮等门禁"
                      "（且不含 make lint / check-arch.py），存在时应优先直接跑该脚本覆盖全量；\n")
-        parts.append("- 任务 env `GRAPE_REVIEW_HEAD_SHA` / `GRAPE_DELIVERY_SHA` 给出被审 ref；"
+        parts.append("- 任务 env `GRAPE_REVIEW_HEAD_SHA` / `GRAPE_DELIVERY_SHA` 给出被审 ref"
+                     "（来源见 `GRAPE_REVIEW_HEAD_SHA_SOURCE`：`pulls.get:head.sha` 为派发时"
+                     "权威解析；`payload:*` 表示未取到权威值、可能滞后，以 `pulls get` 为准）；"
                      "二者与 `pulls get` 的 head.sha 不一致时按显式失败上报，"
                      "不得静默沿用旧树；\n")
         # Issue #4842 J7：pulls get 抖动导致无法核验被审 head 时，必须显式标记未核验，

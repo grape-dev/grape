@@ -536,7 +536,7 @@ def _execute_agent_inner(repo_key: str, seq: int, agent_type: str,
             env_extra["GRAPE_WORKSPACE_STRICT"] = _ws_strict
     except Exception as _ws_e:
         log.debug(f"Exec agent: workspace_strict resolve failed: {_ws_e}")
-    _inject_issue_pr_env(env_extra, evt, repo_key)
+    _inject_issue_pr_env(env_extra, evt, repo_key, agent_type)
 
     # git worktree（coding/qa/sre，direct 模式；见 multi-issue-isolation-design.md §3.4.1）
     # P2（vcs-env-token-boundary-audit）：不再把 GIT_ASKPASS 路径注入 agent env——
