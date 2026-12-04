@@ -289,6 +289,13 @@ jobs:
         # 没有 CI 入口时，过滤退化为「一律拦截」或「一律放行」都照样全绿。
         run: |
           python -m pytest -q tests/runtime/test_issue_5326_broadcast_enabled.py
+      - name: Explicit engine set claim admission regression (issue #5978)
+        # 关闭广播后「显式圈定集合」仍可认领的准入面（与 #5326 相反方向的同一开关）。
+        # 断言全是静默放行/静默拦截：判据退化为「一律拒绝」或「空集合也算显式」照样全绿，
+        # 因此本套件必须在 CI 有入口——尤其是 pool_explicit=1 但 pool_engine_ids 为空
+        # 的任务不得被关闭广播的引擎认领（F1 复审项）与 auto 来源不计显式（F4 复审项）。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_5978_pool_explicit.py
       - name: Prod hotfix backport regression (issues cache, health cache, detail narrowing, template precheck)
         # 生产热修上收（2026-11-27）：四条止血/性能改动此前只在部署树里，仓库无任何
         # commit 也没有 CI 入口。本步骤守住四个不变量：

@@ -14316,3 +14316,19 @@ register_migration(
     fn=_fn_chat_plugins_columns,
     post_check=_post_chat_plugins_columns,
 )
+
+# ===== Issue #5978：agent_tasks.pool_explicit（显式引擎集合标记，202612040002）=====
+# 派发侧把「场景/节点显式圈定的引擎实例集合」与「无约束广播」显式区分：explicit=1
+# 的任务在 broadcast_enabled=0 时仍可被集合内引擎认领；0=广播/自动选择，保持 #5326。
+# 存量行默认 0（零行为变化）。补列 SQL 住属主域 runtime/migrations，这里只做登记接线。
+from src.domains.runtime.migrations.pool_explicit_column import (  # noqa: E402
+    add_pool_explicit_column as _fn_pool_explicit_column,
+    verify_pool_explicit_column as _post_pool_explicit_column,
+)
+register_migration(
+    version="202612040002",
+    name="issue5978-pool-explicit-column",
+    kind="safe",
+    domains=("runtime",),
+    fn=_fn_pool_explicit_column,
+    post_check=_post_pool_explicit_column,)

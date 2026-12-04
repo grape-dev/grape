@@ -1347,6 +1347,44 @@ POOL_SOURCE_AUTO = "auto"
 POOL_SOURCE_DIRECTED = "directed"
 POOL_SOURCE_SCENE_MISSING = "scene_missing"
 
+# Issue #5978：显式引擎集合标记的单一推导点（agent_tasks.pool_explicit）。
+# 「显式」= 用户/场景显式圈定的引擎实例集合（场景节点绑定、engine_config.runtime_id
+# 定向、Chat 指定引擎）；「非显式」= 无约束广播（pool_engine_ids 为空）或系统自动选择
+# （source=auto，例如智能推荐的 opencode 限定）。认领侧 broadcast_enabled=0 时只放行
+# 显式集合，因此判定不能靠「pool_engine_ids 非空」猜（标签广播也可能非空）。
+POOL_EXPLICIT_SOURCES = (POOL_SOURCE_SCENE, POOL_SOURCE_DIRECTED)
+
+
+def resolve_pool_explicit(pool_engine_ids, pool_engine_source: str = "",
+                          scene_id: str = "", hint: int | None = None) -> int:
+    """Issue #5978：推导 agent_tasks.pool_explicit（1=显式集合 / 0=广播或自动选择）。
+
+    - 调用方已知语义（场景池门禁产出 / 显式定向）→ 直接传 ``hint``；
+    - 否则按来源判：source ∈ {scene, directed} → 1；
+    - 来源非显式（``auto`` 自动选择 / ``scene_missing`` 场景未登记）→ 0，
+      **即使带了 scene_id**（复审 F4：来源优先，显式来源早退，scene_id 只是
+      「门禁未标来源」时的兼容兜底）；
+    - 兼容门禁未标记来源的派发路径：带 ``scene_id`` 且池非空 → 该池只可能来自场景
+      绑定（``get_scene_pool_engine_ids`` 只读场景 node 绑定）→ 1；
+    - 其余（selector 池 / 空池）→ 0。
+    """
+    if hint is not None:
+        return 1 if int(hint) else 0
+    _ids = (pool_engine_ids or "").strip() if isinstance(pool_engine_ids, str) else (
+        "1" if pool_engine_ids else "")
+    if not _ids or _ids == "[]":
+        return 0
+    _src = (pool_engine_source or "").strip()
+    if _src in POOL_EXPLICIT_SOURCES:
+        return 1
+    if _src:
+        # 来源已明确且非显式（auto / scene_missing / selector）→ 不是用户圈定集合，
+        # 不能再被 scene_id 兜底改判（auto+scene 实测曾被判成 1，与自述相反）。
+        return 0
+    if scene_id:
+        return 1
+    return 0
+
 # Issue #3790：scene_missing 告警收敛窗口（秒）+ 状态上限。
 # 生产实测未登记场景每小时 22 条无结构 WARNING（custom-ac64212e / grape-skill-dev /
 # grape_loop 三个场景），按 (repo_key, scene_id, agent_type) 合并为「每窗口 1 行 + 计数」。

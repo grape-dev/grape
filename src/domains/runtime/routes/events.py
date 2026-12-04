@@ -1852,14 +1852,24 @@ def _enqueue_task_verified(seq: int, **enqueue_kwargs) -> str:
 def _build_enqueue_kwargs(old: dict, *, runtime_id: int, cwd: str, env_extra,
                           issue_session_id: str, plugin: bool,
                           pool_agent_type=None, pool_engine_ids: str = "",
-                          pool_selector: str = "") -> dict:
+                          pool_selector: str = "", pool_explicit=None) -> dict:
     """Issue #2547（QA 复审判断项）：local_only 同机重试与终态重建两处
     _enqueue_task_verified 调用点共享的快照入队字段组装（约 15 字段 Data Clump
     收敛为单一来源）。语义与源线一致：pool_tag 绑定 plugin 模式；pool_agent_type
     缺省跟随 pool_tag，显式空串表示不传池路由。
     [Issue #1208 补漏 2026-11-18] pool_selector/pool_engine_source 随旧任务快照
-    透传——selector/uid 池场景重派后退化为广播抢单会失去圈池语义（见调用点注释）。"""
+    透传——selector/uid 池场景重派后退化为广播抢单会失去圈池语义（见调用点注释）。
+    Issue #5978：pool_explicit 默认沿用旧任务标记（重派不回落为广播）；终态重建按场景
+    重读出新池时由调用方显式传 1（场景绑定 = 显式集合）。"""
     _pool_tag = (old.get("agent_type") or "") if plugin else ""
+    _pool_exp = pool_explicit if pool_explicit is not None else old.get("pool_explicit")
+    if _pool_exp is None:
+        # 未迁移旧库无该列 → 按来源推导（scene/directed → 1），不猜「非空即显式」
+        try:
+            from src.domains.runtime.engine.engine_select import resolve_pool_explicit as _rpe_ev
+            _pool_exp = _rpe_ev(pool_engine_ids, old.get("pool_engine_source") or "")
+        except Exception:
+            _pool_exp = 0
     return dict(
         agent_session_id=old.get("agent_session_id") or "",
         runtime_id=runtime_id,
@@ -1889,6 +1899,8 @@ def _build_enqueue_kwargs(old: dict, *, runtime_id: int, cwd: str, env_extra,
         pool_engine_ids=pool_engine_ids,
         pool_selector=pool_selector,
         pool_engine_source=old.get("pool_engine_source") or "",
+        # Issue #5978：重派沿用原显式集合标记（不回落为广播）
+        pool_explicit=_pool_exp,
     )
 
 def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
@@ -2789,7 +2801,9 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
                         old, runtime_id=_rid, cwd=_cwd, env_extra=_rebuild_env,
                         issue_session_id=_sid, plugin=is_plugin_mode(),
                         pool_engine_ids=_pool_ids_253,
-                        pool_selector=_rp_sel_253))
+                        pool_selector=_rp_sel_253,
+                        # Issue #5978：场景现读的新池（authoritative）即显式集合
+                        pool_explicit=(1 if (_pool_253_authoritative and _pool_ids_253) else None)))
                 # Issue #2547 QA Spec-2：出口防御守卫——收口被旁路/契约破坏（返回空）
                 # 直落出口时，先于 reset_event_terminal 与幂等时间戳触发 500，事件保持
                 # 原终态语义，不再产生「悬挂 running + 500」。

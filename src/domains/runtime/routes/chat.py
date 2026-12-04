@@ -1125,7 +1125,9 @@ async def send_message_stream(body: ChatMessage, user: dict = Depends(require_no
                     account=user.get("username") or "", user_id=user["id"],
                     user_gitcode_token="",  # Issue #344: no plaintext token in task payload
                     # Issue #4742：pool 绑定与 /send 同款（source=auto）→ 纳入 #253 收敛
+                    # Issue #5978：Chat 指定引擎 = 用户显式圈定的单实例集合 → explicit=1
                     pool_engine_ids=json.dumps([runtime_id]), pool_engine_source="auto",
+                    pool_explicit=1,
                     env_extra={**chat_session_env_extra(
                                   user["id"], conv_id, repo_key, runtime_id=runtime_id,
                                   issue_number=(conv or {}).get("issue_number") or ""),
@@ -1455,7 +1457,9 @@ def _enqueue_chat(user, conv_id, message, repo_key, skill_name, skill_id, gitcod
         repo_gitcode_token="",  # Issue #344: no plaintext token in task payload
         # Issue #4742：入队补 pool 绑定（source=auto，系统解析选择）→ 纳入
         # _check_stale_queued_tasks（#253）既有收敛，queued 有上界；不另设阈值。
+        # Issue #5978：Chat 指定引擎 = 用户显式圈定的单实例集合 → explicit=1
         pool_engine_ids=json.dumps([runtime_id]), pool_engine_source="auto",
+        pool_explicit=1,
         env_extra={**chat_session_env_extra(
                       user["id"], conv_id, repo_key, runtime_id=runtime_id,
                       issue_number=(conv or {}).get("issue_number") or ""),

@@ -264,6 +264,7 @@ def _enqueue_via_pipeline(repo_key, seq, agent_type, skill_name, evt,
         _pool_eids = ""
         _pool_sel_a2a = ""
         _pool_src_a2a = ""
+        _pool_exp_a2a = 0
         _scene_uid = 0
         _scene_id = ""
         if is_plugin_mode():
@@ -297,6 +298,8 @@ def _enqueue_via_pipeline(repo_key, seq, agent_type, skill_name, evt,
                 elif _gm_a2a == "pool":
                     _pool_eids = _gp_a2a["pool_engine_ids"]
                     _pool_src_a2a = _gp_a2a.get("pool_engine_source", "") or ""
+                    # Issue #5978：门禁非空池 = 显式圈定的实例集合
+                    _pool_exp_a2a = int(_gp_a2a.get("pool_explicit", 0) or 0)
                     _gate_resolved = True
                 elif _gf_a2a:
                     log.warning(f"Pipeline emit: scene={_scene_id} agent={agent_type} "
@@ -311,6 +314,12 @@ def _enqueue_via_pipeline(repo_key, seq, agent_type, skill_name, evt,
                 _pool_eids = get_scene_pool_engine_ids(
                     _scene_id, agent_type, repo_key=repo_key, user_id=_scene_uid,
                     issue_creator=evt.get("actor", ""))
+                # Issue #5978：回落解析出的非空池同样是场景显式绑定
+                try:
+                    from src.domains.runtime.engine.engine_select import resolve_pool_explicit as _rpe_pe
+                    _pool_exp_a2a = _rpe_pe(_pool_eids, "", scene_id=_scene_id)
+                except Exception:
+                    _pool_exp_a2a = 0
             if _pool_eids is None:
                 # 方案A：场景绑定的引擎全部离线/失联 → 不入队，明确报错
                 log.warning(f"Pipeline emit: scene={_scene_id} agent={agent_type} engines all offline (Issue #259)")
@@ -327,6 +336,7 @@ def _enqueue_via_pipeline(repo_key, seq, agent_type, skill_name, evt,
             pool_engine_ids=_pool_eids, user_id=_scene_uid if is_plugin_mode() else 0,
             pool_selector=_pool_sel_a2a, pool_engine_source=_pool_src_a2a,
             scene_id=_scene_id if is_plugin_mode() else "",
+            pool_explicit=_pool_exp_a2a,
         )
         return {"task_id": "enqueued"}
     except Exception as e:

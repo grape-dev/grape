@@ -652,7 +652,8 @@ def _fail_task_chat_unclaimed(c, task_id: str, runtime_id: int, reason: str,
         except Exception:
             pass
 def _fail_task_pool_unreachable(c, task_id: str, engine_ids: list, pool_tag: str = "",
-                                repo_key: str = "", task_user_id: int = 0, note: str = ""):
+                                repo_key: str = "", task_user_id: int = 0, note: str = "",
+                                explicit: bool = False):
     """Issue #253 改动2：绑定引擎全部物理不可达 → 任务诚实失败（宁失败，不跑飞）。
 
     claim / claim_by_tag 认领时发现 pool_engine_ids 内引擎全部不可达（离线/心跳过期/
@@ -681,7 +682,11 @@ def _fail_task_pool_unreachable(c, task_id: str, engine_ids: list, pool_tag: str
         _parts.append(f"未归类（{', '.join(_buckets['unclassified'])}）")
     _reason_detail = '；'.join(_parts) or '未知原因'
     _now = datetime.now(timezone.utc).isoformat()
-    _reason = (f"绑定的 {len(engine_ids)} 台引擎全部不可达，任务停止派发"
+    # Issue #5978：显式集合失败的文案指向「指定引擎集合不可用」，
+    # 与 #5935 判死归因口径对齐（不表述为「池内空闲但无 claimer」）。
+    _lead = (f"指定引擎集合（{len(engine_ids)} 台）全部不可用"
+             if explicit else f"绑定的 {len(engine_ids)} 台引擎全部不可达")
+    _reason = (f"{_lead}，任务停止派发"
                f"{'，标签=' + pool_tag if pool_tag else ''}：{_reason_detail}（Issue #253）")
     if note:
         _reason += f"；{note}"
@@ -752,7 +757,8 @@ _UNCLAIMED_REASON_TEXT = {
 
 def _fail_task_pool_unclaimed(c, task_id: str, engine_ids: list, pool_tag: str = "",
                               waited_seconds: int = 0, note: str = "",
-                              repo_key: str = "", task_user_id: int = 0):
+                              repo_key: str = "", task_user_id: int = 0,
+                              explicit: bool = False):
     """Issue #1487/#3635：池内引擎可达但超过硬窗口仍无人认领 → 诚实失败。
 
     与 _fail_task_pool_unreachable 的区别：**引擎是好的**，只是没有引擎来领
@@ -774,7 +780,12 @@ def _fail_task_pool_unclaimed(c, task_id: str, engine_ids: list, pool_tag: str =
     _bucket = _classify_unclaimed_reason(c, engine_ids, pool_tag,
                                          repo_key=repo_key, task_user_id=task_user_id)
     _bucket_text = _UNCLAIMED_REASON_TEXT.get(_bucket, _bucket)
-    _reason = (f"绑定的 {len(engine_ids)} 台引擎（{_label}）在 {waited_seconds}s 内未被认领，"
+    if explicit and _bucket == "unclaimed":
+        # Issue #5978：显式集合任务的判死归因口径（#5935）——指向集合，不表述为池内广播
+        _bucket_text = "指定引擎集合内引擎空闲但无 claimer 认领（unclaimed）"
+    _lead = (f"指定引擎集合（{len(engine_ids)} 台）" if explicit
+             else f"绑定的 {len(engine_ids)} 台引擎")
+    _reason = (f"{_lead}（{_label}）在 {waited_seconds}s 内未被认领，"
                f"原因={_bucket_text}，任务停止派发"
                f"{'，标签=' + pool_tag if pool_tag else ''}（Issue #3635 排队超时安全网）")
     if note:
@@ -784,7 +795,8 @@ def _fail_task_pool_unclaimed(c, task_id: str, engine_ids: list, pool_tag: str =
                                    f"within {waited_seconds}s ({_bucket}, Issue #1487)")
 
 
-def _fail_task_pool_unhealthy(c, task_id: str, engine_ids: list, waited_seconds: int):
+def _fail_task_pool_unhealthy(c, task_id: str, engine_ids: list, waited_seconds: int,
+                              explicit: bool = False):
     """Issue #253 改动3（方案 A）：绑定引擎物理可达但健康分不足 → 限时等待超时后诚实失败。
 
     _check_stale_queued_tasks 在 120s 窗口耗尽时调用。替代原"无限等待"死区
@@ -804,7 +816,10 @@ def _fail_task_pool_unhealthy(c, task_id: str, engine_ids: list, waited_seconds:
         pass
     _now = datetime.now(timezone.utc).isoformat()
     _name_str = ', '.join(_names) or ', '.join(str(x) for x in engine_ids)
-    _reason = (f"绑定的 {len(engine_ids)} 台引擎（{_name_str}）在线但健康分不足，"
+    # Issue #5978：显式集合失败的文案指向「指定引擎集合不可用」（与 #5935 判死归因对齐）
+    _lead = (f"指定引擎集合（{len(engine_ids)} 台）不可用"
+             if explicit else f"绑定的 {len(engine_ids)} 台引擎")
+    _reason = (f"{_lead}（{_name_str}）在线但健康分不足，"
                f"等待 {waited_seconds}s 未恢复，任务停止派发（Issue #253）")
     try:
         c.execute(
@@ -1117,7 +1132,7 @@ _TASK_COLUMNS = (
     "env_extra, skill_files, server_url, issue_session_id, project_info_files, project_info_meta, "
     "knowledge_files, project_info_file_urls, knowledge_file_urls, attempts, pool_agent_type, affinity_runtime_id, pool_tag, pool_engine_ids, "
     "pool_engine_uids, pool_selector, engine_uid, engine_name_snapshot, "
-    "pool_engine_source, engine_priorities, "
+    "pool_engine_source, pool_explicit, engine_priorities, "
     "status, stream_ended, self_reported, pending_since, "
     "exit_code, result_text, errors, stderr, "
     "usage_json, started_at, completed_at, created_at, "
@@ -2514,7 +2529,7 @@ def enqueue_task(*, agent_session_id, runtime_id, prompt, cwd="",
                  project_info_file_urls=None, knowledge_file_urls=None,
                  pool_agent_type="", affinity_runtime_id=0, pool_tag="", pool_engine_ids="",
                  pool_engine_source="", pool_selector="", engine_priorities="",
-                 allow_user=True):
+                 pool_explicit=None, allow_user=True):
     """业务层入队：确定路由（D3）+ 快照 + 技能打包 + 凭据注入。返回 task_id。
 
     引擎池（agent-cluster-design.md §4.1/§4.2）：runtime_id=0 + pool_agent_type 非空
@@ -2560,6 +2575,15 @@ def enqueue_task(*, agent_session_id, runtime_id, prompt, cwd="",
                     "pool_engine_ids resolved to an empty engine list (source="
                     f"{pool_engine_source or 'scene'}, agent={pool_agent_type}); refusing enqueue "
                     "to avoid silent global-pool fallback (Issue #653)")
+    # Issue #5978：显式引擎集合标记——broadcast_enabled=0 的引擎只可认领 explicit=1 的
+    # 集合任务。调用方未显式传时按来源推导（scene/directed → 1；auto/空池 → 0），
+    # 推导单点在 engine_select.resolve_pool_explicit，避免各入队入口各写一套。
+    try:
+        from src.domains.runtime.engine.engine_select import resolve_pool_explicit as _rpe_5978
+        pool_explicit = _rpe_5978(pool_engine_ids, pool_engine_source, hint=pool_explicit)
+    except Exception as _rpe_e:
+        log.warning(f"enqueue_task: resolve pool_explicit failed, default 0: {_rpe_e}")
+        pool_explicit = 0
     from src.domains.runtime.engine.run_identity import new_unique_task_id
     task_id = new_unique_task_id()
     # 双池互斥（Issue #1208 补漏，2026-11-18）：selector 与 id/uid 池三列语义互斥，但重派
@@ -2828,6 +2852,8 @@ def enqueue_task(*, agent_session_id, runtime_id, prompt, cwd="",
                 # 未迁移旧库（无列）经 _avail 过滤自然降级）
                 "pool_selector": pool_selector or "",
                 "pool_engine_source": pool_engine_source or "",
+                # Issue #5978：显式集合标记（0=广播/自动选择；列缺失时 _avail 过滤自动跳过）
+                "pool_explicit": int(pool_explicit or 0),
                 "engine_priorities": engine_priorities or "",
                 "status": "queued", "exit_code": None, "result_text": "",
                 "errors": (json.dumps([_token_diag], ensure_ascii=False)
@@ -3050,6 +3076,24 @@ def claim(runtime_id, expected_task_id=None, expected_event_seq=None, determinis
             # （expected_task_id）是许可链对号入座、不是广播抢单，仍按池骨架匹配
             # （复审 F2：与端点 description/PR 自述「bound/directed 不受影响」一致）。
             _allow_broadcast = _runtime_broadcast_enabled(c, runtime_id)
+            # Issue #5978：广播关闭时，除定向任务外还放行「显式圈定集合」任务
+            # （pool_explicit=1 且本引擎在 pool_engine_ids 内）。纯广播（explicit=0）
+            # 与 #5326 一致，仍不认领。列缺失（未迁移旧库）→ 保持 #5326 现状。
+            _has_pool_explicit = "pool_explicit" in _table_columns("agent_tasks")
+            if _allow_broadcast:
+                _pool_where_claim = "runtime_id=0 AND pool_agent_type != ''"
+            elif _has_pool_explicit:
+                # Issue #5978 复审 F1：「显式」必须与「集合非空」同时成立。a2a 定向远端
+                # 入队（a2a_dispatch 远端分支）只落标记不落池；该任务一旦被 dispatched
+                # 超时回收（下方 _pool_fill 会把 runtime_id 归零并回填 pool_tag/
+                # pool_agent_type），就是「显式但无集合」——成员校验（_pe_row 为空直接
+                # 跳过）对它失效，等于让关闭广播的引擎重新拿到无约束认领面，比 #5326 更宽。
+                # 空集合（'' / NULL）一律不认领，回落 #5326 的「回收定向任务无人认领」现状。
+                _pool_where_claim = ("runtime_id=0 AND pool_agent_type != '' "
+                                     "AND pool_explicit=1 "
+                                     "AND COALESCE(pool_engine_ids,'') != ''")
+            else:
+                _pool_where_claim = ""
             if expected_task_id is not None or _allow_broadcast:
                 _pool_match_sql = "(runtime_id=? OR (runtime_id=0 AND pool_agent_type != ''))"
             else:
@@ -3220,10 +3264,10 @@ def claim(runtime_id, expected_task_id=None, expected_event_seq=None, determinis
                     _is_plugin = is_plugin_mode()
                 except Exception:
                     pass
-                if not _is_plugin and not deterministic_only and _allow_broadcast:
+                if not _is_plugin and not deterministic_only and _pool_where_claim:
                     c.execute(f"""
                         SELECT id FROM agent_tasks
-                        WHERE runtime_id=0 AND pool_agent_type != '' AND status='queued'
+                        WHERE {_pool_where_claim} AND status='queued'
                           AND {_session_serial_guard_sql('agent_tasks', 'a2')}
                         ORDER BY created_at ASC LIMIT 1
                     """)
@@ -3313,10 +3357,10 @@ def claim(runtime_id, expected_task_id=None, expected_event_seq=None, determinis
                         _is_plugin = is_plugin_mode()
                     except Exception:
                         pass
-                    if not _is_plugin and not deterministic_only and _allow_broadcast:
+                    if not _is_plugin and not deterministic_only and _pool_where_claim:
                         c.execute(
                             f"SELECT id FROM agent_tasks "
-                            f"WHERE runtime_id=0 AND pool_agent_type != '' AND status='queued' "
+                            f"WHERE {_pool_where_claim} AND status='queued' "
                             f"AND id NOT IN ({_tried_str}) "
                             f"AND {_session_serial_guard_sql('agent_tasks', 'a2')} "
                             f"ORDER BY created_at ASC LIMIT 1"
@@ -3920,7 +3964,8 @@ def _claim_candidate_sql(tag: str, scope: str, owner_id: str, owner_name: str, c
 
 
 def _claim_candidates_fifo(cursor, tag: str, scope: str, owner_id: str, owner_name: str,
-                           ph_guard_t: str, limit: int, uid_hint: int = 0) -> list:
+                           ph_guard_t: str, limit: int, uid_hint: int = 0,
+                           extra_where: str = "") -> list:
     """锁外枚举可认领候选（FIFO），按顺序返回最多 ``limit`` 个 id。
 
     2026-11-30：原来候选是「锁内 while 循环 + 相关子查询 NOT EXISTS + id NOT IN(已试过)」，
@@ -3933,7 +3978,7 @@ def _claim_candidates_fifo(cursor, tag: str, scope: str, owner_id: str, owner_na
     _tag_match = ("(t.pool_tag!='' AND t.runtime_id=0)" if tag == "all"
                   else "(t.pool_tag=? AND t.runtime_id=0)")
     params: list = [] if tag == "all" else [tag]
-    where = f"{_tag_match} AND t.status='queued'{ph_guard_t}"
+    where = f"{_tag_match} AND t.status='queued'{ph_guard_t}{extra_where or ''}"
     if scope == "repo":
         params.extend([owner_id, f"gitcode:{owner_id}", f"github:{owner_id}"])
         where += " AND (t.repo_key=? OR t.repo_key=? OR t.repo_key=?)"
@@ -4068,12 +4113,22 @@ def _claim_by_tag_plan(tag: str, runtime_id: int, allow_queue: bool, expected_ta
     _cols_cached = _table_columns_if_cached("agent_tasks")
     if _cols_cached is not None:
         _has_event_type = "event_type" in _cols_cached
+        _has_pool_explicit = "pool_explicit" in _cols_cached
     else:
         with db_lock:
-            _has_event_type = "event_type" in _table_columns("agent_tasks")
+            _task_cols = _table_columns("agent_tasks")
+        _has_event_type = "event_type" in _task_cols
+        _has_pool_explicit = "pool_explicit" in _task_cols
+    # Issue #5978：广播关闭时，候选枚举只保留「显式圈定集合」任务（pool_explicit=1），
+    # 纯广播任务（explicit=0）与 #5326 一致不认领；列缺失（未迁移旧库）→ 保持 #5326。
+    # 复审 F1：显式标记必须与「集合非空」同时成立——标记可在无集合时置 1（a2a 定向
+    # 远端入队只传标记不传池，回收后 runtime_id 归零 + 回填 pool_tag），空集合的
+    # 「显式」就是无约束广播，与 claim 侧同一把尺子（同收窄，不靠报错兜底）。
+    _explicit_only = (not _broadcast_enabled) and _has_pool_explicit
     plan = {"scope": scope, "owner_id": owner_id, "owner_name": owner_name, "uid": _uid,
             "has_event_type": _has_event_type, "candidates": None,
-            "broadcast_enabled": _broadcast_enabled}
+            "broadcast_enabled": _broadcast_enabled,
+            "explicit_only": _explicit_only}
     if expected_task_id is not None:
         return plan
     from src.domains.runtime.engine.takeover_window import PLACEHOLDER_EVENT_TYPE as _PET
@@ -4081,7 +4136,10 @@ def _claim_by_tag_plan(tag: str, runtime_id: int, allow_queue: bool, expected_ta
         f" AND COALESCE(t.event_type,'') <> '{_PET}'")
     with _rt_read_ctx() as c:
         plan["candidates"] = _claim_candidates_fifo(
-            c, tag, scope, owner_id, owner_name, _ph, _CLAIM_CANDIDATE_LIMIT, uid_hint=_uid)
+            c, tag, scope, owner_id, owner_name, _ph, _CLAIM_CANDIDATE_LIMIT, uid_hint=_uid,
+            # 复审 F1：显式标记 + 集合非空缺一不可（空集合 = 无约束广播，见上方注释）。
+            extra_where=(" AND t.pool_explicit=1 AND COALESCE(t.pool_engine_ids,'') != ''"
+                         if _explicit_only else ""))
     _prefetch_placeholder_stages(plan["candidates"], allow_queue)
     return plan
 
@@ -4198,9 +4256,13 @@ def claim_by_tag(tag: str, runtime_id: int, expected_task_id=None, expected_even
     _has_event_type = _plan["has_event_type"]
     _candidate_ids = _plan["candidates"]
     # Issue #5326：引擎级广播开关（fail-open，已在 _claim_by_tag_plan 的锁外游标内读到）。
-    # 关闭后不认领广播池任务；显式 bound claim（expected_task_id）是许可链对号入座，
+    # 关闭后不认领纯广播池任务；显式 bound claim（expected_task_id）是许可链对号入座，
     # 不属于广播抢单 → 不受开关影响（复审 F2：与端点 description/PR 自述一致）。
-    if expected_task_id is None and not _plan.get("broadcast_enabled", True):
+    # Issue #5978：显式圈定集合任务（pool_explicit=1）不受开关限制——候选枚举已按
+    # explicit_only 收窄，锁内仍逐任务校验「本引擎 ∈ pool_engine_ids」。列缺失的旧库
+    # 无法区分显式/广播 → 保持 #5326 的整段跳过语义。
+    if (expected_task_id is None and not _plan.get("broadcast_enabled", True)
+            and not _plan.get("explicit_only")):
         log.info(f"claim_by_tag: engine {runtime_id} broadcast disabled, skip pool claim")
         return None
     _ph_guard_t = "" if (allow_queue or not _has_event_type) else (
@@ -9864,12 +9926,17 @@ def _check_stale_queued_tasks():
             c = _rt_db.cursor()
             # 旧库/精简测试 schema 可能尚无 serial_wait_since：缺列时按空串取，基线回退
             # created_at（生产库由迁移 202611260017 补列后走专用列）。
+            # Issue #5978 复审 Optional：列集合取一次复用（_table_columns 有进程内缓存，
+            # 但两次调用仍是两次字典/锁路径）。
+            _cols_5978 = _table_columns("agent_tasks")
             _serial_sel = ("serial_wait_since"
-                           if "serial_wait_since" in _table_columns("agent_tasks") else "''")
+                           if "serial_wait_since" in _cols_5978 else "''")
+            # Issue #5978：显式集合标记（列缺失的旧库按 0=广播处理，保持 #5326 文案）
+            _exp_sel = ("pool_explicit" if "pool_explicit" in _cols_5978 else "0")
             # 查询超时的 queued 任务（带 pool_engine_ids 限定）
             c.execute(
                 "SELECT id, pool_engine_ids, pool_tag, repo_key, user_id, created_at, "
-                f"{_serial_sel} FROM agent_tasks "
+                f"{_serial_sel}, {_exp_sel} FROM agent_tasks "
                 "WHERE status='queued' AND pool_engine_ids!='' AND pool_engine_ids IS NOT NULL "
                 "AND created_at <= ?",
                 (cutoff,))
@@ -10014,7 +10081,7 @@ def _check_stale_queued_tasks():
             if not stale_tasks:
                 return
             for (tid, peids, task_tag, task_repo, task_uid,
-                 task_created, task_serial) in stale_tasks:
+                 task_created, task_serial, task_exp) in stale_tasks:
                 # Issue #3635：判死前先核查同会话串行占槽。同 issue_session 已有
                 # dispatched/running 兄弟 → 排队合法，本轮跳过并重置计时基线。
                 # 查询异常（None）→ 本轮跳过判死（fail-closed 于误杀）。
@@ -10044,7 +10111,7 @@ def _check_stale_queued_tasks():
                         _fail_task_pool_unreachable(
                             c, tid, _engine_ids, task_tag or "",
                             repo_key=task_repo or "", task_user_id=task_uid or 0,
-                            note="健康分达标但物理不可达")
+                            note="健康分达标但物理不可达", explicit=bool(task_exp))
                         continue
                     if not _hard_expired:
                         continue  # 正常等待：健康且可达，等引擎领取
@@ -10068,7 +10135,8 @@ def _check_stale_queued_tasks():
                                               waited_seconds=_STALE_QUEUED_HARD_THRESHOLD,
                                               repo_key=task_repo or "",
                                               task_user_id=task_uid or 0,
-                                              note=_note)
+                                              note=_note,
+                                              explicit=bool(task_exp))
                     continue
                 # local-claimer 设计 §3.3：白名单全灭时按来源分流（显式绑定不降级，自动绑定放行）
                 _source = ""
@@ -10097,11 +10165,13 @@ def _check_stale_queued_tasks():
                 if _reachable:
                     log.info(f"_check_stale_queued_tasks: engine(s) {_engine_ids} unhealthy but reachable, "
                              f"wait window elapsed -> fail task {tid} (Issue #253)")
-                    _fail_task_pool_unhealthy(c, tid, _engine_ids, _STALE_QUEUED_THRESHOLD)
+                    _fail_task_pool_unhealthy(c, tid, _engine_ids, _STALE_QUEUED_THRESHOLD,
+                                              explicit=bool(task_exp))
                 else:
                     _fail_task_pool_unreachable(
                         c, tid, _engine_ids, task_tag or "",
-                        repo_key=task_repo or "", task_user_id=task_uid or 0)
+                        repo_key=task_repo or "", task_user_id=task_uid or 0,
+                        explicit=bool(task_exp))
     except Exception as e:
         log.warning(f"_check_stale_queued_tasks failed: {e}")
 

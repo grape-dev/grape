@@ -1278,6 +1278,8 @@ def _create_direct_task(repo_key, seq, agent_type, backend, skill_name,
             pool_selector="",
             # Issue #3790：来源随 direct 任务行落库（scene_missing 可筛；未传保持空串）
             pool_engine_source=pool_engine_source or "", engine_priorities="",
+            # Issue #5978：快照行无池集合（pool_engine_ids 恒空）→ 非显式
+            pool_explicit=0,
             status="queued", stream_ended=0, self_reported=0,
             exit_code=None, result_text="", errors="", stderr="",
             usage_json="{}", started_at=now, completed_at=None, created_at=now,
@@ -1484,6 +1486,8 @@ def _create_failed_task(repo_key, seq, agent_type, backend, skill_name,
             # Issue #3790：来源随失败快照落库（scene_missing 可筛；未传保持历史空串语义）
             # Issue #3564：engine_priorities 由失败快照列清单覆盖（引擎优先级与失败无关，值空）
             pool_engine_source=pool_engine_source or "", engine_priorities="",
+            # Issue #5978：快照行无池集合（pool_engine_ids 恒空）→ 非显式
+            pool_explicit=0,
             status="failed", stream_ended=1, self_reported=0,
             exit_code=1, result_text="", errors=_reason, stderr="",
             usage_json="{}", started_at=now, completed_at=now, created_at=now,
@@ -2625,7 +2629,8 @@ def _dispatch_pr_subscription_extra(repo_key: str, evt: dict, event_type: str, m
         _enqueue_pipeline_task(repo_key, seq, "qa", _be, qa_skill, _extra_evt,
                                _qa_sid, _qa_skill_path, _engine_id, _pseudo_id,
                                pool_engine_ids=_pool_ids or "", user_id=_sub_uid,
-                               pool_selector=_pool_sel, pool_engine_source=_pool_src)
+                               pool_selector=_pool_sel, pool_engine_source=_pool_src,
+                               pool_explicit=_gp.get("pool_explicit", 0))
     except Exception as e:
         log.warning(f"Pipeline: PR subscription extra dispatch failed: {e}")
 
@@ -2727,7 +2732,8 @@ def _dispatch_pr_subscription_redispatch(evt: dict, seq: int, scene_id: str) -> 
         _enqueue_pipeline_task(repo_key, seq, "qa", _be, qa_skill, _extra_evt,
                                _qa_sid, _qa_skill_path, _engine_id, _pseudo_id,
                                pool_engine_ids=_pool_ids or "", user_id=_sub_uid,
-                               pool_selector=_pool_sel, pool_engine_source=_pool_src)
+                               pool_selector=_pool_sel, pool_engine_source=_pool_src,
+                               pool_explicit=_gp.get("pool_explicit", 0))
 
         # 重派成功：把事件状态改回 running（重派前可能是 failed）
         from src.api.event_store import update_event_status
@@ -4585,6 +4591,8 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
         _pool_source = _gate_payload.get("pool_engine_source", "")
     # Issue #3790：场景未在仓内 scene pool 登记 → 立即回填事件 payload，后续失败文案
     # 也带原因码（运营可区分「场景未注册」与「引擎离线」）
+    # Issue #5978：门禁产出的显式集合标记（selector/无绑定恒 0）随入队透传
+    _pool_explicit = (_gate_payload or {}).get("pool_explicit", 0) if _gate_mode in ("selector", "pool") else 0
     _scene_missing = _pool_source == POOL_SOURCE_SCENE_MISSING
     if _scene_missing:
         _land_scene_missing_payload(seq, repo_key, _issue_scene, agent_type)
@@ -4701,7 +4709,8 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
                                    pool_engine_ids=_pool_engine_ids, user_id=_issue_scene_uid,
                                    is_scene_recommend=_is_scene_recommend,
                                    pool_engine_source=_pes,
-                                   pool_selector=_pool_selector)
+                                   pool_selector=_pool_selector,
+                                   pool_explicit=_pool_explicit)
         return result
     # backend 必须取已注册引擎的类型名（不沿用会话/字面默认），确保执行 CLI 与选中引擎一致
     _be = engine_name(engine_id) or backend
@@ -4825,7 +4834,8 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
                                    skill_id, skill_path, engine_id, issue_id,
                                    pool_engine_ids=_pool_engine_ids, user_id=_issue_scene_uid,
                                    is_scene_recommend=_is_scene_recommend,
-                                   pool_engine_source=_pool_source)
+                                   pool_engine_source=_pool_source,
+                                   pool_explicit=_pool_explicit)
             log.info(f"Pipeline: enqueued agent execution, seq={seq}, repo={repo_key}, agent={agent_type}, engine={engine_id}")
     except Exception as _de:
         log.warning(f"Pipeline: dispatch exception for seq={seq}: {_de}")
@@ -5871,15 +5881,19 @@ def _scene_pool_gate(scene_id: str, agent_type: str, repo_key: str = "",
             return None, None, reason
         return ("selector",
                 {"pool_selector": _sj.dumps(sel, ensure_ascii=False), "pool_engine_ids": "",
-                 "pool_engine_source": ""},
+                 "pool_engine_source": "", "pool_explicit": 0},
                 None)
     _src: dict = {}
     # Issue #3790 审查 R1：`issue_creator` 与既有直调口径一致（user_id=0 时按创建人
     # 反查场景 user scope），使门禁取代各入口的重复池解析后语义逐字不变。
     pool = get_scene_pool_engine_ids(scene_id, agent_type, repo_key=repo_key, user_id=user_id,
                                      issue_creator=issue_creator or "", source_out=_src)
+    # Issue #5978：门禁是场景池语义的唯一解析口——非空池只可能来自场景 node 显式绑定，
+    # 在此打上显式集合标记，调用方随 pool_engine_ids 一并透传入队（不能靠「非空即显式」
+    # 在认领侧猜：标签广播同样可能非空）。
     return "pool", {"pool_engine_ids": pool,
-                    "pool_engine_source": _src.get("pool_engine_source", "")}, None
+                    "pool_engine_source": _src.get("pool_engine_source", ""),
+                    "pool_explicit": 1 if (isinstance(pool, str) and pool.strip()) else 0}, None
 
 
 def _mark_scene_recommend_event(seq) -> bool:
@@ -5970,7 +5984,7 @@ def _resolve_pool_engine_source(pool_engine_ids, pool_engine_source: str, evt: d
 def _enqueue_pipeline_task(repo_key, seq, agent_type, backend, skill_name, evt,
                            skill_id, skill_path, runtime_id, issue_id="", pool_engine_ids="", user_id=0,
                            is_scene_recommend=False, pool_engine_source="", pool_selector="",
-                           scene_id="",
+                           scene_id="", pool_explicit=None,
                            takeover_placeholder=False, placeholder_engine_ids=""):
     """init_event_json -> enqueue_task (deterministic routing runtime_id).
     Local worker / remote RuntimeAgent consume.
@@ -6069,6 +6083,16 @@ def _enqueue_pipeline_task(repo_key, seq, agent_type, backend, skill_name, evt,
 
     # local-claimer 设计：未显式指定时按上下文推导来源（带场景上下文的绑定 = scene）
     pool_engine_source = _resolve_pool_engine_source(pool_engine_ids, pool_engine_source, evt)
+    # Issue #5978：显式集合标记（1=用户/场景显式圈定的实例集合）。调用方（场景池门禁
+    # / 定向派发）已知语义时直接传；未传时按来源 + 场景上下文推导，保证「显式集合」与
+    # 「无约束广播」在任务行上可区分（broadcast_enabled=0 的引擎只认领前者）。
+    try:
+        from src.domains.runtime.engine.engine_select import resolve_pool_explicit as _rpe_5978
+        pool_explicit = _rpe_5978(pool_engine_ids, pool_engine_source,
+                                  scene_id=scene_id, hint=pool_explicit)
+    except Exception as _rpe_e:
+        log.warning(f"Pipeline enqueue: resolve pool_explicit failed seq={seq}, default 0: {_rpe_e}")
+        pool_explicit = 0
 
     # Issue #3790：场景未登记来源已显式传入 → 回填事件 payload（事件中心可筛）
     if pool_engine_source == POOL_SOURCE_SCENE_MISSING:
@@ -6285,6 +6309,8 @@ def _enqueue_pipeline_task(repo_key, seq, agent_type, backend, skill_name, evt,
             _pool_tag = agent_type
             pool_engine_ids = placeholder_engine_ids or ""
             pool_engine_source = TAKEOVER_PLACEHOLDER_POOL_SOURCE
+            # Issue #5978：占位绑定的是本机引擎（显式单实例集合），按显式集合标记
+            pool_explicit = 1
             _task_event_type = PLACEHOLDER_EVENT_TYPE
         # P0 (#596) 对称补齐：execution_mode=direct 且选中的是本机直连引擎时，
         # 本机引擎只能被 local_claimer 以 claim_by_tag 认领（只认 runtime_id=0 + pool_tag），
@@ -6327,6 +6353,8 @@ def _enqueue_pipeline_task(repo_key, seq, agent_type, backend, skill_name, evt,
             # 此前此处漏传，scene/auto/directed/scene_missing 全部落成空串（降级判定
             # 只能按 scene 保守处理，运营无法按来源筛选）。
             pool_engine_source=pool_engine_source or "",
+            # Issue #5978：显式集合标记（broadcast_enabled=0 的引擎据此在集合内放行）
+            pool_explicit=pool_explicit,
             # Issue #4040：场景管线按名解析禁个人档；口径随任务落
             # agent_tasks.skill_allow_user，claim 物化/zip 必须沿用同一口径。
             allow_user=False,
@@ -7956,6 +7984,11 @@ def _redispatch_vod_after_recommend(repo_key: str, issue_id: str, vod_skill: str
     _pool_eids = ""
     _pool_sel_vod = ""
     _pool_src_vod = ""
+    # Issue #5978（复审 F5）：显式集合标记三态——None = 不表态，交给入队侧单点推导；
+    # 0/1 = 门禁已判定。此处不能统一传 0 顶掉推导：本函数下游还会命中
+    # engine_config 定向锁定（directed 单元素集合本应 explicit=1），传 0 会把定向集合
+    # 压成广播语义（本条与 claim 侧「显式但空集合不放行」互为反面，方向须一致）。
+    _pool_exp_vod = None
     if is_plugin_mode():
         # Issue #1208：智能推荐重派同走三分叉 gate（selector 场景落 pool_selector）
         _gm3, _gp3, _gf3 = _scene_pool_gate(_scene_id, "vod", repo_key=repo_key, user_id=_scene_uid)
@@ -7973,11 +8006,22 @@ def _redispatch_vod_after_recommend(repo_key: str, issue_id: str, vod_skill: str
         if _pool_eids is None:
             _fail_scene_all_offline(seq, _scene_id, "vod", "智能推荐重派", repo_key=repo_key)
             return False
+        # Issue #5978（复审 F5）：门禁产出的显式集合标记必须随池一起透传。本入口的 evt
+        # 不带场景上下文，池来源会被 _resolve_pool_engine_source 推成 auto（非显式来源），
+        # resolve_pool_explicit 因此回落 0 → 任务落成「runtime_id=0 +
+        # pool_engine_ids=[...] + pool_explicit=0」的广播形态，broadcast_enabled=0 的引擎
+        # 按 #5326 不认领、900s 后按广播文案判死（#5978 缺陷在该重派路径残留）。
+        # 门禁是场景池语义的唯一解析口，只有 pool 分支有显式语义（selector 分支交推导）。
+        if _gm3 == "pool":
+            _pool_exp_vod = _gp3.get("pool_explicit", 0)
     _enqueue_pipeline_task(repo_key, seq, "vod", _be, vod_skill, evt_copy,
                            skill_id, skill_path, engine_id, issue_id,
                            pool_engine_ids=_pool_eids, user_id=_scene_uid,
                            is_scene_recommend=False, pool_selector=_pool_sel_vod,
-                           pool_engine_source=_pool_src_vod)
+                           pool_engine_source=_pool_src_vod,
+                           # Issue #5978：场景上下文与显式标记一并透传（前者回填事件 payload /
+                           # 兼容「门禁未标来源」推导，后者让关闭广播的引擎可认领集合内任务）
+                           scene_id=_scene_id, pool_explicit=_pool_exp_vod)
     log.info(f"智能推荐重派: enqueued VOD task, seq={seq}, skill={vod_skill}")
 
 
