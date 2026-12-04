@@ -19,6 +19,10 @@
                      auth_type 字面量判定。
 - user_scope       : 可调用"人"才能做的账户/平台管理端点（user_only）。API Key / JWT / internal 有。
 - interactive_only : 必须是交互登录（JWT）。改密码、换邮箱等。
+- criteria_repo_write : 可对**受控判据仓**（`GRAPE_CRITERIA_REPOS` 名单，见
+                     `src/kernel/criteria_repo.py`）换 git 凭据并 push/ls-remote（Issue #5980）。
+                     仅用户级 API Key 登记；名单之外一律拒绝，不与 repo_session 合并——
+                     放开 REPO_SESSION 会顺带解锁 workspace / git-repo 透传等整类端点。
 
 未知类型默认**拒绝**（fail-closed）：新增 token 类型必须显式登记，不存在"忘了加判定"。
 """
@@ -42,6 +46,7 @@ AGENT_SELF: Final[str] = "agent_self"
 REVIEW_DECIDE: Final[str] = "review_decide"
 USER_SCOPE: Final[str] = "user_scope"
 INTERACTIVE_ONLY: Final[str] = "interactive_only"
+CRITERIA_REPO_WRITE: Final[str] = "criteria_repo_write"
 
 # ---- 动作级 scope（S-2）：能力位只回答“能不能进这一类”，动作级再回答“能做哪一步” ----
 REPO_READ: Final[str] = "repo:read"
@@ -56,6 +61,7 @@ ISSUE_CLOSE: Final[str] = "issue:close"      # 关闭本任务所属 Issue
 REVIEW_ACTION: Final[str] = "review:decide"
 REPO_MERGE: Final[str] = "repo:merge"
 USER_MANAGE: Final[str] = "user:manage"
+REPO_CRITERIA_WRITE: Final[str] = "repo:criteria_write"   # 受控判据仓换券（Issue #5980）
 
 _DENY: Final[dict[str, bool]] = {
     REPO_SESSION: False,
@@ -63,15 +69,16 @@ _DENY: Final[dict[str, bool]] = {
     REVIEW_DECIDE: False,
     USER_SCOPE: False,
     INTERACTIVE_ONLY: False,
+    CRITERIA_REPO_WRITE: False,
 }
 
 #: 能力矩阵（唯一事实源）。改这里必须同步 tests/test_auth_caps.py。
 CAPABILITIES: Final[dict[str, dict[str, bool]]] = {
-    SESSION_TOKEN: {REPO_SESSION: True,  AGENT_SELF: True,  REVIEW_DECIDE: True,  USER_SCOPE: False, INTERACTIVE_ONLY: False},
-    TAKEOVER:      {REPO_SESSION: True,  AGENT_SELF: False, REVIEW_DECIDE: True,  USER_SCOPE: False, INTERACTIVE_ONLY: False},
-    API_KEY:       {REPO_SESSION: False, AGENT_SELF: False, REVIEW_DECIDE: False, USER_SCOPE: True,  INTERACTIVE_ONLY: False},
-    JWT:           {REPO_SESSION: False, AGENT_SELF: False, REVIEW_DECIDE: False, USER_SCOPE: True,  INTERACTIVE_ONLY: True},
-    INTERNAL:      {REPO_SESSION: False, AGENT_SELF: False, REVIEW_DECIDE: False, USER_SCOPE: True,  INTERACTIVE_ONLY: False},
+    SESSION_TOKEN: {REPO_SESSION: True,  AGENT_SELF: True,  REVIEW_DECIDE: True,  USER_SCOPE: False, INTERACTIVE_ONLY: False, CRITERIA_REPO_WRITE: False},
+    TAKEOVER:      {REPO_SESSION: True,  AGENT_SELF: False, REVIEW_DECIDE: True,  USER_SCOPE: False, INTERACTIVE_ONLY: False, CRITERIA_REPO_WRITE: False},
+    API_KEY:       {REPO_SESSION: False, AGENT_SELF: False, REVIEW_DECIDE: False, USER_SCOPE: True,  INTERACTIVE_ONLY: False, CRITERIA_REPO_WRITE: True},
+    JWT:           {REPO_SESSION: False, AGENT_SELF: False, REVIEW_DECIDE: False, USER_SCOPE: True,  INTERACTIVE_ONLY: True,  CRITERIA_REPO_WRITE: False},
+    INTERNAL:      {REPO_SESSION: False, AGENT_SELF: False, REVIEW_DECIDE: False, USER_SCOPE: True,  INTERACTIVE_ONLY: False, CRITERIA_REPO_WRITE: False},
 }
 
 #: 动作级 scope 表（S-2）。只给“最小可完成动作”，不给整类权限。
@@ -84,7 +91,7 @@ SCOPES: Final[dict[str, frozenset[str]]] = {
                               ISSUE_WRITE, ISSUE_CLOSE, REPO_MERGE}),
     TAKEOVER: frozenset({REPO_READ, REPO_PUSH, PR_CREATE, PR_COMMENT,
                          ISSUE_COMMENT, REVIEW_ACTION}),
-    API_KEY: frozenset({USER_MANAGE, REPO_MERGE}),
+    API_KEY: frozenset({USER_MANAGE, REPO_MERGE, REPO_CRITERIA_WRITE}),
     JWT: frozenset({USER_MANAGE, REPO_MERGE}),
     INTERNAL: frozenset({USER_MANAGE, REPO_READ, REPO_MERGE}),
 }
@@ -164,6 +171,29 @@ def session_can_write_repo(user: dict | None, target_repo: str) -> bool:
 def is_internal(user: dict | None) -> bool:
     """是否为平台内部调用（autopilot / org dispatch）。"""
     return auth_type_of(user) == INTERNAL
+
+
+def criteria_repo_write_denial(user: dict | None, repo_key: str) -> str:
+    """受控判据仓 git 写通道的**单一判定源**（Issue #5980）。
+
+    返回空串 = 放行；否则返回稳定拒绝码（值域见
+    `src/kernel/credential_errors.CredentialErrorCode`），由端点渲染成
+    `credential_error_detail()`。两层 fail-closed：
+
+    1. 能力位 `criteria_repo_write`（矩阵显式登记，当前只有 API Key 为 True）；
+    2. 目标仓命中 `GRAPE_CRITERIA_REPOS` 白名单（`src/kernel/criteria_repo.py`）。
+
+    两层是**与**关系：只有长期凭据但名单为空 → 拒绝；名单登记了但凭据类型不对
+    （JWT / tk_ / 未知类型）→ 也拒绝。调用方不要再自拼 repo_key 比较。
+    """
+    from src.kernel.credential_errors import CredentialErrorCode
+    from src.kernel.criteria_repo import is_criteria_repo
+
+    if not has_capability(user, CRITERIA_REPO_WRITE):
+        return CredentialErrorCode.CRITERIA_REPO_WRITE_NOT_GRANTED.value
+    if not is_criteria_repo(repo_key):
+        return CredentialErrorCode.CRITERIA_REPO_NOT_ALLOWED.value
+    return ""
 
 
 def is_api_key(user: dict | None) -> bool:
