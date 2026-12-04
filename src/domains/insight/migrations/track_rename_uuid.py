@@ -94,7 +94,7 @@ def _columns(cursor: Any, table: str) -> set[str]:
         return {str(r[0]) for r in rows}
     # PRAGMA table_info 的第 0 列是 cid，列名在第 1 列（按 0 取会把 int 当列名）
     cursor.execute(f"PRAGMA table_info({table})")
-    return {str(r[1]) for r in cursor.fetchmany(10000)}
+    return {str(r[1]) for r in cursor.fetchall()}
 
 
 def migrate(conn: Any = None) -> int:
@@ -124,11 +124,7 @@ def migrate(conn: Any = None) -> int:
             # 旧仓库维度 id(整数) → 新 repo_dim_id(uuid)，先建映射再搬事件行。
             repo_map: dict[str, str] = {}
             if _table_exists(cursor, "obs_track_dim_repo"):
-                cursor.execute("SELECT repo_dim_id FROM obs_track_dim_repo")
-                while True:
-                    row = cursor.fetchone()
-                    if not row:
-                        break
+                for row in cursor.execute("SELECT repo_dim_id FROM obs_track_dim_repo").fetchall():
                     repo_map[str(row[0])] = _pk_uuid("obs_track_dim_repo", row[0])
 
             for old_table, new_table, cols in LEGACY:
@@ -176,12 +172,7 @@ def migrate(conn: Any = None) -> int:
                         cursor.execute(
                             f"SELECT {sel} FROM {old_table} WHERE {old_pk} > {ph} "
                             f"ORDER BY {old_pk} LIMIT {_MOVE_BATCH}", (last_pk,))
-                    chunk = []
-                    while True:
-                        _row = cursor.fetchone()
-                        if not _row:
-                            break
-                        chunk.append(_row)
+                    chunk = cursor.fetchall()
                     if not chunk:
                         break
                     last_pk = chunk[-1][pk_idx]
@@ -199,13 +190,11 @@ def migrate(conn: Any = None) -> int:
                             values.pop(pk_idx)
                             batch.append((new_pk, *values))
                         if len(batch) >= _MOVE_BATCH:
-                            for _values in batch:
-                                cursor.execute(insert_sql, _values)
+                            cursor.executemany(insert_sql, batch)
                             moved += len(batch)
                             batch.clear()
                 if batch:
-                    for _values in batch:
-                        cursor.execute(insert_sql, _values)
+                    cursor.executemany(insert_sql, batch)
                     moved += len(batch)
 
             for old_table, _new_table, _cols in LEGACY:
@@ -233,22 +222,14 @@ def _pk_type_ok(cursor: Any) -> tuple[bool, list[str]]:
             "SELECT TABLE_NAME, COLUMN_NAME, COLUMN_TYPE, COLUMN_KEY "
             "FROM information_schema.columns WHERE TABLE_SCHEMA=DATABASE() "
             "AND TABLE_NAME LIKE 'grape_t_obs_track%%' AND COLUMN_KEY='PRI'")
-        got = {}
-        while True:
-            _row = cursor.fetchone()
-            if not _row:
-                break
-            got[str(_row[0])] = (str(_row[1]), str(_row[2] or "").lower())
+        got = {str(r[0]): (str(r[1]), str(r[2] or "").lower()) for r in cursor.fetchall()}
     else:
         got = {}
         for table in (t for t in _pk_column_map()):
             cursor.execute(f"PRAGMA table_info({table})")
-            while True:
-                _row = cursor.fetchone()
-                if not _row:
-                    break
-                if int(_row[5] or 0) > 0:
-                    got[table] = (str(_row[1]), str(_row[2] or "").lower())
+            for r in cursor.fetchall():
+                if int(r[5] or 0) > 0:
+                    got[table] = (str(r[1]), str(r[2] or "").lower())
     for table, pk in _pk_column_map().items():
         hit = got.get(table)
         if not hit or hit[0] != pk or not hit[1].startswith("varchar"):

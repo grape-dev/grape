@@ -782,7 +782,7 @@ def redact(text: str | None) -> str:
     s = str(text or "")
     if not s:
         return ""
-    s = _REDACT_PRIVATE_KEY_RE.sub(f"-----BEGIN PRIVATE KEY-----{_REDACTED}", s)  # secrets-check: allow（仅用于掩码替换，不是私钥）
+    s = _REDACT_PRIVATE_KEY_RE.sub(f"-----BEGIN PRIVATE KEY-----{_REDACTED}", s)  # secrets-check: allow（Issue #5348 掩码模板，非真实私钥）
     s = _REDACT_QUERY_RE.sub(lambda m: m.group("key") + _REDACTED, s)
     s = _REDACT_KV_RE.sub(lambda m: m.group("key") + m.group("sep") + _REDACTED, s)
     s = _REDACT_BEARER_RE.sub(lambda m: m.group("pre") + _REDACTED, s)
