@@ -75,7 +75,27 @@ class PluginPackage:
 def _sanitize_tool_name(raw: str) -> str:
     name = _TOOL_NAME_RE.sub("_", raw)
     name = re.sub(r"_+", "_", name).strip("_")
-    return name or "op"
+    if not name:
+        return "op"
+    if name[0].isdigit():
+        name = "op_" + name
+    return name
+
+
+def _py_literal(value: str) -> str:
+    """JSON 字符串即合法 Python 字面量；统一转义，禁止把外部文本拼进代码。"""
+    return json.dumps(str(value), ensure_ascii=False)
+
+
+def _doc_text(value: str) -> str:
+    """写入三引号文档的文本：去换行并避免提前闭合。"""
+    escaped_quotes = '\\' + '"' + '\\' + '"' + '\\' + '"'
+    return (
+        str(value)
+        .replace("\\", "\\\\")
+        .replace('"""', escaped_quotes)
+        .replace("\n", " ")
+    )
 
 
 def _fallback_id(method: str, path: str) -> str:
@@ -143,7 +163,7 @@ import httpx
 class RestClient:
     """对 {base_url} 的薄封装：每个 OpenAPI operation 一个方法。"""
 
-    def __init__(self, base_url="{base_url}", api_key=None, timeout=30.0):
+    def __init__(self, base_url={base_url}, api_key=None, timeout=30.0):
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
         headers = {{"Accept": "application/json"}}
@@ -166,14 +186,25 @@ class RestClient:
 
 def _generate_client(source: str, plugin_name: str, surface: CapabilitySurface) -> str:
     methods = []
+    seen = set()
     for op in surface.operations:
-        # 每方法只封装 HTTP 调用语义；参数拼装留给 plugin-creator 精化
+        # 每方法只封装 HTTP 调用语义；参数拼装留给 plugin-creator 精化。
+        # 外部 OpenAPI 的 operationId/summary/path 全部经白名单/字面量转义，
+        # 绝不原样拼进 Python（Issue #5518 wrapper 注入整改）。
+        safe_id = _sanitize_tool_name(op.operation_id)
+        base_id = safe_id
+        suffix = 2
+        while safe_id in seen:
+            safe_id = f"{base_id}_{suffix}"
+            suffix += 1
+        seen.add(safe_id)
+        doc = f"{op.summary or op.operation_id} [{op.method.upper()} {op.path}]"
         methods.append(
-            f"    def {op.operation_id}(self, params=None, json=None):\n"
-            f'        """{op.summary or op.operation_id} [{op.method.upper()} {op.path}]"""\n'
+            f"    def {safe_id}(self, params=None, json=None):\n"
+            f"        {_py_literal(doc)}\n"
             f"        resp = self._client.request(\n"
-            f'            "{op.method.upper()}",\n'
-            f'            "{op.path}",\n'
+            f"            {_py_literal(op.method.upper())},\n"
+            f"            {_py_literal(op.path)},\n"
             f"            params=params,\n"
             f"            json=json,\n"
             f"        )\n"
@@ -181,10 +212,10 @@ def _generate_client(source: str, plugin_name: str, surface: CapabilitySurface) 
             f"        return resp.json()\n"
         )
     return source.format(
-        plugin_name=plugin_name,
-        api_title=surface.title,
-        api_version=surface.version,
-        base_url=surface.base_url,
+        plugin_name=_doc_text(plugin_name),
+        api_title=_doc_text(surface.title),
+        api_version=_doc_text(surface.version),
+        base_url=_py_literal(surface.base_url),
         methods="\n".join(methods),
     )
 

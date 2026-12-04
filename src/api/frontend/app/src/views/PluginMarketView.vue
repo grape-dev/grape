@@ -800,7 +800,7 @@
         <AGButton v-if="wizardStep === 2" size="sm" variant="plain" :disabled="wizardBusy" @click="generatePreview">
           {{ tp('wizard.regenerate') }}
         </AGButton>
-        <AGButton v-if="wizardStep === 2" size="sm" :disabled="wizardBusy" @click="wizardStep = 3">
+        <AGButton v-if="wizardStep === 2" size="sm" :disabled="wizardBusy" @click="generatePreview(3)">
           {{ tp('wizard.next') }}
         </AGButton>
         <AGButton v-if="wizardStep === 3" size="sm" :disabled="wizardBusy" @click="submitWizard">
@@ -2092,7 +2092,7 @@ function wizardPayload() {
   }
 }
 
-function generatePreview() {
+function generatePreview(nextStep = 2) {
   const payload = wizardPayload()
   if (!payload.source) {
     G.app.showToast(tp('wizard.toast_need_source'))
@@ -2117,7 +2117,7 @@ function generatePreview() {
         if (!wizardForm.value.description) wizardForm.value.description = m.description || ''
         if (m.category) wizardForm.value.category = m.category
       }
-      wizardStep.value = 2
+      wizardStep.value = nextStep
     })
     .catch(function (e) {
       wizardBusy.value = false

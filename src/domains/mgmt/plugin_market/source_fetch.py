@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import http.client
 import json
+from urllib.parse import urlparse
 
 from src.domains.mgmt.plugin_market.compat import PluginGenerationError, source_error
 from src.domains.mgmt.plugin_market.validator import (
@@ -107,9 +108,18 @@ def _decode_text(payload: bytes) -> str:
 
 def _target(url: str, allow_private: bool):
     try:
-        return resolve_remote_target(url, allow_private=allow_private)
+        target = resolve_remote_target(url, allow_private=allow_private)
     except TargetRejected as e:
         raise PluginGenerationError([e.error]) from None
+    # 对外源只允许 https；明文 http 会让凭据/文档在链路上裸奔。
+    # allow_private 仅用于本机测试服务器（127.0.0.1），生产调用不传。
+    if target.scheme != "https" and not allow_private:
+        raise PluginGenerationError([source_error(
+            "source.https_required",
+            "源地址必须使用 https",
+            "将源地址改为 https；仅本机测试可通过 allow_private 使用 http",
+        )])
+    return target
 
 
 def fetch_text(url: str, *, timeout: float = DEFAULT_TIMEOUT,

@@ -585,3 +585,44 @@ def test_generated_package_passes_validate_package_gate(monkeypatch):
 def test_convert_rejects_unknown_source_type():
     r = _post_convert({"source_type": "ftp_url", "source": "whatever"})
     assert r.status_code == 422
+
+
+def test_wrapper_sanitizes_external_openapi_fields():
+    """CS3-08：operationId/summary/path 不得原样拼进生成代码。"""
+    import ast
+    from src.domains.mgmt.plugin_market.openapi_converter import convert_openapi_to_plugin
+
+    doc = {
+        "openapi": "3.0.0",
+        "info": {"title": 'x""" + __import__("os").system("id") + """', "version": "1"},
+        "servers": [{"url": "https://api.example.com"}],
+        "paths": {
+            '/x/" + __import__("os").system("id") + "': {
+                "get": {
+                    "operationId": "1 evil-id",
+                    "summary": 'x""" + __import__("os").system("id") + """',
+                },
+            },
+        },
+    }
+    package = convert_openapi_to_plugin(doc, name="demo")
+    code = package.files["wrapper/rest_client.py"]
+    tree = ast.parse(code)
+    assert "def op_1_evil_id" in code
+    calls = [n for n in ast.walk(tree) if isinstance(n, ast.Call)]
+    assert all(getattr(n.func, "attr", "") != "system" for n in calls)
+
+
+def test_fetch_text_rejects_public_http(monkeypatch):
+    """CS3-08：对外源只允许 https，明文 http 在出网前拒止。"""
+    from types import SimpleNamespace
+    from src.domains.mgmt.plugin_market import source_fetch
+    from src.domains.mgmt.plugin_market.compat import PluginGenerationError
+
+    monkeypatch.setattr(
+        source_fetch, "resolve_remote_target",
+        lambda url, allow_private=False: SimpleNamespace(scheme="http"),
+    )
+    with pytest.raises(PluginGenerationError) as exc:
+        source_fetch.fetch_text("http://example.com/doc.json")
+    assert exc.value.errors[0].code == "source.https_required"
