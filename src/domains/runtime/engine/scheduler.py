@@ -877,7 +877,7 @@ def _execute_autopilot_direct(repo_key, task, exec_id, agent_type, skill_name,
 
     try:
         from src.domains.runtime.engine.session_tmpdir import ensure_session_tmpdir
-        ensure_session_tmpdir(env_extra, f"autopilot-{exec_id}")
+        ensure_session_tmpdir(env_extra, f"autopilot-{exec_id}", workspace=ws)
     except Exception as _tmp_e:
         log.warning(f"Autopilot exec {exec_id}: ensure session tmpdir failed: {_tmp_e}")
     try:

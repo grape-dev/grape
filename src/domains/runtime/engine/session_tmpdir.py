@@ -23,11 +23,17 @@ from src.kernel.config import log
 ENV_TASK_TMPDIR = "TASK_TMPDIR"
 ENV_SESSION_DIR = "SESSION_DIR"
 ENV_SESSION_KEY = "GRAPE_SESSION_TMP_KEY"
+ENV_FALLBACK = "GRAPE_SESSION_TMPDIR_FALLBACK"
+ENV_SCOPE = "GRAPE_SESSION_TMPDIR_SCOPE"
 STAGING_DIR_NAME = "opencode"
+WORKSPACE_TMP_DIR_NAME = ".tmp"
 _MARKER_NAME = ".grape-session-tmpdir"
 # 本进程内已创建的会话目录（task key → 实际路径）。worker 结束清理通常直接读 env；
 # direct 执行路径的 finally 可能拿不到 env，用该登记表兜底清理，避免回退 mktemp 目录泄漏。
 _CREATED: dict[str, str] = {}
+# Issue #6017：工作区 `<workspace>/.tmp` 回退路径。它不属于系统临时暂存根，
+# 清理白名单需单独登记（真源），且交付判定已把 `.tmp/` 当平台物化产物排除。
+_WORKSPACE_CREATED: set[str] = set()
 
 
 def _worker_temp_root(root: str | None = None) -> str:
@@ -54,6 +60,16 @@ def _safe_name(task_id: str) -> str:
 def platform_tmpdir(task_id: str, root: str = "/tmp") -> str:
     """平台下发路径（POSIX 约定）；worker 不可用时自行回退。"""
     return os.path.join(root, STAGING_DIR_NAME, _safe_name(task_id))
+
+
+def workspace_tmpdir(workspace: str) -> str:
+    """任务工作区内的持久回退暂存目录 `<workspace>/.tmp`（Issue #6017）。
+
+    平台注入的 ``TASK_TMPDIR`` 因只读卷不可写时，回退到这里：目录位于任务
+    worktree 内，随任务生命周期持久、跨 bash 调用可达；交付判定已把 ``.tmp/``
+    列为平台物化产物，临时文件不会混入交付 diff。
+    """
+    return os.path.join(str(workspace), WORKSPACE_TMP_DIR_NAME)
 
 
 def inject_session_tmpdir_env(env: dict, task_id: str, *, root: str | None = None) -> dict:
@@ -94,12 +110,19 @@ def _try_prepare(path: str) -> bool:
         return False
 
 
-def ensure_session_tmpdir(env: dict, task_id: str, *, root: str | None = None) -> dict:
+def ensure_session_tmpdir(env: dict, task_id: str, *, root: str | None = None,
+                          workspace: str | None = None) -> dict:
     """worker 侧：保证会话暂存目录存在且可写，返回回填后的 env。
 
-    优先级（与实现逐档对应，QA 复审：原 docstring 声明三档而实现只有两档）：
-    平台注入路径 → worker 本地 `{临时目录}/opencode/{task_id}` → `mkdtemp`。
+    优先级（与实现逐档对应）：
+    平台注入路径 → 工作区 `<workspace>/.tmp`（仅当平台变量已注入但不可写）
+    → worker 本地 `{临时目录}/opencode/{task_id}` → `mkdtemp`。
     平台变量缺失或路径不可写时告警，绝不静默退回固定名。
+
+    Issue #6017：反馈环境里 `/tmp`、``HOME/.cache`` 均为只读卷，原实现三档全失败后
+    env 仍指向不可写的声明路径，临时产物只能落进仓库工作区。新增工作区 `.tmp`
+    回退——位于任务 worktree 内、任务生命周期内持久、跨 bash 调用可达，且交付判定
+    已把 `.tmp/` 当平台物化产物排除。
     """
     env = env if isinstance(env, dict) else {}
     key = _safe_name(task_id)
@@ -109,7 +132,8 @@ def ensure_session_tmpdir(env: dict, task_id: str, *, root: str | None = None) -
         env[ENV_TASK_TMPDIR] = declared
         env[ENV_SESSION_DIR] = declared
         env[ENV_SESSION_KEY] = key
-        env["GRAPE_SESSION_TMPDIR_FALLBACK"] = "0"
+        env[ENV_FALLBACK] = "0"
+        env[ENV_SCOPE] = "declared"
         _CREATED[key] = declared
         return env
 
@@ -120,22 +144,40 @@ def ensure_session_tmpdir(env: dict, task_id: str, *, root: str | None = None) -
     else:
         log.warning(
             "session tmpdir fallback: declared %s unusable, falling back to "
-            "worker-local session dir (task=%s, issue #2225)", declared, task_id)
+            "workspace .tmp / worker-local session dir (task=%s, issue #6017)",
+            declared, task_id)
 
-    # 第二档：worker 本地确定性会话目录 `{临时目录}/opencode/{task_id}`——会话唯一
+    # 第二档（Issue #6017）：平台变量已注入但不可写（典型：只读卷）→ 回退到任务
+    # 工作区 `.tmp`。它随 worktree 持久，保证同任务多次 bash 调用共享同一路径。
+    if declared and workspace:
+        ws_tmp = workspace_tmpdir(workspace)
+        if _try_prepare(ws_tmp):
+            env[ENV_TASK_TMPDIR] = ws_tmp
+            env[ENV_SESSION_DIR] = ws_tmp
+            env[ENV_SESSION_KEY] = key
+            env[ENV_FALLBACK] = "1"
+            env[ENV_SCOPE] = "workspace"
+            _CREATED[key] = ws_tmp
+            _WORKSPACE_CREATED.add(os.path.realpath(ws_tmp))
+            log.warning("session tmpdir fallback to workspace dir: %s (task=%s, issue #6017)",
+                        ws_tmp, task_id)
+            return env
+
+    # 第三档：worker 本地确定性会话目录 `{临时目录}/opencode/{task_id}`——会话唯一
     # （不与固定名平铺文件共享），可被 sweeper 覆盖、也可按 task key 清理。
     local = platform_tmpdir(key, root=_worker_temp_root(root))
     if _try_prepare(local):
         env[ENV_TASK_TMPDIR] = local
         env[ENV_SESSION_DIR] = local
         env[ENV_SESSION_KEY] = key
-        env["GRAPE_SESSION_TMPDIR_FALLBACK"] = "1"
+        env[ENV_FALLBACK] = "1"
+        env[ENV_SCOPE] = "worker-local"
         _CREATED[key] = local
         log.warning("session tmpdir fallback to worker-local dir: %s (task=%s, issue #2225)",
                     local, task_id)
         return env
 
-    # 第三档：worker 临时目录不可写时用 mkdtemp（唯一路径仍然满足并发隔离）。
+    # 第四档：worker 临时目录不可写时用 mkdtemp（唯一路径仍然满足并发隔离）。
     try:
         fallback = tempfile.mkdtemp(prefix=f"opencode-{key}-")
     except Exception as e:
@@ -145,7 +187,8 @@ def ensure_session_tmpdir(env: dict, task_id: str, *, root: str | None = None) -
         env[ENV_TASK_TMPDIR] = fallback
         env[ENV_SESSION_DIR] = fallback
         env[ENV_SESSION_KEY] = key
-        env["GRAPE_SESSION_TMPDIR_FALLBACK"] = "1"
+        env[ENV_FALLBACK] = "1"
+        env[ENV_SCOPE] = "mktemp"
         _CREATED[key] = fallback
         log.warning("session tmpdir fallback to mktemp: %s (task=%s, issue #2225)",
                     fallback, task_id)
@@ -169,6 +212,10 @@ def is_staging_path(path: str, *, root: str | None = None) -> bool:
     if not path:
         return False
     real = os.path.realpath(path)
+    # Issue #6017：工作区 `.tmp` 回退目录由本模块创建并登记，允许清理（仅限登记过的
+    # 确切路径，避免把工作区里其它 `.tmp` 内容误删）。
+    if real in _WORKSPACE_CREATED:
+        return True
     for base in _staging_roots(root):
         if real == base:
             return False
@@ -194,10 +241,12 @@ def cleanup_session_tmpdir(env: dict, *, root: str | None = None) -> bool:
     except Exception as e:
         log.warning("session tmpdir cleanup failed %s: %s (issue #2225)", path, e)
         return False
+    _WORKSPACE_CREATED.discard(os.path.realpath(path))
     _CREATED.pop(str(env.get(ENV_SESSION_KEY) or _safe_name(os.path.basename(path))), None)
     env.pop(ENV_TASK_TMPDIR, None)
     env.pop(ENV_SESSION_DIR, None)
     env.pop(ENV_SESSION_KEY, None)
+    env.pop(ENV_SCOPE, None)
     return True
 
 
@@ -215,4 +264,5 @@ def cleanup_session_tmpdir_by_key(task_id: str, *, root: str | None = None) -> b
     except Exception as e:
         log.warning("session tmpdir cleanup failed %s: %s (issue #2225)", path, e)
         return False
+    _WORKSPACE_CREATED.discard(os.path.realpath(path))
     return True

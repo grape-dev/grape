@@ -877,7 +877,7 @@ def _execute_agent_inner(repo_key: str, seq: int, agent_type: str,
         from src.domains.runtime.engine.session_tmpdir import (
             ensure_session_tmpdir, inject_session_tmpdir_env)
         inject_session_tmpdir_env(env_extra, task_id or f"d_{seq}")
-        ensure_session_tmpdir(env_extra, task_id or f"d_{seq}")
+        ensure_session_tmpdir(env_extra, task_id or f"d_{seq}", workspace=ws)
     except Exception as _tmp_e:
         log.warning(f"Exec agent: session tmpdir ensure failed: {_tmp_e}")
 

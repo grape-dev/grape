@@ -53,7 +53,7 @@ BASELINE_SUFFIX = ".fidelity.json"
 # 产物路径白名单：这些前缀下的文件是可清理产物（复测清理对象），不做指纹保真
 _ARTIFACT_DIR_PREFIXES = (
     "dist/", "build/", "out/", "node_modules/", "__pycache__/",
-    ".skills/", ".project-info/", ".knowledge/", ".org-context/",
+    ".skills/", ".project-info/", ".knowledge/", ".org-context/", ".tmp/",
 )
 
 _MAX_FILE_BYTES = 5 * 1024 * 1024  # 指纹/扫描单文件上限（超大文件跳过，防内存放大）
@@ -434,14 +434,14 @@ UNTRACKED_SNAPSHOT_DIR = "untracked"
 # Issue #5044：平台物化目录（.skills 等）被 .gitignore 忽略，git 证据链看不到；
 # 归档时额外做文件系统级快照，归档不完整即拒绝删除。
 PLATFORM_SNAPSHOT_DIR = "platform"
-PLATFORM_MATERIALIZED_DIRS = (".skills", ".project-info", ".knowledge", ".org-context")
+PLATFORM_MATERIALIZED_DIRS = (".skills", ".project-info", ".knowledge", ".org-context", ".tmp")
 DIRTY_PATCH_NAME = "dirty.patch"
 
 # 脏检测白名单：平台物化的轻文件与凭据辅助脚本不是「待保全改动」，不触发归档
 #（口径对齐 repogit 复用物化产物：.skills/.project-info/.knowledge；askpass 由
 # repogit._write_askpass 写入；.grape-workspace.json 为 #1939 归属标记，前向兼容）
 _RESET_IGNORE_NAMES = (".git-askpass.sh", ".git-askpass-wrapper.sh", ".grape-workspace.json")
-_RESET_IGNORE_PREFIXES = (".skills/", ".project-info/", ".knowledge/")
+_RESET_IGNORE_PREFIXES = (".skills/", ".project-info/", ".knowledge/", ".tmp/")
 
 _MAX_LOST_COMMITS = 200          # manifest 记录的未推送提交上限
 _MAX_DIRTY_LIST = 200            # manifest 记录的脏文件清单上限

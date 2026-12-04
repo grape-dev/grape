@@ -4244,7 +4244,7 @@ async def _execute_task_impl(client, task, engine_name: str = ""):
     # mktemp -d 并告警，禁止静默退回固定名 /tmp/opencode/body.md。
     try:
         from src.domains.runtime.engine.session_tmpdir import ensure_session_tmpdir
-        ensure_session_tmpdir(env, tid)
+        ensure_session_tmpdir(env, tid, workspace=cwd)
     except Exception as _tmp_e:
         log.warning(f"task {tid}: ensure session tmpdir failed: {_tmp_e}")
     # 本机 worker 修正对外服务地址：任务入队时 plugin 广播 runtime_id=0，server_url 被写成
