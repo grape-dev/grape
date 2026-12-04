@@ -3209,7 +3209,8 @@ async def clarify_issue(issue_id: int, body: _IssueClarifyBody, user: dict = Dep
     # 不派发会让 awaiting-input 链路长期卡住）。复用 A2A 同一派发入口
     # （a2a_event + run_a2a_dispatch），并把可判定派发结果回传调用方。
     _dispatch = {"status": "skipped", "dispatched": False, "queued": False,
-                 "failed": False, "event_seq": 0, "task_id": "", "reason": ""}
+                 "busy": False, "failed": False, "event_seq": 0,
+                 "task_id": "", "reason": ""}
     try:
         from src.api.a2a_dispatch import dispatch_issue_continuation
         _dispatch = await asyncio.to_thread(
@@ -3222,8 +3223,19 @@ async def clarify_issue(issue_id: int, body: _IssueClarifyBody, user: dict = Dep
         log.warning(f"Issue clarify: continuation dispatch failed "
                     f"{repo_key}/#{issue_number}: {e}")
         _dispatch = {"status": "failed", "dispatched": False, "queued": False,
-                     "failed": True, "event_seq": 0, "task_id": "",
-                     "reason": str(e)[:200], "error": str(e)[:200]}
+                     "busy": False, "failed": True, "event_seq": 0,
+                     "task_id": "", "reason": str(e)[:200],
+                     "error": str(e)[:200]}
+    if _dispatch.get("status") == "busy":
+        # 同阶段已有活跃执行持有阶段守卫，本次未建事件/未入队（QA Spec）：
+        # 显式 409 + 重试语义，杜绝伪报 queued/resumed 导致答复丢失。
+        raise HTTPException(status_code=409, detail={
+            "code": 409,
+            "message": ("澄清已写入 Issue 与任务会话，但同阶段已有任务在执行，"
+                        "本次未创建续跑任务；请在该任务结束后重试澄清以补派发"),
+            "dispatch": _dispatch,
+            "event_seq": _dispatch.get("event_seq") or 0,
+        })
     if _dispatch.get("status") == "failed":
         # 评论已发出、会话已写入，仅续跑派发失败：显式非成功，提示重试只补派发。
         raise HTTPException(status_code=502, detail={
@@ -3239,6 +3251,7 @@ async def clarify_issue(issue_id: int, body: _IssueClarifyBody, user: dict = Dep
             "dispatch": _dispatch,
             "dispatched": bool(_dispatch.get("dispatched")),
             "queued": bool(_dispatch.get("queued")),
+            "busy": bool(_dispatch.get("busy")),
             "status": _dispatch.get("status") or "",
             "event_seq": _dispatch.get("event_seq") or 0,
             "task_id": _dispatch.get("task_id") or "",

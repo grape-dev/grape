@@ -221,3 +221,113 @@ def test_846_regression_awaiting_clarify_creates_new_dispatch(_mock_db):
     _seq, _etype, _agent, _status = _latest_event(_mock_db)
     assert _seq == out["event_seq"]
     assert _etype == "a2a_event" and _agent == "vod"
+
+
+def test_continuation_quick_reply_after_completed_is_not_window_deduped(_mock_db):
+    """#846 快答：上一轮 completed 仍在 120s 窗口内也必须建新事件（window_seconds=0）。"""
+    from src.api import a2a_dispatch as ad
+    from src.api.event_store import append_event
+
+    _seed_issue(_mock_db)
+    old_seq = append_event(
+        repo_key=RK, event_type="a2a_event", title="round2 done", issue_id="#6024",
+        source="a2a", agent_type="vod", actor="realuser", summary="round2",
+        payload={"context": "round2 答复"}, status="completed", scene_id="dzg")
+    assert old_seq > 0
+    with patch.object(ad, "_resolve_continuation_target",
+                      return_value={"agent": "vod", "scene_id": "dzg",
+                                    "scene_uid": 0, "node_id": "vod",
+                                    "skill_name": "", "skill_id": 0,
+                                    "skill_path": "", "context": "秒回答复"}), \
+         patch.object(ad, "run_a2a_dispatch",
+                      return_value={"status": "ok", "seq": 0}):
+        out = ad.dispatch_issue_continuation(
+            RK, 6024, context="秒回答复", actor="realuser")
+
+    assert out["status"] == "dispatched", out
+    assert out["event_seq"] > 0 and out["event_seq"] != old_seq
+    assert _event_count(_mock_db) == 2
+
+
+def test_continuation_busy_when_stage_guard_held(_mock_db):
+    """同阶段 active 持有阶段守卫 → 未入队显式 busy（不伪报 queued/resumed）。"""
+    from src.api import a2a_dispatch as ad
+    from src.api.event_store import append_event
+    from src.domains.runtime.event_store import (
+        claim_event_guard, update_event_guard_seq, release_event_guard)
+
+    _seed_issue(_mock_db)
+    holder_seq = append_event(
+        repo_key=RK, event_type="a2a_event", title="holder", issue_id="#6024",
+        source="a2a", agent_type="vod", actor="realuser", summary="holder",
+        payload={"context": "holder"}, status="running", scene_id="dzg")
+    assert claim_event_guard(RK, "#6024", "vod") is True
+    update_event_guard_seq(RK, "#6024", "vod", holder_seq)
+    try:
+        with patch.object(ad, "_resolve_continuation_target",
+                          return_value={"agent": "vod", "scene_id": "dzg",
+                                        "scene_uid": 0, "node_id": "vod",
+                                        "skill_name": "", "skill_id": 0,
+                                        "skill_path": "", "context": "x"}), \
+             patch.object(ad, "run_a2a_dispatch") as _run:
+            out = ad.dispatch_issue_continuation(RK, 6024, context="x")
+
+        assert out["status"] == "busy", out
+        assert out["busy"] is True and out["queued"] is False
+        assert out["dispatched"] is False
+        assert out["event_seq"] == holder_seq
+        _run.assert_not_called()
+        assert _event_count(_mock_db) == 1
+    finally:
+        release_event_guard(RK, "#6024", "vod", holder_seq)
+
+
+def test_continuation_dispatch_exception_finalizes_event_and_releases_guard(_mock_db):
+    """派发抛异常：已落 running 事件必须 failed 且释放阶段守卫（QA Standards）。"""
+    from src.api import a2a_dispatch as ad
+    from src.domains.runtime.event_store import (
+        claim_stage_guard, release_event_guard, get_event_guard_holder)
+
+    _seed_issue(_mock_db)
+    with patch.object(ad, "_resolve_continuation_target",
+                      return_value={"agent": "vod", "scene_id": "dzg",
+                                    "scene_uid": 0, "node_id": "vod",
+                                    "skill_name": "", "skill_id": 0,
+                                    "skill_path": "", "context": "x"}), \
+         patch.object(ad, "run_a2a_dispatch",
+                      side_effect=RuntimeError("engine boom")):
+        out = ad.dispatch_issue_continuation(RK, 6024, context="x")
+
+    assert out["status"] == "failed", out
+    assert out["failed"] is True
+    assert "engine boom" in out["error"]
+    seq, _etype, _agent, status = _latest_event(_mock_db)
+    assert status == "failed", status
+    assert get_event_guard_holder(RK, "#6024", "vod") == {}
+    ok, _holder = claim_stage_guard(RK, "#6024", "vod")
+    assert ok is True
+    release_event_guard(RK, "#6024", "vod", 0)
+
+
+def test_clarify_endpoint_busy_non_success(_mock_db):
+    from fastapi import HTTPException
+    _seed_issue(_mock_db)
+    from src.domains.runtime.vcs.api_client import VcsApiClient
+    with patch("src.api.issues_center._get_task_issue_info",
+               return_value=(RK, 6024, "conv1")), \
+         patch("src.domains.runtime.vcs.human_token.write_tokens",
+               return_value=[("bot_tok", "bot")]), \
+         patch.object(VcsApiClient, "post_issue_comment",
+                      return_value={"id": 1}), \
+         patch("src.kernel.session_manager.add_message"), \
+         patch("src.api.issues_center._resume_issue_waiting", return_value=True), \
+         patch("src.api.a2a_dispatch.dispatch_issue_continuation",
+               return_value={"status": "busy", "dispatched": False,
+                             "queued": False, "busy": True, "failed": False,
+                             "event_seq": 171500, "task_id": "t_holder",
+                             "reason": "active dispatch reused (cross_channel_active)",
+                             "error": ""}):
+        with pytest.raises(HTTPException) as ei:
+            _clarify()
+    assert ei.value.status_code == 409
+    assert ei.value.detail["dispatch"]["status"] == "busy"

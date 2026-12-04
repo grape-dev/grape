@@ -41,19 +41,26 @@
    **当前阶段节点**为续跑目标（等用户输入的是这个节点，不是下一个节点）。
 2. 用 `append_guarded_a2a_event()` 落 `a2a_event`——与 `POST /api/a2a` 共用同一
    派发门禁（活跃重复/时间窗/跨通道阶段守卫），避免 clarfy 再造一套幂等逻辑。
+   clarify 传 `window_seconds=0` 关闭时间窗去重：上一轮 completed 仍在默认 120s
+   窗口内时，`find_window_duplicate` 不看 message context 会把秒回误判重复（#846
+   快答）；同阶段在跑的阶段守卫（`claim_stage_guard` → `cross_channel_active`）仍保留。
 3. 用 `run_a2a_dispatch()` 派发——与 `POST /api/a2a`、排队 drain 共用同一实现。
+   派发抛异常或返回 failed 时，显式把已落 running 的事件收口 failed 并释放阶段守卫，
+   不留长期 running 事件/被占守卫。
 4. 返回结构化结果：
 
 | `status` | 语义 |
 |----------|------|
 | `dispatched` | 已派发；`event_seq` 为新建事件号，`task_id` 尽力反查 |
-| `queued` | 同 Issue 同阶段已有活跃任务，复用持有者，不重复建任务 |
+| `queued` | 已真正入队（`allow_queue` 路径），等待 drain 派发 |
+| `busy` | 同阶段已有活跃执行持有阶段守卫，本次未建事件/未入队，需终态后重试 |
 | `skipped` | Issue 非可续跑态（终态/active 等），未派发 |
-| `failed` | 建事件或派发失败，`error` 显式给出原因 |
+| `failed` | 建事件或派发失败，事件已收口 failed，`error` 显式给出原因 |
 
 `routes/issues.py::clarify_issue` 在完成「发评论 + 写会话 + 恢复 processing」后调用
 该 helper，把 `dispatch` / `event_seq` / `task_id` 回传；`failed` 返回 HTTP 502，
-不再 `ok:true` 静默卡住。
+`busy` 返回 HTTP 409（未真正派发，提示终态后重试），不再 `ok:true` 静默卡住或伪报
+`resumed=true`。
 
 ## 4. resume / re-run 语义（分离并固定）
 
@@ -78,7 +85,9 @@ clarify 立刻建出新的 running 任务后，旧任务的该诊断不再表现
 - 为避免“只翻状态不派发”的半唤醒，clarify 作为显式 API 入口额外走
   `dispatch_issue_continuation()`，并回传可判定结果；
 - 前端 awaiting-input 任务卡统一提供 clarify 应答入口，普通评论区提示“需续跑请用
-  澄清应答”。
+  澄清应答”。本 PR 仅改后端派发契约（`dispatch/status/event_seq/task_id/busy`），
+  `src/api/frontend/app/src/views/IssuesView.vue` 的应答框展示作为后续前端改动，
+  不阻塞本次后端缺陷修复。
 
 ## 6. 验收与回归
 

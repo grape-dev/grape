@@ -1356,6 +1356,57 @@ def _resolve_continuation_target(repo_key: str, issue_number, context: str) -> d
             "context": context}
 
 
+def _continuation_result(status: str, *, event_seq=0, task_id: str = "",
+                         reason: str = "", error: str = "",
+                         target_agent: str = "", scene_id: str = "",
+                         dedup_kind: str = "", dispatch=None) -> dict:
+    """收敛 clarify 续跑各分支的返回字段，避免散落的重复 dict（QA Standards）。"""
+    return {
+        "status": status,
+        "dispatched": status == "dispatched",
+        "queued": status == "queued",
+        "busy": status == "busy",
+        "failed": status == "failed",
+        "event_seq": int(event_seq or 0),
+        "task_id": task_id or "",
+        "target_agent": target_agent,
+        "scene_id": scene_id,
+        "reason": reason,
+        "error": error,
+        "dedup_kind": dedup_kind,
+        "dispatch": dispatch,
+    }
+
+
+def _fail_continuation_event(repo_key: str, issue_number, agent: str,
+                             seq: int, reason: str) -> None:
+    """把已落 running 的续跑事件收口为 failed 并释放阶段守卫。
+
+    Issue #6024 QA Standards：``append_guarded_a2a_event`` 已落 running 且持有
+    ``event_active_guard``；派发抛异常时若只改本地 result 而不落事件终态，
+    事件会长期 running、守卫被占，后续同 Issue+agent 派发被 cross_channel_active
+    拦住。``_fail_event`` 会经 ``update_event_complete`` 释放守卫；这里再按 seq
+    精确释放一次，兜底终态写入失败的情况（只删本 seq 持有的行，不误删新守卫）。
+    """
+    if int(seq or 0) <= 0:
+        return
+    try:
+        from src.domains.runtime.pipeline.event_pipeline import _fail_event
+        _fail_event(int(seq), reason)
+    except Exception as e:  # noqa: BLE001 - 终态写入失败仍要继续释放守卫
+        log.warning(f"clarify continuation: fail event seq={seq} failed: {e}")
+        try:
+            from src.api.event_store import update_event_status
+            update_event_status(int(seq), "failed")
+        except Exception as _ue:  # noqa: BLE001
+            log.warning(f"clarify continuation: update event failed seq={seq}: {_ue}")
+    try:
+        from src.domains.runtime.event_store import release_event_guard
+        release_event_guard(repo_key, f"#{issue_number}", agent, int(seq))
+    except Exception as e:  # noqa: BLE001
+        log.warning(f"clarify continuation: release guard seq={seq} failed: {e}")
+
+
 def dispatch_issue_continuation(repo_key: str, issue_number, *, context: str = "",
                                 actor: str = "", source_seq: int = 0) -> dict:
     """clarify 续跑：建 ``a2a_event`` 并复用 ``run_a2a_dispatch`` 真正派发新任务。
@@ -1364,18 +1415,18 @@ def dispatch_issue_continuation(repo_key: str, issue_number, *, context: str = "
     ``run_a2a_dispatch`` 派发实现；返回可判定结果：
 
     - ``status="dispatched"``：已派发，``event_seq`` 为新建事件号（可继续反查 task）；
-    - ``status="queued"``：同 Issue 同阶段已有活跃任务，本次不重复建任务，
-      ``event_seq`` 为持有者事件号；
+    - ``status="queued"``：已真正入队（allow_queue 路径），等待 drain 派发；
+    - ``status="busy"``：同 Issue 同阶段已有活跃执行持有阶段守卫，本次未建事件、
+      未入队，需在持有者终态后重试（不伪报 queued/dispatched，避免答复丢失）；
     - ``status="skipped"``：Issue 非可续跑态（终态/active 等），未派发；
-    - ``status="failed"``：建事件或派发失败，``error`` 显式给出原因。
+    - ``status="failed"``：建事件或派发失败，``error`` 显式给出原因，事件已收口 failed。
 
-    失败不再返回 ``ok:true`` 静默卡住。
+    clarify 的时间窗去重传 ``window_seconds=0``：上一轮 completed 落在默认 120s
+    窗口内时不再把秒回判为重复（#846 快答场景），但同阶段在跑的阶段守卫仍生效。
     """
     import hashlib
-    import json as _json
 
     from src.api.a2a_dispatch_guard import append_guarded_a2a_event
-    from src.api.session_store import get_issue_stage
     from src.domains.runtime.issues_center import (
         _get_issue_title, get_issue_lifecycle_status)
     from src.kernel.repo_key import from_repo_key
@@ -1383,16 +1434,15 @@ def dispatch_issue_continuation(repo_key: str, issue_number, *, context: str = "
 
     num = native_issue_number(str(issue_number).lstrip("#"))
     if not num:
-        return {"status": "failed", "dispatched": False, "queued": False,
-                "failed": True, "event_seq": 0, "task_id": "", "reason": "",
-                "error": f"invalid issue_number: {issue_number!r}"}
+        return _continuation_result(
+            "failed", error=f"invalid issue_number: {issue_number!r}")
 
     status = (get_issue_lifecycle_status(repo_key, num) or "").strip()
     if status not in _CLARIFY_RESUMABLE_STATUSES:
-        return {"status": "skipped", "dispatched": False, "queued": False,
-                "failed": False, "event_seq": 0, "task_id": "",
-                "reason": f"issue status '{status or 'unknown'}' is not awaiting-input/resumable",
-                "error": ""}
+        return _continuation_result(
+            "skipped",
+            reason=(f"issue status '{status or 'unknown'}' is not "
+                    "awaiting-input/resumable"))
 
     info = _resolve_continuation_target(repo_key, num, context)
     agent = info["agent"]
@@ -1423,14 +1473,17 @@ def dispatch_issue_continuation(repo_key: str, issue_number, *, context: str = "
             repo_key, num, agent, scene_id,
             title=title, summary=f"Clarify 续跑: → {agent}",
             payload=payload, actor=actor, status="running",
-            context_key=ctx_key)
+            context_key=ctx_key,
+            # QA Spec：#846 快答场景下上一轮 completed 可能仍在默认 120s 窗口内，
+            # 时间窗去重不看 message context 会把新答复判成重复 → 关闭时间窗去重；
+            # 同阶段在跑的阶段守卫（cross_channel_active）仍由 claim_stage_guard 生效。
+            window_seconds=0)
     except Exception as e:  # noqa: BLE001 - 建事件异常显式归为失败
         log.warning(f"clarify continuation: create event failed "
                     f"{repo_key}/#{num} agent={agent}: {e}")
-        return {"status": "failed", "dispatched": False, "queued": False,
-                "failed": True, "event_seq": 0, "task_id": "",
-                "target_agent": agent, "scene_id": scene_id,
-                "reason": "", "error": f"event_store_error: {str(e)[:200]}"}
+        return _continuation_result(
+            "failed", target_agent=agent, scene_id=scene_id,
+            error=f"event_store_error: {str(e)[:200]}")
 
     if kind != "ok":
         _existing_seq = 0
@@ -1438,19 +1491,20 @@ def dispatch_issue_continuation(repo_key: str, issue_number, *, context: str = "
             _existing_seq = int((value or {}).get("seq") or 0)
         except (TypeError, ValueError):
             _existing_seq = 0
-        return {"status": "queued", "dispatched": False, "queued": True,
-                "failed": False, "event_seq": _existing_seq,
-                "task_id": _clarify_task_id_for_event(_existing_seq),
-                "target_agent": agent, "scene_id": scene_id,
-                "reason": f"active dispatch reused ({kind})",
-                "error": "", "dedup_kind": kind}
+        # duplicate_key/active_dispatch/cross_channel_active/duplicate_fingerprint
+        # 均未真正入队（本路径 allow_queue=False），不得伪报 queued/resumed；
+        # 显式 busy 让调用方在持有者终态后重试，避免跨通道答复静默丢失。
+        return _continuation_result(
+            "busy", event_seq=_existing_seq,
+            task_id=_clarify_task_id_for_event(_existing_seq),
+            target_agent=agent, scene_id=scene_id,
+            reason=f"active dispatch reused ({kind})", dedup_kind=kind)
 
     seq = int(value or 0)
     if seq <= 0:
-        return {"status": "failed", "dispatched": False, "queued": False,
-                "failed": True, "event_seq": 0, "task_id": "",
-                "target_agent": agent, "scene_id": scene_id,
-                "reason": "", "error": "event_store_returned_empty_seq"}
+        return _continuation_result(
+            "failed", target_agent=agent, scene_id=scene_id,
+            error="event_store_returned_empty_seq")
 
     evt = {
         "type": "a2a_event",
@@ -1461,6 +1515,7 @@ def dispatch_issue_continuation(repo_key: str, issue_number, *, context: str = "
         "issue_id": str(num),
         "payload": dict(payload),
     }
+    _dispatch_exc = ""
     try:
         result = run_a2a_dispatch(
             repo_key, seq, agent, evt,
@@ -1471,33 +1526,39 @@ def dispatch_issue_continuation(repo_key: str, issue_number, *, context: str = "
     except Exception as e:  # noqa: BLE001 - 派发异常显式归为失败
         log.warning(f"clarify continuation: dispatch exception seq={seq} "
                     f"agent={agent}: {e}")
-        result = {"status": "failed", "seq": seq, "error": str(e)}
+        _dispatch_exc = str(e)
+        result = {"status": "failed", "seq": seq, "error": _dispatch_exc}
 
     _status = str((result or {}).get("status") or "").lower()
     _reason = str((result or {}).get("reason")
                   or (result or {}).get("skipped")
                   or (result or {}).get("error") or "")
     if _status in ("ok", "dispatched"):
-        return {"status": "dispatched", "dispatched": True, "queued": False,
-                "failed": False, "event_seq": seq,
-                "task_id": _clarify_task_id_for_event(seq),
-                "target_agent": agent, "scene_id": scene_id,
-                "reason": _reason, "error": "", "dispatch": result}
+        return _continuation_result(
+            "dispatched", event_seq=seq,
+            task_id=_clarify_task_id_for_event(seq),
+            target_agent=agent, scene_id=scene_id,
+            reason=_reason, dispatch=result)
     if _status in ("queued",) or bool((result or {}).get("queued")):
-        return {"status": "queued", "dispatched": False, "queued": True,
-                "failed": False, "event_seq": seq,
-                "task_id": _clarify_task_id_for_event(seq),
-                "target_agent": agent, "scene_id": scene_id,
-                "reason": _reason, "error": "", "dispatch": result}
+        return _continuation_result(
+            "queued", event_seq=seq,
+            task_id=_clarify_task_id_for_event(seq),
+            target_agent=agent, scene_id=scene_id,
+            reason=_reason, dispatch=result)
     if _status == "skipped":
-        return {"status": "skipped", "dispatched": False, "queued": False,
-                "failed": False, "event_seq": seq,
-                "task_id": _clarify_task_id_for_event(seq),
-                "target_agent": agent, "scene_id": scene_id,
-                "reason": _reason, "error": "", "dispatch": result}
-    return {"status": "failed", "dispatched": False, "queued": False,
-            "failed": True, "event_seq": seq,
-            "task_id": _clarify_task_id_for_event(seq),
-            "target_agent": agent, "scene_id": scene_id,
-            "reason": _reason, "error": _reason or "dispatch_failed",
-            "dispatch": result}
+        # run_a2a_dispatch 的 skipped 分支已把事件置 cancelled/skipped 终态并释放
+        # 守卫，这里不再二次改 failed。
+        return _continuation_result(
+            "skipped", event_seq=seq,
+            task_id=_clarify_task_id_for_event(seq),
+            target_agent=agent, scene_id=scene_id,
+            reason=_reason, dispatch=result)
+    # 派发失败：无论 run_a2a_dispatch 内部是否已收口，都确保事件 failed、守卫释放，
+    # 防止异常路径留下长期 running 事件占用阶段守卫。
+    _err = _dispatch_exc or _reason or "dispatch_failed"
+    _fail_continuation_event(repo_key, num, agent, seq, _err)
+    return _continuation_result(
+        "failed", event_seq=seq,
+        task_id=_clarify_task_id_for_event(seq),
+        target_agent=agent, scene_id=scene_id,
+        reason=_reason, error=_err, dispatch=result)
