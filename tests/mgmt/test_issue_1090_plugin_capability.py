@@ -77,7 +77,7 @@ def _clear_request_queue_rows():
         with db_lock:
             c = db.cursor()
             c.execute(
-                "DELETE FROM plugin_install_requests "
+                "DELETE FROM grape_t_plugin_install_requests "
                 "WHERE plugin_name LIKE 'plug-1090-%' OR plugin_name LIKE '@huawei/%'")
             db.commit()
     except Exception:
@@ -590,32 +590,21 @@ class TestRealContractSourceChain:
 
 # ===== 切片6：D1-a 对接 #1089 真实统一确认队列 + Agent 可调用端点 =====
 
-_REQUESTS_DDL_1090 = (
-    "CREATE TABLE IF NOT EXISTS plugin_install_requests ("
-    " id INTEGER PRIMARY KEY AUTOINCREMENT,"
-    " plugin_name TEXT NOT NULL,"
-    " version TEXT DEFAULT '',"
-    " source TEXT DEFAULT 'skill_ref',"
-    " runtime_id INTEGER DEFAULT 0,"
-    " repo_key TEXT DEFAULT '',"
-    " agent_type TEXT DEFAULT '',"
-    " status TEXT DEFAULT 'queued',"
-    " created_at TEXT DEFAULT (datetime('now')),"
-    " updated_at TEXT DEFAULT (datetime('now')))"
-)
+# 队列表 DDL 复用 schema_ddl 单一事实源（A6/A12 改名 + TEXT 主键后夹具与真实结构零漂移）
 
 
 def _ensure_request_queue_table():
+    from src.domains.runtime.schema_ddl import _GRAPE_T_PLUGIN_INSTALL_REQUESTS_DDL
     with db_lock:
         c = db.cursor()
-        c.execute(_REQUESTS_DDL_1090)
+        c.execute(_GRAPE_T_PLUGIN_INSTALL_REQUESTS_DDL)
         db.commit()
 
 
 def _clean_request_queue():
     with db_lock:
         c = db.cursor()
-        c.execute("DELETE FROM plugin_install_requests WHERE plugin_name LIKE 'plug-1090-%'")
+        c.execute("DELETE FROM grape_t_plugin_install_requests WHERE plugin_name LIKE 'plug-1090-%'")
         db.commit()
 
 
@@ -636,7 +625,7 @@ class TestRealQueueNegotiation:
         _clean_request_queue()
 
     def test_submit_enqueues_unified_queue(self):
-        """市场契约未合入 → 入 plugin_install_requests 统一队列（source=agent_report）。"""
+        """市场契约未合入 → 入 grape_t_plugin_install_requests 统一队列（source=agent_report）。"""
         from src.domains.runtime.engine import plugin_negotiation
         result = plugin_negotiation.submit_install_request(
             _request_payload(["plug-1090-obs"]),
@@ -646,7 +635,7 @@ class TestRealQueueNegotiation:
         assert result["queued"] == ["plug-1090-obs"]
         with db_lock:
             row = db.cursor().execute(
-                "SELECT source, repo_key, agent_type, status FROM plugin_install_requests "
+                "SELECT source, repo_key, agent_type, status FROM grape_t_plugin_install_requests "
                 "WHERE plugin_name='plug-1090-obs'").fetchone()
         assert row == ("agent_report", TEST_REPO, "coding", "queued")
 
@@ -662,7 +651,7 @@ class TestRealQueueNegotiation:
         assert second["deduped"] == ["plug-1090-dup"]
         with db_lock:
             n = db.cursor().execute(
-                "SELECT COUNT(*) FROM plugin_install_requests "
+                "SELECT COUNT(*) FROM grape_t_plugin_install_requests "
                 "WHERE plugin_name='plug-1090-dup'").fetchone()[0]
         assert n == 1
 
@@ -671,7 +660,7 @@ class TestRealQueueNegotiation:
         from src.domains.runtime.engine import plugin_negotiation
         with db_lock:
             c = db.cursor()
-            c.execute("DROP TABLE IF EXISTS plugin_install_requests")
+            c.execute("DROP TABLE IF EXISTS grape_t_plugin_install_requests")
             db.commit()
         result = plugin_negotiation.submit_install_request(
             _request_payload(["plug-1090-none"]), repo_key=TEST_REPO)
@@ -720,7 +709,7 @@ class TestAgentNegotiationEndpoints:
         # 会话 token 作用域：repo_key/agent_type 取自 token，不接受越库上报
         with db_lock:
             row = db.cursor().execute(
-                "SELECT repo_key, agent_type, source FROM plugin_install_requests "
+                "SELECT repo_key, agent_type, source FROM grape_t_plugin_install_requests "
                 "WHERE plugin_name='plug-1090-obs'").fetchone()
         assert row == (TEST_REPO, "coding", "agent_report")
 
@@ -728,7 +717,7 @@ class TestAgentNegotiationEndpoints:
         """统一队列未就绪 → 仍 200 + comment 降级回执（核心链路不阻塞）。"""
         with db_lock:
             c = db.cursor()
-            c.execute("DROP TABLE IF EXISTS plugin_install_requests")
+            c.execute("DROP TABLE IF EXISTS grape_t_plugin_install_requests")
             db.commit()
         resp = client.post("/api/plugins/agent/report-missing", json={
             "missing": [{"name": "plug-1090-degraded", "reason": "r"}],
@@ -795,7 +784,7 @@ class TestAgentEndpointRepoAccess:
         assert resp.status_code == 403, resp.text
         with db_lock:
             row = db.cursor().execute(
-                "SELECT COUNT(*) FROM plugin_install_requests "
+                "SELECT COUNT(*) FROM grape_t_plugin_install_requests "
                 "WHERE plugin_name='plug-1090-acl'").fetchone()
         assert row[0] == 0
 

@@ -7,7 +7,7 @@ Seam（公开接口，用户可见行为）：
    installed↔disabled 状态机，不删行不卸载；非法状态/不存在 → 失败。
 3. `plugin_state.get_installed_plugins` / `collect_plugin_capabilities`：disabled
    插件不出现在能力注入链（含 scene 节点声明），启用后恢复。
-4. DDL：`agent_runtimes.desired_plugins` 纳入表结构；`plugin_install_requests`
+4. DDL：`agent_runtimes.desired_plugins` 纳入表结构；`grape_t_plugin_install_requests`
    队列表幂等建表；缺件请求可落队并读出排队态。
 5. 前端 RuntimesView + i18n：期望 pills 增删、启停开关、缺件请求安装/排队态。
 """
@@ -54,7 +54,7 @@ def _clean():
                   "(SELECT id FROM grape_t_plugin_registry WHERE name LIKE ?)", (PREFIX + "%",))
         c.execute("DELETE FROM grape_t_plugin_registry WHERE name LIKE ?", (PREFIX + "%",))
         try:
-            c.execute("DELETE FROM plugin_install_requests WHERE plugin_name LIKE ?", (PREFIX + "%",))
+            c.execute("DELETE FROM grape_t_plugin_install_requests WHERE plugin_name LIKE ?", (PREFIX + "%",))
         except Exception:
             pass
         db.commit()
@@ -335,8 +335,10 @@ class TestSchemaAndQueue:
     def test_queue_ddl_and_migration_registered(self):
         from src.domains.runtime import schema_ddl
         from src.api import db_setup
-        ddl = schema_ddl._PLUGIN_INSTALL_REQUESTS_DDL
-        assert "plugin_install_requests" in ddl
+        ddl = schema_ddl._GRAPE_T_PLUGIN_INSTALL_REQUESTS_DDL
+        assert "grape_t_plugin_install_requests" in ddl
+        # A6/A12：表名冠 grape_t_ 前缀；主键 TEXT 非自增
+        assert "AUTOINCREMENT" not in ddl, ddl
         for col in ("plugin_name", "version", "source", "runtime_id", "repo_key",
                     "agent_type", "status", "created_at"):
             assert col in ddl, col
@@ -351,7 +353,7 @@ class TestSchemaAndQueue:
         from src.kernel import ddl_safety
         with db_lock:
             c = db.cursor()
-            c.execute(schema_ddl._PLUGIN_INSTALL_REQUESTS_DDL)
+            c.execute(schema_ddl._GRAPE_T_PLUGIN_INSTALL_REQUESTS_DDL)
             db.commit()
         original = ddl_safety.table_columns
 
@@ -380,7 +382,7 @@ class TestSchemaAndQueue:
             c.execute(f"DROP TABLE IF EXISTS {table}")
             c.execute(legacy_ddl)
             db.commit()
-        monkeypatch.setattr(schema_ddl, "_PLUGIN_INSTALL_REQUESTS_DDL", legacy_ddl)
+        monkeypatch.setattr(schema_ddl, "_GRAPE_T_PLUGIN_INSTALL_REQUESTS_DDL", legacy_ddl)
         monkeypatch.setattr(mig, "_TABLE", table)
         try:
             mig._ensure_desired_plugins_and_queue()
