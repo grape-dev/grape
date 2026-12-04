@@ -5217,6 +5217,33 @@ def list_llm_engine_types(user: dict = Depends(require_no_session_token)):
     return {"engine_types": types}
 
 
+@router.put("/llm-credentials/{cred_id}/toggle", operation_id="settings_llm_credential_toggle", summary="Toggle LLM credential", description="Enable/disable a user-owned LLM credential (owner only).")
+def toggle_llm_credential(cred_id: str, body: dict, user: dict = Depends(require_no_session_token)):
+    """启停用户级 LLM 凭据（仅限本人凭据）。
+
+    前端 LlmCredManager.vue（user 模式）的「禁用/启用」按钮调用本接口；
+    仓库级凭据走 /llm-credentials/repo/{cred_id}/toggle，勿混用。
+    """
+    from datetime import datetime, timezone
+    from src.kernel.session_manager import db, db_lock
+
+    with db_lock:
+        c = db.cursor()
+        row = c.execute(
+            "SELECT id FROM grape_t_user_llm_credentials WHERE id=? AND user_id=?",
+            (cred_id, user["id"])
+        ).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail={"code": 404, "message": "LLM 凭据不存在"})
+        c.execute(
+            "UPDATE grape_t_user_llm_credentials SET enabled=?, updated_at=? WHERE id=? AND user_id=?",
+            (1 if body.get("enabled") else 0, datetime.now(timezone.utc).isoformat(), cred_id, user["id"])
+        )
+        db.commit()
+    log.info(f"LLM credential toggled: user={user['username']} cred_id={cred_id} enabled={1 if body.get('enabled') else 0}")
+    return {"status": "ok", "message": "已更新"}
+
+
 @router.delete("/llm-credentials/{cred_id}", operation_id="settings_llm_credential_delete", summary="Delete LLM credential")
 def delete_llm_credential(cred_id: str, user: dict = Depends(require_no_session_token)):
     """删除 LLM 凭据。"""
