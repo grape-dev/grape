@@ -179,6 +179,7 @@ def _tool_input_fingerprint(tool, input_json) -> str:
     字符串，故先尝试解析为对象并按 key 排序重新序列化（失败则原样 strip 兜底）。
     tool 名大小写不敏感（acp 后端存在 `Bash`/`bash` 混写）。
     返回 sha1 前 16 位十六进制；空指纹（tool 与 input 都为空）返回空串，调用方跳过。
+    Issue #6049：input 为空时直接返回空串，不计为重复证据。
     """
     import hashlib
     import json as _json
@@ -188,11 +189,14 @@ def _tool_input_fingerprint(tool, input_json) -> str:
     if _norm:
         try:
             _obj = _json.loads(_norm)
+            # 空对象/空数组/None 等价于「无入参」——不计为重复证据（Issue #6049）。
+            if _obj is None or _obj == {} or _obj == []:
+                return ""
             _norm = _json.dumps(_obj, sort_keys=True, separators=(",", ":"),
                                 ensure_ascii=False)
         except Exception:
             pass
-    if not _tool and not _norm:
+    if not _norm:
         return ""
     return hashlib.sha1(f"{_tool}\n{_norm}".encode("utf-8", "replace")).hexdigest()[:16]
 

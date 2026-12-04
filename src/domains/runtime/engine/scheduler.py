@@ -3935,7 +3935,7 @@ def _sweep_no_progress_tasks(now_epoch=None) -> int:
             # __iter__ → list(cursor) 在 MySQL 后端必抛 TypeError，扫描整体失效（Issue #3772）。
             c.execute(
                 "SELECT id, event_seq, runtime_id, started_at, created_at, "
-                "skill, repo_key, env_extra, errors "
+                "skill, repo_key, env_extra, errors, agent_type "
                 "FROM agent_tasks WHERE status='running'")
             rows = c.fetchall()
     except Exception as e:
@@ -3945,9 +3945,17 @@ def _sweep_no_progress_tasks(now_epoch=None) -> int:
     _reset_no_progress_scan_failure_streak()
     requeued = 0
     for row in rows or []:
-        tid, evt_seq, _rt_id, started_at, created_at, skill, repo_key, env_extra, errors = row
+        # Issue #6049：agent_type 纳入任务视图，供阈值配置链按 agent 放宽长任务。
+        # 兼容旧游标/测试替身只返回 9 列的场景（缺列按空 agent_type 处理）。
+        if len(row) >= 10:
+            (tid, evt_seq, _rt_id, started_at, created_at, skill, repo_key,
+             env_extra, errors, agent_type) = row
+        else:
+            (tid, evt_seq, _rt_id, started_at, created_at, skill, repo_key,
+             env_extra, errors) = row
+            agent_type = ""
         task = {"skill": skill or "", "repo_key": repo_key or "",
-                "env_extra": env_extra or "{}"}
+                "env_extra": env_extra or "{}", "agent_type": agent_type or ""}
         try:
             enabled = tt.no_progress_enabled(task, cfg)
             threshold, _src = tt.no_progress_timeout_sec(task, cfg)

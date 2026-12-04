@@ -350,7 +350,13 @@ def no_progress_timeout_sec(task: Dict[str, Any], cfg: Optional[Dict[str, Any]] 
 
     skill = str(task.get("skill") or "").strip()
     repo = str(task.get("repo_key") or "").strip()
-    for section, key in (("per_skill", skill), ("per_repo", repo)):
+    # Issue #6049：阈值支持按 agent_type（coding/qa/sre）覆盖，长任务可放宽。
+    # 复用既有 agent_defaults 配置段（与任务超时同一配置源，不新增平行入口）。
+    agent = str(task.get("agent_type") or "").strip().lower()
+    for section, key in (("per_skill", skill), ("per_repo", repo),
+                         ("agent_defaults", agent)):
+        if not key:
+            continue
         entry = _section_entry(cfg, section, key)
         v = _positive_number(_no_progress_field_from_entry(entry, "no_progress_timeout_sec"))
         if v is not None:
