@@ -784,6 +784,10 @@ def _scene_engine_status(scene_id: str, cfg_nodes: list, repo_key: str = "",
     - 降级引擎本身**不计入** offline_nodes / low_score_nodes，避免把「数据缺失」当
       「物理不可达/低分」误报；同一多引擎节点内若有其它可达引擎真实低分，该节点仍
       会单列进 low_score_nodes（降级与低分是两条并行口径，不是互斥分类）。
+
+    Issue #5938 org_id 语义：显式 id/uid 绑定按引擎身份判定可达性，org_id 不参与
+    /engine-status 与派发的引擎过滤（仅作为写侧可选绑定范围与场景复制清洗依据）；
+    因此此处展示的 reachability 与派发池候选为同一口径，可直接互证。
     """
     offline_nodes: list[str] = []
     low_score_nodes: list[str] = []
@@ -799,18 +803,22 @@ def _scene_engine_status(scene_id: str, cfg_nodes: list, repo_key: str = "",
                                                runtime_ids_by_engine_uids)
 
         def _node_runtime_ids(_ids, _uids) -> list:
+            # Issue #5938：与 get_scene_engine_binding / 派发池统一——uids 为权威（D11 升格后
+            # 绑定落 uids、ids 清空），uids 空才回落 ids，避免 engine-status 与派发读侧分叉。
             _out = []
+            if _uids:
+                try:
+                    _resolved = [int(x) for x in (runtime_ids_by_engine_uids(list(_uids)) or []) if x]
+                    if _resolved:
+                        return _resolved
+                except Exception as _ue:
+                    log.warning(f"engine-status: resolve uids failed {_uids}: {_ue}")
             if _ids:
                 for _x in _ids:
                     _ci = _coerce_engine_id(_x)
                     if _ci is not None:
                         _out.append(_ci)
                 return _out
-            if _uids:
-                try:
-                    return [int(x) for x in (runtime_ids_by_engine_uids(list(_uids)) or [])]
-                except Exception as _ue:
-                    log.warning(f"engine-status: resolve uids failed {_uids}: {_ue}")
             return _out
 
         for n in (cfg_nodes or []):
@@ -2986,7 +2994,8 @@ def _filter_existing_engine_ids(eids) -> list:
     return keep
 
 
-def _validate_scene_engine_ids(nodes: list, repo_key: str, username: str = ""):
+def _validate_scene_engine_ids(nodes: list, repo_key: str, username: str = "",
+                               org_id: str = ""):
     """校验场景 nodes 的引擎绑定（Issue #1208 扩展：三模式互斥 + selector L1）：
     1. 引擎 ID 必须存在（失效 ID 优雅降级——跳过而非报错，Issue #250）
     2. scope=repo 的引擎 owner_id 必须匹配当前仓库
@@ -2996,13 +3005,19 @@ def _validate_scene_engine_ids(nodes: list, repo_key: str, username: str = ""):
        id 角色枚举校验保留，仅推翻"堵通配"这一点）
     4. Issue #1208 D7：三模式同 node 互斥——ids/uids 双非空 400；
        selector 与 ids/uids 任一非空双非空 400（保存端双非空拒绝）
-    5. Issue #1208 D13 L1：selector 标签语法/值域硬阻断 400（未知前缀文案指引 label:；
-       engine/scope 固定值域；scene 动态查 scene_market 活跃行）
+5. Issue #1208 D13 L1：selector 标签语法/值域硬阻断 400（未知前缀文案指引 label:；
+        engine/scope 固定值域；scene 动态查 scene_market 活跃行）
+    6. Issue #5938：非个人组织场景不得绑定其它组织的引擎（org_id 语义）——
+       global 引擎（org_id 空）平台共享放行；跨组织绑定 400 明确提示。
 
     Issue #3396：删除 SRE 禁广播写侧特例（原 sre-repo-worker-relax §1.2——
     SRE 空列表拒绝保存 + 仅个人/仓库级引擎）——SRE 与其他角色同口径：空
     engine_runtime_ids = 广播模式，global 引擎可绑定；越权机器由
     engine_capabilities 角色守卫在派发/认领两侧拦截。
+
+    Issue #5938 org_id 语义：派发按显式 id/uid 的引擎身份执行，org_id 不作为派发
+    过滤条件；它只约束「谁可选/可绑」（此处写侧 + 场景复制清洗），避免跨组织静默
+    占用资源。因此校验失败必须在绑定入口明确提示，而不是留到派发时才暴露。
 
     校验失败抛 HTTPException(400)；失效 runtime_id 跳过（优雅降级）。
     """
@@ -3010,6 +3025,16 @@ def _validate_scene_engine_ids(nodes: list, repo_key: str, username: str = ""):
     from src.kernel.repo_key import from_repo_key
     from src.domains.runtime.public import node_agent_role, validate_selector_tags
     _repo_norm = (from_repo_key(repo_key) or "").strip()
+    # Issue #5938：非个人组织场景的引擎绑定范围按 org_id 收紧（与场景复制清洗同尺）；
+    # 个人组织 / 未提供 org 上下文不限制（宁放行不误杀）。
+    _filter_org = ""
+    try:
+        from src.domains.mgmt.user.org_db import is_org_personal
+        if org_id and not is_org_personal(org_id):
+            _filter_org = str(org_id)
+    except Exception as _oe:
+        log.warning(f"_validate_scene_engine_ids: org scope probe failed: {_oe}")
+        _filter_org = ""
     for node in nodes:
         # Issue #955：节点 id 即角色名（id 优先、tag 兜底——兼容历史仅含 tag 的纯函数调用）
         tag = node_agent_role(node)
@@ -3143,6 +3168,16 @@ def _validate_scene_engine_ids(nodes: list, repo_key: str, username: str = ""):
                     raise HTTPException(status_code=400, detail={
                         "code": 400,
                         "message": f"节点 {tag} 的引擎 {_eid} 属于仓库 {_owner_norm}，不是当前仓库 {_repo_norm}"})
+            # Issue #5938：非个人组织场景的引擎归属校验（org_id 语义，写侧阻止 + 提示）。
+            # global 引擎（org_id 空）平台共享放行；引擎行查询失败交由存在性/能力校验兜底。
+            if _filter_org:
+                _engine_org = _rt_scenes.runtime_org_id(_eid)
+                if _engine_org and _engine_org != _filter_org:
+                    raise HTTPException(status_code=400, detail={
+                        "code": 400,
+                        "message": f"节点 {tag} 的引擎 {_eid} 属于组织 {_engine_org}，"
+                                   f"不属于当前组织 {_filter_org}，不可绑定；"
+                                   f"请选择本组织引擎或平台共享（global）引擎"})
             # 校验角色能力（Issue #955 follow-up：按节点角色匹配，'all' 通配放行——
             # 存量引擎能力表仅 'all' 行，严格匹配误杀，恢复宽匹配待角色数据面补齐后再收紧）
             # P4：删视图后能力校验走 lib 读（白名单查询 capability_tag_hit）
@@ -3278,7 +3313,8 @@ def create_scene(body: CreateSceneRequest, user: dict = Depends(require_no_sessi
     # 校验 engine_runtime_ids：scope=repo 的引擎必须属于当前仓库，且 tag 必须包含节点标签
     _validate_scene_node_roles(nodes_json := [n.model_dump() for n in body.nodes])
     _validate_scene_node_artifacts(nodes_json)  # Issue #4362：artifacts 声明严格校验（重复 key 400）
-    _validate_scene_engine_ids(nodes_json, repo_key, user.get("username") or "")
+    _validate_scene_engine_ids(nodes_json, repo_key, user.get("username") or "",
+                                   user.get("org_id") or "")
     # Issue #4443：新建场景若声明了池内无引擎具备的角色 → 400（落库即注定永久 queued）
     _validate_scene_pool_capability(nodes_json, is_new=True)
     # Issue #1208 D11：保存端透明升格（绑定值一律写 uids 清 ids，前端回读 uid 形态）
@@ -3734,7 +3770,8 @@ def update_scene(scene_id: str, body: UpdateSceneRequest, user: dict = Depends(r
     _validate_scene_node_roles(nodes_json)
     _validate_scene_node_artifacts(nodes_json)  # Issue #4362：artifacts 声明严格校验（重复 key 400）
     if repo_key:
-        _validate_scene_engine_ids(nodes_json, repo_key, user.get("username") or "")
+        _validate_scene_engine_ids(nodes_json, repo_key, user.get("username") or "",
+                                   user.get("org_id") or "")
         # Issue #4443：存量场景只 WARN 不阻断（灰度分级，避免卡住既有配置的日常修订）
         _validate_scene_pool_capability(nodes_json, is_new=False)
     # Issue #3508：候选范围清洗——非法/悬空引擎 ID 不落库，保存后配置真实生效
@@ -4430,7 +4467,8 @@ def set_scene_node_skill(scene_id: str, node_id: str, body: SceneNodeSkillBody,
     # 与保存同源的三条校验（角色枚举 / 引擎归属 / repo 场景不得引用 user 技能）
     _validate_scene_node_roles(nodes)
     try:
-        _validate_scene_engine_ids(nodes, repo_key, user.get("username") or "")
+        _validate_scene_engine_ids(nodes, repo_key, user.get("username") or "",
+                                   user.get("org_id") or "")
     except HTTPException:
         raise
     _validate_scene_skill_scope(nodes, repo_key)

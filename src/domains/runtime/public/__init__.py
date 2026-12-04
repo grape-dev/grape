@@ -7720,6 +7720,19 @@ def runtime_with_credential(runtime_id) -> tuple | None:
         return c.fetchone()
 
 
+def runtime_org_id(runtime_id) -> str:
+    """引擎所属组织（agent_runtimes.org_id）；空串 = 平台共享 global 引擎。
+
+    Issue #5938：场景绑定写侧校验用——非个人组织场景不允许绑定其它组织的引擎，
+    global（org_id 空）引擎平台共享，不限制。
+    """
+    with _any_cursor() as c:
+        c.execute("SELECT COALESCE(org_id, 0) FROM agent_runtimes WHERE id=?", (runtime_id,))
+        row = c.fetchone()
+    _val = "" if not row else str(row[0] or "").strip()
+    return "" if _val in ("", "0") else _val
+
+
 def runtime_capability_match(runtime_id, tag: str) -> bool:
     """引擎是否具备某能力标签（tag='all' 视为通配）。"""
     with _any_cursor() as c:

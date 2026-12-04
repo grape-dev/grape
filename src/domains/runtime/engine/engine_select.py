@@ -1702,12 +1702,17 @@ def pick_engine(repo_key: str, agent_type: str, fallback_runtime_id: int = 0,
         user_id = _repo_user_id(repo_key, issue_creator=issue_creator)
     if scene_id:
         try:
-            from src.api.pipeline_config import get_scene_engine_ids
-            engine_ids = get_scene_engine_ids(scene_id, agent_type, repo_key=repo, user_id=user_id)
+            # Issue #5938：与 explain/pool 统一读 get_scene_engine_binding——
+            # Issue #1208 D11 后场景绑定落 engine_runtime_uids 并清空 engine_runtime_ids，
+            # 只读 ids 会把已绑定场景误判为未绑定/全部离线。
+            from src.api.pipeline_config import get_scene_engine_binding
+            _binding = get_scene_engine_binding(scene_id, agent_type, repo_key=repo, user_id=user_id)
+            engine_ids = (_binding or {}).get("engine_ids") or []
+            engine_uids = (_binding or {}).get("engine_uids") or []
         except Exception:
-            engine_ids = []
+            engine_ids, engine_uids = [], []
     else:
-        engine_ids = []
+        engine_ids, engine_uids = [], []
     # Issue #3396：删除 SRE 禁广播特例（_sre_no_broadcast）——SRE 与其他角色同走
     # 通用选择链（role → tag → scope → health），global 池广播放开；官方机器由
     # engine_capabilities 角色守卫（派发侧 _filter_by_role + 认领侧 #658 守卫）拦截。
@@ -1715,6 +1720,20 @@ def pick_engine(repo_key: str, agent_type: str, fallback_runtime_id: int = 0,
     # 每候选过滤原因（被过滤成员也可见），选择集 members 仅在其内进行。
     # engine_ids 为空时保持空列表，使 fallback 日志也能拿到已加载候选（AC4）。
     all_members: list[dict] = []
+    if engine_uids:
+        # uid 池路径（#1208 D11）：uids 为权威，先解析候选再判角色/健康
+        all_members = _attach_loads(dedupe_engines(_engines_by_uids(engine_uids, repo, cfg)))
+        members = _filter_by_tags(all_members, agent_type)
+        if members:
+            rid, _scope = _select_rid_from_members(members, cfg, repo_key,
+                                                   agent_type, scene_id,
+                                                   log_members=all_members)
+            if rid is not None:
+                return rid
+            return None     # 集合存在但无健康成员 → engine_unavailable
+        if all_members:
+            # 已绑定但角色标签不匹配（与原 ids 路径一致：有候选但被过滤 → 失败）
+            return None
     if engine_ids:
         # 多引擎选择：查引擎详情，按优先级 + 负载选健康引擎
         all_members = _attach_loads(dedupe_engines(_engines_by_ids(engine_ids, repo, cfg)))
@@ -2700,12 +2719,19 @@ def explain_engine_selection(repo_key: str, agent_type: str, scene_id: str = "",
       reasons（会被过滤的具体原因，空 = 可通过全部过滤）；load 为派发前实时在跑数
       （与决策日志 engine_select_decision 的候选 load 同口径）
     - pool_engine_ids：广播名单（get_scene_pool_engine_ids 实际结果，None = 全灭）
-    - selected：legacy 模式实际会选中的 runtime_id（None = engine_unavailable）
+    - selected：legacy 模式实际会选中的 runtime_id（None = engine_unavailable）；
+      plugin 广播模式下仍按同一候选快照给出「诊断性」选中值（不改派发行为，
+      selected_is_diagnostic=True），便于与 /engine-status 互证。
     - selected_scope：选中候选命中的档位（repo/global/local/fallback，空 = 未选中）
+    - selected_is_diagnostic：True = plugin 广播模式下仅供取证，非实际单引擎派发。
     """
     out = {"repo": _norm_repo(repo_key), "agent_type": agent_type, "scene_id": scene_id,
-           "mode": "legacy", "bound_engine_ids": [], "candidates": [],
-           "pool_engine_ids": "", "selected": None, "selected_scope": ""}
+           "mode": "legacy", "binding_status": "", "bound_engine_ids": [],
+           "bound_engine_uids": [], "candidates": [],
+           "pool_engine_ids": "", "selected": None, "selected_scope": "",
+           "selected_is_diagnostic": False,
+           "org_semantics": "explicit-id/uid binding dispatches by engine identity; "
+                            "org_id is a write-side availability scope, not a dispatch filter"}
     try:
         from src.domains.runtime.pipeline.event_pipeline import is_plugin_mode
         if is_plugin_mode():
@@ -2716,17 +2742,28 @@ def explain_engine_selection(repo_key: str, agent_type: str, scene_id: str = "",
     repo = _norm_repo(repo_key)
     if not user_id:
         user_id = _repo_user_id(repo_key, issue_creator=issue_creator)
+    engine_ids, engine_uids = [], []
     if scene_id:
         try:
-            from src.api.pipeline_config import get_scene_engine_ids
-            engine_ids = get_scene_engine_ids(scene_id, agent_type, repo_key=repo, user_id=user_id)
+            # Issue #5938：explain 与派发/pool 同源读 binding（uids 优先、ids 回落），
+            # 消除 D11 升格后 explain bound 为空的分叉。
+            from src.api.pipeline_config import get_scene_engine_binding
+            _binding = get_scene_engine_binding(scene_id, agent_type, repo_key=repo, user_id=user_id)
+            out["binding_status"] = (_binding or {}).get("status") or ""
+            engine_ids = (_binding or {}).get("engine_ids") or []
+            engine_uids = (_binding or {}).get("engine_uids") or []
         except Exception:
-            engine_ids = []
-    else:
-        engine_ids = []
+            engine_ids, engine_uids = [], []
     out["bound_engine_ids"] = list(engine_ids or [])
-    if engine_ids:
+    out["bound_engine_uids"] = list(engine_uids or [])
+    members: list[dict] = []
+    if engine_uids:
+        members = _attach_loads(dedupe_engines(_engines_by_uids(list(engine_uids), repo, cfg)))
+        # uid 为权威形态：bound_engine_ids 回填解析出的 runtime_id，便于与 engine-status 互证
+        out["bound_engine_ids"] = [m.get("runtime_id") for m in members if m.get("runtime_id")]
+    elif engine_ids:
         members = _attach_loads(dedupe_engines(_engines_by_ids(list(engine_ids), repo, cfg)))
+    if members:
         for m in members:
             out["candidates"].append({
                 "runtime_id": m.get("runtime_id"), "name": m.get("name") or "",
@@ -2741,29 +2778,141 @@ def explain_engine_selection(repo_key: str, agent_type: str, scene_id: str = "",
     if scene_id:
         out["pool_engine_ids"] = get_scene_pool_engine_ids(
             scene_id, agent_type, repo_key=repo_key, user_id=user_id, issue_creator=issue_creator)
-    if out["mode"] == "legacy":
-        # QA 复审意见：取证 selected 必须与 candidates 同一 load 快照、同一选择逻辑，
-        # 且不得推进真实轮转序号——复用 _select_rid_from_members 并传 advance=False
-        # （peek 下一次序号，只读取证）。engine_ids 为空时 legacy 等价 fallback=0 → None。
-        if engine_ids:
-            sel_rid, sel_scope = _select_rid_from_members(
-                _filter_by_tags(members, agent_type), cfg, repo_key, agent_type, scene_id,
-                advance=False, log_members=members)
-            out["selected"] = sel_rid
-            out["selected_scope"] = sel_scope
+    # QA 复审意见：取证 selected 必须与 candidates 同一 load 快照、同一选择逻辑，
+    # 且不得推进真实轮转序号——复用 _select_rid_from_members 并传 advance=False
+    # （peek 下一次序号，只读取证）。无绑定成员时等价 fallback=0 → None。
+    # Issue #5938：plugin 广播模式同样输出诊断性 selected（不改变派发行为），
+    # 使 explain bound/pool/selected 与 /engine-status 可三方互证。
+    if members:
+        sel_rid, sel_scope = _select_rid_from_members(
+            _filter_by_tags(members, agent_type), cfg, repo_key, agent_type, scene_id,
+            advance=False, log_members=members)
+        out["selected"] = sel_rid
+        out["selected_scope"] = sel_scope
+        out["selected_is_diagnostic"] = out["mode"] != "legacy"
     return out
+
+def _scene_binding_members(binding: dict, repo_key: str, cfg: dict) -> tuple:
+    """Issue #5938：按 binding 解析候选成员（uids 优先、ids 回落）。
+
+    返回 (members, ids, uids)。与 get_scene_pool_engine_ids/pick_engine 同一读侧口径。
+    """
+    uids = (binding or {}).get("engine_uids") or []
+    ids = (binding or {}).get("engine_ids") or []
+    if uids:
+        return _engines_by_uids(uids, _norm_repo(repo_key), cfg), [], list(uids)
+    if ids:
+        return _engines_by_ids(list(ids), _norm_repo(repo_key), cfg), list(ids), []
+    return [], [], []
+
+
+def scene_binding_is_bound(scene_id: str, agent_type: str, repo_key: str = "",
+                           user_id: int = 0, issue_creator: str = "") -> bool:
+    """Issue #5938：场景该 Agent 节点是否显式绑定了引擎（派发失败文案分叉判据）。"""
+    if not scene_id:
+        return False
+    if not user_id:
+        user_id = _repo_user_id(repo_key, issue_creator=issue_creator)
+    try:
+        from src.api.pipeline_config import get_scene_engine_binding
+        binding = get_scene_engine_binding(scene_id, agent_type, repo_key=repo_key, user_id=user_id)
+    except Exception:
+        return False
+    return (binding or {}).get("status") == "bound"
+
+
+def scene_binding_stage(scene_id: str, agent_type: str, repo_key: str = "",
+                        user_id: int = 0, issue_creator: str = "") -> dict:
+    """Issue #5938：场景派发失败阶段诊断（结构化、可定位、与 /engine-status 互证）。
+
+    阶段（与 Spec 对齐）：
+    - no_scene / no_node / unbound：绑定不存在（广播或配置缺失）
+    - query_failed：配置读取异常（严格模式 fail-closed）
+    - deregistered：绑定存在但引擎行全部缺失（注销/删除）
+    - tag_filtered：绑定存在但无引擎具备该角色能力标签
+    - heartbeat / all_offline：绑定存在但全部不健康（心跳过期 / 离线 / 后端不可认领）
+    - ""：存在健康候选（不应作为失败文案）
+    返回 {stage, binding_status, engine_ids, engine_uids, healthy_ids, details}。
+    """
+    out = {"stage": "", "binding_status": "", "engine_ids": [], "engine_uids": [],
+           "healthy_ids": [], "details": []}
+    if not scene_id:
+        out["stage"] = "no_scene"
+        return out
+    if not user_id:
+        user_id = _repo_user_id(repo_key, issue_creator=issue_creator)
+    cfg = load_engine_selection()
+    try:
+        from src.api.pipeline_config import get_scene_engine_binding
+        binding = get_scene_engine_binding(scene_id, agent_type, repo_key=repo_key, user_id=user_id)
+    except Exception as e:
+        out["stage"] = "query_failed"
+        out["error"] = str(e)[:200]
+        return out
+    binding = binding or {}
+    out["binding_status"] = binding.get("status") or "no_scene"
+    out["engine_ids"] = list(binding.get("engine_ids") or [])
+    out["engine_uids"] = list(binding.get("engine_uids") or [])
+    status = out["binding_status"]
+    if status in ("no_scene", "no_node", "unbound"):
+        out["stage"] = status
+        return out
+    members, ids, uids = _scene_binding_members(binding, repo_key, cfg)
+    out["engine_ids"] = ids
+    out["engine_uids"] = uids
+    if not members:
+        out["stage"] = "deregistered"
+        return out
+    role_members = _filter_by_role(list(members), agent_type) or []
+    if not role_members:
+        out["stage"] = "tag_filtered"
+        out["details"] = [
+            {"runtime_id": m.get("runtime_id"), "name": m.get("name") or "",
+             "reason": f"tag_mismatch({','.join(_member_role_tags(m)) or 'none'})"}
+            for m in members
+        ]
+        return out
+    claimable = _backend_claimable(role_members)
+    details, healthy_ids = [], []
+    for m in role_members:
+        if _backend_blocked(m, claimable):
+            details.append({"runtime_id": m.get("runtime_id"), "name": m.get("name") or "",
+                            "reason": "backend_unavailable"})
+            continue
+        if _health_ok(m):
+            healthy_ids.append(m.get("runtime_id"))
+            continue
+        if (m.get("status") or "") != "online":
+            reason = f"status={m.get('status') or 'offline'}"
+        elif not m.get("healthy"):
+            reason = "healthy=0"
+        else:
+            reason = f"stale_heartbeat>{_RUNTIME_STALE_SECONDS}s"
+        details.append({"runtime_id": m.get("runtime_id"), "name": m.get("name") or "",
+                        "reason": reason})
+    out["healthy_ids"] = healthy_ids
+    out["details"] = details
+    if healthy_ids:
+        return out
+    if any(str(d.get("reason") or "").startswith("stale_heartbeat") for d in details):
+        out["stage"] = "heartbeat"
+    else:
+        out["stage"] = "all_offline"
+    return out
+
 
 def scene_dispatch_failure_reason(scene_id: str, agent_type: str, repo_key: str = "",
                                   user_id: int = 0, issue_creator: str = "") -> str:
-    """Issue #541：场景派发失败原因判定（调用方在 get_scene_pool_engine_ids 返回 None 后使用）。
+    """Issue #541/#5938：场景派发失败原因判定（调用方在池/选择返回 None 后使用）。
 
-    区分失败（此前统一报「场景绑定的引擎全部离线」，无法定位真实原因）：
-    1. 场景仓内不存在：scene_id 未绑定到该仓库（典型为误绑模板场景名，
-       回退全局模板行后无引擎）→ 提示重新应用场景
-    2. 场景未绑定引擎：仓内场景存在但该 Agent 节点 engine_runtime_ids 为空
-    3. 引擎全部离线：节点声明了引擎但池判定全灭（在线状态/心跳不健康）
-    4. Issue #653：绑定的引擎已注销（agent_runtimes 行不存在/被删）→ 空候选
-    5. Issue #653：场景/引擎查询异常（严格模式 fail-closed）
+    按阶段输出（此前统一报「场景绑定的引擎全部离线」，无法定位真实原因）：
+    1. no_scene：场景仓内不存在（误绑模板场景名 / 回退 default）→ 提示重新应用场景
+    2. no_node：场景存在但无该 Agent 节点
+    3. unbound：节点未绑定引擎（全量广播）；广播无候选不属于此函数职责
+    4. query_failed：配置读取异常（严格模式 fail-closed）
+    5. deregistered：绑定引擎行全部缺失（已注销/被删）
+    6. tag_filtered：绑定引擎均不具备该角色能力标签
+    7. heartbeat / all_offline：绑定存在但全部不健康（心跳过期 / 离线 / 后端不可认领）
     """
     if not scene_id:
         return f"场景未绑定引擎（scene=空, agent={agent_type}），请先为任务绑定场景"
@@ -2772,28 +2921,47 @@ def scene_dispatch_failure_reason(scene_id: str, agent_type: str, repo_key: str 
             from src.api.pipeline_config import scene_exists_in_repo
             if not scene_exists_in_repo(scene_id, repo_key):
                 return (f"场景 {scene_id} 仓内不存在（仓库 {repo_key}，可能绑定了模板场景名"
-                        f"而非仓内副本，Issue #541），请重新应用场景后再派发（agent={agent_type}）")
+                        f"而非仓内副本，Issue #541），请重新应用场景后再派发（agent={agent_type}，"
+                        f"stage=no_scene）")
         except Exception as _e:
             log.warning(f"scene_dispatch_failure_reason: repo existence check failed: {_e}")
-    try:
-        from src.api.pipeline_config import get_scene_engine_ids
-        ids = get_scene_engine_ids(scene_id, agent_type, repo_key=repo_key, user_id=user_id) or []
-    except Exception as _e:
-        # Issue #653：查询异常（严格模式 fail-closed）——报查询失败而非误导性的「未绑定」
-        log.warning(f"scene_dispatch_failure_reason: engine ids lookup failed: {_e}")
-        return (f"场景引擎查询失败（scene={scene_id}, agent={agent_type}，{_e}），"
+    diag = scene_binding_stage(scene_id, agent_type, repo_key=repo_key,
+                               user_id=user_id, issue_creator=issue_creator)
+    stage = diag.get("stage") or ""
+    ids = diag.get("engine_ids") or []
+    uids = diag.get("engine_uids") or []
+    _bind = ids or uids
+    if stage == "query_failed":
+        return (f"场景引擎查询失败（scene={scene_id}, agent={agent_type}，"
+                f"{diag.get('error') or 'unknown'}，stage=query_failed），"
                 f"严格模式下宁失败不派发（Issue #653），请检查数据库后重试")
-    if not ids:
-        return f"场景未绑定引擎（scene={scene_id}, agent={agent_type}），请在场景中为该 Agent 配置引擎"
-    # Issue #653：绑定存在但引擎行全部缺失 → 与「全部离线」区分，提示引擎被注销
-    try:
-        members = _engines_by_ids(ids, _norm_repo(repo_key), load_engine_selection())
-    except Exception:
-        members = None
-    if members is not None and not members:
+    if stage == "no_scene":
+        return (f"场景配置不存在（scene={scene_id}, agent={agent_type}, stage=no_scene），"
+                f"请重新应用场景后再派发")
+    if stage == "no_node":
+        return (f"场景 {scene_id} 无该 Agent 节点（agent={agent_type}, stage=no_node），"
+                f"请检查场景节点配置")
+    if stage == "unbound":
+        return f"场景未绑定引擎（scene={scene_id}, agent={agent_type}, stage=unbound），请在场景中为该 Agent 配置引擎"
+    if stage == "deregistered":
         return (f"场景绑定的引擎已注销或不存在（scene={scene_id}, agent={agent_type}, "
-                f"engines={ids}），请检查引擎注册状态后重新配置（Issue #653）")
-    return f"场景绑定的引擎全部离线（scene={scene_id}, agent={agent_type}, engines={ids}），请检查引擎在线状态"
+                f"engines={_bind}，stage=deregistered），请检查引擎注册状态后重新配置（Issue #653）")
+    if stage == "tag_filtered":
+        _detail = "; ".join(
+            f"{d.get('name') or '?'}(id={d.get('runtime_id')}):{d.get('reason')}"
+            for d in (diag.get("details") or []))
+        return (f"场景绑定的引擎均不具备角色 '{agent_type}' 的能力标签"
+                f"（scene={scene_id}, agent={agent_type}, engines={_bind}, stage=tag_filtered；"
+                f"{_detail or 'no capability tags'}），请在场景中改绑具备该角色能力的引擎")
+    if stage in ("heartbeat", "all_offline"):
+        _detail = "; ".join(
+            f"{d.get('name') or '?'}(id={d.get('runtime_id')}):{d.get('reason')}"
+            for d in (diag.get("details") or []))
+        return (f"场景绑定的引擎全部离线（scene={scene_id}, agent={agent_type}, engines={_bind}, "
+                f"stage={stage}；{_detail or 'no healthy engine'}），请检查引擎在线状态与心跳"
+                f"（可与 /engine-status 的 reachability 互证）")
+    return (f"场景绑定的引擎当前无可用候选（scene={scene_id}, agent={agent_type}, "
+            f"engines={_bind}, stage={stage or 'unknown'}），请检查引擎在线状态")
 
 from src.kernel.repo_key import repo_key_in_params
 

@@ -4695,7 +4695,8 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
     # 执行分派：从引擎集合选引擎（专属→全局→本机，engine-selection-design.md v2）；
     # Phase 3 (#699)：所有路径统一入队（queue_remote/direct 均经 enqueue_task）。
     from src.domains.runtime.engine.engine_select import (
-        pick_engine, engine_name, get_scene_pool_engine_ids, POOL_SOURCE_SCENE_MISSING)
+        pick_engine, engine_name, get_scene_pool_engine_ids, POOL_SOURCE_SCENE_MISSING,
+        scene_binding_is_bound, scene_dispatch_failure_reason)
     from src.domains.runtime.engine.service import get_execution_mode, EXEC_MODE_DIRECT
     # Issue #1208：入队三分叉（selector / uid 池 / legacy id）——selector 非空走 selector
     # 路径（fail-closed 零命中不入队 + 文案分流），否则回落既有池路径（行为零变化）
@@ -4743,6 +4744,12 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
         # 「无可用引擎」——否则运营只能看到「引擎离线」，丢失真实原因
         if _scene_missing:
             _fail_event(seq, _scene_missing_failure_reason(_issue_scene, agent_type, repo_key))
+        elif _issue_scene and scene_binding_is_bound(
+                _issue_scene, agent_type, repo_key=repo_key, user_id=_issue_scene_uid):
+            # Issue #5938：绑定场景失败必须给出阶段化原因（deregistered/tag_filtered/
+            # heartbeat/all_offline），不再笼统报 engine_unavailable。
+            _fail_event(seq, scene_dispatch_failure_reason(
+                _issue_scene, agent_type, repo_key=repo_key, user_id=_issue_scene_uid))
         else:
             _fail_event(seq, _engine_unavailable_reason_5294())
         return result
@@ -4759,7 +4766,11 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
         _create_failed_task(repo_key, seq, agent_type, backend or "", skill_name,
                             skill_path, skill_id, evt, issue_id, runtime_id or 0,
                             pool_engine_source=_pool_source)
-        _reason_offline = f"场景绑定的引擎全部离线（scene={_issue_scene}, agent={agent_type}），请检查引擎在线状态"
+        # Issue #5938：绑定场景池解析为空时输出阶段化原因（deregistered/tag_filtered/
+        # heartbeat/all_offline），保留兜底文案以防诊断函数异常。
+        _reason_offline = scene_dispatch_failure_reason(
+            _issue_scene, agent_type, repo_key=repo_key, user_id=_issue_scene_uid) \
+            or f"场景绑定的引擎全部离线（scene={_issue_scene}, agent={agent_type}），请检查引擎在线状态"
         # Issue #5294：开关开启后本机直连行不再参与派发/认领——若全站已无远端在线引擎，
         # 「全部离线」与「请配置本机引擎」都是误导（用户照做仍拿到同一个空池），点明开关。
         if _no_remote_online_engine_5294():
