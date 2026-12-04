@@ -45,9 +45,35 @@ _QUEUE_COLUMN_DDL = {
 VERSION = "202612040001"
 
 
+def _ensure_queue_indexes(c) -> None:
+    """A7（PR #2871）：队列查询索引（runtime_id / repo_key 过滤面）。
+
+    双后端择一执行（MySQL 无 IF NOT EXISTS 且 TEXT 列需前缀长度；SQLite 相反），
+    建索引失败仅告警不阻断盖章（同 webhook_inbox 索引范式）。
+    """
+    from src.kernel.config import log
+    from src.kernel.mysql_compat import get_db_backend
+    from src.domains.runtime.schema_ddl import _PLUGIN_INSTALL_REQUESTS_INDEXES
+
+    mysql_backend = get_db_backend() == "mysql"
+    for table, name, mysql_cols, sqlite_cols in _PLUGIN_INSTALL_REQUESTS_INDEXES:
+        try:
+            if mysql_backend:
+                c.execute("SELECT COUNT(*) FROM information_schema.statistics "
+                          "WHERE table_schema=DATABASE() AND table_name=? AND index_name=?",
+                          (table, name))
+                if int((c.fetchone() or [0])[0] or 0) == 0:
+                    c.execute(f"CREATE INDEX {name} ON {table} {mysql_cols}")
+            else:
+                c.execute(f"CREATE INDEX IF NOT EXISTS {name} ON {table} {sqlite_cols}")
+        except Exception as e:  # noqa: BLE001 - 索引失败不阻断队列建表
+            log.warning(f"{VERSION}: queue index {name} skipped: {e}")
+
+
 def _ensure_desired_plugins_and_queue() -> None:
     from src.api import db_setup as ds
-    from src.domains.runtime.schema_ddl import _GRAPE_T_PLUGIN_INSTALL_REQUESTS_DDL as _PLUGIN_INSTALL_REQUESTS_DDL
+    from src.domains.runtime.schema_ddl import (
+        _GRAPE_T_PLUGIN_INSTALL_REQUESTS_DDL as _PLUGIN_INSTALL_REQUESTS_DDL)
     from src.kernel.config import log
     from src.kernel.owner_db import db_pair
 
@@ -59,6 +85,7 @@ def _ensure_desired_plugins_and_queue() -> None:
             for col in _QUEUE_REQUIRED_COLUMNS:
                 ds._ensure_column(c, _TABLE, col, _QUEUE_COLUMN_DDL[col],
                                   allow_copy=True, strict=True)
+        _ensure_queue_indexes(c)
         if ds._table_present(c, _RUNTIME_TABLE):
             col, ddl = _COLUMN
             ds._ensure_column(c, _RUNTIME_TABLE, col, ddl, allow_copy=True, strict=True)

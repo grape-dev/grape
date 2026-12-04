@@ -77,6 +77,7 @@
     "grape_t_merge_gate_log": "insight",
     "grape_t_oauth_channels": "mgmt",
     "grape_t_patrol_findings": "mgmt",
+    "grape_t_plugin_install_requests": "runtime",
     "grape_t_repo_credentials": "insight",
     "grape_t_repo_platforms": "mgmt",
     "grape_t_webhook_inbox": "runtime",

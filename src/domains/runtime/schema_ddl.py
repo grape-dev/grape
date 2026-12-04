@@ -830,3 +830,14 @@ CREATE TABLE IF NOT EXISTS grape_t_plugin_install_requests (
     updated_at  TEXT DEFAULT (datetime('now'))
 )
 """
+
+# A7（PR #2871）：队列读侧按 runtime_id / repo_key 过滤、ORDER BY id DESC——补查询
+# 索引。双后端列定义同 _WEBHOOK_INBOX_INDEXES 范式（MySQL：无 IF NOT EXISTS、TEXT
+# 列必须给前缀长度；SQLite：支持 IF NOT EXISTS、不支持前缀长度），由迁移 ensure 侧
+# 按后端择一执行，任一后端静默跳过都会让索引治理单边生效。
+_PLUGIN_INSTALL_REQUESTS_INDEXES = (
+    ("grape_t_plugin_install_requests", "idx_plugin_install_requests_runtime",
+     "(runtime_id)", "(runtime_id)"),
+    ("grape_t_plugin_install_requests", "idx_plugin_install_requests_repo",
+     "(repo_key(255))", "(repo_key)"),
+)

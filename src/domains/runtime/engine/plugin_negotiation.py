@@ -17,11 +17,39 @@ from src.kernel.id_gen import uuid7_str
 """
 import json
 import logging
+from datetime import datetime, timedelta, timezone
+
+from src.kernel.config import env_int
 
 logger = logging.getLogger(__name__)
 
 REPORT_TYPE = "missing_plugin_report"
 REQUEST_TYPE = "plugin_install_request"
+
+#: 缺件队列保留期，天（A7/B2 数值证据门 · PR #2871 待决策清单）：
+#: `<undecided: 需要实测入队速率与运营查询窗口>`——默认 30 为工程临时值
+#: （队列低频、行小，此前只增不删的形态下防表无限增长），可用
+#: PLUGIN_INSTALL_REQUEST_TTL_DAYS 收紧/放宽（env_int 受控解析，非法值回退
+# 并告警）。归档需求出现前不建第二张表，超期行直接清理（保留期内语义不变）。
+_QUEUE_TTL_DAYS = env_int(
+    "PLUGIN_INSTALL_REQUEST_TTL_DAYS", 30,
+    why="缺件安装队列保留天数（A7 待定值：临时工程默认，见 PR #2871 待决策清单）")
+
+
+def _purge_stale_queue_rows(c) -> int:
+    """删除超保留期的队列行（A7：防只增不删；尽力而为，失败不阻断入队）。
+
+    created_at 列两后端同为 'YYYY-MM-DD HH:MM:SS' 文本形态，字典序即时间序，
+    与 Python 生成的 cutoff 字符串直接比较（双后端同语义，不引入方言函数）。
+    """
+    try:
+        cutoff = (datetime.now(timezone.utc)
+                  - timedelta(days=_QUEUE_TTL_DAYS)).strftime("%Y-%m-%d %H:%M:%S")
+        cur = c.execute(
+            "DELETE FROM grape_t_plugin_install_requests WHERE created_at < ?", (cutoff,))
+        return int(getattr(cur, "rowcount", 0) or 0)
+    except Exception:
+        return 0
 
 
 def _plugin_name(entry) -> str:
@@ -114,6 +142,10 @@ def _enqueue_unified_queue(request: dict, repo_key: str = "", agent_type: str = 
         db, db_lock = db_pair("runtime")
         with db_lock:
             c = db.cursor()
+            # A7：入队是低频写路径，顺带清理超保留期行（尽力而为，不影响入队结果）
+            purged = _purge_stale_queue_rows(c)
+            if purged:
+                logger.debug("plugin_install_requests purged %d stale row(s)", purged)
             for it in (request or {}).get("items", []):
                 if not isinstance(it, dict):
                     continue

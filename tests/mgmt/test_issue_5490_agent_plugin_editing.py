@@ -667,3 +667,62 @@ def test_desired_plugins_boundary_max():
     with pytest.raises(HTTPException) as exc:
         _normalize_desired_plugin_names(ok + ["plug-overflow"])
     assert exc.value.status_code == 400
+
+
+# ── 8. A7（PR #2871）：队列保留策略 + 查询索引 ───────────────────────────────
+
+class TestQueueRetentionAndIndexes:
+    def test_migration_creates_query_indexes(self):
+        """A7：迁移 ensure 在队列表上补 runtime_id / repo_key 查询索引（sqlite 侧）。"""
+        from src.domains.runtime.migrations import (
+            plugin_desired_plugins_and_install_queue as mig)
+
+        mig._ensure_desired_plugins_and_queue()
+        with db_lock:
+            rows = db.cursor().execute(
+                "SELECT name FROM sqlite_master WHERE type='index' "
+                "AND tbl_name='grape_t_plugin_install_requests'").fetchall()
+        names = {r[0] for r in rows}
+        assert "idx_plugin_install_requests_runtime" in names, names
+        assert "idx_plugin_install_requests_repo" in names, names
+
+    def test_enqueue_purges_stale_rows_keeps_fresh(self):
+        """A7：入队时清理超保留期行（默认 30 天）；保留期内行不受影响。"""
+        from datetime import datetime, timedelta, timezone
+        from src.kernel.id_gen import uuid7_str
+        from src.domains.runtime.engine import plugin_negotiation
+
+        stale = (datetime.now(timezone.utc) - timedelta(days=40)).strftime("%Y-%m-%d %H:%M:%S")
+        with db_lock:
+            c = db.cursor()
+            c.execute(_DDL())
+            for name, created in ((PREFIX + "stale-old", stale),
+                                  (PREFIX + "fresh-keep", None)):
+                c.execute(
+                    "INSERT INTO grape_t_plugin_install_requests "
+                    "(id, plugin_name, version, source, runtime_id, repo_key, agent_type, "
+                    "status, created_at, updated_at) VALUES (?,?,?,?,?,?,?,'queued',?,?)",
+                    (uuid7_str(), name, "", "console", 0, "gitcode:o/r", "coding",
+                     created or datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
+                     created or datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")))
+            db.commit()
+
+        out = plugin_negotiation.submit_install_request(
+            {"type": "plugin_install_request",
+             "items": [{"name": PREFIX + "purge-trigger", "reason": "test"}],
+             "source_task": "purge-test", "channel": "unified_queue"},
+            repo_key="gitcode:o/r", agent_type="coding")
+        assert out.get("submitted") and out.get("channel") == "unified_queue", out
+
+        with db_lock:
+            names = {r[0] for r in db.cursor().execute(
+                "SELECT plugin_name FROM grape_t_plugin_install_requests "
+                "WHERE plugin_name LIKE ?", (PREFIX + "%",)).fetchall()}
+        assert PREFIX + "stale-old" not in names, "超保留期（40 天）的行应被清理"
+        assert PREFIX + "fresh-keep" in names, "保留期内的行不得被误删"
+        assert PREFIX + "purge-trigger" in names
+
+
+def _DDL() -> str:
+    from src.domains.runtime.schema_ddl import _GRAPE_T_PLUGIN_INSTALL_REQUESTS_DDL
+    return _GRAPE_T_PLUGIN_INSTALL_REQUESTS_DDL
