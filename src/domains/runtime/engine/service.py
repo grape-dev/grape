@@ -7640,6 +7640,17 @@ def finalize_by_stream_end(task_id: str, fallback_text: str = "", exit_code: int
         return revive_timeout_task(task_id, fallback_text or "", exit_code, usage=usage or {})
     if _st in TASK_TERMINAL_STATUSES:
         return False
+    # 架构守护 #2979 F6：续跑回队后（status=queued + HANDOFF_RESUME 标记），
+    # 无 run_token 的老 worker 迟到流收尾不应把 attempt 推到 2 / 提前发升级卡片。
+    # complete_task 侧已有 resume_pending 守卫；此处补齐入口侧同款守卫。
+    try:
+        from src.domains.runtime.handoff_guard import resume_pending
+        if resume_pending(task):
+            log.info(f"finalize_by_stream_end: task {task_id} awaits handoff resume, "
+                     f"skip stale stream-end (status={_st})")
+            return False
+    except Exception as _rp:  # noqa: BLE001 - 守卫失败不阻断正常收尾
+        log.debug(f"finalize resume_pending guard skipped task={task_id}: {_rp}")
     # 单闸门（QA #2979 CS2-05 修正注释）：交接判定/续跑/升级仅此入口——流收尾。
     # 缺交接 → 立即告警（alert_at=1），然后**照常收尾**，不把任务挂在 running。
     # Issue #5425 R1：首次缺交接先尝试「原会话续跑一次」；续跑轮尚未收尾时

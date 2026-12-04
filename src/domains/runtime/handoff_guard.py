@@ -741,12 +741,17 @@ def _append_resume_marker(task: dict, source: str) -> None:
 
 
 def _session_free(svc, task_id: str, db) -> bool:
-    """同会话并发守卫：db_lock 内无 running/dispatched 兄弟（查询异常 → 不续跑）。"""
+    """同会话并发守卫：db_lock 内无 running/dispatched 兄弟（查询异常 → 不续跑）。
+
+    架构守护 #2979 F3：_session_serial_holder 查询异常时返回 None（语义「不确定」），
+    ``not None`` 恒为 True——把「查不到」当成「空闲」会越过并发守卫造成同会话双跑。
+    必须用 ``holder == ""``（空串 = 确认无持有者）；None（异常）与任何非空值都不续跑。
+    """
     try:
         holder = svc._session_serial_holder(db.cursor(), task_id)
     except Exception:
         return False
-    return not holder
+    return holder == ""
 
 
 def _mark_resume_skipped(task_id: str, reason: str) -> None:
@@ -806,7 +811,7 @@ def _alert_fields(task: dict, report: dict, attempt: int) -> list[tuple[str, str
         ("🎯 Issue", f"#{ident}" if ident else "—"),
         ("🧩 节点", node or "—"),
         ("➡️ 下一棒", target or "无（需人工决定下一步）"),
-        ("🔁 连续自报", f"{int(attempt or ESCALATE_AT)} 次"),
+        ("🔁 连续自报", f"{max(int(attempt or 0), 1)} 次"),
         ("🧭 建议下一步", f"核对节点产物后手工交接给 {target}" if target
          else "核对节点产物后手工挂待审核/待澄清"),
     ]
@@ -820,7 +825,7 @@ def _alert_text(task: dict, report: dict, attempt: int) -> str:
     node = str((report or {}).get("node") or (task or {}).get("agent_type") or "")
     target = str((report or {}).get("target_agent") or "")
     lines = [
-        f"该任务已连续 {int(attempt or ESCALATE_AT)} 次自报完成，但既没交下一棒、"
+        f"该任务已连续 {max(int(attempt or 0), 1)} 次自报完成，但既没交下一棒、"
         f"也没挂待审核/待澄清，平台不会自动推进，请人工处理。",
         f"仓库：{_repo_full(repo_key)} / Issue：#{ident} / 节点：{node}"
         f"{('（下一棒 ' + target + '）') if target else ''}",
