@@ -276,6 +276,16 @@ def _self_loop_payload(evt: dict) -> dict:
     return pl if isinstance(pl, dict) else {}
 
 
+def _is_internal_trigger_event(evt: dict) -> bool:
+    """S31：平台内部触发事件（建单直发/挂单触发），不是 VCS webhook 投递回放。
+
+    平台建单后 VCS 回投的 issue_opened 回声会被正确拦下并留 outbound_ledger_hit 留痕，
+    而留痕表无保留期——若不豁免，平台自己那条事件的重派会被自己建单的回声永久封死
+    （现网 2026-12-04 event 168773：4 次重派全 409）。
+    """
+    return bool(_self_loop_payload(evt).get("_grape_internal_trigger"))
+
+
 def _self_loop_issue_number(payload: dict) -> str:
     _oa = payload.get("object_attributes")
     _oa = _oa if isinstance(_oa, dict) else {}
@@ -346,6 +356,12 @@ def _self_loop_block_info(evt: dict) -> dict:
             "provider": "", "content_type": "", "content_id": ""}
     evt_type = evt.get("event_type", "") or ""
     if evt_type not in _LEDGER_EVENT_TYPES:
+        return info
+    # S31：内部触发事件（平台自己建单/挂单）不是 webhook 投递回放，重派它不会复活回声，
+    # 与台账源原本就有的内部触发豁免口径对齐——留痕源与台账源一并跳过。
+    if _is_internal_trigger_event(evt):
+        log.info(f"[self-loop-clear] internal-trigger event, skip guard: "
+                 f"repo={evt.get('repo_key', '')} issue={evt.get('issue_id', '')} type={evt_type}")
         return info
     prov, ct, cid = _self_loop_event_meta(evt)
     info.update(provider=prov, content_type=ct, content_id=cid)
