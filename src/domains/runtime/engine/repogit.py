@@ -590,20 +590,10 @@ def _exclude_in_git(issue_dir: str, *names: str, token: str = "") -> None:
             return
         if not os.path.isabs(path):
             path = os.path.join(issue_dir, path)
-        raw = ""
-        if os.path.isfile(path):
-            with open(path, "r", encoding="utf-8", errors="replace") as f:
-                raw = f.read()
-        lines = raw.splitlines()
-        # Issue #6036：敏感/运行时排除模式由 `_exclude_marker_in_git` 并入 wanted，
-        # 此处只按缺失名单登记，避免与 worktree_guard 的读-补-追加逻辑分叉。
-        missing = [name for name in wanted if name not in lines]
-        if not missing:
-            return
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        prefix = "\n" if (raw and not raw.endswith("\n")) else ""
-        with open(path, "a", encoding="utf-8") as f:
-            f.write(prefix + "\n".join(missing) + "\n")
+        # Issue #6036：读-补-追加统一走 append_exclude_patterns，避免三处登记逻辑分叉；
+        # wanted 由 `_exclude_marker_in_git` 并入会话 token/`.grape/`/marker/lease 等模式。
+        from src.domains.runtime.engine.worktree_guard import append_exclude_patterns
+        append_exclude_patterns(path, list(wanted))
     except Exception as e:
         # 只读 gitdir（#2245/#1891）→ 只记 warning，脏检测另有白名单兜底
         log.warning(f"workspace exclude failed {issue_dir} names={wanted}: {e}")
@@ -1817,7 +1807,7 @@ _GIT_TIMEOUT_RETURN_CODE = 124
 
 def _run_git(args: list, token: str = "", timeout: int = 900, scheme: str = "",
              provider: str = "", username: str = "", repo_key: str = "",
-             ca_bundle: str = ""):
+             ca_bundle: str = "", binary: bool = False):
     """执行 git；凭据/TLS 经环境（GIT_CONFIG_COUNT）注入，不进 argv、不进日志。
 
     鉴权来源沿用 arch-weekly-11 的派生链（clone_params / clone_identity），
@@ -1827,6 +1817,8 @@ def _run_git(args: list, token: str = "", timeout: int = 900, scheme: str = "",
 
     scheme 由平台卡 clone_auth 决定（gitcode/github=x-access-token 现状，
     gitlab=oauth2，gitee=basic_password）；传 repo_key 时自动按卡解析 scheme 与 CA。
+    ``binary=True`` 时以字节返回 stdout/stderr（凭据扫描需原始字节，避免文本解码
+    漏掉 UTF-16/二进制内容）；默认仍为文本，保持既有调用方语义不变。
     """
     from src.domains.runtime.vcs.clone_endpoint import (
         CloneEndpointError as _CloneEndpointError,
@@ -1892,13 +1884,15 @@ def _run_git(args: list, token: str = "", timeout: int = 900, scheme: str = "",
         env[f"GIT_CONFIG_VALUE_{_i}"] = _v
     env["GIT_CONFIG_COUNT"] = str(_offset + len(_pairs))
     try:
-        return subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=timeout)
+        return subprocess.run(cmd, env=env, capture_output=True, text=not binary,
+                              timeout=timeout)
     except subprocess.TimeoutExpired:
         # Issue #5006：超时与「进程起不来/其它异常」必须可区分。返回带 124 的
         # 合成结果而非 None，调用方据此落 GIT_FETCH_TIMEOUT，并保留可读原文。
         log.warning(f"repogit git subprocess timed out after {timeout}s {args[:3]}")
         return subprocess.CompletedProcess(
-            cmd, _GIT_TIMEOUT_RETURN_CODE, "",
+            cmd, _GIT_TIMEOUT_RETURN_CODE, b"" if binary else "",
+            b"git subprocess timed out" if binary else
             f"git subprocess timed out after {timeout}s")
     except Exception as e:
         log.warning(f"repogit git exec failed {args[:3]}: {e}")
@@ -3515,26 +3509,15 @@ def _prepare_session_gitdir(repo_key: str, session: str, worktree: str,
             return f"copy session git config {key} failed"
     try:
         info = os.path.join(session, "info")
-        os.makedirs(info, exist_ok=True)
         # Issue #6036：除会话 gitdir 外，`.grape-sess-*.tok`、`.grape/` 运行时目录与
         # 工作区 marker/lease/askpass 也必须排除，避免快照 `git add -A` 把凭据与对象
         # 库写入分支历史。与 worktree_guard.WORKSPACE_EXCLUDE_PATTERNS 同口径。
         from src.domains.runtime.engine.worktree_guard import (
-            WORKSPACE_EXCLUDE_PATTERNS)
-        _existing: set = set()
-        _exclude_path = os.path.join(info, "exclude")
-        if os.path.isfile(_exclude_path):
-            with open(_exclude_path, "r", encoding="utf-8", errors="replace") as _ef:
-                _existing = set(_ef.read().splitlines())
-        _missing = [p for p in WORKSPACE_EXCLUDE_PATTERNS if p not in _existing]
-        if _missing:
-            _prefix = ""
-            if os.path.isfile(_exclude_path) and os.path.getsize(_exclude_path) > 0:
-                with open(_exclude_path, "rb") as _ef:
-                    _ef.seek(-1, os.SEEK_END)
-                    _prefix = "" if _ef.read(1) == b"\n" else "\n"
-            with open(_exclude_path, "a", encoding="utf-8") as f:
-                f.write(_prefix + "\n".join(_missing) + "\n")
+            WORKSPACE_EXCLUDE_PATTERNS,
+            append_exclude_patterns,
+        )
+        append_exclude_patterns(os.path.join(info, "exclude"),
+                                WORKSPACE_EXCLUDE_PATTERNS)
     except OSError as e:
         return f"prepare session git dir failed: {e}"
     return ""

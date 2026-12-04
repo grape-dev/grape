@@ -40,13 +40,12 @@ Issue #2041（docs/issue-2041/plan.md）：worktree 删除/重置入口曾无条
 """
 from __future__ import annotations
 
+import fnmatch
 import hashlib
 import json
-import fnmatch
 import os
 import re
 import shutil
-import subprocess
 
 from src.kernel.config import log
 
@@ -133,9 +132,35 @@ def _workspace_gitdir_rel(wt_dir: str) -> str:
         real_gd = os.path.realpath(gitdir)
         if real_gd == real_wt or real_gd.startswith(real_wt + os.sep):
             return os.path.relpath(real_gd, real_wt).replace(os.sep, "/")
-    except Exception:
-        pass
+    except (OSError, ValueError, ImportError) as e:
+        log.debug(f"worktree guard gitdir resolve failed {wt_dir}: {e}")
     return ""
+
+
+def append_exclude_patterns(path: str, patterns) -> list:
+    """幂等追加缺失的 exclude 模式，返回本次新增列表（无新增 → []）。
+
+    三处 exclude 登记（worktree_guard / repogit 会话 gitdir / marker）共用本函数，
+    避免「读-补-追加」逻辑分叉：统一处理父目录创建、末行换行与去重。
+    """
+    existing: set = set()
+    if os.path.isfile(path):
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            existing = set(f.read().splitlines())
+    missing = [p for p in patterns if p not in existing]
+    if not missing:
+        return []
+    parent = os.path.dirname(path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    prefix = ""
+    if os.path.isfile(path) and os.path.getsize(path) > 0:
+        with open(path, "rb") as f:
+            f.seek(-1, os.SEEK_END)
+            prefix = "" if f.read(1) == b"\n" else "\n"
+    with open(path, "a", encoding="utf-8") as f:
+        f.write(prefix + "\n".join(missing) + "\n")
+    return missing
 
 
 def ensure_workspace_git_excludes(wt_dir: str, token: str = "") -> dict:
@@ -159,25 +184,12 @@ def ensure_workspace_git_excludes(wt_dir: str, token: str = "") -> dict:
             return out
         if not os.path.isabs(path):
             path = os.path.join(wt_dir, path)
-        existing: set = set()
-        if os.path.isfile(path):
-            with open(path, "r", encoding="utf-8", errors="replace") as f:
-                existing = set(f.read().splitlines())
         patterns = list(WORKSPACE_EXCLUDE_PATTERNS)
         gd_rel = _workspace_gitdir_rel(wt_dir)
         if gd_rel and gd_rel != ".git":
             patterns.append(gd_rel + "/")
-        missing = [p for p in patterns if p not in existing]
-        if missing:
-            os.makedirs(os.path.dirname(path), exist_ok=True)
-            prefix = ""
-            if os.path.isfile(path) and os.path.getsize(path) > 0:
-                with open(path, "rb") as f:
-                    f.seek(-1, os.SEEK_END)
-                    prefix = "" if f.read(1) == b"\n" else "\n"
-            with open(path, "a", encoding="utf-8") as f:
-                f.write(prefix + "\n".join(missing) + "\n")
-        out.update(ok=True, path=path, added=missing)
+        added = append_exclude_patterns(path, patterns)
+        out.update(ok=True, path=path, added=added)
         return out
     except Exception as e:
         out["error"] = str(e)
@@ -199,6 +211,55 @@ _CREDENTIAL_PATTERNS = (
         r"\s*[:=]\s*['\"][^'\"$]{8,}['\"]")),
 )
 
+#: 同一批模式的字节形态：在原始字节流上扫描，避免文本解码把二进制/UTF-16 漏掉。
+_CREDENTIAL_PATTERNS_BYTES = tuple(
+    (kind, re.compile(pat.pattern.encode("ascii")))
+    for kind, pat in _CREDENTIAL_PATTERNS
+)
+#: 分块扫描粒度与重叠：重叠覆盖跨块边界的长凭据串（Basic Auth 值等）。
+_SCAN_CHUNK_BYTES = 1024 * 1024
+_SCAN_OVERLAP_BYTES = 8192
+#: 单 blob 完整扫描上限：超过则无法保证覆盖全量内容 → 调用方 fail-closed。
+_MAX_SCAN_BYTES = 64 * 1024 * 1024
+
+
+def _iter_scan_chunks(data: bytes, chunk: int = _SCAN_CHUNK_BYTES,
+                      overlap: int = _SCAN_OVERLAP_BYTES):
+    """按字节分块迭代 data（含重叠），保证整个 blob 都被扫描且不漏边界。"""
+    if len(data) <= chunk:
+        yield data
+        return
+    start = 0
+    while True:
+        end = min(start + chunk, len(data))
+        yield data[start:end]
+        if end >= len(data):
+            return
+        start = end - overlap
+
+
+def _scan_blob_for_credentials(data: bytes, session_token: str = "") -> str:
+    """扫描整个暂存 blob 并返回命中类型（'' 表示未命中）。
+
+    - 按字节分块覆盖全量内容，不做 5MB 截断；超出硬上限抛 ValueError 由调用方阻断。
+    - 二进制/UTF-16 单独解码不可靠：额外扫描「去除 NUL」的字节流，覆盖 UTF-16LE/BE
+      下 ASCII 凭据字符被 \x00 分隔的形态；普通二进制无凭据形态则正常放行。
+    """
+    if len(data) > _MAX_SCAN_BYTES:
+        raise ValueError(f"blob too large to scan fully: {len(data)} bytes")
+    token_b = session_token.encode("utf-8") if session_token else b""
+    streams = [data]
+    if b"\0" in data:
+        streams.append(data.replace(b"\0", b""))
+    for stream in streams:
+        for chunk in _iter_scan_chunks(stream):
+            if token_b and token_b in chunk:
+                return "session_token_value"
+            for kind, pat in _CREDENTIAL_PATTERNS_BYTES:
+                if pat.search(chunk):
+                    return kind
+    return ""
+
 
 def _staged_paths_checked(wt_dir: str, token: str = "") -> tuple:
     """返回 (ok, paths)；git 读取失败 = ok False（调用方 fail-closed）。"""
@@ -210,9 +271,13 @@ def _staged_paths_checked(wt_dir: str, token: str = "") -> tuple:
     return True, [p for p in (r.stdout or "").split("\0") if p]
 
 
-def _staged_paths(wt_dir: str, token: str = "") -> list:
-    _ok, paths = _staged_paths_checked(wt_dir, token=token)
-    return paths
+def _indexed_paths_checked(wt_dir: str, token: str = "") -> tuple:
+    """返回 (ok, paths)：index 中实际存在的路径（用于剔除暂存删除/rename 旧路径）。"""
+    from src.domains.runtime.engine.repogit import _run_git
+    r = _run_git(["-C", wt_dir, "ls-files", "-z"], token=token)
+    if r is None or r.returncode != 0:
+        return False, set()
+    return True, {p for p in (r.stdout or "").split("\0") if p}
 
 
 def _unstage_path(wt_dir: str, rel: str, token: str = "") -> None:
@@ -237,34 +302,38 @@ def scan_staged_credentials(wt_dir: str, token: str = "",
         if not _listed:
             out["error"] = "git diff --cached failed"
             return out
+        _idx_ok, indexed = _indexed_paths_checked(wt_dir, token=token)
+        if not _idx_ok:
+            out["error"] = "git ls-files failed"
+            return out
         gd_rel = _workspace_gitdir_rel(wt_dir)
         for name in names:
+            # 暂存的删除 / rename 旧路径在 index 中已无 blob，无内容可扫描。
+            if name not in indexed:
+                continue
             if is_sensitive_commit_path(name, gd_rel):
                 out["hits"].append({"path": name, "kind": "sensitive_path"})
                 continue
-            # 用字节读取暂存 blob：二进制文件跳过内容扫描（无法承载可读凭据，
-            # 且 text 解码失败不应把正常二进制提交判成扫描失败）。
+            # 用字节读取暂存 blob（走 _run_git 统一 env/凭据注入，binary=True 保留原始
+            # 字节）。按字节分块覆盖整个 blob，UTF-16/二进制都不跳过；读失败或超限
+            # 一律 fail-closed 阻断，而不是放行。
+            from src.domains.runtime.engine.repogit import _run_git
             try:
-                r = subprocess.run(
-                    ["git", "-C", wt_dir, "show", f":{name}"],
-                    capture_output=True, timeout=60)
+                r = _run_git(["-C", wt_dir, "show", f":{name}"],
+                             token=token, timeout=60, binary=True)
             except Exception as e:
                 out["error"] = f"cannot read staged blob: {name}: {e}"
                 return out
-            if r.returncode != 0:
+            if r is None or r.returncode != 0:
                 out["error"] = f"cannot read staged blob: {name}"
                 return out
-            data = (r.stdout or b"")[:_MAX_FILE_BYTES]
-            if b"\0" in data:
-                continue
-            text = data.decode("utf-8", errors="replace")
-            if session_token and session_token in text:
-                out["hits"].append({"path": name, "kind": "session_token_value"})
-                continue
-            for kind, pat in _CREDENTIAL_PATTERNS:
-                if pat.search(text):
-                    out["hits"].append({"path": name, "kind": kind})
-                    break
+            try:
+                kind = _scan_blob_for_credentials(r.stdout or b"", session_token)
+            except ValueError as e:
+                out["error"] = f"cannot fully scan staged blob: {name}: {e}"
+                return out
+            if kind:
+                out["hits"].append({"path": name, "kind": kind})
         out["ok"] = True
         return out
     except Exception as e:
