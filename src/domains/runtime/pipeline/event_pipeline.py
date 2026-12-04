@@ -7827,10 +7827,12 @@ def _post_result_to_pr(repository: str, pr_number: str, result_text: str, bot_to
     Issue #1545：`agent_result` 区分「agent 产出」与「系统通知」，语义同 Issue 回帖
     （缺省 False = D29/S49 卡驱动旧行为，兼容 weekly-08 原线调用形态）。
     """
-    if not repository or not pr_number or not bot_token:
+    if not repository or not pr_number:
         return
     _rk = repo_key or repository
-    # 回帖身份：PR 评论同样必须来自 bot（路径 B 仓库的执行链 token 可能是用户 token）
+    # 回帖身份：PR 评论同样必须来自 bot（路径 B 仓库的执行链 token 可能是用户 token）。
+    # Issue #5981：先解析 bot 身份 token 再判空——direct 路径没有执行链 token（传 ""），
+    # 旧顺序会在解析前就 return，导致兜底回帖 no-op 却被误报成功。
     try:
         from src.kernel.token_service import get_bot_identity_token
         _bot_tok_pr = get_bot_identity_token(_rk) or ""
@@ -7838,6 +7840,8 @@ def _post_result_to_pr(repository: str, pr_number: str, result_text: str, bot_to
             bot_token = _bot_tok_pr
     except Exception as _e:  # noqa: BLE001
         log.debug(f"PR 回帖 bot 身份解析失败 ({_rk}): {_e}")
+    if not bot_token:
+        return
     # 提取 conclusion
     _conclusion = ""
     _parsed_out = None

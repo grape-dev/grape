@@ -153,7 +153,43 @@ def test_aligned_anchor_does_not_record_drift(src_repo, monkeypatch):
 # ---------------------------------------------------------------- 自动重派一次 + 兜底
 
 
-def test_drift_unrecoverable_auto_redispatches_once_then_raises_fallback(
+def test_drift_retry_second_live_head_realigns_successfully(src_repo, monkeypatch):
+    """首次取到不可达 sha、重试时取到新的 live head → 重试对齐成功并记录观测。"""
+    init_sha = _git(["rev-parse", "HEAD"], str(src_repo)).stdout.strip()
+    repogit.ensure_issue_worktree(RK, "qa", ISSUE, delivery_sha=init_sha)
+    live_sha = _commit(src_repo, "b.txt", "v2\n")
+    bad_sha = "0" * 40
+    state = {"n": 0}
+
+    def _resolve(repo_key, pr_number, token=""):
+        state["n"] += 1
+        if state["n"] == 1:
+            return {"sha": bad_sha, "ref": "no-such-branch", "reason": ""}
+        return {"sha": live_sha, "ref": "main", "reason": ""}
+
+    monkeypatch.setattr(repogit, "resolve_pr_head_from_api", _resolve)
+    recorded = {}
+    monkeypatch.setattr(
+        "src.api.event_store.merge_event_payload",
+        lambda seq, payload: recorded.update(payload))
+
+    info: dict = {}
+    wt = repogit.ensure_issue_worktree(
+        RK, "qa", ISSUE, delivery_sha=init_sha, delivery_ref="main",
+        pr_number=PR, delivery_info=info, event_seq=222)
+
+    assert state["n"] == 2, "须重新拉取一次 pulls head"
+    assert _head(wt) == live_sha, "重试须对齐到第二次取到的新 live head"
+    assert info.get("aligned") is True
+    assert info.get("sha") == live_sha
+    assert info.get("anchor_actual_sha") == live_sha
+    assert info.get("anchor_redispatch_count") == 1
+    redispatch = recorded.get(review_anchor.OBS_KEY_ANCHOR_REDISPATCH)
+    assert redispatch and redispatch["attempt"] == 1
+    assert redispatch["actual_sha"] == bad_sha, "首次失败的实际 sha 须留痕"
+
+
+def test_drift_unrecoverable_retries_once_then_raises_fallback(
         src_repo, monkeypatch):
     init_sha = _git(["rev-parse", "HEAD"], str(src_repo)).stdout.strip()
     repogit.ensure_issue_worktree(RK, "qa", ISSUE, delivery_sha=init_sha)
@@ -181,25 +217,102 @@ def test_drift_unrecoverable_auto_redispatches_once_then_raises_fallback(
     assert err.anchor.get("anchor_expected_sha") == init_sha
     assert err.anchor.get("anchor_actual_sha") == bad_sha
     assert err.anchor.get("anchor_redispatch_count") == 1
-    assert len(calls) == 2, "漂移无法对齐须自动重派一次（上限一次）"
+    assert len(calls) == 2, "漂移无法对齐须同进程重试对齐一次（上限一次）"
     redispatch = recorded.get(review_anchor.OBS_KEY_ANCHOR_REDISPATCH)
     assert redispatch and redispatch["attempt"] == 1
 
 
-def test_fallback_comment_posted_via_pr_channel(monkeypatch):
+# ---------------------------------------------------------------- 序列化同构 / 兜底回帖
+
+
+def test_baseline_error_anchor_round_trips_to_dict():
+    """#4023：带锚点信息的 str(err) 与 to_dict() 必须可往返同构。"""
+    err = repogit.WorkspaceBaselineError(
+        "5981", "/w", "init-sha", "live-sha", None, None,
+        "delivery_head_unrefreshable",
+        anchor={"anchor_expected_sha": "init-sha", "anchor_actual_sha": "live-sha",
+                "anchor_drift": True, "anchor_redispatch_count": 1,
+                "anchor_fallback": True})
+    assert err.format_one_line() == str(err)
+    parsed = repogit.parse_baseline_error_text(str(err))
+    assert parsed == err.to_dict()
+    assert parsed["anchor_drift"] is True
+    assert parsed["anchor_redispatch_count"] == 1
+    assert parsed["anchor_fallback"] is True
+
+
+def test_baseline_error_without_anchor_keeps_old_fields():
+    err = repogit.WorkspaceBaselineError("5981", "/w", "main", "x", 0, 0, "diverged")
+    assert "anchor_drift" not in err.to_dict()
+    assert repogit.parse_baseline_error_text(str(err)) == err.to_dict()
+
+
+def test_fallback_comment_skipped_without_bot_token(monkeypatch):
+    called = {}
+    monkeypatch.setattr(
+        "src.domains.runtime.pipeline.event_pipeline._post_result_to_pr",
+        lambda *a, **k: called.update(ok=1))
+    monkeypatch.setattr("src.kernel.token_service.get_bot_identity_token",
+                        lambda rk: "")
+    ok = review_anchor.post_fallback_pr_comment(
+        RK, "owner/repo", PR, "a" * 40, "b" * 40,
+        reason="delivery_head_unrefreshable", token="")
+    assert ok is False, "无 bot token 时不得把 no-op 误报为 posted"
+    assert not called, "无 token 不得调用回帖通道"
+
+
+def test_fallback_comment_resolves_bot_token_when_empty(monkeypatch):
     captured = {}
 
     def _fake_post(repository, pr_number, result_text, bot_token, agent_type,
                    repo_key="", **kwargs):
         captured.update(repository=repository, pr_number=pr_number,
-                        body=result_text, agent_type=agent_type, repo_key=repo_key)
+                        body=result_text, bot_token=bot_token,
+                        agent_type=agent_type, repo_key=repo_key)
 
     monkeypatch.setattr(
         "src.domains.runtime.pipeline.event_pipeline._post_result_to_pr", _fake_post)
+    monkeypatch.setattr("src.kernel.token_service.get_bot_identity_token",
+                        lambda rk: "bot-identity-token")
     ok = review_anchor.post_fallback_pr_comment(
         RK, "owner/repo", PR, "a" * 40, "b" * 40,
         reason="delivery_head_unrefreshable", token="")
     assert ok is True
     assert captured["pr_number"] == PR
+    assert captured["bot_token"] == "bot-identity-token", \
+        "direct 路径 token 为空须解析 bot 身份 token"
     assert "a" * 40 in captured["body"] and "b" * 40 in captured["body"]
     assert captured["agent_type"] == "qa"
+
+
+def test_post_result_to_pr_resolves_bot_token_before_empty_check(monkeypatch):
+    """real _post_result_to_pr：token 为空但可解析 bot 身份 → 仍须回帖。"""
+    from src.domains.runtime.pipeline import event_pipeline as ep
+
+    monkeypatch.setattr("src.kernel.token_service.get_bot_identity_token",
+                        lambda rk: "bot-identity-token")
+    seen = {}
+
+    class _Client:
+        owner = "owner"
+        repo = "repo"
+        _project_path = "owner/repo"
+
+        def _platform_card(self):
+            return None
+
+        def _request(self, method, path, body):
+            seen["path"] = path
+            seen["body"] = body
+            return {}
+
+    def _create_client(rk, tok):
+        seen["token"] = tok
+        return _Client()
+
+    monkeypatch.setattr("src.domains.runtime.vcs.api_client.create_client",
+                        _create_client)
+    ep._post_result_to_pr("owner/repo", "33", "conclusion: ok", "", "qa",
+                          repo_key=RK)
+    assert seen.get("token") == "bot-identity-token"
+    assert seen.get("path", "").endswith("/issues/33/comments")

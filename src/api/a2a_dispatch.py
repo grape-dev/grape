@@ -416,7 +416,22 @@ def apply_a2a_sha_authority(repo_key: str, seq: int, agent_name: str,
     if int(seq or 0) > 0:
         try:
             from src.api.event_store import merge_event_payload
-            merge_event_payload(int(seq), {"context": new_context, **fields})
+            _merged = {"context": new_context, **fields}
+            # Issue #5981（验收第 4 条）：入队侧落锚点观测，供与执行时 live head 比对。
+            if fields.get("delivery_sha"):
+                try:
+                    from src.domains.runtime.engine.review_anchor import (
+                        OBS_KEY_ANCHOR_ENQUEUE, enqueue_observation,
+                    )
+                    _merged[OBS_KEY_ANCHOR_ENQUEUE] = enqueue_observation(
+                        fields, repo_key=repo_key,
+                        pr_number=payload.get("pr_number"),
+                        issue_number=payload.get("issue_number", ""),
+                        agent=agent_name)
+                except Exception as _obs_e:  # noqa: BLE001 - 观测失败不阻断派发
+                    log.warning(f"A2A sha authority: enqueue anchor obs failed "
+                                f"seq={seq}: {_obs_e}")
+            merge_event_payload(int(seq), _merged)
         except Exception as exc:  # noqa: BLE001 - 事件详情回显落库失败不阻断派发
             log.warning(f"A2A sha authority: merge payload failed seq={seq}: {exc}")
     log.info(f"A2A sha authority: seq={seq} agent={agent_name} "
