@@ -12171,6 +12171,71 @@
         "x-token-scope": "user_only"
       }
     },
+    "/api/settings/llm-credentials/{cred_id}/toggle": {
+      "put": {
+        "tags": [
+          "settings"
+        ],
+        "summary": "Toggle LLM credential",
+        "description": "Enable/disable a user-owned LLM credential (owner only).",
+        "operationId": "settings_llm_credential_toggle",
+        "parameters": [
+          {
+            "name": "cred_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Cred Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": true,
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "user_only"
+      }
+    },
     "/api/settings/llm-credentials/{cred_id}": {
       "delete": {
         "tags": [
@@ -16014,7 +16079,7 @@
           "scenes"
         ],
         "summary": "Scene engine online status",
-        "description": "On-demand engine probe for one scene (moved out of /scenes/with-pipeline, Issue #501). Returns offline_nodes / sre_unbound / all_offline for the given scene; probe failures degrade to no-warning. Issue #3508: adds per-engine structured health entries engines:[{id, name, health_score, reachability, reason, node}] plus low_score_nodes (engines reachable but below health threshold, distinct from physically unreachable offline_nodes); internal query errors degrade to 2xx {degraded, error} instead of a raw 500.",
+        "description": "On-demand engine probe for one scene (moved out of /scenes/with-pipeline, Issue #501). Returns offline_nodes / sre_unbound / all_offline for the given scene; probe failures degrade to no-warning. Issue #3508: adds per-engine structured health entries engines:[{id, name, health_score, reachability, reason, node}] plus low_score_nodes (engines reachable but below health threshold, distinct from physically unreachable offline_nodes); internal query errors degrade to 2xx {degraded, error} instead of a raw 500. Issue #4506: health-score read failures are marked explicitly — engines[] carry health_degraded/health_error, the payload adds degraded_nodes/health_unavailable, and degraded engines are never counted as offline/low-score. health_unavailable is the scene-wide flag: true when degraded_nodes is non-empty, and also true on the global-failure fallback where the whole status query failed (degraded=true, degraded_nodes empty).",
         "operationId": "scenes_engine_status",
         "parameters": [
           {
@@ -32752,6 +32817,11 @@
             "type": "string",
             "title": "Run Token",
             "default": ""
+          },
+          "write_denied": {
+            "type": "boolean",
+            "title": "Write Denied",
+            "default": false
           }
         },
         "type": "object",
@@ -32788,6 +32858,11 @@
             "type": "string",
             "title": "Run Token",
             "default": ""
+          },
+          "write_denied": {
+            "type": "boolean",
+            "title": "Write Denied",
+            "default": false
           },
           "engine_uid": {
             "type": "string",
@@ -34432,6 +34507,28 @@
             ],
             "title": "Tmp Janitor Removed Bytes Total"
           },
+          "codearts_tasks_residual_dirs": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Codearts Tasks Residual Dirs"
+          },
+          "codearts_tasks_residual_bytes": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Codearts Tasks Residual Bytes"
+          },
           "log_lines": {
             "items": {
               "$ref": "#/components/schemas/LogLineBody"
@@ -34628,6 +34725,28 @@
               }
             ],
             "title": "Tmp Janitor Removed Bytes Total"
+          },
+          "codearts_tasks_residual_dirs": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Codearts Tasks Residual Dirs"
+          },
+          "codearts_tasks_residual_bytes": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Codearts Tasks Residual Bytes"
           },
           "log_lines": {
             "items": {
@@ -38433,7 +38552,7 @@
     ],
     "breaking_version": "2.3.1a1"
   },
-  "x-endpoint-count": 420,
+  "x-endpoint-count": 421,
   "x-groups": [
     "a2a",
     "agents",
@@ -38472,8 +38591,8 @@
     "track",
     "version"
   ],
-  "x-source-commit": "d4b3b866c4",
-  "x-generated-at": "2026-12-03T13:28:15.595522+00:00",
-  "change_reason": "Rebase onto dev 249c74b4df (issue obs-track line: 418->420 paths incl. track/version-gate endpoints + our GET /api/obs/sandbox-setup & /api/obs/sandbox-resource, Issue #4814/#4888)",
-  "updated_at": "2026-12-03T13:28:15.600105+00:00"
+  "x-source-commit": "75d6fc4fcf",
+  "x-generated-at": "2026-12-04T13:29:10.951799+00:00",
+  "change_reason": "intentional endpoint add: PUT /api/settings/llm-credentials/{cred_id}/toggle (settings_llm_credential_toggle) - user-level LLM credential enable/disable switch (fix 405 on frontend toggle button)",
+  "updated_at": "2026-12-04T13:29:10.955827+00:00"
 }
