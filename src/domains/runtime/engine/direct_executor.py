@@ -75,6 +75,25 @@ def _execute_agent(repo_key: str, seq: int, agent_type: str,
         _msg = str(e)
         log.error(f"Exec agent: [Agent:{agent_type}|repo:{repo_key}] "
                   f"workspace baseline blocked before execution: {_msg}")
+        # Issue #5981：锚点漂移兜底——无法对齐执行时 pulls head 时回帖双 sha（不产出 finding）。
+        _anchor = dict(getattr(e, "anchor", {}) or {})
+        if _anchor.get("anchor_fallback"):
+            try:
+                from src.domains.runtime.engine.review_anchor import post_fallback_pr_comment
+                _pr_no = ""
+                try:
+                    _pr_no = _pr_num_for_evt(evt)
+                except Exception:
+                    _pr_no = ""
+                post_fallback_pr_comment(
+                    repo_key, repo_key.split(":", 1)[-1] if repo_key else "",
+                    _pr_no,
+                    _anchor.get("anchor_expected_sha", ""),
+                    _anchor.get("anchor_actual_sha", ""),
+                    reason=getattr(e, "reason", ""), token="",
+                    agent_type=agent_type or "qa")
+            except Exception as _fc_e:  # noqa: BLE001 - 回帖失败不阻断失败收口
+                log.warning(f"Exec agent: review anchor fallback comment failed: {_fc_e}")
         try:
             from src.api.event_store import update_event_complete
             update_event_complete(seq, "failed", exit_code=1,
@@ -579,6 +598,17 @@ def _execute_agent_inner(repo_key: str, seq: int, agent_type: str,
                               f"(metric={QA_DELIVERY_ENV_BUILD_FAILED_METRIC}, "
                               f"task={task_id or '-'}, issue=#{_gnum}, agent={agent_type})")
                     record_qa_delivery_env_build_failed(agent_type)
+                # Issue #5981：执行时锚点漂移已刷新工作区 → 同步 env 锚点到 live head。
+                try:
+                    from src.domains.runtime.engine.review_anchor import sync_env_anchor
+                    _sync = sync_env_anchor(env_extra, _delivery_info)
+                    if _sync:
+                        log.warning(f"Exec agent: review anchor env synced to live head "
+                                    f"task={task_id or '-'} issue=#{_gnum} "
+                                    f"prev={(_sync.get('previous') or '-')[:12]} "
+                                    f"live={(_sync.get('live') or '-')[:12]}")
+                except Exception as _sync_e:
+                    log.warning(f"Exec agent: review anchor env sync failed: {_sync_e}")
     except _WsBaselineError:
         raise
     except Exception as e:

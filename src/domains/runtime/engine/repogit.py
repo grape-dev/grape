@@ -140,7 +140,8 @@ class WorkspaceBaselineError(Exception):
 
     def __init__(self, issue_number, path, expected_baseline, actual_head,
                  ahead, behind, reason="diverged", requested_baseline="",
-                 expected_baseline_tip="", expected_baseline_tip_at=""):
+                 expected_baseline_tip="", expected_baseline_tip_at="",
+                 anchor: dict | None = None):
         self.issue_number = issue_number
         self.path = path
         self.expected_baseline = expected_baseline
@@ -149,6 +150,10 @@ class WorkspaceBaselineError(Exception):
         self.behind = behind
         self.reason = reason
         self.requested_baseline = requested_baseline or ""
+        # Issue #5981：审查锚点漂移兜底信息（执行时 pulls head 与实际工作区 sha）。
+        # 无该信息时保持原字段/文案不变（向后兼容既有基线错误语义）。
+        self.anchor = dict(anchor or {})
+        self.anchor_fallback = bool(self.anchor.get("anchor_fallback"))
         # Issue #4410：expected 基线 tip 的 sha 与生成（提交）时间——分叉/不可达时
         # 单靠分支名无法定位「期望的是哪个提交」，运维只能靠猜（#4023 已修截断，仍缺 tip）。
         self.expected_baseline_tip = expected_baseline_tip or ""
@@ -164,13 +169,25 @@ class WorkspaceBaselineError(Exception):
             msg += f" expected_baseline_tip={self.expected_baseline_tip}"
         if self.expected_baseline_tip_at:
             msg += f" expected_baseline_tip_at={self.expected_baseline_tip_at}"
+        # Issue #5981：锚点漂移兜底——错误文本同时写出「期望锚点 sha」与「实际 pulls head sha」，
+        # 让失败可追溯（回帖正文与事件 errors 同源）。
+        if self.anchor:
+            _exp = str(self.anchor.get("anchor_expected_sha") or "")
+            _act = str(self.anchor.get("anchor_actual_sha") or "")
+            if _exp:
+                msg += f" anchor_expected_sha={_exp}"
+            if _act:
+                msg += f" anchor_actual_sha={_act}"
+            if self.anchor.get("anchor_redispatch_count"):
+                msg += (f" anchor_redispatch_count="
+                        f"{self.anchor.get('anchor_redispatch_count')}")
         # Issue #4429：失败可操作——把平台侧恢复端点写进错误文本。
         msg += f" recovery_endpoint={WORKSPACE_RESET_ENDPOINT}"
         super().__init__(msg)
 
     def to_dict(self) -> dict:
         """结构化字段（供事件/任务错误上报，字段名与 Spec 验收一致）。"""
-        return {
+        d = {
             "issue": str(self.issue_number),
             "path": self.path,
             "expected_baseline": self.expected_baseline,
@@ -186,6 +203,19 @@ class WorkspaceBaselineError(Exception):
             "recovery_endpoint": WORKSPACE_RESET_ENDPOINT,
             "recovery_example": WORKSPACE_RESET_EXAMPLE,
         }
+        # Issue #5981：审查锚点漂移兜底字段——仅在带锚点信息时追加，避免改变既有
+        # 基线错误 to_dict/parse 往返口径（普通基线错误仍保持原字段集）。
+        if self.anchor:
+            d.update({
+                "anchor": dict(self.anchor),
+                "anchor_expected_sha": str(self.anchor.get("anchor_expected_sha") or ""),
+                "anchor_actual_sha": str(self.anchor.get("anchor_actual_sha") or ""),
+                "anchor_drift": bool(self.anchor.get("anchor_drift")),
+                "anchor_redispatch_count": int(
+                    self.anchor.get("anchor_redispatch_count") or 0),
+            })
+            d["anchor"]["anchor_fallback"] = self.anchor_fallback
+        return d
 
     def to_log_fields(self) -> dict:
         """Issue #4023：日志单行字段（与 to_dict() 同源，ahead/behind 归一 unknown）。
@@ -224,6 +254,13 @@ class WorkspaceBaselineError(Exception):
         tip_at = d.get("expected_baseline_tip_at") or ""
         if tip_at:
             line += f" expected_baseline_tip_at={tip_at}"
+        # Issue #5981：锚点漂移兜底双 sha（与 __str__ 同口径）。
+        if d.get("anchor_expected_sha"):
+            line += f" anchor_expected_sha={d.get('anchor_expected_sha')}"
+        if d.get("anchor_actual_sha"):
+            line += f" anchor_actual_sha={d.get('anchor_actual_sha')}"
+        if d.get("anchor_redispatch_count"):
+            line += f" anchor_redispatch_count={d.get('anchor_redispatch_count')}"
         # Issue #4429：单行失败日志同样带恢复入口（与 __str__ 同口径）。
         line += f" recovery_endpoint={d.get('recovery_endpoint')}"
         return line
@@ -4770,7 +4807,8 @@ def _align_inspector_delivery(issue_dir: str, base: str, issue_num, delivery_bra
                               delivery_sha: str = "", delivery_ref: str = "",
                               pr_number="", repo_key: str = "",
                               strict_delivery: bool = True,
-                              branch_missing: bool = False) -> dict:
+                              branch_missing: bool = False,
+                              event_seq=None, anchor_attempt: int = 0) -> dict:
     """检测方（qa）工作区按被审 PR head sha 对齐 + 一致性校验（Issue #4842）。
 
     检出锚点从「分支名」改为「PR head sha」：
@@ -4785,6 +4823,12 @@ def _align_inspector_delivery(issue_dir: str, base: str, issue_num, delivery_bra
     5. `pulls get` 抖动（有界重试后仍失败）显式标记 ``degraded_unverified`` 并写回
        ``pr_query_failed``，不以分支 tip 自洽冒充 verified（Issue #4842 J7）。
 
+    Issue #5981（入队→执行竞态）：**执行前以 pulls get 的 head 为准**重新核对锚点。
+    带 PR 号时即使有派发侧注入的 ``delivery_sha`` 也重取当前 head，作为唯一执行锚点；
+    注入锚点与当前 head 不一致 = head 漂移，记录漂移事件并把工作区/交付 env 同步到
+    当前 head 后继续。无法对齐到执行时 head（非只读）时抛出带 ``anchor`` 的
+    ``WorkspaceBaselineError``（``anchor_fallback=True``），由调用方重派一次 / 兜底回帖。
+
     非 PR 的检测方工位（无 delivery_sha / pr_number）保持既有分支解析行为，仅在
     能解析出 sha 时对齐，不引入新的阻断。
 
@@ -4796,7 +4840,8 @@ def _align_inspector_delivery(issue_dir: str, base: str, issue_num, delivery_bra
     info = _delivery_info(ref=(delivery_ref or delivery_branch or ""))
     if not (delivery_branch or delivery_info is not None or delivery_sha or pr_number):
         return info
-    expected = (delivery_sha or "").strip()
+    injected = (delivery_sha or "").strip()
+    expected = injected
     _ref = (delivery_ref or "").strip()
     # Issue #4842 R3：strict 锚定仅对「PR 属于当前 repo_key」的工位启用。关联仓
     # worktree 由 ensure_linked_repo_worktrees 传 strict_delivery=False，不继承
@@ -4804,15 +4849,65 @@ def _align_inspector_delivery(issue_dir: str, base: str, issue_num, delivery_bra
     strict = bool(strict_delivery and (expected or pr_number))
     api_reason = ""
     pr_query_failed = False
-    if not expected and pr_number and strict_delivery:
+    # Issue #5981：执行时锚点漂移判定（injected = 入队/派发时锚点，live = 执行时 pulls head）。
+    from src.domains.runtime.engine import review_anchor as _ra
+    anchor = {"injected_sha": injected, "live_sha": "", "drift": False,
+              "anchor_expected_sha": injected, "anchor_actual_sha": "",
+              "anchor_drift": False,
+              "anchor_redispatch_count": int(anchor_attempt or 0)}
+    if pr_number and strict_delivery:
+        # 执行前重取 pulls head（即使有注入 sha）——这是唯一权威执行锚点（Issue #5981）。
         _pr_head = resolve_pr_head_from_api(repo_key, pr_number, token=token)
-        expected = (_pr_head.get("sha") or "").strip()
-        _ref = _ref or (_pr_head.get("ref") or "").strip()
+        _live_sha = (_pr_head.get("sha") or "").strip()
+        _live_ref = (_pr_head.get("ref") or "").strip()
         api_reason = _pr_head.get("reason") or ""
         pr_query_failed = str(api_reason).startswith(DELIVERY_REASON_PR_QUERY_FAILED)
+        _eval = _ra.evaluate_anchor(injected, _live_sha, api_reason)
+        anchor.update({"live_sha": _eval["live_sha"], "drift": _eval["drift"],
+                       "anchor_actual_sha": _eval["live_sha"],
+                       "anchor_drift": _eval["drift"]})
+        if _live_sha:
+            expected = _live_sha
+            _ref = _live_ref or _ref
+            if _eval["drift"]:
+                _obs = _ra.drift_observation(
+                    _eval, repo_key=repo_key, pr_number=pr_number,
+                    issue_number=issue_num, agent="qa",
+                    redispatch_count=anchor_attempt)
+                _ra.record_anchor_observation(event_seq, _ra.OBS_KEY_ANCHOR_DRIFT, _obs)
+                log.warning(
+                    f"repogit review anchor drift issue={issue_num} pr=#{pr_number} "
+                    f"enqueued_sha={injected[:12] or '-'} live_head={_live_sha[:12] or '-'} "
+                    f"-> refresh worktree/env anchor to live head")
+        elif pr_query_failed:
+            # pulls get 抖动：保留注入锚点继续（dispatch 时已对齐），但记录未核验。
+            log.warning(
+                f"repogit review anchor live head unverified issue={issue_num} "
+                f"pr=#{pr_number} enqueued_sha={injected[:12] or '-'} "
+                f"reason={api_reason[:160]} (use enqueued anchor, NOT verified)")
         log.info(f"repogit delivery pr head resolved issue={issue_num} "
-                 f"pr=#{pr_number} sha={expected[:12] or '-'} ref={_ref or '-'} "
-                 f"reason={api_reason or 'ok'}")
+                 f"pr=#{pr_number} enqueued_sha={injected[:12] or '-'} "
+                 f"live_head={_live_sha[:12] or '-'} ref={_ref or '-'} "
+                 f"drift={anchor['anchor_drift']} reason={api_reason or 'ok'}")
+
+    def _anchor_failure(reason: str, actual_head: str = "") -> "WorkspaceBaselineError":
+        """构造带锚点兜底字段的基线错误。
+
+        期望锚点 = 入队/派发时锚点（injected，缺失时用 expected）；
+        实际 = 执行时 pulls head（live，已解析时）否则工作区 HEAD。
+        ``actual_head`` 参数仍作为基线错误对象的 actual_head（工作区 HEAD）保留。
+        """
+        _a = dict(anchor)
+        _a["anchor_expected_sha"] = injected or expected
+        _a["anchor_actual_sha"] = (_a.get("anchor_actual_sha")
+                                   or actual_head
+                                   or worktree_head_sha(issue_dir, token=token) or "")
+        _a["anchor_fallback"] = bool(pr_number and strict_delivery)
+        _wt_head = actual_head or worktree_head_sha(issue_dir, token=token) or ""
+        return WorkspaceBaselineError(
+            issue_num, issue_dir, expected, _wt_head,
+            None, None, reason=reason, anchor=_a)
+
     if expected:
         avail = ensure_delivery_commit(base, expected, ref=_ref, pr_number=pr_number,
                                        token=token, target_dir=issue_dir,
@@ -4827,10 +4922,7 @@ def _align_inspector_delivery(issue_dir: str, base: str, issue_num, delivery_bra
                     f"worktree_head={worktree_head_sha(issue_dir, token=token)[:12] or '-'} "
                     f"reason={avail.get('reason')} alternative={_deg['alternative']}")
                 return dict(delivery_info or _deg)
-            raise WorkspaceBaselineError(
-                issue_num, issue_dir, expected,
-                worktree_head_sha(issue_dir, token=token) or "",
-                None, None, reason="delivery_head_unrefreshable")
+            raise _anchor_failure("delivery_head_unrefreshable")
         sha = expected
     else:
         if strict and not pr_query_failed:
@@ -4896,9 +4988,7 @@ def _align_inspector_delivery(issue_dir: str, base: str, issue_num, delivery_bra
                 _err_reason = f"delivery_align_{_align_reason}:{_check_reason}"
             else:
                 _err_reason = _check_reason
-            raise WorkspaceBaselineError(
-                issue_num, issue_dir, sha, new_sha or "",
-                None, None, reason=_err_reason)
+            raise _anchor_failure(_err_reason, new_sha or "")
         log.warning(f"repogit delivery head check degraded {issue_dir}: "
                     f"{head_check.get('message')}")
     aligned = bool(align.get("aligned")) and bool(head_check.get("ok"))
@@ -4913,13 +5003,16 @@ def _align_inspector_delivery(issue_dir: str, base: str, issue_num, delivery_bra
             log.warning(f"repogit delivery readonly degrade issue={issue_num} "
                         f"reason={_reason} alternative={_deg['alternative']}")
             return dict(delivery_info or _deg)
-        raise WorkspaceBaselineError(
-            issue_num, issue_dir, sha, new_sha or "", None, None,
-            reason=f"delivery_align_{_reason}")
+        raise _anchor_failure(f"delivery_align_{_reason}", new_sha or "")
     _info = _delivery_info(
         sha=sha, aligned=aligned,
         old_sha=align.get("old_sha") or "", new_sha=new_sha,
         reason=(align.get("reason") or head_check.get("reason") or ""), ref=_ref)
+    # Issue #5981：把执行时锚点/漂移结论写回 delivery_info（下游 env 装配与事件留痕消费）。
+    _info["anchor_expected_sha"] = injected
+    _info["anchor_actual_sha"] = sha
+    _info["anchor_drift"] = bool(anchor.get("anchor_drift"))
+    _info["anchor_redispatch_count"] = int(anchor_attempt or 0)
     if aligned:
         _info["head_check"] = DELIVERY_HEAD_CHECK_VERIFIED
     _record_delivery_info(delivery_info, _info)
@@ -6384,16 +6477,50 @@ def ensure_issue_worktree(repo_key: str, agent_type: str, issue_num, token: str 
                 _install_branch_guard_hook(issue_dir, repo_key, branch)
             # #1954/#4842：inspector 工作区按被审 PR head sha 对齐（detached）并做
             # head 一致性校验；对齐后不走分支基线闸门。不一致在非只读场景显式失败。
-            _align_res = _align_inspector_delivery(
-                issue_dir, base, issue_num, delivery_branch,
-                delivery_info=delivery_info, token=token,
-                delivery_sha=delivery_sha,
-                delivery_ref=delivery_ref,
-                pr_number=(pr_number
-                           if is_inspector_agent(agent_type) else ""),
-                repo_key=repo_key,
-                strict_delivery=strict_delivery,
-                branch_missing=_baseline_checkout)
+            # Issue #5981：执行时锚点漂移并在刷新后仍无法对齐 → **自动重派一次**
+            # （上限一次，防活锁）：重新按最新 pulls head 抽取并重试对齐；仍失败则
+            # 抛带锚点信息的兜底错误，由执行层回帖双 sha（不产出 finding）。
+            _anchor_attempt = 0
+            while True:
+                try:
+                    _align_res = _align_inspector_delivery(
+                        issue_dir, base, issue_num, delivery_branch,
+                        delivery_info=delivery_info, token=token,
+                        delivery_sha=delivery_sha,
+                        delivery_ref=delivery_ref,
+                        pr_number=(pr_number
+                                   if is_inspector_agent(agent_type) else ""),
+                        repo_key=repo_key,
+                        strict_delivery=strict_delivery,
+                        branch_missing=_baseline_checkout,
+                        event_seq=event_seq,
+                        anchor_attempt=_anchor_attempt)
+                    break
+                except WorkspaceBaselineError as _abe:
+                    if (getattr(_abe, "anchor_fallback", False)
+                            and _anchor_attempt < 1):
+                        _anchor_attempt += 1
+                        from src.domains.runtime.engine import review_anchor as _ra
+                        _obs = _ra.redispatch_observation(
+                            {"injected_sha": getattr(_abe, "expected_baseline", "") or "",
+                             "live_sha": (getattr(_abe, "anchor", {}) or {}).get(
+                                 "anchor_actual_sha", ""),
+                             "reason": getattr(_abe, "reason", "")},
+                            repo_key=repo_key, pr_number=pr_number,
+                            issue_number=issue_num, agent=agent_type,
+                            attempt=_anchor_attempt,
+                            reason=getattr(_abe, "reason", "") or "")
+                        _ra.record_anchor_observation(
+                            event_seq, _ra.OBS_KEY_ANCHOR_REDISPATCH, _obs)
+                        log.warning(
+                            f"repogit review anchor auto re-dispatch #{_anchor_attempt} "
+                            f"issue={issue_num} agent={agent_type} "
+                            f"enqueued_sha={(getattr(_abe, 'expected_baseline', '') or '')[:12] or '-'} "
+                            f"reason={getattr(_abe, 'reason', '-')}")
+                        # 重派即用最新 pulls head 再对齐一次（_align_inspector_delivery
+                        # 每次调用都会重取 pulls get，故保留注入锚点用于漂移判定）。
+                        continue
+                    raise
             # Issue #5139 QA SP2（状态自相矛盾）：探测判定「分支缺失」后若
             # `_align_inspector_delivery` 又按被审 PR head.sha 成功对齐，工作区实际
             # 已检出真实交付内容——此时 marker/env 若仍写 false + 「已改检出基线」
@@ -7844,6 +7971,15 @@ def _build_qa_delivery_env(env_extra=None, repo_key: str = "",
         _deg_reason = (info.get("reason") or "").strip()
         if _deg_reason:
             out[DELIVERY_DEGRADED_REASON_ENV] = _deg_reason
+    # Issue #5981：执行时发生 head 漂移时，把锚点/漂移结论带入任务上下文（可观测）。
+    # 正常对齐（无漂移）仍严格四键，不改变既有契约。
+    if info.get("anchor_drift"):
+        out["GRAPE_ANCHOR_DRIFT"] = "1"
+        out["GRAPE_ANCHOR_EXPECTED_SHA"] = str(info.get("anchor_expected_sha") or "")
+        out["GRAPE_ANCHOR_ACTUAL_SHA"] = str(info.get("anchor_actual_sha") or "")
+        if int(info.get("anchor_redispatch_count") or 0):
+            out["GRAPE_ANCHOR_REDISPATCH_COUNT"] = str(
+                int(info.get("anchor_redispatch_count") or 0))
     if not _sha:
         _code = DELIVERY_DEGRADED_UNALIGNED if _resolved_sha else DELIVERY_DEGRADED_NO_SHA
         record_qa_delivery_degraded(

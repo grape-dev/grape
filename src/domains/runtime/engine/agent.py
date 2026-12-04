@@ -4389,9 +4389,35 @@ async def _execute_task_impl(client, task, engine_name: str = ""):
                               f"(metric={QA_DELIVERY_ENV_BUILD_FAILED_METRIC}, "
                               f"issue=#{_num}, agent={_wt_agent})")
                     record_qa_delivery_env_build_failed(_wt_agent)
+                # Issue #5981：执行时锚点漂移已刷新工作区 → 同步 env 锚点到 live head。
+                try:
+                    from src.domains.runtime.engine.review_anchor import sync_env_anchor
+                    _sync = sync_env_anchor(env, _delivery_info)
+                    if _sync:
+                        log.warning(f"task {tid}: review anchor env synced to live head "
+                                    f"issue=#{_num} "
+                                    f"prev={(_sync.get('previous') or '-')[:12]} "
+                                    f"live={(_sync.get('live') or '-')[:12]}")
+                except Exception as _sync_e:
+                    log.warning(f"task {tid}: review anchor env sync failed: {_sync_e}")
     except _WsBaselineError as _wb_err:
         log.error(f"task {tid} blocked by workspace baseline guard: {_wb_err} "
                   f"fields={_wb_err.to_dict()}")
+        # Issue #5981：锚点漂移兜底——无法对齐执行时 pulls head 时回帖双 sha（不产出 finding）。
+        _anchor = dict(getattr(_wb_err, "anchor", {}) or {})
+        if _anchor.get("anchor_fallback"):
+            try:
+                from src.domains.runtime.engine.review_anchor import post_fallback_pr_comment
+                post_fallback_pr_comment(
+                    _wt_repo_key, (_wt_repo_key.split(":", 1)[-1]
+                                   if _wt_repo_key else ""),
+                    env.get("PR_NUMBER", ""),
+                    _anchor.get("anchor_expected_sha", ""),
+                    _anchor.get("anchor_actual_sha", ""),
+                    reason=getattr(_wb_err, "reason", ""),
+                    token=_get_task_token(task), agent_type=_wt_agent or "qa")
+            except Exception as _fc_e:  # noqa: BLE001 - 回帖失败不阻断失败收口
+                log.warning(f"task {tid}: review anchor fallback comment failed: {_fc_e}")
         _res.dispose()
         return {"_error": str(_wb_err), "_started": False}
     except _PlatformCardMissing as _pc_err:
