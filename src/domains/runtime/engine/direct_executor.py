@@ -502,6 +502,7 @@ def _execute_agent_inner(repo_key: str, seq: int, agent_type: str,
 
     # 注入场景环境变量（scene_id / work_branch / custom_fields；direct 模式同样注入，保持与 worker 模式一致）
     # Issue #427：PR 订阅 direct 派发（evt 带 _pr_sub_scene_id）同样按订阅场景注入
+    # Issue #5984：目标场景（TARGET_SCENE_ID/TARGET_SCENE）随 evt 字段注入，与入队路径同口径。
     try:
         from src.domains.runtime.engine.repogit import _read_scene_work_branch
         _wb = _read_scene_work_branch(repo_key, issue_id)
@@ -510,7 +511,14 @@ def _execute_agent_inner(repo_key: str, seq: int, agent_type: str,
     except Exception:
         pass
     _inject_scene_env(env_extra, repo_key, issue_id, agent_type,
-                      scene_id_override=evt.get("_pr_sub_scene_id", ""))
+                      scene_id_override=evt.get("_pr_sub_scene_id", ""),
+                      target_scene_id=str(evt.get("_pr_target_scene_id", "") or ""),
+                      target_scene_name=str(evt.get("_pr_target_scene_name", "") or ""))
+    # Issue #5984 断言：evt 来自 PR 订阅且已解析目标场景时，环境必须实际带上该变量，
+    # 防止 direct/worker 口径再次分叉（缺失即告警并留痕，不静默继续）。
+    if evt.get("_pr_target_scene_id") and not env_extra.get("TARGET_SCENE_ID"):
+        log.warning(f"Exec agent: TARGET_SCENE_ID missing for resolved PR subscription "
+                    f"task={task_id or '-'} seq={seq}")
     # Issue #242: 注入关联仓库列表（coding agent 读取后初始化多仓库 worktree）
     try:
         _linked_repos = _read_scene_linked_repos(repo_key, issue_id)
