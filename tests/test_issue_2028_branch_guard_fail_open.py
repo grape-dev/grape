@@ -345,32 +345,36 @@ def _arm_unbound_port(monkeypatch, *, fail_times=10 ** 6):
     return fake
 
 
-def test_acquire_blocks_when_cannot_verify_port(monkeypatch, capsys):
-    """Issue #4218 AC1：PortNotBound 不再静默 fail-open，默认阻断并给出 port/恢复指引。"""
+def test_acquire_degrades_when_cannot_verify_port(monkeypatch, capsys):
+    """Issue #5986：PortNotBound 自动装配仍失败时降级放行（不再 fail-closed）。"""
     monkeypatch.delenv(bg.UNVERIFIED_ALLOW_ENV, raising=False)
     _arm_unbound_port(monkeypatch)
+    monkeypatch.setattr(bg, "_ensure_guard_ports_bound", lambda: False)
     lease = bg.acquire_branch_lease(REPO_KEY, BRANCH)
 
-    assert lease["ok"] is False
-    assert lease["reason"] == "guard_unverified"
+    assert lease["ok"] is True and lease.get("degraded") is True
+    assert lease["reason"] == "guard_unverified_degraded"
     assert lease["port"] == "pipeline"
     msg = lease["message"]
     assert "pipeline" in msg and "kernel port" in msg
-    assert bg.UNVERIFIED_ALLOW_ENV in msg
+    assert "guard_unverified_degraded" in msg
     assert "install-worker" in msg or "重装" in msg
+    assert "[branch-guard] WARNING" in capsys.readouterr().err
 
 
-def test_hook_main_blocks_when_cannot_verify_port(monkeypatch, capsys):
-    """Issue #4218 AC1：钩子层 PortNotBound 默认阻断（rc=1），文案可操作。"""
+def test_hook_main_degrades_when_cannot_verify_port(monkeypatch, capsys):
+    """Issue #5986：钩子层 PortNotBound 自动装配仍失败时放行（rc=0）并告警。"""
     monkeypatch.delenv(bg.UNVERIFIED_ALLOW_ENV, raising=False)
     _arm_unbound_port(monkeypatch)
+    monkeypatch.setattr(bg, "_ensure_guard_ports_bound", lambda: False)
     monkeypatch.setattr(bg.sys, "stdin", io.StringIO(_ref_line()))
 
-    assert bg.hook_main([REPO_KEY]) == 1
+    assert bg.hook_main([REPO_KEY]) == 0
     err = capsys.readouterr().err
     assert "pipeline" in err
     assert "kernel port" in err
-    assert bg.UNVERIFIED_ALLOW_ENV in err
+    assert "guard_unverified_degraded" in err
+    assert "fail-open" in err
     assert "install-worker" in err or "重装" in err
 
 
@@ -416,11 +420,14 @@ def test_acquire_self_heals_ports_and_retries(monkeypatch):
     assert calls, "必须尝试在钩子进程内补齐 kernel port 装配"
 
 
-def test_hook_main_blocks_port_not_bound_from_other_stage(monkeypatch, capsys):
-    """Issue #4218：顶层兜底的 PortNotBound 同样默认阻断，不退化成 fail-open。"""
+def test_hook_main_degrades_port_not_bound_from_other_stage(monkeypatch, capsys):
+    """Issue #5986：顶层兜底的 PortNotBound 先自动装配再降级放行（rc=0）。"""
     monkeypatch.delenv(bg.UNVERIFIED_ALLOW_ENV, raising=False)
     monkeypatch.setattr(bg, "acquire_branch_lease", lambda *a, **k: {"ok": True})
     monkeypatch.setattr(bg, "release_branch_lease", lambda *a, **k: None)
+    calls = []
+    monkeypatch.setattr(bg, "_ensure_guard_ports_bound",
+                        lambda: calls.append(True) or False)
 
     def _boom(*a, **k):
         from src.kernel.ports._base import PortNotBound
@@ -429,10 +436,12 @@ def test_hook_main_blocks_port_not_bound_from_other_stage(monkeypatch, capsys):
     monkeypatch.setattr(bg, "reconcile_pending", _boom)
     monkeypatch.setattr(bg.sys, "stdin", io.StringIO(_ref_line()))
 
-    assert bg.hook_main([REPO_KEY]) == 1
+    assert bg.hook_main([REPO_KEY]) == 0
+    assert calls, "顶层兜底必须先尝试自动装配 kernel port"
     err = capsys.readouterr().err
     assert "pipeline" in err and "kernel port" in err
-    assert "fail-open" not in err
+    assert "guard_unverified_degraded" in err
+    assert "fail-open" in err
 
 
 def test_unverified_helpers_from_wrapped_runtime_error():

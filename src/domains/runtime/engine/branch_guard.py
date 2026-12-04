@@ -15,11 +15,12 @@ PR 已合并后继续向 head 分支 push 无任何提示，修复静默丢失�
   初始化异常打可定位 WARNING 后按「无租约」放行，push 通道不被守卫自身缺陷阻断。
 - Issue #4218：区分「判断结果类」与「守卫自身依赖不可用（cannot-verify）」。
   pre-push 钩子是独立 Python 进程，未走进程启动装配，``src.kernel.lock`` 抢锁经
-  ``pipeline`` 端口调用域原语时必然 ``PortNotBound``。cannot-verify 异常不再静默
-  fail-open：先尝试在钩子进程内补齐 kernel 端口装配并重试一次；仍不可用则默认
-  fail-closed 阻断（文案含原因/缺失 port 名/恢复指引），仅
-  ``BRANCH_GUARD_ALLOW_UNVERIFIED=1`` 显式确认后放行。判断结果类异常（远端/PR
-  查询抖动、状态表缺失）保持 fail-open + 告警。
+  ``pipeline`` 端口调用域原语时必然 ``PortNotBound``。
+- Issue #5986：cannot-verify 不再默认 fail-closed 阻断普通分支 push——先尝试在钩子
+  进程内自动补齐 kernel 端口装配并重试一次；仍不可用则降级放行并输出可区分告警
+  ``reason=guard_unverified_degraded``（``BRANCH_GUARD_ALLOW_UNVERIFIED=1`` 兼容保留）。
+  真实租约冲突/远端漂移仍 fail-closed，日志带 ``reason=branch_lease_rejected``，两类
+  路径可区分检索。判断结果类异常（远端/PR 查询抖动、状态表缺失）保持 fail-open + 告警。
 - pre-push 钩子：由 ``repogit.ensure_issue_worktree`` 安装；git 的 hooks 目录是
   仓库共享目录，因此钩子**不固化分支**，运行时从 stdin 的远程 ref 动态判定每个被推
   分支，覆盖同一仓库所有 worktree 的 Agent 手工 push。
@@ -273,36 +274,47 @@ def _ensure_guard_ports_bound() -> bool:
         return False
 
 
-def _unverified_message(port_name: str) -> str:
-    """cannot-verify 阻断/告警文案：原因 + 缺失 port 名 + 恢复指引 + 显式放行方式。"""
+def _unverified_message(port_name: str, reason: str = "guard_unverified_degraded") -> str:
+    """cannot-verify 降级放行文案：原因 + 缺失 port 名 + 可区分 reason + 恢复指引。"""
     port_txt = f"kernel port {port_name!r} 未绑定" if port_name else "kernel port 未绑定"
-    return (f"分支守卫无法完成校验（{port_txt}，守卫自身依赖不可用）；为避免在无法校验时"
-            f"放过不该推送的分支，本次推送默认阻断（fail-closed）。恢复指引："
-            f"{UNVERIFIED_REPAIR_HINT}")
+    return (f"分支守卫无法完成校验（{port_txt}，守卫自身依赖不可用），"
+            f"已降级放行（fail-open，reason={reason}）；本次分支互斥/漂移校验失效。"
+            f"恢复指引：{UNVERIFIED_REPAIR_HINT}")
+
+
+def _unverified_reason() -> str:
+    """cannot-verify 降级放行的可检索 reason（Issue #5986）。
+
+    兼容 ``BRANCH_GUARD_ALLOW_UNVERIFIED`` 显式确认（保留旧 reason
+    ``guard_unverified_allowed``）；未设置时统一为
+    ``guard_unverified_degraded``，与真实租约拒绝（``branch_lease_rejected``）区分。
+    """
+    return ("guard_unverified_allowed" if _allow_unverified_push()
+            else "guard_unverified_degraded")
 
 
 def _unverified_lease(repo_key: str, head_branch: str, key: str,
                       port_name: str) -> dict:
-    """cannot-verify 下的租约返回体：默认阻断，显式放行时按无租约降级。"""
-    message = _unverified_message(port_name)
-    if _allow_unverified_push():
-        state = load_lease_state(repo_key, head_branch)
-        allowed_msg = (f"分支守卫无法完成校验（kernel port {port_name or '?'} 未绑定），"
-                       f"已按 {UNVERIFIED_ALLOW_ENV}=1 显式放行（fail-open）；"
-                       f"分支互斥/漂移校验失效，{UNVERIFIED_REPAIR_HINT}")
-        sys.stderr.write(f"\n[branch-guard] WARNING {allowed_msg}\n")
-        try:
-            log.warning(f"branch guard unverified push allowed by "
-                        f"{UNVERIFIED_ALLOW_ENV}: port={port_name or '-'} "
-                        f"{repo_key}:{head_branch}")
-        except Exception:
-            _safe_debug("branch guard unverified allow log write failed")
-        return {"ok": True, "degraded": True, "reason": "guard_unverified_allowed",
-                "lock_key": key, "holder": None, "port": port_name,
-                "message": allowed_msg,
-                "expected_remote_sha": state.get("expected_remote_sha", "")}
-    return {"ok": False, "reason": "guard_unverified", "lock_key": key,
-            "holder": None, "port": port_name, "message": message}
+    """cannot-verify 下的租约返回体（Issue #5986）：自动装配仍失败则降级放行。
+
+    Issue #4218 曾默认阻断；#5986 收敛为：port 未绑定属守卫自身依赖不可用，
+    不应 fail-closed 阻断普通分支交付——调用方已先经 ``_ensure_guard_ports_bound``
+    自动装配并重试，仍不可用则此处按无租约降级放行（``ok=True, degraded=True``），
+    并以 ``reason=guard_unverified_degraded`` 输出可检索告警。真实租约冲突
+    （``branch_locked``）/远端漂移（``remote_drift``）不经过本函数，仍 fail-closed。
+    """
+    state = load_lease_state(repo_key, head_branch)
+    reason = _unverified_reason()
+    message = _unverified_message(port_name, reason)
+    sys.stderr.write(f"\n[branch-guard] WARNING {message}\n")
+    try:
+        log.warning(f"branch guard unverified degraded {repo_key}:{head_branch} "
+                    f"reason={reason} port={port_name or '-'}")
+    except Exception:
+        _safe_debug("branch guard unverified degrade log write failed")
+    return {"ok": True, "degraded": True, "reason": reason, "lock_key": key,
+            "holder": None, "port": port_name, "message": message,
+            "expected_remote_sha": state.get("expected_remote_sha", "")}
 
 
 def load_lease_state(repo_key: str, head_branch: str) -> dict:
@@ -534,8 +546,9 @@ def acquire_branch_lease(repo_key: str, head_branch: str,
                 "expected_remote_sha": state.get("expected_remote_sha", "")}
     holder = _lease_holder(task_id)
     # 新获取或同 holder 重入（renew）均视为成功；仅在两者都失败时判定他人持有。
-    # Issue #4218：PortNotBound（kernel port 未绑定 = cannot-verify）先尝试在钩子进程内
-    # 补齐装配并重试一次；仍不可用则默认阻断，显式 env 放行时按无租约降级。
+    # Issue #4218/#5986：PortNotBound（kernel port 未绑定 = cannot-verify）先尝试在钩子
+    # 进程内补齐装配并重试一次；仍不可用则按无租约降级放行（reason 可区分），
+    # 不再默认 fail-closed 阻断普通分支 push。真实租约冲突仍返回 branch_locked。
     try:
         acquired = (_lock.acquire_lock(key, ttl=ttl, holder=holder)
                     or _lock.renew_lock(key, ttl=ttl, holder=holder))
@@ -1662,21 +1675,16 @@ def hook_main(argv: list | None = None) -> int:
             issues.clear()
             port_name = _unverified_port_name(e)
             if port_name:
-                # Issue #4218：cannot-verify 不再静默 fail-open。此处无法回到原调用栈
-                # 重试，只能按端口名给出原因/恢复指引：默认阻断，显式 env 才放行。
-                if _allow_unverified_push():
-                    _fail_open(
-                        f"branch guard cannot verify: kernel port {port_name} not bound",
-                        f"分支守卫无法校验（kernel port {port_name!r} 未绑定），已按 "
-                        f"{UNVERIFIED_ALLOW_ENV}=1 显式放行（fail-open）；"
-                        f"分支租约/漂移校验失效。{UNVERIFIED_REPAIR_HINT}")
-                    rc = 0
-                else:
-                    _block(
-                        f"branch guard blocked push (cannot verify) {repo_key}: "
-                        f"kernel port {port_name} not bound",
-                        _unverified_message(port_name))
-                    rc = 1
+                # Issue #5986：cannot-verify（port 未绑定）先自动装配重试；此处已在
+                # 顶层兜底、原调用栈已展开无法重试，装配后仍按「守卫自身依赖不可用」
+                # 降级放行（reason 可区分），不再 fail-closed 阻断普通分支 push。
+                _ensure_guard_ports_bound()
+                reason = _unverified_reason()
+                _fail_open(
+                    f"branch guard cannot verify: kernel port {port_name} not bound "
+                    f"reason={reason}",
+                    _unverified_message(port_name, reason))
+                rc = 0
             else:
                 _fail_open(
                     f"branch guard runtime error {e.__class__.__name__}: {e}",
@@ -1774,7 +1782,11 @@ def _hook_main(argv: list | None = None) -> int:
                 repo_key, pushed,
                 expected_remote_sha=_initial_expected(repo_key, pushed, remote_sha))
             if not lease.get("ok"):
+                # Issue #5986：真实租约冲突统一带 reason=branch_lease_rejected，
+                # 与 cannot-verify 降级放行（guard_unverified_degraded）可区分。
                 _block(f"branch lease rejected {repo_key}:{pushed}: "
+                       f"reason=branch_lease_rejected "
+                       f"cause={lease.get('reason', 'branch_locked')} "
                        f"{lease.get('message', 'branch locked')}",
                        lease.get("message", "branch locked"))
                 return 1
@@ -1807,8 +1819,10 @@ def _hook_main(argv: list | None = None) -> int:
                 base_branch=pr.get("base", ""),
                 local_sha=local_sha, repo_dir=repo_dir)
             if not verdict.get("allowed"):
+                # Issue #5986：真实拦截（租约冲突/远端漂移/PR 已合并等）统一带
+                # reason=branch_lease_rejected 标识，与降级放行路径可区分检索。
                 log_msg = (f"branch guard blocked push {repo_key}:{pushed}: "
-                           f"{verdict.get('reason')}")
+                           f"reason=branch_lease_rejected cause={verdict.get('reason')}")
                 if verdict.get("reason") == "remote_drift":
                     # Issue #2314 缺口 ④：日志补齐定位字段，区分「旧租约」与「真漂移」。
                     log_msg += " " + _drift_log_fields(verdict)
