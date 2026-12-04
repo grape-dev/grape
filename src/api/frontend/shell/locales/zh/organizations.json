@@ -115,7 +115,8 @@
     "upgrade_success": "组织已升级，正在刷新…",
     "upgrade_failed": "升级失败: {msg}",
     "upgrade_admin_hint": "仅组织 owner/admin 可执行一键升级",
-    "upgrade_map_hint": "该组织尚未升级，仓库地图分析暂不可用；点击一键升级补齐组织仓库与场景后再分析。"
+    "upgrade_map_hint": "该组织尚未升级，仓库地图分析暂不可用；点击一键升级补齐组织仓库与场景后再分析。",
+    "upgrade_failed_fallback": "升级失败，请稍后重试"
   },
   "add_member": {
     "title": "添加成员",

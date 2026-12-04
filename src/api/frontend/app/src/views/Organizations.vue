@@ -1539,6 +1539,11 @@ function _waitProvision(orgId, cb) {
   tick()
 }
 
+function _upgradeErrText(msg) {
+  if (msg) return t('detail.upgrade_failed', { msg: msg })
+  return t('detail.upgrade_failed_fallback')
+}
+
 function upgradeOrg() {
   if (!detailId.value || upgradingOrg.value) return
   if (!canUpgradeOrg.value) {
@@ -1551,8 +1556,8 @@ function upgradeOrg() {
     .then(function (p) {
       var st = String((p && p.provision_status) || '')
       if (st === 'failed') {
-        upgradeOrgError.value = p.provision_error || 'upgrade failed'
-        G.app.showToast(t('detail.upgrade_failed', { msg: p.provision_error || '' }))
+        upgradeOrgError.value = _upgradeErrText(p.provision_error)
+        G.app.showToast(upgradeOrgError.value)
         upgradingOrg.value = false
         return
       }
@@ -1560,8 +1565,8 @@ function upgradeOrg() {
       _waitProvision(detailId.value, function (res) {
         upgradingOrg.value = false
         if (String((res && res.provision_status) || '') === 'failed') {
-          upgradeOrgError.value = res.provision_error || 'upgrade failed'
-          G.app.showToast(t('detail.upgrade_failed', { msg: res.provision_error || '' }))
+          upgradeOrgError.value = _upgradeErrText(res.provision_error)
+          G.app.showToast(upgradeOrgError.value)
           return
         }
         G.app.showToast(t('detail.upgrade_success'))
@@ -1570,8 +1575,8 @@ function upgradeOrg() {
     })
     .catch(function (e) {
       upgradingOrg.value = false
-      upgradeOrgError.value = (e && e.message) || String(e)
-      G.app.showToast(t('detail.upgrade_failed', { msg: upgradeOrgError.value }))
+      upgradeOrgError.value = _upgradeErrText((e && e.message) || String(e))
+      G.app.showToast(upgradeOrgError.value)
     })
 }
 

@@ -115,7 +115,8 @@
     "upgrade_success": "Organization upgraded; refreshing…",
     "upgrade_failed": "Upgrade failed: {msg}",
     "upgrade_admin_hint": "Only organization owners/admins can upgrade",
-    "upgrade_map_hint": "This organization has not been upgraded yet, so repository-map analysis is unavailable. Use one-click upgrade first."
+    "upgrade_map_hint": "This organization has not been upgraded yet, so repository-map analysis is unavailable. Use one-click upgrade first.",
+    "upgrade_failed_fallback": "Upgrade failed. Please retry."
   },
   "add_member": {
     "title": "Add Member",
