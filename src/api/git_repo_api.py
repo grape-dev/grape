@@ -23,6 +23,7 @@ from typing import Any, Literal
 
 from src.api.deps import get_current_user_or_api_key
 from src.api.auth_caps import (ISSUE_CLOSE, ISSUE_COMMENT, ISSUE_WRITE, PR_COMMENT, PR_CREATE,
+                                PR_UPDATE,
                                 REPO_MERGE, REPO_READ, auth_type_of,
                                 SESSION_TOKEN, TAKEOVER, USER_SCOPE, has_capability,
                                 has_scope, is_worker_session)
@@ -60,6 +61,9 @@ from src.domains.mgmt.idempotency import (MSG_IDEMPOTENCY_IN_FLIGHT,
 _TAKEOVER_ALLOWED_MUTATIONS = (
     # 干活动作：建 PR / 评论。动作级 scope 决定 agent 是否有这一步。
     ("POST", re.compile(r"/pulls$"), PR_CREATE),
+    # Issue #6025：PR 元数据受限更新。动作级 scope 只登记「该端点可写」，端点内
+    # 再按字段白名单（body/title/labels）收口，含 state 等敏感字段仍 403 结构化拒绝。
+    ("PATCH", re.compile(r"/pulls/[^/]+$"), PR_UPDATE),
     ("POST", re.compile(r"/pulls/[^/]+/comments$"), PR_COMMENT),
     ("PATCH", re.compile(r"/pulls/[^/]+/comments/[^/]+$"), PR_COMMENT),
     ("POST", re.compile(r"/issues/[^/]+/comments$"), ISSUE_COMMENT),
@@ -119,7 +123,8 @@ def _deny_takeover_mutations(request: Request,
     架构评审：权限规则挂在能力位，不按 token 类型散判。
     - USER_SCOPE（人）：放行，由各端点自己做用户级凭据校验；
     - tk_ / tko_ / 未知类型：只允许建 PR + 评论 + 建 Issue + 关单 + 改本任务 Issue 元数据，
-      merge/patch state/delete/clean 一律拒绝；
+      merge/patch state/delete/clean 一律拒绝；tk_ 额外可改 PR 元数据（body/title/labels），
+      state 仍由端点内字段白名单拒绝（Issue #6025）；
     - 未知类型因没有 USER_SCOPE 自动 fail-closed，不需要新增 if。
     """
     if has_capability(user, USER_SCOPE):
@@ -157,7 +162,12 @@ def _deny_takeover_mutations(request: Request,
     raise HTTPException(status_code=403, detail={
         "code": 403,
         "error_code": "takeover_governance_denied",
-        "message": ("会话 token 只能建 PR/评论/Issue、关本任务 Issue、改本任务 Issue 元数据；"
+        # Issue #6025：403 不只给裸报错，带「所需凭据级别 + 可执行下一步」，便于 agent 收敛。
+        "reason": "session_token_scope_limited",
+        "required_credential": "user_level",
+        "next_step": ("改 PR body/title/labels 请用 `grape git-repo pulls update`（会话 token 已支持）；"
+                      "关闭/重开 PR、合入、删评论、清 artifacts、建仓库标签改由维护者用用户级凭据执行。"),
+        "message": ("会话 token 只能建 PR/评论/Issue、关本任务 Issue、改本任务/PR 元数据（不含 state）；"
                     "merge、patch state、删评论、清 artifacts、建仓库标签需用户级凭据"),
     })
 
@@ -1032,6 +1042,18 @@ def _agent_issue_state_denied(number) -> HTTPException:
         f"`grape git-repo issues close`；reopen 属治理动作，仍需用户级凭据。",
         degradation=f"关闭用 `grape git-repo issues close --owner … --repo … --number {number}`；"
                     f"重开请维护者用用户级凭据操作。")
+
+
+def _agent_pull_state_denied(number) -> HTTPException:
+    """Issue #6025：会话 token 改 PR 只放行 body/title/labels，state 属敏感字段仍拒绝。"""
+    return _agent_write_error(
+        "session_token_scope_limited",
+        f"会话 token 不能通过 PATCH 改 PR #{number} 的 state：受限通道只允许 body/title/labels。",
+        reason="session_token_scope_limited",
+        required_credential="user_level",
+        next_step=(f"仅需改 PR #{number} 的 body/title/labels 时去掉 state 字段重试；"
+                   "关闭/重开 PR 请由维护者用用户级凭据"
+                   "（GRAPE_CLI_MODE=USER + GRAPE_API_TOKEN）执行。"))
 
 
 def _agent_issue_body_append_only(current_body: str, new_body: str) -> None:
@@ -4321,6 +4343,11 @@ def update_pull(owner: str, repo: str, number: int, body: PRUpdateBody,
     # 兼容见 outbound_ledger.strip_marker / content_hash_md5（保持不动）。
     _capability_guard(owner, repo, user, p, CAP_PULLS_WRITE)
     _body = body.body or ""
+    # Issue #6025：会话 token 走字段受限写通道——只允许 body/title/labels；
+    # state（PR 关闭/重开）仍属敏感字段，命中即结构化 403（不静默丢弃）。
+    _state = (body.state or "").strip().lower()
+    if _is_agent_caller(user) and _state:
+        raise _agent_pull_state_denied(number)
     # Issue #2225：发布前一致性断言（PR 标题/正文主语与当前会话任务一致）。
     _release_guard_reject(user, operation=f"pulls update #{number}", title=body.title or "",
                          body=_body, allow_cross_issue=body.allow_cross_issue,

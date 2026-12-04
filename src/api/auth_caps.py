@@ -47,6 +47,9 @@ INTERACTIVE_ONLY: Final[str] = "interactive_only"
 REPO_READ: Final[str] = "repo:read"
 REPO_PUSH: Final[str] = "repo:push"
 PR_CREATE: Final[str] = "pr:create"
+# Issue #6025：PR 元数据受限更新（body/title/labels）。端点侧字段白名单再收口，
+# state/合并等敏感字段不随本动作放开。
+PR_UPDATE: Final[str] = "pr:update"
 PR_COMMENT: Final[str] = "pr:comment"
 ISSUE_COMMENT: Final[str] = "issue:comment"
 # 端到端全 AI（Issue #5307 后续，安全 owner 裁决放行）：Issue 治理写与 PR 合入按动作拆开授权，
@@ -79,7 +82,7 @@ SCOPES: Final[dict[str, frozenset[str]]] = {
     # 端到端全 AI：agent 会话 token 增加「关本任务 Issue / 改本任务 Issue 元数据 / 合并本链 PR」三个动作，
     # 三者都要求在端点侧再通过「本任务目标绑定 + 既有门禁（QA 结论、merge readiness、冲突扫描、
     # 禁止同任务自合）」。角色分离与目标绑定在端点上实现，权限表只回答「该动作是否登记」。
-    SESSION_TOKEN: frozenset({REPO_READ, REPO_PUSH, PR_CREATE, PR_COMMENT,
+    SESSION_TOKEN: frozenset({REPO_READ, REPO_PUSH, PR_CREATE, PR_UPDATE, PR_COMMENT,
                               ISSUE_COMMENT, REVIEW_ACTION,
                               ISSUE_WRITE, ISSUE_CLOSE, REPO_MERGE}),
     TAKEOVER: frozenset({REPO_READ, REPO_PUSH, PR_CREATE, PR_COMMENT,

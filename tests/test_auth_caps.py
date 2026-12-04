@@ -16,6 +16,7 @@ from fastapi import HTTPException
 
 from src.api.auth_caps import (
     AGENT_SELF, CAPABILITIES, INTERACTIVE_ONLY, ISSUE_CLOSE, ISSUE_WRITE, PR_CREATE,
+    PR_UPDATE,
     REPO_MERGE, REPO_SESSION,
     REPO_PUSH, REVIEW_DECIDE, USER_SCOPE, has_capability, has_scope, is_api_key,
     is_internal, is_jwt_or_api_key, is_worker_or_api_key, is_worker_session,
@@ -122,6 +123,7 @@ class TestActionScopes:
         """端到端全 AI：tk_ 登记了关单/元数据写/合并三个动作（端点侧仍绑本任务目标）。"""
         u = _user("session_token")
         assert has_scope(u, PR_CREATE) is True
+        assert has_scope(u, PR_UPDATE) is True
         assert has_scope(u, REPO_PUSH) is True
         assert has_scope(u, REPO_MERGE) is True
         assert has_scope(u, ISSUE_WRITE) is True
@@ -131,6 +133,7 @@ class TestActionScopes:
         """接管会话（tko_）仍只做建 PR/评论：治理写不随 tk_ 一并放开。"""
         u = _user("takeover")
         assert has_scope(u, PR_CREATE) is True
+        assert has_scope(u, PR_UPDATE) is False
         assert has_scope(u, REPO_PUSH) is True
         assert has_scope(u, REPO_MERGE) is False
         assert has_scope(u, ISSUE_WRITE) is False
