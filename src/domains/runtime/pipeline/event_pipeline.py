@@ -644,6 +644,226 @@ def _filter_pr_sub_matches(matches: list, issue_scene_id: str, bound_issue: bool
     return deduped
 
 
+# ===== Issue #5984：PR 订阅派发目标场景（TARGET_SCENE_ID / TARGET_SCENE）解析 =====
+TARGET_SCENE_UNRESOLVED_REASON = "target_scene_unresolved"
+# 需要目标场景的回归门禁技能标识：真实回归门禁 QA 技能名以该前缀开头。
+# 普通 QA 订阅不触发网络取文件与 fail-closed 留痕，避免改变既有订阅语义。
+_TARGET_SCENE_REQUIRED_SKILL_MARKERS = ("scene-regression",)
+
+
+def _pr_changed_paths_from_evt(evt: dict) -> list:
+    """从事件已在内存中的字段提取 PR 变更文件路径（不触网）。"""
+    if not isinstance(evt, dict):
+        return []
+    cached = evt.get("_pr_diff_files")
+    if isinstance(cached, list) and cached:
+        return [str(p) for p in cached if p]
+    payload = evt.get("payload") or {}
+    if isinstance(payload, str):
+        try:
+            payload = json.loads(payload)
+        except Exception:
+            payload = {}
+    if not isinstance(payload, dict):
+        return []
+    try:
+        from src.domains.runtime.vcs.event_types import normalize_files
+        files = normalize_files(payload)
+    except Exception as e:
+        log.warning(f"Pipeline #5984: normalize PR files failed: {e}")
+        return []
+    paths = []
+    for bucket in ("added", "modified", "deleted"):
+        for item in files.get(bucket) or []:
+            p = item.get("path") if isinstance(item, dict) else item
+            if p and p not in paths:
+                paths.append(str(p))
+    return paths
+
+
+def _fetch_pr_changed_paths(repo_key: str, evt: dict) -> list:
+    """PR 变更文件清单兜底：事件内无清单时按 PR 号调 provider /pulls/<n>/files。"""
+    cached = evt.get("_pr_diff_files")
+    if isinstance(cached, list) and cached:
+        return [str(p) for p in cached if p]
+    try:
+        payload = evt.get("payload") or {}
+        if isinstance(payload, str):
+            payload = json.loads(payload)
+        if not isinstance(payload, dict):
+            return []
+        pr_num = _pr_num_for_evt(evt)
+        if not pr_num:
+            return []
+        from src.domains.runtime.vcs.event_types import normalize_files, has_file_changes
+        from src.domains.runtime.vcs.files_enrich import fetch_files_via_api
+        token = _get_repo_api_token(repo_key)
+        raw = fetch_files_via_api(evt.get("source") or "", payload, repo_key, token,
+                                  pr_number=pr_num)
+        files = normalize_files(raw)
+        if not has_file_changes(files):
+            return []
+        paths = []
+        for bucket in ("added", "modified", "deleted"):
+            for item in files.get(bucket) or []:
+                p = item.get("path") if isinstance(item, dict) else item
+                if p and p not in paths:
+                    paths.append(str(p))
+        evt["_pr_diff_files"] = paths
+        return paths
+    except Exception as e:
+        log.warning(f"Pipeline #5984: fetch PR files failed repo={repo_key}: {e}")
+        return []
+
+
+def _scene_bound_skills(scene: dict) -> set:
+    skills = set()
+    for node in (scene or {}).get("nodes") or []:
+        if not isinstance(node, dict):
+            continue
+        skill = str(node.get("skill") or "").strip()
+        if skill:
+            skills.add(skill)
+    return skills
+
+
+def _skills_from_changed_paths(paths: list, known_skills: set) -> set:
+    """从变更路径中识别所属技能：路径段与已知技能名整段相等才算命中。"""
+    matched = set()
+    known = {s for s in (known_skills or set()) if s}
+    for raw in paths or []:
+        p = str(raw or "").replace("\\", "/").strip("/")
+        if not p:
+            continue
+        segs = [s for s in p.split("/") if s]
+        if "skills" in segs:
+            segs = segs[segs.index("skills") + 1:]
+        for skill in known:
+            if skill in segs:
+                matched.add(skill)
+    return matched
+
+
+def _target_scene_required(repo_key: str, sub_scene_id: str, qa_skill: str = "") -> bool:
+    """当前订阅是否要求目标场景（回归门禁技能 / 显式订阅开关）。"""
+    if any(m in str(qa_skill or "").lower() for m in _TARGET_SCENE_REQUIRED_SKILL_MARKERS):
+        return True
+    try:
+        from src.api.session_store import get_scene_advanced_options
+        opts = get_scene_advanced_options(repo_key, sub_scene_id) or {}
+    except Exception:
+        opts = {}
+    if str(opts.get("require_target_scene", "") or "").lower() in ("1", "true", "yes"):
+        return True
+    return False
+
+
+def _record_target_scene_unresolved(repo_key: str, evt: dict, sub_scene_id: str,
+                                    detail: str) -> None:
+    """fail-closed 留痕：写 event_skipped(target_scene_unresolved)，不注入猜测值。"""
+    try:
+        from src.api.event_store import append_skipped_event
+        event_type = str((evt or {}).get("type") or (evt or {}).get("event_type") or "a2a_event")
+        issue_id = str((evt or {}).get("issue_id") or "")
+        append_skipped_event(
+            repo_key, event_type, TARGET_SCENE_UNRESOLVED_REASON,
+            detail=f"missing variable TARGET_SCENE_ID; subscription scene={sub_scene_id}; "
+                   f"required: advanced_options.target_scene_id or a PR whose changed skill "
+                   f"is bound by exactly one repo scene; {detail}",
+            issue_id=issue_id,
+        )
+    except Exception as e:
+        log.warning(f"Pipeline #5984: record target_scene_unresolved failed: {e}")
+    log.warning(f"Pipeline #5984: target scene unresolved repo={repo_key} "
+                f"scene={sub_scene_id}: {detail}")
+
+
+def _resolve_pr_target_scene(repo_key: str, evt: dict, sub_scene_id: str,
+                             qa_skill: str = "") -> tuple:
+    """解析 PR 订阅派发的目标场景，返回 (target_scene_id, target_scene_name)。
+
+    顺序：订阅 advanced_options.target_scene_id 显式覆盖 > PR 变更技能反查绑定场景
+    （候选唯一才采用）。无法唯一确定 → 写 event_skipped(target_scene_unresolved)，
+    返回空串（不注入猜测值）。
+    """
+    if not repo_key or not sub_scene_id:
+        return "", ""
+    try:
+        from src.api.session_store import get_scene_advanced_options
+        opts = get_scene_advanced_options(repo_key, sub_scene_id) or {}
+    except Exception as e:
+        log.warning(f"Pipeline #5984: read scene advanced_options failed: {e}")
+        opts = {}
+
+    explicit_id = str(opts.get("target_scene_id", "") or "").strip()
+    if explicit_id:
+        try:
+            from src.domains.mgmt import public as _mgmt
+            active = _mgmt.scene_id_exists_any(explicit_id, repo_key)
+        except Exception as e:
+            log.warning(f"Pipeline #5984: validate target_scene_id failed: {e}")
+            active = ""
+        if not active:
+            _record_target_scene_unresolved(
+                repo_key, evt, sub_scene_id,
+                f"explicit target_scene_id={explicit_id} not found or not active in repo")
+            return "", ""
+        name = str(opts.get("target_scene", "") or "").strip()
+        if not name:
+            try:
+                from src.domains.mgmt import public as _mgmt
+                scene = _mgmt.scene_by_id(explicit_id, repo_key=repo_key) or {}
+                name = scene.get("display_name") or scene.get("name") or explicit_id
+            except Exception:
+                name = explicit_id
+        return explicit_id, name
+
+    paths = _pr_changed_paths_from_evt(evt)
+    if not paths and _target_scene_required(repo_key, sub_scene_id, qa_skill):
+        paths = _fetch_pr_changed_paths(repo_key, evt)
+    if not paths:
+        if _target_scene_required(repo_key, sub_scene_id, qa_skill):
+            _record_target_scene_unresolved(
+                repo_key, evt, sub_scene_id,
+                "PR changed file list unavailable; cannot reverse-lookup bound scenes")
+        return "", ""
+
+    try:
+        from src.domains.mgmt import public as _mgmt
+        scenes = _mgmt.scene_list(repo_key=repo_key) or []
+    except Exception as e:
+        log.warning(f"Pipeline #5984: list repo scenes failed: {e}")
+        scenes = []
+
+    known_skills = set()
+    for scene in scenes:
+        known_skills.update(_scene_bound_skills(scene))
+    changed_skills = _skills_from_changed_paths(paths, known_skills)
+    if not changed_skills:
+        _record_target_scene_unresolved(
+            repo_key, evt, sub_scene_id,
+            f"changed files map to no scene-bound skill; changed_paths={paths[:20]}")
+        return "", ""
+
+    candidates = []
+    for scene in scenes:
+        if _scene_bound_skills(scene) & changed_skills:
+            sid = str(scene.get("id") or scene.get("scene_id") or "").strip()
+            if sid:
+                candidates.append((sid, scene.get("display_name") or scene.get("name") or sid))
+    unique = {}
+    for sid, name in candidates:
+        unique[sid] = name
+    if len(unique) != 1:
+        _record_target_scene_unresolved(
+            repo_key, evt, sub_scene_id,
+            f"changed_skills={sorted(changed_skills)} candidates={sorted(unique)}; "
+            f"unique target scene required")
+        return "", ""
+    sid, name = next(iter(unique.items()))
+    return sid, name
+
+
 def _match_pr_subscription(repo_key: str, evt: dict, event_type: str, pr_branch: str) -> list:
     """PR 无关联 Issue 时，按 PR target_branch 匹配场景 work_branch，唤醒 QA agent。
 
@@ -6466,8 +6686,22 @@ def _enqueue_pipeline_task(repo_key, seq, agent_type, backend, skill_name, evt,
             env_extra["GRAPE_WORK_BRANCH"] = _wb
     except Exception:
         pass
+    _pr_sub_scene_id = str(evt.get("_pr_sub_scene_id", "") or "")
+    _pr_target_scene_id = ""
+    _pr_target_scene_name = ""
+    if _pr_sub_scene_id:
+        _pr_target_scene_id = str(evt.get("_pr_target_scene_id", "") or "")
+        _pr_target_scene_name = str(evt.get("_pr_target_scene_name", "") or "")
+        if not evt.get("_pr_target_scene_resolved"):
+            _pr_target_scene_id, _pr_target_scene_name = _resolve_pr_target_scene(
+                repo_key, evt, _pr_sub_scene_id, qa_skill=skill_name)
+            evt["_pr_target_scene_id"] = _pr_target_scene_id
+            evt["_pr_target_scene_name"] = _pr_target_scene_name
+            evt["_pr_target_scene_resolved"] = True
     _inject_scene_env(env_extra, repo_key, issue_id, agent_type,
-                      scene_id_override=evt.get("_pr_sub_scene_id", ""))
+                      scene_id_override=_pr_sub_scene_id,
+                      target_scene_id=_pr_target_scene_id,
+                      target_scene_name=_pr_target_scene_name)
     # Issue #2266：组织聚合复核事件需要 DISPATCH_ID / ORG_ISSUE_NUMBER 供
     # org-aggregate-cli 读取（技能输入契约）；此前技能只能从文本里猜。
     try:
@@ -6608,11 +6842,14 @@ def _resolve_scene_id(repo_key: str, issue_id: str = "") -> str:
 
 
 def _inject_scene_env(env_extra: dict, repo_key: str, issue_id: str = "",
-                      agent_type: str = "", scene_id_override: str = "") -> None:
+                      agent_type: str = "", scene_id_override: str = "",
+                      target_scene_id: str = "", target_scene_name: str = "") -> None:
     """注入场景相关环境变量：GRAPE_SCENE_ID + 高级选项 custom_fields（Issue #236 直接注入）。
 
     值不暴露在 prompt 文本里，agent 通过 printenv / os.environ 直接读取。
     - GRAPE_SCENE_ID：当前 Issue 绑定的场景标识；未选定注入空串（不回落 default，agent 判「未判定」）。
+    - TARGET_SCENE_ID / TARGET_SCENE（Issue #5984）：PR 订阅派发解析出的「本次回归要验证
+      的目标场景」，仅非空时注入；普通 Issue 派发不传这两个参数 → 不注入，语义不变。
     - custom_fields：以自定义变量名（name）直接作为环境变量名注入（如 MY_API_KEY=xxx）。
       注入前做二次冲突/大写校验（兜底存量或旁路数据），冲突项跳过并告警。
       scope 过滤：字段 scope 含 "all" 或含当前 agent_type 才注入；scope 为空/未传
@@ -6625,6 +6862,11 @@ def _inject_scene_env(env_extra: dict, repo_key: str, issue_id: str = "",
     try:
         scene_id = scene_id_override or _resolve_scene_id(repo_key, issue_id)
         env_extra["GRAPE_SCENE_ID"] = scene_id
+        # Issue #5984：目标场景仅非空时注入，禁止把空串/猜测值写给技能。
+        if target_scene_id:
+            env_extra["TARGET_SCENE_ID"] = str(target_scene_id)
+            if target_scene_name:
+                env_extra["TARGET_SCENE"] = str(target_scene_name)
         if not scene_id:
             return
         # Issue #2266：组织流水线技能需要 org 上下文。此前只注入 GRAPE_SCENE_ID，
