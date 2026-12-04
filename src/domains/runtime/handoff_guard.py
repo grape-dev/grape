@@ -643,7 +643,8 @@ def resume_missing_handoff(task: dict, report: dict, *, source: str = "complete"
             return {"started": False, "reason": "status_not_active"}
         if _has_resume_marker(task, row.get("errors")):
             # 已发起过续跑（跨进程幂等）：不重复、不再写 SKIPPED（不是环境失败）。
-            return {"started": False, "reason": "status_not_active"}
+            # QA #2979 CS2-04：语义化 reason，避免指标把「已续跑」误标为「状态非活跃」。
+            return {"started": False, "reason": "already_resumed"}
         if attempt != 1:
             return {"started": False, "reason": "status_not_active"}
         if not guidance:
@@ -702,23 +703,22 @@ def _store_resume_entry(task_id: str, entry: dict):
     code = (entry or {}).get("error_code") or ""
     if not task_id or not code:
         return
+    # QA #2979 CS7-10：统一走 session_manager.db_lock（与 transient_retry._append_task_error
+    # 同一把锁），避免 owner_lock("runtime") 与 db_lock 分持导致 agent_tasks.errors 并发
+    # 读改写丢计数。保活裁剪复用 _prune_task_errors（CS1-11/CS1-14/CS2-01 收敛单一实现）。
     from src.domains.runtime.engine.transient_retry import (
-        TASK_ERROR_SLOTS, parse_task_errors)
+        parse_task_errors, _prune_task_errors)
+    from src.kernel.session_manager import db_lock
 
-    db, lock = _rt()
-    with lock:
+    db, _ = _rt()
+    with db_lock:
         c = db.cursor()
         row = c.execute("SELECT errors FROM agent_tasks WHERE id=?", (task_id,)).fetchone()
         entries = [e for e in parse_task_errors(row[0] if row else None)
                    if isinstance(e, dict)]
         entries = [e for e in entries if e.get("error_code") != code]
         entries.append(entry)
-        # 保留最近 N-2 条 + 交接计数/续跑标记（任一丢失 = 续跑闸门失效）
-        keep_codes = set(HANDOFF_CARRY_CODES)
-        pinned = [e for e in entries if e.get("error_code") in keep_codes]
-        rest = [e for e in entries if e.get("error_code") not in keep_codes]
-        budget = max(0, TASK_ERROR_SLOTS - len(pinned))
-        final = (rest[-budget:] if budget else []) + pinned
+        final = _prune_task_errors(entries)
         c.execute("UPDATE agent_tasks SET errors=? WHERE id=?",
                   (json.dumps(final, ensure_ascii=False), task_id))
         db.commit()

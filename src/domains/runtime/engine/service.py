@@ -6064,6 +6064,7 @@ def _mark_requeue_guard(cursor, task_id: str) -> None:
     60s 保护窗口 <undecided: 需回队后滞后消息批间隔分布测量定 TTL>。
     """
     from src.domains.runtime.engine.sandbox_setup_retry import parse_task_errors
+    from src.domains.runtime.engine.transient_retry import _prune_task_errors
     c = cursor
     row = c.execute("SELECT errors FROM agent_tasks WHERE id=?", (task_id,)).fetchone()
     entries = parse_task_errors(row[0] if row else None)
@@ -6074,15 +6075,10 @@ def _mark_requeue_guard(cursor, task_id: str) -> None:
         "until": (datetime.now(timezone.utc) + timedelta(seconds=max(1, int(os.environ.get("GRAPE_FORCE_REQUEUE_GUARD_S", "60"))))).isoformat(),
         "marked_at": datetime.now(timezone.utc).isoformat(),
     })
-    # Issue #5425：交接计数/续跑条目必须保活——续跑走 force 回队，若这里按 kept[-5:]
-    # 截断，HANDOFF_MISSING 会被 RECENT_FORCE_REQUEUE 挤掉 → attempt 归 1 → 无限续跑。
-    _pin = {"HANDOFF_MISSING", "HANDOFF_ALERTED", "HANDOFF_RESUME",
-            "HANDOFF_RESUME_SKIPPED"}
-    _pinned = [e for e in kept if isinstance(e, dict) and e.get("error_code") in _pin]
-    _rest = [e for e in kept if not (isinstance(e, dict) and e.get("error_code") in _pin)]
-    _final = _rest[-max(0, 5 - len(_pinned)):] + _pinned
+    # QA #2979 CS1-11/CS1-14/CS2-01：保活裁剪收敛到 _prune_task_errors 单一实现
+    # （pin 集合引用 handoff_guard.HANDOFF_CARRY_CODES，不再三处各写一份字面量/魔法数字）。
     c.execute("UPDATE agent_tasks SET errors=? WHERE id=?",
-              (json.dumps(_final[-8:], ensure_ascii=False), task_id))
+              (json.dumps(_prune_task_errors(kept), ensure_ascii=False), task_id))
 
 
 def recently_force_requeued(task_id: str) -> bool:
@@ -7644,7 +7640,7 @@ def finalize_by_stream_end(task_id: str, fallback_text: str = "", exit_code: int
         return revive_timeout_task(task_id, fallback_text or "", exit_code, usage=usage or {})
     if _st in TASK_TERMINAL_STATUSES:
         return False
-    # 交接闸门（与 /api/tasks/complete 同口径）：流已经结束，再拦也没有意义——
+    # 单闸门（QA #2979 CS2-05 修正注释）：交接判定/续跑/升级仅此入口——流收尾。
     # 缺交接 → 立即告警（alert_at=1），然后**照常收尾**，不把任务挂在 running。
     # Issue #5425 R1：首次缺交接先尝试「原会话续跑一次」；续跑轮尚未收尾时
     # 旧流的收尾信号不得把任务定案（否则会杀掉正在等待认领的续跑轮）。
