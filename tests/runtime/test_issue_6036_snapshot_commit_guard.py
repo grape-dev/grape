@@ -6,6 +6,7 @@
 - 暂存内容含凭据模式 → 扫描命中即中止（fail-closed），不产生提交。
 - 工作区 exclude 登记幂等，且覆盖 token / `.grape/` / 会话 gitdir。
 """
+import json
 import os
 import subprocess
 
@@ -108,6 +109,7 @@ def test_repogit_marker_exclude_registers_credentials(repo):
     for pat in (".grape-sess-*.tok", ".grape/*", ".git-askpass.sh"):
         assert pat in lines
 
+
 def test_snapshot_commit_allows_binary_files(repo):
     (repo / "assets").mkdir()
     (repo / "assets" / "blob.bin").write_bytes(b"\x00\x01\x02\xff")
@@ -116,3 +118,153 @@ def test_snapshot_commit_allows_binary_files(repo):
     res = wg.snapshot_commit(str(repo), "checkpoint: binary asset")
     assert res["ok"] and res["committed"], res
     assert "assets/blob.bin" in _tree_paths(repo)
+
+
+def test_scan_blocks_utf16_encoded_credential(repo):
+    """UTF-16 编码的 tk_ 凭据不能被 NUL 跳过（验收 #2 fail-closed）。"""
+    before = _head(repo)
+    (repo / "src").mkdir()
+    leaked = repo / "src" / "leaked_utf16.py"
+    leaked.write_text('TOKEN = "tk_' + "c" * 32 + '"\n', encoding="utf-16")
+
+    res = wg.snapshot_commit(str(repo), "checkpoint: utf16 credential")
+    assert not res["ok"] and res.get("blocked"), res
+    assert res["reason"] == "credential_detected", res
+    assert any(h["path"] == "src/leaked_utf16.py" for h in res["hits"]), res
+    assert _head(repo) == before, "utf-16 credential must not create a commit"
+
+
+def test_scan_blocks_credential_past_five_mb(repo):
+    """>5MB 文本尾部的凭据也必须被扫到（旧实现截断 5MB 会漏检）。"""
+    before = _head(repo)
+    (repo / "src").mkdir()
+    leaked = repo / "src" / "huge.txt"
+    padding = b"a" * (5 * 1024 * 1024 + 64)
+    leaked.write_bytes(padding + b'\nTOKEN = "tk_' + b"d" * 32 + b'"\n')
+
+    res = wg.snapshot_commit(str(repo), "checkpoint: tail credential")
+    assert not res["ok"] and res.get("blocked"), res
+    assert res["reason"] == "credential_detected", res
+    assert any(h["path"] == "src/huge.txt" for h in res["hits"]), res
+    assert _head(repo) == before, "tail credential must not create a commit"
+
+
+def test_scan_fails_closed_when_blob_exceeds_scan_limit(repo, monkeypatch):
+    """超出可完整扫描上限时阻断，而不是跳过内容放行。"""
+    monkeypatch.setattr(wg, "_MAX_SCAN_BYTES", 16)
+    (repo / "src").mkdir()
+    (repo / "src" / "big.txt").write_text("x" * 64, encoding="utf-8")
+
+    res = wg.snapshot_commit(str(repo), "checkpoint: oversize blob")
+    assert not res["ok"] and res.get("blocked"), res
+    assert res["reason"] == "credential_scan_failed", res
+
+
+def test_snapshot_commit_with_real_session_gitdir(tmp_path, monkeypatch):
+    """验收 #3：`.git` 指针文件 → 真实会话 gitdir 下快照仍可用（非假目录）。"""
+    base = tmp_path / "base"
+    base.mkdir()
+    _git(["init", "-b", "main"], str(base))
+    _git(["config", "user.email", "test@example.com"], str(base))
+    _git(["config", "user.name", "Test User"], str(base))
+    (base / "README.md").write_text("base\n", encoding="utf-8")
+    _git(["add", "-A"], str(base))
+    _git(["commit", "-m", "init"], str(base))
+
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    session = wt / ".git-session"
+    cloned = _git(["clone", "--bare", "--shared", str(base), str(session)], str(tmp_path))
+    assert cloned.returncode == 0, cloned.stderr
+    monkeypatch.setattr(repogit, "clone_url_for",
+                        lambda repo_key: "https://example.invalid/x.git")
+    err = repogit._prepare_session_gitdir("owner/repo", str(session), str(wt))
+    assert err == "", err
+    (wt / ".git").write_text(f"gitdir: {session}\n", encoding="utf-8")
+    assert _git(["rev-parse", "--git-dir"], str(wt)).returncode == 0
+    reset = _git(["reset", "--hard", "-q", "HEAD"], str(wt))
+    assert reset.returncode == 0, reset.stderr
+
+    exclude = (session / "info" / "exclude").read_text(encoding="utf-8").splitlines()
+    for pat in (".git-session/", ".grape/*", "!.grape/docs/",
+                "!.grape/skills/", ".grape-sess-*.tok"):
+        assert pat in exclude, pat
+
+    (wt / "src").mkdir()
+    (wt / "src" / "app.py").write_text("print(1)\n", encoding="utf-8")
+    (wt / ".grape").mkdir()
+    (wt / ".grape" / "runtime.json").write_text("{}\n", encoding="utf-8")
+    (wt / ".grape" / "docs").mkdir()
+    (wt / ".grape" / "docs" / "asset.md").write_text("doc\n", encoding="utf-8")
+    (wt / ".grape-sess-abcd1234.tok").write_text("tk_secret\n", encoding="utf-8")
+
+    res = wg.snapshot_commit(str(wt), "checkpoint: session gitdir")
+    assert res["ok"] and res["committed"], res
+    paths = _tree_paths(wt)
+    assert "src/app.py" in paths
+    assert any(p == ".grape/docs/asset.md" for p in paths)
+    assert ".grape/runtime.json" not in paths
+    assert not any(p.startswith(".git-session/") for p in paths)
+    assert not any(p.endswith(".tok") for p in paths)
+
+
+def _linked_repo(tmp_path, name="linked"):
+    path = tmp_path / name
+    path.mkdir()
+    _git(["init", "-b", "feat/issue-6036"], str(path))
+    _git(["config", "user.email", "test@example.com"], str(path))
+    _git(["config", "user.name", "Test User"], str(path))
+    (path / "README.md").write_text("base\n", encoding="utf-8")
+    _git(["add", "-A"], str(path))
+    _git(["commit", "-m", "init"], str(path))
+    return path
+
+
+def _linked_worktrees_env(repo, token):
+    return {
+        "GRAPE_LINKED_WORKTREES": json.dumps(
+            [{"repo_key": "acme/linked", "dir": str(repo), "branch": "main"}]),
+        "BOT_USERNAME": "grape_bot",
+        "GRAPE_SESSION_TOKEN": token,
+    }
+
+
+def test_worker_linked_pr_blocked_before_commit(tmp_path, monkeypatch, caplog):
+    """agent.py linked-repo 自动提交：凭据扫描阻断时不 commit/push。"""
+    from src.domains.runtime.engine import agent
+
+    repo = _linked_repo(tmp_path)
+    token = "tk_" + "e" * 32
+    (repo / "src").mkdir()
+    (repo / "src" / "leak.txt").write_text(f"token={token}\n", encoding="utf-8")
+    before = _head(repo)
+    task = {"agent_type": "coding", "issue_id": "issue-6036"}
+    env = _linked_worktrees_env(repo, token)
+    monkeypatch.setattr(agent, "_get_task_token", lambda task: "")
+
+    with caplog.at_level("WARNING"):
+        agent._submit_linked_repo_prs(task, env)
+
+    assert _head(repo) == before, "blocked staging must not commit"
+    results = task.get("_linked_pr_results") or []
+    assert results and results[0]["status"] == "failed", results
+    assert "credential" in results[0]["reason"], results
+    assert "staging blocked" in caplog.text
+
+
+def test_direct_linked_pr_blocked_before_commit(tmp_path, caplog):
+    """event_pipeline.py linked-repo 自动提交：凭据扫描阻断时不 commit/push。"""
+    from src.domains.runtime.pipeline import event_pipeline
+
+    repo = _linked_repo(tmp_path)
+    token = "tk_" + "f" * 32
+    (repo / "src").mkdir()
+    (repo / "src" / "leak.txt").write_text(f"token={token}\n", encoding="utf-8")
+    before = _head(repo)
+    env = _linked_worktrees_env(repo, token)
+
+    with caplog.at_level("WARNING"):
+        event_pipeline._submit_direct_linked_prs(env, "acme/linked", "issue-6036")
+
+    assert _head(repo) == before, "blocked staging must not commit"
+    assert "staging blocked" in caplog.text
