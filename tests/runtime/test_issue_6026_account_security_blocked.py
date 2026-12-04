@@ -48,10 +48,18 @@ class TestClassifier:
     def test_detect_task_text(self):
         from src.kernel.account_security import detect_in_task_text, ACCOUNT_SECURITY_BLOCKED
         reason = detect_in_task_text(
-            "评论发布被账号安全策略拦截（HTTP 400，需 2FA/第三方绑定），重试 1 次失败")
+            "本任务回帖失败：评论发布被账号安全策略拦截（HTTP 400，需 2FA/第三方绑定），"
+            "重试 1 次失败")
         assert reason and reason["error_code"] == ACCOUNT_SECURITY_BLOCKED
         assert reason["retryable"] is False
         assert "受影响账号" in reason["action"]
+
+    def test_strong_phrase_without_self_report_not_blocked(self):
+        """验收 2 回归：仅引用/描述强句式、未自述本任务失败 → 不得判 blocked。"""
+        from src.kernel.account_security import detect_in_task_text
+        assert detect_in_task_text(
+            "修复：detect_in_task_text 改为仅匹配"
+            "「评论/回帖发布被账号安全策略拦截」强句式，避免误判。") is None
 
     def test_success_text_discussing_topic_not_blocked(self):
         """验收 2 回归：仅讨论该主题的成功任务（coding 结论/QA 报告/文档）不得误判。"""
@@ -64,6 +72,14 @@ class TestClassifier:
         assert detect_in_task_text(
             "Spec 风险：泛化安全词+失败词会把讨论该主题的成功任务误置 blocked；"
             "ACCOUNT_SECURITY_BLOCKED 已落 errors，验收通过") is None
+        # QA 复审原样复现：含强句式但自述「本任务自身回帖正常」+ 成功语义 → 不得误判
+        assert detect_in_task_text(
+            "已修复：评论被账号安全策略拦截时任务终态改为 blocked"
+            "（本任务自身回帖正常，已成功发布）。") is None
+        # QA 复审原样复现：结论含强句式 + 已上线/测试全部通过 成功语义 → 不得误判
+        assert detect_in_task_text(
+            "结论：账号安全策略拦截回帖的处理已上线，回帖发布被账号安全策略拦截的"
+            "强句式已收窄。测试全部通过。") is None
         # 单纯成功描述
         assert detect_in_task_text("已开启两步验证，评论发布成功") is None
 
@@ -203,7 +219,8 @@ class TestCompleteTaskBlocked:
         tid = _seed_task(svc_db)
         result = json.dumps({
             "actions": ["分析需求"],
-            "conclusion": "已完成功能点分析；评论发布被账号安全策略拦截（HTTP 400，需 2FA 或第三方绑定）",
+            "conclusion": "已完成功能点分析；本任务回帖失败：评论发布被账号安全策略拦截"
+                          "（HTTP 400，需 2FA 或第三方绑定）",
         })
         service.complete_task(tid, result, exit_code=0)
         row = svc_db.execute(
@@ -354,7 +371,8 @@ class TestDirectExecutorBlocked:
             _apply_account_security_blocked)
         result = json.dumps({
             "actions": ["回帖"],
-            "conclusion": "评论发布被账号安全策略拦截（HTTP 400，需 2FA 或第三方绑定）",
+            "conclusion": "本任务回帖失败：评论发布被账号安全策略拦截"
+                          "（HTTP 400，需 2FA 或第三方绑定）",
         })
         reason, new_text = _apply_account_security_blocked(result, [], "", 7)
         assert reason and reason["error_code"] == "ACCOUNT_SECURITY_BLOCKED"
@@ -377,6 +395,16 @@ class TestDirectExecutorBlocked:
             _apply_account_security_blocked)
         text = "账号安全策略拦截已结构化（ACCOUNT_SECURITY_BLOCKED），任务终态 blocked"
         reason, new_text = _apply_account_security_blocked(text, [], "", 1)
+        assert reason is None
+        assert new_text == text
+
+    def test_direct_success_text_quoting_phrase_not_blocked(self):
+        """验收 2 回归：direct 收尾遇到「已修复 + 引用强句式」成功文本不得置 blocked。"""
+        from src.domains.runtime.engine.direct_executor import (
+            _apply_account_security_blocked)
+        text = ("已修复：评论被账号安全策略拦截时任务终态改为 blocked"
+                "（本任务自身回帖正常，已成功发布）。")
+        reason, new_text = _apply_account_security_blocked(text, [], "", 2)
         assert reason is None
         assert new_text == text
 

@@ -64,6 +64,27 @@ _PUBLICATION_BLOCKED_RE = re.compile(
     re.IGNORECASE,
 )
 
+#: 自由文本兜底要求 Agent 显式自述「本任务/本次回帖确实失败」——用于把「本任务自身
+#: 回帖被拦截」与「本任务在描述/引用该机制」区分开（Issue #6026 验收 2）。
+#: 仅强句式命中而缺少自述标记的文本一律不作为失败证据（结构化 error_code 才是首选）。
+_SELF_FAILURE_RE = re.compile(
+    r"本任务|本次回帖|本次评论|本次回复|本次发布|本次投递|本次答复|"
+    r"此次回帖|此次评论|此次回复|此次发布|此次投递|"
+    r"当前任务|该任务|任务自身|本节点|"
+    r"(?:回帖|评论|回复|发布|投递)\s*(?:失败|被拦截|受阻)|"
+    r"重试\s*(?:\d+\s*次)?\s*(?:后)?\s*(?:仍|还是|依旧)?\s*失败",
+    re.IGNORECASE,
+)
+
+#: 成功语义排除（文本已声明修复/上线/发布成功时，即便含强句式或自述词也不判失败）。
+_SUCCESS_RE = re.compile(
+    r"已修复|已上线|已解决|已核销|修复完成|"
+    r"已成功发布|发布成功|回帖成功|评论成功|回复成功|"
+    r"已发布成功|已回复成功|已评论成功|回帖正常|发布正常|评论正常|"
+    r"测试通过|测试全部通过|全部测试通过|验收通过|已通过验收",
+    re.IGNORECASE,
+)
+
 #: 上游响应里显式声明的账号名（若有）。
 _ACCOUNT_PATTERNS = (
     re.compile(r"(?:受影响账号|被拦截账号|账号|账户|account)\s*[:：=]\s*"
@@ -194,13 +215,20 @@ def detect_in_task_text(text: str = "") -> dict | None:
     用于 runtime 收尾：Agent 把「评论被安全策略拦截」写进 conclusion/result_text，
     但进程仍 exit 0。命中后调用方须把任务改为「需人工处理」并落 errors。
 
-    判定只用**强句式**（评论/回帖发布被账号安全策略拦截），不使用泛化「安全词+失败词」，
-    否则「讨论该主题的成功任务」（coding 结论 / QA 报告 / 文档）会被误置 blocked，
-    违反 Issue #6026 验收 2（正常任务行为不变）。结构化信号优先由
-    :func:`find_structured_error` 从 agent_tasks.errors 读取。
+    判定需同时满足（缺一不可，否则「讨论/引用该机制的成功任务」会被误置 blocked，
+    违反 Issue #6026 验收 2）：
+    1. 命中强句式（评论/回帖发布被账号安全策略拦截）；
+    2. 含「本任务/本次回帖确实失败」的显式自述标记；
+    3. 不含「已修复/已上线/测试通过/已成功发布」等成功语义。
+    结构化信号优先由 :func:`find_structured_error` 从 agent_tasks.errors 读取；本函数
+    只是结构化信号缺失时的保守兜底，宁可漏判也不误杀成功任务。
     """
     blob = _text(text)
     if not blob.strip() or not _PUBLICATION_BLOCKED_RE.search(blob):
+        return None
+    if _SUCCESS_RE.search(blob):
+        return None
+    if not _SELF_FAILURE_RE.search(blob):
         return None
     return build_task_error(None, blob, extract_affected_account(blob))
 

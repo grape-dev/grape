@@ -9676,7 +9676,6 @@ def _post_issue_comment_ledgered(repository: str, issue_num, comment: str, bot_t
     if not _candidates:
         _candidates.append(("auto", ""))
     _last_resp = None
-    _last_security_exc = None
     for _src, _tok in _candidates:
         _c = create_client(_rk, _tok)
         _resp = _c._request("POST", _c._generic_path(
@@ -9696,13 +9695,12 @@ def _post_issue_comment_ledgered(repository: str, issue_num, comment: str, bot_t
         except Exception:
             _is_security = False
         if _is_security and (_src != _candidates[-1][0]):
-            _last_security_exc = RuntimeError(f"post issue comment failed: {_resp}")
             log.warning(f"结果回帖被账号安全策略拦截（{_rk}，身份={_src}），"
                         f"尝试降级身份继续发布")
             continue
         raise RuntimeError(f"post issue comment failed: {_resp}")
-    raise _last_security_exc or RuntimeError(
-        f"post issue comment failed: {_last_resp}")
+    # 循环内要么 return 成功，要么 raise；此行为防御性兜底（不可达）。
+    raise RuntimeError(f"post issue comment failed: {_last_resp}")
 
 def _list_issue_comments_card(repo_key: str, repository: str, issue_num, bot_token: str) -> list:
     """卡驱动拉取 Issue 评论列表（D29/S49）。失败抛异常，返回 list。
