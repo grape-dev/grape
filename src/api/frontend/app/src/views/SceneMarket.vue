@@ -1137,7 +1137,7 @@ function confirmApply() {
 // 有缺件弹三段引导（可关闭不阻断，关闭即走原跳转）；无缺件保持原 toast + 跳转。
 const applyGuide = reactive({
   open: false,
-  data: { credential: [], missing: [], cleared: [], empty: true },
+  data: { credential: [], missing: [], empty: true },
 })
 let applyGuideProceed = null
 function consumeApplyGuide(r, proceed) {
@@ -1146,7 +1146,6 @@ function consumeApplyGuide(r, proceed) {
     guide = buildGuide({
       credential_required: r && r.credential_required,
       missing_plugins: r && r.missing_plugins,
-      cleared_plugins: r && r.cleared_plugins,
     })
   } catch (e) {
     console.warn('build apply guide failed:', e)

@@ -34,16 +34,6 @@
           <span v-else class="sag__unknown">{{ t('unknown_plugin') }}</span>
         </div>
       </section>
-
-      <section v-if="guide.cleared.length" class="sag__section">
-        <div class="sag__head">{{ t('cleared_title') }}</div>
-        <div class="sag__desc">{{ t('cleared_desc') }}</div>
-        <div v-for="p in guide.cleared" :key="'x-' + p.name" class="sag__row">
-          <div class="sag__meta">
-            <div class="sag__name">{{ p.display_name }}</div>
-          </div>
-        </div>
-      </section>
     </div>
     <template #footer>
       <AGButton size="sm" variant="plain" @click="$emit('close')">{{ t('later') }}</AGButton>
@@ -62,7 +52,7 @@ defineProps({
   guide: {
     type: Object,
     default: function () {
-      return { credential: [], missing: [], cleared: [], empty: true }
+      return { credential: [], missing: [], empty: true }
     },
   },
 })
@@ -81,8 +71,6 @@ const SCENE_APPLY_GUIDE_DEFAULTS = {
   credential_secondary: '该插件同时缺少凭据，安装后请补齐。',
   missing_title: '插件未安装',
   missing_desc: '场景节点引用了以下插件，安装后相关节点才能正常运行。',
-  cleared_title: '个人插件已清理',
-  cleared_desc: '跨仓库应用时不携带个人插件，以下插件已被移除，请在目标仓库重新选择或安装。',
   go_config: '去配置',
   go_install: '去安装',
   unknown_plugin: '市场未收录',

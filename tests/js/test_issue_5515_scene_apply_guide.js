@@ -2,9 +2,9 @@
  * Issue #5515：场景应用凭据/缺件向导 + 插件页按名深链。
  *
  * 覆盖：
- *   1. 纯函数 buildGuide：三段分组、同插件去重（缺凭据+未安装只归未安装并保留
+ *   1. 纯函数 buildGuide：两段分组、同插件去重（缺凭据+未安装只归未安装并保留
  *      凭据次要提示）、空态 empty=true、坏数据容错。
- *   2. 接线：SceneMarket.vue 消费 credential_required/missing_plugins/cleared_plugins
+ *   2. 接线：SceneMarket.vue 消费 credential_required/missing_plugins
  *      并弹 SceneApplyGuideDialog；无缺件保持原 toast + 跳转。
  *   3. 深链：app.js 透传 param → entries/plugins.js → PluginMarketView 按名搜索后
  *      打开详情抽屉，保留 PLUGINS_ENABLED 守卫与 hash 参数清理。
@@ -41,7 +41,7 @@ const read = (p) => fs.readFileSync(p, 'utf8')
   fs.unlinkSync(tmp)
   const buildGuide = mod.buildGuide
 
-  check('buildGuide: 三段分组 + 同插件去重', function () {
+  check('buildGuide: 两段分组 + 同插件去重', function () {
     const out = buildGuide({
       credential_required: [
         {
@@ -62,7 +62,6 @@ const read = (p) => fs.readFileSync(p, 'utf8')
         { name: 'both', display_name: 'BothDup', scope: 'agent', market_id: 7, market_status: 'listed' },
         { name: 'unlisted', display_name: 'Unlisted', scope: 'node', market_id: null, market_status: 'unknown' },
       ],
-      cleared_plugins: [{ node_id: 'n1', plugin: 'personal-p', owner: 'u1' }],
     })
     assert.strictEqual(out.empty, false)
     assert.deepStrictEqual(out.missing.map((x) => x.name), ['both', 'unlisted'])
@@ -70,7 +69,6 @@ const read = (p) => fs.readFileSync(p, 'utf8')
     assert.strictEqual(out.missing[0].credential.plugin, 'both', '同插件凭据作为次要提示')
     assert.strictEqual(out.missing[0].market_status, 'listed')
     assert.strictEqual(out.credential[0].required_fields[0], 'token')
-    assert.deepStrictEqual(out.cleared.map((x) => x.name), ['personal-p'])
   })
 
   check('buildGuide: 空态 empty=true 且坏数据容错', function () {
@@ -79,15 +77,13 @@ const read = (p) => fs.readFileSync(p, 'utf8')
     const bad = buildGuide({
       credential_required: [null, {}],
       missing_plugins: [null, { name: '  ' }],
-      cleared_plugins: 'not-array',
     })
     assert.strictEqual(bad.empty, true)
     assert.deepStrictEqual(bad.credential, [])
     assert.deepStrictEqual(bad.missing, [])
-    assert.deepStrictEqual(bad.cleared, [])
   })
 
-  check('SceneMarket: apply 成功后消费三清单并弹引导，关闭走原跳转', function () {
+  check('SceneMarket: apply 成功后消费两清单并弹引导，关闭走原跳转', function () {
     const src = read(SCENE_MARKET)
     assert.ok(/import \{ buildGuide \} from '\.\/scene-apply-guide'/.test(src), '应引入 buildGuide')
     assert.ok(/SceneApplyGuideDialog/.test(src), '应挂载引导弹窗组件')
@@ -96,17 +92,15 @@ const read = (p) => fs.readFileSync(p, 'utf8')
     const seg = src.slice(i, i + 900)
     assert.ok(/credential_required/.test(seg), '应消费 credential_required')
     assert.ok(/missing_plugins/.test(seg), '应消费 missing_plugins')
-    assert.ok(/cleared_plugins/.test(seg), '应消费 cleared_plugins')
     assert.ok(/guide\.empty/.test(seg), '无缺件走原流程')
     assert.ok(/applyGuideProceed/.test(src), '关闭弹窗后继续原跳转')
     assert.ok(/nav\('plugins', name\)/.test(src), '去配置/安装跳插件页深链')
   })
 
-  check('引导弹窗: 三段 + 可关闭 + 未收录不给安装', function () {
+  check('引导弹窗: 两段 + 可关闭 + 未收录不给安装', function () {
     const src = read(DIALOG)
     assert.ok(/guide\.credential/.test(src), '缺凭据段')
     assert.ok(/guide\.missing/.test(src), '未安装段')
-    assert.ok(/guide\.cleared/.test(src), '已清理段')
     assert.ok(/market_status === 'listed'/.test(src), '在售才给安装入口')
     assert.ok(/unknown_plugin/.test(src), '未收录文案')
     assert.ok(/@emit\('close'\)/.test(src) || /\$emit\('close'\)/.test(src), '可关闭不阻断')
@@ -141,7 +135,7 @@ const read = (p) => fs.readFileSync(p, 'utf8')
     const enGuide = enSkills.scene_apply_guide || {}
     const keys = [
       'title', 'credential_title', 'credential_desc', 'credential_secondary',
-      'missing_title', 'missing_desc', 'cleared_title', 'cleared_desc',
+      'missing_title', 'missing_desc',
       'go_config', 'go_install', 'unknown_plugin', 'required_tag', 'later',
     ]
     keys.forEach(function (k) {

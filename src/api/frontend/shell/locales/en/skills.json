@@ -342,8 +342,6 @@
     "credential_secondary": "This plugin also lacks credentials; complete them after installation.",
     "missing_title": "Plugins not installed",
     "missing_desc": "The scene nodes reference these plugins; install them so related nodes can run.",
-    "cleared_title": "Personal plugins removed",
-    "cleared_desc": "Personal plugins are not carried across repositories. The following plugins were removed; reselect or install them in the target repository.",
     "go_config": "Configure",
     "go_install": "Install",
     "unknown_plugin": "Not in marketplace",
