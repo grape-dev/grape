@@ -2483,7 +2483,9 @@ class A2AHandoffBody(BaseModel):
                     "门禁（issue+scene+agent 时间窗）更换 idempotency_key 无效。修复轮建议"
                     "使用带轮次/PR head sha 的新键（如 issue-<N>-a2a-qa-r<轮次>-<sha7>）。"
                     "Issue #5379：force=true 同时放行 QA 复审的 qa_review_* 门禁（合法重审/"
-                    "人工强制场景），不绕过真实并发保护。")
+                    "人工强制场景），不绕过真实并发保护。Issue #6047：对「平台任务 cancelled "
+                    "且 VCS Issue 仍 open」的生命周期门禁，force=true 可越过并立即重发；"
+                    "VCS Issue 已 closed / VCS 状态不可确认（unknown）时 force=true 一律不放行。")
     source_event_seq: int = Field(
         default=0,
         description="Issue #2050：源段事件 seq（结构化 handoff 调用必带）。"
@@ -4101,9 +4103,8 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
                 _recoverable = bool(_lifecycle.get("recoverable"))
                 _block_detail = record_dispatch_block_skip(
                     repo_key, issue_number, agent_name, _block_code,
-                    task_status=_platform_status, issue_state=_vcs_state,
-                    source=_state_source,
-                    source_detail=_state_source_detail)
+                    task_status=_task_status, issue_state=_issue_state,
+                    source=_state_source, source_detail=_state_source_detail)
                 _block_error_code = {
                     "task_cancelled": A2A_TASK_CANCELLED,
                     "task_failed": A2A_TASK_FAILED,
