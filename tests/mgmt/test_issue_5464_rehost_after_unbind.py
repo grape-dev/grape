@@ -143,8 +143,15 @@ class TestExistingWebhookSelfHeal:
         ("", False, "reuse"),
     ])
     def test_decision(self, stored_secret, owner_mode, expected):
-        from src.domains.mgmt.routes.repos import _existing_webhook_decision
-        assert _existing_webhook_decision(stored_secret, owner_mode) == expected
+        # Issue #5374 把 #5464 的决策表并入唯一实现 `resolve_webhook_reuse`
+        # （原 `_existing_webhook_decision` 已删除）：真值表逐行不变，只是改驱动新接缝。
+        from src.domains.mgmt.user import repo_manager as _rm
+
+        out = _rm.resolve_webhook_reuse(
+            {"remove_webhook": lambda *a, **kw: True},
+            "github:o/r", 9, owner_mode,
+            stored_secret=stored_secret, remove_args=("tok", "o", "r"))
+        assert out["action"] == expected
 
     # 复审 CS8-03：删除 inspect.getsource 子串断言（重构即假红、复用例真错抓不到）。
     # 决策矩阵已在上方参数化覆盖；残留 hook 的「先删后建」由下方 TestRepairHostUnbindResidue

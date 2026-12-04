@@ -2096,7 +2096,8 @@ async def _process_github_webhook(body: bytes, headers, request: Optional[Reques
             # Issue #3906：再带 hook id，用于定位平台侧是哪条 hook 投递失败。
             log.warning(f"GitHub Webhook rejected: signature mismatch for repo={repo}, "
                         f"event={event_header}, ip={client_host}, body_size={len(body)} "
-                        f"hook={_webhook_hook_id(headers)}")
+                        f"hook={_webhook_hook_id(headers)} "
+                        f"secret_source={_wh_cfg.get('webhook_secret_source') or 'unknown'}")
             _webhook_metrics.record_reject("github", "signature_mismatch")
             return JSONResponse(status_code=403, content={"code": 403, "message": "invalid signature"})
     else:
@@ -2111,6 +2112,7 @@ async def _process_github_webhook(body: bytes, headers, request: Optional[Reques
                         f"reason={_reason} "
                         f"hook={_webhook_hook_id(headers)} "
                         f"managed_hook={_hook_id_label(_wh_cfg)} "
+                        f"secret_source={_wh_cfg.get('webhook_secret_source') or 'unknown'} "
                         f"ip={client_host} xff={xff or 'none'}")
             _record_webhook_reject(repo, "github", event_header, client_host,
                                    token_header, expected)

@@ -630,6 +630,10 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         log.warning(f"Upload cleanup scheduler start failed: {e}")
 
+    # Issue #5374：对齐/对账调度由 server_tasks.start_mgmt_tasks 统一启动（A8/CS7-08）。
+    # 此处不再重复 start——该函数非幂等（每次 loop.create_task），双份循环会争抢同一
+    # 分布式锁、翻倍上游调用，且 start/stop 分属不同任务组造成生命周期错位。
+
     # P2-C (Issue #357): Large table maintenance — nullify old agent_tasks fields
     # and delete old task_messages. Runs every 6 hours with distributed lock.
     # Issue #463 P1: also delete terminal agent_tasks older than 90 days.
@@ -690,6 +694,7 @@ async def lifespan(app: FastAPI):
         await stop_plugin_sync_scheduler()
     except Exception:
         pass
+
     await server_tasks.stop_insight_tasks(app, _insight_h)
     await server_tasks.stop_worker_tasks(app, _worker_h)
     await server_tasks.stop_event_tasks(app, _event_h)

@@ -359,6 +359,15 @@ async def start_mgmt_tasks(app) -> dict:
     except Exception as e:
         log.warning(f"Cooldown scheduler start failed: {e}")
 
+    # Issue #5374：webhook 存量密钥对齐 + 拒绝台账对账（15min），存量 403 仓自愈。
+    # A8/CS7-08：全进程唯一的登记点（main / grape_server 不再各自 start），stop 与之同组
+    # 落在 `stop_mgmt_tasks`。
+    try:
+        from src.domains.mgmt.user.webhook_alignment import start_webhook_alignment_scheduler
+        h["webhook_alignment_started"] = bool(start_webhook_alignment_scheduler())
+    except Exception as e:
+        log.warning(f"Webhook alignment scheduler start failed: {e}")
+
     # Issue #190：知识库 obs_key/file_path 归一化迁移（异步，不阻塞启动）
     try:
         async def _knowledge_migrate_wrapper():
@@ -525,6 +534,16 @@ async def stop_mgmt_tasks(app, h: dict) -> None:
     except Exception:
         pass
     # R31：场景同步随 skill worker 一同优雅关闭（合并进 stop_skill_sync_scheduler）
+    # Issue #5374（CS7-08）：webhook 对齐调度与 `start_mgmt_tasks` 同组关闭。
+    # 只在这里登记一次——此前 main / grape_server 的 lifespan 各写一份，出现
+    # 「start 在 mgmt 组、stop 在 worker 组」的生命周期错位与重复取消。
+    try:
+        from src.domains.mgmt.user.webhook_alignment import (
+            stop_webhook_alignment_scheduler,
+        )
+        await stop_webhook_alignment_scheduler()
+    except Exception as _ws:
+        log.warning(f"Webhook alignment scheduler stop failed: {_ws}")
 
 
 # ===========================================================================
@@ -784,6 +803,9 @@ async def stop_worker_tasks(app, h: dict) -> None:
         await stop_scheduler()
     except Exception:
         pass
+    # Issue #5374（CS7-08）：与启动同源地停掉 webhook 对齐调度。此前只有 start 没有
+    # stop，进程退出时正在跑的长轮次（逐仓上游调用）只能随事件循环销毁被硬中断。
+
     # 终止运行中的 agent 子进程（opencode），使 executor 线程尽快结束，
     # 避免 uvicorn 优雅停机等待超时被 systemd SIGKILL（grape-main timeout 重启根因，2026-08-18）
     try:

@@ -66,6 +66,8 @@ EVENT_TYPES = frozenset({
     "scene_secret_reveal",          # 场景自定义变量密钥明文按需取回（Issue #885：二次确认后当次返回，detail 含 scene_id/repo_key/name，不落明文）
     "scene_pin",                    # 场景置顶/取消置顶（Issue #1735：仓库共享状态变更留痕，detail 含 scene_id/repo_key/pinned）
     "scene_skill_user_binding",     # 场景节点显式绑定 user 档技能（QA C3/#4041：全仓共享场景写入个人技能留痕，detail 含 scene_id/repo_key/node_tag/skill/skill_id/owner/operator，不落明文口令）
+    "webhook.rebuild",              # 托管/修复路径删旧重建 hook 或重建失败（Issue #5374 C3：detail 记 repo_key/provider/hook_id/action/reason，不落密钥值）
+    "webhook.stale_clear",          # 路径 A 残留验签密钥清理（同 detail 形状，action=secret_cleared/secret_clear_failed）
     "im_installation_change",       # IM 渠道安装变更（凭证保存/解绑/引擎启停/卡片配置；detail 只记动作与标识，不含 secret）
     "org_repo_bind",                # 组织关联托管仓库
     "org_repo_branch_set",          # 组织关联仓库分析分支变更（含首次关联/重绑/独立切换端点）

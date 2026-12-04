@@ -101,6 +101,31 @@ def _as_int(value, default: int = 0) -> int:
         return default
 
 
+#: 双读分歧日志限频（CS4-02）：同一仓 1h 内最多一条，进程内即够（诊断信号）
+_DUAL_READ_LOG_AT: dict[str, float] = {}
+_DUAL_READ_LOG_INTERVAL_SEC = 3600
+_DUAL_READ_LOG_MAX = 2048
+
+
+def _dual_read_log_due(repo_key: str) -> bool:
+    """该仓本窗口内是否还没打过双读分歧日志（并顺手淘汰过期项/限长）。"""
+    import time as _time
+
+    now = _time.time()
+    last = _DUAL_READ_LOG_AT.get(repo_key, 0.0)
+    if now - last < _DUAL_READ_LOG_INTERVAL_SEC:
+        return False
+    _DUAL_READ_LOG_AT[repo_key] = now
+    if len(_DUAL_READ_LOG_AT) > _DUAL_READ_LOG_MAX:
+        _cut = now - _DUAL_READ_LOG_INTERVAL_SEC
+        for k in [k for k, v in list(_DUAL_READ_LOG_AT.items()) if v < _cut]:
+            _DUAL_READ_LOG_AT.pop(k, None)
+        if len(_DUAL_READ_LOG_AT) > _DUAL_READ_LOG_MAX:
+            _DUAL_READ_LOG_AT.clear()
+            _DUAL_READ_LOG_AT[repo_key] = now
+    return True
+
+
 class MgmtServiceLocal(MgmtService):
     """同实例模式：直接查 grape_mgmt schema（SQLite 用 mgmt_ 前缀）。"""
 
@@ -134,6 +159,13 @@ class MgmtServiceLocal(MgmtService):
 
         凭据按 repo_key 前缀 provider 派生（卡列 → rc 单表优先），不再恒取
         gitcode_webhook_token（gitee/github/gitlab 仓此前恒空）。
+
+        Issue #5374（A 档 / D 档）：验签密钥优先级改为
+        ``managed_repos.webhook_secret`` → 平台 webhook 列 → ``grape_t_repo_credentials``。
+        旧顺序把 rc（用户 OAuth token，会随刷新/重新授权漂移）放在最前，随机密钥被
+        完全遮蔽 → GitHub 仓反复托管后所有真实投递 403；平台列是平台自写的长期值，
+        也优先于会变动的 rc。同时返回 ``webhook_secret_source``（D 档可观测）：验签
+        失败日志据此直接给出「密钥来自哪一层」，排查不再靠猜。
         """
         provider = _provider_of_repo_key(repo_key)
         _, wh_col = _provider_credential_columns(provider)
@@ -142,15 +174,51 @@ class MgmtServiceLocal(MgmtService):
             data = self._managed_repo_row(c, repo_key)
             if not data:
                 return {}
-            webhook_token = (
-                _repo_credential(repo_key, "webhook")
-                or (data.get(wh_col) if wh_col else "")
-                or data.get("webhook_secret")
-                or ""
-            )
+            platform_col = str((data.get(wh_col) if wh_col else "") or "")
+            if platform_col:
+                # 复审 R2（CS5-16）：该列写侧是 `_encrypt_repo_secret`（N3 密文），而本单把
+                # 平台列提到 rc 之前——密文一旦被当作 HMAC 密钥，验签恒失败、投递全量 403
+                # （旧顺序 rc 在前且已解密，故此前不暴露）。解密口径与
+                # `db.get_platform_webhook_token` 一致：历史明文无分隔符原样返回。
+                # 解不开（密钥环变更）时置空、回落 rc，不让密文进入验签。
+                try:
+                    from src.domains.mgmt.public import _decrypt_repo_secret as _dec
+                    platform_col = str(_dec(platform_col) or "")
+                except Exception as _e:  # noqa: BLE001 - 解密失败不得炸验签读路径
+                    log.warning(f"webhook platform column decrypt failed ({repo_key}): {_e}")
+                    platform_col = ""
+            webhook_secret = str(data.get("webhook_secret") or "")
+            if webhook_secret:
+                webhook_token = webhook_secret
+                webhook_secret_source = "webhook_secret"
+                # Issue #5374：切读后「双读校验」——旧优先级（rc → 平台列 → secret）
+                # 会取到哪一路？不一致即说明该仓尚未对齐（上游 hook 可能仍是旧密钥）。
+                # 只记来源与存在性，不记值；对账任务据拒绝台账收敛。
+                try:
+                    _rc_legacy = str(_repo_credential(repo_key, "webhook") or "")
+                    _legacy = _rc_legacy or platform_col or webhook_secret
+                    if _legacy and _legacy != webhook_token:
+                        _legacy_src = ("repo_credential" if _rc_legacy
+                                       else ("platform_column" if platform_col
+                                             else "webhook_secret"))
+                        # CS4-02：验签读路径每投递一次，分歧日志按仓 1h 限频，避免投递
+                        # 风暴期把真正信号淹掉（GC-4：只删日志，不改判定）
+                        if _dual_read_log_due(repo_key):
+                            log.warning(
+                                f"webhook dual-read divergence: repo={repo_key} "
+                                f"chosen=webhook_secret legacy_source={_legacy_src}")
+                except Exception as _e:  # noqa: BLE001 - 诊断日志不影响验签
+                    log.warning(f"webhook dual-read log skipped ({repo_key}): {_e}")
+            elif platform_col:
+                webhook_token = platform_col
+                webhook_secret_source = "platform_column"
+            else:
+                webhook_token = str(_repo_credential(repo_key, "webhook") or "")
+                webhook_secret_source = "repo_credential" if webhook_token else "none"
         return {
             "repo_key": data.get("repo_key", repo_key),
             "webhook_token": webhook_token,
+            "webhook_secret_source": webhook_secret_source,
             "bot_username": data.get("bot_username") or "",
             "org_id": data.get("org_id") or 0,
             # Issue #3906：平台记录的 hook id。拒绝日志据此区分「哪条 hook 是平台建的、
