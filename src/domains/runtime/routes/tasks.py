@@ -598,36 +598,6 @@ def _complete_external_node_report(body: TaskSelfCompleteBody, user: dict) -> di
     }
 
 
-def _handoff_alert(task: dict) -> dict | None:
-    """自报完成时的交接校验（handoff guard）。
-
-    缺交接时返回引导块（三条出口命令 + 引导语）；达标或判定不了返回 None。
-    任何异常都吞掉：交接提示绝不能把一次正常的自报完成变成 500。
-    """
-    try:
-        from src.domains.runtime.handoff_guard import STATUS_MISSING, check_task_handoff
-        from src.kernel.handoff_metrics import observe_check
-
-        rep = check_task_handoff(task)
-        observe_check(rep.get("status"))
-        if rep.get("status") == STATUS_MISSING:
-            log.warning(
-                f"handoff missing: task={task.get('id')} repo={task.get('repo_key')} "
-                f"issue={task.get('issue_id')} node={rep.get('node')} "
-                f"target={rep.get('target_agent')}")
-            return rep
-        return None
-    except Exception as e:  # noqa: BLE001 - 交接提示绝不把自报完成变成 500
-        try:
-            from src.kernel.handoff_metrics import observe_check
-
-            observe_check("error")
-        except Exception as e2:  # noqa: BLE001 - 指标失败不影响自报完成
-            log.debug(f"handoff metric skipped task={task.get('id')}: {e2}")
-        log.warning(f"handoff check skipped task={task.get('id')}: {e}")
-        return None
-
-
 @router.get("/preflight", operation_id="tasks_preflight",
             summary="Preflight Git credential before starting a task",
             description="Checks whether the current user has a usable VCS token for the task repository. Returns 200 when ready and 424 with a structured error_code when the user must configure a token first. Session tokens (tk_) are always ready because the runtime injects the task-scoped token.")
@@ -764,12 +734,6 @@ def self_complete_task(body: TaskSelfCompleteBody, user: dict = Depends(get_curr
         _gate_warnings.append(
             f"artifacts_missing(未拦截): {', '.join(_gate.get('missing'))}")
 
-    # 交接校验（handoff guard）：自报完成时判定「交接三出口」（a2a / pending_review /
-    # awaiting_input）。判定本身只读；缺交接时的引导/告警处理在下方闸门块（写
-    # agent_tasks.errors 计数 + 第二条命中发通知，不改终态、不改 issue、不派发）。
-    _handoff = _handoff_alert(_gate_task)
-    _handoff_kv = {"handoff": _handoff} if _handoff else {}
-
     # 结构化产出：始终组装为结构化 JSON——结构化字段缺失时用叙述 result_text 回填 conclusion/issue_summary，
     # 保证 event.json archive.seg.output 有结论/动作/产出（issue-219：仅传叙述文本会丢结构化归档，
     # 详情页「处理记录与答复结论」为空）。组装口径与外部结论上报共用 `_compose_structured_result`。
@@ -796,82 +760,6 @@ def self_complete_task(body: TaskSelfCompleteBody, user: dict = Depends(get_curr
         return {"ok": True, "task_id": task_id, "status": _status, "overwritten": True,
                 "artifacts_warnings": _gate_warnings}
 
-    # 交接闸门（A14 兼容口径）：既有字段 `ok`/`self_reported` 语义一律不翻转。
-    # - 版本门内的客户端（≥ finish 闸门门槛）：第一次缺交接**不接受自报**
-    #   （不写 self_reported、任务保持 running），用新增字段 `handoff_required=true`
-    #   表达，让 agent 在同一会话里补动作；
-    # - 老客户端：维持原行为（自报照常落库，handoff 块仅作提示），由流结束那一关兜底；
-    # - 第二次命中（再自报一次或流结束）：给 Issue 归属人发固定告警，然后放行收尾。
-    # 告警标记在**通知成功之后**才落库（通知失败 → 下一次仍可告警）。
-    if _handoff and _handoff.get("status") == "missing" \
-            and _status not in _svc.TASK_TERMINAL_STATUSES:
-        _miss = {"attempt": 0, "should_alert": False, "alerted": False, "notified": False}
-        _gate_on = False
-        _resume = {"started": False, "reason": ""}
-        try:
-            from src.domains.runtime import handoff_guard as _hg
-            _gate_on = _hg.gate_active(getattr(body, "client_version", ""))
-            _miss.update(_hg.register_missing_handoff(_gate_task) or {})
-            # R1（Issue #5425）：首次缺交接先尝试「原会话续跑一次」。
-            # 成功 → 不落终态、不写 self_reported，任务已回队由续跑轮自行收尾；
-            # 不可续跑（无能力/无会话/会话占用/回队失败）→ 走既有闸门行为
-            # （版本门内拒绝、老客户端放行），响应带 handoff_resume.reason 供排查。
-            if (_miss.get("attempt") or 0) == 1 and not _miss.get("should_alert"):
-                _resume = _hg.resume_missing_handoff(
-                    _gate_task, dict(_handoff, attempt=_miss.get("attempt") or 1),
-                    source="complete") or _resume
-                try:
-                    from src.kernel.handoff_metrics import observe_resume
-
-                    observe_resume("started" if _resume.get("started")
-                                   else (_resume.get("reason") or "skipped"))
-                except Exception:  # noqa: BLE001 - 指标失败不影响自报
-                    pass
-                if _resume.get("started"):
-                    log.warning(f"handoff resume started task={task_id} "
-                                f"node={_handoff.get('node')} target={_handoff.get('target_agent')}")
-                    return {"ok": True, "task_id": task_id, "status": "queued",
-                            "self_reported": False, "pending_finalize": True,
-                            "handoff_required": True,
-                            "handoff_resume": {"started": True},
-                            "attempt": _miss.get("attempt") or 1,
-                            "artifacts_warnings": _gate_warnings,
-                            "handoff": dict(_handoff, attempt=_miss.get("attempt") or 1)}
-                _handoff = dict(_handoff, resume_reason=_resume.get("reason") or "")
-            if _miss.get("should_alert"):
-                _handoff = dict(_handoff, attempt=_miss.get("attempt") or 0)
-                if _hg.notify_missing_handoff(_gate_task, _handoff):
-                    _hg.mark_alerted(_gate_task, _miss.get("attempt") or 0)
-                    _miss["notified"] = True
-                try:  # 与流结束路径同口径（A13：升级告警也必须进指标）
-                    from src.kernel.handoff_metrics import observe_alert
-
-                    observe_alert("sent" if _miss["notified"] else "deferred")
-                except Exception:  # noqa: BLE001 - 指标失败不影响自报
-                    pass
-        except Exception as _he:  # noqa: BLE001 - 闸门失败绝不把一次自报变成 500
-            log.warning(f"handoff gate failed task={task_id}: {_he}")
-        if _gate_on and not _miss.get("should_alert") and not _miss.get("alerted"):
-            _handoff = dict(_handoff, handoff_required=True,
-                            attempt=_miss.get("attempt") or 0,
-                            resume_reason=_resume.get("reason") or "")
-            return {"ok": True, "task_id": task_id, "status": _status,
-                    "self_reported": False, "pending_finalize": True,
-                    "handoff_required": True,
-                    "attempt": _miss.get("attempt") or 0,
-                    "handoff_resume": {"started": False,
-                                       "reason": _resume.get("reason") or ""},
-                    "artifacts_warnings": _gate_warnings, "handoff": _handoff}
-        # 已升级（或老客户端放行）：继续走正常完成路径，响应带 handoff 块与 escalated 标记
-        if _miss.get("alerted") or _miss.get("notified"):
-            _handoff = dict(_handoff or {},
-                            escalated=True, notified=bool(_miss.get("notified")))
-        if _resume.get("reason"):
-            _handoff = dict(_handoff or {}, resume_reason=_resume.get("reason") or "")
-        _handoff_kv = {"handoff": _handoff}
-        if _resume.get("reason"):
-            _handoff_kv["handoff_resume"] = {"started": False,
-                                             "reason": _resume.get("reason") or ""}
 
     # 单信号（C，stream-end-finalize-single-signal-design.md）：
     # 自报 = 记录权威结构化结论（产物而非闸门）；终态由引擎流结束(finalize_by_stream_end)定案。
@@ -880,22 +768,22 @@ def self_complete_task(body: TaskSelfCompleteBody, user: dict = Depends(get_curr
     _enriched = _svc.enrich_task_on_late_report(task_id, result_text)
     if _enriched in ("attached", "promoted"):
         return {"ok": True, "task_id": task_id, "status": "completed", "enriched": _enriched,
-                "artifacts_warnings": _gate_warnings, **_handoff_kv}
+                "artifacts_warnings": _gate_warnings}
     _cur = _svc.get_task(task_id) or {}
     _cur_status = _cur.get("status") or "queued"
     # Issue #4412（QA 第二轮）：自报终态清单收敛到 TASK_TERMINAL_STATUSES 单源
     # （含 blocked）——不再各留一份字面量副本导致迟报漏认。
     if _cur_status in _svc.TASK_TERMINAL_STATUSES:
         return {"ok": True, "task_id": task_id, "status": _cur_status, "already": True,
-                "self_reported": True, "artifacts_warnings": _gate_warnings, **_handoff_kv}
+                "self_reported": True, "artifacts_warnings": _gate_warnings}
     # Issue #3604：未定案前的重复自报 → already 幂等，旧 result_text 不被静默改动
     if not _first:
         return {"ok": True, "task_id": task_id, "status": _cur_status, "already": True,
                 "self_reported": True, "pending_finalize": _cur.get("stream_ended") != 1,
-                "artifacts_warnings": _gate_warnings, **_handoff_kv}
+                "artifacts_warnings": _gate_warnings}
     return {"ok": True, "task_id": task_id, "status": _cur_status, "self_reported": True,
             "pending_finalize": _cur.get("stream_ended") != 1,
-            "artifacts_warnings": _gate_warnings, **_handoff_kv}
+            "artifacts_warnings": _gate_warnings}
 
 
 @router.get("/current", operation_id="tasks_current", summary="Get current task detail (Agent runtime)", description="Agent runtime introspection: returns the current execution instance (task + issue + events) for this session token. Session-only (tk_); API key/JWT -> 403.")

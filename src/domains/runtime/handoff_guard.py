@@ -1,11 +1,14 @@
-"""自报完成交接校验（handoff guard）：任务自报成功时判定「交接三出口」。
+"""自报完成交接校验（handoff guard）：引擎流收尾时判定「交接三出口」。
 
 ## 为什么需要
 
 任务 `completed` 但既没交下一棒、也没挂待审核/待澄清 → 链路静默停摆，看板只有
 「进行中」，没人知道该谁接。A2A 链路巡检器（`src/api/patrol.py`）是 10 分钟后的
-拉模型兜底；本模块把同一套判据提前到**自报那一刻**，通过 `POST /api/tasks/complete`
-的响应把「该敲的命令 + 引导语」塞回给 agent，让它自己补上交接，而不是等巡检兜底。
+拉模型兜底；本模块把同一套判据提前到**引擎流收尾那一刻**
+（`service.finalize_by_stream_end`），缺交接先原会话续跑补一次、再缺升级告警，
+而不是等巡检兜底。自报端点（`POST /api/tasks/complete`）是纯记录器
+（产物而非闸门）——归属人同步读响应的命中率实测很低，且与流收尾双入口
+存在时序竞争（#5425 收敛：判定/续跑/升级单入口，状态机单线程）。
 
 ## 判定单源（与巡检同口径，避免提示与补偿互相矛盾）
 
@@ -23,17 +26,17 @@
   2. `pending_review`：issue.status 已是 `pending_review`；
   3. `awaiting_input`：issue.status 已是 `awaiting_input`。
 
-## 两步闸门（本模块的写行为）
+## 单一闸门（引擎流收尾）
 
-- **第一次**缺交接的自报：仅在客户端版本 ≥ finish 闸门门槛（`client_version_ok`）时
-  才拒绝——不写 self_reported、任务留在 running，响应用新增字段
-  `handoff_required=true` 表达（既有 `ok`/`self_reported` 语义不翻转，A14）；
-  老客户端维持原有「接受自报 + 附引导块」行为，靠流结束那一关兜底告警。
-- **第二次**仍缺（再自报一次，或引擎流结束）：给 Issue 归属人发固定告警，
+- **第一次**缺交接（attempt=1）：先尝试「原会话续跑一次」（R1，
+  ``resume_missing_handoff``——回队与续跑载荷同一条 UPDATE）；不可续跑
+  （无能力/无会话/会话占用/回队失败）→ 记结构化原因后直接升级。
+- **第二次**仍缺（attempt≥2）：给 Issue 归属人发升级告警（交互卡片），
   然后照常收尾（放行完成）。
 
-副作用边界：只在 `agent_tasks.errors` 里记 `HANDOFF_MISSING`/`HANDOFF_ALERTED`
-结构化条目并发一条通知——不改任务终态、不改 issue 状态、不派发、不重跑；
+副作用边界：除续跑回队（R1，仅 attempt=1 一次，不改 issue 状态）外不改任务
+终态；标记与计数都落在 `agent_tasks.errors` 结构化条目（`HANDOFF_MISSING` /
+`HANDOFF_RESUME` / `HANDOFF_RESUME_SKIPPED` / `HANDOFF_ALERTED`，对裁剪窗口保活）；
 告警标记在**通知成功之后**才落库（失败可重试）。
 任何判定失败（场景解析不到、节点不在流水线、库读异常、ident 非流水线单号）
 一律 fail-open 返回 `not_required`——宁可漏提示，不可对正常单喊话。
@@ -462,17 +465,6 @@ def _is_public_base(base: str) -> bool:
         except (IndexError, ValueError):
             return False
     return True
-
-
-def gate_active(client_version) -> bool:
-    """两步闸门是否对该客户端生效：复用 finish 闸门的版本门（单源，不另起一套）。"""
-    try:
-        from src.domains.runtime.engine.node_artifacts import client_version_ok
-
-        return bool(client_version_ok(str(client_version or "")))
-    except Exception as e:  # noqa: BLE001 - 版本门不可判定按旧客户端处理
-        log.debug(f"[handoff-guard] gate version check skipped: {e}")
-        return False
 
 
 def register_missing_handoff(task: dict, alert_at: int = ESCALATE_AT) -> dict:
