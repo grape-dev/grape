@@ -99,3 +99,10 @@ def test_scene_precheck_treats_soul_only_as_configured():
     _check_skill({"id": "qa", "tag": "qa", "skill": "", "soul": "review persona"},
                  "qa", "gitcode:o/r", {}, problems)
     assert problems == [], "soul-only 节点应视为已配置，不报缺少技能"
+
+
+def test_skill_pending_node_exempt_from_presence_check():
+    """Issue #1844 × #5999：复制剥离个人技能后的 skill_pending 待重选节点，
+    skill 为空是合法中间态——保存不得被 400 卡死。"""
+    _validate([{"id": "coding", "tag": "coding", "skill": "",
+                "skill_pending": "theirs-user-skill"}])

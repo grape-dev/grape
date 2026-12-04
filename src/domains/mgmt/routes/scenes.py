@@ -3351,7 +3351,10 @@ def _validate_scene_nodes(nodes: list, *, require_configured: bool = True):
     三个不变式：
     1. enabled 节点必须 skill（trim 非空）或 soul（trim 非空）至少其一；
     2. soul 长度 ≤ SOUL_MAX_LEN（20000），超限 400 并给出当前字数与上限；
-    3. soul 为空串/全空白视为未配置，不参与判定。
+    3. soul 为空串/全空白视为未配置，不参与判定；
+    4. Issue #1844 的 ``skill_pending``（复制时个人技能被剥离、等待目标仓库重选）
+       节点豁免第 1 条——skill 为空是该流程的合法中间态，否则复制副本在用户重选
+       技能前任何一次保存都会被 400 卡死。
 
     ``require_configured=False`` 用于复制路径：历史场景在复制清洗（个人技能剥离）
     后可能出现「skill 与 soul 皆空」的节点，复制不应因存量脏数据整体失败；
@@ -3369,6 +3372,10 @@ def _validate_scene_nodes(nodes: list, *, require_configured: bool = True):
                 "message": (f"节点 {tag} 的 Soul 超长：当前 {len(raw_soul)} 字符，"
                             f"上限 {SOUL_MAX_LEN} 字符")})
         if not enabled or not require_configured:
+            continue
+        # Issue #1844 × #5999：待重选技能的节点（skill_pending 非空）skill 为空是合法
+        # 中间态，不得因「未配置技能或 Soul」拒绝保存，否则复制流程被 400 锁死。
+        if str(node.get("skill_pending") or "").strip():
             continue
         skill = str(node.get("skill") or "").strip()
         if not skill and not _node_soul(node):
