@@ -1310,7 +1310,13 @@ def start_issue(issue_id: int, user: dict = Depends(require_no_session_token)):
         return {"status": row[1]}
 
 @router.get("/{issue_id}/status", operation_id="issues_status_get", summary="Query issue status (polling)", description="Returns the Issue status with context for CLI 'grape issues wait' polling. Authoritative status is `issue.status` (same row as `issues detail.task_status`); `review_point.status`/`review_point.references` are read-only projections of that row (Issue #4063). Issue #4024: also exposes the write-read unified review-point state via `review_status`, derived from the SAME single source (`issue.status` + `issue.stage`) as `issues pending-review` / `issues detail.pipeline.review_status`, so a pending-review set is immediately observable here (`review_status=pending_review`, never stuck at in_progress). CLI availability note (Issue #4026): the `grape issues status get --issue_id` subcommand exists in CLI >= 0.3.4; CLI 0.3.2 does not provide this subcommand.")
-def get_issue_status(issue_id: int, user: dict = Depends(get_current_user_or_api_key)):
+def get_issue_status(issue_id: int,
+                     include_consistency: bool = Query(
+                         False,
+                         description=("Issue #5990: include a read-only platform/VCS "
+                                      "state consistency check (platform status/stage "
+                                      "vs VCS issue state; no write side effects).")),
+                     user: dict = Depends(get_current_user_or_api_key)):
     """返回 Issue 当前状态（含 repo/issue 上下文），供 CLI `grape issues wait` 轮询至终态。
 
     Issue #4024：`status` 保持任务态枚举（active/processing/…/pending_review），
@@ -1318,6 +1324,10 @@ def get_issue_status(issue_id: int, user: dict = Depends(get_current_user_or_api
     `issues detail.pipeline.review_status` 聚合读回共用 `derive_review_status`
     同一判定（事实源 = 同一行 `issue.status` + `issue.stage`），保证置位响应与
     立即读回同口径、双 runtime 对账读数一致。
+
+    Issue #5990：`include_consistency=true` 时附带只读 `state_consistency`
+    （平台 status/stage 与 VCS state 对照 + drift/recoverable/guidance），
+    供 a2a handoff 前预检与状态漂移排障；不产生任何写副作用。
     """
     from src.kernel.session_manager import db, db_lock
     with db_lock:
@@ -1343,7 +1353,7 @@ def get_issue_status(issue_id: int, user: dict = Depends(get_current_user_or_api
     # detail.task_status/review_point.status 与本接口在读位上恒等。
     # 与 _review_point_readonly 同口径：归一空白后再判 pending_review（避免尾随空白误判）。
     _in_place = ((row[1] or "") or "").strip() == "pending_review"
-    return {
+    _out = {
         "id": row[0], "status": issue_status_text(row[1]), "repo_key": row[2],
         "issue_number": _native_issue_number(row[3]),
         "title": row[4], "completed_reason": row[5] or "", "completed_at": row[6],
@@ -1354,6 +1364,11 @@ def get_issue_status(issue_id: int, user: dict = Depends(get_current_user_or_api
         "stage": _stage,
         "review_status": derive_review_status(_stage, _status),
     }
+    if include_consistency:
+        from src.api.a2a_dispatch_idempotency import check_issue_state_consistency
+        _out["state_consistency"] = check_issue_state_consistency(
+            row[2], row[3])
+    return _out
 
 class _WorkspaceResetBody(BaseModel):
     agent: str = Field(default="coding", description="工作区角色（默认 coding）")

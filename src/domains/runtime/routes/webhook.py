@@ -13,6 +13,7 @@ from src.kernel.repo_key import (  # noqa: E402
     A2A_AGENT_NOT_IN_SCENE,
     A2A_ALREADY_TAKEN_OVER,
     A2A_ISSUE_CLOSED,
+    A2A_ISSUE_STATUS_DRIFT,
     A2A_MISSING_CROSS_PIPELINE_FIELDS,
     A2A_TASK_CANCELLED,
     A2A_TASK_FAILED,
@@ -1036,9 +1037,13 @@ _A2A_SKIP_REASON_STATIC = {
     "task_failed": ("Issue #{issue_number} 的当前任务已失败（task_status=failed），"
                     "A2A 已拒绝且未创建任务；请先排查失败原因并重新触发该环节，"
                     "或人工恢复任务后重试。"),
-    "issue_closed": ("Issue #{issue_number} 已关闭（issue_state=closed），"
+    "issue_closed": ("Issue #{issue_number} 已关闭（平台与 VCS 均为关闭），"
                      "A2A 已拒绝且未创建任务；如需继续请先重新打开该 Issue（reopen），"
                      "或新建 Issue 后再交办。"),
+    "issue_status_drift": ("Issue #{issue_number} 平台状态与 VCS 状态不一致"
+                           "（platform_status={platform_status},vcs_state={vcs_state}），"
+                           "A2A 已拒绝且未创建任务；可带 force=true 重发，"
+                           "或先恢复平台任务后重试。"),
     "repo_mismatch": ("payload.repository 与 Issue 归属不一致："
                       "该 Issue 属于 {expected_repository}，本次收到 {actual_repository}；"
                       "请改用实际归属仓库重试。"),
@@ -1083,6 +1088,7 @@ _A2A_SKIP_REASON_CODES = {
     "task_cancelled": "task_cancelled",
     "task_failed": "task_failed",
     "issue_closed": "issue_closed",
+    "issue_status_drift": "issue_status_drift",
     "pr_subscription_a2a_disabled": "pr_subscription_a2a_disabled",
     "sre_subscribed": "sre_subscribed",
     "dispatch_failed": "dispatch_failed",
@@ -1092,7 +1098,7 @@ _A2A_SKIP_REASON_CODES = {
 _A2A_NON_RETRYABLE_SKIPS = {
     "not_in_scene", "node_disabled", "skill_unresolvable",
     "target_scene_not_found", "target_scene_missing_node",
-    "task_cancelled", "task_failed", "issue_closed", "repo_mismatch",
+    "task_cancelled", "task_failed", "issue_closed", "issue_status_drift", "repo_mismatch",
     "pr_subscription_a2a_disabled",
     "sre_subscribed", "forward_skip_rejected", "already_taken_over",
 }
@@ -1156,11 +1162,13 @@ def _a2a_skip_reason(skipped: str, *, issue_number=None, agent: str = "",
 
 # Issue #5357：生命周期失败码 → 可执行恢复指引（机器可读 hint，补充中文 message）。
 _A2A_LIFECYCLE_HINTS = {
-    "task_cancelled": ("重新触发该环节（重新派发任务）；或由人工恢复任务后重试。"
-                       "原样重试会再次被拒绝。"),
+    "task_cancelled": ("平台任务已终止；若 VCS Issue 仍 open（状态漂移），可带 force=true "
+                       "重发，或先 grape issues resume 恢复任务后重试；真实关闭不可越过。"),
     "task_failed": ("先排查任务失败原因并重新触发该环节；或人工恢复任务后重试。"),
-    "issue_closed": ("先重新打开 Issue（reopen）或新建 Issue 后再交办；"
-                     "不要对已关闭 Issue 原样重试。"),
+    "issue_status_drift": ("平台已是终态但 VCS Issue 仍 open（状态漂移）；可带 force=true "
+                           "重发，或先 grape issues reopen 恢复平台状态后重试。"),
+    "issue_closed": ("平台与 VCS 均为关闭（真实关闭）；先重新打开 Issue（reopen）或新建 "
+                     "Issue 后再交办；不要对已关闭 Issue 原样重试。"),
 }
 
 
@@ -3910,6 +3918,9 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
         # Issue #4909 / #5357：Issue 生命周期派发门禁——把「任务被终止/失败」与
         # 「Issue 已关闭」拆成 task_cancelled / task_failed / issue_closed，分别回填
         # task_status / issue_state 与可执行恢复指引；禁止静默建任务（含跨流水线）。
+        # Issue #5990：组合判定平台 status/stage 与 VCS state。真实关闭 = 两者均关闭；
+        # 平台终态 + VCS open 属同步漂移（drift/recoverable），force=true 可重发恢复。
+        _lifecycle_drift_force_recoverable = False
         if issue_number:
             from src.api.a2a_dispatch_idempotency import (
                 check_issue_lifecycle, record_dispatch_block_skip)
@@ -3917,6 +3928,17 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
             _lifecycle = await _aio_closed.to_thread(
                 check_issue_lifecycle, repo_key, issue_number)
             _block_code = str((_lifecycle or {}).get("code") or "")
+            if _block_code and _force and bool(_lifecycle.get("drift")) and bool(
+                    _lifecycle.get("recoverable")):
+                # Issue #5990：漂移场景的唯一 agent 可达恢复路径——handoff 调用方通常
+                # 是会话 token，无法调用 user-only 的 issues resume/reopen。force=true
+                # 只越过漂移，不越过真实关闭（下面仍按 _block_code 拦截）。
+                _lifecycle_drift_force_recoverable = True
+                log.info(
+                    f"A2A #5990: force=true recover state drift "
+                    f"issue=#{issue_number} platform_status="
+                    f"{_lifecycle.get('platform_status')} vcs_state="
+                    f"{_lifecycle.get('vcs_state')} code={_block_code}")
             if _block_code:
                 # Issue #4933：Issue 虽被级联取消，但上游真实交付已落盘时允许下游
                 # a2a 继续（自动恢复），与既有取消门禁同口径，避免被本前置门禁误杀。
@@ -3935,38 +3957,74 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
                             f"A2A #5357: cancelled issue #{issue_number} has delivered "
                             f"upstream conclusion → auto-recover handoff to {agent_name} "
                             f"(Issue #4933)")
-            if _block_code and not _cancelled_recoverable:
+            if (_block_code and not _cancelled_recoverable
+                    and not _lifecycle_drift_force_recoverable):
                 _task_status = str(_lifecycle.get("task_status") or "")
                 _issue_state = str(_lifecycle.get("issue_state") or "")
+                _platform_status = str(
+                    _lifecycle.get("platform_status") or _task_status or "unknown")
+                _vcs_state = str(
+                    _lifecycle.get("vcs_state") or _issue_state or "unknown")
                 _state_source = str(_lifecycle.get("state_source") or "")
+                _stage = str(_lifecycle.get("stage") or "")
+                _drift = bool(_lifecycle.get("drift"))
+                _recoverable = bool(_lifecycle.get("recoverable"))
                 _block_detail = record_dispatch_block_skip(
                     repo_key, issue_number, agent_name, _block_code,
-                    task_status=_task_status, issue_state=_issue_state,
+                    task_status=_platform_status, issue_state=_vcs_state,
                     source=_state_source)
                 _block_error_code = {
                     "task_cancelled": A2A_TASK_CANCELLED,
                     "task_failed": A2A_TASK_FAILED,
                     "issue_closed": A2A_ISSUE_CLOSED,
+                    "issue_status_drift": A2A_ISSUE_STATUS_DRIFT,
                 }.get(_block_code, A2A_ISSUE_CLOSED)
+                _state_note = (f"platform_status={_platform_status},"
+                               f"vcs_state={_vcs_state}")
+                if _block_code == "issue_status_drift":
+                    _block_reason = (
+                        f"Issue #{issue_number} 平台状态与 VCS 状态不一致"
+                        f"（{_state_note}），A2A 已拒绝且未创建任务；"
+                        f"可带 force=true 重发，或先恢复平台任务后重试。")
+                else:
+                    _block_reason = _a2a_skip_reason(
+                        _block_code, issue_number=issue_number)
+                    _block_reason = f"{_block_reason}（{_state_note}）"
+                if _block_code == "issue_closed":
+                    _block_hint = _a2a_lifecycle_hint("issue_closed")
+                else:
+                    _block_hint = _a2a_lifecycle_hint(_block_code)
                 log.info(
                     f"A2A #5357: rejected — {_block_code} "
                     f"issue=#{issue_number} repository={repository} "
                     f"agent={agent_name} task_status={_task_status} "
-                    f"issue_state={_issue_state} source={_state_source}")
+                    f"issue_state={_issue_state} platform_status={_platform_status} "
+                    f"vcs_state={_vcs_state} drift={_drift} "
+                    f"recoverable={_recoverable} source={_state_source}")
                 return _a2a_stamp_degraded(_a2a_skip_response(
                     _block_code, agent=agent_name, source_seq=_source_seq,
+                    reason=_block_reason,
                     status="skipped", status_code=200, retryable=False,
                     queue=False, error_code=_block_error_code,
-                    hint=_a2a_lifecycle_hint(_block_code),
+                    hint=_block_hint,
                     task_status=_task_status, issue_state=_issue_state,
+                    extra={"platform_status": _platform_status,
+                           "vcs_state": _vcs_state,
+                           "platform_stage": _stage,
+                           "drift": _drift,
+                           "recoverable": _recoverable},
                     detail={
                         "issue_number": native_issue_number(issue_number),
                         "repository": repository,
                         "task_status": _task_status,
                         "issue_state": _issue_state,
+                        "platform_status": _platform_status,
+                        "vcs_state": _vcs_state,
+                        "platform_stage": _stage,
+                        "drift": _drift,
+                        "recoverable": _recoverable,
                         "issue_user_state": _issue_state,
                         "status": _task_status,
-                        "recoverable": False,
                         "state_source": _state_source,
                         "audit": _block_detail,
                     }), _a2a_degraded)
@@ -4100,7 +4158,8 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
         # Issue #3865：issue 属 runtime 域，检查下沉到 _a2a_issue_cancelled（域读 +
         # 失败打 cancel_check_unavailable，不再静默 fail-open）。
         if issue_number and repo_key:
-            if _a2a_issue_cancelled(repo_key, issue_number, degraded=_a2a_degraded):
+            if (_a2a_issue_cancelled(repo_key, issue_number, degraded=_a2a_degraded)
+                    and not _lifecycle_drift_force_recoverable):
                 # Issue #4933：Issue 虽被级联取消，但上游真实交付已落盘（report_missing
                 # 已回填 / 结构化完成事件）时，允许下游 a2a 继续（自动恢复），不再一刀切
                 # 返回 task_cancelled；用户主动取消且无交付证据则维持原拒绝语义。
