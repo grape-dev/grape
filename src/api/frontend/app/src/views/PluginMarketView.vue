@@ -623,7 +623,6 @@ const KEY_DEFAULTS = {
   cred_save_failed: '凭据保存失败: {{msg}}',
   cred_nothing: '没有要保存的凭据',
   search_match: '命中',
-  deeplink_not_found: '未在市场找到该插件',
   param_title: '运行参数',
   param_hint: '个人默认值，保存后调用未传参时生效',
   param_none: 'manifest 未声明运行参数',

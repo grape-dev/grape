@@ -553,15 +553,7 @@ const DEFAULTS = {
   'plugin.source_installed': '已安装',
   'plugin.source_market': '市场',
   'plugin.degraded_hint': '清单可能含未安装插件',
-  // Issue #5462：搜索 / 四组分组 / 会话默认 / 安装引导
-  'plugin.search_placeholder': '搜索插件',
-  'plugin.no_match': '没有匹配的插件',
-  'plugin.group_installed': '已安装',
-  'plugin.group_official': '官方',
-  'plugin.group_repo': '仓库',
-  'plugin.group_user': '个人',
-  'plugin.set_default': '设为会话默认',
-  'plugin.install_guide': '所选包含未安装插件，请先在插件市场安装',
+  // D1（#5462 复审）：新增 8 键不做组件内 zh 兜底，走 chat.* 语言包纯 key 取值（zh/en 双包已有词条）
   current_engine: '当前',
   // I4（#3396 收尾）：离线引擎状态文案兜底（与 locales/{zh,en}/chat.json 平齐）
   'engine.unavailable': '该引擎当前不可用，请选择在线引擎',

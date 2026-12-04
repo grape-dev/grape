@@ -58,24 +58,10 @@ defineProps({
 })
 defineEmits(['close', 'go'])
 
+// D1（#5515 复审）：不做组件内 zh 兜底，走 skills.scene_apply_guide.* 语言包纯 key 取值（zh/en 双包已有词条）
 function t(key) {
   const full = 'skills.scene_apply_guide.' + key
-  const v = G.I18N.t(full)
-  return v && v !== full ? v : SCENE_APPLY_GUIDE_DEFAULTS[key] || key
-}
-
-const SCENE_APPLY_GUIDE_DEFAULTS = {
-  title: '场景已应用，还有待完善项',
-  credential_title: '插件凭据未配置',
-  credential_desc: '以下插件已安装但缺少凭据，配置后相关节点才能正常运行。',
-  credential_secondary: '该插件同时缺少凭据，安装后请补齐。',
-  missing_title: '插件未安装',
-  missing_desc: '场景节点引用了以下插件，安装后相关节点才能正常运行。',
-  go_config: '去配置',
-  go_install: '去安装',
-  unknown_plugin: '市场未收录',
-  required_tag: '必填',
-  later: '稍后处理',
+  return G.I18N.t(full)
 }
 </script>
 

@@ -81,6 +81,9 @@ FROZEN = {
     # LLM 凭据管理页 / 沙箱页（PR#1507 sandbox-uuid 线新增，2026-11-17 登记）：
     # 值 = t() 的 zh 兜底串（与 Login/Register 卡片同款口径），只减不增
     "LlmCredManager.vue": 15, "SandboxView.vue": 0,
+    # D1（2026-12-04，#5515 新页首次登记）：场景缺件引导弹窗，文案全走
+    # skills.scene_apply_guide.* 语言包（zh/en 双包已有词条，无组件内 zh 兜底）→ 0，只减不增。
+    "SceneApplyGuideDialog.vue": 0,
 }
 # ↑ G-18（2026-11-17）SandboxView 99 → 0：全页 isZh 三元与拼接文案改走
 # shell/locales/{zh,en}/sandbox.json 的 sbx.* 词条（双包同步）。
