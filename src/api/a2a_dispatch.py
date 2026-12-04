@@ -1436,9 +1436,6 @@ def dispatch_issue_continuation(repo_key: str, issue_number, *, context: str = "
     窗口内时不再把秒回判为重复（#846 快答场景），但同阶段在跑的阶段守卫仍生效。
     """
 
-    clarify 的时间窗去重传 ``window_seconds=0``：上一轮 completed 落在默认 120s
-    窗口内时不再把秒回判为重复（#846 快答场景），但同阶段在跑的阶段守卫仍生效。
-    """
     import hashlib
 
     from src.api.a2a_dispatch_guard import append_guarded_a2a_event
