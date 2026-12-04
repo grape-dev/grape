@@ -187,38 +187,66 @@ def _has_local_artifact(repo_key: str, issue_number) -> bool:
         return True
 
 
+def _branch_matches_issue(ref, issue_num) -> bool:
+    """分支/PR 源分支是否属于该 Issue：``feat/issue-{N}`` 或 ``feat/issue-{N}-<desc>``。
+
+    CONTRIBUTING §2.2 约定分支名为 ``<前缀>/<issue 号>-<简短描述>``，因此只做精确
+    相等会把绝大多数真实分支漏判为「无产物」而误收口。这里按前缀匹配，同时用
+    ``-`` 边界避免 ``feat/issue-1`` 误命中 ``feat/issue-10``。
+    """
+    _ref = str(ref or "").strip()
+    if not _ref:
+        return False
+    _base = f"feat/issue-{issue_num}"
+    return _ref == _base or _ref.startswith(_base + "-")
+
+
+def _pr_source_branch(pr) -> str:
+    """PR/MR 源分支：兼容 github/gitcode ``head.ref`` 与 gitlab ``source_branch``。"""
+    if not isinstance(pr, dict):
+        return ""
+    _head = pr.get("head")
+    if isinstance(_head, dict):
+        return str(_head.get("ref") or _head.get("label") or "")
+    if isinstance(_head, str):
+        return _head
+    return str(pr.get("source_branch") or "")
+
+
 def _vcs_branch_or_pr_exists(repo_key: str, issue_number):
     """VCS 侧分支/PR 探针。返回 True/False；无法判定返回 None（保守跳过）。
 
-    只看平台约定的开发分支 ``feat/issue-{N}``：分支存在 = 有代码产物；按 head 分支
-    查 PR，存在 = 有代码产物。无 bot token / 查询异常 → None。
+    分支按 ``feat/issue-{N}(-desc)`` 前缀匹配；PR/MR 按源分支前缀关联 Issue
+    （不依赖平台 ``head=`` 精确过滤，兼容 GitLab 只能列 ``merge_requests`` 的方言，
+    也覆盖「PR 已合并、源分支已删除」而分支探针查不到的情形）。
+    无 bot token / 查询异常 / 列表被截断且未命中 → None。
     """
     _num = str(native_issue_number(issue_number) or "").strip()
     if not _num:
         return None
     try:
-        from src.kernel.repo_key import parse_repo_key
         from src.domains.runtime.issues_center import _pr_vcs_client
-        provider = parse_repo_key(repo_key)[0]
         client = _pr_vcs_client(repo_key)
         if client is None:
             return None
-        branch = f"feat/issue-{_num}"
+        # 分支列表失败不直接下结论：仍继续查 PR/MR（合并后源分支被删是常态）。
         try:
             branches, truncated = client.list_branches(max_pages=5, with_truncation=True)
         except Exception:
             branches, truncated = [], True
-        if any((b.get("name") or "") == branch for b in (branches or [])):
-            return True
-        if truncated:
-            return None
-        if provider == "gitlab":
-            # GitLab 列表不支持 head 过滤，无法据此判定 PR；分支已查过。
-            return False
-        prs = client.list_prs(state="all", head=branch)
+        for b in branches or []:
+            if isinstance(b, dict) and _branch_matches_issue(b.get("name"), _num):
+                return True
+        # 全量列 PR/MR 后在本地按源分支前缀过滤（gitlab 走 merge_requests）。
+        prs = client.list_prs(state="all")
         if isinstance(prs, dict) and prs.get("error"):
             return None
-        return bool(prs)
+        for pr in prs or []:
+            if _branch_matches_issue(_pr_source_branch(pr), _num):
+                return True
+        if truncated:
+            return None
+        return False
     except Exception as e:  # noqa: BLE001
         log.warning(f"issue-closed-autoclose: vcs artifact probe failed "
                     f"{repo_key}/#{issue_number}: {e}")
@@ -276,7 +304,13 @@ def _resolve_scene_id(repo_key: str, issue_number) -> str:
 
 
 def _cancel_card(repo_key: str, issue_number, event_key: str) -> int:
-    """把卡片置「已取消」并留痕；返回受影响行数（幂等）。"""
+    """把卡片置「已取消」并留痕；返回受影响行数（幂等）。
+
+    与 ``issues_center.cancel_issue_rows`` 形态相近但**故意不共用**：人工取消走
+    ``RESUMABLE_ISSUE_STATUSES``（含 pending_review/failed/awaiting_input），本开关
+    只允许取消 ``active``/``processing`` 的「处理中」僵尸卡片，状态集合不同，且需
+    写 ``AUTOCLOSE_COMPLETED_REASON`` 专用原因，参数化共用会把两组语义耦合。
+    """
     from src.kernel.owner_db import db_pair
     _num = native_issue_number(issue_number)
     _ph = ",".join("?" for _ in CANCELLABLE_ISSUE_STATUSES)

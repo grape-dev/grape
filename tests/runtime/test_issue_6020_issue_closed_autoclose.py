@@ -160,13 +160,16 @@ def test_event_key_varies_with_close_time():
 
 
 def test_pipeline_autoclose_entry_is_single_reachable_hook():
-    """真实入口必须在「无路由早退」之前，且不再依赖 L1/3.2 两处重复接入。"""
+    """真实入口必须唯一，且在「无路由早退」之前，且不受历史事件重放误触发。"""
     from src.domains.runtime.pipeline import event_pipeline
     src = inspect.getsource(event_pipeline)
-    assert src.count("_maybe_autoclose_issue_closed(") >= 2  # 定义 + 唯一调用
-    hook_at = src.index("_maybe_autoclose_issue_closed(repo_key")
+    call_marker = "_ac = _maybe_autoclose_issue_closed("
+    assert src.count(call_marker) == 1, "自动收口只允许一个真实调用点"
+    hook_at = src.index(call_marker)
     early_return_at = src.index("if not agent_type:\n        _reason")
     assert hook_at < early_return_at, "自动收口入口必须在无路由早退之前"
+    # replay=True 是历史事件重放，不得取消当前活跃卡片。
+    assert "if event_type == ISSUE_CLOSED and not replay:" in src
 
 
 def _run_issue_closed(monkeypatch, store, eligible=True):
@@ -233,3 +236,90 @@ def test_eligibility_only_active_or_processing(monkeypatch):
     for st in ("active", "processing"):
         monkeypatch.setattr(ac, "_issue_status", lambda *a, _s=st: _s)
         assert ac.check_eligibility("gitcode:o/r", 1) == (True, "eligible")
+
+
+class _FakeVcsClient:
+    def __init__(self, branches=None, prs=None, branches_error=False,
+                 branches_truncated=False, prs_error=False):
+        self._branches = branches or []
+        self._prs = prs or []
+        self._branches_error = branches_error
+        self._branches_truncated = branches_truncated
+        self._prs_error = prs_error
+
+    def list_branches(self, max_pages=5, with_truncation=False):
+        if self._branches_error:
+            raise RuntimeError("branch list failed")
+        return self._branches, self._branches_truncated
+
+    def list_prs(self, state="all", head="", max_pages=20):
+        if self._prs_error:
+            return {"error": "pr list failed"}
+        return self._prs
+
+
+def _patch_vcs(monkeypatch, client):
+    import src.domains.runtime.issues_center as issues_center
+    monkeypatch.setattr(ac, "_has_local_artifact", lambda *a: False)
+    monkeypatch.setattr(issues_center, "_pr_vcs_client", lambda *a: client)
+
+
+def test_has_code_artifacts_branch_with_suffix(monkeypatch):
+    """CONTRIBUTING §2.2 分支 feat/issue-{N}-<desc> 必须被识别为代码产物。"""
+    _patch_vcs(monkeypatch, _FakeVcsClient(
+        branches=[{"name": "feat/issue-42-auto-close"}]))
+    assert ac.has_code_artifacts("gitcode:o/r", 42) is True
+
+
+def test_has_code_artifacts_exact_branch(monkeypatch):
+    _patch_vcs(monkeypatch, _FakeVcsClient(
+        branches=[{"name": "feat/issue-42"}]))
+    assert ac.has_code_artifacts("gitcode:o/r", 42) is True
+
+
+def test_has_code_artifacts_pr_by_source_branch(monkeypatch):
+    """分支已删（merge 后常态）但 PR head.ref 仍带 issue 前缀 → 有产物。"""
+    _patch_vcs(monkeypatch, _FakeVcsClient(
+        branches=[],
+        prs=[{"number": 1, "head": {"ref": "feat/issue-42-some-fix"}}]))
+    assert ac.has_code_artifacts("gitcode:o/r", 42) is True
+
+
+def test_has_code_artifacts_gitlab_merge_request(monkeypatch):
+    """GitLab 方言查 merge_requests，按 source_branch 前缀关联 Issue。"""
+    _patch_vcs(monkeypatch, _FakeVcsClient(
+        branches=[],
+        prs=[{"iid": 7, "source_branch": "feat/issue-42-gitlab"}]))
+    assert ac.has_code_artifacts("gitlab:o/r", 42) is True
+
+
+def test_has_code_artifacts_branch_error_still_queries_prs(monkeypatch):
+    _patch_vcs(monkeypatch, _FakeVcsClient(
+        branches_error=True,
+        prs=[{"head": {"ref": "feat/issue-42-x"}}]))
+    assert ac.has_code_artifacts("gitcode:o/r", 42) is True
+
+
+def test_has_code_artifacts_no_artifact(monkeypatch):
+    _patch_vcs(monkeypatch, _FakeVcsClient(branches=[], prs=[]))
+    assert ac.has_code_artifacts("gitcode:o/r", 42) is False
+
+
+def test_has_code_artifacts_prefix_boundary_not_confused(monkeypatch):
+    """issue 1 不得误命中 issue 10 的产物。"""
+    _patch_vcs(monkeypatch, _FakeVcsClient(
+        branches=[{"name": "feat/issue-10-fix"}],
+        prs=[{"head": {"ref": "feat/issue-10-fix"}}]))
+    assert ac.has_code_artifacts("gitcode:o/r", 1) is False
+
+
+def test_has_code_artifacts_truncated_and_miss_is_inconclusive(monkeypatch):
+    """分支列表被截断且未命中 → 无法判定，按「有产物」保守跳过。"""
+    _patch_vcs(monkeypatch, _FakeVcsClient(
+        branches=[{"name": "feat/issue-99-x"}], branches_truncated=True, prs=[]))
+    assert ac.has_code_artifacts("gitcode:o/r", 42) is True
+
+
+def test_has_code_artifacts_pr_query_error_is_inconclusive(monkeypatch):
+    _patch_vcs(monkeypatch, _FakeVcsClient(branches=[], prs_error=True))
+    assert ac.has_code_artifacts("gitcode:o/r", 42) is True

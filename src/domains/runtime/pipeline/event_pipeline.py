@@ -4260,7 +4260,9 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
     # 规则库之外独立接入，否则「开关开启→自动收口」在真实事件路径不可达。
     # 仅命中收口/重复事件时短路；开关关闭或存在在跑节点/代码产物时 handled=False，
     # 继续后续 L1/路由逻辑，行为与现状一致。
-    if event_type == ISSUE_CLOSED:
+    # ``replay=True`` 是 redispatch 对历史事件的重放（Issue #2381）：重放旧的
+    # issue_closed 会错误取消当前活跃卡片，且 cancelled 不可逆，故重放一律跳过。
+    if event_type == ISSUE_CLOSED and not replay:
         _ac = _maybe_autoclose_issue_closed(repo_key, event_type, evt, _pre_issue_id)
         if _ac.get("handled"):
             log.info(f"Pipeline: issue_closed autoclose "
