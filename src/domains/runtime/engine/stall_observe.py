@@ -139,6 +139,16 @@ def classify_blocking_error(error: Any, *, exit_code: Optional[int] = None,
         "retryable": False,
         "detected_at": _iso_now(),
     }
+    # Issue #5934：重派空 prompt 诊断字段从 dependency_check 的错误文本上提为
+    # 结构化字段（prompt_source=snapshot|event_payload|none + fallback_missed_reason），
+    # 让 Issue 时间线/通知能区分「真缺配置」与「重派未取到 prompt」。
+    if "prompt is empty" in text:
+        _ps = re.search(r"prompt_source=([A-Za-z_]+)", text)
+        if _ps:
+            reason["prompt_source"] = _ps.group(1)
+        _fm = re.search(r"fallback_missed_reason=([^)]*)", text)
+        if _fm:
+            reason["fallback_missed_reason"] = _fm.group(1).strip()
     _metrics_blocked_inc(kind)
     if kind == BLOCK_KIND_CREDENTIAL:
         reason["rebind_url"] = "/#settings"
