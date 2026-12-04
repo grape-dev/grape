@@ -1,5 +1,5 @@
 {
-  "files_scanned": 896,
+  "files_scanned": 901,
   "stats": {
     "total": 44,
     "bare": 44,
@@ -630,7 +630,7 @@
     },
     {
       "file": "src/kernel/gsb/route_config.py",
-      "line": 523,
+      "line": 532,
       "func": "_load_all",
       "host": "kernel",
       "status": "bare",
@@ -643,7 +643,7 @@
     },
     {
       "file": "src/kernel/gsb/route_config.py",
-      "line": 609,
+      "line": 618,
       "func": "set_route",
       "host": "kernel",
       "status": "bare",
