@@ -2266,11 +2266,17 @@ def _inject_issue_pr_env(env_extra: dict, evt: dict, repo_key: str,
         # 等未经过 A2A 派发的路径，检出方（inspector）在这里以 pulls.get:head.sha 为准。
         _head_sha = resolve_pr_head_sha(evt)
         _head_ref = resolve_pr_head_ref(evt)
+        try:
+            from src.domains.runtime.engine.a2a_sha_authority import DELIVERY_SHA_SOURCE_API
+        except Exception:  # noqa: BLE001 - 常量不可用时保持同值，不阻断 env 注入
+            DELIVERY_SHA_SOURCE_API = "pulls.get:head.sha"
         _existing_sha = str(env_extra.get("GRAPE_REVIEW_HEAD_SHA") or "").strip()
-        if _existing_sha:
-            env_extra.setdefault(
-                "GRAPE_REVIEW_HEAD_SHA_SOURCE",
-                str(env_extra.get("GRAPE_REVIEW_HEAD_SHA_SOURCE") or "pulls.get:head.sha"))
+        _existing_source = str(env_extra.get("GRAPE_REVIEW_HEAD_SHA_SOURCE") or "").strip()
+        # Issue #5931 QA 复审：只有显式标注为权威来源（pulls.get）的已存在 head 才能
+        # 直接信任。SOURCE 缺失或来自非权威/旧来源时，该值可能是上一轮残留，必须由
+        # inspector 重新解析，不能反向补标成 pulls.get:head.sha（等于把未核验 head
+        # 伪装成已核验，与「失败需显式 degraded」目标相悖）。
+        if _existing_sha and _existing_source == DELIVERY_SHA_SOURCE_API:
             if _head_ref and not str(env_extra.get("GRAPE_REVIEW_HEAD_REF") or "").strip():
                 env_extra["GRAPE_REVIEW_HEAD_REF"] = _head_ref
         else:
@@ -2290,22 +2296,47 @@ def _inject_issue_pr_env(env_extra: dict, evt: dict, repo_key: str,
                     _live_sha = str(_live.get("sha") or "").strip()
                     _live_ref = str(_live.get("ref") or "").strip()
                     if _live_sha:
-                        _head_source = "pulls.get:head.sha"
+                        _head_source = DELIVERY_SHA_SOURCE_API
                     else:
                         _reason = str(_live.get("reason") or "no_head_sha")
-                        _head_source = f"payload:degraded:{_reason}"
-                        log.warning(
-                            f"Pipeline env: PR #{_pr_num} live head unresolved "
-                            f"(issue=#{_issue_num or '-'} repo={repo_key}): {_reason}; "
-                            f"keep payload head {(_head_sha or '-')[:12]}")
+                        # Issue #5931 QA 复审：pr_query_rejected/invalid_pr_number 是
+                        # 真实语义结果（404/鉴权/非法号），与抖动 pr_query_failed 区分，
+                        # 以 error 级日志突出。env 注入侧无法中断已入队任务（fail-open
+                        # pipeline），故显式放宽为 degraded 标注而非整任务失败，理由见
+                        # docs/issue-5931/spec.md「降级与失败语义」。
+                        if (_reason.startswith("pr_query_rejected")
+                                or _reason.startswith("invalid_pr_number")):
+                            log.error(
+                                f"Pipeline env: PR #{_pr_num} live head rejected "
+                                f"(issue=#{_issue_num or '-'} repo={repo_key}): {_reason}; "
+                                f"keep payload head {(_head_sha or '-')[:12]} as degraded")
+                        else:
+                            log.warning(
+                                f"Pipeline env: PR #{_pr_num} live head unresolved "
+                                f"(issue=#{_issue_num or '-'} repo={repo_key}): {_reason}; "
+                                f"keep payload head {(_head_sha or '-')[:12]}")
+                        if _existing_sha:
+                            _head_source = "payload:degraded:unverified_source"
+                        else:
+                            _head_source = f"payload:degraded:{_reason}"
                 except Exception as _he:  # noqa: BLE001 - 查询失败降级保留 payload 初值
-                    _head_source = f"payload:degraded:pr_query_failed: {_he}"
+                    if _existing_sha:
+                        _head_source = "payload:degraded:unverified_source"
+                    else:
+                        _head_source = f"payload:degraded:pr_query_failed: {_he}"
                     log.warning(
                         f"Pipeline env: PR #{_pr_num} live head query failed "
                         f"(issue=#{_issue_num or '-'} repo={repo_key}): {_he}; "
                         f"keep payload head {(_head_sha or '-')[:12]}")
             _final_sha = _live_sha or _head_sha
             _final_ref = _live_ref or _head_ref
+            if not _final_sha and _existing_sha:
+                # 无实时/事件 head 可用时不再丢弃已存在值，但必须如实标记其未核验来源。
+                _final_sha = _existing_sha
+                _final_ref = _final_ref or str(env_extra.get("GRAPE_REVIEW_HEAD_REF") or "").strip()
+                # 走到这里说明已有值既非权威、也无 payload/实时 head 可替换，只能保留
+                # 但必须显式标记未核验（非 inspector 同样不得默认成 payload）。
+                _head_source = "payload:degraded:unverified_source"
             if _final_sha:
                 env_extra["GRAPE_REVIEW_HEAD_SHA"] = _final_sha
                 env_extra["GRAPE_REVIEW_HEAD_SHA_SOURCE"] = _head_source
