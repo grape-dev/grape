@@ -645,11 +645,16 @@ def _engine_health_entry(runtime_id, node_tag: str) -> dict:
     - reason：可读异常原因——物理不可达 / 健康分不足 / 查询降级，其余为空串。
 
     单引擎查询异常只降级该条目（reason=健康数据暂不可用），不中断整体响应。
+
+    Issue #4506：健康分读取失败另置 health_degraded/health_error，日志提到 error 级并
+    固定带 runtime id 与 "health_scorer" 前缀——2026-11-26T16:17:07Z 半部署事故里
+    24 条只有 warning、无法检索、聚合判空，本次修复让失败在响应与 obs 两侧都可见。
     """
     try:
         rid = int(runtime_id)
     except (TypeError, ValueError):
         return {"id": runtime_id, "name": str(runtime_id), "health_score": None,
+                "health_degraded": False, "health_error": "",
                 "reachability": "unknown", "reason": "引擎 ID 非法", "node": node_tag}
     name = f"引擎#{rid}"
     health_score = None
@@ -659,6 +664,10 @@ def _engine_health_entry(runtime_id, node_tag: str) -> dict:
     row = None
     query_failed = False
     health_reason = ""
+    # Issue #4506：健康分读取失败的结构化降级标记（与 query_failed 分开：
+    # 前者是 health_scorer 不可用，后者是健康行查询失败，两者都可能同时发生）
+    health_degraded = False
+    health_error = ""
     try:
         # runtime_health_row 走运行域 public 的 any-cursor（三库独立拓扑下
         # mgmt 进程不直连 runtime 库；get_runtime 的 db_registry 通道仅限
@@ -667,7 +676,8 @@ def _engine_health_entry(runtime_id, node_tag: str) -> dict:
     except Exception as _ge:
         # Issue #3508 复审：查询抛错 ≠ 引擎不存在——库抖动不能把全部节点
         # 误报为物理不可达（reachability=unknown，且不计入 offline_nodes）。
-        log.warning(f"engine-status: runtime_health_row({rid}) failed: {_ge}")
+        # Issue #4506：降级不再只留 warning——error 级 + runtime id。
+        log.error(f"engine-status: runtime_health_row failed runtime={rid}: {_ge}")
         query_failed = True
     if row:
         name = row[0] or row[1] or name
@@ -680,7 +690,11 @@ def _engine_health_entry(runtime_id, node_tag: str) -> dict:
                 reason = f"物理不可达（引擎状态：{_state}，心跳/探活失败）"
                 health_reason = "unreachable"
         except Exception as _he:
-            log.warning(f"engine-status: reachability derive failed runtime={rid}: {_he}")
+            # Issue #4506 复审 Optional：可达性派生失败同属健康数据缺失，
+            # 必须与健康分读取失败同口径落入 degraded_nodes，不能被聚合判空。
+            health_degraded = True
+            health_error = f"{type(_he).__name__}: {_he}"
+            log.error(f"engine-status: reachability derive failed runtime={rid}: {_he}")
             reason = "健康数据暂不可用（可达性判定失败）"
             health_reason = "health_unavailable"
     else:
@@ -717,12 +731,22 @@ def _engine_health_entry(runtime_id, node_tag: str) -> dict:
                     elif health_abnormal:
                         reason = f"引擎健康异常（原因：{_hr or '未知'}）"
         except Exception as _se:
-            log.warning(f"engine-status: health_score read failed runtime={rid}: {_se}")
+            # Issue #4506：健康分读取失败必须显式降级——2026-11-26T16:17:07Z 部署包
+            # 瞬时缺 src/domains/runtime/engine/health_scorer.py 时，24 条日志只有
+            # warning、聚合判空，派发前预检「看不见」这次数据缺失。error 级 + 固定
+            # "health_scorer" 前缀，保证 obs q=health_scorer 可检索（异常文案本身
+            # 可能不含模块名，如库错误）。
+            health_degraded = True
+            health_error = f"{type(_se).__name__}: {_se}"
+            log.error("engine-status: health_scorer health_score read failed "
+                      f"runtime={rid}: {_se}")
             if not reason:
                 reason = "健康数据暂不可用（健康分查询失败）"
+            if not health_reason:
                 health_reason = "health_unavailable"
     return {"id": rid, "name": name, "health_score": health_score,
             "health_abnormal": health_abnormal, "query_failed": query_failed,
+            "health_degraded": health_degraded, "health_error": health_error,
             "reachability": reachability, "reason": reason,
             "health_reason": health_reason, "node": node_tag}
 
@@ -751,9 +775,19 @@ def _scene_engine_status(scene_id: str, cfg_nodes: list, repo_key: str = "",
       覆盖「可达低分 + 物理不可达混合」「一低分多健康」等多引擎节点）；
     - uid 轨（#1208 D11）节点的绑定值以 engine_runtime_uids 为权威，先解析为
       runtime_id 再逐引擎取健康条目。
+
+    Issue #4506 降级口径（健康数据缺失 ≠ 引擎异常）：
+    - degraded_nodes：节点下存在健康行查询失败或健康分读取失败的引擎；
+    - health_unavailable：本场景健康数据不可用——要么 degraded_nodes 非空，
+      要么整体查询失败（全局 fallback 分支 degraded=True）。消费方应先看该布尔，
+      再看 degraded/degraded_nodes 区分「局部降级」与「全局不可用」；
+    - 降级引擎本身**不计入** offline_nodes / low_score_nodes，避免把「数据缺失」当
+      「物理不可达/低分」误报；同一多引擎节点内若有其它可达引擎真实低分，该节点仍
+      会单列进 low_score_nodes（降级与低分是两条并行口径，不是互斥分类）。
     """
     offline_nodes: list[str] = []
     low_score_nodes: list[str] = []
+    degraded_nodes: list[str] = []
     engines: list[dict] = []
     sre_unbound: bool = False  # Issue #3396：保留字段恒 False（API 兼容，禁广播特例已删）
     selector_dead_nodes: list[str] = []
@@ -820,6 +854,10 @@ def _scene_engine_status(scene_id: str, cfg_nodes: list, repo_key: str = "",
                 _node_entries.append(_entry)
             if not _node_entries:
                 continue
+            # Issue #4506：健康数据缺失节点单列降级，不参与 offline/low_score 口径
+            if any(e.get("health_degraded") or e.get("query_failed")
+                   for e in _node_entries):
+                degraded_nodes.append(str(_tag))
             # 双指标分列（覆盖多引擎混合场景）：
             # - 全部引擎物理不可达 → offline_nodes
             # - 有可达引擎但其中任一健康分不足/连败 → low_score_nodes
@@ -846,12 +884,14 @@ def _scene_engine_status(scene_id: str, cfg_nodes: list, repo_key: str = "",
             "all_offline": bool(offline_nodes) or sre_unbound
                            or bool(selector_dead_nodes) or bool(selector_offline_nodes),
             "low_score_nodes": low_score_nodes,
+            "degraded_nodes": degraded_nodes,
+            "health_unavailable": bool(degraded_nodes),
             "engines": engines}
 
 
 @router.get("/{scene_id}/engine-status", operation_id="scenes_engine_status",
             summary="Scene engine online status",
-            description="On-demand engine probe for one scene (moved out of /scenes/with-pipeline, Issue #501). Returns offline_nodes / sre_unbound / all_offline for the given scene; probe failures degrade to no-warning. Issue #3508: adds per-engine structured health entries engines:[{id, name, health_score, reachability, reason, node}] plus low_score_nodes (engines reachable but below health threshold, distinct from physically unreachable offline_nodes); internal query errors degrade to 2xx {degraded, error} instead of a raw 500.")
+            description="On-demand engine probe for one scene (moved out of /scenes/with-pipeline, Issue #501). Returns offline_nodes / sre_unbound / all_offline for the given scene; probe failures degrade to no-warning. Issue #3508: adds per-engine structured health entries engines:[{id, name, health_score, reachability, reason, node}] plus low_score_nodes (engines reachable but below health threshold, distinct from physically unreachable offline_nodes); internal query errors degrade to 2xx {degraded, error} instead of a raw 500. Issue #4506: health-score read failures are marked explicitly — engines[] carry health_degraded/health_error, the payload adds degraded_nodes/health_unavailable, and degraded engines are never counted as offline/low-score. health_unavailable is the scene-wide flag: true when degraded_nodes is non-empty, and also true on the global-failure fallback where the whole status query failed (degraded=true, degraded_nodes empty).")
 def get_scene_engine_status(scene_id: str, user: dict = Depends(get_current_user_or_api_key), repo: str = ""):
     """返回单个场景的引擎在线状态（需求中心弹窗选中场景时按需调用，1 场景 × M 节点）。
 
@@ -865,6 +905,7 @@ def get_scene_engine_status(scene_id: str, user: dict = Depends(get_current_user
     # Issue #3508：健康提示功能自身不允许裸 500——配置读取/状态计算任一异常
     # 都降级为 2xx + {degraded, error}，前端据此展示可读错误 + 重试入口。
     _degraded = {"scene_id": scene_id, "offline_nodes": [], "low_score_nodes": [],
+                 "degraded_nodes": [], "health_unavailable": True,
                  "engines": [], "sre_unbound": False, "all_offline": False,
                  "degraded": True, "error": "引擎健康状态查询失败，请稍后重试"}
     # P3（Issue #501 深审）：与 /scenes 列表同一会话级 repo 解析（#534），
@@ -889,6 +930,7 @@ def get_scene_engine_status(scene_id: str, user: dict = Depends(get_current_user
     # 与请求不一致）时按「场景不存在」处理：不标记、不拦创建入口。
     if cfg.get("fallback") or (cfg.get("scene_id") and cfg.get("scene_id") != scene_id):
         return {"scene_id": scene_id, "offline_nodes": [], "low_score_nodes": [],
+                "degraded_nodes": [], "health_unavailable": False,
                 "engines": [], "sre_unbound": False, "all_offline": False}
     cfg_nodes = cfg.get("nodes") or []
     try:

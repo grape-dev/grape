@@ -129,7 +129,19 @@ class TestHostFailureMessage:
     def test_permission_message_is_actionable(self):
         assert "权限不足" in repos._host_error_text("permission_denied")
 
-    def test_outer_catch_all_passes_classified_message(self):
-        body = _host_repo_body(_repos_source())
-        assert ('_host_502_detail(\n            "host_setup", e, '
-                'message=_host_error_text(_classify_host_error(e))))') in body
+    # 复审 CS8-03：删除基于 inspect.getsource 的子串断言（重构即假红）。
+    # 错误分层的行为由下面 test_host_failure_exception_layers_permission_vs_transient 覆盖。
+
+    def test_host_failure_exception_layers_permission_vs_transient(self):
+        from fastapi import HTTPException
+
+        perm = RuntimeError("GitCode API POST https://gitcode.com/api/v5/x/hooks failed (403): {}")
+        err = repos._host_failure_exception("host_setup", perm, "permission_denied")
+        assert isinstance(err, HTTPException)
+        assert err.status_code == 403
+        assert err.detail.get("retryable") is False
+
+        transient = RuntimeError("GitCode API GET https://gitcode.com/api/v5/x failed (502): {}")
+        err2 = repos._host_failure_exception("host_setup", transient, "upstream_unavailable")
+        assert err2.status_code == 502
+        assert err2.detail.get("retryable") is True

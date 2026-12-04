@@ -114,6 +114,14 @@ def get_runtime(runtime_id: int) -> dict[str, Any]:
 _SANDBOX_TABLE_DOMAINS = ("runtime",)
 
 
+def _as_int(value) -> int:
+    """脏值（None/空串/非数字）按 0 计的整型归一（计数口径共用，Issue #4814）。"""
+    try:
+        return int(value or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
 def _fetch_sandbox_table(sql: str, params=()) -> tuple[list[tuple], str]:
     """读沙箱台账/任务表——runtime 单源（A11）。返回 (rows, 命中域)。
 
@@ -160,6 +168,154 @@ def cloud_sandboxes_active_count(provider_ids) -> int:
         return 0
     live, _stale = _partition_sandbox_rows(rows, _active_window_s())
     return len(live)
+
+
+def runtime_info_provider_id(runtime_info) -> str:
+    """``agent_runtimes.runtime_info`` → provider_id（空/坏 JSON/非对象 → ""）。
+
+    provider 锚的**唯一解析实现**：认领容量闸、容量快照、在途占位统计共用
+    （Issue #4814），禁止各处再写一份 json 解析。
+    """
+    if not runtime_info:
+        return ""
+    try:
+        data = json.loads(runtime_info) if isinstance(runtime_info, str) else runtime_info
+    except Exception:  # noqa: BLE001 - 坏 JSON 视为无锚
+        return ""
+    if not isinstance(data, dict):
+        return ""
+    return str(data.get("provider_id") or "").strip()
+
+
+#: 「已认领、尚未建箱」的任务状态（认领写入 runtime_id 之后的窗口，Issue #4814）
+_INFLIGHT_TASK_STATES = ("dispatched", "running")
+
+
+def _cloud_engine_ids_of(provider_ids) -> list:
+    """provider → 其关联云引擎 id 列表（runtime_info.provider_id 锚匹配）。
+
+    锚在 JSON 串里，跨库（MySQL/SQLite）不做 JSON 函数下推，取云引擎行后在
+    Python 侧用 ``runtime_info_provider_id`` 单点判定。云引擎行数量级很小。
+    """
+    keys = {str(x) for x in (provider_ids or []) if str(x or "").strip()}
+    if not keys:
+        return []
+    try:
+        raw, _dom = _fetch_sandbox_table(
+            "SELECT id, runtime_info FROM agent_runtimes WHERE runtime_type='cloud'")
+    except Exception as _e:  # noqa: BLE001 - 引擎行不可读 → 无在途口径（调用方按 fail-open）
+        log.warning(f"cloud sandbox inflight: engine rows failed: {_e}")
+        raise
+    out = []
+    for rid, rinfo in raw or []:
+        if runtime_info_provider_id(rinfo) in keys:
+            out.append(rid)
+    return out
+
+
+def _ledger_task_ids(provider_ids) -> set:
+    """台账里已出现的 task_id 集合（任何状态都算「已进入建箱流程」）。"""
+    keys = [str(x) for x in (provider_ids or []) if str(x or "").strip()]
+    if not keys:
+        return set()
+    ph = ",".join(["?"] * len(keys))
+    raw, _dom = _fetch_sandbox_table(
+        f"SELECT task_id FROM grape_t_cloud_sandboxes WHERE provider_id IN ({ph}) "
+        f"AND task_id!=''", tuple(keys))
+    return {str(r[0]).strip() for r in (raw or []) if r and str(r[0] or "").strip()}
+
+
+def cloud_sandbox_inflight_claims(provider_ids, exclude_task_ids=()) -> int:
+    """provider 下**已认领但台账尚无行**的在途任务数（Issue #4814 Required-1）。
+
+    认领只把 ``agent_tasks.status`` 置 dispatched/running 并写 ``runtime_id``，
+    沙箱台账行要等 cloud_worker 建箱才出现。只数台账 active 时，同一 provider 的
+    第二个引擎在窗口内仍读到 active<max 并认领 → 后到者被执行层 throttle 判 failed
+    （provider max=1、双云引擎的现场症状）。故按「provider 关联引擎上状态为
+    dispatched/running、且台账无任何对应行」的任务计一次占位。
+
+    ``exclude_task_ids``：执行层预检查自身任务时须排除自己（自己已在 running、
+    台账行尚未上报，否则会把自己算成占位并把自己 throttle 回队）。
+    """
+    keys = [str(x) for x in (provider_ids or []) if str(x or "").strip()]
+    if not keys:
+        return 0
+    excl = {str(x) for x in (exclude_task_ids or []) if str(x or "").strip()}
+    engine_ids = _cloud_engine_ids_of(keys)
+    if not engine_ids:
+        return 0
+    ph = ",".join(["?"] * len(engine_ids))
+    states = ",".join(["?"] * len(_INFLIGHT_TASK_STATES))
+    raw, _dom = _fetch_sandbox_table(
+        f"SELECT id FROM agent_tasks WHERE status IN ({states}) "
+        f"AND runtime_id IN ({ph})",
+        tuple(_INFLIGHT_TASK_STATES) + tuple(engine_ids))
+    task_ids = {str(r[0]).strip() for r in (raw or []) if r and str(r[0] or "").strip()}
+    task_ids -= excl
+    if not task_ids:
+        return 0
+    return len(task_ids - _ledger_task_ids(keys))
+
+
+def cloud_sandboxes_capacity_count(provider_ids, exclude_task_ids=()) -> int:
+    """认领容量口径：台账活跃 + 在途认领占位（``exclude_task_ids`` 见上）。
+
+    与 ``cloud_sandboxes_active_count`` 的分工：后者是**吊销/流控/列表**同源的
+    「箱活性」口径（只数台账），本函数在其上叠加认领窗口占位，供认领准入、
+    容量看板与流控接口的 ``at_capacity`` 使用（Issue #4814）。
+    """
+    keys = [str(x) for x in (provider_ids or []) if str(x or "").strip()]
+    if not keys:
+        return 0
+    live = _as_int(cloud_sandboxes_active_count(keys))
+    inflight = cloud_sandbox_inflight_claims(keys, exclude_task_ids=exclude_task_ids)
+    return live + max(0, _as_int(inflight))
+
+
+def sandbox_provider_capacity_snapshot(provider_ids=None) -> list[dict]:
+    """provider 容量快照（Issue #4814 D）：``[{provider_id, platform, max, active, at_capacity}]``。
+
+    .. note:: 消费状态（QA 第 6 轮 I2，2026-12-02）：原用户侧消费方（ops 看板
+        ``sandbox_providers`` 段）已按运维视角收窄移除（F1 终裁），**当前无生产
+        消费点**——保留供 admin 管理界面后续接入（登记于 PUBLIC_PRIMITIVES）。
+
+    - ``max``：mgmt 域 provider 配置（``sandbox_provider_capacity_rows``，缺行 0=未配置）；
+    - ``active``：``cloud_sandboxes_capacity_count``（台账活性三态 + 在途认领占位），
+      与认领准入容量闸同源——看板若只数台账，会在「认领→建箱」窗口里显示有余量而
+      准入已满（口径分叉）；
+    - ``at_capacity``：``active >= max``（``max`` 未配置时恒 False —— fail-open 同认领闸）。
+
+    单 provider 计数失败按 0 计（不把「读不到」画成「已满」，与流控路由口径一致）。
+    """
+    try:
+        from src.domains.mgmt import public as _mgmt
+        rows = _mgmt.sandbox_provider_capacity_rows(provider_ids)
+    except Exception as _e:  # noqa: BLE001 - provider 配置不可读 → 返回空快照
+        log.warning(f"sandbox_provider_capacity_snapshot: provider rows failed: {_e}")
+        return []
+    out: list[dict] = []
+    for pid, platform, max_sb in rows or []:
+        pid = str(pid or "")
+        ledger_active = 0
+        try:
+            ledger_active = _as_int(cloud_sandboxes_active_count([pid]))
+            inflight = cloud_sandbox_inflight_claims([pid])
+            active = ledger_active + max(0, inflight)
+        except Exception as _e:  # noqa: BLE001 - 计数失败按 0（不误报满）
+            log.warning(f"sandbox_provider_capacity_snapshot: count failed for {pid}: {_e}")
+            active = 0
+            inflight = 0
+        _max = int(max_sb or 0)
+        out.append({
+            "provider_id": pid,
+            "platform": platform or "",
+            "max": _max,
+            "active": int(active or 0),
+            "ledger_active": int(ledger_active or 0),
+            "inflight_claims": int(inflight or 0),
+            "at_capacity": bool(_max > 0 and int(active or 0) >= _max),
+        })
+    return out
 
 
 def _active_window_s() -> int:
@@ -3849,6 +4005,14 @@ _ANY_QUERIES: dict[str, str] = {
         "SELECT device_name, name, tmp_percent, tmp_janitor_removed_items_total,"
         " tmp_janitor_removed_bytes_total, last_seen_at"
         " FROM runtime_credentials WHERE status != 'revoked'"),
+    # ── 节点 codearts per-task 目录残留（insight/observability/codearts_tasks.py；Issue #5370）──
+    # worker 最小依赖不含 prometheus_client且无 /metrics 端点 → 心跳落库是唯一通路；
+    # 控制面 scrape 时按 host 采样转 grape_node_codearts_tasks_residual_* 序列（同 #4445）。
+    # last_seen_at 供 insight 侧做时效判定（worker 失联后避免把最后值永久钉在 gauge 上）。
+    "runtime_credentials_codearts_tasks_rows": (
+        "SELECT device_name, name, codearts_tasks_residual_dirs,"
+        " codearts_tasks_residual_bytes, last_seen_at"
+        " FROM runtime_credentials WHERE status != 'revoked'"),
     "agent_task_activity_rows": (
         "SELECT repo_key, created_at, started_at, completed_at FROM agent_tasks"
         " WHERE repo_key IS NOT NULL AND repo_key != ''"),
@@ -7094,6 +7258,116 @@ def alerts_sandbox_setup_metrics(cutoff: str,
             acc[1] += int(entry.get("retry_count") or 0)
             acc[2] += int(entry.get("exhausted_count") or 0)
     return [(k[0], k[1], k[2], v[0], v[1], v[2]) for k, v in out.items()]
+
+
+#: 沙箱资源/限流指标载体（Issue #4888）：与 engine.sandbox_resource.STATS_CODE 同字面量。
+SANDBOX_RESOURCE_STATS_CODE = "SANDBOX_RESOURCE_STATS"
+
+
+def alerts_sandbox_resource_metrics(cutoff: str,
+                                    signature: str = SANDBOX_RESOURCE_STATS_CODE) -> list[tuple]:
+    """窗口内沙箱限流/资源不足回队指标，按 (仓库, reason, provider) 聚合。
+
+    返回 `[(repo_key, reason, provider, requeue_count, throttled_count, resource_count)]`。
+    数据源：`agent_tasks.errors` 的累计条目 `SANDBOX_RESOURCE_STATS`（每次命中回队或
+    收到迟到上报都计数，单条不增槽位）。
+    """
+    like = f"%{signature}%"
+    with _any_cursor() as c:
+        c.execute(
+            "SELECT repo_key, errors FROM agent_tasks"
+            " WHERE repo_key IS NOT NULL AND repo_key != ''"
+            "   AND errors IS NOT NULL AND errors != '' AND errors LIKE ?"
+            "   AND ((completed_at IS NOT NULL AND completed_at != '' AND completed_at >= ?)"
+            "        OR (created_at IS NOT NULL AND created_at != '' AND created_at >= ?))",
+            (like, cutoff, cutoff))
+        rows = [tuple(r) for r in (c.fetchall() or [])]
+    out: dict[tuple, list[int]] = {}
+    for repo_key, raw in rows:
+        try:
+            entries = json.loads(raw) if isinstance(raw, str) else (raw or [])
+        except Exception:
+            continue
+        if not isinstance(entries, list):
+            continue
+        for entry in entries:
+            if not isinstance(entry, dict) or entry.get("error_code") != signature:
+                continue
+            if str(entry.get("last_seen_at") or "") < cutoff:
+                continue
+            key = (str(repo_key), str(entry.get("reason") or "other"),
+                   str(entry.get("provider") or ""))
+            acc = out.setdefault(key, [0, 0, 0])
+            acc[0] += int(entry.get("requeue_count") or 0)
+            acc[1] += int(entry.get("throttled_count") or 0)
+            acc[2] += int(entry.get("resource_count") or 0)
+    return [(k[0], k[1], k[2], v[0], v[1], v[2]) for k, v in out.items()]
+
+
+def sandbox_provider_ids_visible_to_org(org_id) -> list:
+    """org 圈定的启用 provider id 列表（Issue #4888 obs 看板越权修复 F1）。
+
+    圈定链：provider 行带 ``runtime_credential_id`` → 凭据行带 ``org_id``。
+    真实团队组织 → 只返回绑定到**本组织凭据**的启用 provider（跨组织不可枚举）；
+    个人空间口径（org_id 空/'0'）返回 **None 哨兵**而非空列表——个人空间是运营
+    视角，与 ops 看板引擎口径（``_filter_org_id=0`` 不加 WHERE）同约定走全量，
+    由调用方把 None 原样传给 snapshot/active_max 的「全量」分支。
+
+    空列表 = 「真实组织但零 provider」，与 None = 「个人空间全量」语义严格分开，
+    防止空列表被下游当全量吞掉（``sandbox_provider_capacity_rows([])`` 即全量）。
+
+    .. deprecated:: 2026-12-02（QA 第 3 轮 F1 终裁）
+        消费方（obs sandbox-resource ``providers`` 段 / ops 看板
+        ``sandbox_providers`` 段）已按"运维视角收窄"整体移除（前端零消费者，
+        属越权暴露面）。保留本函数仅供 admin 管理界面后续接入圈定需求；
+        ``providers`` 容量水位请走 admin provider-configs 接口。
+    """
+    _org = str(org_id or "").strip()
+    if not _org or _org == "0":
+        return None  # noqa: RET501 - None 哨兵（见 docstring），非「无 provider」
+    with _any_cursor() as c:
+        c.execute("SELECT id FROM runtime_credentials WHERE org_id=?", (_org,))
+        cred_ids = {str(r[0]) for r in (c.fetchall() or [])}
+    if not cred_ids:
+        return []
+    from src.domains.mgmt.public import (sandbox_provider_credential_ids,
+                                          sandbox_providers_all)
+    all_rows = sandbox_providers_all() or []
+    all_ids = [str(p[0]) for p in all_rows]
+    if not all_ids:
+        return []
+    prov_cred = sandbox_provider_credential_ids(all_ids) or {}
+    return [pid for pid in all_ids
+            if str(prov_cred.get(pid) or 0) in cred_ids]
+
+
+def sandbox_provider_active_max(provider_ids=None) -> list[tuple]:
+    """启用 Provider 的 (provider_id, platform, active_count, max_sandboxes)。
+
+    .. note:: 消费状态（QA 第 6 轮 I2，2026-12-02）：原用户侧消费方（obs
+        ``providers`` 段）已移除（F1 终裁），**当前无生产消费点**——保留供
+        admin 管理界面后续接入（登记于 PUBLIC_PRIMITIVES）。
+
+    ``provider_ids=None`` → 全量（个人空间/运营口径，原行为）；
+    给定列表 → 只取这些（Issue #4888 obs 越权修复：org member 只看本组织凭据
+    绑定的 provider）。**空列表按空处理**（真实组织零 provider），与
+    ``sandbox_provider_capacity_rows`` 的「空=全量」约定相反——本函数面向
+    已圈定的调用方，绝不把空圈当全量。
+    """
+    from src.domains.mgmt.public import sandbox_provider_capacity_rows
+    keys = None if provider_ids is None else \
+        [str(x) for x in (provider_ids or []) if str(x or "").strip()]
+    if keys is not None and not keys:
+        return []
+    rows = sandbox_provider_capacity_rows(keys) or []
+    out = []
+    for pid, platform, mx in rows:
+        try:
+            active = cloud_sandboxes_active_count([pid])
+        except Exception:
+            active = 0
+        out.append((str(pid), str(platform or ""), int(active or 0), int(mx or 0)))
+    return out
 
 
 def alerts_task_mutation(mut0_cutoff: str, mut1_cutoff: str) -> list[tuple]:

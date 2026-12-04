@@ -1,7 +1,7 @@
 {
   "contract_version": "2.3.1a1",
-  "endpoint_count": 418,
-  "min_endpoint_count": 376,
+  "endpoint_count": 420,
+  "min_endpoint_count": 378,
   "groups": [
     "a2a",
     "agents",
@@ -40,6 +40,6 @@
     "track",
     "version"
   ],
-  "change_reason": "merge dev c089b02c8b (issue-5302 routes included)",
-  "source_commit": "c2954dfa2a"
+  "change_reason": "Rebase onto dev 249c74b4df (issue obs-track line: 418->420 paths incl. track/version-gate endpoints + our GET /api/obs/sandbox-setup & /api/obs/sandbox-resource, Issue #4814/#4888)",
+  "source_commit": "d4b3b866c4"
 }

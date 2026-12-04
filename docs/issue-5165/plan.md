@@ -10,15 +10,22 @@ Target branch: `weekly-mys`
 - 基准：静默窗口 600s / 任务超时 1800s。
 - 心跳周期默认 30s，下限 10s / 上限 120s，且 ≤ silent_window/10。
 - 无进展 stale 阈值 = 3× 心跳周期（默认 90s）。
-- 分档：standard 1× / long 2× / xlong 3× / max 4×；优先级 skill > 场景 > 全局，
-  任务级显式 env 最高且不重复乘档位。
+- 分档：standard 1× / long 2× / xlong 3× / max 4×；优先级为
+  任务级显式 env > skill > per-skill 配置 > 场景 > 仓库 > agent_type 兜底 >
+  进程级全局 env > standard，任务级显式 env 最高且不重复乘档位。
+- 部署级 `RUNTIME_TASK_TIMEOUT` / `AGENT_SILENT_WINDOW` 显式设置时优先于档位派生
+  且不乘档位，但**不高于**任务级 env；超时项还低于 per_skill/per_repo/
+  agent_defaults 配置（静默窗口低于任务级 env）。此时档位只影响未显式项，
+  超时归因串标注 `overridden_by_env=...`，避免「tier=max + timed out after 3600」
+  此类自相矛盾文案。
 - 派发路径（`agent.py` / `cloud_worker.py`）解析后 `setdefault` 注入
   `RUNTIME_TIMEOUT_TIER` / `AGENT_SILENT_WINDOW` / `RUNTIME_TASK_TIMEOUT` /
   `RUNTIME_HEARTBEAT_INTERVAL` / `RUNTIME_STALE_WINDOW`，worker（executor）、
   ACP 全局超时与 scheduler 同源读取；档位倍率真实驱动静默窗口与任务超时。
 - 任务超时统一由 `resolve_policy` 派生（任务 env > per-skill/per-repo 显式配置 >
   基准 × 档位），`resolve_task_timeout` 不再作为并行链路；`agent-default` 旧值
-  （coding=7200）收敛进档位表（long=3600），必要时用配置或任务 env 显式覆盖。
+  （coding=7200）落在档位表 max（7200），其余 agent 落 long（3600），必要时用
+  配置或任务 env 显式覆盖。
 
 ## 改动点
 1. `executor.py`

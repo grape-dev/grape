@@ -25,7 +25,8 @@
   "device_known": false,
   "capabilities": {
     "sandbox_installable": false,
-    "im_session_valid": true
+    "im_session_valid": true,
+    "session_resume": true
   },
   "usage": {
     "mode": "aishell_dsh_watermark"

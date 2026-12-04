@@ -219,6 +219,14 @@ from src.domains.insight.observability.tmp_usage import (
 
 _install_tmp_usage(registry)
 
+# Issue #5370（PR #2879 第 4 轮复审 F1）：codearts per-task 目录残留指标（拉取时采样）。
+from src.domains.insight.observability.codearts_tasks import (
+    install as _install_codearts_tasks,
+    collect_codearts_tasks_metrics,
+)
+
+_install_codearts_tasks(registry)
+
 # Issue #4374：worker 节点根分区容量水位（可用字节/总量/已用%/inode）。
 # gauge 定义在 node_disk（install 模式），采样在 on_metrics_scrape 拉取时执行；
 # 盘满节点因此能在 /metrics 与告警中心可见，而不是只留在任务 reasoning 里。
@@ -1334,5 +1342,7 @@ def on_metrics_scrape():
     collect_process_memory()
     # Issue #4445：/tmp tmpfs 水位 + janitor 清理量（拉取时采样）
     collect_tmp_usage()
+    # Issue #5370（第 4 轮复审 F1）：codearts per-task 目录残留（拉取时采样，心跳落库通路）
+    collect_codearts_tasks_metrics()
     # Issue #4374：worker 节点根分区水位（陈旧/消失的 runtime 显式归零）
     collect_node_disk()

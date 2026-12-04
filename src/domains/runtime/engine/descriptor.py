@@ -159,6 +159,9 @@ class EngineDescriptorRegistry:
                 _err("probe.light_args 须为非空列表")
         if not isinstance(d.get("capabilities", {}).get("sandbox_installable"), bool):
             _err("capabilities.sandbox_installable 必备布尔")
+        if "session_resume" in d.get("capabilities", {}) \
+                and not isinstance(d.get("capabilities", {}).get("session_resume"), bool):
+            _err("capabilities.session_resume 须为布尔")
         if d.get("usage", {}).get("mode") not in _USAGE_MODES:
             _err(f"usage.mode 值域: {d.get('usage', {}).get('mode')}")
 
@@ -291,6 +294,32 @@ class EngineDescriptorRegistry:
             if d.get("capabilities", {}).get("im_session_valid")
         )
 
+    def supports_session_resume(self, name: str | None) -> bool:
+        """引擎是否具备「按原会话续跑」能力（Issue #5425 单源判定）。
+
+        与 ``im_session_valid``（IM 续聊语义）刻意分开：后者是「用户回一个数字
+        就能继续对话」，本能力是「服务端重派原任务时沿用 runtime_session_id 续接，
+        resume miss 回退新建会话」。判定顺序：
+
+        1. ``capabilities.session_resume`` 显式声明优先（布尔，descriptor 校验护航）；
+        2. 未声明时 ``protocol=acp`` 视为可续跑（ACP 通道有 session/resume，
+           miss 回退 session/new 自愈）；
+        3. canonical ∈ {opencode, hermes} 视为可续跑（两者既有会话指针语义）；
+        4. 其余一律不可（不猜、不复用 IM 能力位）。
+
+        未注册/空名返回 False。
+        """
+        d = self.get(name)
+        if d is None:
+            return False
+        caps = d.get("capabilities") or {}
+        declared = caps.get("session_resume")
+        if isinstance(declared, bool):
+            return declared
+        if d.get("protocol") == "acp":
+            return True
+        return d.get("canonical") in ("opencode", "hermes")
+
     def page_type(self, name: str | None) -> str:
         """canonical → settings 页面类型标签（B3 点 7 收敛）。
 
@@ -321,6 +350,19 @@ class EngineDescriptorRegistry:
         """
         d = self.get(name)
         return bool(d and d.get("sandbox", {}).get("acp_deep_check"))
+
+
+def supports_session_resume(engine_name: str | None) -> bool:
+    """引擎实例名/别名 → 「按原会话续跑」能力（canonical 归一后查 descriptor）。
+
+    供 handoff_guard 的续跑编排使用：传入 agent_runtimes.name / 引擎展示名快照均可。
+    """
+    from src.domains.runtime.engine.instances import canonical_engine
+
+    try:
+        return get_registry().supports_session_resume(canonical_engine(engine_name))
+    except Exception:  # noqa: BLE001 - 能力判定失败一律按不可续跑（升级告警兜底）
+        return False
 
 
 def get_registry() -> EngineDescriptorRegistry:

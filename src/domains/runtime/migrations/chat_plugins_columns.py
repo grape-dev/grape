@@ -51,22 +51,21 @@ def add_chat_plugins_columns(conn=None) -> None:
 def verify_chat_plugins_columns(conn=None) -> None:
     """后置校验：owner 基表两列均在位才盖章。"""
     from src.kernel.config import log
-    from src.kernel.session_manager import db, db_lock
+    from src.kernel.session_manager import db
 
     if conn is None:
         conn = db
     ds = _db_setup()
-    with db_lock:
-        c = conn.cursor()
-        missing = []
-        for table, column, _ddl in TABLE_COLUMNS:
-            if not ds._table_present(c, table) or not ds._is_base_table(c, table):
-                continue
-            if column not in {r[1] for r in c.execute(f"PRAGMA table_info({table})").fetchall()}:
-                missing.append(f"{table}.{column}")
-        if missing:
-            raise RuntimeError(
-                f"{MIGRATION_VERSION} post_check 未收敛：缺列 {missing}（不盖章，下次启动重试）")
+    c = conn.cursor()
+    missing = []
+    for table, column, _ddl in TABLE_COLUMNS:
+        if not ds._table_present(c, table) or not ds._is_base_table(c, table):
+            continue
+        if column not in {r[1] for r in c.execute(f"PRAGMA table_info({table})").fetchall()}:
+            missing.append(f"{table}.{column}")
+    if missing:
+        raise RuntimeError(
+            f"{MIGRATION_VERSION} post_check 未收敛：缺列 {missing}（不盖章，下次启动重试）")
     log.info(f"{MIGRATION_VERSION} post_check 通过：chat plugins 列在位")
 
 

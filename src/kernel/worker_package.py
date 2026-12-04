@@ -144,6 +144,10 @@ MANIFEST = [
     # 不依赖文件系统），故不推翻该安全决定。文件卡仍由运维按需铺到部署目录。
     # Issue #666 (M4): 随包下发 codegraph 离线安装脚本（降级/离线环境的预装入口）
     "scripts/install-codegraph.sh",
+    # Issue #5370：codearts 安装器 wrapper 的 KERNEL_DATA_DIR 幂等改写脚本。安装期由
+    # install-worker.sh 调用、每次启动由 start-worker.sh / systemd ExecStartPre 调用
+    # （单一实现）；漏列时设备侧只能告警跳过，codearts 重装后无自愈能力。
+    "scripts/codearts_cli_data_provision.sh",
 ]
 
 #: 默认清单快照（Issue #4887）：``build_package`` 只在仍是这份默认清单时校验

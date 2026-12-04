@@ -182,6 +182,20 @@ if [ "$role" = "worker" ]; then
     export GRAPE_HOST="${GRAPE_HOST:-0.0.0.0}"
     # 生产既有语义是单进程（原命令无 --workers），保持 1；需要多 worker 由环境显式指定
     export GRAPE_UVICORN_WORKERS="${GRAPE_UVICORN_WORKERS:-1}"
+    # Issue #5370（PR #2856 QA Required F1）：codearts 安装器 wrapper 的 KERNEL_DATA_DIR
+    # 启动期自愈必须覆盖仓库内可见的**全部**实际启动入口。静态 unit 的 ExecStartPre、
+    # nohup 生成脚本与 shell 版 start-worker.sh 已接入；生产模板链
+    # grape@.service → 本脚本 → start-worker.py 此前缺失，codearts 重装后不会自愈。
+    # 单一实现 = scripts/codearts_cli_data_provision.sh（唯一改写逻辑，不复制）。
+    _codearts_provision="$REPO_ROOT/scripts/codearts_cli_data_provision.sh"
+    if [ -f "$_codearts_provision" ]; then
+      # shellcheck source=scripts/codearts_cli_data_provision.sh
+      . "$_codearts_provision"
+      provision_codearts_cli_data_default || \
+        echo "[grape-systemd-run] warning: codearts KERNEL_DATA_DIR provisioning failed (worker still starts)" >&2
+    else
+      echo "[grape-systemd-run] warning: codearts_cli_data_provision.sh missing, skip KERNEL_DATA_DIR provisioning" >&2
+    fi
     exec "$PY" "$REPO_ROOT/scripts/start-worker.py"
 fi
 exec "$PY" -m uvicorn "${module}:app" --host 0.0.0.0 --port "$port" --log-level info

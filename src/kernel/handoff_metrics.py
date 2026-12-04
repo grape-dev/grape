@@ -20,9 +20,15 @@ from typing import Any
 
 CHECK_RESULTS = ("ok", "not_required", "missing", "error")
 ALERT_RESULTS = ("sent", "deferred", "no_channel", "failed")
+# 续跑编排结果（Issue #5425）：started / engine_no_resume / no_session /
+# session_busy / status_not_active / requeue_failed。标签按枚举归一（未知 → skipped），
+# 防 reason 直填导致基数爆炸。
+RESUME_RESULTS = ("started", "engine_no_resume", "no_session", "session_busy",
+                  "status_not_active", "requeue_failed", "skipped")
 
 CHECK_TOTAL_METRIC = "grape_task_handoff_total"
 ALERT_TOTAL_METRIC = "grape_handoff_alert_total"
+RESUME_TOTAL_METRIC = "grape_handoff_resume_total"
 
 _LOCK = threading.Lock()
 _INSTALLS: list[dict] = []
@@ -56,6 +62,14 @@ def install(registry: Any) -> bool:
                     ["result"],
                     registry=registry,
                 ),
+                "resume": Counter(
+                    RESUME_TOTAL_METRIC,
+                    "Missing-handoff resume scheduling attempts by enum result "
+                    "(started/engine_no_resume/no_session/session_busy/"
+                    "status_not_active/requeue_failed).",
+                    ["result"],
+                    registry=registry,
+                ),
             }
         except ValueError:  # pragma: no cover - 同一 registry 重复注册
             return False
@@ -83,4 +97,13 @@ def observe_alert(result) -> str:
     with _LOCK:
         for inst in _INSTALLS:
             inst["alert"].labels(result=r).inc()
+    return r
+
+
+def observe_resume(result) -> str:
+    """记录一次缺交接续跑编排结果，返回归一后的枚举值。"""
+    r = _norm(result, RESUME_RESULTS)
+    with _LOCK:
+        for inst in _INSTALLS:
+            inst["resume"].labels(result=r).inc()
     return r

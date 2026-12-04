@@ -15039,6 +15039,17 @@
             }
           }
         ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": true,
+                "title": "Body"
+              }
+            }
+          }
+        },
         "responses": {
           "200": {
             "description": "Successful Response",
@@ -30513,6 +30524,134 @@
         "x-token-scope": "dual"
       }
     },
+    "/api/obs/sandbox-setup": {
+      "get": {
+        "tags": [
+          "observability"
+        ],
+        "summary": "Cloud sandbox setup failures/retries by reason and provider (visible scope)",
+        "description": "云沙箱建箱失败/重试指标（Issue #4449）：按 reason × provider 维度。\n\n数据源是 `agent_tasks.errors` 的累计条目 `SANDBOX_SETUP_STATS`（每次建箱尝试计数，\n容量类抖动被退避吸收的轮次也在内），因此能看到「抖动被吸收」与「持续容量不足」的区别。\n可见范围后端强制：只返回调用者可见仓库的行。",
+        "operationId": "obs_sandbox_setup",
+        "parameters": [
+          {
+            "name": "window_sec",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 300,
+              "title": "Window Sec"
+            }
+          },
+          {
+            "name": "repo",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Repo"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/obs/sandbox-resource": {
+      "get": {
+        "tags": [
+          "observability"
+        ],
+        "summary": "Sandbox platform throttling/resource exhaustion requeues (visible repos only)",
+        "description": "沙箱平台限流/资源不足指标（Issue #4888）。\n\n- `rows`：`agent_tasks.errors` 累计条目 `SANDBOX_RESOURCE_STATS` 按\n  仓库 × reason × provider 聚合（回队次数 / throttled / 资源码），只返回调用者可见仓库。\n- Issue #4888 审查 F1（A9，2026-12-02）：原 `providers` 段（各 provider\n  active/max 容量水位）对任意登录用户可见且无任何前端消费者，属越权暴露\n  面——已按运维视角收窄移除；排障请走 admin 管理接口（provider-configs）。\n  仓库维度 rows 的 provider 列保留（调用者本就只看得到自己仓库的回队）。",
+        "operationId": "obs_sandbox_resource",
+        "parameters": [
+          {
+            "name": "window_sec",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 300,
+              "title": "Window Sec"
+            }
+          },
+          {
+            "name": "repo",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Repo"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
     "/api/patrol/findings": {
       "get": {
         "tags": [
@@ -38294,7 +38433,7 @@
     ],
     "breaking_version": "2.3.1a1"
   },
-  "x-endpoint-count": 418,
+  "x-endpoint-count": 420,
   "x-groups": [
     "a2a",
     "agents",
@@ -38333,8 +38472,8 @@
     "track",
     "version"
   ],
-  "x-source-commit": "c2954dfa2a",
-  "x-generated-at": "2026-12-03T07:39:31.912147+00:00",
-  "change_reason": "merge dev c089b02c8b (issue-5302 routes included)",
-  "updated_at": "2026-12-03T07:39:31.916575+00:00"
+  "x-source-commit": "d4b3b866c4",
+  "x-generated-at": "2026-12-03T13:28:15.595522+00:00",
+  "change_reason": "Rebase onto dev 249c74b4df (issue obs-track line: 418->420 paths incl. track/version-gate endpoints + our GET /api/obs/sandbox-setup & /api/obs/sandbox-resource, Issue #4814/#4888)",
+  "updated_at": "2026-12-03T13:28:15.600105+00:00"
 }

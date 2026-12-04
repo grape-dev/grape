@@ -25,6 +25,11 @@ agent_task 因 `timed out after 3600` 触顶）。
 
 健壮性约定（与 observability 配置读取一致）：文件缺失/损坏/字段非法一律静默
 回退默认，不抛异常——超时配置坏不能拖垮任务执行主链路。
+
+注意：运行时任务超时以 ``timeout_policy.resolve_policy`` 的档位为准
+（coding=max=7200、其余 agent=long=3600；自定义 skill 未命中映射表时按
+agent_type 兜底）。本模块的解析链供配置读取/兼容路径使用，默认值口径与
+档位保持一致，不在两处各自漂移。
 """
 from __future__ import annotations
 

@@ -19,6 +19,8 @@ from __future__ import annotations
 
 import argparse
 import glob
+import importlib
+import importlib.util
 import json
 import os
 import re
@@ -39,6 +41,51 @@ from src.domains.contracts.registry_files import (  # noqa: E402
 )
 
 DOMAINS = ("mgmt", "runtime", "insight")
+
+# Issue #4506：部署包瞬时缺文件（半部署状态）→ 请求期延迟 import 悬空。
+# 事实来源（2026-11-26T16:17:07Z）：一次 /api/scenes/{id}/engine-status 请求在 A 进程
+# （source=master）内对 12 台 runtime（24 条绑定）读健康分，全部报
+# `No module named 'src.domains.runtime.engine.health_scorer'`——文件在仓库里
+# （tests/runtime/test_health_scorer.py 覆盖），但部署目录那一瞬间没有它。
+# 因此切流前必须在本机部署目录内**真导入**一遍这些模块，缺文件即 exit 1。
+ROLE_ALIAS = {"server": "mgmt", "main": "mgmt", "mgmt": "mgmt",
+              "event": "runtime", "worker": "runtime", "runtime": "runtime",
+              "insight": "insight"}
+
+
+@dataclass(frozen=True)
+class CriticalImport:
+    """关键模块探活目标：模块名 + 运行期必须存在的导出符号。"""
+
+    module: str
+    symbols: tuple[str, ...] = ()
+
+
+CRITICAL_IMPORTS: dict[str, tuple[CriticalImport, ...]] = {
+    # engine-status（mgmt 路由）与派发链路都在请求期延迟 import 这两个模块：
+    #   from src.domains.runtime.public import get_health_score, engine_health_ok
+    #   （public 再转 import engine.health_scorer / engine.health）
+    # Issue #4506 复审：engine.health 也要单列——public 的 engine_health_ok /
+    # derive_runtime_health 是函数体内懒加载 `src.domains.runtime.engine.health`，
+    # 只探 public 的话缺该文件仍 PASS，engine-status 的可达性判定会随即降级。
+    "mgmt": (
+        CriticalImport("src.domains.runtime.engine.health_scorer",
+                       ("get_health_score", "get_health_scores")),
+        CriticalImport("src.domains.runtime.engine.health",
+                       ("engine_health_ok", "derive_runtime_health", "parse_dt")),
+        CriticalImport("src.domains.runtime.public",
+                       ("get_health_score", "engine_health_ok", "derive_runtime_health")),
+    ),
+    "runtime": (
+        CriticalImport("src.domains.runtime.engine.health_scorer",
+                       ("get_health_score", "is_healthy", "filter_healthy")),
+        CriticalImport("src.domains.runtime.engine.health",
+                       ("engine_health_ok", "derive_runtime_health", "parse_dt")),
+        CriticalImport("src.domains.runtime.public", ("get_health_score",)),
+    ),
+    # insight 进程不计算引擎健康分；清单为空时显式 PASS + skip 说明（不静默通过）。
+    "insight": (),
+}
 
 # 每个域必须存在的表（本轮只收口 D109 平台对象 + 元数据表；后续可扩）
 REQUIRED_TABLES: dict[str, tuple[str, ...]] = {
@@ -131,6 +178,79 @@ def check_role(role: str) -> Check:
     if role not in DOMAINS:
         return c.fail(f"角色非法: {role!r}（应为 {DOMAINS} 之一）")
     c.detail = role
+    return c
+
+
+def _domain_of_role(role: str) -> str:
+    """进程角色 → 域（systemd 用 server/event/worker，代码里用 mgmt/runtime）。"""
+    return ROLE_ALIAS.get((role or "").strip().lower(), (role or "").strip().lower())
+
+
+def _import_probe(target: CriticalImport) -> tuple[bool, str]:
+    """按部署进程口径探活单个模块；返回 (ok, detail)。
+
+    三段式，逐段带出可定位信息（Issue #4506）：
+    1. `find_spec` —— 部署包**是否还有这个文件**（半部署状态的首发现场）；
+    2. `import_module` —— 传递依赖是否齐（缺的可能是 health_scorer 自己 import 的兄弟模块）；
+    3. 必需符号 `hasattr` —— 文件在但导出被改/被截断。
+
+    预检是短命进程，import 的副作用随进程结束，因此这里不引入子进程隔离。
+    """
+    name = target.module
+    try:
+        importlib.invalidate_caches()  # 刚解包的目录不在 import 缓存里
+        spec = importlib.util.find_spec(name)
+    except Exception as exc:  # noqa: BLE001 - 父包缺失/路径损坏都要原样带出
+        return False, f"{name}: 不可解析（{type(exc).__name__}: {exc}）"
+    if spec is None:
+        return False, f"{name}: 模块不可解析（部署包缺文件或包路径不完整）"
+    try:
+        module = importlib.import_module(name)
+    except Exception as exc:  # noqa: BLE001 - ImportError 及任意异常都算部署包不完整
+        return False, f"{name}: import 失败（{type(exc).__name__}: {exc}）"
+    missing = [s for s in target.symbols if not hasattr(module, s)]
+    if missing:
+        return False, f"{name}: 缺导出符号 {missing}"
+    return True, name
+
+
+def check_critical_imports(role: str, probe=None) -> Check:
+    """Issue #4506：切流前关键模块 import 探活（fail-closed）。
+
+    背景：2026-11-26T16:17:07Z 部署包瞬间缺 `health_scorer.py`，engine-status 请求期
+    延迟 import 批量报 `No module named`，24 条日志之后响应无任何降级标记。预检必须在
+    **还没接流量**时把这种半部署状态拦下来，而不是等运行期逐条报错。
+
+    `probe` 为测试/扩展注入点：`Callable[[CriticalImport], tuple[bool, str]]`。
+    """
+    c = Check("critical_imports")
+    domain = _domain_of_role(role)
+    # Issue #4506 复审：未知角色不得静默 skip（`--role servr` / 未来新角色会让探活
+    # 被整段绕过，mysql 入口因此 fail-open）。只有显式登记过的域才允许「空清单=skip」。
+    if domain not in DOMAINS:
+        return c.fail(
+            f"未知进程角色 {role or '∅'!r}（归一化后 {domain or '∅'!r}），无关键模块清单",
+            f"角色必须是 {DOMAINS} 之一或其 systemd 别名 "
+            f"{sorted(ROLE_ALIAS)}；未知角色无法确定探活清单，按 fail-closed 判 FAIL。")
+    targets = CRITICAL_IMPORTS.get(domain, ())
+    if not targets:
+        c.detail = f"skip: 角色 {role or '∅'}（域 {domain or '∅'}）无关键模块清单"
+        return c
+    handler = probe or _import_probe
+    failed: list[str] = []
+    passed: list[str] = []
+    for target in targets:
+        try:
+            ok, detail = handler(target)
+        except Exception as exc:  # noqa: BLE001 - 探活实现自身异常也必须判 FAIL
+            ok, detail = False, f"{target.module}: 探活异常（{type(exc).__name__}: {exc}）"
+        (passed if ok else failed).append(detail)
+    if failed:
+        return c.fail(
+            f"关键模块不可导入（{len(failed)}/{len(targets)}）: " + "; ".join(failed),
+            "部署包不完整（半部署状态）：先确认 src/ 整树已完整解包（缺件时重解包/重新同步），"
+            "再重跑预检；本项 FAIL 时不要切流、不要重启。")
+    c.detail = f"{len(passed)} 个模块: " + ", ".join(passed)
     return c
 
 
@@ -710,10 +830,17 @@ def run(db_path: str, role: str, contracts_dir: str | None = None, *,
 
     main() 恒传 nginx_sources（多文件逐条断言），nginx_text/nginx_source 仅保留
     兼容旧的单段文本调用（tests / 外部脚本直接喂字符串时使用）。
+
+    Issue #4506 复审：角色在入口统一归一化（systemd 用 server/event/worker），
+    让 check_role、owned_tables_exist 与 import 探活看到同一个域，避免「按 server
+    传给预检 → role_env 先 FAIL」的别名断链。
     """
+    role = _domain_of_role(role)
     checks: list[Check] = [
         check_role(role),
         check_contracts_registry(contracts_dir or str(REPO / "contracts")),
+        # Issue #4506：import 探活先于 DB 检查——DB 不可用时也要先暴露「包不完整」
+        check_critical_imports(role),
     ]
     db_check, conn = check_db(db_path)
     checks.append(db_check)
@@ -736,7 +863,8 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="Grape deploy preflight")
     ap.add_argument("--db-path", default=os.environ.get("DEVOPS_DB_PATH", ""),
                     help="sqlite 文件路径（默认取 DEVOPS_DB_PATH）")
-    ap.add_argument("--role", default=(os.environ.get("GRAPE_PROCESS_ROLE") or "").strip().lower())
+    ap.add_argument("--role", default=(os.environ.get("GRAPE_PROCESS_ROLE") or "").strip().lower(),
+                    help="进程角色（mgmt/runtime/insight，或 systemd 别名 server/main/event/worker）")
     ap.add_argument("--contracts-dir",
                     default=os.environ.get("GRAPE_CONTRACTS_DIR") or str(REPO / "contracts"),
                     help="契约登记表目录（默认取 GRAPE_CONTRACTS_DIR 或 REPO/contracts）")
@@ -766,12 +894,13 @@ def main() -> int:
         return 2
     nginx_source = ", ".join(s.label for s in nginx_sources)
     db_path = args.db_path or str(REPO / "data" / "sessions.db")
+    role = _domain_of_role(args.role)
     checks = run(db_path, args.role, args.contracts_dir,
                  ports=ports, nginx_sources=nginx_sources)
     failed = [c for c in checks if not c.ok]
 
     if args.json:
-        print(json.dumps({"db": db_path, "role": args.role, "nginx_source": nginx_source,
+        print(json.dumps({"db": db_path, "role": role, "nginx_source": nginx_source,
                           "pass": not failed, "checks": [c.as_dict() for c in checks]},
                          ensure_ascii=False, indent=2))
     else:
@@ -780,7 +909,7 @@ def main() -> int:
             if not c.ok and c.hint:
                 print(f"      ↳ {c.hint}")
         print(f"\n{'PASS' if not failed else 'FAIL'}: {len(checks) - len(failed)}/{len(checks)} 项通过"
-              f"（db={db_path}, role={args.role or '∅'}）")
+              f"（db={db_path}, role={role or '∅'}）")
     return 0 if not failed else 1
 
 

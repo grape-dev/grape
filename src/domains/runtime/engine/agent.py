@@ -58,6 +58,13 @@ from src.domains.runtime.engine.repogit import (
 #   丢失路径 B 托管仓库的实时获取+自动刷新回退，6/29 近期任务 token 为空会受影响。）
 # token 取值走 owner 域 public（原 import mgmt.user.db 内部函数）
 from src.domains.mgmt import public as _mgmt_token
+# Issue #4802 / PR #2744 复审 Required-1：结果失败判据与原因文案的中立单一来源。
+# 云端结果经 _execute_fn 注入回流到本文件 _run_loop，生产侧（cloud_worker）与消费侧
+# 必须共用同一判据，否则合成文案路径退化时结果会回落到 no done event 兜底。
+from src.domains.runtime.engine.result_flags import (
+    result_failure_reason as _result_failure_reason,
+    result_is_error as _result_is_error,
+)
 
 
 def _get_task_token(task: dict) -> str:
@@ -476,6 +483,44 @@ def _acp_error_detail(resp: dict) -> str:
     if details and details not in msg:
         return f"{msg} [details={details}]"[:400]
     return msg[:400]
+
+
+def _format_no_done_event_message(result) -> str:
+    """兜底失败消息：保留 no done event 关键词，并附结果上下文（Issue #4802）。
+
+    既有看板/检索按 ``no done event`` 关键词统计，故保留该子串；追加 result.keys()
+    与 sandbox_id，避免所有异常收敛成同一句而丢失归因线索。
+    """
+    _bits = []
+    if isinstance(result, dict):
+        try:
+            _bits.append(f"result.keys()={sorted(result.keys())}")
+        except Exception:  # noqa: BLE001 - 异构 key 排序失败不影响报错
+            _bits.append(f"result.keys()={list(result.keys())}")
+        _bits.append(f"sandbox_id={result.get('sandbox_id') or 'n/a'}")
+    _ctx = f" ({', '.join(_bits)})" if _bits else ""
+    return f"no done event{_ctx}"
+
+
+def _failure_stderr_hint(result) -> str:
+    """失败上报追加的 stderr 尾部（≤2000B，先脱敏再取尾）。
+
+    Issue #4802 / PR #2744 复审 Optional-2：stderr 会随 fail 进对外 failure_info，
+    必须先过 ``payload_guard.redact``（口令/token、预签名 query、AK/SK、Bearer、私钥）。
+    Optional-1 同口径：先全文打码再取尾部——先截断后打码会截掉键名，而
+    ``_REDACT_KV_RE`` 依赖键名匹配，值片段直接外泄。长度上限与 #416 的保尾规则一致
+    （崩溃栈在末尾，故取尾不留头）。
+    """
+    if not isinstance(result, dict):
+        return ""
+    _text = str(result.get("stderr") or "").strip()
+    if not _text:
+        return ""
+    try:
+        from src.domains.runtime.engine.payload_guard import redact as _redact
+    except Exception:  # noqa: BLE001 - 脱敏模块不可用不阻断失败上报
+        _redact = None
+    return (_redact(_text) if _redact is not None else _text)[-2000:]
 
 
 def _acp_stderr_tail(proc) -> str:
@@ -4541,14 +4586,44 @@ async def _execute_task_impl(client, task, engine_name: str = ""):
     # 通过 env_extra 传给 stream_agent → env.update(env_extra) 覆盖 get_env 的默认值。
     _engine = engine_name or ""
     if "codearts" in _engine.lower():
-        try:
-            env["KERNEL_DATA_DIR"] = _prepare_codearts_data_dir(tid, cwd)
-            # 注册清理：task 结束时删除临时目录
-            _tasks_base = _os.environ.get("CODEARTS_TASKS_DIR", "/var/cache/codearts-tasks")
-            _res.track_tmp_pattern(f"{_tasks_base}/{tid}")
-            log.info(f"[Agent:{task.get('agent_type') or ''}] codearts data dir: {env['KERNEL_DATA_DIR']}")
-        except Exception as e:
-            log.warning(f"codearts data dir setup failed: {e}")
+        from src.domains.runtime.engine.codearts import (
+            CODEARTS_PER_TASK_DATA_ENV, WRAPPER_STATE_OVERRIDDEN,
+            codearts_per_task_data_enabled, note_wrapper_overridden,
+            probe_wrapper_kernel_data_dir)
+        if not codearts_per_task_data_enabled():
+            # Issue #5370 回滚开关：CODEARTS_PER_TASK_DATA=0 → 回落宿主机 cli-data
+            # （per-task 目录与 wrapper 补丁都不参与），用于灰度快速止损。
+            log.info(f"[Agent:{task.get('agent_type') or ''}] codearts per-task data dir "
+                     f"disabled ({CODEARTS_PER_TASK_DATA_ENV}=0), host cli-data in use")
+        else:
+            try:
+                env["KERNEL_DATA_DIR"] = _prepare_codearts_data_dir(tid, cwd)
+                # 注册清理：task 结束时删除临时目录
+                _tasks_base = _os.environ.get("CODEARTS_TASKS_DIR", "/var/cache/codearts-tasks")
+                _res.track_tmp_pattern(f"{_tasks_base}/{tid}")
+                log.info(f"[Agent:{task.get('agent_type') or ''}] codearts data dir: {env['KERNEL_DATA_DIR']}")
+                # Issue #5370：任务启动前静态校验安装器 wrapper 是否仍无条件 export
+                # KERNEL_DATA_DIR（覆盖上一条注入值 → per-task 写白名单失效）。
+                # 命中 → log.error + 指标 +1 + 任务 errors 落结构化条目（任务详情可见）。
+                _wd_probe = probe_wrapper_kernel_data_dir()
+                if _wd_probe.get("status") == WRAPPER_STATE_OVERRIDDEN:
+                    _overridden_reason = note_wrapper_overridden(_wd_probe)
+                    if _overridden_reason:
+                        # PR #2879 QA CS1-17：不再写无读取方的 task 级覆盖标注键（死赋值）；
+                        # 任务详情可见性由下方 errors 条目承担，
+                        # 条目形态的单一真源在 codearts.codearts_data_dir_overridden_error_entry。
+                        try:
+                            from src.domains.runtime.engine.transient_retry import (
+                                _append_task_error)
+                            from src.domains.runtime.engine.codearts import (
+                                codearts_data_dir_overridden_error_entry)
+                            _append_task_error(
+                                tid, codearts_data_dir_overridden_error_entry(
+                                    _wd_probe, _overridden_reason))
+                        except Exception as _oae:
+                            log.warning(f"codearts data-dir-overridden error record failed: {_oae}")
+            except Exception as e:
+                log.warning(f"codearts data dir setup failed: {e}")
 
     done = None
     batch = []
@@ -5384,11 +5459,17 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                            "session_id": kw.get("session_id", ""),
                            "work_dir": kw.get("work_dir", ""),
                            "engine": kw.get("engine", e),
+                           # Issue #4802 / 复审 Optional-3：error_code 随补报条目持久化，
+                           # 否则重放会丢掉枚举归因（只剩文本），failure_info 无法按枚举聚合。
+                           "error_code": str(kw.get("error_code") or ""),
+                           # Issue #5370：零产出判非成功证据随补报重放一起持久化
+                           "write_denied": bool(kw.get("write_denied")),
                            "engine_uid": _task_engine_uid})
                     try:
                         if kind == "failed":
                             resp = await client.fail(_tid, text, exit_code=exit_code, run_token=_run_token,
-                                                     engine_uid=_task_engine_uid)
+                                                     engine_uid=_task_engine_uid,
+                                                     error_code=str(kw.get("error_code") or ""))
                         else:
                             resp = await client.complete(_tid, text, exit_code, run_token=_run_token,
                                                          engine_uid=_task_engine_uid, **kw)
@@ -5399,7 +5480,11 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
 
                 if _test_execute is None:
                     try:
-                        if isinstance(_result, dict) and _result.get("_error"):
+                        # [PR #2744 复审 Required-1 判据同源] 云端结果经 _execute_fn 注入回流
+                        # 到本循环：判据与 cloud_worker 共用 result_flags.result_is_error
+                        # （收到 error 帧即失败），不再只看 `_error` 真值——否则只置
+                        # `_error_frame` 的结果会落到下方 no done event 兜底（#4802 原症状）。
+                        if _result_is_error(_result):
                             # Issue #4449：worker 已把任务回队（容量预检超限排队 /
                             # 建箱容量类失败待退避重试）。此时再上报 failed 会把
                             # 回队后的任务判死（或将另一个执行代次的终态写坏），必须跳过。
@@ -5408,10 +5493,27 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                             # （已回队）同样消费清理，避免登记跟着下一轮执行代次泄漏。
                             take_task_term_cause(_tid)
                             if _result.get("_skip_terminal"):
+                                _skip_terminal = True
+                            else:
+                                # Issue #4888：结构化 requeued/infra 标记同样表示
+                                # worker 已回队，不得再上报 failed。
+                                _skip_terminal = (bool(_result.get("_requeued"))
+                                                  and bool(_result.get("_infra")))
+                            if _skip_terminal:
                                 log.info(f"task {_tid}: skip terminal report, task requeued "
                                          f"(reason={_result.get('_error', '')[:120]})")
                             else:
-                                await _do_report("failed", _result["_error"], -1)
+                                # Issue #4802：失败原因同源提取（`_error` 缺省时按
+                                # `_error_frame` 合成非空原因，不再产出空文案）；
+                                # 若同时带 stderr 尾部则复用既有 hint 规则追加（先脱敏）。
+                                _err_msg = _result_failure_reason(_result)
+                                _stderr_hint = _failure_stderr_hint(_result)
+                                if _stderr_hint and _stderr_hint not in _err_msg:
+                                    _err_msg = f"{_err_msg} | stderr: {_stderr_hint}"
+                                # 复审 Optional-3：error_code（枚举白名单）随 fail 透传，
+                                # 服务端回填 failure_info，可枚举归因而非仅靠文本匹配。
+                                await _do_report("failed", _err_msg, -1,
+                                                 error_code=_result.get("_error_code"))
                         elif _result is _TIMED_OUT:
                             # 超时：透传负数 exit_code，服务端死 session 检测（连续3次负数）才能触发。
                             # Issue #516 M2：保留 "timed out after" 签名（M3 观测聚合依赖），
@@ -5476,8 +5578,11 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                                 # 兜底拼 stderr（引擎快速失败时常有启动报错）；
                                 # 仍无线索时明确标注 errors 为空，提示查 worker 日志。
                                 # issue #416：stderr hint 保尾 2000B（崩溃栈在末尾），
-                                # 旧 [:200] 保头会把尾巴上的崩溃栈截掉
-                                _stderr_hint = (_result.get("stderr") or "").strip()[-2000:]
+                                # 旧 [:200] 保头会把尾巴上的崩溃栈截掉。
+                                # PR #2744 复审 Optional-2：同一尾部 hint 规则统一走
+                                # _failure_stderr_hint（先脱敏再取尾），避免两条执行面
+                                # 一条打码一条直拼的分叉。
+                                _stderr_hint = _failure_stderr_hint(_result)
                                 _msg = f"engine exit_code={_exit}, errors: {'; '.join(_errs[:3])}"
                                 if not _errs and _stderr_hint:
                                     _msg += f" | stderr: {_stderr_hint}"
@@ -5493,11 +5598,45 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                                 # regex 搜索式解析，前置不破坏结构化收尾识别（有完整收尾
                                 # 时 override completed，cause 前缀不影响结论展示）
                                 _text = apply_term_cause_to_report(_tid, _exit, _text, _errs)
+                                # Issue #5370：codearts 拒绝写证据 + 无 git 改动/commit →
+                                # 零产出不得记纯成功。判定在工作区所在节点（本机）完成，
+                                # 随 complete 上报 write_denied，服务端复用 delivery_verify
+                                # 的 fail-closed 结构改记 codearts_write_denied。
+                                _write_denied = False
+                                # PR #2879 QA 第 2 轮新观察 1：PR 订阅任务（伪 issue_id
+                                # #pr_<n>）与 direct 侧 evt._pr_sub_pr_number 豁免同口径——
+                                # 该类任务只回帖交付、工作区天然不产生 commit，按「零产出」
+                                # 判会误杀（worker/direct 双口径必须一致）。
+                                from src.domains.runtime.engine.delivery_verify import (
+                                    is_pr_subscription_issue_id)
+                                if ((t.get("agent_type") or "") == "coding"
+                                        and not is_pr_subscription_issue_id(t.get("issue_id"))):
+                                    try:
+                                        from src.domains.runtime.engine.delivery_verify import (
+                                            detect_codearts_write_denied)
+                                        # CS4-09（PR #2851 双轨第 4 轮 Required，
+                                        # #2879 未随迁）：判定内部最多 4 次同步
+                                        # subprocess.run（单次超时 10s），直接在事件
+                                        # 循环里跑最坏阻塞 ~40s——并发 20/心跳 15s
+                                        # 同循环全被拖住。卸载到线程池，fail-closed
+                                        # 语义不变（异常仍回落 False）。
+                                        _wd = await asyncio.to_thread(
+                                            detect_codearts_write_denied,
+                                            _text, t.get("cwd") or "", e,
+                                            since=(t.get("started_at") or ""))
+                                        _write_denied = bool(_wd.get("denied"))
+                                    except Exception as _wde:
+                                        log.warning(f"task {_tid}: write-denied detection failed: {_wde}")
+                                        _write_denied = False
                                 await _do_report("completed", _text, _exit,
                                                  session_id=_result.get("oc_session_id", ""),
-                                                 work_dir=t.get("cwd") or ".", engine=e)
+                                                 work_dir=t.get("cwd") or ".", engine=e,
+                                                 write_denied=_write_denied)
                         else:
-                            await _do_report("failed", "no done event", -1)
+                            # Issue #4802：兜底消息附 result.keys()/sandbox_id 上下文，
+                            # 保留 no done event 关键词以兼容既有看板/检索。
+                            await _do_report(
+                                "failed", _format_no_done_event_message(_result), -1)
                     except Exception as _ce:
                         log.warning(f"task {_tid} complete/fail callback error: {_ce}")
                     # tmp cleanup handled by TaskResourceStack.dispose() in _execute_task

@@ -3512,19 +3512,59 @@ def get_webhook_token_by_repo(full_name: str, provider: str = "") -> str:
             _tok = get_repo_credential_value(gc_key, "webhook")  # D99 归一
         return _tok
 
+class RepoPrecheckError(RuntimeError):
+    """解绑前置检查（存在性校验）读库失败：可重试，不能折叠成 404「仓库未找到」。"""
+
+
+class RepoManagedRowDeleteError(RuntimeError):
+    """凭据已清、托管行删除失败（Issue #5464 复审 Informational-1）。
+
+    语义是「可重试的部分失败」，不能被当成 404「仓库未登记」——否则用户以为无事可做。
+    """
+
+
+class RepoCredentialCleanupError(RuntimeError):
+    """解绑时仓库级凭据清理失败（Issue #5464 复审 Required-1）。
+
+    单独成异常类型而不是返回 None：调用方需要把「凭据没清干净」和「仓库未找到」
+    分开报，后者是 404、前者是「保留了托管行、可重试」的可操作失败。
+    """
+
+
 def remove_managed_repo(repo_key: str) -> dict | None:
     """删除仓库级托管行，返回被删除的记录（含 webhook_id）或 None；同时复位所有用户 is_join。
 
     R19.3.4: 删除仓库时清理 devops_agent_session 中的 token 字段。
+
+    Issue #5464：仓库级凭据（grape_t_repo_credentials）属于「托管身份」，解绑必须一起清。
+    顺序是**先清凭据、再删托管行**，且凭据清理失败直接 raise（fail-closed）：反过来
+    （先删行、凭据 best-effort）一旦中途失败就留下「托管行已删、rc 仍在」的分叉——
+    解绑接口此后一律 404，用户失去重试入口，重托管继续命中 source=rc 跳过邀请 → 403。
     """
     from src.kernel.repo_key import from_repo_key
+    # 0) 存在性校验前置、零副作用（复审 CS3-08）：没登记过的 repo_key 不得先清凭据，
+    #    否则调用方拿到 404「仓库未找到」时凭据其实已经不可逆地删了。
     try:
         with db_lock:
             c = _mg_db.cursor()
             c.execute("SELECT full_name, webhook_id FROM managed_repos WHERE repo_key=?", (repo_key,))
             row = c.fetchone()
-            if not row:
-                return None
+    except Exception as e:
+        log.warning(f"Remove managed repo precheck failed: {e}")
+        raise RepoPrecheckError(str(e)) from e
+    if not row:
+        return None
+    # 1) 先清仓库级凭据（bot+webhook 同行事务，CS3-08），跨库无法与 managed_repos 同事务
+    try:
+        from src.domains.insight import public as _insight_public
+        _insight_public.delete_repo_credentials(repo_key, ("bot", "webhook"))
+    except Exception as e:
+        log.warning(f"Remove repo credentials failed repo={repo_key}: {e}")
+        raise RepoCredentialCleanupError(str(e)) from e
+    # 2) 凭据已清干净，再删托管行
+    try:
+        with db_lock:
+            c = _mg_db.cursor()
             c.execute("DELETE FROM managed_repos WHERE repo_key=?", (repo_key,))
             c.execute("UPDATE user_repos SET is_join=0 WHERE repo_key=?", (repo_key,))
             # D101 方案三（T5）：解绑清理段删除——repo_gitcode_token/repo_github_token
@@ -3533,7 +3573,7 @@ def remove_managed_repo(repo_key: str) -> dict | None:
             return {"full_name": from_repo_key(repo_key), "webhook_id": row[1]}
     except Exception as e:
         log.warning(f"Remove managed repo failed: {e}")
-        return None
+        raise RepoManagedRowDeleteError(str(e)) from e
 
 def get_all_managed_repos() -> list[dict]:
     """Admin 用：获取所有托管记录（repo_key 带前缀，full_name 无前缀）"""

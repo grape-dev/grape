@@ -22,7 +22,8 @@
   "usage_retry": false,
   "device_known": true,
   "capabilities": {
-    "sandbox_installable": false
+    "sandbox_installable": false,
+    "session_resume": false
   },
   "usage": {
     "mode": "none"
