@@ -14317,7 +14317,7 @@ register_migration(
     post_check=_post_broadcast_enabled_column,
 )
 
-# ===== Issue #5462：Chat 会话插件持久化/消息溯源列（202612030001）=====
+# ===== Issue #5462：Chat 会话插件持久化/消息溯源列（202612040003）=====
 # chat_agent_session.plugins（会话默认插件）+ chat_messages.plugins（消息实际携带插件），
 # JSON 字符串数组、默认空。补列 SQL 住属主域 runtime/migrations，这里只做登记接线。
 from src.domains.runtime.migrations.chat_plugins_columns import (  # noqa: E402
@@ -14325,7 +14325,7 @@ from src.domains.runtime.migrations.chat_plugins_columns import (  # noqa: E402
     verify_chat_plugins_columns as _post_chat_plugins_columns,
 )
 register_migration(
-    version="202612030001",
+    version="202612040003",
     name="issue5462-chat-plugins-columns",
     kind="safe",
     domains=("runtime",),

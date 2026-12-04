@@ -1,12 +1,12 @@
 {
-  "files_scanned": 710,
+  "files_scanned": 896,
   "stats": {
-    "total": 30,
-    "bare": 30,
+    "total": 44,
+    "bare": 44,
     "converted": 0,
     "bare_by_host": {
-      "api": 25,
-      "kernel": 2,
+      "api": 38,
+      "kernel": 3,
       "mgmt": 3
     },
     "w1_scope": {
@@ -51,15 +51,15 @@
       }
     },
     "shared_scope": {
-      "total": 27,
-      "bare": 27,
+      "total": 41,
+      "bare": 41,
       "by_host": {
-        "api": 25,
-        "kernel": 2
+        "api": 38,
+        "kernel": 3
       }
     },
-    "tables": 15,
-    "bare_tables": 15,
+    "tables": 24,
+    "bare_tables": 24,
     "table_sites": {
       "agent_runtimes": 8,
       "agent_tasks": 2,
@@ -67,25 +67,86 @@
       "backend_agents": 4,
       "devops_pipeline_scene": 1,
       "engine_capabilities": 1,
+      "events": 2,
       "external_identities": 1,
+      "grape_t_a2a_dispatch_fingerprint": 1,
       "grape_t_external_identity_tombstones": 1,
-      "grape_t_repo_platforms": 1,
+      "grape_t_org_dispatch": 2,
+      "grape_t_org_dispatch_aggregate": 1,
+      "grape_t_org_dispatch_closure": 1,
+      "grape_t_org_dispatch_comment_outbox": 1,
+      "grape_t_org_dispatch_target": 1,
+      "grape_t_repo_platforms": 3,
       "grape_t_schema_migrations": 1,
       "gsb_provider_route": 2,
-      "meta": 3,
+      "issue": 1,
+      "managed_repos": 1,
+      "meta": 5,
       "runtime_credentials": 4,
       "skill": 1,
       "task_messages": 1
     },
     "classification": {
-      "auto": 3,
-      "manual_non_fetch": 27
+      "auto": 6,
+      "manual_non_fetch": 38
     }
   },
   "sites": [
     {
+      "file": "src/api/a2a_dispatch_idempotency.py",
+      "line": 285,
+      "func": "_find_fingerprint_duplicate_impl",
+      "host": "api",
+      "status": "bare",
+      "classification": "manual_non_fetch",
+      "tables": [
+        "events"
+      ],
+      "dynamic": false,
+      "sql": "SELECT seq, status, created_at, payload FROM events WHERE repo_key=? AND issue_id IN (?, ?) AND event_type='a2a_event' A"
+    },
+    {
+      "file": "src/api/a2a_dispatch_idempotency.py",
+      "line": 386,
+      "func": "_claim_dispatch_fingerprint_impl",
+      "host": "api",
+      "status": "bare",
+      "classification": "auto",
+      "tables": [
+        "grape_t_a2a_dispatch_fingerprint"
+      ],
+      "dynamic": false,
+      "sql": "SELECT event_seq, status, first_seen_at FROM grape_t_a2a_dispatch_fingerprint WHERE repo_key=? AND fingerprint=? LIMIT 1"
+    },
+    {
+      "file": "src/api/a2a_dispatch_idempotency.py",
+      "line": 408,
+      "func": "_claim_dispatch_fingerprint_impl",
+      "host": "api",
+      "status": "bare",
+      "classification": "auto",
+      "tables": [
+        "events"
+      ],
+      "dynamic": false,
+      "sql": "SELECT status FROM events WHERE seq=? AND repo_key=? LIMIT 1"
+    },
+    {
+      "file": "src/api/a2a_dispatch_idempotency.py",
+      "line": 566,
+      "func": "check_issue_closed",
+      "host": "api",
+      "status": "bare",
+      "classification": "auto",
+      "tables": [
+        "issue"
+      ],
+      "dynamic": false,
+      "sql": "SELECT status FROM issue WHERE repo_key=? AND issue_number=? LIMIT 1"
+    },
+    {
       "file": "src/api/db_setup.py",
-      "line": 1168,
+      "line": 1132,
       "func": "_copy_backend_to_runtime",
       "host": "api",
       "status": "bare",
@@ -98,7 +159,7 @@
     },
     {
       "file": "src/api/db_setup.py",
-      "line": 6505,
+      "line": 6792,
       "func": "_migrate_tables",
       "host": "api",
       "status": "bare",
@@ -111,7 +172,7 @@
     },
     {
       "file": "src/api/db_setup.py",
-      "line": 6508,
+      "line": 6795,
       "func": "_migrate_tables",
       "host": "api",
       "status": "bare",
@@ -124,7 +185,7 @@
     },
     {
       "file": "src/api/db_setup.py",
-      "line": 6510,
+      "line": 6797,
       "func": "_migrate_tables",
       "host": "api",
       "status": "bare",
@@ -137,7 +198,7 @@
     },
     {
       "file": "src/api/db_setup.py",
-      "line": 8337,
+      "line": 8744,
       "func": "_fn_strip_org_analysis_reserved_fields",
       "host": "api",
       "status": "bare",
@@ -150,7 +211,7 @@
     },
     {
       "file": "src/api/db_setup.py",
-      "line": 8393,
+      "line": 8800,
       "func": "_fn_seed_platform_bot",
       "host": "api",
       "status": "bare",
@@ -163,7 +224,7 @@
     },
     {
       "file": "src/api/db_setup.py",
-      "line": 8417,
+      "line": 8824,
       "func": "_fn_seed_platform_bot",
       "host": "api",
       "status": "bare",
@@ -176,7 +237,7 @@
     },
     {
       "file": "src/api/db_setup.py",
-      "line": 8430,
+      "line": 8837,
       "func": "_fn_seed_platform_bot",
       "host": "api",
       "status": "bare",
@@ -189,7 +250,7 @@
     },
     {
       "file": "src/api/db_setup.py",
-      "line": 8588,
+      "line": 8995,
       "func": "_fn_retire_vcs_platforms_hidden",
       "host": "api",
       "status": "bare",
@@ -202,7 +263,7 @@
     },
     {
       "file": "src/api/db_setup.py",
-      "line": 9069,
+      "line": 9476,
       "func": "_migration_646_backfill_uids",
       "host": "api",
       "status": "bare",
@@ -215,7 +276,7 @@
     },
     {
       "file": "src/api/db_setup.py",
-      "line": 9074,
+      "line": 9481,
       "func": "_migration_646_backfill_uids",
       "host": "api",
       "status": "bare",
@@ -228,7 +289,7 @@
     },
     {
       "file": "src/api/db_setup.py",
-      "line": 9077,
+      "line": 9484,
       "func": "_migration_646_backfill_uids",
       "host": "api",
       "status": "bare",
@@ -241,7 +302,7 @@
     },
     {
       "file": "src/api/db_setup.py",
-      "line": 9109,
+      "line": 9516,
       "func": "_migration_646_backfill_uids",
       "host": "api",
       "status": "bare",
@@ -254,7 +315,7 @@
     },
     {
       "file": "src/api/db_setup.py",
-      "line": 9128,
+      "line": 9535,
       "func": "_migration_646_backfill_uids",
       "host": "api",
       "status": "bare",
@@ -267,7 +328,7 @@
     },
     {
       "file": "src/api/db_setup.py",
-      "line": 9167,
+      "line": 9574,
       "func": "_migration_646_backfill_uids",
       "host": "api",
       "status": "bare",
@@ -281,7 +342,59 @@
     },
     {
       "file": "src/api/db_setup.py",
-      "line": 9433,
+      "line": 9800,
+      "func": "_meta",
+      "host": "api",
+      "status": "bare",
+      "classification": "manual_non_fetch",
+      "tables": [
+        "meta"
+      ],
+      "dynamic": false,
+      "sql": "SELECT value FROM meta WHERE key=?"
+    },
+    {
+      "file": "src/api/db_setup.py",
+      "line": 9803,
+      "func": "_fn_seed_platform_bot_from_meta",
+      "host": "api",
+      "status": "bare",
+      "classification": "manual_non_fetch",
+      "tables": [
+        "grape_t_repo_platforms"
+      ],
+      "dynamic": false,
+      "sql": "SELECT provider, bot_username, bot_token_enc FROM grape_t_repo_platforms"
+    },
+    {
+      "file": "src/api/db_setup.py",
+      "line": 9859,
+      "func": "_meta",
+      "host": "api",
+      "status": "bare",
+      "classification": "manual_non_fetch",
+      "tables": [
+        "meta"
+      ],
+      "dynamic": false,
+      "sql": "SELECT value FROM meta WHERE key=?"
+    },
+    {
+      "file": "src/api/db_setup.py",
+      "line": 9862,
+      "func": "_postcheck_seed_platform_bot_from_meta",
+      "host": "api",
+      "status": "bare",
+      "classification": "manual_non_fetch",
+      "tables": [
+        "grape_t_repo_platforms"
+      ],
+      "dynamic": false,
+      "sql": "SELECT provider, bot_username, bot_token_enc FROM grape_t_repo_platforms"
+    },
+    {
+      "file": "src/api/db_setup.py",
+      "line": 10092,
       "func": "_migration_868_backfill_session_uids",
       "host": "api",
       "status": "bare",
@@ -294,7 +407,7 @@
     },
     {
       "file": "src/api/db_setup.py",
-      "line": 9560,
+      "line": 10219,
       "func": "_migration_1011_backfill_rederive_engine_uids",
       "host": "api",
       "status": "bare",
@@ -307,7 +420,7 @@
     },
     {
       "file": "src/api/db_setup.py",
-      "line": 9567,
+      "line": 10226,
       "func": "_migration_1011_backfill_rederive_engine_uids",
       "host": "api",
       "status": "bare",
@@ -320,7 +433,7 @@
     },
     {
       "file": "src/api/db_setup.py",
-      "line": 9618,
+      "line": 10277,
       "func": "_backfill_missing_migration_reports",
       "host": "api",
       "status": "bare",
@@ -333,7 +446,7 @@
     },
     {
       "file": "src/api/db_setup.py",
-      "line": 10053,
+      "line": 10804,
       "func": "_migration_1208_backfill_scene_uids",
       "host": "api",
       "status": "bare",
@@ -346,7 +459,7 @@
     },
     {
       "file": "src/api/db_setup.py",
-      "line": 10095,
+      "line": 10846,
       "func": "_migration_1208_backfill_scene_uids",
       "host": "api",
       "status": "bare",
@@ -359,7 +472,7 @@
     },
     {
       "file": "src/api/db_setup.py",
-      "line": 10161,
+      "line": 10912,
       "func": "_migration_1208_backfill_derived_agent_tags",
       "host": "api",
       "status": "bare",
@@ -373,7 +486,7 @@
     },
     {
       "file": "src/api/db_setup.py",
-      "line": 10183,
+      "line": 10934,
       "func": "_migration_1208_backfill_derived_agent_tags",
       "host": "api",
       "status": "bare",
@@ -386,7 +499,7 @@
     },
     {
       "file": "src/api/db_setup.py",
-      "line": 10552,
+      "line": 11303,
       "func": "_fn_issue3054_tombstone_table",
       "host": "api",
       "status": "bare",
@@ -399,7 +512,7 @@
     },
     {
       "file": "src/api/db_setup.py",
-      "line": 10570,
+      "line": 11321,
       "func": "_fn_issue3054_tombstone_table",
       "host": "api",
       "status": "bare",
@@ -411,8 +524,74 @@
       "sql": "SELECT 1 FROM grape_t_external_identity_tombstones WHERE provider=? AND external_id=?"
     },
     {
+      "file": "src/api/db_setup.py",
+      "line": 11641,
+      "func": "_fn_org_dispatch_closure_revision",
+      "host": "api",
+      "status": "bare",
+      "classification": "manual_non_fetch",
+      "tables": [
+        "grape_t_org_dispatch",
+        "grape_t_org_dispatch_aggregate"
+      ],
+      "dynamic": false,
+      "sql": "SELECT a.dispatch_id, a.terminal_status, a.status, a.seq, a.comment_posted, a.issue_status, a.error, COALESCE(d.revision"
+    },
+    {
+      "file": "src/api/db_setup.py",
+      "line": 11674,
+      "func": "_post_org_dispatch_closure_revision",
+      "host": "api",
+      "status": "bare",
+      "classification": "manual_non_fetch",
+      "tables": [
+        "grape_t_org_dispatch"
+      ],
+      "dynamic": false,
+      "sql": "SELECT revision FROM grape_t_org_dispatch LIMIT 1"
+    },
+    {
+      "file": "src/api/db_setup.py",
+      "line": 11675,
+      "func": "_post_org_dispatch_closure_revision",
+      "host": "api",
+      "status": "bare",
+      "classification": "manual_non_fetch",
+      "tables": [
+        "grape_t_org_dispatch_target"
+      ],
+      "dynamic": false,
+      "sql": "SELECT revision FROM grape_t_org_dispatch_target LIMIT 1"
+    },
+    {
+      "file": "src/api/db_setup.py",
+      "line": 11676,
+      "func": "_post_org_dispatch_closure_revision",
+      "host": "api",
+      "status": "bare",
+      "classification": "manual_non_fetch",
+      "tables": [
+        "grape_t_org_dispatch_closure"
+      ],
+      "dynamic": false,
+      "sql": "SELECT revision FROM grape_t_org_dispatch_closure LIMIT 1"
+    },
+    {
+      "file": "src/api/db_setup.py",
+      "line": 11677,
+      "func": "_post_org_dispatch_closure_revision",
+      "host": "api",
+      "status": "bare",
+      "classification": "manual_non_fetch",
+      "tables": [
+        "grape_t_org_dispatch_comment_outbox"
+      ],
+      "dynamic": false,
+      "sql": "SELECT status FROM grape_t_org_dispatch_comment_outbox LIMIT 1"
+    },
+    {
       "file": "src/domains/mgmt/plugins/registry.py",
-      "line": 134,
+      "line": 217,
       "func": "install_plugin",
       "host": "mgmt",
       "status": "bare",
@@ -438,8 +617,8 @@
     },
     {
       "file": "src/domains/mgmt/routes/settings.py",
-      "line": 1919,
-      "func": "_runtime_desired_plugins",
+      "line": 2183,
+      "func": "_runtime_console_desired_plugins",
       "host": "mgmt",
       "status": "bare",
       "classification": "manual_non_fetch",
@@ -451,7 +630,7 @@
     },
     {
       "file": "src/kernel/gsb/route_config.py",
-      "line": 514,
+      "line": 523,
       "func": "_load_all",
       "host": "kernel",
       "status": "bare",
@@ -464,7 +643,7 @@
     },
     {
       "file": "src/kernel/gsb/route_config.py",
-      "line": 600,
+      "line": 609,
       "func": "set_route",
       "host": "kernel",
       "status": "bare",
@@ -474,6 +653,19 @@
       ],
       "dynamic": false,
       "sql": "SELECT version, timeout_ms FROM gsb_provider_route WHERE route_key=?"
+    },
+    {
+      "file": "src/kernel/repo_key.py",
+      "line": 187,
+      "func": "_managed_repo_keys_ci",
+      "host": "kernel",
+      "status": "bare",
+      "classification": "manual_non_fetch",
+      "tables": [
+        "managed_repos"
+      ],
+      "dynamic": false,
+      "sql": "SELECT repo_key FROM managed_repos WHERE LOWER(repo_key)=LOWER(?)"
     }
   ]
 }

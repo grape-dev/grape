@@ -5943,7 +5943,7 @@ _CHAT_SESSION_LEGACY_COLUMNS = (
     ("runtime_session_id", "TEXT DEFAULT ''"),
     # Issue #868 (T10)：engine_uid 双读列（runtime_id 的 uid 引用）；新库走迁移 202611030005
     ("engine_uid", "VARCHAR(36) DEFAULT NULL"),
-    # Issue #5462：会话默认插件（JSON 字符串数组）；迁移 202612030001
+    # Issue #5462：会话默认插件（JSON 字符串数组）；迁移 202612040003
     ("plugins", "TEXT DEFAULT ''"),
 )
 _REPO_IM_LEGACY_COLUMNS = (

@@ -1,4 +1,4 @@
-"""chat_agent_session / chat_messages 插件选择列（迁移 202612030001，Issue #5462）。
+"""chat_agent_session / chat_messages 插件选择列（迁移 202612040003，Issue #5462）。
 
 Chat 会话的插件选择从「双源平铺多选 + 内存暂存」升级为可持久化会话默认、
 可按消息溯源：
@@ -21,7 +21,7 @@ TABLE_COLUMNS = (
     ("chat_messages", "plugins", "TEXT DEFAULT ''"),
 )
 
-MIGRATION_VERSION = "202612030001"
+MIGRATION_VERSION = "202612040003"
 MIGRATION_NAME = "issue5462-chat-plugins-columns"
 
 

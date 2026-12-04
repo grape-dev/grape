@@ -159,7 +159,12 @@ def trace_origin_resolver(db, db_lock):
                     "SELECT seq, payload FROM events WHERE seq IN ({})".format(
                         ",".join("?" * len(seqs))),
                     tuple(seqs))
-                payloads = {int(r[0]): r[1] for r in c.fetchall()}
+                payloads = {}
+                while True:
+                    _row = c.fetchone()
+                    if not _row:
+                        break
+                    payloads[int(_row[0])] = _row[1]
                 origins, task_ids = {}, {}
                 for seq, rp in payloads.items():
                     pl = _payload_dict(rp)
@@ -179,8 +184,13 @@ def trace_origin_resolver(db, db_lock):
                         "SELECT id, event_seq FROM agent_tasks WHERE id IN ({})".format(
                             ",".join("?" * len(ids))),
                         tuple(ids))
-                    by_task = {str(r[0]): int(r[1]) for r in c.fetchall()
-                               if r[1] is not None}
+                    by_task = {}
+                    while True:
+                        _row = c.fetchone()
+                        if not _row:
+                            break
+                        if _row[1] is not None:
+                            by_task[str(_row[0])] = int(_row[1])
                     for seq, tid in task_ids.items():
                         if by_task.get(tid):
                             origins[seq] = by_task[tid]

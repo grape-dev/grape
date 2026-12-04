@@ -1,8 +1,8 @@
 {
- "generated_at": "2026-12-03",
+ "generated_at": "2026-12-04",
  "source": "src/api/db_setup.py",
  "note": "已发布迁移的 版本号→名字 快照。规则：已在此快照中的版本号不得改名/改号；新迁移号必须大于 max_version。刷新需在发布评审时执行并单独提交。",
- "max_version": "202612020002",
+ "max_version": "202612040003",
  "versions": {
   "202611020001": "create-patrol-findings-table",
   "202611020002": "rebuild-patrol-findings-unique-with-issue-id",
@@ -198,7 +198,15 @@
   "202611280003": "ensure-a2a-dispatch-fingerprint-table",
   "202611280004": "issue4913-run-id-registry-table",
   "202611280008": "issue5326-broadcast-enabled-column",
+  "202611300010": "track-obs-tables",
+  "202611300011": "track-node-kind-column",
+  "202611300012": "track-column-comments",
+  "202611300013": "track-rename-uuid",
   "202612020001": "platform-webhook-declaration-columns",
-  "202612020002": "platform-bot-single-source-backfill"
+  "202612020002": "platform-bot-single-source-backfill",
+  "202612030001": "issue5370-codearts-tasks-metrics-columns",
+  "202612040001": "issue5490-desired-plugins-and-install-queue",
+  "202612040002": "issue5509-plugin-registry-scope",
+  "202612040003": "issue5462-chat-plugins-columns"
  }
 }
