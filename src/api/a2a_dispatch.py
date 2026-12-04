@@ -1222,6 +1222,24 @@ def run_a2a_dispatch(repo_key: str, seq: int, agent_name: str, evt: dict,
             # Issue #653：场景解析失败曾是静默回退「default」的旁路（节点查不到 → 全局池），必须留痕
             log.warning(f"A2A: get_issue_scene failed for repo={repo_key} "
                         f"issue=#{issue_number}: {_se653}")
+    # Issue #5999：legacy 兜底路径解析场景节点 Soul。soul-only 节点不得把 agent_type
+    # 当作技能名继续物化（否则会触发官方技能回退），skill 保持空串。
+    _a2a_soul = str(evt.get("_soul") or "").strip() if isinstance(evt, dict) else ""
+    if _a2a_scene and issue_number and not _a2a_soul:
+        try:
+            from src.domains.runtime.pipeline.event_pipeline import (
+                resolve_soul_from_pipeline, resolve_soul_name_from_pipeline)
+            _a2a_soul = resolve_soul_from_pipeline(
+                repo_key, agent_name, scene_id=_a2a_scene, user_id=_a2a_scene_uid)
+            if _a2a_soul:
+                _name = resolve_soul_name_from_pipeline(
+                    repo_key, agent_name, scene_id=_a2a_scene, user_id=_a2a_scene_uid)
+                if isinstance(evt, dict):
+                    evt["_soul"] = _a2a_soul
+                    evt["_soul_name"] = _name
+        except Exception as _soul_e:
+            log.warning(f"A2A: resolve scene soul failed seq={seq}: {_soul_e}")
+    _a2a_effective_skill = skill_name if (skill_name or _a2a_soul) else agent_name
     # Issue #2791（评审 P1）：legacy 兜底路径（非 plugin / plugin 事件驱动异常回退）
     # 同样「定向优先」——命中即锁定 `engine_config.runtime_id`，不跑 pick_engine、
     # 也不过场景池门（场景池全灭也不否定派发）；未命中才落到既有池选择。
@@ -1429,7 +1447,7 @@ def run_a2a_dispatch(repo_key: str, seq: int, agent_name: str, evt: dict,
                 pass
             return {"status": "failed", "seq": seq, "agent": agent_name, "error": _err541}
         _enq_args = (
-            repo_key, seq, agent_name, _be, skill_name or agent_name, evt,
+            repo_key, seq, agent_name, _be, _a2a_effective_skill, evt,
             skill_id, skill_path or "", engine_id,
             _issue_ref,
         )
@@ -1542,7 +1560,7 @@ def run_a2a_dispatch(repo_key: str, seq: int, agent_name: str, evt: dict,
                        if (_directive and _directive.get("hit"))
                        else _a2a_pool_src)
         _a2a_task_id = _create_direct_task(repo_key, seq, agent_name, _be,
-                            skill_name or agent_name, skill_path or "",
+                            _a2a_effective_skill, skill_path or "",
                             engine_id, evt, _issue_id, skill_id=skill_id,
                             pool_engine_source=_direct_src)
         # Issue #3201：守门命中时 _create_direct_task 返回空串——不得继续 start_direct_agent
@@ -1560,13 +1578,13 @@ def run_a2a_dispatch(repo_key: str, seq: int, agent_name: str, evt: dict,
                          f"(reason=already_taken_over)")
             return _res
         start_direct_agent(_execute_agent, (
-            repo_key, seq, agent_name, _be, skill_name or agent_name, evt, engine_id, _a2a_task_id,
+            repo_key, seq, agent_name, _be, _a2a_effective_skill, evt, engine_id, _a2a_task_id,
         ), name=f"a2a-{agent_name}-{seq}")
         log.info(f"A2A: started agent execution for {agent_name} (direct, engine={engine_id})")
     else:
         from src.domains.runtime.pipeline.event_pipeline import _enqueue_pipeline_task
         _remote_task_id = _enqueue_pipeline_task(repo_key, seq, agent_name, _be,
-                               skill_name or agent_name, evt,
+                               _a2a_effective_skill, evt,
                                skill_id, skill_path, engine_id,
                                _issue_ref,
                                user_id=_a2a_scene_uid,

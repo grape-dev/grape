@@ -5758,8 +5758,36 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
             except Exception as _oe:
                 log.warning(f"A2A: issue scene skill override failed: {_oe}")
 
+        # Issue #5999：场景节点 Soul 解析——soul-only 节点必须清空 session/默认技能，
+        # 且不再走 legacy 默认技能回退（否则会按 agent_type 静默装上官方技能）。
+        _a2a_soul = ""
+        _a2a_soul_name = ""
+        if issue_number and _a2a_issue_scene:
+            try:
+                from src.domains.runtime.pipeline.event_pipeline import (
+                    resolve_skill_from_pipeline as _rsp_soul,
+                    resolve_soul_from_pipeline as _rsoul,
+                    resolve_soul_name_from_pipeline as _rsoul_name)
+                _node_skill = (_rsp_soul(repo_key, agent_name, scene_id=_a2a_issue_scene,
+                                         user_id=_a2a_issue_uid) or "").strip()
+                _a2a_soul = _rsoul(repo_key, agent_name, scene_id=_a2a_issue_scene,
+                                   user_id=_a2a_issue_uid)
+                if _a2a_soul and not _node_skill:
+                    _a2a_soul_name = _rsoul_name(repo_key, agent_name,
+                                                 scene_id=_a2a_issue_scene,
+                                                 user_id=_a2a_issue_uid)
+                    skill_name = ""
+                    skill_id = 0
+                    skill_path = ""
+                    evt["_soul"] = _a2a_soul
+                    evt["_soul_name"] = _a2a_soul_name
+                    log.info(f"A2A: soul-only node override agent={agent_name} "
+                             f"(scene={_a2a_issue_scene}, soul_len={len(_a2a_soul)})")
+            except Exception as _soul_e:
+                log.warning(f"A2A: scene soul override failed: {_soul_e}")
+
         # 回退：DB 未配置 skill 时从 pipelines.json (plugin) 或 agent-skill-mapping.json (legacy) 获取默认 skill
-        if not skill_name:
+        if not skill_name and not evt.get("_soul"):
             # Plugin mode: try pipelines.json first
             try:
                 from src.domains.runtime.pipeline.event_pipeline import is_plugin_mode, resolve_skill_from_pipeline

@@ -3770,6 +3770,17 @@ def _materialize_worker_skill(task: dict, env: dict, prompt: str, skill_dir: str
     物化成功路径不受影响。
     """
     from src.domains.runtime.engine.skill_materialize import write_skill_fallback
+    # Issue #5999：soul-only 节点显式跳过技能物化与 #617 agent_type 回退——
+    # 空技能名若继续走物化回退，会把官方 coding-cli/qa-cli 静默装进沙箱，
+    # 「不选技能」语义被破坏。task.skill 保持空串，仅留证据日志。
+    if (not str(task.get("skill") or "").strip()
+            and str(env.get("GRAPE_SOUL_NODE") or "") == "1"):
+        log.info(f"soul_node_skip_materialize task={task.get('id') or '-'} "
+                 f"agent={task.get('agent_type') or '-'} "
+                 f"soul_hash={env.get('GRAPE_SOUL_HASH') or '-'} "
+                 f"reason=node has soul but no skill")
+        task["_skill_materialize_meta"] = {}
+        return prompt
     try:
         # Issue #564：技能物化降级/回退的 prompt 降级说明（追加在 prompt 尾部，Agent 可见）
         _skill_notes = []

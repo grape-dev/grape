@@ -564,10 +564,17 @@ def _execute_agent_inner(repo_key: str, seq: int, agent_type: str,
             prompt = _reused_prompt
             log.info(f"Exec agent: reuse enqueued task prompt ({len(prompt)} chars, task={task_id}), skip rebuild")
         else:
-            # Issue #5276：重建 prompt 前按 repo_key 探测真实 QA 门禁脚本。
+# Issue #5276：重建 prompt 前按 repo_key 探测真实 QA 门禁脚本。
             _inject_qa_gate_script_probe(evt, repo_key, agent_type)
-            prompt = build_devops_agent_prompt(evt, [], "", [skill_name] if skill_name else [agent_type],
-                                  skill_path=evt.get("_skill_path", ""), runtime_id=runtime_id, agent_type=agent_type)
+            # Issue #5999：soul-only 任务不把 agent_type 当技能名，也不产出 Skill 段。
+            _soul_text = str(evt.get("_soul") or "").strip()
+            _soul_name = str(evt.get("_soul_name") or "").strip()
+            _skills_arg = ([skill_name] if skill_name
+                           else ([] if _soul_text else [agent_type]))
+            prompt = build_devops_agent_prompt(
+                evt, [], "", _skills_arg,
+                skill_path=evt.get("_skill_path", ""), runtime_id=runtime_id,
+                agent_type=agent_type, soul=_soul_text, soul_name=_soul_name)
     except Exception as e:
         log.warning(f"Exec agent: prompt build failed: {e}")
         _prompt_skip_iid = evt.get("issue_id", "") or evt.get("payload", {}).get("issue_number", "")

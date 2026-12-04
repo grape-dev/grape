@@ -573,7 +573,12 @@ def list_scenes_with_pipeline(user: dict = Depends(get_current_user_or_api_key),
         for n in (cfg.get("nodes") or []):
             _sk = n.get("skill", "")
             if not _sk:
-                n["skill_display_name"] = ""
+                # Issue #5999：soul-only 节点展示 soul_name（缺省「自定义 Soul」），
+                # 保留 skill=""/skill_id=0，不伪造技能名。
+                if _node_soul(n):
+                    n["skill_display_name"] = _node_soul_name(n) or SOUL_DEFAULT_DISPLAY
+                else:
+                    n["skill_display_name"] = ""
                 continue
             _sid = n.get("skill_id") or 0
             n["skill_display_name"] = resolve_node_skill_display(
@@ -3240,11 +3245,36 @@ def list_plugins_for_agent(agent_type: str, user: dict = Depends(get_current_use
     return {"plugins": plugins, "total": len(plugins)}
 
 
+# Issue #5999：场景节点 Soul 注入——skill 或 soul 至少其一即可启动场景。
+SOUL_MAX_LEN = 20000
+SOUL_DEFAULT_DISPLAY = "自定义 Soul"
+
+
+def _node_soul(node) -> str:
+    """节点 Soul 正文（trim 后）；非 dict/非字符串/空白一律视为未配置。"""
+    if not isinstance(node, dict):
+        return ""
+    raw = node.get("soul")
+    return str(raw).strip() if isinstance(raw, str) else ""
+
+
+def _node_soul_name(node) -> str:
+    """节点 Soul 展示名（trim 后）；缺省回落节点 tag/id。"""
+    if not isinstance(node, dict):
+        return ""
+    raw = node.get("soul_name")
+    name = str(raw).strip() if isinstance(raw, str) else ""
+    return name or str(node.get("tag") or node.get("id") or "").strip()
+
+
 class SceneNodeInput(BaseModel):
     id: str
     tag: str = ""
     skill: str = ""
     skill_id: int = 0  # Issue #979：权威技能标识（三档同名派发锁定）；0=仅名字（老场景，派发按名降级）
+    # Issue #5999：自定义 Soul（人格 + 任务指令 + 输出偏好），≤20000 字符；skill 或 soul 至少其一。
+    soul: str = ""
+    soul_name: str = ""
     skill_pending: str = ""  # Issue #1844：复制时技能 scope 校验不通过，保留原名待重选
     mode: str = "emit"
     next: str = "done"
@@ -3314,6 +3344,37 @@ def _validate_scene_node_roles(nodes: list):
                 "code": 400,
                 "message": f"节点角色非法：'{_id}'（节点 id 必须为角色名），"
                            f"合法角色：{', '.join(sorted(_roles))}"})
+
+def _validate_scene_nodes(nodes: list, *, require_configured: bool = True):
+    """Issue #5999：场景节点 Soul 校验（创建/更新/复制共用同一口径）。
+
+    三个不变式：
+    1. enabled 节点必须 skill（trim 非空）或 soul（trim 非空）至少其一；
+    2. soul 长度 ≤ SOUL_MAX_LEN（20000），超限 400 并给出当前字数与上限；
+    3. soul 为空串/全空白视为未配置，不参与判定。
+
+    ``require_configured=False`` 用于复制路径：历史场景在复制清洗（个人技能剥离）
+    后可能出现「skill 与 soul 皆空」的节点，复制不应因存量脏数据整体失败；
+    长度上限仍按同一口径校验。
+    """
+    for node in nodes or []:
+        if not isinstance(node, dict):
+            continue
+        tag = str(node.get("tag") or node.get("id") or "").strip()
+        enabled = node.get("enabled", True) is not False
+        raw_soul = node.get("soul")
+        if isinstance(raw_soul, str) and len(raw_soul) > SOUL_MAX_LEN:
+            raise HTTPException(status_code=400, detail={
+                "code": 400,
+                "message": (f"节点 {tag} 的 Soul 超长：当前 {len(raw_soul)} 字符，"
+                            f"上限 {SOUL_MAX_LEN} 字符")})
+        if not enabled or not require_configured:
+            continue
+        skill = str(node.get("skill") or "").strip()
+        if not skill and not _node_soul(node):
+            raise HTTPException(status_code=400, detail={
+                "code": 400,
+                "message": f"节点 {tag} 未配置技能或 Soul"})
 
 def _validate_scene_node_artifacts(nodes: list):
     """Issue #4362：artifacts 声明保存端校验——同 required/optional 组内重复 key → 400。
@@ -3701,6 +3762,7 @@ def create_scene(body: CreateSceneRequest, user: dict = Depends(require_org_memb
 
     # 校验 engine_runtime_ids：scope=repo 的引擎必须属于当前仓库，且 tag 必须包含节点标签
     _validate_scene_node_roles(nodes_json := [n.model_dump() for n in body.nodes])
+    _validate_scene_nodes(nodes_json)  # Issue #5999：skill 或 soul 至少其一 / soul ≤20000
     _validate_scene_node_artifacts(nodes_json)  # Issue #4362：artifacts 声明严格校验（重复 key 400）
     _validate_scene_engine_ids(nodes_json, repo_key, user.get("username") or "",
                                    user.get("org_id") or "")
@@ -3725,12 +3787,14 @@ def create_scene(body: CreateSceneRequest, user: dict = Depends(require_org_memb
                              operator_id=_operator_id)
     _audit_scene_user_skill_bindings(nodes_json, repo_key, scene_id, user, request)
 
-    # PR 订阅开启时校验：QA 节点必须启用且有 skill
+    # PR 订阅开启时校验：QA 节点必须启用且 configured（skill 或 soul 至少其一）
     if body.pr_subscription_enabled:
         qa_node = next((n for n in body.nodes if n.tag == "qa"), None)
-        if not qa_node or not qa_node.enabled or not qa_node.skill:
+        _qa_ok = bool(qa_node) and qa_node.enabled and bool(
+            str(qa_node.skill or "").strip() or str(qa_node.soul or "").strip())
+        if not _qa_ok:
             raise HTTPException(status_code=400, detail={
-                "code": 400, "message": "开启 PR 订阅需要先配置 QA Agent 并启用技能"})
+                "code": 400, "message": "开启 PR 订阅需要先配置 QA Agent 并启用技能或 Soul"})
 
     try:
         db_id = create_custom_scene(
@@ -3964,6 +4028,10 @@ def copy_scene(scene_id: str, body: CopySceneRequest | None = None,
         cleared_skills.append({"node_id": _tag, "skill": _orig_skill,
                                "owner": _v.get("owner_id") or ""})
 
+    # Issue #5999：复制随 nodes 原样带走 soul/soul_name；长度口径与保存一致，
+    # 但不对存量场景强制「skill 或 soul 至少其一」（复制清洗可能剥离个人技能）。
+    _validate_scene_nodes(nodes, require_configured=False)
+
     work_branch = source_opts.get("work_branch") or "main"
     redacted_fields, custom_fields = [], []
     for f in (source_opts.get("custom_fields") or []):
@@ -4006,13 +4074,14 @@ def copy_scene(scene_id: str, body: CopySceneRequest | None = None,
             continue
         linked_repos.append(_item)
 
-    # PR 订阅：QA 节点不满足「启用 + 有技能」→ 降级为 0（否则后续保存/派发不成立）
+    # PR 订阅：QA 节点不满足「启用 + skill/soul 至少其一」→ 降级为 0（否则后续保存/派发不成立）
     pr_sub = int(existing.get("pr_subscription_enabled") or 0)
     pr_disabled = False
     if pr_sub:
         _qa = next((n for n in nodes if isinstance(n, dict)
                     and (n.get("id") == "qa" or n.get("tag") == "qa")), None)
-        if not _qa or _qa.get("enabled") is False or not (_qa.get("skill") or ""):
+        if not _qa or _qa.get("enabled") is False or not (
+                str(_qa.get("skill") or "").strip() or _node_soul(_qa)):
             pr_sub = 0
             pr_disabled = True
 
@@ -4179,6 +4248,7 @@ def update_scene(scene_id: str, body: UpdateSceneRequest, user: dict = Depends(r
     nodes_json = [n.model_dump() for n in body.nodes]
     # Issue #955：节点 id 角色枚举校验（非法角色 400）
     _validate_scene_node_roles(nodes_json)
+    _validate_scene_nodes(nodes_json)  # Issue #5999：skill 或 soul 至少其一 / soul ≤20000
     _validate_scene_node_artifacts(nodes_json)  # Issue #4362：artifacts 声明严格校验（重复 key 400）
     if repo_key:
         _validate_scene_engine_ids(nodes_json, repo_key, user.get("username") or "",
@@ -4222,12 +4292,15 @@ def update_scene(scene_id: str, body: UpdateSceneRequest, user: dict = Depends(r
         if qa_node:
             _qa_enabled = _scene_node_field(qa_node, "enabled", True)
             _qa_skill = _scene_node_field(qa_node, "skill", "")
+            _qa_soul = _scene_node_field(qa_node, "soul", "")
         else:
             _qa_enabled = False
             _qa_skill = ""
-        if not _qa_enabled or not _qa_skill:
+            _qa_soul = ""
+        if not _qa_enabled or not (str(_qa_skill or "").strip()
+                                   or str(_qa_soul or "").strip()):
             raise HTTPException(status_code=400, detail={
-                "code": 400, "message": "开启 PR 订阅需要先配置 QA Agent 并启用技能"})
+                "code": 400, "message": "开启 PR 订阅需要先配置 QA Agent 并启用技能或 Soul"})
 
     # body.nodes 为空时不覆盖已有 nodes（只更新 pr_subscription_enabled 等字段）
     _update_nodes = nodes_json if body.nodes else existing.get("nodes", [])
@@ -5015,6 +5088,7 @@ def set_scene_node_skill(scene_id: str, node_id: str, body: SceneNodeSkillBody,
 
     # 与保存同源的三条校验（角色枚举 / 引擎归属 / repo 场景不得引用 user 技能）
     _validate_scene_node_roles(nodes)
+    _validate_scene_nodes(nodes)  # Issue #5999：skill 或 soul 至少其一
     try:
         _validate_scene_engine_ids(nodes, repo_key, user.get("username") or "",
                                    user.get("org_id") or "")
