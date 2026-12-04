@@ -88,6 +88,42 @@ def _unescape_double_quoted(segment: str) -> str:
     return "".join(out)
 
 
+def _starts_inside_quote(
+    text: str, pos: int, skip_ranges: list[tuple[int, int]]
+) -> bool:
+    """``text[pos]`` 是否落在引号区间内（跳过已解析的 heredoc 正文区间）。
+
+    引号内的 ``<<`` 是数据（如 ``printf 'cat <<EOF' > f``），不能当作 heredoc
+    opener；未闭合引号保守视为其后的文本都在引号内。heredoc 正文里的零散引号
+    不属于命令语法，按 ``skip_ranges`` 跳过，避免影响后续真实 opener 判定。
+    """
+    i = 0
+    n = len(text)
+    while i < pos:
+        skipped = False
+        for start, end in skip_ranges:
+            if start <= i < end:
+                i = end
+                skipped = True
+                break
+        if skipped:
+            continue
+        ch = text[i]
+        if ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if ch in "'\"":
+            end = _quoted_span_end(text, i)
+            if end == -1:
+                return True
+            if pos <= end:
+                return True
+            i = end + 1
+            continue
+        i += 1
+    return False
+
+
 def _heredoc_blocks(text: str):
     """逐个产出 heredoc 正文区间 ``(body_start, body_end, closed)``。
 
@@ -103,6 +139,11 @@ def _heredoc_blocks(text: str):
         # 正文里的伪定界符（如 heredoc 内容中的 `<<FAKE`）不是新的 heredoc：
         # 若 opener 落在已解析的正文区间内，跳过，避免其结束行把真实命令吞掉。
         if any(start <= m.start() < end for start, end in consumed):
+            continue
+        # 引号数据里的 `<<word`（如 `printf 'cat <<EOF' > f`）是字面量，不是
+        # heredoc opener；否则未闭合尾部剥离会从该点掩到文本末尾，吞掉其后的
+        # 真实长驻命令。
+        if _starts_inside_quote(text, m.start(), consumed):
             continue
         delim = m.group("delim")
         nl = text.find("\n", m.end())

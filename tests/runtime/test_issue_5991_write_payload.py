@@ -135,6 +135,19 @@ class TestCommandForProcessScan:
         )
         assert extract_write_targets(cmd) == ["/tmp/game.py"]
 
+    def test_quoted_fake_opener_does_not_swallow_following_command(self):
+        # 引号数据里的 `<<EOF` 是字面量，不是 heredoc opener；否则未闭合尾部
+        # 剥离会从该点掩到末尾，吞掉其后另起一行的真实长驻命令。
+        cases = (
+            ("printf 'cat <<EOF' > README.md\nnpm run build", "npm run build"),
+            ('echo "see <<EOF syntax" > /tmp/doc.txt\npytest -q', "pytest -q"),
+        )
+        for cmd, real in cases:
+            scanned = command_for_process_scan(cmd)
+            assert real in scanned, (cmd, scanned)
+        assert extract_write_targets(cases[0][0]) == ["README.md"]
+        assert extract_write_targets(cases[1][0]) == ["/tmp/doc.txt"]
+
 
 # ── 长驻进程识别：写正文不误报，真实命令不回退 ─────────────────────────
 
@@ -193,6 +206,16 @@ class TestLongRunningHint:
         )
         snap = _snapshot([_msg(1, "bash", json.dumps({"command": cmd}))])
         assert snap["effective_progress"]["long_running_hint"] is True
+
+    def test_quoted_fake_opener_keeps_following_command_hint(self):
+        # 引号数据里的 `<<EOF` 不得触发未闭合尾部剥离而吞掉后续真实命令。
+        for cmd, real in (
+            ("printf 'cat <<EOF' > README.md\nnpm run build", "npm run build"),
+            ('echo "see <<EOF syntax" > /tmp/doc.txt\npytest -q', "pytest -q"),
+        ):
+            assert real in command_for_process_scan(cmd)
+            snap = _snapshot([_msg(1, "bash", json.dumps({"command": cmd}))])
+            assert snap["effective_progress"]["long_running_hint"] is True, cmd
 
 
 # ── 用户可见写入路径：目标路径解析 + 长驻扫描均接受 ─────────────────────
