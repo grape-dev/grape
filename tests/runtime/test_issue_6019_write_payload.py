@@ -165,6 +165,29 @@ class TestCommandForProcessScan:
         ):
             assert command_for_process_scan(cmd) == cmd, cmd
 
+    def test_interpreter_heredoc_body_kept_for_scan(self):
+        # 回归 P1：heredoc 正文是解释器执行的脚本，不是写入数据，必须保留。
+        cases = (
+            "bash <<'EOF' > /tmp/run.log\nnpm install\nEOF",
+            "sh <<'EOF' > /tmp/run.log\npytest -q\nEOF",
+            "bash <<'EOF' 2>&1 | tee /tmp/run.log\nnpm install\nEOF",
+            "cat <<'EOF' | bash\nnpm install\nEOF",
+        )
+        for cmd in cases:
+            assert "npm install" in command_for_process_scan(cmd) or \
+                "pytest -q" in command_for_process_scan(cmd), cmd
+
+    def test_write_body_masked_but_following_command_kept(self):
+        cmd = (
+            "cat > src/game.js <<'EOF'\n"
+            "function newGame() { this.reStart(); }\n"
+            "EOF\n"
+            "pytest -q"
+        )
+        scanned = command_for_process_scan(cmd)
+        assert "newGame" not in scanned
+        assert "pytest -q" in scanned
+
 
 # ── 反馈提交：引用同一段代码文本也不误拦 ─────────────────────────────
 
@@ -176,7 +199,21 @@ class TestFeedbackSubmit:
         )
         assert extract_write_targets(cmd) == []
         assert is_file_write_command(cmd) is False
-        assert command_for_process_scan(cmd) == cmd
+        # --json 值是数据：正文中的代码文本不进扫描，不得置位长驻 hint。
+        scanned = command_for_process_scan(cmd)
+        for token in ("newGame", "reStart", "src/game.js"):
+            assert token not in scanned
+        snap = _snapshot([_msg(1, "bash", json.dumps({"command": cmd}))])
+        assert snap["effective_progress"]["long_running_hint"] is False
+
+    def test_feedback_json_with_long_running_words_not_hinted(self):
+        # 反馈正文引用 test/build/npm install 等字样仍是数据，不置位长驻 hint。
+        cmd = (
+            "grape git-repo issues comments create --owner o --repo r --number 1 "
+            "--json '{\"body\": \"pytest、npm install、npm run build 都在写文件正文里\"}'"
+        )
+        snap = _snapshot([_msg(1, "bash", json.dumps({"command": cmd}))])
+        assert snap["effective_progress"]["long_running_hint"] is False
 
     def test_feedback_heredoc_referencing_code_not_scanned(self):
         # 反馈用 heredoc 提交正文（含代码片段）时，正文是数据。
@@ -241,6 +278,18 @@ class TestLongRunningHint:
         snap = _snapshot([_msg(1, "bash", "pytest -q")])
         assert snap["effective_progress"]["long_running_hint"] is True
 
+    def test_interpreter_heredoc_with_redirect_still_detected(self):
+        # 回归 P1：bash/sh heredoc + 重定向/tee、cat heredoc|bash 都是真实执行。
+        cases = (
+            "bash <<'EOF' > /tmp/run.log\nnpm install\nEOF",
+            "sh <<'EOF' > /tmp/run.log\npytest -q\nEOF",
+            "bash <<'EOF' 2>&1 | tee /tmp/run.log\nnpm install\nEOF",
+            "cat <<'EOF' | bash\nnpm install\nEOF",
+        )
+        for cmd in cases:
+            snap = _snapshot([_msg(1, "bash", json.dumps({"command": cmd}))])
+            assert snap["effective_progress"]["long_running_hint"] is True, cmd
+
 
 # ── 用户可见写入路径：目标路径解析成功 + 长驻扫描不置位 ────────────────
 
@@ -269,3 +318,20 @@ class TestUserVisibleWriteAcceptance:
     def test_extract_write_targets_unchanged(self):
         cmd = "cat > src/game.js <<'EOF'\nnewGame();\nEOF"
         assert extract_write_targets(cmd) == ["src/game.js"]
+
+
+# ── 仓内真实消费方：command_audit（extract_write_targets 唯一运行时接线）──
+
+class TestCommandAuditConsumer:
+    def test_audit_command_heredoc_js_write_target(self, monkeypatch):
+        from src.domains.runtime.agents import command_audit as ca
+        monkeypatch.setenv("GRAPE_COMMAND_PATH_AUDIT", "1")
+        cmd = (
+            "cat >> src/game.js <<'EOF'\n"
+            "class Game { newGame() { this.reStart(); } }\n"
+            "EOF"
+        )
+        info = ca.audit_command(cmd)
+        assert info["enabled"] is True
+        assert info["targets"] == ["src/game.js"]
+        assert info["protected"] == []

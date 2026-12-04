@@ -31,9 +31,12 @@
    - 管道/串联段首命令命中 `tee/dd/cp/mv/install`；
    - `cat/tee/dd` + heredoc 且无重定向。
 2. `command_for_process_scan(command)`：
-   - 非写文件型调用原样返回；
-   - 写文件型调用剥离闭合/未闭合 heredoc 正文与 echo/printf/cat/tee/sed 引号数据，
-     保留命令主体、目标路径与重定向；
+   - 数据型 CLI 参数（`--json '...'` 等）的引号值始终掩码，不计入长驻扫描；
+   - 非写文件型调用其余内容原样返回；
+   - 写文件型调用仅剥离「作为写入数据」的闭合/未闭合 heredoc 正文与
+     echo/printf/cat/tee/sed 引号数据，保留命令主体、目标路径与重定向；
+   - heredoc 消费命令是解释器（`bash`/`sh`/`python`/`node` 等），或管道下游是
+     解释器（`cat <<EOF | bash`）时，正文是被执行脚本，保留参与长驻扫描；
    - 多 heredoc（`cat <<A <<B`）正文按 opener 顺序依次消费，正文内与后续定界符
      同名的行不会导致提前收尾。
 3. `stall_observe._tool_use_scan_blob`：写文件工具精确名匹配只保留工具名；bash
@@ -45,6 +48,8 @@
 - [ ] `cat >> file`、`tee`、`printf` 写文件载荷不被误拦。
 - [ ] 反馈提交命令引用同一段代码文本不被误拦。
 - [ ] `npm run dev`、`node server.js`、`pytest`、`npm install` 等真实命令识别不减弱。
+- [ ] `bash/sh <<EOF`（含重定向、`| tee`）、`cat <<EOF | bash` 等解释器消费的
+      heredoc 仍识别为长驻命令，不因掩码过度漏判。
 - [ ] 既有 `command_paths` / `command_audit` / `stall_observe` 测试全绿。
 
 ## Risks & Mitigations
