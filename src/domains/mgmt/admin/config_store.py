@@ -657,6 +657,17 @@ def _global_bot_token_swap_wrapper(provider: str, old_token: str, new_token: str
     except Exception as e:
         log.warning(f"global_bot_token_swap: failed for {provider}: {e}")
 
+class WebhookDialectUnresolved(RuntimeError):
+    """平台 webhook 方言无法解析（CS3-08 fail-closed）。
+
+    换发流程必须先知道该平台是 owner 模式（`github_web`，验签密钥恒为平台随机值）
+    还是 path A（hook 密码=bot token）才能决定写什么 secret。判不出来时**不得**
+    回落 `new_token`：对 `github_web` 那等于把 OAuth/bot token 重新当验签密钥写进
+    上游与 rc，正是 Issue #5374 要消除的 token-as-secret 形态，而且库内 secret
+    与新 hook 不一致会继续全量 403。
+    """
+
+
 def _swap_webhook_secret(provider: str, new_token: str) -> tuple[bool, str]:
     """全局换发时该平台重建 hook 用的密钥（Issue #5374 复审）。
 
@@ -664,6 +675,11 @@ def _swap_webhook_secret(provider: str, new_token: str) -> tuple[bool, str]:
     建/删 hook；其余平台沿用「hook 密码=bot token」的 path A 语义。返回
     ``(is_owner_dialect, secret)``，secret 会同时落 `managed_repos.webhook_secret`
     （GitHub）与 rc 的 ``webhook`` 行。
+
+    Raises:
+        WebhookDialectUnresolved: 平台卡/方言解析失败——fail-closed（CS3-08）。
+            调用方必须跳过该 provider 的整条换发（此时尚未删/建 hook、未写库），
+            绝不把 token 当 secret 写出去。
     """
     try:
         from src.domains.mgmt.user.repo_manager import (
@@ -672,9 +688,8 @@ def _swap_webhook_secret(provider: str, new_token: str) -> tuple[bool, str]:
         )
         owner = str((get_hosting_provider_config(provider) or {}).get("webhook_dialect")
                     or "") == "github_web"
-    except Exception as e:  # noqa: BLE001 - 判定失败按非 owner（保持存量语义）
-        log.warning(f"global_bot_token_swap: resolve dialect failed ({provider}): {e}")
-        return False, new_token
+    except Exception as e:  # noqa: BLE001 - 判不出来就停手，见 docstring
+        raise WebhookDialectUnresolved(f"{provider}: {e}") from e
     if owner:
         return True, new_webhook_secret()
     return False, new_token
@@ -773,7 +788,14 @@ def global_bot_token_swap(provider: str, old_token: str, new_token: str):
     # Issue #5374 复审：GitHub（owner 模式）验签密钥恒为平台随机密钥，换发 token 重建
     # hook 时绝不能把新 token 当 secret 写进上游（旧行为 → 库内 secret 与上游错位、
     # 切读后全量 403）。这里按方言决定 secret 取值，并在写库阶段一并落 secret。
-    _owner_webhook_dialect, _swap_secret = _swap_webhook_secret(provider, new_token)
+    # CS3-08：方言判不出来就整条换发停手——此处尚未删/建任何 hook、未写库，
+    # 直接 return 即零副作用；回落 token 当 secret 会在 github_web 上重造该缺陷。
+    try:
+        _owner_webhook_dialect, _swap_secret = _swap_webhook_secret(provider, new_token)
+    except WebhookDialectUnresolved as _de:
+        log.error("global_bot_token_swap: resolve webhook dialect failed "
+                  f"({provider}): {_de}; swap aborted, no hook or secret touched")
+        return
 
     # C3（架构守护 F1 / 双轨第 9 轮）：全局换发是本单新增的「删 hook + 建 hook +
     # 改写 webhook_secret」路径，必须留痕，否则「哪个仓的 hook 何时被谁替换、密钥
