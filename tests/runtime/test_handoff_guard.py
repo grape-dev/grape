@@ -184,6 +184,53 @@ def test_completed_issue_is_exempt():
     assert rep["reason"] == "issue_terminal:completed"
 
 
+def test_closed_issue_is_not_required(monkeypatch):
+    """平台侧 state=closed（含 duplicate 归并关闭）视为终态，即使内部 status 仍 processing。"""
+    scene = "scene-closed-issue"
+    _fresh(scene)
+    n = _issue(scene, 1016, status="processing")
+    monkeypatch.setattr(hg, "_platform_issue_state", lambda repo, ident: "closed")
+    rep = hg.check_task_handoff(_task(n, event_seq=1))
+    assert rep["status"] == hg.STATUS_NOT_REQUIRED
+    assert rep["reason"] == "issue_closed"
+    assert rep["commands"] == [] and rep["guidance"] == ""
+
+
+def test_closed_issue_short_circuits_before_handoff_event_check(monkeypatch):
+    """终态短路优先：closed Issue 即使没有交棒事件也不得进入 missing/告警。"""
+    scene = "scene-closed-no-a2a"
+    _fresh(scene)
+    n = _issue(scene, 1017, status="processing")
+    monkeypatch.setattr(hg, "_platform_issue_state", lambda repo, ident: "closed")
+    rep = hg.check_task_handoff(_task(n, event_seq=0))
+    assert rep["status"] == hg.STATUS_NOT_REQUIRED
+    assert rep["reason"] == "issue_closed"
+
+
+def test_open_issue_without_handoff_still_alerts(monkeypatch):
+    """open 且未交接仍照常判缺失（不因新增加 closed 分支而放宽真实停滞告警）。"""
+    scene = "scene-open-missing"
+    _fresh(scene)
+    n = _issue(scene, 1018, status="processing")
+    monkeypatch.setattr(hg, "_platform_issue_state", lambda repo, ident: "open")
+    rep = hg.check_task_handoff(_task(n, event_seq=1))
+    assert rep["status"] == hg.STATUS_MISSING
+    assert rep["reason"] == "no_handoff"
+    assert rep["target_agent"] == "qa"
+    assert len(rep["commands"]) == 3
+
+
+def test_platform_state_read_failure_keeps_obligation(monkeypatch):
+    """平台态读失败（空串）不得误判为 closed；open 未交接的告警语义保持不变。"""
+    scene = "scene-state-unknown"
+    _fresh(scene)
+    n = _issue(scene, 1019, status="processing")
+    monkeypatch.setattr(hg, "_platform_issue_state", lambda repo, ident: "")
+    rep = hg.check_task_handoff(_task(n, event_seq=1))
+    assert rep["status"] == hg.STATUS_MISSING
+    assert rep["reason"] == "no_handoff"
+
+
 # ---------------------------------------------------------------- 缺交接报告
 
 

@@ -20,6 +20,9 @@
   在任务收尾后补建 a2a_event（`_redispatch_vod_after_recommend`），agent 没有
   交接动作。按普通节点判会在流结束瞬间必然缺失（事件晚约 1 秒落库）→ 每单误报。
   跳过只作用于 agent 侧义务，推荐后始终没有重派的异常仍由巡检确认窗兜底。
+- **已关闭 Issue 不要求交接**：平台侧 `state=closed`（含 duplicate 归并关闭）视为
+  终态，直接 `not_required`。内部 `issue.status` 可能仍滞留 `processing`，不能只
+  看内部状态，否则每次归并收尾都会误报缺失/告警。
 - **出口（满足任一即算交接完成）**：
   1. `a2a`：本任务源事件之后，同 issue 出现 `a2a_event` / `cross_scene_handoff`
      事件（排队态 `status=queued` 也是事件行，算已交）；
@@ -116,8 +119,34 @@ def _issue_ident(issue_id: Any) -> str:
     return ident
 
 
+# issue.status 里的内部终态（已关闭 Issue 的权威平台侧 state 另见 `_platform_issue_state`）
+_TERMINAL_STATUSES = ("completed", "cancelled", "failed", "closed")
+
+
+def _platform_issue_state(repo_key: str, ident: str) -> str:
+    """平台侧 Issue 原生 state（open/closed，VCS 权威只读）；失败按未关闭处理。
+
+    duplicate 归并等场景会关闭 VCS 侧 Issue，但内部 `issue.status` 可能仍是
+    `processing`（历史存量数据），只看内部状态会把已终结的 Issue 误判为缺失交接。
+    VCS/无 token 读失败时 `_issue_repo_state_closed` 返回 False（fail-open），这里
+    归一为 `open`——未知不升级为终态，不把在途单误判为已关闭。
+    """
+    try:
+        from src.domains.runtime.issues_center import _issue_repo_state_closed
+
+        return "closed" if _issue_repo_state_closed(repo_key, ident) else "open"
+    except Exception as e:  # noqa: BLE001 - 平台态读失败不阻断交接判定
+        log.warning(f"[handoff-guard] platform state read failed "
+                    f"repo={repo_key} issue={ident}: {e}")
+        return ""
+
+
 def _read_issue(repo_key: str, ident: str):
-    """读 issue 行（id/status/scene_id/issue_number）；读不到返回 None。"""
+    """读 issue 行（id/status/scene_id/issue_number/platform_state）；读不到返回 None。
+
+    平台侧 state 随同一次读取带回，供终态短路判定（`state=closed` → not_required）。
+    返回 5 元组；兼容历史 4 元组（缺省 state 按空串处理）。
+    """
     db, lock = _rt()
     with lock:
         c = db.cursor()
@@ -126,7 +155,14 @@ def _read_issue(repo_key: str, ident: str):
             "WHERE repo_key=? AND issue_number=? ORDER BY id LIMIT 1",
             (repo_key, ident),
         )
-        return c.fetchone()
+        row = c.fetchone()
+    if not row:
+        return None
+    # 内部终态/暂停态已能独立短路，无需再打一次 VCS 读平台态（避免每单固定往返）。
+    _status = (row[1] or "").strip()
+    if _status in _TERMINAL_STATUSES or _status in _WAITING_STATUSES:
+        return (row[0], row[1], row[2], row[3], "")
+    return (row[0], row[1], row[2], row[3], _platform_issue_state(repo_key, ident))
 
 
 def resolve_node(repo_key: str, scene_id: str, agent_type: str) -> dict:
@@ -336,8 +372,14 @@ def check_task_handoff(task: dict, *, event_seq: int | None = None) -> dict:
             return report
         status = (row[1] or "").strip()
         scene_id = (row[2] or "").strip()
-        if status in ("completed", "cancelled", "failed"):
+        # 平台侧 state（closed/duplicate 归并关闭）与内部终态等价短路：已终结的
+        # Issue 不存在应交接的后续，不再进入缺失/告警流程（终态短路优先于场景解析）。
+        platform_state = str(row[4] if len(row) > 4 else "").strip().lower()
+        if status in _TERMINAL_STATUSES:
             report["reason"] = f"issue_terminal:{status}"
+            return report
+        if platform_state == "closed":
+            report["reason"] = "issue_closed"
             return report
         if status in _WAITING_STATUSES:
             report["status"] = STATUS_OK
