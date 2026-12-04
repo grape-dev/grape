@@ -117,6 +117,10 @@ from src.kernel.gsb.issue_card_metrics import install as _install_issue_card_met
 # grape_event_cascade_converge_degraded_total{missing}）。此前 1054 缺列导致收敛 100% 失败，
 # 只有一条被吞的 WARNING；收集器定义在 kernel，这里注册进本模块 registry。
 from src.kernel.cascade_converge_metrics import install as _install_cascade_converge_metrics
+# Issue #6048：agent_tasks 创建/入队失败指标（grape_create_task_failed_total{reason} /
+# grape_create_task_consecutive_failures{repo_key}）。此前创建失败只有一条日志、事件停在
+# running 由 sweeper 判死；收集器定义在 kernel，这里注册进本模块 registry。
+from src.kernel.create_task_metrics import install as _install_create_task_metrics
 # Session-token repository scope: grape_session_scope_denied_total{capability,reason} /
 # grape_session_scope_shadow_denied_total{capability,reason}. The guard itself lives in
 # src/api/session_repo_scope.py; collectors are defined in kernel (kernel never imports
@@ -178,6 +182,7 @@ _install_comment_metrics(registry)
 _install_release_guard_metrics(registry)
 _install_task_conversation_metrics(registry)
 _install_cascade_converge_metrics(registry)
+_install_create_task_metrics(registry)
 _install_session_scope_metrics(registry)
 _install_issue_create_metrics(registry)
 _install_issue_entry_metrics(registry)

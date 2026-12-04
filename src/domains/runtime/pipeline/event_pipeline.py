@@ -103,6 +103,53 @@ from src.kernel.issue_ident import (
 )
 # Issue #4065：结果评论投递指标（reason 限枚举 + 连续失败告警），kernel 可安装收集器
 from src.kernel import comment_metrics as _comment_metrics
+# Issue #6048：agent_tasks 创建/入队失败指标（fail-closed 收口的结构化观测面）
+from src.kernel import create_task_metrics as _create_task_metrics
+
+
+CREATE_TASK_FAILED_CODE = "CREATE_TASK_FAILED"
+NO_TASK_ROW_CODE = "NO_TASK_ROW"
+
+
+def _exc_summary(exc) -> dict:
+    """异常脱敏摘要（Issue #6048）：类型 + 模块 + 首帧 + 截断消息。
+
+    只提取定位所需字段，消息经 create_task_metrics.redact_summary 去掉常见凭据
+    形态，避免 token/密钥被写进 events.failure_info 或日志。
+    """
+    _type = type(exc).__name__
+    _module = getattr(type(exc), "__module__", "") or ""
+    _frame = ""
+    try:
+        import traceback
+        _tb = traceback.extract_tb(exc.__traceback__)
+        if _tb:
+            _last = _tb[-1]
+            _frame = f"{_last.filename.rsplit('/', 1)[-1]}:{_last.lineno}:{_last.name}"
+            if not _module:
+                _module = str(getattr(_last, "module", "") or "")
+    except Exception:  # noqa: BLE001 - 归因失败不影响收口
+        pass
+    return {
+        "error_type": _type,
+        "module": _module,
+        "first_frame": _frame,
+        "message": _create_task_metrics.redact_summary(exc, limit=200),
+    }
+
+
+def _observe_create_task_failure(reason: str, repo_key: str, seq, detail,
+                                 phase: str = "dispatch") -> None:
+    """记录创建/入队失败指标；连续达阈值时打结构化 ERROR 告警行（Issue #6048）。"""
+    try:
+        _obs = _create_task_metrics.observe_failure(reason, repo_key or "")
+        if _obs.get("alert"):
+            log.error(f"CREATE_TASK_FAILED_ALERT consecutive={_obs['consecutive']} "
+                      f"threshold={_obs['threshold']} reason={_obs['reason']} "
+                      f"repo={repo_key or '-'} seq={seq or '-'} phase={phase} "
+                      f"detail={_create_task_metrics.redact_summary(detail, limit=300)}")
+    except Exception as _oe:  # noqa: BLE001 - 观测失败不阻断收口
+        log.warning(f"Pipeline: create_task failure metric failed seq={seq}: {_oe}")
 from src.kernel.self_loop_guard import SELF_LOOP_EVENT_TYPES
 
 from src.domains.runtime.engine.direct_executor import (  # noqa: F401 — Phase 3 (#699) 迁往 direct_executor
@@ -1419,7 +1466,14 @@ def _create_direct_task(repo_key, seq, agent_type, backend, skill_name,
     session = get_or_create_agent_session(repo_key, agent_type, backend or "")
     agent_session_id = session.get("id", "")
     if not agent_session_id:
-        log.warning(f"create_direct_task: no agent_session_id for {repo_key}/{agent_type}")
+        log.error(f"create_direct_task: no agent_session_id for {repo_key}/{agent_type}")
+        _observe_create_task_failure(
+            "insert_failed", repo_key, seq, "no agent_session_id")
+        if seq and not skip_event_config:
+            _fail_event(seq, "任务行创建失败：无 agent_session_id", diag={
+                "code": CREATE_TASK_FAILED_CODE, "phase": "dispatch",
+                "module": "event_pipeline._create_direct_task",
+                "first_frame": "_create_direct_task:no_session"})
         return ""
 
     # 更新 session 的 runtime_id 为实际执行引擎（pick_engine 结果可能与创建时不同）
@@ -1532,8 +1586,18 @@ def _create_direct_task(repo_key, seq, agent_type, backend, skill_name,
     except Exception as e:
         # 排障关键：这里是"任务行没落库"的唯一出口，必须 ERROR 级别带栈（2026-10-19 事故：
         # 缺 pool_engine_source 列值 → ValueError 被 warning 吞掉 → 排障断链）
-        log.error(f"create_direct_task failed for seq={seq}（任务行未落库，事件将卡 running 被 sweeper 判 failed）: {e}",
+        _sum = _exc_summary(e)
+        log.error(f"create_direct_task failed for seq={seq} type={_sum['error_type']} "
+                  f"module={_sum['module']} frame={_sum['first_frame']} "
+                  f"（任务行未落库，已走 fail-closed 收口）: {_sum['message']}",
                   exc_info=True)
+        # Issue #6048：此出口原为 fail-open（只 log 后 return ""，事件卡 running 等 sweeper
+        # 判死）。并入统一收口：指标 + 事件结构化终态，杜绝第二个静默失败通道。
+        _observe_create_task_failure("insert_failed", repo_key, seq, e)
+        if seq and not skip_event_config:
+            _fail_event(seq, f"任务行创建失败 {_sum['message'][:150]}", diag={
+                "code": CREATE_TASK_FAILED_CODE, "phase": "dispatch",
+                "module": _sum["module"], "first_frame": _sum["first_frame"]})
         return ""
     finally:
         if dispatch_lease:
@@ -1546,6 +1610,10 @@ def _create_direct_task(repo_key, seq, agent_type, backend, skill_name,
             update_event_status(seq, "running")
         except Exception as _ee:
             log.warning(f"create_direct_task: set event {seq} running failed: {_ee}")
+    try:
+        _create_task_metrics.observe_success(repo_key)
+    except Exception:
+        pass
     return task_id
 
 
@@ -5821,11 +5889,61 @@ def _fail_event(seq: int, reason: str, exit_code: int = 1, diag: dict = None):
             error_type=_error_type, phase=_phase, message=_result, exit_code=exit_code,
             module=str((diag or {}).get("module") or ""),
             port=str((diag or {}).get("port") or ""),
-            first_frame=str((diag or {}).get("first_frame") or ""))
+            first_frame=str((diag or {}).get("first_frame") or ""),
+            # Issue #6048：机器可读失败码落 failure_info.error_code，前端/巡检可直接分流
+            # CREATE_TASK_FAILED / NO_TASK_ROW，不再只能靠 error_type=DispatchError 猜。
+            error_code=_code)
         _now = datetime.now(timezone.utc).isoformat()
-        update_event_complete(seq, "failed", exit_code=exit_code,
-                              completed_at=_now, result=_result,
-                              failure_info=_fi)
+        # Issue #6048：终态写库自身失败是第二层 fail-open——重试后仍失败必须补偿直写
+        # 最小终态 + ERROR + 指标，绝不让事件停在 running 等 sweeper 用无归因文案判死。
+        _write_err = None
+        for _attempt in range(3):
+            try:
+                update_event_complete(seq, "failed", exit_code=exit_code,
+                                      completed_at=_now, result=_result,
+                                      failure_info=_fi)
+                _write_err = None
+                break
+            except Exception as _we:  # noqa: BLE001 - 重试后补偿
+                _write_err = _we
+                if _attempt < 2:
+                    try:
+                        import time as _time
+                        _time.sleep(0.05 * (_attempt + 1))
+                    except Exception:
+                        pass
+        if _write_err is not None:
+            _repo_key = ""
+            try:
+                from src.kernel.session_manager import db as _db, db_lock as _dbl
+                with _dbl:
+                    _rc = _rt_db.cursor()
+                    _rc.execute("SELECT repo_key FROM events WHERE seq=?", (seq,))
+                    _rr = _rc.fetchone()
+                    _repo_key = (_rr[0] or "") if _rr else ""
+            except Exception:
+                pass
+            _obs = _create_task_metrics.observe_failure(
+                "fail_event_write_failed", _repo_key)
+            log.error(f"CREATE_TASK_FAILED_ALERT consecutive={_obs['consecutive']} "
+                      f"threshold={_obs['threshold']} reason=fail_event_write_failed "
+                      f"repo={_repo_key or '-'} seq={seq} "
+                      f"detail={_create_task_metrics.redact_summary(_write_err, limit=300)}")
+            # 补偿：绕过终态收尾胶水直写最小可读终态，保证事件不悬停 running。
+            try:
+                from src.kernel.session_manager import db as _db2, db_lock as _dbl2
+                with _dbl2:
+                    _cc = _rt_db.cursor()
+                    _cc.execute(
+                        "UPDATE events SET status='failed', exit_code=?, completed_at=?, "
+                        "result=? WHERE seq=? AND status IN ('pending','running','dispatched')",
+                        (exit_code, _now, _result, seq))
+                    _rt_db.commit()
+                    if _cc.rowcount > 0:
+                        log.error(f"Pipeline: _fail_event compensated seq={seq} -> failed "
+                                  f"after write retries exhausted")
+            except Exception as _ce:
+                log.error(f"Pipeline: _fail_event compensation failed seq={seq}: {_ce}")
         # Issue #476：诊断上下文写入 events.payload._fail_diag（幂等：已存在不覆盖）
         if diag:
             try:
@@ -5880,7 +5998,7 @@ def _fail_event(seq: int, reason: str, exit_code: int = 1, diag: dict = None):
         _rollback_auto_advance_stage(seq)
         log.info(f"Pipeline: event {seq} -> failed ({_result[:80]})")
     except Exception as e:
-        log.warning(f"Pipeline: _fail_event failed for seq={seq}: {e}")
+        log.error(f"Pipeline: _fail_event failed for seq={seq}: {e}")
 
 
 # 排队派发重入锁（Issue #1667 审查修复④）：
@@ -6812,7 +6930,12 @@ def _enqueue_pipeline_task(repo_key, seq, agent_type, backend, skill_name, evt,
                 runtime_id = _local_ids[0]
                 log.info(f"Pipeline enqueue: legacy runtime_id=0 -> local direct engine {runtime_id} seq={seq}")
             else:
-                _fail_event(seq, "入队失败：无可用引擎（runtime_id 为空）")
+                _observe_create_task_failure(
+                    "enqueue_failed", repo_key, seq, "no available engine (runtime_id=0)")
+                _fail_event(seq, "入队失败：无可用引擎（runtime_id 为空）", diag={
+                    "code": CREATE_TASK_FAILED_CODE, "phase": "dispatch",
+                    "module": "event_pipeline._enqueue_pipeline_task",
+                    "first_frame": "_enqueue_pipeline_task:no_engine"})
                 return ""
     # Issue #630：技能物化完整性校验门禁（enqueue 前，fail-fast）——配置了技能但
     # 内容源全缺失（空壳技能行，如 sid=3276 vod-cli-crossrepo）时显式告警并阻断派发，
@@ -6891,8 +7014,12 @@ def _enqueue_pipeline_task(repo_key, seq, agent_type, backend, skill_name, evt,
             prompt = build_devops_agent_prompt(evt, [], "", [skill_name] if skill_name else [agent_type],
                                   skill_path=skill_path, runtime_id=runtime_id, agent_type=agent_type)
     except Exception as e:
-        log.warning(f"Pipeline enqueue: prompt build failed: {e}")
-        _fail_event(seq, f"入队失败：prompt 构建异常 {str(e)[:150]}")
+        log.error(f"Pipeline enqueue: prompt build failed: {e}")
+        _sum = _exc_summary(e)
+        _observe_create_task_failure("prompt_failed", repo_key, seq, e, phase="prompt")
+        _fail_event(seq, f"入队失败：prompt 构建异常 {_sum['message'][:150]}", diag={
+            "code": CREATE_TASK_FAILED_CODE, "phase": "prompt",
+            "module": _sum["module"], "first_frame": _sum["first_frame"]})
         return ""
 
     from src.kernel.prompt_builder import resolve_task_server_env
@@ -7070,10 +7197,21 @@ def _enqueue_pipeline_task(repo_key, seq, agent_type, backend, skill_name, evt,
             allow_user=False,
         )
     except Exception as e:
-        log.warning(f"Pipeline enqueue: enqueue_task failed for seq={seq}: {e}")
-        _fail_event(seq, f"enqueue_task error {str(e)[:150]}")
+        _sum = _exc_summary(e)
+        log.error(f"Pipeline enqueue: enqueue_task failed for seq={seq} "
+                  f"type={_sum['error_type']} module={_sum['module']} "
+                  f"frame={_sum['first_frame']}: {_sum['message']}")
+        _observe_create_task_failure("enqueue_failed", repo_key, seq, e)
+        _fail_event(seq, f"enqueue_task error {_sum['error_type']}: {_sum['message'][:150]}", diag={
+            "code": CREATE_TASK_FAILED_CODE, "phase": "dispatch",
+            "module": _sum["module"], "first_frame": _sum["first_frame"]})
         return ""
     _mode_tag = "plugin" if is_plugin_mode() else "legacy"
+    # Issue #6048：成功入队清零该仓库连续创建失败计数（告警只在连续失败时触发）
+    try:
+        _create_task_metrics.observe_success(repo_key)
+    except Exception:
+        pass
     log.info(f"Pipeline: enqueued task={tid} seq={seq} repo={repo_key} agent={agent_type} engine={runtime_id} issue_session={issue_session_id or '-'} mode={get_execution_mode()} dispatch={_mode_tag} pool_tag={_pool_tag or '-'}")
 
     # 方案 B self-run 兜底已移除（local-claimer 设计第二个 PR，2026-10-14 issue #6 复发后）：

@@ -992,6 +992,23 @@ def run_a2a_dispatch(repo_key: str, seq: int, agent_name: str, evt: dict,
         # （task_id="" 会让 _execute_agent_inner 无 task 行照常 build prompt / 跑 agent，
         # 与本地接管双写 worktree），按 skipped 如实返回，交给 drain 视作「已跳过」而非失败。
         if not _a2a_task_id:
+            # Issue #6048：_create_direct_task 创建失败已走 fail-closed 收口（事件 failed），
+            # 不能与「接管跳过」混为一谈返回 skipped——回执必须与事件库真实状态一致。
+            _ev_status = ""
+            try:
+                from src.kernel.session_manager import db as _db, db_lock as _dbl
+                with _dbl:
+                    _sc = _db.cursor()
+                    _sc.execute("SELECT status FROM events WHERE seq=?", (seq,))
+                    _sr = _sc.fetchone()
+                    _ev_status = (_sr[0] or "") if _sr else ""
+            except Exception:
+                pass
+            if _ev_status == "failed":
+                log.warning(f"A2A: direct dispatch failed for {agent_name}, seq={seq} "
+                            f"(reason=create_task_failed)")
+                return {"status": "failed", "seq": seq, "agent": agent_name,
+                        "error": "agent task row creation failed (see event failure_info)"}
             log.info(f"A2A: skipped direct dispatch for {agent_name}, seq={seq} "
                      f"(reason=already_taken_over)")
             return {"status": "skipped", "seq": seq, "agent": agent_name,

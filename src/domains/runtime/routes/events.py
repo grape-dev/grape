@@ -1811,11 +1811,29 @@ def _enqueue_task_verified(seq: int, **enqueue_kwargs) -> str:
     from src.api.event_store import update_event_status
 
     def _fail(reason: str, code: int):
-        log.warning(f"[redispatch] seq={seq} enqueue not effective: {reason}")
+        # Issue #6048：重派入队失败属于 agent_tasks 创建/入队失败——走统一 fail-closed
+        # 收口（failure_info.error_code=CREATE_TASK_FAILED + 指标），不再只写 result。
+        log.error(f"[redispatch] seq={seq} enqueue not effective: {reason}")
         try:
-            update_event_status(seq, "failed", result=reason)
+            from src.domains.runtime.pipeline.event_pipeline import (
+                CREATE_TASK_FAILED_CODE, _fail_event, _observe_create_task_failure,
+            )
+            _repo_key = ""
+            try:
+                _repo_key = str(enqueue_kwargs.get("repo_key") or "")
+            except Exception:
+                pass
+            _observe_create_task_failure("enqueue_failed", _repo_key, seq, reason)
+            _fail_event(seq, reason, diag={
+                "code": CREATE_TASK_FAILED_CODE, "phase": "dispatch",
+                "module": "routes.events._enqueue_task_verified",
+                "first_frame": "_enqueue_task_verified:_fail"})
         except Exception as ue:
             log.warning(f"[redispatch] seq={seq} failure-reason write failed: {ue}")
+            try:
+                update_event_status(seq, "failed", result=reason)
+            except Exception as ue2:
+                log.warning(f"[redispatch] seq={seq} fallback write failed: {ue2}")
         try:
             from src.domains.mgmt.public import set_meta_value
             set_meta_value(f"redispatch:error:{seq}", reason)
