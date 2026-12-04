@@ -536,6 +536,10 @@ from src.domains.mgmt.routes import (
     patrol, org_context_store, org_knowledge, org_audit, org_analysis,
     categories as categories_routes, engines, version_gate,
 )
+from src.domains.mgmt.routes import plugins as plugins_router  # Issue #1084: 插件市场货架
+from src.domains.mgmt.routes import plugins_agent as plugins_agent_router  # Issue #1090: Agent 协商
+from src.domains.mgmt.routes import plugin_exec as plugin_exec_router  # 插件执行
+from src.domains.mgmt.routes import plugin_market as plugin_market_router  # Issue #1079: L0 门禁
 
 app.include_router(grape_auth.router)
 
@@ -550,6 +554,14 @@ app.include_router(settings.router)
 app.include_router(skills.router)
 
 app.include_router(scenes.router)
+
+app.include_router(plugins_router)  # Issue #1084: 插件市场——四进程拆分时遗漏，补挂
+
+app.include_router(plugins_agent_router)  # Issue #1090: Agent 侧协商
+
+app.include_router(plugin_exec_router)  # 插件命令执行
+
+app.include_router(plugin_market_router)  # Issue #1079: 上传 L0 门禁
 
 app.include_router(categories_routes.router)
 
