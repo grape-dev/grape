@@ -1278,3 +1278,226 @@ def trigger_org_aggregate(dispatch: dict, targets: list[dict] | None,
     )
 
     return _impl(dispatch, targets, terminal_status)
+
+
+# ===== Issue #6024: clarify 续跑派发（复用 A2A 同一派发入口） =====
+# clarify 只写会话 + 发评论 + 置 processing 而不派发时，awaiting-input 多轮链路会
+# 长期卡在 processing（#846 实证）。这里把「建 a2a_event + 走 run_a2a_dispatch」
+# 收敛为一个可复用的续跑入口：与 POST /api/a2a、排队 drain 共用同一派发实现与
+# 同一派发门禁（append_guarded_a2a_event），避免出现第二套派发语义。
+_CLARIFY_RESUMABLE_STATUSES = ("awaiting_input", "pending_review", "processing")
+
+
+def _clarify_task_id_for_event(event_seq: int) -> str:
+    """反查 event_seq 关联的最新 agent_tasks.id（无则空串）。"""
+    if int(event_seq or 0) <= 0:
+        return ""
+    try:
+        from src.kernel.session_manager import db, db_lock
+        with db_lock:
+            row = db.cursor().execute(
+                "SELECT id FROM agent_tasks WHERE event_seq=? "
+                "ORDER BY created_at DESC LIMIT 1", (int(event_seq),)).fetchone()
+        return str((row[0] if row else "") or "")
+    except Exception as e:  # noqa: BLE001 - 任务反查失败不掩盖派发结果
+        log.warning(f"clarify continuation: task lookup failed seq={event_seq}: {e}")
+        return ""
+
+
+def _resolve_continuation_target(repo_key: str, issue_number, context: str) -> dict:
+    """解析续跑目标（当前阶段节点 + 场景 + 技能）——与 A2A 调用方携带的信息同源。"""
+    from src.api.pipeline_config import get_node_by_tag
+    from src.api.session_store import get_issue_scene, get_issue_stage
+
+    _sentinels = ("", "pending_review", "done", "cancelled", "failed",
+                  "awaiting_input", "resume", "bot_takeover", "issue_closed")
+    st = get_issue_stage(repo_key, f"#{issue_number}") or {}
+    target = str(st.get("owner_agent") or st.get("stage") or "").strip()
+    if target in _sentinels:
+        # 人工态 stage（awaiting_input 等）不是可派发节点：回退到最近真实 agent。
+        target = ""
+        try:
+            from src.api.event_store import get_events
+            for _e in reversed(get_events(
+                    repo_key, issue_id=f"#{issue_number}", limit=20) or []):
+                _a = str(_e.get("agent_type") or "").strip()
+                if _a and _a not in _sentinels:
+                    target = _a
+                    break
+        except Exception as e:  # noqa: BLE001 - 回退失败保持兜底
+            log.warning(f"clarify continuation: last agent lookup failed "
+                        f"{repo_key}/#{issue_number}: {e}")
+        if not target:
+            target = "issue"
+    scene_id, scene_uid = get_issue_scene(repo_key, f"#{issue_number}")
+    scene_id = scene_id or "default"
+    node = get_node_by_tag(scene_id, target, repo_key=repo_key,
+                           user_id=scene_uid or 0) or {}
+    skill_name = str(node.get("skill") or "").strip()
+    skill_id = 0
+    skill_path = ""
+    if skill_name:
+        try:
+            from src.domains.mgmt.public import resolve_skill_dispatch
+            _res = resolve_skill_dispatch(
+                skill_name, 0, repo_key=repo_key, user_id=scene_uid or 0,
+                scene_id=scene_id, node_tag=target, agent_type=target,
+                allow_user=False)
+            skill_id = int(_res.get("skill_id") or 0)
+            skill_name = _res.get("skill_name") or skill_name
+            skill_path = _res.get("skill_path") or skill_name
+        except Exception as e:  # noqa: BLE001 - 技能解析失败退回节点声明名
+            log.warning(f"clarify continuation: skill resolve failed "
+                        f"({target}@{scene_id}): {e}")
+            skill_path = skill_name
+    return {"agent": target, "scene_id": scene_id, "scene_uid": scene_uid or 0,
+            "node_id": str(node.get("id") or target),
+            "skill_name": skill_name, "skill_id": skill_id, "skill_path": skill_path,
+            "context": context}
+
+
+def dispatch_issue_continuation(repo_key: str, issue_number, *, context: str = "",
+                                actor: str = "", source_seq: int = 0) -> dict:
+    """clarify 续跑：建 ``a2a_event`` 并复用 ``run_a2a_dispatch`` 真正派发新任务。
+
+    Issue #6024：与 POST /api/a2a 共用 ``append_guarded_a2a_event`` 门禁与
+    ``run_a2a_dispatch`` 派发实现；返回可判定结果：
+
+    - ``status="dispatched"``：已派发，``event_seq`` 为新建事件号（可继续反查 task）；
+    - ``status="queued"``：同 Issue 同阶段已有活跃任务，本次不重复建任务，
+      ``event_seq`` 为持有者事件号；
+    - ``status="skipped"``：Issue 非可续跑态（终态/active 等），未派发；
+    - ``status="failed"``：建事件或派发失败，``error`` 显式给出原因。
+
+    失败不再返回 ``ok:true`` 静默卡住。
+    """
+    import hashlib
+    import json as _json
+
+    from src.api.a2a_dispatch_guard import append_guarded_a2a_event
+    from src.api.session_store import get_issue_stage
+    from src.domains.runtime.issues_center import (
+        _get_issue_title, get_issue_lifecycle_status)
+    from src.kernel.repo_key import from_repo_key
+    from src.kernel.issue_ident import native_issue_number
+
+    num = native_issue_number(str(issue_number).lstrip("#"))
+    if not num:
+        return {"status": "failed", "dispatched": False, "queued": False,
+                "failed": True, "event_seq": 0, "task_id": "", "reason": "",
+                "error": f"invalid issue_number: {issue_number!r}"}
+
+    status = (get_issue_lifecycle_status(repo_key, num) or "").strip()
+    if status not in _CLARIFY_RESUMABLE_STATUSES:
+        return {"status": "skipped", "dispatched": False, "queued": False,
+                "failed": False, "event_seq": 0, "task_id": "",
+                "reason": f"issue status '{status or 'unknown'}' is not awaiting-input/resumable",
+                "error": ""}
+
+    info = _resolve_continuation_target(repo_key, num, context)
+    agent = info["agent"]
+    scene_id = info["scene_id"]
+    repository = from_repo_key(repo_key)
+    title = ""
+    try:
+        title = _get_issue_title(repo_key, num) or ""
+    except Exception:
+        pass
+    if not title:
+        title = f"Clarify 续跑: {agent}"
+
+    ctx_key = "clarify:" + hashlib.md5(
+        f"{num}|{agent}|{context[:500]}".encode("utf-8")).hexdigest()
+    payload = {
+        "repository": repository,
+        "account": actor,
+        "issue_number": num,
+        "pr_number": None,
+        "context": context[:500],
+        "source_seq": int(source_seq or 0),
+        "ref_seq": int(source_seq or 0),
+        "clarify_resume": True,
+    }
+    try:
+        kind, value = append_guarded_a2a_event(
+            repo_key, num, agent, scene_id,
+            title=title, summary=f"Clarify 续跑: → {agent}",
+            payload=payload, actor=actor, status="running",
+            context_key=ctx_key)
+    except Exception as e:  # noqa: BLE001 - 建事件异常显式归为失败
+        log.warning(f"clarify continuation: create event failed "
+                    f"{repo_key}/#{num} agent={agent}: {e}")
+        return {"status": "failed", "dispatched": False, "queued": False,
+                "failed": True, "event_seq": 0, "task_id": "",
+                "target_agent": agent, "scene_id": scene_id,
+                "reason": "", "error": f"event_store_error: {str(e)[:200]}"}
+
+    if kind != "ok":
+        _existing_seq = 0
+        try:
+            _existing_seq = int((value or {}).get("seq") or 0)
+        except (TypeError, ValueError):
+            _existing_seq = 0
+        return {"status": "queued", "dispatched": False, "queued": True,
+                "failed": False, "event_seq": _existing_seq,
+                "task_id": _clarify_task_id_for_event(_existing_seq),
+                "target_agent": agent, "scene_id": scene_id,
+                "reason": f"active dispatch reused ({kind})",
+                "error": "", "dedup_kind": kind}
+
+    seq = int(value or 0)
+    if seq <= 0:
+        return {"status": "failed", "dispatched": False, "queued": False,
+                "failed": True, "event_seq": 0, "task_id": "",
+                "target_agent": agent, "scene_id": scene_id,
+                "reason": "", "error": "event_store_returned_empty_seq"}
+
+    evt = {
+        "type": "a2a_event",
+        "repository": repository,
+        "source": "a2a",
+        "actor": actor,
+        "account": actor,
+        "issue_id": str(num),
+        "payload": dict(payload),
+    }
+    try:
+        result = run_a2a_dispatch(
+            repo_key, seq, agent, evt,
+            skill_name=info["skill_name"], skill_id=info["skill_id"],
+            skill_path=info["skill_path"], runtime_id=0, backend="",
+            issue_number=str(num), repository=repository,
+            ref_seq=int(source_seq or 0), allow_queue=False)
+    except Exception as e:  # noqa: BLE001 - 派发异常显式归为失败
+        log.warning(f"clarify continuation: dispatch exception seq={seq} "
+                    f"agent={agent}: {e}")
+        result = {"status": "failed", "seq": seq, "error": str(e)}
+
+    _status = str((result or {}).get("status") or "").lower()
+    _reason = str((result or {}).get("reason")
+                  or (result or {}).get("skipped")
+                  or (result or {}).get("error") or "")
+    if _status in ("ok", "dispatched"):
+        return {"status": "dispatched", "dispatched": True, "queued": False,
+                "failed": False, "event_seq": seq,
+                "task_id": _clarify_task_id_for_event(seq),
+                "target_agent": agent, "scene_id": scene_id,
+                "reason": _reason, "error": "", "dispatch": result}
+    if _status in ("queued",) or bool((result or {}).get("queued")):
+        return {"status": "queued", "dispatched": False, "queued": True,
+                "failed": False, "event_seq": seq,
+                "task_id": _clarify_task_id_for_event(seq),
+                "target_agent": agent, "scene_id": scene_id,
+                "reason": _reason, "error": "", "dispatch": result}
+    if _status == "skipped":
+        return {"status": "skipped", "dispatched": False, "queued": False,
+                "failed": False, "event_seq": seq,
+                "task_id": _clarify_task_id_for_event(seq),
+                "target_agent": agent, "scene_id": scene_id,
+                "reason": _reason, "error": "", "dispatch": result}
+    return {"status": "failed", "dispatched": False, "queued": False,
+            "failed": True, "event_seq": seq,
+            "task_id": _clarify_task_id_for_event(seq),
+            "target_agent": agent, "scene_id": scene_id,
+            "reason": _reason, "error": _reason or "dispatch_failed",
+            "dispatch": result}

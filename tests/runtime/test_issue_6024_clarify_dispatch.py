@@ -1,0 +1,223 @@
+"""Issue #6024：clarify 续跑必须真正派发新任务（#846 实证回归）。
+
+覆盖：
+- `dispatch_issue_continuation` 落 a2a_event 并复用 `run_a2a_dispatch`；
+- 派发失败显式返回 failed（不再 ok:true 静默卡住）；
+- clarify 端点把派发结果（status/event_seq/task_id）回传，失败返回 502；
+- #846 链路：awaiting_input → clarify → 新事件、events_count 递增、指向新任务。
+"""
+
+import asyncio
+import json
+import sqlite3
+import sys
+import threading
+from unittest.mock import patch
+
+import pytest
+
+_PATCH_DB_MODULES = (
+    "src.kernel.session_manager", "src.api.event_store", "src.api.event_pipeline",
+    "src.domains.mgmt.user.db", "src.api.session_store", "src.api.issues_center",
+    "src.api.db_setup", "src.domains.runtime.routes.events", "src.api.token_resolver",
+    "src.domains.runtime.issues_center",
+)
+
+
+@pytest.fixture()
+def _mock_db(monkeypatch):
+    import src.kernel.session_manager as _sm
+    import src.api.db_setup as _dbs
+    _conn = sqlite3.connect(":memory:", check_same_thread=False)
+    _lock = threading.RLock()
+    for _name in _PATCH_DB_MODULES:
+        _mod = sys.modules.get(_name)
+        if _mod is None:
+            continue
+        monkeypatch.setattr(_mod, "db", _conn, raising=False)
+        monkeypatch.setattr(_mod, "db_lock", _lock, raising=False)
+    _dbs.init_database()
+    # 本用例只关心事件/任务落库，org 归属读取走仓库表；测试库未建 managed_repos
+    # 时注入 0，避免 append_event 的 org_id 补充查询把主链路挡掉。
+    monkeypatch.setattr("src.domains.mgmt.public.get_org_id_by_repo_key",
+                        lambda *_a, **_k: 0, raising=False)
+    _cols = [r[1] for r in _conn.execute("PRAGMA table_info(events)").fetchall()]
+    if "org_id" not in _cols:
+        _conn.execute("ALTER TABLE events ADD COLUMN org_id INTEGER DEFAULT 0")
+        _conn.commit()
+    yield _conn
+    try:
+        from src.domains.runtime.pipeline.event_pipeline import wait_pi_refresh_drain
+        wait_pi_refresh_drain(timeout=35.0)
+    except Exception:
+        pass
+    _conn.close()
+
+
+RK = "gitcode:test/clarify6024"
+
+
+def _seed_issue(conn, status="awaiting_input", stage="vod", owner="vod", num=6024):
+    with conn:
+        conn.execute(
+            "DELETE FROM issue WHERE repo_key=? AND issue_number=?", (RK, num))
+        conn.execute(
+            "INSERT INTO issue (user_id, assignee, repo_key, issue_number, title, "
+            "task_description, status, stage, owner_agent) VALUES (?,?,?,?,?,?,?,?,?)",
+            (1, "u", RK, num, "clarify 派发回归", "desc", status, stage, owner))
+
+
+def _issue_status(conn, num=6024):
+    row = conn.execute(
+        "SELECT status FROM issue WHERE repo_key=? AND issue_number=?",
+        (RK, num)).fetchone()
+    return row[0] if row else None
+
+
+def _event_count(conn, num=6024):
+    row = conn.execute(
+        "SELECT COUNT(*) FROM events WHERE repo_key=? AND issue_id=?",
+        (RK, f"#{num}")).fetchone()
+    return int(row[0] if row else 0)
+
+
+def _latest_event(conn, num=6024):
+    row = conn.execute(
+        "SELECT seq, event_type, agent_type, status FROM events "
+        "WHERE repo_key=? AND issue_id=? ORDER BY seq DESC LIMIT 1",
+        (RK, f"#{num}")).fetchone()
+    return row
+
+
+def test_continuation_dispatches_via_run_a2a_dispatch(_mock_db):
+    from src.api import a2a_dispatch as ad
+
+    _seed_issue(_mock_db)
+    with patch.object(ad, "_resolve_continuation_target",
+                      return_value={"agent": "vod", "scene_id": "dzg",
+                                    "scene_uid": 0, "node_id": "vod",
+                                    "skill_name": "requirements-clarification",
+                                    "skill_id": 0,
+                                    "skill_path": "requirements-clarification",
+                                    "context": "选择方案 A"}), \
+         patch.object(ad, "run_a2a_dispatch",
+                      return_value={"status": "ok", "seq": 171562}) as _run:
+        out = ad.dispatch_issue_continuation(
+            RK, 6024, context="选择方案 A", actor="realuser")
+
+    assert out["status"] == "dispatched", out
+    assert out["dispatched"] is True
+    assert out["event_seq"] > 0
+    _run.assert_called_once()
+    assert _event_count(_mock_db) == 1
+    assert _latest_event(_mock_db)[1] == "a2a_event"
+    assert _latest_event(_mock_db)[2] == "vod"
+
+
+def test_continuation_failure_is_explicit(_mock_db):
+    from src.api import a2a_dispatch as ad
+
+    _seed_issue(_mock_db)
+    with patch.object(ad, "_resolve_continuation_target",
+                      return_value={"agent": "vod", "scene_id": "dzg",
+                                    "scene_uid": 0, "node_id": "vod",
+                                    "skill_name": "", "skill_id": 0,
+                                    "skill_path": "", "context": "x"}), \
+         patch.object(ad, "run_a2a_dispatch",
+                      return_value={"status": "failed", "error": "no engine"}):
+        out = ad.dispatch_issue_continuation(RK, 6024, context="x")
+
+    assert out["status"] == "failed", out
+    assert out["failed"] is True
+    assert out["error"]
+
+
+def test_continuation_skips_non_resumable_status(_mock_db):
+    from src.api import a2a_dispatch as ad
+
+    _seed_issue(_mock_db, status="completed")
+    with patch.object(ad, "run_a2a_dispatch") as _run:
+        out = ad.dispatch_issue_continuation(RK, 6024, context="x")
+    assert out["status"] == "skipped"
+    _run.assert_not_called()
+    assert _event_count(_mock_db) == 0
+
+
+def _clarify(repo_key=RK, num=6024, message="选择方案 A，请继续"):
+    from src.domains.runtime.routes.issues import clarify_issue
+    return asyncio.run(clarify_issue(
+        1, type("B", (), {"message": message})(),
+        user={"id": 1, "username": "realuser"}))
+
+
+def test_clarify_endpoint_returns_dispatch_result(_mock_db):
+    _seed_issue(_mock_db)
+    from src.domains.runtime.vcs.api_client import VcsApiClient
+    with patch("src.api.issues_center._get_task_issue_info",
+               return_value=(RK, 6024, "conv1")), \
+         patch("src.domains.runtime.vcs.human_token.write_tokens",
+               return_value=[("bot_tok", "bot")]), \
+         patch.object(VcsApiClient, "post_issue_comment",
+                      return_value={"id": 1}), \
+         patch("src.kernel.session_manager.add_message"), \
+         patch("src.api.issues_center._resume_issue_waiting", return_value=True), \
+         patch("src.api.a2a_dispatch.dispatch_issue_continuation",
+               return_value={"status": "dispatched", "dispatched": True,
+                             "queued": False, "failed": False,
+                             "event_seq": 171562, "task_id": "t_new",
+                             "reason": "", "error": ""}):
+        out = _clarify()
+
+    assert out["ok"] is True
+    assert out["dispatch"]["status"] == "dispatched"
+    assert out["event_seq"] == 171562
+    assert out["task_id"] == "t_new"
+    assert out["dispatched"] is True
+
+
+def test_clarify_endpoint_dispatch_failure_non_success(_mock_db):
+    from fastapi import HTTPException
+    _seed_issue(_mock_db)
+    from src.domains.runtime.vcs.api_client import VcsApiClient
+    with patch("src.api.issues_center._get_task_issue_info",
+               return_value=(RK, 6024, "conv1")), \
+         patch("src.domains.runtime.vcs.human_token.write_tokens",
+               return_value=[("bot_tok", "bot")]), \
+         patch.object(VcsApiClient, "post_issue_comment",
+                      return_value={"id": 1}), \
+         patch("src.kernel.session_manager.add_message"), \
+         patch("src.api.issues_center._resume_issue_waiting", return_value=True), \
+         patch("src.api.a2a_dispatch.dispatch_issue_continuation",
+               return_value={"status": "failed", "dispatched": False,
+                             "queued": False, "failed": True,
+                             "event_seq": 0, "task_id": "",
+                             "reason": "no engine", "error": "no engine"}):
+        with pytest.raises(HTTPException) as ei:
+            _clarify()
+    assert ei.value.status_code == 502
+    assert ei.value.detail["dispatch"]["status"] == "failed"
+
+
+def test_846_regression_awaiting_clarify_creates_new_dispatch(_mock_db):
+    """#846：round2 completed → awaiting_input → clarify → 秒级新事件与新任务。"""
+    from src.api import a2a_dispatch as ad
+
+    _seed_issue(_mock_db)
+    before = _event_count(_mock_db)
+    with patch.object(ad, "_resolve_continuation_target",
+                      return_value={"agent": "vod", "scene_id": "dzg",
+                                    "scene_uid": 0, "node_id": "vod",
+                                    "skill_name": "requirements-clarification",
+                                    "skill_id": 0,
+                                    "skill_path": "requirements-clarification",
+                                    "context": "round2 答复"}), \
+         patch.object(ad, "run_a2a_dispatch",
+                      return_value={"status": "ok", "seq": 0}):
+        out = ad.dispatch_issue_continuation(
+            RK, 6024, context="round2 答复", actor="realuser")
+
+    assert out["status"] == "dispatched", out
+    assert _event_count(_mock_db) == before + 1
+    _seq, _etype, _agent, _status = _latest_event(_mock_db)
+    assert _seq == out["event_seq"]
+    assert _etype == "a2a_event" and _agent == "vod"

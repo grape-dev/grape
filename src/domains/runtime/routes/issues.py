@@ -3205,7 +3205,43 @@ async def clarify_issue(issue_id: int, body: _IssueClarifyBody, user: dict = Dep
             log.info(f"Issue clarify: awaiting_input → processing for {repo_key}/#{issue_number}")
     except Exception as e:
         log.warning(f"Issue clarify: restore processing failed: {e}")
+    # Issue #6024：澄清受理续跑后必须真正派发新任务（#846 实证：只置 processing
+    # 不派发会让 awaiting-input 链路长期卡住）。复用 A2A 同一派发入口
+    # （a2a_event + run_a2a_dispatch），并把可判定派发结果回传调用方。
+    _dispatch = {"status": "skipped", "dispatched": False, "queued": False,
+                 "failed": False, "event_seq": 0, "task_id": "", "reason": ""}
+    try:
+        from src.api.a2a_dispatch import dispatch_issue_continuation
+        _dispatch = await asyncio.to_thread(
+            dispatch_issue_continuation, repo_key, issue_number,
+            context=msg, actor=str(user.get("username") or ""), source_seq=0)
+        log.info(f"Issue clarify: continuation dispatch {repo_key}/#{issue_number} "
+                 f"status={_dispatch.get('status')} seq={_dispatch.get('event_seq')} "
+                 f"task={_dispatch.get('task_id') or '-'}")
+    except Exception as e:
+        log.warning(f"Issue clarify: continuation dispatch failed "
+                    f"{repo_key}/#{issue_number}: {e}")
+        _dispatch = {"status": "failed", "dispatched": False, "queued": False,
+                     "failed": True, "event_seq": 0, "task_id": "",
+                     "reason": str(e)[:200], "error": str(e)[:200]}
+    if _dispatch.get("status") == "failed":
+        # 评论已发出、会话已写入，仅续跑派发失败：显式非成功，提示重试只补派发。
+        raise HTTPException(status_code=502, detail={
+            "code": 502,
+            "message": ("澄清已写入 Issue 与任务会话，但续跑任务派发失败："
+                        f"{_dispatch.get('error') or _dispatch.get('reason') or 'unknown'}；"
+                        "请重试澄清以补派发"),
+            "dispatch": _dispatch,
+            "event_seq": _dispatch.get("event_seq") or 0,
+        })
     return {"ok": True, "message": "澄清已发送到 Issue 并同步到任务会话",
+            "resumed": _dispatch.get("status") in ("dispatched", "queued"),
+            "dispatch": _dispatch,
+            "dispatched": bool(_dispatch.get("dispatched")),
+            "queued": bool(_dispatch.get("queued")),
+            "status": _dispatch.get("status") or "",
+            "event_seq": _dispatch.get("event_seq") or 0,
+            "task_id": _dispatch.get("task_id") or "",
             # 归属按真实来源（评审 C-1）：bot 候选可能是 rc/global，也可能是
             # 托管仓 owner-identity 回落（host_user），不得一律报 repo_bot。
             # 二次凭据解析（DB 读 + 解密）同样离开事件循环（评审 I-4）；
