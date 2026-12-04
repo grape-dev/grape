@@ -1599,6 +1599,9 @@ def create_new_repo(body: CreateRepoBody, user: dict = Depends(require_no_sessio
                         actor_user_id=user.get("id") or 0)
                     existing_id = _reuse["hook_id"]
                     _webhook_secret = _reuse["secret"]
+                    # CS2-04：rebuild 分支的旧 hook 已被 resolve 删掉，随后由本入口建新 hook——
+                    # 留痕必须记 after_rebuild，否则审计写「no_existing_hook」与事实相反。
+                    _hook_rebuilt = _reuse["action"] == WEBHOOK_REUSE_REBUILD
                     if _reuse["action"] == WEBHOOK_REUSE_ERROR:
                         _reuse_failed = _host_error_text("webhook_mismatch")
                         raise RuntimeError(
@@ -1628,7 +1631,8 @@ def create_new_repo(body: CreateRepoBody, user: dict = Depends(require_no_sessio
                         **_hcfg["setup_webhook_kwargs"](_webhook_secret, _wh_token, _owner_webhook))
                     # CS8-05：首建 hook 也要留痕（resolve 的 create 分支在此路径不可达）
                     _audit_hook_created(_repo_key, provider, hook_id,
-                                        user.get("id") or 0, entry="create_new_repo")
+                                        user.get("id") or 0, entry="create_new_repo",
+                                        after_rebuild=_hook_rebuilt)
                     # P1-2: 路径 B 成功时写空串（不写 stale 用户 token），webhook 验证依赖 webhook_secret
                     _db_wh_token = "" if _owner_webhook else _wh_token
                     user_db.add_managed_repo(_repo_key, owner, repo_name, webhook_id=hook_id,
@@ -3245,6 +3249,7 @@ def repair_host(owner: str, repo: str, provider: str = Query("", description="�
 
     hid = None
     _ping_retry_hid = False
+    _hook_rebuilt = False
     try:
         hid = _find_fn(_wh_token, owner, repo, webhook_url)
     except Exception as _fe:
@@ -3268,6 +3273,8 @@ def repair_host(owner: str, repo: str, provider: str = Query("", description="�
         hid = _reuse["hook_id"]
         _webhook_secret = _reuse["secret"]
         _wh_password = _webhook_secret if _owner_webhook else bot_token
+        # CS2-04：resolve 的 rebuild 已删旧 hook，本入口随后建新 hook —— 留痕记 after_rebuild
+        _hook_rebuilt = _reuse["action"] == WEBHOOK_REUSE_REBUILD
         if _reuse["action"] == WEBHOOK_REUSE_ERROR:
             _mark("webhook_mismatch", "webhook_mismatch",
                   _host_error_text("webhook_mismatch"))
@@ -3330,7 +3337,8 @@ def repair_host(owner: str, repo: str, provider: str = Query("", description="�
             hid = _setup_fn(_wh_token, owner, repo, webhook_url,
                             **_cfg["setup_webhook_kwargs"](_wh_password, bot_token, _owner_webhook))
             _audit_hook_created(repo_key, _provider, hid, user.get("id") or 0,
-                                entry="repair_host", after_rebuild=_ping_retry_hid)
+                                entry="repair_host",
+                                after_rebuild=_ping_retry_hid or _hook_rebuilt)
         except Exception as _we:
             log.warning(f"repair_host: create webhook failed: {_we}")
             _we_code = _classify_host_failure(_we, _cfg.get("webhook_dialect", ""))

@@ -161,7 +161,7 @@ class MgmtServiceLocal(MgmtService):
         gitcode_webhook_token（gitee/github/gitlab 仓此前恒空）。
 
         Issue #5374（A 档 / D 档）：验签密钥优先级改为
-        ``managed_repos.webhook_secret`` → 平台 webhook 列 → ``grape_t_repo_credentials``。
+        ``managed_repos.webhook_secret`` → ``grape_t_repo_credentials`` → 平台 webhook 列。
         旧顺序把 rc（用户 OAuth token，会随刷新/重新授权漂移）放在最前，随机密钥被
         完全遮蔽 → GitHub 仓反复托管后所有真实投递 403；平台列是平台自写的长期值，
         也优先于会变动的 rc。同时返回 ``webhook_secret_source``（D 档可观测）：验签
@@ -197,6 +197,11 @@ class MgmtServiceLocal(MgmtService):
                 except Exception as _e:  # noqa: BLE001 - 验签读路径不得因密钥环问题抛错
                     log.warning(f"webhook_secret decrypt failed ({repo_key}): {type(_e).__name__}")
                     webhook_secret = ""
+            _rc_token = ""
+            try:
+                _rc_token = str(_repo_credential(repo_key, "webhook") or "")
+            except Exception as _e:  # noqa: BLE001 - rc 读失败按「无 rc」处理，回落平台列
+                log.warning(f"webhook rc read failed ({repo_key}): {type(_e).__name__}")
             if webhook_secret:
                 webhook_token = webhook_secret
                 webhook_secret_source = "webhook_secret"
@@ -204,7 +209,7 @@ class MgmtServiceLocal(MgmtService):
                 # 会取到哪一路？不一致即说明该仓尚未对齐（上游 hook 可能仍是旧密钥）。
                 # 只记来源与存在性，不记值；对账任务据拒绝台账收敛。
                 try:
-                    _rc_legacy = str(_repo_credential(repo_key, "webhook") or "")
+                    _rc_legacy = _rc_token
                     _legacy = _rc_legacy or platform_col or webhook_secret
                     if _legacy and _legacy != webhook_token:
                         _legacy_src = ("repo_credential" if _rc_legacy
@@ -218,12 +223,19 @@ class MgmtServiceLocal(MgmtService):
                                 f"chosen=webhook_secret legacy_source={_legacy_src}")
                 except Exception as _e:  # noqa: BLE001 - 诊断日志不影响验签
                     log.warning(f"webhook dual-read log skipped ({repo_key}): {_e}")
+            elif _rc_token:
+                # F0（架构守护，Critical）：**rc 必须排在平台列之前**。
+                # S82 之后凭据单写 rc、平台 token 列已冻结；全局换发只重建 hook + 写 rc，
+                # 不写平台列 → 若平台列优先，换发后的路径 A 仓会拿「旧 token」验签，
+                # 该 provider 下投递全量 403 且库里看不出异常。平台列只作末位存量兼容。
+                webhook_token = _rc_token
+                webhook_secret_source = "repo_credential"
             elif platform_col:
                 webhook_token = platform_col
                 webhook_secret_source = "platform_column"
             else:
-                webhook_token = str(_repo_credential(repo_key, "webhook") or "")
-                webhook_secret_source = "repo_credential" if webhook_token else "none"
+                webhook_token = ""
+                webhook_secret_source = "none"
         return {
             "repo_key": data.get("repo_key", repo_key),
             "webhook_token": webhook_token,

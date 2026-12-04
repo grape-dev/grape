@@ -296,13 +296,26 @@ class TestWebhookReadPriority:
         assert cfg["webhook_token"] == "S-SECRET"
         assert cfg["webhook_secret_source"] == "webhook_secret"
 
-    def test_platform_column_before_rc(self, monkeypatch, provider, col):
+    def test_rc_before_platform_column(self, monkeypatch, provider, col):
+        """F0（Critical）：rc 必须先于平台列。
+
+        S82 之后凭据单写 rc、平台 token 列冻结；全局换发只「重建 hook + 写 rc」，
+        不写平台列。若平台列优先，换发后的路径 A 仓会拿旧 token 验签 → 该 provider
+        下投递全量 403，且库里看不出异常。
+        """
+        row = {"repo_key": f"{provider}:o/r", "webhook_secret": "", col: "OLD-COLUMN"}
+        cfg = _webhook_cfg(monkeypatch, row, rc_value="NEW-RC-TOKEN")
+        assert cfg["webhook_token"] == "NEW-RC-TOKEN"
+        assert cfg["webhook_secret_source"] == "repo_credential"
+
+    def test_platform_column_used_when_rc_empty(self, monkeypatch, provider, col):
+        """rc 没值时平台列仍作存量兼容位（顺序末位，但不可丢）。"""
         row = {"repo_key": f"{provider}:o/r", "webhook_secret": "", col: "TOKEN-COL"}
-        cfg = _webhook_cfg(monkeypatch, row, rc_value="USER-OAUTH-TOKEN")
+        cfg = _webhook_cfg(monkeypatch, row, rc_value="")
         assert cfg["webhook_token"] == "TOKEN-COL"
         assert cfg["webhook_secret_source"] == "platform_column"
 
-    def test_rc_is_last_resort(self, monkeypatch, provider, col):
+    def test_secret_then_rc_then_none(self, monkeypatch, provider, col):
         row = {"repo_key": f"{provider}:o/r", "webhook_secret": "", col: ""}
         cfg = _webhook_cfg(monkeypatch, row, rc_value="USER-OAUTH-TOKEN")
         assert cfg["webhook_token"] == "USER-OAUTH-TOKEN"
@@ -324,7 +337,7 @@ class TestWebhookReadPriority:
 
         row = {"repo_key": f"{provider}:o/r", "webhook_secret": "",
                col: encrypt("PLAIN-PLATFORM-TOKEN")}
-        cfg = _webhook_cfg(monkeypatch, row, rc_value="USER-OAUTH-TOKEN")
+        cfg = _webhook_cfg(monkeypatch, row, rc_value="")
         assert cfg["webhook_token"] == "PLAIN-PLATFORM-TOKEN", \
             "平台列密文必须解密后再用于验签"
         assert cfg["webhook_secret_source"] == "platform_column"
@@ -332,7 +345,7 @@ class TestWebhookReadPriority:
     def test_platform_column_legacy_plaintext_passes_through(self, monkeypatch, provider, col):
         """存量明文行（无信封分隔符）必须原样可用——向前兼容零迁移。"""
         row = {"repo_key": f"{provider}:o/r", "webhook_secret": "", col: "LEGACY-PLAIN"}
-        cfg = _webhook_cfg(monkeypatch, row, rc_value="USER-OAUTH-TOKEN")
+        cfg = _webhook_cfg(monkeypatch, row, rc_value="")
         assert cfg["webhook_token"] == "LEGACY-PLAIN"
 
 
@@ -1210,6 +1223,24 @@ def test_repair_host_ping_rebuild_writes_audit_row(monkeypatch):
     assert len(create_rows) == 1, f"重建只应有一条 create 行：{create_rows}"
     assert create_rows[0]["detail"]["reason"] == "repair_host:after_rebuild"
     assert create_rows[0]["detail"]["hook_id"] == 777
+    assert added, "重建后仍要落库新 hook 状态"
+
+
+def test_repair_host_resolve_rebuild_audits_after_rebuild(monkeypatch):
+    """CS2-04：path A 残留 secret → resolve 判 rebuild（删旧 hook），入口随后建新 hook。
+
+    留痕必须写 `repair_host:after_rebuild`；这条路径此前只在 ping 重建分支置位，
+    走 resolve 重建时会误写 `no_existing_hook`。
+    """
+    cfg = _repair_cfg(dialect="gitee_v5", find_id=61, created_id=702)
+    added, _ = _patch_repair_host(monkeypatch, cfg=cfg, stored_secret="S-STALE")
+    rows = _capture_audit(monkeypatch)
+
+    repos_mod.repair_host(owner="o", repo="r", provider="gitee",
+                          user={"id": "u2", "username": "bob"})
+    create_rows = [r for r in rows if r["detail"].get("action") == "create"]
+    assert create_rows, f"建 hook 必须有 create 留痕：{rows}"
+    assert create_rows[-1]["detail"]["reason"] == "repair_host:after_rebuild", create_rows[-1]
     assert added, "重建后仍要落库新 hook 状态"
 
 
