@@ -21,7 +21,14 @@ import sys
 
 __all__ = ["PYTHON_ENV_VARS", "MISMATCH_MARKERS", "mismatch_reasons", "repair_hint",
            "sanitize_engine_env", "sanitize_task_env", "strip_process_env",
-           "probe_cli", "check"]
+           "probe_cli", "check",
+           "GIT_IDENTITY_ENV_VARS", "git_identity_reasons", "git_identity_repair_hint",
+           "check_git_identity", "GIT_IDENTITY_FALLBACK_NAME", "GIT_IDENTITY_FALLBACK_EMAIL"]
+
+# Issue #5939：git 提交身份自检（任务 env 为注入侧权威来源；workdir 传入时读 git config）。
+GIT_IDENTITY_ENV_VARS = ("BOT_USERNAME", "BOT_EMAIL")
+GIT_IDENTITY_FALLBACK_NAME = "coding-agent"
+GIT_IDENTITY_FALLBACK_EMAIL = "coding-agent@users.noreply.gitcode.com"
 
 # 只清理这两个变量：PYTHONPATH 是 #2790/#2789 的已知污染源，PYTHONHOME 是本 Issue 的根因。
 PYTHON_ENV_VARS = ("PYTHONHOME", "PYTHONPATH")
@@ -134,6 +141,99 @@ def strip_process_env(env=None, log=None) -> dict:
     if log and removed:
         log(repair_hint(reasons) + f"（worker 进程已剥离 {', '.join(removed)}）")
     return {"status": "stripped", "removed": removed, "reasons": reasons}
+
+
+def _default_git_config_get(key: str, workdir: str = "") -> tuple:
+    """读取 git 配置：返回 (value, error)。git 不可用/读取失败时 error 非空。"""
+    args = ["git"] + (["-C", workdir] if workdir else []) + ["config", "--get", key]
+    try:
+        out = subprocess.run(args, capture_output=True, text=True, timeout=10)
+    except Exception as e:  # git 未安装/超时：无法判定，交给调用方按 unknown 处理
+        return "", f"{type(e).__name__}: {e}"
+    if out.returncode != 0:
+        # `--get` 退出码 1 = 未设置（空身份），不是读取失败。
+        return "", "" if out.returncode == 1 else (out.stderr or "").strip()
+    return (out.stdout or "").strip(), ""
+
+
+def _read_git_identity(workdir: str = "", run=None) -> tuple:
+    """读取 git user.name/user.email：返回 (name, email, error)。"""
+    getter = run or (lambda key: _default_git_config_get(key, workdir))
+    _name, _name_err = getter("user.name")
+    _email, _email_err = getter("user.email")
+    _err = _name_err or _email_err
+    return (_name or "").strip(), (_email or "").strip(), _err
+
+
+def git_identity_reasons(workdir: str = "", env=None, run=None) -> list:
+    """列出提交身份为空的可读原因（空列表 = 身份可用）。
+
+    - 传入 `workdir` → 读该工作区实际生效的 `git config user.name/user.email`（权威）；
+    - 未传 `workdir` → 校验任务 env 中的 `BOT_USERNAME`/`BOT_EMAIL`（注入侧权威来源，
+      也是 runbook 预置 git 身份用的变量）。二者缺一即视为空身份。
+    """
+    if workdir:
+        _name, _email, _err = _read_git_identity(workdir, run=run)
+        if _err:
+            return []
+        _scope = f"workdir={workdir}"
+    else:
+        _env = os.environ if env is None else env
+        _name = str(_env.get("BOT_USERNAME") or "").strip()
+        _email = str(_env.get("BOT_EMAIL") or "").strip()
+        _scope = "task env"
+    reasons = []
+    if not _name:
+        reasons.append(f"{_scope} git user.name 为空（BOT_USERNAME 未注入或为空）")
+    if not _email:
+        reasons.append(f"{_scope} git user.email 为空（BOT_EMAIL 未注入或为空）")
+    return reasons
+
+
+def git_identity_repair_hint(reasons=None) -> str:
+    """空 git 身份的可执行修复步骤（启动自检阻断文案）。"""
+    reasons = list(reasons or [])
+    head = ("git 提交身份为空，继续执行会在 commit 时报 `empty ident name`"
+            + ("：" + "；".join(reasons) if reasons else ""))
+    return (
+        f"{head}。修复：① 预置身份 `grape git config user.name "
+        f"\"${{BOT_USERNAME:-{GIT_IDENTITY_FALLBACK_NAME}}}\"`、"
+        f"`grape git config user.email \"${{BOT_EMAIL:-{GIT_IDENTITY_FALLBACK_EMAIL}}}\"`；"
+        f"② 复验 `grape git config --get user.name` / `--get user.email` 均非空；"
+        f"③ 仍为空则检查任务 env 是否注入 BOT_USERNAME/BOT_EMAIL（派发侧 "
+        f"_inject_bot_agent_env），修复后重试。")
+
+
+def check_git_identity(workdir: str = "", env=None, log=None, run=None) -> dict:
+    """Issue #5939 启动自检：git 提交身份为空时 **blocked** 并给出可执行修复提示。
+
+    返回 {"status": "ok"|"blocked"|"unknown", "reasons": [...], "detail": ...}。
+    - 身份为空 → blocked（调用方应按 fail-closed 阻断提交/任务）；
+    - git 不可用/读取异常 → unknown（不误阻断）。
+    """
+    say = log or (lambda msg: None)
+    if workdir:
+        _name, _email, _err = _read_git_identity(workdir, run=run)
+        if _err:
+            say(f"git 身份自检跳过（读取失败：{_err}）")
+            return {"status": "unknown", "reasons": [], "detail": _err,
+                    "identity": {"name": _name, "email": _email}}
+        reasons = []
+        if not _name:
+            reasons.append(f"workdir={workdir} git user.name 为空")
+        if not _email:
+            reasons.append(f"workdir={workdir} git user.email 为空")
+        identity = {"name": _name, "email": _email}
+    else:
+        reasons = git_identity_reasons(env=env)
+        _env = os.environ if env is None else env
+        identity = {"name": str(_env.get("BOT_USERNAME") or "").strip(),
+                    "email": str(_env.get("BOT_EMAIL") or "").strip()}
+    if not reasons:
+        return {"status": "ok", "reasons": [], "detail": "", "identity": identity}
+    hint = git_identity_repair_hint(reasons)
+    say(hint)
+    return {"status": "blocked", "reasons": reasons, "detail": hint, "identity": identity}
 
 
 def probe_cli(binary: str = "", env=None, timeout: float = 0.0) -> tuple:

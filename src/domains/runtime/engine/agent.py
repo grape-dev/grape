@@ -4625,6 +4625,19 @@ async def _execute_task_impl(client, task, engine_name: str = ""):
             except Exception as e:
                 log.warning(f"codearts data dir setup failed: {e}")
 
+    # Issue #5939：git 任务启动自检——BOT_USERNAME/BOT_EMAIL 为空时阻断（fail-closed），
+    # 避免 runbook 把 user.name/user.email 配成空串后 commit 报 empty ident name。
+    try:
+        if _repogit_cwd.is_git_agent(task.get("agent_type") or "") and "BOT_USERNAME" in env:
+            from src.domains.runtime.engine.cli_env_guard import check_git_identity as _check_git_identity
+            _gi = _check_git_identity(env=env, log=log.warning)
+            if _gi.get("status") == "blocked":
+                _gi_msg = f"git_identity_missing: {_gi.get('detail')}"
+                log.warning(f"task {tid}: startup git identity self-check blocked: {_gi.get('detail')}")
+                return {"_error": _gi_msg, "_started": False}
+    except Exception as _gi_e:
+        log.warning(f"task {tid}: git identity self-check skipped: {_gi_e}")
+
     done = None
     batch = []
     started = False

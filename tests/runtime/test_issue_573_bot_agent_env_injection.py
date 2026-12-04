@@ -114,13 +114,16 @@ class TestInjectBotAgentEnv:
         assert env["BOT_USERNAME"] == "manual_bot"
         assert env["AGENT_NAME"] == "manual_name"
 
-    def test_empty_bot_username_still_injected(self, monkeypatch):
-        """bot username 解析为空串 → 仍注入空值（与原 coding 行为一致，skill 侧降级）"""
+    def test_empty_bot_username_falls_back(self, monkeypatch):
+        """Issue #5939：bot username 解析为空 → 兜底 coding-agent（git 身份不为空）"""
         monkeypatch.setattr(ep, "_resolve_bot_username_info", lambda rk: ("", "none"))
         monkeypatch.setattr(ep, "get_agent_display_name", lambda at: "Issue Agent")
         env = {}
         _inject_bot_agent_env(env, "gitcode:octo/issue573", "issue")
-        assert env["BOT_USERNAME"] == ""
+        assert env["BOT_USERNAME"] == "coding-agent"
+        assert env["BOT_USERNAME_SOURCE"] == "fallback"
+        assert env["BOT_EMAIL"] == "coding-agent@users.noreply.gitcode.com"
+        assert env["BOT_EMAIL_SOURCE"] == "fallback"
         assert env["AGENT_NAME"] == "Issue Agent"
 
 
@@ -143,9 +146,10 @@ class TestSingleHelperPath:
     def test_no_coding_gated_bot_username_blocks_left(self):
         """event_pipeline 源码不再存在 coding 门控的 BOT_USERNAME 注入块"""
         src = inspect.getsource(ep)
-        assert 'env_extra["BOT_USERNAME"]' not in src
+        helper_src = inspect.getsource(ep._inject_bot_agent_env)
         assert 'env["BOT_USERNAME"]' not in src
-        # helper 是唯一写入点
+        # helper 是唯一写入点：模块内 BOT_USERNAME 赋值全部落在 helper 体内
+        assert src.count('env_extra["BOT_USERNAME"]') == helper_src.count('env_extra["BOT_USERNAME"]')
         assert src.count('_inject_bot_agent_env(env') >= 3  # enqueue/direct/build_task_env
 
     def test_agent_name_reserved_for_scene_custom_env(self):
