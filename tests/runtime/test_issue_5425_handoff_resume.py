@@ -42,7 +42,7 @@ def _wipe():
     with db_lock:
         c = db.cursor()
         for tid in ("t_r1", "t_r1_ok", "t_r1_busy", "t_r1_nocap", "t_r1_nosess",
-                    "t_r1_mate", "t_r1_second"):
+                    "t_r1_mate", "t_r1_second", "t_fq_1", "t_fq_2"):
             c.execute("DELETE FROM agent_tasks WHERE id=?", (tid,))
         c.execute("DELETE FROM issue WHERE repo_key=? AND issue_number=?", (REPO, str(ISSUE_NUM)))
         c.execute("DELETE FROM devops_pipeline_scene WHERE scene_id='scene-5425'")
@@ -204,6 +204,38 @@ def test_stale_complete_cannot_kill_pending_resume(monkeypatch):
           errors=json.dumps([{"error_code": "HANDOFF_RESUME", "attempt": 1}]))
     assert svc.complete_task("t_r1_ok", "stale client completion", 0) is None
     assert _row("t_r1_ok")[0] == "queued"
+
+
+def test_failed_run_skips_handoff_gate(monkeypatch):
+    """失败结束（exit!=0、无结构化产出）不触发交接闸门——失败归重试机器，
+    不得被当成「待补交接」回队（否则 crash 的运行会拿着引导语再跑一轮）。"""
+    calls = _alert_spy(monkeypatch)
+    _seed("t_fq_1", status="running", runtime_session_id="sess-fq")
+    assert svc.finalize_by_stream_end("t_fq_1", "boom: agent crashed", 1) is True
+    row = _row("t_fq_1")
+    marks = [e.get("error_code") for e in _errors_of(row) if isinstance(e, dict)]
+    assert row[0] != "queued", "失败运行不得被回队续跑"
+    assert "HANDOFF_RESUME" not in marks
+    assert "HANDOFF_MISSING" not in marks
+    assert calls == [], "失败运行不得发升级告警"
+    assert (row[1] or "").startswith("ORIGINAL"), "prompt 不得被引导语覆盖"
+
+
+def test_structured_output_with_nonzero_exit_still_gates(monkeypatch):
+    """exit!=0 但带 actions+conclusion（可复活为成功）→ 仍按成功运行判交接。"""
+    _alert_spy(monkeypatch)
+    out = json.dumps({"actions": ["noop"], "conclusion": "done"})
+    _seed("t_fq_2", status="running", runtime_session_id="sess-fq2")
+    with db_lock:
+        c = db.cursor()
+        c.execute("UPDATE agent_tasks SET result_text=?, self_reported=1 WHERE id=?",
+                  (out, "t_fq_2"))
+        db.commit()
+    assert svc.finalize_by_stream_end("t_fq_2", out, 1) is False  # 闸门命中 → 回队续跑
+    row = _row("t_fq_2")
+    assert row[0] == "queued"
+    marks = [e.get("error_code") for e in _errors_of(row) if isinstance(e, dict)]
+    assert "HANDOFF_RESUME" in marks
 
 
 def test_stale_stream_end_cannot_kill_pending_resume(monkeypatch):

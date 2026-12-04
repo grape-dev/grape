@@ -7673,9 +7673,35 @@ def finalize_by_stream_end(task_id: str, fallback_text: str = "", exit_code: int
     # 缺交接 → 立即告警（alert_at=1），然后**照常收尾**，不把任务挂在 running。
     # Issue #5425 R1：首次缺交接先尝试「原会话续跑一次」；续跑轮尚未收尾时
     # 旧流的收尾信号不得把任务定案（否则会杀掉正在等待认领的续跑轮）。
+    # Issue #5425（失败运行豁免）：交接闸门只判「跑成功但没交接」的运行。
+    # 失败结束（exit_code != 0 且没有可复活为成功的结构化产出）归重试机器，
+    # 不得被续跑闸门当成「待补交接」回队——那会让 crash 的运行拿着交接引导语
+    # 再跑一轮，既补不上交接又浪费一次执行。
+    _failed_run = False
+    if isinstance(exit_code, int) and exit_code != 0:
+        _structured_ok = False
+        try:
+            from src.api.event_store import parse_agent_output_json as _poj
+
+            for _cand in (((task.get("result_text") or "")
+                           if task.get("self_reported") == 1 else ""),
+                          (fallback_text or "")):
+                _o = _poj(_cand)
+                if _o and _o.get("actions") and _o.get("conclusion"):
+                    _structured_ok = True
+                    break
+        except Exception:  # noqa: BLE001 - 解析失败按失败运行处理（不放宽到闸门）
+            _structured_ok = False
+        if not _structured_ok:
+            _failed_run = True
+            log.info(f"finalize_by_stream_end: task {task_id} ended exit_code={exit_code} "
+                     f"without structured output, skip handoff gate (failed run)")
     try:
         from src.domains.runtime import handoff_guard as _hg
-        _rep = _hg.check_task_handoff(task)
+        if _failed_run:
+            _rep = {"status": _hg.STATUS_NOT_REQUIRED, "reason": "run_failed"}
+        else:
+            _rep = _hg.check_task_handoff(task)
         if _rep.get("status") == _hg.STATUS_MISSING:
             _miss = _hg.register_missing_handoff(task, alert_at=1) or {}
             _sent = False
