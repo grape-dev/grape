@@ -82,6 +82,13 @@ lint: ## Basic import/syntax check + undefined-name ratchet (F821) + duplicate-d
 	$(PYTHON) scripts/engine_descriptor_drift.py
 	$(PYTHON) scripts/sandbox_manifest_drift.py
 	$(PYTHON) scripts/check_frontend_syntax_target.py
+	$(PYTHON) scripts/check_change_size.py --warn
+	$(PYTHON) scripts/check_metric_collectable.py --warn
+	$(PYTHON) scripts/check-secrets.py
+	$(TEST_PYTHON) -m pytest -q tests/mgmt/test_no_binary_platform_dispatch.py \
+		tests/mgmt/test_provider_neutral_callsites.py \
+		tests/mgmt/test_webhook_single_source.py \
+		tests/mgmt/test_vcs_capabilities_probe.py
 
 clean: ## Remove build artifacts and caches
 	rm -rf build/ dist/ *.egg-info src/*.egg-info

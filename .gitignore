@@ -103,6 +103,9 @@ scripts/check_*.py
 # Issue #4158：Makefile lint / scripts/check-all.sh / .github/workflows/lint.yml 引用的门禁脚本
 !scripts/check_duplicate_defs.py
 !scripts/check_f811.py
+# Issue #5993 C 档：改动规模 / 指标可采集机检（Makefile lint / check-all.sh 引用）
+!scripts/check_change_size.py
+!scripts/check_metric_collectable.py
 # Issue #4295：db_lock 锁内外部 IO 门禁（Makefile lint 引用）
 !scripts/check_db_lock_external_io.py
 # Issue #4338：前端浏览器基线 + 产物语法门禁（check-all.sh / CI / 部署构建线引用）

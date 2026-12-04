@@ -27,6 +27,9 @@ echo "=== Running all contract checks ==="
 "$PY" scripts/check_frontend_syntax_target.py || exit 1
 "$PY" scripts/check-health-contract.py || exit 1
 "$PY" scripts/check-secrets.py || exit 1
+# Issue #5993 C 档：三类新机检先告警一周（--warn），期满去掉 --warn 转阻断。
+"$PY" scripts/check_change_size.py --warn || exit 1
+"$PY" scripts/check_metric_collectable.py --warn || exit 1
 # Issue #536：危险 DDL 卡点——db_setup.py 新增 DROP/RENAME/MODIFY COLUMN 必须收口
 "$PY" scripts/check-destructive-ddl.py || exit 1
 # Issue #2227：grape CLI 能力漂移卡点——部署线必须支持 `git-repo commits --sha`

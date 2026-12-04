@@ -1,0 +1,136 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""新增指标可采集门禁（Issue #5993 C 档）。
+
+规则：本次 diff **新增**的 Prometheus ``Counter`` 必须在某个 ``collect*``
+函数（指标采样入口）里出现，否则注册了却永远没有样本，监控面板静默为空。
+
+``--warn`` 为告警模式（先跑一周再阻断）。
+
+用法：
+    python scripts/check_metric_collectable.py --base origin/dev
+    python scripts/check_metric_collectable.py --base origin/dev --warn
+"""
+from __future__ import annotations
+
+import argparse
+import ast
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+COUNTER_RE = re.compile(r"\bCounter\s*\(\s*[\"']([^\"']+)[\"']")
+COLLECT_NAME_RE = re.compile(r"^collect", re.IGNORECASE)
+
+
+def added_lines(diff_text: str) -> list[str]:
+    lines = []
+    for line in (diff_text or "").splitlines():
+        if line.startswith("+++") or line.startswith("---"):
+            continue
+        if line.startswith("+"):
+            lines.append(line[1:])
+    return lines
+
+
+def new_counter_names(diff_text: str) -> list[str]:
+    names = []
+    for line in added_lines(diff_text):
+        names.extend(COUNTER_RE.findall(line))
+    return sorted(set(names))
+
+
+def _collect_blocks(text: str) -> list[str]:
+    """返回所有 ``collect*`` 函数源码块（AST 行号切分，语法错误时降级空）。"""
+    try:
+        tree = ast.parse(text)
+    except SyntaxError:
+        return []
+    lines = text.splitlines()
+    blocks = []
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        if not COLLECT_NAME_RE.search(node.name):
+            continue
+        start = node.lineno - 1
+        end = getattr(node, "end_lineno", start + 1)
+        blocks.append("\n".join(lines[start:end]))
+    return blocks
+
+
+def iter_python_files(root: str | Path):
+    root = Path(root)
+    for p in root.rglob("*.py"):
+        if "__pycache__" in p.parts:
+            continue
+        yield p
+
+
+def is_collectable(name: str, sources) -> bool:
+    """name 是否在任一源文件的 collect* 函数里出现（采样样本存在）。"""
+    if isinstance(sources, str):
+        sources = [sources]
+    for text in sources:
+        for block in _collect_blocks(text):
+            if name in block:
+                return True
+    return False
+
+
+def check_names(names: list[str], root: str | Path = "src") -> list[str]:
+    texts = []
+    for p in iter_python_files(root):
+        try:
+            texts.append(p.read_text(encoding="utf-8", errors="ignore"))
+        except OSError:
+            continue
+    return [n for n in names if not is_collectable(n, texts)]
+
+
+def _git(*args: str) -> str:
+    proc = subprocess.run(["git", *args], capture_output=True, text=True)
+    return proc.stdout if proc.returncode == 0 else ""
+
+
+def collect(base: str = "", head: str = "HEAD", root: str = "src") -> dict:
+    ranges = []
+    if base:
+        ranges.append(f"{base}...{head}")
+    ranges.append(f"{head}~1...{head}")
+    diff = ""
+    for rng in ranges:
+        diff = _git("diff", "--unified=0", rng)
+        if diff:
+            break
+    names = new_counter_names(diff)
+    missing = check_names(names, root)
+    return {"new_counters": names, "missing": missing}
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="新增 Counter 必须在 collect() 出现样本")
+    ap.add_argument("--base", default=os.environ.get("GRAPE_PR_DIFF", ""))
+    ap.add_argument("--head", default="HEAD")
+    ap.add_argument("--root", default="src")
+    ap.add_argument("--warn", action="store_true", help="告警模式：只打印不阻断")
+    args = ap.parse_args(argv)
+
+    result = collect(args.base, args.head, args.root)
+    if not result["new_counters"]:
+        print("check-metric-collectable: OK（本次无新增 Counter）")
+        return 0
+    if not result["missing"]:
+        print(f"check-metric-collectable: OK（{len(result['new_counters'])} 个新增 Counter 均有采集样本）")
+        return 0
+    prefix = "WARN" if args.warn else "FAIL"
+    for name in result["missing"]:
+        print(f"[{prefix}] 新增 Counter {name!r} 未在任何 collect* 函数中出现样本",
+              file=sys.stderr)
+    return 0 if args.warn else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

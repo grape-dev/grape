@@ -39,6 +39,68 @@ PATTERNS = [
                 re.IGNORECASE), "Access Key 明文赋值"),
 ]
 
+# ── Issue #5993 C 档：INSERT/UPDATE 字面量中的 *_secret/*token* 明文 ──────────
+# 存量扫描只按单行正则；密钥被直接写进 SQL 字面量时（INSERT ... VALUES('plain')
+# / UPDATE ... SET token='plain'）同样会入库，必须单独识别。默认告警（先跑一周），
+# ``--enforce-sql-secrets`` 后阻断。
+SQL_TOKEN_COL_RE = re.compile(r"\b[A-Za-z0-9_]*(?:secret|token)[A-Za-z0-9_]*\b",
+                              re.IGNORECASE)
+_QUOTED = r"(?:'([^']{1,300})'|\"([^\"]{1,300})\")"
+SQL_UPDATE_SET_RE = re.compile(
+    r"\b([A-Za-z_][A-Za-z0-9_]*)\s*=\s*" + _QUOTED, re.IGNORECASE)
+SQL_INSERT_COLS_RE = re.compile(
+    r"\bINSERT\s+INTO\b[^()]*\(([^)]*)\)\s*VALUES\s*\(([^)]*)\)",
+    re.IGNORECASE | re.DOTALL)
+SQL_VALUE_RE = re.compile(_QUOTED)
+SQL_PLACEHOLDER_RE = re.compile(r"^(?:%s|%\w+|\?[\w]*|:\w+|\$\d+|NULL)$", re.IGNORECASE)
+SQL_STATEMENT_RE = re.compile(r"(?is)\b(?:INSERT\s+INTO|UPDATE)\b[^;]*")
+
+
+def _looks_like_placeholder(value: str) -> bool:
+    v = (value or "").strip()
+    return (not v) or bool(SQL_PLACEHOLDER_RE.match(v)) or ("{" in v and "}" in v)
+
+
+def _masked(value: str) -> str:
+    return value[:8] + "…" if len(value) > 9 else value
+
+
+def scan_sql_secret_literals(text: str) -> list[tuple]:
+    """返回 [(行号, 脱敏片段)]：SQL 里 token/secret 列被赋了非占位字面量。"""
+    out = []
+    for stmt in SQL_STATEMENT_RE.finditer(text or ""):
+        block = stmt.group(0)
+        if not SQL_TOKEN_COL_RE.search(block):
+            continue
+        pairs: list[tuple[int, str]] = []
+        # UPDATE ... SET token = 'literal'（也覆盖 MySQL 的 INSERT ... SET）
+        for m in SQL_UPDATE_SET_RE.finditer(block):
+            col = m.group(1)
+            if not SQL_TOKEN_COL_RE.search(col):
+                continue
+            value = m.group(2) if m.group(2) is not None else m.group(3)
+            if _looks_like_placeholder(value):
+                continue
+            pairs.append((stmt.start() + m.start(2), value))
+        # INSERT INTO t (cols) VALUES (vals)：按列序对齐后只查 token/secret 列
+        for m in SQL_INSERT_COLS_RE.finditer(block):
+            cols = [c.strip().strip('`"') for c in m.group(1).split(",")]
+            vals = [(v.group(1) if v.group(1) is not None else v.group(2))
+                    for v in SQL_VALUE_RE.finditer(m.group(2))]
+            for idx, col in enumerate(cols):
+                if idx >= len(vals) or not SQL_TOKEN_COL_RE.search(col):
+                    continue
+                if _looks_like_placeholder(vals[idx]):
+                    continue
+                base = stmt.start() + m.start(2)
+                offset = m.group(2).find(vals[idx])
+                pairs.append((base + max(offset, 0), vals[idx]))
+        for start, value in pairs:
+            lineno = text.count("\n", 0, start) + 1
+            out.append((lineno, f"SQL token/secret 明文 {_masked(value)}"))
+    return out
+
+
 ALLOW_MARK = "secrets-check: allow"
 SKIP_DIRS = {".git", "__pycache__", "node_modules", ".venv", "venv", "release", "staging", ".pytest_cache"}
 SKIP_EXT = {".png", ".jpg", ".jpeg", ".gif", ".ico", ".svg", ".woff", ".woff2", ".ttf",
@@ -90,6 +152,10 @@ def scan(rel_paths: list) -> list:
                     masked = tok[:10] + "…" if len(tok) > 12 else tok
                     hits.append((rel, idx, desc, masked, snippet[:80]))
                     break
+        text = "\n".join(lines)
+        if ALLOW_MARK not in text:
+            for idx, masked in scan_sql_secret_literals(text):
+                hits.append((rel, idx, "SQL token/secret 明文", masked, ""))
     return hits
 
 
@@ -97,6 +163,8 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="全仓明文密钥扫描")
     ap.add_argument("--dir", action="append", default=None,
                     help="只扫描指定目录（可多次）；默认扫描 git 跟踪文件全量")
+    ap.add_argument("--enforce-sql-secrets", action="store_true",
+                    help="把 SQL token/secret 字面量命中也作为阻断（默认仅告警一周）")
     args = ap.parse_args()
 
     if args.dir:
@@ -111,13 +179,23 @@ def main() -> int:
         rels = tracked_files()
 
     hits = scan(rels)
-    if hits:
+    sql_hits = [h for h in hits if h[2] == "SQL token/secret 明文"]
+    plain_hits = [h for h in hits if h[2] != "SQL token/secret 明文"]
+    if plain_hits:
         print("secrets-check 未通过（禁止把明文密钥合入任何分支）：")
-        for rel, idx, desc, masked, snippet in hits:
+        for rel, idx, desc, masked, snippet in plain_hits:
             print(f"  [{desc}] {rel}:{idx}  {masked}  | {snippet}")
-        print(f"\n共 {len(hits)} 处。修法：改为读环境变量或非入库配置"
+        print(f"\n共 {len(plain_hits)} 处。修法：改为读环境变量或非入库配置"
               f"（见 scripts/obs_credentials.py）；确属模式/占位示例请加行内标记 `{ALLOW_MARK}`。")
         return 1
+    if sql_hits:
+        level = "FAIL" if args.enforce_sql_secrets else "WARN"
+        print(f"secrets-check SQL 字面量检查（{level}）：")
+        for rel, idx, desc, masked, _snippet in sql_hits:
+            print(f"  [{desc}] {rel}:{idx}  {masked}")
+        if args.enforce_sql_secrets:
+            return 1
+        print("（Issue #5993：先告警一周，后续以 --enforce-sql-secrets 阻断）")
     print(f"secrets-check: OK（{len(rels)} 个文件无明文密钥）")
     return 0
 
