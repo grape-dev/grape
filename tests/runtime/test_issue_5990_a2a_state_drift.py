@@ -104,6 +104,26 @@ class TestLifecycleCombination:
                 (REPO_KEY, ISSUE_NUMBER)).fetchone()
         assert row[0] == "cancelled", "一致性校验不得写平台状态"
 
+    def test_consistency_reader_backfills_platform_closed(self):
+        # Issue #5990 QA 复审：注入 state_reader 的提前返回分支也必须回填
+        # platform_closed，否则终态平台会被一致性校验误判成 open。
+        _seed_issue("cancelled")
+        out = idem.check_issue_state_consistency(
+            REPO_KEY, ISSUE_NUMBER, state_reader=lambda *a: "open")
+        assert out["platform_status"] == "cancelled", out
+        assert out["platform_closed"] is True, out
+        assert out["drift"] is True and out["recoverable"] is True, out
+        assert out["verdict"] == "drift_recoverable", out
+
+    def test_consistency_missing_platform_row_is_open(self):
+        # 平台无该 Issue 行 → platform_closed 明确为 False（VCS 权威兜底）。
+        _clean_issue()
+        out = idem.check_issue_state_consistency(
+            REPO_KEY, ISSUE_NUMBER, state_reader=lambda *a: "closed")
+        assert out["platform_closed"] is False, out
+        assert out["vcs_state"] == "closed", out
+        assert out["verdict"] == "platform_open_vcs_closed", out
+
 
 class TestHandoffErrorAndRecovery(A2AGuardTestBase):
     def _body(self, force=False):
@@ -172,6 +192,19 @@ class TestHandoffErrorAndRecovery(A2AGuardTestBase):
         assert data["platform_status"] == "completed", data
         assert data["vcs_state"] == "open", data
         assert data["drift"] is True, data
+
+    def test_force_recovers_completed_open_drift(self, monkeypatch):
+        # Issue #5990 QA 复审：需求明确覆盖 cancelled/completed 两种终态漂移，
+        # force 恢复用例此前仅覆盖 cancelled+open，此处补 completed+open。
+        monkeypatch.setattr(idem, "_vcs_issue_state", lambda *a: "open")
+        _seed_issue("completed", completed_reason="issue_closed")
+        client = self._setup()
+        resp = client.post("/api/a2a", json=self._body(force=True))
+        assert resp.status_code == 200, resp.text
+        data = resp.json()
+        assert data.get("skipped") != "issue_status_drift", data
+        assert data.get("error_code") != A2A_ISSUE_STATUS_DRIFT, data
+        assert self._events_for("coding"), "completed+open 漂移 force=true 应恢复重发"
 
 
 class TestStatusConsistencyEndpoint:

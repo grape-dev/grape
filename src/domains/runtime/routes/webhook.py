@@ -1142,11 +1142,15 @@ def _repo_key_to_repository(repo_key: str) -> str:
 
 def _a2a_skip_reason(skipped: str, *, issue_number=None, agent: str = "",
                      expected_repository: str = "",
-                     actual_repository: str = "") -> str:
+                     actual_repository: str = "",
+                     platform_status: str = "",
+                     vcs_state: str = "") -> str:
     """Issue #2555：跳过码 → 中文可读原因（为什么被跳过 + 下一步怎么做）。
 
-    只暴露调用方可理解的信息（单号/仓库/目标 Agent），不含 token、内部路径、
-    scene id 或节点清单。
+    只暴露调用方可理解的信息（单号/仓库/目标 Agent/双态状态），不含 token、内部
+    路径、scene id 或节点清单。Issue #5990：``issue_status_drift`` 模板含
+    ``{platform_status}``/``{vcs_state}`` 占位符，必须在此一并格式化，否则无 reason
+    调用会原样返回花括号模板。
     """
     _template = _A2A_SKIP_REASON_STATIC.get(skipped)
     if not _template:
@@ -1155,7 +1159,9 @@ def _a2a_skip_reason(skipped: str, *, issue_number=None, agent: str = "",
         return _template.format(
             issue_number="" if issue_number is None else issue_number,
             agent=agent, expected_repository=expected_repository or "-",
-            actual_repository=actual_repository or "-")
+            actual_repository=actual_repository or "-",
+            platform_status=platform_status or "unknown",
+            vcs_state=vcs_state or "unknown")
     except (KeyError, IndexError, ValueError):
         return _template
 
@@ -3982,10 +3988,9 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
                 _state_note = (f"platform_status={_platform_status},"
                                f"vcs_state={_vcs_state}")
                 if _block_code == "issue_status_drift":
-                    _block_reason = (
-                        f"Issue #{issue_number} 平台状态与 VCS 状态不一致"
-                        f"（{_state_note}），A2A 已拒绝且未创建任务；"
-                        f"可带 force=true 重发，或先恢复平台任务后重试。")
+                    _block_reason = _a2a_skip_reason(
+                        _block_code, issue_number=issue_number,
+                        platform_status=_platform_status, vcs_state=_vcs_state)
                 else:
                     _block_reason = _a2a_skip_reason(
                         _block_code, issue_number=issue_number)

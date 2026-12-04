@@ -705,6 +705,10 @@ def check_issue_lifecycle(repo_key: str, issue_number, state_reader=None) -> dic
     out["completed_reason"] = completed_reason
     out["platform_status"] = status or ""
     out["stage"] = stage
+    # Issue #5990 QA 复审：``platform_closed`` 必须在**所有**返回分支回填——旧实现只在
+    # 主路径赋值，注入 ``state_reader`` / 平台无 Issue 行提前 return 时该项缺失，
+    # ``check_issue_state_consistency`` 取 bool(None)=False 会把终态平台误判成 open。
+    out["platform_closed"] = status in CLOSED_ISSUE_STATES
 
     # 测试/离线注入的 reader 视为 VCS 权威；仍走组合判定。
     if state_reader is not None:
@@ -750,8 +754,7 @@ def check_issue_lifecycle(repo_key: str, issue_number, state_reader=None) -> dic
     vcs_state = _vcs_issue_state(repo_key, issue_number)
     out["vcs_state"] = vcs_state
     out["vcs_closed"] = vcs_state == "closed"
-    platform_closed = status in CLOSED_ISSUE_STATES
-    out["platform_closed"] = platform_closed
+    platform_closed = bool(out["platform_closed"])
 
     if status in ("cancelled", "canceled"):
         _real_closed = vcs_state == "closed"
