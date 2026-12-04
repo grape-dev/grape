@@ -101,6 +101,60 @@ def test_set_managed_repo_webhook_secret_readback_compares_plaintext():
     assert get_webhook_secret(rk) == "S-set", "回读比对须解密后再比，否则永远不一致"
 
 
+def test_degraded_secret_update_leaves_no_false_audit(monkeypatch):
+    """C3：webhook_secret 写入降级（列缺失/DDL 未迁移）时密钥没落库，不得留「已写」审计行。
+
+    构造：SELECT 正常（列在）、只让带 `webhook_secret=` 的 UPDATE 抛「列不存在」，
+    触发 add_managed_repo 的降级写；审计必须按**实际落库值**判，而不是调用方请求值。
+    """
+    import sqlite3
+
+    from src.domains.mgmt.user import db as mgmt_db
+
+    conn = sqlite3.connect(":memory:")
+    conn.execute(
+        "CREATE TABLE managed_repos (repo_key TEXT PRIMARY KEY, repo_owner TEXT DEFAULT '', "
+        "repo_name TEXT DEFAULT '', full_name TEXT DEFAULT '', webhook_id INTEGER DEFAULT 0, "
+        "dev_scene TEXT DEFAULT '', bot_gitcode_token TEXT DEFAULT '', "
+        "gitcode_webhook_token TEXT DEFAULT '', bot_username TEXT DEFAULT '', "
+        "github_webhook_token TEXT DEFAULT '', bot_github_token TEXT DEFAULT '', "
+        "webhook_secret TEXT DEFAULT '', host_user_id TEXT DEFAULT '', org_id TEXT DEFAULT '')")
+    conn.execute("INSERT INTO managed_repos (repo_key, webhook_secret) VALUES (?, ?)",
+                 ("github:o/degraded", ""))
+    conn.commit()
+
+    class _Cursor:
+        def __init__(self, real):
+            self._real = real
+
+        def execute(self, sql, *a):
+            if "webhook_secret=?" in sql:
+                raise sqlite3.OperationalError("no such column: webhook_secret")
+            return self._real.execute(sql, *a)
+
+        def __getattr__(self, name):
+            return getattr(self._real, name)
+
+    class _Conn:
+        def cursor(self):
+            return _Cursor(conn.cursor())
+
+        def commit(self):
+            return conn.commit()
+
+    monkeypatch.setattr(mgmt_db, "_mg_db", _Conn())
+    rows = []
+    monkeypatch.setattr(mgmt_db, "_audit_managed_secret_change",
+                        lambda rk, before, after: rows.append((rk, before, after)))
+
+    mgmt_db.add_managed_repo("github:o/degraded", "o", "degraded",
+                             webhook_id=1, webhook_secret="S-NOT-STORED")
+    # 判据：传给审计的 before/after 必须相等（= `_audit_managed_secret_change` 的
+    # 「值真的变了才落行」守卫会直接 return），而不是拿请求的明文当 after。
+    changed = [r for r in rows if r[1] != r[2]]
+    assert changed == [], f"写入降级时不得声称密钥已写：{changed}"
+
+
 # ===========================================================================
 # B/C. 兼容与失败方向
 # ===========================================================================

@@ -1771,8 +1771,11 @@ def add_managed_repo(repo_key: str, repo_owner: str, repo_name: str, webhook_id:
         # 放在锁内会把全局临界区拉长（与同文件 clear/set 的锁外审计口径一致）。
         # C1：前后值都是密文信封（nonce 随机），必须解密成明文再比，
         # 否则「复用同值」每次都会被判成变更、白刷一条链（CS8-05 语义）。
+        # C3：after 取**实际落库值** `_final_secret`，不用调用方请求的明文——列缺失/
+        # 写库降级的分支里 webhook_secret 根本没写进去，按请求值判会落一条假的
+        # secret_written（可观测性语义错）。
         _secret_before_plain = _decode_webhook_secret(_secret_before)
-        _secret_after_plain = webhook_secret or _secret_before_plain
+        _secret_after_plain = _decode_webhook_secret(_final_secret)
         _audit_managed_secret_change(repo_key, _secret_before_plain, _secret_after_plain)
         return True
     except Exception as e:
