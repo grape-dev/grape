@@ -434,7 +434,7 @@ UNTRACKED_SNAPSHOT_DIR = "untracked"
 # Issue #5044：平台物化目录（.skills 等）被 .gitignore 忽略，git 证据链看不到；
 # 归档时额外做文件系统级快照，归档不完整即拒绝删除。
 PLATFORM_SNAPSHOT_DIR = "platform"
-PLATFORM_MATERIALIZED_DIRS = (".skills", ".project-info", ".knowledge", ".org-context", ".tmp")
+PLATFORM_MATERIALIZED_DIRS = (".skills", ".project-info", ".knowledge", ".org-context")
 DIRTY_PATCH_NAME = "dirty.patch"
 
 # 脏检测白名单：平台物化的轻文件与凭据辅助脚本不是「待保全改动」，不触发归档

@@ -56,7 +56,12 @@ def _platform_dirt_prefixes() -> tuple:
     return tuple(f"{d.rstrip('/')}/" for d in PLATFORM_MATERIALIZED_DIRS)
 
 
-_DIRT_IGNORE_PREFIXES = _platform_dirt_prefixes() + (WORKSPACE_LEASE + ".",)
+# Issue #6017：工作区 `.tmp` 是会话临时产物（随任务生命周期清理），不是平台保全资产。
+# 它不计入脏判定/交付证据，但**不能**并入 PLATFORM_MATERIALIZED_DIRS——否则
+# `_platform_assets_present` 会把 `.tmp` 当成已恢复的平台产物而短路 #5044 的
+# `.skills/.project-info/.knowledge` 恢复链路。
+_DIRT_IGNORE_PREFIXES = (_platform_dirt_prefixes()
+                         + (".tmp/", WORKSPACE_LEASE + "."))
 
 # Issue #3482（B）：worktree 目标目录「已存在且无 .git」时的平台白名单产物——
 # 这些条目由平台物化生成、可重建，处置为清空后建树；出现其它条目即隔离留证。

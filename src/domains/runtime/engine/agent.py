@@ -4240,13 +4240,6 @@ async def _execute_task_impl(client, task, engine_name: str = ""):
             env.setdefault("AGENT_SILENT_WINDOW", str(_ag_silent))
             env.setdefault("HERMES_SILENT_TIMEOUT", str(_ag_silent))
             env.setdefault("RUNTIME_TOOL_SILENT_TIMEOUT", str(_ag_silent))
-    # Issue #2225：会话级唯一暂存目录——平台已下发路径则创建校验；缺失/不可写时回退
-    # mktemp -d 并告警，禁止静默退回固定名 /tmp/opencode/body.md。
-    try:
-        from src.domains.runtime.engine.session_tmpdir import ensure_session_tmpdir
-        ensure_session_tmpdir(env, tid, workspace=cwd)
-    except Exception as _tmp_e:
-        log.warning(f"task {tid}: ensure session tmpdir failed: {_tmp_e}")
     # 本机 worker 修正对外服务地址：任务入队时 plugin 广播 runtime_id=0，server_url 被写成
     # 公网 server_base_url（如 http://123.249.19.227）。本机 worker 抢到任务后，agent 内部
     # A2A/tasks 等调用若走公网会 NAT 回环不通（超时）；必须覆盖为 localhost 直连。
@@ -4453,6 +4446,16 @@ async def _execute_task_impl(client, task, engine_name: str = ""):
             _res.dispose()
             return {"_error": _wt_msg, "_started": False}
         log.warning(f"git worktree ensure failed: {e}")
+    # Issue #2225 / #6017：会话级唯一暂存目录必须在建树与 cwd rebind **之后**初始化——
+    # 否则只读 /tmp 触发 workspace .tmp 回退时，`.tmp` 会先落进「已存在且无 .git」的
+    # 目标目录，prepare_worktree_target 判定为残留并把整个目录隔离移走，随后重建的
+    # worktree 不含 `.tmp`，$TASK_TMPDIR 指向已不存在的路径。此处 workspace=cwd 已是
+    # 建树后的最终工作区，回退目录随 worktree 生命周期持久。
+    try:
+        from src.domains.runtime.engine.session_tmpdir import ensure_session_tmpdir
+        ensure_session_tmpdir(env, tid, workspace=cwd)
+    except Exception as _tmp_e:
+        log.warning(f"task {tid}: ensure session tmpdir failed: {_tmp_e}")
     # Issue #3752：开工前 CWD ↔ 目标仓归属守卫。工作目录不属于任务目标仓时 fail-closed，
     # 不在 foreign repo 上继续执行（否则 git 凭据注入 403 repo scope mismatch 会被
     # 误读成「仓库没配凭据」，正是本单现场）。
