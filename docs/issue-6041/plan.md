@@ -12,18 +12,23 @@
 ### 模块 `src/kernel/semantic_batch_check.py`
 
 - `classify_evidence(entry) -> (strength, ref)`：
-  1. 显式 `evidence_strength` 优先，但 strong 无原文时 fail-closed 降级 weak；
-  2. `matched_exclusions` / `exclusion_condition` / `matched_keywords` /
+  1. 显式 `evidence_kind=boundary` 或 `boundary_reason` / `category_boundary`
+     优先判 weak：与任一非空 strong 字段冲突时仍按 weak，避免杂散字段翻案；
+  2. 显式 `evidence_strength` 次优先，但 strong 无原文时 fail-closed 降级 weak；
+  3. `matched_exclusions` / `exclusion_condition` / `matched_keywords` /
      `core_keywords` 等命中原文 → strong；
-  3. `evidence_kind=boundary` 或 `boundary_reason` / `category_boundary` → weak；
-  4. 只有 `evidence_ref` 但无法证明是原文 → weak；
+  4. `evidence_kind=exclusion/keyword` 须同时给出 `evidence_text`（可定位原文）
+     或 `evidence_verbatim=True` 才判 strong；仅有 `evidence_ref` 的引用不算原文，
+     降级 weak 并标注 `evidence_ref_kind=reference`；
   5. 无证据 → weak，并给出「未提供可定位原文/条件」占位提示。
 - `annotate_semantic_batch_check(draft)`：
-  - 深拷贝输入，逐条补 `evidence_strength` / `evidence_ref` / `status`；
+  - 深拷贝输入，逐条补 `evidence_strength` / `evidence_ref` / `evidence_ref_kind`
+    / `evidence_locatable` / `status`；
   - strong 点名 `status=wrong`，weak 点名 `status=pending_review`；
   - 顶层输出 `review_priority`（strong 在前）、`review_priority_groups`、
-    `evidence_strength_summary`；
-  - `notes` 为 dict 时补计数/待复核清单/摘要，为 str 时追加摘要。
+    `evidence_strength_summary`；重复 `sample_id` 只保留首条进入优先级；
+  - `notes` 为 dict 时补计数/待复核清单，强弱摘要写入独立键
+    `evidence_strength_summary`，不覆盖上游已有 `summary`；为 str 时追加摘要。
 
 ## 跨仓依赖（analysis-qa 技能）
 

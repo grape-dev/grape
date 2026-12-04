@@ -30,7 +30,8 @@ def _strong_sample(sid: str, *, keyword: str = "") -> dict:
         "verdict": "wrong",
         "reason": "命中分类错误条件",
         "evidence_kind": "keyword",
-        "evidence_ref": keyword or "报错原文：ImportError: cannot import name branch_guard",
+        "evidence_text": keyword or "报错原文：ImportError: cannot import name branch_guard",
+        "evidence_ref": "log:line-42",
     }
 
 
@@ -95,18 +96,24 @@ def test_run_990501_like_split_and_default_status():
     assert out["review_priority"] == strong_ids + weak_ids
     assert out["notes"]["pending_review"] == weak_ids
     assert out["notes"]["evidence_strength_counts"] == {EVIDENCE_STRONG: 8, EVIDENCE_WEAK: 9}
-    assert "strong=8" in out["notes"]["summary"]
-    assert "weak=9" in out["notes"]["summary"]
+    assert "strong=8" in out["notes"]["evidence_strength_summary"]
+    assert "weak=9" in out["notes"]["evidence_strength_summary"]
+    # 上游 notes 原有字段不被覆盖。
+    assert out["notes"]["run"] == "990501"
 
     by_id = {s["sample_id"]: s for s in out["per_sample"]}
     for sid in strong_ids:
         assert by_id[sid]["evidence_strength"] == EVIDENCE_STRONG
         assert by_id[sid]["status"] == STATUS_WRONG
+        assert by_id[sid]["evidence_ref_kind"] == "verbatim"
+        assert by_id[sid]["evidence_locatable"] is True
     for sid in weak_ids:
         assert by_id[sid]["evidence_strength"] == EVIDENCE_WEAK
         assert by_id[sid]["status"] == STATUS_PENDING_REVIEW
         assert by_id[sid]["status"] != STATUS_WRONG
         assert by_id[sid]["evidence_ref"]
+        assert by_id[sid]["evidence_ref_kind"] == "boundary_condition"
+        assert by_id[sid]["evidence_locatable"] is True
 
 
 def test_input_draft_not_mutated():
@@ -160,6 +167,51 @@ def test_keyword_kind_without_verbatim_ref_fails_closed_to_weak():
     assert "没有原文" in ref
 
 
+def test_keyword_kind_with_arbitrary_ref_does_not_earn_strong():
+    # evidence_kind=keyword + 任意引用（非原文）不能直接判 strong。
+    strength, ref = classify_evidence({
+        "sample_id": "s3c",
+        "verdict": "wrong",
+        "evidence_kind": "keyword",
+        "evidence_ref": "我觉得像关键词命中，但无原文可定位",
+    })
+    assert strength == EVIDENCE_WEAK
+    assert "我觉得像" in ref
+
+
+def test_boundary_evidence_overrides_stray_strong_fields():
+    # 边界样本带杂散 strong 字段时仍按 weak，避免被翻成 wrong。
+    out = annotate_semantic_batch_check(
+        {"per_sample": [{
+            "sample_id": "s5",
+            "verdict": "wrong",
+            "evidence_kind": "boundary",
+            "boundary_reason": "纯对比：与竞品对比后表达期望",
+            "core_keywords": ["foo"],
+        }]}
+    )
+    entry = out["per_sample"][0]
+    assert entry["evidence_strength"] == EVIDENCE_WEAK
+    assert entry["status"] == STATUS_PENDING_REVIEW
+    assert entry["evidence_ref_kind"] == "boundary_condition"
+    assert out["evidence_strength_summary"] == {EVIDENCE_STRONG: 0, EVIDENCE_WEAK: 1}
+
+
+def test_weak_reason_fallback_marked_not_locatable():
+    out = annotate_semantic_batch_check(
+        {"per_sample": [{
+            "sample_id": "s6",
+            "verdict": "wrong",
+            "reason": "疑似分类错误",
+        }]}
+    )
+    entry = out["per_sample"][0]
+    assert entry["evidence_strength"] == EVIDENCE_WEAK
+    assert entry["evidence_ref_kind"] == "reason"
+    assert entry["evidence_locatable"] is False
+    assert entry["evidence_ref"] == "疑似分类错误"
+
+
 def test_boundary_inference_is_weak_pending_review():
     out = annotate_semantic_batch_check(
         {"per_sample": [{
@@ -198,6 +250,30 @@ def test_notes_string_gets_summary_appended():
     assert isinstance(out["notes"], str)
     assert out["notes"].startswith("原始备注")
     assert "strong=0" in out["notes"] and "weak=1" in out["notes"]
+
+
+def test_notes_dict_keeps_upstream_summary():
+    out = annotate_semantic_batch_check(
+        {"per_sample": [{"sample_id": "w", "verdict": "wrong", "boundary_reason": "边界"}],
+         "notes": {"summary": "上游原始结论", "run": "990501"}}
+    )
+    assert out["notes"]["summary"] == "上游原始结论"
+    assert out["notes"]["run"] == "990501"
+    assert "weak=1" in out["notes"]["evidence_strength_summary"]
+
+
+def test_duplicate_sample_id_deduped_in_review_priority():
+    out = annotate_semantic_batch_check(
+        {"per_sample": [
+            {"sample_id": "dup", "verdict": "wrong", "core_keyword": "ImportError"},
+            {"sample_id": "dup", "verdict": "wrong", "boundary_reason": "边界"},
+            {"sample_id": "other", "verdict": "wrong", "boundary_reason": "边界"},
+        ]}
+    )
+    assert out["review_priority"] == ["dup", "other"]
+    assert out["review_priority_groups"][EVIDENCE_STRONG] == ["dup"]
+    assert out["review_priority_groups"][EVIDENCE_WEAK] == ["other"]
+    assert out["notes"]["pending_review"] == ["other"]
 
 
 def test_rejects_non_dict_draft():
