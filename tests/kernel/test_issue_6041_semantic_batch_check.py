@@ -288,6 +288,53 @@ def test_duplicate_sample_id_deduped_in_review_priority():
     assert out["review_priority_groups"][EVIDENCE_STRONG] == ["dup"]
 
 
+def test_index_fallback_does_not_dedupe_against_explicit_numeric_id():
+    # 缺 id 样本的序号回退键不得与显式数字 sample_id 撞键：两条必须独立分类。
+    out = annotate_semantic_batch_check(
+        {"per_sample": [
+            {"verdict": "wrong", "boundary_reason": "类别边界"},
+            {"sample_id": 1, "verdict": "wrong", "core_keyword": "ImportError"},
+        ]}
+    )
+    first, second = out["per_sample"]
+    assert first["evidence_strength"] == EVIDENCE_WEAK
+    assert first["status"] == STATUS_PENDING_REVIEW
+    assert second["evidence_strength"] == EVIDENCE_STRONG
+    assert second["status"] == STATUS_WRONG
+    assert out["evidence_strength_summary"] == {EVIDENCE_STRONG: 1, EVIDENCE_WEAK: 1}
+    assert sum(out["evidence_strength_summary"].values()) == 2
+
+
+def test_sample_id_types_normalized_for_dedupe():
+    # 1 与 "1" 视为同一样本，只计数一次且复用首条分类。
+    out = annotate_semantic_batch_check(
+        {"per_sample": [
+            {"sample_id": 1, "verdict": "wrong", "core_keyword": "ImportError"},
+            {"sample_id": "1", "verdict": "wrong", "boundary_reason": "边界"},
+        ]}
+    )
+    entries = out["per_sample"]
+    assert {s["evidence_strength"] for s in entries} == {EVIDENCE_STRONG}
+    assert {s["status"] for s in entries} == {STATUS_WRONG}
+    assert out["evidence_strength_summary"] == {EVIDENCE_STRONG: 1, EVIDENCE_WEAK: 0}
+    assert out["review_priority"] == [1]
+
+
+def test_non_pointed_duplicate_aligns_with_pointed_first_entry():
+    # 同一显式 id 先点名后非点名时，非点名条目对齐首条状态，避免单条状态冲突。
+    out = annotate_semantic_batch_check(
+        {"per_sample": [
+            {"sample_id": "dup", "verdict": "wrong", "core_keyword": "ImportError"},
+            {"sample_id": "dup", "verdict": "ok", "status": "ok"},
+        ]}
+    )
+    entries = out["per_sample"]
+    assert {s["status"] for s in entries} == {STATUS_WRONG}
+    assert {s["evidence_strength"] for s in entries} == {EVIDENCE_STRONG}
+    assert out["evidence_strength_summary"] == {EVIDENCE_STRONG: 1, EVIDENCE_WEAK: 0}
+    assert out["review_priority"] == ["dup"]
+
+
 def test_rejects_non_dict_draft():
     with pytest.raises(TypeError):
         annotate_semantic_batch_check(None)  # type: ignore[arg-type]
