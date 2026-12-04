@@ -15,6 +15,7 @@
 """
 from __future__ import annotations
 
+import asyncio
 import base64
 import re
 from typing import AsyncIterator
@@ -34,6 +35,11 @@ from src.kernel.auth_sdk.auth_token import (
 )
 from src.kernel.config import log
 from src.kernel.repo_key import parse_repo_key, to_repo_key
+from src.kernel.repo_archive import (
+    FAILURE_LAYER_GIT_PROXY,
+    build_error_payload,
+    classify as _archive_reason,
+)
 
 router = APIRouter(prefix="/api/git-proxy", tags=["git-proxy"])
 
@@ -222,6 +228,46 @@ async def _proxy(request: Request, owner: str, repo: str, suffix: str) -> Respon
     log.info("git_proxy access method=%s repo=%s status=%s service=%s",
              request.method, repo_key, resp.status_code, request.query_params.get("service", ""))
     _audit_access(user, repo_key, request, resp.status_code)
+
+    # Issue #6045：archived 特征响应（push 403 CH.00905403 / 404 Project not found）
+    # 归一为结构化错误码 repo_archived，携带 request-id + 恢复指引 + 失败层。
+    # 仅对 >=400 的失败响应做判别（正常 push/pull 流式转发零额外开销）。
+    if resp.status_code >= 400:
+        try:
+            _err_body = await resp.aread()
+        except Exception as e:  # noqa: BLE001 - 读取失败回退原流式语义
+            await resp.aclose()
+            await client.aclose()
+            log.warning(f"git_proxy error body read failed repo={repo_key}: {e}")
+            return JSONResponse(status_code=502, content={
+                "code": 502, "error_code": "GIT_PROXY_UPSTREAM_FAILED",
+                "message": f"Git 代理读取上游错误响应失败（{type(e).__name__}）"})
+        _err_text = _err_body.decode("utf-8", errors="replace")
+        _reason = _archive_reason(resp.status_code, _err_text)
+        _resp_headers = _response_headers(resp)
+        await resp.aclose()
+        await client.aclose()
+        if _reason:
+            payload = build_error_payload(
+                status_code=resp.status_code, text=_err_text, headers=_resp_headers,
+                repo=f"{_owner}/{_repo}", provider=provider,
+                layer=FAILURE_LAYER_GIT_PROXY, reason=_reason)
+            try:
+                from src.domains.runtime.engine.repo_archive_watch import observe_repo_archived
+                # 观测含 DB/审计 I/O：卸载到线程池，避免阻塞 async 事件循环。
+                await asyncio.to_thread(
+                    observe_repo_archived, repo_key, source="git_proxy",
+                    payload=payload, evidence=f"{request.method} {suffix}")
+            except Exception as e:  # noqa: BLE001 - 观测失败不改变代理错误语义
+                log.warning(f"repo_archive observe failed source=git_proxy repo={repo_key}: {e}")
+            _headers = {"x-grape-error-code": "repo_archived"}
+            if payload.get("request_id"):
+                _headers["x-request-id"] = str(payload["request_id"])
+            return JSONResponse(status_code=resp.status_code, content=payload,
+                                headers=_headers)
+        # 非归档失败：保留上游状态码/响应头，body 已读入内存（错误体量小）。
+        return Response(content=_err_body, status_code=resp.status_code,
+                        headers=_resp_headers)
 
     async def _body() -> AsyncIterator[bytes]:
         try:

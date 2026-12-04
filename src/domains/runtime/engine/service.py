@@ -9061,6 +9061,41 @@ def fail_task(task_id, error, exit_code=-1, error_code: str = ""):
     except Exception:
         pass
     _result_show = None  # Issue #403：耗尽判死 → 分类失败摘要（无 event_seq 时保持 None）
+    # Issue #6045：仓库归档识别——写路径失败（push 403 CH.00905403 / git-repo 404
+    # Project not found）归一为结构化失败，任务记录可区分「仓库状态故障」与
+    # 「代码交付失败」，并留存 request-id / 失败层 / 时间点。
+    _archived_hint: dict = {}
+    try:
+        from src.kernel.repo_archive import (
+            build_error_payload, classify as _archive_reason,
+            FAILURE_LAYER_EXECUTION_WRITE,
+        )
+        _arch_parts = [str(error or "")]
+        try:
+            for _e in _task_errors_json(task_id) or []:
+                if isinstance(_e, dict):
+                    _arch_parts.append(str(_e.get("message") or ""))
+                else:
+                    _arch_parts.append(str(_e or ""))
+        except Exception:  # noqa: BLE001 - 历史错误读取失败不阻断归档判别
+            pass
+        _arch_text = "\n".join(p for p in _arch_parts if p)
+        _arch_reason = _archive_reason(404, _arch_text)
+        if _arch_reason:
+            _archived_hint = build_error_payload(
+                status_code=403 if _arch_reason != "project_not_found" else 404,
+                text=_arch_text, repo=(task or {}).get("repo_key") or "",
+                layer=FAILURE_LAYER_EXECUTION_WRITE, reason=_arch_reason)
+            try:
+                from src.domains.runtime.engine.repo_archive_watch import observe_repo_archived
+                observe_repo_archived(
+                    (task or {}).get("repo_key") or "",
+                    source="execution_fail", payload=_archived_hint,
+                    evidence=f"task={task_id}")
+            except Exception as _oae:  # noqa: BLE001 - 观测失败不阻断判死
+                log.warning(f"fail_task: repo_archive observe failed {task_id}: {_oae}")
+    except Exception as _ae:  # noqa: BLE001 - 识别失败保持既有失败语义
+        log.warning(f"fail_task: repo_archive detect failed {task_id}: {_ae}")
     # Issue #4449：建箱容量类失败耗尽 → `retry_exhausted` 明确结论（带 reason/provider/次数）
     try:
         from src.domains.runtime.engine import sandbox_setup_retry as _ssr2
@@ -9069,6 +9104,12 @@ def fail_task(task_id, error, exit_code=-1, error_code: str = ""):
             _result_show = _ssx
     except Exception as _sxe:
         log.warning(f"fail_task: sandbox setup exhausted summary failed for {task_id}: {_sxe}")
+    if _archived_hint and not _result_show:
+        # Issue #6045：用户可见的失败结论必须区分「仓库状态故障」并附恢复指引。
+        _result_show = (
+            "仓库状态故障（repo_archived）：目标仓库当前不可写，本次并非代码交付失败。"
+            f"{_archived_hint.get('recovery') or ''} "
+            f"request-id={_archived_hint.get('request_id') or '-'}")
     if task and task.get("event_seq"):
         try:
             from src.api.event_store import update_event_complete
@@ -9102,12 +9143,37 @@ def fail_task(task_id, error, exit_code=-1, error_code: str = ""):
             if error_code:
                 _fail_evidence.append({
                     "error_code": str(error_code), "message": str(error or "")})
+            if _archived_hint:
+                # Issue #6045：归档失败证据随失败上报进入归因链（含 request-id/层/时间）。
+                _fail_evidence.append({
+                    "error_code": _archived_hint.get("error_code"),
+                    "message": str(error or "")[:800],
+                    "request_id": _archived_hint.get("request_id") or "",
+                    "failure_layer": _archived_hint.get("failure_layer") or "",
+                    "failed_at": _archived_hint.get("failed_at") or "",
+                    "reason": _archived_hint.get("reason") or "",
+                })
             # Issue #4767：worker 显式上报的 error_code 写入 failure_info，
             # events detail 可区分 LLM_CRED_MISSING 与 ENV_ASSEMBLY_*。
             _fail_info = failure_info_for_exit(_fail_evidence or None,
                                                _fail_full, exit_code)
-            if error_code:
+            if error_code and not _archived_hint:
                 _fail_info["error_code"] = str(error_code)[:120]
+            if _archived_hint:
+                # Issue #6045：归档状态故障优先，覆盖通用退出码归因。
+                _fail_info.update({
+                    "error_type": _archived_hint.get("error_type") or "RepoArchivedError",
+                    "phase": "execution",
+                    "phase_label": "执行阶段",
+                    "error_code": _archived_hint.get("error_code") or "repo_archived",
+                    "failure_category": _archived_hint.get("failure_category") or "",
+                    "repo_state_fault": True,
+                    "failure_layer": _archived_hint.get("failure_layer") or "",
+                    "request_id": _archived_hint.get("request_id") or "",
+                    "failed_at": _archived_hint.get("failed_at") or "",
+                    "recovery": _archived_hint.get("recovery") or "",
+                    "reason": _archived_hint.get("reason") or "",
+                })
             update_event_complete(
                 task["event_seq"], "failed", exit_code=exit_code,
                 completed_at=datetime.now(timezone.utc).isoformat(),
@@ -9127,6 +9193,22 @@ def fail_task(task_id, error, exit_code=-1, error_code: str = ""):
         _new_err = {"error_code": "WORKSPACE_BASELINE_MISMATCH",
                     "message": _err_log}
         _new_err.update(_err_struct)
+    elif _archived_hint:
+        # Issue #6045：仓库状态故障入库为结构化 errors 条目，区分代码交付失败。
+        _new_err = {
+            "error_code": _archived_hint.get("error_code") or "repo_archived",
+            "message": _err_log,
+            "failure_category": _archived_hint.get("failure_category") or "repo_state_fault",
+            "repo_state_fault": True,
+            "failure_layer": _archived_hint.get("failure_layer") or "",
+            "request_id": _archived_hint.get("request_id") or "",
+            "failed_at": _archived_hint.get("failed_at") or "",
+            "reason": _archived_hint.get("reason") or "",
+            "recovery": _archived_hint.get("recovery") or "",
+            "repo": _archived_hint.get("repo") or (task or {}).get("repo_key") or "",
+        }
+        if error_code:
+            _new_err["worker_error_code"] = str(error_code)
     elif error_code:
         # Issue #4767：无结构化异常对象时，worker 显式上报的 error_code 升级为
         # 结构化 errors 条目（与 TRANSIENT_RETRY_* 同构，可按 error_code 检索）。

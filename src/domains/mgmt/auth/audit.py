@@ -53,6 +53,7 @@ EVENT_TYPES = frozenset({
     "repo_default_scene_set",       # 仓库默认场景绑定（grape-kit 报告 P3/P5：应用场景 ≠ 切换默认场景，需可审计）
     "scene_node_skill_set",         # 节点级换技能（QA round-13 C3）：scenes.py PATCH 端点的审计事件类型此前未登记，调用点写了但永不落库
     "a2a_force_handoff",            # force 越过 A2A 派发门禁（E1：宿主可用 CLI 带 force，必须服务端留痕）
+    "repo_archive_observed",        # 运行中任务所绑仓库被归档的观测告警留痕（Issue #6045）
     # 运维类破坏性 DDL 留痕（QA C3，2026-11-21）：启动期删副本表 / 列宽 MODIFY
     "table_copy_cleanup",           # 别域副本表清理（detail: table/owner/rows/db/role/migration/phase）
     "session_token_key_widen",      # session_api_tokens.session_key 列宽对齐（同一 detail 形状）

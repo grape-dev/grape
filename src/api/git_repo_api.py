@@ -977,6 +977,22 @@ def _repo_404_note(ident: str, upstream_url: str) -> None:
             _repo_404_state.pop(_k, None)
 
 
+def _observe_archived(payload: dict, *, source: str, repo_key: str = "",
+                      evidence: str = "") -> None:
+    """Issue #6045：把归档识别结果交给调度侧观测点（告警 + 运行中任务留证）。
+
+    观测失败不得改变上游错误语义（best-effort，仅告警不抛）。
+    """
+    try:
+        from src.domains.runtime.engine.repo_archive_watch import observe_repo_archived
+        observe_repo_archived(
+            repo_key or payload.get("repo") or "",
+            source=source, payload=payload, evidence=evidence)
+    except Exception as e:  # noqa: BLE001 - 观测链故障不得阻断代理错误返回
+        log.warning(f"repo_archive observe failed source={source} "
+                    f"repo={repo_key or payload.get('repo')}: {e}")
+
+
 
 def _capability_guard(owner: str, repo: str, user: dict, provider: str, capability: str) -> None:
     """Write-endpoint capability gate for linked repositories.
@@ -1512,6 +1528,29 @@ def _vcs_req(provider: str, method: str, url: str, token: str, body: dict | None
         # 归属取自本次 token 携带的 ident（显式传递，不读进程内 ContextVar）。
         if e.status_code == 404 and "project not found" in (e.message or "").lower():
             _repo_404_note(_ident_of(token), url)
+        # Issue #6045：archived 特征响应（403 CH.00905403 / 404 Project not found）
+        # 归一为结构化错误码 repo_archived，携带 request-id + 恢复指引 + 失败层；
+        # 保留上游 HTTP 状态码语义（不把仓库状态故障伪装成代码交付失败）。
+        from src.kernel.repo_archive import (build_error_payload, classify as _archive_reason,
+                                             FAILURE_LAYER_GIT_REPO_API)
+        _arch_reason = _archive_reason(e.status_code, e.message or str(e))
+        if _arch_reason:
+            _ident = _ident_of(token)
+            _pr, _o, _r = ("", "", "")
+            try:
+                from src.kernel.repo_key import parse_repo_key
+                _pr, _o, _r = parse_repo_key(_ident)
+            except Exception:  # noqa: BLE001 - 身份解析失败不阻断结构化错误
+                pass
+            _arch_payload = build_error_payload(
+                status_code=e.status_code, text=e.message or str(e), headers=e.headers,
+                repo=f"{_o}/{_r}" if _o and _r else _ident,
+                provider=provider, layer=FAILURE_LAYER_GIT_REPO_API,
+                request_id=getattr(e, "request_id", "") or "",
+                reason=_arch_reason)
+            _observe_archived(_arch_payload, source="git_repo_api",
+                              repo_key=_ident, evidence=url)
+            raise HTTPException(status_code=e.status_code, detail=_arch_payload)
         msg = e.message or f"{provider} API 上游错误 ({e.status_code})"
         # Issue #3397：仓库级 404 且仓登记显示写法不同 → 返回可诊断文案而非裸 404。
         if e.status_code == 404:
