@@ -697,6 +697,19 @@ def _flag_premature_close_if_pending(out: dict, repo_key: str,
         log.debug(f"a2a lifecycle gate: premature probe failed: {exc}")
 
 
+def _normalized_state_source(source: str) -> str:
+    """Issue #6047：把内部来源归一为对调用方稳定的 ``vcs`` / ``platform_task``。
+
+    ``check_issue_closed`` 内部返回 ``issue.status`` / ``vcs`` / ``reader`` /
+    ``reader_error`` 等细节来源；调用方只需知道「拦截依据是 VCS Issue 关闭」还是
+    「平台任务状态」，细节来源另存 ``state_source_detail`` 供审计。
+    """
+    _raw = str(source or "").strip().lower()
+    if _raw == "vcs":
+        return "vcs"
+    return "platform_task"
+
+
 def check_issue_lifecycle(repo_key: str, issue_number, state_reader=None) -> dict:
     """Issue #5357 / #5990：派发前组合判定平台状态与 VCS 状态。
 
@@ -718,7 +731,8 @@ def check_issue_lifecycle(repo_key: str, issue_number, state_reader=None) -> dic
     """
     out = {"code": "", "task_status": "", "issue_state": "",
            "platform_status": "", "vcs_state": "", "drift": False,
-           "recoverable": False, "state_source": "", "completed_reason": ""}
+            "recoverable": False, "state_source": "", "state_source_detail": "",
+            "completed_reason": ""}
     if not (repo_key and issue_number):
         return out
 
@@ -789,7 +803,8 @@ def check_issue_lifecycle(repo_key: str, issue_number, state_reader=None) -> dic
                      else A2A_TASK_CANCELLED_REASON),
             "task_status": "cancelled",
             "issue_state": vcs_state,
-            "state_source": "issue.status",
+            "state_source": ("vcs" if _real_closed else "platform_task"),
+            "state_source_detail": "issue.status",
             "drift": _drift,
             "recoverable": _drift,
         })
@@ -820,7 +835,8 @@ def check_issue_lifecycle(repo_key: str, issue_number, state_reader=None) -> dic
             "code": A2A_ISSUE_CLOSED_REASON,
             "task_status": status or "closed",
             "issue_state": "closed",
-            "state_source": "vcs",
+            "state_source": _normalized_state_source("vcs"),
+            "state_source_detail": "vcs",
         })
     # Issue #5990：没有命中终态组合时，保留既有 closed 门禁兜底（含调用方/测试
     # 注入的 VCS reader）。仅 VCS 不可读时回退，避免对已确认 open 的单重复外呼；
