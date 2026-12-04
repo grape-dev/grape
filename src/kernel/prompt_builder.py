@@ -1058,21 +1058,29 @@ def _inject_attachments_by_role(parts, repo_key, issue_id, agent_type, runtime_i
     _files = [a for a in _attachments
               if not a.get("is_image") and not _is_comment_auto_attachment(a.get("filename"))]
 
+    # Issue #5988：附件段按实际附件清单门控（attachments_count == len(_attachments)）。
+    # count=0 / 清单为空时不渲染「## User Attachments」段，也不下发图片分析/转述指令，
+    # 避免无附件时误导 Agent 反复调用确认为空甚至编造图片描述。
+    # 本函数是 issue_opened / a2a_event / 澄清续办等全部 Issue 事件入口的统一注入点，
+    # 门控放在此处天然覆盖所有入口，无需逐入口修补。
+    _has_generic_attachments = bool(_images or _files)
+
     # --- VOD：强制读取所有附件 ---
     if agent_type == "vod":
-        _lines = []
-        for a in _images:
-            _lines.append(f"- image {a['filename']}: {a['url']}")
-        for a in _files:
-            _lines.append(f"- file {a['filename']}: {a['url']}")
-        parts.append(
-            "\n## User Attachments\n"
-            "The Issue contains the following user-uploaded attachments; read ALL of them to understand the user's requirement:\n"
-            + "\n".join(_lines) + "\n"
-            "- Images: analyze the image content to get a description (analysis method is described in your current skill's SKILL.md).\n"
-            "- Text/code/documents: download them into the current working directory, then read the content with the read tool.\n"
-            "- After image analysis completes, include the image description in the A2A handoff context for downstream Agents to reference.\n"
-        )
+        if _has_generic_attachments:
+            _lines = []
+            for a in _images:
+                _lines.append(f"- image {a['filename']}: {a['url']}")
+            for a in _files:
+                _lines.append(f"- file {a['filename']}: {a['url']}")
+            parts.append(
+                "\n## User Attachments\n"
+                "The Issue contains the following user-uploaded attachments; read ALL of them to understand the user's requirement:\n"
+                + "\n".join(_lines) + "\n"
+                "- Images: analyze the image content to get a description (analysis method is described in your current skill's SKILL.md).\n"
+                "- Text/code/documents: download them into the current working directory, then read the content with the read tool.\n"
+                "- After image analysis completes, include the image description in the A2A handoff context for downstream Agents to reference.\n"
+            )
 
     # --- Issue：只注入文件名清单 ---
     elif agent_type == "issue":
