@@ -85,19 +85,6 @@ def _norm_reason(reason) -> str:
     return r if r in FAIL_REASONS else "unknown"
 
 
-def classify_reason(detail, default: str = "unknown") -> str:
-    """按异常文本归到枚举 reason（未知一律精确 default）。"""
-    text = str(detail or "")
-    low = text.lower()
-    if "prompt" in low:
-        return "prompt_failed"
-    if "enqueue" in low or "入队" in text:
-        return "enqueue_failed"
-    if "insert" in low:
-        return "insert_failed"
-    return _norm_reason(default)
-
-
 def redact_summary(detail, limit: int = 200) -> str:
     """异常摘要脱敏 + 截断；除凭据形态外不改写内容。"""
     text = str(detail or "").strip()

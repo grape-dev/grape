@@ -847,11 +847,12 @@ def _result_has_code_prefix(result) -> bool:
     return bool(_RESULT_CODE_RE.match(str(result or "").strip()))
 
 
-def _event_has_failure_attribution(cursor, seq) -> bool:
-    """事件是否已有结构化归因（failure_info.error_code / payload._fail_diag / [CODE]）。
+def _read_event_attribution(cursor, seq) -> dict:
+    """读取事件归因（result / failure_info.error_code / payload._fail_diag）。
 
-    Issue #6048：sweeper 兜底不得覆盖已有归因。读列为空/缺列时保守返回 False
-    （交由调用方补写 NO_TASK_ROW），不影响既有收口路径。
+    Issue #6048：sweeper 兜底不得覆盖已有归因；返回结构化字段供调用方在
+    result 为空时按归因码补齐可读文案（终态⇔result 非空 #1503）。
+    读列失败/事件不存在时返回 unattributed 空结构，交由调用方补写 NO_TASK_ROW。
     """
     row = None
     try:
@@ -864,58 +865,88 @@ def _event_has_failure_attribution(cursor, seq) -> bool:
             _r = cursor.fetchone()
             row = (_r[0], _r[1], None) if _r else None
         except Exception:
-            return False
+            row = None
     if not row:
-        return False
+        return {"result": "", "error_code": "", "diag_code": "",
+                "attributed": False}
+    import json as _json
     _result, _payload_raw, _fi_raw = row[0], row[1], row[2]
-    if _result_has_code_prefix(_result):
-        return True
+    _error_code = ""
     if _fi_raw:
         try:
-            import json as _json
             _fi = _json.loads(_fi_raw) if isinstance(_fi_raw, str) else _fi_raw
-            if isinstance(_fi, dict) and str(_fi.get("error_code") or "").strip():
-                return True
+            if isinstance(_fi, dict):
+                _error_code = str(_fi.get("error_code") or "").strip()
         except Exception:
             pass
+    _diag_code = ""
     if _payload_raw:
         try:
-            import json as _json
             _payload = _json.loads(_payload_raw) if isinstance(_payload_raw, str) else _payload_raw
             if isinstance(_payload, dict) and isinstance(_payload.get("_fail_diag"), dict):
-                return True
+                _diag_code = str(_payload["_fail_diag"].get("code") or "").strip()
         except Exception:
             pass
-    return False
+    _attributed = bool(_result_has_code_prefix(_result) or _error_code or _diag_code)
+    return {"result": str(_result or ""), "error_code": _error_code,
+            "diag_code": _diag_code, "attributed": _attributed}
+
+
+def _event_has_failure_attribution(cursor, seq) -> bool:
+    """事件是否已有结构化归因（兼容入口，语义同 _read_event_attribution）。"""
+    return bool((_read_event_attribution(cursor, seq) or {}).get("attributed"))
+
+
+_EVENTS_FAILURE_INFO_SUPPORTED = None
 
 
 def _events_supports_failure_info(cursor) -> bool:
-    """events 表是否有 failure_info 列（老库/降级拓扑缺列时回退旧文案）。"""
-    try:
-        cursor.execute("SELECT failure_info FROM events WHERE 1=0")
-        return True
-    except Exception:
-        return False
+    """events 表是否有 failure_info 列（老库/降级拓扑缺列时回退旧文案）。
+
+    列探测结果按模块缓存（Issue #6048 复审）：同一进程内 schema 不变，
+    避免 sweeper 每个 seq 都跑一次 ``SELECT ... WHERE 1=0``（N+1）。
+    """
+    global _EVENTS_FAILURE_INFO_SUPPORTED
+    if _EVENTS_FAILURE_INFO_SUPPORTED is None:
+        try:
+            cursor.execute("SELECT failure_info FROM events WHERE 1=0")
+            _EVENTS_FAILURE_INFO_SUPPORTED = True
+        except Exception:
+            _EVENTS_FAILURE_INFO_SUPPORTED = False
+    return _EVENTS_FAILURE_INFO_SUPPORTED
+
+
+def _derive_attributed_result(attr: dict, fallback_txt: str) -> str:
+    """已有归因但 result 为空时的可读文案（不覆盖非空 result）。"""
+    _code = str((attr or {}).get("error_code") or (attr or {}).get("diag_code") or "").strip()
+    return f"[{_code}] {fallback_txt}" if _code else fallback_txt
 
 
 def _recover_one_stuck_event(cursor, seq, now_iso: str, *, has_task_row: bool) -> int:
     """收敛单个无终态归因的僵尸事件（Issue #6048 单点收口）。
 
     - 已有结构化归因（failure_info.error_code / payload._fail_diag / [CODE] 前缀）：
-      只把事件置 failed + 补 completed_at，**不覆盖既有 result**；
+      置 failed + 补 completed_at；result 为空时按归因码补齐（终态⇔result 非空
+      #1503），**不覆盖既有非空 result**；
     - 无归因：写既有兜底文案，并在 failure_info 补 ``error_code=NO_TASK_ROW``
       （有任务行但超时则保持空码，沿用 _TIMEOUT_TXT 语义）。
 
     返回受影响行数。缺 failure_info 列时回退不写该列的旧 SQL，保证旧库不报错。
+    兜底 UPDATE 附 ``result 为空`` 守卫，闭合「归因 SELECT 与兜底 UPDATE 非事务」
+    的并发覆盖窗口（并发 _fail_event 已写 result 时不再被兜底文案覆盖）。
     """
     _txt = _TIMEOUT_TXT if has_task_row else _NO_TASK_TXT
-    if _event_has_failure_attribution(cursor, seq):
+    _attr = _read_event_attribution(cursor, seq) or {}
+    if _attr.get("attributed"):
+        _result_now = str(_attr.get("result") or "").strip()
+        _derived = _result_now or _derive_attributed_result(_attr, _txt)
         cursor.execute(
             "UPDATE events SET status='failed', exit_code=COALESCE(exit_code, 1), "
             "completed_at=CASE WHEN completed_at IS NULL OR completed_at='' "
-            "THEN ? ELSE completed_at END "
+            "THEN ? ELSE completed_at END, "
+            "result=CASE WHEN result IS NULL OR result='' THEN ? ELSE result END "
             "WHERE seq=? AND status IN ('pending','running')",
-            (now_iso, seq))
+            (now_iso, _derived, seq))
         return cursor.rowcount
     _fi_json = None
     _error_code = "" if has_task_row else "NO_TASK_ROW"
@@ -933,12 +964,14 @@ def _recover_one_stuck_event(cursor, seq, now_iso: str, *, has_task_row: bool) -
     if _fi_json is not None and _events_supports_failure_info(cursor):
         cursor.execute(
             "UPDATE events SET status='failed', exit_code=1, completed_at=?, result=?, "
-            "failure_info=? WHERE seq=? AND status IN ('pending','running')",
+            "failure_info=? WHERE seq=? AND status IN ('pending','running') "
+            "AND (result IS NULL OR result='')",
             (now_iso, _txt, _fi_json, seq))
     else:
         cursor.execute(
             "UPDATE events SET status='failed', exit_code=1, completed_at=?, result=? "
-            "WHERE seq=? AND status IN ('pending','running')",
+            "WHERE seq=? AND status IN ('pending','running') "
+            "AND (result IS NULL OR result='')",
             (now_iso, _txt, seq))
     return cursor.rowcount
 

@@ -1816,15 +1816,15 @@ def _enqueue_task_verified(seq: int, **enqueue_kwargs) -> str:
         log.error(f"[redispatch] seq={seq} enqueue not effective: {reason}")
         try:
             from src.domains.runtime.pipeline.event_pipeline import (
-                CREATE_TASK_FAILED_CODE, _fail_event, _observe_create_task_failure,
+                CREATE_TASK_FAILED_CODE, fail_event, record_create_task_failure,
             )
             _repo_key = ""
             try:
                 _repo_key = str(enqueue_kwargs.get("repo_key") or "")
             except Exception:
                 pass
-            _observe_create_task_failure("enqueue_failed", _repo_key, seq, reason)
-            _fail_event(seq, reason, diag={
+            record_create_task_failure("enqueue_failed", _repo_key, seq, reason)
+            fail_event(seq, reason, diag={
                 "code": CREATE_TASK_FAILED_CODE, "phase": "dispatch",
                 "module": "routes.events._enqueue_task_verified",
                 "first_frame": "_enqueue_task_verified:_fail"})

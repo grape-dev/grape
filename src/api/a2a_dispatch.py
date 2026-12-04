@@ -448,6 +448,41 @@ def apply_a2a_sha_authority(repo_key: str, seq: int, agent_name: str,
     return fields
 
 
+def _read_event_status(seq: int) -> str:
+    """回读事件真实状态（Issue #6048 复审 R2/R3）。
+
+    events 属于 runtime 域：必须用 runtime 域访问器（event_store.db / db_lock），
+    不能用进程本域的 session_manager.db——三库/own-DSN 拓扑会读错库，异常被吞后
+    回执退化为 skipped，与「入队失败如实回执 failed」的目标相反。
+    读取失败返回空串（交由调用方按 skipped 保守处理，不影响既有语义）。
+    """
+    try:
+        from src.domains.runtime.event_store import db as _es_db, db_lock as _es_lock
+        with _es_lock:
+            _c = _es_db.cursor()
+            _c.execute("SELECT status FROM events WHERE seq=?", (seq,))
+            _r = _c.fetchone()
+        return str(_r[0] or "") if _r else ""
+    except Exception as _e:  # noqa: BLE001 - 回读失败不阻断回执
+        log.warning(f"A2A: read event status failed seq={seq}: {_e}")
+        return ""
+
+
+def _dispatch_result_after_empty_task(seq: int, agent_name: str,
+                                      skipped_reason: str = "already_taken_over") -> dict:
+    """入队/建任务返回空串后的回执：回读事件终态区分 failed / skipped。
+
+    ``_enqueue_pipeline_task`` / ``_create_direct_task`` 对「接管跳过」与
+    「创建/入队失败」都返回空串，且失败已由内部 fail-closed 写事件 failed。
+    回执必须与事件库真实状态一致：failed → failed，其它 → skipped。
+    """
+    if _read_event_status(seq) == "failed":
+        return {"status": "failed", "seq": seq, "agent": agent_name,
+                "error": "agent task create/enqueue failed (see event failure_info)"}
+    return {"status": "skipped", "seq": seq, "agent": agent_name,
+            "reason": skipped_reason}
+
+
 def run_a2a_dispatch(repo_key: str, seq: int, agent_name: str, evt: dict,
                      skill_name: str = "", skill_id: int = 0, skill_path: str = "",
                      runtime_id: int = 0, backend: str = "", issue_number="",
@@ -928,11 +963,16 @@ def run_a2a_dispatch(repo_key: str, seq: int, agent_name: str, evt: dict,
                 pool_engine_ids=_pool_eids, user_id=_a2a_scene_uid,
             )
         # Issue #3201：接管守门命中时入队返回空串 → 按 skipped 返回，不得误报 ok。
+        # Issue #6048 复审 R3：入队失败同样返回空串（事件置 failed），必须回读终态区分。
         if not _bcast_task_id:
-            log.info(f"A2A (plugin broadcast): skipped {agent_name}, seq={seq} "
-                     f"(reason=already_taken_over)")
-            return {"status": "skipped", "seq": seq, "agent": agent_name,
-                    "reason": "already_taken_over"}
+            _res = _dispatch_result_after_empty_task(seq, agent_name)
+            if _res["status"] == "failed":
+                log.warning(f"A2A (plugin broadcast): dispatch failed for {agent_name}, "
+                            f"seq={seq} (reason=create_task_failed)")
+            else:
+                log.info(f"A2A (plugin broadcast): skipped {agent_name}, seq={seq} "
+                         f"(reason=already_taken_over)")
+            return _res
         log.info(f"A2A (plugin broadcast): enqueued pool task for {agent_name}, seq={seq}")
         return {"status": "ok", "seq": seq, "agent": agent_name, "mode": "broadcast"}
     # backend 取已注册引擎的类型名（不沿用字面默认，engine-selection-design.md v2）
@@ -994,25 +1034,14 @@ def run_a2a_dispatch(repo_key: str, seq: int, agent_name: str, evt: dict,
         if not _a2a_task_id:
             # Issue #6048：_create_direct_task 创建失败已走 fail-closed 收口（事件 failed），
             # 不能与「接管跳过」混为一谈返回 skipped——回执必须与事件库真实状态一致。
-            _ev_status = ""
-            try:
-                from src.kernel.session_manager import db as _db, db_lock as _dbl
-                with _dbl:
-                    _sc = _db.cursor()
-                    _sc.execute("SELECT status FROM events WHERE seq=?", (seq,))
-                    _sr = _sc.fetchone()
-                    _ev_status = (_sr[0] or "") if _sr else ""
-            except Exception:
-                pass
-            if _ev_status == "failed":
+            _res = _dispatch_result_after_empty_task(seq, agent_name)
+            if _res["status"] == "failed":
                 log.warning(f"A2A: direct dispatch failed for {agent_name}, seq={seq} "
                             f"(reason=create_task_failed)")
-                return {"status": "failed", "seq": seq, "agent": agent_name,
-                        "error": "agent task row creation failed (see event failure_info)"}
-            log.info(f"A2A: skipped direct dispatch for {agent_name}, seq={seq} "
-                     f"(reason=already_taken_over)")
-            return {"status": "skipped", "seq": seq, "agent": agent_name,
-                    "reason": "already_taken_over"}
+            else:
+                log.info(f"A2A: skipped direct dispatch for {agent_name}, seq={seq} "
+                         f"(reason=already_taken_over)")
+            return _res
         start_direct_agent(_execute_agent, (
             repo_key, seq, agent_name, _be, skill_name or agent_name, evt, engine_id, _a2a_task_id,
         ), name=f"a2a-{agent_name}-{seq}")
@@ -1028,11 +1057,16 @@ def run_a2a_dispatch(repo_key: str, seq: int, agent_name: str, evt: dict,
                                scene_id=_a2a_scene, pool_explicit=_a2a_pool_exp)
         # Issue #3201：接管守门命中时入队返回空串 → 按 skipped 返回；drain 视 skipped 为
         # 已跳过（seq 非空、非 failed），不会误走 _fail_event 把事件改成 failed。
+        # Issue #6048 复审 R3：入队失败同样返回空串（事件置 failed），必须回读终态区分。
         if not _remote_task_id:
-            log.info(f"A2A: skipped remote dispatch for {agent_name}, seq={seq} "
-                     f"(reason=already_taken_over)")
-            return {"status": "skipped", "seq": seq, "agent": agent_name,
-                    "reason": "already_taken_over"}
+            _res = _dispatch_result_after_empty_task(seq, agent_name)
+            if _res["status"] == "failed":
+                log.warning(f"A2A: remote dispatch failed for {agent_name}, seq={seq} "
+                            f"(reason=create_task_failed)")
+            else:
+                log.info(f"A2A: skipped remote dispatch for {agent_name}, seq={seq} "
+                         f"(reason=already_taken_over)")
+            return _res
         log.info(f"A2A: enqueued task for {agent_name}, seq={seq}, engine={engine_id}, mode={kind}")
     return {"status": "ok", "seq": seq, "agent": agent_name}
 

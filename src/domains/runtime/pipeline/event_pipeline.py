@@ -105,10 +105,38 @@ from src.kernel.issue_ident import (
 from src.kernel import comment_metrics as _comment_metrics
 # Issue #6048：agent_tasks 创建/入队失败指标（fail-closed 收口的结构化观测面）
 from src.kernel import create_task_metrics as _create_task_metrics
+from src.kernel.self_loop_guard import SELF_LOOP_EVENT_TYPES
+
+from src.domains.runtime.engine.direct_executor import (  # noqa: F401 — Phase 3 (#699) 迁往 direct_executor
+    _DIRECT_FUTURES, _DIRECT_FUTURES_LOCK,
+)
+# Issue #1819：账号形态校验与 ACCOUNT_* 告警统一收敛到公共模块（canonical 路径）。
+from src.domains.runtime.pipeline.account_env import (
+    normalize_account as _normalize_account,
+    log_account_alert as _log_account_alert,
+)
+
+
+def __getattr__(name: str):
+    """PEP 562 惰性转发（Issue #699 Phase 3 + #3482 复审 Optional）：
+    direct 执行入口唯一实现在 direct_executor，旧 import 路径
+    ``from src.domains.runtime.pipeline.event_pipeline import _execute_agent ...``
+    此前依赖先 import src.api.event_pipeline 兼容层才被 setattr 注入，新进程
+    直接 import 抛 ImportError（单跑红、连跑绿）。此处按名转发到唯一实现并
+    缓存回模块命名空间——旧路径可用、patch(ep, ...) 仍作用于同一模块对象，
+    且不恢复旧副本的调用/分派（TC-3.2 源级守卫保持绿）。"""
+    if (name.startswith("_execute_agent") or name.startswith("start_direct")
+            or name.startswith("_DIRECT_")):
+        from src.domains.runtime.engine import direct_executor as _de
+        _val = getattr(_de, name)
+        globals()[name] = _val
+        return _val
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+from src.kernel.event_scope import COMMENT_EVENT_TYPES as _COMMENT_EVENT_TYPES
 
 
 CREATE_TASK_FAILED_CODE = "CREATE_TASK_FAILED"
-NO_TASK_ROW_CODE = "NO_TASK_ROW"
 
 
 def _exc_summary(exc) -> dict:
@@ -150,35 +178,17 @@ def _observe_create_task_failure(reason: str, repo_key: str, seq, detail,
                       f"detail={_create_task_metrics.redact_summary(detail, limit=300)}")
     except Exception as _oe:  # noqa: BLE001 - 观测失败不阻断收口
         log.warning(f"Pipeline: create_task failure metric failed seq={seq}: {_oe}")
-from src.kernel.self_loop_guard import SELF_LOOP_EVENT_TYPES
-
-from src.domains.runtime.engine.direct_executor import (  # noqa: F401 — Phase 3 (#699) 迁往 direct_executor
-    _DIRECT_FUTURES, _DIRECT_FUTURES_LOCK,
-)
-# Issue #1819：账号形态校验与 ACCOUNT_* 告警统一收敛到公共模块（canonical 路径）。
-from src.domains.runtime.pipeline.account_env import (
-    normalize_account as _normalize_account,
-    log_account_alert as _log_account_alert,
-)
 
 
-def __getattr__(name: str):
-    """PEP 562 惰性转发（Issue #699 Phase 3 + #3482 复审 Optional）：
-    direct 执行入口唯一实现在 direct_executor，旧 import 路径
-    ``from src.domains.runtime.pipeline.event_pipeline import _execute_agent ...``
-    此前依赖先 import src.api.event_pipeline 兼容层才被 setattr 注入，新进程
-    直接 import 抛 ImportError（单跑红、连跑绿）。此处按名转发到唯一实现并
-    缓存回模块命名空间——旧路径可用、patch(ep, ...) 仍作用于同一模块对象，
-    且不恢复旧副本的调用/分派（TC-3.2 源级守卫保持绿）。"""
-    if (name.startswith("_execute_agent") or name.startswith("start_direct")
-            or name.startswith("_DIRECT_")):
-        from src.domains.runtime.engine import direct_executor as _de
-        _val = getattr(_de, name)
-        globals()[name] = _val
-        return _val
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+def record_create_task_failure(reason: str, repo_key: str, seq, detail,
+                               phase: str = "dispatch") -> None:
+    """跨模块公共入口（Issue #6048 复审）：避免 routes 直接 import 私有符号。"""
+    _observe_create_task_failure(reason, repo_key, seq, detail, phase=phase)
 
-from src.kernel.event_scope import COMMENT_EVENT_TYPES as _COMMENT_EVENT_TYPES
+
+def fail_event(seq: int, reason: str, exit_code: int = 1, diag: dict = None):
+    """跨模块公共入口（Issue #6048 复审）：统一 fail-closed 收口。"""
+    _fail_event(seq, reason, exit_code=exit_code, diag=diag)
 
 
 def _self_loop_clear_bypass_allows(evt: dict, repo_key: str, event_type: str) -> bool:
@@ -5901,7 +5911,7 @@ def _fail_event(seq: int, reason: str, exit_code: int = 1, diag: dict = None):
             try:
                 update_event_complete(seq, "failed", exit_code=exit_code,
                                       completed_at=_now, result=_result,
-                                      failure_info=_fi)
+                                      failure_info=_fi, raise_on_error=True)
                 _write_err = None
                 break
             except Exception as _we:  # noqa: BLE001 - 重试后补偿
@@ -5913,11 +5923,13 @@ def _fail_event(seq: int, reason: str, exit_code: int = 1, diag: dict = None):
                     except Exception:
                         pass
         if _write_err is not None:
+            # R1（复审）：低层 write 可能真实抛错（raise_on_error=True），此处读库也必须
+            # 用 runtime 域连接 + 同一把域锁，避免 own-DSN 拓扑下锁与连接不同源。
+            from src.domains.runtime.event_store import db as _es_db, db_lock as _es_lock
             _repo_key = ""
             try:
-                from src.kernel.session_manager import db as _db, db_lock as _dbl
-                with _dbl:
-                    _rc = _rt_db.cursor()
+                with _es_lock:
+                    _rc = _es_db.cursor()
                     _rc.execute("SELECT repo_key FROM events WHERE seq=?", (seq,))
                     _rr = _rc.fetchone()
                     _repo_key = (_rr[0] or "") if _rr else ""
@@ -5931,14 +5943,13 @@ def _fail_event(seq: int, reason: str, exit_code: int = 1, diag: dict = None):
                       f"detail={_create_task_metrics.redact_summary(_write_err, limit=300)}")
             # 补偿：绕过终态收尾胶水直写最小可读终态，保证事件不悬停 running。
             try:
-                from src.kernel.session_manager import db as _db2, db_lock as _dbl2
-                with _dbl2:
-                    _cc = _rt_db.cursor()
+                with _es_lock:
+                    _cc = _es_db.cursor()
                     _cc.execute(
                         "UPDATE events SET status='failed', exit_code=?, completed_at=?, "
                         "result=? WHERE seq=? AND status IN ('pending','running','dispatched')",
                         (exit_code, _now, _result, seq))
-                    _rt_db.commit()
+                    _es_db.commit()
                     if _cc.rowcount > 0:
                         log.error(f"Pipeline: _fail_event compensated seq={seq} -> failed "
                                   f"after write retries exhausted")
@@ -5947,9 +5958,9 @@ def _fail_event(seq: int, reason: str, exit_code: int = 1, diag: dict = None):
         # Issue #476：诊断上下文写入 events.payload._fail_diag（幂等：已存在不覆盖）
         if diag:
             try:
-                from src.kernel.session_manager import db, db_lock
-                with db_lock:
-                    c = _rt_db.cursor()
+                from src.domains.runtime.event_store import db as _es_db, db_lock as _es_lock
+                with _es_lock:
+                    c = _es_db.cursor()
                     c.execute("SELECT status, payload FROM events WHERE seq=?", (seq,))
                     _cur = c.fetchone()
                     if _cur and _cur[0] == "failed":
@@ -5964,13 +5975,13 @@ def _fail_event(seq: int, reason: str, exit_code: int = 1, diag: dict = None):
                             _payload["_fail_diag"] = dict(diag)
                             c.execute("UPDATE events SET payload=? WHERE seq=?",
                                       (json.dumps(_payload, ensure_ascii=False), seq))
-                            _rt_db.commit()
+                            _es_db.commit()
             except Exception as _de:
                 log.warning(f"Pipeline: _fail_event diag write failed seq={seq}: {_de}")
         # 同步更新 agent_tasks 表（如果有关联的 task）
-        from src.kernel.session_manager import db, db_lock
-        with db_lock:
-            c = _rt_db.cursor()
+        from src.domains.runtime.event_store import db as _es_db, db_lock as _es_lock
+        with _es_lock:
+            c = _es_db.cursor()
             c.execute(
                 "UPDATE agent_tasks SET status='failed', completed_at=?, "
                 "exit_code=COALESCE(exit_code, ?), "
@@ -5979,15 +5990,17 @@ def _fail_event(seq: int, reason: str, exit_code: int = 1, diag: dict = None):
                 (_now, exit_code,
                  json.dumps([_result][:500]) if _result else None, seq)
             )
-            _rt_db.commit()
+            _es_db.commit()
             if c.rowcount > 0:
                 log.info(f"Pipeline: synced agent_tasks event_seq={seq} -> failed")
         # Issue #4238：失败终态回写需求——无其它在跑节点时 issue.status -> failed。
         # 与 event_store 共用同一胶水（mark_issue_failed_after_event），避免重复实现与口径漂移。
         try:
-            from src.domains.runtime.event_store import mark_issue_failed_after_event
-            with db_lock:
-                _fk = _rt_db.cursor()
+            from src.domains.runtime.event_store import (
+                db as _es_db, db_lock as _es_lock, mark_issue_failed_after_event,
+            )
+            with _es_lock:
+                _fk = _es_db.cursor()
                 _fk.execute("SELECT repo_key, issue_id FROM events WHERE seq=?", (seq,))
                 _fr = _fk.fetchone()
             if _fr:

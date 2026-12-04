@@ -4,12 +4,13 @@
 覆盖验收：
 1. 入队异常 → 事件 final=failed，failure_info.error_code=CREATE_TASK_FAILED；
 2. _fail_event 自身写库失败 → 重试 + 补偿直写终态，不停留 running（ERROR+指标）；
-3. sweeper 主/降级路径对已有结构化归因的事件不改写 result；缺失时补
-   error_code=NO_TASK_ROW；
-4. create_task_failed 指标 + 连续失败告警阈值。
+3. sweeper 主/降级路径对已有结构化归因的事件不改写 result；result 为空时按归因码
+   补齐（终态⇔result 非空 #1503）；缺失时补 error_code=NO_TASK_ROW；
+4. create_task_failed 指标 + 连续失败告警阈值；
+5. _create_direct_task INSERT / 装配失败 fail-closed（活代码回归）；
+6. a2a direct / remote 分支入队失败回执 failed、接管跳过仍回执 skipped。
 """
 import json
-import uuid
 
 import pytest
 
@@ -71,26 +72,55 @@ def test_fail_event_writes_create_task_failed_error_code():
 
 
 def test_fail_event_write_failure_compensates(monkeypatch):
-    """_fail_event 终态写库连抛 3 次 → 补偿直写 failed，不留 running。"""
+    """R1 复审：在 cursor 层注入写库故障（非函数边界 patch），验证 _fail_event
+    的 3 次重试 + 补偿直写路径在生产形态下真实可达，不留 running。
+
+    此前 patch ``update_event_complete`` 抛错的用例绕过了其内部 ``except`` 吞异常，
+    属伪阳性；这里让低层终态 ``UPDATE events SET status=...`` 前 3 次真实抛错，
+    第 4 次（补偿直写）放行。
+    """
+    import src.domains.runtime.event_store as evs
     from src.domains.runtime.pipeline.event_pipeline import _fail_event
+
     seq = _append_event()
+    _real_db = evs.db
+    _state = {"fails": 3}
 
-    def _boom(*a, **k):
-        raise RuntimeError("模拟 DB 异常")
+    class _FlakyCursor:
+        def __init__(self, cur):
+            self._cur = cur
 
-    monkeypatch.setattr("src.api.event_store.update_event_complete", _boom)
+        def execute(self, sql, params=None):
+            _norm = " ".join(str(sql or "").split()).upper()
+            if _norm.startswith("UPDATE EVENTS SET STATUS=") and _state["fails"] > 0:
+                _state["fails"] -= 1
+                raise RuntimeError("模拟终态写库故障")
+            return self._cur.execute(sql, params) if params is not None else self._cur.execute(sql)
+
+        def __getattr__(self, item):
+            return getattr(self._cur, item)
+
+    class _FlakyDB:
+        def cursor(self, *a, **k):
+            return _FlakyCursor(_real_db.cursor(*a, **k))
+
+        def __getattr__(self, item):
+            return getattr(_real_db, item)
+
+    monkeypatch.setattr(evs, "db", _FlakyDB())
     _fail_event(seq, "写库失败补偿测试", diag={"code": "CREATE_TASK_FAILED"})
+    assert _state["fails"] == 0, "终态写入应经 3 次真实故障后进入补偿"
     row = _event_row(seq)
     assert row[0] == "failed", "写库重试耗尽后必须补偿直写 failed，不得停留 running"
     assert "写库失败补偿测试" in (row[1] or "")
 
 
 def test_enqueue_exception_marks_create_task_failed(monkeypatch, tmp_path):
-    from src.domains.runtime.pipeline import event_pipeline as ep
-    from src.domains.runtime.engine import instances as inst
+    import src.kernel.prompt_builder as pb
     from src.api import session_store as ss
     from src.domains.runtime import event_store as evs
-    import src.kernel.prompt_builder as pb
+    from src.domains.runtime.engine import instances as inst
+    from src.domains.runtime.pipeline import event_pipeline as ep
 
     seq = _append_event()
 
@@ -123,14 +153,15 @@ def test_enqueue_exception_marks_create_task_failed(monkeypatch, tmp_path):
     assert row[0] == "failed"
     fi = json.loads(row[2] or "{}")
     assert fi.get("error_code") == "CREATE_TASK_FAILED", fi
-    assert "RuntimeError" in (fi.get("message") or ""), fi
+    assert "INSERT INTO agent_tasks failed" in (fi.get("message") or ""), fi
     assert fi.get("first_frame"), "异常首帧应落库，便于排障"
 
 
 def test_redispatch_enqueue_failure_marks_create_task_failed(monkeypatch):
     """三链之一：redispatch 入队失败 → 统一收口（CREATE_TASK_FAILED + 409/500）。"""
-    from src.domains.runtime.routes import events as routes_events
     from fastapi import HTTPException
+
+    from src.domains.runtime.routes import events as routes_events
 
     seq = _append_event()
 
@@ -180,8 +211,13 @@ def test_sweeper_writes_no_task_row_code_when_missing():
     assert fi.get("error_code") == "NO_TASK_ROW", fi
 
 
-def test_sweeper_only_marks_failed_without_overwriting_on_partial_attribution():
-    """payload._fail_diag 存在但 result 为空 → 置 failed 且不覆盖（result 仍空）。"""
+def test_sweeper_fills_result_from_partial_attribution():
+    """payload._fail_diag 存在但 result 为空 → 置 failed 并按归因码补齐 result。
+
+    Issue #6048 复审：原实现只置 failed 留空 result，违反 event_store
+    「终态 ⇔ result 非空」不变量（#1503）；现按 _fail_diag.code 补可读文案，
+    且不覆盖已有非空 result。
+    """
     from src.domains.runtime.engine import cleanup
     seq = _append_event()
     with db_lock:
@@ -193,12 +229,43 @@ def test_sweeper_only_marks_failed_without_overwriting_on_partial_attribution():
     assert fixed == 1
     row = _event_row(seq)
     assert row[0] == "failed"
-    assert not row[1], "已有 _fail_diag 时不得用兜底文案覆盖 result"
+    assert row[1].startswith("[dispatch_failed] "), row[1]
+    assert row[1].strip(), "终态事件 result 必须非空（#1503 不变量）"
+
+
+def test_sweeper_does_not_overwrite_concurrent_result():
+    """归因 SELECT 与兜底 UPDATE 之间的并发写入不得被兜底文案覆盖。"""
+    from src.domains.runtime.engine import cleanup
+    seq = _append_event()
+    _real_read = cleanup._read_event_attribution
+
+    def _read_then_concurrent_write(cursor, s):
+        info = _real_read(cursor, s)
+        if s == seq:  # 模拟另一写者已落真实归因（SELECT 之后、UPDATE 之前）
+            with db_lock:
+                c = db.cursor()
+                c.execute("UPDATE events SET status='failed', result=?, failure_info=? "
+                          "WHERE seq=?",
+                          ("[CREATE_TASK_FAILED] 并发归因", json.dumps(
+                              {"error_type": "CREATE_TASK_FAILED", "error_code": "CREATE_TASK_FAILED"}), seq))
+                db.commit()
+        return info
+
+    cleanup._read_event_attribution = _read_then_concurrent_write
+    try:
+        fixed = cleanup._recover_stuck_events([seq], {}, "2026-12-04T00:00:00+00:00")
+    finally:
+        cleanup._read_event_attribution = _real_read
+    assert fixed == 0, "并发写者已收敛该行，本次兜底不应再计为修复"
+    row = _event_row(seq)
+    assert row[0] == "failed"
+    assert row[1] == "[CREATE_TASK_FAILED] 并发归因", "兜底不得覆盖并发写入的真实 result"
 
 
 def test_create_task_metrics_consecutive_alert(monkeypatch):
-    from src.kernel import create_task_metrics as m
     from prometheus_client import CollectorRegistry
+
+    from src.kernel import create_task_metrics as m
 
     reg = CollectorRegistry()
     assert m.install(reg) is True
@@ -219,3 +286,122 @@ def test_redact_summary_masks_tokens():
     out = redact_summary("boom tk_abc123secret Bearer xyz.abc")
     assert "tk_abc123secret" not in out
     assert "Bearer" not in out or "[REDACTED]" in out
+
+# ===== R4 复审：_create_direct_task 是活代码（scheduler / pr_merged_sre_retry /
+# a2a_dispatch 三处调用），补 INSERT / 装配失败 + a2a direct 分支回归 =====
+
+
+def test_create_direct_task_insert_failure_fails_event(monkeypatch):
+    """direct 建任务 INSERT 失败 → 统一 fail-closed（事件 failed + CREATE_TASK_FAILED）。"""
+    from src.api import session_store as ss
+    from src.domains.runtime.pipeline import event_pipeline as ep
+
+    seq = _append_event()
+    monkeypatch.setattr(ep, "_skip_dispatch_for_takeover", lambda *a, **k: False)
+    monkeypatch.setattr(ss, "get_or_create_agent_session",
+                        lambda *a, **k: {"id": "sess-6048-d"})
+    monkeypatch.setattr("src.api.event_store.update_event_config", lambda *a, **k: None)
+
+    def _insert_boom(*a, **k):
+        raise RuntimeError("INSERT INTO agent_tasks failed")
+
+    monkeypatch.setattr(ep, "_task_insert_row", _insert_boom)
+
+    tid = ep._create_direct_task(
+        _REPO, seq, "coding", "opencode", "implementation", "", 1,
+        {"type": "a2a_event", "issue_id": "#6048", "payload": {}}, "#6048")
+    assert tid == ""
+    row = _event_row(seq)
+    assert row[0] == "failed"
+    fi = json.loads(row[2] or "{}")
+    assert fi.get("error_code") == "CREATE_TASK_FAILED", fi
+    assert "INSERT INTO agent_tasks failed" in (fi.get("message") or ""), fi
+
+
+def test_create_direct_task_no_session_fails_event(monkeypatch):
+    """direct 装配失败（无 agent_session_id）→ 统一 fail-closed，不留 running。"""
+    from src.api import session_store as ss
+    from src.domains.runtime.pipeline import event_pipeline as ep
+
+    seq = _append_event()
+    monkeypatch.setattr(ep, "_skip_dispatch_for_takeover", lambda *a, **k: False)
+    monkeypatch.setattr(ss, "get_or_create_agent_session", lambda *a, **k: {})
+    monkeypatch.setattr("src.api.event_store.update_event_config", lambda *a, **k: None)
+
+    tid = ep._create_direct_task(
+        _REPO, seq, "coding", "opencode", "implementation", "", 1,
+        {"type": "a2a_event", "issue_id": "#6048", "payload": {}}, "#6048")
+    assert tid == ""
+    row = _event_row(seq)
+    assert row[0] == "failed"
+    fi = json.loads(row[2] or "{}")
+    assert fi.get("error_code") == "CREATE_TASK_FAILED", fi
+
+
+def _patch_a2a_legacy(monkeypatch, kind):
+    from src.domains.runtime.engine import engine_select as es
+    from src.domains.runtime.engine import service as svc
+    from src.domains.runtime.pipeline import event_pipeline as ep
+
+    monkeypatch.setattr(ep, "is_plugin_mode", lambda: False)
+    monkeypatch.setattr(es, "pick_engine", lambda *a, **k: 42)
+    monkeypatch.setattr(es, "engine_name", lambda *a, **k: "opencode")
+    monkeypatch.setattr(es, "get_scene_pool_engine_ids", lambda *a, **k: [])
+    monkeypatch.setattr(svc, "runtime_execution_kind", lambda rid: kind)
+    return ep
+
+
+def _mark_event_failed(seq, result="[CREATE_TASK_FAILED] 建任务失败"):
+    with db_lock:
+        c = db.cursor()
+        c.execute("UPDATE events SET status='failed', result=? WHERE seq=?", (result, seq))
+        db.commit()
+
+
+def test_a2a_direct_create_task_failure_returns_failed(monkeypatch):
+    """a2a direct 分支：_create_direct_task 失败（事件 failed）→ 回执 failed，不是 skipped。"""
+    from src.api import a2a_dispatch as ad
+
+    seq = _append_event()
+    _mark_event_failed(seq)
+    ep = _patch_a2a_legacy(monkeypatch, "direct")
+    monkeypatch.setattr(ep, "_create_direct_task", lambda *a, **k: "")
+
+    res = ad.run_a2a_dispatch(
+        _REPO, seq, "coding", {"type": "a2a_event", "issue_id": "#6048", "payload": {}},
+        skill_name="", issue_number="", repository="test/issue6048",
+    )
+    assert res["status"] == "failed", res
+    assert res.get("seq") == seq
+
+
+def test_a2a_remote_enqueue_failure_returns_failed(monkeypatch):
+    """a2a remote 分支：_enqueue_pipeline_task 失败（事件 failed）→ 回执 failed。"""
+    from src.api import a2a_dispatch as ad
+
+    seq = _append_event()
+    _mark_event_failed(seq)
+    ep = _patch_a2a_legacy(monkeypatch, "queue_remote")
+    monkeypatch.setattr(ep, "_enqueue_pipeline_task", lambda *a, **k: "")
+
+    res = ad.run_a2a_dispatch(
+        _REPO, seq, "coding", {"type": "a2a_event", "issue_id": "#6048", "payload": {}},
+        skill_name="", issue_number="", repository="test/issue6048",
+    )
+    assert res["status"] == "failed", res
+    assert res.get("seq") == seq
+
+
+def test_a2a_remote_takeover_still_returns_skipped(monkeypatch):
+    """对照：入队返回空串但事件非 failed（接管跳过）→ 仍按 skipped 回执。"""
+    from src.api import a2a_dispatch as ad
+
+    seq = _append_event(status="skipped_takeover")
+    ep = _patch_a2a_legacy(monkeypatch, "queue_remote")
+    monkeypatch.setattr(ep, "_enqueue_pipeline_task", lambda *a, **k: "")
+
+    res = ad.run_a2a_dispatch(
+        _REPO, seq, "coding", {"type": "a2a_event", "issue_id": "#6048", "payload": {}},
+        skill_name="", issue_number="", repository="test/issue6048",
+    )
+    assert res["status"] == "skipped", res
