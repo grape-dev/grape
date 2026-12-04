@@ -40,11 +40,13 @@ analysis-qa 的 classify 草案会把「分类错误」样本以同等置信点�
   ``summary`` 则原样保留，强弱摘要写入 ``evidence_strength_summary``。
 
 状态口径：strong 点名维持 ``wrong``；weak 点名默认 ``pending_review``（「待复核」），
-不再直接判 wrong。非点名样本原状态保持不变，不进入 review_priority。重复的显式
-``sample_id``/``id``（按字符串归一，``1`` 与 ``"1"`` 视为同一样本）复用首条分类与
-状态，计数/分组只记一次，保证 ``per_sample`` 单条标注与
-``evidence_strength_summary``/``review_priority_groups`` 同口径；缺显式 id 的样本
-退回 1-based 序号仅用于展示，不参与去重（避免与显式数字 id 撞键误降级）。
+不再直接判 wrong。重复的显式 ``sample_id``/``id``（按字符串归一，``1`` 与 ``"1"``
+视为同一样本）先按 id 汇总再整体处理：只要同一样本任一条目被点名，该样本的全部条目
+都按首个点名条目的证据统一分类与状态（与条目顺序无关）；只有全部条目都非点名时才
+保持各自原状态、不进入 review_priority。每个样本只计数/分组一次，保证 ``per_sample``
+单条标注与 ``evidence_strength_summary``/``review_priority_groups`` 同口径。缺显式
+id 的样本彼此独立、不参与去重；其展示键使用 ``index:<1-based 序号>`` 前缀，避免与
+显式数字 id 撞值。
 """
 from __future__ import annotations
 
@@ -221,14 +223,14 @@ def _sample_key(entry: dict, index: int) -> tuple[Any, Any]:
 
     - ``dedupe_key``：仅显式 ``sample_id``/``id`` 才有；按字符串归一并去空白，
       使 ``1`` 与 ``"1"`` 视为同一样本。缺显式 id 时为 ``None``，表示不参与去重。
-    - ``display_key``：写入 review_priority 的标识；缺显式 id 时退回 1-based 序号，
-      仅用于展示，不进入去重表，避免与显式数字 id 撞键把独立样本误当重复降级。
+    - ``display_key``：写入 review_priority 的标识；缺显式 id 时使用带 ``index:``
+      前缀的 1-based 序号，仅用于展示、不进入去重表，且不会与显式数字 id 撞值。
     """
     for field in ("sample_id", "id"):
         value = entry.get(field)
         if value not in (None, ""):
             return str(value).strip(), value
-    return None, index + 1
+    return None, f"index:{index + 1}"
 
 
 def _annotate_notes(notes: Any, counts: dict, groups: dict, pending: list) -> Any:
@@ -270,8 +272,6 @@ def annotate_semantic_batch_check(draft: dict) -> dict:
     counts = {EVIDENCE_STRONG: 0, EVIDENCE_WEAK: 0}
     groups: dict[str, list] = {EVIDENCE_STRONG: [], EVIDENCE_WEAK: []}
     pending: list = []
-    #: 显式 id 首次分类结果，重复项复用以保证单条标注与汇总同口径。
-    first_classified: dict = {}
 
     def _apply(entry: dict, strength: str, ref: str, ref_kind: str) -> None:
         entry["evidence_strength"] = strength
@@ -282,40 +282,58 @@ def annotate_semantic_batch_check(draft: dict) -> dict:
             STATUS_WRONG if strength == EVIDENCE_STRONG else STATUS_PENDING_REVIEW
         )
 
+    def _record(display_key: Any, strength: str) -> None:
+        counts[strength] += 1
+        groups[strength].append(display_key)
+        if strength == EVIDENCE_WEAK:
+            pending.append(display_key)
+
+    #: 逐条预扫描，保留原始顺序用于最终应用与计数。
+    records: list[dict] = []
     for index, entry in enumerate(samples):
         if not isinstance(entry, dict):
             continue
         dedupe_key, display_key = _sample_key(entry, index)
-        pointed = _is_wrong(entry)
-        if not pointed:
-            # 同一显式 id 已有点名条目时，非点名重复项对齐该条分类，避免单条状态冲突。
-            if dedupe_key is not None and dedupe_key in first_classified:
-                _apply(entry, *first_classified[dedupe_key])
-            # 其余非点名样本保持原状态，不参与复核优先级。
-            continue
+        records.append(
+            {
+                "entry": entry,
+                "dedupe_key": dedupe_key,
+                "display_key": display_key,
+                "pointed": _is_wrong(entry),
+            }
+        )
 
-        if dedupe_key is None:
-            # 无显式 id：序号仅用于展示，每次独立分类，不参与去重。
-            is_new = True
-            strength, ref, ref_kind = _classify(entry)
-        else:
-            is_new = dedupe_key not in first_classified
-            if is_new:
-                strength, ref, ref_kind = _classify(entry)
-                first_classified[dedupe_key] = (strength, ref, ref_kind)
-            else:
-                # 重复显式 id：复用首条分类，避免同一样本单条状态与汇总/优先级冲突。
-                strength, ref, ref_kind = first_classified[dedupe_key]
-        _apply(entry, strength, ref, ref_kind)
-        if not is_new:
-            # 已计入计数与复核优先级，跳过重复计数。
+    #: 按显式 id 汇总：先由首个点名条目确定整组分类，结果与条目顺序无关。
+    group_classification: dict[str, tuple[str, str, str]] = {}
+    group_display: dict[str, Any] = {}
+    for record in records:
+        key = record["dedupe_key"]
+        if key is None or not record["pointed"] or key in group_classification:
             continue
-        counts[strength] += 1
-        if strength == EVIDENCE_STRONG:
-            groups[EVIDENCE_STRONG].append(display_key)
-        else:
-            groups[EVIDENCE_WEAK].append(display_key)
-            pending.append(display_key)
+        group_classification[key] = _classify(record["entry"])
+        group_display[key] = record["display_key"]
+
+    #: 已计入 summary/priority 的显式 id（每个样本只计一次）。
+    counted_keys: set[str] = set()
+    for record in records:
+        entry = record["entry"]
+        key = record["dedupe_key"]
+        if key is None:
+            # 缺显式 id：展示键独立分类，不参与去重。
+            if not record["pointed"]:
+                continue
+            strength, ref, ref_kind = _classify(entry)
+            _apply(entry, strength, ref, ref_kind)
+            _record(record["display_key"], strength)
+            continue
+        if key not in group_classification:
+            # 该显式 id 全部条目均非点名：保持各自原状态，不进入复核优先级。
+            continue
+        strength, ref, ref_kind = group_classification[key]
+        _apply(entry, strength, ref, ref_kind)
+        if key not in counted_keys:
+            counted_keys.add(key)
+            _record(group_display[key], strength)
 
     out["per_sample"] = samples
     out["evidence_strength_summary"] = dict(counts)

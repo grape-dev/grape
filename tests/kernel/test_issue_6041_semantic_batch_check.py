@@ -335,6 +335,61 @@ def test_non_pointed_duplicate_aligns_with_pointed_first_entry():
     assert out["review_priority"] == ["dup"]
 
 
+def test_missing_id_display_key_does_not_collide_with_explicit_numeric_id():
+    # 缺 id 样本的展示键不得与显式数字 sample_id 撞值：strong/weak 两组必须可区分。
+    out = annotate_semantic_batch_check(
+        {"per_sample": [
+            {"verdict": "wrong", "boundary_reason": "类别边界"},
+            {"sample_id": 1, "verdict": "wrong", "core_keyword": "ImportError"},
+        ]}
+    )
+    strong_ids = out["review_priority_groups"][EVIDENCE_STRONG]
+    weak_ids = out["review_priority_groups"][EVIDENCE_WEAK]
+    assert strong_ids == [1]
+    assert weak_ids != [1]
+    assert weak_ids[0] != 1
+    assert set(map(repr, strong_ids)).isdisjoint(map(repr, weak_ids))
+    assert out["review_priority"] == strong_ids + weak_ids
+    assert out["notes"]["pending_review"] == weak_ids
+
+
+def test_duplicate_sample_id_pointed_anywhere_is_order_independent():
+    # 同 id 任一条目点名即整体按「首个点名条目」分类，正反顺序结果一致。
+    forward = annotate_semantic_batch_check(
+        {"per_sample": [
+            {"sample_id": "dup", "verdict": "wrong", "core_keyword": "ImportError"},
+            {"sample_id": "dup", "verdict": "ok", "status": "ok"},
+        ]}
+    )
+    reverse = annotate_semantic_batch_check(
+        {"per_sample": [
+            {"sample_id": "dup", "verdict": "ok", "status": "ok"},
+            {"sample_id": "dup", "verdict": "wrong", "core_keyword": "ImportError"},
+        ]}
+    )
+    for out in (forward, reverse):
+        entries = out["per_sample"]
+        assert {s["status"] for s in entries} == {STATUS_WRONG}
+        assert {s["evidence_strength"] for s in entries} == {EVIDENCE_STRONG}
+        assert out["evidence_strength_summary"] == {EVIDENCE_STRONG: 1, EVIDENCE_WEAK: 0}
+        assert out["review_priority"] == ["dup"]
+        assert out["notes"]["pending_review"] == []
+
+
+def test_duplicate_sample_id_all_non_pointed_keeps_original_status():
+    # 全部条目非点名时保持原状态，不补证据、不进入复核优先级。
+    out = annotate_semantic_batch_check(
+        {"per_sample": [
+            {"sample_id": "dup", "verdict": "ok", "status": "ok"},
+            {"sample_id": "dup", "verdict": "ok", "status": "ok"},
+        ]}
+    )
+    assert {s["status"] for s in out["per_sample"]} == {"ok"}
+    assert all("evidence_strength" not in s for s in out["per_sample"])
+    assert out["evidence_strength_summary"] == {EVIDENCE_STRONG: 0, EVIDENCE_WEAK: 0}
+    assert out["review_priority"] == []
+
+
 def test_rejects_non_dict_draft():
     with pytest.raises(TypeError):
         annotate_semantic_batch_check(None)  # type: ignore[arg-type]
