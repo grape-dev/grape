@@ -4,7 +4,7 @@
   S1/B：`resolve_webhook_reuse` 决策表（复用时禁止轮换 / 无密钥重建 / 删旧失败 loud fail）
         与四入口接线（源码级：入口不再各自写删旧判定）。
   S2/C：`setup_github_webhook` 缺密钥必须抛错（不得回落调用方 token）。
-  S3/A+D：`get_repo_webhook_config` 读优先级 secret > 平台列 > rc，并输出来源。
+  S3/A+D：`get_repo_webhook_config` 读优先级 secret > rc > 平台列（平台列仅末位兼容），并输出来源。
   S4：存量对齐（单仓失败记 webhook_pending 不阻塞）、对账（仅密钥类 reason + 1h 冷却）、
       GitHub ping 校验。
 """
@@ -1625,3 +1625,119 @@ def test_repair_host_first_create_writes_create_audit(monkeypatch):
     assert creates[0]["detail"]["hook_id"] == 555
     assert creates[0]["detail"]["reason"] == "repair_host:no_existing_hook"
     assert creates[0]["operator_id"] == "u1"
+
+
+# ===========================================================================
+# CS3-08：全局换发的方言解析必须 fail-closed（不得回落 token 当 secret）
+# ===========================================================================
+
+def test_swap_webhook_secret_raises_instead_of_returning_token(monkeypatch):
+    """判不出方言时抛 WebhookDialectUnresolved，绝不把 new_token 当 secret 返回。"""
+    import src.domains.mgmt.admin.config_store as cfg_store
+    import src.domains.mgmt.user.repo_manager as rm_mod
+
+    def _boom(provider):
+        raise ValueError("platform card missing")
+
+    monkeypatch.setattr(rm_mod, "get_hosting_provider_config", _boom)
+    with pytest.raises(cfg_store.WebhookDialectUnresolved) as ei:
+        cfg_store._swap_webhook_secret("github", "new-token")
+    assert "new-token" not in str(ei.value), f"异常信息不得含令牌：{ei.value}"
+
+
+def test_global_swap_aborts_before_touching_hooks_when_dialect_unresolvable(monkeypatch):
+    """CS3-08：方言解析失败 → 整条换发停手（零 hook 变更、零审计行）。
+
+    旧行为会回落 `new_token` 当验签密钥：对 `github_web` 等于重建出「token 即密钥」
+    的 hook 并写进库，正是本单要消除的形态。
+    """
+    import src.domains.mgmt.admin.config_store as cfg_store
+    import src.domains.mgmt.user.db as mgmt_db
+    import src.domains.mgmt.user.repo_manager as rm_mod
+    import src.domains.mgmt.vcs as vcs_mod
+    import src.domains.insight.public as insight_public
+    import src.kernel.session_manager as sess
+
+    calls: list[str] = []
+
+    class _Vcs:
+        def verify_token(self, tok):
+            return {"login": "new-bot"}
+
+        def add_collaborator(self, *a):
+            calls.append("add_collaborator")
+            return True
+
+        def remove_webhook(self, *a):
+            calls.append("remove_webhook")
+            return True
+
+        def setup_webhook(self, *a, **kw):
+            calls.append("setup_webhook")
+            return 909
+
+        def remove_collaborator(self, *a):
+            calls.append("remove_collaborator")
+            return True
+
+    class _Cur:
+        description = [("repo_key",), ("bot_username",)]
+
+        def execute(self, sql, params=None):
+            return self
+
+        def fetchall(self):
+            return [("github:o/r", "old-bot")]
+
+        def fetchone(self):
+            return None
+
+    class _Db:
+        def cursor(self):
+            return _Cur()
+
+        def commit(self):
+            return None
+
+    rows = _capture_audit(monkeypatch)
+    monkeypatch.setattr(vcs_mod, "create_provider", lambda p: _Vcs())
+    monkeypatch.setattr(insight_public, "repo_bot_credential_pairs",
+                        lambda: [("github:o/r", "old-token")])
+    monkeypatch.setattr(mgmt_db, "_decrypt_repo_secret", lambda v: v)
+    monkeypatch.setattr(mgmt_db, "get_webhook_url", lambda: "https://x/hook")
+    monkeypatch.setattr(mgmt_db, "_rebuild_webhook_url_for_provider",
+                        lambda url, p: url + "/" + p)
+    monkeypatch.setattr(mgmt_db, "_get_managed_webhook_id", lambda rk: 88)
+    monkeypatch.setattr(insight_public, "upsert_repo_credentials", lambda *a, **kw: None)
+    monkeypatch.setattr(sess, "db", _Db())
+
+    def _boom(provider):
+        raise ValueError("platform card missing")
+
+    monkeypatch.setattr(rm_mod, "get_hosting_provider_config", _boom)
+
+    cfg_store.global_bot_token_swap("github", "old-token", "new-token")
+
+    assert "remove_webhook" not in calls and "setup_webhook" not in calls, \
+        f"方言判不出来时不得动上游 hook：{calls}"
+    assert not rows, f"停手分支不得写审计行：{rows}"
+
+
+# ===========================================================================
+# CS4-22：双读分歧日志限频表按时间淘汰，不得整表 clear()
+# ===========================================================================
+
+def test_dual_read_throttle_evicts_oldest_and_keeps_others(monkeypatch):
+    """超限时只淘汰最旧项：其它仓的 1h 抑制状态必须保留。"""
+    import time as _time
+
+    from src.domains.contracts.local import mgmt_local as ml
+
+    monkeypatch.setattr(ml, "_DUAL_READ_LOG_MAX", 3)
+    ml._DUAL_READ_LOG_AT.clear()
+    now = _time.time()
+    ml._DUAL_READ_LOG_AT.update({"a": now - 3000.0, "b": now - 2900.0, "c": now - 2800.0})
+
+    assert ml._dual_read_log_due("d") is True
+    assert set(ml._DUAL_READ_LOG_AT) == {"b", "c", "d"}, \
+        f"只应淘汰最旧项 a，实际={sorted(ml._DUAL_READ_LOG_AT)}"
