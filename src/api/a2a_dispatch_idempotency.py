@@ -553,15 +553,19 @@ def record_issue_closed_skip(repo_key: str, issue_number, agent: str,
 
 def record_dispatch_block_skip(repo_key: str, issue_number, agent: str,
                                code: str, *, task_status: str = "",
-                               issue_state: str = "", source: str = "") -> str:
+                               issue_state: str = "", source: str = "",
+                               source_detail: str = "") -> str:
     """Issue #5357：任务/Issue 生命周期拒绝派发的统一留痕。
 
     ``code`` ∈ ``ISSUE_TASK_BLOCK_CODES``；detail 固定带 task_status / issue_state，
-    调用方与巡检可直接区分「任务被终止」与「Issue 已关闭」。
+    调用方与巡检可直接区分「任务被终止」与「Issue 已关闭」。Issue #6047：归一后的
+    ``source``（vcs / platform_task）之外同时落 ``source_detail``（原始来源如
+    ``issue.status``）供审计。
     """
     _code = str(code or A2A_ISSUE_CLOSED_REASON)
     detail = (f"target={agent} reason={_code} task_status={task_status or ''} "
-              f"issue_state={issue_state or ''} source={source or ''}")
+              f"issue_state={issue_state or ''} source={source or ''}"
+              + (f" state_source_detail={source_detail}" if source_detail else ""))
     try:
         from src.api.event_store import append_skipped_event
         append_skipped_event(
@@ -697,19 +701,6 @@ def _flag_premature_close_if_pending(out: dict, repo_key: str,
         log.debug(f"a2a lifecycle gate: premature probe failed: {exc}")
 
 
-def _normalized_state_source(source: str) -> str:
-    """Issue #6047：把内部来源归一为对调用方稳定的 ``vcs`` / ``platform_task``。
-
-    ``check_issue_closed`` 内部返回 ``issue.status`` / ``vcs`` / ``reader`` /
-    ``reader_error`` 等细节来源；调用方只需知道「拦截依据是 VCS Issue 关闭」还是
-    「平台任务状态」，细节来源另存 ``state_source_detail`` 供审计。
-    """
-    _raw = str(source or "").strip().lower()
-    if _raw == "vcs":
-        return "vcs"
-    return "platform_task"
-
-
 def check_issue_lifecycle(repo_key: str, issue_number, state_reader=None) -> dict:
     """Issue #5357 / #5990：派发前组合判定平台状态与 VCS 状态。
 
@@ -825,7 +816,9 @@ def check_issue_lifecycle(repo_key: str, issue_number, state_reader=None) -> dic
                 "code": A2A_ISSUE_CLOSED_REASON,
                 "task_status": status,
                 "issue_state": "closed",
-                "state_source": "issue.status",
+                # Issue #6047：平台终态且 VCS 非 open 即视为真实关闭，来源归一为 vcs。
+                "state_source": "vcs",
+                "state_source_detail": "issue.status",
             })
             _flag_premature_close_if_pending(out, repo_key, issue_number)
         return out
@@ -835,7 +828,10 @@ def check_issue_lifecycle(repo_key: str, issue_number, state_reader=None) -> dic
             "code": A2A_ISSUE_CLOSED_REASON,
             "task_status": status or "closed",
             "issue_state": "closed",
-            "state_source": _normalized_state_source("vcs"),
+            # Issue #6047：closed 门禁无论细节来源是 VCS / DB issue.status / 注入
+            # reader，本质都是「Issue 本身已关闭」，统一归一为 vcs；原始来源保留在
+            # state_source_detail 供审计（platform_task 仅承载 cancelled/terminated）。
+            "state_source": "vcs",
             "state_source_detail": "vcs",
         })
     # Issue #5990：没有命中终态组合时，保留既有 closed 门禁兜底（含调用方/测试

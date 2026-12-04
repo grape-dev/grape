@@ -111,6 +111,16 @@ class TestA2AForceCancelledStateSource6047(A2AGuardTestBase):
         assert out["state_source"] == "vcs", out
         assert out["state_source_detail"] == "vcs", out
 
+    def test_ordinary_db_closed_source_normalized_to_vcs(self):
+        from src.api.a2a_dispatch_idempotency import check_issue_lifecycle
+        for status in ("closed", "done", "completed"):
+            _clean_issue_rows()
+            _seed_issue(5, status)
+            out = check_issue_lifecycle(REPO_KEY, 5)
+            assert out["code"] == "issue_closed", (status, out)
+            assert out["state_source"] == "vcs", (status, out)
+            assert out["state_source_detail"] == "issue.status", (status, out)
+
     def test_batch_each_issue_returns_discriminated_result(self):
         _clean_issue_rows()
         _seed_issue(5, "cancelled", "user_cancelled")
@@ -121,9 +131,12 @@ class TestA2AForceCancelledStateSource6047(A2AGuardTestBase):
         assert first["skipped"] == "task_cancelled", first
         assert first["state_source"] == "platform_task", first
         assert second["skipped"] == "issue_closed", second
-        assert second["state_source"] == "platform_task", second
+        assert second["state_source"] == "vcs", second
+        assert second["detail"]["state_source_detail"] == "issue.status", second
         assert first["skipped"] != second["skipped"], "逐 Issue 结果必须可判别"
         assert any(r[0] == "task_cancelled" for r in self._skips_for("#5"))
         assert any(r[0] == "issue_closed" for r in self._skips_for("#6"))
+        assert any("state_source_detail=issue.status" in r[1]
+                   for r in self._skips_for("#6")), "审计行须保留原始来源"
         assert self._events_for("coding", issue_id="#5") == []
         assert self._events_for("coding", issue_id="#6") == []
