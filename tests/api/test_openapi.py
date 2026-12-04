@@ -80,6 +80,17 @@ EXPECTED_PUBLIC = {
     "repos_connection_put": ("put", "/api/repos/{provider}/connection"),
     "repos_connection_delete": ("delete", "/api/repos/{provider}/connection"),
     "repos_create_targets": ("get", "/api/repos/create-targets"),
+    # [契约登记补齐] 本轮报告指出 10 条实现已有 operationId/summary/security 但未登记
+    "settings_agent_runtime_desired_plugins_put": ("put", "/api/settings/agent-runtimes/{rid}/desired-plugins"),
+    "plugins_install_requests_list": ("get", "/api/plugins/install-requests"),
+    "plugins_install_requests_create": ("post", "/api/plugins/install-requests"),
+    "plugins_runtime_status": ("put", "/api/plugins/{name}/status"),
+    "obs_plugin_calls_summary": ("get", "/api/obs/plugin-calls/summary"),
+    "obs_plugin_calls": ("get", "/api/obs/plugin-calls"),
+    "obs_plugin_coverage": ("get", "/api/obs/plugin-coverage"),
+    "track_collect": ("post", "/api/track/collect"),
+    "track_device_token": ("post", "/api/track/device-token"),
+    "version_gate_get": ("get", "/api/version-gate"),
     "auth_platform_links": ("get", "/api/auth/platform-links"),
     # [基址刷新 2026-11-25] weekly-mys 新增只读 /api/engines/meta（descriptor 派生），
     # 实现已带 operation_id/summary/security，但契约副本与清单未同步，重生成后补录。
