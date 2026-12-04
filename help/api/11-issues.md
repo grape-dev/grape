@@ -205,7 +205,7 @@ Issue 对象字段：
 | `issue` | object | 关联 Issue（number） |
 | `summary` | string | pipeline 汇总 |
 | `status` | string | 终态 |
-| `segments` | Segment[] | 分段链（seq/agent/event_type/status/runtime/skill/output）；每段带 `seq_source`（live/archive） |
+| `segments` | Segment[] | 分段链（seq/agent/event_type/status/runtime/skill/output）；每段带 `seq_source`（live/archive）；同 seq 以 live（events 表）为权威，状态口径与 `events list` 终态一致（Issue #6027） |
 | `seq_source` | string | 读数域：`live` / `archive` / `merged`（Issue #5378） |
 | `seq_sources` | string[] | 参与读数的域（如 `["archive","live"]`，Issue #5378） |
 | `as_of` | string | 本次读数时点（UTC ISO，Issue #5378） |
@@ -216,6 +216,8 @@ Issue 对象字段：
 
 > Issue #5378：live 与 archive 并存时默认跨域合并（`seq_source=merged`，各段保留 `seq_source`），
 > 不再 archive 短路覆盖 live；无 live 事件时降级 archive，无档案时由 `events` 表重构。
+> Issue #6027：跨域合并时同一 seq **以 live（events 表）为权威**（archive 快照的 `running`
+> 不会覆盖 live 已落库的 `completed`/`failed`），`segments[].status` 与 `events list` 终态一致。
 
 ---
 
@@ -778,7 +780,7 @@ Issue 对象字段：
 | `issue` | object | 关联 Issue（number） |
 | `summary` | string | pipeline 汇总 |
 | `status` | string | 终态 |
-| `segments` | Segment[] | 分段链（seq/agent/event_type/status/runtime/skill/output）；每段带 `seq_source`（live/archive） |
+| `segments` | Segment[] | 分段链（seq/agent/event_type/status/runtime/skill/output）；每段带 `seq_source`（live/archive）；同 seq 以 live（events 表）为权威，状态口径与 `events list` 终态一致（Issue #6027） |
 | `seq_source` | string | 读数域：`live` / `archive` / `merged`（Issue #5378） |
 | `seq_sources` | string[] | 参与读数的域（如 `["archive","live"]`，Issue #5378） |
 | `as_of` | string | 本次读数时点（UTC ISO，Issue #5378） |
@@ -789,6 +791,8 @@ Issue 对象字段：
 
 > Issue #5378：live 与 archive 并存时默认跨域合并（`seq_source=merged`，各段保留 `seq_source`），
 > 不再 archive 短路覆盖 live；无 live 事件时降级 archive，无档案时由 `events` 表重构。
+> Issue #6027：跨域合并时同一 seq **以 live（events 表）为权威**（archive 快照的 `running`
+> 不会覆盖 live 已落库的 `completed`/`failed`），`segments[].status` 与 `events list` 终态一致。
 
 ---
 

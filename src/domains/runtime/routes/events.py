@@ -4148,13 +4148,14 @@ def flow_reset(seq: int, body: FlowResetBody, request: Request):
     return {"ok": True, "stage": to_stage, "cancelled": cancelled}
 
 
-@router.get("/{owner}/{repo}", operation_id="events_list", summary="List repository events", description="Paged event list for a repository with optional filters. `issue` accepts `n`/`#n`/`##n` (normalized to `#n`, exact match on events.issue_id; legacy bare-numeric rows matched too); it uses the SAME scope as the issues views: rows with `entity_type='pull_request'` are excluded, so the count equals `issues detail.events_count` / `issues events.total` (PR-linked events stay visible without the filter or via `#pr_<n>`); `#pr_<n>` is passed through as-is; empty or `#0` yields an empty result. `seq` is an exact match on the live events table `seq` (0/1 hit, ANDed with `issue`); COUNT uses the same filter as the list. Responses carry `seq_scope=live`: `seq` is this deployment's global monotonic events-table sequence and is NOT guaranteed identical across deployments/environments; archive pipeline segments use a separate sequence domain (tagged `seq_source=archive`).")
+@router.get("/{owner}/{repo}", operation_id="events_list", summary="List repository events", description="Paged event list for a repository with optional filters. `issue` accepts `n`/`#n`/`##n` (normalized to `#n`, exact match on events.issue_id; legacy bare-numeric rows matched too); it uses the SAME scope as the issues views: rows with `entity_type='pull_request'` are excluded, so the count equals `issues detail.events_count` / `issues events.total` (PR-linked events stay visible without the filter or via `#pr_<n>`); `#pr_<n>` is passed through as-is; empty or `#0` yields an empty result. `issue_number` (Issue #6027) is an accepted alias of `issue` with identical normalization/scope (matching the `issues` group naming); pass either, or both only when they normalize to the same target (else 400). `seq` is an exact match on the live events table `seq` (0/1 hit, ANDed with the effective issue filter); COUNT uses the same filter as the list. Responses carry `seq_scope=live`: `seq` is this deployment's global monotonic events-table sequence and is NOT guaranteed identical across deployments/environments; archive pipeline segments use a separate sequence domain (tagged `seq_source=archive`).")
 def list_events(owner: str, repo: str,
                       page: int = Query(1, ge=1),
                       page_size: int = Query(20, ge=1, le=100),
                       status: str = Query("", pattern="^(pending|running|completed|failed)?$"),
                       issue: Annotated[str | None, Query(description="Filter by issue: `n`/`#n`/`##n` normalized to `#n`; same scope as the issues views (excludes entity_type='pull_request'); `#pr_<n>` passthrough; empty or `#0` returns an empty result")] = None,
-                      seq: Annotated[int | None, Query(ge=1, description="Exact match on the live events table `seq` (this deployment's global monotonic sequence; archive pipelines use a separate domain). 0/1 hit; ANDed with `issue` when both are given; page offset is ignored")] = None,
+                      issue_number: Annotated[str | None, Query(description="Issue #6027: alias of `issue` (same normalization/scope), aligning the `events` group with the `issues` group naming. Pass either `issue` or `issue_number`; passing both with different normalized targets returns 400.")] = None,
+                      seq: Annotated[int | None, Query(ge=1, description="Exact match on the live events table `seq` (this deployment's global monotonic sequence; archive pipelines use a separate domain). 0/1 hit; ANDed with the effective issue filter (`issue` or `issue_number`) when both are given; page offset is ignored")] = None,
                       user: dict = Depends(get_current_user_or_api_key)):
     from src.kernel.repo_key import to_repo_key, repo_key_candidates_ci, same_repo_key
     repo_key = to_repo_key(f"{owner}/{repo}")
@@ -4179,6 +4180,16 @@ def list_events(owner: str, repo: str,
     _owner_repo = f"{owner}/{repo}"
     _repo_keys = sorted(_cand)
     _rk_placeholders = ",".join("?" * len(_repo_keys))
+
+    # Issue #6027：`issue_number` 为 `issue` 的兼容别名（与 issues 组命名一致）。
+    # 两参数同传时必须归一后指向同一目标，否则显式 400（不静默取其一，避免调用方
+    # 误以为过滤条件生效）。归一化只经内核 canonical_issue_ref，不在路由内联规则。
+    if issue is not None and issue_number is not None:
+        if canonical_issue_ref(issue) != canonical_issue_ref(issue_number):
+            raise HTTPException(status_code=400, detail={
+                "code": 400, "message": "issue 与 issue_number 冲突：两者归一后不一致"})
+    if issue is None:
+        issue = issue_number
 
     where_clauses = [f"e.repo_key IN ({_rk_placeholders})"]
     params = list(_repo_keys)

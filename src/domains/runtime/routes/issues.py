@@ -1177,6 +1177,50 @@ def _readout_seq_of(seg) -> int | None:
         return None
 
 
+def _merge_live_authoritative_segments(archive_segments: list, live_segments: list) -> list:
+    """Issue #6027：跨域合并时以 live（events 表）为权威，同一 seq 只出一段。
+
+    背景：event.json 档案是写入时点快照，同一条事件的 archive 段可能停留在
+    `running`（快照早于终态落库）；而其 seq 在 events 表已推进到 `completed`/
+    `failed`。若 `archive + live` 直接拼接，同一 seq 会出现两条段：archive 的
+    `running` 与 live 的终态并存 —— 调用方（A2A 防重复判定）读到 `running`
+    会误判「仍在进行」。这里以 live 覆盖同 seq 的 archive 段（状态与字段整体
+    以 events 表为准），archive 独有 seq 保持 `seq_source=archive`。
+
+    顺序：archive 段位次在前（被 live 替换者原地替换），其余 live 段按原顺序追加；
+    同一 seq 至多一条。
+    """
+    live_by_seq = {}
+    for seg in live_segments or []:
+        if isinstance(seg, dict) and seg.get("seq") is not None:
+            live_by_seq[seg["seq"]] = seg
+    merged: list = []
+    seen: set = set()
+    for seg in archive_segments or []:
+        if not isinstance(seg, dict):
+            continue
+        seq = seg.get("seq")
+        if seq is not None and seq in live_by_seq:
+            merged.append(live_by_seq[seq])
+            seen.add(seq)
+        elif seq is not None and seq in seen:
+            continue
+        else:
+            merged.append(seg)
+            if seq is not None:
+                seen.add(seq)
+    for seg in live_segments or []:
+        if not isinstance(seg, dict):
+            continue
+        seq = seg.get("seq")
+        if seq is not None and seq in seen:
+            continue
+        merged.append(seg)
+        if seq is not None:
+            seen.add(seq)
+    return merged
+
+
 def _readout_latest_seq(segments) -> int | None:
     seqs = [s for s in (_readout_seq_of(seg) for seg in (segments or [])) if s is not None]
     return max(seqs) if seqs else None
@@ -1220,7 +1264,9 @@ def _pipeline_readout(repo_keys: list[str], number: str, events: list[dict] | No
             "archive" if archive_segments else "live")
         seq_sources = [d for d, segs in (("archive", archive_segments),
                                          ("live", live_segments)) if segs]
-        segments = list(archive_segments) + list(live_segments)
+        # Issue #6027：同 seq 以 live（events 表终态）为权威，避免 archive 快照的
+        # running 与 live 的 completed/failed 并存导致 detail 段状态滞后误判。
+        segments = _merge_live_authoritative_segments(archive_segments, live_segments)
         base = live or archive
     elif live_segments:
         seq_source, seq_sources, segments, base = "live", ["live"], list(live_segments), live
