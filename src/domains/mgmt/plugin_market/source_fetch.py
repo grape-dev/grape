@@ -23,6 +23,7 @@ import http.client
 import json
 from urllib.parse import urlparse
 
+from src.kernel.config import log
 from src.domains.mgmt.plugin_market.compat import PluginGenerationError, source_error
 from src.domains.mgmt.plugin_market.validator import (
     PinnedHTTPSConnection,

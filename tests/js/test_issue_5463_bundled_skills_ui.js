@@ -27,8 +27,8 @@ function check(name, fn) {
 
 check('详情加载后拉取捆绑技能（/plugins/{name}/skills）', function () {
   assert.ok(/function loadBundledSkills\(/.test(MARKET), '应有 loadBundledSkills');
-  assert.ok(/\/plugins\/'\s*\+\s*encodeURIComponent\(name\)\s*\+\s*'\/skills'/.test(MARKET)
-            || /\/plugins\/" \+ encodeURIComponent\(name\) \+ "\/skills"/.test(MARKET),
+  assert.ok(/pluginNameUrl\(name, '\/skills'\)/.test(MARKET)
+            || /\/plugins\/'\s*\+\s*encodeURIComponent\(name\)\s*\+\s*'\/skills'/.test(MARKET),
             '应调用 GET /api/plugins/{name}/skills');
   const i = MARKET.indexOf('function loadDetail(');
   assert.ok(i >= 0, '应存在 loadDetail');

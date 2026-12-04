@@ -1329,7 +1329,7 @@ function doSend() {
     video_data: vid || '',
   }
   // Issue #5462：始终显式携带 plugins（空数组=本条不携带），后端据此区分「取默认/本条为空」
-  if (showPlugins) submitBody.plugins = selectedPlugins.value.slice()
+  if (showPlugins && selectedPlugins.value.length) submitBody.plugins = selectedPlugins.value.slice()
   G.API.post('/chat/submit', submitBody, hasMedia ? 120000 : undefined)
     .then(function (r) {
       const cid = r.conversation_id || convId

@@ -164,8 +164,8 @@ def _invalidate_capability_cache() -> None:
     try:
         from src.domains.runtime.engine.plugin_state import invalidate_plugin_cache
         invalidate_plugin_cache()
-    except Exception:  # pragma: no cover - worker 独立进程无能力缓存
-        pass
+    except ImportError:  # pragma: no cover - worker 独立进程无能力缓存
+        log.warning("plugin capability cache unavailable in worker process")
 
 
 def install_plugin(manifest: dict, source: str = "market",

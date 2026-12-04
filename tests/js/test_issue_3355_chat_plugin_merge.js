@@ -41,9 +41,10 @@ check('双源合并：installed 骨架 ∪ 市场列表，按 name 去重（inst
 check('数据源顺序：先 installed；市场列表补齐骨架', function () {
   const seg = fnSeg('loadPluginItems', 2200);
   const iInstalled = seg.indexOf("G.API.get('/plugins/installed')");
-  const iMarket = seg.indexOf("G.API.get('/plugins?page=1&page_size=100')");
+  const iMarket = seg.indexOf('G.API.get(pluginMarketUrl())');
   assert.ok(iInstalled >= 0, '应拉 installed 清单');
   assert.ok(iMarket > iInstalled, '应拉市场列表补齐（在 installed 之后）');
+  assert.ok(/page=1&page_size=100/.test(CHAT), 'pluginMarketUrl 应保留市场列表契约');
   assert.ok(/mergePluginItems\(/.test(seg), '应走统一合并入口');
 });
 

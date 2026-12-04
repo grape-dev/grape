@@ -54,7 +54,7 @@ check('插件按钮带选中计数徽标（选中外化）', function () {
 check('数据源：GET /api/plugins/installed（失败降级市场列表）', function () {
   const b = bodyAfter("function loadPluginItems(");
   assert.ok(/API\.get\('\/plugins\/installed'\)/.test(b), '主数据源应为 /plugins/installed');
-  assert.ok(/API\.get\('\/plugins\?/.test(b) || /API\.get\('\/plugins'/.test(b), '应含降级市场列表分支');
+  assert.ok(/API\.get\(pluginMarketUrl\(\)\)/.test(b) || /API\.get\('\/plugins\?/.test(b) || /API\.get\('\/plugins'/.test(b), '应含降级市场列表分支');
 });
 
 check('多选状态：selectedPlugins 集合 + togglePlugin 增删', function () {

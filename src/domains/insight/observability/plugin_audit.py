@@ -435,7 +435,8 @@ def _parse_self_report(raw: Any) -> Dict[str, Dict[str, str]]:
     if isinstance(raw, str):
         try:
             raw = json.loads(raw)
-        except Exception:
+        except (json.JSONDecodeError, TypeError, ValueError) as _je:
+            log.warning(f"plugin self-report json ignored: {_je}")
             return {}
     if not isinstance(raw, list):
         return {}

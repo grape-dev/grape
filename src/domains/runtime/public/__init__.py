@@ -2161,6 +2161,20 @@ def set_agent_tags(runtime_id: int, tags: list[str]) -> int:
         return int(c.rowcount or 0)
 
 
+def set_desired_plugins(runtime_id: int, names: list[str]) -> int:
+    """覆盖 agent_runtimes.desired_plugins（Issue #5490 期望插件声明）。
+
+    归属 runtime 域；mgmt 等跨域调用方必须走本门面，禁止直写进程库。
+    """
+    import json as _json
+    from datetime import datetime, timezone
+    with _any_cursor(write=True) as c:
+        c.execute("UPDATE agent_runtimes SET desired_plugins=?, updated_at=? WHERE id=?",
+                  (_json.dumps(list(names or []), ensure_ascii=False),
+                   datetime.now(timezone.utc).isoformat(), int(runtime_id)))
+        return int(c.rowcount or 0)
+
+
 def purge_runtime_credential(cid: str, detach_sessions: bool = True,
                             drop_capabilities: bool = True) -> dict[str, Any]:
     """吊销凭据：删凭据行 + 级联其引擎行（可选摘绑会话 / 删能力），**一个事务**。

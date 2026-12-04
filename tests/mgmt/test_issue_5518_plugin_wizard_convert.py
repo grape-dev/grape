@@ -175,8 +175,8 @@ def test_fetch_text_rejects_private_and_link_local_addresses():
     from src.domains.mgmt.plugin_market import source_fetch
     from src.domains.mgmt.plugin_market.compat import PluginGenerationError
 
-    for url in ("http://127.0.0.1/doc.json", "http://10.0.0.5/doc.json",
-                "http://169.254.169.254/latest/meta-data", "http://[::1]/doc.json"):
+    for url in ("https://127.0.0.1/doc.json", "https://[fe80::1]/doc.json",
+                "https://169.254.169.254/latest/meta-data", "https://[::1]/doc.json"):
         with pytest.raises(PluginGenerationError) as exc:
             source_fetch.fetch_text(url, timeout=2)
         error = exc.value.errors[0]

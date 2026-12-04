@@ -2266,16 +2266,14 @@ def put_agent_runtime_desired_plugins(rid: int, body: AgentRuntimeDesiredPlugins
     result = get_agent_runtimes(user=user, page=1, page_size=0, scope="", repo=repo)
     if not any(rt.get("id") == rid for rt in result.get("runtimes", [])):
         raise HTTPException(status_code=404, detail={"code": 404, "message": "引擎不存在或不可见"})
-    from datetime import datetime, timezone
-    from src.kernel.session_manager import db, db_lock
-    now = datetime.now(timezone.utc).isoformat()
-    with db_lock:
-        db.cursor().execute(
-            "UPDATE agent_runtimes SET desired_plugins=?, updated_at=? WHERE id=?",
-            (json.dumps(names, ensure_ascii=False), now, rid))
-        db.commit()
-    log.info(f"desired-plugins write runtime={rid} operator={user.get('username') or user.get('id')} "
-             f"count={len(names)}")
+    try:
+        _rt.set_desired_plugins(int(rid), names)
+    except Exception as _we:
+        log.warning(f"desired-plugins write failed runtime={rid}: {_we}")
+        raise HTTPException(status_code=500, detail={
+            "code": 500, "message": "期望插件写入失败，请稍后重试"}) from _we
+    _audit_engine_tag_change("desired_plugins_set", int(rid), "", user,
+                             plugins=list(names))
     return {"runtime_id": rid, "desired_plugins": names}
 
 @router.post("/agent-runtimes/{rid}/health-reset", operation_id="settings_agent_runtime_health_reset", summary="Reset runtime health score", description="Resets a single runtime engine's health score (Issue #394). Writes agent_runtimes.health_reset_at as the pardon point so the health-score window restarts from the reset moment; previously accumulated failures are pardoned. Only repo-scope (repo members) and personal-scope (owner) worker engines are resettable; global engines return 403. Invisible or missing ids return 404.")
