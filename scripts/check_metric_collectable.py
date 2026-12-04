@@ -26,11 +26,16 @@ COLLECT_NAME_RE = re.compile(r"^collect", re.IGNORECASE)
 
 
 def added_lines(diff_text: str) -> list[str]:
+    """只取 ``src/`` 下 .py 的新增行（测试/文档里的 Counter 示例不算生产指标）。"""
     lines = []
+    current = ""
     for line in (diff_text or "").splitlines():
+        if line.startswith("+++ b/"):
+            current = line[len("+++ b/"):]
+            continue
         if line.startswith("+++") or line.startswith("---"):
             continue
-        if line.startswith("+"):
+        if line.startswith("+") and current.startswith("src/") and current.endswith(".py"):
             lines.append(line[1:])
     return lines
 

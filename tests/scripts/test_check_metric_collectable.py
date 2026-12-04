@@ -10,9 +10,9 @@ gate = importlib.util.module_from_spec(spec)
 assert spec.loader is not None
 spec.loader.exec_module(gate)
 
-DIFF = '''diff --git a/a.py b/a.py
---- a/a.py
-+++ b/a.py
+DIFF = '''diff --git a/src/a.py b/src/a.py
+--- a/src/a.py
++++ b/src/a.py
 @@
 +COUNTER = Counter("grape_new_total", "doc", ["kind"])
 '''
