@@ -206,6 +206,31 @@ def test_stale_complete_cannot_kill_pending_resume(monkeypatch):
     assert _row("t_r1_ok")[0] == "queued"
 
 
+def test_stale_stream_end_cannot_kill_pending_resume(monkeypatch):
+    """架构守护 #2979 C-1 回归：流收尾侧 resume_pending 守卫——续跑排队中重复流收尾
+    不得推 attempt 到 2、不得发升级告警、任务保持 queued。"""
+    calls = _alert_spy(monkeypatch)
+    _seed("t_r1_ok", status="queued", runtime_session_id="oc-abc",
+          errors=json.dumps([{"error_code": "HANDOFF_MISSING", "attempt": 1},
+                             {"error_code": "HANDOFF_RESUME", "attempt": 1,
+                              "source": "stream_end"}]))
+    # 模拟老 worker 迟到流收尾（不带 run_token 的重试）
+    assert svc.finalize_by_stream_end("t_r1_ok", "stale stream end", 0) is False
+    row = _row("t_r1_ok")
+    assert row[0] == "queued"                     # 未被定案
+    codes = [e.get("error_code") for e in _errors_of(row) if isinstance(e, dict)]
+    assert "HANDOFF_RESUME" in codes
+    # attempt 仍为 1（未被推到 2）
+    missing = next(e for e in _errors_of(row) if e.get("error_code") == "HANDOFF_MISSING")
+    assert missing["attempt"] == 1
+    # 无升级告警
+    assert calls == []
+    # 再投一次，幂等
+    assert svc.finalize_by_stream_end("t_r1_ok", "stale again", 0) is False
+    assert calls == []
+    assert _row("t_r1_ok")[0] == "queued"
+
+
 def test_stream_end_resumes_on_first_missing(monkeypatch):
     """流结束首次缺交接也先续跑（成功则不收尾）。"""
     _seed("t_r1_ok", runtime_session_id="oc-abc")
