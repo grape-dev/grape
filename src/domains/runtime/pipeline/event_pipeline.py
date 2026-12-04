@@ -744,15 +744,20 @@ def _skills_from_changed_paths(paths: list, known_skills: set) -> set:
     return matched
 
 
-def _target_scene_required(repo_key: str, sub_scene_id: str, qa_skill: str = "") -> bool:
-    """当前订阅是否要求目标场景（回归门禁技能 / 显式订阅开关）。"""
+def _target_scene_required(repo_key: str, sub_scene_id: str, qa_skill: str = "",
+                           opts: dict = None) -> bool:
+    """当前订阅是否要求目标场景（回归门禁技能 / 显式订阅开关）。
+
+    opts 可由调用方传入已读取的高级选项，避免同一次解析里重复查库。
+    """
     if any(m in str(qa_skill or "").lower() for m in _TARGET_SCENE_REQUIRED_SKILL_MARKERS):
         return True
-    try:
-        from src.api.session_store import get_scene_advanced_options
-        opts = get_scene_advanced_options(repo_key, sub_scene_id) or {}
-    except Exception:
-        opts = {}
+    if opts is None:
+        try:
+            from src.api.session_store import get_scene_advanced_options
+            opts = get_scene_advanced_options(repo_key, sub_scene_id) or {}
+        except Exception:
+            opts = {}
     if str(opts.get("require_target_scene", "") or "").lower() in ("1", "true", "yes"):
         return True
     return False
@@ -796,6 +801,11 @@ def _resolve_pr_target_scene(repo_key: str, evt: dict, sub_scene_id: str,
         opts = {}
 
     explicit_id = str(opts.get("target_scene_id", "") or "").strip()
+    required = _target_scene_required(repo_key, sub_scene_id, qa_skill, opts=opts)
+    # 普通 PR 订阅零影响：未要求目标场景且订阅未显式配置 target_scene_id 时，
+    # 直接返回空串，不反查、不注入、不写 event_skipped（保持既有订阅语义）。
+    if not required and not explicit_id:
+        return "", ""
     if explicit_id:
         try:
             from src.domains.mgmt import public as _mgmt
@@ -819,10 +829,10 @@ def _resolve_pr_target_scene(repo_key: str, evt: dict, sub_scene_id: str,
         return explicit_id, name
 
     paths = _pr_changed_paths_from_evt(evt)
-    if not paths and _target_scene_required(repo_key, sub_scene_id, qa_skill):
+    if not paths and required:
         paths = _fetch_pr_changed_paths(repo_key, evt)
     if not paths:
-        if _target_scene_required(repo_key, sub_scene_id, qa_skill):
+        if required:
             _record_target_scene_unresolved(
                 repo_key, evt, sub_scene_id,
                 "PR changed file list unavailable; cannot reverse-lookup bound scenes")

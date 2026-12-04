@@ -135,6 +135,45 @@ def test_invalid_explicit_target_scene_fail_closed():
     assert len(_skipped(TARGET_SCENE_UNRESOLVED_REASON)) == 1
 
 
+def test_ordinary_subscription_no_changed_skill_zero_impact():
+    """普通 QA 订阅（未要求目标场景、无显式配置）：反查不到技能也不得留痕。"""
+    _seed_scene("normal-sub")
+    evt = _evt(["README.md"])
+
+    sid, name = _resolve_pr_target_scene(
+        _REPO, evt, "normal-sub", qa_skill="qa-cli")
+
+    assert (sid, name) == ("", "")
+    assert _skipped() == []
+
+
+def test_ordinary_subscription_unique_lookup_zero_impact():
+    """普通 QA 订阅即便能唯一反查到场景，也不得注入、不得留痕。"""
+    _seed_scene("normal-sub")
+    _seed_scene("target-A", nodes=[{"tag": "qa", "skill": "changed-skill"}])
+    evt = _evt(["skills/qa/changed-skill/SKILL.md"])
+
+    sid, name = _resolve_pr_target_scene(
+        _REPO, evt, "normal-sub", qa_skill="qa-cli")
+
+    assert (sid, name) == ("", "")
+    assert _skipped() == []
+
+
+def test_ordinary_subscription_multiple_candidates_zero_impact():
+    """普通 QA 订阅多候选时不得写 target_scene_unresolved。"""
+    _seed_scene("normal-sub")
+    _seed_scene("target-A", nodes=[{"tag": "qa", "skill": "changed-skill"}])
+    _seed_scene("target-B", nodes=[{"tag": "qa", "skill": "changed-skill"}])
+    evt = _evt(["skills/qa/changed-skill/SKILL.md"])
+
+    sid, name = _resolve_pr_target_scene(
+        _REPO, evt, "normal-sub", qa_skill="qa-cli")
+
+    assert (sid, name) == ("", "")
+    assert _skipped() == []
+
+
 def test_ordinary_issue_path_does_not_inject_target_scene():
     _seed_scene("issue-scene")
     env = {}
