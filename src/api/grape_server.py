@@ -536,10 +536,10 @@ from src.domains.mgmt.routes import (
     patrol, org_context_store, org_knowledge, org_audit, org_analysis,
     categories as categories_routes, engines, version_gate,
 )
-from src.domains.mgmt.routes import plugins as plugins_router  # Issue #1084: 插件市场货架
-from src.domains.mgmt.routes import plugins_agent as plugins_agent_router  # Issue #1090: Agent 协商
-from src.domains.mgmt.routes import plugin_exec as plugin_exec_router  # 插件执行
-from src.domains.mgmt.routes import plugin_market as plugin_market_router  # Issue #1079: L0 门禁
+from src.domains.mgmt.routes.plugins import router as plugins_router  # Issue #1084: 插件市场货架
+from src.domains.mgmt.routes.plugins_agent import router as plugins_agent_router  # Issue #1090: Agent 协商
+from src.domains.mgmt.routes.plugin_exec import router as plugin_exec_router  # 插件执行
+from src.domains.mgmt.routes.plugin_market import router as plugin_market_router  # Issue #1079: L0 门禁
 
 app.include_router(grape_auth.router)
 
