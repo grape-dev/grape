@@ -178,7 +178,7 @@ def _tool_input_fingerprint(tool, input_json) -> str:
     input_json 是服务端已脱敏的 JSON 串；同一工具同一入参可能因键序/空白差异得到不同
     字符串，故先尝试解析为对象并按 key 排序重新序列化（失败则原样 strip 兜底）。
     tool 名大小写不敏感（acp 后端存在 `Bash`/`bash` 混写）。
-    返回 sha1 前 16 位十六进制；空指纹（tool 与 input 都为空）返回空串，调用方跳过。
+    返回 sha1 前 16 位十六进制；input 为空（含 tool 非空）即返回空串，调用方跳过。
     Issue #6049：input 为空时直接返回空串，不计为重复证据。
     """
     import hashlib

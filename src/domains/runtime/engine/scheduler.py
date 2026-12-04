@@ -3946,7 +3946,7 @@ def _sweep_no_progress_tasks(now_epoch=None) -> int:
     requeued = 0
     for row in rows or []:
         # Issue #6049：agent_type 纳入任务视图，供阈值配置链按 agent 放宽长任务。
-        # 兼容旧游标/测试替身只返回 9 列的场景（缺列按空 agent_type 处理）。
+        # 兼容测试替身/旧桩只返回 9 列的场景（缺列按空 agent_type 处理）。
         if len(row) >= 10:
             (tid, evt_seq, _rt_id, started_at, created_at, skill, repo_key,
              env_extra, errors, agent_type) = row

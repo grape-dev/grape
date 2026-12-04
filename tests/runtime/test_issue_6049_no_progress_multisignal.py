@@ -234,3 +234,19 @@ def test_sweep_empty_input_not_repeated(monkeypatch):
     row = _task_row(tid)
     assert row[0] == "running"
     assert "NO_PROGRESS_FAILED" not in _codes(row[2])
+
+
+def test_sweep_agent_type_threshold_prevents_requeue(monkeypatch):
+    """AC5：巡检侧接线 —— agent_type 从 SELECT 进入任务视图后，
+    agent_defaults[agent_type].no_progress_timeout_sec（dict 形态）宽阈值生效，
+    已超全局默认 600s 的任务不回炉。"""
+    tid, seq = "t_i6049_agent_override", _SEQ + 4
+    _seed_runtime(busy=1)
+    _seed_task(tid, seq, started_secs_ago=900, agent_type="coding")
+    cfg = {"agent_defaults": {"coding": {"no_progress_timeout_sec": 100000}}}
+    monkeypatch.setattr(tt, "load_timeout_config", lambda: cfg)
+    n = scheduler._sweep_no_progress_tasks(now_epoch=time.time())
+    assert n == 0
+    row = _task_row(tid)
+    assert row[0] == "running"
+    assert "NO_PROGRESS_REQUEUE" not in _codes(row[2])
