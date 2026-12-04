@@ -28,6 +28,22 @@
 4. `GRAPE_DELIVERY_SHA` 注入与 `GRAPE_REVIEW_HEAD_SHA` 同源：direct/worker 建树
    都从该 env 取 `delivery_sha`，对齐成功后写入 `GRAPE_DELIVERY_SHA`。
 
+## 降级与失败语义（QA 复审补充）
+
+5. 已存在的 `GRAPE_REVIEW_HEAD_SHA` **仅当** `GRAPE_REVIEW_HEAD_SHA_SOURCE ==
+   pulls.get:head.sha`（`DELIVERY_SHA_SOURCE_API`）时才视为权威并直接信任；SOURCE
+   缺失或非权威时一律由 inspector 重新 `pulls.get`，不得反向补标权威来源（避免把
+   旧/未核验 head 伪装成已核验）。
+6. `resolve_pr_head_from_api` 的 `pr_query_rejected`（404/鉴权）与
+   `invalid_pr_number` 属真实语义失败，**显式放宽**为 degraded 标注并打 error 日志，
+   不在 env 注入侧 fail-closed 整任务：本函数运行在已入队/已派发的 pipeline env
+   装配阶段（`_enqueue_pipeline_task` / `_create_direct_task` 等），此时中断会让
+   事件链整体失败且无法回滚已写事件；放宽后来源仍显式标注 `payload:degraded:
+   <reason>`，消费侧不会把未核验 head 当 verified，符合「失败需显式 degraded」目标。
+   与 `repogit` 交付段（`delivery_head_unresolved` fail-closed）的差异仅限「env
+   装配 best-effort」这一层，交付段仍保持 fail-closed。抖动类 `pr_query_failed`
+   继续走 `payload:degraded:<reason>`。
+
 ## 验收
 
 - [ ] 权威 `delivery_sha` 可用时任务 env 不再停留在旧 payload head。
