@@ -38472,7 +38472,7 @@
     "track",
     "version"
   ],
-  "x-source-commit": "06212c16f2",
+  "x-source-commit": "d4b3b866c4",
   "x-generated-at": "2026-12-03T13:28:15.595522+00:00",
   "change_reason": "Rebase onto dev 249c74b4df (issue obs-track line: 418->420 paths incl. track/version-gate endpoints + our GET /api/obs/sandbox-setup & /api/obs/sandbox-resource, Issue #4814/#4888)",
   "updated_at": "2026-12-03T13:28:15.600105+00:00"

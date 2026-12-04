@@ -34,7 +34,7 @@ grape obs logs --q "No module named" --since 2026-11-26T16:00:00Z --until 2026-1
 
 | 项 | 事实 | 影响 |
 |---|---|---|
-| 四进程部署目录 | `deploy/systemd/grape-server.service`、`grape-event-server.service`、`grape-worker-server.service`、`grape-insight-server.service` 全部 `WorkingDirectory=/opt/grape`，`ExecStart=/opt/grape/.venv/bin/...` | 四进程共用**一个**部署目录：缺件会同时影响多进程，因此预检只需在该目录跑一次即可覆盖 A/B/C/insight |
+| 四进程部署目录 | `deploy/systemd/grape-server.service`、`grape-event-server.service`、`grape-worker-server.service`、`grape-insight-server.service` 全部 `WorkingDirectory=/opt/grape`，`ExecStart=/opt/grape/.venv/bin/...` | 四进程共用**一个**部署目录：缺件会同时影响多进程，因此预检只需在该目录跑一次即可覆盖 A/B/C/insight | <!-- secrets-check: allow (部署单元清单引用通用 /opt/grape 前缀，开源仓通用路径，非内部主机信息) -->
 | engine-status 归属 | 路由 `GET /api/scenes/{id}/engine-status` 在 mgmt（A 进程，systemd `GRAPE_PROCESS_ROLE=server`） | 报错 source=master 与路由归属一致，**不存在「读健康分的 D 进程」与部署单元错配**：A 进程自身延迟 import health_scorer |
 | 健康分计算链路 | `scenes.py` → `runtime.public.get_health_score` → `engine.health_scorer.get_health_score` | 该链路在 A 进程内完成（只读缓存表 `runtime_health_scores`），未跨进程调用 D/worker 单元 |
 | 角色别名 | systemd 用 `server/event/worker`，代码域用 `mgmt/runtime/insight`（`src/kernel/db_registry.py::ROLE_DOMAIN`） | 预检探活清单按别名归一，避免「按 server 传给预检却查不到 mgmt 清单」的漏探 |

@@ -41,5 +41,5 @@
     "version"
   ],
   "change_reason": "Rebase onto dev 249c74b4df (issue obs-track line: 418->420 paths incl. track/version-gate endpoints + our GET /api/obs/sandbox-setup & /api/obs/sandbox-resource, Issue #4814/#4888)",
-  "source_commit": "06212c16f2"
+  "source_commit": "d4b3b866c4"
 }
