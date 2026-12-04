@@ -803,9 +803,6 @@ async def stop_worker_tasks(app, h: dict) -> None:
         await stop_scheduler()
     except Exception:
         pass
-    # Issue #5374（CS7-08）：与启动同源地停掉 webhook 对齐调度。此前只有 start 没有
-    # stop，进程退出时正在跑的长轮次（逐仓上游调用）只能随事件循环销毁被硬中断。
-
     # 终止运行中的 agent 子进程（opencode），使 executor 线程尽快结束，
     # 避免 uvicorn 优雅停机等待超时被 systemd SIGKILL（grape-main timeout 重启根因，2026-08-18）
     try:

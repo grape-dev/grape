@@ -9,7 +9,7 @@
 | T5 | 删旧失败结构化失败（`webhook_mismatch`），不写 secret / 不写 token | 代码 | ✅ |
 | T6 | `mgmt_local.get_repo_webhook_config` 读优先级 + `webhook_secret_source`（S3） | 代码 | ✅ |
 | T7 | `webhook_alignment.py`：存量对齐 / 对账（15min、1h 冷却）/ GitHub ping 校验（S4） | 代码 | ✅ |
-| T7b | 生产接线：`start_webhook_alignment_scheduler()` 注册于 `main.py`/`server_tasks.py`/`grape_server.py`；token resolver 增 `host_user_id` 用户令牌级 | 代码 | ✅ |
+| T7b | 生产接线：`start_webhook_alignment_scheduler()` 由 `server_tasks.start_mgmt_tasks` 单点登记（`stop_mgmt_tasks` 同组关闭）；token resolver 增 `host_user_id` 用户令牌级 | 代码 | ✅ |
 | T8 | `repair_host` reuse 后 ping 校验，失败重建一次仍失败 loud fail（S4） | 代码 | ✅ |
 | T9 | 新增 `tests/mgmt/test_issue_5374_webhook_secret_alignment.py`（决策表 / 优先级矩阵 / ping / 无 secret 抛错 / 连续 3 次托管 secret 不变） | 测试 | ✅ |
 | T10 | 源级守卫随实现迁移（`tests/runtime/test_issue_372_round2_audit.py`） | 测试 | ✅ |

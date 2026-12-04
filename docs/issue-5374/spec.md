@@ -67,7 +67,7 @@ GitHub 仓反复托管后，**库内验签密钥新、VCS 侧 hook 旧**，GitHu
 | 70 个无 secret 的 GitHub 仓 | 回填 + 重建（逐仓失败隔离） | token 随刷新漂移，保留回退只是延迟故障 |
 | 密钥轮换触发条件 | 仅三种：无同 URL hook / owner 模式库内无 secret / 显式 rotate | 与「复用时禁止轮换」自洽 |
 | repair 一致性校验 | ping（`github_web`）+ 全 provider 对账兜底 | VCS 不回读 secret |
-| 读回退顺序 | `webhook_secret` > 平台 webhook 列 > rc | rc 存会变的用户 OAuth token |
+| 读回退顺序 | `webhook_secret` > rc（仓库级 webhook 凭据）> 平台 webhook 列 | rc 存会变的用户 OAuth token；平台列在 S82 后已冻结、只作末位存量兼容 |
 | 删旧失败 | `action=error`，不写 secret/token，结构化失败 | 静默复用 = 继续全量 403 |
 
 ## 5. 验收

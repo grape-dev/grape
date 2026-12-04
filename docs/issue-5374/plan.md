@@ -58,8 +58,8 @@ repo_manager.resolve_webhook_reuse(hcfg, repo_key, existing_id, owner_webhook,
 
 ### S3（A 档）— 读路径收敛
 
-- `mgmt_local.get_repo_webhook_config` 优先级：`webhook_secret` → 平台 webhook 列 →
-  `_repo_credential(repo_key, "webhook")`。
+- `mgmt_local.get_repo_webhook_config` 优先级：`webhook_secret` → `_repo_credential(repo_key,
+  "webhook")` → 平台 webhook 列（平台列仅作末位存量兼容：S82 后凭据单写 rc、该列已冻结）。
 - 返回体新增 `webhook_secret_source`（`webhook_secret` / `platform_column` /
   `repo_credential` / `none`），验签失败日志据此归因。
 - 灰度顺序固定为「写库对齐 → 双读校验 → 切读 → 清理 rc 冗余行」，由 S4 对齐任务承载。
@@ -274,7 +274,7 @@ S1/S2 的候选顺序以 DB 读取函数打桩验证，生产库分布（86/69/6
 | R4（Required，CS1-01） | `host_repo` 762 行、本轮再内联 ~90 行判定/自愈/502 | 复用判定 + error→502 下沉 `_apply_webhook_reuse()`（mark 由入口注入），GitHub 专线与通用分支共用 |
 | Suggestion（CS3-01） | `_record_outcome` / `record_alignment` 裸 `except: pass`，指标缺失不可定位 | 保留 best-effort，降级为 `log.debug`（带 provider/outcome） |
 | Suggestion（CS2-01） | `str(e)[:200]` ×8、`per_page=5`、`attempts=3` 裸写 | 提 `_ERR_TEXT_MAX` / `_DELIVERY_PAGE_SIZE` / `_PING_ATTEMPTS` / `_PING_POLL_INTERVAL_SEC` / `_PAGED_SCAN_SIZE` 常量 |
-| Suggestion（CS7-08） | `stop_webhook_alignment_scheduler` 无生产调用 | 三个 lifespan（`main.py` / `server_tasks.py` / `grape_server.py`）的 shutdown 段登记 |
+| Suggestion（CS7-08） | `stop_webhook_alignment_scheduler` 无生产调用 | 仅 `server_tasks.py` 的 `start_mgmt_tasks` / `stop_mgmt_tasks` 单点登记（其余启动点不注册，不留孤立注释） |
 | 需人工复核（CS3-08） | `_delivery_time` 对无时区 `delivered_at` 返回 naive datetime，与 aware 比较抛 TypeError | 无 tzinfo 的结果按 UTC 归一（与 GitHub `...Z` 契约同口径），解析失败仍返回 None |
 | D1（BLOCKED） | `host_status=webhook_mismatch` 未 key 化、无 zh/en 两份、前端无映射 | `common.host_status_webhook_mismatch(_compact)` + `dv2.host_webhook_mismatch` 中英双写；`host-status.js` 与 `DashboardView.vue` 增分支，且该状态**不拼后端中文 detail** |
 | B2（Critical） | 重试/分页类数值无五源 | 见下「数值占位登记」；`attempts/per_page/page_size` 与 `ALIGN_LOCK_TTL_SEC` 均为具名常量 + 本表登记 |
