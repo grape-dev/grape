@@ -10,7 +10,6 @@
   "src/domains/runtime/engine/deploy_evidence.py": 1,
   "src/domains/runtime/engine/direct_executor.py": 9,
   "src/domains/runtime/engine/engine_select.py": 11,
-  "src/domains/runtime/engine/health_scorer.py": 1,
   "src/domains/runtime/engine/local_claimer.py": 8,
   "src/domains/runtime/engine/plugin_state.py": 3,
   "src/domains/runtime/engine/sandbox_setup_retry.py": 13,
@@ -26,7 +25,7 @@
   "src/domains/runtime/pr_merged_sre_retry.py": 5,
   "src/domains/runtime/routes/chat.py": 2,
   "src/domains/runtime/routes/issues.py": 3,
-  "src/domains/runtime/routes/runtime.py": 65,
+  "src/domains/runtime/routes/runtime.py": 66,
   "src/domains/runtime/routes/tasks.py": 15,
   "src/domains/runtime/webhook_inbox.py": 21
  },

@@ -3705,12 +3705,11 @@ def _finalize_no_progress(task_id, started_at, diagnostic) -> bool:
     # 仅为聚合读口与指标补归属。
     if _last_rid and not int(_runtime_id or 0):
         try:
-            with db_lock:
-                db.cursor().execute(
+            with _rt_cursor_for("runtime", write=True) as c:
+                c.execute(
                     "UPDATE agent_tasks SET runtime_id=? WHERE id=? "
                     "AND status='failed' AND COALESCE(runtime_id,0)=0",
                     (_last_rid, task_id))
-                db.commit()
         except Exception as _be:
             log.warning(f"no_progress: backfill last_runtime_id task={task_id} "
                         f"rid={_last_rid} failed: {_be}")
