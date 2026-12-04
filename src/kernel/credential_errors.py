@@ -22,6 +22,10 @@ class CredentialErrorCode(str, Enum):
     TOKEN_REJECTED_UPSTREAM = "TOKEN_REJECTED_UPSTREAM"  # 上游 401（失效/吊销）→ 401
     REPO_NOT_BOUND_TO_USER = "REPO_NOT_BOUND_TO_USER"  # user_repos 未关联 → 403
     TOKEN_VERIFY_UNAVAILABLE = "TOKEN_VERIFY_UNAVAILABLE"  # 校验通道异常（provider 构造失败/网络）→ 502
+    # ---- Issue #5980：受控判据仓 git 写通道 ----
+    CRITERIA_REPO_WRITE_NOT_GRANTED = "CRITERIA_REPO_WRITE_NOT_GRANTED"  # 凭据类型无该能力位 → 403
+    CRITERIA_REPO_NOT_ALLOWED = "CRITERIA_REPO_NOT_ALLOWED"      # 目标仓不在受控名单 → 403
+    CRITERIA_REPO_USER_PAT_MISSING = "CRITERIA_REPO_USER_PAT_MISSING"  # 用户未绑平台 PAT → 424
 
 
 # 各错误码的可行动文案（用户可直接照做）
@@ -42,6 +46,18 @@ CREDENTIAL_ERROR_MESSAGES: dict[str, str] = {
         "请先同步/加入该仓库，或由托管人在仓库成员中添加后再发起 A2A"),
     CredentialErrorCode.TOKEN_VERIFY_UNAVAILABLE.value: (
         "Bot Token 校验通道暂时不可用（provider 构造失败或网络异常）：请稍后重试"),
+    # ---- Issue #5980：受控判据仓 git 写通道 ----
+    CredentialErrorCode.CRITERIA_REPO_WRITE_NOT_GRANTED.value: (
+        "当前凭据类型未登记受控判据仓 git 写能力（capability=criteria_repo_write，仅用户级 API Key）："
+        "会话级 tk_/tko_ 只能在任务仓内换券；写入独立判据仓请改用用户级 API Key"
+        "（GRAPE_CLI_MODE=USER + GRAPE_API_TOKEN），Web 会话 JWT 与本通道无关"),
+    CredentialErrorCode.CRITERIA_REPO_NOT_ALLOWED.value: (
+        "目标仓库未登记为受控判据仓（不在服务端 GRAPE_CRITERIA_REPOS 白名单内）："
+        "请由维护者按「provider:owner/repo」逐仓登记（逗号分隔，不支持通配符），"
+        "或改用平台 API（skills/PATCH 接口）提交变更，不要以长期凭据直写未登记仓库"),
+    CredentialErrorCode.CRITERIA_REPO_USER_PAT_MISSING.value: (
+        "受控判据仓校验已通过，但当前用户在平台未绑定对应 VCS 账号 / PAT，无法以用户身份执行 git 写："
+        "请在个人设置绑定平台账号或 PAT 后重试"),
 }
 
 # 错误码 → HTTP 状态码（Spec：401/403 分层）
@@ -51,6 +67,10 @@ CREDENTIAL_ERROR_HTTP_STATUS: dict[str, int] = {
     CredentialErrorCode.TOKEN_REJECTED_UPSTREAM.value: 401,
     CredentialErrorCode.REPO_NOT_BOUND_TO_USER.value: 403,
     CredentialErrorCode.TOKEN_VERIFY_UNAVAILABLE.value: 502,
+    # Issue #5980：403 = 凭据类型/目标仓不满足；424 = 可自助修复的配置缺失
+    CredentialErrorCode.CRITERIA_REPO_WRITE_NOT_GRANTED.value: 403,
+    CredentialErrorCode.CRITERIA_REPO_NOT_ALLOWED.value: 403,
+    CredentialErrorCode.CRITERIA_REPO_USER_PAT_MISSING.value: 424,
 }
 
 
