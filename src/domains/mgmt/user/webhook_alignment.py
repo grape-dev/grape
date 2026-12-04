@@ -24,7 +24,8 @@ VCS 侧 hook 仍是旧的（甚至仍是「OAuth token 即密钥」），GitHub 
 
 调度：本模块既提供可被一次性脚本调用的纯函数，也提供
 ``start_webhook_alignment_scheduler()``（15min：存量对齐 + 拒绝台账对账），由
-``src/api/main.py`` / ``server_tasks.py`` / ``grape_server.py`` 三个启动点显式注册，
+``src/api/server_tasks.py`` 的 ``start_mgmt_tasks`` **单点**登记、``stop_mgmt_tasks``
+同组关闭（其余进程启动点不注册，避免 start/stop 生命周期错位与重复取消）；
 与仓库既有 ``start_*_scheduler`` 机制一致（多实例经分布式锁串行，避免重复重建）。
 """
 
@@ -441,6 +442,77 @@ def _candidate_tokens(resolver, repo_key: str) -> list[tuple[str, str]]:
     return out
 
 
+def _align_one(row: dict, authority: str, resolver) -> dict:
+    """单仓对齐（CS1-01：从 `align_webhook_secrets` 拆出的「一个仓」的处理）。
+
+    成功返回 ``action="aligned"``（带 ``hook_id`` / ``old_hook_id`` / ``token_source``）；
+    任一步骤失败返回 ``action=PENDING_STATUS``（带 ``error``）：旧 hook 已被删、新 hook
+    没建成的仓会把库内 hook 状态退回空，避免下一轮按已不存在的 id 删旧 404。
+    本函数**不抛错、不记账**——汇总、指标与审计由调用方按 action 统一落，
+    这样分支可单独驱动，也不会因为某个仓失败中断整批。
+    """
+    from src.domains.mgmt.user.db import (
+        _rebuild_webhook_url_for_provider,
+        add_managed_repo,
+        clear_managed_repo_webhook_token,
+        clear_managed_webhook_state,
+        set_host_status,
+    )
+    from src.domains.mgmt.user.repo_manager import (
+        HookBuildError,
+        build_repo_webhook_with_candidates,
+    )
+
+    repo_key = row["repo_key"]
+    _removed = False
+    _hook_id = 0
+    try:
+        cfg = row["cfg"]
+        _owner = row["owner"]
+        _repo = row["repo"]
+        _hook_id = int(row.get("hook_id") or 0)
+        _url = _rebuild_webhook_url_for_provider(authority, row["provider"])
+        # 候选令牌逐个尝试（托管人 → 平台列 → rc webhook → bot）：历史仓的
+        # admin token 可能只落在其中一路，只试第一个会让整批落 pending。
+        _candidates = _candidate_tokens(resolver, repo_key)
+        if not _candidates:
+            raise RuntimeError("no credential available (owner admin required)")
+        try:
+            from src.kernel.otel import feature_span as _fs
+            with _fs("webhook.alignment.repo",
+                     {"repo_key": repo_key, "provider": row["provider"],
+                      "hook_id": _hook_id, "action": "align"}):
+                _built = build_repo_webhook_with_candidates(
+                    cfg, repo_key, _owner, _repo, _url, _hook_id, _candidates)
+        except HookBuildError as _be:
+            # 旧 hook 是否已被删掉决定失败分支要不要清库内 hook 状态
+            _removed = _be.removed
+            raise
+        new_id, secret = _built["hook_id"], _built["secret"]
+        _src_used = _built["token_source"]
+        log.info(f"webhook alignment: {repo_key} built with token source={_src_used}")
+        add_managed_repo(repo_key, _owner, _repo, webhook_id=new_id,
+                         webhook_secret=secret, webhook_url=_url)
+        # add_managed_repo 对空值是「保留已存值」→ 平台令牌列必须显式清
+        clear_managed_repo_webhook_token(repo_key, row["provider"])
+        set_host_status(repo_key, "")
+        log.info(f"webhook alignment: aligned {repo_key} hook={new_id}")
+        return {"repo_key": repo_key, "action": "aligned", "provider": row["provider"],
+                "hook_id": new_id, "old_hook_id": _hook_id, "token_source": _src_used}
+    except Exception as e:  # noqa: BLE001 - 单仓失败隔离，绝不阻塞其余仓
+        if _removed:
+            # 上游 hook 已被删、新 hook 没建成：库里必须退回「无 hook」，
+            # 否则下一轮继续按旧 id 删旧 → 404 → pending 永久不收敛。
+            clear_managed_webhook_state(repo_key)
+        log.warning(f"webhook alignment: {repo_key} pending ({e})")
+        try:
+            set_host_status(repo_key, PENDING_STATUS, PENDING_STEP, str(e)[:_ERR_TEXT_MAX])
+        except Exception as _se:  # noqa: BLE001 - 状态落库失败不影响其余仓
+            log.warning(f"webhook alignment: mark pending failed ({repo_key}): {_se}")
+        return {"repo_key": repo_key, "action": PENDING_STATUS, "provider": row["provider"],
+                "old_hook_id": _hook_id, "error": str(e)[:_ERR_TEXT_MAX]}
+
+
 def align_webhook_secrets(*, providers: set[str] | None = None, apply: bool = True,
                           token_resolver=None, webhook_url: str = "",
                           rows_provider=None) -> dict:
@@ -450,18 +522,7 @@ def align_webhook_secrets(*, providers: set[str] | None = None, apply: bool = Tr
     单仓任一步骤失败 → 记 `webhook_pending` 后继续下一个仓，绝不整批中断。
     返回 `{"total", "aligned", "pending", "skipped", "items": [...]}`。
     """
-    from src.domains.mgmt.user.db import (
-        add_managed_repo,
-        clear_managed_repo_webhook_token,
-        clear_managed_webhook_state,
-        get_webhook_url,
-        set_host_status,
-    )
-    from src.domains.mgmt.user.db import _rebuild_webhook_url_for_provider
-    from src.domains.mgmt.user.repo_manager import (
-        HookBuildError,
-        build_repo_webhook_with_candidates,
-    )
+    from src.domains.mgmt.user.db import get_webhook_url
 
     rows = rows_provider() if rows_provider else _owner_mode_rows(providers)
     summary = {"total": len(rows), "aligned": 0, "pending": 0, "skipped": 0, "items": []}
@@ -485,68 +546,28 @@ def align_webhook_secrets(*, providers: set[str] | None = None, apply: bool = Tr
         if not apply:
             summary["items"].append({"repo_key": repo_key, "action": "pending-align"})
             continue
-        cfg = row["cfg"]
-        _removed = False
-        _hook_id = 0
-        _src_used = ""
-        try:
-            _owner = row["owner"]
-            _repo = row["repo"]
-            _hook_id = int(row.get("hook_id") or 0)
-            _url = _rebuild_webhook_url_for_provider(_authority, row["provider"])
-            # 候选令牌逐个尝试（托管人 → 平台列 → rc webhook → bot）：历史仓的
-            # admin token 可能只落在其中一路，只试第一个会让整批落 pending。
-            _candidates = _candidate_tokens(resolver, repo_key)
-            if not _candidates:
-                raise RuntimeError("no credential available (owner admin required)")
-            try:
-                from src.kernel.otel import feature_span as _fs
-                with _fs("webhook.alignment.repo",
-                         {"repo_key": repo_key, "provider": row["provider"],
-                          "hook_id": _hook_id, "action": "align"}):
-                    _built = build_repo_webhook_with_candidates(
-                        cfg, repo_key, _owner, _repo, _url, _hook_id, _candidates)
-            except HookBuildError as _be:
-                # 旧 hook 是否已被删掉决定外层失败分支要不要清库内 hook 状态
-                _removed = _be.removed
-                raise
-            new_id, secret = _built["hook_id"], _built["secret"]
-            _src_used = _built["token_source"]
-            log.info(f"webhook alignment: {repo_key} built with token source={_src_used}")
-            add_managed_repo(repo_key, _owner, _repo, webhook_id=new_id,
-                             webhook_secret=secret, webhook_url=_url)
-            # add_managed_repo 对空值是「保留已存值」→ 平台令牌列必须显式清
-            clear_managed_repo_webhook_token(repo_key, row["provider"])
-            set_host_status(repo_key, "")
+        outcome = _align_one(row, _authority, resolver)
+        if outcome["action"] == "aligned":
             summary["aligned"] += 1
             summary["items"].append({"repo_key": repo_key, "action": "aligned",
-                                     "webhook_id": new_id})
-            _record_outcome(row["provider"], "aligned")
+                                     "webhook_id": outcome["hook_id"]})
+            _record_outcome(outcome["provider"], "aligned")
             _audit_webhook_event("webhook.align", {
-                "repo_key": repo_key, "provider": row["provider"],
-                "action": "aligned", "old_hook_id": _hook_id,
-                "new_hook_id": new_id, "token_source": _src_used,
+                "repo_key": repo_key, "provider": outcome["provider"],
+                "action": "aligned", "old_hook_id": outcome["old_hook_id"],
+                "new_hook_id": outcome["hook_id"],
+                "token_source": outcome["token_source"],
             })
-            log.info(f"webhook alignment: aligned {repo_key} hook={new_id}")
-        except Exception as e:  # noqa: BLE001 - 单仓失败隔离，绝不阻塞其余仓
-            if _removed:
-                # 上游 hook 已被删、新 hook 没建成：库里必须退回「无 hook」，
-                # 否则下一轮继续按旧 id 删旧 → 404 → pending 永久不收敛。
-                clear_managed_webhook_state(repo_key)
+        else:
             summary["pending"] += 1
             summary["items"].append({"repo_key": repo_key, "action": PENDING_STATUS,
-                                     "error": str(e)[:_ERR_TEXT_MAX]})
-            _record_outcome(row["provider"], "pending")
+                                     "error": outcome.get("error", "")})
+            _record_outcome(outcome["provider"], "pending")
             _audit_webhook_event("webhook.align", {
-                "repo_key": repo_key, "provider": row["provider"],
-                "action": "pending", "old_hook_id": _hook_id,
-                "error": str(e)[:_ERR_TEXT_MAX],
+                "repo_key": repo_key, "provider": outcome["provider"],
+                "action": "pending", "old_hook_id": outcome["old_hook_id"],
+                "error": outcome.get("error", ""),
             })
-            log.warning(f"webhook alignment: {repo_key} pending ({e})")
-            try:
-                set_host_status(repo_key, PENDING_STATUS, PENDING_STEP, str(e)[:_ERR_TEXT_MAX])
-            except Exception as _se:  # noqa: BLE001 - 状态落库失败不影响其余仓
-                log.warning(f"webhook alignment: mark pending failed ({repo_key}): {_se}")
     return summary
 
 
@@ -803,8 +824,9 @@ async def _webhook_alignment_worker(interval: float = ALIGN_INTERVAL_SEC):
 def start_webhook_alignment_scheduler(interval: float = ALIGN_INTERVAL_SEC):
     """启动存量 webhook 对齐/对账定时任务（15min）。
 
-    由 ``main.py`` / ``server_tasks.py`` / ``grape_server.py`` 三个启动点注册；
-    无运行中的事件循环时只告警不抛错（脚本/测试导入安全）。
+    仅由 ``server_tasks.start_mgmt_tasks`` 登记（单点），停止见
+    ``stop_webhook_alignment_scheduler``（同一组 shutdown 段）；无运行中的事件循环时
+    只告警不抛错（脚本/测试导入安全）。
     """
     try:
         loop = asyncio.get_running_loop()
