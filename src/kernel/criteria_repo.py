@@ -84,23 +84,35 @@ def is_criteria_repo(repo_key: str) -> bool:
     return any(same_repo_key(target, key) for key in criteria_repo_entries())
 
 
+def providers_for_bare_repo(owner_repo: str) -> tuple[str, ...]:
+    """无前缀 `owner/repo` 在名单里登记过的全部 provider（去重、排序）。
+
+    「无匹配」= `()`；「多平台重名」= 长度 > 1。调用方必须能区分这两种情况：
+    重名时按默认平台回落会把 A 平台凭据下发/注入到 B 平台远端（Issue #5980
+    QA Required），所以歧义必须显式 403 而不是当作「无覆盖」。
+    """
+    bare = "/".join([p for p in str(owner_repo or "").strip().strip("/").split("/") if p][:2])
+    if not bare or "/" not in bare:
+        return ()
+    providers = set()
+    for key in criteria_repo_entries():
+        provider, _, registered = key.partition(":")
+        if registered.casefold() == bare.casefold():
+            providers.add(provider)
+    return tuple(sorted(providers))
+
+
 def provider_for_bare_repo(owner_repo: str) -> str:
     """无前缀 `owner/repo` 在名单里唯一所属的 provider；无 / 多平台重名返回空串。
 
     供 `/api/repos/{owner}/{repo}/git-credential` 解析 provider：用户级 API Key 没有
     会话 repo_key 可回退 provider，GitHub 上的判据仓（`github:o/r`）必须能按名单
     反解平台，否则会被默认的 gitcode 误判。重名（gitcode:o/r 与 github:o/r 同时登记）
-    时返回空串，让调用方走显式前缀，不猜。
+    时返回空串——**端点不得把它当作「无覆盖」回落默认平台**，须改用
+    `providers_for_bare_repo()` 判歧义并显式拒绝，让调用方走 provider 前缀。
     """
-    bare = "/".join([p for p in str(owner_repo or "").strip().strip("/").split("/") if p][:2])
-    if not bare or "/" not in bare:
-        return ""
-    providers = set()
-    for key in criteria_repo_entries():
-        provider, _, owner_repo = key.partition(":")
-        if owner_repo.casefold() == bare.casefold():
-            providers.add(provider)
-    return providers.pop() if len(providers) == 1 else ""
+    providers = providers_for_bare_repo(owner_repo)
+    return providers[0] if len(providers) == 1 else ""
 
 
 __all__ = [
@@ -108,4 +120,5 @@ __all__ = [
     "criteria_repo_entries",
     "is_criteria_repo",
     "provider_for_bare_repo",
+    "providers_for_bare_repo",
 ]

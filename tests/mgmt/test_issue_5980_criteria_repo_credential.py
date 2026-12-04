@@ -181,3 +181,66 @@ def test_repo_platform_token_returns_source_marker(allow):
                                        with_source=True)
     assert tok == USER_PAT
     assert source == "criteria_user"
+
+
+# ── F. 重名不猜：歧义必须显式 403（QA Required，PR #2990 复审）──────────
+BOTH_PROVIDERS = (f"gitcode:{OWNER}/{REPO},github:{OWNER}/{REPO}")
+
+
+def test_providers_for_bare_repo_distinguishes_none_from_ambiguous(monkeypatch):
+    """`()` = 无登记，长度>1 = 多平台重名：端点必须能区分，不能都当「无覆盖」。"""
+    from src.kernel.criteria_repo import providers_for_bare_repo
+
+    monkeypatch.setenv("GRAPE_CRITERIA_REPOS", BOTH_PROVIDERS)
+    assert providers_for_bare_repo(f"{OWNER}/{REPO}") == ("gitcode", "github")
+    assert providers_for_bare_repo("someone/else") == ()
+    monkeypatch.setenv("GRAPE_CRITERIA_REPOS", f"github:{OWNER}/{REPO}")
+    assert providers_for_bare_repo(f"{OWNER}/{REPO}") == ("github",)
+
+
+def test_ambiguous_bare_repo_is_403_without_pat_lookup(allow, monkeypatch):
+    """同名仓双平台登记 + 无前缀请求 → 403，且不解析/下发任何用户 PAT。
+
+    回归的正是漏点：歧义曾被当作「无覆盖」回落 gitcode，若名单含 gitcode:o/r
+    白名单照样命中 → 把 gitcode PAT 下发到 github 远端。
+    """
+    monkeypatch.setenv("GRAPE_CRITERIA_REPOS", BOTH_PROVIDERS)
+    allow["pat_calls"].clear()
+    client = _client_as(_api_key_user())
+    r = client.get(API_PATH)
+    assert r.status_code == 403
+    detail = r.json()["detail"]
+    assert detail["error_code"] == "CRITERIA_REPO_PROVIDER_AMBIGUOUS"
+    assert detail["providers"] == ["gitcode", "github"]
+    assert detail["repo"] == f"{OWNER}/{REPO}"
+    assert "github:" in detail["message"]          # 可行动文案给出显式前缀写法
+    assert allow["pat_calls"] == []                # 未反解 / 未下发凭据
+    assert "password" not in r.json()
+
+
+def test_ambiguous_repo_with_explicit_prefix_resolves_github(allow, monkeypatch):
+    """补上 provider: 前缀即按声明平台换券 → 200，provider=github。"""
+    monkeypatch.setenv("GRAPE_CRITERIA_REPOS", BOTH_PROVIDERS)
+    allow["pat_calls"].clear()
+    client = _client_as(_api_key_user())
+    r = client.get(f"/api/repos/github:{OWNER}/{REPO}/git-credential")
+    assert r.status_code == 200
+    body = r.json()
+    assert body["provider"] == "github"
+    assert body["password"] == USER_PAT
+    assert body["criteria_repo"] is True
+    assert [c["provider"] for c in allow["pat_calls"]] == ["github"]
+
+
+def test_criteria_user_pat_not_blocked_by_invalid_bot(allow, monkeypatch):
+    """bot 失效记忆闸按能力位豁免（端到端）：用户 PAT 与仓库 bot 健康无关。"""
+    import src.domains.mgmt.user.db as user_db
+    from src.domains.mgmt import repo_bot_status as rbs
+
+    monkeypatch.setattr(user_db, "repo_has_bot_credential", lambda _rk: True)
+    monkeypatch.setattr(rbs, "is_invalid", lambda _rk: True)
+    client = _client_as(_api_key_user())
+    r = client.get(API_PATH)
+    assert r.status_code == 200
+    assert r.json()["password"] == USER_PAT
+    assert r.json()["criteria_repo"] is True

@@ -4639,15 +4639,34 @@ def _repo_provider(request: Request, user: dict = Depends(get_current_user_or_ap
     git-repo-provider-from-token-design.md），保持同平台/无前缀调用向后兼容。
     """
     from src.kernel.repo_key import parse_repo_key
-    p = _provider_from_path(request.url.path) \
+    _path_provider = _provider_from_path(request.url.path)
+    p = _path_provider \
         or parse_repo_key(user.get("repo_key") or "")[0] or "gitcode"
-    if not _provider_from_path(request.url.path) and has_capability(user, CRITERIA_REPO_WRITE):
+    if not _path_provider and has_capability(user, CRITERIA_REPO_WRITE):
         # Issue #5980：用户级 API Key 没有会话 repo_key 可回退平台，判据仓名单是
         # provider 的唯一来源（`github:o/r` 的判据仓不能被默认 gitcode 吞掉）。
-        from src.kernel.criteria_repo import provider_for_bare_repo
-        _cr_p = provider_for_bare_repo(_bare_owner_repo_from_path(request.url.path))
-        if _cr_p:
-            p = _cr_p
+        from src.kernel.criteria_repo import providers_for_bare_repo
+        _bare = _bare_owner_repo_from_path(request.url.path)
+        _cr_p_s = providers_for_bare_repo(_bare)
+        if len(_cr_p_s) > 1:
+            # QA Required（#5980 复审）：同名 owner/repo 在多个平台登记时**不猜**。
+            # 此前歧义返回空串被当成「无覆盖」→ 回落 gitcode：若名单恰含 gitcode:o/r，
+            # 白名单照样命中，于是把 gitcode PAT 下发/注入到 github 远端。必须显式拒绝，
+            # 由调用方补 provider: 前缀。
+            from src.kernel.credential_errors import CredentialErrorCode, credential_error_detail
+            _detail = credential_error_detail(
+                CredentialErrorCode.CRITERIA_REPO_PROVIDER_AMBIGUOUS.value)
+            _detail.update({"repo": _bare, "providers": list(_cr_p_s)})
+            log.warning("criteria_repo_provider_ambiguous", extra={
+                "event": "criteria_repo_provider_ambiguous",
+                "repo": _bare,
+                "providers": list(_cr_p_s),
+                "auth_type": user.get("auth_type", ""),
+                "user_id": str(user.get("id") or ""),
+            })
+            raise HTTPException(status_code=int(_detail["code"]), detail=_detail)
+        if _cr_p_s:
+            p = _cr_p_s[0]
     if p not in _transport_providers():
         raise HTTPException(status_code=403, detail={"code": 403, "message": f"Git provider 未接入: {p}"})
     return p
