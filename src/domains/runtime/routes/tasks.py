@@ -660,8 +660,7 @@ def self_complete_task(body: TaskSelfCompleteBody, user: dict = Depends(get_curr
         c = db.cursor()
         c.execute("SELECT id, repo_key, status, self_reported, agent_type, issue_id, "
                   "skill, prompt, result_text, env_extra, runtime_id, "
-                  "event_seq, started_at, created_at, server_url, "
-                  "agent_session_id, issue_session_id, runtime_session_id, errors, stream_ended "
+                  "event_seq, started_at, created_at, server_url "
                   "FROM agent_tasks WHERE id=?", (task_id,))
         row = c.fetchone()
     if not row:
@@ -677,11 +676,10 @@ def self_complete_task(body: TaskSelfCompleteBody, user: dict = Depends(get_curr
                   "event_seq": row[11] or 0,
                   "started_at": row[12] or "", "created_at": row[13] or "",
                   # 交接告警深链要用的公网基址（agent 回连地址）
-                  "server_url": row[14] or "",
-                  # 续跑编排（Issue #5425）要用的会话指针与计数载体
-                  "agent_session_id": row[15] or "", "issue_session_id": row[16] or "",
-                  "runtime_session_id": row[17] or "", "errors": row[18] or "",
-                  "stream_ended": row[19] or 0}
+                  "server_url": row[14] or ""}
+    # QA R2 CS4-03：agent_session_id/issue_session_id/runtime_session_id/errors/stream_ended
+    # 五列在端点改纯记录器后无消费者（交接判定/续跑全在 finalize_by_stream_end 侧自行取数），
+    # 已从 SELECT 与 _gate_task 中移除。
 
     if is_worker_session(user):
         if user.get("session_key") != task_id or user.get("repo_key") != _repo:

@@ -6063,8 +6063,9 @@ def _mark_requeue_guard(cursor, task_id: str) -> None:
 
     60s 保护窗口 <undecided: 需回队后滞后消息批间隔分布测量定 TTL>。
     """
-    from src.domains.runtime.engine.sandbox_setup_retry import parse_task_errors
-    from src.domains.runtime.engine.transient_retry import _prune_task_errors
+    # QA R2 CS1-14：parse_task_errors 与 _prune_task_errors 收敛到同一模块
+    from src.domains.runtime.engine.transient_retry import (
+        parse_task_errors, _prune_task_errors)
     c = cursor
     row = c.execute("SELECT errors FROM agent_tasks WHERE id=?", (task_id,)).fetchone()
     entries = parse_task_errors(row[0] if row else None)

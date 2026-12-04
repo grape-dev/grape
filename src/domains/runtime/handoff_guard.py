@@ -96,6 +96,7 @@ RESUME_SKIP_REASONS = (
     "no_session",           # 任务行没有任何可用会话指针
     "session_busy",         # 同会话仍有 running/dispatched 兄弟
     "status_not_active",    # 任务不在 running/dispatched
+    "already_resumed",      # 已发起过续跑（跨进程幂等，不重复）
     "requeue_failed",       # 回队失败（代次/状态竞态）
 )
 
@@ -703,9 +704,13 @@ def _store_resume_entry(task_id: str, entry: dict):
     code = (entry or {}).get("error_code") or ""
     if not task_id or not code:
         return
-    # QA #2979 CS7-10：统一走 session_manager.db_lock（与 transient_retry._append_task_error
-    # 同一把锁），避免 owner_lock("runtime") 与 db_lock 分持导致 agent_tasks.errors 并发
-    # 读改写丢计数。保活裁剪复用 _prune_task_errors（CS1-11/CS1-14/CS2-01 收敛单一实现）。
+    # QA #2979 CS7-10：写侧锁统一为 session_manager.db_lock（与 transient_retry
+    # _append_task_error 同一把锁），避免 owner_lock("runtime") 与 db_lock 分持导致
+    # agent_tasks.errors 并发读改写丢计数。连接仍取 _rt()（db_pair("runtime")，
+    # 三库拓扑下 runtime 域自有连接；单库/测试拓扑下与 session_manager.db 同源）。
+    # 保活裁剪复用 _prune_task_errors（CS1-11/CS1-14/CS2-01 收敛单一实现）。
+    # 三库拓扑前提：_rt() 连接的其它写者若持 owner_lock("runtime")，与本处 db_lock
+    # 互不串行——需按固定锁序同时持两把锁（见 QA R2 建议，后续 issue 跟进）。
     from src.domains.runtime.engine.transient_retry import (
         parse_task_errors, _prune_task_errors)
     from src.kernel.session_manager import db_lock
@@ -713,10 +718,13 @@ def _store_resume_entry(task_id: str, entry: dict):
     db, _ = _rt()
     with db_lock:
         c = db.cursor()
+        c = db.cursor()
         row = c.execute("SELECT errors FROM agent_tasks WHERE id=?", (task_id,)).fetchone()
-        entries = [e for e in parse_task_errors(row[0] if row else None)
-                   if isinstance(e, dict)]
-        entries = [e for e in entries if e.get("error_code") != code]
+        # QA R2 F4：不做 isinstance dict 过滤——坏 JSON 回退的字符串条目交给
+        # _prune_task_errors 统一处理（丢弃它们等于抹掉诊断信息）。
+        entries = parse_task_errors(row[0] if row else None)
+        entries = [e for e in entries
+                   if not (isinstance(e, dict) and e.get("error_code") == code)]
         entries.append(entry)
         final = _prune_task_errors(entries)
         c.execute("UPDATE agent_tasks SET errors=? WHERE id=?",
