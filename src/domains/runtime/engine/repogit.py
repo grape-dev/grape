@@ -3166,6 +3166,41 @@ def resolve_gitdir(wt_dir: str) -> str:
     return target
 
 
+_SESSION_GITDIR_PREF_ENV = "GRAPE_PRESET_GITDIR_SESSION"
+
+
+def _session_gitdir_preference_enabled() -> bool:
+    """Issue #6014：预置/复用 worktree 的 gitdir 是否优先迁出共享 codebase。
+
+    共享基线卷（`.../codebase`）在预置会话里可能被只读挂载，而运行时进程的写
+    探测（同 uid/挂载命名空间）仍可能看见可写——仅靠 errno 探测会漏判，导致
+    `FETCH_HEAD`/`index.lock` 在会话内报 Read-only file system。默认把复用
+    worktree 的 gitdir 迁到工作区内的会话 gitdir，彻底脱离共享卷。可用
+    `GRAPE_PRESET_GITDIR_SESSION=0` 回滚。
+    """
+    return (os.environ.get(_SESSION_GITDIR_PREF_ENV, "1") or "1").strip() != "0"
+
+
+def gitdir_in_shared_base(repo_key: str, gitdir: str, common_dir: str = "") -> bool:
+    """gitdir 是否落在共享基线（bare mirror `codebase`）目录内。
+
+    Issue #6014：bare 仓库的 linked worktree admin dir（`codebase/worktrees/<agent>`）
+    默认位于共享基线卷内。预置 worktree 复用时该卷可能对会话只读，而进程内写探测
+    看不见这一差异；调用方据此把 gitdir 主动迁到会话可写工作区。
+    """
+    if not repo_key or not gitdir:
+        return False
+    base = repo_base_dir(repo_key)
+    if not base:
+        return False
+    real_base = os.path.realpath(base)
+    real_gitdir = os.path.realpath(gitdir)
+    if real_gitdir == real_base or not real_gitdir.startswith(real_base + os.sep):
+        return False
+    common = common_dir or git_common_dir(gitdir)
+    return bool(common) and os.path.realpath(common) == real_base
+
+
 def git_common_dir(gitdir: str) -> str:
     """解析 linked worktree 的共享 git 目录（commondir）；独立仓库返回 gitdir 自身。"""
     if not gitdir:
@@ -3504,9 +3539,11 @@ def _copy_base_tracking_refs(session: str, source_common: str,
     会话内按 `origin/<branch>` 解析交付/基线的路径（inspector 取证、lease 对齐）
     依赖这些 refs。失败只告警，不阻断迁移（对象可见性由 alternates 保证）。
     """
+    # Issue #6014：`refs/grape-preserved/*` 是分叉自愈前落盘的未推送提交保底引用，
+    # 必须随迁移同步进会话 gitdir，否则迁移后的工位查不到、工作区清理时还会丢失。
     r = _run_git(["-C", source_common, "for-each-ref",
                   "--format=%(objectname) %(refname)",
-                  "refs/remotes", "refs/tags"],
+                  "refs/remotes", "refs/tags", "refs/grape-preserved"],
                  token=token, timeout=_GIT_WRITE_PROBE_TIMEOUT)
     if r is None or r.returncode != 0:
         log.warning(f"repogit relocate: list base tracking refs failed "
@@ -3518,7 +3555,7 @@ def _copy_base_tracking_refs(session: str, source_common: str,
         if len(parts) != 2:
             continue
         sha, ref = parts
-        if not ref.startswith(("refs/remotes/", "refs/tags/")):
+        if not ref.startswith(("refs/remotes/", "refs/tags/", "refs/grape-preserved/")):
             continue
         upd = _run_git(["-C", session, "update-ref", ref, sha],
                        token=token, timeout=_GIT_WRITE_PROBE_TIMEOUT)
@@ -3798,7 +3835,8 @@ def _stash_status_fields(out: dict, ctx: dict) -> dict:
     return out
 
 
-def ensure_worktree_git_writable(repo_key: str, wt_dir: str, token: str = "") -> dict:
+def ensure_worktree_git_writable(repo_key: str, wt_dir: str, token: str = "",
+                                 prefer_session: bool = False) -> dict:
     """Issue #2245（M1/M2）：确保 worktree git 元数据可写；不可写时迁移或降级标注。
 
     Issue #5027：同时收敛 stash 的 Git 上下文——
@@ -3806,6 +3844,12 @@ def ensure_worktree_git_writable(repo_key: str, wt_dir: str, token: str = "") ->
       使 push/list/show/pop 同源且不与他工作区串台；
     - stash 元数据不可写/迁移失败时 fail-closed：保持工作区原样、标注 `stash_disabled`
       并给出 `git diff` 存补丁的降级路径，绝不「先清空再失败」。
+
+    Issue #6014：``prefer_session=True`` 时，若 gitdir 落在共享基线（`codebase`）内
+    （bare 仓库的 linked worktree admin dir 形态），**无论进程内写探测结果**都先迁到
+    工作区内的会话 gitdir。预置会话可能把共享基线卷只读挂载，而进程内 errno 探测
+    看不见该差异；只靠探测会让 `FETCH_HEAD`/`index.lock` 在会话内仍报
+    `Read-only file system`。迁移失败不阻断，回落到既有探测/降级语义。
 
     Returns:
         {writable, mode(native|relocated|readonly|missing), gitdir, common_dir, reason, hint}
@@ -3847,6 +3891,26 @@ def ensure_worktree_git_writable(repo_key: str, wt_dir: str, token: str = "") ->
             log.warning(f"repogit: session alternates dangling, degrade to read-only "
                         f"{repo_key}: {wt_dir}: {out['reason']}")
             return out
+    # Issue #6014：预置/复用 worktree 的 gitdir 位于共享基线卷（codebase）时，会话
+    # 沙箱可能对整卷只读挂载，而本进程的写探测仍可成功（不同挂载命名空间/uid）。
+    # 仅凭探测会漏判 → 主动把 gitdir 迁到工作区内的会话 gitdir，彻底脱离共享卷。
+    _preset_moved = None
+    if (prefer_session and _session_gitdir_preference_enabled()
+            and gitdir_in_shared_base(repo_key, gitdir, common)):
+        _preset_moved = _relocate_gitdir_to_session(
+            repo_key, wt_dir, gitdir, common, token=token)
+        if _preset_moved.get("ok"):
+            ctx2 = resolve_git_context(wt_dir, token=token)
+            out.update(writable=True, mode="relocated",
+                       gitdir=_preset_moved.get("gitdir", ""),
+                       reason="preset gitdir relocated out of shared base (Issue #6014)")
+            _stash_status_fields(out, ctx2)
+            log.warning(f"repogit: preset worktree gitdir inside shared base relocated "
+                        f"to session git dir {repo_key}: {gitdir} -> "
+                        f"{_preset_moved.get('gitdir', '')}")
+            return out
+        log.warning(f"repogit: preset gitdir relocation failed, fall back to writability "
+                    f"probe {repo_key}: {wt_dir}: {_preset_moved.get('error') or 'unknown'}")
     ok, why = probe_git_write(gitdir)
     if ok and common and os.path.abspath(common) != os.path.abspath(gitdir):
         # linked worktree 的 commit/fetch 还要写共享 common 的 objects/refs；
@@ -3889,7 +3953,8 @@ def ensure_worktree_git_writable(repo_key: str, wt_dir: str, token: str = "") ->
             return out
         out.update(writable=True, mode="native")
         return out
-    moved = _relocate_gitdir_to_session(repo_key, wt_dir, gitdir, common, token=token)
+    moved = _preset_moved or _relocate_gitdir_to_session(
+        repo_key, wt_dir, gitdir, common, token=token)
     if moved.get("ok"):
         ctx2 = resolve_git_context(wt_dir, token=token)
         out.update(writable=True, mode="relocated", gitdir=moved.get("gitdir", ""),
@@ -6690,6 +6755,19 @@ def _ensure_issue_worktree_impl(repo_key: str, agent_type: str, issue_num, token
                                     f"agent={agent_type} reason=exception: {_sh_e}")
             # foreign_kept：保留的是拒绝复用的外来脏树，不得在其分支上落保真基线/装守卫
             if not foreign_kept:
+                # Issue #6014：对齐/保全完成后，若预置/复用 worktree 的 gitdir 仍位于
+                # 共享基线卷（codebase），主动迁到工作区内的会话 gitdir。必须放在
+                # divergence 自愈（preserved ref 写回 base）之后——否则
+                # `refs/grape-preserved/*` 会落到会话 gitdir，工作区清理时随之丢失。
+                if (reuse and not _align_failed and _session_gitdir_preference_enabled()
+                        and gitdir_in_shared_base(repo_key, resolve_gitdir(issue_dir))):
+                    _preset_status = ensure_worktree_git_writable(
+                        repo_key, issue_dir, token=token, prefer_session=True)
+                    if not _preset_status.get("writable"):
+                        log.warning(
+                            f"repogit: preset gitdir relocation after align failed "
+                            f"{repo_key} issue={issue_num} agent={agent_type}: "
+                            f"{_preset_status.get('reason') or 'unknown'}")
                 # Issue #752（M2）：新建/复用 worktree 都重置保真基线（任务结束时比对）
                 try:
                     from src.domains.runtime.engine.worktree_guard import save_baseline

@@ -22,6 +22,20 @@ Issue #4972 固化的可复现降级路径。适用于 coding 预设/复用 work
   与指针。alternates 指向改名后的对象库，保证 clone 后对象仍可达。
 - 迁移成功后 `git config/add/commit/fetch/push` 均可写，`FETCH_HEAD` 可落盘。
 
+### 1.1 预置 worktree 的 gitdir 位于共享 codebase（Issue #6014）
+
+bare mirror 的 linked worktree admin dir 默认落在 `.../codebase/worktrees/<agent>`，
+即**共享基线卷内**。预置会话可能把整个 `codebase` 只读挂载，而运行时进程内的
+errno 写探测（同 uid/挂载命名空间）仍可能看见可写，仅凭探测会漏判，会话内
+`FETCH_HEAD`/`index.lock` 依旧报 `Read-only file system`。
+
+- 修复：**复用预置 worktree** 时，若 gitdir 位于共享 `codebase` 内，主动迁到工作区内
+  的会话 gitdir（`<wt>/.git-session`），不依赖进程内写探测；`GRAPE_PRESET_GITDIR_SESSION=0`
+  可回滚。
+- 时机：迁移放在分叉自愈（`refs/grape-preserved/*` 落盘）**之后**，并把 preserved refs
+  一并同步进会话 gitdir；自愈失败（fail-closed 阻断）时不迁移，保持原树不动。
+- 新建 worktree 仍走 native admin dir（创建时可写），下一次复用即迁出共享卷。
+
 ## 2. 迁移不可用 → 受控可写目录克隆
 
 当 `.git` 目录位于**不可改名**的只读挂载、或工作区本身只读时，自动迁移会返回明确原因

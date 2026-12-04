@@ -1526,7 +1526,9 @@ def readonly_gitdir_degradation_hint(gitdir: str, reason: str = "",
     三条可选路径（按优先级）：
     1. 会话可写 gitdir 自动迁移（`clone --shared` + alternates，不复制对象库；
        只切 `.git` 指针 + `reset --mixed` 重建索引，不触碰工作区文件）——由
-       `repogit.ensure_worktree_git_writable` 在建树/复用入口执行；
+       `repogit.ensure_worktree_git_writable` 在建树/复用入口执行；预置/复用
+       worktree 的 gitdir 若位于共享 codebase（Issue #6014）会主动迁到工作区内的
+       会话 gitdir，不依赖进程内写探测（`GRAPE_PRESET_GITDIR_SESSION=0` 可回滚）；
     2. 迁移不可用（`.git` 目录位于不可改名的只读挂载 / 工作区本身只读）时，在受控
        可写目录克隆后 rebase，再向 PR head 推送；
     3. 推送侧 lease 基线无法对齐真实远端时，显式指定
