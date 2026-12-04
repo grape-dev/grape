@@ -25,7 +25,7 @@ from src.api.deps import (require_no_session_token, require_org_member,
                           require_settings_runtime_owner_or_admin,
                           resolve_user_org_role, user_can_edit_runtime_tags)
 
-from src.kernel.config import log
+from src.kernel.config import env_int, log
 
 _GLOBAL_CRED_DENIED = None  # I11: 惰性计数器（首次拒绝时安装；I20: 安装与 inc 持锁原子）
 _GLOBAL_CRED_LOCK = __import__("threading").Lock()
@@ -2229,7 +2229,16 @@ def get_agent_runtime_detail(rid: int, user: dict = Depends(require_org_member_o
 # 与 registry 的插件名规则同族；只校验形态，不要求在架（缺件插件正是需要落队安装的对象）。
 _DESIRED_PLUGIN_NAME_RE = re.compile(
     r"^(@[a-z0-9][a-z0-9-]*/)?[a-z0-9][a-z0-9-]*$")
-_DESIRED_PLUGIN_MAX = 100
+#: 期望插件清单长度上限（B2 数值证据门 · PR #2871 Critical-1）：
+#: `<undecided: 需控制台实测最大清单长度 / #5490 规格补充定值>`——
+#: contracts/plugin.schema.json 的 maxItems（adapters=16 / commands=128）均为
+#: **单包 manifest 字段**，不含「每引擎期望插件数」语义，不得挪用；Issue #5490
+#: 规格正文未定值。默认 100 系工程临时上限（仅防清单无限增长），已登记
+#: PR #2871 待决策清单；定值前可用 DESIRED_PLUGIN_MAX 收紧/放宽
+#: （env_int 受控解析：非法/越界回退默认并告警，不阻塞路由导入）。
+_DESIRED_PLUGIN_MAX = env_int(
+    "DESIRED_PLUGIN_MAX", 100,
+    why="每引擎期望插件清单长度上限（B2 待定值：临时工程上限，见 PR #2871 待决策清单）")
 
 
 class AgentRuntimeDesiredPluginsBody(BaseModel):

@@ -651,3 +651,19 @@ class TestQueueAndReadAccessGuard:
         outsider = self._client(self.OUTSIDER)
         r = outsider.get("/api/plugins/installed", params={"repo": QUEUE_REPO_A})
         assert r.status_code == 403, r.text
+
+
+# ── 7. B2（PR #2871 Critical-1）：期望插件清单长度上限边界断言 ────────────────
+
+def test_desired_plugins_boundary_max():
+    """默认 100：100 个合法名通过；第 101 个 400 拦截（与 env_int 默认值同源）。"""
+    from fastapi import HTTPException
+    from src.domains.mgmt.routes.settings import (
+        _DESIRED_PLUGIN_MAX, _normalize_desired_plugin_names)
+
+    assert _DESIRED_PLUGIN_MAX == 100
+    ok = [f"plug-{i}" for i in range(_DESIRED_PLUGIN_MAX)]
+    assert len(_normalize_desired_plugin_names(ok)) == _DESIRED_PLUGIN_MAX
+    with pytest.raises(HTTPException) as exc:
+        _normalize_desired_plugin_names(ok + ["plug-overflow"])
+    assert exc.value.status_code == 400
