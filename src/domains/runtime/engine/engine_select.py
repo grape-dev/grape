@@ -1992,7 +1992,7 @@ def resolve_chat_engine(user_id: int = 0, username: str = "", repo_key: str = ""
     )
     for scope, rk, extra in plans:
         try:
-            cand = query_engines(rk, scope, agent_type=at, **extra)
+            cand = query_engines(rk, scope, agent_type=at, **extra)  # type: ignore[arg-type]  # extra 不含 _raise_on_failure（Pyright 对 ** 展开的保守误报）
             cand = _apply_filters([dict(m, scope=scope) for m in cand], load_engine_selection())
             cand = [m for m in cand if engine_allows_role(m.get("runtime_id") or 0, at)]
         except Exception:  # noqa: BLE001 - 单档异常继续下一档
@@ -2113,13 +2113,17 @@ def resolve_default_engine(repo_key: str, agent_type: str = "") -> int | None:
     return None
 
 def query_engines(repo_key: str, scope: str, agent_type: str = "", username: str = "",
-                  user_id: int | str = 0) -> list[dict]:
+                  user_id: int | str = 0, _raise_on_failure: bool = False) -> list[dict]:
     """返回某仓库在某档位的候选引擎：repo=仓库级；global=远端全局；local=本机直连。
     agent_type 非空时，只返回标签匹配的引擎（tags 包含 agent_type 或 "all"）。
     user scope：user_id 非空时**按 owner_id 精确过滤**（别人名下的个人引擎绝不返回）；
     owner_id 为空的存量行才用 username 兜底匹配。只给 username 时维持旧行为。
     repo scope 只返回当前仓库的仓库级引擎（按 repo_key 过滤 owner_id）；
-    空 repo_key 时按当前用户加入的仓库收紧，无 username 则空集（别人仓库的引擎不可用）。"""
+    空 repo_key 时按当前用户加入的仓库收紧，无 username 则空集（别人仓库的引擎不可用）。
+
+    PR #2865 QA round-6 F1：`_raise_on_failure`（仅内部使用，调用方走
+    public.query_engines_status）让 DB 读失败上抛而非吞成空集——外层
+    「degraded 置位」才对真实故障可达；默认 False 保持旧行为（吞 + 返回 []）。"""
     repo = _norm_repo(repo_key)
     db, lock = _db()
     # 收集用户加入的仓库列表（用于 repo scope 无 repo_key 时的回退过滤）
@@ -2238,6 +2242,8 @@ def query_engines(repo_key: str, scope: str, agent_type: str = "", username: str
                     "WHERE r.credential_id>0 AND rc.scope='global' AND rc.status='active' ORDER BY r.id")
             rows = c.fetchall()
         except Exception as e:
+            if _raise_on_failure:
+                raise
             log.warning(f"query_engines({scope}) failed: {e}")
             return []
     out = []

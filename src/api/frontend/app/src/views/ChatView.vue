@@ -245,7 +245,9 @@
         <div v-if="pickerOpen === 'model'" class="chat-picker-pop cv__pop show" :style="pickerStyle">
           <div class="cv__pop-label">{{ t('engine_label') }}</div>
           <div class="cv__pop-list">
-            <div v-if="!backends.length" class="cv__pop-hint">{{ tc('loading') }}</div>
+            <div v-if="!backendsLoaded" class="cv__pop-hint">{{ tc('loading') }}</div>
+            <div v-else-if="backendsError && !backends.length" class="cv__pop-hint">{{ t('engines_load_failed') }}<span v-if="enginesFailReason">（{{ reasonLabel(enginesFailReason) }}）</span></div>
+            <div v-else-if="!backends.length" class="cv__pop-hint">{{ t('no_engines') }}</div>
             <div
               v-for="b in backends"
               :key="(b.engine_uid || b.runtime_id || '') + (b.name || '')"
@@ -533,6 +535,10 @@ function tc2(key) {
   return v && v !== 'common.' + key ? v : key
 }
 const DEFAULTS = {
+  'no_engines': '暂无可用执行引擎：请先在「Workers 设备」页接入引擎',
+  'engines_load_failed': '引擎列表加载失败，请重试',
+  'engine_fail_reason.query_failed': '引擎查询失败',
+  'engine_fail_reason.runtime_domain_unavailable': '引擎服务不可用',
   'header.title': 'Chat Agent',
   placeholder: '输入消息，Enter 发送，Shift+Enter 换行',
   send: '发送',
@@ -1441,6 +1447,22 @@ async function startStream(taskId, elId, convId) {
 const pickerOpen = ref(null)
 const configData = ref({})
 const backends = ref([])
+// Issue: chat engine picker showed "loading..." forever when the engine list
+// legitimately came back empty (pure-scheduler deployment with no engines at
+// all). Track request completion separately from list emptiness.
+const backendsLoaded = ref(false)
+// Issue #3857 (PR #2865 QA F1): "query failed" must not look like "no engines".
+// Backend sets engines_degraded=true when the runtime-domain read fails; the
+// picker then shows a retry hint instead of misleading "register a worker".
+const backendsError = ref(false)
+// QA round-4 O2: expose the structured reason code alongside the failure hint
+// so the field has a consumer (diagnostics in the picker, not just API surface).
+const enginesFailReason = ref('')
+// QA round-7 O1：reason 标签走 i18n（chat.engine_fail_reason.*，zh/en 双语包），
+// t() 自带 DEFAULTS 中文首屏兜底——en 界面不再显示中文诊断。
+function reasonLabel(code) {
+  return t('engine_fail_reason.' + code) || code
+}
 const skillScope = ref('official')
 const skillItems = ref([])
 const skillLoading = ref(false)
@@ -1474,6 +1496,15 @@ function togglePicker(type) {
   pickerOpen.value = pickerOpen.value === type ? null : type
   if (pickerOpen.value === 'skill') loadSkillItems()
   if (pickerOpen.value === 'plugin') loadPluginItems()
+  // PR #2865 QA round-3 O2：失败态给重试入口——重开引擎浮层时若上次取数失败，
+  // 重新拉一次 /chat/config（此前用户只能刷新整页）。
+  // QA round-4 O1：重取前复位 loaded/error，让重试期间回到 loading 分支，
+  // 用户能看到「重试已发起」而非一直停在旧失败文案。
+  if (pickerOpen.value === 'model' && backendsError.value) {
+    backendsLoaded.value = false
+    backendsError.value = false
+    loadConfigData()
+  }
   if (pickerOpen.value) nextTick(positionPicker)
 }
 // 点浮层与触发按钮之外的地方关闭（捕获阶段，不阻挡按钮自身事件）
@@ -1524,6 +1555,9 @@ function loadConfigData() {
         selectedPlugins.value = defaultPlugins.value.slice()
         saveAsDefault.value = defaultPlugins.value.length > 0
       }
+      backendsLoaded.value = true
+      backendsError.value = !!d.engines_degraded
+      enginesFailReason.value = String(d.engines_unavailable_reason || '')
       skillScope.value =
         d.skill_scope === 'repo' ? 'repo' : d.skill_scope === 'user' ? 'user' : 'official'
       // 引擎徽标（Issue #400）
@@ -1532,7 +1566,15 @@ function loadConfigData() {
       if (name) engineBadge.value = (sel.scope === 'local' ? '🖥' : '☁') + ' ' + name
       else engineBadge.value = ''
     })
-    .catch(function () {})
+    .catch(function () {
+      // PR #2865 QA O1: request failure must not leave the picker stuck on
+      // "loading..." — mark as loaded with an explicit error state.
+      // QA round-6 Optional: also clear the stale reason code from the previous
+      // degraded response so it is not appended to this new failure.
+      backendsLoaded.value = true
+      backendsError.value = true
+      enginesFailReason.value = ''
+    })
 }
 function loadSkillItems() {
   skillLoading.value = true

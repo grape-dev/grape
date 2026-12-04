@@ -18,9 +18,22 @@ jobs:
     timeout-minutes: 20
     steps:
       # fetch-depth: 0：issue #5326 footer 漂移 lint 需要完整历史（见下方 step）
+      # PR #2865 QA round-3 F1：test_i18n_locale_cache_ratchet 的 cacheVer 抬档断言
+      # 用 `git rev-list --parents` 对比父提交，浅克隆（默认 fetch-depth: 1）下
+      # 无 parent → pytest.skip，门禁名义存在、实际空转。全量历史检出。
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+      # 自证：父提交必须可解析（≥2 个 sha），否则上面的断言会静默 skip——
+      # 直接 fail，让「注册了但跑不到」在 CI 上一眼可见。
+      - name: Verify git history depth for i18n ratchet (PR #2865 QA F1)
+        run: |
+          cnt=$(git rev-list --parents -n 1 HEAD | wc -w)
+          if [ "$cnt" -lt 2 ]; then
+            echo "::error::HEAD has no resolvable parent (shallow clone?) — the i18n cacheVer ratchet would silently skip."
+            exit 1
+          fi
+          echo "HEAD parent resolvable (sha count=$cnt)"
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -167,10 +180,20 @@ jobs:
         # PR #2201 复审 Required：双前缀契约测试此前只在本地跑，CI 无入口；
         # 且观测面（访问日志分级 / 2xx 透传）必须与路由同口径。纳入本 job 后
         # 「POST /api/faro/collect 不 405」与双前缀等价性可在 PR 上直接复算。
+        # PR #2865 QA F2：i18n 语言包棘轮（LOCALE_FINGERPRINT + 四页 cacheVer
+        # 单调下界）此前只挂本地 check-all.sh，CI 无入口——语言包/cacheVer 登记
+        # 值写错时 CI 仍绿。与前端缓存棘轮同批纳入本步骤，改了就跑。
         run: |
           python -m pytest -q tests/api/test_issue_3743_faro_route_contract.py \
                             tests/insight/test_pr1077_observability_endpoints.py \
-                            tests/api/test_frontend_cache_version_ratchet.py
+                            tests/api/test_frontend_cache_version_ratchet.py \
+                            tests/api/test_i18n_locale_cache_ratchet.py
+      - name: "Chat engines degraded contract regression (PR #2865 QA F1)"
+        # PR #2865 QA F1：/chat/config 的 engines_degraded/engines_unavailable_reason
+        # 契约（正常 False / 真空引擎 False / 查询失败 True+query_failed）此前只在
+        # 本地跑，CI 无入口——降级字段被删/写错时 CI 仍绿。纳入本步骤，改了就跑。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_2865_chat_engines_degraded.py
       - name: Four-process runs contract + gateway mapping regression (issue #5182)
         # PR #2687 QA 复审 Required：新增用例此前只在本地跑，CI 无入口。本步骤让
         # 「生产合并门禁（enforce_contract_integrity）/ worker 挂载面 / 三份在用网关

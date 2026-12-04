@@ -29,6 +29,14 @@ from src.kernel import db_registry
 from src.kernel.issue_ident import card_stage_for_new_issue
 
 
+# PR #2865 QA round-8 O3（常量下沉）：用户面共享文案从 routes/chat.py 下沉到
+# runtime 域公共层——routes 与 im 两侧同源引用，消除「IM handler 反向依赖路由模块」。
+# 页名对齐导航实际标签（O1：现词表为「Workers 设备」，「Agent Runtimes」已不在导航）。
+CHAT_ENGINE_UNAVAILABLE_REPLY = (
+    "⚠️ 引擎查询失败或无可用引擎，请重试，或在「Workers 设备」页检查引擎接入"
+)
+
+
 def _rows(cur) -> list[dict[str, Any]]:
     cols = [d[0] for d in (cur.description or [])]
     return [dict(zip(cols, r)) for r in cur.fetchall()] if cols else []
@@ -8681,10 +8689,45 @@ def query_engines(repo_key: str, scope: str, agent_type: str = "",
 
     user scope：user_id 非空时按 owner_id 精确过滤（2026-11-20），
     owner_id 为空的存量行用 username 兜底。
+    兼容旧行为：底层读失败吞异常返回空集。需要区分「查询失败/真空引擎」的
+    调用方（#3857 口径）改用 query_engines_status。
     """
     from src.domains.runtime.engine.engine_select import query_engines as _impl
 
     return _impl(repo_key, scope, agent_type, username, user_id)
+
+
+def query_engines_status(repo_key: str, scope: str, agent_type: str = "",
+                         username: str = "", user_id: int | str = 0) -> dict:
+    """query_engines 的结构化变体（PR #2865 QA round-6 F1，#3857 口径）。
+
+    返回 ``{"engines": [...], "degraded": bool, "reason": str}``：
+    底层 DB 读失败**上抛**并转为 degraded=True（reason=query_failed 或
+    runtime_domain_unavailable），不再吞成空集——调用方（/chat/config）
+    的降级置位对真实故障可达。engines 为该档候选列表。
+    """
+    from src.domains.runtime.engine import engine_select as _es
+
+    try:
+        engines = _es.query_engines(repo_key, scope, agent_type=agent_type,
+                                    username=username, user_id=user_id,
+                                    _raise_on_failure=True)
+        return {"engines": engines, "degraded": False, "reason": ""}
+    except Exception as _exc:
+        reason = "query_failed"
+        # PR #2865 QA round-7 F1：用本模块第 28 行的模块级 db_registry（engine_select
+        # 只在函数内惰性 import，模块属性不存在——`_es.db_registry` 会抛
+        # AttributeError 连内层 except 都接不住，两档分叉恒不可达）。
+        try:
+            db_registry.route_of("runtime")
+        except db_registry.DomainUnavailable:
+            reason = "runtime_domain_unavailable"
+        except Exception:  # noqa: BLE001 - 仅分档探测，失败保持 query_failed
+            pass
+        # PR #2865 QA round-8 O2（降级留痕）：单档读失败必须有服务端 trace——
+        # 旧行为底层至少有一条 warning，上抛改造后不得变静默。
+        log.warning(f"query_engines_status({scope}) degraded ({reason}): {_exc}")
+        return {"engines": [], "degraded": True, "reason": reason}
 
 
 def cleanup_scene_engine_bindings(rid_list: list, commit: bool = True) -> int:
