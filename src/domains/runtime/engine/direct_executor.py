@@ -610,18 +610,22 @@ def _execute_agent_inner(repo_key: str, seq: int, agent_type: str,
         if _wt_wanted:
             _wb = env_extra.get("GRAPE_WORK_BRANCH", "")
             _is_inspector = repogit.is_inspector_agent(agent_type)
+            # Issue #6038：PR 触发的 coding 优化任务同样注入被审 PR head，物化侧据此
+            # 把 worktree 同步到 head.sha（不再停留在仅含基线的 PR 维度分支）。
+            _delivery_ctx = bool(_is_inspector or agent_type == "coding")
             _wt = repogit.ensure_issue_worktree(
                 repo_key, agent_type, _gnum,
                 token=repo_gitcode_token, work_branch=_wb,
                 task_id=task_id,
                 strict_override=env_extra.get("GRAPE_WORKSPACE_STRICT"),
                 delivery_branch=f"feat/issue-{_gnum}" if _is_inspector else "",
-                delivery_info=_delivery_info if _is_inspector else None,
+                delivery_info=_delivery_info if _delivery_ctx else None,
                 pr_number=_pr_num,
                 delivery_sha=(env_extra.get("GRAPE_REVIEW_HEAD_SHA") or "").strip()
-                if _is_inspector else "",
+                if _delivery_ctx else "",
                 delivery_ref=(env_extra.get("GRAPE_REVIEW_HEAD_REF") or "").strip()
-                if _is_inspector else "",
+                if _delivery_ctx else "",
+                author_pr_head=bool(agent_type == "coding" and _pr_num),
                 no_progress_task={"repo_key": repo_key, "skill": skill_name or "",
                                   "env_extra": env_extra},
                 event_seq=seq)

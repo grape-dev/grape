@@ -3206,10 +3206,21 @@ def _requeue_workspace_preflight(*, task_id: str, repo_key: str, agent_type: str
         _rebuilt = False
         if not (os.path.isdir(ws) and os.path.exists(os.path.join(ws, ".git"))):
             _token = _requeue_task_token(repo_key, task_id)
+            _delivery_info: dict = {}
+            # Issue #6038：重建 PR 维度 coding 工位时同样带上被审 PR head，保证
+            # 就绪后 HEAD == PR head.sha（只看 PR_NUMBER 会重建在基线 tip 上）。
+            _delivery_ctx = bool(repogit.is_inspector_agent(agent_type)
+                                 or agent_type == "coding")
             _wt = repogit.ensure_issue_worktree(
                 repo_key, agent_type, _num, token=_token,
                 work_branch=env.get("GRAPE_WORK_BRANCH", "") or env.get("WORK_BRANCH", ""),
-                task_id=task_id, pr_number=_pr)
+                task_id=task_id, pr_number=_pr,
+                delivery_info=_delivery_info if _delivery_ctx else None,
+                delivery_sha=(env.get("GRAPE_REVIEW_HEAD_SHA") or "").strip()
+                if _delivery_ctx else "",
+                delivery_ref=(env.get("GRAPE_REVIEW_HEAD_REF") or "").strip()
+                if _delivery_ctx else "",
+                author_pr_head=bool(agent_type == "coding" and _pr))
             if not _wt:
                 out.update(status="not_ready", detail="ensure_issue_worktree returned no workspace")
                 return out

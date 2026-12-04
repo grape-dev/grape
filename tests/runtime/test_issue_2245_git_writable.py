@@ -306,3 +306,26 @@ class TestReadonlyBaselineDegrade:
         assert _git(["add", "b.txt"], wt).returncode == 0
         r = _git(["commit", "-m", "readonly baseline degrade"], wt)
         assert r.returncode == 0, r.stderr
+
+
+class TestAuthorPrHeadReadonlyDegrade:
+    """Issue #6038：PR 维度 coding 工位按 head sha 对齐遇只读 gitdir → 走 #2245 降级。"""
+
+    def test_readonly_unrefreshable_pr_head_degrades_not_fails(self, worktree, monkeypatch):
+        import subprocess as _sp
+        head = _sp.run(["git", "-C", worktree, "rev-parse", "HEAD"],
+                       capture_output=True, text=True).stdout.strip()
+        monkeypatch.setattr(repogit, "ensure_delivery_commit", lambda *a, **k: {
+            "ok": False, "readonly": True, "reason": "readonly_gitdir: EROFS",
+            "attempts": [], "fetched": ""})
+        info = {}
+        wt = repogit.ensure_issue_worktree(
+            "gitcode:owner/repo", "coding", "2245", pr_number="489",
+            delivery_sha="f" * 40, delivery_ref="feat/pr",
+            author_pr_head=True, delivery_info=info)
+        assert wt and wt.endswith(os.path.join("issues", "2245", "pr-489", "coding"))
+        assert repogit.worktree_head_sha(wt) == head
+        assert info.get("aligned") is False
+        assert info.get("reason") == "readonly_unrefreshable"
+        assert info.get("head_check") == "degraded_readonly"
+        assert "git show" in info.get("alternative", "") or "VCS API" in info.get("alternative", "")

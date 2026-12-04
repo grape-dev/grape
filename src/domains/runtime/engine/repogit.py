@@ -1247,7 +1247,8 @@ def _self_heal_diverged_branch(issue_dir, issue_num, agent_type, expected, branc
 def _validate_issue_baseline(issue_dir, issue_num, agent_type, expected,
                              token: str = "", requested: str = "", repo_key: str = "",
                              strict_override=None, expected_branch: str = "",
-                             pre_align_failed: str = "") -> None:
+                             pre_align_failed: str = "",
+                             skip_for_author_pr: bool = False) -> None:
     """#2514 闸门三：HEAD 与 origin/<expected> 的一致性显式校验（#4410 改「先自愈」）。
 
     `expected` 必须是 `_resolve_base_branch` 返回的 resolved 基线（已在远端核实）。
@@ -1259,7 +1260,13 @@ def _validate_issue_baseline(issue_dir, issue_num, agent_type, expected,
       `workspace.gate_blocked` + 结构化失败（STRICT=0 降级 warn 继续复用）；
     - rev-list 失败（HEAD 不可达基线）→ 结构化失败（不对齐，无法判断分叉形态）。
     inspector（qa）工作区 HEAD 会被对齐到交付 sha，不走基线闸门。
+    Issue #6038：PR 触发的 author（coding）工作区同样对齐到被审 PR head sha，
+    也不走基线闸门（其 HEAD 本就不等于基线 tip，再按基线 rebase 会抹掉 PR 提交）。
     """
+    if skip_for_author_pr:
+        log.info(f"workspace baseline gate skipped for author PR agent={agent_type} "
+                 f"issue={issue_num} (head aligned to PR head sha)")
+        return
     if not expected:
         return
     # Issue #5325：即使绕过 _resolve_base_branch 直接传 local-* 哨兵，也绝不做
@@ -5358,6 +5365,159 @@ def _align_inspector_delivery(issue_dir: str, base: str, issue_num, delivery_bra
     return dict(delivery_info or _info)
 
 
+def _align_author_worktree_to_sha(issue_dir: str, delivery_sha: str, base: str = "",
+                                  token: str = "", repo_key: str = "") -> dict:
+    """把 author（coding）PR 工位当前分支同步到被审 PR head sha（Issue #6038）。
+
+    与 inspector 的 ``align_worktree_to_delivery`` 不同：coding 需要在工位分支上
+    继续提交/推送，因此用 ``reset --hard <sha>`` 同步**当前本地分支**（不 detach）；
+    本地分支名仍保持 PR 维度派生名 ``feat/issue-N-pr-P``（#3375），不与 Issue 维度
+    分支争抢。平台物化目录/askpass 等忽略项不视为脏，不阻断对齐。
+
+    Returns {"ok", "old_sha", "new_sha", "reason", "stderr"}。
+    """
+    out = {"ok": False, "old_sha": "", "new_sha": "", "reason": "", "stderr": ""}
+    if not issue_dir or not delivery_sha:
+        out["reason"] = "no_delivery_sha"
+        return out
+    old_sha = worktree_head_sha(issue_dir, token=token)
+    out["old_sha"] = old_sha
+    if old_sha == delivery_sha:
+        out.update(ok=True, new_sha=old_sha, reason="already_aligned")
+        return out
+    entries = _porcelain_entries(issue_dir, token=token)
+    if entries is None:
+        out["reason"] = "status_failed"
+        log.warning(f"repogit: author worktree {issue_dir} git status unreadable, "
+                    f"skip PR head alignment old={(old_sha or '?')[:12]} "
+                    f"target={delivery_sha[:12]}")
+        return out
+    dirty_paths = [path for _flag, path in entries if not _is_ignored_dirt(path)]
+    if dirty_paths:
+        out["reason"] = "dirty_skip"
+        log.warning(f"repogit: author worktree {issue_dir} dirty, skip PR head alignment "
+                    f"old={(old_sha or '?')[:12]} target={delivery_sha[:12]} "
+                    f"files={dirty_paths[:5]}")
+        return out
+    if not _delivery_object_present(issue_dir, delivery_sha, token=token):
+        _ok, _detail = _bring_delivery_object_to_worktree(
+            issue_dir, delivery_sha, base=base, token=token, repo_key=repo_key)
+        if not _ok:
+            out["stderr"] = _detail
+            log.warning(f"repogit: author head {delivery_sha[:12]} missing in "
+                        f"{issue_dir}; fetch from base failed: {_detail}")
+    r = _run_git(["-C", issue_dir, "reset", "--hard", delivery_sha],
+                 token=token, timeout=_GIT_DELIVERY_ALIGN_TIMEOUT)
+    if r is None or r.returncode != 0:
+        out["reason"] = "reset_failed"
+        out["stderr"] = out["stderr"] or (
+            ((r.stderr if r is not None else "git exec failed") or "")[:300])
+        log.warning(f"repogit: author PR head reset failed {issue_dir} "
+                    f"old={(old_sha or '?')[:12]} target={delivery_sha[:12]} "
+                    f"stderr={(out['stderr'] or '-')[:300]}")
+        return out
+    out["ok"] = True
+    out["new_sha"] = worktree_head_sha(issue_dir, token=token)
+    out["reason"] = "aligned"
+    log.info(f"repogit: author worktree {issue_dir} aligned to PR head "
+             f"old={(old_sha or '?')[:12]} new={(out['new_sha'] or '?')[:12]}")
+    return out
+
+
+def _align_author_pr_delivery(issue_dir: str, base: str, issue_num,
+                              delivery_info=None, token: str = "",
+                              delivery_sha: str = "", delivery_ref: str = "",
+                              pr_number="", repo_key: str = "") -> dict:
+    """PR 触发的 coding 工位按被审 PR head sha 同步并就绪校验（Issue #6038）。
+
+    - head sha 来源：派发注入的 ``delivery_sha``（GRAPE_REVIEW_HEAD_SHA）优先，
+      缺失时用 ``pr_number`` 调 ``pulls get`` 补取 head.sha/head.ref；
+    - 先确保 head 提交在本地可用（sha → head ref → ``refs/pull/<n>/head``）；
+    - 干净工位 ``reset --hard`` 到 head.sha（保留 PR 维度本地分支，供继续提交）；
+    - 校验 HEAD == head.sha：非只读不一致/不可刷新显式抛 WorkspaceBaselineError，
+      禁止在无 PR 提交的分支上静默开工；只读 gitdir 显式降级（#2245）。
+    """
+    expected = (delivery_sha or "").strip()
+    ref = (delivery_ref or "").strip()
+    api_reason = ""
+    if not expected and pr_number:
+        _pr_head = resolve_pr_head_from_api(repo_key, pr_number, token=token)
+        expected = (_pr_head.get("sha") or "").strip()
+        ref = ref or (_pr_head.get("ref") or "").strip()
+        api_reason = _pr_head.get("reason") or ""
+        log.info(f"repogit author PR head resolved issue={issue_num} "
+                 f"pr=#{pr_number} sha={expected[:12] or '-'} ref={ref or '-'} "
+                 f"reason={api_reason or 'ok'}")
+    if not expected:
+        raise WorkspaceBaselineError(
+            issue_num, issue_dir, "", worktree_head_sha(issue_dir, token=token) or "",
+            None, None, reason=(api_reason or "delivery_head_unresolved"))
+    avail = ensure_delivery_commit(base, expected, ref=ref, pr_number=pr_number,
+                                   token=token, target_dir=issue_dir, repo_key=repo_key)
+    if not avail.get("ok"):
+        if avail.get("readonly"):
+            _deg = _readonly_degrade(base, expected, ref=ref, token=token)
+            _record_delivery_info(delivery_info, _deg)
+            log.warning(f"repogit author delivery readonly degrade issue={issue_num} "
+                        f"pr=#{pr_number or '-'} expected_head={expected[:12]} "
+                        f"worktree_head={worktree_head_sha(issue_dir, token=token)[:12] or '-'} "
+                        f"reason={avail.get('reason')} alternative={_deg['alternative']}")
+            return dict(delivery_info or _deg)
+        raise WorkspaceBaselineError(
+            issue_num, issue_dir, expected,
+            worktree_head_sha(issue_dir, token=token) or "",
+            None, None, reason="delivery_head_unrefreshable")
+    align = _align_author_worktree_to_sha(
+        issue_dir, expected, base=base, token=token, repo_key=repo_key)
+    if not align.get("ok"):
+        _ro = readonly_errno_reason(issue_dir, base)
+        if _ro:
+            _deg = _readonly_degrade(
+                base, expected, ref=ref, old_sha=align.get("old_sha") or "",
+                new_sha=worktree_head_sha(issue_dir, token=token), token=token)
+            _record_delivery_info(delivery_info, _deg)
+            log.warning(f"repogit author delivery readonly degrade issue={issue_num} "
+                        f"expected_head={expected[:12]} reason={align.get('reason')} "
+                        f"alternative={_deg['alternative']}")
+            return dict(delivery_info or _deg)
+        raise WorkspaceBaselineError(
+            issue_num, issue_dir, expected,
+            worktree_head_sha(issue_dir, token=token) or "",
+            None, None,
+            reason=f"delivery_align_{align.get('reason') or 'failed'}")
+    try:
+        from src.domains.runtime.engine.worktree_guard import verify_inspector_head
+        head_check = verify_inspector_head(issue_dir, expected, token=token)
+    except Exception as e:  # noqa: BLE001 - 校验自身异常按不一致处理
+        head_check = {"ok": False, "reason": "head_check_error", "message": str(e)}
+    if not head_check.get("ok"):
+        _ro = readonly_errno_reason(issue_dir, base)
+        if _ro:
+            _deg = _readonly_degrade(
+                base, expected, ref=ref, old_sha=align.get("old_sha") or "",
+                new_sha=worktree_head_sha(issue_dir, token=token), token=token)
+            _record_delivery_info(delivery_info, _deg)
+            log.warning(f"repogit author delivery readonly degrade issue={issue_num} "
+                        f"expected_head={expected[:12]} reason={head_check.get('reason')} "
+                        f"alternative={_deg['alternative']}")
+            return dict(delivery_info or _deg)
+        raise WorkspaceBaselineError(
+            issue_num, issue_dir, expected,
+            worktree_head_sha(issue_dir, token=token) or "",
+            None, None, reason=head_check.get("reason") or "delivery_head_mismatch")
+    _info = _delivery_info(
+        sha=expected, aligned=True, old_sha=align.get("old_sha") or "",
+        new_sha=worktree_head_sha(issue_dir, token=token),
+        reason=(align.get("reason") or ""), ref=ref)
+    _info["head_check"] = DELIVERY_HEAD_CHECK_VERIFIED
+    _info["author_pr"] = True
+    _record_delivery_info(delivery_info, _info)
+    log.info(f"repogit author delivery head check issue={issue_num} "
+             f"pr=#{pr_number or '-'} expected={expected[:12]} "
+             f"aligned=verified ref={ref or '-'}")
+    return dict(delivery_info or _info)
+
+
 def _branch_vs_baseline(base: str, branch: str, base_branch: str,
                         token: str = "", repo_key: str = "") -> dict:
     """本地分支相对 origin/<base> 的分叉状态（复用判据用）。
@@ -6330,6 +6490,7 @@ def ensure_issue_worktree(repo_key: str, agent_type: str, issue_num, token: str 
                           delivery_info=None, pr_number="",
                           delivery_sha: str = "", delivery_ref: str = "",
                           strict_delivery: bool = True,
+                          author_pr_head: bool = False,
                           no_progress_task: dict | None = None,
                           event_seq=None,
                           _delivery_reset_attempted: bool = False) -> str | None:
@@ -6351,7 +6512,7 @@ def ensure_issue_worktree(repo_key: str, agent_type: str, issue_num, token: str 
             strict_override=strict_override, delivery_branch=delivery_branch,
             delivery_info=delivery_info, pr_number=pr_number,
             delivery_sha=delivery_sha, delivery_ref=delivery_ref,
-            strict_delivery=strict_delivery,
+            strict_delivery=strict_delivery, author_pr_head=author_pr_head,
             no_progress_task=no_progress_task, event_seq=event_seq)
     except WorkspaceBaselineError as _ws_err:
         if (_delivery_reset_attempted
@@ -6372,7 +6533,7 @@ def ensure_issue_worktree(repo_key: str, agent_type: str, issue_num, token: str 
             strict_override=strict_override, delivery_branch=delivery_branch,
             delivery_info=delivery_info, pr_number=pr_number,
             delivery_sha=delivery_sha, delivery_ref=delivery_ref,
-            strict_delivery=strict_delivery,
+            strict_delivery=strict_delivery, author_pr_head=author_pr_head,
             no_progress_task=no_progress_task, event_seq=event_seq,
             _delivery_reset_attempted=True)
 
@@ -6383,6 +6544,7 @@ def _ensure_issue_worktree_impl(repo_key: str, agent_type: str, issue_num, token
                           delivery_info=None, pr_number="",
                           delivery_sha: str = "", delivery_ref: str = "",
                           strict_delivery: bool = True,
+                          author_pr_head: bool = False,
                           no_progress_task: dict | None = None,
                           event_seq=None) -> str | None:
     """确保共享基线 + Issue 级 worktree（任务 cwd）。已存在则**过闸门后**复用。
@@ -6408,6 +6570,9 @@ def _ensure_issue_worktree_impl(repo_key: str, agent_type: str, issue_num, token
     Issue #4842：inspector（qa）工位以被审 PR head sha 为检出锚点（delivery_sha /
     pulls get），物化后校验 HEAD == head.sha，非只读不一致显式抛
     WorkspaceBaselineError，只读 gitdir 显式降级并给按 sha 取文件的替代。
+    Issue #6038：PR 触发的 author（coding，带 pr_number 且 strict_delivery）工位
+    同样按被审 PR head sha 同步本地 PR 维度分支并校验 HEAD == head.sha，避免在
+    仅含基线的分支上静默开工；不破坏无 PR 的单仓 Issue 工位既有行为。
     """
     if not is_git_agent(agent_type):
         return None
@@ -6448,6 +6613,11 @@ def _ensure_issue_worktree_impl(repo_key: str, agent_type: str, issue_num, token
             issue_num=issue_num, agent_type=agent_type)
         return None
     branch = _issue_branch(issue_num, pr_number)
+    # Issue #6038：PR 触发的 author（coding）工位必须锚定被审 PR head sha。
+    # 仅对主仓 PR 维度工位启用（strict_delivery=False 的关联仓不继承主仓 PR）。
+    _author_pr = bool(agent_type == "coding" and _pr_dir_key(pr_number)
+                      and strict_delivery
+                      and (author_pr_head or delivery_sha or delivery_ref))
     # Issue #5139：检测方（qa）建树前先校验远端交付分支（feat/issue-N）存在性。
     # 仅「权威远端分支列表确认不存在」视为未交付（等价远端 404）；网络失败/分页截断
     # 返回 None，保持原流程（本地占位分支）不变，不误判。coding 自身分支尚待推送，
@@ -6575,8 +6745,9 @@ def _ensure_issue_worktree_impl(repo_key: str, agent_type: str, issue_num, token
                 else:
                     # #4410：派发前预检只对「归属/分支校验已通过的可复用工位」执行——
                     # 预检会 ff/rebase 工作区，绝不能落在残留/借用/分支不符的工位上；
-                    # inspector（qa）工位按交付 sha 对齐，预检内部直接 not_needed。
-                    if not is_inspector_agent(agent_type):
+                    # inspector（qa）工位按交付 sha 对齐，预检内部直接 not_needed；
+                    # author PR（coding）工位稍后按 PR head sha 重置，也不做基线预检。
+                    if not is_inspector_agent(agent_type) and not _author_pr:
                         try:
                             _pre = precheck_baseline_alignment(
                                 repo_key, agent_type, issue_num, base_branch, base=base,
@@ -6600,7 +6771,7 @@ def _ensure_issue_worktree_impl(repo_key: str, agent_type: str, issue_num, token
                     log.info(f"workspace.reuse_ok issue={issue_num} agent={agent_type} "
                              f"path={issue_dir} baseline={base_branch}")
                     reuse = True
-            elif not is_inspector_agent(agent_type):
+            elif not is_inspector_agent(agent_type) and not _author_pr:
                 # 无合法 worktree：target 归属已由 prepare_worktree_target 校验，这里只
                 # 按分支 ref 做「纯落后 fast-forward」；ahead>0 无工作区 → skipped，留给
                 # 建树后对齐（分支 ref 改写与 add 必须在同一把锁内串行）。
@@ -6879,7 +7050,7 @@ def _ensure_issue_worktree_impl(repo_key: str, agent_type: str, issue_num, token
             # 则保留旧树，由闸门（下一段）判 gateway 阻断并触发人工升级。
             # 放在 save_baseline 之前：保真基线必须取对齐后的树，否则任务收尾会误报「基线漂移」。
             if (not foreign_kept and not is_inspector_agent(agent_type)
-                    and _diverged_st and not _align_failed):
+                    and not _author_pr and _diverged_st and not _align_failed):
                 _align_ok = False
                 _fail_reason = "rebase_conflict"
                 try:
@@ -6938,51 +7109,62 @@ def _ensure_issue_worktree_impl(repo_key: str, agent_type: str, issue_num, token
                 _install_branch_guard_hook(issue_dir, repo_key, branch)
             # #1954/#4842：inspector 工作区按被审 PR head sha 对齐（detached）并做
             # head 一致性校验；对齐后不走分支基线闸门。不一致在非只读场景显式失败。
-            # Issue #5981：执行时锚点漂移并在刷新后仍无法对齐 → **同进程重试对齐一次**
-            # （不是重新派发 A2A 事件；上限一次，防活锁）：重新拉取最新 pulls head 再
-            # 对齐；仍失败则抛带锚点信息的兜底错误，由执行层回帖双 sha（不产出 finding）。
-            _anchor_attempt = 0
-            while True:
-                try:
-                    _align_res = _align_inspector_delivery(
-                        issue_dir, base, issue_num, delivery_branch,
-                        delivery_info=delivery_info, token=token,
-                        delivery_sha=delivery_sha,
-                        delivery_ref=delivery_ref,
-                        pr_number=(pr_number
-                                   if is_inspector_agent(agent_type) else ""),
-                        repo_key=repo_key,
-                        strict_delivery=strict_delivery,
-                        branch_missing=_baseline_checkout,
-                        event_seq=event_seq,
-                        anchor_attempt=_anchor_attempt)
-                    break
-                except WorkspaceBaselineError as _abe:
-                    if (getattr(_abe, "anchor_fallback", False)
-                            and _anchor_attempt < 1):
-                        _anchor_attempt += 1
-                        from src.domains.runtime.engine import review_anchor as _ra
-                        _obs = _ra.redispatch_observation(
-                            {"injected_sha": getattr(_abe, "expected_baseline", "") or "",
-                             "live_sha": (getattr(_abe, "anchor", {}) or {}).get(
-                                 "anchor_actual_sha", ""),
-                             "reason": getattr(_abe, "reason", "")},
-                            repo_key=repo_key, pr_number=pr_number,
-                            issue_number=issue_num, agent=agent_type,
-                            attempt=_anchor_attempt,
-                            reason=getattr(_abe, "reason", "") or "")
-                        _ra.record_anchor_observation(
-                            event_seq, _ra.OBS_KEY_ANCHOR_REDISPATCH, _obs)
-                        log.warning(
-                            f"repogit review anchor in-process re-align retry "
-                            f"#{_anchor_attempt} (re-fetch pulls head, not a new A2A "
-                            f"dispatch) issue={issue_num} agent={agent_type} "
-                            f"enqueued_sha={(getattr(_abe, 'expected_baseline', '') or '')[:12] or '-'} "
-                            f"reason={getattr(_abe, 'reason', '-')}")
-                        # 重试即用最新 pulls head 再对齐一次（_align_inspector_delivery
-                        # 每次调用都会重取 pulls get，故保留注入锚点用于漂移判定）。
-                        continue
-                    raise
+            # #6038：author PR（coding）按同一 head sha 同步本地 PR 分支（不 detach），
+            # 就绪后 HEAD == head.sha；不一致/不可刷新显式失败。
+            if _author_pr:
+                _align_res = _align_author_pr_delivery(
+                    issue_dir, base, issue_num,
+                    delivery_info=delivery_info, token=token,
+                    delivery_sha=delivery_sha, delivery_ref=delivery_ref,
+                    pr_number=pr_number, repo_key=repo_key)
+            else:
+                # Issue #5981：执行时锚点漂移并在刷新后仍无法对齐 → **同进程重试对齐一次**
+                # （不是重新派发 A2A 事件；上限一次，防活锁）：重新拉取最新 pulls head 再
+                # 对齐；仍失败则抛带锚点信息的兜底错误，由执行层回帖双 sha（不产出 finding）。
+                _anchor_attempt = 0
+                while True:
+                    try:
+                        _align_res = _align_inspector_delivery(
+                            issue_dir, base, issue_num, delivery_branch,
+                            delivery_info=delivery_info, token=token,
+                            delivery_sha=(delivery_sha
+                                          if is_inspector_agent(agent_type) else ""),
+                            delivery_ref=(delivery_ref
+                                          if is_inspector_agent(agent_type) else ""),
+                            pr_number=(pr_number
+                                       if is_inspector_agent(agent_type) else ""),
+                            repo_key=repo_key,
+                            strict_delivery=strict_delivery,
+                            branch_missing=_baseline_checkout,
+                            event_seq=event_seq,
+                            anchor_attempt=_anchor_attempt)
+                        break
+                    except WorkspaceBaselineError as _abe:
+                        if (getattr(_abe, "anchor_fallback", False)
+                                and _anchor_attempt < 1):
+                            _anchor_attempt += 1
+                            from src.domains.runtime.engine import review_anchor as _ra
+                            _obs = _ra.redispatch_observation(
+                                {"injected_sha": getattr(_abe, "expected_baseline", "") or "",
+                                 "live_sha": (getattr(_abe, "anchor", {}) or {}).get(
+                                     "anchor_actual_sha", ""),
+                                 "reason": getattr(_abe, "reason", "")},
+                                repo_key=repo_key, pr_number=pr_number,
+                                issue_number=issue_num, agent=agent_type,
+                                attempt=_anchor_attempt,
+                                reason=getattr(_abe, "reason", "") or "")
+                            _ra.record_anchor_observation(
+                                event_seq, _ra.OBS_KEY_ANCHOR_REDISPATCH, _obs)
+                            log.warning(
+                                f"repogit review anchor in-process re-align retry "
+                                f"#{_anchor_attempt} (re-fetch pulls head, not a new A2A "
+                                f"dispatch) issue={issue_num} agent={agent_type} "
+                                f"enqueued_sha={(getattr(_abe, 'expected_baseline', '') or '')[:12] or '-'} "
+                                f"reason={getattr(_abe, 'reason', '-')}")
+                            # 重试即用最新 pulls head 再对齐一次（_align_inspector_delivery
+                            # 每次调用都会重取 pulls get，故保留注入锚点用于漂移判定）。
+                            continue
+                        raise
             # Issue #5139 QA SP2（状态自相矛盾）：探测判定「分支缺失」后若
             # `_align_inspector_delivery` 又按被审 PR head.sha 成功对齐，工作区实际
             # 已检出真实交付内容——此时 marker/env 若仍写 false + 「已改检出基线」
@@ -7041,7 +7223,8 @@ def _ensure_issue_worktree_impl(repo_key: str, agent_type: str, issue_num, token
                                      token=token, requested=requested_branch,
                                      strict_override=strict_override,
                                      expected_branch=branch,
-                                     pre_align_failed=_align_failed)
+                                     pre_align_failed=_align_failed,
+                                     skip_for_author_pr=_author_pr)
             clear_worktree_failure(repo_key, issue_num=issue_num, agent_type=agent_type)
             return issue_dir
         except WorkspaceBaselineError:

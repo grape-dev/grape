@@ -4325,6 +4325,9 @@ async def _execute_task_impl(client, task, engine_name: str = ""):
         if _wt_wanted:
             _wb = env.get("GRAPE_WORK_BRANCH", "")
             _is_inspector = repogit.is_inspector_agent(_wt_agent)
+            # Issue #6038：PR 触发的 coding 优化任务同样注入被审 PR head，物化侧据此
+            # 把 worktree 同步到 head.sha（不再停留在仅含基线的 PR 维度分支）。
+            _delivery_ctx = bool(_is_inspector or _wt_agent == "coding")
             _wt = repogit.ensure_issue_worktree(
                 task.get("repo_key") or "", task.get("agent_type") or "",
                 _num, token=_get_task_token(task),
@@ -4332,11 +4335,12 @@ async def _execute_task_impl(client, task, engine_name: str = ""):
                 pr_number=env.get("PR_NUMBER", ""),
                 strict_override=env.get("GRAPE_WORKSPACE_STRICT"),
                 delivery_branch=f"feat/issue-{_num}" if _is_inspector else "",
-                delivery_info=_delivery_info if _is_inspector else None,
+                delivery_info=_delivery_info if _delivery_ctx else None,
                 delivery_sha=(env.get("GRAPE_REVIEW_HEAD_SHA") or "").strip()
-                if _is_inspector else "",
+                if _delivery_ctx else "",
                 delivery_ref=(env.get("GRAPE_REVIEW_HEAD_REF") or "").strip()
-                if _is_inspector else "",
+                if _delivery_ctx else "",
+                author_pr_head=bool(_wt_agent == "coding" and env.get("PR_NUMBER", "")),
                 no_progress_task={"repo_key": task.get("repo_key") or "",
                                   "skill": task.get("skill") or "",
                                   "env_extra": env},
