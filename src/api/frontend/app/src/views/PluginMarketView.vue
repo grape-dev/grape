@@ -947,7 +947,7 @@ const KEY_DEFAULTS = {
   'wizard.placeholder_skill': 'Skill ID (numeric id in the skill library)',
   'wizard.source_hint_openapi': 'Fetch the document and generate manifest + wrapper; public https only, no redirects.',
   'wizard.source_hint_mcp': 'Discover tools/list from the MCP endpoint and generate an mcp_http plugin; public https only.',
-  'wizard.source_hint_skill': 'Wrap the existing skill's SKILL.md as a plugin (bundled stdio MCP server exposing one tool).',
+  'wizard.source_hint_skill': 'Wrap the existing skill\'s SKILL.md as a plugin (bundled stdio MCP server exposing one tool).',
   'wizard.generate': 'Generate preview',
   'wizard.generating': 'Generating...',
   'wizard.regenerate': 'Regenerate',
