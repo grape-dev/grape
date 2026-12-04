@@ -4254,8 +4254,20 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
                         _ce_id = (evt.get("payload", {}) or {}).get("object_attributes", {}) or {}
                         _ce_num = str(_ce_id.get("iid") or _ce_id.get("number") or "").lstrip("#")
                         if is_actionable_issue_number(_ce_num):
-                            _ce_n = close_issue_tasks(repo_key, native_issue_number(_ce_num))
-                            log.info(f"Pipeline (L1 side_effect): closed tasks for issue #{_ce_num} ({_ce_n} rows)")
+                            _ce_int = native_issue_number(_ce_num)
+                            _auto_close = None
+                            try:
+                                from src.domains.runtime.issue_closed_autoclose import (
+                                    handle_issue_closed_event)
+                                _auto_close = handle_issue_closed_event(repo_key, _ce_int, evt)
+                            except Exception as _ac_e:
+                                log.warning(f"Pipeline L1 issue_closed autoclose failed: {_ac_e}")
+                            if _auto_close and _auto_close.get("skip_existing_close"):
+                                log.info(f"Pipeline (L1 side_effect): issue #{_ce_num} "
+                                         f"auto-close {_auto_close.get('reason')} (skip close_issue_tasks)")
+                            else:
+                                _ce_n = close_issue_tasks(repo_key, _ce_int)
+                                log.info(f"Pipeline (L1 side_effect): closed tasks for issue #{_ce_num} ({_ce_n} rows)")
                     except Exception as _ce:
                         log.warning(f"Pipeline L1 side_effect close_issue_tasks failed: {_ce}")
                 else:
@@ -4508,9 +4520,25 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
                 _o3 = _p3.get("object_attributes", {}) or {}
                 _act3 = str(_o3.get("action", "") or "").lower()
                 _closed = _act3 in ("close", "closed") or str(_o3.get("state", "") or "").lower() == "closed"
-                if _closed:
-                    _n3 = close_issue_tasks(repo_key, native_issue_number(_num3))
-                    log.info(f"Pipeline: issue closed -> complete tasks #{_num3} ({_n3} rows)")
+                # Issue #6020：GitHub 等平台把 close 归一为 issue_closed（payload 无
+                # object_attributes），同样要进入自动收口判定；既有 close_issue_tasks
+                # 仍只在 _closed 成立时执行，开关关闭时行为不变。
+                _is_closed_event = _closed or event_type == "issue_closed"
+                if _is_closed_event:
+                    _n3_int = native_issue_number(_num3)
+                    _auto_close = None
+                    try:
+                        from src.domains.runtime.issue_closed_autoclose import (
+                            handle_issue_closed_event)
+                        _auto_close = handle_issue_closed_event(repo_key, _n3_int, evt)
+                    except Exception as _ac_e:
+                        log.warning(f"Pipeline: issue_closed autoclose failed: {_ac_e}")
+                    if _auto_close and _auto_close.get("skip_existing_close"):
+                        log.info(f"Pipeline: issue closed -> auto-close "
+                                 f"#{_num3} {_auto_close.get('reason')} (skip close_issue_tasks)")
+                    elif _closed:
+                        _n3 = close_issue_tasks(repo_key, _n3_int)
+                        log.info(f"Pipeline: issue closed -> complete tasks #{_num3} ({_n3} rows)")
                 elif event_type in ISSUE_EVENT_TYPES:
                     _asg3 = ""
                     try:
