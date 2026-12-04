@@ -3208,11 +3208,11 @@ async def clarify_issue(issue_id: int, body: _IssueClarifyBody, user: dict = Dep
     # Issue #6024：澄清受理续跑后必须真正派发新任务（#846 实证：只置 processing
     # 不派发会让 awaiting-input 链路长期卡住）。复用 A2A 同一派发入口
     # （a2a_event + run_a2a_dispatch），并把可判定派发结果回传调用方。
-    _dispatch = {"status": "skipped", "dispatched": False, "queued": False,
-                 "busy": False, "failed": False, "event_seq": 0,
-                 "task_id": "", "reason": ""}
+    # 结果 dict 统一由 `_continuation_result` 构造（QA Standards：避免路由手写重复）。
+    from src.api.a2a_dispatch import (
+        _continuation_result, dispatch_issue_continuation)
+    _dispatch = _continuation_result("skipped", reason="not_attempted")
     try:
-        from src.api.a2a_dispatch import dispatch_issue_continuation
         _dispatch = await asyncio.to_thread(
             dispatch_issue_continuation, repo_key, issue_number,
             context=msg, actor=str(user.get("username") or ""), source_seq=0)
@@ -3222,10 +3222,8 @@ async def clarify_issue(issue_id: int, body: _IssueClarifyBody, user: dict = Dep
     except Exception as e:
         log.warning(f"Issue clarify: continuation dispatch failed "
                     f"{repo_key}/#{issue_number}: {e}")
-        _dispatch = {"status": "failed", "dispatched": False, "queued": False,
-                     "busy": False, "failed": True, "event_seq": 0,
-                     "task_id": "", "reason": str(e)[:200],
-                     "error": str(e)[:200]}
+        _dispatch = _continuation_result(
+            "failed", reason=str(e)[:200], error=str(e)[:200])
     if _dispatch.get("status") == "busy":
         # 同阶段已有活跃执行持有阶段守卫，本次未建事件/未入队（QA Spec）：
         # 显式 409 + 重试语义，杜绝伪报 queued/resumed 导致答复丢失。

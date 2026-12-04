@@ -132,6 +132,41 @@ def test_continuation_failure_is_explicit(_mock_db):
     assert out["error"]
 
 
+def test_continuation_ok_status_without_seq_is_failed(_mock_db):
+    """run_a2a_dispatch 的 ok/seq=0 = 已 _fail_event 且无任务，不得当 dispatched。"""
+    from src.api import a2a_dispatch as ad
+
+    _seed_issue(_mock_db)
+    with patch.object(ad, "_resolve_continuation_target",
+                      return_value={"agent": "vod", "scene_id": "dzg",
+                                    "scene_uid": 0, "node_id": "vod",
+                                    "skill_name": "", "skill_id": 0,
+                                    "skill_path": "", "context": "x"}), \
+         patch.object(ad, "run_a2a_dispatch",
+                      return_value={"status": "ok", "seq": 0}):
+        out = ad.dispatch_issue_continuation(RK, 6024, context="x")
+
+    assert out["status"] == "failed", out
+    assert out["failed"] is True and out["dispatched"] is False
+    assert out["error"]
+    _seq, _etype, _agent, status = _latest_event(_mock_db)
+    assert status == "failed", status
+
+
+def test_clarify_task_lookup_reads_runtime_domain(_mock_db):
+    """task_id 反查走 runtime 域 owner 读口（三库下 mgmt 主库无 agent_tasks）。"""
+    from src.api import a2a_dispatch as ad
+
+    seq = 424242
+    with _mock_db:
+        _mock_db.execute(
+            "INSERT INTO agent_tasks (id, agent_session_id, runtime_id, event_seq, "
+            "prompt, created_at) VALUES (?,?,?,?,?,datetime('now'))",
+            ("t_rt", "s1", 1, seq, "p"))
+
+    assert ad._clarify_task_id_for_event(seq) == "t_rt"
+
+
 def test_continuation_skips_non_resumable_status(_mock_db):
     from src.api import a2a_dispatch as ad
 
@@ -212,7 +247,7 @@ def test_846_regression_awaiting_clarify_creates_new_dispatch(_mock_db):
                                     "skill_path": "requirements-clarification",
                                     "context": "round2 答复"}), \
          patch.object(ad, "run_a2a_dispatch",
-                      return_value={"status": "ok", "seq": 0}):
+                      return_value={"status": "ok", "seq": 171563}):
         out = ad.dispatch_issue_continuation(
             RK, 6024, context="round2 答复", actor="realuser")
 
@@ -240,7 +275,7 @@ def test_continuation_quick_reply_after_completed_is_not_window_deduped(_mock_db
                                     "skill_name": "", "skill_id": 0,
                                     "skill_path": "", "context": "秒回答复"}), \
          patch.object(ad, "run_a2a_dispatch",
-                      return_value={"status": "ok", "seq": 0}):
+                      return_value={"status": "ok", "seq": 171563}):
         out = ad.dispatch_issue_continuation(
             RK, 6024, context="秒回答复", actor="realuser")
 

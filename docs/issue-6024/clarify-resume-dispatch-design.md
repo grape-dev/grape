@@ -46,16 +46,17 @@
    快答）；同阶段在跑的阶段守卫（`claim_stage_guard` → `cross_channel_active`）仍保留。
 3. 用 `run_a2a_dispatch()` 派发——与 `POST /api/a2a`、排队 drain 共用同一实现。
    派发抛异常或返回 failed 时，显式把已落 running 的事件收口 failed 并释放阶段守卫，
-   不留长期 running 事件/被占守卫。
+   不留长期 running 事件/被占守卫。本路径固定 `allow_queue=False`，不存在排队分支：
+   `run_a2a_dispatch` 的 `{"status":"ok","seq":0}` 是「已 `_fail_event`、无任务」的
+   失败约定（auto-select 无可用引擎/异常），必须按 failed 返回，不能当作已派发。
 4. 返回结构化结果：
 
 | `status` | 语义 |
 |----------|------|
-| `dispatched` | 已派发；`event_seq` 为新建事件号，`task_id` 尽力反查 |
-| `queued` | 已真正入队（`allow_queue` 路径），等待 drain 派发 |
+| `dispatched` | 已真正派发（`run_a2a_dispatch` 返回 seq>0）；`event_seq` 为新建事件号，`task_id` 尽力反查 |
 | `busy` | 同阶段已有活跃执行持有阶段守卫，本次未建事件/未入队，需终态后重试 |
 | `skipped` | Issue 非可续跑态（终态/active 等），未派发 |
-| `failed` | 建事件或派发失败，事件已收口 failed，`error` 显式给出原因 |
+| `failed` | 建事件或派发失败（含 ok/seq=0 的无任务失败），事件已收口 failed，`error` 显式给出原因 |
 
 `routes/issues.py::clarify_issue` 在完成「发评论 + 写会话 + 恢复 processing」后调用
 该 helper，把 `dispatch` / `event_seq` / `task_id` 回传；`failed` 返回 HTTP 502，

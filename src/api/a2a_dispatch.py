@@ -1289,11 +1289,18 @@ _CLARIFY_RESUMABLE_STATUSES = ("awaiting_input", "pending_review", "processing")
 
 
 def _clarify_task_id_for_event(event_seq: int) -> str:
-    """反查 event_seq 关联的最新 agent_tasks.id（无则空串）。"""
+    """反查 event_seq 关联的最新 agent_tasks.id（无则空串）。
+
+    Issue #6024 QA：clarify 路由由 mgmt 进程服务，三库模式下 mgmt 主库没有 runtime
+    域的 ``agent_tasks``（见 ``issues_center._DomainDbProxy`` 说明），直读会静默返回
+    空。改用 runtime 域 owner 连接（``db_pair("runtime")``）：三库走 runtime DSN，
+    单库/本域进程回落进程主库，避免 task_id 静默丢失。
+    """
     if int(event_seq or 0) <= 0:
         return ""
     try:
-        from src.kernel.session_manager import db, db_lock
+        from src.kernel.owner_db import db_pair
+        db, db_lock = db_pair("runtime")
         with db_lock:
             row = db.cursor().execute(
                 "SELECT id FROM agent_tasks WHERE event_seq=? "
@@ -1414,12 +1421,20 @@ def dispatch_issue_continuation(repo_key: str, issue_number, *, context: str = "
     Issue #6024：与 POST /api/a2a 共用 ``append_guarded_a2a_event`` 门禁与
     ``run_a2a_dispatch`` 派发实现；返回可判定结果：
 
-    - ``status="dispatched"``：已派发，``event_seq`` 为新建事件号（可继续反查 task）；
-    - ``status="queued"``：已真正入队（allow_queue 路径），等待 drain 派发；
+    - ``status="dispatched"``：已真正派发（``run_a2a_dispatch`` 返回 seq>0 且建了
+      任务），``event_seq`` 为新建事件号（可继续反查 task）；
     - ``status="busy"``：同 Issue 同阶段已有活跃执行持有阶段守卫，本次未建事件、
-      未入队，需在持有者终态后重试（不伪报 queued/dispatched，避免答复丢失）；
+      未入队，需在持有者终态后重试（不伪报 dispatched，避免答复丢失）；
     - ``status="skipped"``：Issue 非可续跑态（终态/active 等），未派发；
     - ``status="failed"``：建事件或派发失败，``error`` 显式给出原因，事件已收口 failed。
+
+    本路径固定 ``allow_queue=False``，不存在排队分支：``run_a2a_dispatch`` 的
+    ``{"status":"ok","seq":0}`` 是「已 _fail_event、无任务」的失败约定，必须按
+    failed 返回，不能当作已派发。
+
+    clarify 的时间窗去重传 ``window_seconds=0``：上一轮 completed 落在默认 120s
+    窗口内时不再把秒回判为重复（#846 快答场景），但同阶段在跑的阶段守卫仍生效。
+    """
 
     clarify 的时间窗去重传 ``window_seconds=0``：上一轮 completed 落在默认 120s
     窗口内时不再把秒回判为重复（#846 快答场景），但同阶段在跑的阶段守卫仍生效。
@@ -1534,20 +1549,31 @@ def dispatch_issue_continuation(repo_key: str, issue_number, *, context: str = "
                   or (result or {}).get("skipped")
                   or (result or {}).get("error") or "")
     if _status in ("ok", "dispatched"):
+        _result_seq = 0
+        try:
+            _result_seq = int((result or {}).get("seq") or 0)
+        except (TypeError, ValueError):
+            _result_seq = 0
+        # Issue #6024 QA：run_a2a_dispatch 在 auto-select 无引擎/异常时先 _fail_event
+        # 再返回 {"status":"ok","seq":0}（无任务）；status=ok 不等于已派发，必须
+        # result.seq>0 才算真正派发，否则按 failed 返回，避免事件已 failed 却回
+        # ok:true/resumed:true 的静默失败。
+        if _result_seq > 0:
+            return _continuation_result(
+                "dispatched", event_seq=seq,
+                task_id=_clarify_task_id_for_event(seq),
+                target_agent=agent, scene_id=scene_id,
+                reason=_reason, dispatch=result)
+        _err = _reason or "dispatch_returned_without_task"
+        _fail_continuation_event(repo_key, num, agent, seq, _err)
         return _continuation_result(
-            "dispatched", event_seq=seq,
+            "failed", event_seq=seq,
             task_id=_clarify_task_id_for_event(seq),
             target_agent=agent, scene_id=scene_id,
-            reason=_reason, dispatch=result)
-    if _status in ("queued",) or bool((result or {}).get("queued")):
-        return _continuation_result(
-            "queued", event_seq=seq,
-            task_id=_clarify_task_id_for_event(seq),
-            target_agent=agent, scene_id=scene_id,
-            reason=_reason, dispatch=result)
+            reason=_reason, error=_err, dispatch=result)
     if _status == "skipped":
-        # run_a2a_dispatch 的 skipped 分支已把事件置 cancelled/skipped 终态并释放
-        # 守卫，这里不再二次改 failed。
+        # run_a2a_dispatch 的 skipped 分支已按原因把事件置终态
+        # （cancelled/skipped/skipped_takeover）并释放守卫，这里不再二次改 failed。
         return _continuation_result(
             "skipped", event_seq=seq,
             task_id=_clarify_task_id_for_event(seq),
