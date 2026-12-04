@@ -116,6 +116,20 @@ def test_resolve_pending_redirect_local(monkeypatch, tmp_path):
     assert ic.resolve_pending_attachment_redirect(OWNER, REPO, "missing.txt") is None
 
 
+def test_pending_redirect_cache_overflow_evicts_oldest_half(monkeypatch):
+    """溢出时按插入序淘汰最旧一半，而非清到只剩最新 1 条（I-5 回归）。"""
+    cache = {}
+    monkeypatch.setattr(ic, "_PENDING_REDIRECT_CACHE", cache)
+    for i in range(ic._PENDING_REDIRECT_CACHE_MAX + 1):
+        ic._pending_redirect_cache_put(f"o/r/f{i}", "https://grape.test/a")
+        assert len(cache) <= ic._PENDING_REDIRECT_CACHE_MAX
+    # 1025 条插入后收敛到约 512（1025-1025//2=513），而非清到只剩 1 条。
+    assert len(cache) == (ic._PENDING_REDIRECT_CACHE_MAX + 1) - \
+        (ic._PENDING_REDIRECT_CACHE_MAX + 1) // 2
+    assert f"o/r/f{ic._PENDING_REDIRECT_CACHE_MAX}" in cache
+    assert "o/r/f0" not in cache
+
+
 def test_static_pending_request_returns_302(monkeypatch, tmp_path):
     """旧 pending/ 静态请求经 302 到达正式归档路径。"""
     target = "https://grape.test/static/issue_attachments/%s/%s/85/x.txt" % (OWNER, REPO)

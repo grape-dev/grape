@@ -6096,9 +6096,10 @@ def _pending_redirect_cache_get(key):
     return False, None
 
 
-# 重定向解析缓存条目上限。该值 UNDECIDED（待决策清单已登记）：需要单进程
-# 待解析 pending/ 链接并发量与每条内存占用的实测（当前每条 (key, (ts, url,
-# ttl)) 量级 <256B，1024 条 ≈ 256KB 封顶，超出按插入序淘汰最旧一半）后定案；
+# 重定向解析缓存条目上限。该值 UNDECIDED（登记见 docs/issue-5347/
+# pending-values.md「待决策数值」节）：需要单进程待解析 pending/ 链接
+# 并发量与每条内存占用的实测（当前每条 (key, (ts, url, ttl)) 量级 <256B，
+# 1024 条 ≈ 256KB 封顶，超出按插入序淘汰最旧一半）后定案；
 # 当前 1024 为临时工作值（2^10 常规档位，非 measured 值）。env 不可配：
 # 该缓存仅 302 兜底路径使用，非关键业务链。
 _PENDING_REDIRECT_CACHE_MAX = 1024
@@ -6109,7 +6110,8 @@ def _pending_redirect_cache_put(key, target) -> None:
     with _PENDING_REDIRECT_LOCK:
         _PENDING_REDIRECT_CACHE[key] = (time.time(), target, _ttl)
         if len(_PENDING_REDIRECT_CACHE) > _PENDING_REDIRECT_CACHE_MAX:
-            for _k in list(_PENDING_REDIRECT_CACHE)[:_PENDING_REDIRECT_CACHE_MAX]:
+            # 按插入序淘汰最旧一半（OrderedDict 语义），与注释声明一致。
+            for _k in list(_PENDING_REDIRECT_CACHE)[:len(_PENDING_REDIRECT_CACHE) // 2]:
                 _PENDING_REDIRECT_CACHE.pop(_k, None)
 
 
