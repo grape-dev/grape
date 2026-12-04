@@ -23,6 +23,7 @@ from src.domains.mgmt.user.org_db import (
 from src.domains.mgmt.org_provision import (
     manual_bind_org_repo as manual_bind_org_repo_service,
     org_hub_capabilities,
+    org_hub_capabilities_many,
     start_provision,
 )
 from src.domains.mgmt.user import db as user_db
@@ -178,8 +179,13 @@ def _normalize_repo_create_options(body: CreateOrgBody, user: dict) -> dict:
 @router.get("", operation_id="orgs_list", summary="List organizations")
 def list_orgs(user: dict = Depends(require_no_session_token)):
     orgs = list_user_orgs(user["id"])
-    return [
-        {
+    # QA #3007（CS4-13/CS4-11）：能力视图一次批量取绑定 + 复用场景配置缓存，
+    # 避免逐组织 O(N) 次 DB 读（含 use_cache=False 的强制实时查询）。
+    caps = org_hub_capabilities_many(orgs)
+    items = []
+    for o in orgs:
+        cap = caps.get(str(o.get("id") or "")) or org_hub_capabilities(o)
+        items.append({
             "id": o["id"],
             "name": o["name"],
             "slug": o["slug"],
@@ -192,11 +198,10 @@ def list_orgs(user: dict = Depends(require_no_session_token)):
             "provision_status": o.get("provision_status") or "none",
             "provision_error": o.get("provision_error") or "",
             **_repo_create_payload(o),
-            **org_hub_capabilities(o),
+            **cap,
             "created_at": o.get("created_at", ""),
-        }
-        for o in orgs
-    ]
+        })
+    return items
 
 
 # ===== 创建组织弹窗的数据源：账号 + 可建仓空间 =====

@@ -421,6 +421,14 @@ def test_link_schedule_marks_ai_queued_immediately(monkeypatch):
                         lambda *a, **kw: 0)
     monkeypatch.setattr(org_analysis, "schedule_all_analysis",
                         lambda *a, **kw: None)
+    # 本用例只验证「去抖窗口内先写 queued」的时序；组织能力探测（legacy 门禁）
+    # 在用例里给一个确定的能力视图，避免依赖真实组织行。
+    from src.domains.mgmt import org_provision as org_provision_mod
+    from src.domains.mgmt.user import org_db as org_db_mod
+
+    monkeypatch.setattr(org_db_mod, "get_org", lambda _id: {"id": "org-123"})
+    monkeypatch.setattr(org_provision_mod, "org_hub_capabilities",
+                        lambda *a, **kw: {"upgrade_required": False})
 
     org_repos._schedule_repo_map_analysis("org-123", REPO_KEY, UID)
 

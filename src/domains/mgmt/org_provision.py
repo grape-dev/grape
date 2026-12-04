@@ -92,7 +92,16 @@ def _error(status: int, error_code: str, message: str) -> HTTPException:
     )
 
 
-def org_hub_capabilities(org: dict | None) -> dict:
+def _safe_int(value) -> int:
+    """托管仓库字段转整数：历史行可能存字符串/空值，非法值按 0 处理而不是抛 ValueError。"""
+    try:
+        return int(value or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def org_hub_capabilities(org: dict | None, *, fresh: bool = True,
+                         binding: dict | None = None) -> dict:
     """组织中枢能力视图（legacy / full / personal）。
 
     不能用 ``provision_status=ready`` 单独判定可用：历史上存在「状态 ready
@@ -103,28 +112,32 @@ def org_hub_capabilities(org: dict | None) -> dict:
     org_id = str(org.get("id") or "")
     repo_key = str(org.get("org_repo_key") or "")
     scene_id = str(org.get("org_scene_id") or "")
-    binding = None
-    if repo_key:
+    probe_errors: list[str] = []
+    if repo_key and binding is None:
         try:
             binding = get_managed_repo_binding(repo_key)
-        except Exception as exc:  # noqa: BLE001 - 能力探测失败按未就绪
-            log.debug(f"org_hub_capabilities binding read failed org={org_id}: {exc}")
+        except Exception as exc:  # noqa: BLE001 - 读取失败必须可见，见下方 probe_errors
+            # QA #3007（CS3-02）：探测失败不能只 debug 后静默降级成 legacy——
+            # 否则完整组织会被误判为「待升级」，故障也不可观测。
+            log.warning(f"org_hub_capabilities binding read failed org={org_id}: {exc}")
+            probe_errors.append("binding_unavailable")
     repo_ready = bool(
         binding
         and str(binding.get("org_id") or "") == org_id
-        and int(binding.get("is_org_repo") or 0) == 1
+        and _safe_int(binding.get("is_org_repo")) == 1
         # 组织仓库必须已托管（webhook 已注册），否则分析任务没有可回调载体。
-        and int(binding.get("webhook_id") or 0) > 0
+        and _safe_int(binding.get("webhook_id")) > 0
     )
     scene_ready = False
     if repo_key and scene_id:
         try:
             from src.domains.mgmt.pipeline_config import get_pipeline_config
 
-            cfg = get_pipeline_config(scene_id, repo_key=repo_key, use_cache=False) or {}
+            cfg = get_pipeline_config(scene_id, repo_key=repo_key, use_cache=not fresh) or {}
             scene_ready = str(cfg.get("scene_id") or "") == scene_id
-        except Exception as exc:  # noqa: BLE001
-            log.debug(f"org_hub_capabilities scene read failed org={org_id}: {exc}")
+        except Exception as exc:  # noqa: BLE001 - 同上，失败要可见
+            log.warning(f"org_hub_capabilities scene read failed org={org_id}: {exc}")
+            probe_errors.append("scene_unavailable")
     status_ready = str(org.get("provision_status") or "") == "ready"
     full = bool(not personal and status_ready and repo_ready and scene_ready)
     if personal:
@@ -142,7 +155,37 @@ def org_hub_capabilities(org: dict | None) -> dict:
             "repo_map_analysis": full,
         },
         "upgrade_required": bool(not personal and not full),
+        # 探测失败不能伪装成「确定未就绪」：诊断字段随响应透出，UI 可忽略。
+        "capability_probe_errors": probe_errors,
     }
+
+
+def org_hub_capabilities_many(orgs: list[dict] | None) -> dict[str, dict]:
+    """列表场景的能力视图：一次批量取绑定 + 复用 60s 场景配置缓存，消掉 N+1。
+
+    QA #3007（CS4-13/CS4-11）：list_orgs 逐组织点查 binding、且 use_cache=False
+    绕过缓存，组织多时是 O(N) 次 DB 读。这里批量预取，单组织路径仍走实时探测。
+    """
+    rows = list(orgs or [])
+    keys = [str((o or {}).get("org_repo_key") or "") for o in rows]
+    keys = [k for k in dict.fromkeys(keys) if k]
+    bindings: dict[str, dict] = {}
+    if keys:
+        try:
+            from src.domains.mgmt.user.org_db import get_managed_repo_bindings
+
+            bindings = get_managed_repo_bindings(keys)
+        except Exception as exc:  # noqa: BLE001 - 降级为逐组织探测，不阻断列表
+            log.warning(f"org_hub_capabilities_many batch binding read failed: {exc}")
+    out: dict[str, dict] = {}
+    for o in rows:
+        oid = str((o or {}).get("id") or "")
+        if not oid:
+            continue
+        key = str((o or {}).get("org_repo_key") or "")
+        out[oid] = org_hub_capabilities(
+            o, fresh=False, binding=bindings.get(key) if key else None)
+    return out
 
 
 def _serialize_org(org: dict | None, *, skipped: bool = False) -> dict:
@@ -768,27 +811,50 @@ def manual_bind_org_repo(org_id: str, repo_key: str, *, actor_id: str = "",
         return _serialize_org(get_org(org_id))
 
 
+def _provision_complete(org: dict | None, caps: dict | None) -> bool:
+    """组织是否已完整（状态 ready 且能力视图判定无需升级）。"""
+    return ((org or {}).get("provision_status") or "none") == "ready" \
+        and not (caps or {}).get("upgrade_required")
+
+
 def _provision_org_impl(org_id: str) -> dict:
     """Provision an organization idempotently, filling only missing steps."""
+    def _org_not_found() -> dict:
+        return {
+            "org_id": org_id,
+            "org_repo_key": "",
+            "org_scene_id": "",
+            "provision_status": "failed",
+            "provision_error": "ORG_NOT_FOUND",
+            "error": "ORG_NOT_FOUND",
+            "provisioned_at": "",
+            "skipped": False,
+        }
+
+    # QA #3007（CS7-02）：能力探测含 DB 读（binding + 场景配置），先算在锁外，
+    # 避免拉长每组织 provisioning 临界区。等锁/等租约期间组织行若被其它线程改动
+    # （行 dict 不等），只在此时于锁内重算一次——正确性优先，且属罕见路径。
+    pre_org = get_org(org_id)
+    if not pre_org:
+        return _org_not_found()
+    if is_org_personal(org_id):
+        return _serialize_org(pre_org, skipped=True)
+    pre_caps = org_hub_capabilities(pre_org)
+    if _provision_complete(pre_org, pre_caps):
+        return _serialize_org(pre_org)
+
     lock = _org_lock(str(org_id))
     with lock:
         org = get_org(org_id)
         if not org:
-            return {
-                "org_id": org_id,
-                "org_repo_key": "",
-                "org_scene_id": "",
-                "provision_status": "failed",
-                "provision_error": "ORG_NOT_FOUND",
-                "error": "ORG_NOT_FOUND",
-                "provisioned_at": "",
-                "skipped": False,
-            }
+            return _org_not_found()
         if is_org_personal(org_id):
             return _serialize_org(org, skipped=True)
-        if ((org.get("provision_status") or "none") == "ready"
-                and not org_hub_capabilities(org).get("upgrade_required")):
+        if org == pre_org and _provision_complete(org, pre_caps):
             return _serialize_org(org)
+        if org != pre_org and _provision_complete(org, org_hub_capabilities(org)):
+            return _serialize_org(org)
+        org_at_lock = org
 
         lease_key = _org_lease_key(org_id)
         if not acquire_lock(lease_key, ttl=_ORG_LEASE_TTL):
@@ -798,8 +864,9 @@ def _provision_org_impl(org_id: str) -> dict:
             org = get_org(org_id) or org
             if is_org_personal(org_id):
                 return _serialize_org(org, skipped=True)
-            if ((org.get("provision_status") or "none") == "ready"
-                    and not org_hub_capabilities(org).get("upgrade_required")):
+            if org == org_at_lock and _provision_complete(org, pre_caps):
+                return _serialize_org(org)
+            if org != org_at_lock and _provision_complete(org, org_hub_capabilities(org)):
                 return _serialize_org(org)
 
             _renew_org_lease(org_id)

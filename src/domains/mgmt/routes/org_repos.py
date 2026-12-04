@@ -55,7 +55,13 @@ def _schedule_repo_map_analysis(org_id: str, repo_key: str, actor_id: str | int 
         from src.domains.mgmt.user.org_db import get_org
 
         _org = get_org(org_id)
-        if not _org or org_hub_capabilities(_org).get("upgrade_required"):
+        _caps = org_hub_capabilities(_org) if _org else {}
+        if _caps.get("capability_probe_errors"):
+            # QA #3007（CS3-02）：探测失败不等于 legacy——显式告警后照常排队，
+            # 由分析接口自己判 409，避免把完整组织的分析静默吞掉。
+            log.warning(f"org repo map capability probe degraded org={org_id}: "
+                        f"{_caps.get('capability_probe_errors')}")
+        elif not _org or _caps.get("upgrade_required"):
             return
     except Exception as exc:  # noqa: BLE001 - 能力探测失败不阻断绑定
         log.warning(f"org repo map capability check failed org={org_id}: {exc}")
