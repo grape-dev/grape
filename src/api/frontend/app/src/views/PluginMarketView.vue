@@ -6,7 +6,6 @@
       <div class="seg-bar pm__seg">
         <a :class="{ ac: tab === 'official' }" @click="switchTab('official')">{{ tp('scope_official') }}</a>
         <a :class="{ ac: tab === 'repo' }" @click="switchTab('repo')">{{ tp('scope_repo') }}</a>
-        <a :class="{ ac: tab === 'user' }" @click="switchTab('user')">{{ tp('scope_user') }}</a>
       </div>
     </div>
 
@@ -556,7 +555,6 @@
           <AGSelect
             v-model="uploadForm.scope"
             :options="[
-              { value: 'user', label: tp('scope_user') },
               { value: 'repo', label: tp('scope_repo') },
             ]"
             class="pm__f1"
@@ -631,7 +629,6 @@
             v-model="installForm.scope"
             :options="[
               { value: 'repo', label: tp('scope_repo') },
-              { value: 'user', label: tp('scope_user') },
             ]"
             class="pm__f1"
           />
@@ -748,8 +745,7 @@
             <AGSelect
               v-model="wizardUpload.scope"
               :options="[
-                { value: 'user', label: tp('scope_user') },
-                { value: 'repo', label: tp('scope_repo') },
+                  { value: 'repo', label: tp('scope_repo') },
               ]"
               class="pm__f1"
             />
@@ -1218,7 +1214,7 @@ const installedPlugins = ref([])
 const installing = ref(false)
 const showInstall = ref(false)
 const installTarget = ref(null)
-const installForm = ref({ scope: 'user' })
+const installForm = ref({ scope: 'repo' })
 
 const myPlugins = computed(function () {
   if (tab.value === 'official') return []
@@ -1864,7 +1860,7 @@ const uploadDone = ref(false)
 const uploadPct = ref(0)
 const uploadErrors = ref([])
 const uploadForm = ref({
-  scope: 'user',
+  scope: 'repo',
   categoryId: '0',
   file: null,
   sourceRepo: '',
@@ -2003,7 +1999,7 @@ const wizardSource = ref('')
 const wizardPreview = ref(null)
 const wizardSelectedCommands = ref([])
 const wizardForm = ref({ name: '', displayName: '', category: 'other', description: '' })
-const wizardUpload = ref({ scope: 'user', categoryId: '0' })
+const wizardUpload = ref({ scope: 'repo', categoryId: '0' })
 
 const wizardSourceOpts = computed(function () {
   return [
