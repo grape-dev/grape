@@ -271,21 +271,22 @@ def test_duplicate_sample_id_deduped_in_review_priority():
         ]}
     )
     assert out["review_priority"] == ["dup", "other"]
-    assert out["review_priority_groups"][EVIDENCE_STRONG] == ["dup"]
-    assert out["review_priority_groups"][EVIDENCE_WEAK] == ["other"]
-    assert out["notes"]["pending_review"] == ["other"]
+    # 同步本内证据冲突（strong + weak）：任一条 boundary 即整组 fail-closed 为 weak。
+    assert out["review_priority_groups"][EVIDENCE_STRONG] == []
+    assert out["review_priority_groups"][EVIDENCE_WEAK] == ["dup", "other"]
+    assert out["notes"]["pending_review"] == ["dup", "other"]
     # 重复 sample_id 只在首条计数：摘要总数必须与复核优先级一致。
     counts = out["evidence_strength_summary"]
-    assert counts == {EVIDENCE_STRONG: 1, EVIDENCE_WEAK: 1}
+    assert counts == {EVIDENCE_STRONG: 0, EVIDENCE_WEAK: 2}
     assert sum(counts.values()) == len(out["review_priority"])
     assert out["notes"]["evidence_strength_counts"] == counts
 
-    # per_sample 中重复项必须复用首条分类，单条状态与 summary/priority 同口径。
+    # per_sample 中重复项必须复用整组分类，单条状态与 summary/priority 同口径。
     dup_entries = [s for s in out["per_sample"] if s["sample_id"] == "dup"]
     assert len(dup_entries) == 2
-    assert {s["evidence_strength"] for s in dup_entries} == {EVIDENCE_STRONG}
-    assert {s["status"] for s in dup_entries} == {STATUS_WRONG}
-    assert out["review_priority_groups"][EVIDENCE_STRONG] == ["dup"]
+    assert {s["evidence_strength"] for s in dup_entries} == {EVIDENCE_WEAK}
+    assert {s["status"] for s in dup_entries} == {STATUS_PENDING_REVIEW}
+    assert out["review_priority_groups"][EVIDENCE_WEAK] == ["dup", "other"]
 
 
 def test_index_fallback_does_not_dedupe_against_explicit_numeric_id():
@@ -306,7 +307,7 @@ def test_index_fallback_does_not_dedupe_against_explicit_numeric_id():
 
 
 def test_sample_id_types_normalized_for_dedupe():
-    # 1 与 "1" 视为同一样本，只计数一次且复用首条分类。
+    # 1 与 "1" 视为同一样本，只计数一次；同步本内 strong+weak 冲突按 fail-closed weak。
     out = annotate_semantic_batch_check(
         {"per_sample": [
             {"sample_id": 1, "verdict": "wrong", "core_keyword": "ImportError"},
@@ -314,9 +315,9 @@ def test_sample_id_types_normalized_for_dedupe():
         ]}
     )
     entries = out["per_sample"]
-    assert {s["evidence_strength"] for s in entries} == {EVIDENCE_STRONG}
-    assert {s["status"] for s in entries} == {STATUS_WRONG}
-    assert out["evidence_strength_summary"] == {EVIDENCE_STRONG: 1, EVIDENCE_WEAK: 0}
+    assert {s["evidence_strength"] for s in entries} == {EVIDENCE_WEAK}
+    assert {s["status"] for s in entries} == {STATUS_PENDING_REVIEW}
+    assert out["evidence_strength_summary"] == {EVIDENCE_STRONG: 0, EVIDENCE_WEAK: 1}
     assert out["review_priority"] == [1]
 
 
@@ -354,7 +355,7 @@ def test_missing_id_display_key_does_not_collide_with_explicit_numeric_id():
 
 
 def test_duplicate_sample_id_pointed_anywhere_is_order_independent():
-    # 同 id 任一条目点名即整体按「首个点名条目」分类，正反顺序结果一致。
+    # 同 id 任一条目点名即整体分类，正反顺序结果一致（无冲突证据时保持 strong）。
     forward = annotate_semantic_batch_check(
         {"per_sample": [
             {"sample_id": "dup", "verdict": "wrong", "core_keyword": "ImportError"},
@@ -374,6 +375,58 @@ def test_duplicate_sample_id_pointed_anywhere_is_order_independent():
         assert out["evidence_strength_summary"] == {EVIDENCE_STRONG: 1, EVIDENCE_WEAK: 0}
         assert out["review_priority"] == ["dup"]
         assert out["notes"]["pending_review"] == []
+
+
+def test_duplicate_sample_id_conflicting_evidence_fail_closed_order_independent():
+    # 同一 sample_id 多条均点名且证据冲突（strong vs boundary）：任一条 boundary
+    # 即整组 fail-closed 为 weak，正反两种条目顺序必须得到同一结果。
+    strong = {"sample_id": "dup", "verdict": "wrong", "core_keyword": "ImportError"}
+    weak = {"sample_id": "dup", "verdict": "wrong", "boundary_reason": "类别边界"}
+
+    forward = annotate_semantic_batch_check({"per_sample": [strong, weak]})
+    reverse = annotate_semantic_batch_check({"per_sample": [weak, strong]})
+
+    results = []
+    for out in (forward, reverse):
+        entries = out["per_sample"]
+        assert {s["evidence_strength"] for s in entries} == {EVIDENCE_WEAK}
+        assert {s["status"] for s in entries} == {STATUS_PENDING_REVIEW}
+        assert out["evidence_strength_summary"] == {EVIDENCE_STRONG: 0, EVIDENCE_WEAK: 1}
+        assert out["review_priority_groups"][EVIDENCE_STRONG] == []
+        assert out["review_priority_groups"][EVIDENCE_WEAK] == ["dup"]
+        assert out["review_priority"] == ["dup"]
+        assert out["notes"]["pending_review"] == ["dup"]
+        results.append(
+            (
+                entries[0]["evidence_ref"],
+                entries[0]["evidence_ref_kind"],
+                entries[0]["evidence_locatable"],
+            )
+        )
+
+    # 聚合后的证据选择也与顺序无关，不能只靠交换顺序碰巧一致。
+    assert results[0] == results[1]
+
+
+def test_missing_id_display_key_avoids_explicit_index_like_id_collision():
+    # 缺 id 样本的 ``index:N`` 展示键不得与显式字符串 id（如 "index:1"）撞键，
+    # 否则 review_priority 会出现重复键。
+    out = annotate_semantic_batch_check(
+        {"per_sample": [
+            {"verdict": "wrong", "boundary_reason": "类别边界"},
+            {"sample_id": "index:1", "verdict": "wrong", "core_keyword": "ImportError"},
+        ]}
+    )
+
+    strong_ids = out["review_priority_groups"][EVIDENCE_STRONG]
+    weak_ids = out["review_priority_groups"][EVIDENCE_WEAK]
+    assert strong_ids == ["index:1"]
+    assert weak_ids != ["index:1"]
+    assert "index:1" not in weak_ids
+    assert out["review_priority"] == strong_ids + weak_ids
+    # 整条优先级列表必须没有重复键。
+    assert len(out["review_priority"]) == len(set(map(str, out["review_priority"])))
+    assert out["evidence_strength_summary"] == {EVIDENCE_STRONG: 1, EVIDENCE_WEAK: 1}
 
 
 def test_duplicate_sample_id_all_non_pointed_keeps_original_status():

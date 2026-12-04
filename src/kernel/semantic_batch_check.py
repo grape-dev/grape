@@ -42,11 +42,14 @@ analysis-qa 的 classify 草案会把「分类错误」样本以同等置信点�
 状态口径：strong 点名维持 ``wrong``；weak 点名默认 ``pending_review``（「待复核」），
 不再直接判 wrong。重复的显式 ``sample_id``/``id``（按字符串归一，``1`` 与 ``"1"``
 视为同一样本）先按 id 汇总再整体处理：只要同一样本任一条目被点名，该样本的全部条目
-都按首个点名条目的证据统一分类与状态（与条目顺序无关）；只有全部条目都非点名时才
-保持各自原状态、不进入 review_priority。每个样本只计数/分组一次，保证 ``per_sample``
-单条标注与 ``evidence_strength_summary``/``review_priority_groups`` 同口径。缺显式
-id 的样本彼此独立、不参与去重；其展示键使用 ``index:<1-based 序号>`` 前缀，避免与
-显式数字 id 撞值。
+都统一分类与状态，且采用**确定性聚合**——任一点名条目判 weak（含类别边界/证据不足）
+即整组 fail-closed 为 weak；仅当全部点名条目都能机械核验为 strong 时才判 strong，
+结果与条目顺序无关。只有全部条目都非点名时才保持各自原状态、不进入
+review_priority。每个样本只计数/分组一次，保证 ``per_sample`` 单条标注与
+``evidence_strength_summary``/``review_priority_groups`` 同口径。缺显式 id 的样本
+彼此独立、不参与去重；其展示键使用 ``index:<1-based 序号>`` 前缀，并在分配时对全部
+显式 id 做命名空间检测（冲突时追加后缀），避免与显式字符串 id（如 ``"index:1"``）
+撞键导致 ``review_priority`` 出现重复键。
 """
 from __future__ import annotations
 
@@ -218,19 +221,30 @@ def classify_evidence(entry: dict) -> tuple[str, str]:
     return strength, ref
 
 
-def _sample_key(entry: dict, index: int) -> tuple[Any, Any]:
+def _sample_key(entry: dict) -> tuple[str | None, Any]:
     """返回 ``(dedupe_key, display_key)``。
 
     - ``dedupe_key``：仅显式 ``sample_id``/``id`` 才有；按字符串归一并去空白，
       使 ``1`` 与 ``"1"`` 视为同一样本。缺显式 id 时为 ``None``，表示不参与去重。
-    - ``display_key``：写入 review_priority 的标识；缺显式 id 时使用带 ``index:``
-      前缀的 1-based 序号，仅用于展示、不进入去重表，且不会与显式数字 id 撞值。
+    - ``display_key``：显式 id 的原值；缺显式 id 时为 ``None``，由调用方在命名空间
+      检测后分配展示键，保证与所有显式 id 不撞值。
     """
     for field in ("sample_id", "id"):
         value = entry.get(field)
         if value not in (None, ""):
             return str(value).strip(), value
-    return None, f"index:{index + 1}"
+    return None, None
+
+
+def _allocate_missing_display_key(index: int, taken: set[str]) -> str:
+    """为缺 id 样本分配不与任何已占用展示键冲突的 ``index:<序号>`` 键。"""
+    base = f"index:{index + 1}"
+    candidate = base
+    suffix = 1
+    while candidate in taken:
+        suffix += 1
+        candidate = f"{base}:{suffix}"
+    return candidate
 
 
 def _annotate_notes(notes: Any, counts: dict, groups: dict, pending: list) -> Any:
@@ -288,12 +302,25 @@ def annotate_semantic_batch_check(draft: dict) -> dict:
         if strength == EVIDENCE_WEAK:
             pending.append(display_key)
 
-    #: 逐条预扫描，保留原始顺序用于最终应用与计数。
+    #: 逐条预扫描，保留原始顺序用于最终应用与计数。缺 id 样本的展示键需先对
+    #: 全部显式 id 做命名空间检测，避免与显式字符串 id（如 ``"index:1"``）撞键。
+    explicit_display = {
+        str(value).strip()
+        for entry in samples
+        if isinstance(entry, dict)
+        for value in (entry.get("sample_id"), entry.get("id"))
+        if value not in (None, "")
+    }
+    taken_display: set[str] = set(explicit_display)
+
     records: list[dict] = []
     for index, entry in enumerate(samples):
         if not isinstance(entry, dict):
             continue
-        dedupe_key, display_key = _sample_key(entry, index)
+        dedupe_key, display_key = _sample_key(entry)
+        if dedupe_key is None:
+            display_key = _allocate_missing_display_key(index, taken_display)
+            taken_display.add(display_key)
         records.append(
             {
                 "entry": entry,
@@ -303,15 +330,29 @@ def annotate_semantic_batch_check(draft: dict) -> dict:
             }
         )
 
-    #: 按显式 id 汇总：先由首个点名条目确定整组分类，结果与条目顺序无关。
-    group_classification: dict[str, tuple[str, str, str]] = {}
+    #: 按显式 id 汇总点名条目并做确定性聚合：任一点名条目 weak
+    #: （类别边界/证据不足）即整组 fail-closed 为 weak；仅当全部点名条目都可机械
+    #: 核验为 strong 时才判 strong，结果与条目顺序无关。同强弱的多条证据按
+    #: ``(evidence_ref_kind, evidence_ref)`` 排序取首条，进一步消除顺序依赖。
+    group_classifications: dict[str, list[tuple[str, str, str]]] = {}
     group_display: dict[str, Any] = {}
     for record in records:
         key = record["dedupe_key"]
-        if key is None or not record["pointed"] or key in group_classification:
+        if key is None or not record["pointed"]:
             continue
-        group_classification[key] = _classify(record["entry"])
-        group_display[key] = record["display_key"]
+        group_classifications.setdefault(key, []).append(_classify(record["entry"]))
+        group_display.setdefault(key, record["display_key"])
+
+    group_classification: dict[str, tuple[str, str, str]] = {}
+    for key, classifications in group_classifications.items():
+        strengths = {classif[0] for classif in classifications}
+        if EVIDENCE_WEAK in strengths:
+            candidates = [c for c in classifications if c[0] == EVIDENCE_WEAK]
+        else:
+            candidates = classifications
+        group_classification[key] = sorted(
+            candidates, key=lambda classif: (classif[2], classif[1])
+        )[0]
 
     #: 已计入 summary/priority 的显式 id（每个样本只计一次）。
     counted_keys: set[str] = set()
