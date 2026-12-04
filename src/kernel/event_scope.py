@@ -38,6 +38,10 @@ LEDGER_EVENT_TYPES = SELF_LOOP_EVENT_TYPES | frozenset(OUTBOUND_ISSUE_EVENT_TYPE
 PARENT_COMMENT_ID_KEY = "parent_comment_id"
 LOOP_DEPTH_KEY = "loop_depth"
 # 同一回执链的默认允许深度；超过即视为自激环路终止派发（可经 env 覆盖）。
+# 取值口径（诚实声明，设计决策而非实测值）：#5365 评论回执链的典型形态是
+# 「用户评论 → Agent 回执 → Agent 对回执的再回执」即 2 跳，取 3 为允许一次
+# 人工追问插入的余量；本仓无上游测量先例，非 measured 值，env
+# COMMENT_LOOP_MAX_DEPTH 可覆盖以现场调参。
 MAX_COMMENT_LOOP_DEPTH = 3
 
 

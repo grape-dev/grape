@@ -194,6 +194,26 @@ from tests.runtime._a2a_guard_support import A2AGuardTestBase, REPO_KEY  # noqa:
 
 class TestCombo2A2AThreeLayerGuards(A2AGuardTestBase):
 
+    # P1-3（平台 Critical）：A2AGuardTestBase._clean 不清 issue 表，
+    # 前序用例（如 layer2 种下 issue #5 completed/issue_closed）会泄漏到
+    # layer3 派发 → 撞 issue_closed 早退而非 409 去重。每用例前后清 issue 行，
+    # 各用例自行重种所需状态（测试侧隔离，不动产品代码）。
+    def _purge_issues(self):
+        with db_lock:
+            c = db.cursor()
+            try:
+                c.execute("DELETE FROM issue WHERE repo_key LIKE 'gitcode:owner/repo%'")
+                db.commit()
+            except Exception:
+                pass
+
+    def setup_method(self):
+        self._purge_issues()
+
+    def teardown_method(self):
+        self._purge_issues()
+        A2AGuardTestBase.teardown_method(self)
+
     def _body(self, agent="qa", **extra):
         body = {"agent": agent, "payload": {
             "repository": "owner/repo", "account": "owner/repo",

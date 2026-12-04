@@ -619,7 +619,11 @@ def check_issue_closed(repo_key: str, issue_number, state_reader=None) -> tuple:
 
 
 def _read_issue_lifecycle_status(repo_key: str, issue_number) -> tuple:
-    """读取运行库 Issue 生命周期 ``(status, completed_reason)``（失败返回空串）。"""
+    """读取运行库 Issue 生命周期 ``(status, completed_reason)``（失败返回空串）。
+
+    裸读点已登记 scripts/p4/read_inventory_baseline.json（读点基线）：
+    本进程 runtime 域库，与同文件 :605 ``check_issue_closed`` 同族同口径。
+    """
     try:
         from src.kernel.db_registry import cursor_for
         with cursor_for("runtime") as c:
