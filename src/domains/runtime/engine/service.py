@@ -8002,8 +8002,12 @@ def _baseline_issue_key(issue) -> str:
 # 3 台不同引擎反复 mismatch 却始终未熔断。改为从持久化失败记录（agent_tasks.errors）
 # 按 (repo, issue, error_type) 统计窗口内次数；DB 不可用时回退进程内计数（测试兼容）。
 _BASELINE_ESCALATED_MARKER = "BASELINE_FAILURE_ESCALATED"
-# 数值五源（架构闸 §9）：来源=本项目既有基线。500 为该函数历史既有扫描口径上沿用
-# （与既有失败打点窗口同级量级，保证熔断计数与历史进程内口径可比）。
+# Design decision (this batch): 500 取为既有扫描上界之间的量级——claim 候选扫描
+# 200（base 75088438b4 service.py:3726）与失败回填扫描上界 5000（base issues_center.py:1639）
+# 之间，够覆盖熔断统计窗口又不拖慢持久化失败记录查询。
+# Five-source status: design rationale declared at review time; no recorded
+# prior baseline — value is NOT anchored to a pre-existing source (arch gate §9).
+# If a measured/vendor/standard source is later found, update this note.
 _PERSISTED_BASELINE_SCAN_LIMIT = 500
 
 
@@ -9337,8 +9341,10 @@ _STALE_QUEUED_HARD_THRESHOLD = int(
 # 且原因明确。不改 900s 默认值；all_busy / capability_mismatch / physically_unreachable
 # 不宽限（不覆盖既有判死口径）。
 _UNCLAIMED_GRACE_MARKER = "unclaimed_grace_at="
-# 数值五源（架构闸 §9）：来源=明确业务要求。Issue #5360 业务要求：认领窗口宽限
-# 一次 claim 周期——claim 轮询下界 3s × 安全系数得 120s，覆盖 claimer 租约生效间隙；
+# 数值五源（架构闸 §9）：来源=本项目既有基线（同值先例，本人已验证）。base 75088438b4
+# service.py:9104 HEALTH_STALE_QUEUED_THRESHOLD 缺省同为 120s——宽限窗口与它所延伸的
+# stale 判定窗口保持同一量级，覆盖 claim 轮询周期（下界 3s）与 claimer 租约生效间隙。
+# 本常量为本批新增，数值为工程决策而非业务要求规定；
 # 可用 HEALTH_STALE_QUEUED_GRACE_SECONDS env 覆盖（数值语义不改）。
 _UNCLAIMED_GRACE_SECONDS = int(
     os.environ.get("HEALTH_STALE_QUEUED_GRACE_SECONDS", "120"))

@@ -524,8 +524,12 @@ _COMMENT_ATTACHMENT_PROXY_SECRET = (
 )
 _COMMENT_ATTACHMENT_PROXY_PURPOSE = "comment_attachment_proxy:v1"
 COMMENT_ATTACHMENT_PROXY_TTL = 600  # 10 分钟；仅用于失败回执里的临时只读地址
-# 数值五源（架构闸 §9）：来源=明确业务要求。Issue #5316 业务要求：附件只读代理
-# 地址有效期 10 分钟——与 #5347 归档重定向窗口对齐（短窗口限制签名地址外泄面）。
+# Design decision (this batch): 600s（10 分钟）为一次性失败回执内临时只读地址的
+# 有效期——短窗口限制签名地址外泄面，长度只需覆盖回执被消费的时间跨度；无既有
+# 同值基线（api_client.py 内 TTL 先例为 _REF_404_TTL_MAX=300，base :83，量级参考）。
+# Five-source status: design rationale declared at review time; no recorded
+# prior baseline — value is NOT anchored to a pre-existing source (arch gate §9).
+# If a measured/vendor/standard source is later found, update this note.
 
 
 def sign_comment_attachment_proxy(owner: str, repo: str, source_url: str,

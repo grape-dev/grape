@@ -935,14 +935,17 @@ def _collect_user_images_for_injection(repo_key: str, owner: str, repo: str, iss
 
 _COMMENT_FILE_CACHE: dict = {}
 
-# 数值五源（架构闸 §9）：来源=明确业务要求。Issue #5316：评论附件落库后复用窗口
-# 避免每 agent 重复下载；TTL=5min（300s）取值 rationale=单次任务装配的时间跨度
-# 内命中即可，超过则重新拉取保证新鲜度。
+# Design decision (this batch): 同文件既有评论媒体缓存窗口为 600s（base 75088438b4
+# prompt_builder.py:2531 _COMMENT_MEDIA_CACHE_TTL，已验证），本缓存取其一半偏重新鲜度
+# ——5 分钟内复用避免每 agent 重复下载，超时重拉。无 300s 同值基线。
+# Five-source status: design rationale declared at review time; no recorded
+# prior baseline — value is NOT anchored to a pre-existing source (arch gate §9).
+# If a measured/vendor/standard source is later found, update this note.
 _COMMENT_FILE_CACHE_TTL = 300  # 秒；评论附件落库后 5 分钟内复用，避免每 agent 重复下载
 
-# 数值五源（架构闸 §9）：来源=明确业务要求。Issue #5316：MAX=256 取值 rationale=
-# 单 issue 评论附件量级上界（一个 issue 的评论数 × 每条评论附件数的实际上界），
-# 超限按 TTL 自然淘汰，不做额外逐出策略。
+# 数值五源（架构闸 §9）：来源=本项目既有基线（本人已验证）。base 75088438b4
+# prompt_builder.py:2533 _COMMENT_MEDIA_CACHE_MAX 同为 256——同文件、同目的（评论
+# 附件缓存）的既有容量上界；超限按 TTL 自然淘汰，不做额外逐出策略。
 _COMMENT_FILE_CACHE_MAX = 256
 
 

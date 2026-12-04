@@ -922,8 +922,12 @@ def _qa_review_retry_after_seconds() -> int:
     下游 coding 的剩余时长不可预知，默认 60s 给 Agent 一个可程序化等待的节拍，
     可用 ``A2A_QA_REVIEW_RETRY_AFTER_SECONDS`` 覆盖（非法值回退默认）。
 
-    数值五源（架构闸 §9）：来源=明确业务要求。Issue #5357 去重命中响应的
-    retry_after 建议（同款节拍口径复用），60s 为业务认可的重试窗口默认值。
+    Design decision (this batch): 60s 无既有同值基线（全仓 Retry-After 先例仅
+    exception_handlers.py 的 DB 锁 2s，域不同不引）。取 60s 为可程序化等待的重试
+    节拍——小到不空转、大到跨过下游 coding 评审的典型步进。
+    Five-source status: design rationale declared at review time; no recorded
+    prior baseline — value is NOT anchored to a pre-existing source (arch gate
+    §9). If a measured/vendor/standard source is later found, update this note.
     """
     raw = os.environ.get("A2A_QA_REVIEW_RETRY_AFTER_SECONDS", "")
     try:
