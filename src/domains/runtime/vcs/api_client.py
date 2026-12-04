@@ -528,7 +528,8 @@ COMMENT_ATTACHMENT_PROXY_TTL = 600  # 10 分钟；仅用于失败回执里的临
 # 实验 2）。600s（10 分钟）为一次性失败回执内临时只读地址的有效期——短窗口限制
 # 签名地址外泄面。实测：签名/校验成本 0.003ms/次（HMAC-SHA256，n=10000），TTL
 # 时长对性能零负担，600s 纯粹是安全窗口选择；「回执消费典型跨度 << 600s」子项
-# 无法本地实测（本地无引擎任务不出队），需生产 agent 拉取回执时间日志，待决策。
+# 无法本地实测（本地无引擎任务不出队），需生产 agent 拉取回执时间日志，待决策
+# （登记见 docs/issue-5347/pending-values.md「代登记」节，归属 Issue #5316）。
 
 
 def sign_comment_attachment_proxy(owner: str, repo: str, source_url: str,
