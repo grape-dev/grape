@@ -689,12 +689,19 @@ class RuntimeClient:
             return []
         return data.get("runtimes", [])
 
-    async def get_provider_active_sandboxes(self, provider_id: "int | str") -> dict:
-        """查指定 Provider 的活跃沙箱数（用于流控校验）。
+    async def get_provider_active_sandboxes(self, provider_id: "int | str",
+                                            task_id: str = "") -> dict:
+        """查指定 Provider 的容量占用数（用于流控校验）。
 
-        返回 {"active_count": N, "max_sandboxes": M}。
+        返回 {"active_count": N, "max_sandboxes": M, ...}。``task_id`` 用于排除
+        自身（Issue #4814：自己已 running、台账行尚未上报，不排除会把自己算成
+        在途占位并把自己 throttle 回队）。
         """
-        data = await self._request("GET", f"/api/runtime/provider-configs/{provider_id}/active-sandboxes", retries=1)
+        _path = f"/api/runtime/provider-configs/{provider_id}/active-sandboxes"
+        if str(task_id or "").strip():
+            from urllib.parse import quote as _q
+            _path += f"?task_id={_q(str(task_id), safe='')}"
+        data = await self._request("GET", _path, retries=1)
         if not data:
             return {"active_count": 0, "max_sandboxes": 10}
         return data

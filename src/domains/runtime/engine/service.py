@@ -1199,8 +1199,16 @@ def _claim_reject_window_s() -> float:
 
 
 def _claim_reject_reason(probe_status: str, credential_id: int, installed, healthy,
-                         backend_status: str = "", cooldown_gate_passed: bool = False) -> str:
-    """把闸门拒绝归一化成固定原因枚举（日志与指标共用，标签基数有界）。"""
+                         backend_status: str = "", cooldown_gate_passed: bool = False,
+                         sandbox_capacity_full: bool = False) -> str:
+    """把闸门拒绝归一化成固定原因枚举（日志与指标共用，标签基数有界）。
+
+    Issue #4814：provider 容量满（云沙箱引擎）也是一种认领拒绝，复用本枚举
+    ——新增 ``sandbox_capacity``，与既有 ``(runtime, reason)`` 限频 / claim_metrics
+    口径一致（标签取值仍为固定集合）。
+    """
+    if sandbox_capacity_full:
+        return "sandbox_capacity"
     _ps = (probe_status or "").strip().lower()
     _bs = (backend_status or "").strip().lower()
     if _ps in ("spawn_failed",):
@@ -1225,7 +1233,11 @@ def _claim_reject_reason(probe_status: str, credential_id: int, installed, healt
 
 
 def _log_claim_reject_throttled(runtime_id: int, reason: str, detail: str = "") -> None:
-    """同 `(runtime_id, reason)` 每窗口 ≤1 条 WARNING（Issue #4219，替换逐候选刷屏）。"""
+    """同 `(runtime_id, reason)` 每窗口 ≤1 条 WARNING（Issue #4219，替换逐候选刷屏）。
+
+    Issue #4814：``reason='sandbox_capacity'`` 是容量满（不是「无可用执行器」），
+    文案单独区分，避免排障时把容量问题误读成引擎故障。
+    """
     key = (int(runtime_id or 0), str(reason or "unknown"))
     now = time.time()
     window = _claim_reject_window_s()
@@ -1234,8 +1246,12 @@ def _log_claim_reject_throttled(runtime_id: int, reason: str, detail: str = "") 
         suppressed = int((ent or {}).get("suppressed") or 0)
         _claim_reject_log_cache[key] = {"ts": now, "suppressed": 0}
         _tail = f", suppressed={suppressed} in last {int(window)}s" if suppressed else ""
-        log.warning(f"claim_by_tag: runtime={key[0]} has no verified executor "
-                    f"(reason={key[1]}{_tail}){detail}, skip claiming")
+        if key[1] == "sandbox_capacity":
+            log.warning(f"claim_by_tag: runtime={key[0]} sandbox capacity full "
+                        f"(reason={key[1]}{_tail}){detail}, skip claiming")
+        else:
+            log.warning(f"claim_by_tag: runtime={key[0]} has no verified executor "
+                        f"(reason={key[1]}{_tail}){detail}, skip claiming")
     else:
         ent["suppressed"] = int(ent.get("suppressed") or 0) + 1
     # 防泄漏：粗剪枝（窗口过期条目最多留 1000 条）
@@ -1259,12 +1275,75 @@ def _note_claim_gate_open(runtime_id: int, probe_status: str = "") -> None:
             _rec_deg(runtime_id, "soft_probe_fail")
         except Exception:
             pass
-    _keys = [k for k in list(_claim_reject_log_cache.keys()) if k[0] == int(runtime_id or 0)]
+    # Issue #4814：只清「执行器闸门」类拒绝的限流状态。容量拒绝（sandbox_capacity）
+    # 与探活放行无关——若一并清掉，每轮认领都会绕过限频重新刷 WARNING。
+    _keys = [k for k in list(_claim_reject_log_cache.keys())
+             if k[0] == int(runtime_id or 0) and k[1] != "sandbox_capacity"]
     for _k in _keys:
         _st = _claim_reject_log_cache.pop(_k, None) or {}
         if int(_st.get("suppressed") or 0) > 0:
             log.info(f"claim_by_tag: runtime={_k[0]} claim gate recovered "
                      f"(reason={_k[1]}, suppressed={int(_st.get('suppressed') or 0)})")
+
+
+def _engine_claim_capacity_state(cursor, runtime_id: int,
+                                capacity_cache: dict | None = None) -> tuple[bool, str, str]:
+    """云引擎 provider 容量状态：``(blocked, detail, provider_id)``（Issue #4814）。
+
+    fail-open：缺列/查询异常/非 cloud/无 provider 锚/配置缺行 → ``(False, "", "")``。
+    Lock contract：调用方已持有 db_lock。
+
+    ``capacity_cache``（QA round-19 CS4-02/CS7-02）：单次 claim/优先级判定内按
+    provider 复用容量结果——同 provider 的多个候选引擎只算一次（复用
+    ``_release_capacity_pinned_tasks`` 的 ``_block_cache`` 口径）；缓存生命周期
+    = 调用方一次判定过程，绝不跨认领共享（在途认领会改变 active）。
+    """
+    try:
+        row = cursor.execute(
+            "SELECT COALESCE(runtime_type,''), COALESCE(runtime_info,'{}') "
+            "FROM agent_runtimes WHERE id=?", (runtime_id,)).fetchone()
+    except Exception:
+        return False, "", ""
+    if not row:
+        return False, "", ""
+    try:
+        from src.domains.runtime.engine import sandbox_capacity as _sc
+        provider_id = _sc.provider_id_of(row[1])
+        if capacity_cache is not None and provider_id and provider_id in capacity_cache:
+            blocked, detail = capacity_cache[provider_id]
+            return bool(blocked), detail, provider_id
+        blocked, detail = _sc.claim_capacity_block(runtime_id, row[0], row[1])
+        if capacity_cache is not None and provider_id:
+            capacity_cache[provider_id] = (bool(blocked), detail)
+        return bool(blocked), detail, provider_id
+    except Exception as _e:  # noqa: BLE001 - 容量判定绝不阻塞认领（fail-open）
+        log.warning(f"claim capacity gate failed for runtime {runtime_id}: {_e}")
+        return False, "", ""
+
+
+def _claim_capacity_gate(cursor, runtime_id: int) -> bool:
+    """认领准入容量闸：provider 容量满 → True（并记指标 + 限频 WARNING）。
+
+    拒绝原因并入 ``sandbox_capacity``（复用 ``_claim_reject_reason`` /
+    ``claim_metrics.record_rejected`` / 每 (runtime, reason) 每窗口 1 条 WARNING）。
+    Lock contract：调用方已持有 db_lock。
+    """
+    blocked, detail, provider_id = _engine_claim_capacity_state(cursor, runtime_id)
+    if not blocked:
+        return False
+    try:
+        _reason = _claim_reject_reason("", 0, True, True, sandbox_capacity_full=True)
+        from src.kernel.claim_metrics import record_rejected as _rec_rej
+        _rec_rej(runtime_id, _reason)
+        try:
+            from src.domains.runtime.engine import sandbox_capacity as _sc
+            _sc.note_capacity_rejection(provider_id, runtime_id, detail)
+        except Exception:
+            pass
+        _log_claim_reject_throttled(runtime_id, _reason, detail=f", {detail}")
+    except Exception as _e:  # noqa: BLE001 - 计数/日志失败不影响「不认领」结论
+        log.warning(f"claim capacity gate metric failed for runtime {runtime_id}: {_e}")
+    return True
 
 
 def _pool_filter_allows_uid(c, task_id: str, runtime_id: int) -> bool:
@@ -3063,6 +3142,14 @@ def claim(runtime_id, expected_task_id=None, expected_event_seq=None, determinis
             except Exception as _e:
                 log.warning(f"recover stale dispatched failed: {_e}")
 
+            # Issue #4814：provider 容量闸（云沙箱引擎）——容量满则本轮不认领：不写
+            # runtime_id、不增 attempts，任务保持 queued 由池内有容量的引擎认领。
+            # 未配置 provider / 计数异常 → fail-open 放行（由执行层流控兜底）。
+            # 放在兜底回收之后：容量满不应减少陈旧 dispatched 任务的回收机会。
+            if _claim_capacity_gate(c, runtime_id):
+                # 本段之前可能已有兜底回收写入 → 显式提交（与既有「无候选」分支同口径）
+                _rt_db.commit()
+                return None
             if expected_task_id is not None:
                 # Issue #520 bound claim：expected 身份在 db_lock 临界区内原子校验。
                 # 候选骨架与 FIFO 完全一致（定向 runtime_id / 共享池 / 串行槽 / queued）
@@ -3547,7 +3634,7 @@ def _task_queued_age_seconds(created_at) -> float:
 
 
 def _engine_claimable_now(cursor, engine_id: int, task_tag: str, task_repo: str,
-                          task_uid: int) -> bool:
+                          task_uid: int, capacity_cache: dict | None = None) -> bool:
     """Issue #3564 优先级闸尺子：高优引擎当前可接取（物理可达 + 健康分达标 + 未满载）。
 
     与 claim_by_tag 认领守卫链同口径（QA #3564：不可接取的高优引擎不得压制低优）：
@@ -3605,6 +3692,13 @@ def _engine_claimable_now(cursor, engine_id: int, task_tag: str, task_repo: str,
             return False
     except Exception:
         return False
+    # Issue #4814：provider 容量满的云引擎也不算「当前可接取」——否则它会压制池内
+    # 低优引擎（优先级闸把任务等到超时旁路），而它自己认领只会被容量闸拒。
+    try:
+        if _engine_claim_capacity_state(cursor, engine_id, capacity_cache)[0]:
+            return False
+    except Exception:
+        pass
     return True
 
 
@@ -3656,11 +3750,16 @@ def _claim_priority_gate(cursor, task_id: str, runtime_id: int) -> tuple[bool, s
         _task_repo = _row[4] or ""
         _task_uid = _row[5] or 0
         _own_p = pmap.get(runtime_id, ENGINE_PRIORITY_DEFAULT)
+        # QA round-19 CS4-02/CS7-02：单次优先级判定内按 provider 缓存容量结果——
+        # 同 provider 的 N 个候选引擎不再各跑一轮台账/在途 SQL（全部落在 db_lock
+        # 临界区内），与 _release_capacity_pinned_tasks 的 _block_cache 同口径。
+        _cap_cache: dict = {}
         for _eid in sorted(pmap, key=lambda _e: (pmap[_e], _e)):
             _p = pmap[_eid]
             if _p >= _own_p:
                 continue
-            if _engine_claimable_now(cursor, _eid, _task_tag, _task_repo, _task_uid):
+            if _engine_claimable_now(cursor, _eid, _task_tag, _task_repo, _task_uid,
+                                     capacity_cache=_cap_cache):
                 return True, (
                     f"claim guard [priority]: skip task={task_id} for runtime={runtime_id} "
                     f"(p={_own_p}) — engine {_eid}(p={_p}) reachable and not full")
@@ -4214,6 +4313,12 @@ def claim_by_tag(tag: str, runtime_id: int, expected_task_id=None, expected_even
             _active_before = _real_active_count(c, runtime_id)
             if _max_concurrent and _active_before >= int(_max_concurrent):
                 return None  # 引擎已满载（真实 active >= max_concurrent）
+
+            # Issue #4814：provider 容量闸（云沙箱引擎，与 claim() 同口径）。容量满 →
+            # 本轮不认领，任务停留 queued 且 runtime_id 保持 0，由池内其它引擎认领；
+            # 拒绝原因并进 claim_metrics（reason=sandbox_capacity）+ 每窗口 1 条 WARNING。
+            if _claim_capacity_gate(c, runtime_id):
+                return None
 
             # 3. 候选解析（2026-11-30：枚举已在锁外完成，锁内只做身份/守卫/原子 UPDATE）
             #    bound claim（expected_task_id）仍在锁内按 expected 身份 + 串行槽原子校验；
@@ -8262,6 +8367,13 @@ def fail_task(task_id, error, exit_code=-1, error_code: str = ""):
     if task and task.get("status") == TASK_BLOCKED:
         log.info(f"Task {task_id} already blocked, skip fail_task (error={str(error)[:60]})")
         return
+    # Issue #4888 幂等保护 5：已回队（queued）的任务收到迟到的 worker failed 上报——
+    # 容量预检/沙箱资源失败回队后，worker 的旧协程仍可能补报 failed。queued 是待执行
+    # 状态，不是终态，不得被这条迟到上报改写成 failed（否则回炉+判死双写）。
+    if task and task.get("status") == "queued":
+        log.info(f"Task {task_id} already queued, skip late failed report "
+                 f"(error={str(error)[:60]})")
+        return
     # 过期上报丢弃：同一 event_seq 下已存在更晚创建的任务（redispatch / recover_orphans 重跑），
     # 说明本上报属于被取代的旧执行实例 → 不得回写任务终态，更不得回写事件终态。
     if task and task.get("event_seq"):
@@ -8324,16 +8436,49 @@ def fail_task(task_id, error, exit_code=-1, error_code: str = ""):
             return
     except Exception as _sse:
         log.warning(f"fail_task: sandbox setup retry check failed for {task_id}: {_sse}")
+    # Issue #4888：沙箱平台限流/资源耗尽（运行中被杀 ProcessKilled/throttled、
+    # CubeMaster 130597 / no more resource）→ 结构化归类为 sandbox_resource，原地回队
+    # 并跳过判死；不扣引擎健康分。判定只读 failure_info.error_type/message 与失败上报
+    # 文本（不含 result_text），业务输出 "throttled" 不会被误赦免。
+    try:
+        from src.domains.runtime.agents.failure_info import failure_info_for_exit
+        from src.domains.runtime.engine import sandbox_resource as _srf
+        from src.domains.runtime.engine import sandbox_setup_retry as _ssr_sbx
+        _sr_text = str(error or "")
+        # 建箱失败由 sandbox_setup_retry 专门处理（含 retry_exhausted 终态），
+        # 不得被运行期资源分类二次回队。
+        _is_setup_error = ("sandbox setup failed" in _sr_text.lower()
+                           or bool(_ssr_sbx.parse_setup_reason(_sr_text)))
+        if _is_setup_error:
+            _sr = None
+        else:
+            _sr_info = failure_info_for_exit(
+                [error] if error else None, _sr_text, exit_code)
+            _sr = _srf.handle_task_failure(
+                task_id, task, failure_info=_sr_info, error=_sr_text, exit_code=exit_code)
+        if _sr in ("requeued", "already_requeued"):
+            log.info(f"Task {task_id}: sandbox resource failure -> {_sr}, "
+                     f"skip fail_task (exit={exit_code})")
+            return
+    except Exception as _sre:
+        log.warning(f"fail_task: sandbox resource check failed for {task_id}: {_sre}")
     # Issue #403：瞬时上游抖动自动重试（判定层收口，worker 失败上报路径）。
     # 终态幂等（completed/failed 跳过）与过期上报丢弃均已通过，此处任务仍
     # running；可重试（瞬时分类 ∧ 无写操作证据 ∧ attempts 未耗尽）则退避
     # requeue 并跳过本函数全部判死写入。
     try:
-        from src.domains.runtime.engine.transient_retry import retry_transient_task
-        if retry_transient_task(task_id, exit_code, str(error or "")):
-            log.info(f"Task {task_id}: transient failure scheduled for retry, "
-                     f"skip fail_task (exit={exit_code})")
-            return
+        # Issue #4449/#4888：建箱失败由 sandbox_setup_retry 独占（含容量类退避与
+        # retry_exhausted 终态），其错过已处理完的建箱错误不得再经瞬时重试回队。
+        from src.domains.runtime.engine import sandbox_setup_retry as _ssr_tr
+        _error_text = str(error or "")
+        _is_setup_error = ("sandbox setup failed" in _error_text.lower()
+                           or bool(_ssr_tr.parse_setup_reason(_error_text)))
+        if not _is_setup_error:
+            from src.domains.runtime.engine.transient_retry import retry_transient_task
+            if retry_transient_task(task_id, exit_code, _error_text):
+                log.info(f"Task {task_id}: transient failure scheduled for retry, "
+                         f"skip fail_task (exit={exit_code})")
+                return
     except Exception as _e:
         log.warning(f"fail_task: transient retry check failed for {task_id}: {_e}")
     # Issue #4412：阻塞类错误（401/403/缺配置）→ 任务终态置 blocked（而非 plain failed），
@@ -9154,6 +9299,27 @@ def reap_stale_runtimes() -> dict:
     except Exception as _sqe:
         log.warning(f"reap_stale_runtimes: _check_stale_queued_tasks failed: {_sqe}")
 
+    # Issue #4814 C：绑定引擎 provider 容量满且等待超阈值的定向任务释放回池
+    # （清 runtime_id，任务保持 queued / 事件保持 pending）。
+    try:
+        _rel = _release_capacity_pinned_tasks()
+        if _rel.get("released"):
+            log.info(f"reap_stale_runtimes: released {_rel['released']} capacity-pinned "
+                     f"task(s) to pool (scanned={_rel.get('scanned')})")
+    except Exception as _rce:
+        log.warning(f"reap_stale_runtimes: _release_capacity_pinned_tasks failed: {_rce}")
+
+    # Issue #4814 B：云引擎 max_concurrent 由 provider max_sandboxes 派生（10min 一次 =
+    # 启动首轮 + 周期存量校正；fail-open，读不到 provider 配置不改动）。
+    # CS7-02（QA 双轨第 9 轮 Required）：不再 `with db_lock:` 包整个 reconcile——
+    # reconcile 内部自管 cursor_for("runtime") 短临界区（批量扫描/逐行写回），
+    # provider 配置读在锁外按 provider 缓存；探活循环不再长期持进程锁。
+    try:
+        from src.domains.runtime.engine.sandbox_capacity import reconcile_cloud_max_concurrent
+        reconcile_cloud_max_concurrent()
+    except Exception as _ce:
+        log.warning(f"reap_stale_runtimes: cloud max_concurrent reconcile failed: {_ce}")
+
     # 引擎绑定真实性同步：离线超阈值（默认 8h）的引擎，真实清理场景绑定 + 审计留痕。
     # 设计文档 docs/weekly-06/engine-binding-truth-sync-design.md §4.2。
     try:
@@ -9458,6 +9624,101 @@ def _check_stale_queued_tasks():
                         repo_key=task_repo or "", task_user_id=task_uid or 0)
     except Exception as e:
         log.warning(f"_check_stale_queued_tasks failed: {e}")
+
+
+# ===== Issue #4814 C：定向任务容量满超时释放回池 =====
+# `runtime_id>0` 的任务（chat / 会话亲和 / 显式绑定）不受认领准入容量闸覆盖——
+# 它们只能被绑定引擎认领。绑定引擎的 provider 容量满且任务已等超过阈值时，
+# 继续钉在该引擎上等于永久排不上队（执行层即便领到也会 throttle）。释放回池
+# （清 runtime_id、pool_agent_type 兜底为 agent_type）让池内任意引擎可认领；
+# 任务仍是 queued、事件仍是 pending，不判 failed。
+try:
+    _CAPACITY_PIN_RELEASE_S = float(
+        os.environ.get("SANDBOX_CAPACITY_PIN_RELEASE_S", "300") or 300)
+except (TypeError, ValueError):
+    # CS3-08（QA 双轨第 9 轮 Suggestion）：坏 env 值（如 "300s"）不得炸模块 import
+    # ——service 是路由/引擎启动依赖。回退默认 300，探活循环照常运转。
+    _CAPACITY_PIN_RELEASE_S = 300.0
+
+
+def _release_capacity_pinned_tasks() -> dict:
+    """把「绑定引擎 provider 容量满 + 等待超阈值」的定向任务释放回池（Issue #4814 C）。
+
+    由末节点探活循环 ``reap_stale_runtimes`` 每轮（约 60s）调用一次。
+    返回 ``{"scanned": N, "released": M}``。
+    """
+    cutoff = (datetime.now(timezone.utc) - timedelta(
+        seconds=max(30.0, float(_CAPACITY_PIN_RELEASE_S)))).isoformat()
+    scanned = 0
+    released = 0
+    # 扫描在 cursor_for("runtime") 短临界区内（Issue #4814 C；CS7-06：SQLite 单连接
+    # 拓扑下无锁批量读线程不安全）；容量判定在锁外，回池写回在 db_lock 临界区内
+    # （SQLite 共享连接下必要且正确），A7「不在锁内做慢工作」的意图不受影响。
+    from src.kernel.db_registry import cursor_for as _cursor_for
+    from src.domains.runtime.engine import sandbox_capacity as _sc
+    try:
+        with _cursor_for("runtime") as c:
+            c.execute(
+                "SELECT t.id, t.runtime_id, COALESCE(t.agent_type,''), "
+                "COALESCE(t.pool_agent_type,''), COALESCE(r.runtime_type,''), "
+                "COALESCE(r.runtime_info,'{}') "
+                "FROM agent_tasks t JOIN agent_runtimes r ON r.id = t.runtime_id "
+                "WHERE t.status='queued' AND t.runtime_id>0 AND t.created_at <= ?",
+                (cutoff,))
+            rows = c.fetchall() or []
+    except Exception as _e:  # noqa: BLE001 - 老库缺列/查询失败不阻塞探活循环
+        log.warning(f"release capacity-pinned tasks: scan failed: {_e}")
+        return {"scanned": 0, "released": 0}
+    decisions = []
+    # CS4-13（QA 双轨第 9 轮 Required）：容量判定按 provider 去重——claim_capacity_block
+    # 每次要跑活跃台账/在途占位/任务/task_id 4+ 条 SQL，同 provider N 个钉住任务不得
+    # N 倍重复查询；同 provider 只判定一次，结果对同 provider 所有任务复用。
+    _block_cache: dict = {}
+    for tid, rid, agent_type, pool_agent_type, rtype, rinfo in rows:
+        scanned += 1
+        _pid = _sc.provider_id_of(rinfo)
+        if str(rtype or "").strip().lower() != "cloud" or not _pid:
+            continue  # 非云引擎/无 provider 锚：claim_capacity_block 恒 fail-open
+        if _pid not in _block_cache:
+            try:
+                _block_cache[_pid] = _sc.claim_capacity_block(rid, rtype, rinfo)
+            except Exception as _e:  # noqa: BLE001 - 判定失败 fail-open，下轮重试
+                log.warning(f"release capacity-pinned tasks: capacity check failed "
+                            f"for provider {_pid}: {_e}")
+                _block_cache[_pid] = (False, "")
+                continue
+        blocked, _detail = _block_cache[_pid]
+        if not blocked:
+            continue
+        # pool_agent_type 为空（历史上是定向任务）→ 用 agent_type 兜底，否则回池后
+        # 无任何 claim 路径能匹配（claim 池兜底要求 pool_agent_type != ''）。
+        decisions.append((tid, rid, pool_agent_type or agent_type or "", _detail))
+    if not decisions:
+        return {"scanned": scanned, "released": 0}
+    with db_lock:
+        c = _rt_db.cursor()
+        for tid, rid, _fill, _detail in decisions:
+            try:
+                c.execute(
+                    "UPDATE agent_tasks SET runtime_id=0, "
+                    "pool_agent_type=CASE WHEN COALESCE(pool_agent_type,'')='' THEN ? "
+                    "ELSE pool_agent_type END, "
+                    "pool_tag=CASE WHEN COALESCE(pool_tag,'')='' THEN ? ELSE pool_tag END, "
+                    "result_text=COALESCE(NULLIF(result_text,''), ?) "
+                    "WHERE id=? AND status='queued' AND runtime_id=?",
+                    (_fill, _fill, f"[released] bound engine {rid} provider capacity full "
+                     f"for >{int(max(30.0, _CAPACITY_PIN_RELEASE_S))}s at "
+                     f"{datetime.now(timezone.utc).isoformat()}; released to pool", tid, rid))
+            except Exception as _e:  # noqa: BLE001 - 单任务写失败继续
+                log.warning(f"release capacity-pinned task {tid}: update failed: {_e}")
+                continue
+            if c.rowcount:
+                released += 1
+                log.info(f"_release_capacity_pinned_tasks: task {tid} released to pool "
+                         f"(engine {rid} provider capacity full: {_detail})")
+        if released:
+            _rt_db.commit()
+    return {"scanned": scanned, "released": released}
 
 
 # ===== Issue #990：任务会话 token 快照同步（自 arch 线移植，2026-11-12）=====

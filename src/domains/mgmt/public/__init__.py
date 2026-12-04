@@ -3749,6 +3749,14 @@ def sandbox_provider_credential_ids(provider_ids) -> dict:
         return {r[0]: (r[1] or 0) for r in c.fetchall()}
 
 
+def sandbox_providers_all() -> list[tuple]:
+    """(id, platform, max_sandboxes) —— 全部启用 Provider（看板展示 active/max）。"""
+    with db_registry.cursor("mgmt") as c:
+        c.execute("SELECT id, platform, max_sandboxes FROM grape_t_sandbox_provider_config "
+                  "WHERE enabled=1")
+        return [tuple(r) for r in c.fetchall()]
+
+
 def sandbox_provider_platform(provider_id: str) -> str:
     """provider 的 platform 键（沙箱杀灭时用来查后端工厂）。"""
     with db_registry.cursor("mgmt") as c:
@@ -3958,12 +3966,53 @@ def sandbox_provider_owned_by(provider_id: str, credential_id: int) -> bool:
         return c.fetchone() is not None
 
 
-def sandbox_provider_max_sandboxes(provider_id: str) -> int:
-    """provider 允许的最大沙箱数（缺行返回 0）。"""
+def sandbox_provider_capacity_config(provider_id: str) -> dict:
+    """provider 容量配置（Issue #4814 唯一口径）：``{max, enabled, configured}``。
+
+    缺行 → ``{"max": 0, "enabled": False, "configured": False}``。认领准入容量闸、
+    容量看板、``active-sandboxes`` 流控接口三处**必须**经本函数取 max/enabled，
+    禁止各自写 `max_sandboxes or 10` / 只取 `enabled=1` 行等分叉口径
+    （缺行在准入侧是 fail-open，不能被观测侧画成「满」或「未配置的 10」）。
+    """
+    pid = str(provider_id or "").strip()
+    if not pid:
+        return {"max": 0, "enabled": False, "configured": False}
     with db_registry.cursor("mgmt") as c:
-        c.execute("SELECT max_sandboxes FROM grape_t_sandbox_provider_config WHERE id=%s", (provider_id,))
+        # 占位符用 ?：mgmt 域无自有 DSN 时 cursor("mgmt") 回落进程主库，SQLite 后端
+        # 是裸 sqlite3 游标（%s 直接 OperationalError → 容量闸读 max 恒 fail-open）；
+        # MySQL 侧由 mysql_compat / _CompatCursor 统一翻译，两拓扑同构。
+        c.execute("SELECT max_sandboxes, enabled FROM grape_t_sandbox_provider_config "
+                  "WHERE id=?", (pid,))
         row = c.fetchone()
-        return int((row or [0])[0] or 0)
+    if not row:
+        return {"max": 0, "enabled": False, "configured": False}
+    return {"max": int((row[0] if row[0] is not None else 0) or 0),
+            "enabled": bool(row[1] if row[1] is not None else 1),
+            "configured": True}
+
+
+def sandbox_provider_max_sandboxes(provider_id: str) -> int:
+    """provider 允许的最大沙箱数（缺行 / 未启用返回 0 → 认领侧 fail-open）。"""
+    cfg = sandbox_provider_capacity_config(provider_id)
+    return int(cfg["max"]) if cfg["enabled"] else 0
+
+
+def sandbox_provider_capacity_rows(provider_ids=None) -> list[tuple]:
+    """容量看板用：(id, platform, max_sandboxes)——enabled provider 行（Issue #4814 D）。
+
+    ``provider_ids`` 为空 → 全量 enabled 行（运营看板）；给了列表 → 只取这些 id
+    （调用方已按凭据/权限圈定范围，本函数不再做归属校验）。
+    """
+    keys = [str(x) for x in (provider_ids or []) if str(x or "").strip()]
+    with db_registry.cursor("mgmt") as c:
+        if keys:
+            ph = ",".join(["?"] * len(keys))
+            c.execute("SELECT id, platform, max_sandboxes FROM grape_t_sandbox_provider_config "
+                      f"WHERE enabled=1 AND id IN ({ph})", tuple(keys))
+        else:
+            c.execute("SELECT id, platform, max_sandboxes FROM grape_t_sandbox_provider_config "
+                      "WHERE enabled=1 ORDER BY platform, id")
+        return [(r[0], r[1] or "", int(r[2] or 0)) for r in (c.fetchall() or [])]
 
 
 def sandbox_template_candidates(engine_like: str) -> list[tuple]:

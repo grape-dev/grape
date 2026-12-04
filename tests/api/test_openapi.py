@@ -279,6 +279,9 @@ EXPECTED_PUBLIC = {
     "obs_alert_rule_threshold": ("post", "/api/obs/alerts/rules/{rule_id}/threshold"),
     "obs_alert_rule_toggle": ("post", "/api/obs/alerts/rules/{rule_id}/toggle"),
     "obs_alert_silence": ("post", "/api/obs/alerts/{event_id}/silence"),
+    # Issue #4888：沙箱资源/建箱观测端点（同期补齐登记缺口）
+    "obs_sandbox_resource": ("get", "/api/obs/sandbox-resource"),
+    "obs_sandbox_setup": ("get", "/api/obs/sandbox-setup"),
     "obs_alert_test_notify": ("post", "/api/obs/alerts/test-notify"),
     "obs_alerts": ("get", "/api/obs/alerts"),
     "obs_events": ("get", "/api/obs/events"),

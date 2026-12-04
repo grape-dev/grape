@@ -72,7 +72,7 @@ run: ## Start the API server (dev mode)
 sync-skills: ## Sync official skills from grape-skills repo
 	bash scripts/sync_skills.sh
 
-lint: ## Basic import/syntax check + undefined-name ratchet (F821) + duplicate-defs gate + F811 ratchet + async-blocking + db_lock external-IO ratchets
+lint: ## Basic import/syntax check + undefined-name ratchet (F821) + duplicate-defs gate + F811 ratchet + async-blocking + db_lock external-IO ratchets + descriptor/manifest drift
 	$(PYTHON) -c "import src.api.main; print('import OK')"
 	$(PYTHON) scripts/check_undefined_names.py
 	$(PYTHON) scripts/check_duplicate_defs.py
@@ -80,6 +80,7 @@ lint: ## Basic import/syntax check + undefined-name ratchet (F821) + duplicate-d
 	$(PYTHON) scripts/check_async_blocking.py
 	$(PYTHON) scripts/check_db_lock_external_io.py
 	$(PYTHON) scripts/engine_descriptor_drift.py
+	$(PYTHON) scripts/sandbox_manifest_drift.py
 	$(PYTHON) scripts/check_frontend_syntax_target.py
 
 clean: ## Remove build artifacts and caches

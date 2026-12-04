@@ -13866,6 +13866,26 @@ register_migration(
 )
 
 
+# ===== Issue #4888：agent_tasks.failure_category 补列 =====
+# 健康分聚合需区分「沙箱平台限流/资源耗尽」与「引擎自身失败」；历史污染行（17953/
+# 17954）按 events.failure_info 结构化证据一次性订正后打类别，聚合据此排除。
+# 版本号 202611280005：rebase 到 weekly-13-sandbox 尖端后核对，基线已占
+# 202611280001..004 与 202611270005（feedback-issue-dedupe-quota，同 PR 内另一
+# 取号曾误判其占 005），按 AGENTS.md 取号口径顺延到基线最大号 +1。
+from src.domains.runtime.migrations.agent_tasks_failure_category import (  # noqa: E402
+    add_agent_tasks_failure_category as _fn_agent_tasks_failure_category,
+    verify_agent_tasks_failure_category as _post_agent_tasks_failure_category,
+)
+
+register_migration(
+    version="202611280005",
+    name="issue4888-agent-tasks-failure-category",
+    kind="safe",
+    domains=("runtime",),
+    fn=_fn_agent_tasks_failure_category,
+    post_check=_post_agent_tasks_failure_category,
+)
+
 # ===== Issue #4446：跨单放行审计表（发布前一致性断言的显式开关）=====
 # `allow_cross_issue` 打通后，跨单写入必须可追溯；审计表归 runtime（读写同在
 # src/domains/runtime/vcs/release_guard.py），SQL 住属主域 migrations。
@@ -14058,6 +14078,30 @@ register_migration(
     domains=("runtime",),
     fn=_fn_model_alignment_columns,
     post_check=_post_model_alignment_columns,
+)
+
+# ===== Issue #4814 B：agent_runtimes.max_concurrent 派生来源列 =====
+# 云引擎 max_concurrent 由 provider max_sandboxes 派生，但原实现不记录「谁写的」：
+# 收敛到 1 后 provider 调回 5，引擎仍永久锁在 1（无从区分人工配的 1 与系统改的 1）。
+# 补 max_concurrent_source（manual/derived/''）+ max_concurrent_base（派生前基线）两列，
+# 让 provider 扩容时能按 min(base, provider_max) 回弹。存量行默认 '' = manual = 不动。
+# 版本号 202611280006：rebase 到 weekly-13-sandbox 尖端后核对，基线已占
+# 202611270001..008 与 202611280001..004（原定 202611270005 已被 feedback-issue-dedupe-quota
+# 占用，同号异名会被判「已执行」永久跳过、DDL 永不执行——#3759 取号口径）。
+# 2026-12-02 改号 005→006：#4888 agent-tasks-failure-category 已先注册 202611280005
+# （本 PR 两 commit 各自核对时对方尚未在场），实测启动报撞号 ERROR、issue4814 被判
+# 已执行永久跳过——全新环境两列不会建，容量门禁断链（8090 实测记录）。
+from src.domains.runtime.migrations.max_concurrent_source_columns import (  # noqa: E402
+    add_max_concurrent_source_columns as _fn_max_concurrent_source_columns,
+    verify_max_concurrent_source_columns as _post_max_concurrent_source_columns,
+)
+register_migration(
+    version="202611280006",
+    name="issue4814-max-concurrent-source-columns",
+    kind="safe",
+    domains=("runtime",),
+    fn=_fn_max_concurrent_source_columns,
+    post_check=_post_max_concurrent_source_columns,
 )
 
 # ===== 埋点收数（grape-track）：insight 域 7 张表补建 =====

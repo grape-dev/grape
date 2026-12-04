@@ -17,7 +17,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
+      # fetch-depth: 0：issue #5326 footer 漂移 lint 需要完整历史（见下方 step）
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -712,6 +715,39 @@ jobs:
         run: |
           python -m pytest -q tests/api/test_session_repo_scope.py \
                             tests/api/test_session_repo_scope_integration.py
+
+      - name: "Sandbox manifest contract / drift / route guard regression (issue #5124)"
+        # QA 复审 Required：桶 1 新增 24 例 pytest（MANIFEST 契约、drift 脚本、
+        # 端点能力前置闸、读写划线路由不变式）与 3 例 JS 用例此前只在本地跑过，
+        # 未接入 CI 白名单，合入后守卫回潮只能靠人工 make test 发现。
+        # 本 job 已有大量 pytest / node step 入口，本组命令与 PR 描述「测试」段
+        # 同一，PR 上可直接复算用例数。
+        run: |
+          python -m pytest -q tests/sandbox_contract \
+                            tests/runtime/test_sandbox_manifest_drift.py \
+                            tests/runtime/test_sandbox_endpoint_capability_gate.py \
+                            tests/runtime/test_sandbox_write_route_invariants.py
+      - name: "Sandbox platform buttons manifest regression (issue #5124)"
+        # 同上：前端平台按钮从 MANIFEST 派生，回到硬编码即红；此前无 CI 入口。
+        run: node tests/js/test_sandbox_platform_buttons_manifest.js
+
+      - name: "OpenAPI contract footer ancestry drift lint (issue #5326)"
+        # 双轨第 15 轮 Required：footer 守卫此前未接入 CI，rebase 复发三次
+        # （round-10/11/12）都靠人工发现。测试断言三份契约工件（shipped 副本 /
+        # 契约基线 / 发布对账基线）的来源 sha 在 HEAD 祖先链上——需完整历史，
+        # 故 checkout 显式 fetch-depth: 0（浅克隆里祖先 sha 不可解析会假红）。
+        run: |
+          python -m pytest -q tests/contracts/test_issue_5326_openapi_footer_drift.py
+
+      - name: "Cloud sandbox error frame empty payload regression (issue #4802)"
+        # PR #2744 复审 Required：本单新增回归套件此前只在本地跑过——本 job 逐文件列举
+        # pytest step、无全量兜底，合入后「空载荷 error 帧不再被真值判据吞成 no done event」
+        # 「收到 error 帧即失败」「None/空容器归因 empty_payload」「对外 raw frame/stderr
+        # 先脱敏」「空帧按 engine/error_code 计数」五条不变量被改坏都不会变红。
+        # 与 PR 描述「测试」段同一命令，PR 上可直接复算用例数。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_4802_error_frame_empty_payload.py
+
   frontend-browser-baseline:
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -957,3 +993,13 @@ jobs:
                             tests/api/test_deploy_preflight.py \
                             tests/test_deploy_preflight_upstream.py \
                             tests/api/test_issue_3508_scene_engine_health.py
+      - name: "Sandbox capacity/throttling guards (issues #4814 / #4888, PR #2794)"
+        # PR #2794（QA 双轨 CS8）：#4814/#4888 引入的守卫套件此前只在本地跑，
+        # 无 CI 入口——迁移 renumber 守卫、容量认领/拒绝窗口口径、跨组织 provider
+        # 收窄、限流回队分类任一回归都会静默。与 PR 描述「测试」段同一组命令。
+        run: |
+          python -m pytest -q tests/api/test_issue_4814_renumber_no_stale_version.py \
+                            tests/runtime/test_issue_4814_sandbox_capacity_claim.py \
+                            tests/runtime/test_issue_4888_sandbox_resource.py \
+                            tests/runtime/test_issue_4846_no_progress_attribution.py \
+                            tests/insight/test_issue_4888_provider_org_scoping.py

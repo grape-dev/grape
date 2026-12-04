@@ -3334,6 +3334,24 @@ def _peek_requeue_row(task_id, started_at):
     return row
 
 
+def _last_runtime_id_from_errors(errs) -> int:
+    """Issue #4846：从 errors 诊断槽解析「最后执行引擎」（last_runtime_id 键）。
+
+    `_requeue_no_progress` 归零 runtime_id 前把原值写入该键；重派后未被再认领时
+    该值是任务唯一可靠的引擎归属（收口回填与失败指标上报都从这取）。
+    """
+    for e in reversed(errs or []):
+        if isinstance(e, dict):
+            v = e.get("last_runtime_id")
+            try:
+                v = int(v)
+            except (TypeError, ValueError):
+                continue
+            if v > 0:
+                return v
+    return 0
+
+
 def _requeue_no_progress(task_id, started_at, diagnostic, exec_mode: str = "") -> bool:
     """Issue #2793：原子回炉一次假死任务（仅当仍是同一 running 执行）。
 
@@ -3408,7 +3426,14 @@ def _requeue_no_progress(task_id, started_at, diagnostic, exec_mode: str = "") -
              _repo_key, _issue_id, _skill, _skill_id, _skill_files, _cwd,
              _env_extra) = row
             errs = parse_task_errors(_errors)
-            errs.append(diagnostic)
+            # Issue #4846：归零 runtime_id 前保留「最后执行引擎」到 errors 诊断槽
+            # （last_runtime_id 键）——重派复位惯例不变（避免旧执行信号污染），
+            # 但重派后未被再认领、sweeper 收口时，凭据/设备聚合与失败指标仍可
+            # 按该引擎归属，任务不再从统计口径中消失。原值为 0（从未被认领）时
+            # 沿用前一轮诊断槽里的旧值，多轮重派不丢归属。
+            _rq_entry = dict(diagnostic)
+            _rq_entry["last_runtime_id"] = int(_rt_id or 0) or _last_runtime_id_from_errors(errs)
+            errs.append(_rq_entry)
             _tag = _pool_tag or (_agent_type or "")
             _pool_type = _pool_agent_type or (_agent_type or "")
             # Issue #3635：回炉到 queued 同步刷新 900s 硬窗口计时基线。
@@ -3624,6 +3649,10 @@ def _finalize_no_progress(task_id, started_at, diagnostic) -> bool:
             _raw_errors, _runtime_id = row
             errs = parse_task_errors(_raw_errors)
             errs.append(dict(diagnostic))
+            # Issue #4846：收口归属 = 当前 runtime_id（仍在引擎上执行时）优先，
+            # 否则回退重派时保留在 errors 诊断槽的 last_runtime_id——重派归零后
+            # 未被再认领的任务据此回填，凭据/设备两聚合视图可见、失败指标归因非 0。
+            _last_rid = int(_runtime_id or 0) or _last_runtime_id_from_errors(errs)
     except Exception as e:
         log.warning(f"no_progress: finalize task {task_id} read failed: {e}")
         return False
@@ -3670,9 +3699,24 @@ def _finalize_no_progress(task_id, started_at, diagnostic) -> bool:
             _err_text = (f"NO_PROGRESS({_reason}): silent {diagnostic.get('silent_sec')}s >= "
                          f"threshold {diagnostic.get('threshold')}s")
     _fail_exec_for_agent_task(task_id, _err_text, error_code="NO_PROGRESS")
+    # Issue #4846：收口成功后回填「最后执行引擎」到任务行——只补 runtime_id=0
+    # 的 failed 行，不改正常 claim 路径语义；update_task_status 的 busy 槽释放在
+    # 终态写入时已按当时 runtime_id 完成（重派路径已在回炉时释放过槽位），这里
+    # 仅为聚合读口与指标补归属。
+    if _last_rid and not int(_runtime_id or 0):
+        try:
+            with db_lock:
+                db.cursor().execute(
+                    "UPDATE agent_tasks SET runtime_id=? WHERE id=? "
+                    "AND status='failed' AND COALESCE(runtime_id,0)=0",
+                    (_last_rid, task_id))
+                db.commit()
+        except Exception as _be:
+            log.warning(f"no_progress: backfill last_runtime_id task={task_id} "
+                        f"rid={_last_rid} failed: {_be}")
     try:
         from src.domains.insight.public import record_task_failed
-        record_task_failed(str(task_id), "autopilot", _runtime_id, "no_progress")
+        record_task_failed(str(task_id), "autopilot", _last_rid, "no_progress")
     except Exception as _me:
         log.debug(f"no_progress: record_task_failed metric failed: {_me}")
     return True

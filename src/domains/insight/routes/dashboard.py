@@ -1032,6 +1032,12 @@ def get_ops_overview(repo: str = "", user: dict = Depends(require_org_member)):
                 _m = _rt.get("mode") or "unknown"
                 runtime_by_mode[_m] = runtime_by_mode.get(_m, 0) + 1
 
+        # --- provider 沙箱容量（Issue #4814 D）---
+        # Issue #4888 审查 F1（A9，2026-12-02）：原 sandbox_providers 段对任意登录
+        # 用户可见且前端零消费者（Vue 无渲染点），属越权暴露面——按运维视角收窄
+        # 移除；容量排障走 admin 管理接口（provider-configs / capacity snapshot）。
+        # 拒绝次数走 Prometheus grape_claim_rejected_total{reason="sandbox_capacity"}。
+
         # --- 今日任务统计（UTC 日期前缀匹配 created_at ISO 时间戳）---
         today_prefix = datetime.now(timezone.utc).strftime("%Y-%m-%d")
         today_stats = {"created": 0, "completed": 0, "failed": 0}
@@ -1061,6 +1067,8 @@ def get_ops_overview(repo: str = "", user: dict = Depends(require_org_member)):
             "offline": runtimes_total - runtimes_online,
             "by_mode": runtime_by_mode,
             "list": runtime_list,
+            # Issue #4888 审查 F1：原 sandbox_providers 段已移除（越权暴露面，
+            # 前端零消费者）；响应键不再下发，前端无渲染点故零破坏。
         },
         "workers": {
             "total": worker_total,

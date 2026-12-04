@@ -37,6 +37,12 @@ from decimal import Decimal
 from src.kernel.config import log
 from src.kernel.lock_instrument import lock_owner
 from src.domains.runtime.engine.finish_reason import counts_as_success
+# Issue #4888 / PR #2481 复审（Nit）：沙箱平台 probe 证据口径的单一来源。
+# sandbox_resource 模块级只依赖 kernel.config（对 health_scorer 的引用在函数内惰性
+# 导入），因此这里方向不构成模块级环（check-arch R5）。
+from src.domains.runtime.engine.sandbox_resource import (
+    PROBE_EVIDENCE_TTL_SECONDS as PROBE_EVIDENCE_TTL_SECONDS_SHARED,
+)
 
 # ===== 配置（可环境变量调优）=====
 
@@ -304,12 +310,22 @@ def _snapshot_task_rows(runtime_id: int, window: str) -> tuple[list, str]:
                 c = _db().cursor()
                 # Issue #4902：补 exit_code + timeout_failed 口径——
                 # completed 但非零退出 / 超时均不得计为成功（否则静默挂起引擎仍健康）。
-                c.execute(
-                    "SELECT status, completed_at, exit_code FROM agent_tasks "
-                    "WHERE runtime_id=? AND created_at >= ? "
-                    "AND status IN ('completed','failed','cancelled','timeout_failed') "
-                    "ORDER BY completed_at DESC",
-                    (runtime_id, window))
+                # Issue #4888：failure_category 参与聚合，sandbox_resource（平台限流/资源
+                # 耗尽）不计入引擎失败。旧库未迁移缺该列时回退（category 视为空）。
+                try:
+                    c.execute(
+                        "SELECT status, completed_at, exit_code, failure_category FROM agent_tasks "
+                        "WHERE runtime_id=? AND created_at >= ? "
+                        "AND status IN ('completed','failed','cancelled','timeout_failed') "
+                        "ORDER BY completed_at DESC",
+                        (runtime_id, window))
+                except Exception:
+                    c.execute(
+                        "SELECT status, completed_at, exit_code FROM agent_tasks "
+                        "WHERE runtime_id=? AND created_at >= ? "
+                        "AND status IN ('completed','failed','cancelled','timeout_failed') "
+                        "ORDER BY completed_at DESC",
+                        (runtime_id, window))
                 rows = list(c.fetchall() or [])
                 c.execute(
                     "SELECT status FROM agent_tasks "
@@ -332,7 +348,7 @@ def _aggregate_task_rows(rows: list, decay: str, last_status: str = "") -> dict:
     - consecutive_failures 从最近一条终态倒序，遇到非 failed 即停；最近失败
       已滚出衰减窗口 → 清零（Issue #498 自愈）。
     """
-    total = len(rows)
+    total = 0
     failed = 0
     completed = 0
     failed_effective = 0
@@ -348,9 +364,18 @@ def _aggregate_task_rows(rows: list, decay: str, last_status: str = "") -> dict:
             return not counts_as_success(status=st_row, exit_code=exit_row)
         return False
 
+    _rows = []
     for raw in rows:
         st, comp_at = raw[0], raw[1]
         exit_row = raw[2] if len(raw) > 2 else None
+        # Issue #4888：failure_category 参与聚合；旧库缺列时 len(raw) <= 3，category 视为空。
+        category = str(raw[3] or "") if len(raw) > 3 else ""
+        _rows.append((st, comp_at, exit_row, category))
+        if category == "sandbox_resource":
+            # 沙箱平台限流/资源耗尽不是引擎失败——不参与 total/failed/连败统计
+            # （平台恢复后健康分立即回升，不占用失败预算）。
+            continue
+        total += 1
         if _is_failed(st, exit_row):
             failed += 1
             if comp_at and comp_at >= decay:
@@ -358,12 +383,13 @@ def _aggregate_task_rows(rows: list, decay: str, last_status: str = "") -> dict:
         elif st == "completed":
             completed += 1
     # rows 已按 completed_at DESC 排序：连续失败统计到第一个非失败为止
-    # （与原 SQL `ORDER BY completed_at DESC LIMIT 50` 口径一致，最多看 50 条）
-    for idx, raw in enumerate(rows):
+    # （与原 SQL `ORDER BY completed_at DESC LIMIT 50` 口径一致，最多看 50 条）。
+    # sandbox_resource 行透明跳过（不打断连败链，也不增加连败计数）。
+    for idx, (st, comp_at, exit_row, category) in enumerate(_rows):
         if idx >= 50:
             break
-        st, comp_at = raw[0], raw[1]
-        exit_row = raw[2] if len(raw) > 2 else None
+        if category == "sandbox_resource":
+            continue
         if _is_failed(st, exit_row):
             if not last_failure_at and comp_at:
                 last_failure_at = comp_at
@@ -507,21 +533,47 @@ def _derive_health_flag(data: dict) -> dict:
     return {"health_abnormal": False, "health_reason": ""}
 
 
-def _local_probe_streak(runtime_id: int) -> int:
-    """该引擎连续探测成功次数（agent_runtimes.probe_ok_streak）。
+# Issue #4888：云端沙箱引擎的 probe 证据来自「心跳 + 模板探测成功」。模板探测结果由
+# sandbox-provider-report 写入 agent_runtimes.probe_last/probe_ok_streak；本函数额外
+# 要求该证据在 TTL 内新鲜，平台恢复后 10 分钟窗口内即可消除异常，而非等 72h 衰减。
+# PR #2481 复审（Nit）：TTL 的 env 读取由 sandbox_resource 单一入口给出，这里只引用
+# 常量——cloud_worker 的证据刷新节拍与这里的判定必须同源，否则两处各读一份 env 会漂移。
+_PROBE_EVIDENCE_TTL_SECONDS = PROBE_EVIDENCE_TTL_SECONDS_SHARED
 
-    用作「引擎本身可用」的独立证据：CLI 能起、版本答得出。连败清零点由它触发，
-    避免「判不健康 → 拒领 → 永远拿不到任务 → 永远无法成功清零」的死结。
+
+def _probe_evidence_streak(runtime_id: int) -> int:
+    """可用作「引擎本身可用」独立证据的连续探测次数。
+
+    - 本机直连引擎（credential_id=0）：沿用 probe_ok_streak（local probe 维护）；
+    - 云端沙箱引擎（credential_id>0）：要求 probe_last 在 TTL 内——心跳正常不代表沙箱
+      能建能跑，模板探测成功（建箱 + 引擎 --version）才是可执行证据。
     """
     try:
-        from src.kernel.session_manager import db, db_lock
-        with db_lock:
-            _row = db.cursor().execute(
-                "SELECT COALESCE(probe_ok_streak,0) FROM agent_runtimes WHERE id=?",
-                (runtime_id,)).fetchone()
-        return int(_row[0] or 0) if _row else 0
-    except Exception as _e:
-        log.debug(f"health: read probe_ok_streak failed for {runtime_id}: {_e}")
+        from src.domains.runtime.engine.health import parse_dt
+        from src.kernel.db_registry import cursor_for
+        with cursor_for("runtime") as c:
+            row = c.execute(
+                "SELECT COALESCE(probe_ok_streak,0), probe_last, credential_id "
+                "FROM agent_runtimes WHERE id=?", (runtime_id,)).fetchone()
+        if not row:
+            return 0
+        streak = int(row[0] or 0)
+        if streak < 1:
+            return 0
+        try:
+            credential_id = int(row[2] or 0)
+        except (TypeError, ValueError):
+            credential_id = 0
+        if credential_id == 0:
+            return streak
+        last = parse_dt(row[1]) if row[1] else None
+        if last is None:
+            return 0
+        if (time.time() - last) <= _PROBE_EVIDENCE_TTL_SECONDS:
+            return streak
+        return 0
+    except Exception as e:  # noqa: BLE001 - 证据读取失败按无证据处理
+        log.debug(f"health: read probe evidence failed for {runtime_id}: {e}")
         return 0
 
 
@@ -555,9 +607,10 @@ def _compute_and_persist(runtime_id: int) -> dict:
     # 自锁解除：consecutive_failures 是任务层面的连败，惩罚 + 拒领组合起来会形成死结 ——
     # 引擎因数次失败被判 unhealthy → claim 拒绝它 → 它永远拿不到任务 → 永远无法"成功一次"
     # 来清零连败。本机探测（probe）成功是引擎可用性的独立强证据：CLI 起得来、版本答得出。
-    # 因此 probe_ok_streak >= 2 时把任务连败按 0 计（原始值仍保留在返回字段里可观测）。
+    # 因此 probe 证据 >= 1 即把任务连败按 0 计（原始值仍保留在返回字段里可观测）。
+    # Issue #4888：云端引擎要求模板探测证据新鲜（见 _probe_evidence_streak）。
     try:
-        _probe_streak = _local_probe_streak(runtime_id)
+        _probe_streak = _probe_evidence_streak(runtime_id)
         if _probe_streak >= 1 and int(stats.get("consecutive_failures") or 0) > 0:
             _orig = int(stats.get("consecutive_failures") or 0)
             stats["consecutive_failures"] = 0

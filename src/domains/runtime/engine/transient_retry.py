@@ -52,6 +52,12 @@ TRANSIENT_PATTERNS = [
     r"|\b429\b[\s\S]{0,30}(?:slow\s*down|rate\s*limit|too\s*many\s*requests|throttl|retry)",
     r"temporarily\s*unavailable|please\s*retry|retryable",
     r"iam\s*(token|auth|service|error|fail|refresh)|token\s*refresh|认证中心|鉴权中心",
+    # Issue #4888：沙箱平台限流/资源不足（130597 是 CubeMaster 实证资源码）。
+    # 结构化沙箱资源分类在 fail_task 更早的 sandbox_resource 钩子已优先处理；这里补齐
+    # 三重兜底，保证同一类错误在其它调用路径也能命中瞬时分派。
+    r"(?:sandbox|云沙箱|cube(?:master)?|process\s*kill(?:ed)?)[\s\S]{0,60}throttl(?:e|ed|ing)"
+    r"|throttl(?:e|ed|ing)[\s\S]{0,60}(?:sandbox|云沙箱|cube(?:master)?)"
+    r"|no\s*more\s*resource|\b130597\b",
 ]
 _TRANSIENT_RE = re.compile("|".join(TRANSIENT_PATTERNS), re.I)
 
@@ -608,6 +614,11 @@ def retry_transient_task(task_id, exit_code, error_text: str, has_output: bool =
         if not row:
             return False
         status, attempts, _stored_errors, event_seq = row
+        # Issue #4888：任务已被沙箱资源/容量路径回队时，迟到的失败上报视为「已处理」，
+        # 由调用方跳过判死；不得再排一次重试（避免重复回队/代次漂移）。
+        if status == "queued":
+            log.info(f"transient_retry: task {task_id} already queued, treat as requeued")
+            return True
         if status != "running":
             return False
     except Exception as e:
