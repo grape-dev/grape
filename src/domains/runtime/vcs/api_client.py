@@ -922,10 +922,19 @@ class VcsApiClient:
         """回写 Issue 正文（Issue #5347：附件由 pending/ 归档后修正正文链接）。
 
         形态按平台卡派生（与 ``create_issue`` / ``add_issue_labels`` 同口径）：
-        - GitLab → ``PUT /issues/{n}`` + ``description``；
-        - Gitee 系 v5（``issue_update_owner_path``）→ ``PATCH /repos/{owner}/issues/{n}``，
-          body 带 ``repo``，``title`` 由调用方传入（缺省回取当前标题）；
-        - GitHub 系 → ``PATCH /repos/{o}/{r}/issues/{n}`` + ``body``。
+        - GitLab → ``PUT /issues/{n}`` + ``description``（``title`` 可选）；
+        - Gitee 系 v5（``issue_write_form=owner_param``）→ ``PATCH /repos/{owner}/issues/{n}``
+          只认 form（JSON 会 400 "body不能为空"），body 必带 ``repo`` 与 ``title``；title
+          缺省回取，回取不可用时**不**发写请求——v5 空 ``title`` 会当覆盖值清空标题
+          （D41/S61 实弹观测，``close_issue`` 同款早退）；
+        - GitCode v5（``issue_update_owner_path``）→ ``PATCH /repos/{owner}/issues/{n}``
+          + JSON，body 带 ``repo``（``issue_body_repo_bare`` 决定裸仓名/全名）与
+          ``title``（缺省回取，取不到则省略）；
+        - 其余 → ``PATCH /repos/{o}/{r}/issues/{n}`` + ``body``。
+
+        QA 第 5 轮 P0-1：同类内曾有双定义（本 #5347 版被后置 D41/S61 版遮蔽），
+        运行时绑定后者 → 调用方传 ``title=`` 抛 ``TypeError`` 被外层 ``except`` 吞掉，
+        #5347 正文回写从不执行。已合并为单一实现（两版语义并集）。
         """
         card = self._platform_card()
         if card is None:
@@ -937,27 +946,39 @@ class VcsApiClient:
                 data["title"] = _title
             _resp = self._request("PUT", self._generic_path("", f"/issues/{issue_number}"),
                                   data, timeout=timeout)
+        elif getattr(card, "issue_write_form", "repo_path") == "owner_param":
+            # Gitee v5 form 早退（D41/S61）：owner 级端点必带 repo+title，
+            # title 不可用宁可不改正文也不能清空标题。
+            if not _title:
+                _info = self.get_issue(issue_number, timeout=timeout)
+                _title = str(_info.get("title") or "").strip() if isinstance(_info, dict) else ""
+                if not isinstance(_info, dict) or "error" in _info or not _title:
+                    detail = str(_info)[:200] if not isinstance(_info, dict) or "error" in _info \
+                        else "empty title"
+                    log.warning(f"VcsApiClient.update_issue_body: title unavailable "
+                                f"({self.provider}/{self.owner}/{self.repo}#{issue_number}): {detail}")
+                    return {"error": "issue_title_unavailable", "detail": detail}
+            _resp = self._request("PATCH", f"/repos/{self.owner}/issues/{issue_number}",
+                                  {"body": body, "repo": self.repo, "title": _title},
+                                  form=True, timeout=timeout)
+        elif self._ability("issue_update_owner_path"):
+            data = {"body": body,
+                    "repo": (self.repo if self._ability("issue_body_repo_bare")
+                             else f"{self.owner}/{self.repo}")}
+            if not _title:
+                cur = self.get_issue(issue_number, timeout=timeout)
+                if isinstance(cur, dict) and "error" not in cur:
+                    _title = str(cur.get("title") or "").strip()
+            if _title:
+                data["title"] = _title
+            _resp = self._request(
+                "PATCH", f"/repos/{self.owner}/issues/{issue_number}", data,
+                timeout=timeout)
         else:
-            data = {"body": body}
-            if self._ability("issue_update_owner_path"):
-                data["repo"] = (self.repo if self._ability("issue_body_repo_bare")
-                                else f"{self.owner}/{self.repo}")
-                if not _title:
-                    cur = self.get_issue(issue_number, timeout=timeout)
-                    if isinstance(cur, dict) and "error" not in cur:
-                        _title = str(cur.get("title") or "").strip()
-                if _title:
-                    data["title"] = _title
-                _resp = self._request(
-                    "PATCH", f"/repos/{self.owner}/issues/{issue_number}", data,
-                    form=getattr(card, "issue_write_form", "repo_path") == "owner_param",
-                    timeout=timeout)
-            else:
-                _resp = self._request(
-                    "PATCH", self._generic_path(
-                        f"/repos/{self.owner}/{self.repo}/issues/{issue_number}",
-                        f"/issues/{issue_number}"),
-                    data, timeout=timeout)
+            _resp = self._request(
+                "PATCH", self._generic_path(
+                    f"/repos/{self.owner}/{self.repo}/issues/{issue_number}",
+                    f"/issues/{issue_number}"), {"body": body}, timeout=timeout)
         if isinstance(_resp, dict) and "error" not in _resp:
             # Issue #453：正文修改台账记 issue_edit（与 _patch_issue_body 同口径），
             # 编辑回声按正文指纹对账；记 issue_meta 会漏对账。
@@ -1009,43 +1030,6 @@ class VcsApiClient:
         if isinstance(_resp, dict) and "error" not in _resp:
             self._ledger("issue_close", issue_number, issue_number)
         return _resp
-
-    # === Issue 正文写（多任务模式 marker）===
-
-    def update_issue_body(self, issue_number: int, body: str, timeout: int = 30) -> dict:
-        """改写 Issue 正文（D41/S61：写端点形态按平台卡派生）。
-
-        Gitee 系 v5 实弹观测（``issue_write_form=owner_param``）：``PATCH
-        /repos/{owner}/issues/{n}`` 只认 ``x-www-form-urlencoded``（JSON body 会 400
-        "body不能为空"，同 ``_post_gitcode_issue`` 建单观测），且 owner 级端点必须带
-        ``repo`` 与 ``title``（title 回取，与 ``close_issue`` 同款）。
-
-        GitHub / GitCode（repo_path + JSON）与 GitLab（``description``）形态保持既有语义。
-        title 回取失败（``get_issue`` 返回 error dict / 非 dict / 空标题）时**不**发写请求：
-        Gitee v5 会把空 ``title`` 当覆盖值，宁可不改正文也不能清空标题（``add_issue_labels``
-        对 issue_read_failed 即同口径）。
-        """
-        card = self._platform_card()
-        if card is None:
-            return self._unsupported()
-        if self._dialect_is_gitlab():
-            return self._request("PUT", self._generic_path("", f"/issues/{issue_number}"),
-                                 {"description": body}, timeout=timeout)
-        if getattr(card, "issue_write_form", "repo_path") == "owner_param":
-            _info = self.get_issue(issue_number, timeout=timeout)
-            _title = str(_info.get("title") or "").strip() if isinstance(_info, dict) else ""
-            if not isinstance(_info, dict) or "error" in _info or not _title:
-                detail = str(_info)[:200] if not isinstance(_info, dict) or "error" in _info \
-                    else "empty title"
-                log.warning(f"VcsApiClient.update_issue_body: title unavailable "
-                            f"({self.provider}/{self.owner}/{self.repo}#{issue_number}): {detail}")
-                return {"error": "issue_title_unavailable", "detail": detail}
-            return self._request("PATCH", f"/repos/{self.owner}/issues/{issue_number}",
-                                 {"body": body, "repo": self.repo, "title": _title},
-                                 form=True, timeout=timeout)
-        return self._request("PATCH", self._generic_path(
-            f"/repos/{self.owner}/{self.repo}/issues/{issue_number}",
-            f"/issues/{issue_number}"), {"body": body}, timeout=timeout)
 
     # === Issue 查重（D36/S56 端口方法）===
 
