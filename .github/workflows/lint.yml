@@ -30,6 +30,13 @@ jobs:
           pip install -e ".[all,dev]"
       - name: make lint (import / F821 / duplicate-defs / F811 / async-blocking)
         run: make lint
+      - name: Issue #5993 C-tier machine gates regression (pytest)
+        # QA 复审 Critical：三套 scripts 门禁用例此前未进 CI 白名单，门禁脚本改坏
+        # （SQL 列槽位错位、缺省只审 HEAD~1、main() 不接 argv）PR 仍会绿。
+        run: |
+          python -m pytest -q tests/scripts/test_check_change_size.py \
+                            tests/scripts/test_check_metric_collectable.py \
+                            tests/scripts/test_check_secrets_sql_literals.py
       - name: Worktree session refs and stale registration regression
         # Session gitdir object visibility, stale worktree registration, and
         # missing baseline refs otherwise surface only on worker hosts.

@@ -184,10 +184,13 @@ def fetch_source_repo_snapshot(source_repo: str, branch: str = "",
     if not owner or not repo or "/" in repo:
         return {"ok": False, "error": f"无效的来源仓库标识: {source_repo!r}"}
     from src.domains.mgmt.vcs import capabilities as _vcs_caps
-    if not _vcs_caps.can_fetch_archive(provider):
-        return {"ok": False, "unsupported": True,
-                "error": _vcs_caps.unsupported_message(provider)}
     try:
+        # 能力位判定与归档读取放在同一 try（Issue #5993 QA Critical）：卡损坏/
+        # 装载失败时 capability 本身可能抛异常，必须降级为 unverified 告警，
+        # 不能让上传链路拿到 500。
+        if not _vcs_caps.can_fetch_archive(provider):
+            return {"ok": False, "unsupported": True,
+                    "error": _vcs_caps.unsupported_message(provider)}
         token = _platform_repo_token(repo_key) if use_platform_credentials else ""
         declared_branch = (branch or "").strip()
         snapshot = _vcs_caps.fetch_archive(provider, owner, repo, declared_branch, token)

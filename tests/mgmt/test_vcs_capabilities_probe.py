@@ -60,6 +60,30 @@ def test_github_fetch_archive_uses_immutable_head(monkeypatch):
     assert seen["archive"] == ("o", "r", "sha2", "tok")
 
 
+def test_unknown_provider_capabilities_fail_closed():
+    """Issue #5993 QA Critical：未知平台不得落 GitCode 兜底拿到能力位。"""
+    for name in ("gitea", "gitlab-corp", "", "unknown-vcs"):
+        assert caps.can_fetch_archive(name) is False
+        assert caps.can_probe_permission(name) is False
+
+
+def test_unknown_provider_snapshot_is_explicit_unsupported():
+    out = source_consistency.fetch_source_repo_snapshot("gitea:owner/repo")
+    assert out["ok"] is False
+    assert out.get("unsupported") is True
+
+
+def test_capability_probe_exception_degrades_not_raises(monkeypatch):
+    """能力位抛异常（卡损坏/装载失败）也必须 unverified 降级，不得 500。"""
+    def _boom(provider):
+        raise RuntimeError("platform card broken")
+
+    monkeypatch.setattr(caps, "can_fetch_archive", _boom)
+    out = source_consistency.fetch_source_repo_snapshot("gitcode:owner/repo")
+    assert out["ok"] is False
+    assert "platform card broken" in out["error"]
+
+
 def test_source_snapshot_gitee_returns_unsupported_not_generic_error():
     out = source_consistency.fetch_source_repo_snapshot("gitee:owner/repo")
     assert out["ok"] is False

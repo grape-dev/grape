@@ -88,7 +88,10 @@ lint: ## Basic import/syntax check + undefined-name ratchet (F821) + duplicate-d
 	$(TEST_PYTHON) -m pytest -q tests/mgmt/test_no_binary_platform_dispatch.py \
 		tests/mgmt/test_provider_neutral_callsites.py \
 		tests/mgmt/test_webhook_single_source.py \
-		tests/mgmt/test_vcs_capabilities_probe.py
+		tests/mgmt/test_vcs_capabilities_probe.py \
+		tests/scripts/test_check_change_size.py \
+		tests/scripts/test_check_metric_collectable.py \
+		tests/scripts/test_check_secrets_sql_literals.py
 
 clean: ## Remove build artifacts and caches
 	rm -rf build/ dist/ *.egg-info src/*.egg-info

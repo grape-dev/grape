@@ -83,34 +83,59 @@ def _git(*args: str) -> str:
     return proc.stdout
 
 
+def _ref_exists(ref: str) -> bool:
+    return bool(_git("rev-parse", "--verify", "--quiet", ref).strip())
+
+
+def _default_base() -> str:
+    """解析可审计的默认基线（Issue #5993 QA Required）。
+
+    优先 ``GRAPE_PR_DIFF``，其次 ``GRAPE_WORK_BRANCH`` / CI 的 ``GITHUB_BASE_REF``，
+    最后 origin/HEAD。解析不到返回空串——由 ``collect`` 显式报错，禁止静默回退
+    ``HEAD~1``（只会审最后一个提交，PR 全量超限被漏掉）。
+    """
+    explicit = (os.environ.get("GRAPE_PR_DIFF") or "").strip()
+    if explicit:
+        return explicit
+    for env in ("GRAPE_WORK_BRANCH", "GITHUB_BASE_REF"):
+        name = (os.environ.get(env) or "").strip()
+        if not name:
+            continue
+        ref = name if name.startswith("origin/") else f"origin/{name}"
+        if _ref_exists(ref):
+            return ref
+    origin_head = _git("symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD").strip()
+    if origin_head and _ref_exists(origin_head):
+        return origin_head
+    return ""
+
+
 def collect(base: str = "", head: str = "HEAD") -> dict:
-    """读取 git diff；base 无效时回退 HEAD~1（仅用于本地/无 PR 场景）。"""
-    ranges = []
-    if base:
-        ranges.append(f"{base}...{head}")
-    ranges.append(f"{head}~1...{head}")
-    last = None
-    for rng in ranges:
-        numstat = _git("diff", "--numstat", rng)
-        status = _git("diff", "--name-status", rng)
-        if numstat or status:
-            return evaluate(numstat, status)
-        last = rng
-    raise RuntimeError(f"无法读取 git diff（尝试范围 {ranges}，最后 {last}）")
+    """读取 git diff；缺少可比基线时显式报错（禁止静默 HEAD~1 降级）。"""
+    if not base:
+        raise RuntimeError("无可比基线（未指定 --base 且无法从 GRAPE_WORK_BRANCH/"
+                           "GITHUB_BASE_REF/origin HEAD 解析）")
+    rng = f"{base}...{head}"
+    numstat = _git("diff", "--numstat", rng)
+    status = _git("diff", "--name-status", rng)
+    if not numstat and not status:
+        raise RuntimeError(f"无法读取 git diff（范围 {rng} 为空或基线不存在）")
+    return evaluate(numstat, status)
 
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="改动规模门禁")
-    ap.add_argument("--base", default=os.environ.get("GRAPE_PR_DIFF", ""),
-                    help="比较基线（如 origin/dev）；缺省 HEAD~1")
+    ap.add_argument("--base", default=None,
+                    help="比较基线（如 origin/dev）；缺省自动解析，解析不到则显式报错")
     ap.add_argument("--head", default="HEAD")
     ap.add_argument("--new-file-limit", type=int, default=NEW_FILE_LIMIT)
     ap.add_argument("--total-limit", type=int, default=TOTAL_LIMIT)
     ap.add_argument("--warn", action="store_true", help="告警模式：只打印不阻断")
     args = ap.parse_args(argv)
 
+    base = args.base or _default_base()
     try:
-        result = collect(args.base, args.head)
+        result = collect(base, args.head)
     except Exception as e:  # noqa: BLE001
         print(f"check-change-size: 无法计算 diff：{e}", file=sys.stderr)
         return 0 if args.warn else 1

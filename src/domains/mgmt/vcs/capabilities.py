@@ -23,9 +23,13 @@ _ADAPTER_ATTRS = {
 
 
 def _adapter(provider: str) -> Any:
-    from .factory import create_provider
+    """已知平台适配器；未知平台/卡损坏一律 None（fail-closed，不落 GitCode 兜底）。"""
+    try:
+        from .factory import resolve_provider
 
-    return create_provider(str(provider or "").strip().lower())
+        return resolve_provider(str(provider or "").strip().lower())
+    except Exception:
+        return None
 
 
 def supports(provider: str, capability: str) -> bool:
@@ -34,6 +38,8 @@ def supports(provider: str, capability: str) -> bool:
     if not attr:
         return False
     adapter = _adapter(provider)
+    if adapter is None:
+        return False
     return bool(getattr(adapter, attr, False))
 
 

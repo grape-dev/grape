@@ -30,6 +30,34 @@ def create_repo_kwargs(provider: str, auto_init: bool = False,
                 "default_branch": (default_branch or "main")}
     return {}
 
+def resolve_provider(provider: str):
+    """解析**已知平台**的适配器；未知/无卡平台返回 ``None``。
+
+    与 ``create_provider`` 分离（Issue #5993 A 档）：能力位判定必须 fail-closed，
+    不能复用「未知 provider → GitCodeProvider」的存量兜底——否则 gitea 之类无卡
+    平台会被判成具备 gitcode 的归档/权限能力，把自身凭据发往 GitCode API。
+    """
+    cls = _provider_overrides().get(provider)
+    if cls is not None:
+        return cls()
+    try:
+        card = _vcs_cards.get_platform_card(provider)
+    except Exception:
+        card = None
+    if card is None:
+        return None
+    # Issue #3580：gitlab 方言的实例卡（含自建 gitlab-corp）必须走
+    # GitLabProvider（/projects 寻址、PRIVATE-TOKEN、members/hooks 形态）；
+    # 纯卡驱动 GenericVcsProvider 只适用于 github 系 API 形态。
+    if getattr(card, "dialect", "") == "gitlab":
+        from .gitlab import GitLabProvider  # 延迟导入：防 factory ↔ 方言循环
+
+        return GitLabProvider(card)
+    from .base import GenericVcsProvider
+
+    return GenericVcsProvider(card)
+
+
 def create_provider(provider: str) -> VCSProvider:
     """根据 provider 标识创建 VCSProvider 实例（D22 统一工厂）。
 
@@ -40,24 +68,9 @@ def create_provider(provider: str) -> VCSProvider:
       仅补「所属空间」等卡无法表达的读能力时，注册一个薄方言（如 gitee）；
     - 未知 provider：GitCodeProvider（存量兜底语义不变）。
     """
-    cls = _provider_overrides().get(provider)
-    if cls is not None:
-        return cls()
-    try:
-        card = _vcs_cards.get_platform_card(provider)
-    except Exception:
-        card = None
-    if card is not None:
-        # Issue #3580：gitlab 方言的实例卡（含自建 gitlab-corp）必须走
-        # GitLabProvider（/projects 寻址、PRIVATE-TOKEN、members/hooks 形态）；
-        # 纯卡驱动 GenericVcsProvider 只适用于 github 系 API 形态。
-        if getattr(card, "dialect", "") == "gitlab":
-            from .gitlab import GitLabProvider  # 延迟导入：防 factory ↔ 方言循环
-
-            return GitLabProvider(card)
-        from .base import GenericVcsProvider
-
-        return GenericVcsProvider(card)
+    resolved = resolve_provider(provider)
+    if resolved is not None:
+        return resolved
     # D105i：逃逸口可观测——纯配卡平台静默落 GitCode 兜底 = 卡缺能力字段，
     # 是“github 系假设”类静默错误的源头，必须留痕而非无声吞掉
     log.warning("provider factory fallback: provider=%r has no card override/module, "

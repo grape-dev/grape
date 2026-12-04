@@ -28,6 +28,17 @@ def test_parameter_placeholders_are_allowed():
         "INSERT INTO cfg (token) VALUES (%s);") == []
 
 
+def test_insert_placeholder_before_secret_literal_still_detected():
+    sql = "INSERT INTO cfg (name, token) VALUES (%s, 'real-secret-value');"
+    hits = gate.scan_sql_secret_literals(sql)
+    assert hits and "SQL token/secret" in hits[0][1]
+
+
+def test_insert_literal_after_secret_placeholder_is_not_flagged():
+    sql = "INSERT INTO cfg (token, name) VALUES (%s, 'hello');"
+    assert gate.scan_sql_secret_literals(sql) == []
+
+
 def test_non_secret_columns_are_not_flagged():
     sql = "INSERT INTO cfg (name, note) VALUES ('plaintext', 'hello');"
     assert gate.scan_sql_secret_literals(sql) == []

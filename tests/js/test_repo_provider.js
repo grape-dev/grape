@@ -61,6 +61,11 @@ async function loadLib() {
   assert.strictEqual(repoKeyOf({ provider: 'github', full_name: 'o/r' }), 'github:o/r');
   assert.strictEqual(repoKeyOf({ repo_key: 'gitlab:x/y', provider: 'github' }), 'gitlab:x/y');
   assert.strictEqual(repoKeyOf({ full_name: 'o/r' }), '', '无 provider 线索时不得默认 gitcode');
+  // currentRepo() 是 camelCase 快照（{repoKey, fullName}），不能因只读 snake_case 得到空键
+  assert.strictEqual(repoKeyOf({ repoKey: 'gitee:o/r', fullName: 'o/r' }), 'gitee:o/r');
+  assert.strictEqual(repoKeyOf({ provider: 'gitlab', fullName: 'g/r' }), 'gitlab:g/r');
+  assert.strictEqual(repoKeyOf({ fullName: 'o/r' }), 'gitcode:o/r',
+    '旧会话（仅 fullName，早于多平台）应恢复 gitcode 兜底而不是空键');
 
   // 7. 一键创建页的平台清单：服务端 providers ∪ 仓库前缀，保序去重，名字走 labelOf
   const label = (k) => ({ gitcode: 'GitCode', github: 'GitHub', gitee: 'Gitee', gitlab: 'GitLab' }[k] || k);
