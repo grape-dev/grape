@@ -577,6 +577,13 @@ EXPECTED_PUBLIC = {
     "gitrepo_issues_comments_get": ("get", "/api/git-repo/{owner}/{repo}/issues/{number}/comments/{comment_id}"),
     "repos_default_scene_set": ("put", "/api/repos/{owner}/{repo}/default-scene"),
     "scenes_node_skill_set": ("patch", "/api/scenes/{scene_id}/nodes/{node_id}/skill"),
+    # [基线漂移补录 2026-12-04] 合并 origin/dev 后 live 契约比本表多 4 个对外端点：
+    # 3 条是 dev 侧基线自带漏登记（origin/dev 干净树跑同一用例同样红，非本分支引入），
+    # 1 条是本分支的 org 一键升级端点。补录后该门禁重新可拦回归。
+    "version_gate_get": ("get", "/api/version-gate"),
+    "track_collect": ("post", "/api/track/collect"),
+    "track_device_token": ("post", "/api/track/device-token"),
+    "orgs_provision_upgrade": ("post", "/api/orgs/{org_id}/provision/upgrade"),
 }
 
 # 内部（会话认证）或管理类端点，不应出现在契约
