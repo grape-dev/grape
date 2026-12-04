@@ -26,7 +26,7 @@
     / `evidence_locatable` / `status`；
   - strong 点名 `status=wrong`，weak 点名 `status=pending_review`；
   - 顶层输出 `review_priority`（strong 在前）、`review_priority_groups`、
-    `evidence_strength_summary`；重复 `sample_id` 只保留首条进入优先级；
+    `evidence_strength_summary`；重复 `sample_id` 只保留首条进入计数与优先级，保证摘要总数与优先级一致；
   - `notes` 为 dict 时补计数/待复核清单，强弱摘要写入独立键
     `evidence_strength_summary`，不覆盖上游已有 `summary`；为 str 时追加摘要。
 
@@ -38,5 +38,5 @@
 
 ## 测试
 
-`tests/api/test_issue_6041_semantic_batch_check.py`：run 990501 同类 8 strong + 9 weak
+`tests/kernel/test_issue_6041_semantic_batch_check.py`：run 990501 同类 8 strong + 9 weak
 分层、weak 默认待复核、review_priority 排序、证据不足降级、notes 汇总、入参不变。
