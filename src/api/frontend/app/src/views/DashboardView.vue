@@ -396,22 +396,6 @@
                     flowEditing ? t('agent_disabled') : 'none'
                   }}</span>
                 </div>
-                <div class="ap-nd-engbox">
-                  <div class="ap-nd-lbl">{{ t('label_engine') }}</div>
-                  <template v-if="node.enabled !== false">
-                    <!-- 已选引擎数量/命中徽章（基础功能，保留） -->
-                    <div v-html="engineBadgeHtml(node)"></div>
-                    <!-- 健康分/可达性芯片已按用户要求移除（太丑），健康去「引擎」页看 -->
-                    <button
-                      v-if="flowEditing"
-                      class="ap-nd-engbtn"
-                      @click.stop="openEngineModal(node.id)"
-                    >
-                      {{ t('select_engine') }}
-                    </button>
-                  </template>
-                  <span v-else class="ap-nd-none">none</span>
-                </div>
                 <!-- #3355 / #5461：节点插件行——编辑态可配置插件，标签 ✕ 直删 -->
                 <div class="ap-nd-plugbox">
                   <div class="ap-nd-lbl">{{ t('label_plugins') }}</div>
@@ -451,6 +435,22 @@
                         ></span
                       >
                     </div>
+                  </template>
+                  <span v-else class="ap-nd-none">none</span>
+                </div>
+                <div class="ap-nd-engbox">
+                  <div class="ap-nd-lbl">{{ t('label_engine') }}</div>
+                  <template v-if="node.enabled !== false">
+                    <!-- 已选引擎数量/命中徽章（基础功能，保留） -->
+                    <div v-html="engineBadgeHtml(node)"></div>
+                    <!-- 健康分/可达性芯片已按用户要求移除（太丑），健康去「引擎」页看 -->
+                    <button
+                      v-if="flowEditing"
+                      class="ap-nd-engbtn"
+                      @click.stop="openEngineModal(node.id)"
+                    >
+                      {{ t('select_engine') }}
+                    </button>
                   </template>
                   <span v-else class="ap-nd-none">none</span>
                 </div>

@@ -744,7 +744,7 @@
                       >
                     </span>
                     <button class="bt bt-o" :disabled="rtvPluginLoading" @click="loadRtPlugins(engineDetail)">
-                      {{ rtvPluginLoading ? '⟳' : '⟳ ' + t('action.refresh') }}
+                      {{ rtvPluginLoading ? '⟳' : t('action.refresh') }}
                     </button>
                   </div>
                   <div v-if="rtvPluginLoading" class="rtv-muted">{{ t('empty.loading') }}</div>
