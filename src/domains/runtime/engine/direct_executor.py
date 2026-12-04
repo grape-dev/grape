@@ -517,25 +517,6 @@ def _execute_agent_inner(repo_key: str, seq: int, agent_type: str,
     _ext = evt.get("_env_extra") or {}
     if isinstance(_ext, dict):
         env_extra.update(_ext)
-    # Issue #5939：git 任务启动自检——BOT_USERNAME/BOT_EMAIL 为空时阻断（fail-closed），
-    # 避免 runbook 把 user.name/user.email 配成空串后 commit 报 empty ident name。
-    try:
-        from src.domains.runtime.engine.repogit import is_git_agent as _is_git_agent_d
-        from src.domains.runtime.engine.cli_env_guard import check_git_identity as _check_git_identity_d
-        if _is_git_agent_d(agent_type) and "BOT_USERNAME" in env_extra:
-            _gi = _check_git_identity_d(env=env_extra, log=log.warning)
-            if _gi.get("status") == "blocked":
-                _gi_msg = f"启动自检阻断：{_gi.get('detail')}"
-                log.warning(f"Exec agent: {_gi_msg}")
-                try:
-                    from src.domains.runtime.engine.service import fail_task as _fail_task_gi
-                    _fail_task_gi(task_id, _gi_msg, exit_code=1)
-                except Exception as _fte_gi:
-                    log.warning(f"Exec agent: fail_task for git identity failed: {_fte_gi}")
-                _fail_event(seq, _gi_msg, diag={"git_identity_reasons": _gi.get("reasons")})
-                return
-    except Exception as _gi_e:
-        log.warning(f"Exec agent: git identity self-check skipped: {_gi_e}")
     # Issue #4429：a2a payload 的 workspace_strict 透传（请求 > 进程 env > 默认 1）。
     try:
         from src.domains.runtime.engine.repogit import workspace_strict_from_payload
@@ -644,6 +625,27 @@ def _execute_agent_inner(repo_key: str, seq: int, agent_type: str,
             _diag["error_code"] = _wu_code
         _fail_event(seq, _wu_msg, diag=_diag)
         return
+
+    # Issue #5939：git 任务启动自检——git 身份为空/缺键时阻断（fail-closed）。
+    # 放在建树成功之后：工作区不可用仍按 workspace_unavailable 语义失败，不被身份检查抢先。
+    # 不以 "BOT_USERNAME in env" 作前置：env 缺键也必须检查并阻断，不得 fail-open。
+    try:
+        from src.domains.runtime.engine.repogit import is_git_agent as _is_git_agent_d
+        from src.domains.runtime.engine.cli_env_guard import check_git_identity as _check_git_identity_d
+        if _is_git_agent_d(agent_type):
+            _gi = _check_git_identity_d(env=env_extra, log=log.warning)
+            if _gi.get("status") == "blocked":
+                _gi_msg = f"启动自检阻断：{_gi.get('detail')}"
+                log.warning(f"Exec agent: {_gi_msg}")
+                try:
+                    from src.domains.runtime.engine.service import fail_task as _fail_task_gi
+                    _fail_task_gi(task_id, _gi_msg, exit_code=1)
+                except Exception as _fte_gi:
+                    log.warning(f"Exec agent: fail_task for git identity failed: {_fte_gi}")
+                _fail_event(seq, _gi_msg, diag={"git_identity_reasons": _gi.get("reasons")})
+                return
+    except Exception as _gi_e:
+        log.warning(f"Exec agent: git identity self-check skipped: {_gi_e}")
 
     # Issue #3752：建树成功后会话 cwd 收敛到该 worktree（物化/启动/GRAPE_GIT_DIR 同源）；
     # 随后做 CWD ↔ 目标仓归属守卫，不一致时 fail-closed（不在 foreign repo 上跑 git）。

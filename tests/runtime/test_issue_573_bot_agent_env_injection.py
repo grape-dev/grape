@@ -114,16 +114,13 @@ class TestInjectBotAgentEnv:
         assert env["BOT_USERNAME"] == "manual_bot"
         assert env["AGENT_NAME"] == "manual_name"
 
-    def test_empty_bot_username_falls_back(self, monkeypatch):
-        """Issue #5939：bot username 解析为空 → 兜底 coding-agent（git 身份不为空）"""
+    def test_empty_bot_username_still_injected(self, monkeypatch):
+        """bot username 解析为空串 → 仍注入空值（与原 coding 行为一致，skill 侧降级）"""
         monkeypatch.setattr(ep, "_resolve_bot_username_info", lambda rk: ("", "none"))
         monkeypatch.setattr(ep, "get_agent_display_name", lambda at: "Issue Agent")
         env = {}
         _inject_bot_agent_env(env, "gitcode:octo/issue573", "issue")
-        assert env["BOT_USERNAME"] == "coding-agent"
-        assert env["BOT_USERNAME_SOURCE"] == "fallback"
-        assert env["BOT_EMAIL"] == "coding-agent@users.noreply.gitcode.com"
-        assert env["BOT_EMAIL_SOURCE"] == "fallback"
+        assert env["BOT_USERNAME"] == ""
         assert env["AGENT_NAME"] == "Issue Agent"
 
 

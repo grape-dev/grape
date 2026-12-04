@@ -3,6 +3,12 @@ import json, os, re, time, uuid, threading
 from concurrent.futures import ThreadPoolExecutor, Future
 from datetime import datetime, timedelta, timezone
 from src.kernel.config import log, WORKSPACE_DIR
+# Issue #5939：兜底 git 身份单点定义在 cli_env_guard（注入侧与启动自检侧共同引用），
+# 不在本模块再维护一份字面量，避免双源漂移。
+from src.domains.runtime.engine.cli_env_guard import (
+    GIT_IDENTITY_FALLBACK_EMAIL as _BOT_FALLBACK_EMAIL,
+    GIT_IDENTITY_FALLBACK_NAME as _BOT_FALLBACK_USERNAME,
+)
 
 
 class _OwnedCursor:
@@ -1664,9 +1670,8 @@ _BOT_USERNAME_SOURCE_GLOBAL = "global"
 _BOT_USERNAME_SOURCE_NONE = "none"
 # 上层调用方已显式设置 BOT_USERNAME 时记录 explicit（Issue #3348 复审：枚举纳入契约文档）。
 _BOT_USERNAME_SOURCE_EXPLICIT = "explicit"
-# Issue #5939：解析/校验为空时的约定兜底身份，保证 git commit 身份永不为空。
+# Issue #5939：git 提交身份来源枚举（兜底身份不写入 BOT_USERNAME，仅写 GIT_COMMIT_*）。
 _BOT_USERNAME_SOURCE_FALLBACK = "fallback"
-_BOT_FALLBACK_USERNAME = "coding-agent"
 
 _BOT_USERNAME_REASON_OK = "ok"
 _BOT_USERNAME_REASON_EMPTY = "empty"
@@ -1684,15 +1689,23 @@ _BOT_USERNAME_ASSIGNABLE_FLAGS = ("assignable", "can_assign")
 _BOT_USERNAME_HTTP_NOT_FOUND = 404
 _BOT_USERNAME_ENV_SOURCE = "BOT_USERNAME_SOURCE"
 
-# Issue #5939：BOT_EMAIL 注入与来源标记（与 BOT_USERNAME 同口径，配置优先）。
+# Issue #5939：BOT_EMAIL 注入与来源标记。BOT_USERNAME 仍只承载「真实 bot」，
+# 兜底身份（GIT_IDENTITY_FALLBACK_*）仅写入 git 提交身份变量，绝不回写 BOT_USERNAME
+# ——后者还被 issue assignee / coding PR reviewer 消费，占位账号会重演 #3348 的 404。
 _BOT_EMAIL_ENV_SOURCE = "BOT_EMAIL_SOURCE"
 _BOT_EMAIL_SOURCE_EXPLICIT = "explicit"
 _BOT_EMAIL_SOURCE_MANAGED = "managed_repo"
 _BOT_EMAIL_SOURCE_GLOBAL = "global"
 _BOT_EMAIL_SOURCE_FALLBACK = "fallback"
 _BOT_EMAIL_SOURCE_NONE = "none"
-# GitCode provider 私有中转域：无配置时按约定生成可提交的机器人邮箱。
-_BOT_EMAIL_DOMAIN = "users.noreply.gitcode.com"
+# GitCode provider 私有中转域：由真实 bot 用户名派生可提交邮箱（单点域名来自 guard 兜底邮箱）。
+_BOT_EMAIL_DOMAIN = _BOT_FALLBACK_EMAIL.split("@", 1)[1]
+
+# Issue #5939：git 提交身份变量（供 runbook / 启动自检消费）。同时写标准 GIT_AUTHOR_*/
+# GIT_COMMITTER_* —— git 的 env 优先级高于 `git config user.*`，即使旧 runbook 先把
+# user.name 配成空串，commit 仍使用这里的非空身份，从根上消除 `empty ident name`。
+_GIT_IDENTITY_SOURCE = "GIT_COMMIT_USERNAME_SOURCE"
+_GIT_IDENTITY_EMAIL_SOURCE = "GIT_COMMIT_EMAIL_SOURCE"
 
 def _env_float(name: str, default: float) -> float:
     """可选浮点环境变量：缺省/非法返回默认值并显式告警（不静默吞）。"""
@@ -1864,76 +1877,83 @@ def _validate_bot_username(repo_key: str, username: str) -> tuple[bool, str]:
     return _valid, _reason
 
 
-def _configured_bot_email_info(repo_key: str) -> tuple[str, str]:
-    """读取仓库/平台配置的 bot 邮箱（Issue #5939）。
+def _configured_bot_email_info(repo_key: str, bot_username: str, bot_source: str) -> tuple[str, str]:
+    """按真实 bot 身份派生提交邮箱并返回来源（Issue #5939）。
 
-    配置层缺失时返回 ("", "none")，由 `_resolve_bot_email_info` 走约定兜底。
-    兼容未来 mgmt 侧新增 email 字段：用 getattr 探测，未部署则不视为异常。
+    mgmt 侧当前没有独立的 bot email 字段（managed_repos / 全局 bot 配置都只存用户名），
+    因此「配置优先」落地为：已解析出的真实 bot 用户名（repo 级 / 全局 / 显式）优先，
+    按其派生邮箱并把用户名来源映射为邮箱来源；无真实 bot 时不返回配置邮箱。
     """
-    try:
-        from src.kernel.repo_key import to_repo_key, parse_repo_key
-        from src.domains.mgmt import public as _mgmt_public_email
-        _rk = to_repo_key(repo_key)
-        _repo_fn = getattr(_mgmt_public_email, "repo_bot_email_any", None)
-        if callable(_repo_fn):
-            _repo_email = str(_repo_fn(_rk) or "").strip()
-            if _repo_email:
-                return _repo_email, _BOT_EMAIL_SOURCE_MANAGED
-        _global_fn = getattr(_mgmt_public_email, "get_global_bot_emails_for", None)
-        if callable(_global_fn):
-            _prov, _o, _r = parse_repo_key(_rk)
-            for _email in (_global_fn(_prov) or []):
-                _email = str(_email or "").strip()
-                if _email:
-                    return _email, _BOT_EMAIL_SOURCE_GLOBAL
-    except Exception as _ee:
-        log.warning(f"BOT_EMAIL resolve failed: repo={repo_key} err={_ee}")
-    return "", _BOT_EMAIL_SOURCE_NONE
-
-
-def _resolve_bot_email_info(repo_key: str, bot_username: str) -> tuple[str, str]:
-    """解析 bot 邮箱并返回来源（Issue #5939）：配置优先，兜底 `BOT_USERNAME@...`。
-
-    - 配置层（repo 级 → 全局）命中 → managed_repo|global；
-    - 未配置 → `<bot_username>@users.noreply.gitcode.com`，来源 fallback；
-    - 无可用用户名 → ("", "none")（调用方会先确保用户名兜底）。
-    """
-    _email, _source = _configured_bot_email_info(repo_key)
-    if _email:
-        return _email, _source
     _name = str(bot_username or "").strip()
     if not _name:
         return "", _BOT_EMAIL_SOURCE_NONE
-    return f"{_name}@{_BOT_EMAIL_DOMAIN}", _BOT_EMAIL_SOURCE_FALLBACK
+    _src_map = {
+        _BOT_USERNAME_SOURCE_MANAGED: _BOT_EMAIL_SOURCE_MANAGED,
+        _BOT_USERNAME_SOURCE_GLOBAL: _BOT_EMAIL_SOURCE_GLOBAL,
+        _BOT_USERNAME_SOURCE_EXPLICIT: _BOT_EMAIL_SOURCE_EXPLICIT,
+    }
+    return f"{_name}@{_BOT_EMAIL_DOMAIN}", _src_map.get(bot_source, _BOT_EMAIL_SOURCE_NONE)
+
+
+def _resolve_bot_email_info(repo_key: str, bot_username: str, bot_source: str) -> tuple[str, str]:
+    """解析 BOT_EMAIL 并返回来源（Issue #5939）：真实 bot 派生优先，缺失时约定兜底。
+
+    - 真实 bot（repo/全局/显式）命中 → `<username>@users.noreply.gitcode.com`，
+      来源沿用用户名来源（managed_repo|global|explicit）；
+    - 无真实 bot → guard 单点兜底邮箱，来源 fallback。
+    """
+    _email, _source = _configured_bot_email_info(repo_key, bot_username, bot_source)
+    if _email:
+        return _email, _source
+    return _BOT_FALLBACK_EMAIL, _BOT_EMAIL_SOURCE_FALLBACK
+
+
+def _resolve_git_commit_identity(bot_name: str, bot_source: str,
+                                 bot_email: str, bot_email_source: str) -> tuple:
+    """保证 git 提交身份非空（Issue #5939）：真实 bot 优先，否则用 guard 兜底身份。
+
+    兜底只落到 GIT_COMMIT_*/GIT_AUTHOR_*，**不回写 BOT_USERNAME**——BOT_USERNAME 仍被
+    issue assignee / PR reviewer 消费，占位账号会重演 #3348 的 404。
+    """
+    if bot_name:
+        _name, _name_src = bot_name, bot_source
+    else:
+        _name, _name_src = _BOT_FALLBACK_USERNAME, _BOT_USERNAME_SOURCE_FALLBACK
+    if bot_email:
+        _email, _email_src = bot_email, bot_email_source
+    else:
+        _email, _email_src = _BOT_FALLBACK_EMAIL, _BOT_EMAIL_SOURCE_FALLBACK
+    return _name, _email, _name_src, _email_src
 
 
 def _inject_bot_agent_env(env_extra: dict, repo_key: str, agent_type: str,
                           agent_logs: "list | None" = None) -> str:
-    """Issue #573 / #5939：BOT_USERNAME / BOT_EMAIL / AGENT_NAME 注入全部 devops agent env。
+    """Issue #573 / #5939：BOT_USERNAME / BOT_EMAIL / AGENT_NAME / git 身份注入。
 
-    Issue #5939 修复：coding 任务 BOT_USERNAME 为空导致 runbook
+    Issue #5939 修复：coding 任务 `$BOT_USERNAME` 为空导致 runbook
     `grape git config user.name "$BOT_USERNAME"` 配成空串、commit 报 empty ident name。
-    本入口保证注入的 git 身份永不为空：
-    - BOT_USERNAME：_resolve_bot_username_info(repo_key) → 平台校验；解析/校验为空
-      时兜底 `coding-agent`，来源刷新为 fallback（不再注入空串）。
-    - BOT_EMAIL：配置（repo/全局）优先，缺失时兜底
-      `<BOT_USERNAME>@users.noreply.gitcode.com`，来源写入 BOT_EMAIL_SOURCE。
-    - AGENT_NAME：get_agent_display_name(agent_type)（agent runtime 显示名）
-    - BOT_USERNAME_SOURCE / BOT_EMAIL_SOURCE：来源标记写入 env_extra（随任务 env
-      快照落库，worker/autopilot 任务同样可查）+ 结构化日志；agent_logs 传入时同时
-      写入事件处理记录。BOT_USERNAME_SOURCE 取值 managed_repo|global|none|explicit|fallback。
+    身份变量职责拆分（Spec 风险缓解：兜底仅用于 git commit 身份）：
+    - BOT_USERNAME：只承载**真实 bot**（repo/全局/显式），解析/校验为空时保持空串，
+      source=none，让 issue assignee / PR reviewer 等非 git 消费者按空值降级，
+      绝不注入 `coding-agent` 这类占位账号（#3348 404 回归防线）。
+    - BOT_EMAIL：真实 bot 派生邮箱优先，缺失时 guard 兜底邮箱（非 git 消费者不读）。
+    - GIT_COMMIT_USERNAME/EMAIL：恒非空；git 任务另写标准 GIT_AUTHOR_*/GIT_COMMITTER_*
+      （git env 优先级高于 `git config user.*`，空 config 也不影响 commit）。
+    - AGENT_NAME：get_agent_display_name(agent_type)（agent runtime 显示名）。
+    - *_SOURCE 标记写入 env_extra（随任务 env 快照落库，worker/autopilot 可查）
+      + 结构化日志；agent_logs 传入时同时写事件处理记录。
 
-    幂等：env_extra 已显式设置非空值（上层手工调参）时不覆盖。返回 BOT_USERNAME 来源标记。
+    幂等：env_extra 已显式设置非空值时不覆盖。返回 BOT_USERNAME 来源标记。
     """
     _bot_source = _BOT_USERNAME_SOURCE_NONE
     _bot_name = ""
     try:
         if "BOT_USERNAME" in env_extra:
-            # 仅非空预置值才算 explicit；空串视为未解析，走兜底。
+            # 仅非空预置值才算 explicit；复用 env 里残留的空串应为 none，不重新解析。
             _existing_bot = str(env_extra.get("BOT_USERNAME") or "").strip()
-            if _existing_bot:
-                _bot_name = _existing_bot
-                _bot_source = _BOT_USERNAME_SOURCE_EXPLICIT
+            _bot_name = _existing_bot
+            _bot_source = (_BOT_USERNAME_SOURCE_EXPLICIT if _existing_bot
+                           else _BOT_USERNAME_SOURCE_NONE)
         else:
             _resolved, _bot_source = _resolve_bot_username_info(repo_key)
             if _resolved:
@@ -1942,28 +1962,24 @@ def _inject_bot_agent_env(env_extra: dict, repo_key: str, agent_type: str,
                     _bot_name = _resolved
                 else:
                     log.warning(
-                        "BOT_USERNAME invalid, fallback to %s: repo_key=%s source=%s "
-                        "candidate=%s reason=%s",
-                        _BOT_FALLBACK_USERNAME, repo_key, _bot_source,
-                        _resolved, _reason)
-        if not _bot_name:
-            _bot_name = _BOT_FALLBACK_USERNAME
-            _bot_source = _BOT_USERNAME_SOURCE_FALLBACK
-            log.warning(
-                "BOT_USERNAME empty, fallback to %s: repo_key=%s agent_type=%s",
-                _BOT_FALLBACK_USERNAME, repo_key, agent_type)
-        env_extra["BOT_USERNAME"] = _bot_name
+                        "BOT_USERNAME invalid, keep empty (degrade): repo_key=%s "
+                        "source=%s candidate=%s reason=%s",
+                        repo_key, _bot_source, _resolved, _reason)
     except Exception as _be:
         log.warning(f"BOT_USERNAME inject skipped: repo={repo_key} err={_be}")
-        _bot_name = str(env_extra.get("BOT_USERNAME") or "").strip() or _BOT_FALLBACK_USERNAME
-        _bot_source = _BOT_USERNAME_SOURCE_FALLBACK
-        env_extra["BOT_USERNAME"] = _bot_name
+        _bot_name, _bot_source = "", _BOT_USERNAME_SOURCE_NONE
+    _bot_name = str(_bot_name or "").strip()
+    if not _bot_name:
+        log.warning(
+            "BOT_USERNAME empty, non-git consumers degrade: repo_key=%s agent_type=%s",
+            repo_key, agent_type)
+    env_extra["BOT_USERNAME"] = _bot_name
     try:
         env_extra.setdefault("AGENT_NAME", get_agent_display_name(agent_type))
     except Exception:
         pass
 
-    # Issue #5939：BOT_EMAIL 与 BOT_USERNAME 同入口收敛（配置优先 + 约定兜底）。
+    _bot_email = ""
     _bot_email_source = _BOT_EMAIL_SOURCE_NONE
     try:
         _existing_email = str(env_extra.get("BOT_EMAIL") or "").strip()
@@ -1971,36 +1987,58 @@ def _inject_bot_agent_env(env_extra: dict, repo_key: str, agent_type: str,
             _bot_email = _existing_email
             _bot_email_source = _BOT_EMAIL_SOURCE_EXPLICIT
         else:
-            _bot_email, _bot_email_source = _resolve_bot_email_info(repo_key, _bot_name)
-        if not _bot_email:
-            _bot_email = f"{_bot_name}@{_BOT_EMAIL_DOMAIN}"
-            _bot_email_source = _BOT_EMAIL_SOURCE_FALLBACK
-        env_extra["BOT_EMAIL"] = _bot_email
+            _bot_email, _bot_email_source = _resolve_bot_email_info(
+                repo_key, _bot_name, _bot_source)
     except Exception as _ee:
         log.warning(f"BOT_EMAIL inject skipped: repo={repo_key} err={_ee}")
-        _bot_email = f"{_bot_name}@{_BOT_EMAIL_DOMAIN}"
-        _bot_email_source = _BOT_EMAIL_SOURCE_FALLBACK
-        env_extra["BOT_EMAIL"] = _bot_email
+        _bot_email, _bot_email_source = _BOT_FALLBACK_EMAIL, _BOT_EMAIL_SOURCE_FALLBACK
+    if not _bot_email:
+        _bot_email, _bot_email_source = _BOT_FALLBACK_EMAIL, _BOT_EMAIL_SOURCE_FALLBACK
+    env_extra["BOT_EMAIL"] = _bot_email
+
+    # Issue #5939：git 提交身份（真实 bot 优先，缺配置时兜底且不污染 BOT_USERNAME）。
+    _git_name_src = _BOT_USERNAME_SOURCE_NONE
+    _git_email_src = _BOT_EMAIL_SOURCE_NONE
+    try:
+        from src.domains.runtime.engine.repogit import is_git_agent as _is_git_agent
+        _is_git = bool(_is_git_agent(agent_type))
+    except Exception:
+        _is_git = False
+    if _is_git:
+        _commit_name, _commit_email, _git_name_src, _git_email_src = (
+            _resolve_git_commit_identity(_bot_name, _bot_source, _bot_email, _bot_email_source))
+        env_extra["GIT_COMMIT_USERNAME"] = _commit_name
+        env_extra["GIT_COMMIT_EMAIL"] = _commit_email
+        env_extra["GIT_AUTHOR_NAME"] = _commit_name
+        env_extra["GIT_AUTHOR_EMAIL"] = _commit_email
+        env_extra["GIT_COMMITTER_NAME"] = _commit_name
+        env_extra["GIT_COMMITTER_EMAIL"] = _commit_email
+        env_extra[_GIT_IDENTITY_SOURCE] = _git_name_src
+        env_extra[_GIT_IDENTITY_EMAIL_SOURCE] = _git_email_src
+
     # Issue #3348 复审：可观测覆盖全部注入点——env 快照（worker/autopilot 可查）
     # + 结构化服务端日志；agent_logs 仅 direct 事件执行路径可写。
     # 复审：来源直接赋值而非 setdefault——复用 env 残留的旧来源需被本次结果刷新。
     env_extra[_BOT_USERNAME_ENV_SOURCE] = _bot_source
     env_extra[_BOT_EMAIL_ENV_SOURCE] = _bot_email_source
     log.info(
-        "BOT_USERNAME_SOURCE=%s BOT_EMAIL_SOURCE=%s repo_key=%s agent_type=%s",
-        _bot_source, _bot_email_source, repo_key, agent_type)
+        "BOT_USERNAME_SOURCE=%s BOT_EMAIL_SOURCE=%s GIT_IDENTITY_SOURCE=%s "
+        "GIT_IDENTITY_EMAIL_SOURCE=%s repo_key=%s agent_type=%s",
+        _bot_source, _bot_email_source, _git_name_src, _git_email_src,
+        repo_key, agent_type)
     if agent_logs is not None:
         try:
-            agent_logs.append({
-                "time": datetime.utcnow().isoformat(),
-                "type": "bot_username",
-                "msg": f"BOT_USERNAME_SOURCE={_bot_source}",
-            })
-            agent_logs.append({
-                "time": datetime.utcnow().isoformat(),
-                "type": "bot_email",
-                "msg": f"BOT_EMAIL_SOURCE={_bot_email_source}",
-            })
+            for _type, _msg in (
+                ("bot_username", f"BOT_USERNAME_SOURCE={_bot_source}"),
+                ("bot_email", f"BOT_EMAIL_SOURCE={_bot_email_source}"),
+                ("git_identity", f"GIT_IDENTITY_SOURCE={_git_name_src}"),
+                ("git_identity_email", f"GIT_IDENTITY_EMAIL_SOURCE={_git_email_src}"),
+            ):
+                agent_logs.append({
+                    "time": datetime.utcnow().isoformat(),
+                    "type": _type,
+                    "msg": _msg,
+                })
         except Exception:
             pass
     return _bot_source

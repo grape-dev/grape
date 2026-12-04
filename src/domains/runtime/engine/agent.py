@@ -4625,10 +4625,11 @@ async def _execute_task_impl(client, task, engine_name: str = ""):
             except Exception as e:
                 log.warning(f"codearts data dir setup failed: {e}")
 
-    # Issue #5939：git 任务启动自检——BOT_USERNAME/BOT_EMAIL 为空时阻断（fail-closed），
+    # Issue #5939：git 任务启动自检——git 身份为空/缺键时阻断（fail-closed），
     # 避免 runbook 把 user.name/user.email 配成空串后 commit 报 empty ident name。
+    # 不以 "BOT_USERNAME in env" 作前置：包内 env 缺失时也必须检查并阻断，不得 fail-open。
     try:
-        if _repogit_cwd.is_git_agent(task.get("agent_type") or "") and "BOT_USERNAME" in env:
+        if _repogit_cwd.is_git_agent(task.get("agent_type") or ""):
             from src.domains.runtime.engine.cli_env_guard import check_git_identity as _check_git_identity
             _gi = _check_git_identity(env=env, log=log.warning)
             if _gi.get("status") == "blocked":

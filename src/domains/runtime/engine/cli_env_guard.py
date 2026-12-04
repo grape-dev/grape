@@ -26,7 +26,10 @@ __all__ = ["PYTHON_ENV_VARS", "MISMATCH_MARKERS", "mismatch_reasons", "repair_hi
            "check_git_identity", "GIT_IDENTITY_FALLBACK_NAME", "GIT_IDENTITY_FALLBACK_EMAIL"]
 
 # Issue #5939：git 提交身份自检（任务 env 为注入侧权威来源；workdir 传入时读 git config）。
-GIT_IDENTITY_ENV_VARS = ("BOT_USERNAME", "BOT_EMAIL")
+# 兜底身份单点定义于此，pipeline 的注入侧与自检侧共同引用，避免双源漂移。
+# 注意：兜底仅用于 git 提交身份（GIT_COMMIT_* / GIT_AUTHOR_* / GIT_COMMITTER_*），
+# 不写回 BOT_USERNAME——后者还被 issue assignee / PR reviewer 消费，占位账号会 404。
+GIT_IDENTITY_ENV_VARS = ("GIT_COMMIT_USERNAME", "GIT_COMMIT_EMAIL")
 GIT_IDENTITY_FALLBACK_NAME = "coding-agent"
 GIT_IDENTITY_FALLBACK_EMAIL = "coding-agent@users.noreply.gitcode.com"
 
@@ -165,28 +168,55 @@ def _read_git_identity(workdir: str = "", run=None) -> tuple:
     return (_name or "").strip(), (_email or "").strip(), _err
 
 
+def _env_git_identity(env=None) -> tuple:
+    """从任务 env 读取 git 提交身份（name, email）。
+
+    优先级：显式 git 身份变量（GIT_COMMIT_* → GIT_AUTHOR_*/GIT_COMMITTER_*）
+    → 兼容旧快照的 BOT_USERNAME/BOT_EMAIL。用于启动自检与缺键阻断。
+    """
+    _env = os.environ if env is None else env
+    _name = str(_env.get("GIT_COMMIT_USERNAME") or "").strip()
+    if not _name:
+        _name = str(_env.get("GIT_AUTHOR_NAME") or "").strip()
+    if not _name:
+        _name = str(_env.get("GIT_COMMITTER_NAME") or "").strip()
+    if not _name:
+        _name = str(_env.get("BOT_USERNAME") or "").strip()
+    _email = str(_env.get("GIT_COMMIT_EMAIL") or "").strip()
+    if not _email:
+        _email = str(_env.get("GIT_AUTHOR_EMAIL") or "").strip()
+    if not _email:
+        _email = str(_env.get("GIT_COMMITTER_EMAIL") or "").strip()
+    if not _email:
+        _email = str(_env.get("BOT_EMAIL") or "").strip()
+    return _name, _email
+
+
 def git_identity_reasons(workdir: str = "", env=None, run=None) -> list:
     """列出提交身份为空的可读原因（空列表 = 身份可用）。
 
     - 传入 `workdir` → 读该工作区实际生效的 `git config user.name/user.email`（权威）；
-    - 未传 `workdir` → 校验任务 env 中的 `BOT_USERNAME`/`BOT_EMAIL`（注入侧权威来源，
-      也是 runbook 预置 git 身份用的变量）。二者缺一即视为空身份。
+    - 未传 `workdir` → 校验任务 env 中的 git 身份变量（注入侧权威来源）。
+      显式 GIT_COMMIT_*/GIT_AUTHOR_* 优先，兼容旧 env 快照的 BOT_USERNAME/BOT_EMAIL；
+      缺键/空值一律视为空身份（fail-closed）。
     """
     if workdir:
         _name, _email, _err = _read_git_identity(workdir, run=run)
         if _err:
             return []
         _scope = f"workdir={workdir}"
+        _name_hint = "git user.name 为空"
+        _email_hint = "git user.email 为空"
     else:
-        _env = os.environ if env is None else env
-        _name = str(_env.get("BOT_USERNAME") or "").strip()
-        _email = str(_env.get("BOT_EMAIL") or "").strip()
+        _name, _email = _env_git_identity(env)
         _scope = "task env"
+        _name_hint = "git user.name 为空（GIT_COMMIT_USERNAME/BOT_USERNAME 未注入或为空）"
+        _email_hint = "git user.email 为空（GIT_COMMIT_EMAIL/BOT_EMAIL 未注入或为空）"
     reasons = []
     if not _name:
-        reasons.append(f"{_scope} git user.name 为空（BOT_USERNAME 未注入或为空）")
+        reasons.append(f"{_scope} {_name_hint}")
     if not _email:
-        reasons.append(f"{_scope} git user.email 为空（BOT_EMAIL 未注入或为空）")
+        reasons.append(f"{_scope} {_email_hint}")
     return reasons
 
 
@@ -197,11 +227,11 @@ def git_identity_repair_hint(reasons=None) -> str:
             + ("：" + "；".join(reasons) if reasons else ""))
     return (
         f"{head}。修复：① 预置身份 `grape git config user.name "
-        f"\"${{BOT_USERNAME:-{GIT_IDENTITY_FALLBACK_NAME}}}\"`、"
-        f"`grape git config user.email \"${{BOT_EMAIL:-{GIT_IDENTITY_FALLBACK_EMAIL}}}\"`；"
+        f"\"${{GIT_COMMIT_USERNAME:-{GIT_IDENTITY_FALLBACK_NAME}}}\"`、"
+        f"`grape git config user.email \"${{GIT_COMMIT_EMAIL:-{GIT_IDENTITY_FALLBACK_EMAIL}}}\"`；"
         f"② 复验 `grape git config --get user.name` / `--get user.email` 均非空；"
-        f"③ 仍为空则检查任务 env 是否注入 BOT_USERNAME/BOT_EMAIL（派发侧 "
-        f"_inject_bot_agent_env），修复后重试。")
+        f"③ 仍为空则检查任务 env 是否注入 GIT_COMMIT_USERNAME/GIT_COMMIT_EMAIL 或 "
+        f"BOT_USERNAME/BOT_EMAIL（派发侧 _inject_bot_agent_env），修复后重试。")
 
 
 def check_git_identity(workdir: str = "", env=None, log=None, run=None) -> dict:
@@ -226,9 +256,8 @@ def check_git_identity(workdir: str = "", env=None, log=None, run=None) -> dict:
         identity = {"name": _name, "email": _email}
     else:
         reasons = git_identity_reasons(env=env)
-        _env = os.environ if env is None else env
-        identity = {"name": str(_env.get("BOT_USERNAME") or "").strip(),
-                    "email": str(_env.get("BOT_EMAIL") or "").strip()}
+        _name, _email = _env_git_identity(env)
+        identity = {"name": _name, "email": _email}
     if not reasons:
         return {"status": "ok", "reasons": [], "detail": "", "identity": identity}
     hint = git_identity_repair_hint(reasons)

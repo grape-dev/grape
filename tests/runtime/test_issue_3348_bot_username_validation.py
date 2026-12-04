@@ -194,8 +194,7 @@ class TestValidateBotUsername:
 # ─────────────────────────── 注入 + 可观测 ───────────────────────────
 
 class TestInjectAndObservability:
-    def test_invalid_username_falls_back_and_warns(self, monkeypatch, caplog):
-        """Issue #5939：无效候选值 → 兜底 coding-agent（git 身份永不为空）。"""
+    def test_invalid_username_injects_empty_and_warns(self, monkeypatch, caplog):
         monkeypatch.setattr(ep, "_resolve_bot_username_info",
                             lambda _rk: ("my_grape_bot", "global"))
         monkeypatch.setattr(ep, "_validate_bot_username",
@@ -205,13 +204,16 @@ class TestInjectAndObservability:
         env = {}
         with caplog.at_level(logging.WARNING):
             _inject_bot_agent_env(env, REPO_KEY, "issue")
-        assert env["BOT_USERNAME"] == ep._BOT_FALLBACK_USERNAME
-        assert env["BOT_USERNAME_SOURCE"] == "fallback"
+        assert env["BOT_USERNAME"] == ""
         messages = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
         assert any("my_grape_bot" in m and "user_not_found" in m for m in messages), messages
 
-    def test_invalid_username_contract_degrades_to_fallback(self, monkeypatch):
-        """无效候选值 → 兜底身份并标记 fallback（Issue #5939 契约）。"""
+    def test_invalid_username_contract_degrades_to_empty(self, monkeypatch):
+        """无效候选值 → 注入空串（issue-cli 对空值降级，不再发起 assignee update）。
+
+        复审：不再用本地复刻的下游实现做自证式断言，只断言注入契约本身——
+        空 BOT_USERNAME 即下游技能文档化的降级输入。
+        """
         monkeypatch.setattr(ep, "_resolve_bot_username_info",
                             lambda _rk: ("my_grape_bot", "global"))
         monkeypatch.setattr(ep, "_validate_bot_username",
@@ -220,9 +222,9 @@ class TestInjectAndObservability:
 
         env = {}
         source = _inject_bot_agent_env(env, REPO_KEY, "issue")
-        assert env["BOT_USERNAME"] == "coding-agent"
-        assert env["BOT_USERNAME_SOURCE"] == "fallback"
-        assert source == "fallback"
+        assert env["BOT_USERNAME"] == ""
+        assert env["BOT_USERNAME_SOURCE"] == "global"
+        assert source == "global"
 
     def test_valid_username_injected_with_confirmed_value(self, monkeypatch):
         monkeypatch.setattr(ep, "_resolve_bot_username_info",
@@ -251,7 +253,7 @@ class TestInjectAndObservability:
     @pytest.mark.parametrize("source,expected", [
         ("managed_repo", "managed_repo"),
         ("global", "global"),
-        ("none", "fallback"),
+        ("none", "none"),
     ])
     def test_agent_logs_records_bot_username_source(self, monkeypatch, source, expected):
         if source == "none":
@@ -275,14 +277,14 @@ class TestInjectAndObservability:
         assert env["BOT_USERNAME_SOURCE"] == "explicit"
         assert any("BOT_USERNAME_SOURCE=explicit" in (e.get("msg") or "") for e in logs), logs
 
-    def test_empty_explicit_env_falls_back_not_explicit(self, monkeypatch):
-        """Issue #5939：env 残留空 BOT_USERNAME 不得保留为空，兜底并标记 fallback。"""
+    def test_empty_explicit_env_not_marked_explicit(self, monkeypatch):
+        """复审：复用 env 里残留的空 BOT_USERNAME 应为 none，而非 explicit。"""
         monkeypatch.setattr(ep, "get_agent_display_name", lambda _at: "Issue Agent")
         env = {"BOT_USERNAME": ""}
         source = _inject_bot_agent_env(env, REPO_KEY, "issue")
-        assert env["BOT_USERNAME"] == "coding-agent"
-        assert env["BOT_USERNAME_SOURCE"] == "fallback"
-        assert source == "fallback"
+        assert env["BOT_USERNAME"] == ""
+        assert env["BOT_USERNAME_SOURCE"] == "none"
+        assert source == "none"
 
     def test_stale_source_refreshed(self, monkeypatch):
         """复审：env 残留旧来源时按本次结果刷新（不再 setdefault 保留旧值）。"""
