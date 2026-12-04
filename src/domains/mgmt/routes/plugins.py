@@ -1429,8 +1429,18 @@ class PluginInstallRequestCreateBody(BaseModel):
 
 
 def _plugin_context(user: dict, repo: str = "") -> tuple[str, str]:
-    """解析插件 API 的 context：返回 (repo_key, user_id)。"""
-    repo_key = _resolve_repo_key(repo) if str(repo or "").strip() else ""
+    """解析插件 API 的 context：返回 (repo_key, user_id)。
+
+    A9/CS5-15（PR #2871）：带 repo 读取时校验调用者可见性
+    （`check_repo_access`，与写路径 `_require_repo_scope_access` 同一口径），
+    非成员 403——详情/捆绑技能/凭据/列表四处共用本出口，防跨仓读取他人
+    仓库档插件行。空 repo（org 全局视图）不校验，维持既有语义。
+    """
+    repo_key = ""
+    if str(repo or "").strip():
+        from src.api.deps import check_repo_access
+        check_repo_access(user, repo)
+        repo_key = _resolve_repo_key(repo)
     user_id = str((user or {}).get("id") or "")
     return repo_key, user_id
 
@@ -1576,9 +1586,22 @@ def runtime_plugins_agent_defaults_api(user: dict = Depends(require_org_member))
 def list_grape_t_plugin_install_requests_api(repo_key: str = "", runtime_id: int = 0,
                                      plugin_name: str = "",
                                      user: dict = Depends(require_org_member)):
+    from src.api.deps import check_repo_access
+    from src.domains.mgmt.user.db import get_managed_repos
     from src.domains.runtime.engine.plugin_negotiation import list_install_requests
-    rows = list_install_requests(repo_key=repo_key, runtime_id=runtime_id,
-                                 plugin_name=plugin_name)
+    rk = str(repo_key or "").strip()
+    allowed: set | None = None
+    if rk:
+        # A9（PR #2871）：带 repo_key 过滤必须校验成员身份，防跨仓/跨组织读取队列
+        check_repo_access(user, rk)
+    else:
+        # A9：空过滤不再全表可读——收敛到调用者可见仓库集合（同 check_repo_access
+        # 的 user_repos 口径）；无可见仓库 → 空。console 均带 runtime_id，面板仍可渲染
+        uid = str((user or {}).get("id") or "")
+        allowed = ({r.get("repo_key") for r in (get_managed_repos(uid) or [])}
+                   if uid else set())
+    rows = list_install_requests(repo_key=rk, runtime_id=runtime_id,
+                                 plugin_name=plugin_name, repo_keys=allowed)
     return {"requests": rows, "total": len(rows)}
 
 
@@ -1590,8 +1613,15 @@ def list_grape_t_plugin_install_requests_api(repo_key: str = "", runtime_id: int
                           "the console path when the queue is unavailable."))
 def create_plugin_install_request_api(body: PluginInstallRequestCreateBody,
                                       user: dict = Depends(require_org_member)):
+    from src.api.deps import check_repo_access
     from src.domains.runtime.engine.plugin_negotiation import (
         build_install_request, submit_install_request)
+    rk = str(body.repo_key or "").strip()
+    if rk:
+        # A9（PR #2871）：跨仓入队必须校验成员身份，防任意组织成员向他人仓库
+        # 写入缺件请求污染队列。空 repo_key（console 无仓库上下文）不落他人
+        # 仓库过滤面，维持放行；读侧已按可见仓库集合收敛。
+        check_repo_access(user, rk)
     names = []
     for raw in body.plugins or []:
         name = str(raw or "").strip()

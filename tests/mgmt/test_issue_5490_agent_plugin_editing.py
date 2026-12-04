@@ -438,6 +438,8 @@ class TestSchemaAndQueue:
     def test_console_queue_endpoints(self):
         user = {"id": 5490, "username": "plug5490-user", "auth_type": "jwt",
                 "org_id": "", "org_role": "member"}
+        # A9（PR #2871）：队列读写现在要求仓库成员身份 —— 先托管 o/r 并加 5490 为成员
+        _seed_member_repo("gitcode:o/r", user["id"])
         client = _client({require_org_member: lambda: user})
         r = client.post("/api/plugins/install-requests", json={
             "plugins": [PREFIX + "api-queued"], "repo_key": "gitcode:o/r",
@@ -523,3 +525,129 @@ class TestFrontendEditing:
                     f"{lang} 缺少 {key}"
             assert data["label"]["plugin_add"], lang
             assert data["toast"]["plugin_status_saved"], lang
+
+# ── 6. A9/CS5-15（PR #2871）：队列读写与插件读端点的仓库成员校验 ────────────
+
+QUEUE_REPO_A = "gitcode:qa-guard/repo-a"
+QUEUE_REPO_B = "gitcode:qa-guard/repo-b"
+
+
+def _seed_member_repo(repo_key: str, user_id) -> None:
+    """托管仓库 + user_repos 成员关系（check_repo_access / get_managed_repos 口径）。"""
+    full = repo_key.split(":", 1)[1] if ":" in repo_key else repo_key
+    owner, _, name = full.partition("/")
+    with db_lock:
+        c = db.cursor()
+        c.execute("DELETE FROM managed_repos WHERE repo_key=?", (repo_key,))
+        c.execute(
+            "INSERT INTO managed_repos (repo_key, repo_owner, repo_name, full_name) "
+            "VALUES (?,?,?,?)", (repo_key, owner, name, full))
+        c.execute("DELETE FROM user_repos WHERE user_id=? AND repo_key=?",
+                  (str(user_id), repo_key))
+        c.execute("INSERT INTO user_repos (user_id, repo_key) VALUES (?,?)",
+                  (str(user_id), repo_key))
+        db.commit()
+
+
+def _seed_queue_row(plugin_name: str, repo_key: str) -> None:
+    from src.domains.runtime.schema_ddl import _GRAPE_T_PLUGIN_INSTALL_REQUESTS_DDL
+    from src.kernel.id_gen import uuid7_str
+    with db_lock:
+        c = db.cursor()
+        c.execute(_GRAPE_T_PLUGIN_INSTALL_REQUESTS_DDL)
+        c.execute(
+            "INSERT INTO grape_t_plugin_install_requests "
+            "(id, plugin_name, version, source, runtime_id, repo_key, agent_type, status) "
+            "VALUES (?,?,?,?,?,?,?,'queued')",
+            (uuid7_str(), plugin_name, "", "console", 0, repo_key, "coding"))
+        db.commit()
+
+
+def _install_repo_plugin(name: str, repo_key: str) -> None:
+    from src.domains.mgmt.plugins import registry
+    out = registry.install_plugin({
+        "name": name, "version": "1.0.0", "display_name": name,
+        "description": f"{name} cap"}, scope="repo", owner_id=repo_key)
+    assert out["ok"], out
+
+
+class TestQueueAndReadAccessGuard:
+    """A9（架构守护 BLOCKED）/ CS5-15（双轨 Critical）：跨仓读写必须有成员校验。"""
+
+    MEMBER = {"id": 9001, "username": "qa-guard-member", "auth_type": "jwt"}
+    OUTSIDER = {"id": 9002, "username": "qa-guard-outsider", "auth_type": "jwt"}
+
+    def setup_method(self):
+        _seed_member_repo(QUEUE_REPO_A, self.MEMBER["id"])
+        _seed_queue_row(PREFIX + "queue-aa", QUEUE_REPO_A)
+        _seed_queue_row(PREFIX + "queue-bb", QUEUE_REPO_B)
+
+    def teardown_method(self):
+        with db_lock:
+            c = db.cursor()
+            for rk in (QUEUE_REPO_A, QUEUE_REPO_B):
+                c.execute("DELETE FROM managed_repos WHERE repo_key=?", (rk,))
+                c.execute("DELETE FROM user_repos WHERE repo_key=?", (rk,))
+            db.commit()
+
+    def _client(self, user):
+        return _client({require_org_member: lambda: user})
+
+    # —— 队列读（GET /install-requests）——
+
+    def test_queue_get_non_member_403(self):
+        r = self._client(self.OUTSIDER).get(
+            "/api/plugins/install-requests", params={"repo_key": QUEUE_REPO_A})
+        assert r.status_code == 403, r.text
+
+    def test_queue_get_member_200(self):
+        r = self._client(self.MEMBER).get(
+            "/api/plugins/install-requests", params={"repo_key": QUEUE_REPO_A})
+        assert r.status_code == 200, r.text
+        names = [q["plugin_name"] for q in r.json()["requests"]]
+        assert PREFIX + "queue-aa" in names
+
+    def test_queue_get_empty_filter_restricted_to_visible_repos(self):
+        """空过滤不再全表可读：只见可见仓库行；无可见仓库 → 空。"""
+        r = self._client(self.MEMBER).get("/api/plugins/install-requests")
+        assert r.status_code == 200, r.text
+        names = [q["plugin_name"] for q in r.json()["requests"]]
+        assert PREFIX + "queue-aa" in names
+        assert PREFIX + "queue-bb" not in names
+        r2 = self._client(self.OUTSIDER).get("/api/plugins/install-requests")
+        assert r2.status_code == 200 and r2.json()["requests"] == []
+
+    # —— 队列写（POST /install-requests）——
+
+    def test_queue_post_non_member_403(self):
+        r = self._client(self.OUTSIDER).post(
+            "/api/plugins/install-requests",
+            json={"plugins": [PREFIX + "queue-new"], "repo_key": QUEUE_REPO_A})
+        assert r.status_code == 403, r.text
+
+    def test_queue_post_member_200(self):
+        r = self._client(self.MEMBER).post(
+            "/api/plugins/install-requests",
+            json={"plugins": [PREFIX + "queue-new"], "repo_key": QUEUE_REPO_A,
+                  "runtime_id": 1})
+        assert r.status_code == 200, r.text
+        assert r.json()["queued"] == [PREFIX + "queue-new"]
+
+    # —— 插件读端点（详情/列表，共用 _plugin_context 出口）——
+
+    def test_plugin_detail_read_non_member_403(self):
+        _install_repo_plugin(PREFIX + "read-guard", QUEUE_REPO_A)
+        outsider = self._client(self.OUTSIDER)
+        r = outsider.get(f"/api/plugins/{PREFIX}read-guard",
+                         params={"repo": QUEUE_REPO_A})
+        assert r.status_code == 403, r.text
+        member = self._client(self.MEMBER)
+        r2 = member.get(f"/api/plugins/{PREFIX}read-guard",
+                        params={"repo": QUEUE_REPO_A})
+        assert r2.status_code == 200, r2.text
+        assert r2.json()["name"] == PREFIX + "read-guard"
+
+    def test_installed_list_read_non_member_403(self):
+        outsider = self._client(self.OUTSIDER)
+        r = outsider.get("/api/plugins/installed", params={"repo": QUEUE_REPO_A})
+        assert r.status_code == 403, r.text

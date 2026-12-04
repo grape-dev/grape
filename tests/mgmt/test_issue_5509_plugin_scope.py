@@ -161,12 +161,22 @@ class TestVersionSync:
 
 
 def _seed_member(user_id, repo_key):
+    """成员种子（A9/CS5-15 后口径）：user_repos + managed_repos 双写——
+    check_repo_access 以 get_managed_repos（JOIN user_repos）为判定面，
+    只种 user_repos 的旧行为会把「真实成员」误判成 403。"""
+    full = repo_key.split(":", 1)[1] if ":" in repo_key else repo_key
+    owner, _, name = full.partition("/")
     with db_lock:
         c = db.cursor()
         c.execute("DELETE FROM user_repos WHERE user_id=? AND repo_key=?",
                   (str(user_id), repo_key))
         c.execute("INSERT INTO user_repos (user_id, repo_key) VALUES (?,?)",
                   (str(user_id), repo_key))
+        if not c.execute("SELECT 1 FROM managed_repos WHERE repo_key=?",
+                         (repo_key,)).fetchone():
+            c.execute(
+                "INSERT INTO managed_repos (repo_key, repo_owner, repo_name, full_name) "
+                "VALUES (?,?,?,?)", (repo_key, owner, name, full))
         db.commit()
 
 
@@ -219,11 +229,12 @@ class TestInstallApi:
         _seed_member("p4", REPO_A)
         got4 = client4.get("/api/plugins/installed", params={"repo": REPO_A})
         assert PREFIX + "api-repo" in [p["name"] for p in got4.json()["plugins"]]
-        # 其它仓不可见
+        # 其它仓：非成员读取被拒（A9/CS5-15：repo 过滤要求成员身份，403 强于"不可见"）
         got_b = client4.get("/api/plugins/installed", params={"repo": REPO_B})
-        assert PREFIX + "api-repo" not in [p["name"] for p in got_b.json()["plugins"]]
+        assert got_b.status_code == 403, got_b.text
 
     def test_user_install_only_self_visible(self):
+        _seed_member("p5", REPO_A)
         client = _client("p5")
         r = client.post("/api/plugins/install", json={
             **_manifest("api-user"), "scope": "user"})
@@ -231,6 +242,7 @@ class TestInstallApi:
         got = client.get("/api/plugins/installed", params={"repo": REPO_A})
         assert PREFIX + "api-user" in [p["name"] for p in got.json()["plugins"]]
         client6 = _client("p6")
+        _seed_member("p6", REPO_A)
         got6 = client6.get("/api/plugins/installed", params={"repo": REPO_A})
         assert PREFIX + "api-user" not in [p["name"] for p in got6.json()["plugins"]]
 

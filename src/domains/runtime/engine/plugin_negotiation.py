@@ -143,22 +143,35 @@ def _enqueue_unified_queue(request: dict, repo_key: str = "", agent_type: str = 
 
 
 def list_install_requests(runtime_id: int = 0, repo_key: str = "",
-                          plugin_name: str = "", limit: int = 200) -> list[dict]:
+                          plugin_name: str = "", limit: int = 200,
+                          repo_keys=None) -> list[dict]:
     """读取缺件安装队列（控制台排队态渲染 / 排障；Issue #5490）。
 
     支持按 runtime_id / repo_key / plugin_name 过滤，最新在前；表未就绪或
     读取异常 → []（降级先行，不影响页面其余数据）。
+
+    - repo_keys（A9，PR #2871）：repo_key 为空时的**可见仓库集合**（set/list，
+      None = 不限，仅供内部/测试）。空集合 → []；给定时按 `repo_key IN (…)`
+      过滤，队列不再对空过滤全表可读。repo_key 与 repo_keys 同时给定时以
+      repo_key 精确过滤为准（调用方已先过 check_repo_access）。
     """
     try:
         from src.kernel.owner_db import db_pair
         db, _db_lock = db_pair("runtime")
         where, params = [], []
-        if runtime_id:
-            where.append("runtime_id=?")
-            params.append(int(runtime_id))
         if repo_key:
             where.append("repo_key=?")
             params.append(repo_key)
+        elif repo_keys is not None:
+            keys = sorted({str(k or "").strip() for k in repo_keys
+                           if str(k or "").strip()})
+            if not keys:
+                return []
+            where.append("repo_key IN (%s)" % ",".join("?" * len(keys)))
+            params.extend(keys)
+        if runtime_id:
+            where.append("runtime_id=?")
+            params.append(int(runtime_id))
         if plugin_name:
             where.append("plugin_name=?")
             params.append(plugin_name)
