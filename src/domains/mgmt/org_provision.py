@@ -183,8 +183,10 @@ def org_hub_capabilities_many(orgs: list[dict] | None) -> dict[str, dict]:
         if not oid:
             continue
         key = str((o or {}).get("org_repo_key") or "")
+        # 批量结果里没有 = 该组织仓库未托管（空 dict），不能回落到逐组织点查：
+        # 传 {} 表示「已知没有绑定」，与 None（未知、需要探测）区分开。
         out[oid] = org_hub_capabilities(
-            o, fresh=False, binding=bindings.get(key) if key else None)
+            o, fresh=False, binding=(bindings.get(key, {}) if key else None))
     return out
 
 

@@ -95,8 +95,9 @@ def _schedule_repo_map_analysis(org_id: str, repo_key: str, actor_id: str | int 
                     org_id, repo_key, "failed",
                     error=f"auto analyze schedule failed: {exc}"[:500],
                     triggered_by="link")
-            except Exception:
-                pass
+            except Exception as exc2:  # noqa: BLE001 - 台账写失败不能静默（QA #3007 CS3-01）
+                log.warning(f"org repo map failed-status write failed "
+                            f"org={org_id} repo={repo_key}: {exc2}")
 
     threading.Thread(
         target=_run, name=f"org-repo-map-{org_id}-{repo_key}", daemon=True,
