@@ -32,15 +32,15 @@ class TestResolveBaseBranch:
         monkeypatch.setattr(repogit, "_run_git", _must_not_run_git)
 
         resolved, requested, reason = repogit._resolve_base_branch(
-            str(tmp_path), env_work_branch="local-liufei")
+            str(tmp_path), env_work_branch="local-dev-a")
         assert resolved == "weekly-mys", "必须回落真实基线，不能把 local-* 当基线"
-        assert requested == "local-liufei", "requested 保留原值用于溯源"
+        assert requested == "local-dev-a", "requested 保留原值用于溯源"
         assert reason == "local_sentinel"
         assert seen == [""], "不得把哨兵继续传给默认分支候选校验"
 
     def test_local_prefix_detection_is_not_remote_dependent(self):
-        assert repogit.is_local_baseline_sentinel("local-liufei")
-        assert repogit.is_local_baseline_sentinel("origin/local-liufei")
+        assert repogit.is_local_baseline_sentinel("local-dev-a")
+        assert repogit.is_local_baseline_sentinel("origin/local-dev-a")
         assert repogit.is_local_baseline_sentinel("refs/remotes/origin/local-x")
         assert not repogit.is_local_baseline_sentinel("weekly-mys")
         assert not repogit.is_local_baseline_sentinel("")
@@ -61,9 +61,9 @@ class TestResolveBaseBranch:
 
         monkeypatch.setattr(repogit, "_run_git", _fake_run_git)
         resolved = repogit._default_base_branch(
-            str(tmp_path), env_work_branch="local-liufei")
+            str(tmp_path), env_work_branch="local-dev-a")
         assert resolved == "weekly-mys"
-        assert not any("local-liufei" in str(a) for a in calls), \
+        assert not any("local-dev-a" in str(a) for a in calls), \
             "哨兵不得在默认分支候选里被 show-ref 命中"
 
 
@@ -82,8 +82,8 @@ class TestValidateIssueBaseline:
 
         # strict=on 也必须通过：哨兵天然不等于 head，不能判 mismatch
         repogit._validate_issue_baseline(
-            str(tmp_path), "5325", "coding", "local-liufei",
-            requested="local-liufei", repo_key="gitcode:o/r", strict_override=True)
+            str(tmp_path), "5325", "coding", "local-dev-a",
+            requested="local-dev-a", repo_key="gitcode:o/r", strict_override=True)
 
         assert calls == [], "命中哨兵不得执行 fetch/rev-list/SHA 比对"
         assert any("workspace.baseline_sentinel" in r.getMessage()
@@ -122,29 +122,29 @@ class TestNoSentinelLeaks:
 
     def test_marker_never_stores_local_sentinel(self, tmp_path):
         repogit._write_workspace_marker(
-            str(tmp_path), "5325", "coding", baseline="local-liufei")
+            str(tmp_path), "5325", "coding", baseline="local-dev-a")
         assert repogit._read_workspace_marker(str(tmp_path))["baseline"] == ""
 
     def test_resolve_work_branch_normalizes_sentinel(self, monkeypatch):
         monkeypatch.setattr(
             repogit, "list_repo_branches",
             lambda repo_key, token="", **kw: ({"weekly-mys", "main"}, "weekly-mys"))
-        effective, note = repogit.resolve_work_branch("gitcode:o/r", "local-liufei")
+        effective, note = repogit.resolve_work_branch("gitcode:o/r", "local-dev-a")
         assert effective == "weekly-mys", "承接/派发写入前须归一为真实目标分支"
-        assert "local-liufei" in note and "weekly-mys" in note, "归一必须留痕"
+        assert "local-dev-a" in note and "weekly-mys" in note, "归一必须留痕"
 
     def test_resolve_work_branch_clears_sentinel_when_default_unknown(self, monkeypatch):
         monkeypatch.setattr(
             repogit, "list_repo_branches",
             lambda repo_key, token="", **kw: (None, ""))
-        effective, note = repogit.resolve_work_branch("gitcode:o/r", "local-liufei")
+        effective, note = repogit.resolve_work_branch("gitcode:o/r", "local-dev-a")
         assert effective == "", "默认分支不可核实也不得回退哨兵值"
-        assert "local-liufei" in note
+        assert "local-dev-a" in note
 
     def test_scene_work_branch_read_compat_drops_sentinel(self, monkeypatch):
         monkeypatch.setattr(
             session_store, "get_scene_advanced_options",
-            lambda repo_key, scene_id: {"work_branch": "local-liufei"})
+            lambda repo_key, scene_id: {"work_branch": "local-dev-a"})
         assert session_store.get_scene_work_branch(
             "gitcode:o/r", scene_id="scene-1") == "", \
             "已落库的历史哨兵值不得再下发到任务 env"

@@ -41,6 +41,6 @@ segments 标注 `seq_source`（live / archive / merged）、`as_of`、`latest_se
 - [x] `issues pipeline` segments 标注 seq 域，与 detail 同数据源、同域选择规则。
 - [x] live 与 archive 并存时不再 archive 短路，默认跨域合并，可显式选域。
 - [x] 读数域不含最新 live 事件时输出 `seq_domain_mismatch` + reasons。
-- [x] 复现 eos-cloud-album#87：detail 单次读数即可判定 Issue→Coding 已发生。
+- [x] 复现 external-project#87：detail 单次读数即可判定 Issue→Coding 已发生。
 - [x] 域标注口径写入 CLI reference / API 文档。
 - [x] 现有测试与新增覆盖全部通过。
