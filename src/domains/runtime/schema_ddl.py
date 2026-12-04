@@ -218,7 +218,7 @@ CREATE TABLE IF NOT EXISTS agent_runtimes (
     -- 老库由迁移 202611180002 补列；这里让新库建表即带。
     runtime_type VARCHAR(32) NOT NULL DEFAULT 'local',  -- 引擎类型 local/sandbox（与既有 engine_type 并存）
     runtime_info TEXT,                                  -- 云沙箱路由 JSON（template_id 等）；本机引擎为空 → bwrap
-    -- Issue #4814 B：max_concurrent 的派生来源（老库由迁移 202611280006 补列，新库建表即带）
+    -- Issue #4814 B：max_concurrent 的派生来源（老库由迁移 202612040005 补列，新库建表即带）
     max_concurrent_source TEXT DEFAULT '',              -- manual=人工设置 / derived=provider 派生 / ''=历史未标记
     max_concurrent_base INTEGER DEFAULT 0,              -- 派生前基线（provider 扩容后按 min(base, max_sandboxes) 回弹）
     updated_at TEXT DEFAULT (datetime('now')),

@@ -207,7 +207,7 @@ def test_broadcast_endpoint_requires_auth():
 def test_migration_version_free_on_active_baselines():
     """Critical 1 回归锁：迁移号不得再落回被活跃基线/活跃 PR 占用的号。
 
-    202611280005 / 202611280006 已被 weekly-13-sandbox 登记；202611280007 已被
+    202612040004 / 202612040005 已被 weekly-13-sandbox 登记；202611280007 已被
     open PR #2470（head feat/issue-4860）登记。同号迁移会被版本台账判「已执行」
     永久跳过 → agent_runtimes 缺 broadcast_enabled 列、开关 fail-open 静默失效。
     取号规则：先 fetch 基线尖端与 open PR head，再顺延到均空闲的号。
@@ -219,7 +219,7 @@ def test_migration_version_free_on_active_baselines():
     # 注册处（src/api/db_setup.py 字面量）必须与模块内 MIGRATION 同号同名，防止两处漂移
     registered = {m.version: m.name for m in ds._MIGRATIONS}
     assert registered.get("202611280008") == MIGRATION["name"]
-    for occupied in ("202611280005", "202611280006", "202611280007"):
+    for occupied in ("202612040004", "202612040005", "202611280007"):
         assert registered.get(occupied) != MIGRATION["name"], (
             f"{occupied} 已被活跃基线/PR 占用，不能再用作本迁移号")
 
