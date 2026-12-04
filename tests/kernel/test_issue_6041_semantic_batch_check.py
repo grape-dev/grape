@@ -274,6 +274,11 @@ def test_duplicate_sample_id_deduped_in_review_priority():
     assert out["review_priority_groups"][EVIDENCE_STRONG] == ["dup"]
     assert out["review_priority_groups"][EVIDENCE_WEAK] == ["other"]
     assert out["notes"]["pending_review"] == ["other"]
+    # 重复 sample_id 只在首条计数：摘要总数必须与复核优先级一致。
+    counts = out["evidence_strength_summary"]
+    assert counts == {EVIDENCE_STRONG: 1, EVIDENCE_WEAK: 1}
+    assert sum(counts.values()) == len(out["review_priority"])
+    assert out["notes"]["evidence_strength_counts"] == counts
 
 
 def test_rejects_non_dict_draft():

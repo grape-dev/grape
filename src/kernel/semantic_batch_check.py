@@ -279,11 +279,11 @@ def annotate_semantic_batch_check(draft: dict) -> dict:
         entry["status"] = (
             STATUS_WRONG if strength == EVIDENCE_STRONG else STATUS_PENDING_REVIEW
         )
-        counts[strength] += 1
         if key in seen_keys:
-            # 重复 sample_id：保留首条进入复核优先级，避免重复点名。
+            # 重复 sample_id：只保留首条进入计数与复核优先级，避免重复点名。
             continue
         seen_keys.add(key)
+        counts[strength] += 1
         if strength == EVIDENCE_STRONG:
             groups[EVIDENCE_STRONG].append(key)
         else:
