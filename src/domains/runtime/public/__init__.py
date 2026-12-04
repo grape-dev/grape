@@ -2637,7 +2637,7 @@ __all__ = ['reconcile_pipeline_progress', 'create_task_via_issue',
            # 本机指标上报的任意拓扑版（api/server_tasks.py insight 进程 15s 心跳）
            "device_credential_id_any", "register_device_credential_any",
            "touch_device_credential_any",
-           "upsert_local_runtimes", "ensure_default_runtime", "set_agent_tags",
+           "upsert_local_runtimes", "ensure_default_runtime", "set_agent_tags", "set_desired_plugins",
            "purge_runtime_credential", "change_credential_scope", "reassign_repo_org_id",
            # P2 服务接口补齐（N1/N2/N3/N4/N5/N11/N12）
            "list_skills", "get_skill_detail", "list_all_engine_capabilities",

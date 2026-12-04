@@ -270,7 +270,7 @@ def test_caller_domain_resolution(monkeypatch):
     monkeypatch.setenv("GRAPE_SERVICE_NAME", "event")
     assert caller_domain() == "runtime"
     monkeypatch.delenv("GRAPE_SERVICE_NAME")
-    monkeypatch.setenv("DEVOPS_DB_NAME", "grape_dev_insight")
+    monkeypatch.setenv("DEVOPS_DB_NAME", "grape_qa_insight")
     assert caller_domain() == "insight"
     monkeypatch.delenv("DEVOPS_DB_NAME")
     assert caller_domain() is None

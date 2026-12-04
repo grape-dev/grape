@@ -294,7 +294,7 @@ PUBLIC_PRIMITIVES: dict[str, tuple[str, ...]] = {
         # 流水线业务状态 / 阶段任务引用（api/pipeline_status.py 任意拓扑读口）
         "issue_business_stage_status_any", "issue_state_stage_any",
         "segment_task_rows_any",
-        "upsert_local_runtimes", "ensure_default_runtime", "set_agent_tags",
+        "upsert_local_runtimes", "ensure_default_runtime", "set_agent_tags", "set_desired_plugins",
         "purge_runtime_credential", "change_credential_scope",
         "reassign_repo_org_id",
         # P2 服务接口补齐（N1/N2/N3/N4/N5/N11/N12）
