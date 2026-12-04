@@ -201,6 +201,23 @@ def test_stale_directed_broadcast_off_not_misjudged(monkeypatch):
     assert "unclaimed" in msg, f"定向任务应落 unclaimed 口径，实际: {msg}"
 
 
+def test_stale_negative_runtime_id_not_treated_as_directed(monkeypatch):
+    from src.domains.runtime.engine import service as svc
+    _patch_healthy(monkeypatch)
+    _mk_engine(59361, broadcast=0)
+    # runtime_id 为负是脏值，不得被当成定向（Spec 写 runtime_id>0 才是定向），
+    # 否则会把广播关闭误判为可定向认领而漏掉归因。
+    _mk_task("t_i5935_neg", pool=[59361], source="scene", runtime_id=-1,
+             ago=svc._STALE_QUEUED_HARD_THRESHOLD + 60, isid=SID + "-neg")
+
+    svc._check_stale_queued_tasks()
+
+    status, result_text, errors, *_ = _row("t_i5935_neg")
+    msg = (result_text or "") + (errors or "")
+    assert status == "failed"
+    assert "broadcast_disabled" in msg, f"负 runtime_id 应按非定向归因，实际: {msg}"
+
+
 # ── 3. 候选探测 ─────────────────────────────────────────────────────────────
 
 def test_probe_excludes_broadcast_off_from_candidate_count():
@@ -231,6 +248,34 @@ def test_probe_all_broadcast_off_is_non_structural_diagnostic():
     assert qs.REASON_NO_BROADCAST_CANDIDATE not in qs._STRUCTURAL_REASONS
     txt = qs.reason_text(probe, waited_seconds=120)
     assert "关闭广播" in txt and "broadcast_off_engines=1" in txt
+
+
+def test_timeout_text_broadcast_off_not_self_contradictory():
+    from src.domains.runtime.engine import queue_starve as qs
+    _mk_engine(59359, broadcast=0)
+    with db_lock:
+        probe = qs.probe_claim_candidates(db.cursor(), pool_tag=TAG, repo_key=REPO)
+    assert probe.reason_code == qs.REASON_NO_BROADCAST_CANDIDATE
+    txt = qs.timeout_text(probe, waited_seconds=3600, cancel_seconds=3600)
+    assert "关闭广播" in txt, f"广播关闭超时文案应指向开关，实际: {txt}"
+    assert "scope 覆盖的引擎（0 台）" not in txt, f"不得再打印 0 台自相矛盾文案，实际: {txt}"
+    assert "broadcast_off_engines=1" in txt
+
+
+def test_empty_broadcast_value_fail_open_matches_probe():
+    from src.domains.runtime.engine import service as svc
+    from src.domains.runtime.engine import queue_starve as qs
+    # 空串是脏值：Python 归因/认领与 probe SQL 必须都 fail-open 成「参与广播」。
+    _mk_engine(59360, broadcast="")
+    with db_lock:
+        c = db.cursor()
+        assert svc._broadcast_enabled_value("") is True
+        assert svc._runtime_broadcast_enabled(c, 59360) is True
+        facts = svc._engine_facts(c, 59360, TAG, repo_key=REPO, require_broadcast=True)
+        assert facts["broadcast_ok"] is True and facts["usable"] is True
+        probe = qs.probe_claim_candidates(c, pool_tag=TAG, repo_key=REPO)
+    assert probe.scope_engines == 1, "空串必须与 Python 侧同口径按参与广播"
+    assert probe.broadcast_off_engines == 0
 
 
 # ── 4. 旧 schema 缺列 fail-open ──────────────────────────────────────────────

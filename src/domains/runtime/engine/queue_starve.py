@@ -210,12 +210,14 @@ def probe_claim_candidates(cursor, *, pool_tag: str, repo_key: str = "",
         "LEFT JOIN runtime_credentials rc ON rc.id = ar.credential_id "
         "WHERE ec.enabled=1 AND (ec.tag=? OR ec.tag='all')")
     # Issue #5935：候选与「广播关闭」分两条 SQL 取，口径与认领侧
-    # `_runtime_broadcast_enabled` 同尺（COALESCE 缺省 1 = 参与广播）。tag_engines 仍是
-    # 全集（两条并集），scope_engines 只数广播开启的。
+    # `service._runtime_broadcast_enabled` / `service._broadcast_enabled_value` 同尺：
+    # 缺列 NULL **与**空串都按 1（参与广播）——`NULLIF` 对齐 Python 侧的空串 fail-open，
+    # 防止 probe 候选数与认领/归因侧背离（#1487 单尺教训）。tag_engines 仍是全集
+    # （两条并集），scope_engines 只数广播开启的。
     _sql_on = (f"SELECT DISTINCT {_sel_cols} {_from_sql} "
-               "AND COALESCE(ar.broadcast_enabled, 1) = 1")
+               "AND COALESCE(NULLIF(ar.broadcast_enabled, ''), 1) = 1")
     _sql_off = (f"SELECT DISTINCT {_sel_cols} {_from_sql} "
-                "AND COALESCE(ar.broadcast_enabled, 1) = 0")
+                "AND COALESCE(NULLIF(ar.broadcast_enabled, ''), 1) = 0")
     try:
         _rows_on = cursor.execute(_sql_on, (tag,)).fetchall()
         _rows_off = cursor.execute(_sql_off, (tag,)).fetchall()
@@ -306,10 +308,23 @@ def reason_text(probe: CandidateProbe, waited_seconds: float = 0.0,
 
 
 def timeout_text(probe: CandidateProbe, waited_seconds: float, cancel_seconds: int) -> str:
-    """硬阈值自动取消的原因文案（有可覆盖引擎但迟迟未被认领 → 瞬态/容量侧问题）。"""
-    human = (f"排队 {int(max(0.0, float(waited_seconds or 0.0)))}s 超过硬阈值 {int(cancel_seconds)}s "
-             f"仍无引擎认领，任务已自动取消：池内存在 scope 覆盖的引擎（{probe.scope_engines} 台），"
-             f"但都没有认领——请检查引擎在线/满载/健康分与后端冷却状态。")
+    """硬阈值自动取消的原因文案（有可覆盖引擎但迟迟未被认领 → 瞬态/容量侧问题）。
+
+    Issue #5935：``no_broadcast_candidate`` 的 ``scope_engines`` 已排除广播关闭引擎，
+    不能再套「池内存在 scope 覆盖的引擎（N 台）」——否则 0 台与文案自相矛盾；走广播
+    关闭专属文案，指向开关/改绑的运维动作。
+    """
+    _waited = int(max(0.0, float(waited_seconds or 0.0)))
+    _cancel = int(cancel_seconds)
+    if probe.reason_code == REASON_NO_BROADCAST_CANDIDATE:
+        human = (f"排队 {_waited}s 超过硬阈值 {_cancel}s 仍无引擎认领，任务已自动取消："
+                 f"具备标签 {probe.pool_tag} 且 scope 覆盖本任务仓库 {probe.repo_key or '-'} 的 "
+                 f"{probe.broadcast_off_engines} 台引擎均已关闭广播（broadcast_enabled=0），"
+                 f"不参与池认领——请打开这些引擎的广播开关，或改绑参与广播的引擎。")
+    else:
+        human = (f"排队 {_waited}s 超过硬阈值 {_cancel}s "
+                 f"仍无引擎认领，任务已自动取消：池内存在 scope 覆盖的引擎（{probe.scope_engines} 台），"
+                 f"但都没有认领——请检查引擎在线/满载/健康分与后端冷却状态。")
     return f"{human}（{_detail_kv(probe, waited_seconds, REASON_WAIT_TIMEOUT)}，Issue #4443）"
 
 

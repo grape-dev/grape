@@ -422,6 +422,22 @@ def _engine_scope_ok(c, eid, repo_key: str = "", task_user_id=0) -> bool:
     return True
 
 
+def _broadcast_enabled_value(raw) -> bool:
+    """Issue #5935：广播开关的**唯一 Python 真源**（与认领/归因/探测三处互指）。
+
+    认领侧 ``_runtime_broadcast_enabled`` 与判死归因侧 ``_engine_facts`` 都走这里；
+    ``queue_starve.probe_claim_candidates`` 的 SQL 用
+    ``COALESCE(NULLIF(ar.broadcast_enabled, ''), 1)`` 对齐本函数的空串语义，
+    避免 #1487「同一口径分叉成多把尺子」。None/空串/非法值 fail-open 为 True。
+    """
+    if raw is None or raw == "":
+        return True
+    try:
+        return int(raw) != 0
+    except Exception:
+        return True
+
+
 def _engine_facts(c, eid, pool_tag: str = "", repo_key: str = "", task_user_id=0,
                   *, require_broadcast: bool = True):
     """Issue #3635：引擎判定的单一真源（健康 / probe / 后端 / tag / scope / 广播）。
@@ -472,12 +488,7 @@ def _engine_facts(c, eid, pool_tag: str = "", repo_key: str = "", task_user_id=0
     }
     _broadcast_ok = True
     if _has_broadcast_col:
-        _bv = r[7]
-        if _bv is not None and _bv != "":
-            try:
-                _broadcast_ok = int(_bv) != 0
-            except Exception:
-                _broadcast_ok = True
+        _broadcast_ok = _broadcast_enabled_value(r[7])
     _facts["broadcast_ok"] = _broadcast_ok
     _facts["require_broadcast"] = bool(require_broadcast)
     _facts["health_ok"] = bool(_health_ok_fn(
@@ -3102,13 +3113,8 @@ def _runtime_broadcast_enabled(cursor, runtime_id) -> bool:
         return True
     if not row:
         return True
-    val = row[0]
-    if val is None or val == "":
-        return True
-    try:
-        return int(val) != 0
-    except Exception:
-        return True
+    # Issue #5935：与 _engine_facts / probe SQL 共用同一空串/fail-open 口径。
+    return _broadcast_enabled_value(row[0])
 
 
 def claim(runtime_id, expected_task_id=None, expected_event_seq=None, deterministic_only: bool = False) -> dict | None:
@@ -10077,6 +10083,36 @@ def _degrade_pool_source_to_global(c, task_id: str, engine_ids: list, reason_cod
              f"source=auto -> degraded release task {task_id} to global pool")
 
 
+def _resolve_stale_broadcast_disabled(c, task_id, engine_ids, task_tag, task_repo, task_uid,
+                                      task_source, require_broadcast) -> bool:
+    """Issue #5935：健康分达标但不可认领时，先区分「广播关闭」与真不可达。
+
+    广播关闭按 #5512 通道分流：``source=auto`` 降级改派全局池一次，显式绑定
+    （``scene``/空串/已降级）快速失败并指向开关。返回 True = 已由本桶处理，调用方
+    直接 ``continue``；False = 并非广播关闭，交回 #1487 的物理不可达路径。
+    调用方已持有 db_lock。
+    """
+    _bucket = _classify_unclaimed_reason(
+        c, engine_ids, task_tag or "",
+        repo_key=task_repo or "", task_user_id=task_uid or 0,
+        require_broadcast=require_broadcast)
+    if _bucket != "broadcast_disabled":
+        return False
+    _source = task_source or _task_pool_engine_source(c, task_id)
+    if _source == "auto":
+        _degrade_pool_source_to_global(c, task_id, engine_ids, "broadcast_disabled")
+        return True
+    log.warning(f"_check_stale_queued_tasks: engine(s) {engine_ids} broadcast disabled, "
+                f"source={_source or '-'} -> fail task {task_id} (Issue #5935)")
+    _fail_task_pool_unclaimed(
+        c, task_id, engine_ids, task_tag or "",
+        waited_seconds=_STALE_QUEUED_HARD_THRESHOLD,
+        repo_key=task_repo or "", task_user_id=task_uid or 0,
+        require_broadcast=require_broadcast,
+        note="绑定引擎关闭广播，请打开开关或改绑引擎")
+    return True
+
+
 def _check_stale_queued_tasks():
     """Issue #253 改动3 / Issue #3635：queued 任务超时 → 限时等待收敛（宁失败，不跑飞）。
 
@@ -10283,7 +10319,7 @@ def _check_stale_queued_tasks():
                     continue
                 # Issue #5935：定向任务（runtime_id>0 / source=directed）认领不受广播开关
                 # 影响 → 归因不纳入广播维度，避免反向假信号。
-                _directed = (int(task_runtime_id or 0) != 0
+                _directed = (int(task_runtime_id or 0) > 0
                              or (task_source or "") == "directed")
                 _require_broadcast = not _directed
                 # Issue #1487 改动C：健康分与物理可达性是两把尺子，分别算；矛盾时以物理为准。
@@ -10298,25 +10334,9 @@ def _check_stale_queued_tasks():
                     if not _reachable:
                         # Issue #5935：健康分达标但不可认领——先区分「广播关闭」与真不可达，
                         # 广播关闭按 #5512 通道分流（auto 降级 / 显式绑定快速失败）。
-                        _bucket = _classify_unclaimed_reason(
-                            c, _engine_ids, task_tag or "",
-                            repo_key=task_repo or "", task_user_id=task_uid or 0,
-                            require_broadcast=_require_broadcast)
-                        if _bucket == "broadcast_disabled":
-                            _source = task_source or _task_pool_engine_source(c, tid)
-                            if _source == "auto":
-                                _degrade_pool_source_to_global(
-                                    c, tid, _engine_ids, "broadcast_disabled")
-                            else:
-                                log.warning(f"_check_stale_queued_tasks: engine(s) {_engine_ids} "
-                                            f"broadcast disabled, source={_source or '-'} -> "
-                                            f"fail task {tid} (Issue #5935)")
-                                _fail_task_pool_unclaimed(
-                                    c, tid, _engine_ids, task_tag or "",
-                                    waited_seconds=_STALE_QUEUED_HARD_THRESHOLD,
-                                    repo_key=task_repo or "", task_user_id=task_uid or 0,
-                                    require_broadcast=_require_broadcast,
-                                    note="绑定引擎关闭广播，请打开开关或改绑引擎")
+                        if _resolve_stale_broadcast_disabled(
+                                c, tid, _engine_ids, task_tag, task_repo, task_uid,
+                                task_source, _require_broadcast):
                             continue
                         log.warning(f"_check_stale_queued_tasks: engine(s) {_engine_ids} healthy by score "
                                     f"but physically unreachable -> fail task {tid} (Issue #1487)")
