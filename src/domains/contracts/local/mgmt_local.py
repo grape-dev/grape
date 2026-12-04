@@ -121,8 +121,11 @@ def _dual_read_log_due(repo_key: str) -> bool:
         for k in [k for k, v in list(_DUAL_READ_LOG_AT.items()) if v < _cut]:
             _DUAL_READ_LOG_AT.pop(k, None)
         if len(_DUAL_READ_LOG_AT) > _DUAL_READ_LOG_MAX:
-            _DUAL_READ_LOG_AT.clear()
-            _DUAL_READ_LOG_AT[repo_key] = now
+            # CS4-22：按时间淘汰最旧项，保留其余仓的 1h 抑制状态。整表 clear()
+            # 会让投递风暴期所有仓的限频同时失效（下一轮各仓各刷一条）。
+            _overflow = len(_DUAL_READ_LOG_AT) - _DUAL_READ_LOG_MAX
+            for _k, _ in sorted(_DUAL_READ_LOG_AT.items(), key=lambda kv: kv[1])[:_overflow]:
+                _DUAL_READ_LOG_AT.pop(_k, None)
     return True
 
 
