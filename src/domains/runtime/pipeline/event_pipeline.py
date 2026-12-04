@@ -4767,10 +4767,16 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
                             skill_path, skill_id, evt, issue_id, runtime_id or 0,
                             pool_engine_source=_pool_source)
         # Issue #5938：绑定场景池解析为空时输出阶段化原因（deregistered/tag_filtered/
-        # heartbeat/all_offline），保留兜底文案以防诊断函数异常。
-        _reason_offline = scene_dispatch_failure_reason(
-            _issue_scene, agent_type, repo_key=repo_key, user_id=_issue_scene_uid) \
-            or f"场景绑定的引擎全部离线（scene={_issue_scene}, agent={agent_type}），请检查引擎在线状态"
+        # heartbeat/all_offline）；诊断函数异常时降级为通用文案（catch 真正兜住异常）。
+        try:
+            _reason_offline = scene_dispatch_failure_reason(
+                _issue_scene, agent_type, repo_key=repo_key, user_id=_issue_scene_uid)
+        except Exception as _e5938:
+            log.warning(f"Pipeline: scene stage reason resolve failed: {_e5938}")
+            _reason_offline = ""
+        if not _reason_offline:
+            _reason_offline = (f"场景绑定的引擎全部离线（scene={_issue_scene}, "
+                               f"agent={agent_type}），请检查引擎在线状态")
         # Issue #5294：开关开启后本机直连行不再参与派发/认领——若全站已无远端在线引擎，
         # 「全部离线」与「请配置本机引擎」都是误导（用户照做仍拿到同一个空池），点明开关。
         if _no_remote_online_engine_5294():

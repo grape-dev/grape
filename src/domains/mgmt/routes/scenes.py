@@ -786,8 +786,10 @@ def _scene_engine_status(scene_id: str, cfg_nodes: list, repo_key: str = "",
       会单列进 low_score_nodes（降级与低分是两条并行口径，不是互斥分类）。
 
     Issue #5938 org_id 语义：显式 id/uid 绑定按引擎身份判定可达性，org_id 不参与
-    /engine-status 与派发的引擎过滤（仅作为写侧可选绑定范围与场景复制清洗依据）；
-    因此此处展示的 reachability 与派发池候选为同一口径，可直接互证。
+    /engine-status 与派发的引擎过滤（仅作为写侧可选绑定范围与场景复制清洗依据）。
+    此处 reachability 复用派发侧同一 `_health_ok` 健康判据，但未按角色能力标签、
+    后端可认领态与 /tmp 水位过滤——是派发的必要非充分条件，可作健康互证，
+    不等于派发候选全集。
     """
     offline_nodes: list[str] = []
     low_score_nodes: list[str] = []

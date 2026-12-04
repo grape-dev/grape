@@ -1656,13 +1656,16 @@ def _select_rid_from_members(members: list[dict], cfg: dict, repo_key: str,
 def pick_engine(repo_key: str, agent_type: str, fallback_runtime_id: int = 0,
                 scene_id: str = "", user_id: int = 0,
                 issue_creator: str = "") -> int | None:
-    """从场景 node 的 engine_runtime_ids 选引擎；为空回退会话主引擎（legacy）。
+    """从场景节点绑定选引擎（engine_runtime_uids 优先、engine_runtime_ids 回落）；
+    绑定为空时回退会话主引擎（legacy）。
 
     返回 None = engine_unavailable（调用方跳过执行）。
-    返回 0 = 无主池广播（plugin 模式），场景 engine_runtime_ids 限定广播范围（通过 pool_engine_ids 字段）。
+    返回 0 = 无主池广播（plugin 模式），场景绑定限定广播范围（通过 pool_engine_ids 字段）。
 
     plugin 模式：统一返回 0（广播），不读任何绑定。
-    legacy 模式：engine_runtime_ids 非空 → 按优先级选健康引擎；为空 → 回退 fallback_runtime_id。
+    legacy 模式：uids 非空 → 按 uid 解析候选；否则 ids 非空 → 按 id 解析候选；
+    两者皆空 → 回退 fallback_runtime_id。候选按角色标签过滤 + 健康选择；绑定存在但
+    候选被标签全过滤/解析为空时与 ids 轨一致回落 fallback_runtime_id。
     """
     cfg = load_engine_selection()
 
@@ -1723,20 +1726,10 @@ def pick_engine(repo_key: str, agent_type: str, fallback_runtime_id: int = 0,
     if engine_uids:
         # uid 池路径（#1208 D11）：uids 为权威，先解析候选再判角色/健康
         all_members = _attach_loads(dedupe_engines(_engines_by_uids(engine_uids, repo, cfg)))
-        members = _filter_by_tags(all_members, agent_type)
-        if members:
-            rid, _scope = _select_rid_from_members(members, cfg, repo_key,
-                                                   agent_type, scene_id,
-                                                   log_members=all_members)
-            if rid is not None:
-                return rid
-            return None     # 集合存在但无健康成员 → engine_unavailable
-        if all_members:
-            # 已绑定但角色标签不匹配（与原 ids 路径一致：有候选但被过滤 → 失败）
-            return None
-    if engine_ids:
+    elif engine_ids:
         # 多引擎选择：查引擎详情，按优先级 + 负载选健康引擎
         all_members = _attach_loads(dedupe_engines(_engines_by_ids(engine_ids, repo, cfg)))
+    if engine_uids or engine_ids:
         members = _filter_by_tags(all_members, agent_type)
         if members:
             rid, _scope = _select_rid_from_members(members, cfg, repo_key,
@@ -1745,7 +1738,9 @@ def pick_engine(repo_key: str, agent_type: str, fallback_runtime_id: int = 0,
             if rid is not None:
                 return rid
             return None     # 集合存在但无健康成员 → engine_unavailable
-    # engine_runtime_ids 为空 → 回退会话主引擎（legacy）
+        # 绑定存在但候选被角色标签全过滤 / 解析为空 → 与 legacy ids 轨一致：
+        # 不在此直接失败，继续回落 fallback_runtime_id。
+    # 绑定引擎为空/候选被过滤 → 回退会话主引擎（legacy）
     if fallback_runtime_id:
         # Issue #5294：开关开启（不识别本机引擎）时，回退目标若是本机直连行
         # （credential_id=0）则不可派发——执行侧 local_claimer 已停止认领，派给它
@@ -1866,7 +1861,7 @@ def get_scene_pool_engine_ids(scene_id: str, agent_type: str, repo_key: str = ""
         if repo_key:
             try:
                 from src.api.pipeline_config import scene_exists_in_repo
-                if not scene_exists_in_repo(scene_id, repo_key):
+                if not scene_exists_in_repo(scene_id, repo_key, user_id=user_id):
                     # Issue #3790：上抛结构化来源 + 窗口收敛告警（替代每次派发一行 WARNING）
                     if source_out is not None:
                         source_out["pool_engine_source"] = POOL_SOURCE_SCENE_MISSING
@@ -2795,14 +2790,17 @@ def explain_engine_selection(repo_key: str, agent_type: str, scene_id: str = "",
 def _scene_binding_members(binding: dict, repo_key: str, cfg: dict) -> tuple:
     """Issue #5938：按 binding 解析候选成员（uids 优先、ids 回落）。
 
-    返回 (members, ids, uids)。与 get_scene_pool_engine_ids/pick_engine 同一读侧口径。
+    返回 (members, ids, uids)。与 get_scene_pool_engine_ids/pick_engine 同一读侧口径，
+    members 按 engine 唯一键去重（与 pool/pick 的 dedupe_engines 保持一致）。
     """
     uids = (binding or {}).get("engine_uids") or []
     ids = (binding or {}).get("engine_ids") or []
     if uids:
-        return _engines_by_uids(uids, _norm_repo(repo_key), cfg), [], list(uids)
+        return (dedupe_engines(_engines_by_uids(uids, _norm_repo(repo_key), cfg)),
+                [], list(uids))
     if ids:
-        return _engines_by_ids(list(ids), _norm_repo(repo_key), cfg), list(ids), []
+        return (dedupe_engines(_engines_by_ids(list(ids), _norm_repo(repo_key), cfg)),
+                list(ids), [])
     return [], [], []
 
 
@@ -2872,28 +2870,46 @@ def scene_binding_stage(scene_id: str, agent_type: str, repo_key: str = "",
             for m in members
         ]
         return out
+    # 与 pick 实际选择链同一过滤口径（_apply_filters → 健康分 → /tmp 水位）：
+    # 诊断的「可派发候选」必须与 _select_rid_from_members 最终可选集合同源，
+    # 否则会出现诊断有健康候选而 pick=None（最终 stage=unknown）或反之。
+    tmp_ratios: dict = {}
+    if _tmp_headroom_guard_on():
+        tmp_ratios = _tmp_used_ratios_by_credential(
+            [m.get("credential_id") or 0 for m in role_members]) or {}
+    scoped = _filter_by_tmp_headroom(_apply_filters(list(role_members), cfg), tmp_ratios)
+    if scoped:
+        # _select_rid_from_members 对无健康分候选仍会健康兜底选中，故 scoped 非空即非失败。
+        healthy = _filter_by_health(scoped)
+        healthy_ids = [m.get("runtime_id") for m in healthy if m.get("runtime_id")]
+        if not healthy_ids:
+            _best = _best_health_fallback(scoped)
+            if _best is not None:
+                healthy_ids = [_best]
+        out["healthy_ids"] = healthy_ids
+        return out
+    # 无可派发候选 → 逐候选归因（与上述过滤链逐层对应）
     claimable = _backend_claimable(role_members)
-    details, healthy_ids = [], []
+    details = []
     for m in role_members:
         if _backend_blocked(m, claimable):
-            details.append({"runtime_id": m.get("runtime_id"), "name": m.get("name") or "",
-                            "reason": "backend_unavailable"})
-            continue
-        if _health_ok(m):
-            healthy_ids.append(m.get("runtime_id"))
-            continue
-        if (m.get("status") or "") != "online":
-            reason = f"status={m.get('status') or 'offline'}"
-        elif not m.get("healthy"):
-            reason = "healthy=0"
+            reason = "backend_unavailable"
+        elif not m.get("enabled", True):
+            reason = "disabled"
+        elif not m.get("installed"):
+            reason = "not_installed"
+        elif not _health_ok(m):
+            if (m.get("status") or "") != "online":
+                reason = f"status={m.get('status') or 'offline'}"
+            elif not m.get("healthy"):
+                reason = "healthy=0"
+            else:
+                reason = f"stale_heartbeat>{_RUNTIME_STALE_SECONDS}s"
         else:
-            reason = f"stale_heartbeat>{_RUNTIME_STALE_SECONDS}s"
+            reason = "tmp_headroom_exhausted"
         details.append({"runtime_id": m.get("runtime_id"), "name": m.get("name") or "",
                         "reason": reason})
-    out["healthy_ids"] = healthy_ids
     out["details"] = details
-    if healthy_ids:
-        return out
     if any(str(d.get("reason") or "").startswith("stale_heartbeat") for d in details):
         out["stage"] = "heartbeat"
     else:
@@ -2919,7 +2935,7 @@ def scene_dispatch_failure_reason(scene_id: str, agent_type: str, repo_key: str 
     if repo_key:
         try:
             from src.api.pipeline_config import scene_exists_in_repo
-            if not scene_exists_in_repo(scene_id, repo_key):
+            if not scene_exists_in_repo(scene_id, repo_key, user_id=user_id):
                 return (f"场景 {scene_id} 仓内不存在（仓库 {repo_key}，可能绑定了模板场景名"
                         f"而非仓内副本，Issue #541），请重新应用场景后再派发（agent={agent_type}，"
                         f"stage=no_scene）")

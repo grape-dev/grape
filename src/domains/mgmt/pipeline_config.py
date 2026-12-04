@@ -1302,22 +1302,35 @@ def apply_market_scene_by_name(repo_key: str, scene_name: str, user_id: int = 0)
     return real_scene_id
 
 
-def scene_exists_in_repo(scene_id: str, repo_key: str) -> bool:
+def scene_exists_in_repo(scene_id: str, repo_key: str, user_id: int = 0) -> bool:
     """校验 scene_id 是否为该仓库内已存在的场景副本（devops_pipeline_scene 行）。
 
     Issue #541 派发侧/写侧共用兜底：仓内查不到的 scene_id 不应被静默当作
     有效绑定（模板名误写场景的判定依据）。空值返回 False。
+
+    Issue #5938：个人场景（scene_market scope='user'）不落 devops_pipeline_scene，
+    仅按仓内行判定会把已绑定的个人场景恒判为 no_scene（失败文案丢失真实阶段）。
+    user_id 已知时补查个人场景（与 get_scene_engine_binding 的 user 兜底同源），
+    命中即视为存在；否则维持原仓内判定语义。
     """
-    if not scene_id or not repo_key:
+    if not scene_id:
         return False
-    from src.domains.mgmt import public as _public
-    try:
-        # 走本域任意拓扑原语：api / runtime 进程调用时进程主库没有本表（视图 0），
-        # 原先直发 SQL 会 1146 被吞成 False，把「仓内存在」误判成「不存在」。
-        return bool(_public.scene_id_exists_any(scene_id, repo_key))
-    except Exception as e:
-        log.warning(f"scene_exists_in_repo: query failed: {e}")
-        return False
+    if repo_key:
+        from src.domains.mgmt import public as _public
+        try:
+            # 走本域任意拓扑原语：api / runtime 进程调用时进程主库没有本表（视图 0），
+            # 原先直发 SQL 会 1146 被吞成 False，把「仓内存在」误判成「不存在」。
+            if _public.scene_id_exists_any(scene_id, repo_key):
+                return True
+        except Exception as e:
+            log.warning(f"scene_exists_in_repo: query failed: {e}")
+    if user_id:
+        try:
+            if _query_user_market_scene_nodes(scene_id, user_id) is not None:
+                return True
+        except Exception as e:
+            log.warning(f"scene_exists_in_repo: user scene query failed: {e}")
+    return False
 
 
 def scene_pool_binding_warning(scene_id: str, repo_key: str) -> str:
