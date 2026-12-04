@@ -419,3 +419,27 @@
 | `skip` | list | 跳过条件 |
 | `enabled` | bool | 启用 |
 | `engine_runtime_ids` | list | 限定引擎 |
+## GET /api/scenes/plugins/{agent_type} — 节点可选插件（Issue #5461）
+
+> scope（x-token-scope）：**dual**；会话 token 读按绑定仓库收窄。
+
+> 场景节点「插件绑定弹窗」数据源：该 agent_type 的可选插件清单（市场搜索 + 档位过滤，
+> 三档可见性）。CLI：`grape scenes plugins`（operation_id=`scenes_plugins_for_agent`，随 CLI 发版派生）。
+
+| Path | `{agent_type}` string |
+| 出参 | `{plugins: [{name, display_name, category, scope, source, installed...}]}` |
+| 返回 | 200 |
+
+## PATCH /api/scenes/{scene_id}/nodes/{node_id}/plugins — 设置节点插件（Issue #5461）
+
+> scope（x-token-scope）：**user_only**。
+
+> 整体替换单个场景节点绑定的插件清单（覆盖语义；带 `repo` 上下文）。校验：节点存在（404）、
+> 用户对目标仓库的写权限（`check_repo_access`，403 非成员）；变更落审计
+> （`scene_node_plugins_set`，操作者+节点+清单）。CLI：`grape scenes node plugins`
+> （operation_id=`scenes_node_plugins_set`，随 CLI 发版派生）。
+
+| Path | `{scene_id}`、`{node_id}` |
+| 入参 | `{plugins: [name...], repo?}` |
+| 出参 | `{ok, node: {...}}` |
+| 返回 | 200；403 非本仓成员；404 场景/节点不存在 |

@@ -206,6 +206,21 @@
 | 出参 | 引擎详情对象（字段同 `agent-runtimes` 列表项） |
 | 返回 | 200；404 不存在或不可见 |
 
+### PUT /api/settings/agent-runtimes/{rid}/desired-plugins — 写入引擎期望插件
+
+> scope：user_only
+
+> 控制台「期望插件」整体覆盖写（Issue #5490：declaration 而非安装事实——installed/disabled
+> 事实在 `grape_t_plugin_registry`，见 `docs/plugin-install-fact-source.md`）。名称白名单校验
+> （`@owner/name` 可选命名空间）、数量上限 100（`DESIRED_PLUGIN_MAX` 可调）；不可见引擎 404；
+> 写入经 runtime 域 owner 门面（`runtime.public.set_desired_plugins`，三库模式落 runtime 库），
+> 并落审计（`desired_plugins_set`）。
+
+| Path | `{rid}` int |
+| 入参 | `{plugins: [name...]}` |
+| 出参 | `{runtime_id, desired_plugins}` |
+| 返回 | 200；400 名称非法/超上限；404 不可见；500 写入失败 |
+
 ### GET /api/settings/agent-runtimes/{rid}/tags — 引擎标签列表
 
 > scope：user_only

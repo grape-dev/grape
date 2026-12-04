@@ -75,6 +75,9 @@ EXPECTED_API_FILES = [
     "14-runtime.md",
     "15-devstage.md",
     "16-auth-and-misc.md",
+    "17-feedback.md",
+    "18-patrol.md",
+    "19-plugins.md",
     "README.md",
 ]
 
