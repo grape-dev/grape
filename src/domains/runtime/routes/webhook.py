@@ -922,12 +922,14 @@ def _qa_review_retry_after_seconds() -> int:
     下游 coding 的剩余时长不可预知，默认 60s 给 Agent 一个可程序化等待的节拍，
     可用 ``A2A_QA_REVIEW_RETRY_AFTER_SECONDS`` 覆盖（非法值回退默认）。
 
-    Design decision (this batch): 60s 无既有同值基线（全仓 Retry-After 先例仅
-    exception_handlers.py 的 DB 锁 2s，域不同不引）。取 60s 为可程序化等待的重试
-    节拍——小到不空转、大到跨过下游 coding 评审的典型步进。
-    Five-source status: design rationale declared at review time; no recorded
-    prior baseline — value is NOT anchored to a pre-existing source (arch gate
-    §9). If a measured/vendor/standard source is later found, update this note.
+    # 数值五源（架构闸 §9）：来源=本项目既有基线（本人已验证）。base
+    # repo_bot_status.py:35-36 _PROBE_BACKOFF_SECONDS 缺省 60s（取上游 429
+    # Retry-After 典型值，QA F2 已含 rationale 记录）——同项目、同语义（上游
+    # 429 退避节拍）的真实同值先例，本值沿用 60s 保持仓内 Retry-After 口径一致。
+    取 60s 为可程序化等待的重试节拍——小到不空转、大到跨过下游 coding 评审的
+    典型步进。
+    Five-source status: anchored to a verified prior baseline (repo_bot_status.py
+    _PROBE_BACKOFF_SECONDS=60, arch gate §9).
     """
     raw = os.environ.get("A2A_QA_REVIEW_RETRY_AFTER_SECONDS", "")
     try:

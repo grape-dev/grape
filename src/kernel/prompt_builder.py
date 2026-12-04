@@ -935,12 +935,12 @@ def _collect_user_images_for_injection(repo_key: str, owner: str, repo: str, iss
 
 _COMMENT_FILE_CACHE: dict = {}
 
-# Design decision (this batch): 同文件既有评论媒体缓存窗口为 600s（base 75088438b4
-# prompt_builder.py:2531 _COMMENT_MEDIA_CACHE_TTL，已验证），本缓存取其一半偏重新鲜度
-# ——5 分钟内复用避免每 agent 重复下载，超时重拉。无 300s 同值基线。
-# Five-source status: design rationale declared at review time; no recorded
-# prior baseline — value is NOT anchored to a pre-existing source (arch gate §9).
-# If a measured/vendor/standard source is later found, update this note.
+# 数值五源（架构闸 §9）：来源=本项目既有基线（本人已验证）+ 本项目实测
+# （evidence-v2/numeric_measurements.md 实验 3）。既有基线：同文件既有评论媒体
+# 缓存窗口为 600s（base 75088438b4 prompt_builder.py:2531 _COMMENT_MEDIA_CACHE_TTL，
+# 已验证），本缓存取其一半偏重新鲜度。实测：TTL 内缓存命中 0.001ms vs 冷路径
+# 53.3ms（含一次模拟 50ms 鉴权下载，n=30/200），缓存过期后半冷幂等回退 2.5ms
+# ——流水线多 agent 300s 内装配同一 issue 时每 agent 省全量下载，实测支持该值。
 _COMMENT_FILE_CACHE_TTL = 300  # 秒；评论附件落库后 5 分钟内复用，避免每 agent 重复下载
 
 # 数值五源（架构闸 §9）：来源=本项目既有基线（本人已验证）。base 75088438b4

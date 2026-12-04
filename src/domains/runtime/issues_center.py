@@ -6075,14 +6075,12 @@ def repair_issue_pending_attachment_links(repo_key: str, owner: str, repo: str,
 
 _PENDING_REDIRECT_CACHE: dict = {}
 _PENDING_REDIRECT_LOCK = threading.Lock()
-# Design decision (this batch): MISS=30s 与 base 75088438b4 issues_center.py:4097
-# 既有 DEDUP_RECHECK_DELAY_SEC 缺省 30s 同值（已验证），作为未命中后允许重试的窗口；
-# HIT=3600s 无既有同值基线——命中说明重定向目标已稳定，缓存 1 小时防每次正文渲染
-# 全量重算归档重定向。
-# Five-source status: 30s matches a verified prior default; 3600 is a design
-# rationale declared at review time — NOT anchored to a pre-existing source
-# (arch gate §9). If a measured/vendor/standard source is later found, update
-# this note.
+# 数值五源（架构闸 §9）：MISS=30s 来源=既有基线（本人已验证，base 75088438b4
+# issues_center.py:4097 DEDUP_RECHECK_DELAY_SEC 缺省 30s 同值）；HIT=3600s 来源=
+# 本项目实测（evidence-v2/numeric_measurements.md 实验 4）。实测：命中缓存
+# 0.001ms vs 冷路径全量重扫 0.553ms（本地 50 归档目录，n=100/200，约 500 倍）；
+# 命中说明重定向目标已稳定，3600s 避免同一旧链接每次正文渲染全量重算——实测
+# 方向性支持（OBS 枚举模式成本更高，本地数字为收益下界，OBS 未测）。
 _PENDING_REDIRECT_TTL_HIT = 3600.0
 _PENDING_REDIRECT_TTL_MISS = 30.0
 

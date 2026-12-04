@@ -8002,12 +8002,11 @@ def _baseline_issue_key(issue) -> str:
 # 3 台不同引擎反复 mismatch 却始终未熔断。改为从持久化失败记录（agent_tasks.errors）
 # 按 (repo, issue, error_type) 统计窗口内次数；DB 不可用时回退进程内计数（测试兼容）。
 _BASELINE_ESCALATED_MARKER = "BASELINE_FAILURE_ESCALATED"
-# Design decision (this batch): 500 取为既有扫描上界之间的量级——claim 候选扫描
-# 200（base 75088438b4 service.py:3726）与失败回填扫描上界 5000（base issues_center.py:1639）
-# 之间，够覆盖熔断统计窗口又不拖慢持久化失败记录查询。
-# Five-source status: design rationale declared at review time; no recorded
-# prior baseline — value is NOT anchored to a pre-existing source (arch gate §9).
-# If a measured/vendor/standard source is later found, update this note.
+# 数值五源（架构闸 §9）：来源=本项目实测（evidence-v2/numeric_measurements.md
+# 实验 1）。设计取值为既有扫描上界之间的量级——claim 候选扫描 200（base
+# 75088438b4 service.py:3726）与失败回填扫描上界 5000（base issues_center.py:1639）
+# 之间；实测：满量 500 行全量扫描 mean=4.5ms / p95=4.7ms（n=200，含 SQL 取数+
+# 全量行解析+计数），远低于健康检查可接受窗口（<100ms 量级）——实测支持该值。
 _PERSISTED_BASELINE_SCAN_LIMIT = 500
 
 
