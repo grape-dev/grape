@@ -1226,6 +1226,33 @@ def test_repair_host_ping_rebuild_writes_audit_row(monkeypatch):
     assert added, "重建后仍要落库新 hook 状态"
 
 
+def test_token_candidate_skips_undecryptable_rc(monkeypatch, caplog):
+    """F1（架构守护 Critical）：rc 解不开时不得把密文当令牌上送（fail-open → 401）。
+
+    口径与 `get_platform_webhook_token` 一致：解不开 = 该候选不可用，跳过 + 告警。
+    """
+    import src.domains.insight.public as insight_public
+    import src.domains.mgmt.user.db as mgmt_db
+
+    bad = "deadkid:AAAAAAAAAAAAAAAA:AAAAAAAAAAAAAAAA"
+    monkeypatch.setattr(insight_public, "repo_credential_value",
+                        lambda rk, ct: bad)
+    monkeypatch.setattr(mgmt_db, "get_platform_webhook_token", lambda rk: "")
+    monkeypatch.setattr(mgmt_db, "get_repo_bot_token_no_global", lambda rk: "")
+
+    def _boom(raw):
+        raise ValueError("UnknownKeyError: deadkid")
+
+    monkeypatch.setattr(mgmt_db, "_decrypt_repo_secret", _boom)
+
+    with caplog.at_level("WARNING"):
+        cands = align._default_token_candidates("github:o/r")
+
+    values = [c for _src, c in cands]
+    assert bad not in values, f"密文绝不能进候选令牌链：{cands}"
+    assert bad not in caplog.text, "告警不得包含密文值"
+
+
 def test_repair_host_resolve_rebuild_audits_after_rebuild(monkeypatch):
     """CS2-04：path A 残留 secret → resolve 判 rebuild（删旧 hook），入口随后建新 hook。
 

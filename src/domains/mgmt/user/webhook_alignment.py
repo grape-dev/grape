@@ -259,8 +259,14 @@ def _default_token_candidates(repo_key: str) -> list[tuple[str, str]]:
         if _rc_val:
             try:
                 _rc_val = _decrypt_repo_secret(_rc_val)
-            except Exception:  # noqa: BLE001 - 明文兼容期：解不开按原值（与既有读点同口径）
-                pass
+            except Exception as e:  # noqa: BLE001 - 解不开必须丢弃候选，不得 fail-open
+                # F1（架构守护 Critical）：rc 写侧是 N3 信封，解不开（密钥环缺 kid/坏信封）
+                # 时若沿用密文，候选链会把它当令牌放进 `Authorization` 发给上游 → 401，
+                # 该仓恒 webhook_pending；与 `get_platform_webhook_token` 的 fail-closed
+                # 口径一致：跳过该候选并告警（不含值）。
+                log.warning(f"webhook alignment: rc secret unusable (decrypt failed) "
+                            f"({repo_key}): {type(e).__name__}")
+                _rc_val = ""
         _add("repo_credential", _rc_val)
     except Exception as e:  # noqa: BLE001
         log.warning(f"webhook alignment: rc webhook lookup failed ({repo_key}): {e}")
@@ -624,6 +630,8 @@ def _load_cooldowns() -> dict[str, float]:
 
 
 #: 冷却表上限与保留期：只服务「同仓 1h 不重建」，过期项必须淘汰（CS4-22）
+#: TTL 取 24h = 24 倍节流窗口：淘汰只影响「陈旧项是否还留在快照里」，
+#: 与重建判定无关（取大只会多留几条无用项，取小会丢正在节流的仓），故无测量依赖（I4）。
 _COOLDOWN_MAX = 4096
 _COOLDOWN_TTL_SEC = 24 * 3600
 
