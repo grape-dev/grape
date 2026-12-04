@@ -3169,8 +3169,16 @@ def _requeue_workspace_preflight(*, task_id: str, repo_key: str, agent_type: str
             return out
         env = {}
         try:
-            env = _json.loads(env_extra or "{}") if isinstance(env_extra, str) else (env_extra or {})
-        except Exception:
+            if env_extra:
+                # agent_tasks.env_extra 落库为 enc:v1 信封（#2423）；直接 json.loads
+                # 会解信封失败退化为 {}，导致 PR_NUMBER/GRAPE_REVIEW_HEAD_* 丢失、
+                # requeue 重建不进 PR 维度（#6038 QA）。与 agent.py 同口径先解密。
+                from src.domains.runtime.engine.env_extra_security import decrypt_env_extra
+                env = decrypt_env_extra(env_extra, task_id=task_id,
+                                        agent_type=agent_type) or {}
+        except Exception as _env_e:
+            log.warning(f"no_progress: requeue preflight env_extra decrypt failed "
+                        f"task={task_id}: {_env_e}")
             env = {}
         _pr = str(env.get("PR_NUMBER") or env.get("pr_number") or "")
         ws = (cwd or "").strip()

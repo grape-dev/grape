@@ -15,7 +15,9 @@ PR head 实际另有提交，Agent 必须自行 checkout+reset 才能开工。�
 """
 from __future__ import annotations
 
+import glob
 import inspect
+import os
 import subprocess
 
 import pytest
@@ -156,6 +158,62 @@ def test_related_repo_does_not_inherit_main_pr_head(src_repo, monkeypatch):
         RK, "coding", ISSUE, pr_number=PR, delivery_sha=pr_head,
         delivery_ref="feat/pr", strict_delivery=False)
     assert _head(wt) == base_sha
+
+
+def test_author_realign_archives_unpushed_commits_before_reset(src_repo):
+    """Issue #2041 回归：干净但本地领先 PR head 的未推送提交，reset 前必须归档。"""
+    pr_head = _branch_commit(src_repo, "feat/pr", "pr.txt", "pr change\n")
+    wt = repogit.ensure_issue_worktree(
+        RK, "coding", ISSUE, pr_number=PR, author_pr_head=True,
+        delivery_sha=pr_head, delivery_ref="feat/pr")
+    assert _head(wt) == pr_head
+    open(os.path.join(wt, "local.txt"), "w", encoding="utf-8").write("local only\n")
+    assert _git(["add", "local.txt"], wt).returncode == 0
+    assert _git(["commit", "-m", "local unpushed"], wt).returncode == 0
+    local_sha = _head(wt)
+    assert local_sha != pr_head
+
+    # 再次按原 PR head 对齐 = 非快进 reset，旧本地提交必须先进归档。
+    repogit.ensure_issue_worktree(
+        RK, "coding", ISSUE, pr_number=PR, author_pr_head=True,
+        delivery_sha=pr_head, delivery_ref="feat/pr")
+    assert _head(wt) == pr_head, "对齐后 HEAD 应回到 PR head"
+
+    from src.domains.runtime.engine.worktree_guard import reset_archive_root
+    bundles = glob.glob(os.path.join(reset_archive_root(RK), "*", "*", "*.bundle"))
+    assert bundles, "非快进 reset 前必须生成归档 bundle，不得静默丢弃本地提交"
+    preserved = False
+    for bundle in bundles:
+        r = subprocess.run(["git", "bundle", "list-heads", bundle],
+                           capture_output=True, text=True)
+        if r.returncode == 0 and local_sha in (r.stdout or ""):
+            preserved = True
+            break
+    assert preserved, f"归档 bundle 未保全被 reset 丢弃的本地提交 {local_sha[:12]}"
+
+
+def test_author_realign_refuses_reset_when_archive_incomplete(src_repo, monkeypatch):
+    """归档不完整时 fail-closed：拒绝 reset，保留现场。"""
+    pr_head = _branch_commit(src_repo, "feat/pr", "pr.txt", "pr change\n")
+    wt = repogit.ensure_issue_worktree(
+        RK, "coding", ISSUE, pr_number=PR, author_pr_head=True,
+        delivery_sha=pr_head, delivery_ref="feat/pr")
+    open(os.path.join(wt, "local.txt"), "w", encoding="utf-8").write("local only\n")
+    assert _git(["add", "local.txt"], wt).returncode == 0
+    assert _git(["commit", "-m", "local unpushed"], wt).returncode == 0
+    local_sha = _head(wt)
+
+    from src.domains.runtime.engine import worktree_guard
+    monkeypatch.setattr(
+        worktree_guard, "archive_worktree_before_reset",
+        lambda *a, **k: {"risk": True, "ok": False, "error": "snapshot incomplete"})
+
+    with pytest.raises(repogit.WorkspaceBaselineError) as ei:
+        repogit.ensure_issue_worktree(
+            RK, "coding", ISSUE, pr_number=PR, author_pr_head=True,
+            delivery_sha=pr_head, delivery_ref="feat/pr")
+    assert "reset_archive_failed" in ei.value.reason
+    assert _head(wt) == local_sha, "归档失败必须保留现场，不得 reset"
 
 
 def test_dispatch_paths_inject_pr_head_for_coding():

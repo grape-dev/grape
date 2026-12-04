@@ -5366,13 +5366,19 @@ def _align_inspector_delivery(issue_dir: str, base: str, issue_num, delivery_bra
 
 
 def _align_author_worktree_to_sha(issue_dir: str, delivery_sha: str, base: str = "",
-                                  token: str = "", repo_key: str = "") -> dict:
+                                  token: str = "", repo_key: str = "",
+                                  issue_num=None, agent_type: str = "coding",
+                                  base_branch: str = "", task_id: str = "") -> dict:
     """把 author（coding）PR 工位当前分支同步到被审 PR head sha（Issue #6038）。
 
     与 inspector 的 ``align_worktree_to_delivery`` 不同：coding 需要在工位分支上
     继续提交/推送，因此用 ``reset --hard <sha>`` 同步**当前本地分支**（不 detach）；
     本地分支名仍保持 PR 维度派生名 ``feat/issue-N-pr-P``（#3375），不与 Issue 维度
     分支争抢。平台物化目录/askpass 等忽略项不视为脏，不阻断对齐。
+
+    Issue #2041 回归：干净工位但本地 HEAD 含 PR head 之外的未推送提交（非快进）时，
+    ``reset --hard`` 会静默丢提交。重置前先走 ``archive_worktree_before_reset`` 保全
+    （HEAD 链 bundle + manifest 归档记录），归档失败 fail-closed 拒绝重置。
 
     Returns {"ok", "old_sha", "new_sha", "reason", "stderr"}。
     """
@@ -5399,13 +5405,42 @@ def _align_author_worktree_to_sha(issue_dir: str, delivery_sha: str, base: str =
                     f"old={(old_sha or '?')[:12]} target={delivery_sha[:12]} "
                     f"files={dirty_paths[:5]}")
         return out
-    if not _delivery_object_present(issue_dir, delivery_sha, token=token):
+    _delivery_ready = _delivery_object_present(issue_dir, delivery_sha, token=token)
+    if not _delivery_ready:
         _ok, _detail = _bring_delivery_object_to_worktree(
             issue_dir, delivery_sha, base=base, token=token, repo_key=repo_key)
+        _delivery_ready = bool(_ok)
         if not _ok:
             out["stderr"] = _detail
             log.warning(f"repogit: author head {delivery_sha[:12]} missing in "
                         f"{issue_dir}; fetch from base failed: {_detail}")
+    if old_sha and _delivery_ready:
+        # 非快进（old_sha 不是 delivery_sha 祖先）= reset 会丢弃本地未推送提交。
+        _anc = _run_git(["-C", issue_dir, "merge-base", "--is-ancestor",
+                         old_sha, delivery_sha], token=token)
+        if _anc is None or _anc.returncode != 0:
+            try:
+                from src.domains.runtime.engine.worktree_guard import (
+                    archive_worktree_before_reset)
+                _arch = archive_worktree_before_reset(
+                    issue_dir, repo_key, issue_num if issue_num is not None else "",
+                    agent_type, token=token, base_branch=base_branch,
+                    reason="author_pr_head_align", task_id=task_id)
+            except Exception as _ae:  # noqa: BLE001 - 归档守卫异常一律拒绝重置
+                out["reason"] = "reset_archive_failed"
+                out["stderr"] = f"archive guard exception: {_ae}"
+                log.warning(f"repogit: author reset archive guard failed {issue_dir} "
+                            f"old={(old_sha or '?')[:12]} "
+                            f"target={delivery_sha[:12]}: {_ae}")
+                return out
+            if _arch.get("risk") and not _arch.get("ok"):
+                out["reason"] = "reset_archive_failed"
+                out["stderr"] = (_arch.get("error") or "archive incomplete")
+                log.warning(f"repogit: author reset refused (archive incomplete) "
+                            f"{issue_dir} old={old_sha[:12]} "
+                            f"target={delivery_sha[:12]} "
+                            f"error={out['stderr'][:300]}")
+                return out
     r = _run_git(["-C", issue_dir, "reset", "--hard", delivery_sha],
                  token=token, timeout=_GIT_DELIVERY_ALIGN_TIMEOUT)
     if r is None or r.returncode != 0:
@@ -5427,7 +5462,9 @@ def _align_author_worktree_to_sha(issue_dir: str, delivery_sha: str, base: str =
 def _align_author_pr_delivery(issue_dir: str, base: str, issue_num,
                               delivery_info=None, token: str = "",
                               delivery_sha: str = "", delivery_ref: str = "",
-                              pr_number="", repo_key: str = "") -> dict:
+                              pr_number="", repo_key: str = "",
+                              agent_type: str = "coding",
+                              base_branch: str = "", task_id: str = "") -> dict:
     """PR 触发的 coding 工位按被审 PR head sha 同步并就绪校验（Issue #6038）。
 
     - head sha 来源：派发注入的 ``delivery_sha``（GRAPE_REVIEW_HEAD_SHA）优先，
@@ -5468,7 +5505,9 @@ def _align_author_pr_delivery(issue_dir: str, base: str, issue_num,
             worktree_head_sha(issue_dir, token=token) or "",
             None, None, reason="delivery_head_unrefreshable")
     align = _align_author_worktree_to_sha(
-        issue_dir, expected, base=base, token=token, repo_key=repo_key)
+        issue_dir, expected, base=base, token=token, repo_key=repo_key,
+        issue_num=issue_num, agent_type=agent_type, base_branch=base_branch,
+        task_id=task_id)
     if not align.get("ok"):
         _ro = readonly_errno_reason(issue_dir, base)
         if _ro:
@@ -7116,7 +7155,19 @@ def _ensure_issue_worktree_impl(repo_key: str, agent_type: str, issue_num, token
                     issue_dir, base, issue_num,
                     delivery_info=delivery_info, token=token,
                     delivery_sha=delivery_sha, delivery_ref=delivery_ref,
-                    pr_number=pr_number, repo_key=repo_key)
+                    pr_number=pr_number, repo_key=repo_key,
+                    agent_type=agent_type, base_branch=base_branch,
+                    task_id=task_id)
+                # Issue #6038 QA：author 工位在此才 reset 到 PR head，先前落的保真基线
+                # 取的是对齐前树；对齐后刷新，避免任务收尾误报基线漂移。
+                if not foreign_kept and isinstance(_align_res, dict) and (
+                        _align_res.get("aligned")):
+                    try:
+                        from src.domains.runtime.engine.worktree_guard import save_baseline
+                        save_baseline(issue_dir, token=token)
+                    except Exception as _fg2_e:
+                        log.warning(f"repogit fidelity baseline refresh after author "
+                                    f"align failed {repo_key}: {_fg2_e}")
             else:
                 # Issue #5981：执行时锚点漂移并在刷新后仍无法对齐 → **同进程重试对齐一次**
                 # （不是重新派发 A2A 事件；上限一次，防活锁）：重新拉取最新 pulls head 再
