@@ -212,7 +212,7 @@ def main():
     lines = [
         "# 端点压测证据（A3/A4）— evidence-v2",
         "",
-        "- 环境：本地 TestClient（`/root/wt-dev`，.venv，sqlite test_sessions.db），模拟数据，"
+        "- 环境：本地 TestClient（`<workdir>`，.venv，sqlite test_sessions.db），模拟数据，"
         "网络打桩（VCS create_client / get_gitcode_token），不触生产/远端。",
         "- 每端点连打 %d 次；阈值=业务要求 Issue #2403：A3 ≥ 50 tps，A4 p95 < 200ms。" % N,
         "- redispatch 压测打 #4965 自循环 409 护栏路径（新代码路径本身）；"

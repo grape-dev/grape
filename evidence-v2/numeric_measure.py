@@ -7,7 +7,7 @@
   3. _COMMENT_FILE_CACHE_TTL = 300            （prompt_builder.py 缓存窗口）
   4. _PENDING_REDIRECT_TTL_HIT = 3600.0       （issues_center.py 命中缓存）
 
-环境：本地 /root/wt-dev，.venv 串行，sqlite test_sessions.db，模拟数据，
+环境：本地 <workdir>，.venv 串行，sqlite test_sessions.db，模拟数据，
 网络打桩（VCS create_client / get_gitcode_token），不触生产/远端。
 """
 import os

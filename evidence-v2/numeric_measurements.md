@@ -1,6 +1,6 @@
 # 数值实测证据（B2 第三轮）— evidence-v2
 
-- 环境：本地 `/root/wt-dev`，.venv，串行，sqlite test_sessions.db，模拟数据，
+- 环境：本地 `<workdir>`，.venv，串行，sqlite test_sessions.db，模拟数据，
   网络打桩（VCS create_client / get_gitcode_token / download_user_attachment_file），
   不触生产/远端。脚本：`numeric_measure.py`（原始数字：`numeric_measure_raw.json`）。
 - 纪律：不达标/不支持如实写；无法本地测量的子项明确标注「需要生产数据」。
