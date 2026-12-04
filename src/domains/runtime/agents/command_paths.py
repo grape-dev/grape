@@ -33,7 +33,7 @@ import re
 # ── heredoc 定界符：<<-? 可选引号包裹 ───────────────────────────────────────
 # 形态：<<EOF / <<'EOF' / <<"EOF" / <<-EOF / <<-'EOF' / << "EOF"（含空白）
 _HEREDOC_OPENER_RE = re.compile(
-    r"<<-?\s*(?P<quote>['\"]?)(?P<delim>[A-Za-z_][A-Za-z0-9_-]*)\s*(?P=quote)"
+    r"<<-?[ \t]*(?P<quote>['\"]?)(?P<delim>[A-Za-z_][A-Za-z0-9_-]*)[ \t]*(?P=quote)"
 )
 
 
@@ -98,7 +98,12 @@ def _heredoc_blocks(text: str):
     """
     if "<<" not in text:
         return
+    consumed: list[tuple[int, int]] = []
     for m in _HEREDOC_OPENER_RE.finditer(text):
+        # 正文里的伪定界符（如 heredoc 内容中的 `<<FAKE`）不是新的 heredoc：
+        # 若 opener 落在已解析的正文区间内，跳过，避免其结束行把真实命令吞掉。
+        if any(start <= m.start() < end for start, end in consumed):
+            continue
         delim = m.group("delim")
         nl = text.find("\n", m.end())
         if nl == -1:
@@ -118,6 +123,7 @@ def _heredoc_blocks(text: str):
             if line_end == -1:
                 break
             pos = line_end + 1
+        consumed.append((body_start, body_end))
         yield body_start, body_end, closed
 
 

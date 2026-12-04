@@ -78,6 +78,45 @@ class TestCommandForProcessScan:
         assert "pytest" not in scanned
         assert "start(" not in scanned
 
+    def test_bare_heredoc_body_masked(self):
+        cmd = "cat <<EOF\npytest build test\nEOF"
+        scanned = command_for_process_scan(cmd)
+        assert "cat" in scanned
+        for token in ("pytest", "build", "test"):
+            assert token not in scanned
+
+    def test_bare_heredoc_with_redirect_masks_all_body_lines(self):
+        cmd = (
+            "cat > /tmp/game.py <<EOF\n"
+            "class Game:\n"
+            " def start(self):\n"
+            "  pytest_build_test()\n"
+            "EOF"
+        )
+        scanned = command_for_process_scan(cmd)
+        assert "/tmp/game.py" in scanned
+        for token in ("class Game", "start(", "pytest", "build", "test"):
+            assert token not in scanned
+
+    def test_dash_heredoc_body_masked(self):
+        cmd = "cat > /tmp/a.md <<-EOF\n\tpytest build start()\n\tEOF"
+        scanned = command_for_process_scan(cmd)
+        assert "/tmp/a.md" in scanned
+        for token in ("pytest", "build", "start("):
+            assert token not in scanned
+
+    def test_fake_opener_in_body_does_not_swallow_real_command(self):
+        cmd = (
+            "cat > /tmp/f <<'EOF'\n"
+            "text <<FAKE\n"
+            "EOF\n"
+            "bash -c 'pytest -q'\n"
+            "FAKE"
+        )
+        scanned = command_for_process_scan(cmd)
+        assert "bash -c 'pytest -q'" in scanned
+        assert "text <<FAKE" not in scanned
+
     def test_real_command_unchanged(self):
         cmd = "pytest -q tests/ && npm install"
         assert command_for_process_scan(cmd) == cmd
@@ -142,6 +181,17 @@ class TestLongRunningHint:
 
     def test_unparsable_input_keeps_conservative_scan(self):
         snap = _snapshot([_msg(1, "bash", "pytest -q")])
+        assert snap["effective_progress"]["long_running_hint"] is True
+
+    def test_fake_opener_in_body_keeps_real_command_hint(self):
+        cmd = (
+            "cat > /tmp/f <<'EOF'\n"
+            "text <<FAKE\n"
+            "EOF\n"
+            "bash -c 'pytest -q'\n"
+            "FAKE"
+        )
+        snap = _snapshot([_msg(1, "bash", json.dumps({"command": cmd}))])
         assert snap["effective_progress"]["long_running_hint"] is True
 
 
