@@ -158,8 +158,21 @@ def has_active_pipeline_nodes(repo_key: str, issue_number) -> bool:
         return True
 
 
+def _text_mentions_issue_ref(text, issue_num) -> bool:
+    """任意文本（push 事件 payload/title 等）是否引用了该 Issue 的分支。
+
+    与分支探针共用同一编号边界：``issue-{N}`` 后紧跟数字视为其它 Issue
+    （``issue-6`` 不得命中 ``issue-6020`` / ``issue-61``），其余视为引用
+    （``issue-{N}`` 结束、``-<desc>``、引号/空白等 payload 终止符）。
+    """
+    if not text:
+        return False
+    import re
+    return re.search(r"issue-" + re.escape(str(issue_num)) + r"(?!\d)", str(text)) is not None
+
+
 def _has_local_artifact(repo_key: str, issue_number) -> bool:
-    """本地台账证据：该需求有 PR 族事件或含 feat/issue-N 的 push 事件。"""
+    """本地台账证据：该需求有 PR 族事件或引用了本 Issue 分支的 push 事件。"""
     _variants = _issue_variants(issue_number)
     if not _variants:
         return False
@@ -176,11 +189,17 @@ def _has_local_artifact(repo_key: str, issue_number) -> bool:
                 (repo_key, *_variants))
             if c.fetchone() is not None:
                 return True
+            # SQL LIKE 只做候选粗筛，编号边界在 Python 侧按与分支探针一致的
+            # ``issue-{N}(?!\\d)`` 判定，避免 ``issue-6`` 命中 ``issue-6020``。
             c.execute(
-                "SELECT 1 FROM events WHERE repo_key=? AND event_type='push' "
-                "AND (payload LIKE ? OR title LIKE ?) LIMIT 1",
-                (repo_key, f"%feat/issue-{_num}%", f"%feat/issue-{_num}%"))
-            return c.fetchone() is not None
+                "SELECT payload, title FROM events WHERE repo_key=? "
+                "AND event_type='push' AND (payload LIKE ? OR title LIKE ?)",
+                (repo_key, f"%issue-{_num}%", f"%issue-{_num}%"))
+            for payload, title in c.fetchall():
+                if (_text_mentions_issue_ref(payload, _num)
+                        or _text_mentions_issue_ref(title, _num)):
+                    return True
+            return False
     except Exception as e:  # noqa: BLE001 - 读失败保守视为已有产物
         log.warning(f"issue-closed-autoclose: local artifact query failed "
                     f"{repo_key}/#{issue_number}: {e}")
@@ -188,17 +207,18 @@ def _has_local_artifact(repo_key: str, issue_number) -> bool:
 
 
 def _branch_matches_issue(ref, issue_num) -> bool:
-    """分支/PR 源分支是否属于该 Issue：``feat/issue-{N}`` 或 ``feat/issue-{N}-<desc>``。
+    """分支/PR 源分支是否属于该 Issue：``<前缀>/issue-{N}(-<desc>)``。
 
-    CONTRIBUTING §2.2 约定分支名为 ``<前缀>/<issue 号>-<简短描述>``，因此只做精确
-    相等会把绝大多数真实分支漏判为「无产物」而误收口。这里按前缀匹配，同时用
-    ``-`` 边界避免 ``feat/issue-1`` 误命中 ``feat/issue-10``。
+    CONTRIBUTING §2.2 约定分支名为 ``<前缀>/<issue 号>-<简短描述>``，前缀不限于
+    ``feat``（仓库实际存在 ``fix/issue-3469-...`` 等），因此只看末段是否以
+    ``issue-{N}`` 开头；再用 ``-`` 边界避免 ``issue-1`` 误命中 ``issue-10``。
     """
     _ref = str(ref or "").strip()
     if not _ref:
         return False
-    _base = f"feat/issue-{issue_num}"
-    return _ref == _base or _ref.startswith(_base + "-")
+    _segment = _ref.rsplit("/", 1)[-1]
+    _base = f"issue-{issue_num}"
+    return _segment == _base or _segment.startswith(_base + "-")
 
 
 def _pr_source_branch(pr) -> str:

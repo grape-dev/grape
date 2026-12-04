@@ -264,6 +264,55 @@ def _patch_vcs(monkeypatch, client):
     monkeypatch.setattr(issues_center, "_pr_vcs_client", lambda *a: client)
 
 
+def _patch_push_ledger(monkeypatch, rows):
+    """真实 SQLite 台账：只放 push 事件，验证 ``_has_local_artifact`` 的 SQL 与边界。"""
+    import sqlite3
+    conn = sqlite3.connect(":memory:")
+    conn.execute(
+        "CREATE TABLE events (repo_key TEXT, issue_id TEXT, event_type TEXT, "
+        "payload TEXT, title TEXT)")
+    conn.executemany(
+        "INSERT INTO events (repo_key, issue_id, event_type, payload, title) "
+        "VALUES (?, ?, ?, ?, ?)", rows)
+    conn.commit()
+    monkeypatch.setattr("src.kernel.owner_db.db_pair",
+                        lambda domain=None: (conn, contextlib.nullcontext()))
+    return conn
+
+
+def test_has_local_artifact_fix_branch_push(monkeypatch):
+    """CONTRIBUTING 允许任意前缀；fix/issue-{N}-<desc> 必须识别为代码产物。"""
+    _patch_push_ledger(monkeypatch, [(
+        "gitcode:o/r", "", "push",
+        '{"ref": "refs/heads/fix/issue-42-resolve", "commits": []}', "")])
+    assert ac._has_local_artifact("gitcode:o/r", 42) is True
+
+
+def test_has_local_artifact_prefix_number_does_not_match(monkeypatch):
+    """issue 6 不得被 issue-6020 / issue-61 的 push 台账误判为已有产物。"""
+    _patch_push_ledger(monkeypatch, [
+        ("gitcode:o/r", "", "push", '{"ref": "refs/heads/feat/issue-6020-x"}', ""),
+        ("gitcode:o/r", "", "push", '{"ref": "refs/heads/feat/issue-61-fix"}', ""),
+    ])
+    assert ac._has_local_artifact("gitcode:o/r", 6) is False
+    assert ac._has_local_artifact("gitcode:o/r", 6020) is True
+    assert ac._has_local_artifact("gitcode:o/r", 61) is True
+
+
+def test_has_local_artifact_quoted_ref_boundary(monkeypatch):
+    """payload 中 ref 以引号结束（issue-{N}"）也必须命中，不能被数字边界误杀。"""
+    _patch_push_ledger(monkeypatch, [(
+        "gitcode:o/r", "", "push", '{"ref": "refs/heads/feat/issue-42"}', "")])
+    assert ac._has_local_artifact("gitcode:o/r", 42) is True
+
+
+def test_has_code_artifacts_fix_branch_with_suffix(monkeypatch):
+    """分支探针不硬编码 feat/；fix/issue-{N}-<desc> 也要识别。"""
+    _patch_vcs(monkeypatch, _FakeVcsClient(
+        branches=[{"name": "fix/issue-42-crash"}]))
+    assert ac.has_code_artifacts("gitcode:o/r", 42) is True
+
+
 def test_has_code_artifacts_branch_with_suffix(monkeypatch):
     """CONTRIBUTING §2.2 分支 feat/issue-{N}-<desc> 必须被识别为代码产物。"""
     _patch_vcs(monkeypatch, _FakeVcsClient(
