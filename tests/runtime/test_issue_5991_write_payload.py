@@ -143,3 +143,110 @@ class TestLongRunningHint:
     def test_unparsable_input_keeps_conservative_scan(self):
         snap = _snapshot([_msg(1, "bash", "pytest -q")])
         assert snap["effective_progress"]["long_running_hint"] is True
+
+
+# ── 用户可见写入路径：目标路径解析 + 长驻扫描均接受 ─────────────────────
+
+class TestUserVisibleWriteAcceptance:
+    def test_start_payload_write_parses_target_and_is_not_rejected(self):
+        # 现场命令：写入含 start(...) 的源码。目标路径解析成功（不触发
+        # 「从命令中解析目标路径失败」），长驻扫描不置位（不被整体拒绝）。
+        cmd = (
+            "cat > /tmp/game.py <<'EOF'\n"
+            "class Game:\n"
+            "    def start(self):\n"
+            "        pytest_build_test_apply()\n"
+            "EOF"
+        )
+        assert extract_write_targets(cmd) == ["/tmp/game.py"]
+        scanned = command_for_process_scan(cmd)
+        assert "/tmp/game.py" in scanned
+        for token in ("start(", "pytest", "build", "test"):
+            assert token not in scanned
+        snap = _snapshot([_msg(1, "bash", json.dumps({"command": cmd}))])
+        assert snap["effective_progress"]["long_running_hint"] is False
+
+    def test_echo_start_write_parses_target(self):
+        cmd = "echo 'def start(self): pytest build' > /tmp/a.py"
+        assert extract_write_targets(cmd) == ["/tmp/a.py"]
+        scanned = command_for_process_scan(cmd)
+        assert "start(" not in scanned and "pytest" not in scanned
+        snap = _snapshot([_msg(1, "bash", json.dumps({"command": cmd}))])
+        assert snap["effective_progress"]["long_running_hint"] is False
+
+
+class TestCompositeWriteAndRealCommand:
+    """写入段 + 真实执行段复合命令：写正文剥离不得跨段吞掉真实长驻命令。"""
+
+    def test_semicolon_write_then_bash_pytest_detected(self):
+        cmd = "echo x > /tmp/f; bash -c 'pytest -q'"
+        assert "pytest" in command_for_process_scan(cmd)
+        snap = _snapshot([_msg(1, "bash", json.dumps({"command": cmd}))])
+        assert snap["effective_progress"]["long_running_hint"] is True
+
+    def test_pipe_echo_tee_then_bash_pytest_detected(self):
+        cmd = "echo x | tee /tmp/f | bash -c 'pytest -q'"
+        assert "pytest" in command_for_process_scan(cmd)
+        snap = _snapshot([_msg(1, "bash", json.dumps({"command": cmd}))])
+        assert snap["effective_progress"]["long_running_hint"] is True
+
+    def test_pipe_cat_tee_then_bash_npm_install_detected(self):
+        cmd = "cat log | tee /tmp/f | bash -c 'npm install'"
+        assert "npm install" in command_for_process_scan(cmd)
+        snap = _snapshot([_msg(1, "bash", json.dumps({"command": cmd}))])
+        assert snap["effective_progress"]["long_running_hint"] is True
+
+    def test_quoted_separator_does_not_split_echo_data(self):
+        cmd = "echo 'a && pytest b' > /tmp/f; bash -c 'pytest -q'"
+        scanned = command_for_process_scan(cmd)
+        assert "pytest b" not in scanned
+        assert "pytest" in scanned
+        snap = _snapshot([_msg(1, "bash", json.dumps({"command": cmd}))])
+        assert snap["effective_progress"]["long_running_hint"] is True
+
+
+# ── 写文件工具的 path 是数据，不参与长驻扫描 ───────────────────────────
+
+class TestWriteToolPathIsData:
+    def test_test_path_not_hint(self):
+        payload = {"path": "tests/runtime/test_foo.py", "content": "x"}
+        snap = _snapshot([_msg(1, "write_file", json.dumps(payload))])
+        assert snap["effective_progress"]["long_running_hint"] is False
+
+    def test_build_path_not_hint(self):
+        payload = {"file_path": "src/build/settings.py", "content": "x"}
+        snap = _snapshot([_msg(1, "edit", json.dumps(payload))])
+        assert snap["effective_progress"]["long_running_hint"] is False
+
+    def test_dispatch_with_real_command_still_detected(self):
+        # dispatch 含 patch 子串，但不是写文件工具；真实长驻命令必须识别。
+        payload = {"command": "pytest -q"}
+        snap = _snapshot([_msg(1, "dispatch", json.dumps(payload))])
+        assert snap["effective_progress"]["long_running_hint"] is True
+
+    def test_namespaced_write_tool_content_not_hint(self):
+        payload = {"path": "src/game.py", "content": "pytest build test start()"}
+        snap = _snapshot([_msg(1, "tools.write_file", json.dumps(payload))])
+        assert snap["effective_progress"]["long_running_hint"] is False
+
+
+# ── 写文件命令词范围收敛（Spec：tee/dd/cp/mv/install + 显式重定向）────────
+
+class TestWriteWordScope:
+    def test_touch_truncate_plain_sed_are_not_write(self):
+        assert is_file_write_command("touch /tmp/a") is False
+        assert is_file_write_command("truncate -s 0 /tmp/a") is False
+        assert is_file_write_command("sed 's/a/b/' /tmp/a") is False
+
+    def test_spec_write_words_still_write(self):
+        for cmd in (
+            "tee /tmp/a",
+            "dd if=/dev/zero of=/tmp/a bs=1 count=1",
+            "cp a b",
+            "mv a b",
+            "install -m 644 a b",
+        ):
+            assert is_file_write_command(cmd) is True, cmd
+
+    def test_sed_with_explicit_redirect_is_write(self):
+        assert is_file_write_command("sed 's/pytest/x/' a > b") is True

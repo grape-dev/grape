@@ -263,8 +263,19 @@ def _message_ts(m: Dict[str, Any]) -> Optional[float]:
     return _parse_ts(m.get("created_at"))
 
 
-#: 写文件型工具名（内容字段是数据，不参与长驻进程关键字扫描）。
-_WRITE_TOOL_HINTS = ("write", "patch", "edit", "create")
+#: 写文件型工具名（内容字段是数据，不参与长驻进程关键字扫描）。精确名匹配，
+#: 不用子串：`dispatch` 含 `patch`、`migration` 含 `edit` 之类不得被误判为写工具。
+_WRITE_TOOL_NAMES = frozenset({
+    "write", "write_file", "writefile", "write_to_file",
+    "edit", "edit_file", "editfile", "replace_in_file",
+    "patch", "apply_patch", "create", "create_file", "createfile",
+    "str_replace_editor", "multi_edit", "multiedit",
+})
+
+
+def _is_write_tool(tool_l: str) -> bool:
+    """写文件工具名精确判定（允许 `namespace.tool` 前缀）。"""
+    return tool_l.rsplit(".", 1)[-1] in _WRITE_TOOL_NAMES
 
 
 def _tool_use_scan_blob(tool: Any, input_json: Any) -> str:
@@ -273,6 +284,8 @@ def _tool_use_scan_blob(tool: Any, input_json: Any) -> str:
     写入文件正文是数据，不是命令/进程：写文件型调用的正文（heredoc body /
     content / new_string / diff）不得命中 `_LONG_RUNNING_TOOL_TOKENS`；写文件
     的 bash 调用只扫命令主体、目标路径与重定向（`command_for_process_scan`）。
+    写文件工具的 `path` 是文件名数据而非命令，不参与扫描（否则
+    `tests/test_foo.py` / `src/build/settings.py` 会误命中 test/build）。
     真实执行命令（`pytest`、`npm install`、`python3 -m http.server`）保持原样，
     长驻识别能力不回退；无法解析的入参沿用旧的整段文本扫描（保守）。
     """
@@ -284,10 +297,9 @@ def _tool_use_scan_blob(tool: Any, input_json: Any) -> str:
         except Exception:
             data = None
     if isinstance(data, dict):
-        if any(h in tool_l for h in _WRITE_TOOL_HINTS):
-            path = (data.get("path") or data.get("file_path")
-                    or data.get("filePath") or "")
-            return f"{tool_l} {path}".strip().lower()
+        if _is_write_tool(tool_l):
+            # 工具名本身不携带长驻关键字；path/content 都是数据。
+            return tool_l
         cmd = data.get("command") or data.get("cmd")
         if isinstance(cmd, str) and cmd:
             try:

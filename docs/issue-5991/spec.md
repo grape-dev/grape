@@ -30,22 +30,39 @@
 
 1. `is_file_write_command(command)`：
    - 显式重定向到真实文件（复用 `extract_write_targets`，fd 复制不算）→ 写文件；
-   - 管道/串联段首命令命中 `tee/dd/cp/mv/install/...` → 写文件；
+   - 管道/串联段首命令命中 `tee/dd/cp/mv/install` → 写文件（`touch`/`truncate`
+     无正文、非 `-i` 的 `sed` 是读操作，均不归写文件，避免分类过宽）；
    - `cat/tee/dd` + heredoc 且无重定向 → 正文仍是待写入数据。
 2. `command_for_process_scan(command)`：
    - 非写文件型 → 原样返回（真实命令不降级）；
    - 写文件型 → `mask_heredoc_bodies` + 未闭合 heredoc 尾部置空 +
-     echo/printf/cat/tee/sed 引号数据置空；保留命令主体与重定向目标。
+     **逐段**（尊重引号，不跨 `;`/`&&`/`|`）剥离 echo/printf/cat/tee/sed 引号数据；
+     保留命令主体与重定向目标。写入段之后的真实执行段（如
+     `... | bash -c 'pytest -q'`）继续参与长驻识别。
 3. `stall_observe._tool_use_scan_blob(tool, input_json)`：
-   - 写文件工具只扫 `path`，跳过正文内容；
+   - 写文件工具（精确工具名集合，不使用子串匹配）只返回工具名；`path` 是文件名
+     数据，`content`/`new_string`/`diff` 是正文，均不参与长驻扫描；
    - bash 工具先解析 `command` 再过 `command_for_process_scan`；
    - 无法解析入参时沿用旧整段扫描（保守）。
 
+## User-Visible Acceptance (Issue #5991)
+
+现场拒绝发生在引擎 bash 工具的「目标路径解析 / 安全检查」层（外部组件，Issue
+#757 已确立本仓 `command_paths` 为权威契约实现，引擎按其语义接入）。本仓以
+`extract_write_targets` + `command_for_process_scan` 的联合结果验证用户可见行为：
+
+- 写入含 `start(...)` 的命令：`extract_write_targets` 正确解析出真实目标
+  （不触发「从命令中解析目标路径失败」），且长驻扫描文本不含正文关键字；
+- 写入段与真实执行段复合的命令：执行段的长驻关键字仍被识别（能力不回退）。
+
 ## Acceptance Criteria
 
-- [x] bash 写入正文含 `start(...)` / `pytest` / `build` 时，`long_running_hint`
-      不置位（不误判长驻进程）。
-- [x] 真实长驻/长耗时命令（`pytest`、`npm install`）仍置位 `long_running_hint`。
+- [x] bash 写入正文含 `start(...)` / `pytest` / `build` 时，目标路径解析成功，
+      `long_running_hint` 不置位（不误判长驻进程）。
+- [x] 真实长驻/长耗时命令（`pytest`、`npm install`）仍置位 `long_running_hint`，
+      含「写入段 + 执行段」复合命令。
+- [x] 写文件工具的 `path`（如 `tests/runtime/test_foo.py`、`src/build/settings.py`）
+      不参与长驻扫描，不误命中 test/build。
 - [x] `extract_write_targets` 对写正文含代码文本的命令仍只返回真实重定向目标。
 - [x] 现有 `command_paths` / `command_audit` / `stall_observe` 测试全绿。
 

@@ -49,6 +49,91 @@ def _mask_range(text: str, start: int, end: int, *, keep_newlines: bool = True) 
     return text[:start] + masked + text[end:]
 
 
+def _quoted_span_end(text: str, start: int) -> int:
+    """返回 text[start] 处引号的配对结束引号下标；未闭合返回 -1。
+
+    单引号内无转义；双引号内 `\\` 转义下一字符。全模块引号扫描共用此实现。
+    """
+    if start >= len(text) or text[start] not in ("'", '"'):
+        return -1
+    quote = text[start]
+    i = start + 1
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if quote == '"':
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == '"':
+                return i
+        elif ch == "'":
+            return i
+        i += 1
+    return -1
+
+
+def _unescape_double_quoted(segment: str) -> str:
+    """去掉双引号字面量内的反斜杠转义。"""
+    out: list[str] = []
+    i, n = 0, len(segment)
+    while i < n:
+        ch = segment[i]
+        if ch == "\\" and i + 1 < n:
+            out.append(segment[i + 1])
+            i += 2
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _heredoc_blocks(text: str):
+    """逐个产出 heredoc 正文区间 ``(body_start, body_end, closed)``。
+
+    单一 heredoc 扫描实现：`mask_heredoc_bodies` 与未闭合尾部剥离都基于它。
+    - ``body_start``：定界符行之后正文起始偏移；
+    - ``body_end``：闭合时为结束定界符行起始偏移，未闭合时为 ``len(text)``；
+    - ``closed``：是否找到独立结束定界符行。
+    """
+    if "<<" not in text:
+        return
+    for m in _HEREDOC_OPENER_RE.finditer(text):
+        delim = m.group("delim")
+        nl = text.find("\n", m.end())
+        if nl == -1:
+            continue
+        body_start = nl + 1
+        close_re = re.compile(r"^[ \t]*" + re.escape(delim) + r"[ \t]*$")
+        pos = body_start
+        closed = False
+        body_end = len(text)
+        while pos <= len(text):
+            line_end = text.find("\n", pos)
+            line = text[pos:] if line_end == -1 else text[pos:line_end]
+            if close_re.match(line):
+                closed = True
+                body_end = pos
+                break
+            if line_end == -1:
+                break
+            pos = line_end + 1
+        yield body_start, body_end, closed
+
+
+def _merged_ranges(ranges: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    """合并重叠/相邻区间，保持升序，避免 heredoc 正文里的伪定界符重复切片。"""
+    merged: list[tuple[int, int]] = []
+    for start, end in sorted(ranges):
+        if end <= start:
+            continue
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    return merged
+
+
 def mask_heredoc_bodies(command: str) -> str:
     """把闭合 heredoc 的定界内容块替换为等长空白（保留换行）。
 
@@ -56,44 +141,12 @@ def mask_heredoc_bodies(command: str) -> str:
     - 定界符行（`<<DELIM` / `<<'DELIM'` / `<<"DELIM"` / `<<-DELIM`）之后，
       至「定界符独立行」结束（`<<-` 允许该行前导 tab）。
     - 未闭合（找不到结束行）保守不剥离，原样返回。
-    - 多个 heredoc 逐个处理。
+    - 多个 heredoc 逐个处理（区间合并后从后向前切片）。
     """
-    if "<<" not in command:
-        return command
+    ranges = [(s, e) for s, e, closed in _heredoc_blocks(command) if closed]
     result = command
-    for m in _HEREDOC_OPENER_RE.finditer(result):
-        # 只处理首次命中后重扫（剥离改变文本，但空白不影响后续匹配语义）
-        delim = m.group("delim")
-        body_start = m.end()
-        # 找到定界符所在行的行尾，正文自下一行开始
-        nl = result.find("\n", body_start)
-        if nl == -1:
-            # 定界符行无换行 → 无正文（如命令尚未写完），不剥离
-            continue
-        body_start = nl + 1
-        # 逐行找定界符独立行（允许前导 tab；正则从定界符行继续）
-        close_re = re.compile(r"^[ \t]*" + re.escape(delim) + r"[ \t]*$")
-        pos = body_start
-        closed = False
-        while pos <= len(result):
-            line_end = result.find("\n", pos)
-            if line_end == -1:
-                line = result[pos:]
-                next_pos = len(result) + 1
-            else:
-                line = result[pos:line_end]
-                next_pos = line_end + 1
-            if close_re.match(line):
-                # 剥离 [body_start, pos)（不含结束行）
-                result = _mask_range(result, body_start, pos)
-                closed = True
-                break
-            if line_end == -1:
-                break
-            pos = next_pos
-        if not closed:
-            # 未闭合 heredoc：保守不剥离（原文可能是未写完的命令）
-            continue
+    for start, end in reversed(_merged_ranges(ranges)):
+        result = _mask_range(result, start, end)
     return result
 
 
@@ -118,20 +171,8 @@ def mask_python_c_literals(command: str) -> str:
         quote = result[i]
         if quote not in ("'", '"'):
             continue
-        # 找配对结束引号（单引号内无转义；双引号处理 \" 转义）
-        j = i + 1
-        while j < len(result):
-            ch = result[j]
-            if quote == "'" and ch == "'":
-                break
-            if quote == '"':
-                if ch == "\\":
-                    j += 2
-                    continue
-                if ch == '"':
-                    break
-            j += 1
-        if j >= len(result):
+        j = _quoted_span_end(result, i)
+        if j == -1:
             # 未闭合：保守不剥离
             continue
         # 内容 [i+1, j) 替换为空白，保留引号对
@@ -148,21 +189,20 @@ def _read_token(text: str, start: int) -> tuple[str, int]:
     """自 start 读一个 shell token（去引号），返回 (token, next_index)。"""
     token_chars: list[str] = []
     i = start
-    while i < len(text):
+    n = len(text)
+    while i < n:
         ch = text[i]
         if ch in "'\"":
-            quote = ch
-            i += 1
-            while i < len(text) and text[i] != quote:
-                if quote == '"' and text[i] == "\\" and i + 1 < len(text):
-                    token_chars.append(text[i + 1])
-                    i += 2
-                    continue
-                token_chars.append(text[i])
-                i += 1
-            i += 1  # 跳过结束引号
+            end = _quoted_span_end(text, i)
+            if end == -1:
+                content = text[i + 1:]
+                token_chars.append(_unescape_double_quoted(content) if ch == '"' else content)
+                return "".join(token_chars), n + 1
+            content = text[i + 1:end]
+            token_chars.append(_unescape_double_quoted(content) if ch == '"' else content)
+            i = end + 1
             continue
-        if ch == "\\" and i + 1 < len(text):
+        if ch == "\\" and i + 1 < n:
             token_chars.append(text[i + 1])
             i += 2
             continue
@@ -197,14 +237,10 @@ def extract_write_targets(command: str) -> list[str]:
         ch = text[i]
         if ch in "'\"":
             # 引号内的重定向操作符是字面量（如 echo "a > b"），跳过整个引号段
-            quote = ch
-            i += 1
-            while i < n and text[i] != quote:
-                if quote == '"' and text[i] == "\\":
-                    i += 2
-                    continue
-                i += 1
-            i += 1
+            end = _quoted_span_end(text, i)
+            if end == -1:
+                break
+            i = end + 1
             continue
         if ch == "\\":
             i += 2
@@ -243,14 +279,13 @@ def extract_write_targets(command: str) -> list[str]:
 # 这里提供唯一实现区分两者：写文件型调用只保留命令主体、目标路径与重定向。
 
 #: 写文件「命令主体」：命中即视为写文件型调用（即使没有显式 `>` 重定向）。
-_FILE_WRITE_WORDS = frozenset({
-    "tee", "dd", "cp", "mv", "install", "touch", "truncate", "sed",
-})
+#: 仅收 Spec 列举的写文件命令（tee/dd/cp/mv/install）；touch/truncate 无正文、
+#: sed 默认是读操作（仅 `sed -i` 写文件，但已有重定向/写词覆盖），不在此列。
+_FILE_WRITE_WORDS = frozenset({"tee", "dd", "cp", "mv", "install"})
 #: 会把「引号数据」写入目标（或打印）的命令：其引号段不参与进程/路径扫描。
 _DATA_ARG_WORDS = frozenset({"echo", "printf", "cat", "tee", "sed"})
 #: heredoc 数据载体命令：`cat/tee <<EOF` 的正文是数据。
 _HEREDOC_DATA_WORDS = frozenset({"cat", "tee", "dd"})
-_SEGMENT_SPLIT_RE = re.compile(r"&&|\|\||[;|&\n]")
 
 
 def _first_command_word(command: str) -> str:
@@ -266,15 +301,47 @@ def _first_command_word(command: str) -> str:
     return ""
 
 
+def _iter_shell_segments(text: str):
+    """按 shell 分隔符切段，**尊重引号与转义**，逐段产出 ``(segment, separator)``。
+
+    引号内的 `;` / `&&` / `|` 是字面量，不得切段；分隔符随段返回以保持原文。
+    统一供「写文件命令词识别」与「数据字面量剥离」复用，避免多处引号/分隔逻辑。
+    """
+    i, n, start = 0, len(text), 0
+    while i < n:
+        ch = text[i]
+        if ch in "'\"":
+            end = _quoted_span_end(text, i)
+            if end == -1:
+                i = n
+                break
+            i = end + 1
+            continue
+        if ch == "\\":
+            i += 2
+            continue
+        if ch in ";&|\n":
+            op_start = i
+            if i + 1 < n and text[i + 1] == ch and ch in ";&|":
+                i += 2
+            else:
+                i += 1
+            yield text[start:op_start], text[op_start:i]
+            start = i
+            continue
+        i += 1
+    yield text[start:], ""
+
+
 def _command_words(command: str) -> set[str]:
     """取命令各段（`|` / `&&` / `;` / `&` / 换行）的首个可执行词集合。
 
     用于识别管道/串联里的写文件命令（如 `echo x | tee f`）。heredoc 正文先
-    剥离，避免正文里的词被当成命令。
+    剥离，避免正文里的词被当成命令；引号内的分隔符不切段。
     """
     text = mask_heredoc_bodies(command)
     words: set[str] = set()
-    for seg in _SEGMENT_SPLIT_RE.split(text):
+    for seg, _sep in _iter_shell_segments(text):
         word = _first_command_word(seg)
         if word:
             words.add(word)
@@ -309,67 +376,47 @@ def _mask_unclosed_heredoc_tail(text: str) -> str:
     但用于「长驻进程扫描」时，未闭合 heredoc 之后的内容必然是正文数据，应当
     剥离。找不到定界符结束行时，从正文起始行掩到文本末尾。
     """
-    if "<<" not in text:
-        return text
-    for m in _HEREDOC_OPENER_RE.finditer(text):
-        delim = m.group("delim")
-        nl = text.find("\n", m.end())
-        if nl == -1:
-            continue
-        body_start = nl + 1
-        close_re = re.compile(r"^[ \t]*" + re.escape(delim) + r"[ \t]*$")
-        pos = body_start
-        closed = False
-        while pos <= len(text):
-            line_end = text.find("\n", pos)
-            line = text[pos:] if line_end == -1 else text[pos:line_end]
-            if close_re.match(line):
-                closed = True
-                break
-            if line_end == -1:
-                break
-            pos = line_end + 1
+    for body_start, _body_end, closed in _heredoc_blocks(text):
         if not closed:
-            # 未闭合：正文从 body_start 一直到末尾，整体置空（保留换行）。
             return _mask_range(text, body_start, len(text))
     return text
 
 
-def _mask_data_quoted_literals(text: str) -> str:
-    """把 echo/printf/cat/tee/sed 的引号数据段置空（保留引号与换行）。
-
-    这些命令的引号参数是「被写入/打印的数据」，不是命令/进程。解释器内联脚本
-    （`bash -c '…'` / `python -c '…'`）不在此列——它们是真实执行的命令，必须
-    继续参与长驻进程识别（真实长驻进程识别能力不回退）。
-    """
-    if _first_command_word(text) not in _DATA_ARG_WORDS:
-        return text
+def _mask_data_literals_in_segment(segment: str) -> str:
+    """仅当段首命令是数据载体时，把该段引号数据置空（保留引号与换行）。"""
+    if _first_command_word(segment) not in _DATA_ARG_WORDS:
+        return segment
     out: list[str] = []
-    i, n = 0, len(text)
+    i, n = 0, len(segment)
     while i < n:
-        ch = text[i]
+        ch = segment[i]
         if ch in "'\"":
-            quote = ch
-            j = i + 1
-            while j < n:
-                if quote == '"' and text[j] == "\\":
-                    j += 2
-                    continue
-                if text[j] == quote:
-                    break
-                j += 1
-            if j >= n:
+            end = _quoted_span_end(segment, i)
+            if end == -1:
                 # 未闭合引号：保守保留（不误删命令语义）。
-                out.append(text[i:])
+                out.append(segment[i:])
                 break
-            out.append(quote)
-            out.append("".join(c if c == "\n" else " " for c in text[i + 1:j]))
-            out.append(quote)
-            i = j + 1
+            out.append(ch)
+            out.append("".join(c if c == "\n" else " " for c in segment[i + 1:end]))
+            out.append(ch)
+            i = end + 1
             continue
         out.append(ch)
         i += 1
     return "".join(out)
+
+
+def _mask_data_quoted_literals(text: str) -> str:
+    """把 echo/printf/cat/tee/sed 段内的引号数据置空（保留引号与换行）。
+
+    逐段判定：只有段首命令属于数据载体时才剥离该段引号；解释器内联脚本
+    （`bash -c '…'` / `python -c '…'`）是真实执行的命令，必须继续参与长驻进程
+    识别。分段尊重引号，`echo 'a && b' > f; bash -c 'pytest'` 不会跨段误清。
+    """
+    return "".join(
+        _mask_data_literals_in_segment(seg) + sep
+        for seg, sep in _iter_shell_segments(text)
+    )
 
 
 def command_for_process_scan(command: str) -> str:
