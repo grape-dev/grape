@@ -25,7 +25,18 @@ _ALERT_WINDOW_S = 60.0
 _ALERT_STATE: dict = {}
 _ALERT_LOCK = threading.Lock()
 
-_ACTIVE_STATUSES = ("queued", "dispatched", "running")
+#: 活跃态兜底：与 service.TASK_CLAIMABLE_STATUSES 对齐并补 dispatched（在途）。
+#: 实际取值优先从 service 单一来源派生，避免 pending 漏出告警清单。
+_ACTIVE_STATUSES_FALLBACK = ("queued", "pending", "dispatched", "running")
+
+
+def _active_statuses() -> tuple:
+    """任务活跃态（可认领 + 已派发），单一来源对齐 service.TASK_CLAIMABLE_STATUSES。"""
+    try:
+        from src.domains.runtime.engine.service import TASK_CLAIMABLE_STATUSES
+        return tuple(dict.fromkeys(tuple(TASK_CLAIMABLE_STATUSES) + ("dispatched",)))
+    except Exception:  # noqa: BLE001 - 导入失败保留兜底集合
+        return _ACTIVE_STATUSES_FALLBACK
 
 
 def _repo_key_candidates(repo_key: str) -> list:
@@ -64,7 +75,7 @@ def _should_emit(repo_key: str, source: str, request_id: str) -> bool:
 
 
 def _active_tasks_for_repo(repo_key: str) -> list:
-    """查询绑定该仓库的活跃任务（queued/dispatched/running）。
+    """查询绑定该仓库的活跃任务（queued/pending/dispatched/running）。
 
     表归 runtime 域，走 ``db_registry.cursor_for("runtime")`` 保证三库拓扑下
     读到 owner 库真实状态；查询失败返回空列表（不阻断观测）。
@@ -72,10 +83,12 @@ def _active_tasks_for_repo(repo_key: str) -> list:
     candidates = _repo_key_candidates(repo_key)
     if not candidates:
         return []
+    statuses = _active_statuses()
     placeholders = ",".join("?" for _ in candidates)
+    status_ph = ",".join("?" for _ in statuses)
     sql = ("SELECT id, event_seq, issue_id, agent_type, status FROM agent_tasks "
-           f"WHERE repo_key IN ({placeholders}) AND status IN (?,?,?)")
-    params = list(candidates) + list(_ACTIVE_STATUSES)
+           f"WHERE repo_key IN ({placeholders}) AND status IN ({status_ph})")
+    params = list(candidates) + list(statuses)
     try:
         from src.kernel.db_registry import cursor_for
         with cursor_for("runtime") as c:
@@ -88,6 +101,33 @@ def _active_tasks_for_repo(repo_key: str) -> list:
     except Exception as e:  # noqa: BLE001 - 观测链 DB 故障只降级
         log.warning(f"repo_archive_watch: active task probe failed repo={repo_key}: {e}")
         return []
+
+
+def classify_write_failure(repo_key: str, text: str, *, evidence: str = "",
+                           source: str = "execution_write") -> dict | None:
+    """执行写路径（push 等）失败时识别归档并观测，返回结构化包络或 None。
+
+    供 direct / worker 的关联仓推送失败路径复用：命中归档特征即
+    ``observe_repo_archived``，调用方把返回值并入失败结果作为结构化证据。
+    """
+    from src.kernel.repo_archive import (
+        FAILURE_LAYER_EXECUTION_WRITE, build_error_payload, classify,
+    )
+    raw = str(text or "")
+    if not raw:
+        return None
+    reason = classify(403, raw)
+    status = 403
+    if not reason:
+        reason = classify(404, raw)
+        status = 404
+    if not reason:
+        return None
+    payload = build_error_payload(
+        status_code=status, text=raw, repo=repo_key,
+        layer=FAILURE_LAYER_EXECUTION_WRITE, reason=reason)
+    observe_repo_archived(repo_key, source=source, payload=payload, evidence=evidence)
+    return payload
 
 
 def observe_repo_archived(repo_key: str, *, source: str, payload: dict | None = None,

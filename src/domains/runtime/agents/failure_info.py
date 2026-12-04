@@ -17,10 +17,12 @@ import os
 
 from src.kernel.repo_archive import (
     FAILURE_CATEGORY_REPO_STATE,
+    FAILURE_LAYER_EXECUTION_WRITE,
+    REASON_ARCHIVED,
     REPO_ARCHIVED,
     REPO_ARCHIVED_ERROR_TYPE,
+    classify_text as _classify_repo_archive_text,
     extract_request_id,
-    is_repo_archived as _is_repo_archived_response,
     recovery_guidance,
 )
 
@@ -361,25 +363,33 @@ def is_repo_archived_error(text) -> bool:
     raw = str(text or "")
     if not raw:
         return False
-    return bool(_is_repo_archived_response(404, raw))
+    return bool(_classify_repo_archive_text(raw))
 
 
 def _repo_archived_enrichment(message: str, *, error_code: str = "",
                               request_id: str = "", failure_layer: str = "",
-                              failed_at: str = "", recovery: str = "") -> dict:
-    """归档失败的统一结构化补充字段（错误码/失败分类/失败层/留证）。"""
-    reason = "project_not_found" if "project not found" in str(message or "").lower() else "archived_marker"
+                              failed_at: str = "", recovery: str = "",
+                              reason: str = "") -> dict:
+    """归档失败的统一结构化补充字段（错误码/失败分类/失败层/留证）。
+
+    优先采用调用方传入的结构化 ``reason``（如 ``disabled_marker`` /
+    ``project_not_found``），缺失时再从文案回读，避免只凭 ``Project not found``
+    把 disabled/archived/project_not_found 压成一种。
+    """
+    _reason = (str(reason or "").strip()
+               or _classify_repo_archive_text(message)
+               or REASON_ARCHIVED)
     from datetime import datetime, timezone
     return {
         "error_type": REPO_ARCHIVED_ERROR_TYPE,
         "error_code": REPO_ARCHIVED,
-        "reason": reason,
+        "reason": _reason,
         "failure_category": FAILURE_CATEGORY_REPO_STATE,
         "repo_state_fault": True,
-        "failure_layer": failure_layer or "execution_write",
+        "failure_layer": failure_layer or FAILURE_LAYER_EXECUTION_WRITE,
         "request_id": str(request_id or "").strip() or extract_request_id(message),
         "failed_at": failed_at or datetime.now(timezone.utc).isoformat(),
-        "recovery": recovery or recovery_guidance(reason),
+        "recovery": recovery or recovery_guidance(_reason),
     }
 
 
@@ -448,7 +458,7 @@ def build_failure_info(*, error_type: str = "", phase: str = "", message: str = 
         info.update(_repo_archived_enrichment(
             _message, error_code=_ec, request_id=request_id,
             failure_layer=failure_layer, failed_at=failed_at,
-            recovery=recovery))
+            recovery=recovery, reason=reason))
         _reason = _clip(reason, MAX_ERROR_TYPE)
         if _reason:
             info["reason"] = _reason
@@ -665,6 +675,16 @@ def failure_info_for_exit(errors=None, result: str = "", exit_code=None,
         if text:
             parts.append(text[:300])
     message = str(result or "").strip() or "；".join(parts[:3])
+    # Issue #6045：worker 显式上报的结构化归档证据优先（文本可能不含 marker），
+    # 保留其 error_code / reason / request-id / 失败层 / 时间点。
+    _structured: dict = {}
+    for _ev in (errors or []):
+        if not isinstance(_ev, dict):
+            continue
+        if (str(_ev.get("error_code") or "") == REPO_ARCHIVED
+                or bool(_ev.get("repo_state_fault"))):
+            _structured = _ev
+            break
     if fake_completion:
         return build_failure_info(
             error_type="FakeCompletion", phase="completion_gate",
@@ -673,7 +693,7 @@ def failure_info_for_exit(errors=None, result: str = "", exit_code=None,
     _cause = str(cause or "").strip() or parse_term_cause(result, errors)
     stage_text = _workspace_stage_text([result] + list(errors or []))
     # Issue #6045：展示文本可能被截断掉 request-id，从完整 errors 兜底提取。
-    _req_id = extract_request_id(message)
+    _req_id = str(_structured.get("request_id") or "") or extract_request_id(message)
     if not _req_id:
         for _ev in (errors or []):
             _req_id = extract_request_id(_ev)
@@ -693,7 +713,12 @@ def failure_info_for_exit(errors=None, result: str = "", exit_code=None,
         exit_code=exit_code,
         upstream_error_type=upstream,
         cause=cause_text,
-        request_id=_req_id)
+        error_code=str(_structured.get("error_code") or ""),
+        request_id=_req_id,
+        failed_at=str(_structured.get("failed_at") or ""),
+        failure_layer=str(_structured.get("failure_layer") or ""),
+        recovery=str(_structured.get("recovery") or ""),
+        reason=str(_structured.get("reason") or ""))
 
 
 def failure_info_for_stream(status: str, errors=None, result: str = "",

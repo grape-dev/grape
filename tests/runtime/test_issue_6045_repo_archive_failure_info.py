@@ -134,8 +134,57 @@ def test_fail_task_end_to_end_records_repo_state_fault():
         assert info["repo_state_fault"] is True
         assert info["request_id"] == "HEZszJgGiz/Pk1c8U7QSj/eMQjOiPprT/DbuzixP5Sj"
         assert info["failure_layer"] == "execution_write"
+        assert info["failed_at"]
+        assert info["reason"] == "archived_marker"
         assert info["recovery"]
         assert any(isinstance(e, dict) and e.get("error_code") == "repo_archived"
                    and e.get("repo_state_fault") is True for e in errs), errs
+    finally:
+        _wipe()
+
+
+def test_structured_reason_disabled_not_collapsed_to_project_not_found():
+    info = fi.build_failure_info(
+        message="仓库 o/r 当前不可写", error_code="repo_archived",
+        reason="disabled_marker")
+    assert info["reason"] == "disabled_marker"
+    assert info["error_code"] == "repo_archived"
+    assert "启用" in info["recovery"]
+
+
+def test_failure_info_for_exit_reads_structured_archive_evidence():
+    """文本无 marker 时，worker 上报的结构化 error_code/reason/request-id 仍生效。"""
+    evidence = [{
+        "error_code": "repo_archived", "message": "push rejected",
+        "reason": "archived_marker", "request_id": "rid-structured",
+        "failure_layer": "execution_write", "failed_at": "2026-12-04T01:02:03+00:00",
+        "repo_state_fault": True,
+    }]
+    info = fi.failure_info_for_exit(evidence, "push rejected", -1)
+    assert info["error_type"] == "RepoArchivedError"
+    assert info["error_code"] == "repo_archived"
+    assert info["reason"] == "archived_marker"
+    assert info["request_id"] == "rid-structured"
+    assert info["failed_at"] == "2026-12-04T01:02:03+00:00"
+    assert info["failure_layer"] == "execution_write"
+
+
+def test_fail_task_uses_worker_error_code_without_text_marker():
+    """worker 显式 error_code=repo_archived 而文本无 marker 时仍需落仓库状态故障。"""
+    seq = 604502
+    task_id = "t_6045_e2e_ec"
+    _wipe()
+    _insert(seq, task_id)
+    try:
+        service.fail_task(task_id, "push rejected by upstream",
+                          exit_code=-1, error_code="repo_archived")
+        info, errs = _rows(seq, task_id)
+        assert info["error_type"] == "RepoArchivedError"
+        assert info["error_code"] == "repo_archived"
+        assert info["failure_category"] == "repo_state_fault"
+        assert info["repo_state_fault"] is True
+        assert info["failed_at"]
+        assert any(isinstance(e, dict) and e.get("error_code") == "repo_archived"
+                   for e in errs), errs
     finally:
         _wipe()

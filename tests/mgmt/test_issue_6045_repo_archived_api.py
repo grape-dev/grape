@@ -68,3 +68,22 @@ def test_plain_403_keeps_permission_code(monkeypatch):
     detail = ei.value.detail
     assert detail["error_code"] == "TOKEN_PERMISSION_INSUFFICIENT"
     assert "repo_archived" not in str(detail)
+
+
+def test_observe_archived_real_wire_to_watch(monkeypatch):
+    """_observe_archived 必须真实调用调度观测入口（不是空实现）。"""
+    import src.domains.runtime.engine.repo_archive_watch as watch
+    captured = {}
+
+    def _fake_observe(repo_key, **kw):
+        captured["repo_key"] = repo_key
+        captured.update(kw)
+
+    monkeypatch.setattr(watch, "observe_repo_archived", _fake_observe)
+    api._observe_archived({"repo": "o/r", "request_id": "rid-wire"},
+                          source="git_repo_api", repo_key="gitcode:o/r",
+                          evidence="https://x")
+    assert captured["repo_key"] == "gitcode:o/r"
+    assert captured["source"] == "git_repo_api"
+    assert captured["payload"]["request_id"] == "rid-wire"
+    assert captured["evidence"] == "https://x"

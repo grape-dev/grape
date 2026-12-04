@@ -7804,7 +7804,24 @@ def _submit_direct_linked_prs(env_extra: dict, repo_key: str, issue_id: str,
             if _r_push is None or _r_push.returncode != 0:
                 _err = (_r_push.stderr[:300] if _r_push else "git exec failed") if _r_push else "git exec failed"
                 _log.warning(f"direct linked PR: push failed {_rk}: {_err}")
-                _results.append({"repo_key": _rk, "status": "failed", "reason": f"push: {_err[:100]}"})
+                _entry = {"repo_key": _rk, "status": "failed", "reason": f"push: {_err[:100]}"}
+                # Issue #6045：写路径 push 失败若为仓库归档，归一为结构化证据并观测，
+                # 避免「仓库状态故障」被静默表现为代码交付失败。
+                try:
+                    from src.domains.runtime.engine.repo_archive_watch import classify_write_failure
+                    _archive = classify_write_failure(
+                        _rk, _err, evidence=f"linked-pr push {_wt_branch}")
+                    if _archive:
+                        _entry.update({
+                            "error_code": _archive["error_code"],
+                            "request_id": _archive.get("request_id") or "",
+                            "failure_layer": _archive.get("failure_layer") or "",
+                            "failed_at": _archive.get("failed_at") or "",
+                            "archive_reason": _archive.get("reason") or "",
+                        })
+                except Exception as _oae:  # noqa: BLE001 - 观测失败不改变失败语义
+                    _log.warning(f"direct linked PR: repo_archive observe failed {_rk}: {_oae}")
+                _results.append(_entry)
                 continue
 
             # 7. create PR（Issue #6063：主仓字段用真实主仓 repo_key，不用关联仓 _rk）

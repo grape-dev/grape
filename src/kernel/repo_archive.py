@@ -29,9 +29,8 @@ FAILURE_LAYER_GIT_PROXY = "git_proxy"
 FAILURE_LAYER_GIT_REPO_API = "git_repo_api"
 FAILURE_LAYER_EXECUTION_WRITE = "execution_write"
 
-# 失败分类：仓库状态故障 vs 代码交付失败（Issue #6045 验收项）
+# 失败分类：仓库状态故障（Issue #6045 验收项）
 FAILURE_CATEGORY_REPO_STATE = "repo_state_fault"
-FAILURE_CATEGORY_CODE_DELIVERY = "code_delivery_failure"
 
 REASON_ARCHIVED = "archived_marker"
 REASON_DISABLED = "disabled_marker"
@@ -65,10 +64,16 @@ _PROJECT_NOT_FOUND_MARKERS = ("project not found",)
 
 #: request-id 提取：优先响应头，其次响应体/错误文本（GitCode push 文案为
 #: ``(request-id HEZ.../Pk.../...)``，token 可含 ``/``）。
+#: 要求 key 后紧跟分隔符（``:``/``=``/空白），并以负向环视排除
+#: ``request_id_available`` 等派生键，避免结构化 JSON 回读误命中。
 _REQ_ID_PATTERNS = (
-    re.compile(r"request[-_ ]?id\s*[:=]?\s*[\"']?([A-Za-z0-9._/+\-]{6,})", re.I),
-    re.compile(r"requestId\"?\s*[:=]?\s*\"?([A-Za-z0-9._/+\-]{6,})", re.I),
-    re.compile(r"x-request-id\s*[:=]?\s*[\"']?([A-Za-z0-9._/+\-]{6,})", re.I),
+    # JSON / mapping：``"request_id": "abc"`` / ``request_id: abc``
+    re.compile(r'["\']?request[-_ ]?id["\']?\s*[:=]\s*["\']?'
+               r'([A-Za-z0-9._/+\-]{6,})', re.I),
+    # 日志文本：``(request-id HEZ...)`` / ``requestId abc`` / ``request-id=abc``
+    re.compile(r'(?<![A-Za-z0-9_])request[-_ ]?id(?![A-Za-z0-9_])[\s:=]+["\']?'
+               r'([A-Za-z0-9._/+\-]{6,})', re.I),
+    re.compile(r"x-request-id\s*[:=]\s*[\"']?([A-Za-z0-9._/+\-]{6,})", re.I),
 )
 _REQ_ID_HEADERS = (
     "x-request-id", "request-id", "x-gitcode-request-id",
@@ -134,6 +139,15 @@ def is_repo_archived(status_code, text: str = "") -> bool:
     return bool(classify(status_code, text))
 
 
+def classify_text(text: str = "") -> str:
+    """仅按错误文本判别（404 视为仓库级 ``Project not found`` 的常见状态码）。
+
+    供只有文本、没有上游状态码的写路径/失败归因复用，避免在调用侧散落 ``404``
+    字面量。
+    """
+    return classify(404, text)
+
+
 def recovery_guidance(reason: str = "") -> str:
     """可执行恢复指引（按识别原因分流，避免把「改名/删除」误当归档）。"""
     if reason == REASON_DISABLED:
@@ -149,6 +163,43 @@ def recovery_guidance(reason: str = "") -> str:
 
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def _default_message(repo: str, reason: str, guidance: str) -> str:
+    """按识别原因生成可见文案，避免所有 reason 都被拼成 archived/Project not found。
+
+    文案同时保证可被 ``classify`` 回读：disabled 命中「仓库已禁用」、archived 命中
+    「仓库已归档」、project_not_found 保留 ``Project not found``。
+    """
+    name = repo or "(unknown)"
+    if reason == REASON_DISABLED:
+        return f"仓库 {name} 当前不可写：仓库已禁用（{reason}）。{guidance}"
+    if reason == REASON_PROJECT_NOT_FOUND:
+        return f"仓库 {name} 当前不可用：上游返回 Project not found（{reason}）。{guidance}"
+    return f"仓库 {name} 当前不可写：仓库已归档（{reason or 'unknown'}）。{guidance}"
+
+
+def archive_failure_fields(payload: dict | None) -> dict:
+    """从结构化错误包络提取失败归因字段（最外层重映射的唯一 helper）。
+
+    ``fail_task`` / ``failure_info`` 多处需要把 ``build_error_payload`` 的字段
+    搬进 errors / failure_info，统一走本函数，避免各自重映射导致口径分叉。
+    """
+    payload = payload or {}
+    fields = {
+        "error_type": payload.get("error_type") or REPO_ARCHIVED_ERROR_TYPE,
+        "error_code": payload.get("error_code") or REPO_ARCHIVED,
+        "failure_category": payload.get("failure_category") or FAILURE_CATEGORY_REPO_STATE,
+        "repo_state_fault": True,
+        "failure_layer": payload.get("failure_layer") or FAILURE_LAYER_EXECUTION_WRITE,
+        "request_id": payload.get("request_id") or "",
+        "failed_at": payload.get("failed_at") or "",
+        "recovery": payload.get("recovery") or "",
+        "reason": payload.get("reason") or "",
+    }
+    if payload.get("repo"):
+        fields["repo"] = payload["repo"]
+    return fields
 
 
 def build_error_payload(*, status_code=0, text: str = "", headers=None,
@@ -174,9 +225,7 @@ def build_error_payload(*, status_code=0, text: str = "", headers=None,
         "request_id": _rid,
         "failed_at": failed_at or _now_iso(),
         "recovery": guidance,
-        "message": message or (
-            f"仓库 {repo or '(unknown)'} 当前不可写：上游判定为 archived / "
-            f"Project not found（{_reason or 'unknown'}）。{guidance}"),
+        "message": message or _default_message(repo, _reason, guidance),
         "request_id_available": bool(_rid),
     }
     if repo:

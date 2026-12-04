@@ -9067,25 +9067,47 @@ def fail_task(task_id, error, exit_code=-1, error_code: str = ""):
     _archived_hint: dict = {}
     try:
         from src.kernel.repo_archive import (
-            build_error_payload, classify as _archive_reason,
             FAILURE_LAYER_EXECUTION_WRITE,
+            REASON_ARCHIVED,
+            REASON_PROJECT_NOT_FOUND,
+            REPO_ARCHIVED,
+            archive_failure_fields,
+            build_error_payload,
+            classify as _archive_reason,
         )
         _arch_parts = [str(error or "")]
+        _structured_archive: dict = {}
         try:
             for _e in _task_errors_json(task_id) or []:
                 if isinstance(_e, dict):
                     _arch_parts.append(str(_e.get("message") or ""))
+                    if (str(_e.get("error_code") or "") == REPO_ARCHIVED
+                            or bool(_e.get("repo_state_fault"))):
+                        _structured_archive = _structured_archive or _e
                 else:
                     _arch_parts.append(str(_e or ""))
         except Exception:  # noqa: BLE001 - 历史错误读取失败不阻断归档判别
             pass
         _arch_text = "\n".join(p for p in _arch_parts if p)
-        _arch_reason = _archive_reason(404, _arch_text)
+        # Issue #6045：worker 显式上报 error_code=repo_archived 或结构化证据时，
+        # 即使文本无 marker 也必须落仓库状态故障（保留其 reason/request-id/时间点）。
+        _structured_ec = str(error_code or "").strip()
+        _has_structured = bool(_structured_archive) or _structured_ec == REPO_ARCHIVED
+        _arch_reason = (str(_structured_archive.get("reason") or "")
+                        or _archive_reason(404, _arch_text))
+        if not _arch_reason and _has_structured:
+            _arch_reason = REASON_ARCHIVED
         if _arch_reason:
+            _arch_status = (404 if _arch_reason == REASON_PROJECT_NOT_FOUND else 403)
             _archived_hint = build_error_payload(
-                status_code=403 if _arch_reason != "project_not_found" else 404,
+                status_code=_arch_status,
                 text=_arch_text, repo=(task or {}).get("repo_key") or "",
-                layer=FAILURE_LAYER_EXECUTION_WRITE, reason=_arch_reason)
+                layer=str(_structured_archive.get("failure_layer") or "")
+                or FAILURE_LAYER_EXECUTION_WRITE,
+                reason=_arch_reason,
+                request_id=str(_structured_archive.get("request_id") or ""),
+                failed_at=str(_structured_archive.get("failed_at") or ""))
+            _archived_hint.update(archive_failure_fields(_archived_hint))
             try:
                 from src.domains.runtime.engine.repo_archive_watch import observe_repo_archived
                 observe_repo_archived(
@@ -9146,12 +9168,8 @@ def fail_task(task_id, error, exit_code=-1, error_code: str = ""):
             if _archived_hint:
                 # Issue #6045：归档失败证据随失败上报进入归因链（含 request-id/层/时间）。
                 _fail_evidence.append({
-                    "error_code": _archived_hint.get("error_code"),
+                    **archive_failure_fields(_archived_hint),
                     "message": str(error or "")[:800],
-                    "request_id": _archived_hint.get("request_id") or "",
-                    "failure_layer": _archived_hint.get("failure_layer") or "",
-                    "failed_at": _archived_hint.get("failed_at") or "",
-                    "reason": _archived_hint.get("reason") or "",
                 })
             # Issue #4767：worker 显式上报的 error_code 写入 failure_info，
             # events detail 可区分 LLM_CRED_MISSING 与 ENV_ASSEMBLY_*。
@@ -9161,19 +9179,8 @@ def fail_task(task_id, error, exit_code=-1, error_code: str = ""):
                 _fail_info["error_code"] = str(error_code)[:120]
             if _archived_hint:
                 # Issue #6045：归档状态故障优先，覆盖通用退出码归因。
-                _fail_info.update({
-                    "error_type": _archived_hint.get("error_type") or "RepoArchivedError",
-                    "phase": "execution",
-                    "phase_label": "执行阶段",
-                    "error_code": _archived_hint.get("error_code") or "repo_archived",
-                    "failure_category": _archived_hint.get("failure_category") or "",
-                    "repo_state_fault": True,
-                    "failure_layer": _archived_hint.get("failure_layer") or "",
-                    "request_id": _archived_hint.get("request_id") or "",
-                    "failed_at": _archived_hint.get("failed_at") or "",
-                    "recovery": _archived_hint.get("recovery") or "",
-                    "reason": _archived_hint.get("reason") or "",
-                })
+                _fail_info.update(archive_failure_fields(_archived_hint))
+                _fail_info.update({"phase": "execution", "phase_label": "执行阶段"})
             update_event_complete(
                 task["event_seq"], "failed", exit_code=exit_code,
                 completed_at=datetime.now(timezone.utc).isoformat(),
@@ -9196,15 +9203,8 @@ def fail_task(task_id, error, exit_code=-1, error_code: str = ""):
     elif _archived_hint:
         # Issue #6045：仓库状态故障入库为结构化 errors 条目，区分代码交付失败。
         _new_err = {
-            "error_code": _archived_hint.get("error_code") or "repo_archived",
+            **archive_failure_fields(_archived_hint),
             "message": _err_log,
-            "failure_category": _archived_hint.get("failure_category") or "repo_state_fault",
-            "repo_state_fault": True,
-            "failure_layer": _archived_hint.get("failure_layer") or "",
-            "request_id": _archived_hint.get("request_id") or "",
-            "failed_at": _archived_hint.get("failed_at") or "",
-            "reason": _archived_hint.get("reason") or "",
-            "recovery": _archived_hint.get("recovery") or "",
             "repo": _archived_hint.get("repo") or (task or {}).get("repo_key") or "",
         }
         if error_code:

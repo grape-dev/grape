@@ -62,3 +62,34 @@ def test_recovery_guidance_for_project_not_found_mentions_rename():
 def test_classify_disabled_project_403():
     assert ra.classify(403, "project has been disabled") == ra.REASON_DISABLED
     assert "启用" in ra.recovery_guidance(ra.REASON_DISABLED)
+
+
+def test_extract_request_id_roundtrip_structured_payload():
+    """回读 build_error_payload 的 JSON 时必须取真实 request-id，而非派生键。"""
+    import json
+    payload = ra.build_error_payload(
+        status_code=403, text=PUSH_403, repo="owner/repo",
+        layer=ra.FAILURE_LAYER_GIT_PROXY)
+    assert payload["request_id_available"] is True
+    assert ra.extract_request_id(json.dumps(payload)) == \
+        "HEZszJgGiz/Pk1c8U7QSj/eMQjOiPprT/DbuzixP5Sj"
+
+
+def test_extract_request_id_ignores_availability_flag_without_value():
+    """仅有 ``request_id_available`` 时不得误取 ``_available``。"""
+    assert ra.extract_request_id('{"request_id_available": true}') == ""
+
+
+def test_build_error_payload_message_matches_reason():
+    """不同 reason 的 message 必须可被 classify 回读为同一 reason。"""
+    archived = ra.build_error_payload(
+        status_code=403, text=PUSH_403, repo="o/r", reason=ra.REASON_ARCHIVED)
+    assert ra.classify(403, archived["message"]) == ra.REASON_ARCHIVED
+    disabled = ra.build_error_payload(
+        status_code=403, text="project has been disabled", repo="o/r",
+        reason=ra.REASON_DISABLED)
+    assert ra.classify(403, disabled["message"]) == ra.REASON_DISABLED
+    not_found = ra.build_error_payload(
+        status_code=404, text=NOT_FOUND_404, repo="o/r",
+        reason=ra.REASON_PROJECT_NOT_FOUND)
+    assert ra.classify(404, not_found["message"]) == ra.REASON_PROJECT_NOT_FOUND
