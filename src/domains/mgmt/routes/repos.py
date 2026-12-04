@@ -4801,14 +4801,31 @@ def set_issue_closed_autoclose(owner: str, repo: str, body: IssueClosedAutoclose
                                provider: str = Query("", description="平台（同名仓跨平台隔离用，可空）"),
                                user: dict = Depends(require_no_session_token)):
     from src.domains.runtime.issue_closed_autoclose import (
-        set_repo_switch, set_scene_switch)
+        get_repo_switch, get_scene_switch, set_repo_switch, set_scene_switch)
     repo_key = _resolve_scene_recommend_repo_key(owner, repo, provider=provider)
     _scene = (body.scene_id or "").strip()
+    # 写后自检（#487 口径）：set_meta_value 内部吞异常只告警，不主动回读会「假成功」。
     if _scene:
-        set_scene_switch(_scene, body.enabled)
-        return {"ok": True, "scope": "scene", "scene_id": _scene, "enabled": body.enabled}
-    set_repo_switch(repo_key, body.enabled)
-    return {"ok": True, "scope": "repo", "repo_key": repo_key, "enabled": body.enabled}
+        try:
+            set_scene_switch(_scene, body.enabled)
+            saved = get_scene_switch(_scene)
+        except Exception as e:  # noqa: BLE001
+            raise HTTPException(status_code=400, detail={
+                "code": 400, "message": f"场景级自动收口开关保存失败：{e}"})
+        if saved != body.enabled:
+            raise HTTPException(status_code=400, detail={
+                "code": 400, "message": "场景级自动收口开关保存失败（落库值未改变），请稍后重试"})
+        return {"ok": True, "scope": "scene", "scene_id": _scene, "enabled": saved}
+    try:
+        set_repo_switch(repo_key, body.enabled)
+        saved = get_repo_switch(repo_key)
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(status_code=400, detail={
+            "code": 400, "message": f"仓库级自动收口开关保存失败：{e}"})
+    if saved != body.enabled:
+        raise HTTPException(status_code=400, detail={
+            "code": 400, "message": "仓库级自动收口开关保存失败（落库值未改变），请稍后重试"})
+    return {"ok": True, "scope": "repo", "repo_key": repo_key, "enabled": saved}
 
 
 class SetDefaultSceneBody(BaseModel):

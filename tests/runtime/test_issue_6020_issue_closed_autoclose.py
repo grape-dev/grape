@@ -148,7 +148,7 @@ def test_cancel_card_updates_status_and_records_disposition(monkeypatch):
     assert n == 1
     assert "status='cancelled'" in executed["sql"]
     assert executed["params"][0] == ac.AUTOCLOSE_COMPLETED_REASON
-    assert recorded["action"] == "close"
+    assert recorded["action"] == "auto_cancel"
     assert recorded["detail"]["source"] == ac.AUTOCLOSE_SOURCE
     assert recorded["detail"]["event_key"] == "key-1"
 
@@ -159,8 +159,77 @@ def test_event_key_varies_with_close_time():
     assert k1 and k2 and k1 != k2
 
 
-def test_pipeline_calls_autoclose_before_close_tasks():
+def test_pipeline_autoclose_entry_is_single_reachable_hook():
+    """真实入口必须在「无路由早退」之前，且不再依赖 L1/3.2 两处重复接入。"""
     from src.domains.runtime.pipeline import event_pipeline
     src = inspect.getsource(event_pipeline)
-    assert src.count("handle_issue_closed_event") >= 2
-    assert src.count("skip_existing_close") >= 2
+    assert src.count("_maybe_autoclose_issue_closed(") >= 2  # 定义 + 唯一调用
+    hook_at = src.index("_maybe_autoclose_issue_closed(repo_key")
+    early_return_at = src.index("if not agent_type:\n        _reason")
+    assert hook_at < early_return_at, "自动收口入口必须在无路由早退之前"
+
+
+def _run_issue_closed(monkeypatch, store, eligible=True):
+    """走真实 run_pipeline：GitCode Issue Hook close 归一为 issue_closed。"""
+    import json
+    import src.domains.runtime.pipeline.event_pipeline as ep
+
+    monkeypatch.setattr(ac, "_meta_get", lambda k: store.get(k, ""))
+    monkeypatch.setattr(ac, "_meta_set", lambda k, v: store.__setitem__(k, v))
+    monkeypatch.setattr(ac, "check_eligibility",
+                        lambda *a: (True, "eligible") if eligible else (False, "active_pipeline_node"))
+    cancelled = []
+    monkeypatch.setattr(ac, "_cancel_card",
+                        lambda rk, num, key: cancelled.append((rk, num, key)) or 1)
+    payload = {
+        "object_kind": "issue",
+        "project": {"path_with_namespace": "test/i6020"},
+        "object_attributes": {"iid": 42, "number": 42, "action": "close",
+                              "state": "closed", "title": "closed"},
+        "user": {"username": "human_user"},
+    }
+    raw = json.dumps(payload).encode()
+    ep.run_pipeline(raw, {"X-GitCode-Event": "Issue Hook"},
+                    account="test/i6020", repo_key_override="gitcode:test/i6020")
+    return cancelled
+
+
+def test_run_pipeline_reaches_autoclose_when_switch_on(monkeypatch):
+    store = {f"{ac._SWITCH_PREFIX}:repo:gitcode:test/i6020": "1"}
+    cancelled = _run_issue_closed(monkeypatch, store, eligible=True)
+    assert cancelled and cancelled[0][:2] == ("gitcode:test/i6020", 42)
+
+
+def test_run_pipeline_switch_off_does_not_cancel(monkeypatch):
+    cancelled = _run_issue_closed(monkeypatch, {}, eligible=True)
+    assert cancelled == []
+
+
+def test_run_pipeline_active_node_does_not_cancel(monkeypatch):
+    store = {f"{ac._SWITCH_PREFIX}:repo:gitcode:test/i6020": "1"}
+    cancelled = _run_issue_closed(monkeypatch, store, eligible=False)
+    assert cancelled == []
+
+def test_meta_set_verifies_persistence(monkeypatch):
+    """set_meta_value 吞异常时，写入方必须回读自检并显式失败（#487 口径）。"""
+    import src.domains.mgmt.user.db as udb
+    monkeypatch.setattr(udb, "set_meta_value", lambda k, v: None)
+    monkeypatch.setattr(udb, "get_meta_value", lambda k: "")
+    try:
+        ac.set_repo_switch("gitcode:o/r", True)
+    except RuntimeError as e:
+        assert "not persisted" in str(e)
+    else:
+        raise AssertionError("落库未生效时必须抛出异常，不能静默成功")
+
+
+def test_eligibility_only_active_or_processing(monkeypatch):
+    """只有处理中僵尸卡片可自动取消；待审核/失败/暂停态不越权收口。"""
+    monkeypatch.setattr(ac, "has_active_pipeline_nodes", lambda *a: False)
+    monkeypatch.setattr(ac, "has_code_artifacts", lambda *a: False)
+    for st in ("pending_review", "failed", "awaiting_input", "completed", "cancelled"):
+        monkeypatch.setattr(ac, "_issue_status", lambda *a, _s=st: _s)
+        assert ac.check_eligibility("gitcode:o/r", 1) == (False, f"status_{st}")
+    for st in ("active", "processing"):
+        monkeypatch.setattr(ac, "_issue_status", lambda *a, _s=st: _s)
+        assert ac.check_eligibility("gitcode:o/r", 1) == (True, "eligible")
