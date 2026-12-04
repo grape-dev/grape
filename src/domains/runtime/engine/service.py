@@ -422,11 +422,17 @@ def _engine_scope_ok(c, eid, repo_key: str = "", task_user_id=0) -> bool:
     return True
 
 
-def _engine_facts(c, eid, pool_tag: str = "", repo_key: str = "", task_user_id=0):
-    """Issue #3635：引擎判定的单一真源（健康 / probe / 后端 / tag / scope）。
+def _engine_facts(c, eid, pool_tag: str = "", repo_key: str = "", task_user_id=0,
+                  *, require_broadcast: bool = True):
+    """Issue #3635：引擎判定的单一真源（健康 / probe / 后端 / tag / scope / 广播）。
 
     原先可达性、不可达归因、无人认领归因各复制一份判定，scope 口径已漂移成
     ``>0`` vs ``has_user_id``。这里统一算一次，三个消费方只读同一份 facts。
+
+    Issue #5935：`broadcast_enabled` 纳入同一把尺子，与认领侧
+    ``_runtime_broadcast_enabled`` 同口径。该列只在**池/非定向**语境影响 ``usable``
+    （``require_broadcast=True``）；定向 claim（``expected_task_id`` 非空）必须传
+    ``False``，否则会把可被定向认领的引擎误判为不可用。
 
     Returns None when the engine row is missing/unreadable, otherwise a dict:
     - raw：name/status/healthy/probe/last_seen_at/cred/installed
@@ -434,18 +440,29 @@ def _engine_facts(c, eid, pool_tag: str = "", repo_key: str = "", task_user_id=0
     - probe_ok：远端 probe 附加关；本机直连（cred=0）豁免
     - backend_ok：后端健康态 claim_allowed（Issue #3928 R2）
     - tag_ok / scope_ok：tag 能力与 repo/user scope
-    - physical（健康 + probe）、usable（physical + 后端 + tag + scope）
+    - broadcast_ok：是否参与广播池认领（缺列/异常/空值 fail-open 为 True）
+    - physical（健康 + probe）、usable（physical + 后端 + tag + scope + 广播）
 
-    Lock contract：调用方已持有 db_lock。
+    旧 schema 缺 ``broadcast_enabled`` 列时回退到不含该列的 SELECT 并置
+    ``broadcast_ok=True``（fail-open，不判死）。Lock contract：调用方已持有 db_lock。
     """
     from src.domains.runtime.engine.health import engine_health_ok as _health_ok_fn
+    _has_broadcast_col = True
     try:
         c.execute(
-            "SELECT name, status, healthy, probe_status, last_seen_at, credential_id, installed "
-            "FROM agent_runtimes WHERE id=?", (int(eid),))
+            "SELECT name, status, healthy, probe_status, last_seen_at, credential_id, installed, "
+            "broadcast_enabled FROM agent_runtimes WHERE id=?", (int(eid),))
         r = c.fetchone()
     except Exception:
-        return None
+        # Issue #5935：旧库/精简测试 schema 缺 broadcast_enabled → fail-open 回退。
+        _has_broadcast_col = False
+        try:
+            c.execute(
+                "SELECT name, status, healthy, probe_status, last_seen_at, credential_id, installed "
+                "FROM agent_runtimes WHERE id=?", (int(eid),))
+            r = c.fetchone()
+        except Exception:
+            return None
     if not r:
         return None
     _facts = {
@@ -453,6 +470,16 @@ def _engine_facts(c, eid, pool_tag: str = "", repo_key: str = "", task_user_id=0
         "healthy": r[2], "probe": r[3] or "", "last_seen_at": r[4],
         "cred": r[5] or 0, "installed": r[6],
     }
+    _broadcast_ok = True
+    if _has_broadcast_col:
+        _bv = r[7]
+        if _bv is not None and _bv != "":
+            try:
+                _broadcast_ok = int(_bv) != 0
+            except Exception:
+                _broadcast_ok = True
+    _facts["broadcast_ok"] = _broadcast_ok
+    _facts["require_broadcast"] = bool(require_broadcast)
     _facts["health_ok"] = bool(_health_ok_fn(
         _facts["cred"], _facts["status"], _facts["healthy"], _facts["installed"],
         _facts["last_seen_at"], stale_seconds=_RUNTIME_STALE_SECONDS))
@@ -480,16 +507,19 @@ def _engine_facts(c, eid, pool_tag: str = "", repo_key: str = "", task_user_id=0
     except Exception:
         _facts["backend_ok"] = True
     _facts["usable"] = (_facts["physical"] and _facts["backend_ok"]
-                        and _facts["tag_ok"] and _facts["scope_ok"])
+                        and _facts["tag_ok"] and _facts["scope_ok"]
+                        and (_facts["broadcast_ok"] if require_broadcast else True))
     return _facts
 
 
-def _check_pool_engines_reachable(engine_ids: list, tag: str, repo_key: str = "", task_user_id=0) -> bool:
+def _check_pool_engines_reachable(engine_ids: list, tag: str, repo_key: str = "", task_user_id=0,
+                                  *, require_broadcast: bool = True) -> bool:
     """检查 pool_engine_ids 中的引擎是否有任何一个能真正认领该 tag 的任务。
 
     检查维度：在线 + healthy + probe_status + 心跳新鲜（Issue #259）+ 后端健康态
-    （Issue #3928 R2）+ 有 tag 能力 + scope 匹配。判定全部收敛到 ``_engine_facts``，
-    禁止在此复制——#1487 的根因就是派发侧与认领侧各拿一把尺子。
+    （Issue #3928 R2）+ 有 tag 能力 + scope 匹配 + 广播开关（Issue #5935，仅池/非定向）。
+    判定全部收敛到 ``_engine_facts``，禁止在此复制——#1487 的根因就是派发侧与认领侧
+    各拿一把尺子。
     返回 True = 池里有物理可达的引擎，应保留绑定并排队等待容量。
     返回 False = 池里全不可达，由调用方诚实失败，不能放行池外引擎。
     并发容量由实际认领检查；满槽是暂时忙碌，不是不可达（Issue #306）。
@@ -498,13 +528,17 @@ def _check_pool_engines_reachable(engine_ids: list, tag: str, repo_key: str = ""
     仍然算 reachable（不清空 pool），claim_by_tag 中的健康分检查会阻止它们认领。
     防饿死由 _check_stale_queued_tasks 超时降级处理。
 
+    Issue #5935：``require_broadcast`` 仅池/非定向语境为 True；定向 claim 传 False，
+    避免把可被定向认领但关闭广播的引擎误判为不可达。
+
     Lock contract（Issue #259 Optional）：调用方必须已持有 db_lock。
     所有调用点（claim / claim_by_tag / _check_stale_queued_tasks）均在 with db_lock 块内调用。
     """
     c = _rt_db.cursor()
     for eid in engine_ids:
         try:
-            _facts = _engine_facts(c, eid, tag, repo_key, task_user_id)
+            _facts = _engine_facts(c, eid, tag, repo_key, task_user_id,
+                                   require_broadcast=require_broadcast)
         except Exception:
             continue
         if _facts and _facts["usable"]:
@@ -695,17 +729,22 @@ def _fail_task_pool_unreachable(c, task_id: str, engine_ids: list, pool_tag: str
 
 
 def _classify_unclaimed_reason(c, engine_ids: list, pool_tag: str = "",
-                               repo_key: str = "", task_user_id=0) -> str:
+                               repo_key: str = "", task_user_id=0,
+                               *, require_broadcast: bool = True) -> str:
     """Issue #3635：900s 安全网判死前的「无人认领」原因分类。
 
-    各维度独立判定但共用 ``_engine_facts`` 单一尺子（物理可达 / 后端健康 / tag / scope），
-    不预设调用方已确认可达：
+    各维度独立判定但共用 ``_engine_facts`` 单一尺子（物理可达 / 后端健康 / tag / scope /
+    广播），不预设调用方已确认可达：
 
     - physically_unreachable：池内没有任何「物理可达」引擎（在线 + 健康 + probe + 心跳）；
     - backend_degraded：物理可达，但全部被后端健康态 claim_allowed 拒绝；
     - capability_mismatch：物理可达且后端健康，但没有一个同时满足 tag 能力与 scope；
-    - all_busy：可用引擎（可达/后端/标签/scope 均通过）全部达到 max_concurrent 上限；
+    - broadcast_disabled：tag/scope/后端均通过，但全部引擎关闭了广播（Issue #5935）；
+    - all_busy：可用引擎（可达/后端/标签/scope/广播均通过）全部达到 max_concurrent 上限；
     - unclaimed：可用引擎有空槽却始终没有引擎来认领（claimer 未覆盖/进程未跑）。
+
+    Issue #5935：``require_broadcast`` 仅池/非定向语境为 True；定向 claim 传 False，
+    此时不产生 ``broadcast_disabled``（定向认领不受开关影响，避免反向假信号）。
 
     ``repo_key`` / ``task_user_id`` 用于 scope 判定，必须由调用方透传，保证分类口径与
     实际认领/判决一致。Lock contract：调用方已持有 db_lock。
@@ -714,10 +753,12 @@ def _classify_unclaimed_reason(c, engine_ids: list, pool_tag: str = "",
         return "physically_unreachable"
     _physical = []
     _usable = []
+    _broadcast_off = []
     _backend_blocked = False
     for _eid in engine_ids:
         try:
-            _f = _engine_facts(c, _eid, pool_tag, repo_key, task_user_id)
+            _f = _engine_facts(c, _eid, pool_tag, repo_key, task_user_id,
+                               require_broadcast=require_broadcast)
         except Exception:
             _f = None
         if not _f or not _f["physical"]:
@@ -728,10 +769,15 @@ def _classify_unclaimed_reason(c, engine_ids: list, pool_tag: str = "",
             continue
         if not (_f["tag_ok"] and _f["scope_ok"]):
             continue
+        if require_broadcast and not _f["broadcast_ok"]:
+            _broadcast_off.append(int(_eid))
+            continue
         _usable.append(int(_eid))
     if not _physical:
         return "physically_unreachable"
     if not _usable:
+        if _broadcast_off:
+            return "broadcast_disabled"
         return "backend_degraded" if _backend_blocked else "capability_mismatch"
     # 尺子 3：满载判定（与 claim_by_tag 同一把 _real_active_count 尺子）
     for _eid in _usable:
@@ -749,6 +795,7 @@ def _classify_unclaimed_reason(c, engine_ids: list, pool_tag: str = "",
 _UNCLAIMED_REASON_TEXT = {
     "all_busy": "池内引擎全部满载（all_busy）",
     "backend_degraded": "池内引擎后端健康降级（backend_degraded）",
+    "broadcast_disabled": "绑定引擎已关闭广播、不参与池认领（broadcast_disabled）",
     "capability_mismatch": "池内引擎能力标签不匹配（capability_mismatch）",
     "physically_unreachable": "池内引擎物理不可达（physically_unreachable）",
     "unclaimed": "池内引擎空闲但无 claimer 认领（unclaimed）",
@@ -758,13 +805,15 @@ _UNCLAIMED_REASON_TEXT = {
 def _fail_task_pool_unclaimed(c, task_id: str, engine_ids: list, pool_tag: str = "",
                               waited_seconds: int = 0, note: str = "",
                               repo_key: str = "", task_user_id: int = 0,
-                              explicit: bool = False):
+                              explicit: bool = False,
+                              *, require_broadcast: bool = True):
     """Issue #1487/#3635：池内引擎可达但超过硬窗口仍无人认领 → 诚实失败。
 
     与 _fail_task_pool_unreachable 的区别：**引擎是好的**，只是没有引擎来领
     （引擎进程没跑、被更高优先级任务占满、或本机 claimer 未覆盖该 tag）。
     因此不能复用「全部不可达 + 四分类」文案——那会把可达引擎误报成离线。
     Issue #3635 把原因细分为 all_busy / capability_mismatch / physically_unreachable / unclaimed。
+    Issue #5935 增 broadcast_disabled；定向语境（require_broadcast=False）不产生该桶。
     """
     from datetime import datetime, timezone
     _names = []
@@ -778,7 +827,8 @@ def _fail_task_pool_unclaimed(c, task_id: str, engine_ids: list, pool_tag: str =
             pass
     _label = ', '.join(_names) or ', '.join(str(x) for x in engine_ids)
     _bucket = _classify_unclaimed_reason(c, engine_ids, pool_tag,
-                                         repo_key=repo_key, task_user_id=task_user_id)
+                                         repo_key=repo_key, task_user_id=task_user_id,
+                                         require_broadcast=require_broadcast)
     _bucket_text = _UNCLAIMED_REASON_TEXT.get(_bucket, _bucket)
     if explicit and _bucket == "unclaimed":
         # Issue #5978：显式集合任务的判死归因口径（#5935）——指向集合，不表述为池内广播
@@ -10000,6 +10050,33 @@ def _mark_waiting_serialized_session(c, tid: str, holder: str):
                     f"for {tid} failed: {_e}")
 
 
+def _task_pool_engine_source(c, task_id: str) -> str:
+    """读取任务的 pool_engine_source（缺列/异常按空串，保持既有 '' 语义）。"""
+    try:
+        c.execute("SELECT pool_engine_source FROM agent_tasks WHERE id=?", (task_id,))
+        _sr = c.fetchone()
+        return (_sr[0] or "") if _sr else ""
+    except Exception:
+        return ""
+
+
+def _degrade_pool_source_to_global(c, task_id: str, engine_ids: list, reason_code: str):
+    """Issue #5512/#5935：系统自动绑定（source=auto）不可认领 → 释放名单改派全局池。
+
+    只降一次（置 pool_engine_source='degraded'，清空 pool_engine_ids）；result_text
+    记录降级原因（``broadcast_disabled`` 等）供审计。调用方已持有 db_lock。
+    """
+    _now = datetime.now(timezone.utc).isoformat()
+    c.execute(
+        "UPDATE agent_tasks SET pool_engine_ids='', pool_engine_source='degraded', "
+        "result_text=COALESCE(NULLIF(result_text,''), ?) WHERE id=? AND status='queued'",
+        (f"[degraded] bound engines {engine_ids} {reason_code or 'unclaimable'} at "
+         f"{_now}; released to global pool (source=auto, local-claimer design)", task_id))
+    _rt_db.commit()
+    log.info(f"_check_stale_queued_tasks: engine(s) {engine_ids} {reason_code or 'unclaimable'}, "
+             f"source=auto -> degraded release task {task_id} to global pool")
+
+
 def _check_stale_queued_tasks():
     """Issue #253 改动3 / Issue #3635：queued 任务超时 → 限时等待收敛（宁失败，不跑飞）。
 
@@ -10030,15 +10107,19 @@ def _check_stale_queued_tasks():
             # created_at（生产库由迁移 202611260017 补列后走专用列）。
             # Issue #5978 复审 Optional：列集合取一次复用（_table_columns 有进程内缓存，
             # 但两次调用仍是两次字典/锁路径）。
-            _cols_5978 = _table_columns("agent_tasks")
+            _tasks_cols = _table_columns("agent_tasks")
             _serial_sel = ("serial_wait_since"
-                           if "serial_wait_since" in _cols_5978 else "''")
+                           if "serial_wait_since" in _tasks_cols else "''")
             # Issue #5978：显式集合标记（列缺失的旧库按 0=广播处理，保持 #5326 文案）
-            _exp_sel = ("pool_explicit" if "pool_explicit" in _cols_5978 else "0")
+            _exp_sel = ("pool_explicit" if "pool_explicit" in _tasks_cols else "0")
+            # Issue #5935：定向任务（runtime_id>0 / source=directed）认领不受广播开关影响，
+            # 判死归因必须传 require_broadcast=False，故查询补取定向标记列。
+            _source_sel = ("pool_engine_source"
+                           if "pool_engine_source" in _tasks_cols else "''")
             # 查询超时的 queued 任务（带 pool_engine_ids 限定）
             c.execute(
                 "SELECT id, pool_engine_ids, pool_tag, repo_key, user_id, created_at, "
-                f"{_serial_sel}, {_exp_sel} FROM agent_tasks "
+                f"{_serial_sel}, {_exp_sel}, runtime_id, {_source_sel} FROM agent_tasks "
                 "WHERE status='queued' AND pool_engine_ids!='' AND pool_engine_ids IS NOT NULL "
                 "AND created_at <= ?",
                 (cutoff,))
@@ -10183,7 +10264,8 @@ def _check_stale_queued_tasks():
             if not stale_tasks:
                 return
             for (tid, peids, task_tag, task_repo, task_uid,
-                 task_created, task_serial, task_exp) in stale_tasks:
+                 task_created, task_serial, task_exp,
+                 task_runtime_id, task_source) in stale_tasks:
                 # Issue #3635：判死前先核查同会话串行占槽。同 issue_session 已有
                 # dispatched/running 兄弟 → 排队合法，本轮跳过并重置计时基线。
                 # 查询异常（None）→ 本轮跳过判死（fail-closed 于误杀）。
@@ -10199,15 +10281,43 @@ def _check_stale_queued_tasks():
                     _engine_ids = []
                 if not _engine_ids:
                     continue
+                # Issue #5935：定向任务（runtime_id>0 / source=directed）认领不受广播开关
+                # 影响 → 归因不纳入广播维度，避免反向假信号。
+                _directed = (int(task_runtime_id or 0) != 0
+                             or (task_source or "") == "directed")
+                _require_broadcast = not _directed
                 # Issue #1487 改动C：健康分与物理可达性是两把尺子，分别算；矛盾时以物理为准。
                 _reachable = _check_pool_engines_reachable(
-                    _engine_ids, task_tag or "", task_repo or "", task_user_id=task_uid or 0)
+                    _engine_ids, task_tag or "", task_repo or "", task_user_id=task_uid or 0,
+                    require_broadcast=_require_broadcast)
                 _has_healthy = _check_pool_has_healthy(_engine_ids)
                 _baseline_epoch = _hard_baseline_epoch(task_created, task_serial)
                 _hard_expired = (_baseline_epoch is not None
                                  and _baseline_epoch <= _hard_cutoff_epoch)
                 if _has_healthy:
                     if not _reachable:
+                        # Issue #5935：健康分达标但不可认领——先区分「广播关闭」与真不可达，
+                        # 广播关闭按 #5512 通道分流（auto 降级 / 显式绑定快速失败）。
+                        _bucket = _classify_unclaimed_reason(
+                            c, _engine_ids, task_tag or "",
+                            repo_key=task_repo or "", task_user_id=task_uid or 0,
+                            require_broadcast=_require_broadcast)
+                        if _bucket == "broadcast_disabled":
+                            _source = task_source or _task_pool_engine_source(c, tid)
+                            if _source == "auto":
+                                _degrade_pool_source_to_global(
+                                    c, tid, _engine_ids, "broadcast_disabled")
+                            else:
+                                log.warning(f"_check_stale_queued_tasks: engine(s) {_engine_ids} "
+                                            f"broadcast disabled, source={_source or '-'} -> "
+                                            f"fail task {tid} (Issue #5935)")
+                                _fail_task_pool_unclaimed(
+                                    c, tid, _engine_ids, task_tag or "",
+                                    waited_seconds=_STALE_QUEUED_HARD_THRESHOLD,
+                                    repo_key=task_repo or "", task_user_id=task_uid or 0,
+                                    require_broadcast=_require_broadcast,
+                                    note="绑定引擎关闭广播，请打开开关或改绑引擎")
+                            continue
                         log.warning(f"_check_stale_queued_tasks: engine(s) {_engine_ids} healthy by score "
                                     f"but physically unreachable -> fail task {tid} (Issue #1487)")
                         _fail_task_pool_unreachable(
@@ -10220,10 +10330,11 @@ def _check_stale_queued_tasks():
                     # Issue #5360：判死前复查 claimer 可认领性（与 _fail_task_pool_unclaimed
                     # 同一把 _classify_unclaimed_reason 尺子）。仅 unclaimed（空闲引擎存在但
                     # 无人拉取）给一次宽限；all_busy/capability_mismatch/physically_unreachable
-                    # 保持既有口径立即判死，不覆盖。
+                    # /broadcast_disabled 保持既有口径立即判死，不覆盖。
                     _bucket = _classify_unclaimed_reason(
                         c, _engine_ids, task_tag or "",
-                        repo_key=task_repo or "", task_user_id=task_uid or 0)
+                        repo_key=task_repo or "", task_user_id=task_uid or 0,
+                        require_broadcast=_require_broadcast)
                     _note = ""
                     if _bucket == "unclaimed":
                         _gd = _unclaimed_grace_decision(c, tid, "id")
@@ -10238,27 +10349,15 @@ def _check_stale_queued_tasks():
                                               repo_key=task_repo or "",
                                               task_user_id=task_uid or 0,
                                               note=_note,
-                                              explicit=bool(task_exp))
+                                              explicit=bool(task_exp),
+                                              require_broadcast=_require_broadcast)
                     continue
                 # local-claimer 设计 §3.3：白名单全灭时按来源分流（显式绑定不降级，自动绑定放行）
-                _source = ""
-                try:
-                    c.execute("SELECT pool_engine_source FROM agent_tasks WHERE id=?", (tid,))
-                    _sr = c.fetchone()
-                    _source = (_sr[0] or "") if _sr else ""
-                except Exception:
-                    _source = ""
+                _source = task_source or _task_pool_engine_source(c, tid)
                 if _source == "auto":
                     # 系统自动选择的绑定全灭 → 降级放行全站（含本机 direct），只降一次
-                    c.execute(
-                        "UPDATE agent_tasks SET pool_engine_ids='', pool_engine_source='degraded', "
-                        "result_text=COALESCE(NULLIF(result_text,''), ?) WHERE id=? AND status='queued'",
-                        (f"[degraded] bound engines {_engine_ids} all unhealthy/unreachable at "
-                         f"{datetime.now(timezone.utc).isoformat()}; released to global pool "
-                         f"(source=auto, local-claimer design)", tid))
-                    _rt_db.commit()
-                    log.info(f"_check_stale_queued_tasks: engine(s) {_engine_ids} all down, "
-                             f"source=auto -> degraded release task {tid} to global pool")
+                    _degrade_pool_source_to_global(
+                        c, tid, _engine_ids, "all unhealthy/unreachable")
                     continue
                 # 'scene' / '' / 'degraded'：用户显式绑定（或历史/已降级）→ 保持 #253 硬约束
                 # 健康分不达标 → 再检查物理可达性（在线 + 有 tag 能力 + scope 匹配 + 有并发槽）
