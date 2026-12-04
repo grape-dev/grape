@@ -836,7 +836,8 @@
     "OAUTH_TOKEN_DECRYPT_FAILED": "Credential decryption failed, please retry",
     "CREDENTIAL_INCORRECT": "The account or password is incorrect. Please try again.",
     "ACCOUNT_DEACTIVATED": "This account has been deactivated. Please contact the administrator.",
-    "ACCOUNT_DEACTIVATING": "This account is being deactivated and cannot be accessed at this time."
+    "ACCOUNT_DEACTIVATING": "This account is being deactivated and cannot be accessed at this time.",
+    "ACCOUNT_SECURITY_BLOCKED": "Comment was blocked by the upstream account security policy. Verify your email, enable two-factor authentication, or bind a third-party account on that platform, then retry."
   },
   "deeplink": {
     "repo_not_found": "Cannot open this link: the repository does not exist, is not managed, or you lack access"
@@ -846,5 +847,8 @@
     "watchdog_body": "The server is responding slowly after {secs} seconds. You can wait a bit longer, or retry below.",
     "watchdog_retry": "Retry",
     "watchdog_clear": "Clear cache & reload"
+  },
+  "errors": {
+    "ACCOUNT_SECURITY_BLOCKED": "Comment was blocked by the upstream account security policy. Verify your email, enable two-factor authentication, or bind a third-party account on that platform, then retry."
   }
 }

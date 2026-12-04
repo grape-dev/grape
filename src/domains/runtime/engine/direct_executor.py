@@ -1236,6 +1236,35 @@ def _execute_agent_inner(repo_key: str, seq: int, agent_type: str,
                     _append_task_error(task_id, codearts_write_denied_error_entry(_wd, skill_name))
             except Exception as _wde:
                 log.warning(f"Exec agent: write-denied error record failed for seq={seq}: {_wde}")
+    # Issue #6026：账号安全策略拦截回帖——结论已产出但上游 400 拒绝，任务不得
+    # 记为 completed；终态置「需人工处理」(blocked)，errors 结构化落库，事件详情
+    # 可见结论/原因/动作，并走降级发布链（机器人身份 → 平台内记录）。
+    _asb_reason = None
+    try:
+        from src.kernel.account_security import detect_in_task_text
+        _asb_text = " ".join([str(result_text or ""),
+                              " ".join(str(e) for e in (_exec_done_errors or [])),
+                              str(_exec_done_stderr or "")]).strip()
+        _asb_original_result = result_text
+        _asb_reason = detect_in_task_text(_asb_text)
+        if _asb_reason:
+            _asb_reason.setdefault("at", datetime.utcnow().isoformat())
+            new_status = "blocked"
+            exit_code = 1
+            _concl = ""
+            try:
+                from src.api.event_store import parse_agent_output_json as _parse_asb_out
+                _concl = ((_parse_asb_out(_asb_original_result or "") or {}).get("conclusion")
+                          or "")
+            except Exception:
+                _concl = ""
+            result_text = (f"⚠️ {_asb_reason.get('message') or '账号安全策略拦截回帖'}"
+                           f"｜事件 seq={seq}｜结论：{_concl or _asb_original_result or ''}")
+            log.warning(f"Exec agent: seq={seq} account security blocked upstream comment "
+                        f"(code={_asb_reason.get('error_code')}), demoting to blocked")
+    except Exception as _asbe:  # noqa: BLE001 - 分类失败保持既有收尾语义
+        _asb_reason = None
+        log.warning(f"Exec agent: account security detect failed for seq={seq}: {_asbe}")
     # R21.7.1: 成功副作用（session status='idle'）必须在交付核实通过后执行——
     # 未交付仍重置会话成功态会误导 session 兜底判定（#4440 Spec）。
     if new_status == "completed":
@@ -1319,10 +1348,38 @@ def _execute_agent_inner(repo_key: str, seq: int, agent_type: str,
                 _fail_errors_json = json.dumps(_merged)
         except Exception as _e:
             log.warning(f"Exec agent: errors merge for seq={seq} failed: {_e}")
+    if _asb_reason:
+        # 结构化 errors（error_code 可聚合）合并既有诊断，首条保护式保留原有归因。
+        try:
+            _merged = []
+            if task_id:
+                from src.domains.runtime.engine.service import _task_errors_json
+                _merged = [e for e in (_task_errors_json(task_id) or []) if str(e).strip()]
+            _merged.append(_asb_reason)
+            _fail_errors_json = json.dumps(
+                (_merged[:1] + _merged[1:][-4:]) if len(_merged) > 5 else _merged,
+                ensure_ascii=False)
+        except Exception as _ase:
+            _fail_errors_json = json.dumps([_asb_reason], ensure_ascii=False)
+            log.warning(f"Exec agent: account security errors merge failed seq={seq}: {_ase}")
     from src.domains.runtime.agents.failure_info import failure_info_for_stream
     _failure_info_arg = failure_info_for_stream(
         new_status, _exec_done_errors, result_text, exit_code,
         fake_completion=_fake_completion)
+    if _asb_reason:
+        _failure_info_arg = {
+            "error_type": "AccountSecurityBlocked",
+            "phase": "completion_gate",
+            "phase_label": "完成校验阶段",
+            "error_code": _asb_reason.get("error_code"),
+            "message": _asb_reason.get("message") or "",
+            "action": _asb_reason.get("action") or "",
+            "account": _asb_reason.get("account") or "",
+            "retryable": False,
+            "exit_code": exit_code,
+        }
+    # 事件侧账号安全拦截按 failed 归档（任务侧是 blocked「需人工处理」）。
+    _event_status = "failed" if new_status in ("failed", "blocked") else new_status
     if task_id:
         from src.domains.runtime.engine.service import update_task_status
         if _fail_errors_json is not None:
@@ -1334,7 +1391,7 @@ def _execute_agent_inner(repo_key: str, seq: int, agent_type: str,
         _update_direct_task(seq, new_status, exit_code=exit_code,
                             result_text=result_text, errors=_fail_errors_json)
     update_event_config(seq, inst_name, skill_name, started_at)
-    update_event_complete(seq, new_status, exit_code=exit_code, duration=duration,
+    update_event_complete(seq, _event_status, exit_code=exit_code, duration=duration,
                           agent_logs=agent_logs, completed_at=completed_at, result=result_text,
                           task_id=task_id or "", failure_info=_failure_info_arg)
     log.info(f"Exec agent: seq={seq} -> {new_status}, duration={duration}s, logs={len(agent_logs)}, result={result_text[:80]}\n")
@@ -1359,11 +1416,24 @@ def _execute_agent_inner(repo_key: str, seq: int, agent_type: str,
 
     # 执行完成 → 自动回帖到 Issue（仅 sre 等有实质产出的 Agent，且有关联 Issue）
     # PR 订阅的伪 issue_id（#pr_123_scene_id）不是真实 Issue，跳过 Issue 回帖
-    if new_status == "completed" and result_text and issue_id and not evt.get("_pr_sub_pr_number"):
+    if (new_status == "completed" or _asb_reason) and result_text and issue_id and not evt.get("_pr_sub_pr_number"):
+        # Issue #6026：降级发布文案用「原因 + 结论正文」，不把原始 JSON 泄漏给用户。
+        _post_result_text = result_text
+        if _asb_reason:
+            _concl = ""
+            try:
+                from src.api.event_store import parse_agent_output_json as _parse_asb_out
+                _concl = ((_parse_asb_out(_asb_original_result or "") or {}).get("conclusion")
+                          or "")
+            except Exception:
+                _concl = ""
+            _post_result_text = (
+                f"{_asb_reason.get('message') or '账号安全策略拦截回帖'}"
+                f"｜结论：{_concl or _asb_original_result or ''}")
         _issue_num = _issue_num_from(issue_id)
         if _issue_num and repo_gitcode_token:
             try:
-                _post_result_to_issue(repository, _issue_num, result_text, repo_gitcode_token, agent_type, repo_key,
+                _post_result_to_issue(repository, _issue_num, _post_result_text, repo_gitcode_token, agent_type, repo_key,
                                       agent_result=True, task_id=task_id, seq=seq)
             except Exception as _pe:
                 # R20.3.2: _post_result_to_issue 失败时 append RESULT_POST_FAILED

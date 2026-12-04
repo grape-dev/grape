@@ -1716,6 +1716,19 @@ class VcsApiClient:
                 except Exception:
                     pass
                 _err_code = _status_to_error_code(e.code)
+                # Issue #6026：上游 400 账号安全策略拦截 → 结构化错误码，不重试。
+                # 命中特征时覆盖通用 http_error/auth_failed，供调用方/任务收尾编程判别。
+                _security_detail = None
+                try:
+                    from src.kernel.account_security import (
+                        is_account_security_blocked, build_error_detail)
+                    if is_account_security_blocked(e.code, err_body):
+                        _security_detail = build_error_detail(e.code, err_body)
+                        _err_code = _security_detail["error_code"]
+                except Exception as _ase:  # noqa: BLE001 - 分类失败保持原错误码
+                    _security_detail = None
+                    log.debug(f"VcsApiClient: account security classify skipped: "
+                              f"{type(_ase).__name__}: {_ase}")
                 # Issue #4343 / PR #2245 C2：读路径 404 是「资源不存在」的语义结果而非
                 # 运行故障，但**不能整体降 DEBUG**——负缓存只覆盖 get_issue 一条读路径，
                 # 其余（repo info / branches / tree / contents / labels / milestones）
@@ -1744,8 +1757,15 @@ class VcsApiClient:
                 if _span is not None:
                     _span.set_attribute("http.status_code", e.code)
                     _span.set_attribute("vcs.result", "http_error")
-                return {"error": f"HTTP {e.code}", "status_code": e.code,
-                        "detail": err_body, "error_code": _err_code}
+                _err_payload = {"error": f"HTTP {e.code}", "status_code": e.code,
+                                "detail": err_body, "error_code": _err_code}
+                if _security_detail:
+                    # 只增补结构化字段，error/status_code/detail 契约不变
+                    for _k in ("retryable", "action", "account", "upstream_excerpt"):
+                        if _k in _security_detail:
+                            _err_payload[_k] = _security_detail[_k]
+                    _err_payload["message"] = _security_detail.get("message") or ""
+                return _err_payload
             except Exception as e:
                 log.warning(f"VcsApiClient: {method} {redact_url(url)} → {redact_text(e)}")
                 if _span is not None:

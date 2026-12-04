@@ -1563,6 +1563,27 @@ def _vcs_req(provider: str, method: str, url: str, token: str, body: dict | None
             # 与 424 CREDENTIAL_NOT_CONFIGURED（根本没有凭据）区分开。
             # 纯增量字段：上游状态码与 message 语义零变更（#549/#558 契约保持）。
             _detail["error_code"] = "TOKEN_PERMISSION_INSUFFICIENT"
+        # Issue #6026：账号安全策略拦截优先于通用 4xx 分类——上游文案命中
+        # 「安全策略 / 两步验证 / 第三方绑定 / 邮箱未验证」时给出结构化错误码、
+        # 不重试标记、可执行动作与受影响账号，客户端/任务收尾可编程判别。
+        try:
+            from src.kernel.account_security import (
+                is_account_security_blocked, build_error_detail)
+            from src.domains.runtime.vcs.token_error import platform_display_name
+            if is_account_security_blocked(e.status_code, msg):
+                _asb = build_error_detail(
+                    e.status_code, msg,
+                    provider_label=platform_display_name(provider))
+                _detail.update({
+                    "error_code": _asb["error_code"],
+                    "retryable": _asb["retryable"],
+                    "message": _asb["message"],
+                    "action": _asb["action"],
+                    "account": _asb["account"],
+                    "upstream_excerpt": _asb["upstream_excerpt"],
+                })
+        except Exception as _ase:  # noqa: BLE001 - 分类失败保持原 4xx 语义
+            log.debug(f"_vcs_req: account security classify skipped: {_ase}")
         raise HTTPException(status_code=e.status_code, detail=_detail)
     except UpstreamTimeoutError as e:
         _log_upstream_failure(method, provider, url, 504, str(e), kind="upstream timeout")

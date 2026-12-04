@@ -1842,13 +1842,22 @@ def _update_direct_task(seq, status, exit_code=0, result_text="", errors=None):
                 _merged = []
                 if _row and _row[0]:
                     try:
-                        _merged = [e for e in json.loads(_row[0])
-                                   if isinstance(e, str) and e.strip()]
+                        _parsed = json.loads(_row[0])
+                        _merged = ([e for e in _parsed if (isinstance(e, dict) or str(e).strip())]
+                                   if isinstance(_parsed, list) else [_parsed])
                     except (json.JSONDecodeError, TypeError):
                         _merged = [_row[0]]
                 try:
-                    _new = [str(e).strip()[:500] for e in json.loads(errors)
-                            if str(e).strip()] if errors else []
+                    # Issue #6026：保留结构化 dict 条目（error_code 可聚合），
+                    # 仅对字符串条目做空白裁剪/截断。
+                    _new = []
+                    for e in (json.loads(errors) if errors else []):
+                        if isinstance(e, dict):
+                            _new.append(e)
+                        else:
+                            _s = str(e).strip()[:500]
+                            if _s:
+                                _new.append(_s)
                 except (json.JSONDecodeError, TypeError):
                     _new = []
                 for _e in _new:
@@ -8254,22 +8263,33 @@ def _record_result_comment_skipped(reason, repo_key, issue_ident, agent_type, ta
         task_id, seq, _rk, _ident, idem_key=f"skip:{_reason}:{_ident}")
 
 
-def _record_result_card_fallback(conclusion, repo_key, issue_ident, agent_type, task_id, seq):
-    """Issue #4065：无有效 issue_number 的结果落卡片/事件流（不发评论，留痕可读）。
+def _record_result_card_fallback(conclusion, repo_key, issue_ident, agent_type, task_id, seq,
+                                 reason="no_deliverable_issue_number", detail="",
+                                 event_seq=None):
+    """Issue #4065/#6026：评论无法投递时把结果落卡片/事件流（留痕可读）。
 
     结果正文本身已由 `update_event_complete(result=...)` 写入 events.result；
-    这里补一条任务级留痕（结论截断 500 字），任务中心/事件流可直接看到「结果去哪了」。
+    这里补一条任务级留痕（结论截断 500 字 + 失败原因 + 事件链接），任务中心/
+    事件流可直接看到「结果去哪了」。Issue #6026 起，上游投递失败（含账号安全
+    策略拦截）也走此兜底，不再只打一行 WARNING 丢掉结论。
     """
     _rk = repo_key or ""
     _ident = str(issue_ident or "")
+    _event_seq = event_seq if event_seq not in (None, "") else seq
     log.warning(f"RESULT_CARD_FALLBACK ident={_ident} repo={_rk} task_id={task_id or '-'} "
-                f"reason=no_deliverable_issue_number agent={agent_type or '-'}")
+                f"reason={reason} agent={agent_type or '-'}")
+    _rec = {"error_code": "RESULT_CARD_FALLBACK", "reason": reason,
+            "issue_ident": _ident, "repo_key": _rk, "agent_type": agent_type or "",
+            "conclusion": (conclusion or "")[:500],
+            "at": datetime.now(timezone.utc).isoformat()}
+    if detail:
+        _rec["detail"] = str(detail)[:500]
+    if _event_seq not in (None, ""):
+        _rec["event_seq"] = _event_seq
+        _rec["event_url"] = f"#event/{_event_seq}"
     _append_task_error_record(
-        {"error_code": "RESULT_CARD_FALLBACK", "reason": "no_deliverable_issue_number",
-         "issue_ident": _ident, "repo_key": _rk, "agent_type": agent_type or "",
-         "conclusion": (conclusion or "")[:500],
-         "at": datetime.now(timezone.utc).isoformat()},
-        task_id, seq, _rk, _ident, idem_key=f"fallback:{_ident}")
+        _rec, task_id, seq, _rk, _ident,
+        idem_key=f"fallback:{reason}:{_ident}:{_event_seq or ''}")
 
 
 def _task_real_issue_number(task_id, seq, repo_key) -> str:
@@ -8484,6 +8504,18 @@ def _post_result_to_issue(repository: str, issue_number, result_text: str, bot_t
             log.error(f"RESULT_COMMENT_ALERT consecutive={_fail['consecutive']} "
                       f"threshold={_fail['threshold']} reason={_fail['reason']} repo={_rk} "
                       f"ident={issue_number} task_id={task_id or '-'} detail={e}")
+        # Issue #6026：主身份/机器人身份皆投递失败 → 结论落平台内可见记录并给事件链接，
+        # 不再静默丢结论（详情页可读结论 + 失败原因 + 动作）。
+        _fb_reason = "post_failed"
+        try:
+            from src.kernel.account_security import is_account_security_blocked
+            if is_account_security_blocked(None, str(e)):
+                _fb_reason = "account_security_blocked"
+        except Exception:
+            pass
+        _record_result_card_fallback(
+            _conclusion, _rk, issue_number, agent_type, task_id, seq,
+            reason=_fb_reason, detail=str(e)[:500], event_seq=seq)
         return False
 
 
@@ -9618,6 +9650,7 @@ def _post_issue_comment_ledgered(repository: str, issue_num, comment: str, bot_t
     except Exception as _e:  # noqa: BLE001
         _bot_tok = ""
         log.debug(f"bot identity token resolve failed for {_rk}: {_e}")
+    _caller_token = bot_token or ""
     if _bot_tok:
         bot_token = _bot_tok
     elif bot_token:
@@ -9625,16 +9658,43 @@ def _post_issue_comment_ledgered(repository: str, issue_num, comment: str, bot_t
             f"回帖未用 bot 身份（{_rk}）：未取到 bot token，回退调用方 token，"
             f"该评论会以该 token 所属账号发出——请配置仓库 bot 凭据或 "
             f"global_bot_<provider>_token")
-    _c = create_client(_rk, bot_token or "")
-    _resp = _c._request("POST", _c._generic_path(
-        f"/repos/{_c.owner}/{_c.repo}/issues/{_ident}/comments",
-        f"/issues/{_ident}/notes"), {"body": comment})
-    if not isinstance(_resp, dict) or "error" in _resp:
+    # Issue #6026：降级发布链——优先机器人身份；机器人身份被账号安全策略拦截时，
+    # 再尝试调用方身份（若不同），仍失败由上层落平台内记录 + 事件链接。
+    _candidates = []
+    if _bot_tok:
+        _candidates.append(("bot", _bot_tok))
+    if _caller_token and _caller_token != _bot_tok:
+        _candidates.append(("caller", _caller_token))
+    if not _candidates:
+        _candidates.append(("auto", ""))
+    _last_resp = None
+    _last_security_exc = None
+    for _src, _tok in _candidates:
+        _c = create_client(_rk, _tok)
+        _resp = _c._request("POST", _c._generic_path(
+            f"/repos/{_c.owner}/{_c.repo}/issues/{_ident}/comments",
+            f"/issues/{_ident}/notes"), {"body": comment})
+        if isinstance(_resp, dict) and "error" not in _resp:
+            _ledger_record_comment(_provider_of_repo_key(repo_key or repository),
+                                   _rk, repository, _ident, comment, _resp,
+                                   origin_task=origin_task)
+            return True
+        _last_resp = _resp
+        _is_security = False
+        try:
+            from src.kernel.account_security import is_account_security_blocked
+            _is_security = is_account_security_blocked(
+                (_resp or {}).get("status_code"), str((_resp or {}).get("detail") or _resp))
+        except Exception:
+            _is_security = False
+        if _is_security and (_src != _candidates[-1][0]):
+            _last_security_exc = RuntimeError(f"post issue comment failed: {_resp}")
+            log.warning(f"结果回帖被账号安全策略拦截（{_rk}，身份={_src}），"
+                        f"尝试降级身份继续发布")
+            continue
         raise RuntimeError(f"post issue comment failed: {_resp}")
-    _ledger_record_comment(_provider_of_repo_key(repo_key or repository),
-                           _rk, repository, _ident, comment, _resp,
-                           origin_task=origin_task)
-    return True
+    raise _last_security_exc or RuntimeError(
+        f"post issue comment failed: {_last_resp}")
 
 def _list_issue_comments_card(repo_key: str, repository: str, issue_num, bot_token: str) -> list:
     """卡驱动拉取 Issue 评论列表（D29/S49）。失败抛异常，返回 list。

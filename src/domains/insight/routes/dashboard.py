@@ -86,6 +86,9 @@ def _load_error_code_i18n() -> dict:
             with open(_path, "r", encoding="utf-8") as _f:
                 _data = _json.loads(_f.read())
                 _errors = _data.get("errors", {})
+                if not isinstance(_errors, dict) or not _errors:
+                    # 既有多语言文件使用单数 "error" 键；两个键都读，避免映射恒空。
+                    _errors = _data.get("error", {})
                 if isinstance(_errors, dict):
                     _result[_lang] = _errors
         except Exception:
@@ -708,6 +711,18 @@ def get_ops_overview(repo: str = "", user: dict = Depends(require_org_member)):
         except Exception as _e:
             _note("tasks", _e)
 
+        # --- Issue #6026：失败任务按 error_code 聚合（任务表/看板直接统计，
+        # 无需解析自由文本）。只统计近端失败明细，标签基数受错误码枚举约束。
+        error_code_counts = {}
+        try:
+            for _t in failed_tasks:
+                for _err in (_t.get("errors") or []):
+                    if isinstance(_err, dict) and _err.get("error_code"):
+                        _code = str(_err["error_code"])
+                        error_code_counts[_code] = error_code_counts.get(_code, 0) + 1
+        except Exception as _e:
+            _note("tasks", _e)
+
         # --- 按来源（agent_type）分组排队/运行数 ---
         task_by_source = {}
         try:
@@ -1057,6 +1072,7 @@ def get_ops_overview(repo: str = "", user: dict = Depends(require_org_member)):
             "stuck_count": len(stuck_tasks),
             "stuck_tasks": stuck_tasks,
             "failed_tasks": failed_tasks,
+            "error_code_counts": error_code_counts,
             "by_source": task_by_source,
             "today": today_stats,
         },
