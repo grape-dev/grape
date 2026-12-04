@@ -14,6 +14,7 @@ from .hwcloud import HwcloudBackend
 from .aishell_acp import AishellDshACPBackend
 from .mock_acp import MockACPBackend
 from .codearts_acp import CodeArtsACPBackend
+from ..engine.task_env_file import ENV_FILE_GLOB, ENV_FILE_PREFIX, ENV_FILE_VAR, split_task_env
 
 _bwrap_fail_notified = False
 _SESSION_AUTH_FILE_GLOB = ".grape-sess-*.tok"
@@ -37,24 +38,40 @@ def _note_bwrap_fail_once(message: str) -> None:
 
 
 def _cleanup_session_auth_file(cwd: str, auth_file: "str | None",
-                               task_started_at: "float | None" = None) -> None:
+                               task_started_at: "float | None" = None,
+                               task_env_file: "str | None" = None) -> None:
     """清理本任务凭据文件，并按 mtime 清扫崩溃残留。
 
     只允许直接删除 prepare_env 明确返回并由 _auth_state 记录的本任务文件；cwd 下
     其他新文件可能属于重叠执行的另一任务，必须保留。SIGKILL 不会执行 finally，
     因此额外清扫超过陈旧阈值的同名前缀文件，作为后续任务的兜底。
+
+    Issue #3424：任务级 env 文件（`.grape-task-*.env`，内含场景自定义凭据）同口径——
+    本任务文件按显式路径删，其余按陈旧阈值清扫（同 cwd 并发任务的活跃文件不能误删）。
     """
-    if auth_file:
+    for _path in (auth_file, task_env_file):
+        if not _path:
+            continue
+        if os.path.isdir(_path):
+            # 钩子返回值不必是凭据文件：atomcode 的 prepare_env 返回映射后的
+            # `<cwd>/.tmp` 目录（Issue #6034）。目录不是残留文件，按目录跳过，
+            # 不刷「凭据文件没删掉」的假告警——真实残留告警会被这类噪声稀释。
+            log.debug("cleanup: skip non-file hook path %s (directory)", _path)
+            continue
         try:
-            os.unlink(auth_file)
-        except OSError:
+            os.unlink(_path)
+        except FileNotFoundError:
             pass
+        except OSError as _exc:
+            # 删不掉 = 凭据文件残留（可能在崩溃归档链路里被卷走），必须留痕而非静默。
+            log.warning("cleanup: failed to remove task file %s: %s", _path, _exc)
     if not cwd or not os.path.isdir(cwd):
         return
     import glob as _glob
     cutoff = (task_started_at if task_started_at is not None else time.time()) \
         - _SESSION_AUTH_FILE_STALE_SECONDS
-    for _stale in _glob.glob(os.path.join(cwd, _SESSION_AUTH_FILE_GLOB)):
+    for _stale in _glob.glob(os.path.join(cwd, _SESSION_AUTH_FILE_GLOB)) + \
+            _glob.glob(os.path.join(cwd, ENV_FILE_GLOB)):
         try:
             if os.path.getmtime(_stale) < cutoff:
                 os.unlink(_stale)
@@ -62,20 +79,28 @@ def _cleanup_session_auth_file(cwd: str, auth_file: "str | None",
             pass
 
 
-def _call_prepare_env(prepare_env, env: dict, cwd: str):
-    """调用 prepare_env；兼容尚未接收 cwd 的自定义 runtime 旧签名。"""
+def _call_prepare_env(prepare_env, env: dict, cwd: str,
+                      task_env: "dict | None" = None):
+    """调用 prepare_env；兼容尚未接收 cwd/task_env 的自定义 runtime 旧签名。
+
+    Issue #3424：`task_env` 只在实现方签名接收时传——多数后端（codearts/mock）的
+    prepare_env 没有该参数，无条件传会让它们的钩子整条 TypeError 失效。
+    """
     import inspect
     try:
-        params = inspect.signature(prepare_env).parameters.values()
+        params = list(inspect.signature(prepare_env).parameters.values())
     except (TypeError, ValueError):
         return prepare_env(env, cwd=cwd)
-    accepts_cwd = any(
-        param.name == "cwd" or param.kind == inspect.Parameter.VAR_KEYWORD
-        for param in params
-    )
-    if accepts_cwd:
-        return prepare_env(env, cwd=cwd)
-    return prepare_env(env)
+    names = {param.name for param in params}
+    accepts_kwargs = any(param.kind == inspect.Parameter.VAR_KEYWORD for param in params)
+    kwargs: dict = {}
+    if "cwd" in names or accepts_kwargs:
+        kwargs["cwd"] = cwd
+    if task_env and ("task_env" in names or accepts_kwargs):
+        kwargs["task_env"] = task_env
+    if not kwargs:
+        return prepare_env(env)
+    return prepare_env(env, **kwargs)
 
 
 def _find_hermes_bin(venv_py: str = "", sandbox_mode: bool = False) -> str:
@@ -751,6 +776,17 @@ def _stream_acp(prompt, cwd, session_id, event_type, backend,
                   user_id=user_id, repo_key=repo_key)
     if agent_name:
         env["AGENT_NAME"] = agent_name
+    # Issue #3424：命中 dsh 清洗正则 /KEY|PASSWORD|SECRET|TOKEN/i 的任务级变量（场景自定义
+    # 变量，如 VOD_API_TOKEN）不能并入 agent 父进程 env——那是 dsh 的 ambient 层，会被
+    # scrubbedParentEnv() 抹成"不存在"，技能读到空串后整步跳过、流水线被末节点自动结单
+    # （#3347/#3385/#3386/#3387/#3390/#3394 实证）。引擎自报 task_env_file_channel 时才分离：
+    # 走任务级 env 文件通道（prepare_env 落 0600 文件 → GRAPE_TASK_ENV_FILE 下发）；
+    # 不命中正则的键原样进 env（零回归）。
+    _task_env_items: dict = {}
+    # 只有"自报通道 + 真有 prepare_env 落盘钩子"同时成立才分离：否则值既不进 agent env
+    # 也不落文件 → 静默丢失（#3424 审查 Medium）。当前仅 aishell 自报且自带 prepare_env。
+    if getattr(acp, "task_env_file_channel", False) and callable(getattr(acp, "prepare_env", None)):
+        env_extra, _task_env_items = split_task_env(env_extra)
     if env_extra:
         env.update(env_extra)
     # Issue #4479：引擎子进程 env 剥离 PYTHONHOME/PYTHONPATH（env_extra 可能显式下发或
@@ -766,14 +802,28 @@ def _stream_acp(prompt, cwd, session_id, event_type, backend,
     # GRAPE_SESSION_TOKEN 落成 0600 临时文件 + GRAPE_AUTH_FILE 穿透。
     # 必须在 env_extra 之后：token 是任务级的，此刻才进 env。
     _auth_file = None
+    _task_env_file = None
     _prepare_env = getattr(acp, "prepare_env", None)
     _has_prepare_env = callable(_prepare_env)
     if _has_prepare_env:
         try:
             # 传 cwd：bwrap 沙箱 /tmp 为私有 tmpfs，token 文件须落工位目录才沙箱内可见
-            _auth_file = _prepare_env(env, cwd=cwd)
+            _auth_file = _call_prepare_env(_prepare_env, env, cwd, _task_env_items)
         except Exception as _pe:
             log.warning(f"{label}prepare_env failed: {_pe}")
+        # Issue #3424：任务级 env 文件由 prepare_env 落盘并经该变量下发；记下**本任务**的
+        # 路径供 finally 显式删。只认本任务文件：本次确有过分离 + 前缀一致 + mtime 不早于
+        # 本任务起点——单看 env 变量会被继承/嵌套场景里别人的路径骗到，删掉不属于本任务的
+        # 文件（审查 CS5-16）。
+        _task_env_file = None
+        if _task_env_items:
+            _candidate = env.get(ENV_FILE_VAR) or ""
+            if _candidate and os.path.basename(_candidate).startswith(ENV_FILE_PREFIX):
+                try:
+                    if os.path.getmtime(_candidate) >= task_started_at - 1:
+                        _task_env_file = _candidate
+                except OSError:
+                    pass  # 文件不在了（写失败/已被清理）→ 无需再删
 
     # 技能路径占位符替换（direct 模式：按 skills/<agent_type>/<skill>/ 的结构解析）
     try:
@@ -833,7 +883,7 @@ def _stream_acp(prompt, cwd, session_id, event_type, backend,
             else:
                 yield (evt_type, _redact_text(data) if isinstance(data, str) else data)
     finally:
-        _cleanup_session_auth_file(cwd, _auth_file, task_started_at)
+        _cleanup_session_auth_file(cwd, _auth_file, task_started_at, _task_env_file)
 
 
 def _assemble_env(env: dict, *, kind: str, label: str = "",

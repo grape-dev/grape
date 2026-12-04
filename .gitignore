@@ -12,6 +12,7 @@ __pycache__/
 .codeartsdoer/
 .codegraph/
 .pytest_cache/
+.tmp/
 .venv/
 .venv
 data/test_*

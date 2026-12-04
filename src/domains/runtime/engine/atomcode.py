@@ -28,11 +28,84 @@ def cli_help_text(binary: str = "atomcode") -> str:
         return ""
 
 
+ENV_TMPDIR_KEYS = ("TASK_TMPDIR", "SESSION_DIR")
+
+
+def _is_within(child: str, parent: str) -> bool:
+    """路径 child 是否位于 parent 之内（含真实路径解析，跨平台大小写归一）。"""
+    if not child or not parent:
+        return False
+    try:
+        c = os.path.normcase(os.path.realpath(child))
+        p = os.path.normcase(os.path.realpath(parent))
+        return os.path.commonpath([c, p]) == p
+    except (ValueError, OSError):
+        return False
+
+
+def fence_safe_tmpdir(env: dict, cwd: str) -> str:
+    """Issue #6034：把会话临时目录收敛到 atomcode fs world 的可写根内。
+
+    atomcode headless 的 fs world 以 cwd 为可写根；平台注入的
+    TASK_TMPDIR/SESSION_DIR 指向 `<worker 临时根>/opencode/<task>`（工位之外）
+    → write_file 报 `outside the world's root`。
+
+    处理规则（仅这两把会话临时目录键，不放宽任意路径）：
+    - 未声明 → 补 `<cwd>/.tmp`（会话唯一目录语义由任务级 cwd 提供）；
+    - 已声明且在 cwd 内 → 原样保留；
+    - 已声明且在 cwd 外 → 改写为 `<cwd>/.tmp`，原值留存
+      `GRAPE_ATOMCODE_TMPDIR_ORIGINAL` 供审计。
+    目录创建/可写探测失败 → 不改 env、返回 ""（fail-open 回旧行为）。
+    """
+    if not isinstance(env, dict) or not cwd or not os.path.isdir(cwd):
+        return ""
+    declared = next((str(env.get(k) or "").strip() for k in ENV_TMPDIR_KEYS
+                     if str(env.get(k) or "").strip()), "")
+    if declared and _is_within(declared, cwd):
+        return os.path.realpath(declared)
+    target = os.path.join(os.path.abspath(cwd), AtomCodeRuntime.WORKSPACE_TMPDIR_NAME)
+    try:
+        os.makedirs(target, exist_ok=True)
+        probe = os.path.join(target, f".grape-write-probe-{os.getpid()}")
+        with open(probe, "w", encoding="utf-8") as fh:
+            fh.write("ok")
+        os.remove(probe)
+    except Exception:  # noqa: BLE001 - 适配层失败不阻断任务，保持原 env
+        return ""
+    for key in ENV_TMPDIR_KEYS:
+        env[key] = target
+    env["GRAPE_ATOMCODE_TMPDIR_MAPPED"] = "1"
+    if declared:
+        env["GRAPE_ATOMCODE_TMPDIR_ORIGINAL"] = declared
+    return target
+
+
 class AtomCodeRuntime(AgentRuntime):
     name = "atomcode"
     binary = "atomcode"
     prompt_via_stdin = False
     text_separator = ""  # message.delta contains fragments, not complete messages
+
+    # Issue #6034：atomcode 的 fs world 以 cwd（工位）为可写根，平台注入的
+    # TASK_TMPDIR（/tmp/opencode/<task>）在根之外 → write_file 报
+    # `outside the world's root`。把会话临时目录映射进工位受控子目录，
+    # 不放宽 fence 边界（工位外非临时路径仍拒绝）。
+    WORKSPACE_TMPDIR_NAME = ".tmp"
+
+    def prepare_env(self, env: dict, cwd: str = "") -> "str | None":
+        """headless 收尾钩子：把会话临时目录收敛到工作区内 `.tmp`。
+
+        平台注入的 TASK_TMPDIR/SESSION_DIR 落在 worker 临时根（/tmp/opencode/*），
+        而 atomcode 的 fs world 只认 cwd 为可写根。此处把它们改写到
+        `<cwd>/.tmp`（交付时由 .gitignore 排除），语义不变、不改上游 fence。
+
+        只在 cwd 是真实目录时生效；目录创建/可写探测失败则保持原值（fail-open
+        回旧行为，绝不因适配层故障阻断任务）。返回映射后的**目录**路径（不是
+        凭据文件；收尾清理按目录跳过，见 executor._cleanup_session_auth_file），
+        未映射返回 None。
+        """
+        safe = fence_safe_tmpdir(env, cwd)
+        return safe or None
 
     @contextmanager
     def prepare_prompt(self, prompt: str, cwd: str):
