@@ -10628,1378 +10628,8 @@
         "x-token-scope": "user_only"
       }
     },
-<<<<<<< Updated upstream
     "/api/settings/agent-runtimes/{rid}/tags/{tag}": {
       "put": {
-=======
-    "/api/plugins": {
-      "get": {
-        "tags": [
-          "plugins"
-        ],
-        "summary": "List plugins",
-        "description": "Lists plugins: official visible to all, user visible to owner, repo visible to members. Supports scope/repo/category_id filtering, q keyword, sort (latest/hot) and paging.",
-        "operationId": "plugins_list",
-        "parameters": [
-          {
-            "name": "repo",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "default": "",
-              "title": "Repo"
-            }
-          },
-          {
-            "name": "scope",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "default": "",
-              "title": "Scope"
-            }
-          },
-          {
-            "name": "category_id",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "integer",
-              "default": 0,
-              "title": "Category Id"
-            }
-          },
-          {
-            "name": "q",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "default": "",
-              "title": "Q"
-            }
-          },
-          {
-            "name": "sort",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "default": "",
-              "title": "Sort"
-            }
-          },
-          {
-            "name": "page",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "integer",
-              "default": 1,
-              "title": "Page"
-            }
-          },
-          {
-            "name": "page_size",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "integer",
-              "default": 0,
-              "title": "Page Size"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "apiKey": []
-          },
-          {
-            "privateKey": []
-          },
-          {
-            "accessToken": []
-          }
-        ],
-        "x-token-scope": "dual"
-      }
-    },
-    "/api/plugins/categories": {
-      "get": {
-        "tags": [
-          "plugins"
-        ],
-        "summary": "List plugin categories",
-        "description": "Lists plugin categories (plugin_category table).",
-        "operationId": "plugins_categories",
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "apiKey": []
-          },
-          {
-            "privateKey": []
-          },
-          {
-            "accessToken": []
-          }
-        ],
-        "x-token-scope": "dual"
-      }
-    },
-    "/api/plugins/by-id/{plugin_id}": {
-      "get": {
-        "tags": [
-          "plugins"
-        ],
-        "summary": "Plugin detail",
-        "description": "Plugin detail incl. manifest content and zip_url (short-lived signed URL). Access: official public, user=owner, repo=managed by caller.",
-        "operationId": "plugins_detail",
-        "parameters": [
-          {
-            "name": "plugin_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "integer",
-              "title": "Plugin Id"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "apiKey": []
-          },
-          {
-            "privateKey": []
-          },
-          {
-            "accessToken": []
-          }
-        ],
-        "x-token-scope": "dual"
-      },
-      "delete": {
-        "tags": [
-          "plugins"
-        ],
-        "summary": "Revoke shelf entry (soft delete)",
-        "description": "Issue #1799 B1：市场侧条目软删——status=revoked + revoked_at 留痕，行与对象包保留（台账可追溯），货架/详情/下载随之下架。与 runtime 卸载 DELETE /api/plugins/{name}（注销已安装插件）语义不同、互不影响。权限：user scope 仅本人；repo scope 需托管成员；official 货架为部署内置，不支持市场侧软删（403）；重复删 409 显式冲突提示。",
-        "operationId": "plugins_market_delete",
-        "parameters": [
-          {
-            "name": "plugin_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "integer",
-              "title": "Plugin Id"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "apiKey": []
-          },
-          {
-            "privateKey": []
-          },
-          {
-            "accessToken": []
-          }
-        ],
-        "x-token-scope": "user_only"
-      }
-    },
-    "/api/plugins/by-id/{plugin_id}/download": {
-      "get": {
-        "tags": [
-          "plugins"
-        ],
-        "summary": "Download plugin package with content_hash verification",
-        "description": "B2 #1085 消费链路统一入口（下载/安装/物化取包）：从对象存储读包后重算 sha256 指纹与入库 content_hash 比对——不一致 409 拒绝（防篡改），对象缺失 404。可见性对齐详情：official 公开；user 仅本人；repo 托管成员。",
-        "operationId": "plugins_download",
-        "parameters": [
-          {
-            "name": "plugin_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "integer",
-              "title": "Plugin Id"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "apiKey": []
-          },
-          {
-            "privateKey": []
-          },
-          {
-            "accessToken": []
-          }
-        ],
-        "x-token-scope": "dual"
-      }
-    },
-    "/api/plugins/by-id/{plugin_id}/versions": {
-      "get": {
-        "tags": [
-          "plugins"
-        ],
-        "summary": "List all versions of a plugin (ledger)",
-        "description": "Issue #1799 B1：返回某插件同 (name, scope, owner) 版本族全部记录（active=生效 / superseded=被顶替历史 / revoked=软删台账），生效版本排前，updated_at 降序。可见性对齐详情端点。",
-        "operationId": "plugins_versions",
-        "parameters": [
-          {
-            "name": "plugin_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "integer",
-              "title": "Plugin Id"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "apiKey": []
-          },
-          {
-            "privateKey": []
-          },
-          {
-            "accessToken": []
-          }
-        ],
-        "x-token-scope": "dual"
-      }
-    },
-    "/api/plugins/by-id/{plugin_id}/rollback": {
-      "post": {
-        "tags": [
-          "plugins"
-        ],
-        "summary": "Roll back effective version",
-        "description": "Issue #1799 B1：版本族内切换生效版本——目标版本置 active，其余 active 行降 superseded（历史版本保留可再回滚）。revoked 目标不可回滚（409 显式冲突，提示重传恢复）。权限对齐软删端点：user 本人；repo 托管成员；official 部署内置 403。",
-        "operationId": "plugins_rollback",
-        "parameters": [
-          {
-            "name": "plugin_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "integer",
-              "title": "Plugin Id"
-            }
-          }
-        ],
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/RollbackBody"
-              }
-            }
-          }
-        },
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "apiKey": []
-          },
-          {
-            "privateKey": []
-          },
-          {
-            "accessToken": []
-          }
-        ],
-        "x-token-scope": "user_only"
-      }
-    },
-    "/api/plugins/search": {
-      "get": {
-        "tags": [
-          "plugins"
-        ],
-        "summary": "Search plugins",
-        "description": "Plugin lookup: exact name/display_name match first, then keyword match on description/display_name/author.",
-        "operationId": "plugins_search",
-        "parameters": [
-          {
-            "name": "q",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "default": "",
-              "title": "Q"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "apiKey": []
-          },
-          {
-            "privateKey": []
-          },
-          {
-            "accessToken": []
-          }
-        ],
-        "x-token-scope": "dual"
-      }
-    },
-    "/api/plugins/{plugin_id}/like": {
-      "post": {
-        "tags": [
-          "plugins"
-        ],
-        "summary": "Toggle plugin like",
-        "description": "Toggles a plugin like: liked -> unlike, not liked -> like.",
-        "operationId": "plugins_like_toggle",
-        "parameters": [
-          {
-            "name": "plugin_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "integer",
-              "title": "Plugin Id"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "apiKey": []
-          },
-          {
-            "privateKey": []
-          },
-          {
-            "accessToken": []
-          }
-        ],
-        "x-token-scope": "dual"
-      }
-    },
-    "/api/plugins/upload": {
-      "post": {
-        "tags": [
-          "plugins"
-        ],
-        "summary": "Upload plugin (user personal / repo)",
-        "description": "Uploads a plugin ZIP (manifest.json required in plugin dir). scope=user stores a personal plugin; scope=repo requires repo. L0 validation runs synchronously (A1 adapter; builtin minimal fallback when A1 not merged).",
-        "operationId": "plugins_upload",
-        "requestBody": {
-          "content": {
-            "multipart/form-data": {
-              "schema": {
-                "$ref": "#/components/schemas/Body_plugins_upload"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "apiKey": []
-          },
-          {
-            "privateKey": []
-          },
-          {
-            "accessToken": []
-          }
-        ],
-        "x-token-scope": "dual"
-      }
-    },
-    "/api/plugins/validate-consistency": {
-      "post": {
-        "tags": [
-          "plugins"
-        ],
-        "summary": "Dry-run source consistency check (no persist)",
-        "description": "Issue #1798 dry-run：预上传自检「上架包 == 仓库 HEAD 产物」。入参与 /upload 同（file + scope + source_repo + source_ref），返回同一份 consistency 评估（diff 清单/告警），不写对象存储、不落库。mismatch 在 dry-run 中不映射 409——自检输出以 200 + consistency.status 呈现，由调用方（如 plugin-publish）决定处置。",
-        "operationId": "plugins_validate_consistency",
-        "requestBody": {
-          "content": {
-            "multipart/form-data": {
-              "schema": {
-                "$ref": "#/components/schemas/Body_plugins_validate_consistency"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "apiKey": []
-          },
-          {
-            "privateKey": []
-          },
-          {
-            "accessToken": []
-          }
-        ],
-        "x-token-scope": "dual"
-      }
-    },
-    "/api/plugins/installed": {
-      "get": {
-        "tags": [
-          "plugins"
-        ],
-        "summary": "List plugins",
-        "description": "Lists installed plugins (plugin.json manifests registered server-side, #1089).",
-        "operationId": "plugins_runtime_list",
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "apiKey": []
-          },
-          {
-            "privateKey": []
-          },
-          {
-            "accessToken": []
-          }
-        ],
-        "x-token-scope": "dual"
-      }
-    },
-    "/api/plugins/install": {
-      "post": {
-        "tags": [
-          "plugins"
-        ],
-        "summary": "Install plugin",
-        "description": "Installs (registers) a plugin from its plugin.json manifest; bundled_skills linkage: missing skills are created and annotated, existing skills only annotated (#1089 hook ⑤).",
-        "operationId": "plugins_runtime_install",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/PluginInstallBody"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "apiKey": []
-          },
-          {
-            "privateKey": []
-          },
-          {
-            "accessToken": []
-          }
-        ],
-        "x-token-scope": "user_only"
-      }
-    },
-    "/api/plugins/agent-defaults": {
-      "get": {
-        "tags": [
-          "plugins"
-        ],
-        "summary": "Agent-type default plugins",
-        "description": "Issue #1089 hook ③ frontend selector data: agent-description.json agent.plugins per agent type (seed defaults pushed to runtimes via register desired_plugins).",
-        "operationId": "plugins_runtime_agent_defaults",
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "apiKey": []
-          },
-          {
-            "privateKey": []
-          },
-          {
-            "accessToken": []
-          }
-        ],
-        "x-token-scope": "dual"
-      }
-    },
-    "/api/plugins/{name}": {
-      "get": {
-        "tags": [
-          "plugins"
-        ],
-        "summary": "Plugin detail",
-        "description": "Returns one installed plugin by name (credentials / bundled_skills resolved).",
-        "operationId": "plugins_runtime_detail",
-        "parameters": [
-          {
-            "name": "name",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "title": "Name"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "apiKey": []
-          },
-          {
-            "privateKey": []
-          },
-          {
-            "accessToken": []
-          }
-        ],
-        "x-token-scope": "dual"
-      },
-      "delete": {
-        "tags": [
-          "plugins"
-        ],
-        "summary": "Uninstall plugin",
-        "description": "Uninstalls a plugin; bundled skills created by the plugin are removed, pre-existing skills keep but lose the source annotation (#1089 hook ⑤).",
-        "operationId": "plugins_runtime_uninstall",
-        "parameters": [
-          {
-            "name": "name",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "title": "Name"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "apiKey": []
-          },
-          {
-            "privateKey": []
-          },
-          {
-            "accessToken": []
-          }
-        ],
-        "x-token-scope": "user_only"
-      }
-    },
-    "/api/plugins/{name}/skills": {
-      "get": {
-        "tags": [
-          "plugins"
-        ],
-        "summary": "Plugin bundled skills",
-        "description": "Returns the plugin's bundled_skills with skill-market rows (annotation state).",
-        "operationId": "plugins_runtime_bundled_skills",
-        "parameters": [
-          {
-            "name": "name",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "title": "Name"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "apiKey": []
-          },
-          {
-            "privateKey": []
-          },
-          {
-            "accessToken": []
-          }
-        ],
-        "x-token-scope": "dual"
-      }
-    },
-    "/api/plugins/{name}/credentials": {
-      "post": {
-        "tags": [
-          "plugins"
-        ],
-        "summary": "Save plugin credentials",
-        "description": "Saves the current user's credentials for a plugin (user_credentials provider=plugin:{name}); consumed by the scene-apply credential negotiation (#1089 hook ①). Values are write-only; GET returns existence only.",
-        "operationId": "plugins_runtime_save_credentials",
-        "parameters": [
-          {
-            "name": "name",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "title": "Name"
-            }
-          }
-        ],
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "type": "object",
-                "additionalProperties": true,
-                "title": "Body"
-              }
-            }
-          }
-        },
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "apiKey": []
-          },
-          {
-            "privateKey": []
-          },
-          {
-            "accessToken": []
-          }
-        ],
-        "x-token-scope": "user_only"
-      },
-      "get": {
-        "tags": [
-          "plugins"
-        ],
-        "summary": "Plugin credential existence",
-        "description": "Returns which credential keys are configured for the current user (no values — privacy parity with /credentials).",
-        "operationId": "plugins_runtime_get_credentials",
-        "parameters": [
-          {
-            "name": "name",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "title": "Name"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "apiKey": []
-          },
-          {
-            "privateKey": []
-          },
-          {
-            "accessToken": []
-          }
-        ],
-        "x-token-scope": "dual"
-      }
-    },
-    "/api/plugins/{name}/config": {
-      "get": {
-        "tags": [
-          "plugins"
-        ],
-        "summary": "Get my plugin param defaults",
-        "description": "A4 配置继承链·个人档：读取当前用户对该插件的参数默认值（plugin_config_overlays scope=personal）。未配置返回空对象。",
-        "operationId": "plugins_config_get",
-        "parameters": [
-          {
-            "name": "name",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "title": "Name"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "apiKey": []
-          },
-          {
-            "privateKey": []
-          },
-          {
-            "accessToken": []
-          }
-        ],
-        "x-token-scope": "dual"
-      },
-      "put": {
-        "tags": [
-          "plugins"
-        ],
-        "summary": "Save my plugin param defaults",
-        "description": "A4 配置继承链·个人档：保存当前用户对该插件的参数默认值（仅写差异项，config 合并进既有 overlay）。任务运行时 Runner 从继承链现场解析。",
-        "operationId": "plugins_config_put",
-        "parameters": [
-          {
-            "name": "name",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "title": "Name"
-            }
-          }
-        ],
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "type": "object",
-                "additionalProperties": true,
-                "title": "Body"
-              }
-            }
-          }
-        },
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "apiKey": []
-          },
-          {
-            "privateKey": []
-          },
-          {
-            "accessToken": []
-          }
-        ],
-        "x-token-scope": "dual"
-      }
-    },
-    "/api/plugins/agent/report-missing": {
-      "post": {
-        "tags": [
-          "plugins"
-        ],
-        "summary": "Report missing plugins (agent negotiation)",
-        "description": "D1-a missing-plugin negotiation for the executing agent: reports required but uninstalled plugins with suggested install items. Enqueues into the unified plugin confirmation queue (source=agent_report); degrades to a comment-channel payload when the queue is unavailable. Always 200 - never blocks the task core path. Session-token requests are repo/agent scoped by the token itself.",
-        "operationId": "plugins_agent_report_missing",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/ReportMissingBody"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "apiKey": []
-          },
-          {
-            "privateKey": []
-          },
-          {
-            "accessToken": []
-          }
-        ],
-        "x-token-scope": "dual"
-      }
-    },
-    "/api/plugins/agent/installed": {
-      "get": {
-        "tags": [
-          "plugins"
-        ],
-        "summary": "Current installed plugin capabilities (agent refresh)",
-        "description": "Returns the currently available plugin capability list (B5-materialized state, degrade-first). Used by the agent to refresh capabilities within the same task after a confirmed install; bypasses the TTL cache to reflect the latest materialized state. Session-token requests are repo-scoped by the token itself.",
-        "operationId": "plugins_agent_installed",
-        "parameters": [
-          {
-            "name": "repo_key",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "default": "",
-              "title": "Repo Key"
-            }
-          },
-          {
-            "name": "runtime_id",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "integer",
-              "default": 0,
-              "title": "Runtime Id"
-            }
-          },
-          {
-            "name": "scene_id",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "default": "",
-              "title": "Scene Id"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "apiKey": []
-          },
-          {
-            "privateKey": []
-          },
-          {
-            "accessToken": []
-          }
-        ],
-        "x-token-scope": "dual"
-      }
-    },
-    "/api/plugin-market/validate": {
-      "post": {
-        "tags": [
-          "plugin-market"
-        ],
-        "summary": "Validate Plugin",
-        "description": "上架前 manifest 门禁：schema 结构校验；probe=true 时附带免凭据命令探测。\n\n直接复用校验器公开入口 validate_manifest（探测 exec 白名单强制），\n路由层不自行拼装报告/反 import 校验器私有件。",
-        "operationId": "validate_plugin_api_plugin_market_validate_post",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/ManifestValidateBody"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "apiKey": []
-          },
-          {
-            "privateKey": []
-          },
-          {
-            "accessToken": []
-          }
-        ],
-        "x-token-scope": "dual"
-      }
-    },
-    "/api/plugin-market/validate-package": {
-      "post": {
-        "tags": [
-          "plugin-market"
-        ],
-        "summary": "Validate Plugin Package",
-        "description": "上传门禁：插件包 zip 解包后做 schema + 禁二进制（+ 可选探测）。\n\n同步 def 路由（FastAPI 自动进线程池）：zip 校验/解压/子进程探测均为阻塞\n操作，不占用事件循环；上传流分块读取，累计超限立即 413，不全量缓冲。",
-        "operationId": "validate_plugin_package_api_plugin_market_validate_package_post",
-        "requestBody": {
-          "content": {
-            "multipart/form-data": {
-              "schema": {
-                "$ref": "#/components/schemas/Body_validate_plugin_package_api_plugin_market_validate_package_post"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "apiKey": []
-          },
-          {
-            "privateKey": []
-          },
-          {
-            "accessToken": []
-          }
-        ],
-        "x-token-scope": "dual"
-      }
-    },
-    "/api/skills": {
-      "get": {
->>>>>>> Stashed changes
         "tags": [
           "settings"
         ],
@@ -14473,7 +13103,7 @@
           "plugins"
         ],
         "summary": "List plugin install requests",
-        "description": "Issue #5490: reads the unified plugin install queue (`plugin_install_requests`) for console queue-state rendering. Filters by repo_key/runtime_id/plugin_name; newest first.",
+        "description": "Issue #5490: reads the unified plugin install queue (`grape_t_plugin_install_requests`) for console queue-state rendering. Filters by repo_key/runtime_id/plugin_name; newest first.",
         "operationId": "plugins_install_requests_list",
         "parameters": [
           {
@@ -17738,7 +16368,7 @@
           "scenes"
         ],
         "summary": "Scene engine online status",
-        "description": "On-demand engine probe for one scene (moved out of /scenes/with-pipeline, Issue #501). Returns offline_nodes / sre_unbound / all_offline for the given scene; probe failures degrade to no-warning. Issue #3508: adds per-engine structured health entries engines:[{id, name, health_score, reachability, reason, node}] plus low_score_nodes (engines reachable but below health threshold, distinct from physically unreachable offline_nodes); internal query errors degrade to 2xx {degraded, error} instead of a raw 500.",
+        "description": "On-demand engine probe for one scene (moved out of /scenes/with-pipeline, Issue #501). Returns offline_nodes / sre_unbound / all_offline for the given scene; probe failures degrade to no-warning. Issue #3508: adds per-engine structured health entries engines:[{id, name, health_score, reachability, reason, node}] plus low_score_nodes (engines reachable but below health threshold, distinct from physically unreachable offline_nodes); internal query errors degrade to 2xx {degraded, error} instead of a raw 500. Issue #4506: health-score read failures are marked explicitly — engines[] carry health_degraded/health_error, the payload adds degraded_nodes/health_unavailable, and degraded engines are never counted as offline/low-score. health_unavailable is the scene-wide flag: true when degraded_nodes is non-empty, and also true on the global-failure fallback where the whole status query failed (degraded=true, degraded_nodes empty).",
         "operationId": "scenes_engine_status",
         "parameters": [
           {
@@ -32747,6 +31377,134 @@
         "x-token-scope": "dual"
       }
     },
+    "/api/obs/sandbox-setup": {
+      "get": {
+        "tags": [
+          "observability"
+        ],
+        "summary": "Cloud sandbox setup failures/retries by reason and provider (visible scope)",
+        "description": "云沙箱建箱失败/重试指标（Issue #4449）：按 reason × provider 维度。\n\n数据源是 `agent_tasks.errors` 的累计条目 `SANDBOX_SETUP_STATS`（每次建箱尝试计数，\n容量类抖动被退避吸收的轮次也在内），因此能看到「抖动被吸收」与「持续容量不足」的区别。\n可见范围后端强制：只返回调用者可见仓库的行。",
+        "operationId": "obs_sandbox_setup",
+        "parameters": [
+          {
+            "name": "window_sec",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 300,
+              "title": "Window Sec"
+            }
+          },
+          {
+            "name": "repo",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Repo"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/obs/sandbox-resource": {
+      "get": {
+        "tags": [
+          "observability"
+        ],
+        "summary": "Sandbox platform throttling/resource exhaustion requeues (visible repos only)",
+        "description": "沙箱平台限流/资源不足指标（Issue #4888）。\n\n- `rows`：`agent_tasks.errors` 累计条目 `SANDBOX_RESOURCE_STATS` 按\n  仓库 × reason × provider 聚合（回队次数 / throttled / 资源码），只返回调用者可见仓库。\n- Issue #4888 审查 F1（A9，2026-12-02）：原 `providers` 段（各 provider\n  active/max 容量水位）对任意登录用户可见且无任何前端消费者，属越权暴露\n  面——已按运维视角收窄移除；排障请走 admin 管理接口（provider-configs）。\n  仓库维度 rows 的 provider 列保留（调用者本就只看得到自己仓库的回队）。",
+        "operationId": "obs_sandbox_resource",
+        "parameters": [
+          {
+            "name": "window_sec",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 300,
+              "title": "Window Sec"
+            }
+          },
+          {
+            "name": "repo",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Repo"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
     "/api/patrol/findings": {
       "get": {
         "tags": [
@@ -35578,89 +34336,7 @@
         ],
         "title": "CreateSceneRequest"
       },
-<<<<<<< Updated upstream
       "CreateTaskBody": {
-=======
-      "Body_plugins_upload": {
-        "properties": {
-          "file": {
-            "type": "string",
-            "contentMediaType": "application/octet-stream",
-            "title": "File"
-          },
-          "scope": {
-            "type": "string",
-            "title": "Scope",
-            "default": "user"
-          },
-          "repo": {
-            "type": "string",
-            "title": "Repo",
-            "default": ""
-          },
-          "category_id": {
-            "type": "integer",
-            "title": "Category Id",
-            "default": 0
-          },
-          "source_repo": {
-            "type": "string",
-            "title": "Source Repo",
-            "default": ""
-          },
-          "source_ref": {
-            "type": "string",
-            "title": "Source Ref",
-            "default": ""
-          },
-          "source_branch": {
-            "type": "string",
-            "title": "Source Branch",
-            "default": ""
-          }
-        },
-        "type": "object",
-        "required": [
-          "file"
-        ],
-        "title": "Body_plugins_upload"
-      },
-      "Body_plugins_validate_consistency": {
-        "properties": {
-          "file": {
-            "type": "string",
-            "contentMediaType": "application/octet-stream",
-            "title": "File"
-          },
-          "scope": {
-            "type": "string",
-            "title": "Scope",
-            "default": "user"
-          },
-          "source_repo": {
-            "type": "string",
-            "title": "Source Repo",
-            "default": ""
-          },
-          "source_ref": {
-            "type": "string",
-            "title": "Source Ref",
-            "default": ""
-          },
-          "source_branch": {
-            "type": "string",
-            "title": "Source Branch",
-            "default": ""
-          }
-        },
-        "type": "object",
-        "required": [
-          "file"
-        ],
-        "title": "Body_plugins_validate_consistency"
-      },
-      "Body_saml_callback_api_auth_callback__provider__post": {
->>>>>>> Stashed changes
         "properties": {
           "name": {
             "type": "string",
@@ -35824,30 +34500,7 @@
         "type": "object",
         "title": "CredentialRevealBody"
       },
-<<<<<<< Updated upstream
       "DeleteAccountBody": {
-=======
-      "Body_validate_plugin_package_api_plugin_market_validate_package_post": {
-        "properties": {
-          "file": {
-            "type": "string",
-            "contentMediaType": "application/octet-stream",
-            "title": "File"
-          },
-          "probe": {
-            "type": "boolean",
-            "title": "Probe",
-            "default": false
-          }
-        },
-        "type": "object",
-        "required": [
-          "file"
-        ],
-        "title": "Body_validate_plugin_package_api_plugin_market_validate_package_post"
-      },
-      "BotBody": {
->>>>>>> Stashed changes
         "properties": {
           "password": {
             "type": "string",
@@ -35909,24 +34562,7 @@
         ],
         "title": "DingtalkCardSetupBody"
       },
-<<<<<<< Updated upstream
       "DisableUserBody": {
-=======
-      "CertificationBody": {
-        "properties": {
-          "certified": {
-            "type": "boolean",
-            "title": "Certified"
-          }
-        },
-        "type": "object",
-        "required": [
-          "certified"
-        ],
-        "title": "CertificationBody"
-      },
-      "ChangeEmailBody": {
->>>>>>> Stashed changes
         "properties": {
           "reason": {
             "type": "string",
@@ -37286,35 +35922,7 @@
         ],
         "title": "LabelCreateBody"
       },
-<<<<<<< Updated upstream
       "LogIngestBody": {
-=======
-      "ExecBody": {
-        "properties": {
-          "command": {
-            "type": "string",
-            "title": "Command"
-          },
-          "args": {
-            "additionalProperties": true,
-            "type": "object",
-            "title": "Args",
-            "default": {}
-          },
-          "evidence": {
-            "type": "string",
-            "title": "Evidence",
-            "default": ""
-          }
-        },
-        "type": "object",
-        "required": [
-          "command"
-        ],
-        "title": "ExecBody"
-      },
-      "ExecModeBody": {
->>>>>>> Stashed changes
         "properties": {
           "records": {
             "items": {
@@ -38082,30 +36690,7 @@
         "type": "object",
         "title": "PolishBody"
       },
-<<<<<<< Updated upstream
       "ProgressBodyV2": {
-=======
-      "ManifestValidateBody": {
-        "properties": {
-          "manifest": {
-            "additionalProperties": true,
-            "type": "object",
-            "title": "Manifest"
-          },
-          "probe": {
-            "type": "boolean",
-            "title": "Probe",
-            "default": false
-          }
-        },
-        "type": "object",
-        "required": [
-          "manifest"
-        ],
-        "title": "ManifestValidateBody"
-      },
-      "MarketApplyBody": {
->>>>>>> Stashed changes
         "properties": {
           "summary": {
             "type": "string",
@@ -38163,32 +36748,7 @@
         "title": "RecoverBody",
         "description": "人工恢复动作（Issue #3799）。"
       },
-<<<<<<< Updated upstream
       "RecoverOrphansBody": {
-=======
-      "MissingPluginItem": {
-        "properties": {
-          "name": {
-            "type": "string",
-            "title": "Name",
-            "default": ""
-          },
-          "reason": {
-            "type": "string",
-            "title": "Reason",
-            "default": ""
-          },
-          "version": {
-            "type": "string",
-            "title": "Version",
-            "default": ""
-          }
-        },
-        "type": "object",
-        "title": "MissingPluginItem"
-      },
-      "NewConversationBody": {
->>>>>>> Stashed changes
         "properties": {
           "active_task_ids": {
             "items": {
@@ -38548,24 +37108,7 @@
         "title": "RuntimeClaimBody",
         "description": "v3.0：worker 能力动态声明（零落库）——claim 每次携带"
       },
-<<<<<<< Updated upstream
       "RuntimeClaimBodyV2": {
-=======
-      "PluginInstallBody": {
-        "properties": {
-          "name": {
-            "type": "string",
-            "title": "Name",
-            "default": ""
-          }
-        },
-        "additionalProperties": true,
-        "type": "object",
-        "title": "PluginInstallBody",
-        "description": "安装请求体 = plugin.json 清单透传（QA Standards-7：Pydantic body）。\n\n清单字段权威校验归 registry.parse_plugin_manifest（credentials/\nbundled_skills 等结构化字段由其校验），这里 extra=\"allow\" 保持\nplugin.json 全字段透传，仅约束必须为 JSON 对象。"
-      },
-      "PolishBody": {
->>>>>>> Stashed changes
         "properties": {
           "supports_obs_url": {
             "type": "boolean",
@@ -38798,7 +37341,6 @@
           },
           "repo_key": {
             "type": "string",
-<<<<<<< Updated upstream
             "title": "Repo Key",
             "default": ""
           },
@@ -38823,54 +37365,6 @@
             "default": 0
           },
           "template_id": {
-=======
-            "title": "Full Name"
-          }
-        },
-        "type": "object",
-        "required": [
-          "full_name"
-        ],
-        "title": "RepoAction"
-      },
-      "ReportMissingBody": {
-        "properties": {
-          "missing": {
-            "items": {
-              "$ref": "#/components/schemas/MissingPluginItem"
-            },
-            "type": "array",
-            "title": "Missing",
-            "default": []
-          },
-          "task_ref": {
-            "type": "string",
-            "title": "Task Ref",
-            "default": ""
-          },
-          "repo_key": {
-            "type": "string",
-            "title": "Repo Key",
-            "default": ""
-          },
-          "agent_type": {
-            "type": "string",
-            "title": "Agent Type",
-            "default": ""
-          },
-          "runtime_id": {
-            "type": "integer",
-            "title": "Runtime Id",
-            "default": 0
-          }
-        },
-        "type": "object",
-        "title": "ReportMissingBody"
-      },
-      "RequestFinishBody": {
-        "properties": {
-          "summary": {
->>>>>>> Stashed changes
             "type": "string",
             "title": "Template Id",
             "default": ""
@@ -38896,47 +37390,6 @@
             ],
             "title": "Provider Id",
             "default": ""
-<<<<<<< Updated upstream
-=======
-          }
-        },
-        "type": "object",
-        "title": "RequestFinishBody"
-      },
-      "ResetPasswordBody": {
-        "properties": {
-          "password": {
-            "type": "string",
-            "title": "Password"
-          }
-        },
-        "type": "object",
-        "required": [
-          "password"
-        ],
-        "title": "ResetPasswordBody"
-      },
-      "RollbackBody": {
-        "properties": {
-          "version": {
-            "type": "string",
-            "title": "Version"
-          }
-        },
-        "type": "object",
-        "required": [
-          "version"
-        ],
-        "title": "RollbackBody",
-        "description": "回滚请求体：目标版本号（版本族内唯一键 (name, version, scope, owner) 定位）。"
-      },
-      "RuntimeClaimBody": {
-        "properties": {
-          "supports_obs_url": {
-            "type": "boolean",
-            "title": "Supports Obs Url",
-            "default": false
->>>>>>> Stashed changes
           },
           "error": {
             "type": "string",
@@ -39108,7 +37561,6 @@
             "type": "array",
             "title": "Plugins",
             "default": []
-<<<<<<< Updated upstream
           },
           "plugin_pending": {
             "items": {},
@@ -39145,8 +37597,6 @@
             "type": "object",
             "title": "Artifacts",
             "default": {}
-=======
->>>>>>> Stashed changes
           }
         },
         "type": "object",
@@ -40987,33 +39437,11 @@
   "x-changelog": {
     "version": "2.3.1a1",
     "added": [
-<<<<<<< Updated upstream
       "/api/obs/plugin-calls",
       "/api/obs/plugin-calls/summary",
-      "/api/obs/plugin-coverage"
-=======
-      "/api/plugin-market/validate",
-      "/api/plugin-market/validate-package",
-      "/api/plugins",
-      "/api/plugins/agent-defaults",
-      "/api/plugins/agent/installed",
-      "/api/plugins/agent/report-missing",
-      "/api/plugins/by-id/{plugin_id}",
-      "/api/plugins/by-id/{plugin_id}/download",
-      "/api/plugins/by-id/{plugin_id}/rollback",
-      "/api/plugins/by-id/{plugin_id}/versions",
-      "/api/plugins/categories",
-      "/api/plugins/install",
-      "/api/plugins/installed",
-      "/api/plugins/search",
-      "/api/plugins/upload",
-      "/api/plugins/validate-consistency",
-      "/api/plugins/{name}",
-      "/api/plugins/{name}/config",
-      "/api/plugins/{name}/credentials",
-      "/api/plugins/{name}/skills",
-      "/api/plugins/{plugin_id}/like"
->>>>>>> Stashed changes
+      "/api/obs/plugin-coverage",
+      "/api/obs/sandbox-resource",
+      "/api/obs/sandbox-setup"
     ],
     "removed": [],
     "deprecated": [
@@ -41072,11 +39500,7 @@
     ],
     "breaking_version": "2.3.1a1"
   },
-<<<<<<< Updated upstream
-  "x-endpoint-count": 427,
-=======
-  "x-endpoint-count": 310,
->>>>>>> Stashed changes
+  "x-endpoint-count": 429,
   "x-groups": [
     "a2a",
     "agents",
@@ -41098,10 +39522,7 @@
     "orgs",
     "patrol",
     "pipeline",
-<<<<<<< Updated upstream
     "plugin",
-=======
->>>>>>> Stashed changes
     "plugins",
     "project",
     "repos",
@@ -41118,13 +39539,6 @@
     "track",
     "version"
   ],
-<<<<<<< Updated upstream
-  "x-source-commit": "686c52ad7",
-  "x-generated-at": "2026-12-04T03:04:23.585807+00:00"
+  "x-source-commit": "2329bb4f9",
+  "x-generated-at": "2026-12-04T04:55:14.513273+00:00"
 }
-=======
-  "x-source-commit": "unknown",
-  "x-generated-at": "2026-11-19T02:14:57.962835+00:00",
-  "tags": []
-}
->>>>>>> Stashed changes
