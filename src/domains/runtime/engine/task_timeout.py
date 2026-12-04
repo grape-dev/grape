@@ -291,10 +291,12 @@ def retry_backoff_sec(cfg: Optional[Dict[str, Any]] = None) -> float:
 #      _REPEAT_STEPS / _REPEAT_WINDOW）
 #   2. per_skill[skill] 的 dict 条目字段（no_progress_timeout_sec 等）
 #   3. per_repo[repo_key] 的 dict 条目字段
-#   4. 配置文件顶层 no_progress_timeout_sec / no_progress_retries / no_progress_enabled /
+#   4. agent_defaults[agent_type] 的 dict 条目字段（Issue #6049 起仅 no_progress_timeout_sec 走此层，
+#      其余 no_progress_* 字段不读该层）
+#   5. 配置文件顶层 no_progress_timeout_sec / no_progress_retries / no_progress_enabled /
 #      no_progress_repeat_steps / no_progress_repeat_window_sec
-#   5. 进程 env 同名变量
-#   6. 默认值（600s / 1 次 / 开启）
+#   6. 进程 env 同名变量
+#   7. 默认值（600s / 1 次 / 开启）
 # 非法值（0/负/NaN/非数字/坏 JSON）一律静默回退下一层，坏配置不得拖垮主链路。
 
 
@@ -332,7 +334,7 @@ def _repeat_steps_value(raw: Any) -> Optional[int]:
 
 
 def _no_progress_field_from_entry(entry: Any, field: str) -> Any:
-    """per_skill/per_repo 条目中的无进展字段；旧标量条目无该字段 → None。"""
+    """per_skill/per_repo/agent_defaults 条目中的无进展字段；旧标量条目无该字段 → None。"""
     if isinstance(entry, dict):
         return entry.get(field)
     return None
