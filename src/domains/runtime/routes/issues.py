@@ -1177,6 +1177,17 @@ def _readout_seq_of(seg) -> int | None:
         return None
 
 
+def _merge_seq_key(seg) -> object:
+    """Issue #6027：合并索引键统一经 `_readout_seq_of` 归一（脏值退回原值）。
+
+    archive 段 seq 来自 event.json（原样透传，可能是字符串），live 段 seq 来自
+    events 表（int）。若不归一会把同一序号当成两条（`"123"` 与 `123`），去重失效。
+    """
+    seq = seg.get("seq")
+    normalized = _readout_seq_of(seg)
+    return normalized if normalized is not None else seq
+
+
 def _merge_live_authoritative_segments(archive_segments: list, live_segments: list) -> list:
     """Issue #6027：跨域合并时以 live（events 表）为权威，同一 seq 只出一段。
 
@@ -1193,13 +1204,13 @@ def _merge_live_authoritative_segments(archive_segments: list, live_segments: li
     live_by_seq = {}
     for seg in live_segments or []:
         if isinstance(seg, dict) and seg.get("seq") is not None:
-            live_by_seq[seg["seq"]] = seg
+            live_by_seq[_merge_seq_key(seg)] = seg
     merged: list = []
     seen: set = set()
     for seg in archive_segments or []:
         if not isinstance(seg, dict):
             continue
-        seq = seg.get("seq")
+        seq = _merge_seq_key(seg)
         if seq is not None and seq in live_by_seq:
             merged.append(live_by_seq[seq])
             seen.add(seq)
@@ -1212,7 +1223,7 @@ def _merge_live_authoritative_segments(archive_segments: list, live_segments: li
     for seg in live_segments or []:
         if not isinstance(seg, dict):
             continue
-        seq = seg.get("seq")
+        seq = _merge_seq_key(seg)
         if seq is not None and seq in seen:
             continue
         merged.append(seg)

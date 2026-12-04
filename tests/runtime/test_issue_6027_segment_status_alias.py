@@ -196,6 +196,37 @@ class TestSegmentStatusAuthority:
         assert by_seq[arch_seq]["seq_source"] == "archive"
 
 
+class TestSegmentSeqNormalization:
+    """Issue #6027 复审：archive 字符串 seq 与 live int seq 须归一去重。"""
+
+    def test_string_archive_seq_merges_with_int_live_seq(self):
+        from src.domains.runtime.routes.issues import _merge_live_authoritative_segments
+        merged = _merge_live_authoritative_segments(
+            [{"seq": "123", "status": "running", "seq_source": "archive"}],
+            [{"seq": 123, "status": "completed", "seq_source": "live"}])
+        assert len(merged) == 1
+        assert merged[0]["status"] == "completed"
+        assert merged[0]["seq_source"] == "live"
+
+    def test_unparseable_archive_seq_falls_back_to_raw_value(self):
+        from src.domains.runtime.routes.issues import _merge_live_authoritative_segments
+        merged = _merge_live_authoritative_segments(
+            [{"seq": "legacy-x", "status": "running", "seq_source": "archive"}],
+            [{"seq": 123, "status": "completed", "seq_source": "live"}])
+        assert len(merged) == 2
+        assert {s["status"] for s in merged} == {"running", "completed"}
+
+    def test_string_archive_seq_detail_dedupes_against_live(self, monkeypatch):
+        seq = _insert_event(f"#{NUM}", "completed")
+        monkeypatch.setattr("src.api.event_archive.load_event_json",
+                            lambda rk, num: _archive_with(str(seq), "running"))
+        d = client.get(DETAIL_URL, headers=_headers).json()
+        segs = [s for s in d["pipeline"]["segments"] if s["seq"] == seq]
+        assert len(segs) == 1
+        assert segs[0]["status"] == "completed"
+        assert segs[0]["seq_source"] == "live"
+
+
 class TestEventsIssueNumberAlias:
     def _seed(self):
         a = _insert_event("#101", "completed")
