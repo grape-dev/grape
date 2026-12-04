@@ -19,7 +19,7 @@ import urllib.parse
 import datetime as _dt
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, field_validator
-from typing import Any, Literal
+from typing import Any, Final, Literal
 
 from src.api.deps import get_current_user_or_api_key
 from src.api.auth_caps import (ISSUE_CLOSE, ISSUE_COMMENT, ISSUE_WRITE, PR_COMMENT, PR_CREATE,
@@ -1054,6 +1054,13 @@ def _agent_pull_state_denied(number) -> HTTPException:
         next_step=(f"仅需改 PR #{number} 的 body/title/labels 时去掉 state 字段重试；"
                    "关闭/重开 PR 请由维护者用用户级凭据"
                    "（GRAPE_CLI_MODE=USER + GRAPE_API_TOKEN）执行。"))
+
+
+# Issue #6025：会话 token 在 pulls update 通道的显式字段白名单（名实一致，QA R1
+# 复审 Optional 采纳）。实现层是「只拒 state」的单字段黑名单——因为 PRUpdateBody
+# 的可写面就是 title/body/labels/state，其余键不进模型即被 FastAPI 丢弃；集中到
+# 一个常量，模型后续新增字段时在此显式裁决是否随通道放开，不再散落 endpoint 内。
+_AGENT_PR_UPDATABLE_FIELDS: Final[frozenset] = frozenset({"title", "body", "labels"})
 
 
 def _agent_issue_body_append_only(current_body: str, new_body: str) -> None:
@@ -4343,14 +4350,25 @@ def update_pull(owner: str, repo: str, number: int, body: PRUpdateBody,
     # 兼容见 outbound_ledger.strip_marker / content_hash_md5（保持不动）。
     _capability_guard(owner, repo, user, p, CAP_PULLS_WRITE)
     _body = body.body or ""
-    # Issue #6025：会话 token 走字段受限写通道——只允许 body/title/labels；
-    # state（PR 关闭/重开）仍属敏感字段，命中即结构化 403（不静默丢弃）。
+    # Issue #6025：会话 token 走字段受限写通道——只允许白名单内字段
+    # （`_AGENT_PR_UPDATABLE_FIELDS` = body/title/labels）；state（PR 关闭/重开）仍属
+    # 敏感字段，命中即结构化 403（不静默丢弃）。非法 state 由下方 B3② 校验统一
+    # 返回本地 400（对 agent 而言 403 前置，该 400 分支对 agent 不可达，人机口径一致）。
     _state = (body.state or "").strip().lower()
     if _is_agent_caller(user) and _state:
         raise _agent_pull_state_denied(number)
+    # Issue #6025 QA R1（受控执行）：agent 路径补「本链 PR 目标绑定」——与 merge_pull
+    # 同款：先取 PR 详情，把 PR 关联 Issue 号（显式 issues 关联优先，无则回退 body 的
+    # #N）传给一致性断言。非本链 PR（关联 Issue 不含当前任务 Issue 且无锚点命中）→
+    # 409 中止，tk_ 不能再改本仓任意 PR 的 title/labels/body。
+    _pr_detail = None
+    if _is_agent_caller(user):
+        _pr_detail = _fetch_pull_detail(owner, repo, number, p,
+                                        _repo_token(owner, repo, user, p))
     # Issue #2225：发布前一致性断言（PR 标题/正文主语与当前会话任务一致）。
     _release_guard_reject(user, operation=f"pulls update #{number}", title=body.title or "",
-                         body=_body, allow_cross_issue=body.allow_cross_issue,
+                         body=_body, related_issue_nums=_pr_linked_issue_nums(_pr_detail),
+                          allow_cross_issue=body.allow_cross_issue,
                           owner=owner, repo=repo, provider=p)
     # Issue #4439：写入 body == 入参 body，不再追加 grape-auto-comment 标记。
     # Issue #581：labels 双通道适配（GitHub→数组 / GitCode→逗号字符串透传）；空值过滤语义不变。
@@ -4359,8 +4377,8 @@ def update_pull(owner: str, repo: str, number: int, body: PRUpdateBody,
     _labels = _provider_labels(p, body.labels)
     _via_issues = _pr_labels_via_issues(p)
     _gh_labels = _labels if _via_issues else ""
-    # B3②：state 前置校验（非法值本地 400，不透传上游误导文案）
-    _state = (body.state or "").strip().lower()
+    # B3②：state 前置校验（非法值本地 400，不透传上游误导文案）。
+    # `_state` 已在上方 Issue #6025 通道判定处计算一次，此处复用（QA Nit：不再重复计算）。
     if _state and _state not in ("open", "closed"):
         raise HTTPException(status_code=400, detail={
             "code": 400,
