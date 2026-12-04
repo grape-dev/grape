@@ -92,3 +92,10 @@ git push --force-with-lease=refs/heads/feat/issue-<n>:<remote-sha> origin HEAD
 | 预置 worktree 拉取 | `git fetch` | `FETCH_HEAD` 可写 |
 | 普通 lease 推送 | `git push --force-with-lease` | 不误报 `stale info` |
 | lease 无法对齐 | 同上 | 提示显式 `refs/heads/<branch>:<sha>` 用法 |
+## 5. 快照/自动提交的敏感路径（Issue #6036）
+
+会话 gitdir 建/复用时，`info/exclude` 同时登记 `.git-session/`、`.grape/`、
+`.grape-sess-*.tok`、工作区 marker/lease/askpass，避免 `git add -A` 把 gitdir 对象与
+会话凭据写入分支历史。服务端自动提交统一走 `worktree_guard.snapshot_commit`，凭据扫描
+命中或扫描失败即 fail-closed 中止；清理步骤见
+`docs/issue-6036/readonly-gitdir-and-polluted-session.md`。

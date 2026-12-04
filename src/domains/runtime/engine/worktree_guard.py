@@ -42,9 +42,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import fnmatch
 import os
 import re
 import shutil
+import subprocess
 
 from src.kernel.config import log
 
@@ -57,6 +59,300 @@ _ARTIFACT_DIR_PREFIXES = (
 )
 
 _MAX_FILE_BYTES = 5 * 1024 * 1024  # 指纹/扫描单文件上限（超大文件跳过，防内存放大）
+
+# Issue #6036：自动/快照提交必须排除的运行时与凭据路径。GIT_DIR 本身（含会话级
+# `.git-session`）在 gitdir 位于工作区内时同样必须排除，否则 `git add -A` 会把
+# 对象库与 token 文件写入分支历史。
+_SENSITIVE_BASENAMES = (
+    ".grape-workspace.json",
+    ".grape-workspace-lease.json",
+    ".git-askpass.sh",
+    ".git-askpass-wrapper.sh",
+)
+_SENSITIVE_PREFIXES = (
+    ".git-session/",
+    ".git-session-original-",
+    ".grape/",
+    ".grape-workspace-lease.json.",
+)
+#: `.grape/` 同时承载仓库分发的资产（docs/skills）；运行时清理不得误伤它们。
+_GRAPE_ASSET_PREFIXES = (".grape/docs/", ".grape/skills/")
+_SESSION_TOKEN_GLOB = ".grape-sess-*.tok"
+#: 写入 per-worktree info/exclude 的固定模式（与 _SENSITIVE_* 判定同口径）
+WORKSPACE_EXCLUDE_PATTERNS = (
+    ".git-session/",
+    ".git-session-original-*/",
+    ".grape/*",
+    "!.grape/docs/",
+    "!.grape/skills/",
+    _SESSION_TOKEN_GLOB,
+    ".grape-workspace.json",
+    ".grape-workspace-lease.json",
+    ".git-askpass.sh",
+    ".git-askpass-wrapper.sh",
+)
+
+
+def is_sensitive_commit_path(rel_path: str, gitdir_rel: str = "") -> bool:
+    """路径是否属于提交必须排除的运行时/凭据面（Issue #6036）。
+
+    覆盖：会话 gitdir（`.git-session` 及迁移留存）、`.grape/` 运行时目录、
+    `.grape-sess-*.tok` 会话 token、工作区 marker/lease、askpass 凭据辅助脚本；
+    以及动态解析出的 GIT_DIR（当它位于工作区内时）。
+    """
+    rel = (rel_path or "").replace("\\", "/").removeprefix("./").lstrip("/")
+    if not rel:
+        return False
+    base = rel.rsplit("/", 1)[-1]
+    if base in _SENSITIVE_BASENAMES:
+        return True
+    if base.startswith(".grape-workspace-lease.json."):
+        return True
+    if fnmatch.fnmatchcase(base, _SESSION_TOKEN_GLOB):
+        return True
+    if rel.startswith(_GRAPE_ASSET_PREFIXES):
+        return False
+    for prefix in _SENSITIVE_PREFIXES:
+        if rel == prefix.rstrip("/") or rel.startswith(prefix):
+            return True
+    if gitdir_rel:
+        gd = gitdir_rel.replace("\\", "/").strip("/")
+        if gd and gd != ".git" and (rel == gd or rel.startswith(gd + "/")):
+            return True
+    return False
+
+
+def _workspace_gitdir_rel(wt_dir: str) -> str:
+    """GIT_DIR 相对工作区的路径（不在工作区内/解析失败 → 空串）。"""
+    try:
+        from src.domains.runtime.engine.repogit import resolve_gitdir
+        gitdir = resolve_gitdir(wt_dir)
+        if not gitdir:
+            return ""
+        real_wt = os.path.realpath(wt_dir)
+        real_gd = os.path.realpath(gitdir)
+        if real_gd == real_wt or real_gd.startswith(real_wt + os.sep):
+            return os.path.relpath(real_gd, real_wt).replace(os.sep, "/")
+    except Exception:
+        pass
+    return ""
+
+
+def ensure_workspace_git_excludes(wt_dir: str, token: str = "") -> dict:
+    """把敏感/运行时路径写入该工作区实际使用的 `.git/info/exclude`。
+
+    只追加缺失行、幂等；兼容 linked worktree 与 `.git-session`（用
+    `git rev-parse --git-path info/exclude` 取 per-worktree 路径）。失败只告警并
+    返回 ok=False（调用方仍可用 stage 阶段的显式排除兜底）。
+    """
+    out = {"ok": False, "path": "", "added": [], "error": ""}
+    try:
+        from src.domains.runtime.engine.repogit import _run_git
+        r = _run_git(["-C", wt_dir, "rev-parse", "--git-path", "info/exclude"],
+                     token=token)
+        if r is None or r.returncode != 0:
+            out["error"] = "git rev-parse --git-path info/exclude failed"
+            return out
+        path = (r.stdout or "").strip()
+        if not path:
+            out["error"] = "empty info/exclude path"
+            return out
+        if not os.path.isabs(path):
+            path = os.path.join(wt_dir, path)
+        existing: set = set()
+        if os.path.isfile(path):
+            with open(path, "r", encoding="utf-8", errors="replace") as f:
+                existing = set(f.read().splitlines())
+        patterns = list(WORKSPACE_EXCLUDE_PATTERNS)
+        gd_rel = _workspace_gitdir_rel(wt_dir)
+        if gd_rel and gd_rel != ".git":
+            patterns.append(gd_rel + "/")
+        missing = [p for p in patterns if p not in existing]
+        if missing:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            prefix = ""
+            if os.path.isfile(path) and os.path.getsize(path) > 0:
+                with open(path, "rb") as f:
+                    f.seek(-1, os.SEEK_END)
+                    prefix = "" if f.read(1) == b"\n" else "\n"
+            with open(path, "a", encoding="utf-8") as f:
+                f.write(prefix + "\n".join(missing) + "\n")
+        out.update(ok=True, path=path, added=missing)
+        return out
+    except Exception as e:
+        out["error"] = str(e)
+        log.warning(f"worktree guard exclude write failed {wt_dir}: {e}")
+        return out
+
+
+# 凭据扫描模式（Issue #6036）：命中任一项即 fail-closed 阻断提交。
+_CREDENTIAL_PATTERNS = (
+    ("session_token_file", re.compile(r"\.grape-sess-[A-Za-z0-9_]+\.tok")),
+    ("grape_session_token", re.compile(r"\btk_[A-Za-z0-9]{20,}")),
+    ("github_pat", re.compile(r"\bghp_[A-Za-z0-9]{20,}")),
+    ("gitlab_pat", re.compile(r"\bglpat-[A-Za-z0-9_-]{10,}")),
+    ("aws_access_key", re.compile(r"\bAKIA[A-Z0-9]{16}\b")),
+    ("private_key", re.compile(r"-----BEGIN (?:RSA |OPENSSH |EC |DSA )?PRIVATE KEY-----")),
+    ("basic_auth", re.compile(r"Authorization:\s*Basic\s+[A-Za-z0-9+/=]{16,}")),
+    ("secret_assignment", re.compile(
+        r"(?i)\b(?:password|passwd|secret_key|access_key|client_secret|api_key)"
+        r"\s*[:=]\s*['\"][^'\"$]{8,}['\"]")),
+)
+
+
+def _staged_paths_checked(wt_dir: str, token: str = "") -> tuple:
+    """返回 (ok, paths)；git 读取失败 = ok False（调用方 fail-closed）。"""
+    from src.domains.runtime.engine.repogit import _run_git
+    r = _run_git(["-C", wt_dir, "diff", "--cached", "--name-only", "-z"],
+                 token=token)
+    if r is None or r.returncode != 0:
+        return False, []
+    return True, [p for p in (r.stdout or "").split("\0") if p]
+
+
+def _staged_paths(wt_dir: str, token: str = "") -> list:
+    _ok, paths = _staged_paths_checked(wt_dir, token=token)
+    return paths
+
+
+def _unstage_path(wt_dir: str, rel: str, token: str = "") -> None:
+    """把敏感路径移出暂存区（不改工作区文件内容）。"""
+    from src.domains.runtime.engine.repogit import _run_git
+    r = _run_git(["-C", wt_dir, "reset", "-q", "--", rel], token=token)
+    if r is None or r.returncode != 0:
+        _run_git(["-C", wt_dir, "rm", "--cached", "-q", "--ignore-unmatch", "--", rel],
+                 token=token)
+
+
+def scan_staged_credentials(wt_dir: str, token: str = "",
+                            session_token: str = "") -> dict:
+    """扫描暂存 blob 是否含凭据/会话 token；扫描失败同样视为不可放行。
+
+    返回 ``{"ok": bool, "hits": [{"path", "kind"}], "error": str}``。
+    ``ok=False`` 表示扫描本身失败（fail-closed），调用方必须阻断提交。
+    """
+    out = {"ok": False, "hits": [], "error": ""}
+    try:
+        _listed, names = _staged_paths_checked(wt_dir, token=token)
+        if not _listed:
+            out["error"] = "git diff --cached failed"
+            return out
+        gd_rel = _workspace_gitdir_rel(wt_dir)
+        for name in names:
+            if is_sensitive_commit_path(name, gd_rel):
+                out["hits"].append({"path": name, "kind": "sensitive_path"})
+                continue
+            # 用字节读取暂存 blob：二进制文件跳过内容扫描（无法承载可读凭据，
+            # 且 text 解码失败不应把正常二进制提交判成扫描失败）。
+            try:
+                r = subprocess.run(
+                    ["git", "-C", wt_dir, "show", f":{name}"],
+                    capture_output=True, timeout=60)
+            except Exception as e:
+                out["error"] = f"cannot read staged blob: {name}: {e}"
+                return out
+            if r.returncode != 0:
+                out["error"] = f"cannot read staged blob: {name}"
+                return out
+            data = (r.stdout or b"")[:_MAX_FILE_BYTES]
+            if b"\0" in data:
+                continue
+            text = data.decode("utf-8", errors="replace")
+            if session_token and session_token in text:
+                out["hits"].append({"path": name, "kind": "session_token_value"})
+                continue
+            for kind, pat in _CREDENTIAL_PATTERNS:
+                if pat.search(text):
+                    out["hits"].append({"path": name, "kind": kind})
+                    break
+        out["ok"] = True
+        return out
+    except Exception as e:
+        out["error"] = str(e)
+        log.warning(f"worktree guard credential scan failed {wt_dir}: {e}")
+        return out
+
+
+def stage_snapshot_paths(wt_dir: str, token: str = "",
+                         session_token: str = "") -> dict:
+    """快照/检查点提交的受支持暂存路径（Issue #6036）。
+
+    步骤：登记 info/exclude → `git add -A` → 把敏感/GIT_DIR/凭据路径移出暂存区 →
+    扫描剩余暂存 blob，命中凭据或扫描失败即 fail-closed。不执行 commit。
+
+    返回 ``{"ok", "blocked", "reason", "staged", "excluded", "hits", "error"}``；
+    ``ok=False`` 且 ``blocked=True`` 必须中止提交并告警。
+    """
+    out = {"ok": False, "blocked": False, "reason": "", "staged": 0,
+           "excluded": [], "hits": [], "error": ""}
+    try:
+        from src.domains.runtime.engine.repogit import _run_git
+        exclude = ensure_workspace_git_excludes(wt_dir, token=token)
+        if not exclude.get("ok"):
+            log.warning(f"worktree guard exclude registration failed {wt_dir}: "
+                        f"{exclude.get('error') or ''}")
+        r = _run_git(["-C", wt_dir, "add", "-A"], token=token, timeout=60)
+        if r is None or r.returncode != 0:
+            out.update(reason="git_add_failed",
+                       error=((r.stderr if r is not None else "git exec failed") or "")[:300])
+            return out
+        gd_rel = _workspace_gitdir_rel(wt_dir)
+        _listed, _paths = _staged_paths_checked(wt_dir, token=token)
+        if not _listed:
+            out.update(blocked=True, reason="git_diff_failed",
+                       error="git diff --cached failed")
+            return out
+        sensitive = [p for p in _paths
+                     if is_sensitive_commit_path(p, gd_rel)]
+        for rel in sensitive:
+            _unstage_path(wt_dir, rel, token=token)
+        cred = scan_staged_credentials(wt_dir, token=token,
+                                       session_token=session_token)
+        if not cred.get("ok"):
+            out.update(blocked=True, reason="credential_scan_failed",
+                       hits=cred.get("hits") or [], error=cred.get("error") or "")
+            return out
+        if cred.get("hits"):
+            out.update(blocked=True, reason="credential_detected",
+                       hits=cred["hits"])
+            return out
+        _listed, _remaining = _staged_paths_checked(wt_dir, token=token)
+        if not _listed:
+            out.update(blocked=True, reason="git_diff_failed",
+                       error="git diff --cached failed")
+            return out
+        out.update(ok=True, staged=len(_remaining), excluded=sensitive)
+        return out
+    except Exception as e:
+        out.update(blocked=True, reason="stage_exception", error=str(e))
+        log.warning(f"worktree guard snapshot stage failed {wt_dir}: {e}")
+        return out
+
+
+def snapshot_commit(wt_dir: str, message: str, token: str = "",
+                    session_token: str = "", allow_empty: bool = False) -> dict:
+    """安全快照提交：stage_snapshot_paths → fail-closed 凭据扫描 → commit。"""
+    staged = stage_snapshot_paths(wt_dir, token=token, session_token=session_token)
+    if not staged.get("ok"):
+        return {"committed": False, **staged}
+    if staged.get("staged", 0) == 0 and not allow_empty:
+        return {**staged, "ok": True, "committed": False,
+                "reason": "no_staged_changes"}
+    try:
+        from src.domains.runtime.engine.repogit import _run_git
+        args = ["-C", wt_dir, "commit"]
+        if allow_empty:
+            args.append("--allow-empty")
+        args.extend(["-m", message])
+        r = _run_git(args, token=token, timeout=60)
+        if r is None or r.returncode != 0:
+            return {**staged, "ok": False, "committed": False,
+                    "reason": "commit_failed",
+                    "error": ((r.stderr if r is not None else "git exec failed") or "")[:300]}
+        return {**staged, "ok": True, "committed": True}
+    except Exception as e:
+        return {**staged, "ok": False, "committed": False,
+                "reason": "commit_exception", "error": str(e)}
 
 
 def is_artifact_path(rel_path: str) -> bool:

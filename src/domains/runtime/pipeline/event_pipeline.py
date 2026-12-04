@@ -7818,8 +7818,18 @@ def _submit_direct_linked_prs(env_extra: dict, repo_key: str, issue_id: str,
                      f"{_bot_name}@noreply.git.com"],
                     capture_output=True, text=True, timeout=10)
 
-            # 2/3. stage 未提交改动并剔除平台自产物（Issue #6063：双通道共用 repogit helper）
-            _stage = repogit.stage_linked_worktree_changes(_wt_dir)
+            # 2/3. stage 未提交改动并剔除平台自产物（Issue #6063：双通道共用 repogit
+            # helper；Issue #6036：helper 内同时剔除敏感/运行时路径并做凭据 fail-closed）
+            _stage = repogit.stage_linked_worktree_changes(
+                _wt_dir, session_token=env_extra.get("GRAPE_SESSION_TOKEN", ""))
+            if not _stage.get("ok"):
+                _why = _stage.get("reason") or "stage_failed"
+                _log.warning(f"direct linked PR: staging blocked for {_rk}: {_why} "
+                             f"hits={_stage.get('hits') or []} "
+                             f"error={_stage.get('error') or ''}")
+                _results.append({"repo_key": _rk, "status": "failed",
+                                 "reason": f"credential/staging guard: {_why}"})
+                continue
             _has_staged = _stage["has_staged"]
 
             # 4. 检查是否有领先于 base 分支的提交

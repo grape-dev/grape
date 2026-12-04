@@ -595,6 +595,8 @@ def _exclude_in_git(issue_dir: str, *names: str, token: str = "") -> None:
             with open(path, "r", encoding="utf-8", errors="replace") as f:
                 raw = f.read()
         lines = raw.splitlines()
+        # Issue #6036：敏感/运行时排除模式由 `_exclude_marker_in_git` 并入 wanted，
+        # 此处只按缺失名单登记，避免与 worktree_guard 的读-补-追加逻辑分叉。
         missing = [name for name in wanted if name not in lines]
         if not missing:
             return
@@ -608,8 +610,14 @@ def _exclude_in_git(issue_dir: str, *names: str, token: str = "") -> None:
 
 
 def _exclude_marker_in_git(issue_dir: str, token: str = "") -> None:
-    """兼容旧调用：登记归属标记 + 租约（Issue #6063 起实现收敛到 `_exclude_in_git`）。"""
-    _exclude_in_git(issue_dir, WORKSPACE_MARKER, WORKSPACE_LEASE, token=token)
+    """兼容旧调用：登记归属标记 + 租约（Issue #6063 起实现收敛到 `_exclude_in_git`）。
+
+    Issue #6036：同时并入会话 token、`.grape/` 运行时目录、会话 gitdir 与
+    marker/lease/askpass 排除模式，保证任何 `add -A` 都不会把凭据写入分支。
+    """
+    from src.domains.runtime.engine.worktree_guard import WORKSPACE_EXCLUDE_PATTERNS
+    _exclude_in_git(issue_dir, WORKSPACE_MARKER, WORKSPACE_LEASE,
+                    *WORKSPACE_EXCLUDE_PATTERNS, token=token)
 
 
 def _workspace_lease_hours() -> float:
@@ -3508,10 +3516,25 @@ def _prepare_session_gitdir(repo_key: str, session: str, worktree: str,
     try:
         info = os.path.join(session, "info")
         os.makedirs(info, exist_ok=True)
-        with open(os.path.join(info, "exclude"), "a", encoding="utf-8") as f:
-            f.write("\n" + _SESSION_GITDIR_NAME + "/\n")
-            # Issue #4972：`.git` 目录形态迁移时改名的原始元数据留存目录也必须排除
-            f.write(_SESSION_GITDIR_NAME + "-original-*/\n")
+        # Issue #6036：除会话 gitdir 外，`.grape-sess-*.tok`、`.grape/` 运行时目录与
+        # 工作区 marker/lease/askpass 也必须排除，避免快照 `git add -A` 把凭据与对象
+        # 库写入分支历史。与 worktree_guard.WORKSPACE_EXCLUDE_PATTERNS 同口径。
+        from src.domains.runtime.engine.worktree_guard import (
+            WORKSPACE_EXCLUDE_PATTERNS)
+        _existing: set = set()
+        _exclude_path = os.path.join(info, "exclude")
+        if os.path.isfile(_exclude_path):
+            with open(_exclude_path, "r", encoding="utf-8", errors="replace") as _ef:
+                _existing = set(_ef.read().splitlines())
+        _missing = [p for p in WORKSPACE_EXCLUDE_PATTERNS if p not in _existing]
+        if _missing:
+            _prefix = ""
+            if os.path.isfile(_exclude_path) and os.path.getsize(_exclude_path) > 0:
+                with open(_exclude_path, "rb") as _ef:
+                    _ef.seek(-1, os.SEEK_END)
+                    _prefix = "" if _ef.read(1) == b"\n" else "\n"
+            with open(_exclude_path, "a", encoding="utf-8") as f:
+                f.write(_prefix + "\n".join(_missing) + "\n")
     except OSError as e:
         return f"prepare session git dir failed: {e}"
     return ""
@@ -4206,20 +4229,28 @@ def _is_platform_asset_path(path: str) -> bool:
     return _is_platform_asset_name(head)
 
 
-def stage_linked_worktree_changes(wt_dir: str) -> dict:
-    """Issue #6063：stage 关联 worktree 改动，并把平台自产物从暂存区剔除。
+def stage_linked_worktree_changes(wt_dir: str, session_token: str = "") -> dict:
+    """Stage 关联 worktree 改动并剔除平台自产物与敏感/运行时路径。
 
-    `git add -A` 带 `:(exclude)` 只挡新增暂存，**不会移除已在 index 的条目**——
-    agent 预先裸 `git add -A` 暂存的 `.git-askpass*` / `.grape-*` 会随真实改动混入
-    commit。故 add 后按平台产物判据显式 `git reset -q` 剔除，再返回真实暂存清单。
+    Issue #6063：`git add -A` 带 `:(exclude)` 只挡新增暂存，**不会移除已在 index
+    的条目**——agent 预先裸 `git add -A` 暂存的 `.git-askpass*` / `.grape-*` 会随真实
+    改动混入 commit。故 add 后按平台产物判据显式 `git reset -q` 剔除。
+
+    Issue #6036：合并后本 helper 是 worker/direct 两条 linked-repo 自动提交通道的
+    唯一暂存入口，因此同时剔除 GIT_DIR（会话 `.git-session`）、`.grape/` 运行时目录与
+    `.grape-sess-*.tok` 等敏感路径，并对剩余暂存 blob 做凭据扫描；命中或扫描失败即
+    fail-closed（``ok=False``），调用方必须中止 commit/push。
 
     Returns:
-        ``{"has_staged": bool, "staged": [真实改动], "assets": [平台产物]}``
+        ``{"ok": bool, "has_staged": bool, "staged": [真实改动],
+           "assets": [平台产物], "reason": str, "hits": [...], "error": str}``
     """
+    from src.domains.runtime.engine import worktree_guard as _wtg
+
     _specs = [f":(exclude){p}*" for p in _PLATFORM_ASSET_PREFIXES]
-    # MR !3080 坏味道修复：三次 subprocess 显式检查 returncode——add/diff 失败
-    # 记 warning 后按实际状态继续；reset（剔除平台产物）失败则显式抛错，
-    # 否则平台产物会混入 commit 且调用方无从感知。
+    # MR !3080 坏味道修复 + #6036：add/diff 失败显式 fail-closed，避免把
+    # 「读不到状态」误当作「无改动」放行；reset（剔除）失败显式抛错。
+    _wtg.ensure_workspace_git_excludes(wt_dir)
     _r_add = subprocess.run(
         ["git", "-C", wt_dir, "add", "-A", *_specs],
         capture_output=True, text=True, timeout=60)
@@ -4227,6 +4258,9 @@ def stage_linked_worktree_changes(wt_dir: str) -> dict:
         log.warning(f"stage_linked_worktree_changes: git add failed rc="
                     f"{_r_add.returncode} wt_dir={wt_dir}: "
                     f"{(_r_add.stderr or '').strip()[:300]}")
+        return {"ok": False, "has_staged": False, "staged": [], "assets": [],
+                "reason": "git_add_failed",
+                "error": (_r_add.stderr or "").strip()[:300], "hits": []}
     _r = subprocess.run(
         ["git", "-C", wt_dir, "diff", "--cached", "--name-only"],
         capture_output=True, text=True, timeout=30)
@@ -4234,19 +4268,44 @@ def stage_linked_worktree_changes(wt_dir: str) -> dict:
         log.warning(f"stage_linked_worktree_changes: git diff --cached failed rc="
                     f"{_r.returncode} wt_dir={wt_dir}: "
                     f"{(_r.stderr or '').strip()[:300]}")
+        return {"ok": False, "has_staged": False, "staged": [], "assets": [],
+                "reason": "git_diff_failed",
+                "error": (_r.stderr or "").strip()[:300], "hits": []}
     _names = [ln for ln in (_r.stdout or "").splitlines() if ln.strip()]
     _assets = [n for n in _names if _is_platform_asset_path(n)]
-    _staged = [n for n in _names if not _is_platform_asset_path(n)]
-    if _assets:
+    _gd_rel = _wtg._workspace_gitdir_rel(wt_dir)
+    _sensitive = [n for n in _names
+                  if _wtg.is_sensitive_commit_path(n, _gd_rel)]
+    _remove = list(dict.fromkeys(_assets + _sensitive))
+    if _remove:
         _r_reset = subprocess.run(
-            ["git", "-C", wt_dir, "reset", "-q", "--", *_assets],
+            ["git", "-C", wt_dir, "reset", "-q", "--", *_remove],
             capture_output=True, text=True, timeout=30)
         if _r_reset.returncode != 0:
             raise RuntimeError(
                 f"stage_linked_worktree_changes: git reset failed rc="
-                f"{_r_reset.returncode} wt_dir={wt_dir} assets={_assets}: "
+                f"{_r_reset.returncode} wt_dir={wt_dir} paths={_remove}: "
                 f"{(_r_reset.stderr or '').strip()[:300]}")
-    return {"has_staged": bool(_staged), "staged": _staged, "assets": _assets}
+    _cred = _wtg.scan_staged_credentials(wt_dir, session_token=session_token)
+    if not _cred.get("ok"):
+        return {"ok": False, "has_staged": False, "staged": [], "assets": _assets,
+                "reason": "credential_scan_failed",
+                "hits": _cred.get("hits") or [],
+                "error": _cred.get("error") or ""}
+    if _cred.get("hits"):
+        return {"ok": False, "has_staged": False, "staged": [], "assets": _assets,
+                "reason": "credential_detected", "hits": _cred["hits"], "error": ""}
+    _r2 = subprocess.run(
+        ["git", "-C", wt_dir, "diff", "--cached", "--name-only"],
+        capture_output=True, text=True, timeout=30)
+    if _r2.returncode != 0:
+        return {"ok": False, "has_staged": False, "staged": [], "assets": _assets,
+                "reason": "git_diff_failed",
+                "error": (_r2.stderr or "").strip()[:300], "hits": []}
+    _names2 = [ln for ln in (_r2.stdout or "").splitlines() if ln.strip()]
+    _staged = [n for n in _names2 if not _is_platform_asset_path(n)]
+    return {"ok": True, "has_staged": bool(_staged), "staged": _staged,
+            "assets": _assets, "reason": "", "hits": [], "error": ""}
 
 
 def dispose_occupied_workdir_target(repo_key: str, issue_dir: str,
