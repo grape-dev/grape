@@ -1,3 +1,4 @@
+from src.kernel.id_gen import uuid7_str
 """缺插件协商（D1-a，Issue #1090 / 插件市场 C2）。
 
 职责（Spec In Scope）：
@@ -97,7 +98,7 @@ def build_install_request(report: dict, task_ref: str = "") -> dict:
 
 def _enqueue_unified_queue(request: dict, repo_key: str = "", agent_type: str = "",
                            runtime_id: int = 0, source: str = "agent_report") -> dict:
-    """入 #1089 统一确认队列 plugin_install_requests（B3 确认单落地队列）。
+    """入 #1089 统一确认队列 grape_t_plugin_install_requests（B3 确认单落地队列）。
 
     - source：agent_report（D1-a Agent 主动上报）/ console（#5490 控制台请求安装）；
     - 幂等：同插件同来源同作用域同 runtime 已存在 queued 请求 → deduped，不重复入队；
@@ -120,17 +121,17 @@ def _enqueue_unified_queue(request: dict, repo_key: str = "", agent_type: str = 
                 if not name:
                     continue
                 dup = c.execute(
-                    "SELECT 1 FROM plugin_install_requests WHERE plugin_name=? "
+                    "SELECT 1 FROM grape_t_plugin_install_requests WHERE plugin_name=? "
                     "AND source=? AND repo_key=? AND runtime_id=? AND status='queued' LIMIT 1",
                     (name, source, repo_key or "", runtime_id or 0)).fetchone()
                 if dup:
                     deduped.append(name)
                     continue
                 c.execute(
-                    "INSERT INTO plugin_install_requests "
-                    "(plugin_name, version, source, runtime_id, repo_key, agent_type, status) "
-                    "VALUES (?,?,?,?,?,?,'queued')",
-                    (name, str(it.get("version", "") or ""), source,
+                    "INSERT INTO grape_t_plugin_install_requests "
+                    "(id, plugin_name, version, source, runtime_id, repo_key, agent_type, status) "
+                    "VALUES (?,?,?,?,?,?,?,'queued')",
+                    (uuid7_str(), name, str(it.get("version", "") or ""), source,
                      runtime_id or 0, repo_key or "", agent_type or ""))
                 queued.append(name)
             db.commit()
@@ -162,7 +163,7 @@ def list_install_requests(runtime_id: int = 0, repo_key: str = "",
             where.append("plugin_name=?")
             params.append(plugin_name)
         sql = ("SELECT plugin_name, version, source, runtime_id, repo_key, agent_type, "
-               "status, created_at, updated_at FROM plugin_install_requests")
+               "status, created_at, updated_at FROM grape_t_plugin_install_requests")
         if where:
             sql += " WHERE " + " AND ".join(where)
         sql += " ORDER BY id DESC LIMIT ?"
@@ -185,7 +186,7 @@ def submit_install_request(request: dict, repo_key: str = "", agent_type: str = 
     提交源链（命中即返回）：
     1. B3 市场服务端契约：src.api.plugin_market.create_plugin_install_request(request)
        （B1/B3 合入后提供；返回统一确认单引用 dict）→ channel=confirmation_card；
-    2. #1089 统一确认队列：plugin_install_requests 入队（source 可指定，幂等去重）
+    2. #1089 统一确认队列：grape_t_plugin_install_requests 入队（source 可指定，幂等去重）
        → channel=unified_queue；
     3. 均未就绪/失败 → 降级 comment 通道：
        {"submitted": False, "channel": "comment", "reason": ..., "request": ...}

@@ -31,6 +31,18 @@ from src.domains.mgmt.plugin_market.validator import (
     resolve_remote_target,
 )
 
+def _redact_url(url: str) -> str:
+    """URL 日志脱敏：query 里的 token/key/secret 类参数打码（C2 日志不泄凭据）。"""
+    import re as _re
+    return _re.sub(r'([?&](?:token|key|secret|sign|ticket)=)[^&]*', r'\1***', url)
+
+# 五源（Issue #5518 远程源抓取）：
+# - DEFAULT_TIMEOUT=10s：同库 source_consistency.py 探测超时 10s 口径（A2 一致）；
+#   l0_adapter 免凭据探测亦为 10s（#1084 L0 契约「探测预算」）。
+# - MAX_SOURCE_BYTES=2MB：#1084 L0 包体上限 50MB 的源文件子预算——源文档（openapi.json/
+#   MCP manifest）为元数据远小于包体，2MB 覆盖最大单文件 openapi（petstore 全量 ~300KB）×6 余量。
+# - _READ_CHUNK_BYTES=64KB：SSRF 门禁流式读取的块粒度——低于 MAX_SOURCE_BYTES/32，
+#   保证大小门禁在首个块即触发（流式不缓冲全量）。
 DEFAULT_TIMEOUT = 10.0
 MAX_SOURCE_BYTES = 2 * 1024 * 1024
 _READ_CHUNK_BYTES = 64 * 1024
@@ -136,6 +148,8 @@ def fetch_text(url: str, *, timeout: float = DEFAULT_TIMEOUT,
         },
         body=None, timeout=timeout, max_bytes=max_bytes,
     )
+    log.info("source_fetch GET %s -> status=%s bytes=%s timeout=%ss",
+             _redact_url(url), status, len(payload) if payload else 0, timeout)
     _check_status(status, url)
     return _decode_text(payload)
 
@@ -157,6 +171,8 @@ def post_json(url: str, payload: dict, *, timeout: float = DEFAULT_TIMEOUT,
         },
         body=body, timeout=timeout, max_bytes=max_bytes,
     )
+    log.info("source_fetch POST %s -> status=%s bytes=%s timeout=%ss",
+             _redact_url(url), status, len(raw) if raw else 0, timeout)
     _check_status(status, url)
     return _parse_json_object(_decode_text(raw), url)
 

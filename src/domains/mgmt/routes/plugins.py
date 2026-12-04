@@ -1563,9 +1563,9 @@ def runtime_plugins_agent_defaults_api(user: dict = Depends(require_org_member))
 @router.get("/install-requests", operation_id="plugins_install_requests_list",
             summary="List plugin install requests",
             description=("Issue #5490: reads the unified plugin install queue "
-                         "(`plugin_install_requests`) for console queue-state rendering. "
+                         "(`grape_t_plugin_install_requests`) for console queue-state rendering. "
                          "Filters by repo_key/runtime_id/plugin_name; newest first."))
-def list_plugin_install_requests_api(repo_key: str = "", runtime_id: int = 0,
+def list_grape_t_plugin_install_requests_api(repo_key: str = "", runtime_id: int = 0,
                                      plugin_name: str = "",
                                      user: dict = Depends(require_org_member)):
     from src.domains.runtime.engine.plugin_negotiation import list_install_requests

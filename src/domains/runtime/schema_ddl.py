@@ -816,9 +816,9 @@ CREATE TABLE IF NOT EXISTS grape_t_event_agent_logs_backup (
 # `plugin_negotiation._enqueue_unified_queue` 已 INSERT，此前 schema 无该表 →
 # 每次入队异常被吞成 comment 通道降级。列形态与既有测试/INSERT 逐字对齐；
 # 归属 runtime 域（queue 由 runtime 侧 owner_db("runtime") 读写）。
-_PLUGIN_INSTALL_REQUESTS_DDL = """
-CREATE TABLE IF NOT EXISTS plugin_install_requests (
-    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+_GRAPE_T_PLUGIN_INSTALL_REQUESTS_DDL = """
+CREATE TABLE IF NOT EXISTS grape_t_plugin_install_requests (
+    id          TEXT PRIMARY KEY,
     plugin_name TEXT NOT NULL,
     version     TEXT DEFAULT '',
     source      TEXT DEFAULT 'skill_ref',

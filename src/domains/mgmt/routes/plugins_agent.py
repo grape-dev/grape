@@ -2,7 +2,7 @@
 
 任务执行中的 Agent（携带 GRAPE_SESSION_TOKEN，session_token 作用域）调用：
 - POST /api/plugins/agent/report-missing：缺插件报告 + 建议安装项 → 统一确认单
-  队列（B3 契约 / #1089 plugin_install_requests，source=agent_report）；队列未
+  队列（B3 契约 / #1089 grape_t_plugin_install_requests，source=agent_report）；队列未
   就绪时降级回执 comment 通道文本，均不阻塞任务核心链路（200 返回）。
 - GET /api/plugins/agent/installed：查询当前可用插件能力清单（补装后同任务
   刷新，绕过 TTL 缓存反映最新物化状态）。

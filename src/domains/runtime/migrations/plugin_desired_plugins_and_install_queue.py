@@ -5,7 +5,7 @@
   （新装库依赖迁移时序）；本迁移把该列纳入 runtime 域结构定义，并复用
   `schema_ddl._AGENT_RUNTIMES_DDL` 作为单一 DDL 事实源。
 - 缺件协商 `plugin_negotiation._enqueue_unified_queue` 已 INSERT
-  `plugin_install_requests`，但 schema 从未建表 → 入队异常被吞，队列恒不可用
+  `grape_t_plugin_install_requests`，但 schema 从未建表 → 入队异常被吞，队列恒不可用
   （fallback comment 通道）。本迁移按 `CREATE TABLE IF NOT EXISTS` 幂等建表。
 
 归属：agent_runtimes 归 runtime（configs/table_ownership.json），缺件队列由
@@ -18,7 +18,7 @@
 """
 from __future__ import annotations
 
-_TABLE = "plugin_install_requests"
+_TABLE = "grape_t_plugin_install_requests"
 _RUNTIME_TABLE = "agent_runtimes"
 _COLUMN = ("desired_plugins", "TEXT DEFAULT '[]'")
 # 入队/读取依赖的必需列：存量库若已有残缺同表（列缺失），post_check 必须拦下，
