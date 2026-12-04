@@ -1,15 +1,16 @@
-"""Bash 命令「目标路径」语法感知提取（Issue #757 / #5991）。
+"""Bash 命令「目标路径」语法感知提取（Issue #757 / #5991 / #6019）。
 
 背景：Agent 运行环境工具执行层此前的命令路径解析按裸文本扫描，heredoc
 （`cat > file <<EOF ... EOF`）正文与 `python3 -c '<script>'` 字符串字面量中的
 路径字符串（如 `skills/issue/references/issue-runbook.md`）被误判为命令目标
 路径，导致 bash 工具报「从命令中解析目标路径失败」（Agent feedback #610）。
 
-Issue #5991：写入文件正文里的普通代码文本（如 `start(...)`、`pytest`）还会被
-下游「长驻进程关键字」扫描命中，误判为长驻进程。修复原则是区分「写入正文」
-与「执行命令」：写文件型调用只保留命令主体、目标路径与重定向，正文作为数据
-不参与路径/长驻进程解析；真实执行命令（含 `python3 -m http.server`、
-`pytest`）保持原样，长驻识别能力不回退。
+Issue #5991 / #6019：写入文件正文里的普通代码文本（如 `start(...)`、
+`newGame()`、`re-` 前缀方法调用、`pytest`）还会被下游「服务类命令/长驻进程
+关键字」扫描命中，误判为运维启动命令。修复原则是区分「写入正文」与「执行
+命令」：写文件型调用只保留命令主体、目标路径与重定向，正文作为数据不参与
+路径/长驻进程解析；真实执行命令（含 `python3 -m http.server`、`npm run dev`、
+`node server.js`、`pytest`）保持原样，识别与拦截能力不回退。
 
 本模块提供单一权威实现，供命令路径解析消费方复用：
 
@@ -135,37 +136,63 @@ def _heredoc_blocks(text: str):
     if "<<" not in text:
         return
     consumed: list[tuple[int, int]] = []
-    for m in _HEREDOC_OPENER_RE.finditer(text):
+    matches = list(_HEREDOC_OPENER_RE.finditer(text))
+    idx = 0
+    while idx < len(matches):
+        m = matches[idx]
         # 正文里的伪定界符（如 heredoc 内容中的 `<<FAKE`）不是新的 heredoc：
         # 若 opener 落在已解析的正文区间内，跳过，避免其结束行把真实命令吞掉。
         if any(start <= m.start() < end for start, end in consumed):
+            idx += 1
             continue
         # 引号数据里的 `<<word`（如 `printf 'cat <<EOF' > f`）是字面量，不是
         # heredoc opener；否则未闭合尾部剥离会从该点掩到文本末尾，吞掉其后的
         # 真实长驻命令。
         if _starts_inside_quote(text, m.start(), consumed):
+            idx += 1
             continue
-        delim = m.group("delim")
         nl = text.find("\n", m.end())
         if nl == -1:
+            idx += 1
             continue
+        # 同一命令行的多个 heredoc（`cat <<A <<B`）：正文按 opener 出现顺序
+        # 依次排布，须顺序消费，不能用同一 body_start 各自找结束行（否则正文
+        # 内恰好等于后续定界符的行会提前收尾，漏掩真正的正文）。
+        line_openers: list[re.Match] = []
+        j = idx
+        while j < len(matches) and matches[j].start() < nl:
+            mm = matches[j]
+            if not any(start <= mm.start() < end for start, end in consumed) \
+                    and not _starts_inside_quote(text, mm.start(), consumed):
+                line_openers.append(mm)
+            j += 1
         body_start = nl + 1
-        close_re = re.compile(r"^[ \t]*" + re.escape(delim) + r"[ \t]*$")
-        pos = body_start
-        closed = False
-        body_end = len(text)
-        while pos <= len(text):
-            line_end = text.find("\n", pos)
-            line = text[pos:] if line_end == -1 else text[pos:line_end]
-            if close_re.match(line):
-                closed = True
-                body_end = pos
+        for mm in line_openers:
+            close_re = re.compile(
+                r"^[ \t]*" + re.escape(mm.group("delim")) + r"[ \t]*$"
+            )
+            pos = body_start
+            closed = False
+            body_end = len(text)
+            after_close = len(text)
+            while pos <= len(text):
+                line_end = text.find("\n", pos)
+                line = text[pos:] if line_end == -1 else text[pos:line_end]
+                if close_re.match(line):
+                    closed = True
+                    body_end = pos
+                    after_close = len(text) if line_end == -1 else line_end + 1
+                    break
+                if line_end == -1:
+                    break
+                pos = line_end + 1
+            consumed.append((body_start, body_end))
+            yield body_start, body_end, closed
+            if not closed:
+                body_start = len(text)
                 break
-            if line_end == -1:
-                break
-            pos = line_end + 1
-        consumed.append((body_start, body_end))
-        yield body_start, body_end, closed
+            body_start = after_close
+        idx = j
 
 
 def _merged_ranges(ranges: list[tuple[int, int]]) -> list[tuple[int, int]]:
@@ -429,6 +456,24 @@ def _mask_unclosed_heredoc_tail(text: str) -> str:
     return text
 
 
+def _is_heredoc_delimiter_quote(text: str, quote_pos: int) -> bool:
+    """``text[quote_pos]`` 是否为 heredoc 定界符（``<<'EOF'`` / ``<<-"EOF"``）。
+
+    here-string（``<<< 'data'``）的引号是数据载荷，不是定界符，返回 False。
+    """
+    j = quote_pos - 1
+    while j >= 0 and text[j] in " \t":
+        j -= 1
+    if j >= 0 and text[j] == "-":
+        j -= 1
+    return (
+        j >= 1
+        and text[j] == "<"
+        and text[j - 1] == "<"
+        and not (j >= 2 and text[j - 2] == "<")
+    )
+
+
 def _mask_data_literals_in_segment(segment: str) -> str:
     """仅当段首命令是数据载体时，把该段引号数据置空（保留引号与换行）。"""
     if _first_command_word(segment) not in _DATA_ARG_WORDS:
@@ -443,6 +488,11 @@ def _mask_data_literals_in_segment(segment: str) -> str:
                 # 未闭合引号：保守保留（不误删命令语义）。
                 out.append(segment[i:])
                 break
+            if _is_heredoc_delimiter_quote(segment, i):
+                # heredoc 定界符是命令语法，不属于被写入正文，保留原样。
+                out.append(segment[i:end + 1])
+                i = end + 1
+                continue
             out.append(ch)
             out.append("".join(c if c == "\n" else " " for c in segment[i + 1:end]))
             out.append(ch)
@@ -475,7 +525,10 @@ def command_for_process_scan(command: str) -> str:
     """
     if not command or not is_file_write_command(command):
         return command
-    text = mask_heredoc_bodies(command)
-    text = _mask_unclosed_heredoc_tail(text)
+    # 未闭合尾部须在原始文本上判定：闭合 heredoc 掩码可能合并同行的多 heredoc
+    # 区间（第一个结束定界符行被一并置空），再对掩码后文本重扫会误判为未闭合，
+    # 把其后的真实命令也吞掉。
+    text = _mask_unclosed_heredoc_tail(command)
+    text = mask_heredoc_bodies(text)
     text = _mask_data_quoted_literals(text)
     return text

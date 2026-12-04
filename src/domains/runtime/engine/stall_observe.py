@@ -292,15 +292,16 @@ def _is_write_tool(tool_l: str) -> bool:
 
 
 def _tool_use_scan_blob(tool: Any, input_json: Any) -> str:
-    """构造「长驻进程关键字」扫描文本（Issue #5991）。
+    """构造「长驻进程关键字」扫描文本（Issue #5991 / #6019）。
 
     写入文件正文是数据，不是命令/进程：写文件型调用的正文（heredoc body /
     content / new_string / diff）不得命中 `_LONG_RUNNING_TOOL_TOKENS`；写文件
     的 bash 调用只扫命令主体、目标路径与重定向（`command_for_process_scan`）。
     写文件工具的 `path` 是文件名数据而非命令，不参与扫描（否则
     `tests/test_foo.py` / `src/build/settings.py` 会误命中 test/build）。
-    真实执行命令（`pytest`、`npm install`、`python3 -m http.server`）保持原样，
-    长驻识别能力不回退；无法解析的入参沿用旧的整段文本扫描（保守）。
+    真实执行命令（`pytest`、`npm install`、`python3 -m http.server`、
+    `npm run dev`、`node server.js`）保持原样，长驻识别能力不回退；无法解析的
+    入参沿用旧的整段文本扫描（保守）。
     """
     tool_l = str(tool or "").strip().lower()
     data: Any = input_json
