@@ -18,8 +18,28 @@ class GitCodeProvider(GenericVcsProvider):
     （v5 form/事件集语义，repo_manager 存量序列）——批次 1 验证后退役。
     """
 
+    supports_fetch_archive = True
+    supports_permission_probe = True
+
     def __init__(self):
         super().__init__(_require_card("gitcode"))
+
+    def fetch_archive(self, owner, repo, branch="", token=""):
+        """来源仓归档：v5 分支归档（与 source_consistency 双读口径同源）。"""
+        from src.domains.mgmt.plugin_market.source_consistency import _gitcode_snapshot
+
+        branch_used, head_sha, archive = _gitcode_snapshot(
+            owner, repo, (branch or "").strip(), token)
+        return {"ok": True, "archive": archive, "head_sha": head_sha,
+                "branch": branch_used}
+
+    def set_default_branch(self, api_token, owner, repo, branch):
+        from src.domains.mgmt.user import repo_manager as _rm
+        return _rm._set_default_branch_gitcode(api_token, owner, repo, branch)
+
+    def token_login_status(self, token):
+        from src.domains.mgmt.user import repo_manager as _rm
+        return _rm._token_login_status_gitcode(token)
 
     def get_user_login(self, token: str) -> str:
         # D85 迁移修复：身份探测委托存量网络缝 repo_manager.get_user_gitcode_login

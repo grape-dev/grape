@@ -101,6 +101,25 @@ class TokenCapability(ABC):
 class RepoCapability(ABC):
     """仓库读写能力（建仓 / 协作者 / 仓库列举）。"""
 
+    #: Issue #5993 能力位：默认平台不具备归档读取/权限探针，适配器覆写方法并置 True。
+    supports_fetch_archive: bool = False
+    supports_permission_probe: bool = False
+
+    def fetch_archive(self, owner: str, repo: str, branch: str = "",
+                      token: str = "") -> dict:
+        """读取仓库指定分支归档（bytes）。默认显式 unsupported（fail-closed）。"""
+        return {"ok": False, "unsupported": True,
+                "error": f"该平台暂不支持来源归档读取: {self.provider_name}"}
+
+    def set_default_branch(self, api_token: str, owner: str, repo: str,
+                           branch: str) -> bool:
+        """把已存在分支设为仓库默认分支；默认平台不支持 → False（best-effort）。"""
+        return False
+
+    def token_login_status(self, token: str) -> dict:
+        """令牌有效性探针：{status, login}；默认平台不支持 → 0/空（保守 unknown）。"""
+        return {"status": 0, "login": ""}
+
     def create_repo(self, api_token: str, name: str, description: str = "",
                     private: bool = False, owner: str = "", path: str = "") -> dict:
         """D42/S62 端口：在 token 用户名下建仓，返回平台 repo dict。

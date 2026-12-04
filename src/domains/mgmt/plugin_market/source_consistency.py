@@ -183,20 +183,23 @@ def fetch_source_repo_snapshot(source_repo: str, branch: str = "",
     provider, owner, repo = parse_repo_key(repo_key)
     if not owner or not repo or "/" in repo:
         return {"ok": False, "error": f"无效的来源仓库标识: {source_repo!r}"}
-    if provider not in ("gitcode", "github"):
-        return {"ok": False, "error": f"来源仓库平台暂不支持: {provider}"}
+    from src.domains.mgmt.vcs import capabilities as _vcs_caps
+    if not _vcs_caps.can_fetch_archive(provider):
+        return {"ok": False, "unsupported": True,
+                "error": _vcs_caps.unsupported_message(provider)}
     try:
         token = _platform_repo_token(repo_key) if use_platform_credentials else ""
         declared_branch = (branch or "").strip()
-        if provider == "gitcode":
-            branch_used, head_sha, archive = _gitcode_snapshot(
-                owner, repo, declared_branch, token)
-        else:
-            branch_used, head_sha = _github_head(owner, repo, token, declared_branch)
-            archive = _download_github_archive(owner, repo, head_sha, token)
-        files = _archive_tree(archive)
-        return {"ok": True, "head_sha": head_sha, "default_branch": branch_used,
-                "files": files}
+        snapshot = _vcs_caps.fetch_archive(provider, owner, repo, declared_branch, token)
+        if not snapshot.get("ok"):
+            if snapshot.get("unsupported"):
+                return {"ok": False, "unsupported": True,
+                        "error": snapshot.get("error")
+                        or _vcs_caps.unsupported_message(provider)}
+            raise RuntimeError(snapshot.get("error") or "来源仓归档读取失败")
+        files = _archive_tree(snapshot.get("archive") or b"")
+        return {"ok": True, "head_sha": snapshot.get("head_sha", ""),
+                "default_branch": snapshot.get("branch", ""), "files": files}
     except Exception as e:
         return {"ok": False, "error": str(e)}
 
@@ -388,10 +391,16 @@ def evaluate_source_consistency(plugin_dir: str, manifest: dict,
                                          branch=base["source_branch"],
                                          use_platform_credentials=use_platform_credentials)
     if not snapshot.get("ok"):
-        base["warnings"].append(
-            f"无法读取来源仓 {base['source_repo']} HEAD（平台凭据不可用或仓库不可达）："
-            f"{snapshot.get('error', '')} —— 来源一致性未验证（unverified 降级，显式告警，"
-            f"不静默按通过处理）")
+        if snapshot.get("unsupported"):
+            base["warnings"].append(
+                f"{snapshot.get('error', '该平台暂不支持来源校验')} —— 来源一致性未验证"
+                f"（unverified 降级，显式告警，不静默按通过处理）")
+            base["unsupported"] = True
+        else:
+            base["warnings"].append(
+                f"无法读取来源仓 {base['source_repo']} HEAD（平台凭据不可用或仓库不可达）："
+                f"{snapshot.get('error', '')} —— 来源一致性未验证（unverified 降级，显式告警，"
+                f"不静默按通过处理）")
         return {**base, "status": "unverified"}
     base["head_sha"] = str(snapshot.get("head_sha") or "").strip()
     base["default_branch"] = str(snapshot.get("default_branch") or "")

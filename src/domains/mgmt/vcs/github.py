@@ -12,8 +12,29 @@ from .base import GenericVcsProvider, VCSProvider, _require_card
 class GitHubProvider(GenericVcsProvider):
     """GitHub 平台（D22：GenericVcsProvider 基座 + 存量委托覆盖，同 GitCode 说明）。"""
 
+    supports_fetch_archive = True
+    supports_permission_probe = True
+
     def __init__(self):
         super().__init__(_require_card("github"))
+
+    def fetch_archive(self, owner, repo, branch="", token=""):
+        """来源仓归档：head sha + zipball（不可变 ref，避免 TOCTOU）。"""
+        from src.domains.mgmt.plugin_market.source_consistency import (
+            _download_github_archive, _github_head)
+
+        branch_used, head_sha = _github_head(owner, repo, token, (branch or "").strip())
+        archive = _download_github_archive(owner, repo, head_sha, token)
+        return {"ok": True, "archive": archive, "head_sha": head_sha,
+                "branch": branch_used}
+
+    def set_default_branch(self, api_token, owner, repo, branch):
+        from src.domains.mgmt.user import repo_manager as _rm
+        return _rm._set_default_branch_github(api_token, owner, repo, branch)
+
+    def token_login_status(self, token):
+        from src.domains.mgmt.user import repo_manager as _rm
+        return _rm._token_login_status_github(token)
         # resolve_repo_token/fetch_owner_identity_token 走 GenericVcsProvider 基类：
         # 卡能力位 owner_identity_token_fallback=true（configs/platforms/github.json）
         # 派生回落语义，基类默认实现按 provider_name="github" 查 external_identities
