@@ -816,6 +816,9 @@ def global_bot_token_swap(provider: str, old_token: str, new_token: str):
                 continue  # 删旧失败 → 不建新，保留旧状态
 
         _wh_secret_value = _swap_secret
+        # Issue #5374 C1：落库为信封密文；写到上游 hook 的仍是明文（两处不可混用）
+        from src.domains.mgmt.user.db import _encode_webhook_secret as _enc_ws
+        _wh_secret_db = _enc_ws(_wh_secret_value)
         try:
             _new_hook_id = _vcs.setup_webhook(new_token, owner, repo_name, _wh_url,
                                               webhook_secret=_wh_secret_value)
@@ -833,7 +836,7 @@ def global_bot_token_swap(provider: str, old_token: str, new_token: str):
                     c.execute(
                         "UPDATE managed_repos SET webhook_id=?, bot_username=?, "
                         "webhook_secret=? WHERE repo_key=?",
-                        (str(_new_hook_id), new_bot_username, _wh_secret_value, repo_key),
+                        (str(_new_hook_id), new_bot_username, _wh_secret_db, repo_key),
                     )
                 else:
                     c.execute(

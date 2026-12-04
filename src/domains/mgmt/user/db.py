@@ -1643,6 +1643,9 @@ def add_managed_repo(repo_key: str, repo_owner: str, repo_name: str, webhook_id:
             f"grape_t_repo_credentials cred_type 越界（bot 级专属，禁 *_pat）: {_bad_ct}——"
             f"用户 PAT 请走 set_credential(user_id, '<p>_pat')；新增 bot 类型须改 "
             f"_CRED_COLS 并走契约评审")
+    # Issue #5374 C1：写侧加密在锁外做完（A7/CS7-02：密钥环与 AES 不进 db_lock）；
+    # 未传值时走「保留已存值」分支，existing[1] 已是密文，直通不二次加密。
+    _enc_secret_param = _encode_webhook_secret(webhook_secret) if webhook_secret else ""
     try:
         with db_lock:
             c = _mg_db.cursor()
@@ -1671,7 +1674,9 @@ def add_managed_repo(repo_key: str, repo_owner: str, repo_name: str, webhook_id:
                     # 未传 bot token → 保留已有 host_user_id（路径 B rebind / scene 变更等）
                     _final_host = _existing_host
                 # R14.12: webhook_secret 空串时保留已有值（防覆盖路径 B 密钥）
-                _final_secret = webhook_secret if webhook_secret else (existing[1] or "")
+                # Issue #5374 C1：本次传入的是明文 → 落库前加密；未传值保留已存值（不二次加密）
+                _final_secret = (_enc_secret_param if webhook_secret
+                                 else (existing[1] or ""))
                 # 仓库大厅重新托管不能清掉已有组织归属；只有显式传 org_id 才变更。
                 _final_org = org_id if org_id else str(existing[4] or "")
                 # S82：凭据列冻结——UPDATE 不再写 managed_repos 凭据列
@@ -1715,7 +1720,7 @@ def add_managed_repo(repo_key: str, repo_owner: str, repo_name: str, webhook_id:
                         "INSERT INTO managed_repos (repo_key, repo_owner, repo_name, full_name, webhook_id, dev_scene, bot_gitcode_token, gitcode_webhook_token, bot_username, github_webhook_token, bot_github_token, org_id, host_user_id, webhook_secret"
                         f"{', ' + ', '.join(_extra.keys()) if _extra else ''}) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?"
                         f"{', ' + ', '.join(['?'] * len(_extra)) if _extra else ''})",
-                        (repo_key, repo_owner, repo_name, full_name, webhook_id, dev_scene or "", "", "", bot_username, "", "", org_id, host_user_id, webhook_secret, *(_extra.values())))
+                        (repo_key, repo_owner, repo_name, full_name, webhook_id, dev_scene or "", "", "", bot_username, "", "", org_id, host_user_id, _enc_secret_param, *(_extra.values())))
                 except Exception:
                     # 列不存在时降级——同上，webhook_secret 未写入
                     _final_secret = _secret_before
@@ -1764,7 +1769,11 @@ def add_managed_repo(repo_key: str, repo_owner: str, repo_name: str, webhook_id:
         # C3 补口（CS8-05）＋ CS7-02：密钥值真的变了才留痕（复用同值不刷链），
         # 且必须落在 db_lock 临界区之外——`log_audit` 自己要拿锁 + 算哈希链 + 重试，
         # 放在锁内会把全局临界区拉长（与同文件 clear/set 的锁外审计口径一致）。
-        _audit_managed_secret_change(repo_key, _secret_before, _final_secret)
+        # C1：前后值都是密文信封（nonce 随机），必须解密成明文再比，
+        # 否则「复用同值」每次都会被判成变更、白刷一条链（CS8-05 语义）。
+        _secret_before_plain = _decode_webhook_secret(_secret_before)
+        _secret_after_plain = webhook_secret or _secret_before_plain
+        _audit_managed_secret_change(repo_key, _secret_before_plain, _secret_after_plain)
         return True
     except Exception as e:
         # S74/D49 响亮失败：SQL/凭据写入硬失败一律 raise（原静默 return False
@@ -3026,15 +3035,18 @@ def set_managed_repo_webhook_secret(repo_key: str, secret: str, actor_user_id=""
     repo_key = to_repo_key(repo_key)
     if not repo_key or not secret:
         return False
+    # Issue #5374 C1：落库为信封密文；回读比对先解密再比明文（不用 rowcount——
+    # SQLite 报「匹配行数」、MySQL 报「实际改变行数」，跨方言结论相反）。
+    _enc_secret = _encode_webhook_secret(secret)
     try:
         with db_lock:
             c = _mg_db.cursor()
             c.execute("UPDATE managed_repos SET webhook_secret=? WHERE repo_key=?",
-                      (secret, repo_key))
+                      (_enc_secret, repo_key))
             c.execute("SELECT webhook_secret FROM managed_repos WHERE repo_key=?", (repo_key,))
             row = c.fetchone()
             _mg_db.commit()
-        ok = bool(row and str(row[0] or "") == str(secret))
+        ok = bool(row and _decode_webhook_secret(str(row[0] or "")) == str(secret))
         _audit_webhook_secret_write("webhook.rebuild", repo_key, "secret_written", ok,
                                     actor_user_id=actor_user_id)
         return ok
@@ -3054,6 +3066,7 @@ def get_webhook_secret(repo_key: str) -> str:
     repo_key = to_repo_key(repo_key)
     if not repo_key:
         return ""
+    _raw_ws = ""
     try:
         with db_lock:
             c = _mg_db.cursor()
@@ -3063,10 +3076,11 @@ def get_webhook_secret(repo_key: str) -> str:
             )
             row = c.fetchone()
             if row and row[0]:
-                return row[0]
+                # Issue #5374 C1：锁内只取快照，解密放锁外（A7/CS7-02）
+                _raw_ws = row[0]
     except Exception as e:
         log.warning(f"get_webhook_secret: query managed_repos failed: {e}")
-    return ""
+    return _decode_webhook_secret(_raw_ws)
 
 def get_webhook_verify_token(repo_key: str) -> str:
     """R20.12.1: 获取 webhook 验证用的 token/password。不走 TokenResolver，独立查询。
@@ -3080,15 +3094,21 @@ def get_webhook_verify_token(repo_key: str) -> str:
     if not repo_key:
         return ""
     # 1. 查 webhook_secret（路径 B 随机密钥，优先）
+    _raw_ws = ""
     try:
         with db_lock:
             c = _mg_db.cursor()
             c.execute("SELECT webhook_secret FROM managed_repos WHERE repo_key=? LIMIT 1", (repo_key,))
             row = c.fetchone()
             if row and row[0]:
-                return row[0]
+                _raw_ws = row[0]
     except Exception as e:
         log.warning(f"get_webhook_verify_token: query webhook_secret failed: {e}")
+    # Issue #5374 C1：锁外解密；解不开按未配置 → 继续回落平台列
+    if _raw_ws:
+        _dec_ws = _decode_webhook_secret(_raw_ws)
+        if _dec_ws:
+            return _dec_ws
     # 2. 查 webhook_token_field（路径 A bot token 写入的 webhook password）
     _is_github = repo_key.startswith("github:")
     _wt_field = "github_webhook_token" if _is_github else "gitcode_webhook_token"
@@ -3649,77 +3669,90 @@ def get_webhook_token_by_repo(full_name: str, provider: str = "") -> str:
     扫雷⑦（中危④）：provider 给定时精确平台行单查（gitcode:/github:/gitee:…），
     跨平台同名仓不互串预期 token；secret 列 → 平台 token 列（gitcode/github）→
     grape_t_repo_credentials('webhook') 逐级回落，全链只碰本平台 repo_key。
+
+    Issue #5374 C1 / A7：锁内**只取快照并决定来源**，解密与 rc 回落一律在锁外做
+    （密钥环加载与 AES 不在全局 db_lock 临界区内完成）。
     """
     from src.kernel.repo_key import to_repo_key
+    _kind, _raw, _rc_key = "", "", ""
     with db_lock:
         c = _mg_db.cursor()
         if provider:
             _pk = to_repo_key(full_name, provider=provider)
+            _rc_key = _pk
             try:
                 c.execute("SELECT webhook_secret FROM managed_repos WHERE repo_key=? LIMIT 1", (_pk,))
                 row = c.fetchone()
             except Exception:
                 row = None
             if row and row[0]:
-                return row[0]
-            # 2026-11-13 if/else 收口：平台 webhook token 存量列经卡能力位
-            # webhook_token_field 派生（空=无列平台，gitee/gitlab F4 终态）——
-            # 消除 `provider in (gitcode,github)` 二元枚举与列名映射硬编码；
-            # 有列平台（gitcode/github 派生列名）行为不变。
-            try:
-                from src.domains.runtime.public import get_platform_card
-                _wt_col = (getattr(get_platform_card(provider), "webhook_token_field", "") or "") \
-                    if provider else ""
-                if _wt_col:
-                    c.execute(
-                        f"SELECT {_wt_col} FROM managed_repos "
-                        "WHERE repo_key=? LIMIT 1", (_pk,))
-                    row = c.fetchone()
-                    if row and row[0]:
-                        return _decrypt_repo_secret(row[0])
-            except Exception:
-                pass
-            return get_repo_credential_value(_pk, "webhook")
+                _kind, _raw = "secret", row[0]
+            else:
+                # 2026-11-13 if/else 收口：平台 webhook token 存量列经卡能力位
+                # webhook_token_field 派生（空=无列平台，gitee/gitlab F4 终态）——
+                # 消除 `provider in (gitcode,github)` 二元枚举与列名映射硬编码；
+                # 有列平台（gitcode/github 派生列名）行为不变。
+                try:
+                    from src.domains.runtime.public import get_platform_card
+                    _wt_col = (getattr(get_platform_card(provider), "webhook_token_field", "") or "") \
+                        if provider else ""
+                    if _wt_col:
+                        c.execute(
+                            f"SELECT {_wt_col} FROM managed_repos "
+                            "WHERE repo_key=? LIMIT 1", (_pk,))
+                        row = c.fetchone()
+                        if row and row[0]:
+                            _kind, _raw = "column", row[0]
+                except Exception:
+                    pass
+                if not _kind:
+                    _kind = "rc"
         # 同时查 gitcode: 和 github: 前缀
-        gc_key = to_repo_key(full_name)  # 默认 gitcode:
-        gh_key = to_repo_key(full_name, provider="github")
-        try:
-            c.execute(
-                "SELECT webhook_secret, gitcode_webhook_token, github_webhook_token FROM managed_repos WHERE repo_key IN (?, ?) ORDER BY webhook_secret DESC LIMIT 1",
-                (gc_key, gh_key)
-            )
-            row = c.fetchone()
-        except Exception:
-            # 列不存在时降级（兼容未迁移的库）
-            c.execute(
-                "SELECT gitcode_webhook_token, github_webhook_token FROM managed_repos WHERE repo_key IN (?, ?) ORDER BY gitcode_webhook_token DESC LIMIT 1",
-                (gc_key, gh_key)
-            )
-            row = c.fetchone()
+        else:
+            gc_key = to_repo_key(full_name)  # 默认 gitcode:
+            gh_key = to_repo_key(full_name, provider="github")
+            _rc_key = gc_key
+            _cols = 3
+            try:
+                c.execute(
+                    "SELECT webhook_secret, gitcode_webhook_token, github_webhook_token FROM managed_repos WHERE repo_key IN (?, ?) ORDER BY webhook_secret DESC LIMIT 1",
+                    (gc_key, gh_key)
+                )
+                row = c.fetchone()
+            except Exception:
+                # 列不存在时降级（兼容未迁移的库）
+                c.execute(
+                    "SELECT gitcode_webhook_token, github_webhook_token FROM managed_repos WHERE repo_key IN (?, ?) ORDER BY gitcode_webhook_token DESC LIMIT 1",
+                    (gc_key, gh_key)
+                )
+                row = c.fetchone()
+                _cols = 2
             if not row:
                 # S85/D60②：列冻结补漏——S82 后新仓凭据只在 rc
-                _rc_w = get_repo_credential_value(gc_key, "webhook")  # D99 归一（平台由 repo_key 承载）
-                if _rc_w:
-                    return _rc_w
-                return ""
-            # N3：列值通道加密，读侧解密
-            return _decrypt_repo_secret(row[1] or row[0] or "")
-        if not row:
-            # S85/D60②：列冻结补漏（gitcode/github 侧）——S82 后新仓凭据只在 rc
-            _rc_w = get_repo_credential_value(gc_key, "webhook")  # D99 归一
-            if _rc_w:
-                return _rc_w
-            return ""
-        # 优先 webhook_secret（路径 B），fallback 到 webhook_token（路径 A）
-        webhook_secret = row[0] or ""
-        if webhook_secret:
-            return webhook_secret
-        # GitHub 仓库有 github_webhook_token，GitCode 有 gitcode_webhook_token
+                _kind = "rc"
+            elif _cols == 3:
+                # 优先 webhook_secret（路径 B），fallback 到 webhook_token（路径 A）
+                if row[0]:
+                    _kind, _raw = "secret", row[0]
+                else:
+                    _kind, _raw = "column", (row[2] or row[1] or "")
+            else:
+                _kind, _raw = "column", (row[1] or row[0] or "")
+    # ===== 锁外：解密 / rc 回落 =====
+    if _kind == "secret":
+        # Issue #5374 C1：读侧解密（历史明文原样返回；解不开按未配置 → 回落 rc）
+        _dec = _decode_webhook_secret(_raw)
+        if _dec:
+            return _dec
+        return get_repo_credential_value(_rc_key, "webhook") or ""
+    if _kind == "column":
         # N3：列值通道加密，读侧解密；空值时 S85 列冻结补漏——rc 回落
-        _tok = _decrypt_repo_secret(row[2] or row[1] or "")
-        if not _tok:
-            _tok = get_repo_credential_value(gc_key, "webhook")  # D99 归一
-        return _tok
+        _tok = _decrypt_repo_secret(_raw)
+        if _tok:
+            return _tok
+        return get_repo_credential_value(_rc_key, "webhook") or ""
+    return get_repo_credential_value(_rc_key, "webhook") or ""
+
 
 class RepoPrecheckError(RuntimeError):
     """解绑前置检查（存在性校验）读库失败：可重试，不能折叠成 404「仓库未找到」。"""
@@ -6859,10 +6892,15 @@ def get_webhook_secret_by_repo_key_any(full_name: str, provider: str = "") -> st
         with _uow() as session:
             if _rk:
                 # 串仓隔离：精确 repo_key 单查（不遍历其他平台行）
-                return _mrr.get_webhook_secret(session, _rk) or ""
+                # Issue #5374 C1：kernel 层只做列映射（不引 domains 依赖），域内解密
+                _d_ws = _decode_webhook_secret(_mrr.get_webhook_secret(session, _rk) or "")
+                if _d_ws:
+                    return _d_ws
+                return ""
             for d in _mrr.find_by_full_name_any_provider(session, full_name):
-                if d.webhook_secret:
-                    return d.webhook_secret
+                _d_ws = _decode_webhook_secret(d.webhook_secret or "")
+                if _d_ws:
+                    return _d_ws
     except Exception as e:
         log.warning(f"get_webhook_secret_by_repo_key_any ORM failed: {e}")
     return ""
@@ -6927,6 +6965,34 @@ def _encrypt_repo_secret(plaintext: str) -> str:
         return plaintext
     from src.domains.mgmt.auth.credential_crypto import encrypt
     return encrypt(plaintext)
+
+
+def _encode_webhook_secret(plain: str) -> str:
+    """Issue #5374 C1：`managed_repos.webhook_secret` **写侧**信封加密（空串直通）。
+
+    该列在本单被升格为验签单一事实源（直接参与 `X-Hub-Signature-256`），属可逆凭据
+    材料；同表平台 token 列早已走 `_encrypt_repo_secret`（N3 信封）。所有写入点
+    （add_managed_repo / set_managed_repo_webhook_secret / 全局换发）必须经本函数。
+    """
+    return _encrypt_repo_secret(plain or "")
+
+
+def _decode_webhook_secret(raw: str) -> str:
+    """Issue #5374 C1：`managed_repos.webhook_secret` **读侧**解密。
+
+    - 空串直通；无冒号即历史明文（`token_urlsafe(32)` 字符集不含冒号，信封必含两个），
+      因此**存量零迁移**可读；
+    - 解密失败（缺 kid / 坏信封）**fail-closed 返回空串**并告警，绝不把密文交给 HMAC：
+      那会让该仓投递全量 403 且日志里看不出原因。调用方据此按「未配置」回落。
+    """
+    if not raw:
+        return ""
+    try:
+        return _decrypt_repo_secret(raw)
+    except Exception as e:  # noqa: BLE001 - 验签读路径不得因密钥环问题抛错
+        log.warning(f"webhook_secret: decrypt failed, treated as unset "
+                    f"(kid missing or envelope broken): {type(e).__name__}")
+        return ""
 
 
 def _clear_repo_path_b_identity(rk: str):

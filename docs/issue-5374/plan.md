@@ -237,9 +237,32 @@ S1/S2 的候选顺序以 DB 读取函数打桩验证，生产库分布（86/69/6
 | S1（Suggestion） | `verify_github_webhook_ping` 布尔兼容层已无生产调用方 | 删除（测试改用三态 probe） | `test_s14_repair_host_uses_tri_state_probe` 仍锁 repair 侧 |
 | S2（Suggestion） | `_hook_missing_error` 用 `"404" in 文本` 兜底，5xx 报文里的 404 会误判成「hook 已删除」→ 双 hook | 只认结构化 `status_code == 404` | `test_s15_hook_missing_only_accepts_structured_404` |
 
-已确认「不适合在本单内解决」的两项：C1（`webhook_secret` 明文落库，存量列历史口径，
-需统一加解密 + 读侧迁移，单列）与 R4（path A 的 B→A 迁移仓缺少「清 secret + 按方言
-token 重建」自愈通道，需维护者拍板是否本期覆盖）。
+原「单列」的两项现处理如下：**C1 已在本单内落修**（见下节，零迁移、只动本单引入的
+读写点）；R4（path A 的 B→A 迁移仓缺少「清 secret + 按方言 token 重建」自愈通道）
+仍待维护者拍板是否本期覆盖。
+
+## C1 落修：`webhook_secret` 信封加密（原 Issue #5972）
+
+本单把该列升格为验签单一事实源后，它直接参与 `X-Hub-Signature-256`，属可逆凭据材料，
+而写侧仍是明文（库读权限即可伪造该仓投递）。
+
+| 方向 | 位置 | 处理 |
+|---|---|---|
+| 写 | `add_managed_repo`（UPDATE / INSERT） | 本次传入的明文过 `_encode_webhook_secret`；未传值的「保留已存值」分支是密文直通，不二次加密 |
+| 写 | `set_managed_repo_webhook_secret` | 落库前加密；回读比对**先解密再比明文**（不用 `rowcount`：SQLite 报匹配行数、MySQL 报实际改变行数） |
+| 写 | `config_store.global_bot_token_swap` | 写上游 hook 用明文 `_wh_secret_value`，写库用 `_wh_secret_db`（两处不可混用） |
+| 读 | `get_webhook_secret` / `get_webhook_verify_token` / `get_webhook_token_by_repo`（provider 精确 + 无 provider 两分支）/ `get_webhook_secret_by_repo_key_any` | 锁内只取快照并决定来源，**解密与 rc 回落一律在 `db_lock` 外**（A7/CS7-02） |
+| 读 | `mgmt_local.get_repo_webhook_config`（runtime 验签真正用的契约） | `webhook_secret` 与平台列同口径解密；失败置空 → 回落平台列 / rc |
+
+兼容与失败方向：`token_urlsafe` 字符集不含冒号、信封必含两个 → **无冒号即历史明文，
+零迁移可读**；解密失败（缺 kid / 坏信封）**fail-closed 返回空串**并告警（不含值），
+绝不把密文当 HMAC 密钥（那会让该仓投递全量 403 且无线索）。审计的「值是否变化」判据
+同步改为**解密后比明文**，否则每次复用都会因 nonce 不同白刷一条 `webhook.rebuild`。
+
+用例：`tests/mgmt/test_issue_5374_c1_secret_encryption.py`（7 条，真库 sqlite：信封形态、
+不二次加密、set 回读、存量明文、缺 kid fail-closed、六读点一致、换发须加密后落库）。
+既有 `test_github_webhook_owner_token.py::...submitter_token_not_global_bot` 的
+「落库值与 hook 上一致」改为「库里是密文 + 解密后一致」（语义不变，观测点随数据形态迁移）。
 
 ## 复审整改（第 6/7 轮：审计覆盖面、数值五源、前端 i18n）
 

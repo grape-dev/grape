@@ -187,7 +187,16 @@ class MgmtServiceLocal(MgmtService):
                 except Exception as _e:  # noqa: BLE001 - 解密失败不得炸验签读路径
                     log.warning(f"webhook platform column decrypt failed ({repo_key}): {_e}")
                     platform_col = ""
+            # Issue #5374 C1：secret 列落库为信封密文（存量明文无冒号原样返回），
+            # 验签前必须解密；解不开按未配置 → 回落平台列 / rc，绝不拿密文验签。
             webhook_secret = str(data.get("webhook_secret") or "")
+            if webhook_secret:
+                try:
+                    from src.domains.mgmt.public import _decrypt_repo_secret as _dec_ws
+                    webhook_secret = str(_dec_ws(webhook_secret) or "")
+                except Exception as _e:  # noqa: BLE001 - 验签读路径不得因密钥环问题抛错
+                    log.warning(f"webhook_secret decrypt failed ({repo_key}): {type(_e).__name__}")
+                    webhook_secret = ""
             if webhook_secret:
                 webhook_token = webhook_secret
                 webhook_secret_source = "webhook_secret"

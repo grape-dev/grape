@@ -328,7 +328,12 @@ class TestCreateEntryBehavior:
         assert row is not None, "托管成功必须落 managed_repos"
         assert row[0] == 4787
         assert row[1] == "", f"github_webhook_token 列应写空串（验签走 secret），实际 {row[1]!r}"
-        assert row[2] == secret, "落库 webhook_secret 必须与写到 hook 上的一致"
+        # Issue #5374 C1：该列改为信封密文，语义（库内与 hook 上同值）不变——
+        # 断言改为「库里是密文，解密后等于写到 hook 的明文」。
+        from src.domains.mgmt.user.db import _decode_webhook_secret
+        assert row[2] and row[2].count(":") == 2, f"落库必须是密文信封：{row[2]!r}"
+        assert _decode_webhook_secret(row[2]) == secret, \
+            "解密后必须与写到 hook 上的一致"
 
         self._clean()
 
