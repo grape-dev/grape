@@ -1328,8 +1328,10 @@ function doSend() {
         : '',
     video_data: vid || '',
   }
-  // Issue #5462：始终显式携带 plugins（空数组=本条不携带），后端据此区分「取默认/本条为空」
-  if (showPlugins && selectedPlugins.value.length) submitBody.plugins = selectedPlugins.value.slice()
+  // Issue #5462：始终显式携带 plugins（空数组=本条不携带），后端据此区分「取默认/本条为空」。
+  // CS2-05（PR #2871 双轨第 24 轮）：不得加 length 守卫——用户取消全部插件后省略键会被
+  // 后端按 None 回退会话默认，「本条显式为空」被静默反转；#5462 验收「不勾=仅本条」。
+  if (showPlugins) submitBody.plugins = selectedPlugins.value.slice()
   G.API.post('/chat/submit', submitBody, hasMedia ? 120000 : undefined)
     .then(function (r) {
       const cid = r.conversation_id || convId

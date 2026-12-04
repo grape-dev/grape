@@ -74,12 +74,17 @@ check('i18n：降级提示与来源徽标词条进入 zh/en 双包', function ()
   });
 });
 
-check('submitBody.plugins 保持现状（选定插件随会话提交，不做对话级记忆）', function () {
+check('submitBody.plugins 显式提交语义（#5462：空数组=本条显式不携带）', function () {
   assert.ok(
-    /if \(showPlugins && selectedPlugins\.value\.length\)\s*submitBody\.plugins = selectedPlugins\.value\.slice\(\)/.test(
+    /if \(showPlugins\)\s*submitBody\.plugins = selectedPlugins\.value\.slice\(\)/.test(
       CHAT
     ),
-    '插件随会话提交语义不得改动（#3395 增加 showPlugins 开关守卫）'
+    '插件选择器开启时必须始终携带 plugins 数组（空数组=本条不携带，后端区分 None/[]）；' +
+      '不得加 length 守卫（CS2-05：空选省略键会回退会话默认，静默反转本条语义）'
+  );
+  assert.ok(
+    !/if \(showPlugins && selectedPlugins\.value\.length\)/.test(CHAT),
+    'length 守卫形态是 CS2-05 回归，必须移除'
   );
 });
 
