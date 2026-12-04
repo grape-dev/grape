@@ -5,6 +5,10 @@ Issue #4972 固化的可复现降级路径。适用于 coding 预设/复用 work
 
 ## 0. 判定
 
+> 适用范围：本节描述 **#2245 默认路径**（仅按 errno 实写探测判定，`prefer_session=False`）。
+> 预置/复用 worktree 的 gitdir 位于共享 `codebase` 时走 §1.1 的**按位置触发**路径，
+> 不依赖本节探测结果（进程可写但会话沙箱只读的误判场景由 §1.1 兜底）。
+
 - 自动判定入口：`repogit.ensure_worktree_git_writable(repo_key, wt_dir)`。
 - 只读判据为 errno（`EROFS` / `EACCES` / `EPERM`）实写探测，**不依据 git stderr 文案**；
   同时探测目标 gitdir 与共享 common dir（linked worktree 的 objects/refs 可能单独只读）。
@@ -35,6 +39,19 @@ errno 写探测（同 uid/挂载命名空间）仍可能看见可写，仅凭探
 - 时机：迁移放在分叉自愈（`refs/grape-preserved/*` 落盘）**之后**，并把 preserved refs
   一并同步进会话 gitdir；自愈失败（fail-closed 阻断）时不迁移，保持原树不动。
 - 新建 worktree 仍走 native admin dir（创建时可写），下一次复用即迁出共享卷。
+- **迁移失败可观测**（#6014 复审）：迁移失败不再只写日志——`ensure_worktree_git_writable`
+  在 status 透出 `preset_gitdir_relocation_failed` / `preset_gitdir_relocation_error` 与
+  降级 hint；复用入口把失败原因写入工作区标记，`inject_git_write_context` 据此注入
+  `GRAPE_GIT_PRESET_RELOCATE_FAILED=true` / `GRAPE_GIT_PRESET_RELOCATE_ERROR=<reason>`
+  并追加会话提示（进程探测可写也会提示会话侧仍可能 Read-only），随后回落到既有探测/降级。
+
+#### 1.1.1 复验记录（#6014）
+
+| 仓库 | 复验方式 | 结论 |
+|------|----------|------|
+| 本仓（`grape-dev/grape`）单测 | `tests/runtime/test_issue_6014_preset_gitdir.py`（复用迁移、失败分支、preserved refs 同步） | 通过 |
+| `CloudDeveloperDepartment/job-environment` | 需人工复验 | 待补：预置 worktree 复用后 `fetch/commit` 是否仍 Read-only |
+| `u014005316/campus` | 需人工复验 | 待补：同上 |
 
 ## 2. 迁移不可用 → 受控可写目录克隆
 
