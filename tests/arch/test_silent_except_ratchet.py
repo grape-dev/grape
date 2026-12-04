@@ -115,7 +115,6 @@ EXEMPT_FILES: dict = {
     # 台账失败不得改变 404/403 契约），故合并为 3。
     ('api/git_repo_api.py', 'except Exception:'): 3,
     # 方言/host 卡查询回退（映射表为数据非分支）
-    ('domains/mgmt/user/repo_manager.py', 'except Exception:'): 3,
     # webhook_path/平台名单/bot_username 卡回退
     ('domains/mgmt/auth/providers.py', 'except Exception:'): 1,
     # 邮箱端点卡回退
@@ -334,7 +333,6 @@ EXEMPT_FILES: dict = {
     ('domains/runtime/engine/cloud_worker.py', 'except (Exception, asyncio.CancelledError):'): 2,
     # QA G-6（PR #1847）：泄漏看护 add / 批末 kill / 看护超时三处已改为 log.debug 留痕，
     # 该形态登记数随之 18 → 16（不得整体上调基线抵消，只按下调收口）
-    ('domains/runtime/engine/cloud_worker.py', 'except Exception:'): 16,
     ('domains/runtime/engine/cloud_worker.py', 'except asyncio.CancelledError:'): 1,
     ('domains/runtime/engine/cloud_worker.py', 'except asyncio.TimeoutError:'): 1,
 
