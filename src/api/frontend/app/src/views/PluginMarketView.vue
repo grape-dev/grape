@@ -224,11 +224,11 @@
     </div>
 
     <!-- ═══ 插件详情抽屉（右侧 overlay；就地概览/凭据/参数配置）═══ -->
-    <Teleport to="body">
-      <Transition name="pm-drawer">
-        <div v-if="detailOpen" class="pm__drawer-mask" @click.self="closeDetail">
-          <div class="pm__drawer" role="dialog" aria-modal="true">
-            <button class="pm__drawer-close" :title="td('close')" @click="closeDetail">✕</button>
+<!-- 插件详情：与技能同构的整页布局 -->
+<div v-if="detailOpen" class="pm-detail-page">
+      <button class="skd-back pm-detail-back" @click="closeDetail">← {{ td('close') }}</button>
+      <div class="pm-detail-inner" role="dialog">
+        <button class="pm__drawer-close pm-detail-close" :title="td('close')" @click="closeDetail">✕</button>
             <div v-if="detailLoading" class="pm__loading">{{ tp('loading') }}</div>
             <div v-else-if="!detail" class="pm__loading">—</div>
             <div v-else class="det">
@@ -544,11 +544,9 @@
             </table>
           </div>
         </div>
-            </div>
-          </div>
-        </div>
-      </Transition>
-    </Teleport>
+      </div>
+    </div>
+    </div>
 
     <!-- ═══ 上传插件弹窗（L0 门禁先行 + 结构化错误清单）═══ -->
     <AGModal :open="showUpload" :title="tp('upload.title')" @close="showUpload = false">
