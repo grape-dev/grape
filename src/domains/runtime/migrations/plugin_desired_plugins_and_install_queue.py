@@ -47,7 +47,7 @@ VERSION = "202612040001"
 
 def _ensure_desired_plugins_and_queue() -> None:
     from src.api import db_setup as ds
-    from src.domains.runtime.schema_ddl import _PLUGIN_INSTALL_REQUESTS_DDL
+    from src.domains.runtime.schema_ddl import _GRAPE_T_PLUGIN_INSTALL_REQUESTS_DDL as _PLUGIN_INSTALL_REQUESTS_DDL
     from src.kernel.config import log
     from src.kernel.owner_db import db_pair
 
