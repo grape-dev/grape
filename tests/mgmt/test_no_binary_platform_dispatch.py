@@ -31,6 +31,9 @@ SRC = ROOT / "src"
 FRONTEND_ALLOW = {
     "src/api/frontend/shell/js/platform-icons.js": {"1", "2", "3", "4"},   # 平台目录真源（host/name/color/icon）
     "src/api/frontend/app/src/lib/repo-provider.js": {"1", "2"},           # 注释里记录历史写法
+    # reauth 登录入口表 = 平台目录真源（当前只有 OAuth 登录的两个平台有入口；
+    # 展示名已改走 platformLabel，不再持有平台中文名）
+    "src/api/frontend/shell/js/api.js": {"4"},
 }
 
 FRONTEND_RULES = [

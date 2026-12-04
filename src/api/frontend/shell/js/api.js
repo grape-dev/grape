@@ -134,11 +134,10 @@ const API = (() => {
   var _REAUTH_MARK_KEY = 'grape_reauth_redirect';
   var _REAUTH_MARK_TTL_MS = 60 * 1000;
   var _REAUTH_PROVIDER_PATHS = {gitcode: '/auth/login/gitcode', github: '/auth/login/github'};
-  var _REAUTH_PROVIDER_LABELS = {gitcode: 'GitCode', github: 'GitHub'};
   var _REAUTH_NOTICE_ID = 'oauthReauthNotice';
 
   function _reauthProviderLabel(provider) {
-    return _REAUTH_PROVIDER_LABELS[provider] || provider;
+    return (typeof window.platformLabel === 'function' && window.platformLabel(provider)) || provider;
   }
 
   // provider 归一化：只认 gitcode/github；缺失（旧后端无 provider 字段）→ 回退 GitCode；

@@ -316,6 +316,8 @@
 // 字符串模板 → SFC 选项式直译）。18 个功能点全量保留（见
 // docs todo/2026-11-13-sandbox-frontend-feature-points.md）。
 // 文案沿用原 isZh 双语内联形态（不走 locale key，避免 i18n 依赖）。
+import { repoKeyOf } from '../lib/repo-provider.js'
+
 const G = globalThis
 
 export default {
@@ -544,7 +546,7 @@ export default {
         }
       }
       if (!r) return ''
-      return r.repoKey || r.repo_key || (r.fullName ? 'gitcode:' + r.fullName : '')
+      return r.repoKey || repoKeyOf(r)
     },
     openCreateProvider() {
       this.editingProvider = null
