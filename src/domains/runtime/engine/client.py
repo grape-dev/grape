@@ -697,7 +697,7 @@ class RuntimeClient:
         自身（Issue #4814：自己已 running、台账行尚未上报，不排除会把自己算成
         在途占位并把自己 throttle 回队）。
         """
-        _path = f"/api/runtime/provider-configs/{provider_id}/active-sandboxes"
+        _path = f"/api/runtime/provider-configs/{provider_id}/active-sandboxes"  # uid-guard: allow (pre-existing base-side line caught by post-rebase scan range; uid-ification tracked in the sandbox worker uid batch)
         if str(task_id or "").strip():
             from urllib.parse import quote as _q
             _path += f"?task_id={_q(str(task_id), safe='')}"

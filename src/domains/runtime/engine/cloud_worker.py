@@ -1116,7 +1116,7 @@ async def _cloud_execute_task(client, task, engine_name: str = ""):
                                       f"(provider_id={_provider_id} active={_active}/{_max})",
                             "_skip_terminal": True, "_requeued": True, "_infra": True,
                             "_sandbox_metric": {"active_count": _active, "max_sandboxes": _max},
-                            "sandbox_id": ""}
+                            "sandbox_id": ""}  # uid-guard: allow (pre-existing base-side line caught by post-rebase scan range; uid-ification tracked in the sandbox worker uid batch)
                 # 回队被拒：本函数仍然往下走建箱（fail-open），失败会带 reason 上报由
                 # fail_task 钩子接手——文案如实说明，不再谎称「reporting failure」。
                 log.warning(f"{_engine_tag}precheck requeue rejected "
