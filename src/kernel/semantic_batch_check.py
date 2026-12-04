@@ -40,7 +40,9 @@ analysis-qa 的 classify 草案会把「分类错误」样本以同等置信点�
   ``summary`` 则原样保留，强弱摘要写入 ``evidence_strength_summary``。
 
 状态口径：strong 点名维持 ``wrong``；weak 点名默认 ``pending_review``（「待复核」），
-不再直接判 wrong。非点名样本原状态保持不变，不进入 review_priority。
+不再直接判 wrong。非点名样本原状态保持不变，不进入 review_priority。重复
+``sample_id`` 的条目复用首条分类与状态，计数/分组只记一次，保证 ``per_sample``
+单条标注与 ``evidence_strength_summary``/``review_priority_groups`` 同口径。
 """
 from __future__ import annotations
 
@@ -260,7 +262,8 @@ def annotate_semantic_batch_check(draft: dict) -> dict:
     counts = {EVIDENCE_STRONG: 0, EVIDENCE_WEAK: 0}
     groups: dict[str, list] = {EVIDENCE_STRONG: [], EVIDENCE_WEAK: []}
     pending: list = []
-    seen_keys: set = set()
+    #: 每个 sample 标识首次分类结果，重复项复用以保证单条标注与汇总同口径。
+    first_classified: dict = {}
 
     for index, entry in enumerate(samples):
         if not isinstance(entry, dict):
@@ -271,7 +274,13 @@ def annotate_semantic_batch_check(draft: dict) -> dict:
             continue
 
         key = _sample_key(entry, index)
-        strength, ref, ref_kind = _classify(entry)
+        is_new = key not in first_classified
+        if is_new:
+            strength, ref, ref_kind = _classify(entry)
+            first_classified[key] = (strength, ref, ref_kind)
+        else:
+            # 重复 sample_id：复用首条分类，避免同一样本单条状态与汇总/优先级冲突。
+            strength, ref, ref_kind = first_classified[key]
         entry["evidence_strength"] = strength
         entry["evidence_ref"] = ref
         entry["evidence_ref_kind"] = ref_kind
@@ -279,10 +288,9 @@ def annotate_semantic_batch_check(draft: dict) -> dict:
         entry["status"] = (
             STATUS_WRONG if strength == EVIDENCE_STRONG else STATUS_PENDING_REVIEW
         )
-        if key in seen_keys:
-            # 重复 sample_id：只保留首条进入计数与复核优先级，避免重复点名。
+        if not is_new:
+            # 已计入计数与复核优先级，跳过重复计数。
             continue
-        seen_keys.add(key)
         counts[strength] += 1
         if strength == EVIDENCE_STRONG:
             groups[EVIDENCE_STRONG].append(key)

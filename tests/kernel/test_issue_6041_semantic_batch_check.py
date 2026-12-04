@@ -280,6 +280,13 @@ def test_duplicate_sample_id_deduped_in_review_priority():
     assert sum(counts.values()) == len(out["review_priority"])
     assert out["notes"]["evidence_strength_counts"] == counts
 
+    # per_sample 中重复项必须复用首条分类，单条状态与 summary/priority 同口径。
+    dup_entries = [s for s in out["per_sample"] if s["sample_id"] == "dup"]
+    assert len(dup_entries) == 2
+    assert {s["evidence_strength"] for s in dup_entries} == {EVIDENCE_STRONG}
+    assert {s["status"] for s in dup_entries} == {STATUS_WRONG}
+    assert out["review_priority_groups"][EVIDENCE_STRONG] == ["dup"]
+
 
 def test_rejects_non_dict_draft():
     with pytest.raises(TypeError):
