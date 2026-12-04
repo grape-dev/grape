@@ -123,6 +123,8 @@ def test_unbound_port_degrades_and_allows_push(monkeypatch, rec_warn):
     assert lease["reason"] == "guard_unverified_degraded"
     assert lease["port"] == "pipeline"
     assert "guard_unverified_degraded" in lease["message"]
+    assert f"repo_key={REPO_KEY}" in lease["message"]
+    assert f"branch={BRANCH}" in lease["message"]
     joined = "\n".join(rec_warn.warnings)
     assert "guard_unverified_degraded" in joined
     assert REPO_KEY in joined and BRANCH in joined
@@ -169,6 +171,27 @@ def test_unbound_port_auto_bind_retry_succeeds(monkeypatch):
     assert calls, "must assemble ports before retrying"
     assert lease["ok"] is True
     assert lease.get("degraded") is not True
+
+
+def test_retry_real_failure_is_not_downgraded(monkeypatch, rec_warn):
+    """装配成功后重试抛出非 PortNotBound 真实故障 → 必须上抛，不得降级放行。"""
+    monkeypatch.delenv(bg.UNVERIFIED_ALLOW_ENV, raising=False)
+    fake = _arm_unbound_port(monkeypatch)
+    state = {"failed": False}
+
+    def _acquire(*a, **k):
+        if not state["failed"]:
+            state["failed"] = True
+            fake._raise()
+        raise RuntimeError("database is locked")
+
+    monkeypatch.setattr(fake, "acquire_lock", _acquire)
+    monkeypatch.setattr(fake, "renew_lock", lambda *a, **k: False)
+    monkeypatch.setattr(bg, "_ensure_guard_ports_bound", lambda: True)
+
+    with pytest.raises(RuntimeError, match="database is locked"):
+        bg.acquire_branch_lease(REPO_KEY, BRANCH)
+    assert not any("guard_unverified" in w for w in rec_warn.warnings)
 
 
 # ===================== 2. port 已绑定但无租约 → 正常放行 =====================
