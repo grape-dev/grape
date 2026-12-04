@@ -263,6 +263,43 @@ def _message_ts(m: Dict[str, Any]) -> Optional[float]:
     return _parse_ts(m.get("created_at"))
 
 
+#: 写文件型工具名（内容字段是数据，不参与长驻进程关键字扫描）。
+_WRITE_TOOL_HINTS = ("write", "patch", "edit", "create")
+
+
+def _tool_use_scan_blob(tool: Any, input_json: Any) -> str:
+    """构造「长驻进程关键字」扫描文本（Issue #5991）。
+
+    写入文件正文是数据，不是命令/进程：写文件型调用的正文（heredoc body /
+    content / new_string / diff）不得命中 `_LONG_RUNNING_TOOL_TOKENS`；写文件
+    的 bash 调用只扫命令主体、目标路径与重定向（`command_for_process_scan`）。
+    真实执行命令（`pytest`、`npm install`、`python3 -m http.server`）保持原样，
+    长驻识别能力不回退；无法解析的入参沿用旧的整段文本扫描（保守）。
+    """
+    tool_l = str(tool or "").strip().lower()
+    data: Any = input_json
+    if isinstance(data, str):
+        try:
+            data = json.loads(data)
+        except Exception:
+            data = None
+    if isinstance(data, dict):
+        if any(h in tool_l for h in _WRITE_TOOL_HINTS):
+            path = (data.get("path") or data.get("file_path")
+                    or data.get("filePath") or "")
+            return f"{tool_l} {path}".strip().lower()
+        cmd = data.get("command") or data.get("cmd")
+        if isinstance(cmd, str) and cmd:
+            try:
+                from src.domains.runtime.agents.command_paths import (
+                    command_for_process_scan,
+                )
+                return f"{tool_l} {command_for_process_scan(cmd)}".strip().lower()
+            except Exception:
+                return f"{tool_l} {cmd}".strip().lower()
+    return f"{tool_l} {input_json or ''}".strip().lower()
+
+
 def compute_progress_snapshot(task: Dict[str, Any],
                               messages: Optional[Iterable[Dict[str, Any]]] = None,
                               runtime: Optional[Dict[str, Any]] = None,
@@ -287,7 +324,7 @@ def compute_progress_snapshot(task: Dict[str, Any],
                 last_effective_type = mtype
                 last_effective_tool = str(m.get("tool") or "")
             if mtype == "tool_use":
-                blob = f"{m.get('tool') or ''} {m.get('input_json') or ''}".lower()
+                blob = _tool_use_scan_blob(m.get("tool"), m.get("input_json"))
                 if any(tok in blob for tok in _LONG_RUNNING_TOOL_TOKENS):
                     long_running_hint = True
 
