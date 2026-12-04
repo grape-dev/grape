@@ -875,10 +875,15 @@ def set_default_branch(api_token: str, owner: str, repo: str, branch: str,
     if not (api_token and owner and repo and branch):
         return False
     prov = (provider or "gitcode").strip().lower()
-    from src.domains.mgmt.vcs import create_provider
+    from src.domains.mgmt.vcs import resolve_provider
+    adapter = resolve_provider(prov)
+    if adapter is None:
+        # 未知/未装卡平台 fail-closed：不得落 GitCode 兜底把该平台 token 发往 /api/v5。
+        log.warning(f"set default branch skipped provider={prov} {owner}/{repo} -> {branch}: "
+                    "no platform card/adapter")
+        return False
     try:
-        return bool(create_provider(prov).set_default_branch(
-            api_token, owner, repo, branch))
+        return bool(adapter.set_default_branch(api_token, owner, repo, branch))
     except Exception as exc:
         log.warning(f"set default branch failed provider={prov} {owner}/{repo} -> {branch}: {exc}")
     return False
@@ -2453,9 +2458,14 @@ def vcs_token_login_status(provider: str, token: str) -> dict:
     此时不能直接判 ``unknown`` 而放过自愈——先看令牌本身是否还有效。
     """
     _prov = (provider or "").strip().lower()
-    from src.domains.mgmt.vcs import create_provider
+    from src.domains.mgmt.vcs import resolve_provider
+    adapter = resolve_provider(_prov)
+    if adapter is None:
+        # 未知/未装卡平台 fail-closed：不得落 GitCode 兜底打 /user，其 401 会被
+        # 调用方判 invalid 后误清该平台凭据（违反权限三态 unknown 不删凭据）。
+        return {"status": 0, "login": ""}
     try:
-        return create_provider(_prov).token_login_status(token)
+        return adapter.token_login_status(token)
     except Exception as e:
         return {"status": _extract_http_code(e) or 0, "login": ""}
 

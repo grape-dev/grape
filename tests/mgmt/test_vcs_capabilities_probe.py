@@ -89,3 +89,39 @@ def test_source_snapshot_gitee_returns_unsupported_not_generic_error():
     assert out["ok"] is False
     assert out.get("unsupported") is True
     assert "该平台暂不支持来源校验" in out["error"]
+
+
+def test_set_default_branch_unknown_provider_does_not_reach_gitcode(monkeypatch):
+    """Issue #5993 QA Required：未装卡平台不得经 create_provider 兜底打 GitCode。"""
+    from src.domains.mgmt.user import repo_manager
+
+    calls = []
+
+    def _record(*args, **kwargs):
+        calls.append(args)
+        return {}
+
+    monkeypatch.setattr(repo_manager, "_req", _record)
+    monkeypatch.setattr(repo_manager, "_github_req", _record)
+    for name in ("gitea", "gitlab-corp"):
+        assert repo_manager.set_default_branch(
+            "unknown-platform-token", "owner", "repo", "main", provider=name) is False
+    assert calls == []
+
+
+def test_vcs_token_login_status_unknown_provider_does_not_reach_gitcode(monkeypatch):
+    """Issue #5993 QA Required：未知平台 token 状态不得打 GitCode /user 被判 invalid。"""
+    from src.domains.mgmt.user import repo_manager
+
+    calls = []
+
+    def _record(*args, **kwargs):
+        calls.append(args)
+        return {}
+
+    monkeypatch.setattr(repo_manager, "_req", _record)
+    monkeypatch.setattr(repo_manager, "_github_req", _record)
+    for name in ("gitea", "gitlab-corp"):
+        assert repo_manager.vcs_token_login_status(name, "unknown-platform-token") == {
+            "status": 0, "login": ""}
+    assert calls == []
