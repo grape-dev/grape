@@ -1171,6 +1171,17 @@ def _collect_plugin_credential_requirements(nodes: list, user_id: int | str = 0)
     return requirements
 
 
+def _parse_scene_nodes(nodes_json) -> list[dict]:
+    """nodes_json → 节点清单（Issue #6092 场景健康标记用；容错空值）。"""
+    if isinstance(nodes_json, list):
+        return [n for n in nodes_json if isinstance(n, dict)]
+    try:
+        nodes = json.loads(nodes_json) if nodes_json else []
+    except Exception:
+        return []
+    return [n for n in nodes if isinstance(n, dict)]
+
+
 def _parse_scene_skills(nodes_json: str) -> list[str]:
     """从 nodes_json 提取技能名称列表"""
     try:
@@ -1235,6 +1246,24 @@ def list_scenes_market(user: dict = Depends(get_current_user_or_api_key),
         _icon_map = {}
     result = []
     for s in scenes:
+        _nodes = _parse_scene_nodes(s.get("nodes_json"))
+        # Issue #6092 B4：已应用仓库场景的引擎全离线可见标记（scene-market 徽标）。
+        # 仅 scope=repo/显式 repo 的已应用场景有意义（官方模板无引擎绑定，不探测）；
+        # 探测失败降级为不标记，不影响市场列表主路径。
+        _health = None
+        if repo_key and s.get("scope") == "repo":
+            try:
+                _st = _scene_engine_status(
+                    str(s["id"]), _nodes, repo_key=repo_key,
+                    user_id=int(user.get("id", 0) or 0))
+                _health = {
+                    "all_offline": bool(_st.get("all_offline")),
+                    "offline_nodes": _st.get("offline_nodes") or [],
+                    "selector_dead_nodes": _st.get("selector_dead_nodes") or [],
+                    "degraded": bool(_st.get("health_unavailable")),
+                }
+            except Exception as _he:  # noqa: BLE001 - 健康标记失败不阻断列表
+                log.debug(f"scene-market health probe failed scene={s.get('id')}: {_he}")
         result.append({
             "id": s["id"],
             "name": s["name"],
@@ -1256,6 +1285,7 @@ def list_scenes_market(user: dict = Depends(get_current_user_or_api_key),
             "recommended_template": s["recommended_template"],
             "repo_count": repo_count_map.get(s["id"], 0),
             "scope": s.get("scope", "official"),
+            "health": _health,
         })
     # 精选场景按 admin 管理台设置的顺序排列
     if featured_only and result:
