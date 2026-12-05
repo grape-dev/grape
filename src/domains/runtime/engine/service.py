@@ -7925,14 +7925,17 @@ def finalize_by_stream_end(task_id: str, fallback_text: str = "", exit_code: int
         if _rep.get("status") == _hg.STATUS_MISSING:
             # Issue #6092 A：编排收尾先尝试自动交办下游节点；成功则无需续跑/告警。
             _auto = {}
+            _auto_statuses = ()
             try:
                 from src.domains.runtime import auto_handoff
 
+                _auto_statuses = (auto_handoff.STATUS_DISPATCHED,
+                                  auto_handoff.STATUS_IDEMPOTENT)
                 _auto = auto_handoff.dispatch_next_node(task, source="stream_end") or {}
             except Exception as _ah_err:  # noqa: BLE001 - 自动交办失败回落既有续跑/告警
                 log.warning(f"finalize_by_stream_end: auto handoff failed "
                             f"task={task_id}: {_ah_err}")
-            if _auto.get("status") in ("dispatched", "idempotent"):
+            if _auto.get("status") in _auto_statuses:
                 log.info(f"finalize_by_stream_end: task {task_id} auto-handoff "
                          f"{_auto.get('status')} node={_rep.get('node')} -> "
                          f"{_auto.get('target_agent')} seq={_auto.get('seq')}")
