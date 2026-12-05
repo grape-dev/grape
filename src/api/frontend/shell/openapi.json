@@ -22262,7 +22262,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "user_only"
+        "x-token-scope": "user_or_admin"
       }
     },
     "/api/runtime/tasks/{task_id}/cancel": {

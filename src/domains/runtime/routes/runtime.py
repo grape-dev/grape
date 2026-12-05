@@ -3429,6 +3429,11 @@ def takeover_context(repo_key: str = Query(..., description="Repository key (e.g
     - prompt / env_extra / skill / cwd → 重建执行环境
     - messages（最近 200 条）→ agent 的思考和操作历史
     - task_id → 用于后续 cancel
+
+    [Issue #6083] 与 /tasks/{task_id}/detail 同口径收口：
+    - 任务归属校验（所属用户 / 仓库成员 / 平台管理员）先于读消息与组装响应；
+    - env_extra 解密后由服务端按键名脱敏，明文凭据不再出网；
+    - 越权与任务不存在同形 404，不泄露任务存在性。
     """
     from src.kernel.session_manager import db, db_lock
     _issue_id = f"#{issue_number.lstrip('#')}"
@@ -3443,20 +3448,27 @@ def takeover_context(repo_key: str = Query(..., description="Repository key (e.g
             (repo_key, _issue_id))
         row = c.fetchone()
     if not row:
-        raise HTTPException(status_code=404, detail={"code": 404, "message": f"没有找到 Issue #{issue_number} 正在运行的任务"})
+        # 与越权拒绝同形：不泄露该 Issue 是否存在运行中任务。
+        raise HTTPException(status_code=404, detail="not found")
     task_id, status, agent_type, skill, prompt, env_extra, cwd, runtime_id, task_repo_key, task_issue_id = row
+    ensure_task_user_access(task_id, user)
     # ② 查最近 200 条消息（必须取"最新"而非"最早"，否则长任务接管时看到的
     #    是几小时前的任务开头，而不是当前进展。先按 seq DESC 取，再反转为正序阅读）
     messages = service.list_task_messages_recent(task_id, limit=200)
     # Issue #3770（QA 审查 Optional）：env_extra 不再原样返回——信封行返回的是密文
     # （接管重建实际已失效），明文行则把凭据直接给到 API。改走 decrypt_env_extra：
     # 两种形态都还原为明文 JSON 串（类型不变，契约无感），顺带对存量明文行就地自愈。
+    # Issue #6083：解密后的明文不得直接出网——按键名脱敏后再序列化（敏感键占位符），
+    # 拒绝服务端正则覆盖不到的键（GRAPEKEY/GRAFANAKEY 等）明文泄露。
     env_extra_error = ""
     try:
-        from src.domains.runtime.engine.env_extra_security import decrypt_env_extra_with_status
+        from src.domains.runtime.engine.env_extra_security import (
+            decrypt_env_extra_with_status, redact_env_extra,
+        )
         _cred_id = service.runtime_credential_id(runtime_id)
         _env_ctx, env_extra_error = decrypt_env_extra_with_status(
             env_extra, task_id=task_id, credential_id=_cred_id)
+        _env_ctx = redact_env_extra(_env_ctx if isinstance(_env_ctx, dict) else {})
         env_extra = json.dumps(_env_ctx if isinstance(_env_ctx, dict) else {},
                                ensure_ascii=False)
     except Exception as _env_e:

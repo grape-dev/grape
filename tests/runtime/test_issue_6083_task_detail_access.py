@@ -1,4 +1,4 @@
-"""Issue #6083：/api/runtime/tasks/{task_id}/detail 任务归属校验与 env_extra 脱敏。
+"""Issue #6083：task detail / takeover-context 归属校验与 env_extra 脱敏。
 
 覆盖：
 1. 跨账号读取他人任务 → 404（与任务不存在同形，响应不含任务/凭据任何键）；
@@ -6,7 +6,9 @@
 3. 任务所属用户读取 → 200，env_extra 敏感键（GRAPEKEY/GRAPE_SESSION_TOKEN/
    GRAFANAKEY）值为占位符，非敏感键保留；
 4. 仓库成员（非任务所属人）读取同仓任务 → 200（仓库成员可读）；
-5. 平台管理员读取 → 200（管理员兜底）。
+5. 平台管理员读取 → 200（管理员兜底）；
+6. 同类明文面收口：`GET /api/runtime/issues/takeover-context` 同样做归属校验
+   （越权与不存在同形 404）并对解密后的 env_extra 脱敏，不再是绕过点。
 """
 import json
 
@@ -22,14 +24,16 @@ _SECRETS = (
 )
 
 
-def _insert_task(task_id, user_id, account, repo_key=_REPO, env_extra=None):
+def _insert_task(task_id, user_id, account, repo_key=_REPO, env_extra=None,
+                 issue_id=None):
     with db_lock:
         c = db.cursor()
         c.execute(
             "INSERT INTO agent_tasks (id, agent_session_id, runtime_id, prompt, status, "
-            "account, user_id, repo_key, agent_type, cwd) VALUES (?,?,?,?,?,?,?,?,?,?)",
+            "account, user_id, repo_key, agent_type, cwd, issue_id) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
             (task_id, "s-" + task_id, 0, "p", "running", account, user_id, repo_key,
-             "coding", "/tmp"),
+             "coding", "/tmp", issue_id),
         )
         if env_extra is not None:
             c.execute("UPDATE agent_tasks SET env_extra=? WHERE id=?",
@@ -76,8 +80,26 @@ def make_client():
     app.dependency_overrides.pop(require_no_session_token_or_admin, None)
 
 
+@pytest.fixture
+def make_takeover_client():
+    from src.api.main import app
+    from src.api.deps import require_no_session_token
+
+    def _make(user):
+        app.dependency_overrides[require_no_session_token] = lambda: user
+        return TestClient(app)
+
+    yield _make
+    app.dependency_overrides.pop(require_no_session_token, None)
+
+
 def _detail(client, task_id):
     return client.get(f"/api/runtime/tasks/{task_id}/detail")
+
+
+def _takeover_context(client, issue_number):
+    return client.get("/api/runtime/issues/takeover-context",
+                      params={"repo_key": _REPO, "issue_number": issue_number})
 
 
 def _env_extra(body):
@@ -137,5 +159,49 @@ class TestDetailAccessAllowed:
                      env_extra={"GRAPEKEY": "grape_" + "e" * 60})
         r = _detail(make_client({"id": "admin-6083", "token_type": "admin"}),
                     "t6083-admin")
+        assert r.status_code == 200, r.text
+        assert _env_extra(r.json())["GRAPEKEY"] == "[REDACTED]"
+
+
+class TestTakeoverContextAccessClosed:
+    """Issue #6083 Required：旧 takeover-context 端点不得成为同类未收口明文面。"""
+
+    def test_cross_account_denied_same_shape_as_not_found(self, make_takeover_client):
+        _insert_task("t6083-tk-cross", "u6083-alice", "alice", issue_id="#6083")
+        denied = _takeover_context(
+            make_takeover_client({"id": "u6083-bob", "username": "bob"}), "6083")
+        missing = _takeover_context(
+            make_takeover_client({"id": "u6083-bob", "username": "bob"}), "9999")
+        assert denied.status_code == 404
+        assert missing.status_code == 404
+        assert denied.json() == missing.json() == {"detail": "not found"}
+        flat = denied.text.lower()
+        for key in ("alice", "env_extra", "grapkey", "token", "credential"):
+            assert key not in flat
+
+    def test_owner_reads_with_env_extra_redacted(self, make_takeover_client):
+        env = {
+            "ACCOUNT": "alice",
+            "GRAPEKEY": "grape_" + "a" * 60,
+            "GRAPE_SESSION_TOKEN": "tk_" + "b" * 46,
+            "GRAFANAKEY": "grafana_" + "c" * 32,
+        }
+        _insert_task("t6083-tk-owner", "u6083-alice", "alice",
+                     env_extra=env, issue_id="#6083")
+        r = _takeover_context(
+            make_takeover_client({"id": "u6083-alice", "username": "alice"}), "6083")
+        assert r.status_code == 200, r.text
+        got = _env_extra(r.json())
+        for key in _SECRETS:
+            assert got[key] == "[REDACTED]", (key, got[key])
+        assert got["ACCOUNT"] == "alice"
+        for key in _SECRETS:
+            assert env[key] not in r.text
+
+    def test_platform_admin_reads_task(self, make_takeover_client):
+        _insert_task("t6083-tk-admin", "u6083-alice", "alice",
+                     env_extra={"GRAPEKEY": "grape_" + "e" * 60}, issue_id="#6083")
+        r = _takeover_context(
+            make_takeover_client({"id": "admin-6083", "token_type": "admin"}), "6083")
         assert r.status_code == 200, r.text
         assert _env_extra(r.json())["GRAPEKEY"] == "[REDACTED]"
