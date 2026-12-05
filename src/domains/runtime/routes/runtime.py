@@ -13,8 +13,8 @@ from fastapi import APIRouter, HTTPException, Depends, Request, Query
 # Issue #4000：trace 中继入口读 body 阶段客户端断连的显式收口（异常类型唯一来源=starlette）
 from starlette.requests import ClientDisconnect
 from pydantic import BaseModel, field_validator, model_validator
-from src.api.deps import (require_no_session_token, require_org_member,
-                           require_runtime_owner_or_admin)
+from src.api.deps import (require_no_session_token, require_no_session_token_or_admin,
+                           require_org_member, require_runtime_owner_or_admin)
 from src.api.auth_caps import is_worker_or_api_key
 from src.domains.runtime.engine.health import apply_runtime_state
 from src.kernel.config import log
@@ -37,7 +37,9 @@ from src.domains.runtime.engine.engine_select import KNOWN_AGENT_ROLES as AGENT_
 from src.domains.runtime.engine.role_caps import _DEFAULT_MAX_CONCURRENT
 # Issue #4422（A 档止血）：worker 端点按 task_id 取数的对象级归属校验
 # （凭据 ↔ 任务 runtime/owner 双锚，fail-closed；详见 task_access.py 模块注释）。
-from src.domains.runtime.task_access import ensure_task_access
+from src.domains.runtime.task_access import (
+    ensure_task_access, ensure_task_user_access,
+)
 from src.domains.runtime.engine.health import apply_runtime_state, parse_dt  # Issue #1496 unified writer
 
 # Issue #1982 复审：spawn_failed 独立计数兜底阈值——连续 N 次 spawn_failed（资源类
@@ -3477,11 +3479,22 @@ def takeover_context(repo_key: str = Query(..., description="Repository key (e.g
 
 
 @router.get("/tasks/{task_id}/detail", operation_id="runtime_task_detail", summary="Task detail (takeover)", description="Returns full task fields for interactive takeover: prompt, env_extra, skill, cwd, etc.")
-def get_task_detail(task_id: str, user: dict = Depends(require_no_session_token)):
-    """任务详情（接管用）：返回完整字段供 dsh-web 创建交互式 session。"""
+def get_task_detail(task_id: str, user: dict = Depends(require_no_session_token_or_admin)):
+    """任务详情（接管用）：返回完整字段供 dsh-web 创建交互式 session。
+
+    [Issue #6083] 任一端点不得成为越权读取面：
+    - 归属校验（任务所属用户 / 仓库成员 / 平台管理员）先于读任务与组装响应，
+      越权与任务不存在同形 404，不泄露存在于否；
+    - 即使有权限，`env_extra` 也由服务端按键名脱敏（token/key/secret/password 等，
+      含 GRAPEKEY/GRAFANAKEY），客户端正则不覆盖的键不再明文出网。
+    """
+    ensure_task_user_access(task_id, user)
     task = service.get_task(task_id)
     if not task:
-        raise HTTPException(status_code=404, detail={"code": 404, "message": "任务不存在"})
+        # 归属校验已对任务不存在抛 404；此处仅覆盖校验后瞬态删除的竞态，同形收口。
+        raise HTTPException(status_code=404, detail="not found")
+    from src.domains.runtime.engine.env_extra_security import redact_env_extra
+    _env_extra = redact_env_extra(task.get("env_extra") or {})
     from src.kernel.pr_scope import pr_number_from_env_extra
     _pr_cwd = pr_number_from_env_extra(task.get("env_extra"))
     _cwd = _cwd_or_derived(task.get("cwd") or "", task.get("repo_key") or "",
@@ -3493,7 +3506,7 @@ def get_task_detail(task_id: str, user: dict = Depends(require_no_session_token)
         "agent_type": task.get("agent_type") or "",
         "skill": task.get("skill") or "",
         "prompt": task.get("prompt") or "",
-        "env_extra": task.get("env_extra") or "{}",
+        "env_extra": _env_extra,
         "env_extra_error": task.get("env_extra_error") or "",
         "cwd": _cwd,
         "repo_key": task.get("repo_key") or "",
