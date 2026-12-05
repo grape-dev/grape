@@ -2831,7 +2831,7 @@ def _resolve_issue_stage_agent(repo_key: str, event_type: str, payload: dict,
     - 无 issue_state / 非关联事件 → default_agent（现状 get_domain_agent 结果）
     - stage=done → 一律不分发
     """
-    from src.api.session_store import get_issue_stage
+    from src.api.session_store import get_issue_stage_read
 
     if event_type == "issue_opened":
         return "vod"
@@ -2847,15 +2847,18 @@ def _resolve_issue_stage_agent(repo_key: str, event_type: str, payload: dict,
     if not issue_id:
         return default_agent
 
-    st = get_issue_stage(repo_key, issue_id)
+    st, _stage_read_failed = get_issue_stage_read(repo_key, issue_id)
     if not st:
         # Issue #6072：评论族在没有活跃 Issue 阶段时不回退到上游 vod。旧行为
         # （无记录 → vod）会在任意一条 issue_comment 到达时补建 vod 阶段并再次
         # 唤起上游，形成“下游评论 → 上游空转”的回执链；无活跃阶段 = 该 Issue
         # 不在流水线内，评论不应凭空激活上游。其余 Issue 事件保持原 fallback。
-        if event_type in _COMMENT_EVENT_TYPES:
+        # 复审修正：仅「确定性无记录」才按无阶段跳过；权威读口异常（瞬时 DB/
+        # provider 故障）时结果不可信，回退旧行为，避免把活跃 Issue 的评论静默
+        # 丢成 no_active_stage。
+        if event_type in _COMMENT_EVENT_TYPES and not _stage_read_failed:
             return ""
-        # 无记录：issue_opened 已由上面处理；其余关联事件默认 vod（新 Issue 先审视）
+        # 无记录 / 读失败：issue_opened 已由上面处理；其余关联事件默认 vod（新 Issue 先审视）
         return "vod" if event_type in ISSUE_EVENT_TYPES else default_agent
     stage = st["stage"]
 
@@ -4123,8 +4126,11 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
         try:
             from src.api.event_rule import evaluate_event_action
             _vcs_source = evt.get("source", "") or ""
-            _d = evaluate_event_action(event_type, evt.get("payload", {}) or {},
-                                       vcs_source=_vcs_source, repo_key=repo_key)
+            _d = evaluate_event_action(
+                event_type, evt.get("payload", {}) or {},
+                vcs_source=_vcs_source, repo_key=repo_key,
+                # Issue #6072：复用上面已取的 bot 名单，避免评论作者过滤再查一次库。
+                bot_usernames=set(_bot_usernames_early) if actor else None)
             if _d["decision"] == "skip":
                 log.info(f"Pipeline skip: {_d['reason']} (event_action_filter, actor={_d['actor_type']})")
                 from src.api.event_store import append_skipped_event
@@ -4286,8 +4292,9 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
         # 便于台账区分「任务已终结」与「评论无阶段可派发」。
         if event_type in _COMMENT_EVENT_TYPES and _pre_issue_id:
             try:
-                from src.api.session_store import get_issue_stage as _gis_cmt
-                if not _gis_cmt(repo_key, _pre_issue_id):
+                from src.api.session_store import get_issue_stage_read as _gis_cmt
+                _cmt_stage, _cmt_read_failed = _gis_cmt(repo_key, _pre_issue_id)
+                if not _cmt_stage and not _cmt_read_failed:
                     _reason = "no_active_stage"
             except Exception as _nas_e:
                 log.warning(f"Pipeline: no-active-stage reason check failed: {_nas_e}")
@@ -4305,7 +4312,7 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
                 evaluate_comment_increment)
             _inc = evaluate_comment_increment(
                 repo_key, _pre_issue_id, event_type, agent_type,
-                evt.get("payload", {}) or {})
+                evt.get("payload", {}) or {}, actor=actor)
             _inc_fp = _inc.get("fingerprint") or {}
             if _inc_fp and isinstance(evt.get("payload"), dict):
                 evt["payload"]["_comment_increment"] = _inc_fp

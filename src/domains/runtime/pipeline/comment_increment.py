@@ -9,9 +9,11 @@
 user-token 仓（路径 B）里 Agent 回执可能以托管人身份落库，作者过滤挡不住。
 
 本模块提供派发前的增量校验：只有「评论内容 + Issue 阶段 + Issue 业务状态 +
-目标 Agent」这一业务动作指纹发生变化时才视为有增量；与上次已派发的同
+目标 Agent + 评论作者」这一业务动作指纹发生变化时才视为有增量；与上次已派发的同
 (repo, issue, event_type, agent) 事件指纹相同 → 无增量，调用方跳过派发并
-落 ``event_skipped(comment_no_increment)``。
+落 ``event_skipped(comment_no_increment)``。作者计入指纹是为了避免不同人发相同
+文本时互相吞并（Issue #6072 复审）；同一人同内容同阶段/状态仍判无增量，正是要
+压制 bot 自身/同一 Agent 的回执回声。
 
 口径
 ----
@@ -76,8 +78,13 @@ def _issue_snapshot(repo_key: str, issue_id: str) -> tuple[str, str]:
 
 
 def comment_increment_fingerprint(repo_key: str, issue_id: str, event_type: str,
-                                  agent_type: str, payload) -> dict:
-    """构造业务动作指纹（内容 + 阶段 + 状态 + 目标 Agent）。"""
+                                  agent_type: str, payload, actor: str = "") -> dict:
+    """构造业务动作指纹（内容 + 阶段 + 状态 + 目标 Agent + 评论作者）。
+
+    ``actor`` 计入指纹：不同人发相同文本属于各自的新业务动作，不能被上一条
+    相同文本吞掉（Issue #6072 复审）。同一人同内容同阶段/状态仍判无增量，
+    正是要压制 bot 自身/同一 Agent 的回执回声。
+    """
     try:
         from src.domains.runtime.event_store import comment_content_fingerprint
 
@@ -86,7 +93,8 @@ def comment_increment_fingerprint(repo_key: str, issue_id: str, event_type: str,
         log.warning(f"comment-increment content hash failed: {e}")
         content_hash = ""
     stage, status = _issue_snapshot(repo_key, issue_id)
-    material = "|".join([event_type, agent_type or "", stage, status, content_hash])
+    material = "|".join([event_type, agent_type or "", stage, status,
+                         str(actor or ""), content_hash])
     digest = hashlib.sha1(material.encode("utf-8")).hexdigest()[:_DIGEST_CHARS]
     return {
         "digest": digest,
@@ -95,6 +103,7 @@ def comment_increment_fingerprint(repo_key: str, issue_id: str, event_type: str,
         "status": status,
         "agent_type": agent_type or "",
         "event_type": event_type or "",
+        "actor": str(actor or ""),
     }
 
 
@@ -142,21 +151,23 @@ def last_dispatched_fingerprint(repo_key: str, issue_id: str, event_type: str,
 
 
 def evaluate_comment_increment(repo_key: str, issue_id: str, event_type: str,
-                               agent_type: str, payload) -> dict:
+                               agent_type: str, payload, actor: str = "") -> dict:
     """上游 Agent 唤起前的增量校验。
 
     返回 ``{skip, reason, detail, fingerprint}``：
     - ``skip=True`` 表示与上次已派发事件的业务指纹一致（无新增业务动作）；
     - ``fingerprint`` 由调用方写入本次事件 payload，供后续校验对比。
+    - ``actor`` 计入指纹（不同人同文本不互相吞并，见 fingerprint 文档）。
     """
-    fp = comment_increment_fingerprint(repo_key, issue_id, event_type, agent_type, payload)
+    fp = comment_increment_fingerprint(repo_key, issue_id, event_type, agent_type,
+                                       payload, actor=actor)
     if not fp.get("content_hash"):
         return {"skip": False, "reason": "", "detail": "", "fingerprint": fp}
     last = last_dispatched_fingerprint(repo_key, issue_id, event_type, agent_type)
     if last and str(last.get("digest") or "") == fp["digest"]:
         detail = (f"digest={fp['digest']} content_hash={fp['content_hash']} "
                   f"stage={fp['stage'] or '-'} status={fp['status'] or '-'} "
-                  f"agent={fp['agent_type'] or '-'}")
+                  f"agent={fp['agent_type'] or '-'} actor={fp.get('actor') or '-'}")
         return {"skip": True, "reason": REASON, "detail": detail, "fingerprint": fp}
     return {"skip": False, "reason": "", "detail": "", "fingerprint": fp}
 
