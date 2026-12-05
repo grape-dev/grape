@@ -528,6 +528,15 @@ class CommentBody(BaseModel):
         description=_ALLOW_CROSS_ISSUE_DESC,
         examples=[True],
     )
+    # Issue #6086：VCS 侧缺号（平台/VCS 同步缺口）时的降级写入开关。默认 false
+    # （404 + 可机读 VCS_ISSUE_MISSING）；true 时把评论落到平台事件流，内容不丢。
+    allow_platform_fallback: bool = Field(
+        False,
+        title="Allow platform event fallback when the VCS issue is missing",
+        description="平台台账有 Issue 但 VCS 侧缺号时，true=评论落平台事件流（degraded），"
+                    "false=返回 404 + error_code=VCS_ISSUE_MISSING",
+        examples=[True],
+    )
 
 
 def _normalize_labels(value: str | list[str] | None) -> list[str] | str:
@@ -3009,6 +3018,78 @@ def create_issue(owner: str, repo: str, body: IssueCreateBody, user: dict = Depe
     return resp
 
 
+def _platform_issue_sync_gap(owner: str, repo: str, number, provider: str) -> dict | None:
+    """Issue #6086：上游 404 时判定「平台台账有、VCS 侧无」。
+
+    返回 None 表示平台台账也没有该 Issue（普通 404，保持原样透传）；返回 dict
+    则携带 `repo_key` + `platform_issue`，供调用方附加可机读同步缺口语义。
+    只读台账，不写仓库级 VCS 台账（与 Issue #3759 用户态读路径口径一致）。
+    """
+    try:
+        from src.kernel.repo_key import to_repo_key
+        from src.domains.runtime.vcs.issue_sync_gap import platform_issue_row
+
+        repo_key = to_repo_key(f"{owner}/{repo}", provider=provider)
+        row = platform_issue_row(repo_key, number)
+    except Exception as exc:  # noqa: BLE001 - 判定失败按普通 404 处理，不改变原语义
+        log.warning(f"git-repo issues sync-gap check failed {owner}/{repo}#{number}: {exc}")
+        return None
+    if not row:
+        return None
+    return {"repo_key": repo_key, "row": row}
+
+
+def _vcs_issue_missing_exception(exc: HTTPException, gap: dict, number) -> HTTPException:
+    """把上游 404 增强为可机读的「平台/VCS 同步缺口」错误（HTTP 状态码不变）。"""
+    from src.domains.runtime.vcs.issue_sync_gap import sync_gap_detail
+
+    detail = dict(exc.detail or {}) if isinstance(exc.detail, dict) else {"message": str(exc.detail or "")}
+    _gap = sync_gap_detail(gap.get("repo_key") or "", number)
+    detail.update(_gap)
+    detail["message"] = (
+        f"平台台账存在 Issue #{number}，但代码托管平台侧无此 Issue（平台/VCS 同步缺口）；"
+        f"判定 error_code={_gap['error_code']}，不要按「Issue 不存在」重试"
+    )
+    detail.setdefault("code", exc.status_code)
+    return HTTPException(status_code=exc.status_code, detail=detail, headers=exc.headers)
+
+
+def _record_platform_fallback_comment(owner: str, repo: str, number, body_text: str,
+                                      user: dict, provider: str) -> int:
+    """Issue #6086 降级评论：VCS 侧缺号时把评论落到平台事件流，内容不丢。
+
+    返回写入的 events.seq；失败抛异常由调用方按 502 返回（不伪造成功）。
+    事件显式标记 ``source=platform_fallback`` 与 payload ``degraded_from``，
+    与真实 webhook 评论可区分，也不会触发流水线派发（仅写 events 表）。
+    """
+    from datetime import datetime, timezone
+    from src.kernel.repo_key import to_repo_key
+    from src.domains.runtime.event_store import append_event
+
+    repo_key = to_repo_key(f"{owner}/{repo}", provider=provider)
+    _actor = str((user or {}).get("username") or (user or {}).get("login") or "unknown")
+    _ts = datetime.now(timezone.utc).isoformat()
+    return int(append_event(
+        repo_key=repo_key,
+        event_type="issue_comment",
+        title=f"平台降级评论: Issue #{number}",
+        issue_id=f"#{number}",
+        agent_type="",
+        source="platform_fallback",
+        actor=_actor,
+        summary=body_text,
+        payload={
+            "comment_body": body_text,
+            "issue_number": str(number),
+            "degraded": True,
+            "degraded_from": "vcs_issue_missing",
+            "vcs_check": "missing",
+            "time": _ts,
+        },
+        status="completed",
+    ) or 0)
+
+
 @router.get("/{owner}/{repo}/issues/{number}", operation_id="gitrepo_issues_get", summary="Get issue", description="Returns a single issue.")
 def get_issue(owner: str, repo: str, number: int | str, user: dict = Depends(get_current_user_or_api_key),
               p: str = Depends(_provider)):
@@ -3022,6 +3103,12 @@ def get_issue(owner: str, repo: str, number: int | str, user: dict = Depends(get
     try:
         resp = _vcs_req(p, "GET", _vcs_url(owner, repo, f"/issues/{number}", None, p), _repo_token(owner, repo, user, p))
     except HTTPException as _exc:
+        # Issue #6086：上游 404 且平台台账有该 Issue → 附可机读「VCS 缺失」语义，
+        # 与真正不存在的 404 区分（保持 HTTP 404 不变）。
+        if _exc.status_code == 404:
+            _gap = _platform_issue_sync_gap(owner, repo, number, p)
+            if _gap:
+                raise _vcs_issue_missing_exception(_exc, _gap, number)
         if _is_permanent_upstream_status(_exc.status_code):
             try:
                 from src.domains.runtime.vcs import issue_poll_breaker as _breaker
@@ -3548,8 +3635,41 @@ def create_issue_comment(owner: str, repo: str, number: int | str, body: Comment
     _release_guard_reject(user, operation=f"issues comment #{number}", target_issue=number,
                           body=body.body or "", allow_cross_issue=body.allow_cross_issue,
                           owner=owner, repo=repo, provider=p)
-    resp = _vcs_req(p, "POST", _vcs_url(owner, repo, f"/issues/{number}/comments", None, p),
-                    _repo_token(owner, repo, user, p), {"body": body.body})
+    try:
+        resp = _vcs_req(p, "POST", _vcs_url(owner, repo, f"/issues/{number}/comments", None, p),
+                        _repo_token(owner, repo, user, p), {"body": body.body})
+    except HTTPException as _exc:
+        # Issue #6086：平台台账有、VCS 侧缺号 → 可机读 404；显式开启降级时把评论
+        # 落到平台事件流（内容不丢，返回 degraded=true），不伪造 VCS 写入成功。
+        if _exc.status_code == 404:
+            _gap = _platform_issue_sync_gap(owner, repo, number, p)
+            if _gap:
+                if body.allow_platform_fallback:
+                    try:
+                        _seq = _record_platform_fallback_comment(
+                            owner, repo, number, body.body or "", user, p)
+                    except Exception as _fe:  # noqa: BLE001 - 降级写失败按上游 502 报
+                        log.warning(
+                            f"issues comment platform fallback failed {owner}/{repo}#{number}: {_fe}")
+                        raise HTTPException(status_code=502, detail={
+                            "code": 502,
+                            "error_code": "PLATFORM_FALLBACK_COMMENT_FAILED",
+                            "message": "VCS 侧缺号且平台降级评论写入失败，请稍后重试"})
+                    from src.domains.runtime.vcs.issue_sync_gap import (
+                        ERROR_CODE_VCS_ISSUE_MISSING)
+                    return {
+                        "id": _seq,
+                        "body": body.body,
+                        "degraded": True,
+                        "storage": "platform_event",
+                        "vcs_check": "missing",
+                        "vcs_missing": True,
+                        "error_code": ERROR_CODE_VCS_ISSUE_MISSING,
+                        "platform_event_seq": _seq,
+                        "message": "VCS 侧缺号：评论已降级写入平台事件流（未发到 GitCode）",
+                    }
+                raise _vcs_issue_missing_exception(_exc, _gap, number)
+        raise
     # Issue #453 代发台账（S12 写入点1）：评论入账，webhook 回流按评论 ID 对账。
     # 写侧语义净化（issue-comment-resume-outbound-ledger-fix-design.md §2.2）：台账本质是「系统自回帖
     # 回声抑制」。讨论区经 chat agent 会话（agent_type=chat，_repo_token 解析为**用户 token**）代发的评论

@@ -652,7 +652,7 @@ def issue_brief(repo_key: str, issue_number) -> dict[str, Any] | None:
     with _any_cursor() as c:
         c.execute(
             "SELECT id, repo_key, issue_number, title, task_description, status, stage, "
-            "scene_id, parent_issue_number FROM issue "
+            "scene_id, parent_issue_number, vcs_exists, vcs_checked_at FROM issue "
             "WHERE repo_key=? AND issue_number=? ORDER BY id LIMIT 1",
             (repo_key, num),
         )
@@ -669,6 +669,10 @@ def issue_brief(repo_key: str, issue_number) -> dict[str, Any] | None:
         "stage": str(row[6] or ""),
         "scene_id": str(row[7] or ""),
         "parent_issue_number": native_issue_number(row[8]),
+        # Issue #6086：平台台账与 VCS 侧存在性快照。跨域调用方据此判定
+        # 「平台有、VCS 无」的同步缺口，不必自行读 issue 表。
+        "vcs_exists": bool(row[9]) if row[9] is not None else True,
+        "vcs_checked_at": str(row[10] or ""),
     }
 
 

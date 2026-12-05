@@ -270,6 +270,10 @@ git log origin/<branch> --oneline -30
 
 **返回（200）**：单个 Issue 对象（结构同上）。**错误**：404。
 
+> **Issue #6086 同步缺口语义**：上游 404 但平台台账存在该 Issue 时，HTTP 状态码仍为 404，
+> detail 增补 `error_code=VCS_ISSUE_MISSING` / `reason=vcs_issue_missing` / `vcs_missing=true` /
+> `platform_issue` / `degradation`；平台台账也没有时原样透传普通 404（不误标同步缺口）。
+
 ### PATCH /api/git-repo/{owner}/{repo}/issues/{number}
 > scope（x-token-scope）：**session_only**（仅 `tk_` 会话 token；API Key / JWT → 403）
 > CLI：`grape git-repo issues update --owner {owner} --repo {repo} --number {number} --json '{...}'`（operation_id=`gitrepo_issues_update`）。
@@ -335,6 +339,9 @@ git log origin/<branch> --oneline -30
   兼容期取旧行为用 `--shape array`（顶层数组全量，`jq '.[]'` 直接可用）。
   上游返回非数组形态（错误包络/契约漂移）→ **502** 显式报错，不静默降级为空评论列表。
 - **POST**：Body `{body}`（必填）→ 返回（201）创建后的评论对象。
+  > **Issue #6086**：VCS 侧缺号时默认返回 404 + `error_code=VCS_ISSUE_MISSING`；
+  > Body 传 `allow_platform_fallback:true` 则把评论降级写入平台事件流，返回
+  > `{degraded:true, storage:"platform_event", vcs_missing:true, platform_event_seq}`（不伪造 VCS 写入成功）。
 
 > **发布前一致性断言（Issue #2225 P1）**：会话任务可确定时，评论目标 Issue 与正文首个
 > `Issue #N` 主语锚点必须与当前任务一致；不一致返回 **409**（`ISSUE_ASSERT_MISMATCH`）
