@@ -192,7 +192,7 @@ class TestWorktreeFetchWithToken:
             os.makedirs(base, exist_ok=True)
             return base
 
-        def _fake_run_git(args, token="", timeout=900):
+        def _fake_run_git(args, token="", timeout=900, repo_key=""):
             fetch_calls.append({"args": args, "token": token})
             # 模拟成功
             import subprocess
@@ -226,7 +226,7 @@ class TestWorktreeFetchWithToken:
             os.makedirs(base, exist_ok=True)
             return base
 
-        def _fake_run_git(args, token="", timeout=900):
+        def _fake_run_git(args, token="", timeout=900, repo_key=""):
             # 模拟 fetch 失败
             return subprocess.CompletedProcess(args=args, returncode=1, stdout="", stderr="403 Forbidden")
 
@@ -413,7 +413,7 @@ class TestDefaultBranchDrivesWorktree:
                 return 0, "oldsha\n", ""
             return 0, "", ""
 
-        def _fake_run_git(args, token="", timeout=900):
+        def _fake_run_git(args, token="", timeout=900, repo_key=""):
             git_cmds.append(args)
             import subprocess
             return subprocess.CompletedProcess(args=args, returncode=0, stdout="", stderr="")
@@ -451,7 +451,7 @@ class TestDefaultBranchDrivesWorktree:
                 return 0, "same\n", ""
             return 0, "", ""
 
-        def _fake_run_git(args, token="", timeout=900):
+        def _fake_run_git(args, token="", timeout=900, repo_key=""):
             import subprocess
             return subprocess.CompletedProcess(args=args, returncode=0, stdout="", stderr="")
 
