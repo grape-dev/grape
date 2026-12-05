@@ -18,7 +18,7 @@ artifact 取回、收据核验三处唯一复用的实现，接入契约见
 2. **取回**：``resolve_artifact`` / ``read_artifact`` 按 stage+path 解析清单并读取源文件，
    路径安全按不可信输入处理（拒绝 ``..``、绝对路径、符号链接逃逸）；
 3. **独立核验**：``verify_input_integrity`` / ``build_input_integrity_receipt`` 用
-   ``meta.input_hash`` 对 artifact 内容（或磁盘 ``input.json``）重算 sha256；缺登记/缺文件
+   ``meta.input_hash`` 对 artifact 内容（或已登记 ``meta.input_source``）重算 sha256；缺登记/缺文件
    时返回 ``verifiable=False`` 并带 ``warning``，**绝不静默判通过**。
 
 所有落盘走同目录 tmp + ``os.replace``（原子替换），并发登记在进程内 path 级锁 +
@@ -453,9 +453,10 @@ def verify_input_integrity(run_dir: str, *, artifact_bytes: bytes | None = None,
                            meta: dict | None = None) -> dict:
     """用 ``meta.input_hash`` 重算核验「上游零篡改」。
 
-    核验对象优先级：显式 ``artifact_bytes``（下游取回的 artifact 内容）> 磁盘
-    ``<run_dir>/input.json``。缺 ``input_hash`` / 缺文件一律 ``verifiable=False``，
-    带 ``code`` 与 ``warning``，不当作通过。
+    核验对象优先级：显式 ``artifact_bytes``（下游取回的 artifact 内容）> 已登记的
+    ``meta.input_source``（经 ``_resolve_within`` 安全解析）> 缺省 ``<run_dir>/input.json``
+    （存量 run 无 ``input_source`` 字段时）。缺 ``input_hash`` / 缺文件一律
+    ``verifiable=False``，带 ``code`` 与 ``warning``，不当作通过。
     """
     run_dir = _norm_run_dir(run_dir)
     meta = dict(meta) if isinstance(meta, dict) else _load_run_meta(run_dir)
@@ -466,10 +467,17 @@ def verify_input_integrity(run_dir: str, *, artifact_bytes: bytes | None = None,
         actual = sha256_bytes(artifact_bytes)
         source = "artifact"
     else:
-        p = os.path.join(run_dir, INPUT_PATH)
-        if os.path.isfile(p):
+        # 登记口径 = 核验口径：以 meta.input_source 为核验对象（经 _resolve_within 安全解析），
+        # 缺省回退 <run_dir>/input.json（存量 run 无 input_source 字段）。若已登记的 source
+        # 越界/非法，按不可验处理，不退回 input.json 造成口径漂移。
+        rel_source = str(meta.get(FIELD_INPUT_SOURCE) or INPUT_PATH)
+        try:
+            p = _resolve_within(run_dir, rel_source)
+        except RunArtifactPathNotAllowed:
+            p = ""
+        if p and os.path.isfile(p):
             actual = sha256_file(p)
-            source = INPUT_PATH
+            source = rel_source
 
     base = {
         "item": "upstream_untampered",

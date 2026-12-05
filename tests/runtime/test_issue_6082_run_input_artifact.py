@@ -189,6 +189,25 @@ class TestIntegrity:
         assert res["match"] is True
         assert res["source"] == "artifact"
 
+    def test_verify_uses_registered_custom_source(self, run_dir):
+        _write(os.path.join(run_dir, "data", "actual.json"), '{"rows": [4, 5]}\n')
+        ria.register_input_artifact(run_dir, source="data/actual.json")
+        res = ria.verify_input_integrity(run_dir)
+        assert res["verifiable"] is True
+        assert res["match"] is True
+        assert res["code"] == "ok"
+        assert res["source"] == "data/actual.json"
+
+    def test_verify_custom_source_detects_tamper(self, run_dir):
+        _write(os.path.join(run_dir, "data", "actual.json"), '{"rows": [4, 5]}\n')
+        ria.register_input_artifact(run_dir, source="data/actual.json")
+        _write(os.path.join(run_dir, "data", "actual.json"), '{"rows": [9]}\n')
+        res = ria.verify_input_integrity(run_dir)
+        assert res["verifiable"] is True
+        assert res["match"] is False
+        assert res["code"] == "input_hash_mismatch"
+        assert res["source"] == "data/actual.json"
+
     def test_verify_detects_tamper(self, run_dir):
         ria.register_input_artifact(run_dir)
         _write(os.path.join(run_dir, "input.json"), '{"rows": [7]}\n')
