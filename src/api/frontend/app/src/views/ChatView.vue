@@ -658,7 +658,7 @@ function linkifyIssueNumbers(safeHtml, repoKey) {
   function linkifyText(text) {
     return text.replace(re, function (m, prWord, prNum, issueWord, issueNum, bareNum) {
       const num = prNum || issueNum || bareNum
-      const path = prNum ? '/pulls/' + num : '/issues/' + num
+      const path = prNum ? '/pull/' + num : '/issues/' + num
       const url = vcsUrl(repoKey, path)
       return url ? '<a href="' + url + '" target="_blank" rel="noopener">' + m + '</a>' : m
     })

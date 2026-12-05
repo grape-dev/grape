@@ -2,7 +2,7 @@
  * Issue #6099 — 会话气泡 #N 链接化：PR#/Issue# 分流 + 已渲染链接防二次改写
  *
  * 断言项：
- *   1. PR #N / PR#N → /pulls/N
+ *   1. PR #N / PR#N → /pull/N
  *   2. Issue #N / 裸 #N → /issues/N（裸号按 Spec 默认 Issue）
  *   3. 已渲染的 <a>#N</a> 不被二次改写，不产生嵌套 <a>
  *   4. 无 repoKey 时不生成链接
@@ -58,15 +58,15 @@ function check(name, fn) {
   console.log('  ✓ ' + name);
 }
 
-check('PR #N → /pulls/N', function () {
+check('PR #N → /pull/N', function () {
   const out = linkify('PR #3045 复审通过', 'grape-dev/grape');
-  assert.deepStrictEqual(hrefs(out), ['https://gitcode.com/grape-dev/grape/pulls/3045']);
+  assert.deepStrictEqual(hrefs(out), ['https://gitcode.com/grape-dev/grape/pull/3045']);
   assert.ok(out.includes('PR #3045'), '应保留原展示文本');
 });
 
-check('PR#N → /pulls/N', function () {
+check('PR#N → /pull/N', function () {
   const out = linkify('见 PR#12', 'grape-dev/grape');
-  assert.deepStrictEqual(hrefs(out), ['https://gitcode.com/grape-dev/grape/pulls/12']);
+  assert.deepStrictEqual(hrefs(out), ['https://gitcode.com/grape-dev/grape/pull/12']);
 });
 
 check('Issue #N → /issues/N', function () {
@@ -82,27 +82,27 @@ check('裸 #N （无法判定）按 Spec 默认 /issues/N', function () {
 check('PR 与 Issue 混合分流正确', function () {
   const out = linkify('PR #7 修复了 Issue #6，另有 #5', 'o/r');
   assert.deepStrictEqual(hrefs(out), [
-    'https://gitcode.com/o/r/pulls/7',
+    'https://gitcode.com/o/r/pull/7',
     'https://gitcode.com/o/r/issues/6',
     'https://gitcode.com/o/r/issues/5',
   ]);
 });
 
 check('已渲染 <a> 内层不被二次改写，无嵌套 <a>', function () {
-  const inner = '<a href="https://gitcode.com/o/r/pulls/3045" target="_blank">#3045</a>';
+  const inner = '<a href="https://gitcode.com/o/r/pull/3045" target="_blank">#3045</a>';
   const out = linkify('PR 已合并：' + inner, 'o/r');
   assert.strictEqual(count(out, '<a '), 1, '不应产生嵌套 <a>');
-  assert.ok(out.includes('https://gitcode.com/o/r/pulls/3045'), '原 PR 链接应保留');
+  assert.ok(out.includes('https://gitcode.com/o/r/pull/3045'), '原 PR 链接应保留');
   assert.ok(!out.includes('/issues/3045'), '显式 PR 链接不应被改写为 Issue');
 });
 
 check('已有 <a> 之外的新编号仍被链接化', function () {
-  const inner = '<a href="https://gitcode.com/o/r/pulls/1">#1</a>';
+  const inner = '<a href="https://gitcode.com/o/r/pull/1">#1</a>';
   const out = linkify(inner + ' 另见 PR #2', 'o/r');
   assert.strictEqual(count(out, '<a '), 2);
   assert.deepStrictEqual(hrefs(out), [
-    'https://gitcode.com/o/r/pulls/1',
-    'https://gitcode.com/o/r/pulls/2',
+    'https://gitcode.com/o/r/pull/1',
+    'https://gitcode.com/o/r/pull/2',
   ]);
 });
 
@@ -145,7 +145,7 @@ check('renderMsg 正文 _html 分支走 linkifyIssueNumbers（行为级）', fun
   );
   const out = renderMsg({ _html: 'PR #3045 已完成' });
   assert.deepStrictEqual(hrefs(out), [
-    'https://gitcode.com/grape-dev/grape/pulls/3045',
+    'https://gitcode.com/grape-dev/grape/pull/3045',
   ]);
 });
 

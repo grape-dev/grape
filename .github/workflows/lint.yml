@@ -1110,7 +1110,7 @@ jobs:
                             tests/runtime/test_issue_6100_clone_username_derivation.py
       - name: "Chat bubble PR/Issue linkify regression (issue #6099)"
         # Issue #6099：会话气泡 #N 链接化曾把 PR 编号一律跳 /issues/N，且把 marked
-        # 已渲染的显式 <a>#N</a> 二次改写成嵌套 <a>。本步骤守 PR#→/pulls、Issue#/裸号
+        # 已渲染的显式 <a>#N</a> 二次改写成嵌套 <a>。本步骤守 PR#→/pull、Issue#/裸号
         # →/issues、既有 <a> 不被改写、无 repoKey 不链接，正文与会话头共用同一规则。
         # 与 PR 描述「测试」段同一命令，PR 上可直接复算用例数。
         run: node tests/js/test_issue_6099_chat_pr_issue_linkify.js
