@@ -1,7 +1,7 @@
 {
   "contract_version": "2.3.1a1",
-  "endpoint_count": 424,
-  "min_endpoint_count": 381,
+  "endpoint_count": 429,
+  "min_endpoint_count": 386,
   "groups": [
     "a2a",
     "agents",
@@ -40,6 +40,6 @@
     "track",
     "version"
   ],
-  "change_reason": "Issue #5518 插件市场新增 POST /api/plugin-market/convert（无代码生成向导薄端点）",
-  "source_commit": "366ecf7c9"
+  "change_reason": "PR #2871: contract baseline refresh — restore the two obs sandbox endpoints (/api/obs/sandbox-setup, /api/obs/sandbox-resource) that were trimmed from the checked-in baseline while their routes stayed live, and register the three plugin observability endpoints (obs plugin-calls, plugin-calls/summary, plugin-coverage) so the A14 single-direction gate reflects the rendered contract (429 paths)",
+  "source_commit": "d837f7a13"
 }

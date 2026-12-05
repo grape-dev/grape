@@ -12965,14 +12965,36 @@
           "plugins"
         ],
         "summary": "List plugins",
-        "description": "Lists installed plugins (plugin.json manifests registered server-side, #1089).",
+        "description": "Lists installed plugins visible to the current context (org all + repo current repo + user self, Issue #5509; #1089).",
         "operationId": "plugins_runtime_list",
+        "parameters": [
+          {
+            "name": "repo",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Repo"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "Successful Response",
             "content": {
               "application/json": {
                 "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
               }
             }
           }
@@ -12997,7 +13019,7 @@
           "plugins"
         ],
         "summary": "Install plugin",
-        "description": "Installs (registers) a plugin from its plugin.json manifest; bundled_skills linkage: missing skills are created and annotated, existing skills only annotated (#1089 hook ⑤). Issue #5430: credentials accepts registry {key,label,required}, A1 list [{name,...}] and A1 object-table forms; bundled_skills accepts registry and A1 {name,path} forms. For A1 plugin.json-only market packages (derived B1 manifest), credentials/bundled_skills are not part of the B1 projection — the caller passes them from the package's A1 plugin.json (also exposed as `plugin_json` in GET /api/plugins/by-id/{id}).",
+        "description": "Installs (registers) a plugin from its plugin.json manifest; bundled_skills linkage: missing skills are created and annotated, existing skills only annotated (#1089 hook ⑤). Issue #5509: scope=repo requires repo (must be a member) and is visible to all repo members; scope=user is visible to the caller only. org writes are not accepted. Issue #5430: credentials accepts registry {key,label,required}, A1 list [{name,...}] and A1 object-table forms; bundled_skills accepts registry and A1 {name,path} forms. For A1 plugin.json-only market packages (derived B1 manifest), credentials/bundled_skills are not part of the B1 projection — the caller passes them from the package's A1 plugin.json (also exposed as `plugin_json` in GET /api/plugins/by-id/{id}).",
         "operationId": "plugins_runtime_install",
         "requestBody": {
           "content": {
@@ -13081,7 +13103,7 @@
           "plugins"
         ],
         "summary": "List plugin install requests",
-        "description": "Issue #5490: reads the unified plugin install queue (`plugin_install_requests`) for console queue-state rendering. Filters by repo_key/runtime_id/plugin_name; newest first.",
+        "description": "Issue #5490: reads the unified plugin install queue (`grape_t_plugin_install_requests`) for console queue-state rendering. Filters by repo_key/runtime_id/plugin_name; newest first.",
         "operationId": "plugins_install_requests_list",
         "parameters": [
           {
@@ -13268,7 +13290,7 @@
           "plugins"
         ],
         "summary": "Plugin detail",
-        "description": "Returns one installed plugin by name (credentials / bundled_skills resolved).",
+        "description": "Returns one installed plugin by name within the caller's repo/user context (credentials / bundled_skills resolved).",
         "operationId": "plugins_runtime_detail",
         "parameters": [
           {
@@ -13278,6 +13300,16 @@
             "schema": {
               "type": "string",
               "title": "Name"
+            }
+          },
+          {
+            "name": "repo",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Repo"
             }
           }
         ],
@@ -13330,6 +13362,26 @@
               "type": "string",
               "title": "Name"
             }
+          },
+          {
+            "name": "scope",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Scope"
+            }
+          },
+          {
+            "name": "repo",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Repo"
+            }
           }
         ],
         "responses": {
@@ -13372,7 +13424,7 @@
           "plugins"
         ],
         "summary": "Plugin bundled skills",
-        "description": "Returns the plugin's bundled_skills with skill-market rows (annotation state).",
+        "description": "Returns the plugin's bundled_skills within the caller's repo/user context (annotation state).",
         "operationId": "plugins_runtime_bundled_skills",
         "parameters": [
           {
@@ -13382,6 +13434,16 @@
             "schema": {
               "type": "string",
               "title": "Name"
+            }
+          },
+          {
+            "name": "repo",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Repo"
             }
           }
         ],
@@ -13498,6 +13560,16 @@
             "schema": {
               "type": "string",
               "title": "Name"
+            }
+          },
+          {
+            "name": "repo",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Repo"
             }
           }
         ],
@@ -16326,7 +16398,7 @@
           "scenes"
         ],
         "summary": "Scene engine online status",
-        "description": "On-demand engine probe for one scene (moved out of /scenes/with-pipeline, Issue #501). Returns offline_nodes / sre_unbound / all_offline for the given scene; probe failures degrade to no-warning. Issue #3508: adds per-engine structured health entries engines:[{id, name, health_score, reachability, reason, node}] plus low_score_nodes (engines reachable but below health threshold, distinct from physically unreachable offline_nodes); internal query errors degrade to 2xx {degraded, error} instead of a raw 500.",
+        "description": "On-demand engine probe for one scene (moved out of /scenes/with-pipeline, Issue #501). Returns offline_nodes / sre_unbound / all_offline for the given scene; probe failures degrade to no-warning. Issue #3508: adds per-engine structured health entries engines:[{id, name, health_score, reachability, reason, node}] plus low_score_nodes (engines reachable but below health threshold, distinct from physically unreachable offline_nodes); internal query errors degrade to 2xx {degraded, error} instead of a raw 500. Issue #4506: health-score read failures are marked explicitly — engines[] carry health_degraded/health_error, the payload adds degraded_nodes/health_unavailable, and degraded engines are never counted as offline/low-score. health_unavailable is the scene-wide flag: true when degraded_nodes is non-empty, and also true on the global-failure fallback where the whole status query failed (degraded=true, degraded_nodes empty).",
         "operationId": "scenes_engine_status",
         "parameters": [
           {
@@ -31001,6 +31073,468 @@
         "x-token-scope": "dual"
       }
     },
+    "/api/obs/plugin-calls/summary": {
+      "get": {
+        "tags": [
+          "observability"
+        ],
+        "summary": "Plugin call aggregates (per-plugin usage / failure rate / trend)",
+        "description": "Aggregated plugin call stats for the Observability plugins section: per-plugin calls, failed (outcome failed|timeout), failure rate, avg duration, last call time and a bucketed trend series (auto granularity: hourly <= 72h, daily above; ?buckets only coarsens). Default buckets=24 so the trend card renders out of the box; buckets=0 disables the series. Scope is always the caller's visible repositories; machine-level calls without a repo are excluded; an out-of-scope ?repo returns 404.",
+        "operationId": "obs_plugin_calls_summary",
+        "parameters": [
+          {
+            "name": "range_hours",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 24,
+              "title": "Range Hours"
+            }
+          },
+          {
+            "name": "repo",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Repo"
+            }
+          },
+          {
+            "name": "ts_end",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Ts End"
+            }
+          },
+          {
+            "name": "buckets",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 24,
+              "title": "Buckets"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/obs/plugin-calls": {
+      "get": {
+        "tags": [
+          "observability"
+        ],
+        "summary": "Plugin call audit detail (paged, redacted)",
+        "description": "Paged plugin call audit rows for the Observability plugins section. Each row carries the audit fields (plugin / command / adapter / outcome / exit_code / task_id / runtime_id / repo_key) and a redacted error_json; secrets are masked before storage and masked again on the way out. Filters: plugin, command, adapter, outcome, repo, task_id, keyword, time range, duration min/max (ms), limit/offset. Scope is the caller's visible repositories (machine-level calls are excluded); an out-of-scope ?repo returns 404.",
+        "operationId": "obs_plugin_calls",
+        "parameters": [
+          {
+            "name": "plugin",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Plugin"
+            }
+          },
+          {
+            "name": "command",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Command"
+            }
+          },
+          {
+            "name": "adapter",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Adapter"
+            }
+          },
+          {
+            "name": "outcome",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Outcome"
+            }
+          },
+          {
+            "name": "repo",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Repo"
+            }
+          },
+          {
+            "name": "task_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Task Id"
+            }
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Q"
+            }
+          },
+          {
+            "name": "since",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Since"
+            }
+          },
+          {
+            "name": "until",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Until"
+            }
+          },
+          {
+            "name": "duration_min",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Duration Min"
+            }
+          },
+          {
+            "name": "duration_max",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Duration Max"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 100,
+              "title": "Limit"
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 0,
+              "title": "Offset"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/obs/plugin-coverage": {
+      "get": {
+        "tags": [
+          "observability"
+        ],
+        "summary": "Plugin install coverage matrix (registry facts x engine self-reports)",
+        "description": "Cross-engine plugin coverage matrix for the Observability plugins section. Rows come from the install registry grape_t_plugin_registry (the only source of install facts); each cell reflects the engine's self-reported installed_plugins (source=runtime_self_report) as a HINT only — it never overrides the registry fact, and an engine that did not report a plugin yields presence=missing. Columns are the installed engines bound to the caller's visible credentials; include_disabled=true keeps disabled rows (marked status=disabled), the default filters them via the single disabled-plugin entry point. An out-of-scope ?repo returns 404.",
+        "operationId": "obs_plugin_coverage",
+        "parameters": [
+          {
+            "name": "include_disabled",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": false,
+              "title": "Include Disabled"
+            }
+          },
+          {
+            "name": "repo",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Repo"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/obs/sandbox-setup": {
+      "get": {
+        "tags": [
+          "observability"
+        ],
+        "summary": "Cloud sandbox setup failures/retries by reason and provider (visible scope)",
+        "description": "云沙箱建箱失败/重试指标（Issue #4449）：按 reason × provider 维度。\n\n数据源是 `agent_tasks.errors` 的累计条目 `SANDBOX_SETUP_STATS`（每次建箱尝试计数，\n容量类抖动被退避吸收的轮次也在内），因此能看到「抖动被吸收」与「持续容量不足」的区别。\n可见范围后端强制：只返回调用者可见仓库的行。",
+        "operationId": "obs_sandbox_setup",
+        "parameters": [
+          {
+            "name": "window_sec",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 300,
+              "title": "Window Sec"
+            }
+          },
+          {
+            "name": "repo",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Repo"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/obs/sandbox-resource": {
+      "get": {
+        "tags": [
+          "observability"
+        ],
+        "summary": "Sandbox platform throttling/resource exhaustion requeues (visible repos only)",
+        "description": "沙箱平台限流/资源不足指标（Issue #4888）。\n\n- `rows`：`agent_tasks.errors` 累计条目 `SANDBOX_RESOURCE_STATS` 按\n  仓库 × reason × provider 聚合（回队次数 / throttled / 资源码），只返回调用者可见仓库。\n- Issue #4888 审查 F1（A9，2026-12-02）：原 `providers` 段（各 provider\n  active/max 容量水位）对任意登录用户可见且无任何前端消费者，属越权暴露\n  面——已按运维视角收窄移除；排障请走 admin 管理接口（provider-configs）。\n  仓库维度 rows 的 provider 列保留（调用者本就只看得到自己仓库的回队）。",
+        "operationId": "obs_sandbox_resource",
+        "parameters": [
+          {
+            "name": "window_sec",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 300,
+              "title": "Window Sec"
+            }
+          },
+          {
+            "name": "repo",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Repo"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
     "/api/patrol/findings": {
       "get": {
         "tags": [
@@ -36096,12 +36630,22 @@
             "type": "string",
             "title": "Name",
             "default": ""
+          },
+          "scope": {
+            "type": "string",
+            "title": "Scope",
+            "default": ""
+          },
+          "repo": {
+            "type": "string",
+            "title": "Repo",
+            "default": ""
           }
         },
         "additionalProperties": true,
         "type": "object",
         "title": "PluginInstallBody",
-        "description": "安装请求体 = plugin.json 清单透传（QA Standards-7：Pydantic body）。\n\n清单字段权威校验归 registry.parse_plugin_manifest（credentials/\nbundled_skills 等结构化字段由其校验），这里 extra=\"allow\" 保持\nplugin.json 全字段透传，仅约束必须为 JSON 对象。"
+        "description": "安装请求体 = plugin.json 清单透传（QA Standards-7：Pydantic body）。\n\nIssue #5509：新增 scope/repo（装到仓库/个人）。清单字段权威校验仍归\nregistry.parse_plugin_manifest（credentials/bundled_skills 等结构化字段\n由其校验），这里 extra=\"allow\" 保持 plugin.json 全字段透传。"
       },
       "PluginInstallRequestCreateBody": {
         "properties": {
@@ -36144,11 +36688,21 @@
             "type": "string",
             "title": "Status",
             "default": ""
+          },
+          "scope": {
+            "type": "string",
+            "title": "Scope",
+            "default": ""
+          },
+          "repo": {
+            "type": "string",
+            "title": "Repo",
+            "default": ""
           }
         },
         "type": "object",
         "title": "PluginStatusBody",
-        "description": "启停插件（Issue #5490）：installed ↔ disabled，不卸载。"
+        "description": "启停插件（Issue #5490）：installed ↔ disabled，不卸载。\n\nIssue #5509：scope/repo 用于定位三档归属中的具体安装行。"
       },
       "PolishBody": {
         "properties": {
@@ -38913,12 +39467,11 @@
   "x-changelog": {
     "version": "2.3.1a1",
     "added": [
-      "/api/plugin-market/convert",
-      "/api/plugins/install-requests",
-      "/api/plugins/{name}/status",
-      "/api/scenes/plugins/{agent_type}",
-      "/api/scenes/{scene_id}/nodes/{node_id}/plugins",
-      "/api/settings/agent-runtimes/{rid}/desired-plugins"
+      "/api/obs/plugin-calls",
+      "/api/obs/plugin-calls/summary",
+      "/api/obs/plugin-coverage",
+      "/api/obs/sandbox-resource",
+      "/api/obs/sandbox-setup"
     ],
     "removed": [],
     "deprecated": [
@@ -38977,7 +39530,7 @@
     ],
     "breaking_version": "2.3.1a1"
   },
-  "x-endpoint-count": 424,
+  "x-endpoint-count": 429,
   "x-groups": [
     "a2a",
     "agents",
@@ -39016,8 +39569,8 @@
     "track",
     "version"
   ],
-  "x-source-commit": "366ecf7c9",
-  "x-generated-at": "2026-12-03T19:02:09.346958+00:00",
-  "change_reason": "Issue #5518 插件市场新增 POST /api/plugin-market/convert（无代码生成向导薄端点）",
-  "updated_at": "2026-12-03T19:02:09.350496+00:00"
+  "x-source-commit": "d837f7a13",
+  "x-generated-at": "2026-12-05T05:06:57.954423+00:00",
+  "change_reason": "PR #2871: contract baseline refresh — restore the two obs sandbox endpoints (/api/obs/sandbox-setup, /api/obs/sandbox-resource) that were trimmed from the checked-in baseline while their routes stayed live, and register the three plugin observability endpoints (obs plugin-calls, plugin-calls/summary, plugin-coverage) so the A14 single-direction gate reflects the rendered contract (429 paths)",
+  "updated_at": "2026-12-05T05:06:57.960460+00:00"
 }
