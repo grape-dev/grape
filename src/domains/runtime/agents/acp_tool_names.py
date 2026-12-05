@@ -14,8 +14,26 @@
 
 UNKNOWN_TOOL = "unknown"
 
+# Issue #5377：edit-approval（写权限审批）调用的引擎 toolCallId 前缀形如
+# `edit-approval-28`。该调用常只发 tool_call_update（带 toolCallId + status），
+# 不预先发 tool_call，且无 name/title，导致日志恒为 tool=unknown 且缺 tool_use。
+EDIT_APPROVAL_TOOL = "edit-approval"
+_EDIT_APPROVAL_CALL_ID_PREFIX = "edit-approval"
+
 # 缓存容量上限：单任务内工具调用数远小于此值，超限按插入序淘汰最旧一条防无界增长
 _CACHE_MAX = 4096
+
+
+def tool_name_from_call_id(tool_call_id) -> str:
+    """按 toolCallId 前缀兜底解析真实工具名（Issue #5377）。
+
+    仅识别已知前缀（当前为 edit-approval）；未知前缀返回空串，由调用方
+    按既有 title/unknown 口径兜底，避免误改 terminal/read/patch 等行为。
+    """
+    key = str(tool_call_id or "").strip().lower()
+    if key.startswith(_EDIT_APPROVAL_CALL_ID_PREFIX):
+        return EDIT_APPROVAL_TOOL
+    return ""
 
 
 class ACPToolNameCache:
@@ -43,13 +61,20 @@ class ACPToolNameCache:
         return self._names.get(key, "")
 
 
-def resolve_tool_name(cached: str, title) -> str:
-    """tool_call_update 取名优先级：缓存 → title 解析 → title 原文 → unknown。"""
+def resolve_tool_name(cached: str, title, tool_call_id="") -> str:
+    """tool_call_update 取名优先级：缓存 → title 解析 → toolCallId 前缀 → title 原文 → unknown。
+
+    Issue #5377：edit-approval 调用无 name/title，仅凭 `edit-approval-*`
+    toolCallId 前缀兜底归真实工具名，避免落入 unknown。
+    """
     if cached:
         return cached
     parsed = _tool_name_from_title(title)
     if parsed:
         return parsed
+    from_call_id = tool_name_from_call_id(tool_call_id)
+    if from_call_id:
+        return from_call_id
     if title and str(title).strip():
         return str(title)
     return UNKNOWN_TOOL

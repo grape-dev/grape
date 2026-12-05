@@ -3031,6 +3031,20 @@ def get_issue(owner: str, repo: str, number: int | str, user: dict = Depends(get
             except Exception:  # noqa: BLE001 - 台账写失败不得改变 404/403 契约
                 pass
         raise
+    # Issue #5347：直接读 VCS 正文（不经附件列表路由）时，旧 pending/ 附件链接
+    # 在此按正式归档路径改写后再出口——OBS 签名 URL 直连 OBS 域名不经静态挂载，
+    # 无法 302；回写依赖 list_issue_attachments 触发，本兜底确保渲染即正确。
+    if isinstance(resp, dict):
+        try:
+            from src.domains.runtime.issues_center import (
+                rewrite_pending_attachment_urls, _ATTACH_SYNC_URL_EXPIRES)
+            for _k in ("body", "description"):
+                _txt = resp.get(_k)
+                if isinstance(_txt, str) and "pending/" in _txt:
+                    resp[_k] = rewrite_pending_attachment_urls(
+                        _txt, owner, repo, number, expires=_ATTACH_SYNC_URL_EXPIRES)
+        except Exception as _e:
+            log.warning(f"issue body pending-link rewrite failed {owner}/{repo}#{number}: {_e}")
     # Issue #1005：回显的 milestone 同样补 id（供 QA 断言），state 归一与列表口径一致。
     return _normalize_issue_milestone(resp)
 

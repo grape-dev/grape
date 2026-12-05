@@ -306,6 +306,42 @@ class TestCreateEntryBehavior:
         body = CreateRepoBody(name="ghrepo4787", provider="github", host_after_create=True)
         return create_new_repo(body, user)
 
+    def test_rebuild_path_audits_after_rebuild(self, monkeypatch):
+        """CS2-04：owner 模式库内无密钥 → resolve 删旧重建；入口建新 hook 的留痕
+        必须写 `create_new_repo:after_rebuild`，不能声称「原本没有 hook」。"""
+        self._clean()
+        seen = {"find": [], "setup": [], "remove": []}
+        self._patches(monkeypatch, seen)
+
+        # 同 URL 已有旧 hook（999），库内无 secret → resolve 判 rebuild
+        monkeypatch.setattr("src.domains.mgmt.user.repo_manager.get_hosting_provider_config",
+                            lambda provider: {
+                                **{"bot_token": "tok-global-bot", "bot_username": "grape_bot",
+                                   "webhook_path_b": False, "webhook_dialect": "github_web",
+                                   "find_webhook": lambda tok, o, r, u: 999,
+                                   "setup_webhook": lambda tok, o, r, u, **kw: 4787,
+                                   "remove_webhook": lambda tok, o, r, hid: seen["remove"].append(hid),
+                                   "db_token_field": "github_webhook_token",
+                                   "db_bot_token_field": "bot_github_token",
+                                   "setup_webhook_kwargs": lambda secret, wh, pb: {"webhook_secret": secret}},
+                            })
+        import src.domains.mgmt.user.db as mgmt_db
+        monkeypatch.setattr(mgmt_db, "get_webhook_secret", lambda rk: "")
+
+        from src.domains.mgmt.routes import repos as repos_mod
+
+        rows = []
+        monkeypatch.setattr(repos_mod, "audit_webhook_write",
+                            lambda ev, detail, **kw: rows.append((ev, detail, kw)))
+
+        out = self._call()
+        assert out.get("hosted") is True, out
+        assert seen["remove"] == [999], f"rebuild 必须删旧 hook：{seen}"
+        creates = [d for _e, d, _k in rows if d.get("action") == "create"]
+        assert creates, f"建 hook 必须有 create 留痕：{rows}"
+        assert creates[-1]["reason"].endswith(":after_rebuild"), creates[-1]
+        assert creates[-1]["reason"].startswith("create_new_repo"), creates[-1]
+
     def test_github_hook_uses_submitter_token_not_global_bot(self, monkeypatch):
         self._clean()
         seen = {"find": [], "setup": [], "remove": []}
@@ -328,7 +364,12 @@ class TestCreateEntryBehavior:
         assert row is not None, "托管成功必须落 managed_repos"
         assert row[0] == 4787
         assert row[1] == "", f"github_webhook_token 列应写空串（验签走 secret），实际 {row[1]!r}"
-        assert row[2] == secret, "落库 webhook_secret 必须与写到 hook 上的一致"
+        # Issue #5374 C1：该列改为信封密文，语义（库内与 hook 上同值）不变——
+        # 断言改为「库里是密文，解密后等于写到 hook 的明文」。
+        from src.domains.mgmt.user.db import _decode_webhook_secret
+        assert row[2] and row[2].count(":") == 2, f"落库必须是密文信封：{row[2]!r}"
+        assert _decode_webhook_secret(row[2]) == secret, \
+            "解密后必须与写到 hook 上的一致"
 
         self._clean()
 

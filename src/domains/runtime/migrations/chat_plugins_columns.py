@@ -1,4 +1,4 @@
-"""chat_agent_session / chat_messages 插件选择列（迁移 202612040003，Issue #5462）。
+"""chat_agent_session / chat_messages 插件选择列（迁移 202612040001，Issue #5462）。
 
 Chat 会话的插件选择从「双源平铺多选 + 内存暂存」升级为可持久化会话默认、
 可按消息溯源：
@@ -21,7 +21,7 @@ TABLE_COLUMNS = (
     ("chat_messages", "plugins", "TEXT DEFAULT ''"),
 )
 
-MIGRATION_VERSION = "202612040003"
+MIGRATION_VERSION = "202612040001"
 MIGRATION_NAME = "issue5462-chat-plugins-columns"
 
 
@@ -51,22 +51,21 @@ def add_chat_plugins_columns(conn=None) -> None:
 def verify_chat_plugins_columns(conn=None) -> None:
     """后置校验：owner 基表两列均在位才盖章。"""
     from src.kernel.config import log
-    from src.kernel.session_manager import db, db_lock
+    from src.kernel.session_manager import db
 
     if conn is None:
         conn = db
     ds = _db_setup()
-    with db_lock:
-        c = conn.cursor()
-        missing = []
-        for table, column, _ddl in TABLE_COLUMNS:
-            if not ds._table_present(c, table) or not ds._is_base_table(c, table):
-                continue
-            if column not in {r[1] for r in c.execute(f"PRAGMA table_info({table})").fetchall()}:
-                missing.append(f"{table}.{column}")
-        if missing:
-            raise RuntimeError(
-                f"{MIGRATION_VERSION} post_check 未收敛：缺列 {missing}（不盖章，下次启动重试）")
+    c = conn.cursor()
+    missing = []
+    for table, column, _ddl in TABLE_COLUMNS:
+        if not ds._table_present(c, table) or not ds._is_base_table(c, table):
+            continue
+        if column not in {r[1] for r in c.execute(f"PRAGMA table_info({table})").fetchall()}:
+            missing.append(f"{table}.{column}")
+    if missing:
+        raise RuntimeError(
+            f"{MIGRATION_VERSION} post_check 未收敛：缺列 {missing}（不盖章，下次启动重试）")
     log.info(f"{MIGRATION_VERSION} post_check 通过：chat plugins 列在位")
 
 

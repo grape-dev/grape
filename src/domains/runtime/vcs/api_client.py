@@ -278,6 +278,11 @@ _CONTENT_TYPE_EXT_MAP = {
     "image/svg+xml": ".svg", "image/png": ".png", "image/bmp": ".bmp",
     "video/mp4": ".mp4", "video/webm": ".webm", "video/quicktime": ".mov",
     "video/x-msvideo": ".avi", "video/x-matroska": ".mkv",
+    # Issue #5316：评论非媒体附件 Content-Type → 扩展名（单一事实源，issues_center 复用）。
+    "text/markdown": ".md", "text/plain": ".txt", "text/csv": ".csv",
+    "application/pdf": ".pdf", "application/zip": ".zip",
+    "application/json": ".json", "application/xml": ".xml",
+    "application/x-yaml": ".yaml", "text/yaml": ".yaml",
 }
 
 
@@ -407,6 +412,35 @@ def extract_gitcode_user_attachment_urls(text: "str | None") -> list[str]:
     return list(dict.fromkeys(urls))
 
 
+def parse_gitcode_user_attachment(url: str) -> dict | None:
+    """Issue #5316：把单条 user-attachments URL 解析为 file_key + original_name。
+
+    覆盖 ``files/<file_key>/<name>`` 与 ``assets/<id>/<hash>/<name>`` 形态；
+    忽略 query/fragment。非 user-attachments 域或残缺路径返回 None。
+    与 ``extract_gitcode_user_attachment_urls`` 共用同一 URL 事实源。
+    """
+    from urllib.parse import urlsplit, unquote
+    try:
+        parts = urlsplit(url or "")
+    except Exception:
+        return None
+    if (parts.netloc or "").lower() != "gitcode.com":
+        return None
+    segs = [s for s in (parts.path or "").split("/") if s]
+    if len(segs) < 4 or segs[0] != "user-attachments" or segs[1] not in ("files", "assets"):
+        return None
+    original_name = unquote(segs[-1])
+    key_segs = segs[2:-1]
+    if not key_segs or not original_name:
+        return None
+    return {
+        "url": url,
+        "file_key": "-".join(key_segs),
+        "original_name": original_name,
+        "source_kind": segs[1],
+    }
+
+
 def _url_ext(url: str) -> str:
     """取 URL 末段小写扩展名（忽略查询串），无扩展名返回空串。"""
     last = (url or "").split("?", 1)[0].split("#", 1)[0].rstrip("/").rsplit("/", 1)[-1]
@@ -434,18 +468,21 @@ def is_media_attachment_url(url: str) -> bool:
     return (not ext) or ext in USER_ATTACHMENT_ALLOWED_EXTS
 
 
-def _attachment_ext(url: str, content_type: str = "", kind: str = "") -> str:
-    """从 URL 末段/Content-Type 推断附件扩展名，仅接受媒体白名单；不合法返回空串。
+def _attachment_ext(url: str, content_type: str = "", kind: str = "",
+                    allowed_exts: "set | None" = None) -> str:
+    """从 URL 末段/Content-Type 推断附件扩展名，仅接受调用方白名单；不合法返回空串。
 
-    外部扩展名（.html/.php/.js 等）绝不透传，避免平台公开静态目录存储型 XSS；
-    调用方拿到空串时应拒绝落盘。
+    默认白名单=媒体附件（Issue #1748 存量行为）；Issue #5316 评论非媒体附件由调用方
+    传入更宽的 ``allowed_exts``。外部扩展名（.html/.php/.js 等）绝不透传，避免平台
+    公开静态目录存储型 XSS；调用方拿到空串时应拒绝落盘。
     """
+    _allowed = USER_ATTACHMENT_ALLOWED_EXTS if allowed_exts is None else allowed_exts
     ext = _url_ext(url)
-    if ext in USER_ATTACHMENT_ALLOWED_EXTS:
+    if ext in _allowed:
         return ext
     ct = (content_type or "").split(";")[0].strip().lower()
     ct_ext = _CONTENT_TYPE_EXT_MAP.get(ct)
-    if ct_ext in USER_ATTACHMENT_ALLOWED_EXTS:
+    if ct_ext in _allowed:
         return ct_ext
     return ""
 
@@ -457,6 +494,76 @@ def _download_user_attachment(url: str, token: str, max_size: int = USER_ATTACHM
         url, token, allowed_prefix=_USER_ATTACHMENT_URL_PREFIX,
         ctype_prefixes=_USER_ATTACHMENT_ALLOWED_CTYPES, max_size=max_size, timeout=timeout,
         label="attachment", ctype_error="unsupported content-type")
+
+
+# Issue #5316：评论里的非媒体附件（.md/.pdf/代码包等）同样需要鉴权下载后转存。
+# 媒体路径（#1748）沿用 image/video/octet-stream 白名单；文件路径放宽到常见文档
+# Content-Type，但落盘扩展名仍由调用方按白名单校验（见 issues_center 的
+# `_comment_attachment_ext`），避免外部扩展名直通公开静态目录。
+USER_ATTACHMENT_FILE_ALLOWED_CTYPES = (
+    "text/", "application/", "image/", "video/", "audio/",
+)
+
+
+def _download_user_attachment_file(url: str, token: str, max_size: int = USER_ATTACHMENT_MAX_SIZE,
+                                   timeout: int = USER_ATTACHMENT_TIMEOUT) -> dict:
+    """Issue #5316：带平台 token 下载评论中的非媒体附件（文档/代码/压缩包等）。"""
+    return _download_authed(
+        url, token, allowed_prefix=_USER_ATTACHMENT_URL_PREFIX,
+        ctype_prefixes=USER_ATTACHMENT_FILE_ALLOWED_CTYPES, max_size=max_size, timeout=timeout,
+        label="attachment", ctype_error="unsupported content-type")
+
+
+# Issue #5316：转存失败兜底代理的短 TTL 签名。平台侧（issues_center）签名生成，
+# 路由侧（routes/issues.py）校验——两者共用本模块，避免签名格式双写漂移。
+# 密钥优先级：专用环境变量 > 域间服务密钥 > 进程内随机密钥（单机部署，跨进程失效即降级 403）。
+_COMMENT_ATTACHMENT_PROXY_SECRET = (
+    (os.environ.get("GRAPE_COMMENT_ATTACHMENT_PROXY_SECRET") or "").strip()
+    or (os.environ.get("GRAPE_SERVICE_SECRET") or "").strip()
+    or __import__("secrets").token_hex(32)
+)
+_COMMENT_ATTACHMENT_PROXY_PURPOSE = "comment_attachment_proxy:v1"
+COMMENT_ATTACHMENT_PROXY_TTL = 600  # 10 分钟；仅用于失败回执里的临时只读地址
+# 数值五源（架构闸 §9）：来源=本项目实测（evidence-v2/numeric_measurements.md
+# 实验 2）。600s（10 分钟）为一次性失败回执内临时只读地址的有效期——短窗口限制
+# 签名地址外泄面。实测：签名/校验成本 0.003ms/次（HMAC-SHA256，n=10000），TTL
+# 时长对性能零负担，600s 纯粹是安全窗口选择；「回执消费典型跨度 << 600s」子项
+# 无法本地实测（本地无引擎任务不出队），需生产 agent 拉取回执时间日志，待决策
+# （登记见 docs/issue-5347/pending-values.md「代登记」节，归属 Issue #5316）。
+
+
+def sign_comment_attachment_proxy(owner: str, repo: str, source_url: str,
+                                  ttl: int = COMMENT_ATTACHMENT_PROXY_TTL) -> tuple[int, str]:
+    """Issue #5316：为 (owner, repo, source_url) 生成短 TTL 签名的 exp + sig。"""
+    import hashlib
+    import hmac as _hmac
+    import time as _time
+    exp = int(_time.time()) + int(ttl)
+    payload = f"{owner}/{repo}\x00{source_url or ''}\x00{exp}"
+    sig = _hmac.new(_COMMENT_ATTACHMENT_PROXY_SECRET.encode(),
+                    f"{_COMMENT_ATTACHMENT_PROXY_PURPOSE}\x00{payload}".encode(),
+                    hashlib.sha256).hexdigest()
+    return exp, sig
+
+
+def verify_comment_attachment_proxy(owner: str, repo: str, source_url: str,
+                                    exp, sig: str) -> bool:
+    """Issue #5316：校验短 TTL 签名（常量时间比较，拒绝过期/超长 TTL 的伪造）。"""
+    import hashlib
+    import hmac as _hmac
+    import time as _time
+    try:
+        exp_i = int(exp)
+    except Exception:
+        return False
+    now = int(_time.time())
+    if exp_i <= now or exp_i > now + int(COMMENT_ATTACHMENT_PROXY_TTL):
+        return False
+    payload = f"{owner}/{repo}\x00{source_url or ''}\x00{exp_i}"
+    expected = _hmac.new(_COMMENT_ATTACHMENT_PROXY_SECRET.encode(),
+                         f"{_COMMENT_ATTACHMENT_PROXY_PURPOSE}\x00{payload}".encode(),
+                         hashlib.sha256).hexdigest()
+    return _hmac.compare_digest(str(sig or ""), expected)
 
 
 def _dedup_error_text(data: dict) -> str:
@@ -811,6 +918,74 @@ class VcsApiClient:
             self._ledger("issue_meta", issue_number, issue_number)
         return _resp
 
+    def update_issue_body(self, issue_number: int, body: str, title: str = "",
+                          timeout: int = 30) -> dict:
+        """回写 Issue 正文（Issue #5347：附件由 pending/ 归档后修正正文链接）。
+
+        形态按平台卡派生（与 ``create_issue`` / ``add_issue_labels`` 同口径）：
+        - GitLab → ``PUT /issues/{n}`` + ``description``（``title`` 可选）；
+        - Gitee 系 v5（``issue_write_form=owner_param``）→ ``PATCH /repos/{owner}/issues/{n}``
+          只认 form（JSON 会 400 "body不能为空"），body 必带 ``repo`` 与 ``title``；title
+          缺省回取，回取不可用时**不**发写请求——v5 空 ``title`` 会当覆盖值清空标题
+          （D41/S61 实弹观测，``close_issue`` 同款早退）；
+        - GitCode v5（``issue_update_owner_path``）→ ``PATCH /repos/{owner}/issues/{n}``
+          + JSON，body 带 ``repo``（``issue_body_repo_bare`` 决定裸仓名/全名）与
+          ``title``（缺省回取，取不到则省略）；
+        - 其余 → ``PATCH /repos/{o}/{r}/issues/{n}`` + ``body``。
+
+        QA 第 5 轮 P0-1：同类内曾有双定义（本 #5347 版被后置 D41/S61 版遮蔽），
+        运行时绑定后者 → 调用方传 ``title=`` 抛 ``TypeError`` 被外层 ``except`` 吞掉，
+        #5347 正文回写从不执行。已合并为单一实现（两版语义并集）。
+        """
+        card = self._platform_card()
+        if card is None:
+            return self._unsupported()
+        _title = str(title or "").strip()
+        if self._dialect_is_gitlab():
+            data = {"description": body}
+            if _title:
+                data["title"] = _title
+            _resp = self._request("PUT", self._generic_path("", f"/issues/{issue_number}"),
+                                  data, timeout=timeout)
+        elif getattr(card, "issue_write_form", "repo_path") == "owner_param":
+            # Gitee v5 form 早退（D41/S61）：owner 级端点必带 repo+title，
+            # title 不可用宁可不改正文也不能清空标题。
+            if not _title:
+                _info = self.get_issue(issue_number, timeout=timeout)
+                _title = str(_info.get("title") or "").strip() if isinstance(_info, dict) else ""
+                if not isinstance(_info, dict) or "error" in _info or not _title:
+                    detail = str(_info)[:200] if not isinstance(_info, dict) or "error" in _info \
+                        else "empty title"
+                    log.warning(f"VcsApiClient.update_issue_body: title unavailable "
+                                f"({self.provider}/{self.owner}/{self.repo}#{issue_number}): {detail}")
+                    return {"error": "issue_title_unavailable", "detail": detail}
+            _resp = self._request("PATCH", f"/repos/{self.owner}/issues/{issue_number}",
+                                  {"body": body, "repo": self.repo, "title": _title},
+                                  form=True, timeout=timeout)
+        elif self._ability("issue_update_owner_path"):
+            data = {"body": body,
+                    "repo": (self.repo if self._ability("issue_body_repo_bare")
+                             else f"{self.owner}/{self.repo}")}
+            if not _title:
+                cur = self.get_issue(issue_number, timeout=timeout)
+                if isinstance(cur, dict) and "error" not in cur:
+                    _title = str(cur.get("title") or "").strip()
+            if _title:
+                data["title"] = _title
+            _resp = self._request(
+                "PATCH", f"/repos/{self.owner}/issues/{issue_number}", data,
+                timeout=timeout)
+        else:
+            _resp = self._request(
+                "PATCH", self._generic_path(
+                    f"/repos/{self.owner}/{self.repo}/issues/{issue_number}",
+                    f"/issues/{issue_number}"), {"body": body}, timeout=timeout)
+        if isinstance(_resp, dict) and "error" not in _resp:
+            # Issue #453：正文修改台账记 issue_edit（与 _patch_issue_body 同口径），
+            # 编辑回声按正文指纹对账；记 issue_meta 会漏对账。
+            self._ledger("issue_edit", issue_number, issue_number, body)
+        return _resp
+
     # === Issue 关闭 ===
 
     def close_issue(self, issue_number: int) -> dict:
@@ -856,43 +1031,6 @@ class VcsApiClient:
         if isinstance(_resp, dict) and "error" not in _resp:
             self._ledger("issue_close", issue_number, issue_number)
         return _resp
-
-    # === Issue 正文写（多任务模式 marker）===
-
-    def update_issue_body(self, issue_number: int, body: str, timeout: int = 30) -> dict:
-        """改写 Issue 正文（D41/S61：写端点形态按平台卡派生）。
-
-        Gitee 系 v5 实弹观测（``issue_write_form=owner_param``）：``PATCH
-        /repos/{owner}/issues/{n}`` 只认 ``x-www-form-urlencoded``（JSON body 会 400
-        "body不能为空"，同 ``_post_gitcode_issue`` 建单观测），且 owner 级端点必须带
-        ``repo`` 与 ``title``（title 回取，与 ``close_issue`` 同款）。
-
-        GitHub / GitCode（repo_path + JSON）与 GitLab（``description``）形态保持既有语义。
-        title 回取失败（``get_issue`` 返回 error dict / 非 dict / 空标题）时**不**发写请求：
-        Gitee v5 会把空 ``title`` 当覆盖值，宁可不改正文也不能清空标题（``add_issue_labels``
-        对 issue_read_failed 即同口径）。
-        """
-        card = self._platform_card()
-        if card is None:
-            return self._unsupported()
-        if self._dialect_is_gitlab():
-            return self._request("PUT", self._generic_path("", f"/issues/{issue_number}"),
-                                 {"description": body}, timeout=timeout)
-        if getattr(card, "issue_write_form", "repo_path") == "owner_param":
-            _info = self.get_issue(issue_number, timeout=timeout)
-            _title = str(_info.get("title") or "").strip() if isinstance(_info, dict) else ""
-            if not isinstance(_info, dict) or "error" in _info or not _title:
-                detail = str(_info)[:200] if not isinstance(_info, dict) or "error" in _info \
-                    else "empty title"
-                log.warning(f"VcsApiClient.update_issue_body: title unavailable "
-                            f"({self.provider}/{self.owner}/{self.repo}#{issue_number}): {detail}")
-                return {"error": "issue_title_unavailable", "detail": detail}
-            return self._request("PATCH", f"/repos/{self.owner}/issues/{issue_number}",
-                                 {"body": body, "repo": self.repo, "title": _title},
-                                 form=True, timeout=timeout)
-        return self._request("PATCH", self._generic_path(
-            f"/repos/{self.owner}/{self.repo}/issues/{issue_number}",
-            f"/issues/{issue_number}"), {"body": body}, timeout=timeout)
 
     # === Issue 查重（D36/S56 端口方法）===
 
@@ -1379,6 +1517,13 @@ class VcsApiClient:
         匿名拉取返回 401；带 token 可正常下载。token 仅用于请求头，不进入日志与返回值。
         """
         return _download_user_attachment(url, self.token, max_size=max_size, timeout=timeout)
+
+    # === Issue #5316：user-attachments 评论非媒体附件（文档/代码/压缩包）鉴权下载 ===
+
+    def download_user_attachment_file(self, url: str, max_size: int = USER_ATTACHMENT_MAX_SIZE,
+                                      timeout: int = USER_ATTACHMENT_TIMEOUT) -> dict:
+        """携带平台 token 下载评论中的非媒体附件（gitcode.com/user-attachments/...）。"""
+        return _download_user_attachment_file(url, self.token, max_size=max_size, timeout=timeout)
 
     # === Issue #315：user-images 图片鉴权下载 ===
 

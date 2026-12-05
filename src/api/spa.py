@@ -86,7 +86,8 @@ def install_spa_routes(app: FastAPI) -> None:
     _ISSUE_ATTACH_DIR = os.path.join(_WS_DIR, "..", "data", "issue_attachments")
     os.makedirs(_ISSUE_ATTACH_DIR, exist_ok=True)
     if "issue_attachments" not in _mounted:
-        app.mount("/static/issue_attachments", StaticFiles(directory=_ISSUE_ATTACH_DIR), name="issue_attachments")
+        from src.api.server_common import IssueAttachmentStaticFiles
+        app.mount("/static/issue_attachments", IssueAttachmentStaticFiles(directory=_ISSUE_ATTACH_DIR), name="issue_attachments")
 
     # Community uploads
     _api_dir = os.path.dirname(os.path.abspath(__file__))

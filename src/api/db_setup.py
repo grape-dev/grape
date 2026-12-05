@@ -14317,7 +14317,7 @@ register_migration(
     post_check=_post_broadcast_enabled_column,
 )
 
-# ===== Issue #5462：Chat 会话插件持久化/消息溯源列（202612040003）=====
+# ===== Issue #5462：Chat 会话插件持久化/消息溯源列（202612040001）=====
 # chat_agent_session.plugins（会话默认插件）+ chat_messages.plugins（消息实际携带插件），
 # JSON 字符串数组、默认空。补列 SQL 住属主域 runtime/migrations，这里只做登记接线。
 from src.domains.runtime.migrations.chat_plugins_columns import (  # noqa: E402
@@ -14325,7 +14325,7 @@ from src.domains.runtime.migrations.chat_plugins_columns import (  # noqa: E402
     verify_chat_plugins_columns as _post_chat_plugins_columns,
 )
 register_migration(
-    version="202612040003",
+    version="202612040001",
     name="issue5462-chat-plugins-columns",
     kind="safe",
     domains=("runtime",),
@@ -14333,7 +14333,7 @@ register_migration(
     post_check=_post_chat_plugins_columns,
 )
 
-# ===== Issue #5509：插件安装归属三档（202612040002）=====
+# ===== Issue #5509：插件安装归属三档（202612040006，dev 合并后改号：001/002 已被 dev 盖章占用）=====
 # grape_t_plugin_registry 补 scope/owner_id，唯一键改 (name,scope,owner_id)，
 # 存量行归一 org 档（全量可见不变）。重建表迁移住 mgmt 域 migrations。
 from src.domains.mgmt.migrations.plugin_registry_scope import (  # noqa: E402
@@ -14341,7 +14341,7 @@ from src.domains.mgmt.migrations.plugin_registry_scope import (  # noqa: E402
     verify_plugin_registry_scope as _post_plugin_registry_scope,
 )
 register_migration(
-    version="202612040002",
+    version="202612040006",
     name="issue5509-plugin-registry-scope",
     kind="cleanup",
     domains=("mgmt",),

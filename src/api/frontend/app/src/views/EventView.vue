@@ -279,6 +279,35 @@
       </div>
     </Teleport>
 
+    <!-- ═══ 清除自循环标记并重派（Issue #4965，owner/维护者） ═══ -->
+    <Teleport to="body">
+      <div v-if="clearSelfLoop.open" class="ev__glass-mask" @click.self="clearSelfLoop.open = false">
+        <div class="ev__glass">
+          <div class="ev__glass-ic ev__glass-ic--orange">🧹</div>
+          <div>
+            <div class="ev__glass-title">{{ t('clear_self_loop_title') }}</div>
+            <div class="ev__glass-sub">Seq #{{ clearSelfLoop.seq }}</div>
+          </div>
+          <div class="ev__glass-desc">{{ t('clear_self_loop_desc', { reason: clearSelfLoop.reasonCode || 'unknown' }) }}</div>
+          <div class="ev__glass-label">{{ t('clear_self_loop_reason_label') }}</div>
+          <textarea
+            v-model="clearSelfLoop.reason"
+            class="ev__glass-input"
+            rows="3"
+            :placeholder="t('clear_self_loop_reason_placeholder')"
+          ></textarea>
+          <div class="ev__glass-btns">
+            <button class="bt bt-o bt-s" @click="clearSelfLoop.open = false">
+              {{ t('clear_self_loop_cancel') }}
+            </button>
+            <button class="bt bt-p bt-s" :disabled="clearSelfLoop.submitting" @click="doClearSelfLoop">
+              {{ t('clear_self_loop_confirm') }}
+            </button>
+          </div>
+        </div>
+      </div>
+    </Teleport>
+
     <!-- ═══ A2A 补发选择 ═══ -->
     <Teleport to="body">
       <div v-if="a2aRedo.open" class="ev__glass-mask" @click.self="a2aRedo.open = false">
@@ -471,6 +500,18 @@ const DEFAULTS = {
   redispatch_desc: '将此事件重新派发给可用引擎执行，原任务上下文保留。',
   redispatch_cancel: '取消',
   redispatch_confirm: '确认派发',
+  btn_clear_self_loop: '清除自循环标记并重派',
+  clear_self_loop_title: '清除自循环标记并重派',
+  clear_self_loop_desc:
+    '该事件曾被自循环检测拦截（{reason}）。清除标记后将立即重派，可能再次触发循环；影响范围为当前仓库该 issue 该事件类型的自循环留痕。请填写清除原因，操作将写入审计。',
+  clear_self_loop_reason_label: '清除原因（必填）',
+  clear_self_loop_reason_placeholder: '请说明清除原因，将写入审计…',
+  clear_self_loop_cancel: '取消',
+  clear_self_loop_confirm: '确认清除并重派',
+  clear_self_loop_reason_required: '请填写清除原因',
+  clear_self_loop_toast_success: '已清除自循环标记并重派',
+  clear_self_loop_toast_not_cleared: '重派已完成，但标记清除未确认，请稍后重试',
+  clear_self_loop_toast_failed: '清除并重派失败：{msg}',
   local_retry_title: '本机重试',
   local_retry_desc: '在本机直接重跑该任务（不经引擎调度）。',
   local_retry_cancel: '取消',
@@ -759,6 +800,13 @@ const statusText = computed(() => {
       '</button> <button class="bt bt-o bt-s" style="margin-left:4px" data-ev-act="localretry">' +
       esc(t('btn_local_retry')) +
       '</button>'
+  // Issue #4965：自循环拦截事件的 owner/维护者自助清除入口（后端仍做权限强校验）
+  const ss = d.self_service || {}
+  if (ss.blocked && ss.allowed)
+    html +=
+      ' <button class="bt bt-o bt-s" style="margin-left:8px" data-ev-act="clearselfloop">' +
+      esc(t('btn_clear_self_loop')) +
+      '</button>'
   if (a2a)
     html +=
       ' <button class="bt bt-o bt-s" style="margin-left:8px" data-ev-act="a2aredo">' +
@@ -949,6 +997,7 @@ function onInfoClick(ev) {
   if (!a) return
   const act = a.dataset.evAct
   if (act === 'redispatch') ((redispatch.open = true), (redispatch.seq = data.value.seq))
+  else if (act === 'clearselfloop') openClearSelfLoop(data.value.seq, data.value.self_loop_reason)
   else if (act === 'localretry') ((localRetry.open = true), (localRetry.seq = data.value.seq))
   else if (act === 'a2aredo') openA2aRedo(data.value.seq)
   else if (act === 'terminate') doTerminateEvent(data.value.seq)
@@ -1509,6 +1558,45 @@ function openFeedback() {
 
 // ── 重派发/本机重试/A2A ──
 const redispatch = reactive({ open: false, seq: 0 })
+// Issue #4965：owner/维护者受控清除自循环标记并重派
+const clearSelfLoop = reactive({ open: false, seq: 0, reason: '', reasonCode: '', submitting: false })
+function openClearSelfLoop(seq, reasonCode) {
+  clearSelfLoop.seq = seq
+  clearSelfLoop.reason = ''
+  clearSelfLoop.reasonCode = reasonCode || ''
+  clearSelfLoop.submitting = false
+  clearSelfLoop.open = true
+}
+function doClearSelfLoop() {
+  const reason = (clearSelfLoop.reason || '').trim()
+  if (!reason) {
+    G.app.showToast(t('clear_self_loop_reason_required'))
+    return
+  }
+  clearSelfLoop.submitting = true
+  G.API.post('/events/' + clearSelfLoop.seq + '/redispatch', {
+    clear_self_loop: true,
+    reason: reason,
+  })
+    .then(function (d) {
+      clearSelfLoop.open = false
+      clearSelfLoop.submitting = false
+      const cleared = d && d.self_loop_cleared
+      const clearedAny = cleared && (cleared.cleared_skipped || cleared.cleared_ledger)
+      G.app.showToast(t(clearedAny
+        ? 'clear_self_loop_toast_success'
+        : 'clear_self_loop_toast_not_cleared'))
+      G.app.nav('event', d && d.event_seq ? d.event_seq : clearSelfLoop.seq)
+    })
+    .catch(function (e) {
+      clearSelfLoop.submitting = false
+      G.app.showToast(
+        t('clear_self_loop_toast_failed', {
+          msg: (e.detail && e.detail.message) || e.message || e
+        })
+      )
+    })
+}
 function doRedispatch() {
   redispatch.open = false
   G.API.post('/events/' + redispatch.seq + '/redispatch')
@@ -1523,6 +1611,11 @@ function doRedispatch() {
       G.app.nav('event', (d && d.event_seq) ? d.event_seq : redispatch.seq)
     })
     .catch(function (e) {
+      const ss = e.detail && e.detail.self_service
+      if (ss && ss.blocked && ss.allowed) {
+        // Issue #4965：失败响应携带自助入口标识——有权限的 owner 直接进入清除确认
+        openClearSelfLoop(ss.event_seq || redispatch.seq, ss.reason_code)
+      }
       G.app.showToast(
         t('redispatch_toast_failed', { msg: (e.detail && e.detail.message) || e.message || e })
       )
@@ -2620,6 +2713,27 @@ onMounted(function () {
   display: flex;
   gap: 8px;
   justify-content: flex-end;
+}
+.ev__glass-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--t2, #6e6e73);
+  margin-bottom: 6px;
+}
+.ev__glass-input {
+  width: 100%;
+  box-sizing: border-box;
+  resize: vertical;
+  min-height: 64px;
+  margin-bottom: 14px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--hairline);
+  background: var(--bg);
+  color: var(--t, #1d1d1f);
+  font-size: 12px;
+  line-height: 1.5;
+  font-family: inherit;
 }
 .ev__a2a-list {
   display: flex;

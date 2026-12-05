@@ -89,6 +89,20 @@ jobs:
         # and the dashboard scene list must render the repo-shared pin flag with a
         # working toggle (state only changes after the pin request succeeds).
         run: node tests/js/test_scene_display_name_and_pin.js
+      - name: Scene apply guide + plugins deep link regression (issue #5515)
+        # Issue #5515 复审 Required：本单新增的纯函数 buildGuide（三段分组 / 同插件去重 /
+        # 空态）、SceneMarket + SceneApplyGuideDialog 接线、插件按名深链与 zh/en 词条
+        # 此前只在本地跑过。make lint 只执行 AST 门禁、不跑用例，CI 里没有 node 入口，
+        # 于是「同插件去重、空态、无缺件行为不变、深链守卫与 hash 参数清理」被改坏都不会变红。
+        # 与 PR 描述「测试」段同一命令，PR 上可直接复算用例数。
+        run: node tests/js/test_issue_5515_scene_apply_guide.js
+      - name: Scene apply missing plugins collection regression (issue #5515)
+        # 同一复审判据：apply 的 missing_plugins 采集（registry 无命中即缺件 / registry
+        # 命中但 disabled 不算缺件 / 市场在售补 market_id / 未收录 unknown / 同插件去重 /
+        # 两端点响应并列 / 采集异常兜底 [] 不阻塞）此前只跑在本地，CI 无 pytest step 登记。
+        # 与 PR 描述「测试」段同一命令，PR 上可直接复算用例数（与 #4246/#4468 同口径）。
+        run: |
+          python -m pytest -q tests/mgmt/test_issue_5515_scene_missing_plugins.py
       - name: Notify fan-out regression (issue #4158, #3510, #2419)
         # 与 PR 描述「测试」段同一组命令：静态门禁之外，三族通知扇出与 UUID 归一
         # 必须实际跑通，避免只靠 AST 复核声称「不回归」。

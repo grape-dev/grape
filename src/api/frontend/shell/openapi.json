@@ -7097,6 +7097,23 @@
             }
           }
         ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/RedispatchBody"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
         "responses": {
           "200": {
             "description": "Successful Response",
@@ -21017,7 +21034,7 @@
           "issues"
         ],
         "summary": "Issue detail (stage+events+pipeline)",
-        "description": "Single issue detail: base fields + events (seq asc) + pipeline segments + read-only `review_point` (Issue #4063: `review_point.status`/`review_point.references`; status is a projection of the authoritative `issue.status`, identical to `task_status` and `issues status get.status` — no separate review-point state column). Response carries `id`/`issue_number` aliases aligned with `issues status get` (`id` = internal card id, `issue_number` = platform issue number; `number`/`issue_id` kept for compatibility, Issue #4063 In Scope 3 / #3981). D105 string-ident: `number` accepts numeric idents and platform string idents (gitee IK*, # prefix tolerated).",
+        "description": "Single issue detail: base fields + events (seq asc) + pipeline segments + read-only `review_point` (Issue #4063: `review_point.status`/`review_point.references`; status is a projection of the authoritative `issue.status`, identical to `task_status` and `issues status get.status` — no separate review-point state column). Response carries `id`/`issue_number` aliases aligned with `issues status get` (`id` = internal card id, `issue_number` = platform issue number; `number`/`issue_id` kept for compatibility, Issue #4063 In Scope 3 / #3981). D105 string-ident: `number` accepts numeric idents and platform string idents (gitee IK*, # prefix tolerated). Issue #5378: top-level `seq_source`/`as_of`/`latest_seq` label the current readout (live when live events exist, otherwise the selected/archive domain); `pipeline` carries `seq_source` (`live`/`archive`/`merged`)/`seq_sources`/`as_of`/`latest_seq`; optional query `seq_domain` (auto/live/archive/merged) selects the readout domain, and `seq_domain_mismatch`/`seq_domain_mismatch_reasons` is set when the chosen domain excludes existing live events.",
         "operationId": "issues_detail",
         "parameters": [
           {
@@ -21046,6 +21063,18 @@
               "type": "string",
               "title": "Number"
             }
+          },
+          {
+            "name": "seq_domain",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "Issue #5378 readout domain: auto (default, cross-domain merge when live+archive coexist) / live / archive / merged",
+              "default": "auto",
+              "title": "Seq Domain"
+            },
+            "description": "Issue #5378 readout domain: auto (default, cross-domain merge when live+archive coexist) / live / archive / merged"
           }
         ],
         "responses": {
@@ -21159,7 +21188,7 @@
           "issues"
         ],
         "summary": "Issue pipeline roadmap",
-        "description": "Pipeline roadmap of an issue: issue + summary + status + segments. Issue #539: top-level `status` means event execution finished (not requirement completion); business status is exposed via optional `issue_stage`/`issue_task_status`/`review_status`, and each segment output carries optional `task_ref`/`result_ref` (explicit enums: available/pending/unavailable; no restricted logs or credentials). Issue #3891: shares the main resource's resolution chain — an issue that exists on the VCS side but is not registered internally (issue_id=null) returns 200 with an empty pipeline plus `diagnostics{exists:true, has_pipeline_data:false, reason:\"issue_unregistered\", source:\"vcs\"}`; only a confirmed-missing issue returns 404, where `detail.error_code`/`detail.reason` (`issue_not_found` vs `internal_sync_missing`) distinguishes 'does not exist' from 'exists but unverifiable/no pipeline data'.",
+        "description": "Pipeline roadmap of an issue: issue + summary + status + segments. Issue #539: top-level `status` means event execution finished (not requirement completion); business status is exposed via optional `issue_stage`/`issue_task_status`/`review_status`, and each segment output carries optional `task_ref`/`result_ref` (explicit enums: available/pending/unavailable; no restricted logs or credentials). Issue #3891: shares the main resource's resolution chain — an issue that exists on the VCS side but is not registered internally (issue_id=null) returns 200 with an empty pipeline plus `diagnostics{exists:true, has_pipeline_data:false, reason:\"issue_unregistered\", source:\"vcs\"}`; only a confirmed-missing issue returns 404, where `detail.error_code`/`detail.reason` (`issue_not_found` vs `internal_sync_missing`) distinguishes 'does not exist' from 'exists but unverifiable/no pipeline data'. Issue #5378: `segments[].seq_source` labels each segment domain; top-level `seq_source` (`live`/`archive`/`merged`), `seq_sources`, `as_of`, `latest_seq` describe the readout; optional query `seq_domain` (auto/live/archive/merged) selects the domain and `seq_domain_mismatch`/`seq_domain_mismatch_reasons` flags archive-only reads while live events exist.",
         "operationId": "issues_pipeline",
         "parameters": [
           {
@@ -21188,6 +21217,18 @@
               "type": "string",
               "title": "Number"
             }
+          },
+          {
+            "name": "seq_domain",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "Issue #5378 readout domain: auto (default, cross-domain merge when live+archive coexist) / live / archive / merged",
+              "default": "auto",
+              "title": "Seq Domain"
+            },
+            "description": "Issue #5378 readout domain: auto (default, cross-domain merge when live+archive coexist) / live / archive / merged"
           }
         ],
         "responses": {
@@ -32477,19 +32518,19 @@
           "queue": {
             "type": "boolean",
             "title": "Queue",
-            "description": "仅排队，不立即派发：命中同 issue+scene+agent 活跃事件时把本次交办排队，前序事件终态后自动派发；不越过 downstream_running 门禁。也可放 payload.queue（body 顶层优先）。",
+            "description": "仅排队，不立即派发：命中同 issue+scene+agent 活跃事件时把本次交办排队，前序事件终态后自动派发；不越过 downstream_running 门禁。Issue #5379：QA 复审命中 qa_review_downstream_coding_active 时，queue=true 会把复审落 queued 事件（阻塞前序=全部活跃 coding seq），coding 终态后自动补派；未声明 queue 则返回 retryable/retry_after/blocking_seqs 供程序化等待。也可放 payload.queue（body 顶层优先）。",
             "default": false
           },
           "force": {
             "type": "boolean",
             "title": "Force",
-            "description": "立即派发：越过 downstream_running / duplicate_key / active_dispatch 三类派发门禁并立即新建事件。顶层 force（body 顶层）与 payload.force=true 语义等价，任一处为 true 即生效。Issue #2248：idempotency_key 命中终态旧事件（completed/failed/cancelled/timeout）时，force=true 同样越过幂等命中短路，按派生新轮次键落库；活跃事件命中仍返回原事件。注意：对派发门禁（issue+scene+agent 时间窗）更换 idempotency_key 无效。修复轮建议使用带轮次/PR head sha 的新键（如 issue-<N>-a2a-qa-r<轮次>-<sha7>）。",
+            "description": "立即派发：越过 downstream_running / duplicate_key / active_dispatch 三类派发门禁并立即新建事件。顶层 force（body 顶层）与 payload.force=true 语义等价，任一处为 true 即生效。Issue #2248：idempotency_key 命中终态旧事件（completed/failed/cancelled/timeout）时，force=true 同样越过幂等命中短路，按派生新轮次键落库；活跃事件命中仍返回原事件。注意：对派发门禁（issue+scene+agent 时间窗）更换 idempotency_key 无效。修复轮建议使用带轮次/PR head sha 的新键（如 issue-<N>-a2a-qa-r<轮次>-<sha7>）。Issue #5379：force=true 同时放行 QA 复审的 qa_review_* 门禁（合法重审/人工强制场景），不绕过真实并发保护。",
             "default": false
           },
           "source_event_seq": {
             "type": "integer",
             "title": "Source Event Seq",
-            "description": "Issue #2050：源段事件 seq（结构化 handoff 调用必带）。用于审计交棒来源段与幂等键派生；兼容 payload.source_event_seq / payload.source_seq。",
+            "description": "Issue #2050：源段事件 seq（结构化 handoff 调用必带）。用于审计交棒来源段与幂等键派生；兼容 payload.source_event_seq / payload.source_seq。Issue #5379：该 seq 同时用于下游 active 守卫的 source=self 排除——会话 token 不可反查时，显式传入可避免自身 running 事件造成自我阻塞。",
             "default": 0
           },
           "allow_queue": {
@@ -36792,6 +36833,23 @@
         "type": "object",
         "title": "RecoverOrphansBody",
         "description": "Issue #1750：worker 自报活跃任务白名单（可选）。\n\n调用方（worker）在请求体里显式携带内存 active_tasks 的 task id；命中白名单的\n任务视为「worker 自认仍在执行」，直接 skipped_active，优先于年龄闸门与活跃窗口。\n旧版 worker 发空 body → 默认空列表，行为等同现状（字段可选、平滑兼容）。"
+      },
+      "RedispatchBody": {
+        "properties": {
+          "clear_self_loop": {
+            "type": "boolean",
+            "title": "Clear Self Loop",
+            "default": false
+          },
+          "reason": {
+            "type": "string",
+            "title": "Reason",
+            "default": ""
+          }
+        },
+        "type": "object",
+        "title": "RedispatchBody",
+        "description": "Issue #4965：重派可选请求体。\n\nclear_self_loop=True 表示调用方要求执行「owner 受控清除自循环标记并重派」；\nreason 为该动作的必填原因（写审计）。不传 body 时保持既有重派语义。"
       },
       "RegisterSendCodeBody": {
         "properties": {

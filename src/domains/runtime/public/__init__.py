@@ -34,6 +34,15 @@ def _rows(cur) -> list[dict[str, Any]]:
     return [dict(zip(cols, r)) for r in cur.fetchall()] if cols else []
 
 
+def distributed_lock(name: str, ttl: int = 600):
+    """跨进程串行锁（A8：其它域不得直连 runtime.engine.task_lock）。
+
+    返回 `async with` 上下文，yield bool（False = 别的进程正持有，调用方自行跳过）。
+    """
+    from src.domains.runtime.engine.task_lock import run_with_distributed_lock
+    return run_with_distributed_lock(name, ttl=ttl)
+
+
 def available() -> bool:
     """本域 lib 是否可用：**必须配置了本域自有 DSN**（`uses_own_dsn`）。
 
@@ -2604,7 +2613,7 @@ def health() -> dict[str, Any]:
         return {"ok": False, "error": str(exc)[:160], "dsn_configured": bool(db_registry.dsn_of("runtime"))}
 
 
-__all__ = ['reconcile_pipeline_progress', 'create_task_via_issue',
+__all__ = ['distributed_lock', 'reconcile_pipeline_progress', 'create_task_via_issue',
            'finalize_org_issue_aggregation', 'get_issue_task_digests',
            'get_latest_task_digest', 'update_event_status', 'trigger_org_aggregate',
            'ensure_issue_card', 'update_issue_card_fields', 'ensure_agent_session', 'update_agent_session_fields', 'delete_agent_sessions', 'update_issue_agent_session_fields', "available", "list_runtimes", "list_runtimes_rows", "get_runtime",
@@ -5957,7 +5966,7 @@ _CHAT_SESSION_LEGACY_COLUMNS = (
     ("runtime_session_id", "TEXT DEFAULT ''"),
     # Issue #868 (T10)：engine_uid 双读列（runtime_id 的 uid 引用）；新库走迁移 202611030005
     ("engine_uid", "VARCHAR(36) DEFAULT NULL"),
-    # Issue #5462：会话默认插件（JSON 字符串数组）；迁移 202612040003
+    # Issue #5462：会话默认插件（JSON 字符串数组）；迁移 202612040001
     ("plugins", "TEXT DEFAULT ''"),
 )
 _REPO_IM_LEGACY_COLUMNS = (
@@ -6504,7 +6513,8 @@ def dashboard_failed_tasks(repo_keys=None, org_id=None) -> list[tuple]:
     with _any_cursor() as c:
         c.execute(
             "SELECT id, agent_type, runtime_id, started_at, completed_at, repo_key, issue_id, "
-            "event_seq, result_text, exit_code, errors "
+            "event_seq, result_text, exit_code, errors, "
+            "(SELECT e.failure_info FROM events e WHERE e.seq = agent_tasks.event_seq) AS failure_info "
             f"FROM agent_tasks {where} ORDER BY completed_at DESC", params)
         return [tuple(r) for r in (c.fetchall() or [])]
 

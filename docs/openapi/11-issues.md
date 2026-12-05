@@ -195,8 +195,18 @@ Issue 对象字段：
 | `mismatch` | bool | `status=completed` 但交付未完成（Issue #4902） |
 | `mismatch_reasons` | string[] | `stage_not_advanced`（阶段未推进）/ `no_delivery`（coding/sre 段无 PR/分支证据） |
 | `stall_state` / `stalled` | string / bool | 停滞态；mismatch 时同步置 stalled（Issue #2050 / #4902） |
+| `seq_source` | string | 读数域：`live` / `archive` / `merged`（Issue #5378） |
+| `seq_sources` | string[] | 参与读数的域（如 `["archive","live"]`，Issue #5378） |
+| `as_of` | string | 本次读数时点（UTC ISO，Issue #5378） |
+| `latest_seq` | int\|null | 所读域最新序号（merged 取 live 最新；Issue #5378） |
+| `live_latest_seq` / `archive_latest_seq` | int\|null | 两域各自最新序号，供跨域对账（Issue #5378） |
+| `seq_domain_mismatch` | bool | 读数域未包含最新 live 事件（如 archive-only 而 live 有新事件，Issue #5378） |
+| `seq_domain_mismatch_reasons` | string[] | 显式原因枚举（Issue #5378） |
 
-> 无 event.json 档案时降级由 `events` 表重构（summary/status 降级）。
+> **Issue #5378 读数域与跨域合并**：live（events 表）与 archive（event.json 档案）并存时
+> 默认跨域合并（`seq_source=merged`，各段保留 `seq_source`），不再 archive 短路覆盖 live；
+> 可用 query `seq_domain=auto|live|archive|merged` 显式选择单域。无 live 事件时降级 archive，
+> 无档案时由 `events` 表重构（summary/status 降级）。
 
 ---
 
@@ -233,9 +243,18 @@ Issue 对象字段：
 | `issue_summary` | string | 一句话摘要 |
 | `finish_reason` / `terminal` / `stalled` | string / bool / bool | 段级终态语义（Issue #4902，取值同 detail 的 events） |
 
-> 优先读 event.json 档案；无档案时降级由 `events` 重构。
+> Issue #5378：live（events 表）与 archive（event.json 档案）并存时默认跨域合并
+> （`seq_source=merged`，各段保留 `seq_source`），不再 archive 短路；可用 `seq_domain`
+> 显式选择单域。无 live 事件时降级 archive，无档案时由 `events` 重构。
 > Issue #4902：顶层新增 `mismatch` / `mismatch_reasons`，`status=completed` 但阶段未推进
 > 或 coding/sre 段无 PR/分支证据时显式暴露，不再静默（详见 detail 的 `pipeline` 结构）。
+
+> **Issue #5378**：出参顶层新增 `seq_source`（`live`/`archive`/`merged`）、`seq_sources`、
+> `as_of`、`latest_seq`、`live_latest_seq`/`archive_latest_seq`；`segments[]` 各自带
+> `seq_source`。live 与 archive 并存时默认跨域合并，不再 archive 短路；可用 query
+> `seq_domain=auto|live|archive|merged` 显式选择。读数域未包含最新 live 事件时
+> `seq_domain_mismatch=true`，原因见 `seq_domain_mismatch_reasons`（与 #4902 completion
+> `mismatch` 分字段）。
 
 ---
 

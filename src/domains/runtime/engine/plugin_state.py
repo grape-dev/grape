@@ -204,6 +204,7 @@ def _hidden_plugin_names(repo_key: str = "", user_id: str = "") -> set:
     except Exception:
         return set()
 
+
 def missing_plugin_names(names, repo_key: str = "") -> list:
     """逐项校验插件是否存在（Issue #5462，软引用降级告警用）。
 

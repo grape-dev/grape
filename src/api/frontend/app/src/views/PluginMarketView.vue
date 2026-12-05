@@ -2228,6 +2228,7 @@ function wizardUploadPackage(file, filename) {
 
 onMounted(function () {
   loadAll()
+  openInitialPlugin()
 })
 
 onBeforeUnmount(function () {

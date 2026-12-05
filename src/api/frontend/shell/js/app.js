@@ -3564,10 +3564,11 @@ function loadEngineMeta() {
       renderSkills();
     } else if (view === 'plugins') {
       // Issue #3169：插件市场（Vue chunk 自管加载；无仓库上下文可浏览，repo scope 由视图内降级提示）
+      // Issue #5515：plugins 视图透传 param，供「按插件名深链打开详情抽屉」消费。
       title.textContent = I18N.t('app.current_project');
       _ensureViewFn('renderPlugins', function () {
         if (window._currentView !== 'plugins') return;
-        renderPlugins();
+        renderPlugins(param);
       });
     } else if (view === 'knowledge') {
       title.textContent = I18N.t('app.current_project');

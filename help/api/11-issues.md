@@ -10,6 +10,579 @@
 > 查命令：`grape issues -h` / `grape issues <动词> -h`。参数与 API path/query/body 对应（`--owner/--repo/--number/--issue_id/--json/--file/--json-out`）。
 > `--json` = JSON 请求体（或 `@file.json`）。
 
+## 概念速览
+
+> 参考：`docs/weekly-03/issues-api-design.md` §一（含两个同名 Task 的澄清）。
+
+| 概念 | 本质 | 载体 | 判别关键 |
+|------|------|------|----------|
+| **Issue（需求）** | **grape 的需求单元（`#N`）**，pipeline 的**主对象**；需求中心每条记录即一个 Issue，映射到 GitCode/GitHub 等平台的 issue | `issue` 表（`issue_number` 关联平台） | **`stage`**（pipeline 视角）+ **`status`**（需求中心视角） |
+| **Event** | 一次触发动作（webhook/A2A），pipeline 的**执行单元** | `events` 表（`seq` 唯一） | **`seq`** |
+| **Task（执行实例）** | 一次 **Agent 引擎执行**，Event 的具体落地 | `agent_tasks` 表（`event_seq` 关联） | **`task_id`**（`t_` 前缀） |
+
+> - **Issue 双状态**：`stage`（机器驱动，vod/issue/coding/qa/sre/pending_review/done）由 pipeline 推进；
+>   `status`（用户可读，active/processing/awaiting_input/pending_review/completed/cancelled）由 `stage` 映射同步，
+>   但 `awaiting_input / completed / cancelled` 可由用户操作直接设置（更高优先级）。两者同存 `issue` 表。
+> - **task complete ≠ Issue 完结**：`POST /api/tasks/complete` 完成的是某次引擎执行（对应 Event 的 `event_seq`），
+>   不代表需求完结。**Issue #656 起需求完结默认自动化**：流水线**末节点完成且无阻断**（全部节点最新事件
+>   completed、无 failed）时服务端自动结单——`stage=done`、`status=completed`、`completed_at` 落库，并联动
+>   关闭 VCS Issue（bot token，降级不阻断）；存在 failed 阻断时回退 `pending_review`。人工确认
+>   （`confirm-done` / `status` 操作）仅用于显式待确认场景（见下方 confirm-done 说明）。
+> - 接口中的 `task_status` 字段即 `issue.status`（需求中心状态）。
+
+---
+
+## GET /api/issues/mine — 我的需求列表（需求中心·个人维度）
+
+> CLI：`grape issues mine`（operation_id=`issues_mine`）。
+
+| 项 | 值 |
+|----|-----|
+| scope（x-token-scope） | **user_only**（`grape_` API Key / JWT；`tk_` → 403） |
+| Query | `status`（active/processing/awaiting_input/pending_review/completed）、`repo_key`（可选，按仓库过滤）、`sort_order`（可选，desc/asc）、`mode`（可选，default=状态优先/time=纯时间序）、`created_by_me`（可选）、`assignees`（可选，逗号分隔创建人） |
+| 出参 | `{issues: Issue[], sort_order, mode}`（跨仓库，user_id=当前用户） |
+| 返回 | 200；401 未认证；403 session token |
+
+> 富化字段：`scene_id/scene_name/stage/is_running/agent_statuses`。若响应含 `statuses`/`node_status` 数值码：0=pending 1=running 2=completed 3=failed 4=cancelled 5=skipped（详见 `GET /api/issues/{issue_id}/pipeline` 说明）。
+> 个人维度查询依赖调用者身份（`user_id` 过滤）——session token（`tk_`）无个人语义，故禁。
+
+---
+
+## GET /api/issues/{owner}/{repo} — 仓库 Issue 列表（含阶段/状态/富化聚合）
+
+> CLI：`grape issues list`（operation_id=`issues_list`，仓库参数由 CLI `--owner/--repo` 传入）。
+
+> 归一：仓库「全部」视图的**唯一入口**（收编原 `/api/issues/repo/{owner}/{repo}`，见 `issues-list-merge-design.md`）。
+
+| 项 | 值 |
+|----|-----|
+| scope（x-token-scope） | **dual**（三通道） |
+| Path | `{owner}` / `{repo}` 仓库 |
+| Query | `status`（active/processing/awaiting_input/pending_review/completed/cancelled）、`sort_order`（desc/asc）、`mode`（default=状态优先/time=纯时间序）、`assignees`（逗号分隔创建人）、`include_deleted`（可选，默认 false；`1`/`true` 时返回 VCS 侧已删除的台账卡片供审计，见 Issue #995） |
+| 出参 | `{issues: Issue[], total: int}`（不限 user_id；默认不含 VCS 侧已删除卡片） |
+| 返回 | 200；401 未认证 |
+
+> 仓库列表为公开只读聚合（对齐原 `issues_list` 行为，无仓库权限门禁）。
+>
+> **Issue #4162：`events_count` 读失败可区分**——事件聚合读失败时卡片
+> `events_count` 仍为 0，但同时带 `events_read_error: true`；调用方据此区分
+> 「确实没有事件」与「本次读不到事件」（同一标识也出现在 `issues detail`、
+> `issues pipeline`、`tasks/current` 出口，口径一致）。
+>
+> **Issue #995：VCS 存在性过滤**——服务端按 provider（`gitcode:`/`github:` 分别对齐）批量拉取 VCS issue 编号
+> （进程内 TTL 缓存 300s）并回写 `issue.vcs_exists`，默认隐藏 `vcs_exists=0`（VCS 侧 404）的卡片；
+> 分页模式 `total`/`has_more` 与过滤后集合一致。VCS 校验失败时 fail-open：卡片照常返回并标
+> `vcs_check=unavailable`。传 `include_deleted=1` 可返回被隐藏卡片并标 `is_vcs_deleted=true`。
+
+Issue 对象字段：
+
+| 字段 | 类型 | 说明 |
+|------|------|------|
+| `number` | int | VCS Issue 编号（等同 `issue_number`） |
+| `id` | int | **台账卡片 id**（`issue.id`，即 `/api/issues/{issue_id}/...` 操作入参），**不是** VCS 编号 |
+| `issue_number` | int | **VCS 侧 Issue 编号**（GitCode/GitHub），与 `grape git-repo issues get --number` 同口径；与 `id` 不可互用 |
+| `vcs_exists` | bool | VCS 侧是否仍存在该编号（`false`=已删除） |
+| `is_vcs_deleted` | bool | `= !vcs_exists`，便于前端/Agent 直接判定 |
+| `vcs_check` | string | 卡片级校验结果：`ok`=已确认存在/已确认删除；`unavailable`=该校验失败或单卡复核 unknown（fail-open，卡片未隐藏） |
+| `title` | string | 标题 |
+| `status` | string | 需求中心状态（active/processing/awaiting_input/pending_review/completed/cancelled） |
+| `stage` | string | pipeline 阶段（vod/issue/coding/qa/sre/pending_review/done） |
+| `assignee` | string | 责任人（GitCode 用户名） |
+| `scene_id` / `scene_name` / `scene_source` | string | 开发场景（vod / repo_default） |
+| `is_running` | bool | 是否有运行中的 agent |
+| `agent_statuses` | array | 各 agent 状态摘要 |
+| `is_subtask_mode` | int | 0/1 多任务模式 |
+| `parent_issue_id` / `parent_issue_number` | string/int | 父任务 |
+| `events_count` | int | 该 Issue 事件数 |
+| `latest_event` | object? | 最新事件（seq 升序末条） |
+
+> 空仓库返回 `{"issues": [], "total": 0}`。
+
+---
+
+## POST /api/issues/{owner}/{repo} — 创建 Issue（对外统一创建入口）
+
+> scope（x-token-scope）：**user_only**（`grape_` API Key / JWT；`tk_` → 403）。
+> CLI：`grape issues create`（operation_id=`issues_create`；**并非 `/api/issues/create`**，见 README「CLI 命令映射」）。
+> 创建 GitCode Issue + 建档 + 触发 pipeline（创建人 = 调用者本人，故 session token 不适用）。
+
+请求头：`Content-Type: application/json`
+
+请求体：
+
+| 字段 | 类型 | 必填 | 说明 |
+|------|------|:---:|------|
+| `title` | string | ✅ | 任务/Issue 标题 |
+| `description` | string | 否 | 任务描述（将成为 Issue body） |
+| `repo_key` | string | 否 | 仓库（缺省按 `{owner}/{repo}` 拼） |
+| `assignee` | string | 否 | 责任人 GitCode 用户名，默认当前用户 |
+| `scene_id` | string | 否 | 关联场景 ID |
+| `is_subtask_mode` | int | 否 | 0/1 多任务模式 |
+
+出参：
+
+```json
+{
+  "ok": true,
+  "issue_id": 101,
+  "task_id": 101,
+  "issue_number": 5,
+  "created": true,
+  "assignee": "Jason7602",
+  "is_subtask_mode": 0,
+  "message": "任务已创建（Issue 已同步）"
+}
+```
+
+> `issue_id`（= `task_id` 兼容别名）为**需求卡片 id（issue.id）**，非执行实例 id。返回：200 成功；400 仓库/标题/描述缺失；409 同标题 Issue 已存在；502 建 GitCode Issue 失败。
+
+---
+
+## GET /api/issues/{owner}/{repo}/{number} — 单个 Issue 详情
+
+> CLI：grape issues detail --owner {owner} --repo {repo} --number {number} --json-out（operation_id=issues_detail）。
+
+| 项 | 值 |
+|----|-----|
+| scope（x-token-scope） | **dual**（三通道） |
+| Path | `{owner}` / `{repo}` / `{number}` 仓库 + Issue 编号 |
+
+| 出参 | `{...Issue 字段, events: Event[], pipeline: Pipeline, synced_by_fallback?, events_read_error?}` |
+
+| 出参 | `{...Issue 字段, state, labels, events: Event[], pipeline: Pipeline, synced_by_fallback?}` |
+| 返回 | 200 成功；404 Issue 不存在（含语义区分，见下）；401 未认证 |
+
+> **events_count 一致性（Issue #4162）**：`events_count` = 本地 events 条目数，与
+> `issues events`（total）同口径同源；VCS 兜底分支不再硬编码 `events_count=0/events=[]`——
+> 本地存在该 number 的事件时收窄重查回填真实条数与事件（无事件才为 0）。DB 聚合读失败
+> 经收窄重查仍失败时，响应携带 `events_read_error: true` 可区分标识（不伪装成「0 条」假阴性）。
+> **seq 来源 / 读数时点（Issue #4162 / #5378）**：`events[]` 条目带 `seq_source: "live"`（本部署
+> events 表全局单调序号，与 `events list/detail` 同一序列，可按 seq 精确互查）。顶层另带
+> `seq_source`（stage/owner_agent/events 的 live 读数域）、`seq_sources`（pipeline 参与域）、
+> `as_of`（读数时点）与 `latest_seq`（live 域最新事件序号）。`pipeline.segments[]` 保留各自
+> `seq_source: "live"`（events 表重构）或 `"archive"`（event.json 档案，另属一个序列域，不得与
+> 本地 seq 混淆）；live 与 archive 并存时默认跨域合并（`pipeline.seq_source=merged`），不再
+> archive 短路。可用 query `seq_domain=auto|live|archive|merged` 显式选择读数域；读数域未包含
+> 最新 live 事件时 `seq_domain_mismatch=true`，原因见 `seq_domain_mismatch_reasons`。
+
+> **404 语义区分与兜底解析（Issue #667）**：内部三表（issue/issue_state/events）未命中时，服务端按
+> `owner/repo + number` 调 VCS API 核实 Issue 存在性：存在 → 自动补建内部需求卡行并正常返回
+> （出参带 `synced_by_fallback: true`）；404 detail 含 `reason` 字段——
+> `reason=issue_not_found`（VCS 侧亦无此 Issue，可能已删除，属预期 404）与
+> `reason=internal_sync_missing`（VCS 无法核实且内部缺行，`suggestion` 提示稍后重试/检查 webhook 同步链路）。
+> Agent 侧降级指引：命中 `issue_not_found` 不再重试；命中 `internal_sync_missing` 可短暂重试一次，
+> 持续失败再走人工排查。
+
+> **`issue_id` 字段与两套 id 体系（Issue #569）**：出参含 `issue_id`（issue 表主键，**平台内部需求卡片 id**），
+> 可直接作 `awaiting-input` / `pending-review` / `review-pass` 等的 `--issue_id`（首选服务端注入的
+> `$GRAPE_ISSUE_ID`，与本字段同源）；`number` 是 **GitCode 侧 Issue 编号**，与内部卡片 id 不同；
+> `grape git-repo issues get` 返回的 `id` 是 **GitCode 侧 id**，与平台内部 id **不可混用**——
+> 严禁把 `number` 或 GitCode 侧 `id` 传入 `--issue_id`（否则 404/403）。无 issue 卡片行（过渡期兜底）时
+> `issue_id` 为 null，此时用 `$GRAPE_ISSUE_ID`。
+
+> **顶层 `state` / `labels`（Issue #4092）**：出参与 `git-repo issues get` 同数据源、同口径原值
+> （不做二次归一）——单次 `issues detail` 即可复核 Issue 状态与标签，不必再补 1-2 次
+> `git-repo issues get`。VCS 通道不可用/无可用 token 时降级为 `state=""`、`labels=[]`
+> （字段恒在场，详情主链路不失败）；本地未命中转 VCS 兜底出口同样带 `labels`。
+
+`events` 结构（seq 升序）：
+
+| 字段 | 类型 | 说明 |
+|------|------|------|
+| `seq` | int | 事件唯一序号 |
+| `event_type` | string | issue_opened / issue_comment / pull_request_updated / ... |
+| `agent_type` | string | vod / issue / coding / qa / sre |
+| `title` | string | 事件标题（缺省取 event_type） |
+| `actor` | string | 触发人 |
+| `summary` | string | 摘要 |
+| `status` | string | completed / running / failed / skipped |
+| `created_at` | string | 事件时间（已格式化） |
+
+`pipeline` 结构：
+
+| 字段 | 类型 | 说明 |
+|------|------|------|
+| `issue` | object | 关联 Issue（number） |
+| `summary` | string | pipeline 汇总 |
+| `status` | string | 终态 |
+| `segments` | Segment[] | 分段链（seq/agent/event_type/status/runtime/skill/output）；每段带 `seq_source`（live/archive） |
+| `seq_source` | string | 读数域：`live` / `archive` / `merged`（Issue #5378） |
+| `seq_sources` | string[] | 参与读数的域（如 `["archive","live"]`，Issue #5378） |
+| `as_of` | string | 本次读数时点（UTC ISO，Issue #5378） |
+| `latest_seq` | int\|null | 所读域最新序号（merged 取 live 最新，Issue #5378） |
+| `live_latest_seq` / `archive_latest_seq` | int\|null | 两域各自最新序号，供跨域对账（Issue #5378） |
+| `seq_domain_mismatch` | bool | 读数域未包含最新 live 事件（如 archive-only 而 live 有新事件，Issue #5378） |
+| `seq_domain_mismatch_reasons` | string[] | 显式原因枚举（Issue #5378） |
+
+> Issue #5378：live 与 archive 并存时默认跨域合并（`seq_source=merged`，各段保留 `seq_source`），
+> 不再 archive 短路覆盖 live；无 live 事件时降级 archive，无档案时由 `events` 表重构。
+
+---
+
+## GET /api/issues/{owner}/{repo}/{number}/events — 该 Issue 的事件列表
+
+> CLI：grape issues events --owner {owner} --repo {repo} --number {number} --json-out（operation_id=issues_events）。
+
+| 项 | 值 |
+|----|-----|
+| scope（x-token-scope） | **dual**（`grape_`/JWT/`tk_`）；`tk_` 限定其绑定仓库（跨仓库 → 403） |
+| Path | `{owner}` / `{repo}` / `{number}`（`5` 或 `#5` 均可，`#` 需 URL 编码 `%23`） |
+| 出参 | `{events: Event[], segments: 同 events, total: int, read_error?}` |
+| segments[].output | `{actions, conclusion, artifacts, next_step, issue_summary}`（来自 events.structured_output，无则省略） |
+| segments[].logs | 执行消息列表（来自 events.agent_logs） |
+| 返回 | 200（含空列表 → segments=[]）；403（tk_ 跨仓库）；404 Issue 不存在；401 未认证 |
+
+> **total 一致性与 seq_source（Issue #4162）**：`total` 与 `issues detail.events_count` 同口径
+> 同源（本地 events 条目数，seq 升序）；`events[]`/`segments[]` 条目带 `seq_source: "live"`
+> ——seq 为本部署 events 表全局单调序号，与 `events list --seq` / `events detail` 精确互查
+> 同一事件。DB 聚合读失败经收窄重查仍失败时，响应携带 `read_error: true`（区分读失败与真 0 条）。
+
+> 仅返回该 Issue 的事件，seq 升序；只读聚合，不影响 issue_state/events。该接口是事件数据在
+> Issues 主题下的按 Issue 聚合视图（operation_id=`issues_events`，CLI 根组为 `issues`）。
+
+---
+
+## GET /api/issues/{owner}/{repo}/{number}/pipeline — Issue pipeline 路线图
+
+> CLI：grape issues pipeline --owner {owner} --repo {repo} --number {number} --json-out（operation_id=issues_pipeline）。
+
+| 项 | 值 |
+|----|-----|
+| scope（x-token-scope） | **dual**（三通道） |
+| Path | `{owner}` / `{repo}` / `{number}` |
+| 出参 | `{issue: object, summary: string, status: string, segments: Segment[], events_read_error?}` + Issue #539 可选业务状态字段（见下） |
+| 返回 | 200 成功；404 Issue 不存在；401 未认证 |
+
+> **Issue #4162：读失败不伪装 404**——事件聚合读失败（收窄重查仍失败）时返回
+> 200 + `events_read_error: true`（`segments` 可能为空，语义是「读不到」而非
+> 「Issue 不存在」）；archive 档案段的 `seq_source=archive` 仍照常下发。
+
+> **Issue #5378：读数域 + 读数时点**——顶层新增 `seq_source`（`live`/`archive`/`merged`）、
+> `seq_sources`、`as_of`、`latest_seq`、`live_latest_seq`/`archive_latest_seq`；`segments[]`
+> 各自保留 `seq_source`。live 与 archive 并存时默认跨域合并，不再 archive 短路覆盖 live；
+> 可用 query `seq_domain=auto|live|archive|merged` 显式选择。读数域未包含最新 live 事件时
+> `seq_domain_mismatch=true`，原因见 `seq_domain_mismatch_reasons`（与 #4902 completion
+> `mismatch` 分字段，语义不混用）。
+
+`segments[].output`：
+
+| 字段 | 类型 | 说明 |
+|------|------|------|
+| `conclusion` | string | 结论 |
+| `next_step` | string | 下一步 |
+| `actions` | string[] | 动作清单 |
+| `artifacts` | string[] | 产出/标识 |
+| `issue_summary` | string | 一句话摘要 |
+| `task_ref` | object | Issue #539 可选：阶段关联 runtime 任务引用 `{task_id, task_status, query_path}`；无关联任务 → `{task_id: null, task_status: "unavailable", query_path: ""}` |
+| `result_ref` | object | Issue #539 可选：阶段结果引用 `{status}`，`status` 枚举：`available`（附脱敏 `summary`）/ `pending`（任务在途）/ `unavailable`（无结果或不可读）。`query_path` 指向 `GET /api/runtime/tasks/{task_id}/status`（授权后可查全量） |
+
+**Issue #539 语义澄清与新增顶层字段**：顶层 `status` 仅表示**事件执行结束**（如 `completed` = 最后一个事件执行完毕），不代表需求已确认或生产发布完成。需求级业务状态由以下可选字段独立暴露：
+
+| 字段 | 类型 | 说明 |
+|------|------|------|
+| `issue_stage` | string | 需求当前阶段（issue.stage，issue_state 兜底） |
+| `issue_task_status` | string | 需求中心状态（issue.status） |
+| `review_status` | string | 需求级业务状态枚举：`pending_review`（待人工确认）/ `completed`（含生产发布完成）/ `cancelled` / `awaiting_input` / `in_progress`（流水线执行中，生产尚未开始）/ `unknown`（无法判定，显式标注） |
+
+> 典型场景：SRE（末节点）执行完成后需求进入 `pending_review` 待人工确认，此时顶层 `status=completed` 仅表示事件执行结束，`review_status=pending_review` 才表示需求仍等待人审/发布（真实样本 #428）。旧字段语义与结构不变，新增字段均为可选，旧客户端无破坏；摘要仅含脱敏 conclusion，不透出受限日志与凭据。
+
+> Issue #5378：live（events 表）与 archive（event.json 档案）并存时默认跨域合并
+> （`seq_source=merged`，各段保留 `seq_source`），不再 archive 短路；可用 `seq_domain` 显式
+> 选择单域。无 live 事件时降级 archive，无档案时由 `events` 重构。
+
+---
+
+## Issue 操作（按 `{issue_id}` 定位）
+
+> CLI：`grape issues <动词>`（`grape issues start / status / confirm-done / cancel / resume / clarify ...`，
+> 由 operation_id 派生，见 README「CLI 命令映射」）。
+> `{issue_id}` = `issue.id`（需求中心列表返回的 `id` 字段）。
+> scope：`status 读（GET）` = **dual**；`start` / `status 写（PUT）` / `attachments 读` = **user_only**；
+> `confirm-done` / `cancel` / `resume` / `pipeline` / `clarifications` / `clarify` / `attachments 写` = **user_only**（`tk_` → 403）。
+> ⚠️ 操作/写类端点一律 **user_only**：`issue.status` 是需求中心用户可读状态（awaiting_input/completed/cancelled
+> 可用户直接设置，高优先级），放行 Agent（`tk_`）任意改动会与 pipeline 驱动的 `stage` 脱钩、干扰任务执行。
+> 通用错误：404 需求不存在 / 403 无权 / 401 未认证。
+
+### POST /api/issues/{issue_id}/start — 打开会话
+
+> CLI：grape issues start --issue_id {issue_id} --json-out（operation_id=issues_start）。
+
+| 项 | 值 |
+|----|-----|
+| scope（x-token-scope） | **user_only**（`grape_`/JWT；`tk_` → 403） |
+| Path | `{issue_id}` int |
+| 出参 | `{"status": "active"}`（仅校验归属并返回当前状态，不翻转状态） |
+| 返回 | 200；403 非本人需求；404 需求不存在；401 |
+
+> 「去对话」入口：跳转 Chat 前调用，确认可访问并取当前状态。纯前端导航预检，Agent 执行期无此场景，故不对外放开 `tk_`。
+
+### GET /api/issues/{issue_id}/status — 查询状态（轮询）
+
+> **GET 轮询（issues_status_get）无独立 CLI 子命令**：grape issues status 仅暴露 PUT 迁移（issues_status）——轮询用 grape issues detail/grape issues events 的 status 段或前端。
+
+| 项 | 值 |
+|----|-----|
+| scope（x-token-scope） | **dual**（三通道） |
+| Path | `{issue_id}` int |
+| 出参 | `{"id", "status", "repo_key", "issue_number", "title", "completed_reason", "completed_at"}` |
+| 返回 | 200；404 需求不存在；401 |
+
+> 供轮询至终态（completed/cancelled）：调用 `grape issues status --issue_id {issue_id}`（GET 无 body 分支）或 `grape issues detail` 查看。
+
+### PUT /api/issues/{issue_id}/status — 状态迁移
+
+> CLI：grape issues status --issue_id {issue_id} --json '{"status":"processing"}' --json-out（operation_id=issues_status）。
+
+| 项 | 值 |
+|----|-----|
+| scope（x-token-scope） | **user_only**（`grape_`/JWT；`tk_` → 403） |
+| Path | `{issue_id}` int |
+| Body | `{"status": "processing"}`（active/processing/awaiting_input/pending_review/completed/cancelled 按流转规则） |
+| 出参 | `{"ok": true, "issue_id": ..., "status": "processing"}` |
+| 返回 | 200；400 非法迁移；403 无权；404 需求不存在 |
+
+> 流转：active→processing→awaiting_input→pending_review→completed/cancelled；终态不可改。
+> **写状态仅限用户本人（JWT / `grape_`）**：`status` 是可被用户高优先级覆盖的「需求中心状态」，若允许 `tk_`
+> 会话 token（Agent 执行期）修改，可能与 pipeline 推进的 `stage` 冲突，造成状态不一致、干扰任务执行。
+
+### POST /api/issues/{issue_id}/confirm-done — 确认完成
+
+> CLI：grape issues confirm done --issue_id {issue_id} [--json '{"confirmation":"user_confirmed"}'] --json-out（operation_id=issues_confirm_done）。
+
+| 项 | 值 |
+|----|-----|
+| scope（x-token-scope） | **user_only**（`grape_`/JWT；`tk_` → 403） |
+| Path | `{issue_id}` int |
+| Body | `{"confirmation": "user_confirmed"}`（可选） |
+| 出参 | `{"ok": true, "issue_id": ..., "status": "completed", "stage": "done"}`；终态幂等 `already_done: true` |
+| 返回 | 200；400 已取消；403；404 |
+
+> 任意阶段可确认完成（stage→done）；开发者确认需求完结。
+
+> **Issue #656 人工确认触发条件**：末节点完成且无阻断的 Issue 已由流水线**自动结单**（无需本接口）。
+> `confirm done` 仅用于以下显式需人工确认场景：
+> 1. issue 处于 `pending_review`（Agent 显式审核点 / 末节点 failed 阻断回退 / Issue 关闭待审核）；
+> 2. 用户侧提前收口仍处 active/processing/awaiting_input 的 Issue（如 PR 已合入、卡流转）。
+> 幂等：已 completed 再次调用返回 `already_done`，不重复关闭 VCS Issue。
+
+### POST /api/issues/{issue_id}/cancel — 取消
+
+> CLI：grape issues cancel --issue_id {issue_id} --json-out（operation_id=issues_cancel）。
+
+| 项 | 值 |
+|----|-----|
+| scope（x-token-scope） | **user_only**（`grape_`/JWT；`tk_` → 403） |
+| Path | `{issue_id}` int |
+| 出参 | `{"ok": true, "issue_id": ..., "status": "cancelled", "agents_cancelled": n}`；终态幂等 `already_cancelled: true` |
+| 返回 | 200；400 已完成不可取消；403；404 |
+
+> 取消即终止运行中 agent + 停流水线。
+
+### POST /api/issues/{issue_id}/resume — 恢复
+
+> CLI：grape issues resume --issue_id {issue_id} --json-out（operation_id=issues_resume）。
+
+| 项 | 值 |
+|----|-----|
+| scope（x-token-scope） | **user_only**（`grape_`/JWT；`tk_` → 403） |
+| Path | `{issue_id}` int |
+| 出参 | `{"ok": true, "issue_id": ..., "status": "processing"}`（回到取消前 stage 继续流转） |
+| 返回 | 200；400 仅已取消可恢复；403；404 |
+
+### GET /api/issues/{issue_id}/pipeline — 流水线路线图
+
+> CLI：grape issues detail --owner {owner} --repo {repo} --number {number} 更常用；或按 op issues_pipeline_detail（无独立命令，CLI 合并到 detail/pipeline）——查 grape issues -h。
+
+| 项 | 值 |
+|----|-----|
+| scope（x-token-scope） | **user_only**（`grape_`/JWT；`tk_` → 403） |
+| Path | `{issue_id}` int |
+| 出参 | `{"scene_id", "scene_name", "current_stage", "nodes", "events"}` + Issue #539 可选：`{"issue_stage", "issue_task_status", "review_status", "sre_result"}`（nodes 含 `node_status` 数值码 0-5 + `latest_event`） |
+| 返回 | 200；403；404 |
+
+> 节点状态由 `compute_node_statuses` 统一计算（与流水线菜单页一致）；`node_status`：0=pending 1=running 2=completed 3=failed 4=cancelled 5=skipped。
+> Issue #539：`review_status` 为需求级业务状态（`pending_review`=待人工确认，节点全 ✓ 仅表示事件执行结束）；`sre_result` = `{task_ref, result_ref}`（SRE 最新任务的引用与脱敏结论摘要，`result_ref.status` 枚举 available/pending/unavailable），供详情页区分「阶段执行完成」与「待人工确认」。
+
+### GET /api/issues/{issue_id}/clarifications — 澄清历史
+
+> CLI：grape issues clarifications --issue_id {issue_id} --json-out（operation_id=issues_clarifications）。
+
+| 项 | 值 |
+|----|-----|
+| scope（x-token-scope） | **user_only**（`grape_`/JWT；`tk_` → 403） |
+| Path | `{issue_id}` int |
+| 出参 | `{"messages": [...], "conversation_id": "...", "issue_url": "..."}` |
+| 返回 | 200；403；404 |
+
+### POST /api/issues/{issue_id}/clarify — 回复澄清
+
+> CLI：grape issues clarify --issue_id {issue_id} --json '{"message":"..."}' --json-out（operation_id=issues_clarify）。
+
+| 项 | 值 |
+|----|-----|
+| scope（x-token-scope） | **user_only**（`grape_`/JWT；`tk_` → 403） |
+| Path | `{issue_id}` int |
+| Body | `{"message": "..."}` |
+| 出参 | `{"ok": true, "message": "澄清已发送到 Issue 并同步到任务会话"}` |
+| 返回 | 200；400 message 空；403；404 |
+
+> 同步发 GitCode Issue 评论（`💬 开发者澄清` 前缀）+ 写入任务会话；awaiting_input 自动恢复 processing。
+
+### POST /api/issues/{issue_id}/awaiting-input — Agent 声明需求待澄清（澄清三件套·发起）
+
+> 原 `/api/tasks/awaiting-input` 迁移而来（`issue-explicit-awaiting-input-api-design.md`）：awaiting-input 只修改
+> **issue 状态**、与任务生命周期正交（单信号），故归属 issues，与 `clarifications`（历史）、`clarify`（用户回复）同组。
+> CLI：`grape issues awaiting-input --issue_id {issue_id} --json '{"questions":"..."}' --json-out`（operation_id=`issues_awaiting-input`）。
+
+| 项 | 值 |
+|----|-----|
+| scope（x-token-scope） | **session_only**（仅 `tk_`；`grape_`/JWT/`BOT_GITCODE_TOKEN` → 403） |
+| Path | `{issue_id}` int（需求卡片 id） |
+| Body | `{"questions": "...", "reason": "...", "issue_number": 0?}` |
+| 出参 | `{"ok": true, "issue_id": 210, "status": "awaiting_input", "changed": true}` |
+| 返回 | 200；400 questions 缺失；403 非会话 token / 仓库作用域不匹配 / 非 vod·issue agent；404 需求不存在（含语义区分，见下） |
+
+> **卡片缺行兜底（Issue #667）**：`{issue_id}` 无对应卡片行时，可在 Body 附 `issue_number`
+> （GitCode 侧编号，须落在会话 token 的仓库作用域内）——服务端按该编号复用既有卡行；
+> 无卡行则经 VCS 核实存在后自动补建（`ensure_issue_task`）再执行状态迁移。404 detail 的 `reason`：
+> `issue_not_found`（VCS 侧无此 Issue）/ `internal_card_missing`（卡片 id 与 issue_number 兜底均未命中，
+> `hint` 给出 `grape issues detail` 解析指引）。`GRAPE_ISSUE_ID` 注入侧同步修复：事件链路注入时发现
+> 卡片行缺失会先补建再注入，消除「同步时序未到 → 空 id」缺口。
+
+> 鉴权：会话 token 的 `(repo_key, agent_type)` 作用域——须与需求的 repo_key 一致且 `agent_type∈{vod,issue}`
+> （与 `tasks notify` 同源信任模型）。效果：`active/processing → awaiting_input` 原子迁移（`changed` 可观测）、
+> 写入澄清问题到会话（`clarifications` 可直接看到）、向本人飞书 bot 发静态卡片（无配置则跳过）；
+> 与 `clarify` 回复闭环（awaiting_input → processing）。不终态化、不钉住任务（C 单信号）。
+
+### POST /api/issues/{issue_id}/pending-review — Agent 提交阶段审核点（等用户双态·待审核）
+
+> 与 `awaiting-input` 对称：`awaiting_input`=「我要你的输入/澄清」，`pending_review`=「我交付这个决策点，请你审核/拍板」。
+> **任意 devops agent**（vod/issue/coding/qa/sre）可在**任意阶段**显式将 issue 置为待审核，不改 stage。
+> CLI：`grape issues pending-review --issue_id {issue_id} --json '{"review_points":"...","references":"..."}' --json-out`（operation_id=`issues_pending-review`）。
+
+> **`--issue_id` 只能传纯数字内部 id（Issue #2695，#2695 移植）**：取值来自 `grape issues detail --json-out` 返回体的
+> `issue_id` 字段（首选服务端注入的 `$GRAPE_ISSUE_ID`，同源）——它是平台内部需求卡片 id，
+> **不是 GitCode issue number**（`number`）也不是 GitCode 侧 `id`。传空/非数字时服务端在路由入口前置返回
+> **400 `{"detail":{"code":400,"message":"invalid issue_id"}}`**（平台统一信封，见本文件「错误返回」与 `README.md`
+> 「错误响应统一格式」）；空 id 拼出的 `/api/issues//pending-review` 同口径，不再落 method-mismatch 兜底 405
+> （历史症状：`HTTP 405: request failed` 且无 detail，调用方无法自诊断）。
+> **仅 POST**：上面的收敛只作用于本端点（`POST`）；`GET/PUT/DELETE` 对空路径段的行为保持不变，
+> 不会返回 `invalid issue_id`。
+> 新版 grape CLI 对非数字 `--issue_id` 已在本地拦截（grape-cli #1634，随 grape-cli 发版生效）；
+> worker 启动会核对 CLI 版本，版本线陈旧时提示升级（不阻断启动）。
+
+| 项 | 值 |
+|----|-----|
+| scope（x-token-scope） | **session_only**（仅 `tk_`；`grape_`/JWT → 403） |
+| Path | `{issue_id}` int |
+| Body | `{"review_points": "...", "references": "...(可选，如 PR#/设计文档)"}` |
+| 出参 | `{"ok": true, "issue_id": 217, "status": "pending_review", "changed": true, "idempotent": false}` |
+| 返回 | 200（重复调用幂等，见下）；400 review_points 缺失；403 非会话 / 仓库作用域不匹配 / 非 devops agent；404 |
+
+> 鉴权：`agent_type∈{vod,issue,coding,qa,sre}` 且 `issue.repo_key == token.repo_key`。效果：
+> `active/processing/awaiting_input → pending_review` 原子迁移（`changed` 可观测）、审核点写入任务会话、
+> 向本人飞书 bot 发静态卡片「需要你审核确认」（缺配置则跳过）、不改 stage、不终态化（与任务生命周期正交）。
+> 用户评论（非 bot）会自动恢复为 processing。
+>
+> **重复调用幂等（Issue #725）**：Issue 已处于 `pending_review` 时再次调用 → **200 幂等短路**，
+> 出参 `{"ok": true, "status": "pending_review", "changed": false, "idempotent": true}`；
+> 不重复写会话审核点、不重复发通知。`completed/cancelled` 终态重复调用同样 200 + `idempotent: true`。
+> CLI/Agent 重复调用处理指引：收到 `idempotent: true` 视为提交已被接受（此前审核点已生效），
+> 无需重试、无需换 `issue_id` 兜底；切勿将其当作失败走 405/重试路径。
+
+### POST /api/issues/{issue_id}/review-pass — Agent 判定审核通过
+
+> CLI：`grape issues review-pass --issue_id {issue_id} --json '{"target":"processing|done","evidence":"..."}' --json-out`（operation_id=`issues_review-pass`）。
+
+| 项 | 值 |
+|----|-----|
+| scope | **session_only**（`tk_` devops agent，或 `tko_` 接管会话 — Issue #4359） |
+| Body | `{"target":"processing", "evidence":"用户确认引用"}` |
+| 出参 | `{"ok": true, "issue_id": 217, "status": "processing"\|"pending_review", "changed": true\|false, "result": "passed_processing"\|"pending_review"\|"noop", "reason": ""}` |
+| 返回 | 200；400（`target=done`，tk_）；403 鉴权/越权；404 |
+
+> 人工闸：`target=done` 一律不可由 agent 落终态——`tk_` 返回 400、`tko_` 返回 403（`reason=agent_finalize_forbidden`），需求完成只走人工 `confirm-done`。
+> 仅 `pending_review` 可退出；`target=processing` → 继续流水线；当前 `stage` 已是流水线末节点（`next=done`）时无下游可续 → 归一为 `pending_review`（等人工确认，不写 `completed`）。幂等（重复调用 200 + `changed:false` + `reason:already_target`）。
+> **`tko_`（Issue #4359，review_decide）**：仅放行该 token 自己那条**仍 active**的接管会话，且限定**本仓库 + 本 issue**；跨仓/跨 issue/会话已结束 → 403。只承接 pass/reject，`pending-review` 等其余 session-only 端点仍只认 `tk_`。
+> **审计（`tk_` 与 `tko_` 两条路径都写）**：每次决策落 `issue_review_decided`（谁/何时/哪个 issue/pass|reject/target/result/changed/auth_type/task_id），`auth_type` 可区分决策来源；审计写失败只告警、不回滚已落地的状态（响应仍按真实变更返回 200）。
+
+### POST /api/issues/{issue_id}/review-reject — Agent 判定审核未通过
+
+> CLI：`grape issues review-reject --issue_id {issue_id} --json '{"target":"processing|awaiting_input","reason":"..."}' --json-out`（operation_id=`issues_review-reject`）。
+
+| 项 | 值 |
+|----|-----|
+| scope | **session_only**（`tk_` devops agent，或 `tko_` 接管会话 — Issue #4359） |
+| Body | `{"target":"processing"\|"awaiting_input", "reason":"打回原因"}` |
+| 出参 | `{"ok": true, "issue_id": 217, "status": "processing"\|"awaiting_input", "changed": true\|false, "result": "rejected_processing"\|"rejected_awaiting_input"\|"noop"}` |
+| 返回 | 200；403 鉴权/越权；404 |
+
+> 仅 `pending_review` 可退出；默认 `processing`（打回继续改）；`awaiting_input`（转澄清）。幂等。
+> `tko_` 的授权范围与 `review-pass` 相同（仅本仓+本 issue、仅自己那条 active 接管会话、仅 pass/reject）；每次决策（`tk_` 与 `tko_`）都写审计 `issue_review_decided`，写失败只告警不回滚状态。
+
+### POST /api/issues/{issue_id}/attachments — 上传附件
+
+> CLI：grape issues upload attachment --issue_id {issue_id} --file {path} --json-out（operation_id=issues_upload_attachment）。
+
+| 项 | 值 |
+|----|-----|
+| scope（x-token-scope） | **user_only**（`grape_`/JWT；`tk_` → 403） |
+| Path | `{issue_id}` int |
+| Body | `multipart/form-data`，字段 `file` |
+| 出参 | `{"url": "...", "filename": "...", "size": N}` |
+| 返回 | 200；400 类型/大小超限；403；404 |
+
+### GET /api/issues/{issue_id}/attachments — 列出附件
+
+> CLI：grape issues delete attachment 同组；列出附件无独立命令（API/前端使用），或经 detail 富化字段。
+
+| 项 | 值 |
+|----|-----|
+| scope（x-token-scope） | **dual**（三通道） |
+| Path | `{issue_id}` int |
+| 出参 | `{"attachments": [{"filename", "url", "size", ...}]}` |
+| 返回 | 200；403；404 |
+
+### DELETE /api/issues/{issue_id}/attachments/{filename} — 删除附件
+
+> CLI：grape issues delete attachment --issue_id {issue_id} --filename {filename} --json-out（operation_id=issues_delete_attachment）。
+
+| 项 | 值 |
+|----|-----|
+| scope（x-token-scope） | **user_only**（`grape_`/JWT；`tk_` → 403） |
+| Path | `{issue_id}` int、`{filename}`（UUID 名） |
+| 出参 | `{"ok": true, "message": "已删除"}` |
+| 返回 | 200；400 非法文件名；404 附件/需求不存在；403 |
+
+---
+
+## 错误返回（全端点通用）
+
+> 格式与全量状态码契约见 `README.md`「错误响应统一格式」；`detail.message` 英文。
+
+| 码 | message（英文） | 场景 |
+|----|--------------|------|
+| 400 | Bad Request / Invalid parameter | 创建时仓库/标题/描述缺失等参数错误 |
+| 401 | Unauthorized | 未认证 / token 失效 |
+| 403 | Forbidden | 无权限（含 session token 不适用于账户类端点） |
+| 404 | Not Found | Issue #N 不存在 |
+| 409 | Conflict | 创建时同标题 Issue 已存在 |
+| 502 | Bad Gateway | GitCode 创建 Issue 失败 |
+
+```json
+{"detail": {"code": 404, "message": "Not Found"}}
+``
+s）
+
+> 对外公开，认证：`get_current_user_or_api_key`（JWT 会话 / 会话 token（`tk_`）/ API Key 任一）。
+> scope（x-token-scope）：仓库列表/详情/事件/pipeline/`GET status`（读）= **dual**；
+> `mine`（个人维度）、`create`（创建人=调用者）与全部**操作/写类**（start/`PUT status`/confirm-done/cancel/resume/pipeline/clarify/attachments 写）
+> = **user_only**（`tk_` → 403）——避免 Agent 任意改写需求状态干扰 pipeline。
+> 以 **Issue 为中心**聚合：pipeline 阶段（`stage`）+ 需求中心状态（`status`）+ 事件流（`events`）+ 路线图（`pipeline`）。
+> 设计：`docs/weekly-03/issues-api-design.md`。
+> **CLI 映射**：CLI 命令由 **`operation_id`** 派生——`{根组 issues}_{动词}` → `grape issues <动词>`；
+> 查命令：`grape issues -h` / `grape issues <动词> -h`。参数与 API path/query/body 对应（`--owner/--repo/--number/--issue_id/--json/--file/--json-out`）。
+> `--json` = JSON 请求体（或 `@file.json`）。
 
 ## 概念速览
 
@@ -162,9 +735,14 @@ Issue 对象字段：
 > `issues events`（total）同口径同源；VCS 兜底分支不再硬编码 `events_count=0/events=[]`——
 > 本地存在该 number 的事件时收窄重查回填真实条数与事件（无事件才为 0）。DB 聚合读失败
 > 经收窄重查仍失败时，响应携带 `events_read_error: true` 可区分标识（不伪装成「0 条」假阴性）。
-> **seq 来源标注**：`events[]` 条目带 `seq_source: "live"`（本部署 events 表全局单调序号，
-> 与 `events list/detail` 同一序列，可按 seq 精确互查）；`pipeline.segments[]` 带
-> `seq_source: "live"`（events 表重构）或 `"archive"`（event.json 档案，另属一个序列域，不得与本地 seq 混淆）。
+> **seq 来源 / 读数时点（Issue #4162 / #5378）**：`events[]` 条目带 `seq_source: "live"`（本部署
+> events 表全局单调序号，与 `events list/detail` 同一序列，可按 seq 精确互查）。顶层另带
+> `seq_source`（stage/owner_agent/events 的 live 读数域）、`seq_sources`（pipeline 参与域）、
+> `as_of`（读数时点）与 `latest_seq`（live 域最新事件序号）。`pipeline.segments[]` 保留各自
+> `seq_source: "live"`（events 表重构）或 `"archive"`（event.json 档案，另属一个序列域，不得与
+> 本地 seq 混淆）；live 与 archive 并存时默认跨域合并（`pipeline.seq_source=merged`），不再
+> archive 短路。可用 query `seq_domain=auto|live|archive|merged` 显式选择读数域；读数域未包含
+> 最新 live 事件时 `seq_domain_mismatch=true`，原因见 `seq_domain_mismatch_reasons`。
 
 > **404 语义区分与兜底解析（Issue #667）**：内部三表（issue/issue_state/events）未命中时，服务端按
 > `owner/repo + number` 调 VCS API 核实 Issue 存在性：存在 → 自动补建内部需求卡行并正常返回
@@ -206,9 +784,17 @@ Issue 对象字段：
 | `issue` | object | 关联 Issue（number） |
 | `summary` | string | pipeline 汇总 |
 | `status` | string | 终态 |
-| `segments` | Segment[] | 分段链（seq/agent/event_type/status/runtime/skill/output） |
+| `segments` | Segment[] | 分段链（seq/agent/event_type/status/runtime/skill/output）；每段带 `seq_source`（live/archive） |
+| `seq_source` | string | 读数域：`live` / `archive` / `merged`（Issue #5378） |
+| `seq_sources` | string[] | 参与读数的域（如 `["archive","live"]`，Issue #5378） |
+| `as_of` | string | 本次读数时点（UTC ISO，Issue #5378） |
+| `latest_seq` | int\|null | 所读域最新序号（merged 取 live 最新，Issue #5378） |
+| `live_latest_seq` / `archive_latest_seq` | int\|null | 两域各自最新序号，供跨域对账（Issue #5378） |
+| `seq_domain_mismatch` | bool | 读数域未包含最新 live 事件（如 archive-only 而 live 有新事件，Issue #5378） |
+| `seq_domain_mismatch_reasons` | string[] | 显式原因枚举（Issue #5378） |
 
-> 无 event.json 档案时降级由 `events` 表重构（summary/status 降级）。
+> Issue #5378：live 与 archive 并存时默认跨域合并（`seq_source=merged`，各段保留 `seq_source`），
+> 不再 archive 短路覆盖 live；无 live 事件时降级 archive，无档案时由 `events` 表重构。
 
 ---
 
@@ -250,6 +836,13 @@ Issue 对象字段：
 > 200 + `events_read_error: true`（`segments` 可能为空，语义是「读不到」而非
 > 「Issue 不存在」）；archive 档案段的 `seq_source=archive` 仍照常下发。
 
+> **Issue #5378：读数域 + 读数时点**——顶层新增 `seq_source`（`live`/`archive`/`merged`）、
+> `seq_sources`、`as_of`、`latest_seq`、`live_latest_seq`/`archive_latest_seq`；`segments[]`
+> 各自保留 `seq_source`。live 与 archive 并存时默认跨域合并，不再 archive 短路覆盖 live；
+> 可用 query `seq_domain=auto|live|archive|merged` 显式选择。读数域未包含最新 live 事件时
+> `seq_domain_mismatch=true`，原因见 `seq_domain_mismatch_reasons`（与 #4902 completion
+> `mismatch` 分字段，语义不混用）。
+
 `segments[].output`：
 
 | 字段 | 类型 | 说明 |
@@ -272,7 +865,9 @@ Issue 对象字段：
 
 > 典型场景：SRE（末节点）执行完成后需求进入 `pending_review` 待人工确认，此时顶层 `status=completed` 仅表示事件执行结束，`review_status=pending_review` 才表示需求仍等待人审/发布（真实样本 #428）。旧字段语义与结构不变，新增字段均为可选，旧客户端无破坏；摘要仅含脱敏 conclusion，不透出受限日志与凭据。
 
-> 优先读 event.json 档案；无档案时降级由 `events` 重构。
+> Issue #5378：live（events 表）与 archive（event.json 档案）并存时默认跨域合并
+> （`seq_source=merged`，各段保留 `seq_source`），不再 archive 短路；可用 `seq_domain` 显式
+> 选择单域。无 live 事件时降级 archive，无档案时由 `events` 重构。
 
 ---
 

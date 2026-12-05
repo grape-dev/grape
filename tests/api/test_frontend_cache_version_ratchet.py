@@ -35,7 +35,7 @@ FROZEN = {
         'dashboard-view.js': '118',
         'deeplink.js': '1',
         'echarts.min.js': '1',
-        'event-view.js': '75',
+        'event-view.js': '76',
         'faro-web-sdk.iife.js': '1',
         'faro-web-tracing.iife.js': '1',
         'faro.js': '9',

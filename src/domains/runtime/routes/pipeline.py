@@ -475,12 +475,19 @@ def _get_issue_pipeline(repo_key: str, issue_id: str, events: list,
         "duration": round(total_duration, 1) if total_duration > 0 else None,
         "parent_issue_id": parent_issue_id,
     }
-    attach_stall_state(_out, issue_events, stage, (_st.get("status") if _st else "") or "",
-                       confirm_minutes=confirm_minutes)
+    # Issue #5361：同一响应内顶层停滞与 observability 必须共用同一组终态入参
+    # （stage + task_status + Issue 原生 state），否则 task_status 终态 / VCS closed
+    # 但 stage 非终态时两处口径仍会分叉（QA P2）。
+    _issue_native_state = (_st.get("status") if _st else "") or ""
+    attach_stall_state(_out, issue_events, stage, _issue_native_state,
+                       confirm_minutes=confirm_minutes, issue_state=_issue_native_state)
     # Issue #4412：阻塞原因 / 阶段链 / 最后有效进展 / 心跳（无需询问 Agent 即可见）。
     try:
         from src.api.pipeline_status import attach_observability
-        attach_observability(_out, [repo_key], issue_events)
+        # Issue #5361：终态前置门与顶层停滞判定同口径（补齐 task_status/issue_state）。
+        attach_observability(_out, [repo_key], issue_events,
+                             issue_state=_issue_native_state, stage=stage,
+                             task_status=_issue_native_state)
     except Exception as _obe:
         log.warning(f"issue pipeline observability attach failed: {_obe}")
     return _out

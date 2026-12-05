@@ -175,6 +175,7 @@
   "param_src_personal": "Personal override (A4 inheritance chain)",
   "param_src_personal_tag": "Personal",
   "search_match": "Match",
+  "deeplink_not_found": "Plugin not found in marketplace",
   "bundled_title": "Bundled Skills",
   "bundled_hint": "Created automatically on install and removed together when the plugin is uninstalled",
   "bundled_empty": "No bundled skills",

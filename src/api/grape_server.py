@@ -321,6 +321,9 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         log.warning(f"Cooldown scheduler start failed: {e}")
 
+    # Issue #5374：对齐/对账调度由 server_tasks.start_mgmt_tasks 统一启动（A8/CS7-08），
+    # 这里不再重复 start（非幂等，双份循环争抢同一分布式锁）。
+
     # 知识库归一化迁移（一次性，异步）
     try:
         async def _knowledge_migrate_wrapper():
@@ -471,6 +474,8 @@ async def lifespan(app: FastAPI):
 
     # ===== 优雅关闭 =====
     log.info("A process (server) stopping...")
+
+
     # Issue #2261 B1：先停 outbox 消费者（cancel+await），再停引擎——
     # 反过来会在消费者 await 途中拿到已 stop 的引擎（竞态：发给死渠道）。
     _consumer = getattr(app.state, "outbox_consumer", None)
