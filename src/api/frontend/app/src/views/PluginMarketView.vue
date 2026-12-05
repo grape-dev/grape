@@ -146,7 +146,7 @@
             <div v-else-if="searchMode" class="rgrid">
               <div v-for="p in searchHits" :key="p.id" class="rc" @click="openDetail(p.id)">
                 <div class="rh">
-                  <span style="font-size: 14px">🧩</span>
+                  <span class="feat-ic pm-feat-ic">🧩</span>
                   <span class="rn" :title="fullName(p)">{{ fullName(p) }}</span>
                 </div>
                 <div class="rd" style="margin-bottom: 8px" :title="p.description || ''">
@@ -171,10 +171,11 @@
                 v-for="p in plugins"
                 :key="p.id"
                 class="rc"
+                :style="{ '--fg1': pmGradient(p).g1, '--fg2': pmGradient(p).g2 }"
                 @click="openDetail(p.id)"
               >
                 <div class="rh">
-                  <span style="font-size: 14px">🧩</span>
+                  <span class="feat-ic pm-feat-ic">🧩</span>
                   <span :class="['tg', scopeTagClass(p)]" style="font-size: 9px">{{
                     scopeLabel(p.scope)
                   }}</span>
@@ -286,8 +287,11 @@
             </button>
           </div>
         </div>
-        <p class="det-sum">{{ detail.description || '' }}</p>
-        <div class="info-grid">
+        <div class="pm-detail-tabs">
+          <button v-for="t in pmTabs" :key="'pmtab-' + t.key" :class="['pm-detail-tab', { on: pmTab === t.key}]" @click="pmTab = t.key">{{ t.label }}</button>
+        </div>
+        <p v-if="pmTab === 'overview'" class="det-sum">{{ detail.description || '' }}</p>
+        <div v-if="pmTab === 'overview'" class="info-grid">
           <div class="info-cell">
             <div class="il">{{ td('author') }}</div>
             <div class="iv">{{ detail.author || '—' }}</div>
@@ -316,7 +320,7 @@
           </div>
         </div>
         <!-- ═══ 捆绑技能分区（Issue #5463：GET /api/plugins/{name}/skills）═══ -->
-        <div class="fn-card pm__cfg-card">
+        <div v-if="pmTab === 'bundle'" class="fn-card pm__cfg-card">
           <div class="fn-label">
             {{ tp('bundled_title') }}
             <span class="pm__cfg-sub">{{ tp('bundled_hint') }}</span>
@@ -342,13 +346,13 @@
             </div>
           </template>
         </div>
-        <div class="fn-card">
+        <div v-if="pmTab === 'manifest'" class="fn-card">
           <div class="fn-label">{{ tp('manifest') }}</div>
           <pre class="pm__manifest">{{ prettyManifest }}</pre>
         </div>
 
         <!-- ═══ 凭据配置段（就地新增/修改：声明键 + ➕ 自由增行）═══ -->
-        <div class="fn-card pm__cfg-card">
+        <div v-if="pmTab === 'cred'" class="fn-card pm__cfg-card">
           <div class="fn-label">
             {{ tp('cred_title') }}
             <span class="pm__cfg-sub">{{ tp('cred_hint') }}</span>
@@ -450,7 +454,7 @@
         </div>
 
         <!-- ═══ 参数配置段（A4 personal overlay：GET/PUT /api/plugins/{name}/config）═══ -->
-        <div class="fn-card pm__cfg-card">
+        <div v-if="pmTab === 'params'" class="fn-card pm__cfg-card">
           <div class="fn-label">
             {{ tp('param_title') }}
             <span class="pm__cfg-sub">{{ tp('param_hint') }}</span>
@@ -511,7 +515,7 @@
         </div>
 
         <!-- 版本族 -->
-        <div class="apple-card">
+        <div v-if="pmTab === 'versions'" class="apple-card">
           <div class="cd-h">
             <h2>
               {{ tp('versions') }}
@@ -825,6 +829,16 @@ import AGButton from '@/components/ui/AGButton.vue'
 import AGSelect from '@/components/ui/AGSelect.vue'
 
 const G = globalThis
+
+const PM_GRADIENT = {
+  official: { g1: '#7EA48C', g2: '#4B7359' },
+  repo: { g1: '#8FA9C4', g2: '#53688A' },
+  user: { g1: '#A49AC0', g2: '#72638F' },
+}
+function pmGradient(p) {
+  return PM_GRADIENT[p.scope] || PM_GRADIENT.repo
+}
+
 
 // ── I18N（plugins.* 命名空间；对齐 skills 视图模式：缺失键回退内置文案）──
 function tp(key, params) {
@@ -1220,6 +1234,17 @@ function onLike(p) {
 // ── 详情抽屉（契约：GET /api/plugins/by-id/{id}，含 manifest 与 zip_url）──
 const detail = ref(null)
 const detailOpen = ref(false)
+const pmTab = ref('overview')
+const pmTabs = computed(function () {
+  return [
+    { key: 'overview', label: tp('detail_tab_overview') },
+    { key: 'bundle', label: tp('detail_tab_bundle') },
+    { key: 'manifest', label: tp('manifest') },
+    { key: 'cred', label: tp('cred_title') || '凭据' },
+    { key: 'params', label: tp('param_title') },
+    { key: 'versions', label: tp('versions') },
+  ]
+})
 const detailLoading = ref(false)
 const versions = ref([])
 const installedNames = ref([])
@@ -2225,6 +2250,47 @@ onBeforeUnmount(function () {
 <style scoped>
 
 /* 详情整页（与技能 skd-page 同构） */
+
+.pm-feat-ic {
+  width: 34px;
+  height: 34px;
+  border-radius: 10px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 16px;
+  color: #fff;
+  background: linear-gradient(135deg, var(--fg1, #8FA9C4), var(--fg2, #53688A));
+  flex: none;
+}
+.rc .rn {
+  font-weight: 600;
+  font-size: 13.5px;
+}
+
+.pm-detail-tabs {
+  display: flex;
+  gap: 6px;
+  padding: 14px 26px 0;
+  border-bottom: 1px solid var(--hairline);
+  background: var(--bg);
+}
+.pm-detail-tab {
+  padding: 8px 14px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--t2);
+  border: none;
+  border-bottom: 2px solid transparent;
+  background: none;
+  cursor: pointer;
+}
+.pm-detail-tab.on {
+  color: var(--a);
+  border-bottom-color: var(--a);
+  font-weight: 600;
+}
+
 .pm-detail-page {
   background: var(--bg);
   padding: 20px 28px 80px;
