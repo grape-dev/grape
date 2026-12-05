@@ -6773,8 +6773,23 @@ def _enqueue_pipeline_task(repo_key, seq, agent_type, backend, skill_name, evt,
     except Exception:
         pass
     # Issue #242: 注入关联仓库列表（coding agent 读取后初始化多仓库 worktree）
+    # Issue #6101：场景声明了与宿主仓分离的目标实现仓时，把目标仓并入 linked_repos
+    # 并注入 GRAPE_TARGET_REPO*，direct / worker 同源（复用既有 worktree 初始化链路）。
     try:
         _linked_repos = _read_scene_linked_repos(repo_key, issue_id)
+        try:
+            from src.domains.runtime.engine.target_repo_dispatch import (
+                augment_linked_repos_with_target, inject_target_repo_env,
+                resolve_target_repo,
+            )
+            _target_repo = resolve_target_repo(
+                repo_key, _resolve_scene_id(repo_key, issue_id))
+            _linked_repos = augment_linked_repos_with_target(
+                _linked_repos, _target_repo, repo_key)
+            if agent_type == "coding":
+                inject_target_repo_env(env_extra, repo_key, _target_repo)
+        except Exception as _tre:
+            log.warning(f"target repo env inject failed repo={repo_key}: {_tre}")
         if _linked_repos:
             env_extra["GRAPE_LINKED_REPOS"] = json.dumps(_linked_repos, ensure_ascii=False)
             # Issue #466: 关联仓 token 随 env 分发（worker 端本地无库，纯本地解析必为空）

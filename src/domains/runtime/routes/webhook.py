@@ -917,6 +917,57 @@ def _a2a_qa_verdict_skip_response(repo_key: str, issue_number, agent_name: str,
         error_code=error_code, repo_key=repo_key, source_seq=int(source_seq or 0))
 
 
+def _a2a_target_repo_skip_response(repo_key: str, issue_number, agent_name: str,
+                                   gate: dict, source_seq: int = 0) -> JSONResponse:
+    """Issue #6101：coding 派发前目标实现仓能力不匹配阻断响应（先留痕，再返回）。
+
+    阻断语义：场景声明了与宿主仓分离的目标实现仓，Spec 声明的语言栈 / Affected
+    Modules 在目标仓不存在（或探测失败无法证明匹配）→ fail-closed，不派发 coding。
+    ``mismatch_action=fallback_issue`` 时以 ``target_repo_fallback_issue`` 提示回退
+    issue 阶段补配置仓库。
+    """
+    from src.api.a2a_dispatch_guard import record_skip, detect_dispatch_storm
+
+    action = str((gate or {}).get("action") or "block")
+    reason = str((gate or {}).get("reason") or "target_repo_capability_mismatch")
+    skipped = (reason if reason in ("target_repo_capability_mismatch",
+                                    "target_repo_fallback_issue")
+               else "target_repo_capability_mismatch")
+    missing_langs = list((gate or {}).get("missing_languages") or [])
+    missing_mods = list((gate or {}).get("missing_modules") or [])
+    target_repo = str((gate or {}).get("target_repo") or "")
+    target_branch = str((gate or {}).get("target_branch") or "")
+    hint = ("目标实现仓缺少 Spec 声明的能力，未派发 coding。请检查场景高级选项 "
+            "target_repo / required_languages / required_modules，或回到 issue 阶段"
+            "补充目标实现仓配置后重试。")
+    detail = (f"target={agent_name} target_repo={target_repo} "
+              f"target_branch={target_branch} "
+              f"missing_languages={','.join(missing_langs) or '-'} "
+              f"missing_modules={','.join(missing_mods) or '-'}")
+    extra = {
+        "target_repo": target_repo,
+        "target_branch": target_branch,
+        "missing_languages": missing_langs,
+        "missing_modules": missing_mods,
+        "requirements": (gate or {}).get("requirements") or {},
+        "hint": hint,
+        "message": ("coding dispatch blocked: target implementation repo does not "
+                    "satisfy the Spec-declared language stack / affected modules "
+                    "(fail-closed, not dispatched)."),
+    }
+    record_skip(repo_key, issue_number, agent_name, reason, detail=detail)
+    try:
+        detect_dispatch_storm(repo_key, issue_number, agent_name, upcoming=0)
+    except Exception as _se:
+        log.warning(f"A2A #6101: storm detection failed: {_se}")
+    log.info(f"A2A #6101: coding target-repo gate hit — issue=#{issue_number} "
+             f"agent={agent_name} reason={reason} target={target_repo}")
+    return _a2a_skip_response(
+        skipped, agent=agent_name, reason=reason, extra=extra, hint=hint,
+        error_code="A2A_TARGET_REPO_CAPABILITY_MISMATCH",
+        repo_key=repo_key, source_seq=int(source_seq or 0))
+
+
 def _qa_review_retry_after_seconds() -> int:
     """Issue #5379：下游 coding 占用时建议的重试间隔（秒）。
 
@@ -4758,6 +4809,43 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
                 _evt_ext = {}
             _evt_ext["GRAPE_WORKSPACE_STRICT"] = _ws_strict
             evt["_env_extra"] = _evt_ext
+
+        # Issue #6101：coding 派发前「目标实现仓能力」门禁（建事件之前）。
+        # 场景声明了与宿主仓分离的目标实现仓时，校验目标仓是否具备 Spec 声明的
+        # 语言栈 / Affected Modules；不匹配 fail-closed 阻断（或回退 issue 补配置）。
+        # 无目标仓声明时零改动（不读 Spec、不探测）。
+        if agent_name == "coding" and issue_number:
+            try:
+                import asyncio as _aio_tg
+                from src.api.session_store import resolve_scene_id as _rsid_tg
+                from src.domains.runtime.engine.target_repo_dispatch import (
+                    evaluate_coding_target_dispatch, fetch_latest_spec_text,
+                    inject_target_repo_env, resolve_target_repo,
+                )
+                _tg_scene = await _aio_tg.to_thread(_rsid_tg, repo_key, issue_number)
+                _tg_target = await _aio_tg.to_thread(
+                    resolve_target_repo, repo_key, _tg_scene)
+                _tg_repo = str((_tg_target or {}).get("repo_key") or "")
+                if _tg_repo and _tg_repo != repo_key:
+                    _tg_spec = await _aio_tg.to_thread(
+                        fetch_latest_spec_text, repo_key, issue_number)
+                    _target_gate = await _aio_tg.to_thread(
+                        evaluate_coding_target_dispatch, repo_key, issue_number,
+                        _tg_scene, _tg_spec)
+                    if _target_gate.get("action") in ("block", "fallback_issue"):
+                        return _a2a_stamp_degraded(
+                            _a2a_target_repo_skip_response(
+                                repo_key, issue_number, agent_name, _target_gate,
+                                source_seq=_source_seq), _a2a_degraded)
+                    _tg_env = evt.get("_env_extra")
+                    if not isinstance(_tg_env, dict):
+                        _tg_env = {}
+                    inject_target_repo_env(_tg_env, repo_key, _tg_target)
+                    if _tg_env:
+                        evt["_env_extra"] = _tg_env
+            except Exception as _tg_e:  # noqa: BLE001 - 门禁自身异常不阻断正常派发
+                log.warning(f"A2A #6101: target-repo gate skipped "
+                            f"repo={repo_key} issue=#{issue_number}: {_tg_e}")
 
         # _force / _queue / _a2a_ctx_key 已在 Issue #2248 幂等命中判定前解析并复用：
         # _a2a_ctx_key 基于调用方原始键（重派派生键不改变活跃/排队去重维度）。
