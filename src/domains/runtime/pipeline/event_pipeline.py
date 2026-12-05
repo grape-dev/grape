@@ -6483,6 +6483,28 @@ def _resolve_pool_engine_source(pool_engine_ids, pool_engine_source: str, evt: d
     return POOL_SOURCE_SCENE if _scene_ctx else POOL_SOURCE_AUTO
 
 
+def _coding_target_repo_gate(repo_key, issue_id, scene_id=""):
+    """Issue #6101：coding 派发前目标实现仓门禁兜底（单一判官）。
+
+    覆盖 events redispatch / 订阅 / 排队 drain 等非 /api/a2a 入口，防止绕过
+    webhook 门禁。未声明目标实现仓（回退宿主仓）返回 ``None``（旧场景零改动）；
+    声明则返回 ``evaluate_coding_target_dispatch`` 结果 dict（含 action/reason）。
+    读取/探测异常上抛，由调用方降级标记后继续派发（fail-open 可观测）。
+    """
+    from src.domains.runtime.engine.target_repo_dispatch import (
+        evaluate_coding_target_dispatch, fetch_latest_spec_text,
+        resolve_dispatch_context,
+    )
+    ctx = resolve_dispatch_context(repo_key, issue_id, scene_id or "")
+    target = (ctx or {}).get("target") or {}
+    repo = str(target.get("repo_key") or "")
+    if not repo or repo == str(repo_key or "").strip():
+        return None
+    spec = fetch_latest_spec_text(repo_key, issue_id)
+    return evaluate_coding_target_dispatch(
+        repo_key, issue_id, (ctx or {}).get("scene_id") or "", spec, None, ctx)
+
+
 def _enqueue_pipeline_task(repo_key, seq, agent_type, backend, skill_name, evt,
                            skill_id, skill_path, runtime_id, issue_id="", pool_engine_ids="", user_id=0,
                            is_scene_recommend=False, pool_engine_source="", pool_selector="",
@@ -6544,6 +6566,45 @@ def _enqueue_pipeline_task(repo_key, seq, agent_type, backend, skill_name, evt,
                     scope_info=_ev_gate)
         except Exception as _gate_e:
             log.warning(f"Pipeline: skill scope gate check failed: {_gate_e}")
+
+    # Issue #6101：coding 派发前目标实现仓门禁兜底（覆盖 events redispatch /
+    # 订阅 / 排队 drain 等非 /api/a2a 入口，防止绕过 webhook 门禁）。
+    # webhook 已过门禁的事件带 `_target_repo_gated=True`，此处不重复探测。
+    _tg_issue = issue_id or evt.get("issue_id") or ""
+    if agent_type == "coding" and _tg_issue and not evt.get("_target_repo_gated"):
+        try:
+            _tg_gate = _coding_target_repo_gate(repo_key, _tg_issue, scene_id or "")
+            if _tg_gate and _tg_gate.get("action") in ("block", "fallback_issue"):
+                _tg_repo = str(_tg_gate.get("target_repo") or "")
+                _tg_reason = str(_tg_gate.get("reason")
+                                 or "target_repo_capability_mismatch")
+                try:
+                    from src.api.a2a_dispatch_guard import record_skip
+                    record_skip(repo_key, _tg_issue, agent_type, _tg_reason,
+                                detail=(f"target_repo={_tg_repo} "
+                                        f"missing_languages="
+                                        f"{','.join(_tg_gate.get('missing_languages') or []) or '-'} "
+                                        f"missing_modules="
+                                        f"{','.join(_tg_gate.get('missing_modules') or []) or '-'}"))
+                except Exception as _skip_e:
+                    log.warning(f"Pipeline: target repo skip record failed: {_skip_e}")
+                _fail_event(
+                    seq,
+                    ("目标实现仓不满足 Spec 声明能力，未派发 coding；请检查场景高级选项 "
+                     "target_repo / required_languages / required_modules，或回退 issue "
+                     "补充配置后重试。"),
+                    diag={"code": _tg_reason, "phase": "dispatch",
+                          "target_repo": _tg_repo,
+                          "missing_languages": _tg_gate.get("missing_languages") or [],
+                          "missing_modules": _tg_gate.get("missing_modules") or [],
+                          "unverified_modules": _tg_gate.get("unverified_modules") or []})
+                log.warning(f"Pipeline: coding target-repo gate blocked "
+                            f"repo={repo_key} issue={_tg_issue} seq={seq} "
+                            f"reason={_tg_reason}")
+                return ""
+        except Exception as _tg_e:  # noqa: BLE001 - 门禁自身异常降级标记后继续派发
+            log.warning(f"Pipeline: target-repo gate skipped (degraded) "
+                        f"repo={repo_key} issue={_tg_issue}: {_tg_e}")
 
     from src.api.event_archive import init_event_json
     from src.domains.runtime.engine.service import enqueue_task, get_execution_mode
@@ -6777,19 +6838,17 @@ def _enqueue_pipeline_task(repo_key, seq, agent_type, backend, skill_name, evt,
     # 并注入 GRAPE_TARGET_REPO*，direct / worker 同源（复用既有 worktree 初始化链路）。
     try:
         _linked_repos = _read_scene_linked_repos(repo_key, issue_id)
-        try:
-            from src.domains.runtime.engine.target_repo_dispatch import (
-                augment_linked_repos_with_target, inject_target_repo_env,
-                resolve_target_repo,
-            )
-            _target_repo = resolve_target_repo(
-                repo_key, _resolve_scene_id(repo_key, issue_id))
-            _linked_repos = augment_linked_repos_with_target(
-                _linked_repos, _target_repo, repo_key)
-            if agent_type == "coding":
-                inject_target_repo_env(env_extra, repo_key, _target_repo)
-        except Exception as _tre:
-            log.warning(f"target repo env inject failed repo={repo_key}: {_tre}")
+        # Issue #6101：resolve→augment→inject 收敛到单一 helper（与 webhook /
+        # direct_executor 同源），失败打 GRAPE_TARGET_REPO_DEGRADED 降级标记。
+        from src.domains.runtime.engine.target_repo_dispatch import (
+            augment_and_inject_target,
+        )
+        _target_res = augment_and_inject_target(
+            repo_key, issue_id, agent_type, env_extra, _linked_repos)
+        _linked_repos = _target_res.get("linked_repos") or _linked_repos
+        if _target_res.get("degraded"):
+            log.warning(f"Pipeline: target repo inject degraded repo={repo_key} "
+                        f"seq={seq}: {_target_res['degraded']}")
         if _linked_repos:
             env_extra["GRAPE_LINKED_REPOS"] = json.dumps(_linked_repos, ensure_ascii=False)
             # Issue #466: 关联仓 token 随 env 分发（worker 端本地无库，纯本地解析必为空）

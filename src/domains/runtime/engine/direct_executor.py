@@ -314,7 +314,7 @@ def _execute_agent_inner(repo_key: str, seq: int, agent_type: str,
         _fail_event, _inject_bot_agent_env, _inject_issue_pr_env, _inject_linked_repo_tokens,
         _inject_scene_env, _issue_num_from, _post_all_subtasks_done,
         _post_result_to_issue, _post_result_to_pr, _post_subtask_completion_to_parent,
-        _read_scene_linked_repos, _redispatch_vod_after_recommend, _resolve_scene_id, _submit_direct_linked_prs,
+        _read_scene_linked_repos, _redispatch_vod_after_recommend, _submit_direct_linked_prs,
         _sync_issue_comments_to_conversation, _update_direct_task, get_agent_display_name,
         resolve_actor_account,
         get_agent_workdir, register_scene_deploy_url, register_sre_deploy_url,
@@ -523,19 +523,17 @@ def _execute_agent_inner(repo_key: str, seq: int, agent_type: str,
     # Issue #6101：场景目标实现仓与宿主仓分离时并入 linked_repos 并注入目标仓 env。
     try:
         _linked_repos = _read_scene_linked_repos(repo_key, issue_id)
-        try:
-            from src.domains.runtime.engine.target_repo_dispatch import (
-                augment_linked_repos_with_target, inject_target_repo_env,
-                resolve_target_repo,
-            )
-            _target_repo = resolve_target_repo(
-                repo_key, _resolve_scene_id(repo_key, issue_id))
-            _linked_repos = augment_linked_repos_with_target(
-                _linked_repos, _target_repo, repo_key)
-            if agent_type == "coding":
-                inject_target_repo_env(env_extra, repo_key, _target_repo)
-        except Exception as _tre:
-            log.warning(f"target repo env inject failed repo={repo_key}: {_tre}")
+        # Issue #6101：resolve→augment→inject 收敛到单一 helper（与 webhook /
+        # event_pipeline 同源），失败打 GRAPE_TARGET_REPO_DEGRADED 降级标记。
+        from src.domains.runtime.engine.target_repo_dispatch import (
+            augment_and_inject_target,
+        )
+        _target_res = augment_and_inject_target(
+            repo_key, issue_id, agent_type, env_extra, _linked_repos)
+        _linked_repos = _target_res.get("linked_repos") or _linked_repos
+        if _target_res.get("degraded"):
+            log.warning(f"Exec agent: target repo inject degraded repo={repo_key} "
+                        f"seq={seq}: {_target_res['degraded']}")
         if _linked_repos:
             env_extra["GRAPE_LINKED_REPOS"] = json.dumps(_linked_repos, ensure_ascii=False)
             # Issue #466: 关联仓 token 随 env 分发（worker 端本地无库，纯本地解析必为空）
