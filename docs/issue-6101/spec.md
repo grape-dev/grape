@@ -21,6 +21,12 @@
      支持配置 `mismatch_action=fallback_issue` 回退 issue 阶段补配置。
 4. 无目标实现仓（宿主仓即实现仓）时行为完全保持现状（向后兼容）。
 
+## 设计扩展（非权威 Spec 强制，合理增强，此处明示）
+- 场景高级选项 `required_languages` / `required_modules` / `mismatch_action` 为显式校验配置；
+  未配置时从 Spec 文本 best-effort 提取。
+- `GRAPE_TARGET_REPO` / `GRAPE_TARGET_REPO_BRANCH` / `GRAPE_TARGET_REPO_FULL_NAME` 为派发注入 env。
+- 「读取 Issue 最新含 Affected Modules 的评论作为 Spec 文本」为 best-effort 读取。
+
 ## Out of Scope
 - 跨仓 push 权限体系本身（#4996）。
 - 仓库选择面 UI 拓展（#5083）。
@@ -28,6 +34,6 @@
 ## Acceptance Criteria
 - [x] 场景配置可声明与 Issue 宿主仓不同的实现仓库，coding 派发上下文正确注入该仓库与基础分支。
 - [x] coding 派发前执行 Spec 模块/语言栈存在性校验，不匹配时阻断或回退并给出明确提示。
-- [x] 复现场景（Issue 在反馈仓、实现模块在前端仓）下 coding 可在实现仓产出可验证 PR（目标仓 worktree 由既有 linked-repo 链路初始化）。
+- [x] 复现场景（Issue 在反馈仓、实现模块在前端仓）下 coding 可在实现仓产出可验证 PR：目标仓并入 `GRAPE_LINKED_REPOS` 并由既有 linked-repo 链路初始化 worktree，coding prompt 显式声明目标仓为实现落点（`GRAPE_TARGET_REPO*`）。
 - [x] 自动化测试覆盖：配置注入、校验阻断/回退、成功派发路径。
 - [x] 所有现有测试通过。

@@ -44,6 +44,23 @@ class TestCodingTargetRepoGate(A2AGuardTestBase):
             "src.domains.runtime.engine.target_repo_dispatch.fetch_latest_spec_text",
             lambda repo_key, issue_number: "")
 
+    def _patch_spec(self, monkeypatch, spec):
+        monkeypatch.setattr(
+            "src.domains.runtime.engine.target_repo_dispatch.fetch_latest_spec_text",
+            lambda repo_key, issue_number: spec)
+
+    def _latest_coding_task_env(self):
+        from src.kernel.session_manager import db, db_lock
+        from src.domains.runtime.engine.env_extra_security import decrypt_env_extra
+        with db_lock:
+            row = db.cursor().execute(
+                "SELECT id, env_extra FROM agent_tasks WHERE repo_key=? "
+                "AND agent_type='coding' ORDER BY created_at DESC LIMIT 1",
+                (REPO_KEY,)).fetchone()
+        if not row:
+            return {}
+        return decrypt_env_extra(row[1], task_id=str(row[0]))
+
     def test_mismatch_blocks_dispatch_and_records_skip(self, monkeypatch):
         client = self._setup()
         self._patch_scene(monkeypatch, {
@@ -89,6 +106,29 @@ class TestCodingTargetRepoGate(A2AGuardTestBase):
         skips = [r[0] for r in self._skips_for()]
         assert "target_repo_capability_mismatch" not in skips
         assert "target_repo_fallback_issue" not in skips
+        # QA 复审：成功路径必须真正把目标仓注入任务 env（GRAPE_TARGET_REPO*）。
+        env = self._latest_coding_task_env()
+        assert env.get("GRAPE_TARGET_REPO") == TARGET, env
+        assert env.get("GRAPE_TARGET_REPO_BRANCH") == "dev", env
+
+    def test_unverified_spec_blocks_dispatch(self, monkeypatch):
+        client = self._setup()
+        self._patch_scene(monkeypatch, {"target_repo": TARGET})
+        self._patch_probe(monkeypatch, exists=True)
+        # 真实 Spec 形态：Affected Modules 只有无法探测的描述性模块
+        self._patch_spec(monkeypatch, (
+            "## Affected Modules\n"
+            "| 场景配置 | 修改 | 存储与装配 |\n"))
+
+        resp = client.post("/api/a2a", json=self._body())
+        assert resp.status_code == 200, resp.text
+        data = resp.json()
+        assert data["skipped"] == "target_repo_requirements_unverified", data
+        assert data["seq"] == 0
+        assert self._events_for("coding") == []
+        # QA 复审：message 不得被 reserved 过滤退化成 reason 码
+        assert data.get("message") != data.get("skipped"), data
+        assert "coding dispatch blocked" in data.get("message", ""), data
 
     def test_no_target_repo_keeps_existing_dispatch(self, monkeypatch):
         client = self._setup()

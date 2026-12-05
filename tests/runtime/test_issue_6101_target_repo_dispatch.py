@@ -55,6 +55,86 @@ class TestResolveTargetRepo:
         assert t["source"] == "host"
 
 
+class TestNormalizeRepoQA:
+    def test_strip_inline_branch_provider_prefixed(self):
+        assert trd._normalize_repo("gitcode:owner/repo:branch") == "gitcode:owner/repo"
+
+    def test_strip_inline_branch_bare(self):
+        assert trd._normalize_repo("owner/repo:dev") == "gitcode:owner/repo"
+
+    def test_provider_only_repo_not_mangled(self):
+        assert trd._normalize_repo("gitcode:owner/repo") == "gitcode:owner/repo"
+
+
+class TestExtractRequirementsQA:
+    def test_url_not_treated_as_module(self):
+        spec = ("## Affected Modules\n"
+                "参考 https://github.com/org/repo/blob/main/src/foo.py 的实现\n")
+        reqs = trd.extract_spec_requirements(spec)
+        assert reqs["modules"] == []
+        assert "github.com/org/repo/blob/main/src/foo.py" not in reqs["modules"]
+
+    def test_body_filename_not_treated_as_module(self):
+        spec = "分析 target_repo_dispatch.py 的实现细节\n"
+        reqs = trd.extract_spec_requirements(spec)
+        assert "target_repo_dispatch.py" not in reqs["modules"]
+
+    def test_tech_stack_section_bullets(self):
+        spec = "## Tech Stack\n- Vue 3\n- TypeScript\n"
+        reqs = trd.extract_spec_requirements(spec)
+        assert "vue" in reqs["languages"]
+        assert "typescript" in reqs["languages"]
+
+    def test_chinese_affected_modules_map_web_language(self):
+        spec = ("## Affected Modules\n"
+                "| 模块 | 改动类型 | 说明 |\n"
+                "|------|---------|------|\n"
+                "| 前端渲染 | 修改 | 页面渲染 |\n"
+                "| Markdown 渲染器 | 新增 | 渲染 |\n"
+                "| CSS | 修改 | 样式 |\n"
+                "| 测试 | 新增 | 单测 |\n")
+        reqs = trd.extract_spec_requirements(spec)
+        assert "web" in reqs["languages"]
+        assert reqs["modules"] == []
+        assert reqs["descriptive_modules"]
+
+
+class TestRequirementsUnverified:
+    def test_descriptive_only_blocks_unverified(self, monkeypatch):
+        _patch_scene(monkeypatch, {"target_repo": TARGET})
+        spec = ("## Affected Modules\n"
+                "| 场景配置 | 修改 | 存储与装配 |\n")
+        gate = trd.evaluate_coding_target_dispatch(
+            HOST, "5", "scene-1", spec, probe=lambda *a: True)
+        assert gate["action"] == "block"
+        assert gate["reason"] == "target_repo_requirements_unverified"
+        assert gate["unverified_modules"]
+
+    def test_unverified_fallback_issue(self, monkeypatch):
+        _patch_scene(monkeypatch, {"target_repo": TARGET,
+                                   "mismatch_action": "fallback_issue"})
+        spec = ("## Affected Modules\n"
+                "| 场景配置 | 修改 | 存储与装配 |\n")
+        gate = trd.evaluate_coding_target_dispatch(
+            HOST, "5", "scene-1", spec, probe=lambda *a: True)
+        assert gate["action"] == "fallback_issue"
+        assert gate["reason"] == "target_repo_fallback_issue"
+
+    def test_chinese_frontend_modules_probe_target(self, monkeypatch):
+        _patch_scene(monkeypatch, {"target_repo": TARGET})
+        spec = ("## Affected Modules\n"
+                "| 前端渲染 | 修改 | 页面 |\n"
+                "| CSS | 修改 | 样式 |\n")
+
+        def _probe(repo_key, ref, path):
+            return path in ("package.json",)
+
+        gate = trd.evaluate_coding_target_dispatch(
+            HOST, "5", "scene-1", spec, probe=_probe)
+        assert gate["action"] == "allow"
+        assert gate["reason"] == "target_repo_capability_ok"
+
+
 class TestExtractRequirements:
     def test_extract_paths_and_languages(self):
         spec = (
@@ -162,3 +242,26 @@ class TestEvaluate:
             HOST, "5", "scene-1", "", probe=lambda *a: False)
         assert gate["action"] == "fallback_issue"
         assert gate["reason"] == "target_repo_fallback_issue"
+
+class TestPipelineRedispatchGate:
+    """Issue #6101 QA：门禁兜底覆盖非 /api/a2a 入口（events redispatch）。"""
+
+    def test_gate_returns_block_for_declared_target(self, monkeypatch):
+        from src.domains.runtime.pipeline import event_pipeline as ep
+        _patch_scene(monkeypatch, {"target_repo": TARGET,
+                                   "required_languages": ["python"]})
+        monkeypatch.setattr(
+            "src.domains.runtime.engine.target_repo_dispatch.fetch_latest_spec_text",
+            lambda repo_key, issue_number: "")
+        monkeypatch.setattr(
+            "src.domains.runtime.engine.target_repo_dispatch._default_probe",
+            lambda: (lambda repo_key, ref, path: False))
+        gate = ep._coding_target_repo_gate(HOST, "5", "scene-1")
+        assert gate is not None
+        assert gate["action"] == "block"
+        assert gate["reason"] == "target_repo_capability_mismatch"
+
+    def test_gate_returns_none_without_target(self, monkeypatch):
+        from src.domains.runtime.pipeline import event_pipeline as ep
+        _patch_scene(monkeypatch, {})
+        assert ep._coding_target_repo_gate(HOST, "5", "scene-1") is None
