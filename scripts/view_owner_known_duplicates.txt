@@ -14,16 +14,3 @@ takeover_sessions
 grape_t_xwrite_log
 
 grape_t_schema_migrations
-plugin_install_requests
-grape_t_ov_credential_cells
-grape_t_ov_credential_cell_revocations
-grape_t_plugin
-grape_t_plugin_call_logs
-grape_t_plugin_category
-grape_t_plugin_certification_audit
-grape_t_plugin_config_overlays
-grape_t_plugin_credential_vault
-grape_t_plugin_likes
-grape_t_plugin_registry
-grape_t_plugin_skill
-user_accounts

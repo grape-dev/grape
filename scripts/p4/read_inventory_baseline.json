@@ -1,36 +1,49 @@
 {
   "files_scanned": 901,
   "stats": {
-    "total": 44,
-    "bare": 44,
+    "total": 58,
+    "bare": 58,
     "converted": 0,
     "bare_by_host": {
-      "api": 38,
+      "api": 39,
+      "insight": 7,
       "kernel": 3,
-      "mgmt": 3
+      "mgmt": 3,
+      "runtime": 6
     },
     "w1_scope": {
-      "bare": 3,
+      "bare": 16,
       "bare_by_host": {
-        "insight": 0,
+        "insight": 7,
         "mgmt": 3,
-        "runtime": 0
+        "runtime": 6
       },
       "converted": 0,
       "by_file_bare": {
+        "src/domains/insight/observability/plugin_audit.py": 7,
         "src/domains/mgmt/plugins/registry.py": 1,
         "src/domains/mgmt/plugins/resolver.py": 1,
-        "src/domains/mgmt/routes/settings.py": 1
+        "src/domains/mgmt/routes/settings.py": 1,
+        "src/domains/runtime/engine/plugin_state.py": 3,
+        "src/domains/runtime/storage/plugin_sync.py": 3
       },
       "classification": {
-        "manual_non_fetch": 3
+        "manual_dynamic_in": 1,
+        "manual_dynamic_other": 8,
+        "manual_non_fetch": 7
       },
       "bare_classification": {
-        "manual_non_fetch": 3
+        "manual_dynamic_in": 1,
+        "manual_dynamic_other": 8,
+        "manual_non_fetch": 7
       },
-      "bare_tables": 2,
+      "bare_tables": 6,
       "bare_by_table": {
         "agent_runtimes": 2,
+        "grape_t_plugin": 2,
+        "grape_t_plugin_call_logs": 6,
+        "grape_t_plugin_category": 1,
+        "grape_t_plugin_registry": 4,
         "skill": 1
       },
       "bare_classification_by_table": {
@@ -40,6 +53,34 @@
           "manual_dynamic_in": 0,
           "manual_dynamic_other": 0,
           "manual_non_fetch": 2
+        },
+        "grape_t_plugin": {
+          "auto": 0,
+          "manual_dynamic_column": 0,
+          "manual_dynamic_in": 0,
+          "manual_dynamic_other": 0,
+          "manual_non_fetch": 2
+        },
+        "grape_t_plugin_call_logs": {
+          "auto": 0,
+          "manual_dynamic_column": 0,
+          "manual_dynamic_in": 1,
+          "manual_dynamic_other": 5,
+          "manual_non_fetch": 0
+        },
+        "grape_t_plugin_category": {
+          "auto": 0,
+          "manual_dynamic_column": 0,
+          "manual_dynamic_in": 0,
+          "manual_dynamic_other": 0,
+          "manual_non_fetch": 1
+        },
+        "grape_t_plugin_registry": {
+          "auto": 0,
+          "manual_dynamic_column": 0,
+          "manual_dynamic_in": 0,
+          "manual_dynamic_other": 3,
+          "manual_non_fetch": 1
         },
         "skill": {
           "auto": 0,
@@ -51,15 +92,15 @@
       }
     },
     "shared_scope": {
-      "total": 41,
-      "bare": 41,
+      "total": 42,
+      "bare": 42,
       "by_host": {
-        "api": 38,
+        "api": 39,
         "kernel": 3
       }
     },
-    "tables": 24,
-    "bare_tables": 24,
+    "tables": 28,
+    "bare_tables": 28,
     "table_sites": {
       "agent_runtimes": 8,
       "agent_tasks": 2,
@@ -76,6 +117,10 @@
       "grape_t_org_dispatch_closure": 1,
       "grape_t_org_dispatch_comment_outbox": 1,
       "grape_t_org_dispatch_target": 1,
+      "grape_t_plugin": 3,
+      "grape_t_plugin_call_logs": 6,
+      "grape_t_plugin_category": 1,
+      "grape_t_plugin_registry": 4,
       "grape_t_repo_platforms": 3,
       "grape_t_schema_migrations": 1,
       "gsb_provider_route": 2,
@@ -88,7 +133,9 @@
     },
     "classification": {
       "auto": 6,
-      "manual_non_fetch": 38
+      "manual_dynamic_in": 1,
+      "manual_dynamic_other": 8,
+      "manual_non_fetch": 43
     }
   },
   "sites": [
@@ -590,6 +637,110 @@
       "sql": "SELECT status FROM grape_t_org_dispatch_comment_outbox LIMIT 1"
     },
     {
+      "file": "src/api/scene_plugin_scope.py",
+      "line": 59,
+      "func": "get_plugin_scope_info",
+      "host": "api",
+      "status": "bare",
+      "classification": "manual_non_fetch",
+      "tables": [
+        "grape_t_plugin"
+      ],
+      "dynamic": false,
+      "sql": "SELECT name, display_name, scope, owner_id FROM grape_t_plugin WHERE name=? AND status='active' LIMIT 1"
+    },
+    {
+      "file": "src/domains/insight/observability/plugin_audit.py",
+      "line": 247,
+      "func": "query",
+      "host": "insight",
+      "status": "bare",
+      "classification": "manual_dynamic_other",
+      "tables": [
+        "grape_t_plugin_call_logs"
+      ],
+      "dynamic": true,
+      "sql": "SELECT COUNT(*) FROM grape_t_plugin_call_logs WHERE ? "
+    },
+    {
+      "file": "src/domains/insight/observability/plugin_audit.py",
+      "line": 249,
+      "func": "query",
+      "host": "insight",
+      "status": "bare",
+      "classification": "manual_dynamic_other",
+      "tables": [
+        "grape_t_plugin_call_logs"
+      ],
+      "dynamic": true,
+      "sql": "SELECT id, ts, plugin, command, adapter, duration_ms, exit_code, outcome, runtime_id, task_id, repo_key, error_json FROM"
+    },
+    {
+      "file": "src/domains/insight/observability/plugin_audit.py",
+      "line": 266,
+      "func": "query",
+      "host": "insight",
+      "status": "bare",
+      "classification": "manual_dynamic_other",
+      "tables": [
+        "grape_t_plugin_call_logs"
+      ],
+      "dynamic": true,
+      "sql": "SELECT plugin, COUNT(*) FROM grape_t_plugin_call_logs WHERE ? GROUP BY plugin ORDER BY 2 DESC LIMIT 100"
+    },
+    {
+      "file": "src/domains/insight/observability/plugin_audit.py",
+      "line": 269,
+      "func": "query",
+      "host": "insight",
+      "status": "bare",
+      "classification": "manual_dynamic_other",
+      "tables": [
+        "grape_t_plugin_call_logs"
+      ],
+      "dynamic": true,
+      "sql": "SELECT DISTINCT adapter FROM grape_t_plugin_call_logs WHERE ? LIMIT 50"
+    },
+    {
+      "file": "src/domains/insight/observability/plugin_audit.py",
+      "line": 272,
+      "func": "query",
+      "host": "insight",
+      "status": "bare",
+      "classification": "manual_dynamic_other",
+      "tables": [
+        "grape_t_plugin_call_logs"
+      ],
+      "dynamic": true,
+      "sql": "SELECT outcome, COUNT(*) FROM grape_t_plugin_call_logs WHERE ? GROUP BY outcome"
+    },
+    {
+      "file": "src/domains/insight/observability/plugin_audit.py",
+      "line": 392,
+      "func": "stats",
+      "host": "insight",
+      "status": "bare",
+      "classification": "manual_dynamic_in",
+      "tables": [
+        "grape_t_plugin_call_logs"
+      ],
+      "dynamic": true,
+      "sql": "SELECT plugin, ts, outcome FROM grape_t_plugin_call_logs WHERE repo_key IN ( ? ) AND ts >= ? AND ts <= ?"
+    },
+    {
+      "file": "src/domains/insight/observability/plugin_audit.py",
+      "line": 512,
+      "func": "coverage",
+      "host": "insight",
+      "status": "bare",
+      "classification": "manual_non_fetch",
+      "tables": [
+        "grape_t_plugin_registry"
+      ],
+      "dynamic": false,
+      "sql": "SELECT name, version, display_name, status FROM grape_t_plugin_registry ORDER BY name"
+    },
+    {
       "file": "src/domains/mgmt/plugins/registry.py",
       "line": 217,
       "func": "install_plugin",
@@ -627,6 +778,84 @@
       ],
       "dynamic": false,
       "sql": "SELECT desired_plugins FROM agent_runtimes WHERE id=?"
+    },
+    {
+      "file": "src/domains/runtime/engine/plugin_state.py",
+      "line": 150,
+      "func": "_read_registry_plugins",
+      "host": "runtime",
+      "status": "bare",
+      "classification": "manual_dynamic_other",
+      "tables": [
+        "grape_t_plugin_registry"
+      ],
+      "dynamic": true,
+      "sql": "SELECT name, display_name, version, description FROM grape_t_plugin_registry WHERE status='installed' AND ? ORDER BY nam"
+    },
+    {
+      "file": "src/domains/runtime/engine/plugin_state.py",
+      "line": 178,
+      "func": "_read_disabled_plugin_names",
+      "host": "runtime",
+      "status": "bare",
+      "classification": "manual_dynamic_other",
+      "tables": [
+        "grape_t_plugin_registry"
+      ],
+      "dynamic": true,
+      "sql": "SELECT name FROM grape_t_plugin_registry WHERE status='disabled' AND ? "
+    },
+    {
+      "file": "src/domains/runtime/engine/plugin_state.py",
+      "line": 196,
+      "func": "_hidden_plugin_names",
+      "host": "runtime",
+      "status": "bare",
+      "classification": "manual_dynamic_other",
+      "tables": [
+        "grape_t_plugin_registry"
+      ],
+      "dynamic": true,
+      "sql": "SELECT DISTINCT r.name FROM grape_t_plugin_registry r WHERE r.scope IN ('user','repo') AND NOT ( ? ) AND NOT EXISTS ( SE"
+    },
+    {
+      "file": "src/domains/runtime/storage/plugin_sync.py",
+      "line": 58,
+      "func": "_category_id_by_name",
+      "host": "runtime",
+      "status": "bare",
+      "classification": "manual_non_fetch",
+      "tables": [
+        "grape_t_plugin_category"
+      ],
+      "dynamic": false,
+      "sql": "SELECT id FROM grape_t_plugin_category WHERE name=? AND is_active=1"
+    },
+    {
+      "file": "src/domains/runtime/storage/plugin_sync.py",
+      "line": 93,
+      "func": "sync_official_plugins_to_db",
+      "host": "runtime",
+      "status": "bare",
+      "classification": "manual_non_fetch",
+      "tables": [
+        "grape_t_plugin"
+      ],
+      "dynamic": false,
+      "sql": "SELECT display_name, description, version, category_id FROM grape_t_plugin WHERE plugin_name=? AND scope='official'"
+    },
+    {
+      "file": "src/domains/runtime/storage/plugin_sync.py",
+      "line": 159,
+      "func": "sync_official_plugins_to_obs",
+      "host": "runtime",
+      "status": "bare",
+      "classification": "manual_non_fetch",
+      "tables": [
+        "grape_t_plugin"
+      ],
+      "dynamic": false,
+      "sql": "SELECT id, content_hash, object_key FROM grape_t_plugin WHERE plugin_name=? AND scope='official'"
     },
     {
       "file": "src/kernel/gsb/route_config.py",
