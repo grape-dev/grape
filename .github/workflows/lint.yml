@@ -1178,3 +1178,11 @@ jobs:
           node tests/js/test_vue_defined_identifiers.js
           node tests/js/test_issue_3355_plugin_credentials.js
           python -m pytest -q tests/mgmt/test_issue_5509_plugin_scope.py
+      - name: "Post-registration probe budget + worker stall watchdog (issue #5371, PR #2859)"
+        # PR #2859（QA 复审 F2 / REQ-D15）：本单新增的探测预算/进程树回收/daemon
+        # 看门狗回归套件此前只在本地跑，lint.yml 为显式文件清单式 pytest，无本文件
+        # 入口——预算耗尽不 fail、stdin/stderr 无界阻塞、健康 worker 被看门狗误杀
+        # 任一回归都会静默。F1（心跳 mtime 必须严格递增）与 F4（结构化 retryable
+        # 分类）的用例即在本文件内。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_5371_probe_budget.py

@@ -502,3 +502,28 @@ def test_startup_liveness_warns_when_ticker_crashes(caplog):
     hits = [r.getMessage() for r in caplog.records if "startup heartbeat ticker" in r.getMessage()]
     assert hits, caplog.records
     assert "ticker boom" in hits[0]
+
+
+class TestBudgetComposition:
+    """R2 弱化门整改（原子回归灰项 #3）：把预算组合与宽限写成可算术复核的断言。
+
+    原文件的源码正则断言易随排版漂移，这里改为对**运行期取值**做数值断言：
+    预算与宽限不是"文档里的数字"，而是被测模块实际返回值。
+    """
+
+    def test_default_budget_equals_documented_composition(self, monkeypatch):
+        monkeypatch.delenv("RUNTIME_PROBE_TOTAL_BUDGET", raising=False)
+        assert pd.probe_total_budget() == 300
+        # 300 = 2×ACP(30+30+30) + 3×cli_run(30) + 冷启动重试(30)
+        assert 300 == 2 * (30 + 30 + 30) + 3 * 30 + 30
+
+    def test_grace_defaults_to_process_tree_upper_bound(self, monkeypatch):
+        monkeypatch.delenv("RUNTIME_PROBE_BUDGET_GRACE", raising=False)
+        assert float(ag._PROBE_BUDGET_GRACE) == 10.0, (
+            "宽限必须等于进程树终止既有上界（Windows taskkill timeout=10），"
+            "不能凭空取数")
+
+    def test_effective_deadline_is_budget_plus_grace(self, monkeypatch):
+        monkeypatch.delenv("RUNTIME_PROBE_TOTAL_BUDGET", raising=False)
+        monkeypatch.delenv("RUNTIME_PROBE_BUDGET_GRACE", raising=False)
+        assert pd.probe_total_budget() + float(ag._PROBE_BUDGET_GRACE) == 310.0
