@@ -108,8 +108,8 @@ class _FreeLeaseLock:
 
 # ===================== 1. port 未绑定 → 自动装配后降级放行 =====================
 
-def test_unbound_port_degrades_and_allows_push(monkeypatch, rec_warn):
-    """自动装配仍失败时不再 fail-closed：ok+degraded，reason 可检索。"""
+def test_unbound_port_requires_readonly_degrade(monkeypatch, rec_warn):
+    """Issue #6075：装配仍失败时归入依赖未装配，返回阻断体交由只读降级校验。"""
     monkeypatch.delenv(bg.UNVERIFIED_ALLOW_ENV, raising=False)
     _arm_unbound_port(monkeypatch)
     bound = []
@@ -119,28 +119,25 @@ def test_unbound_port_degrades_and_allows_push(monkeypatch, rec_warn):
     lease = bg.acquire_branch_lease(REPO_KEY, BRANCH)
 
     assert bound, "must attempt the in-hook port assembly first"
-    assert lease["ok"] is True and lease.get("degraded") is True
-    assert lease["reason"] == "guard_unverified_degraded"
+    assert lease["ok"] is False
+    assert lease["reason"] == "guard_unverified"
+    assert lease["code"] == bg.ERR_CODE_DEPENDENCY_NOT_ASSEMBLED
     assert lease["port"] == "pipeline"
-    assert "guard_unverified_degraded" in lease["message"]
-    assert f"repo_key={REPO_KEY}" in lease["message"]
-    assert f"branch={BRANCH}" in lease["message"]
-    joined = "\n".join(rec_warn.warnings)
-    assert "guard_unverified_degraded" in joined
-    assert REPO_KEY in joined and BRANCH in joined
-    assert "port=pipeline" in joined
+    assert "dependency-not-assembled" in lease["message"]
+    assert "会话内自检清单" in lease["message"]
 
 
-def test_unbound_port_hook_main_returns_zero(monkeypatch, capsys):
-    """钩子层 port 未绑定 → 退出码 0（放行）并输出可区分告警。"""
+def test_unbound_port_hook_main_allows_with_valid_degrade(monkeypatch, capsys):
+    """钩子层 port 未绑定但只读降级校验通过 → 退出码 0（放行）并输出可区分告警。"""
     monkeypatch.delenv(bg.UNVERIFIED_ALLOW_ENV, raising=False)
     _arm_unbound_port(monkeypatch)
     monkeypatch.setattr(bg, "_ensure_guard_ports_bound", lambda: False)
+    monkeypatch.setattr(bg, "_degraded_verify_allowed", lambda *a, **k: (True, ""))
     monkeypatch.setattr(bg.sys, "stdin", io.StringIO(_ref_line()))
 
     assert bg.hook_main([REPO_KEY]) == 0
     err = capsys.readouterr().err
-    assert "guard_unverified_degraded" in err
+    assert "dependency-not-assembled" in err
     assert "kernel port" in err and "pipeline" in err
 
 
