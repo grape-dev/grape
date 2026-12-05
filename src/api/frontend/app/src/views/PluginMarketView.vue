@@ -3,8 +3,7 @@
 <template v-if="detailOpen">
 <div class="pm-detail-page">
       <button class="skd-back pm-detail-back" @click="closeDetail">← {{ td('close') }}</button>
-      <div class="pm-detail-inner" role="dialog">
-        <button class="pm__drawer-close pm-detail-close" :title="td('close')" @click="closeDetail">✕</button>
+      <div class="pm-detail-inner">
             <div v-if="detailLoading" class="pm__loading">{{ tp('loading') }}</div>
             <div v-else-if="!detail" class="pm__loading">—</div>
             <div v-else class="det">
@@ -50,40 +49,8 @@
             </button>
           </div>
         </div>
-        <div class="pm-detail-tabs">
-          <button v-for="t in pmTabs" :key="'pmtab-' + t.key" :class="['pm-detail-tab', { on: pmTab === t.key}]" @click="pmTab = t.key">{{ t.label }}</button>
-        </div>
-        <p v-if="pmTab === 'overview'" class="det-sum">{{ detail.description || '' }}</p>
-        <div v-if="pmTab === 'overview'" class="info-grid">
-          <div class="info-cell">
-            <div class="il">{{ td('author') }}</div>
-            <div class="iv">{{ detail.author || '—' }}</div>
-          </div>
-          <div class="info-cell">
-            <div class="il">{{ td('version') }}</div>
-            <div class="iv">v{{ detail.version || '—' }}</div>
-          </div>
-          <div class="info-cell">
-            <div class="il">{{ td('category') }}</div>
-            <div class="iv">{{ detail.category_name || '—' }}</div>
-          </div>
-          <div class="info-cell">
-            <div class="il">{{ td('namespace') }}</div>
-            <div class="iv">{{ detail.namespace_owner || '—' }}</div>
-          </div>
-          <div class="info-cell">
-            <div class="il">{{ td('updated') }}</div>
-            <div class="iv">{{ detail.updated_at || '—' }}</div>
-          </div>
-          <div class="info-cell">
-            <div class="il">{{ td('fingerprint') }}</div>
-            <div class="iv pm__mono" :title="detail.content_hash || ''">{{
-              shortHash(detail.content_hash)
-            }}</div>
-          </div>
-        </div>
         <!-- ═══ 捆绑技能分区（Issue #5463：GET /api/plugins/{name}/skills）═══ -->
-        <div v-if="pmTab === 'bundle'" class="fn-card pm__cfg-card">
+        <div class="fn-card pm__cfg-card">
           <div class="fn-label">
             {{ tp('bundled_title') }}
             <span class="pm__cfg-sub">{{ tp('bundled_hint') }}</span>
@@ -109,13 +76,13 @@
             </div>
           </template>
         </div>
-        <div v-if="pmTab === 'manifest'" class="fn-card">
+        <div class="fn-card">
           <div class="fn-label">{{ tp('manifest') }}</div>
           <pre class="pm__manifest">{{ prettyManifest }}</pre>
         </div>
 
         <!-- ═══ 凭据配置段（就地新增/修改：声明键 + ➕ 自由增行）═══ -->
-        <div v-if="pmTab === 'cred'" class="fn-card pm__cfg-card">
+        <div class="fn-card pm__cfg-card">
           <div class="fn-label">
             {{ tp('cred_title') }}
             <span class="pm__cfg-sub">{{ tp('cred_hint') }}</span>
@@ -217,7 +184,7 @@
         </div>
 
         <!-- ═══ 参数配置段（A4 personal overlay：GET/PUT /api/plugins/{name}/config）═══ -->
-        <div v-if="pmTab === 'params'" class="fn-card pm__cfg-card">
+        <div class="fn-card pm__cfg-card">
           <div class="fn-label">
             {{ tp('param_title') }}
             <span class="pm__cfg-sub">{{ tp('param_hint') }}</span>
@@ -278,7 +245,7 @@
         </div>
 
         <!-- 版本族 -->
-        <div v-if="pmTab === 'versions'" class="apple-card">
+        <div class="apple-card">
           <div class="cd-h">
             <h2>
               {{ tp('versions') }}
@@ -1238,17 +1205,6 @@ function onLike(p) {
 // ── 详情抽屉（契约：GET /api/plugins/by-id/{id}，含 manifest 与 zip_url）──
 const detail = ref(null)
 const detailOpen = ref(false)
-const pmTab = ref('overview')
-const pmTabs = computed(function () {
-  return [
-    { key: 'overview', label: tp('detail_tab_overview') },
-    { key: 'bundle', label: tp('detail_tab_bundle') },
-    { key: 'manifest', label: tp('manifest') },
-    { key: 'cred', label: tp('cred_title') },
-    { key: 'params', label: tp('param_title') },
-    { key: 'versions', label: tp('versions') },
-  ]
-})
 const detailLoading = ref(false)
 const versions = ref([])
 const installedNames = ref([])
@@ -2272,28 +2228,6 @@ onBeforeUnmount(function () {
   font-size: 13.5px;
 }
 
-.pm-detail-tabs {
-  display: flex;
-  gap: 6px;
-  padding: 14px 26px 0;
-  border-bottom: 1px solid var(--hairline);
-  background: var(--bg);
-}
-.pm-detail-tab {
-  padding: 8px 14px;
-  font-size: 12px;
-  font-weight: 500;
-  color: var(--t2);
-  border: none;
-  border-bottom: 2px solid transparent;
-  background: none;
-  cursor: pointer;
-}
-.pm-detail-tab.on {
-  color: var(--a);
-  border-bottom-color: var(--a);
-  font-weight: 600;
-}
 
 .pm-detail-page {
   background: var(--bg);
@@ -2321,21 +2255,6 @@ onBeforeUnmount(function () {
   box-shadow: 0 1px 3px rgba(0, 0, 0, 0.06);
   max-width: 960px;
   overflow: hidden;
-  position: relative;
-}
-.pm-detail-inner .pm-detail-close {
-  position: absolute;
-  top: 14px;
-  right: 16px;
-  width: 30px;
-  height: 30px;
-  border-radius: 50%;
-  border: 1px solid var(--b);
-  background: var(--c);
-  color: var(--t2);
-  font-size: 13px;
-  cursor: pointer;
-  z-index: 5;
 }
 /* 详情头 banner 化（与技能 skd-head--banner 同构） */
 .pm-detail-inner .det-head {
@@ -2386,61 +2305,6 @@ onBeforeUnmount(function () {
   min-height: 100%;
 }
 
-/* ═══ 详情抽屉（右侧 overlay，自研：mask + 右缘面板 + 转场）═══ */
-.pm__drawer-mask {
-  position: fixed;
-  inset: 0;
-  background: rgba(0, 0, 0, 0.32);
-  z-index: 1000;
-}
-.pm__drawer {
-  position: absolute;
-  right: 0;
-  top: 0;
-  bottom: 0;
-  width: min(560px, 92vw);
-  background: var(--c);
-  border-left: 1px solid var(--b);
-  box-shadow: -12px 0 40px rgba(0, 0, 0, 0.18);
-  overflow-y: auto;
-  padding: 18px 22px 44px;
-  text-align: left;
-}
-.pm__drawer-close {
-  position: absolute;
-  top: 12px;
-  right: 14px;
-  width: 30px;
-  height: 30px;
-  border-radius: 50%;
-  border: 1px solid var(--b);
-  background: var(--bg);
-  color: var(--t2);
-  font-size: 13px;
-  cursor: pointer;
-  transition: all 0.15s;
-  z-index: 2;
-}
-.pm__drawer-close:hover {
-  color: var(--t);
-  border-color: var(--a);
-}
-.pm-drawer-enter-active,
-.pm-drawer-leave-active {
-  transition: opacity 0.2s ease;
-}
-.pm-drawer-enter-from,
-.pm-drawer-leave-to {
-  opacity: 0;
-}
-.pm-drawer-enter-active .pm__drawer,
-.pm-drawer-leave-active .pm__drawer {
-  transition: transform 0.22s ease;
-}
-.pm-drawer-enter-from .pm__drawer,
-.pm-drawer-leave-to .pm__drawer {
-  transform: translateX(28px);
-}
 .pm-scope-subtab {
   margin-bottom: 20px;
 }
