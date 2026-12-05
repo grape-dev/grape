@@ -1244,7 +1244,7 @@ const pmTabs = computed(function () {
     { key: 'overview', label: tp('detail_tab_overview') },
     { key: 'bundle', label: tp('detail_tab_bundle') },
     { key: 'manifest', label: tp('manifest') },
-    { key: 'cred', label: tp('cred_title') || '凭据' },
+    { key: 'cred', label: tp('cred_title') },
     { key: 'params', label: tp('param_title') },
     { key: 'versions', label: tp('versions') },
   ]
