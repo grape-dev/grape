@@ -9,10 +9,14 @@
         <a v-if="showPlugins" @click="G.app.nav('plugins')">🧩 {{ tt('plugins_tab') }}</a>
       </div>
       <div class="sk__intro">
-        <b class="sk__intro-b">{{ tt('scenes_tab') }}</b>
-        {{ tt('market_intro_scene') }} ·
-        <b class="sk__intro-b">{{ tt('skills_tab') }}</b>
-        {{ tt('market_intro_skill') }}
+        <div class="sk__intro-line">
+          <b class="sk__intro-b">{{ tt('scenes_tab') }}</b>
+          {{ tt('market_intro_scene') }}
+        </div>
+        <div class="sk__intro-line">
+          <b class="sk__intro-b">{{ tt('skills_tab') }}</b>
+          {{ tt('market_intro_skill') }}
+        </div>
       </div>
     </div>
 
@@ -3084,6 +3088,9 @@ onMounted(function () {
 .sk__intro-b {
   color: var(--a);
   font-weight: 600;
+}
+.sk__intro-line {
+  padding: 2px 0;
 }
 .sk__subtab {
   text-align: left;
