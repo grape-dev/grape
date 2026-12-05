@@ -77,6 +77,12 @@ jobs:
         run: |
           python -m pytest -q tests/mgmt/test_issue_5464_rehost_after_unbind.py \
                             tests/mgmt/test_host_owner_token_identity.py
+      - name: Task detail / takeover-context ownership and env redaction (issue #6083)
+        # PR #3050 复审 Required-2：新增回归文件此前只在本地跑过，未接入任何 CI/门禁
+        # 白名单，越权 404（与不存在同形）与 env_extra 脱敏两类不变量静默回归不可见。
+        # 同一套件同时守 old takeover-context 端点（同类未收口明文面）的归属校验与脱敏。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_6083_task_detail_access.py
       - name: Issue timeline trace-event fold (pytest)
         # Trace rows carry no payload in the detail-page feed; the route must
         # resolve origin_event_seq / retry_count before the frontend folds them.
