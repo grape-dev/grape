@@ -13,7 +13,7 @@
 | `src/domains/runtime/engine/run_input_artifact.py` | 唯一实现：清单登记、meta 回填、stage+path 取回、sha256 核验、收据、路径安全、原子写 |
 | `docs/issue-6082/artifact.schema.json` | `artifacts.json` 记录 + 收据项载荷契约 |
 | `docs/issue-6082/integration.md` | vod 侧接入契约（落盘 / 取回 / 读 meta）+ 消费方改动 + AC 映射 |
-| `tests/runtime/test_issue_6082_run_input_artifact.py` | 26 条 run 级用例 |
+| `tests/runtime/test_issue_6082_run_input_artifact.py` | 31 条 run 级用例 |
 
 ## 落盘结构（run 目录约定）
 
