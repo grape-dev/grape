@@ -76,12 +76,12 @@ FROZEN = {
     "onboarding-view.js": ("14", '13', "83c1b16924a940bc", ["components/BindDialog.vue", "styles/bridge.css", "views/OnboardingView.vue", "views/entries/onboarding-view.js"]),
     "organizations.js": ("91", None, "680cdf14b57070db", ["components/BindDialog.vue", "components/ui/AGButton.vue", "components/ui/AGCard.vue", "components/ui/AGInput.vue", "components/ui/AGLazySelect.vue", "components/ui/AGModal.vue", "components/ui/AGSelect.vue", "views/Organizations.vue", "views/entries/organizations.js"]),
     "pipeline.js": ("61", None, "10d33c508d0b469a", ["lib/repo-key.js", "views/Pipeline.vue", "views/entries/pipeline.js"]),
-    "plugins.js": ("66", None, "346214ed035c3616", ["components/ui/AGButton.vue", "components/ui/AGModal.vue", "components/ui/AGSelect.vue", "lib/features.js", "views/PluginMarketView.vue", "views/entries/plugins.js"]),
+    "plugins.js": ("66", None, "b3ab5e8c756078d5", ["components/ui/AGButton.vue", "components/ui/AGModal.vue", "components/ui/AGSelect.vue", "lib/features.js", "views/PluginMarketView.vue", "views/entries/plugins.js"]),
     "register-view.js": ("3", None, "3358ffefb36ef8d4", ["views/RegisterView.vue", "views/entries/register-view.js"]),
     "repos-view.js": ("77", None, "f5ec647eb9d0138b", ["lib/repo-provider.js", "views/LlmCredManager.vue", "views/ReposView.vue", "views/SettingsView.vue", "views/TemplatesView.vue", "views/entries/repos-view.js"]),
     "runtimes-view.js": ("109", '86', "d75a8a04659e0797", ["components/ui/AGButton.vue", "components/ui/AGCard.vue", "components/ui/AGDrawer.vue", "components/ui/AGHelp.vue", "components/ui/AGInput.vue", "components/ui/AGLazySelect.vue", "components/ui/AGModal.vue", "components/ui/AGNav.vue", "components/ui/AGPill.vue", "components/ui/AGSelect.vue", "components/ui/AGTable.vue", "components/ui/AGToast.vue", "lib/engineMeta.js", "lib/features.js", "styles/bridge.css", "views/RuntimesView.vue", "views/entries/runtimes-view.js", "views/runtime-plugin-scope.js", "views/runtime-tag-link.js"]),
     "sandbox-view.js": ("17", '11', "627942eaa06cc15b", ["components/ui/AGButton.vue", "components/ui/AGCard.vue", "components/ui/AGDrawer.vue", "components/ui/AGHelp.vue", "components/ui/AGInput.vue", "components/ui/AGLazySelect.vue", "components/ui/AGModal.vue", "components/ui/AGNav.vue", "components/ui/AGPill.vue", "components/ui/AGSelect.vue", "components/ui/AGTable.vue", "components/ui/AGToast.vue", "styles/bridge.css", "views/SandboxView.vue", "views/entries/sandbox-view.js"]),
-    "scene-market.js": ("64", None, "f160b1b4a17f8738", ["components/ui/AGButton.vue", "components/ui/AGInput.vue", "components/ui/AGModal.vue", "components/ui/AGSelect.vue", "lib/features.js", "lib/plainTextSummary.js", "views/SceneCard.vue", "views/SceneMarket.vue", "views/entries/scene-market.js"]),
+    "scene-market.js": ("65", None, "9e4dac45d5476f9b", ["components/ui/AGButton.vue", "components/ui/AGInput.vue", "components/ui/AGModal.vue", "components/ui/AGSelect.vue", "lib/features.js", "lib/plainTextSummary.js", "views/SceneCard.vue", "views/SceneMarket.vue", "views/entries/scene-market.js"]),
     "skills-view.js": ("103", None, "0c89935c118a2c78", ["components/ui/AGButton.vue", "components/ui/AGDrawer.vue", "components/ui/AGModal.vue", "components/ui/AGSelect.vue", "lib/features.js", "views/SkillsView.vue", "views/entries/skills-view.js"]),
 }
 
@@ -108,12 +108,12 @@ SHIPPED = {
     "onboarding-view.js": ("14", '13', "83c1b16924a940bc", '568d202a3a0130b0'),
     "organizations.js": ("91", None, "680cdf14b57070db", None),
     "pipeline.js": ("61", None, "10d33c508d0b469a", None),
-    "plugins.js": ("66", None, "346214ed035c3616", None),
+    "plugins.js": ("66", None, "b3ab5e8c756078d5", None),
     "register-view.js": ("3", None, "3358ffefb36ef8d4", None),
     "repos-view.js": ("77", None, "f5ec647eb9d0138b", None),
     "runtimes-view.js": ("109", '86', "d75a8a04659e0797", '945ffac341ced6a4'),
     "sandbox-view.js": ("17", '11', "627942eaa06cc15b", '473d8a4f4fae2364'),
-    "scene-market.js": ("64", None, "f160b1b4a17f8738", None),
+    "scene-market.js": ("65", None, "9e4dac45d5476f9b", None),
     "skills-view.js": ("103", None, "0c89935c118a2c78", None),
 }
 
