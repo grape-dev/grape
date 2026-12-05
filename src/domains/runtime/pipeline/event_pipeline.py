@@ -7362,14 +7362,25 @@ def _submit_direct_linked_prs(env_extra: dict, repo_key: str, issue_id: str,
                      f"{_bot_name}@noreply.git.com"],
                     capture_output=True, text=True, timeout=10)
 
-            # 2. stage 未提交改动
-            _sp.run(["git", "-C", _wt_dir, "add", "-A"],
+            # 2. stage 未提交改动（Issue #6063：显式排除平台自产物，防旧 worktree 无 exclude）
+            _sp.run(["git", "-C", _wt_dir, "add", "-A",
+                     ":(exclude).git-askpass*", ":(exclude).grape-*"],
                     capture_output=True, text=True, timeout=60)
             _r_diff = _sp.run(["git", "-C", _wt_dir, "diff", "--cached", "--quiet"],
                               capture_output=True, text=True, timeout=30)
             _has_staged = _r_diff.returncode != 0
+            if _has_staged:
+                # 3. 暂存清单全为平台产物 → 判 no changes（不 commit / 不建 PR）
+                _r_staged = _sp.run(
+                    ["git", "-C", _wt_dir, "diff", "--cached", "--name-only"],
+                    capture_output=True, text=True, timeout=30)
+                _staged_names = [ln for ln in (_r_staged.stdout or "").splitlines() if ln.strip()]
+                if repogit._names_all_platform_assets(_staged_names):
+                    _log.info(f"direct linked PR: no-change skip in {_rk} "
+                              f"(staged only platform assets: {', '.join(_staged_names[:5])})")
+                    _has_staged = False
 
-            # 3. 检查是否有领先于 base 分支的提交
+            # 4. 检查是否有领先于 base 分支的提交
             _r_ahead = _sp.run(
                 ["git", "-C", _wt_dir, "rev-list", "--count",
                  f"origin/{_base_branch}..HEAD"],
@@ -7388,7 +7399,7 @@ def _submit_direct_linked_prs(env_extra: dict, repo_key: str, issue_id: str,
                 _results.append({"repo_key": _rk, "status": "skipped", "reason": "no changes"})
                 continue
 
-            # 4. commit staged changes
+            # 5. commit staged changes
             if _has_staged:
                 _msg = f"feat: #{_issue_num} linked repo changes"
                 _r_commit = _sp.run(["git", "-C", _wt_dir, "commit", "-m", _msg],
@@ -7398,7 +7409,7 @@ def _submit_direct_linked_prs(env_extra: dict, repo_key: str, issue_id: str,
                     _results.append({"repo_key": _rk, "status": "failed", "reason": "commit failed"})
                     continue
 
-            # 5. push（token 经 http.extraheader 注入）
+            # 6. push（token 经 http.extraheader 注入）
             # R20.26.3: 关联仓库独立获取 token
             from src.kernel.repo import Repo
             _linked_token = Repo(_rk).bot_token
@@ -7415,7 +7426,7 @@ def _submit_direct_linked_prs(env_extra: dict, repo_key: str, issue_id: str,
                 _results.append({"repo_key": _rk, "status": "failed", "reason": f"push: {_err[:100]}"})
                 continue
 
-            # 6. create PR
+            # 7. create PR（Issue #6063：主仓字段用真实主仓 repo_key，不用关联仓 _rk）
             from src.domains.runtime.vcs.api_client import create_pr_for_repo
             _pr_title = f"feat: #{_issue_num} linked repo ({_rk})"
             _pr_body = (f"跨仓库需求开发 PR（Issue #{_issue_num}）\n\n"

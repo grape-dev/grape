@@ -3076,13 +3076,16 @@ def _cleanup_task_workdir(task: dict, env: dict | None = None):
         pass
 
 
-def _submit_linked_repo_prs(task: dict, env: dict):
+def _submit_linked_repo_prs(task: dict, env: dict, main_repo_key: str = ""):
     """Issue #242: coding agent 成功完成后，遍历 GRAPE_LINKED_WORKTREES，
     对每个有改动的关联仓库 worktree 执行 push + create_pr_for_repo 提交 PR。
 
     闭环多仓库 PR 提交流程：coding agent 在关联 worktree 中完成开发后，
     本函数自动 push 改动并向每个关联仓库创建 PR。
     失败只告警，不阻塞任务完成与主仓库 PR 流程。
+
+    Issue #6063：`main_repo_key` 为真实主仓库 repo_key（PR body 关联主仓库字段用），
+    与 direct 端 `_submit_direct_linked_prs(repo_key=...)` 口径一致；缺省回退 task 内值。
     """
     import os as _os
     import json as _json
@@ -3101,6 +3104,7 @@ def _submit_linked_repo_prs(task: dict, env: dict):
         return
 
     _token = _get_task_token(task)
+    _main_repo_key = main_repo_key or (task.get("repo_key") or "")
     _issue_num = ""
     try:
         from src.domains.runtime.engine import repogit
@@ -3137,14 +3141,26 @@ def _submit_linked_repo_prs(task: dict, env: dict):
                      f"{_bot_name}@noreply.git.com"],
                     capture_output=True, text=True, timeout=10)
 
-            # 2. stage 未提交改动
-            _sp.run(["git", "-C", _wt_dir, "add", "-A"],
+            # 2. stage 未提交改动（Issue #6063：显式排除平台自产物，防旧 worktree 无 exclude）
+            _sp.run(["git", "-C", _wt_dir, "add", "-A",
+                     ":(exclude).git-askpass*", ":(exclude).grape-*"],
                     capture_output=True, text=True, timeout=60)
             _r_diff = _sp.run(["git", "-C", _wt_dir, "diff", "--cached", "--quiet"],
                               capture_output=True, text=True, timeout=30)
             _has_staged = _r_diff.returncode != 0
+            if _has_staged:
+                # 3. 暂存清单全为平台产物 → 判 no changes（不 commit / 不建 PR）
+                from src.domains.runtime.engine.repogit import _names_all_platform_assets
+                _r_staged = _sp.run(
+                    ["git", "-C", _wt_dir, "diff", "--cached", "--name-only"],
+                    capture_output=True, text=True, timeout=30)
+                _staged_names = [ln for ln in (_r_staged.stdout or "").splitlines() if ln.strip()]
+                if _names_all_platform_assets(_staged_names):
+                    log.info(f"linked PR: no-change skip in {_rk} "
+                             f"(staged only platform assets: {', '.join(_staged_names[:5])})")
+                    _has_staged = False
 
-            # 3. 检查是否有领先于 base 分支的提交（origin/{base}..HEAD）
+            # 4. 检查是否有领先于 base 分支的提交（origin/{base}..HEAD）
             _r_ahead = _sp.run(
                 ["git", "-C", _wt_dir, "rev-list", "--count",
                  f"origin/{_base_branch}..HEAD"],
@@ -3164,7 +3180,7 @@ def _submit_linked_repo_prs(task: dict, env: dict):
                 _results.append({"repo_key": _rk, "status": "skipped", "reason": "no changes"})
                 continue
 
-            # 4. commit staged changes
+            # 5. commit staged changes
             if _has_staged:
                 _msg = f"feat: #{_issue_num} linked repo changes"
                 _r_commit = _sp.run(["git", "-C", _wt_dir, "commit", "-m", _msg],
@@ -3174,7 +3190,7 @@ def _submit_linked_repo_prs(task: dict, env: dict):
                     _results.append({"repo_key": _rk, "status": "failed", "reason": "commit failed"})
                     continue
 
-            # 5. push（token 经 http.extraheader 注入，不落盘）
+            # 6. push（token 经 http.extraheader 注入，不落盘）
             from src.domains.runtime.engine.repogit import _run_git
             _r_push = _run_git(
                 ["-C", _wt_dir, "push", "origin", f"HEAD:refs/heads/{_wt_branch}"],
@@ -3185,11 +3201,11 @@ def _submit_linked_repo_prs(task: dict, env: dict):
                 _results.append({"repo_key": _rk, "status": "failed", "reason": f"push: {_err[:100]}"})
                 continue
 
-            # 6. create PR
+            # 7. create PR（Issue #6063：主仓字段用真实主仓 repo_key，不用关联仓 _rk）
             from src.domains.runtime.vcs.api_client import create_pr_for_repo
             _pr_title = f"feat: #{_issue_num} linked repo ({_rk})"
             _pr_body = (f"跨仓库需求开发 PR（Issue #{_issue_num}）\n\n"
-                        f"由 coding agent 自动提交，关联主仓库 {_rk}。\n\n"
+                        f"由 coding agent 自动提交，关联主仓库 {_main_repo_key or _rk}。\n\n"
                         f"Closes #{_issue_num}")
             _pr_result = create_pr_for_repo(
                 repo_key=_rk, token=_token,
@@ -4766,7 +4782,8 @@ async def _execute_task_impl(client, task, engine_name: str = ""):
         # Issue #3349：同步建 PR（同步 urllib）不能在事件循环线程内执行，卸载到工作线程
         if done is not None and not (isinstance(done, dict) and done.get("_error")):
             try:
-                await asyncio.to_thread(_submit_linked_repo_prs, task, env)
+                await asyncio.to_thread(_submit_linked_repo_prs, task, env,
+                                        task.get("repo_key") or "")
             except Exception as _e:
                 log.warning(f"linked PR submission failed for task {tid}: {_e}")
         # 可观测性：采集并上报 LLM 用量（引擎已退出，账本已落盘）

@@ -556,8 +556,15 @@ def _validate_baseline_sentinel_workspace(issue_dir, issue_num, agent_type, expe
             f"current_device={current_device} (skip sha compare, non-fatal)")
 
 
-def _exclude_marker_in_git(issue_dir: str, token: str = "") -> None:
-    """把归属标记写进 per-worktree info/exclude——防 agent `add -A` 误提交、防 status 误报脏。"""
+def _exclude_in_git(issue_dir: str, *names: str, token: str = "") -> None:
+    """把平台自产物写进 per-worktree info/exclude——防 agent `add -A` 误提交、防 status 误报脏。
+
+    Issue #6063：由 `_exclude_marker_in_git` 泛化而来，names 可变（归属标记 / 租约 /
+    `.git-askpass*` 等），一次登记去重。
+    """
+    wanted = tuple(n for n in names if n)
+    if not wanted:
+        return
     try:
         r = _run_git(["-C", issue_dir, "rev-parse", "--git-path", "info/exclude"], token=token)
         if r is None or r.returncode != 0:
@@ -572,8 +579,7 @@ def _exclude_marker_in_git(issue_dir: str, token: str = "") -> None:
             with open(path, "r", encoding="utf-8", errors="replace") as f:
                 raw = f.read()
         lines = raw.splitlines()
-        missing = [name for name in (WORKSPACE_MARKER, WORKSPACE_LEASE)
-                   if name not in lines]
+        missing = [name for name in wanted if name not in lines]
         if not missing:
             return
         os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -582,7 +588,12 @@ def _exclude_marker_in_git(issue_dir: str, token: str = "") -> None:
             f.write(prefix + "\n".join(missing) + "\n")
     except Exception as e:
         # 只读 gitdir（#2245/#1891）→ 只记 warning，脏检测另有白名单兜底
-        log.warning(f"workspace marker exclude failed {issue_dir}: {e}")
+        log.warning(f"workspace exclude failed {issue_dir} names={wanted}: {e}")
+
+
+def _exclude_marker_in_git(issue_dir: str, token: str = "") -> None:
+    """兼容旧调用：登记归属标记 + 租约（Issue #6063 起实现收敛到 `_exclude_in_git`）。"""
+    _exclude_in_git(issue_dir, WORKSPACE_MARKER, WORKSPACE_LEASE, token=token)
 
 
 def _workspace_lease_hours() -> float:
@@ -3039,6 +3050,8 @@ def _write_askpass(issue_dir: str, repo_key: str = "") -> str:
         _user = f"USER_{_provider.upper()}_TOKEN"
         token_var = "${" + _bot + ":-${" + _user + ":-${BOT_TOKEN:-$BOT_GITCODE_TOKEN}}}"
     script = os.path.join(issue_dir, ".git-askpass.sh")
+    # Issue #6063：askpass 是平台自产物，落盘即登记 info/exclude，从源头让 add -A 看不见。
+    _exclude_in_git(issue_dir, ".git-askpass.sh", ".git-askpass-wrapper.sh")
     try:
         with open(script, "w", encoding="utf-8") as f:
             f.write(f'#!/bin/sh\necho "{token_var}"\n')
@@ -4025,6 +4038,21 @@ def _is_platform_asset_name(name: str) -> bool:
     if name in _PLATFORM_ASSET_NAMES:
         return True
     return name.startswith(_PLATFORM_ASSET_PREFIXES)
+
+
+def _is_platform_asset_path(path: str) -> bool:
+    """Issue #6063：staged 相对路径整体是否落在平台产物白名单（按路径首段判据）。"""
+    p = (path or "").strip()
+    if not p:
+        return False
+    head = p.replace("\\", "/").split("/", 1)[0]
+    return _is_platform_asset_name(head)
+
+
+def _names_all_platform_assets(names) -> bool:
+    """Issue #6063：清单非空且全部为平台产物 → 视为「无真实改动」。"""
+    items = [n for n in (names or []) if (n or "").strip()]
+    return bool(items) and all(_is_platform_asset_path(n) for n in items)
 
 
 def dispose_occupied_workdir_target(repo_key: str, issue_dir: str,
