@@ -1710,13 +1710,18 @@ def uninstall_runtime_plugin_api(name: str, scope: str = "", repo: str = "",
 
 
 @router.post("/{name}/credentials", operation_id="plugins_runtime_save_credentials", summary="Save plugin credentials",
-             description="Saves the current user's credentials for a plugin (user_credentials provider=plugin:{name}); consumed by the scene-apply credential negotiation (#1089 hook ①). Values are write-only; GET returns existence only.")
-def save_runtime_plugin_credentials_api(name: str, body: dict,
+             description="Saves the current user's credentials for a plugin (user_credentials provider=plugin:{name}); consumed by the scene-apply credential negotiation (#1089 hook ①). Values are write-only; GET returns existence only. Optional repo/query context resolves repo-scoped installs (#5509 three-tier; the registry row must be visible before saving).")
+def save_runtime_plugin_credentials_api(name: str, body: dict, repo: str = "",
                                         user: dict = Depends(require_no_session_token)):
     from src.domains.mgmt.user.db import set_credential
     from src.domains.mgmt.plugins.registry import get_plugin
     from src.kernel.session_manager import db as _cdb, db_lock as _cdblock
-    if not get_plugin(name):
+    # A1 三档上下文贯通（PR #2871）：repo 档安装行对无上下文的 get_plugin 不可见
+    # （visibility_sql 只放行 org/本仓/本人），会被误判「插件不存在」→ 404 在写库
+    # 之前发生，凭据从未保存（functional 脚本 C1-C4 断链的根因）。与 GET 侧
+    # _plugin_context 同口径解析上下文再查。
+    repo_key, user_id = _plugin_context(user, repo)
+    if not get_plugin(name, repo_key=repo_key, user_id=user_id):
         # 归并缝补（B2×C1）：市场上架（plugin 表）与 C1 注册表（grape_t_plugin_registry）是两张表，
         # 市场插件未走 C1 安装流程时 registry 无行——回退查市场表
         with _cdblock:
@@ -1734,7 +1739,7 @@ def save_runtime_plugin_credentials_api(name: str, body: dict,
     if _mrow2 and _mrow2[0]:
         try: _mkt_manifest = json.loads(_mrow2[0])
         except Exception: pass
-    _declared_creds = (get_plugin(name) or {}).get(
+    _declared_creds = (get_plugin(name, repo_key=repo_key, user_id=user_id) or {}).get(
         "credentials") or _mkt_manifest.get("credentials") or []
     declared_keys = {f.get("key") or f.get("name") for f in _declared_creds if f.get("key") or f.get("name")}
     cleaned = {str(k): ("" if v is None else str(v)) for k, v in config.items() if k in declared_keys}
