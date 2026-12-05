@@ -52,13 +52,15 @@
       </div>
     </div>
 
-    <!-- 全部插件 -->
+    <!-- 全部插件（列表头与技能/场景同构：标准 cd-h 卡片头 + 工具行） -->
     <div class="apple-card">
-      <div class="cd-h apple-search pm__search">
+      <div class="cd-h">
         <h2>
           {{ tp('all_plugins') }}
           <span class="pm__count">{{ total }}</span>
         </h2>
+      </div>
+      <div class="cd-h apple-search pm__search">
         <div class="pm__tools">
           <button
             :class="['bt bt-s', sort === 'latest' ? 'bt-tg' : 'bt-o']"
