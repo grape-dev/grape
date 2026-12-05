@@ -10,8 +10,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
+from unittest.mock import patch
+
+import pytest
+from fastapi import HTTPException
 
 ROOT = os.path.normpath(os.path.join(os.path.dirname(__file__), "..", ".."))
 os.environ["DEVOPS_DB_BACKEND"] = "sqlite"
@@ -24,6 +29,7 @@ init_database()
 from src.domains.runtime import task_type_routing as ttr
 
 REPO = "gitcode:ttr/repo"
+USER = {"id": 1, "username": "tester", "auth_type": "api_key"}
 
 
 def _scene(scene_id: str, nodes: list, repo_key: str = REPO):
@@ -113,3 +119,61 @@ def test_route_echo_contains_node_chain_and_constraint():
     assert echo["required_nodes"] == ["sre"]
     assert echo["constraint_ok"] is True
     assert echo["missing_nodes"] == []
+
+def test_create_task_explicit_scene_mismatch_returns_400_with_suggestions():
+    """端点级：显式 scene_id 缺必要节点 → 400 + suggested_scenes（越过纯函数层）。"""
+    _scene("scene-6092-ep-two", TWO_NODES)
+    _scene("scene-6092-ep-full", FULL_NODES)
+    from src.api.issues_center import TaskCreateBody, create_task_via_issue
+
+    body = TaskCreateBody(
+        repo_key=REPO, title="[deploy-verify] 验证发布", description="desc",
+        scene_id="scene-6092-ep-two", trigger_pipeline=False)
+    with patch("src.domains.runtime.scene_precheck.precheck_scene",
+               return_value={"ok": True, "problems": [], "trace_id": "t"}), \
+         patch("src.api.deps.get_user_token_for_repo", return_value="fake_token"), \
+         patch("src.api.issues_center._find_open_issue_by_title", return_value=None), \
+         patch("src.domains.runtime.vcs.api_client.VcsApiClient.create_issue",
+               return_value={"number": 200}), \
+         patch("src.api.issues_center._get_user_id_by_gitcode", return_value=1), \
+         patch("src.api.issues_center._get_issue_title", return_value=""):
+        with pytest.raises(HTTPException) as ei:
+            asyncio.run(create_task_via_issue(body, USER))
+    assert ei.value.status_code == 400
+    detail = ei.value.detail
+    assert detail["error_code"] == "task_type_scene_mismatch"
+    assert detail["task_prefix"] == "deploy-verify"
+    assert detail["missing_nodes"] == ["sre"]
+    assert any(s["id"] == "scene-6092-ep-full" for s in detail["suggested_scenes"])
+
+
+def test_handoff_switch_scene_preserves_issue_number():
+    """端点级：换场景沿用 handoff，payload/source 保留 Issue 编号（不废弃重建）。"""
+    from src.domains.runtime.routes.issues import IssueHandoffBody, handoff_issue
+
+    captured = {}
+
+    async def _fake_dispatch(agent, payload, user, force=False):
+        captured["agent"] = agent
+        captured["payload"] = dict(payload)
+        return {"status": "ok", "seq": 1}
+
+    async def _run():
+        with patch("src.api.deps.check_repo_access", lambda *a, **k: None), \
+             patch("src.domains.runtime.routes.issues._load_issue_repo_scene",
+                   lambda iid: (REPO, 6092, "source-scene")), \
+             patch("src.api.issues_center.get_handoff_targets",
+                   lambda *a, **k: {"targets": [{"id": "target-scene"}]}), \
+             patch("src.domains.mgmt.public.get_meta_value", lambda k: ""), \
+             patch("src.domains.mgmt.public.set_meta_value", lambda k, v: None), \
+             patch("src.api.session_store.get_carried_context", lambda *a, **k: {}), \
+             patch("src.api.pipeline_config.get_pipeline_config", lambda *a, **k: {}), \
+             patch("src.domains.runtime.routes.issues._dispatch_a2a", _fake_dispatch):
+            return await handoff_issue(
+                6092, IssueHandoffBody(target_scene_id="target-scene"), USER)
+
+    res = asyncio.run(_run())
+    assert res["status"] == "ok"
+    assert captured["payload"]["issue_number"] == 6092
+    assert captured["payload"]["target_scene_id"] == "target-scene"
+    assert captured["payload"]["carried_context"]["source_issue_number"] == 6092
