@@ -932,6 +932,12 @@ def _scene_engine_status_cached(scene_id: str, cfg_nodes: list, repo_key: str = 
             for _k in [k for k, (ts, _) in _scene_health_cache.items()
                        if now - ts >= _SCENE_HEALTH_CACHE_TTL]:
                 _scene_health_cache.pop(_k, None)
+            # 硬上限：过期项清完后仍超限（全为新鲜项）时按时间戳淘汰最旧，
+            # 避免高基数场景下进程内缓存无界增长。
+            if len(_scene_health_cache) > 1024:
+                for _k, _ in sorted(_scene_health_cache.items(),
+                                    key=lambda kv: kv[1][0])[:len(_scene_health_cache) - 1024]:
+                    _scene_health_cache.pop(_k, None)
     return status
 
 
@@ -1255,6 +1261,10 @@ def list_scenes_market(user: dict = Depends(get_current_user_or_api_key),
     if repo or scope in ("repo",):
         # 与 scenes 其余读端点同口径：tk_ 显式跨仓 403，缺省回落 token 绑定仓库
         repo_key = _resolve_scene_repo_key(repo or "", user)
+    # Issue #6092 C：scope=repo 但无仓库上下文时 fail-closed 返回空，
+    # 避免 list_scene_market 因 repo_key 为空而返回跨仓仓库场景。
+    if scope == "repo" and not repo_key:
+        return {"scenes": [], "total": 0, "page": page, "page_size": page_size}
 
     scenes, total = list_scene_market(q=q, category_id=category_id, sort=sort,
                                featured_only=featured_only, limit=limit,

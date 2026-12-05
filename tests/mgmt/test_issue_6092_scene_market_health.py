@@ -66,3 +66,45 @@ def test_official_scene_has_no_health_probe(monkeypatch):
     out = scenes_route.list_scenes_market(
         user={"id": 1}, scope="official", page=1, page_size=20, limit=0)
     assert out["scenes"][0]["health"] is None
+
+
+def test_repo_scope_without_repo_key_fails_closed(monkeypatch):
+    """scope=repo 但解析不出仓库上下文时返回空，禁止返回跨仓仓库场景。"""
+    monkeypatch.setattr(scenes_route, "_resolve_scene_repo_key",
+                        lambda repo, user: "")
+    called = {"n": 0}
+
+    def _boom(**kw):
+        called["n"] += 1
+        return ([], 0)
+
+    monkeypatch.setattr(mgmt_db, "list_scene_market", _boom)
+    out = scenes_route.list_scenes_market(
+        user={"id": 1}, scope="repo", repo="", page=1, page_size=20, limit=0)
+    assert out == {"scenes": [], "total": 0, "page": 1, "page_size": 20}
+    assert called["n"] == 0
+
+
+def test_repo_scope_passes_repo_key_to_market_query(monkeypatch):
+    """scope=repo 时显式仓库上下文应透传给 list_scene_market。"""
+    monkeypatch.setattr(scenes_route, "_resolve_scene_repo_key",
+                        lambda repo, user: "gitcode:o/r")
+    seen = {}
+
+    def _capture(**kw):
+        seen.update(kw)
+        return ([_scene_row("repo")], 1)
+
+    monkeypatch.setattr(mgmt_db, "list_scene_market", _capture)
+    monkeypatch.setattr(scenes_route, "_scene_engine_status",
+                        lambda *a, **k: {
+                            "all_offline": False, "offline_nodes": [],
+                            "selector_dead_nodes": [], "health_unavailable": False})
+    monkeypatch.setattr(mgmt_db, "batch_scene_liked", lambda *a, **k: {})
+    monkeypatch.setattr(mgmt_db, "batch_scene_repo_count", lambda *a, **k: {})
+    monkeypatch.setattr(mgmt_db, "list_category_dict", lambda *a, **k: [])
+    monkeypatch.setattr(mgmt_db, "list_scene_categories", lambda *a, **k: [])
+    scenes_route.list_scenes_market(
+        user={"id": 1}, scope="repo", repo="o/r", page=1, page_size=20, limit=0)
+    assert seen["scope"] == "repo"
+    assert seen["repo_key"] == "gitcode:o/r"
