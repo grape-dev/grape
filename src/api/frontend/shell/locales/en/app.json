@@ -38,7 +38,7 @@
   "sidebar": {
     "workspace": "Workspace",
     "devops_agents": "DevOps Agents",
-    "devops_market": "Scene Center",
+    "devops_market": "Market",
     "knowledge": "Knowledge",
     "account": "User Settings",
     "device_center": "Device Center",
@@ -393,7 +393,7 @@
   "nav_groups": {
     "workspace": "Workspace",
     "devops_agents": "DevOps Agents",
-    "devops_market": "Scene Center",
+    "devops_market": "Market",
     "knowledge": "Knowledge",
     "account": "User Settings",
     "device_center": "Device Center",

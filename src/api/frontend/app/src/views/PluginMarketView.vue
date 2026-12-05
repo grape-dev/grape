@@ -12,9 +12,9 @@
         {{ tp('market_intro_plugin') }}
       </div>
     </div>
-    <!-- scope 子页签（official / repo） -->
-    <div class="pm__subtab">
-      <div class="seg-bar pm__seg">
+    <!-- scope 子页签（与场景/技能同构：sm__subtab 结构 + sm__seg 样式） -->
+    <div class="pm__subtab pm-scope-subtab">
+      <div class="seg-bar sm__seg pm__seg">
         <a :class="{ ac: tab === 'official' }" @click="switchTab('official')">{{ tp('scope_official') }}</a>
         <a :class="{ ac: tab === 'repo' }" @click="switchTab('repo')">{{ tp('scope_repo') }}</a>
       </div>
@@ -2224,6 +2224,71 @@ onBeforeUnmount(function () {
 
 <style scoped>
 
+/* 详情整页（与技能 skd-page 同构） */
+.pm-detail-page {
+  background: var(--bg);
+  padding: 20px 28px 80px;
+  text-align: left;
+}
+.pm-detail-page .pm-detail-back {
+  margin-bottom: 14px;
+  background: var(--c);
+  border: 1px solid var(--b);
+  border-radius: 8px;
+  padding: 6px 14px;
+  font-size: 12px;
+  color: var(--t2);
+  cursor: pointer;
+}
+.pm-detail-page .pm-detail-back:hover {
+  color: var(--a);
+  border-color: var(--a);
+}
+.pm-detail-inner {
+  background: var(--c);
+  border: 1px solid var(--b);
+  border-radius: 18px; /* 与 skd-card 同款圆角 */
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.06);
+  max-width: 960px;
+  overflow: hidden;
+  position: relative;
+}
+.pm-detail-inner .pm-detail-close {
+  position: absolute;
+  top: 14px;
+  right: 16px;
+  width: 30px;
+  height: 30px;
+  border-radius: 50%;
+  border: 1px solid var(--b);
+  background: var(--c);
+  color: var(--t2);
+  font-size: 13px;
+  cursor: pointer;
+  z-index: 5;
+}
+/* 详情头 banner 化（与技能 skd-head--banner 同构） */
+.pm-detail-inner .det-head {
+  padding: 24px 26px;
+  border-bottom: 1px solid var(--hairline);
+  background: var(--bg);
+}
+.pm-detail-inner .det-ico {
+  font-size: 40px;
+  line-height: 1;
+}
+.pm-detail-inner .det-name {
+  font-size: 22px;
+  font-weight: 700;
+}
+.pm-detail-inner .det > div:not(.det-head) {
+  padding: 18px 26px 22px;
+}
+.pm-detail-inner .det > div:not(.det-head):first-of-type {
+  padding-top: 22px;
+}
+
+
 .pm-top {
   margin-bottom: 20px;
   background: var(--c);
@@ -2305,6 +2370,9 @@ onBeforeUnmount(function () {
 .pm-drawer-enter-from .pm__drawer,
 .pm-drawer-leave-to .pm__drawer {
   transform: translateX(28px);
+}
+.pm-scope-subtab {
+  margin-bottom: 20px;
 }
 .pm__seg {
   margin-top: 0;
