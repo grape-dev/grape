@@ -226,3 +226,42 @@ def test_git_repo_comment_platform_fallback_writes_event(monkeypatch):
     assert row[1] == "#468"
     assert "hello on platform" in (row[2] or "")
     assert row[3] == "platform_fallback"
+
+def test_platform_fallback_write_failure_returns_502(monkeypatch):
+    """降级评论写库失败（append_event return 0）不得回 200 伪装成功（QA Required 1）。"""
+    import src.domains.runtime.event_store as event_store
+
+    _mk(468)
+    monkeypatch.setattr(git_repo_api, "_repo_token", lambda *a, **k: "tok")
+    monkeypatch.setattr(git_repo_api, "_capability_guard", lambda *a, **k: None)
+    monkeypatch.setattr(git_repo_api, "_release_guard_reject", lambda *a, **k: None)
+
+    def _raise_404(*a, **k):
+        raise HTTPException(status_code=404, detail={"code": 404, "message": "Issue Not Found"})
+
+    monkeypatch.setattr(git_repo_api, "_vcs_req", _raise_404)
+    # 模拟 append_event 吞异常后返回 0（写失败）
+    monkeypatch.setattr(event_store, "append_event", lambda **k: 0)
+
+    r = client.post(f"/api/git-repo/{OWNER}/{REPO}/issues/468/comments",
+                    json={"body": "lost content", "allow_platform_fallback": True})
+    assert r.status_code == 502
+    detail = r.json()["detail"]
+    assert detail["error_code"] == "PLATFORM_FALLBACK_COMMENT_FAILED"
+
+
+def test_sync_gap_detail_substitutes_placeholders():
+    detail = gap.sync_gap_detail(REPO_KEY, 468)
+    read = detail["degradation"]["read"]
+    assert "{owner}" not in read and "{repo}" not in read and "{number}" not in read
+    assert f"/api/issues/{OWNER}/{REPO}/468" in read
+    assert detail["platform_issue"]["detail_endpoint"] == f"/api/issues/{OWNER}/{REPO}/468"
+
+
+def test_platform_sync_gap_uses_multi_provider_aliases():
+    """按 _repo_keys_of 多平台别名超集查台账，跨 provider 行不漏判（QA Spec-2）。"""
+    _mk(468)  # 台账行 repo_key=gitcode:test6086/syncgap
+    # 请求 provider 派生为 github，但别名超集应命中 gitcode 行
+    got = git_repo_api._platform_issue_sync_gap(OWNER, REPO, 468, "github")
+    assert got is not None
+    assert got["repo_key"] == REPO_KEY

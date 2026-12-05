@@ -203,6 +203,8 @@ def sync_gap_detail(repo_key: str, issue_number) -> dict:
     """构造可机读的同步缺口说明（供 404 detail 复用）。"""
     from src.kernel.issue_ident import native_issue_number
 
+    _number = native_issue_number(issue_number)
+    _owner_repo = _owner_repo_from_repo_key(repo_key)
     return {
         "error_code": ERROR_CODE_VCS_ISSUE_MISSING,
         "reason": "vcs_issue_missing",
@@ -210,11 +212,11 @@ def sync_gap_detail(repo_key: str, issue_number) -> dict:
         "vcs_missing": True,
         "platform_issue": {
             "repo_key": str(repo_key or ""),
-            "issue_number": native_issue_number(issue_number),
-            "detail_endpoint": f"/api/issues/{_owner_repo_from_repo_key(repo_key)}/{issue_number}",
+            "issue_number": _number,
+            "detail_endpoint": f"/api/issues/{_owner_repo}/{_number}",
         },
         "degradation": {
-            "read": "平台台账仍可读：GET /api/issues/{owner}/{repo}/{number}（events + pipeline）",
+            "read": f"平台台账仍可读：GET /api/issues/{_owner_repo}/{_number}（events + pipeline）",
             "comment": "VCS 侧缺号时不要重试原评论；可使用平台降级评论（allow_platform_fallback=true）",
             "resync": "确认 VCS 侧确实缺号后，由运维/补建任务重新同步该 Issue（VCS 会分配新编号）",
         },

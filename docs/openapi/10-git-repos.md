@@ -442,7 +442,8 @@ provider 透传（GitHub/GitCode 字段一致，Issue #632 对齐 #577）。
 - **POST**：Body `{body}`（必填）→ 返回（201）创建后的评论对象。
   > **Issue #6086**：VCS 侧缺号时默认返回 404 + `error_code=VCS_ISSUE_MISSING`；
   > Body 传 `allow_platform_fallback:true` 则把评论降级写入平台事件流，返回
-  > `{degraded:true, storage:"platform_event", vcs_missing:true, platform_event_seq}`。
+  > `{degraded:true, storage:"platform_event", vcs_missing:true, platform_event_seq}`；
+  > 降级写入失败（事件流未落库）返回 **502** + `error_code=PLATFORM_FALLBACK_COMMENT_FAILED`，不伪造成功。
 
 ### GET/DELETE /api/git-repo/{owner}/{repo}/issues/{number}/labels
 

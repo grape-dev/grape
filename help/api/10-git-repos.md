@@ -341,7 +341,8 @@ git log origin/<branch> --oneline -30
 - **POST**：Body `{body}`（必填）→ 返回（201）创建后的评论对象。
   > **Issue #6086**：VCS 侧缺号时默认返回 404 + `error_code=VCS_ISSUE_MISSING`；
   > Body 传 `allow_platform_fallback:true` 则把评论降级写入平台事件流，返回
-  > `{degraded:true, storage:"platform_event", vcs_missing:true, platform_event_seq}`（不伪造 VCS 写入成功）。
+  > `{degraded:true, storage:"platform_event", vcs_missing:true, platform_event_seq}`（不伪造 VCS 写入成功）；
+  > 降级写入失败（事件流未落库）返回 **502** + `error_code=PLATFORM_FALLBACK_COMMENT_FAILED`，不伪造成功。
 
 > **发布前一致性断言（Issue #2225 P1）**：会话任务可确定时，评论目标 Issue 与正文首个
 > `Issue #N` 主语锚点必须与当前任务一致；不一致返回 **409**（`ISSUE_ASSERT_MISMATCH`）

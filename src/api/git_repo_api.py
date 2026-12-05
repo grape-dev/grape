@@ -3028,15 +3028,19 @@ def _platform_issue_sync_gap(owner: str, repo: str, number, provider: str) -> di
     try:
         from src.kernel.repo_key import to_repo_key
         from src.domains.runtime.vcs.issue_sync_gap import platform_issue_row
+        # Issue #6086 复审：按 `_repo_keys_of` 的多平台别名超集查台账（gitcode/
+        # github/gitee/gitlab 镜像仓、跨 provider 行），避免只查 token 派生的单键
+        # 漏判同步缺口。provider 前缀即权威时该 helper 同样收敛为单键。
+        from src.domains.runtime.routes.issues import _repo_keys_of
 
         repo_key = to_repo_key(f"{owner}/{repo}", provider=provider)
-        row = platform_issue_row(repo_key, number)
+        row = platform_issue_row(_repo_keys_of(owner, repo) or [repo_key], number)
     except Exception as exc:  # noqa: BLE001 - 判定失败按普通 404 处理，不改变原语义
         log.warning(f"git-repo issues sync-gap check failed {owner}/{repo}#{number}: {exc}")
         return None
     if not row:
         return None
-    return {"repo_key": repo_key, "row": row}
+    return {"repo_key": str(row.get("repo_key") or repo_key), "row": row}
 
 
 def _vcs_issue_missing_exception(exc: HTTPException, gap: dict, number) -> HTTPException:
@@ -3055,7 +3059,8 @@ def _vcs_issue_missing_exception(exc: HTTPException, gap: dict, number) -> HTTPE
 
 
 def _record_platform_fallback_comment(owner: str, repo: str, number, body_text: str,
-                                      user: dict, provider: str) -> int:
+                                      user: dict, provider: str,
+                                      repo_key: str | None = None) -> int:
     """Issue #6086 降级评论：VCS 侧缺号时把评论落到平台事件流，内容不丢。
 
     返回写入的 events.seq；失败抛异常由调用方按 502 返回（不伪造成功）。
@@ -3066,10 +3071,12 @@ def _record_platform_fallback_comment(owner: str, repo: str, number, body_text: 
     from src.kernel.repo_key import to_repo_key
     from src.domains.runtime.event_store import append_event
 
-    repo_key = to_repo_key(f"{owner}/{repo}", provider=provider)
+    # 台账可能命中多平台别名行（如请求 github 仓、台账行在 gitcode），优先写入
+    # 命中的同一条 repo_key，保证降级评论与平台台账行同键、后续可读。
+    repo_key = repo_key or to_repo_key(f"{owner}/{repo}", provider=provider)
     _actor = str((user or {}).get("username") or (user or {}).get("login") or "unknown")
     _ts = datetime.now(timezone.utc).isoformat()
-    return int(append_event(
+    _seq = int(append_event(
         repo_key=repo_key,
         event_type="issue_comment",
         title=f"平台降级评论: Issue #{number}",
@@ -3088,6 +3095,14 @@ def _record_platform_fallback_comment(owner: str, repo: str, number, body_text: 
         },
         status="completed",
     ) or 0)
+    # Issue #6086 复审（QA Required 1）：append_event 内部吞写库异常并 return 0，
+    # 调用方若只按返回值回 200 会把「内容未落库」伪装成降级成功。非正 seq 一律
+    # 视为写失败抛异常，由调用方 502 兜底（不伪造成功）。
+    if _seq <= 0:
+        raise RuntimeError(
+            f"platform fallback comment write failed: append_event seq={_seq} "
+            f"({repo_key}#{number})")
+    return _seq
 
 
 @router.get("/{owner}/{repo}/issues/{number}", operation_id="gitrepo_issues_get", summary="Get issue", description="Returns a single issue.")
@@ -3647,7 +3662,8 @@ def create_issue_comment(owner: str, repo: str, number: int | str, body: Comment
                 if body.allow_platform_fallback:
                     try:
                         _seq = _record_platform_fallback_comment(
-                            owner, repo, number, body.body or "", user, p)
+                            owner, repo, number, body.body or "", user, p,
+                            repo_key=_gap.get("repo_key"))
                     except Exception as _fe:  # noqa: BLE001 - 降级写失败按上游 502 报
                         log.warning(
                             f"issues comment platform fallback failed {owner}/{repo}#{number}: {_fe}")
