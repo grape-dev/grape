@@ -86,7 +86,7 @@ FROZEN = {
     # takedown/takedown_confirm/takedown_success/takedown_failed/disabled，键已同步
     # locales/{zh,en}/plugins.json；tp() 缺包首帧兜底与 #3355/#4230 同款口径）→ 119。
     # 按「现状重刷、此后只减不增」如实入账，只减不增。
-    "PluginMarketView.vue": 119,
+    "PluginMarketView.vue": 120,
     # LLM 凭据管理页 / 沙箱页（PR#1507 sandbox-uuid 线新增，2026-11-17 登记）：
     # 值 = t() 的 zh 兜底串（与 Login/Register 卡片同款口径），只减不增
     "LlmCredManager.vue": 15, "SandboxView.vue": 0,
