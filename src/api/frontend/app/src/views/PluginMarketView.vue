@@ -49,6 +49,35 @@
             </button>
           </div>
         </div>
+        <p class="det-sum">{{ detail.description || '' }}</p>
+        <div class="info-grid">
+          <div class="info-cell">
+            <div class="il">{{ td('author') }}</div>
+            <div class="iv">{{ detail.author || '—' }}</div>
+          </div>
+          <div class="info-cell">
+            <div class="il">{{ td('version') }}</div>
+            <div class="iv">v{{ detail.version || '—' }}</div>
+          </div>
+          <div class="info-cell">
+            <div class="il">{{ td('category') }}</div>
+            <div class="iv">{{ detail.category_name || '—' }}</div>
+          </div>
+          <div class="info-cell">
+            <div class="il">{{ td('namespace') }}</div>
+            <div class="iv">{{ detail.namespace_owner || '—' }}</div>
+          </div>
+          <div class="info-cell">
+            <div class="il">{{ td('updated') }}</div>
+            <div class="iv">{{ detail.updated_at || '—' }}</div>
+          </div>
+          <div class="info-cell">
+            <div class="il">{{ td('fingerprint') }}</div>
+            <div class="iv pm__mono" :title="detail.content_hash || ''">{{
+              shortHash(detail.content_hash)
+            }}</div>
+          </div>
+        </div>
         <!-- ═══ 捆绑技能分区（Issue #5463：GET /api/plugins/{name}/skills）═══ -->
         <div class="fn-card pm__cfg-card">
           <div class="fn-label">
