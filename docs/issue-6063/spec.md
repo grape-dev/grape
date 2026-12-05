@@ -14,14 +14,14 @@
 
 ## 技术方案（三层防线）
 1. `repogit._exclude_in_git(issue_dir, *names)`：登记 worktree `info/exclude`（status/add -A 不可见）。
-2. worker `agent._submit_linked_repo_prs` 与 direct `event_pipeline._submit_direct_linked_prs` 的
-   `git add -A` 显式 `:(exclude).git-askpass*` / `:(exclude).grape-*`。
-3. staged 清单非空且全部命中 `_is_platform_asset_name` 判据 → 判 no changes，不 commit / 不建 PR，
-   日志记 no-change skip。
+2. `repogit.stage_linked_worktree_changes(wt_dir)`（worker/direct 共用）：`git add -A` 的
+   `:(exclude)` pathspec 由 `_PLATFORM_ASSET_PREFIXES` 派生；add 后把已在 index 的平台产物
+   `git reset -q` 剔除，防混合预暂存混入真实改动 commit。
+3. staged 清单（剔除平台产物后）非空才 commit；全为平台产物 → 判 no changes，日志记 no-change skip。
 
 ## Acceptance Criteria
-- [ ] 仅 askpass 的 linked worktree：不产生 commit/PR，日志含 no-change skip
-- [ ] 真实改动的关联仓 PR 文件清单不含 `.git-askpass*` / `.grape-*`
-- [ ] `_write_askpass` 后 `status --porcelain` 与 `add -A` 均看不到 askpass
-- [ ] PR body 主仓字段 = 主仓 repo_key（worker/direct 一致）
-- [ ] test_repogit / test_issue_3482_workspace_order / test_issue_2245_git_writable 回归绿 + 新增用例
+- [x] 仅 askpass 的 linked worktree：不产生 commit/PR，日志含 no-change skip
+- [x] 真实改动的关联仓 PR 文件清单不含 `.git-askpass*` / `.grape-*`（含混合预暂存）
+- [x] `_write_askpass` 后 `status --porcelain` 与 `add -A` 均看不到 askpass
+- [x] PR body 主仓字段 = 主仓 repo_key（worker/direct 一致）
+- [x] 新增用例已登记 `.github/workflows/lint.yml`；test_repogit / test_issue_3482_workspace_order / test_issue_2245_git_writable 回归绿

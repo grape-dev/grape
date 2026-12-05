@@ -3141,24 +3141,14 @@ def _submit_linked_repo_prs(task: dict, env: dict, main_repo_key: str = ""):
                      f"{_bot_name}@noreply.git.com"],
                     capture_output=True, text=True, timeout=10)
 
-            # 2. stage 未提交改动（Issue #6063：显式排除平台自产物，防旧 worktree 无 exclude）
-            _sp.run(["git", "-C", _wt_dir, "add", "-A",
-                     ":(exclude).git-askpass*", ":(exclude).grape-*"],
-                    capture_output=True, text=True, timeout=60)
-            _r_diff = _sp.run(["git", "-C", _wt_dir, "diff", "--cached", "--quiet"],
-                              capture_output=True, text=True, timeout=30)
-            _has_staged = _r_diff.returncode != 0
-            if _has_staged:
-                # 3. 暂存清单全为平台产物 → 判 no changes（不 commit / 不建 PR）
-                from src.domains.runtime.engine.repogit import _names_all_platform_assets
-                _r_staged = _sp.run(
-                    ["git", "-C", _wt_dir, "diff", "--cached", "--name-only"],
-                    capture_output=True, text=True, timeout=30)
-                _staged_names = [ln for ln in (_r_staged.stdout or "").splitlines() if ln.strip()]
-                if _names_all_platform_assets(_staged_names):
-                    log.info(f"linked PR: no-change skip in {_rk} "
-                             f"(staged only platform assets: {', '.join(_staged_names[:5])})")
-                    _has_staged = False
+            # 2/3. stage 未提交改动并剔除平台自产物（Issue #6063：双通道共用 repogit helper）
+            from src.domains.runtime.engine.repogit import stage_linked_worktree_changes
+            _stage = stage_linked_worktree_changes(_wt_dir)
+            _has_staged = _stage["has_staged"]
+            if _stage["assets"] and not _has_staged:
+                # 暂存清单全为平台产物 → 判 no changes（不 commit / 不建 PR）
+                log.info(f"linked PR: no-change skip in {_rk} "
+                         f"(staged only platform assets: {', '.join(_stage['assets'][:5])})")
 
             # 4. 检查是否有领先于 base 分支的提交（origin/{base}..HEAD）
             _r_ahead = _sp.run(
@@ -3176,7 +3166,7 @@ def _submit_linked_repo_prs(task: dict, env: dict, main_repo_key: str = ""):
                 _ahead = 1
 
             if not _has_staged and _ahead == 0:
-                log.info(f"linked PR: no changes in {_rk}, skip")
+                log.info(f"linked PR: no-change skip in {_rk} (no changes)")
                 _results.append({"repo_key": _rk, "status": "skipped", "reason": "no changes"})
                 continue
 

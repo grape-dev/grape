@@ -4055,6 +4055,31 @@ def _names_all_platform_assets(names) -> bool:
     return bool(items) and all(_is_platform_asset_path(n) for n in items)
 
 
+def stage_linked_worktree_changes(wt_dir: str) -> dict:
+    """Issue #6063：stage 关联 worktree 改动，并把平台自产物从暂存区剔除。
+
+    `git add -A` 带 `:(exclude)` 只挡新增暂存，**不会移除已在 index 的条目**——
+    agent 预先裸 `git add -A` 暂存的 `.git-askpass*` / `.grape-*` 会随真实改动混入
+    commit。故 add 后按平台产物判据显式 `git reset -q` 剔除，再返回真实暂存清单。
+
+    Returns:
+        ``{"has_staged": bool, "staged": [真实改动], "assets": [平台产物]}``
+    """
+    _specs = [f":(exclude){p}*" for p in _PLATFORM_ASSET_PREFIXES]
+    subprocess.run(["git", "-C", wt_dir, "add", "-A", *_specs],
+                   capture_output=True, text=True, timeout=60)
+    _r = subprocess.run(
+        ["git", "-C", wt_dir, "diff", "--cached", "--name-only"],
+        capture_output=True, text=True, timeout=30)
+    _names = [ln for ln in (_r.stdout or "").splitlines() if ln.strip()]
+    _assets = [n for n in _names if _is_platform_asset_path(n)]
+    _staged = [n for n in _names if not _is_platform_asset_path(n)]
+    if _assets:
+        subprocess.run(["git", "-C", wt_dir, "reset", "-q", "--", *_assets],
+                       capture_output=True, text=True, timeout=30)
+    return {"has_staged": bool(_staged), "staged": _staged, "assets": _assets}
+
+
 def dispose_occupied_workdir_target(repo_key: str, issue_dir: str,
                                    suffix: str = "") -> dict:
     """Issue #3482（B）：`git worktree add` 前处置「目标目录已存在且无 `.git`」。

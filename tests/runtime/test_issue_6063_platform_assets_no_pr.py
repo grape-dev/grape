@@ -10,8 +10,6 @@ import json
 import subprocess
 from types import SimpleNamespace
 
-import pytest
-
 
 def _git(args, cwd):
     return subprocess.run(["git", "-C", str(cwd)] + args,
@@ -99,6 +97,27 @@ def test_names_all_platform_assets():
     assert not repogit._names_all_platform_assets([".git-askpass.sh", "real.py"])
 
 
+def test_stage_linked_worktree_changes_unstages_prestaged_assets(tmp_path):
+    """混合预暂存：裸 add -A 先暂存平台产物 + 真实改动，helper 必须清掉平台产物。"""
+    from src.domains.runtime.engine import repogit
+
+    wt = _make_wt(tmp_path)
+    (wt / ".git-askpass.sh").write_text("#!/bin/sh\n", encoding="utf-8")
+    (wt / ".grape-workspace.json").write_text("{}", encoding="utf-8")
+    (wt / "real.py").write_text("x = 1\n", encoding="utf-8")
+    _git(["add", "-A"], wt)  # agent 预先裸暂存
+
+    out = repogit.stage_linked_worktree_changes(str(wt))
+
+    assert out["has_staged"] is True
+    assert sorted(out["staged"]) == ["real.py"]
+    assert sorted(out["assets"]) == [".git-askpass.sh", ".grape-workspace.json"]
+    staged = _git(["diff", "--cached", "--name-only"], wt).stdout
+    assert "real.py" in staged
+    assert ".git-askpass" not in staged
+    assert ".grape-" not in staged
+
+
 # ===== 防线 2/3：worker 仅平台产物不建 PR =====
 
 def test_worker_askpass_only_no_pr(tmp_path, monkeypatch):
@@ -136,6 +155,50 @@ def test_worker_platform_asset_dir_only_no_pr(tmp_path, monkeypatch):
 
     assert not created
     assert task["_linked_pr_results"][0]["status"] == "skipped"
+
+
+def test_worker_prestaged_platform_assets_only_no_pr(tmp_path, monkeypatch):
+    """仅平台产物被预暂存（旧 index 残留）→ 清暂存后判 no changes，不建 PR。"""
+    from src.domains.runtime.engine import agent, repogit
+    from src.domains.runtime.vcs import api_client
+
+    wt = _make_wt(tmp_path)
+    created = _patch_worker_io(monkeypatch, agent, repogit, api_client)
+    (wt / ".git-askpass.sh").write_text("#!/bin/sh\n", encoding="utf-8")
+    _git(["add", "-A"], wt)
+
+    task = {"agent_type": "coding", "issue_id": "#42", "repo_key": "gitcode:org/main"}
+    env = {"BOT_USERNAME": "bot", "GRAPE_LINKED_WORKTREES": json.dumps(
+        [{"repo_key": "gitcode:org/linked", "branch": "main", "dir": str(wt)}])}
+    agent._submit_linked_repo_prs(task, env)
+
+    assert not created
+    assert task["_linked_pr_results"][0]["status"] == "skipped"
+    assert task["_linked_pr_results"][0]["reason"] == "no changes"
+
+
+def test_worker_prestaged_mixed_assets_not_committed(tmp_path, monkeypatch):
+    """混合预暂存：真实改动建 PR，但平台产物不得进入 commit。"""
+    from src.domains.runtime.engine import agent, repogit
+    from src.domains.runtime.vcs import api_client
+
+    wt = _make_wt(tmp_path)
+    created = _patch_worker_io(monkeypatch, agent, repogit, api_client)
+    (wt / ".git-askpass.sh").write_text("#!/bin/sh\n", encoding="utf-8")
+    (wt / ".grape-workspace.json").write_text("{}", encoding="utf-8")
+    (wt / "real.py").write_text("x = 1\n", encoding="utf-8")
+    _git(["add", "-A"], wt)  # agent 预先裸暂存
+
+    task = {"agent_type": "coding", "issue_id": "#42", "repo_key": "gitcode:org/main"}
+    env = {"BOT_USERNAME": "bot", "GRAPE_LINKED_WORKTREES": json.dumps(
+        [{"repo_key": "gitcode:org/linked", "branch": "main", "dir": str(wt)}])}
+    agent._submit_linked_repo_prs(task, env)
+
+    assert created
+    committed = _git(["show", "--name-only", "--pretty=", "HEAD"], wt).stdout
+    assert "real.py" in committed
+    assert ".git-askpass" not in committed
+    assert ".grape-" not in committed
 
 
 # ===== 真实改动：建 PR 且主仓字段=真实主仓 =====
@@ -180,6 +243,31 @@ def test_direct_askpass_only_no_pr(tmp_path, monkeypatch):
         "gitcode:org/main", "#42", "tok")
 
     assert not created
+
+
+def test_direct_prestaged_mixed_assets_not_committed(tmp_path, monkeypatch):
+    """direct 通道混合预暂存：真实改动建 PR，平台产物不得进入 commit。"""
+    from src.domains.runtime.engine import repogit
+    from src.domains.runtime.pipeline import event_pipeline
+    from src.domains.runtime.vcs import api_client
+
+    wt = _make_wt(tmp_path)
+    created = _patch_direct_io(monkeypatch, repogit, api_client)
+    (wt / ".git-askpass.sh").write_text("#!/bin/sh\n", encoding="utf-8")
+    (wt / ".grape-workspace.json").write_text("{}", encoding="utf-8")
+    (wt / "real.py").write_text("x = 1\n", encoding="utf-8")
+    _git(["add", "-A"], wt)  # agent 预先裸暂存
+
+    event_pipeline._submit_direct_linked_prs(
+        {"BOT_USERNAME": "bot", "GRAPE_LINKED_WORKTREES": json.dumps(
+            [{"repo_key": "gitcode:org/linked", "branch": "main", "dir": str(wt)}])},
+        "gitcode:org/main", "#42", "tok")
+
+    assert created
+    committed = _git(["show", "--name-only", "--pretty=", "HEAD"], wt).stdout
+    assert "real.py" in committed
+    assert ".git-askpass" not in committed
+    assert ".grape-" not in committed
 
 
 def test_direct_real_change_creates_pr(tmp_path, monkeypatch):

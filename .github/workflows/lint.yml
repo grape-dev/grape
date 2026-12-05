@@ -248,6 +248,13 @@ jobs:
         run: |
           python -m pytest -q tests/runtime/test_issue_3923_worktree_head_and_attribution.py \
                             tests/runtime/test_repogit.py
+      - name: Linked repo platform-asset exclusion regression (issue #6063)
+        # Issue #6063：关联仓自动提交不得把平台自产物（.git-askpass* / .grape-*）当改动
+        # 建空 PR；三层防线（info/exclude 登记 / add -A pathspec 排除 / 暂存判空）此前
+        # 只在本机跑，CI 无入口——合入后旧 worktree 或混合预暂存都会静默复发。
+        # 本步骤与 PR 描述「测试」段同一组命令，PR 上可直接复算用例数。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_6063_platform_assets_no_pr.py
       - name: Claim health gate lock discipline regression
         # 认领健康闸的口径（锁外判定、每轮一次、按引擎 TTL 缓存、异常 fail-closed）只靠
         # 行为用例守护：没有 CI 入口时，把判定重新放回 db_lock 内也照样全绿。
