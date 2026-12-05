@@ -899,6 +899,42 @@ def _scene_engine_status(scene_id: str, cfg_nodes: list, repo_key: str = "",
             "engines": engines}
 
 
+# Issue #6092 B4：scene-market 列表逐场景健康探测是热读 N+1，进程内 TTL 缓存
+# 收敛重复探测；健康状态秒级可陈旧，30s 自愈，写路径（场景变更）靠短 TTL
+# 自然失效，不额外维护失效钩子。节点签名入 key，避免同场景不同节点误命中。
+_SCENE_HEALTH_CACHE_TTL = 30.0
+_scene_health_cache: dict = {}
+_scene_health_cache_lock = threading.Lock()
+
+
+def _scene_nodes_signature(cfg_nodes: list) -> tuple:
+    return tuple(
+        str(n.get("id") or n.get("tag") or "")
+        for n in (cfg_nodes or []) if isinstance(n, dict)
+    )
+
+
+def _scene_engine_status_cached(scene_id: str, cfg_nodes: list, repo_key: str = "",
+                                user_id: int = 0) -> dict:
+    """带 TTL 的场景引擎状态探测（列表批量场景用；按需单场景仍走实时探测）。"""
+    key = (str(repo_key or ""), str(scene_id or ""), int(user_id or 0),
+           _scene_nodes_signature(cfg_nodes))
+    now = time.time()
+    with _scene_health_cache_lock:
+        hit = _scene_health_cache.get(key)
+        if hit and now - hit[0] < _SCENE_HEALTH_CACHE_TTL:
+            return hit[1]
+    status = _scene_engine_status(
+        scene_id, cfg_nodes, repo_key=repo_key, user_id=user_id)
+    with _scene_health_cache_lock:
+        _scene_health_cache[key] = (now, status)
+        if len(_scene_health_cache) > 1024:
+            for _k in [k for k, (ts, _) in _scene_health_cache.items()
+                       if now - ts >= _SCENE_HEALTH_CACHE_TTL]:
+                _scene_health_cache.pop(_k, None)
+    return status
+
+
 @router.get("/{scene_id}/engine-status", operation_id="scenes_engine_status",
             summary="Scene engine online status",
             description="On-demand engine probe for one scene (moved out of /scenes/with-pipeline, Issue #501). Returns offline_nodes / sre_unbound / all_offline for the given scene; probe failures degrade to no-warning. Issue #3508: adds per-engine structured health entries engines:[{id, name, health_score, reachability, reason, node}] plus low_score_nodes (engines reachable but below health threshold, distinct from physically unreachable offline_nodes); internal query errors degrade to 2xx {degraded, error} instead of a raw 500. Issue #4506: health-score read failures are marked explicitly — engines[] carry health_degraded/health_error, the payload adds degraded_nodes/health_unavailable, and degraded engines are never counted as offline/low-score. health_unavailable is the scene-wide flag: true when degraded_nodes is non-empty, and also true on the global-failure fallback where the whole status query failed (degraded=true, degraded_nodes empty).")
@@ -1253,7 +1289,7 @@ def list_scenes_market(user: dict = Depends(get_current_user_or_api_key),
         _health = None
         if repo_key and s.get("scope") == "repo":
             try:
-                _st = _scene_engine_status(
+                _st = _scene_engine_status_cached(
                     str(s["id"]), _nodes, repo_key=repo_key,
                     user_id=int(user.get("id", 0) or 0))
                 _health = {
