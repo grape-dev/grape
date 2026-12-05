@@ -1,5 +1,5 @@
 {
-  "scope_official": "官方插件",
+  "scope_official": "插件市场",
   "scope_repo": "仓库插件",
   "scope_user": "个人插件",
   "all_plugins": "全部插件",
@@ -186,7 +186,7 @@
   "scenes_tab": "场景",
   "skills_tab": "技能",
   "plugins_tab": "插件",
-  "market_intro_plugin": " 是给 Agent 增加的功能包，可将 API/SDK/MCP/SKILL 封装为插件，在场景卡片、引擎、Chat 会话中配置使用。点击插件卡片查看详情与安装。",
+  "market_intro_plugin": "是给 Agent 增加的功能包，可将 API/SDK/MCP/SKILL 封装为插件，在场景卡片、引擎、Chat 会话中配置使用。点击插件卡片查看详情与安装。",
   "detail_tab_overview": "概览",
   "detail_tab_bundle": "捆绑技能"
 }

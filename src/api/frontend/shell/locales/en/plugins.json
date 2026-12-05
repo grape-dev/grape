@@ -1,5 +1,5 @@
 {
-  "scope_official": "Official Plugins",
+  "scope_official": "Plugin Market",
   "scope_repo": "Repo Plugins",
   "scope_user": "Personal Plugins",
   "all_plugins": "All Plugins",
@@ -186,7 +186,7 @@
   "scenes_tab": "Scenes",
   "skills_tab": "Skills",
   "plugins_tab": "Plugins",
-  "market_intro_plugin": " are feature packs for Agents: wrap any API/SDK/MCP/SKILL into a plugin, configurable on scene cards, engines and chat sessions. Click a plugin card for detail and install.",
+  "market_intro_plugin": "are feature packs for Agents: wrap any API/SDK/MCP/SKILL into a plugin, configurable on scene cards, engines and chat sessions. Click a plugin card for detail and install.",
   "detail_tab_overview": "Overview",
   "detail_tab_bundle": "Bundled Skills"
 }
