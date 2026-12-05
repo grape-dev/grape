@@ -9703,7 +9703,9 @@ from src.domains.runtime.migrations.plugin_desired_plugins_and_install_queue imp
     _verify_desired_plugins_and_queue as _postcheck_issue5490_plugin_queue,
 )
 register_migration(
-    version="202612040001",
+    # dev 合并改号：001 已被 dev 盖章给 issue5462-chat-plugins-columns（见 :14328），
+    # 002/004/005 亦被占；本迁移顺延取 202612040007。
+    version="202612040007",
     name="issue5490-desired-plugins-and-install-queue",
     kind="safe",
     domains=("runtime",),
