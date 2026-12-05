@@ -205,12 +205,60 @@ class TestMarkdownIndexer:
         files, _, _ = _docs_scan_limits()
         assert files == 200
 
+class TestClassificationRegressions:
+    """QA 复审回归：代码扩展名补全 / 未知扩展名 / .github 扫描 / 完整 tree 判定。"""
+
+    @pytest.mark.parametrize("code_file", [
+        "main.tf", "vars.hcl", "model.jl", "solver.f90", "kernel.cu", "notebook.ipynb",
+    ])
+    def test_extended_code_extensions_not_docs_only(self, tmp_path, code_file):
+        from src.domains.runtime.project_info.builder import _scan_markdown, _is_docs_only
+        work = os.path.join(str(tmp_path), "repo")
+        _write(os.path.join(work, "README.md"), "# R\n")
+        _write(os.path.join(work, code_file), "x\n")
+        idx = _scan_markdown(work)
+        assert idx["code_count"] == 1
+        assert _is_docs_only(idx) is False
+
+    def test_unknown_extension_treated_as_code(self, tmp_path):
+        from src.domains.runtime.project_info.builder import _scan_markdown, _is_docs_only
+        work = os.path.join(str(tmp_path), "repo")
+        _write(os.path.join(work, "README.md"), "# R\n")
+        _write(os.path.join(work, "pipeline.weird"), "x\n")
+        idx = _scan_markdown(work)
+        assert idx["code_count"] == 1
+        assert _is_docs_only(idx) is False
+
+    def test_github_markdown_is_scanned(self, tmp_path):
+        from src.domains.runtime.project_info.builder import _scan_markdown
+        work = os.path.join(str(tmp_path), "repo")
+        _write(os.path.join(work, "README.md"), "# R\n")
+        _write(os.path.join(work, ".github", "GUIDE.md"), "# Guide\n")
+        idx = _scan_markdown(work)
+        assert idx["doc_count"] == 2
+        assert {d["path"] for d in idx["docs"]} == {"README.md", ".github/GUIDE.md"}
+
+    def test_anchor_preserves_underscore(self):
+        from src.domains.runtime.project_info.builder import _md_parse
+        headings, _ = _md_parse("# My_Section\n", 80)
+        assert headings[0]["anchor"] == "my_section"
+
+    def test_parse_false_matches_counts(self, tmp_path):
+        from src.domains.runtime.project_info.builder import _scan_markdown
+        work = os.path.join(str(tmp_path), "repo")
+        _write(os.path.join(work, "README.md"), "# R\n## A\n")
+        _write(os.path.join(work, "docs", "g.md"), "# G\n")
+        light = _scan_markdown(work, parse=False)
+        full = _scan_markdown(work)
+        assert (light["doc_count"], light["code_count"]) == (full["doc_count"], full["code_count"])
+
+
 class TestDegradedDocsNote:
     def test_codegraph_unavailable_docs_note(self, _tmp_workspace, monkeypatch):
         """codegraph 不可用且仅文档 → degraded note 明确文档结构并给替代命令。"""
         import src.domains.runtime.project_info.builder as b
         monkeypatch.setattr(b, "_codegraph_available", lambda: False)
-        monkeypatch.setattr(b, "_git_tree_paths", lambda repo_key: ["README.md", "docs/guide.md"])
+        monkeypatch.setattr(b, "_git_tree_paths_full", lambda repo_key: ["README.md", "docs/guide.md"])
         monkeypatch.setattr(
             b, "_degraded_candidates_md",
             lambda repo_key, token="": ("arch", "mods", "key files", "git tree"),
@@ -225,7 +273,7 @@ class TestDegradedDocsNote:
         """有代码文件时 degraded note 保持原语义（不被文档 note 覆盖）。"""
         import src.domains.runtime.project_info.builder as b
         monkeypatch.setattr(b, "_codegraph_available", lambda: False)
-        monkeypatch.setattr(b, "_git_tree_paths", lambda repo_key: ["src", "src/main.py", "README.md"])
+        monkeypatch.setattr(b, "_git_tree_paths_full", lambda repo_key: ["src", "src/main.py", "README.md"])
         monkeypatch.setattr(
             b, "_degraded_candidates_md",
             lambda repo_key, token="": ("arch", "mods", "key files", "git tree"),
@@ -234,6 +282,37 @@ class TestDegradedDocsNote:
         meta = json.load(open(os.path.join(_pi_dir(), ".metadata.json"), encoding="utf-8"))
         assert "codegraph unavailable" in meta["note"]
         assert "无代码文件，仅文档结构" not in meta["note"]
+
+    def test_multilayer_code_repo_not_docs(self, _tmp_workspace, monkeypatch):
+        """QA 复审：完整 tree 下多层代码仓（cmd/internal/go.mod）不得被判 docs-only。"""
+        import src.domains.runtime.project_info.builder as b
+        monkeypatch.setattr(b, "_codegraph_available", lambda: False)
+        monkeypatch.setattr(b, "_git_tree_paths_full", lambda repo_key: [
+            "README.md", "go.mod", "cmd", "cmd/main.go", "internal", "internal/app.go",
+        ])
+        monkeypatch.setattr(
+            b, "_degraded_candidates_md",
+            lambda repo_key, token="": ("arch", "mods", "key files", "git tree"),
+        )
+        b.build_project_info("gitcode:org/test")
+        meta = json.load(open(os.path.join(_pi_dir(), ".metadata.json"), encoding="utf-8"))
+        assert "无代码文件，仅文档结构" not in meta["note"]
+
+    def test_docs_under_subdir_still_docs(self, _tmp_workspace, monkeypatch):
+        """QA 复审：完整 tree 下仅 docs/ 子目录有 Markdown 也应命中 docs note。"""
+        import src.domains.runtime.project_info.builder as b
+        monkeypatch.setattr(b, "_codegraph_available", lambda: False)
+        monkeypatch.setattr(
+            b, "_git_tree_paths_full",
+            lambda repo_key: ["LICENSE", "docs/guide.md", "docs/intro.md"],
+        )
+        monkeypatch.setattr(
+            b, "_degraded_candidates_md",
+            lambda repo_key, token="": ("arch", "mods", "key files", "git tree"),
+        )
+        b.build_project_info("gitcode:org/test")
+        meta = json.load(open(os.path.join(_pi_dir(), ".metadata.json"), encoding="utf-8"))
+        assert "无代码文件，仅文档结构" in meta["note"]
 
 
 class TestDocsWorktreeWhenCodegraphInitFails:
