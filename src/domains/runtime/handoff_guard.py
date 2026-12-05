@@ -84,12 +84,15 @@ HANDOFF_ALERTED_CODE = "HANDOFF_ALERTED"
 # 只复用 agent_tasks.errors（由 _store_resume_entry 原地合并并 pin 到裁剪窗口），不新增列。
 HANDOFF_RESUME_CODE = "HANDOFF_RESUME"
 HANDOFF_RESUME_SKIPPED_CODE = "HANDOFF_RESUME_SKIPPED"
+# Issue #6092：编排收尾自动交办结果（dispatched/idempotent/failed）留痕。
+HANDOFF_AUTO_CODE = "HANDOFF_AUTO"
 # 跨轮携带的交接条目：transient 回炉重写 errors 时必须保留，否则计数/续跑标记清空。
 HANDOFF_CARRY_CODES = (
     HANDOFF_MISSING_CODE,
     HANDOFF_ALERTED_CODE,
     HANDOFF_RESUME_CODE,
     HANDOFF_RESUME_SKIPPED_CODE,
+    HANDOFF_AUTO_CODE,
 )
 ESCALATE_AT = 2
 
@@ -772,6 +775,21 @@ def _store_resume_entry(task_id: str, entry: dict):
         c.execute("UPDATE agent_tasks SET errors=? WHERE id=?",
                   (json.dumps(final, ensure_ascii=False), task_id))
         db.commit()
+
+
+def record_auto_handoff(task_id: str, *, status: str, target_agent: str,
+                        seq: int = 0, reason: str = "") -> None:
+    """落编排收尾自动交办结果条目（Issue #6092 A 留痕，同类只保留最后一条）。"""
+    if not task_id:
+        return
+    _store_resume_entry(task_id, {
+        "error_code": HANDOFF_AUTO_CODE,
+        "status": str(status or ""),
+        "target_agent": str(target_agent or ""),
+        "seq": int(seq or 0),
+        "reason": str(reason or ""),
+        "at": _now_iso(),
+    })
 
 
 def _append_resume_marker(task: dict, source: str) -> None:
