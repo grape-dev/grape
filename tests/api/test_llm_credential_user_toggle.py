@@ -184,3 +184,21 @@ class TestToggleUserLlmCredential:
         assert r.status_code == 200
         mine = [c for c in r.json()["credentials"] if c["id"] == cred_id]
         assert mine and mine[0]["enabled"] == 0
+
+
+    def test_toggle_writes_audit_log(self, client, owner_headers, monkeypatch):
+        """QA M2：启停写操作必须落审计留痕（llm_credential_toggle，detail 不落密钥）。"""
+        from src.domains.mgmt.auth import audit as _audit
+        headers, u = owner_headers
+        cred_id = _insert_cred(u["id"], enabled=1)
+        calls = []
+        monkeypatch.setattr(_audit, "log_audit",
+                            lambda *a, **k: calls.append((a, k)))
+        r = client.put(f"/api/settings/llm-credentials/{cred_id}/toggle",
+                       json={"enabled": False}, headers=headers)
+        assert r.status_code == 200, r.text
+        assert calls, "toggle 必须写审计日志（QA M2）"
+        args, kwargs = calls[0]
+        assert args[0] == "llm_credential_toggle"
+        assert kwargs.get("detail", {}).get("cred_id") == str(cred_id)
+        assert "api_key" not in str(kwargs.get("detail"))

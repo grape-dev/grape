@@ -375,8 +375,9 @@ class TestLongQueueSignal:
         """长排队告警：SEED_RULES / deploy/alerts.yml / Prometheus 指标名三方对齐。"""
         from src.domains.insight.observability import alerts as obs_alerts
         from src.kernel import sandbox_status_metrics as ssm
-        yml = open(os.path.join(os.path.dirname(__file__), "..", "..",
-                                "deploy", "alerts.yml"), encoding="utf-8").read()
+        with open(os.path.join(os.path.dirname(__file__), "..", "..",
+                               "deploy", "alerts.yml"), encoding="utf-8") as _yml_f:
+            yml = _yml_f.read()
         rule = next((r for r in obs_alerts.SEED_RULES
                      if r["name"] == "sandbox_setup_queued_long"), None)
         assert rule is not None and rule["severity"] == "warning"
@@ -445,3 +446,81 @@ class TestPrecheckMetricAttempt:
         window = src[idx_metric:idx_metric + 400]
         assert "attempt=" in window, "precheck_queued 指标必须带 attempt 维度（Issue #5400）"
         assert "queue_wait=" in src, "容量预检回队必须带 queue_wait 原因码"
+
+# ---------------------------------------------------------------- QA round-2 remediation
+class TestQARound2Remediation:
+    """PR #2998 QA 第 2 轮整改回归：C-3 方言探测顺序 / CS7-10 认领停放守卫 /
+    CS3-08 唤醒窗口截断 / CS3-02 兜底静默。"""
+
+    def test_wake_parked_beyond_scan_window(self, queue_db):
+        """CS3-08/I-5：队首 6 条非停放 + 第 7 条停放，仍必须被唤醒（旧实现只扫前 5 条）。"""
+        _mk_engine(queue_db, 15)
+        for i in range(6):
+            _mk_task(queue_db, f"t_plain{i}", f"2026-12-03T00:{i:02d}:00+00:00")
+        _mk_task(queue_db, "t_parked", "2026-12-03T00:10:00+00:00")
+        queue_db.execute(
+            "UPDATE agent_tasks SET queue_throttle_streak=3, queue_parked_until=? WHERE id='t_parked'",
+            ("2999-01-01T00:00:00+00:00",))
+        queue_db.commit()
+        # 旧实现的 LIMIT 5 窗口里没有任何停放任务 → 返回 ""；修复后 SQL 直取最早停放任务
+        assert sq.wake_earliest_queued(queue_db.cursor(), 15) == "t_parked"
+
+    def test_claim_update_park_guard(self, queue_db, monkeypatch):
+        """CS7-10：候选在锁外枚举后才进入停放期的任务，锁内认领 UPDATE 不得认领。
+
+        用「枚举侧 alias='t' 返回空片段、UPDATE 侧 alias='' 走真实判定」复现
+        check-then-act 竞态窗口：枚举时刻未停放（片段为空）、UPDATE 时刻已停放。
+        """
+        from src.domains.runtime.engine import service as svc
+        _mk_engine(queue_db, 15)
+        _mk_task(queue_db, "t_race", "2026-12-03T00:00:00+00:00")
+        queue_db.commit()
+        _set_capacity(monkeypatch, active=0)
+        _orig = sq.claim_park_filter
+
+        def _enum_blind(cursor, alias="t", now_iso=""):
+            if alias == "t":
+                return "", ()  # 枚举时刻：尚未停放（模拟竞态窗口）
+            return _orig(cursor, alias=alias, now_iso=now_iso)
+
+        monkeypatch.setattr(sq, "claim_park_filter", _enum_blind)
+        queue_db.execute(
+            "UPDATE agent_tasks SET queue_throttle_streak=3, queue_parked_until=? WHERE id='t_race'",
+            ("2999-01-01T00:00:00+00:00",))
+        queue_db.commit()
+        got = svc.claim_by_tag("coding", 15)
+        assert got is None, f"停放期任务被认领（竞态修复失效）: {got}"
+        assert queue_db.execute(
+            "SELECT status FROM agent_tasks WHERE id='t_race'").fetchone()[0] == "queued"
+
+    def test_queue_columns_mysql_never_issues_pragma_first(self, monkeypatch):
+        """C-3：MySQL 后端不得先发 PRAGMA（原顺序每轮认领先付一条失败语句往返）。"""
+        from src.kernel import session_manager as _sm
+        monkeypatch.setattr(_sm, "_is_mysql_backend", lambda: True)
+        from src.domains.runtime.engine import service as svc
+        monkeypatch.setattr(svc, "_table_columns", lambda t: {"id", "queue_parked_until"})
+
+        class _BoomCursor:
+            def execute(self, *a, **k):
+                raise AssertionError("PRAGMA must not be issued on MySQL backend")
+
+        cols = sq.queue_columns(_BoomCursor())
+        assert "queue_parked_until" in cols
+
+    def test_resolve_pool_explicit_fallback_logged(self, monkeypatch, caplog):
+        """CS3-02：resolve_pool_explicit 兜底回填 pool_explicit=0 必须落 WARNING。"""
+        import logging as _lg
+        from src.domains.runtime.engine import engine_select
+        from src.domains.runtime.routes import events as ev
+
+        def _boom(*a, **k):
+            raise RuntimeError("resolve boom")
+
+        monkeypatch.setattr(engine_select, "resolve_pool_explicit", _boom)
+        with caplog.at_level(_lg.WARNING):
+            kw = ev._build_enqueue_kwargs(
+                {"agent_session_id": "s1"}, runtime_id=1, cwd="/tmp", env_extra={},
+                issue_session_id="", plugin=False, pool_engine_ids="1,2")
+        assert kw.get("pool_explicit") == 0
+        assert any("pool_explicit=0" in str(r.message) for r in caplog.records), \
+            "兜底回填广播语义必须留 WARNING 痕迹（QA CS3-02）"

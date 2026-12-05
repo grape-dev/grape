@@ -1868,7 +1868,12 @@ def _build_enqueue_kwargs(old: dict, *, runtime_id: int, cwd: str, env_extra,
         try:
             from src.domains.runtime.engine.engine_select import resolve_pool_explicit as _rpe_ev
             _pool_exp = _rpe_ev(pool_engine_ids, old.get("pool_engine_source") or "")
-        except Exception:
+        except Exception as _rpe_exc:
+            # QA CS3-02 整改（2026-12-05）：静默回填 pool_explicit=0 无服务端痕迹——落
+            # WARNING + 堆栈。
+            log.warning(f"resolve_pool_explicit fallback failed, defaulting "
+                        f"pool_explicit=0 (broadcast semantics): {_rpe_exc}",
+                        exc_info=True)
             _pool_exp = 0
     return dict(
         agent_session_id=old.get("agent_session_id") or "",

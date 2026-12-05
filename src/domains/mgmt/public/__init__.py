@@ -3930,6 +3930,15 @@ def _exec_llm_cred_row(sql: str, args: tuple) -> tuple:
             return tuple(row) if row else ()
     from src.kernel.session_manager import _is_mysql_backend
 
+    if not _is_mysql_backend():
+        # QA C-1 整改（2026-12-05）：replace 前提显式化——SQL 中每个 '%' 记号必须
+        # 恰是 '%s' 占位符。出现 LIKE '%x%' / 字面 '%%' 时朴素 replace 会静默损坏
+        # 查询（'%x%' → '?x?'，结果错但不报错），此处直接拒绝而非静默翻译。
+        if any(sql[i + 1 : i + 2] != "s" for i, ch in enumerate(sql) if ch == "%"):
+            raise ValueError(
+                "_exec_llm_cred_row: SQL contains a literal '%' outside '%s' "
+                "placeholders; naive dialect translation is unsafe for this query")
+
     with db_registry.cursor_for("mgmt") as c:
         c.execute(sql if _is_mysql_backend() else sql.replace("%s", "?"), args)
         row = c.fetchone()

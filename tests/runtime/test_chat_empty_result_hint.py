@@ -16,7 +16,8 @@ _CHAT = os.path.join(_REPO, "src", "domains", "runtime", "routes", "chat.py")
 
 
 def test_empty_result_fallback_is_not_done():
-    src = open(_CHAT, encoding="utf-8").read()
+    with open(_CHAT, encoding="utf-8") as _chat_f:
+        src = _chat_f.read()
     # 三处兜底字面量必须已替换
     assert 'final_text = "Done"' not in src, "空结果兜底不得写死 \"Done\""
     assert '_final_text = "Done"' not in src, "空结果兜底不得写死 \"Done\""

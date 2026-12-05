@@ -35,11 +35,6 @@ def sqconn(tmp_path):
     yield conn
     conn.close()
 
-
-def conn_commit(conn=sqconn):
-    pass
-
-
 @pytest.fixture()
 def local_sqlite_topology(sqconn, monkeypatch):
     """单库 SQLite 拓扑：无 own DSN，mgmt 域回落本地 sqlite 连接。"""
@@ -174,3 +169,25 @@ class TestLocalFallbackRoleIndependent:
          env["_LLM_BASE_URL"], env["_LLM_MODEL"]) = row
         assert env == {"_LLM_PROVIDER": "custom", "_LLM_API_KEY": "sk-test-123",
                        "_LLM_BASE_URL": "https://gw.example", "_LLM_MODEL": "m-x"}
+
+
+def test_literal_percent_sql_rejected_before_translation(monkeypatch):
+    """QA C-1：含字面 '%' 的 SQL 不得静默 replace 翻译（'%x%' → '?x?' 结果错不报错）。
+
+    守卫在执行前拒绝（ValueError），新增调用点传 LIKE/字面 %% 时必须显式改造，
+    而不是被方言翻译静默损坏。
+    """
+    from src.domains.mgmt import public as mgmt_public
+    from src.kernel import db_registry
+    from src.kernel import session_manager as _sm
+
+    monkeypatch.setattr(db_registry, "uses_own_dsn", lambda _d: False)
+    monkeypatch.setattr(_sm, "_is_mysql_backend", lambda: False)
+
+    with pytest.raises(ValueError):
+        mgmt_public._exec_llm_cred_row(
+            "SELECT id FROM grape_t_user_llm_credentials WHERE note LIKE '%q%'", ())
+
+    with pytest.raises(ValueError):
+        mgmt_public._exec_llm_cred_row(
+            "SELECT id FROM grape_t_user_llm_credentials WHERE note='100%%'", ())

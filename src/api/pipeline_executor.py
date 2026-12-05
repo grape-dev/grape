@@ -318,7 +318,12 @@ def _enqueue_via_pipeline(repo_key, seq, agent_type, skill_name, evt,
                 try:
                     from src.domains.runtime.engine.engine_select import resolve_pool_explicit as _rpe_pe
                     _pool_exp_a2a = _rpe_pe(_pool_eids, "", scene_id=_scene_id)
-                except Exception:
+                except Exception as _rpe_exc:
+                    # QA CS3-02 整改（2026-12-05）：同 a2a_dispatch 口径——显式集合
+                    # 降级为广播必须留 WARNING + 堆栈，禁静默。
+                    log.warning(f"resolve_pool_explicit fallback failed, defaulting "
+                                f"pool_explicit=0 (broadcast semantics): {_rpe_exc}",
+                                exc_info=True)
                     _pool_exp_a2a = 0
             if _pool_eids is None:
                 # 方案A：场景绑定的引擎全部离线/失联 → 不入队，明确报错

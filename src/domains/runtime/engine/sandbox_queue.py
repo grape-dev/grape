@@ -62,6 +62,16 @@ _DEFAULT_PARK_BACKOFFS = (60, 300, 900)
 #: 容量闸侧长排队扫描的最小间隔（秒）：容量满时 worker ≈3.7s/轮询，逐轮 20 行扫描会把
 #: 认领临界区拖长；按 provider 限频，60s 一次足够覆盖 900s 阈值口径。
 _LONG_SCAN_INTERVAL_S = 60.0
+
+#: 容量闸拒绝时单次扫描的排队任务上限：与认领候选窗口同量级
+#: （service._CLAIM_CANDIDATE_LIMIT 默认 20），保持闸侧扫描与认领侧窗口口径一致
+_BLOCKED_SCAN_LIMIT = 20
+
+#: 长排队限频缓存的条目上限（provider 维度计数）；超限即清理过期条目，防无界增长
+_LONG_SCAN_CACHE_MAX = 200
+
+#: 限频缓存条目的过期时长（= 10×扫描间隔，仅超该时长的条目可被清理）
+_LONG_SCAN_STALE_S = 10 * _LONG_SCAN_INTERVAL_S
 _long_scan_cache: dict = {}
 _long_scan_lock = threading.Lock()
 
@@ -117,7 +127,29 @@ def park_backoff_seconds(streak: int) -> int:
 
 
 def queue_columns(cursor=None) -> set:
-    """``agent_tasks`` 实际列（旧库/精简测试 schema 兼容探测；失败返回空集）。"""
+    """``agent_tasks`` 实际列（旧库/精简测试 schema 兼容探测；失败返回空集）。
+
+    QA C-3 整改（2026-12-05）：探测顺序按后端分支——原顺序对任意后端先发
+    SQLite 专用 PRAGMA，MySQL 下必然抛错才走 SHOW COLUMNS 兜底，认领热路径
+    （worker ≈3.7s/轮）每轮先付一条失败语句的往返。现 MySQL 后端先走
+    ``service._table_columns`` 的 SHOW COLUMNS（自带进程内缓存）；PRAGMA 仅作
+    sqlite/测试库的第一手段与兜底。列探测均为单条只读语句 + 进程内缓存
+    （_table_columns 自述无锁竞争风险，Issue #259 Optional 契约不约束本只读路径）。
+    """
+    _mysql = False
+    try:
+        from src.kernel.session_manager import _is_mysql_backend
+        _mysql = bool(_is_mysql_backend())
+    except Exception:
+        _mysql = False
+    if _mysql:
+        try:
+            from src.domains.runtime.engine.service import _table_columns
+            cols = set(_table_columns("agent_tasks") or set())
+            if cols:
+                return cols
+        except Exception:
+            pass
     try:
         if cursor is not None:
             rows = cursor.execute("PRAGMA table_info('agent_tasks')").fetchall()
@@ -190,7 +222,8 @@ def _write_queue_state(c, task_id: str, *, entries: list, streak: int,
         "last_throttle_at": _now_iso(),
     })
     sets = ["errors=?"]
-    params: list = [json.dumps(kept[-5:], ensure_ascii=False)]
+    from src.domains.runtime.engine.transient_retry import TASK_ERROR_SLOTS as _ERR_SLOTS
+    params: list = [json.dumps(kept[-_ERR_SLOTS:], ensure_ascii=False)]
     if "queue_throttle_streak" in cols:
         sets.append("queue_throttle_streak=?")
         params.append(int(streak))
@@ -330,7 +363,7 @@ def note_queued_long(task_id: str, created_at: Any, provider_id: str = "",
     return True
 
 
-def note_blocked_queue_long(cursor, runtime_id: int, limit: int = 20) -> list:
+def note_blocked_queue_long(cursor, runtime_id: int, limit: int = _BLOCKED_SCAN_LIMIT) -> list:
     """容量闸拒绝时扫描最早的一批排队任务，对超阈值者幂等告警（只告警）。
 
     容量满的窗口里任务根本进不到候选认领（先把闸），因此长排队信号必须由闸侧
@@ -360,9 +393,9 @@ def note_blocked_queue_long(cursor, runtime_id: int, limit: int = 20) -> list:
         if _now - _last < _LONG_SCAN_INTERVAL_S:
             return out
         _long_scan_cache[provider_id] = _now
-        if len(_long_scan_cache) > 200:
+        if len(_long_scan_cache) > _LONG_SCAN_CACHE_MAX:
             for _k in [k for k, v in _long_scan_cache.items()
-                       if _now - float(v or 0.0) > 10 * _LONG_SCAN_INTERVAL_S]:
+                       if _now - float(v or 0.0) > _LONG_SCAN_STALE_S]:
                 _long_scan_cache.pop(_k, None)
     try:
         tasks = cursor.execute(
@@ -400,17 +433,18 @@ def wake_earliest_queued(cursor, runtime_id: int) -> str:
         provider_id = provider_id_of(row[1])
     except Exception:
         provider_id = ""
+    # QA CS3-08/I-5 整改（2026-12-05）：停放过滤下沉到 SQL、直取最早的停放任务，
+    # 去掉「只扫队首 5 条再挑停放者」的窗口截断——深队列里第 6 位以后的停放
+    # 任务此前不被唤醒，只能等退避档位自然到期（最长 900s），「释放即唤醒」
+    # 退化为概率性。
     try:
-        queued = cursor.execute(
-            "SELECT id, COALESCE(queue_parked_until,'') FROM agent_tasks "
-            "WHERE status='queued' ORDER BY created_at ASC, id ASC LIMIT 5").fetchall() or []
+        row_t = cursor.execute(
+            "SELECT id FROM agent_tasks WHERE status='queued' "
+            "AND COALESCE(queue_parked_until,'')!='' "
+            "ORDER BY created_at ASC, id ASC LIMIT 1").fetchone()
     except Exception:
         return ""
-    target = ""
-    for _tid, _parked in queued:
-        if str(_parked or "").strip():
-            target = str(_tid)
-            break
+    target = str(row_t[0]) if row_t else ""
     if not target:
         return ""
     try:

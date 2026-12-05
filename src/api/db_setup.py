@@ -14322,9 +14322,9 @@ register_migration(
 # queue_parked_until（停放截止，认领候选 SQL 过滤）、queue_long_alerted_at（长排队
 # 告警幂等键）。新装库由 runtime/schema_ddl._AGENT_TASKS_DDL 直接带列；存量库靠本条
 # 登记式迁移补列，post_check 断言三列在位后才盖章（Issue #3648 口径）。
-# 版本号 202612020003：取号前已 fetch 基线 dev-zj-sandbox 并 grep 已占用号，尖端末号
-# 202612020002，按 AGENTS.md §7 / #3759 口径顺延一个空闲号（同号会被台账判「已执行」
-# 而永久跳过、DDL 永不执行）。
+# 版本号 202612020003：取号时基线 dev-zj-sandbox 尖端末号 202612020002，顺延取号；
+# 合入 dev 后最终基线另占用 202612030001 / 202612040001 / 202612040002，与本号互不
+# 撞号（QA I-4 核验：执行器按「未在台账即执行」处理乱序 pending，无跳号风险）。
 from src.domains.runtime.migrations.sandbox_queue_state_columns import (  # noqa: E402
     add_sandbox_queue_state_columns as _fn_sandbox_queue_state_columns,
     verify_sandbox_queue_state_columns as _post_sandbox_queue_state_columns,

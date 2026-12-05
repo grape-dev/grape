@@ -253,7 +253,12 @@ def _dispatch_picked(p: dict, engine_id: int, pool: str) -> None:
     try:
         from src.domains.runtime.engine.engine_select import resolve_pool_explicit as _rpe_496
         _pool_exp = _rpe_496(pool, _pool_src, scene_id=p.get("scene_id") or "")
-    except Exception:
+    except Exception as _rpe_exc:
+        # QA CS3-02 整改（2026-12-05）：静默回填 pool_explicit=0 无服务端痕迹——落
+        # WARNING + 堆栈。
+        log.warning(f"resolve_pool_explicit fallback failed, defaulting "
+                    f"pool_explicit=0 (broadcast semantics): {_rpe_exc}",
+                    exc_info=True)
         _pool_exp = 0
     _be = engine_name(engine_id) or p["backend"] or ""
     if not engine_id and is_plugin_mode():

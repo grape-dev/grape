@@ -845,7 +845,12 @@ def run_a2a_dispatch(repo_key: str, seq: int, agent_name: str, evt: dict,
             try:
                 from src.domains.runtime.engine.engine_select import resolve_pool_explicit as _rpe_a2a
                 _pool_exp_a2a = _rpe_a2a(_pool_eids, "", scene_id=_a2a_scene)
-            except Exception:
+            except Exception as _rpe_exc:
+                # QA CS3-02 整改（2026-12-05）：静默回填 pool_explicit=0 会让显式集合
+                # 语义静默降级为广播，且无服务端痕迹可查——落 WARNING + 堆栈。
+                log.warning(f"resolve_pool_explicit fallback failed, defaulting "
+                            f"pool_explicit=0 (broadcast semantics): {_rpe_exc}",
+                            exc_info=True)
                 _pool_exp_a2a = 0
         if _pool_eids is None:
             # Issue #259 方案A：场景派发失败 → 不入队，事件置 failed 并明确提示

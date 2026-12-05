@@ -4593,10 +4593,17 @@ def claim_by_tag(tag: str, runtime_id: int, expected_task_id=None, expected_even
                 # 认领即 running 语义更准确，防 UI 卡 dispatched 窗口）
                 # Issue #3635：claim→running 清空 900s 硬窗口计时基线，避免旧值存活。
                 _qbc_sql, _qbc_param = _queued_baseline_clear_fragment()
+                # QA CS7-10 整改（2026-12-05）：认领 UPDATE 补停放守卫——候选在锁外
+                # 枚举，枚举后 requeue_task 仍可能把该行写入停放期；锁内原子
+                # UPDATE 不带停放条件会照常认领，突破「停放期内不可认领」的退避
+                # 保证（列缺失时片段为空，旧库行为不变）。
+                from src.domains.runtime.engine.sandbox_queue import claim_park_filter as _cpf
+                _qpk_sql, _qpk_param = _cpf(c, alias="", now_iso="")
                 c.execute(
                     "UPDATE agent_tasks SET status='running', runtime_id=?, started_at=?"
-                    + _qbc_sql + " WHERE id=? AND status='queued'",
-                    (runtime_id, datetime.now(timezone.utc).isoformat()) + _qbc_param + (task_id,)
+                    + _qbc_sql + " WHERE id=? AND status='queued'" + _qpk_sql,
+                    (runtime_id, datetime.now(timezone.utc).isoformat()) + _qbc_param
+                    + (task_id,) + tuple(_qpk_param)
                 )
                 claimed = c.rowcount > 0
                 if claimed:

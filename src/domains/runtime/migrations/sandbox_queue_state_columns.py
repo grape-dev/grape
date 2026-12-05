@@ -18,8 +18,11 @@ worker 以 ≈3.7s 节奏反复 claim→throttle→requeue（现场 46 次空转
 归属：agent_tasks 归 runtime（configs/table_ownership.json），补列 SQL 住本域
 migrations 下；注册由 src/api/db_setup.py 字面量登记。
 
-版本号：取号前已 ``git fetch origin dev-zj-sandbox`` 并 grep 已占用号，基线尖端
-末号 202612020002，按 AGENTS.md §7 / #3759 口径顺延取 202612020003。
+版本号：取号时基线（dev-zj-sandbox 尖端）末号为 202612020002，顺延取
+202612020003。合入 dev 后最终基线已同时占用 202612030001 / 202612040001 /
+202612040002——202612020003 与三者互不撞号，执行器按「未在台账即执行」
+处理乱序 pending（db_setup 迁移台账无跳号风险，QA I-4 核验），保留不再重排
+（重排会改写已推送历史）。
 """
 from __future__ import annotations
 

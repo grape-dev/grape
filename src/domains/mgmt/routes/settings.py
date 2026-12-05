@@ -5241,6 +5241,15 @@ def toggle_llm_credential(cred_id: str, body: dict, user: dict = Depends(require
         )
         db.commit()
     log.info(f"LLM credential toggled: user={user['username']} cred_id={cred_id} enabled={1 if body.get('enabled') else 0}")
+    # QA M2 整改（2026-12-05）：新增写操作补审计留痕（同族 credential_reveal /
+    # runtime_credential_issued 口径；detail 不落密钥）。审计失败不阻断主路径。
+    try:
+        from src.domains.mgmt.auth import audit as _auth_audit
+        _auth_audit.log_audit(
+            "llm_credential_toggle", user_id=user["id"],
+            detail={"cred_id": str(cred_id), "enabled": bool(body.get("enabled"))})
+    except Exception as _audit_e:
+        log.warning(f"LLM credential toggle audit failed: {_audit_e}")
     return {"status": "ok", "message": "已更新"}
 
 
