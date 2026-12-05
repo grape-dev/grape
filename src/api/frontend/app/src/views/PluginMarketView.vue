@@ -832,6 +832,12 @@ import AGSelect from '@/components/ui/AGSelect.vue'
 
 const G = globalThis
 
+// Issue #5515：plugins 页按插件名深链（nav('plugins', name)）时打开详情整页。
+// 0ef6165f1 引入、78f1278ed 合并丢档，本轮补回（缺失时 onMounted 调用悬空标识符）。
+const props = defineProps({
+  initialPluginName: { type: String, default: '' },
+})
+
 const PM_GRADIENT = {
   official: { g1: '#7EA48C', g2: '#4B7359' },
   repo: { g1: '#8FA9C4', g2: '#53688A' },
@@ -947,8 +953,8 @@ const KEY_DEFAULTS = {
   'upload.category_uncategorized': '未分类',
   'upload.uploading': '上传中',
   'upload.validating': 'L0 门禁校验中',
-  'upload.source_repo_label': '来源仓库（可选）',
-  'upload.source_ref_label': '来源 commit（可选，40 位 sha）',
+  'upload.source_repo_label': '来源仓库（仓库插件必填）',
+  'upload.source_ref_label': '来源 commit（仓库插件必填，40 位 sha）',
   'upload.source_branch_label': '来源分支（可选，缺省默认分支）',
   'upload.toast_select_zip': '请选择插件 ZIP 文件',
   'upload.toast_scope_repo_required': '仓库插件必须先在侧边栏选择仓库',
@@ -1008,6 +1014,7 @@ const KEY_DEFAULTS = {
   cred_free_pending: '自由行凭据待后端迁移，本次会话生效',
   cred_saved_session: '已保存；自由行凭据待后端迁移，本次会话生效',
   detail_forbidden: '无权访问该插件（仅作者/所属仓库可见）',
+  deeplink_not_found: '未在市场找到该插件',
   // Issue #5463：详情抽屉「捆绑技能」分区（安装自动创建 / 卸载联动移除）
   bundled_title: '捆绑技能',
   bundled_hint: '安装插件时自动创建，卸载插件时联动移除',
@@ -1288,6 +1295,22 @@ function manifestObj(p) {
   } catch (e) {
     return {}
   }
+}
+
+// #5430：A1 权威清单（包内 plugin_json 原文）优先——credentials/adapters/
+// commands/bundled_skills 只在 A1；by-id 的 B1 manifest 是市场投影，不含这些段。
+// 仅 A1 缺失（旧包/存储不可读）才回落 B1。
+function authoritativeManifest(p) {
+  try {
+    const raw = (p && p.plugin_json) || ''
+    if (raw) {
+      const v = JSON.parse(raw)
+      if (v && typeof v === 'object') return v
+    }
+  } catch (e) {
+    /* 坏 JSON 回落 B1 */
+  }
+  return manifestObj(p)
 }
 
 // manifest 凭据声明双格式兼容：
@@ -1636,11 +1659,11 @@ function loadDetail(id) {
       loadVersions(d.id)
       loadInstalled()
       loadBundledSkills(d.name)
-      credState.value.declared = parseManifestCreds(manifestObj(d)).map(function (f) {
+      credState.value.declared = parseManifestCreds(authoritativeManifest(d)).map(function (f) {
         return { key: f.key, label: f.label, required: f.required, inject: f.inject, value: '', dirty: false, show: false }
       })
       loadCreds(d.name)
-      paramState.value.rows = parseManifestParams(manifestObj(d))
+      paramState.value.rows = parseManifestParams(authoritativeManifest(d))
       loadParams(d.name)
     })
     .catch(function (e) {
@@ -1729,11 +1752,13 @@ function loadInstalled() {
     })
 }
 
-// 安装入口（Issue #5509：先选「装到 仓库/个人」再提交 manifest）
+// 安装入口（Issue #5509：选「装到仓库」后提交 manifest）
+// 430bbf573 起弹窗仅剩 repo 一档：缺省必须与选项一致，否则原生 select 显示空白
+// 且隐形装到个人档。
 function openInstall(p) {
   if (!p) return
   installTarget.value = p
-  installForm.value = { scope: tab.value === 'repo' ? 'repo' : 'user' }
+  installForm.value = { scope: 'repo' }
   showInstall.value = true
 }
 
@@ -1746,7 +1771,9 @@ function doInstallConfirm() {
   }
   let manifest
   try {
-    manifest = JSON.parse(p.manifest || '{}') || {}
+    // #5430：优先 A1 原文（plugin_json）——B1 投影不含 credentials/commands，
+    // 装出去会丢凭据与命令面；仅旧包无 A1 时回落 B1 manifest。
+    manifest = JSON.parse(p.plugin_json || p.manifest || '{}') || {}
   } catch (e) {
     manifest = {}
   }
@@ -1917,8 +1944,8 @@ function defaultUploadForm(scope) {
 }
 
 function openUpload() {
-  const scope = tab.value === 'repo' ? 'repo' : 'user'
-  uploadForm.value = defaultUploadForm(scope)
+  // 上传入口仅在 repo 页签出现（430bbf573 移除 user 档后），scope 锁定 repo。
+  uploadForm.value = defaultUploadForm('repo')
   uploadErrors.value = []
   uploadPct.value = 0
   uploadDone.value = false
@@ -2073,7 +2100,7 @@ function openWizard() {
   wizardSelectedCommands.value = []
   wizardForm.value = { name: '', displayName: '', category: 'other', description: '' }
   wizardUpload.value = {
-    scope: tab.value === 'repo' ? 'repo' : 'user',
+    scope: 'repo',
     categoryId: '0',
   }
 }
@@ -2225,6 +2252,51 @@ function wizardUploadPackage(file, filename) {
       wizardPct.value = 0
       if (pushWizardError(e)) return
       G.app.showToast((e && e.message) || tp('wizard.toast_upload_failed'))
+    })
+}
+
+// Issue #5515：按插件名深链。搜索契约先精确命中 name/display_name；
+// 命中后打开详情整页，并清理 hash 参数避免刷新重复打开。
+let deepLinkDone = false
+function normalizeDeepLinkName(raw) {
+  if (raw === undefined || raw === null) return ''
+  const name = String(raw).trim()
+  if (!name || name === 'undefined' || name === 'null') return ''
+  return name
+}
+function cleanDeepLinkHash() {
+  try {
+    if (G.window.history && G.window.history.replaceState) {
+      G.window.history.replaceState(
+        { view: 'plugins', param: null, repo: currentRepo.value || null },
+        '',
+        '#plugins'
+      )
+    }
+  } catch (e) {
+    /* replaceState 在隐私模式等场景可能抛错，忽略 */
+  }
+}
+function openInitialPlugin() {
+  const name = normalizeDeepLinkName(props.initialPluginName)
+  if (!name || deepLinkDone) return
+  deepLinkDone = true
+  G.API.get('/plugins/search?q=' + encodeURIComponent(name))
+    .then(function (d) {
+      const rows = (d && d.plugins) || []
+      const hit = rows.filter(function (p) {
+        const pn = p && p.name ? String(p.name) : ''
+        return pn === name || pn.split('/').pop() === name
+      })[0]
+      if (!hit) {
+        G.app.showToast(tp('deeplink_not_found'))
+        return
+      }
+      openDetail(hit.plugin_id || hit.id)
+      cleanDeepLinkHash()
+    })
+    .catch(function () {
+      G.app.showToast(tp('deeplink_not_found'))
     })
 }
 
