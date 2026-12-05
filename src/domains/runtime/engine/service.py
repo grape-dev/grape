@@ -1346,6 +1346,14 @@ def _claim_capacity_gate(cursor, runtime_id: int) -> bool:
     blocked, detail, provider_id = _engine_claim_capacity_state(cursor, runtime_id)
     if not blocked:
         return False
+    # Issue #5400：容量满的窗口里任务根本进不到候选认领（闸在前），长排队信号
+    # （>900s）必须由闸侧主动打点，否则「排队 >900s」在这类窗口永远观测不到。
+    # 只告警不判死：不动任务状态，任务继续留在池中。
+    try:
+        from src.domains.runtime.engine import sandbox_queue as _sq
+        _sq.note_blocked_queue_long(cursor, runtime_id)
+    except Exception as _lq:
+        log.warning(f"claim capacity gate: queued-long check failed for runtime {runtime_id}: {_lq}")
     try:
         _reason = _claim_reject_reason("", 0, True, True, sandbox_capacity_full=True)
         from src.kernel.claim_metrics import record_rejected as _rec_rej
@@ -1359,6 +1367,16 @@ def _claim_capacity_gate(cursor, runtime_id: int) -> bool:
     except Exception as _e:  # noqa: BLE001 - 计数/日志失败不影响「不认领」结论
         log.warning(f"claim capacity gate metric failed for runtime {runtime_id}: {_e}")
     return True
+
+
+def _claim_park_fragment(cursor, alias: str = "") -> tuple[str, tuple]:
+    """Issue #5400：认领候选的「容量预检停放」过滤片段（列缺失/异常 → 空片段）。"""
+    try:
+        from src.domains.runtime.engine import sandbox_queue as _sq_park
+        return _sq_park.claim_park_filter(cursor, alias=alias)
+    except Exception as _e:  # noqa: BLE001 - 过滤能力不可用时保持旧行为（fail-open）
+        log.debug(f"claim park filter unavailable: {_e}")
+        return "", ()
 
 
 def _pool_filter_allows_uid(c, task_id: str, runtime_id: int) -> bool:
@@ -3211,6 +3229,9 @@ def claim(runtime_id, expected_task_id=None, expected_event_seq=None, determinis
                 # 本段之前可能已有兜底回收写入 → 显式提交（与既有「无候选」分支同口径）
                 _rt_db.commit()
                 return None
+            # Issue #5400：容量预检停放未到期的任务不参与 FIFO 认领（退避不占认领线程）。
+            # bound claim（expected_task_id）是许可链对号入座，不走该过滤。
+            _pk_sql, _pk_param = _claim_park_fragment(c)
             if expected_task_id is not None:
                 # Issue #520 bound claim：expected 身份在 db_lock 临界区内原子校验。
                 # 候选骨架与 FIFO 完全一致（定向 runtime_id / 共享池 / 串行槽 / queued）
@@ -3250,12 +3271,13 @@ def claim(runtime_id, expected_task_id=None, expected_event_seq=None, determinis
                 #
                 # 插件模式：广播任务只能走 claim_by_tag（标签匹配），legacy claim 不认领广播任务，
                 # 避免标签不匹配的机器通过兜底渠道抢到任务。
+                # Issue #5400：容量预检停放未到期的任务不参与认领（退避不占认领线程）。
                 c.execute(f"""
                     SELECT id FROM agent_tasks
                     WHERE runtime_id=? AND status='queued'
-                      AND {_session_serial_guard_sql('agent_tasks', 'a2')}
+                      AND {_session_serial_guard_sql('agent_tasks', 'a2')}{_pk_sql}
                     ORDER BY created_at ASC LIMIT 1
-                """, (runtime_id,))
+                """, (runtime_id, *_pk_param))
                 row = c.fetchone()
             if not row:
                 _is_plugin = False
@@ -3268,9 +3290,9 @@ def claim(runtime_id, expected_task_id=None, expected_event_seq=None, determinis
                     c.execute(f"""
                         SELECT id FROM agent_tasks
                         WHERE {_pool_where_claim} AND status='queued'
-                          AND {_session_serial_guard_sql('agent_tasks', 'a2')}
+                          AND {_session_serial_guard_sql('agent_tasks', 'a2')}{_pk_sql}
                         ORDER BY created_at ASC LIMIT 1
-                    """)
+                    """, (*_pk_param,))
                     row = c.fetchone()
             if not row:
                 _rt_db.commit()
@@ -3344,9 +3366,9 @@ def claim(runtime_id, expected_task_id=None, expected_event_seq=None, determinis
                     f"SELECT id FROM agent_tasks "
                     f"WHERE runtime_id=? AND status='queued' "
                     f"AND id NOT IN ({_tried_str}) "
-                    f"AND {_session_serial_guard_sql('agent_tasks', 'a2')} "
+                    f"AND {_session_serial_guard_sql('agent_tasks', 'a2')}{_pk_sql} "
                     f"ORDER BY created_at ASC LIMIT 1",
-                    (runtime_id,)
+                    (runtime_id, *_pk_param)
                 )
                 row = c.fetchone()
                 if not row:
@@ -3362,8 +3384,9 @@ def claim(runtime_id, expected_task_id=None, expected_event_seq=None, determinis
                             f"SELECT id FROM agent_tasks "
                             f"WHERE {_pool_where_claim} AND status='queued' "
                             f"AND id NOT IN ({_tried_str}) "
-                            f"AND {_session_serial_guard_sql('agent_tasks', 'a2')} "
-                            f"ORDER BY created_at ASC LIMIT 1"
+                            f"AND {_session_serial_guard_sql('agent_tasks', 'a2')}{_pk_sql} "
+                            f"ORDER BY created_at ASC LIMIT 1",
+                            (*_pk_param,)
                         )
                         row = c.fetchone()
                     if not row:
@@ -3989,6 +4012,13 @@ def _claim_candidates_fifo(cursor, tag: str, scope: str, owner_id: str, owner_na
             uid = _mgmt_public_uid.account_id_by_username_ci_any(owner_name, cursor=cursor) or 0
         params.append(uid)
         where += " AND t.user_id=?"
+    # Issue #5400：容量预检回池退避——停放未到期的任务不参与本轮候选枚举
+    # （必须在 SQL/枚举阶段过滤：停在队首的任务若留在候选窗口里，会反复占掉
+    # _CLAIM_CANDIDATE_LIMIT 名额，把后面可认领的任务挤到窗口外）。
+    from src.domains.runtime.engine import sandbox_queue as _sq_park
+    _pk_sql, _pk_param = _sq_park.claim_park_filter(cursor, alias="t")
+    where += _pk_sql
+    _where_params = tuple(params) + tuple(_pk_param)
     # 活跃会话快照只取一次（后续分页共用）；正确性由锁内 _session_serial_holder 复核兜底。
     cursor.execute("SELECT issue_session_id, agent_session_id FROM agent_tasks "
                    "WHERE status IN ('dispatched','running')")
@@ -4006,7 +4036,7 @@ def _claim_candidates_fifo(cursor, tag: str, scope: str, owner_id: str, owner_na
             f"SELECT t.id, t.issue_session_id, t.agent_session_id FROM agent_tasks t "
             f"WHERE {where} ORDER BY t.created_at ASC, t.id ASC "
             f"LIMIT {_CLAIM_CANDIDATE_SCAN_LIMIT} OFFSET {_offset}",
-            tuple(params))
+            _where_params)
         queued = cursor.fetchall() or []
         if not queued:
             break
@@ -4397,6 +4427,9 @@ def claim_by_tag(tag: str, runtime_id: int, expected_task_id=None, expected_even
             # 本轮不认领，任务停留 queued 且 runtime_id 保持 0，由池内其它引擎认领；
             # 拒绝原因并进 claim_metrics（reason=sandbox_capacity）+ 每窗口 1 条 WARNING。
             if _claim_capacity_gate(c, runtime_id):
+                # Issue #5400：闸内可能写了长排队告警幂等标记 → 显式提交，避免随
+                # 早退丢失（与 claim() 容量闸分支同口径）。
+                _rt_db.commit()
                 return None
 
             # 3. 候选解析（2026-11-30：枚举已在锁外完成，锁内只做身份/守卫/原子 UPDATE）
@@ -5910,6 +5943,17 @@ def update_task_status(task_id, status, **kw):
         # 槽位释放（agent-cluster-design.md §4.2.1）：非终态 → 终态（含 timeout_failed），且任务已绑定引擎 → busy_slots-1
         if status in TASK_TERMINAL_STATUSES and row[1] and row[1] > 0:
             release_busy_slot(row[1], cursor=c)
+            # Issue #5400：槽位释放 → 唤醒 created_at 最早的停放排队任务（≤60s 内可被
+            # 下一次认领轮询拿到）。只在云引擎 + 有停放任务时落库，其余 no-op。
+            try:
+                from src.domains.runtime.engine import sandbox_queue as _sq_wake
+                _woken = _sq_wake.wake_earliest_queued(c, int(row[1]))
+                if _woken:
+                    log.info(f"update_task_status: terminal release on runtime={row[1]}, "
+                             f"woke earliest queued task {_woken} (Issue #5400)")
+            except Exception as _we:
+                log.warning(f"update_task_status: wake earliest queued failed for "
+                            f"runtime {row[1]}: {_we}")
         # Issue #4346（复审 Critical）：终态是「认领收口」的唯一必经点——任何终态
         # （completed / failed / cancelled / timeout_failed）都必须结算 session 半开
         # 占位。旧实现只在 completed（note_session_success）与 session 类失败
@@ -6023,6 +6067,12 @@ def update_task_status(task_id, status, **kw):
 
 _SKIP_TAKEOVER_ABORT_ON_CANCEL = ContextVar("skip_takeover_abort_on_cancel", default=False)
 
+#: Issue #5400：回队守卫标记（auto-fix 侧按这两个 code 任一未过期即跳过 queued→running 翻转）。
+#: ``RECENT_FORCE_REQUEUE`` 只由真实 force-requeue 写入；容量预检排队写 ``RECENT_QUEUE_REQUEUE``。
+QUEUE_REQUEUE_CODE = "RECENT_QUEUE_REQUEUE"
+FORCE_REQUEUE_CODE = "RECENT_FORCE_REQUEUE"
+_REQUEUE_GUARD_CODES = (FORCE_REQUEUE_CODE, QUEUE_REQUEUE_CODE)
+
 
 def cancel_task(task_id):
     update_task_status(task_id, "cancelled")
@@ -6041,7 +6091,8 @@ def cancel_task(task_id):
 
 def requeue_task(task_id, force: bool = False, expect_started_at: str | None = None,
                  resume_prompt: str | None = None,
-                 resume_session_id: str | None = None):
+                 resume_session_id: str | None = None,
+                 queue_wait: str = ""):
     """将 dispatched/running 任务重置回 queued（客户端并发冲突跳过时回滚，避免任务悬空卡死）。
 
     见 seq#622 教训：客户端 _run_loop 因并发槽冲突 skip 任务后，服务端任务仍停留 dispatched，
@@ -6051,6 +6102,15 @@ def requeue_task(task_id, force: bool = False, expect_started_at: str | None = N
     「任务仍在产出、回炉会打断活着的执行」；预检超限时 worker 尚未建箱、刚写的只有
     自己的 claim/预检日志，守卫会误拒回队（recycled=False）导致任务悬在 running。
     force 同时把 created_at 推到队尾，避免同一任务被立即重认领形成热循环。
+
+    `queue_wait`（Issue #5400）：容量预检排队路径的原因码（如 ``sandbox_capacity_queue``）。
+    该路径是「任务没跑过、只是没抢到 provider 槽位」，与真实 force-requeue（人工/重派）
+    语义不同，故：
+    - **不改写 created_at**——改写到队尾会让后建任务插队（#5400 现场失败形态），
+      FIFO/唤醒序一律按任务原始 ``created_at``；
+    - 不写 ``RECENT_FORCE_REQUEUE``（该标记只用于真实 force-requeue），改写
+      ``RECENT_QUEUE_REQUEUE``（auto-fix 守卫同样识别，窗口语义不变）；
+    - 记连续 throttle 次数，≥3 次进入停放退避（``sandbox_queue``），停止密集 claim。
 
     `expect_started_at`（Issue #4449 审查 Required-1）：代次乐观条件（= worker
     run_token = 认领时刻 `started_at`）。`client.requeue` 带 retries=4，响应丢失后的
@@ -6063,6 +6123,7 @@ def requeue_task(task_id, force: bool = False, expect_started_at: str | None = N
     原任务重跑；同事务写死后，claim 只能看到已换好的 guidance。同时复位
     stream_ended/self_reported，让续跑轮按「新执行」重新自报与定案。
     """
+    _queue_wait = str(queue_wait or "").strip()
     with db_lock:
         c = _rt_db.cursor()
         # 释放槽位（根因2修复）：requeue 前先查 runtime_id，requeue 后 busy_slots-1
@@ -6098,10 +6159,18 @@ def requeue_task(task_id, force: bool = False, expect_started_at: str | None = N
                 _resume_param_list.append(resume_session_id)
             _resume_param = tuple(_resume_param_list)
         if force:
-            c.execute(f"UPDATE agent_tasks SET status='queued', started_at=NULL, created_at=?"
-                      + _qbs_sql + _resume_sql + f" WHERE {_where}",
-                      (datetime.now(timezone.utc).isoformat(), *_qbs_param,
-                       *_resume_param, *_params))
+            if _queue_wait:
+                # Issue #5400：排队回池保留原始 created_at（FIFO/唤醒序），900s 硬窗口
+                # 基线由 serial_wait_since（_qbs_sql）刷新，不再借用 created_at。
+                # 续跑载荷（resume_prompt/session_id，#2979）与回队同事务，排队路径同样保留。
+                c.execute("UPDATE agent_tasks SET status='queued', started_at=NULL"
+                          + _qbs_sql + _resume_sql + f" WHERE {_where}",
+                          (*_qbs_param, *_resume_param, *_params))
+            else:
+                c.execute(f"UPDATE agent_tasks SET status='queued', started_at=NULL, created_at=?"
+                          + _qbs_sql + _resume_sql + f" WHERE {_where}",
+                          (datetime.now(timezone.utc).isoformat(), *_qbs_param,
+                           *_resume_param, *_params))
         else:
             c.execute(f"UPDATE agent_tasks SET status='queued', started_at=NULL"
                       + _qbs_sql + _resume_sql + f" WHERE {_where}",
@@ -6126,7 +6195,23 @@ def requeue_task(task_id, force: bool = False, expect_started_at: str | None = N
         # （旧序实测 27ms 间隔），无守卫时翻转不写 started_at → claim 永不重认领 →
         # 永久僵尸（<task_id redacted> 现场）。过期条目由既有 errors 裁剪（kept[-5:]）与
         # auto-fix 侧 TTL 判断惰性失效，不新增定时任务。
-        if ret and force:
+        # Issue #5400：容量预检排队不是「真实 force-requeue」——改落
+        # RECENT_QUEUE_REQUEUE（auto-fix 守卫同样识别），并记连续 throttle 退避。
+        if ret and _queue_wait:
+            try:
+                _mark_requeue_guard(c, task_id, code=QUEUE_REQUEUE_CODE, reason=_queue_wait)
+            except Exception as _ge:
+                log.warning(f"requeue_task: mark queue guard failed for {task_id}: {_ge}")
+            try:
+                from src.domains.runtime.engine import sandbox_queue as _sq
+                _thr = _sq.record_capacity_throttle(task_id, cursor=c)
+                if _thr.get("parked"):
+                    log.info(f"requeue_task: task {task_id} parked after "
+                             f"{_thr.get('streak')} consecutive capacity throttles "
+                             f"(until {_thr.get('parked_until')})")
+            except Exception as _se:
+                log.warning(f"requeue_task: queue throttle bookkeeping failed for {task_id}: {_se}")
+        elif ret and force:
             try:
                 # 续跑同批（#5425）：续跑轮 prompt 是 guidance，不是被队列消息；
                 # RECENT_FORCE_REQUEUE 保护窗口仍适用（拦旧会话端到端「queued+消息翻 running」）。
@@ -6137,9 +6222,12 @@ def requeue_task(task_id, force: bool = False, expect_started_at: str | None = N
         return ret
 
 
-def _mark_requeue_guard(cursor, task_id: str) -> None:
-    """errors JSON 里落 RECENT_FORCE_REQUEUE 标记（带 until 时间戳，60s TTL）。
+def _mark_requeue_guard(cursor, task_id: str, code: str = "RECENT_FORCE_REQUEUE",
+                        reason: str = "") -> None:
+    """errors JSON 里落回队守卫标记（带 until 时间戳，60s TTL）。
 
+    `code`：真实 force-requeue = ``RECENT_FORCE_REQUEUE``（Issue #4449）；容量预检
+    排队 = ``RECENT_QUEUE_REQUEUE``（Issue #5400，语义区分，auto-fix 守卫两者都识别）。
     60s 保护窗口 <undecided: 需回队后滞后消息批间隔分布测量定 TTL>。
     """
     # QA R2 CS1-14：parse_task_errors 与 _prune_task_errors 收敛到同一模块
@@ -6149,12 +6237,15 @@ def _mark_requeue_guard(cursor, task_id: str) -> None:
     row = c.execute("SELECT errors FROM agent_tasks WHERE id=?", (task_id,)).fetchone()
     entries = parse_task_errors(row[0] if row else None)
     kept = [e for e in entries
-            if not (isinstance(e, dict) and e.get("error_code") == "RECENT_FORCE_REQUEUE")]
-    kept.append({
-        "error_code": "RECENT_FORCE_REQUEUE",
+            if not (isinstance(e, dict) and e.get("error_code") == code)]
+    entry = {
+        "error_code": code,
         "until": (datetime.now(timezone.utc) + timedelta(seconds=max(1, int(os.environ.get("GRAPE_FORCE_REQUEUE_GUARD_S", "60"))))).isoformat(),
         "marked_at": datetime.now(timezone.utc).isoformat(),
-    })
+    }
+    if reason:
+        entry["reason"] = reason
+    kept.append(entry)
     # QA #2979 CS1-11/CS1-14/CS2-01：保活裁剪收敛到 _prune_task_errors 单一实现
     # （pin 集合引用 handoff_guard.HANDOFF_CARRY_CODES，不再三处各写一份字面量/魔法数字）。
     c.execute("UPDATE agent_tasks SET errors=? WHERE id=?",
@@ -6162,14 +6253,18 @@ def _mark_requeue_guard(cursor, task_id: str) -> None:
 
 
 def recently_force_requeued(task_id: str) -> bool:
-    """任务是否处于 force 回队后的保护窗口内（auto-fix 据此跳过翻转）。"""
+    """任务是否处于回队后的保护窗口内（auto-fix 据此跳过翻转）。
+
+    Issue #5400：同时识别 ``RECENT_FORCE_REQUEUE``（真实 force-requeue）与
+    ``RECENT_QUEUE_REQUEUE``（容量预检排队）——守卫窗口不再依赖单一标记。
+    """
     from src.domains.runtime.engine.sandbox_setup_retry import parse_task_errors
     try:
         with db_lock:
             c = _rt_db.cursor()
             row = c.execute("SELECT errors FROM agent_tasks WHERE id=?", (task_id,)).fetchone()
         for e in parse_task_errors(row[0] if row else None):
-            if (isinstance(e, dict) and e.get("error_code") == "RECENT_FORCE_REQUEUE"):
+            if (isinstance(e, dict) and e.get("error_code") in _REQUEUE_GUARD_CODES):
                 try:
                     until = datetime.fromisoformat(str(e.get("until") or ""))
                 except (TypeError, ValueError):

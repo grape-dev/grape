@@ -1097,15 +1097,24 @@ async def _cloud_execute_task(client, task, engine_name: str = ""):
                 # started_at）→ claim 永不重认领 → 永久僵尸（<task_id redacted> 现场）。
                 # 先发日志：auto-fix 翻转时任务本就 running（语义无害），requeue
                 # 之后 worker 不再对本任务发任何消息。
+                # Issue #5400：带 attempt 维度（第几次排队尝试）——「1 个任务被拒 46 次」
+                # 与「46 个任务各被拒 1 次」可区分；attempt 由服务端连续 throttle 计数下发。
+                from src.domains.runtime.engine.sandbox_queue import (
+                    QUEUE_REASON as _QUEUE_REASON, queue_attempt_of as _queue_attempt_of)
                 await _log("sandbox_setup_metric", build_metric_line(
                     "sandbox_setup_precheck_queued", "provider_capacity",
-                    _ctx.sandbox_provider or "", task_id=tid))
+                    _ctx.sandbox_provider or "", task_id=tid,
+                    attempt=_queue_attempt_of(task)))
                 # Issue #4449：容量预检超限 = 排队，不是任务失败。requeue_task 的
                 # #1071 活跃度守卫会拒收「刚写过 task_messages」的 running 任务（建箱前
                 # claim/sandbox_prepare 日志刚写过），必须 force 才真正回队；不 force
                 # 时 recycled=False，任务会悬在 running 直到僵尸回收。
+                # Issue #5400：queue_wait 标明「排队」语义 → 服务端保留 created_at
+                # （FIFO/唤醒序，杜绝后建任务插队）、不写 RECENT_FORCE_REQUEUE、
+                # 记连续 throttle 并在 ≥3 次后停放退避。
                 _rq = await client.requeue(tid, force=True,
-                                          run_token=str(task.get("started_at") or ""))
+                                          run_token=str(task.get("started_at") or ""),
+                                          queue_wait=_QUEUE_REASON)
                 _requeued = isinstance(_rq, dict) and bool(_rq.get("recycled"))
                 if _requeued:
                     # 已回队：本协程不得再上报 failed（否则守卫拒收后任务同时被标 failed）

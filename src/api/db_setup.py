@@ -14317,6 +14317,27 @@ register_migration(
     post_check=_post_chat_plugins_columns,
 )
 
+# ===== Issue #5400：agent_tasks 容量预检排队闭环三列（202612020003）=====
+# 回池/退避/唤醒闭环的状态载体：queue_throttle_streak（连续 throttle 计数）、
+# queue_parked_until（停放截止，认领候选 SQL 过滤）、queue_long_alerted_at（长排队
+# 告警幂等键）。新装库由 runtime/schema_ddl._AGENT_TASKS_DDL 直接带列；存量库靠本条
+# 登记式迁移补列，post_check 断言三列在位后才盖章（Issue #3648 口径）。
+# 版本号 202612020003：取号前已 fetch 基线 dev-zj-sandbox 并 grep 已占用号，尖端末号
+# 202612020002，按 AGENTS.md §7 / #3759 口径顺延一个空闲号（同号会被台账判「已执行」
+# 而永久跳过、DDL 永不执行）。
+from src.domains.runtime.migrations.sandbox_queue_state_columns import (  # noqa: E402
+    add_sandbox_queue_state_columns as _fn_sandbox_queue_state_columns,
+    verify_sandbox_queue_state_columns as _post_sandbox_queue_state_columns,
+)
+register_migration(
+    version="202612020003",
+    name="issue5400-sandbox-queue-state-columns",
+    kind="safe",
+    domains=("runtime",),
+    fn=_fn_sandbox_queue_state_columns,
+    post_check=_post_sandbox_queue_state_columns,
+)
+
 # ===== Issue #5978：agent_tasks.pool_explicit（显式引擎集合标记，202612040002）=====
 # 派发侧把「场景/节点显式圈定的引擎实例集合」与「无约束广播」显式区分：explicit=1
 # 的任务在 broadcast_enabled=0 时仍可被集合内引擎认领；0=广播/自动选择，保持 #5326。

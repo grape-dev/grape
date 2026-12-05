@@ -1071,3 +1071,10 @@ jobs:
                             tests/runtime/test_issue_4888_sandbox_resource.py \
                             tests/runtime/test_issue_4846_no_progress_attribution.py \
                             tests/insight/test_issue_4888_provider_org_scoping.py
+      - name: "Sandbox capacity precheck queue loop (issue #5400, PR #2885)"
+        # PR #2885（QA 复审 F2 / REQ-D15）：本单新增的回池+退避+唤醒闭环套件此前只在
+        # 本地跑，lint.yml 为显式文件清单式 pytest，无本文件入口——停放梯度、
+        # 唤醒同源复位（列 + errors 条目）、长排队只告警不判死任一回归都会静默。
+        # F1 修复（唤醒后仅 1 次 throttle 不得再停放）的回归用例即在本文件内。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_5400_sandbox_queue_loop.py

@@ -36163,6 +36163,11 @@
             "type": "string",
             "title": "Run Token",
             "default": ""
+          },
+          "queue_wait": {
+            "type": "string",
+            "title": "Queue Wait",
+            "default": ""
           }
         },
         "type": "object",

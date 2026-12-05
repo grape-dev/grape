@@ -1049,6 +1049,10 @@ class RequeueBody(BaseModel):
     """
     force: bool = False
     run_token: str = ""
+    #: Issue #5400：容量预检排队原因码（``sandbox_capacity_queue``）。非空 → 服务端按
+    #: 「排队回池」处理：保留 created_at（FIFO/唤醒序）、不写 RECENT_FORCE_REQUEUE、
+    #: 记连续 throttle 并在 ≥3 次后停放退避。
+    queue_wait: str = ""
 
 
 # ===== 认证中间件 =====
@@ -3147,7 +3151,8 @@ def runtime_task_requeue(task_id: str, body: RequeueBody = RequeueBody(),
     if not task:
         raise HTTPException(status_code=404, detail={"code": 404, "message": "task not found"})
     ok = service.requeue_task(task_id, force=bool(body.force),
-                              expect_started_at=body.run_token or None)
+                              expect_started_at=body.run_token or None,
+                              queue_wait=str(body.queue_wait or ""))
     return {"status": "requeued", "recycled": ok}
 
 
