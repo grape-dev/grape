@@ -1,4 +1,4 @@
-"""期望插件列 + 缺件安装队列表（迁移 202612040001，Issue #5490）。
+"""期望插件列 + 缺件安装队列表（迁移 202612040007，Issue #5490；dev 合并改号：001 已被 dev 盖章给 issue5462）。
 
 背景：
 - `agent_runtimes.desired_plugins` 此前只由 202611200006 补列、未进 schema_ddl
@@ -42,7 +42,7 @@ _QUEUE_COLUMN_DDL = {
     "updated_at": "TEXT DEFAULT ''",
 }
 
-VERSION = "202612040001"
+VERSION = "202612040007"
 
 
 def _ensure_queue_indexes(c) -> None:

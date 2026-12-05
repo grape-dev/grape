@@ -314,3 +314,52 @@ class TestMigrationIdempotent:
                 "SELECT scope, owner_id FROM grape_t_plugin_registry WHERE name=?",
                 (PREFIX + "mig-row",)).fetchone() == ("org", "")
         assert before == after
+
+
+# ── CS3-01（PR #3058 第 1 轮 Critical）：可见性过滤读取失败 → fail-closed ────
+
+class TestVisibilityFiltersFailClosed:
+    """过滤名单读取异常时：disabled/hidden 返回 None（≠空集），B5/自报来源弃用。"""
+
+    def test_read_filters_return_none_on_db_error(self, monkeypatch):
+        """查询异常 → None（与「确认无」空集可区分）。"""
+        from src.domains.runtime.engine import plugin_state
+
+        def _boom(*a, **k):
+            raise RuntimeError("db down")
+
+        monkeypatch.setattr(plugin_state, "_visibility_sql", _boom)
+        assert plugin_state._read_disabled_plugin_names(REPO_A, "u1") is None
+        assert plugin_state._hidden_plugin_names(REPO_A, "u1") is None
+
+    def test_installed_skips_unfiltered_sources_when_filters_down(self, monkeypatch):
+        """filters 不可用 → B5 物化表不再被采用（即便有行），走注册表兜底。"""
+        from src.domains.runtime.engine import plugin_state
+
+        # 造一个会被 B5 来源命中的物化行
+        with db_lock:
+            c = db.cursor()
+            c.execute("CREATE TABLE IF NOT EXISTS installed_plugins ("
+                      "id INTEGER PRIMARY KEY AUTOINCREMENT, repo_key TEXT DEFAULT '', "
+                      "runtime_id INTEGER DEFAULT 0, name TEXT NOT NULL, version TEXT DEFAULT '', "
+                      "display_name TEXT DEFAULT '', description TEXT DEFAULT '')")
+            c.execute("DELETE FROM installed_plugins WHERE name=?", (PREFIX + "b5-row",))
+            c.execute("INSERT INTO installed_plugins (repo_key, name) VALUES (?, ?)",
+                      (REPO_A, PREFIX + "b5-row"))
+            db.commit()
+        try:
+            base = plugin_state.get_installed_plugins(REPO_A, 0, "u1")
+            assert PREFIX + "b5-row" in [p["name"] for p in base]  # 正常态 B5 命中
+
+            def _boom(*a, **k):
+                raise RuntimeError("db down")
+            monkeypatch.setattr(plugin_state, "_visibility_sql", _boom)
+            out = plugin_state.get_installed_plugins(REPO_A, 0, "u1")
+            # 过滤不可用 → B5 弃用，注册表兜底（registry 无此名 → 不出现）
+            names = [p["name"] for p in out]
+            assert PREFIX + "b5-row" not in names, names
+        finally:
+            with db_lock:
+                db.cursor().execute("DELETE FROM installed_plugins WHERE name=?",
+                                    (PREFIX + "b5-row",))
+                db.commit()

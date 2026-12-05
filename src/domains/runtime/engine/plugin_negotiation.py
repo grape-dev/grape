@@ -133,7 +133,7 @@ def _enqueue_unified_queue(request: dict, repo_key: str = "", agent_type: str = 
       runtime_id 必须入去重键：#5490 面板按 runtime_id 读队列，同仓库不同引擎各自
       排队才不会互相吞掉（否则 runtime B 的请求 deduped 且无任何排队反馈）。
     - 表未就绪/写库异常 → {"ok": False}，由调用方继续降级。
-    - 队列归属 runtime 域（迁移 202612040001 建表），读写统一走
+    - 队列归属 runtime 域（迁移 202612040007 建表），读写统一走
       `db_pair("runtime")`，保证 mgmt 路由/worker 进程都落到 owner 库。
     """
     queued, deduped = [], []

@@ -33,9 +33,12 @@
   「启用」恢复跨进程最长受 TTL（60s）窗口约束。
 """
 import json
+import logging
 import time
 
 from src.kernel.plugin_scope import visibility_sql as _visibility_sql
+
+log = logging.getLogger(__name__)
 
 # 归一化条目上限（防 Prompt 膨胀，Spec Risks：能力清单条目设上限）
 PLUGIN_LIST_MAX = 20
@@ -165,11 +168,14 @@ def _read_registry_plugins(repo_key: str = "", user_id: str = "") -> list:
         return []
 
 
-def _read_disabled_plugin_names(repo_key: str = "", user_id: str = "") -> set:
+def _read_disabled_plugin_names(repo_key: str = "", user_id: str = "") -> set | None:
     """读取当前 context 可见的被停用插件名（Issue #5490 / #5509）。
 
     只按可见归属行取 disabled：同一名字的个人停用不应影响他人/本仓的 org 行。
-    读取失败 → 空集（降级先行，不阻塞任务下发）。
+    CS3-01（PR #3058 双轨第 1 轮 Critical）：读取失败返回 **None**（不是空集）——
+    调用方据此把 B5/自报等未过滤来源整体降级，只保留注册表（自带
+    visibility_sql 过滤）兜底，防止停用名单失效让 disabled 插件重新进入能力链。
+    「确认无停用」仍返回空集，与失败可区分。
     """
     try:
         from src.kernel.session_manager import db
@@ -179,14 +185,19 @@ def _read_disabled_plugin_names(repo_key: str = "", user_id: str = "") -> set:
             f"SELECT name FROM grape_t_plugin_registry WHERE status='disabled' AND {visible}",
             tuple(params)).fetchall()
         return {r[0] for r in rows if r and r[0]}
-    except Exception:
-        return set()
+    except Exception as _e:  # noqa: BLE001 - 失败不抛，但必须与「无停用」可区分
+        log.warning(f"plugin_state: disabled-names read failed (repo={repo_key or '-'}): {_e}")
+        return None
 
 
-def _hidden_plugin_names(repo_key: str = "", user_id: str = "") -> set:
+def _hidden_plugin_names(repo_key: str = "", user_id: str = "") -> set | None:
     """当前 context 不可见的 user/repo 安装名（防止 B5/自报跨用户串味）。
 
     同名存在任一可见行时不隐藏；org 行始终可见。
+    CS3-01（PR #3058 双轨第 1 轮 Critical）：读取失败返回 **None**——调用方据此
+    放弃 B5/自报（未过滤）来源，只保留注册表兜底；返回空集 = 确认无隐藏，
+    与失败可区分。否则 user/repo 档不可见名单失效，其他用户/仓库的插件名
+    会被注入当前任务 prompt（跨用户串味）。
     """
     try:
         from src.kernel.session_manager import db
@@ -201,8 +212,9 @@ def _hidden_plugin_names(repo_key: str = "", user_id: str = "") -> set:
             f"  WHERE v.name=r.name AND {visible})",
             (*params, *params)).fetchall()
         return {r[0] for r in rows if r and r[0]}
-    except Exception:
-        return set()
+    except Exception as _e:  # noqa: BLE001 - 失败不抛，但必须与「无隐藏」可区分
+        log.warning(f"plugin_state: hidden-names read failed (repo={repo_key or '-'}): {_e}")
+        return None
 
 
 def missing_plugin_names(names, repo_key: str = "") -> list:
@@ -241,38 +253,47 @@ def get_installed_plugins(repo_key: str = "", runtime_id: int = 0,
     user_id = _resolve_user_id(user_id)
     disabled = _read_disabled_plugin_names(repo_key, user_id)
     hidden = _hidden_plugin_names(repo_key, user_id)
+    # CS3-01（PR #3058 第 1 轮 Critical）：过滤名单读取失败（None）→ B5/自报来源
+    # 不做可见性过滤，直接弃用；只保留注册表兜底（SQL 自带 visibility 过滤）。
+    # 旧形态 fail-open（空集放行全部）会让 disabled 复活 + 跨用户串味。
+    filters_ok = disabled is not None and hidden is not None
+    if not filters_ok:
+        log.warning("plugin_state: visibility filters unavailable -> registry-only "
+                    f"source (repo={repo_key or '-'}, user={user_id or '-'})")
 
     def _drop_disabled(items):
         return [x for x in items
                 if x and x.get("name") not in disabled and x.get("name") not in hidden]
 
     # ① B5 物化表（契约形态一）：表存在且有匹配行即采用；表存在但无行 → 继续源链
-    try:
-        from src.kernel.session_manager import db, db_lock
-        with db_lock:
-            c = db.cursor()
-            c.execute("SELECT * FROM installed_plugins LIMIT 0")
-            columns = [desc[0] for desc in c.description]
-            _where, _params = [], []
-            if repo_key:
-                _where.append("(repo_key=? OR repo_key='')")
-                _params.append(repo_key)
-            if runtime_id:
-                _where.append("runtime_id=?")
-                _params.append(runtime_id)
-            sql = "SELECT * FROM installed_plugins"
-            if _where:
-                sql += " WHERE " + " AND ".join(_where)
-            sql += " ORDER BY id LIMIT ?"
-            _params.append(PLUGIN_LIST_MAX)
-            rows = c.execute(sql, tuple(_params)).fetchall()
-        items = _drop_disabled([x for x in (_normalize_installed_row(r, columns) for r in rows) if x])
-        if items:
-            return items[:PLUGIN_LIST_MAX]
-    except Exception:
-        pass  # B5 未合入（表不存在）/ schema 漂移 → 继续下一来源
-    # ② 绑定引擎自报（#1089 挂点④ 真实契约）
-    if runtime_id and runtime_id > 0:
+    #    过滤不可用（filters_ok=False）时跳过本来源（B5 行未做可见性过滤）
+    if filters_ok:
+        try:
+            from src.kernel.session_manager import db, db_lock
+            with db_lock:
+                c = db.cursor()
+                c.execute("SELECT * FROM installed_plugins LIMIT 0")
+                columns = [desc[0] for desc in c.description]
+                _where, _params = [], []
+                if repo_key:
+                    _where.append("(repo_key=? OR repo_key='')")
+                    _params.append(repo_key)
+                if runtime_id:
+                    _where.append("runtime_id=?")
+                    _params.append(runtime_id)
+                sql = "SELECT * FROM installed_plugins"
+                if _where:
+                    sql += " WHERE " + " AND ".join(_where)
+                sql += " ORDER BY id LIMIT ?"
+                _params.append(PLUGIN_LIST_MAX)
+                rows = c.execute(sql, tuple(_params)).fetchall()
+            items = _drop_disabled([x for x in (_normalize_installed_row(r, columns) for r in rows) if x])
+            if items:
+                return items[:PLUGIN_LIST_MAX]
+        except Exception:
+            pass  # B5 未合入（表不存在）/ schema 漂移 → 继续下一来源
+    # ② 绑定引擎自报（#1089 挂点④ 真实契约；自报行未做可见性过滤 → 过滤不可用时跳过）
+    if filters_ok and runtime_id and runtime_id > 0:
         self_report = _read_self_report_plugins(runtime_id)
         # 本机直连行（credential_id=0，无 worker 心跳上报）自报恒空 → 设备级清单在
         # 同引擎类型的 worker 行上（设备目录共享，装到 worker 行对直连行同样生效）——
@@ -361,6 +382,12 @@ def collect_plugin_capabilities(repo_key: str = "", runtime_id: int = 0,
     # 的下一次任务下发即生效，不能等 TTL 到期后还在注入已停用插件。
     # 反向的「启用恢复」仍受进程内 TTL 约束（最长 _CAP_CACHE_TTL 秒），属可接受窗口。
     disabled = _read_disabled_plugin_names(repo_key, user_id)
+    # CS3-01（PR #3058 第 1 轮）：disabled 名单读取失败（None）→ 缓存/合并链整体跳过，
+    # 只走注册表单源（get_installed_plugins 内部已按 filters_ok 降级）。
+    if disabled is None:
+        log.warning("plugin_state: disabled-names unavailable -> registry-only "
+                    f"(repo={repo_key or '-'})")
+        return get_installed_plugins(repo_key, runtime_id, user_id)
     if cached and now - cached[0] < _CAP_CACHE_TTL:
         return [x for x in cached[1] if x and x.get("name") not in disabled][:PLUGIN_LIST_MAX]
     try:
