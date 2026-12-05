@@ -3921,6 +3921,33 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
         if not _source_seq and _a2a_ref_seq:
             _source_seq = int(_a2a_ref_seq)
 
+        # Issue #6072：跨段引用 seq 统一为仓库实时事件 seq（live 域）。archive
+        # 档案段序号（如 380xx）与 live events 表序号（如 173xxx）分属两个域，
+        # 不能混写进同一台账引用。这里在新增写入前把非 live 的引用归一为可解析
+        # 的 live 序号；两侧都解析不到时保留原值但标注 scope 为空并告警，绝不
+        # 静默丢弃审计线索。
+        _ref_seq_scope = ""
+        _source_seq_scope = ""
+        try:
+            from src.domains.runtime.event_store import is_live_event_seq as _is_live_seq
+            _ref_live = bool(_a2a_ref_seq) and _is_live_seq(repo_key, int(_a2a_ref_seq))
+            _src_live = bool(_source_seq) and _is_live_seq(repo_key, int(_source_seq))
+            if not _ref_live and _src_live:
+                _a2a_ref_seq = int(_source_seq)
+                _ref_live = True
+            if not _src_live and _ref_live:
+                _source_seq = int(_a2a_ref_seq)
+                _src_live = True
+            _ref_seq_scope = "live" if _ref_live else ""
+            _source_seq_scope = "live" if _src_live else ""
+            if (_a2a_ref_seq or _source_seq) and not (_ref_live or _src_live):
+                log.warning(
+                    f"A2A: cross-segment seq not in live events domain "
+                    f"(ref={_a2a_ref_seq}, source={_source_seq}, repo={repo_key}) — "
+                    f"kept for audit but marked unresolved")
+        except Exception as _seq_scope_e:
+            log.warning(f"A2A: seq domain resolve failed: {_seq_scope_e}")
+
         # Issue #4909 / #5357：Issue 生命周期派发门禁——把「任务被终止/失败」与
         # 「Issue 已关闭」拆成 task_cancelled / task_failed / issue_closed，分别回填
         # task_status / issue_state 与可执行恢复指引；禁止静默建任务（含跨流水线）。
@@ -5123,7 +5150,7 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
             _a2a_title = f"A2A: {agent_name}"
         # Issue #476：源事件 seq（触发本次交办的调用方事件；无 session 时为 0）。
 # Issue #1948 / #1973：已在派发门禁前解析，复用同一值，保证门禁排除与落库引用一致。
-        _a2a_payload = _attach_skipped_nodes(_copy_redispatch_markers({"repository": repository, "account": account, "issue_number": issue_number, "pr_number": pr_number, "context": context[:500], "source_seq": _source_seq, "is_subtask_mode": _is_subtask_mode, "parent_issue": _parent_issue, "carried_context": carried_context if (target_scene_id or carried_context) else {}, "engine_config": engine_config if (target_scene_id or engine_config) else None, "ref_seq": _a2a_ref_seq, "idempotency_key": _idem_key, "fingerprint": _fingerprint, "dispatch_fingerprint": _dispatch_fp}, payload), _skipped_nodes)
+        _a2a_payload = _attach_skipped_nodes(_copy_redispatch_markers({"repository": repository, "account": account, "issue_number": issue_number, "pr_number": pr_number, "context": context[:500], "source_seq": _source_seq, "is_subtask_mode": _is_subtask_mode, "parent_issue": _parent_issue, "carried_context": carried_context if (target_scene_id or carried_context) else {}, "engine_config": engine_config if (target_scene_id or engine_config) else None, "ref_seq": _a2a_ref_seq, "ref_seq_scope": _ref_seq_scope, "source_seq_scope": _source_seq_scope, "idempotency_key": _idem_key, "fingerprint": _fingerprint, "dispatch_fingerprint": _dispatch_fp}, payload), _skipped_nodes)
         # Issue #4429：请求级 STRICT 覆盖落库（重派/接管读快照时仍可还原）。
         if _ws_strict is not None:
             _a2a_payload["workspace_strict"] = _ws_strict

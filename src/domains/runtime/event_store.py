@@ -194,6 +194,31 @@ def _existing_seq_for_idempotency(repo_key: str, idempotency_key: str) -> int:
     return 0
 
 
+def is_live_event_seq(repo_key: str, seq) -> bool:
+    """``seq`` 是否为该仓 events 表（live 域）的真实事件序号（Issue #6072）。
+
+    跨段引用 seq 必须落在仓库实时事件序列上；archive 档案段另属一个域
+    （``seq_source=archive``，见 issues pipeline），其序号在 live events 表里
+    查不到。调用方据此把非 live 序号归一，避免把 380xx（archive）与 173xxx
+    （live）混写进同一台账引用导致无法对齐。
+    """
+    try:
+        seq_int = int(seq)
+    except (TypeError, ValueError):
+        return False
+    if seq_int <= 0 or not repo_key:
+        return False
+    try:
+        with db_lock:
+            c = db.cursor()
+            c.execute("SELECT 1 FROM events WHERE repo_key=? AND seq=? LIMIT 1",
+                      (repo_key, seq_int))
+            return c.fetchone() is not None
+    except Exception as e:  # noqa: BLE001 - 查询失败按非 live（不阻断派发）
+        log.warning(f"is_live_event_seq check failed repo={repo_key} seq={seq}: {e}")
+        return False
+
+
 def append_event(repo_key: str, event_type: str, title: str = "",
                  issue_id: str = "", agent_type: str = "", source: str = "gitcode",
                  actor: str = "", summary: str = "",

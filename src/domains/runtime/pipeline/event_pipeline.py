@@ -2849,6 +2849,12 @@ def _resolve_issue_stage_agent(repo_key: str, event_type: str, payload: dict,
 
     st = get_issue_stage(repo_key, issue_id)
     if not st:
+        # Issue #6072：评论族在没有活跃 Issue 阶段时不回退到上游 vod。旧行为
+        # （无记录 → vod）会在任意一条 issue_comment 到达时补建 vod 阶段并再次
+        # 唤起上游，形成“下游评论 → 上游空转”的回执链；无活跃阶段 = 该 Issue
+        # 不在流水线内，评论不应凭空激活上游。其余 Issue 事件保持原 fallback。
+        if event_type in _COMMENT_EVENT_TYPES:
+            return ""
         # 无记录：issue_opened 已由上面处理；其余关联事件默认 vod（新 Issue 先审视）
         return "vod" if event_type in ISSUE_EVENT_TYPES else default_agent
     stage = st["stage"]
@@ -4117,7 +4123,8 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
         try:
             from src.api.event_rule import evaluate_event_action
             _vcs_source = evt.get("source", "") or ""
-            _d = evaluate_event_action(event_type, evt.get("payload", {}) or {}, vcs_source=_vcs_source)
+            _d = evaluate_event_action(event_type, evt.get("payload", {}) or {},
+                                       vcs_source=_vcs_source, repo_key=repo_key)
             if _d["decision"] == "skip":
                 log.info(f"Pipeline skip: {_d['reason']} (event_action_filter, actor={_d['actor_type']})")
                 from src.api.event_store import append_skipped_event
@@ -4275,10 +4282,44 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
     # deploy-after-merge must configure sre in their PR / repo subscription.
     if not agent_type:
         _reason = "issue_done" if (event_type in ISSUE_EVENT_TYPES or event_type in PR_EVENT_TYPES) else "no_route"
+        # Issue #6072：评论族因无活跃阶段被拦时留精确 skip 原因（区别于 issue_done），
+        # 便于台账区分「任务已终结」与「评论无阶段可派发」。
+        if event_type in _COMMENT_EVENT_TYPES and _pre_issue_id:
+            try:
+                from src.api.session_store import get_issue_stage as _gis_cmt
+                if not _gis_cmt(repo_key, _pre_issue_id):
+                    _reason = "no_active_stage"
+            except Exception as _nas_e:
+                log.warning(f"Pipeline: no-active-stage reason check failed: {_nas_e}")
         log.info(f"Pipeline: no route for type={event_type} ({_reason}), skip")
         from src.api.event_store import append_skipped_event
         append_skipped_event(repo_key, event_type, _reason, issue_id=_pre_issue_id)
         return result
+
+    # Issue #6072：上游 Agent 唤起前的业务增量校验——评论内容 + Issue 阶段/状态
+    # 未变化时视为无新增业务动作，跳过重复派发并留精确 skip 原因。放在阶段初始化
+    # （3.1）之前，使用评论到达时的权威快照，避免补建阶段改写指纹。
+    if event_type in _COMMENT_EVENT_TYPES and _pre_issue_id and agent_type and not replay:
+        try:
+            from src.domains.runtime.pipeline.comment_increment import (
+                evaluate_comment_increment)
+            _inc = evaluate_comment_increment(
+                repo_key, _pre_issue_id, event_type, agent_type,
+                evt.get("payload", {}) or {})
+            _inc_fp = _inc.get("fingerprint") or {}
+            if _inc_fp and isinstance(evt.get("payload"), dict):
+                evt["payload"]["_comment_increment"] = _inc_fp
+            if _inc.get("skip"):
+                from src.api.event_store import append_skipped_event
+                append_skipped_event(repo_key, event_type, _inc["reason"],
+                                     detail=_inc.get("detail", ""),
+                                     issue_id=_pre_issue_id)
+                result["skipped"] = _inc["reason"]
+                log.info(f"Pipeline skip: {_inc['reason']} (issue={_pre_issue_id}, "
+                         f"agent={agent_type}, {_inc.get('detail', '')}, repo={repo_key})")
+                return result
+        except Exception as _inc_e:
+            log.warning(f"Pipeline: comment increment check failed (allow-through): {_inc_e}")
 
     # 3.1 Issue 生命周期阶段初始化（D8/D9）：issue_opened 建 vod 阶段；其余命中 vod 且无记录时补建
     from src.api.session_store import set_issue_stage

@@ -1,0 +1,169 @@
+# -*- coding: utf-8 -*-
+"""评论事件派发前的「业务增量」校验（Issue #6072）。
+
+背景
+----
+下游 Agent 在本 Issue 发评论后，平台把评论当作 ``issue_comment`` 再次广播，
+会把已结束的上游阶段重新唤起，但评论本身没有带来任何业务动作（状态/阶段/
+结论都没变），形成空转回执链。作者过滤（bot 自身账号）挡掉大部分回执，但
+user-token 仓（路径 B）里 Agent 回执可能以托管人身份落库，作者过滤挡不住。
+
+本模块提供派发前的增量校验：只有「评论内容 + Issue 阶段 + Issue 业务状态 +
+目标 Agent」这一业务动作指纹发生变化时才视为有增量；与上次已派发的同
+(repo, issue, event_type, agent) 事件指纹相同 → 无增量，调用方跳过派发并
+落 ``event_skipped(comment_no_increment)``。
+
+口径
+----
+- 指纹里的 ``stage``/``status`` 取自 Issue 当前权威状态（``issue_state`` /
+  ``issue.status``），阶段或状态一变即认定为新增业务动作，绝不误伤流转。
+- 仅在存在历史已派发评论事件时判「无增量」；首次评论、内容变化、阶段变化
+  一律放行。
+- 历史窗口默认 24h（``GRAPE_COMMENT_INCREMENT_WINDOW_SECONDS`` 可覆盖），
+  只扫非 skipped/deduped 的事件行；failed/cancelled/timeout 不算「已派发」，
+  失败后重发同内容仍放行（保留重试语义）。
+"""
+from __future__ import annotations
+
+import hashlib
+import os
+from datetime import datetime, timedelta, timezone
+
+from src.kernel.config import log
+
+REASON = "comment_no_increment"
+DEFAULT_WINDOW_SECONDS = 24 * 3600
+_SCAN_LIMIT = 200
+_DIGEST_CHARS = 16
+
+
+def _window_seconds() -> float:
+    raw = str(os.environ.get("GRAPE_COMMENT_INCREMENT_WINDOW_SECONDS") or "").strip()
+    if not raw:
+        return float(DEFAULT_WINDOW_SECONDS)
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        log.warning(f"invalid GRAPE_COMMENT_INCREMENT_WINDOW_SECONDS {raw!r}, fallback")
+        return float(DEFAULT_WINDOW_SECONDS)
+    return val if val > 0 else 0.0
+
+
+def _note_text(payload) -> str:
+    if not isinstance(payload, dict):
+        return ""
+    _oa = payload.get("object_attributes")
+    _oa = _oa if isinstance(_oa, dict) else {}
+    _cm = payload.get("comment")
+    _cm = _cm if isinstance(_cm, dict) else {}
+    return str(_oa.get("note") or _cm.get("body") or payload.get("body") or "")
+
+
+def _issue_snapshot(repo_key: str, issue_id: str) -> tuple[str, str]:
+    """(stage, business_status)；读失败返回空串（降级为按内容判增量）。"""
+    stage = ""
+    status = ""
+    try:
+        from src.api.session_store import get_issue_stage, get_issue_status
+
+        st = get_issue_stage(repo_key, issue_id) or {}
+        stage = str(st.get("stage") or "")
+        status = str(get_issue_status(repo_key, issue_id) or "")
+    except Exception as e:  # noqa: BLE001 - 快照读失败不阻断派发
+        log.warning(f"comment-increment snapshot read failed repo={repo_key} "
+                    f"issue={issue_id}: {e}")
+    return stage, status
+
+
+def comment_increment_fingerprint(repo_key: str, issue_id: str, event_type: str,
+                                  agent_type: str, payload) -> dict:
+    """构造业务动作指纹（内容 + 阶段 + 状态 + 目标 Agent）。"""
+    try:
+        from src.domains.runtime.event_store import comment_content_fingerprint
+
+        content_hash = comment_content_fingerprint(_note_text(payload))
+    except Exception as e:  # noqa: BLE001 - 指纹失败返回空内容哈希（不判无增量）
+        log.warning(f"comment-increment content hash failed: {e}")
+        content_hash = ""
+    stage, status = _issue_snapshot(repo_key, issue_id)
+    material = "|".join([event_type, agent_type or "", stage, status, content_hash])
+    digest = hashlib.sha1(material.encode("utf-8")).hexdigest()[:_DIGEST_CHARS]
+    return {
+        "digest": digest,
+        "content_hash": content_hash,
+        "stage": stage,
+        "status": status,
+        "agent_type": agent_type or "",
+        "event_type": event_type or "",
+    }
+
+
+def _recent_event_rows(repo_key: str, issue_id: str, event_type: str,
+                       agent_type: str, window: float) -> list:
+    from src.domains.runtime.event_store import db, db_lock
+
+    since = (datetime.now(timezone.utc) - timedelta(seconds=window)).strftime(
+        "%Y-%m-%d %H:%M:%S")
+    with db_lock:
+        c = db.cursor()
+        # 有界 LIMIT（_SCAN_LIMIT）按 cursor 迭代读取，避免 fetchall 长扫描持锁
+        # （scripts/check_async_blocking.py A7 高精度形态）。
+        return [tuple(r) for r in c.execute(
+            "SELECT seq, payload FROM events WHERE repo_key=? AND issue_id=? "
+            "AND event_type=? AND agent_type=? AND status NOT IN "
+            "('skipped','deduped','failed','cancelled','timeout') "
+            "AND created_at >= ? ORDER BY seq DESC LIMIT ?",
+            (repo_key, issue_id or "#0", event_type, agent_type or "", since,
+             _SCAN_LIMIT))]
+
+
+def last_dispatched_fingerprint(repo_key: str, issue_id: str, event_type: str,
+                                agent_type: str) -> dict:
+    """最近一次已派发评论事件的业务指纹（无则空 dict）。"""
+    window = _window_seconds()
+    if window <= 0 or not repo_key or not issue_id:
+        return {}
+    try:
+        rows = _recent_event_rows(repo_key, issue_id, event_type, agent_type, window)
+    except Exception as e:  # noqa: BLE001 - 查询失败按无历史（放行）
+        log.warning(f"comment-increment history query failed: {e}")
+        return {}
+    import json
+
+    for _seq, raw in rows:
+        try:
+            payload = json.loads(raw) if isinstance(raw, str) else (raw or {})
+        except Exception:
+            continue
+        meta = (payload or {}).get("_comment_increment")
+        if isinstance(meta, dict) and meta.get("digest"):
+            return meta
+    return {}
+
+
+def evaluate_comment_increment(repo_key: str, issue_id: str, event_type: str,
+                               agent_type: str, payload) -> dict:
+    """上游 Agent 唤起前的增量校验。
+
+    返回 ``{skip, reason, detail, fingerprint}``：
+    - ``skip=True`` 表示与上次已派发事件的业务指纹一致（无新增业务动作）；
+    - ``fingerprint`` 由调用方写入本次事件 payload，供后续校验对比。
+    """
+    fp = comment_increment_fingerprint(repo_key, issue_id, event_type, agent_type, payload)
+    if not fp.get("content_hash"):
+        return {"skip": False, "reason": "", "detail": "", "fingerprint": fp}
+    last = last_dispatched_fingerprint(repo_key, issue_id, event_type, agent_type)
+    if last and str(last.get("digest") or "") == fp["digest"]:
+        detail = (f"digest={fp['digest']} content_hash={fp['content_hash']} "
+                  f"stage={fp['stage'] or '-'} status={fp['status'] or '-'} "
+                  f"agent={fp['agent_type'] or '-'}")
+        return {"skip": True, "reason": REASON, "detail": detail, "fingerprint": fp}
+    return {"skip": False, "reason": "", "detail": "", "fingerprint": fp}
+
+
+__all__ = [
+    "REASON",
+    "comment_increment_fingerprint",
+    "last_dispatched_fingerprint",
+    "evaluate_comment_increment",
+]

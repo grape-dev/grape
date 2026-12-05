@@ -116,6 +116,61 @@ def extract_comment_body(payload: dict) -> str:
     return str(_oa.get("note") or _cm.get("body") or payload.get("body") or "")
 
 
+def _username_of(obj) -> str:
+    if not isinstance(obj, dict):
+        return ""
+    for key in ("username", "login", "name"):
+        val = obj.get(key)
+        if val:
+            return str(val)
+    return ""
+
+
+def extract_comment_author(payload: dict) -> str:
+    """**评论作者**（严格口径，Issue #6072）。
+
+    只读评论/Note 自身的作者字段（``object_attributes.author``、
+    ``comment.user``、顶层 ``user``/``sender``），**不**回退到 ``issue.user`` 或
+    ``pusher``。旧 ``_get_actor`` 在缺 ``user`` 时会拿 Issue 作者兜底，导致 bot
+    评论被记成人类作者，绕过下游自循环拦截并再次唤起上游阶段；评论作者过滤
+    必须以此为准。无作者信息返回空串（不臆造）。
+    """
+    if not isinstance(payload, dict):
+        return ""
+    _oa = payload.get("object_attributes")
+    if isinstance(_oa, dict):
+        name = _username_of(_oa.get("author"))
+        if name:
+            return name
+    _cm = payload.get("comment")
+    if isinstance(_cm, dict):
+        name = _username_of(_cm.get("user"))
+        if name:
+            return name
+    for key in ("user", "sender"):
+        name = _username_of(payload.get(key))
+        if name:
+            return name
+    return ""
+
+
+def _bot_usernames() -> set:
+    """平台 bot 账号集合（含托管仓 bot_username + 全局 bot）；查询失败返回空集。"""
+    try:
+        from src.domains.mgmt.user.db import get_all_bot_usernames
+
+        return {str(u) for u in (get_all_bot_usernames() or []) if u}
+    except Exception as e:  # noqa: BLE001 - 读失败不升级为拦截
+        log.warning(f"event_rule bot identity lookup failed: {e}")
+        return set()
+
+
+def is_bot_comment_author(payload: dict) -> bool:
+    """评论作者是否为平台 bot 自身账号（Issue #6072 作者过滤）。"""
+    author = extract_comment_author(payload)
+    return bool(author) and author in _bot_usernames()
+
+
 def detect_agent_self_comment(payload: dict) -> str:
     """正文命中 ``[<Role> Agent]`` 前缀时返回角色名，否则返回空串。"""
     m = AGENT_SELF_COMMENT_PREFIX_RE.match(extract_comment_body(payload))
@@ -152,10 +207,12 @@ def _resolve_changes(payload: dict) -> dict:
     return raw_changes if isinstance(raw_changes, dict) else {}
 
 
-def evaluate_event_action(event_type: str, payload: dict, vcs_source: str = "") -> dict:
+def evaluate_event_action(event_type: str, payload: dict, vcs_source: str = "",
+                          repo_key: str = "") -> dict:
     """L1 准入判定：返回 {decision, reason, actor_type, side_effect}。
 
     vcs_source: VCS 平台标识（gitcode/github/gitlab），空=通用规则。
+    repo_key: 事件所属仓库（Issue #6072；当前作者过滤用平台级 bot 名单，预留给仓级）。
     匹配优先级：平台专属规则 → 通用规则（vcs_source=''）。
 
     decision:
@@ -181,6 +238,19 @@ def evaluate_event_action(event_type: str, payload: dict, vcs_source: str = "") 
                     "reason": f"agent_self_comment_prefix:{_role}",
                     "actor_type": _get_actor(payload), "side_effect": "",
                     "self_generated": True, "self_generated_role": _role}
+
+        # Issue #6072：按**评论作者**（bot 自身账号）过滤，不再只依赖正文前缀。
+        # 严格取评论作者（不回退 Issue 作者），避免 bot 评论被误记成人类作者后
+        # 进入 stage 路由并重新唤起已结束的上游阶段（空转回执链）。
+        _author = extract_comment_author(payload)
+        if _author and _author in _bot_usernames():
+            if isinstance(payload, dict):
+                payload["self_generated"] = True
+                payload["self_generated_role"] = "bot"
+            return {"decision": "skip",
+                    "reason": f"bot_self_comment:{_author}",
+                    "actor_type": "bot", "side_effect": "",
+                    "self_generated": True, "self_generated_role": "bot"}
 
     # 优先匹配平台专属规则
     evt_rules = rules.get((vcs_source, event_type))
