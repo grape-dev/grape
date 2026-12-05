@@ -181,5 +181,9 @@
   "bundled_failed": "捆绑技能加载失败",
   "bundled_source": "来自插件 {{name}}",
   "bundled_unannotated": "来源标注待同步",
-  "create_plugin": "创建"
+  "create_plugin": "创建",
+  "scenes_tab": "场景",
+  "skills_tab": "技能",
+  "plugins_tab": "插件",
+  "market_intro_plugin": " 是给 Agent 增加的功能包，可将 API/SDK/MCP/SKILL 封装为插件，在场景卡片、引擎、Chat 会话中配置使用。点击插件卡片查看详情与安装。"
 }

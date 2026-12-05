@@ -181,5 +181,9 @@
   "bundled_failed": "Failed to load bundled skills",
   "bundled_source": "From plugin {{name}}",
   "bundled_unannotated": "Source annotation pending sync",
-  "create_plugin": "Create"
+  "create_plugin": "Create",
+  "scenes_tab": "Scenes",
+  "skills_tab": "Skills",
+  "plugins_tab": "Plugins",
+  "market_intro_plugin": " are feature packs for Agents: wrap any API/SDK/MCP/SKILL into a plugin, configurable on scene cards, engines and chat sessions. Click a plugin card for detail and install."
 }

@@ -1,7 +1,18 @@
 <template>
   <div class="pm">
-    <!-- ═══ 插件市场主页（列表常驻；详情走右侧抽屉，不整页替换）═══ -->
-    <!-- scope 子页签（official / repo / user） -->
+    <!-- ═══ 插件市场主页（与场景/技能市场同构的一级 Tab + intro 说明段）═══ -->
+    <div class="sm__top pm-top">
+      <div class="seg-bar sm__seg">
+        <a @click="G.app.nav('scene-market')">🏪 {{ tp('scenes_tab') }}</a>
+        <a @click="G.app.nav('skills')">⚙ {{ tp('skills_tab') }}</a>
+        <a class="ac">🧩 {{ tp('plugins_tab') }}</a>
+      </div>
+      <div class="sm__intro">
+        <b class="sm__intro-b">{{ tp('plugins_tab') }}</b>
+        {{ tp('market_intro_plugin') }}
+      </div>
+    </div>
+    <!-- scope 子页签（official / repo） -->
     <div class="pm__subtab">
       <div class="seg-bar pm__seg">
         <a :class="{ ac: tab === 'official' }" @click="switchTab('official')">{{ tp('scope_official') }}</a>
@@ -2212,6 +2223,30 @@ onBeforeUnmount(function () {
 </script>
 
 <style scoped>
+
+.pm-top {
+  margin-bottom: 20px;
+  background: var(--c);
+  border: 1px solid var(--hairline);
+  border-radius: 18px;
+  padding: 24px;
+  text-align: center;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.04);
+}
+.pm-top .sm__seg {
+  margin-top: 0;
+}
+.pm-top .sm__intro {
+  padding: 14px 0 0;
+  font-size: 11px;
+  color: var(--t3);
+  line-height: 1.6;
+}
+.pm-top .sm__intro-b {
+  color: var(--a);
+  font-weight: 600;
+}
+
 .pm {
   min-height: 100%;
 }
