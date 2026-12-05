@@ -10,10 +10,6 @@
       </div>
       <div class="sk__intro">
         <div class="sk__intro-line">
-          <b class="sk__intro-b">{{ tt('scenes_tab') }}</b>
-          {{ tt('market_intro_scene') }}
-        </div>
-        <div class="sk__intro-line">
           <b class="sk__intro-b">{{ tt('skills_tab') }}</b>
           {{ tt('market_intro_skill') }}
         </div>
