@@ -285,10 +285,20 @@ def dispatch_next_node(task: dict, *, source: str = "stream_end") -> dict:
                     seq=existing_seq, reason=kind)
             return out
         seq = int(value or 0)
-        if not seq:
-            out.update(status=STATUS_FAILED, reason="event_store_failed")
-            _record(task_id, status=STATUS_FAILED, target=target,
-                    reason="event_store_failed")
+        if seq <= 0:
+            # append_event 撞 idempotency 唯一索引时返回已存在事件的负 seq
+            #（event_store._existing_seq_for_idempotency）；负值 = 已有同目标
+            # 交办在途，按幂等命中处理；0 = 落库失败。
+            if seq < 0:
+                existing_seq = -seq
+                out.update(status=STATUS_IDEMPOTENT, seq=existing_seq,
+                           reason="existing_handoff")
+                _record(task_id, status=STATUS_IDEMPOTENT, target=target,
+                        seq=existing_seq, reason="existing_handoff")
+            else:
+                out.update(status=STATUS_FAILED, reason="event_store_failed")
+                _record(task_id, status=STATUS_FAILED, target=target,
+                        reason="event_store_failed")
             return out
 
         try:
