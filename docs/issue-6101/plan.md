@@ -10,12 +10,15 @@
      scene_id + advanced_options + 目标仓（收敛重复读库）。
    - `resolve_target_repo(repo_key, scene_id)`：兼容入口。
    - `extract_spec_requirements(spec_text)`：章节化提取语言/模块声明，支持
-     **中文表格 / Affected Modules 章节 / Tech Stack bullet**；URL 与正文文件名
-     不计为硬模块要求。
+     **中文表格 / Affected Modules 章节 / Tech Stack bullet**；解析前先把平台
+     评论里的字面量 `\n`/`\r\n` 归一为真实换行；URL 与正文文件名不计为硬模块要求。
    - `merge_requirements(...)`：合并场景显式声明与 Spec 文本声明。
    - `evaluate_coding_target_dispatch(...)`：目标仓能力校验，返回
-     `allow | block | fallback_issue`；描述性模块不可探测时返回
-     `target_repo_requirements_unverified`（fail-closed，提示显式 required_modules）。
+     `allow | block | fallback_issue`；描述性模块不可探测、或 Spec 文本非空却
+     提不出任何可探测要求时返回 `target_repo_requirements_unverified`（fail-closed，
+     提示显式 required_modules），不静默放行。
+   - 目标仓内联分支（`repo:branch`，分支名可含 `/`）先按 provider 前缀判定再
+     切末段分支，避免 `feat/issue-N` 之类分支被整串当畸形 repo_key。
    - `augment_and_inject_target(...)`：**单一 helper** 收敛 resolve→augment→inject，
      event_pipeline / direct_executor / webhook 三入口共用；失败打
      `GRAPE_TARGET_REPO_DEGRADED` 降级标记。
@@ -53,3 +56,6 @@
   - 校验：语言缺失/模块缺失 → block；fallback_issue 配置 → fallback；匹配 → allow；
     无目标仓 → allow 且不探测。
 - A2A 集成：block 时 `event_skipped` 留痕、不建 coding 事件；allow 时注入 env。
+- 非 `/api/a2a` 入口：直接驱动 `_enqueue_pipeline_task`（events redispatch /
+  PR 订阅同口径），断言阻断返回空 + `event_skipped` 留痕 + 事件置 failed 且带
+  `_fail_diag.code`。

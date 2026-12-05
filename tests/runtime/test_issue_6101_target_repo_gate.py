@@ -130,6 +130,25 @@ class TestCodingTargetRepoGate(A2AGuardTestBase):
         assert data.get("message") != data.get("skipped"), data
         assert "coding dispatch blocked" in data.get("message", ""), data
 
+    def test_literal_newline_real_spec_blocks_dispatch(self, monkeypatch):
+        # QA 复审（Issue #6101）：真实平台 Spec 评论正文为字面量 \n（0 真实换行），
+        # 须归一后仍能识别描述性模块并 fail-closed，不得静默 allow。
+        client = self._setup()
+        self._patch_scene(monkeypatch, {"target_repo": TARGET})
+        self._patch_probe(monkeypatch, exists=True)
+        self._patch_spec(monkeypatch, (
+            "## Affected Modules\\n"
+            "| 模块 | 改动类型 | 说明 |\\n"
+            "|------|---------|------|\\n"
+            "| 场景配置 | 修改 | 存储与装配 |\\n"))
+
+        resp = client.post("/api/a2a", json=self._body())
+        assert resp.status_code == 200, resp.text
+        data = resp.json()
+        assert data["skipped"] == "target_repo_requirements_unverified", data
+        assert data["seq"] == 0, data
+        assert self._events_for("coding") == []
+
     def test_no_target_repo_keeps_existing_dispatch(self, monkeypatch):
         client = self._setup()
         self._patch_scene(monkeypatch, {})
@@ -140,3 +159,55 @@ class TestCodingTargetRepoGate(A2AGuardTestBase):
         data = resp.json()
         assert data.get("seq", 0) > 0, data
         assert len(self._events_for("coding")) == 1
+
+    def _seed_and_block_via_enqueue(self, monkeypatch, evt_extra):
+        """直接走 `_enqueue_pipeline_task`（events redispatch / 订阅的公共入队口）。
+
+        QA 复审（Issue #6101）：非 /api/a2a 入口须在 `_enqueue_pipeline_task`
+        兜底阻断并留痕，不能只测 `_coding_target_repo_gate` helper。
+        """
+        from src.domains.runtime.pipeline import event_pipeline as ep
+
+        self._setup()
+        self._patch_scene(monkeypatch, {"target_repo": TARGET,
+                                        "required_languages": ["python"]})
+        self._patch_probe(monkeypatch, exists=False)
+        seq = self._seed_event(agent="coding", status="running", issue_id="#5",
+                               scene_id=SCENE)
+        evt = {"event_type": "a2a_event", "issue_id": "5", **evt_extra}
+        result = ep._enqueue_pipeline_task(
+            REPO_KEY, seq, "coding", "", "", evt, "", "", 0,
+            issue_id="5", scene_id=SCENE)
+        return seq, result
+
+    def _fail_diag(self, seq):
+        from src.kernel.session_manager import db, db_lock
+        with db_lock:
+            row = db.cursor().execute(
+                "SELECT status, payload FROM events WHERE seq=?", (seq,)).fetchone()
+        assert row, "事件未落库"
+        payload = json.loads(row[1] or "{}")
+        return row[0], payload.get("_fail_diag") or {}
+
+    def test_enqueue_blocks_redispatch_with_trace(self, monkeypatch):
+        seq, result = self._seed_and_block_via_enqueue(
+            monkeypatch, {"_redispatch": True, "source": "events_redispatch"})
+        # 阻断：不入队（返回空 task id）
+        assert result == "", result
+        # 留痕：event_skipped 记录目标仓能力不匹配原因
+        skips = self._skips_for()
+        assert any(r[0] == "target_repo_capability_mismatch" for r in skips), skips
+        # 留痕：原事件置 failed 并写入 _fail_diag 诊断码
+        status, diag = self._fail_diag(seq)
+        assert status == "failed", status
+        assert diag.get("code") == "target_repo_capability_mismatch", diag
+
+    def test_enqueue_blocks_pr_subscription_with_trace(self, monkeypatch):
+        seq, result = self._seed_and_block_via_enqueue(
+            monkeypatch, {"_subscription": True, "source": "pr_subscription"})
+        assert result == "", result
+        skips = self._skips_for()
+        assert any(r[0] == "target_repo_capability_mismatch" for r in skips), skips
+        status, diag = self._fail_diag(seq)
+        assert status == "failed", status
+        assert diag.get("code") == "target_repo_capability_mismatch", diag

@@ -65,6 +65,31 @@ class TestNormalizeRepoQA:
     def test_provider_only_repo_not_mangled(self):
         assert trd._normalize_repo("gitcode:owner/repo") == "gitcode:owner/repo"
 
+    def test_slash_branch_provider_prefixed(self):
+        # QA 复审（Issue #6101）：分支名含 / 时仍须剥离，不得整串当 repo_key。
+        assert trd._normalize_repo(
+            "gitcode:owner/repo:feat/issue-6101") == "gitcode:owner/repo"
+
+    def test_slash_branch_bare(self):
+        assert trd._normalize_repo("owner/repo:release/1.0") == "gitcode:owner/repo"
+
+    def test_split_branch_keeps_slash_branch(self):
+        assert trd._split_branch("gitcode:owner/repo:feat/issue-6101") == (
+            "gitcode:owner/repo", "feat/issue-6101")
+        assert trd._split_branch("owner/repo:release/1.0") == (
+            "owner/repo", "release/1.0")
+        assert trd._split_branch("gitcode:owner/repo") == ("gitcode:owner/repo", "")
+
+    def test_linked_repo_inline_slash_branch_not_lost(self, monkeypatch):
+        _patch_scene(monkeypatch, {"linked_repos": [
+            {"repo_key": "gitcode:frontend/practicehub:feat/practice",
+             "role": "target"},
+        ]})
+        t = trd.resolve_target_repo(HOST, "scene-1")
+        assert t["repo_key"] == TARGET
+        assert t["branch"] == "feat/practice"
+        assert t["source"] == "linked_repos"
+
 
 class TestExtractRequirementsQA:
     def test_url_not_treated_as_module(self):
@@ -97,6 +122,19 @@ class TestExtractRequirementsQA:
         assert "web" in reqs["languages"]
         assert reqs["modules"] == []
         assert reqs["descriptive_modules"]
+
+    def test_literal_backslash_n_spec_normalized(self):
+        # QA 复审（Issue #6101）：平台 Spec 评论正文实测为字面量 \n，须先归一
+        # 为真实换行再解析，否则整段当一行提取为空、静默 allow。
+        spec = ("## Affected Modules\\n"
+                "| 模块 | 改动类型 | 说明 |\\n"
+                "|------|---------|------|\\n"
+                "| 前端渲染 | 修改 | 页面渲染 |\\n")
+        assert spec.count("\n") == 0
+        assert spec.count("\\n") > 0
+        reqs = trd.extract_spec_requirements(spec)
+        assert "web" in reqs["languages"], reqs
+        assert reqs["descriptive_modules"], reqs
 
 
 class TestRequirementsUnverified:
@@ -133,6 +171,23 @@ class TestRequirementsUnverified:
             HOST, "5", "scene-1", spec, probe=_probe)
         assert gate["action"] == "allow"
         assert gate["reason"] == "target_repo_capability_ok"
+
+    def test_nonempty_spec_no_extractable_blocks_unverified(self, monkeypatch):
+        # QA 复审（Issue #6101）：目标仓已声明 + spec 文本非空但提不出任何
+        # requirement/descriptive → 必须 requirements_unverified，不得静默 allow。
+        _patch_scene(monkeypatch, {"target_repo": TARGET})
+        gate = trd.evaluate_coding_target_dispatch(
+            HOST, "5", "scene-1", "## Affected Modules\n\n", probe=lambda *a: True)
+        assert gate["action"] == "block"
+        assert gate["reason"] == "target_repo_requirements_unverified"
+
+    def test_literal_newline_spec_blocks_unverified(self, monkeypatch):
+        # 真实平台形态：整段为字面量 \n，无法提取说明 → 阻断而非静默放行。
+        _patch_scene(monkeypatch, {"target_repo": TARGET})
+        gate = trd.evaluate_coding_target_dispatch(
+            HOST, "5", "scene-1", "## Affected Modules\\n", probe=lambda *a: True)
+        assert gate["action"] == "block"
+        assert gate["reason"] == "target_repo_requirements_unverified"
 
 
 class TestExtractRequirements:

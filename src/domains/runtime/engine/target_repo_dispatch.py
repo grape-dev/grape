@@ -119,15 +119,29 @@ def _norm_lang(value) -> str:
 
 
 def _split_branch(value: str) -> tuple[str, str]:
-    """拆分 ``<repo>[:branch]``（provider 前缀保留在 repo 内）。"""
+    """拆分 ``<repo>[:branch]``（provider 前缀保留在 repo 内）。
+
+    QA 复审（Issue #6101）：分支名常含 ``/``（``feat/issue-6101``、
+    ``release/1.0``），不能在末段含 ``/`` 时整串放弃拆分，否则内联
+    ``repo:branch`` 会生成畸形 repo_key 且丢分支。做法：先按首个冒号判定
+    provider 前缀（冒号前无 ``/``、冒号后含 ``owner/repo`` 的 ``/``），再在
+    剩余 ``owner/repo[:branch]`` 上按最后一个冒号切分支（owner/repo 段不含冒号，
+    因此分支可自由含 ``/``）。
+    """
     raw = str(value or "").strip()
     if not raw:
         return "", ""
-    # provider:owner/repo[:branch]；只在最后一个冒号后是「像分支」时拆分。
-    _tail = raw.rsplit(":", 1)
-    if len(_tail) == 2 and "/" not in _tail[1] and _tail[1] and ":" in raw:
-        # 排除裸 owner/repo:branch 之外的 provider:owner/repo（tail 含 / 已过滤）
-        return _tail[0], _tail[1]
+    head, sep, tail = raw.partition(":")
+    # provider:owner/repo[:branch]（head 为 provider，无 /；tail 含 owner/repo 的 /）
+    if sep and "/" not in head and "/" in tail:
+        repo_part, bsep, branch = tail.rpartition(":")
+        if bsep and branch:
+            return f"{head}:{repo_part}", branch
+        return f"{head}:{tail}", ""
+    # owner/repo:branch（branch 可含 /）；head 本身是 owner/repo。
+    if sep and "/" in head and tail:
+        return head, tail
+    # 裸 owner/repo 或无法拆分的伪键，原样返回。
     return raw, ""
 
 
@@ -139,6 +153,19 @@ def _normalize_repo(value: str) -> str:
     """
     repo, _branch = _split_branch(value)
     return to_repo_key(repo.strip())
+
+
+def _normalize_spec_newlines(text: str) -> str:
+    """把平台 Spec 评论里的字面量 ``\\n`` / ``\\r\\n`` 归一为真实换行。
+
+    QA 复审（Issue #6101）：平台落库的 Spec 评论正文实测 0 个真实换行 / 60 个
+    字面量 ``\\n``，若直接按行解析会整段当一行、匹配不到任何章节 → 静默 allow。
+    先归一再解析，保证章节/表格/bullet 结构可用。
+    """
+    raw = str(text or "")
+    return (raw.replace("\\r\\n", "\n")
+               .replace("\\n", "\n")
+               .replace("\\r", "\n"))
 
 
 def _clean_spec_text(text: str) -> str:
@@ -221,7 +248,7 @@ def extract_spec_requirements(spec_text: str) -> dict:
       判定与提示显式 ``required_modules``；
     - 正文 URL / 普通文件名不进入要求（防误阻断）。
     """
-    text = _clean_spec_text(spec_text)
+    text = _clean_spec_text(_normalize_spec_newlines(spec_text))
     languages: list[str] = []
     modules: list[str] = []
     descriptive: list[str] = []
@@ -375,8 +402,9 @@ def _target_from_opts(host: str, opts: dict) -> dict:
             continue
         role = str(lr.get("role") or lr.get("purpose") or "").strip().lower()
         if role in _TARGET_ROLE_VALUES and lr.get("repo_key"):
-            return {"repo_key": _normalize_repo(lr["repo_key"]),
-                    "branch": str(lr.get("branch") or "").strip(),
+            repo, inline_branch = _split_branch(lr["repo_key"])
+            return {"repo_key": _normalize_repo(repo),
+                    "branch": str(lr.get("branch") or inline_branch).strip(),
                     "source": _SOURCE_LINKED}
     return {"repo_key": host, "branch": "", "source": _SOURCE_HOST}
 
@@ -481,9 +509,9 @@ def evaluate_coding_target_dispatch(repo_key: str, issue_number="", scene_id: st
 
     语义：
     - 未声明目标实现仓（回退宿主仓）→ allow（旧场景零改动）；
-    - 声明目标仓但无任何 requirement → allow（无从校验，不空阻断）；
-    - Spec 只有无法探测的描述性模块（无显式/可推导要求）→ 不静默放行：
-      默认 block（``target_repo_requirements_unverified``），配置
+    - 声明目标仓但 Spec 文本为空且场景无显式要求 → allow（无从校验，不空阻断）；
+    - Spec 文本非空却提不出任何可探测要求 / 只有无法探测的描述性模块 →
+      不静默放行：默认 block（``target_repo_requirements_unverified``），配置
       ``mismatch_action=fallback_issue`` 时回退 issue 补配置；
     - requirement 全部存在 → allow；
     - 任一缺失 / 探测失败 → fail-closed：默认 block，配置
@@ -500,8 +528,11 @@ def evaluate_coding_target_dispatch(repo_key: str, issue_number="", scene_id: st
     spec_reqs = extract_spec_requirements(spec_text)
     reqs = merge_requirements(scene_reqs, spec_reqs)
     descriptive = list(spec_reqs.get("descriptive_modules") or [])
+    # QA 复审（Issue #6101）：目标仓已声明且 Spec 文本非空，却未提取到任何
+    # 可探测要求也无可推导描述 → 不能静默 allow（真实平台 Spec 形态曾落此类）。
+    spec_present = bool(_normalize_spec_newlines(spec_text).strip())
     if not reqs["languages"] and not reqs["modules"]:
-        if descriptive:
+        if descriptive or spec_present:
             mismatch_action = str(opts.get("mismatch_action") or "block").strip().lower()
             action = ("fallback_issue"
                       if mismatch_action in ("fallback", "fallback_issue", "reissue")
@@ -514,7 +545,8 @@ def evaluate_coding_target_dispatch(repo_key: str, issue_number="", scene_id: st
                 "target_branch": target.get("branch") or "",
                 "source": target.get("source") or _SOURCE_SCENE,
                 "missing_languages": [], "missing_modules": [],
-                "requirements": {**reqs, "descriptive_modules": descriptive},
+                "requirements": {**reqs, "descriptive_modules": descriptive,
+                                 "spec_unparsed": spec_present and not descriptive},
                 "unverified_modules": descriptive,
             }
         return {**_action_allow(host, target), "reason": "no_requirements",
