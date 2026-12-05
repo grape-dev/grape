@@ -124,4 +124,29 @@ check('正文与会话头标题共用 linkifyIssueNumbers', function () {
   );
 });
 
+check('renderMsg 正文 _html 分支走 linkifyIssueNumbers（行为级）', function () {
+  const source = fnBody('renderMsg');
+  const factory = new Function(
+    'linkifyIssueNumbers',
+    'convMeta2',
+    'renderMarkdown',
+    't',
+    'return (' + source + ');'
+  );
+  const renderMsg = factory(
+    linkify,
+    { value: { repo_key: 'grape-dev/grape' } },
+    function () {
+      throw new Error('_html 分支不应调用 renderMarkdown');
+    },
+    function (k) {
+      return k;
+    }
+  );
+  const out = renderMsg({ _html: 'PR #3045 已完成' });
+  assert.deepStrictEqual(hrefs(out), [
+    'https://gitcode.com/grape-dev/grape/pulls/3045',
+  ]);
+});
+
 console.log('\n#6099 全部通过 (' + passed + '/' + passed + ')');

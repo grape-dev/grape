@@ -1164,8 +1164,9 @@ function reEditRecalled(m) {
 }
 
 function renderMsg(m) {
+  const repoKey = (convMeta2.value && convMeta2.value.repo_key) || ''
   // 流式转正气泡带 _html（SSE 阶段渲染好的 markdown），优先使用
-  if (m._html) return m._html
+  if (m._html) return linkifyIssueNumbers(m._html, repoKey)
   let rendered = renderMarkdown(m.content || '')
   rendered = rendered.replace(/\[chat_img:([^\]]+)\]/g, function (match, url) {
     return (
@@ -1176,7 +1177,6 @@ function renderMsg(m) {
       "','_blank')\">"
     )
   })
-  const repoKey = (convMeta2.value && convMeta2.value.repo_key) || ''
   return linkifyIssueNumbers(rendered, repoKey)
 }
 const convMeta2 = ref(null)
