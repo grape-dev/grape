@@ -1,244 +1,7 @@
 <template>
   <div class="pm">
-    <!-- ═══ 插件市场主页（与场景/技能市场同构的一级 Tab + intro 说明段）═══ -->
-    <div class="sm__top pm-top">
-      <div class="seg-bar sm__seg">
-        <a @click="G.app.nav('scene-market')">🏪 {{ tp('scenes_tab') }}</a>
-        <a @click="G.app.nav('skills')">⚙ {{ tp('skills_tab') }}</a>
-        <a class="ac">🧩 {{ tp('plugins_tab') }}</a>
-      </div>
-      <div class="sm__intro">
-        <b class="sm__intro-b">{{ tp('plugins_tab') }}</b>
-        {{ tp('market_intro_plugin') }}
-      </div>
-    </div>
-    <!-- scope 子页签（与场景/技能同构：sm__subtab 结构 + sm__seg 样式） -->
-    <div class="pm__subtab pm-scope-subtab">
-      <div class="seg-bar sm__seg pm__seg">
-        <a :class="{ ac: tab === 'official' }" @click="switchTab('official')">{{ tp('scope_official') }}</a>
-        <a :class="{ ac: tab === 'repo' }" @click="switchTab('repo')">{{ tp('scope_repo') }}</a>
-      </div>
-    </div>
-
-    <!-- 「我的插件」管理行（Issue #5509：个人/仓库页签；更新=版本族，下架=市场软删） -->
-    <div
-      v-if="tab !== 'official' && myPlugins.length && !(tab === 'repo' && !currentRepo)"
-      class="apple-card pm__mine-card"
-    >
-      <div class="cd-h">
-        <h2>
-          {{ tp('my_plugins') }}
-          <span class="pm__count">{{ myPlugins.length }}</span>
-        </h2>
-      </div>
-      <div class="tw">
-        <table>
-          <thead>
-            <tr>
-              <th>{{ tp('mine_col_plugin') }}</th>
-              <th>{{ td('version') }}</th>
-              <th>{{ td('status') }}</th>
-              <th>{{ td('action') }}</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr v-for="mp in myPlugins" :key="mp.id">
-              <td>{{ mp.display_name || mp.name }}</td>
-              <td>v{{ mp.version || '—' }}</td>
-              <td>
-                <span v-if="mp.status === 'disabled'" class="tg tg-d">{{ tp('disabled') }}</span>
-                <span v-else class="tg tg-c">{{ tp('installed') }}</span>
-              </td>
-              <td>
-                <button class="bt bt-o bt-s" @click="manageVersions(mp)">
-                  {{ tp('manage_versions') }}
-                </button>
-                <button class="bt bt-o bt-s pm__del-btn" @click="takedownMy(mp)">
-                  {{ tp('takedown') }}
-                </button>
-              </td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
-    </div>
-
-    <!-- 全部插件（列表头与技能/场景同构：标准 cd-h 卡片头 + 工具行） -->
-    <div class="apple-card">
-      <div class="cd-h">
-        <h2>
-          {{ tp('all_plugins') }}
-          <span class="pm__count">{{ total }}</span>
-        </h2>
-      </div>
-      <div class="cd-h apple-search pm__search">
-        <div class="pm__tools">
-          <button
-            :class="['bt bt-s', sort === 'latest' ? 'bt-tg' : 'bt-o']"
-            @click="setSort('latest')"
-          >
-            {{ tp('sort_latest') }}
-          </button>
-          <button
-            :class="['bt bt-s', sort === 'hot' ? 'bt-tg' : 'bt-o']"
-            @click="setSort('hot')"
-          >
-            {{ tp('sort_hot') }}
-          </button>
-          <input
-            v-model="qDraft"
-            class="pm__q"
-            :placeholder="tp('search_placeholder')"
-            @input="onSearchInput"
-            @keyup.enter="doSearch"
-          />
-          <button class="bt bt-o bt-s" @click="doSearch">{{ tp('find_plugin') }}</button>
-          <button class="bt bt-o bt-s" @click="resetFilters">{{ tp('reset_filters') }}</button>
-          <button
-            v-if="tab !== 'official'"
-            class="bt bt-p bt-s pm__upload-btn"
-            @click="openUpload"
-          >
-            {{ tp('upload_plugin') }}
-          </button>
-          <!-- Issue #5518：「上传」旁的无代码创建向导（OpenAPI URL / MCP 地址 / 现有 Skill） -->
-          <button
-            v-if="tab !== 'official'"
-            class="bt bt-o bt-s pm__create-btn"
-            @click="openWizard"
-          >
-            {{ tp('create_plugin') }}
-          </button>
-        </div>
-      </div>
-
-      <!-- repo 无当前仓库提示 -->
-      <div v-if="tab === 'repo' && !currentRepo" class="ts t2 pm__norepo">
-        {{ tp('no_repo_selected') }}
-      </div>
-
-      <!-- 左右分栏：分类筛选 + 右侧内容 -->
-      <div v-else class="pm__cols">
-        <div class="pm__main">
-          <div class="pm__tags">
-            <a
-              :class="['skill-tag-filter', { ac: activeTagId === '' }]"
-              href="javascript:void(0)"
-              :style="tagStyle(activeTagId === '')"
-              @click="switchTag('')"
-              >{{ tp('all_categories') }}</a
-            >
-            <a
-              v-for="c in categories"
-              :key="c.id"
-              :class="['skill-tag-filter', { ac: activeTagId === String(c.id) }]"
-              href="javascript:void(0)"
-              :style="tagStyle(activeTagId === String(c.id))"
-              @click="switchTag(String(c.id))"
-            >
-              <span v-if="c.icon" class="pm__tag-ic">{{ c.icon }}</span
-              >{{ c.name }}
-            </a>
-          </div>
-          <div class="pm__gridwrap">
-            <div v-if="listLoading" class="scn-loading"><span class="scn-spinner"></span></div>
-            <!-- 搜索结果分支（/plugins/search 全局命中，不 paginate；行内展示命中原因） -->
-            <div v-else-if="searchMode" class="rgrid">
-              <div v-for="p in searchHits" :key="p.id" class="rc" @click="openDetail(p.id)">
-                <div class="rh">
-                  <span class="feat-ic pm-feat-ic">🧩</span>
-                  <span class="rn" :title="fullName(p)">{{ fullName(p) }}</span>
-                </div>
-                <div class="rd" style="margin-bottom: 8px" :title="p.description || ''">
-                  {{ p.description || '' }}
-                </div>
-                <div v-if="p.match_reason" class="ro pm__matchreason"
-                  >🎯 {{ tp('search_match') }}：{{ p.match_reason }}</div
-                >
-                <div class="ro">v{{ p.version || '—' }} · {{ p.author || tp('author_unknown') }}</div>
-                <div class="rf">
-                  <button class="bt bt-o bt-s" @click.stop="openDetail(p.id)">
-                    {{ tp('view') }}
-                  </button>
-                </div>
-              </div>
-            </div>
-            <div v-else-if="!plugins.length" class="ts t3 pm__empty">
-              {{ tp('no_plugins') }}
-            </div>
-            <div v-else class="rgrid">
-              <div
-                v-for="p in plugins"
-                :key="p.id"
-                class="rc"
-                :style="{ '--fg1': pmGradient(p).g1, '--fg2': pmGradient(p).g2 }"
-                @click="openDetail(p.id)"
-              >
-                <div class="rh">
-                  <span class="feat-ic pm-feat-ic">🧩</span>
-                  <span :class="['tg', scopeTagClass(p)]" style="font-size: 9px">{{
-                    scopeLabel(p.scope)
-                  }}</span>
-                  <span v-if="p.category_name" class="tg pm__cat-tag">{{
-                    p.category_name
-                  }}</span>
-                  <span v-if="p.certified" class="tg pm__cert-tag" title="official">✓</span>
-                  <span class="rn" :title="fullName(p)">{{ fullName(p) }}</span>
-                </div>
-                <div class="rd" style="margin-bottom: 8px" :title="p.description || ''">
-                  {{ p.description || '' }}
-                </div>
-                <div class="ro">
-                  v{{ p.version || '—' }} · {{ p.author || tp('author_unknown')
-                  }}<template v-if="p.updated_at"> · {{ p.updated_at }}</template>
-                </div>
-                <div v-if="p.usage_count > 0" class="ro">
-                  {{ p.usage_count }} {{ tp('scenes_in_use') }}
-                </div>
-                <div class="rf">
-                  <span class="s pm__like" @click.stop="onLike(p)">
-                    {{ p.liked_by_me ? '❤️' : '🤍' }} {{ p.like_count || 0 }}
-                  </span>
-                  <button class="bt bt-o bt-s" @click.stop="openDetail(p.id)">
-                    {{ tp('view') }}
-                  </button>
-                </div>
-              </div>
-            </div>
-            <!-- 分页器（搜索态不 paginate，隐藏） -->
-            <div v-if="!searchMode" class="pm__pager">
-              <button class="bt bt-o bt-s" :disabled="page <= 1" @click="goPage(page - 1)">
-                ‹
-              </button>
-              <span class="pm__pginfo"
-                >{{ page }} / {{ totalPages }} ({{ total
-                }}{{ tp('items_count_suffix') }})</span
-              >
-              <button
-                class="bt bt-o bt-s"
-                :disabled="page >= totalPages"
-                @click="goPage(page + 1)"
-              >
-                ›
-              </button>
-              <select
-                :value="pageSize"
-                class="pm__pgsize"
-                @change="setPageSize($event.target.value)"
-              >
-                <option value="20">20{{ tp('per_page_suffix') }}</option>
-                <option value="50">50{{ tp('per_page_suffix') }}</option>
-                <option value="100">100{{ tp('per_page_suffix') }}</option>
-              </select>
-            </div>
-          </div>
-        </div>
-      </div>
-    </div>
-
-    <!-- ═══ 插件详情抽屉（右侧 overlay；就地概览/凭据/参数配置）═══ -->
-<!-- 插件详情：与技能同构的整页布局 -->
-<div v-if="detailOpen" class="pm-detail-page">
+<template v-if="detailOpen">
+<div class="pm-detail-page">
       <button class="skd-back pm-detail-back" @click="closeDetail">← {{ td('close') }}</button>
       <div class="pm-detail-inner" role="dialog">
         <button class="pm__drawer-close pm-detail-close" :title="td('close')" @click="closeDetail">✕</button>
@@ -563,6 +326,246 @@
       </div>
     </div>
     </div>
+</template>
+    <!-- ═══ 插件市场主页（与场景/技能市场同构的一级 Tab + intro 说明段）═══ -->
+<template v-if="!detailOpen">
+    <div class="sm__top pm-top">
+      <div class="seg-bar sm__seg">
+        <a @click="G.app.nav('scene-market')">🏪 {{ tp('scenes_tab') }}</a>
+        <a @click="G.app.nav('skills')">⚙ {{ tp('skills_tab') }}</a>
+        <a class="ac">🧩 {{ tp('plugins_tab') }}</a>
+      </div>
+      <div class="sm__intro">
+        <b class="sm__intro-b">{{ tp('plugins_tab') }}</b>
+        {{ tp('market_intro_plugin') }}
+      </div>
+    </div>
+    <!-- scope 子页签（与场景/技能同构：sm__subtab 结构 + sm__seg 样式） -->
+    <div class="pm__subtab pm-scope-subtab">
+      <div class="seg-bar sm__seg pm__seg">
+        <a :class="{ ac: tab === 'official' }" @click="switchTab('official')">{{ tp('scope_official') }}</a>
+        <a :class="{ ac: tab === 'repo' }" @click="switchTab('repo')">{{ tp('scope_repo') }}</a>
+      </div>
+    </div>
+
+    <!-- 「我的插件」管理行（Issue #5509：个人/仓库页签；更新=版本族，下架=市场软删） -->
+    <div
+      v-if="tab !== 'official' && myPlugins.length && !(tab === 'repo' && !currentRepo)"
+      class="apple-card pm__mine-card"
+    >
+      <div class="cd-h">
+        <h2>
+          {{ tp('my_plugins') }}
+          <span class="pm__count">{{ myPlugins.length }}</span>
+        </h2>
+      </div>
+      <div class="tw">
+        <table>
+          <thead>
+            <tr>
+              <th>{{ tp('mine_col_plugin') }}</th>
+              <th>{{ td('version') }}</th>
+              <th>{{ td('status') }}</th>
+              <th>{{ td('action') }}</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="mp in myPlugins" :key="mp.id">
+              <td>{{ mp.display_name || mp.name }}</td>
+              <td>v{{ mp.version || '—' }}</td>
+              <td>
+                <span v-if="mp.status === 'disabled'" class="tg tg-d">{{ tp('disabled') }}</span>
+                <span v-else class="tg tg-c">{{ tp('installed') }}</span>
+              </td>
+              <td>
+                <button class="bt bt-o bt-s" @click="manageVersions(mp)">
+                  {{ tp('manage_versions') }}
+                </button>
+                <button class="bt bt-o bt-s pm__del-btn" @click="takedownMy(mp)">
+                  {{ tp('takedown') }}
+                </button>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <!-- 全部插件（列表头与技能/场景同构：标准 cd-h 卡片头 + 工具行） -->
+    <div class="apple-card">
+      <div class="cd-h">
+        <h2>
+          {{ tp('all_plugins') }}
+          <span class="pm__count">{{ total }}</span>
+        </h2>
+      </div>
+      <div class="cd-h apple-search pm__search">
+        <div class="pm__tools">
+          <button
+            :class="['bt bt-s', sort === 'latest' ? 'bt-tg' : 'bt-o']"
+            @click="setSort('latest')"
+          >
+            {{ tp('sort_latest') }}
+          </button>
+          <button
+            :class="['bt bt-s', sort === 'hot' ? 'bt-tg' : 'bt-o']"
+            @click="setSort('hot')"
+          >
+            {{ tp('sort_hot') }}
+          </button>
+          <input
+            v-model="qDraft"
+            class="pm__q"
+            :placeholder="tp('search_placeholder')"
+            @input="onSearchInput"
+            @keyup.enter="doSearch"
+          />
+          <button class="bt bt-o bt-s" @click="doSearch">{{ tp('find_plugin') }}</button>
+          <button class="bt bt-o bt-s" @click="resetFilters">{{ tp('reset_filters') }}</button>
+          <button
+            v-if="tab !== 'official'"
+            class="bt bt-p bt-s pm__upload-btn"
+            @click="openUpload"
+          >
+            {{ tp('upload_plugin') }}
+          </button>
+          <!-- Issue #5518：「上传」旁的无代码创建向导（OpenAPI URL / MCP 地址 / 现有 Skill） -->
+          <button
+            v-if="tab !== 'official'"
+            class="bt bt-o bt-s pm__create-btn"
+            @click="openWizard"
+          >
+            {{ tp('create_plugin') }}
+          </button>
+        </div>
+      </div>
+
+      <!-- repo 无当前仓库提示 -->
+      <div v-if="tab === 'repo' && !currentRepo" class="ts t2 pm__norepo">
+        {{ tp('no_repo_selected') }}
+      </div>
+
+      <!-- 左右分栏：分类筛选 + 右侧内容 -->
+      <div v-else class="pm__cols">
+        <div class="pm__main">
+          <div class="pm__tags">
+            <a
+              :class="['skill-tag-filter', { ac: activeTagId === '' }]"
+              href="javascript:void(0)"
+              :style="tagStyle(activeTagId === '')"
+              @click="switchTag('')"
+              >{{ tp('all_categories') }}</a
+            >
+            <a
+              v-for="c in categories"
+              :key="c.id"
+              :class="['skill-tag-filter', { ac: activeTagId === String(c.id) }]"
+              href="javascript:void(0)"
+              :style="tagStyle(activeTagId === String(c.id))"
+              @click="switchTag(String(c.id))"
+            >
+              <span v-if="c.icon" class="pm__tag-ic">{{ c.icon }}</span
+              >{{ c.name }}
+            </a>
+          </div>
+          <div class="pm__gridwrap">
+            <div v-if="listLoading" class="scn-loading"><span class="scn-spinner"></span></div>
+            <!-- 搜索结果分支（/plugins/search 全局命中，不 paginate；行内展示命中原因） -->
+            <div v-else-if="searchMode" class="rgrid">
+              <div v-for="p in searchHits" :key="p.id" class="rc" @click="openDetail(p.id)">
+                <div class="rh">
+                  <span class="feat-ic pm-feat-ic">🧩</span>
+                  <span class="rn" :title="fullName(p)">{{ fullName(p) }}</span>
+                </div>
+                <div class="rd" style="margin-bottom: 8px" :title="p.description || ''">
+                  {{ p.description || '' }}
+                </div>
+                <div v-if="p.match_reason" class="ro pm__matchreason"
+                  >🎯 {{ tp('search_match') }}：{{ p.match_reason }}</div
+                >
+                <div class="ro">v{{ p.version || '—' }} · {{ p.author || tp('author_unknown') }}</div>
+                <div class="rf">
+                  <button class="bt bt-o bt-s" @click.stop="openDetail(p.id)">
+                    {{ tp('view') }}
+                  </button>
+                </div>
+              </div>
+            </div>
+            <div v-else-if="!plugins.length" class="ts t3 pm__empty">
+              {{ tp('no_plugins') }}
+            </div>
+            <div v-else class="rgrid">
+              <div
+                v-for="p in plugins"
+                :key="p.id"
+                class="rc"
+                :style="{ '--fg1': pmGradient(p).g1, '--fg2': pmGradient(p).g2 }"
+                @click="openDetail(p.id)"
+              >
+                <div class="rh">
+                  <span class="feat-ic pm-feat-ic">🧩</span>
+                  <span :class="['tg', scopeTagClass(p)]" style="font-size: 9px">{{
+                    scopeLabel(p.scope)
+                  }}</span>
+                  <span v-if="p.category_name" class="tg pm__cat-tag">{{
+                    p.category_name
+                  }}</span>
+                  <span v-if="p.certified" class="tg pm__cert-tag" title="official">✓</span>
+                  <span class="rn" :title="fullName(p)">{{ fullName(p) }}</span>
+                </div>
+                <div class="rd" style="margin-bottom: 8px" :title="p.description || ''">
+                  {{ p.description || '' }}
+                </div>
+                <div class="ro">
+                  v{{ p.version || '—' }} · {{ p.author || tp('author_unknown')
+                  }}<template v-if="p.updated_at"> · {{ p.updated_at }}</template>
+                </div>
+                <div v-if="p.usage_count > 0" class="ro">
+                  {{ p.usage_count }} {{ tp('scenes_in_use') }}
+                </div>
+                <div class="rf">
+                  <span class="s pm__like" @click.stop="onLike(p)">
+                    {{ p.liked_by_me ? '❤️' : '🤍' }} {{ p.like_count || 0 }}
+                  </span>
+                  <button class="bt bt-o bt-s" @click.stop="openDetail(p.id)">
+                    {{ tp('view') }}
+                  </button>
+                </div>
+              </div>
+            </div>
+            <!-- 分页器（搜索态不 paginate，隐藏） -->
+            <div v-if="!searchMode" class="pm__pager">
+              <button class="bt bt-o bt-s" :disabled="page <= 1" @click="goPage(page - 1)">
+                ‹
+              </button>
+              <span class="pm__pginfo"
+                >{{ page }} / {{ totalPages }} ({{ total
+                }}{{ tp('items_count_suffix') }})</span
+              >
+              <button
+                class="bt bt-o bt-s"
+                :disabled="page >= totalPages"
+                @click="goPage(page + 1)"
+              >
+                ›
+              </button>
+              <select
+                :value="pageSize"
+                class="pm__pgsize"
+                @change="setPageSize($event.target.value)"
+              >
+                <option value="20">20{{ tp('per_page_suffix') }}</option>
+                <option value="50">50{{ tp('per_page_suffix') }}</option>
+                <option value="100">100{{ tp('per_page_suffix') }}</option>
+              </select>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- ═══ 插件详情抽屉（右侧 overlay；就地概览/凭据/参数配置）═══ -->
+<!-- 插件详情：与技能同构的整页布局 -->
 
     <!-- ═══ 上传插件弹窗（L0 门禁先行 + 结构化错误清单）═══ -->
     <AGModal :open="showUpload" :title="tp('upload.title')" @close="showUpload = false">
@@ -819,6 +822,7 @@
         </AGButton>
       </template>
     </AGModal>
+</template>
   </div>
 </template>
 
