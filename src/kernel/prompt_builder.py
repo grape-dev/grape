@@ -843,6 +843,10 @@ Never include in the comment body: thinking narration ("让我…", "现在…",
 # 附件文件扩展名分类
 _ATTACH_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp"}
 
+# Issue #6070：图片分析指引文案单源，避免附件段与 user-images 段两处漂移
+_IMAGE_ANALYZE_GUIDE = ("Images: analyze the image content to get a description "
+                        "(analysis method is described in your current skill's SKILL.md).")
+
 # Issue #315: user-images 鉴权下载结果缓存（repo_key+issue 维度，TTL 一次流水线）
 _USER_IMAGE_CACHE: dict = {}
 
@@ -921,7 +925,7 @@ def _collect_user_images_for_injection(repo_key: str, owner: str, repo: str, iss
             for a in ok_items:
                 lines.append(f"- user image {a['filename']}: {a['url']}")
             if agent_type == "vod":
-                lines.append("Images: analyze the image content to get a description (analysis method is described in your current skill's SKILL.md).")
+                lines.append(_IMAGE_ANALYZE_GUIDE)
             elif agent_type == "coding":
                 lines.append("Images: download them into the current working directory and analyze them as requirement reference material.")
     if failed_items:
@@ -1063,35 +1067,51 @@ def _inject_attachments_by_role(parts, repo_key, issue_id, agent_type, runtime_i
     # 避免无附件时误导 Agent 反复调用确认为空甚至编造图片描述。
     # 本函数是 issue_opened / a2a_event / 澄清续办等全部 Issue 事件入口的统一注入点，
     # 门控放在此处天然覆盖所有入口，无需逐入口修补。
+    # Issue #6070：在此门控基础上补齐数量口径与按附件类型的处理指引。
     _has_generic_attachments = bool(_images or _files)
+    _attach_count = len(_images) + len(_files)
+    _images_analyzed_note = ("Image attachments have been analyzed by the VOD Agent; "
+                             "see the descriptions in the prior Agent summary.")
 
-    # --- VOD：强制读取所有附件 ---
-    if agent_type == "vod":
-        if _has_generic_attachments:
-            _lines = []
-            for a in _images:
-                _lines.append(f"- image {a['filename']}: {a['url']}")
-            for a in _files:
-                _lines.append(f"- file {a['filename']}: {a['url']}")
-            parts.append(
-                "\n## User Attachments\n"
-                "The Issue contains the following user-uploaded attachments; read ALL of them to understand the user's requirement:\n"
-                + "\n".join(_lines) + "\n"
-                "- Images: analyze the image content to get a description (analysis method is described in your current skill's SKILL.md).\n"
-                "- Text/code/documents: download them into the current working directory, then read the content with the read tool.\n"
-                "- After image analysis completes, include the image description in the A2A handoff context for downstream Agents to reference.\n"
-            )
+    # --- VOD：强制读取所有附件（Issue #6070：仅有真实附件时才渲染附件段） ---
+    # 计数与列表双口径：count 由真实附件列表派生（单一事实源），避免事件侧
+    # attachments_count 与实际附件不一致时误报；列表为空则整段不渲染。
+    if agent_type == "vod" and _has_generic_attachments:
+        _lines = []
+        for a in _images:
+            _lines.append(f"- image {a['filename']}: {a['url']}")
+        for a in _files:
+            _lines.append(f"- file {a['filename']}: {a['url']}")
+        _guide = []
+        if _images:
+            _guide.append("- " + _IMAGE_ANALYZE_GUIDE)
+            _guide.append(
+                "- After image analysis completes, include the image description in the "
+                "A2A handoff context for downstream Agents to reference.")
+        if _files:
+            _guide.append(
+                "- Text/code/documents: download them into the current working directory, "
+                "then read the content with the read tool.")
+        parts.append(
+            "\n## User Attachments\n"
+            f"The Issue contains {_attach_count} user-uploaded attachment(s); "
+            "read ALL of them to understand the user's requirement:\n"
+            + "\n".join(_lines) + "\n"
+            + "\n".join(_guide) + "\n"
+        )
 
-    # --- Issue：只注入文件名清单 ---
+    # --- Issue：只注入文件名清单（Issue #6070：仅按真实附件分段） ---
     elif agent_type == "issue":
         _names = [a["filename"] for a in _files] + [a["filename"] for a in _images]
         if _names:
-            parts.append(
-                "\n## User Attachments\n"
-                f"The user uploaded the following attachments: {', '.join(_names)}\n"
-                "Image attachments have been analyzed by the VOD Agent; see the descriptions in the prior Agent summary. "
-                "Non-image attachments can be referenced by filename when handing off to the coding agent via A2A.\n"
-            )
+            _lines = [f"The user uploaded {len(_names)} attachment(s): {', '.join(_names)}"]
+            if _images:
+                _lines.append(_images_analyzed_note)
+            if _files:
+                _lines.append(
+                    "Non-image attachments can be referenced by filename when "
+                    "handing off to the coding agent via A2A.")
+            parts.append("\n## User Attachments\n" + "\n".join(_lines) + "\n")
 
     # --- Coding：非图片附件文件名 + URL + 强制读取指引 ---
     elif agent_type == "coding":
@@ -1099,10 +1119,17 @@ def _inject_attachments_by_role(parts, repo_key, issue_id, agent_type, runtime_i
             _lines = [f"- {a['filename']}: {a['url']}" for a in _files]
             parts.append(
                 "\n## User Attachments\n"
-                "The following user-uploaded attachments must ALL be downloaded into the current working directory and read with the read tool, "
+                f"The following {len(_files)} user-uploaded file(s) must ALL be downloaded "
+                "into the current working directory and read with the read tool, "
                 "as reference material for implementing the requirement:\n"
                 + "\n".join(_lines) + "\n"
-                "Image attachments have been analyzed by the VOD Agent; see the descriptions in the prior Agent summary.\n"
+                + (_images_analyzed_note + "\n" if _images else "")
+            )
+        elif _images:
+            # 仅有图片附件：coding 不注入图片 URL（由 VOD 分析），但需显式提示已分析
+            parts.append(
+                "\n## User Attachments\n"
+                f"The Issue contains {len(_images)} image attachment(s); " + _images_analyzed_note + "\n"
             )
 
     # --- Issue #315：GitCode 编辑器上传图片（user-images）鉴权下载结果注入 ---
