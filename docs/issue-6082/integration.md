@@ -85,12 +85,25 @@ run 写完 `input.json` 后调用一次。返回登记记录：
 }
 ```
 
+**核验对象优先级（登记口径 = 核验口径）**：
+
+1. 显式 `artifact_bytes`（下游通过 artifact 接口取回的内容）——用该字节重算，`source=artifact`；
+2. 否则取 `meta.input_source`（登记时写入的源文件相对路径），经 `_resolve_within` 安全解析后重算；
+3. 存量 run 无 `meta.input_source` 字段时，缺省回退 `<run_dir>/input.json`。
+
+> 已登记 `meta.input_source` 越界/非法时按不可验处理，**不**退回 `input.json`，避免登记口径与
+> 核验口径漂移；失败 `code`/`warning` 按真实原因区分（已登记 source 缺失/非法不谎报 `input.json` 缺失）。
+
 | 场景 | 结果 |
 |------|------|
 | `meta.input_hash` 非空且重算一致 | `verifiable=true, match=true, code=ok` |
 | `meta.input_hash` 为空（存量 run） | `verifiable=false, match=false, code=input_hash_missing, warning=...` |
 | `artifact_bytes` 提供（下游取回内容） | 用该字节重算，`source=artifact`（真正独立核验） |
-| 磁盘 `input.json` 缺失 | `verifiable=false, code=input_missing, warning=...` |
+| `meta.input_source` 已登记且文件存在 | 以该 source 重算（登记口径 = 核验口径） |
+| `meta.input_source` 缺省（存量 run） | 回退 `<run_dir>/input.json` 重算 |
+| 已登记 `meta.input_source` 文件缺失 | `verifiable=false, code=input_source_missing, warning=...` |
+| 已登记 `meta.input_source` 越界/非法 | `verifiable=false, code=input_source_invalid, warning=...` |
+| 未登记 source 且磁盘 `input.json` 缺失 | `verifiable=false, code=input_missing, warning=...` |
 | 重算不一致 | `verifiable=true, match=false, code=input_hash_mismatch, warning=...` |
 
 `build_input_integrity_receipt` 在不可验/不一致时 `log.warning`；收据**不得**把

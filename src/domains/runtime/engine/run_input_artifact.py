@@ -457,12 +457,22 @@ def verify_input_integrity(run_dir: str, *, artifact_bytes: bytes | None = None,
     ``meta.input_source``（经 ``_resolve_within`` 安全解析）> 缺省 ``<run_dir>/input.json``
     （存量 run 无 ``input_source`` 字段时）。缺 ``input_hash`` / 缺文件一律
     ``verifiable=False``，带 ``code`` 与 ``warning``，不当作通过。
+
+    失败戳记按真实原因区分（``warning`` 不谎报 ``input.json`` 缺失）：
+
+    - ``input_hash_missing``：``meta.input_hash`` 未登记；
+    - ``input_source_missing``：已登记 ``meta.input_source`` 文件缺失；
+    - ``input_source_invalid``：已登记 ``meta.input_source`` 越界/非法，无法安全解析；
+    - ``input_missing``：未登记 source 且缺省 ``<run_dir>/input.json`` 缺失。
     """
     run_dir = _norm_run_dir(run_dir)
     meta = dict(meta) if isinstance(meta, dict) else _load_run_meta(run_dir)
     expected = str(meta.get(FIELD_INPUT_HASH) or "")
     actual = ""
     source = ""
+    registered_source = ""
+    rel_source = INPUT_PATH
+    path_invalid = False
     if artifact_bytes is not None:
         actual = sha256_bytes(artifact_bytes)
         source = "artifact"
@@ -470,14 +480,16 @@ def verify_input_integrity(run_dir: str, *, artifact_bytes: bytes | None = None,
         # 登记口径 = 核验口径：以 meta.input_source 为核验对象（经 _resolve_within 安全解析），
         # 缺省回退 <run_dir>/input.json（存量 run 无 input_source 字段）。若已登记的 source
         # 越界/非法，按不可验处理，不退回 input.json 造成口径漂移。
-        rel_source = str(meta.get(FIELD_INPUT_SOURCE) or INPUT_PATH)
+        registered_source = str(meta.get(FIELD_INPUT_SOURCE) or "").strip()
+        rel_source = registered_source or INPUT_PATH
+        source = rel_source
         try:
             p = _resolve_within(run_dir, rel_source)
         except RunArtifactPathNotAllowed:
             p = ""
+            path_invalid = True
         if p and os.path.isfile(p):
             actual = sha256_file(p)
-            source = rel_source
 
     base = {
         "item": "upstream_untampered",
@@ -490,6 +502,16 @@ def verify_input_integrity(run_dir: str, *, artifact_bytes: bytes | None = None,
                 "code": "input_hash_missing",
                 "warning": "meta.input_hash 未登记：上游零篡改不可独立核验（存量 run 需补登记）"}
     if not actual:
+        if path_invalid:
+            return {**base, "verifiable": False, "match": False,
+                    "code": "input_source_invalid",
+                    "warning": f"已登记 meta.input_source={rel_source!r} 越界/非法："
+                               "无法安全解析，无法重算上游零篡改"}
+        if registered_source:
+            return {**base, "verifiable": False, "match": False,
+                    "code": "input_source_missing",
+                    "warning": f"已登记 meta.input_source={rel_source!r} 缺失："
+                               "无法重算上游零篡改"}
         return {**base, "verifiable": False, "match": False,
                 "code": "input_missing",
                 "warning": "runs/<id>/input.json 缺失：无法重算上游零篡改"}

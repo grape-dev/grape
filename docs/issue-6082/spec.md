@@ -36,7 +36,7 @@ Issue #531 / run 581 clean 段中 qa 与 sre 交叉确认：
 
 - `run_input_artifact.py`：登记（写 `meta.input_hash` + `artifacts.json` 清单）、按
   stage+path 取回、sha256 独立重算、收据项构造与「不可验」告警、路径安全、原子写。
-- 契约文档 + 载荷 schema + 31 条 run 级用例。
+- 契约文档 + 载荷 schema + 33 条 run 级用例。
 
 ### Out
 

@@ -59,7 +59,9 @@
         "actual": {"type": "string"},
         "code": {
           "type": "string",
-          "enum": ["ok", "input_hash_missing", "input_missing", "input_hash_mismatch"]
+          "enum": ["ok", "input_hash_missing", "input_missing",
+                   "input_source_missing", "input_source_invalid",
+                   "input_hash_mismatch"]
         },
         "warning": {"type": "string"}
       }

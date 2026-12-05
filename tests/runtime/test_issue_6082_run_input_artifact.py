@@ -208,6 +208,31 @@ class TestIntegrity:
         assert res["code"] == "input_hash_mismatch"
         assert res["source"] == "data/actual.json"
 
+    def test_verify_registered_source_deleted_is_unverifiable(self, run_dir):
+        _write(os.path.join(run_dir, "data", "actual.json"), '{"rows": [4, 5]}\n')
+        ria.register_input_artifact(run_dir, source="data/actual.json")
+        os.remove(os.path.join(run_dir, "data", "actual.json"))
+        assert os.path.isfile(os.path.join(run_dir, "input.json"))
+        res = ria.verify_input_integrity(run_dir)
+        assert res["verifiable"] is False
+        assert res["match"] is False
+        assert res["code"] == "input_source_missing"
+        assert "data/actual.json" in res["warning"]
+        assert "runs/<id>/input.json 缺失" not in res["warning"]
+
+    def test_verify_registered_source_illegal_is_unverifiable(self, run_dir):
+        with open(os.path.join(run_dir, "input.json"), "rb") as f:
+            digest = hashlib.sha256(f.read()).hexdigest()
+        _write(os.path.join(run_dir, "meta.json"),
+               json.dumps({"input_hash": digest, "input_source": "../evil.json"}))
+        assert os.path.isfile(os.path.join(run_dir, "input.json"))
+        res = ria.verify_input_integrity(run_dir)
+        assert res["verifiable"] is False
+        assert res["match"] is False
+        assert res["code"] == "input_source_invalid"
+        assert "../evil.json" in res["warning"]
+        assert "runs/<id>/input.json 缺失" not in res["warning"]
+
     def test_verify_detects_tamper(self, run_dir):
         ria.register_input_artifact(run_dir)
         _write(os.path.join(run_dir, "input.json"), '{"rows": [7]}\n')
