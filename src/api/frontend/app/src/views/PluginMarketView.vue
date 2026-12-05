@@ -332,8 +332,10 @@
         <a class="ac">🧩 {{ tp('plugins_tab') }}</a>
       </div>
       <div class="sm__intro">
-        <b class="sm__intro-b">{{ tp('plugins_tab') }}</b>
-        {{ tp('market_intro_plugin') }}
+        <div class="sm__intro-line">
+          <b class="sm__intro-b">{{ tp('plugins_tab') }}</b>
+          {{ tp('market_intro_plugin') }}
+        </div>
       </div>
     </div>
     <!-- scope 子页签（与场景/技能同构：sm__subtab 结构 + sm__seg 样式） -->
@@ -2328,6 +2330,9 @@ onBeforeUnmount(function () {
 .pm-top .sm__intro-b {
   color: var(--a);
   font-weight: 600;
+}
+.pm-top .sm__intro-line {
+  padding: 2px 0;
 }
 
 .pm {
