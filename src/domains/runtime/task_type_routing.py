@@ -16,7 +16,6 @@
 """
 from __future__ import annotations
 
-import json
 import re
 from typing import Iterable
 
@@ -186,14 +185,3 @@ def route_echo(title: str, scene_id: str, repo_key: str = "") -> dict:
         "missing_nodes": chk.get("missing", []),
         "constraint_ok": bool(chk.get("ok")),
     }
-
-
-def parse_nodes_json(raw) -> list[dict]:
-    """把 scene_market.nodes_json 解析为节点清单（兼容已解析 list）。"""
-    if isinstance(raw, list):
-        return [n for n in raw if isinstance(n, dict)]
-    try:
-        data = json.loads(raw or "[]")
-        return [n for n in data if isinstance(n, dict)] if isinstance(data, list) else []
-    except (TypeError, ValueError):
-        return []
