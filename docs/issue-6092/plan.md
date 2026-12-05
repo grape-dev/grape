@@ -24,7 +24,7 @@
 
 ## C 场景健康标记
 
-`scenes.list_scenes_market` 对 `scope=repo` 的已应用场景调用既有 `_scene_engine_status`，回显 `health.all_offline/offline_nodes/selector_dead_nodes/degraded`；探测失败降级不阻断列表。
+`scenes.list_scenes_market` 对 `scope=repo` 的已应用场景调用既有 `_scene_engine_status`，回显 `health.all_offline/offline_nodes/selector_dead_nodes/degraded`；探测失败降级不阻断列表。scene-market 增加「仓库场景」作用域入口，`scope=repo` 时携带当前仓库 `repo=` 拉取，使健康徽标真正落到已渲染卡片；无仓库上下文时前端提示先选仓、后端 fail-closed 返回空，避免跨仓列表。
 
 ## 换场景
 
