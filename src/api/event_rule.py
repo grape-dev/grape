@@ -234,11 +234,10 @@ def _resolve_changes(payload: dict) -> dict:
 
 
 def evaluate_event_action(event_type: str, payload: dict, vcs_source: str = "",
-                          repo_key: str = "", bot_usernames=None) -> dict:
+                          bot_usernames=None) -> dict:
     """L1 准入判定：返回 {decision, reason, actor_type, side_effect}。
 
     vcs_source: VCS 平台标识（gitcode/github/gitlab），空=通用规则。
-    repo_key: 事件所属仓库（Issue #6072；当前作者过滤用平台级 bot 名单，预留给仓级）。
     bot_usernames: 调用方已取的 bot 账号集合（Issue #6072 热路径复用，
         避免评论作者过滤与 actor 判定各自重复查库）。
     匹配优先级：平台专属规则 → 通用规则（vcs_source=''）。

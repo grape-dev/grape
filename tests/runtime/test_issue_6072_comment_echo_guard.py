@@ -258,6 +258,44 @@ class TestCommentIncrementGuard:
         assert out["skip"] is True, out
 
 
+class TestCommentIncrementDbClock:
+    """Issue #6072 复审：增量窗口 cutoff 必须按存储层时间口径（db_now_str）生成。"""
+
+    def test_recent_rows_uses_db_wall_clock_cutoff(self, monkeypatch):
+        from src.domains.runtime.pipeline import comment_increment as ci
+        calls = {}
+
+        def _fake_db_now(offset=0):
+            calls["offset"] = offset
+            calls["invoked"] = True
+            return "2000-01-01 00:00:00"
+
+        monkeypatch.setattr("src.kernel.time_utils.db_now_str", _fake_db_now)
+        _clean()
+        ci._recent_event_rows(RK, "#5", "issue_comment", "coding", 86400)
+        assert calls.get("invoked") is True, "cutoff 必须走 db_now_str（非 datetime.now(utc)）"
+        assert calls.get("offset") == -86400, calls
+
+    def test_snapshot_read_failure_does_not_skip(self):
+        """权威读口失败时快照不可信，必须放行而非误判无增量（Issue #6072 复审）。"""
+        from src.domains.runtime.pipeline.comment_increment import (
+            comment_increment_fingerprint, evaluate_comment_increment)
+        _clean()
+        TestCommentIncrementGuard()._seed_stage()
+        payload = _note_payload("状态同步")
+        fp = comment_increment_fingerprint(RK, "#5", "issue_comment", "coding", payload)
+        TestCommentIncrementGuard()._store_prev(fp)
+        orig = __import__("src.api.session_store", fromlist=["get_issue_stage_read"]).get_issue_stage_read
+        import src.api.session_store as ss
+        ss.get_issue_stage_read = lambda rk, i: (None, True)
+        try:
+            out = evaluate_comment_increment(RK, "#5", "issue_comment", "coding", payload)
+        finally:
+            ss.get_issue_stage_read = orig
+        assert out["skip"] is False, out
+        assert out["fingerprint"].get("snapshot_ready") is False, out
+
+
 class TestPipelineCommentIncrementIntegration:
     """验收 (c) 集成路径：run_pipeline 的增量拦截与指纹落库（非仅 helper 单测）。"""
 
@@ -271,12 +309,12 @@ class TestPipelineCommentIncrementIntegration:
                 (status, RK, num))
             db.commit()
 
-    def _run(self, monkeypatch, note, cid=6072101):
+    def _run(self, monkeypatch, note, cid=6072101, author="alice"):
         from src.api import event_pipeline as ep
         monkeypatch.setattr(ep, "_enqueue_pipeline_task", lambda *a, **k: None)
         monkeypatch.setattr("src.domains.mgmt.public.get_all_bot_usernames",
                             lambda: ["grape_bot"])
-        raw = json.dumps(_note_payload(note, author="alice", cid=cid)).encode()
+        raw = json.dumps(_note_payload(note, author=author, cid=cid)).encode()
         return ep.run_pipeline(raw, {"X-GitCode-Event": "Note Hook"},
                                account="test/i6072", repo_key_override="test/i6072")
 
@@ -308,6 +346,30 @@ class TestPipelineCommentIncrementIntegration:
         assert second.get("skipped") == "comment_no_increment", second
         assert "comment_no_increment" in _skipped_reasons()
         assert len(self._event_payloads()) == before, "无增量不得新增评论事件"
+
+
+    def test_bot_author_comment_not_persisted(self, monkeypatch):
+        """验收 (a) 集成路径：run_pipeline 对 bot 自身评论不落 events（非仅 helper 单测）。
+
+        构造「评论作者=bot、webhook 操作者=托管人」的真实形态（user-token 仓回执），
+        actor 判定为人类、不触发 self_loop，必须由作者过滤在 L1 拦下。
+        """
+        from src.api import event_pipeline as ep
+        _clean()
+        self._seed_stage()
+        monkeypatch.setattr(ep, "_enqueue_pipeline_task", lambda *a, **k: None)
+        monkeypatch.setattr("src.domains.mgmt.public.get_all_bot_usernames",
+                            lambda: ["grape_bot"])
+        payload = _note_payload("任务已完成", author="alice", cid=6072131)
+        payload["object_attributes"]["author"] = {"username": "grape_bot"}
+        raw = json.dumps(payload).encode()
+        out = ep.run_pipeline(raw, {"X-GitCode-Event": "Note Hook"},
+                              account="test/i6072", repo_key_override="test/i6072")
+        assert out.get("skipped", "") == "", out
+        assert any(r.startswith("bot_self_comment:grape_bot") for r in _skipped_reasons()), \
+            _skipped_reasons()
+        assert self._event_payloads() == []
+        assert _comment_events() == []
 
 
 class TestA2AEndpointSeqScopeIntegration:
@@ -381,6 +443,69 @@ class TestA2AEndpointSeqScopeIntegration:
         assert payload.get("source_seq") == live_seq, payload
         assert payload.get("ref_seq_scope") == "live", payload
         assert payload.get("source_seq_scope") == "live", payload
+
+
+    def _post_and_payload(self, monkeypatch, session_key, source_seq, token):
+        from fastapi.testclient import TestClient
+        from src.api.main import app
+        body = {
+            "agent": "coding",
+            "payload": {
+                "repository": self.A2A_REPO, "account": "alice",
+                "issue_number": "5", "context": "seq scope integration",
+                "source_event_seq": source_seq,
+            },
+        }
+        resp = TestClient(app).post(
+            "/api/a2a", json=body,
+            headers={"Authorization": f"Bearer {token}"})
+        assert resp.status_code == 200, resp.text
+        from src.kernel.session_manager import db, db_lock
+        with db_lock:
+            row = db.cursor().execute(
+                "SELECT payload FROM events WHERE repo_key=? AND event_type='a2a_event' "
+                "ORDER BY seq DESC LIMIT 1", (self.A2A_RK,)).fetchone()
+        assert row and row[0], "a2a 派发必须落事件"
+        return json.loads(row[0])
+
+    def test_non_live_ref_normalized_to_live_source(self, monkeypatch):
+        """ref 非 live、source live → ref 归一为 source（非静默覆盖，留日志）。"""
+        from src.domains.runtime.event_store import append_event
+        from src.kernel.auth_sdk.auth_token import issue_session_token
+
+        _clean()
+        self._seed()
+        live_seq = append_event(self.A2A_RK, "issue_comment", issue_id="#5",
+                                agent_type="coding", status="completed")
+        session_key = "sess-i6072-ref-nonlive"
+        self._seed_source_task(session_key, 38001)
+        token = issue_session_token(session_key=session_key, repo_key=self.A2A_RK,
+                                    agent_type="coding")
+        monkeypatch.setattr("src.kernel.token_resolver.TokenResolver.get_token",
+                            lambda self, rk: "")
+        payload = self._post_and_payload(monkeypatch, session_key, live_seq, token)
+        assert payload.get("ref_seq") == live_seq, payload
+        assert payload.get("source_seq") == live_seq, payload
+        assert payload.get("ref_seq_scope") == "live", payload
+        assert payload.get("source_seq_scope") == "live", payload
+
+    def test_both_non_live_kept_for_audit(self, monkeypatch):
+        """ref/source 皆非 live → 保留原值 + scope 空，不静默丢弃审计线索。"""
+        from src.kernel.auth_sdk.auth_token import issue_session_token
+
+        _clean()
+        self._seed()
+        session_key = "sess-i6072-both-nonlive"
+        self._seed_source_task(session_key, 38001)
+        token = issue_session_token(session_key=session_key, repo_key=self.A2A_RK,
+                                    agent_type="coding")
+        monkeypatch.setattr("src.kernel.token_resolver.TokenResolver.get_token",
+                            lambda self, rk: "")
+        payload = self._post_and_payload(monkeypatch, session_key, 38002, token)
+        assert payload.get("ref_seq") == 38001, payload
+        assert payload.get("source_seq") == 38002, payload
+        assert payload.get("ref_seq_scope") == "", payload
+        assert payload.get("source_seq_scope") == "", payload
 
 
 class TestLiveSeqScope:

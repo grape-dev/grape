@@ -29,7 +29,6 @@ from __future__ import annotations
 
 import hashlib
 import os
-from datetime import datetime, timedelta, timezone
 
 from src.kernel.config import log
 
@@ -61,20 +60,30 @@ def _note_text(payload) -> str:
     return str(_oa.get("note") or _cm.get("body") or payload.get("body") or "")
 
 
-def _issue_snapshot(repo_key: str, issue_id: str) -> tuple[str, str]:
-    """(stage, business_status)；读失败返回空串（降级为按内容判增量）。"""
+def _issue_snapshot(repo_key: str, issue_id: str) -> tuple[str, str, bool]:
+    """(stage, business_status, snapshot_ready)。
+
+    用 ``get_issue_stage_read`` 区分「确定性无记录」与「权威读口失败」（Issue
+    #6072 复审）：读失败时 ``snapshot_ready=False``，调用方据此放行、不判无增量，
+    避免瞬时 DB/provider 故障把真实评论静默吞掉；确定性无阶段时 ready 仍为 True
+    （空 stage 是可信的快照，可与历史指纹比对）。
+    """
     stage = ""
     status = ""
+    ready = True
     try:
-        from src.api.session_store import get_issue_stage, get_issue_status
-
-        st = get_issue_stage(repo_key, issue_id) or {}
+        from src.api.session_store import (
+            get_issue_stage_read, get_issue_status)
+        st, read_failed = get_issue_stage_read(repo_key, issue_id)
+        st = st or {}
         stage = str(st.get("stage") or "")
         status = str(get_issue_status(repo_key, issue_id) or "")
+        ready = not read_failed
     except Exception as e:  # noqa: BLE001 - 快照读失败不阻断派发
+        ready = False
         log.warning(f"comment-increment snapshot read failed repo={repo_key} "
                     f"issue={issue_id}: {e}")
-    return stage, status
+    return stage, status, ready
 
 
 def comment_increment_fingerprint(repo_key: str, issue_id: str, event_type: str,
@@ -92,7 +101,7 @@ def comment_increment_fingerprint(repo_key: str, issue_id: str, event_type: str,
     except Exception as e:  # noqa: BLE001 - 指纹失败返回空内容哈希（不判无增量）
         log.warning(f"comment-increment content hash failed: {e}")
         content_hash = ""
-    stage, status = _issue_snapshot(repo_key, issue_id)
+    stage, status, snapshot_ready = _issue_snapshot(repo_key, issue_id)
     material = "|".join([event_type, agent_type or "", stage, status,
                          str(actor or ""), content_hash])
     digest = hashlib.sha1(material.encode("utf-8")).hexdigest()[:_DIGEST_CHARS]
@@ -104,15 +113,19 @@ def comment_increment_fingerprint(repo_key: str, issue_id: str, event_type: str,
         "agent_type": agent_type or "",
         "event_type": event_type or "",
         "actor": str(actor or ""),
+        "snapshot_ready": snapshot_ready,
     }
 
 
 def _recent_event_rows(repo_key: str, issue_id: str, event_type: str,
                        agent_type: str, window: float) -> list:
     from src.domains.runtime.event_store import db, db_lock
+    from src.kernel.time_utils import db_now_str
 
-    since = (datetime.now(timezone.utc) - timedelta(seconds=window)).strftime(
-        "%Y-%m-%d %H:%M:%S")
+    # created_at 在 MySQL 下是本地墙钟（schema_ddl DEFAULT CURRENT_TIMESTAMP），
+    # SQLite 下是 UTC 无时区串；cutoff 必须用存储层口径生成，否则时区错位会把
+    # 24h 窗口放大到 32h（Issue #1487 反面案例 / Issue #6072 复审）。
+    since = db_now_str(-int(round(window)))
     with db_lock:
         c = db.cursor()
         # 有界 LIMIT（_SCAN_LIMIT）按 cursor 迭代读取，避免 fetchall 长扫描持锁
@@ -163,6 +176,11 @@ def evaluate_comment_increment(repo_key: str, issue_id: str, event_type: str,
                                        payload, actor=actor)
     if not fp.get("content_hash"):
         return {"skip": False, "reason": "", "detail": "", "fingerprint": fp}
+    if not fp.get("snapshot_ready", True):
+        # Issue #6072 复审：权威读口失败时快照不可信，放行（不判无增量），避免
+        # 两次读失败把真实评论误判为 comment_no_increment 静默丢弃。
+        return {"skip": False, "reason": "", "detail": "snapshot_unavailable",
+                "fingerprint": fp}
     last = last_dispatched_fingerprint(repo_key, issue_id, event_type, agent_type)
     if last and str(last.get("digest") or "") == fp["digest"]:
         detail = (f"digest={fp['digest']} content_hash={fp['content_hash']} "

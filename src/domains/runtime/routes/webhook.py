@@ -3933,9 +3933,16 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
             _ref_live = bool(_a2a_ref_seq) and _is_live_seq(repo_key, int(_a2a_ref_seq))
             _src_live = bool(_source_seq) and _is_live_seq(repo_key, int(_source_seq))
             if not _ref_live and _src_live:
+                # 归一不是静默覆盖：留日志保留原 ref 值，审计可回溯（Issue #6072 复审）。
+                log.info(
+                    f"A2A: normalize non-live ref_seq={_a2a_ref_seq} to live "
+                    f"source_seq={_source_seq} (repo={repo_key})")
                 _a2a_ref_seq = int(_source_seq)
                 _ref_live = True
             if not _src_live and _ref_live:
+                log.info(
+                    f"A2A: normalize non-live source_seq={_source_seq} to live "
+                    f"ref_seq={_a2a_ref_seq} (repo={repo_key})")
                 _source_seq = int(_a2a_ref_seq)
                 _src_live = True
             _ref_seq_scope = "live" if _ref_live else ""

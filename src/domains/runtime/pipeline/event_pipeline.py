@@ -4128,7 +4128,7 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
             _vcs_source = evt.get("source", "") or ""
             _d = evaluate_event_action(
                 event_type, evt.get("payload", {}) or {},
-                vcs_source=_vcs_source, repo_key=repo_key,
+                vcs_source=_vcs_source,
                 # Issue #6072：复用上面已取的 bot 名单，避免评论作者过滤再查一次库。
                 bot_usernames=set(_bot_usernames_early) if actor else None)
             if _d["decision"] == "skip":
