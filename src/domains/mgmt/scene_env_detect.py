@@ -148,7 +148,7 @@ def _chat(prompt: str, stats: dict | None = None) -> str:
 
 
 # 缓存版本：召回正则 / PROMPT 口径变化时必须递增，否则旧结果不会失效
-_CACHE_VERSION = 27
+_CACHE_VERSION = 28
 # 并发上限：一次点击 4 个技能并行裁定；>4 对总墙钟无收益，反而放大网关限流
 _MAX_WORKERS = 4
 # 凭据视为「已配置」的最短长度：华为云 AK≈20 位、SK≈40 位，过短即占位值
@@ -427,6 +427,15 @@ def _skill_result(skill_id: int, agent: str, stats: dict | None = None) -> tuple
         req = list(judged.get("required") or [])
         # 只做安全过滤（保留名/形状），不再用正则改写模型结论
         req = [r for r in req if r.get("name") and _NAME_RE.match(r["name"]) and not _is_platform(r["name"])]
+        # 已知变量（凭据等）用固定文案，避免模型给出的「VAR 的值」这类空洞占位
+        for _r in req:
+            _hint = _FILL_HINTS.get(_r["name"])
+            if not _hint and _r["name"] in _CRED_KEYS:
+                _hint = (None, _CRED_KEYS[_r["name"]][1])
+            if _hint and (not _r.get("fill") or "的值" in str(_r.get("fill"))):
+                _r["fill"] = _hint[1]
+                _r["placeholder"] = f"请填入：{_hint[1]}"
+                _r.setdefault("example", _EXAMPLE_HINTS.get(_r["name"], ""))
         others = _classify_other(content, cands, {r["name"] for r in req})
         for d in judged.get("demoted") or []:
             if d["name"] not in {o["name"] for o in others}:
