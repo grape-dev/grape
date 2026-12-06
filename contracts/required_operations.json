@@ -824,7 +824,9 @@
         "was": "str | list[str]（字符串逗号串透传）",
         "now": "list[str] only（非数组 422）",
         "reason": "#4323 字符串形态静默错挂（用户反馈 14059）——错挂不可逆，宁可显式失败",
-        "migration": "调用方把 \"bug,P1\" 改为 [\"bug\",\"P1\"]"
+        "migration": "调用方把 \"bug,P1\" 改为 [\"bug\",\"P1\"]",
+        "since": "2.3.1a1",
+        "pr": "#2561"
       },
       {
         "operationId": "gitrepo_issues_comments_list",
@@ -832,7 +834,9 @@
         "was": "顶层数组（上游单页 20 条静默截断）",
         "now": "信封 {comments,total,page,per_page,has_more,truncated}（shape=array 保留兼容期）",
         "reason": "#4092 静默截断与不可定位",
-        "migration": "jq '.[]' → '.comments[]'，或显式 ?shape=array 过渡"
+        "migration": "jq '.[]' → '.comments[]'，或显式 ?shape=array 过渡",
+        "since": "2.3.1a1",
+        "pr": "#2561"
       },
       {
         "operationId": "gitrepo_contents_root",
@@ -840,7 +844,9 @@
         "was": "200 + []（与空目录不可区分）",
         "now": "404 + error_code=ref_not_found（回带 ref/path）",
         "reason": "#3317/#3518/#4455 静默成功语义修复——证据链错标",
-        "migration": "200[] 判空逻辑 → 404 处理；需要列举根目录时省略 ref"
+        "migration": "200[] 判空逻辑 → 404 处理；需要列举根目录时省略 ref",
+        "since": "2.3.1a1",
+        "pr": "#2561"
       },
       {
         "operationId": "gitrepo_pulls_comments_list",
@@ -848,7 +854,9 @@
         "was": "上游升序首页（最新评论在末页，列表最后一条=最新）",
         "now": "默认按时间倒序回读最新一页（order=asc 显式保留旧行为）",
         "reason": "#3608 create 假成功回验——默认读回最新评论，旧调用方显式 order=asc 完全兼容",
-        "migration": "依赖升序语义的调用方显式传 order=asc（分页透传行为不变）"
+        "migration": "依赖升序语义的调用方显式传 order=asc（分页透传行为不变）",
+        "since": "2.3.1a1",
+        "pr": "#2561"
       },
       {
         "operationId": "skills_detail",
@@ -856,7 +864,9 @@
         "was": "get_current_user_or_api_key_or_admin + 管理台限官方技能守卫在 detail 局部（Issue #3855）",
         "now": "同依赖 get_current_user_or_api_key_or_admin；3855 守卫上移到 _skill_read_access 谓词层（admin 仅 official，detail/files/versions/related/comments/sub 全族同口径，非官方 403）",
         "reason": "守卫位置从单端点上移到读授权单一谓词（Issue #4018 收口的延续），行为语义与 base 一致：管理台仍可读官方技能 200、读非官方 403；普通用户侧无变化",
-        "migration": "无迁移——管理台行为与 base 完全一致（此前 round-10 误删守卫造成的 401 窗口已回补）"
+        "migration": "无迁移——管理台行为与 base 完全一致（此前 round-10 误删守卫造成的 401 窗口已回补）",
+        "since": "2.3.1a1",
+        "pr": "#2561"
       },
       {
         "operationId": "feedback_mine",
@@ -864,7 +874,9 @@
         "was": "0-based：page minimum=0 / default=0，page=0 返回首页",
         "now": "1-based：page minimum=1 / default=1，page=0 被拒为 422；合法范围 1..total_pages",
         "reason": "#5012 按 1..total_pages 遍历整页会漏掉最新 feedback（0-based 首页=page 0 未覆盖）——静默漏数据",
-        "migration": "显式传 page 的调用方把 0（首页）改为 1，并按 1..total_pages 遍历；不传 page 的调用方行为不变"
+        "migration": "显式传 page 的调用方把 0（首页）改为 1，并按 1..total_pages 遍历；不传 page 的调用方行为不变",
+        "since": "2.3.1a1",
+        "pr": "#2561"
       },
       {
         "operationId": "gitrepo_pulls_files",
@@ -872,7 +884,9 @@
         "was": "GitCode/GitHub 返回顶层数组；GitLab /changes 由服务端就地解包",
         "now": "恒为信封 {files, _pagination:{page,per_page,changed_files}}（_pagination 无上游来源，由本服务产生）",
         "reason": "#6022 变更统计需与 files 端口径一致；形态分叉导致 GitLab 形态静默取空、大 PR 重复翻页（#6031）",
-        "migration": "jq '.[]' → '.files[]'；总数读 _pagination.changed_files（不可知时为 null，不冒充页内条数）"
+        "migration": "jq '.[]' → '.files[]'；总数读 _pagination.changed_files（不可知时为 null，不冒充页内条数）",
+        "since": "2.3.1b1",
+        "pr": "#3070"
       }
     ]
   }

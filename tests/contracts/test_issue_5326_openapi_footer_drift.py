@@ -93,3 +93,32 @@ def test_source_commit_trusts_git_fallback_on_branch_head(monkeypatch):
 
     monkeypatch.setattr(openapi_mod.subprocess, "run", fake_run)
     assert openapi_mod._source_commit() == "f294e76e15"
+
+
+#: 制品 → (footer 键, 制品内版本取值) —— 三份工件同构（round-4 架构守护 Informational-1）
+_ARTIFACT_VERSIONS = (
+    ("src/api/frontend/shell/openapi.json", "x-source-commit", lambda d: (d.get("info") or {}).get("version", "")),
+    ("help/api/openapi-baseline.json", "x-source-commit", lambda d: (d.get("info") or {}).get("version", "")),
+    ("contracts/openapi_baseline.json", "source_commit", lambda d: d.get("contract_version", "")),
+)
+
+
+def test_footer_commit_tree_version_matches_artifact():
+    """footer 指向的提交，其树内的 CONTRACT_VERSION 必须等于制品声明版本。
+
+    第 3 轮实锤过的缺口：制品 version 已递进到 2.3.1b1，footer 却盖在 `78c9fd87` 上，
+    而该提交树里还是 2.3.1a1 —— 「可解析 + 是祖先」全部成立，导出语义却是假的。
+    本断言把「出处声明」收紧到「出处提交确实产出了这份版本」。
+    """
+    for rel, footer_key, version_of in _ARTIFACT_VERSIONS:
+        data = json.loads((_REPO / rel).read_text(encoding="utf-8"))
+        footer = str(data.get(footer_key) or "").strip()
+        version = str(version_of(data) or "").strip()
+        assert footer and version, f"{rel} 缺 {footer_key} 或版本字段"
+        if footer == "unknown":      # 无 git 环境生成：来源声明不造假，跳过版本对照
+            continue
+        shown = _git("show", f"{footer}:src/api/contract_versioning.py")
+        assert shown.returncode == 0, f"{rel} footer={footer} 取不到该提交的版本常量"
+        assert f'CONTRACT_VERSION = "{version}"' in shown.stdout, (
+            f"{rel} 声明版本 {version}，但 footer {footer} 的树内版本不是它"
+            f"（制品与出处提交不同代）")
