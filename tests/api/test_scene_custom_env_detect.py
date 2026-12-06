@@ -35,7 +35,6 @@ def test_detect_returns_four_tuple_and_resolves_name_only_nodes(monkeypatch):
                         lambda name, user_id=None: {"vod-cli": 44, "deploy-cli": 56}.get(name, 0))
     monkeypatch.setattr(detect_mod, "_skill_text",
                         lambda sid: ("deploy-cli", "deploy-cli", _DEPLOY_MD if sid == 56 else ""))
-    monkeypatch.setattr(detect_mod, "_configured_providers", lambda uid: set())
     monkeypatch.setattr(detect_mod, "_judge", lambda *a, **k: {"required": [], "demoted": []})
 
     items, skipped, trace, warnings = detect_mod.detect("s1", "gitcode:o/r", user_id=1)
@@ -55,4 +54,5 @@ def test_recall_keeps_documented_contract_only():
     cands = detect_mod.recall_candidates(md)
     assert "HUAWEI_AK" in cands
     # LOOP_IDX 被赋值定义，应判定为平台/内部而不是"没有出现"
-    assert detect_mod._classify_other(md, cands, {"HUAWEI_AK"})[0]["kind"] in ("internal", "platform")
+    kinds = {x["name"]: x["kind"] for x in detect_mod._classify_other(md, cands, {"HUAWEI_AK"})}
+    assert kinds["LOOP_IDX"] in ("internal", "platform")

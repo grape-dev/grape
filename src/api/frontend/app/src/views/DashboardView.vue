@@ -609,7 +609,6 @@
                 </div>
               </div>            </div>
 
-
           </div>
           <div class="dbv-advsec dbv-advsep">
             <div class="dbv-advsec-t">{{ t('linked_repo_title') }}</div>
@@ -1713,9 +1712,6 @@ function onBranchMenuOpen() {
 }
 const advFields = ref([])
 const cfgDetecting = ref(false)
-const detectNote = ref('')
-const detectWarn = ref('')
-const detectWarnCode = ref('')
 // 自定义配置项分页：每页 10 条，翻页放右下角
 const ADV_PAGE_SIZE = 10
 const advPage = ref(1)
@@ -2244,6 +2240,7 @@ function t(key, vars) {
     ai_detect_config: '配置项智能识别',
     ai_detect_busy: '识别中…',
     ai_detect_none: '未识别到需要新增的配置项',
+    ai_detect_exists: '已存在同名配置项，无需重复添加',
     ai_detect_done: '已新增 %s 个配置项',
     add_config: '添加配置项',
     label_skill: '技能',
@@ -2442,37 +2439,6 @@ async function detectConfigItems() {
       })
       added++
     })
-    var warns = (r && r.warnings) || []
-    detectWarn.value = warns.length ? String(warns[0].message || '') : ''
-    detectWarnCode.value = warns.length ? String(warns[0].code || '') : ''
-    var tr = (r && r.trace) || {}
-    var aiText = ''
-    if (tr.skills) {
-      if (tr.llm_calls) {
-        aiText = 'AI 已检查 ' + tr.skills + ' 个技能（' + (tr.contract_hits || 0) + ' 个含配置契约）'
-        aiText += '，模型调用 ' + tr.llm_calls + ' 次 / ' + ((tr.llm_ms || 0) / 1000).toFixed(1) + 's'
-      } else if (tr.cache_hits) {
-        aiText = 'AI 结果来自缓存（' + tr.cache_hits + ' 个技能命中，技能内容未变）'
-      } else {
-        aiText = 'AI 已扫描 ' + tr.skills + ' 个技能：均未声明用户配置契约（未触发模型）'
-      }
-    }
-    var skipped = (r && r.skipped) || []
-    if (skipped.length) {
-      var internal = skipped.filter(function (x) { return x.kind === 'internal' })
-      var platform = skipped.filter(function (x) { return x.kind === 'platform' })
-      var parts = []
-      if (internal.length) {
-        var inames = internal.slice(0, 8).map(function (x) { return x.name }).join('、')
-        var imore = internal.length > 8 ? ' 等 ' + internal.length + ' 项' : ''
-        parts.push('脚本自动生成 ' + internal.length + ' 项（' + inames + imore + '）')
-      }
-      if (platform.length) parts.push('平台注入 ' + platform.length + ' 项')
-      detectNote.value = ((items.length || added) ? '另有 ' : '本次识别未发现需要填写的配置项；') + parts.join('，') + '，均不需要填写。'
-      if (aiText) detectNote.value += ' · ' + aiText
-    } else {
-      detectNote.value = aiText
-    }
     if (added) {
       G.app.showToast((t('ai_detect_done') || '已新增 %s 个配置项').replace('%s', String(added)))
     } else if (items.length) {
@@ -5868,29 +5834,7 @@ onBeforeUnmount(function () {
   border-radius: 999px;
   white-space: nowrap;
 }
-.dbv-detect-warn {
-  margin-top: 8px;
-  padding: 6px 10px;
-  border-radius: 8px;
-  background: #fff7e6;
-  border: 1px solid #fde68a;
-  color: #b45309;
-  font-size: 12px;
-  line-height: 1.5;
-}
-.dbv-warn-link {
-  margin-left: 8px;
-  color: #b45309;
-  text-decoration: underline;
-  cursor: pointer;
-  white-space: nowrap;
-}
-.dbv-detect-note {
-  margin-top: 6px;
-  font-size: 12px;
-  line-height: 1.5;
-  color: var(--t3);
-}
+
 .dbv-cf-pager {
   display: flex;
   align-items: center;

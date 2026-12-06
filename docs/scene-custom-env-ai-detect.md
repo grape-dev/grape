@@ -1,6 +1,6 @@
 # 场景自定义配置项识别：AI 读取 SKILL.md 方案（实测记录）
 
-> 记录日期：2026-12-03 ｜ 环境：本地测试环境 `D:/grape-weekly13`（uvicorn :3013）
+> 记录日期：2026-12-03 ｜ 环境：本地测试环境（uvicorn，端口随部署而定）
 > 结论：**按钮已切换为后端 AI 识别（规则召回 + 模型裁定），前端正则仅作降级兜底**；准确率远高于纯正则——7 技能对照：正则精确率 5.2%，AI 100%；全库 105 个 SKILL.md 扫描耗时 32s、模型调用 21 次。
 
 ## 1. 结论先行
@@ -28,7 +28,7 @@ SKILL.md
   └─③ 后处理
         · 剔除平台运行期注入键（ORG_ISSUE_NUMBER / DISPATCH_ID / REPO_KEY …）
         · 名称合法性复核 ^[A-Z][A-Z0-9_]*$（与后端 scene_custom_env 同口径）
-        · 结果按 (skill_id, content_hash, 候选集哈希) 缓存
+        · 结果按 (缓存版本, skill_id, sha1(SKILL.md 内容)) 缓存，容量上限 256（LRU）
 ```
 
 ### 2.2 模型与参数
@@ -151,7 +151,7 @@ SKILL.md
 ## 7. 复现
 
 ```bash
-cd D:/grape-weekly13
+cd <repo>
 
 # 只做规则召回（不调模型）
 python scripts/detect_custom_env.py --skills-root .grape/skills --recall-only
@@ -339,7 +339,7 @@ Prompt 现在要求每条 required 给出示例值：
 约束：只写格式/典型值，严禁编造真实密钥。前端把示例拼进占位文案：
 
 - `请填入：华为云 Access Key（AK） · 例 20 位 AK 字符串`
-- `请填入：云服务器公网 IP · 例 192.168.1.10`（脚本内部变量不会进必填，这里仅示范格式）
+- `请填入：云服务器公网 IP · 例 203.0.113.10`（脚本内部变量不会进必填，这里仅示范格式）
 
 示例值来源优先级：模型 `example` → 内置 `_EXAMPLE_HINTS`（AK/SK/TOKEN/BLOG_HOST/ECS_IP 等常见变量）→ 空。
 

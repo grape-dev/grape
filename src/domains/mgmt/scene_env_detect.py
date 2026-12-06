@@ -20,6 +20,7 @@ import json
 import logging
 import re
 import threading
+from collections import OrderedDict
 from typing import Any
 
 log = logging.getLogger("grape.scene_env_detect")
@@ -110,7 +111,7 @@ _PROMPT = """你是 Grape 平台的「场景自定义配置审查器」。
 
 每条 required 还要给出示例值（example）：
 - 只写格式/典型值，便于用户照着填；严禁编造真实密钥；
-- 例：HUAWEI_AK → 「20 位 AK 字符串」；ECS_IP → 「192.168.1.10」；BLOG_HOST → 「http://blog.example.com」；
+- 例：HUAWEI_AK → 「20 位 AK 字符串」；ECS_IP → 「203.0.113.10」；BLOG_HOST → 「http://blog.example.com」；
 - 不确定就写「按控制台/文档格式填写」。
 
 必须只输出 JSON：
@@ -119,39 +120,12 @@ _PROMPT = """你是 Grape 平台的「场景自定义配置审查器」。
 没有 required 就输出 {"required":[],"other":[...]}，不得返回空内容。"""
 
 
-def _fallback_endpoint() -> tuple[str, str, str]:
-    """平台 LLM 配置缺 key 时的兜底端点（本地/离线环境）。
-
-    顺序：OPENAI_API_KEY / OPENGW_API_KEY / GRAPE_AI_KEY 环境变量
-         → ~/.hermes/config.yaml 的 model.{api_key,base_url,model} 字面值。
-    """
-    import os as _os
-
-    for env in ("OPENAI_API_KEY", "OPENGW_API_KEY", "GRAPE_AI_KEY"):
-        key = _os.environ.get(env, "")
-        if key:
-            base = _os.environ.get("OPENAI_BASE_URL") or "https://opengw.clouddeveloper.club/v1"
-            return base.rstrip("/"), _os.environ.get("DETECT_MODEL", "deepseek-v4.1-flash-1017"), key
-    try:
-        import yaml as _yaml
-        from pathlib import Path as _Path
-
-        cfg_path = _Path(_os.path.expanduser("~/.hermes/config.yaml"))
-        if cfg_path.is_file():
-            cfg = _yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
-            mc = cfg.get("model") or {}
-            key = str(mc.get("api_key") or "")
-            base = str(mc.get("base_url") or "").rstrip("/")
-            model = str(mc.get("model") or mc.get("default") or "")
-            if key and base and model:
-                return base, model, key
-    except Exception:  # noqa: BLE001
-        pass
-    raise RuntimeError("LLM 配置不可用（缺 base_url/api_key/model）")
-
-
 def _chat(prompt: str, stats: dict | None = None) -> str:
-    """优先用平台公共封装；配置不兼容时用兜底端点直连（同一 OpenAI 兼容协议）。"""
+    """平台公共封装直连；配置不可用或调用失败一律向上抛，由调用方决定降级。
+
+    不再自行读取本机 ~/.hermes/config.yaml：服务端部署通常没有该文件，
+    两套端点解析会漂移；统一以 ``src.kernel.llm.resolve_llm_endpoint`` 为唯一真相。
+    """
     import time as _time
 
     stats = stats if isinstance(stats, dict) else {}
@@ -161,44 +135,22 @@ def _chat(prompt: str, stats: dict | None = None) -> str:
 
         out = chat_completion(prompt, max_tokens=4000, temperature=0.0,
                               caller="scenes.custom_env_detect")
-        stats["llm_calls"] = stats.get("llm_calls", 0) + 1
-        stats["llm_ms"] = stats.get("llm_ms", 0) + int((_time.monotonic() - _t0) * 1000)
-        stats.setdefault("model", "platform")
-        log.info("custom-env detect: llm(platform) duration_ms=%s out_chars=%s",
-                 int((_time.monotonic() - _t0) * 1000), len(out or ""))
-        return out
-    except Exception as primary_exc:  # noqa: BLE001
-        import json as _json
-        import urllib.request as _url
-
-        base, model, key = _fallback_endpoint()
-        body = _json.dumps({
-            "model": model,
-            "messages": [{"role": "user", "content": prompt}],
-            "temperature": 0,
-            "max_tokens": 4000,
-        }).encode()
-        req = _url.Request(f"{base}/chat/completions", data=body,
-                           headers={"Authorization": f"Bearer {key}",
-                                    "Content-Type": "application/json"})
-        try:
-            with _url.urlopen(req, timeout=180) as resp:
-                data = _json.loads(resp.read().decode())
-        except Exception:  # noqa: BLE001
-            raise primary_exc
-        content = str(data["choices"][0]["message"].get("content") or "")
-        stats["llm_calls"] = stats.get("llm_calls", 0) + 1
-        stats["llm_ms"] = stats.get("llm_ms", 0) + int((_time.monotonic() - _t0) * 1000)
-        stats["model"] = model
-        log.info("custom-env detect: llm(fallback) model=%s duration_ms=%s out_chars=%s",
-                 model, int((_time.monotonic() - _t0) * 1000), len(content))
-        return content
+    except Exception:
+        stats["llm_errors"] = stats.get("llm_errors", 0) + 1
+        raise
+    stats["llm_calls"] = stats.get("llm_calls", 0) + 1
+    stats["llm_ms"] = stats.get("llm_ms", 0) + int((_time.monotonic() - _t0) * 1000)
+    stats.setdefault("model", "platform")
+    log.info("custom-env detect: llm duration_ms=%s out_chars=%s",
+             int((_time.monotonic() - _t0) * 1000), len(out or ""))
+    return out
 
 
-_CACHE_VERSION = 26
+_CACHE_VERSION = 27
 # 强制 AI：把每个技能的全部候选（除平台注入名）交给模型判定，不再只判“契约型”
 FORCE_AI = os.environ.get("GRAPE_CUSTOM_ENV_FORCE_AI", "1") not in ("0", "false", "False")
-_CACHE: dict[tuple, dict] = {}
+_CACHE_MAX = 256
+_CACHE: "OrderedDict[tuple, dict]" = OrderedDict()
 _CACHE_LOCK = threading.Lock()
 
 
@@ -423,7 +375,7 @@ _EXAMPLE_HINTS = {
     "GITHUB_TOKEN": "ghp_ 开头的 40 位 token",
     "CLAWHUB_TOKEN": "ClawHub 令牌",
     "BLOG_HOST": "http://blog.example.com",
-    "ECS_IP": "192.168.1.10",
+    "ECS_IP": "203.0.113.10",
 }
 
 _CRED_KEYS = {
@@ -434,24 +386,7 @@ _CRED_KEYS = {
 }
 
 
-def _configured_providers(user_id) -> set[str]:
-    """用户已配置 AK/SK 的凭据 provider 集合（缺失即视为平台不会注入）。"""
-    try:
-        from src.domains.mgmt.public import get_credentials
-        got: set[str] = set()
-        for c in get_credentials(user_id) or []:
-            provider = str(c.get("provider") or "")
-            cfg = c.get("config") or {}
-            ak, sk = str(cfg.get("ak") or ""), str(cfg.get("sk") or "")
-            # 过短视为占位值（华为云 AK≈20 位、SK≈40 位），不算已配置
-            if provider and len(ak) >= 16 and len(sk) >= 16:
-                got.add(provider)
-        return got
-    except Exception as exc:  # noqa: BLE001
-        log.warning("custom-env detect: read credentials failed user=%s err=%s", user_id, exc)
-        return set()
-
-def _skill_result(skill_id: int, agent: str, providers: set[str], stats: dict | None = None) -> tuple[str, list[dict], list[dict]]:
+def _skill_result(skill_id: int, agent: str, stats: dict | None = None) -> tuple[str, list[dict], list[dict]]:
     """单个技能的（名称, required, other）。带内容哈希缓存。"""
     stats = stats if isinstance(stats, dict) else {}
     stats["skills"] = stats.get("skills", 0) + 1
@@ -489,6 +424,9 @@ def _skill_result(skill_id: int, agent: str, providers: set[str], stats: dict | 
         cached = {"required": req, "other": others}
         with _CACHE_LOCK:
             _CACHE[cache_key] = cached
+            _CACHE.move_to_end(cache_key)
+            while len(_CACHE) > _CACHE_MAX:
+                _CACHE.popitem(last=False)
     _cached_req = list(cached.get("required") or [])
     # 凭据缺口只做提示（每次请求都算，缓存命中也生效），不替模型加配置项
     # 技能引用到凭据类变量 → 直接放进自定义配置（不再单独提示）
@@ -527,7 +465,6 @@ def detect(scene_id: str, repo_key: str = "", user_id=None) -> tuple[list[dict],
     skipped: list[dict] = []
     seen_skipped: set[str] = set()
 
-    providers = _configured_providers(user_id) if user_id else set()
     pairs = _iter_scene_skills(scene_id, repo_key, user_id)
     if not pairs:
         return items, skipped, stats, warnings
@@ -536,7 +473,7 @@ def detect(scene_id: str, repo_key: str = "", user_id=None) -> tuple[list[dict],
     import concurrent.futures as _cf
     results: dict[int, tuple[str, list[dict], list[dict]]] = {}
     with _cf.ThreadPoolExecutor(max_workers=min(4, len(pairs))) as pool:
-        futs = {pool.submit(_skill_result, sid, agent, providers, stats): (sid, agent) for sid, agent in pairs}
+        futs = {pool.submit(_skill_result, sid, agent, stats): (sid, agent) for sid, agent in pairs}
         for fut in _cf.as_completed(futs):
             sid, agent = futs[fut]
             try:
@@ -575,58 +512,9 @@ def detect(scene_id: str, repo_key: str = "", user_id=None) -> tuple[list[dict],
     if _alias_rows:
         _drop = {"HUAWEICLOUD_SDK_AK", "HUAWEICLOUD_SDK_SK"}
         items[:] = [i for i in items if i["name"] not in _drop]
+    # 全量失败（有候选但一次模型调用都没成）向上抛，让路由回 5xx、前端走既有正则兜底，
+    # 不能用 items=[] + 200 把「模型不可用」伪装成「没有需要填的配置项」。
+    if stats.get("llm_errors") and not stats.get("llm_calls") and stats.get("contract_hits"):
+        raise RuntimeError("LLM endpoint unavailable for custom env detection")
     # 按要求：凭据类已直接进配置行，不再单独提示
-    return items, skipped, stats, warnings
-
-    # 多技能并发裁定，避免逐个 10s 串行
-    import concurrent.futures as _cf
-    results: dict[int, tuple[str, list[dict], list[dict]]] = {}
-    with _cf.ThreadPoolExecutor(max_workers=min(4, len(pairs))) as pool:
-        futs = {pool.submit(_skill_result, sid, agent, providers, stats): (sid, agent) for sid, agent in pairs}
-        for fut in _cf.as_completed(futs):
-            sid, agent = futs[fut]
-            try:
-                results[sid] = fut.result()
-            except Exception as exc:  # noqa: BLE001
-                log.warning("custom-env detect: skill=%s failed err=%s", sid, exc)
-                results[sid] = ("", [], [])
-
-    for sid, agent in pairs:      # 保持节点顺序
-        name, required, other = results.get(sid, ("", [], []))
-        for it in required:
-            row = by_name.get(it["name"])
-            if row:
-                if "all" in row["scope"] or not agent:
-                    row["scope"] = ["all"]
-                elif agent not in row["scope"]:
-                    row["scope"].append(agent)
-                continue
-            row = {
-                **it,
-                "skill_id": sid,
-                "skill": name,
-                "scope": ["all"] if not agent else [agent],
-            }
-            by_name[it["name"]] = row
-            items.append(row)
-        for it in other:
-            nm = it["name"]
-            if nm in by_name or nm in seen_skipped:
-                continue
-            seen_skipped.add(nm)
-            skipped.append({**it, "skill_id": sid, "skill": name})
-
-    # 凭据缺口告警（只提示，不替模型生成配置项）
-    _gap_keys = sorted(set(stats.get("cred_gap") or []))
-    # 场景级去重：只要已识别到 HUAWEI_AK/HUAWEI_SK（或 HW_*），SDK 同一套凭据不再单独提示
-    _scene_alias = {i["name"] for i in items} & {"HUAWEI_AK", "HUAWEI_SK", "HW_ACCESS_KEY", "HW_SECRET_KEY"}
-    if _scene_alias:
-        _gap_keys = [k for k in _gap_keys if k not in ("HUAWEICLOUD_SDK_AK", "HUAWEICLOUD_SDK_SK")]
-    if _gap_keys:
-        warnings.append({
-            "code": "missing_credential",
-            "keys": _gap_keys,
-            "message": "技能引用了 Access Key/Secret Key，但当前账号未配置对应凭据："
-                       "请到「通用设置 / 仓库凭据」配置后重试。",
-        })
     return items, skipped, stats, warnings
