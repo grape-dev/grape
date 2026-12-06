@@ -33,6 +33,11 @@ GIT_IDENTITY_ENV_VARS = ("GIT_COMMIT_USERNAME", "GIT_COMMIT_EMAIL")
 GIT_IDENTITY_FALLBACK_NAME = "coding-agent"
 GIT_IDENTITY_FALLBACK_EMAIL = "coding-agent@users.noreply.gitcode.com"
 
+# MR !3073 R1（B2）：git config 读取超时（`git config --get` 本地读，秒级应有界）。
+# 该值 UNDECIDED：与仓内既有 timeout=10 约定一致（src/ 实测 64 处，随提交浮动），
+# 无单独 rationale 记录，待统一常量登记。
+GIT_CONFIG_READ_TIMEOUT = 10
+
 # 只清理这两个变量：PYTHONPATH 是 #2790/#2789 的已知污染源，PYTHONHOME 是本 Issue 的根因。
 PYTHON_ENV_VARS = ("PYTHONHOME", "PYTHONPATH")
 
@@ -150,7 +155,8 @@ def _default_git_config_get(key: str, workdir: str = "") -> tuple:
     """读取 git 配置：返回 (value, error)。git 不可用/读取失败时 error 非空。"""
     args = ["git"] + (["-C", workdir] if workdir else []) + ["config", "--get", key]
     try:
-        out = subprocess.run(args, capture_output=True, text=True, timeout=10)
+        out = subprocess.run(args, capture_output=True, text=True,
+                             timeout=GIT_CONFIG_READ_TIMEOUT)
     except Exception as e:  # git 未安装/超时：无法判定，交给调用方按 unknown 处理
         return "", f"{type(e).__name__}: {e}"
     if out.returncode != 0:
