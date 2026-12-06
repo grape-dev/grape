@@ -538,8 +538,8 @@ def get_event_detail(seq: int, user: dict = Depends(get_current_user_or_api_key)
     payload = {}
     try:
         payload = json.loads(row[9]) if row[9] else {}
-    except Exception:
-        pass
+    except Exception as e:  # noqa: BLE001 - 历史 payload 解析失败按空 dict 降级回显
+        log.debug(f"events: event payload decode failed row9_len={len(row[9]) if row[9] else 0}: {e}")
 
     # Issue #5108：A2A 事件详情回显 context sha 与 delivery sha（含来源与生成时点），
     # 历史事件无这些字段 → None（兼容降级，不伪造）。

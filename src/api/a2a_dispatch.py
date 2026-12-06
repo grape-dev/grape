@@ -133,8 +133,8 @@ def _record_dispatch_not_confirmed(event, payload: dict, evt, target_agent: str,
         try:
             from src.api.event_store import update_event_status
             update_event_status(seq, "failed")
-        except Exception:
-            pass
+        except Exception as e:  # noqa: BLE001 - 失败收口自身的失败仅留痕
+            log.debug(f"a2a_dispatch: update_event_status({seq}, failed) fallback failed: {e}")
 
 
 def _attribution_from_message(message: str) -> dict:

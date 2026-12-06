@@ -124,8 +124,8 @@ def classify_blocking_error(error: Any, *, exit_code: Optional[int] = None,
         from src.kernel.account_security import is_account_security_blocked
         if is_account_security_blocked(None, text):
             kind, http_status = BLOCK_KIND_ACCOUNT_SECURITY, 0
-    except Exception:  # noqa: BLE001 - 分类失败走既有判定
-        pass
+    except Exception as e:  # noqa: BLE001 - 分类失败走既有判定
+        log.debug(f"stall_observe: account security classify skipped: {e}")
     if not kind:
         if _HTTP_401_RE.search(text) or _CREDENTIAL_RE.search(text):
             kind, http_status = BLOCK_KIND_CREDENTIAL, 401

@@ -550,7 +550,8 @@ def _check_pool_engines_reachable(engine_ids: list, tag: str, repo_key: str = ""
         try:
             _facts = _engine_facts(c, eid, tag, repo_key, task_user_id,
                                    require_broadcast=require_broadcast)
-        except Exception:
+        except Exception as e:  # noqa: BLE001 - 单引擎事实探测失败跳过该引擎
+            log.debug(f"service: engine facts probe failed engine={eid} tag={tag}: {e}")
             continue
         if _facts and _facts["usable"]:
             return True

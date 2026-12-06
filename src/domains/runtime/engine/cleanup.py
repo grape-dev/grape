@@ -167,8 +167,8 @@ def _long_running_minutes() -> int:
             v = int(float(_env))
             if v > 0:
                 return v
-        except Exception:
-            pass
+        except Exception as e:  # noqa: BLE001 - 非法 env 值回落默认（显式回落语义）
+            log.debug(f"sweeper: SWEEPER_LONG_RUNNING_MINUTES={_env!r} invalid, fallback default: {e}")
     from src.kernel.config import get_orphan_threshold_minutes
     return get_orphan_threshold_minutes()
 
@@ -686,8 +686,8 @@ def _stale_session_dirs(ttl: float) -> list[str]:
             try:
                 if not os.listdir(legacy_chat_base):
                     os.rmdir(legacy_chat_base)
-            except Exception:
-                pass
+            except Exception as e:  # noqa: BLE001 - 空目录残留清理 best-effort
+                log.debug(f"sweeper: legacy chat dir cleanup skipped {legacy_chat_base!r}: {e}")
     except Exception as e:
         log.warning(f"sweeper legacy chat dir scan failed: {e}")
 

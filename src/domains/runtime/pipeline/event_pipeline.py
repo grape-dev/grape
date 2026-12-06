@@ -156,8 +156,8 @@ def _exc_summary(exc) -> dict:
             _frame = f"{_last.filename.rsplit('/', 1)[-1]}:{_last.lineno}:{_last.name}"
             if not _module:
                 _module = str(getattr(_last, "module", "") or "")
-    except Exception:  # noqa: BLE001 - 归因失败不影响收口
-        pass
+    except Exception as e:  # noqa: BLE001 - 归因失败不影响收口
+        log.debug(f"pipeline: error attribution failed {_type}: {e}")
     return {
         "error_type": _type,
         "module": _module,
@@ -304,8 +304,8 @@ def _scene_user_id(repo_key: str, issue_id: str, actor: str = "", scene_id: str 
             log.info(f"Pipeline: scene owner fallback hit -> uid={_scene_uid} "
                      f"scene={scene_id or '-'} issue={issue_id or '-'} (Issue #4486)")
             return _scene_uid
-    except Exception:
-        pass
+    except Exception as e:  # noqa: BLE001 - scene owner 回退失败按无回退处理
+        log.debug(f"pipeline: scene owner fallback failed repo={repo_key} scene={scene_id}: {e}")
     return 0
 
 
@@ -665,8 +665,8 @@ def _scene_qa_skill(repo_key: str, scene_id: str, matches: list) -> str:
             qa_node = next((n for n in nodes if n.get("tag") == "qa" and n.get("enabled", True)), None)
             if qa_node:
                 return qa_node.get("skill", "") or ""
-    except Exception:
-        pass
+    except Exception as e:  # noqa: BLE001 - qa 节点查询失败按无节点处理
+        log.debug(f"pipeline: scene qa node lookup failed repo={repo_key} scene={scene_id}: {e}")
     return ""
 
 
@@ -1158,7 +1158,8 @@ def _query_pr_review_dedupe_rows(repo_key: str, dedupe_key: str,
             continue
         try:
             dt = datetime.fromisoformat(str(normalize_event_time(raw)).replace("Z", "+00:00"))
-        except Exception:
+        except Exception as e:  # noqa: BLE001 - 单条时间戳解析失败跳过该条
+            log.debug(f"pipeline: event time parse skipped raw={raw!r}: {e}")
             continue
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=timezone.utc)
@@ -1190,8 +1191,8 @@ def _record_pr_review_skip(repo_key: str, event_type: str, pr_number, dedupe_key
                 _row = c.fetchone()
                 if _row and _row[0]:
                     report_id = _row[0]
-        except Exception:
-            pass
+        except Exception as e:  # noqa: BLE001 - report_id 反查失败仅降级为无 id
+            log.debug(f"pipeline: dedupe report id lookup failed repo={repo_key} seq={_seq}: {e}")
     detail = (f"key={dedupe_key} reason={reason} existing_task_seq={_seq} "
               f"report_id={report_id} status={_status}")
     try:
@@ -1299,8 +1300,8 @@ def is_plugin_mode() -> bool:
         _mode = (get_meta_value("pipeline_mode") or "").strip().lower()
         if _mode:
             return _mode == "plugin"
-    except Exception:
-        pass
+    except Exception as e:  # noqa: BLE001 - meta 读取失败回退 env 判定
+        log.debug(f"pipeline: pipeline_mode meta read failed, fallback to env: {e}")
     return os.environ.get("GRAPE_PIPELINE_MODE", "plugin").lower() == "plugin"
 
 

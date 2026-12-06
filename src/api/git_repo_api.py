@@ -281,8 +281,8 @@ def _pflag(provider: str, name: str, default=False):
                 _v = getattr(card, _key, None)
                 if _v is not None:  # None=键缺席语义（S40-S42），回退模块开关
                     return bool(_v)
-    except Exception:
-        pass
+    except Exception as e:  # noqa: BLE001 - 卡片开关读取失败回退模块开关（S40-S42 fail-open）
+        log.debug(f"git_repo_api: provider card flag read failed ({provider} {_key}): {e}")
     mod = _provider_module(provider)
     if mod is None:
         return default
