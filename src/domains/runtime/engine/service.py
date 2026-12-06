@@ -7923,40 +7923,59 @@ def finalize_by_stream_end(task_id: str, fallback_text: str = "", exit_code: int
         else:
             _rep = _hg.check_task_handoff(task)
         if _rep.get("status") == _hg.STATUS_MISSING:
-            _miss = _hg.register_missing_handoff(task, alert_at=1) or {}
-            _sent = False
-            # 流结束路径 alert_at=1 会让首次缺交接立即 should_alert；续跑优先于告警：
-            # 先尝试续跑一次，成功则不收尾、不告警；不可续跑才升级（既有行为）。
-            if (_miss.get("attempt") or 0) == 1:
-                _resume = _hg.resume_missing_handoff(
-                    task, dict(_rep, attempt=1), source="stream_end") or {}
-                try:
-                    from src.kernel.handoff_metrics import observe_resume
+            # Issue #6092 A：编排收尾先尝试自动交办下游节点；成功则无需续跑/告警。
+            _auto = {}
+            _auto_statuses = ()
+            try:
+                from src.domains.runtime import auto_handoff
 
-                    observe_resume("started" if _resume.get("started")
-                                   else (_resume.get("reason") or "skipped"))
+                _auto_statuses = (auto_handoff.STATUS_DISPATCHED,
+                                  auto_handoff.STATUS_IDEMPOTENT)
+                _auto = auto_handoff.dispatch_next_node(task, source="stream_end") or {}
+            except Exception as _ah_err:  # noqa: BLE001 - 自动交办失败回落既有续跑/告警
+                log.warning(f"finalize_by_stream_end: auto handoff failed "
+                            f"task={task_id}: {_ah_err}")
+            if _auto.get("status") in _auto_statuses:
+                log.info(f"finalize_by_stream_end: task {task_id} auto-handoff "
+                         f"{_auto.get('status')} node={_rep.get('node')} -> "
+                         f"{_auto.get('target_agent')} seq={_auto.get('seq')}")
+            else:
+                _miss = _hg.register_missing_handoff(task, alert_at=1) or {}
+                _sent = False
+                # 流结束路径 alert_at=1 会让首次缺交接立即 should_alert；续跑优先于告警：
+                # 先尝试续跑一次，成功则不收尾、不告警；不可续跑才升级（既有行为）。
+                if (_miss.get("attempt") or 0) == 1:
+                    _resume = _hg.resume_missing_handoff(
+                        task, dict(_rep, attempt=1), source="stream_end") or {}
+                    try:
+                        from src.kernel.handoff_metrics import observe_resume
+
+                        observe_resume("started" if _resume.get("started")
+                                       else (_resume.get("reason") or "skipped"))
+                    except Exception:  # noqa: BLE001 - 指标失败不影响收尾
+                        pass
+                    if _resume.get("started"):
+                        log.info(f"finalize_by_stream_end: task {task_id} requeued for "
+                                 f"handoff resume (node={_rep.get('node')})")
+                        return False
+                    _miss["should_alert"] = True   # 续跑不可用 → 按既有 alert_at=1 升级
+                if _miss.get("should_alert"):
+                    _sent = bool(_hg.notify_missing_handoff(
+                        task, dict(_rep, attempt=_miss.get("attempt") or 0)))
+                    if _sent:
+                        _hg.mark_alerted(task, _miss.get("attempt") or 0)
+                try:  # 指标与端点路径同口径（A13）
+                    from src.kernel.handoff_metrics import observe_alert, observe_check
+
+                    observe_check(_hg.STATUS_MISSING)
+                    observe_alert("sent" if _sent else "deferred")
                 except Exception:  # noqa: BLE001 - 指标失败不影响收尾
                     pass
-                if _resume.get("started"):
-                    log.info(f"finalize_by_stream_end: task {task_id} requeued for "
-                             f"handoff resume (node={_rep.get('node')})")
-                    return False
-                _miss["should_alert"] = True   # 续跑不可用 → 按既有 alert_at=1 升级
-            if _miss.get("should_alert"):
-                _sent = bool(_hg.notify_missing_handoff(
-                    task, dict(_rep, attempt=_miss.get("attempt") or 0)))
-                if _sent:
-                    _hg.mark_alerted(task, _miss.get("attempt") or 0)
-            try:  # 指标与端点路径同口径（A13）
-                from src.kernel.handoff_metrics import observe_alert, observe_check
-
-                observe_check(_hg.STATUS_MISSING)
-                observe_alert("sent" if _sent else "deferred")
-            except Exception:  # noqa: BLE001 - 指标失败不影响收尾
-                pass
-            log.info(f"finalize_by_stream_end: task {task_id} completes with missing handoff "
-                     f"(attempt={_miss.get('attempt')}, should_alert={_miss.get('should_alert')}, "
-                     f"notified={_sent}, node={_rep.get('node')})")
+                log.info(f"finalize_by_stream_end: task {task_id} completes with missing handoff "
+                         f"(auto={_auto.get('status') or 'n/a'}:{_auto.get('reason') or ''}, "
+                         f"attempt={_miss.get('attempt')}, "
+                         f"should_alert={_miss.get('should_alert')}, "
+                         f"notified={_sent}, node={_rep.get('node')})")
     except Exception as e:  # noqa: BLE001 - 闸门异常不得阻断正常收尾
         log.warning(f"finalize_by_stream_end: handoff gate skipped task={task_id}: {e}")
     result_text = fallback_text or ""

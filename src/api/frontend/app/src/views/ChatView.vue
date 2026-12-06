@@ -650,11 +650,26 @@ function esc(s) {
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;')
 }
+// Issue #6099：PR#/Issue# 前缀分流 + 已渲染 <a> 保护（避免嵌套 <a> 与二次改写）
 function linkifyIssueNumbers(safeHtml, repoKey) {
-  return String(safeHtml || '').replace(/#(\d{1,6})\b/g, function (m, num) {
-    const url = vcsUrl(repoKey || '', '/issues/' + num)
-    return url ? '<a href="' + url + '" target="_blank" rel="noopener">#' + num + '</a>' : m
-  })
+  const html = String(safeHtml || '')
+  if (!repoKey) return html
+  const re = /\b(PR)\s*#(\d{1,6})\b|\b(Issue)\s*#(\d{1,6})\b|#(\d{1,6})\b/gi
+  function linkifyText(text) {
+    return text.replace(re, function (m, prWord, prNum, issueWord, issueNum, bareNum) {
+      const num = prNum || issueNum || bareNum
+      const path = prNum ? '/pull/' + num : '/issues/' + num
+      const url = vcsUrl(repoKey, path)
+      return url ? '<a href="' + url + '" target="_blank" rel="noopener">' + m + '</a>' : m
+    })
+  }
+  // 按已存在的 <a>…</a> 切分：奇数段原样保留，偶数段才做链接化，保证不产生嵌套 <a>
+  return html
+    .split(/(<a\b[^>]*>[\s\S]*?<\/a>)/i)
+    .map(function (seg, i) {
+      return i % 2 === 1 ? seg : linkifyText(seg)
+    })
+    .join('')
 }
 
 // ── 会话状态 ──
@@ -1149,8 +1164,9 @@ function reEditRecalled(m) {
 }
 
 function renderMsg(m) {
+  const repoKey = (convMeta2.value && convMeta2.value.repo_key) || ''
   // 流式转正气泡带 _html（SSE 阶段渲染好的 markdown），优先使用
-  if (m._html) return m._html
+  if (m._html) return linkifyIssueNumbers(m._html, repoKey)
   let rendered = renderMarkdown(m.content || '')
   rendered = rendered.replace(/\[chat_img:([^\]]+)\]/g, function (match, url) {
     return (
@@ -1161,7 +1177,6 @@ function renderMsg(m) {
       "','_blank')\">"
     )
   })
-  const repoKey = (convMeta2.value && convMeta2.value.repo_key) || ''
   return linkifyIssueNumbers(rendered, repoKey)
 }
 const convMeta2 = ref(null)

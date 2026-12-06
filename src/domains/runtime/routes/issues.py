@@ -4067,6 +4067,36 @@ def _issue_state_labels(owner: str, repo: str, number: str, user: dict) -> tuple
     return "", []
 
 
+def _issue_sync_fields(owner: str, repo: str, repo_keys: list[str], number,
+                       *, known_exists: bool = False) -> dict:
+    """Issue #6086：issues detail 的 VCS 存在性快照（未核验时现场核验并回写台账）。
+
+    返回 `vcs_check`（ok/missing/unavailable）/`vcs_exists`/`vcs_checked_at`；
+    命中「平台有、VCS 无」时附可机读 `vcs_check_reason` 与平台降级读取路径，
+    使调用方无需再打 `git-repo issues get` 才能识别同步缺口。
+    """
+    try:
+        from src.domains.runtime.vcs.issue_sync_gap import resolve_issue_sync
+
+        sync = resolve_issue_sync(repo_keys, number, known_exists=known_exists)
+    except Exception as e:  # noqa: BLE001 - 增强字段失败不阻断详情主链路
+        log.warning(f"issues detail vcs_check resolve failed {owner}/{repo}#{number}: {e}")
+        return {"vcs_check": "unavailable", "vcs_exists": True, "vcs_checked_at": ""}
+    out = {
+        "vcs_check": str(sync.get("vcs_check") or "unavailable"),
+        "vcs_exists": bool(sync.get("vcs_exists", True)),
+        "vcs_checked_at": str(sync.get("vcs_checked_at") or ""),
+    }
+    if sync.get("status") == "vcs_missing":
+        out["vcs_check_reason"] = "vcs_issue_missing"
+        out["degraded_read_path"] = {
+            "source": "ledger",
+            "endpoint": f"/api/issues/{owner}/{repo}/{number}",
+            "message": "平台台账仍可读（events + pipeline），VCS 侧缺号不影响平台读取",
+        }
+    return out
+
+
 @router.get("/{owner}/{repo}/{number}", operation_id="issues_detail", summary="Issue detail (stage+events+pipeline)", description="Single issue detail: base fields + events (seq asc) + pipeline segments + read-only `review_point` (Issue #4063: `review_point.status`/`review_point.references`; status is a projection of the authoritative `issue.status`, identical to `task_status` and `issues status get.status` — no separate review-point state column). Response carries `id`/`issue_number` aliases aligned with `issues status get` (`id` = internal card id, `issue_number` = platform issue number; `number`/`issue_id` kept for compatibility, Issue #4063 In Scope 3 / #3981). D105 string-ident: `number` accepts numeric idents and platform string idents (gitee IK*, # prefix tolerated). Issue #5378: top-level `seq_source`/`as_of`/`latest_seq` label the current readout (live when live events exist, otherwise the selected/archive domain); `pipeline` carries `seq_source` (`live`/`archive`/`merged`)/`seq_sources`/`as_of`/`latest_seq`; optional query `seq_domain` (auto/live/archive/merged) selects the readout domain, and `seq_domain_mismatch`/`seq_domain_mismatch_reasons` is set when the chosen domain excludes existing live events.")
 def get_issue_detail(owner: str, repo: str, number: str,
                      seq_domain: str = Query("auto", description=_SEQ_DOMAIN_QUERY_DESC),
@@ -4149,6 +4179,10 @@ def get_issue_detail(owner: str, repo: str, number: str,
             "source": "vcs",
             "vcs_provider": _resolved["vcs_provider"],
             "vcs_id": _vi.get("id"),
+            # Issue #6086：本分支已由 VCS 原文命中，存在性为已核验 ok。
+            "vcs_check": "ok",
+            "vcs_exists": True,
+            "vcs_checked_at": "",
             "state": str(_vi.get("state") or "").strip(),
             # QA round-13 B1：兜底出口同样带 labels（docs 11-issues.md:178-181 承诺
             # 顶层 state/labels 与 git-repo issues get 同源同口径；缺键即违约）。
@@ -4172,6 +4206,11 @@ def get_issue_detail(owner: str, repo: str, number: str,
         group_map = _group_events_by_issue(repo_keys, _nums)
         title_map = _issue_title_map(repo_keys, _nums)
     base = _assemble_issue(repo_keys, num, stage_map, status_map, group_map, title_map)
+    # Issue #6086：详情显式带 VCS 存在性快照——未核验时现场核验并回写台账，
+    # 「平台有、VCS 无」输出 vcs_check=missing（不再停留在 unavailable）。
+    base.update(_issue_sync_fields(
+        owner, repo, repo_keys, num,
+        known_exists=bool(_resolved.get("synced"))))
     # Issue #4909：附件计数与列表卡片同源（仓库级批量映射 len），detail / list /
     # events 三处口径一致，避免「列表 N 个、详情 M 个」的分裂。
     try:

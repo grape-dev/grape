@@ -248,6 +248,13 @@ jobs:
         run: |
           python -m pytest -q tests/runtime/test_issue_3923_worktree_head_and_attribution.py \
                             tests/runtime/test_repogit.py
+      - name: Linked repo platform-asset exclusion regression (issue #6063)
+        # Issue #6063：关联仓自动提交不得把平台自产物（.git-askpass* / .grape-*）当改动
+        # 建空 PR；三层防线（info/exclude 登记 / add -A pathspec 排除 / 暂存判空）此前
+        # 只在本机跑，CI 无入口——合入后旧 worktree 或混合预暂存都会静默复发。
+        # 本步骤与 PR 描述「测试」段同一组命令，PR 上可直接复算用例数。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_6063_platform_assets_no_pr.py
       - name: Claim health gate lock discipline regression
         # 认领健康闸的口径（锁外判定、每轮一次、按引擎 TTL 缓存、异常 fail-closed）只靠
         # 行为用例守护：没有 CI 入口时，把判定重新放回 db_lock 内也照样全绿。
@@ -1101,3 +1108,9 @@ jobs:
           python -m pytest -q tests/mgmt/test_issue_6022_pull_stats_contract.py \
                             tests/runtime/test_issue_6031_pull_files_converge.py \
                             tests/runtime/test_issue_6100_clone_username_derivation.py
+      - name: "Chat bubble PR/Issue linkify regression (issue #6099)"
+        # Issue #6099：会话气泡 #N 链接化曾把 PR 编号一律跳 /issues/N，且把 marked
+        # 已渲染的显式 <a>#N</a> 二次改写成嵌套 <a>。本步骤守 PR#→/pull、Issue#/裸号
+        # →/issues、既有 <a> 不被改写、无 repoKey 不链接，正文与会话头共用同一规则。
+        # 与 PR 描述「测试」段同一命令，PR 上可直接复算用例数。
+        run: node tests/js/test_issue_6099_chat_pr_issue_linkify.js

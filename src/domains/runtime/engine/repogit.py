@@ -556,8 +556,15 @@ def _validate_baseline_sentinel_workspace(issue_dir, issue_num, agent_type, expe
             f"current_device={current_device} (skip sha compare, non-fatal)")
 
 
-def _exclude_marker_in_git(issue_dir: str, token: str = "") -> None:
-    """把归属标记写进 per-worktree info/exclude——防 agent `add -A` 误提交、防 status 误报脏。"""
+def _exclude_in_git(issue_dir: str, *names: str, token: str = "") -> None:
+    """把平台自产物写进 per-worktree info/exclude——防 agent `add -A` 误提交、防 status 误报脏。
+
+    Issue #6063：由 `_exclude_marker_in_git` 泛化而来，names 可变（归属标记 / 租约 /
+    `.git-askpass*` 等），一次登记去重。
+    """
+    wanted = tuple(n for n in names if n)
+    if not wanted:
+        return
     try:
         r = _run_git(["-C", issue_dir, "rev-parse", "--git-path", "info/exclude"], token=token)
         if r is None or r.returncode != 0:
@@ -572,8 +579,7 @@ def _exclude_marker_in_git(issue_dir: str, token: str = "") -> None:
             with open(path, "r", encoding="utf-8", errors="replace") as f:
                 raw = f.read()
         lines = raw.splitlines()
-        missing = [name for name in (WORKSPACE_MARKER, WORKSPACE_LEASE)
-                   if name not in lines]
+        missing = [name for name in wanted if name not in lines]
         if not missing:
             return
         os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -582,7 +588,12 @@ def _exclude_marker_in_git(issue_dir: str, token: str = "") -> None:
             f.write(prefix + "\n".join(missing) + "\n")
     except Exception as e:
         # 只读 gitdir（#2245/#1891）→ 只记 warning，脏检测另有白名单兜底
-        log.warning(f"workspace marker exclude failed {issue_dir}: {e}")
+        log.warning(f"workspace exclude failed {issue_dir} names={wanted}: {e}")
+
+
+def _exclude_marker_in_git(issue_dir: str, token: str = "") -> None:
+    """兼容旧调用：登记归属标记 + 租约（Issue #6063 起实现收敛到 `_exclude_in_git`）。"""
+    _exclude_in_git(issue_dir, WORKSPACE_MARKER, WORKSPACE_LEASE, token=token)
 
 
 def _workspace_lease_hours() -> float:
@@ -2002,14 +2013,36 @@ def _is_git_network_error(result) -> bool:
         return False  # 401/403/404 权限/资源类，快速失败
     return bool(_NETWORK_ERR_RE.search(err))
 
+
+def _is_git_retryable_result(result, retry_non_network: bool = False) -> bool:
+    """git 结果是否值得重试（Issue #6096：可选把非网络类失败纳入有界重试）。
+
+    默认仅网络类（保持既有调用方语义）；``retry_non_network=True`` 时，对象/伪 ref
+    不可达、鉴权 4xx、服务端瞬时错误等非网络失败也重试（仍由 ``retries`` 有界）。
+    只读文件系统（EROFS/EACCES/EPERM）重试无意义，直接放行最后一次结果。
+    """
+    if _is_git_network_error(result):
+        return True
+    if not retry_non_network:
+        return False
+    err = ((result.stderr or "") + "\n" + (result.stdout or ""))
+    if _is_readonly_git_failure(err):
+        return False
+    return True
+
+
 def _run_git_retry(args: list, token: str = "", timeout: int = 900,
                        retries: int = 3, base_delay: float = 1.0, scheme: str = "",
                        provider: str = "", username: str = "", repo_key: str = "",
-                       ca_bundle: str = "", abort_on_timeout: bool = False):
+                       ca_bundle: str = "", abort_on_timeout: bool = False,
+                       retry_non_network: bool = False):
     """执行 git；网络类错误有限次退避重试（默认 3 次：1s/2s/4s）。
 
     - 成功（returncode==0）立即返回；
-    - 仅网络类错误重试；4xx（401/403/404）与非网络类立即返回；
+    - 默认仅网络类错误重试；4xx（401/403/404）与非网络类立即返回；
+    - ``retry_non_network=True``（Issue #6096）：非网络类失败（伪 ref/对象不可达/
+      鉴权 4xx 等）也纳入**有界**退避重试，只读文件系统除外；用于交付 head 多 ref
+      形态 fetch，避免一次性远端抖动/mirror 落后直接判死；
     - `abort_on_timeout=True` 时，子进程超时不再重试（Issue #5006：避免把
       120s 超时放大成 3×120s，抢在看门狗之前失败）；
     - 全部重试失败返回最后一次结果（调用方按原有 None/非 0 逻辑降级）。
@@ -2027,7 +2060,7 @@ def _run_git_retry(args: list, token: str = "", timeout: int = 900,
             log.warning(f"repogit git timed out (attempt {attempt + 1}/{retries}), "
                         f"no retry to fail before no_progress watchdog: {args[:3]}")
             return last
-        if not _is_git_network_error(last):
+        if not _is_git_retryable_result(last, retry_non_network=retry_non_network):
             return last
         if attempt < retries - 1:
             log.warning(
@@ -3039,6 +3072,8 @@ def _write_askpass(issue_dir: str, repo_key: str = "") -> str:
         _user = f"USER_{_provider.upper()}_TOKEN"
         token_var = "${" + _bot + ":-${" + _user + ":-${BOT_TOKEN:-$BOT_GITCODE_TOKEN}}}"
     script = os.path.join(issue_dir, ".git-askpass.sh")
+    # Issue #6063：askpass 是平台自产物，落盘即登记 info/exclude，从源头让 add -A 看不见。
+    _exclude_in_git(issue_dir, ".git-askpass.sh", ".git-askpass-wrapper.sh")
     try:
         with open(script, "w", encoding="utf-8") as f:
             f.write(f'#!/bin/sh\necho "{token_var}"\n')
@@ -4027,6 +4062,58 @@ def _is_platform_asset_name(name: str) -> bool:
     return name.startswith(_PLATFORM_ASSET_PREFIXES)
 
 
+def _is_platform_asset_path(path: str) -> bool:
+    """Issue #6063：staged 相对路径整体是否落在平台产物白名单（按路径首段判据）。"""
+    p = (path or "").strip()
+    if not p:
+        return False
+    head = p.replace("\\", "/").split("/", 1)[0]
+    return _is_platform_asset_name(head)
+
+
+def stage_linked_worktree_changes(wt_dir: str) -> dict:
+    """Issue #6063：stage 关联 worktree 改动，并把平台自产物从暂存区剔除。
+
+    `git add -A` 带 `:(exclude)` 只挡新增暂存，**不会移除已在 index 的条目**——
+    agent 预先裸 `git add -A` 暂存的 `.git-askpass*` / `.grape-*` 会随真实改动混入
+    commit。故 add 后按平台产物判据显式 `git reset -q` 剔除，再返回真实暂存清单。
+
+    Returns:
+        ``{"has_staged": bool, "staged": [真实改动], "assets": [平台产物]}``
+    """
+    _specs = [f":(exclude){p}*" for p in _PLATFORM_ASSET_PREFIXES]
+    # MR !3080 坏味道修复：三次 subprocess 显式检查 returncode——add/diff 失败
+    # 记 warning 后按实际状态继续；reset（剔除平台产物）失败则显式抛错，
+    # 否则平台产物会混入 commit 且调用方无从感知。
+    _r_add = subprocess.run(
+        ["git", "-C", wt_dir, "add", "-A", *_specs],
+        capture_output=True, text=True, timeout=60)
+    if _r_add.returncode != 0:
+        log.warning(f"stage_linked_worktree_changes: git add failed rc="
+                    f"{_r_add.returncode} wt_dir={wt_dir}: "
+                    f"{(_r_add.stderr or '').strip()[:300]}")
+    _r = subprocess.run(
+        ["git", "-C", wt_dir, "diff", "--cached", "--name-only"],
+        capture_output=True, text=True, timeout=30)
+    if _r.returncode != 0:
+        log.warning(f"stage_linked_worktree_changes: git diff --cached failed rc="
+                    f"{_r.returncode} wt_dir={wt_dir}: "
+                    f"{(_r.stderr or '').strip()[:300]}")
+    _names = [ln for ln in (_r.stdout or "").splitlines() if ln.strip()]
+    _assets = [n for n in _names if _is_platform_asset_path(n)]
+    _staged = [n for n in _names if not _is_platform_asset_path(n)]
+    if _assets:
+        _r_reset = subprocess.run(
+            ["git", "-C", wt_dir, "reset", "-q", "--", *_assets],
+            capture_output=True, text=True, timeout=30)
+        if _r_reset.returncode != 0:
+            raise RuntimeError(
+                f"stage_linked_worktree_changes: git reset failed rc="
+                f"{_r_reset.returncode} wt_dir={wt_dir} assets={_assets}: "
+                f"{(_r_reset.stderr or '').strip()[:300]}")
+    return {"has_staged": bool(_staged), "staged": _staged, "assets": _assets}
+
+
 def dispose_occupied_workdir_target(repo_key: str, issue_dir: str,
                                    suffix: str = "") -> dict:
     """Issue #3482（B）：`git worktree add` 前处置「目标目录已存在且无 `.git`」。
@@ -4790,6 +4877,8 @@ DELIVERY_ALT_OBJECT_PRESENT = "object_present_checkout_blocked"
 DELIVERY_ALT_OBJECT_MISSING = "object_missing_api_ref"
 DELIVERY_REASON_READONLY_UNREFRESHABLE = "readonly_unrefreshable"
 DELIVERY_REASON_PR_QUERY_FAILED = "pr_query_failed"
+# Issue #6096：交付 head 全形态 fetch 失败（非只读）——恢复层据此触发自动 reset。
+DELIVERY_REASON_UNREFRESHABLE = "delivery_head_unrefreshable"
 
 # 只读降级替代读取方式接入任务上下文的 env 键（Issue #4842 R2）。
 DELIVERY_ALTERNATIVE_KIND_ENV = "GRAPE_DELIVERY_ALTERNATIVE_KIND"
@@ -4946,7 +5035,7 @@ def _align_inspector_delivery(issue_dir: str, base: str, issue_num, delivery_bra
                     f"worktree_head={worktree_head_sha(issue_dir, token=token)[:12] or '-'} "
                     f"reason={avail.get('reason')} alternative={_deg['alternative']}")
                 return dict(delivery_info or _deg)
-            raise _anchor_failure("delivery_head_unrefreshable")
+            raise _anchor_failure(DELIVERY_REASON_UNREFRESHABLE)
         sha = expected
     else:
         if strict and not pr_query_failed:
@@ -5960,7 +6049,112 @@ def _ensure_repo_base_with_context(repo_key: str, token: str, issue_num, agent_t
                             agent_type=agent_type, **kwargs)
 
 
+def _auto_reset_delivery_workspace(repo_key: str, agent_type: str, issue_num,
+                                   token: str = "", pr_number="", task_id: str = "",
+                                   event_seq=None, detail: str = "") -> dict:
+    """Issue #6096：交付 head 不可刷新时，在进程内消费 workspace reset 恢复动作。
+
+    与 ``POST /api/issues/{issue_id}/workspace/reset`` **同源动作**
+    （``cleanup_issue_worktree``：先归档未推送改动，再移除工位），但必须在进程内执行：
+    任务会话 token（tk_）没有 ``user_scope``，直接回调该管理端点会 403；进程内调用
+    才能在无提权的前提下自动恢复。返回 ``{"ok", "removed", "reason"}``——失败
+    （归档守卫拒绝/移除失败）时调用方保持 fail-closed，不伪造恢复成功。
+    """
+    out = {"ok": False, "removed": False, "reason": ""}
+    try:
+        removed = cleanup_issue_worktree(
+            repo_key, agent_type, issue_num, token=token,
+            reason=DELIVERY_REASON_UNREFRESHABLE, task_id=task_id,
+            pr_number=pr_number)
+    except Exception as e:  # noqa: BLE001 - 恢复失败由调用方保持终态，不新增失败点
+        out["reason"] = f"workspace_reset_failed: {e}"
+        log.warning(f"repogit delivery recovery workspace reset failed "
+                    f"issue={issue_num} agent={agent_type}: {e}")
+        return out
+    out["removed"] = bool(removed)
+    out["ok"] = bool(removed)
+    if not removed:
+        out["reason"] = "workspace_reset_refused"
+    log.warning(
+        f"repogit delivery recovery auto-reset issue={issue_num} "
+        f"agent={agent_type} pr=#{pr_number or '-'} removed={out['removed']} "
+        f"reason={detail or DELIVERY_REASON_UNREFRESHABLE} "
+        f"recovery_endpoint={WORKSPACE_RESET_ENDPOINT}")
+    if event_seq:
+        try:
+            from src.domains.runtime.event_store import append_event_agent_logs
+            append_event_agent_logs(int(event_seq), [{
+                "type": "workspace_recovery",
+                "ts": datetime.now(timezone.utc).isoformat(),
+                "data": {
+                    "action": "workspace_reset",
+                    "reason": DELIVERY_REASON_UNREFRESHABLE,
+                    "agent": agent_type,
+                    "pr_number": str(pr_number or ""),
+                    "removed": out["removed"],
+                    "ok": out["ok"],
+                    "recovery_endpoint": WORKSPACE_RESET_ENDPOINT,
+                },
+            }])
+        except Exception as e:  # noqa: BLE001 - 审计标注失败不得反过来成为新失败点
+            log.debug(f"repogit delivery recovery event log failed seq={event_seq}: {e}")
+    return out
+
+
 def ensure_issue_worktree(repo_key: str, agent_type: str, issue_num, token: str = "",
+                          work_branch: str = "", task_id: str = "",
+                          strict_override=None, delivery_branch: str = "",
+                          delivery_info=None, pr_number="",
+                          delivery_sha: str = "", delivery_ref: str = "",
+                          strict_delivery: bool = True,
+                          no_progress_task: dict | None = None,
+                          event_seq=None,
+                          _delivery_reset_attempted: bool = False) -> str | None:
+    """确保共享基线 + Issue 级 worktree；交付 head 不可刷新时自动 reset 后重试一次。
+
+    Issue #6096：``delivery_head_unrefreshable`` 不再直接终态——按
+    ``WORKSPACE_RESET_ENDPOINT`` 同源动作（``cleanup_issue_worktree``，先归档再移除）
+    自动重建工位后重试一次；仍失败才把原 ``WorkspaceBaselineError``（含
+    ``recovery_endpoint``）上抛，保持 fail-closed 语义（不静默复用旧树）。
+
+    重试有界：``_delivery_reset_attempted`` 保证同一次调用最多自动恢复一次，避免
+    无限「失败 → reset → 失败」循环。其它基线原因（分叉/基线不可用）不触发 reset，
+    仍按原路径显式失败（#5001/#4842 语义不变）。
+    """
+    try:
+        return _ensure_issue_worktree_impl(
+            repo_key, agent_type, issue_num, token=token,
+            work_branch=work_branch, task_id=task_id,
+            strict_override=strict_override, delivery_branch=delivery_branch,
+            delivery_info=delivery_info, pr_number=pr_number,
+            delivery_sha=delivery_sha, delivery_ref=delivery_ref,
+            strict_delivery=strict_delivery,
+            no_progress_task=no_progress_task, event_seq=event_seq)
+    except WorkspaceBaselineError as _ws_err:
+        if (_delivery_reset_attempted
+                or getattr(_ws_err, "reason", "") != DELIVERY_REASON_UNREFRESHABLE):
+            raise
+        _rec = _auto_reset_delivery_workspace(
+            repo_key, agent_type, issue_num, token=token,
+            pr_number=pr_number, task_id=task_id, event_seq=event_seq,
+            detail=str(_ws_err))
+        if not _rec.get("ok"):
+            raise
+        log.warning(
+            f"repogit delivery recovery retry issue={issue_num} "
+            f"agent={agent_type} pr=#{pr_number or '-'} after workspace reset")
+        return ensure_issue_worktree(
+            repo_key, agent_type, issue_num, token=token,
+            work_branch=work_branch, task_id=task_id,
+            strict_override=strict_override, delivery_branch=delivery_branch,
+            delivery_info=delivery_info, pr_number=pr_number,
+            delivery_sha=delivery_sha, delivery_ref=delivery_ref,
+            strict_delivery=strict_delivery,
+            no_progress_task=no_progress_task, event_seq=event_seq,
+            _delivery_reset_attempted=True)
+
+
+def _ensure_issue_worktree_impl(repo_key: str, agent_type: str, issue_num, token: str = "",
                           work_branch: str = "", task_id: str = "",
                           strict_override=None, delivery_branch: str = "",
                           delivery_info=None, pr_number="",
@@ -7442,9 +7636,11 @@ def ensure_delivery_commit(base: str, sha: str, ref: str = "", pr_number="",
         ])
     last_err = ""
     for target in targets:
+        # Issue #6096：交付 head 多 ref 形态 fetch 纳入非网络类有界重试——远端 mirror
+        # 落后/伪 ref 暂不支持/鉴权抖动时，一次性失败不再直接判 delivery_head_unrefreshable。
         r = _run_git_retry(["-C", base, "fetch", "--no-tags", "origin", target],
                            token=token, timeout=120, retries=2, base_delay=0.5,
-                           repo_key=repo_key)
+                           repo_key=repo_key, retry_non_network=True)
         out["attempts"].append(target)
         if r is not None and r.returncode == 0:
             if _delivery_commit_present(base, sha, token=token):

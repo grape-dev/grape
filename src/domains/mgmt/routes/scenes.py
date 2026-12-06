@@ -899,6 +899,73 @@ def _scene_engine_status(scene_id: str, cfg_nodes: list, repo_key: str = "",
             "engines": engines}
 
 
+# Issue #6092 B4：scene-market 列表逐场景健康探测是热读 N+1，进程内 TTL 缓存
+# 收敛重复探测；健康状态秒级可陈旧，30s 自愈，写路径（场景变更）靠短 TTL
+# 自然失效，不额外维护失效钩子。节点签名入 key，避免同场景不同节点误命中。
+# 数值口径（平台待决策清单 / MR !3080 B2 占位法，policy bound 非实测最终值）：
+#   _SCENE_HEALTH_CACHE_TTL_SECONDS=30.0 <undecided: 需要场景健康探测
+#     P95 耗时与列表刷新频率实测来收敛（TTL 内状态陈旧窗口=值本身）>
+#   _SCENE_HEALTH_CACHE_MAX_ENTRIES=1024 <undecided: 需要单进程活跃
+#     (repo,scene,user,节点签名) 基数峰值测量>
+# 两者保留 env override，测量数据到位后收敛最终值（见 docs/issue-*/pending-values.md）。
+def _env_float(name: str, default: float) -> float:
+    try:
+        v = float(os.environ.get(name, ""))
+        return v if v > 0 else default
+    except (TypeError, ValueError):
+        return default
+
+
+def _env_int(name: str, default: int) -> int:
+    try:
+        v = int(os.environ.get(name, ""))
+        return v if v > 0 else default
+    except (TypeError, ValueError):
+        return default
+
+
+_SCENE_HEALTH_CACHE_TTL = _env_float(
+    "SCENE_HEALTH_CACHE_TTL_SECONDS", 30.0)
+_SCENE_HEALTH_CACHE_MAX_ENTRIES = _env_int(
+    "SCENE_HEALTH_CACHE_MAX_ENTRIES", 1024)
+_scene_health_cache: dict = {}
+_scene_health_cache_lock = threading.Lock()
+
+
+def _scene_nodes_signature(cfg_nodes: list) -> tuple:
+    return tuple(
+        str(n.get("id") or n.get("tag") or "")
+        for n in (cfg_nodes or []) if isinstance(n, dict)
+    )
+
+
+def _scene_engine_status_cached(scene_id: str, cfg_nodes: list, repo_key: str = "",
+                                user_id: int = 0) -> dict:
+    """带 TTL 的场景引擎状态探测（列表批量场景用；按需单场景仍走实时探测）。"""
+    key = (str(repo_key or ""), str(scene_id or ""), int(user_id or 0),
+           _scene_nodes_signature(cfg_nodes))
+    now = time.time()
+    with _scene_health_cache_lock:
+        hit = _scene_health_cache.get(key)
+        if hit and now - hit[0] < _SCENE_HEALTH_CACHE_TTL:
+            return hit[1]
+    status = _scene_engine_status(
+        scene_id, cfg_nodes, repo_key=repo_key, user_id=user_id)
+    with _scene_health_cache_lock:
+        _scene_health_cache[key] = (now, status)
+        if len(_scene_health_cache) > _SCENE_HEALTH_CACHE_MAX_ENTRIES:
+            for _k in [k for k, (ts, _) in _scene_health_cache.items()
+                       if now - ts >= _SCENE_HEALTH_CACHE_TTL]:
+                _scene_health_cache.pop(_k, None)
+            # 硬上限：过期项清完后仍超限（全为新鲜项）时按时间戳淘汰最旧，
+            # 避免高基数场景下进程内缓存无界增长。
+            if len(_scene_health_cache) > _SCENE_HEALTH_CACHE_MAX_ENTRIES:
+                for _k, _ in sorted(_scene_health_cache.items(),
+                                    key=lambda kv: kv[1][0])[:len(_scene_health_cache) - _SCENE_HEALTH_CACHE_MAX_ENTRIES]:
+                    _scene_health_cache.pop(_k, None)
+    return status
+
+
 @router.get("/{scene_id}/engine-status", operation_id="scenes_engine_status",
             summary="Scene engine online status",
             description="On-demand engine probe for one scene (moved out of /scenes/with-pipeline, Issue #501). Returns offline_nodes / sre_unbound / all_offline for the given scene; probe failures degrade to no-warning. Issue #3508: adds per-engine structured health entries engines:[{id, name, health_score, reachability, reason, node}] plus low_score_nodes (engines reachable but below health threshold, distinct from physically unreachable offline_nodes); internal query errors degrade to 2xx {degraded, error} instead of a raw 500. Issue #4506: health-score read failures are marked explicitly — engines[] carry health_degraded/health_error, the payload adds degraded_nodes/health_unavailable, and degraded engines are never counted as offline/low-score. health_unavailable is the scene-wide flag: true when degraded_nodes is non-empty, and also true on the global-failure fallback where the whole status query failed (degraded=true, degraded_nodes empty).")
@@ -1171,6 +1238,17 @@ def _collect_plugin_credential_requirements(nodes: list, user_id: int | str = 0)
     return requirements
 
 
+def _parse_scene_nodes(nodes_json) -> list[dict]:
+    """nodes_json → 节点清单（Issue #6092 场景健康标记用；容错空值）。"""
+    if isinstance(nodes_json, list):
+        return [n for n in nodes_json if isinstance(n, dict)]
+    try:
+        nodes = json.loads(nodes_json) if nodes_json else []
+    except Exception:
+        return []
+    return [n for n in nodes if isinstance(n, dict)]
+
+
 def _parse_scene_skills(nodes_json: str) -> list[str]:
     """从 nodes_json 提取技能名称列表"""
     try:
@@ -1208,6 +1286,10 @@ def list_scenes_market(user: dict = Depends(get_current_user_or_api_key),
     if repo or scope in ("repo",):
         # 与 scenes 其余读端点同口径：tk_ 显式跨仓 403，缺省回落 token 绑定仓库
         repo_key = _resolve_scene_repo_key(repo or "", user)
+    # Issue #6092 C：scope=repo 但无仓库上下文时 fail-closed 返回空，
+    # 避免 list_scene_market 因 repo_key 为空而返回跨仓仓库场景。
+    if scope == "repo" and not repo_key:
+        return {"scenes": [], "total": 0, "page": page, "page_size": page_size}
 
     scenes, total = list_scene_market(q=q, category_id=category_id, sort=sort,
                                featured_only=featured_only, limit=limit,
@@ -1235,6 +1317,24 @@ def list_scenes_market(user: dict = Depends(get_current_user_or_api_key),
         _icon_map = {}
     result = []
     for s in scenes:
+        _nodes = _parse_scene_nodes(s.get("nodes_json"))
+        # Issue #6092 B4：已应用仓库场景的引擎全离线可见标记（scene-market 徽标）。
+        # 仅 scope=repo/显式 repo 的已应用场景有意义（官方模板无引擎绑定，不探测）；
+        # 探测失败降级为不标记，不影响市场列表主路径。
+        _health = None
+        if repo_key and s.get("scope") == "repo":
+            try:
+                _st = _scene_engine_status_cached(
+                    str(s["id"]), _nodes, repo_key=repo_key,
+                    user_id=int(user.get("id", 0) or 0))
+                _health = {
+                    "all_offline": bool(_st.get("all_offline")),
+                    "offline_nodes": _st.get("offline_nodes") or [],
+                    "selector_dead_nodes": _st.get("selector_dead_nodes") or [],
+                    "degraded": bool(_st.get("health_unavailable")),
+                }
+            except Exception as _he:  # noqa: BLE001 - 健康标记失败不阻断列表
+                log.debug(f"scene-market health probe failed scene={s.get('id')}: {_he}")
         result.append({
             "id": s["id"],
             "name": s["name"],
@@ -1256,6 +1356,7 @@ def list_scenes_market(user: dict = Depends(get_current_user_or_api_key),
             "recommended_template": s["recommended_template"],
             "repo_count": repo_count_map.get(s["id"], 0),
             "scope": s.get("scope", "official"),
+            "health": _health,
         })
     # 精选场景按 admin 管理台设置的顺序排列
     if featured_only and result:
