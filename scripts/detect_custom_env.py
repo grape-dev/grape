@@ -49,8 +49,8 @@ def judge(rel: str, cands: dict[str, str], text: str) -> dict:
         if not name or not re.match(r"^[A-Z][A-Z0-9_]*$", name) or is_platform_key(name):
             continue
         fill = str(item.get("fill") or "").strip()[:26]
-        kept.append({"name": name, "fill": fill,
-                     "placeholder": item.get("placeholder") or f"请填入：{fill or name}"})
+        kept.append({"name": name, "fill": fill or name,
+                     "placeholder": item.get("placeholder") or (fill or name)})
     return {
         "skill": rel,
         "candidates": list(cands),

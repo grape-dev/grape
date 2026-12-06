@@ -28,7 +28,7 @@ SKILL.md
   └─③ 后处理
         · 剔除平台运行期注入键（ORG_ISSUE_NUMBER / DISPATCH_ID / REPO_KEY …）
         · 名称合法性复核 ^[A-Z][A-Z0-9_]*$（与后端 scene_custom_env 同口径）
-        · 结果按 (缓存版本, skill_id, sha1(SKILL.md 内容)) 缓存，容量上限 256（LRU）
+        · 结果按 (缓存版本, skill_id, sha1(SKILL.md 内容), 语言) 缓存，容量上限 256（LRU）
 ```
 
 ### 2.2 模型与参数
@@ -94,7 +94,9 @@ SKILL.md
 | — | `sre/app-release/huawei-cloud/references/huawei-sandbox` | `HW_ACCESS_KEY`<br>`HW_SECRET_KEY` | 请填入：华为云 Access Key（AK）<br>请填入：华为云 Secret Key（SK） | 通过 |
 | skill 发布 | `sre/app-release/skill-publish` | `GITHUB_TOKEN`<br>`CLAWHUB_TOKEN` | 请填入：GitHub 个人访问令牌<br>请填入：ClawHub API 访问令牌 | 通过 |
 
-> 渲染规则：`placeholder = 请填入：{fill}`；AI 没给 fill 时前端回退为 `请填入：{VAR} 的值`；密钥类字段已配置仍显示 `********`（不回显）。
+> 渲染规则：`placeholder = fill（前缀由前端 i18n 拼）`
+> 注：第 2–4 节的占位列记录的是历史实测（当时接口自带「请填入：」前缀）；现行实现接口只返回 `fill`，前缀由前端 `please_fill` 词条按语言拼接。
+；AI 没给 fill 时前端回退为 `请填入：{VAR} 的值`；密钥类字段已配置仍显示 `********`（不回显）。
 
 ### 3.2 有候选但判定为无需用户填（11 个）
 
@@ -177,7 +179,7 @@ python scripts/detect_custom_env.py --report docs/scene-custom-env-ai-detect.jso
 | 后端 | `src/domains/mgmt/scene_env_detect.py`（新增） | 规则召回 + 模型裁定 + 平台键剔除 + `(skill_id, content_hash)` 缓存；同名变量跨节点合并 scope |
 | 后端 | `src/domains/mgmt/routes/scenes.py` | 新增 `POST /scenes/{scene_id}/custom-env/detect?repo=`，返回 `{items:[{name,fill,placeholder,scope,skill}],count}` |
 | 后端 | `src/kernel/llm.py` | `resolve_llm_endpoint` 支持新版 Hermes 配置：`model.default`、`model.key_env`、`providers.<name>`（此前只认字面 `api_key`，导致 `LLMConfigError`） |
-| 前端 | `views/DashboardView.vue` | `detectConfigItems()` 改为调后端接口；失败时回退旧正则 `detectConfigItemsLocal()`；`placeholder = 请填入：{fill}`；已存在同名项提示「已存在同名配置项，无需重复添加」 |
+| 前端 | `views/DashboardView.vue` | `detectConfigItems()` 改为调后端接口；失败时回退旧正则 `detectConfigItemsLocal()`；`placeholder = fill（前缀由前端 i18n 拼）`；已存在同名项提示「已存在同名配置项，无需重复添加」 |
 
 实测（场景 `custom-3a9f4d3d`，节点技能 iac-issue / iac-coding / iac-sre）：
 

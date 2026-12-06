@@ -373,6 +373,18 @@ _EXAMPLE_HINTS = {
     "ECS_IP": "203.0.113.10",
 }
 
+_FILL_HINTS_EN = {
+    "HUAWEI_AK": "Huawei Cloud Access Key (AK)",
+    "HUAWEI_SK": "Huawei Cloud Secret Key (SK)",
+    "HUAWEICLOUD_SDK_AK": "Huawei Cloud SDK Access Key",
+    "HUAWEICLOUD_SDK_SK": "Huawei Cloud SDK Secret Key",
+    "HW_ACCESS_KEY": "Huawei Cloud Access Key",
+    "HW_SECRET_KEY": "Huawei Cloud Secret Key",
+    "GITHUB_TOKEN": "GitHub access token",
+    "CLAWHUB_TOKEN": "ClawHub access token",
+    "VODTOKEN": "Grape user API key",
+    "GITCODE_PATH": "GitCode token or token file path",
+}
 _CRED_KEYS = {
     "HUAWEICLOUD_SDK_AK": ("huawei_cloud", "华为云 Access Key（AK）"),
     "HUAWEICLOUD_SDK_SK": ("huawei_cloud", "华为云 Secret Key（SK）"),
@@ -388,7 +400,7 @@ def _skill_result(skill_id: int, agent: str, stats: dict | None = None, lang: st
     name, _display, content = _skill_text(skill_id)
     if not content:
         return name, [], []
-    cache_key = (_CACHE_VERSION, skill_id, hashlib.sha1(content.encode("utf-8", "replace")).hexdigest()[:16])
+    cache_key = (_CACHE_VERSION, skill_id, hashlib.sha1(content.encode("utf-8", "replace")).hexdigest()[:16], lang)
     with _CACHE_LOCK:
         cached = _CACHE.get(cache_key)
     if cached is not None:
@@ -410,6 +422,10 @@ def _skill_result(skill_id: int, agent: str, stats: dict | None = None, lang: st
         req = [r for r in req if r.get("name") and _NAME_RE.match(r["name"]) and not _is_platform(r["name"])]
         # 已知变量（凭据等）用固定文案，避免模型给出的「VAR 的值」这类空洞占位
         for _r in req:
+            if not str(lang).lower().startswith("zh") and _r["name"] in _FILL_HINTS_EN:
+                _r["fill"] = _FILL_HINTS_EN[_r["name"]]
+                _r["placeholder"] = _r["fill"]
+                continue
             _hint = _FILL_HINTS.get(_r["name"])
             if not _hint and _r["name"] in _CRED_KEYS:
                 _hint = (None, _CRED_KEYS[_r["name"]][1])
@@ -438,7 +454,8 @@ def _skill_result(skill_id: int, agent: str, stats: dict | None = None, lang: st
             # 同一套凭据的别名只列一次
             if _prov == "huawei_cloud" and _cred_alias_present:
                 continue
-            _fill = _FILL_HINTS.get(_k, (None, _f))[1]
+            _fill = (_FILL_HINTS_EN.get(_k) if not str(lang).lower().startswith("zh") else None) \
+                or _FILL_HINTS.get(_k, (None, _f))[1]
             _cached_req.append({
                 "name": _k,
                 "fill": _fill,
