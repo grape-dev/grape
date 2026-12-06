@@ -3078,6 +3078,8 @@ onMounted(function () {
   // renderSkillDetail 入口：mount 即持详情数据（含 huawei-cloud 分包）
   if (props.initialDetail) {
     G.window._currentView = 'skill'
+    // 深链/服务端直出详情不会走 loadAll，AI 契约要在这里补
+    if (!aiReady.value) loadCategories()
     if (props.initialDetail.name === 'huawei-cloud') {
       pkg.value = props.initialDetail
       loadSubSkills(props.initialDetail.id)
