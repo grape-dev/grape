@@ -23,6 +23,7 @@ import time
 from typing import Any
 
 from src.kernel.config import log
+from src.kernel.env_values import env_float, env_int
 
 FAILED_TOTAL_METRIC = "grape_create_task_failed_total"
 CONSECUTIVE_METRIC = "grape_create_task_consecutive_failures"
@@ -58,6 +59,7 @@ _STREAK_WINDOW_ENV = "GRAPE_CREATE_TASK_STREAK_WINDOW_SECONDS"
 # 当前 3600.0 为临时工作值，env 可覆盖。
 _STREAK_WINDOW_S = 3600.0
 _STREAK_STATE_CAP = 4096
+_STREAK_STATE_CAP_ENV = "GRAPE_CREATE_TASK_STREAK_STATE_CAP"
 # key -> (连续失败次数, 最近一次失败 monotonic 时间戳)
 _STREAKS: dict[str, tuple[int, float]] = {}
 # 已注册的 registry 及其收集器：[{"registry", "failed", "consecutive"}]
@@ -113,38 +115,23 @@ def redact_summary(detail, limit: int = 200) -> str:
 
 def alert_threshold() -> int:
     """连续失败告警阈值（环境变量可配，缺省 5，夹到 1..上限）。"""
-    raw = os.environ.get(ALERT_THRESHOLD_ENV)
-    if raw is None or str(raw).strip() == "":
-        return DEFAULT_ALERT_THRESHOLD
-    try:
-        v = int(str(raw).strip())
-    except (TypeError, ValueError):
-        return DEFAULT_ALERT_THRESHOLD
-    return max(1, min(_max_threshold(), v))
+    return max(1, min(_max_threshold(),
+                      env_int(ALERT_THRESHOLD_ENV, DEFAULT_ALERT_THRESHOLD)))
 
 
 def _max_threshold() -> int:
     """阈值上限（环境变量可配，缺省 1000，下限 1）。"""
-    raw = os.environ.get(ALERT_MAX_THRESHOLD_ENV)
-    if raw is None or str(raw).strip() == "":
-        return _MAX_THRESHOLD
-    try:
-        v = int(str(raw).strip())
-    except (TypeError, ValueError):
-        return _MAX_THRESHOLD
-    return max(1, v)
+    return env_int(ALERT_MAX_THRESHOLD_ENV, _MAX_THRESHOLD, minimum=1)
 
 
 def _streak_window_s() -> float:
     """连续失败计数的时效窗口（秒，env 可覆盖，下限 1.0）。"""
-    raw = os.environ.get(_STREAK_WINDOW_ENV)
-    if raw is None or str(raw).strip() == "":
-        return _STREAK_WINDOW_S
-    try:
-        v = float(str(raw).strip())
-    except (TypeError, ValueError):
-        return _STREAK_WINDOW_S
-    return max(1.0, v)
+    return env_float(_STREAK_WINDOW_ENV, _STREAK_WINDOW_S, minimum=1.0)
+
+
+def _streak_state_cap() -> int:
+    """连续失败状态表容量上限（env 可覆盖，缺省 4096，下限 16）。"""
+    return env_int(_STREAK_STATE_CAP_ENV, _STREAK_STATE_CAP, minimum=16)
 
 
 def _streak_key(repo_key) -> str:
@@ -167,10 +154,17 @@ def observe_failure(reason, repo_key: str = "", threshold: int | None = None) ->
         prev_n, prev_ts = _STREAKS.get(key, (0, now))
         n = prev_n + 1 if now - prev_ts <= window else 1
         _STREAKS[key] = (n, now)
-        if len(_STREAKS) > _STREAK_STATE_CAP:
+        cap = _streak_state_cap()
+        if len(_STREAKS) > cap:
+            # 先淘汰窗口外过期键；仍超限则按最旧时间戳强制淘汰至 cap
+            # （CS-02：窗口内全新鲜也要淘汰最旧，否则 per-repo 键无界增长）。
             for stale in [k for k, (_c, ts) in _STREAKS.items()
                           if now - ts > window]:
                 _STREAKS.pop(stale, None)
+            if len(_STREAKS) > cap:
+                for oldest in sorted(_STREAKS, key=lambda _k: _STREAKS[_k][1])[
+                        : len(_STREAKS) - cap]:
+                    _STREAKS.pop(oldest, None)
         for inst in _INSTALLS:
             try:
                 inst["consecutive"].labels(repo_key=key).set(n)

@@ -23,6 +23,9 @@
   （窗口过长→陈旧计数误累计，过短→跨窗口漏告警）>。当前 3600.0 为临时工作值。
 
 - `_STREAK_STATE_CAP = 4096`（同上文件定义处，去重/计数状态表容量上限，
-  与 repo_archive_watch 的 4096 档位对齐）：
+  与 repo_archive_watch 的 4096 档位对齐，env
+  `GRAPE_CREATE_TASK_STREAK_STATE_CAP` 可覆盖，下限 16；R2 CS-02/CS-05：
+  超限时先淘汰窗口外键、仍超限按最旧时间戳强制淘汰至 cap——窗口内全新鲜
+  也淘汰最旧，否则 per-repo 键无界增长）：
   <undecided: 需告警状态表容量与内存测量（单进程活跃仓库基数峰值）>。
   当前 4096 为临时工作值（2^12 常规档位，非 measured 值）。

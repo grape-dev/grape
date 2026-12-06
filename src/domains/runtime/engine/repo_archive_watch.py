@@ -20,6 +20,7 @@ import time
 from datetime import datetime, timezone
 
 from src.kernel.config import log
+from src.kernel.env_values import env_float, env_int
 
 #: 观测去重窗口（秒）：窗口内同一仓库/来源/request-id 只完整告警一次。
 # <undecided: 需告警去重窗口的告警量/时效测量>（docs/issue-6045/pending-values.md）
@@ -70,26 +71,12 @@ def _dedupe_key(repo_key: str, source: str, request_id: str) -> str:
 
 def _alert_window_s() -> float:
     """去重窗口（秒，env 可覆盖，非法值回落默认，下限 1.0）。"""
-    raw = os.environ.get(_ALERT_WINDOW_ENV)
-    if raw is None or str(raw).strip() == "":
-        return _ALERT_WINDOW_S
-    try:
-        v = float(str(raw).strip())
-    except (TypeError, ValueError):
-        return _ALERT_WINDOW_S
-    return max(1.0, v)
+    return env_float(_ALERT_WINDOW_ENV, _ALERT_WINDOW_S, minimum=1.0)
 
 
 def _alert_state_cap() -> int:
     """状态表容量上限（env 可覆盖，非法值回落默认，下限 16）。"""
-    raw = os.environ.get(_ALERT_STATE_CAP_ENV)
-    if raw is None or str(raw).strip() == "":
-        return _ALERT_STATE_CAP
-    try:
-        v = int(str(raw).strip())
-    except (TypeError, ValueError):
-        return _ALERT_STATE_CAP
-    return max(16, v)
+    return env_int(_ALERT_STATE_CAP_ENV, _ALERT_STATE_CAP, minimum=16)
 
 
 def _should_emit(repo_key: str, source: str, request_id: str) -> bool:
@@ -101,10 +88,17 @@ def _should_emit(repo_key: str, source: str, request_id: str) -> bool:
         if now - last < window:
             return False
         _ALERT_STATE[key] = now
-        if len(_ALERT_STATE) > _alert_state_cap():
+        cap = _alert_state_cap()
+        if len(_ALERT_STATE) > cap:
+            # 先淘汰窗口外过期键；仍超限则按最旧时间戳强制淘汰至 cap
+            # （CS-02：窗口内全新鲜也要淘汰最旧，防去重键无界增长）。
             for stale in [k for k, ts in _ALERT_STATE.items()
                           if now - ts > window]:
                 _ALERT_STATE.pop(stale, None)
+            if len(_ALERT_STATE) > cap:
+                for oldest in sorted(_ALERT_STATE, key=lambda _k: _ALERT_STATE[_k])[
+                        : len(_ALERT_STATE) - cap]:
+                    _ALERT_STATE.pop(oldest, None)
     return True
 
 

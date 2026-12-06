@@ -372,3 +372,37 @@ def test_has_code_artifacts_truncated_and_miss_is_inconclusive(monkeypatch):
 def test_has_code_artifacts_pr_query_error_is_inconclusive(monkeypatch):
     _patch_vcs(monkeypatch, _FakeVcsClient(branches=[], prs_error=True))
     assert ac.has_code_artifacts("gitcode:o/r", 42) is True
+
+
+def test_autoclose_put_success_writes_audit(monkeypatch):
+    """R2 CS-03（QA C3 回归）：PUT 开关保存成功后必须落
+    repos_issue_closed_autoclose_set 审计（成功才记，失败不记）。"""
+    import src.domains.mgmt.routes.repos as repos
+
+    saved = {}
+
+    def _fake_set(repo_key, enabled):
+        saved[repo_key] = enabled
+
+    monkeypatch.setattr(
+        "src.domains.runtime.issue_closed_autoclose.set_repo_switch", _fake_set)
+    monkeypatch.setattr(
+        "src.domains.runtime.issue_closed_autoclose.get_repo_switch",
+        lambda repo_key: saved.get(repo_key, False))
+    monkeypatch.setattr(repos, "_resolve_scene_recommend_repo_key",
+                        lambda owner, repo, provider="": f"gitcode:{owner}/{repo}")
+
+    audits = []
+    monkeypatch.setattr(repos, "log_audit",
+                        lambda event_type, **kw: audits.append((event_type, kw)))
+
+    body = repos.IssueClosedAutocloseBody(enabled=True)
+    out = repos.set_issue_closed_autoclose(
+        "owner", "repo", body, provider="", user={"id": 42})
+    assert out["ok"] is True and out["enabled"] is True
+    assert len(audits) == 1
+    event_type, kw = audits[0]
+    assert event_type == "repos_issue_closed_autoclose_set"
+    assert kw["user_id"] == 42 and kw["operator_id"] == 42
+    assert kw["detail"] == {"repo_key": "gitcode:owner/repo",
+                           "scene_id": "", "enabled": True}

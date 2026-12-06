@@ -11,6 +11,7 @@
 6. a2a direct / remote 分支入队失败回执 failed、接管跳过仍回执 skipped。
 """
 import json
+import time
 
 import pytest
 
@@ -405,3 +406,52 @@ def test_a2a_remote_takeover_still_returns_skipped(monkeypatch):
         skill_name="", issue_number="", repository="test/issue6048",
     )
     assert res["status"] == "skipped", res
+
+
+# ===== R2 复审 CS-03：新行为补测试（env 回落 / 窗口过期归零 / 超限淘汰） =====
+
+
+def test_create_task_metrics_env_invalid_falls_back(monkeypatch):
+    """CS-03：env 非法值回落默认（不抛、不夹 0）。"""
+    from src.kernel import create_task_metrics as m
+
+    m.reset_streaks()
+    monkeypatch.setenv(m.ALERT_THRESHOLD_ENV, "not-a-number")
+    assert m.alert_threshold() == m.DEFAULT_ALERT_THRESHOLD
+    monkeypatch.setenv(m.ALERT_THRESHOLD_ENV, "  ")
+    assert m.alert_threshold() == m.DEFAULT_ALERT_THRESHOLD
+    monkeypatch.setenv(m._STREAK_WINDOW_ENV, "abc")
+    assert m._streak_window_s() == m._STREAK_WINDOW_S
+    monkeypatch.setenv(m._STREAK_STATE_CAP_ENV, "oops")
+    assert m._streak_state_cap() == m._STREAK_STATE_CAP
+
+
+def test_create_task_metrics_window_expiry_resets_streak(monkeypatch):
+    """CS-03：窗口过期后连续计数归零（时效语义，不是永久累计）。"""
+    from src.kernel import create_task_metrics as m
+
+    m.reset_streaks()
+    monkeypatch.setenv(m._STREAK_WINDOW_ENV, "1")  # 窗口 1s
+    m.observe_failure("insert_failed", _REPO)
+    m.observe_failure("insert_failed", _REPO)
+    assert m.consecutive_failures(_REPO) == 2
+    fake_now = [time.monotonic() + 2.0]
+    monkeypatch.setattr(m.time, "monotonic", lambda: fake_now[0])
+    assert m.consecutive_failures(_REPO) == 0, "窗口外计数必须归零"
+    # 窗口过期后的下一次失败从 1 重新起算
+    obs = m.observe_failure("insert_failed", _REPO)
+    assert obs["consecutive"] == 1
+
+
+def test_create_task_metrics_cap_force_evicts_oldest_when_all_fresh(monkeypatch):
+    """CS-03：超限时按最旧时间戳强制淘汰至 cap（窗口内全新鲜也要淘汰最旧）。"""
+    from src.kernel import create_task_metrics as m
+
+    m.reset_streaks()
+    cap = 16  # 与 env 下限一致，避免合法 env 值被夹紧改变测试口径
+    monkeypatch.setenv(m._STREAK_STATE_CAP_ENV, str(cap))
+    for i in range(cap + 5):
+        m.observe_failure("insert_failed", f"{_REPO}/cap{i}")
+    assert len(m._STREAKS) <= cap, "超限必须强制淘汰至 cap（全新鲜不能豁免）"
+    assert f"{_REPO}/cap0" not in m._STREAKS, "最旧的键必须被淘汰"
+    assert f"{_REPO}/cap{cap + 4}" in m._STREAKS, "最新的键必须保留"

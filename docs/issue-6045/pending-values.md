@@ -13,7 +13,9 @@
   当前 60.0 为临时工作值。
 
 - `_ALERT_STATE_CAP = 4096`（同上文件定义处，env
-  `GRAPE_REPO_ARCHIVE_ALERT_STATE_CAP` 可覆盖；原 `4096` 内联上限提取为
+  `GRAPE_REPO_ARCHIVE_ALERT_STATE_CAP` 可覆盖；R2 CS-02：超限时先淘汰
+  窗口外键、仍超限按最旧时间戳强制淘汰至 cap（窗口内全新鲜也淘汰最旧）；
+  原 `4096` 内联上限提取为
   常量后的登记）：
   <undecided: 需告警状态表容量与内存测量（单进程 (repo,source,request_id)
   去重键基数峰值）>。当前 4096 为临时工作值（2^12 常规档位，非 measured 值）。

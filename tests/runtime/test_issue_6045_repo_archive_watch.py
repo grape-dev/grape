@@ -110,3 +110,19 @@ def test_classify_write_failure_observes_archived_push(monkeypatch):
     assert captured["payload"]["request_id"] == \
         "HEZszJgGiz/Pk1c8U7QSj/eMQjOiPprT/DbuzixP5Sj"
     assert watch.classify_write_failure("gitcode:o/r", "permission denied") is None
+
+
+def test_alert_state_cap_force_evicts_oldest_when_all_fresh(monkeypatch):
+    """R2 CS-03：超限按最旧时间戳强制淘汰至 cap（窗口内全新鲜也淘汰最旧）。"""
+    monkeypatch.setenv(watch._ALERT_STATE_CAP_ENV, "16")
+    watch._ALERT_STATE.clear()
+    monkeypatch.setattr(watch, "_active_tasks_for_repo", lambda repo_key: [])
+    monkeypatch.setattr("src.domains.mgmt.auth.audit.log_audit", lambda *a, **k: None)
+    cap = 16
+    for i in range(cap + 5):
+        watch.observe_repo_archived(f"gitcode:owner/r{i}", source="git_proxy",
+                                    payload={"request_id": f"rid-{i}"})
+    assert len(watch._ALERT_STATE) <= cap, "去重键超限必须强制淘汰至 cap"
+    _k = lambda i: f"gitcode:owner/r{i}|git_proxy|rid-{i}"
+    assert _k(0) not in watch._ALERT_STATE, "最旧键必须被淘汰（全新鲜不豁免）"
+    assert _k(cap + 4) in watch._ALERT_STATE, "最新键必须保留"
