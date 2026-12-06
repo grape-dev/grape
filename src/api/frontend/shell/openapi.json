@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Agentic DevOps API",
-    "version": "2.3.1a1",
+    "version": "2.3.1b1",
     "x-grape-local-cli-commands": [
       "git",
       "refresh",
@@ -38542,6 +38542,85 @@
         },
         "type": "object",
         "title": "ProgressBody"
+      },
+      "FeedbackBody": {
+        "properties": {
+          "seq": {
+            "type": "integer",
+            "title": "Seq"
+          },
+          "feedback_type": {
+            "type": "string",
+            "title": "Feedback Type",
+            "default": "create_issue"
+          },
+          "comment": {
+            "type": "string",
+            "title": "Comment",
+            "default": ""
+          }
+        },
+        "type": "object",
+        "required": [
+          "seq"
+        ],
+        "title": "FeedbackBody"
+      },
+      "ConfigBody": {
+        "properties": {
+          "sandbox_mode": {
+            "type": "string",
+            "title": "Sandbox Mode",
+            "default": "required"
+          },
+          "degrade_policy": {
+            "type": "string",
+            "title": "Degrade Policy",
+            "default": "compatible"
+          }
+        },
+        "type": "object",
+        "title": "ConfigBody",
+        "description": "沙箱配置 body。"
+      },
+      "WhitelistBody": {
+        "properties": {
+          "backend_name": {
+            "type": "string",
+            "title": "Backend Name"
+          },
+          "domain": {
+            "type": "string",
+            "title": "Domain"
+          },
+          "method": {
+            "type": "string",
+            "title": "Method"
+          },
+          "path_prefix": {
+            "type": "string",
+            "title": "Path Prefix",
+            "default": "*"
+          },
+          "scheme": {
+            "type": "string",
+            "title": "Scheme",
+            "default": "https"
+          },
+          "port": {
+            "type": "integer",
+            "title": "Port",
+            "default": 443
+          }
+        },
+        "type": "object",
+        "required": [
+          "backend_name",
+          "domain",
+          "method"
+        ],
+        "title": "WhitelistBody",
+        "description": "五维白名单规则 body。"
       }
     },
     "securitySchemes": {
@@ -38562,7 +38641,7 @@
     }
   },
   "x-changelog": {
-    "version": "2.3.1a1",
+    "version": "2.3.1b1",
     "added": [],
     "removed": [],
     "deprecated": [
@@ -38617,9 +38696,17 @@
         "now": "1-based：page minimum=1 / default=1，page=0 被拒为 422；合法范围 1..total_pages",
         "reason": "#5012 按 1..total_pages 遍历整页会漏掉最新 feedback（0-based 首页=page 0 未覆盖）——静默漏数据",
         "migration": "显式传 page 的调用方把 0（首页）改为 1，并按 1..total_pages 遍历；不传 page 的调用方行为不变"
+      },
+      {
+        "operationId": "gitrepo_pulls_files",
+        "response": "顶层结构",
+        "was": "GitCode/GitHub 返回顶层数组；GitLab /changes 由服务端就地解包",
+        "now": "恒为信封 {files, _pagination:{page,per_page,changed_files}}（_pagination 无上游来源，由本服务产生）",
+        "reason": "#6022 变更统计需与 files 端口径一致；形态分叉导致 GitLab 形态静默取空、大 PR 重复翻页（#6031）",
+        "migration": "jq '.[]' → '.files[]'；总数读 _pagination.changed_files（不可知时为 null，不冒充页内条数）"
       }
     ],
-    "breaking_version": "2.3.1a1"
+    "breaking_version": "2.3.1b1"
   },
   "x-endpoint-count": 421,
   "x-groups": [
@@ -38660,6 +38747,8 @@
     "track",
     "version"
   ],
-  "x-source-commit": "b0cc52573a",
-  "x-generated-at": "2026-12-06T06:04:35.839403+00:00"
+  "x-source-commit": "78c9fd87b8",
+  "x-generated-at": "2026-12-06T06:50:30.327339+00:00",
+  "tags": [],
+  "x-contract-complete": true
 }

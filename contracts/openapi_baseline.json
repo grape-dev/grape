@@ -1,5 +1,5 @@
 {
-  "contract_version": "2.3.1a1",
+  "contract_version": "2.3.1b1",
   "endpoint_count": 421,
   "min_endpoint_count": 378,
   "groups": [
@@ -40,6 +40,6 @@
     "track",
     "version"
   ],
-  "change_reason": "intentional endpoint add: PUT /api/settings/llm-credentials/{cred_id}/toggle (settings_llm_credential_toggle) - user-level LLM credential enable/disable switch (fix 405 on frontend toggle button)",
-  "source_commit": "75d6fc4fcf"
+  "change_reason": "issue #6022/#6031/#6032: pulls files 响应统一为 {files,_pagination} 信封（结构变更，测试线递进 2.3.1b1）；契约 footer 收敛到可解析的 HEAD 祖先",
+  "source_commit": "78c9fd87b8"
 }

@@ -501,6 +501,10 @@ approval_reviewers_required_passed`；仅当
 
 **返回（200）**：`{files, _pagination}` 包装对象（**所有 provider 同一形态**；GitHub 的顶层数组、
 GitLab `/merge_requests/{iid}/changes` 的 `changes[]` 均在服务端收敛/解包，客户端只读 `.files[]`）
+
+> **契约版本 2.3.1a2（Issues #6022/#6031/#6032，2026-12-06）**：本端点响应由「顶层数组」改为上述信封。
+> 迁移：`jq '.[]'` → `.files[]`；变更统计读 `_pagination.changed_files`（不可知时为 `null`）。
+> 版本号未变时 CLI 会沿用缓存的旧解析器 —— 升级服务端后请 `grape refresh` 刷新契约。
 ```json
 {"files": [{"filename": "src/a.py", "status": "modified", "additions": 10, "deletions": 2,
             "patch": {"diff": "@@ ..."}, "diff": "@@ ...", "raw_url": "..."}],
