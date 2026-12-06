@@ -41,6 +41,13 @@ class TestClassifier:
         assert is_account_security_blocked(200, "已开启两步验证，回帖成功") is False
         assert is_account_security_blocked(400, "参数错误：body 不能为空") is False
 
+    def test_plain_auth_failures_not_blocked(self):
+        """判断项收窄：普通邮箱验证失败 / 泛化 403 security policy 不归 account_security。"""
+        from src.kernel.account_security import is_account_security_blocked
+        assert is_account_security_blocked(None, "邮箱验证失败，请重试") is False
+        assert is_account_security_blocked(
+            403, "permission denied, security policy") is False
+
     def test_5xx_not_blocked(self):
         from src.kernel.account_security import is_account_security_blocked
         assert is_account_security_blocked(500, "账号安全策略服务暂时不可用") is False
@@ -82,6 +89,16 @@ class TestClassifier:
             "强句式已收窄。测试全部通过。") is None
         # 单纯成功描述
         assert detect_in_task_text("已开启两步验证，评论发布成功") is None
+
+    def test_success_text_with_bare_subject_not_blocked(self):
+        """QA 第四轮复审阻断项：裸主语词不得作为自述失败证据，成功结论不得误置 blocked。"""
+        from src.kernel.account_security import detect_in_task_text
+        assert detect_in_task_text(
+            "本任务完成。评论被账号安全策略拦截的日志已归档。") is None
+        assert detect_in_task_text(
+            "本任务已开启两步验证，评论被账号安全策略拦截的风险已排除") is None
+        assert detect_in_task_text(
+            "本任务实现了修复：评论被账号安全策略拦截时改为 blocked，已合并代码。") is None
 
     def test_structured_error_preferred(self):
         from src.kernel.account_security import find_structured_error
