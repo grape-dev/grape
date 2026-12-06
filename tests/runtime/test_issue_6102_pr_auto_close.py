@@ -9,11 +9,14 @@
 """
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from src.domains.runtime import pr_issue_auto_close as pac
 
 RK = "gitcode:test/i6102"
+PIPE_RK = "gitcode:test/i6102-pipe"
 
 
 def _clean():
@@ -116,3 +119,161 @@ def test_lifecycle_reports_prematurely_when_pending_close(monkeypatch):
     out2 = aid.check_issue_lifecycle(RK, 78, state_reader=lambda *_: "closed")
     assert out2["code"] == aid.A2A_ISSUE_CLOSED_REASON
     assert not out2.get("premature")
+
+
+def _set_status(pr_num: int, ident: str, status: str, updated_at: str = "") -> None:
+    with pac.db_lock:
+        c = pac.db.cursor()
+        c.execute(
+            "UPDATE grape_t_pr_issue_auto_close SET status=?, updated_at=? "
+            "WHERE repo_key=? AND pr_number=? AND issue_number=?",
+            (status, updated_at or pac._now(), RK, pr_num, ident))
+        pac.db.commit()
+
+
+def test_failed_row_is_retried_and_closed(monkeypatch):
+    fake = _FakeClient()
+    monkeypatch.setattr(pac, "_client_for", lambda repo_key: fake)
+
+    assert pac.register_pending_close(RK, 11, [80]) == 1
+    _set_status(11, "80", pac._FAILED)
+
+    result = pac.close_pending_on_merge(RK, 11)
+    assert result["closed"] == ["80"], result
+    assert fake.closed == ["80"]
+    assert pac.has_pending_close_for_issue(RK, 80) is False
+
+
+def test_failed_row_already_closed_is_success(monkeypatch):
+    fake = _FakeClient()
+    fake.states["81"] = "closed"
+    monkeypatch.setattr(pac, "_client_for", lambda repo_key: fake)
+
+    pac.register_pending_close(RK, 12, [81])
+    _set_status(12, "81", pac._FAILED)
+
+    result = pac.close_pending_on_merge(RK, 12)
+    assert result["closed"] == ["81"], result
+    assert fake.closed == [], "已关闭不应再次调用 close_issue"
+
+
+def test_stale_closing_row_is_reclaimed(monkeypatch):
+    fake = _FakeClient()
+    monkeypatch.setattr(pac, "_client_for", lambda repo_key: fake)
+
+    pac.register_pending_close(RK, 13, [82])
+    _set_status(13, "82", pac._CLOSING, "2000-01-01T00:00:00+00:00")
+
+    result = pac.close_pending_on_merge(RK, 13)
+    assert result["closed"] == ["82"], result
+    assert fake.closed == ["82"]
+
+
+def test_fresh_closing_row_is_not_reclaimed(monkeypatch):
+    fake = _FakeClient()
+    monkeypatch.setattr(pac, "_client_for", lambda repo_key: fake)
+
+    pac.register_pending_close(RK, 14, [83])
+    _set_status(14, "83", pac._CLOSING)
+
+    result = pac.close_pending_on_merge(RK, 14)
+    assert result == {"closed": [], "failed": [], "skipped": []}
+    assert fake.closed == [], "在途 closing 不得被并发重试"
+
+
+def _merge_payload(pr_num: int = 42) -> bytes:
+    return json.dumps({
+        "object_attributes": {
+            "iid": pr_num, "number": pr_num, "action": "merge",
+            "state": "merged", "target_branch": "weekly-mys",
+            "source_branch": "feat/issue-42", "title": "fix: #42",
+        },
+        "project": {"path_with_namespace": "test/i6102-pipe"},
+        "user": {"username": "human_user"},
+    }).encode()
+
+
+def test_run_pipeline_merge_closes_before_ledger_early_return(monkeypatch):
+    """RUN_PIPELINE 集成：合入事件在台账/路由早退前即触发 pending 关闭。"""
+    with pac.db_lock:
+        c = pac.db.cursor()
+        c.execute("DELETE FROM grape_t_pr_issue_auto_close WHERE repo_key=?", (PIPE_RK,))
+        pac.db.commit()
+    pac.register_pending_close(PIPE_RK, 42, [90])
+
+    fake = _FakeClient()
+    monkeypatch.setattr(pac, "_client_for", lambda repo_key: fake)
+
+    import src.domains.runtime.pipeline.event_pipeline as ep
+    from unittest.mock import patch
+
+    with patch("src.domains.runtime.engine.engine_select.pick_engine", return_value=None), \
+         patch("src.domains.mgmt.user.db.get_agent_bot_token", return_value=""), \
+         patch("src.domains.mgmt.user.db.get_all_bot_usernames", return_value=["grape_bot"]):
+        ep.run_pipeline(_merge_payload(), {"X-GitCode-Event": "Merge Request Hook"},
+                        account="test/i6102-pipe")
+
+    assert fake.closed == ["90"], "合入事件必须在台账早退前触发关闭"
+    assert pac.has_pending_close_for_issue(PIPE_RK, 90) is False
+    with pac.db_lock:
+        c = pac.db.cursor()
+        c.execute("DELETE FROM grape_t_pr_issue_auto_close WHERE repo_key=?", (PIPE_RK,))
+        pac.db.commit()
+
+
+class TestA2APrematureClosedEndpoint:
+    """A2A 端点集成：误提前关闭返回 issue_closed_prematurely 且回填 issue 编号。"""
+
+    def _clean_issue_rows(self):
+        from src.kernel.session_manager import db, db_lock
+        with db_lock:
+            c = db.cursor()
+            c.execute("DELETE FROM issue WHERE repo_key=? AND issue_number=5",
+                      ("gitcode:owner/repo",))
+            db.commit()
+        with pac.db_lock:
+            c = pac.db.cursor()
+            c.execute("DELETE FROM grape_t_pr_issue_auto_close WHERE repo_key=?",
+                      ("gitcode:owner/repo",))
+            pac.db.commit()
+
+    def _seed_closed_issue(self):
+        from src.kernel.session_manager import db, db_lock
+        with db_lock:
+            c = db.cursor()
+            c.execute(
+                "INSERT INTO issue (user_id, assignee, repo_key, issue_number, title, "
+                "status, completed_reason) VALUES (0, 'tester', ?, 5, 'premature', "
+                "'completed', 'issue_closed')", ("gitcode:owner/repo",))
+            db.commit()
+
+    def setup_method(self, method):
+        self._clean_issue_rows()
+
+    def teardown_method(self):
+        self._clean_issue_rows()
+
+    def test_endpoint_reports_prematurely_and_backfills_issue_number(self):
+        from tests.runtime._a2a_guard_support import A2AGuardTestBase
+        base = A2AGuardTestBase()
+        client = base._setup()
+        try:
+            self._seed_closed_issue()
+            assert pac.register_pending_close("gitcode:owner/repo", 9, [5]) == 1
+            resp = client.post("/api/a2a", json={
+                "agent": "coding",
+                "payload": {
+                    "repository": "owner/repo", "account": "owner/repo",
+                    "issue_number": "5", "context": "premature close",
+                },
+            })
+            assert resp.status_code == 200, resp.text
+            data = resp.json()
+            assert data["skipped"] == "issue_closed_prematurely", data
+            assert data["reason_code"] == "issue_closed_prematurely", data
+            assert data["error_code"] == "A2A_ISSUE_CLOSED", data
+            assert data["retryable"] is False, data
+            assert str((data.get("detail") or {}).get("issue_number")) == "5", data
+            assert base._events_for("coding") == [], "误关不得创建新任务"
+        finally:
+            base._clean()
