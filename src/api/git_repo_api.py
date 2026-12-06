@@ -4479,6 +4479,8 @@ _PULL_STAT_FIELDS = ("changed_files", "additions", "deletions")
 # TTL 只兜「上游内容被改而 head 未变」这类不该发生的情形，可用 env 关掉（设 0）。
 _PULL_STATS_CACHE: dict = {}          # key -> (stats, expires_at)
 _PULL_STATS_CACHE_LOCK = threading.Lock()   # get_pull 在线程池并发执行，读改写必须串行
+_PULL_STATS_FETCH_LOCKS: dict = {}          # key -> Lock（回源 single-flight，见 _pull_stats_fetch_lock）
+_PULL_STATS_FETCH_LOCKS_MAX = 64
 _PULL_STATS_CACHE_MAX = 256
 _PULL_STATS_CACHE_TTL_DEFAULT = 600.0
 
@@ -4706,6 +4708,39 @@ def _pull_stats_cache_put(key: str, stats: dict) -> None:
         _PULL_STATS_CACHE[key] = (dict(stats), time.time() + ttl)
 
 
+def _pull_stats_fetch_lock(key: str):
+    """同一缓存键的**回源 single-flight** 锁（冷启动并发只让一个请求打上游）。
+
+    架构守护第 5 轮建议（非发现项）：读未命中时每个线程各回源一次，同一 head 冷启动
+    瞬间 N 个并发请求会各拉一次 1.38MB 文件列表。锁表按 key 建锁、命中即复用；表满时
+    整体清空（极少数并发会退化为多拉一次，不影响正确性）。
+    """
+    if not key:
+        return None
+    with _PULL_STATS_CACHE_LOCK:
+        lock = _PULL_STATS_FETCH_LOCKS.get(key)
+        if lock is None:
+            if len(_PULL_STATS_FETCH_LOCKS) >= _PULL_STATS_FETCH_LOCKS_MAX:
+                _PULL_STATS_FETCH_LOCKS.clear()
+            lock = threading.Lock()
+            _PULL_STATS_FETCH_LOCKS[key] = lock
+        return lock
+
+
+def _pull_stats_fetch_and_cache(owner: str, repo: str, number, p: str, user: dict, key: str) -> dict:
+    """回源 + 写缓存；任何失败都降级为全 null（不阻断 PR 详情主流程）。"""
+    try:
+        stats = _pull_stats_from_files(owner, repo, number, p, _repo_token(owner, repo, user, p))
+    except Exception as e:  # noqa: BLE001 - 单项回填失败不得阻断 PR 详情主流程
+        log.warning(f"pull stats backfill failed (degrade to null) {owner}/{repo}#{number}: {e}")
+        return {k: None for k in _PULL_STAT_FIELDS}
+    try:
+        _pull_stats_cache_put(key, stats)
+    except Exception as e:  # noqa: BLE001 - 缓存写失败绝不影响详情主流程
+        log.warning(f"pull stats cache write failed {owner}/{repo}#{number}: {e}")
+    return stats
+
+
 def _backfill_pull_stats(detail: dict, owner: str, repo: str, number: int | str,
                          user: dict, p: str) -> dict:
     """Issue #6022：get_pull 缺统计时由 files 回填；拉取失败降级 null 不阻断主流程。
@@ -4721,16 +4756,15 @@ def _backfill_pull_stats(detail: dict, owner: str, repo: str, number: int | str,
     key = _pull_stats_cache_key(owner, repo, number, p, detail, user)
     stats = _pull_stats_cached(key)
     if stats is None:
-        try:
-            stats = _pull_stats_from_files(owner, repo, number, p, _repo_token(owner, repo, user, p))
-        except Exception as e:  # noqa: BLE001 - 单项回填失败不得阻断 PR 详情主流程
-            log.warning(f"pull stats backfill failed (degrade to null) {owner}/{repo}#{number}: {e}")
-            stats = {k: None for k in _PULL_STAT_FIELDS}
+        lock = _pull_stats_fetch_lock(key)
+        if lock is None:
+            stats = _pull_stats_fetch_and_cache(owner, repo, number, p, user, key)
         else:
-            try:
-                _pull_stats_cache_put(key, stats)
-            except Exception as e:  # noqa: BLE001 - 缓存写失败绝不影响详情主流程
-                log.warning(f"pull stats cache write failed {owner}/{repo}#{number}: {e}")
+            with lock:
+                # 双检：等锁期间同键的另一个请求可能已经把答案写进缓存
+                stats = _pull_stats_cached(key)
+                if stats is None:
+                    stats = _pull_stats_fetch_and_cache(owner, repo, number, p, user, key)
     return {**detail, **{k: stats.get(k) for k in missing}}
 
 

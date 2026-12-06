@@ -32,8 +32,10 @@ def _bot_token(monkeypatch):
 def _clear_stats_cache():
     """回填缓存是模块级状态：逐例清空，避免用例间互相短路上游调用。"""
     gr._PULL_STATS_CACHE.clear()
+    gr._PULL_STATS_FETCH_LOCKS.clear()
     yield
     gr._PULL_STATS_CACHE.clear()
+    gr._PULL_STATS_FETCH_LOCKS.clear()
 
 
 @pytest.fixture(autouse=True)
@@ -573,3 +575,30 @@ def test_cache_read_write_is_thread_safe(monkeypatch):
     [t.start() for t in threads]
     [t.join() for t in threads]
     assert not errors, f"并发读写抛错：{errors[:2]}"
+
+
+def test_concurrent_cold_start_single_flight(monkeypatch):
+    """架构守护第 5 轮建议：同一 head 的冷启动并发只能回源一次（防 N×1.38MB 放大）。"""
+    import threading
+    import time as _time
+
+    calls = {"n": 0}
+    guard = threading.Lock()
+
+    def slow_fetch(owner, repo, number, p, token):
+        with guard:
+            calls["n"] += 1
+        _time.sleep(0.05)          # 拉宽窗口，确保并发请求都在回源窗口内到达
+        return {"changed_files": 3, "additions": 4, "deletions": 1}
+
+    monkeypatch.setattr(gr, "_pull_stats_from_files", slow_fetch)
+    monkeypatch.setattr(gr, "_repo_token", lambda *a, **k: "tok")
+    detail = {"number": 7, "head": {"sha": "cold-start"}}
+    out: list = []
+    threads = [threading.Thread(target=lambda: out.append(
+        gr._backfill_pull_stats(dict(detail), "o", "r", 7, {"agent_type": "vod"}, "gitcode")))
+        for _ in range(8)]
+    [t.start() for t in threads]
+    [t.join() for t in threads]
+    assert calls["n"] == 1, f"single-flight 失效：8 个并发请求回源了 {calls['n']} 次"
+    assert len(out) == 8 and all(o["changed_files"] == 3 for o in out)
