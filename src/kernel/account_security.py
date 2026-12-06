@@ -15,6 +15,8 @@ from __future__ import annotations
 
 import re
 
+from src.kernel.config import log
+
 #: 结构化错误码（任务 errors / 事件 failure_info / 接口 detail 共用）。
 ACCOUNT_SECURITY_BLOCKED = "ACCOUNT_SECURITY_BLOCKED"
 
@@ -135,8 +137,9 @@ def _text(value) -> str:
     if stripped[:1] in ("{", "["):
         try:
             return json.dumps(json.loads(stripped), ensure_ascii=False)
-        except (json.JSONDecodeError, TypeError, ValueError):
-            pass
+        except (json.JSONDecodeError, TypeError, ValueError) as e:
+            # 非合法 JSON 原样返回（显式处理，CS8-04）
+            log.debug(f"account_security: non-json result_text passthrough: {e}")
     return body
 
 
@@ -168,8 +171,9 @@ def is_account_security_blocked(status_code=None, text: str = "") -> bool:
         try:
             if int(status_code) in (400, 401, 403, 422, 428):
                 return True
-        except (TypeError, ValueError):
-            pass
+        except (TypeError, ValueError) as e:
+            # 非数值状态码已在上方 code 解析处兜底为 0，此处只记录
+            log.debug(f"account_security: non-int status_code reparse skipped: {e}")
     return bool(_FAILURE_RE.search(blob))
 
 

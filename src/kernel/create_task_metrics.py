@@ -19,7 +19,10 @@ from __future__ import annotations
 import os
 import re
 import threading
+import time
 from typing import Any
+
+from src.kernel.config import log
 
 FAILED_TOTAL_METRIC = "grape_create_task_failed_total"
 CONSECUTIVE_METRIC = "grape_create_task_consecutive_failures"
@@ -31,7 +34,12 @@ FAIL_REASONS = (
 )
 
 ALERT_THRESHOLD_ENV = "GRAPE_CREATE_TASK_FAIL_ALERT_THRESHOLD"
+# <undecided: 需连续失败告警的运营需求/误报率测量>（docs/issue-6048/pending-values.md）
+# 当前 5 为临时工作值，env 可覆盖。
 DEFAULT_ALERT_THRESHOLD = 5
+ALERT_MAX_THRESHOLD_ENV = "GRAPE_CREATE_TASK_FAIL_ALERT_MAX_THRESHOLD"
+# <undecided: 同上，阈值上限需与误报率测量一起定案>（同上登记处）
+# 当前 1000 为临时工作值，env 可覆盖。
 _MAX_THRESHOLD = 1000
 
 # 脱敏：异常摘要里出现常见凭据形态时替换，避免把 token 带进日志/库。
@@ -43,9 +51,17 @@ _SECRET_PATTERNS = (
 )
 
 _LOCK = threading.Lock()
+# 连续失败计数带时间窗与容量上限（CS4-22，复用 repo_archive_watch._ALERT_STATE
+# 的窗口清理手法）：窗口外计数归零，超容量时淘汰过期条目，防 per-repo 键无界增长。
+_STREAK_WINDOW_ENV = "GRAPE_CREATE_TASK_STREAK_WINDOW_SECONDS"
+# <undecided: 需仓库基数峰值与连续失败告警时效实测>（docs/issue-6048/pending-values.md）
+# 当前 3600.0 为临时工作值，env 可覆盖。
+_STREAK_WINDOW_S = 3600.0
+_STREAK_STATE_CAP = 4096
+# key -> (连续失败次数, 最近一次失败 monotonic 时间戳)
+_STREAKS: dict[str, tuple[int, float]] = {}
 # 已注册的 registry 及其收集器：[{"registry", "failed", "consecutive"}]
 _INSTALLS: list[dict] = []
-_STREAKS: dict[str, int] = {}
 
 
 def install(registry: Any) -> bool:
@@ -96,7 +112,7 @@ def redact_summary(detail, limit: int = 200) -> str:
 
 
 def alert_threshold() -> int:
-    """连续失败告警阈值（环境变量可配，缺省 5，夹到 1..1000）。"""
+    """连续失败告警阈值（环境变量可配，缺省 5，夹到 1..上限）。"""
     raw = os.environ.get(ALERT_THRESHOLD_ENV)
     if raw is None or str(raw).strip() == "":
         return DEFAULT_ALERT_THRESHOLD
@@ -104,7 +120,31 @@ def alert_threshold() -> int:
         v = int(str(raw).strip())
     except (TypeError, ValueError):
         return DEFAULT_ALERT_THRESHOLD
-    return max(1, min(_MAX_THRESHOLD, v))
+    return max(1, min(_max_threshold(), v))
+
+
+def _max_threshold() -> int:
+    """阈值上限（环境变量可配，缺省 1000，下限 1）。"""
+    raw = os.environ.get(ALERT_MAX_THRESHOLD_ENV)
+    if raw is None or str(raw).strip() == "":
+        return _MAX_THRESHOLD
+    try:
+        v = int(str(raw).strip())
+    except (TypeError, ValueError):
+        return _MAX_THRESHOLD
+    return max(1, v)
+
+
+def _streak_window_s() -> float:
+    """连续失败计数的时效窗口（秒，env 可覆盖，下限 1.0）。"""
+    raw = os.environ.get(_STREAK_WINDOW_ENV)
+    if raw is None or str(raw).strip() == "":
+        return _STREAK_WINDOW_S
+    try:
+        v = float(str(raw).strip())
+    except (TypeError, ValueError):
+        return _STREAK_WINDOW_S
+    return max(1.0, v)
 
 
 def _streak_key(repo_key) -> str:
@@ -116,19 +156,26 @@ def observe_failure(reason, repo_key: str = "", threshold: int | None = None) ->
     r = _norm_reason(reason)
     key = _streak_key(repo_key)
     thr = alert_threshold() if threshold is None else max(1, int(threshold))
+    now = time.monotonic()
+    window = _streak_window_s()
     with _LOCK:
         for inst in _INSTALLS:
             try:
                 inst["failed"].labels(reason=r).inc()
-            except Exception:  # pragma: no cover - prometheus 版本差异
-                pass
-        n = _STREAKS.get(key, 0) + 1
-        _STREAKS[key] = n
+            except Exception as e:  # pragma: no cover - prometheus 版本差异
+                log.debug(f"create_task_metrics: failed counter inc skipped: {e}")
+        prev_n, prev_ts = _STREAKS.get(key, (0, now))
+        n = prev_n + 1 if now - prev_ts <= window else 1
+        _STREAKS[key] = (n, now)
+        if len(_STREAKS) > _STREAK_STATE_CAP:
+            for stale in [k for k, (_c, ts) in _STREAKS.items()
+                          if now - ts > window]:
+                _STREAKS.pop(stale, None)
         for inst in _INSTALLS:
             try:
                 inst["consecutive"].labels(repo_key=key).set(n)
-            except Exception:  # pragma: no cover - prometheus 版本差异
-                pass
+            except Exception as e:  # pragma: no cover - prometheus 版本差异
+                log.debug(f"create_task_metrics: consecutive gauge set skipped: {e}")
     return {"reason": r, "consecutive": n, "threshold": thr, "alert": n >= thr}
 
 
@@ -136,18 +183,21 @@ def observe_success(repo_key: str = "") -> None:
     """一次成功创建/入队 → 该仓库连续失败计数清零。"""
     key = _streak_key(repo_key)
     with _LOCK:
-        _STREAKS[key] = 0
+        _STREAKS[key] = (0, time.monotonic())
         for inst in _INSTALLS:
             try:
                 inst["consecutive"].labels(repo_key=key).set(0)
-            except Exception:  # pragma: no cover - prometheus 版本差异
-                pass
+            except Exception as e:  # pragma: no cover - prometheus 版本差异
+                log.debug(f"create_task_metrics: consecutive gauge reset skipped: {e}")
 
 
 def consecutive_failures(repo_key: str = "") -> int:
-    """当前连续失败次数（0 = 上次成功或从未失败）。"""
+    """当前连续失败次数（0 = 上次成功、从未失败或已过时效窗口）。"""
     with _LOCK:
-        return _STREAKS.get(_streak_key(repo_key), 0)
+        n, ts = _STREAKS.get(_streak_key(repo_key), (0, 0.0))
+        if time.monotonic() - ts > _streak_window_s():
+            return 0
+        return n
 
 
 def reset_streaks() -> None:
@@ -157,5 +207,5 @@ def reset_streaks() -> None:
         for inst in _INSTALLS:
             try:
                 inst["consecutive"].clear()
-            except Exception:  # pragma: no cover - prometheus 版本差异
-                pass
+            except Exception as e:  # pragma: no cover - prometheus 版本差异
+                log.debug(f"create_task_metrics: consecutive gauge clear skipped: {e}")
