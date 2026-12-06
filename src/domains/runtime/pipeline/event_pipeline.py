@@ -7365,10 +7365,6 @@ def _submit_direct_linked_prs(env_extra: dict, repo_key: str, issue_id: str,
             # 2/3. stage 未提交改动并剔除平台自产物（Issue #6063：双通道共用 repogit helper）
             _stage = repogit.stage_linked_worktree_changes(_wt_dir)
             _has_staged = _stage["has_staged"]
-            if _stage["assets"] and not _has_staged:
-                # 暂存清单全为平台产物 → 判 no changes（不 commit / 不建 PR）
-                _log.info(f"direct linked PR: no-change skip in {_rk} "
-                          f"(staged only platform assets: {', '.join(_stage['assets'][:5])})")
 
             # 4. 检查是否有领先于 base 分支的提交
             _r_ahead = _sp.run(
@@ -7385,7 +7381,9 @@ def _submit_direct_linked_prs(env_extra: dict, repo_key: str, issue_id: str,
                 _ahead = 1  # origin/{base} 不存在 → 保守认为有改动
 
             if not _has_staged and _ahead == 0:
-                _log.info(f"direct linked PR: no-change skip in {_rk} (no changes)")
+                _detail = ("staged only platform assets: "
+                           + ", ".join(_stage["assets"][:5])) if _stage["assets"] else "no changes"
+                _log.info(f"direct linked PR: no-change skip in {_rk} ({_detail})")
                 _results.append({"repo_key": _rk, "status": "skipped", "reason": "no changes"})
                 continue
 

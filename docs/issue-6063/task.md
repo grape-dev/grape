@@ -10,4 +10,4 @@
 - [x] T8 新增 tests/runtime/test_issue_6063_platform_assets_no_pr.py（exclude/判据/预暂存混合/双通道，全绿）
 - [x] T9 回归 test_repogit / test_issue_3482_workspace_order / test_issue_2245_git_writable（70 passed）
 - [x] T10 新增回归套件登记 .github/workflows/lint.yml（显式清单制）
-- [ ] T11 自审查 + pre-pr 检查 → commit → push → PR（base=weekly-mys）→ PR 评论 → A2A QA
+- [x] T11 自审查 + pre-pr 检查 → commit → push → PR（base=weekly-mys）→ PR 评论 → A2A QA

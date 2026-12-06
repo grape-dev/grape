@@ -4049,12 +4049,6 @@ def _is_platform_asset_path(path: str) -> bool:
     return _is_platform_asset_name(head)
 
 
-def _names_all_platform_assets(names) -> bool:
-    """Issue #6063：清单非空且全部为平台产物 → 视为「无真实改动」。"""
-    items = [n for n in (names or []) if (n or "").strip()]
-    return bool(items) and all(_is_platform_asset_path(n) for n in items)
-
-
 def stage_linked_worktree_changes(wt_dir: str) -> dict:
     """Issue #6063：stage 关联 worktree 改动，并把平台自产物从暂存区剔除。
 

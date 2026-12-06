@@ -79,22 +79,24 @@ def test_exclude_in_git_is_generic(tmp_path):
     git_path = _git(["rev-parse", "--git-path", "info/exclude"], wt).stdout.strip()
     import os
     path = git_path if os.path.isabs(git_path) else str(wt / git_path)
-    raw = open(path, "r", encoding="utf-8").read()
+    with open(path, "r", encoding="utf-8") as f:
+        raw = f.read()
     assert ".git-askpass.sh" in raw
     assert ".custom-asset" in raw
 
 
 # ===== 判据 =====
 
-def test_names_all_platform_assets():
+def test_is_platform_asset_path():
     from src.domains.runtime.engine import repogit
 
-    assert repogit._names_all_platform_assets([".git-askpass.sh"])
-    assert repogit._names_all_platform_assets([".git-askpass-wrapper.sh", ".grape-workspace.json"])
-    assert repogit._names_all_platform_assets([".skills/some/SKILL.md"])
-    assert not repogit._names_all_platform_assets([])
-    assert not repogit._names_all_platform_assets(["real.py"])
-    assert not repogit._names_all_platform_assets([".git-askpass.sh", "real.py"])
+    assert repogit._is_platform_asset_path(".git-askpass.sh")
+    assert repogit._is_platform_asset_path(".git-askpass-wrapper.sh")
+    assert repogit._is_platform_asset_path(".grape-workspace.json")
+    assert repogit._is_platform_asset_path(".skills/some/SKILL.md")
+    assert not repogit._is_platform_asset_path("")
+    assert not repogit._is_platform_asset_path("real.py")
+    assert not repogit._is_platform_asset_path("sub/.git-askpass.sh")
 
 
 def test_stage_linked_worktree_changes_unstages_prestaged_assets(tmp_path):

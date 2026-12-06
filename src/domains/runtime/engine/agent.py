@@ -3145,10 +3145,6 @@ def _submit_linked_repo_prs(task: dict, env: dict, main_repo_key: str = ""):
             from src.domains.runtime.engine.repogit import stage_linked_worktree_changes
             _stage = stage_linked_worktree_changes(_wt_dir)
             _has_staged = _stage["has_staged"]
-            if _stage["assets"] and not _has_staged:
-                # 暂存清单全为平台产物 → 判 no changes（不 commit / 不建 PR）
-                log.info(f"linked PR: no-change skip in {_rk} "
-                         f"(staged only platform assets: {', '.join(_stage['assets'][:5])})")
 
             # 4. 检查是否有领先于 base 分支的提交（origin/{base}..HEAD）
             _r_ahead = _sp.run(
@@ -3166,7 +3162,9 @@ def _submit_linked_repo_prs(task: dict, env: dict, main_repo_key: str = ""):
                 _ahead = 1
 
             if not _has_staged and _ahead == 0:
-                log.info(f"linked PR: no-change skip in {_rk} (no changes)")
+                _detail = ("staged only platform assets: "
+                           + ", ".join(_stage["assets"][:5])) if _stage["assets"] else "no changes"
+                log.info(f"linked PR: no-change skip in {_rk} ({_detail})")
                 _results.append({"repo_key": _rk, "status": "skipped", "reason": "no changes"})
                 continue
 
