@@ -6052,11 +6052,22 @@ except Exception:  # pragma: no cover - 极端导入失败时给出可捕获的�
         pass
 
 
-def clone_params(repo_key: str) -> dict:
-    """按平台卡派生 clone 参数（provider/owner/repo/clone_url/clone_auth/username）。"""
+def clone_params(repo_key: str, token: str = "") -> dict:
+    """按平台卡派生 clone 参数（provider/owner/repo/clone_url/clone_auth/username）。
+
+    `token` 是本次克隆实际使用的令牌：`basic_password` 平台（gitee）必须提供，
+    用户名由令牌派生（Issue #6100）；其余平台忽略该参数。
+    """
     from src.domains.runtime.vcs.clone_endpoint import clone_params as _impl
 
-    return _impl(repo_key)
+    return _impl(repo_key, token)
+
+
+def clone_auth(provider: str) -> str:
+    """平台卡的 clone_auth 形态（x_access_token | oauth2 | basic_password）。"""
+    from src.domains.runtime.vcs.clone_endpoint import clone_auth as _impl
+
+    return _impl(provider)
 
 
 def clone_url(repo_key: str) -> str:
@@ -6092,15 +6103,18 @@ def clone_auth_header(repo_key: str, token: str) -> str:
 
     为什么提供在契约里：mgmt 拼克隆命令时不能自己再实现一套 scheme/用户名派生
     （那就是第二个真源），也不能把 token 拼进 URL（进程列表/日志泄漏面）。
+
+    Issue #6100：`basic_password`（gitee）用户名必须由**本次令牌**派生；派生失败时
+    `clone_params` 抛 `CloneUsernameUnresolved`，这里不再回退 owner / 占位常量。
     """
     from src.domains.runtime.vcs.clone_endpoint import clone_params as _cp
 
-    p = _cp(repo_key)
+    p = _cp(repo_key, token)
     scheme = str(p.get("clone_auth") or "x_access_token")
     user = str(p.get("username") or "")
     if not user:
         user = "x-access-token" if scheme == "x_access_token" else (
-            "oauth2" if scheme == "oauth2" else str(p.get("owner") or ""))
+            "oauth2" if scheme == "oauth2" else "")
     import base64 as _b64
 
     return "Basic " + _b64.b64encode(f"{user}:{token}".encode()).decode()

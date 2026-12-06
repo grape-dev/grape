@@ -71,10 +71,15 @@ def test_clone_auth_comes_from_the_card(new_platform):
     assert ce.clone_auth("gitea") == "basic_password"
 
 
-def test_clone_username_prefers_card_bot_username(new_platform):
-    """basic_password 形态下，用户名取卡 bot_username（不是 owner、不是占位常量）。"""
+def test_clone_username_is_token_derived_not_card(new_platform, monkeypatch):
+    """Issue #6100：basic_password 形态下用户名由令牌派生，卡 bot_username 不参与克隆。"""
     ce, _cards = new_platform
-    assert ce.clone_username("gitea", "gitea:acme/widget") == "gitea-bot"
+    from src.domains.runtime.vcs import clone_identity as ci
+
+    monkeypatch.setattr(ci, "_fetch_login", lambda p, t: "token-login")
+    assert ce.clone_username("gitea", "gitea:acme/widget", "tok") == "token-login"
+    with pytest.raises(ce.CloneUsernameUnresolved):
+        ce.clone_username("gitea", "gitea:acme/widget")
 
 
 def test_token_env_name_comes_from_the_card(new_platform):
@@ -83,7 +88,7 @@ def test_token_env_name_comes_from_the_card(new_platform):
     assert ce.bot_token_from_env({"BOT_GITEA_TOKEN": "t0ken"}, "gitea:acme/widget") == "t0ken"
 
 
-def test_clone_params_chain_needs_no_python_module(new_platform):
+def test_clone_params_chain_needs_no_python_module(new_platform, monkeypatch):
     """纯配卡平台不写任何 Python 模块也能拿到消费面：方言族代理，API_BASE 取卡。
 
     Issue #3580 复审后口径变了（自建实例仓不再 502）：无代码模块、无 resources
@@ -99,11 +104,15 @@ def test_clone_params_chain_needs_no_python_module(new_platform):
     assert mod is not None, "纯配卡平台必须落方言族代理，不能返回 None（否则实例仓全量 502）"
     assert isinstance(mod, FamilyProviderModule)
     assert mod.API_BASE == "https://gitea.example.com/api/v1", "API_BASE 必须取卡，不得回落内置域名"
-    params = ce.clone_params("gitea:acme/widget")
+    from src.domains.runtime.vcs import clone_identity as ci
+
+    monkeypatch.setattr(ci, "_fetch_login", lambda p, t: "token-login")
+    params = ce.clone_params("gitea:acme/widget", "tok")
     assert params["provider"] == "gitea"
     assert params["clone_url"] == "https://gitea.example.com/acme/widget.git"
     assert params["clone_auth"] == "basic_password"
-    assert params["username"] == "gitea-bot"
+    assert params["username"] == "token-login"
+    assert params["username_source"] == "token_derived"
     assert "token" not in params and "password" not in params
 
 

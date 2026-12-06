@@ -41,6 +41,8 @@ _worker_error_frame_empty_total = None
 # error_code 归一化白名单：未知值统一归 other，避免维度基数膨胀。
 _ERROR_CODE_ALLOWLIST = frozenset({
     "empty_payload", "engine_error", "timeout", "killed", "oom", "crash", "other",
+    # Issue #6100：凭据类失败进观测维度（此前一律归 other，认证问题在指标上不可见）
+    "credential_username_mismatch",
 })
 
 
@@ -1214,6 +1216,17 @@ async def _cloud_execute_task(client, task, engine_name: str = ""):
         except Exception as e:
             log.warning(f"http_state_reporter: {e}")
 
+    # 4b. Issue #6100：clone 用户名派生失败 = 不可克隆 → 建箱前显式失败（fail-closed）。
+    # 必须带凭据类稳定码：此前这里在 prepare 线程里抛裸 RuntimeError，上层只能记成
+    # 通用 runtime 文本，正是本 issue 要消灭的「认证失败被归因成别的东西」。
+    if getattr(_ctx, "clone_identity_error", "") and getattr(_ctx, "repo_url", ""):
+        _cu_msg = f"credential_clone_username: {_ctx.clone_identity_error}"
+        log.error(f"{_engine_tag}clone username unresolved, refusing to create sandbox: "
+                  f"{_ctx.clone_identity_error}")
+        await _log("clone_username_unresolved", _cu_msg[:400])
+        return {"_error": _cu_msg, "_error_code": "credential_username_mismatch",
+                "_started": False, "detail": _ctx.clone_identity_error[:400]}
+
     # 5. 走 prepare()——统一安全策略（不再直接调 provider.create_sandbox）
     from src.domains.runtime.agents.sandbox import sandbox_manager
     _sandbox = None  # 初始化——prepare 失败时 _sandbox 未绑定
@@ -1230,6 +1243,7 @@ async def _cloud_execute_task(client, task, engine_name: str = ""):
             )
             # 内聚：从 ctx 设置 repo 信息（__enter__ → _init_sandbox 第 7 步用）
             # 不能在 __enter__ 前调 configure_repo（self._sandbox 还没创建）
+            # Issue #6100：派生失败已在 4b 处建箱前 fail-closed（带稳定码），此处不再重复判定。
             # 直接设私有属性，_init_sandbox 第 7 步从这些属性读
             if hasattr(_sb, '_repo_url') and _ctx.repo_url:
                 _sb._repo_url = _ctx.repo_url

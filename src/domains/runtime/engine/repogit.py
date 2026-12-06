@@ -1683,16 +1683,15 @@ def _basic_auth(token: str, scheme: str = "x_access_token", provider: str = "",
 
     Args:
         username: 已派生好的用户名（调用方一次算好、多处复用，避免每处再解析）；
-        repo_key: 未给 username 时的派生输入（owner 兜底需要它）。
+        repo_key: 未给 username 时的派生输入（basic_password 由令牌派生，Issue #6100）。
     """
     user = username or _AUTH_USER_BY_SCHEME.get(scheme, "x-access-token")
     if provider and not username:
-        try:
-            from src.domains.runtime.vcs.clone_endpoint import clone_username
+        # Issue #6100：basic_password 的用户名只能由令牌派生，派生失败显式抛出，
+        # 不再回落卡值/owner（猜出来的用户名必然被上游拒，且错误会被归成网络类）。
+        from src.domains.runtime.vcs.clone_endpoint import clone_username
 
-            user = clone_username(provider, repo_key) or user
-        except Exception as e:  # noqa: BLE001 - 派生失败回落旧表，不阻断 git
-            log.warning(f"repogit clone username derive failed ({provider}): {e}")
+        user = clone_username(provider, repo_key, token)
     return base64.b64encode(f"{user}:{token}".encode()).decode()
 
 def _transport_config_for(repo_key: str) -> "tuple[str, str]":
@@ -1738,15 +1737,17 @@ def _run_git(args: list, token: str = "", timeout: int = 900, scheme: str = "",
         # gitlab=oauth2、github/gitcode=x-access-token。缺 repo_key 才回落旧默认。
         scheme = "x_access_token"
         if repo_key:
-            try:
-                from src.domains.runtime.vcs.clone_endpoint import clone_params
+            from src.domains.runtime.vcs.clone_endpoint import clone_auth as _clone_auth
+            from src.kernel.repo_key import parse_repo_key as _parse_rk_git
 
-                _p = clone_params(repo_key)
-                scheme = _p.get("clone_auth") or scheme
-                provider = provider or _p.get("provider", "")
-                username = username or _p.get("username", "")
-            except Exception as e:  # noqa: BLE001 - 派生失败回落旧默认，不阻断 git
-                log.warning(f"transport auth derive failed ({repo_key}): {e}")
+            provider = provider or _parse_rk_git(repo_key)[0]
+            scheme = _clone_auth(provider) or scheme
+        # Issue #6100：basic_password 需要用户名；已由 repo_base 派生传入时不再二次派生。
+        # 其它入口（内部 git 操作）走同一 token 派生入口，缓存命中零出网；失败显式抛出。
+        if not username and scheme == "basic_password" and repo_key:
+            from src.domains.runtime.vcs.clone_endpoint import clone_username as _clone_username
+
+            username = _clone_username(provider, repo_key, token)
     if repo_key:
         # 无显式 scheme 时按卡补；CA 一律按卡取（显式传入优先）
         _card_scheme, _card_ca = _transport_config_for(repo_key)
@@ -1794,10 +1795,28 @@ DEFAULT_GIT_CLONE_TIMEOUT = 120.0
 GIT_CLONE_WATCHDOG_MARGIN = float(
     (os.environ.get("GRAPE_GIT_CLONE_WATCHDOG_MARGIN") or "30.0").strip() or 30.0)
 
-#: 基线阶段（repo_base）的稳定错误码（Issue #5006）。`WORKSPACE_WORKTREE_CONFLICT`
-#: 只保留给 `worktree add` 真冲突；网络/超时失败不得再复用它。
+#: 基线阶段（repo_base）的稳定错误码（Issue #5006 / #6100）。`WORKSPACE_WORKTREE_CONFLICT`
+#: 只保留给 `worktree add` 真冲突；网络/超时/认证失败不得再复用它。
 GIT_FETCH_TIMEOUT = "GIT_FETCH_TIMEOUT"
 GIT_FETCH_NETWORK = "GIT_FETCH_NETWORK"
+# Issue #6100：认证失败分层。认证阶段失败必须给出凭据类稳定码（任务据此判 failed），
+# 不得被归成网络类后再与 worktree 冲突混在一起。
+CREDENTIAL_USERNAME_MISMATCH = "CREDENTIAL_USERNAME_MISMATCH"
+CREDENTIAL_TOKEN_REJECTED_UPSTREAM = "CREDENTIAL_TOKEN_REJECTED_UPSTREAM"
+CREDENTIAL_PERMISSION_DENIED = "CREDENTIAL_PERMISSION_DENIED"
+CLONE_USERNAME_UNRESOLVED = "clone_username_unresolved"
+
+#: 认证 stderr 判据（顺序敏感：先判「用户名与令牌不匹配」，再判 401/403）。
+_CRED_USERNAME_INVALID_RE = re.compile(
+    r"(the token username invalid|username invalid|invalid username|"
+    r"bad credentials|invalid credentials)", re.IGNORECASE)
+_CRED_401_RE = re.compile(
+    r"(returned error: 401|401 unauthorized|authentication failed|"
+    r"could not read (username|password)|the requested url returned error: 401)",
+    re.IGNORECASE)
+_CRED_403_RE = re.compile(
+    r"(returned error: 403|403 forbidden|access denied|permission denied|"
+    r"the requested url returned error: 403)", re.IGNORECASE)
 
 
 def _positive_seconds(raw) -> "float | None":
@@ -1842,10 +1861,29 @@ def _is_git_timeout_result(result) -> bool:
 
 
 def classify_repo_base_error(result) -> str:
-    """基线阶段失败 → 稳定错误码：超时 `GIT_FETCH_TIMEOUT`，其余按网络类
-    `GIT_FETCH_NETWORK`（传输层/进程异常；鉴权仍由 credential 归因优先呈现）。"""
+    """基线阶段失败 → 稳定错误码（Issue #5006 / #6100）。
+
+    归因优先级：
+    1. 本进程超时 → `GIT_FETCH_TIMEOUT`；
+    2. stderr/stdout 命中用户名与令牌不匹配 → `CREDENTIAL_USERNAME_MISMATCH`；
+    3. 401 → `CREDENTIAL_TOKEN_REJECTED_UPSTREAM`；
+    4. 403（非用户名字段）→ `CREDENTIAL_PERMISSION_DENIED`；
+    5. 其余 → `GIT_FETCH_NETWORK`（传输层/进程异常）。
+
+    认证失败不再被归成网络类，也不会与 `WORKSPACE_WORKTREE_CONFLICT` 混报。
+    """
     if _is_git_timeout_result(result):
         return GIT_FETCH_TIMEOUT
+    if result is None:
+        return GIT_FETCH_NETWORK
+    err = ((getattr(result, "stderr", "") or "") + "\n"
+           + (getattr(result, "stdout", "") or ""))
+    if _CRED_USERNAME_INVALID_RE.search(err):
+        return CREDENTIAL_USERNAME_MISMATCH
+    if _CRED_401_RE.search(err):
+        return CREDENTIAL_TOKEN_REJECTED_UPSTREAM
+    if _CRED_403_RE.search(err):
+        return CREDENTIAL_PERMISSION_DENIED
     return GIT_FETCH_NETWORK
 
 
@@ -2063,43 +2101,49 @@ def ensure_repo_base(repo_key: str, token: str = "", issue_num=None,
                          agent=agent_type or "")
     log.info(f"repo_base start repo_key={repo_key} issue={issue_num or '-'} "
              f"agent={agent_type or '-'} timeout={_timeout:.0f}s")
-    # 用户名按平台卡 clone_auth 派生（gitee=真实账号名），与地址同一个派生点
+    # 用户名按平台卡 clone_auth 派生；basic_password 只能由本次令牌派生（Issue #6100）。
     from src.kernel.repo_key import parse_repo_key as _parse_rk
 
     _provider = _parse_rk(repo_key)[0]
-    # 用户名只解析一次（basic_password 需要 repo_key 才能落 owner 兜底；缺它会变空用户名）
+    # 用户名只解析一次并向下透传（避免 _run_git/_basic_auth 二次派生）。
     try:
         from src.domains.runtime.vcs.clone_identity import (
             username_for_token as _user_for_token,
         )
 
-        # 有令牌时优先「令牌→账号 login」动态解析（带本地缓存），失败回落卡/owner 派生。
-        # 卡上 bot_username 人工填错（组织名 / grape 账号名）时，这里不会再发出错用户名。
         _clone_user, _clone_user_src = _user_for_token(_provider, token, repo_key)
-        # 来源可观测（2026-11-21）：basic_password 平台只接受**令牌所属账号名**；
-        # owner_fallback 只在「个人仓 owner 恰等于令牌账号」时正确，组织仓/他人仓
-        # 会被上游拒（The token username invalid / 403）。此前只有 clone_endpoint
-        # 内部一条一次性 WARNING，调用侧看不到，排障会误查凭据。
-        if _clone_user_src in ("owner_fallback", "missing"):
-            log.warning(f"repogit clone username source={_clone_user_src} provider={_provider} "
-                        f"repo_key={repo_key} username={_clone_user or '-'} —— "
-                        f"该平台要求令牌账号名，组织仓/他人仓会被上游拒；请在平台卡填 bot_username")
-        else:
-            log.info(f"repogit clone username source={_clone_user_src} provider={_provider}")
-    except Exception as e:  # noqa: BLE001
-        log.warning(f"repogit clone username resolve failed ({repo_key}): {e}")
+        log.info(f"repo_base clone_username_source={_clone_user_src} "
+                 f"repo_key={repo_key} provider={_provider}")
+    except Exception as e:  # noqa: BLE001 - 任何派生失败都必须 fail-closed（不回退猜值）
         _clone_user = ""
+        log.error(f"repo_base clone username unresolved repo_key={repo_key} "
+                  f"provider={_provider}: {e}")
+        _err_text = str(e)
+        _code = getattr(e, "code", "") or CLONE_USERNAME_UNRESOLVED
+        _record_worktree_failure(repo_key, WORKTREE_STAGE_BASE, _err_text,
+                                 issue_num=issue_num, agent_type=agent_type,
+                                 error_code=_code)
+        _repo_base_event_log(event_seq, "fail", repo_key, op="username_resolve",
+                             elapsed_sec=round(time.time() - _t0, 3), git_exit=None,
+                             error_code=_code, stderr=_err_text[:300])
+        return None
 
-    def _fail(op: str, r, stderr: str):
-        code = classify_repo_base_error(r)
+    def _fail(op: str, r, stderr: str, code: str = ""):
+        code = code or classify_repo_base_error(r)
         elapsed = round(time.time() - _t0, 3)
         rc = getattr(r, "returncode", None) if r is not None else None
+        # Issue #6100：认证失败的错误面必须带 repo_key / provider / 用户名来源，
+        # 便于直接定位「用户名与令牌不同源」；不含令牌。
+        if _clone_user and str(code).startswith("CREDENTIAL_"):
+            stderr = ((stderr or "") + f"\n[repo_key={repo_key} provider={_provider} "
+                      f"username_source={_clone_user_src or 'token_derived'}]")
         log.warning(f"repo_base fail repo_key={repo_key} op={op} elapsed={elapsed}s "
                     f"git_exit={rc if rc is not None else '-'} error_code={code} "
-                    f"stderr={(stderr or '')[:300]}")
+                    f"provider={_provider} username_source={_clone_user_src or '-'} "
+                    f"stderr={(stderr or '')[:400]}")
         _repo_base_event_log(event_seq, "fail", repo_key, op=op, elapsed_sec=elapsed,
                              git_exit=rc, error_code=code,
-                             stderr=(stderr or "")[:300])
+                             stderr=(stderr or "")[:400])
         _record_worktree_failure(repo_key, WORKTREE_STAGE_BASE, stderr,
                                  issue_num=issue_num, agent_type=agent_type,
                                  error_code=code)
