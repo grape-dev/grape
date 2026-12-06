@@ -432,7 +432,6 @@
   },
   "skill_custom_vars": "自定义变量说明",
   "skill_custom_vars_hint": "本技能运行前需要用户提供的变量；场景的「配置项智能识别」会优先读取这份说明。",
-  "skill_custom_vars_empty": "尚未声明自定义变量（编辑信息时可添加）。",
   "edit_custom_vars": "自定义变量",
   "edit_custom_var_desc": "填写说明（≤200 字）",
   "edit_custom_var_example": "示例（可选）",

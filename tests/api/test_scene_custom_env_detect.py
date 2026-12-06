@@ -104,3 +104,43 @@ def test_declared_vars_take_priority(monkeypatch):
     assert by["RG_TASK_TYPE"]["fill"] == "回归任务类型"
     assert by["RG_TASK_TYPE"]["source"] == "declared"
     assert called["n"] == 0 and trace.get("declared_hits") == 1
+
+
+def test_declared_vars_filter_platform_and_localize(monkeypatch):
+    """声明通道：非法/平台名剔除；lang=en 不得回中文文案。"""
+    monkeypatch.setattr(
+        pipeline_config, "get_pipeline_config",
+        lambda *a, **k: {"nodes": [{"id": "qa", "skill": "regression-gate", "skill_id": 84}]},
+    )
+    monkeypatch.setattr(detect_mod, "_skill_text", lambda sid: ("regression-gate", "regression-gate", "text"))
+    monkeypatch.setattr(detect_mod, "_declared_vars", lambda sid: [
+        {"name": "BLOG_HOST", "desc": "博客访问地址"},
+        {"name": "GRAPE_SECRET", "desc": "平台注入"},
+        {"name": "bad name", "desc": "非法"},
+        {"name": "HUAWEI_AK", "desc": "华为云 AK", "desc_en": "Huawei Cloud AK"},
+    ])
+
+    items_zh, _, _, _ = detect_mod.detect("s1", "gitcode:o/r", user_id=1, lang="zh")
+    names = {i["name"] for i in items_zh}
+    assert names == {"BLOG_HOST", "HUAWEI_AK"}
+
+    items_en, _, _, _ = detect_mod.detect("s1", "gitcode:o/r", user_id=1, lang="en")
+    for it in items_en:
+        assert not detect_mod._CJK_RE.search(it["fill"]), it
+    assert {i["name"]: i["fill"] for i in items_en}["HUAWEI_AK"] == "Huawei Cloud AK"
+
+
+def test_detect_job_runs_and_reports(monkeypatch):
+    """POST 立即拿 job_id，GET 轮询拿到结果。"""
+    monkeypatch.setattr(detect_mod, "detect",
+                        lambda *a, **k: ([{"name": "DEPLOY_PORT", "fill": "端口"}], [], {"skills": 1}, []))
+    job_id = detect_mod.start_detect_job("s1", "gitcode:o/r", 1, "zh")
+    assert job_id
+    import time as _time
+    for _ in range(50):
+        job = detect_mod.get_detect_job(job_id)
+        if job and job["status"] != "running":
+            break
+        _time.sleep(0.05)
+    assert job["status"] == "done"
+    assert job["result"]["count"] == 1 and job["result"]["items"][0]["name"] == "DEPLOY_PORT"

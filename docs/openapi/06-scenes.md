@@ -295,10 +295,11 @@
 从场景节点绑定的技能识别「用户必填的自定义配置项」。只读，结果按技能内容哈希缓存。
 
 - Query：`repo`（`owner/name` 或 `gitcode:owner/name`，可省略，按会话上下文解析）；`lang`（`zh` | `en`，填写提示语言，默认 `zh`）
-- 响应：`{items, skipped, count, trace}`
-  - `items[]`：`{name, fill, example, placeholder, scope[], skill_id, skill}`；`fill`/`placeholder` 为本地化后的提示文本，前端负责拼「请填入：」前缀
+- 响应（两段式）：`POST` → `202 {job_id, status:"running"}`；`GET /api/scenes/{scene_id}/custom-env/detect/jobs/{job_id}` → `{status: running|done|error, items?, skipped?, count?, trace?, error?}`
+  - `items[]`：`{name, fill, example, placeholder, scope[], skill_id, skill, source}`；`source=declared` 表示来自技能声明，`fill`/`placeholder` 已按 `lang` 本地化，前端负责拼「请填入：」前缀
   - `skipped[]`：平台注入或脚本内部变量，附 `kind`
-  - `trace`：`{skills, contract_hits, llm_calls, llm_ms, cache_hits, model}`
+  - `trace`：`{skills, contract_hits, llm_calls, llm_ms, cache_hits, declared_hits, llm_errors, partial_failures, model}`
 - 该端点仅服务前端交互，不纳入 grape CLI 开放能力。
 - 鉴权：`repo` 经 `_resolve_scene_repo_key` 解析后按仓库归属校验（会话 token 不允许跨仓）。
-- 失败语义：模型不可用（无 key / 网关不通）时返回 502，前端回退到本地正则，不会用空结果伪装成功。
+- 失败语义：任务状态 `error`（模型不可用/无 key/网关不通），前端回退到本地正则；部分技能失败时 `trace.llm_errors>0`，不会静默当作「无需填写」。
+- 任务 TTL 10 分钟；轮询需重新通过仓库归属校验。

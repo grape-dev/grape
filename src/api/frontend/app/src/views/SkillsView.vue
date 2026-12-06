@@ -1519,9 +1519,13 @@ function stale() {
   return G.window._currentView !== 'skills' && G.window._currentView !== 'skills:' + tab.value
 }
 
-function loadCategories() {
-  // Issue #3648：去掉原有的会话级分类缓存。
-  // 管理员收敛分类后整页仍显示旧结构；进入视图 / 切 tab 时重新拉取。
+var catBusy = false
+var catAttempted = false
+function loadCategories(force) {
+  // Issue #3648：去掉会话级分类缓存；但同一只读契约不得由开详情反复触发。
+  // force=true 仅由显式导航（loadAll/切 tab）传入，失败后不随点击隐式重试。
+  if (catBusy || (catAttempted && !force)) return
+  catBusy = true
   G.API.get('/skills/categories')
     .then(function (d) {
       categories.value = d.categories || []
@@ -1530,8 +1534,14 @@ function loadCategories() {
       var cfg = d.ai_fill || {}
       if (cfg.instruction_max_chars) aiCfg.instructionMax = Number(cfg.instruction_max_chars)
       if (cfg.timeout_seconds) aiCfg.timeoutMs = Number(cfg.timeout_seconds) * 1000
+      catAttempted = true
+      catBusy = false
     })
-    .catch(function () {})
+    .catch(function (e) {
+      catAttempted = true
+      catBusy = false
+      console.warn('[skills] categories/ai_fill contract unavailable:', e)
+    })
 }
 function loadAgentStats() {
   const params = ['scope=' + tab.value]
@@ -1595,7 +1605,7 @@ function initRepo() {
 function loadAll() {
   G.window._currentView = 'skills:' + tab.value
   initRepo()
-  loadCategories()
+  loadCategories(true)
   loadAgentStats()
   loadFeatured()
   loadSkills()
@@ -2241,7 +2251,7 @@ function resetDetailPanels() {
 function openDetail(id, tabKey) {
   G.window._currentView = 'skill'
   // 深链直接进详情时列表的 loadCategories 未跑，AI 契约缺失会让 ✦ 变灰；这里补拉一次
-  if (!aiReady.value) loadCategories()
+  if (!aiReady.value) loadCategories(false)
   detail.value = null
   pkg.value = null
   subSkill.value = null
@@ -3086,7 +3096,7 @@ onMounted(function () {
   if (props.initialDetail) {
     G.window._currentView = 'skill'
     // 深链/服务端直出详情不会走 loadAll，AI 契约要在这里补
-    if (!aiReady.value) loadCategories()
+    if (!aiReady.value) loadCategories(false)
     if (props.initialDetail.name === 'huawei-cloud') {
       pkg.value = props.initialDetail
       loadSubSkills(props.initialDetail.id)

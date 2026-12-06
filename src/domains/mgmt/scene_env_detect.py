@@ -136,9 +136,9 @@ def _chat(prompt: str, stats: dict | None = None) -> str:
                               timeout=_LLM_TIMEOUT_SECONDS,
                               caller="scenes.custom_env_detect")
     except Exception:
-        stats["llm_errors"] = stats.get("llm_errors", 0) + 1
+        _bump(stats, "llm_errors")
         raise
-    stats["llm_calls"] = stats.get("llm_calls", 0) + 1
+    _bump(stats, "llm_calls")
     stats["llm_ms"] = stats.get("llm_ms", 0) + int((_time.monotonic() - _t0) * 1000)
     stats.setdefault("model", "platform")
     log.info("custom-env detect: llm duration_ms=%s out_chars=%s",
@@ -147,17 +147,43 @@ def _chat(prompt: str, stats: dict | None = None) -> str:
 
 
 # 缓存版本：召回正则 / PROMPT 口径变化时必须递增，否则旧结果不会失效
-_CACHE_VERSION = 29
+_CACHE_VERSION = 30
 # 并发上限：场景节点常见 4–5 个；实测 3 并发墙钟≈最慢单次（2.1s），再高只放大网关限流
 _MAX_WORKERS = 4
 # 响应里回传的 skipped 明细上限（完整清单仍可用于排障日志）
 _SKIPPED_LIMIT = 40
+# 声明变量文案的截断：详情页表格一行显示约 40 字，超长换行影响扫描
+_DECLARED_FILL_MAX = 40
+# CJK 判定：lang=en 时命中即视为未本地化，回退英文占位
+_CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+_EXAMPLE_HINTS_EN = {
+    "HUAWEI_AK": "20-char AK string", "HUAWEI_SK": "40-char SK string",
+    "HUAWEICLOUD_SDK_AK": "Huawei Cloud SDK AK", "HUAWEICLOUD_SDK_SK": "Huawei Cloud SDK SK",
+    "BLOG_HOST": "http(s)://host", "DEPLOY_PORT": "e.g. 8080",
+}
 # 单次模型调用超时：交互式点击，宁可 60s 后降级回退，也不让页面等默认 180s
 _LLM_TIMEOUT_SECONDS = int(os.environ.get("GRAPE_CUSTOM_ENV_DETECT_TIMEOUT", "60"))
-_CACHE_MAX = 256  # 76 个技能 × 内容版本的平均存量，够放全部现役技能且不随请求增长
+_CACHE_MAX = 256  # 76 个技能 × 内容版本平均 2–3 份，覆盖现役技能且不随请求增长
+# 识别任务表：job_id -> {status, result, error, started_at}
+_JOBS: "OrderedDict[str, dict]" = OrderedDict()
+_JOBS_MAX = 50      # 同时点识别的人数上限（交互页面一次 1 个任务）
+_JOB_TTL_SECONDS = 600  # 10 分钟足够前端轮询，过期回收避免任务表常驻
 _CACHE: "OrderedDict[tuple, dict]" = OrderedDict()
 _CACHE_LOCK = threading.Lock()
+_STATS_LOCK = threading.Lock()
+# 送入模型/展示的截断：候选行 150 字、上下文 220 字、fill 26 字、example 30 字
+_LINE_TRUNC = 150
+_CTX_TRUNC = 220
+_FILL_MAX = 26
+_EXAMPLE_MAX = 30
+_LLM_RETRIES = 2  # 模型偶发空响应/非 JSON，一轮重试即可恢复
 
+
+
+def _bump(stats: dict, key: str, n: int = 1) -> None:
+    """并发 worker 共享 stats：自增必须串行，否则 trace 计数丢更新。"""
+    with _STATS_LOCK:
+        stats[key] = stats.get(key, 0) + n
 
 def _judge(text: str, cands: dict[str, str], *, skill_label: str = "", stats: dict | None = None, lang: str = "zh") -> dict:
     """让模型对每个候选都给出判定（required / platform / internal / optional）。
@@ -171,20 +197,20 @@ def _judge(text: str, cands: dict[str, str], *, skill_label: str = "", stats: di
     for line in (text or "").splitlines():
         for name in cands:
             if name in line:
-                lines_by_name[name].append(line.strip()[:150])
+                lines_by_name[name].append(line.strip()[:_LINE_TRUNC])
 
     def _ask(names: list[str]) -> dict:
         block = []
         for nm in names:
             hint = cands.get(nm) or ""
-            ctx = " / ".join(lines_by_name.get(nm, [])[:2])[:220]
+            ctx = " / ".join(lines_by_name.get(nm, [])[:2])[:_CTX_TRUNC]
             block.append(f"- {nm}" + (f"（{hint}）" if hint else "") + (f" | 原文：{ctx}" if ctx else ""))
         _lang_line = ("填写提示语言：中文（不超过 22 个汉字）。" if str(lang).lower().startswith("zh")
                       else "Fill hint language: English (max 22 characters, no Chinese).")
         prompt = _PROMPT + "\n\n" + _lang_line + "\n候选清单（必须逐条判定，不能遗漏）：\n" + "\n".join(block) + \
                  "\n\n输出里 required 与 other 的 name 必须覆盖上面每一个候选。"
         raw = ""
-        for _ in range(2):
+        for _ in range(_LLM_RETRIES):
             try:
                 raw = _chat(prompt, stats)
                 if raw:
@@ -216,10 +242,10 @@ def _judge(text: str, cands: dict[str, str], *, skill_label: str = "", stats: di
             if not name or name in seen or not _NAME_RE.match(name):
                 continue
             seen.add(name)
-            fill = str(item.get("fill") or "").strip()[:26] or (_FILL_HINTS.get(name) or (None, f"{name} 的值"))[1]
-            example = str(item.get("example") or "").strip()[:30] or _EXAMPLE_HINTS.get(name, "")
+            fill = str(item.get("fill") or "").strip()[:_FILL_MAX] or (_FILL_HINTS.get(name) or (None, f"{name} 的值"))[1]
+            example = str(item.get("example") or "").strip()[:_EXAMPLE_MAX] or _EXAMPLE_HINTS.get(name, "")
             required.append({"name": name, "fill": fill, "example": example,
-                             "placeholder": f"请填入：{fill}"})
+                             "placeholder": fill})
 
     _collect(data)
     classified = {str((i or {}).get("name") or "").strip() for i in (data.get("required") or []) + (data.get("other") or [])}
@@ -402,14 +428,23 @@ def _declared_vars(skill_id: int) -> list[dict]:
 
         row = rt.read_one_any("skill_custom_vars_by_id", (int(skill_id),))
         data = json.loads((row[0] if row else "") or "[]")
-        return [x for x in data if isinstance(x, dict) and x.get("name")] if isinstance(data, list) else []
-    except Exception:  # noqa: BLE001
+        out = []
+        for x in (data if isinstance(data, list) else []):
+            if not isinstance(x, dict):
+                continue
+            nm = str(x.get("name") or "").strip().upper()
+            if not nm or not _NAME_RE.match(nm) or _is_platform(nm):
+                continue
+            out.append(x)
+        return out
+    except Exception as exc:  # noqa: BLE001
+        log.warning("custom-env detect: read declared custom_vars failed skill=%s err=%s", skill_id, exc)
         return []
 
 def _skill_result(skill_id: int, agent: str, stats: dict | None = None, lang: str = "zh") -> tuple[str, list[dict], list[dict]]:
     """单个技能的（名称, required, other）。带内容哈希缓存。"""
     stats = stats if isinstance(stats, dict) else {}
-    stats["skills"] = stats.get("skills", 0) + 1
+    _bump(stats, "skills")
     name, _display, content = _skill_text(skill_id)
     if not content:
         return name, [], []
@@ -417,23 +452,31 @@ def _skill_result(skill_id: int, agent: str, stats: dict | None = None, lang: st
     _declared = _declared_vars(skill_id)
     if _declared:
         # 作者已声明：直接生成配置行，不再让模型猜
-        stats["declared_hits"] = stats.get("declared_hits", 0) + 1
+        _bump(stats, "declared_hits")
         rows = []
+        _zh = str(lang).lower().startswith("zh")
         for it in _declared:
             nm = str(it.get("name") or "").strip().upper()
-            if not nm:
+            if not nm or not _NAME_RE.match(nm) or _is_platform(nm):
                 continue
-            desc = str(it.get("desc") or "").strip()
-            fill = desc[:40] or _FILL_HINTS.get(nm, (None, nm))[1]
-            rows.append({"name": nm, "fill": fill,
-                         "example": str(it.get("example") or ""),
+            if _zh:
+                desc = str(it.get("desc") or "").strip()
+                fill = desc[:_DECLARED_FILL_MAX] or _FILL_HINTS.get(nm, (None, nm))[1]
+                example = str(it.get("example") or "")
+            else:
+                desc = str(it.get("desc_en") or "").strip()
+                if not desc:
+                    desc = _FILL_HINTS_EN.get(nm, "")
+                fill = desc[:_DECLARED_FILL_MAX] or f"Value for {nm}"
+                example = str(it.get("example_en") or "") or _EXAMPLE_HINTS_EN.get(nm, "")
+            rows.append({"name": nm, "fill": fill, "example": example,
                          "placeholder": fill, "source": "declared"})
         return name, rows, []
 
     with _CACHE_LOCK:
         cached = _CACHE.get(cache_key)
     if cached is not None:
-        stats["cache_hits"] = stats.get("cache_hits", 0) + 1
+        _bump(stats, "cache_hits")
     if cached is None:
         cands = recall_candidates(content)
         # 只把「文档明确声明为输入契约」的候选交给模型：
@@ -444,15 +487,21 @@ def _skill_result(skill_id: int, agent: str, stats: dict | None = None, lang: st
             if (k in _cred_names and _key_in_contract(content, k)) or not _is_platform(k)
         }
         if judge_cands:
-            stats["contract_hits"] = stats.get("contract_hits", 0) + 1
+            _bump(stats, "contract_hits")
         judged = _judge(content, judge_cands, skill_label=name, stats=stats, lang=lang)
         req = list(judged.get("required") or [])
         # 只做安全过滤（保留名/形状），不再用正则改写模型结论
         req = [r for r in req if r.get("name") and _NAME_RE.match(r["name"]) and not _is_platform(r["name"])]
         # 已知变量（凭据等）用固定文案，避免模型给出的「VAR 的值」这类空洞占位
+        _zh = str(lang).lower().startswith("zh")
         for _r in req:
-            if not str(lang).lower().startswith("zh") and _r["name"] in _FILL_HINTS_EN:
-                _r["fill"] = _FILL_HINTS_EN[_r["name"]]
+            if not _zh:
+                _en = _FILL_HINTS_EN.get(_r["name"])
+                _fill_now = str(_r.get("fill") or "")
+                if _en:
+                    _r["fill"] = _en
+                elif not _fill_now or _CJK_RE.search(_fill_now):
+                    _r["fill"] = f"Value for {_r['name']}"
                 _r["placeholder"] = _r["fill"]
                 continue
             _hint = _FILL_HINTS.get(_r["name"])
@@ -557,10 +606,74 @@ def detect(scene_id: str, repo_key: str = "", user_id=None, lang: str = "zh") ->
     _alias_rows = {i["name"] for i in items} & {"HUAWEI_AK", "HUAWEI_SK", "HW_ACCESS_KEY", "HW_SECRET_KEY"}
     if _alias_rows:
         _drop = {"HUAWEICLOUD_SDK_AK", "HUAWEICLOUD_SDK_SK"}
+        for _it in [i for i in items if i["name"] in _drop]:
+            skipped.append({"name": _it["name"], "kind": "alias",
+                            "why": "与 HUAWEI_AK/HUAWEI_SK 同套凭据，已由别名覆盖",
+                            "skill_id": _it.get("skill_id"), "skill": _it.get("skill", "")})
         items[:] = [i for i in items if i["name"] not in _drop]
     # 全量失败（有候选但一次模型调用都没成）向上抛，让路由回 5xx、前端走既有正则兜底，
     # 不能用 items=[] + 200 把「模型不可用」伪装成「没有需要填的配置项」。
+    if stats.get("llm_errors"):
+        log.warning("custom-env detect: partial llm failures scene=%s errors=%s calls=%s",
+                    scene_id, stats.get("llm_errors"), stats.get("llm_calls"))
+        stats["partial_failures"] = stats.get("llm_errors")
     if stats.get("llm_errors") and not stats.get("llm_calls") and stats.get("contract_hits"):
         raise RuntimeError("LLM endpoint unavailable for custom env detection")
     # 按要求：凭据类已直接进配置行，不再单独提示
     return items, skipped, stats, warnings
+
+
+def start_detect_job(scene_id: str, repo_key: str = "", user_id=None, lang: str = "zh") -> str:
+    """异步启动识别任务，立即返回 job_id（POST 不再被 10s 级模型调用阻塞）。"""
+    import time as _time
+    import uuid as _uuid
+
+    job_id = _uuid.uuid4().hex
+    with _CACHE_LOCK:
+        _JOBS[job_id] = {"status": "running", "result": None, "error": "",
+                         "started_at": _time.time()}
+        while len(_JOBS) > _JOBS_MAX:
+            _JOBS.popitem(last=False)
+
+    def _run() -> None:
+        try:
+            try:
+                from src.kernel.otel import feature_span
+                _span = feature_span("scenes.custom_env_detect", {"scene_id": scene_id})
+            except Exception:  # noqa: BLE001
+                import contextlib as _ctx
+                _span = _ctx.nullcontext()
+            with _span:
+                items, skipped, trace, warnings = detect(scene_id, repo_key, user_id, lang)
+            payload = {"items": items, "skipped": skipped[:_SKIPPED_LIMIT],
+                       "count": len(items), "trace": trace}
+        except Exception as exc:  # noqa: BLE001
+            payload = None
+            with _CACHE_LOCK:
+                if job_id in _JOBS:
+                    _JOBS[job_id].update(status="error", error=str(exc)[:200],
+                                         finished_at=_time.time())
+            log.warning("custom-env detect job failed scene=%s err=%s", scene_id, exc)
+            return
+        with _CACHE_LOCK:
+            if job_id in _JOBS:
+                _JOBS[job_id].update(status="done", result=payload, finished_at=_time.time())
+
+    import threading as _threading
+
+    _threading.Thread(target=_run, daemon=True, name=f"custom-env-detect-{job_id[:8]}").start()
+    return job_id
+
+
+def get_detect_job(job_id: str) -> dict | None:
+    """读取任务状态；超过 TTL 的记录按过期处理。"""
+    import time as _time
+
+    with _CACHE_LOCK:
+        job = _JOBS.get(job_id)
+        if not job:
+            return None
+        if job.get("started_at", 0) and _time.time() - job["started_at"] > _JOB_TTL_SECONDS:
+            _JOBS.pop(job_id, None)
+            return None
+        return dict(job)

@@ -12125,10 +12125,17 @@ from src.domains.runtime.migrations.skill_detail_tables import (
     MIGRATION_BACKFILL as _M_SKILL_DETAIL_BACKFILL,
     MIGRATION_INTRO_OVERRIDE as _M_SKILL_INTRO_OVERRIDE,
     MIGRATION_CUSTOM_VARS as _M_SKILL_CUSTOM_VARS,
+    add_skill_custom_vars as _fn_add_skill_custom_vars,
 )
 register_migration(**_M_SKILL_DETAIL_SCHEMA)
 register_migration(**_M_SKILL_DETAIL_BACKFILL)
-register_migration(**_M_SKILL_CUSTOM_VARS)
+register_migration(
+    version="202612060001",
+    name="skill-custom-vars-schema",
+    kind="safe",
+    fn=_fn_add_skill_custom_vars,
+    domains=("runtime",),
+)
 
 from src.domains.mgmt.migrations.category_collapse_dict import MIGRATION as _M_CAT_COLLAPSE_MGMT
 register_migration(**_M_CAT_COLLAPSE_MGMT)

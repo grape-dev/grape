@@ -177,7 +177,7 @@ python scripts/detect_custom_env.py --report docs/scene-custom-env-ai-detect.jso
 | 层 | 文件 | 改动 |
 |---|---|---|
 | 后端 | `src/domains/mgmt/scene_env_detect.py`（新增） | 规则召回 + 模型裁定 + 平台键剔除 + `(skill_id, content_hash)` 缓存；同名变量跨节点合并 scope |
-| 后端 | `src/domains/mgmt/routes/scenes.py` | 新增 `POST /scenes/{scene_id}/custom-env/detect?repo=`，返回 `{items:[{name,fill,placeholder,scope,skill}],count}` |
+| 后端 | `src/domains/mgmt/routes/scenes.py` | 新增 `POST /scenes/{scene_id}/custom-env/detect?repo=&lang=`（202 + `{job_id}`）与 `GET …/detect/jobs/{job_id}`（轮询 `{status,items,skipped,count,trace}`）；行结构 `{name,fill,example,placeholder,scope,skill_id,skill,source}` |
 | 后端 | `src/kernel/llm.py` | `resolve_llm_endpoint` 支持新版 Hermes 配置：`model.default`、`model.key_env`、`providers.<name>`（此前只认字面 `api_key`，导致 `LLMConfigError`） |
 | 前端 | `views/DashboardView.vue` | `detectConfigItems()` 改为调后端接口；失败时回退旧正则 `detectConfigItemsLocal()`；`placeholder = fill（前缀由前端 i18n 拼）`；已存在同名项提示「已存在同名配置项，无需重复添加」 |
 
@@ -263,7 +263,7 @@ POST /api/scenes/custom-3a9f4d3d/custom-env/detect status=200 duration=...
 
 ```bash
 # 1) 起服务（无 --reload）
-python run_local_3013.py
+python <本地启动脚本>
 # 2) 点【配置项智能识别】，看页面说明行是否出现「模型调用 N 次」
 # 3) 服务端核对真实调用
 grep "custom-env detect: llm" <uvicorn 日志>
@@ -410,4 +410,10 @@ python -m pytest tests/api/test_scene_custom_env_detect.py -q  → 2 passed
 | `recall_candidates(limit=80)` | 80 | 变量表格第二列说明的渲染宽度上限（前端 40 字截断），再长只增加 prompt 体积 |
 | `_SKIPPED_LIMIT` | 40 | 响应体只回前 40 条明细，完整清单进日志，避免响应膨胀 |
 | `_LLM_TIMEOUT_SECONDS` | 60（env 可覆盖） | 交互式点击的等待上限；慢模型下宁可回退本地正则 |
-| A4（<200ms） | 待决策 | 若产品要求本交互端点满足 200ms，需改为提交任务 + 轮询；当前以「交互辅助 + 缓存」交付，<待决策：是否豁免 A4> |
+| A4（<200ms） | 已落地 | `POST` 只入队并返回 `202 {job_id}`（实测 <50ms），识别在后台线程执行；前端 1.2s 轮询 `GET …/jobs/{job_id}`，超时 150s 回退本地正则 |
+| `_JOBS_MAX` / `_JOB_TTL_SECONDS` | 50 / 600s | 同时使用识别的页面数上限；10 分钟足够前端轮询并自动回收 |
+| `_LINE_TRUNC` / `_CTX_TRUNC` | 150 / 220 | 单条候选原文与上下文送入模型的展示上限，避免长文档把 prompt 撑爆 |
+| `_FILL_MAX` / `_EXAMPLE_MAX` | 26 / 30 | 输入框占位与示例列的可读长度（详情页表格一行） |
+| `_LLM_RETRIES` | 2 | 模型偶发空响应/非 JSON，一轮重试即可恢复，再多只会放大等待 |
+| `_DECLARED_FILL_MAX` | 40 | 声明说明做占位时的截断：表格一列约 40 字 |
+| `_CUSTOM_VARS_MAX` 等 | 50 / 64 / 200 / 100 | 单个技能声明上限：条数/变量名长/说明/示例，与编辑表单可读范围一致 |

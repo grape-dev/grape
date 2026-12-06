@@ -200,6 +200,11 @@ _COMMENT_PAGE_MAX = 50
 # 加 5px 余量；单项文本 400 字对齐 _clean_summary 的概述截断口径（QA B2：数值须具名）。
 _INTRO_KEY_MAX = 32
 _INTRO_TEXT_MAX = 400
+# 自定义变量声明上限：详情页表格一屏可读范围（产品定稿）；名称对齐环境变量命名习惯
+_CUSTOM_VARS_MAX = 50
+_CUSTOM_VAR_NAME_MAX = 64
+_CUSTOM_VAR_DESC_MAX = 200
+_CUSTOM_VAR_EXAMPLE_MAX = 100
 # AI 填写截断口径（Issue #3976 QA B2 登记，五源占位 + env 可配，实测定值后回填）：
 # 五源登记：_AI_FILL_CONTENT_MAX_CHARS = <undecided: SKILL.md 正文字长分布 + 截断
 #           导致的字段缺失率实测>，暂用 20000；
@@ -795,7 +800,8 @@ def _decorate_skill_detail(payload: dict, user: dict, scope: str, content: str) 
     try:
         _cv = _rt_skills.read_one_any("skill_custom_vars_by_id", (sid,))
         payload["custom_vars"] = json.loads((_cv[0] if _cv else "") or "[]") or []
-    except Exception:
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("skill detail: parse custom_vars failed id=%s err=%s", sid, exc)
         payload["custom_vars"] = []
 
     if scope == "official":
@@ -2211,36 +2217,7 @@ def patch_skill_meta(skill_id: int, body: dict = Body(...),
             json.dumps(cleaned_intro, ensure_ascii=False), int(skill_id)))
 
     if "custom_vars" in body:
-        raw = body.get("custom_vars")
-        if raw is None:
-            raw = []
-        if not isinstance(raw, list):
-            raise HTTPException(status_code=400, detail={
-                "code": 400, "message": "custom_vars 必须为数组"})
-        cleaned_vars, seen_names = [], set()
-        for item in raw[:50]:
-            if not isinstance(item, dict):
-                raise HTTPException(status_code=400, detail={
-                    "code": 400, "message": "custom_vars 每项必须为对象"})
-            name = str(item.get("name") or "").strip().upper()
-            desc = str(item.get("desc") or "").strip()
-            example = str(item.get("example") or "").strip()
-            if not name:
-                continue
-            if not re.match(r"^[A-Z][A-Z0-9_]{1,63}$", name):
-                raise HTTPException(status_code=400, detail={
-                    "code": 400, "message": f"变量名不合法：{name}"})
-            if name in seen_names:
-                raise HTTPException(status_code=400, detail={
-                    "code": 400, "message": f"变量名重复：{name}"})
-            if len(desc) > 200:
-                raise HTTPException(status_code=400, detail={
-                    "code": 400, "message": f"{name} 的说明不得超过 200 字"})
-            seen_names.add(name)
-            row = {"name": name, "desc": desc}
-            if example:
-                row["example"] = example[:100]
-            cleaned_vars.append(row)
+        cleaned_vars = _clean_custom_vars(body.get("custom_vars"))
         _rt_skills.exec_any("skill_custom_vars_update", (
             json.dumps(cleaned_vars, ensure_ascii=False), int(skill_id)))
 
@@ -2520,6 +2497,52 @@ def _normalize_ai_tags(raw) -> list[dict[str, str]]:
     return out
 
 
+
+
+def _clean_custom_vars(raw) -> list[dict]:
+    """校验并规整技能自定义变量声明；非法即 400。
+
+    规则：数组、每项对象；名称大写且匹配 ^[A-Z][A-Z0-9_]{1,63}$、不重复；
+    说明 ≤200 字；示例 ≤100 字；最多 50 条。desc_en/example_en 为可选英文文案。
+    """
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        raise HTTPException(status_code=400, detail={
+            "code": 400, "message": "custom_vars 必须为数组"})
+    out, seen = [], set()
+    for item in raw[:_CUSTOM_VARS_MAX]:
+        if not isinstance(item, dict):
+            raise HTTPException(status_code=400, detail={
+                "code": 400, "message": "custom_vars 每项必须为对象"})
+        name = str(item.get("name") or "").strip().upper()
+        if not name:
+            continue
+        if not re.match(r"^[A-Z][A-Z0-9_]{1,%d}$" % (_CUSTOM_VAR_NAME_MAX - 2), name):
+            raise HTTPException(status_code=400, detail={
+                "code": 400, "message": f"变量名不合法：{name}"})
+        if name in seen:
+            raise HTTPException(status_code=400, detail={
+                "code": 400, "message": f"变量名重复：{name}"})
+        desc = str(item.get("desc") or "").strip()
+        if len(desc) > _CUSTOM_VAR_DESC_MAX:
+            raise HTTPException(status_code=400, detail={
+                "code": 400, "message": f"{name} 的说明不得超过 {_CUSTOM_VAR_DESC_MAX} 字"})
+        row = {"name": name, "desc": desc}
+        example = str(item.get("example") or "").strip()
+        if example:
+            row["example"] = example[:_CUSTOM_VAR_EXAMPLE_MAX]
+        desc_en = str(item.get("desc_en") or "").strip()
+        if desc_en:
+            row["desc_en"] = desc_en[:_CUSTOM_VAR_DESC_MAX]
+        example_en = str(item.get("example_en") or "").strip()
+        if example_en:
+            row["example_en"] = example_en[:_CUSTOM_VAR_EXAMPLE_MAX]
+        seen.add(name)
+        out.append(row)
+    return out
+
+
 def _normalize_ai_meta(raw_text: str) -> dict:
     """把模型输出规整为前端可直接回填的结构；无有效内容返回空 dict。"""
     data = _extract_json_object(raw_text) or {}
@@ -2536,17 +2559,17 @@ def _normalize_ai_meta(raw_text: str) -> dict:
     tags = _normalize_ai_tags(data.get("tags"))
     custom_vars = []
     _cv_seen = set()
-    for item in (data.get("custom_vars") if isinstance(data.get("custom_vars"), list) else [])[:30]:
+    for item in (data.get("custom_vars") if isinstance(data.get("custom_vars"), list) else [])[:_CUSTOM_VARS_MAX]:
         if not isinstance(item, dict):
             continue
         nm = str(item.get("name") or "").strip().upper()
         if not nm or nm in _cv_seen or not re.match(r"^[A-Z][A-Z0-9_]{1,63}$", nm):
             continue
         _cv_seen.add(nm)
-        row = {"name": nm, "desc": str(item.get("desc") or "").strip()[:200]}
+        row = {"name": nm, "desc": str(item.get("desc") or "").strip()[:_CUSTOM_VAR_DESC_MAX]}
         ex = str(item.get("example") or "").strip()
         if ex:
-            row["example"] = ex[:100]
+            row["example"] = ex[:_CUSTOM_VAR_EXAMPLE_MAX]
         custom_vars.append(row)
     # 合法 JSON 但字段全空：返回空 dict，让上层按 502 处理，避免前端误报「AI 已填写」。
     if not summary and not description and not intro and not tags and not custom_vars:

@@ -2424,10 +2424,21 @@ async function detectConfigItems() {
   })
   cfgDetecting.value = true
   try {
-    var r = await G.API.post(
-      '/scenes/' + encodeURIComponent(sceneId) + '/custom-env/detect?repo=' + encodeURIComponent(repo) +
-      '&lang=' + encodeURIComponent((G.I18N && G.I18N.getLang && G.I18N.getLang()) || 'zh')
-    )
+    var lang = encodeURIComponent((G.I18N && G.I18N.getLang && G.I18N.getLang()) || 'zh')
+    var detectBase = '/scenes/' + encodeURIComponent(sceneId) + '/custom-env/detect?repo=' +
+      encodeURIComponent(repo) + '&lang=' + lang
+    var start = await G.API.post(detectBase)
+    var jobId = start && start.job_id
+    if (!jobId) throw new Error('detect job not started')
+    var r = null
+    for (var tick = 0; tick < 120; tick++) {
+      await new Promise(function (res) { setTimeout(res, 1200) })
+      var st = await G.API.get('/scenes/' + encodeURIComponent(sceneId) +
+        '/custom-env/detect/jobs/' + encodeURIComponent(jobId) + '?repo=' + encodeURIComponent(repo))
+      if (st && st.status === 'done') { r = st; break }
+      if (st && st.status === 'error') throw new Error(st.error || 'detect failed')
+    }
+    if (!r) throw new Error('detect timeout')
     var items = (r && r.items) || []
     var added = 0
     items.forEach(function (it) {
