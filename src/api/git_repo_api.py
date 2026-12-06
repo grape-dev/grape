@@ -4472,6 +4472,23 @@ _PULL_FILES_PAGE_SIZE = 100
 _PULL_FILES_MAX_PAGES = 20   # 20 × 100 = 2000 文件封顶（与 merge_gate 同口径，防无限翻页）
 _PULL_STAT_FIELDS = ("changed_files", "additions", "deletions")
 
+# ── 变更统计回填缓存（复审待决策 A3/A4 的处置）──────────────────────────────
+# GitCode 恒不返回统计 ⇒ 每个 pulls get 都要多打一次上游：205 文件 PR 实测
+# p50 828ms / p95 887ms（1.38MB 体，纯解析 0.2ms）。按 head sha 缓存完整答案，
+# 同一 head 的重复访问零上游开销；head 一变键即失效，无需额外失效逻辑。
+# TTL 只兜「上游内容被改而 head 未变」这类不该发生的情形，可用 env 关掉（设 0）。
+_PULL_STATS_CACHE: dict = {}          # key -> (stats, expires_at)
+_PULL_STATS_CACHE_MAX = 256
+_PULL_STATS_CACHE_TTL_DEFAULT = 600.0
+
+
+def _pull_stats_cache_ttl() -> float:
+    raw = os.environ.get("GRAPE_PULL_STATS_CACHE_TTL_S")
+    try:
+        return max(0.0, float(raw)) if raw not in (None, "") else _PULL_STATS_CACHE_TTL_DEFAULT
+    except (TypeError, ValueError):
+        return _PULL_STATS_CACHE_TTL_DEFAULT
+
 
 def _pull_stat_is_int(value) -> bool:
     """统计字段有效值判定：只认 int（bool 是 int 子类，必须排除）。"""
@@ -4627,17 +4644,65 @@ def _pull_stats_from_files(owner: str, repo: str, number: int | str, p: str, tok
             "deletions": _pull_file_stat_sum(files, "deletions")}
 
 
+def _pull_stats_cache_key(owner: str, repo: str, number, p: str, detail: dict) -> str:
+    """统计缓存键：以 PR **head sha** 定位——变更集只随 head 变，head 不变即同一答案。
+
+    拿不到 head sha 时返回空串（不缓存）：宁可多打一次上游，也不拿别的版本的数字充数。
+    """
+    head = detail.get("head")
+    sha = str((head or {}).get("sha") if isinstance(head, dict) else "").strip()
+    return f"{p}:{owner}/{repo}#{number}@{sha}" if sha else ""
+
+
+def _pull_stats_cached(key: str):
+    if not key:
+        return None
+    hit = _PULL_STATS_CACHE.get(key)
+    if hit is None:
+        return None
+    stats, expires_at = hit
+    if expires_at < time.time():
+        _PULL_STATS_CACHE.pop(key, None)
+        return None
+    return dict(stats)
+
+
+def _pull_stats_cache_put(key: str, stats: dict) -> None:
+    """写缓存（仅缓存**完整**答案：全 null 的降级结果不入缓存，避免把一次故障钉成 10 分钟）。"""
+    if not key or any(stats.get(k) is None for k in _PULL_STAT_FIELDS):
+        return
+    if len(_PULL_STATS_CACHE) >= _PULL_STATS_CACHE_MAX:
+        # 简单淘汰：先清过期项，仍超限就整体清空（统计缓存可再生，不值得维护 LRU 链表）
+        now = time.time()
+        for k in [k for k, (_, exp) in _PULL_STATS_CACHE.items() if exp < now]:
+            _PULL_STATS_CACHE.pop(k, None)
+        if len(_PULL_STATS_CACHE) >= _PULL_STATS_CACHE_MAX:
+            _PULL_STATS_CACHE.clear()
+    _PULL_STATS_CACHE[key] = (dict(stats), time.time() + _pull_stats_cache_ttl())
+
+
 def _backfill_pull_stats(detail: dict, owner: str, repo: str, number: int | str,
                          user: dict, p: str) -> dict:
-    """Issue #6022：get_pull 缺统计时由 files 回填；拉取失败降级 null 不阻断主流程。"""
+    """Issue #6022：get_pull 缺统计时由 files 回填；拉取失败降级 null 不阻断主流程。
+
+    时延（复审待决策 A3/A4）：GitCode 恒不返回统计 ⇒ 每个 pulls get 都要多打一次上游，
+    205 文件 PR 实测 p50 828ms / p95 887ms（≈1.38MB 体，纯解析仅 0.2ms）。故按
+    `(provider, repo, number, head sha)` 缓存完整结果：同一 head 的重复访问零上游开销，
+    head 一变键即失效（不需要额外失效逻辑）。
+    """
     missing = [k for k in _PULL_STAT_FIELDS if not _pull_stat_is_int(detail.get(k))]
     if not missing:
         return detail
-    try:
-        stats = _pull_stats_from_files(owner, repo, number, p, _repo_token(owner, repo, user, p))
-    except Exception as e:  # noqa: BLE001 - 单项回填失败不得阻断 PR 详情主流程
-        log.warning(f"pull stats backfill failed (degrade to null) {owner}/{repo}#{number}: {e}")
-        stats = {k: None for k in _PULL_STAT_FIELDS}
+    key = _pull_stats_cache_key(owner, repo, number, p, detail)
+    stats = _pull_stats_cached(key)
+    if stats is None:
+        try:
+            stats = _pull_stats_from_files(owner, repo, number, p, _repo_token(owner, repo, user, p))
+        except Exception as e:  # noqa: BLE001 - 单项回填失败不得阻断 PR 详情主流程
+            log.warning(f"pull stats backfill failed (degrade to null) {owner}/{repo}#{number}: {e}")
+            stats = {k: None for k in _PULL_STAT_FIELDS}
+        else:
+            _pull_stats_cache_put(key, stats)
     return {**detail, **{k: stats.get(k) for k in missing}}
 
 

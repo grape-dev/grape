@@ -11,6 +11,7 @@
 import pytest
 from fastapi.testclient import TestClient
 
+import src.api.git_repo_api as gr
 from src.api.main import app
 from src.api.deps import get_current_user_or_api_key
 
@@ -25,6 +26,14 @@ def _bot_token(monkeypatch):
     """固定 bot 凭据，避免本用例集依赖 DB 种子（_repo_token 解析链）。"""
     monkeypatch.setattr("src.domains.mgmt.user.db.get_gitcode_token", lambda *a, **k: "tok")
     monkeypatch.setattr("src.domains.mgmt.user.db.get_github_token", lambda *a, **k: "tok")
+
+
+@pytest.fixture(autouse=True)
+def _clear_stats_cache():
+    """回填缓存是模块级状态：逐例清空，避免用例间互相短路上游调用。"""
+    gr._PULL_STATS_CACHE.clear()
+    yield
+    gr._PULL_STATS_CACHE.clear()
 
 
 @pytest.fixture(autouse=True)
@@ -459,3 +468,35 @@ def test_pull_get_repeated_page_ends_stream(monkeypatch, _client):
     body = _client.get(f"{BASE}/pulls/9").json()
     assert (body["changed_files"], body["additions"], body["deletions"]) == (100, 200, 100)
     assert len(calls["files"]) == 2, "满页需要再探一页，但不得翻满页数封顶"
+
+
+# ------------------------- 复审待决策 A3/A4：回填时延 → 按 head 缓存
+def test_pull_get_backfill_cached_per_head(monkeypatch, _client):
+    """同一 head 的重复 pulls get 只打一次上游（实测单次 p95 887ms / 1.38MB）。"""
+    pull = {"number": 9, "head": {"sha": "abc123"}}
+    calls = _install_upstream(monkeypatch, pull=pull, files_pages=[[_file("a.py", 1, 1)]])
+    first = _client.get(f"{BASE}/pulls/9").json()
+    second = _client.get(f"{BASE}/pulls/9").json()
+    assert len(calls["files"]) == 1, f"应命中缓存，实际 {len(calls['files'])} 次上游调用"
+    assert (first["changed_files"], second["changed_files"]) == (1, 1)
+
+
+def test_pull_get_backfill_cache_follows_head(monkeypatch, _client):
+    """head 一变，键即失效——不需要额外失效逻辑，也不会拿旧 head 的数字充数。"""
+    first = _install_upstream(monkeypatch, pull={"number": 9, "head": {"sha": "aaa"}},
+                              files_pages=[[_file("a.py", 1, 0)]])
+    assert _client.get(f"{BASE}/pulls/9").json()["changed_files"] == 1
+    second = _install_upstream(monkeypatch, pull={"number": 9, "head": {"sha": "bbb"}},
+                               files_pages=[[_file("a.py", 1, 0), _file("b.py", 2, 0)]])
+    assert _client.get(f"{BASE}/pulls/9").json()["changed_files"] == 2
+    assert len(first["files"]) == 1 and len(second["files"]) == 1
+
+
+def test_pull_get_backfill_failure_is_not_cached(monkeypatch, _client):
+    """降级（全 null）结果不入缓存，否则一次上游故障会被钉住 10 分钟。"""
+    calls = _install_upstream(monkeypatch, pull={"number": 9, "head": {"sha": "abc"}},
+                              files_pages=[[]], raise_on_files=True)
+    for _ in range(2):
+        body = _client.get(f"{BASE}/pulls/9").json()
+        assert body["changed_files"] is None
+    assert len(calls["files"]) == 2
