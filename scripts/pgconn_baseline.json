@@ -12,6 +12,7 @@
   "src/domains/runtime/engine/engine_select.py": 11,
   "src/domains/runtime/engine/local_claimer.py": 8,
   "src/domains/runtime/engine/plugin_state.py": 3,
+  "src/domains/runtime/engine/sandbox_queue.py": 4,
   "src/domains/runtime/engine/sandbox_setup_retry.py": 13,
   "src/domains/runtime/engine/scheduler.py": 21,
   "src/domains/runtime/engine/service.py": 3,
@@ -31,8 +32,8 @@
  },
  "risk_domains": {
   "insight": 5,
-  "runtime": 227
+  "runtime": 231
  },
- "risk_sites": 232,
- "total_sites": 628
+ "risk_sites": 236,
+ "total_sites": 710
 }

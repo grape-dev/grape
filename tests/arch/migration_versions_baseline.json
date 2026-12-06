@@ -2,7 +2,7 @@
   "generated_at": "2026-12-04",
   "source": "src/api/db_setup.py",
   "note": "已发布迁移的 版本号→名字 快照。规则：已在此快照中的版本号不得改名/改号；新迁移号必须大于 max_version。刷新需在发布评审时执行并单独提交。",
-  "max_version": "202612040007",
+  "max_version": "202612060001",
   "versions": {
     "202611020001": "create-patrol-findings-table",
     "202611020002": "rebuild-patrol-findings-unique-with-issue-id",
@@ -209,6 +209,9 @@
     "202612040004": "issue4888-agent-tasks-failure-category",
     "202612040005": "issue4814-max-concurrent-source-columns",
     "202612040006": "issue5509-plugin-registry-scope",
-    "202612040007": "issue5490-desired-plugins-and-install-queue"
+    "202612040007": "issue5490-desired-plugins-and-install-queue",
+    "202612020003": "issue5400-sandbox-queue-state-columns",
+    "202612040002": "issue5978-pool-explicit-column",
+    "202612060001": "issue6102-pr-issue-auto-close-table"
   }
 }
