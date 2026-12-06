@@ -14,11 +14,10 @@ Issue 提前进入终态、后续 A2A 交办被 `issue_closed` 拒绝、会话 t
 3. ``has_pending_close_for_issue``：A2A 生命周期门禁区分「真实收口」与「误提前关闭」。
 """
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from src.kernel.config import log
 from src.kernel.owner_db import db_pair
-from src.kernel.repo_key import parse_repo_key
 from src.kernel.issue_ident import normalize_issue_ident
 
 db, db_lock = db_pair("runtime")
@@ -27,10 +26,16 @@ _PENDING = "pending"
 _CLOSING = "closing"
 _CLOSED = "closed"
 _FAILED = "failed"
+# 认领后进程中断会留下 closing 行；超过该窗口视为陈旧、允许后续合入事件重试。
+_STALE_CLOSING_SECONDS = 600
 
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def _stale_closing_before() -> str:
+    return (datetime.now(timezone.utc) - timedelta(seconds=_STALE_CLOSING_SECONDS)).isoformat()
 
 
 def _norm_issue_numbers(issue_numbers) -> list[str]:
@@ -123,14 +128,20 @@ def _mark(repo_key: str, pr_num: int, ident: str, status: str, reason: str) -> N
 
 
 def _claim(repo_key: str, pr_num: int, ident: str) -> bool:
-    """原子认领一条 pending 行（pending→closing），已被其它事件认领返回 False。"""
+    """原子认领一条待处理行（pending/failed/陈旧 closing→closing）。
+
+    仅 pending/failed/updated_at 早于陈旧窗口的 closing 可被认领；已被其它事件
+    认领且仍在进行的 closing 行返回 False，避免重复关闭。
+    """
     try:
         with db_lock:
             c = db.cursor()
             c.execute(
                 "UPDATE grape_t_pr_issue_auto_close SET status=?, updated_at=? "
-                "WHERE repo_key=? AND pr_number=? AND issue_number=? AND status=?",
-                (_CLOSING, _now(), repo_key, pr_num, ident, _PENDING))
+                "WHERE repo_key=? AND pr_number=? AND issue_number=? AND ("
+                "status IN (?, ?) OR (status=? AND updated_at<?))",
+                (_CLOSING, _now(), repo_key, pr_num, ident,
+                 _PENDING, _FAILED, _CLOSING, _stale_closing_before()))
             claimed = c.rowcount == 1
             db.commit()
         return claimed
@@ -141,14 +152,18 @@ def _claim(repo_key: str, pr_num: int, ident: str) -> bool:
 
 
 def _pending_rows(repo_key: str, pr_num: int) -> list[str]:
+    """列出需本次处理的 Issue：pending + failed（幂等重试）+ 陈旧 closing（中断回收）。"""
     try:
         with db_lock:
             c = db.cursor()
             c.execute(
                 "SELECT issue_number FROM grape_t_pr_issue_auto_close "
-                "WHERE repo_key=? AND pr_number=? AND status=?",
-                (repo_key, pr_num, _PENDING))
-            # 逐行 fetchone（不在 db_lock 内整批 fetchall，避免长扫描持锁）。
+                "WHERE repo_key=? AND pr_number=? AND ("
+                "status IN (?, ?) OR (status=? AND updated_at<?))",
+                (repo_key, pr_num, _PENDING, _FAILED, _CLOSING,
+                 _stale_closing_before()))
+            # 逐行 fetchone 收集；收集过程在 db_lock 内以便与认领/回写串行，
+            # 行数受单个 PR 关联 Issue 数约束，扫描量有界。
             out: list[str] = []
             while True:
                 row = c.fetchone()
@@ -157,7 +172,7 @@ def _pending_rows(repo_key: str, pr_num: int) -> list[str]:
                 out.append(str(row[0]))
             return out
     except Exception as e:  # noqa: BLE001
-        log.debug(f"pr auto-close: list pending failed {repo_key} pr=#{pr_num}: {e}")
+        log.debug(f"pr auto-close: list retryable failed {repo_key} pr=#{pr_num}: {e}")
         return []
 
 
@@ -165,6 +180,7 @@ def close_pending_on_merge(repo_key: str, pr_number) -> dict:
     """``pull_request_merged`` 落地：认领并关闭该 PR 登记的待关闭 Issue。
 
     关闭走仓库 bot 凭据（与 confirm-done 同源 VcsApiClient）；已 closed 视为成功。
+    合入事件重投会重试 failed 行与超过陈旧窗口的 closing 行，避免一次失败后永不关闭。
     返回汇总 ``{"closed": [...], "failed": [...], "skipped": [...]}``。
     """
     result = {"closed": [], "failed": [], "skipped": []}
