@@ -33,7 +33,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from src.domains.mgmt.scene_env_detect import (  # noqa: E402
     _PROMPT as PROMPT,
     _judge,
-    is_platform_key,
+    _is_platform as is_platform_key,
     recall_candidates as recall,
 )
 

@@ -295,7 +295,7 @@
 从场景节点绑定的技能识别「用户必填的自定义配置项」。只读，结果按技能内容哈希缓存。
 
 - Query：`repo`（`owner/name` 或 `gitcode:owner/name`，可省略，按会话上下文解析）
-- 响应：`{items, skipped, count, trace, warnings}`
+- 响应：`{items, skipped, count, trace}`
   - `items[]`：`{name, fill, example, placeholder, scope[], skill_id, skill}`，`placeholder` 形如 `请填入：…`
   - `skipped[]`：平台注入或脚本内部变量，附 `kind`
   - `trace`：`{skills, contract_hits, llm_calls, llm_ms, cache_hits, model}`

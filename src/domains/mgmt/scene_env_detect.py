@@ -21,7 +21,6 @@ import logging
 import re
 import threading
 from collections import OrderedDict
-from typing import Any
 
 log = logging.getLogger("grape.scene_env_detect")
 
@@ -151,14 +150,10 @@ def _chat(prompt: str, stats: dict | None = None) -> str:
 _CACHE_VERSION = 28
 # 并发上限：一次点击 4 个技能并行裁定；>4 对总墙钟无收益，反而放大网关限流
 _MAX_WORKERS = 4
-# 凭据视为「已配置」的最短长度：华为云 AK≈20 位、SK≈40 位，过短即占位值
-_CRED_MIN_LEN = 16
 # 响应里回传的 skipped 明细上限（完整清单仍可用于排障日志）
 _SKIPPED_LIMIT = 40
 # 单次模型调用超时：交互式点击，宁可 60s 后降级回退，也不让页面等默认 180s
 _LLM_TIMEOUT_SECONDS = int(os.environ.get("GRAPE_CUSTOM_ENV_DETECT_TIMEOUT", "60"))
-# 强制 AI：把每个技能的全部候选（除平台注入名）交给模型判定，不再只判“契约型”
-FORCE_AI = os.environ.get("GRAPE_CUSTOM_ENV_FORCE_AI", "1") not in ("0", "false", "False")
 _CACHE_MAX = 256
 _CACHE: "OrderedDict[tuple, dict]" = OrderedDict()
 _CACHE_LOCK = threading.Lock()
@@ -412,10 +407,6 @@ def _skill_result(skill_id: int, agent: str, stats: dict | None = None) -> tuple
         cands = recall_candidates(content)
         # 只把「文档明确声明为输入契约」的候选交给模型：
         #   变量表格行 / 正文 name=VAR（含“场景自定义配置”）/ “请填写…VAR”
-        assigned = {mm.group(1) for mm in _ASSIGN_RE.finditer(content or "")}
-        strong: set[str] = {mm.group(1) for mm in _ROW_RE.finditer(content or "")}
-        strong |= {mm.group(1) or mm.group(2) or mm.group(3)
-                   for mm in _PROSE_RE.finditer(content or "") if (mm.group(1) or mm.group(2) or mm.group(3))}
         _cred_names = set(_CRED_KEYS) | set(_FILL_HINTS)
         judge_cands = {
             k: v for k, v in cands.items()

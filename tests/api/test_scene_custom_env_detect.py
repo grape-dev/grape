@@ -56,3 +56,24 @@ def test_recall_keeps_documented_contract_only():
     # LOOP_IDX 被赋值定义，应判定为平台/内部而不是"没有出现"
     kinds = {x["name"]: x["kind"] for x in detect_mod._classify_other(md, cands, {"HUAWEI_AK"})}
     assert kinds["LOOP_IDX"] in ("internal", "platform")
+
+
+def test_credential_rows_get_specific_placeholder(monkeypatch):
+    """模型给的 fill 为空或「X 的值」时，凭据类变量必须回退到固定文案。"""
+    monkeypatch.setattr(
+        pipeline_config, "get_pipeline_config",
+        lambda *a, **k: {"nodes": [{"id": "sre", "skill": "deploy-cli"}]},
+    )
+    monkeypatch.setattr(detect_mod, "_resolve_skill_id_by_name", lambda name, user_id=None: 56)
+    monkeypatch.setattr(detect_mod, "_skill_text", lambda sid: ("deploy-cli", "deploy-cli", _DEPLOY_MD))
+    monkeypatch.setattr(detect_mod, "_configured_providers", lambda uid: set(), raising=False)
+    monkeypatch.setattr(detect_mod, "_judge", lambda *a, **k: {"required": [
+        {"name": "HUAWEICLOUD_SDK_AK", "fill": ""},
+        {"name": "HUAWEICLOUD_SDK_SK", "fill": "HUAWEICLOUD_SDK_SK 的值"},
+    ], "demoted": []})
+
+    items, _, _, _ = detect_mod.detect("s1", "gitcode:o/r", user_id=1)
+    by = {i["name"]: i for i in items}
+    assert by["HUAWEICLOUD_SDK_AK"]["placeholder"].startswith("请填入：")
+    assert "的值" not in by["HUAWEICLOUD_SDK_AK"]["placeholder"]
+    assert "的值" not in by["HUAWEICLOUD_SDK_SK"]["placeholder"]

@@ -35,7 +35,7 @@ SKILL.md
 
 | 项 | 取值 |
 |---|---|
-| 网关 | `https://opengw.clouddeveloper.club/v1/chat/completions` |
+| 网关 | 组织 AI 网关（OpenAI 兼容，地址以内网配置为准） |
 | 模型 | `deepseek-v4.1-flash-1017`（批量默认）；单技能可换 `glm-5.3`（更稳但要 4000 tokens 上限，否则推理 token 挤掉 JSON） |
 | temperature | 0 |
 | max_tokens | 1500 |
@@ -216,7 +216,7 @@ python scripts/detect_custom_env.py --report docs/scene-custom-env-ai-detect.jso
 
 配好通用设置/仓库凭据后，SDK AK/SK 会自动从列表消失（平台会注入，不再需要用户填）。
 
-## 9. 验证记录（2026-12-03，本地 :3013）
+## 9. 验证记录（2026-12-03，本地测试环境）
 
 ### 9.1 上一轮为什么"看起来还是正则"
 
