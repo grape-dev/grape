@@ -60,7 +60,8 @@ EVENT_TYPES = frozenset({
     "issue_reverted_to_pending_review",  # 需求属主撤销已完成需求回待审核（Issue #1408）
     "task_result_overwritten",        # 自报冲正 CAS 覆盖终态 result_text（Issue #3604 / PR !2663 QA C3：系统态写须留痕，detail 只放 task_id/旧值摘要）
     "credential_reveal",            # 凭据明文按需取回（Issue #474 方案A：二次确认后当次返回，detail 含 provider/field，不落明文）
-    "runtime_credential_issued",     # worker 凭据发放留痕（Issue #4422 global 收口 · QA C3：管理台发放全平台可用的 global 凭据属最高特权路径，必须可归因取证；detail 只记 cred_id/name/scope/operator，不落 token 明文/哈希）
+    "runtime_credential_issued",     # worker 凭据发放留痕
+    "llm_credential_toggle",         # 用户级 LLM 凭据启停留痕（QA M2 整改 2026-12-05：新增 toggle 写操作此前仅 log.info，无审计链；detail 只记 cred_id/enabled，不落密钥）（Issue #4422 global 收口 · QA C3：管理台发放全平台可用的 global 凭据属最高特权路径，必须可归因取证；detail 只记 cred_id/name/scope/operator，不落 token 明文/哈希）
     "runtime_credential_revoked",    # 凭据吊销留痕（Issue #4422 管理台吊销 global：删除式吊销不可逆且级联清理引擎行，管理动作必须可归因；detail 只记 cred_id/scope/proxy_owner）（Issue #4422 global 收口 · QA C3：管理台发放全平台可用的 global 凭据属最高特权路径，必须可归因取证；detail 只记 cred_id/name/scope/operator，不落 token 明文/哈希）
     "credential_decrypt_failed",    # 渠道表凭据密文解密失败（Issue #3054 P1-3：密钥事故显式化，detail 只记 provider/field/column/kid/error，不落密文与明文）
     "scene_secret_reveal",          # 场景自定义变量密钥明文按需取回（Issue #885：二次确认后当次返回，detail 含 scene_id/repo_key/name，不落明文）

@@ -20,8 +20,6 @@ from src.domains.runtime.vcs.event_types import (
     FILE_EVENT_TYPES, normalize_files, has_file_changes,
 )
 
-_MAX_PAGES = 20
-
 def _pr_number(payload: dict) -> str:
     pr = payload.get("pull_request") or payload.get("merge_request") or {}
     if isinstance(pr, dict):
@@ -59,16 +57,16 @@ def fetch_files_via_api(source: str, payload: dict, repo_key: str, token: str,
     from src.kernel.pr_scope import normalize_pr_number
     pr_num = normalize_pr_number(pr_number) or _pr_number(payload)
     if pr_num:
-        files: list = []
-        for page in range(1, _MAX_PAGES + 1):
-            part = _vcs_req(p, "GET",
-                            _vcs_url(owner, repo, f"/pulls/{pr_num}/files",
-                                     {"per_page": 100, "page": page}, p), token)
-            if not isinstance(part, list) or not part:
-                break
-            files.extend(part)
-            if len(part) < 100:
-                break
+        # Issue #6031：委派 #6022 唯一实现——三形态（GitHub 顶层数组 / GitCode
+        # ``{files}`` / GitLab ``{changes}``）识别与翻页同源，本模块不另起一套。
+        from src.api.git_repo_api import _pull_files_fetch_all
+        files, _hint, complete = _pull_files_fetch_all(owner, repo, pr_num, p, token)
+        if not complete:
+            # Issue #6031 复审（坏味道 CS3-01）：不完整（页数封顶 / 上游截断 / 形态未知）
+            # 时 payload.files 会少算且以前完全无信号——与 merge_gate 留下同口径告警，
+            # 不再只有闸门一侧可见。
+            log.warning(f"files_enrich: pull files incomplete {repo_key}#{pr_num} "
+                        f"files={len(files)}（页数封顶/上游截断/形态未知）；事件变更文件可能少算")
         return files
 
     after = str(payload.get("after") or payload.get("head") or "")

@@ -921,6 +921,7 @@ def _execute_autopilot_remote(repo_key, task, exec_id, agent_type, skill_name,
                               repo_token, agent_display_name, env_extra, repository, evt):
     """REMOTE / 广播模式：入队让远端 worker 认领执行。"""
     from src.domains.runtime.engine.service import enqueue_task
+    from src.domains.runtime.engine.engine_select import POOL_SOURCE_DIRECTED as _PS_DIRECTED
     from src.domains.runtime.pipeline.event_pipeline import get_agent_workdir as _gaw
     from src.api.session_store import get_or_create_agent_session, get_or_create_issue_session
     from src.kernel.prompt_builder import _resolve_server_url
@@ -963,7 +964,15 @@ def _execute_autopilot_remote(repo_key, task, exec_id, agent_type, skill_name,
     # Issue #3800：两条路径共用 `_probe_task_binding` 一次探测，健康过滤为空统一落
     # error_code（ENGINE_OFFLINE / BINDING_STALE），由 `_execute_task` 收口改走退避/熔断，
     # 不再在此处直接写一句中文 failed 让下一 tick 重来。
+    # Issue #5978：任务级 engine_runtime_ids/uids = 用户在任务上显式圈定的引擎实例集合
+    # （与 engine_config 定向同属「显式」）。入队必须同时落 pool_explicit=1 + 来源标记，
+    # 否则入队侧按「无来源」推导成 0，broadcast_enabled=0 的引擎在 claim/claim_by_tag
+    # 的显式分支（service.py:3076/4110）认领不到任务级绑定任务 → 自动化任务恒 queued
+    # 直至判死（D06 第 6 面）。只有 _pool_engine_ids 非空才置显式（空集合=无约束广播，
+    # 与认领侧「显式 + 集合非空」同一把尺子）。
     _pool_engine_ids = ""
+    _pool_engine_source = ""
+    _pool_explicit = 0
     if engine_id == 0:
         _probe = _probe_task_binding(task, repo_key)
         if _probe.get("mode") and _probe.get("error"):
@@ -977,8 +986,10 @@ def _execute_autopilot_remote(repo_key, task, exec_id, agent_type, skill_name,
         if _probe.get("mode"):
             if _probe.get("healthy"):
                 _pool_engine_ids = json.dumps([m["runtime_id"] for m in _probe["healthy"]])
+                _pool_engine_source = _PS_DIRECTED
+                _pool_explicit = 1
                 log.info(f"Autopilot exec {exec_id}: task 级限定（{_probe['mode']} 模式）"
-                         f"engines={_pool_engine_ids}")
+                         f"engines={_pool_engine_ids} pool_explicit=1")
             else:
                 _code, _msg = _binding_failure_code(_probe)
                 # 单条结构化行由 `_handle_environmental_failure` 在收口段输出（含指纹），
@@ -1040,6 +1051,9 @@ def _execute_autopilot_remote(repo_key, task, exec_id, agent_type, skill_name,
             pool_agent_type=_pool_tag,
             pool_tag=_pool_tag,
             pool_engine_ids=_pool_engine_ids,
+            # Issue #5978：任务级显式集合必须带来源标记 + explicit=1（空集合不置显式）。
+            pool_engine_source=_pool_engine_source,
+            pool_explicit=_pool_explicit,
         )
         if not task_id:
             log.warning(f"Autopilot exec {exec_id}: enqueue_task failed")

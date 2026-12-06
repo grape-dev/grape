@@ -24,7 +24,6 @@ _CONFLICT_END_RE = re.compile(r"^>{7}( .*)?$")     # >>>>>>> dev / >>>>>>> origi
 _CONFLICT_SEP_RE = re.compile(r"^={7}$")           # =======(孤立分隔行，markdown 下划线同形 → 软命中)
 
 _MAX_SCAN_BYTES = 5 * 1024 * 1024  # 单文件扫描上限（超大文件截断扫描，防内存放大）
-_MAX_FILES_PAGES = 20             # PR files 翻页上限（20 页 × 100 = 2000 文件，防无限循环）
 
 # Issue #993（M3）：重建文档结构校验。
 # - pr_number: 0 / 元数据口径矛盾 → 硬阻断（修复丢失在基线之外的文档痕迹）；
@@ -330,20 +329,19 @@ def scan_pull_files(files) -> dict:
 
 
 def _pull_files_all_pages(owner: str, repo: str, number: int, p: str, token: str) -> list:
-    """取 PR 变更文件全量（PR #874 审查修正：按 page 循环翻页，>100 文件 PR 不漏扫）。
+    """取 PR 变更文件全量（PR #874；Issue #6031 收敛到 #6022 唯一实现）。
 
-    per_page=100，页结果 <100 或空即止；上限 _MAX_FILES_PAGES 页防异常无限循环。
+    直接委派 ``git_repo_api._pull_files_fetch_all``：翻页上限、去重、三形态识别
+    （GitHub 顶层数组 / GitCode ``{files}`` / GitLab ``{changes}``）与总数口径同源，
+    本模块不再维护第二套 /pulls/{n}/files 翻页实现。
     """
-    from src.api.git_repo_api import _vcs_req, _vcs_url
-    files: list = []
-    for page in range(1, _MAX_FILES_PAGES + 1):
-        part = _vcs_req(p, "GET", _vcs_url(owner, repo, f"/pulls/{number}/files",
-                                           {"per_page": 100, "page": page}, p), token)
-        if not isinstance(part, list) or not part:
-            break
-        files.extend(part)
-        if len(part) < 100:
-            break
+    from src.api.git_repo_api import _pull_files_fetch_all
+    files, _hint, complete = _pull_files_fetch_all(owner, repo, number, p, token)
+    if not complete:
+        # Issue #6031：不完整（页数封顶/上游自报截断/形态未知）时冲突扫描可能只看到
+        # 部分文件——以前这个 complete 标志在委派处被丢掉，闸门 fail-open 无任何信号。
+        log.warning(f"merge gate: pull files incomplete {owner}/{repo}#{number} "
+                    f"files={len(files)}（页数封顶/上游截断/形态未知）；冲突扫描可能不完整")
     return files
 
 

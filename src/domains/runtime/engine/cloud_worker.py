@@ -41,6 +41,8 @@ _worker_error_frame_empty_total = None
 # error_code 归一化白名单：未知值统一归 other，避免维度基数膨胀。
 _ERROR_CODE_ALLOWLIST = frozenset({
     "empty_payload", "engine_error", "timeout", "killed", "oom", "crash", "other",
+    # Issue #6100：凭据类失败进观测维度（此前一律归 other，认证问题在指标上不可见）
+    "credential_username_mismatch",
 })
 
 
@@ -149,6 +151,18 @@ def _result_is_error(result) -> bool:
     """
     from src.domains.runtime.engine.result_flags import result_is_error
     return result_is_error(result)
+
+
+# Issue #5666：沙箱轮向上转发白名单——与直连执行同口径落 tool_finish
+#（tool/tool_call_id/text 原样透传），供 agent_logs 按 id 与 tool_use join。
+_FORWARD_EVENT_TYPES = ("step_start", "tool_use", "tool_result", "tool_finish", "error")
+
+
+def _forward_event_message(evt_type, data):
+    """把可转发的引擎事件包成 task_messages 项；不在白名单内返回 None。"""
+    if evt_type in _FORWARD_EVENT_TYPES:
+        return {"type": evt_type, "data": data}
+    return None
 
 # Python 版本守卫（和 agent.py 一致）
 if sys.version_info < (3, 10):
@@ -1097,15 +1111,24 @@ async def _cloud_execute_task(client, task, engine_name: str = ""):
                 # started_at）→ claim 永不重认领 → 永久僵尸（<task_id redacted> 现场）。
                 # 先发日志：auto-fix 翻转时任务本就 running（语义无害），requeue
                 # 之后 worker 不再对本任务发任何消息。
+                # Issue #5400：带 attempt 维度（第几次排队尝试）——「1 个任务被拒 46 次」
+                # 与「46 个任务各被拒 1 次」可区分；attempt 由服务端连续 throttle 计数下发。
+                from src.domains.runtime.engine.sandbox_queue import (
+                    QUEUE_REASON as _QUEUE_REASON, queue_attempt_of as _queue_attempt_of)
                 await _log("sandbox_setup_metric", build_metric_line(
                     "sandbox_setup_precheck_queued", "provider_capacity",
-                    _ctx.sandbox_provider or "", task_id=tid))
+                    _ctx.sandbox_provider or "", task_id=tid,
+                    attempt=_queue_attempt_of(task)))
                 # Issue #4449：容量预检超限 = 排队，不是任务失败。requeue_task 的
                 # #1071 活跃度守卫会拒收「刚写过 task_messages」的 running 任务（建箱前
                 # claim/sandbox_prepare 日志刚写过），必须 force 才真正回队；不 force
                 # 时 recycled=False，任务会悬在 running 直到僵尸回收。
+                # Issue #5400：queue_wait 标明「排队」语义 → 服务端保留 created_at
+                # （FIFO/唤醒序，杜绝后建任务插队）、不写 RECENT_FORCE_REQUEUE、
+                # 记连续 throttle 并在 ≥3 次后停放退避。
                 _rq = await client.requeue(tid, force=True,
-                                          run_token=str(task.get("started_at") or ""))
+                                          run_token=str(task.get("started_at") or ""),
+                                          queue_wait=_QUEUE_REASON)
                 _requeued = isinstance(_rq, dict) and bool(_rq.get("recycled"))
                 if _requeued:
                     # 已回队：本协程不得再上报 failed（否则守卫拒收后任务同时被标 failed）
@@ -1116,7 +1139,7 @@ async def _cloud_execute_task(client, task, engine_name: str = ""):
                                       f"(provider_id={_provider_id} active={_active}/{_max})",
                             "_skip_terminal": True, "_requeued": True, "_infra": True,
                             "_sandbox_metric": {"active_count": _active, "max_sandboxes": _max},
-                            "sandbox_id": ""}
+                            "sandbox_id": ""}  # uid-guard: allow (pre-existing base-side line caught by post-rebase scan range; uid-ification tracked in the sandbox worker uid batch)
                 # 回队被拒：本函数仍然往下走建箱（fail-open），失败会带 reason 上报由
                 # fail_task 钩子接手——文案如实说明，不再谎称「reporting failure」。
                 log.warning(f"{_engine_tag}precheck requeue rejected "
@@ -1205,6 +1228,17 @@ async def _cloud_execute_task(client, task, engine_name: str = ""):
         except Exception as e:
             log.warning(f"http_state_reporter: {e}")
 
+    # 4b. Issue #6100：clone 用户名派生失败 = 不可克隆 → 建箱前显式失败（fail-closed）。
+    # 必须带凭据类稳定码：此前这里在 prepare 线程里抛裸 RuntimeError，上层只能记成
+    # 通用 runtime 文本，正是本 issue 要消灭的「认证失败被归因成别的东西」。
+    if getattr(_ctx, "clone_identity_error", "") and getattr(_ctx, "repo_url", ""):
+        _cu_msg = f"credential_clone_username: {_ctx.clone_identity_error}"
+        log.error(f"{_engine_tag}clone username unresolved, refusing to create sandbox: "
+                  f"{_ctx.clone_identity_error}")
+        await _log("clone_username_unresolved", _cu_msg[:400])
+        return {"_error": _cu_msg, "_error_code": "credential_username_mismatch",
+                "_started": False, "detail": _ctx.clone_identity_error[:400]}
+
     # 5. 走 prepare()——统一安全策略（不再直接调 provider.create_sandbox）
     from src.domains.runtime.agents.sandbox import sandbox_manager
     _sandbox = None  # 初始化——prepare 失败时 _sandbox 未绑定
@@ -1221,6 +1255,7 @@ async def _cloud_execute_task(client, task, engine_name: str = ""):
             )
             # 内聚：从 ctx 设置 repo 信息（__enter__ → _init_sandbox 第 7 步用）
             # 不能在 __enter__ 前调 configure_repo（self._sandbox 还没创建）
+            # Issue #6100：派生失败已在 4b 处建箱前 fail-closed（带稳定码），此处不再重复判定。
             # 直接设私有属性，_init_sandbox 第 7 步从这些属性读
             if hasattr(_sb, '_repo_url') and _ctx.repo_url:
                 _sb._repo_url = _ctx.repo_url
@@ -1608,8 +1643,9 @@ async def _cloud_execute_task(client, task, engine_name: str = ""):
                 if not await _report_messages([{"type": _flush_type, "data": _merged}]):
                     _result = dict(_GONE_RESULT)
                     break
-            if evt_type in ("step_start", "tool_use", "tool_result", "error"):
-                if not await _report_messages([{"type": evt_type, "data": data}]):
+            _fwd_msg = _forward_event_message(evt_type, data)
+            if _fwd_msg is not None:
+                if not await _report_messages([_fwd_msg]):
                     _result = dict(_GONE_RESULT)
                     break
 

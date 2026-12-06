@@ -1852,14 +1852,29 @@ def _enqueue_task_verified(seq: int, **enqueue_kwargs) -> str:
 def _build_enqueue_kwargs(old: dict, *, runtime_id: int, cwd: str, env_extra,
                           issue_session_id: str, plugin: bool,
                           pool_agent_type=None, pool_engine_ids: str = "",
-                          pool_selector: str = "") -> dict:
+                          pool_selector: str = "", pool_explicit=None) -> dict:
     """Issue #2547（QA 复审判断项）：local_only 同机重试与终态重建两处
     _enqueue_task_verified 调用点共享的快照入队字段组装（约 15 字段 Data Clump
     收敛为单一来源）。语义与源线一致：pool_tag 绑定 plugin 模式；pool_agent_type
     缺省跟随 pool_tag，显式空串表示不传池路由。
     [Issue #1208 补漏 2026-11-18] pool_selector/pool_engine_source 随旧任务快照
-    透传——selector/uid 池场景重派后退化为广播抢单会失去圈池语义（见调用点注释）。"""
+    透传——selector/uid 池场景重派后退化为广播抢单会失去圈池语义（见调用点注释）。
+    Issue #5978：pool_explicit 默认沿用旧任务标记（重派不回落为广播）；终态重建按场景
+    重读出新池时由调用方显式传 1（场景绑定 = 显式集合）。"""
     _pool_tag = (old.get("agent_type") or "") if plugin else ""
+    _pool_exp = pool_explicit if pool_explicit is not None else old.get("pool_explicit")
+    if _pool_exp is None:
+        # 未迁移旧库无该列 → 按来源推导（scene/directed → 1），不猜「非空即显式」
+        try:
+            from src.domains.runtime.engine.engine_select import resolve_pool_explicit as _rpe_ev
+            _pool_exp = _rpe_ev(pool_engine_ids, old.get("pool_engine_source") or "")
+        except Exception as _rpe_exc:
+            # QA CS3-02 整改（2026-12-05）：静默回填 pool_explicit=0 无服务端痕迹——落
+            # WARNING + 堆栈。
+            log.warning(f"resolve_pool_explicit fallback failed, defaulting "
+                        f"pool_explicit=0 (broadcast semantics): {_rpe_exc}",
+                        exc_info=True)
+            _pool_exp = 0
     return dict(
         agent_session_id=old.get("agent_session_id") or "",
         runtime_id=runtime_id,
@@ -1889,7 +1904,105 @@ def _build_enqueue_kwargs(old: dict, *, runtime_id: int, cwd: str, env_extra,
         pool_engine_ids=pool_engine_ids,
         pool_selector=pool_selector,
         pool_engine_source=old.get("pool_engine_source") or "",
+        # Issue #5978：重派沿用原显式集合标记（不回落为广播）
+        pool_explicit=_pool_exp,
     )
+
+def _redispatch_prompt_from_event(evt: dict, old: dict) -> tuple[str, str]:
+    """Issue #5934: rebuild a missing task prompt from the persisted event.
+
+    历史 a2a 事件原任务可能由 ``_create_direct_task`` 产生、prompt 未落库；重派
+    终态重建分支此前只按同 ``event_seq`` 的历史任务兜底，历史事件必然 miss。
+    这里优先用与正常 a2a 派发同源的 ``prompt_builder`` 从事件 payload 的
+    ``context`` / 事件 ``summary`` 重建 prompt。返回 ``(prompt, miss_reason)``；
+    ``prompt`` 为空表示无法重建，``miss_reason`` 供 WARNING / blocked_reason 诊断。
+    """
+    import json as _json
+
+    payload = evt.get("payload") or {}
+    if isinstance(payload, str):
+        try:
+            payload = _json.loads(payload)
+        except Exception as _pe:
+            return "", f"payload_parse_error:{type(_pe).__name__}"
+    if not isinstance(payload, dict):
+        payload = {}
+
+    from src.kernel.a2a_context import _ctx_text as _a2a_ctx_text
+    _ctx = _a2a_ctx_text(payload.get("context"))
+    if not _ctx:
+        _ctx = _a2a_ctx_text(payload.get("summary"))
+    if not _ctx:
+        _ctx = _a2a_ctx_text(evt.get("summary"))
+    if not _ctx:
+        _ctx = _a2a_ctx_text(evt.get("title"))
+    if not _ctx:
+        return "", "event_context_and_summary_empty"
+
+    _repo_key = evt.get("repo_key") or old.get("repo_key") or ""
+    try:
+        from src.kernel.repo_key import from_repo_key as _frk
+        _repository = _frk(_repo_key) or _repo_key
+    except Exception:
+        _repository = _repo_key
+    _rebuilt_evt = {
+        "type": evt.get("event_type") or "a2a_event",
+        "repository": _repository,
+        "source": evt.get("source") or "a2a",
+        "issue_id": evt.get("issue_id") or old.get("issue_id") or "",
+        "repo_key": _repo_key,
+        "_a2a_context": _ctx,
+        "payload": payload,
+    }
+    _agent_type = old.get("agent_type") or evt.get("agent_type") or ""
+    _skill = old.get("skill") or _agent_type
+    try:
+        from src.kernel.prompt_builder import build_devops_agent_prompt
+        _prompt = build_devops_agent_prompt(
+            _rebuilt_evt, [], "", [_skill] if _skill else [],
+            runtime_id=old.get("runtime_id") or 0, agent_type=_agent_type)
+    except Exception as _be:
+        return "", f"prompt_build_error:{type(_be).__name__}"
+    _prompt = (_prompt or "").strip()
+    if not _prompt:
+        return "", "prompt_build_empty"
+    return _prompt, ""
+
+
+def _resolve_redispatch_prompt(evt: dict, old: dict, history_lookup) -> tuple[dict, str, str]:
+    """Issue #5934: resolve the prompt for terminal-rebuild redispatch.
+
+    Priority: snapshot (already non-empty) → event payload context/summary →
+    same-event_seq historical task snapshot. Returns
+    ``(task, prompt_source, fallback_missed_reason)`` where prompt_source ∈
+    ``snapshot|event_payload|none``. ``history_lookup(seq) -> task|None`` is
+    injected so the miss/exception path is unit-testable.
+    """
+    _prompt = (old.get("prompt") or "").strip()
+    if _prompt:
+        return old, "snapshot", ""
+    _rebuilt, _rebuild_miss = _redispatch_prompt_from_event(evt, old)
+    if _rebuilt:
+        _task = dict(old)
+        _task["prompt"] = _rebuilt
+        return _task, "event_payload", ""
+    _miss = _rebuild_miss or "event_payload_unavailable"
+    if history_lookup is not None:
+        try:
+            _good = history_lookup(evt.get("seq") or old.get("event_seq"))
+        except Exception as _hle:
+            _miss += f";history_query_error:{type(_hle).__name__}"
+            log.warning(
+                f"[redispatch] seq={evt.get('seq')} historical prompt lookup failed "
+                f"(prior_task_id={old.get('id') or ''}, reason={type(_hle).__name__})")
+        else:
+            if _good and (_good.get("prompt") or "").strip():
+                return _good, "snapshot", ""
+            _miss += ";history_snapshot_empty"
+    else:
+        _miss += ";history_lookup_unavailable"
+    return old, "none", _miss
+
 
 def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
                       skip_debounce: bool = False, clear_self_loop: bool = False,
@@ -2579,22 +2692,39 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
         from src.domains.runtime.pipeline.event_pipeline import is_plugin_mode
         if task_id:
             old = get_task(task_id)
-            # If prompt is empty (from _create_direct_task), find the last task with a prompt
+            _prompt_source = "snapshot"
+            _fallback_missed_reason = ""
+            _prior_task_id = (old.get("id") or task_id) if old else task_id
+            # Issue #5934: snapshot prompt empty (from _create_direct_task) →
+            # rebuild from event payload context/summary first, then fall back to
+            # the last same-event_seq task snapshot. Miss/exception is WARNING,
+            # never a silent `except: pass`.
             if old and not (old.get("prompt") or "").strip():
-                try:
+                def _history_prompt_lookup(_event_seq):
                     with db_lock:
                         c4 = db.cursor()
                         c4.execute(
                             "SELECT id FROM agent_tasks WHERE event_seq=? AND prompt != '' AND prompt IS NOT NULL "
                             "ORDER BY created_at DESC LIMIT 1",
-                            (seq,)
+                            (_event_seq,)
                         )
                         _good_row = c4.fetchone()
-                        if _good_row:
-                            old = get_task(_good_row[0])
-                            log.info(f"[redispatch] seq={seq} recovered prompt from task {_good_row[0]}")
-                except Exception:
-                    pass
+                    if not _good_row:
+                        return None
+                    return get_task(_good_row[0])
+
+                old, _prompt_source, _fallback_missed_reason = _resolve_redispatch_prompt(
+                    evt, old, _history_prompt_lookup)
+                if _prompt_source == "event_payload":
+                    log.info(f"[redispatch] seq={seq} rebuilt prompt from event payload "
+                             f"(prior_task_id={_prior_task_id}, chars={len(old.get('prompt') or '')})")
+                elif _prompt_source == "snapshot":
+                    log.info(f"[redispatch] seq={seq} recovered prompt from historical task "
+                             f"(prior_task_id={_prior_task_id})")
+                if _prompt_source == "none":
+                    log.warning(f"[redispatch] seq={seq} prompt rebuild missed "
+                                f"(prior_task_id={_prior_task_id}, "
+                                f"reason={_fallback_missed_reason or 'unknown'})")
             if old:
                 _sid = old.get("issue_session_id") or ""
                 _env = {}
@@ -2779,6 +2909,17 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
                                     account=old.get("account") or "",
                                     issue_number=old.get("issue_id") or "",
                                     scene_id_override=_redispatch_scene_override(evt))
+                # Issue #5934：把 prompt 来源/兜底失败原因随任务下发，依赖校验在
+                # BLOCKED_CONFIG 时据此输出 prompt_source / fallback_missed_reason
+                # 诊断（env_extra 值必须是字符串，故用 JSON 文本）。
+                try:
+                    if isinstance(_rebuild_env, dict):
+                        _rebuild_env["_GRAPE_PROMPT_DIAG"] = _json.dumps({
+                            "prompt_source": _prompt_source,
+                            "fallback_missed_reason": _fallback_missed_reason,
+                        }, ensure_ascii=False)
+                except Exception as _pde:
+                    log.warning(f"[redispatch] seq={seq} prompt diag inject failed: {_pde}")
                 # Issue #2547：失败不吞——终态重建入队三段式收口（异常/未入队显式
                 # 409/500 + 后置校验；字段组装收敛 _build_enqueue_kwargs 单一来源）
                 # pool 三字段按 [#1208 补漏 2026-11-18] 成对解析口径透传
@@ -2789,7 +2930,9 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
                         old, runtime_id=_rid, cwd=_cwd, env_extra=_rebuild_env,
                         issue_session_id=_sid, plugin=is_plugin_mode(),
                         pool_engine_ids=_pool_ids_253,
-                        pool_selector=_rp_sel_253))
+                        pool_selector=_rp_sel_253,
+                        # Issue #5978：场景现读的新池（authoritative）即显式集合
+                        pool_explicit=(1 if (_pool_253_authoritative and _pool_ids_253) else None)))
                 # Issue #2547 QA Spec-2：出口防御守卫——收口被旁路/契约破坏（返回空）
                 # 直落出口时，先于 reset_event_terminal 与幂等时间戳触发 500，事件保持
                 # 原终态语义，不再产生「悬挂 running + 500」。
@@ -3118,7 +3261,7 @@ def _load_event(seq: int) -> dict:
         c = db.cursor()
         try:
             c.execute(
-                "SELECT seq, repo_key, issue_id, agent_type, event_type, title, result, status, payload, source, actor, scene_id FROM events WHERE seq=?",
+                "SELECT seq, repo_key, issue_id, agent_type, event_type, title, result, status, payload, source, actor, scene_id, summary FROM events WHERE seq=?",
                 (seq,))
             row = c.fetchone()
         except Exception:
@@ -3134,7 +3277,7 @@ def _load_event(seq: int) -> dict:
     return {"seq": row[0], "repo_key": row[1], "issue_id": row[2] or "", "agent_type": row[3] or "",
             "event_type": row[4] or "", "title": row[5] or "", "result": row[6] or "", "status": row[7] or "",
             "payload": row[8] or "", "source": row[9] or "gitcode", "actor": row[10] or "",
-            "scene_id": row[11] or "",
+            "scene_id": row[11] or "", "summary": row[12] or "",
             "account": row[1].replace("gitcode:", "") if row[1] else ""}
 
 

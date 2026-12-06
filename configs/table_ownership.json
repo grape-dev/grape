@@ -189,7 +189,8 @@
     "grape_t_event_agent_logs_backup": "runtime",
     "grape_t_org_dispatch_closure": "mgmt",
     "grape_t_org_dispatch_comment_outbox": "mgmt",
-    "grape_t_run_id_registry": "runtime"
+    "grape_t_run_id_registry": "runtime",
+    "grape_t_pr_issue_auto_close": "runtime"
   },
   "views": {
     "admin_accounts": [

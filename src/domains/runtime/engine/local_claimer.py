@@ -324,6 +324,20 @@ def _rebuild_evt_from_task(task: dict) -> dict:
     _okey = _obs_key_from_skill_files(task.get("skill_files"), _skill)
     if _okey:
         evt["_skill_obs_key"] = _okey
+    # Issue #5984：PR 订阅目标场景在入队时已解析并写入 agent_tasks.env_extra
+    # （worker 路径直接消费）。本机 direct 认领从任务快照恢复场景字段，避免
+    # 重建 evt 丢失 _pr_sub_scene_id/_pr_target_scene* 导致 TARGET_SCENE_ID 恒缺失。
+    _stored_env = task.get("env_extra")
+    if isinstance(_stored_env, str) and _stored_env:
+        try:
+            _stored_env = json.loads(_stored_env)
+        except Exception:
+            _stored_env = {}
+    if isinstance(_stored_env, dict) and _stored_env.get("TARGET_SCENE_ID"):
+        evt["_pr_sub_scene_id"] = str(_stored_env.get("GRAPE_SCENE_ID") or "")
+        evt["_pr_target_scene_id"] = str(_stored_env.get("TARGET_SCENE_ID") or "")
+        evt["_pr_target_scene_name"] = str(_stored_env.get("TARGET_SCENE") or "")
+        evt["_pr_target_scene_resolved"] = True
     seq = task.get("event_seq") or 0
     if not seq:
         return evt

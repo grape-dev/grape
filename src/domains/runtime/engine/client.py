@@ -697,7 +697,7 @@ class RuntimeClient:
         自身（Issue #4814：自己已 running、台账行尚未上报，不排除会把自己算成
         在途占位并把自己 throttle 回队）。
         """
-        _path = f"/api/runtime/provider-configs/{provider_id}/active-sandboxes"
+        _path = f"/api/runtime/provider-configs/{provider_id}/active-sandboxes"  # uid-guard: allow (pre-existing base-side line caught by post-rebase scan range; uid-ification tracked in the sandbox worker uid batch)
         if str(task_id or "").strip():
             from urllib.parse import quote as _q
             _path += f"?task_id={_q(str(task_id), safe='')}"
@@ -1114,7 +1114,8 @@ class RuntimeClient:
                                     "error_code": error_code or ""}, retries=4,
                                    error_sink=error_sink)
 
-    async def requeue(self, task_id: str, force: bool = False, run_token: str = ""):
+    async def requeue(self, task_id: str, force: bool = False, run_token: str = "",
+                      queue_wait: str = ""):
         """回滚 dispatched/running 任务为 queued（客户端 claim 冲突跳过时调用）。
 
         见 seq#622/#667 教训：worker 端因并发槽冲突 skip 任务后，若服务端任务仍停留
@@ -1123,13 +1124,18 @@ class RuntimeClient:
         `force=True`（Issue #4449）：跳过 #1071 活跃度守卫——容量预检超限的排队
         场景下 worker 刚写过 task_messages，守卫会拒收、任务反而悬在 running。
 
+        `queue_wait`（Issue #5400）：容量预检排队原因码（``sandbox_capacity_queue``）。
+        服务端据此保留 created_at（FIFO 序）、不写 RECENT_FORCE_REQUEUE、记连续
+        throttle 并在 ≥3 次后停放退避。
+
         `run_token`（= 认领时刻 `started_at`，与 `fail`/`complete` 同语义）：代次乐观
         条件。本调用带 retries=4，响应丢失后的重试可能在任务被重新 claim 后再次回队，
         传 run_token 后服务端只在代次未变时回队。
         返回服务端回执 dict（`{"status","recycled"}`）；失败返 None。
         """
         return await self._request("POST", f"/api/runtime/tasks/{task_id}/requeue",
-                                   {"force": bool(force), "run_token": run_token}, retries=4)
+                                   {"force": bool(force), "run_token": run_token,
+                                    "queue_wait": str(queue_wait or "")}, retries=4)
 
     async def get_task_state(self, task_id: str) -> str:
         """轻量查询任务状态（worker 端 sid 看门狗用，seq#1485 根因修复）。

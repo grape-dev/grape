@@ -178,6 +178,17 @@ groups:
           summary: "Cloud sandbox setup retry budget exhausted"
           description: "At least one task exhausted its capacity-retry budget and was failed — raise the CubeMaster quota or investigate leaked sandboxes."
 
+      # Issue #5400：容量预检排队 >900s 只告警不判死（任务留在池中，等槽位释放唤醒）。
+      # 与应用内 seed 规则 sandbox_setup_queued_long 同阈值/同窗口；持续命中说明
+      # provider 容量缺口或泄漏沙箱。
+      - alert: GrapeSandboxSetupQueuedLong
+        expr: increase(grape_sandbox_setup_queued_long_total[5m]) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "Cloud sandbox task queued past long-queue threshold (provider={{ $labels.provider }})"
+          description: "At least one task has been queued >900s waiting for sandbox capacity; it stays queued (alert only). Sustained occurrences indicate a capacity shortfall or leaked sandboxes."
+
       # Issue #3963：同仓 repo-dispatch 租约争用（task enqueue busy）连续发生
       # 语义：入队侧等待预算（≈租约 TTL）耗尽仍未抢到租约 → execution 记
       # error_code=REPO_DISPATCH_BUSY 并 requeue 下一 tick（不判 failed、定时任务不丢）。

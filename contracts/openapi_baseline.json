@@ -1,5 +1,5 @@
 {
-  "contract_version": "2.3.1a1",
+  "contract_version": "2.3.1b1",
   "endpoint_count": 429,
   "min_endpoint_count": 386,
   "groups": [
@@ -40,6 +40,6 @@
     "track",
     "version"
   ],
-  "change_reason": "PR #2871: contract baseline refresh — restore the two obs sandbox endpoints (/api/obs/sandbox-setup, /api/obs/sandbox-resource) that were trimmed from the checked-in baseline while their routes stayed live, and register the three plugin observability endpoints (obs plugin-calls, plugin-calls/summary, plugin-coverage) so the A14 single-direction gate reflects the rendered contract (429 paths)",
-  "source_commit": "d837f7a13"
+  "change_reason": "merged re-baseline (dev 7d8e3f46 + branch A14 refresh): union of dev 2.3.1b1 structure changes and the branch-registered obs sandbox/plugin observability endpoints; endpoint_count to be regenerated from the merged tree",
+  "source_commit": "dev-merge-pending"
 }

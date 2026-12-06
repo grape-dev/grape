@@ -3858,6 +3858,18 @@ def set_repo_bot_token(body: BotTokenBody, user: dict = Depends(require_no_sessi
     # 步骤 3: 获取 bot username
     repo_bot_username = (user_data.get("login") or "") if isinstance(user_data, dict) else ""
     if not repo_bot_username:
+        # Issue #6100：basic_password 平台（gitee）克隆用户名必须由令牌派生，
+        # 解析不出 login 就无法安全克隆 → 保存期直接拒绝（附 repo_key），
+        # 而不是入库后在克隆时被上游 403 且归因成网络/工作区问题。
+        from src.domains.mgmt.user.repo_manager import (
+            credential_username_mismatch_detail as _cu_mismatch,
+            repo_bot_clone_username_required as _cu_required,
+        )
+        if _cu_required(repo_key, _provider_str, repo_bot_username):
+            _detail = _cu_mismatch(
+                repo_key, _provider_str,
+                "令牌验证成功但无法解析所属账号 login，克隆用户名无法派生")
+            raise HTTPException(status_code=_detail["code"], detail=_detail)
         raise HTTPException(status_code=400, detail={
             "code": 400, "error_code": "TOKEN_INVALID",
             "message": "Token 验证成功但未返回用户名，请检查 Token 有效性"
@@ -4026,6 +4038,17 @@ def bind_repo_bot_token(owner: str, repo_name: str, body: BotTokenBindBody,
         })
 
     repo_bot_username = (user_data.get("login") or "") if isinstance(user_data, dict) else ""
+    if not repo_bot_username:
+        # Issue #6100：basic_password 平台凭据必须能派生 clone 用户名，否则拒绝入库。
+        from src.domains.mgmt.user.repo_manager import (
+            credential_username_mismatch_detail as _cu_mismatch,
+            repo_bot_clone_username_required as _cu_required,
+        )
+        if _cu_required(repo_key, _provider_str, repo_bot_username):
+            _detail = _cu_mismatch(
+                repo_key, _provider_str,
+                "令牌验证成功但无法解析所属账号 login，克隆用户名无法派生")
+            raise HTTPException(status_code=_detail["code"], detail=_detail)
 
     # 加密写 rc（唯一权威）+ 清过期标记
     from src.domains.mgmt.user.db import set_repo_bot_credential_encrypted, update_managed_repo_bot_username
@@ -5276,30 +5299,25 @@ def get_repo_git_credential(owner: str, repo: str, user: dict = Depends(get_curr
     clone_params = _runtime_public.clone_params
 
     _repo_key_obj = _to_repo_key(f"{p}:{_o}/{repo}")
+    # Issue #6100：basic_password 平台的用户名只能由本次令牌派生；失败显式拒绝换券，
+    # 不再回退卡 bot_username / owner（猜出来的用户名必然被上游拒）。
     try:
-        _cp = clone_params(_repo_key_obj)
+        _cp = clone_params(_repo_key_obj, token)
     except CloneEndpointError as e:
-        raise HTTPException(status_code=503, detail={
-            "code": "clone_endpoint_unavailable",
-            "message": f"{_provider_display(p)} clone 端点不可派生（平台卡缺 host）: {e}",
+        _code = getattr(e, "code", "") or "clone_endpoint_unavailable"
+        raise HTTPException(status_code=400 if _code == "clone_username_unresolved" else 503,
+                            detail={
+            "code": _code,
+            "error_code": _code,
+            "repo_key": _repo_key_obj,
+            "provider": p,
+            "username_source": "token_derived",
+            "message": f"{_provider_display(p)} clone 用户名无法派生（repo_key={_repo_key_obj}）: {e}",
         })
-    # basic_password 平台：用户名由**令牌本身**解析（令牌所属账号 login），
-    # 不再依赖人在卡上填的 bot_username（实测填组织名/grape 账号名 → 上游 403）。
-    # 解析失败回落卡/owner 派生，并用 username_source 把档位报给调用方。
-    _username = _cp["username"]
-    _username_src = ""
-    try:
-        from src.domains.runtime import public as _runtime_public
-
-        _user_for_token = _runtime_public.username_for_token
-
-        _username, _username_src = _user_for_token(p, token, _repo_key_obj)
-    except Exception as e:  # noqa: BLE001 - 派生失败不阻断换券，回落卡值
-        log.debug(f"git-credential dynamic username failed: {e}")
     return {
         "provider": p,
-        "username": _username,
-        "username_source": _username_src,
+        "username": _cp["username"],
+        "username_source": _cp.get("username_source") or "",
         "password": token,
         "clone_url": _cp["clone_url"],
         "expires_in": _CREDENTIAL_TTL,

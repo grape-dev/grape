@@ -43,6 +43,7 @@ def teardown_module():
         c = db.cursor()
         c.execute("DELETE FROM issue WHERE repo_key=?", (_REPO,))
         c.execute("DELETE FROM events WHERE repo_key=?", (_REPO,))
+        c.execute("DELETE FROM grape_t_pr_issue_auto_close WHERE repo_key=?", (_REPO,))
         c.execute("DELETE FROM managed_repos WHERE repo_key=?", (_REPO,))
         db.commit()
 
@@ -353,7 +354,11 @@ def test_create_pull_keeps_auto_close_true_when_qa_passed():
             body="close #1739", related_issue_nums=[_NUM], auto_close_issues=True),
             user={"id": 1, "username": "tester", "auth_type": "session_token"},
             p="gitcode")
-    assert captured["payload"]["close_related_issue"] is True
+    # Issue #6102：GitCode 创建阶段不再传关闭开关（避免提前关单），改为登记
+    # 「合入后自动关闭」，由 pull_request_merged 事件原子执行。
+    assert captured["payload"]["close_related_issue"] is False
+    from src.domains.runtime.pr_issue_auto_close import has_pending_close_for_issue
+    assert has_pending_close_for_issue("gitcode:org/issue1739", _NUM) is True
 
 
 def test_merge_blocked_when_qa_failed():

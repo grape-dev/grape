@@ -3,6 +3,7 @@
 Before Agent execution starts, validate all required resources are available.
 Fail fast with explicit error messages instead of vague exit=1.
 """
+import json
 import logging
 import os
 from typing import Optional
@@ -52,6 +53,38 @@ class LLMCredentialInjectionError(Exception):
                 f"stage={self.stage} cause={self.cause}")
 
 
+def _prompt_diagnostics(task: dict) -> tuple[str, str]:
+    """Issue #5934: read prompt-source diagnostics from the task env snapshot.
+
+    ``events.py`` 重派终态重建分支把 ``_GRAPE_PROMPT_DIAG``（JSON 文本）写进
+    env_extra；worker / direct 两侧经 get_task 解密后都是 dict。缺失或解析失败
+    按 ``none`` / 空串兜底，检查器自身故障不得改写失败主路径。
+    """
+    _env = task.get("env_extra")
+    if isinstance(_env, str):
+        try:
+            _env = json.loads(_env)
+        except Exception:
+            return "none", ""
+    if not isinstance(_env, dict):
+        return "none", ""
+    _raw = _env.get("_GRAPE_PROMPT_DIAG")
+    if isinstance(_raw, dict):
+        _diag = _raw
+    elif isinstance(_raw, str) and _raw.strip():
+        try:
+            _diag = json.loads(_raw)
+        except Exception:
+            return "none", ""
+    else:
+        return "none", ""
+    if not isinstance(_diag, dict):
+        return "none", ""
+    _source = str(_diag.get("prompt_source") or "none") or "none"
+    _miss = str(_diag.get("fallback_missed_reason") or "")
+    return _source, _miss
+
+
 def validate_task_dependencies(task: dict, engine_name: str = "") -> None:
     """Pre-execution dependency validation (inject pattern).
 
@@ -73,7 +106,14 @@ def validate_task_dependencies(task: dict, engine_name: str = "") -> None:
     # 1. Prompt
     prompt = task.get("prompt") or ""
     if not prompt or not prompt.strip():
-        missing.append(f"prompt is empty (task={tid})")
+        # Issue #5934：历史 a2a 事件重派时 prompt 快照可能为空；重派路径会把
+        # 来源/兜底失败原因写入 env_extra._GRAPE_PROMPT_DIAG。带上诊断字段后，
+        # classify_blocking_error 可产出 prompt_source / fallback_missed_reason，
+        # 区分「真缺配置」与「重派未取到 prompt」。
+        _ps, _fm = _prompt_diagnostics(task)
+        missing.append(
+            f"prompt is empty (task={tid}, prompt_source={_ps}, "
+            f"fallback_missed_reason={_fm or 'not_recorded'})")
 
     # 2. Skill availability - at least one source must exist
     skill_obs_url = task.get("skill_obs_url") or ""

@@ -17,7 +17,8 @@
   把网络放进去会把「能不能 clone」绑在平台 API 的可用性上，且沙箱/远端 worker 未必有出网权限。
 - **缓存键 = 令牌指纹**（sha256 前 32 位），不存明文令牌；令牌轮换 → 键变 → 自动重解析。
 - **失败显式**：拿不到 login 就抛 `CloneIdentityError`，绝不回退 `x-access-token` 之类的占位
-  用户名（那正是「403 却看不出原因」的旧形态）。调用方决定是回落卡值还是直接报错。
+  用户名（那正是「403 却看不出原因」的旧形态）。Issue #6100 起克隆调用方不再回落卡值／
+  owner——`clone_endpoint.clone_username_source` 会把失败翻译成 `clone_username_unresolved`。
 - 同一枚令牌并发首次解析用 per-key 锁收敛（single-flight），避免 N 个入口同时打 /user。
 """
 from __future__ import annotations
@@ -142,20 +143,16 @@ def cache_stats() -> dict:
 
 
 def username_for_token(provider: str, token: str, repo_key: str = "") -> "tuple[str, str]":
-    """clone 用户名 + 来源档：`token_owner` / `card_bot_username` / `owner_fallback` / `scheme_const` / `missing`。
+    """clone 用户名 + 来源档：`token_derived` / `scheme_const`（Issue #6100）。
 
     只在 `clone_auth=basic_password` 时出网（其余形态是常量用户名，问了也没有意义）。
-    解析失败**不抛**：回落 `clone_endpoint.clone_username_source`（卡值 → 仓库 owner），
-    并把失败写进日志 —— 调用方拿到的 source 能区分「令牌解析来的」和「人填的/猜的」。
+    `basic_password` 解析失败**显式抛出** `clone_endpoint.CloneUsernameUnresolved`
+    （`code=clone_username_unresolved`），不回退平台卡 `bot_username` / 仓库 owner；
+    调用方必须据此阻断或报错。
     """
     from src.domains.runtime.vcs import clone_endpoint as ce
 
     scheme = ce.clone_auth(provider)
     if scheme != "basic_password":
-        return ce.clone_username_source(provider, repo_key)
-    if token:
-        try:
-            return resolve_login(provider, token), "token_owner"
-        except CloneIdentityError as exc:
-            log.warning(f"clone_identity: {exc}；回落到卡/owner 派生（repo_key={repo_key or '-'}）")
-    return ce.clone_username_source(provider, repo_key)
+        return ce.clone_username_source(provider, repo_key)[0], "scheme_const"
+    return ce.clone_username_source(provider, repo_key, token)

@@ -15,6 +15,9 @@ from __future__ import annotations
 import re
 from datetime import datetime, timezone
 
+# Issue #5981（Standards）：与 review_anchor.same_commit 去重，统一唯一实现。
+from src.domains.runtime.engine.review_anchor import same_commit as _same_commit
+
 CONTEXT_SHA_SOURCE = "a2a.context"
 DELIVERY_SHA_SOURCE_API = "pulls.get:head.sha"
 DELIVERY_SHA_SOURCE_UNRESOLVED = "unresolved"
@@ -92,19 +95,6 @@ def extract_reference_sha(context: str) -> str:
         if any(hint in tail for hint in _BASIS_HINTS):
             return match.group(0)
     return matches[0].group(0)
-
-
-def _same_commit(left: str, right: str) -> bool:
-    """短/全 sha 判同一提交：相等或较短一方是较长一方的前缀。"""
-    a = (left or "").strip().lower()
-    b = (right or "").strip().lower()
-    if not a or not b:
-        return False
-    if a == b:
-        return True
-    if len(a) <= len(b):
-        return b.startswith(a)
-    return a.startswith(b)
 
 
 def reconcile_context_sha(context: str, delivery_sha: str) -> dict:

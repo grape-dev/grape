@@ -22,6 +22,11 @@ class CredentialErrorCode(str, Enum):
     TOKEN_REJECTED_UPSTREAM = "TOKEN_REJECTED_UPSTREAM"  # 上游 401（失效/吊销）→ 401
     REPO_NOT_BOUND_TO_USER = "REPO_NOT_BOUND_TO_USER"  # user_repos 未关联 → 403
     TOKEN_VERIFY_UNAVAILABLE = "TOKEN_VERIFY_UNAVAILABLE"  # 校验通道异常（provider 构造失败/网络）→ 502
+    # Issue #6100：克隆/克隆用户名相关认证失败分层。basic_password 平台（gitee）
+    # 的用户名必须由令牌派生；平台行人工 username 与令牌账号不一致时直接拒绝保存。
+    CREDENTIAL_USERNAME_MISMATCH = "CREDENTIAL_USERNAME_MISMATCH"  # 用户名与令牌账号不一致 → 400
+    CREDENTIAL_TOKEN_REJECTED_UPSTREAM = "CREDENTIAL_TOKEN_REJECTED_UPSTREAM"  # 上游 401 → 401
+    CREDENTIAL_PERMISSION_DENIED = "CREDENTIAL_PERMISSION_DENIED"  # 令牌无权访问仓库 → 403
 
 
 # 各错误码的可行动文案（用户可直接照做）
@@ -42,6 +47,15 @@ CREDENTIAL_ERROR_MESSAGES: dict[str, str] = {
         "请先同步/加入该仓库，或由托管人在仓库成员中添加后再发起 A2A"),
     CredentialErrorCode.TOKEN_VERIFY_UNAVAILABLE.value: (
         "Bot Token 校验通道暂时不可用（provider 构造失败或网络异常）：请稍后重试"),
+    CredentialErrorCode.CREDENTIAL_USERNAME_MISMATCH.value: (
+        "用户名与令牌所属账号不一致（basic_password 平台克隆用户名必须由令牌派生）："
+        "请把 bot_username 改为机器人令牌所属账号 login（该字段仅用于机器人身份/"
+        "self-loop/协作者邀请，不参与克隆），或更换为与该用户名匹配的令牌"),
+    CredentialErrorCode.CREDENTIAL_TOKEN_REJECTED_UPSTREAM.value: (
+        "令牌已被上游平台拒绝（401，失效或被吊销）：请在平台重新生成 PAT 后重新绑定"),
+    CredentialErrorCode.CREDENTIAL_PERMISSION_DENIED.value: (
+        "令牌账号无权访问该仓库（403）：请确认令牌账号是该仓库成员且有克隆/推送权限，"
+        "或改用有权限的令牌"),
 }
 
 # 错误码 → HTTP 状态码（Spec：401/403 分层）
@@ -51,6 +65,9 @@ CREDENTIAL_ERROR_HTTP_STATUS: dict[str, int] = {
     CredentialErrorCode.TOKEN_REJECTED_UPSTREAM.value: 401,
     CredentialErrorCode.REPO_NOT_BOUND_TO_USER.value: 403,
     CredentialErrorCode.TOKEN_VERIFY_UNAVAILABLE.value: 502,
+    CredentialErrorCode.CREDENTIAL_USERNAME_MISMATCH.value: 400,
+    CredentialErrorCode.CREDENTIAL_TOKEN_REJECTED_UPSTREAM.value: 401,
+    CredentialErrorCode.CREDENTIAL_PERMISSION_DENIED.value: 403,
 }
 
 

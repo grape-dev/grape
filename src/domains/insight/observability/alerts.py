@@ -104,6 +104,14 @@ SEED_RULES: List[Dict[str, Any]] = [
         "description": "近 5 分钟有任务云沙箱建箱容量类失败退避重试耗尽（retry_exhausted），需扩容 CubeMaster 配额或排查泄漏沙箱",
     },
     {
+        "name": "sandbox_setup_queued_long", "kind": "metric", "level": "user",
+        "metric": "sandbox_setup_queued_long",
+        "comparator": "gte", "threshold": 1, "window_sec": SANDBOX_SETUP_WINDOW_SEC, "for_sec": 0,
+        "severity": "warning", "seed_source": "GrapeSandboxSetupQueuedLong",
+        "description": "近 5 分钟有任务因云沙箱容量不足排队 >900s（只告警不判死，任务留在池中）；"
+                       "持续出现说明 provider 容量缺口或泄漏沙箱，需扩容排查",
+    },
+    {
         "name": "task_queue_backlog", "kind": "metric", "level": "user", "metric": "task_queued",
         "comparator": "gt", "threshold": 10, "window_sec": 600, "for_sec": 600,
         "severity": "warning", "seed_source": "GrapeTaskQueueBacklog",

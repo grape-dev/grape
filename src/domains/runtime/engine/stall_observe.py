@@ -139,6 +139,16 @@ def classify_blocking_error(error: Any, *, exit_code: Optional[int] = None,
         "retryable": False,
         "detected_at": _iso_now(),
     }
+    # Issue #5934：重派空 prompt 诊断字段从 dependency_check 的错误文本上提为
+    # 结构化字段（prompt_source=snapshot|event_payload|none + fallback_missed_reason），
+    # 让 Issue 时间线/通知能区分「真缺配置」与「重派未取到 prompt」。
+    if "prompt is empty" in text:
+        _ps = re.search(r"prompt_source=([A-Za-z_]+)", text)
+        if _ps:
+            reason["prompt_source"] = _ps.group(1)
+        _fm = re.search(r"fallback_missed_reason=([^)]*)", text)
+        if _fm:
+            reason["fallback_missed_reason"] = _fm.group(1).strip()
     _metrics_blocked_inc(kind)
     if kind == BLOCK_KIND_CREDENTIAL:
         reason["rebind_url"] = "/#settings"
@@ -253,6 +263,55 @@ def _message_ts(m: Dict[str, Any]) -> Optional[float]:
     return _parse_ts(m.get("created_at"))
 
 
+#: 写文件型工具名（内容字段是数据，不参与长驻进程关键字扫描）。精确名匹配，
+#: 不用子串：`dispatch` 含 `patch`、`migration` 含 `edit` 之类不得被误判为写工具。
+_WRITE_TOOL_NAMES = frozenset({
+    "write", "write_file", "writefile", "write_to_file",
+    "edit", "edit_file", "editfile", "replace_in_file",
+    "patch", "apply_patch", "create", "create_file", "createfile",
+    "str_replace_editor", "multi_edit", "multiedit",
+})
+
+
+def _is_write_tool(tool_l: str) -> bool:
+    """写文件工具名精确判定（允许 `namespace.tool` 前缀）。"""
+    return tool_l.rsplit(".", 1)[-1] in _WRITE_TOOL_NAMES
+
+
+def _tool_use_scan_blob(tool: Any, input_json: Any) -> str:
+    """构造「长驻进程关键字」扫描文本（Issue #5991）。
+
+    写入文件正文是数据，不是命令/进程：写文件型调用的正文（heredoc body /
+    content / new_string / diff）不得命中 `_LONG_RUNNING_TOOL_TOKENS`；写文件
+    的 bash 调用只扫命令主体、目标路径与重定向（`command_for_process_scan`）。
+    写文件工具的 `path` 是文件名数据而非命令，不参与扫描（否则
+    `tests/test_foo.py` / `src/build/settings.py` 会误命中 test/build）。
+    真实执行命令（`pytest`、`npm install`、`python3 -m http.server`）保持原样，
+    长驻识别能力不回退；无法解析的入参沿用旧的整段文本扫描（保守）。
+    """
+    tool_l = str(tool or "").strip().lower()
+    data: Any = input_json
+    if isinstance(data, str):
+        try:
+            data = json.loads(data)
+        except Exception:
+            data = None
+    if isinstance(data, dict):
+        if _is_write_tool(tool_l):
+            # 工具名本身不携带长驻关键字；path/content 都是数据。
+            return tool_l
+        cmd = data.get("command") or data.get("cmd")
+        if isinstance(cmd, str) and cmd:
+            try:
+                from src.domains.runtime.agents.command_paths import (
+                    command_for_process_scan,
+                )
+                return f"{tool_l} {command_for_process_scan(cmd)}".strip().lower()
+            except Exception:
+                return f"{tool_l} {cmd}".strip().lower()
+    return f"{tool_l} {input_json or ''}".strip().lower()
+
+
 def compute_progress_snapshot(task: Dict[str, Any],
                               messages: Optional[Iterable[Dict[str, Any]]] = None,
                               runtime: Optional[Dict[str, Any]] = None,
@@ -277,7 +336,7 @@ def compute_progress_snapshot(task: Dict[str, Any],
                 last_effective_type = mtype
                 last_effective_tool = str(m.get("tool") or "")
             if mtype == "tool_use":
-                blob = f"{m.get('tool') or ''} {m.get('input_json') or ''}".lower()
+                blob = _tool_use_scan_blob(m.get("tool"), m.get("input_json"))
                 if any(tok in blob for tok in _LONG_RUNNING_TOOL_TOKENS):
                     long_running_hint = True
 

@@ -409,14 +409,36 @@ def apply_a2a_sha_authority(repo_key: str, seq: int, agent_name: str,
             ext = evt.get("_env_extra")
             if not isinstance(ext, dict):
                 ext = {}
-            ext.setdefault("GRAPE_REVIEW_HEAD_SHA", fields["delivery_sha"])
+            # Issue #5931：权威 delivery_sha 可用时必须覆盖事件阶段由 webhook payload
+            # 推出的旧 head。旧实现用 setdefault，旧值已存在时永远不会被刷新，任务
+            # env 停留在上一轮已归档的 head（QA 在旧树上复跑）。
+            ext["GRAPE_REVIEW_HEAD_SHA"] = fields["delivery_sha"]
+            from src.domains.runtime.engine.a2a_sha_authority import (
+                DELIVERY_SHA_SOURCE_API)
+            ext["GRAPE_REVIEW_HEAD_SHA_SOURCE"] = (
+                fields.get("delivery_sha_source") or DELIVERY_SHA_SOURCE_API)
             if fields.get("delivery_ref"):
-                ext.setdefault("GRAPE_REVIEW_HEAD_REF", fields["delivery_ref"])
+                ext["GRAPE_REVIEW_HEAD_REF"] = fields["delivery_ref"]
             evt["_env_extra"] = ext
     if int(seq or 0) > 0:
         try:
             from src.api.event_store import merge_event_payload
-            merge_event_payload(int(seq), {"context": new_context, **fields})
+            _merged = {"context": new_context, **fields}
+            # Issue #5981（验收第 4 条）：入队侧落锚点观测，供与执行时 live head 比对。
+            if fields.get("delivery_sha"):
+                try:
+                    from src.domains.runtime.engine.review_anchor import (
+                        OBS_KEY_ANCHOR_ENQUEUE, enqueue_observation,
+                    )
+                    _merged[OBS_KEY_ANCHOR_ENQUEUE] = enqueue_observation(
+                        fields, repo_key=repo_key,
+                        pr_number=payload.get("pr_number"),
+                        issue_number=payload.get("issue_number", ""),
+                        agent=agent_name)
+                except Exception as _obs_e:  # noqa: BLE001 - 观测失败不阻断派发
+                    log.warning(f"A2A sha authority: enqueue anchor obs failed "
+                                f"seq={seq}: {_obs_e}")
+            merge_event_payload(int(seq), _merged)
         except Exception as exc:  # noqa: BLE001 - 事件详情回显落库失败不阻断派发
             log.warning(f"A2A sha authority: merge payload failed seq={seq}: {exc}")
     log.info(f"A2A sha authority: seq={seq} agent={agent_name} "
@@ -724,6 +746,7 @@ def run_a2a_dispatch(repo_key: str, seq: int, agent_name: str, evt: dict,
     _a2a_pool_sel = ""
     _a2a_pool_eids = ""
     _a2a_pool_src = ""
+    _a2a_pool_exp = 0
     _a2a_gate_mode = None
     _a2a_gate_fail = ""
     if not (_directive and _directive.get("hit")):
@@ -737,6 +760,8 @@ def run_a2a_dispatch(repo_key: str, seq: int, agent_name: str, evt: dict,
             elif _gm_a2a == "pool":
                 _a2a_pool_eids = _gp_a2a["pool_engine_ids"]
                 _a2a_pool_src = _gp_a2a.get("pool_engine_source", "") or ""
+                # Issue #5978：门禁的非空场景池 = 显式圈定的实例集合
+                _a2a_pool_exp = int(_gp_a2a.get("pool_explicit", 0) or 0)
             elif _gf_a2a:
                 _a2a_gate_fail = _gf_a2a
         except Exception as _gate_e:
@@ -822,6 +847,7 @@ def run_a2a_dispatch(repo_key: str, seq: int, agent_name: str, evt: dict,
         _pool_sel_a2a = _a2a_pool_sel
         _pool_src_a2a = _a2a_pool_src
         _pool_eids = _a2a_pool_eids
+        _pool_exp_a2a = _a2a_pool_exp
         if _a2a_gate_mode not in ("selector", "pool"):
             if _a2a_gate_fail:
                 log.warning(f"A2A: scene={_a2a_scene} agent={agent_name} selector zero-hit, "
@@ -837,6 +863,17 @@ def run_a2a_dispatch(repo_key: str, seq: int, agent_name: str, evt: dict,
             # 门禁异常 fail-open：回落既有池解析（无来源标记），广播语义不变
             _pool_eids = get_scene_pool_engine_ids(
                 _a2a_scene, agent_name, repo_key=repo_key, user_id=_a2a_scene_uid)
+            # Issue #5978：回落解析出的非空池同样是场景显式绑定
+            try:
+                from src.domains.runtime.engine.engine_select import resolve_pool_explicit as _rpe_a2a
+                _pool_exp_a2a = _rpe_a2a(_pool_eids, "", scene_id=_a2a_scene)
+            except Exception as _rpe_exc:
+                # QA CS3-02 整改（2026-12-05）：静默回填 pool_explicit=0 会让显式集合
+                # 语义静默降级为广播，且无服务端痕迹可查——落 WARNING + 堆栈。
+                log.warning(f"resolve_pool_explicit fallback failed, defaulting "
+                            f"pool_explicit=0 (broadcast semantics): {_rpe_exc}",
+                            exc_info=True)
+                _pool_exp_a2a = 0
         if _pool_eids is None:
             # Issue #259 方案A：场景派发失败 → 不入队，事件置 failed 并明确提示
             # Issue #541：报错区分「场景仓内不存在 / 未绑定引擎 / 引擎全部离线」
@@ -871,16 +908,21 @@ def run_a2a_dispatch(repo_key: str, seq: int, agent_name: str, evt: dict,
                 *_enq_args,
                 pool_engine_ids=_pool_eids, user_id=_a2a_scene_uid,
                 pool_selector=_pool_sel_a2a, pool_engine_source=_pool_src_a2a,
-                scene_id=_a2a_scene,
+                scene_id=_a2a_scene, pool_explicit=_pool_exp_a2a,
             )
         except TypeError as _te:
             # 混合版本滚动升级：a2a_dispatch 已带 pool_selector，但进程内 event_pipeline
             # 仍是旧签名。selector 为空时降级为普通入队；非空 selector 不能丢语义，继续抛。
             if "pool_selector" not in str(_te) or _pool_sel_a2a:
                 raise
+            # Issue #5978 复审 Optional：旧签名同样不认识 pool_explicit/scene_id，
+            # 本降级分支只能传池 → 标记按 0（广播）落库，即滚动升级窗口内场景绑定的
+            # 显式集合在关闭广播的引擎上会退化为不可认领。这是既有降级口径（不伪造
+            # 参数、不吞 TypeError），仅在此显式记录，恢复条件 = 进程内模块升到新签名。
             log.warning(
                 "A2A: enqueue module does not accept pool_selector; "
-                "fallback without selector (mixed-version process)")
+                "fallback without selector and pool_explicit marker "
+                "(mixed-version process)")
             _bcast_task_id = _enqueue_pipeline_task(
                 *_enq_args,
                 pool_engine_ids=_pool_eids, user_id=_a2a_scene_uid,
@@ -966,7 +1008,7 @@ def run_a2a_dispatch(repo_key: str, seq: int, agent_name: str, evt: dict,
                                f"#{issue_number}" if issue_number else "",
                                user_id=_a2a_scene_uid,
                                pool_engine_source=_a2a_pool_src,
-                               scene_id=_a2a_scene)
+                               scene_id=_a2a_scene, pool_explicit=_a2a_pool_exp)
         # Issue #3201：接管守门命中时入队返回空串 → 按 skipped 返回；drain 视 skipped 为
         # 已跳过（seq 非空、非 failed），不会误走 _fail_event 把事件改成 failed。
         if not _remote_task_id:

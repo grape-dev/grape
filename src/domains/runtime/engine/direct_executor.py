@@ -75,6 +75,17 @@ def _execute_agent(repo_key: str, seq: int, agent_type: str,
         _msg = str(e)
         log.error(f"Exec agent: [Agent:{agent_type}|repo:{repo_key}] "
                   f"workspace baseline blocked before execution: {_msg}")
+        # Issue #5981：锚点漂移兜底——无法对齐执行时 pulls head 时回帖双 sha（不产出 finding）。
+        # direct 路径无执行链 token，传 "" 由 review_anchor 内部解析 bot 身份 token。
+        from src.domains.runtime.engine.review_anchor import post_fallback_for_exception
+        _pr_no = ""
+        try:
+            _pr_no = _pr_num_for_evt(evt)
+        except Exception:
+            _pr_no = ""
+        post_fallback_for_exception(
+            e, repo_key, pr_number=_pr_no, token="",
+            agent_type=agent_type or "qa", log_prefix="Exec agent: ")
         try:
             from src.api.event_store import update_event_complete
             update_event_complete(seq, "failed", exit_code=1,
@@ -491,6 +502,7 @@ def _execute_agent_inner(repo_key: str, seq: int, agent_type: str,
 
     # 注入场景环境变量（scene_id / work_branch / custom_fields；direct 模式同样注入，保持与 worker 模式一致）
     # Issue #427：PR 订阅 direct 派发（evt 带 _pr_sub_scene_id）同样按订阅场景注入
+    # Issue #5984：目标场景（TARGET_SCENE_ID/TARGET_SCENE）随 evt 字段注入，与入队路径同口径。
     try:
         from src.domains.runtime.engine.repogit import _read_scene_work_branch
         _wb = _read_scene_work_branch(repo_key, issue_id)
@@ -499,10 +511,29 @@ def _execute_agent_inner(repo_key: str, seq: int, agent_type: str,
     except Exception:
         pass
     _inject_scene_env(env_extra, repo_key, issue_id, agent_type,
-                      scene_id_override=evt.get("_pr_sub_scene_id", ""))
+                      scene_id_override=evt.get("_pr_sub_scene_id", ""),
+                      target_scene_id=str(evt.get("_pr_target_scene_id", "") or ""),
+                      target_scene_name=str(evt.get("_pr_target_scene_name", "") or ""))
+    # Issue #5984 断言：evt 来自 PR 订阅且已解析目标场景时，环境必须实际带上该变量，
+    # 防止 direct/worker 口径再次分叉（缺失即告警并留痕，不静默继续）。
+    if evt.get("_pr_target_scene_id") and not env_extra.get("TARGET_SCENE_ID"):
+        log.warning(f"Exec agent: TARGET_SCENE_ID missing for resolved PR subscription "
+                    f"task={task_id or '-'} seq={seq}")
     # Issue #242: 注入关联仓库列表（coding agent 读取后初始化多仓库 worktree）
+    # Issue #6101：场景目标实现仓与宿主仓分离时并入 linked_repos 并注入目标仓 env。
     try:
         _linked_repos = _read_scene_linked_repos(repo_key, issue_id)
+        # Issue #6101：resolve→augment→inject 收敛到单一 helper（与 webhook /
+        # event_pipeline 同源），失败打 GRAPE_TARGET_REPO_DEGRADED 降级标记。
+        from src.domains.runtime.engine.target_repo_dispatch import (
+            augment_and_inject_target,
+        )
+        _target_res = augment_and_inject_target(
+            repo_key, issue_id, agent_type, env_extra, _linked_repos)
+        _linked_repos = _target_res.get("linked_repos") or _linked_repos
+        if _target_res.get("degraded"):
+            log.warning(f"Exec agent: target repo inject degraded repo={repo_key} "
+                        f"seq={seq}: {_target_res['degraded']}")
         if _linked_repos:
             env_extra["GRAPE_LINKED_REPOS"] = json.dumps(_linked_repos, ensure_ascii=False)
             # Issue #466: 关联仓 token 随 env 分发（worker 端本地无库，纯本地解析必为空）
@@ -525,7 +556,7 @@ def _execute_agent_inner(repo_key: str, seq: int, agent_type: str,
             env_extra["GRAPE_WORKSPACE_STRICT"] = _ws_strict
     except Exception as _ws_e:
         log.debug(f"Exec agent: workspace_strict resolve failed: {_ws_e}")
-    _inject_issue_pr_env(env_extra, evt, repo_key)
+    _inject_issue_pr_env(env_extra, evt, repo_key, agent_type)
 
     # git worktree（coding/qa/sre，direct 模式；见 multi-issue-isolation-design.md §3.4.1）
     # P2（vcs-env-token-boundary-audit）：不再把 GIT_ASKPASS 路径注入 agent env——
@@ -579,6 +610,11 @@ def _execute_agent_inner(repo_key: str, seq: int, agent_type: str,
                               f"(metric={QA_DELIVERY_ENV_BUILD_FAILED_METRIC}, "
                               f"task={task_id or '-'}, issue=#{_gnum}, agent={agent_type})")
                     record_qa_delivery_env_build_failed(agent_type)
+                # Issue #5981：执行时锚点漂移已刷新工作区 → 同步 env 锚点到 live head。
+                from src.domains.runtime.engine.review_anchor import sync_env_anchor_logged
+                sync_env_anchor_logged(
+                    env_extra, _delivery_info,
+                    log_prefix=f"Exec agent: task={task_id or '-'} issue=#{_gnum} ")
     except _WsBaselineError:
         raise
     except Exception as e:
@@ -625,6 +661,27 @@ def _execute_agent_inner(repo_key: str, seq: int, agent_type: str,
             _diag["error_code"] = _wu_code
         _fail_event(seq, _wu_msg, diag=_diag)
         return
+
+    # Issue #5939：git 任务启动自检——git 身份为空/缺键时阻断（fail-closed）。
+    # 放在建树成功之后：工作区不可用仍按 workspace_unavailable 语义失败，不被身份检查抢先。
+    # 不以 "BOT_USERNAME in env" 作前置：env 缺键也必须检查并阻断，不得 fail-open。
+    try:
+        from src.domains.runtime.engine.repogit import is_git_agent as _is_git_agent_d
+        from src.domains.runtime.engine.cli_env_guard import check_git_identity as _check_git_identity_d
+        if _is_git_agent_d(agent_type):
+            _gi = _check_git_identity_d(env=env_extra, log=log.warning)
+            if _gi.get("status") == "blocked":
+                _gi_msg = f"启动自检阻断：{_gi.get('detail')}"
+                log.warning(f"Exec agent: {_gi_msg}")
+                try:
+                    from src.domains.runtime.engine.service import fail_task as _fail_task_gi
+                    _fail_task_gi(task_id, _gi_msg, exit_code=1)
+                except Exception as _fte_gi:
+                    log.warning(f"Exec agent: fail_task for git identity failed: {_fte_gi}")
+                _fail_event(seq, _gi_msg, diag={"git_identity_reasons": _gi.get("reasons")})
+                return
+    except Exception as _gi_e:
+        log.warning(f"Exec agent: git identity self-check skipped: {_gi_e}")
 
     # Issue #3752：建树成功后会话 cwd 收敛到该 worktree（物化/启动/GRAPE_GIT_DIR 同源）；
     # 随后做 CWD ↔ 目标仓归属守卫，不一致时 fail-closed（不在 foreign repo 上跑 git）。

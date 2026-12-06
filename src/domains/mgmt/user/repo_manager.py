@@ -2820,6 +2820,40 @@ def vcs_user_login(provider: str, token: str) -> str:
     return str(info.get("login") or info.get("username") or "")
 
 
+def credential_username_mismatch_detail(repo_key: str, provider: str,
+                                        detail: str = "") -> dict:
+    """仓库凭据保存期「用户名/令牌不可派生」的结构化 400 detail（Issue #6100）。
+
+    basic_password 平台的克隆用户名必须由令牌派生；保存时若无法解析出 login，
+    直接把问题前移到托管阶段，而不是等克隆时被上游 403（再被误判成网络/工作区）。
+    文案只带 repo_key / provider，不含令牌。
+    """
+    from src.kernel.credential_errors import credential_error_detail
+
+    out = credential_error_detail("CREDENTIAL_USERNAME_MISMATCH", provider)
+    out["repo_key"] = repo_key
+    if detail:
+        out["message"] += f"（{detail}）"
+    return out
+
+
+def repo_bot_clone_username_required(repo_key: str, provider: str,
+                                     bot_username: str) -> bool:
+    """该仓库凭据是否必须能派生出 clone 用户名（Issue #6100）。
+
+    `clone_auth=basic_password` 且保存时未解析出 login → 必须拒绝保存。
+    非 basic_password 平台沿用常量用户名，不需要该约束。
+    """
+    if bot_username:
+        return False
+    try:
+        from src.domains.runtime import public as _runtime_public
+
+        return _runtime_public.clone_auth(provider) == "basic_password"
+    except Exception:  # noqa: BLE001 - 取卡失败按未要求处理，不阻断既有保存链
+        return False
+
+
 
 def vcs_token_login_status(provider: str, token: str) -> dict:
     """令牌持有者登录名 + 上游状态码：``{"status": int, "login": str}``（Issue #5464 Finding-A）。

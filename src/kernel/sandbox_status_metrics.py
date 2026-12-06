@@ -24,6 +24,9 @@ from src.kernel.config import log
 FAILED_TOTAL_METRIC = "grape_sandbox_status_report_failed_total"
 SETUP_FAILED_TOTAL_METRIC = "grape_sandbox_setup_failed_total"
 SETUP_RETRY_EXHAUSTED_TOTAL_METRIC = "grape_sandbox_setup_retry_exhausted_total"
+#: Issue #5400：容量预检排队超阈值（只告警不判死）与槽位释放唤醒计数
+SETUP_QUEUED_LONG_TOTAL_METRIC = "grape_sandbox_setup_queued_long_total"
+QUEUE_WAKEUP_TOTAL_METRIC = "grape_sandbox_queue_wakeup_total"
 
 _LOCK = threading.Lock()
 #: 已注册的 registry 及其收集器：[{"registry", "failed", "setup_failed", "setup_exhausted"}]
@@ -59,6 +62,20 @@ def install(registry: Any) -> bool:
                     SETUP_RETRY_EXHAUSTED_TOTAL_METRIC,
                     "Cloud sandbox setup failures where the capacity retry budget was exhausted.",
                     ["reason", "provider"],
+                    registry=registry,
+                ),
+                # Issue #5400：容量预检排队闭环——长排队（只告警不判死）与槽位释放唤醒。
+                "queued_long": Counter(
+                    SETUP_QUEUED_LONG_TOTAL_METRIC,
+                    "Tasks queued past the long-queue threshold waiting for sandbox capacity "
+                    "(alert only; task stays queued).",
+                    ["provider"],
+                    registry=registry,
+                ),
+                "queue_wakeup": Counter(
+                    QUEUE_WAKEUP_TOTAL_METRIC,
+                    "Earliest-queued task woken when a sandbox slot was released.",
+                    ["provider"],
                     registry=registry,
                 ),
             }
@@ -103,3 +120,24 @@ def record_setup_failure(reason: Any = "", provider: Any = "", exhausted: bool =
                     inst["setup_exhausted"].labels(reason=_reason, provider=_provider).inc()
             except Exception as _e:  # pragma: no cover - 指标不得影响主流程
                 log.debug(f"sandbox_status_metrics.record_setup_failure skipped: {_e}")
+
+def record_queued_long(provider: Any = "") -> None:
+    """记录一次「排队超阈值」告警（Issue #5400；未安装指标时 no-op，绝不抛）。"""
+    _provider = str(provider or "")
+    with _LOCK:
+        for inst in _INSTALLS:
+            try:
+                inst["queued_long"].labels(provider=_provider).inc()
+            except Exception as _e:  # pragma: no cover - 指标不得影响主流程
+                log.debug(f"sandbox_status_metrics.record_queued_long skipped: {_e}")
+
+
+def record_queue_wakeup(provider: Any = "") -> None:
+    """记录一次槽位释放唤醒（Issue #5400；未安装指标时 no-op，绝不抛）。"""
+    _provider = str(provider or "")
+    with _LOCK:
+        for inst in _INSTALLS:
+            try:
+                inst["queue_wakeup"].labels(provider=_provider).inc()
+            except Exception as _e:  # pragma: no cover - 指标不得影响主流程
+                log.debug(f"sandbox_status_metrics.record_queue_wakeup skipped: {_e}")

@@ -117,6 +117,7 @@ EXPECTED_PUBLIC = {
     "scenes_engine_selector_preview": ("post", "/api/scenes/engine-selector-preview"),
     "settings_bind_engine": ("post", "/api/settings/sandbox-templates/{tpl_id}/bind-engine"),
     "settings_llm_credential_create": ("post", "/api/settings/llm-credentials"),
+    "settings_llm_credential_toggle": ("put", "/api/settings/llm-credentials/{cred_id}/toggle"),
     "settings_llm_credential_delete": ("delete", "/api/settings/llm-credentials/{cred_id}"),
     "settings_llm_credentials": ("get", "/api/settings/llm-credentials"),
     "settings_llm_engine_types": ("get", "/api/settings/llm-engine-types"),
@@ -590,9 +591,15 @@ EXPECTED_PUBLIC = {
     "gitrepo_issues_comments_get": ("get", "/api/git-repo/{owner}/{repo}/issues/{number}/comments/{comment_id}"),
     "repos_default_scene_set": ("put", "/api/repos/{owner}/{repo}/default-scene"),
     "scenes_node_skill_set": ("patch", "/api/scenes/{scene_id}/nodes/{node_id}/skill"),
-    # —— Issue #5461：场景节点插件配置 ——
+  # —— Issue #5461：场景节点插件配置 ——
     "scenes_plugins_for_agent": ("get", "/api/scenes/plugins/{agent_type}"),
     "scenes_node_plugins_set": ("patch", "/api/scenes/{scene_id}/nodes/{node_id}/plugins"),
+   # PR #3001 QA F1：insight track 两条认证通道与 version-gate 早已在 schema 中
+    # （基线自带登记缺口，本 PR 把 test_openapi.py 注册进 CI 后该缺口必红），
+    # 此处补齐锁死；collect-anon 为匿名通道（无 security），不在公开 schema。
+    "track_collect": ("post", "/api/track/collect"),
+    "track_device_token": ("post", "/api/track/device-token"),
+    "version_gate_get": ("get", "/api/version-gate"),
 }
 
 # 内部（会话认证）或管理类端点，不应出现在契约

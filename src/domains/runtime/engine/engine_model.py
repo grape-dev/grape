@@ -416,7 +416,28 @@ def read_hermes_model_config(hermes_home: str | None = None, env: dict | None = 
         return {"config_path": config_path, "default_model": "", "targets": [],
                 "warnings": [f"cannot parse config.yaml ({e}); validation skipped"]}
 
-    model_cfg = cfg.get("model") if isinstance(cfg.get("model"), dict) else {}
+    # 对齐 hermes `_normalize_root_model_keys`：兼容 configure-model.sh 实际产出的
+    # 「顶层 provider/base_url/api_base + 标量 model」写法。hermes 加载时自动归位为
+    # model:{default, provider, base_url}；grape 侧此前没归位 → 标量 model 使
+    # isinstance(cfg["model"], dict) 为假 → default_model 空、网关解析为空
+    # → 误判 "provider not usable: no (base_url, api_key) target
+    # (model.default is not configured)" → 引擎注册被拒（healthy=0）。
+    # 归位只在 model.* 为空时兜底，不覆盖显式配置（与 hermes 语义一致）。
+    model_cfg = cfg.get("model")
+    if isinstance(model_cfg, str):
+        model_cfg = {"default": model_cfg}
+    elif isinstance(model_cfg, dict):
+        model_cfg = dict(model_cfg)
+    else:
+        model_cfg = {}
+    for _k in ("provider", "base_url"):
+        _v = str(cfg.get(_k) or "").strip()
+        if not model_cfg.get(_k) and _v:
+            model_cfg[_k] = _v
+    if not model_cfg.get("base_url"):
+        _ab = str(cfg.get("api_base") or "").strip()
+        if _ab:
+            model_cfg["base_url"] = _ab
     default_model = str(model_cfg.get("default") or "").strip()
     base_url, api_key = _resolve_gateway(model_cfg, cfg, env)
 

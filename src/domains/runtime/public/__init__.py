@@ -29,6 +29,14 @@ from src.kernel import db_registry
 from src.kernel.issue_ident import card_stage_for_new_issue
 
 
+# PR #2865 QA round-8 O3（常量下沉）：用户面共享文案从 routes/chat.py 下沉到
+# runtime 域公共层——routes 与 im 两侧同源引用，消除「IM handler 反向依赖路由模块」。
+# 页名对齐导航实际标签（O1：现词表为「Workers 设备」，「Agent Runtimes」已不在导航）。
+CHAT_ENGINE_UNAVAILABLE_REPLY = (
+    "⚠️ 引擎查询失败或无可用引擎，请重试，或在「Workers 设备」页检查引擎接入"
+)
+
+
 def _rows(cur) -> list[dict[str, Any]]:
     cols = [d[0] for d in (cur.description or [])]
     return [dict(zip(cols, r)) for r in cur.fetchall()] if cols else []
@@ -644,7 +652,7 @@ def issue_brief(repo_key: str, issue_number) -> dict[str, Any] | None:
     with _any_cursor() as c:
         c.execute(
             "SELECT id, repo_key, issue_number, title, task_description, status, stage, "
-            "scene_id, parent_issue_number FROM issue "
+            "scene_id, parent_issue_number, vcs_exists, vcs_checked_at FROM issue "
             "WHERE repo_key=? AND issue_number=? ORDER BY id LIMIT 1",
             (repo_key, num),
         )
@@ -661,6 +669,10 @@ def issue_brief(repo_key: str, issue_number) -> dict[str, Any] | None:
         "stage": str(row[6] or ""),
         "scene_id": str(row[7] or ""),
         "parent_issue_number": native_issue_number(row[8]),
+        # Issue #6086：平台台账与 VCS 侧存在性快照。跨域调用方据此判定
+        # 「平台有、VCS 无」的同步缺口，不必自行读 issue 表。
+        "vcs_exists": bool(row[9]) if row[9] is not None else True,
+        "vcs_checked_at": str(row[10] or ""),
     }
 
 
@@ -6096,11 +6108,22 @@ except Exception:  # pragma: no cover - 极端导入失败时给出可捕获的�
         pass
 
 
-def clone_params(repo_key: str) -> dict:
-    """按平台卡派生 clone 参数（provider/owner/repo/clone_url/clone_auth/username）。"""
+def clone_params(repo_key: str, token: str = "") -> dict:
+    """按平台卡派生 clone 参数（provider/owner/repo/clone_url/clone_auth/username）。
+
+    `token` 是本次克隆实际使用的令牌：`basic_password` 平台（gitee）必须提供，
+    用户名由令牌派生（Issue #6100）；其余平台忽略该参数。
+    """
     from src.domains.runtime.vcs.clone_endpoint import clone_params as _impl
 
-    return _impl(repo_key)
+    return _impl(repo_key, token)
+
+
+def clone_auth(provider: str) -> str:
+    """平台卡的 clone_auth 形态（x_access_token | oauth2 | basic_password）。"""
+    from src.domains.runtime.vcs.clone_endpoint import clone_auth as _impl
+
+    return _impl(provider)
 
 
 def clone_url(repo_key: str) -> str:
@@ -6136,15 +6159,18 @@ def clone_auth_header(repo_key: str, token: str) -> str:
 
     为什么提供在契约里：mgmt 拼克隆命令时不能自己再实现一套 scheme/用户名派生
     （那就是第二个真源），也不能把 token 拼进 URL（进程列表/日志泄漏面）。
+
+    Issue #6100：`basic_password`（gitee）用户名必须由**本次令牌**派生；派生失败时
+    `clone_params` 抛 `CloneUsernameUnresolved`，这里不再回退 owner / 占位常量。
     """
     from src.domains.runtime.vcs.clone_endpoint import clone_params as _cp
 
-    p = _cp(repo_key)
+    p = _cp(repo_key, token)
     scheme = str(p.get("clone_auth") or "x_access_token")
     user = str(p.get("username") or "")
     if not user:
         user = "x-access-token" if scheme == "x_access_token" else (
-            "oauth2" if scheme == "oauth2" else str(p.get("owner") or ""))
+            "oauth2" if scheme == "oauth2" else "")
     import base64 as _b64
 
     return "Basic " + _b64.b64encode(f"{user}:{token}".encode()).decode()
@@ -7786,6 +7812,19 @@ def runtime_with_credential(runtime_id) -> tuple | None:
         return c.fetchone()
 
 
+def runtime_org_id(runtime_id) -> str:
+    """引擎所属组织（agent_runtimes.org_id）；空串 = 平台共享 global 引擎。
+
+    Issue #5938：场景绑定写侧校验用——非个人组织场景不允许绑定其它组织的引擎，
+    global（org_id 空）引擎平台共享，不限制。
+    """
+    with _any_cursor() as c:
+        c.execute("SELECT COALESCE(org_id, 0) FROM agent_runtimes WHERE id=?", (runtime_id,))
+        row = c.fetchone()
+    _val = "" if not row else str(row[0] or "").strip()
+    return "" if _val in ("", "0") else _val
+
+
 def runtime_capability_match(runtime_id, tag: str) -> bool:
     """引擎是否具备某能力标签（tag='all' 视为通配）。"""
     with _any_cursor() as c:
@@ -8769,10 +8808,45 @@ def query_engines(repo_key: str, scope: str, agent_type: str = "",
 
     user scope：user_id 非空时按 owner_id 精确过滤（2026-11-20），
     owner_id 为空的存量行用 username 兜底。
+    兼容旧行为：底层读失败吞异常返回空集。需要区分「查询失败/真空引擎」的
+    调用方（#3857 口径）改用 query_engines_status。
     """
     from src.domains.runtime.engine.engine_select import query_engines as _impl
 
     return _impl(repo_key, scope, agent_type, username, user_id)
+
+
+def query_engines_status(repo_key: str, scope: str, agent_type: str = "",
+                         username: str = "", user_id: int | str = 0) -> dict:
+    """query_engines 的结构化变体（PR #2865 QA round-6 F1，#3857 口径）。
+
+    返回 ``{"engines": [...], "degraded": bool, "reason": str}``：
+    底层 DB 读失败**上抛**并转为 degraded=True（reason=query_failed 或
+    runtime_domain_unavailable），不再吞成空集——调用方（/chat/config）
+    的降级置位对真实故障可达。engines 为该档候选列表。
+    """
+    from src.domains.runtime.engine import engine_select as _es
+
+    try:
+        engines = _es.query_engines(repo_key, scope, agent_type=agent_type,
+                                    username=username, user_id=user_id,
+                                    _raise_on_failure=True)
+        return {"engines": engines, "degraded": False, "reason": ""}
+    except Exception as _exc:
+        reason = "query_failed"
+        # PR #2865 QA round-7 F1：用本模块第 28 行的模块级 db_registry（engine_select
+        # 只在函数内惰性 import，模块属性不存在——`_es.db_registry` 会抛
+        # AttributeError 连内层 except 都接不住，两档分叉恒不可达）。
+        try:
+            db_registry.route_of("runtime")
+        except db_registry.DomainUnavailable:
+            reason = "runtime_domain_unavailable"
+        except Exception:  # noqa: BLE001 - 仅分档探测，失败保持 query_failed
+            pass
+        # PR #2865 QA round-8 O2（降级留痕）：单档读失败必须有服务端 trace——
+        # 旧行为底层至少有一条 warning，上抛改造后不得变静默。
+        log.warning(f"query_engines_status({scope}) degraded ({reason}): {_exc}")
+        return {"engines": [], "degraded": True, "reason": reason}
 
 
 def cleanup_scene_engine_bindings(rid_list: list, commit: bool = True) -> int:

@@ -1881,7 +1881,11 @@ async def _process_chat_inner_async(ctx: "BotContext", egress: "HandlerEgress",
         # 引擎类型已在上方提前解析（_rid, _engine_name）；此处复用
         if not _rid:
             log.warning(f"[Chat:{ctx.name}] no available engine for user, task skipped")
-            final_text = "⚠️ 无可用引擎，请先在 Agent Runtimes 页刷新或配置引擎"
+            # PR #2865 QA round-4 REQ-D06（用户裁定 2026-12-03）：_rid 为 None 无法区分
+            # 「引擎查询失败」与「确实无引擎」，两个成因都讲。
+            # QA round-8 O3：常量本体在 runtime 域公共层，路由与 IM 同源引用。
+            from src.domains.runtime.public import CHAT_ENGINE_UNAVAILABLE_REPLY
+            final_text = CHAT_ENGINE_UNAVAILABLE_REPLY
             exit_code = -1
         else:
             backend = _engine_name
