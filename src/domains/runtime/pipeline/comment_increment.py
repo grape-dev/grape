@@ -33,9 +33,27 @@ import os
 from src.kernel.config import log
 
 REASON = "comment_no_increment"
+# 数值口径（平台待决策清单 / MR !3080 B2 占位法，policy bound 非实测最终值）：
+#   DEFAULT_WINDOW_SECONDS=24*3600 <undecided: 需要「同 issue 重复评论」真实
+#     间隔分布实测（窗口过长会放过隔天重复，过短会漏挡当天重复）>
+#   _SCAN_LIMIT=200 <undecided: 需要 events 表 (repo,issue) 行数分布与 cursor
+#     批读 p95 实测定界（硬上限，防 fetchall 长扫描持锁）>
+#   _DIGEST_CHARS=16 <undecided: 需要 events 表规模与指纹碰撞实测（16 hex=64bit，
+#     事件量级 << 2^32，工作值安全但未定稿）>
+# 三者保留 env override，测量数据到位后收敛最终值（见 docs/issue-*/pending-values.md）。
 DEFAULT_WINDOW_SECONDS = 24 * 3600
-_SCAN_LIMIT = 200
-_DIGEST_CHARS = 16
+
+
+def _env_int(name: str, default: int) -> int:
+    try:
+        v = int(os.environ.get(name, ""))
+        return v if v > 0 else default
+    except (TypeError, ValueError):
+        return default
+
+
+_SCAN_LIMIT = _env_int("GRAPE_COMMENT_INCREMENT_SCAN_LIMIT", 200)
+_DIGEST_CHARS = _env_int("GRAPE_COMMENT_INCREMENT_DIGEST_CHARS", 16)
 
 
 def _window_seconds() -> float:

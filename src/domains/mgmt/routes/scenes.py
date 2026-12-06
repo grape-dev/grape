@@ -902,7 +902,32 @@ def _scene_engine_status(scene_id: str, cfg_nodes: list, repo_key: str = "",
 # Issue #6092 B4：scene-market 列表逐场景健康探测是热读 N+1，进程内 TTL 缓存
 # 收敛重复探测；健康状态秒级可陈旧，30s 自愈，写路径（场景变更）靠短 TTL
 # 自然失效，不额外维护失效钩子。节点签名入 key，避免同场景不同节点误命中。
-_SCENE_HEALTH_CACHE_TTL = 30.0
+# 数值口径（平台待决策清单 / MR !3080 B2 占位法，policy bound 非实测最终值）：
+#   _SCENE_HEALTH_CACHE_TTL_SECONDS=30.0 <undecided: 需要场景健康探测
+#     P95 耗时与列表刷新频率实测来收敛（TTL 内状态陈旧窗口=值本身）>
+#   _SCENE_HEALTH_CACHE_MAX_ENTRIES=1024 <undecided: 需要单进程活跃
+#     (repo,scene,user,节点签名) 基数峰值测量>
+# 两者保留 env override，测量数据到位后收敛最终值（见 docs/issue-*/pending-values.md）。
+def _env_float(name: str, default: float) -> float:
+    try:
+        v = float(os.environ.get(name, ""))
+        return v if v > 0 else default
+    except (TypeError, ValueError):
+        return default
+
+
+def _env_int(name: str, default: int) -> int:
+    try:
+        v = int(os.environ.get(name, ""))
+        return v if v > 0 else default
+    except (TypeError, ValueError):
+        return default
+
+
+_SCENE_HEALTH_CACHE_TTL = _env_float(
+    "SCENE_HEALTH_CACHE_TTL_SECONDS", 30.0)
+_SCENE_HEALTH_CACHE_MAX_ENTRIES = _env_int(
+    "SCENE_HEALTH_CACHE_MAX_ENTRIES", 1024)
 _scene_health_cache: dict = {}
 _scene_health_cache_lock = threading.Lock()
 
@@ -928,15 +953,15 @@ def _scene_engine_status_cached(scene_id: str, cfg_nodes: list, repo_key: str = 
         scene_id, cfg_nodes, repo_key=repo_key, user_id=user_id)
     with _scene_health_cache_lock:
         _scene_health_cache[key] = (now, status)
-        if len(_scene_health_cache) > 1024:
+        if len(_scene_health_cache) > _SCENE_HEALTH_CACHE_MAX_ENTRIES:
             for _k in [k for k, (ts, _) in _scene_health_cache.items()
                        if now - ts >= _SCENE_HEALTH_CACHE_TTL]:
                 _scene_health_cache.pop(_k, None)
             # 硬上限：过期项清完后仍超限（全为新鲜项）时按时间戳淘汰最旧，
             # 避免高基数场景下进程内缓存无界增长。
-            if len(_scene_health_cache) > 1024:
+            if len(_scene_health_cache) > _SCENE_HEALTH_CACHE_MAX_ENTRIES:
                 for _k, _ in sorted(_scene_health_cache.items(),
-                                    key=lambda kv: kv[1][0])[:len(_scene_health_cache) - 1024]:
+                                    key=lambda kv: kv[1][0])[:len(_scene_health_cache) - _SCENE_HEALTH_CACHE_MAX_ENTRIES]:
                     _scene_health_cache.pop(_k, None)
     return status
 

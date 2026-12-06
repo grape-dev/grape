@@ -27,7 +27,22 @@ _CLOSING = "closing"
 _CLOSED = "closed"
 _FAILED = "failed"
 # 认领后进程中断会留下 closing 行；超过该窗口视为陈旧、允许后续合入事件重试。
-_STALE_CLOSING_SECONDS = 600
+# 数值口径（平台待决策清单 / MR !3080 B2 占位法，policy bound 非实测最终值）：
+#   _STALE_CLOSING_SECONDS=600 <undecided: 需要合入后 issue close 的真实在途时长
+#     分布（p50/p99）实测来收敛（窗口过长会拖慢重试，过短会误判在途行陈旧）>
+# 保留 env override，测量数据到位后收敛最终值（见 docs/issue-*/pending-values.md）。
+import os  # noqa: E402 -- 数值口径注释就近放置
+
+
+def _env_int(name: str, default: int) -> int:
+    try:
+        v = int(os.environ.get(name, ""))
+        return v if v > 0 else default
+    except (TypeError, ValueError):
+        return default
+
+
+_STALE_CLOSING_SECONDS = _env_int("STALE_CLOSING_SECONDS", 600)
 
 
 def _now() -> str:

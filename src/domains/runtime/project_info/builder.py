@@ -51,6 +51,14 @@ _MD_SCAN_SKIP_DIRS = frozenset({
     ".pytest_cache", ".mypy_cache", ".ruff_cache", "vendor",
 })
 # 各节上限：惰性读取 env，避免导入期 int() 非数字崩溃。
+# 数值口径（平台待决策清单 / MR !3080 B2 占位法，policy bound 非实测最终值）：
+#   _DOCS_MAX_FILES_DEFAULT=200 <undecided: 需要仓库 docs 文件数分布（p95）实测
+#     来收敛（超限文档静默截断，影响 project-info 召回面）>
+#   _DOCS_MAX_FILE_BYTES_DEFAULT=262144 <undecided: 需要单文档字节数分布与读取
+#     耗时实测来收敛（256KiB 仅为工作值）>
+#   _DOCS_MAX_HEADINGS_DEFAULT=80 <undecided: 需要单文档标题数分布实测来收敛>
+# 已有 env override（PROJECT_INFO_DOCS_*），测量到位后收敛最终值
+# （见 docs/issue-*/pending-values.md）。
 _DOCS_MAX_FILES_DEFAULT = 200
 _DOCS_MAX_FILE_BYTES_DEFAULT = 262144
 _DOCS_MAX_HEADINGS_DEFAULT = 80

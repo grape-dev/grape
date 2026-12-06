@@ -252,6 +252,21 @@ def _path_lock(path: str):
 
 # ── hash ─────────────────────────────────────────────────────
 
+# 数值口径（平台待决策清单 / MR !3080 B2 占位法，policy bound 非实测最终值）：
+#   _HASH_CHUNK_BYTES=65536 <undecided: 需要典型 run_dir/input.json 大小分布与
+#     64KiB vs 其他块大小的哈希耗时实测来收敛>
+# 保留 env override，测量数据到位后收敛最终值（见 docs/issue-*/pending-values.md）。
+def _env_int(name: str, default: int) -> int:
+    try:
+        v = int(os.environ.get(name, ""))
+        return v if v > 0 else default
+    except (TypeError, ValueError):
+        return default
+
+
+_HASH_CHUNK_BYTES = _env_int("RUN_INPUT_HASH_CHUNK_BYTES", 65536)
+
+
 def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(bytes(data or b"")).hexdigest()
 
@@ -259,7 +274,7 @@ def sha256_bytes(data: bytes) -> str:
 def sha256_file(path: str) -> str:
     h = hashlib.sha256()
     with open(path, "rb") as f:
-        for chunk in iter(lambda: f.read(65536), b""):
+        for chunk in iter(lambda: f.read(_HASH_CHUNK_BYTES), b""):
             h.update(chunk)
     return h.hexdigest()
 
