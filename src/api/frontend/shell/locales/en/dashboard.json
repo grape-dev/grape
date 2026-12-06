@@ -352,5 +352,8 @@
   "ai_detect_done": "Added %s setting(s)",
   "ai_detect_exists": "Settings with the same name already exist",
   "prev_page": "Previous page",
-  "next_page": "Next page"
+  "next_page": "Next page",
+  "please_fill": "Enter: ",
+  "value_suffix": "value",
+  "config_value": "Value"
 }

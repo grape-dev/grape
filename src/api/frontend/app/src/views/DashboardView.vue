@@ -2223,6 +2223,9 @@ function t(key, vars) {
     page_info: '第 {cur}/{total} 页',
     prev_page: '上一页',
     next_page: '下一页',
+    please_fill: '请填入：',
+    value_suffix: '的值',
+    config_value: '配置值',
     related_pipeline: '相关流水线',
     no_issues: '暂无 Issue',
     work_branch: '工作分支',
@@ -2244,6 +2247,9 @@ function t(key, vars) {
     ai_detect_exists: '已存在同名配置项，无需重复添加',
     prev_page: '上一页',
     next_page: '下一页',
+    please_fill: '请填入：',
+    value_suffix: '的值',
+    config_value: '配置值',
     ai_detect_done: '已新增 %s 个配置项',
     add_config: '添加配置项',
     label_skill: '技能',
@@ -2422,7 +2428,8 @@ async function detectConfigItems() {
   cfgDetecting.value = true
   try {
     var r = await G.API.post(
-      '/scenes/' + encodeURIComponent(sceneId) + '/custom-env/detect?repo=' + encodeURIComponent(repo)
+      '/scenes/' + encodeURIComponent(sceneId) + '/custom-env/detect?repo=' + encodeURIComponent(repo) +
+      '&lang=' + encodeURIComponent((G.I18N && G.I18N.getLang && G.I18N.getLang()) || 'zh')
     )
     var items = (r && r.items) || []
     var added = 0
@@ -2612,8 +2619,8 @@ function phHint(f) {
   if (!f) return ''
   if (f.keepValue) return '********'
   var h = String(f.hint || '').trim()
-  if (!h) h = f.name ? (f.name + ' 的值') : '配置值'
-  return h.indexOf('请填入') === 0 ? h : '请填入：' + h
+  if (!h) h = f.name ? (f.name + ' ' + t('value_suffix')) : t('config_value')
+  return h.indexOf(t('please_fill')) === 0 ? h : t('please_fill') + h
 }
 function onFieldInput(f) {
   f.keepValue = false

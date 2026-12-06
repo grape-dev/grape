@@ -74,6 +74,6 @@ def test_credential_rows_get_specific_placeholder(monkeypatch):
 
     items, _, _, _ = detect_mod.detect("s1", "gitcode:o/r", user_id=1)
     by = {i["name"]: i for i in items}
-    assert by["HUAWEICLOUD_SDK_AK"]["placeholder"].startswith("请填入：")
+    assert by["HUAWEICLOUD_SDK_AK"]["placeholder"] == by["HUAWEICLOUD_SDK_AK"]["fill"]
     assert "的值" not in by["HUAWEICLOUD_SDK_AK"]["placeholder"]
     assert "的值" not in by["HUAWEICLOUD_SDK_SK"]["placeholder"]

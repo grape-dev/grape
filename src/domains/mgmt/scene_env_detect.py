@@ -159,7 +159,7 @@ _CACHE: "OrderedDict[tuple, dict]" = OrderedDict()
 _CACHE_LOCK = threading.Lock()
 
 
-def _judge(text: str, cands: dict[str, str], *, skill_label: str = "", stats: dict | None = None) -> dict:
+def _judge(text: str, cands: dict[str, str], *, skill_label: str = "", stats: dict | None = None, lang: str = "zh") -> dict:
     """让模型对每个候选都给出判定（required / platform / internal / optional）。
 
     不做正则在模型结论上的改写：只要求「每个候选都有归属」，模型漏判时再问一次（仍是模型判定）。
@@ -179,7 +179,9 @@ def _judge(text: str, cands: dict[str, str], *, skill_label: str = "", stats: di
             hint = cands.get(nm) or ""
             ctx = " / ".join(lines_by_name.get(nm, [])[:2])[:220]
             block.append(f"- {nm}" + (f"（{hint}）" if hint else "") + (f" | 原文：{ctx}" if ctx else ""))
-        prompt = _PROMPT + "\n\n候选清单（必须逐条判定，不能遗漏）：\n" + "\n".join(block) + \
+        _lang_line = ("填写提示语言：中文（不超过 22 个汉字）。" if str(lang).lower().startswith("zh")
+                      else "Fill hint language: English (max 22 characters, no Chinese).")
+        prompt = _PROMPT + "\n\n" + _lang_line + "\n候选清单（必须逐条判定，不能遗漏）：\n" + "\n".join(block) + \
                  "\n\n输出里 required 与 other 的 name 必须覆盖上面每一个候选。"
         raw = ""
         for _ in range(2):
@@ -391,7 +393,7 @@ _CRED_KEYS = {
 }
 
 
-def _skill_result(skill_id: int, agent: str, stats: dict | None = None) -> tuple[str, list[dict], list[dict]]:
+def _skill_result(skill_id: int, agent: str, stats: dict | None = None, lang: str = "zh") -> tuple[str, list[dict], list[dict]]:
     """单个技能的（名称, required, other）。带内容哈希缓存。"""
     stats = stats if isinstance(stats, dict) else {}
     stats["skills"] = stats.get("skills", 0) + 1
@@ -414,7 +416,7 @@ def _skill_result(skill_id: int, agent: str, stats: dict | None = None) -> tuple
         }
         if judge_cands:
             stats["contract_hits"] = stats.get("contract_hits", 0) + 1
-        judged = _judge(content, judge_cands, skill_label=name, stats=stats)
+        judged = _judge(content, judge_cands, skill_label=name, stats=stats, lang=lang)
         req = list(judged.get("required") or [])
         # 只做安全过滤（保留名/形状），不再用正则改写模型结论
         req = [r for r in req if r.get("name") and _NAME_RE.match(r["name"]) and not _is_platform(r["name"])]
@@ -425,7 +427,7 @@ def _skill_result(skill_id: int, agent: str, stats: dict | None = None) -> tuple
                 _hint = (None, _CRED_KEYS[_r["name"]][1])
             if _hint and (not _r.get("fill") or "的值" in str(_r.get("fill"))):
                 _r["fill"] = _hint[1]
-                _r["placeholder"] = f"请填入：{_hint[1]}"
+                _r["placeholder"] = _hint[1]
                 _r.setdefault("example", _EXAMPLE_HINTS.get(_r["name"], ""))
         others = _classify_other(content, cands, {r["name"] for r in req})
         for d in judged.get("demoted") or []:
@@ -453,14 +455,14 @@ def _skill_result(skill_id: int, agent: str, stats: dict | None = None) -> tuple
                 "name": _k,
                 "fill": _fill,
                 "example": _EXAMPLE_HINTS.get(_k, ""),
-                "placeholder": f"请填入：{_fill}",
+                "placeholder": _fill,
                 "source": "credential",
             })
             _have.add(_k)
     return name, _cached_req, list(cached.get("other") or [])
 
 
-def detect(scene_id: str, repo_key: str = "", user_id=None) -> tuple[list[dict], list[dict], dict, list[dict]]:
+def detect(scene_id: str, repo_key: str = "", user_id=None, lang: str = "zh") -> tuple[list[dict], list[dict], dict, list[dict]]:
     """识别某场景所有节点技能的自定义配置项，返回 (required, skipped)。"""
     if repo_key:
         try:
@@ -483,7 +485,7 @@ def detect(scene_id: str, repo_key: str = "", user_id=None) -> tuple[list[dict],
     import concurrent.futures as _cf
     results: dict[int, tuple[str, list[dict], list[dict]]] = {}
     with _cf.ThreadPoolExecutor(max_workers=min(_MAX_WORKERS, len(pairs))) as pool:
-        futs = {pool.submit(_skill_result, sid, agent, stats): (sid, agent) for sid, agent in pairs}
+        futs = {pool.submit(_skill_result, sid, agent, stats, lang): (sid, agent) for sid, agent in pairs}
         for fut in _cf.as_completed(futs):
             sid, agent = futs[fut]
             try:

@@ -294,10 +294,11 @@
 
 从场景节点绑定的技能识别「用户必填的自定义配置项」。只读，结果按技能内容哈希缓存。
 
-- Query：`repo`（`owner/name` 或 `gitcode:owner/name`，可省略，按会话上下文解析）
+- Query：`repo`（`owner/name` 或 `gitcode:owner/name`，可省略，按会话上下文解析）；`lang`（`zh` | `en`，填写提示语言，默认 `zh`）
 - 响应：`{items, skipped, count, trace}`
-  - `items[]`：`{name, fill, example, placeholder, scope[], skill_id, skill}`，`placeholder` 形如 `请填入：…`
+  - `items[]`：`{name, fill, example, placeholder, scope[], skill_id, skill}`；`fill`/`placeholder` 为本地化后的提示文本，前端负责拼「请填入：」前缀
   - `skipped[]`：平台注入或脚本内部变量，附 `kind`
   - `trace`：`{skills, contract_hits, llm_calls, llm_ms, cache_hits, model}`
 - 该端点仅服务前端交互，不纳入 grape CLI 开放能力。
+- 鉴权：`repo` 经 `_resolve_scene_repo_key` 解析后按仓库归属校验（会话 token 不允许跨仓）。
 - 失败语义：模型不可用（无 key / 网关不通）时返回 502，前端回退到本地正则，不会用空结果伪装成功。

@@ -2736,12 +2736,17 @@ def audit_scene_skill_scope(repo: str = "", limit: int = Query(default=200, ge=1
                          "then let the platform LLM decide which ones a user must fill in scene custom config. "
                          "Returns [{name, fill, placeholder, scope, skill}]. Read-only; result cached by skill content hash.")
 def detect_scene_custom_env(scene_id: str, repo: str = "",
+                            lang: str = Query(default="zh", description="填写提示语言：zh | en"),
                             user: dict = Depends(get_current_user_or_api_key)):
     """从场景节点绑定的技能识别「用户必填的自定义配置项」。"""
+    from src.api.deps import check_repo_access
     from src.domains.mgmt.scene_env_detect import _SKIPPED_LIMIT, detect as _detect
 
+    repo_key = _resolve_scene_repo_key(repo, user)
+    if repo_key:
+        check_repo_access(user, repo_key)
     try:
-        items, skipped, trace, warnings = _detect(scene_id, repo, user.get("id"))
+        items, skipped, trace, warnings = _detect(scene_id, repo_key, user.get("id"), lang)
     except Exception as exc:  # noqa: BLE001
         log.warning("scenes custom-env detect failed scene=%s repo=%s err=%s", scene_id, repo, exc)
         raise HTTPException(status_code=502, detail={

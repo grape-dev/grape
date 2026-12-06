@@ -352,5 +352,8 @@
   "ai_detect_done": "已新增 %s 个配置项",
   "ai_detect_exists": "已存在同名配置项，无需重复添加",
   "prev_page": "上一页",
-  "next_page": "下一页"
+  "next_page": "下一页",
+  "please_fill": "请填入：",
+  "value_suffix": "的值",
+  "config_value": "配置值"
 }
