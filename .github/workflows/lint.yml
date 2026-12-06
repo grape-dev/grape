@@ -800,6 +800,18 @@ jobs:
         # 与 PR 描述「测试」段同一命令，PR 上可直接复算用例数。
         run: |
           python -m pytest -q tests/runtime/test_issue_4802_error_frame_empty_payload.py
+      - name: "Pull files shape/dialect guard (issues #6032 / #6022, PR #3027)"
+        # PR #3027 复审 Standards-1：本 PR 的「路由层零方言派生 + provider 归一钩子接入」
+        # 守卫、GitLab 钩子契约、#6022 出参形态契约三套新增用例此前只在本地跑——本 job
+        # 是显式文件清单式 pytest、无全量 `pytest tests/` 兜底，故合入后任何人在路由层
+        # 重新派生 changes/overflow/new_path/old_path 都不会变红。#6022 套件（PR #3019）
+        # 同属漏登，一并补。CI 命令与 PR 描述「Evidence」段同一组，用例计数可在此复算。
+        # 依赖说明：#6022 套件随 PR #3019 先合入 weekly-13-zrr，本 PR rebase 后同样在位。
+        run: |
+          python -m pytest -q tests/mgmt/test_issue_6032_pull_files_provider_hook.py \
+                            tests/runtime/test_issue_6032_gitlab_pull_files_hook.py \
+                            tests/mgmt/test_issue_6022_pull_stats_contract.py
+
 
   frontend-browser-baseline:
     runs-on: ubuntu-latest
@@ -1078,3 +1090,14 @@ jobs:
         # F1 修复（唤醒后仅 1 次 throttle 不得再停放）的回归用例即在本文件内。
         run: |
           python -m pytest -q tests/runtime/test_issue_5400_sandbox_queue_loop.py
+      - name: "Pull files contract / pagination convergence / clone username (issues #6022 / #6031 / #6100)"
+        # 本批三单的回归锁此前分散在三条互不可合的分支上（#6022 与 #6031 的新用例
+        # 都没登记进本清单，#6100 的派生套件同样缺席）→ CI 绿是假绿。这里一次登记：
+        #   - #6022：pulls get 统计回填 + pulls files 唯一形态（含大 PR 不分页平台、
+        #     满页不冒充总数、未知形态显式 null、上游自带统计零额外调用）；
+        #   - #6031：仓内 /pulls/{n}/files 翻页收敛为 1 处 + 三形态取全 + 出口 .patch.diff；
+        #   - #6100：basic_password 克隆用户名按令牌派生 + 认证失败三档归因 + 保存期校验。
+        run: |
+          python -m pytest -q tests/mgmt/test_issue_6022_pull_stats_contract.py \
+                            tests/runtime/test_issue_6031_pull_files_converge.py \
+                            tests/runtime/test_issue_6100_clone_username_derivation.py
