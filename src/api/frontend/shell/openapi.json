@@ -4885,7 +4885,7 @@
           "git-repo"
         ],
         "summary": "Get pull request",
-        "description": "Returns a single pull request. Issue #2324: attaches merge_readiness, the shared combined merge judgement (mergeable && can_merge_check && approval_reviewers_required_passed) also used by the pre-merge check.",
+        "description": "Returns a single pull request. Issue #2324: attaches merge_readiness, the shared combined merge judgement (mergeable && can_merge_check && approval_reviewers_required_passed) also used by the pre-merge check. Issue #6022: changed_files/additions/deletions are backfilled from pulls files when the provider omits them (GitCode does not return change stats on /pulls/{number}); the total follows the same rule as pulls files (provider total first, otherwise the fully paged count). When upstream genuinely has no total (2000-file page cap, GitLab overflow=true, unrecognizable shape) or the files fetch fails, the fields are explicit null — never a silent 0. A null `pulls files._pagination.changed_files` only means that single page cannot determine the total; this endpoint's paged count is the authoritative value in that case. Issue #6032: the per-provider response dialect is normalized by the provider hook before this route reads it, so both endpoints share one neutral shape.",
         "operationId": "gitrepo_pulls_get",
         "parameters": [
           {
@@ -5616,7 +5616,7 @@
           "git-repo"
         ],
         "summary": "List PR changed files",
-        "description": "Lists files changed in a pull request. Issue #585: page/per_page pass through to the provider (GitHub default per_page=30 silently truncated large PRs; default here is per_page=100). For changed_files>100 PRs, page through manually; tree --depth recursive is a fallback for huge PRs. Issue #731: file diff content is always normalized to the unified field path .patch.diff; top-level .diff (if returned by the provider) is merged into .patch.diff. Issue #750: doubly JSON-encoded patch strings are inner-decoded, so .patch.diff is always a bare diff text string (single json.loads downstream).",
+        "description": "Lists files changed in a pull request. Issue #585: page/per_page pass through to the provider (GitHub default per_page=30 silently truncated large PRs; default here is per_page=100). For changed_files>100 PRs, page through manually; tree --depth recursive is a fallback for huge PRs. Issue #731: file diff content is always normalized to the unified field path .patch.diff; top-level .diff (if returned by the provider) is merged into .patch.diff. Issue #750: doubly JSON-encoded patch strings are inner-decoded, so .patch.diff is always a bare diff text string (single json.loads downstream). Issue #6022: the response shape is always `{files: [], _pagination: {...}}` for every provider (GitHub's top-level array is wrapped here; GitLab /merge_requests/{iid}/changes `changes[]` is unpacked into file objects). `_pagination` always carries page/per_page/changed_files, where `_pagination.changed_files` is the authoritative total only when it is actually knowable: the provider's own total, or a short first page (end of stream). On a full first page, any page>1, an unrecognizable upstream shape, or a GitLab `overflow=true` (change set truncated upstream) it is explicit null — never the page's item count, never a silent 0. pulls get backfills its changed_files/additions/deletions from this endpoint by paging through with the same total rule, so pulls get.changed_files == pulls files._pagination.changed_files whenever the latter is non-null; when it is null the single page cannot determine the total — use pulls get instead. Issue #6032: provider dialects (GitLab /changes entry fields, unpaged single-shot set, truncation flag) are normalized inside the provider module hook; this route only recognizes neutral shapes (top-level array / {files: [...], _pagination: {...}}).",
         "operationId": "gitrepo_pulls_files",
         "parameters": [
           {
@@ -32791,12 +32791,18 @@
             "default": ""
           },
           "plugins": {
-            "items": {
-              "type": "string"
-            },
-            "type": "array",
-            "title": "Plugins",
-            "default": []
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Plugins"
           }
         },
         "type": "object",
@@ -38654,7 +38660,6 @@
     "track",
     "version"
   ],
-  "x-source-commit": "3ecca8210c",
-  "x-generated-at": "2026-12-03T15:03:11.292561+00:00",
-  "tags": [],
-  "x-contract-complete": true}
+  "x-source-commit": "b0cc52573a",
+  "x-generated-at": "2026-12-06T06:04:35.839403+00:00"
+}

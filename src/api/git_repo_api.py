@@ -3750,13 +3750,15 @@ def create_pull(owner: str, repo: str, body: PRCreateBody, user: dict = Depends(
     return resp
 
 
-@router.get("/{owner}/{repo}/pulls/{number}", operation_id="gitrepo_pulls_get", summary="Get pull request", description="Returns a single pull request. Issue #2324: attaches merge_readiness, the shared combined merge judgement (mergeable && can_merge_check && approval_reviewers_required_passed) also used by the pre-merge check.")
+@router.get("/{owner}/{repo}/pulls/{number}", operation_id="gitrepo_pulls_get", summary="Get pull request", description="Returns a single pull request. Issue #2324: attaches merge_readiness, the shared combined merge judgement (mergeable && can_merge_check && approval_reviewers_required_passed) also used by the pre-merge check. Issue #6022: changed_files/additions/deletions are backfilled from pulls files when the provider omits them (GitCode does not return change stats on /pulls/{number}); the total follows the same rule as pulls files (provider total first, otherwise the fully paged count). When upstream genuinely has no total (2000-file page cap, GitLab overflow=true, unrecognizable shape) or the files fetch fails, the fields are explicit null — never a silent 0. A null `pulls files._pagination.changed_files` only means that single page cannot determine the total; this endpoint's paged count is the authoritative value in that case. Issue #6032: the per-provider response dialect is normalized by the provider hook before this route reads it, so both endpoints share one neutral shape.")
 def get_pull(owner: str, repo: str, number: int | str, user: dict = Depends(get_current_user_or_api_key),
              p: str = Depends(_provider)):
     _detail = _vcs_req(p, "GET", _vcs_url(owner, repo, f"/pulls/{number}", None, p),
                        _repo_token(owner, repo, user, p))
-    # Issue #2324：QA 合并判定与自动合入前置检查共用同一实现（口径一致）。
     if isinstance(_detail, dict):
+        # Issue #6022：缺统计时由 pulls files 回填（失败降级 null，不阻断 get 主流程）
+        _detail = _backfill_pull_stats(_detail, owner, repo, number, user, p)
+        # Issue #2324：QA 合并判定与自动合入前置检查共用同一实现（口径一致）。
         from src.api.merge_readiness import evaluate_merge_readiness
 
         _detail = {**_detail, "merge_readiness": evaluate_merge_readiness(_detail, p)}
@@ -4464,7 +4466,213 @@ def delete_pull_comment(owner: str, repo: str, number: int, comment_id: str,
     return _write_pull_comment_note(p, "DELETE", owner, repo, number, note_id, _token, scope)
 
 
-def _normalize_pull_files_diff(resp):
+# ===== Issue #6022：PR 变更统计回填 + pulls files 输出形态唯一化 =====
+
+_PULL_FILES_PAGE_SIZE = 100
+_PULL_FILES_MAX_PAGES = 20   # 20 × 100 = 2000 文件封顶（与 merge_gate 同口径，防无限翻页）
+_PULL_STAT_FIELDS = ("changed_files", "additions", "deletions")
+
+
+def _pull_stat_is_int(value) -> bool:
+    """统计字段有效值判定：只认 int（bool 是 int 子类，必须排除）。"""
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _pull_file_stat_sum(files: list, key: str):
+    """逐文件统计求和：无任何有效值时返回 None（不静默当 0），空列表返回 0。"""
+    vals = [item[key] for item in files if isinstance(item, dict) and _pull_stat_is_int(item.get(key))]
+    if vals:
+        return sum(vals)
+    return 0 if not files else None
+
+
+def _pull_page_total(files: list, pagination: dict, page: int, per_page: int):
+    """Issue #6022：单页响应可声明的**权威总数**（get/files 两侧同一推导，一处收口）。
+
+    只在总数确知时给值，否则 ``None``（禁止把页内条数冒充总数）：
+    - 上游给总数（分发层/钩子归一出的 ``_pagination.changed_files``）→ 上游值，任一页同一值；
+    - ``page == 1`` 且本页条数**不等于**请求页大小 → 本页即全量（数据流已结束，或上游
+      根本没有分页），本页条数即全量条数。GitCode v5 实测就是后者：无论
+      ``page``/``per_page`` 传什么，``/pulls/{n}/files`` 都返回**同样的全量数组**
+      （205 文件 PR 传 per_page=100 仍返回 205 条），分页参数是空参；
+    - 其余（``page > 1`` 只见一页、``page == 1`` 且恰好满页可能被截断）→ ``None``。
+    """
+    total = pagination.get("changed_files")
+    if _pull_stat_is_int(total):
+        return total
+    if page == 1 and len(files) != per_page:
+        return len(files)
+    return None
+
+
+def _pull_files_hook(provider: str):
+    """provider「PR 变更文件列表」响应归一钩子（无钩子 → ``None``，上游原样进形态识别）。
+
+    与仓库树/文件内容的 ``tree_url``/``normalize_*`` 钩子同形态：方言（字段名、单次全量/
+    截断语义）由 provider 模块收口，路由层只做平台无关的形态识别。内置 gitlab 与自建
+    GitLab 方言卡都经 ``_provider_module`` 拿到同一钩子（自建卡是族模块代理）。
+    """
+    mod = _provider_module(provider)
+    hook = getattr(mod, "normalize_pull_files", None) if mod is not None else None
+    return hook if callable(hook) else None
+
+
+def _pull_files_payload(resp, provider: str):
+    """从上游响应提取 ``(files, pagination, truncated)``；形态不可识别返回 ``(None, {}, False)``。
+
+    先过 provider 归一钩子（如 GitLab 把 ``/merge_requests/{iid}/changes`` 响应归一成
+    ``{files: [...], _pagination: {...}}``，Issue #6032），再做**平台无关**的形态识别：
+    顶层数组 / ``{files: [], _pagination: {...}}``。其余形态（错误回显 ``{"ok": true}``、
+    ``{files: null}``、字符串等）一律视为**未知**：调用方必须显式 null，禁止退化成
+    「0 变更」（Issue #6022 QA Required-1）。
+
+    ``truncated=True`` 表示上游自报**变更集本身被截断**（钩子以中性 ``truncated`` 标出）：
+    条数既不是总数，逐文件汇总也不完整 → 两侧都不得据此出数（QA 建议项 3）。
+    """
+    hook = _pull_files_hook(provider)
+    if hook is not None:
+        try:
+            resp = hook(resp)
+        except Exception as e:  # noqa: BLE001 - 归一失败按「未知形态」显式 null，不阻断端点
+            log.warning(f"pulls files: provider normalize hook failed ({provider}): {e}")
+            return None, {}, False
+    if isinstance(resp, list):
+        return [item for item in resp if isinstance(item, dict)], {}, False
+    if not isinstance(resp, dict):
+        log.warning(f"pulls files: unexpected upstream shape {type(resp).__name__}; treated as unknown")
+        return None, {}, False
+    pagination = resp.get("_pagination")
+    pagination = dict(pagination) if isinstance(pagination, dict) else {}
+    raw = resp.get("files")
+    if not isinstance(raw, list):
+        log.warning(f"pulls files: upstream dict without a files list "
+                    f"(keys={sorted(str(k) for k in resp)[:8]}); treated as unknown")
+        return None, {}, False
+    files = [item for item in raw if isinstance(item, dict)]
+    return files, pagination, resp.get("truncated") is True
+
+
+def _pull_files_fetch_all(owner: str, repo: str, number: int | str, p: str, token: str):
+    """分页拉取 PR 变更文件全量，返回 ``(files, changed_files_hint, complete)``。
+
+    ``complete=True`` 仅表示「逐文件条数与上游总数不矛盾，汇总可信」：
+    - 拿到上游总数并已收满 → complete；
+    - 上游无总数且出现短页/超长页（数据流结束、或上游根本没在分页）→ complete；
+    - 本页无新增条目（上游对任何 page 返回同一份数据）→ 数据流结束，complete；
+    - 上游总数大于实际条数（短页口径不符）、页数封顶仍满页、或上游形态不可识别
+      → ``complete=False``（无总数可用时统计不可信，调用方须显式 null）。
+
+    ⚠️ 结束条件必须同时覆盖「上游忽略分页参数」：GitCode v5 的 ``/pulls/{n}/files``
+    实测无论 ``page``/``per_page`` 传什么都返回同一份全量数组（205 文件 PR 亦然）。
+    只按 ``len(batch) < per_page`` 收尾会让这类上游被翻满 20 页、每页重下一份全量
+    （205 文件 ≈ 1.38MB × 20 ≈ 27MB），且 final ``complete=False`` 把统计打成 null。
+
+    出口即落地 ``.patch.diff`` 契约（与路由侧同一归一键，``warn=False``）：merge gate /
+    files_enrich 等非路由消费方读的是 ``patch.diff``，GitLab 的 ``/changes`` 方言把
+    diff 放在**顶层** ``.diff``，不在此收敛则闸门冲突扫描恒空（Issue #6031 QA）。
+    """
+    files: list = []
+    seen: set = set()
+    hint = None
+    complete = False
+    for page in range(1, _PULL_FILES_MAX_PAGES + 1):
+        resp = _vcs_req(p, "GET", _vcs_url(owner, repo, f"/pulls/{number}/files",
+                                           {"page": page, "per_page": _PULL_FILES_PAGE_SIZE}, p),
+                        token)
+        batch, pagination, truncated = _pull_files_payload(resp, provider=p)
+        if batch is None:
+            # 形态不可识别 → 统计未知（显式 null），不再继续翻页碰运气
+            break
+        if truncated:
+            # 上游自报变更集被截断（钩子已归一为中性 truncated）：单次全量不成立，
+            # 翻页也补不齐 → complete 保持 False（总数与逐文件汇总均显式 null）
+            break
+        batch = _normalize_pull_files_diff(batch, warn=False)
+        if hint is None and _pull_stat_is_int(pagination.get("changed_files")):
+            hint = pagination["changed_files"]
+        added = 0
+        for item in batch:
+            # 去重键只认平台无关字段（filename 由 provider 钩子保证）；无 filename 时按整条内容
+            key = (item.get("filename") or json.dumps(item, sort_keys=True, default=str))
+            if key in seen:
+                continue
+            seen.add(key)
+            files.append(item)
+            added += 1
+        if hint is not None and len(files) >= hint:
+            complete = True
+            break
+        # 结束判据（顺序敏感）：
+        #   ① 本页无新增 → 上游对任何 page 返回同一份数据（GitCode 实测），已收全；
+        #   ② 本页条数 != 请求页大小 → 数据流结束（短页），或上游无视分页返回全量（超长页）。
+        if added == 0 or len(batch) != _PULL_FILES_PAGE_SIZE:
+            if len(batch) > _PULL_FILES_PAGE_SIZE:
+                log.debug(f"pulls files: upstream ignores pagination "
+                          f"({owner}/{repo}#{number} page={page} got {len(batch)} "
+                          f"> per_page={_PULL_FILES_PAGE_SIZE}); treating as full set")
+            complete = hint is None or len(files) >= hint
+            break
+    return files, hint, complete
+
+
+def _pull_stats_from_files(owner: str, repo: str, number: int | str, p: str, token: str) -> dict:
+    """由 pulls files 汇总变更统计；总数可用则以总数为准，汇总不可信 → 显式 null。"""
+    files, hint, complete = _pull_files_fetch_all(owner, repo, number, p, token)
+    if not complete:
+        # 分页被截断 / 总数与逐文件条数矛盾：总数可用则保留上游总数，逐文件汇总显式 null
+        return {"changed_files": hint, "additions": None, "deletions": None}
+    changed = hint if hint is not None else len(files)
+    return {"changed_files": changed,
+            "additions": _pull_file_stat_sum(files, "additions"),
+            "deletions": _pull_file_stat_sum(files, "deletions")}
+
+
+def _backfill_pull_stats(detail: dict, owner: str, repo: str, number: int | str,
+                         user: dict, p: str) -> dict:
+    """Issue #6022：get_pull 缺统计时由 files 回填；拉取失败降级 null 不阻断主流程。"""
+    missing = [k for k in _PULL_STAT_FIELDS if not _pull_stat_is_int(detail.get(k))]
+    if not missing:
+        return detail
+    try:
+        stats = _pull_stats_from_files(owner, repo, number, p, _repo_token(owner, repo, user, p))
+    except Exception as e:  # noqa: BLE001 - 单项回填失败不得阻断 PR 详情主流程
+        log.warning(f"pull stats backfill failed (degrade to null) {owner}/{repo}#{number}: {e}")
+        stats = {k: None for k in _PULL_STAT_FIELDS}
+    return {**detail, **{k: stats.get(k) for k in missing}}
+
+
+def _pull_files_normalize(resp, *, p: str, page: int = 1,
+                          per_page: int = _PULL_FILES_PAGE_SIZE) -> dict:
+    """Issue #6022：pulls files 输出形态唯一化，恒为 ``{files: [], _pagination: {...}}``。
+
+    与 ``_pull_files_fetch_all`` 共用同一形态识别（``_pull_files_payload``，先过 provider
+    归一钩子）：
+    - 包装对象形态（``{files, _pagination}``，含钩子归一后的 GitLab）：保留其
+      ``_pagination``（changed_files 为总数，额外键保留）；
+    - 顶层数组（GitCode v5 / GitHub / GitLab 钩子外的一切平台）：在此收敛为包装对象。
+      无上游总数可读（响应头不在 _vcs_req 契约内）：第 1 页条数 ``!= per_page`` 时条数
+      即全量（数据流已结束，或上游根本没分页——GitCode 实测如此），恰好满页 / page>1
+      一律显式 null；
+    - 钩子标注 ``truncated``（变更集被上游截断，如 GitLab overflow）→ 显式 null；
+    - 不可识别形态：``files=[]`` 且 ``changed_files=null``，与 pulls get 的三字段 null 同口径。
+
+    ``p``（provider）**必传且 keyword-only**：无默认值，漏传 → ``TypeError``；旧位置形态
+    ``(resp, page, per_page)`` 同样 TypeError（不静默把 page 当 provider）——provider 未传
+    会让 GitLab 方言退化成「未知形态 → 显式 null」（QA Standards-2）。
+    """
+    files, pagination, truncated = _pull_files_payload(resp, provider=p)
+    known = files is not None
+    files = files or []
+    # 总数推导与 pulls get 同一 helper（_pull_page_total）：两端口径一处收口，单页条数不冒充总数
+    changed = None if (truncated or not known) else _pull_page_total(
+        files, pagination, page, per_page)
+    out = {"page": page, "per_page": per_page, "changed_files": changed}
+    # 上游额外分页键保留；page/per_page/changed_files 以本端口径为准（不改上游语义）
+    out.update({k: v for k, v in pagination.items() if k not in out})
+    return {"files": files, "_pagination": out}
+
+
+def _normalize_pull_files_diff(resp, warn: bool = True):
     """Issue #731: normalize pull files diff field path to unified ``.patch.diff``.
 
     GitCode may return file objects with a top-level ``.diff`` string (mixed structure
@@ -4505,8 +4713,9 @@ def _normalize_pull_files_diff(resp):
             item["patch"] = {"diff": diff_text}
         final = item.get("patch")
         if not isinstance(final, dict) or not final.get("diff"):
-            log.warning(f"Pull files diff consistency check failed for {item.get('filename')!r}: "
-                        "no non-empty diff at .patch.diff after normalization")
+            if warn:
+                log.warning(f"Pull files diff consistency check failed for {item.get('filename')!r}: "
+                            "no non-empty diff at .patch.diff after normalization")
     return resp
 
 
@@ -4624,7 +4833,20 @@ def _project_pull_files_diff(resp):
                         "Issue #731: file diff content is always normalized to the unified field path .patch.diff; "
                         "top-level .diff (if returned by the provider) is merged into .patch.diff. "
                         "Issue #750: doubly JSON-encoded patch strings are inner-decoded, so .patch.diff "
-                        "is always a bare diff text string (single json.loads downstream).")
+                        "is always a bare diff text string (single json.loads downstream). "
+                        "Issue #6022: the response shape is always `{files: [], _pagination: {...}}` for every provider "
+                        "(GitHub's top-level array is wrapped here; GitLab /merge_requests/{iid}/changes `changes[]` is "
+                        "unpacked into file objects). `_pagination` always carries page/per_page/changed_files, where "
+                        "`_pagination.changed_files` is the authoritative total only when it is actually knowable: the "
+                        "provider's own total, or a short first page (end of stream). On a full first page, any page>1, "
+                        "an unrecognizable upstream shape, or a GitLab `overflow=true` (change set truncated upstream) it "
+                        "is explicit null — never the page's item count, never a silent 0. pulls get backfills its "
+                        "changed_files/additions/deletions from this endpoint by paging through with the same total rule, "
+                        "so pulls get.changed_files == pulls files._pagination.changed_files whenever the latter is "
+                        "non-null; when it is null the single page cannot determine the total — use pulls get instead. "
+                        "Issue #6032: provider dialects (GitLab /changes entry fields, unpaged single-shot set, "
+                        "truncation flag) are normalized inside the provider module hook; this route only recognizes "
+                        "neutral shapes (top-level array / {files: [...], _pagination: {...}}).")
 def list_pull_files(owner: str, repo: str, number: int, page: int = Query(1, ge=1),
                     per_page: int = Query(100, ge=1, le=100),
                     user: dict = Depends(get_current_user_or_api_key), p: str = Depends(_provider)):
@@ -4633,8 +4855,11 @@ def list_pull_files(owner: str, repo: str, number: int, page: int = Query(1, ge=
     resp = _vcs_req(p, "GET", _vcs_url(owner, repo, f"/pulls/{number}/files",
                                        {"page": page, "per_page": per_page}, p),
                     _repo_token(owner, repo, user, p))
+    # Issue #6022：先收敛输出形态（恒为 {files, _pagination}，GitHub 顶层数组在此包裹）
+    out = _pull_files_normalize(resp, p=p, page=page, per_page=per_page)
     # Issue #1786（#1790/#1786 移植）：归一化后纯投影——顶层 diff 别名 + diff_unavailable_reason
-    return _project_pull_files_diff(_normalize_pull_files_diff(resp))
+    out["files"] = _project_pull_files_diff(_normalize_pull_files_diff(out["files"]))
+    return out
 
 
 # ── Issue #996：产物预检/清理（由 weekly-10 迁入） ──

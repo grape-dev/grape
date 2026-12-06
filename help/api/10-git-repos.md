@@ -406,6 +406,12 @@ Issue 归属（`issue_url` 尾段 / `issue_number` / 内嵌 `issue.number`）等
 
 **返回（200）**：单个 PR 对象（结构同上）。**错误**：404。
 
+**Issue #6022 变更统计回填**：`changed_files`/`additions`/`deletions` 在上游未返回时由
+`pulls files` 分页汇总回填（GitCode 的 `/pulls/{number}` 不返回统计；上游已返回时**零额外调用**）。
+总数口径与 `pulls files` 同一规则：上游给总数→取上游值；出现短页（数据流结束）→收满条数即总数。
+上游确无总数（如超 2000 文件被分页封顶、GitLab `overflow=true` 变更集被截断）或 files 拉取失败
+→ 三字段**显式 `null`**，不静默回落 0，且 get 主流程仍 200。
+
 **Issue #2324 附加字段 `merge_readiness`**：统一合并判定结果（QA hit 判定与 `pulls merge` 前置检查共用
 同一实现），不改变存量字段：
 
@@ -493,11 +499,30 @@ approval_reviewers_required_passed`；仅当
 > scope（x-token-scope）：**session_only**（仅 `tk_` 会话 token；API Key / JWT → 403）
 > CLI：`grape git-repo pulls files --owner {owner} --repo {repo} --number {number}`（operation_id=`gitrepo_pulls_files`）。
 
-**返回（200）**：变更文件数组
+**返回（200）**：`{files, _pagination}` 包装对象（**所有 provider 同一形态**；GitHub 的顶层数组、
+GitLab `/merge_requests/{iid}/changes` 的 `changes[]` 均在服务端收敛/解包，客户端只读 `.files[]`）
 ```json
-[{"filename": "src/a.py", "status": "modified", "additions": 10, "deletions": 2,
-  "patch": "@@ ...", "raw_url": "..."}]
+{"files": [{"filename": "src/a.py", "status": "modified", "additions": 10, "deletions": 2,
+            "patch": {"diff": "@@ ..."}, "diff": "@@ ...", "raw_url": "..."}],
+ "_pagination": {"page": 1, "per_page": 100, "changed_files": 1}}
 ```
+
+- `_pagination.changed_files` 是**权威总数**，但只在总数确知时给值（单页不可臆断）：
+  - provider 归一钩子给出总数（当前仅 GitLab `/changes` 单次全量可推出条数）→ 取该值；
+  - `page=1` 且本页条数 **!= `per_page`** → 本页即全量（数据流已结束，或上游根本没在分页）。
+    实测 GitCode v5 `pulls/{n}/files` **忽略 page/per_page**（205 文件 PR 传 per_page=100
+    仍返回 205 条全量），这类平台 1 次调用即可定总数；
+  - 其余——`page>1`（只见一页）、`page=1` 且恰好满 `per_page`（可能被截断）、上游响应形态不可识别、
+    GitLab `overflow=true`（变更集被上游截断）——一律显式 `null`，不回落为 0，
+    **禁止把页内条数当权威总数**。`_pagination` 恒含 `page`/`per_page`/`changed_files`，上游额外分页键保留。
+- 注意：**没有任何上游返回 `_pagination`**（该键由本服务产生）；`page`/`per_page` 对不分页的
+  provider 是空参，手动翻页只会重复拿到同一份数据。要总数请直接读 `_pagination.changed_files`
+  或 `pulls get`。
+- 等式（Issue #6022）：`pulls get` 的 `changed_files/additions/deletions` 在缺统计时由本端点翻页拉全后回填，
+  与本端点同一总数口径，因此**当 `_pagination.changed_files` 非 `null` 时
+  `pulls get.changed_files == pulls files._pagination.changed_files` 必然成立**。
+  `_pagination.changed_files` 为 `null` 只表示「该单页不足以判定总数」（如 GitHub 形态 120 文件 PR：
+  第 1 页满页、第 2 页仅 20 条），此时总数以 `pulls get.changed_files`（翻页拉全后的计数）为准。
 
 ---
 
