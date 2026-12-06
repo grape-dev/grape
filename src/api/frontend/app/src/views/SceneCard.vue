@@ -134,14 +134,14 @@ function onIconErr(e) {
   font-size: 10px;
   line-height: 1.5;
   white-space: nowrap;
-  color: #c0392b;
-  background: color-mix(in srgb, #c0392b 12%, transparent);
-  border: 1px solid color-mix(in srgb, #c0392b 35%, transparent);
+  color: var(--c-danger);
+  background: color-mix(in srgb, var(--c-danger) 12%, transparent);
+  border: 1px solid color-mix(in srgb, var(--c-danger) 35%, transparent);
 }
 .scn-offline--warn {
-  color: #b9770e;
-  background: color-mix(in srgb, #b9770e 12%, transparent);
-  border-color: color-mix(in srgb, #b9770e 35%, transparent);
+  color: var(--c-warning);
+  background: color-mix(in srgb, var(--c-warning) 12%, transparent);
+  border-color: color-mix(in srgb, var(--c-warning) 35%, transparent);
 }
 .scn-like {
   cursor: pointer;

@@ -694,7 +694,7 @@ const catTree = ref([])
 const activeL1 = ref(0)
 const activeL2 = ref(0)
 const l2Options = computed(function () {
-  var hit = catTree.value.filter(function (c) { return String(c.id) === String(activeL1.value) })[0]
+  const hit = catTree.value.filter(function (c) { return String(c.id) === String(activeL1.value) })[0]
   return (hit && hit.children) || []
 })
 const featured = ref([])
