@@ -1060,6 +1060,7 @@ jobs:
         # 回归不可见。与 PR 描述「测试」段同一组命令，PR 上可直接复算用例数。
         run: |
           python -m pytest -q tests/runtime/test_issue_4447_sandbox_status_contract.py
+
       - name: Descriptor isolation + health score probe alignment regression (issue #5126)
         # Issue #5126: the descriptor impl-registration guard, invalid isolation
         # (siblings keep loading), engines/meta invalid visibility and the
@@ -1186,3 +1187,10 @@ jobs:
         # 分类）的用例即在本文件内。
         run: |
           python -m pytest -q tests/runtime/test_issue_5371_probe_budget.py
+
+      - name: "Sandbox provider health-check failure reason regression (issue #5009)"
+        # 上游单复审 Required：health=false 的 reason 必须区分平台不可达/平台异常/检查侧异常，
+        # DevBox SDK 走 httpx 的网络异常不得被误归 checker_error；异常类型+目标 URL 必须可定位。
+        # 此前仅本地执行，未接 CI 白名单，分类口径可能静默回归。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_5009_health_check_reason.py
