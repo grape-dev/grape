@@ -196,7 +196,7 @@
                 <button
                   class="dbv-pg-btn"
                   :disabled="advPageSafe <= 1"
-                  aria-label="上一页"
+                  :aria-label="t('prev_page')"
                   @click="advPage = advPageSafe - 1"
                 >
                   <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor"
@@ -208,7 +208,7 @@
                 <button
                   class="dbv-pg-btn"
                   :disabled="advPageSafe >= advPageCount"
-                  aria-label="下一页"
+                  :aria-label="t('next_page')"
                   @click="advPage = advPageSafe + 1"
                 >
                   <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor"
@@ -586,7 +586,7 @@
                   <button
                     class="dbv-pg-btn"
                     :disabled="advPageSafe <= 1"
-                    aria-label="上一页"
+                    :aria-label="t('prev_page')"
                     @click="advPage = advPageSafe - 1"
                   >
                     <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor"
@@ -598,7 +598,7 @@
                   <button
                     class="dbv-pg-btn"
                     :disabled="advPageSafe >= advPageCount"
-                    aria-label="下一页"
+                    :aria-label="t('next_page')"
                     @click="advPage = advPageSafe + 1"
                   >
                     <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor"
@@ -1713,6 +1713,7 @@ function onBranchMenuOpen() {
 const advFields = ref([])
 const cfgDetecting = ref(false)
 // 自定义配置项分页：每页 10 条，翻页放右下角
+// 每页 10 条：与配置项卡片高度匹配，超过一屏半即分页（产品定稿值）
 const ADV_PAGE_SIZE = 10
 const advPage = ref(1)
 const advPageCount = computed(() => Math.max(1, Math.ceil((advFields.value.length || 0) / ADV_PAGE_SIZE)))
@@ -2241,6 +2242,8 @@ function t(key, vars) {
     ai_detect_busy: '识别中…',
     ai_detect_none: '未识别到需要新增的配置项',
     ai_detect_exists: '已存在同名配置项，无需重复添加',
+    prev_page: '上一页',
+    next_page: '下一页',
     ai_detect_done: '已新增 %s 个配置项',
     add_config: '添加配置项',
     label_skill: '技能',
@@ -5847,8 +5850,8 @@ onBeforeUnmount(function () {
   gap: 2px;
   padding: 2px;
   border-radius: 999px;
-  background: #fff;
-  border: 1px solid #e6e8ee;
+  background: var(--c);
+  border: 1px solid var(--b);
   box-shadow: 0 1px 2px rgba(16, 23, 36, 0.05);
 }
 .dbv-pg-btn {
@@ -5866,11 +5869,11 @@ onBeforeUnmount(function () {
   transition: background 0.16s ease, color 0.16s ease;
 }
 .dbv-pg-btn:hover:not(:disabled) {
-  background: #f0f5ff;
+  background: var(--bg);
   color: var(--a);
 }
 .dbv-pg-btn:active:not(:disabled) {
-  background: #e4edff;
+  background: var(--b);
 }
 .dbv-pg-btn:disabled {
   opacity: 0.3;
@@ -5911,8 +5914,8 @@ onBeforeUnmount(function () {
   color: var(--t3);
   margin-bottom: 8px;
 }
-.dbv-hint-link { color: #4338ca; cursor: pointer; text-decoration: underline; text-underline-offset: 2px; }
-.dbv-hint-link:hover { color: #3730a3; }
+.dbv-hint-link { color: var(--a-text); cursor: pointer; text-decoration: underline; text-underline-offset: 2px; }
+.dbv-hint-link:hover { color: var(--ah); }
 .dbv-advsec-d {
   font-size: 11px;
   color: #a1a1a6;

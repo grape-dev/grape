@@ -299,4 +299,5 @@
   - `items[]`：`{name, fill, example, placeholder, scope[], skill_id, skill}`，`placeholder` 形如 `请填入：…`
   - `skipped[]`：平台注入或脚本内部变量，附 `kind`
   - `trace`：`{skills, contract_hits, llm_calls, llm_ms, cache_hits, model}`
+- 该端点仅服务前端交互，不纳入 grape CLI 开放能力。
 - 失败语义：模型不可用（无 key / 网关不通）时返回 502，前端回退到本地正则，不会用空结果伪装成功。

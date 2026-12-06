@@ -2738,7 +2738,7 @@ def audit_scene_skill_scope(repo: str = "", limit: int = Query(default=200, ge=1
 def detect_scene_custom_env(scene_id: str, repo: str = "",
                             user: dict = Depends(get_current_user_or_api_key)):
     """从场景节点绑定的技能识别「用户必填的自定义配置项」。"""
-    from src.domains.mgmt.scene_env_detect import detect as _detect
+    from src.domains.mgmt.scene_env_detect import _SKIPPED_LIMIT, detect as _detect
 
     try:
         items, skipped, trace, warnings = _detect(scene_id, repo, user.get("id"))
@@ -2746,7 +2746,7 @@ def detect_scene_custom_env(scene_id: str, repo: str = "",
         log.warning("scenes custom-env detect failed scene=%s repo=%s err=%s", scene_id, repo, exc)
         raise HTTPException(status_code=502, detail={
             "code": 502, "message": f"配置项识别失败：{str(exc)[:120]}"})
-    return {"items": items, "skipped": skipped[:40], "count": len(items),
+    return {"items": items, "skipped": skipped[:_SKIPPED_LIMIT], "count": len(items),
             "trace": trace, "warnings": warnings}
 
 

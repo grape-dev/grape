@@ -131,9 +131,10 @@ def _chat(prompt: str, stats: dict | None = None) -> str:
     stats = stats if isinstance(stats, dict) else {}
     _t0 = _time.monotonic()
     try:
-        from src.kernel.llm import chat_completion
+        from src.kernel.llm import AI_FILL_MAX_TOKENS, chat_completion
 
-        out = chat_completion(prompt, max_tokens=4000, temperature=0.0,
+        out = chat_completion(prompt, max_tokens=AI_FILL_MAX_TOKENS, temperature=0.0,
+                              timeout=_LLM_TIMEOUT_SECONDS,
                               caller="scenes.custom_env_detect")
     except Exception:
         stats["llm_errors"] = stats.get("llm_errors", 0) + 1
@@ -146,7 +147,16 @@ def _chat(prompt: str, stats: dict | None = None) -> str:
     return out
 
 
+# 缓存版本：召回正则 / PROMPT 口径变化时必须递增，否则旧结果不会失效
 _CACHE_VERSION = 27
+# 并发上限：一次点击 4 个技能并行裁定；>4 对总墙钟无收益，反而放大网关限流
+_MAX_WORKERS = 4
+# 凭据视为「已配置」的最短长度：华为云 AK≈20 位、SK≈40 位，过短即占位值
+_CRED_MIN_LEN = 16
+# 响应里回传的 skipped 明细上限（完整清单仍可用于排障日志）
+_SKIPPED_LIMIT = 40
+# 单次模型调用超时：交互式点击，宁可 60s 后降级回退，也不让页面等默认 180s
+_LLM_TIMEOUT_SECONDS = int(os.environ.get("GRAPE_CUSTOM_ENV_DETECT_TIMEOUT", "60"))
 # 强制 AI：把每个技能的全部候选（除平台注入名）交给模型判定，不再只判“契约型”
 FORCE_AI = os.environ.get("GRAPE_CUSTOM_ENV_FORCE_AI", "1") not in ("0", "false", "False")
 _CACHE_MAX = 256
@@ -472,7 +482,7 @@ def detect(scene_id: str, repo_key: str = "", user_id=None) -> tuple[list[dict],
     # 多技能并发裁定，避免逐个 10s 串行
     import concurrent.futures as _cf
     results: dict[int, tuple[str, list[dict], list[dict]]] = {}
-    with _cf.ThreadPoolExecutor(max_workers=min(4, len(pairs))) as pool:
+    with _cf.ThreadPoolExecutor(max_workers=min(_MAX_WORKERS, len(pairs))) as pool:
         futs = {pool.submit(_skill_result, sid, agent, stats): (sid, agent) for sid, agent in pairs}
         for fut in _cf.as_completed(futs):
             sid, agent = futs[fut]
