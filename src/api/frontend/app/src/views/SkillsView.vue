@@ -2233,6 +2233,8 @@ function resetDetailPanels() {
 }
 function openDetail(id, tabKey) {
   G.window._currentView = 'skill'
+  // 深链直接进详情时列表的 loadCategories 未跑，AI 契约缺失会让 ✦ 变灰；这里补拉一次
+  if (!aiReady.value) loadCategories()
   detail.value = null
   pkg.value = null
   subSkill.value = null
