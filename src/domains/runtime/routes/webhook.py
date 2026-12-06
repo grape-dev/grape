@@ -1153,7 +1153,7 @@ _A2A_SKIP_REASON_CODES = {
     "task_cancelled": "task_cancelled",
     "task_failed": "task_failed",
     "issue_closed": "issue_closed",
-"issue_status_drift": "issue_status_drift",
+    "issue_status_drift": "issue_status_drift",
     "issue_closed_prematurely": "issue_closed_prematurely",
     "pr_subscription_a2a_disabled": "pr_subscription_a2a_disabled",
     "sre_subscribed": "sre_subscribed",
@@ -1238,7 +1238,7 @@ _A2A_LIFECYCLE_HINTS = {
     "task_cancelled": ("平台任务已终止；若 VCS Issue 仍 open（状态漂移），可带 force=true "
                        "重发，或先 grape issues resume 恢复任务后重试；真实关闭不可越过。"),
     "task_failed": ("先排查任务失败原因并重新触发该环节；或人工恢复任务后重试。"),
-"issue_status_drift": ("平台已是终态但 VCS Issue 仍 open（状态漂移）；可带 force=true "
+    "issue_status_drift": ("平台已是终态但 VCS Issue 仍 open（状态漂移）；可带 force=true "
                            "重发，或先 grape issues reopen 恢复平台状态后重试。"),
     "issue_closed": ("平台与 VCS 均为关闭（真实关闭）；先重新打开 Issue（reopen）或新建 "
                      "Issue 后再交办；不要对已关闭 Issue 原样重试。"),
@@ -4086,7 +4086,7 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
                     "task_cancelled": A2A_TASK_CANCELLED,
                     "task_failed": A2A_TASK_FAILED,
                     "issue_closed": A2A_ISSUE_CLOSED,
-"issue_status_drift": A2A_ISSUE_STATUS_DRIFT,
+                    "issue_status_drift": A2A_ISSUE_STATUS_DRIFT,
                     # Issue #6102：误提前关闭同属 A2A_ISSUE_CLOSED，但 reason_code 可区分
                     "issue_closed_prematurely": A2A_ISSUE_CLOSED,
                 }.get(_block_code, A2A_ISSUE_CLOSED)
