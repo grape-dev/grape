@@ -43,7 +43,7 @@ _FALSE_VALUES = ("0", "false", "off", "no")
 
 def _meta_get(key: str) -> str:
     try:
-        from src.domains.mgmt.user.db import get_meta_value
+        from src.domains.mgmt.public import get_meta_value
         return str(get_meta_value(key) or "").strip()
     except Exception as e:  # noqa: BLE001 - 读配置失败按未配置（默认关闭）
         log.warning(f"issue-closed-autoclose: get meta failed {key}: {e}")
@@ -52,7 +52,7 @@ def _meta_get(key: str) -> str:
 
 def _meta_set(key: str, value: str) -> None:
     """写入并回读自检：底层 set_meta_value 吞异常只告警，必须主动确认已落库。"""
-    from src.domains.mgmt.user.db import get_meta_value, set_meta_value
+    from src.domains.mgmt.public import get_meta_value, set_meta_value
     set_meta_value(key, value)
     if str(get_meta_value(key) or "").strip() != str(value).strip():
         raise RuntimeError(f"issue-closed-autoclose: meta write not persisted ({key})")

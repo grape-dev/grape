@@ -14,6 +14,7 @@
 """
 from __future__ import annotations
 
+import os
 import threading
 import time
 from datetime import datetime, timezone
@@ -21,7 +22,15 @@ from datetime import datetime, timezone
 from src.kernel.config import log
 
 #: 观测去重窗口（秒）：窗口内同一仓库/来源/request-id 只完整告警一次。
+# <undecided: 需告警去重窗口的告警量/时效测量>（docs/issue-6045/pending-values.md）
+# 当前 60.0 为临时工作值，env GRAPE_REPO_ARCHIVE_ALERT_WINDOW_SECONDS 可覆盖。
+_ALERT_WINDOW_ENV = "GRAPE_REPO_ARCHIVE_ALERT_WINDOW_SECONDS"
 _ALERT_WINDOW_S = 60.0
+#: 去重状态表容量上限（超限淘汰过期键）。
+# <undecided: 需告警状态表容量与内存测量>（同上登记处）
+# 当前 4096 为临时工作值，env GRAPE_REPO_ARCHIVE_ALERT_STATE_CAP 可覆盖。
+_ALERT_STATE_CAP_ENV = "GRAPE_REPO_ARCHIVE_ALERT_STATE_CAP"
+_ALERT_STATE_CAP = 4096
 _ALERT_STATE: dict = {}
 _ALERT_LOCK = threading.Lock()
 
@@ -50,8 +59,8 @@ def _repo_key_candidates(repo_key: str) -> list:
         for candidate in repo_key_candidates(raw) or ():
             if candidate and candidate not in out:
                 out.append(candidate)
-    except Exception:  # noqa: BLE001 - 候选解析失败保留原文
-        pass
+    except Exception as e:  # noqa: BLE001 - 候选解析失败保留原文
+        log.debug(f"repo_archive_watch: repo_key candidates fallback for {raw}: {e}")
     return out
 
 
@@ -59,17 +68,42 @@ def _dedupe_key(repo_key: str, source: str, request_id: str) -> str:
     return f"{repo_key}|{source}|{request_id}"
 
 
+def _alert_window_s() -> float:
+    """去重窗口（秒，env 可覆盖，非法值回落默认，下限 1.0）。"""
+    raw = os.environ.get(_ALERT_WINDOW_ENV)
+    if raw is None or str(raw).strip() == "":
+        return _ALERT_WINDOW_S
+    try:
+        v = float(str(raw).strip())
+    except (TypeError, ValueError):
+        return _ALERT_WINDOW_S
+    return max(1.0, v)
+
+
+def _alert_state_cap() -> int:
+    """状态表容量上限（env 可覆盖，非法值回落默认，下限 16）。"""
+    raw = os.environ.get(_ALERT_STATE_CAP_ENV)
+    if raw is None or str(raw).strip() == "":
+        return _ALERT_STATE_CAP
+    try:
+        v = int(str(raw).strip())
+    except (TypeError, ValueError):
+        return _ALERT_STATE_CAP
+    return max(16, v)
+
+
 def _should_emit(repo_key: str, source: str, request_id: str) -> bool:
     key = _dedupe_key(repo_key, source, request_id)
     now = time.monotonic()
+    window = _alert_window_s()
     with _ALERT_LOCK:
         last = _ALERT_STATE.get(key, 0.0)
-        if now - last < _ALERT_WINDOW_S:
+        if now - last < window:
             return False
         _ALERT_STATE[key] = now
-        if len(_ALERT_STATE) > 4096:
+        if len(_ALERT_STATE) > _alert_state_cap():
             for stale in [k for k, ts in _ALERT_STATE.items()
-                          if now - ts > _ALERT_WINDOW_S]:
+                          if now - ts > window]:
                 _ALERT_STATE.pop(stale, None)
     return True
 
@@ -168,7 +202,7 @@ def observe_repo_archived(repo_key: str, *, source: str, payload: dict | None = 
             f"affected_tasks={len(tasks)} task_ids={_task_ids} event_seqs={_seqs} "
             f"evidence={str(evidence or '')[:300]}")
         try:
-            from src.domains.mgmt.auth.audit import log_audit
+            from src.domains.mgmt.public import log_audit
             log_audit(
                 "repo_archive_observed",
                 detail={

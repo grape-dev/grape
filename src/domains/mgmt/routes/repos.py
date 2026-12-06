@@ -4815,6 +4815,12 @@ def set_issue_closed_autoclose(owner: str, repo: str, body: IssueClosedAutoclose
         if saved != body.enabled:
             raise HTTPException(status_code=400, detail={
                 "code": 400, "message": "场景级自动收口开关保存失败（落库值未改变），请稍后重试"})
+        log_audit(
+            "repos_issue_closed_autoclose_set",
+            user_id=user.get("id", 0),
+            operator_id=user.get("id", 0),
+            detail={"repo_key": repo_key, "scene_id": _scene, "enabled": saved},
+        )
         return {"ok": True, "scope": "scene", "scene_id": _scene, "enabled": saved}
     try:
         set_repo_switch(repo_key, body.enabled)
@@ -4825,6 +4831,12 @@ def set_issue_closed_autoclose(owner: str, repo: str, body: IssueClosedAutoclose
     if saved != body.enabled:
         raise HTTPException(status_code=400, detail={
             "code": 400, "message": "仓库级自动收口开关保存失败（落库值未改变），请稍后重试"})
+    log_audit(
+        "repos_issue_closed_autoclose_set",
+        user_id=user.get("id", 0),
+        operator_id=user.get("id", 0),
+        detail={"repo_key": repo_key, "scene_id": "", "enabled": saved},
+    )
     return {"ok": True, "scope": "repo", "repo_key": repo_key, "enabled": saved}
 
 
