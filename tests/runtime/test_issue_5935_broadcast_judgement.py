@@ -5,7 +5,9 @@
 - `_classify_unclaimed_reason` 新增互斥桶 broadcast_disabled（=1 仍 unclaimed）；
 - 定向语境（require_broadcast=False）不误判 broadcast_disabled；
 - `_check_stale_queued_tasks`：「健康分达标但不可认领」按 broadcast_disabled 分流——
-  source=auto 降级改派全局池一次，scene/显式绑定快速失败且文案指向关闭广播；
+  source=auto 降级改派全局池一次，纯广播（source=''/explicit=0）快速失败且文案指向
+  关闭广播；MR !3073 R1：scene/显式集合（pool_explicit=1）不判 broadcast_disabled
+  （认领侧 #5978 广播关闭下仍放行，判死=假信号）；
 - `probe_claim_candidates`：candidate_count 不含广播关闭引擎，broadcast_off_engines 准确，
   no_broadcast_candidate 非结构性（structural=False）；
 - 旧 schema 缺 broadcast_enabled 列：两处均 fail-open、不抛错。
@@ -73,15 +75,16 @@ def _mk_engine(rid: int, *, tag: str = TAG, broadcast: int = 1, status: str = "o
 
 
 def _mk_task(tid: str, *, pool=None, tag: str = TAG, source: str = "scene",
-             runtime_id: int = 0, ago: float = 0, isid: str = SID):
+             runtime_id: int = 0, ago: float = 0, isid: str = SID,
+             explicit: int = 0):
     with db_lock:
         c = db.cursor()
         c.execute(
             "INSERT OR REPLACE INTO agent_tasks (id, status, runtime_id, pool_tag, "
-            "pool_engine_ids, pool_engine_source, agent_session_id, issue_session_id, "
+            "pool_engine_ids, pool_engine_source, pool_explicit, agent_session_id, issue_session_id, "
             "created_at, agent_type, pool_agent_type, repo_key, event_seq, prompt, skill_files) "
-            "VALUES (?, 'queued', ?, ?, ?, ?, ?, ?, ?, 'coding', ?, ?, 0, 'p', '{}')",
-            (tid, runtime_id, tag, json.dumps(pool) if pool else "", source,
+            "VALUES (?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?, 'coding', ?, ?, 0, 'p', '{}')",
+            (tid, runtime_id, tag, json.dumps(pool) if pool else "", source, explicit,
              f"{tid}-sess", isid, _iso(ago), tag, REPO))
         db.commit()
 
@@ -143,21 +146,83 @@ def _patch_healthy(monkeypatch):
     monkeypatch.setattr(hs, "is_healthy", lambda eid, **kw: True, raising=False)
 
 
-def test_stale_scene_broadcast_off_fails_with_broadcast_reason(monkeypatch):
+def test_stale_legacy_source_broadcast_off_fails_with_broadcast_reason(monkeypatch):
+    """MR !3073 R1：source='' 历史未标记行（非 scene/directed、explicit=0）仍是纯
+    广播语义 → 广播关闭快速失败 + 文案指向开关（#5935 原口径不变）。"""
     from src.domains.runtime.engine import service as svc
     _patch_healthy(monkeypatch)
     _mk_engine(59353, broadcast=0)
-    _mk_task("t_i5935_scene", pool=[59353], source="scene",
-             ago=svc._STALE_QUEUED_HARD_THRESHOLD + 60, isid=SID + "-scene")
+    _mk_task("t_i5935_legacy", pool=[59353], source="",
+             ago=svc._STALE_QUEUED_HARD_THRESHOLD + 60, isid=SID + "-legacy")
 
     svc._check_stale_queued_tasks()
 
-    status, result_text, errors, *_ = _row("t_i5935_scene")
+    status, result_text, errors, *_ = _row("t_i5935_legacy")
     msg = (result_text or "") + (errors or "")
-    assert status == "failed", f"显式绑定广播关闭应快速失败，实际 {status}"
+    assert status == "failed", f"纯广播（source=''）广播关闭应快速失败，实际 {status}"
     assert "broadcast_disabled" in msg, f"文案必须命中 broadcast_disabled，实际: {msg}"
     assert "unclaimed" not in msg, f"不得再误报 unclaimed，实际: {msg}"
     assert "全部不可达" not in msg, f"不得误报物理不可达，实际: {msg}"
+
+
+def test_stale_scene_broadcast_off_not_misjudged(monkeypatch):
+    """MR !3073 R1 修复①：source=scene 是显式圈定集合（resolve_pool_explicit 判 1），
+    认领侧广播关闭下仍放行 → 归因不得判 broadcast_disabled 判死（假信号）。
+    scene 任务广播关闭落 unclaimed 口径（与 directed 同轨），不再快速失败。"""
+    from src.domains.runtime.engine import service as svc
+    _patch_healthy(monkeypatch)
+    monkeypatch.setattr(svc, "_UNCLAIMED_GRACE_SECONDS", 0)
+    _mk_engine(59362, broadcast=0)
+    _mk_task("t_i5935_scene2", pool=[59362], source="scene",
+             ago=svc._STALE_QUEUED_HARD_THRESHOLD + 60, isid=SID + "-scene2")
+
+    svc._check_stale_queued_tasks()
+    svc._check_stale_queued_tasks()
+
+    status, result_text, errors, *_ = _row("t_i5935_scene2")
+    msg = (result_text or "") + (errors or "")
+    assert status == "failed", f"scene 显式集合广播关闭按 unclaimed 收敛失败，实际 {status}"
+    assert "broadcast_disabled" not in msg, f"scene 显式集合不得误判广播关闭，实际: {msg}"
+    assert "unclaimed" in msg, f"scene 显式集合应落 unclaimed 口径，实际: {msg}"
+
+
+def test_stale_scene_explicit_busy_engine_survives_and_gets_claimed(monkeypatch):
+    """MR !3073 R1（平台验证用例）：source=scene + pool_explicit=1 + 广播关闭 +
+    引擎满载 → 超时扫描不得把任务判死为 broadcast_disabled；槽位释放后引擎
+    （广播关闭）仍可认领该显式集合任务。
+
+    认领侧 #5978 explicit_only 分支本就放行该类任务；判死归因侧此前按
+    require_broadcast=True 误判 broadcast_disabled → 任务被杀但引擎本来能接。
+    """
+    from src.domains.runtime.engine import service as svc
+    _patch_healthy(monkeypatch)
+    _mk_engine(59363, broadcast=0, max_concurrent=1)
+    # 占满唯一并发槽：另一条 running 任务钉在该引擎上。
+    _mk_task("t_i5935_busy", pool=None, source="", runtime_id=59363,
+             ago=svc._STALE_QUEUED_HARD_THRESHOLD + 120, isid=SID + "-busy")
+    with db_lock:
+        c = db.cursor()
+        c.execute("UPDATE agent_tasks SET status='running' WHERE id='t_i5935_busy'")
+        db.commit()
+    # 目标任务：scene 显式集合，等待窗口已过（120s）但未到硬判死窗口（900s）。
+    _mk_task("t_i5935_claim", pool=[59363], source="scene", explicit=1,
+             ago=svc._STALE_QUEUED_THRESHOLD + 60, isid=SID + "-claim")
+
+    svc._check_stale_queued_tasks()
+
+    status, result_text, errors, *_ = _row("t_i5935_claim")
+    msg = (result_text or "") + (errors or "")
+    assert status == "queued", f"满载等待中的显式集合任务不得被判死，实际 {status}: {msg}"
+    assert "broadcast_disabled" not in msg, f"不得误判广播关闭判死，实际: {msg}"
+
+    # 槽位释放 → 广播关闭的引擎认领该显式集合任务。
+    with db_lock:
+        c = db.cursor()
+        c.execute("UPDATE agent_tasks SET status='completed' WHERE id='t_i5935_busy'")
+        db.commit()
+    got = svc.claim_by_tag(TAG, 59363)
+    assert got and got["id"] == "t_i5935_claim", f"槽位释放后应被集合内引擎认领，实际: {got}"
+    assert _row("t_i5935_claim")[0] == "running"
 
 
 def test_stale_auto_broadcast_off_degrades_once(monkeypatch):
@@ -206,8 +271,9 @@ def test_stale_negative_runtime_id_not_treated_as_directed(monkeypatch):
     _patch_healthy(monkeypatch)
     _mk_engine(59361, broadcast=0)
     # runtime_id 为负是脏值，不得被当成定向（Spec 写 runtime_id>0 才是定向），
-    # 否则会把广播关闭误判为可定向认领而漏掉归因。
-    _mk_task("t_i5935_neg", pool=[59361], source="scene", runtime_id=-1,
+    # 否则会把广播关闭误判为可定向认领而漏掉归因。MR !3073 R1 后 source=scene
+    # 本身已是显式（判 1），该用例改用 source='' 隔离「负 runtime_id」这一变量。
+    _mk_task("t_i5935_neg", pool=[59361], source="", runtime_id=-1,
              ago=svc._STALE_QUEUED_HARD_THRESHOLD + 60, isid=SID + "-neg")
 
     svc._check_stale_queued_tasks()

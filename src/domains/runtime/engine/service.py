@@ -10084,14 +10084,21 @@ def _degrade_pool_source_to_global(c, task_id: str, engine_ids: list, reason_cod
 
 
 def _resolve_stale_broadcast_disabled(c, task_id, engine_ids, task_tag, task_repo, task_uid,
-                                      task_source, require_broadcast) -> bool:
+                                      task_source, require_broadcast,
+                                      task_exp=0) -> bool:
     """Issue #5935：健康分达标但不可认领时，先区分「广播关闭」与真不可达。
 
     广播关闭按 #5512 通道分流：``source=auto`` 降级改派全局池一次，显式绑定
     （``scene``/空串/已降级）快速失败并指向开关。返回 True = 已由本桶处理，调用方
     直接 ``continue``；False = 并非广播关闭，交回 #1487 的物理不可达路径。
+    MR !3073 R1 修复②：本桶仅对 ``pool_explicit=0``（纯广播/自动选择）任务生效——
+    显式圈定集合任务在广播关闭下仍可被认领（#5978 认领侧 explicit_only 分支），
+    不得按 broadcast_disabled 判死；显式任务由调用方按 require_broadcast=False
+    走 unclaimed/all_busy 等真实归因口径。
     调用方已持有 db_lock。
     """
+    if bool(task_exp):
+        return False
     _bucket = _classify_unclaimed_reason(
         c, engine_ids, task_tag or "",
         repo_key=task_repo or "", task_user_id=task_uid or 0,
@@ -10319,8 +10326,14 @@ def _check_stale_queued_tasks():
                     continue
                 # Issue #5935：定向任务（runtime_id>0 / source=directed）认领不受广播开关
                 # 影响 → 归因不纳入广播维度，避免反向假信号。
+                # MR !3073 R1 修复①（B 判死归因）：source=scene / pool_explicit=1 同为
+                # 「用户显式圈定集合」——认领侧（#5978 explicit_only 分支）在广播关闭时
+                # 仍放行该类任务，归因侧若仍按 require_broadcast=True 判，会把可被认领的
+                # 任务误判 broadcast_disabled 判死（假信号）。判据与认领口径对齐。
                 _directed = (int(task_runtime_id or 0) > 0
-                             or (task_source or "") == "directed")
+                             or (task_source or "") == "directed"
+                             or bool(task_exp)
+                             or (task_source or "") == "scene")
                 _require_broadcast = not _directed
                 # Issue #1487 改动C：健康分与物理可达性是两把尺子，分别算；矛盾时以物理为准。
                 _reachable = _check_pool_engines_reachable(
@@ -10336,7 +10349,7 @@ def _check_stale_queued_tasks():
                         # 广播关闭按 #5512 通道分流（auto 降级 / 显式绑定快速失败）。
                         if _resolve_stale_broadcast_disabled(
                                 c, tid, _engine_ids, task_tag, task_repo, task_uid,
-                                task_source, _require_broadcast):
+                                task_source, _require_broadcast, task_exp=task_exp):
                             continue
                         log.warning(f"_check_stale_queued_tasks: engine(s) {_engine_ids} healthy by score "
                                     f"but physically unreachable -> fail task {tid} (Issue #1487)")
