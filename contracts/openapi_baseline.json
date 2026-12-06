@@ -40,6 +40,6 @@
     "track",
     "version"
   ],
-  "change_reason": "issue #6022/#6031/#6032: pulls files 响应统一为 {files,_pagination} 信封（结构变更，测试线递进 2.3.1b1）；本次重定基只刷新 provenance（footer=生成时 HEAD），端点集合不变（421）",
-  "source_commit": "b8eef628cd"
+  "change_reason": "issue #6022/#6031/#6032: pulls files 响应统一为 {files,_pagination} 信封（结构变更，测试线递进 2.3.1b1）；本次重定基只刷新 provenance（footer=生成时 HEAD，消息整改 rebase 后重盖章），端点集合不变（421）",
+  "source_commit": "b37982e96c"
 }

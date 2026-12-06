@@ -38682,8 +38682,8 @@
     "track",
     "version"
   ],
-  "x-source-commit": "b8eef628cd",
-  "x-generated-at": "2026-12-06T07:25:05.333570+00:00",
-  "change_reason": "issue #6022/#6031/#6032: pulls files 响应统一为 {files,_pagination} 信封（结构变更，测试线递进 2.3.1b1）；本次重定基只刷新 provenance（footer=生成时 HEAD），端点集合不变（421）",
-  "updated_at": "2026-12-06T07:25:05.336633+00:00"
+  "x-source-commit": "b37982e96c",
+  "x-generated-at": "2026-12-06T07:36:58.199850+00:00",
+  "change_reason": "issue #6022/#6031/#6032: pulls files 响应统一为 {files,_pagination} 信封（结构变更，测试线递进 2.3.1b1）；本次重定基只刷新 provenance（footer=生成时 HEAD，消息整改 rebase 后重盖章），端点集合不变（421）",
+  "updated_at": "2026-12-06T07:36:58.202983+00:00"
 }
