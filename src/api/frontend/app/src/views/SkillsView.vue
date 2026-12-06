@@ -393,7 +393,7 @@
               <p class="skd-ov-text">{{ formatOverviewText(slot.text) }}</p>
             </div>
           </div>
-          <div class="skd-card skd-ov-full" data-block="custom-vars">
+          <div v-if="customVars.length" class="skd-card skd-ov-full" data-block="custom-vars">
             <h2 class="skd-h2">{{ tt('skill_custom_vars') }}</h2>
             <p class="skd-hint">{{ tt('skill_custom_vars_hint') }}</p>
             <div v-for="cv in customVars" :key="'cv-' + cv.name" class="skd-cv-row">
@@ -401,7 +401,6 @@
               <span class="skd-cv-desc">{{ cv.desc || '—' }}</span>
               <span v-if="cv.example" class="skd-cv-eg">{{ cv.example }}</span>
             </div>
-            <p v-if="!customVars.length" class="skd-hint">{{ tt('skill_custom_vars_empty') }}</p>
           </div>
           <div class="skd-card skd-comments skd-ov-full">
             <h2 class="skd-h2">
@@ -951,7 +950,7 @@
               {{ metaCtx.aiBusy && metaCtx.aiTarget === slot.key ? '…' : '✦' }}
             </button>
           </div>
-          <div class="me-row me-row--vars">
+          <div class="me-row me-row--vars me-row--ai">
             <div class="me-l">{{ tt('edit_custom_vars') }}</div>
             <div class="me-r">
               <div v-for="(cv, ci) in metaCtx.customVars" :key="'mcv-' + ci" class="me-cv-row">
@@ -964,6 +963,14 @@
                 + {{ tt('edit_custom_var_add') }}
               </button>
             </div>
+            <button
+              class="me-row-ai"
+              :title="tt2('v2.edit.fieldAiTip')"
+              :disabled="metaCtx.aiBusy || metaCtx.scope === 'official' || !aiReady"
+              @click="aiFillMeta('vars')"
+            >
+              {{ metaCtx.aiBusy && metaCtx.aiTarget === 'vars' ? '…' : '✦' }}
+            </button>
           </div>
         </div>
       </div>
@@ -2789,12 +2796,14 @@ function aiFillMeta(target, instruction) {
     description: metaCtx.description,
     intro: Object.assign({}, metaCtx.intro),
     tags: metaCtx.tagsArr.slice(),
+    customVars: (metaCtx.customVars || []).map(function (x) { return Object.assign({}, x) }),
   } : null
   if (scope === 'all') {
     metaCtx.summary = ''
     metaCtx.description = ''
     Object.keys(metaCtx.intro || {}).forEach(function (k) { metaCtx.intro[k] = '' })
     metaCtx.tagsArr.length = 0
+    metaCtx.customVars = []
   }
   G.API.post('/skills/by-id/' + encodeURIComponent(metaCtx.id) + '/ai-fill', payload, aiCfg.timeoutMs)
     .then(function (r) {
@@ -2811,6 +2820,11 @@ function aiFillMeta(target, instruction) {
         setTimeout(function () {
           if (pendingL2) metaCtx.catL2 = pendingL2
         }, 60)
+      }
+      if (r.custom_vars && (scope === 'all' || scope === 'vars')) {
+        metaCtx.customVars = r.custom_vars.map(function (x) {
+          return { name: x.name || '', desc: x.desc || '', example: x.example || '' }
+        })
       }
       if (scope === 'all') {
         // 全部重新生成：清空过的内容整体回填（指令只影响生成口径，不改变覆盖范围）
@@ -2844,6 +2858,7 @@ function aiFillMeta(target, instruction) {
         Object.keys(snapshot.intro).forEach(function (k) { metaCtx.intro[k] = snapshot.intro[k] })
         metaCtx.tagsArr.length = 0
         snapshot.tags.forEach(function (t) { metaCtx.tagsArr.push(t) })
+        metaCtx.customVars = snapshot.customVars || []
       }
       G.app.showToast(tt2('toast.ai_fill_failed').replace('{{msg}}', (e && e.message) || ''))
     })

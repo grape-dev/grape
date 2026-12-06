@@ -2534,14 +2534,29 @@ def _normalize_ai_meta(raw_text: str) -> dict:
         if val:
             intro[key] = val[:_INTRO_TEXT_MAX]
     tags = _normalize_ai_tags(data.get("tags"))
+    custom_vars = []
+    _cv_seen = set()
+    for item in (data.get("custom_vars") if isinstance(data.get("custom_vars"), list) else [])[:30]:
+        if not isinstance(item, dict):
+            continue
+        nm = str(item.get("name") or "").strip().upper()
+        if not nm or nm in _cv_seen or not re.match(r"^[A-Z][A-Z0-9_]{1,63}$", nm):
+            continue
+        _cv_seen.add(nm)
+        row = {"name": nm, "desc": str(item.get("desc") or "").strip()[:200]}
+        ex = str(item.get("example") or "").strip()
+        if ex:
+            row["example"] = ex[:100]
+        custom_vars.append(row)
     # 合法 JSON 但字段全空：返回空 dict，让上层按 502 处理，避免前端误报「AI 已填写」。
-    if not summary and not description and not intro and not tags:
+    if not summary and not description and not intro and not tags and not custom_vars:
         return {}
     return {
         "summary": summary,
         "description": description,
         "intro": intro,
         "tags": tags,
+        "custom_vars": custom_vars,
         # 分类建议（原样透传，合法性在上层按分类树校验）
         "cat_l1_id": data.get("cat_l1_id"),
         "cat_l2_id": data.get("cat_l2_id"),
@@ -2806,6 +2821,9 @@ async def ai_fill_skill_meta(skill_id: int, body: dict = Body(default=None),
         "review=人工评审点（写清哪类决策、哪种风险、什么条件下需要人工介入，不写「必要时人工确认」这类空话）。"
         "除 scope 外，steps/products/constraints/review 必须逐条列举：每条单独一行、以「1. 2. 3.」编号开头"
         "（JSON 字符串内用 \\n 换行），不要用分号把多条挤成一段\n"
+        "- custom_vars: 数组，列出技能运行前必须由用户提供的变量（从 SKILL.md 的环境变量表/示例命令里判断），"
+        "每项 {name: 大写变量名, desc: 不超过 40 字的填写说明, example: 格式或示例（可空）}；"
+        "平台注入变量（GRAPE_*/REPO_*/ACCOUNT/ISSUE_NUMBER 等）和脚本内部赋值不要列；没有则输出 []\n"
         f"- cat_l2_id: 从下面「子领域」清单里挑 1 个最贴合的数字 id；若无合适项填 0\n"
         f"- cat_l1_id: 所挑子领域所属领域的数字 id（cat_l2_id 为 0 时从领域清单挑 1 个）\n"
         f"- tags: 4-{SKILL_MAX_TAGS}个中文标签数组，每个不超过{MAX_TAG_LEN}字，不重复、不与 Agent 类型或分类名重名，"
