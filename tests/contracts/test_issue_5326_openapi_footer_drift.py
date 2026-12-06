@@ -122,3 +122,19 @@ def test_footer_commit_tree_version_matches_artifact():
         assert f'CONTRACT_VERSION = "{version}"' in shown.stdout, (
             f"{rel} 声明版本 {version}，但 footer {footer} 的树内版本不是它"
             f"（制品与出处提交不同代）")
+
+
+def test_all_artifact_footers_agree():
+    """三份契约制品必须同批生成 —— footer 代际不一致说明只重盖了其中一份。
+
+    第 5 轮实锤：`91bb90c1` 的 shell 副本 footer 仍指 `18a9da5619`，两份 baseline 换成
+    `b8eef628cd`；版本号相同，所以「版本常量一致」断言照样绿，发布对账却看到两次生成。
+    """
+    seen = {}
+    for rel, footer_key, _ in _ARTIFACT_VERSIONS:
+        footer = str(json.loads((_REPO / rel).read_text(encoding="utf-8")).get(footer_key) or "").strip()
+        assert footer, f"{rel} 缺 {footer_key}"
+        if footer == "unknown":      # 无 git 环境生成：不参与一致性比对
+            continue
+        seen[rel] = footer
+    assert len(set(seen.values())) <= 1, f"三份制品 footer 代际不一致：{seen}"
