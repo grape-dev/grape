@@ -1753,9 +1753,6 @@ def _run_git(args: list, token: str = "", timeout: int = 900, scheme: str = "",
         # 分支守卫既有降级路径（架构守护复审 Critical）。需要 fail-closed 的入口
         # （ensure_repo_base / cloud_worker）在外层显式失败，本层只降级为「放弃调用」。
         if not username and scheme == "basic_password" and repo_key:
-            from src.domains.runtime.vcs.clone_endpoint import (
-                CloneEndpointError as _CloneEndpointError,
-            )
             from src.domains.runtime.vcs.clone_endpoint import clone_username as _clone_username
 
             try:

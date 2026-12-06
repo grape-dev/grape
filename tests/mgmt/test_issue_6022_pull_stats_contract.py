@@ -500,3 +500,76 @@ def test_pull_get_backfill_failure_is_not_cached(monkeypatch, _client):
         body = _client.get(f"{BASE}/pulls/9").json()
         assert body["changed_files"] is None
     assert len(calls["files"]) == 2
+
+
+# ---------------- 复审 Required：缓存并发安全 / 读权限分桶 / 关闭语义 / 键归一
+def _use_chat(uid, username):
+    app.dependency_overrides[get_current_user_or_api_key] = lambda: {
+        "id": uid, "username": username, "auth_type": "session_token",
+        "agent_type": "chat", "user_id": uid, "session_key": "s1",
+        "repo_key": f"gitcode:{OWNER}/{REPO}",
+    }
+
+
+def test_stats_cache_key_buckets_by_read_scope_and_normalizes_case():
+    detail = {"head": {"sha": "abc"}}
+    bot = {"agent_type": "vod", "id": 0}
+    assert (gr._pull_stats_cache_key("O", "Repo", 1, "gitcode", detail, bot)
+            == gr._pull_stats_cache_key("o", "repo", 1, "gitcode", detail, bot)), \
+        "owner/repo 必须 lower() 归一，与 _issues_cache_key 同口径"
+    assert gr._pull_stats_cache_key("o", "r", 1, "gitcode", detail, bot).endswith(":bot")
+    u1 = gr._pull_stats_cache_key("o", "r", 1, "gitcode", detail,
+                                  {"agent_type": "chat", "id": 1, "username": "a"})
+    u2 = gr._pull_stats_cache_key("o", "r", 1, "gitcode", detail,
+                                  {"agent_type": "chat", "id": 2, "username": "b"})
+    assert u1 != u2 and u1.endswith(":chat:1:a")
+    assert gr._pull_stats_cache_key("o", "r", 1, "gitcode", {"head": {}}, bot) == "", \
+        "拿不到 head sha 不得缓存（否则可能拿别的版本的数字充数）"
+
+
+def test_backfill_cache_does_not_cross_chat_users(monkeypatch, _client):
+    """跨桶命中会跳过上游鉴权：chat 用户之间不得共用统计缓存。"""
+    _install_upstream(monkeypatch, pull={"number": 9, "head": {"sha": "abc"}},
+                      files_pages=[[_file("a.py", 1, 1)]])
+    calls = _install_upstream(monkeypatch, pull={"number": 9, "head": {"sha": "abc"}},
+                              files_pages=[[_file("a.py", 1, 1)]])
+    _use_chat(1, "alice")
+    assert _client.get(f"{BASE}/pulls/9").json()["changed_files"] == 1
+    _use_chat(2, "bob")
+    assert _client.get(f"{BASE}/pulls/9").json()["changed_files"] == 1
+    assert len(calls["files"]) == 2, "两个 chat 用户必须各打一次上游"
+    _use_chat(2, "bob")
+    _client.get(f"{BASE}/pulls/9")
+    assert len(calls["files"]) == 2, "同一 chat 用户第二次应命中"
+
+
+def test_cache_disabled_when_ttl_zero(monkeypatch, _client):
+    """TTL=0 是「关缓存」：读侧恒不命中，写侧也不得继续落条目。"""
+    monkeypatch.setenv("GRAPE_PULL_STATS_CACHE_TTL_S", "0")
+    calls = _install_upstream(monkeypatch, pull={"number": 9, "head": {"sha": "abc"}},
+                              files_pages=[[_file("a.py", 1, 1)]])
+    for _ in range(2):
+        assert _client.get(f"{BASE}/pulls/9").json()["changed_files"] == 1
+    assert len(calls["files"]) == 2
+    assert gr._PULL_STATS_CACHE == {}, "TTL=0 时不应写入任何缓存条目"
+
+
+def test_cache_read_write_is_thread_safe(monkeypatch):
+    """并发读写 + 淘汰压力下不得抛「dictionary changed size during iteration」。"""
+    import threading
+    monkeypatch.setattr(gr, "_PULL_STATS_CACHE_MAX", 4)
+    errors = []
+
+    def worker(i):
+        try:
+            for j in range(200):
+                key = f"k{(i * j) % 11}"
+                gr._pull_stats_cache_put(key, {"changed_files": 1, "additions": 1, "deletions": 0})
+                gr._pull_stats_cached(key)
+        except Exception as e:  # noqa: BLE001
+            errors.append(e)
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(8)]
+    [t.start() for t in threads]
+    [t.join() for t in threads]
+    assert not errors, f"并发读写抛错：{errors[:2]}"

@@ -4478,6 +4478,7 @@ _PULL_STAT_FIELDS = ("changed_files", "additions", "deletions")
 # 同一 head 的重复访问零上游开销；head 一变键即失效，无需额外失效逻辑。
 # TTL 只兜「上游内容被改而 head 未变」这类不该发生的情形，可用 env 关掉（设 0）。
 _PULL_STATS_CACHE: dict = {}          # key -> (stats, expires_at)
+_PULL_STATS_CACHE_LOCK = threading.Lock()   # get_pull 在线程池并发执行，读改写必须串行
 _PULL_STATS_CACHE_MAX = 256
 _PULL_STATS_CACHE_TTL_DEFAULT = 600.0
 
@@ -4644,41 +4645,65 @@ def _pull_stats_from_files(owner: str, repo: str, number: int | str, p: str, tok
             "deletions": _pull_file_stat_sum(files, "deletions")}
 
 
-def _pull_stats_cache_key(owner: str, repo: str, number, p: str, detail: dict) -> str:
-    """统计缓存键：以 PR **head sha** 定位——变更集只随 head 变，head 不变即同一答案。
+def _pull_stats_cache_key(owner: str, repo: str, number, p: str, detail: dict,
+                          user: dict | None = None) -> str:
+    """统计缓存键：`(provider, owner, repo, number, head sha, 读权限桶)`。
 
-    拿不到 head sha 时返回空串（不缓存）：宁可多打一次上游，也不拿别的版本的数字充数。
+    - **head sha** 定位版本：变更集只随 head 变，head 不变即同一答案；拿不到 head sha 时
+      返回空串（不缓存）——宁可多打一次上游，也不拿别的版本的数字充数；
+    - **读权限桶**沿用同文件 `_issues_cache_scope` 的既定口径（bot 单桶 / chat 一用户一桶）：
+      命中跨桶缓存会跳过上游鉴权，而 `pulls get` 的 files 拉取正是用调用方自己的 token；
+    - owner/repo 按 `_issues_cache_key` 口径 `lower()`，避免大小写差异生成两条键。
     """
     head = detail.get("head")
-    sha = str((head or {}).get("sha") if isinstance(head, dict) else "").strip()
-    return f"{p}:{owner}/{repo}#{number}@{sha}" if sha else ""
+    sha = str(((head or {}).get("sha") if isinstance(head, dict) else "") or "").strip()
+    if not sha or sha.lower() in ("none", "null"):
+        return ""
+    scope = _issues_cache_scope(user or {})
+    return (f"{p}:{(owner or '').lower()}/{(repo or '').lower()}#{number}"
+            f"@{sha}:{scope}")
 
 
 def _pull_stats_cached(key: str):
+    """读缓存（持锁：FastAPI 在同步线程池里并发执行 get_pull，读改写必须串行）。"""
     if not key:
         return None
-    hit = _PULL_STATS_CACHE.get(key)
-    if hit is None:
-        return None
-    stats, expires_at = hit
-    if expires_at < time.time():
-        _PULL_STATS_CACHE.pop(key, None)
-        return None
-    return dict(stats)
+    now = time.time()
+    with _PULL_STATS_CACHE_LOCK:
+        hit = _PULL_STATS_CACHE.get(key)
+        if hit is None:
+            return None
+        stats, expires_at = hit
+        if expires_at < now:
+            _PULL_STATS_CACHE.pop(key, None)
+            return None
+        return dict(stats)
 
 
 def _pull_stats_cache_put(key: str, stats: dict) -> None:
-    """写缓存（仅缓存**完整**答案：全 null 的降级结果不入缓存，避免把一次故障钉成 10 分钟）。"""
+    """写缓存（仅缓存**完整**答案：全 null 的降级结果不入缓存，避免把一次故障钉成 10 分钟）。
+
+    TTL<=0（运维显式关缓存）时**连写都不写**：读侧恒不命中已等于关闭，再写只会每 256 条
+    触发一次 O(n) 过期扫描，且让「关掉缓存」与内存里仍有条目的观感不符。
+    """
     if not key or any(stats.get(k) is None for k in _PULL_STAT_FIELDS):
         return
-    if len(_PULL_STATS_CACHE) >= _PULL_STATS_CACHE_MAX:
-        # 简单淘汰：先清过期项，仍超限就整体清空（统计缓存可再生，不值得维护 LRU 链表）
-        now = time.time()
-        for k in [k for k, (_, exp) in _PULL_STATS_CACHE.items() if exp < now]:
-            _PULL_STATS_CACHE.pop(k, None)
+    ttl = _pull_stats_cache_ttl()
+    if ttl <= 0:
+        return
+    with _PULL_STATS_CACHE_LOCK:
         if len(_PULL_STATS_CACHE) >= _PULL_STATS_CACHE_MAX:
-            _PULL_STATS_CACHE.clear()
-    _PULL_STATS_CACHE[key] = (dict(stats), time.time() + _pull_stats_cache_ttl())
+            # 简单淘汰：先清过期项，仍超限就整体清空（统计缓存可再生，不值得维护 LRU 链表）。
+            # 快照 `list(...)` 后再删除：直接对 `.items()` 推导 + pop 会在并发写时抛
+            # 「dictionary changed size during iteration」。
+            now = time.time()
+            for k in list(_PULL_STATS_CACHE):
+                exp = _PULL_STATS_CACHE.get(k, (None, 0.0))[1]
+                if exp < now:
+                    _PULL_STATS_CACHE.pop(k, None)
+            if len(_PULL_STATS_CACHE) >= _PULL_STATS_CACHE_MAX:
+                _PULL_STATS_CACHE.clear()
+        _PULL_STATS_CACHE[key] = (dict(stats), time.time() + ttl)
 
 
 def _backfill_pull_stats(detail: dict, owner: str, repo: str, number: int | str,
@@ -4687,13 +4712,13 @@ def _backfill_pull_stats(detail: dict, owner: str, repo: str, number: int | str,
 
     时延（复审待决策 A3/A4）：GitCode 恒不返回统计 ⇒ 每个 pulls get 都要多打一次上游，
     205 文件 PR 实测 p50 828ms / p95 887ms（≈1.38MB 体，纯解析仅 0.2ms）。故按
-    `(provider, repo, number, head sha)` 缓存完整结果：同一 head 的重复访问零上游开销，
-    head 一变键即失效（不需要额外失效逻辑）。
+    `(provider, repo, number, head sha, 读权限桶)` 缓存完整结果：同一 head 的重复访问零上游
+    开销，head 一变键即失效（不需要额外失效逻辑）。
     """
     missing = [k for k in _PULL_STAT_FIELDS if not _pull_stat_is_int(detail.get(k))]
     if not missing:
         return detail
-    key = _pull_stats_cache_key(owner, repo, number, p, detail)
+    key = _pull_stats_cache_key(owner, repo, number, p, detail, user)
     stats = _pull_stats_cached(key)
     if stats is None:
         try:
@@ -4702,7 +4727,10 @@ def _backfill_pull_stats(detail: dict, owner: str, repo: str, number: int | str,
             log.warning(f"pull stats backfill failed (degrade to null) {owner}/{repo}#{number}: {e}")
             stats = {k: None for k in _PULL_STAT_FIELDS}
         else:
-            _pull_stats_cache_put(key, stats)
+            try:
+                _pull_stats_cache_put(key, stats)
+            except Exception as e:  # noqa: BLE001 - 缓存写失败绝不影响详情主流程
+                log.warning(f"pull stats cache write failed {owner}/{repo}#{number}: {e}")
     return {**detail, **{k: stats.get(k) for k in missing}}
 
 
