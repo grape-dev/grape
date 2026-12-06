@@ -1732,6 +1732,10 @@ def _run_git(args: list, token: str = "", timeout: int = 900, scheme: str = "",
     scheme 由平台卡 clone_auth 决定（gitcode/github=x-access-token 现状，
     gitlab=oauth2，gitee=basic_password）；传 repo_key 时自动按卡解析 scheme 与 CA。
     """
+    from src.domains.runtime.vcs.clone_endpoint import (
+        CloneEndpointError as _CloneEndpointError,
+    )
+
     if token and not scheme:
         # 传输凭据必须与 clone 同源：gitee=basic_password（用户名=令牌账号）、
         # gitlab=oauth2、github/gitcode=x-access-token。缺 repo_key 才回落旧默认。
@@ -1743,11 +1747,24 @@ def _run_git(args: list, token: str = "", timeout: int = 900, scheme: str = "",
             provider = provider or _parse_rk_git(repo_key)[0]
             scheme = _clone_auth(provider) or scheme
         # Issue #6100：basic_password 需要用户名；已由 repo_base 派生传入时不再二次派生。
-        # 其它入口（内部 git 操作）走同一 token 派生入口，缓存命中零出网；失败显式抛出。
+        # 其它入口（内部 git 操作）走同一 token 派生入口，缓存命中零出网。
+        # 派生失败**不得**从这里逃逸：`_run_git` 的对外契约是「返回 CompletedProcess 或
+        # None」，126 个调用点里 84 个不在 try 内（AST 实测），异常会穿透工作区探测 /
+        # 分支守卫既有降级路径（架构守护复审 Critical）。需要 fail-closed 的入口
+        # （ensure_repo_base / cloud_worker）在外层显式失败，本层只降级为「放弃调用」。
         if not username and scheme == "basic_password" and repo_key:
+            from src.domains.runtime.vcs.clone_endpoint import (
+                CloneEndpointError as _CloneEndpointError,
+            )
             from src.domains.runtime.vcs.clone_endpoint import clone_username as _clone_username
 
-            username = _clone_username(provider, repo_key, token)
+            try:
+                username = _clone_username(provider, repo_key, token)
+            except _CloneEndpointError as e:
+                log.error(f"repogit git cred derive failed, git call skipped "
+                          f"repo_key={repo_key} provider={provider} "
+                          f"code={getattr(e, 'code', '') or '-'}: {e}")
+                return None
     if repo_key:
         # 无显式 scheme 时按卡补；CA 一律按卡取（显式传入优先）
         _card_scheme, _card_ca = _transport_config_for(repo_key)
@@ -1758,8 +1775,19 @@ def _run_git(args: list, token: str = "", timeout: int = 900, scheme: str = "",
     env["GIT_TERMINAL_PROMPT"] = "0"
     _pairs: list[tuple[str, str]] = []
     if token:
+        # Issue #6100 复审（架构守护）：派生失败必须在本层收敛为「放弃本次 git 调用」。
+        # `_run_git` 对外契约是「CompletedProcess 或 None」，126 个调用点里 84 个不在 try 内
+        # （AST 实测）——让 CloneEndpointError 逃逸会打断工作区探测 / 分支守卫的既有降级。
+        # fail-closed 只保留在 ensure_repo_base / cloud_worker 这类最外层入口。
+        try:
+            _auth_header = _basic_auth(token, scheme, provider, repo_key=repo_key, username=username)
+        except _CloneEndpointError as e:
+            log.error(f"repogit git cred derive failed, git call skipped "
+                      f"repo_key={repo_key} provider={provider} "
+                      f"code={getattr(e, 'code', '') or '-'}: {e}")
+            return None
         _pairs.append(("http.extraHeader",
-                       f"Authorization: Basic {_basic_auth(token, scheme, provider, repo_key=repo_key, username=username)}"))
+                       f"Authorization: Basic {_auth_header}"))
     if ca_bundle:
         _pairs.append(("http.sslCAInfo", str(ca_bundle)))
     # 传输安全：禁止 HTTP 重定向携带鉴权头到其他主机（默认 true 会跨主机转发）
@@ -1801,17 +1829,26 @@ GIT_FETCH_TIMEOUT = "GIT_FETCH_TIMEOUT"
 GIT_FETCH_NETWORK = "GIT_FETCH_NETWORK"
 # Issue #6100：认证失败分层。认证阶段失败必须给出凭据类稳定码（任务据此判 failed），
 # 不得被归成网络类后再与 worktree 冲突混在一起。
-CREDENTIAL_USERNAME_MISMATCH = "CREDENTIAL_USERNAME_MISMATCH"
-CREDENTIAL_TOKEN_REJECTED_UPSTREAM = "CREDENTIAL_TOKEN_REJECTED_UPSTREAM"
-CREDENTIAL_PERMISSION_DENIED = "CREDENTIAL_PERMISSION_DENIED"
+# 复审（坏味道 CS1-14）：码值单一来源 = `src.kernel.credential_errors.CredentialErrorCode`，
+# 此处只做**再导出**（repogit 的既有读者按模块常量取用），不再第二处维护字面量。
+from src.kernel.credential_errors import CredentialErrorCode as _CredentialErrorCode
+
+CREDENTIAL_USERNAME_MISMATCH = _CredentialErrorCode.CREDENTIAL_USERNAME_MISMATCH.value
+CREDENTIAL_TOKEN_REJECTED_UPSTREAM = _CredentialErrorCode.CREDENTIAL_TOKEN_REJECTED_UPSTREAM.value
+CREDENTIAL_PERMISSION_DENIED = _CredentialErrorCode.CREDENTIAL_PERMISSION_DENIED.value
 CLONE_USERNAME_UNRESOLVED = "clone_username_unresolved"
 
 #: 认证 stderr 判据（顺序敏感：先判「用户名与令牌不匹配」，再判 401/403）。
+#: 复审（坏味道 CS2-04）：只认**用户名**文案；`bad credentials` / `invalid credentials`
+#: 是令牌失效（401）的通用文案，归到 mismatch 会把"该换令牌"误导成"该改 bot_username"。
 _CRED_USERNAME_INVALID_RE = re.compile(
-    r"(the token username invalid|username invalid|invalid username|"
-    r"bad credentials|invalid credentials)", re.IGNORECASE)
+    r"(the token username invalid|token username invalid|"
+    r"username invalid|invalid username|"
+    r"invalid username or password|username or password invalid)",
+    re.IGNORECASE)
 _CRED_401_RE = re.compile(
     r"(returned error: 401|401 unauthorized|authentication failed|"
+    r"bad credentials|invalid credentials|"
     r"could not read (username|password)|the requested url returned error: 401)",
     re.IGNORECASE)
 _CRED_403_RE = re.compile(

@@ -145,3 +145,15 @@ def test_incomplete_scan_leaves_a_warning_signal(monkeypatch, caplog):
         files = merge_gate._pull_files_all_pages("o", "r", 7, "gitcode", "tok")
     assert len(files) == 2000
     assert any("pull files incomplete" in rec.message for rec in caplog.records)
+
+
+def test_files_enrich_warns_on_incomplete_scan(monkeypatch, caplog):
+    """CS3-01 复审：files_enrich 不得静默返回部分列表（与 merge_gate 同口径留痕）。"""
+    pages = [{"files": [{"filename": f"cap-{p}-{i}.py"} for i in range(100)]}
+             for p in range(1, 21)]
+    _install_upstream(monkeypatch, pages)
+    with caplog.at_level("WARNING"):
+        files = files_enrich.fetch_files_via_api(
+            "pr", {}, "gitcode:o/r", "tok", provider="gitcode", pr_number="7")
+    assert len(files) == 2000
+    assert any("pull files incomplete" in rec.message for rec in caplog.records)

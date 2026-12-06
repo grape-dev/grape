@@ -191,3 +191,46 @@ def test_cloud_worker_fails_closed_before_sandbox_with_credential_code():
     assert "refusing to create sandbox" in src
     # 旧的 prepare 线程内裸抛已移除（不回退成通用 runtime 文本）
     assert 'raise RuntimeError(\n                    f"clone username unresolved' not in src
+
+
+# ---------------- 复审：派生异常不得从内部 git 调用点逃逸（架构守护 Critical）
+def _raise_unresolved(*a, **k):
+    raise ce.CloneUsernameUnresolved("gitee", repo_key="gitee:acme/app",
+                                     reason="token_rejected")
+
+
+def test_run_git_degrades_to_none_when_username_derivation_fails(monkeypatch):
+    """_run_git 契约是「CompletedProcess 或 None」：派生失败 → None（不抛）。
+
+    126 个调用点里 84 个不在 try 内（AST 实测），异常逃逸会打断工作区探测/分支守卫的
+    既有降级路径（probed=False → 回退本地 ref 链）。
+    """
+    monkeypatch.setattr(ce, "clone_username", _raise_unresolved)
+    assert repogit._run_git(["version"], token="tk_dummy",
+                            repo_key="gitee:acme/app") is None
+
+
+def test_run_git_still_runs_when_username_derivation_succeeds(monkeypatch):
+    monkeypatch.setattr(ce, "clone_username", lambda p, rk="", t="": "token-owner")
+    r = repogit._run_git(["version"], token="tk_dummy", repo_key="gitee:acme/app")
+    assert r is not None and r.returncode == 0
+
+
+def test_basic_credentials_failure_classification():
+    """CS2-04 复审：只有「用户名」文案算 mismatch；令牌失效文案归 401 档。"""
+
+    class _R:
+        returncode = 128
+        stderr = ""
+        stdout = ""
+
+    def _code(text):
+        r = _R()
+        r.stderr = text
+        return repogit.classify_repo_base_error(r)
+
+    assert _code("remote: [session-1] The token username invalid") == repogit.CREDENTIAL_USERNAME_MISMATCH
+    assert _code("fatal: Authentication failed for 'https://gitee.com/x/y.git/'") == \
+        repogit.CREDENTIAL_TOKEN_REJECTED_UPSTREAM
+    assert _code("remote: Invalid credentials") == repogit.CREDENTIAL_TOKEN_REJECTED_UPSTREAM
+    assert _code("The requested URL returned error: 403") == repogit.CREDENTIAL_PERMISSION_DENIED
