@@ -5276,6 +5276,14 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
         # Issue #476：源事件 seq（触发本次交办的调用方事件；无 session 时为 0）。
 # Issue #1948 / #1973：已在派发门禁前解析，复用同一值，保证门禁排除与落库引用一致。
         _a2a_payload = _attach_skipped_nodes(_copy_redispatch_markers({"repository": repository, "account": account, "issue_number": issue_number, "pr_number": pr_number, "context": context[:500], "source_seq": _source_seq, "is_subtask_mode": _is_subtask_mode, "parent_issue": _parent_issue, "carried_context": carried_context if (target_scene_id or carried_context) else {}, "engine_config": engine_config if (target_scene_id or engine_config) else None, "ref_seq": _a2a_ref_seq, "ref_seq_scope": _ref_seq_scope, "source_seq_scope": _source_seq_scope, "idempotency_key": _idem_key, "fingerprint": _fingerprint, "dispatch_fingerprint": _dispatch_fp}, payload), _skipped_nodes)
+        # Issue #6104 复审：qa 复审分流信号（platform_skill / diff 文件清单）此前被
+        # 白名单丢弃 → A2A 触发路径恒判 unknown。仅透传显式字段，不落任意 payload 键。
+        _sig_ps = payload.get("platform_skill")
+        if _sig_ps is not None:
+            _a2a_payload["platform_skill"] = _sig_ps
+        _sig_files = payload.get("_pr_diff_files")
+        if isinstance(_sig_files, list) and _sig_files:
+            _a2a_payload["_pr_diff_files"] = [str(_f) for _f in _sig_files if _f]
         # Issue #4429：请求级 STRICT 覆盖落库（重派/接管读快照时仍可还原）。
         if _ws_strict is not None:
             _a2a_payload["workspace_strict"] = _ws_strict

@@ -25,6 +25,13 @@
 4. **信号缺失保守**：没有 `platform_skill` 也没有 diff 文件清单 → unknown → 保持原
    绑定，不把技能类 PR 误送通用流程。
 5. **fail-open**：分流模块异常只告警并沿用原绑定，不阻断派发。
+6. **信号可用性（复审整改）**：A2A 落库 payload 不透传任意键 → 在纯函数层解析
+   `context` 里的 `platform_skill=true|false`；A2A / 重派无预取 diff 清单 →
+   qa 入队唯一口按 PR 号 best-effort 补取 `pulls files` 回填 `_pr_diff_files`；
+   显式 `platform_skill` / `_pr_diff_files` 透传落库。审计落库只在 target 非
+   unknown（显式声明或已改绑）时写，避免 unknown 热路径每轮多一次 DB 写。
+7. **skill 目录探测收紧**：只认仓库根 `skills/` 与任意位置 `.grape/skills/`，
+   `docs/skills/...` 等嵌套同名目录不再误判为 skill 产物。
 
 ## 风险与缓解
 

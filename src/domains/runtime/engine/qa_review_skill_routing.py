@@ -23,6 +23,8 @@
 """
 from __future__ import annotations
 
+import re
+
 #: 需要按产物类型分流的 skill 合规检查器技能名（官方 / 历史别名）。
 SKILL_VALIDATOR_SKILLS = frozenset({
     "grape-skill-validator",
@@ -50,8 +52,18 @@ REASON_ROUTED = "routed_to_generic"
 _TRUE_VALUES = frozenset({"true", "1", "yes", "on"})
 _FALSE_VALUES = frozenset({"false", "0", "no", "off"})
 
+#: A2A ``context`` 文本里的 ``platform_skill=true/false`` 声明（Issue #6104 复审）：
+#: A2A 落库 payload 只透传白名单键，显式声明常只出现在自然语言 context，
+#: 故在纯函数信号提取层兜底解析，避免 A2A 触发路径恒判 unknown。
+_CONTEXT_PLATFORM_SKILL_RE = re.compile(
+    r"platform_skill\s*[=:]\s*[\"']?(true|false|1|0|yes|no|on|off)\b",
+    re.IGNORECASE)
+
 _SKILL_FILE_BASENAME = "skill.md"
-_SKILL_DIR_MARKERS = ("/.grape/skills/", "skills/")
+#: skill 目录只认仓库根 ``skills/`` 或 ``.grape/skills/``，避免 ``docs/skills/x``
+#: 之类被误当 skill 产物（Issue #6104 复审：子串探测偏宽）。
+_SKILL_ROOT_PREFIX = "/skills/"
+_SKILL_GLOBAL_MARKER = "/.grape/skills/"
 _SKILL_SUBDIR_MARKERS = ("/references/", "/scripts/", "/templates/", "/agents/")
 
 
@@ -87,8 +99,10 @@ def is_skill_artifact_path(path) -> bool:
     if basename == _SKILL_FILE_BASENAME:
         return True
     lowered = normalized.lower()
-    in_skill_dir = any(marker in lowered for marker in _SKILL_DIR_MARKERS)
-    if not in_skill_dir:
+    # 仅仓库根 skills/ 或任意位置的 .grape/skills/ 认作 skill 目录；
+    # docs/skills/... 等嵌套同名目录不算（避免误判为 skill 产物）。
+    if not (lowered.startswith(_SKILL_ROOT_PREFIX)
+            or _SKILL_GLOBAL_MARKER in lowered):
         return False
     return any(marker in lowered for marker in _SKILL_SUBDIR_MARKERS)
 
@@ -171,13 +185,35 @@ def _append_path(path, paths: list) -> None:
         paths.append(text)
 
 
+def _platform_skill_from_context(context) -> bool | None:
+    """从 A2A ``context`` 文本提取 ``platform_skill=true|false`` 显式声明。
+
+    只认显式键值写法（``platform_skill=false`` / ``platform_skill: true``），
+    不做语义猜测；未命中返回 ``None``。
+    """
+    if not context:
+        return None
+    match = _CONTEXT_PLATFORM_SKILL_RE.search(str(context))
+    if not match:
+        return None
+    text = match.group(1).lower()
+    if text in _TRUE_VALUES:
+        return True
+    if text in _FALSE_VALUES:
+        return False
+    return None
+
+
 def extract_review_signals(evt) -> dict:
     """从事件对象提取 ``platform_skill`` 与变更文件清单。
 
     信号来源（按优先级，均为可选）：
-    - ``platform_skill``：evt 顶层 / payload 顶层 / payload.spec / payload.requirement；
-    - changed files：``evt["_pr_diff_files"]`` / ``payload.files``（normalize_files
-      结构或字符串列表）/ ``payload.changed_files``（含元素为 dict 的兼容形态）。
+    - ``platform_skill``：evt 顶层 / payload 顶层 / payload.spec|requirement|spec_info；
+      最后兜底解析 payload.context 文本里的 ``platform_skill=true|false`` 声明
+      （A2A 落库 payload 不透传任意键，显式声明常只存在于 context）；
+    - changed files：``evt["_pr_diff_files"]`` / ``payload._pr_diff_files`` /
+      ``payload.files``（normalize_files 结构或字符串列表）/ ``payload.changed_files``
+      （含元素为 dict 的兼容形态）。
 
     返回 ``{platform_skill, changed_files}``；无文件信号时 ``changed_files=None``。
     """
@@ -195,10 +231,16 @@ def extract_review_signals(evt) -> dict:
             if isinstance(block, dict) and block.get("platform_skill") is not None:
                 platform = block.get("platform_skill")
                 break
+    if platform is None:
+        platform = _platform_skill_from_context(payload.get("context"))
 
     paths: list = []
     for item in evt.get("_pr_diff_files") or []:
         _append_path(item, paths)
+    _payload_diff = payload.get("_pr_diff_files")
+    if isinstance(_payload_diff, list):
+        for item in _payload_diff:
+            _append_path(item, paths)
 
     payload_files = payload.get("files")
     if isinstance(payload_files, dict):

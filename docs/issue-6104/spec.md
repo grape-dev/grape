@@ -48,13 +48,13 @@ validator 对应 runbook。
 
 ## Acceptance Criteria
 
-- [ ] `platform_skill=false` 或产物非 skill 文件时，qa 复审绑定 `qa` 而非
+- [x] `platform_skill=false` 或产物非 skill 文件时，qa 复审绑定 `qa` 而非
       `grape-skill-validator`，且 skill_id 归零。
-- [ ] 技能类 PR（`platform_skill=true` 或含 skill 产物）绑定不变。
-- [ ] 无 `scripts/run-checks.sh` 或 `platform_skill=false` 时 validator 走明确降级
+- [x] 技能类 PR（`platform_skill=true` 或含 skill 产物）绑定不变。
+- [x] 无 `scripts/run-checks.sh` 或 `platform_skill=false` 时 validator 走明确降级
       分支，不再 rc=127 中断，并记录等效机器验证口径。
-- [ ] 分流判据与降级口径写入 qa / validator runbook。
-- [ ] 现有测试通过，新增分流 / 降级用例覆盖。
+- [x] 分流判据与降级口径写入 qa / validator runbook。
+- [x] 现有测试通过，新增分流 / 降级用例覆盖。
 
 ## Test Plan
 

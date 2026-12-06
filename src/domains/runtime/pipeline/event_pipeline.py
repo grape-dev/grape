@@ -6522,6 +6522,46 @@ def _coding_target_repo_gate(repo_key, issue_id, scene_id=""):
     return evaluate_coding_target_dispatch(
         repo_key, issue_id, (ctx or {}).get("scene_id") or "", spec, None, ctx)
 
+def _ensure_qa_review_diff_files(evt, repo_key) -> bool:
+    """Issue #6104 复审：qa 入队前补取 PR 变更文件清单（A2A / 重派路径无预取）。
+
+    ``note_hook_pr`` 事件构建期已预取 ``_pr_diff_files``；A2A / redispatch 从 DB
+    载入的 payload 不含文件清单 → 产物兜底信号缺失、分流恒判 unknown。此处按
+    PR 号 best-effort 拉取一次并回填 evt，失败 fail-open（不阻断派发）。
+    """
+    if not isinstance(evt, dict):
+        return False
+    if any(p for p in (evt.get("_pr_diff_files") or [])):
+        return True
+    pr_num = _pr_num_for_evt(evt)
+    if not pr_num:
+        return False
+    try:
+        from src.domains.runtime.vcs.event_types import normalize_files
+        from src.domains.runtime.vcs.files_enrich import fetch_files_via_api
+        token = _get_repo_api_token(repo_key)
+        if not token:
+            return False
+        payload = _as_payload_dict(evt.get("payload") or {})
+        raw = fetch_files_via_api(evt.get("source") or "", payload, repo_key, token,
+                                  pr_number=pr_num)
+        files = normalize_files(raw)
+        paths: list = []
+        for bucket in ("added", "modified", "deleted"):
+            for item in files.get(bucket) or []:
+                _p = item.get("path") if isinstance(item, dict) else item
+                if _p and _p not in paths:
+                    paths.append(_p)
+        if paths:
+            evt["_pr_diff_files"] = paths
+            log.info(f"Pipeline: qa review diff files backfilled PR #{pr_num} "
+                     f"({len(paths)} files, repo={repo_key})")
+            return True
+    except Exception as e:  # noqa: BLE001 - 补取失败不阻断派发
+        log.warning(f"Pipeline: qa review diff files backfill failed "
+                    f"(repo={repo_key}): {e}")
+    return False
+
 
 def _apply_qa_review_skill_routing(repo_key, seq, agent_type, skill_name,
                                    skill_id, skill_path, evt):
@@ -6538,9 +6578,13 @@ def _apply_qa_review_skill_routing(repo_key, seq, agent_type, skill_name,
         return skill_name, skill_id, skill_path
     try:
         from src.domains.runtime.engine.qa_review_skill_routing import (
-            extract_review_signals, route_qa_review_skill,
+            TARGET_UNKNOWN, extract_review_signals, route_qa_review_skill,
         )
         signals = extract_review_signals(evt)
+        # A2A / 重派等路径事件 payload 不含 diff 清单：补取一次再判，避免恒 unknown。
+        if signals.get("platform_skill") is None and not signals.get("changed_files"):
+            if _ensure_qa_review_diff_files(evt, repo_key):
+                signals = extract_review_signals(evt)
         decision = route_qa_review_skill(
             skill_name,
             platform_skill=signals.get("platform_skill"),
@@ -6557,7 +6601,10 @@ def _apply_qa_review_skill_routing(repo_key, seq, agent_type, skill_name,
             _payload = evt.get("payload")
             if isinstance(_payload, dict):
                 _payload["qa_skill_route"] = _route_record
-        if seq:
+        # 审计落库只在有实质判定（显式 target / 已改绑）时写，避免 unknown 热路径
+        # 每轮多一次 DB 写（Issue #6104 复审：审计留痕写放大）。
+        if seq and (decision.get("routed")
+                    or (decision.get("target") or "") != TARGET_UNKNOWN):
             try:
                 from src.domains.runtime.event_store import merge_event_payload
                 merge_event_payload(seq, {"qa_skill_route": _route_record})

@@ -165,3 +165,84 @@ class TestApplyAtEnqueue:
         assert _apply_qa_review_skill_routing(
             "gitcode:owner/repo", 0, "coding", VALIDATOR, 2789,
             "path", evt) == (VALIDATOR, 2789, "path")
+
+class TestReviewSignalContext:
+    def test_context_platform_skill_false_parsed(self):
+        signals = extract_review_signals(
+            {"payload": {"context": "请复审该 PR（platform_skill=false，纯文档）"}})
+        assert signals["platform_skill"] is False
+
+    def test_context_platform_skill_true_parsed(self):
+        signals = extract_review_signals(
+            {"payload": {"context": "platform_skill: true\n本 PR 修改 skill"}})
+        assert signals["platform_skill"] is True
+
+    def test_context_without_declaration_is_none(self):
+        signals = extract_review_signals(
+            {"payload": {"context": "普通 PR 复审请求"}})
+        assert signals["platform_skill"] is None
+
+    def test_payload_pr_diff_files_consumed(self):
+        signals = extract_review_signals(
+            {"payload": {"_pr_diff_files": ["README.md", "docs/a.md"]}})
+        assert signals["changed_files"] == ["README.md", "docs/a.md"]
+
+    def test_nested_docs_skills_dir_not_skill(self):
+        assert not is_skill_artifact_path("docs/skills/demo/scripts/check.py")
+        assert is_skill_artifact_path("skills/demo/scripts/check.py")
+
+
+class TestEnqueueSignalFallback:
+    def test_backfill_diff_files_for_a2a(self, monkeypatch):
+        from src.domains.runtime.pipeline import event_pipeline as ep
+
+        monkeypatch.setattr(ep, "_get_repo_api_token", lambda repo_key: "tk")
+        called = {}
+
+        def _fake_fetch(source, payload, repo_key, token, provider="", pr_number=""):
+            called["pr_number"] = pr_number
+            return [{"path": "README.md", "status": "modified"}]
+
+        import src.domains.runtime.vcs.files_enrich as fe
+        monkeypatch.setattr(fe, "fetch_files_via_api", _fake_fetch)
+
+        evt = {"type": "a2a_event", "payload": {"pr_number": 3069}}
+        ok = ep._ensure_qa_review_diff_files(evt, "gitcode:owner/repo")
+        assert ok is True
+        assert called["pr_number"] == "3069"
+        assert evt["_pr_diff_files"] == ["README.md"]
+
+    def test_backfill_skipped_without_pr_number(self):
+        from src.domains.runtime.pipeline import event_pipeline as ep
+        evt = {"payload": {}}
+        assert ep._ensure_qa_review_diff_files(evt, "gitcode:owner/repo") is False
+
+
+class TestAuditWriteGating:
+    def test_unknown_target_skips_db_write(self, monkeypatch):
+        from src.domains.runtime.pipeline import event_pipeline as ep
+        import src.domains.runtime.event_store as store
+
+        calls = []
+        monkeypatch.setattr(store, "merge_event_payload",
+                            lambda seq, payload: calls.append((seq, payload)))
+
+        evt = {"payload": {}}
+        ep._apply_qa_review_skill_routing(
+            "gitcode:owner/repo", 12345, "qa", VALIDATOR, 2789, "path", evt)
+        assert calls == []
+
+    def test_routed_target_writes_audit(self, monkeypatch):
+        from src.domains.runtime.pipeline import event_pipeline as ep
+        import src.domains.runtime.event_store as store
+
+        calls = []
+        monkeypatch.setattr(store, "merge_event_payload",
+                            lambda seq, payload: calls.append((seq, payload)))
+
+        evt = {"payload": {"platform_skill": False}}
+        ep._apply_qa_review_skill_routing(
+            "gitcode:owner/repo", 12345, "qa", VALIDATOR, 2789, "path", evt)
+        assert len(calls) == 1
+        assert calls[0][0] == 12345
+        assert calls[0][1]["qa_skill_route"]["routed"] is True
