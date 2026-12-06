@@ -270,6 +270,15 @@ jobs:
                             tests/runtime/test_issue_2793_no_progress.py \
                             tests/runtime/test_issue_3772_no_progress_scan.py \
                             tests/runtime/test_ghost_running_started_at.py
+      - name: Effective-progress no-progress judge regression (issue #5222)
+        # Issue #5222（REQ-D15 告警 F2）：本单新增套件此前只在本地跑过——本 job 是逐文件
+        # 白名单、无目录级兜底，5 个 workflow 对 5222 零命中，于是「三态判据
+        # （progress / reasoning_idle / stalled）」「reasoning 豁免上限与 env 下限」
+        # 「四类时间戳采集」「任务侧双向回归（持续 reasoning 不重派 / 真静默仍重派）」
+        # 「seq=151404 轨迹回放」「事件侧与任务侧同一把尺子」被改坏都不会变红。
+        # 与 PR 描述「测试」段同一命令（27 例），PR 上可直接复算用例数。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_5222_progress_signal.py
       - name: Worktree build failure regression (issue #3923)
         # Issue #3923 复审：建树失败必须阻断（凭据归因不可用时透传 git 原文），
         # 这条不变量此前只在本机跑，CI 里无覆盖。纳入本 job 后 PR 上可直接复算。

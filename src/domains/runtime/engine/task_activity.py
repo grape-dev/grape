@@ -172,6 +172,72 @@ def has_no_recent_activity(cursor, task_id, window_seconds: int,
     return not has_recent_activity(cursor, task_id, window_seconds, now_epoch=now_epoch)
 
 
+# ── Issue #5222：有效进展（工具心跳 / 消息产出）时间戳读取 ───────────────────
+
+#: 每类时间戳最多回看的行数：单类 LIMIT 1 会被一条时间不可解析的行打成 None，
+#: 多取几行让解析失败的脏行不至于抹掉真实进展（同类消息在窗口内本就很少）。
+#: B2 数值登记（docs/issue-5222/plan.md §2.2.1）：20 = 窗内单类消息量上界（工具类
+#: 实际个位数）+ 脏行容错余量；再大会无谓拉长 sweeper 的 db_lock 临界区扫描。
+_PROGRESS_PROBE_ROWS = 20
+
+
+def _latest_epoch_of(cursor, task_id, types=None) -> float | None:
+    """该任务 `types` 类消息里最新一条可解析的 created_at（epoch 秒）。
+
+    `types=None` 表示不限类型（= 全部执行流事件）。SQL 只按 task_id（索引列）+ type 过滤，
+    不对 created_at 施函数运算（同 #1495 约定）；类型分类集合由 `liveness` 单点提供。
+    """
+    try:
+        if types:
+            _types = tuple(types)
+            _ph = ",".join("?" * len(_types))
+            cursor.execute(
+                f"SELECT created_at FROM task_messages WHERE task_id=? AND type IN ({_ph}) "
+                "ORDER BY id DESC LIMIT ?", (task_id, *_types, _PROGRESS_PROBE_ROWS))
+        else:
+            cursor.execute(
+                "SELECT created_at FROM task_messages WHERE task_id=? "
+                "ORDER BY id DESC LIMIT ?", (task_id, _PROGRESS_PROBE_ROWS))
+        rows = cursor.fetchall()
+    except Exception:
+        return None
+    for (created_at,) in rows or []:
+        _e = epoch_of(created_at)
+        if _e is not None:
+            return _e
+    return None
+
+
+def progress_timestamps(cursor, task_id, tool_types=None, progress_types=None,
+                        reasoning_types=None) -> dict:
+    """Issue #5222：四类时间戳（epoch 秒，None = 从未观测到）。
+
+    返回键与 `liveness.classify_progress()` 的入参同名，调用方直接展开传入：
+
+        {"last_activity_at", "last_tool_call_at", "last_reasoning_at",
+         "last_effective_progress_at"}
+
+    - `last_activity_at`：任何执行流事件（含 reasoning/step_start）→ 「reasoning 空转」诊断信号；
+    - `last_tool_call_at`：tool_use / tool_result / tool_finish → 工具心跳；
+    - `last_reasoning_at`：reasoning → 推理是否还在输出；
+    - `last_effective_progress_at`：工具调用 + 消息产出（**不含** reasoning / step_*）。
+
+    类型集合缺省取 `liveness` 的常量（单一来源，禁止调用方各写一份）。调用方必须持有
+    db_lock；四次索引查询、纯读，无网络/磁盘额外交互。异常返回全 None（调用方按
+    「无进展数据」保守处理，与 #1495 的取舍一致）。
+    """
+    from src.domains.runtime.engine import liveness
+    return {
+        "last_activity_at": _latest_epoch_of(cursor, task_id),
+        "last_tool_call_at": _latest_epoch_of(
+            cursor, task_id, tool_types or liveness.TOOL_CALL_EVENT_TYPES),
+        "last_reasoning_at": _latest_epoch_of(
+            cursor, task_id, reasoning_types or liveness.REASONING_EVENT_TYPES),
+        "last_effective_progress_at": _latest_epoch_of(
+            cursor, task_id, progress_types or liveness.EFFECTIVE_PROGRESS_EVENT_TYPES),
+    }
+
+
 def _tool_input_fingerprint(tool, input_json) -> str:
     """tool+input → 稳定指纹。
 

@@ -1,0 +1,102 @@
+# 运维口径：无进展（NO_PROGRESS_*）判据与阈值
+
+> 适用：`runtime` 域 sweeper（任务侧 `_sweep_no_progress_tasks`、事件侧
+> `sweep_stuck_events_once`）与 worker 侧 `[progress]` 诊断日志。
+> 代码唯一来源：`src/domains/runtime/engine/liveness.py`。
+
+## 1. 判据：看「最后有效进展」，不看「最后活动」
+
+| 指标 | 事件类型 | 用途 |
+|------|---------|------|
+| `last_activity_at` | 任意（含 `reasoning`、`step_start`、`step_finish`） | 仅诊断：说明「引擎还在动」 |
+| `last_tool_call_at` | `tool_use` / `tool_result` / `tool_finish` | 工具心跳是否还在 |
+| `last_effective_progress_at` | 工具心跳 + `text`（消息产出） | **判死依据** |
+| `last_reasoning_at` | `reasoning` | 推理是否还在输出（豁免判定） |
+
+`reasoning`、`step_start`、`step_finish` **不计入**有效进展——否则「一直思考/一直转圈」
+会被当成进展，判据失效。
+
+## 2. 三态结论（`progress_verdict`）
+
+| verdict | 条件 | sweeper 行为 |
+|---------|------|-------------|
+| `progress` | 有效进展年龄 < 阈值 | 不动作（并发指纹判据照常） |
+| `reasoning_idle` | 有效进展超阈值，但 reasoning 仍在窗内输出且在豁免上限内 | 只写一次 `NO_PROGRESS_REASONING_IDLE` 诊断，**不重派、不收口** |
+| `stalled` | 其余 | 走重派/收口：未达上限 → `NO_PROGRESS_REQUEUE`；达上限 → `NO_PROGRESS_EXHAUSTED` + `NO_PROGRESS_FAILED` |
+
+`stalled` 的细分原因写在 `stall_kind`：
+
+| `stall_kind` | 含义 | 典型排查方向 |
+|--------------|------|-------------|
+| `stream_silent` | 连执行流都没有（reasoning 也超窗） | 模型流中断、ACP 子进程挂起、worker 上报停滞 |
+| `reasoning_idle_exhausted` | reasoning 一直输出但无任何工具调用/产出，超豁免上限 | 模型空转（提示词/上下文问题、重复推理） |
+| `engine_heartbeat_without_progress` | 有 step_start/step_finish 心跳但无进展 | 引擎空转循环、工具调用被权限拦截 |
+| `no_progress_data` | 完全没有可解析执行流 | 数据缺失/落库异常（保守判死） |
+
+## 3. 与 #4902 心跳判据的组合关系（单一判据源，禁止两套并行口径）
+
+本单 rebase 到 dev-zj 时，基线已在同一文件 `liveness.py` 落地 Issue #4902 的
+`stall_verdict`（心跳 `heartbeat_missing` + 无进展 `no_progress`，600s 策略上界），并被
+`scheduler._task_stall_verdict` 与 `_sweep_no_progress_tasks` 消费。收敛结果如下——
+**没有两套无主从关系的无进展判据**：
+
+| 判据 | 入口 | 阈值来源 | 说明 |
+|------|------|---------|------|
+| 心跳缺失 `heartbeat_missing` | `liveness.stall_verdict` | `heartbeat_stall_window_seconds()`（env `LIVENESS_HEARTBEAT_STALL_SECONDS`，默认 600s） | 仅远端任务采信 `agent_runtimes.last_seen_at`；direct/降级按 unknown |
+| 无进展 `no_progress` | `liveness.classify_progress`（**唯一实现**） | 任务侧：该任务生效的 `no_progress_timeout_sec`（被 `timeout_policy.stale_window` 只收紧不放宽）；事件侧：`progress_stall_window_seconds()`（env `LIVENESS_PROGRESS_STALL_SECONDS`，默认 600s） | 工具调用 + 消息产出；reasoning 有界豁免 |
+
+组合方式（`stall_verdict` 内部转调 `classify_progress`，不再自己比较时间戳）：
+
+- 二者**并列（OR）**：心跳缺失独立成立，不会因为进展判据说「有进展」而被豁免；
+- `reasoning_idle` **只豁免进展判据**、不豁免心跳判据——远端进程都不上报了，推理再热闹
+  也不代表任务活着；
+- 任务侧（`scheduler._sweep_no_progress_tasks`）与事件侧（`cleanup._pending_self_report_live_seqs`）
+  调**同一个** `classify_progress`，差异只在阈值来源（任务有 per-task 配置链，事件只有全局窗），
+  该差异已在上表显式声明；
+- `scheduler._task_stall_verdict` 只产出**诊断/legacy 兼容**结论（`stall_reason`、
+  `heartbeat_age`、`#5165` 兼容窗口判定），进展窗固定取全局 `progress_stall_window_seconds()`；
+  权威判死结论由 sweeper 按任务生效阈值直接调 `classify_progress`——两处窗口不同不会分叉，
+  因为只有后者能触发重派/收口；
+- `#5165` 的结构化心跳（`task_messages.type='heartbeat'`）是**进程存活**信号，不是进展；
+  最近心跳在 `stale_window` 内时不回炉（双轨 AND），与上面的运行时心跳判据是两回事。
+
+## 4. 阈值与配置
+
+| 配置 | 默认 | 作用 |
+|------|------|------|
+| `RUNTIME_NO_PROGRESS_TIMEOUT` / 配置链 `no_progress_timeout_sec` | 600s | 有效进展窗口（per-skill / per-repo / 任务 env 可覆盖） |
+| `LIVENESS_PROGRESS_STALL_SECONDS` | 600s | 进展窗缺省值；事件侧（pending_self_report 豁免）也用它 |
+| `LIVENESS_HEARTBEAT_STALL_SECONDS` | 600s | 心跳缺失窗（仅远端任务） |
+| `PENDING_STREAM_ACTIVE_WINDOW_SECONDS` | 600s | 仅「执行流活跃窗」（`stream_active`）判定，**不再单独决定判死** |
+| `NO_PROGRESS_REASONING_EXEMPTION_MAX_SECONDS` | `阈值 × 3`（600s 阈值 → 1800s） | reasoning 豁免上限；低于阈值时按阈值取（等于关闭豁免） |
+| `RUNTIME_NO_PROGRESS_RETRIES` / `no_progress_retries` | 1 | 重派上限；0 = 命中即收口 failed |
+| `RUNTIME_NO_PROGRESS_ENABLED` / `no_progress_enabled` | true | 总开关；false = 只诊断不动任务 |
+
+> 600s 对推理型引擎的口径：**reasoning 不额外延长判死窗口**，只提供有界豁免（默认 1800s）。
+> 需要为长推理场景放宽时，优先调 `no_progress_timeout_sec`（per-skill 更精确），
+> 其次调 `NO_PROGRESS_REASONING_EXEMPTION_MAX_SECONDS`；不要把某一侧单独写死数字——
+> 任务侧与事件侧会立刻分叉（#1071 教训）。
+
+## 5. 排障：如何区分「模型流中断」与「上报链路停滞」
+
+1. 看 `task_errors` 里最近一次 `NO_PROGRESS_*` 条目的四类时间戳：
+   - `last_tool_call_sec = null` 且 `last_reasoning_sec` ≈ `last_activity_sec` ⇒ 全程无工具调用，
+     问题在模型/引擎流侧，不在工具执行；
+   - `last_tool_call_sec` 有值但很大 ⇒ 卡在某个工具调用（对应 `engine_heartbeat_without_progress`
+     或 `stream_silent`）。
+2. 同任务 worker 日志（journalctl）搜 `[progress]`：
+   - 有 `verdict=reasoning_idle|stalled` 行、但服务端 `task_messages` 同期空白 ⇒ **上报链路停滞**；
+   - worker 侧同样没有任何事件 ⇒ **引擎/模型流中断**（`seq=151404` 属此类）。
+3. 事件侧：`pending_self_report` 任务只在 reasoning 持续输出时短暂豁免（上限同 §4），
+   超上限事件可正常回收，不会长期滞留。
+
+## 6. 回放参照（seq=151404）
+
+| 观察点 | 值 |
+|--------|----|
+| `started_at` | 2026-12-01T06:45:26Z |
+| 最后 reasoning | 06:49:01Z（起跑后 215s） |
+| 判死时刻 | 06:59:17Z（`silent_sec=831`） |
+| 复查结论 | `progress_verdict=stalled`、`stall_kind=stream_silent`、`last_tool_call_sec=null`
+⇒ 模型流中断；调整后结论仍是重派（真静默不豁免），但诊断可自解释；若同一轨迹的 reasoning
+持续到判死时刻，则按 `reasoning_idle` 只诊断、不重派（本单要修的误判形态）。
