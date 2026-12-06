@@ -6523,6 +6523,58 @@ def _coding_target_repo_gate(repo_key, issue_id, scene_id=""):
         repo_key, issue_id, (ctx or {}).get("scene_id") or "", spec, None, ctx)
 
 
+def _apply_qa_review_skill_routing(repo_key, seq, agent_type, skill_name,
+                                   skill_id, skill_path, evt):
+    """Issue #6104：QA 复审技能按被审对象类型分流（唯一入队口统一生效）。
+
+    非技能产物（``platform_skill=false`` 或 diff 无 skill 产物）且当前绑定为
+    skill 检查器（``grape-skill-validator`` 等）时改绑通用 PR-review 技能；
+    技能类目标与信号缺失保持原绑定（技能校验语义不变）。分流命中时把
+    ``skill_id`` 归零，避免场景节点权威 skill_id 又把检查器绑回来。
+
+    返回 ``(skill_name, skill_id, skill_path)``；失败 fail-open 返回原值。
+    """
+    if str(agent_type or "").strip().lower() != "qa":
+        return skill_name, skill_id, skill_path
+    try:
+        from src.domains.runtime.engine.qa_review_skill_routing import (
+            extract_review_signals, route_qa_review_skill,
+        )
+        signals = extract_review_signals(evt)
+        decision = route_qa_review_skill(
+            skill_name,
+            platform_skill=signals.get("platform_skill"),
+            changed_files=signals.get("changed_files"),
+        )
+        _route_record = {
+            "target": decision.get("target") or "",
+            "reason": decision.get("reason") or "",
+            "configured_skill": decision.get("configured_skill") or "",
+            "bound_skill": decision.get("skill_name") or "",
+            "routed": bool(decision.get("routed")),
+        }
+        if isinstance(evt, dict):
+            _payload = evt.get("payload")
+            if isinstance(_payload, dict):
+                _payload["qa_skill_route"] = _route_record
+        if seq:
+            try:
+                from src.domains.runtime.event_store import merge_event_payload
+                merge_event_payload(seq, {"qa_skill_route": _route_record})
+            except Exception as _mp_e:  # noqa: BLE001 - 审计留痕失败不阻断派发
+                log.warning(f"Pipeline: qa skill route audit skipped seq={seq}: {_mp_e}")
+        if decision.get("routed"):
+            log.info(f"Pipeline: qa review skill routed to generic target="
+                     f"{decision.get('target')} reason={decision.get('reason')} "
+                     f"from={decision.get('configured_skill')} "
+                     f"to={decision.get('skill_name')} seq={seq} repo={repo_key}")
+            return decision["skill_name"], 0, decision["skill_name"]
+    except Exception as e:  # noqa: BLE001 - 分流故障不得阻断派发
+        log.warning(f"Pipeline: qa review skill routing failed seq={seq} "
+                    f"repo={repo_key}: {e}")
+    return skill_name, skill_id, skill_path
+
+
 def _enqueue_pipeline_task(repo_key, seq, agent_type, backend, skill_name, evt,
                            skill_id, skill_path, runtime_id, issue_id="", pool_engine_ids="", user_id=0,
                            is_scene_recommend=False, pool_engine_source="", pool_selector="",
@@ -6556,6 +6608,9 @@ def _enqueue_pipeline_task(repo_key, seq, agent_type, backend, skill_name, evt,
     # 避免「流结束瞬间事件还没落库」造成的必然误报（课题：智能推荐任务误报未交接）。
     if is_scene_recommend:
         _mark_scene_recommend_event(seq)
+    # Issue #6104：QA 复审技能按被审对象类型分流（所有入队路径唯一生效点）。
+    skill_name, skill_id, skill_path = _apply_qa_review_skill_routing(
+        repo_key, seq, agent_type, skill_name, skill_id, skill_path, evt)
     # Issue #657/#1758：派发前统一 scope 门禁（单一判官）。
     # 所有派发路径（issue / PR 订阅 / fallback / vod / 订阅）都经由本函数入队，
     # 在此兜底校验；arch 移植版只搬了 _evaluate_skill_scope/_fail_skill_resolve_event

@@ -25,7 +25,7 @@ echo "scene_agents: $(echo "$SCENE_NODES" | jq -r '[.nodes[]?.tag // .nodes[]?.s
 ```
 - 从 payload/context 提取 `skill_path`（被检查 skill 目录）；缺失 → `grape issues clarify --issue_id ${GRAPE_ISSUE_ID:-{issue_id}} --json '{"message":"需要 skill_path 参数"}'`（--issue_id 优先用注入的 `$GRAPE_ISSUE_ID`）。
 - **提取 `flow_nodes`**（A2A context / Spec「流程设计」段的流程节点：`pending-review`/`awaiting-input`/`tasks notify`，无则 `无`）——供 Step 2 H6 需求追溯核对。
-- **提取 `platform_skill`**（A2A context / Spec「平台交互」/需求单「平台技能声明」，默认 `true`——skill-dev 场景产出的技能都是 grape 平台技能）——供 Step 2 H6 平台化核对；**不存在「非 grape CLI 技能 → 整组 N/A」豁免**。
+- **提取 `platform_skill`**（A2A context / Spec「平台交互」/需求单「平台技能声明」，默认 `true`——skill-dev 场景产出的技能都是 grape 平台技能）——供 Step 2 H6 平台化核对；**不存在「非 grape CLI 技能 → 整组 N/A」豁免**。`platform_skill=false` = 非 skill 产物，Step 3.5 走降级分支（见下）。
 - 场景未绑定（`$GRAPE_SCENE_ID` 空）→ 跳过核验，按常见约定路由（coding/sre）。
 
 ### Step 1 · 读被检查 skill 文件（必做）
@@ -54,12 +54,31 @@ grape commands | grep {关键词}    # 或对照 reference §4 全量清单
 - **平台一致性（H6c）**：被检查 skill 必须具备平台交互必备件（Prerequisites `grape --version`/`refresh`/env `${VAR:+ok}` + 环境变量表含 `$GRAPE_SESSION_TOKEN` + 收尾 `grape tasks complete`）——纯工具型需求（git/cp/云 CLI）也不得放行，除非 Spec 显式豁免声明；无平台交互且无豁免 → ❌ Critical。
 - **A2A 可用性（J3b）**：A2A 步骤必须含 `resolvable` 与 `scope_check.ok` 判定，失败有降级分支；仅「scenes detail 命中」不合格。
 
-### Step 3.5 · 机器门禁（必做）
+### Step 3.5 · 机器门禁（必做；非 skill 产物按 Issue #6104 降级）
+
+**先判定是否进入降级分支**（满足任一即降级）：
+- Step 0 提取到 `platform_skill=false`；
+- 被检对象无 skill 产物（无 `SKILL.md` / `references|scripts|templates|agents` 配套文件）；
+- 被检仓库确实不存在 `scripts/run-checks.sh`。
+
 ```bash
-bash scripts/run-checks.sh 2>&1 | tail -30
+# 脚本存在性判定：存在 → 正常门禁；不存在 / platform_skill=false → 降级分支
+if [ "${PLATFORM_SKILL:-true}" = "false" ] || [ ! -f scripts/run-checks.sh ]; then
+  echo "DEGRADE: platform_skill=${PLATFORM_SKILL:-true} run-checks=$( [ -f scripts/run-checks.sh ] && echo present || echo absent )"
+else
+  bash scripts/run-checks.sh 2>&1 | tail -30
+fi
 ```
-- 把 `SUMMARY run-checks rc=...` 写入检查报告；rc≠0 → 总体结论 ❌（不得只靠人工目测放行）。
-- 存量技能已在 baseline 冻结的命中可跳过；**新增/改造产物不得新增 baseline 条目**。
+
+- **正常分支（skill 产物）**：把 `SUMMARY run-checks rc=...` 写入检查报告；rc≠0 →
+  结论 ❌（不得只靠人工目测放行）。存量技能已在 baseline 冻结的命中可跳过；
+  **新增/改造产物不得新增 baseline 条目**。
+- **降级分支（非 skill 产物 / 无门禁脚本）**：跳过 Step 3.5 脚本门禁（**禁止执行不存在的
+  脚本导致 rc=127 中断**），改用 PR diff 审查清单逐文件核对；Step 2 A–S 中仅与 skill
+  结构强相关项标 `N/A（非 skill 产物降级）`，安全 / 证据 / 命令一致性等通用项照常。
+  结论中必须记录**等效机器验证口径**：实际执行的验证项（如 Markdown 链接/锚点检查、
+  `make lint`、构建、按仓库现状的相关测试）；确无任何可执行门禁时显式写
+  「无可用机器门禁，仅 diff 审查 + 文档链接校验」。降级不得静默跳过验证。
 
 ### Step 4 · 输出检查报告并发布评论（必做）
 - 按 `references/checklist.md` 末尾「检查报告输出格式」。
