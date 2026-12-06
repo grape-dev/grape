@@ -201,7 +201,9 @@ def test_provision_reaches_ready_and_is_idempotent(monkeypatch):
     assert [n["skill"] for n in nodes] == ["vod-cli", "org-intake-cli", "org-dispatch-cli", "org-aggregate-cli"]
     from src.domains.mgmt.org_context_repo import ORG_REPO_DEFAULT_BRANCH
 
-    assert json.loads(scene[1])["work_branch"] == ORG_REPO_DEFAULT_BRANCH
+    from src.domains.mgmt.org_context_repo import ORG_REPO_COMBINED_BRANCH
+
+    assert json.loads(scene[1])["work_branch"] == ORG_REPO_COMBINED_BRANCH
     assert scene[2] == org_id
 
     second = provision_org(org_id)
@@ -815,3 +817,113 @@ def test_ready_without_hub_does_not_short_circuit_provision(monkeypatch):
     assert called == [org_id]
     assert result["provision_status"] == "failed"
     assert (get_org(org_id) or {}).get("provision_status") == "failed"
+
+
+def test_ready_path_does_not_block_on_content_sync():
+    """2026-12-06：ready 只等建仓+托管+分支；组织上下文/仓库地图同步必须异步。
+
+    这两个同步各是一次 git clone+commit+push（2-4s），留在同步路径会把建组织
+    拖回 10s+；用源码断言锁住拆分（同 tests 既有 source-order 守卫口径）。
+    """
+    import inspect
+
+    from src.domains.mgmt import org_provision
+
+    branches_src = inspect.getsource(org_provision._ensure_org_repo_branches)
+    # 快路径：API 建 grape-org（auto_init 已保证 main），不再 clone/空提交/push；
+    # 仅存量空仓才回退 git bare 引导。
+    assert "create_branch" in branches_src
+    assert "ensure_org_repo_branches_bare" in branches_src
+    assert "sync_org_context_to_repo(org_id)" not in branches_src
+    assert "sync_org_analysis_to_repo(org_id)" not in branches_src
+
+    impl_src = inspect.getsource(org_provision._provision_org_impl)
+    ready_at = impl_src.find('provision_status="ready"')
+    kick_at = impl_src.find("_kick_content_sync(org_id)")
+    assert ready_at != -1 and kick_at != -1 and ready_at < kick_at, "ready 后必须异步 kick"
+    assert "_refresh_org_overview(org_id)\n            _kick" not in impl_src
+
+    kick_src = inspect.getsource(org_provision._kick_content_sync)
+    assert "threading.Thread" in kick_src
+    assert "sync_org_context_to_repo" in kick_src and "sync_org_analysis_to_repo" in kick_src
+
+
+def test_org_host_parallel_writes_same_binding_fields(monkeypatch):
+    """组织托管快路径（v5 方言）终态与 host_repo 一致：webhook/bot/绑定字段。
+
+    只验证组织专用函数；共享 host_repo 不受影响（非 v5/无 bot/已有 hook 均回退）。
+    """
+    import src.domains.mgmt.org_provision as provision
+    from src.domains.mgmt.routes import repos as repos_route
+
+    captured = {}
+    calls = {"find": 0, "invite": 0, "precheck": 0}
+
+    monkeypatch.setattr(provision, "_owner_user", lambda org: {"id": "u1", "org_id": "", "username": "u"})
+    monkeypatch.setattr(provision, "_resolve_repo_provider", lambda org, user: ("gitcode", "owner-token"))
+    monkeypatch.setattr(provision, "get_managed_repo_binding", lambda key: None)
+    monkeypatch.setattr(provision, "_renew_org_lease", lambda oid: None)
+    monkeypatch.setattr(provision, "_bind_org_repo", lambda org, key: captured.setdefault("bound", (org["id"], key)))
+    monkeypatch.setattr(repos_route, "_v5_host_precheck",
+                        lambda *a, **k: calls.__setitem__("precheck", calls["precheck"] + 1))
+
+    from src.domains.runtime import public as rt_public
+    from src.domains.mgmt.user import db as user_db
+    from src.domains.mgmt.user import repo_manager
+
+    class _Card:
+        webhook_dialect = "gitee_v5"
+
+    monkeypatch.setattr(rt_public, "get_platform_card", lambda p: _Card())
+    monkeypatch.setattr(user_db, "get_webhook_url", lambda: "https://g.example/webhook/gitcode")
+    monkeypatch.setattr(user_db, "_rebuild_webhook_url_for_provider", lambda url, p: url)
+    monkeypatch.setattr(user_db, "get_webhook_secret", lambda key: "")
+    monkeypatch.setattr(user_db, "mark_user_repo_join", lambda *a, **k: None)
+    monkeypatch.setattr(user_db, "invalidate_user_repos", lambda uid: None)
+
+    def _add(repo_key, owner, name, **kw):
+        captured["managed"] = dict(kw, repo_key=repo_key)
+        return True
+
+    monkeypatch.setattr(user_db, "add_managed_repo", _add)
+
+    def _find(token, owner, name, url):
+        calls["find"] += 1
+        return 0
+
+    def _setup(token, owner, name, url, **kw):
+        captured["setup"] = {"token": token, "kw": kw}
+        return 777
+
+    bot_token = "bot-token"
+    hcfg = {
+        "bot_token": bot_token, "bot_username": "grape-bot",
+        "find_webhook": _find, "setup_webhook": _setup,
+        "setup_webhook_kwargs": lambda secret, token, path_b: {"secret": secret, "path_b": path_b},
+        "db_token_field": "webhook_token", "db_bot_token_field": "bot_token",
+    }
+    monkeypatch.setattr(repo_manager, "get_hosting_provider_config", lambda p: dict(hcfg))
+    monkeypatch.setattr(repo_manager, "add_collaborator",
+                        lambda *a, **k: (calls.__setitem__("invite", calls["invite"] + 1), (True, ""))[1])
+    monkeypatch.setattr(repo_manager, "accept_invite_for_repo", lambda *a, **k: True)
+    monkeypatch.setattr(repo_manager, "get_member_permission",
+                        lambda *a, **k: {"access_level": 40})
+    monkeypatch.setattr(repo_manager, "_RateLimitedError", RuntimeError)
+
+    import src.api.onboarding as onboarding
+    import src.api.session_store as session_store
+
+    monkeypatch.setattr(onboarding, "cleanup_stale_repo_data", lambda key: None)
+    monkeypatch.setattr(session_store, "ensure_default_agent_sessions", lambda key: None)
+
+    provision._host_org_repo_parallel({"id": "org-1", "owner_id": "u1"}, "gitcode:acme/org-repo")
+
+    assert calls == {"find": 1, "invite": 1, "precheck": 1}
+    assert captured["setup"]["token"] == bot_token
+    m = captured["managed"]
+    assert m["webhook_id"] == 777
+    assert m["bot_username"] == "grape-bot"
+    assert m["org_id"] == ""
+    assert m["webhook_token"] == bot_token
+    assert m["bot_token"] == bot_token
+    assert captured["bound"] == ("org-1", "gitcode:acme/org-repo")

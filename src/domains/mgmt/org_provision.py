@@ -364,7 +364,9 @@ def _create_org_repo(org: dict) -> str:
                 description=_repo_description(org),
                 private=private,
                 visibility="private" if private else "public",
-                auto_init=False,
+                # 2026-12-06：auto_init=True 让 VCS 在建仓时生成 main 初始提交，
+                # 省掉 ready 路径的 git clone + 空提交 + push main（约 2s）。
+                auto_init=True,
                 default_branch="main",
                 host_after_create=False,
                 provider=options["provider"],
@@ -440,6 +442,145 @@ def _bind_org_repo(org: dict, repo_key: str) -> None:
     raise RuntimeError(code)
 
 
+def _host_org_repo_parallel(org: dict, repo_key: str) -> None:
+    """组织建仓托管快路径（v5 方言）：webhook 查询与 bot 邀请并行。
+
+    2026-12-06：托管内部原本 find_webhook 与 add_collaborator 串行，二者互不
+    依赖（前者只读、后者写协作者），并行走可省 1-1.5s。为遵守「只影响组织
+    创建仓库、终态与旧实现一致」，仅在满足全部前置时走快路径：
+      - v5 webhook 方言（gitcode/gitee）
+      - 有全局 bot token/username（路径 A 语义）与 owner token
+      - 仓库尚无既有 webhook（新建组织仓库恒真）
+    其余情况（github/gitlab、无 bot、已有 hook、任一步异常）一律回退原
+    _host_org_repo，保证托管字段/密钥/降级路径逐条一致。
+    """
+    _renew_org_lease(org["id"])
+    binding = get_managed_repo_binding(repo_key)
+    bound_org_id = str((binding or {}).get("org_id") or "")
+    if binding:
+        if bound_org_id not in ("", str(org["id"] or "")):
+            raise RuntimeError("REPO_ALREADY_BOUND")
+        if int(binding.get("webhook_id") or 0) > 0:
+            _bind_org_repo(org, repo_key)
+            _renew_org_lease(org["id"])
+            return
+
+    owner_user = _owner_user(org)
+    provider, owner_token = _resolve_repo_provider(org, owner_user)
+    if not owner_token:
+        return _host_org_repo(org, repo_key)
+    try:
+        from concurrent.futures import ThreadPoolExecutor
+        import secrets
+
+        from src.domains.mgmt.routes.repos import _v5_host_precheck
+        from src.domains.mgmt.user.db import (
+            _rebuild_webhook_url_for_provider,
+            add_managed_repo,
+            get_webhook_url,
+            invalidate_user_repos,
+            mark_user_repo_join,
+        )
+        from src.domains.mgmt.user.repo_manager import (
+            _RateLimitedError,
+            accept_invite_for_repo,
+            add_collaborator,
+            get_hosting_provider_config,
+            get_member_permission,
+        )
+        from src.domains.runtime.public import get_platform_card
+        from src.kernel.repo_key import parse_repo_key
+
+        _prov, owner, name = parse_repo_key(repo_key)
+        provider = provider or _prov
+        if getattr(get_platform_card(provider), "webhook_dialect", "") != "gitee_v5":
+            return _host_org_repo(org, repo_key)
+        hcfg = get_hosting_provider_config(provider)
+        bot_token = str(hcfg.get("bot_token") or "")
+        bot_user = str(hcfg.get("bot_username") or "")
+        webhook_url = get_webhook_url()
+        if webhook_url:
+            webhook_url = _rebuild_webhook_url_for_provider(webhook_url, provider)
+        if not (bot_token and bot_user and webhook_url):
+            return _host_org_repo(org, repo_key)
+
+        host_user = {**owner_user, "org_id": bound_org_id}
+        _v5_host_precheck(provider, owner, name, owner_token, host_user,
+                          lambda *a, **k: None)
+        # find_webhook（只读）与 bot 邀请（写协作者）并行
+        with ThreadPoolExecutor(max_workers=2, thread_name_prefix="org-host") as pool:
+            f_hook = pool.submit(hcfg["find_webhook"], bot_token, owner, name, webhook_url)
+            f_invite = pool.submit(add_collaborator, owner_token, owner, name,
+                                   bot_user, "maintainer")
+            existing_id = f_hook.result()
+            try:
+                invite_ok = bool((f_invite.result() or (False, ""))[0])
+            except Exception:
+                invite_ok = False
+        if existing_id:
+            # 已有 hook 的密钥校准逻辑与原实现一致：交回原函数处理
+            return _host_org_repo(org, repo_key)
+
+        bot_usable = False
+        use_path_b = False
+        if invite_ok:
+            bot_usable = True
+            try:
+                accept_invite_for_repo(bot_token, owner, name)
+            except Exception:
+                pass
+            try:
+                _perm = get_member_permission(bot_token, owner, name, bot_user) or {}
+                if int(_perm.get("access_level") or 0) < 40:
+                    use_path_b = True
+            except _RateLimitedError:
+                pass
+            except Exception:
+                use_path_b = True
+        else:
+            try:
+                _perm = get_member_permission(bot_token, owner, name, bot_user) or {}
+                bot_usable = int(_perm.get("access_level") or 0) >= 40
+            except Exception:
+                bot_usable = False
+            use_path_b = not bot_usable
+        if use_path_b:
+            bot_usable = False
+            webhook_token = owner_token
+            webhook_secret = secrets.token_urlsafe(32)
+        else:
+            webhook_token = bot_token
+            webhook_secret = ""
+        hook_id = hcfg["setup_webhook"](
+            webhook_token, owner, name, webhook_url,
+            **hcfg["setup_webhook_kwargs"](webhook_secret, webhook_token, use_path_b))
+        from src.api.onboarding import cleanup_stale_repo_data
+
+        cleanup_stale_repo_data(repo_key)
+        bot_tok_db, bot_name_db = ((bot_token, bot_user) if bot_usable else ("", ""))
+        add_managed_repo(
+            repo_key, owner, name, webhook_id=hook_id,
+            **{hcfg["db_token_field"]: "" if use_path_b else webhook_token,
+               hcfg["db_bot_token_field"]: bot_tok_db},
+            bot_username=bot_name_db, org_id=bound_org_id,
+            host_user_id=(str(host_user.get("id") or "") if use_path_b else 0),
+            webhook_secret=webhook_secret, webhook_url=webhook_url)
+        _bind_org_repo(org, repo_key)
+        try:
+            from src.api.session_store import ensure_default_agent_sessions
+
+            _uid = str(host_user.get("id") or "")
+            mark_user_repo_join(_uid, repo_key, is_join=True, is_admin=True)
+            ensure_default_agent_sessions(repo_key)
+            invalidate_user_repos(_uid)
+        except Exception as exc:  # noqa: BLE001
+            log.warning(f"org host parallel finalize partial org={org['id']}: {exc}")
+        _renew_org_lease(org["id"])
+    except Exception as exc:  # noqa: BLE001 - 快路径任何异常回退原实现（幂等）
+        log.warning(f"org host parallel fallback to host_repo org={org.get('id')}: {exc}")
+        return _host_org_repo(org, repo_key)
+
+
 def _host_org_repo(org: dict, repo_key: str) -> None:
     _renew_org_lease(org["id"])
     binding = get_managed_repo_binding(repo_key)
@@ -511,21 +652,23 @@ def _ensure_org_scene(org: dict, repo_key: str, *,
 
 
 def _ensure_org_repo_branches(org: dict, repo_key: str, *,
-                              enforce_default: bool = True) -> None:
-    """同步创建 main + grape-org；两条就绪才允许组织进入 ready。
+                              enforce_default: bool = True,
+                              created: bool = False) -> None:
+    """保证 main + grape-org 存在（不写组织内容）；两条就绪才允许 ready。
 
-    新组织仓库：
-    - ``main``：默认分支，保持空仓，留给组织自己开发；
-    - ``grape-org``：Grape 托管内容唯一分支（组织上下文/知识/仓库地图/AI 结果）。
-    必须在 provisioning 的 org 锁内调用：上下文同步会再次获取同一把 RLock。
+    2026-12-06 二次提速：新建仓库走 ``auto_init=True``，VCS 建仓即带 main
+    初始提交，所以这里**直接用 API** 派生 ``grape-org``（``create_branch``），
+    不再 clone 空仓 + 本地空提交 + push（约 2s）。只有存量空仓（老版本
+    遗留、auto_init=False）才回退到 git bare 引导。
+
+    场景 work_branch 回填与每日分析任务确保由 provisioning 主流程在场景落库后
+    统一处理（本函数可能与之并行执行，不在此处碰场景表）。
     """
     from src.domains.mgmt.org_context_repo import (
         ORG_REPO_COMBINED_BRANCH,
         ORG_REPO_DEFAULT_BRANCH,
-        sync_org_analysis_to_repo,
-        sync_org_context_to_repo,
+        ensure_org_repo_branches_bare,
     )
-    from src.domains.mgmt.pipeline_config import set_org_scene_work_branch
     from src.domains.mgmt.user.repo_manager import set_default_branch
     from src.domains.runtime import public as runtime_public
     from src.kernel.repo_key import parse_repo_key
@@ -534,9 +677,6 @@ def _ensure_org_repo_branches(org: dict, repo_key: str, *,
     if not org_id or not repo_key:
         raise RuntimeError("org repo missing")
 
-    sync_org_context_to_repo(org_id)
-    sync_org_analysis_to_repo(org_id)
-
     owner_user = _owner_user(org)
     provider, token = _resolve_repo_provider(org, owner_user)
     if not token:
@@ -544,18 +684,39 @@ def _ensure_org_repo_branches(org: dict, repo_key: str, *,
     _prov, owner, name = parse_repo_key(repo_key)
     provider = provider or _prov
     client = runtime_public.VcsApiClient(provider, token, owner, name)
+
+    def _branch_names() -> set[str]:
+        return {str(b.get("name") or "") for b in (client.list_branches() or [])}
+
+    names = _branch_names()
+    if ORG_REPO_DEFAULT_BRANCH not in names:
+        # 存量空仓兜底（新建仓库 auto_init=True 不会走到这里）
+        if not ensure_org_repo_branches_bare(org_id):
+            raise RuntimeError(
+                f"default branch {ORG_REPO_DEFAULT_BRANCH} missing (branches={sorted(names)})")
+        names = _branch_names()
+        if enforce_default and ORG_REPO_DEFAULT_BRANCH not in names:
+            raise RuntimeError(
+                f"default branch {ORG_REPO_DEFAULT_BRANCH} missing after bootstrap")
+    if ORG_REPO_COMBINED_BRANCH not in names:
+        created_branch = client.create_branch(
+            ORG_REPO_COMBINED_BRANCH, refs=ORG_REPO_DEFAULT_BRANCH) or {}
+        if created_branch.get("error"):
+            raise RuntimeError(
+                f"create branch {ORG_REPO_COMBINED_BRANCH} failed: "
+                f"{str(created_branch.get('error'))[:200]}")
+        names = _branch_names()
+        if ORG_REPO_COMBINED_BRANCH not in names:
+            raise RuntimeError(
+                f"branch {ORG_REPO_COMBINED_BRANCH} missing after create "
+                f"(branches={sorted(names)})")
+
+    if created:
+        # auto_init + default_branch=main：默认分支由建仓保证，跳过 info 往返。
+        return
     info = client.get_repo_info() or {}
     if info.get("error"):
         raise RuntimeError(f"repo info failed: {str(info.get('error'))[:200]}")
-    names = {str(b.get("name") or "") for b in (client.list_branches() or [])}
-    if enforce_default and ORG_REPO_DEFAULT_BRANCH not in names:
-        raise RuntimeError(
-            f"default branch {ORG_REPO_DEFAULT_BRANCH} missing (branches={sorted(names)})")
-    for required in (ORG_REPO_COMBINED_BRANCH,):
-        if required not in names:
-            raise RuntimeError(
-                f"branch {required} missing (branches={sorted(names)})")
-
     current_default = str(info.get("default_branch") or "")
     expected_default = ORG_REPO_DEFAULT_BRANCH if enforce_default else (
         current_default or ORG_REPO_DEFAULT_BRANCH)
@@ -566,20 +727,6 @@ def _ensure_org_repo_branches(org: dict, repo_key: str, *,
     elif enforce_default and current_default != ORG_REPO_DEFAULT_BRANCH:
         raise RuntimeError(
             f"unexpected default branch {current_default!r}, expected {ORG_REPO_DEFAULT_BRANCH}")
-
-    scene_id = str(org.get("org_scene_id") or "")
-    if scene_id:
-        # 场景/任务使用 grape-org：一处即可读到组织上下文与仓库地图。
-        work_branch = (ORG_REPO_COMBINED_BRANCH
-                       if ORG_REPO_COMBINED_BRANCH in names else expected_default)
-        set_org_scene_work_branch(scene_id, repo_key, work_branch)
-        try:
-            from src.domains.mgmt import org_analysis
-
-            org_analysis.ensure_analysis_automation(
-                org_id, actor_id=org.get("owner_id") or "")
-        except Exception as exc:  # noqa: BLE001 - 任务补建失败不推翻已建分支
-            log.warning(f"org_provision ensure analysis task failed org={org_id}: {exc}")
 
 
 def _normalize_repo_key(raw: str) -> str:
@@ -888,26 +1035,30 @@ def _provision_org_impl(org_id: str) -> dict:
 
             org = get_org(org_id) or org
             repo_key = org.get("org_repo_key") or repo_key
-            _set_provision_fields(org_id, provision_status="hosting")
-            _host_org_repo(org, repo_key)
-
-            org = get_org(org_id) or org
-            _set_provision_fields(org_id, provision_status="scene_creating")
-            from src.domains.mgmt.org_context_repo import ORG_REPO_DEFAULT_BRANCH
-
-            _ensure_org_scene(
-                org, repo_key,
-                fallback_branch=ORG_REPO_DEFAULT_BRANCH)
-
-            # 「分支建好才算组织创建完成」：同步建 main（空仓）+ grape-org，再置 ready。
-            # 不再用后台 timer 抢跑，避免空仓首推把 grape-org 设成默认分支。
+            # 2026-12-06 二次提速：托管（webhook/绑定）与建 grape-org 分支互不依赖，
+            # 并行执行；两者合计原本 2-3 个远端串行往返，是 5-6s 的主要来源。
             _set_provision_fields(org_id, provision_status="branches_creating")
-            org = get_org(org_id) or org
-            try:
-                _ensure_org_repo_branches(
-                    org, repo_key, enforce_default=created_repo)
-            except Exception as branch_exc:  # noqa: BLE001 - 瞬时 VCS/token 失败可重试
-                message = _error_text(branch_exc)[:1000]
+            from concurrent.futures import ThreadPoolExecutor
+            with ThreadPoolExecutor(max_workers=2,
+                                    thread_name_prefix="org-prov") as _pool:
+                _f_host = _pool.submit(_host_org_repo_parallel, org, repo_key)
+                _f_branch = _pool.submit(
+                    _ensure_org_repo_branches, org, repo_key,
+                    enforce_default=created_repo, created=created_repo)
+                _host_exc = _branch_exc = None
+                try:
+                    _f_host.result()
+                except Exception as exc:  # noqa: BLE001
+                    _host_exc = exc
+                try:
+                    _f_branch.result()
+                except Exception as exc:  # noqa: BLE001
+                    _branch_exc = exc
+
+            if _host_exc is not None:
+                raise _host_exc
+            if _branch_exc is not None:
+                message = _error_text(_branch_exc)[:1000]
                 log.warning(f"org_provision branches pending org={org_id}: {message}")
                 _set_provision_fields(
                     org_id,
@@ -917,6 +1068,26 @@ def _provision_org_impl(org_id: str) -> dict:
                 _renew_org_lease(org_id)
                 return _serialize_org(get_org(org_id))
 
+            org = get_org(org_id) or org
+            _set_provision_fields(org_id, provision_status="scene_creating")
+            from src.domains.mgmt.org_context_repo import (
+                ORG_REPO_COMBINED_BRANCH,
+                ORG_REPO_DEFAULT_BRANCH,
+            )
+
+            _ensure_org_scene(
+                org, repo_key,
+                fallback_branch=ORG_REPO_DEFAULT_BRANCH)
+            try:
+                from src.domains.mgmt.pipeline_config import set_org_scene_work_branch
+
+                _scene_id = (get_org(org_id) or org).get("org_scene_id") or ""
+                if _scene_id:
+                    set_org_scene_work_branch(
+                        _scene_id, repo_key, ORG_REPO_COMBINED_BRANCH)
+            except Exception as _wb_exc:  # noqa: BLE001 - 回填失败不推翻已建分支
+                log.warning(f"org_provision set work branch failed org={org_id}: {_wb_exc}")
+
             _renew_org_lease(org_id)
             _set_provision_fields(
                 org_id,
@@ -924,7 +1095,8 @@ def _provision_org_impl(org_id: str) -> dict:
                 provision_error="",
                 provisioned_at=_utc_now(),
             )
-            _refresh_org_overview(org_id)
+            # 组织上下文/仓库地图/概览的 git 推送后台异步，不阻塞建组织。
+            _kick_content_sync(org_id)
             
         except _LeaseLost:
             log.warning(f"org_provision lease lost org={org_id}")
@@ -984,6 +1156,46 @@ def provision_org(org_id: str) -> dict:
         raise
     finally:
         org_metrics.observe_provision(result_label, time.monotonic() - started)
+
+
+def _kick_content_sync(org_id: str) -> None:
+    """provisioning ready 后异步同步组织上下文 + 仓库地图（失败不降级 ready）。
+
+    这两步都是 git clone+commit+push（各 2-4s），放到后台后建组织/进页面
+    只需等建仓+托管+两条分支（约 3-4s）。失败只告警/审计，重试由后续
+    上下文变更、仓库分析同步或组织升级链路自然触发。
+    """
+    org_id = str(org_id or "")
+    if not org_id:
+        return
+
+    def _run() -> None:
+        from src.domains.mgmt.org_context_repo import (
+            sync_org_analysis_to_repo,
+            sync_org_context_to_repo,
+        )
+
+        results: dict[str, bool] = {}
+        for label, fn in (("context", sync_org_context_to_repo),
+                          ("analysis", sync_org_analysis_to_repo)):
+            try:
+                results[label] = bool(fn(org_id))
+                if not results[label]:
+                    log.warning(
+                        f"org_provision async {label} sync skipped/failed org={org_id}")
+            except Exception as exc:  # noqa: BLE001
+                results[label] = False
+                log.warning(
+                    f"org_provision async {label} sync failed org={org_id}: {exc}")
+        try:
+            _refresh_org_overview(org_id)
+        except Exception as exc:  # noqa: BLE001
+            log.warning(f"org_provision async overview refresh failed org={org_id}: {exc}")
+        log.info(
+            f"org_provision async content sync done org={org_id} "
+            f"context={results.get('context')} analysis={results.get('analysis')}")
+
+    threading.Thread(target=_run, name=f"org-content-sync-{org_id}", daemon=True).start()
 
 
 def _refresh_org_overview(org_id: str) -> None:

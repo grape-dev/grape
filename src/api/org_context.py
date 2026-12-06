@@ -102,10 +102,15 @@ def _org_scene_metadata(scene_id: str, repo_key: str) -> dict:
 
 
 def validate_org_scene_entry(repo_key: str, scene_id: str, context_org_id: str) -> dict:
-    """校验组织需求入口必须同时使用组织仓库与组织场景。
+    """校验组织需求的仓库/场景配对（Issue #2118，2026-12-05 修订）。
 
-    普通仓库场景不触发组织约束；仓库或场景任一带有组织属性时，二者必须属于同一组织，
-    且调用方当前组织上下文必须与该组织一致。
+    规则：
+    - 组织场景必须落在组织仓库上（普通仓库引用组织模板会建出跑不起来的死单，
+      继续 400）；组织场景还要求仓库/场景同组织，且调用方上下文与之一致；
+    - **组织仓库允许使用普通场景**：组织级与普通仓库一样具备「通用开发」等常规
+      Grape 能力（组织仓库的 main 分支本就留给组织自己开发），不再要求组织仓库
+      建单必须走组织场景；
+    - 两边都不带组织属性 → 普通入口，原样放行。
     """
     from src.domains.mgmt.user.org_db import get_managed_repo_binding, get_org
     from src.kernel.repo_key import to_repo_key
@@ -149,12 +154,17 @@ def validate_org_scene_entry(repo_key: str, scene_id: str, context_org_id: str) 
     if not is_org_repo and not is_org_scene:
         return {"is_org": False}
 
-    if not is_org_repo or not is_org_scene:
+    # 2026-12-05 修订：只有「组织场景 + 非组织仓库」是不成对组合（普通仓库引用
+    # 组织模板必须拒绝）。「组织仓库 + 普通场景」放行——组织级同样支持通用开发，
+    # 不能因为仓库是组织仓库就把普通场景建单一律 400。
+    if is_org_scene and not is_org_repo:
         raise HTTPException(status_code=400, detail={
             "code": 400,
             "error_code": "INVALID_ORG_CONTEXT",
             "message": "组织需求必须同时使用组织仓库与组织场景",
         })
+    if not is_org_scene:
+        return {"is_org": False}
 
     if not repo_org_id or repo_org_id != scene_org_id:
         raise HTTPException(status_code=400, detail={
