@@ -2729,6 +2729,27 @@ def audit_scene_skill_scope(repo: str = "", limit: int = Query(default=200, ge=1
     }
 
 
+@router.post("/{scene_id}/custom-env/detect",
+             operation_id="scenes_custom_env_detect",
+             summary="Detect custom env vars from bound skills",
+             description="AI-assisted detection: read each node's SKILL.md, recall candidate variables by rules, "
+                         "then let the platform LLM decide which ones a user must fill in scene custom config. "
+                         "Returns [{name, fill, placeholder, scope, skill}]. Read-only; result cached by skill content hash.")
+def detect_scene_custom_env(scene_id: str, repo: str = "",
+                            user: dict = Depends(get_current_user_or_api_key)):
+    """从场景节点绑定的技能识别「用户必填的自定义配置项」。"""
+    from src.domains.mgmt.scene_env_detect import detect as _detect
+
+    try:
+        items, skipped, trace, warnings = _detect(scene_id, repo, user.get("id"))
+    except Exception as exc:  # noqa: BLE001
+        log.warning("scenes custom-env detect failed scene=%s repo=%s err=%s", scene_id, repo, exc)
+        raise HTTPException(status_code=502, detail={
+            "code": 502, "message": f"配置项识别失败：{str(exc)[:120]}"})
+    return {"items": items, "skipped": skipped[:40], "count": len(items),
+            "trace": trace, "warnings": warnings}
+
+
 @router.get("/{scene_id}", operation_id="scenes_detail", summary="Get scene detail", description="Scene detail with nodes + engine info. Dual: user (JWT/API key) and session token (tk_, agent reads its current scene pipeline on demand). Issue #4502: accepts optional `issue_number` (issue context, e.g. `4502` / `#4502`) and resolves the Issue-bound scene (same source as a2a handoff: get_issue_scene -> get_pipeline_config); scene_id=`auto|current|issue` resolves to the Issue's effective scene. Failures are distinguishable (non-bare 404): scene_not_found (404), scene_no_binding (409), scene_forbidden (403), each with an `alternative` hint (use issues detail pipeline.segments / pass --repo). Existing scene_id direct lookup semantics are preserved (direct hit wins). Issue #1721/#1758/#4041: each node additionally exposes resolvable (bool), skill_scope, skill_owner, is_user_skill and scope_check{ok,skill,actual_scope,skill_scope,owner,is_user_skill,expected_scope,reason} under the single judge (scene_skill_scope.evaluate). Issue #4041: a user-scope skill with a valid explicit skill_id is allowed (resolvable=true, is_user_skill=true) because the whole repo shares that personal asset; name-only user-scope skills are still rejected and an invalid/inactive skill_id falls back to name resolution. Issue #3582: `nodes` is the full scene definition (including disabled/unresolvable nodes) for display and diagnosis; the dispatchable set is `available_nodes` / `valid_targets` (same resolver as a2a handoff, so every listed target is accepted without 409). `valid_targets` contains each valid node's dispatchable role names — any name among the node id or display tag that falls in the platform dispatchable agent whitelist (org/legacy scenes: id=org_*/tag=issue yields `issue`), matching exactly what POST /api/a2a accepts.")
 def get_scene_detail(scene_id: str, repo: str = "",
                      issue_number: str = Query(default="", description="Issue 上下文（编号，接受 4502 / #4502）；按 Issue 绑定场景解析，需会话 token 或显式 --repo"),
