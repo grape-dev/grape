@@ -43,6 +43,7 @@ def teardown_module():
         c = db.cursor()
         c.execute("DELETE FROM issue WHERE repo_key=?", (_REPO,))
         c.execute("DELETE FROM events WHERE repo_key=?", (_REPO,))
+        c.execute("DELETE FROM grape_t_pr_issue_auto_close WHERE repo_key=?", (_REPO,))
         c.execute("DELETE FROM managed_repos WHERE repo_key=?", (_REPO,))
         db.commit()
 
