@@ -14371,10 +14371,27 @@ def _fn_create_pr_issue_auto_close_table() -> None:
     log.info("Ensured table grape_t_pr_issue_auto_close (Issue #6102)")
 
 
+def _postcheck_create_pr_issue_auto_close_table() -> None:
+    """post_check：登记表在位才盖章（Issue #6102 复审 / #3648 建表迁移口径）。
+
+    建表 fn 是 `CREATE TABLE IF NOT EXISTS` 幂等，但执行器以「fn 正常返回 = 盖章」
+    为约定：没有后置校验时，同号顶替 / 建到非属主库会照盖章，表缺失静默假绿、
+    下次不再重试。这里在 runtime owner 库断言表在位，缺失即抛错不盖章。
+    """
+    from src.kernel.session_manager import db as _db
+
+    conn = _migration_conn("runtime", default=_db)
+    cursor = conn.cursor()
+    if not _table_present(cursor, "grape_t_pr_issue_auto_close"):
+        raise RuntimeError(
+            "grape_t_pr_issue_auto_close 缺失（建表迁移未生效，不盖章，下次启动重试）")
+
+
 register_migration(
     version="202612060001",
     name="issue6102-pr-issue-auto-close-table",
     kind="safe",
     domains=("runtime",),
     fn=_fn_create_pr_issue_auto_close_table,
+    post_check=_postcheck_create_pr_issue_auto_close_table,
 )
