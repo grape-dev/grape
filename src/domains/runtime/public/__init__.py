@@ -4474,6 +4474,19 @@ _ANY_QUERIES: dict[str, str] = {
     # 列名与 WHERE 逐字照抄原直发句，只按主键覆写 updated_at。
     "takeover_touch_updated_at": (
         "UPDATE takeover_sessions SET updated_at=? WHERE id=?"),
+    # ── 归属回填（Issue #6125）──────────────────────────────────────────────
+    # `issue.user_id` 在归因 miss 时落 0；该登录名后续解析成功时由 mgmt 台账
+    # （`grape_t_user_attribution_pending`）驱动 `backfill_issue_user_id_by_login` 回填。
+    # 谓词用「NULL / 空串 / '0' 哨兵」三种字符串比较，**不用 `user_id=0`**：MySQL 对
+    # VARCHAR 列与整数比较会隐式转数字，任何非数字 user_id 都会命中（把真实归属写成 0）。
+    "issue_unattributed_by_login": (
+        "SELECT id FROM issue "
+        "WHERE repo_key=? AND (user_id IS NULL OR user_id='' OR user_id='0') "
+        "AND (LOWER(assignee)=LOWER(?) OR LOWER(created_by)=LOWER(?)) "
+        "ORDER BY id LIMIT ?"),
+    "issue_claim_user_id": (
+        "UPDATE issue SET user_id=? "
+        "WHERE id=? AND (user_id IS NULL OR user_id='' OR user_id='0')"),
 }
 
 
@@ -5168,6 +5181,54 @@ def apply_issue_vcs_existence_any(deleted_ids: list, restored_ids: list,
                 sql, params = _issue_vcs_in_stmt(name, part)
                 cur = c.execute(sql, params)
                 total += int(getattr(cur, "rowcount", 0) or 0)
+    return total
+
+
+# ── 归属回填（Issue #6125）──────────────────────────────────────────────────
+# `issue.user_id` 在归因 miss 时落 0；该登录名后续解析成功时由 mgmt 台账
+# （`grape_t_user_attribution_pending`）驱动本原语回填历史归属。写留在本域（issue 归
+# runtime），调用方只传 (repo_key, login, user_id, limit) —— 三库拓扑不会 1146。
+# SQL 登记在上方 `_ANY_QUERIES`（`issue_unattributed_by_login` / `issue_claim_user_id`）。
+
+
+def backfill_issue_user_id_by_login(repo_key: str, login: str, user_id: Any,
+                                    limit: int = 100, max_pages: int = 10) -> int:
+    """回填该仓库下「assignee/created_by = login 且 user_id 为空/0」的需求行归属。
+
+    Issue #6125：归因 miss 期间建卡的 `issue` 行 user_id 落 0（个人看板与 scope=user 派发
+    口径失真）。登录名后续解析成功时，mgmt 台账驱动本原语把历史行回填成权威 user_id。
+
+    - 候选锁外读（`read_all_any`），写走本域 `_any_tx`（短事务，单库拓扑才持 db_lock）；
+    - 分页 ≤ `limit`（默认 100）/批，最多 `max_pages` 批，避免单仓历史行拖死事件线程；
+    - 已归属行不会被覆盖（UPDATE 带同样的空/0 谓词，天然幂等）。
+    返回实际回填行数。
+    """
+    rk = str(repo_key or "").strip()
+    login_s, uid = str(login or "").strip(), str(user_id or "").strip()
+    if not rk or not login_s or uid in ("", "0"):
+        return 0
+    size = max(1, min(int(limit or 100), 500))
+    total = 0
+    for _ in range(max(1, int(max_pages or 1))):
+        try:
+            rows = read_all_any("issue_unattributed_by_login",
+                                (rk, login_s, login_s, size))
+        except Exception as exc:  # noqa: BLE001 - 回填失败只留痕，不影响解析结果
+            log.warning(f"attribution backfill candidates failed (repo={rk!r}, login={login_s!r}): {exc}")
+            return total
+        ids = [r[0] for r in (rows or []) if r and r[0] is not None]
+        if not ids:
+            return total
+        try:
+            with _any_tx() as c:
+                for issue_id in ids:
+                    cur = c.execute(_any_sql("issue_claim_user_id"), (uid, issue_id))
+                    total += int(getattr(cur, "rowcount", 0) or 0)
+        except Exception as exc:  # noqa: BLE001
+            log.warning(f"attribution backfill write failed (repo={rk!r}, login={login_s!r}): {exc}")
+            return total
+        if len(ids) < size:
+            return total
     return total
 
 

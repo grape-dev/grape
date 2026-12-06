@@ -217,6 +217,155 @@ class TaskCloseBody(BaseModel):
     repo_key: str = ""
     issue_number: int | str = 0
 
+# ===== 归属解析缓存（Issue #6125）=====
+# 归因是每条 webhook 的热路径，而 #6125 之前 um 两跳读**整段在 db_lock 临界区内**：
+# 未映射的高频推送方每条事件都在全局锁内往返。现在：
+#   · 读路径（身份域 / um 两跳）**全部在锁外**执行；
+#   · 进程内负缓存（TTL 60s）：同一 (provider, login) 二次 miss 不再读库、不再写台账；
+#   · 进程内正缓存（TTL 300s）：命中结果直接复用（映射变更由认领/回填与 TTL 收敛）。
+# 缓存键是 (provider, login.lower())，不进任何 label（用户名无界基数）。
+_ATTRIBUTION_NEG_TTL_SEC = 60.0
+_ATTRIBUTION_POS_TTL_SEC = 300.0
+#: 缓存条目上限（防御：随机登录名噪声打满内存；超限整表清空，语义等价于全过期）
+_ATTRIBUTION_CACHE_MAX = 4096
+_ATTRIBUTION_CACHE_LOCK = threading.Lock()
+_ATTRIBUTION_POS: dict[tuple, tuple] = {}   # key -> (expire_at, uid, outcome)
+_ATTRIBUTION_NEG: dict[tuple, float] = {}   # key -> expire_at
+
+
+def _attribution_cache_key(provider: str, login: str) -> tuple:
+    return (str(provider or "").lower(), str(login or "").strip().lower())
+
+
+def _attribution_cache_lookup(key: tuple) -> tuple[str, object, str]:
+    """返回 ('pos', uid, outcome) / ('neg', None, 'miss') / ('', None, '')。"""
+    now = time.monotonic()
+    with _ATTRIBUTION_CACHE_LOCK:
+        pos = _ATTRIBUTION_POS.get(key)
+        if pos is not None:
+            if pos[0] > now:
+                return "pos", pos[1], pos[2]
+            _ATTRIBUTION_POS.pop(key, None)
+        neg = _ATTRIBUTION_NEG.get(key)
+        if neg is not None:
+            if neg > now:
+                return "neg", None, "miss"
+            _ATTRIBUTION_NEG.pop(key, None)
+    return "", None, ""
+
+
+def _attribution_cache_store_hit(key: tuple, uid, outcome: str) -> None:
+    now = time.monotonic()
+    with _ATTRIBUTION_CACHE_LOCK:
+        _ATTRIBUTION_NEG.pop(key, None)
+        if len(_ATTRIBUTION_POS) >= _ATTRIBUTION_CACHE_MAX:
+            _ATTRIBUTION_POS.clear()
+        _ATTRIBUTION_POS[key] = (now + _ATTRIBUTION_POS_TTL_SEC, uid, outcome)
+
+
+def _attribution_cache_store_miss(key: tuple) -> None:
+    now = time.monotonic()
+    with _ATTRIBUTION_CACHE_LOCK:
+        _ATTRIBUTION_POS.pop(key, None)
+        if len(_ATTRIBUTION_NEG) >= _ATTRIBUTION_CACHE_MAX:
+            _ATTRIBUTION_NEG.clear()
+        _ATTRIBUTION_NEG[key] = now + _ATTRIBUTION_NEG_TTL_SEC
+
+
+def clear_attribution_cache() -> None:
+    """清空归属解析缓存（测试用；也可在映射/身份批量变更后用于立即收敛）。"""
+    with _ATTRIBUTION_CACHE_LOCK:
+        _ATTRIBUTION_POS.clear()
+        _ATTRIBUTION_NEG.clear()
+
+
+def _attribution_provider(repo_key: str) -> str:
+    """repo_key → provider（解析失败返回空串，不阻断归属）。"""
+    try:
+        from src.kernel.repo_key import parse_repo_key
+
+        return parse_repo_key(repo_key or "")[0] or ""
+    except Exception:  # noqa: BLE001 - provider 只用于缓存键/指标 label
+        return ""
+
+
+def _record_attribution(outcome: str, provider: str, repo_key: str) -> None:
+    """记一次归因结果（未安装指标时 no-op；绝不影响解析）。"""
+    try:
+        from src.kernel import user_attribution_metrics as _metrics
+
+        _metrics.record(outcome, provider, repo_key)
+    except Exception as _e:  # noqa: BLE001
+        log.debug(f"_get_user_id_by_gitcode: attribution metric skipped: {_e}")
+
+
+def _bot_actor_user_id(provider: str, login: str, repo_key: str):
+    """actor 是本仓库/平台 bot 时返回其 grape 账号 id（不硬编码用户名）。
+
+    bot 身份来源（Issue #6125，沿用 #3348/#4486 已确立口径）：
+    1. `managed_repos.bot_username`（仓库级 bot 配置）；
+    2. 平台 bot 行 / 全局 bot 名单（`get_global_bot_usernames_for`：
+       先取 `grape_t_repo_platforms.bot_username`，再回落 meta 名单）。
+    命中名单后按 `grape_accounts.username`（有效账号）反查 user_id —— 机器人账号自身
+    触发的事件不再落到 `user_id=0`。名单为空/不含该登录名 → None（继续 miss 链）。
+    """
+    _login = str(login or "").strip().lower()
+    if not _login:
+        return None
+    try:
+        from src.domains.mgmt import public as _mgmt
+        _names: list[str] = []
+        if repo_key:
+            _repo_bot = _mgmt.repo_bot_username_any(repo_key)
+            if _repo_bot:
+                _names.append(_repo_bot)
+        try:
+            _names.extend(_mgmt.get_global_bot_usernames_for(provider) or [])
+        except Exception as _ge:  # noqa: BLE001 - 名单不可读时只走仓库级
+            log.debug(f"_get_user_id_by_gitcode: global bot names unavailable: {_ge}")
+        for _name in _names:
+            if not _name or str(_name).strip().lower() != _login:
+                continue
+            _uid = _mgmt.account_id_by_username_valid_any(_name)
+            if str(_uid or "").strip() not in ("", "0", "None"):
+                return _uid
+        return None
+    except Exception as _e:  # noqa: BLE001 - bot 解析失败按普通 miss 处理
+        log.warning(f"_get_user_id_by_gitcode: bot actor resolution failed "
+                    f"(user={login!r}, repo={repo_key!r}): {_e}")
+        return None
+
+
+def _claim_attribution_history(provider: str, login: str, repo_key: str, uid) -> None:
+    """解析成功 → 认领该登录名的待认领台账并回填历史归属（锁外，台账无行即返回）。
+
+    只在解析成功时触发（Spec：没有权威 user_id 就不猜归属）。第一次探针是主键前缀
+    `SELECT 1 ... LIMIT 1`，无台账行时成本等同一次索引读；命中才进入分页回填（≤100/批）。
+    """
+    try:
+        from src.domains.mgmt.public import (backfill_from_pending,
+                                             has_pending_attribution_any)
+
+        if not has_pending_attribution_any(provider, login):
+            return
+        _filled = backfill_from_pending(uid, provider, login)
+        _record_attribution("pending_claim", provider, repo_key)
+        log.info(f"_get_user_id_by_gitcode: pending attribution claimed "
+                 f"(user_id={uid}, login={login!r}, repo={repo_key!r}, backfilled={_filled})")
+    except Exception as _e:  # noqa: BLE001 - 回填失败不影响本次解析结果
+        log.warning(f"_get_user_id_by_gitcode: pending attribution claim failed "
+                    f"(login={login!r}, repo={repo_key!r}): {_e}")
+
+
+def _attribution_hit(key: tuple, uid, outcome: str, provider: str,
+                     repo_key: str, login: str):
+    """命中收尾：写正缓存 + 指标 + （必要时）认领回填。"""
+    _attribution_cache_store_hit(key, uid, outcome)
+    _record_attribution(outcome, provider, repo_key)
+    _claim_attribution_history(provider, login, repo_key, uid)
+    return uid
+
+
 def _get_user_id_by_gitcode(gitcode_user: str, repo_key: str = "") -> int | None:
     """按平台用户名查 user_id（unified_user_mapping.user_id）。
 
@@ -230,46 +379,84 @@ def _get_user_id_by_gitcode(gitcode_user: str, repo_key: str = "") -> int | None
     M5/S51（D31）：身份优先——先按 external_identities（平台登录名权威域，
     协议无关）反查，命中即返回；未命中回退既有 um 名字域链（零危害：不迁
     数据不删表，注册名 ≠ 平台登录名错位在身份域天然消解）。
+
+    Issue #6125（miss 不再永久丢号）：
+    - 解析顺序不变（身份优先 → um 两跳），但**全部读在 db_lock 之外**（此前 um 段整段持锁）；
+    - 全 miss 前先做 bot actor 判定（仓库/平台 bot 名单命中 → 该 bot 账号的归属）；
+    - 仍 miss → 落「待认领台账」`grape_t_user_attribution_pending`（累计 miss，不自动建号、
+      不引入 NULL，`user_id=0` 的兼容语义不变）+ 负缓存 TTL + `grape_user_attribution_total`；
+    - 解析成功 → 若该登录名有台账行，认领并回填历史 `issue.user_id`（≤100/批）。
     """
     if not gitcode_user:
         return None
-    # S51 身份优先归属：external_identities 命中即权威
+    _login = str(gitcode_user).strip()
+    if not _login:
+        return None
+    _provider = _attribution_provider(repo_key)
+    _key = _attribution_cache_key(_provider, _login)
+
+    # ① 进程内缓存（正/负）：命中即返回，不再读库 —— 锁内往返在此之前恒为 0
+    _state, _cached_uid, _cached_outcome = _attribution_cache_lookup(_key)
+    if _state == "pos":
+        _record_attribution(_cached_outcome, _provider, repo_key)
+        return _cached_uid
+    if _state == "neg":
+        # 负缓存期内不读库、不写台账（Spec 风险表：唯一键 upsert 已累计过一次）
+        _record_attribution("miss", _provider, repo_key)
+        return None
+
+    # ② S51 身份优先归属：external_identities 命中即权威（锁外读）
     try:
-        from src.kernel.repo_key import parse_repo_key
         from src.domains.mgmt.public import resolve_user_id_by_platform_login
-        _provider, _, _ = parse_repo_key(repo_key or "")
-        _uid = resolve_user_id_by_platform_login(_provider, gitcode_user)
+        _uid = resolve_user_id_by_platform_login(_provider, _login)
         if _uid:
-            return _uid
+            return _attribution_hit(_key, _uid, "identity_hit", _provider, repo_key, _login)
     except Exception as _e:
         # D33/S53：不吞——resolver 自身 SQL 失败有内部 log，但 import 级失败
         # 原先永久静默回退；留痕供排查（回退 um 兜底行为不变）
         log.warning(f"_get_user_id_by_gitcode: identity-first resolution failed "
-                    f"(user={gitcode_user!r}, repo={repo_key!r}), falling back to um: {_e}")
-    with db_lock:
-        try:
-            # FR-CQ-1: 提取为 um_column_for_repo 工具函数
-            from src.kernel.repo_key import um_column_for_repo
-            from src.domains.mgmt import public as _mgmt_public_um
-            _col = um_column_for_repo(repo_key)
-            # D39/S59：无 um 列平台（gitee 等）跳过兜底（不折叠查 gitcode_user，
-            # 跨平台同名误命中消除；身份优先已在前，此处兜底 miss）
-            if not _col:
-                log.warning(f"_get_user_id_by_gitcode: provider has no um column, skip um fallback "
-                            f"(user={gitcode_user!r}, repo={repo_key!r})")
-                return None
+                    f"(user={_login!r}, repo={repo_key!r}), falling back to um: {_e}")
+
+    # ③ um 两跳（D32 优先链）：**移出 db_lock**（#6125 根因之一是锁内往返；
+    #    mgmt public 原语按拓扑自适应取连接，单库拓扑内部自带短锁，写路径不受影响）
+    try:
+        from src.kernel.repo_key import um_column_for_repo
+        from src.domains.mgmt import public as _mgmt_public_um
+        _col = um_column_for_repo(repo_key)
+        # D39/S59：无 um 列平台（gitee 等）跳过兜底（不折叠查 gitcode_user，
+        # 跨平台同名误命中消除；身份优先已在前，此处兜底 miss）
+        if not _col:
+            log.warning(f"_get_user_id_by_gitcode: provider has no um column, skip um fallback "
+                        f"(user={_login!r}, repo={repo_key!r})")
+        else:
             # 优先链两跳都由 mgmt 域执行（列名经 owner 侧白名单校验）：
             # ① 登录账号存在且启用 ② 任意映射行；谓词/列序与原 SQL 逐字一致。
-            _uid = _mgmt_public_um.mapping_user_id_preferring_account(_col, gitcode_user)
+            _uid = _mgmt_public_um.mapping_user_id_preferring_account(_col, _login)
             if _uid is None:
-                _uid = _mgmt_public_um.mapping_user_id_by_column(_col, gitcode_user)
+                _uid = _mgmt_public_um.mapping_user_id_by_column(_col, _login)
             if _uid is not None:
-                return _uid
-            log.warning(f"_get_user_id_by_gitcode: gitcode_user='{gitcode_user}' not found in unified_user_mapping (user_id will be 0)")
-            return None
-        except Exception as e:
-            log.warning(f"_get_user_id_by_gitcode: query failed for '{gitcode_user}': {e}")
-            return None
+                return _attribution_hit(_key, _uid, "um_hit", _provider, repo_key, _login)
+    except Exception as e:
+        log.warning(f"_get_user_id_by_gitcode: query failed for '{_login}': {e}")
+
+    # ④ bot actor：仓库/平台 bot 名单命中 → 该 bot 账号归属（不硬编码用户名）
+    _bot_uid = _bot_actor_user_id(_provider, _login, repo_key)
+    if _bot_uid is not None:
+        return _attribution_hit(_key, _bot_uid, "bot_hit", _provider, repo_key, _login)
+
+    # ⑤ 全 miss：负缓存（TTL 60s）+ 待认领台账 + 指标；返回值仍是 None（调用方落 0）
+    _attribution_cache_store_miss(_key)
+    _record_attribution("miss", _provider, repo_key)
+    try:
+        from src.domains.mgmt.public import upsert_attribution_pending
+        upsert_attribution_pending(_provider, _login, repo_key)
+    except Exception as _e:  # noqa: BLE001 - 台账写失败不阻断事件
+        log.warning(f"_get_user_id_by_gitcode: pending ledger write failed "
+                    f"(user={_login!r}, repo={repo_key!r}): {_e}")
+    log.warning(f"_get_user_id_by_gitcode: gitcode_user='{_login}' not found in unified_user_mapping "
+                f"(user_id will be 0; recorded in attribution_pending, provider={_provider!r}, "
+                f"repo={repo_key!r})")
+    return None
 
 def _get_feishu_open_id(gitcode_user: str, repo_key: str = "") -> str:
     """按平台用户名查飞书 open_id。
@@ -518,6 +705,7 @@ def ensure_issue_task(repo_key: str, issue_number: int, title: str = "",
     - 最后降级 → 仓库 owner（+ warning 日志）
     - assignee/owner 未注册平台（无 unified_user_mapping）→ user_id=0 落库；
       任务中心 mine 查询 `user_id=? OR user_id=0` 展示（P2 拍板修订：展示，不隐藏）
+      （Issue #6125：miss 同时落「待认领台账」并在该登录名后续解析成功时回填归属）
     - 幂等：同一 issue 已存在 active/processing 任务则复用（2026-09-03 修复#15：不再按 assignee 区分，
       防止 webhook 回声导致同一 issue 产生两个不同 assignee 的任务）
     - Issue #805：creator（创建人 login）落库 created_by；复用路径仅空值回填（幂等不覆盖），
@@ -552,6 +740,9 @@ def ensure_issue_task(repo_key: str, issue_number: int, title: str = "",
     user_id = owner_user_id if str(owner_user_id or "") not in ("", "0") else (_get_user_id_by_gitcode(target, repo_key) if target else 0)
     if user_id is None:
         # 未注册平台用户 → user_id=0（保留原始 assignee 名字，不 fallback 到 owner）
+        # Issue #6125：_get_user_id_by_gitcode 已在 miss 时把 (provider, login, repo) 写进
+        # `grape_t_user_attribution_pending`（并在该登录名后续解析成功时回填本行归属），
+        # 这里保持 user_id=0 的兼容语义（mine 查询 `user_id=? OR user_id=0` 不变）。
         user_id = 0
     # org 归属 = 仓库托管组织（repo 关联需求的唯一权威，issue-244-org-attribution-fix-design.md 方案 B）。
     # 不再信任调用方传入的任意 org_id（如请求上下文 user.org_id），杜绝 #244 式串货漂移；
