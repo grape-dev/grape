@@ -177,7 +177,12 @@ def test_unresolved_error_message_is_actionable(gitee_card):
 
 
 def test_cloud_worker_fails_closed_before_sandbox_with_credential_code():
-    """派生失败必须在建箱前失败并带稳定码，而不是 prepare 线程里抛裸 RuntimeError。"""
+    """派生失败必须在建箱前失败并带稳定码，而不是 prepare 线程里抛裸 RuntimeError。
+
+    源码级守卫（CS8-03 已接受为 Suggestion）：这里守的是「顺序 + 稳定码」这条**契约**，
+    行为级要覆盖需整套 sandbox 后端替身，成本高于收益。维护约定：改 `_cloud_execute_task`
+    的建箱前置流程时同步本用例的锚点字符串，勿用行号定位。
+    """
     import inspect
 
     from src.domains.runtime.engine import cloud_worker as cw

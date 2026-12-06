@@ -40,6 +40,6 @@
     "track",
     "version"
   ],
-  "change_reason": "issue #6022/#6031/#6032: pulls files 响应统一为 {files,_pagination} 信封（结构变更，测试线递进 2.3.1b1）；契约 footer 收敛到可解析的 HEAD 祖先",
-  "source_commit": "78c9fd87b8"
+  "change_reason": "provenance: 制品与基线在含 2.3.1b1 的提交上重新生成（footer 指向该提交，制品内 version 与 footer 树一致）",
+  "source_commit": "18a9da5619"
 }
