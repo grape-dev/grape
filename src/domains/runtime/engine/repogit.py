@@ -4082,17 +4082,35 @@ def stage_linked_worktree_changes(wt_dir: str) -> dict:
         ``{"has_staged": bool, "staged": [真实改动], "assets": [平台产物]}``
     """
     _specs = [f":(exclude){p}*" for p in _PLATFORM_ASSET_PREFIXES]
-    subprocess.run(["git", "-C", wt_dir, "add", "-A", *_specs],
-                   capture_output=True, text=True, timeout=60)
+    # MR !3080 坏味道修复：三次 subprocess 显式检查 returncode——add/diff 失败
+    # 记 warning 后按实际状态继续；reset（剔除平台产物）失败则显式抛错，
+    # 否则平台产物会混入 commit 且调用方无从感知。
+    _r_add = subprocess.run(
+        ["git", "-C", wt_dir, "add", "-A", *_specs],
+        capture_output=True, text=True, timeout=60)
+    if _r_add.returncode != 0:
+        log.warning(f"stage_linked_worktree_changes: git add failed rc="
+                    f"{_r_add.returncode} wt_dir={wt_dir}: "
+                    f"{(_r_add.stderr or '').strip()[:300]}")
     _r = subprocess.run(
         ["git", "-C", wt_dir, "diff", "--cached", "--name-only"],
         capture_output=True, text=True, timeout=30)
+    if _r.returncode != 0:
+        log.warning(f"stage_linked_worktree_changes: git diff --cached failed rc="
+                    f"{_r.returncode} wt_dir={wt_dir}: "
+                    f"{(_r.stderr or '').strip()[:300]}")
     _names = [ln for ln in (_r.stdout or "").splitlines() if ln.strip()]
     _assets = [n for n in _names if _is_platform_asset_path(n)]
     _staged = [n for n in _names if not _is_platform_asset_path(n)]
     if _assets:
-        subprocess.run(["git", "-C", wt_dir, "reset", "-q", "--", *_assets],
-                       capture_output=True, text=True, timeout=30)
+        _r_reset = subprocess.run(
+            ["git", "-C", wt_dir, "reset", "-q", "--", *_assets],
+            capture_output=True, text=True, timeout=30)
+        if _r_reset.returncode != 0:
+            raise RuntimeError(
+                f"stage_linked_worktree_changes: git reset failed rc="
+                f"{_r_reset.returncode} wt_dir={wt_dir} assets={_assets}: "
+                f"{(_r_reset.stderr or '').strip()[:300]}")
     return {"has_staged": bool(_staged), "staged": _staged, "assets": _assets}
 
 

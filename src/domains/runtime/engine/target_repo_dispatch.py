@@ -326,9 +326,6 @@ def _parse_module_line(line: str, add_module, add_descriptive) -> None:
         if tok and _looks_like_module_path(tok, allow_bare_file=True):
             add_module(tok)
             return
-        if len(cells) > 1:
-            # 首列是路径却未命中 -> 可能首列是编号/序号，尝试后续列
-            pass
         if _is_descriptive_entry(first):
             add_descriptive(first)
         return
@@ -443,15 +440,31 @@ def resolve_target_repo(repo_key: str, scene_id: str = "") -> dict:
 
 
 def _default_probe():
-    """默认能力探测：按 test_file(repo_key, ref, path)->bool 判定存在性。"""
+    """默认能力探测：按 test_file(repo_key, ref, path)->bool 判定存在性。
+
+    MR !3080 坏味道修复：探测客户端外层复用（同一探测会话内同仓只
+    create_client 一次）+ path 级缓存（同 (repo,ref,path) 不重复拉取；
+    缓存作用域=单次探测会话，失败也会话内缓存，避免 N+1 重复探测）。
+    """
+    client_cache: dict = {}
+    path_cache: dict = {}
+
     def test_file(repo_key: str, ref: str, path: str) -> bool:
+        _key = (str(repo_key), str(ref or ""), str(path))
+        if _key in path_cache:
+            return path_cache[_key]
         try:
             from src.domains.runtime.vcs.api_client import create_client
-            client = create_client(repo_key)
-            return bool((client.get_file(path, ref=ref or "") or {}).get("content"))
+            _client = client_cache.get(repo_key)
+            if _client is None:
+                _client = create_client(repo_key)
+                client_cache[repo_key] = _client
+            hit = bool((_client.get_file(path, ref=ref or "") or {}).get("content"))
         except Exception as exc:  # noqa: BLE001 - 单文件探测失败视为不存在
             log.debug(f"target_repo probe {repo_key}:{ref}:{path} failed: {exc}")
-            return False
+            hit = False
+        path_cache[_key] = hit
+        return hit
     return test_file
 
 

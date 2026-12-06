@@ -164,13 +164,18 @@ def dispatch_next_node(task: dict, *, source: str = "stream_end") -> dict:
         if status in ("pending_review", "awaiting_input"):
             out["reason"] = f"issue_waiting:{status}"
             return out
+        # 合并单次读取（MR !3080 线上清单坏味道修复）：原先 scene 回退与
+        # scene_uid 各调一次 get_issue_scene，现取一次复用两个字段。
+        try:
+            from src.api.session_store import get_issue_scene
+            _scene_info = get_issue_scene(repo_key, f"#{ident}")
+        except Exception as exc:
+            log.warning(f"auto_handoff get_issue_scene failed: "
+                        f"repo_key={repo_key} ident={ident}: {exc!r}")
+            _scene_info = ("", 0)
         if not scene_id:
             # issue 行场景为空时回退 issue_state 绑定（与派发侧同源）。
-            try:
-                from src.api.session_store import get_issue_scene
-                scene_id = (get_issue_scene(repo_key, f"#{ident}")[0] or "").strip()
-            except Exception:
-                scene_id = ""
+            scene_id = (str(_scene_info[0] or "")).strip()
         target, skip_reason = _next_target(repo_key, scene_id, agent_type)
         out["target_agent"] = target
         if not target:
@@ -196,9 +201,10 @@ def dispatch_next_node(task: dict, *, source: str = "stream_end") -> dict:
 
         scene_uid = 0
         try:
-            from src.api.session_store import get_issue_scene
-            scene_uid = int(get_issue_scene(repo_key, f"#{ident}")[1] or 0)
-        except Exception:
+            scene_uid = int(_scene_info[1] or 0)
+        except (TypeError, ValueError) as exc:
+            log.warning(f"auto_handoff scene_uid parse failed: "
+                        f"repo_key={repo_key} ident={ident}: {exc!r}")
             scene_uid = 0
         if not scene_uid:
             scene_uid = _repo_user_id(repo_key, issue_creator="")
