@@ -100,6 +100,29 @@ class TestClassifier:
         assert detect_in_task_text(
             "本任务实现了修复：评论被账号安全策略拦截时改为 blocked，已合并代码。") is None
 
+    def test_remedy_narrative_not_blocked(self):
+        """QA 第五轮阻断项：把「回帖失败」当作被修复对象的成功叙述不得误判。"""
+        from src.kernel.account_security import detect_in_task_text
+        assert detect_in_task_text(
+            "本任务修复了回帖失败的问题：评论被账号安全策略拦截时任务终态改为 blocked"
+        ) is None
+        assert detect_in_task_text(
+            "本任务处理了回帖失败：评论被账号安全策略拦截的场景已改为 blocked"
+        ) is None
+        assert detect_in_task_text(
+            "修复回帖失败：评论被账号安全策略拦截时置 blocked"
+        ) is None
+
+    def test_remedy_narrative_still_detects_real_failure(self):
+        """收窄不得放过真正的自身失败：处理/修复回帖「时」失败仍是失败证据。"""
+        from src.kernel.account_security import detect_in_task_text
+        reason = detect_in_task_text(
+            "本任务处理回帖时失败：评论被账号安全策略拦截")
+        assert reason is not None
+        reason = detect_in_task_text(
+            "本任务回帖失败：评论被账号安全策略拦截，失败原因已记录")
+        assert reason is not None
+
     def test_structured_error_preferred(self):
         from src.kernel.account_security import find_structured_error
         entries = [
@@ -436,3 +459,59 @@ class TestDashboardI18n:
         # 既有单数 error 块 ~47 个码与新文案都必须可读（不能因复数块非空被短路）
         assert "ACCOUNT_DEACTIVATED" in zh
         assert "ACCOUNT_SECURITY_BLOCKED" in zh
+
+
+# ── 9. dashboard error_code_counts 聚合（验收 5）────────────
+class TestDashboardErrorCodeCounts:
+    def test_failed_tasks_aggregated_by_error_code(self, monkeypatch):
+        """失败任务 errors 按 error_code 聚合，供看板直接消费。"""
+        from src.domains.insight.routes import dashboard
+        from src.domains.runtime import public as rt_public
+
+        def _row(tid, errors_json, exit_code=1):
+            return (tid, "coding", "rt-1", "2026-12-06T00:00:00Z",
+                    "2026-12-06T00:05:00Z", "owner/repo", "6026", 1,
+                    "结果正文", exit_code, errors_json, "{}")
+
+        rows = [
+            _row(1, json.dumps([
+                {"error_code": "ACCOUNT_SECURITY_BLOCKED", "message": "拦截"},
+                {"error_code": "ACCOUNT_SECURITY_BLOCKED", "message": "拦截"},
+            ])),
+            _row(2, json.dumps([{"error_code": "ACCOUNT_DEACTIVATED",
+                                 "message": "停用"}])),
+            _row(3, json.dumps(["纯文本错误，无 error_code"])),
+        ]
+        monkeypatch.setattr(rt_public, "dashboard_failed_tasks",
+                            lambda *a, **kw: rows, raising=False)
+        resp = dashboard.get_ops_overview(
+            repo="", user={"id": 1, "username": "admin", "org_id": 0,
+                           "role": "admin"})
+        counts = resp["tasks"]["error_code_counts"]
+        assert counts["ACCOUNT_SECURITY_BLOCKED"] == 2
+        assert counts["ACCOUNT_DEACTIVATED"] == 1
+
+
+# ── 10. token_resolver 回帖真实 bool（行为变更登记）──────────
+class TestProviderPostBool:
+    def test_provider_result_bool_propagated(self, monkeypatch):
+        """_post_comment_via_provider 返回底层回帖真实结果（不再恒 True）。
+
+        登记：跳过回帖（无结论/场景推荐）→ False，触发上游降级链继续换身份；
+        真正发帖成功 → True。旧实现恒 True 会让降级链误以为送达。
+        """
+        from src.kernel import token_resolver
+        monkeypatch.setattr("src.kernel.repo_key.from_repo_key",
+                            lambda rk: "owner/repo", raising=False)
+
+        class _P:
+            provider_name = "gitcode"
+
+        monkeypatch.setattr("src.kernel.ports.pipeline._post_result_to_issue",
+                            lambda *a, **kw: False, raising=False)
+        assert token_resolver._post_comment_via_provider(
+            _P(), "gitcode:owner/repo", "1", "body", "tok") is False
+        monkeypatch.setattr("src.kernel.ports.pipeline._post_result_to_issue",
+                            lambda *a, **kw: True, raising=False)
+        assert token_resolver._post_comment_via_provider(
+            _P(), "gitcode:owner/repo", "1", "body", "tok") is True

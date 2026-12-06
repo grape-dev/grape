@@ -84,10 +84,26 @@ _SELF_FAILURE_RE = re.compile(
 
 #: 成功语义排除（文本已声明修复/上线/发布成功时，即便含强句式或自述词也不判失败）。
 _SUCCESS_RE = re.compile(
-    r"已修复|已上线|已解决|已核销|修复完成|已归档|已合并|已排除|已收窄|"
+    r"已修复|修复了|已上线|已解决|解决了|处理了|已处理|已核销|修复完成|"
+    r"已归档|已合并|已排除|已收窄|"
     r"已成功发布|发布成功|回帖成功|评论成功|回复成功|"
     r"已发布成功|已回复成功|已评论成功|回帖正常|发布正常|评论正常|"
+    r"改为\s*blocked|置\s*blocked|置为\s*blocked|标记为\s*blocked|"
+    r"终态改为|状态改为|终态置|终态为\s*blocked|"
     r"测试通过|测试全部通过|全部测试通过|验收通过|已通过验收",
+    re.IGNORECASE,
+)
+
+#: 「修复/处理了某失败」式的成功叙述（Issue #6026 验收 2，QA 第五轮阻断项）。
+#: 「本任务修复了回帖失败的问题」「处理了回帖失败」「修复回帖失败」把失败当作被修复
+#: 的**对象**，是成功叙述而非本任务自身回帖失败。仅命中「修复动词（带时态助词）+ 同句
+#: 失败词」或「修复动词紧邻回帖/评论类宾语 + 失败词」；「处理回帖时失败」这类真正的
+#: 自身失败（中间有「时/中」）不匹配，仍按失败证据处理。
+_REMEDY_NARRATIVE_RE = re.compile(
+    r"(?:修复|处理|解决|排除|修正|规避|应对|改进|优化)(?:了|掉|过)"
+    r"[^。；;，,\n]{0,10}?(?:失败|被拦截|受阻|被拒绝|被拒)"
+    r"|(?:修复|处理|解决|排除|修正|规避|应对|改进|优化)"
+    r"\s*(?:回帖|评论|回复|发布|投递)(?:的)?\s*(?:失败|被拦截|受阻|被拒绝|被拒)",
     re.IGNORECASE,
 )
 
@@ -225,7 +241,8 @@ def detect_in_task_text(text: str = "") -> dict | None:
     违反 Issue #6026 验收 2）：
     1. 命中强句式（评论/回帖发布被账号安全策略拦截）；
     2. 含「本任务/本次回帖确实失败」的显式自述标记；
-    3. 不含「已修复/已上线/测试通过/已成功发布」等成功语义。
+    3. 不含「已修复/已上线/测试通过/已成功发布/改为 blocked」等成功语义；
+    4. 失败词不是「修复/处理了某失败（的问题/场景）」式成功叙述的宾语。
     结构化信号优先由 :func:`find_structured_error` 从 agent_tasks.errors 读取；本函数
     只是结构化信号缺失时的保守兜底，宁可漏判也不误杀成功任务。
     """
@@ -233,6 +250,8 @@ def detect_in_task_text(text: str = "") -> dict | None:
     if not blob.strip() or not _PUBLICATION_BLOCKED_RE.search(blob):
         return None
     if _SUCCESS_RE.search(blob):
+        return None
+    if _REMEDY_NARRATIVE_RE.search(blob):
         return None
     if not _SELF_FAILURE_RE.search(blob):
         return None

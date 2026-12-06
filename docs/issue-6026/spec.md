@@ -41,3 +41,12 @@
 - [x] 降级链：机器人身份优先；仍失败落 `RESULT_CARD_FALLBACK`（含 `event_seq`/`event_url`）。
 - [x] 任务表可按错误码聚合（errors JSON + dashboard `error_code_counts`）。
 - [x] 现有测试通过，新增测试覆盖上述场景。
+## 行为变更登记（QA 第五轮复审要求）
+
+- `src/kernel/token_resolver.py::_post_comment_via_provider` 返回值由「恒 True（异常才 False）」
+  改为透传底层 `event_pipeline._post_result_to_issue` 的真实结果。原因：`_post_result_to_issue`
+  在无仓库/无结论/场景推荐等跳过路径返回 None，旧实现把「跳过」当「送达成功」，会让降级发布链
+  误以为机器人身份已发帖而不再换调用方身份。变更后：跳过 → False（继续降级），真实发帖成功 → True。
+  回归：`tests/runtime/test_issue_6026_account_security_blocked.py::TestProviderPostBool`。
+- 看板 `tasks.error_code_counts` 按 `agent_tasks.errors[].error_code` 聚合（验收 5）；
+  回归：`tests/runtime/test_issue_6026_account_security_blocked.py::TestDashboardErrorCodeCounts`。
