@@ -2745,6 +2745,10 @@ def detect_scene_custom_env(scene_id: str, repo: str = "",
     repo_key = _resolve_scene_repo_key(repo, user)
     if repo_key:
         check_repo_access(user, repo_key)
+    if not _scene_row_exists(scene_id, repo_key):
+        if _scene_row_exists_in_other_repo(scene_id, repo_key):
+            raise _scene_error("scene_forbidden", "场景不属于当前仓库")
+        raise _scene_error("scene_not_found", "场景不存在")
     try:
         items, skipped, trace, warnings = _detect(scene_id, repo_key, user.get("id"), lang)
     except Exception as exc:  # noqa: BLE001

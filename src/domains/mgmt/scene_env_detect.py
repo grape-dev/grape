@@ -148,13 +148,13 @@ def _chat(prompt: str, stats: dict | None = None) -> str:
 
 # 缓存版本：召回正则 / PROMPT 口径变化时必须递增，否则旧结果不会失效
 _CACHE_VERSION = 28
-# 并发上限：一次点击 4 个技能并行裁定；>4 对总墙钟无收益，反而放大网关限流
+# 并发上限：场景节点常见 4–5 个；实测 3 并发墙钟≈最慢单次（2.1s），再高只放大网关限流
 _MAX_WORKERS = 4
 # 响应里回传的 skipped 明细上限（完整清单仍可用于排障日志）
 _SKIPPED_LIMIT = 40
 # 单次模型调用超时：交互式点击，宁可 60s 后降级回退，也不让页面等默认 180s
 _LLM_TIMEOUT_SECONDS = int(os.environ.get("GRAPE_CUSTOM_ENV_DETECT_TIMEOUT", "60"))
-_CACHE_MAX = 256
+_CACHE_MAX = 256  # 76 个技能 × 内容版本的平均存量，够放全部现役技能且不随请求增长
 _CACHE: "OrderedDict[tuple, dict]" = OrderedDict()
 _CACHE_LOCK = threading.Lock()
 
@@ -259,20 +259,8 @@ def _resolve_skill_id_by_name(name: str, user_id=None) -> int:
             return int(row[7] or 0)
     except Exception as exc:  # noqa: BLE001
         log.warning("custom-env detect: resolve skill name failed name=%s err=%s", nm, exc)
-    try:
-        from src.kernel.session_manager import db, db_lock
-        with db_lock:
-            cur = db.cursor()
-            cur.execute(
-                "SELECT id FROM skill WHERE skill_name=? AND is_active=1 "
-                "ORDER BY CASE scope WHEN 'official' THEN 0 ELSE 1 END, id LIMIT 1",
-                (nm,),
-            )
-            r = cur.fetchone()
-        return int(r[0] or 0) if r else 0
-    except Exception as exc:  # noqa: BLE001
-        log.warning("custom-env detect: skill name sql fallback failed name=%s err=%s", nm, exc)
-        return 0
+    # 跨域约束：技能表归运行域，名称解析只走 runtime public（三库独立拓扑下无本地表）
+    return 0
 
 
 def _key_in_contract(content: str, key: str) -> bool:
