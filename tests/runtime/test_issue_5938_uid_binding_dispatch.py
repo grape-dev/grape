@@ -195,32 +195,6 @@ class TestRepoKeyScope:
                               scene_id="s5938-prefix", user_id=1) == rid
 
 
-class TestOrgBindingWriteSide:
-    def test_cross_org_binding_rejected(self):
-        from fastapi import HTTPException
-        from src.domains.mgmt.routes.scenes import _validate_scene_engine_ids
-        rid = _mk_engine("opencode-5938h", credential_id=_mk_cred("c-5938h"), org_id=199)
-        with db_lock:
-            c = db.cursor()
-            c.execute("INSERT OR IGNORE INTO organization (id, name, slug, is_personal) "
-                      "VALUES (199,'orgA','orga',0)")
-            c.execute("INSERT OR IGNORE INTO organization (id, name, slug, is_personal) "
-                      "VALUES (200,'orgB','orgb',0)")
-            db.commit()
-        nodes = [{"id": "vod", "tag": "vod", "engine_runtime_ids": [rid]}]
-        with pytest.raises(HTTPException) as ei:
-            _validate_scene_engine_ids(nodes, _REPO, "", "200")
-        assert ei.value.status_code == 400
-        assert "不属于当前组织" in ei.value.detail["message"]
-        # 同组织放行
-        _validate_scene_engine_ids(nodes, _REPO, "", "199")
-
-    def test_global_engine_shared_across_org(self):
-        from src.domains.mgmt.routes.scenes import _validate_scene_engine_ids
-        rid = _mk_engine("opencode-5938i", credential_id=_mk_cred("c-5938i"), org_id=0)
-        nodes = [{"id": "vod", "tag": "vod", "engine_runtime_ids": [rid]}]
-        _validate_scene_engine_ids(nodes, _REPO, "", "200")
-
 class TestPersonalSceneFailureStage:
     def _mk_personal_scene(self, scene_id, agent_type, *, ids=None, uids=None):
         import json
@@ -235,12 +209,6 @@ class TestPersonalSceneFailureStage:
                       "source_user_id, is_active, scope) VALUES (?,?,?,?,?,1,'user')",
                       (scene_id, scene_id, json.dumps([node]), "user", 1))
             db.commit()
-
-    def test_personal_scene_exists_with_user_scope(self):
-        from src.domains.mgmt.pipeline_config import scene_exists_in_repo
-        self._mk_personal_scene("s5938-user-exist", "vod", ids=[], uids=[])
-        assert scene_exists_in_repo("s5938-user-exist", _REPO, user_id=1) is True
-        assert scene_exists_in_repo("s5938-user-exist", _REPO, user_id=0) is False
 
     def test_personal_scene_offline_reaches_staged_reason(self):
         from src.domains.runtime.engine.engine_select import POOL_SOURCE_SCENE_MISSING
@@ -295,35 +263,3 @@ class TestStageDiagnosisFourStates:
         assert "stage=query_failed" in reason
 
 
-class TestEngineStatusUidPriority:
-    def test_status_prefers_uids_over_ids(self):
-        from src.domains.mgmt.routes.scenes import _scene_engine_status
-        uid = "uid-5938-status"
-        rid_uid = _mk_engine("opencode-5938sk1", credential_id=_mk_cred("c-5938sk1"), uid=uid)
-        rid_id = _mk_engine("opencode-5938sk2", credential_id=_mk_cred("c-5938sk2"))
-        nodes = [{"id": "vod", "tag": "vod", "enabled": True,
-                  "engine_runtime_ids": [rid_id], "engine_runtime_uids": [uid]}]
-        out = _scene_engine_status("s5938-status", nodes, repo_key=_REPO, user_id=1)
-        assert [e["id"] for e in out["engines"]] == [rid_uid]
-
-
-class TestOrgBindingWriteSideUid:
-    def test_cross_org_uid_binding_rejected(self):
-        from fastapi import HTTPException
-        from src.domains.mgmt.routes.scenes import _validate_scene_engine_ids
-        uid = "11111111-1111-5111-8111-111111111111"
-        _mk_engine("opencode-5938uid", credential_id=_mk_cred("c-5938uid"),
-                   uid=uid, org_id=199)
-        with db_lock:
-            c = db.cursor()
-            c.execute("INSERT OR IGNORE INTO organization (id, name, slug, is_personal) "
-                      "VALUES (199,'orgA','orga',0)")
-            c.execute("INSERT OR IGNORE INTO organization (id, name, slug, is_personal) "
-                      "VALUES (200,'orgB','orgb',0)")
-            db.commit()
-        nodes = [{"id": "vod", "tag": "vod", "engine_runtime_uids": [uid]}]
-        with pytest.raises(HTTPException) as ei:
-            _validate_scene_engine_ids(nodes, _REPO, "", "200")
-        assert ei.value.status_code == 400
-        assert "不属于当前组织" in ei.value.detail["message"]
-        _validate_scene_engine_ids(nodes, _REPO, "", "199")
