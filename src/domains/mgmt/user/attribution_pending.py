@@ -199,6 +199,9 @@ def backfill_from_pending(user_id: Any, provider: Any, platform_login: Any,
                           limit: int = BATCH_LIMIT) -> int:
     """认领该登录名并回填历史归属，返回回填的 issue 行数。
 
+    Issue #6126 范围标注：**历史数据回填属另立单**（#6126 明确不做回填）——本函数为
+    #6125 既有承载，#6126 验收不覆盖回填行为；保留实现供回填专项单复用。
+
     - 只处理「未认领」的台账行（已认领的说明上一轮已回填过，除非又来了新 miss）；
     - 每仓每批 ≤ `limit`（默认 100）行，循环分页直到该仓 0 行或达 `MAX_REPOS_PER_CALL`；
     - 历史行的写由 runtime public 原语执行（跨域写走 owner 域）。

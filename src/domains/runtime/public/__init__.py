@@ -5198,6 +5198,9 @@ def backfill_issue_user_id_by_login(repo_key: str, login: str, user_id: Any,
     Issue #6125：归因 miss 期间建卡的 `issue` 行 user_id 落 0（个人看板与 scope=user 派发
     口径失真）。登录名后续解析成功时，mgmt 台账驱动本原语把历史行回填成权威 user_id。
 
+    Issue #6126 范围标注：**历史数据回填属另立单**（#6126 明确不做回填）——本原语为
+    #6125 既有承载，#6126 验收不覆盖回填行为；保留实现供回填专项单复用。
+
     - 候选锁外读（`read_all_any`），写走本域 `_any_tx`（短事务，单库拓扑才持 db_lock）；
     - 分页 ≤ `limit`（默认 100）/批，最多 `max_pages` 批，避免单仓历史行拖死事件线程；
     - 已归属行不会被覆盖（UPDATE 带同样的空/0 谓词，天然幂等）。
