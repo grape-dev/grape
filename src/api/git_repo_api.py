@@ -4512,6 +4512,165 @@ def _normalize_pull_files_diff(resp):
 
 
 
+# ===== PR files 变更类型 status 回填（Issue #6112）=====
+
+# GitCode v5 只给新增文件返回 status（"added"），修改/删除/重命名条目省略该字段。
+# 出参契约要求每项都有可消费的变更类型；回填顺序见 _project_pull_files_status。
+_PULL_FILE_STATUS_ALIASES = {
+    "added": "added", "created": "added", "new": "added", "add": "added", "a": "added",
+    "modified": "modified", "changed": "modified", "updated": "modified",
+    "edit": "modified", "modify": "modified", "m": "modified",
+    "removed": "removed", "deleted": "removed", "delete": "removed", "d": "removed",
+    "renamed": "renamed", "rename": "renamed", "r": "renamed",
+    # 上游显式值原样保留：不把 unchanged 改写成 modified（同端点 diff_unavailable_reason
+    # 的 empty_file 判定依赖该值），也不把 copied 改写成 added 丢掉「复制」语义。
+    "unchanged": "unchanged", "copied": "copied", "copy": "copied",
+}
+
+_PULL_FILE_HUNK_RE = re.compile(r"^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@", re.M)
+
+# 变更类型标记只允许出现在首个@@之前的「头部区」，且必须行首锚定：修改文件正文里的
+# 「+--- /dev/null」「+new file mode」「+rename from ...」等字面量不能被误判为新增/删除/改名。
+_PULL_FILE_ADD_HEADER_RE = re.compile(r"^(?:new file mode|--- /dev/null$)", re.M)
+_PULL_FILE_REMOVE_HEADER_RE = re.compile(r"^(?:deleted file mode|\+\+\+ /dev/null$)", re.M)
+_PULL_FILE_RENAME_HEADER_RE = re.compile(r"^(?:rename from|rename to)\b", re.M)
+
+
+def _canonical_pull_file_status(value):
+    """显式 status 归一为规范枚举；未知/缺失返回 None（交给后续推断）。"""
+    if not isinstance(value, str):
+        return None
+    return _PULL_FILE_STATUS_ALIASES.get(value.strip().lower())
+
+
+# GitCode v5 在 ``patch`` 内提供权威变更类型布尔标记（PR #3074 实测 64/64 条目均有
+# ``new_file``/``deleted_file``/``renamed_file``），item 级 ``status`` 只在新增文件出现。
+# 这三个标记是平台真值，必须优先于任何 diff 文本/行数推断消费。
+_PULL_FILE_PATCH_FLAG_KEYS = ("new_file", "deleted_file", "renamed_file")
+
+
+def _pull_file_status_from_flags(*sources):
+    """按上游布尔标记判定变更类型；标记缺失（非 GitCode/GitLab 形态）返回 None。
+
+    只把 ``True`` 当作权威信号：``renamed`` > ``new_file`` > ``deleted_file``（改名条目
+    可能同时带新增/删除标记，语义上先判改名）。标记存在但全为 ``False`` 不是变更类型，
+    由调用方在显式 status 之后按 ``modified`` 兜底——避免把上游显式 ``unchanged`` 等
+    权威值提前改写成 modified。
+    """
+    for flag, status in (("renamed_file", "renamed"), ("new_file", "added"), ("deleted_file", "removed")):
+        if any(isinstance(source, dict) and source.get(flag) is True for source in sources):
+            return status
+    return None
+
+
+def _pull_file_has_flags(*sources) -> bool:
+    """上游是否带权威布尔标记（即使全为 False，也说明这是普通修改）。"""
+    return any(isinstance(source, dict) and
+               any(key in source for key in _PULL_FILE_PATCH_FLAG_KEYS)
+               for source in sources)
+
+
+def _pull_diff_header(diff: str) -> str | None:
+    """返回首个 ``@@`` 之前的头部区；无 hunk 行时返回整段（纯头部 diff）。
+
+    纯头部 diff（空文件新增/删除、100% 改名）没有 ``@@``，头部区就是全文；此时仍要
+    探测行首锚定的 git 标记，否则会把可证的新增/删除/改名误判成 modified。
+    """
+    head = _PULL_FILE_HUNK_RE.search(diff)
+    return diff[:head.start()] if head else diff
+
+
+def _pull_file_is_renamed(item: dict, diff: str) -> bool:
+    """重命名标记：上游改名布尔位、路径字段、或头部区的 rename from/to 头。
+
+    ``old_path`` 在 GitLab/Gitcode 的**普通修改**条目上也存在且等于 ``filename``；
+    只有旧路径与新路径确实不同才是改名，不能只看真值（否则所有条目都被判 renamed）。
+    """
+    if item.get("renamed_file") is True:
+        return True
+    old = item.get("previous_filename") or item.get("old_path") or item.get("old_filename")
+    new = item.get("filename") or item.get("new_path") or ""
+    if old and old != new:
+        return True
+    header = _pull_diff_header(diff)
+    return bool(header and _PULL_FILE_RENAME_HEADER_RE.search(header))
+
+
+def _pull_file_status_from_diff(diff: str) -> str | None:
+    """按统一 diff 的头部/首个 hunk 判断变更类型；无法证明时返回 modified。
+
+    - 头部区（首个 ``@@`` 之前；无 hunk 时即全文）只认行首锚定的 git 标记：
+      new/deleted file mode、``--- /dev/null``/``+++ /dev/null``；
+    - 头部缺失时 ``@@ -0,0 +1,N`` 存在歧义：既可能是新文件，也可能是空文件追加
+      （GitCode 对省略 status 的文件更可能是修改）。F2 取舍：无头部时优先判 modified，
+      只有带了 new file mode/``--- /dev/null`` 头部的新增才判 added。
+    """
+    header = _pull_diff_header(diff) or ""
+    if _PULL_FILE_ADD_HEADER_RE.search(header):
+        return "added"
+    if _PULL_FILE_REMOVE_HEADER_RE.search(header):
+        return "removed"
+    head = _PULL_FILE_HUNK_RE.search(diff)
+    if head:
+        old_start, new_start = int(head.group(1)), int(head.group(2))
+        if new_start == 0 and old_start > 0:
+            return "removed"
+    return "modified"
+
+
+def _project_pull_files_status(resp):
+    """Issue #6112: 为每个 PR 文件条目回填规范 ``status``。
+
+    优先级（权威在前，推断兜底）：
+    1. 上游布尔标记为真（``patch`` 或 item 级 new_file/deleted_file/renamed_file）
+       → added/removed/renamed
+    2. 上游显式 status（同义词归一；已登记的 unchanged/copied 原样保留，未知值继续推断）
+    3. 改名标记（旧路径与新路径不同、或 diff 的 rename from/to）→ ``renamed``
+    4. 上游布尔标记存在但全为 false → ``modified``（证明文件仍在）
+    5. 统一 diff 头（new/deleted file mode、/dev/null、hunk 起始行 0）→ added/removed/modified
+    6. 无任何可证信号 → ``modified``
+
+    入口是「PR 变更文件列表」，出现在此即已发生变更，故无任何可证信号时保守取
+    ``modified``——**绝不回填 ``unchanged``**。尤其二进制/超大文件上传省略 diff
+    （``diff_unavailable_reason=binary/too_large``）但仍是真实变更，标 ``unchanged``
+    会与其原因自相矛盾（QA F2）。上游显式给出的 ``unchanged`` 是权威值，不能改写。
+    """
+    for item in _iter_pull_file_dicts(resp):
+        patch = item.get("patch")
+        diff = item.get("diff")
+        if not isinstance(diff, str) or not diff:
+            diff = patch.get("diff") if isinstance(patch, dict) else ""
+        if not isinstance(diff, str):
+            diff = ""
+
+        flagged = _pull_file_status_from_flags(item, patch)
+        if flagged:
+            item["status"] = flagged
+            continue
+
+        explicit = _canonical_pull_file_status(item.get("status"))
+        if explicit:
+            item["status"] = explicit
+            continue
+
+        if _pull_file_is_renamed(item, diff):
+            item["status"] = "renamed"
+            continue
+
+        if _pull_file_has_flags(item, patch):
+            item["status"] = "modified"
+            continue
+
+        inferred = _pull_file_status_from_diff(diff) if diff else None
+        if inferred:
+            item["status"] = inferred
+            continue
+        # 无 diff 可判：二进制/too_large 或行数证明内容变化 → modified；行数均零/缺失
+        # （无法证明）也不得标 unchanged，列表内条目默认按 modified 处理。
+        item["status"] = "modified"
+    return resp
+
+
 # ===== PR files 顶层 diff 别名投影（Issue #1786，#1790/#1786 移植）=====
 
 _PULL_FILES_BINARY_EXTENSIONS = frozenset((
@@ -4624,7 +4783,11 @@ def _project_pull_files_diff(resp):
                         "Issue #731: file diff content is always normalized to the unified field path .patch.diff; "
                         "top-level .diff (if returned by the provider) is merged into .patch.diff. "
                         "Issue #750: doubly JSON-encoded patch strings are inner-decoded, so .patch.diff "
-                        "is always a bare diff text string (single json.loads downstream).")
+                        "is always a bare diff text string (single json.loads downstream). "
+                        "Issue #6112: every file entry carries a status. Provider-supplied values "
+                        "(including unchanged/copied) are preserved; when omitted, status is inferred from "
+                        "authoritative patch flags (new_file/deleted_file/renamed_file) first, then rename "
+                        "markers and diff headers. Inference never returns unchanged.")
 def list_pull_files(owner: str, repo: str, number: int, page: int = Query(1, ge=1),
                     per_page: int = Query(100, ge=1, le=100),
                     user: dict = Depends(get_current_user_or_api_key), p: str = Depends(_provider)):
@@ -4633,8 +4796,10 @@ def list_pull_files(owner: str, repo: str, number: int, page: int = Query(1, ge=
     resp = _vcs_req(p, "GET", _vcs_url(owner, repo, f"/pulls/{number}/files",
                                        {"page": page, "per_page": per_page}, p),
                     _repo_token(owner, repo, user, p))
+    # Issue #6112：先回填变更类型 status（上游仅新增文件带 status）
     # Issue #1786（#1790/#1786 移植）：归一化后纯投影——顶层 diff 别名 + diff_unavailable_reason
-    return _project_pull_files_diff(_normalize_pull_files_diff(resp))
+    return _project_pull_files_status(
+        _project_pull_files_diff(_normalize_pull_files_diff(resp)))
 
 
 # ── Issue #996：产物预检/清理（由 weekly-10 迁入） ──
