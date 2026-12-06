@@ -71,7 +71,9 @@ class TestA2AForceCancelledStateSource6047(A2AGuardTestBase):
         assert self._events_for("coding") == [], "非 force 重试不得创建任务"
         assert any(r[0] == "task_cancelled" for r in self._skips_for())
 
-    def test_force_redispatch_cancelled_open_issue(self):
+    def test_force_redispatch_cancelled_open_issue(self, monkeypatch):
+        from src.api import a2a_dispatch_idempotency as _idem
+        monkeypatch.setattr(_idem, "_vcs_issue_state", lambda *a, **k: "open")
         _clean_issue_rows()
         _seed_issue(5, "cancelled", "user_cancelled")
         client = self._setup()
@@ -84,8 +86,8 @@ class TestA2AForceCancelledStateSource6047(A2AGuardTestBase):
         assert len(self._events_for("coding")) == 1, "force 重发应创建新任务"
 
     def test_force_does_not_bypass_vcs_closed(self, monkeypatch):
-        from src.domains.runtime import issues_center as _ic
-        monkeypatch.setattr(_ic, "_issue_repo_state_closed", lambda *a, **k: True)
+        from src.api import a2a_dispatch_idempotency as _idem
+        monkeypatch.setattr(_idem, "_vcs_issue_state", lambda *a, **k: "closed")
         _clean_issue_rows()
         _seed_issue(5, "cancelled", "user_cancelled")
         client = self._setup()
@@ -101,9 +103,9 @@ class TestA2AForceCancelledStateSource6047(A2AGuardTestBase):
         assert any(r[0] == "issue_closed" for r in self._skips_for())
 
     def test_vcs_closed_source_normalized_to_vcs(self, monkeypatch):
-        from src.domains.runtime import issues_center as _ic
+        from src.api import a2a_dispatch_idempotency as _idem
         from src.api.a2a_dispatch_idempotency import check_issue_lifecycle
-        monkeypatch.setattr(_ic, "_issue_repo_state_closed", lambda *a, **k: True)
+        monkeypatch.setattr(_idem, "_vcs_issue_state", lambda *a, **k: "closed")
         _clean_issue_rows()
         _seed_issue(5, "processing")
         out = check_issue_lifecycle(REPO_KEY, 5)
