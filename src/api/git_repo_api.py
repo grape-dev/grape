@@ -4704,11 +4704,25 @@ def _pull_stats_cached(key: str):
         return dict(stats)
 
 
-def _pull_stats_cache_store(key: str, stats: dict, ttl: float) -> None:
-    """落一条缓存（替 key，TTL 由调用方决定）；ttl<=0 = 不落。"""
+def _pull_stats_cache_store(key: str, stats: dict, ttl: float, *, keep_complete: bool = False) -> bool:
+    """落一条缓存（替 key，TTL 由调用方决定）；ttl<=0 = 不落。
+
+    ``keep_complete=True``：该键已有**未过期的完整**（三字段均非 null）条目时放弃本次写入
+    （返回 ``False``）。只给负缓存用：锁表满淘汰在飞锁后同一键可能同时存在两把锁
+    （见 `_pull_stats_fetch_lock`），一败一成并发时，失败方的全 null 不得覆盖刚写成的
+    完整答案（否则 15s 内 PR 统计恒 null）。正向覆盖负向是收敛方向，不需要该保护。
+    """
     if not key or ttl <= 0:
-        return
+        return False
+    now = time.time()
     with _PULL_STATS_CACHE_LOCK:
+        if keep_complete:
+            cur = _PULL_STATS_CACHE.get(key)
+            if cur is not None:
+                cur_stats, cur_expires_at = cur
+                if cur_expires_at >= now and not any(
+                        cur_stats.get(k) is None for k in _PULL_STAT_FIELDS):
+                    return False
         if len(_PULL_STATS_CACHE) >= _PULL_STATS_CACHE_MAX:
             # 简单淘汰：先清过期项，仍超限就整体清空（统计缓存可再生，不值得维护 LRU 链表）。
             # 快照 `list(...)` 后再删除：直接对 `.items()` 推导 + pop 会在并发写时抛
@@ -4719,7 +4733,8 @@ def _pull_stats_cache_store(key: str, stats: dict, ttl: float) -> None:
                     _PULL_STATS_CACHE.pop(k, None)
             if len(_PULL_STATS_CACHE) >= _PULL_STATS_CACHE_MAX:
                 _PULL_STATS_CACHE.clear()
-        _PULL_STATS_CACHE[key] = (dict(stats), time.time() + ttl)
+        _PULL_STATS_CACHE[key] = (dict(stats), now + ttl)
+        return True
 
 
 def _pull_stats_cache_put(key: str, stats: dict) -> None:
@@ -4734,8 +4749,12 @@ def _pull_stats_fail_put(key: str, stats: dict) -> None:
 
     正向 TTL 600s 会把一次上游故障钉 10 分钟，所以降级结果只活 `GRAPE_PULL_STATS_FAIL_TTL_S`
     （默认 15s）；设 0 = 关闭负缓存（等待者醒来即重试）。
+
+    ``keep_complete=True``：同键已有未过期的完整条目时**不写**。锁表满会淘汰在飞锁
+    （`_pull_stats_fetch_lock`），此后同键可有两把锁并发回源——失败方不得把成功方刚写成
+    的完整答案覆盖成全 null（CS7-10）。
     """
-    _pull_stats_cache_store(key, stats, _pull_stats_fail_ttl())
+    _pull_stats_cache_store(key, stats, _pull_stats_fail_ttl(), keep_complete=True)
 
 
 def _pull_stats_fetch_lock(key: str):
@@ -4743,7 +4762,9 @@ def _pull_stats_fetch_lock(key: str):
 
     架构守护第 5 轮建议（非发现项）：读未命中时每个线程各回源一次，同一 head 冷启动
     瞬间 N 个并发请求会各拉一次 1.38MB 文件列表。锁表按 key 建锁、命中即复用；表满时
-    整体清空（极少数并发会退化为多拉一次，不影响正确性）。
+    **按最老键逐条淘汰**（不是 ``clear()``：整体清空会让同键的在飞线程各拿一把新锁）。
+    被淘汰的锁若仍在飞，该键最多退化为「多回源一次」，不影响结果——失败方也不得覆盖
+    已写成的完整答案（见 `_pull_stats_fail_put` 的 ``keep_complete``）。
     """
     if not key:
         return None

@@ -659,3 +659,42 @@ def test_fetch_lock_table_evicts_per_key(monkeypatch):
     assert len(gr._PULL_STATS_FETCH_LOCKS) == 3, "超限必须先淘汰再插入"
     assert "k0" not in gr._PULL_STATS_FETCH_LOCKS, "应淘汰最老键"
     assert gr._pull_stats_fetch_lock("k2") is locks[2], "未被淘汰的键必须复用原锁（single-flight 不失效）"
+
+
+# ---------------- 第 7 轮 Suggestion（CS7-10）：负缓存不得覆盖完整答案
+def test_negative_cache_does_not_overwrite_complete_entry():
+    """负缓存（降级全 null）已有未过期完整条目时放弃写入。"""
+    key = "t:o/r#1@sha:bot"
+    gr._pull_stats_cache_put(key, {"changed_files": 3, "additions": 4, "deletions": 1})
+    gr._pull_stats_fail_put(key, {k: None for k in gr._PULL_STAT_FIELDS})
+    assert gr._pull_stats_cached(key) == {"changed_files": 3, "additions": 4, "deletions": 1}, \
+        "失败方不得把已写成的完整答案覆盖成全 null"
+
+
+def test_evicted_inflight_lock_does_not_let_failure_erase_success(monkeypatch):
+    """CS7-10 触发面：淘汰在飞锁 → 同键两把锁 → 一败一成，缓存必须仍是完整答案。"""
+    monkeypatch.setenv("GRAPE_PULL_STATS_FETCH_LOCKS_MAX", "1")
+    detail = {"head": {"sha": "dup"}}
+    key = gr._pull_stats_cache_key("o", "r", 7, "gitcode", detail, {"agent_type": "vod"})
+    lock1 = gr._pull_stats_fetch_lock(key)          # 第一把锁（模拟在飞线程持有）
+    gr._pull_stats_fetch_lock("other-key")          # 表满 → 淘汰 key 的锁
+    lock2 = gr._pull_stats_fetch_lock(key)          # 同键第二把锁（不同对象）
+    assert lock1 is not lock2, "夹具失效：淘汰后必须拿到新锁才能复现双锁"
+
+    gr._pull_stats_cache_put(key, {"changed_files": 2, "additions": 1, "deletions": 1})
+    with lock2:
+        gr._pull_stats_fail_put(key, {k: None for k in gr._PULL_STAT_FIELDS})
+    assert gr._pull_stats_cached(key) == {"changed_files": 2, "additions": 1, "deletions": 1}, \
+        "一败一成并发后缓存被降级成 null（负缓存覆盖了正向答案）"
+
+
+def test_negative_guard_only_blocks_unexpired_complete_entry():
+    """保护只挡「未过期的完整条目」：过期后负缓存照常落（串行放大仍被抑制）。"""
+    key = "t:o/r#2@sha:bot"
+    complete = {"changed_files": 1, "additions": 2, "deletions": 3}
+    neg = {k: None for k in gr._PULL_STAT_FIELDS}
+    assert gr._pull_stats_cache_store(key, complete, 60) is True
+    assert gr._pull_stats_cache_store(key, neg, 15, keep_complete=True) is False
+    gr._PULL_STATS_CACHE[key] = (dict(complete), 0.0)      # 已过期
+    assert gr._pull_stats_cache_store(key, neg, 15, keep_complete=True) is True
+    assert gr._pull_stats_cached(key) == neg
