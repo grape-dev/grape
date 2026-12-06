@@ -3790,6 +3790,9 @@ _ANY_QUERIES: dict[str, str] = {
         "UPDATE skill SET download_count=COALESCE(download_count,0)+1 WHERE id=?"),
     "skill_intro_override_update": (
         "UPDATE skill SET intro_override=?, updated_at=datetime('now') WHERE id=?"),
+    "skill_custom_vars_update": (
+        "UPDATE skill SET custom_vars=?, updated_at=datetime('now') WHERE id=?"),
+    "skill_custom_vars_by_id": "SELECT custom_vars FROM skill WHERE id=?",
     "skill_intro_override_by_id": (
         "SELECT intro_override FROM skill WHERE id=?"),
     "skill_version_latest": (

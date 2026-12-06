@@ -77,3 +77,30 @@ def test_credential_rows_get_specific_placeholder(monkeypatch):
     assert by["HUAWEICLOUD_SDK_AK"]["placeholder"] == by["HUAWEICLOUD_SDK_AK"]["fill"]
     assert "的值" not in by["HUAWEICLOUD_SDK_AK"]["placeholder"]
     assert "的值" not in by["HUAWEICLOUD_SDK_SK"]["placeholder"]
+
+
+def test_declared_vars_take_priority(monkeypatch):
+    """技能页声明的自定义变量优先：直接成行，不调用模型。"""
+    monkeypatch.setattr(
+        pipeline_config, "get_pipeline_config",
+        lambda *a, **k: {"nodes": [{"id": "qa", "skill": "regression-gate", "skill_id": 84}]},
+    )
+    monkeypatch.setattr(detect_mod, "_skill_text", lambda sid: ("regression-gate", "regression-gate", "plain text"))
+    monkeypatch.setattr(detect_mod, "_declared_vars", lambda sid: [
+        {"name": "RG_TASK_TYPE", "desc": "回归任务类型", "example": "PR 订阅"},
+        {"name": "VODTOKEN", "desc": "Grape 用户 API key"},
+    ])
+    called = {"n": 0}
+
+    def _boom(*a, **k):
+        called["n"] += 1
+        return {"required": [], "demoted": []}
+
+    monkeypatch.setattr(detect_mod, "_judge", _boom)
+
+    items, _, trace, _ = detect_mod.detect("s1", "gitcode:o/r", user_id=1)
+    by = {i["name"]: i for i in items}
+    assert set(by) == {"RG_TASK_TYPE", "VODTOKEN"}
+    assert by["RG_TASK_TYPE"]["fill"] == "回归任务类型"
+    assert by["RG_TASK_TYPE"]["source"] == "declared"
+    assert called["n"] == 0 and trace.get("declared_hits") == 1

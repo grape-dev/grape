@@ -429,5 +429,12 @@
       "uploadAiFail": "Uploaded, but AI analysis failed — retry on the detail page",
       "aiUnavailable": "AI settings are not ready — refresh the page and try again"
     }
-  }
+  },
+  "skill_custom_vars": "Custom variables",
+  "skill_custom_vars_hint": "Variables the user must provide before running this skill; the scene detector reads this list first.",
+  "skill_custom_vars_empty": "No custom variables declared yet (add them when editing info).",
+  "edit_custom_vars": "Custom variables",
+  "edit_custom_var_desc": "Description (≤200 chars)",
+  "edit_custom_var_example": "Example (optional)",
+  "edit_custom_var_add": "Add variable"
 }

@@ -393,6 +393,16 @@
               <p class="skd-ov-text">{{ formatOverviewText(slot.text) }}</p>
             </div>
           </div>
+          <div class="skd-card skd-ov-full" data-block="custom-vars">
+            <h2 class="skd-h2">{{ tt('skill_custom_vars') }}</h2>
+            <p class="skd-hint">{{ tt('skill_custom_vars_hint') }}</p>
+            <div v-for="cv in customVars" :key="'cv-' + cv.name" class="skd-cv-row">
+              <code class="skd-cv-name">{{ cv.name }}</code>
+              <span class="skd-cv-desc">{{ cv.desc || '—' }}</span>
+              <span v-if="cv.example" class="skd-cv-eg">{{ cv.example }}</span>
+            </div>
+            <p v-if="!customVars.length" class="skd-hint">{{ tt('skill_custom_vars_empty') }}</p>
+          </div>
           <div class="skd-card skd-comments skd-ov-full">
             <h2 class="skd-h2">
               {{ tt('user_comments') }}<span class="skd-count">{{ skdComments.total }}</span>
@@ -940,6 +950,20 @@
             >
               {{ metaCtx.aiBusy && metaCtx.aiTarget === slot.key ? '…' : '✦' }}
             </button>
+          </div>
+          <div class="me-row me-row--vars">
+            <div class="me-l">{{ tt('edit_custom_vars') }}</div>
+            <div class="me-r">
+              <div v-for="(cv, ci) in metaCtx.customVars" :key="'mcv-' + ci" class="me-cv-row">
+                <input v-model="cv.name" class="me-i me-cv-name" placeholder="HUAWEI_AK" maxlength="64" />
+                <input v-model="cv.desc" class="me-i" :placeholder="tt('edit_custom_var_desc')" maxlength="200" />
+                <input v-model="cv.example" class="me-i" :placeholder="tt('edit_custom_var_example')" maxlength="100" />
+                <button class="me-cv-del" :disabled="metaCtx.scope === 'official'" @click="metaCtx.customVars.splice(ci, 1)">×</button>
+              </div>
+              <button class="me-add" :disabled="metaCtx.scope === 'official'" @click="metaCtx.customVars.push({ name: '', desc: '', example: '' })">
+                + {{ tt('edit_custom_var_add') }}
+              </button>
+            </div>
           </div>
         </div>
       </div>
@@ -1717,6 +1741,10 @@ function formatOverviewText(text) {
     })
     .join('\n')
 }
+const customVars = computed(function () {
+  const list = (detail.value && detail.value.custom_vars) || []
+  return Array.isArray(list) ? list.filter(function (x) { return x && x.name }) : []
+})
 const overviewSlots = computed(function () {
   var slots = extractOverview(detail.value)
   var ov = (detail.value && detail.value.intro_override) || {}
@@ -2739,6 +2767,9 @@ function askEditMeta(s) {
     if (ovSrc[k]) intro[k] = String(ovSrc[k])
   })
   metaCtx.intro = intro
+  metaCtx.customVars = ((s && s.custom_vars) || []).map(function (x) {
+    return { name: x.name || '', desc: x.desc || '', example: x.example || '' }
+  })
   metaCtx.busy = false
   metaCtx.aiBusy = false
 }
@@ -2875,6 +2906,9 @@ function doEditMeta() {
     if (v) introOut[k] = v
   })
   payload.intro = introOut
+  payload.custom_vars = (metaCtx.customVars || []).map(function (x) {
+    return { name: String(x.name || '').trim().toUpperCase(), desc: String(x.desc || '').trim(), example: String(x.example || '').trim() }
+  }).filter(function (x) { return x.name })
   metaCtx.busy = true
   G.API.patch('/skills/' + encodeURIComponent(metaCtx.id), payload)
     .then(function (r) {
@@ -5212,4 +5246,12 @@ onMounted(function () {
   font-size: 13px;
   line-height: 1.7;
 }
+.skd-cv-row { display: flex; gap: 10px; align-items: baseline; padding: 6px 0; border-top: 1px solid var(--b); }
+.skd-cv-row:first-of-type { border-top: 0; }
+.skd-cv-name { font-size: 12.5px; color: var(--a-text); background: var(--bg); border-radius: 6px; padding: 1px 6px; }
+.skd-cv-desc { flex: 1; font-size: 13px; color: var(--t2); }
+.skd-cv-eg { font-size: 12px; color: var(--t3); }
+.me-cv-row { display: grid; grid-template-columns: 150px 1fr 1fr 28px; gap: 6px; margin-bottom: 6px; }
+.me-cv-del { border: 0; background: transparent; color: var(--t3); cursor: pointer; }
+.me-add { border: 1px dashed var(--b); background: transparent; color: var(--a-text); border-radius: 8px; padding: 4px 10px; font-size: 12px; cursor: pointer; }
 </style>

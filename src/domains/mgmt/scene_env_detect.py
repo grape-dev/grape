@@ -147,7 +147,7 @@ def _chat(prompt: str, stats: dict | None = None) -> str:
 
 
 # 缓存版本：召回正则 / PROMPT 口径变化时必须递增，否则旧结果不会失效
-_CACHE_VERSION = 28
+_CACHE_VERSION = 29
 # 并发上限：场景节点常见 4–5 个；实测 3 并发墙钟≈最慢单次（2.1s），再高只放大网关限流
 _MAX_WORKERS = 4
 # 响应里回传的 skipped 明细上限（完整清单仍可用于排障日志）
@@ -393,6 +393,19 @@ _CRED_KEYS = {
 }
 
 
+
+
+def _declared_vars(skill_id: int) -> list[dict]:
+    """技能详情页「自定义变量说明」里声明的变量（优先于 SKILL.md 扫描）。"""
+    try:
+        from src.domains.runtime import public as rt
+
+        row = rt.read_one_any("skill_custom_vars_by_id", (int(skill_id),))
+        data = json.loads((row[0] if row else "") or "[]")
+        return [x for x in data if isinstance(x, dict) and x.get("name")] if isinstance(data, list) else []
+    except Exception:  # noqa: BLE001
+        return []
+
 def _skill_result(skill_id: int, agent: str, stats: dict | None = None, lang: str = "zh") -> tuple[str, list[dict], list[dict]]:
     """单个技能的（名称, required, other）。带内容哈希缓存。"""
     stats = stats if isinstance(stats, dict) else {}
@@ -401,6 +414,22 @@ def _skill_result(skill_id: int, agent: str, stats: dict | None = None, lang: st
     if not content:
         return name, [], []
     cache_key = (_CACHE_VERSION, skill_id, hashlib.sha1(content.encode("utf-8", "replace")).hexdigest()[:16], lang)
+    _declared = _declared_vars(skill_id)
+    if _declared:
+        # 作者已声明：直接生成配置行，不再让模型猜
+        stats["declared_hits"] = stats.get("declared_hits", 0) + 1
+        rows = []
+        for it in _declared:
+            nm = str(it.get("name") or "").strip().upper()
+            if not nm:
+                continue
+            desc = str(it.get("desc") or "").strip()
+            fill = desc[:40] or _FILL_HINTS.get(nm, (None, nm))[1]
+            rows.append({"name": nm, "fill": fill,
+                         "example": str(it.get("example") or ""),
+                         "placeholder": fill, "source": "declared"})
+        return name, rows, []
+
     with _CACHE_LOCK:
         cached = _CACHE.get(cache_key)
     if cached is not None:

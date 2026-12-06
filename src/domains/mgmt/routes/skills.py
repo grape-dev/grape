@@ -791,6 +791,12 @@ def _decorate_skill_detail(payload: dict, user: dict, scope: str, content: str) 
         payload["intro_override"] = json.loads((_ov[0] if _ov else "") or "{}") or {}
     except Exception:
         payload["intro_override"] = {}
+    # 自定义变量说明（技能作者声明；场景配置项识别优先读这一份）
+    try:
+        _cv = _rt_skills.read_one_any("skill_custom_vars_by_id", (sid,))
+        payload["custom_vars"] = json.loads((_cv[0] if _cv else "") or "[]") or []
+    except Exception:
+        payload["custom_vars"] = []
 
     if scope == "official":
         payload["version"] = _ensure_official_skill_version(
@@ -2115,7 +2121,7 @@ def patch_skill_meta(skill_id: int, body: dict = Body(...),
 
     allowed = {"tags", "summary", "description", "category_id",
                "cat_l1_id", "cat_l2_id", "agent_type", "clear_category", "intro",
-               "display_name"}
+               "custom_vars", "display_name"}
     unknown = sorted(set(body) - allowed)
     if unknown:
         raise HTTPException(status_code=400, detail={
@@ -2203,6 +2209,40 @@ def patch_skill_meta(skill_id: int, body: dict = Body(...),
                 cleaned_intro[key] = val
         _rt_skills.exec_any("skill_intro_override_update", (
             json.dumps(cleaned_intro, ensure_ascii=False), int(skill_id)))
+
+    if "custom_vars" in body:
+        raw = body.get("custom_vars")
+        if raw is None:
+            raw = []
+        if not isinstance(raw, list):
+            raise HTTPException(status_code=400, detail={
+                "code": 400, "message": "custom_vars 必须为数组"})
+        cleaned_vars, seen_names = [], set()
+        for item in raw[:50]:
+            if not isinstance(item, dict):
+                raise HTTPException(status_code=400, detail={
+                    "code": 400, "message": "custom_vars 每项必须为对象"})
+            name = str(item.get("name") or "").strip().upper()
+            desc = str(item.get("desc") or "").strip()
+            example = str(item.get("example") or "").strip()
+            if not name:
+                continue
+            if not re.match(r"^[A-Z][A-Z0-9_]{1,63}$", name):
+                raise HTTPException(status_code=400, detail={
+                    "code": 400, "message": f"变量名不合法：{name}"})
+            if name in seen_names:
+                raise HTTPException(status_code=400, detail={
+                    "code": 400, "message": f"变量名重复：{name}"})
+            if len(desc) > 200:
+                raise HTTPException(status_code=400, detail={
+                    "code": 400, "message": f"{name} 的说明不得超过 200 字"})
+            seen_names.add(name)
+            row = {"name": name, "desc": desc}
+            if example:
+                row["example"] = example[:100]
+            cleaned_vars.append(row)
+        _rt_skills.exec_any("skill_custom_vars_update", (
+            json.dumps(cleaned_vars, ensure_ascii=False), int(skill_id)))
 
     _rt_skills.exec_any("skill_meta_patch_update", (
         new_desc, new_agent, int(new_category_id or 0), int(target_l1 or 0),
