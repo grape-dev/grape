@@ -33,10 +33,10 @@ GIT_IDENTITY_ENV_VARS = ("GIT_COMMIT_USERNAME", "GIT_COMMIT_EMAIL")
 GIT_IDENTITY_FALLBACK_NAME = "coding-agent"
 GIT_IDENTITY_FALLBACK_EMAIL = "coding-agent@users.noreply.gitcode.com"
 
-# MR !3073 R1（B2）：git config 读取超时（`git config --get` 本地读，秒级应有界）。
-# 该值 UNDECIDED：与仓内既有 timeout=10 约定一致（src/ 实测 64 处，随提交浮动），
-# 无单独 rationale 记录，待统一常量登记。
-GIT_CONFIG_READ_TIMEOUT = 10
+# MR !3073 R2（B2 五源·占位法）：git config 读取超时（`git config --get` 本地读，秒级应有界）。
+# 该值 UNDECIDED：<undecided: 需要 git config 本地读最坏耗时测量或仓内统一超时常量登记>，
+# 当前 10 为临时工作值（与仓内既有 timeout=10 约定一致），env 可覆盖。
+GIT_CONFIG_READ_TIMEOUT = float(os.environ.get("GIT_CONFIG_READ_TIMEOUT", "10"))
 
 # 只清理这两个变量：PYTHONPATH 是 #2790/#2789 的已知污染源，PYTHONHOME 是本 Issue 的根因。
 PYTHON_ENV_VARS = ("PYTHONHOME", "PYTHONPATH")

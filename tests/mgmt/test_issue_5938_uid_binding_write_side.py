@@ -58,15 +58,16 @@ def _mk_cred(name, scope="global", owner_id=""):
         return cid
 
 def _mk_engine(name, *, credential_id, uid=None, status="online", healthy=1,
-               installed=1, scope="global", owner_id="", org_id=0, role_tag="all"):
+               installed=1, scope="global", owner_id="", org_id=0, role_tag="all",
+               repo_key="gitcode:grape-dev/grape-test-5938"):
     with db_lock:
         c = db.cursor()
         c.execute(
             "INSERT INTO agent_runtimes (name, display_name, credential_id, status, healthy, "
-            "installed, last_seen_at, scope, owner_id, engine_uid, org_id) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            "installed, last_seen_at, scope, owner_id, engine_uid, org_id, repo_key) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
             (name, name, credential_id, status, healthy, installed, _now(), scope,
-             owner_id, uid, org_id))
+             owner_id, uid, org_id, repo_key))
         rid = c.lastrowid
         c.execute(
             "INSERT OR IGNORE INTO engine_capabilities (runtime_id, tag, enabled) VALUES (?, ?, 1)",
