@@ -396,10 +396,17 @@
           <div v-if="customVars.length" class="skd-card skd-ov-full" data-block="custom-vars">
             <h2 class="skd-h2">{{ tt('skill_custom_vars') }}</h2>
             <p class="skd-hint">{{ tt('skill_custom_vars_hint') }}</p>
-            <div v-for="cv in customVars" :key="'cv-' + cv.name" class="skd-cv-row">
-              <code class="skd-cv-name">{{ cv.name }}</code>
-              <span class="skd-cv-desc">{{ cv.desc || '—' }}</span>
-              <span v-if="cv.example" class="skd-cv-eg">{{ cv.example }}</span>
+            <div class="skd-cv-table">
+              <div class="skd-cv-head">
+                <span>{{ tt('cv_col_name') }}</span>
+                <span>{{ tt('cv_col_desc') }}</span>
+                <span>{{ tt('cv_col_example') }}</span>
+              </div>
+              <div v-for="cv in customVars" :key="'cv-' + cv.name" class="skd-cv-row">
+                <code class="skd-cv-name">{{ cv.name }}</code>
+                <span class="skd-cv-desc">{{ cv.desc || '—' }}</span>
+                <span class="skd-cv-eg">{{ cv.example || '—' }}</span>
+              </div>
             </div>
           </div>
           <div class="skd-card skd-comments skd-ov-full">
@@ -5265,11 +5272,14 @@ onMounted(function () {
   font-size: 13px;
   line-height: 1.7;
 }
-.skd-cv-row { display: flex; gap: 10px; align-items: baseline; padding: 6px 0; border-top: 1px solid var(--b); }
-.skd-cv-row:first-of-type { border-top: 0; }
-.skd-cv-name { font-size: 12.5px; color: var(--a-text); background: var(--bg); border-radius: 6px; padding: 1px 6px; }
-.skd-cv-desc { flex: 1; font-size: 13px; color: var(--t2); }
-.skd-cv-eg { font-size: 12px; color: var(--t3); }
+.skd-cv-table { margin-top: 4px; }
+.skd-cv-head, .skd-cv-row { display: grid; grid-template-columns: 176px minmax(0, 1fr) 220px; gap: 14px; align-items: start; }
+.skd-cv-head { font-size: 11.5px; color: var(--t3); letter-spacing: .02em; padding: 4px 2px 8px; border-bottom: 1px solid var(--b); }
+.skd-cv-row { padding: 10px 2px; border-bottom: 1px solid var(--b); }
+.skd-cv-row:last-child { border-bottom: 0; }
+.skd-cv-name { font-family: Consolas, "Cascadia Mono", monospace; font-size: 12.5px; color: var(--a-text); background: var(--bg); border-radius: 6px; padding: 2px 7px; justify-self: start; }
+.skd-cv-desc { font-size: 13px; color: var(--t2); line-height: 1.55; }
+.skd-cv-eg { font-size: 12px; color: var(--t3); line-height: 1.55; font-variant-numeric: tabular-nums; }
 .me-cv-row { display: grid; grid-template-columns: 150px 1fr 1fr 28px; gap: 6px; margin-bottom: 6px; }
 .me-cv-del { border: 0; background: transparent; color: var(--t3); cursor: pointer; }
 .me-add { border: 1px dashed var(--b); background: transparent; color: var(--a-text); border-radius: 8px; padding: 4px 10px; font-size: 12px; cursor: pointer; }

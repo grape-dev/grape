@@ -436,5 +436,8 @@
   "edit_custom_vars": "Custom variables",
   "edit_custom_var_desc": "Description (≤200 chars)",
   "edit_custom_var_example": "Example (optional)",
-  "edit_custom_var_add": "Add variable"
+  "edit_custom_var_add": "Add variable",
+  "cv_col_name": "Variable",
+  "cv_col_desc": "Description",
+  "cv_col_example": "Example"
 }
