@@ -4480,17 +4480,39 @@ _PULL_STAT_FIELDS = ("changed_files", "additions", "deletions")
 _PULL_STATS_CACHE: dict = {}          # key -> (stats, expires_at)
 _PULL_STATS_CACHE_LOCK = threading.Lock()   # get_pull 在线程池并发执行，读改写必须串行
 _PULL_STATS_FETCH_LOCKS: dict = {}          # key -> Lock（回源 single-flight，见 _pull_stats_fetch_lock）
-_PULL_STATS_FETCH_LOCKS_MAX = 64
+# 锁表上限：与 FastAPI/anyio 默认线程池（40 worker）同量级即可覆盖「同时在建的不同键」；
+# 条目只是一个 Lock 对象（几十字节），超限按最老键逐条淘汰，可用 env 调。
+_PULL_STATS_FETCH_LOCKS_MAX_DEFAULT = 64
 _PULL_STATS_CACHE_MAX = 256
 _PULL_STATS_CACHE_TTL_DEFAULT = 600.0
+# 降级（全 null）负缓存 TTL：远短于正向 600s——既不把一次上游故障钉 10 分钟，又让同键上
+# 排队的并发请求直接短路返回，而不是逐个串行重试（单次上游超时默认 25s，N 个等待者最坏
+# N×25s 串行）。设 0 = 关闭负缓存（立即重试）。
+_PULL_STATS_FAIL_TTL_DEFAULT = 15.0
+
+
+def _env_float(name: str, default: float) -> float:
+    raw = os.environ.get(name)
+    try:
+        return max(0.0, float(raw)) if raw not in (None, "") else default
+    except (TypeError, ValueError):
+        return default
 
 
 def _pull_stats_cache_ttl() -> float:
-    raw = os.environ.get("GRAPE_PULL_STATS_CACHE_TTL_S")
+    return _env_float("GRAPE_PULL_STATS_CACHE_TTL_S", _PULL_STATS_CACHE_TTL_DEFAULT)
+
+
+def _pull_stats_fail_ttl() -> float:
+    return _env_float("GRAPE_PULL_STATS_FAIL_TTL_S", _PULL_STATS_FAIL_TTL_DEFAULT)
+
+
+def _pull_stats_fetch_locks_max() -> int:
+    raw = os.environ.get("GRAPE_PULL_STATS_FETCH_LOCKS_MAX")
     try:
-        return max(0.0, float(raw)) if raw not in (None, "") else _PULL_STATS_CACHE_TTL_DEFAULT
+        return max(1, int(raw)) if raw not in (None, "") else _PULL_STATS_FETCH_LOCKS_MAX_DEFAULT
     except (TypeError, ValueError):
-        return _PULL_STATS_CACHE_TTL_DEFAULT
+        return _PULL_STATS_FETCH_LOCKS_MAX_DEFAULT
 
 
 def _pull_stat_is_int(value) -> bool:
@@ -4682,16 +4704,9 @@ def _pull_stats_cached(key: str):
         return dict(stats)
 
 
-def _pull_stats_cache_put(key: str, stats: dict) -> None:
-    """写缓存（仅缓存**完整**答案：全 null 的降级结果不入缓存，避免把一次故障钉成 10 分钟）。
-
-    TTL<=0（运维显式关缓存）时**连写都不写**：读侧恒不命中已等于关闭，再写只会每 256 条
-    触发一次 O(n) 过期扫描，且让「关掉缓存」与内存里仍有条目的观感不符。
-    """
-    if not key or any(stats.get(k) is None for k in _PULL_STAT_FIELDS):
-        return
-    ttl = _pull_stats_cache_ttl()
-    if ttl <= 0:
+def _pull_stats_cache_store(key: str, stats: dict, ttl: float) -> None:
+    """落一条缓存（替 key，TTL 由调用方决定）；ttl<=0 = 不落。"""
+    if not key or ttl <= 0:
         return
     with _PULL_STATS_CACHE_LOCK:
         if len(_PULL_STATS_CACHE) >= _PULL_STATS_CACHE_MAX:
@@ -4700,12 +4715,27 @@ def _pull_stats_cache_put(key: str, stats: dict) -> None:
             # 「dictionary changed size during iteration」。
             now = time.time()
             for k in list(_PULL_STATS_CACHE):
-                exp = _PULL_STATS_CACHE.get(k, (None, 0.0))[1]
-                if exp < now:
+                if _PULL_STATS_CACHE.get(k, (None, 0.0))[1] < now:
                     _PULL_STATS_CACHE.pop(k, None)
             if len(_PULL_STATS_CACHE) >= _PULL_STATS_CACHE_MAX:
                 _PULL_STATS_CACHE.clear()
         _PULL_STATS_CACHE[key] = (dict(stats), time.time() + ttl)
+
+
+def _pull_stats_cache_put(key: str, stats: dict) -> None:
+    """写正向缓存（只缓存**完整**答案；降级结果走 `_pull_stats_fail_put` 的短 TTL 负缓存）。"""
+    if any(stats.get(k) is None for k in _PULL_STAT_FIELDS):
+        return
+    _pull_stats_cache_store(key, stats, _pull_stats_cache_ttl())
+
+
+def _pull_stats_fail_put(key: str, stats: dict) -> None:
+    """写**负缓存**（降级全 null，短 TTL）：同键排队的并发请求直接短路返回，不再逐个串行重试。
+
+    正向 TTL 600s 会把一次上游故障钉 10 分钟，所以降级结果只活 `GRAPE_PULL_STATS_FAIL_TTL_S`
+    （默认 15s）；设 0 = 关闭负缓存（等待者醒来即重试）。
+    """
+    _pull_stats_cache_store(key, stats, _pull_stats_fail_ttl())
 
 
 def _pull_stats_fetch_lock(key: str):
@@ -4720,20 +4750,33 @@ def _pull_stats_fetch_lock(key: str):
     with _PULL_STATS_CACHE_LOCK:
         lock = _PULL_STATS_FETCH_LOCKS.get(key)
         if lock is None:
-            if len(_PULL_STATS_FETCH_LOCKS) >= _PULL_STATS_FETCH_LOCKS_MAX:
-                _PULL_STATS_FETCH_LOCKS.clear()
+            limit = _pull_stats_fetch_locks_max()
+            if len(_PULL_STATS_FETCH_LOCKS) >= limit:
+                # 逐条淘汰最老键（不是 clear()）：clear() 会让同键的在飞线程各拿一把新锁，
+                # single-flight 在那一刻退化。淘汰掉正被持有的锁也无害——它只是不再被复用。
+                for stale in list(_PULL_STATS_FETCH_LOCKS)[: max(1, len(_PULL_STATS_FETCH_LOCKS) - limit + 1)]:
+                    _PULL_STATS_FETCH_LOCKS.pop(stale, None)
             lock = threading.Lock()
             _PULL_STATS_FETCH_LOCKS[key] = lock
         return lock
 
 
 def _pull_stats_fetch_and_cache(owner: str, repo: str, number, p: str, user: dict, key: str) -> dict:
-    """回源 + 写缓存；任何失败都降级为全 null（不阻断 PR 详情主流程）。"""
+    """回源 + 写缓存；任何失败都降级为全 null（不阻断 PR 详情主流程）。
+
+    失败写**短 TTL 负缓存**：否则同键排队的并发线程等锁醒来仍不命中，会各自回源一次，
+    把「并行失败」放大成 N 次串行上游时延（上游单次超时默认 25s）。
+    """
     try:
         stats = _pull_stats_from_files(owner, repo, number, p, _repo_token(owner, repo, user, p))
     except Exception as e:  # noqa: BLE001 - 单项回填失败不得阻断 PR 详情主流程
         log.warning(f"pull stats backfill failed (degrade to null) {owner}/{repo}#{number}: {e}")
-        return {k: None for k in _PULL_STAT_FIELDS}
+        stats = {k: None for k in _PULL_STAT_FIELDS}
+        try:
+            _pull_stats_fail_put(key, stats)
+        except Exception as ce:  # noqa: BLE001 - 负缓存写失败只是退化回串行，不影响结果
+            log.warning(f"pull stats negative cache write failed {owner}/{repo}#{number}: {ce}")
+        return stats
     try:
         _pull_stats_cache_put(key, stats)
     except Exception as e:  # noqa: BLE001 - 缓存写失败绝不影响详情主流程

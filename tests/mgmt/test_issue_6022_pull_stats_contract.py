@@ -494,14 +494,24 @@ def test_pull_get_backfill_cache_follows_head(monkeypatch, _client):
     assert len(first["files"]) == 1 and len(second["files"]) == 1
 
 
-def test_pull_get_backfill_failure_is_not_cached(monkeypatch, _client):
-    """降级（全 null）结果不入缓存，否则一次上游故障会被钉住 10 分钟。"""
+def test_pull_get_backfill_failure_uses_short_negative_ttl(monkeypatch, _client):
+    """降级（全 null）进**短 TTL 负缓存**：不再钉 10 分钟，但同键短窗口内不再重试。
+
+    负缓存关掉（`GRAPE_PULL_STATS_FAIL_TTL_S=0`）时回到「每次重试」的旧语义。
+    """
     calls = _install_upstream(monkeypatch, pull={"number": 9, "head": {"sha": "abc"}},
                               files_pages=[[]], raise_on_files=True)
     for _ in range(2):
-        body = _client.get(f"{BASE}/pulls/9").json()
-        assert body["changed_files"] is None
-    assert len(calls["files"]) == 2
+        assert _client.get(f"{BASE}/pulls/9").json()["changed_files"] is None
+    assert len(calls["files"]) == 1, "负缓存期内第二次必须短路，不再回源"
+
+    gr._PULL_STATS_CACHE.clear()
+    monkeypatch.setenv("GRAPE_PULL_STATS_FAIL_TTL_S", "0")
+    calls2 = _install_upstream(monkeypatch, pull={"number": 9, "head": {"sha": "abc"}},
+                               files_pages=[[]], raise_on_files=True)
+    for _ in range(2):
+        assert _client.get(f"{BASE}/pulls/9").json()["changed_files"] is None
+    assert len(calls2["files"]) == 2, "关掉负缓存后应逐次重试"
 
 
 # ---------------- 复审 Required：缓存并发安全 / 读权限分桶 / 关闭语义 / 键归一
@@ -602,3 +612,50 @@ def test_concurrent_cold_start_single_flight(monkeypatch):
     [t.join() for t in threads]
     assert calls["n"] == 1, f"single-flight 失效：8 个并发请求回源了 {calls['n']} 次"
     assert len(out) == 8 and all(o["changed_files"] == 3 for o in out)
+
+
+def test_concurrent_cold_start_failure_does_not_serialize(monkeypatch):
+    """CS7-02：上游故障时同键并发不得变成 N 次串行回源。
+
+    首个线程在锁内失败 → 写短 TTL 负缓存 → 其余等锁线程醒来命中负缓存直接返回。
+    """
+    import threading
+    import time as _time
+
+    calls = {"n": 0}
+    guard = threading.Lock()
+
+    def failing_fetch(owner, repo, number, p, token):
+        with guard:
+            calls["n"] += 1
+        _time.sleep(0.2)
+        raise RuntimeError("upstream down")
+
+    monkeypatch.setattr(gr, "_pull_stats_from_files", failing_fetch)
+    monkeypatch.setattr(gr, "_repo_token", lambda *a, **k: "tok")
+    detail = {"number": 7, "head": {"sha": "fail-cold"}}
+    out: list = []
+
+    def call():
+        out.append(gr._backfill_pull_stats(dict(detail), "o", "r", 7, {"agent_type": "vod"}, "gitcode"))
+
+    t0 = _time.monotonic()
+    threads = [threading.Thread(target=call) for _ in range(8)]
+    [t.start() for t in threads]
+    [t.join() for t in threads]
+    wall = _time.monotonic() - t0
+
+    assert calls["n"] == 1, f"失败路径 single-flight 失效：{calls['n']} 次回源"
+    assert wall < 0.6, f"8 个并发被串成 {wall:.2f}s（单次回源 0.2s）"
+    assert len(out) == 8 and all(o["changed_files"] is None for o in out)
+
+
+def test_fetch_lock_table_evicts_per_key(monkeypatch):
+    """锁表满时按最老键逐条淘汰（不是 clear()：clear() 会让同键在飞线程各拿一把新锁）。"""
+    monkeypatch.setenv("GRAPE_PULL_STATS_FETCH_LOCKS_MAX", "3")
+    locks = [gr._pull_stats_fetch_lock(f"k{i}") for i in range(3)]
+    assert len(gr._PULL_STATS_FETCH_LOCKS) == 3
+    gr._pull_stats_fetch_lock("k3")
+    assert len(gr._PULL_STATS_FETCH_LOCKS) == 3, "超限必须先淘汰再插入"
+    assert "k0" not in gr._PULL_STATS_FETCH_LOCKS, "应淘汰最老键"
+    assert gr._pull_stats_fetch_lock("k2") is locks[2], "未被淘汰的键必须复用原锁（single-flight 不失效）"
