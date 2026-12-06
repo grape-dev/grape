@@ -3816,13 +3816,18 @@ def create_pull(owner: str, repo: str, body: PRCreateBody, user: dict = Depends(
     if (_pflag(p, "CLOSING_REFS_AUTO_CLOSE_DEFAULT")
             and not _qa_failures and not _auto_close_explicit):
         _auto_close = True
+    # Issue #6102：AUTO_CLOSE_ISSUES_AT_CREATE 平台（GitCode close_related_issue）
+    # 上游在创建阶段即关闭关联 Issue，阻断后续 A2A 交办。改为创建阶段只登记待关闭、
+    # 不向上游传关闭开关，由 pull_request_merged 事件原子关闭（见 pr_issue_auto_close）。
+    _defer_auto_close = bool(
+        _auto_close and related and _pflag(p, "AUTO_CLOSE_ISSUES_AT_CREATE"))
     neutral = {
         "title": body.title,
         "head": body.head,
         "base": body.base,
         "body": _body,
         "related_issue_nums": related,
-        "auto_close_issues": _auto_close,
+        "auto_close_issues": False if _defer_auto_close else _auto_close,
         # 必须在 neutral 里显式带上：provider 规则只决定「怎么翻译」，中性字典才是
         # 上游 payload 的唯一来源，漏了这行字段到不了 VCS 且不报错。
         "prune_source_branch": body.prune_source_branch,
@@ -3883,6 +3888,23 @@ def create_pull(owner: str, repo: str, body: PRCreateBody, user: dict = Depends(
                         content_hash=content_hash_md5(_body) if _body else "")
     except Exception as _e:
         log.warning(f"outbound_ledger record (create_pull) failed: {_e}")
+    # Issue #6102：创建阶段不关闭，登记「合入后自动关闭」，由 pull_request_merged
+    # 事件原子执行（best-effort：登记失败不阻断建 PR，但会落 warning 便于追查）。
+    if _defer_auto_close:
+        try:
+            from src.kernel.outbound_ledger import extract_content_id as _ecid
+            from src.kernel.repo_key import to_repo_key as _to_rk
+            from src.domains.runtime.pr_issue_auto_close import register_pending_close
+
+            _pr_s = str(_ecid(resp, "issue") or "").strip()
+            if _pr_s.isdigit():
+                register_pending_close(_to_rk(f"{owner}/{repo}", p), int(_pr_s), related)
+            else:
+                log.warning(f"pr auto-close: create_pull response missing PR number "
+                            f"{owner}/{repo}, defer registration skipped")
+        except Exception as _e:
+            log.warning(f"pr auto-close: defer registration failed (fail-open) "
+                        f"{owner}/{repo}: {_e}")
     return resp
 
 

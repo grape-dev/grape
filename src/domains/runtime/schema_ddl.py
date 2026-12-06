@@ -812,3 +812,20 @@ CREATE TABLE IF NOT EXISTS grape_t_event_agent_logs_backup (
     PRIMARY KEY (event_seq)
 )
 """
+
+# Issue #6102：pulls create 携带 auto_close_issues=true 时「合入后自动关闭」登记表。
+# 创建阶段只登记待关闭（status=pending），由 pull_request_merged 事件原子认领并关闭；
+# 防止上游平台（GitCode close_related_issue）在创建阶段即关单而阻断 A2A 交办。
+# status: pending / closing / closed / failed；issue_number 保留平台原生 ident（gitee IK*）。
+_PR_ISSUE_AUTO_CLOSE_DDL = """
+CREATE TABLE IF NOT EXISTS grape_t_pr_issue_auto_close (
+    repo_key     VARCHAR(255) NOT NULL DEFAULT '',
+    pr_number    BIGINT       NOT NULL DEFAULT 0,
+    issue_number VARCHAR(64)  NOT NULL DEFAULT '',
+    status       VARCHAR(16)  NOT NULL DEFAULT 'pending',
+    reason       VARCHAR(64)  NOT NULL DEFAULT '',
+    created_at   VARCHAR(64)  NOT NULL DEFAULT '',
+    updated_at   VARCHAR(64)  NOT NULL DEFAULT '',
+    PRIMARY KEY (repo_key, pr_number, issue_number)
+)
+"""

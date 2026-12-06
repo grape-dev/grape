@@ -1106,6 +1106,9 @@ _A2A_SKIP_REASON_STATIC = {
                            "（platform_status={platform_status},vcs_state={vcs_state}），"
                            "A2A 已拒绝且未创建任务；可带 force=true 重发，"
                            "或先恢复平台任务后重试。"),
+    "issue_closed_prematurely": ("Issue #{issue_number} 在关联 PR 合入前即被关闭"
+                                 "（issue_closed_prematurely），疑为创建 PR 阶段误关；"
+                                 "A2A 已拒绝且未创建任务。请先重新打开该 Issue（reopen）后重试。"),
     "repo_mismatch": ("payload.repository 与 Issue 归属不一致："
                       "该 Issue 属于 {expected_repository}，本次收到 {actual_repository}；"
                       "请改用实际归属仓库重试。"),
@@ -1150,7 +1153,8 @@ _A2A_SKIP_REASON_CODES = {
     "task_cancelled": "task_cancelled",
     "task_failed": "task_failed",
     "issue_closed": "issue_closed",
-    "issue_status_drift": "issue_status_drift",
+"issue_status_drift": "issue_status_drift",
+    "issue_closed_prematurely": "issue_closed_prematurely",
     "pr_subscription_a2a_disabled": "pr_subscription_a2a_disabled",
     "sre_subscribed": "sre_subscribed",
     "dispatch_failed": "dispatch_failed",
@@ -1160,7 +1164,8 @@ _A2A_SKIP_REASON_CODES = {
 _A2A_NON_RETRYABLE_SKIPS = {
     "not_in_scene", "node_disabled", "skill_unresolvable",
     "target_scene_not_found", "target_scene_missing_node",
-    "task_cancelled", "task_failed", "issue_closed", "issue_status_drift", "repo_mismatch",
+    "task_cancelled", "task_failed", "issue_closed", "issue_status_drift",
+    "issue_closed_prematurely", "repo_mismatch",
     "pr_subscription_a2a_disabled",
     "sre_subscribed", "forward_skip_rejected", "already_taken_over",
 }
@@ -1233,10 +1238,12 @@ _A2A_LIFECYCLE_HINTS = {
     "task_cancelled": ("平台任务已终止；若 VCS Issue 仍 open（状态漂移），可带 force=true "
                        "重发，或先 grape issues resume 恢复任务后重试；真实关闭不可越过。"),
     "task_failed": ("先排查任务失败原因并重新触发该环节；或人工恢复任务后重试。"),
-    "issue_status_drift": ("平台已是终态但 VCS Issue 仍 open（状态漂移）；可带 force=true "
+"issue_status_drift": ("平台已是终态但 VCS Issue 仍 open（状态漂移）；可带 force=true "
                            "重发，或先 grape issues reopen 恢复平台状态后重试。"),
     "issue_closed": ("平台与 VCS 均为关闭（真实关闭）；先重新打开 Issue（reopen）或新建 "
                      "Issue 后再交办；不要对已关闭 Issue 原样重试。"),
+    "issue_closed_prematurely": ("该 Issue 在关联 PR 合入前被提前关闭（疑为建 PR 阶段误关）；"
+                                 "重新打开 Issue（reopen）后再交办，合入链路会继续。"),
 }
 
 
@@ -4079,7 +4086,9 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
                     "task_cancelled": A2A_TASK_CANCELLED,
                     "task_failed": A2A_TASK_FAILED,
                     "issue_closed": A2A_ISSUE_CLOSED,
-                    "issue_status_drift": A2A_ISSUE_STATUS_DRIFT,
+"issue_status_drift": A2A_ISSUE_STATUS_DRIFT,
+                    # Issue #6102：误提前关闭同属 A2A_ISSUE_CLOSED，但 reason_code 可区分
+                    "issue_closed_prematurely": A2A_ISSUE_CLOSED,
                 }.get(_block_code, A2A_ISSUE_CLOSED)
                 _state_note = (f"platform_status={_platform_status},"
                                f"vcs_state={_vcs_state}")

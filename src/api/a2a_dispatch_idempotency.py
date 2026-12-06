@@ -74,6 +74,7 @@ __all__ = [
     "A2A_FINGERPRINT_WINDOW_SECONDS",
     "A2A_FINGERPRINT_DUPLICATE_REASON",
     "A2A_ISSUE_CLOSED_REASON",
+    "A2A_ISSUE_CLOSED_PREMATURELY_REASON",
     "A2A_TASK_CANCELLED_REASON",
     "A2A_TASK_FAILED_REASON",
     "A2A_ISSUE_CLOSED_ERROR_CODE",
@@ -116,6 +117,9 @@ from src.kernel.repo_key import (  # noqa: E402
 A2A_FINGERPRINT_WINDOW_SECONDS = 1800
 A2A_FINGERPRINT_DUPLICATE_REASON = "duplicate_fingerprint"
 A2A_ISSUE_CLOSED_REASON = "issue_closed"
+# Issue #6102：Issue 已关闭但本任务关联 PR 尚未合入（登记了「合入后自动关闭」的待关闭
+# 行仍处 pending/closing）→ 属创建阶段被误提前关闭，与「真实收口」区分返回原因。
+A2A_ISSUE_CLOSED_PREMATURELY_REASON = "issue_closed_prematurely"
 # Issue #5357：把「任务被终止/失败」从「Issue 已关闭」中拆出。两者同属
 # Issue 生命周期终态，但触发方与恢复动作不同，调用方必须能分支处理。
 A2A_TASK_CANCELLED_REASON = "task_cancelled"
@@ -674,6 +678,25 @@ def _vcs_issue_state(repo_key: str, issue_number) -> str:
         return "unknown"
 
 
+def _flag_premature_close_if_pending(out: dict, repo_key: str,
+                                     issue_number) -> None:
+    """Issue #6102：真实收口时若仍有「合入后自动关闭」待关闭登记 → 区分提前关闭。
+
+    PR 未合入却已关闭说明是创建阶段被误提前关闭；探测失败不改变原收口语义。
+    """
+    if out.get("code") != A2A_ISSUE_CLOSED_REASON:
+        return
+    try:
+        from src.domains.runtime.pr_issue_auto_close import (
+            has_pending_close_for_issue,
+        )
+        if has_pending_close_for_issue(repo_key, issue_number):
+            out["code"] = A2A_ISSUE_CLOSED_PREMATURELY_REASON
+            out["premature"] = True
+    except Exception as exc:  # noqa: BLE001 - 探测失败不改变原 issue_closed 语义
+        log.debug(f"a2a lifecycle gate: premature probe failed: {exc}")
+
+
 def check_issue_lifecycle(repo_key: str, issue_number, state_reader=None) -> dict:
     """Issue #5357 / #5990：派发前组合判定平台状态与 VCS 状态。
 
@@ -734,6 +757,7 @@ def check_issue_lifecycle(repo_key: str, issue_number, state_reader=None) -> dic
                 "issue_state": "closed",
                 "state_source": source,
             })
+            _flag_premature_close_if_pending(out, repo_key, issue_number)
         return out
 
     if _status_missing:
@@ -749,6 +773,7 @@ def check_issue_lifecycle(repo_key: str, issue_number, state_reader=None) -> dic
                 "issue_state": "closed",
                 "state_source": source,
             })
+            _flag_premature_close_if_pending(out, repo_key, issue_number)
         return out
 
     vcs_state = _vcs_issue_state(repo_key, issue_number)
@@ -787,6 +812,7 @@ def check_issue_lifecycle(repo_key: str, issue_number, state_reader=None) -> dic
                 "issue_state": "closed",
                 "state_source": "issue.status",
             })
+            _flag_premature_close_if_pending(out, repo_key, issue_number)
         return out
 
     if vcs_state == "closed":
@@ -809,6 +835,7 @@ def check_issue_lifecycle(repo_key: str, issue_number, state_reader=None) -> dic
                 "issue_state": "closed",
                 "state_source": source,
             })
+    _flag_premature_close_if_pending(out, repo_key, issue_number)
     return out
 
 

@@ -3580,6 +3580,24 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
         pass
     log.info(f"Pipeline: start, raw_type={event_header}, source={source}, repo={evt['repository']}")
 
+    # Issue #6102：PR 合入 → 原子关闭创建阶段登记的「合入后自动关闭」关联 Issue。
+    # 必须在台账/路由的早退分支之前执行（自家 merge 回流会被台账拦截，但关闭仍需落地）。
+    if event_type == "pull_request_merged":
+        try:
+            _ac_pr_num, _ = _extract_pr_number(evt, evt.get("payload", {}) or {}, event_type)
+            if _ac_pr_num:
+                from src.domains.runtime.pr_issue_auto_close import close_pending_on_merge
+                _ac_res = close_pending_on_merge(repo_key, _ac_pr_num)
+                if _ac_res.get("closed") or _ac_res.get("failed") or _ac_res.get("skipped"):
+                    log.info(f"Pipeline: pr auto-close on merge repo={repo_key} "
+                             f"pr=#{_ac_pr_num} result={_ac_res}")
+            else:
+                log.info(f"Pipeline: pr auto-close skip — merge payload has no PR number "
+                         f"repo={repo_key}")
+        except Exception as _ac_e:  # noqa: BLE001 - 自动关闭失败不得阻断合并事件处理
+            log.warning(f"Pipeline: pr auto-close on merge failed (allow-through) "
+                        f"repo={repo_key}: {_ac_e}")
+
     # Issue #89: 提前解析 issue_id 供 skipped 事件审计（所有提前 return 路径共用）
     _pre_issue_id = resolve_issue_id(evt.get("payload", {}) or {}) or evt.get("issue_id", "")
     try:

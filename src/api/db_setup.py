@@ -115,6 +115,8 @@ from src.domains.runtime.schema_ddl import (
     _SC_DDL,
     _TAKEOVER_SESSIONS_DDL,
     _WEBHOOK_INBOX_DDL,
+    # Issue #6102：pulls create 的「合入后自动关闭」待关闭登记表
+    _PR_ISSUE_AUTO_CLOSE_DDL,
 )
 
 from src.domains.mgmt import migrations_ddl as mgmt_mig
@@ -594,6 +596,8 @@ CREATE TABLE IF NOT EXISTS user_feedback (
     ("grape_t_event_agent_logs", _EVENT_AGENT_LOGS_DDL),
     ("grape_t_event_agent_logs_backup", _EVENT_AGENT_LOGS_BACKUP_DDL),
     ("autopilot_subscriptions", _AUTOPILOT_SUBSCRIPTIONS_DDL),
+    # Issue #6102：PR 合入后自动关闭关联 Issue 的待关闭登记表
+    ("grape_t_pr_issue_auto_close", _PR_ISSUE_AUTO_CLOSE_DDL),
 ]
 
 # ===== 渠道族（归属 mgmt；DDL 由 scripts/migrations/001 归位到 owner 域）=====
@@ -14353,3 +14357,24 @@ register_migration(
     domains=("runtime",),
     fn=_fn_pool_explicit_column,
     post_check=_post_pool_explicit_column,)
+
+# ===== Issue #6102：pulls create「合入后自动关闭」登记表（202612060001）=====
+# 创建阶段只登记待关闭，由 pull_request_merged 事件原子认领并关闭；存量库走本迁移
+# 建表（_NEW_TABLES 只服务全新库首跑/legacy 兜底）。CREATE TABLE IF NOT EXISTS 幂等。
+def _fn_create_pr_issue_auto_close_table() -> None:
+    from src.kernel.session_manager import db as _db
+
+    conn = _migration_conn("runtime", default=_db)
+    c = conn.cursor()
+    c.execute(_PR_ISSUE_AUTO_CLOSE_DDL)
+    conn.commit()
+    log.info("Ensured table grape_t_pr_issue_auto_close (Issue #6102)")
+
+
+register_migration(
+    version="202612060001",
+    name="issue6102-pr-issue-auto-close-table",
+    kind="safe",
+    domains=("runtime",),
+    fn=_fn_create_pr_issue_auto_close_table,
+)
