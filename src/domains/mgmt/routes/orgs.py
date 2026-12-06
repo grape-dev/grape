@@ -197,6 +197,10 @@ def list_orgs(user: dict = Depends(require_no_session_token)):
             "max_repos": o.get("max_repos", 20),
             "provision_status": o.get("provision_status") or "none",
             "provision_error": o.get("provision_error") or "",
+            # QA #3007：列表/详情字段 parity——列表此前缺组织仓库/组织场景标识，
+            # 与 /orgs/{id} 详情漂移（同一组织两处判断不一致）。
+            "org_repo_key": o.get("org_repo_key") or "",
+            "org_scene_id": o.get("org_scene_id") or "",
             **_repo_create_payload(o),
             **cap,
             "created_at": o.get("created_at", ""),
