@@ -354,12 +354,20 @@ def test_first_refusal_does_not_start_auto_compensation(monkeypatch):
 
 
 def test_stream_end_starts_auto_compensation(monkeypatch):
-    """流结束仍缺交接 → 告警 + 自动补派（任务照常收尾）。"""
+    """流结束仍缺交接 → 告警 + 自动交办下游（#6092 起由 auto_handoff 承担补派）。"""
     _seed()
     from src.domains.runtime import handoff_guard
     monkeypatch.setattr(handoff_guard, "notify_missing_handoff",
                         lambda task, rep: True)
-    calls = _record_compensation(monkeypatch)
+    calls: list = []
+    from src.domains.runtime import auto_handoff as ah
+
+    def _fake_dispatch(task, source=""):
+        # #6092：dispatch_next_node 成功（dispatched）→ 不走续跑/告警分支
+        calls.append({"task_id": (task or {}).get("id"), "source": source})
+        return {"status": ah.STATUS_DISPATCHED, "target_agent": "qa", "seq": 1}
+
+    monkeypatch.setattr(ah, "dispatch_next_node", _fake_dispatch)
     from src.domains.runtime.engine import service as svc
     assert svc.finalize_by_stream_end(TASK, "stream ended", 0) is True
-    assert calls == [{"task_id": TASK, "target": "qa", "status": "missing"}]
+    assert calls == [{"task_id": TASK, "source": "stream_end"}]

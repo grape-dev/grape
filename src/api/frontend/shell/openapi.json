@@ -5616,7 +5616,7 @@
           "git-repo"
         ],
         "summary": "List PR changed files",
-        "description": "Lists files changed in a pull request. Issue #585: page/per_page pass through to the provider (GitHub default per_page=30 silently truncated large PRs; default here is per_page=100). For changed_files>100 PRs, page through manually; tree --depth recursive is a fallback for huge PRs. Issue #731: file diff content is always normalized to the unified field path .patch.diff; top-level .diff (if returned by the provider) is merged into .patch.diff. Issue #750: doubly JSON-encoded patch strings are inner-decoded, so .patch.diff is always a bare diff text string (single json.loads downstream). Issue #6022: the response shape is always `{files: [], _pagination: {...}}` for every provider (GitHub's top-level array is wrapped here; GitLab /merge_requests/{iid}/changes `changes[]` is unpacked into file objects). `_pagination` always carries page/per_page/changed_files, where `_pagination.changed_files` is the authoritative total only when it is actually knowable: the provider's own total, or a short first page (end of stream). On a full first page, any page>1, an unrecognizable upstream shape, or a GitLab `overflow=true` (change set truncated upstream) it is explicit null — never the page's item count, never a silent 0. pulls get backfills its changed_files/additions/deletions from this endpoint by paging through with the same total rule, so pulls get.changed_files == pulls files._pagination.changed_files whenever the latter is non-null; when it is null the single page cannot determine the total — use pulls get instead. Issue #6032: provider dialects (GitLab /changes entry fields, unpaged single-shot set, truncation flag) are normalized inside the provider module hook; this route only recognizes neutral shapes (top-level array / {files: [...], _pagination: {...}}).",
+        "description": "Lists files changed in a pull request. Issue #585: page/per_page pass through to the provider (GitHub default per_page=30 silently truncated large PRs; default here is per_page=100). For changed_files>100 PRs, page through manually; tree --depth recursive is a fallback for huge PRs. Issue #731: file diff content is always normalized to the unified field path .patch.diff; top-level .diff (if returned by the provider) is merged into .patch.diff. Issue #750: doubly JSON-encoded patch strings are inner-decoded, so .patch.diff is always a bare diff text string (single json.loads downstream). Issue #6022: the response shape is always `{files: [], _pagination: {...}}` for every provider (GitHub's top-level array is wrapped here; GitLab /merge_requests/{iid}/changes `changes[]` is unpacked into file objects). `_pagination` always carries page/per_page/changed_files, where `_pagination.changed_files` is the authoritative total only when it is actually knowable: the provider's own total, or a short first page (end of stream). On a full first page, any page>1, an unrecognizable upstream shape, or a GitLab `overflow=true` (change set truncated upstream) it is explicit null — never the page's item count, never a silent 0. pulls get backfills its changed_files/additions/deletions from this endpoint by paging through with the same total rule, so pulls get.changed_files == pulls files._pagination.changed_files whenever the latter is non-null; when it is null the single page cannot determine the total — use pulls get instead. Issue #6032: provider dialects (GitLab /changes entry fields, unpaged single-shot set, truncation flag) are normalized inside the provider module hook; this route only recognizes neutral shapes (top-level array / {files: [...], _pagination: {...}}). Issue #6112: every file entry carries a status. Provider-supplied values (including unchanged/copied) are preserved; when omitted, status is inferred from authoritative patch flags (new_file/deleted_file/renamed_file) first, then rename markers and diff headers. Inference never returns unchanged.",
         "operationId": "gitrepo_pulls_files",
         "parameters": [
           {
@@ -19355,6 +19355,18 @@
               "type": "integer",
               "title": "Issue Id"
             }
+          },
+          {
+            "name": "include_consistency",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "description": "Issue #5990: include a read-only platform/VCS state consistency check (platform status/stage vs VCS issue state; no write side effects).",
+              "default": false,
+              "title": "Include Consistency"
+            },
+            "description": "Issue #5990: include a read-only platform/VCS state consistency check (platform status/stage vs VCS issue state; no write side effects)."
           }
         ],
         "responses": {
@@ -33732,6 +33744,15 @@
             "examples": [
               true
             ]
+          },
+          "allow_platform_fallback": {
+            "type": "boolean",
+            "title": "Allow platform event fallback when the VCS issue is missing",
+            "description": "平台台账有 Issue 但 VCS 侧缺号时，true=评论落平台事件流（degraded），false=返回 404 + error_code=VCS_ISSUE_MISSING",
+            "default": false,
+            "examples": [
+              true
+            ]
           }
         },
         "type": "object",
@@ -39583,6 +39604,85 @@
         },
         "type": "object",
         "title": "ProgressBody"
+      },
+      "FeedbackBody": {
+        "properties": {
+          "seq": {
+            "type": "integer",
+            "title": "Seq"
+          },
+          "feedback_type": {
+            "type": "string",
+            "title": "Feedback Type",
+            "default": "create_issue"
+          },
+          "comment": {
+            "type": "string",
+            "title": "Comment",
+            "default": ""
+          }
+        },
+        "type": "object",
+        "required": [
+          "seq"
+        ],
+        "title": "FeedbackBody"
+      },
+      "ConfigBody": {
+        "properties": {
+          "sandbox_mode": {
+            "type": "string",
+            "title": "Sandbox Mode",
+            "default": "required"
+          },
+          "degrade_policy": {
+            "type": "string",
+            "title": "Degrade Policy",
+            "default": "compatible"
+          }
+        },
+        "type": "object",
+        "title": "ConfigBody",
+        "description": "沙箱配置 body。"
+      },
+      "WhitelistBody": {
+        "properties": {
+          "backend_name": {
+            "type": "string",
+            "title": "Backend Name"
+          },
+          "domain": {
+            "type": "string",
+            "title": "Domain"
+          },
+          "method": {
+            "type": "string",
+            "title": "Method"
+          },
+          "path_prefix": {
+            "type": "string",
+            "title": "Path Prefix",
+            "default": "*"
+          },
+          "scheme": {
+            "type": "string",
+            "title": "Scheme",
+            "default": "https"
+          },
+          "port": {
+            "type": "integer",
+            "title": "Port",
+            "default": 443
+          }
+        },
+        "type": "object",
+        "required": [
+          "backend_name",
+          "domain",
+          "method"
+        ],
+        "title": "WhitelistBody",
+        "description": "五维白名单规则 body。"
       }
     },
     "securitySchemes": {
@@ -39684,7 +39784,7 @@
     ],
     "breaking_version": "2.3.1b1"
   },
-  "x-endpoint-count": 429,
+  "x-endpoint-count": 430,
   "x-groups": [
     "a2a",
     "agents",
@@ -39723,6 +39823,11 @@
     "track",
     "version"
   ],
-  "x-source-commit": "58553e9a7",
-  "x-generated-at": "2026-12-05T10:58:56.548724+00:00"
+  "x-source-commit": "607bc0aab",
+  "x-generated-at": "2026-12-06T14:33:13.610262+00:00",
+  "tags": [],
+  "x-contract-missing-groups": [],
+  "x-contract-missing-operations": 0,
+  "x-contract-complete": false,
+  "x-contract-degraded-reason": "OpenAPI contract degraded: endpoint_count=430 (baseline exact=429, baseline groups=36). Refusing to serve a contract that deviates from the baseline (see contracts/openapi_baseline.json and contracts/required_operations.json). For intentional changes, re-baseline: python scripts/regenerate_openapi.py --update-baseline --reason '<contract change note>'"
 }
