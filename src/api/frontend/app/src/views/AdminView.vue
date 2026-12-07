@@ -61,6 +61,9 @@
           <a :class="{ act: view === 'gcred' }" @click="showGcred"
             ><span class="ic">🛡</span><span>{{ t('nav.gcred') }}</span></a
           >
+          <a :class="{ act: view === 'authz' }" @click="showAuthz"
+            ><span class="ic">👁</span><span>权限总览</span></a
+          >
           <div class="grp">{{ t('nav.user_management') }}</div>
           <a :class="{ act: view === 'users' }" @click="showUsers(1)"
             ><span class="ic">👥</span><span>{{ t('nav.user_list') }}</span></a
@@ -107,6 +110,7 @@
             <b v-else-if="view === 'channels'">{{ t('nav.channels') }}</b>
             <b v-else-if="view === 'platforms'">{{ t('nav.platforms') }}</b>
             <b v-else-if="view === 'gcred'">{{ t('gcred.title') }}</b>
+            <b v-else-if="view === 'authz'">权限总览</b>
           </div>
           <div v-if="view === 'users'" class="tb-tools">
             <div class="search-wrap">
@@ -122,6 +126,56 @@
               {{ t('users.create_user') }}
             </button>
           </div>
+        </div>
+
+        <div v-if="view === 'authz'" class="ct admv-authz">
+          <div class="admv-authz-bar">
+            <input v-model="authzOrg" class="ipt" placeholder="组织 id（可空）" @keydown.enter="showAuthz" />
+            <input v-model="authzQ" class="ipt" placeholder="主体 / 包 / 作用域" @keydown.enter="showAuthz" />
+            <select v-model="authzKind" class="ipt">
+              <option value="">全部类型</option>
+              <option value="human">human</option>
+              <option value="agent">agent</option>
+              <option value="service">service</option>
+            </select>
+            <button class="btn" :disabled="authzBusy" @click="showAuthz">
+              {{ authzBusy ? '加载中…' : '刷新' }}
+            </button>
+          </div>
+          <p v-if="authzErr" class="admv-gcred-err">{{ authzErr }}</p>
+          <p class="td-sub">
+            主体 {{ authzTotal }} · 绑定 {{ authzBindings }} · 能力 {{ authzCaps }} · 包 {{ authzBundles }}
+          </p>
+          <table v-if="authzRows.length" class="tbl">
+            <thead>
+              <tr>
+                <th>主体</th>
+                <th>类型</th>
+                <th>包</th>
+                <th>作用域</th>
+                <th>状态</th>
+                <th>有效期</th>
+              </tr>
+            </thead>
+            <tbody>
+              <template v-for="r in authzRows" :key="r.subject">
+                <tr v-if="!r.grants.length">
+                  <td>{{ r.subject }}</td>
+                  <td>{{ r.kind }}</td>
+                  <td colspan="4" class="td-sub">无授权</td>
+                </tr>
+                <tr v-for="g in r.grants" :key="r.subject + g.bundle + g.scope">
+                  <td>{{ r.subject }}</td>
+                  <td>{{ r.kind }}</td>
+                  <td>{{ g.bundle_name_zh }}</td>
+                  <td><code>{{ g.scope }}</code></td>
+                  <td>{{ g.status }}</td>
+                  <td class="td-sub">{{ g.valid_until ? new Date(g.valid_until * 1000).toLocaleString() : '长期' }}</td>
+                </tr>
+              </template>
+            </tbody>
+          </table>
+          <p v-else-if="!authzBusy" class="td-sub">暂无授权</p>
         </div>
 
         <div v-if="view === 'gcred'" class="ct admv-gcred">
@@ -608,6 +662,16 @@ const cfg = reactive({
 const cfgP = reactive({}) // presence flags from server (placeholders only, never rendered value)
 const users = ref([])
 const usersTotal = ref(0)
+const authzRows = ref([])
+const authzTotal = ref(0)
+const authzBindings = ref(0)
+const authzCaps = ref(0)
+const authzBundles = ref(0)
+const authzBusy = ref(false)
+const authzErr = ref('')
+const authzOrg = ref('')
+const authzQ = ref('')
+const authzKind = ref('')
 const userPage = ref(1)
 const userSearch = ref('')
 const PER_PAGE = 25
@@ -926,6 +990,31 @@ function showUsers(page) {
     })
     .catch((e) => {
       toast(t('users.load_failed') + ': ' + errMsg(e), false)
+    })
+}
+
+function showAuthz() {
+  view.value = 'authz'
+  authzBusy.value = true
+  authzErr.value = ''
+  const params = new URLSearchParams()
+  if (authzOrg.value.trim()) params.set('org', authzOrg.value.trim())
+  if (authzQ.value.trim()) params.set('q', authzQ.value.trim())
+  if (authzKind.value) params.set('kind', authzKind.value)
+  api('/authz/overview?' + params.toString())
+    .then((d) => {
+      authzRows.value = d.items || []
+      authzTotal.value = d.total || 0
+      authzBindings.value = d.bindings || 0
+      authzCaps.value = d.capabilities || 0
+      authzBundles.value = d.bundles || 0
+    })
+    .catch((e) => {
+      authzRows.value = []
+      authzErr.value = '加载失败：' + ((e && (e.error_code || e.message)) || 'UNKNOWN')
+    })
+    .finally(() => {
+      authzBusy.value = false
     })
 }
 

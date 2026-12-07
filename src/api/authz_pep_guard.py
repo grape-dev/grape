@@ -27,6 +27,9 @@ def subject_for(user: dict | None) -> tuple[str, str | None, dict]:
                 {"kind": "key", "tier": "write"})
     if auth == "takeover":
         return f"grape:{uid}", None, {"kind": "takeover", "tier": "write"}
+    if auth == "admin":
+        # admin 控制台身份：与普通用户/服务主体分开，避免冒用 grape:<id>
+        return f"admin:{uid}", None, {"kind": "admin", "tier": "write"}
     return f"grape:{uid}", None, {"kind": "jwt", "tier": "write"}
 
 

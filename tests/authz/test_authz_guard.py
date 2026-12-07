@@ -49,6 +49,12 @@ def test_guard_unavailable_is_503(monkeypatch):
     assert exc.value.detail["error_code"] == "AUTHZ_UNAVAILABLE"
 
 
+def test_subject_for_admin_is_separate():
+    subject, actor, _ = authz_pep_guard.subject_for({"id": 1, "auth_type": "admin"})
+    assert subject == "admin:1"
+    assert actor is None
+
+
 def test_guard_off_does_not_call(monkeypatch):
     monkeypatch.setenv("GRAPE_AUTHZ_MODE", "off")
 
