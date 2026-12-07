@@ -8457,9 +8457,9 @@
           "chat",
           "chat"
         ],
-        "summary": "Serve Chat File",
-        "description": "A9：附件读取端点鉴权 + 会话归属校验（同 chat.py 其余端点口径）。\n\n- 未带凭据/凭据无效 → 401（get_current_user_or_api_key）；\n- 会话不存在 → 404（信息隐藏，不暴露他人会话存在性）；\n- 会话存在但不属于当前用户 → 403；\n- A5：读回经存储抽象（read_object），OBS/本地同一路径，不再直读本地磁盘。",
-        "operationId": "serve_chat_file_api_chat_file__conv_id___filename__get",
+        "summary": "Read chat conversation file attachment (Chat)",
+        "description": "Issue #5214 chat attachment readback endpoint. Requires credentials (grape_ API Key / JWT / tk_ session token) plus conversation ownership: missing or invalid credentials -> 401, conversation exists but owned by another user -> 403, conversation or file not found -> 404. Reads through the storage abstraction (OBS first, local fallback, at-rest encrypted).",
+        "operationId": "serve_chat_file",
         "parameters": [
           {
             "name": "conv_id",
@@ -40295,6 +40295,7 @@
     "sandbox",
     "scenes",
     "search",
+    "serve",
     "settings",
     "skills",
     "takeover",
@@ -40303,6 +40304,6 @@
     "track",
     "version"
   ],
-  "x-source-commit": "04f24b6da6",
-  "x-generated-at": "2026-12-07T15:24:55.628887+00:00"
+  "x-source-commit": "cedf6e8ee1",
+  "x-generated-at": "2026-12-07T15:46:46.566940+00:00"
 }

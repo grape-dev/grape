@@ -253,7 +253,9 @@ def test_serve_file_endpoint_roundtrip_with_auth():
     client = TestClient(app)
     conv_id = _conv_id()
     _ensure_conversation(conv_id, UID)
-    saved = _save_chat_files(_file_data(), conv_id)
+    # 确定性：raw 只生成一次，保存与断言共用同一份（避免 zip 时间戳导致读回比对漂移）
+    raw = _xlsx_bytes()
+    saved = _save_chat_files(_file_data(raw=raw), conv_id)
     url = saved[0]["url"]
 
     # A9：无凭据 → 401
@@ -265,7 +267,7 @@ def test_serve_file_endpoint_roundtrip_with_auth():
     app.dependency_overrides[get_current_user_or_api_key] = lambda: {"id": UID, "username": "owner"}
     r = client.get(url)
     assert r.status_code == 200, r.text
-    assert r.content == _xlsx_bytes()
+    assert r.content == raw
     assert "max-age" in r.headers.get("Cache-Control", "")
 
 

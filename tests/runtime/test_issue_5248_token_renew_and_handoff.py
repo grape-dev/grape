@@ -148,6 +148,27 @@ def test_renew_endpoint_rejects_other_task_session():
     assert r.status_code == 403
 
 
+def test_renew_endpoint_writes_audit_event():
+    """MR !3138 R7 C3：token 轮换成功后必须落审计事件 task_token_renewed（detail 不含 token 值）。"""
+    tid, _rid, old_tok = _enqueue()
+    assert verify_session_token(old_tok) is not None
+    r = _client.post(f"/api/tasks/{tid}/token/renew",
+                     headers={"Authorization": f"Bearer {old_tok}"})
+    assert r.status_code == 200, r.text
+
+    from src.kernel.session_manager import db, db_lock
+    with db_lock:
+        row = db.cursor().execute(
+            "SELECT detail FROM audit_logs WHERE event_type='task_token_renewed' "
+            "AND detail LIKE ?", (f'%{tid}%',)).fetchone()
+    assert row is not None, "token renew 成功后应落 task_token_renewed 审计事件"
+    detail = json.loads(row[0])
+    assert detail.get("task_id") == tid
+    assert "token" not in detail or not detail.get("token"), "detail 不得落 token 值"
+    assert detail.get("agent_type") == "coding"
+    assert detail.get("expires_at")
+
+
 def test_recover_orphans_reissues_token_on_engine_restart():
     from src.domains.runtime.routes.runtime import (
         runtime_recover_orphans, RecoverOrphansBody,

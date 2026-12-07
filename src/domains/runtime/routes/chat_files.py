@@ -386,7 +386,13 @@ def _understand_files(file_data: str) -> str:
     return result
 
 
-@router.get("/file/{conv_id}/{filename}")
+@router.get("/file/{conv_id}/{filename}", operation_id="serve_chat_file",
+            summary="Read chat conversation file attachment (Chat)",
+            description="Issue #5214 chat attachment readback endpoint. Requires credentials "
+                        "(grape_ API Key / JWT / tk_ session token) plus conversation ownership: "
+                        "missing or invalid credentials -> 401, conversation exists but owned by "
+                        "another user -> 403, conversation or file not found -> 404. Reads through "
+                        "the storage abstraction (OBS first, local fallback, at-rest encrypted).")
 def serve_chat_file(conv_id: str, filename: str,
                     user: dict = Depends(get_current_user_or_api_key)):
     """A9：附件读取端点鉴权 + 会话归属校验（同 chat.py 其余端点口径）。

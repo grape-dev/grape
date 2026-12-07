@@ -979,7 +979,7 @@ def renew_task_token(task_id: str, request: Request):
     from src.kernel.db_registry import cursor_for
     with cursor_for("runtime") as c:
         row = c.execute(
-            "SELECT repo_key FROM agent_tasks WHERE id=?", (task_id,)).fetchone()
+            "SELECT repo_key, agent_type FROM agent_tasks WHERE id=?", (task_id,)).fetchone()
     if not row:
         raise HTTPException(status_code=404, detail={"code": 404, "message": "任务不存在"})
     task_repo = row[0] or ""
@@ -1025,6 +1025,16 @@ def renew_task_token(task_id: str, request: Request):
             "code": 503, "message": "会话 token 续签失败，请稍后重试",
             "reason": result.get("reason") or ""})
     log.info(f"tasks token renew: task={task_id} exp={result.get('expires_at')}")
+    # MR !3138 R7 C3：token 轮换是凭据生命周期写操作，成功后 best-effort 落审计
+    # （detail 只放 task_id/agent_type/expires_at，不落 token 值；审计失败不阻断轮换本体）。
+    try:
+        from src.domains.mgmt.public import log_audit
+        log_audit("task_token_renewed",
+                  detail={"task_id": str(task_id),
+                          "agent_type": str(row[1] or ""),
+                          "expires_at": result.get("expires_at") or 0})
+    except Exception as _au:  # noqa: BLE001 - 审计失败不阻断 token 轮换
+        log.warning(f"task {task_id} token renew audit log failed: {_au}")
     return {"ok": True, "task_id": task_id, "token": result.get("token") or "",
             "expires_at": result.get("expires_at") or 0}
 
