@@ -416,13 +416,12 @@ def test_org_entry_requires_matching_org_repo_and_org_scene():
     assert wrong_context.value.status_code == 403
     assert wrong_context.value.detail["error_code"] == "PERMISSION_DENIED"
 
+    # 2026-12-05 修订：组织仓库允许普通场景（组织级同样支持「通用开发」），
+    # 不再以「必须同时使用组织仓库与组织场景」拒绝。
     _seed_standard_scene(ORG_REPO_KEY)
-    with pytest.raises(HTTPException) as wrong_scene:
-        validate_org_scene_entry(
-            ORG_REPO_KEY, NORMAL_SCENE_ID, context_org_id=org_id
-        )
-    assert wrong_scene.value.status_code == 400
-    assert wrong_scene.value.detail["error_code"] == "INVALID_ORG_CONTEXT"
+    assert validate_org_scene_entry(
+        ORG_REPO_KEY, NORMAL_SCENE_ID, context_org_id=org_id
+    ) == {"is_org": False}
 
     _seed_managed_repo(NORMAL_REPO_KEY)
     create_org_scene(
@@ -656,13 +655,20 @@ def test_official_org_template_refresh_migration_updates_existing_org_row():
     assert row[2] == "org"
 
 
-def test_create_issue_route_rejects_org_repo_with_standard_scene(monkeypatch):
+def test_create_issue_route_allows_org_repo_with_standard_scene(monkeypatch):
+    """2026-12-05 修订：组织仓库用「通用开发」建单不再被 400 拦截。
+
+    组织级应当具备普通仓库的全部 Grape 能力（组织仓库 main 分支本就留给组织
+    自己开发）；只有「组织场景落到普通仓库」才继续拒绝（见下一个用例）。
+    """
     from src.api import issues_center
 
     org_id = _seed_org_scene()
     _seed_standard_scene(ORG_REPO_KEY)
+    called = {"n": 0}
 
     async def _fake_create_task_via_issue(_body, _user):
+        called["n"] += 1
         return {"ok": True, "issue_number": 1}
 
     monkeypatch.setattr(issues_center, "create_task_via_issue", _fake_create_task_via_issue)
@@ -676,16 +682,19 @@ def test_create_issue_route_rejects_org_repo_with_standard_scene(monkeypatch):
         response = TestClient(app).post(
             "/api/issues/issue2118/org-repo",
             json={
-                "title": "organization requirement",
-                "description": "must use organization scene",
+                "title": "organization normal dev",
+                "description": "standard scene on org repo",
                 "scene_id": NORMAL_SCENE_ID,
             },
         )
     finally:
         app.dependency_overrides.clear()
 
-    assert response.status_code == 400
-    assert response.json()["detail"]["error_code"] == "INVALID_ORG_CONTEXT"
+    assert response.status_code == 200, response.text
+    assert response.json().get("ok") is True
+    assert called["n"] == 1, "组织仓库 + 普通场景必须继续建单"
+
+
 def test_scene_is_org_scoped_detects_file_and_market_templates():
     from src.api.pipeline_config import scene_is_org_scoped, invalidate_scene_cache
 
@@ -693,6 +702,62 @@ def test_scene_is_org_scoped_detects_file_and_market_templates():
     assert scene_is_org_scoped("org") is True, "官方 org 文件模板必须被识别为组织场景"
     assert scene_is_org_scoped("default") is False
     assert scene_is_org_scoped("") is False
+
+
+def test_user_created_scene_in_org_repo_runs_normally():
+    """组织仓库里用户自建的场景按普通场景跑，不受组织入口/预检影响。
+
+    落库口径与 POST /scenes 一致：`create_custom_scene(scene_type='standard')`
+    且不写 `devops_pipeline_scene.org_id`。因此它不是组织场景（scene_type/模板
+    两条判定都不命中），入口放行、预检与普通仓库同口径。
+    """
+    from src.api.org_context import validate_org_scene_entry
+    from src.api.pipeline_config import create_custom_scene, invalidate_scene_cache
+    from src.api.scene_precheck import precheck_scene
+
+    org_id = _seed_org_scene()
+    scene_id = "custom-user-created-org-repo"
+    nodes = [
+        {
+            "id": "issue", "tag": "issue", "skill": "issue-cli", "mode": "emit",
+            "next": "coding", "handoff": "a2a", "skip": [], "enabled": True,
+            "engine_runtime_ids": [],
+        },
+        {
+            "id": "coding", "tag": "coding", "skill": "coding-cli", "mode": "emit",
+            "next": "done", "handoff": "complete", "skip": [], "enabled": True,
+            "engine_runtime_ids": [],
+        },
+    ]
+    create_custom_scene(
+        scene_id=scene_id, name="用户自建场景", description="",
+        repo_key=ORG_REPO_KEY, nodes=nodes, created_by=USERNAME,
+        scene_type="standard",
+    )
+    invalidate_scene_cache(scene_id, ORG_REPO_KEY)
+
+    # 入口：组织仓库 + 用户普通场景 → 放行（不按组织场景要求配 org_repo_key/org_scene_id）
+    assert validate_org_scene_entry(
+        ORG_REPO_KEY, scene_id, context_org_id=org_id
+    ) == {"is_org": False}
+
+    # 预检：与普通仓库同口径（节点引擎/技能问题照常校验，无组织专属拦点）
+    out = precheck_scene(
+        scene_id, ORG_REPO_KEY, {"username": USERNAME, "id": UID}, explicit=True
+    )
+    assert out["ok"] is True, out["problems"]
+
+    # 同一场景到普通关联仓库同样按普通场景处理
+    _seed_managed_repo(NORMAL_REPO_KEY)
+    create_custom_scene(
+        scene_id=scene_id, name="用户自建场景", description="",
+        repo_key=NORMAL_REPO_KEY, nodes=nodes, created_by=USERNAME,
+        scene_type="standard",
+    )
+    invalidate_scene_cache(scene_id, NORMAL_REPO_KEY)
+    assert validate_org_scene_entry(
+        NORMAL_REPO_KEY, scene_id, context_org_id=org_id
+    ) == {"is_org": False}
 
 
 def test_ordinary_repo_cannot_reference_org_market_template():
