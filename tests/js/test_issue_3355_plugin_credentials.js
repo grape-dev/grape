@@ -41,7 +41,7 @@ function fnSeg(name, len) {
 check('抽屉打开即回显：GET /api/plugins/{name}/credentials', function () {
   const seg = fnSeg('loadCreds');
   assert.ok(
-    /G\.API\.get\('\/plugins\/' \+ encodeURIComponent\(name\) \+ '\/credentials'\)/.test(seg),
+    /G\.API\.get\(pluginNameUrl\(name, '\/credentials'\)\)/.test(seg),
     '应 GET /plugins/{name}/credentials'
   );
   assert.ok(/configured_keys/.test(seg), '应消费 configured_keys 存在性');
@@ -65,7 +65,7 @@ check('manifest 凭据声明双格式解析（数组 {key,name} / 映射表 {KEY
 check('声明键保存走 POST /api/plugins/{name}/credentials，仅提交 dirty 非空值', function () {
   const seg = fnSeg('saveCreds');
   assert.ok(
-    /G\.API\.post\('\/plugins\/' \+ encodeURIComponent\([a-zA-Z]+\.name\) \+ '\/credentials'/.test(seg),
+    /G\.API\.post\(pluginNameUrl\([a-zA-Z]+\.name, '\/credentials'\)/.test(seg),
     'manifest 声明凭据应 POST 插件端点'
   );
   assert.ok(/config: declared/.test(seg), 'POST body 应为 {config: 改动键值}');

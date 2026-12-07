@@ -44,9 +44,9 @@ def test_key_owners():
 
 
 @pytest.mark.parametrize("raw,expected", [
-    ("grape_dev_mgmt", "mgmt"),
-    ("grape_dev_runtime", "runtime"),
-    ("grape_dev_insight", "insight"),
+    ("grape_qa_mgmt", "mgmt"),
+    ("grape_qa_runtime", "runtime"),
+    ("grape_qa_insight", "insight"),
     ("grape_mgmt_db", "mgmt"),
     ("grape_runtime_db", "runtime"),
     ("mgmt", "mgmt"),
@@ -59,7 +59,7 @@ def test_domain_detection(raw, expected):
 
 
 def test_current_domain_from_env(monkeypatch):
-    monkeypatch.setenv("DEVOPS_DB_NAME", "grape_dev_runtime")
+    monkeypatch.setenv("DEVOPS_DB_NAME", "grape_qa_runtime")
     monkeypatch.delenv("GRAPE_PROCESS_ROLE", raising=False)
     assert own.current_domain() == "runtime"
 
@@ -70,7 +70,7 @@ def test_current_domain_from_env(monkeypatch):
 
 def test_foreign_detection(monkeypatch):
     monkeypatch.setenv("DEVOPS_DB_BACKEND", "mysql")
-    monkeypatch.setenv("DEVOPS_DB_NAME", "grape_dev_mgmt")
+    monkeypatch.setenv("DEVOPS_DB_NAME", "grape_qa_mgmt")
     monkeypatch.delenv("GRAPE_DDL_OWNER_GUARD", raising=False)
     assert own.foreign_owner("agent_tasks") == "runtime"
     assert own.foreign_owner("devops_pipeline_scene") is None
@@ -78,7 +78,7 @@ def test_foreign_detection(monkeypatch):
 
 
 def test_guard_can_be_disabled(monkeypatch):
-    monkeypatch.setenv("DEVOPS_DB_NAME", "grape_dev_mgmt")
+    monkeypatch.setenv("DEVOPS_DB_NAME", "grape_qa_mgmt")
     monkeypatch.setenv("GRAPE_DDL_OWNER_GUARD", "0")
     assert own.foreign_owner("agent_tasks") is None
     assert own.should_skip("agent_tasks") is False
@@ -86,7 +86,7 @@ def test_guard_can_be_disabled(monkeypatch):
 
 def test_should_skip_for_other_domain(monkeypatch):
     monkeypatch.setenv("DEVOPS_DB_BACKEND", "mysql")
-    monkeypatch.setenv("DEVOPS_DB_NAME", "grape_dev_runtime")
+    monkeypatch.setenv("DEVOPS_DB_NAME", "grape_qa_runtime")
     assert own.should_skip("devops_pipeline_scene") is True
     assert own.should_skip("agent_tasks") is False
 
@@ -103,7 +103,7 @@ def test_db_setup_guard_hook(monkeypatch):
     from src.api import db_setup
 
     monkeypatch.setenv("DEVOPS_DB_BACKEND", "mysql")
-    monkeypatch.setenv("DEVOPS_DB_NAME", "grape_dev_mgmt")
+    monkeypatch.setenv("DEVOPS_DB_NAME", "grape_qa_mgmt")
     monkeypatch.delenv("GRAPE_DDL_OWNER_GUARD", raising=False)
     own.reload_manifest()
     assert db_setup._owned_skip("agent_tasks", "create table") is True
@@ -115,7 +115,7 @@ def test_db_setup_guard_hook(monkeypatch):
 def test_guard_disabled_for_sqlite_backend(monkeypatch):
     """单库（sqlite）模式必须放行：否则测试/单机库会缺表。"""
     monkeypatch.setenv("DEVOPS_DB_BACKEND", "sqlite")
-    monkeypatch.setenv("DEVOPS_DB_NAME", "grape_dev_mgmt")
+    monkeypatch.setenv("DEVOPS_DB_NAME", "grape_qa_mgmt")
     assert own.guard_enabled() is False
     assert own.foreign_owner("agent_tasks") is None
 

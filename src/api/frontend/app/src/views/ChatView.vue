@@ -559,7 +559,15 @@ const DEFAULTS = {
   'plugin.source_installed': '已安装',
   'plugin.source_market': '市场',
   'plugin.degraded_hint': '清单可能含未安装插件',
-  // D1（#5462 复审）：新增 8 键不做组件内 zh 兜底，走 chat.* 语言包纯 key 取值（zh/en 双包已有词条）
+  // Issue #5462：搜索 / 四组分组 / 会话默认 / 安装引导
+  'plugin.search_placeholder': '搜索插件',
+  'plugin.no_match': '没有匹配的插件',
+  'plugin.group_installed': '已安装',
+  'plugin.group_official': '官方',
+  'plugin.group_repo': '仓库',
+  'plugin.group_user': '个人',
+  'plugin.set_default': '设为会话默认',
+  'plugin.install_guide': '所选包含未安装插件，请先在插件市场安装',
   current_engine: '当前',
   // I4（#3396 收尾）：离线引擎状态文案兜底（与 locales/{zh,en}/chat.json 平齐）
   'engine.unavailable': '该引擎当前不可用，请选择在线引擎',
@@ -1341,7 +1349,9 @@ function doSend() {
         : '',
     video_data: vid || '',
   }
-  // Issue #5462：始终显式携带 plugins（空数组=本条不携带），后端据此区分「取默认/本条为空」
+  // Issue #5462：始终显式携带 plugins（空数组=本条不携带），后端据此区分「取默认/本条为空」。
+  // CS2-05（PR #2871 双轨第 24 轮）：不得加 length 守卫——用户取消全部插件后省略键会被
+  // 后端按 None 回退会话默认，「本条显式为空」被静默反转；#5462 验收「不勾=仅本条」。
   if (showPlugins) submitBody.plugins = selectedPlugins.value.slice()
   G.API.post('/chat/submit', submitBody, hasMedia ? 120000 : undefined)
     .then(function (r) {

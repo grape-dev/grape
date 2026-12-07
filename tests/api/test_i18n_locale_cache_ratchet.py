@@ -22,16 +22,16 @@ import pytest
 SHELL = pathlib.Path(__file__).resolve().parent.parent.parent / "src" / "api" / "frontend" / "shell"
 LOCALES = SHELL / "locales"
 
-LOCALE_FINGERPRINT = '071d027304c7b69b'
+LOCALE_FINGERPRINT = '81fa5cdf3a00e6fd'
 
 # 页面 → (当前 cacheVer, 历史下界=base 分支 arch-weekly-11 取值)
-# 2026-12-06 D1（MR !3080 第 1 轮）：skills.json 补 all_offline/health_degraded/
-# scene_scope_repo 三键（zh/en），指纹变化，四页 cacheVer 同步抬档。
+# 2026-12-04 D1：#5462/#5515 语言包新增词条（chat.plugin.*/plugins.deeplink_not_found/
+# skills.scene_apply_guide.*）入库后指纹变化，四页 cacheVer 同步抬档。
 CACHE_VER = {
-    'index.html': ('150', '53'),
-    'admin.html': ('20261207-2', '20261114-23'),
-    'register.html': ('112', '45'),
-    'forgot.html': ('112', '45'),
+    'index.html': ('154', '53'),
+    'admin.html': ('20261207-1', '20261114-23'),
+    'register.html': ('116', '45'),
+    'forgot.html': ('116', '45'),
 }
 
 # 各页面 cacheVer 的取法（三份 auth 页是内联 IIFE，admin 走 I18N.init）

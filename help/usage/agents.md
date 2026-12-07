@@ -23,7 +23,7 @@
 >
 > **引擎**：opencode 或 hermes（在 Worker 上执行）
 >
-> **工作目录**：`/opt/grape-workspaces/<owner>/<repo>/issues/<n>/coding`
+> **工作目录**：`<deploy-root>/<owner>/<repo>/issues/<n>/coding`（deploy root 归一见 src/config.py）
 >
 > **典型流程**：克隆仓库 → 阅读项目知识基线 → 按需求编码 → 构建+测试 → 代码自审查 → 推送分支 → 创建 PR
 

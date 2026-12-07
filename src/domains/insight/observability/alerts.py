@@ -238,6 +238,18 @@ SEED_RULES: List[Dict[str, Any]] = [
         "description": "同一 runtime 凭据指纹 + 同一来源 IP 在 10 分钟内被拒超过 5 次"
                        "（未注册/残留 worker 用失效 rta_ 凭据持续重试，需定位主机并回收凭据）",
     },
+    # Issue #5484：完成时点缺交接（complete 没带 next_step/A2A 语义）按仓库计数。
+    # 数据源：handoff 自动补派链路在「完成时点」写进 agent_tasks.errors 的
+    # COMPLETED_NO_HANDOFF 标记（开关关闭时也写——缺交接是事实，开关只决定是否补派）。
+    # 阈值 >0：一次完成时点断链就值得看一眼；窗口 1h 与失败率/超时规则同粒度。
+    {
+        "name": "completed_no_handoff", "kind": "metric", "level": "user",
+        "metric": "completed_no_handoff",
+        "comparator": "gt", "threshold": 0, "window_sec": 3600, "for_sec": 0,
+        "severity": "warning", "seed_source": "GrapeCompletedNoHandoff",
+        "description": "近 1 小时同仓库有任务自报完成但既没交下一棒、也没挂待审核/待澄清"
+                       "（平台默认已自动补派下游；计数持续升高说明补派失败或无托管身份，需人工核查）",
+    },
 ]
 
 _COMPARATORS = {
@@ -290,6 +302,14 @@ MUTATION_MIN_SAMPLES = 3
 #: Issue #3822：模型配置故障告警窗口——与 `transient_retry.MODEL_CONFIG_ALERT_WINDOW_SEC`
 #: （24h 累计窗口）保持一致；改一处必须同步另一处。
 MODEL_CONFIG_ALERT_WINDOW_SEC = 24 * 3600
+#: Issue #5484：完成时点缺交接的统计窗口（与种子规则 completed_no_handoff 的
+#: window_sec 一致）。取 1h：与失败率/超时规则的量级同一档，既能看见趋势又不因
+#: 单个偶发断链长期挂着 firing。
+COMPLETED_NO_HANDOFF_WINDOW_SEC = 3600
+#: Issue #5484 P1：完成时点缺交接的「维度存在期」——比统计窗口长 1 小时。求值器只遍历
+#: 本轮有指标的仓库，若完成滑出 1h 窗口就摘掉维度，已 firing 的事件永远等不到 resolved；
+#: 存在期内按窗口计数求值（0 → 条件不满足 → 正常 resolved）。
+COMPLETED_NO_HANDOFF_PRESENCE_SEC = 2 * 3600
 #: Issue #3750：webhook 验签拒绝速率的统计窗口（与种子规则 window_sec 一致）。
 #: 取值 60s：mismatch 是「配置错配」的持续信号，1 分钟粒度足以区分持续错配与偶发抖动。
 WEBHOOK_REJECT_WINDOW_SEC = 60
@@ -576,6 +596,21 @@ def _repo_metrics() -> Dict[str, Dict[str, float]]:
                                               "_mut0_tot": 0.0, "_mut0_bad": 0.0,
                                               "_mut1_tot": 0.0, "_mut1_bad": 0.0})
                 m["task_model_config_alert"] = m.get("task_model_config_alert", 0.0) + float(n or 0)
+            # ②e Issue #5484：完成时点缺交接（errors 的 COMPLETED_NO_HANDOFF 标记），
+            # 按仓库、1h 窗口聚合；仓库维度按 2h 存在期保留，完成滑出窗口后计数为 0
+            # → 求值器走 resolved 分支（与 #3750 PRESENCE 同型）。独立 try/except：
+            # 旧库/查询失败只丢这一项。
+            try:
+                for repo_key, n in _rt_alerts.alerts_completed_no_handoff_split(
+                        _iso(now - timedelta(seconds=COMPLETED_NO_HANDOFF_WINDOW_SEC)),
+                        _iso(now - timedelta(seconds=COMPLETED_NO_HANDOFF_PRESENCE_SEC))):
+                    m = out.setdefault(repo_key, {"task_stuck": 0.0, "task_queued": 0.0,
+                                                  "_done": 0.0, "_bad": 0.0,
+                                                  "_mut0_tot": 0.0, "_mut0_bad": 0.0,
+                                                  "_mut1_tot": 0.0, "_mut1_bad": 0.0})
+                    m["completed_no_handoff"] = m.get("completed_no_handoff", 0.0) + float(n or 0)
+            except Exception as cz:  # noqa: BLE001 - 单项指标失败不得连带其它指标
+                log.warning(f"obs repo metric completed_no_handoff failed: {cz}")
             # ②d Issue #3750：webhook 验签拒绝（近 60s 按仓库计数）——按仓库维度记账，
             # 全局计数会被正常 webhook 流量稀释导致漏报。**独立 try/except**：旧库未建表
             # 或查询失败只丢这一项指标，绝不能连带其它七项指标一起变空。
@@ -599,7 +634,7 @@ def _repo_metrics() -> Dict[str, Dict[str, float]]:
                     m["webhook_token_mismatch"] = float(_n or 0)
             except Exception as _e:
                 log.warning(f"obs webhook reject metrics skipped: {_e}")
-            # ②e Issue #4449：云沙箱建箱失败/重试（按 reason/provider 维度记录，
+            # ②f Issue #4449：云沙箱建箱失败/重试（按 reason/provider 维度记录，
             # 仓库维度取和）。errors 累计条目由 sandbox_setup_retry 写；独立 try/except，
             # 查询失败只丢这两项指标，不连带其它指标变空。
             try:
@@ -655,6 +690,11 @@ def _repo_metrics() -> Dict[str, Dict[str, float]]:
             m["task_success_rate_mutation"] = round(r0 - r1, 4)
         else:
             m.pop("task_success_rate_mutation", None)
+    # Issue #5484：本窗口没有缺交接标记的仓库显式补 0 —— 求值器只在「指标存在」时
+    # 走 resolved 分支，缺键会让已 firing 的 completed_no_handoff 事件永远收不了口
+    # （与 #3750 存在期问题的同一类陷阱，这里用零值兜底）。
+    for _m in out.values():
+        _m.setdefault("completed_no_handoff", 0.0)
     return out
 
 

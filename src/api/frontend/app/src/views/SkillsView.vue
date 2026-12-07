@@ -9,10 +9,10 @@
         <a v-if="showPlugins" @click="G.app.nav('plugins')">🧩 {{ tt('plugins_tab') }}</a>
       </div>
       <div class="sk__intro">
-        <b class="sk__intro-b">{{ tt('scenes_tab') }}</b>
-        {{ tt('market_intro_scene') }} ·
-        <b class="sk__intro-b">{{ tt('skills_tab') }}</b>
-        {{ tt('market_intro_skill') }}
+        <div class="sk__intro-line">
+          <b class="sk__intro-b">{{ tt('skills_tab') }}</b>
+          {{ tt('market_intro_skill') }}
+        </div>
       </div>
     </div>
 
@@ -228,6 +228,9 @@
                       >
                     </div>
                     <div class="rd sk__summary" :title="skillSummary(s)">{{ skillSummary(s) }}</div>
+                    <div v-if="s.source_plugin" class="sk__plugin-badge">
+                      🧩 {{ tt('from_plugin', { name: s.source_plugin }) }}
+                    </div>
                     <div class="sk__meta-row">
                       <div class="sk__user-tags">
                         <span
@@ -391,6 +394,22 @@
             <div v-for="slot in overviewSlots" :key="'ov-' + slot.key" class="skd-ov-slot">
               <h3 class="skd-h3">{{ slot.title }}</h3>
               <p class="skd-ov-text">{{ formatOverviewText(slot.text) }}</p>
+            </div>
+          </div>
+          <div v-if="customVars.length" class="skd-card skd-ov-full" data-block="custom-vars">
+            <h2 class="skd-h2">{{ tt('skill_custom_vars') }}</h2>
+            <p class="skd-hint">{{ tt('skill_custom_vars_hint') }}</p>
+            <div class="skd-cv-table">
+              <div class="skd-cv-head">
+                <span>{{ tt('cv_col_name') }}</span>
+                <span>{{ tt('cv_col_desc') }}</span>
+                <span>{{ tt('cv_col_example') }}</span>
+              </div>
+              <div v-for="cv in customVars" :key="'cv-' + cv.name" class="skd-cv-row">
+                <code class="skd-cv-name">{{ cv.name }}</code>
+                <span class="skd-cv-desc">{{ cv.desc || '—' }}</span>
+                <span class="skd-cv-eg">{{ cv.example || '—' }}</span>
+              </div>
             </div>
           </div>
           <div class="skd-card skd-comments skd-ov-full">
@@ -941,6 +960,28 @@
               {{ metaCtx.aiBusy && metaCtx.aiTarget === slot.key ? '…' : '✦' }}
             </button>
           </div>
+          <div class="me-row me-row--vars me-row--ai">
+            <div class="me-l">{{ tt('edit_custom_vars') }}</div>
+            <div class="me-r">
+              <div v-for="(cv, ci) in metaCtx.customVars" :key="'mcv-' + ci" class="me-cv-row">
+                <input v-model="cv.name" class="me-i me-cv-name" placeholder="HUAWEI_AK" maxlength="64" />
+                <input v-model="cv.desc" class="me-i" :placeholder="tt('edit_custom_var_desc')" maxlength="200" />
+                <input v-model="cv.example" class="me-i" :placeholder="tt('edit_custom_var_example')" maxlength="100" />
+                <button class="me-cv-del" :disabled="metaCtx.scope === 'official'" @click="metaCtx.customVars.splice(ci, 1)">×</button>
+              </div>
+              <button class="me-add" :disabled="metaCtx.scope === 'official'" @click="metaCtx.customVars.push({ name: '', desc: '', example: '' })">
+                + {{ tt('edit_custom_var_add') }}
+              </button>
+            </div>
+            <button
+              class="me-row-ai"
+              :title="tt2('v2.edit.fieldAiTip')"
+              :disabled="metaCtx.aiBusy || metaCtx.scope === 'official' || !aiReady"
+              @click="aiFillMeta('vars')"
+            >
+              {{ metaCtx.aiBusy && metaCtx.aiTarget === 'vars' ? '…' : '✦' }}
+            </button>
+          </div>
         </div>
       </div>
       <template #footer>
@@ -1016,10 +1057,17 @@ const showPlugins = pluginsEnabled()
 const props = defineProps({ initialDetail: { type: Object, default: null } })
 
 // ── I18N helpers（skills.* 命名空间；规避 t(key) 返回 key 本身的陷阱）──
-function tt(key) {
+function tt(key, params) {
   const full = 'skills.' + key
-  const v = G.I18N.t(full)
-  return v && v !== full ? v : KEY_DEFAULTS[key] || key
+  const v = G.I18N.t(full, params)
+  let out = v && v !== full ? v : KEY_DEFAULTS[key] || key
+  // 兜底串里的 {{name}} 占位符（语言包缺失时仍需渲染实参，Issue #5463）
+  if (params && typeof out === 'string') {
+    out = out.replace(/\{\{(\w+)\}\}/g, function (m, k) {
+      return params[k] != null ? params[k] : m
+    })
+  }
+  return out
 }
 function tt2(key) {
   const full = 'skills.' + key
@@ -1131,6 +1179,8 @@ const KEY_DEFAULTS = {
   delete_skill_tip: '删除后不可恢复，技能数据将被永久移除',
   deleting: '删除中...',
   confirm_delete: '确认删除',
+  // Issue #5463：技能市场「来自插件 X」来源角标（source_plugin 非空时渲染）
+  from_plugin: '来自插件 {{name}}',
 }
 const KEY2_DEFAULTS = {
   'action.add_skill': '上传技能',
@@ -1481,9 +1531,13 @@ function stale() {
   return G.window._currentView !== 'skills' && G.window._currentView !== 'skills:' + tab.value
 }
 
-function loadCategories() {
-  // Issue #3648：去掉原有的会话级分类缓存。
-  // 管理员收敛分类后整页仍显示旧结构；进入视图 / 切 tab 时重新拉取。
+var catBusy = false
+var catAttempted = false
+function loadCategories(force) {
+  // Issue #3648：去掉会话级分类缓存；但同一只读契约不得由开详情反复触发。
+  // force=true 仅由显式导航（loadAll/切 tab）传入，失败后不随点击隐式重试。
+  if (catBusy || (catAttempted && !force)) return
+  catBusy = true
   G.API.get('/skills/categories')
     .then(function (d) {
       categories.value = d.categories || []
@@ -1492,8 +1546,14 @@ function loadCategories() {
       var cfg = d.ai_fill || {}
       if (cfg.instruction_max_chars) aiCfg.instructionMax = Number(cfg.instruction_max_chars)
       if (cfg.timeout_seconds) aiCfg.timeoutMs = Number(cfg.timeout_seconds) * 1000
+      catAttempted = true
+      catBusy = false
     })
-    .catch(function () {})
+    .catch(function (e) {
+      catAttempted = true
+      catBusy = false
+      console.warn('[skills] categories/ai_fill contract unavailable:', e)
+    })
 }
 function loadAgentStats() {
   const params = ['scope=' + tab.value]
@@ -1557,7 +1617,7 @@ function initRepo() {
 function loadAll() {
   G.window._currentView = 'skills:' + tab.value
   initRepo()
-  loadCategories()
+  loadCategories(true)
   loadAgentStats()
   loadFeatured()
   loadSkills()
@@ -1717,6 +1777,10 @@ function formatOverviewText(text) {
     })
     .join('\n')
 }
+const customVars = computed(function () {
+  const list = (detail.value && detail.value.custom_vars) || []
+  return Array.isArray(list) ? list.filter(function (x) { return x && x.name }) : []
+})
 const overviewSlots = computed(function () {
   var slots = extractOverview(detail.value)
   var ov = (detail.value && detail.value.intro_override) || {}
@@ -2198,6 +2262,8 @@ function resetDetailPanels() {
 }
 function openDetail(id, tabKey) {
   G.window._currentView = 'skill'
+  // 深链直接进详情时列表的 loadCategories 未跑，AI 契约缺失会让 ✦ 变灰；这里补拉一次
+  if (!aiReady.value) loadCategories(false)
   detail.value = null
   pkg.value = null
   subSkill.value = null
@@ -2739,6 +2805,9 @@ function askEditMeta(s) {
     if (ovSrc[k]) intro[k] = String(ovSrc[k])
   })
   metaCtx.intro = intro
+  metaCtx.customVars = ((s && s.custom_vars) || []).map(function (x) {
+    return { name: x.name || '', desc: x.desc || '', example: x.example || '' }
+  })
   metaCtx.busy = false
   metaCtx.aiBusy = false
 }
@@ -2758,12 +2827,14 @@ function aiFillMeta(target, instruction) {
     description: metaCtx.description,
     intro: Object.assign({}, metaCtx.intro),
     tags: metaCtx.tagsArr.slice(),
+    customVars: (metaCtx.customVars || []).map(function (x) { return Object.assign({}, x) }),
   } : null
   if (scope === 'all') {
     metaCtx.summary = ''
     metaCtx.description = ''
     Object.keys(metaCtx.intro || {}).forEach(function (k) { metaCtx.intro[k] = '' })
     metaCtx.tagsArr.length = 0
+    metaCtx.customVars = []
   }
   G.API.post('/skills/by-id/' + encodeURIComponent(metaCtx.id) + '/ai-fill', payload, aiCfg.timeoutMs)
     .then(function (r) {
@@ -2780,6 +2851,11 @@ function aiFillMeta(target, instruction) {
         setTimeout(function () {
           if (pendingL2) metaCtx.catL2 = pendingL2
         }, 60)
+      }
+      if (r.custom_vars && (scope === 'all' || scope === 'vars')) {
+        metaCtx.customVars = r.custom_vars.map(function (x) {
+          return { name: x.name || '', desc: x.desc || '', example: x.example || '' }
+        })
       }
       if (scope === 'all') {
         // 全部重新生成：清空过的内容整体回填（指令只影响生成口径，不改变覆盖范围）
@@ -2813,6 +2889,7 @@ function aiFillMeta(target, instruction) {
         Object.keys(snapshot.intro).forEach(function (k) { metaCtx.intro[k] = snapshot.intro[k] })
         metaCtx.tagsArr.length = 0
         snapshot.tags.forEach(function (t) { metaCtx.tagsArr.push(t) })
+        metaCtx.customVars = snapshot.customVars || []
       }
       G.app.showToast(tt2('toast.ai_fill_failed').replace('{{msg}}', (e && e.message) || ''))
     })
@@ -2875,6 +2952,9 @@ function doEditMeta() {
     if (v) introOut[k] = v
   })
   payload.intro = introOut
+  payload.custom_vars = (metaCtx.customVars || []).map(function (x) {
+    return { name: String(x.name || '').trim().toUpperCase(), desc: String(x.desc || '').trim(), example: String(x.example || '').trim() }
+  }).filter(function (x) { return x.name })
   metaCtx.busy = true
   G.API.patch('/skills/' + encodeURIComponent(metaCtx.id), payload)
     .then(function (r) {
@@ -3027,6 +3107,8 @@ onMounted(function () {
   // renderSkillDetail 入口：mount 即持详情数据（含 huawei-cloud 分包）
   if (props.initialDetail) {
     G.window._currentView = 'skill'
+    // 深链/服务端直出详情不会走 loadAll，AI 契约要在这里补
+    if (!aiReady.value) loadCategories(false)
     if (props.initialDetail.name === 'huawei-cloud') {
       pkg.value = props.initialDetail
       loadSubSkills(props.initialDetail.id)
@@ -3072,6 +3154,9 @@ onMounted(function () {
 .sk__intro-b {
   color: var(--a);
   font-weight: 600;
+}
+.sk__intro-line {
+  padding: 2px 0;
 }
 .sk__subtab {
   text-align: left;
@@ -3330,6 +3415,22 @@ onMounted(function () {
   gap: 8px;
   margin: 6px 0;
   min-height: 20px;
+}
+/* Issue #5463：插件来源角标（仅 source_plugin 非空时渲染） */
+.sk__plugin-badge {
+  align-self: flex-start;
+  margin: 2px 0 0;
+  font-size: 10px;
+  line-height: 1.4;
+  padding: 2px 7px;
+  border-radius: 8px;
+  background: var(--sk-glass-16, var(--bg));
+  border: 1px solid var(--sk-glass-30, var(--b));
+  color: var(--t2);
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .sk__user-tags {
   display: flex;
@@ -5212,4 +5313,15 @@ onMounted(function () {
   font-size: 13px;
   line-height: 1.7;
 }
+.skd-cv-table { margin-top: 4px; }
+.skd-cv-head, .skd-cv-row { display: grid; grid-template-columns: 176px minmax(0, 1fr) 220px; gap: 14px; align-items: start; }
+.skd-cv-head { font-size: 11.5px; color: var(--t3); letter-spacing: .02em; padding: 4px 2px 8px; border-bottom: 1px solid var(--b); }
+.skd-cv-row { padding: 10px 2px; border-bottom: 1px solid var(--b); }
+.skd-cv-row:last-child { border-bottom: 0; }
+.skd-cv-name { font-family: Consolas, "Cascadia Mono", monospace; font-size: 12.5px; color: var(--a-text); background: var(--bg); border-radius: 6px; padding: 2px 7px; justify-self: start; }
+.skd-cv-desc { font-size: 13px; color: var(--t2); line-height: 1.55; }
+.skd-cv-eg { font-size: 12px; color: var(--t3); line-height: 1.55; font-variant-numeric: tabular-nums; }
+.me-cv-row { display: grid; grid-template-columns: 150px 1fr 1fr 28px; gap: 6px; margin-bottom: 6px; }
+.me-cv-del { border: 0; background: transparent; color: var(--t3); cursor: pointer; }
+.me-add { border: 1px dashed var(--b); background: transparent; color: var(--a-text); border-radius: 8px; padding: 4px 10px; font-size: 12px; cursor: pointer; }
 </style>

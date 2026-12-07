@@ -764,6 +764,92 @@ def _commit_content_branch(work: str, message: str, *, run, token: str,
     return True
 
 
+def ensure_org_repo_branches_bare(org_id: str) -> bool:
+    """只保证 ``main`` + ``grape-org`` 两个分支存在（不写组织内容）。
+
+    2026-12-06 优化：组织 provisioning 的 ready 门槛从「建仓 + 托管 + 分支 +
+    组织上下文/仓库地图同步」降为「建仓 + 托管 + 分支」——页面可进、场景可跑。
+    组织上下文与仓库地图改由 provisioning 完成后异步同步（两者的推送都是
+    clone+commit+push，耗时 3-8s，不应阻塞建组织/进页面）。
+
+    幂等：已有分支不重复写；空仓先补 ``main`` 空提交，再从 ``main`` 派生
+    ``grape-org``（新组织只有一个空提交，后续异步同步会覆盖内容）。
+    仅取内容同步同一把 ``_content_lock``，避免与异步推送并发改写工作副本。
+    """
+    from src.domains.mgmt.user.org_db import get_org
+    from src.kernel.repo_key import workspace_repo_dir
+
+    org = get_org(str(org_id)) or {}
+    repo_key = str(org.get("org_repo_key") or "")
+    if not org or org.get("is_personal") or not repo_key:
+        return False
+    try:
+        from src.api.deps import get_user_token_for_repo
+        from src.domains.mgmt.auth.grape_account_db import get_grape_account_by_id
+
+        owner_id = str(org.get("owner_id") or "")
+        acc = get_grape_account_by_id(owner_id) or {}
+        username = acc.get("username") or ""
+        token = get_user_token_for_repo(repo_key, username, owner_id) if username else ""
+        if not token:
+            log.warning(f"org-branch bootstrap: no token org={org_id} repo={repo_key}")
+            return False
+
+        with _content_lock(str(org_id)):
+            work = os.path.join(workspace_repo_dir(repo_key), "grape-content-sync")
+            run = runtime_public.run_git
+            scheme = runtime_public.clone_auth_scheme_for(repo_key)
+            if not os.path.isdir(os.path.join(work, ".git")):
+                os.makedirs(os.path.dirname(work), exist_ok=True)
+                clone = run(["clone", "--depth", "1", _clone_url(repo_key), work],
+                            token=token, timeout=300, scheme=scheme)
+                if clone is None or clone.returncode != 0:
+                    log.warning(f"org-branch bootstrap: clone failed repo={repo_key}: "
+                                f"{(clone.stderr if clone else 'git exec failed')[:200]}")
+                    return False
+
+            # 空仓（auto_init=False）没有 HEAD：补 main 空提交，满足
+            # 「main 留给组织自己开发」的约定。
+            head = run(["-C", work, "rev-parse", "--verify", "HEAD"],
+                       token=token, timeout=60, scheme=scheme)
+            if head is None or head.returncode != 0:
+                co_main = run(["-C", work, "checkout", "-B", ORG_REPO_DEFAULT_BRANCH],
+                              token=token, timeout=120, scheme=scheme)
+                if co_main is None or co_main.returncode != 0:
+                    log.warning(f"org-branch bootstrap: checkout main failed repo={repo_key}")
+                    return False
+                commit = run(["-C", work, "-c", "user.name=Grape",
+                              "-c", "user.email=grape@local", "commit", "--allow-empty",
+                              "-m", "chore: initialize organization repository"],
+                             token=token, timeout=120, scheme=scheme)
+                if commit is None or commit.returncode != 0:
+                    log.warning(f"org-branch bootstrap: empty commit failed repo={repo_key}")
+                    return False
+                push_main = run(["-C", work, "push", "origin",
+                                 f"HEAD:refs/heads/{ORG_REPO_DEFAULT_BRANCH}"],
+                                token=token, timeout=180, scheme=scheme)
+                if push_main is None or push_main.returncode != 0:
+                    log.warning(f"org-branch bootstrap: push main failed repo={repo_key}")
+                    return False
+
+            # grape-org：不存在才从 main 派生（存在时保持原内容，异步同步负责更新）。
+            exists = run(["-C", work, "ls-remote", "--heads", "origin",
+                          ORG_REPO_COMBINED_BRANCH],
+                         token=token, timeout=120, scheme=scheme)
+            if exists is None or not (exists.stdout or "").strip():
+                push_grape = run(["-C", work, "push", "origin",
+                                  f"HEAD:refs/heads/{ORG_REPO_COMBINED_BRANCH}"],
+                                 token=token, timeout=180, scheme=scheme)
+                if push_grape is None or push_grape.returncode != 0:
+                    log.warning(f"org-branch bootstrap: create {ORG_REPO_COMBINED_BRANCH} "
+                                f"failed repo={repo_key}")
+                    return False
+            return True
+    except Exception as exc:  # noqa: BLE001
+        log.warning(f"org-branch bootstrap failed org={org_id}: {exc}")
+        return False
+
+
 def sync_org_analysis_to_repo(org_id: str) -> bool:
     """把仓库地图/AI 分析产物同步到组织仓库的 ``grape-org`` 分支。
 

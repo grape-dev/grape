@@ -246,6 +246,8 @@ _PLUGIN_REGISTRY_DDL = """
 CREATE TABLE IF NOT EXISTS grape_t_plugin_registry (
     id          TEXT PRIMARY KEY,
     name        TEXT NOT NULL,  -- 插件唯一名（小写字母/数字/连字符）
+    scope       TEXT NOT NULL DEFAULT 'org',  -- 安装归属：org（全量）/ repo（本仓）/ user（本人）
+    owner_id    TEXT NOT NULL DEFAULT '',     -- repo 档=repo_key；user 档=user_id；org 档=''
     version     TEXT DEFAULT '1.0.0',
     display_name TEXT DEFAULT '',
     description TEXT DEFAULT '',
@@ -256,7 +258,7 @@ CREATE TABLE IF NOT EXISTS grape_t_plugin_registry (
     source      TEXT DEFAULT 'market',
     created_at  TEXT DEFAULT (datetime('now')),
     updated_at  TEXT DEFAULT (datetime('now')),
-    UNIQUE (name)
+    UNIQUE (name, scope, owner_id)
 )
 """
 
@@ -4509,12 +4511,23 @@ from src.domains.mgmt.migrations.verification_hash_width import (  # noqa: E402
     VerificationHashWidthMigration,
     migrate_verification_hash_width,
 )
+from src.domains.mgmt.migrations.scene_detect_jobs import (  # noqa: E402
+    create_scene_detect_jobs_table as _fn_scene_detect_jobs,
+)
 
 register_migration(
     version="202611190102",
     name=VerificationHashWidthMigration.NAME,
     kind="safe",
     fn=migrate_verification_hash_width,
+    domains=("mgmt",),
+)
+
+register_migration(
+    version="202612060002",
+    name="scene-custom-env-detect-jobs",
+    kind="safe",
+    fn=_fn_scene_detect_jobs,
     domains=("mgmt",),
 )
 
@@ -9698,6 +9711,22 @@ from src.domains.runtime.migrations.ensure_pr_review_dedupe_guard_table import (
     MIGRATION as _M_PR_REVIEW_DEDUPE_GUARD,
 )
 register_migration(**_M_PR_REVIEW_DEDUPE_GUARD)
+# Issue #5490：agent_runtimes.desired_plugins 纳入新装库结构 + 缺件安装队列
+# plugin_install_requests 建表（存量库此前无该表，入队异常被吞 → 队列恒不可用）。
+from src.domains.runtime.migrations.plugin_desired_plugins_and_install_queue import (
+    _ensure_desired_plugins_and_queue as _fn_issue5490_plugin_queue,
+    _verify_desired_plugins_and_queue as _postcheck_issue5490_plugin_queue,
+)
+register_migration(
+    # dev 合并改号：001 已被 dev 盖章给 issue5462-chat-plugins-columns（见 :14328），
+    # 002/004/005 亦被占；本迁移顺延取 202612040007。
+    version="202612040007",
+    name="issue5490-desired-plugins-and-install-queue",
+    kind="safe",
+    domains=("runtime",),
+    fn=_fn_issue5490_plugin_queue,
+    post_check=_postcheck_issue5490_plugin_queue,
+)
 # Issue #4909：A2A 派发 fingerprint 幂等台账表。注册式建表（同 #4385 判例：
 # 只进冻结老轨 _NEW_TABLES 对存量库无效 → 并发去重静默失效）。
 from src.domains.runtime.migrations.a2a_dispatch_fingerprint import (
@@ -12128,9 +12157,31 @@ from src.domains.runtime.migrations.skill_detail_tables import (
     MIGRATION_SCHEMA as _M_SKILL_DETAIL_SCHEMA,
     MIGRATION_BACKFILL as _M_SKILL_DETAIL_BACKFILL,
     MIGRATION_INTRO_OVERRIDE as _M_SKILL_INTRO_OVERRIDE,
+    add_skill_custom_vars as _fn_add_skill_custom_vars,
 )
 register_migration(**_M_SKILL_DETAIL_SCHEMA)
 register_migration(**_M_SKILL_DETAIL_BACKFILL)
+def _postcheck_skill_custom_vars_column() -> None:
+    """建列后置校验：skill.custom_vars 不存在则不盖章（下次启动重试）。"""
+    from src.kernel.session_manager import db as _db
+
+    conn = _migration_conn("runtime", default=_db)
+    cursor = conn.cursor()
+    try:
+        cursor.execute("SELECT custom_vars FROM skill WHERE 1=0")
+    except Exception as exc:  # noqa: BLE001 - 列缺失即迁移未落地
+        raise RuntimeError(
+            f"skill.custom_vars 列缺失（迁移未生效，不盖章）: {exc}") from exc
+
+
+register_migration(
+    version="202612070001",
+    name="skill-custom-vars-schema",
+    kind="safe",
+    fn=_fn_add_skill_custom_vars,
+    domains=("runtime",),
+    post_check=_postcheck_skill_custom_vars_column,
+)
 
 from src.domains.mgmt.migrations.category_collapse_dict import MIGRATION as _M_CAT_COLLAPSE_MGMT
 register_migration(**_M_CAT_COLLAPSE_MGMT)
@@ -13873,7 +13924,7 @@ register_migration(
 # ===== Issue #4888：agent_tasks.failure_category 补列 =====
 # 健康分聚合需区分「沙箱平台限流/资源耗尽」与「引擎自身失败」；历史污染行（17953/
 # 17954）按 events.failure_info 结构化证据一次性订正后打类别，聚合据此排除。
-# 版本号 202611280005：rebase 到 weekly-13-sandbox 尖端后核对，基线已占
+# 版本号 202612040004：rebase 到 weekly-13-sandbox 尖端后核对，基线已占
 # 202611280001..004 与 202611270005（feedback-issue-dedupe-quota，同 PR 内另一
 # 取号曾误判其占 005），按 AGENTS.md 取号口径顺延到基线最大号 +1。
 from src.domains.runtime.migrations.agent_tasks_failure_category import (  # noqa: E402
@@ -13882,7 +13933,7 @@ from src.domains.runtime.migrations.agent_tasks_failure_category import (  # noq
 )
 
 register_migration(
-    version="202611280005",
+    version="202612040004",
     name="issue4888-agent-tasks-failure-category",
     kind="safe",
     domains=("runtime",),
@@ -14089,10 +14140,10 @@ register_migration(
 # 收敛到 1 后 provider 调回 5，引擎仍永久锁在 1（无从区分人工配的 1 与系统改的 1）。
 # 补 max_concurrent_source（manual/derived/''）+ max_concurrent_base（派生前基线）两列，
 # 让 provider 扩容时能按 min(base, provider_max) 回弹。存量行默认 '' = manual = 不动。
-# 版本号 202611280006：rebase 到 weekly-13-sandbox 尖端后核对，基线已占
+# 版本号 202612040005：rebase 到 weekly-13-sandbox 尖端后核对，基线已占
 # 202611270001..008 与 202611280001..004（原定 202611270005 已被 feedback-issue-dedupe-quota
 # 占用，同号异名会被判「已执行」永久跳过、DDL 永不执行——#3759 取号口径）。
-# 2026-12-02 改号 005→006：#4888 agent-tasks-failure-category 已先注册 202611280005
+# 2026-12-02 改号 005→006：#4888 agent-tasks-failure-category 已先注册 202612040004
 # （本 PR 两 commit 各自核对时对方尚未在场），实测启动报撞号 ERROR、issue4814 被判
 # 已执行永久跳过——全新环境两列不会建，容量门禁断链（8090 实测记录）。
 from src.domains.runtime.migrations.max_concurrent_source_columns import (  # noqa: E402
@@ -14100,7 +14151,7 @@ from src.domains.runtime.migrations.max_concurrent_source_columns import (  # no
     verify_max_concurrent_source_columns as _post_max_concurrent_source_columns,
 )
 register_migration(
-    version="202611280006",
+    version="202612040005",
     name="issue4814-max-concurrent-source-columns",
     kind="safe",
     domains=("runtime",),
@@ -14321,6 +14372,22 @@ register_migration(
     post_check=_post_chat_plugins_columns,
 )
 
+# ===== Issue #5509：插件安装归属三档（202612040006，dev 合并后改号：001/002 已被 dev 盖章占用）=====
+# grape_t_plugin_registry 补 scope/owner_id，唯一键改 (name,scope,owner_id)，
+# 存量行归一 org 档（全量可见不变）。重建表迁移住 mgmt 域 migrations。
+from src.domains.mgmt.migrations.plugin_registry_scope import (  # noqa: E402
+    add_plugin_registry_scope as _fn_plugin_registry_scope,
+    verify_plugin_registry_scope as _post_plugin_registry_scope,
+)
+register_migration(
+    version="202612040006",
+    name="issue5509-plugin-registry-scope",
+    kind="cleanup",
+    domains=("mgmt",),
+    fn=_fn_plugin_registry_scope,
+    post_check=_post_plugin_registry_scope,
+)
+
 # ===== Issue #5400：agent_tasks 容量预检排队闭环三列（202612020003）=====
 # 回池/退避/唤醒闭环的状态载体：queue_throttle_streak（连续 throttle 计数）、
 # queue_parked_until（停放截止，认领候选 SQL 过滤）、queue_long_alerted_at（长排队
@@ -14393,5 +14460,4 @@ register_migration(
     kind="safe",
     domains=("runtime",),
     fn=_fn_create_pr_issue_auto_close_table,
-    post_check=_postcheck_create_pr_issue_auto_close_table,
-)
+    post_check=_postcheck_create_pr_issue_auto_close_table,)

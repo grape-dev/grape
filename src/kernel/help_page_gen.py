@@ -680,7 +680,7 @@ def write_contract_baseline(schema: dict, path: Path | str | None = None,
     data["change_reason"] = " ".join((change_reason or "").split())
     data["updated_at"] = datetime.now(timezone.utc).isoformat()
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    target.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8", newline="\n")
     return {
         "contract_version": (schema.get("info") or {}).get("version", ""),
         "endpoint_count": len(schema.get("paths") or {}),

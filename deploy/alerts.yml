@@ -829,6 +829,21 @@ groups:
           summary: "Chat tasks waiting in queue (runtime claimable, nobody claimed)"
           description: "{{ $value }} chat task(s) stayed queued past the threshold while their target runtime was still claimable. Usually worker slots are full or the worker consumes slowly; check worker concurrency / claim latency before treating it as an outage. See Issue #4742."
 
+      # Issue #5484：完成时点缺交接（complete 没带 next_step/A2A 语义）的**失败/关闭**计数。
+      # 指标 `grape_completed_no_handoff_total{result}` 只有 result 枚举标签（无 repo），
+      # 故按全局求和告警；仓库级定位看应用内规则 `completed_no_handoff`（obs 事件带 repo_key）。
+      # compensated/idempotent 是「已自动补派/已存在交棒」的成功口径，不在这里告警；
+      # failed/disabled/no_identity 才说明补派没落地或开关被关，需人工核查。
+      - alert: GrapeCompletedNoHandoff
+        expr: sum(increase(grape_completed_no_handoff_total{result=~"failed|disabled|no_identity"}[1h])) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Task completed without handoff (compensation failed or disabled)"
+          description: "At least one task in the last hour completed without handing off and the automatic compensation did not succeed (result=failed), found no managed identity (no_identity), or was switched off (disabled, meta handoff:auto_compensate=0). Successful compensation/idempotent hits are not counted here; use the in-app completed_no_handoff rule for repo-level attribution. See Issue #5484."
+
+
   - name: grape-gateway
     rules:
       # 探测强度：扫描特征路径 5 分钟内被 444 直拦超过 200 次。

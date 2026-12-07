@@ -63,10 +63,14 @@ check('desired 数据源：runtime 详情接口下发 desired_plugins（Spec 四
 
 check('协商状态派生：missing = desired - installed；healthy = missing 为空', function () {
   const b = bodyAfter("function loadRtPlugins(");
-  assert.ok(/filter|includes|indexOf/.test(b), '应做集合差运算');
+  assert.ok(/refreshRtPluginHealth\(\)/.test(b), '加载后按统一口径刷新健康态');
+  assert.ok(VUE.includes("from './runtime-plugin-scope.js'"), '缺件口径应委托纯函数模块');
+  const mod = fs.readFileSync(
+    path.join(FE, 'app/src/views/runtime-plugin-scope.js'), 'utf8');
+  assert.ok(/filter/.test(mod), '模块应做集合差运算');
   // missing 判定 + healthy 判定
-  assert.ok(/missing/.test(b), '应产出 missing 集合');
-  assert.ok(/length === 0|length == 0|\.length\b/.test(b), 'healthy 应以 missing 为空判定');
+  assert.ok(/missing/.test(mod), '模块应产出 missing 集合');
+  assert.ok(/healthy: missing.length === 0/.test(mod), 'healthy 应以 missing 为空判定');
 });
 
 check('打开引擎详情时加载插件数据（renderEngineDetail 链路）', function () {

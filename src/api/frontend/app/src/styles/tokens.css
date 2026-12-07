@@ -27,6 +27,19 @@
   --c-banner-grad-3: #f7f7f9;
   --c-warning: #ff9500;
   --c-warning-soft: rgba(255, 149, 0, 0.12);
+  /* D2（PR #3058 架构守护 round-3）：图表系列语义色（ECharts itemStyle/图例）与
+     插件 scope 三档渐变。规则：新增 UI 色一律引用令牌（tokens.css:4-5），不落裸 hex。 */
+  --chart-danger: #d64545;
+  --chart-info: #4a7fd1;
+  --chart-success: #15803d;
+  --chart-warn: #b45309;
+  --chart-warn-soft: rgba(245, 158, 11, 0.12);
+  --scope-official-1: #7ea48c;
+  --scope-official-2: #4b7359;
+  --scope-repo-1: #8fa9c4;
+  --scope-repo-2: #53688a;
+  --scope-user-1: #a49ac0;
+  --scope-user-2: #72638f;
 
   /* liquid glass surface */
   --glass-bg: rgba(255, 255, 255, 0.6);
@@ -86,6 +99,17 @@
   --c-success: #30d158;
   --c-warning: #ff9f0a;
   --c-warning-soft: rgba(255, 159, 10, 0.18);
+  --chart-danger: #e5646b;
+  --chart-info: #6d9be8;
+  --chart-success: #4ade80;
+  --chart-warn: #d4a373;
+  --chart-warn-soft: rgba(245, 158, 11, 0.2);
+  --scope-official-1: #8fb9a1;
+  --scope-official-2: #5f8a70;
+  --scope-repo-1: #a3bad6;
+  --scope-repo-2: #6880a5;
+  --scope-user-1: #b3abd4;
+  --scope-user-2: #8a7fa8;
   --c-border: rgba(255, 255, 255, 0.12);
   --c-card: #2c2c2e;
   --c-success-soft: rgba(48, 209, 88, 0.18);

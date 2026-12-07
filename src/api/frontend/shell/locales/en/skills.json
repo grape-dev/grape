@@ -221,8 +221,8 @@
   "upload.title": "Upload Skill",
   "upload.type": "Type",
   "upload.uploading": "Uploading",
-  "market_intro_scene": "combines multiple skills in a development flow (e.g. VOD→Issue→Coding→QA→SRE). ",
-  "market_intro_skill": "is a single Agent capability package for specific tasks. Click a scene card to view the full flow, click a skill card for capability details.",
+  "market_intro_scene": "combines multiple skills into a dev workflow (VOD→Issue→Coding→QA→SRE). Click a scene card to view the full flow.",
+  "market_intro_skill": "is a single Agent capability pack. Click a skill card for details.",
   "items_count_suffix": "items",
   "per_page_suffix": "/page",
   "featured_tag": "Featured",
@@ -432,5 +432,15 @@
       "uploadAiFail": "Uploaded, but AI analysis failed — retry on the detail page",
       "aiUnavailable": "AI settings are not ready — refresh the page and try again"
     }
-  }
+  },
+  "skill_custom_vars": "Custom variables",
+  "skill_custom_vars_hint": "Variables the user must provide before running this skill; the scene detector reads this list first.",
+  "edit_custom_vars": "Custom variables",
+  "edit_custom_var_desc": "Description (≤200 chars)",
+  "edit_custom_var_example": "Example (optional)",
+  "edit_custom_var_add": "Add variable",
+  "cv_col_name": "Variable",
+  "cv_col_desc": "Description",
+  "cv_col_example": "Example",
+  "from_plugin": "From plugin {{name}}"
 }

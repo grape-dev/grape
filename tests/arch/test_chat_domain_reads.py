@@ -79,7 +79,9 @@ def test_engine_and_skill_pickers_use_named_queries():
     src = _chat_src()
     # Issue #3396 起引擎可选面统一走 runtime public 的 query_engines 四档（local/user/repo/global）
     # + 健康派生，不再逐档手写具名查询；形态变了，口径不变——chat.py 仍不得直查自有表。
-    assert "query_engines(" in src, "chat.py 未使用 runtime public 的 query_engines"
+    # PR #2865 QA round-6 F1（2026-12-03 用户裁定）：改用 query_engines_status 分档结构化取数
+    # （读失败上抛→public 层转 degraded 分档，不再用吞异常的 query_engines），断言随形态更新。
+    assert "query_engines_status(" in src, "chat.py 未使用 runtime public 的 query_engines_status"
     assert "derive_runtime_health" in src or "derive_local_runtime_health" in src, \
         "chat.py 未使用 runtime public 的健康派生"
     for name in ("chat_skills_all", "chat_skill_scope_by_id",

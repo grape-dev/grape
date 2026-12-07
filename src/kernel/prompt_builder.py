@@ -1173,7 +1173,8 @@ def _inject_attachments_by_role(parts, repo_key, issue_id, agent_type, runtime_i
 
 
 def _build_plugin_capability_section(repo_key: str, agent_type: str = "",
-                                     scene_id: str = "", runtime_id: int = 0) -> str:
+                                     scene_id: str = "", runtime_id: int = 0,
+                                     user_id: str = "") -> str:
     """插件能力清单段（Issue #1090 C2）：任务下发时注入当前可用插件能力。
 
     - 数据来源：B5（#1088）物化 installed_plugins + C1（#1089）挂点声明
@@ -1186,7 +1187,8 @@ def _build_plugin_capability_section(repo_key: str, agent_type: str = "",
     plugins = []
     _degraded_read = False
     try:
-        plugins = _plugins.collect_plugin_capabilities(repo_key, runtime_id=runtime_id, scene_id=scene_id) or []
+        plugins = _plugins.collect_plugin_capabilities(
+            repo_key, runtime_id=runtime_id, scene_id=scene_id, user_id=user_id) or []
     except Exception:
         plugins = []
         _degraded_read = True
@@ -1595,9 +1597,25 @@ def build_devops_agent_prompt(evt, history, oc_session_id, skills, feishu_ctx=No
                 _pc_scene_id, _ = _gis(_rk, evt.get("issue_id", "") or "")
             except Exception:
                 _pc_scene_id = ""
+            _plugin_uid = ""
+            try:
+                _pl = evt.get("payload") if isinstance(evt, dict) else {}
+                _plugin_uid = str((evt.get("user_id") if isinstance(evt, dict) else "")
+                                  or ((_pl or {}).get("user_id") if isinstance(_pl, dict) else "")
+                                  or "")
+                if not _plugin_uid:
+                    # 公开端口符号（Issue #5509 QA major）：私有名不在端口契约面，
+                    # 改名/未绑定会让 user context 静默丢失。
+                    from src.kernel.ports import pipeline as _pipeline_port
+                    _plugin_uid = str(_pipeline_port.get_issue_owner_id(
+                        _rk, evt.get("issue_id", "") or "") or "")
+            except Exception as _e:
+                _plugin_uid = ""
+                _log_safe("debug", f"prompt_builder: resolve issue owner id failed: {_e}")
             _pc = _build_plugin_capability_section(_rk, agent_type=agent_type,
                                                    scene_id=_pc_scene_id or "",
-                                                   runtime_id=runtime_id)
+                                                   runtime_id=runtime_id,
+                                                   user_id=_plugin_uid)
             if _pc:
                 parts.append(_pc)
         except Exception as _e:
@@ -1667,7 +1685,8 @@ def _append_chat_history(parts: list, history: list = None, has_valid_session: b
                 parts.append(f"[{m.get('role')}] {m.get('content', '')[:500]}")
 
 
-def _build_chat_plugin_capability_section(repo_key: str, plugins, runtime_id: int = 0) -> str:
+def _build_chat_plugin_capability_section(repo_key: str, plugins, runtime_id: int = 0,
+                                          user_id: str = "") -> str:
     """会话级插件能力清单段（Issue #3169 P1-1）。
 
     用户在 Chat 里多选的插件必须真正进入会话 Prompt（此前 /chat/submit 的
@@ -1686,7 +1705,8 @@ def _build_chat_plugin_capability_section(repo_key: str, plugins, runtime_id: in
         return ""
     metas: dict = {}
     try:
-        for p in _plugins.collect_plugin_capabilities(repo_key, runtime_id=runtime_id) or []:
+        for p in _plugins.collect_plugin_capabilities(repo_key, runtime_id=runtime_id,
+                                                         user_id=user_id) or []:
             if isinstance(p, dict) and p.get("name"):
                 metas[p["name"]] = p
     except Exception:
@@ -1715,7 +1735,8 @@ def build_general_chat_prompt(message: str, repo_key: str = "", history: list = 
                               runtime_id: int = 0, backend_name: str = "",
                               user_info: str = "", skills: list = None,
                               account: str = "", has_valid_session: bool = False,
-                              plugins: list | None = None) -> str:
+                              plugins: list | None = None,
+                              user_id: str = "") -> str:
     """统一通用 Chat prompt（Web / 飞书共用，方案 B：以简洁英文结构为准）。
 
     原 _build_chat_prompt（web）与旧 build_general_chat_prompt（飞书）二合一：
@@ -1777,7 +1798,8 @@ def build_general_chat_prompt(message: str, repo_key: str = "", history: list = 
                 f"Skill file: {{{{SKILL_DIR}}}}/{_sn}/SKILL.md\n"
                 f"**MANDATORY**: Read this SKILL.md with the read tool and strictly follow its instructions to complete the task (do not skip reading or guess)."
             )
-    _plugin_section = _build_chat_plugin_capability_section(repo_key, plugins, runtime_id)
+    _plugin_section = _build_chat_plugin_capability_section(repo_key, plugins, runtime_id,
+                                                           user_id=user_id)
     if _plugin_section:
         parts.append(_plugin_section)
     repo_note = f" (in {repo_key})" if repo_key else ""
@@ -1787,7 +1809,8 @@ def build_general_chat_prompt(message: str, repo_key: str = "", history: list = 
 def build_issue_chat_prompt(user_text: str, repo_key: str, history: list, conv: dict = None,
                             account: str = "", runtime_id: int = 0, user_info: str = "",
                             has_valid_session: bool = False,
-                            plugins: list | None = None) -> str:
+                            plugins: list | None = None,
+                            user_id: str = "") -> str:
     """Issue 会话独立 prompt：围绕该 Issue 展开讨论（咨询/评审/澄清/解读）。
 
     原 build_task_chat_prompt（决策 R1 重命名）；语义从「任务澄清」放宽为
@@ -1833,7 +1856,8 @@ def build_issue_chat_prompt(user_text: str, repo_key: str, history: list, conv: 
     # 对话历史 / Issue Agent 进展（chat-prompt-history-injection-design.md §3）
     _append_chat_history(parts, history, has_valid_session)
 
-    _plugin_section = _build_chat_plugin_capability_section(repo_key, plugins, runtime_id)
+    _plugin_section = _build_chat_plugin_capability_section(repo_key, plugins, runtime_id,
+                                                            user_id=user_id)
     if _plugin_section:
         parts.append(_plugin_section)
 

@@ -43,6 +43,8 @@ dependencies = [
     "prometheus_client>=0.20",
     "psutil>=5.9",
     "croniter>=3.0",
+    # --- Plugin manifest schema validation (plugin_market validator, Draft 2020-12) ---
+    "jsonschema>=4.18,<5",
 ]
 
 [project.optional-dependencies]

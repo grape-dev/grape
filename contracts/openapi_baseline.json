@@ -1,7 +1,7 @@
 {
   "contract_version": "2.3.1b1",
-  "endpoint_count": 423,
-  "min_endpoint_count": 380,
+  "endpoint_count": 435,
+  "min_endpoint_count": 391,
   "groups": [
     "a2a",
     "agents",
@@ -40,6 +40,6 @@
     "track",
     "version"
   ],
-  "change_reason": "Issue #5204: add gitrepo_pulls_refresh explicit PR head resync endpoint after rebase onto dev 34b3eaceb0",
-  "source_commit": "d54ac1879b"
+  "change_reason": "MR 3108 union merge of dev 288808d501: scenes advanced-options linked_repos (#3943) and plugin-scope (#5461) contract additions absorbed",
+  "source_commit": "unknown"
 }

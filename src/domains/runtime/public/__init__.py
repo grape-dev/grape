@@ -2182,6 +2182,20 @@ def set_agent_tags(runtime_id: int, tags: list[str]) -> int:
         return int(c.rowcount or 0)
 
 
+def set_desired_plugins(runtime_id: int, names: list[str]) -> int:
+    """覆盖 agent_runtimes.desired_plugins（Issue #5490 期望插件声明）。
+
+    归属 runtime 域；mgmt 等跨域调用方必须走本门面，禁止直写进程库。
+    """
+    import json as _json
+    from datetime import datetime, timezone
+    with _any_cursor(write=True) as c:
+        c.execute("UPDATE agent_runtimes SET desired_plugins=?, updated_at=? WHERE id=?",
+                  (_json.dumps(list(names or []), ensure_ascii=False),
+                   datetime.now(timezone.utc).isoformat(), int(runtime_id)))
+        return int(c.rowcount or 0)
+
+
 def purge_runtime_credential(cid: str, detach_sessions: bool = True,
                             drop_capabilities: bool = True) -> dict[str, Any]:
     """吊销凭据：删凭据行 + 级联其引擎行（可选摘绑会话 / 删能力），**一个事务**。
@@ -2644,7 +2658,7 @@ __all__ = ['distributed_lock', 'reconcile_pipeline_progress', 'create_task_via_i
            # 本机指标上报的任意拓扑版（api/server_tasks.py insight 进程 15s 心跳）
            "device_credential_id_any", "register_device_credential_any",
            "touch_device_credential_any",
-           "upsert_local_runtimes", "ensure_default_runtime", "set_agent_tags",
+           "upsert_local_runtimes", "ensure_default_runtime", "set_agent_tags", "set_desired_plugins",
            "purge_runtime_credential", "change_credential_scope", "reassign_repo_org_id",
            # P2 服务接口补齐（N1/N2/N3/N4/N5/N11/N12）
            "list_skills", "get_skill_detail", "list_all_engine_capabilities",
@@ -3794,6 +3808,9 @@ _ANY_QUERIES: dict[str, str] = {
         "UPDATE skill SET download_count=COALESCE(download_count,0)+1 WHERE id=?"),
     "skill_intro_override_update": (
         "UPDATE skill SET intro_override=?, updated_at=datetime('now') WHERE id=?"),
+    "skill_custom_vars_update": (
+        "UPDATE skill SET custom_vars=?, updated_at=datetime('now') WHERE id=?"),
+    "skill_custom_vars_by_id": "SELECT custom_vars FROM skill WHERE id=?",
     "skill_intro_override_by_id": (
         "SELECT intro_override FROM skill WHERE id=?"),
     "skill_version_latest": (
@@ -4916,6 +4933,44 @@ def runtimes_credential_ids_any(ids) -> dict[int, int]:
             for r in (c.fetchall() or []):
                 out[int(r[0])] = int(r[1] or 0)
     return out
+
+
+# Issue #5516：覆盖矩阵引擎行（含 installed_plugins 自报探测）——语句固定在本域，
+# insight 侧只传凭据 id 列表，不接受拼接 SQL。
+_PLUGIN_COVERAGE_ENGINE_COLS = (
+    "id, name, display_name, status, healthy, last_seen_at")
+
+
+def plugin_coverage_engine_rows_any(cred_ids) -> list[tuple]:
+    """覆盖矩阵的引擎行（任意拓扑），按 id 升序。
+
+    行形 ``[(id, name, display_name, status, healthy, last_seen_at, self_report_json)]``；
+    只取 ``installed=1`` 且 ``credential_id IN (...)``（矩阵列 = 已安装引擎，Spec 风险
+    缓解：N×M 控制在列侧）。``agent_runtimes.installed_plugins`` 列缺失（B5 #1088 契约
+    未落库，当前 DDL 即无该列）→ 第 7 项恒 ``None``，调用方按「引擎未自报」处理
+    （presence=missing），与 ``plugin_state._read_self_report_plugins`` 缺列降级同口径。
+    凭据 id 超过 400 个按块分批；块间按 id 去重排序（结果与单条 SQL 等价）。
+    """
+    vals = [int(x) for x in (cred_ids or []) if x]
+    if not vals:
+        return []
+    rows: dict[int, tuple] = {}
+    for start in range(0, len(vals), _RUNTIME_ID_CHUNK):
+        chunk = vals[start:start + _RUNTIME_ID_CHUNK]
+        ph = ", ".join(["?"] * len(chunk))
+        with _any_cursor() as c:
+            try:
+                has_col = _table_has_column(c, "agent_runtimes", "installed_plugins")
+            except Exception as e:  # 表缺失（测试库/极老库）：矩阵列降级为空
+                log.debug(f"agent_runtimes column probe skipped (plugin coverage): {e}")
+                has_col = False
+            cols = _PLUGIN_COVERAGE_ENGINE_COLS + (", installed_plugins" if has_col else "")
+            c.execute(f"SELECT {cols} FROM agent_runtimes"
+                      f" WHERE installed=1 AND credential_id IN ({ph})",
+                      tuple(chunk))
+            for r in (c.fetchall() or []):
+                rows[int(r[0])] = tuple(r) if has_col else tuple(r) + (None,)
+    return [rows[k] for k in sorted(rows)]
 
 
 def delete_autopilot_executions_by_task_any(task_id) -> int:
@@ -7209,6 +7264,42 @@ def alerts_task_timeout(fail_cutoff: str, signature: str) -> list[tuple]:
             "   AND (result_text LIKE ? OR errors LIKE ?)"
             " GROUP BY repo_key", (fail_cutoff, like, like))
         return [tuple(r) for r in (c.fetchall() or [])]
+
+
+#: 完成时点缺交接标记（Issue #5484）：与
+#: `runtime.handoff_autocompensate.COMPLETED_NO_HANDOFF` 同一字面量；跨域不 import 对方
+#: 内部模块，常量在本域单独声明，改动需两侧同步。
+COMPLETED_NO_HANDOFF_SIGNATURE = "COMPLETED_NO_HANDOFF"
+
+
+def alerts_completed_no_handoff_split(
+        window_cutoff: str, presence_cutoff: str,
+        signature: str = COMPLETED_NO_HANDOFF_SIGNATURE) -> list[tuple]:
+    """按「存在期」保留维度、按「统计窗口」计数：[(repo_key, window_count)]。
+
+    口径：`status='completed'` + `completed_at` 时间下界 + errors 里出现
+    `COMPLETED_NO_HANDOFF` 结构化标记（handoff 自动补派链路在完成时点写入，
+    开关关闭也写，status 为 compensated/disabled/failed/no_identity 均计入）。
+    失败任务的缺交接不计入本规则（失败率另有 task_failure_rate）。
+
+    Issue #5484 P1：告警求值器只遍历本轮有指标的仓库；若某仓库的缺交接完成后
+    滑出 1h 统计窗口就从维度集合里消失，已 firing 的事件永远等不到 resolved。
+    这里用更长的存在期（必须 > 统计窗口）保留仓库维度，窗口计数可为 0——求值器
+    据此走 0 值 → resolved 分支，与 #3750 webhook 拒绝的 PRESENCE 同型。
+    **本函数是唯一生产口径**：早先只看统计窗口的同名计数版已删除（它返回的维度
+    会随窗口漂移，告警事件收不了口），新增调用方一律走这里。
+    """
+    like = f"%{signature}%"
+    with _any_cursor() as c:
+        c.execute(
+            "SELECT repo_key, SUM(CASE WHEN completed_at >= ? THEN 1 ELSE 0 END)"
+            " FROM agent_tasks"
+            " WHERE repo_key IS NOT NULL AND repo_key != ''"
+            "   AND status='completed'"
+            "   AND completed_at IS NOT NULL AND completed_at != '' AND completed_at >= ?"
+            "   AND errors LIKE ?"
+            " GROUP BY repo_key", (window_cutoff, presence_cutoff, like))
+        return [(r[0], int(r[1] or 0)) for r in (c.fetchall() or [])]
 
 
 #: 配置故障升级标记（Issue #3822）：与 `runtime.engine.transient_retry.MODEL_CONFIG_ALERT`

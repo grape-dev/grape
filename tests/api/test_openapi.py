@@ -35,6 +35,8 @@ client = TestClient(app)
 
 # 预期进契约的对外端点（M1.4/M3 显式 operation_id）
 EXPECTED_PUBLIC = {
+    "scenes_custom_env_detect": ("post", "/api/scenes/{scene_id}/custom-env/detect"),
+    "scenes_custom_env_detect_job": ("get", "/api/scenes/{scene_id}/custom-env/detect/jobs/{job_id}"),
     # r4 契约登记完整化：入列白名单依赖链（get_current_user_or_api_key 系）的新端点。
     # 其中 im_* 六条为 weekly-10 IM 引擎合入后即已在 schema 中（基线自带登记缺口，
     # 此处一并补齐锁死）；其余为多平台解耦 r3/r4 新增对外端点。
@@ -80,6 +82,17 @@ EXPECTED_PUBLIC = {
     "repos_connection_put": ("put", "/api/repos/{provider}/connection"),
     "repos_connection_delete": ("delete", "/api/repos/{provider}/connection"),
     "repos_create_targets": ("get", "/api/repos/create-targets"),
+    # [契约登记补齐] 本轮报告指出 10 条实现已有 operationId/summary/security 但未登记
+    "settings_agent_runtime_desired_plugins_put": ("put", "/api/settings/agent-runtimes/{rid}/desired-plugins"),
+    "plugins_install_requests_list": ("get", "/api/plugins/install-requests"),
+    "plugins_install_requests_create": ("post", "/api/plugins/install-requests"),
+    "plugins_runtime_status": ("put", "/api/plugins/{name}/status"),
+    "obs_plugin_calls_summary": ("get", "/api/obs/plugin-calls/summary"),
+    "obs_plugin_calls": ("get", "/api/obs/plugin-calls"),
+    "obs_plugin_coverage": ("get", "/api/obs/plugin-coverage"),
+    "track_collect": ("post", "/api/track/collect"),
+    "track_device_token": ("post", "/api/track/device-token"),
+    "version_gate_get": ("get", "/api/version-gate"),
     "auth_platform_links": ("get", "/api/auth/platform-links"),
     # [基址刷新 2026-11-25] weekly-mys 新增只读 /api/engines/meta（descriptor 派生），
     # 实现已带 operation_id/summary/security，但契约副本与清单未同步，重生成后补录。
@@ -534,6 +547,9 @@ EXPECTED_PUBLIC = {
     "orgs_provision_get": ("get", "/api/orgs/{org_id}/provision"),
     "orgs_provision_manual_bind": ("put", "/api/orgs/{org_id}/provision/repo"),
     "orgs_provision_retry": ("post", "/api/orgs/{org_id}/provision/retry"),
+    "orgs_provision_upgrade": ("post", "/api/orgs/{org_id}/provision/upgrade"),
+    "repos_issue_closed_autoclose_get": ("get", "/api/repos/{owner}/{repo}/issue-closed-autoclose"),
+    "repos_issue_closed_autoclose_set": ("put", "/api/repos/{owner}/{repo}/issue-closed-autoclose"),
     "takeover_abort": ("post", "/api/takeover/sessions/{session_id}/abort"),
     "takeover_attach": ("post", "/api/takeover/sessions/{session_id}/attach"),
     "takeover_finish": ("post", "/api/takeover/sessions/{session_id}/finish"),
@@ -552,6 +568,8 @@ EXPECTED_PUBLIC = {
     "orgs_ov_credentials_list": ("get", "/api/orgs/{org_id}/ov-credentials"),
     "plugin_market_validate": ("post", "/api/plugin-market/validate"),
     "plugin_market_validate_package": ("post", "/api/plugin-market/validate-package"),
+    # Issue #5518：无代码生成向导薄端点（OpenAPI URL / MCP 地址 / 现有 Skill → 插件包预览）
+    "plugin_market_convert": ("post", "/api/plugin-market/convert"),
     "plugins_agent_installed": ("get", "/api/plugins/agent/installed"),
     "plugins_agent_report_missing": ("post", "/api/plugins/agent/report-missing"),
     "plugins_categories": ("get", "/api/plugins/categories"),
@@ -578,8 +596,14 @@ EXPECTED_PUBLIC = {
     # —— 本批发版新增端点（PR #2372 载荷）——
     "gitrepo_issues_comments_get": ("get", "/api/git-repo/{owner}/{repo}/issues/{number}/comments/{comment_id}"),
     "repos_default_scene_set": ("put", "/api/repos/{owner}/{repo}/default-scene"),
+    # dev #6102/#6112：pulls auto-close 查询/设置（openapi 副本已含）
+    "repos_issue_closed_autoclose_get": ("get", "/api/repos/{owner}/{repo}/issue-closed-autoclose"),
+    "repos_issue_closed_autoclose_set": ("put", "/api/repos/{owner}/{repo}/issue-closed-autoclose"),
     "scenes_node_skill_set": ("patch", "/api/scenes/{scene_id}/nodes/{node_id}/skill"),
-    # PR #3001 QA F1：insight track 两条认证通道与 version-gate 早已在 schema 中
+  # —— Issue #5461：场景节点插件配置 ——
+    "scenes_plugins_for_agent": ("get", "/api/scenes/plugins/{agent_type}"),
+    "scenes_node_plugins_set": ("patch", "/api/scenes/{scene_id}/nodes/{node_id}/plugins"),
+   # PR #3001 QA F1：insight track 两条认证通道与 version-gate 早已在 schema 中
     # （基线自带登记缺口，本 PR 把 test_openapi.py 注册进 CI 后该缺口必红），
     # 此处补齐锁死；collect-anon 为匿名通道（无 security），不在公开 schema。
     "track_collect": ("post", "/api/track/collect"),

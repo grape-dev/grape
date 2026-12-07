@@ -704,7 +704,7 @@ def write_contract_integrity_baseline(schema: dict, change_reason: str,
         "change_reason": reason,
         "source_commit": _source_commit(),
     }
-    with open(target, "w", encoding="utf-8") as f:
+    with open(target, "w", encoding="utf-8", newline="\n") as f:
         json.dump(data, f, ensure_ascii=False, indent=2)
         f.write("\n")
     _baseline_cache = None

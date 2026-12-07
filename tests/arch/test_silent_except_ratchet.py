@@ -115,7 +115,6 @@ EXEMPT_FILES: dict = {
     # 台账失败不得改变 404/403 契约），故合并为 3。
     ('api/git_repo_api.py', 'except Exception:'): 3,
     # 方言/host 卡查询回退（映射表为数据非分支）
-    ('domains/mgmt/user/repo_manager.py', 'except Exception:'): 3,
     # webhook_path/平台名单/bot_username 卡回退
     ('domains/mgmt/auth/providers.py', 'except Exception:'): 1,
     # 邮箱端点卡回退

@@ -86,6 +86,8 @@ EVENT_TYPES = frozenset({
     "org_provision_started",        # 组织供给开始（建仓/建场景/绑定）
     "org_provision_completed",      # 组织供给完成
     "org_provision_failed",         # 组织供给失败（含租约丢失）
+    "org_provision_upgrade",        # 存量组织一键升级（legacy→full，QA #3007 C3）
+    "org_content_sync_failed",      # ready 后异步组织内容/地图同步最终失败（QA #3101 C3）
     "issue_pipeline_advanced",      # 流水线确定性推进（manual/patrol；detail 含任务/from/to/seq，不落正文）
     "issue_pipeline_triggered_from_created",  # 挂单首次触发入链（Issue #3621 / #3913 C3：created→vod 留痕；detail 含 repo_key/issue_id/issue_number/from_stage/to_stage/actor/seq）
     "branch_guard_degraded_push",   # pre-push 分支守卫依赖故障受控降级放行（Issue #4963；detail 含 repo_key/head_branch/port/reason_code/fault_class/safety_precondition，不含凭据）
@@ -314,6 +316,7 @@ _EVENT_TYPE_ALIASES = {
     "org_dispatch_": _DISPATCH_EVENT_TYPES,
     "org_provision_": frozenset({
         "org_provision_started", "org_provision_completed", "org_provision_failed",
+        "org_provision_upgrade", "org_content_sync_failed",
     }),
 }
 

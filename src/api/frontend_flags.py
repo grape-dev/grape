@@ -20,11 +20,10 @@ import re
 # 显式关闭语义；其余任何值（含缺省/空串）都按默认开启处理，保证默认零变化。
 _OFF_VALUES = {"0", "false", "no", "off", "disable", "disabled"}
 
-# 侧边栏「🧩 插件市场」导航项：flag=0 时整块不输出（单行 <a> 块，无嵌套 </a>）。
-_PLUGINS_NAV_RE = re.compile(
-    r'<a\b[^>]*\bid="nav-plugins"[^>]*>.*?</a>\s*',
-    re.DOTALL,
-)
+# 注（PR #3058 导航改造）：原先 flag=0 时服务端在此摘除侧边栏 nav-plugins 整块。
+# 导航收敛为「市场」聚合入口（nav-scene-market，场景/技能/插件共用）后，插件
+# 入口门控已由前端 PluginMarketView/市场页的 v-if="showPlugins"（读
+# window.__FEATURES__.plugins）接管——服务端不再摘任何导航块，正则退役删除。
 
 
 def plugins_enabled() -> bool:
@@ -75,7 +74,9 @@ def apply_feature_flags(html: str) -> str:
     """在 shell HTML 上应用特性开关（幂等）。
 
     - 注入 ``window.__FEATURES__``（单一下发源，位置在 ``</head>`` 前，早于各视图 chunk）；
-    - flag=0：根 ``<html>`` 打 ``data-plugins-off="1"``，并移除侧边栏插件入口整块。
+    - flag=0：根 ``<html>`` 打 ``data-plugins-off="1"``；插件入口门控由前端
+      ``v-if="showPlugins"`` 按 ``__FEATURES__.plugins`` 收敛（导航聚合入口
+      nav-scene-market 场景/技能/插件共用，服务端不摘导航块）。
     """
     if "window.__FEATURES__" not in html:
         html = html.replace("</head>", _flags_script() + "</head>", 1)
@@ -83,7 +84,6 @@ def apply_feature_flags(html: str) -> str:
     if not plugins_enabled():
         if 'data-plugins-off="1"' not in html:
             html = re.sub(r"<html\b", '<html data-plugins-off="1"', html, count=1)
-        html = _PLUGINS_NAV_RE.sub("", html)
 
     return html
 

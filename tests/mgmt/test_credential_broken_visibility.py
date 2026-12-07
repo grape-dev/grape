@@ -157,8 +157,8 @@ def broken_client(monkeypatch):
 def test_member_hides_broken_platform_repos_but_warns(broken_client):
     client, state = broken_client
     state["cached"] = [{
-        "repo_key": "gitee:yang-aiwu-new/demo", "full_name": "yang-aiwu-new/demo",
-        "owner": "yang-aiwu-new", "name": "demo", "is_hosted": 0, "is_joined": 0,
+        "repo_key": "gitee:qa-user/demo", "full_name": "qa-user/demo",
+        "owner": "qa-user", "name": "demo", "is_hosted": 0, "is_joined": 0,
         "is_admin": 1, "role": "Admin", "created_at": "2025-09-21 20:33:13",
     }]
     r = client.get("/api/repos/member")
@@ -450,12 +450,12 @@ from src.domains.mgmt.auth.grape_account_db import db as _db, transfer_external_
 c = _db.cursor()
 c.execute("INSERT INTO external_identities (id, grape_user_id, provider, external_id,"
           " external_login, external_name, external_avatar, access_token, refresh_token, status)"
-          " VALUES ('old2','u-old2','gitee','9001','yang-aiwu-new','','','tok','rt',1)")
+          " VALUES ('old2','u-old2','gitee','9001','qa-user','','','tok','rt',1)")
 _db.commit()
 
 ok = transfer_external_identity_in_tx(
     _db.cursor(), new_user_id="u-new2", provider="gitee", external_id="9001",
-    external_login="yang-aiwu-new", access_token="newtok", refresh_token="newrt",
+    external_login="qa-user", access_token="newtok", refresh_token="newrt",
     expires_in=3600, original_user_id="u-old2")
 assert ok
 row = _db.cursor().execute(
@@ -478,12 +478,12 @@ from src.domains.mgmt.auth.grape_account_db import db as _db, transfer_external_
 c = _db.cursor()
 c.execute("INSERT INTO external_identities (id, grape_user_id, provider, external_id,"
           " external_login, external_name, external_avatar, access_token, refresh_token, status)"
-          " VALUES ('old','u-old','gitee','13450218','yang-aiwu-new','','','tok','rt',1)")
+          " VALUES ('old','u-old','gitee','13450218','qa-user','','','tok','rt',1)")
 _db.commit()
 
 ok = transfer_external_identity_in_tx(
     _db.cursor(), new_user_id="u-new", provider="gitee", external_id="13450218",
-    external_login="yang-aiwu-new", original_user_id="u-old")
+    external_login="qa-user", original_user_id="u-old")
 assert ok
 row = _db.cursor().execute(
     "SELECT status, access_token, refresh_token FROM external_identities"

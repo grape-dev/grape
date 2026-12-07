@@ -29,6 +29,17 @@ from src.domains.runtime import public as svc
 router = APIRouter(prefix="/api/takeover", tags=["takeover"])
 
 
+def _not_owner(session_id: str, message: str) -> "svc.TakeoverError":
+    """403 not_owner 统一形状（两条分支共用，避免 detail 拼装漂移）。
+
+    两类调用方各有一条 403：`tko_` 被拿去读别人的会话、会话不属于当前用户。
+    客户端据 `required_auth` 决定该换哪种凭据，`session_id` 回显便于排障——两者
+    必须逐字一致，否则同一语义的错误在两条路径上表现不同。
+    """
+    return svc.TakeoverError(403, "not_owner", message,
+                             {"required_auth": "user", "session_id": session_id})
+
+
 # ----------------------------------------------------------------------------- bodies
 
 class StartBody(BaseModel):
@@ -214,13 +225,19 @@ def list_takeovers(repo_key: str, issue_id: str = "", status: str = "active", li
 @router.get("/sessions/{session_id}", operation_id="takeover_get",
             summary="Get takeover session (optionally renew token)")
 def get_takeover(session_id: str, renew: int = 0,
-                 user: dict = Depends(require_no_session_token)):
+                 user: dict = Depends(require_user_or_takeover)):
     try:
         sess = svc.get_session(session_id)
         if not sess:
             raise svc.TakeoverError(404, "not_found", "接管会话不存在")
-        if not svc.same_user(sess.get("user_id"), user):
-            raise svc.TakeoverError(403, "not_owner", "该接管会话不属于当前用户")
+        if is_takeover_session(user):
+            # tko_ 只可读取自己那条会话：客户端换 git 券前需要确认 session/repo 绑定，
+            # 这条只读查询必须放行；写路径仍由 progress/request-finish 的归属校验兜住。
+            from src.kernel.auth_sdk.auth_token import takeover_session_key as _tko_key
+            if str(user.get("session_key") or "") != _tko_key(sess.get("task_id") or ""):
+                raise _not_owner(session_id, "该接管 token 不属于此会话")
+        elif not svc.same_user(sess.get("user_id"), user):
+            raise _not_owner(session_id, "该接管会话不属于当前用户")
         # Issue #4361：status 查询即心跳——active 会话刷新租约（失败不阻断查询）。
         _lease = svc.renew_takeover_lease(sess) or {}
         if _lease:
@@ -237,7 +254,15 @@ def get_takeover(session_id: str, renew: int = 0,
                "skipped_dispatches": _skipped,
                "skipped_message": svc.skipped_dispatch_message(_skipped)}
         if renew:
-            out["renew"] = svc.renew_takeover_session(session_id=session_id, user=user)
+            # 约束：续期只能由用户凭据授权。`tko_` 带 renew=1 时不再静默
+            # 忽略——显式回 `renew_supported=false`，客户端据此不会把 200 误判成续期成功；
+            # 用户凭据路径行为不变（`renew` 子对象 + renew_supported=true）。
+            if is_takeover_session(user):
+                out["renew_supported"] = False
+                out["renew_message"] = "接管 token（tko_）不可续期，续期只能用用户凭据调用"
+            else:
+                out["renew"] = svc.renew_takeover_session(session_id=session_id, user=user)
+                out["renew_supported"] = True
         return out
     except svc.TakeoverError as e:
         return _err(e)

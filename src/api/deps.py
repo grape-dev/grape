@@ -350,9 +350,13 @@ def get_current_user_or_api_key_or_admin(request: Request) -> dict:
 def require_user_or_takeover(user: dict = Depends(get_current_user_or_api_key)) -> dict:
     """允许"用户身份"或"接管 token"（tko_）。
 
-    唯一用途：接管会话自己上报进展（`POST /api/takeover/sessions/{id}/progress`）。
-    接管 token 没有 user_scope（设计使然），但它对**自己那条会话**写进展是安全的，
-    路由里再用 session_key 校验归属。
+    用途（CS2-05 整改，PR #2871）：接管会话**读自己那条会话**（`GET
+    /api/takeover/sessions/{id}`，客户端换 git 券前要确认 session/repo 绑定）与
+    上报进展（`POST /api/takeover/sessions/{id}/progress` / `request-finish`）。
+    接管 token 没有 user_scope（设计使然），但它对自己那条会话的只读查询与写进展是
+    安全的；放行后**必须**由路由侧再用 `session_key == takeover_session_key(task_id)`
+    校验归属（见 `src/domains/mgmt/routes/takeover.py` 的 `_not_owner`），否则 tko_
+    会读/写到别的会话去了。
     """
     if is_takeover_session(user):
         return user

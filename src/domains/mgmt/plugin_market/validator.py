@@ -561,9 +561,13 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
         self.sock = self._context.wrap_socket(sock, server_hostname=self._pinned_hostname)
 
 
+# 公开别名（Issue #5518）：插件生成向导的远程源抓取复用同一钉定连接实现
+PinnedHTTPSConnection = _PinnedHTTPSConnection
+
+
 @dataclass
-class _ProbeTarget:
-    """已解析并钉定的探测目标：连接用 pinned_ip，Host/TLS SNI 用原主机名。"""
+class RemoteTarget:
+    """已解析并钉定的远端目标：连接用 pinned_ip，Host/TLS SNI 用原主机名。"""
 
     url: str
     scheme: str
@@ -574,33 +578,49 @@ class _ProbeTarget:
     request_path: str
 
 
-def _resolve_probe_target(url: str, allow_private: bool) -> _ProbeTarget | ProbeResult:
-    """URL 解析 + DNS 解析 + 私网比对 + IP 钉定；失败返回 ProbeResult(invalid)。
+# 旧名兼容（探测内部沿用 _ProbeTarget）
+_ProbeTarget = RemoteTarget
 
-    SSRF 防护前两段在这里完成：
+
+class TargetRejected(Exception):
+    """远端目标被拒（scheme 不支持 / 主机不可解析 / 私网环回链路本地）。
+
+    携带 ValidationError（check=probe，code=probe.*），让「探测」与「生成向导
+    远程抓取」两条出口共用同一套 SSRF 规则与结构化错误口径。
+    """
+
+    def __init__(self, code: str, reason: str, hint: str):
+        self.error = ValidationError(CHECK_PROBE, code, "source", reason, hint)
+        super().__init__(reason)
+
+
+def resolve_remote_target(url: str, allow_private: bool = False) -> RemoteTarget:
+    """URL 解析 + DNS 解析 + 私网比对 + IP 钉定；被拒抛 TargetRejected。
+
+    SSRF 防护前两段在这里完成（探测与生成向导抓取共用，禁止两套规则：
     ① getaddrinfo 解析后对全部解析结果做私网/环回比对（默认拒绝内网，
        十进制/IPv6 变体均在解析后拦截）；
-    ② 解析结果 → 连接一一对应：直接连接已解析 IP（消除「校验后连接」之间的
-       DNS 重绑定 TOCTOU 窗口；Host/SNI 仍用原主机名）。
+    ② 解析结果 → 连接一一对应：调用方直接连接已解析 IP（消除「校验后连接」
+       之间的 DNS 重绑定 TOCTOU 窗口；Host/SNI 仍用原主机名）。
     """
     parsed = urlparse(url)
     scheme = parsed.scheme.lower()
     if scheme not in ("http", "https"):
-        return ProbeResult(PROBE_INVALID, reason=f"不支持的 URL scheme: {parsed.scheme}",
-                           hint="仅支持 http/https 端点探测")
+        raise TargetRejected("probe.url_scheme", f"不支持的 URL scheme: {parsed.scheme}",
+                             "仅支持 http/https 端点探测")
     host = parsed.hostname
     if not host:
-        return ProbeResult(PROBE_INVALID, reason=f"URL 缺少主机名: {url}",
-                           hint="检查 adapter.url 是否完整")
+        raise TargetRejected("probe.missing_host", f"URL 缺少主机名: {url}",
+                             "检查 adapter.url 是否完整")
     port = parsed.port or (443 if scheme == "https" else 80)
     try:
         infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
     except OSError as e:
-        return ProbeResult(PROBE_INVALID, reason=f"主机解析失败: {host} ({e})",
-                           hint="确认端点主机名可解析且可达")
+        raise TargetRejected("probe.resolve", f"主机解析失败: {host} ({e})",
+                             "确认端点主机名可解析且可达") from None
     if not infos:
-        return ProbeResult(PROBE_INVALID, reason=f"主机解析失败: {host}",
-                           hint="确认端点主机名可解析且可达")
+        raise TargetRejected("probe.resolve", f"主机解析失败: {host}",
+                             "确认端点主机名可解析且可达")
     if not allow_private:
         for info in infos:
             try:
@@ -608,14 +628,22 @@ def _resolve_probe_target(url: str, allow_private: bool) -> _ProbeTarget | Probe
             except ValueError:
                 continue
             if _addr_is_private(addr):
-                return ProbeResult(PROBE_INVALID, reason=f"禁止探测内网/环回地址: {host}",
-                                   hint="服务端校验器默认不探测内网/环回地址")
+                raise TargetRejected("probe.private_address", f"禁止探测内网/环回地址: {host}",
+                                     "服务端校验器默认不探测内网/环回地址")
     pinned_ip = infos[0][4][0].split("%", 1)[0]
     request_path = parsed.path or "/"
     if parsed.query:
         request_path += "?" + parsed.query
-    return _ProbeTarget(url=url, scheme=scheme, host=host, port=port, netloc=parsed.netloc,
+    return RemoteTarget(url=url, scheme=scheme, host=host, port=port, netloc=parsed.netloc,
                         pinned_ip=pinned_ip, request_path=request_path)
+
+
+def _resolve_probe_target(url: str, allow_private: bool) -> RemoteTarget | ProbeResult:
+    """URL 解析 + DNS 解析 + 私网比对 + IP 钉定；失败返回 ProbeResult(invalid)。"""
+    try:
+        return resolve_remote_target(url, allow_private)
+    except TargetRejected as e:
+        return ProbeResult(PROBE_INVALID, reason=e.error.reason, hint=e.error.hint)
 
 
 _SSL_CTX_CACHE = None
@@ -632,6 +660,10 @@ def _probe_ssl_context():
     if _SSL_CTX_CACHE is None:
         _SSL_CTX_CACHE = ssl.create_default_context()
     return _SSL_CTX_CACHE
+
+
+# 公开别名（Issue #5518）：生成向导的远程源抓取复用同一 TLS 上下文（含进程内缓存）
+probe_ssl_context = _probe_ssl_context
 
 
 def _probe_request_once(target: _ProbeTarget, method: str,

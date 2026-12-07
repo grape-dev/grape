@@ -166,7 +166,7 @@ EOF
 
 - **控制台**：在任务中心/流水线页面点击任务行，弹出日志详情弹窗，显示每一步的思考和工具调用
 - **Worker 日志**：SSH 到 Worker 机器执行 `journalctl -u runtime-agent -n 100 --no-pager`
-- **服务端日志**：在系统监控页面查看错误日志来源，或 SSH 到主服务器查看 `/opt/grape/data/main.log`
+- **服务端日志**：在系统监控页面查看错误日志来源，或 SSH 到主服务器查看 `<deploy-root>/data/main.log`
 - **数据库**：事件的 `result` 字段包含 Agent 的最终输出摘要
 
 ### Q10: Coding Agent 提交的 PR 需要手动合并吗？

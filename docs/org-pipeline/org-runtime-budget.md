@@ -17,6 +17,8 @@
 | `src/domains/mgmt/org_dispatch.py` | `_COMMENT_RECENT_HOURS` | 24h | 终态评论补发窗口 |
 | `src/domains/mgmt/org_dispatch_outbox.py` | `COMMENT_OUTBOX_INTERVAL_SECONDS` / `_MAX_ATTEMPTS` / `_BACKOFF_BASE_SECONDS` / `_BACKOFF_MAX_SECONDS` / `_STUCK_MINUTES` / `_BATCH_LIMIT` | 5s / 6 / 30s / 600s / 15min / 20 | 评论 outbox 轮询、重试、退避、回收与批大小 |
 | `src/domains/mgmt/org_dispatch.py` | closure claim stale | 5min | 收口临界区进程崩溃回收窗口 |
+| `src/domains/mgmt/org_provision.py` | `_ORG_PARALLEL_WORKERS` | 2 | 组织供给两处并行点（分支∥托管、webhook 查询∥bot 邀请）的并发度 |
+| `src/api/frontend/app/src/views/Organizations.vue` | `MAP_POLL_GRACE_MS` / `MAP_POLL_MAX_MS` | 15000ms / 30min | 仓库地图轮询宽限与上限（前端按钮置灰窗口） |
 
 ## §2 取值依据
 
@@ -62,6 +64,8 @@
 | `_COMMENT_RECENT_HOURS` | 24h 对陈旧通知补发的容忍度 | 终态到重放的时间分布 | 按运维补发需求确认 |
 | closure claim stale | 5min 是否覆盖收口临界区 P99 | 收口事务耗时 | 按交易 P99 × 1.5 调整 |
 | 摘要预算 | 1200/600/360 字符对结论信息密度的影响 | prompt token 计量与人工抽检 | 用真实下派样本统计截断率后调整 |
+| `_ORG_PARALLEL_WORKERS` | 2 是否匹配 VCS/平台限流与并发容量 | 建仓+托管并发下的上游 429 率、P99 时延 | <undecided: 需并发容量与下游饱和压测后决定，当前取「覆盖对子数」下限> |
+| `MAP_POLL_GRACE_MS`/`MAP_POLL_MAX_MS` | 15s 宽限 / 30min 上限是否匹配地图生成时延分布 | 仓库地图端到端时延 P95/P99 | <undecided: 缺端到端时延分布，暂沿用去抖窗口经验值> |
 
 > 说明：待决策项不影响门禁结论（已登记出处与缺口）；实测完成后回填 §2 并关闭本节。
 

@@ -35,7 +35,7 @@ function lookup(obj, dotted) {
 const keys = new Set();
 for (const m of VIEW.matchAll(/\bt\('([a-zA-Z0-9_.]+)'/g)) {
   const k = m[1];
-  if (k.endsWith('.') || k.startsWith('common.')) continue;
+  if (k.endsWith('.') || k.endsWith('_') || k.startsWith('common.')) continue;
   keys.add(k);
 }
 const detailKeys = new Set();

@@ -1,183 +1,9 @@
 <template>
   <div class="pm">
-    <!-- ═══ 插件市场主页（列表常驻；详情走右侧抽屉，不整页替换）═══ -->
-    <!-- scope 子页签（official / repo / user） -->
-    <div class="pm__subtab">
-      <div class="seg-bar pm__seg">
-        <a :class="{ ac: tab === 'official' }" @click="switchTab('official')">{{ tp('scope_official') }}</a>
-        <a :class="{ ac: tab === 'repo' }" @click="switchTab('repo')">{{ tp('scope_repo') }}</a>
-        <a :class="{ ac: tab === 'user' }" @click="switchTab('user')">{{ tp('scope_user') }}</a>
-      </div>
-    </div>
-
-    <!-- 全部插件 -->
-    <div class="apple-card">
-      <div class="cd-h apple-search pm__search">
-        <h2>
-          {{ tp('all_plugins') }}
-          <span class="pm__count">{{ total }}</span>
-        </h2>
-        <div class="pm__tools">
-          <button
-            :class="['bt bt-s', sort === 'latest' ? 'bt-tg' : 'bt-o']"
-            @click="setSort('latest')"
-          >
-            {{ tp('sort_latest') }}
-          </button>
-          <button
-            :class="['bt bt-s', sort === 'hot' ? 'bt-tg' : 'bt-o']"
-            @click="setSort('hot')"
-          >
-            {{ tp('sort_hot') }}
-          </button>
-          <input
-            v-model="qDraft"
-            class="pm__q"
-            :placeholder="tp('search_placeholder')"
-            @input="onSearchInput"
-            @keyup.enter="doSearch"
-          />
-          <button class="bt bt-o bt-s" @click="doSearch">{{ tp('find_plugin') }}</button>
-          <button class="bt bt-o bt-s" @click="resetFilters">{{ tp('reset_filters') }}</button>
-          <button
-            v-if="tab !== 'official'"
-            class="bt bt-p bt-s pm__upload-btn"
-            @click="openUpload"
-          >
-            {{ tp('upload_plugin') }}
-          </button>
-        </div>
-      </div>
-
-      <!-- repo 无当前仓库提示 -->
-      <div v-if="tab === 'repo' && !currentRepo" class="ts t2 pm__norepo">
-        {{ tp('no_repo_selected') }}
-      </div>
-
-      <!-- 左右分栏：分类筛选 + 右侧内容 -->
-      <div v-else class="pm__cols">
-        <div class="pm__main">
-          <div class="pm__tags">
-            <a
-              :class="['skill-tag-filter', { ac: activeTagId === '' }]"
-              href="javascript:void(0)"
-              :style="tagStyle(activeTagId === '')"
-              @click="switchTag('')"
-              >{{ tp('all_categories') }}</a
-            >
-            <a
-              v-for="c in categories"
-              :key="c.id"
-              :class="['skill-tag-filter', { ac: activeTagId === String(c.id) }]"
-              href="javascript:void(0)"
-              :style="tagStyle(activeTagId === String(c.id))"
-              @click="switchTag(String(c.id))"
-            >
-              <span v-if="c.icon" class="pm__tag-ic">{{ c.icon }}</span
-              >{{ c.name }}
-            </a>
-          </div>
-          <div class="pm__gridwrap">
-            <div v-if="listLoading" class="scn-loading"><span class="scn-spinner"></span></div>
-            <!-- 搜索结果分支（/plugins/search 全局命中，不 paginate；行内展示命中原因） -->
-            <div v-else-if="searchMode" class="rgrid">
-              <div v-for="p in searchHits" :key="p.id" class="rc" @click="openDetail(p.id)">
-                <div class="rh">
-                  <span style="font-size: 14px">🧩</span>
-                  <span class="rn" :title="fullName(p)">{{ fullName(p) }}</span>
-                </div>
-                <div class="rd" style="margin-bottom: 8px" :title="p.description || ''">
-                  {{ p.description || '' }}
-                </div>
-                <div v-if="p.match_reason" class="ro pm__matchreason"
-                  >🎯 {{ tp('search_match') }}：{{ p.match_reason }}</div
-                >
-                <div class="ro">v{{ p.version || '—' }} · {{ p.author || tp('author_unknown') }}</div>
-                <div class="rf">
-                  <button class="bt bt-o bt-s" @click.stop="openDetail(p.id)">
-                    {{ tp('view') }}
-                  </button>
-                </div>
-              </div>
-            </div>
-            <div v-else-if="!plugins.length" class="ts t3 pm__empty">
-              {{ tp('no_plugins') }}
-            </div>
-            <div v-else class="rgrid">
-              <div
-                v-for="p in plugins"
-                :key="p.id"
-                class="rc"
-                @click="openDetail(p.id)"
-              >
-                <div class="rh">
-                  <span style="font-size: 14px">🧩</span>
-                  <span :class="['tg', scopeTagClass(p)]" style="font-size: 9px">{{
-                    scopeLabel(p.scope)
-                  }}</span>
-                  <span v-if="p.category_name" class="tg pm__cat-tag">{{
-                    p.category_name
-                  }}</span>
-                  <span v-if="p.certified" class="tg pm__cert-tag" title="official">✓</span>
-                  <span class="rn" :title="fullName(p)">{{ fullName(p) }}</span>
-                </div>
-                <div class="rd" style="margin-bottom: 8px" :title="p.description || ''">
-                  {{ p.description || '' }}
-                </div>
-                <div class="ro">
-                  v{{ p.version || '—' }} · {{ p.author || tp('author_unknown')
-                  }}<template v-if="p.updated_at"> · {{ p.updated_at }}</template>
-                </div>
-                <div v-if="p.usage_count > 0" class="ro">
-                  {{ p.usage_count }} {{ tp('scenes_in_use') }}
-                </div>
-                <div class="rf">
-                  <span class="s pm__like" @click.stop="onLike(p)">
-                    {{ p.liked_by_me ? '❤️' : '🤍' }} {{ p.like_count || 0 }}
-                  </span>
-                  <button class="bt bt-o bt-s" @click.stop="openDetail(p.id)">
-                    {{ tp('view') }}
-                  </button>
-                </div>
-              </div>
-            </div>
-            <!-- 分页器（搜索态不 paginate，隐藏） -->
-            <div v-if="!searchMode" class="pm__pager">
-              <button class="bt bt-o bt-s" :disabled="page <= 1" @click="goPage(page - 1)">
-                ‹
-              </button>
-              <span class="pm__pginfo"
-                >{{ page }} / {{ totalPages }} ({{ total
-                }}{{ tp('items_count_suffix') }})</span
-              >
-              <button
-                class="bt bt-o bt-s"
-                :disabled="page >= totalPages"
-                @click="goPage(page + 1)"
-              >
-                ›
-              </button>
-              <select
-                :value="pageSize"
-                class="pm__pgsize"
-                @change="setPageSize($event.target.value)"
-              >
-                <option value="20">20{{ tp('per_page_suffix') }}</option>
-                <option value="50">50{{ tp('per_page_suffix') }}</option>
-                <option value="100">100{{ tp('per_page_suffix') }}</option>
-              </select>
-            </div>
-          </div>
-        </div>
-      </div>
-    </div>
-
-    <!-- ═══ 插件详情抽屉（右侧 overlay；就地概览/凭据/参数配置）═══ -->
-    <Teleport to="body">
-      <Transition name="pm-drawer">
-        <div v-if="detailOpen" class="pm__drawer-mask" @click.self="closeDetail">
-          <div class="pm__drawer" role="dialog" aria-modal="true">
-            <button class="pm__drawer-close" :title="td('close')" @click="closeDetail">✕</button>
+<template v-if="detailOpen">
+<div class="pm-detail-page">
+      <button class="skd-back pm-detail-back" @click="closeDetail">← {{ td('close') }}</button>
+      <div class="pm-detail-inner">
             <div v-if="detailLoading" class="pm__loading">{{ tp('loading') }}</div>
             <div v-else-if="!detail" class="pm__loading">—</div>
             <div v-else class="det">
@@ -209,7 +35,7 @@
               v-if="!installedNames.length || !installedNames.includes(detail.name)"
               class="bt bt-p bt-s"
               :disabled="installing"
-              @click="doInstall(detail)"
+              @click="openInstall(detail)"
             >
               {{ installing ? tp('installing_short') : tp('install') }}
             </button>
@@ -251,6 +77,33 @@
               shortHash(detail.content_hash)
             }}</div>
           </div>
+        </div>
+        <!-- ═══ 捆绑技能分区（Issue #5463：GET /api/plugins/{name}/skills）═══ -->
+        <div class="fn-card pm__cfg-card">
+          <div class="fn-label">
+            {{ tp('bundled_title') }}
+            <span class="pm__cfg-sub">{{ tp('bundled_hint') }}</span>
+          </div>
+          <div v-if="bundledLoading" class="pm__cfg-loading">{{ tp('loading') }}</div>
+          <div v-else-if="bundledError" class="pm__credempty">{{ tp('bundled_failed') }}</div>
+          <div v-else-if="!bundledSkills.length" class="pm__credempty">{{ tp('bundled_empty') }}</div>
+          <template v-else>
+            <div v-for="sk in bundledSkills" :key="sk.skill_name" class="pm__credrow">
+              <span class="pm__bundle-name">{{ sk.display_name || sk.skill_name }}</span>
+              <span class="pm__mono pm__bundle-id">{{ sk.skill_name }}</span>
+              <span v-if="sk.agent_type" class="tg pm__bundle-agent">{{ sk.agent_type }}</span>
+              <span
+                class="pm__bundle-src"
+                :class="{ 'pm__bundle-src--pending': !sk.annotated }"
+              >
+                {{
+                  sk.annotated
+                    ? tp('bundled_source', { name: sk.source_plugin || (detail && detail.name) || '' })
+                    : tp('bundled_unannotated')
+                }}
+              </span>
+            </div>
+          </template>
         </div>
         <div class="fn-card">
           <div class="fn-label">{{ tp('manifest') }}</div>
@@ -466,11 +319,251 @@
             </table>
           </div>
         </div>
+      </div>
+    </div>
+    </div>
+</template>
+    <!-- ═══ 插件市场主页（与场景/技能市场同构的一级 Tab + intro 说明段）═══ -->
+<template v-if="!detailOpen">
+    <div class="sm__top pm-top">
+      <div class="seg-bar sm__seg">
+        <a @click="G.app.nav('scene-market')">🏪 {{ tp('scenes_tab') }}</a>
+        <a @click="G.app.nav('skills')">⚙ {{ tp('skills_tab') }}</a>
+        <a class="ac">🧩 {{ tp('plugins_tab') }}</a>
+      </div>
+      <div class="sm__intro">
+        <div class="sm__intro-line">
+          <b class="sm__intro-b">{{ tp('plugins_tab') }}</b>
+          {{ tp('market_intro_plugin') }}
+        </div>
+      </div>
+    </div>
+    <!-- scope 子页签（与场景/技能同构：sm__subtab 结构 + sm__seg 样式） -->
+    <div class="pm__subtab pm-scope-subtab">
+      <div class="seg-bar sm__seg pm__seg">
+        <a :class="{ ac: tab === 'official' }" @click="switchTab('official')">{{ tp('scope_official') }}</a>
+        <a :class="{ ac: tab === 'repo' }" @click="switchTab('repo')">{{ tp('scope_repo') }}</a>
+      </div>
+    </div>
+
+    <!-- 「我的插件」管理行（Issue #5509：个人/仓库页签；更新=版本族，下架=市场软删） -->
+    <div
+      v-if="tab !== 'official' && myPlugins.length && !(tab === 'repo' && !currentRepo)"
+      class="apple-card pm__mine-card"
+    >
+      <div class="cd-h">
+        <h2>
+          {{ tp('my_plugins') }}
+          <span class="pm__count">{{ myPlugins.length }}</span>
+        </h2>
+      </div>
+      <div class="tw">
+        <table>
+          <thead>
+            <tr>
+              <th>{{ tp('mine_col_plugin') }}</th>
+              <th>{{ td('version') }}</th>
+              <th>{{ td('status') }}</th>
+              <th>{{ td('action') }}</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="mp in myPlugins" :key="mp.id">
+              <td>{{ mp.display_name || mp.name }}</td>
+              <td>v{{ mp.version || '—' }}</td>
+              <td>
+                <span v-if="mp.status === 'disabled'" class="tg tg-d">{{ tp('disabled') }}</span>
+                <span v-else class="tg tg-c">{{ tp('installed') }}</span>
+              </td>
+              <td>
+                <button class="bt bt-o bt-s" @click="manageVersions(mp)">
+                  {{ tp('manage_versions') }}
+                </button>
+                <button class="bt bt-o bt-s pm__del-btn" @click="takedownMy(mp)">
+                  {{ tp('takedown') }}
+                </button>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <!-- 全部插件（列表头与技能/场景同构：标准 cd-h 卡片头 + 工具行） -->
+    <div class="apple-card">
+      <div class="cd-h">
+        <h2>
+          {{ tp('all_plugins') }}
+          <span class="pm__count">{{ total }}</span>
+        </h2>
+      </div>
+      <div class="cd-h apple-search pm__search">
+        <div class="pm__tools">
+          <button
+            :class="['bt bt-s', sort === 'latest' ? 'bt-tg' : 'bt-o']"
+            @click="setSort('latest')"
+          >
+            {{ tp('sort_latest') }}
+          </button>
+          <button
+            :class="['bt bt-s', sort === 'hot' ? 'bt-tg' : 'bt-o']"
+            @click="setSort('hot')"
+          >
+            {{ tp('sort_hot') }}
+          </button>
+          <input
+            v-model="qDraft"
+            class="pm__q"
+            :placeholder="tp('search_placeholder')"
+            @input="onSearchInput"
+            @keyup.enter="doSearch"
+          />
+          <button class="bt bt-o bt-s" @click="doSearch">{{ tp('find_plugin') }}</button>
+          <button class="bt bt-o bt-s" @click="resetFilters">{{ tp('reset_filters') }}</button>
+          <button
+            v-if="tab !== 'official'"
+            class="bt bt-p bt-s pm__upload-btn"
+            @click="openUpload"
+          >
+            {{ tp('upload_plugin') }}
+          </button>
+          <!-- Issue #5518：「上传」旁的无代码创建向导（OpenAPI URL / MCP 地址 / 现有 Skill） -->
+          <button
+            v-if="tab !== 'official'"
+            class="bt bt-o bt-s pm__create-btn"
+            @click="openWizard"
+          >
+            {{ tp('create_plugin') }}
+          </button>
+        </div>
+      </div>
+
+      <!-- repo 无当前仓库提示 -->
+      <div v-if="tab === 'repo' && !currentRepo" class="ts t2 pm__norepo">
+        {{ tp('no_repo_selected') }}
+      </div>
+
+      <!-- 左右分栏：分类筛选 + 右侧内容 -->
+      <div v-else class="pm__cols">
+        <div class="pm__main">
+          <div class="pm__tags">
+            <a
+              :class="['skill-tag-filter', { ac: activeTagId === '' }]"
+              href="javascript:void(0)"
+              :style="tagStyle(activeTagId === '')"
+              @click="switchTag('')"
+              >{{ tp('all_categories') }}</a
+            >
+            <a
+              v-for="c in categories"
+              :key="c.id"
+              :class="['skill-tag-filter', { ac: activeTagId === String(c.id) }]"
+              href="javascript:void(0)"
+              :style="tagStyle(activeTagId === String(c.id))"
+              @click="switchTag(String(c.id))"
+            >
+              <span v-if="c.icon" class="pm__tag-ic">{{ c.icon }}</span
+              >{{ c.name }}
+            </a>
+          </div>
+          <div class="pm__gridwrap">
+            <div v-if="listLoading" class="scn-loading"><span class="scn-spinner"></span></div>
+            <!-- 搜索结果分支（/plugins/search 全局命中，不 paginate；行内展示命中原因） -->
+            <div v-else-if="searchMode" class="rgrid">
+              <div v-for="p in searchHits" :key="p.id" class="rc" @click="openDetail(p.id)">
+                <div class="rh">
+                  <span class="feat-ic pm-feat-ic">🧩</span>
+                  <span class="rn" :title="fullName(p)">{{ fullName(p) }}</span>
+                </div>
+                <div class="rd" style="margin-bottom: 8px" :title="p.description || ''">
+                  {{ p.description || '' }}
+                </div>
+                <div v-if="p.match_reason" class="ro pm__matchreason"
+                  >🎯 {{ tp('search_match') }}：{{ p.match_reason }}</div
+                >
+                <div class="ro">v{{ p.version || '—' }} · {{ p.author || tp('author_unknown') }}</div>
+                <div class="rf">
+                  <button class="bt bt-o bt-s" @click.stop="openDetail(p.id)">
+                    {{ tp('view') }}
+                  </button>
+                </div>
+              </div>
+            </div>
+            <div v-else-if="!plugins.length" class="ts t3 pm__empty">
+              {{ tp('no_plugins') }}
+            </div>
+            <div v-else class="rgrid">
+              <div
+                v-for="p in plugins"
+                :key="p.id"
+                class="rc"
+                :style="{ '--fg1': pmGradient(p).g1, '--fg2': pmGradient(p).g2 }"
+                @click="openDetail(p.id)"
+              >
+                <div class="rh">
+                  <span class="feat-ic pm-feat-ic">🧩</span>
+                  <span :class="['tg', scopeTagClass(p)]" style="font-size: 9px">{{
+                    scopeLabel(p.scope)
+                  }}</span>
+                  <span v-if="p.category_name" class="tg pm__cat-tag">{{
+                    p.category_name
+                  }}</span>
+                  <span v-if="p.certified" class="tg pm__cert-tag" title="official">✓</span>
+                  <span class="rn" :title="fullName(p)">{{ fullName(p) }}</span>
+                </div>
+                <div class="rd" style="margin-bottom: 8px" :title="p.description || ''">
+                  {{ p.description || '' }}
+                </div>
+                <div class="ro">
+                  v{{ p.version || '—' }} · {{ p.author || tp('author_unknown')
+                  }}<template v-if="p.updated_at"> · {{ p.updated_at }}</template>
+                </div>
+                <div v-if="p.usage_count > 0" class="ro">
+                  {{ p.usage_count }} {{ tp('scenes_in_use') }}
+                </div>
+                <div class="rf">
+                  <span class="s pm__like" @click.stop="onLike(p)">
+                    {{ p.liked_by_me ? '❤️' : '🤍' }} {{ p.like_count || 0 }}
+                  </span>
+                  <button class="bt bt-o bt-s" @click.stop="openDetail(p.id)">
+                    {{ tp('view') }}
+                  </button>
+                </div>
+              </div>
+            </div>
+            <!-- 分页器（搜索态不 paginate，隐藏） -->
+            <div v-if="!searchMode" class="pm__pager">
+              <button class="bt bt-o bt-s" :disabled="page <= 1" @click="goPage(page - 1)">
+                ‹
+              </button>
+              <span class="pm__pginfo"
+                >{{ page }} / {{ totalPages }} ({{ total
+                }}{{ tp('items_count_suffix') }})</span
+              >
+              <button
+                class="bt bt-o bt-s"
+                :disabled="page >= totalPages"
+                @click="goPage(page + 1)"
+              >
+                ›
+              </button>
+              <select
+                :value="pageSize"
+                class="pm__pgsize"
+                @change="setPageSize($event.target.value)"
+              >
+                <option value="20">20{{ tp('per_page_suffix') }}</option>
+                <option value="50">50{{ tp('per_page_suffix') }}</option>
+                <option value="100">100{{ tp('per_page_suffix') }}</option>
+              </select>
             </div>
           </div>
         </div>
-      </Transition>
-    </Teleport>
+      </div>
+    </div>
+
+    <!-- ═══ 插件详情抽屉（右侧 overlay；就地概览/凭据/参数配置）═══ -->
+<!-- 插件详情：与技能同构的整页布局 -->
 
     <!-- ═══ 上传插件弹窗（L0 门禁先行 + 结构化错误清单）═══ -->
     <AGModal :open="showUpload" :title="tp('upload.title')" @close="showUpload = false">
@@ -480,7 +573,6 @@
           <AGSelect
             v-model="uploadForm.scope"
             :options="[
-              { value: 'user', label: tp('scope_user') },
               { value: 'repo', label: tp('scope_repo') },
             ]"
             class="pm__f1"
@@ -545,6 +637,190 @@
         </AGButton>
       </template>
     </AGModal>
+
+    <!-- ═══ 安装插件弹窗（Issue #5509：装到 仓库/个人）═══ -->
+    <AGModal :open="showInstall" :title="tp('install_title')" @close="showInstall = false">
+      <div class="pm__form">
+        <div class="srow pm__srow">
+          <label>{{ tp('install_target_label') }}</label>
+          <AGSelect
+            v-model="installForm.scope"
+            :options="[
+              { value: 'repo', label: tp('scope_repo') },
+            ]"
+            class="pm__f1"
+          />
+        </div>
+        <div v-if="installForm.scope === 'repo'" class="srow pm__srow">
+          <label>{{ tp('upload.repo_label') }}</label>
+          <span>{{ currentRepo || tp('no_repo_selected') }}</span>
+        </div>
+      </div>
+      <template #footer>
+        <AGButton size="sm" variant="plain" @click="showInstall = false">{{
+          tp('cancel')
+        }}</AGButton>
+        <AGButton size="sm" :disabled="installing" @click="doInstallConfirm">
+          {{ installing ? tp('installing_short') : tp('install') }}
+        </AGButton>
+      </template>
+    </AGModal>
+
+    <!-- ═══ 创建插件向导（Issue #5518：源 → 生成包 → 预览编辑 → 校验上架）═══ -->
+    <AGModal :open="showWizard" :title="tp('wizard.title')" @close="closeWizard">
+      <div class="pm__form pm__wizard">
+        <div class="pm__wsteps">
+          <span :class="['pm__wstep', wizardStep === 1 ? 'is-on' : '']">
+            1 {{ tp('wizard.step_source') }}
+          </span>
+          <span :class="['pm__wstep', wizardStep === 2 ? 'is-on' : '']">
+            2 {{ tp('wizard.step_preview') }}
+          </span>
+          <span :class="['pm__wstep', wizardStep === 3 ? 'is-on' : '']">
+            3 {{ tp('wizard.step_publish') }}
+          </span>
+        </div>
+
+        <!-- 第一步：选源（OpenAPI 文档地址 / MCP 地址 / 现有技能） -->
+        <div v-if="wizardStep === 1" class="pm__wstep-body">
+          <div class="srow pm__srow">
+            <label>{{ tp('wizard.source_type_label') }}</label>
+            <AGSelect v-model="wizardSourceType" :options="wizardSourceOpts" class="pm__f1" />
+          </div>
+          <div class="srow pm__srow">
+            <label>{{ tp('wizard.source_label') }}</label>
+            <input
+              v-model="wizardSource"
+              class="pm__srcinput"
+              :placeholder="wizardSourcePlaceholder"
+            />
+          </div>
+          <div class="pm__whint">{{ tp('wizard.source_hint_' + wizardSourceType) }}</div>
+        </div>
+
+        <!-- 第二步：生成物预览（可编辑后重新生成；命令面可勾选） -->
+        <div v-if="wizardStep === 2 && wizardPreview" class="pm__wstep-body">
+          <div class="pm__wsum">
+            <span class="pm__wsum-name">{{ wizardForm.name || tp('wizard.name_label') }}</span>
+            <span class="pm__wsum-ver">v{{ wizardPreview.plugin_json.version }}</span>
+            <span class="tg tg-i pm__wsum-cat">{{ wizardForm.category }}</span>
+          </div>
+          <div class="srow pm__srow">
+            <label>{{ tp('wizard.name_label') }}</label>
+            <input v-model="wizardForm.name" class="pm__srcinput" />
+          </div>
+          <div class="srow pm__srow">
+            <label>{{ tp('wizard.display_name_label') }}</label>
+            <input v-model="wizardForm.displayName" class="pm__srcinput" />
+          </div>
+          <div class="srow pm__srow">
+            <label>{{ tp('wizard.category_label') }}</label>
+            <AGSelect v-model="wizardForm.category" :options="wizardCategoryOpts" class="pm__f1" />
+          </div>
+          <div class="srow pm__srow">
+            <label>{{ tp('wizard.description_label') }}</label>
+            <input v-model="wizardForm.description" class="pm__srcinput" />
+          </div>
+          <div class="pm__wcmds">
+            <div class="pm__wcmds-title">
+              {{ tp('wizard.commands_label', { count: wizardSelectedCommands.length }) }}
+            </div>
+            <div class="pm__wcmds-list">
+              <label
+                v-for="cmd in wizardPreview.commands || []"
+                :key="cmd.name"
+                class="pm__wcmd"
+              >
+                <input v-model="wizardSelectedCommands" type="checkbox" :value="cmd.name" />
+                <span class="pm__wcmd-name">{{ cmd.name }}</span>
+                <span v-if="cmd.description" class="pm__wcmd-desc">{{ cmd.description }}</span>
+              </label>
+            </div>
+            <div class="pm__whint">{{ tp('wizard.commands_hint') }}</div>
+          </div>
+          <div class="pm__wfiles">
+            <div class="pm__wfiles-title">
+              {{ tp('wizard.files_label', { count: wizardFileList.length }) }}
+            </div>
+            <span v-for="f in wizardFileList" :key="f" class="pm__wfile">{{ f }}</span>
+          </div>
+          <!-- 生成期软提示（如 MCP 对端未暴露 tools/list 的回落说明）不静默吞掉 -->
+          <div v-if="wizardWarnings.length" class="pm__wwarn">
+            <div class="pm__wwarn-title">{{ tp('wizard.warnings_title', { count: wizardWarnings.length }) }}</div>
+            <div v-for="(w, i) in wizardWarnings" :key="i" class="pm__wwarn-item">
+              {{ w.reason }}
+            </div>
+          </div>
+          <div v-if="wizardPreview.l0 && wizardPreview.l0.valid" class="pm__whint">
+            ✅ {{ tp('wizard.l0_ok') }}
+          </div>
+        </div>
+
+        <!-- 第三步：作用域/分类确认后走既有 L0 门禁 + 上传链 -->
+        <div v-if="wizardStep === 3" class="pm__wstep-body">
+          <div class="srow pm__srow">
+            <label>{{ tp('wizard.scope_label') }}</label>
+            <AGSelect
+              v-model="wizardUpload.scope"
+              :options="[
+                  { value: 'repo', label: tp('scope_repo') },
+              ]"
+              class="pm__f1"
+            />
+          </div>
+          <div v-if="wizardUpload.scope === 'repo'" class="srow pm__srow">
+            <label>{{ tp('upload.repo_label') }}</label>
+            <span>{{ currentRepo || tp('no_repo_selected') }}</span>
+          </div>
+          <div class="srow pm__srow">
+            <label>{{ tp('wizard.db_category_label') }}</label>
+            <AGSelect v-model="wizardUpload.categoryId" :options="categoryOpts" class="pm__f1" />
+          </div>
+          <div v-if="wizardPct > 0 && wizardBusy" class="pm__upload-prog">
+            <div class="pm__upload-txt">{{ tp('upload.uploading') }} {{ wizardPct }}%</div>
+            <div class="pm__upload-bar"><div :style="{ width: wizardPct + '%' }"></div></div>
+          </div>
+          <div class="pm__whint">{{ tp('wizard.publish_hint') }}</div>
+        </div>
+
+        <!-- 生成/上架失败：复用 L0 结构化错误面板（check/code/path/reason/hint 逐条） -->
+        <div v-if="wizardErrors.length" class="pm__l0err">
+          <div class="pm__l0err-title">
+            {{ tp('wizard.l0_errors_title', { count: wizardErrors.length }) }}
+          </div>
+          <div class="pm__l0err-list">
+            <div v-for="(err, i) in wizardErrors" :key="i" class="pm__l0err-item">
+              <div class="pm__l0err-row">
+                <span class="tg tg-i pm__l0check">{{ err.check || '—' }}</span>
+                <span class="pm__l0code">{{ err.code || '—' }}</span>
+                <span class="pm__l0path">{{ err.path || '(root)' }}</span>
+              </div>
+              <div class="pm__l0reason">{{ err.reason || err.message || '' }}</div>
+              <div v-if="err.hint" class="pm__l0hint">💡 {{ err.hint }}</div>
+            </div>
+          </div>
+        </div>
+      </div>
+      <template #footer>
+        <AGButton size="sm" variant="plain" @click="closeWizard">{{ tp('cancel') }}</AGButton>
+        <AGButton v-if="wizardStep > 1" size="sm" variant="plain" :disabled="wizardBusy" @click="wizardStep = wizardStep - 1">
+          {{ tp('wizard.prev') }}
+        </AGButton>
+        <AGButton v-if="wizardStep === 1" size="sm" :disabled="wizardBusy" @click="generatePreview">
+          {{ wizardBusy ? tp('wizard.generating') : tp('wizard.generate') }}
+        </AGButton>
+        <AGButton v-if="wizardStep === 2" size="sm" variant="plain" :disabled="wizardBusy" @click="generatePreview">
+          {{ tp('wizard.regenerate') }}
+        </AGButton>
+        <AGButton v-if="wizardStep === 2" size="sm" :disabled="wizardBusy" @click="generatePreview(3)">
+          {{ tp('wizard.next') }}
+        </AGButton>
+        <AGButton v-if="wizardStep === 3" size="sm" :disabled="wizardBusy" @click="submitWizard">
+          {{ wizardBusy ? tp('wizard.submitting') : tp('wizard.submit') }}
+        </AGButton>
+      </template>
+    </AGModal>
+</template>
   </div>
 </template>
 
@@ -556,19 +832,44 @@ import AGSelect from '@/components/ui/AGSelect.vue'
 
 const G = globalThis
 
-// Issue #5515：plugins 页按插件名深链（nav('plugins', name)）时打开详情抽屉。
+// Issue #5515：plugins 页按插件名深链（nav('plugins', name)）时打开详情整页。
+// 0ef6165f1 引入、78f1278ed 合并丢档，本轮补回（缺失时 onMounted 调用悬空标识符）。
 const props = defineProps({
   initialPluginName: { type: String, default: '' },
 })
+
+// D2（PR #3058 架构守护 round-3）：scope 三档渐变改读主题令牌（tokens.css
+// --scope-*，浅深两套随 data-theme 切换）；旧裸 hex 色板废弃。
+function pmGradient(p) {
+  const scope = (p && p.scope) || 'repo'
+  return {
+    g1: cssToken('--scope-' + scope + '-1'),
+    g2: cssToken('--scope-' + scope + '-2'),
+  }
+}
+function cssToken(name) {
+  return getComputedStyle(document.documentElement).getPropertyValue(name).trim()
+    || '#8fa9c4'
+}
+
 
 // ── I18N（plugins.* 命名空间；对齐 skills 视图模式：缺失键回退内置文案）──
 function tp(key, params) {
   const full = 'plugins.' + key
   const v = G.I18N.t(full, params)
-  return v && v !== full ? v : KEY_DEFAULTS[key] || key
+  if (v && v !== full) return v
+  // 兜底串与 I18N.t 同口径做 {{param}} 实参替换（Issue #5463 QA 判断项：
+  // 缺语言包时 bundled_source 曾回显字面 {{name}}）。
+  let s = KEY_DEFAULTS[key] || key
+  if (params) {
+    Object.keys(params).forEach(function (k) {
+      s = s.split('{{' + k + '}}').join(params[k])
+    })
+  }
+  return s
 }
 const KEY_DEFAULTS = {
-  scope_official: '官方插件',
+  scope_official: 'Official plugins',
   scope_repo: '仓库插件',
   scope_user: '个人插件',
   all_plugins: '全部插件',
@@ -578,6 +879,7 @@ const KEY_DEFAULTS = {
   find_plugin: '查找插件',
   reset_filters: '重置',
   upload_plugin: '上传插件',
+  create_plugin: '创建',
   no_repo_selected: '请先选择仓库',
   no_plugins: '暂无插件',
   all_categories: '全部分类',
@@ -589,6 +891,16 @@ const KEY_DEFAULTS = {
   per_page_suffix: '/页',
   like_failed: '操作失败',
   install: '安装',
+  install_title: '安装插件',
+  install_target_label: '装到',
+  my_plugins: '我的插件',
+  mine_col_plugin: '插件',
+  manage_versions: '版本族',
+  takedown: '下架',
+  takedown_confirm: '确认下架此插件？下架后市场不再展示（已安装行保留）',
+  takedown_success: '已下架',
+  takedown_failed: '下架失败: {{msg}}',
+  disabled: '已停用',
   installed: '已安装',
   install_failed: '安装失败',
   install_success: '安装成功',
@@ -646,19 +958,75 @@ const KEY_DEFAULTS = {
   'upload.category_uncategorized': '未分类',
   'upload.uploading': '上传中',
   'upload.validating': 'L0 门禁校验中',
-  'upload.source_repo_label': '来源仓库（可选）',
-  'upload.source_ref_label': '来源 commit（可选，40 位 sha）',
+  'upload.source_repo_label': '来源仓库（仓库插件必填）',
+  'upload.source_ref_label': '来源 commit（仓库插件必填，40 位 sha）',
   'upload.source_branch_label': '来源分支（可选，缺省默认分支）',
   'upload.toast_select_zip': '请选择插件 ZIP 文件',
   'upload.toast_scope_repo_required': '仓库插件必须先在侧边栏选择仓库',
   'upload.toast_upload_success': '上传成功',
   'upload.toast_upload_failed': '上传失败',
   'upload.l0_errors_title': 'L0 校验未通过（{count} 项）',
+  // Issue #5518：创建向导（无代码：源 → 生成包 → 预览编辑 → 校验上架）
+  'wizard.title': 'Create plugin (no code)',
+  'wizard.step_source': 'Choose source',
+  'wizard.step_preview': 'Preview & edit',
+  'wizard.step_publish': 'Validate & publish',
+  'wizard.source_type_label': 'Source type',
+  'wizard.source_label': 'Source',
+  'wizard.source_openapi': 'OpenAPI document URL',
+  'wizard.source_mcp': 'MCP server URL',
+  'wizard.source_skill': 'Existing skill',
+  'wizard.placeholder_openapi': 'https://example.com/openapi.json (JSON / YAML)',
+  'wizard.placeholder_mcp': 'https://mcp.example.com/tools',
+  'wizard.placeholder_skill': 'Skill ID (numeric id in the skill library)',
+  'wizard.source_hint_openapi': 'Fetch the document and generate manifest + wrapper; public https only, no redirects.',
+  'wizard.source_hint_mcp': 'Discover tools/list from the MCP endpoint and generate an mcp_http plugin; public https only.',
+  'wizard.source_hint_skill': 'Wrap the existing skill\'s SKILL.md as a plugin (bundled stdio MCP server exposing one tool).',
+  'wizard.generate': 'Generate preview',
+  'wizard.generating': 'Generating...',
+  'wizard.regenerate': 'Regenerate',
+  'wizard.next': 'Next',
+  'wizard.prev': 'Back',
+  'wizard.submit': 'Validate & publish',
+  'wizard.submitting': 'Validating...',
+  'wizard.name_label': 'Plugin name (lowercase-hyphen)',
+  'wizard.display_name_label': 'Display name',
+  'wizard.category_label': 'Marketplace category',
+  'wizard.description_label': 'Description',
+  'wizard.commands_label': 'Commands ({count} selected)',
+  'wizard.commands_hint': 'Unchecked commands are omitted from A1/B1 manifests (not callable after publish).',
+  'wizard.files_label': 'Files in package ({count})',
+  'wizard.warnings_title': 'Generation warnings ({count})',
+  'wizard.l0_ok': 'Static self-check passed (schema + package integrity)',
+  'wizard.l0_errors_title': 'Generation/publish failed ({count})',
+  'wizard.scope_label': 'Scope',
+  'wizard.db_category_label': 'Display category',
+  'wizard.publish_hint': 'Runs L0 gate before upload; failures list check/code/path/reason/hint.',
+  'wizard.toast_need_source': 'Enter a source first',
+  'wizard.toast_need_preview': 'Generate a preview first',
+  'wizard.toast_need_commands': 'Keep at least one command',
+  'wizard.toast_generate_failed': 'Generation failed',
+  'wizard.toast_upload_success': 'Plugin published',
+  'wizard.toast_upload_failed': 'Publish failed',
+  'wizard.category_dev_tools': 'Dev tools',
+  'wizard.category_deploy_ops': 'Deploy & ops',
+  'wizard.category_testing': 'Testing',
+  'wizard.category_data_processing': 'Data processing',
+  'wizard.category_collaboration': 'Collaboration',
+  'wizard.category_other': 'Other',
   // 复审返工（QA 202045541 P1-2/P1-3/P3-7）
   cred_free_remove: '删除',
   cred_free_pending: '自由行凭据待后端迁移，本次会话生效',
   cred_saved_session: '已保存；自由行凭据待后端迁移，本次会话生效',
   detail_forbidden: '无权访问该插件（仅作者/所属仓库可见）',
+  deeplink_not_found: '未在市场找到该插件',
+  // Issue #5463：详情抽屉「捆绑技能」分区（安装自动创建 / 卸载联动移除）
+  bundled_title: '捆绑技能',
+  bundled_hint: '安装插件时自动创建，卸载插件时联动移除',
+  bundled_empty: '无捆绑技能',
+  bundled_failed: '捆绑技能加载失败',
+  bundled_source: '来自插件 {{name}}',
+  bundled_unannotated: '来源标注待同步',
 }
 
 // 详情/表格硬编码文案（plugins.detail.* 走 I18N，缺失回退中文）
@@ -723,7 +1091,8 @@ function loadCategories() {
     .then(function (d) {
       categories.value = d.categories || []
     })
-    .catch(function () {})
+    // CS3-01（PR #3058 双轨）：分类加载失败必须可观测（区分「无分类」与「加载失败」）
+    .catch(function (e) { console.warn('plugin categories load failed', e) })
 }
 
 // 列表契约：GET /api/plugins（q/category_id/sort/page/page_size/scope/repo）
@@ -756,6 +1125,7 @@ function loadAll() {
   initRepo()
   loadCategories()
   loadPlugins()
+  loadInstalled()
 }
 
 function switchTab(t) {
@@ -882,8 +1252,23 @@ const detailOpen = ref(false)
 const detailLoading = ref(false)
 const versions = ref([])
 const installedNames = ref([])
+const installedPlugins = ref([])
 const installing = ref(false)
+const showInstall = ref(false)
+const installTarget = ref(null)
+const installForm = ref({ scope: 'repo' })
+
+const myPlugins = computed(function () {
+  if (tab.value === 'official') return []
+  return installedPlugins.value.filter(function (p) {
+    return p && p.scope === tab.value
+  })
+})
 const uninstalling = ref(false)
+// Issue #5463：详情抽屉「捆绑技能」分区状态
+const bundledSkills = ref([])
+const bundledLoading = ref(false)
+const bundledError = ref(false)
 
 const prettyManifest = computed(function () {
   const raw = (detail.value && detail.value.manifest) || ''
@@ -916,6 +1301,22 @@ function manifestObj(p) {
   } catch (e) {
     return {}
   }
+}
+
+// #5430：A1 权威清单（包内 plugin_json 原文）优先——credentials/adapters/
+// commands/bundled_skills 只在 A1；by-id 的 B1 manifest 是市场投影，不含这些段。
+// 仅 A1 缺失（旧包/存储不可读）才回落 B1。
+function authoritativeManifest(p) {
+  try {
+    const raw = (p && p.plugin_json) || ''
+    if (raw) {
+      const v = JSON.parse(raw)
+      if (v && typeof v === 'object') return v
+    }
+  } catch (e) {
+    /* 坏 JSON 回落 B1 */
+  }
+  return manifestObj(p)
 }
 
 // manifest 凭据声明双格式兼容：
@@ -964,7 +1365,7 @@ function sameDetail(name) {
 function loadCreds(name) {
   credState.value.configuredKeys = []
   credState.value.loading = true
-  G.API.get('/plugins/' + encodeURIComponent(name) + '/credentials')
+  G.API.get(pluginNameUrl(name, '/credentials'))
     .then(function (d) {
       if (!sameDetail(name)) return
       credState.value.configuredKeys = (d && d.configured_keys) || []
@@ -1079,7 +1480,7 @@ function saveCreds() {
   const jobs = []
   if (Object.keys(declared).length) {
     jobs.push(
-      G.API.post('/plugins/' + encodeURIComponent(p.name) + '/credentials', {
+      G.API.post(pluginNameUrl(p.name, '/credentials'), {
         config: declared,
       })
     )
@@ -1187,7 +1588,7 @@ function parseManifestParams(mf) {
 // 个人覆盖值回填：GET /api/plugins/{name}/config（未配置返回空对象 → 全默认）
 function loadParams(name) {
   paramState.value.loading = true
-  G.API.get('/plugins/' + encodeURIComponent(name) + '/config')
+  G.API.get(pluginNameUrl(name, '/config'))
     .then(function (d) {
       if (!sameDetail(name)) return
       const cfg = (d && d.config) || {}
@@ -1232,7 +1633,7 @@ function saveParams() {
     return
   }
   paramState.value.saving = true
-  G.API.put('/plugins/' + encodeURIComponent(p.name) + '/config', { config: config })
+  G.API.put(pluginNameUrl(p.name, '/config'), { config: config })
     .then(function () {
       paramState.value.saving = false
       paramState.value.rows.forEach(function (r) {
@@ -1263,11 +1664,12 @@ function loadDetail(id) {
       detailLoading.value = false
       loadVersions(d.id)
       loadInstalled()
-      credState.value.declared = parseManifestCreds(manifestObj(d)).map(function (f) {
+      loadBundledSkills(d.name)
+      credState.value.declared = parseManifestCreds(authoritativeManifest(d)).map(function (f) {
         return { key: f.key, label: f.label, required: f.required, inject: f.inject, value: '', dirty: false, show: false }
       })
       loadCreds(d.name)
-      paramState.value.rows = parseManifestParams(manifestObj(d))
+      paramState.value.rows = parseManifestParams(authoritativeManifest(d))
       loadParams(d.name)
     })
     .catch(function (e) {
@@ -1293,6 +1695,27 @@ function loadVersions(id) {
     })
 }
 
+// Issue #5463：捆绑技能分区（契约：GET /api/plugins/{name}/skills → {plugin, skills[]}，
+// 每项含 skill_name/display_name/agent_type/source_plugin/annotated）。
+// 未安装/查无插件时端点可能返回空列表或 404 → 分区按空态处理，不弹全局错误。
+function loadBundledSkills(name) {
+  bundledSkills.value = []
+  bundledError.value = false
+  bundledLoading.value = false
+  if (!name) return
+  bundledLoading.value = true
+  G.API.get(pluginNameUrl(name, '/skills'))
+    .then(function (d) {
+      bundledSkills.value = (d && d.skills) || []
+      bundledLoading.value = false
+    })
+    .catch(function (e) {
+      bundledLoading.value = false
+      bundledSkills.value = []
+      bundledError.value = !(e && e.status === 404)
+    })
+}
+
 // 版本族内切换生效版本（契约：POST /api/plugins/by-id/{id}/rollback，body.version）
 function doRollback(v) {
   if (!detail.value || !v) return
@@ -1308,34 +1731,67 @@ function doRollback(v) {
     })
 }
 
-// C1 已安装清单（契约：GET /api/plugins/installed）——驱动安装/卸载按钮切换
+// 按名资源 URL：附当前仓 context（repo 档插件详情/凭据/参数/技能均需）
+function pluginNameUrl(name, suffix) {
+  let u = '/plugins/' + encodeURIComponent(name) + (suffix || '')
+  if (currentRepo.value) {
+    u += (u.indexOf('?') >= 0 ? '&' : '?') + 'repo=' + encodeURIComponent(currentRepo.value)
+  }
+  return u
+}
+
+// C1 已安装清单（契约：GET /api/plugins/installed?repo=）——按当前 context 返回
 function loadInstalled() {
-  G.API.get('/plugins/installed')
+  const params = []
+  if (currentRepo.value) params.push('repo=' + encodeURIComponent(currentRepo.value))
+  const url = '/plugins/installed' + (params.length ? '?' + params.join('&') : '')
+  G.API.get(url)
     .then(function (d) {
-      installedNames.value = (d.plugins || []).map(function (p) {
+      installedPlugins.value = d.plugins || []
+      installedNames.value = installedPlugins.value.map(function (p) {
         return p.name
       })
     })
     .catch(function () {
+      installedPlugins.value = []
       installedNames.value = []
     })
 }
 
-// 安装（契约：POST /api/plugins/install，body = manifest 清单透传）
-function doInstall(p) {
+// 安装入口（Issue #5509：选「装到仓库」后提交 manifest）
+// 430bbf573 起弹窗仅剩 repo 一档：缺省必须与选项一致，否则原生 select 显示空白
+// 且隐形装到个人档。
+function openInstall(p) {
   if (!p) return
+  installTarget.value = p
+  installForm.value = { scope: 'repo' }
+  showInstall.value = true
+}
+
+function doInstallConfirm() {
+  const p = installTarget.value
+  if (!p) return
+  if (installForm.value.scope === 'repo' && !currentRepo.value) {
+    G.app.showToast(tp('upload.toast_scope_repo_required'))
+    return
+  }
   let manifest
   try {
-    manifest = JSON.parse(p.manifest || '{}') || {}
+    // #5430：优先 A1 原文（plugin_json）——B1 投影不含 credentials/commands，
+    // 装出去会丢凭据与命令面；仅旧包无 A1 时回落 B1 manifest。
+    manifest = JSON.parse(p.plugin_json || p.manifest || '{}') || {}
   } catch (e) {
     manifest = {}
   }
   if (!manifest.name) manifest.name = p.name
   if (!manifest.version) manifest.version = p.version
+  manifest.scope = installForm.value.scope
+  if (installForm.value.scope === 'repo') manifest.repo = currentRepo.value
   installing.value = true
   G.API.post('/plugins/install', manifest)
     .then(function () {
       installing.value = false
+      showInstall.value = false
       G.app.showToast(tp('install_success'))
       loadInstalled()
     })
@@ -1345,12 +1801,52 @@ function doInstall(p) {
     })
 }
 
+// 「我的插件」版本族更新：复用详情抽屉（含版本族列表与 rollback）
+function manageVersions(mp) {
+  if (!mp) return
+  if (!mp.market_plugin_id) {
+    // c2：货架装到 user/repo 档可能没有同归属市场行 → 显式提示，不再静默 no-op
+    G.app.showToast(tp('no_market_entry'))
+    return
+  }
+  openDetail(mp.market_plugin_id)
+}
+
+// 「我的插件」下架（Issue #5509：市场软删 DELETE /api/plugins/by-id/{id}，
+// 与 runtime 卸载 DELETE /api/plugins/{name} 语义区分，不混用）
+function takedownMy(mp) {
+  if (!mp) return
+  if (!mp.market_plugin_id) {
+    G.app.showToast(tp('no_market_entry'))
+    return
+  }
+  G.app.showConfirm(tp('takedown_confirm'), function () {
+    G.API.del('/plugins/by-id/' + encodeURIComponent(mp.market_plugin_id))
+      .then(function () {
+        G.app.showToast(tp('takedown_success'))
+        loadInstalled()
+        loadPlugins()
+      })
+      .catch(function (e) {
+        G.app.showToast(tp('takedown_failed', { msg: (e && e.message) || '' }))
+      })
+  })
+}
+
 // 卸载（契约：DELETE /api/plugins/{name}；随插件创建的捆绑技能联动移除）
 function doUninstall(p) {
   if (!p) return
   G.app.showConfirm(tp('uninstall_confirm'), function () {
     uninstalling.value = true
-    G.API.del('/plugins/' + encodeURIComponent(p.name))
+    const params = []
+    const scope = p.scope === 'official' ? 'org' : p.scope
+    if (scope) params.push('scope=' + encodeURIComponent(scope))
+    if (scope === 'repo' && currentRepo.value) {
+      params.push('repo=' + encodeURIComponent(currentRepo.value))
+    }
+    const url = '/plugins/' + encodeURIComponent(p.name) +
+      (params.length ? '?' + params.join('&') : '')
+    G.API.del(url)
       .then(function () {
         uninstalling.value = false
         G.app.showToast(tp('uninstall_success'))
@@ -1398,6 +1894,9 @@ function openDetail(id) {
   versions.value = []
   resetCredState()
   resetParamState()
+  bundledSkills.value = []
+  bundledError.value = false
+  bundledLoading.value = false
   detailOpen.value = true
   loadDetail(id)
 }
@@ -1409,6 +1908,9 @@ function closeDetail() {
   versions.value = []
   resetCredState()
   resetParamState()
+  bundledSkills.value = []
+  bundledError.value = false
+  bundledLoading.value = false
   G.window._currentView = 'plugins:' + tab.value
 }
 
@@ -1420,7 +1922,7 @@ const uploadDone = ref(false)
 const uploadPct = ref(0)
 const uploadErrors = ref([])
 const uploadForm = ref({
-  scope: 'user',
+  scope: 'repo',
   categoryId: '0',
   file: null,
   sourceRepo: '',
@@ -1448,8 +1950,8 @@ function defaultUploadForm(scope) {
 }
 
 function openUpload() {
-  const scope = tab.value === 'repo' ? 'repo' : 'user'
-  uploadForm.value = defaultUploadForm(scope)
+  // 上传入口仅在 repo 页签出现（430bbf573 移除 user 档后），scope 锁定 repo。
+  uploadForm.value = defaultUploadForm('repo')
   uploadErrors.value = []
   uploadPct.value = 0
   uploadDone.value = false
@@ -1545,8 +2047,222 @@ function doUploadAfterGate() {
     })
 }
 
+// ── 创建向导（Issue #5518：OpenAPI URL / MCP 地址 / 现有 Skill → 生成包 → 预览编辑 → 上架）──
+// 生成走 POST /api/plugin-market/convert（后端纯预览：不入库、不落盘），
+// 上架复用既有链：validate-package 门禁先行 → POST /api/plugins/upload。
+const showWizard = ref(false)
+const wizardStep = ref(1)
+const wizardBusy = ref(false)
+const wizardPct = ref(0)
+const wizardErrors = ref([])
+const wizardWarnings = ref([])
+const wizardSourceType = ref('openapi_url')
+const wizardSource = ref('')
+const wizardPreview = ref(null)
+const wizardSelectedCommands = ref([])
+const wizardForm = ref({ name: '', displayName: '', category: 'other', description: '' })
+const wizardUpload = ref({ scope: 'repo', categoryId: '0' })
+
+const wizardSourceOpts = computed(function () {
+  return [
+    { value: 'openapi_url', label: tp('wizard.source_openapi') },
+    { value: 'mcp_url', label: tp('wizard.source_mcp') },
+    { value: 'skill_id', label: tp('wizard.source_skill') },
+  ]
+})
+
+const wizardSourcePlaceholder = computed(function () {
+  return tp('wizard.placeholder_' + wizardSourceType.value)
+})
+
+// B1 市场品类六枚举（清单口径；与下面上传用的 DB 分类不是一回事）
+const wizardCategoryOpts = computed(function () {
+  return [
+    { value: 'dev-tools', label: tp('wizard.category_dev_tools') },
+    { value: 'deploy-ops', label: tp('wizard.category_deploy_ops') },
+    { value: 'testing', label: tp('wizard.category_testing') },
+    { value: 'data-processing', label: tp('wizard.category_data_processing') },
+    { value: 'collaboration', label: tp('wizard.category_collaboration') },
+    { value: 'other', label: tp('wizard.category_other') },
+  ]
+})
+
+const wizardFileList = computed(function () {
+  const p = wizardPreview.value
+  if (!p || !p.files) return []
+  return Object.keys(p.files).sort()
+})
+
+function openWizard() {
+  showWizard.value = true
+  wizardStep.value = 1
+  wizardBusy.value = false
+  wizardPct.value = 0
+  wizardErrors.value = []
+  wizardWarnings.value = []
+  wizardSource.value = ''
+  wizardSourceType.value = 'openapi_url'
+  wizardPreview.value = null
+  wizardSelectedCommands.value = []
+  wizardForm.value = { name: '', displayName: '', category: 'other', description: '' }
+  wizardUpload.value = {
+    scope: 'repo',
+    categoryId: '0',
+  }
+}
+
+function closeWizard() {
+  showWizard.value = false
+}
+
+// 生成期错误与上传期错误同构（check/code/path/reason/hint）；仅 {code,message} 时降级单条
+function pushWizardError(e) {
+  if (e && e.errors && Array.isArray(e.errors) && e.errors.length) {
+    wizardErrors.value = e.errors
+    return true
+  }
+  const d = (e && e.detail) || {}
+  const msg = d.message || (e && e.message) || ''
+  if (!msg) return false
+  wizardErrors.value = [
+    { check: '', code: d.code || (e && e.status) || '', path: '', reason: msg, hint: '' },
+  ]
+  return true
+}
+
+// 预览编辑项 → overrides（空值不下发，避免把生成物默认值覆盖成空）
+function wizardPayload() {
+  const overrides = { category: wizardForm.value.category }
+  if (wizardForm.value.name) overrides.name = wizardForm.value.name
+  if (wizardForm.value.displayName) overrides.display_name = wizardForm.value.displayName
+  if (wizardForm.value.description) overrides.description = wizardForm.value.description
+  // 命令勾选：只有用户真的裁剪过才下发（全选 = 不限制，避免误判成「只留一条」）
+  const all = (wizardPreview.value && wizardPreview.value.commands) || []
+  if (all.length && wizardSelectedCommands.value.length !== all.length) {
+    overrides.commands = wizardSelectedCommands.value.slice()
+  }
+  return {
+    source_type: wizardSourceType.value,
+    source: String(wizardSource.value || '').trim(),
+    overrides: overrides,
+  }
+}
+
+function generatePreview(nextStep = 2) {
+  const payload = wizardPayload()
+  if (!payload.source) {
+    G.app.showToast(tp('wizard.toast_need_source'))
+    return
+  }
+  wizardBusy.value = true
+  wizardErrors.value = []
+  G.API.post('/plugin-market/convert', payload)
+    .then(function (r) {
+      wizardBusy.value = false
+      wizardPreview.value = r || null
+      wizardWarnings.value = (r && r.warnings) || []
+      wizardErrors.value = (r && r.l0 && r.l0.errors) || []
+      wizardSelectedCommands.value = ((r && r.commands) || []).map(function (c) {
+        return c.name
+      })
+      // 首次生成用生成物回填编辑项；用户已填的值不覆盖
+      if (r && r.plugin_json) {
+        if (!wizardForm.value.name) wizardForm.value.name = r.plugin_json.name || ''
+        const m = r.manifest || {}
+        if (!wizardForm.value.displayName) wizardForm.value.displayName = m.display_name || ''
+        if (!wizardForm.value.description) wizardForm.value.description = m.description || ''
+        if (m.category) wizardForm.value.category = m.category
+      }
+      wizardStep.value = nextStep
+    })
+    .catch(function (e) {
+      wizardBusy.value = false
+      if (pushWizardError(e)) return
+      G.app.showToast((e && e.message) || tp('wizard.toast_generate_failed'))
+    })
+}
+
+// base64 生成包 → 可上传的 zip Blob（不经磁盘，纯内存还原；文件名在 append 时给）
+function base64ToZipBlob(b64) {
+  const bin = window.atob(b64)
+  const bytes = new Uint8Array(bin.length)
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i)
+  return new Blob([bytes], { type: 'application/zip' })
+}
+
+function submitWizard() {
+  const preview = wizardPreview.value
+  if (!preview || !preview.package || !preview.package.base64) {
+    G.app.showToast(tp('wizard.toast_need_preview'))
+    return
+  }
+  if (!wizardSelectedCommands.value.length) {
+    G.app.showToast(tp('wizard.toast_need_commands'))
+    return
+  }
+  if (wizardUpload.value.scope === 'repo' && !currentRepo.value) {
+    G.app.showToast(tp('upload.toast_scope_repo_required'))
+    return
+  }
+  const filename = preview.package.filename || 'plugin.zip'
+  const file = base64ToZipBlob(preview.package.base64)
+  wizardBusy.value = true
+  wizardPct.value = 0
+  wizardErrors.value = []
+
+  // ① L0 门禁先行（与手动上传同一端点/同一 multipart 口径）
+  const vfd = new FormData()
+  vfd.append('file', file, filename)
+  G.API.upload('/plugin-market/validate-package', vfd)
+    .then(function (report) {
+      if (report && report.valid === false) {
+        wizardBusy.value = false
+        wizardErrors.value = report.errors || []
+        return
+      }
+      wizardUploadPackage(file, filename)
+    })
+    .catch(function (e) {
+      // 门禁端暂不可用（未合入/404）→ 不阻断主链路，由 upload 的 400 口径兜底
+      if (e && (e.status === 404 || e.status === 405)) {
+        wizardUploadPackage(file, filename)
+        return
+      }
+      wizardBusy.value = false
+      if (pushWizardError(e)) return
+      G.app.showToast((e && e.message) || tp('wizard.toast_upload_failed'))
+    })
+}
+
+// ② 上架：POST /api/plugins/upload（字段与手动上传一致；生成包无来源仓库三件套）
+function wizardUploadPackage(file, filename) {
+  const fd = new FormData()
+  fd.append('file', file, filename)
+  fd.append('scope', wizardUpload.value.scope)
+  if (wizardUpload.value.scope === 'repo' && currentRepo.value) {
+    fd.append('repo', currentRepo.value)
+  }
+  fd.append('category_id', String(parseInt(wizardUpload.value.categoryId, 10)))
+  G.API.upload('/plugins/upload', fd, function (pct) {
+    wizardPct.value = pct
+  })
+    .then(function (r) {
+      wizardBusy.value = false
+      showWizard.value = false
+      G.app.showToast((r && r.message) || tp('wizard.toast_upload_success'))
+      page.value = 1
+      loadAll()
+    })
+    .catch(function (e) {
+      wizardBusy.value = false
+      wizardPct.value = 0
+      if (pushWizardError(e)) return
+      G.app.showToast((e && e.message) || tp('wizard.toast_upload_failed'))
+    })
+}
+
 // Issue #5515：按插件名深链。搜索契约先精确命中 name/display_name；
-// 命中后打开详情抽屉（凭据区在抽屉内），并清理 hash 参数避免刷新重复打开。
+// 命中后打开详情整页，并清理 hash 参数避免刷新重复打开。
 let deepLinkDone = false
 function normalizeDeepLinkName(raw) {
   if (raw === undefined || raw === null) return ''
@@ -1602,64 +2318,108 @@ onBeforeUnmount(function () {
 </script>
 
 <style scoped>
+
+/* 详情整页（与技能 skd-page 同构） */
+
+.pm-feat-ic {
+  width: 34px;
+  height: 34px;
+  border-radius: 10px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 16px;
+  color: #fff;
+  background: linear-gradient(135deg, var(--fg1, var(--scope-repo-1)), var(--fg2, var(--scope-repo-2)));
+  flex: none;
+}
+.rc .rn {
+  font-weight: 600;
+  font-size: 13.5px;
+}
+
+
+.pm-detail-page {
+  background: var(--bg);
+  padding: 20px 28px 80px;
+  text-align: left;
+}
+.pm-detail-page .pm-detail-back {
+  margin-bottom: 14px;
+  background: var(--c);
+  border: 1px solid var(--b);
+  border-radius: 8px;
+  padding: 6px 14px;
+  font-size: 12px;
+  color: var(--t2);
+  cursor: pointer;
+}
+.pm-detail-page .pm-detail-back:hover {
+  color: var(--a);
+  border-color: var(--a);
+}
+.pm-detail-inner {
+  background: var(--c);
+  border: 1px solid var(--b);
+  border-radius: 18px; /* 与 skd-card 同款圆角 */
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.06);
+  max-width: 960px;
+  overflow: hidden;
+}
+/* 详情头 banner 化（与技能 skd-head--banner 同构） */
+.pm-detail-inner .det-head {
+  padding: 24px 26px;
+  border-bottom: 1px solid var(--hairline);
+  background: var(--bg);
+}
+.pm-detail-inner .det-ico {
+  font-size: 40px;
+  line-height: 1;
+}
+.pm-detail-inner .det-name {
+  font-size: 22px;
+  font-weight: 700;
+}
+.pm-detail-inner .det > div:not(.det-head) {
+  padding: 18px 26px 22px;
+}
+.pm-detail-inner .det > div:not(.det-head):first-of-type {
+  padding-top: 22px;
+}
+
+
+.pm-top {
+  margin-bottom: 20px;
+  background: var(--c);
+  border: 1px solid var(--hairline);
+  border-radius: 18px;
+  padding: 24px;
+  text-align: center;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.04);
+}
+.pm-top .sm__seg {
+  margin-top: 0;
+}
+.pm-top .sm__intro {
+  padding: 14px 0 0;
+  font-size: 11px;
+  color: var(--t3);
+  line-height: 1.6;
+}
+.pm-top .sm__intro-b {
+  color: var(--a);
+  font-weight: 600;
+}
+.pm-top .sm__intro-line {
+  padding: 2px 0;
+}
+
 .pm {
   min-height: 100%;
 }
 
-/* ═══ 详情抽屉（右侧 overlay，自研：mask + 右缘面板 + 转场）═══ */
-.pm__drawer-mask {
-  position: fixed;
-  inset: 0;
-  background: rgba(0, 0, 0, 0.32);
-  z-index: 1000;
-}
-.pm__drawer {
-  position: absolute;
-  right: 0;
-  top: 0;
-  bottom: 0;
-  width: min(560px, 92vw);
-  background: var(--c);
-  border-left: 1px solid var(--b);
-  box-shadow: -12px 0 40px rgba(0, 0, 0, 0.18);
-  overflow-y: auto;
-  padding: 18px 22px 44px;
-  text-align: left;
-}
-.pm__drawer-close {
-  position: absolute;
-  top: 12px;
-  right: 14px;
-  width: 30px;
-  height: 30px;
-  border-radius: 50%;
-  border: 1px solid var(--b);
-  background: var(--bg);
-  color: var(--t2);
-  font-size: 13px;
-  cursor: pointer;
-  transition: all 0.15s;
-  z-index: 2;
-}
-.pm__drawer-close:hover {
-  color: var(--t);
-  border-color: var(--a);
-}
-.pm-drawer-enter-active,
-.pm-drawer-leave-active {
-  transition: opacity 0.2s ease;
-}
-.pm-drawer-enter-from,
-.pm-drawer-leave-to {
-  opacity: 0;
-}
-.pm-drawer-enter-active .pm__drawer,
-.pm-drawer-leave-active .pm__drawer {
-  transition: transform 0.22s ease;
-}
-.pm-drawer-enter-from .pm__drawer,
-.pm-drawer-leave-to .pm__drawer {
-  transform: translateX(28px);
+.pm-scope-subtab {
+  margin-bottom: 20px;
 }
 .pm__seg {
   margin-top: 0;
@@ -1705,6 +2465,110 @@ onBeforeUnmount(function () {
   color: var(--on-accent);
   background: var(--g-fill);
   border-color: var(--g-fill);
+}
+.pm__create-btn {
+  color: var(--a);
+  border-color: var(--a);
+}
+
+/* ═══ 创建向导（Issue #5518）：步骤条 + 预览编辑 + 命令勾选 ═══ */
+.pm__wsteps {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+.pm__wstep {
+  font-size: 11px;
+  color: var(--t2);
+  border: 1px solid var(--b);
+  border-radius: 999px;
+  padding: 2px 10px;
+}
+.pm__wstep.is-on {
+  color: var(--on-accent);
+  background: var(--a);
+  border-color: var(--a);
+}
+.pm__wstep-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.pm__whint {
+  font-size: 11px;
+  color: var(--t2);
+  line-height: 1.5;
+}
+.pm__wsum {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 12px;
+}
+.pm__wsum-ver {
+  color: var(--t2);
+}
+.pm__wcmds {
+  border: 1px solid var(--b);
+  border-radius: 10px;
+  padding: 8px 10px;
+}
+.pm__wcmds-title,
+.pm__wfiles-title,
+.pm__wwarn-title {
+  font-size: 12px;
+  font-weight: 600;
+  margin-bottom: 6px;
+}
+.pm__wcmds-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 200px;
+  overflow-y: auto;
+  margin-bottom: 6px;
+}
+.pm__wcmd {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+}
+.pm__wcmd-name {
+  font-family: var(--font-mono, monospace);
+}
+.pm__wcmd-desc {
+  color: var(--t2);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.pm__wfiles {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 11px;
+}
+.pm__wfile {
+  border: 1px solid var(--b);
+  border-radius: 6px;
+  padding: 1px 6px;
+  color: var(--t2);
+}
+.pm__wwarn {
+  border: 1px solid rgba(230, 160, 20, 0.35);
+  border-radius: 10px;
+  padding: 8px 10px;
+  background: rgba(230, 160, 20, 0.06);
+  font-size: 11px;
+}
+.pm__wwarn-item {
+  color: var(--t2);
+  line-height: 1.5;
 }
 .pm__norepo {
   padding: 12px;
@@ -1816,6 +2680,30 @@ onBeforeUnmount(function () {
   font-size: 12px;
   color: var(--t2);
   padding: 8px 0;
+}
+/* Issue #5463：捆绑技能分区行 */
+.pm__bundle-name {
+  flex: none;
+  font-size: 13px;
+  font-weight: 600;
+}
+.pm__bundle-id {
+  flex: none;
+  font-size: 11px;
+  color: var(--t2);
+}
+.pm__bundle-agent {
+  flex: none;
+  font-size: 10px;
+}
+.pm__bundle-src {
+  flex: none;
+  margin-left: auto;
+  font-size: 11px;
+  color: var(--t2);
+}
+.pm__bundle-src--pending {
+  opacity: 0.6;
 }
 .pm__credrow {
   display: flex;

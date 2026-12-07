@@ -2,7 +2,7 @@
 
 任务执行中的 Agent（携带 GRAPE_SESSION_TOKEN，session_token 作用域）调用：
 - POST /api/plugins/agent/report-missing：缺插件报告 + 建议安装项 → 统一确认单
-  队列（B3 契约 / #1089 plugin_install_requests，source=agent_report）；队列未
+  队列（B3 契约 / #1089 grape_t_plugin_install_requests，source=agent_report）；队列未
   就绪时降级回执 comment 通道文本，均不阻塞任务核心链路（200 返回）。
 - GET /api/plugins/agent/installed：查询当前可用插件能力清单（补装后同任务
   刷新，绕过 TTL 缓存反映最新物化状态）。
@@ -93,7 +93,8 @@ def report_missing(body: ReportMissingBody, user: dict = Depends(get_current_use
     repo_key, agent_type = _resolve_scope(user, body.repo_key, body.agent_type)
     required = [{"name": m.name, "reason": m.reason, "version": m.version}
                 for m in body.missing if (m.name or "").strip()]
-    installed = collect_plugin_capabilities(repo_key, runtime_id=body.runtime_id)
+    installed = collect_plugin_capabilities(
+        repo_key, runtime_id=body.runtime_id, user_id=str(user.get("id") or ""))
     report = build_missing_plugin_report(required, installed=installed, task_ref=body.task_ref)
     request = build_install_request(report, task_ref=body.task_ref)
     submit = submit_install_request(request, repo_key=repo_key, agent_type=agent_type,
@@ -129,7 +130,9 @@ def installed_plugins(repo_key: str = "", runtime_id: int = 0, scene_id: str = "
     repo_key, _agent_type = _resolve_scope(user, repo_key)
     # 同任务恢复刷新：绕过 TTL 缓存，读最新物化状态
     invalidate_plugin_cache()
-    plugins = collect_plugin_capabilities(repo_key, runtime_id=runtime_id, scene_id=scene_id)
+    plugins = collect_plugin_capabilities(
+        repo_key, runtime_id=runtime_id, scene_id=scene_id,
+        user_id=str(user.get("id") or ""))
     return {"repo_key": repo_key, "plugins": plugins, "count": len(plugins)}
 
 

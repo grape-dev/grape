@@ -171,6 +171,9 @@ CREATE TABLE IF NOT EXISTS agent_runtimes (
     scope TEXT DEFAULT 'global',
     owner_id TEXT DEFAULT '',
     local_skills TEXT DEFAULT '[]',
+    -- Issue #1089 挂点④ / #5490：控制台声明的期望插件（JSON 数组），可编辑写入；
+    -- 与角色标签种子默认在详情/注册响应合并下发（resolver.desired_plugins_for_tags）。
+    desired_plugins TEXT DEFAULT '[]',
     pending_skill_scan INTEGER DEFAULT 0,
     skill_scan_result TEXT DEFAULT '',
     agent_tags TEXT DEFAULT '[]',
@@ -215,7 +218,7 @@ CREATE TABLE IF NOT EXISTS agent_runtimes (
     -- 老库由迁移 202611180002 补列；这里让新库建表即带。
     runtime_type VARCHAR(32) NOT NULL DEFAULT 'local',  -- 引擎类型 local/sandbox（与既有 engine_type 并存）
     runtime_info TEXT,                                  -- 云沙箱路由 JSON（template_id 等）；本机引擎为空 → bwrap
-    -- Issue #4814 B：max_concurrent 的派生来源（老库由迁移 202611280006 补列，新库建表即带）
+    -- Issue #4814 B：max_concurrent 的派生来源（老库由迁移 202612040005 补列，新库建表即带）
     max_concurrent_source TEXT DEFAULT '',              -- manual=人工设置 / derived=provider 派生 / ''=历史未标记
     max_concurrent_base INTEGER DEFAULT 0,              -- 派生前基线（provider 扩容后按 min(base, max_sandboxes) 回弹）
     updated_at TEXT DEFAULT (datetime('now')),
@@ -812,6 +815,36 @@ CREATE TABLE IF NOT EXISTS grape_t_event_agent_logs_backup (
     PRIMARY KEY (event_seq)
 )
 """
+
+# Issue #5490：缺件插件请求的统一确认队列（B3 契约 / #1089 挂点）。
+# `plugin_negotiation._enqueue_unified_queue` 已 INSERT，此前 schema 无该表 →
+# 每次入队异常被吞成 comment 通道降级。列形态与既有测试/INSERT 逐字对齐；
+# 归属 runtime 域（queue 由 runtime 侧 owner_db("runtime") 读写）。
+_GRAPE_T_PLUGIN_INSTALL_REQUESTS_DDL = """
+CREATE TABLE IF NOT EXISTS grape_t_plugin_install_requests (
+    id          TEXT PRIMARY KEY,
+    plugin_name TEXT NOT NULL,
+    version     TEXT DEFAULT '',
+    source      TEXT DEFAULT 'skill_ref',
+    runtime_id  INTEGER DEFAULT 0,
+    repo_key    TEXT DEFAULT '',
+    agent_type  TEXT DEFAULT '',
+    status      TEXT DEFAULT 'queued',
+    created_at  TEXT DEFAULT (datetime('now')),
+    updated_at  TEXT DEFAULT (datetime('now'))
+)
+"""
+
+# A7（PR #2871）：队列读侧按 runtime_id / repo_key 过滤、ORDER BY id DESC——补查询
+# 索引。双后端列定义同 _WEBHOOK_INBOX_INDEXES 范式（MySQL：无 IF NOT EXISTS、TEXT
+# 列必须给前缀长度；SQLite：支持 IF NOT EXISTS、不支持前缀长度），由迁移 ensure 侧
+# 按后端择一执行，任一后端静默跳过都会让索引治理单边生效。
+_PLUGIN_INSTALL_REQUESTS_INDEXES = (
+    ("grape_t_plugin_install_requests", "idx_plugin_install_requests_runtime",
+     "(runtime_id)", "(runtime_id)"),
+    ("grape_t_plugin_install_requests", "idx_plugin_install_requests_repo",
+     "(repo_key(255))", "(repo_key)"),
+)
 
 # Issue #6102：pulls create 携带 auto_close_issues=true 时「合入后自动关闭」登记表。
 # 创建阶段只登记待关闭（status=pending），由 pull_request_merged 事件原子认领并关闭；

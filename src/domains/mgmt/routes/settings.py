@@ -2,6 +2,8 @@
 
 import json
 
+import re
+
 import threading
 
 import time
@@ -23,7 +25,7 @@ from src.api.deps import (require_no_session_token, require_org_member,
                           require_settings_runtime_owner_or_admin,
                           resolve_user_org_role, user_can_edit_runtime_tags)
 
-from src.kernel.config import log
+from src.kernel.config import env_int, log
 
 _GLOBAL_CRED_DENIED = None  # I11: 惰性计数器（首次拒绝时安装；I20: 安装与 inc 持锁原子）
 _GLOBAL_CRED_LOCK = __import__("threading").Lock()
@@ -2156,21 +2158,25 @@ def user_db_get_backend_agents_alias():
     from src.domains.mgmt.user import db as user_db
     return user_db.get_backend_agents()
 
-def _runtime_desired_plugins(rt: dict) -> list[str]:
-    """引擎详情下发 desired_plugins（Issue #3169 P2，Spec 四.4）。
+def _runtime_seed_desired_plugins(rt: dict) -> list[str]:
+    """角色标签 → Agent 类型种子期望（Issue #5490：种子与控制台声明分源下发）。
 
-    口径与后端 derive_plugin_health 同源：角色标签 → Agent 类型种子默认
-    （resolver.desired_plugins_for_tags）∪ 控制台远程安装期望
-    （agent_runtimes.desired_plugins，挂点④）。前端直接消费本字段，
-    不再自行按 agent-defaults 重算，避免漏掉控制台来源而多报 missing。
+    种子来自 agent-defaults，不受控制台写入影响；前端据此把种子 pill 标为
+    不可移除，避免「移除后详情 GET 又并回」的复活假象。
     """
-    from src.domains.mgmt.plugins.resolver import (
-        desired_plugins_for_tags, normalize_plugin_names)
-    out: set[str] = set()
+    from src.domains.mgmt.plugins.resolver import desired_plugins_for_tags
     try:
-        out.update(desired_plugins_for_tags(rt.get("agent_tags") or []))
+        return desired_plugins_for_tags(rt.get("agent_tags") or [])
     except Exception:
-        pass
+        return []
+
+
+def _runtime_console_desired_plugins(rt: dict) -> list[str]:
+    """控制台声明的期望插件（agent_runtimes.desired_plugins，挂点④）。
+
+    PUT desired-plugins 的整体覆盖口径；仅为控制台列，不含角色标签种子。
+    """
+    from src.domains.mgmt.plugins.resolver import normalize_plugin_names
     try:
         from src.kernel.session_manager import db, db_lock
         with db_lock:
@@ -2179,10 +2185,24 @@ def _runtime_desired_plugins(rt: dict) -> list[str]:
                 (rt.get("id"),)).fetchone()
         if row and row[0]:
             data = json.loads(row[0])
-            out.update(normalize_plugin_names(
-                [(p.get("name") if isinstance(p, dict) else p) for p in data]))
+            return normalize_plugin_names(
+                [(p.get("name") if isinstance(p, dict) else p) for p in data])
     except Exception:
         pass
+    return []
+
+
+def _runtime_desired_plugins(rt: dict) -> list[str]:
+    """引擎详情下发 desired_plugins（Issue #3169 P2，Spec 四.4）。
+
+    口径与后端 derive_plugin_health 同源：角色标签种子默认
+    （resolver.desired_plugins_for_tags）∪ 控制台远程安装期望
+    （agent_runtimes.desired_plugins，挂点④）。前端直接消费本字段，
+    不再自行按 agent-defaults 重算，避免漏掉控制台来源而多报 missing。
+    Issue #5490：详情同时下发种子/控制台两个来源，前端可区分不可移除的种子。
+    """
+    out = set(_runtime_seed_desired_plugins(rt))
+    out.update(_runtime_console_desired_plugins(rt))
     return sorted(out)
 
 
@@ -2198,9 +2218,72 @@ def get_agent_runtime_detail(rid: int, user: dict = Depends(require_org_member_o
     result = get_agent_runtimes(user=user, page=1, page_size=0, scope="", repo=repo)
     for rt in result.get("runtimes", []):
         if rt.get("id") == rid:
+            rt["desired_plugins_seed"] = _runtime_seed_desired_plugins(rt)
+            rt["desired_plugins_console"] = _runtime_console_desired_plugins(rt)
             rt["desired_plugins"] = _runtime_desired_plugins(rt)
             return rt
     raise HTTPException(status_code=404, detail={"code": 404, "message": "引擎不存在或不可见"})
+
+
+# Issue #5490：期望插件名白名单（小写字母/数字/连字符，可选 @owner/ 命名空间）。
+# 与 registry 的插件名规则同族；只校验形态，不要求在架（缺件插件正是需要落队安装的对象）。
+_DESIRED_PLUGIN_NAME_RE = re.compile(
+    r"^(@[a-z0-9][a-z0-9-]*/)?[a-z0-9][a-z0-9-]*$")
+#: 期望插件清单长度上限（B2 数值证据门 · PR #2871 Critical-1）：
+#: `<undecided: 需控制台实测最大清单长度 / #5490 规格补充定值>`——
+#: contracts/plugin.schema.json 的 maxItems（adapters=16 / commands=128）均为
+#: **单包 manifest 字段**，不含「每引擎期望插件数」语义，不得挪用；Issue #5490
+#: 规格正文未定值。默认 100 系工程临时上限（仅防清单无限增长），已登记
+#: PR #2871 待决策清单；定值前可用 DESIRED_PLUGIN_MAX 收紧/放宽
+#: （env_int 受控解析：非法/越界回退默认并告警，不阻塞路由导入）。
+_DESIRED_PLUGIN_MAX = env_int(
+    "DESIRED_PLUGIN_MAX", 100,
+    why="每引擎期望插件清单长度上限（B2 待定值：临时工程上限，见 PR #2871 待决策清单）")
+
+
+class AgentRuntimeDesiredPluginsBody(BaseModel):
+    plugins: list[str] = []
+
+
+def _normalize_desired_plugin_names(names) -> list[str]:
+    """整体覆盖前的名称白名单校验（规范化去重 + 形态校验 + 数量上限）。"""
+    from src.domains.mgmt.plugins.resolver import normalize_plugin_names
+    norm = normalize_plugin_names(names)
+    bad = [n for n in norm if not _DESIRED_PLUGIN_NAME_RE.match(n)]
+    if bad:
+        raise HTTPException(status_code=400, detail={
+            "code": 400, "message": f"插件名不合法: {', '.join(bad)}"})
+    if len(norm) > _DESIRED_PLUGIN_MAX:
+        raise HTTPException(status_code=400, detail={
+            "code": 400, "message": f"期望插件数量超过上限 {_DESIRED_PLUGIN_MAX}"})
+    return norm
+
+
+@router.put("/agent-runtimes/{rid}/desired-plugins",
+            operation_id="settings_agent_runtime_desired_plugins_put",
+            summary="Overwrite agent runtime desired plugins",
+            description=("Issue #5490: console-editable desired plugin declaration. Overwrites "
+                         "agent_runtimes.desired_plugins (full snapshot, not incremental); names "
+                         "are normalized + whitelisted. Visibility reuses the runtime detail "
+                         "filter (invisible/missing ids return 404). Only the declaration is "
+                         "written — installed/disabled facts stay in grape_t_plugin_registry."))
+def put_agent_runtime_desired_plugins(rid: int, body: AgentRuntimeDesiredPluginsBody,
+                                     user: dict = Depends(require_org_member_or_platform_admin),
+                                     repo: str = ""):
+    """写入引擎期望插件（整体覆盖，幂等；Issue #5490）。"""
+    names = _normalize_desired_plugin_names(body.plugins)
+    result = get_agent_runtimes(user=user, page=1, page_size=0, scope="", repo=repo)
+    if not any(rt.get("id") == rid for rt in result.get("runtimes", [])):
+        raise HTTPException(status_code=404, detail={"code": 404, "message": "引擎不存在或不可见"})
+    try:
+        _rt.set_desired_plugins(int(rid), names)
+    except Exception as _we:
+        log.warning(f"desired-plugins write failed runtime={rid}: {_we}")
+        raise HTTPException(status_code=500, detail={
+            "code": 500, "message": "期望插件写入失败，请稍后重试"}) from _we
+    _audit_engine_tag_change("desired_plugins_set", int(rid), "", user,
+                             plugins=list(names))
+    return {"runtime_id": rid, "desired_plugins": names}
 
 @router.post("/agent-runtimes/{rid}/health-reset", operation_id="settings_agent_runtime_health_reset", summary="Reset runtime health score", description="Resets a single runtime engine's health score (Issue #394). Writes agent_runtimes.health_reset_at as the pardon point so the health-score window restarts from the reset moment; previously accumulated failures are pardoned. Only repo-scope (repo members) and personal-scope (owner) worker engines are resettable; global engines return 403. Invisible or missing ids return 404.")
 def reset_agent_runtime_health(rid: int, user: dict = Depends(require_org_member), repo: str = ""):

@@ -164,7 +164,7 @@
         <div class="dbv-advsec">
           <div class="dbv-advsec-t">{{ t('custom_config') }}</div>
           <div class="dbv-cflist">
-            <div v-for="(f, i) in advFields" :key="i" class="dbv-cfrow">
+            <div v-for="(f, i) in advPaged" :key="i" class="dbv-cfrow">
               <input
                 v-model="f.name"
                 class="dbv-cfkey"
@@ -175,21 +175,50 @@
                 v-model="f.value"
                 :type="f.show ? 'text' : 'password'"
                 class="dbv-cfval"
-                :placeholder="f.keepValue ? '********' : 'value'"
+                :placeholder="phHint(f)"
                 @input="onFieldInput(f)"
               />
               <button class="dbv-cfeye" @click="f.keepValue ? openReveal(f) : (f.show = !f.show)">
                 {{ f.show ? '🙈' : '👁' }}
               </button>
-              <button class="dbv-cfdel" @click="advFields.splice(i, 1)">×</button>
+              <button class="dbv-cfdel" @click="removeAdvField(f)">×</button>
             </div>
           </div>
-          <button
-            class="ap-btn dbv-addbtn-sm"
-            @click="advFields.push({ name: '', value: '', show: false })"
-          >
-            + {{ t('add_config') }}
-          </button>
+          <div class="dbv-cf-actions">
+            <button
+              class="ap-btn dbv-addbtn-sm"
+              @click="addAdvField({ name: '', value: '', show: false })"
+            >
+              + {{ t('add_config') }}
+            </button>
+            <div v-if="advFields.length > ADV_PAGE_SIZE" class="dbv-cf-pager">
+              <div class="dbv-pg-group">
+                <button
+                  class="dbv-pg-btn"
+                  :disabled="advPageSafe <= 1"
+                  :aria-label="t('prev_page')"
+                  @click="advPage = advPageSafe - 1"
+                >
+                  <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor"
+                       stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                    <polyline points="15 18 9 12 15 6" />
+                  </svg>
+                </button>
+                <span class="dbv-pg-info"><b>{{ advPageSafe }}</b> / {{ advPageCount }}</span>
+                <button
+                  class="dbv-pg-btn"
+                  :disabled="advPageSafe >= advPageCount"
+                  :aria-label="t('next_page')"
+                  @click="advPage = advPageSafe + 1"
+                >
+                  <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor"
+                       stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                    <polyline points="9 18 15 12 9 6" />
+                  </svg>
+                </button>
+              </div>
+            </div>          </div>
+
         </div>
         <div class="dbv-advsec dbv-advsep">
           <div class="dbv-advsec-t">{{ t('linked_repo_title') }}</div>
@@ -396,6 +425,48 @@
                     flowEditing ? t('agent_disabled') : 'none'
                   }}</span>
                 </div>
+                <!-- #3355 / #5461：节点插件行——编辑态可配置插件，标签 ✕ 直删 -->
+                <div class="ap-nd-plugbox">
+                  <div class="ap-nd-lbl">{{ t('label_plugins') }}</div>
+                  <template v-if="node.enabled !== false">
+                    <button
+                      v-if="flowEditing"
+                      type="button"
+                      class="ap-nd-engbtn dbv-skillbtn"
+                      :class="{ 'is-unset': !nodePlugins(node).length }"
+                      @click.stop="openPluginModal(node.id)"
+                    >
+                      <span class="dbv-skillbtn-t">{{
+                        nodePlugins(node).length
+                          ? t('dv2.plugin_configure_count', { count: nodePlugins(node).length })
+                          : t('dv2.plugin_configure')
+                      }}</span>
+                    </button>
+                    <div v-if="nodePlugins(node).length" class="ap-nd-plugtags">
+                      <span
+                        v-for="pn in nodePlugins(node)"
+                        :key="pn"
+                        class="ap-nd-plugtag"
+                        :class="{ 'is-pending': (node.plugin_pending || []).includes(pn) }"
+                        :title="pn"
+                        >🧩 {{ pluginLabel(pn) }}
+                        <span
+                          v-if="(node.plugin_pending || []).includes(pn)"
+                          class="ap-nd-plugpending"
+                          >{{ t('dv2.plugin_pending_badge') }}</span
+                        >
+                        <span
+                          v-if="flowEditing"
+                          class="ap-nd-plugdel"
+                          :title="t('dv2.plugin_remove')"
+                          @click.stop="removeNodePlugin(node, pn)"
+                          >✕</span
+                        ></span
+                      >
+                    </div>
+                  </template>
+                  <span v-else class="ap-nd-none">none</span>
+                </div>
                 <div class="ap-nd-engbox">
                   <div class="ap-nd-lbl">{{ t('label_engine') }}</div>
                   <template v-if="node.enabled !== false">
@@ -411,19 +482,6 @@
                     </button>
                   </template>
                   <span v-else class="ap-nd-none">none</span>
-                </div>
-                <!-- #3355：节点插件标签（display_name 展示，缺失回落 name） -->
-                <div v-if="nodePlugins(node).length" class="ap-nd-plugbox">
-                  <div class="ap-nd-lbl">{{ t('label_plugins') }}</div>
-                  <div class="ap-nd-plugtags">
-                    <span
-                      v-for="pn in nodePlugins(node)"
-                      :key="pn"
-                      class="ap-nd-plugtag"
-                      :title="pn"
-                      >🧩 {{ pluginLabel(pn) }}</span
-                    >
-                  </div>
                 </div>
               </div>
               <span v-if="i < (flowEditing ? editNodes : viewNodes).length - 1" class="ap-arr"
@@ -494,9 +552,14 @@
             <button class="ap-btn" @click="createNewBranch()">{{ t('create') }}</button>
           </div>
           <div class="dbv-advsec">
-            <div class="dbv-advsec-t">{{ t('custom_config') }}</div>
+            <div class="dbv-advsec-hd">
+              <div class="dbv-advsec-t">{{ t('custom_config') }}</div>
+            </div>
+            <div class="dbv-advsec-d">
+              {{ t('custom_config_hint') }}<a class="dbv-hint-link" @click="goCredentials">{{ t('custom_config_hint_entry') }}</a>{{ t('custom_config_hint_tail') }}
+            </div>
             <div class="dbv-cflist">
-              <div v-for="(f, i) in advFields" :key="i" class="dbv-cfrow">
+              <div v-for="(f, i) in advPaged" :key="i" class="dbv-cfrow">
                 <template v-if="!f.preset">
                   <input
                     v-model="f.name"
@@ -512,7 +575,7 @@
                   v-model="f.value"
                   :type="f.show ? 'text' : 'password'"
                   class="dbv-cfval"
-                  :placeholder="f.keepValue ? '********' : 'value'"
+                  :placeholder="phHint(f)"
                   @input="onFieldInput(f)"
                 />
                 <button class="dbv-cfeye" @click="f.keepValue ? openReveal(f) : (f.show = !f.show)">
@@ -532,17 +595,49 @@
                     />{{ sc }}
                   </label>
                 </span>
-                <button v-if="!f.preset" class="dbv-cfdel" @click="advFields.splice(i, 1)">
+                <button v-if="!f.preset" class="dbv-cfdel" @click="removeAdvField(f)">
                   ×
                 </button>
               </div>
             </div>
-            <button
-              class="ap-btn dbv-addbtn-sm"
-              @click="advFields.push({ name: '', value: '', show: false, scope: ['all'] })"
-            >
-              + {{ t('add_config') }}
-            </button>
+            <div class="dbv-cf-actions">
+              <button class="ap-btn dbv-detect-btn" :disabled="cfgDetecting" @click="detectConfigItems()">
+                {{ cfgDetecting ? t('ai_detect_busy') : t('ai_detect_config') }}
+              </button>
+              <button
+                class="ap-btn dbv-addbtn-sm"
+                @click="addAdvField({ name: '', value: '', show: false, scope: ['all'] })"
+              >
+                + {{ t('add_config') }}
+              </button>
+            <div v-if="advFields.length > ADV_PAGE_SIZE" class="dbv-cf-pager">
+                <div class="dbv-pg-group">
+                  <button
+                    class="dbv-pg-btn"
+                    :disabled="advPageSafe <= 1"
+                    :aria-label="t('prev_page')"
+                    @click="advPage = advPageSafe - 1"
+                  >
+                    <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor"
+                         stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                      <polyline points="15 18 9 12 15 6" />
+                    </svg>
+                  </button>
+                  <span class="dbv-pg-info"><b>{{ advPageSafe }}</b> / {{ advPageCount }}</span>
+                  <button
+                    class="dbv-pg-btn"
+                    :disabled="advPageSafe >= advPageCount"
+                    :aria-label="t('next_page')"
+                    @click="advPage = advPageSafe + 1"
+                  >
+                    <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor"
+                         stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                      <polyline points="9 18 15 12 9 6" />
+                    </svg>
+                  </button>
+                </div>
+              </div>            </div>
+
           </div>
           <div class="dbv-advsec dbv-advsep">
             <div class="dbv-advsec-t">{{ t('linked_repo_title') }}</div>
@@ -959,6 +1054,97 @@
           <button type="button" class="skm-cta" @click="confirmSkillPick()">
             {{ t('confirm') }}
           </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- ═══ Issue #5461：插件选择弹窗（对标技能弹窗：分组 + 搜索 + 确定才落草稿） ═══ -->
+    <div v-if="pluginPanel.open" class="rtv-modal-ov" @click.self="closePluginModal()">
+      <div class="dbv-skillmodal">
+        <div class="skm-head">
+          <div class="skm-kicker">{{ t('dv2.plugin_kicker') }}</div>
+          <h3 class="skm-title">{{ t('dv2.plugin_select_title') }}</h3>
+          <div class="skm-sub">
+            <span class="skm-agent">{{ agentLabel(pluginPanel.agentType) }}</span>
+            <span class="skm-dash">—</span>
+            <span class="skm-count">{{ pluginPanel.selected.length }}</span>
+            <span class="skm-unit">{{ t('dv2.plugin_unit') }}</span>
+          </div>
+        </div>
+        <div class="skm-search">
+          <input
+            v-model="pluginPanel.q"
+            class="skm-input"
+            :placeholder="t('dv2.plugin_search_placeholder')"
+          />
+          <span v-if="pluginPanel.q" class="skm-qclear" @click="pluginPanel.q = ''">✕</span>
+        </div>
+        <div class="skm-well">
+          <div class="skm-list">
+            <template v-if="pluginGroups.length">
+              <template v-for="g in pluginGroups" :key="g.key">
+                <div class="skm-group">
+                  <span class="skm-glabel">{{ g.label }}</span>
+                  <i class="skm-gline"></i>
+                  <span class="skm-gcount">{{ String(g.items.length).padStart(2, '0') }}</span>
+                </div>
+                <div v-if="g.key === 'user'" class="skm-risk">
+                  {{ t('dv2.plugin_user_risk') }}
+                </div>
+                <button
+                  v-for="(p, pi) in g.items"
+                  :key="pluginKeyOf(p)"
+                  type="button"
+                  class="skm-row"
+                  :class="{ on: pluginIsSelected(p) }"
+                  @click="togglePluginPick(p)"
+                >
+                  <span class="skm-num">{{ String(pi + 1).padStart(2, '0') }}</span>
+                  <span class="skm-body">
+                    <span class="skm-line1">
+                      <span class="skm-name">{{ p.display_name || p.plugin_name }}</span>
+                      <span
+                        v-if="p.display_name && p.display_name !== p.plugin_name"
+                        class="skm-alias"
+                        >{{ p.plugin_name }}</span
+                      >
+                      <span v-if="p.installed" class="skm-badge">{{
+                        t('dv2.plugin_installed_badge')
+                      }}</span>
+                      <span v-if="p.scope === 'user'" class="skm-badge">{{
+                        t('dv2.plugin_user_badge', { owner: p.owner_id || '-' })
+                      }}</span>
+                    </span>
+                    <span v-if="p.description" class="skm-desc">{{ p.description }}</span>
+                  </span>
+                  <span class="skm-tick"></span>
+                </button>
+              </template>
+            </template>
+            <div v-else class="skm-empty">{{ t('dv2.plugin_no_match') }}</div>
+          </div>
+        </div>
+        <div class="skm-foot">
+          <button type="button" class="skm-ghost" @click="closePluginModal()">
+            {{ t('cancel') }}
+          </button>
+          <button type="button" class="skm-cta" @click="confirmPluginPick()">
+            {{ t('confirm') }}
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 个人插件绑定二次确认（Issue #5461） -->
+    <div v-if="pluginConfirm.open" class="rtv-modal-ov" @click.self="cancelPersonalPlugin()">
+      <div class="dbv-copymodal">
+        <h3>{{ t('dv2.plugin_user_confirm_title') }}</h3>
+        <p class="dbv-copy-hint">
+          {{ t('dv2.plugin_user_confirm_hint', { names: pluginConfirm.names }) }}
+        </p>
+        <div class="dbv-copy-btns">
+          <button class="ap-btn" @click="cancelPersonalPlugin()">{{ t('cancel') }}</button>
+          <button class="ap-btn" @click="confirmPersonalPlugin()">{{ t('confirm') }}</button>
         </div>
       </div>
     </div>
@@ -1653,6 +1839,24 @@ function onBranchMenuOpen() {
   if (!branches.value.length && !branchesLoading.value) retryBranches()
 }
 const advFields = ref([])
+const cfgDetecting = ref(false)
+// 自定义配置项分页：每页 10 条，翻页放右下角
+// 每页 10 条：与配置项卡片高度匹配，超过一屏半即分页（产品定稿值）
+const ADV_PAGE_SIZE = 10
+const advPage = ref(1)
+const advPageCount = computed(() => Math.max(1, Math.ceil((advFields.value.length || 0) / ADV_PAGE_SIZE)))
+const advPageSafe = computed(() => Math.min(Math.max(1, advPage.value), advPageCount.value))
+const advStart = computed(() => (advPageSafe.value - 1) * ADV_PAGE_SIZE)
+const advPaged = computed(() => advFields.value.slice(advStart.value, advStart.value + ADV_PAGE_SIZE))
+function addAdvField(row) {
+  advFields.value.push(row)
+  advPage.value = advPageCount.value
+}
+function removeAdvField(f) {
+  const i = advFields.value.indexOf(f)
+  if (i >= 0) advFields.value.splice(i, 1)
+  if (advPage.value > advPageCount.value) advPage.value = advPageCount.value
+}
 const linkedRepos = ref([])
 const linkedRepoOptions = ref([])
 // Issue #3943 复审：区分「选项已就绪但仓库确认未托管」与「选项尚未加载」，
@@ -1727,6 +1931,49 @@ function skillIsSelected(s) {
     (skillPanel.nameCounts[s.skill_name] || 0) === 1
   )
 }
+// ═══ Issue #5461：场景节点插件选择弹窗 ═══
+const pluginPanel = reactive({
+  open: false,
+  agentType: '',
+  q: '',
+  plugins: [],
+  selected: [],
+})
+const pluginPickCache = {}
+const pluginConfirm = reactive({ open: false, names: '' })
+function pluginKeyOf(p) {
+  return (p.scope || 'official') + ':' + p.plugin_name
+}
+function pluginKeyName(key) {
+  const sep = (key || '').indexOf(':')
+  return sep >= 0 ? key.slice(sep + 1) : (key || '')
+}
+function pluginIsSelected(p) {
+  return pluginPanel.selected.includes(pluginKeyOf(p))
+}
+const pluginGroups = computed(() => {
+  const q = pluginPanel.q.toLowerCase().trim()
+  const list = q
+    ? pluginPanel.plugins.filter((p) =>
+        [p.plugin_name, p.display_name, p.description].join(' ').toLowerCase().includes(q)
+      )
+    : pluginPanel.plugins.slice()
+  const groups = [
+    { key: 'installed', label: t('dv2.plugin_installed') },
+    { key: 'official', label: t('dv2.plugin_official') },
+    { key: 'repo', label: t('dv2.plugin_repo') },
+    { key: 'user', label: t('dv2.plugin_user') },
+  ]
+  return groups
+    .map(function (g) {
+      return {
+        key: g.key,
+        label: g.label,
+        items: list.filter((p) => (p.scope || 'official') === g.key),
+      }
+    })
+    .filter((g) => g.items.length)
+})
 // 引擎弹窗
 // 两模式弹窗同尺寸几何在 CSS .dbv-engmodal（640×min(90vh,760)），切换只换内容不跳尺寸
 const engineModal = reactive({
@@ -2083,7 +2330,9 @@ const selSummaryStyle = computed(function () {
   const hitCount = preview.filter(function (p) { return p.hit }).length
   const offCount = preview.filter(function (p) { return !p.hit && (p.reason === 'offline' || p.reason === 'stale') }).length
   return {
-    color: hitCount ? '#15803d' : offCount ? '#b45309' : '#d32f2f',
+    // D2（PR #3058）：语义色走主题令牌（成功/警告/危险），深浅主题各自映射
+    color: hitCount ? 'var(--chart-success, #15803d)'
+      : offCount ? 'var(--chart-warn, #b45309)' : 'var(--c-danger, #d32f2f)',
   }
 })
 function closeEngineModal() {
@@ -2161,6 +2410,20 @@ function t(key, vars) {
     branches_load_failed: '分支列表加载失败',
     branch_match_count: '命中 {n} / {total} 个分支',
     custom_config: '自定义配置',
+    custom_config_hint:
+      '若该场景含有自定义配置，运行前请先补齐对应配置项。用户设置支持配置全局华为云 AK/SK，',
+    custom_config_hint_entry: '去通用设置 / 仓库凭据',
+    custom_config_hint_tail: '；如果已经配置，可以无需在这里填写 AK/SK。',
+    ai_detect_config: '配置项智能识别',
+    ai_detect_busy: '识别中…',
+    ai_detect_none: '未识别到需要新增的配置项',
+    ai_detect_exists: '已存在同名配置项，无需重复添加',
+    prev_page: '上一页',
+    next_page: '下一页',
+    please_fill: '请填入：',
+    value_suffix: '的值',
+    config_value: '配置值',
+    ai_detect_done: '已新增 %s 个配置项',
     add_config: '添加配置项',
     label_skill: '技能',
     label_plugins: '插件',
@@ -2331,6 +2594,178 @@ const detailUserSkillBadge = computed(() => {
   if (!owners.length) return ''
   return t('dv2.skill_user_badge', { owner: owners.join(', ') })
 })
+// 配置项智能识别：读取场景各节点技能的 SKILL.md，提取自定义变量（{{VAR}} / ${VAR} / 环境变量表），
+// 按节点对应的 agent 生成配置行（值留空，作用域=该 agent），已存在的同名配置跳过。
+async function detectConfigItems() {
+  if (cfgDetecting.value) return
+  var sceneId = (detail.value && detail.value.id) || ''
+  var repo = dashOwner.value && dashName.value ? dashOwner.value + '/' + dashName.value : ''
+  if (!sceneId) {
+    detectConfigItemsLocal()
+    return
+  }
+  var existing = {}
+  ;(advFields.value || []).forEach(function (f) {
+    if (f && f.name) existing[String(f.name).toUpperCase()] = true
+  })
+  cfgDetecting.value = true
+  try {
+    var lang = encodeURIComponent((G.I18N && G.I18N.getLang && G.I18N.getLang()) || 'zh')
+    var detectBase = '/scenes/' + encodeURIComponent(sceneId) + '/custom-env/detect?repo=' +
+      encodeURIComponent(repo) + '&lang=' + lang
+    var start = await G.API.post(detectBase)
+    var jobId = start && start.job_id
+    if (!jobId) throw new Error('detect job not started')
+    var r = null
+    for (var tick = 0; tick < 120; tick++) {
+      await new Promise(function (res) { setTimeout(res, 1200) })
+      var st = await G.API.get('/scenes/' + encodeURIComponent(sceneId) +
+        '/custom-env/detect/jobs/' + encodeURIComponent(jobId) + '?repo=' + encodeURIComponent(repo))
+      if (st && st.status === 'done') { r = st; break }
+      if (st && st.status === 'error') throw new Error(st.error || 'detect failed')
+    }
+    if (!r) throw new Error('detect timeout')
+    var items = (r && r.items) || []
+    var added = 0
+    items.forEach(function (it) {
+      var key = String(it.name || '').toUpperCase()
+      if (!key || existing[key]) return
+      existing[key] = true
+      advFields.value.push({
+        name: it.name,
+        value: '',
+        show: false,
+        keepValue: false,
+        preset: false,
+        hint: it.fill || '',
+        example: it.example || '',
+        scope: it.scope && it.scope.length ? it.scope : ['all'],
+      })
+      added++
+    })
+    if (added) {
+      G.app.showToast((t('ai_detect_done') || '已新增 %s 个配置项').replace('%s', String(added)))
+    } else if (items.length) {
+      G.app.showToast(t('ai_detect_exists') || '已存在同名配置项，无需重复添加')
+    } else {
+      G.app.showToast(t('ai_detect_none'))
+    }
+  } catch (e) {
+    cfgDetecting.value = false
+    detectConfigItemsLocal()   // 后端不可用：回退本地正则
+    return
+  }
+  cfgDetecting.value = false
+}
+
+function goCredentials() {
+  try {
+    if (G && G.app && typeof G.app.nav === 'function') {
+      G.app.nav('account', 'credentials')
+      return
+    }
+  } catch (e) { /* ignore */ }
+  window.location.hash = '#account-credentials'
+}
+
+function detectConfigItemsLocal() {
+  if (cfgDetecting.value) return
+  var nodes = flowEditing.value ? editNodes.value : viewNodes.value
+  var ids = (nodes || [])
+    .map(function (n) { return { id: n.id, skill_id: n.skill_id || 0, skill: n.skill || '' } })
+    .filter(function (n) { return n.skill_id })
+  if (!ids.length) {
+    G.app.showToast(t('ai_detect_none'))
+    return
+  }
+  cfgDetecting.value = true
+  var found = {}
+  var existing = {}
+  ;(advFields.value || []).forEach(function (f) {
+    if (f && f.name) existing[String(f.name).toUpperCase()] = true
+  })
+  var platformSkip = /^(PATH|HOME|USER|SHELL|PWD|LANG|TZ|TMPDIR|HTTP_PROXY|HTTPS_PROXY|NO_PROXY|REPO_[A-Z_]+|ISSUE_NUMBER|PR_NUMBER|ACCOUNT|AGENT_NAME|BOT_USERNAME|CODEOWNERS|WORK_BRANCH|HUAWEICLOUD_SDK_[A-Z]+|DEVOPS_[A-Z_]+|GRAPE_[A-Z_]+)$/
+  function collect(text, agent) {
+    if (!text) return
+    var descMap = {}
+    // 环境变量表：| `NAME` | 说明 | 用法 |
+    var rowRe = /\|\s*`?([A-Z][A-Z0-9_]{2,})`?\s*\|\s*([^|\n]{2,80}?)\s*\|/g
+    var rm
+    while ((rm = rowRe.exec(text)) !== null) {
+      var dn = rm[1]
+      var dd = String(rm[2]).replace(/`/g, '').replace(/\*\*/g, '').trim()
+      if (dn && dd && !descMap[dn]) descMap[dn] = dd
+    }
+    // 未命中的变量：用所在小节的标题作为说明（比空着强，且不编造内容）
+    var sectionByLine = []
+    var curSec = ''
+    var sline = text.split('\n')
+    for (var si = 0; si < sline.length; si++) {
+      var hm = /^#{2,4}\s+(.+?)\s*$/.exec(sline[si])
+      if (hm) curSec = hm[1].replace(/^#+\s*/, '').replace(/^[0-9.]+\s*/, '').trim()
+      sectionByLine.push(curSec)
+    }
+    // 赋值行：取上方最近注释作说明
+    var dlines = text.split('\n')
+    for (var li = 0; li < dlines.length; li++) {
+      var am = /^\s*(?:export\s+)?([A-Z][A-Z0-9_]{2,})=/.exec(dlines[li])
+      if (!am || descMap[am[1]]) continue
+      var secHint = sectionByLine[li] || ''
+      for (var k = li - 1; k >= Math.max(0, li - 3); k--) {
+        var cm = /^\s*#\s*(.+?)\s*$/.exec(dlines[k])
+        if (cm && cm[1] && !/^(set|export|if|fi|then|else|done)$/.test(cm[1])) {
+          descMap[am[1]] = cm[1].replace(/^#+\s*/, '').replace(/^[0-9.]+\s*/, '').slice(0, 60)
+          break
+        }
+      }
+      if (!descMap[am[1]] && secHint && !/^[#\s]/.test(secHint)) descMap[am[1]] = secHint.slice(0, 40)
+    }
+    var re = /\{\{\s*([A-Z][A-Z0-9_]{2,})\s*\}\}|\$\{([A-Z][A-Z0-9_]{2,})\}|\$([A-Z][A-Z0-9_]{2,})\b/g
+    var m
+    while ((m = re.exec(text)) !== null) {
+      var name = m[1] || m[2] || m[3]
+      if (!name || platformSkip.test(name)) continue
+      if (existing[name.toUpperCase()] || found[name.toUpperCase()]) continue
+      found[name.toUpperCase()] = { name: name, agent: agent, hint: descMap[name] || '' }
+    }
+    // 环境变量表 / 赋值行：| `NAME` | ... 或 NAME=...
+    var lineRe = /(?:^|\n)\s*(?:\|\s*`?([A-Z][A-Z0-9_]{2,})`?\s*\||(?:export\s+)?([A-Z][A-Z0-9_]{2,})=)/g
+    var lm
+    while ((lm = lineRe.exec(text)) !== null) {
+      var n2 = lm[1] || lm[2]
+      if (!n2 || platformSkip.test(n2) || n2.indexOf('GRAPE_') === 0) continue
+      if (existing[n2.toUpperCase()] || found[n2.toUpperCase()]) continue
+      found[n2.toUpperCase()] = { name: n2, agent: agent, hint: descMap[n2] || '' }
+    }
+  }
+  var jobs = ids.map(function (n) {
+    return G.API.get('/skills/by-id/' + encodeURIComponent(n.skill_id))
+      .then(function (d) { collect(d && d.content, n.id) })
+      .catch(function () {})
+  })
+  Promise.all(jobs).then(function () {
+    var list = Object.keys(found).map(function (k) { return found[k] })
+    if (!list.length) {
+      G.app.showToast(t('ai_detect_none'))
+      return
+    }
+    list.forEach(function (it) {
+      advFields.value.push({
+        name: it.name,
+        value: '',
+        show: false,
+        keepValue: false,
+        preset: false,
+        hint: it.hint || '',
+        scope: it.agent ? [it.agent] : ['all'],
+      })
+    })
+    G.app.showToast((t('ai_detect_done') || '已新增 %s 个配置项').replace('%s', String(list.length)))
+  }).finally(function () {
+    cfgDetecting.value = false
+  })
+}
+
 function nameError(name) {
   if (!name) return ''
   const fn = G.window._cfNameError
@@ -2374,6 +2809,13 @@ function onScopeToggle(f, sc) {
   }
 }
 // Issue #885: 用户改动密钥输入框 → 取消 keep_value 占位语义
+function phHint(f) {
+  if (!f) return ''
+  if (f.keepValue) return '********'
+  var h = String(f.hint || '').trim()
+  if (!h) h = f.name ? (f.name + ' ' + t('value_suffix')) : t('config_value')
+  return h.indexOf(t('please_fill')) === 0 ? h : t('please_fill') + h
+}
 function onFieldInput(f) {
   f.keepValue = false
 }
@@ -2953,6 +3395,8 @@ function serializeNodes(nodes) {
       enabled: n.enabled,
       engine_runtime_ids: n.engine_runtime_ids,
       plugins: n.plugins || [],
+      plugin_pending: n.plugin_pending || [],
+      plugin_user_confirmed: n.plugin_user_confirmed || [],
       // Issue #1208：草稿全量透传三模式字段（uids/selector），引擎选择确认后 F5 不丢
       engine_runtime_uids: n.engine_runtime_uids || [],
       engine_selector: n.engine_selector || {},
@@ -2975,6 +3419,8 @@ function applyDraftNodes(draft) {
       en.skill_owner = dn.skill_owner || ''
       en.engine_runtime_ids = dn.engine_runtime_ids || []
       en.plugins = dn.plugins || []
+      en.plugin_pending = dn.plugin_pending || []
+      en.plugin_user_confirmed = dn.plugin_user_confirmed || []
       en.engine_runtime_uids = dn.engine_runtime_uids || []
       en.engine_selector = dn.engine_selector || {}
       en.engine_priorities = dn.engine_priorities || {}
@@ -3197,6 +3643,8 @@ function buildNodesPayload(nodes) {
       skip: n.skip || [],
       enabled: true,
       plugins: n.plugins || [],
+      plugin_pending: n.plugin_pending || [],
+      plugin_user_confirmed: n.plugin_user_confirmed || [],
       // uids 与 selector 互斥随 node 全量透传；已绑 ids 且全部有 uid 时按 D11 输出 uids 清 ids
       engine_runtime_ids: (n.engine_runtime_uids || []).length ? [] : (n.engine_runtime_ids || []),
       engine_runtime_uids: n.engine_runtime_uids || [],
@@ -3497,6 +3945,160 @@ function closeSkillModal() {
   skillPanel.open = false
 }
 
+function closePluginModal() {
+  pluginPanel.open = false
+}
+function openPluginModal(agentType) {
+  pluginPanel.agentType = agentType
+  pluginPanel.selected = []
+  pluginPanel.q = ''
+  pluginPanel.plugins = []
+  pluginPanel.open = true
+  const repo = currentRepo()
+  const repoParam =
+    '?page_size=100' + (repo && repo.fullName ? '&repo=' + encodeURIComponent(repo.fullName) : '')
+  API()
+    .get('/scenes/plugins/' + agentType + repoParam)
+    .then(function (r) {
+      pluginPanel.plugins = r.plugins || []
+      pluginPanel.plugins.forEach(function (p) {
+        pluginPickCache[pluginKeyOf(p)] = {
+          name: p.plugin_name,
+          display: p.display_name || p.plugin_name,
+          scope: p.scope || 'official',
+          owner: p.owner_id || '',
+          installed: !!p.installed,
+        }
+      })
+      applyPluginNames(pluginPanel.plugins)
+      _restorePluginSelection(agentType)
+    })
+    .catch(function () {
+      pluginPanel.plugins = []
+      _restorePluginSelection(agentType)
+      app().showToast(t('dv2.plugin_load_failed') || '插件列表加载失败')
+    })
+}
+function _restorePluginSelection(agentType) {
+  const node = editNodes.value.find((n) => n.id === agentType)
+  const names = (node && node.plugins) || []
+  const confirmed = (node && node.plugin_user_confirmed) || []
+  const selected = []
+  names.forEach(function (name) {
+    const matches = pluginPanel.plugins.filter(function (p) {
+      return p.plugin_name === name
+    })
+    if (!matches.length) {
+      const pendingKey = 'pending:' + name
+      if (!selected.includes(pendingKey)) selected.push(pendingKey)
+      return
+    }
+    let pick = null
+    if (confirmed.includes(name)) {
+      pick = matches.find(function (p) { return p.scope === 'user' }) || null
+    }
+    if (!pick) {
+      pick = matches.find(function (p) { return p.scope !== 'user' }) || matches[0]
+    }
+    const key = pluginKeyOf(pick)
+    if (!selected.includes(key)) selected.push(key)
+  })
+  pluginPanel.selected = selected
+}
+function togglePluginPick(p) {
+  const key = pluginKeyOf(p)
+  const idx = pluginPanel.selected.indexOf(key)
+  if (idx >= 0) pluginPanel.selected.splice(idx, 1)
+  else pluginPanel.selected.push(key)
+}
+function _selectedUserPlugins() {
+  const node = editNodes.value.find((n) => n.id === pluginPanel.agentType)
+  const confirmed = (node && node.plugin_user_confirmed) || []
+  const out = []
+  pluginPanel.selected.forEach(function (key) {
+    const entry = pluginPickCache[key]
+    if (!entry || entry.scope !== 'user') return
+    if (confirmed.includes(entry.name)) return
+    if (!out.includes(entry.name)) out.push(entry.name)
+  })
+  return out
+}
+function confirmPluginPick() {
+  const needConfirm = _selectedUserPlugins()
+  if (needConfirm.length) {
+    pluginConfirm.open = true
+    pluginConfirm.names = needConfirm.join('、')
+    return
+  }
+  applyPluginPick([])
+}
+function cancelPersonalPlugin() {
+  pluginConfirm.open = false
+  pluginConfirm.names = ''
+}
+function confirmPersonalPlugin() {
+  const needConfirm = _selectedUserPlugins()
+  pluginConfirm.open = false
+  applyPluginPick(needConfirm)
+}
+function applyPluginPick(userNames) {
+  const node = editNodes.value.find((n) => n.id === pluginPanel.agentType)
+  if (node) {
+    const names = []
+    pluginPanel.selected.forEach(function (key) {
+      const entry = pluginPickCache[key]
+      const name = entry ? entry.name : pluginKeyName(key)
+      if (name && !names.includes(name)) names.push(name)
+    })
+    node.plugins = names
+    const confirmed = (node.plugin_user_confirmed || []).slice()
+    ;(userNames || []).forEach(function (name) {
+      if (!confirmed.includes(name)) confirmed.push(name)
+    })
+    node.plugin_user_confirmed = confirmed.filter(function (name) {
+      return node.plugins.includes(name)
+    })
+    // 选择列表中不存在的插件 → 标 plugin_pending（后端保存时会再判定一次）
+    const knownNames = {}
+    ;(pluginPanel.plugins || []).forEach(function (p) {
+      if (p && p.plugin_name) knownNames[p.plugin_name] = true
+    })
+    const pending = (node.plugin_pending || []).filter(function (name) {
+      return node.plugins.includes(name)
+    })
+    node.plugins.forEach(function (name) {
+      const known = !!knownNames[name]
+      if (!known && !pending.includes(name)) pending.push(name)
+      if (known) {
+        const pi = pending.indexOf(name)
+        if (pi >= 0) pending.splice(pi, 1)
+      }
+    })
+    node.plugin_pending = pending
+    if (!node.plugin_pending.length) delete node.plugin_pending
+    if (!node.plugin_user_confirmed.length) delete node.plugin_user_confirmed
+  }
+  pluginPanel.open = false
+  pluginConfirm.open = false
+  if (mode.value === 'create') saveCreateDraft()
+  else if (flowEditing.value) saveEditDraft(detail.value ? detail.value.id : '')
+}
+function removeNodePlugin(node, name) {
+  node.plugins = (node.plugins || []).filter(function (x) {
+    return x !== name
+  })
+  node.plugin_pending = (node.plugin_pending || []).filter(function (x) {
+    return x !== name
+  })
+  node.plugin_user_confirmed = (node.plugin_user_confirmed || []).filter(function (x) {
+    return x !== name
+  })
+  if (!node.plugin_pending.length) delete node.plugin_pending
+  if (!node.plugin_user_confirmed.length) delete node.plugin_user_confirmed
+  if (mode.value === 'create') saveCreateDraft()
+  else if (flowEditing.value) saveEditDraft(detail.value ? detail.value.id : '')
+}
+
 // ═══ 未保存改动的离开守卫（2026-11-19）═══
 // 场景编辑态下的改动只在前端 + 本地草稿，直接点侧栏/返回离开既不落库也不提示，
 // 用户会以为「改了没生效」。这里包一层 app.nav：有未保存改动先弹确认；
@@ -3551,6 +4153,8 @@ function discardUnsavedEdit() {
   editBaseline.value = ''
   // 关掉可能开着的选择弹窗，避免它挂到下一个页面
   skillPanel.open = false
+  pluginPanel.open = false
+  pluginConfirm.open = false
   engineModal.open = false
 }
 function confirmLeaveDirty() {
@@ -4119,6 +4723,8 @@ function buildEditNodes(originalNodes, ags) {
         enabled: node.enabled !== false,
         engine_runtime_ids: node.engine_runtime_ids || a.engine_runtime_ids || [],
         plugins: node.plugins || [],
+        plugin_pending: node.plugin_pending || [],
+        plugin_user_confirmed: node.plugin_user_confirmed || [],
         engine_runtime_uids: node.engine_runtime_uids || a.engine_runtime_uids || [],
         engine_selector: node.engine_selector || a.engine_selector || {},
         engine_priorities: node.engine_priorities || {},
@@ -4137,6 +4743,8 @@ function buildEditNodes(originalNodes, ags) {
       enabled: false,
       engine_runtime_ids: [],
       plugins: [],
+      plugin_pending: [],
+      plugin_user_confirmed: [],
       engine_runtime_uids: [],
       engine_selector: {},
       engine_priorities: {},
@@ -5281,6 +5889,22 @@ onBeforeUnmount(function () {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.ap-nd-plugtag.is-pending {
+  color: var(--chart-warn, #b45309);
+  background: var(--chart-warn-soft, rgba(245, 158, 11, 0.12));
+}
+.ap-nd-plugpending {
+  margin-left: 4px;
+  font-size: 9px;
+}
+.ap-nd-plugdel {
+  margin-left: 4px;
+  cursor: pointer;
+  opacity: 0.6;
+}
+.ap-nd-plugdel:hover {
+  opacity: 1;
+}
 .dbv-skillname {
   font-size: 11px;
   font-weight: 500;
@@ -5394,11 +6018,11 @@ onBeforeUnmount(function () {
    浅色值沿用原内联口径（#f0fdf4/#fffbeb/#f5f5f7），暗色换成同色系低透明度底 + 提亮字。 */
 :deep(.dbv-engbadge.hit) {
   background: #f0fdf4;
-  color: #15803d;
+  color: var(--chart-success, #15803d);
 }
 :deep(.dbv-engbadge.off) {
   background: #fffbeb;
-  color: #b45309;
+  color: var(--chart-warn, #b45309);
 }
 :deep(.dbv-engbadge.zero) {
   background: #f5f5f7;
@@ -5618,12 +6242,98 @@ onBeforeUnmount(function () {
   border-top: 1px solid rgba(0, 0, 0, 0.04);
   margin-top: 12px;
 }
+.dbv-advsec-hd {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 8px;
+  margin-bottom: 4px;
+}
+.dbv-detect-btn {
+  font-size: 12px;
+  padding: 4px 12px;
+  border-radius: 999px;
+  white-space: nowrap;
+}
+
+.dbv-cf-pager {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  margin-left: auto;
+}
+.dbv-pg-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 999px;
+  background: var(--c);
+  border: 1px solid var(--b);
+  box-shadow: 0 1px 2px rgba(16, 23, 36, 0.05);
+}
+.dbv-pg-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--t2);
+  cursor: pointer;
+  transition: background 0.16s ease, color 0.16s ease;
+}
+.dbv-pg-btn:hover:not(:disabled) {
+  background: var(--bg);
+  color: var(--a);
+}
+.dbv-pg-btn:active:not(:disabled) {
+  background: var(--b);
+}
+.dbv-pg-btn:disabled {
+  opacity: 0.3;
+  cursor: not-allowed;
+}
+.dbv-pg-info {
+  padding: 0 8px;
+  font-size: 12px;
+  color: var(--t3);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.dbv-pg-info b {
+  color: var(--t);
+  font-weight: 600;
+}
+.dbv-cf-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 8px;
+  margin-top: 8px;
+}
+/* 两个按钮同高同基线，避免一高一低 */
+.dbv-cf-actions .dbv-detect-btn,
+.dbv-cf-actions .dbv-addbtn-sm {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 32px;
+  margin: 0;
+  padding: 0 12px;
+  line-height: 1;
+}
 .dbv-advsec-t {
   font-size: 12px;
   font-weight: 600;
   color: var(--t3);
   margin-bottom: 8px;
 }
+.dbv-hint-link { color: var(--a-text); cursor: pointer; text-decoration: underline; text-underline-offset: 2px; }
+.dbv-hint-link:hover { color: var(--ah); }
 .dbv-advsec-d {
   font-size: 11px;
   color: #a1a1a6;
@@ -6435,10 +7145,10 @@ onBeforeUnmount(function () {
   background: #fafafa;
 }
 .dbv-sectitle.hit {
-  color: #15803d;
+  color: var(--chart-success, #15803d);
 }
 .dbv-sectitle.offline {
-  color: #b45309;
+  color: var(--chart-warn, #b45309);
 }
 .dbv-sectitle.miss {
   color: #6b7280;
@@ -6447,7 +7157,7 @@ onBeforeUnmount(function () {
   color: #34c759;
 }
 .dbv-secgroupt.offline {
-  color: #b45309;
+  color: var(--chart-warn, #b45309);
 }
 .dbv-secgroupt.miss {
   color: #86868b;
@@ -6562,11 +7272,11 @@ onBeforeUnmount(function () {
   color: #34c759;
 }
 .dbv-prevmark.off {
-  color: #b45309;
+  color: var(--chart-warn, #b45309);
 }
 .dbv-prevmarkoff {
   font-size: 11.5px;
-  color: #b45309;
+  color: var(--chart-warn, #b45309);
   flex-shrink: 0;
 }
 .dbv-prevhelp {

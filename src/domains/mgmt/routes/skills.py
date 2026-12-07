@@ -32,6 +32,7 @@ _SYSTEM_AGENT_TAGS = {"vod", "issue", "coding", "qa", "sre", "chat", "auto",
 
 # skill 归运行域：列表/统计/单行读取走该域原语或具名查询
 from src.domains.runtime import public as _rt_skills
+from src.kernel.config import env_int  # CS3-08：整型 env 统一受控解析（与接管侧共用）
 from src.api.auth_caps import bound_repo_key, is_repo_session, session_can_write_repo
 # 会话作用域拒绝码的规范来源（git-repo 透传层同一枚码），本文件只用别名，别再写裸字面量
 from src.api.session_repo_scope import ERROR_CODE as SESSION_REPO_SCOPE_ERROR
@@ -41,7 +42,10 @@ SESSION_SCOPE_NOT_REPO_ERROR = "REPO_SCOPE_NOT_SESSION_WRITABLE"
 router = APIRouter(prefix="/api/skills", tags=["skills"])
 
 # 解压后总大小上限（zip 炸弹防护，见 obs-skill-storage-design.md §7）
-MAX_EXTRACT_BYTES = int(os.environ.get("SKILL_MAX_EXTRACT_BYTES", str(100 * 1024 * 1024)))
+MAX_EXTRACT_BYTES = env_int("SKILL_MAX_EXTRACT_BYTES", 100 * 1024 * 1024,
+                            why="zip 解压后总字节上限（zip 炸弹防护，见 obs-skill-storage-design.md §7）")
+# CS3-08 整改（PR #2871）：与接管侧 SKILL_ZIP_MAX_BYTES 共用同一解析（config.env_int），
+# env 填错只告警回退默认，不在 import 期抛错。
 
 #: 合规 repo 参数：owner/repo，可带已注册 provider 前缀（Issue #1790/#1786 移植）
 _REPO_PARAM_RE = re.compile(r"^(?:([a-z][a-z0-9_-]{0,20}):)?[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
@@ -200,6 +204,11 @@ _COMMENT_PAGE_MAX = 50
 # 加 5px 余量；单项文本 400 字对齐 _clean_summary 的概述截断口径（QA B2：数值须具名）。
 _INTRO_KEY_MAX = 32
 _INTRO_TEXT_MAX = 400
+# 自定义变量声明上限：详情页表格一屏可读范围（产品定稿）；名称对齐环境变量命名习惯
+_CUSTOM_VARS_MAX = 50
+_CUSTOM_VAR_NAME_MAX = 64
+_CUSTOM_VAR_DESC_MAX = 200
+_CUSTOM_VAR_EXAMPLE_MAX = 100
 # AI 填写截断口径（Issue #3976 QA B2 登记，五源占位 + env 可配，实测定值后回填）：
 # 五源登记：_AI_FILL_CONTENT_MAX_CHARS = <undecided: SKILL.md 正文字长分布 + 截断
 #           导致的字段缺失率实测>，暂用 20000；
@@ -782,6 +791,8 @@ def _decorate_skill_detail(payload: dict, user: dict, scope: str, content: str) 
     payload["created_by"] = (extra[4] if extra else "") or ""
     payload["updated_by"] = (extra[5] if extra else "") or ""
     payload["summary"] = _clean_summary(summary or payload.get("description") or "")
+    # Issue #5463：详情同口径附带来源插件标注（与列表共用一次批量映射）。
+    payload["source_plugin"] = _plugin_source_map().get(payload.get("name") or "", "")
     # Issue #3855：前端编辑入口与后端鉴权同源——官方技能仅管理员可改名。
     payload["can_edit_display_name"] = (
         scope != "official") or _is_official_skill_admin(user)
@@ -791,6 +802,13 @@ def _decorate_skill_detail(payload: dict, user: dict, scope: str, content: str) 
         payload["intro_override"] = json.loads((_ov[0] if _ov else "") or "{}") or {}
     except Exception:
         payload["intro_override"] = {}
+    # 自定义变量说明（技能作者声明；场景配置项识别优先读这一份）
+    try:
+        _cv = _rt_skills.read_one_any("skill_custom_vars_by_id", (sid,))
+        payload["custom_vars"] = json.loads((_cv[0] if _cv else "") or "[]") or []
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("skill detail: parse custom_vars failed id=%s err=%s", sid, exc)
+        payload["custom_vars"] = []
 
     if scope == "official":
         payload["version"] = _ensure_official_skill_version(
@@ -832,6 +850,21 @@ def _version_from_content(content: str) -> str:
 # 2026-11-20 修复：合并冲突时定义被吃掉、只留下调用 → list_skills NameError 500。
 REPO_PARAM_FORMAT_MESSAGE = "repo 参数格式应为 owner/repo"
 REPO_PARAM_PROVIDER_PREFIXES = ("gitcode", "github")
+
+
+def _plugin_source_map() -> dict[str, str]:
+    """Issue #5463：技能 → 来源插件标注映射（skill_name → 插件 display_name）。
+
+    一次批量 JOIN（`registry.plugin_skill_source_map()`），列表/详情共用；
+    标注是增量字段，映射查询故障时降级为空标注（log 留痕），不影响主体数据。
+    """
+    try:
+        from src.domains.mgmt.plugins.registry import plugin_skill_source_map
+        return plugin_skill_source_map() or {}
+    except Exception:
+        from src.kernel.config import log
+        log.exception("skills: plugin_skill_source_map failed (来源标注降级为空)")
+        return {}
 
 
 def _validate_repo_param(repo: str) -> None:
@@ -991,6 +1024,11 @@ def list_skills(user: dict = Depends(require_org_member), repo: Annotated[str, Q
         s["scene_count"] = stats.get("scene_count", 0)
         s["repo_count"] = stats.get("repo_count", 0)
         s["scenes"] = scenes_map.get(s["id"], [])
+
+    # Issue #5463：技能市场「来自插件 X」来源标注——整页一次批量映射（无 N+1）。
+    source_map = _plugin_source_map()
+    for s in skills:
+        s["source_plugin"] = source_map.get(s["name"], "")
 
     if use_paging:
         return {"skills": skills, "total": total, "page": page, "page_size": page_size}
@@ -2115,7 +2153,7 @@ def patch_skill_meta(skill_id: int, body: dict = Body(...),
 
     allowed = {"tags", "summary", "description", "category_id",
                "cat_l1_id", "cat_l2_id", "agent_type", "clear_category", "intro",
-               "display_name"}
+               "custom_vars", "display_name"}
     unknown = sorted(set(body) - allowed)
     if unknown:
         raise HTTPException(status_code=400, detail={
@@ -2203,6 +2241,11 @@ def patch_skill_meta(skill_id: int, body: dict = Body(...),
                 cleaned_intro[key] = val
         _rt_skills.exec_any("skill_intro_override_update", (
             json.dumps(cleaned_intro, ensure_ascii=False), int(skill_id)))
+
+    if "custom_vars" in body:
+        cleaned_vars = _clean_custom_vars(body.get("custom_vars"))
+        _rt_skills.exec_any("skill_custom_vars_update", (
+            json.dumps(cleaned_vars, ensure_ascii=False), int(skill_id)))
 
     _rt_skills.exec_any("skill_meta_patch_update", (
         new_desc, new_agent, int(new_category_id or 0), int(target_l1 or 0),
@@ -2480,6 +2523,52 @@ def _normalize_ai_tags(raw) -> list[dict[str, str]]:
     return out
 
 
+
+
+def _clean_custom_vars(raw) -> list[dict]:
+    """校验并规整技能自定义变量声明；非法即 400。
+
+    规则：数组、每项对象；名称大写且匹配 ^[A-Z][A-Z0-9_]{1,63}$、不重复；
+    说明 ≤200 字；示例 ≤100 字；最多 50 条。desc_en/example_en 为可选英文文案。
+    """
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        raise HTTPException(status_code=400, detail={
+            "code": 400, "message": "custom_vars 必须为数组"})
+    out, seen = [], set()
+    for item in raw[:_CUSTOM_VARS_MAX]:
+        if not isinstance(item, dict):
+            raise HTTPException(status_code=400, detail={
+                "code": 400, "message": "custom_vars 每项必须为对象"})
+        name = str(item.get("name") or "").strip().upper()
+        if not name:
+            continue
+        if not re.match(r"^[A-Z][A-Z0-9_]{%d,%d}$" % (1, _CUSTOM_VAR_NAME_MAX - 1), name):
+            raise HTTPException(status_code=400, detail={
+                "code": 400, "message": f"变量名不合法：{name}"})
+        if name in seen:
+            raise HTTPException(status_code=400, detail={
+                "code": 400, "message": f"变量名重复：{name}"})
+        desc = str(item.get("desc") or "").strip()
+        if len(desc) > _CUSTOM_VAR_DESC_MAX:
+            raise HTTPException(status_code=400, detail={
+                "code": 400, "message": f"{name} 的说明不得超过 {_CUSTOM_VAR_DESC_MAX} 字"})
+        row = {"name": name, "desc": desc}
+        example = str(item.get("example") or "").strip()
+        if example:
+            row["example"] = example[:_CUSTOM_VAR_EXAMPLE_MAX]
+        desc_en = str(item.get("desc_en") or "").strip()
+        if desc_en:
+            row["desc_en"] = desc_en[:_CUSTOM_VAR_DESC_MAX]
+        example_en = str(item.get("example_en") or "").strip()
+        if example_en:
+            row["example_en"] = example_en[:_CUSTOM_VAR_EXAMPLE_MAX]
+        seen.add(name)
+        out.append(row)
+    return out
+
+
 def _normalize_ai_meta(raw_text: str) -> dict:
     """把模型输出规整为前端可直接回填的结构；无有效内容返回空 dict。"""
     data = _extract_json_object(raw_text) or {}
@@ -2494,14 +2583,29 @@ def _normalize_ai_meta(raw_text: str) -> dict:
         if val:
             intro[key] = val[:_INTRO_TEXT_MAX]
     tags = _normalize_ai_tags(data.get("tags"))
+    custom_vars = []
+    _cv_seen = set()
+    for item in (data.get("custom_vars") if isinstance(data.get("custom_vars"), list) else [])[:_CUSTOM_VARS_MAX]:
+        if not isinstance(item, dict):
+            continue
+        nm = str(item.get("name") or "").strip().upper()
+        if not nm or nm in _cv_seen or not re.match(r"^[A-Z][A-Z0-9_]{%d,%d}$" % (1, _CUSTOM_VAR_NAME_MAX - 1), nm):
+            continue
+        _cv_seen.add(nm)
+        row = {"name": nm, "desc": str(item.get("desc") or "").strip()[:_CUSTOM_VAR_DESC_MAX]}
+        ex = str(item.get("example") or "").strip()
+        if ex:
+            row["example"] = ex[:_CUSTOM_VAR_EXAMPLE_MAX]
+        custom_vars.append(row)
     # 合法 JSON 但字段全空：返回空 dict，让上层按 502 处理，避免前端误报「AI 已填写」。
-    if not summary and not description and not intro and not tags:
+    if not summary and not description and not intro and not tags and not custom_vars:
         return {}
     return {
         "summary": summary,
         "description": description,
         "intro": intro,
         "tags": tags,
+        "custom_vars": custom_vars,
         # 分类建议（原样透传，合法性在上层按分类树校验）
         "cat_l1_id": data.get("cat_l1_id"),
         "cat_l2_id": data.get("cat_l2_id"),
@@ -2766,6 +2870,9 @@ async def ai_fill_skill_meta(skill_id: int, body: dict = Body(default=None),
         "review=人工评审点（写清哪类决策、哪种风险、什么条件下需要人工介入，不写「必要时人工确认」这类空话）。"
         "除 scope 外，steps/products/constraints/review 必须逐条列举：每条单独一行、以「1. 2. 3.」编号开头"
         "（JSON 字符串内用 \\n 换行），不要用分号把多条挤成一段\n"
+        "- custom_vars: 数组，列出技能运行前必须由用户提供的变量（从 SKILL.md 的环境变量表/示例命令里判断），"
+        "每项 {name: 大写变量名, desc: 不超过 40 字的填写说明, example: 格式或示例（可空）}；"
+        "平台注入变量（GRAPE_*/REPO_*/ACCOUNT/ISSUE_NUMBER 等）和脚本内部赋值不要列；没有则输出 []\n"
         f"- cat_l2_id: 从下面「子领域」清单里挑 1 个最贴合的数字 id；若无合适项填 0\n"
         f"- cat_l1_id: 所挑子领域所属领域的数字 id（cat_l2_id 为 0 时从领域清单挑 1 个）\n"
         f"- tags: 4-{SKILL_MAX_TAGS}个中文标签数组，每个不超过{MAX_TAG_LEN}字，不重复、不与 Agent 类型或分类名重名，"
