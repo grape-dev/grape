@@ -3139,6 +3139,9 @@ class SceneNodeInput(BaseModel):
     mode: str = "emit"
     next: str = "done"
     handoff: str = "a2a"
+    # 需求下派节点：等组织下派批次所有 target 终态后，聚合节点才推进。
+    # 普通场景/普通节点默认 False；用户自建需求下派场景显式置 True。
+    wait_for_dispatch: bool = False
     skip: list = []
     enabled: bool = True
     engine_runtime_ids: list = []

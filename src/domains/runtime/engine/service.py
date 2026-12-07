@@ -7293,7 +7293,9 @@ def _auto_advance_after_complete(task: dict, output: dict | None = None,
         _next_skill = str(_next_node.get("skill") or "")
         if (_cur_id == "org_dispatch"
                 or _cur_skill == "org-dispatch-cli"
-                or _next_skill == "org-aggregate-cli"):
+                or _next_skill == "org-aggregate-cli"
+                or _cur_node.get("wait_for_dispatch")
+                or _next_node.get("wait_for_dispatch")):
             return {"action": "wait_for_dispatch", "node": _cur_id or "org_dispatch",
                     "scene_id": _scene_id}
         # Issue #3688：自动推进兜底必须由场景节点显式声明 auto_advance=true 才启用。
@@ -8160,7 +8162,13 @@ def finalize_by_stream_end(task_id: str, fallback_text: str = "", exit_code: int
             except Exception as _ah_err:  # noqa: BLE001 - 自动交办失败回落既有续跑/告警
                 log.warning(f"finalize_by_stream_end: auto handoff failed "
                             f"task={task_id}: {_ah_err}")
-            if _auto.get("status") in _auto_statuses:
+            if _auto.get("status") == "waiting":
+                # Issue #2270：组织下派节点等批次终态，由批次终态钩子触发聚合；
+                # 这里既不算缺交接、也不告警，收尾当前任务即可。
+                log.info(f"finalize_by_stream_end: task {task_id} waits for "
+                         f"dispatch terminal (node={_rep.get('node')}, "
+                         f"target={_auto.get('target_agent')})")
+            elif _auto.get("status") in _auto_statuses:
                 log.info(f"finalize_by_stream_end: task {task_id} auto-handoff "
                          f"{_auto.get('status')} node={_rep.get('node')} -> "
                          f"{_auto.get('target_agent')} seq={_auto.get('seq')}")
