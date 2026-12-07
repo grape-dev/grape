@@ -2750,7 +2750,8 @@ def detect_scene_custom_env(scene_id: str, repo: str = "",
         if _scene_row_exists_in_other_repo(scene_id, repo_key):
             raise _scene_error("scene_forbidden", "场景不属于当前仓库")
         raise _scene_error("scene_not_found", "场景不存在")
-    job_id = start_detect_job(scene_id, repo_key, user.get("id"), lang)
+    job_id = start_detect_job(scene_id, repo_key, user.get("id"), lang,
+                             owner_user_id=user.get("id"))
     return JSONResponse(status_code=202, content={"job_id": job_id, "status": "running"})
 
 
@@ -2770,7 +2771,7 @@ def poll_scene_custom_env(scene_id: str, job_id: str, repo: str = "",
         check_repo_access(user, repo_key)
     if not _scene_row_exists(scene_id, repo_key):
         raise _scene_error("scene_not_found", "场景不存在")
-    job = get_detect_job(job_id)
+    job = get_detect_job(job_id, scene_id=scene_id, user_id=user.get("id"))
     if not job:
         raise HTTPException(status_code=404, detail={"code": 404, "message": "识别任务不存在或已过期"})
     out = {"status": job.get("status"), "error": job.get("error") or ""}

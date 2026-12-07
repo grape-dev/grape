@@ -144,3 +144,7 @@ def test_detect_job_runs_and_reports(monkeypatch):
         _time.sleep(0.05)
     assert job["status"] == "done"
     assert job["result"]["count"] == 1 and job["result"]["items"][0]["name"] == "DEPLOY_PORT"
+    # 任务归属：场景/用户不匹配按不存在处理
+    assert detect_mod.get_detect_job(job_id, scene_id="other-scene", user_id=1) is None
+    assert detect_mod.get_detect_job(job_id, scene_id="s1", user_id=2) is None
+    assert detect_mod.get_detect_job(job_id, scene_id="s1", user_id=1) is not None

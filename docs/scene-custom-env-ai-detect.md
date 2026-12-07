@@ -410,8 +410,8 @@ python -m pytest tests/api/test_scene_custom_env_detect.py -q  → 2 passed
 | `recall_candidates(limit=80)` | 80 | 变量表格第二列说明的渲染宽度上限（前端 40 字截断），再长只增加 prompt 体积 |
 | `_SKIPPED_LIMIT` | 40 | 响应体只回前 40 条明细，完整清单进日志，避免响应膨胀 |
 | `_LLM_TIMEOUT_SECONDS` | 60（env 可覆盖） | 交互式点击的等待上限；慢模型下宁可回退本地正则 |
-| A4（<200ms） | 已落地 | `POST` 只入队并返回 `202 {job_id}`（实测 <50ms），识别在后台线程执行；前端 1.2s 轮询 `GET …/jobs/{job_id}`，超时 150s 回退本地正则 |
-| `_JOBS_MAX` / `_JOB_TTL_SECONDS` | 50 / 600s | 同时使用识别的页面数上限；10 分钟足够前端轮询并自动回收 |
+| A4（<200ms） | 已落地 | `POST` 只入队并返回 `202 {job_id}`（实测 22–48ms），任务状态落 `grape_t_scene_custom_env_jobs`（跨 worker 共享，TTL 10 分钟），识别在后台线程执行；前端 1.2s 轮询 `GET …/jobs/{job_id}`（绑定 scene_id/创建者，跨场景 404），超时 150s 回退本地正则 |
+| `_JOBS_MAX` / `_JOB_TTL_SECONDS` | 50 / 600s | 任务状态存 `grape_t_scene_custom_env_jobs`（多 worker 共享）；`_JOBS_MAX` 仅在 DB 不可用的内存兜底生效，TTL 10 分钟由读路径回收 |
 | `_LINE_TRUNC` / `_CTX_TRUNC` | 150 / 220 | 单条候选原文与上下文送入模型的展示上限，避免长文档把 prompt 撑爆 |
 | `_FILL_MAX` / `_EXAMPLE_MAX` | 26 / 30 | 输入框占位与示例列的可读长度（详情页表格一行） |
 | `_LLM_RETRIES` | 2 | 模型偶发空响应/非 JSON，一轮重试即可恢复，再多只会放大等待 |

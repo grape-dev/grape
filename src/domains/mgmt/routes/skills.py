@@ -2518,7 +2518,7 @@ def _clean_custom_vars(raw) -> list[dict]:
         name = str(item.get("name") or "").strip().upper()
         if not name:
             continue
-        if not re.match(r"^[A-Z][A-Z0-9_]{1,%d}$" % (_CUSTOM_VAR_NAME_MAX - 2), name):
+        if not re.match(r"^[A-Z][A-Z0-9_]{%d,%d}$" % (1, _CUSTOM_VAR_NAME_MAX - 1), name):
             raise HTTPException(status_code=400, detail={
                 "code": 400, "message": f"变量名不合法：{name}"})
         if name in seen:
@@ -2563,7 +2563,7 @@ def _normalize_ai_meta(raw_text: str) -> dict:
         if not isinstance(item, dict):
             continue
         nm = str(item.get("name") or "").strip().upper()
-        if not nm or nm in _cv_seen or not re.match(r"^[A-Z][A-Z0-9_]{1,63}$", nm):
+        if not nm or nm in _cv_seen or not re.match(r"^[A-Z][A-Z0-9_]{%d,%d}$" % (1, _CUSTOM_VAR_NAME_MAX - 1), nm):
             continue
         _cv_seen.add(nm)
         row = {"name": nm, "desc": str(item.get("desc") or "").strip()[:_CUSTOM_VAR_DESC_MAX]}

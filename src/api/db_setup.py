@@ -4505,12 +4505,23 @@ from src.domains.mgmt.migrations.verification_hash_width import (  # noqa: E402
     VerificationHashWidthMigration,
     migrate_verification_hash_width,
 )
+from src.domains.mgmt.migrations.scene_detect_jobs import (  # noqa: E402
+    create_scene_detect_jobs_table as _fn_scene_detect_jobs,
+)
 
 register_migration(
     version="202611190102",
     name=VerificationHashWidthMigration.NAME,
     kind="safe",
     fn=migrate_verification_hash_width,
+    domains=("mgmt",),
+)
+
+register_migration(
+    version="202612060002",
+    name="scene-custom-env-detect-jobs",
+    kind="safe",
+    fn=_fn_scene_detect_jobs,
     domains=("mgmt",),
 )
 
@@ -12124,7 +12135,6 @@ from src.domains.runtime.migrations.skill_detail_tables import (
     MIGRATION_SCHEMA as _M_SKILL_DETAIL_SCHEMA,
     MIGRATION_BACKFILL as _M_SKILL_DETAIL_BACKFILL,
     MIGRATION_INTRO_OVERRIDE as _M_SKILL_INTRO_OVERRIDE,
-    MIGRATION_CUSTOM_VARS as _M_SKILL_CUSTOM_VARS,
     add_skill_custom_vars as _fn_add_skill_custom_vars,
 )
 register_migration(**_M_SKILL_DETAIL_SCHEMA)

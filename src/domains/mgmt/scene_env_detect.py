@@ -257,7 +257,7 @@ def _judge(text: str, cands: dict[str, str], *, skill_label: str = "", stats: di
 
 # ---- 场景 → 技能 ----
 
-def _classify_other(text: str, cands: dict[str, str], required_names: set[str]) -> list[dict]:
+def _classify_other(text: str, cands: dict[str, str], required_names: set[str], lang: str = "zh") -> list[dict]:
     """确定性归类「检测到但不用填」的变量（不依赖模型，避免波动）。"""
     assigned = {m.group(1) for m in _ASSIGN_RE.finditer(text or "")}
     out: list[dict] = []
@@ -265,11 +265,15 @@ def _classify_other(text: str, cands: dict[str, str], required_names: set[str]) 
         if name in required_names:
             continue
         if _is_platform(name):
-            out.append({"name": name, "kind": "platform", "why": "平台注入"})
+            out.append({"name": name, "kind": "platform", "why": ("injected by platform" if not str(lang).lower().startswith("zh") else "平台注入")})
         elif name in assigned:
-            out.append({"name": name, "kind": "internal", "why": "脚本内赋值/派生"})
+            out.append({"name": name, "kind": "internal",
+                        "why": ("assigned/derived inside the script" if not str(lang).lower().startswith("zh")
+                                else "脚本内赋值/派生")})
         else:
-            out.append({"name": name, "kind": "internal", "why": "脚本读取的内部值"})
+            out.append({"name": name, "kind": "internal",
+                        "why": ("internal value read by the script" if not str(lang).lower().startswith("zh")
+                                else "脚本读取的内部值")})
     return out
 
 
@@ -511,7 +515,7 @@ def _skill_result(skill_id: int, agent: str, stats: dict | None = None, lang: st
                 _r["fill"] = _hint[1]
                 _r["placeholder"] = _hint[1]
                 _r.setdefault("example", _EXAMPLE_HINTS.get(_r["name"], ""))
-        others = _classify_other(content, cands, {r["name"] for r in req})
+        others = _classify_other(content, cands, {r["name"] for r in req}, lang)
         for d in judged.get("demoted") or []:
             if d["name"] not in {o["name"] for o in others}:
                 others.append(d)
@@ -546,7 +550,11 @@ def _skill_result(skill_id: int, agent: str, stats: dict | None = None, lang: st
 
 
 def detect(scene_id: str, repo_key: str = "", user_id=None, lang: str = "zh") -> tuple[list[dict], list[dict], dict, list[dict]]:
-    """识别某场景所有节点技能的自定义配置项，返回 (required, skipped)。"""
+    """识别某场景所有节点技能的自定义配置项。
+
+    返回 4 元组 (items, skipped, trace, warnings)：items 可直接落表单；skipped 为
+    平台注入/脚本内部/别名覆盖项；trace 为技能与调用统计；warnings 保留空列表兼容。
+    """
     if repo_key:
         try:
             from src.kernel.repo_key import to_repo_key
@@ -607,8 +615,10 @@ def detect(scene_id: str, repo_key: str = "", user_id=None, lang: str = "zh") ->
     if _alias_rows:
         _drop = {"HUAWEICLOUD_SDK_AK", "HUAWEICLOUD_SDK_SK"}
         for _it in [i for i in items if i["name"] in _drop]:
-            skipped.append({"name": _it["name"], "kind": "alias",
-                            "why": "与 HUAWEI_AK/HUAWEI_SK 同套凭据，已由别名覆盖",
+            _alias_why = ("same credential as HUAWEI_AK/HUAWEI_SK"
+                          if not str(lang).lower().startswith("zh")
+                          else "与 HUAWEI_AK/HUAWEI_SK 同套凭据，已由别名覆盖")
+            skipped.append({"name": _it["name"], "kind": "alias", "why": _alias_why,
                             "skill_id": _it.get("skill_id"), "skill": _it.get("skill", "")})
         items[:] = [i for i in items if i["name"] not in _drop]
     # 全量失败（有候选但一次模型调用都没成）向上抛，让路由回 5xx、前端走既有正则兜底，
@@ -623,17 +633,76 @@ def detect(scene_id: str, repo_key: str = "", user_id=None, lang: str = "zh") ->
     return items, skipped, stats, warnings
 
 
-def start_detect_job(scene_id: str, repo_key: str = "", user_id=None, lang: str = "zh") -> str:
-    """异步启动识别任务，立即返回 job_id（POST 不再被 10s 级模型调用阻塞）。"""
+from src.domains.mgmt.scene_detect_jobs_schema import (  # noqa: E402
+    SCENE_DETECT_JOBS_TABLE as _JOB_TABLE,
+    ensure_scene_detect_jobs_table as _ensure_scene_detect_jobs_table,
+)
+
+
+def _job_db():
+    from src.kernel.session_manager import db, db_lock
+    return db, db_lock
+
+
+def _ensure_job_table(cur) -> None:
+    _ensure_scene_detect_jobs_table(cur)
+
+
+def _job_prune(cur, now: float) -> None:
+    cur.execute("DELETE FROM " + _JOB_TABLE + " WHERE started_at < ?", (now - _JOB_TTL_SECONDS,))
+
+
+def start_detect_job(scene_id: str, repo_key: str = "", user_id=None, lang: str = "zh",
+                     owner_user_id=None) -> str:
+    """异步启动识别任务（状态落库，多 worker 共享），立即返回 job_id。"""
     import time as _time
     import uuid as _uuid
 
     job_id = _uuid.uuid4().hex
-    with _CACHE_LOCK:
-        _JOBS[job_id] = {"status": "running", "result": None, "error": "",
-                         "started_at": _time.time()}
-        while len(_JOBS) > _JOBS_MAX:
-            _JOBS.popitem(last=False)
+    owner = str(owner_user_id or user_id or "")
+    started = _time.time()
+    persisted = False
+    try:
+        db, lock = _job_db()
+        with lock:
+            cur = db.cursor()
+            _ensure_job_table(cur)
+            _job_prune(cur, started)
+            cur.execute(
+                "INSERT INTO " + _JOB_TABLE +
+                " (job_id, scene_id, repo_key, user_id, status, result_json, error, started_at)"
+                " VALUES (?,?,?,?,?,?,?,?)",
+                (job_id, scene_id, repo_key, owner, "running", None, "", started))
+            db.commit()
+        persisted = True
+    except Exception as exc:  # noqa: BLE001
+        log.warning("custom-env detect: job table unavailable, fallback to memory: %s", exc)
+        with _CACHE_LOCK:
+            _JOBS[job_id] = {"status": "running", "result": None, "error": "",
+                             "started_at": started, "scene_id": scene_id,
+                             "user_id": owner}
+            while len(_JOBS) > _JOBS_MAX:
+                _JOBS.popitem(last=False)
+
+    def _persist(status: str, result: dict | None, error: str) -> None:
+        if not persisted:
+            with _CACHE_LOCK:
+                _JOBS[job_id] = {"status": status, "result": result, "error": error,
+                                 "started_at": started, "scene_id": scene_id,
+                                 "user_id": owner}
+            return
+        try:
+            db2, lock2 = _job_db()
+            with lock2:
+                cur = db2.cursor()
+                cur.execute(
+                    "UPDATE " + _JOB_TABLE +
+                    " SET status=?, result_json=?, error=? WHERE job_id=?",
+                    (status, json.dumps(result, ensure_ascii=False) if result else None,
+                     error, job_id))
+                db2.commit()
+        except Exception as exc:  # noqa: BLE001
+            log.warning("custom-env detect: persist job failed id=%s err=%s", job_id, exc)
 
     def _run() -> None:
         try:
@@ -647,17 +716,10 @@ def start_detect_job(scene_id: str, repo_key: str = "", user_id=None, lang: str 
                 items, skipped, trace, warnings = detect(scene_id, repo_key, user_id, lang)
             payload = {"items": items, "skipped": skipped[:_SKIPPED_LIMIT],
                        "count": len(items), "trace": trace}
+            _persist("done", payload, "")
         except Exception as exc:  # noqa: BLE001
-            payload = None
-            with _CACHE_LOCK:
-                if job_id in _JOBS:
-                    _JOBS[job_id].update(status="error", error=str(exc)[:200],
-                                         finished_at=_time.time())
+            _persist("error", None, str(exc)[:200])
             log.warning("custom-env detect job failed scene=%s err=%s", scene_id, exc)
-            return
-        with _CACHE_LOCK:
-            if job_id in _JOBS:
-                _JOBS[job_id].update(status="done", result=payload, finished_at=_time.time())
 
     import threading as _threading
 
@@ -665,15 +727,44 @@ def start_detect_job(scene_id: str, repo_key: str = "", user_id=None, lang: str 
     return job_id
 
 
-def get_detect_job(job_id: str) -> dict | None:
-    """读取任务状态；超过 TTL 的记录按过期处理。"""
+def get_detect_job(job_id: str, scene_id: str = "", user_id=None) -> dict | None:
+    """读取任务状态；scene/user 必须与创建时一致（跨场景/跨用户按不存在处理）。"""
     import time as _time
 
-    with _CACHE_LOCK:
-        job = _JOBS.get(job_id)
-        if not job:
-            return None
-        if job.get("started_at", 0) and _time.time() - job["started_at"] > _JOB_TTL_SECONDS:
-            _JOBS.pop(job_id, None)
-            return None
-        return dict(job)
+    try:
+        db, lock = _job_db()
+        with lock:
+            cur = db.cursor()
+            _ensure_job_table(cur)
+            cur.execute(
+                "SELECT scene_id, user_id, status, result_json, error, started_at FROM " +
+                _JOB_TABLE + " WHERE job_id=?", (job_id,))
+            row = cur.fetchone()
+            if row and row[5] and _time.time() - float(row[5]) > _JOB_TTL_SECONDS:
+                cur.execute("DELETE FROM " + _JOB_TABLE + " WHERE job_id=?", (job_id,))
+                db.commit()
+                return None
+            if row and scene_id and str(row[0] or "") != str(scene_id):
+                return None
+            if row and user_id and str(row[1] or "") and str(row[1]) != str(user_id):
+                return None
+            if not row:
+                return None
+            result = None
+            try:
+                result = json.loads(row[3]) if row[3] else None
+            except Exception:  # noqa: BLE001
+                result = None
+            return {"status": row[2], "result": result, "error": row[4] or "",
+                    "started_at": row[5]}
+    except Exception as exc:  # noqa: BLE001
+        log.warning("custom-env detect: read job table failed, fallback memory: %s", exc)
+        with _CACHE_LOCK:
+            job = _JOBS.get(job_id)
+            if not job:
+                return None
+            if scene_id and str(job.get("scene_id") or "") != str(scene_id):
+                return None
+            if user_id and str(job.get("user_id") or "") and str(job["user_id"]) != str(user_id):
+                return None
+            return dict(job)
