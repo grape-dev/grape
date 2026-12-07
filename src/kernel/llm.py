@@ -78,9 +78,27 @@ def resolve_llm_endpoint(hermes_cfg: dict, *, force_model: str = "") -> tuple[st
     cfg = hermes_cfg if isinstance(hermes_cfg, dict) else {}
     model_cfg = cfg.get("model", {}) or {}
     base_url = str(model_cfg.get("base_url", "") or "").rstrip("/")
-    cfg_model = str(model_cfg.get("model") or "")
+    # 新版 hermes 配置用 model.default / key_env 表达模型与密钥（key 由环境变量注入）
+    cfg_model = str(model_cfg.get("model") or model_cfg.get("default") or "")
     model_name = force_model or cfg_model or DEFAULT_MODEL
     api_key = _resolve_api_key(model_cfg.get("api_key", ""))
+    _key_env = str(model_cfg.get("key_env") or "")
+    if not api_key and _key_env:
+        api_key = os.environ.get(_key_env, "")
+
+    # model.provider 指向 providers.<name>：补齐缺失的 base_url / key / model
+    _prov_name = str(model_cfg.get("provider") or "")
+    if _prov_name:
+        _prov = (cfg.get("providers") or {}).get(_prov_name) or {}
+        if not base_url:
+            base_url = str(_prov.get("base_url", "") or "").rstrip("/")
+        if not api_key:
+            _env = str(_prov.get("key_env") or "")
+            api_key = os.environ.get(_env, "") if _env else _resolve_api_key(_prov.get("api_key", ""))
+        if not force_model and not cfg_model:
+            _pm = str(_prov.get("model") or "")
+            if _pm:
+                model_name = _pm
 
     if not api_key or not base_url:
         for fb in cfg.get("fallback_providers", []) or []:

@@ -432,5 +432,14 @@
       "uploadAiFail": "上传成功，AI 分析失败，可在详情页重试",
       "aiUnavailable": "AI 配置未就绪，请刷新页面后重试"
     }
-  }
+  },
+  "skill_custom_vars": "自定义变量说明",
+  "skill_custom_vars_hint": "本技能运行前需要用户提供的变量；场景的「配置项智能识别」会优先读取这份说明。",
+  "edit_custom_vars": "自定义变量",
+  "edit_custom_var_desc": "填写说明（≤200 字）",
+  "edit_custom_var_example": "示例（可选）",
+  "edit_custom_var_add": "添加变量",
+  "cv_col_name": "变量",
+  "cv_col_desc": "说明",
+  "cv_col_example": "示例"
 }

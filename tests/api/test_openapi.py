@@ -35,6 +35,8 @@ client = TestClient(app)
 
 # 预期进契约的对外端点（M1.4/M3 显式 operation_id）
 EXPECTED_PUBLIC = {
+    "scenes_custom_env_detect": ("post", "/api/scenes/{scene_id}/custom-env/detect"),
+    "scenes_custom_env_detect_job": ("get", "/api/scenes/{scene_id}/custom-env/detect/jobs/{job_id}"),
     # r4 契约登记完整化：入列白名单依赖链（get_current_user_or_api_key 系）的新端点。
     # 其中 im_* 六条为 weekly-10 IM 引擎合入后即已在 schema 中（基线自带登记缺口，
     # 此处一并补齐锁死）；其余为多平台解耦 r3/r4 新增对外端点。

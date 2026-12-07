@@ -23,7 +23,11 @@ FROZEN = {
         '.min.js': '1',
         'account-view.js': '72',
         'agent-view.js': '55',
+<<<<<<< HEAD
         'all-views.css': '159',
+=======
+        'all-views.css': '167',
+>>>>>>> origin/daily
         'api.js': '46',
         'app.css': '12',
         'app.js': '352',
@@ -31,8 +35,13 @@ FROZEN = {
         'auto-recovery.js': '2',
         'autopilot-view.js': '82',
         'browser-check.js': '1',
+<<<<<<< HEAD
         'chat-view.js': '70',
         'dashboard-view.js': '116',
+=======
+        'chat-view.js': '68',
+        'dashboard-view.js': '154',
+>>>>>>> origin/daily
         'deeplink.js': '1',
         'echarts.min.js': '1',
         'event-view.js': '76',
@@ -62,8 +71,13 @@ FROZEN = {
         'repos-view.js': '77',
         'runtimes-view.js': '106',
         'sandbox-view.js': '17',
+<<<<<<< HEAD
         'scene-market.js': '67',
         'skills-view.js': '102',
+=======
+        'scene-market.js': '65',
+        'skills-view.js': '108',
+>>>>>>> origin/daily
         'tokens.css': '2',
         'vue.global.prod.min.js': '1',
         'worker-name.js': '2',
@@ -176,7 +190,11 @@ def test_register_and_forgot_agree():
 # （版本, 指纹）对与上方 FROZEN（同一次提交）。
 
 # all-views.css 与其源的（页面版本, 内容指纹）配对登记
+<<<<<<< HEAD
 ALL_VIEWS = ('159', 'ae62685db7e03034')
+=======
+ALL_VIEWS = ('167', 'fadd559949296028')
+>>>>>>> origin/daily
 
 # admin 三件：AdminView.vue（非 scoped，样式走 admin-view.css）+ 只被 admin chunk
 # 引用的 AdminChannels/AdminPlatforms（其 CSS 并入 admin-view.css，不进 all-views）

@@ -1,7 +1,7 @@
 {
   "contract_version": "2.3.1b1",
-  "endpoint_count": 423,
-  "min_endpoint_count": 380,
+  "endpoint_count": 425,
+  "min_endpoint_count": 382,
   "groups": [
     "a2a",
     "agents",
@@ -40,6 +40,6 @@
     "track",
     "version"
   ],
-  "change_reason": "org perf/parity PR #3101: same-batch re-baseline openapi and help artifacts",
-  "source_commit": "0a845f1ca5"
+  "change_reason": "rebase onto daily 6504ac4ab0 for PR #3101",
+  "source_commit": "9423b7095e"
 }

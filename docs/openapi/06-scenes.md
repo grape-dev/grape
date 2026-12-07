@@ -289,3 +289,17 @@
 | `skip` | list | 跳过条件 |
 | `enabled` | bool | 启用 |
 | `engine_runtime_ids` | list | 限定引擎 |
+
+## POST /api/scenes/{scene_id}/custom-env/detect
+
+从场景节点绑定的技能识别「用户必填的自定义配置项」。只读，结果按技能内容哈希缓存。
+
+- Query：`repo`（`owner/name` 或 `gitcode:owner/name`，可省略，按会话上下文解析）；`lang`（`zh` | `en`，填写提示语言，默认 `zh`）
+- 响应（两段式）：`POST` → `202 {job_id, status:"running"}`；`GET /api/scenes/{scene_id}/custom-env/detect/jobs/{job_id}` → `{status: running|done|error, items?, skipped?, count?, trace?, error?}`
+  - `items[]`：`{name, fill, example, placeholder, scope[], skill_id, skill, source}`；`source=declared` 表示来自技能声明，`fill`/`placeholder` 已按 `lang` 本地化，前端负责拼「请填入：」前缀
+  - `skipped[]`：平台注入或脚本内部变量，附 `kind`
+  - `trace`：`{skills, contract_hits, llm_calls, llm_ms, cache_hits, declared_hits, llm_errors, partial_failures, model}`
+- 该端点仅服务前端交互，不纳入 grape CLI 开放能力。
+- 鉴权：`repo` 经 `_resolve_scene_repo_key` 解析后按仓库归属校验（会话 token 不允许跨仓）。
+- 失败语义：任务状态 `error`（模型不可用/无 key/网关不通），前端回退到本地正则；部分技能失败时 `trace.llm_errors>0`，不会静默当作「无需填写」。
+- 任务状态存 `grape_t_scene_custom_env_jobs`，多 worker 共享；TTL 10 分钟；轮询需通过仓库归属校验，且 job 绑定创建时的 `scene_id` 与用户，跨场景/跨用户按 404 处理。

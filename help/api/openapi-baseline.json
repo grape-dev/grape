@@ -17586,6 +17586,153 @@
         "x-token-scope": "dual"
       }
     },
+    "/api/scenes/{scene_id}/custom-env/detect": {
+      "post": {
+        "tags": [
+          "scenes"
+        ],
+        "summary": "Detect custom env vars from bound skills",
+        "description": "AI-assisted detection: read each node's SKILL.md, recall candidate variables by rules, then let the platform LLM decide which ones a user must fill in scene custom config. Returns [{name, fill, placeholder, scope, skill}]. Read-only; result cached by skill content hash.",
+        "operationId": "scenes_custom_env_detect",
+        "parameters": [
+          {
+            "name": "scene_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Scene Id"
+            }
+          },
+          {
+            "name": "repo",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Repo"
+            }
+          },
+          {
+            "name": "lang",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "提示语言：zh | en",
+              "default": "zh",
+              "title": "Lang"
+            },
+            "description": "提示语言：zh | en"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/scenes/{scene_id}/custom-env/detect/jobs/{job_id}": {
+      "get": {
+        "tags": [
+          "scenes"
+        ],
+        "summary": "Poll a custom-env detection job",
+        "description": "Returns {status: running|done|error, items?, skipped?, count?, trace?, error?}. Jobs expire after 10 minutes; ownership is re-checked per request.",
+        "operationId": "scenes_custom_env_detect_job",
+        "parameters": [
+          {
+            "name": "scene_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Scene Id"
+            }
+          },
+          {
+            "name": "job_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Job Id"
+            }
+          },
+          {
+            "name": "repo",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Repo"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
     "/api/scenes/{scene_id}": {
       "get": {
         "tags": [
@@ -38923,7 +39070,7 @@
     ],
     "breaking_version": "2.3.1b1"
   },
-  "x-endpoint-count": 423,
+  "x-endpoint-count": 425,
   "x-groups": [
     "a2a",
     "agents",
@@ -38962,8 +39109,8 @@
     "track",
     "version"
   ],
-  "x-source-commit": "0a845f1ca5",
-  "x-generated-at": "2026-12-07T02:26:50.736534+00:00",
-  "change_reason": "org perf/parity PR #3101: same-batch re-baseline openapi and help artifacts",
-  "updated_at": "2026-12-07T02:26:50.739758+00:00"
+  "x-source-commit": "9423b7095e",
+  "x-generated-at": "2026-12-07T02:41:49.175332+00:00",
+  "change_reason": "rebase onto daily 6504ac4ab0 for PR #3101",
+  "updated_at": "2026-12-07T02:41:49.178557+00:00"
 }
