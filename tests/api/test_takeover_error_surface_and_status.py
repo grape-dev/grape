@@ -202,6 +202,42 @@ def test_list_and_get_session_endpoints_are_200(client):
     assert got.json()["session"]["id"] == sid
 
 
+def test_tko_can_read_own_session_for_git_credential(client):
+    """tko_ 可读自己那条接管会话（工具换券前的 takeoverGet），但不能读别的会话。"""
+    from src.kernel.auth_sdk.auth_token import takeover_session_key
+
+    _seed()
+    sid = _start(client).json()["takeover_id"]
+    _seed(issue_number=102, task_id="t_err_102", seq=9102)
+    other = client.post("/api/takeover/sessions", json={
+        "repo_key": REPO, "issue_number": "102", "platform": "dsh", "host": "test-host",
+    })
+    assert other.status_code == 200, other.text
+    other_sid = other.json()["takeover_id"]
+    _as(client, 1, "tester")
+    # 模拟 tko_ 身份：同一 task_id 的 session_key 必须放行；写入仍另有 progress/finish 校验。
+    app.dependency_overrides[get_current_user_or_api_key] = lambda: {
+        "id": 1, "username": "tester", "auth_type": "takeover",
+        "session_kind": "takeover", "session_key": takeover_session_key("t_err_101"),
+        "token": "tko_x",
+    }
+    own = client.get(f"/api/takeover/sessions/{sid}")
+    assert own.status_code == 200, own.text
+    assert own.json()["session"]["id"] == sid
+    # 不属于该 tko_ 的真实会话必须 403 not_owner，而不是靠 404 侥幸通过
+    denied = client.get(f"/api/takeover/sessions/{other_sid}")
+    assert denied.status_code == 403, denied.text
+    assert denied.json()["code"] == "not_owner"
+    # tko_ 不允许续期：200 但不返回 renew 字段，且显式回 renew_supported=false
+    # （I-2 整改：不再静默忽略，客户端据 renew_supported 判断而非看 200）
+    renewed = client.get(f"/api/takeover/sessions/{sid}", params={"renew": 1})
+    assert renewed.status_code == 200, renewed.text
+    _body = renewed.json()
+    assert "renew" not in _body
+    assert _body["renew_supported"] is False
+    assert "不可续期" in _body["renew_message"]
+
+
 UUID_USER = "00000000-0000-4000-8000-0000000000aa"  # 合成 uuid（RFC 4122 v4 形态）
 
 
@@ -231,6 +267,7 @@ def test_uuid_account_can_start_and_read_takeover(client):
     other = client.get(f"/api/takeover/sessions/{sid}")
     assert other.status_code == 403, other.text
     assert other.json()["code"] == "not_owner"
+    assert other.json()["required_auth"] == "user"
 
 
 def test_same_user_helper_handles_uuid_and_legacy_int():

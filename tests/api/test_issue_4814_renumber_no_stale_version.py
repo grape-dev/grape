@@ -1,7 +1,7 @@
 # tests/api/test_issue_4814_renumber_no_stale_version.py
-"""#4814 迁移 renumber（202611280005→202611280006）守卫：同 #3846 形态。
+"""#4814 迁移 renumber（202612040004→202612040005）守卫：同 #3846 形态。
 
-背景：本 PR 内 #4888 与 #4814 曾同时注册 202611280005，后登记者被版本表判
+背景：本 PR 内 #4888 与 #4814 曾同时注册 202612040004，后登记者被版本表判
 「已执行」永久跳过（全新环境两列不建，容量门禁断链）。renumber 后，模块文件内
 （docstring / post_check 日志 / MIGRATION["version"]）不得再残留旧号——否则后人按
 旧号 grep 排障被误导，且若改回 ``register_migration(**MIGRATION)`` 展开登记会
@@ -12,8 +12,8 @@ from pathlib import Path
 import src.api.db_setup as D
 from src.domains.runtime.migrations import max_concurrent_source_columns as mig
 
-OLD_VERSION = "202611280005"
-NEW_VERSION = "202611280006"
+OLD_VERSION = "202612040004"
+NEW_VERSION = "202612040005"
 MIG_NAME = "issue4814-max-concurrent-source-columns"
 
 
@@ -21,7 +21,7 @@ def test_old_version_not_registered():
     holders = [m.name for m in D._MIGRATIONS if m.version == OLD_VERSION]
     # 005 只允许 #4888 占用（本 PR 撞号事故的另一半）
     assert holders == ["issue4888-agent-tasks-failure-category"], (
-        f"202611280005 的占用者应为 issue4888-agent-tasks-failure-category，实际: {holders}")
+        f"202612040004 的占用者应为 issue4888-agent-tasks-failure-category，实际: {holders}")
     assert MIG_NAME not in holders, f"撞号旧版本仍被 {MIG_NAME} 注册: {OLD_VERSION}"
 
 

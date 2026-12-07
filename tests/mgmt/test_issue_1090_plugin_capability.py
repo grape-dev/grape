@@ -11,6 +11,7 @@ import json
 import os
 import sys
 import time
+import uuid
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 os.environ["DEVOPS_DB_PATH"] = os.path.join(
@@ -37,9 +38,26 @@ def _bind_plugins_port():
 
 @pytest.fixture(autouse=True)
 def _clean_plugin_state():
-    """每个用例前后清理插件契约表 + 清空模块级缓存（防用例间污染）。"""
+    """每个用例前后清理插件契约表 + 清空模块级缓存（防用例间污染）。
+
+    #5431 起安装注册表是能力清单事实源：其他套件 install 落下的
+    `grape_t_plugin_registry` 行会让「空清单」断言误命中，故一并清理。
+    """
     from src.domains.runtime.engine import plugin_state
+
+    def _clear_registry():
+        try:
+            with db_lock:
+                c = db.cursor()
+                c.execute("DELETE FROM grape_t_plugin_skill")
+                c.execute("DELETE FROM grape_t_plugin_registry")
+                db.commit()
+        except Exception:
+            pass  # 表未建（降级用例 DROP 契约表）容忍缺失
+
     plugin_state.invalidate_plugin_cache()
+    _clear_registry()
+    _clear_request_queue_rows()
     yield
     try:
         with db_lock:
@@ -48,7 +66,22 @@ def _clean_plugin_state():
             db.commit()
     except Exception:
         pass  # 降级用例会 DROP 契约表，容忍表缺失
+    _clear_registry()
+    _clear_request_queue_rows()
     plugin_state.invalidate_plugin_cache()
+
+
+def _clear_request_queue_rows():
+    """清理本套件写入的统一确认队列行（含 @huawei/* 协商用例），防跨用例污染。"""
+    try:
+        with db_lock:
+            c = db.cursor()
+            c.execute(
+                "DELETE FROM grape_t_plugin_install_requests "
+                "WHERE plugin_name LIKE 'plug-1090-%' OR plugin_name LIKE '@huawei/%'")
+            db.commit()
+    except Exception:
+        pass  # 降级用例会 DROP 队列表，容忍表缺失
 
 
 def _create_installed_plugins_table():
@@ -280,9 +313,23 @@ class TestPluginNegotiation:
         assert request["source_task"] == "#1090"
         assert request["channel"] == "confirmation_card"
 
-    def test_submit_degrades_without_market_api(self):
-        """B3/市场服务端未合入（契约模块缺失）→ 降级 comment 通道、不抛异常。"""
+    def test_submit_uses_unified_queue_without_market_api(self):
+        """B3/市场服务端未合入（契约模块缺失）→ 入统一确认队列（#5490 已补建表）。"""
         from src.domains.runtime.engine import plugin_negotiation
+        request = {"type": "plugin_install_request", "items": [{"name": "@huawei/obs"}],
+                   "source_task": "#1090", "channel": "confirmation_card"}
+        result = plugin_negotiation.submit_install_request(request)
+        assert result["submitted"] is True
+        assert result["channel"] == "unified_queue"
+        assert "@huawei/obs" in result["queued"]
+        assert result["request"] == request
+
+    def test_submit_degrades_to_comment_when_queue_unavailable(self, monkeypatch):
+        """队列也未就绪/写入失败 → 降级 comment 通道、不抛异常。"""
+        from src.domains.runtime.engine import plugin_negotiation
+        monkeypatch.setattr(
+            plugin_negotiation, "_enqueue_unified_queue",
+            lambda *a, **k: {"ok": False, "queued": [], "deduped": []})
         request = {"type": "plugin_install_request", "items": [{"name": "@huawei/obs"}],
                    "source_task": "#1090", "channel": "confirmation_card"}
         result = plugin_negotiation.submit_install_request(request)
@@ -378,6 +425,17 @@ def _ensure_runtime_contract_schema():
             " updated_at TEXT DEFAULT (datetime('now')),"
             " UNIQUE (name, scope, owner_id))"
         )
+        # 安装注册表（#5431：安装事实源；能力清单兜底/技能来源标注均读此表）
+        c.execute(
+            "CREATE TABLE IF NOT EXISTS grape_t_plugin_registry ("
+            " id TEXT PRIMARY KEY,"
+            " name TEXT NOT NULL UNIQUE,"
+            " version TEXT DEFAULT '1.0.0',"
+            " display_name TEXT DEFAULT '',"
+            " description TEXT DEFAULT '',"
+            " status TEXT DEFAULT 'installed',"
+            " created_at TEXT DEFAULT (datetime('now')))"
+        )
         db.commit()
 
 
@@ -385,9 +443,10 @@ def _mk_registry_plugin(name, status="installed", display="", desc=""):
     with db_lock:
         c = db.cursor()
         c.execute(
-            "INSERT OR REPLACE INTO grape_t_plugin (name, display_name, version, description, status)"
-            " VALUES (?,?,?,?,?)",
-            (name, display or name, "1.0.0", desc or f"{name} 能力说明", status))
+            "INSERT OR REPLACE INTO grape_t_plugin_registry (id, name, display_name, version,"
+            " description, status) VALUES (?,?,?,?,?,?)",
+            (uuid.uuid4().hex, name, display or name, "1.0.0",
+             desc or f"{name} 能力说明", status))
         db.commit()
 
 
@@ -414,6 +473,7 @@ def _cleanup_contract_rows():
     with db_lock:
         c = db.cursor()
         c.execute("DELETE FROM agent_runtimes WHERE name='plug-1090-engine'")
+        c.execute("DELETE FROM grape_t_plugin_registry WHERE name LIKE 'plug-1090-%'")
         c.execute("DELETE FROM grape_t_plugin WHERE name LIKE 'plug-1090-%'")
         db.commit()
 
@@ -530,32 +590,21 @@ class TestRealContractSourceChain:
 
 # ===== 切片6：D1-a 对接 #1089 真实统一确认队列 + Agent 可调用端点 =====
 
-_REQUESTS_DDL_1090 = (
-    "CREATE TABLE IF NOT EXISTS plugin_install_requests ("
-    " id INTEGER PRIMARY KEY AUTOINCREMENT,"
-    " plugin_name TEXT NOT NULL,"
-    " version TEXT DEFAULT '',"
-    " source TEXT DEFAULT 'skill_ref',"
-    " runtime_id INTEGER DEFAULT 0,"
-    " repo_key TEXT DEFAULT '',"
-    " agent_type TEXT DEFAULT '',"
-    " status TEXT DEFAULT 'queued',"
-    " created_at TEXT DEFAULT (datetime('now')),"
-    " updated_at TEXT DEFAULT (datetime('now')))"
-)
+# 队列表 DDL 复用 schema_ddl 单一事实源（A6/A12 改名 + TEXT 主键后夹具与真实结构零漂移）
 
 
 def _ensure_request_queue_table():
+    from src.domains.runtime.schema_ddl import _GRAPE_T_PLUGIN_INSTALL_REQUESTS_DDL
     with db_lock:
         c = db.cursor()
-        c.execute(_REQUESTS_DDL_1090)
+        c.execute(_GRAPE_T_PLUGIN_INSTALL_REQUESTS_DDL)
         db.commit()
 
 
 def _clean_request_queue():
     with db_lock:
         c = db.cursor()
-        c.execute("DELETE FROM plugin_install_requests WHERE plugin_name LIKE 'plug-1090-%'")
+        c.execute("DELETE FROM grape_t_plugin_install_requests WHERE plugin_name LIKE 'plug-1090-%'")
         db.commit()
 
 
@@ -576,7 +625,7 @@ class TestRealQueueNegotiation:
         _clean_request_queue()
 
     def test_submit_enqueues_unified_queue(self):
-        """市场契约未合入 → 入 plugin_install_requests 统一队列（source=agent_report）。"""
+        """市场契约未合入 → 入 grape_t_plugin_install_requests 统一队列（source=agent_report）。"""
         from src.domains.runtime.engine import plugin_negotiation
         result = plugin_negotiation.submit_install_request(
             _request_payload(["plug-1090-obs"]),
@@ -586,7 +635,7 @@ class TestRealQueueNegotiation:
         assert result["queued"] == ["plug-1090-obs"]
         with db_lock:
             row = db.cursor().execute(
-                "SELECT source, repo_key, agent_type, status FROM plugin_install_requests "
+                "SELECT source, repo_key, agent_type, status FROM grape_t_plugin_install_requests "
                 "WHERE plugin_name='plug-1090-obs'").fetchone()
         assert row == ("agent_report", TEST_REPO, "coding", "queued")
 
@@ -602,7 +651,7 @@ class TestRealQueueNegotiation:
         assert second["deduped"] == ["plug-1090-dup"]
         with db_lock:
             n = db.cursor().execute(
-                "SELECT COUNT(*) FROM plugin_install_requests "
+                "SELECT COUNT(*) FROM grape_t_plugin_install_requests "
                 "WHERE plugin_name='plug-1090-dup'").fetchone()[0]
         assert n == 1
 
@@ -611,7 +660,7 @@ class TestRealQueueNegotiation:
         from src.domains.runtime.engine import plugin_negotiation
         with db_lock:
             c = db.cursor()
-            c.execute("DROP TABLE IF EXISTS plugin_install_requests")
+            c.execute("DROP TABLE IF EXISTS grape_t_plugin_install_requests")
             db.commit()
         result = plugin_negotiation.submit_install_request(
             _request_payload(["plug-1090-none"]), repo_key=TEST_REPO)
@@ -660,7 +709,7 @@ class TestAgentNegotiationEndpoints:
         # 会话 token 作用域：repo_key/agent_type 取自 token，不接受越库上报
         with db_lock:
             row = db.cursor().execute(
-                "SELECT repo_key, agent_type, source FROM plugin_install_requests "
+                "SELECT repo_key, agent_type, source FROM grape_t_plugin_install_requests "
                 "WHERE plugin_name='plug-1090-obs'").fetchone()
         assert row == (TEST_REPO, "coding", "agent_report")
 
@@ -668,7 +717,7 @@ class TestAgentNegotiationEndpoints:
         """统一队列未就绪 → 仍 200 + comment 降级回执（核心链路不阻塞）。"""
         with db_lock:
             c = db.cursor()
-            c.execute("DROP TABLE IF EXISTS plugin_install_requests")
+            c.execute("DROP TABLE IF EXISTS grape_t_plugin_install_requests")
             db.commit()
         resp = client.post("/api/plugins/agent/report-missing", json={
             "missing": [{"name": "plug-1090-degraded", "reason": "r"}],
@@ -735,7 +784,7 @@ class TestAgentEndpointRepoAccess:
         assert resp.status_code == 403, resp.text
         with db_lock:
             row = db.cursor().execute(
-                "SELECT COUNT(*) FROM plugin_install_requests "
+                "SELECT COUNT(*) FROM grape_t_plugin_install_requests "
                 "WHERE plugin_name='plug-1090-acl'").fetchone()
         assert row[0] == 0
 

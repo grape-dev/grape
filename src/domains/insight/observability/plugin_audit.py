@@ -286,12 +286,43 @@ def _failed_sum_sql() -> str:
     return f"SUM(CASE WHEN outcome IN ({ph}) THEN 1 ELSE 0 END)", list(FAILED_OUTCOMES)
 
 
+#: 窗口小时数上限（与 stats 的 range_hours 钳制一致：720h = 30 天）
+MAX_RANGE_HOURS = 24 * 30
+#: 序列粒度自动切换阈值：≤72h 小时桶，>72h 天桶（Spec：按 range 自动选粒度）
+_SERIES_HOURLY_MAX_HOURS = 72
+
+
+def _series_width_seconds(range_hours: int, buckets: int) -> int:
+    """时间桶序列的桶宽（秒）：粒度下限自动选，buckets 只允许把桶变得更粗。
+
+    - 粒度（Spec 决策）：range ≤ 72h → 3600s；> 72h → 86400s；
+    - buckets>0 且自然桶数 span/width 超过请求桶数 → 桶宽加粗到 span/buckets
+      （请求更细的桶数不生效，粒度规则是权威）。
+    """
+    span = max(1, int(range_hours)) * 3600
+    width = 3600 if range_hours <= _SERIES_HOURLY_MAX_HOURS else 86400
+    if buckets and buckets > 0:
+        natural = (span + width - 1) // width
+        if natural > int(buckets):
+            width = max(width, (span + int(buckets) - 1) // int(buckets))
+    return max(1, width)
+
+
 def stats(user: Dict[str, Any], range_hours: int = 24, ts_end: str = "",
-          repo: str = "") -> Dict[str, Any]:
+          repo: str = "", include_last_called: bool = False,
+          include_series: bool = False, buckets: int = 0) -> Dict[str, Any]:
     """用户面用量/失败率统计：per-plugin 聚合（**只统计调用者可见仓库**）。
 
     返回 {range_hours, plugins: [{plugin, calls, failed, failure_rate, avg_duration_ms}],
           total_calls, total_failed}。机器级调用（无 repo）不进用户面统计（对齐 query 边界）。
+
+    Issue #5516 扩展（默认关闭，向后兼容——既有返回形状一字不动）：
+    - ``include_last_called=True`` → 每个插件条目新增 ``last_called_at``
+      （窗口内最近一次调用的 ts，MAX 聚合）；
+    - ``include_series=True`` 或 ``buckets>0`` → 每个插件条目额外携带
+      ``series: [{bucket, calls, failed}]``（全桶零填充）；
+      粒度按 range 自动选（≤72h 小时、>72h 天），``buckets`` 只允许把桶加粗
+      （见 ``_series_width_seconds``）。
     """
     from src.domains.insight.observability.overview import RepoNotVisible
     from src.kernel.repo_key import to_repo_key
@@ -303,12 +334,15 @@ def stats(user: Dict[str, Any], range_hours: int = 24, ts_end: str = "",
         if not hit:
             raise RepoNotVisible(repo)
         visible = set(hit)
-    _range = max(1, min(int(range_hours or 24), 24 * 30))
+    _range = max(1, min(int(range_hours or 24), MAX_RANGE_HOURS))
     end_s = str(ts_end or "").strip()
     end_dt = datetime.fromisoformat(end_s) if end_s else datetime.now(timezone.utc)
     if end_dt.tzinfo is None:
         end_dt = end_dt.replace(tzinfo=timezone.utc)
-    start = (end_dt - timedelta(hours=_range)).isoformat()
+    start_dt = end_dt - timedelta(hours=_range)
+    start = start_dt.isoformat()
+    want_series = bool(include_series) or int(buckets or 0) > 0
+    want_last_called = bool(include_last_called) or want_series
 
     empty = {"range_hours": _range, "plugins": [], "total_calls": 0, "total_failed": 0}
     if not visible:
@@ -316,7 +350,8 @@ def stats(user: Dict[str, Any], range_hours: int = 24, ts_end: str = "",
     ph = ",".join("?" * len(visible))
     fail_sql, fail_params = _failed_sum_sql()
     sql = ("SELECT plugin, COUNT(*), " + fail_sql + ", AVG(duration_ms)"
-           " FROM grape_t_plugin_call_logs WHERE repo_key IN (" + ph + ") AND ts >= ? AND ts <= ?"
+           + (", MAX(ts)" if want_last_called else "")
+           + " FROM grape_t_plugin_call_logs WHERE repo_key IN (" + ph + ") AND ts >= ? AND ts <= ?"
            " GROUP BY plugin ORDER BY 2 DESC")
     # 占位符顺序：IN(?,?)（SELECT 聚合里）→ 仓库 IN → 时间窗两端
     params = fail_params + sorted(visible) + [start, end_dt.isoformat()]
@@ -326,21 +361,189 @@ def stats(user: Dict[str, Any], range_hours: int = 24, ts_end: str = "",
         with db_lock:
             c = db.cursor()
             c.execute(sql, tuple(params))
-            for name, calls, failed, avg_ms in c.fetchall():
+            for row in c.fetchall():
+                name, calls, failed, avg_ms = row[:4]
                 calls_i, failed_i = int(calls or 0), int(failed or 0)
-                plugins.append({
+                entry = {
                     "plugin": name,
                     "calls": calls_i,
                     "failed": failed_i,
                     "failure_rate": round(failed_i / calls_i, 4) if calls_i else 0.0,
                     "avg_duration_ms": int(avg_ms or 0),
-                })
+                }
+                if want_last_called:
+                    entry["last_called_at"] = str(row[4] or "") or None
+                plugins.append(entry)
     except Exception as e:
         log.warning(f"grape_t_plugin_call_logs stats failed: {e}")
         return empty
+    if want_series:
+        width = _series_width_seconds(_range, int(buckets or 0))
+        n = max(1, (int((end_dt - start_dt).total_seconds()) + width - 1) // width)
+        series_map: Dict[str, List[Dict[str, Any]]] = {
+            p["plugin"]: [{"bucket": (start_dt + timedelta(seconds=i * width)).isoformat(),
+                           "calls": 0, "failed": 0} for i in range(n)]
+            for p in plugins
+        }
+        try:
+            from src.kernel.session_manager import db, db_lock
+            with db_lock:
+                c = db.cursor()
+                c.execute("SELECT plugin, ts, outcome FROM grape_t_plugin_call_logs"
+                          f" WHERE repo_key IN ({ph}) AND ts >= ? AND ts <= ?",
+                          tuple(sorted(visible) + [start, end_dt.isoformat()]))
+                rows = c.fetchall()
+            for name, ts, outcome in rows or []:
+                pl = series_map.get(str(name))
+                if pl is None:
+                    continue
+                try:
+                    dt = datetime.fromisoformat(str(ts))
+                except (TypeError, ValueError):
+                    continue
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                delta = (dt - start_dt).total_seconds()
+                if delta < 0 or delta > int((end_dt - start_dt).total_seconds()):
+                    continue
+                idx = min(int(delta // width), n - 1)
+                pl[idx]["calls"] += 1
+                if str(outcome) in FAILED_OUTCOMES:
+                    pl[idx]["failed"] += 1
+        except Exception as e:
+            # 序列失败不连累聚合数：保持零填充序列（聚合口径仍来自上一条 SQL）
+            log.warning(f"grape_t_plugin_call_logs stats series failed: {e}")
+        for p in plugins:
+            p["series"] = series_map.get(p["plugin"], [])
     return {"range_hours": _range, "plugins": plugins,
             "total_calls": sum(p["calls"] for p in plugins),
             "total_failed": sum(p["failed"] for p in plugins)}
+
+
+# ---------------------------------------------------------------- 覆盖矩阵（Issue #5516）
+
+#: 自报单元格的来源常量（契约：不得据此断言安装事实，只作线索）
+SELF_REPORT_SOURCE = "runtime_self_report"
+
+
+def _parse_self_report(raw: Any) -> Dict[str, Dict[str, str]]:
+    """agent_runtimes.installed_plugins 自报 JSON → {插件名: {version}}。
+
+    条目宽松适配（与 plugin_state._read_self_report_plugins 同口径）：
+    dict 条目取 name/version；字符串条目 version 置空。损坏/空值 → 空字典。
+    """
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except (json.JSONDecodeError, TypeError, ValueError) as _je:
+            log.warning(f"plugin self-report json ignored: {_je}")
+            return {}
+    if not isinstance(raw, list):
+        return {}
+    out: Dict[str, Dict[str, str]] = {}
+    for item in raw:
+        if isinstance(item, dict):
+            name = str(item.get("name") or "").strip()
+            if not name:
+                continue
+            out[name] = {"version": str(item.get("version") or "").strip()}
+        elif isinstance(item, str):
+            name = item.strip()
+            if name:
+                out[name] = {"version": ""}
+    return out
+
+
+def coverage(user: Dict[str, Any], repo: str = "",
+             include_disabled: bool = False) -> Dict[str, Any]:
+    """全引擎插件安装覆盖矩阵（Issue #5516；`GET /api/obs/plugin-coverage` 数据源）。
+
+    边界（#5431 / #5490 固化纪律）：
+    - **行集合 = 安装注册表** ``grape_t_plugin_registry``（安装事实唯一来源）；
+      引擎自报不答安装，格值只作线索（source=runtime_self_report）。
+    - **disabled 过滤单点**：``include_disabled=False`` 时经
+      ``plugin_state._read_disabled_plugin_names`` 剔除（#5490 单点语义，
+      不在本模块另写第二套过滤）；=True 时行保留并按注册表 status 原样标出。
+    - **可见性**：引擎列 = 调用者可见凭据下的已安装引擎（installed=1）；越权
+      ``repo`` 抛 RepoNotVisible（路由转 404）。行集合是平台侧安装事实，不受
+      引擎可见性影响（无可见引擎时 rows 仍在、cells 为空）。
+    - **自报缺格**：引擎自报未列出该插件（或 installed_plugins 列缺失，B5 #1088
+      契约未落库）→ presence=missing（不混淆「未自报」与「未安装」）。
+    """
+    from src.domains.insight.observability.overview import _scope_keys
+
+    repo_keys = _scope_keys(user, repo)
+
+    engines: List[Dict[str, Any]] = []
+    try:
+        from src.domains.insight.observability.overview import is_personal_scope
+        from src.domains.runtime import public as runtime_public
+        org_id = str(user.get("org_id") or "")
+        cred_ids = runtime_public.credential_ids_visible(
+            org_id=org_id, personal_org=is_personal_scope(org_id),
+            uname=str(user.get("username") or ""), repo_keys=repo_keys)
+        for rid, name, display, status, healthy, last_seen, self_report in \
+                runtime_public.plugin_coverage_engine_rows_any(cred_ids):
+            engines.append({
+                "runtime_id": int(rid),
+                "engine_name": str(display or name or ""),
+                "status": str(status or "offline"),
+                "healthy": bool(int(healthy or 0)),
+                "last_seen_at": (str(last_seen) if last_seen else None),
+                "_report": _parse_self_report(self_report),
+            })
+    except Exception as e:
+        log.warning(f"plugin coverage engines failed: {e}")
+
+    disabled: set = set()
+    if not include_disabled:
+        try:
+            from src.domains.runtime.engine.plugin_state import _read_disabled_plugin_names
+            disabled = _read_disabled_plugin_names()
+        except Exception as e:
+            # 名单读失败降级空集（fail-open 只影响展示，不阻塞端点）；#5490 单点仍唯一
+            log.warning(f"plugin coverage disabled names failed: {e}")
+
+    rows: List[Dict[str, Any]] = []
+    try:
+        from src.kernel.session_manager import db, db_lock
+        with db_lock:
+            c = db.cursor()
+            c.execute("SELECT name, version, display_name, status FROM grape_t_plugin_registry"
+                      " ORDER BY name")
+            for name, version, display_name, status in c.fetchall():
+                pname = str(name or "")
+                if not pname or (not include_disabled and pname in disabled):
+                    continue
+                cells: Dict[str, Dict[str, str]] = {}
+                for eng in engines:
+                    reported = (eng["_report"] or {}).get(pname)
+                    if reported is not None:
+                        cells[str(eng["runtime_id"])] = {
+                            "presence": "present",
+                            "version": reported.get("version") or "",
+                            "source": SELF_REPORT_SOURCE,
+                        }
+                    else:
+                        cells[str(eng["runtime_id"])] = {
+                            "presence": "missing",
+                            "version": "",
+                            "source": SELF_REPORT_SOURCE,
+                        }
+                rows.append({
+                    "plugin": pname,
+                    "display_name": str(display_name or ""),
+                    "version": str(version or ""),
+                    "status": str(status or "installed"),
+                    "cells": cells,
+                })
+    except Exception as e:
+        log.warning(f"plugin coverage registry rows failed: {e}")
+
+    for eng in engines:
+        eng.pop("_report", None)
+    return {"engines": engines, "rows": rows,
+            "include_disabled": bool(include_disabled), "repo": str(repo or "")}
 
 
 def runtime_stats(runtime_id: int, window_hours: int = 1) -> Dict[str, Any]:

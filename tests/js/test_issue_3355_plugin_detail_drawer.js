@@ -1,8 +1,10 @@
 /*
- * Issue #3355 — 切片1：插件详情抽屉化（P3-1）
+ * Issue #3355 — 插件详情契约（2026-12 整页化改造后的重写）
  *
- * Seam（用户可见行为）：插件市场详情不再是整页替换，而是右侧抽屉浮层；
- * 关闭抽屉后列表筛选/滚动状态保持不变（列表不卸载、不重拉）。
+ * 历史：切片1 原契约为右侧抽屉（pm__drawer-mask）。2026-12 导航/详情改造
+ * （PR #3058：63693ec44e 整页新开结构，替代 tab 化方案）后，详情改为
+ * 整页新开——点卡片 → 列表消失 → 详情页整页渲染，back 返回列表。
+ * 本测试断言重写为整页契约，并守护「抽屉残留不回潮」。
  */
 const assert = require('assert');
 const fs = require('fs');
@@ -20,36 +22,28 @@ function check(name, fn) {
   console.log('  ✓ ' + name);
 }
 
-check('详情不再是整页替换：列表不随 detail 卸载', function () {
-  assert.ok(!/v-if="!detail"/.test(MARKET_TPL), '列表不应再以 v-if="!detail" 整页分支包裹');
-  assert.ok(!/det-back/.test(MARKET_TPL), '不应保留整页详情返回按钮');
-  assert.ok(!/function backToList\(/.test(MARKET), '不应再保留 backToList 整页返回');
+check('详情为整页新开结构：detailOpen 时整页渲染详情，列表分支独立', function () {
+  assert.ok(/v-if="detailOpen"[\s\S]*pm-detail-page/.test(MARKET_TPL),
+    'detailOpen 时应有 pm-detail-page 整页详情');
+  assert.ok(/v-if="!detailOpen"/.test(MARKET_TPL),
+    '列表应以 v-if="!detailOpen" 与详情互斥（整页替换，非浮层共存）');
 });
 
-check('详情抽屉：右侧自研 overlay（遮罩 + 右缘面板 + 点击遮罩关闭）', function () {
-  assert.ok(/pm__drawer-mask/.test(MARKET_TPL), '应有抽屉遮罩层');
-  assert.ok(/pm__drawer\b/.test(MARKET_TPL), '应有抽屉面板容器');
-  assert.ok(/@click\.self="closeDetail"/.test(MARKET_TPL), '点击遮罩空白处应关闭抽屉');
-  assert.ok(/pm__drawer-mask\s*{/.test(MARKET), '遮罩应有样式（自研，不引组件库）');
-  assert.ok(/\.pm__drawer\s*{/.test(MARKET), '抽屉面板应有样式');
-  assert.ok(/right:\s*0/.test(MARKET), '抽屉应贴右缘（右侧抽屉）');
+check('抽屉契约已退役：无 pm__drawer 残留', function () {
+  assert.ok(!/pm__drawer-mask/.test(MARKET_TPL), '不应残留抽屉遮罩层');
+  assert.ok(!/pm__drawer\b/.test(MARKET_TPL), '不应残留抽屉面板容器');
 });
 
-check('抽屉开关走 detailOpen 状态，openDetail 打开抽屉', function () {
-  assert.ok(/detailOpen = ref\(/.test(MARKET), '应存在 detailOpen 抽屉开关状态');
-  const i = MARKET.indexOf('function openDetail(');
-  assert.ok(i >= 0, '应存在 openDetail');
-  const seg = MARKET.slice(i, i + 500);
-  assert.ok(/detailOpen\.value = true/.test(seg), 'openDetail 应打开抽屉');
+check('整页返回：详情页有返回列表入口', function () {
+  assert.ok(/closeDetail/.test(MARKET_TPL), '详情模板应有返回/关闭入口（closeDetail）');
 });
 
-check('关闭仅复位抽屉态：不重拉列表（筛选/滚动保持）', function () {
+check('返回仅复位整页态：detailOpen=false，不重拉列表', function () {
   const i = MARKET.indexOf('function closeDetail(');
-  assert.ok(i >= 0, '应存在 closeDetail');
-  const seg = MARKET.slice(i, i + 600);
-  assert.ok(/detailOpen\.value = false/.test(seg), 'closeDetail 应关闭抽屉');
-  assert.ok(!/loadPlugins\(\)/.test(seg), '关闭抽屉不得重拉列表');
+  const seg = MARKET.slice(i, i + 500);
+  assert.ok(/detailOpen\.value = false/.test(seg), 'closeDetail 应复位 detailOpen');
+  assert.ok(!/loadPlugins\(\)/.test(seg), '返回列表不得重拉（保持筛选/滚动状态）');
   assert.ok(/'plugins:' \+ tab\.value/.test(seg), '应复位视图哨兵到列表态');
 });
 
-console.log('\n#3355 详情抽屉契约通过 (' + passed + '/4)');
+console.log('\n#3355 详情整页契约通过 (' + passed + '/4)');

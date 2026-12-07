@@ -22,6 +22,9 @@
    name/version/display_name/description/author/category/entry，
    差异条目 {field, expected(HEAD), actual(包)}；manifest.source.ref
    与声明的 source_ref 互校（不一致 → mismatch）。
+   派生包（B1 由包内 A1 plugin.json 派生，Issue #5430）改比包内原始
+   plugin.json 与 HEAD plugin.json（A1_DIFF_FIELDS），并在 consistency
+   里以 manifest_compared 标明比对清单来源。
 3. canonical_content_hash：树指纹 = 相对路径排序后逐条
    sha256(path + "\\0" + bytes)，再对排序条目整体 sha256（跨打包器可复现，
    与既有 ZIP 字节 content_hash 互补，后者保留用于下载防篡改）。
@@ -66,6 +69,14 @@ SOFT_DOC_FILES = ("README.md", "CHANGELOG.md")
 # manifest 逐字段必比清单（Spec：逐字段 diff 且显式列出）
 MANIFEST_DIFF_FIELDS = ("name", "version", "display_name", "description",
                         "author", "category", "entry")
+# 派生包（B1 由包内 A1 plugin.json 机械派生）改用 A1 原始清单对 HEAD 比对：
+# 派生字段（display_name/author/category/entry）本就由 A1 投影而来，与 HEAD
+# plugin.json（A1，schema 不含 display_name/author/category）必不相符——按 B1
+# 字段比会把 repo-scope 正式发布路径 100% 拦成 MANIFEST_FIELD_MISMATCH
+#（QA 复审阻断项）。A1 字段清单 = contracts/plugin.schema.json properties
+#（additionalProperties=false，无未声明字段）。
+A1_DIFF_FIELDS = ("name", "version", "description", "compat", "adapters",
+                  "commands", "credentials", "permissions", "bundled_skills")
 
 _SHA40_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 
@@ -137,16 +148,18 @@ def canonical_tree_hash(files: dict) -> str:
     return hashlib.sha256("\n".join(lines).encode("utf-8")).hexdigest()
 
 
-def diff_manifests(package_manifest: dict, head_manifest: dict) -> list:
+def diff_manifests(package_manifest: dict, head_manifest: dict,
+                   fields: tuple = MANIFEST_DIFF_FIELDS) -> list:
     """manifest 逐字段 diff：HEAD = expected，包 = actual。
 
     差异条目 {field, expected, actual}；entry 等结构字段按 canonical JSON
-    归一后比较（键序不影响判定）。仅比 MANIFEST_DIFF_FIELDS 必比字段。
+    归一后比较（键序不影响判定）。默认只比 MANIFEST_DIFF_FIELDS 必比字段；
+    派生包传 A1_DIFF_FIELDS（包内原始 plugin.json vs HEAD plugin.json）。
     """
     diffs = []
     pkg = package_manifest if isinstance(package_manifest, dict) else {}
     head = head_manifest if isinstance(head_manifest, dict) else {}
-    for field in MANIFEST_DIFF_FIELDS:
+    for field in fields:
         actual = pkg.get(field)
         expected = head.get(field)
         if _canonical_value(actual) != _canonical_value(expected):
@@ -160,6 +173,21 @@ def _canonical_value(value):
         return json.dumps(value, ensure_ascii=False, sort_keys=True,
                           separators=(",", ":"))
     return value
+
+
+def _load_package_plugin_json(plugin_dir: str) -> dict:
+    """读包内原始 A1 plugin.json（派生包的权威清单；解析失败抛异常）。
+
+    派生包的 B1 manifest.json 由本文件机械派生，来源一致性必须回到原始 A1
+    清单与 HEAD plugin.json 比对（Issue #5430 QA 复审阻断项）。
+    """
+    path = os.path.join(plugin_dir, "plugin.json")
+    with open(path, "rb") as f:
+        raw = f.read()
+    manifest = json.loads(raw.decode("utf-8-sig"))
+    if not isinstance(manifest, dict):
+        raise ValueError("plugin.json 必须是 JSON 对象")
+    return manifest
 
 
 def fetch_source_repo_snapshot(source_repo: str, branch: str = "",
@@ -358,13 +386,16 @@ def _archive_tree(archive: bytes) -> dict:
 def evaluate_source_consistency(plugin_dir: str, manifest: dict,
                                  source_repo: str, source_ref: str,
                                  branch: str = "",
-                                 use_platform_credentials: bool = False) -> dict:
+                                 use_platform_credentials: bool = False,
+                                 manifest_derived: bool = False) -> dict:
     """一致性门控评估（同步；路由层经 threadpool 调用）。
 
     返回 ``consistency`` 对象：
     - status: pass（一致）/ mismatch（拦截，路由层 409）/ unverified（降级告警）
     - reasons: 拦截原因结构化清单（{code, message, ...}）
     - manifest_diff: 逐字段差异清单（{field, expected, actual}）
+    - manifest_compared: 比对清单来源（plugin.json = 派生包 A1 原始清单 /
+      manifest.json = 显式 B1）
     - canonical_hash: {package, head} 树指纹；hash_files: 差异文件明细
     - files_compared: 参与哈希比对的文件清单（AC3：展示参与比对文件）
     - warnings: 非拦截类告警（软文档缺失 / 平台凭据降级等）
@@ -372,6 +403,10 @@ def evaluate_source_consistency(plugin_dir: str, manifest: dict,
     branch：目标分支声明位（Spec 决策表「该仓目标分支」；空 = 默认分支）。
     use_platform_credentials：路由层授权门结果（请求者对来源仓的成员资格/
     归属校验，QA 安全修复②）；False 时快照读取仅匿名，私仓 → unverified。
+    manifest_derived：包内 B1 由 A1 plugin.json 机械派生（Issue #5430）时为
+    True —— 逐字段 diff 改用**包内原始 plugin.json vs HEAD plugin.json**
+    （A1_DIFF_FIELDS），不拿派生投影比 A1（QA 复审阻断项：派生字段
+    display_name/author/category/entry 与 HEAD A1 必不相符）。
 
     评估顺序（QA 修复⑤：全程无 fail-fast，原因累计后统一判定）：
     来源快照 → sha 比对 → manifest 逐字段 diff → canonical 树指纹比对；
@@ -382,6 +417,7 @@ def evaluate_source_consistency(plugin_dir: str, manifest: dict,
             "source_branch": (branch or "").strip(),
             "head_sha": "", "default_branch": "",
             "reasons": [], "manifest_diff": [],
+            "manifest_compared": "plugin.json" if manifest_derived else "manifest.json",
             "canonical_hash": {}, "hash_files": {}, "files_compared": [],
             "warnings": []}
     snapshot = fetch_source_repo_snapshot(base["source_repo"],
@@ -435,7 +471,7 @@ def evaluate_source_consistency(plugin_dir: str, manifest: dict,
                         f"缺少必备文件 plugin.json，无法核验来源 manifest")})
         return {**base, "status": "mismatch"}
 
-    # AC2：manifest 逐字段 diff（HEAD=expected，包=actual），差异显式列出
+    # AC2-pre：解析 HEAD plugin.json（A1 权威清单）
     try:
         head_manifest = json.loads(
             head_manifest_text.decode("utf-8-sig") if isinstance(head_manifest_text, bytes)
@@ -447,12 +483,32 @@ def evaluate_source_consistency(plugin_dir: str, manifest: dict,
             "code": "HEAD_PLUGIN_JSON_INVALID",
             "message": f"来源仓 HEAD plugin.json 不是合法 JSON: {e}"})
         return {**base, "status": "mismatch"}
-    base["manifest_diff"] = diff_manifests(manifest, head_manifest)
+
+    # AC2：manifest 逐字段 diff（HEAD=expected，包=actual），差异显式列出。
+    # Issue #5430：派生包的 B1 是 A1 的最小投影（display_name=name、author=""、
+    # category=other、entry 由 adapters 推导），拿它与 HEAD A1 plugin.json 按
+    # B1 字段比必然 MANIFEST_FIELD_MISMATCH。派生包改比**包内原始 plugin.json**
+    # 与 HEAD plugin.json（A1_DIFF_FIELDS）——这才是「上架包 == HEAD 产物」的
+    # 权威语义（QA 复审阻断项）。
+    if manifest_derived:
+        try:
+            package_a1 = _load_package_plugin_json(plugin_dir)
+        except Exception as e:
+            base["reasons"].append({
+                "code": "PLUGIN_JSON_INVALID",
+                "message": f"包内 plugin.json（派生源清单）不是合法 JSON: {e}"})
+            return {**base, "status": "mismatch"}
+        base["manifest_diff"] = diff_manifests(
+            package_a1, head_manifest, A1_DIFF_FIELDS)
+        compared_label = "包内原始 plugin.json（A1）"
+    else:
+        base["manifest_diff"] = diff_manifests(manifest, head_manifest)
+        compared_label = "包内 manifest.json"
     if base["manifest_diff"]:
         fields = ", ".join(d["field"] for d in base["manifest_diff"])
         base["reasons"].append({
             "code": "MANIFEST_FIELD_MISMATCH",
-            "message": (f"包内 manifest.json 与来源仓 HEAD plugin.json "
+            "message": (f"{compared_label} 与来源仓 HEAD plugin.json "
                         f"逐字段比对不一致：{fields}"),
             "diff": base["manifest_diff"]})
 
@@ -465,8 +521,11 @@ def evaluate_source_consistency(plugin_dir: str, manifest: dict,
     head_hash = canonical_tree_hash(head_map)
     base["canonical_hash"] = {"package": pkg_hash, "head": head_hash}
     base["hash_files"] = hash_detail
-    # 包内同时携带 plugin.json 时逐字节比对（与 HEAD 不一致 = 非 HEAD 产物）
-    if "plugin.json" in pkg_files and pkg_files["plugin.json"] != head_files.get("plugin.json"):
+    # 包内同时携带 plugin.json 时逐字节比对（与 HEAD 不一致 = 非 HEAD 产物）。
+    # 派生包跳过：其权威比对已由 A1_DIFF_FIELDS 语义 diff 覆盖（换行/缩进差异
+    # 不构成产物漂移，语义相同即视为 HEAD 产物）。
+    if (not manifest_derived and "plugin.json" in pkg_files
+            and pkg_files["plugin.json"] != head_files.get("plugin.json")):
         base["reasons"].append({
             "code": "PLUGIN_JSON_CONTENT_MISMATCH",
             "message": "包内 plugin.json 与来源仓 HEAD plugin.json 内容不一致（逐字节比对）"})

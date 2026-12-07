@@ -1,4 +1,4 @@
-"""agent_runtimes 的 max_concurrent 派生来源列（迁移 202611280006）。
+"""agent_runtimes 的 max_concurrent 派生来源列（迁移 202612040005）。
 
 Issue #4814 B：云引擎 ``max_concurrent`` 由 provider ``max_sandboxes`` 派生
 （``min(派生基线, max_sandboxes)``，只向下收敛）。原实现只做 ``min(现值, provider_max)``
@@ -62,13 +62,13 @@ def verify_max_concurrent_source_columns(conn=None) -> None:
     missing = [col for col, _ddl in COLUMNS if col not in cols]
     if missing:
         raise RuntimeError(
-            f"202611280006 post_check 未收敛：{TABLE} 缺列 {missing}"
+            f"202612040005 post_check 未收敛：{TABLE} 缺列 {missing}"
             f"（不盖章，下次启动重试）")
-    log.info(f"202611280006 post_check 通过：{TABLE} max_concurrent 来源列齐全")
+    log.info(f"202612040005 post_check 通过：{TABLE} max_concurrent 来源列齐全")
 
 
 MIGRATION = {
-    "version": "202611280006",
+    "version": "202612040005",
     "name": "issue4814-max-concurrent-source-columns",
     "kind": "safe",
     "fn": add_max_concurrent_source_columns,

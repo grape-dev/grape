@@ -5397,14 +5397,21 @@ def get_runtime_id_by_name(name: str, scope: str = "global", owner_id: str = "")
         from src.kernel.domain_read import runtime_lib as _ru_lib_145cfe_f
         _ru_lib_145cfe = _ru_lib_145cfe_f(foreign_only=True)
         if _ru_lib_145cfe is not None:
-            row = _ru_lib_145cfe.read_one(
-                "agent_runtimes_145cfe_excl_local" if _skip_local else "agent_runtimes_145cfe",
-                (name, scope, owner_id))
+            # 分支内使用字面量查询名，避免动态名字绕过 A3 闭包门禁。
+            if _skip_local:
+                row = _ru_lib_145cfe.read_one(
+                    "agent_runtimes_145cfe_excl_local", (name, scope, owner_id))
+            else:
+                row = _ru_lib_145cfe.read_one(
+                    "agent_runtimes_145cfe", (name, scope, owner_id))
         else:
             # agent_runtimes 归运行域：具名查询（含凭据吊销过滤与 online 优先排序，任意拓扑）
-            row = _rt.read_one_any(
-                "runtime_id_by_name_scope_owner_excl_local" if _skip_local
-                else "runtime_id_by_name_scope_owner", (name, scope, owner_id))
+            if _skip_local:
+                row = _rt.read_one_any(
+                    "runtime_id_by_name_scope_owner_excl_local", (name, scope, owner_id))
+            else:
+                row = _rt.read_one_any(
+                    "runtime_id_by_name_scope_owner", (name, scope, owner_id))
         return row[0] if row else None
 
 def ensure_default_backend(name: str = "opencode", scope: str = "global"):

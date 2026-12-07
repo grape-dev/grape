@@ -92,3 +92,16 @@ def pack_directory(dir_path: str) -> bytes:
         for rel, path in _iter_package_files(root):
             zf.write(path, rel)
     return buf.getvalue()
+
+
+def pack_files(files: dict) -> bytes:
+    """把内存包（相对路径 → 文本）打包为 zip 字节流（Issue #5518）。
+
+    包根形态与 `pack_directory` 一致（相对路径直接作为 zip 条目名），
+    排序保证产物确定（同一生成物字节可复现）。
+    """
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        for rel in sorted(files or {}):
+            zf.writestr(rel, files[rel])
+    return buf.getvalue()

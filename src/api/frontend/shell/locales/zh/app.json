@@ -26,7 +26,7 @@
     "sub_skill_detail": "子技能详情",
     "gitcode_repo": "仓库设置",
     "scene_center": "项目场景",
-    "scene_skill_market": "场景·技能",
+    "scene_skill_market": "市场",
     "scene_market": "场景市场",
     "skill_market": "技能市场",
     "organizations": "组织管理",
@@ -38,7 +38,7 @@
   "sidebar": {
     "workspace": "工作区",
     "devops_agents": "DevOps Agents",
-    "devops_market": "场景中心",
+    "devops_market": "市场中心",
     "knowledge": "知识库",
     "account": "用户设置",
     "device_center": "设备中心",
@@ -393,7 +393,7 @@
   "nav_groups": {
     "workspace": "工作区",
     "devops_agents": "DevOps Agents",
-    "devops_market": "场景中心",
+    "devops_market": "市场中心",
     "knowledge": "知识库",
     "account": "用户设置",
     "device_center": "设备中心",

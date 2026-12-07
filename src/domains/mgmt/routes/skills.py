@@ -32,6 +32,7 @@ _SYSTEM_AGENT_TAGS = {"vod", "issue", "coding", "qa", "sre", "chat", "auto",
 
 # skill 归运行域：列表/统计/单行读取走该域原语或具名查询
 from src.domains.runtime import public as _rt_skills
+from src.kernel.config import env_int  # CS3-08：整型 env 统一受控解析（与接管侧共用）
 from src.api.auth_caps import bound_repo_key, is_repo_session, session_can_write_repo
 # 会话作用域拒绝码的规范来源（git-repo 透传层同一枚码），本文件只用别名，别再写裸字面量
 from src.api.session_repo_scope import ERROR_CODE as SESSION_REPO_SCOPE_ERROR
@@ -41,7 +42,10 @@ SESSION_SCOPE_NOT_REPO_ERROR = "REPO_SCOPE_NOT_SESSION_WRITABLE"
 router = APIRouter(prefix="/api/skills", tags=["skills"])
 
 # 解压后总大小上限（zip 炸弹防护，见 obs-skill-storage-design.md §7）
-MAX_EXTRACT_BYTES = int(os.environ.get("SKILL_MAX_EXTRACT_BYTES", str(100 * 1024 * 1024)))
+MAX_EXTRACT_BYTES = env_int("SKILL_MAX_EXTRACT_BYTES", 100 * 1024 * 1024,
+                            why="zip 解压后总字节上限（zip 炸弹防护，见 obs-skill-storage-design.md §7）")
+# CS3-08 整改（PR #2871）：与接管侧 SKILL_ZIP_MAX_BYTES 共用同一解析（config.env_int），
+# env 填错只告警回退默认，不在 import 期抛错。
 
 #: 合规 repo 参数：owner/repo，可带已注册 provider 前缀（Issue #1790/#1786 移植）
 _REPO_PARAM_RE = re.compile(r"^(?:([a-z][a-z0-9_-]{0,20}):)?[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
@@ -787,6 +791,8 @@ def _decorate_skill_detail(payload: dict, user: dict, scope: str, content: str) 
     payload["created_by"] = (extra[4] if extra else "") or ""
     payload["updated_by"] = (extra[5] if extra else "") or ""
     payload["summary"] = _clean_summary(summary or payload.get("description") or "")
+    # Issue #5463：详情同口径附带来源插件标注（与列表共用一次批量映射）。
+    payload["source_plugin"] = _plugin_source_map().get(payload.get("name") or "", "")
     # Issue #3855：前端编辑入口与后端鉴权同源——官方技能仅管理员可改名。
     payload["can_edit_display_name"] = (
         scope != "official") or _is_official_skill_admin(user)
@@ -844,6 +850,21 @@ def _version_from_content(content: str) -> str:
 # 2026-11-20 修复：合并冲突时定义被吃掉、只留下调用 → list_skills NameError 500。
 REPO_PARAM_FORMAT_MESSAGE = "repo 参数格式应为 owner/repo"
 REPO_PARAM_PROVIDER_PREFIXES = ("gitcode", "github")
+
+
+def _plugin_source_map() -> dict[str, str]:
+    """Issue #5463：技能 → 来源插件标注映射（skill_name → 插件 display_name）。
+
+    一次批量 JOIN（`registry.plugin_skill_source_map()`），列表/详情共用；
+    标注是增量字段，映射查询故障时降级为空标注（log 留痕），不影响主体数据。
+    """
+    try:
+        from src.domains.mgmt.plugins.registry import plugin_skill_source_map
+        return plugin_skill_source_map() or {}
+    except Exception:
+        from src.kernel.config import log
+        log.exception("skills: plugin_skill_source_map failed (来源标注降级为空)")
+        return {}
 
 
 def _validate_repo_param(repo: str) -> None:
@@ -1003,6 +1024,11 @@ def list_skills(user: dict = Depends(require_org_member), repo: Annotated[str, Q
         s["scene_count"] = stats.get("scene_count", 0)
         s["repo_count"] = stats.get("repo_count", 0)
         s["scenes"] = scenes_map.get(s["id"], [])
+
+    # Issue #5463：技能市场「来自插件 X」来源标注——整页一次批量映射（无 N+1）。
+    source_map = _plugin_source_map()
+    for s in skills:
+        s["source_plugin"] = source_map.get(s["name"], "")
 
     if use_paging:
         return {"skills": skills, "total": total, "page": page, "page_size": page_size}

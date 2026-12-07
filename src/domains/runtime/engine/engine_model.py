@@ -1203,7 +1203,7 @@ if __name__ == "__main__":
 # 平台线单机解析器 + _PARSERS + 指纹缓存 + detect_engine_model（settings.py #865 引用）
 _MAX_MODEL_LEN = 120
 
-# 平台线单机解析器 + _PARSERS + 指纹缓存 + detect_engine_model（settings.py #865 引用）
+
 def _sanitize(value) -> str:
     v = str(value or "").strip()
     return v[:_MAX_MODEL_LEN]

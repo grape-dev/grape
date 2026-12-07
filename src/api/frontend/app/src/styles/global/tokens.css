@@ -32,6 +32,21 @@
   --glass-border:rgba(0,0,0,.06);         /* 玻璃/面板描边 */
   --glass-hero:rgba(255,255,255,.72);
   --glass-hero-strong:rgba(255,255,255,.85);
+
+  /* ── 图表/插件 scope 色板令牌（PR #3058 D2：主壳真源；light 档）──────────
+     原定义只落在 app/src/styles/tokens.css（SPA 入口独占），主壳加载的
+     本文件缺档 → var() 回退链失效、cssToken() 恒取回退色。改一处改四块。 */
+  --chart-danger: #d64545;
+  --chart-info: #4a7fd1;
+  --chart-success: #15803d;
+  --chart-warn: #b45309;
+  --chart-warn-soft: rgba(245, 158, 11, 0.12);
+  --scope-official-1: #7ea48c;
+  --scope-official-2: #4b7359;
+  --scope-repo-1: #8fa9c4;
+  --scope-repo-2: #53688a;
+  --scope-user-1: #a49ac0;
+  --scope-user-2: #72638f;
 }
 
 [data-theme="apple"]{
@@ -60,6 +75,21 @@
   --glass-solid:#ffffff;                  /* 玻璃实心档：需要完全不透的地方 */
   --glass-blur:20px;
   --glass-border:rgba(0,0,0,.06);         /* 玻璃/面板描边 */
+
+  /* ── 图表/插件 scope 色板令牌（PR #3058 D2：主壳真源；light 档）──────────
+     原定义只落在 app/src/styles/tokens.css（SPA 入口独占），主壳加载的
+     本文件缺档 → var() 回退链失效、cssToken() 恒取回退色。改一处改四块。 */
+  --chart-danger: #d64545;
+  --chart-info: #4a7fd1;
+  --chart-success: #15803d;
+  --chart-warn: #b45309;
+  --chart-warn-soft: rgba(245, 158, 11, 0.12);
+  --scope-official-1: #7ea48c;
+  --scope-official-2: #4b7359;
+  --scope-repo-1: #8fa9c4;
+  --scope-repo-2: #53688a;
+  --scope-user-1: #a49ac0;
+  --scope-user-2: #72638f;
 }
 
 /* ── 暗色档（2026-11-12 mac-dark 试点落地）─────────────────────────────
@@ -105,6 +135,18 @@
   --glass-hero: var(--glass);
   --glass-hero-strong: var(--glass-strong);
   --sh: 0 1px 2px rgba(0,0,0,.34);
+
+  --chart-danger: #e5646b;
+  --chart-info: #6d9be8;
+  --chart-success: #4ade80;
+  --chart-warn: #d4a373;
+  --chart-warn-soft: rgba(245, 158, 11, 0.2);
+  --scope-official-1: #8fb9a1;
+  --scope-official-2: #5f8a70;
+  --scope-repo-1: #a3bad6;
+  --scope-repo-2: #6880a5;
+  --scope-user-1: #b3abd4;
+  --scope-user-2: #8a7fa8;
 }
 @media (prefers-color-scheme: dark) {
   :root[data-theme-mode="auto"] {
@@ -145,5 +187,16 @@
     --glass-hero: var(--glass);
     --glass-hero-strong: var(--glass-strong);
     --sh: 0 1px 2px rgba(0,0,0,.34);
-  }
+    --chart-danger: #e5646b;
+    --chart-info: #6d9be8;
+    --chart-success: #4ade80;
+    --chart-warn: #d4a373;
+    --chart-warn-soft: rgba(245, 158, 11, 0.2);
+    --scope-official-1: #8fb9a1;
+    --scope-official-2: #5f8a70;
+    --scope-repo-1: #a3bad6;
+    --scope-repo-2: #6880a5;
+    --scope-user-1: #b3abd4;
+    --scope-user-2: #8a7fa8;
+}
 }

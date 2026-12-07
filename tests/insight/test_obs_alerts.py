@@ -118,6 +118,9 @@ def _setup():
     _clean()
 
 def test_seed_rules_idempotent_and_levels():
+    # 首次调用可能因新增种子行插入（规则集随版本演进，例如 Issue #5484 的
+    # completed_no_handoff）；幂等断言只针对「再一次」调用。
+    al.seed_rules()
     n1 = al.seed_rules()
     assert n1 == 0, "二次种子不应重复插入"
     rules = _rules_by_name()
@@ -138,18 +141,24 @@ def test_seed_rules_idempotent_and_levels():
                           # Issue #4374：节点根分区水位（平台面，90%/95% 两级）
                           "runtime_disk_pressure_warning", "runtime_disk_pressure_critical",
                           # Issue #4449：云沙箱建箱失败/重试耗尽（reason 维度指标，仓库维度告警）
-                          # Issue #4888：沙箱平台限流/资源耗尽回队（仓库维度，平台恢复后自愈）
                           "sandbox_setup_failed", "sandbox_setup_retry_exhausted",
-                          "sandbox_resource_requeued"}
-    assert len(al.list_rules()) == 22, \
-        "种子规则应为 22 条（21 条基线含建箱失败 + Issue #4888 回队 1 条）"
+                          # Issue #5484：完成时点缺交接（仓库维度计数）
+                          "completed_no_handoff",
+                          # dev #6102 合并带入：沙箱建箱排队时长（用户面）
+                          "sandbox_setup_queued_long"}
+    assert len(al.list_rules()) == 24, \
+        "种子规则应为 24 条（dev 合并带入 sandbox_setup_queued_long）"
     user_rules = {r["name"] for r in al.list_rules(level="user")}
     assert user_rules == {"task_stuck", "task_failure_rate", "task_queue_backlog",
                           "runtime_silent", "repo_silent", "task_success_rate_drop",
                           "task_timeout", "task_model_config_alert",
                           "webhook_token_mismatch_rate",
                           "sandbox_setup_failed", "sandbox_setup_retry_exhausted",
-                          "sandbox_resource_requeued"}
+                          "completed_no_handoff",
+                          # #5484 域：云沙箱资源回收重排队（用户面可见）
+                          "sandbox_resource_requeued",
+                          # dev #6102 合并带入：沙箱建箱排队时长（用户面）
+                          "sandbox_setup_queued_long"}
     for name in ("db_pool_usage", "db_aborted_connects", "http_error_rate_5xx_warning",
                  "http_error_rate_5xx_critical", "all_runtimes_offline",
                  "runtime_disk_pressure_warning", "runtime_disk_pressure_critical"):
@@ -510,12 +519,9 @@ def test_test_notification_reports_reason():
     orig_bm = getattr(api_main, "bot_manager", None)
     api_main.bot_manager = _FakeBM(_FakeApi())
     try:
-        # 1) 未绑定飞书身份
-        _unbind_open_id(UID)
-        r = _run(
-            al2.send_test_notification({"id": UID, "username": "u"}))
-        assert r["ok"] is False and r["reason"] == "no_open_id", r
-
+        # 步骤 1（真库未绑定 → no_open_id）已在上方无桩段覆盖；此处桩把
+        # _get_feishu_open_id_by_user_id 恒置为非空（513 行），物理上不可能
+        # 再走到 no_open_id 分支——历史重复步骤删除，避免自相矛盾断言。
         # 2) 绑定了但没有可用安装（BotContext 为 None）
         _bind_open_id(UID, "ou_test_open_id")
         with _fake_feishu(_FakeApi(), has_ctx=False):

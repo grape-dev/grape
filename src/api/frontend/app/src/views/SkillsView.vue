@@ -9,10 +9,10 @@
         <a v-if="showPlugins" @click="G.app.nav('plugins')">🧩 {{ tt('plugins_tab') }}</a>
       </div>
       <div class="sk__intro">
-        <b class="sk__intro-b">{{ tt('scenes_tab') }}</b>
-        {{ tt('market_intro_scene') }} ·
-        <b class="sk__intro-b">{{ tt('skills_tab') }}</b>
-        {{ tt('market_intro_skill') }}
+        <div class="sk__intro-line">
+          <b class="sk__intro-b">{{ tt('skills_tab') }}</b>
+          {{ tt('market_intro_skill') }}
+        </div>
       </div>
     </div>
 
@@ -228,6 +228,9 @@
                       >
                     </div>
                     <div class="rd sk__summary" :title="skillSummary(s)">{{ skillSummary(s) }}</div>
+                    <div v-if="s.source_plugin" class="sk__plugin-badge">
+                      🧩 {{ tt('from_plugin', { name: s.source_plugin }) }}
+                    </div>
                     <div class="sk__meta-row">
                       <div class="sk__user-tags">
                         <span
@@ -1054,10 +1057,17 @@ const showPlugins = pluginsEnabled()
 const props = defineProps({ initialDetail: { type: Object, default: null } })
 
 // ── I18N helpers（skills.* 命名空间；规避 t(key) 返回 key 本身的陷阱）──
-function tt(key) {
+function tt(key, params) {
   const full = 'skills.' + key
-  const v = G.I18N.t(full)
-  return v && v !== full ? v : KEY_DEFAULTS[key] || key
+  const v = G.I18N.t(full, params)
+  let out = v && v !== full ? v : KEY_DEFAULTS[key] || key
+  // 兜底串里的 {{name}} 占位符（语言包缺失时仍需渲染实参，Issue #5463）
+  if (params && typeof out === 'string') {
+    out = out.replace(/\{\{(\w+)\}\}/g, function (m, k) {
+      return params[k] != null ? params[k] : m
+    })
+  }
+  return out
 }
 function tt2(key) {
   const full = 'skills.' + key
@@ -1169,6 +1179,8 @@ const KEY_DEFAULTS = {
   delete_skill_tip: '删除后不可恢复，技能数据将被永久移除',
   deleting: '删除中...',
   confirm_delete: '确认删除',
+  // Issue #5463：技能市场「来自插件 X」来源角标（source_plugin 非空时渲染）
+  from_plugin: '来自插件 {{name}}',
 }
 const KEY2_DEFAULTS = {
   'action.add_skill': '上传技能',
@@ -3143,6 +3155,9 @@ onMounted(function () {
   color: var(--a);
   font-weight: 600;
 }
+.sk__intro-line {
+  padding: 2px 0;
+}
 .sk__subtab {
   text-align: left;
   margin-bottom: 20px;
@@ -3400,6 +3415,22 @@ onMounted(function () {
   gap: 8px;
   margin: 6px 0;
   min-height: 20px;
+}
+/* Issue #5463：插件来源角标（仅 source_plugin 非空时渲染） */
+.sk__plugin-badge {
+  align-self: flex-start;
+  margin: 2px 0 0;
+  font-size: 10px;
+  line-height: 1.4;
+  padding: 2px 7px;
+  border-radius: 8px;
+  background: var(--sk-glass-16, var(--bg));
+  border: 1px solid var(--sk-glass-30, var(--b));
+  color: var(--t2);
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .sk__user-tags {
   display: flex;

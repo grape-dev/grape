@@ -1,7 +1,7 @@
 {
   "contract_version": "2.3.1b1",
-  "endpoint_count": 425,
-  "min_endpoint_count": 382,
+  "endpoint_count": 434,
+  "min_endpoint_count": 390,
   "groups": [
     "a2a",
     "agents",
@@ -40,6 +40,6 @@
     "track",
     "version"
   ],
-  "change_reason": "post-merge artifact refresh at 6f9025b6",
-  "source_commit": "6f9025b6f6"
+  "change_reason": "PR #3058 post-dev-merge re-baseline: absorb the #3101 org-legacy endpoints and re-stamp all three contract artifact footers onto the merge head (A14 one-generation rule)",
+  "source_commit": "c3adb14ec"
 }

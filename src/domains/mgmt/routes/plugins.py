@@ -13,6 +13,7 @@
   A1 未合入时内置最小校验 + 降级提示，非法 manifest 不入库（4xx + 明确错误码）。
 """
 import hashlib
+import io
 import json
 import os
 import re
@@ -27,6 +28,7 @@ from src.api.deps import (get_current_user_or_api_key, require_admin,
                           require_no_session_token, require_org_member)
 from src.kernel.config import log
 from src.kernel.id_gen import uuid7_str
+from src.kernel.plugin_scope import MARKET_SCOPE_BY_INSTALL
 from src.domains.mgmt.plugin_market.l0_adapter import validate_plugin_l0, l0_degraded_hint
 from src.domains.mgmt.plugin_market.security import certification_projection as _certification_projection
 from src.domains.mgmt.plugin_market.source_consistency import is_commit_sha40 as _is_commit_sha40
@@ -344,7 +346,8 @@ async def _evaluate_source_gate(scope: str, source_repo: str, source_ref: str,
                                  plugin_dir: str, manifest: dict,
                                  source_branch: str = "",
                                  user: dict | None = None,
-                                 upload_repo_key: str = "") -> dict:
+                                 upload_repo_key: str = "",
+                                 manifest_derived: bool = False) -> dict:
     """来源一致性评估（Issue #1798，不做 409 映射——upload 拦截 / dry-run 自检共用
     同一评估内核，保证 dry-run 返回同一份 diff 结果）。
 
@@ -353,7 +356,8 @@ async def _evaluate_source_gate(scope: str, source_repo: str, source_ref: str,
     - scope=user 未声明：unverified + 告警放行（兼容无仓库第三方插件）；
     - 平台凭据读不了来源仓：unverified 降级 + 显式告警（Spec 风险口径，不静默放行）；
     - 平台凭据授权门：仅请求者成员/归属仓库可动用凭据（QA 安全修复②）；
-    - source_branch：目标分支声明位（QA Spec 修复③，空 = 默认分支）。
+    - source_branch：目标分支声明位（QA Spec 修复③，空 = 默认分支）；
+    - manifest_derived（Issue #5430）：派生包改比包内原始 plugin.json 与 HEAD。
     """
     pre = _source_gate_form_contract(scope, source_repo, source_ref, source_branch)
     if pre is not None:
@@ -368,14 +372,15 @@ async def _evaluate_source_gate(scope: str, source_repo: str, source_ref: str,
     from fastapi.concurrency import run_in_threadpool
     return await run_in_threadpool(
         evaluate_source_consistency, plugin_dir, manifest, s_repo, s_ref,
-        s_branch, authorized)
+        s_branch, authorized, manifest_derived)
 
 
 async def _check_source_consistency(scope: str, source_repo: str, source_ref: str,
                                     plugin_dir: str, manifest: dict,
                                     source_branch: str = "",
                                     user: dict | None = None,
-                                    upload_repo_key: str = "") -> dict:
+                                    upload_repo_key: str = "",
+                                    manifest_derived: bool = False) -> dict:
     """上传链路门控包装：评估 + mismatch → 409 PLUGIN_SOURCE_MISMATCH（含 diff 清单）。
 
     拦截先于任何存储写入（非 HEAD 产物不入对象存储不入库）。
@@ -383,7 +388,8 @@ async def _check_source_consistency(scope: str, source_repo: str, source_ref: st
     consistency = await _evaluate_source_gate(scope, source_repo, source_ref,
                                               plugin_dir, manifest,
                                               source_branch=source_branch,
-                                              user=user, upload_repo_key=upload_repo_key)
+                                              user=user, upload_repo_key=upload_repo_key,
+                                              manifest_derived=manifest_derived)
     if consistency.get("status") == "mismatch":
         raise HTTPException(status_code=409, detail={
             "code": 409, "error_code": "PLUGIN_SOURCE_MISMATCH",
@@ -625,6 +631,7 @@ def get_plugin_detail(plugin_id: str, user: dict = Depends(get_current_user_or_a
     # content_hash 恒时比对——不一致 409 拒发（不给绕过完整性校验的临时 URL）；
     # 存量空指纹放行（Spec 存量口径：下次上传补算）。
     zip_url = ""
+    plugin_json_text = ""
     storage = _get_plugin_storage()
     if storage is not None and object_key:
         from src.domains.mgmt.plugin_market.security import verify_content_hash
@@ -638,6 +645,9 @@ def get_plugin_detail(plugin_id: str, user: dict = Depends(get_current_user_or_a
                     "code": 409,
                     "message": f"插件包完整性校验失败（content_hash 与包内容不一致，疑似被篡改）: "
                                f"{name}@{version}"})
+            # Issue #5430：派生包的 A1 权威清单随包透出（credentials/adapters/
+            # bundled_skills 不在 B1 投影内，install 侧按此原文透传）
+            plugin_json_text = _read_package_plugin_json(data)
             try:
                 zip_url = storage.temporary_url(object_key) or ""
             except Exception:
@@ -652,6 +662,9 @@ def get_plugin_detail(plugin_id: str, user: dict = Depends(get_current_user_or_a
         "description": description or "",
         "manifest": manifest_text or "{}",
         "manifest_hash": manifest_hash or "",
+        # Issue #5430：A1 权威清单原文（包内无 plugin.json 时为空串；派生包
+        # 市场卡片投影之外的 credentials/adapters/bundled_skills 以此为准）
+        "plugin_json": plugin_json_text,
         "author": author or "",
         "created_by": created_by or "",
         "scope": scope or "",
@@ -906,6 +919,12 @@ def rollback_plugin_version(plugin_id: str, body: RollbackBody,
         db.commit()
     log.info(f"plugin rolled back: {name}@{target_version} (family scope={scope} "
              f"owner={owner_id}) operator={user.get('username') or user.get('id')}")
+    # c3：版本切换只改市场表时安装行版本会滞后，同步回写已装注册表（无安装行则 0）
+    try:
+        from src.domains.mgmt.plugins.registry import sync_installed_version
+        sync_installed_version(name, scope, owner_id, target_version)
+    except Exception as e:  # noqa: BLE001 - 同步失败不改变已成功的市场回滚结果
+        log.warning(f"plugin rollback registry version sync failed: {e}")
     _audit_write("plugin_rollback", user, plugin=name, plugin_id=plugin_id,
                  target_version=target_version)
     return {"message": f"插件 {name} 生效版本已切换为 {target_version}（原生效版本转历史）",
@@ -1019,14 +1038,39 @@ def toggle_plugin_like(plugin_id: str, user: dict = Depends(require_org_member))
     return {"liked": liked, "like_count": like_count or 0}
 
 
+def _read_package_plugin_json(zip_bytes: bytes) -> str:
+    """从存储包中读出 A1 plugin.json 原文（无 / 不可读 → 空串）。
+
+    Issue #5430：派生 B1 只是市场卡片/列表的最小投影，credentials、adapters、
+    bundled_skills、permissions 仍以包内 A1 plugin.json 为权威。详情透出该原文，
+    install 侧据此按 C1 口径透传 credentials/bundled_skills（无需 DB 迁移）。
+    """
+    try:
+        with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as zf:
+            candidates = [n for n in zf.namelist()
+                          if n == "plugin.json" or n.endswith("/plugin.json")]
+            if not candidates:
+                return ""
+            candidates.sort(key=lambda n: (n.count("/"), len(n)))
+            return zf.read(candidates[0]).decode("utf-8-sig")
+    except Exception:
+        return ""
+
+
 def _extract_plugin_package(content: bytes, filename: str) -> tuple:
     """上传 zip → 解压 + 插件根定位 + manifest 解析（upload 与 dry-run 共用流水，
     QA 修复⑧：两入口 ~45 行复制提取为单一实现，400 口径完全一致）。
 
     校验链：大小上限 → zip 解压（含解压总量上限）→ 空包/杂项包 →
     manifest.json 所在目录定位（#1502 项3：插件根 = manifest 所在目录）→
-    manifest JSON 解析。返回 (tmp_dir, plugin_dir, manifest_text, manifest)，
+    manifest JSON 解析。返回
+    (tmp_dir, plugin_dir, manifest_text, manifest, manifest_derived)，
     调用方 finally 负责 shutil.rmtree(tmp_dir)。
+
+    Issue #5430（三清单口径统一）：zip 仅含 A1 plugin.json 时，按
+    `plugin_market.compat.derive_market_manifest` 机械派生 B1 manifest.json
+    并落到插件目录（随包存储，市场详情/安装读到同一份）；两份同存时以
+    显式 B1 为准（不派生）。manifest_derived 标记本次是否走派生路径。
     """
     if len(content) > MAX_UPLOAD_BYTES:
         raise HTTPException(status_code=400, detail={
@@ -1061,19 +1105,54 @@ def _extract_plugin_package(content: bytes, filename: str) -> tuple:
 
     # Issue #1502 项3：插件根判定 = manifest.json 所在目录（不再取第一个条目）。
     # 兼容根平铺与 <插件名>/ 单子目录前缀；多条 manifest.json 取最浅层级。
-    manifest_path = None
-    plugin_dir = extract_dir
-    for _root, _dirs, _files in os.walk(extract_dir):
-        _dirs[:] = [d for d in _dirs
-                    if d not in ("__MACOSX", ".DS_Store", ".git") and not d.startswith(".")]
-        if "manifest.json" in _files:
-            manifest_path = os.path.join(_root, "manifest.json")
-            plugin_dir = os.path.abspath(_root)
-            break
+    def _find_in_package(basename: str) -> str:
+        for _root, _dirs, _files in os.walk(extract_dir):
+            _dirs[:] = [d for d in _dirs
+                        if d not in ("__MACOSX", ".DS_Store", ".git") and not d.startswith(".")]
+            if basename in _files:
+                return os.path.join(_root, basename)
+        return ""
+
+    manifest_path = _find_in_package("manifest.json")
+    manifest_derived = False
+    if not manifest_path:
+        # Issue #5430：A1-only 包兼容——仅含 plugin.json 时机械派生 B1 manifest.json。
+        # 双清单时上面已命中 manifest.json → 显式 B1 优先，此处不参与。
+        plugin_json_path = _find_in_package("plugin.json")
+        if plugin_json_path:
+            plugin_dir = os.path.abspath(os.path.dirname(plugin_json_path))
+            try:
+                with open(plugin_json_path, encoding="utf-8-sig") as f:
+                    plugin_json = json.loads(f.read())
+            except Exception as e:
+                raise HTTPException(status_code=400, detail={
+                    "code": 400, "error_code": "PLUGIN_JSON_INVALID",
+                    "message": f"plugin.json 不是合法 JSON: {e}"})
+            from src.domains.mgmt.plugin_market.compat import (
+                derive_market_manifest)
+            from src.domains.mgmt.plugin_market.manifest import ManifestValidationError
+            try:
+                derived = derive_market_manifest(plugin_json)
+            except ManifestValidationError as e:
+                raise HTTPException(status_code=400, detail={
+                    "code": 400, "error_code": "PLUGIN_JSON_INVALID",
+                    "message": "plugin.json 未通过 contracts/plugin.schema.json "
+                               "校验，无法派生 B1 manifest.json",
+                    "errors": list(e.errors)})
+            manifest_path = os.path.join(plugin_dir, "manifest.json")
+            try:
+                with open(manifest_path, "w", encoding="utf-8") as f:
+                    f.write(json.dumps(derived, ensure_ascii=False, indent=2))
+            except OSError as e:
+                raise HTTPException(status_code=400, detail={
+                    "code": 400,
+                    "message": f"派生 manifest.json 写入插件目录失败: {e}"})
+            manifest_derived = True
     if not manifest_path:
         raise HTTPException(status_code=400, detail={
             "code": 400, "error_code": "PLUGIN_MANIFEST_MISSING",
-            "message": "插件目录缺少 manifest.json（须位于插件目录根）"})
+            "message": "插件目录缺少 manifest.json 或 plugin.json（须位于插件目录根）"})
+    plugin_dir = os.path.abspath(os.path.dirname(manifest_path))
     try:
         with open(manifest_path, encoding="utf-8-sig") as f:
             manifest_text = f.read()
@@ -1082,11 +1161,13 @@ def _extract_plugin_package(content: bytes, filename: str) -> tuple:
         raise HTTPException(status_code=400, detail={
             "code": 400, "error_code": "PLUGIN_MANIFEST_INVALID",
             "message": f"manifest.json 不是合法 JSON: {e}"})
-    return tmp_dir, plugin_dir, manifest_text, manifest
+    return tmp_dir, plugin_dir, manifest_text, manifest, manifest_derived
 
 
 @router.post("/upload", operation_id="plugins_upload", summary="Upload plugin (user personal / repo)",
-             description="Uploads a plugin ZIP (manifest.json required in plugin dir). "
+             description="Uploads a plugin ZIP (manifest.json required in plugin dir; "
+                         "A1 plugin.json-only packages are accepted — the server derives "
+                         "the B1 manifest.json, Issue #5430). "
                          "scope=user stores a personal plugin; scope=repo requires repo. "
                          "L0 validation runs synchronously (A1 adapter; builtin minimal fallback when A1 not merged).")
 async def upload_plugin(file: UploadFile = File(...), user: dict = Depends(get_current_user_or_api_key),
@@ -1096,7 +1177,9 @@ async def upload_plugin(file: UploadFile = File(...), user: dict = Depends(get_c
                         source_branch: str = Form("")):
     """上传插件 ZIP。scope=user 存个人插件；scope=repo 存仓库插件（需指定 repo）。
 
-    manifest.json 必须位于插件目录根（必填字段 name/version，完整 schema 属 A1 #1079）。
+    manifest.json 必须位于插件目录根（必填字段 name/version，完整 schema 属 A1 #1079）；
+    Issue #5430：仅含 A1 plugin.json 的包亦接受——服务端机械派生 B1 manifest.json
+    （映射见 plugin_market.compat），双清单时以显式 B1 为准。
     上传时同步 L0 校验（适配层），非法 manifest 4xx + 明确错误码，不入库。
     Issue #1798：声明 source_repo/source_ref（40 位 commit sha）时做来源一致性
     门控（scope=repo 必须声明；非 HEAD 产物 409 PLUGIN_SOURCE_MISMATCH 拦截）；
@@ -1130,8 +1213,8 @@ async def upload_plugin(file: UploadFile = File(...), user: dict = Depends(get_c
 
     tmp_dir = ""
     try:
-        tmp_dir, plugin_dir, manifest_text, manifest = _extract_plugin_package(
-            content, file.filename)
+        (tmp_dir, plugin_dir, manifest_text, manifest,
+         manifest_derived) = _extract_plugin_package(content, file.filename)
         plugin_name = os.path.basename(plugin_dir)
 
         # L0 校验（适配层，上传时同步；非法不入库）
@@ -1173,7 +1256,8 @@ async def upload_plugin(file: UploadFile = File(...), user: dict = Depends(get_c
         consistency = await _check_source_consistency(
             scope, source_repo, source_ref, plugin_dir, manifest,
             source_branch=source_branch, user=user,
-            upload_repo_key=(upload_repo_key if scope == "repo" else ""))
+            upload_repo_key=(upload_repo_key if scope == "repo" else ""),
+            manifest_derived=manifest_derived)
 
         from src.domains.mgmt.routes.skills import (
             _normalize_skill_zip, _read_prev_bytes_for_rollback,
@@ -1234,7 +1318,10 @@ async def upload_plugin(file: UploadFile = File(...), user: dict = Depends(get_c
             except Exception as e:
                 raise HTTPException(status_code=502, detail={"code": 502, "message": f"插件上传存储失败: {e}"})
             resp = {"message": f"插件 {m_name}@{m_version} 上传成功", "plugin_id": plugin_id,
-                    "l0_validator": l0["validator"], "consistency": consistency}
+                    "l0_validator": l0["validator"], "consistency": consistency,
+                    # Issue #5430：A1-only 包由服务端派生 B1 manifest（随包存储）
+                    "manifest_derived": manifest_derived,
+                    "manifest_source": "plugin.json" if manifest_derived else "manifest.json"}
             if l0["degraded"]:
                 resp["l0_degraded_hint"] = l0_degraded_hint()
             # Issue #1795：L0 软提示（新插件首版建议 0.0.1）随成功响应返回，不阻断
@@ -1282,13 +1369,14 @@ async def validate_plugin_consistency(file: UploadFile = File(...),
     tmp_dir = ""
     try:
         # zip→manifest 流水与 /upload 共用同一实现（QA 修复⑧：口径一致零复制）
-        tmp_dir, plugin_dir, _manifest_text, manifest = _extract_plugin_package(
-            content, file.filename)
+        (tmp_dir, plugin_dir, _manifest_text, manifest,
+         manifest_derived) = _extract_plugin_package(content, file.filename)
 
         consistency = await _evaluate_source_gate(scope, source_repo, source_ref,
                                                  plugin_dir, manifest,
                                                  source_branch=source_branch,
-                                                 user=user)
+                                                 user=user,
+                                                 manifest_derived=manifest_derived)
         return {"dry_run": True, "consistency": consistency}
     except HTTPException:
         raise
@@ -1311,29 +1399,168 @@ from src.kernel.config import log
 class PluginInstallBody(BaseModel):
     """安装请求体 = plugin.json 清单透传（QA Standards-7：Pydantic body）。
 
-    清单字段权威校验归 registry.parse_plugin_manifest（credentials/
-    bundled_skills 等结构化字段由其校验），这里 extra="allow" 保持
-    plugin.json 全字段透传，仅约束必须为 JSON 对象。
+    Issue #5509：新增 scope/repo（装到仓库/个人）。清单字段权威校验仍归
+    registry.parse_plugin_manifest（credentials/bundled_skills 等结构化字段
+    由其校验），这里 extra="allow" 保持 plugin.json 全字段透传。
     """
     model_config = ConfigDict(extra="allow")
     name: str = ""
+    scope: str = ""
+    repo: str = ""
+
+
+class PluginStatusBody(BaseModel):
+    """启停插件（Issue #5490）：installed ↔ disabled，不卸载。
+
+    Issue #5509：scope/repo 用于定位三档归属中的具体安装行。
+    """
+    status: str = ""
+    scope: str = ""
+    repo: str = ""
+
+
+class PluginInstallRequestCreateBody(BaseModel):
+    """控制台缺件请求安装（Issue #5490）：整体落队，按名去重。"""
+    plugins: list[str] = []
+    reason: str = ""
+    repo_key: str = ""
+    agent_type: str = ""
+    runtime_id: int = 0
+
+
+def _plugin_context(user: dict, repo: str = "") -> tuple[str, str]:
+    """解析插件 API 的 context：返回 (repo_key, user_id)。
+
+    A9/CS5-15（PR #2871）：带 repo 读取时校验调用者可见性
+    （`check_repo_access`，与写路径 `_require_repo_scope_access` 同一口径），
+    非成员 403——详情/捆绑技能/凭据/列表四处共用本出口，防跨仓读取他人
+    仓库档插件行。空 repo（org 全局视图）不校验，维持既有语义。
+    """
+    repo_key = ""
+    if str(repo or "").strip():
+        from src.api.deps import check_repo_access
+        check_repo_access(user, repo)
+        repo_key = _resolve_repo_key(repo)
+    user_id = str((user or {}).get("id") or "")
+    return repo_key, user_id
+
+
+def _resolve_write_scope(user: dict, scope: str | None, repo: str | None,
+                         *, allow_org: bool = True) -> tuple[str, str]:
+    """scope→owner 解析唯一出口（Issue #5509 安装/启停/卸载三处共用）。
+
+    - repo：必须给 repo，owner=repo_key；
+    - user：owner=当前用户；
+    - org：owner=''（仅启停/卸载的按名兼容路径使用；安装不接受 org）；
+    - 其它/缺省 → 空 scope（调用方决定是否报错）。
+    """
+    scope = str(scope or "").strip()
+    if not scope:
+        return "", ""
+    if scope == "repo":
+        repo = str(repo or "").strip()
+        if not repo:
+            raise HTTPException(status_code=400, detail={
+                "code": 400, "message": "仓库插件必须指定 repo"})
+        return scope, _resolve_repo_key(repo, strict=True)
+    if scope == "user":
+        return scope, str(user.get("id") or "")
+    if scope == "org":
+        if not allow_org:
+            raise HTTPException(status_code=400, detail={
+                "code": 400, "message": "scope 必须为 repo 或 user（org 档不接受写入）"})
+        return scope, ""
+    raise HTTPException(status_code=400, detail={
+        "code": 400, "message": f"scope 必须为 repo 或 user（org 档不接受写入），got={scope}"})
+
+
+def _require_repo_scope_access(user: dict, scope: str, owner_id: str) -> None:
+    """写路径统一仓库成员校验（Issue #2871 CS5-15）：repo 档不得按名越权。"""
+    if scope != "repo":
+        return
+    from src.api.deps import check_repo_access
+    check_repo_access(user, owner_id)
+
+
+def _attach_market_plugin_ids(plugins: list[dict], repo_key: str, user_id: str) -> list[dict]:
+    """为已装行补市场表 `market_plugin_id`（前端「我的插件」版本族/下架入口）。
+
+    org 档对应市场 official；repo/user 档按 (name,scope,owner_id) 精确匹配
+    status=active 的市场行。匹配失败不影响已装清单（仅缺管理入口）。
+    """
+    if not plugins:
+        return plugins
+    names = sorted({p.get("name") for p in plugins if p.get("name")})
+    if not names:
+        return plugins
+    mapping: dict[tuple, str] = {}
+    try:
+        from src.kernel.session_manager import db, db_lock
+        placeholders = ",".join("?" for _ in names)
+        with db_lock:
+            rows = list(db.cursor().execute(
+                f"SELECT id, name, scope, owner_id FROM grape_t_plugin WHERE status=? "
+                f"AND name IN ({placeholders})",
+                (STATUS_ACTIVE, *names)))
+        for pid, name, scope, owner in rows:
+            mapping[(name, scope or "", owner or "")] = pid
+    except Exception as e:  # noqa: BLE001 - 缺管理入口不影响已装清单
+        log.warning(f"attach market_plugin_id failed: {e}")
+        return plugins
+    for p in plugins:
+        reg_scope = p.get("scope") or "org"
+        owner = p.get("owner_id") or ""
+        if reg_scope == "org":
+            owner = ""
+        elif reg_scope == "repo":
+            owner = repo_key or owner
+        elif reg_scope == "user":
+            owner = user_id or owner
+        p["market_plugin_id"] = mapping.get(
+            (p.get("name"), MARKET_SCOPE_BY_INSTALL.get(reg_scope, reg_scope), owner), "")
+    return plugins
 
 
 @router.get("/installed", operation_id="plugins_runtime_list", summary="List plugins",
-            description="Lists installed plugins (plugin.json manifests registered server-side, #1089).")
-def list_runtime_plugins_api(user: dict = Depends(require_org_member)):
+            description="Lists installed plugins visible to the current context "
+                        "(org all + repo current repo + user self, Issue #5509; #1089).")
+def list_runtime_plugins_api(repo: str = "", user: dict = Depends(require_org_member)):
     from src.domains.mgmt.plugins.registry import list_plugins
-    return {"plugins": list_plugins()}
+    repo_key, user_id = _plugin_context(user, repo)
+    plugins = list_plugins(repo_key=repo_key, user_id=user_id)
+    return {"plugins": _attach_market_plugin_ids(plugins, repo_key, user_id)}
 
 
 @router.post("/install", operation_id="plugins_runtime_install", summary="Install plugin",
-             description="Installs (registers) a plugin from its plugin.json manifest; bundled_skills linkage: missing skills are created and annotated, existing skills only annotated (#1089 hook ⑤).")
+             description="Installs (registers) a plugin from its plugin.json manifest; bundled_skills linkage: missing skills are created and annotated, existing skills only annotated (#1089 hook ⑤). "
+                         "Issue #5509: scope=repo requires repo (must be a member) and is visible to all repo members; scope=user is visible to the caller only. org writes are not accepted. "
+                         "Issue #5430: credentials accepts registry {key,label,required}, A1 list [{name,...}] and A1 object-table forms; bundled_skills accepts registry and A1 {name,path} forms. "
+                         "For A1 plugin.json-only market packages (derived B1 manifest), credentials/bundled_skills are not part of the B1 projection — the caller passes them from the package's A1 plugin.json (also exposed as `plugin_json` in GET /api/plugins/by-id/{id}).")
 def install_runtime_plugin_api(body: PluginInstallBody, user: dict = Depends(require_no_session_token)):
     from src.domains.mgmt.plugins.registry import install_plugin
-    out = install_plugin(body.model_dump())
+    payload = body.model_dump()
+    # c1：缺省 scope 的旧客户端沿用「全局安装」语义（org 档，全量可见），不静默降成
+    # 个人档；显式 scope=org 仍按 Spec 拒绝（org 档不接受写入）。
+    raw_scope = str(payload.get("scope") or "").strip()
+    if raw_scope:
+        scope, owner_id = _resolve_write_scope(
+            user, raw_scope, payload.get("repo"), allow_org=False)
+    else:
+        scope, owner_id = "org", ""
+        log.warning("legacy plugin install without scope: defaulting to org "
+                    f"(plugin={payload.get('name') or '-'})")
+    if scope == "repo":
+        from src.domains.mgmt.user.db import get_user_repos
+        allowed = {r["repo_key"] for r in (get_user_repos(user.get("id")) or [])}
+        if owner_id not in allowed:
+            raise HTTPException(status_code=403, detail={
+                "code": 403, "message": f"无权安装到仓库 {owner_id}（非本仓成员）"})
+    payload.pop("repo", None)
+    out = install_plugin(payload, scope=scope, owner_id=owner_id)
     if not out.get("ok"):
         raise HTTPException(status_code=400, detail={"code": 400, "message": "插件清单校验失败: " + "; ".join(out.get("errors") or [])})
-    _audit_write("plugin_install", user, plugin=body.name or out.get("name", ""))
+    _audit_write("plugin_install", user, plugin=body.name or out.get("name", ""),
+                 scope=scope, repo=owner_id if scope == "repo" else "")
     return out
 
 
@@ -1348,21 +1575,111 @@ def runtime_plugins_agent_defaults_api(user: dict = Depends(require_org_member))
     return {"defaults": [{"agent_type": t, "plugins": get_agent_plugins(t)} for t in types]}
 
 
+# ═══ Issue #5490：缺件请求安装队列（console 入口）+ 插件启停 ═══
+# 这些固定路径必须注册在 `GET /{name}` 之前，否则会被当作插件名匹配。
+
+@router.get("/install-requests", operation_id="plugins_install_requests_list",
+            summary="List plugin install requests",
+            description=("Issue #5490: reads the unified plugin install queue "
+                         "(`grape_t_plugin_install_requests`) for console queue-state rendering. "
+                         "Filters by repo_key/runtime_id/plugin_name; newest first."))
+def list_grape_t_plugin_install_requests_api(repo_key: str = "", runtime_id: int = 0,
+                                     plugin_name: str = "",
+                                     user: dict = Depends(require_org_member)):
+    from src.api.deps import check_repo_access
+    from src.domains.mgmt.user.db import get_managed_repos
+    from src.domains.runtime.engine.plugin_negotiation import list_install_requests
+    rk = str(repo_key or "").strip()
+    allowed: set | None = None
+    if rk:
+        # A9（PR #2871）：带 repo_key 过滤必须校验成员身份，防跨仓/跨组织读取队列
+        check_repo_access(user, rk)
+    else:
+        # A9：空过滤不再全表可读——收敛到调用者可见仓库集合（同 check_repo_access
+        # 的 user_repos 口径）；无可见仓库 → 空。console 均带 runtime_id，面板仍可渲染
+        uid = str((user or {}).get("id") or "")
+        allowed = ({r.get("repo_key") for r in (get_managed_repos(uid) or [])}
+                   if uid else set())
+    rows = list_install_requests(repo_key=rk, runtime_id=runtime_id,
+                                 plugin_name=plugin_name, repo_keys=allowed)
+    return {"requests": rows, "total": len(rows)}
+
+
+@router.post("/install-requests", operation_id="plugins_install_requests_create",
+             summary="Enqueue plugin install requests",
+             description=("Issue #5490: console 'request install' for desired-but-missing "
+                          "plugins. Enqueues into the unified confirmation queue "
+                          "(source=console, idempotent per plugin/repo/source); never blocks "
+                          "the console path when the queue is unavailable."))
+def create_plugin_install_request_api(body: PluginInstallRequestCreateBody,
+                                      user: dict = Depends(require_org_member)):
+    from src.api.deps import check_repo_access
+    from src.domains.runtime.engine.plugin_negotiation import (
+        build_install_request, submit_install_request)
+    rk = str(body.repo_key or "").strip()
+    if rk:
+        # A9（PR #2871）：跨仓入队必须校验成员身份，防任意组织成员向他人仓库
+        # 写入缺件请求污染队列。空 repo_key（console 无仓库上下文）不落他人
+        # 仓库过滤面，维持放行；读侧已按可见仓库集合收敛。
+        check_repo_access(user, rk)
+    names = []
+    for raw in body.plugins or []:
+        name = str(raw or "").strip()
+        if name and name not in names:
+            names.append(name)
+    report = {"missing": [{"name": n, "reason": body.reason or "requested from console"}
+                          for n in names], "task_ref": f"console:{body.runtime_id or 0}"}
+    request = build_install_request(report, task_ref=f"console:{body.runtime_id or 0}")
+    out = submit_install_request(request, repo_key=body.repo_key,
+                                 agent_type=body.agent_type, runtime_id=body.runtime_id,
+                                 source="console")
+    if out.get("submitted"):
+        _audit_write("plugin_install_request", user, plugins=",".join(names),
+                     channel=out.get("channel", ""))
+    return {"queued": out.get("queued", []), "deduped": out.get("deduped", []),
+            "submitted": bool(out.get("submitted")), "channel": out.get("channel", "")}
+
+
+@router.put("/{name}/status", operation_id="plugins_runtime_status",
+            summary="Enable/disable installed plugin",
+            description=("Issue #5490: installed <-> disabled state machine on "
+                         "grape_t_plugin_registry; disabling keeps the row and does not "
+                         "uninstall. Disabled plugins are filtered out of the capability "
+                         "injection chain until re-enabled."))
+def set_runtime_plugin_status_api(name: str, body: PluginStatusBody,
+                                  user: dict = Depends(require_no_session_token)):
+    from src.domains.mgmt.plugins.registry import set_plugin_status
+    scope, owner_id = _resolve_write_scope(user, body.scope, body.repo)
+    _require_repo_scope_access(user, scope, owner_id)
+    out = set_plugin_status(name, (body.status or "").strip(),
+                            scope=scope, owner_id=owner_id)
+    if not out.get("ok"):
+        raise HTTPException(status_code=400, detail={
+            "code": 400, "message": "; ".join(out.get("errors") or ["插件状态更新失败"])})
+    if out.get("changed"):
+        _audit_write("plugin_status", user, plugin=name, status=out.get("status", ""))
+    return out
+
+
 @router.get("/{name}", operation_id="plugins_runtime_detail", summary="Plugin detail",
-            description="Returns one installed plugin by name (credentials / bundled_skills resolved).")
-def runtime_plugin_detail_api(name: str, user: dict = Depends(require_org_member)):
+            description="Returns one installed plugin by name within the caller's repo/user context (credentials / bundled_skills resolved).")
+def runtime_plugin_detail_api(name: str, repo: str = "",
+                              user: dict = Depends(require_org_member)):
     from src.domains.mgmt.plugins.registry import get_plugin
-    plugin = get_plugin(name)
+    repo_key, user_id = _plugin_context(user, repo)
+    plugin = get_plugin(name, repo_key=repo_key, user_id=user_id)
     if not plugin:
         raise HTTPException(status_code=404, detail={"code": 404, "message": f"插件不存在: {name}"})
     return plugin
 
 
 @router.get("/{name}/skills", operation_id="plugins_runtime_bundled_skills", summary="Plugin bundled skills",
-            description="Returns the plugin's bundled_skills with skill-market rows (annotation state).")
-def runtime_plugin_bundled_skills_api(name: str, user: dict = Depends(require_org_member)):
+            description="Returns the plugin's bundled_skills within the caller's repo/user context (annotation state).")
+def runtime_plugin_bundled_skills_api(name: str, repo: str = "",
+                                      user: dict = Depends(require_org_member)):
     from src.domains.mgmt.plugins.registry import get_plugin, plugin_skill_source_map
-    plugin = get_plugin(name)
+    repo_key, user_id = _plugin_context(user, repo)
+    plugin = get_plugin(name, repo_key=repo_key, user_id=user_id)
     if not plugin:
         raise HTTPException(status_code=404, detail={"code": 404, "message": f"插件不存在: {name}"})
     source_map = plugin_skill_source_map()
@@ -1379,9 +1696,12 @@ def runtime_plugin_bundled_skills_api(name: str, user: dict = Depends(require_or
 
 @router.delete("/{name}", operation_id="plugins_runtime_uninstall", summary="Uninstall plugin",
                description="Uninstalls a plugin; bundled skills created by the plugin are removed, pre-existing skills keep but lose the source annotation (#1089 hook ⑤).")
-def uninstall_runtime_plugin_api(name: str, user: dict = Depends(require_no_session_token)):
+def uninstall_runtime_plugin_api(name: str, scope: str = "", repo: str = "",
+                                 user: dict = Depends(require_no_session_token)):
     from src.domains.mgmt.plugins.registry import uninstall_plugin
-    out = uninstall_plugin(name)
+    _scope, owner_id = _resolve_write_scope(user, scope, repo)
+    _require_repo_scope_access(user, _scope, owner_id)
+    out = uninstall_plugin(name, scope=_scope, owner_id=owner_id)
     if not out.get("ok"):
         raise HTTPException(status_code=404, detail={"code": 404, "message": "; ".join(out.get("errors") or ["插件不存在"])})
     log.info(f"plugin uninstalled via API: {name} operator={user.get('username') or user.get('id')}")
@@ -1390,12 +1710,18 @@ def uninstall_runtime_plugin_api(name: str, user: dict = Depends(require_no_sess
 
 
 @router.post("/{name}/credentials", operation_id="plugins_runtime_save_credentials", summary="Save plugin credentials",
-             description="Saves the current user's credentials for a plugin (user_credentials provider=plugin:{name}); consumed by the scene-apply credential negotiation (#1089 hook ①). Values are write-only; GET returns existence only.")
-def save_runtime_plugin_credentials_api(name: str, body: dict, user: dict = Depends(require_no_session_token)):
+             description="Saves the current user's credentials for a plugin (user_credentials provider=plugin:{name}); consumed by the scene-apply credential negotiation (#1089 hook ①). Values are write-only; GET returns existence only. Optional repo/query context resolves repo-scoped installs (#5509 three-tier; the registry row must be visible before saving).")
+def save_runtime_plugin_credentials_api(name: str, body: dict, repo: str = "",
+                                        user: dict = Depends(require_no_session_token)):
     from src.domains.mgmt.user.db import set_credential
     from src.domains.mgmt.plugins.registry import get_plugin
     from src.kernel.session_manager import db as _cdb, db_lock as _cdblock
-    if not get_plugin(name):
+    # A1 三档上下文贯通（PR #2871）：repo 档安装行对无上下文的 get_plugin 不可见
+    # （visibility_sql 只放行 org/本仓/本人），会被误判「插件不存在」→ 404 在写库
+    # 之前发生，凭据从未保存（functional 脚本 C1-C4 断链的根因）。与 GET 侧
+    # _plugin_context 同口径解析上下文再查。
+    repo_key, user_id = _plugin_context(user, repo)
+    if not get_plugin(name, repo_key=repo_key, user_id=user_id):
         # 归并缝补（B2×C1）：市场上架（plugin 表）与 C1 注册表（grape_t_plugin_registry）是两张表，
         # 市场插件未走 C1 安装流程时 registry 无行——回退查市场表
         with _cdblock:
@@ -1413,7 +1739,8 @@ def save_runtime_plugin_credentials_api(name: str, body: dict, user: dict = Depe
     if _mrow2 and _mrow2[0]:
         try: _mkt_manifest = json.loads(_mrow2[0])
         except Exception: pass
-    _declared_creds = (get_plugin(name) or {}).get("credentials") or _mkt_manifest.get("credentials") or []
+    _declared_creds = (get_plugin(name, repo_key=repo_key, user_id=user_id) or {}).get(
+        "credentials") or _mkt_manifest.get("credentials") or []
     declared_keys = {f.get("key") or f.get("name") for f in _declared_creds if f.get("key") or f.get("name")}
     cleaned = {str(k): ("" if v is None else str(v)) for k, v in config.items() if k in declared_keys}
     if not set_credential(user.get("id", 0), f"plugin:{name}", cleaned):
@@ -1463,15 +1790,21 @@ def put_plugin_config(name: str, body: dict, user: dict = Depends(get_current_us
 
 @router.get("/{name}/credentials", operation_id="plugins_runtime_get_credentials", summary="Plugin credential existence",
             description="Returns which credential keys are configured for the current user (no values — privacy parity with /credentials).")
-def get_runtime_plugin_credentials_api(name: str, user: dict = Depends(require_org_member)):
+def get_runtime_plugin_credentials_api(name: str, repo: str = "",
+                                       user: dict = Depends(require_org_member)):
     from src.domains.mgmt.user.db import get_credential
     from src.domains.mgmt.plugins.registry import get_plugin
     from src.kernel.session_manager import db as _gdb, db_lock as _gdblock
-    plugin = get_plugin(name)
+    repo_key, user_id = _plugin_context(user, repo)
+    plugin = get_plugin(name, repo_key=repo_key, user_id=user_id)
     if not plugin:
-        # B2×C1 归并缝补：市场插件（plugin 表）未走 C1 安装流程时 registry 无行
+        # B2×C1 归并缝补：市场插件（plugin 表）未走 C1 安装流程时 registry 无行；
+        # repo 档必须命中调用方仓库，避免组织成员按名读取他人仓库插件凭据面。
         with _gdblock:
-            _grow = _gdb.execute(f"SELECT id FROM grape_t_plugin WHERE name=? AND status='{STATUS_ACTIVE}'", (name,)).fetchone()
+            _grow = _gdb.execute(
+                f"SELECT id FROM grape_t_plugin WHERE name=? AND status='{STATUS_ACTIVE}' "
+                "AND (COALESCE(scope,'')!='repo' OR owner_id=?)",
+                (name, repo_key)).fetchone()
         if not _grow:
             raise HTTPException(status_code=404, detail={"code": 404, "message": f"插件不存在: {name}"})
     cfg = get_credential(user.get("id", 0), f"plugin:{name}") or {}

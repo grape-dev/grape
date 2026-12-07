@@ -1,3 +1,4 @@
+from src.kernel.id_gen import uuid7_str
 """缺插件协商（D1-a，Issue #1090 / 插件市场 C2）。
 
 职责（Spec In Scope）：
@@ -16,11 +17,39 @@
 """
 import json
 import logging
+from datetime import datetime, timedelta, timezone
+
+from src.kernel.config import env_int
 
 logger = logging.getLogger(__name__)
 
 REPORT_TYPE = "missing_plugin_report"
 REQUEST_TYPE = "plugin_install_request"
+
+#: 缺件队列保留期，天（A7/B2 数值证据门 · PR #2871 待决策清单）：
+#: `<undecided: 需要实测入队速率与运营查询窗口>`——默认 30 为工程临时值
+#: （队列低频、行小，此前只增不删的形态下防表无限增长），可用
+#: PLUGIN_INSTALL_REQUEST_TTL_DAYS 收紧/放宽（env_int 受控解析，非法值回退
+# 并告警）。归档需求出现前不建第二张表，超期行直接清理（保留期内语义不变）。
+_QUEUE_TTL_DAYS = env_int(
+    "PLUGIN_INSTALL_REQUEST_TTL_DAYS", 30,
+    why="缺件安装队列保留天数（A7 待定值：临时工程默认，见 PR #2871 待决策清单）")
+
+
+def _purge_stale_queue_rows(c) -> int:
+    """删除超保留期的队列行（A7：防只增不删；尽力而为，失败不阻断入队）。
+
+    created_at 列两后端同为 'YYYY-MM-DD HH:MM:SS' 文本形态，字典序即时间序，
+    与 Python 生成的 cutoff 字符串直接比较（双后端同语义，不引入方言函数）。
+    """
+    try:
+        cutoff = (datetime.now(timezone.utc)
+                  - timedelta(days=_QUEUE_TTL_DAYS)).strftime("%Y-%m-%d %H:%M:%S")
+        cur = c.execute(
+            "DELETE FROM grape_t_plugin_install_requests WHERE created_at < ?", (cutoff,))
+        return int(getattr(cur, "rowcount", 0) or 0)
+    except Exception:
+        return 0
 
 
 def _plugin_name(entry) -> str:
@@ -96,18 +125,27 @@ def build_install_request(report: dict, task_ref: str = "") -> dict:
 
 
 def _enqueue_unified_queue(request: dict, repo_key: str = "", agent_type: str = "",
-                           runtime_id: int = 0) -> dict:
-    """入 #1089 统一确认队列 plugin_install_requests（B3 确认单落地队列）。
+                           runtime_id: int = 0, source: str = "agent_report") -> dict:
+    """入 #1089 统一确认队列 grape_t_plugin_install_requests（B3 确认单落地队列）。
 
-    - source='agent_report'（D1-a 口径，与 skill_ref/console/scene 并列来源）；
-    - 幂等：同插件同来源同作用域已存在 queued 请求 → deduped，不重复入队；
-    - 表未就绪（#1089 未合入）/写库异常 → {"ok": False}，由调用方继续降级。
+    - source：agent_report（D1-a Agent 主动上报）/ console（#5490 控制台请求安装）；
+    - 幂等：同插件同来源同作用域同 runtime 已存在 queued 请求 → deduped，不重复入队；
+      runtime_id 必须入去重键：#5490 面板按 runtime_id 读队列，同仓库不同引擎各自
+      排队才不会互相吞掉（否则 runtime B 的请求 deduped 且无任何排队反馈）。
+    - 表未就绪/写库异常 → {"ok": False}，由调用方继续降级。
+    - 队列归属 runtime 域（迁移 202612040007 建表），读写统一走
+      `db_pair("runtime")`，保证 mgmt 路由/worker 进程都落到 owner 库。
     """
     queued, deduped = [], []
     try:
-        from src.kernel.session_manager import db, db_lock
+        from src.kernel.owner_db import db_pair
+        db, db_lock = db_pair("runtime")
         with db_lock:
             c = db.cursor()
+            # A7：入队是低频写路径，顺带清理超保留期行（尽力而为，不影响入队结果）
+            purged = _purge_stale_queue_rows(c)
+            if purged:
+                logger.debug("plugin_install_requests purged %d stale row(s)", purged)
             for it in (request or {}).get("items", []):
                 if not isinstance(it, dict):
                     continue
@@ -115,17 +153,17 @@ def _enqueue_unified_queue(request: dict, repo_key: str = "", agent_type: str = 
                 if not name:
                     continue
                 dup = c.execute(
-                    "SELECT 1 FROM plugin_install_requests WHERE plugin_name=? "
-                    "AND source='agent_report' AND repo_key=? AND status='queued' LIMIT 1",
-                    (name, repo_key or "")).fetchone()
+                    "SELECT 1 FROM grape_t_plugin_install_requests WHERE plugin_name=? "
+                    "AND source=? AND repo_key=? AND runtime_id=? AND status='queued' LIMIT 1",
+                    (name, source, repo_key or "", runtime_id or 0)).fetchone()
                 if dup:
                     deduped.append(name)
                     continue
                 c.execute(
-                    "INSERT INTO plugin_install_requests "
-                    "(plugin_name, version, source, runtime_id, repo_key, agent_type, status) "
-                    "VALUES (?,?,?,?,?,?,'queued')",
-                    (name, str(it.get("version", "") or ""), "agent_report",
+                    "INSERT INTO grape_t_plugin_install_requests "
+                    "(id, plugin_name, version, source, runtime_id, repo_key, agent_type, status) "
+                    "VALUES (?,?,?,?,?,?,?,'queued')",
+                    (uuid7_str(), name, str(it.get("version", "") or ""), source,
                      runtime_id or 0, repo_key or "", agent_type or ""))
                 queued.append(name)
             db.commit()
@@ -136,15 +174,65 @@ def _enqueue_unified_queue(request: dict, repo_key: str = "", agent_type: str = 
     return {"ok": True, "queued": queued, "deduped": deduped}
 
 
+def list_install_requests(runtime_id: int = 0, repo_key: str = "",
+                          plugin_name: str = "", limit: int = 200,
+                          repo_keys=None) -> list[dict]:
+    """读取缺件安装队列（控制台排队态渲染 / 排障；Issue #5490）。
+
+    支持按 runtime_id / repo_key / plugin_name 过滤，最新在前；表未就绪或
+    读取异常 → []（降级先行，不影响页面其余数据）。
+
+    - repo_keys（A9，PR #2871）：repo_key 为空时的**可见仓库集合**（set/list，
+      None = 不限，仅供内部/测试）。空集合 → []；给定时按 `repo_key IN (…)`
+      过滤，队列不再对空过滤全表可读。repo_key 与 repo_keys 同时给定时以
+      repo_key 精确过滤为准（调用方已先过 check_repo_access）。
+    """
+    try:
+        from src.kernel.owner_db import db_pair
+        db, _db_lock = db_pair("runtime")
+        where, params = [], []
+        if repo_key:
+            where.append("repo_key=?")
+            params.append(repo_key)
+        elif repo_keys is not None:
+            keys = sorted({str(k or "").strip() for k in repo_keys
+                           if str(k or "").strip()})
+            if not keys:
+                return []
+            where.append("repo_key IN (%s)" % ",".join("?" * len(keys)))
+            params.extend(keys)
+        if runtime_id:
+            where.append("runtime_id=?")
+            params.append(int(runtime_id))
+        if plugin_name:
+            where.append("plugin_name=?")
+            params.append(plugin_name)
+        sql = ("SELECT plugin_name, version, source, runtime_id, repo_key, agent_type, "
+               "status, created_at, updated_at FROM grape_t_plugin_install_requests")
+        if where:
+            sql += " WHERE " + " AND ".join(where)
+        sql += " ORDER BY id DESC LIMIT ?"
+        params.append(max(1, min(int(limit or 200), 500)))
+        # 单条只读查询不持 db_lock（避免请求路径排队）
+        rows = db.cursor().execute(sql, tuple(params)).fetchall()
+        return [{
+            "plugin_name": r[0], "version": r[1] or "", "source": r[2] or "",
+            "runtime_id": r[3] or 0, "repo_key": r[4] or "", "agent_type": r[5] or "",
+            "status": r[6] or "queued", "created_at": r[7] or "", "updated_at": r[8] or "",
+        } for r in rows]
+    except Exception:
+        return []
+
+
 def submit_install_request(request: dict, repo_key: str = "", agent_type: str = "",
-                           runtime_id: int = 0) -> dict:
+                           runtime_id: int = 0, source: str = "agent_report") -> dict:
     """提交补装请求（契约对接 + 降级先行，绝不抛异常）。
 
     提交源链（命中即返回）：
     1. B3 市场服务端契约：src.api.plugin_market.create_plugin_install_request(request)
        （B1/B3 合入后提供；返回统一确认单引用 dict）→ channel=confirmation_card；
-    2. #1089 统一确认队列：plugin_install_requests 入队（source=agent_report，
-       幂等去重）→ channel=unified_queue；
+    2. #1089 统一确认队列：grape_t_plugin_install_requests 入队（source 可指定，幂等去重）
+       → channel=unified_queue；
     3. 均未就绪/失败 → 降级 comment 通道：
        {"submitted": False, "channel": "comment", "reason": ..., "request": ...}
        Agent 将协商文本回帖/写入报告，用户确认后走补装——不阻塞核心链路。
@@ -161,7 +249,7 @@ def submit_install_request(request: dict, repo_key: str = "", agent_type: str = 
         logger.debug("plugin_market create_plugin_install_request failed, "
                      "degrading to next source: %s", exc, exc_info=True)
     enq = _enqueue_unified_queue(request, repo_key=repo_key, agent_type=agent_type,
-                                 runtime_id=runtime_id)
+                                 runtime_id=runtime_id, source=source)
     if enq.get("ok"):
         return {"submitted": True, "channel": "unified_queue",
                 "queued": enq.get("queued", []), "deduped": enq.get("deduped", []),
