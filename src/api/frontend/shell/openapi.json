@@ -7334,6 +7334,16 @@
               "default": false,
               "title": "Local Only"
             }
+          },
+          {
+            "name": "refresh_binding",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": false,
+              "title": "Refresh Binding"
+            }
           }
         ],
         "requestBody": {
@@ -7446,7 +7456,7 @@
           "events"
         ],
         "summary": "A2A redo (manual handoff)",
-        "description": "Manually re-sends a downstream A2A handoff for a completed event whose agent did not actually hand off. Does NOT touch the original event/task (unlike redispatch); simply creates a new a2a_event via the standard A2A path.",
+        "description": "Manually re-sends a downstream A2A handoff for a completed or cancelled event whose agent did not actually hand off. Does NOT touch the original event/task (unlike redispatch); simply creates a new a2a_event via the standard A2A path.",
         "operationId": "events_a2a_redo",
         "parameters": [
           {
@@ -19748,7 +19758,7 @@
           "issues"
         ],
         "summary": "Query issue status (polling)",
-        "description": "Returns the Issue status with context for CLI 'grape issues wait' polling. Authoritative status is `issue.status` (same row as `issues detail.task_status`); `review_point.status`/`review_point.references` are read-only projections of that row (Issue #4063). Issue #4024: also exposes the write-read unified review-point state via `review_status`, derived from the SAME single source (`issue.status` + `issue.stage`) as `issues pending-review` / `issues detail.pipeline.review_status`, so a pending-review set is immediately observable here (`review_status=pending_review`, never stuck at in_progress). CLI availability note (Issue #4026): the `grape issues status get --issue_id` subcommand exists in CLI >= 0.3.4; CLI 0.3.2 does not provide this subcommand.",
+        "description": "Returns the Issue status with context for CLI 'grape issues wait' polling. Authoritative status is `issue.status` (same row as `issues detail.task_status`); `review_point.status`/`review_point.references` are read-only projections of that row (Issue #4063). Issue #4024: also exposes the write-read unified review-point state via `review_status`, derived from the SAME single source (`issue.status` + `issue.stage`) as `issues pending-review` / `issues detail.pipeline.review_status`, so a pending-review set is immediately observable here (`review_status=pending_review`, never stuck at in_progress). CLI availability note (Issue #4026): the `grape issues status get --issue_id` subcommand exists in CLI >= 0.3.4; CLI 0.3.2 does not provide this subcommand. Issue #5246: accepts either the numeric internal card id or a PR subscription pseudo id `#pr_<pr_num>_<scene_id>`.",
         "operationId": "issues_status_get",
         "parameters": [
           {
@@ -19756,7 +19766,7 @@
             "in": "path",
             "required": true,
             "schema": {
-              "type": "integer",
+              "type": "string",
               "title": "Issue Id"
             }
           },
@@ -20626,7 +20636,7 @@
           "issues"
         ],
         "summary": "Agent declares issue pending_review (阶段审核点)",
-        "description": "任意 devops agent（vod/issue/coding/qa/sre 或 issue 绑定场景节点角色，Issue #655）显式将 issue 置为待审核（阶段性审核点）：active/processing/awaiting_input -> pending_review，不改 stage，审核点写入任务会话。幂等（Issue #725/#4063）：已在位且 review_points/references 未变时短路返回 200（status + idempotent:true，changed:false，不重复写会话/发通知）；审核点**内容变更**时 changed:true 并刷新快照。Issue #4103：回执新增 prior_status（写入前同事务实读状态），与 status（写后实读）成对返回；changed 仅表示本次真实写入（rowcount>0），并发 CAS 未命中时为 false，不重复触发通知。`issue.status` 是权威状态，`issues detail.task_status` 与 `issues status get.status` 均回读同一行（detail 的 `review_point.status` 为其派生只读投影）。Issue #4024：响应 `status` 回读落库真值，并携带与 `issues status get` / `issues detail.pipeline.review_status` 同源（`issue.status` + `issue.stage`，`derive_review_status`）的 `review_status`，置位响应与立即读回同口径。非审核事件（issue_comment 等）不驱动 pending_review 流转。Session-only (tk_)，repo 匹配。与 awaiting-input 对称（等用户双态）。issue_id 必须是纯数字内部 id（Issue #2695：空/非数字在入口前置返回 400 invalid issue_id，不是 GitCode issue number）。",
+        "description": "任意 devops agent（vod/issue/coding/qa/sre 或 issue 绑定场景节点角色，Issue #655）显式将 issue 置为待审核（阶段性审核点）：active/processing/awaiting_input -> pending_review，不改 stage，审核点写入任务会话。幂等（Issue #725/#4063）：已在位且 review_points/references 未变时短路返回 200（status + idempotent:true，changed:false，不重复写会话/发通知）；审核点**内容变更**时 changed:true 并刷新快照。Issue #4103：回执新增 prior_status（写入前同事务实读状态），与 status（写后实读）成对返回；changed 仅表示本次真实写入（rowcount>0），并发 CAS 未命中时为 false，不重复触发通知。`issue.status` 是权威状态，`issues detail.task_status` 与 `issues status get.status` 均回读同一行（detail 的 `review_point.status` 为其派生只读投影）。Issue #4024：响应 `status` 回读落库真值，并携带与 `issues status get` / `issues detail.pipeline.review_status` 同源（`issue.status` + `issue.stage`，`derive_review_status`）的 `review_status`，置位响应与立即读回同口径。非审核事件（issue_comment 等）不驱动 pending_review 流转。Session-only (tk_)，repo 匹配。与 awaiting-input 对称（等用户双态）。issue_id 接受纯数字内部 id 或 PR 订阅伪 id `#pr_<pr_num>_<scene_id>`（Issue #5246：PR-only 任务按会话仓库作用域建/复用审核点载体卡片后置位，detail/status/pipeline 同源读回；Issue #2695：空/畸形 id 在入口前置返回 400 invalid issue_id，不是 GitCode issue number）。",
         "operationId": "issues_pending-review",
         "parameters": [
           {
@@ -20634,7 +20644,7 @@
             "in": "path",
             "required": true,
             "schema": {
-              "type": "integer",
+              "type": "string",
               "title": "Issue Id"
             }
           }
@@ -34166,6 +34176,11 @@
             "title": "Video Data",
             "default": ""
           },
+          "file_data": {
+            "type": "string",
+            "title": "File Data",
+            "default": ""
+          },
           "plugins": {
             "anyOf": [
               {
@@ -38574,6 +38589,11 @@
             "title": "Next Step",
             "default": ""
           },
+          "next_hop": {
+            "type": "string",
+            "title": "Next Hop",
+            "default": ""
+          },
           "actions": {
             "items": {},
             "type": "array",
@@ -40099,9 +40119,7 @@
   },
   "x-changelog": {
     "version": "2.3.1b1",
-    "added": [
-      "/api/git-repo/{owner}/{repo}/pulls/{number}/refresh"
-    ],
+    "added": [],
     "removed": [],
     "deprecated": [
       "/api/dashboard/efficiency"
@@ -40220,6 +40238,6 @@
     "track",
     "version"
   ],
-  "x-source-commit": "unknown",
-  "x-generated-at": "2026-12-07T07:46:43.335763+00:00"
+  "x-source-commit": "ba892a2098",
+  "x-generated-at": "2026-12-07T15:11:09.941366+00:00"
 }
