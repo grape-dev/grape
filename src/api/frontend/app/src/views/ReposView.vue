@@ -914,6 +914,13 @@ function hostAndSelect(r, event) {
           toastMsg = t('repos.host.permission_denied')
         } else if (code === 'REPO_NOT_FOUND') {
           toastMsg = t('repos.host.repo_not_found', { repo: fullName })
+        } else if (code === 'RATE_LIMITED') {
+          // Issue #6160：等待分钟数只认后端 detail.retry_after（后端是唯一收窄点，默认按上游
+          // Retry-After 原值），
+          // 前端不再重复 60s 兜底——调整上限时两端不会分叉；字段缺失时按 1 分钟提示。
+          const _retry = Number((e && e.detail && e.detail.retry_after) || 0)
+          const _minutes = _retry > 0 ? Math.max(1, Math.ceil(_retry / 60)) : 1
+          toastMsg = t('repos.host.rate_limited', { minutes: _minutes })
         } else if (String(code).indexOf('UPSTREAM_') === 0) {
           toastMsg = t('repos.host.upstream_error', { msg: (e && e.message) || '' })
         } else {

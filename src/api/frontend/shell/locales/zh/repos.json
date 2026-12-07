@@ -103,6 +103,7 @@
     "confirm_btn": "确认",
     "permission_denied": "无权限托管该仓库：请使用该仓库所有者的凭据，或授予机器人管理员权限后再试",
     "repo_not_found": "仓库 {{repo}} 不存在于对应代码托管平台或无权访问，请确认仓库归属与授权",
+    "rate_limited": "操作过于频繁，请 {{minutes}} 分钟后重试",
     "upstream_error": "托管服务暂时不可用（{{msg}}），请稍后重试；若 webhook 已创建但托管未完成，可使用「修复托管」自愈"
   },
   "unhost": {

@@ -21,7 +21,9 @@ Issue #3922 补充：`map_vcs_error` 的读路径语义（无 `conflict_on` 的 
 """
 
 import json
+import os
 import re
+import threading
 
 from fastapi import HTTPException
 
@@ -45,6 +47,31 @@ _RETRY_HINT_HOST = ("可稍后重试；若 webhook 已创建但托管未完成�
 # 不再拼成「托管服务暂时不可用（权限不足…），请稍后重试」的混合文案。
 _RETRY_HINT_HOST_PERMISSION = ("权限类错误不会因重试自行恢复：请使用仓库所有者凭据，"
                                "或将机器人提升为仓库管理员后再试")
+
+# Issue #6160：上游账号级 429 限流是「等待后可恢复」的暂时性错误，必须与
+# 「托管服务暂时不可用」分开——用户既要知道是频率问题，也要知道等多久。
+# 文案唯一生成点是 `rate_limited_message()`（按 Retry-After 动态出分钟数），
+# 不再保留固定文案常量（复审 CS1-17：固定常量无引用，会与动态文案分叉）。
+# 数值口径（复审 B2，五源规则）：
+# - 60s 兜底：`<undecided: 上游 429 缺 Retry-After 时的真实恢复分布>`，当前取值来自
+#   Issue #6160 的明确业务要求（缺头时提示「1 分钟」）；
+# - 钳制边界（下界/上界）**不再有代码内默认值**：无上游实测/厂商文档依据的数值不得作为
+#   生效的最终值，默认改为「按上游 Retry-After 原值执行」，需要收窄时由运维经 env 显式配置。
+#   两个 env 与当前缺的测量登记在 docs/issue-6160/pending-values.md。
+_SECONDS_PER_MINUTE = 60
+_RATE_LIMIT_DEFAULT_SECONDS = _SECONDS_PER_MINUTE
+_RATE_LIMIT_MIN_ENV = "GRAPE_HOST_RATE_LIMIT_MIN_SECONDS"
+_RATE_LIMIT_MAX_ENV = "GRAPE_HOST_RATE_LIMIT_MAX_SECONDS"
+# 环境变量按请求现读（改 env 免重启），但告警按「变量名 + 原值」限频：
+# 上游持续 429 时误配不该把日志淹掉（复审 Informational-3）。
+_RATE_LIMIT_ENV_WARNED = set()
+_RATE_LIMIT_ENV_LOCK = threading.Lock()
+# 告警去重集合的容量上限（防误配把内存/日志拖长；纯日志卫生，不影响退避行为）。
+# 见 docs/issue-6160/pending-values.md 的登记行。
+_RATE_LIMIT_WARN_CAP = 64
+# 被告知等待后盲重试只会继续消耗账号配额。
+_RETRY_HINT_RATE_LIMITED = ("上游平台对当前账号限流：请按提示等待后再试；"
+                            "连续重试会继续消耗该账号配额")
 
 # Issue #3922：4xx（客户端错误）透传的口径——文案兜底 + 重试提示（盲重试无效）
 _MESSAGE_CLIENT_ERROR = "请求参数有误，请检查输入后重试"
@@ -239,6 +266,179 @@ def host_502_detail(stage: str, err_or_data, message: str = "",
         "upstream": {"stage": stage, "status": code or None, "retryable": retryable},
         "retryable": retryable,
         "retry_hint": retry_hint or _RETRY_HINT_HOST,
+    }
+
+
+def _warn_once(key, message: str) -> None:
+    """按 key 限频告警：同一 (变量, 原值) 只打一行（Issue #6160 复审：env 按请求现读）。
+
+    模块级 set 只做去重，容量上限 64 防止误配把内存/日志拖长；读改写加锁，
+    避免多线程检-清-加交错丢条目（双轨第 5 轮 CS7-10）。
+    """
+    with _RATE_LIMIT_ENV_LOCK:
+        if key in _RATE_LIMIT_ENV_WARNED:
+            return
+        if len(_RATE_LIMIT_ENV_WARNED) > _RATE_LIMIT_WARN_CAP:
+            _RATE_LIMIT_ENV_WARNED.clear()
+        _RATE_LIMIT_ENV_WARNED.add(key)
+    log.warning(message)
+
+
+def _rate_limit_bound(env_name: str):
+    """取一个可选的退避边界：未配置返回 ``None``（= 该方向不钳制）。
+
+    边界值属于「缺上游实测/厂商文档依据」的数值，因此**没有代码内默认值**：
+    只有运维显式配置 env 才生效；非法值（非整数/≤0）告警并退回「不钳制」，
+    绝不用一个未验证的数字静默生效（复审 B2）。
+    """
+    raw = os.environ.get(env_name)
+    if raw is None or str(raw).strip() == "":
+        return None
+    try:
+        value = int(str(raw).strip())
+    except (TypeError, ValueError):
+        _warn_once((env_name, str(raw)),
+                   f"{env_name}={raw!r} 非整数，忽略该边界（按上游 Retry-After 原值）")
+        return None
+    if value <= 0:
+        _warn_once((env_name, str(raw)),
+                   f"{env_name}={value} 非正值，忽略该边界（按上游 Retry-After 原值）")
+        return None
+    return value
+
+
+def _rate_limit_bounds() -> tuple:
+    """当前生效的钳制区间 ``(min|None, max|None)``：未配置 env 的方向不钳制（复审 B2）。
+
+    两个边界都是「待实测/待业务确认」的数值，缺源就不写最终值：默认完全按上游
+    ``Retry-After`` 执行；只有运维显式设 env 才收窄，矛盾配置（min > max）两者都忽略。
+    """
+    low = _rate_limit_bound(_RATE_LIMIT_MIN_ENV)
+    high = _rate_limit_bound(_RATE_LIMIT_MAX_ENV)
+    if low is not None and high is not None and low > high:
+        _warn_once(("bounds", low, high),
+                   f"限流边界配置矛盾（min={low}s > max={high}s），忽略两个边界（按上游原值）")
+        return None, None
+    return low, high
+
+
+def _clamp_retry_after(seconds) -> int:
+    """把等待秒数按**已配置**的边界收窄（未配置 env 时原样返回上游值）。
+
+    Issue #6160 复审 B2 / CS1-14：429 的三条读路径（`upstream_retry_after` /
+    `rate_limited_message` / `host_rate_limited_detail`）共用本函数；默认不引入任何
+    「经验上限」，只有 ``GRAPE_HOST_RATE_LIMIT_{MIN,MAX}_SECONDS`` 显式配置才生效。
+    """
+    value = _as_int(seconds) or 0
+    low, high = _rate_limit_bounds()
+    if low is not None:
+        value = max(low, value)
+    if high is not None:
+        value = min(high, value)
+    return value
+
+
+def _retry_after_header_value(headers):
+    """从响应头映射里取 Retry-After（键名大小写不敏感）。
+
+    支持普通 dict 与 ``email.message.Message`` 类（均有 ``items()``）；
+    取不到返回 None，交由调用方走文本/缺省兜底。
+    """
+    if not headers:
+        return None
+    try:
+        items = headers.items()
+    except (AttributeError, TypeError):
+        return None
+    for key, value in items:
+        if str(key).strip().lower() == "retry-after":
+            return value
+    return None
+
+
+def upstream_retry_after(err_or_data, default: int = _RATE_LIMIT_DEFAULT_SECONDS) -> int:
+    """从上游 429 错误里提取 Retry-After 秒数（Issue #6160）。
+
+    取值优先级（Issue #6160 复审 B2，第 4 轮追加）：
+    0. 本模块 detail 形态里**已经算好**的 ``retry_after`` 字段（``host_rate_limited_detail``
+       的产物，或同名字段/属性）——上游 429 被转成 ``HTTPException`` 后，调用方手里只剩
+       detail dict，此时再从 headers/文本重算是拿不到 `Retry-After` 的，会静默回落 60s，
+       让落库的 ``host_error`` 与 429 响应体的分钟数分叉；
+    1. ``err.headers``（``UpstreamAPIError`` 已保留上游响应头）里的 Retry-After；
+    2. 错误文本内嵌的 ``Retry-After: N``（部分链路只把报文拼进异常串）；
+    3. ``default``（缺省 60s）。
+
+    非数字（如 HTTP-date 形态）或非正值一律回落到 ``default``；最终按**已配置**的
+    ``GRAPE_HOST_RATE_LIMIT_{MIN,MAX}_SECONDS`` 收窄（未配置则按上游原值，不引入本地
+    「经验上限」——边界值尚缺实测依据，见 docs/issue-6160/pending-values.md）。
+    """
+    precomputed = None
+    if isinstance(err_or_data, dict):
+        precomputed = err_or_data.get("retry_after")
+    else:
+        precomputed = getattr(err_or_data, "retry_after", None)
+    if _as_int(precomputed) or 0:
+        return _clamp_retry_after(precomputed)
+    raw = _retry_after_header_value(getattr(err_or_data, "headers", None))
+    if raw is None and isinstance(err_or_data, dict):
+        raw = _retry_after_header_value(err_or_data.get("headers"))
+    if raw is None:
+        match = re.search(r"(?i)retry-after\s*[:=]\s*([0-9]+)", str(err_or_data or ""))
+        if match:
+            raw = match.group(1)
+    seconds = _as_int(raw) if raw is not None else 0
+    if seconds <= 0:
+        seconds = _as_int(default) or _RATE_LIMIT_DEFAULT_SECONDS
+    return _clamp_retry_after(seconds)
+
+
+def rate_limited_message(retry_after: int = _RATE_LIMIT_DEFAULT_SECONDS) -> str:
+    """429 限流的唯一用户文案（Issue #6160）。
+
+    分钟数按 Retry-After 向上取整且至少 1 分钟：60s →「请 1 分钟后重试」，
+    120s →「请 2 分钟后重试」。三入口（托管 / 修复托管 / 创建并托管）共用本函数，
+    保证话术一致且不含账号名、令牌、上游报文、内部地址。
+    """
+    seconds = _clamp_retry_after(_as_int(retry_after) or _RATE_LIMIT_DEFAULT_SECONDS)
+    minutes = max(1, (seconds + _SECONDS_PER_MINUTE - 1) // _SECONDS_PER_MINUTE)
+    return f"操作过于频繁，请 {minutes} 分钟后重试"
+
+
+def host_rate_limited_detail(stage: str, err_or_data=None, message: str = "",
+                             retry_after: int = _RATE_LIMIT_DEFAULT_SECONDS,
+                             step: str = "precheck_permission",
+                             host_status: str = "partial",
+                             missing: list | None = None,
+                             retry_hint: str = "") -> dict:
+    """构造上游 429 限流的 detail（Issue #6160）。
+
+    与 ``host_502_detail`` 的差别是语义而非仅状态码：限流是「等待后可恢复」，
+    客户端应按下发的 ``retry_after`` 退避，而不是当成「平台整体不可用」。
+
+    - HTTP 429 + ``error_code=RATE_LIMITED``；
+    - 结构化 ``retry_after``（秒；默认取上游 ``Retry-After`` 原值，仅当
+      ``GRAPE_HOST_RATE_LIMIT_{MIN,MAX}_SECONDS`` 显式配置边界时才收窄）与文案分钟数同源；
+    - 仅携带阶段/状态码等结构化字段，不拼接上游 URL/报文/账号名（#383/#395 防泄露）。
+
+    Args:
+        stage: 上游链路阶段（用于 ``upstream.stage``）。
+        err_or_data: 上游异常/错误 dict；仅用于语义归类，不读其原文入响应体。
+        message: 面向用户的文案；缺省按 ``retry_after`` 生成统一频率文案。
+        retry_after: 建议等待秒数；默认按上游原值，仅当 env 边界显式配置时收窄。
+        step: 落库/前端使用的诊断步骤，缺省 ``precheck_permission``。
+    """
+    seconds = _clamp_retry_after(_as_int(retry_after) or _RATE_LIMIT_DEFAULT_SECONDS)
+    return {
+        "code": 429,
+        "error_code": "RATE_LIMITED",
+        "message": message or rate_limited_message(seconds),
+        "host_status": host_status,
+        "missing": list(missing or []),
+        "step": step or stage,
+        "upstream": {"stage": stage, "status": 429, "retryable": True},
+        "retryable": True,
+        "retry_after": seconds,
+        "retry_hint": retry_hint or _RETRY_HINT_RATE_LIMITED,
     }
 
 

@@ -103,6 +103,7 @@
     "confirm_btn": "Confirm",
     "permission_denied": "No permission to host this repository: use the repository owner's credentials, or grant the bot admin permission and retry",
     "repo_not_found": "Repository {{repo}} does not exist on the code hosting platform or you have no access; check repository ownership and authorization",
+    "rate_limited": "Too many requests, please retry in {{minutes}} minute(s)",
     "upstream_error": "Hosting service temporarily unavailable ({{msg}}), please retry later; if the webhook was created but hosting is unfinished, use 'Repair Hosting' to self-heal"
   },
   "unhost": {
