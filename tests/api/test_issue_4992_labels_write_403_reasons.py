@@ -53,7 +53,7 @@ def _wire_success(monkeypatch):
         if method == "GET" and url.split("?")[0].endswith("/milestones"):
             return [{"id": 3, "number": 850012, "title": "v1.0", "state": "open"}]
         if method == "GET":
-            return {"title": "issue title", "milestone": {"number": 850012}}
+            return {"title": "issue title", "body": "", "milestone": {"number": 850012}}
         return {"number": 640, "title": "issue title", "state": "open",
                 "milestone": {"number": 850012}}
 
@@ -108,7 +108,7 @@ def test_create_label_403_apig_is_credential_type_unsupported(monkeypatch):
 def test_update_issue_with_labels_403_apig_is_credential_type_unsupported(monkeypatch):
     _wire_failure(monkeypatch, _APIG_TEXT)
     with pytest.raises(HTTPException) as ei:
-        gra.update_issue("grape-dev", "grape", 640, gra.IssueUpdateBody(labels="bug"),
+        gra.update_issue("grape-dev", "grape", 640, gra.IssueUpdateBody(labels=["bug"]),
                          user=_USER, p=_P)
     assert ei.value.status_code == 403
     assert ei.value.detail["error_code"] == "CREDENTIAL_TYPE_UNSUPPORTED"
@@ -132,7 +132,7 @@ def test_create_label_403_identity_denied_requires_repo_write_permission(monkeyp
 def test_update_issue_with_labels_403_identity_denied_requires_repo_write_permission(monkeypatch):
     _wire_failure(monkeypatch, _DENIED_TEXT)
     with pytest.raises(HTTPException) as ei:
-        gra.update_issue("grape-dev", "grape", 640, gra.IssueUpdateBody(labels="bug"),
+        gra.update_issue("grape-dev", "grape", 640, gra.IssueUpdateBody(labels=["bug"]),
                          user=_USER, p=_P)
     assert ei.value.detail["error_code"] == "REPO_WRITE_PERMISSION_REQUIRED"
     assert "维护者" in ei.value.detail["message"]
@@ -206,7 +206,7 @@ def test_update_issue_milestone_without_labels_succeeds(monkeypatch):
 def test_update_issue_with_labels_success_keeps_labels_payload(monkeypatch):
     """正向对照：带 labels 的成功路径 payload 仍含 labels（判据不误伤正常写）。"""
     calls = _wire_success(monkeypatch)
-    gra.update_issue("grape-dev", "grape", 640, gra.IssueUpdateBody(labels="bug,P1"),
+    gra.update_issue("grape-dev", "grape", 640, gra.IssueUpdateBody(labels=["bug","P1"]),
                      user=_USER, p=_P)
     payload = _patches(calls)[0]["body"]
     assert payload.get("labels") == "bug,P1", f"gitcode labels 通道为逗号字符串：{payload}"
