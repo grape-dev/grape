@@ -814,8 +814,8 @@ def self_complete_task(body: TaskSelfCompleteBody, user: dict = Depends(get_curr
                     from src.kernel.handoff_metrics import observe_alert
 
                     observe_alert("sent" if _miss["notified"] else "deferred")
-                except Exception:  # noqa: BLE001 - 指标失败不影响自报
-                    pass
+                except Exception as e:  # noqa: BLE001 - 指标失败不影响自报
+                    log.debug(f"handoff alert metric skipped task={task_id}: {e}")
         except Exception as _he:  # noqa: BLE001 - 闸门失败绝不把一次自报变成 500
             log.warning(f"handoff gate failed task={task_id}: {_he}")
         # Issue #5484：告警升级（第二次命中）→ 默认自动补派下游（开关 handoff:auto_compensate），
