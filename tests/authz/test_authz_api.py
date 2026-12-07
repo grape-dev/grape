@@ -28,7 +28,6 @@ def seeded(client):
     assert client.post("/v1/subjects/upsert", json={
         "external_ref": "grape:9", "kind": "human",
     }).status_code == 200
-    assert _put_bundle(client, "org-member", ["org.member.read"]).status_code == 200
     assert client.post("/v1/bindings", json={
         "op": "grant", "subject": "grape:9", "bundle": "org-member", "scope": "org:acme",
     }).status_code == 200
@@ -82,7 +81,11 @@ def test_deny_rule_overrides(seeded):
 
 
 def test_bundle_in_use_cannot_be_deleted(seeded):
-    res = seeded.delete("/v1/roles/org-member")
+    assert _put_bundle(seeded, "acc-inuse", ["repo.code.read"]).status_code == 200
+    assert seeded.post("/v1/bindings", json={
+        "op": "grant", "subject": "grape:9", "bundle": "acc-inuse", "scope": "org:acme/repo:A",
+    }).status_code == 200
+    res = seeded.delete("/v1/roles/acc-inuse")
     assert res.status_code == 400
     assert res.json()["error_code"] == "BUNDLE_IN_USE"
 

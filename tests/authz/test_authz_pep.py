@@ -115,9 +115,6 @@ def test_pep_to_pdp_cross_process(tmp_path, monkeypatch):
     try:
         _wait_health(base, proc)
         _post(base + "/v1/subjects/upsert", {"external_ref": "grape:9", "kind": "human"})
-        _put(base + "/v1/roles/org-member", {
-            "code": "org-member", "selector": {"actions": ["org.member.read"]},
-        })
         _post(base + "/v1/bindings", {
             "op": "grant", "subject": "grape:9", "bundle": "org-member", "scope": "org:acme",
         })

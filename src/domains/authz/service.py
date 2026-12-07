@@ -939,7 +939,16 @@ SEED_CAPABILITIES: list[tuple[str, str, str, str, int, str]] = [
     ("repo.settings.delete", "repo", "settings", "delete", 1, "any"),
     ("org.member.read", "org", "member", "read", 0, "any"),
     ("org.member.grant", "org", "member", "grant", 1, "jwt|key"),
+    ("org.member.remove", "org", "member", "delete", 1, "jwt|key"),
+    ("org.role.grant", "org", "role", "grant", 1, "jwt|key"),
+    ("org.settings.write", "org", "settings", "write", 1, "jwt|key"),
+    ("org.repo.create", "org", "repo", "create", 1, "jwt|key"),
+    ("org.audit.read", "org", "audit", "read", 0, "jwt|key"),
     ("org.settings.delete", "org", "settings", "delete", 1, "jwt"),
+    ("platform.user.read", "platform", "user", "read", 0, "jwt|key"),
+    ("platform.user.write", "platform", "user", "write", 1, "jwt"),
+    ("platform.audit.read", "platform", "audit", "read", 0, "jwt|key"),
+    ("platform.patrol.invoke", "platform", "patrol", "invoke", 1, "jwt|key"),
     ("platform.config.write", "platform", "config", "write", 1, "jwt|key"),
     ("self.credential.read", "self", "credential", "read", 0, "jwt|key"),
     ("self.credential.write", "self", "credential", "write", 1, "jwt"),
@@ -964,8 +973,16 @@ def seed_min() -> None:
 
     for code, actions, exclude in (
         ("repo-viewer", ["repo.*.read"], []),
+        ("repo-reporter", ["repo.*.read", "repo.issue.create", "repo.comment.create"], []),
         ("repo-writer", ["repo.code.*", "repo.issue.*"], ["*.delete"]),
+        ("repo-maintainer", ["repo.*"], ["*.delete"]),
         ("repo-owner", ["repo.*"], []),
+        ("org-member", ["org.member.read"], []),
+        ("org-admin", ["org.member.*", "org.role.grant", "org.settings.write", "org.repo.create"], []),
+        ("org-owner", ["org.*"], []),
+        ("platform-admin", ["platform.*"], []),
+        ("platform-operator", ["platform.audit.read", "platform.patrol.invoke"], []),
+        ("platform-auditor", ["platform.audit.read"], []),
         ("blocked", [], []),
     ):
         row = c.execute(
