@@ -4573,6 +4573,30 @@ async def _execute_task_impl(client, task, engine_name: str = ""):
             repogit.begin_workspace_lease(_wt, task_id=tid, owner=_wt_agent)
         except Exception as _lease_e:
             log.warning(f"task {tid}: workspace lease write failed {_wt}: {_lease_e}")
+    # Issue #5176：Maven 本地仓库/wrapper home 落会话工作区（可写、跨命令复用），
+    # 并从种子缓存预热常用依赖（如 h2）；非 Maven 项目零副作用。
+    try:
+        from src.domains.runtime.engine.workspace_cache_env import maybe_inject_maven_env
+        _mvn = maybe_inject_maven_env(env, cwd)
+        if _mvn.get("applicable"):
+            log.info(f"task {tid}: maven workspace cache wired "
+                     f"repo={_mvn.get('repo_local') or '-'} "
+                     f"seeded={(_mvn.get('preseed') or {}).get('copied') or []}")
+    except Exception as _mv_e:
+        log.warning(f"task {tid}: maven workspace env inject failed: {_mv_e}")
+    # Issue #5176：工作区/gitdir/Maven 缓存不可写 → 前置显式失败 + 降级指引
+    # （fail-closed，对齐 #3482；不再中途才报底层 IO 错误）。
+    try:
+        from src.domains.runtime.engine.dependency_check import (
+            validate_workspace_execution_env,
+        )
+        validate_workspace_execution_env(task, env)
+    except DependencyError as _wsde:
+        log.error(f"task {tid}: workspace preflight failed: {_wsde}")
+        _res.dispose()
+        return {"_error": str(_wsde), "_started": False}
+    except Exception as _wsde_e:
+        log.warning(f"task {tid}: workspace preflight check skipped: {_wsde_e}")
     # Issue #607：技能物化块提取为 _materialize_worker_skill（可单测）；物化失败分支
     # 向 .skills/<skill>/ 写入 FALLBACK.md 降级指引 + log.warning 结构化留痕。
     prompt = _materialize_worker_skill(task, env, prompt, skill_dir)
