@@ -227,3 +227,17 @@ def test_bundle_version_pin_keeps_old_binding(svc):
     svc.grant("grape:1", "pin-me", "org:acme/repo:A")
     assert svc.decide({"subject": "grape:1", "capability": "repo.code.push",
                        "scope": "org:acme/repo:A", "credential": _cred()})["allow"] is True
+
+
+def test_effective_explains_session_by_actor(svc):
+    """agent 的解释页必须按 actor 算，不能与真实判定分叉。"""
+    res = svc.effective("agent:1", "repo.code.read", "org:acme/repo:A",
+                        actor="grape:1", credential_kind="session")
+    assert res["allow"] is True
+    assert "repo.code.read" in res["grants"]
+
+
+def test_effective_explains_takeover(svc):
+    res = svc.effective("grape:1", "self.credential.read", "self",
+                        credential_kind="takeover")
+    assert res["allow"] is True

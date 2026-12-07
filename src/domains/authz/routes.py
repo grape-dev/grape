@@ -311,8 +311,9 @@ def effective(subject: str, capability: str, scope: str, actor: str = "",
 
 
 @secure.get("/v1/decisions")
-def decisions(scope: str = "", reason: str = "", since: float = 0.0, limit: int = 200):
-    return _run(lambda: {"items": service.list_decisions(scope, reason, since, limit),
+def decisions(scope: str = "", reason: str = "", since: float = 0.0,
+              limit: int = 200, subject_ref: str = ""):
+    return _run(lambda: {"items": service.list_decisions(scope, reason, since, limit, subject_ref),
                          "contract_version": CONTRACT_VERSION})
 
 

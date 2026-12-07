@@ -766,16 +766,22 @@ def remove_deny(deny_id: str) -> dict:
 
 
 def list_decisions(scope: str = "", reason: str = "", since: float = 0.0,
-                   limit: int = 200) -> list[dict]:
-    sql = "SELECT * FROM grape_t_auth_decision_log WHERE ts>=?"
+                   limit: int = 200, subject_ref: str = "") -> list[dict]:
+    sql = (
+        "SELECT d.* FROM grape_t_auth_decision_log d"
+        " LEFT JOIN grape_t_auth_subject s ON s.id=d.subject_id WHERE d.ts>=?"
+    )
     params: list[Any] = [float(since or 0)]
     if scope:
-        sql += " AND scope_ref=?"
+        sql += " AND d.scope_ref=?"
         params.append(scope)
     if reason:
-        sql += " AND reason=?"
+        sql += " AND d.reason=?"
         params.append(reason)
-    sql += " ORDER BY ts DESC LIMIT ?"
+    if subject_ref:
+        sql += " AND s.external_ref=?"
+        params.append(subject_ref)
+    sql += " ORDER BY d.ts DESC LIMIT ?"
     params.append(int(limit))
     return [dict(r) for r in db.conn().execute(sql, tuple(params)).fetchall()]
 

@@ -123,6 +123,9 @@ def test_decisions_query(seeded):
     })
     items = seeded.get("/v1/decisions", params={"scope": "org:acme/repo:A"}).json()["items"]
     assert items and items[0]["capability"] == "repo.code.read"
+    by_subject = seeded.get("/v1/decisions", params={"subject_ref": "grape:9"}).json()["items"]
+    assert by_subject
+    assert seeded.get("/v1/decisions", params={"subject_ref": "grape:none"}).json()["items"] == []
 
 
 def test_contract_version_mismatch_is_503(client):
