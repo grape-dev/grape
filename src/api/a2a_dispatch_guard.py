@@ -37,7 +37,9 @@ A2A_ROOT_CAUSE_WINDOW_SECONDS = int(os.getenv("A2A_ROOT_CAUSE_WINDOW_SECONDS", "
 A2A_ROOT_CAUSE_KEYWORD_THRESHOLD = int(os.getenv("A2A_ROOT_CAUSE_KEYWORD_THRESHOLD", "2"))
 A2A_ROOT_CAUSE_MERGE_REASON = "duplicate_root_cause"
 A2A_ROOT_CAUSE_ANNOTATION_PREFIX = "[在途复核]"
-_ROOT_CAUSE_CACHE_TTL_SECONDS = 60
+# MR !3138 第 1 轮 B2 数值占位（docs/issue-5220/pending-values.md）：
+# <undecided: 需要根因缓存命中窗口的访问间隔实测；60s 为临时工作值>
+_ROOT_CAUSE_CACHE_TTL_SECONDS = int(os.getenv("A2A_ROOT_CAUSE_CACHE_TTL_SECONDS", "60"))
 _ROOT_CAUSE_CACHE = {}
 
 # running/dispatched 视为活跃；queued 走 #1667 排队语义，不计入下游 running 判定。
@@ -566,11 +568,14 @@ _KEYWORD_STOPWORDS = frozenset({
 _ROOT_CAUSE_SAME_LABEL = "same"
 _ROOT_CAUSE_POTENTIAL_LABEL = "potential"
 _CLOSED_ISSUE_STATES = frozenset({"closed", "cancelled", "canceled", "done", "completed"})
-_OPEN_PR_SCAN_MAX_PAGES = 5
-_SIBLING_ISSUE_SCAN_LIMIT = 200
-_INFLIGHT_FETCH_TIMEOUT_SECONDS = 8
+# MR !3138 第 1 轮 B2 数值占位（docs/issue-5220/pending-values.md）：
+# <undecided: 需要 PR 扫描页数/兄弟 issue 数/在途查询耗时的实测分布；5/200/8 为临时工作值>
+_OPEN_PR_SCAN_MAX_PAGES = int(os.getenv("A2A_OPEN_PR_SCAN_MAX_PAGES", "5"))
+_SIBLING_ISSUE_SCAN_LIMIT = int(os.getenv("A2A_SIBLING_ISSUE_SCAN_LIMIT", "200"))
+_INFLIGHT_FETCH_TIMEOUT_SECONDS = float(os.getenv("A2A_INFLIGHT_FETCH_TIMEOUT_SECONDS", "8"))
 _ROOT_CAUSE_ANNOTATED_CACHE = set()
-_ROOT_CAUSE_ANNOTATED_CACHE_CAP = 500
+# <undecided: 需要标注缓存键基数峰值实测；500 为临时工作值>
+_ROOT_CAUSE_ANNOTATED_CACHE_CAP = int(os.getenv("A2A_ROOT_CAUSE_ANNOTATED_CACHE_CAP", "500"))
 
 
 def _strip_hash(value) -> str:

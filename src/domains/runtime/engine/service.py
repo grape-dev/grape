@@ -10882,6 +10882,8 @@ def _release_capacity_pinned_tasks() -> dict:
 _SESSION_TOKEN_LOCK_TIMEOUT = 10  # 秒：同任务跨进程轮换锁等待上限
 # Issue #5248：执行期自愈窗口——快照 token 剩余有效期不足该秒数时，执行前同步即
 # 主动轮换并回写快照，避免长任务跑到 TTL 边界后才 401（env 可覆盖便于按 TTL 调参）。
+# MR !3138 第 1 轮 B2 数值占位（docs/issue-5248/pending-values.md）：
+# <undecided: 需要任务执行时长 p99 与 token TTL 的余量实测；900 为临时工作值>
 _SESSION_TOKEN_RENEW_WINDOW = int(
     (os.environ.get("GRAPE_SESSION_TOKEN_RENEW_WINDOW") or "900").strip() or 900)
 
