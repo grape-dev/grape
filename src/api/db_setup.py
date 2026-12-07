@@ -12143,12 +12143,26 @@ from src.domains.runtime.migrations.skill_detail_tables import (
 )
 register_migration(**_M_SKILL_DETAIL_SCHEMA)
 register_migration(**_M_SKILL_DETAIL_BACKFILL)
+def _postcheck_skill_custom_vars_column() -> None:
+    """建列后置校验：skill.custom_vars 不存在则不盖章（下次启动重试）。"""
+    from src.kernel.session_manager import db as _db
+
+    conn = _migration_conn("runtime", default=_db)
+    cursor = conn.cursor()
+    try:
+        cursor.execute("SELECT custom_vars FROM skill WHERE 1=0")
+    except Exception as exc:  # noqa: BLE001 - 列缺失即迁移未落地
+        raise RuntimeError(
+            f"skill.custom_vars 列缺失（迁移未生效，不盖章）: {exc}") from exc
+
+
 register_migration(
-    version="202612060001",
+    version="202612070001",
     name="skill-custom-vars-schema",
     kind="safe",
     fn=_fn_add_skill_custom_vars,
     domains=("runtime",),
+    post_check=_postcheck_skill_custom_vars_column,
 )
 
 from src.domains.mgmt.migrations.category_collapse_dict import MIGRATION as _M_CAT_COLLAPSE_MGMT

@@ -166,7 +166,7 @@ def add_skill_custom_vars() -> None:
 
 
 MIGRATION_CUSTOM_VARS = {
-    "version": "202612060001",
+    "version": "202612070001",
     "name": "skill-custom-vars-schema",
     "kind": "safe",
     "fn": add_skill_custom_vars,
