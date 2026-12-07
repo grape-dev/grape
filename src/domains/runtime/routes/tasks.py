@@ -1012,11 +1012,10 @@ def renew_task_token(task_id: str, request: Request):
     else:
         user = get_current_user_or_api_key(request)
         if not is_worker_session(user):
-            from src.domains.mgmt import public as _user_db
-            managed = {r.get("repo_key") for r in _user_db.get_managed_repos(user.get("id") or 0)}
-            if task_repo not in managed:
-                raise HTTPException(status_code=403, detail={
-                    "code": 403, "message": "无权续签该任务（非本人托管仓库）"})
+            # MR !3138 A9：自建归属校验改走统一守卫（casefold 归一 + 托管前缀候选集，
+            # 与 check_repo_access / runs 路由同一口径，消除鉴权旁路）。
+            from src.domains.runtime.routes.repo_access import require_repo_access
+            require_repo_access(user, task_repo)
 
     from src.domains.runtime.engine.service import renew_task_session_token
     result = renew_task_session_token(task_id, force=True)
