@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import os
 import urllib.error
+import urllib.parse
 import urllib.request
 
 from src.api.contract_versioning import CONTRACT_VERSION
@@ -42,22 +43,69 @@ def timeout() -> float:
         return 2.0
 
 
-def _post(path: str, payload: dict) -> dict:
+def _raise_http(exc) -> None:
+    """4xx 是请求/参数问题（由 BFF 映射 400）；其余（401/403/5xx）按不可用处理。"""
+    body = exc.read().decode("utf-8", "ignore")[:300]
+    if exc.code in (400, 409, 422):
+        raise ValueError(body)
+    raise AuthzUnavailable(f"HTTP {exc.code}: {body}")
+
+
+def _send(method: str, path: str, payload: dict) -> dict:
     headers = {"Content-Type": "application/json", "X-Contract-Version": CONTRACT_VERSION}
     token = os.environ.get("GRAPE_AUTHZ_TOKEN", "").strip()
     if token:
         headers["X-Authz-Token"] = token
     req = urllib.request.Request(
         base_url() + path, data=json.dumps(payload).encode("utf-8"),
-        headers=headers, method="POST",
+        headers=headers, method=method,
     )
     try:
         with urllib.request.urlopen(req, timeout=timeout()) as resp:
             return json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
-        body = exc.read().decode("utf-8", "ignore")[:300]
-        raise AuthzUnavailable(f"HTTP {exc.code}: {body}") from exc
+        _raise_http(exc)
     except Exception as exc:  # noqa: BLE001 —— 网络/超时/解析，一律不可用
+        raise AuthzUnavailable(str(exc)) from exc
+
+
+def _post(path: str, payload: dict) -> dict:
+    return _send("POST", path, payload)
+
+
+def _put(path: str, payload: dict) -> dict:
+    return _send("PUT", path, payload)
+
+
+def _delete(path: str) -> dict:
+    headers = {"X-Contract-Version": CONTRACT_VERSION}
+    token = os.environ.get("GRAPE_AUTHZ_TOKEN", "").strip()
+    if token:
+        headers["X-Authz-Token"] = token
+    req = urllib.request.Request(base_url() + path, headers=headers, method="DELETE")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout()) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        _raise_http(exc)
+    except Exception as exc:  # noqa: BLE001
+        raise AuthzUnavailable(str(exc)) from exc
+
+
+def _get(path: str, params: dict | None = None) -> dict:
+    query = urllib.parse.urlencode({k: v for k, v in (params or {}).items() if v not in ("", None)})
+    url = base_url() + path + (("?" + query) if query else "")
+    headers = {"X-Contract-Version": CONTRACT_VERSION}
+    token = os.environ.get("GRAPE_AUTHZ_TOKEN", "").strip()
+    if token:
+        headers["X-Authz-Token"] = token
+    req = urllib.request.Request(url, headers=headers, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout()) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        _raise_http(exc)
+    except Exception as exc:  # noqa: BLE001
         raise AuthzUnavailable(str(exc)) from exc
 
 

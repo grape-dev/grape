@@ -744,7 +744,7 @@ def list_bundles(org_id: str = "") -> list[dict]:
         " (SELECT COUNT(*) FROM grape_t_auth_bundle_capability x WHERE x.bundle_id=u.id) AS caps_static,"
         " (SELECT COUNT(*) FROM grape_t_auth_binding b"
         "   WHERE b.bundle_id=u.id AND b.status='active') AS refs"
-        " FROM grape_t_auth_bundle u WHERE u.org_id=? ORDER BY u.code",
+        " FROM grape_t_auth_bundle u WHERE (u.org_id='' OR u.org_id=?) ORDER BY u.code",
         (org_id,),
     ).fetchall()
     out = []

@@ -1,0 +1,161 @@
+"""BFF · 权限配置面路由（浏览器 → grape → auth）。
+
+边界：
+- 浏览器不直连 auth；本层用登录态 + 服务身份转发；
+- 只做「读配置 / 写配置 / 解释」，判定由 PEP 的 check 负责；
+- 失败统一：auth 不可用 503、无权限 403、参数错 400。
+"""
+
+from __future__ import annotations
+
+from fastapi import APIRouter, Depends, HTTPException
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel
+
+from src.api import authz_bff
+from src.api.authz_pep import AuthzUnavailable
+from src.api.authz_pep_guard import guard_scope
+from src.api.deps import get_current_user_or_api_key
+
+router = APIRouter(prefix="/api/authz", tags=["authz"])
+
+
+def _org(org_id: str) -> str:
+    return f"org:{org_id or 'unknown'}"
+
+
+def _run(fn):
+    try:
+        return fn()
+    except HTTPException:
+        raise
+    except ValueError as exc:
+        return JSONResponse(status_code=400, content={"error_code": str(exc)[:120]})
+    except AuthzUnavailable as exc:
+        return JSONResponse(status_code=503, content={
+            "error_code": "AUTHZ_UNAVAILABLE", "message": str(exc)[:200],
+        })
+
+
+class BindingOp(BaseModel):
+    op: str
+    subject: str
+    bundle: str
+    scope: str
+    exclusions: list[str] | None = None
+    valid_until: float | None = None
+    org_id: str = ""
+
+
+class BundleUpsert(BaseModel):
+    code: str
+    org_id: str = ""
+    selector: dict | None = None
+    capabilities: list[str] | None = None
+
+
+class OrgDefault(BaseModel):
+    org_id: str
+    mode: str
+
+
+@router.get("/capabilities")
+def capabilities(domain: str = "", user: dict = Depends(get_current_user_or_api_key)):
+    def run():
+        return {"items": authz_bff.list_capabilities(domain)}
+
+    return _run(run)
+
+
+@router.get("/roles")
+def roles(org_id: str = "", user: dict = Depends(get_current_user_or_api_key)):
+    def run():
+        guard_scope(user, "org.member.read", _org(org_id))
+        return {"items": authz_bff.list_roles(org_id)}
+
+    return _run(run)
+
+
+@router.put("/roles/{role_id}")
+def role_upsert(role_id: str, req: BundleUpsert,
+                user: dict = Depends(get_current_user_or_api_key)):
+    def run():
+        guard_scope(user, "org.role.grant", _org(req.org_id))
+        return authz_bff.upsert_role(role_id, req.org_id, req.selector, req.capabilities)
+
+    return _run(run)
+
+
+@router.delete("/roles/{role_id}")
+def role_delete(role_id: str, org_id: str = "",
+                user: dict = Depends(get_current_user_or_api_key)):
+    def run():
+        guard_scope(user, "org.role.grant", _org(org_id))
+        return authz_bff.delete_role(role_id, org_id)
+
+    return _run(run)
+
+
+@router.get("/bindings")
+def bindings(scope_ref: str = "", subject_ref: str = "",
+             user: dict = Depends(get_current_user_or_api_key)):
+    def run():
+        guard_scope(user, "org.member.read", scope_ref or _org(""))
+        return {"items": authz_bff.list_bindings(scope_ref, subject_ref)}
+
+    return _run(run)
+
+
+@router.post("/bindings")
+def bindings_op(req: BindingOp, user: dict = Depends(get_current_user_or_api_key)):
+    def run():
+        guard_scope(user, "org.member.grant", req.scope)
+        if req.op == "revoke":
+            return authz_bff.revoke(subject=req.subject, bundle=req.bundle,
+                                    scope=req.scope, org_id=req.org_id)
+        return authz_bff.grant(subject=req.subject, bundle=req.bundle, scope=req.scope,
+                               exclusions=req.exclusions, org_id=req.org_id,
+                               valid_until=req.valid_until)
+
+    return _run(run)
+
+
+@router.get("/org-default")
+def org_default(org_id: str, user: dict = Depends(get_current_user_or_api_key)):
+    def run():
+        guard_scope(user, "org.member.read", _org(org_id))
+        return authz_bff.get_org_default(org_id)
+
+    return _run(run)
+
+
+@router.put("/org-default")
+def org_default_put(req: OrgDefault, user: dict = Depends(get_current_user_or_api_key)):
+    def run():
+        guard_scope(user, "org.settings.write", _org(req.org_id))
+        return authz_bff.set_org_default(req.org_id, req.mode)
+
+    return _run(run)
+
+
+@router.get("/effective")
+def effective(subject: str, capability: str, scope: str, actor: str = "",
+              credential_kind: str = "jwt", tier: str = "write",
+              user: dict = Depends(get_current_user_or_api_key)):
+    def run():
+        guard_scope(user, "org.member.read", scope)
+        return authz_bff.get_effective(subject=subject, capability=capability, scope=scope,
+                                       actor=actor, credential_kind=credential_kind, tier=tier)
+
+    return _run(run)
+
+
+@router.get("/decisions")
+def decisions(scope: str = "", reason: str = "", subject_ref: str = "", limit: int = 200,
+              user: dict = Depends(get_current_user_or_api_key)):
+    def run():
+        guard_scope(user, "org.audit.read", scope or _org(""))
+        return {"items": authz_bff.get_decisions(
+            scope=scope, reason=reason, subject_ref=subject_ref, limit=limit)}
+
+    return _run(run)

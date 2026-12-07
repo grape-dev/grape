@@ -535,6 +535,7 @@ app = server_common.build_app(
 )
 
 # 管理域用户面路由（设计 §5.1 清单）
+from src.api import authz_config
 from src.domains.mgmt.routes import (
     auth, grape_auth, repos, agents, settings, skills, scenes, templates,
     feishu_onboard, feishu_card, devstage, feedback, autopilot, orgs, org_repos, org_dispatches, community,
@@ -545,6 +546,8 @@ from src.domains.mgmt.routes.plugins import router as plugins_router  # Issue #1
 from src.domains.mgmt.routes.plugins_agent import router as plugins_agent_router  # Issue #1090: Agent 协商
 from src.domains.mgmt.routes.plugin_exec import router as plugin_exec_router  # 插件执行
 from src.domains.mgmt.routes.plugin_market import router as plugin_market_router  # Issue #1079: L0 门禁
+
+app.include_router(authz_config.router)
 
 app.include_router(grape_auth.router)
 
