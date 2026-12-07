@@ -2461,6 +2461,83 @@ def _linked_repo_token(repo_key: str, env: dict = None) -> str:
         log.warning(f"linked repo token resolve failed for {repo_key}: {e}")
         return ""
 
+
+def target_linked_repos_from_env(env: dict = None) -> list:
+    """解析 Issue #4996 显式标记的实现仓库集合。"""
+    raw = ((env or {}).get("GRAPE_LINKED_REPOS")
+           or os.environ.get("GRAPE_LINKED_REPOS", ""))
+    if not raw:
+        return []
+    try:
+        import json
+        items = json.loads(raw)
+        if not isinstance(items, list):
+            raise ValueError("GRAPE_LINKED_REPOS must be a JSON list")
+        return [item for item in items
+                if isinstance(item, dict) and item.get("target")
+                and str(item.get("repo_key") or "").strip()]
+    except Exception as e:
+        log.warning(f"target linked repos env parse failed: {e}")
+        return []
+
+
+def target_repo_writable_block(target_repos: list, agent_type: str, issue_num,
+                                env: dict = None, task_id: str = "",
+                                pr_number: str = "", record: bool = True):
+    """Issue #4996：开工前探测实现仓库并返回 fail-closed 阻断结果。
+
+    返回 ``(block, worktrees)``：任一实现仓库不可写时 block 为
+    ``{"_error", "_started": False, "target_repo_key"}``；全部可写时为 ``(None, [...])``。
+    实现仓库由派发 env 中 ``target=true`` 显式标记；普通 linked repo 不参与强前置。
+    """
+    if not is_git_agent(agent_type):
+        return None, []
+    worktrees = []
+    for item in (target_repos or []):
+        if not isinstance(item, dict) or not item.get("target"):
+            continue
+        rk = str((item or {}).get("repo_key") or "").strip()
+        if not rk:
+            return ({"_error": ("[target_repo_unresolved] 实现仓库声明无效：repo_key 为空；"
+                                "任务已在前置阶段阻断。降级交付方式：在 Issue 评论提供内联补丁。"),
+                     "_started": False, "target_repo_key": ""},
+                    worktrees)
+        branch = str((item or {}).get("branch") or "")
+        token = _linked_repo_token(rk, env)
+        reason = ""
+        if not token:
+            reason = "credential_missing（任务未派发该仓库可用 git 凭据）"
+        else:
+            try:
+                wt = ensure_issue_worktree(
+                    rk, agent_type, issue_num, token=token, work_branch=branch,
+                    task_id=task_id, pr_number=pr_number)
+                if wt:
+                    status = ensure_worktree_git_writable(rk, wt, token=token)
+                    if status.get("writable"):
+                        worktrees.append({"repo_key": rk, "branch": branch,
+                                          "worktree_dir": wt})
+                        continue
+                    reason = (f"git metadata not writable ({status.get('reason') or 'unknown'})")
+                else:
+                    reason = worktree_failure_error(
+                        rk, issue_num=issue_num, agent_type=agent_type) or "worktree build failed"
+            except WorkspaceBaselineError as exc:
+                reason = f"workspace baseline guard: {exc}"
+            except Exception as exc:
+                reason = f"worktree build failed: {exc}"
+        msg = (f"[target_repo_unavailable] {rk} 不可写或不可建树：{reason}；"
+               "任务已在前置阶段阻断。降级交付方式：在 Issue 评论提供内联补丁。")
+        if record:
+            _record_worktree_failure(rk, WORKTREE_STAGE_TARGET_WRITABLE, reason,
+                                     issue_num=issue_num, agent_type=agent_type)
+        log.error(f"repogit workspace.target_repo_unavailable repo={rk} "
+                  f"issue={issue_num} agent={agent_type} reason={reason}")
+        return ({"_error": msg, "_started": False, "target_repo_key": rk},
+                worktrees)
+    return None, worktrees
+
+
 def ensure_linked_repo_worktrees(linked_repos: list, agent_type: str, issue_num,
                                   token: str = "", env: dict = None,
                                   task_id: str = "", pr_number="") -> list:
@@ -6550,6 +6627,7 @@ WORKTREE_STAGE_BUILD_EXCEPTION = "worktree_build_exception"
 # Issue #3752：会话 CWD 挂在其它仓库（foreign repo）——目标仓 worktree 从未可用。
 # 这不是「凭据不可用」也不是「gitdir 只读」，必须能单独区分。
 WORKTREE_STAGE_REPO_MISMATCH = "repo_session_mismatch"
+WORKTREE_STAGE_TARGET_WRITABLE = "target_repo_writable"
 
 # 阶段 → 事实措辞（Issue #3923 审查 Required）：阶段名不能一律渲染成
 # 「git worktree add 失败」，否则 repo_base（clone/fetch 失败）会被误述。
@@ -6560,6 +6638,7 @@ _WORKTREE_STAGE_FAILURE_TEXT = {
     WORKTREE_STAGE_HEAD_REPAIR: "HEAD 自愈后重试仍失败",
     WORKTREE_STAGE_BUILD_EXCEPTION: "建树过程异常（目录/文件系统）",
     WORKTREE_STAGE_REPO_MISMATCH: "会话 CWD 不属于任务目标仓库",
+    WORKTREE_STAGE_TARGET_WRITABLE: "目标实现仓库不可写",
 }
 
 # 阶段优先级（Issue #3923 复审 Required）：同一任务键**不全量覆盖**。
@@ -6574,6 +6653,7 @@ WORKTREE_STAGE_PRIORITY = {
     WORKTREE_STAGE_BUILD_EXCEPTION: 1,
     # CWD 错挂是「工作区根本没绑到目标仓」的根因层，优先于 add 类现场
     WORKTREE_STAGE_REPO_MISMATCH: 4,
+    WORKTREE_STAGE_TARGET_WRITABLE: 5,
 }
 
 # 最近一次建树失败的现场（供失败后的错误面透传 git 原文与失败阶段）

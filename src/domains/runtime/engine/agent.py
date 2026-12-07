@@ -4470,6 +4470,29 @@ async def _execute_task_impl(client, task, engine_name: str = ""):
         ensure_session_tmpdir(env, tid, workspace=cwd)
     except Exception as _tmp_e:
         log.warning(f"task {tid}: ensure session tmpdir failed: {_tmp_e}")
+    # Issue #4996：目标实现仓建树/可写性必须在物化与 Agent 执行前完成；
+    # 任一仓库不可写均 fail-closed，降级交付方式是 Issue 评论内联补丁。
+    try:
+        _targets = repogit.target_linked_repos_from_env(env)
+        if _targets:
+            _target_block, _target_worktrees = repogit.target_repo_writable_block(
+                _targets, _wt_agent, _num, env=env, task_id=tid,
+                pr_number=env.get("PR_NUMBER", ""))
+            if _target_block:
+                log.error(f"task {tid} blocked by target repo preflight: "
+                           f"{_target_block.get('_error') or ''}")
+                _res.dispose()
+                return _target_block
+            if _target_worktrees:
+                env["GRAPE_LINKED_WORKTREES"] = json.dumps(
+                    [{"repo_key": item["repo_key"], "branch": item.get("branch") or "",
+                      "dir": item["worktree_dir"]} for item in _target_worktrees],
+                    ensure_ascii=False)
+    except Exception as e:
+        log.error(f"task {tid} target repo preflight failed: {e}")
+        _res.dispose()
+        return {"_error": f"[target_repo_unresolved] 目标实现仓库声明解析失败：{e}",
+                "_started": False}
     # Issue #3752：开工前 CWD ↔ 目标仓归属守卫。工作目录不属于任务目标仓时 fail-closed，
     # 不在 foreign repo 上继续执行（否则 git 凭据注入 403 repo scope mismatch 会被
     # 误读成「仓库没配凭据」，正是本单现场）。
@@ -4484,7 +4507,7 @@ async def _execute_task_impl(client, task, engine_name: str = ""):
     except Exception as _bind_e:
         # 守卫自身异常不得静默放行外仓执行：保守按无法判定处理并告警
         log.warning(f"task {tid} repo session binding guard failed: {_bind_e}")
-    # Issue #242: 关联仓库 worktree 初始化（coding/sre agent 多仓库并行操作）
+    # Issue #242/#4996: 关联仓库 worktree 初始化（coding/sre agent 多仓库并行操作）
     # Issue #466: 传 env（含 GRAPE_LINKED_REPO_TOKENS，服务端派发时随 env_extra 下发），
     # token 解析 env 优先 → 本地 Repo.bot_token 回退
     try:
@@ -4501,9 +4524,11 @@ async def _execute_task_impl(client, task, engine_name: str = ""):
                     token=_get_task_token(task), env=env, task_id=tid,
                     pr_number=env.get("PR_NUMBER", ""))
                 if _wt_list:
+                    _preflight_dirs = {w.get("worktree_dir") for w in (_target_worktrees or [])}
                     env["GRAPE_LINKED_WORKTREES"] = _json_lr.dumps(
                         [{"repo_key": w["repo_key"], "branch": w["branch"], "dir": w["worktree_dir"]}
-                         for w in _wt_list], ensure_ascii=False)
+                         for w in _wt_list if w.get("worktree_dir") not in _preflight_dirs],
+                        ensure_ascii=False)
                     log.info(f"linked repos: {len(_wt_list)} worktrees initialized for issue={_num_lr} agent={task.get('agent_type','')}")
     except Exception as e:
         log.warning(f"linked repos worktree init failed: {e}")

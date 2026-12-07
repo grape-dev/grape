@@ -206,7 +206,7 @@
       "no_transfer_target": "没有可迁移到的目标组织",
       "picker_add": "关联仓库",
       "picker_title": "选择要关联的仓库",
-      "picker_hint": "列出你名下可关联的托管仓库（未归属或属于个人组织），支持多选；组织自动仓库不可选。",
+      "picker_hint": "列出你名下可关联的托管仓库（未归属或属于个人组织），以及该组织下枚举到的全部仓库（未托管的需先在仓库大厅托管）；支持多选，组织自动仓库不可选。",
       "picker_search": "搜索仓库名 / repo_key",
       "picker_empty": "没有可关联的仓库（请先在仓库大厅托管仓库）",
       "picker_bound": "已关联",
@@ -231,7 +231,13 @@
       "branch_change_success": "分析分支已切换，已自动重新分析",
       "branch_change_pending": "分支已切换；当前分析任务仍在运行（{reason}）",
       "branch_change_failed": "切换分支失败：{msg}",
-      "picker_branch_truncated": "分支列表超过上游分页上限，仅展示前 2000 条，可能不完整"
+      "picker_branch_truncated": "分支列表超过上游分页上限，仅展示前 2000 条，可能不完整",
+      "picker_unhosted": "未托管",
+      "picker_unhosted_hint": "先在仓库大厅完成托管，即可在此勾选关联",
+      "picker_hosted_other_org": "已归属其它组织",
+      "picker_inventory_count": "组织可见 {visible} 个仓库：可勾选 {bindable} 个，未托管 {unhosted} 个",
+      "picker_inventory_syncing": "正在同步组织仓库清单（后台进行，稍后刷新即可看到全量）…",
+      "picker_inventory_status": "组织仓库清单同步状态：{status}"
     },
     "demands": {
       "title": "组织需求",

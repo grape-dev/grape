@@ -511,6 +511,34 @@ def list_maps(org_id: str) -> list[dict]:
     return [_row_to_map_from_cols(cols, r) for r in rows]
 
 
+def list_map_identities(org_id: str) -> list[dict]:
+    """地图行的展示身份字段（Issue #5231 复审 Optional）。
+
+    只取清单/可关联接口需要的 4 列。``list_maps`` 会 SELECT ``summary_md`` /
+    ``domains_json`` 等大字段，组织仓库上限 4000 时每次打开 picker 整份读取
+    太贵；调用方只关心 repo_key/full_name/status/is_org_repo 时走本函数。
+    """
+    ensure_table()
+    out: list[dict] = []
+    with db_lock:
+        rows = db.cursor().execute(
+            "SELECT repo_key, full_name, is_org_repo, status "
+            "FROM grape_t_org_repo_map WHERE org_id=?",
+            (str(org_id),),
+        )
+        # 逐行流式消费（不 fetchall）：清单上限 4000 时避免整份结果驻留。
+        for row in rows:
+            if not str(row[0] or ""):
+                continue
+            out.append({
+                "repo_key": str(row[0] or ""),
+                "full_name": str(row[1] or ""),
+                "is_org_repo": bool(row[2]),
+                "status": str(row[3] or ""),
+            })
+    return out
+
+
 def _upsert(org_id: str, repo_key: str, *, full_name: str = "", is_org_repo: bool = False,
             status: str = "none", purpose: str = "", domains=None, keywords=None,
             interfaces=None, depends_on=None, not_owns=None, confidence: float = 0,
@@ -546,6 +574,69 @@ def _upsert(org_id: str, repo_key: str, *, full_name: str = "", is_org_repo: boo
             ),
         )
         db.commit()
+
+
+def ensure_repo_entries(org_id: str, rows: "list[dict] | list[str]",
+                        *, is_org_repo: bool = False) -> dict:
+    """幂等登记「组织可见仓库」到地图（Issue #5231 组织仓库枚举）。
+
+    与 ``_upsert`` 的差别（关键）：``_upsert`` 是 DELETE + INSERT 的**整体重写**，
+    只用于「重新分析」；本函数用于**发现/同步**，必须对已有地图行零破坏：
+
+    - 已存在：只在 ``full_name`` 非空且变化时刷新它（顺带 ``updated_at``），
+      **不动** ``purpose/domains/keywords/interfaces/depends_on/not_owns/
+      confidence/source_commit/summary_md/analyzed_at/status`` —— 重复同步
+      不能把已有能力摘要清空，也不能把 ``ready`` 退回 ``none``；
+    - 不存在：插入 ``status='none'`` 的空地图行（等关联后由 ``analyze_repo`` 补齐）。
+
+    返回 ``{"created": n, "existing": n, "total": n}``（``total`` = 去重后的输入行数）。
+    唯一性由 ``idx_org_repo_map_org_repo(org_id, repo_key)`` 保证。
+    """
+    ensure_table()
+    entries: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for row in rows or []:
+        if isinstance(row, dict):
+            key = str(row.get("repo_key") or "").strip()
+            full_name = str(row.get("full_name") or "").strip()
+        else:
+            key = str(row or "").strip()
+            full_name = ""
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        entries.append((key, full_name or key.split(":", 1)[-1]))
+    created = 0
+    existing = 0
+    if not entries:
+        return {"created": 0, "existing": 0, "total": 0}
+    with db_lock:
+        c = db.cursor()
+        for key, full_name in entries:
+            row = c.execute(
+                "SELECT full_name FROM grape_t_org_repo_map WHERE org_id=? AND repo_key=?",
+                (str(org_id), key),
+            ).fetchone()
+            if row is None:
+                c.execute(
+                    "INSERT INTO grape_t_org_repo_map "
+                    "(id, org_id, repo_key, full_name, is_org_repo, status, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, 'none', datetime('now'))",
+                    (uuid.uuid4().hex, str(org_id), key, full_name,
+                     1 if is_org_repo else 0),
+                )
+                created += 1
+                continue
+            existing += 1
+            current = str(row[0] or "").strip()
+            if full_name and full_name != current:
+                c.execute(
+                    "UPDATE grape_t_org_repo_map SET full_name=?, updated_at=datetime('now') "
+                    "WHERE org_id=? AND repo_key=?",
+                    (full_name, str(org_id), key),
+                )
+        db.commit()
+    return {"created": created, "existing": existing, "total": len(entries)}
 
 
 def delete_maps_for_repo(repo_key: str) -> None:

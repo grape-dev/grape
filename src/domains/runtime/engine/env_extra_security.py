@@ -83,6 +83,71 @@ def is_env_secret_key(name: str) -> bool:
     return (name or "").strip().lower() in _BARE_SECRET_NAMES
 
 
+# 读侧脱敏：键名命中 token/key/secret/password 等即占位（Issue #6083）。
+# 不能只复用 is_secret_name——它按 `_KEY`/`_TOKEN` 后缀判定，覆盖不到
+# `GRAPEKEY`、`GRAFANAKEY` 这类无下划线连写凭据名。
+REDACTED_PLACEHOLDER = "[REDACTED]"
+_SENSITIVE_ENV_SUBSTRINGS = (
+    "token", "key", "secret", "password", "passwd", "credential",
+    "authorization", "cookie",
+)
+
+
+def is_sensitive_env_key(name: str) -> bool:
+    """env 键名是否敏感：通用子串命中 + 既有约定后缀兜底。"""
+    if is_env_secret_key(name):
+        return True
+    n = str(name or "").strip().lower()
+    if not n:
+        return False
+    return any(s in n for s in _SENSITIVE_ENV_SUBSTRINGS)
+
+
+def _redact_env_value(value):
+    if isinstance(value, dict):
+        return _redact_env_mapping(value)
+    if isinstance(value, list):
+        return [_redact_env_value(v) for v in value]
+    return value
+
+
+def _redact_env_mapping(env: dict) -> dict:
+    out = {}
+    for k, v in env.items():
+        if is_sensitive_env_key(k):
+            out[k] = REDACTED_PLACEHOLDER
+        else:
+            out[k] = _redact_env_value(v)
+    return out
+
+
+def redact_env_extra(env):
+    """env_extra 出参脱敏：敏感键值换占位符；加密信封原样返回（已是密文）。
+
+    输入可能是 dict（service.get_task 解密后）或 JSON 字符串（存量明文行）。
+    返回同形态：dict 入 dict 出；字符串入 JSON 字符串出。非 JSON 明文字符串
+    无法按键脱敏，整串收敛为占位符（拒绝明文出网）。
+    """
+    if isinstance(env, dict):
+        return _redact_env_mapping(env)
+    if isinstance(env, list):
+        return _redact_env_value(env)
+    if isinstance(env, str):
+        text = env.strip()
+        if not text:
+            return env
+        if text.startswith(ENVELOPE_PREFIX):
+            return env
+        try:
+            parsed = json.loads(text)
+        except (TypeError, ValueError):
+            return REDACTED_PLACEHOLDER
+        if isinstance(parsed, (dict, list)):
+            return json.dumps(_redact_env_value(parsed), ensure_ascii=False)
+        return REDACTED_PLACEHOLDER
+    return env
+
+
 def detect_static_ov_conf(home: str = "") -> str:
     """检测引擎主机是否存在机器级静态 OV conf（M0 停用迁移可见性）。
 

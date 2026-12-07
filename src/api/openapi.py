@@ -108,7 +108,9 @@ _SESSION_ONLY_OPERATIONS = frozenset({
     "gitrepo_pulls_refresh",
     "gitrepo_pulls_comments_list", "gitrepo_pulls_comments_create", "gitrepo_pulls_files",
     "gitrepo_pulls_comments_update", "gitrepo_pulls_comments_delete",
-    # CLI 本地 git 凭据/工作区（repos.py，体内 _repo_platform_token 强制 session）
+    # CLI 本地 git 凭据/工作区（repos.py，体内 _repo_platform_token 强制 session；
+    # Issue #5980 例外：repos_git_credential 对「受控判据仓 + 用户级 API Key」放行，
+    # 仍按 session_only 标注——用户通道是名单内窄例外，不构成 dual 的整类放行）
     "repos_git_credential", "repos_workspace",
     # Agent 执行期动作（tasks.py / issues.py，体内 _require_session_repo_token / auth_type 强制 session）
     "tasks_current", "tasks_notify",

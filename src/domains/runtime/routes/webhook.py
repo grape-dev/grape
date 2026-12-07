@@ -351,6 +351,105 @@ def _handle_repo_deleted(repo: str, provider: str, trigger_detail: str) -> dict:
     return {"status": "repo_deleted", "message": "repository deleted, cascade cleanup done"}
 
 
+# Issue #5407：仓库改名 webhook —— 主动刷新（缓存 + 托管登记迁移）
+_REPO_RENAME_ACTION_EVENTS = {"renamed"}
+
+
+def _is_repo_rename_event(event_header: str, payload: dict) -> bool:
+    """识别 webhook 是否为仓库改名（Issue #5407）。
+
+    与 ``_is_repo_delete_event`` 同族判据：
+    - GitHub：``X-GitHub-Event: repository`` + ``action=renamed``；
+    - 平台把动词放进头名（``repo.renamed`` / ``project.renamed``）同样命中；
+    - 头名是仓库族但动词在 body（GitCode 的 repo 事件）也认；
+    - 其它事件（push / issue_comment / pull_request…）一律不误判。
+    """
+    header = (event_header or "").strip().lower()
+    action = ""
+    if isinstance(payload, dict):
+        action = str(payload.get("action", "") or payload.get("event", "") or "").strip().lower()
+    if ("repo" in header or "project" in header) and "rename" in header:
+        return True
+    _repo_family = "repo" in header or "project" in header
+    if not _repo_family:
+        return False
+    return action in _REPO_RENAME_ACTION_EVENTS
+
+
+def _handle_repo_renamed(payload: dict, provider: str) -> dict:
+    """仓库改名事件处理：迁移托管登记并写「旧名→新名」缓存（Issue #5407）。
+
+    顺序有讲究（Issue #5407 复审 F4）：
+    1. **先迁移托管登记**（`migrate_repo_key`，与 #540 转仓同一条原子改写链路）——
+       登记是 `REPO_KEY` 的主键来源，先写缓存后迁移会在失败时留下「注入新名、
+       登记仍旧名」的并存窗口（凭据/登记按旧键，用户面按新名）；
+    2. 迁移成功后才写 id 主键改名缓存，新名从此刻起对任务注入与上游请求生效；
+    3. 迁移失败如实返回 ``rename_refresh_failed``，**不写缓存**：保持旧名一套口径，
+       不阻断 webhook 入队（下一次旧名请求由上游 3xx 跟随路径继续自愈）。
+
+    旧名只从 ``changes.repository.name.from``（owner 变更时再拼
+    ``changes.repository.owner.from``）取——取不到宁可跳过，绝不猜（猜错会把别的
+    仓库的登记改写掉）。
+    """
+    repo_obj = payload.get("repository") if isinstance(payload, dict) else None
+    if not isinstance(repo_obj, dict):
+        return {"status": "repo_renamed_skipped", "message": "missing repository object"}
+    new_full = str(repo_obj.get("full_name") or "").strip()
+    repo_id = str(repo_obj.get("id") or "").strip()
+    if not new_full or "/" not in new_full:
+        return {"status": "repo_renamed_skipped", "message": "missing repository.full_name"}
+
+    changes = payload.get("changes") if isinstance(payload.get("changes"), dict) else {}
+    change_repo = changes.get("repository") if isinstance(changes.get("repository"), dict) else {}
+    old_name = ""
+    for key in ("name", "full_name"):
+        _val = change_repo.get(key)
+        if isinstance(_val, dict):
+            old_name = str(_val.get("from") or "").strip()
+            if old_name:
+                break
+    if not old_name:
+        return {"status": "repo_renamed_skipped",
+                "message": "missing changes.repository.name.from"}
+    if "/" in old_name:
+        old_full = old_name
+    else:
+        _owner_change = change_repo.get("owner") if isinstance(change_repo.get("owner"), dict) else {}
+        old_owner = str(_owner_change.get("from") or "").strip()
+        if not old_owner:
+            _owner_obj = repo_obj.get("owner") if isinstance(repo_obj.get("owner"), dict) else {}
+            old_owner = str(_owner_obj.get("login") or "").strip()
+        if not old_owner:
+            return {"status": "repo_renamed_skipped", "message": "missing old owner"}
+        old_full = f"{old_owner}/{old_name}"
+
+    prov = str(provider or "").strip().lower()
+    from src.kernel import repo_rename
+
+    new_owner, _, new_repo = new_full.partition("/")
+    old_repo_key = f"{prov}:{old_full}"
+    result = {"status": "repo_renamed", "repo_key": f"{prov}:{new_full}",
+              "old_repo_key": old_repo_key, "new_full_name": new_full}
+    try:
+        from src.kernel.repo_key import to_repo_key
+        from src.kernel.repo_migrate import migrate_repo_key
+
+        stats = migrate_repo_key(to_repo_key(old_repo_key), new_owner, new_repo,
+                                 operator_id=0)
+        result["migrated"] = stats
+    except Exception as e:  # noqa: BLE001 - 登记迁移失败：不写缓存，留给旧名请求自愈
+        log.warning(f"Webhook repo-renamed: refresh managed repo {old_repo_key} -> "
+                    f"{prov}:{new_full} failed: {e}")
+        result.update({"status": "rename_refresh_failed", "message": str(e)[:200]})
+        return result
+
+    # 登记已迁移成功，再让新名对外生效（避免「新名注入 + 旧登记」并存窗口）
+    repo_rename.remember_rename(prov, repo_id, old_full, new_full, source="webhook")
+    log.info(f"Webhook repo-renamed: {old_repo_key} -> {prov}:{new_full} refreshed "
+             f"(id={repo_id or '-'}): {stats}")
+    return result
+
+
 from src.api.a2a_context import a2a_context_key as _a2a_context_key
 from src.api.a2a_context import a2a_event_context_key as _a2a_event_context_key
 from src.api.a2a_skip_nodes import (
@@ -2090,6 +2189,14 @@ async def _gitcode_webhook_impl(request: Request, body: bytes):
             request, body, RuntimeError(f"repo delete failed: {result}"), result,
             reason="repo_delete_failed")
 
+    # Issue #5407：仓库改名事件 → 写旧名→新名缓存并迁移托管登记（先持久化前处理，
+    # 属平台自身身份刷新，不再进入流水线调度，避免无 Issue 上下文的事件空转）。
+    if _is_repo_rename_event(event_header, payload):
+        _rn_result = _handle_repo_renamed(payload, "gitcode")
+        log.info(f"Webhook repo-renamed: repo={repo} provider=gitcode "
+                 f"status={_rn_result.get('status')}")
+        return JSONResponse(status_code=200, content=_rn_result)
+
     # 5. 处理事件 — 异步执行，立即返回 200 避免 GitCode webhook 超时 (503)
     import asyncio as _aio
     loop = _aio.get_event_loop()
@@ -2230,6 +2337,13 @@ async def _process_github_webhook(body: bytes, headers, request: Optional[Reques
         result = _handle_repo_deleted(repo, "github", f"event={event_header}")
         status_code = 200 if result.get("status") == "repo_deleted" else 500
         return JSONResponse(status_code=status_code, content=result)
+
+    # Issue #5407：仓库改名（X-GitHub-Event=repository + action=renamed）→ 主动刷新
+    # 旧名→新名缓存与托管登记，避免后续任务注入与写请求长期命中旧名。
+    if _is_repo_rename_event(event_header, _gh_payload):
+        _rn_result = _handle_repo_renamed(_gh_payload, "github")
+        log.info(f"GitHub Webhook repo-renamed: repo={repo} status={_rn_result.get('status')}")
+        return JSONResponse(status_code=200, content=_rn_result)
 
     # Issue #3580/P3：与 gitcode 端点和通用路由同口径——先持久化再 200
     try:
@@ -5993,6 +6107,13 @@ async def generic_vcs_webhook(provider: str, request: Request):
         _code = 200 if _del_result.get("status") == "repo_deleted" else 500
         log.info(f"generic webhook: provider={provider} repo={repo} repo-deleted handled: {_del_result.get('status')}")
         return JSONResponse(status_code=_code, content=_del_result)
+
+    # Issue #5407：通用端点同口径的仓库改名刷新（卡驱动平台 arm 一视同仁）
+    if _is_repo_rename_event(event_header, _raw_payload if isinstance(_raw_payload, dict) else {}):
+        _rn_result = _handle_repo_renamed(_raw_payload, provider)
+        log.info(f"generic webhook: provider={provider} repo={repo} repo-renamed handled: "
+                 f"{_rn_result.get('status')}")
+        return JSONResponse(status_code=200, content=_rn_result)
 
     # Issue #3580/R10：实例隔离——payload web_url 必须属于该卡实例
     if _webhook_instance_mismatch(str(provider or "").lower(),

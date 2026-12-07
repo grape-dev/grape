@@ -67,6 +67,10 @@ jobs:
           # System trace events (runtime_retry/stalled/blocked) are not execution
           # carriers: the issue timeline must fold them into the originating event.
           node tests/js/test_issue_timeline_trace_fold.js
+          # Issue #5231（PR #2719 复审 Required）：组织仓库清单的未托管/被其它
+          # 组织占用项必须列出但不可勾选，banner 渲染 inventory.reason；两个
+          # picker（shell + Vue）任一删掉该行为即红。
+          node tests/js/test_issue_5231_org_repo_inventory_ui.js
       - name: Boot watchdog login-state guard (tests/js)
         # 30s 看门狗的三条判据：登录页已渲染不误报；登录卡没渲染出来 / 入口脚本没执行
         # 都必须照常报（否则白屏无提示、无 RUM）。PR #2629。
@@ -77,6 +81,12 @@ jobs:
         run: |
           python -m pytest -q tests/mgmt/test_issue_5464_rehost_after_unbind.py \
                             tests/mgmt/test_host_owner_token_identity.py
+      - name: Task detail / takeover-context ownership and env redaction (issue #6083)
+        # PR #3050 复审 Required-2：新增回归文件此前只在本地跑过，未接入任何 CI/门禁
+        # 白名单，越权 404（与不存在同形）与 env_extra 脱敏两类不变量静默回归不可见。
+        # 同一套件同时守 old takeover-context 端点（同类未收口明文面）的归属校验与脱敏。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_6083_task_detail_access.py
       - name: Issue timeline trace-event fold (pytest)
         # Trace rows carry no payload in the detail-page feed; the route must
         # resolve origin_event_seq / retry_count before the frontend folds them.
@@ -758,6 +768,16 @@ jobs:
         #（与 #4354/#4468 同一复审判据）。与 PR 描述「测试」段同一命令，PR 上可直接复算用例数。
         run: |
           python -m pytest -q tests/runtime/test_issue_4807_local_device_visibility.py
+      - name: "Labels write 403 reason codes regression (issue #4992)"
+        # PR #2544 复审 Required：本单新增 tests/api/test_issue_4992_labels_write_403_reasons.py
+        # 未登记任何 CI 白名单，head sha 的 check-runs 为 0——「labels 写 403 二分原因码 /
+        # 非 labels 写成回归 TOKEN_PERMISSION_INSUFFICIENT / 401 不参与二分 / PR 标签通道
+        # （PATCH /pulls/{n}）同口径」四条不变量被改坏都不会变红。与 #4351 凭据写失败回执
+        # 回归同组登记（#4351 的 TOKEN_PERMISSION_INSUFFICIENT 契约是本单二分的回落基线）。
+        # 与 PR 描述「测试」段同一命令，PR 上可直接复算用例数。
+        run: |
+          python -m pytest -q tests/api/test_issue_4992_labels_write_403_reasons.py \
+                            tests/api/test_issue_4351_comment_credential_receipt.py
 
 
   # Issue #4338：浏览器基线与产物语法门禁必须真的构建产物再断言，否则「产物不得出现
@@ -1114,3 +1134,15 @@ jobs:
         # →/issues、既有 <a> 不被改写、无 repoKey 不链接，正文与会话头共用同一规则。
         # 与 PR 描述「测试」段同一命令，PR 上可直接复算用例数。
         run: node tests/js/test_issue_6099_chat_pr_issue_linkify.js
+      - name: "Agent run index migration + CREATE INDEX compat helper regression (issue #5182)"
+        # QA 复审 Required：本单新增的两组回归用例此前只在本地跑过，而本 workflow 是
+        # 逐文件白名单、无全量兜底——合入后改坏「判存建索引 / post_check 索引断言 /
+        # _CompatCursor → run_virtual_sql 兼容层 helper」在任何 PR 上都不会变红。
+        # 与 PR 描述「测试」段同一组命令，PR head 上可直接复算；连带既有 mysql 兼容
+        # 套件与同类事件序号索引迁移套件，防判存/幂等口径分叉。
+        run: |
+          python -m pytest -q tests/kernel/test_issue_5182_create_index_virtual_sql.py \
+                            tests/runtime/test_issue_5182_agent_run_index_migration.py \
+                            tests/kernel/test_mysql_compat.py \
+                            tests/kernel/test_db_registry_compat_cursor.py \
+                            tests/api/test_issue_3794_event_seq_status_index.py

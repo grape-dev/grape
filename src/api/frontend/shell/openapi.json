@@ -2586,7 +2586,7 @@
           "repos"
         ],
         "summary": "One-shot git platform credential (CLI internal, TTL)",
-        "description": "One-shot short-lived platform credential for local git via CLI (in-process, never persisted). tko_ takeover returns GRAPE_GIT_PROXY_BASE + tko_ itself (never the upstream bot PAT); tk_ worker keeps the existing platform credential path. Repo-session-only (tk_ worker / tko_ takeover).",
+        "description": "One-shot short-lived platform credential for local git via CLI (in-process, never persisted). tko_ takeover returns GRAPE_GIT_PROXY_BASE + tko_ itself (never the upstream bot PAT); tk_ worker keeps the existing platform credential path. Repo-session-only for platform tokens (tk_ worker / tko_ takeover); user API keys are accepted only for criteria repos registered in GRAPE_CRITERIA_REPOS (Issue #5980), with stable error_code otherwise.",
         "operationId": "repos_git_credential",
         "parameters": [
           {
@@ -20066,7 +20066,7 @@
           "issues"
         ],
         "summary": "Cancel issue (stop pipeline)",
-        "description": "Developer cancels the requirement from any stage: terminates agents and stops the pipeline.",
+        "description": "Developer cancels the requirement from any stage: terminates agents and stops the pipeline. Existence and ownership are checked separately: 404 only when the issue id does not exist; 403 when it exists but the caller is not its owner (system card user_id=0 stays cancellable by any user), `detail.message` states the missing permission (only the owner may cancel).",
         "operationId": "issues_cancel",
         "parameters": [
           {
@@ -22262,7 +22262,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "user_only"
+        "x-token-scope": "user_or_admin"
       }
     },
     "/api/runtime/tasks/{task_id}/cancel": {
@@ -34210,6 +34210,33 @@
             "examples": [
               true
             ]
+          },
+          "cross_link": {
+            "type": "boolean",
+            "title": "Controlled cross-repo link",
+            "description": "Enable the controlled cross-repository entry for this request and auto-embed the source link (`owner/repo#N`, derived from the session token's repo_key + current task Issue) into the written body. Default false.",
+            "default": false,
+            "examples": [
+              true
+            ]
+          },
+          "source_repo": {
+            "type": "string",
+            "title": "Source repository",
+            "description": "Optional explicit declaration of the source repository (owner/repo or provider:owner/repo). Must equal the session token's repo_key, otherwise the request is rejected with 403 CROSS_REPO_DENIED. Presence of this field also enables the controlled cross-repository entry.",
+            "default": "",
+            "examples": [
+              "grape-dev/grape-skills"
+            ]
+          },
+          "source_issue": {
+            "type": "string",
+            "title": "Source Issue number",
+            "description": "Optional explicit declaration of the source Issue number (accepts `N` or `#N`). Must equal the current task Issue when that is resolvable; otherwise 403 CROSS_REPO_DENIED.",
+            "default": "",
+            "examples": [
+              "12042"
+            ]
           }
         },
         "type": "object",
@@ -36296,6 +36323,33 @@
             "default": false,
             "examples": [
               true
+            ]
+          },
+          "cross_link": {
+            "type": "boolean",
+            "title": "Controlled cross-repo link",
+            "description": "Enable the controlled cross-repository entry for this request and auto-embed the source link (`owner/repo#N`, derived from the session token's repo_key + current task Issue) into the written body. Default false.",
+            "default": false,
+            "examples": [
+              true
+            ]
+          },
+          "source_repo": {
+            "type": "string",
+            "title": "Source repository",
+            "description": "Optional explicit declaration of the source repository (owner/repo or provider:owner/repo). Must equal the session token's repo_key, otherwise the request is rejected with 403 CROSS_REPO_DENIED. Presence of this field also enables the controlled cross-repository entry.",
+            "default": "",
+            "examples": [
+              "grape-dev/grape-skills"
+            ]
+          },
+          "source_issue": {
+            "type": "string",
+            "title": "Source Issue number",
+            "description": "Optional explicit declaration of the source Issue number (accepts `N` or `#N`). Must equal the current task Issue when that is resolvable; otherwise 403 CROSS_REPO_DENIED.",
+            "default": "",
+            "examples": [
+              "12042"
             ]
           }
         },
@@ -40099,9 +40153,7 @@
   },
   "x-changelog": {
     "version": "2.3.1b1",
-    "added": [
-      "/api/git-repo/{owner}/{repo}/pulls/{number}/refresh"
-    ],
+    "added": [],
     "removed": [],
     "deprecated": [
       "/api/dashboard/efficiency"
@@ -40220,6 +40272,6 @@
     "track",
     "version"
   ],
-  "x-source-commit": "unknown",
-  "x-generated-at": "2026-12-07T07:46:43.335763+00:00"
+  "x-source-commit": "9722a66479",
+  "x-generated-at": "2026-12-07T12:30:48.086551+00:00"
 }
