@@ -264,6 +264,9 @@ _CREATE_UNIQUE_INDEX_RE = re.compile(
 _CREATE_INDEX_RE = re.compile(
     r"^\s*CREATE\s+(?:UNIQUE\s+)?INDEX\s+IF\s+NOT\s+EXISTS\s+(\w+)\s+ON\s+(\w+)\s*\((.+?)\)\s*(?:WHERE\s+(.+))?\s*$", re.I
 )
+# 仅用于判定是否 UNIQUE：以语句头锚定，避免列名含 unique 或前导空白
+# 被 `"UNIQUE" in sql.upper()` 子串判定误加唯一约束（Issue #5182 Nit）。
+_CREATE_INDEX_HEAD_RE = re.compile(r"^\s*CREATE\s+(UNIQUE\s+)?INDEX\s+IF\s+NOT\s+EXISTS\b", re.I)
 _CREATE_INDEX_WHERE_RE = re.compile(r"\bWHERE\b", re.I)
 _PRAGMA_IGNORE_RE = re.compile(
     r"^\s*PRAGMA\s+(journal_mode|busy_timeout|synchronous|foreign_keys|locking_mode|cache_size|wal_autocheckpoint|temp_store)",
@@ -345,6 +348,75 @@ def _split_create_columns(body: str) -> list[str]:
     return cols
 
 
+def execute_create_index_if_not_exists(raw_cursor, sql: str) -> bool:
+    """执行 `CREATE [UNIQUE] INDEX IF NOT EXISTS ...`（MySQL 不支持 IF NOT EXISTS）。
+
+    先查 information_schema.statistics 判存，不存在再建；TEXT/BLOB 列自动补 (191)
+    前缀（MySQL 键长限制）；部分索引（WHERE 子句）降级为全列唯一索引。返回是否
+    认领该语句（未匹配返回 False，调用方继续走翻译层）。
+
+    Issue #5182：会话游标 `Cursor.execute` 与分域游标 `db_registry._CompatCursor`
+    （经 `run_virtual_sql`）共用本 helper——此前只有前者有特判，后者原样透传给
+    MySQL 报 1064，导致迁移 202611260012 永不盖章、run_id 反查索引始终缺失。
+    """
+    m = _CREATE_INDEX_RE.match(sql)
+    if not m:
+        return False
+    # 语句头单独判 UNIQUE 并做 None 兜底：两条正则前缀一旦不同步（例如给
+    # `_CREATE_INDEX_RE` 放宽空白/注释），未匹配的 `.group(1)` 会抛
+    # AttributeError 而不是返回 False（Issue #5182 QA Nit）。
+    mh = _CREATE_INDEX_HEAD_RE.match(sql)
+    unique = "UNIQUE " if (mh and mh.group(1)) else ""
+    idx, tbl, cols = m.group(1), m.group(2), m.group(3)
+    # MySQL 不支持部分索引（WHERE 子句），降级为全列唯一索引。
+    # m.group(4) 是 WHERE 子句，MySQL 端丢弃不用。
+    raw_cursor.execute(
+        "SELECT COUNT(*) FROM information_schema.statistics "
+        "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=%s AND INDEX_NAME=%s",
+        (tbl, idx),
+    )
+    row = raw_cursor.fetchone()
+    exists = bool(row) and row[0] > 0
+    # 消费判存的结果集：调用方（`db_registry._CompatCursor` 透传 fetchone/fetchall）
+    # 在 execute 之后可能继续读游标，必须与 sqlite DDL「无结果集 → None」以及
+    # `MySQLCompatCursor`（命中分支显式 `self._rows=[]`）语义一致，不得把判存的
+    # COUNT 行透给调用方（Issue #5182 QA Nit）。
+    _drain = getattr(raw_cursor, "fetchall", None)
+    if _drain is not None:
+        _drain()
+    if not exists:
+        # TEXT/BLOB 列建索引需前缀长度（MySQL 限制），自动加 (191)
+        # F7 附带：调用方已带前缀长度（如 repo_key(255)）时先剥掉，统一走本逻辑
+        col_list = [c.strip().strip("`\"") for c in cols.split(",")]
+        fixed_cols = []
+        for col in col_list:
+            _paren = col.find("(")
+            if _paren > 0:
+                col = col[:_paren].strip()
+            raw_cursor.execute(
+                "SELECT DATA_TYPE FROM information_schema.columns "
+                "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=%s AND COLUMN_NAME=%s",
+                (tbl, col),
+            )
+            row = raw_cursor.fetchone()
+            if row and row[0] and row[0].lower() in ("text", "tinytext", "mediumtext", "longtext", "blob", "mediumblob", "longblob"):
+                fixed_cols.append(f"`{col}`(191)")
+            else:
+                fixed_cols.append(f"`{col}`")
+        # FR-20.2: MySQL 不支持部分索引（WHERE 子句）。
+        # 有 WHERE 子句时降级为全列唯一索引（MySQL 靠全列约束 + 应用层守卫兜底）。
+        # 无 WHERE 子句时正常创建。
+        try:
+            raw_cursor.execute(f"CREATE {unique}INDEX `{idx}` ON `{tbl}` ({', '.join(fixed_cols)})")
+        except Exception as e:  # noqa: BLE001
+            # 判存与建索引之间的并发竞态：1061（Duplicate key name）= 已建成，幂等吞。
+            # 其它错误（如 1170 TEXT 无前缀）继续上抛，不得掩盖。
+            if "1061" in str(e) or "already exists" in str(e).lower():
+                return True
+            raise
+    return True
+
+
 def run_virtual_sql(raw_cursor, sql: str, params=None) -> bool:
     """执行「翻译层标记为游标特判」的 SQLite 方言 SQL，返回是否已处理。
 
@@ -360,10 +432,13 @@ def run_virtual_sql(raw_cursor, sql: str, params=None) -> bool:
         Migrate events repo_key prefix failed: (1064) ... PRAGMA table_info(events)
     三条迁移全部静默失败（异常被 except 吞成 warning），升级动作等于没做。
 
-    只处理结果形状与 sqlite 一致的四类；`SHOW CREATE TABLE`（需重排为单列 sql）
-    与 `CREATE INDEX IF NOT EXISTS`（可直接翻译成带存在性检查的 DDL）不在此处
-    改写，保持原行为，避免在兼容游标上引入结果列错位。
+    除四类结果形状与 sqlite 一致的特判外，`CREATE [UNIQUE] INDEX IF NOT EXISTS`
+    也经 `execute_create_index_if_not_exists` 改写（Issue #5182：MySQL 不支持该
+    语法，原样透传 1064）。`SHOW CREATE TABLE`（需重排为单列 sql）不在此处改写。
     """
+    # CREATE [UNIQUE] INDEX IF NOT EXISTS → 判存 + 建索引（与 Cursor.execute 共用 helper）
+    if execute_create_index_if_not_exists(raw_cursor, sql):
+        return True
     # PRAGMA table_info(X) → information_schema.columns（列序与 sqlite 对齐）
     m = _PRAGMA_TABLE_INFO_RE.match(sql)
     if m:
@@ -826,42 +901,8 @@ class MySQLCompatCursor:
             self._pycur = None
             return self
         # CREATE [UNIQUE] INDEX IF NOT EXISTS（含可选 WHERE 子句的部分索引）
-        m = _CREATE_INDEX_RE.match(sql)
-        if m:
-            unique = "UNIQUE " if "UNIQUE" in sql.upper() and not sql.upper().startswith("CREATE INDEX") else ""
-            idx, tbl, cols = m.group(1), m.group(2), m.group(3)
-            # MySQL 不支持部分索引（WHERE 子句），降级为全列唯一索引。
-            # m.group(4) 是 WHERE 子句，MySQL 端丢弃不用。
-            cur = self._conn._raw_cursor()
-            cur.execute(
-                "SELECT COUNT(*) FROM information_schema.statistics "
-                "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=%s AND INDEX_NAME=%s",
-                (tbl, idx),
-            )
-            exists = cur.fetchone()[0] > 0
-            if not exists:
-                # TEXT/BLOB 列建索引需前缀长度（MySQL 限制），自动加 (191)
-                # F7 附带：调用方已带前缀长度（如 repo_key(255)）时先剥掉，统一走本逻辑
-                col_list = [c.strip().strip("`\"") for c in cols.split(",")]
-                fixed_cols = []
-                for col in col_list:
-                    _paren = col.find("(")
-                    if _paren > 0:
-                        col = col[:_paren].strip()
-                    cur.execute(
-                        "SELECT DATA_TYPE FROM information_schema.columns "
-                        "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=%s AND COLUMN_NAME=%s",
-                        (tbl, col),
-                    )
-                    row = cur.fetchone()
-                    if row and row[0] and row[0].lower() in ("text", "tinytext", "mediumtext", "longtext", "blob", "mediumblob", "longblob"):
-                        fixed_cols.append(f"`{col}`(191)")
-                    else:
-                        fixed_cols.append(f"`{col}`")
-                # FR-20.2: MySQL 不支持部分索引（WHERE 子句）。
-                # 有 WHERE 子句时降级为全列唯一索引（MySQL 靠全列约束 + 应用层守卫兜底）。
-                # 无 WHERE 子句时正常创建。
-                cur.execute(f"CREATE {unique}INDEX `{idx}` ON `{tbl}` ({', '.join(fixed_cols)})")
+        if _CREATE_INDEX_RE.match(sql) and execute_create_index_if_not_exists(
+                self._conn._raw_cursor(), sql):
             self._rows = []
             self.rowcount = 0
             self._pycur = None

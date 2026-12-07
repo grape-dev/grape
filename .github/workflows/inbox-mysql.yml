@@ -45,3 +45,40 @@ jobs:
           pip install -e ".[all,dev]"
       - name: Webhook inbox contracts on isolated MySQL (issue #3580)
         run: python -m pytest tests/runtime/test_issue_3580_inbox_mysql.py -v
+
+  agent-run-index-mysql:
+    # Issue #5182 验收 B：迁移 202611260012 的启动契约（判存建索引 / post_check /
+    # 版本行盖章 / 连续两次启动幂等）只能在真 MySQL 8 上取证——`CREATE INDEX
+    # IF NOT EXISTS` 正是 MySQL 8 解析报 1064 的语句，SQLite 与 fake 游标都测不出。
+    # 专用测试库，用例只 DROP/CREATE 自己的三张表。
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      mysql:
+        image: mysql:8.0
+        env:
+          # 空密码 root：服务容器仅内网可达；DSN 不落任何口令字面量，
+          # 避免工作流文件被凭据脱敏改写成非法 DSN。
+          MYSQL_ALLOW_EMPTY_PASSWORD: "yes"
+          MYSQL_DATABASE: grape_test_agent_run
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h127.0.0.1 -uroot"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=20
+    env:
+      GRAPE_TEST_MYSQL_DSN: mysql://root@127.0.0.1:3306/grape_test_agent_run
+      GITCODE_API_TOKEN: test_token
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install deps
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[all,dev]"
+      - name: "Agent run index migration on isolated MySQL 8 (issue #5182)"
+        run: python -m pytest tests/runtime/test_issue_5182_agent_run_index_mysql.py -v
