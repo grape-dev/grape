@@ -161,16 +161,20 @@ def _init_schema(conn: _Conn) -> None:
     for stmt in DDL_STATEMENTS:
         conn.execute(_mysql_ddl(stmt) if conn.dialect == "mysql" else stmt, ())
     for stmt in INDEX_STATEMENTS:
+        if conn.dialect == "mysql":
+            # MySQL 不支持 CREATE INDEX IF NOT EXISTS；重复索引按 1061 忽略
+            sql = stmt.replace("IF NOT EXISTS ", "")
+        else:
+            sql = stmt
         try:
-            conn.execute(_mysql_ddl(stmt) if conn.dialect == "mysql" else stmt, ())
+            conn.execute(sql, ())
         except Exception as exc:  # noqa: BLE001
             code = (getattr(exc, "args", ()) or [None])[0]
             if conn.dialect == "mysql" and code == MYSQL_INDEX_DUPLICATE_ERRNO:
                 continue
-            text = stmt.replace("IF NOT EXISTS ", "")
             if conn.dialect == "sqlite" and "already exists" in str(exc).lower():
                 continue
-            conn.execute(text, ())
+            raise
     conn.commit()
 
 

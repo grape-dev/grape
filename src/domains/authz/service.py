@@ -437,10 +437,16 @@ def org_default(org_id: str) -> str:
 
 def add_org_repo(org_id: str, repo_key: str, default_read: bool = True) -> None:
     c = db.conn()
-    c.execute(
-        "INSERT OR REPLACE INTO grape_t_auth_org_repo(org_id,repo_key,default_read) VALUES(?,?,?)",
-        (org_id, repo_key, 1 if default_read else 0),
-    )
+    if c.dialect == "mysql":
+        c.execute(
+            "REPLACE INTO grape_t_auth_org_repo(org_id,repo_key,default_read) VALUES(?,?,?)",
+            (org_id, repo_key, 1 if default_read else 0),
+        )
+    else:
+        c.execute(
+            "INSERT OR REPLACE INTO grape_t_auth_org_repo(org_id,repo_key,default_read) VALUES(?,?,?)",
+            (org_id, repo_key, 1 if default_read else 0),
+        )
     c.commit()
 
 
@@ -708,8 +714,9 @@ def registry_sync(module: str, capabilities: list[dict]) -> dict:
         lifecycle = str((item or {}).get("lifecycle") or (existing or {}).get("lifecycle") or "active")
         if lifecycle == "retired":
             retired.append(code)
+        prefix = "REPLACE INTO" if c.dialect == "mysql" else "INSERT OR REPLACE INTO"
         c.execute(
-            "INSERT OR REPLACE INTO grape_t_auth_capability"
+            f"{prefix} grape_t_auth_capability"
             "(code,domain,resource,action,mutating,requires_credential,lifecycle,min_tier,module)"
             " VALUES(?,?,?,?,?,?,?,?,?)",
             (code, domain, resource, action,
@@ -943,9 +950,10 @@ SEED_CAPABILITIES: list[tuple[str, str, str, str, int, str]] = [
 def seed_min() -> None:
     """最小种子：能力目录 + 系统包（测试与首启用；生产走 registry/sync）。"""
     c = db.conn()
+    ins = "INSERT IGNORE INTO" if c.dialect == "mysql" else "INSERT OR IGNORE INTO"
     for code, domain, resource, action, mutating, cred in SEED_CAPABILITIES:
         c.execute(
-            "INSERT OR IGNORE INTO grape_t_auth_capability"
+            f"{ins} grape_t_auth_capability"
             "(code,domain,resource,action,mutating,requires_credential,lifecycle,module)"
             " VALUES(?,?,?,?,?,?,'active','seed')",
             (code, domain, resource, action, mutating, cred),
