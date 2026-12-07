@@ -42,7 +42,7 @@ from src.kernel.plugin_scope import visibility_sql as _visibility_sql
 
 log = logging.getLogger(__name__)
 
-#: 能力清单条目上限（B2 数值证据门 · PR #3058 round-3 Critical）：
+#: 能力清单条目上限（B2 数值证据门，见 docs/issue-5490/pending-values.md）：
 #: <undecided: 需插件清单规模分布实测>——默认 20 为工程临时上限（Spec Risks
 #: 「防 Prompt 膨胀」定性约束的量化占位），已登记 PR 待决策清单；定值前可经
 #: PLUGIN_LIST_MAX env 调整。不得表述为实测/厂商值。
@@ -52,7 +52,7 @@ PLUGIN_LIST_MAX = env_int(
 
 # (repo_key, scene_id) -> (ts, items)
 _CAP_CACHE: dict = {}
-#: 能力缓存 TTL，秒（B2 数值证据门 · PR #3058 round-3）：
+#: 能力缓存 TTL，秒（B2 数值证据门，见 docs/issue-5490/pending-values.md）：
 #: <undecided: 需缓存命中/陈旧窗口测量>——默认 60 为临时工程值（在「停用立即生效
 #: 需跨进程现查 disabled 名单」与「任务下发 DB 查询频度」之间的折中），登记待决策。
 _CAP_CACHE_TTL = env_int(
@@ -265,7 +265,7 @@ def get_installed_plugins(repo_key: str = "", runtime_id: int = 0,
     user_id = _resolve_user_id(user_id)
     disabled = _read_disabled_plugin_names(repo_key, user_id)
     hidden = _hidden_plugin_names(repo_key, user_id)
-    # CS3-01（PR #3058 第 1 轮 Critical）：过滤名单读取失败（None）→ B5/自报来源
+    # CS3-01（Issue #5490 复审）：过滤名单读取失败（None）→ B5/自报来源
     # 不做可见性过滤，直接弃用；只保留注册表兜底（SQL 自带 visibility 过滤）。
     # 旧形态 fail-open（空集放行全部）会让 disabled 复活 + 跨用户串味。
     filters_ok = disabled is not None and hidden is not None
@@ -394,7 +394,7 @@ def collect_plugin_capabilities(repo_key: str = "", runtime_id: int = 0,
     # 的下一次任务下发即生效，不能等 TTL 到期后还在注入已停用插件。
     # 反向的「启用恢复」仍受进程内 TTL 约束（最长 _CAP_CACHE_TTL 秒），属可接受窗口。
     disabled = _read_disabled_plugin_names(repo_key, user_id)
-    # CS3-01（PR #3058 第 1 轮）：disabled 名单读取失败（None）→ 缓存/合并链整体跳过，
+    # CS3-01（Issue #5490 复审）：disabled 名单读取失败（None）→ 缓存/合并链整体跳过，
     # 只走注册表单源（get_installed_plugins 内部已按 filters_ok 降级）。
     if disabled is None:
         log.warning("plugin_state: disabled-names unavailable -> registry-only "

@@ -57,7 +57,7 @@ STATUS_NOT_APPLICABLE = "not_applicable"
 STATUS_NO_IDENTITY = "no_identity"
 
 #: 派发最多等这么久（秒）。a2a 端点内部有 to_thread，正常秒级返回；超时按失败记账。
-#: B2 数值证据门（PR #3058 round-3 Critical）：
+#: B2 数值证据门（见 docs/issue-5490/pending-values.md）：
 #: <undecided: 需 a2a 派发 P99 实测>——默认 30 为工程临时上限（超时语义=按失败
 #: 记账并告警，偏短会误判失败/重复告警，偏长阻塞请求线程 30s 上限同此值），登记
 #: PR 待决策清单。可经 HANDOFF_DISPATCH_TIMEOUT_SEC env 调整。
