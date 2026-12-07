@@ -59,3 +59,18 @@ def test_guard_off_does_not_call(monkeypatch):
     res = authz_pep_guard.guard_repo({"id": 9, "auth_type": "jwt"},
                                      "repo.issue.close", "acme", "A")
     assert res["mode"] == "off"
+
+
+def test_guard_uses_org_id_from_repo_fact(monkeypatch):
+    """VCS owner 名不是组织 id：必须解析成 org:<uuid> 再判定。"""
+    monkeypatch.setenv("GRAPE_AUTHZ_MODE", "enforce")
+    monkeypatch.setattr(authz_pep_guard, "_resolve_org_id", lambda owner, repo: "org-uuid")
+    seen = {}
+
+    def fake_authorize(**kwargs):
+        seen.update(kwargs)
+        return True, {"reason": "ALLOW"}
+
+    monkeypatch.setattr(authz_pep, "authorize", fake_authorize)
+    authz_pep_guard.guard_repo({"id": 9, "auth_type": "jwt"}, "repo.code.read", "developer_ch", "grape-auth")
+    assert seen["scope"] == "org:org-uuid/repo:grape-auth"

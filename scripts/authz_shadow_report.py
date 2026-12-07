@@ -1,20 +1,23 @@
-"""影子差异报表：聚合 mgmt 日志里的 [AUTHZ] shadow deny。
+"""影子差异报表：聚合 mgmt 日志或 auth 判定流水里的拒绝。
 
-用法：
+两种来源（二选一）：
   journalctl -u grape@mgmt --since "24 hours ago" --no-pager | \
     python scripts/authz_shadow_report.py
   python scripts/authz_shadow_report.py --file /tmp/shadow.log
+  python scripts/authz_shadow_report.py --decisions --authz-url http://127.0.0.1:38085
 
-输出：总数、按 reason、按能力码、按 scope 的 Top N；可选 --json。
-不写任何状态，纯只读。
+`--decisions` 更可靠：影子期每次 check 都落 decision_log，不依赖 mgmt 日志去向。
+只读，不写任何状态。
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import sys
+import urllib.request
 from collections import Counter
 
 LINE = re.compile(
@@ -31,14 +34,36 @@ def parse(lines) -> list[dict]:
     return out
 
 
+def from_decisions(authz_url: str) -> list[dict]:
+    base = authz_url.rstrip("/")
+    token = os.environ.get("GRAPE_AUTHZ_TOKEN", "").strip()
+    with urllib.request.urlopen(base + "/health", timeout=5) as resp:
+        version = json.loads(resp.read().decode()).get("contract_version", "")
+    headers = {"X-Contract-Version": version}
+    if token:
+        headers["X-Authz-Token"] = token
+    req = urllib.request.Request(base + "/v1/decisions?limit=500", headers=headers)
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        items = json.loads(resp.read().decode()).get("items", [])
+    return [
+        {"subject": it.get("subject_id", ""), "cap": it.get("capability", ""),
+         "scope": it.get("scope_ref", ""), "reason": it.get("reason", "")}
+        for it in items if int(it.get("allow") or 0) == 0
+    ]
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--file", default="")
+    parser.add_argument("--decisions", action="store_true")
+    parser.add_argument("--authz-url", default="http://127.0.0.1:38085")
     parser.add_argument("--top", type=int, default=10)
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args()
 
-    if args.file:
+    if args.decisions:
+        entries = from_decisions(args.authz_url)
+    elif args.file:
         with open(args.file, encoding="utf-8", errors="ignore") as fh:
             entries = parse(fh)
     else:

@@ -53,8 +53,29 @@ def _authorize(user: dict | None, capability: str, scope: str) -> dict:
     return res
 
 
+def _resolve_org_id(owner: str, repo: str) -> str:
+    """VCS 命名空间 → 组织 id（org 绑定用的是 organization.id，不是 owner 名）。
+
+    解析失败返回空串，调用方回退到 owner（会让判定偏向 NOT_MEMBER，fail-closed）。
+    """
+    if not owner or not repo:
+        return ""
+    try:
+        from src.api.db_setup import db, db_lock
+
+        with db_lock:
+            row = db.execute(
+                "SELECT org_id FROM managed_repos WHERE full_name=? OR repo_key LIKE ? LIMIT 1",
+                (f"{owner}/{repo}", f"%:{owner}/{repo}"),
+            ).fetchone()
+        return str(row[0]) if row and row[0] else ""
+    except Exception:  # noqa: BLE001 —— 解析失败不阻断判定，按 owner 兜底
+        return ""
+
+
 def guard_repo(user: dict | None, capability: str, owner: str, repo: str) -> dict:
-    return _authorize(user, capability, f"org:{owner}/repo:{repo}")
+    org_id = _resolve_org_id(owner, repo)
+    return _authorize(user, capability, f"org:{org_id or owner}/repo:{repo}")
 
 
 def guard_scope(user: dict | None, capability: str, scope: str) -> dict:
