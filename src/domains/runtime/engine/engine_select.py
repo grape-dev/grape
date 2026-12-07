@@ -25,6 +25,7 @@ from src.kernel.host_identity import engine_host  # Issue #2094: 引擎/设备�
 from src.kernel.config import CONFIG_DIR, log
 from src.kernel.session_manager import db
 from src.kernel.repo_key import repo_key_in_params
+from src.kernel.org_scope import normalize_org_id
 from src.domains.runtime.engine.agent_tags import load_engine_tags
 
 _ENGINE_SELECTION_PATH = os.path.join(CONFIG_DIR, "engine-selection.json")
@@ -2202,7 +2203,7 @@ def query_engines(repo_key: str, scope: str, agent_type: str = "", username: str
                         "SELECT r.id, r.name, r.status, r.healthy, r.installed, r.credential_id, r.last_seen_at, "
                         " COALESCE(rc.device_name,''), COALESCE(rc.owner_name,''), COALESCE(rc.owner_id,''),"
                         " (SELECT GROUP_CONCAT(tag) FROM engine_capabilities WHERE runtime_id=r.id AND enabled=1),"
-                        " COALESCE(r.alias,''), COALESCE(r.scene_tags,''), COALESCE(r.org_id,0), "
+                        " COALESCE(r.alias,''), COALESCE(r.scene_tags,''), r.org_id, "
                         " '' AS host_name, COALESCE(LOWER(r.engine_uid),''), COALESCE(r.role_tags,'')"
                         "FROM agent_runtimes r LEFT JOIN runtime_credentials rc ON rc.id=r.credential_id "
                         "WHERE r.credential_id>0 AND rc.scope='repo' AND rc.status='active' "
@@ -2222,7 +2223,7 @@ def query_engines(repo_key: str, scope: str, agent_type: str = "", username: str
                             "SELECT r.id, r.name, r.status, r.healthy, r.installed, r.credential_id, r.last_seen_at, "
                             " COALESCE(rc.device_name,''), COALESCE(rc.owner_name,''), COALESCE(rc.owner_id,''),"
                             " (SELECT GROUP_CONCAT(tag) FROM engine_capabilities WHERE runtime_id=r.id AND enabled=1),"
-                            " COALESCE(r.alias,''), COALESCE(r.scene_tags,''), COALESCE(r.org_id,0), "
+                            " COALESCE(r.alias,''), COALESCE(r.scene_tags,''), r.org_id, "
                             " '' AS host_name, COALESCE(LOWER(r.engine_uid),''), COALESCE(r.role_tags,'')"
                             "FROM agent_runtimes r LEFT JOIN runtime_credentials rc ON rc.id=r.credential_id "
                             "WHERE 1=0")
@@ -2232,7 +2233,7 @@ def query_engines(repo_key: str, scope: str, agent_type: str = "", username: str
                             "SELECT r.id, r.name, r.status, r.healthy, r.installed, r.credential_id, r.last_seen_at, "
                             " COALESCE(rc.device_name,''), COALESCE(rc.owner_name,''), COALESCE(rc.owner_id,''),"
                             " (SELECT GROUP_CONCAT(tag) FROM engine_capabilities WHERE runtime_id=r.id AND enabled=1),"
-                            " COALESCE(r.alias,''), COALESCE(r.scene_tags,''), COALESCE(r.org_id,0), "
+                            " COALESCE(r.alias,''), COALESCE(r.scene_tags,''), r.org_id, "
                             " '' AS host_name, COALESCE(LOWER(r.engine_uid),''), COALESCE(r.role_tags,'')"
                             "FROM agent_runtimes r LEFT JOIN runtime_credentials rc ON rc.id=r.credential_id "
                             "WHERE r.credential_id>0 AND rc.scope='repo' AND rc.status='active' "
@@ -2247,7 +2248,7 @@ def query_engines(repo_key: str, scope: str, agent_type: str = "", username: str
                 c.execute(
                     "SELECT id, name, status, healthy, installed, credential_id, last_seen_at, '', '', '',"
                     " (SELECT GROUP_CONCAT(tag) FROM engine_capabilities WHERE runtime_id=agent_runtimes.id AND enabled=1),"
-                    " COALESCE(alias,''), COALESCE(scene_tags,''), COALESCE(org_id,0), COALESCE(host_name,''), "
+                    " COALESCE(alias,''), COALESCE(scene_tags,''), org_id, COALESCE(host_name,''), "
                     " COALESCE(LOWER(engine_uid),''), COALESCE(role_tags,'')"
                     "FROM agent_runtimes WHERE credential_id=0 ORDER BY id")
             elif scope == "user":
@@ -2259,7 +2260,7 @@ def query_engines(repo_key: str, scope: str, agent_type: str = "", username: str
                         "SELECT r.id, r.name, r.status, r.healthy, r.installed, r.credential_id, r.last_seen_at, "
                         " COALESCE(rc.device_name,''), COALESCE(rc.owner_name,''), COALESCE(rc.owner_id,''),"
                         " (SELECT GROUP_CONCAT(tag) FROM engine_capabilities WHERE runtime_id=r.id AND enabled=1),"
-                        " COALESCE(r.alias,''), COALESCE(r.scene_tags,''), COALESCE(r.org_id,0), "
+                        " COALESCE(r.alias,''), COALESCE(r.scene_tags,''), r.org_id, "
                         " '' AS host_name, COALESCE(LOWER(r.engine_uid),''), COALESCE(r.role_tags,'')"
                         "FROM agent_runtimes r LEFT JOIN runtime_credentials rc ON rc.id=r.credential_id "
                         "WHERE r.credential_id>0 AND rc.scope='user' AND rc.status='active' "
@@ -2270,7 +2271,7 @@ def query_engines(repo_key: str, scope: str, agent_type: str = "", username: str
                         "SELECT r.id, r.name, r.status, r.healthy, r.installed, r.credential_id, r.last_seen_at, "
                         " COALESCE(rc.device_name,''), COALESCE(rc.owner_name,''), COALESCE(rc.owner_id,''),"
                         " (SELECT GROUP_CONCAT(tag) FROM engine_capabilities WHERE runtime_id=r.id AND enabled=1),"
-                        " COALESCE(r.alias,''), COALESCE(r.scene_tags,''), COALESCE(r.org_id,0), "
+                        " COALESCE(r.alias,''), COALESCE(r.scene_tags,''), r.org_id, "
                         " '' AS host_name, COALESCE(LOWER(r.engine_uid),''), COALESCE(r.role_tags,'')"
                         "FROM agent_runtimes r LEFT JOIN runtime_credentials rc ON rc.id=r.credential_id "
                         "WHERE r.credential_id>0 AND rc.scope='user' AND rc.status='active' AND rc.owner_name=? ORDER BY r.id", (username,))
@@ -2279,7 +2280,7 @@ def query_engines(repo_key: str, scope: str, agent_type: str = "", username: str
                         "SELECT r.id, r.name, r.status, r.healthy, r.installed, r.credential_id, r.last_seen_at, "
                         " COALESCE(rc.device_name,''), COALESCE(rc.owner_name,''), COALESCE(rc.owner_id,''),"
                         " (SELECT GROUP_CONCAT(tag) FROM engine_capabilities WHERE runtime_id=r.id AND enabled=1),"
-                        " COALESCE(r.alias,''), COALESCE(r.scene_tags,''), COALESCE(r.org_id,0), "
+                        " COALESCE(r.alias,''), COALESCE(r.scene_tags,''), r.org_id, "
                         " '' AS host_name, COALESCE(LOWER(r.engine_uid),''), COALESCE(r.role_tags,'')"
                         "FROM agent_runtimes r LEFT JOIN runtime_credentials rc ON rc.id=r.credential_id "
                         "WHERE r.credential_id>0 AND rc.scope='user' AND rc.status='active' ORDER BY r.id")
@@ -2288,7 +2289,7 @@ def query_engines(repo_key: str, scope: str, agent_type: str = "", username: str
                     "SELECT r.id, r.name, r.status, r.healthy, r.installed, r.credential_id, r.last_seen_at, "
                     " COALESCE(rc.device_name,''), COALESCE(rc.owner_name,''), COALESCE(rc.owner_id,''),"
                     " (SELECT GROUP_CONCAT(tag) FROM engine_capabilities WHERE runtime_id=r.id AND enabled=1),"
-                    " COALESCE(r.alias,''), COALESCE(r.scene_tags,''), COALESCE(r.org_id,0), "
+                    " COALESCE(r.alias,''), COALESCE(r.scene_tags,''), r.org_id, "
                         " '' AS host_name, COALESCE(LOWER(r.engine_uid),''), COALESCE(r.role_tags,'')"
                     "FROM agent_runtimes r LEFT JOIN runtime_credentials rc ON rc.id=r.credential_id "
                     "WHERE r.credential_id>0 AND rc.scope='global' AND rc.status='active' ORDER BY r.id")
@@ -2332,7 +2333,7 @@ def query_engines(repo_key: str, scope: str, agent_type: str = "", username: str
             "tags": [t.strip() for t in (r[10] or "").split(",") if t.strip()],
             "alias": r[11] or "",
             "scene_tags": _scene_tags,
-            "org_id": r[13] or 0,
+            "org_id": normalize_org_id(r[13]),
             "host_name": (r[14] or "") if len(r) > 14 else "",
             # Issue #1208：uid（前端 uid 输出/uid 回显预勾）+ role_tags（命中预览角色分层）
             "engine_uid": (r[15] or "") if len(r) > 15 else "",
