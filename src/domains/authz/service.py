@@ -39,6 +39,113 @@ CREDENTIAL_KIND_NOT_ALLOWED = "CREDENTIAL_KIND_NOT_ALLOWED"
 ACTOR_MISSING = "ACTOR_MISSING"
 SUBJECT_DISABLED = "SUBJECT_DISABLED"
 
+# 中文文案（配置页/解释页一律用中文；能力码只作副标题或 tooltip）
+REASON_LABELS_ZH: dict[str, str] = {
+    ALLOW: "允许",
+    UNKNOWN_CAPABILITY: "未知能力（未登记）",
+    CAPABILITY_RETIRED: "能力已下线",
+    SCOPE_INVALID: "作用域非法",
+    NOT_MEMBER: "不是组织成员",
+    SELF_SCOPE_DENIED: "只能操作本人",
+    EXPLICIT_DENY: "被显式拒绝",
+    REPO_BLOCKED: "仓库已被阻断",
+    ORG_DEFAULT_NONE: "组织默认档未授权",
+    TIER_INSUFFICIENT: "权限档位不足",
+    CREDENTIAL_NARROWED: "凭据档位受限",
+    SCOPE_OUT_OF_CREDENTIAL: "超出凭据允许范围",
+    CREDENTIAL_KIND_NOT_ALLOWED: "凭据类型不允许",
+    ACTOR_MISSING: "缺少发起人",
+    SUBJECT_DISABLED: "主体已停用",
+}
+
+CAP_LABELS_ZH: dict[str, str] = {
+    "repo.code.read": "读取代码",
+    "repo.code.push": "推送代码",
+    "repo.code.delete": "删除代码或分支",
+    "repo.issue.read": "查看 Issue",
+    "repo.issue.create": "创建 Issue",
+    "repo.issue.write": "编辑 Issue",
+    "repo.issue.close": "关闭 Issue",
+    "repo.issue.delete": "删除 Issue",
+    "repo.comment.create": "发表评论",
+    "repo.comment.write": "编辑评论",
+    "repo.comment.delete": "删除评论",
+    "repo.pull_request.read": "查看 PR",
+    "repo.pull_request.create": "创建 PR",
+    "repo.pull_request.merge": "合并 PR",
+    "repo.pull_request.delete": "删除 PR",
+    "repo.settings.read": "查看仓库设置",
+    "repo.settings.delete": "删除仓库设置",
+    "repo.label.write": "管理标签",
+    "repo.milestone.write": "管理里程碑",
+    "repo.artifact.delete": "清理构建产物",
+    "org.member.read": "查看组织成员",
+    "org.member.grant": "添加或邀请成员",
+    "org.member.remove": "移除组织成员",
+    "org.role.grant": "授予组织角色",
+    "org.settings.write": "修改组织设置",
+    "org.settings.delete": "删除组织",
+    "org.repo.create": "在组织下建仓",
+    "org.audit.read": "查看组织审计",
+    "platform.user.read": "查看平台用户",
+    "platform.user.write": "管理平台用户",
+    "platform.config.write": "修改平台配置",
+    "platform.audit.read": "查看平台审计",
+    "platform.patrol.invoke": "触发平台巡检",
+    "self.credential.read": "查看我的凭据",
+    "self.credential.write": "修改我的凭据",
+    "self.credential.delete": "删除我的凭据",
+    "self.password.write": "修改我的密码",
+    "self.notification.write": "修改我的通知设置",
+    "global.skill.read": "使用共享技能",
+}
+
+BUNDLE_LABELS_ZH: dict[str, str] = {
+    "repo-viewer": "浏览者（只读）",
+    "repo-reporter": "参与者（可提 Issue / 评论）",
+    "repo-writer": "开发者（可推送代码）",
+    "repo-maintainer": "维护者（可合并 / 评审）",
+    "repo-owner": "管理员（仓库所有者）",
+    "blocked": "已阻断",
+    "org-owner": "组织所有者",
+    "org-admin": "组织管理员",
+    "org-member": "组织成员",
+    "platform-admin": "平台管理员",
+    "platform-operator": "平台运营",
+    "platform-auditor": "平台审计",
+}
+
+
+def cap_label_zh(code: str) -> str:
+    if code in CAP_LABELS_ZH:
+        return CAP_LABELS_ZH[code]
+    parts = str(code).split(".")
+    if len(parts) == 3:
+        domain, resource, action = parts
+        return f"{DOMAIN_ZH.get(domain, domain)}·{RESOURCE_ZH.get(resource, resource)}·{ACTION_ZH.get(action, action)}"
+    return str(code)
+
+
+DOMAIN_ZH = {
+    "platform": "平台", "org": "组织", "repo": "仓库", "self": "个人", "global": "共享",
+}
+RESOURCE_ZH = {
+    "code": "代码", "issue": "Issue", "pull_request": "PR", "comment": "评论",
+    "settings": "设置", "member": "成员", "role": "角色", "repo": "仓库",
+    "audit": "审计", "config": "配置", "patrol": "巡检", "credential": "凭据",
+    "password": "密码", "notification": "通知", "skill": "技能",
+    "label": "标签", "milestone": "里程碑", "artifact": "产物", "user": "用户",
+}
+ACTION_ZH = {
+    "read": "查看", "list": "列出", "create": "创建", "write": "修改",
+    "delete": "删除", "push": "推送", "review": "评审", "merge": "合并",
+    "invoke": "调用", "grant": "授予", "revoke": "撤销",
+}
+
+
+def reason_label_zh(reason: str) -> str:
+    return REASON_LABELS_ZH.get(reason, reason)
+
 
 def now() -> float:
     import time
@@ -622,8 +729,13 @@ def list_capabilities(domain: str = "") -> list[dict]:
     if domain:
         sql += " WHERE domain=?"
         params = (domain,)
-    sql += " ORDER BY code"
-    return [dict(r) for r in db.conn().execute(sql, params).fetchall()]
+    sql += " ORDER BY domain, resource, action"
+    out = []
+    for r in db.conn().execute(sql, params).fetchall():
+        item = dict(r)
+        item["name_zh"] = cap_label_zh(item["code"])
+        out.append(item)
+    return out
 
 
 def list_bundles(org_id: str = "") -> list[dict]:
@@ -643,6 +755,7 @@ def list_bundles(org_id: str = "") -> list[dict]:
                 item["selector"] = json.loads(item["selector"])
             except Exception:  # noqa: BLE001
                 pass
+        item["name_zh"] = BUNDLE_LABELS_ZH.get(item["code"], item["code"])
         out.append(item)
     return out
 

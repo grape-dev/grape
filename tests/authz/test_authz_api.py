@@ -139,3 +139,21 @@ def test_check_batch_rejects_over_200(client):
     items = [{"subject": "x", "capability": "repo.code.read", "scope": "org:a/repo:b"}] * 201
     res = client.post("/v1/check_batch", json={"items": items})
     assert res.status_code == 422
+
+
+def test_capabilities_and_roles_are_described_in_chinese(seeded):
+    caps = seeded.get("/v1/capabilities?domain=repo").json()["items"]
+    by_code = {item["code"]: item for item in caps}
+    assert by_code["repo.code.push"]["name_zh"] == "推送代码"
+    assert by_code["repo.issue.close"]["name_zh"] == "关闭 Issue"
+
+    roles = seeded.get("/v1/roles").json()["items"]
+    writer = next(item for item in roles if item["code"] == "repo-writer")
+    assert writer["name_zh"] == "开发者（可推送代码）"
+
+    denied = seeded.post("/v1/check", json={
+        "subject": "grape:9", "capability": "repo.code.delete",
+        "scope": "org:acme/repo:A", "credential": {"kind": "jwt", "tier": "write"},
+    }).json()
+    assert denied["reason"] == "TIER_INSUFFICIENT"
+    assert denied["reason_zh"] == "权限档位不足"

@@ -156,7 +156,8 @@ def _check(req: CheckRequest) -> dict:
     payload = req.model_dump()
     res = service.decide(payload)
     service.log_decision(payload, res)
-    return {**res, "contract_version": CONTRACT_VERSION}
+    return {**res, "reason_zh": service.reason_label_zh(res.get("reason", "")),
+            "contract_version": CONTRACT_VERSION}
 
 
 @secure.post("/v1/check")
@@ -305,9 +306,12 @@ def org_default_put(req: OrgDefault):
 @secure.get("/v1/effective")
 def effective(subject: str, capability: str, scope: str, actor: str = "",
               credential_kind: str = "jwt", tier: str = "write"):
-    return _run(lambda: {**service.effective(subject, capability, scope, actor,
-                                             credential_kind, tier),
-                         "contract_version": CONTRACT_VERSION})
+    def run():
+        body = service.effective(subject, capability, scope, actor, credential_kind, tier)
+        return {**body, "reason_zh": service.reason_label_zh(body.get("reason", "")),
+                "contract_version": CONTRACT_VERSION}
+
+    return _run(run)
 
 
 @secure.get("/v1/decisions")
