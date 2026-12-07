@@ -8,10 +8,16 @@
     "agent": {"type": "string", "description": "Target agent. Built-in roles are vod/issue/coding/qa/sre; custom scene pipelines may target any node tag — the scene nodes list is the single source of truth (POST /api/a2a validates against it, not against a fixed enum)."},
     "payload": {
       "type": "object",
-      "required": ["repository", "issue_number"],
+      "description": "Issue #5129: the anchor is relaxed from issue_number-only to issue_number / pr_number (at least one). A PR without a linked Issue can hand off by pr_number and the event is recorded by PR dimension (#pr_<n>) without injecting ISSUE_NUMBER.",
+      "required": ["repository"],
+      "anyOf": [
+        {"required": ["issue_number"]},
+        {"required": ["pr_number"]}
+      ],
       "properties": {
         "repository": {"type": "string", "pattern": "^[^/]+/[^/]+$"},
-        "issue_number": {"type": ["integer", "string"], "description": "Numeric issue number (integer or digit string) or a letter-based ident (D102-G)."},
+        "issue_number": {"type": ["integer", "string"], "description": "Numeric issue number (integer or digit string) or a letter-based ident (D102-G). Issue #5129: optional when pr_number is supplied (at least one anchor is required)."},
+        "pr_number": {"type": ["integer", "string"], "description": "Issue #5129: PR number anchor for a PR that has no linked Issue. When issue_number is absent, the event is recorded by PR dimension (#pr_<n>) with entity_type=pull_request; at least one of issue_number / pr_number is required."},
         "context": {"type": "string"},
         "source_event_seq": {"type": "integer", "minimum": 0},
         "source_seq": {"type": "integer", "minimum": 0},

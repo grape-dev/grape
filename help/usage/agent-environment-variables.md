@@ -50,6 +50,10 @@ GitCode 事件（Issue/PR/评论）
 | `DEVOPS_EVENT_TYPE` | **触发事件类型**（`issue_opened` / `issue_comment` / `push` / `pr_merge` / `vod_signal` 等）——「在响应什么事件」 | 全部 | 引擎 get_env 默认空，`stream_agent` 覆写为 event_type |
 | `AGENT_NAME` | **Agent 角色显示名**（`Issue Agent` / `QA Agent` / `Coding Agent` / `VOD Agent`…）——「我是谁」，skill 评论前缀 `[$AGENT_NAME]` 用；**它不是账号，禁止当评论作者过滤依据**（作者过滤用 `BOT_USERNAME`） | 全部 | `_inject_bot_agent_env` → `get_agent_display_name(agent_type)` |
 | `GIT_ASKPASS` | git 凭据辅助脚本（BOT_GITCODE_TOKEN） | Coding/QA/SRE（git workflow） | `repogit.askpass_path` |
+| `MAVEN_OPTS` / `MAVEN_USER_HOME` | Maven 本地仓库与 wrapper home 指向**会话工作区** `<cwd>/.m2`（`-Dmaven.repo.local=<cwd>/.m2/repository`），可写且跨命令复用；从种子缓存预热常用依赖（如 h2）。**Issue #5176**：消除 `/root/.m2` 只读导致的 `Read-only file system` / `h2 not cached` | Coding（Maven 项目） | `workspace_cache_env.maybe_inject_maven_env` → env_extra |
+| `GRAPE_MAVEN_REPO_LOCAL` / `GRAPE_MAVEN_REPO_READONLY` | 上述 Maven 本地仓库落点；`true` = 工作区不可写，前置检查 fail-closed 并给降级指引 | Coding（Maven 项目） | `workspace_cache_env.inject_maven_workspace_env` |
+| `GRAPE_MAVEN_SEED_HOME` / `GRAPE_MAVEN_SEED_DEPS` | 依赖预热种子缓存（默认 `~/.m2`）与依赖清单（默认 `com/h2database/h2,wrapper`，逗号分隔） | Coding（Maven 项目） | `workspace_cache_env.preseed_maven_repo` |
+| `GRAPE_GITDIR_IN_WORKSPACE` | 是否把 worktree gitdir 主动迁入会话工作区 `<cwd>/.git-session`（sandbox `workspace-write` 只放行 cwd 时免逐次提权）；`1`/`0` 显式优先，未设时跟随 `GRAPE_AGENT_SANDBOX`。**Issue #5176** | Coding/SRE（git 类） | `repogit._gitdir_workspace_local_enabled` |
 
 > 注：`HUAWEICLOUD_SDK_AK/SK`、`CODEARTS_CLI_AK/SK`、`GITHUB_PUBLISH_REPO`、`GITCODE_PUBLISH_REPO`、
 > `CLAWHUB_OWNER_HANDLE` **已不再经环境变量注入**（#219 按需获取）——技能需要时通过自定义场景变量（场景高级选项 custom_fields，变量名直接注入）
