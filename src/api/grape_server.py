@@ -728,6 +728,22 @@ server_common.attach_internal_guard(app)
 
 server_common.attach_health(app, service_name="server", readiness=True)
 
+# 权限中心独立页：必须注册在 attach_frontend 的 SPA catch-all 之前，
+# 否则会被兜底成 index.html（实测踩过）。
+@app.get("/permissions", include_in_schema=False)
+@app.get("/permissions.html", include_in_schema=False)
+def _serve_permissions_page():
+    from fastapi import HTTPException
+    from fastapi.responses import FileResponse
+
+    page = os.path.join(os.path.dirname(__file__), "frontend", "shell", "permissions.html")
+    if not os.path.isfile(page):
+        raise HTTPException(status_code=404, detail="permissions.html not found")
+    resp = FileResponse(page)
+    resp.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
+    return resp
+
+
 server_common.attach_frontend(app)
 
 # ===== 可观察性中间件 / 请求日志（与 main.py 同款，单一实现源）=====

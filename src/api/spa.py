@@ -466,19 +466,6 @@ document.documentElement.classList.remove('i18n-loading');})();
         """旧用户中心 URL 302 重定向到内嵌 SPA view。"""
         return RedirectResponse(url="/#account", status_code=302)
 
-    @_spa_get(app, "/permissions", include_in_schema=False)
-    @_spa_get(app, "/permissions.html", include_in_schema=False)
-    async def serve_permissions():
-        """权限中心（独立页面，调用 /api/authz/*）。"""
-        from fastapi import HTTPException
-
-        page = os.path.join(STATIC_DIR, "permissions.html")
-        if os.path.isfile(page):
-            resp = FileResponse(page)
-            resp.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
-            return resp
-        raise HTTPException(status_code=404, detail="permissions.html not found")
-
     @_spa_get(app, "/oauth-popup-callback.html", include_in_schema=False)
     async def serve_oauth_popup_callback():
         """OAuth 弹窗回调中间页。"""
