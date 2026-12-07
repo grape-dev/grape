@@ -150,7 +150,8 @@ def main() -> int:
                                  data=json.dumps({"subject": "x", "capability": "repo.code.read",
                                                   "scope": REPO}).encode(),
                                  headers={"Content-Type": "application/json",
-                                          "X-Contract-Version": "0.0.0"},
+                                          "X-Contract-Version": "0.0.0",
+                                          **({"X-Authz-Token": TOKEN} if TOKEN else {})},
                                  method="POST")
     try:
         urllib.request.urlopen(bad, timeout=5)
