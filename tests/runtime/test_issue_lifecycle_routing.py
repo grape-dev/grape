@@ -51,6 +51,16 @@ class TestStageRoutingHelper:
         ss.set_issue_stage(RK, "#5", "coding", "coding")
         assert _resolve_issue_stage_agent(RK, "issue_updated", ISSUE_PAYLOAD, "coding") == "issue"
 
+    def test_issue_updated_stage_vod_to_vod(self):
+        # stage=vod（VOD 还没收敛）时用户改正文 → 回 VOD，不再另起 issue agent 并行分诊。
+        # VOD 若在跑，event_active_guard 会以 dedup:active_vod_for_#N 吞掉这次唤醒。
+        ss.set_issue_stage(RK, "#5", "vod", "vod")
+        assert _resolve_issue_stage_agent(RK, "issue_updated", ISSUE_PAYLOAD, "issue") == "vod"
+
+    def test_issue_updated_stage_issue_to_issue(self):
+        ss.set_issue_stage(RK, "#5", "issue", "issue")
+        assert _resolve_issue_stage_agent(RK, "issue_updated", ISSUE_PAYLOAD, "issue") == "issue"
+
     def test_pr_stage_vod_to_issue(self):
         # L6：stage=vod 时 PR 事件 → issue agent 审视（不路由 coding/qa）
         ss.set_issue_stage(RK, "#5", "vod", "vod")

@@ -131,4 +131,20 @@ check('切换插件竞态守卫：迟到响应不写入新插件表单（loadCre
   assert.ok(/sameDetail\(name\)|detail\.value\.name !== name|_currentView/.test(fnSeg('loadParams')), 'loadParams 应按插件名或视图哨兵丢弃迟到响应');
 });
 
-console.log('\n#3355 凭据段契约通过 (' + passed + '/11)');
+// ── PR #3058 测试缺口补齐（#5430 A1 权威清单防回归）：
+// 市场详情的 manifest 是 B1 投影（无 credentials/commands/bundled_skills），
+// A1 原文随包透出为 plugin_json。凭据/参数声明解析与安装提交都必须消费 A1，
+// 否则恒显示「未声明凭据」且装出缺凭据/命令面的插件（回归形态见 PR #2871 P1-2）。
+check('A1 权威清单：凭据/参数声明从 plugin_json 解析（B1 仅为回退）', function () {
+  assert.ok(/function authoritativeManifest\(/.test(MARKET), '应存在 A1 权威清单选择器');
+  const seg = fnSeg('authoritativeManifest');
+  assert.ok(/plugin_json/.test(seg), 'A1 选择器应优先读 plugin_json');
+  assert.ok(/manifestObj/.test(seg), 'A1 缺失/坏 JSON 应回退 B1 manifestObj');
+  const loadDetail = fnSeg('loadDetail');
+  assert.ok(/authoritativeManifest\(d\)/.test(loadDetail), '凭据声明解析应走 A1（parseManifestCreds(authoritativeManifest(d))）');
+  assert.ok(/parseManifestParams\(authoritativeManifest\(d\)\)/.test(loadDetail), '参数行解析应走 A1');
+  const doInstall = fnSeg('doInstallConfirm');
+  assert.ok(/p\.plugin_json\s*\|\|\s*p\.manifest/.test(doInstall), '安装提交体应优先 plugin_json（A1）再回退 manifest（B1）');
+});
+
+console.log('\n#3355 凭据段契约通过 (' + passed + '/12)');
