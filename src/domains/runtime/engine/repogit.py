@@ -3840,6 +3840,44 @@ def _stash_disabled_hint(reason: str, wt_dir: str = "") -> str:
         "git dir (Issue #5027).")
 
 
+def _gitdir_workspace_local_enabled() -> bool:
+    """Issue #5176：是否把 worktree gitdir 主动迁入会话工作区（workspace-write 范围）。
+
+    背景（用户反馈 20980）：沙箱 ``workspace-write`` 只放行会话 cwd 可写；worktree 的
+    真实 gitdir 落在 ``codebase/worktrees/{agent}``（工作区之外），git fetch/commit/push
+    会被「file access denied」，每次都要 danger-full-access 提权。
+
+    开启后，gitdir 即便 OS 层可写、但位于工作区之外时也迁到 ``<wt>/.git-session``，
+    让 git 元数据与工作区同处可写范围。对象库仍通过 alternates 共享，不复制对象。
+
+    开关：``GRAPE_GITDIR_IN_WORKSPACE`` 显式优先（1/0），未设时跟随沙箱开关
+    ``GRAPE_AGENT_SANDBOX``（沙箱开 = 需要 workspace-write 友好布局）。默认关闭时
+    行为与 #2245 完全一致（仅在只读时迁移）。
+    """
+    raw = (os.environ.get("GRAPE_GITDIR_IN_WORKSPACE") or "").strip().lower()
+    if raw in ("1", "true", "on", "yes"):
+        return True
+    if raw in ("0", "false", "off", "no"):
+        return False
+    try:
+        from src.domains.runtime.agents.sandbox import sandbox_enabled
+        return bool(sandbox_enabled())
+    except Exception:  # noqa: BLE001 - 沙箱模块不可用按关闭处理
+        return False
+
+
+def _gitdir_outside_worktree(wt_dir: str, gitdir: str) -> bool:
+    """gitdir 是否位于会话工作区之外（判定是否需迁入 workspace）。"""
+    if not wt_dir or not gitdir:
+        return False
+    try:
+        _wt = os.path.realpath(wt_dir)
+        _gd = os.path.realpath(gitdir)
+    except OSError:
+        return False
+    return _gd != _wt and not _gd.startswith(_wt + os.sep)
+
+
 def _stash_isolation_enabled() -> bool:
     """Issue #5027：共享 refs/stash 串台时是否迁移到会话 gitdir 隔离（默认开启）。"""
     return (os.environ.get("GRAPE_STASH_ISOLATION", "1") or "1").strip() != "0"
@@ -3978,6 +4016,57 @@ def ensure_worktree_git_writable(repo_key: str, wt_dir: str, token: str = "",
         # linked worktree 的 commit/fetch 还要写共享 common 的 objects/refs；
         # admin gitdir 可写不代表 common 可写，必须一并探测。
         ok, why = probe_common_write(common)
+    # Issue #5176：gitdir 可写但位于会话工作区之外时，sandbox workspace-write 仍会拒绝
+    # 写入（只放行 cwd）。开启 workspace-local gitdir 时主动迁移到 <wt>/.git-session，
+    # 使 git 元数据与工作区同处可写范围，fetch/commit/push 免逐次 danger-full-access。
+    if ok and _gitdir_workspace_local_enabled() and _gitdir_outside_worktree(wt_dir, gitdir):
+        moved = _relocate_gitdir_to_session(repo_key, wt_dir, gitdir, common, token=token)
+        if moved.get("ok"):
+            ctx2 = resolve_git_context(wt_dir, token=token)
+            out.update(writable=True, mode="relocated",
+                       gitdir=moved.get("gitdir", ""),
+                       reason="gitdir relocated into session workspace "
+                              "(sandbox workspace-write)")
+            _stash_status_fields(out, ctx2)
+            log.warning(f"repogit: gitdir was outside session workspace ({gitdir}); "
+                        f"relocated into workspace for sandbox writes: "
+                        f"{moved.get('gitdir', '')}")
+            return out
+        # 迁移失败：原 gitdir 即便 OS 可写，仍落在会话工作区之外，sandbox
+        # workspace-write 会继续拒绝 fetch/commit/push（#5176 原始问题复现）。
+        # 按 AC1/AC4 fail-closed：不再标 writable=native 放行，改标只读，使
+        # inject_git_write_context 置 GRAPE_GIT_WRITABLE=false，交付型 agent 由
+        # validate_workspace_execution_env 显式失败并给出降级指引。
+        if moved.get("workspace_git_lost"):
+            out["mode"] = "missing"
+            out["gitdir"] = resolve_gitdir(wt_dir) or ""
+            out["reason"] = (moved.get("error")
+                             or "git dir lost during workspace-local gitdir relocation")
+            out["hint"] = (
+                "Relocating the gitdir into the session workspace failed AND the original "
+                ".git could not be restored; the worktree has no usable git dir. Treat this "
+                "as a missing workspace (GRAPE_GIT_WORKSPACE_MISSING), not a read-only "
+                "session; provision a preset worktree with a valid .git or rebuild it.")
+            log.error(f"repogit: workspace-local gitdir relocation lost the .git dir: "
+                      f"{wt_dir}: {out['reason']}")
+            return out
+        out["mode"] = "readonly"
+        out["reason"] = (
+            "workspace-local gitdir relocation failed; gitdir still outside the session "
+            f"workspace: {moved.get('error') or 'unknown'}")
+        try:
+            from src.domains.runtime.engine.worktree_guard import (
+                readonly_gitdir_degradation_hint)
+            out["hint"] = readonly_gitdir_degradation_hint(gitdir, out["reason"])
+        except Exception:
+            out["hint"] = (
+                "Git metadata could not be relocated into the session workspace; the gitdir "
+                "stays outside the writable workspace and sandbox writes are refused. "
+                "Degradation path: migrate to a session-writable git dir, or clone into a "
+                "controlled writable directory then rebase/push (Issue #5176/#4972).")
+        log.error(f"repogit: workspace-local gitdir relocation failed, marking git "
+                  f"read-only (fail-closed) {repo_key}: {out['reason']}")
+        return out
     if ok:
         ctx = resolve_git_context(wt_dir, token=token)
         stale = _stash_context_stale_reason(ctx)
