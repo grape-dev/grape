@@ -150,5 +150,7 @@
   "btn_fail_retry": "Retry",
   "btn_contact_human": "Contact support",
   "back_to_requirement": "Back to Requirement",
-  "trace_no_engine": "No engine (system trace)"
+  "trace_no_engine": "No engine (system trace)",
+  "fail_retryable_hint": "This failure is a transient upstream hiccup (retryable). Redispatch to run it again; no code or credential changes are needed.",
+  "fail_manual_hint": "This failure needs manual intervention (usually a code, credential, or model configuration issue); automatic retry will not help."
 }
