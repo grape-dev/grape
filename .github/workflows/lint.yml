@@ -67,6 +67,11 @@ jobs:
           # System trace events (runtime_retry/stalled/blocked) are not execution
           # carriers: the issue timeline must fold them into the originating event.
           node tests/js/test_issue_timeline_trace_fold.js
+      - name: "Email-not-configured account degradation guard (issue #5236, tests/js)"
+        # 本单新增源级断言此前只在本地跑过，CI 无入口——「三入口 toast 传非空 desc 才渲染
+        # 配置帮助深链」「邮箱卡未配置降级卡」「5 个专用键 zh/en 齐备」被改回都不会变红
+        #（与 #4468/#4707 同一复审判据）。与 PR 描述「测试」段同一命令，PR 上可复算用例数。
+        run: node tests/js/test_issue_5236_email_not_configured.js
       - name: Boot watchdog login-state guard (tests/js)
         # 30s 看门狗的三条判据：登录页已渲染不误报；登录卡没渲染出来 / 入口脚本没执行
         # 都必须照常报（否则白屏无提示、无 RUM）。PR #2629。
