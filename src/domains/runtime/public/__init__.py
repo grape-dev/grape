@@ -6482,8 +6482,13 @@ def dashboard_stuck_tasks(cutoff_iso: str, repo_keys=None, org_id=None,
 
 
 def dashboard_failed_tasks(repo_keys=None, org_id=None) -> list[tuple]:
-    """failed 任务明细（按 completed_at 倒序，调用方自行截断）。"""
-    where, params = _dash_where(repo_keys, org_id, prefix="WHERE status='failed'")
+    """失败/阻塞任务明细（按 completed_at 倒序，调用方自行截断）。
+
+    Issue #6026：blocked（需人工处理）与 failed 同为失败终态，看板任务表/错误码聚合
+    必须同时可见，否则「评论被账号安全策略拦截」的任务在统计里凭空消失。
+    """
+    where, params = _dash_where(repo_keys, org_id,
+                                prefix="WHERE status IN ('failed','blocked')")
     with _any_cursor() as c:
         c.execute(
             "SELECT id, agent_type, runtime_id, started_at, completed_at, repo_key, issue_id, "

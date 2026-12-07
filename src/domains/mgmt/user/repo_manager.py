@@ -32,12 +32,22 @@ class UpstreamAPIError(RuntimeError):
     """
 
     def __init__(self, method: str, url: str, status_code: int, message: str,
-                 provider: str = "GitCode"):
+                 provider: str = "GitCode", request_id: str = "",
+                 headers=None):
         self.method = method
         self.url = url
         self.status_code = int(status_code)
         self.message = message or ""
         self.provider = provider
+        # Issue #6045：保留上游 request-id（响应头优先，其次错误文本内嵌），
+        # 供 repo_archived 结构化错误与失败证据留痕使用。
+        try:
+            from src.kernel.repo_archive import extract_request_id
+            self.request_id = (str(request_id or "").strip()
+                               or extract_request_id(self.message, headers))
+        except Exception:  # noqa: BLE001 - 归因字段缺失不得影响异常语义
+            self.request_id = str(request_id or "").strip()
+        self.headers = headers
         super().__init__(
             f"{provider} API {method} {url} failed ({self.status_code}): {self.message}"
         )
@@ -342,7 +352,9 @@ def _req(method: str, url: str, token: str = "", body: dict | None = None) -> di
             raise ValueError(f"Unsupported method: {method}")
         if resp.status_code >= 400:
             # Issue #549: 上游真实状态码透传（不截断 message），供 _vcs_req 分流
-            raise UpstreamAPIError(method, url, resp.status_code, resp.text)
+            # Issue #6045：一并保留上游 request-id（响应头），供 repo_archived 留证。
+            raise UpstreamAPIError(method, url, resp.status_code, resp.text,
+                                   headers=getattr(resp, "headers", None))
         if resp.text.strip():
             return resp.json()
         return {}

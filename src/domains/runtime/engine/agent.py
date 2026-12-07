@@ -3141,9 +3141,19 @@ def _submit_linked_repo_prs(task: dict, env: dict, main_repo_key: str = ""):
                      f"{_bot_name}@noreply.git.com"],
                     capture_output=True, text=True, timeout=10)
 
-            # 2/3. stage 未提交改动并剔除平台自产物（Issue #6063：双通道共用 repogit helper）
+            # 2/3. stage 未提交改动并剔除平台自产物（Issue #6063：双通道共用 repogit
+            # helper；Issue #6036：helper 内同时剔除敏感/运行时路径并做凭据 fail-closed）
             from src.domains.runtime.engine.repogit import stage_linked_worktree_changes
-            _stage = stage_linked_worktree_changes(_wt_dir)
+            _stage = stage_linked_worktree_changes(
+                _wt_dir, session_token=env.get("GRAPE_SESSION_TOKEN", ""))
+            if not _stage.get("ok"):
+                _why = _stage.get("reason") or "stage_failed"
+                log.warning(f"linked PR: staging blocked for {_rk}: {_why} "
+                            f"hits={_stage.get('hits') or []} "
+                            f"error={_stage.get('error') or ''}")
+                _results.append({"repo_key": _rk, "status": "failed",
+                                 "reason": f"credential/staging guard: {_why}"})
+                continue
             _has_staged = _stage["has_staged"]
 
             # 4. 检查是否有领先于 base 分支的提交（origin/{base}..HEAD）
@@ -3186,7 +3196,23 @@ def _submit_linked_repo_prs(task: dict, env: dict, main_repo_key: str = ""):
             if _r_push is None or _r_push.returncode != 0:
                 _err = (_r_push.stderr[:300] if _r_push else "git exec failed") if _r_push else "git exec failed"
                 log.warning(f"linked PR: push failed {_rk}: {_err}")
-                _results.append({"repo_key": _rk, "status": "failed", "reason": f"push: {_err[:100]}"})
+                _entry = {"repo_key": _rk, "status": "failed", "reason": f"push: {_err[:100]}"}
+                # Issue #6045：写路径 push 失败若为仓库归档，归一为结构化证据并观测。
+                try:
+                    from src.domains.runtime.engine.repo_archive_watch import classify_write_failure
+                    _archive = classify_write_failure(
+                        _rk, _err, evidence=f"linked-pr push {_wt_branch}")
+                    if _archive:
+                        _entry.update({
+                            "error_code": _archive["error_code"],
+                            "request_id": _archive.get("request_id") or "",
+                            "failure_layer": _archive.get("failure_layer") or "",
+                            "failed_at": _archive.get("failed_at") or "",
+                            "archive_reason": _archive.get("reason") or "",
+                        })
+                except Exception as _oae:  # noqa: BLE001 - 观测失败不改变失败语义
+                    log.warning(f"linked PR: repo_archive observe failed {_rk}: {_oae}")
+                _results.append(_entry)
                 continue
 
             # 7. create PR（Issue #6063：主仓字段用真实主仓 repo_key，不用关联仓 _rk）
@@ -4224,13 +4250,6 @@ async def _execute_task_impl(client, task, engine_name: str = ""):
             env.setdefault("AGENT_SILENT_WINDOW", str(_ag_silent))
             env.setdefault("HERMES_SILENT_TIMEOUT", str(_ag_silent))
             env.setdefault("RUNTIME_TOOL_SILENT_TIMEOUT", str(_ag_silent))
-    # Issue #2225：会话级唯一暂存目录——平台已下发路径则创建校验；缺失/不可写时回退
-    # mktemp -d 并告警，禁止静默退回固定名 /tmp/opencode/body.md。
-    try:
-        from src.domains.runtime.engine.session_tmpdir import ensure_session_tmpdir
-        ensure_session_tmpdir(env, tid)
-    except Exception as _tmp_e:
-        log.warning(f"task {tid}: ensure session tmpdir failed: {_tmp_e}")
     # 本机 worker 修正对外服务地址：任务入队时 plugin 广播 runtime_id=0，server_url 被写成
     # 公网 server_base_url（如 http://123.249.19.227）。本机 worker 抢到任务后，agent 内部
     # A2A/tasks 等调用若走公网会 NAT 回环不通（超时）；必须覆盖为 localhost 直连。
@@ -4306,6 +4325,9 @@ async def _execute_task_impl(client, task, engine_name: str = ""):
         if _wt_wanted:
             _wb = env.get("GRAPE_WORK_BRANCH", "")
             _is_inspector = repogit.is_inspector_agent(_wt_agent)
+            # Issue #6038：PR 触发的 coding 优化任务同样注入被审 PR head，物化侧据此
+            # 把 worktree 同步到 head.sha（不再停留在仅含基线的 PR 维度分支）。
+            _delivery_ctx = bool(_is_inspector or _wt_agent == "coding")
             _wt = repogit.ensure_issue_worktree(
                 task.get("repo_key") or "", task.get("agent_type") or "",
                 _num, token=_get_task_token(task),
@@ -4313,11 +4335,12 @@ async def _execute_task_impl(client, task, engine_name: str = ""):
                 pr_number=env.get("PR_NUMBER", ""),
                 strict_override=env.get("GRAPE_WORKSPACE_STRICT"),
                 delivery_branch=f"feat/issue-{_num}" if _is_inspector else "",
-                delivery_info=_delivery_info if _is_inspector else None,
+                delivery_info=_delivery_info if _delivery_ctx else None,
                 delivery_sha=(env.get("GRAPE_REVIEW_HEAD_SHA") or "").strip()
-                if _is_inspector else "",
+                if _delivery_ctx else "",
                 delivery_ref=(env.get("GRAPE_REVIEW_HEAD_REF") or "").strip()
-                if _is_inspector else "",
+                if _delivery_ctx else "",
+                author_pr_head=bool(_wt_agent == "coding" and env.get("PR_NUMBER", "")),
                 no_progress_task={"repo_key": task.get("repo_key") or "",
                                   "skill": task.get("skill") or "",
                                   "env_extra": env},
@@ -4437,6 +4460,16 @@ async def _execute_task_impl(client, task, engine_name: str = ""):
             _res.dispose()
             return {"_error": _wt_msg, "_started": False}
         log.warning(f"git worktree ensure failed: {e}")
+    # Issue #2225 / #6017：会话级唯一暂存目录必须在建树与 cwd rebind **之后**初始化——
+    # 否则只读 /tmp 触发 workspace .tmp 回退时，`.tmp` 会先落进「已存在且无 .git」的
+    # 目标目录，prepare_worktree_target 判定为残留并把整个目录隔离移走，随后重建的
+    # worktree 不含 `.tmp`，$TASK_TMPDIR 指向已不存在的路径。此处 workspace=cwd 已是
+    # 建树后的最终工作区，回退目录随 worktree 生命周期持久。
+    try:
+        from src.domains.runtime.engine.session_tmpdir import ensure_session_tmpdir
+        ensure_session_tmpdir(env, tid, workspace=cwd)
+    except Exception as _tmp_e:
+        log.warning(f"task {tid}: ensure session tmpdir failed: {_tmp_e}")
     # Issue #3752：开工前 CWD ↔ 目标仓归属守卫。工作目录不属于任务目标仓时 fail-closed，
     # 不在 foreign repo 上继续执行（否则 git 凭据注入 403 repo scope mismatch 会被
     # 误读成「仓库没配凭据」，正是本单现场）。

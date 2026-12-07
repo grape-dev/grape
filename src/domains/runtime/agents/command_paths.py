@@ -1,15 +1,16 @@
-"""Bash 命令「目标路径」语法感知提取（Issue #757 / #5991）。
+"""Bash 命令「目标路径」语法感知提取（Issue #757 / #5991 / #6019）。
 
 背景：Agent 运行环境工具执行层此前的命令路径解析按裸文本扫描，heredoc
 （`cat > file <<EOF ... EOF`）正文与 `python3 -c '<script>'` 字符串字面量中的
 路径字符串（如 `skills/issue/references/issue-runbook.md`）被误判为命令目标
 路径，导致 bash 工具报「从命令中解析目标路径失败」（Agent feedback #610）。
 
-Issue #5991：写入文件正文里的普通代码文本（如 `start(...)`、`pytest`）还会被
-下游「长驻进程关键字」扫描命中，误判为长驻进程。修复原则是区分「写入正文」
-与「执行命令」：写文件型调用只保留命令主体、目标路径与重定向，正文作为数据
-不参与路径/长驻进程解析；真实执行命令（含 `python3 -m http.server`、
-`pytest`）保持原样，长驻识别能力不回退。
+Issue #5991 / #6019：写入文件正文里的普通代码文本（如 `start(...)`、
+`newGame()`、`re-` 前缀方法调用、`pytest`）还会被下游「服务类命令/长驻进程
+关键字」扫描命中，误判为运维启动命令。修复原则是区分「写入正文」与「执行
+命令」：写文件型调用只保留命令主体、目标路径与重定向，正文作为数据不参与
+路径/长驻进程解析；真实执行命令（含 `python3 -m http.server`、`npm run dev`、
+`node server.js`、`pytest`）保持原样，识别与拦截能力不回退。
 
 本模块提供单一权威实现，供命令路径解析消费方复用：
 
@@ -135,37 +136,63 @@ def _heredoc_blocks(text: str):
     if "<<" not in text:
         return
     consumed: list[tuple[int, int]] = []
-    for m in _HEREDOC_OPENER_RE.finditer(text):
+    matches = list(_HEREDOC_OPENER_RE.finditer(text))
+    idx = 0
+    while idx < len(matches):
+        m = matches[idx]
         # 正文里的伪定界符（如 heredoc 内容中的 `<<FAKE`）不是新的 heredoc：
         # 若 opener 落在已解析的正文区间内，跳过，避免其结束行把真实命令吞掉。
         if any(start <= m.start() < end for start, end in consumed):
+            idx += 1
             continue
         # 引号数据里的 `<<word`（如 `printf 'cat <<EOF' > f`）是字面量，不是
         # heredoc opener；否则未闭合尾部剥离会从该点掩到文本末尾，吞掉其后的
         # 真实长驻命令。
         if _starts_inside_quote(text, m.start(), consumed):
+            idx += 1
             continue
-        delim = m.group("delim")
         nl = text.find("\n", m.end())
         if nl == -1:
+            idx += 1
             continue
+        # 同一命令行的多个 heredoc（`cat <<A <<B`）：正文按 opener 出现顺序
+        # 依次排布，须顺序消费，不能用同一 body_start 各自找结束行（否则正文
+        # 内恰好等于后续定界符的行会提前收尾，漏掩真正的正文）。
+        line_openers: list[re.Match] = []
+        j = idx
+        while j < len(matches) and matches[j].start() < nl:
+            mm = matches[j]
+            if not any(start <= mm.start() < end for start, end in consumed) \
+                    and not _starts_inside_quote(text, mm.start(), consumed):
+                line_openers.append(mm)
+            j += 1
         body_start = nl + 1
-        close_re = re.compile(r"^[ \t]*" + re.escape(delim) + r"[ \t]*$")
-        pos = body_start
-        closed = False
-        body_end = len(text)
-        while pos <= len(text):
-            line_end = text.find("\n", pos)
-            line = text[pos:] if line_end == -1 else text[pos:line_end]
-            if close_re.match(line):
-                closed = True
-                body_end = pos
+        for mm in line_openers:
+            close_re = re.compile(
+                r"^[ \t]*" + re.escape(mm.group("delim")) + r"[ \t]*$"
+            )
+            pos = body_start
+            closed = False
+            body_end = len(text)
+            after_close = len(text)
+            while pos <= len(text):
+                line_end = text.find("\n", pos)
+                line = text[pos:] if line_end == -1 else text[pos:line_end]
+                if close_re.match(line):
+                    closed = True
+                    body_end = pos
+                    after_close = len(text) if line_end == -1 else line_end + 1
+                    break
+                if line_end == -1:
+                    break
+                pos = line_end + 1
+            consumed.append((body_start, body_end))
+            yield body_start, body_end, closed, mm.start()
+            if not closed:
+                body_start = len(text)
                 break
-            if line_end == -1:
-                break
-            pos = line_end + 1
-        consumed.append((body_start, body_end))
-        yield body_start, body_end, closed
+            body_start = after_close
+        idx = j
 
 
 def _merged_ranges(ranges: list[tuple[int, int]]) -> list[tuple[int, int]]:
@@ -190,7 +217,7 @@ def mask_heredoc_bodies(command: str) -> str:
     - 未闭合（找不到结束行）保守不剥离，原样返回。
     - 多个 heredoc 逐个处理（区间合并后从后向前切片）。
     """
-    ranges = [(s, e) for s, e, closed in _heredoc_blocks(command) if closed]
+    ranges = [(s, e) for s, e, closed, _opener in _heredoc_blocks(command) if closed]
     result = command
     for start, end in reversed(_merged_ranges(ranges)):
         result = _mask_range(result, start, end)
@@ -333,6 +360,21 @@ _FILE_WRITE_WORDS = frozenset({"tee", "dd", "cp", "mv", "install"})
 _DATA_ARG_WORDS = frozenset({"echo", "printf", "cat", "tee", "sed"})
 #: heredoc 数据载体命令：`cat/tee <<EOF` 的正文是数据。
 _HEREDOC_DATA_WORDS = frozenset({"cat", "tee", "dd"})
+#: 解释器命令：`bash <<EOF` / `cat <<EOF | bash` 的正文是被执行的脚本，
+#: 属于真实命令，必须保留参与长驻进程扫描，不得当作写入数据掩码。
+_INTERPRETER_WORDS = frozenset({
+    "sh", "bash", "dash", "zsh", "ksh", "fish", "csh", "tcsh",
+    "node", "nodejs", "deno", "bun", "perl", "ruby", "php", "lua", "rscript",
+})
+#: 数据型 CLI 参数（`--json '...'` 等）：其引号值是数据（反馈/评论正文），
+#: 不是被执行命令，不参与长驻进程关键字扫描。
+_CLI_DATA_FLAGS = (
+    "--json", "--body", "--message", "--description", "--title",
+    "--content", "--comment", "--notes", "--text",
+)
+_CLI_DATA_FLAG_RE = re.compile(
+    r"(?<![\w-])(" + "|".join(re.escape(f) for f in _CLI_DATA_FLAGS) + r")\s+"
+)
 
 
 def _first_command_word(command: str) -> str:
@@ -348,13 +390,14 @@ def _first_command_word(command: str) -> str:
     return ""
 
 
-def _iter_shell_segments(text: str):
-    """按 shell 分隔符切段，**尊重引号与转义**，逐段产出 ``(segment, separator)``。
+def _shell_segment_spans(text: str) -> list[tuple[int, int, str]]:
+    """按 shell 分隔符切段并返回 ``(segment_start, segment_end, separator)``。
 
-    引号内的 `;` / `&&` / `|` 是字面量，不得切段；分隔符随段返回以保持原文。
-    统一供「写文件命令词识别」与「数据字面量剥离」复用，避免多处引号/分隔逻辑。
+    引号内的 `;` / `&&` / `|` 是字面量，不得切段；分隔符区间保留偏移，供需要
+    定位「某偏移落在哪一段」的调用方使用（如 heredoc 消费命令判定）。
     """
     i, n, start = 0, len(text), 0
+    spans: list[tuple[int, int, str]] = []
     while i < n:
         ch = text[i]
         if ch in "'\"":
@@ -373,11 +416,66 @@ def _iter_shell_segments(text: str):
                 i += 2
             else:
                 i += 1
-            yield text[start:op_start], text[op_start:i]
+            spans.append((start, op_start, text[op_start:i]))
             start = i
             continue
         i += 1
-    yield text[start:], ""
+    spans.append((start, len(text), ""))
+    return spans
+
+
+def _iter_shell_segments(text: str):
+    """按 shell 分隔符切段，**尊重引号与转义**，逐段产出 ``(segment, separator)``。
+
+    引号内的 `;` / `&&` / `|` 是字面量，不得切段；分隔符随段返回以保持原文。
+    统一供「写文件命令词识别」与「数据字面量剥离」复用，避免多处引号/分隔逻辑。
+    """
+    for start, end, sep in _shell_segment_spans(text):
+        yield text[start:end], sep
+
+
+def _is_interpreter_word(word: str) -> bool:
+    """命令词是否为脚本解释器（`bash` / `sh` / `python3` / `node` 等）。"""
+    w = (word or "").strip("'\"").rsplit("/", 1)[-1].lower()
+    if not w:
+        return False
+    if w in _INTERPRETER_WORDS:
+        return True
+    return w.startswith("python")
+
+
+def _heredoc_should_mask(text: str, opener_pos: int) -> bool:
+    """该 heredoc 的正文是否属于「被写入数据」而应从进程扫描中掩码。
+
+    仅当 heredoc 的消费命令是数据载体（`cat`/`tee`/`dd`）、且其下游管道目标
+    不是解释器时，正文才是写入数据；消费命令是解释器（`bash <<EOF`）或正文经
+    管道交给解释器（`cat <<EOF | bash`）时，正文是被执行的脚本，必须保留。
+    其余未知消费命令保守保留正文（宁可少掩，不可漏判真实命令）。
+    """
+    line_start = text.rfind("\n", 0, opener_pos) + 1
+    line_end = text.find("\n", opener_pos)
+    if line_end == -1:
+        line_end = len(text)
+    line = text[line_start:line_end]
+    rel = opener_pos - line_start
+    spans = _shell_segment_spans(line)
+    idx = None
+    for k, (start, end, _sep) in enumerate(spans):
+        if start <= rel <= end:
+            idx = k
+            break
+    if idx is None:
+        return False
+    consumer = _first_command_word(line[spans[idx][0]:spans[idx][1]])
+    if _is_interpreter_word(consumer):
+        return False
+    # 管道下游任一环节是解释器 → 正文经管道被执行，保留。
+    k = idx
+    while k + 1 < len(spans) and spans[k][2] == "|":
+        k += 1
+        if _is_interpreter_word(_first_command_word(line[spans[k][0]:spans[k][1]])):
+            return False
+    return consumer in _HEREDOC_DATA_WORDS
 
 
 def _command_words(command: str) -> set[str]:
@@ -417,16 +515,66 @@ def is_file_write_command(command: str) -> bool:
 
 
 def _mask_unclosed_heredoc_tail(text: str) -> str:
-    """把未闭合 heredoc 的剩余文本整体置空（写文件场景的正文到命令结尾）。
+    """把「作为写入数据」的未闭合 heredoc 剩余文本整体置空。
 
     `mask_heredoc_bodies` 对未闭合 heredoc 保守保留原文（避免误删真实重定向）；
-    但用于「长驻进程扫描」时，未闭合 heredoc 之后的内容必然是正文数据，应当
-    剥离。找不到定界符结束行时，从正文起始行掩到文本末尾。
+    但用于「长驻进程扫描」时，写入型未闭合 heredoc 之后的内容必然是正文数据。
+    解释器消费的未闭合 heredoc（`bash <<EOF`）是脚本正文，保留不掩。
     """
-    for body_start, _body_end, closed in _heredoc_blocks(text):
-        if not closed:
+    for body_start, _body_end, closed, opener in _heredoc_blocks(text):
+        if not closed and _heredoc_should_mask(text, opener):
             return _mask_range(text, body_start, len(text))
     return text
+
+
+def _mask_data_heredoc_bodies(text: str) -> str:
+    """仅掩码「作为写入数据」的闭合 heredoc 正文，保留解释器脚本正文。"""
+    ranges = [
+        (start, end)
+        for start, end, closed, opener in _heredoc_blocks(text)
+        if closed and _heredoc_should_mask(text, opener)
+    ]
+    result = text
+    for start, end in reversed(_merged_ranges(ranges)):
+        result = _mask_range(result, start, end)
+    return result
+
+
+def _mask_cli_data_arguments(text: str) -> str:
+    """把 `--json/--body/...` 参数后的引号值置空（数据不是执行命令）。
+
+    反馈/评论提交通过 `--json '{"body": "…"}'` 传入正文；正文里的
+    `test`/`build`/`npm install` 等字样是数据，不应置位长驻进程 hint。
+    仅处理引号包裹的值（可静态判定），未闭合/无引号形态保守保留。
+    """
+    result = text
+    for match in _CLI_DATA_FLAG_RE.finditer(result):
+        i = match.end()
+        if i >= len(result) or result[i] not in ("'", '"'):
+            continue
+        end = _quoted_span_end(result, i)
+        if end == -1:
+            continue
+        result = _mask_range(result, i + 1, end)
+    return result
+
+
+def _is_heredoc_delimiter_quote(text: str, quote_pos: int) -> bool:
+    """``text[quote_pos]`` 是否为 heredoc 定界符（``<<'EOF'`` / ``<<-"EOF"``）。
+
+    here-string（``<<< 'data'``）的引号是数据载荷，不是定界符，返回 False。
+    """
+    j = quote_pos - 1
+    while j >= 0 and text[j] in " \t":
+        j -= 1
+    if j >= 0 and text[j] == "-":
+        j -= 1
+    return (
+        j >= 1
+        and text[j] == "<"
+        and text[j - 1] == "<"
+        and not (j >= 2 and text[j - 2] == "<")
+    )
 
 
 def _mask_data_literals_in_segment(segment: str) -> str:
@@ -443,6 +591,11 @@ def _mask_data_literals_in_segment(segment: str) -> str:
                 # 未闭合引号：保守保留（不误删命令语义）。
                 out.append(segment[i:])
                 break
+            if _is_heredoc_delimiter_quote(segment, i):
+                # heredoc 定界符是命令语法，不属于被写入正文，保留原样。
+                out.append(segment[i:end + 1])
+                i = end + 1
+                continue
             out.append(ch)
             out.append("".join(c if c == "\n" else " " for c in segment[i + 1:end]))
             out.append(ch)
@@ -469,13 +622,21 @@ def _mask_data_quoted_literals(text: str) -> str:
 def command_for_process_scan(command: str) -> str:
     """返回「长驻进程/命令解析」可见的命令文本。
 
-    - 非写文件型调用：原样返回（真实命令/进程识别不回退）；
-    - 写文件型调用：剥离被写入正文（闭合/未闭合 heredoc、数据字面量），仅保留
-      命令主体、目标路径与重定向，供下游关键字/进程扫描使用。
+    - 数据型 CLI 参数（`--json '...'` 等）的引号值始终是数据，先掩码；
+    - 非写文件型调用：仅保留上述数据参数掩码，真实命令/进程识别不回退；
+    - 写文件型调用：仅剥离「作为写入数据」的正文（闭合/未闭合 heredoc、数据
+      字面量），解释器消费的 heredoc（`bash <<EOF` / `cat <<EOF | bash`）正文
+      是执行的脚本，保留参与扫描。
     """
-    if not command or not is_file_write_command(command):
+    if not command:
         return command
-    text = mask_heredoc_bodies(command)
+    text = _mask_cli_data_arguments(command)
+    if not is_file_write_command(command):
+        return text
+    # 未闭合尾部须在原始文本上判定：闭合 heredoc 掩码可能合并同行的多 heredoc
+    # 区间（第一个结束定界符行被一并置空），再对掩码后文本重扫会误判为未闭合，
+    # 把其后的真实命令也吞掉。
     text = _mask_unclosed_heredoc_tail(text)
+    text = _mask_data_heredoc_bodies(text)
     text = _mask_data_quoted_literals(text)
     return text

@@ -550,7 +550,8 @@ def _check_pool_engines_reachable(engine_ids: list, tag: str, repo_key: str = ""
         try:
             _facts = _engine_facts(c, eid, tag, repo_key, task_user_id,
                                    require_broadcast=require_broadcast)
-        except Exception:
+        except Exception as e:  # noqa: BLE001 - 单引擎事实探测失败跳过该引擎
+            log.debug(f"service: engine facts probe failed engine={eid} tag={tag}: {e}")
             continue
         if _facts and _facts["usable"]:
             return True
@@ -7467,8 +7468,29 @@ def complete_task(task_id, result_text, exit_code=0, usage=None,
     _revive_to_success = bool(
         exit_code != 0 and _pre_output and _pre_output.get("actions")
         and _pre_output.get("conclusion"))
+    # Issue #6026：账号安全策略拦截回帖——Agent 已产出结论但评论被上游 400 拒绝，
+    # 进程仍可能 exit 0 / 自报 completed。命中即强制非成功，任务终态为「需人工处理」
+    # （blocked），并落结构化 errors（error_code 可聚合、含原因/动作/受影响账号）。
+    _asb_reason = None
+    try:
+        from src.kernel.account_security import (
+            detect_in_task_text, find_structured_error)
+        # 首选结构化信号：VCS 适配层已产出 error_code 时不再猜自由文本；
+        # 文本兜底只认「评论/回帖发布被账号安全策略拦截」强句式（验收 2 回归）。
+        if task and task.get("errors"):
+            _asb_reason = find_structured_error(task.get("errors"))
+        if not _asb_reason:
+            _asb_reason = detect_in_task_text(result_text or "")
+        if _asb_reason:
+            exit_code = 1
+            _asb_reason.setdefault("at", datetime.now(timezone.utc).isoformat())
+            log.warning(f"Task {task_id}: account security blocked upstream comment "
+                        f"(code={_asb_reason.get('error_code')}), forcing blocked terminal")
+    except Exception as _asbe:  # noqa: BLE001 - 分类失败保持既有收尾语义
+        _asb_reason = None
+        log.debug(f"complete_task: account security detect skipped task={task_id}: {_asbe}")
     if (task and (task.get("agent_type") or "") == "coding"
-            and (exit_code == 0 or _revive_to_success)):
+            and (exit_code == 0 or (_revive_to_success and not _asb_reason))):
         from src.domains.runtime.engine.delivery_verify import verify_coding_delivery_safe
         # safe 入口：未命中清单直接放行；命中清单异常才 fail-closed（不误杀其他工作流）
         _dv_result = verify_coding_delivery_safe(
@@ -7543,7 +7565,8 @@ def complete_task(task_id, result_text, exit_code=0, usage=None,
             # → hermes ACP 进程被 SIGTERM 清理后 proc.returncode=-15，任务实际已完成
             # Issue #4440：交付核实未通过的覆盖不适用——结构化自述不是 PR 交付证据。
             if (exit_code != 0 and output and output.get("actions")
-                    and output.get("conclusion") and not _dv_failed and not _wd_failed):
+                    and output.get("conclusion") and not _dv_failed and not _wd_failed
+                    and not _asb_reason):
                 log.info(f"Task {task_id}: exit_code {exit_code} but has structured output, "
                          f"overriding to 0 (reason=cleanup_after_structured_output)")
                 exit_code = 0
@@ -7574,6 +7597,11 @@ def complete_task(task_id, result_text, exit_code=0, usage=None,
             if output and output.get("conclusion"):
                 _conclusion = output["conclusion"]
             _result_show = _conclusion or (result_text or "")[:200]
+            if _asb_reason:
+                # 事件详情直接可见：结论正文 + 失败原因 + 可执行动作 + 受影响账号
+                from src.kernel.account_security import block_result_text
+                _result_show = block_result_text(
+                    _asb_reason, task.get("event_seq"), _result_show)
             if _premature:
                 # 事件列表/详情直接看到「没走到收尾」，不必翻完整 result_text
                 _result_show = f"⚠️ {_pm} 疑似提前结束（未走到收尾）：{_result_show}"
@@ -7601,6 +7629,10 @@ def complete_task(task_id, result_text, exit_code=0, usage=None,
                 from src.domains.runtime.agents.failure_info import failure_info_for_exit
                 _failure_info = failure_info_for_exit(
                     None, result_text or _result_show, exit_code, cause=_sig_cause)
+            if _asb_reason:
+                # 看板/任务表可按 error_code 聚合；详情可见结论、原因、动作与账号
+                from src.kernel.account_security import block_failure_info
+                _failure_info = block_failure_info(_asb_reason, exit_code)
             update_event_complete(task["event_seq"], status, exit_code=exit_code,
                                   duration=duration,
                                   completed_at=datetime.now(timezone.utc).isoformat(),
@@ -7624,6 +7656,8 @@ def complete_task(task_id, result_text, exit_code=0, usage=None,
     # 疑似提前结束：标记落到 agent_tasks.errors（任务详情可见）；状态仍是 completed。
     # 非疑似场景不传 errors，避免覆盖 fail 路径写下的真实错误信息。
     _err_items = []
+    if _asb_reason:
+        _err_items.append(_asb_reason)
     if _premature:
         _err_items.append(
             f"{_pm} 未检测到收尾记录（actions/conclusion），疑似提前结束；工作可能未完成")
@@ -7649,7 +7683,11 @@ def complete_task(task_id, result_text, exit_code=0, usage=None,
             _wd_result, (task or {}).get("skill") or ""))
     _err_kw = ({"errors": json.dumps(_err_items, ensure_ascii=False)}
                if _err_items else {})
-    update_task_status(task_id, "completed" if exit_code == 0 else "failed",
+    # Issue #6026：账号安全策略拦截 → 终态「需人工处理」(blocked)，不得为 completed；
+    # 事件侧仍按 failed 归档（失败归因通道不变）。
+    _task_terminal_status = (
+        TASK_BLOCKED if _asb_reason else ("completed" if exit_code == 0 else "failed"))
+    update_task_status(task_id, _task_terminal_status,
                        exit_code=exit_code, result_text=result_text or "",
                        usage_json=json.dumps(usage or {}), **_err_kw)
     # Issue #4023：任务成功完成即打断「同 issue 连续失败」链（下一轮失败重新计数）。
@@ -7692,7 +7730,7 @@ def complete_task(task_id, result_text, exit_code=0, usage=None,
             log.warning(f"complete_task production_release backfill failed: {_se}")
 
     # remote worker 模式下 _execute_agent 不执行，系统回帖 + 会话同步在此补触发
-    if exit_code == 0 and task and task.get("issue_id"):
+    if (exit_code == 0 or _asb_reason) and task and task.get("issue_id"):
         try:
             from src.domains.runtime.pipeline.event_pipeline import (
                 _post_result_to_issue, _issue_num_from,
@@ -7707,8 +7745,19 @@ def complete_task(task_id, result_text, exit_code=0, usage=None,
             _agent_type = task.get("agent_type") or ""
             _repo_key = task["repo_key"]
             _result_text = result_text or ""
+            # Issue #6026：账号安全拦截时的降级发布文案（结论 + 失败原因 + 动作）。
+            _post_text = _result_text
+            if _asb_reason:
+                _concl = ""
+                try:
+                    from src.api.event_store import parse_agent_output_json as _parse_asb_out
+                    _concl = ((_parse_asb_out(_result_text) or {}).get("conclusion") or "")
+                except Exception:
+                    _concl = ""
+                from src.kernel.account_security import block_post_text
+                _post_text = block_post_text(_asb_reason, _concl or _result_text)
             # 0. 多任务模式：父 Issue Agent 完成 → stage=done
-            if _agent_type == "issue":
+            if _agent_type == "issue" and not _asb_reason:
                 try:
                     from src.api.session_store import is_subtask_mode_enabled, set_issue_stage
                     if is_subtask_mode_enabled(_repo_key, _issue_id):
@@ -7727,11 +7776,11 @@ def complete_task(task_id, result_text, exit_code=0, usage=None,
                     _r.issue_id = _issue_id
                     _h = create_action_handler(_r)
                     if _h:
-                        _h.post_issue_comment(_repo_key, _issue_num, _result_text or "任务已完成。", _r, _agent_type)
+                        _h.post_issue_comment(_repo_key, _issue_num, _post_text or "任务已完成。", _r, _agent_type)
                     elif _token:
                         # 无 handler（无 token 配置）→ fallback 直接调 _post_result_to_issue
                         from src.domains.runtime.pipeline.event_pipeline import _post_result_to_issue
-                        _post_result_to_issue(_repo, _issue_num, _result_text, _token, _agent_type,
+                        _post_result_to_issue(_repo, _issue_num, _post_text, _token, _agent_type,
                                               agent_result=True, task_id=task_id,
                                               seq=task.get("event_seq"))
 
@@ -7740,12 +7789,12 @@ def complete_task(task_id, result_text, exit_code=0, usage=None,
                     # fallback 到直接调用
                     if _token:
                         from src.domains.runtime.pipeline.event_pipeline import _post_result_to_issue
-                        _post_result_to_issue(_repo, _issue_num, _result_text, _token, _agent_type,
+                        _post_result_to_issue(_repo, _issue_num, _post_text, _token, _agent_type,
                                               agent_result=True, task_id=task_id,
                                               seq=task.get("event_seq"))
 
             # 2. 子任务 SRE 完成 → 登记到父 Issue
-            if _agent_type == "sre" and _issue_num and _token:
+            if _agent_type == "sre" and _issue_num and _token and not _asb_reason:
                 try:
                     from src.api.session_store import get_parent_issue, get_subtask_issues
                     _parent = get_parent_issue(_repo_key, _issue_id)
@@ -7773,21 +7822,21 @@ def complete_task(task_id, result_text, exit_code=0, usage=None,
                         _am(_row[0], "agent", f"[{_agent_type.upper()} Agent] {_result_text[:3000]}")
                 except Exception as _se:
                     log.warning(f"complete_task sync to conversation failed: {_se}")
-            # 4. 拉取 Issue 评论同步到会话
-            if _issue_num and _repo and _token:
+            # 4. 拉取 Issue 评论同步到会话（账号安全拦截时跳过，避免无意义上游调用）
+            if _issue_num and _repo and _token and not _asb_reason:
                 try:
                     _sync_issue_comments_to_conversation(_repo_key, _issue_num, _token, _agent_type, _repo)
                 except Exception as _se:
                     log.warning(f"complete_task sync issue comments failed: {_se}")
             # 5. VOD 智能推荐完成 → redispatch（remote worker 模式下 _execute_agent 不执行，此处补触发）
-            if _agent_type == "vod" and _result_text and _issue_id:
+            if _agent_type == "vod" and _result_text and _issue_id and not _asb_reason:
                 try:
                     _handle_vod_recommend_complete(_repo_key, _issue_id, _result_text, task_id, task, _token)
                 except Exception as _se:
                     log.warning(f"complete_task vod recommend handler failed: {_se}")
             # 6. Issue #468: SRE 完成 → 从 result_text 提取部署 URL 登记到 managed_repos.deploy_url
             #    （remote worker 模式下 _execute_agent 不执行，此处与直连路径统一调用共享函数）
-            if _agent_type == "sre" and _result_text:
+            if _agent_type == "sre" and _result_text and not _asb_reason:
                 try:
                     from src.domains.runtime.pipeline.event_pipeline import register_sre_deploy_url
                     register_sre_deploy_url(_repo_key, _result_text)
@@ -9061,6 +9110,63 @@ def fail_task(task_id, error, exit_code=-1, error_code: str = ""):
     except Exception:
         pass
     _result_show = None  # Issue #403：耗尽判死 → 分类失败摘要（无 event_seq 时保持 None）
+    # Issue #6045：仓库归档识别——写路径失败（push 403 CH.00905403 / git-repo 404
+    # Project not found）归一为结构化失败，任务记录可区分「仓库状态故障」与
+    # 「代码交付失败」，并留存 request-id / 失败层 / 时间点。
+    _archived_hint: dict = {}
+    try:
+        from src.kernel.repo_archive import (
+            FAILURE_LAYER_EXECUTION_WRITE,
+            REASON_ARCHIVED,
+            REASON_PROJECT_NOT_FOUND,
+            REPO_ARCHIVED,
+            archive_failure_fields,
+            build_error_payload,
+            classify as _archive_reason,
+        )
+        _arch_parts = [str(error or "")]
+        _structured_archive: dict = {}
+        try:
+            for _e in _task_errors_json(task_id) or []:
+                if isinstance(_e, dict):
+                    _arch_parts.append(str(_e.get("message") or ""))
+                    if (str(_e.get("error_code") or "") == REPO_ARCHIVED
+                            or bool(_e.get("repo_state_fault"))):
+                        _structured_archive = _structured_archive or _e
+                else:
+                    _arch_parts.append(str(_e or ""))
+        except Exception:  # noqa: BLE001 - 历史错误读取失败不阻断归档判别
+            pass
+        _arch_text = "\n".join(p for p in _arch_parts if p)
+        # Issue #6045：worker 显式上报 error_code=repo_archived 或结构化证据时，
+        # 即使文本无 marker 也必须落仓库状态故障（保留其 reason/request-id/时间点）。
+        _structured_ec = str(error_code or "").strip()
+        _has_structured = bool(_structured_archive) or _structured_ec == REPO_ARCHIVED
+        _arch_reason = (str(_structured_archive.get("reason") or "")
+                        or _archive_reason(404, _arch_text))
+        if not _arch_reason and _has_structured:
+            _arch_reason = REASON_ARCHIVED
+        if _arch_reason:
+            _arch_status = (404 if _arch_reason == REASON_PROJECT_NOT_FOUND else 403)
+            _archived_hint = build_error_payload(
+                status_code=_arch_status,
+                text=_arch_text, repo=(task or {}).get("repo_key") or "",
+                layer=str(_structured_archive.get("failure_layer") or "")
+                or FAILURE_LAYER_EXECUTION_WRITE,
+                reason=_arch_reason,
+                request_id=str(_structured_archive.get("request_id") or ""),
+                failed_at=str(_structured_archive.get("failed_at") or ""))
+            _archived_hint.update(archive_failure_fields(_archived_hint))
+            try:
+                from src.domains.runtime.engine.repo_archive_watch import observe_repo_archived
+                observe_repo_archived(
+                    (task or {}).get("repo_key") or "",
+                    source="execution_fail", payload=_archived_hint,
+                    evidence=f"task={task_id}")
+            except Exception as _oae:  # noqa: BLE001 - 观测失败不阻断判死
+                log.warning(f"fail_task: repo_archive observe failed {task_id}: {_oae}")
+    except Exception as _ae:  # noqa: BLE001 - 识别失败保持既有失败语义
+        log.warning(f"fail_task: repo_archive detect failed {task_id}: {_ae}")
     # Issue #4449：建箱容量类失败耗尽 → `retry_exhausted` 明确结论（带 reason/provider/次数）
     try:
         from src.domains.runtime.engine import sandbox_setup_retry as _ssr2
@@ -9069,6 +9175,12 @@ def fail_task(task_id, error, exit_code=-1, error_code: str = ""):
             _result_show = _ssx
     except Exception as _sxe:
         log.warning(f"fail_task: sandbox setup exhausted summary failed for {task_id}: {_sxe}")
+    if _archived_hint and not _result_show:
+        # Issue #6045：用户可见的失败结论必须区分「仓库状态故障」并附恢复指引。
+        _result_show = (
+            "仓库状态故障（repo_archived）：目标仓库当前不可写，本次并非代码交付失败。"
+            f"{_archived_hint.get('recovery') or ''} "
+            f"request-id={_archived_hint.get('request_id') or '-'}")
     if task and task.get("event_seq"):
         try:
             from src.api.event_store import update_event_complete
@@ -9102,12 +9214,22 @@ def fail_task(task_id, error, exit_code=-1, error_code: str = ""):
             if error_code:
                 _fail_evidence.append({
                     "error_code": str(error_code), "message": str(error or "")})
+            if _archived_hint:
+                # Issue #6045：归档失败证据随失败上报进入归因链（含 request-id/层/时间）。
+                _fail_evidence.append({
+                    **archive_failure_fields(_archived_hint),
+                    "message": str(error or "")[:800],
+                })
             # Issue #4767：worker 显式上报的 error_code 写入 failure_info，
             # events detail 可区分 LLM_CRED_MISSING 与 ENV_ASSEMBLY_*。
             _fail_info = failure_info_for_exit(_fail_evidence or None,
                                                _fail_full, exit_code)
-            if error_code:
+            if error_code and not _archived_hint:
                 _fail_info["error_code"] = str(error_code)[:120]
+            if _archived_hint:
+                # Issue #6045：归档状态故障优先，覆盖通用退出码归因。
+                _fail_info.update(archive_failure_fields(_archived_hint))
+                _fail_info.update({"phase": "execution", "phase_label": "执行阶段"})
             update_event_complete(
                 task["event_seq"], "failed", exit_code=exit_code,
                 completed_at=datetime.now(timezone.utc).isoformat(),
@@ -9127,6 +9249,15 @@ def fail_task(task_id, error, exit_code=-1, error_code: str = ""):
         _new_err = {"error_code": "WORKSPACE_BASELINE_MISMATCH",
                     "message": _err_log}
         _new_err.update(_err_struct)
+    elif _archived_hint:
+        # Issue #6045：仓库状态故障入库为结构化 errors 条目，区分代码交付失败。
+        _new_err = {
+            **archive_failure_fields(_archived_hint),
+            "message": _err_log,
+            "repo": _archived_hint.get("repo") or (task or {}).get("repo_key") or "",
+        }
+        if error_code:
+            _new_err["worker_error_code"] = str(error_code)
     elif error_code:
         # Issue #4767：无结构化异常对象时，worker 显式上报的 error_code 升级为
         # 结构化 errors 条目（与 TRANSIENT_RETRY_* 同构，可按 error_code 检索）。

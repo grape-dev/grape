@@ -15,6 +15,17 @@ from __future__ import annotations
 import json
 import os
 
+from src.kernel.repo_archive import (
+    FAILURE_CATEGORY_REPO_STATE,
+    FAILURE_LAYER_EXECUTION_WRITE,
+    REASON_ARCHIVED,
+    REPO_ARCHIVED,
+    REPO_ARCHIVED_ERROR_TYPE,
+    classify_text as _classify_repo_archive_text,
+    extract_request_id,
+    recovery_guidance,
+)
+
 
 def _env_int(name: str, default: int) -> int:
     """可选整数环境变量：缺省/非法返回默认值（不静默吞非法输入，只回退并告警）。"""
@@ -241,6 +252,12 @@ def _resolve_attribution(message: str, exit_code=None, *, cause_label: str = "",
         stage = _stage_override(stage_text or message, exit_code, upstream=upstream)
         return (stage["phase"], stage["error_type"],
                 stage.get("upstream_error_type", upstream), stage.get("cause", ""))
+    # Issue #6045：仓库归档是外部状态故障，优先于退出码推断（fail_task 的 -1
+    # 哨兵不得把它误判成 ProcessKilled/terminated）。
+    if is_repo_archived_error(stage_text or message):
+        _cause = (_term_cause_text(message, exit_code)
+                  if _is_real_termination(exit_code) else "")
+        return "execution", REPO_ARCHIVED_ERROR_TYPE, upstream, _cause
     _phase = phase or classify_phase(exit_code, message)
     _etype = error_type or infer_error_type(exit_code, _phase, message)
     cause_text = _term_cause_text(message, exit_code) if _is_real_termination(exit_code) else ""
@@ -254,6 +271,9 @@ def classify_root_cause(info) -> str:
         return ""
     error_type = str(data.get("error_type") or "")
     phase = str(data.get("phase") or "")
+    # Issue #6045：仓库归档属外部状态故障，独立于 engine/workspace 根因类别。
+    if error_type == REPO_ARCHIVED_ERROR_TYPE or data.get("repo_state_fault"):
+        return "repo_state"
     if error_type == WORKSPACE_SETUP_ERROR or phase == WORKSPACE_PHASE:
         return "workspace"
     if error_type in ("WorkspaceBaselineError", "WorkspaceBaselineUnavailableError"):
@@ -330,6 +350,49 @@ def infer_error_type(exit_code=None, phase: str = "", hint: str = "") -> str:
     return DEFAULT_ERROR_TYPE
 
 
+def is_repo_archived_error(text) -> bool:
+    """失败文本是否命中仓库归档特征（Issue #6045）。
+
+    复用 ``src.kernel.repo_archive`` 的统一判别：显式归档文案，或仓库级
+    ``Project not found``（归档后 git-repo API/推送的典型表现）。
+    """
+    if isinstance(text, dict):
+        if str(text.get("error_code") or "") == REPO_ARCHIVED:
+            return True
+        text = text.get("message") or ""
+    raw = str(text or "")
+    if not raw:
+        return False
+    return bool(_classify_repo_archive_text(raw))
+
+
+def _repo_archived_enrichment(message: str, *, error_code: str = "",
+                              request_id: str = "", failure_layer: str = "",
+                              failed_at: str = "", recovery: str = "",
+                              reason: str = "") -> dict:
+    """归档失败的统一结构化补充字段（错误码/失败分类/失败层/留证）。
+
+    优先采用调用方传入的结构化 ``reason``（如 ``disabled_marker`` /
+    ``project_not_found``），缺失时再从文案回读，避免只凭 ``Project not found``
+    把 disabled/archived/project_not_found 压成一种。
+    """
+    _reason = (str(reason or "").strip()
+               or _classify_repo_archive_text(message)
+               or REASON_ARCHIVED)
+    from datetime import datetime, timezone
+    return {
+        "error_type": REPO_ARCHIVED_ERROR_TYPE,
+        "error_code": REPO_ARCHIVED,
+        "reason": _reason,
+        "failure_category": FAILURE_CATEGORY_REPO_STATE,
+        "repo_state_fault": True,
+        "failure_layer": failure_layer or FAILURE_LAYER_EXECUTION_WRITE,
+        "request_id": str(request_id or "").strip() or extract_request_id(message),
+        "failed_at": failed_at or datetime.now(timezone.utc).isoformat(),
+        "recovery": recovery or recovery_guidance(_reason),
+    }
+
+
 def _message_attribution(message: str) -> dict:
     """Issue #4887：从错误文案提取端口/模块，供任何失败收口自动补齐归因。"""
     try:
@@ -343,7 +406,10 @@ def build_failure_info(*, error_type: str = "", phase: str = "", message: str = 
                        runtime: str = "", agent: str = "", exit_code=None,
                        phase_label: str = "", module: str = "", port: str = "",
                        first_frame: str = "", error_code: str = "",
-                       upstream_error_type: str = "", cause: str = "") -> dict:
+                       upstream_error_type: str = "", cause: str = "",
+                       failure_category: str = "", failure_layer: str = "",
+                       request_id: str = "", failed_at: str = "",
+                       recovery: str = "", reason: str = "") -> dict:
     """构造结构化失败原因；字段统一截断，便于落库与前端分字段展示。
 
     Issue #4887：message 若带 PortNotBound / ModuleNotFoundError 特征，自动补齐
@@ -351,6 +417,10 @@ def build_failure_info(*, error_type: str = "", phase: str = "", message: str = 
 
     Issue #4767：``error_code``（如 LLM_CRED_MISSING / ENV_ASSEMBLY_*）为可选
     机器可读码——仅非空时写入，既有消费方（无该字段的历史数据）不受影响。
+
+    Issue #6045：仓库归档失败自动补齐 ``repo_archived`` 结构化字段（失败分类 /
+    失败层 / request-id / 失败时间点 / 恢复指引），使任务结果可区分「仓库状态
+    故障」与「代码交付失败」。
     """
     _phase = _clip(phase, MAX_PHASE) or "unknown"
     _message = _clip(message, MAX_MESSAGE) or DEFAULT_MESSAGE
@@ -383,6 +453,31 @@ def build_failure_info(*, error_type: str = "", phase: str = "", message: str = 
         info["cause"] = _cause
     if exit_code is not None:
         info["exit_code"] = exit_code
+    # Issue #6045：归档失败优先于通用分类，统一补齐结构化证据字段。
+    if is_repo_archived_error(_message) or _ec == REPO_ARCHIVED:
+        info.update(_repo_archived_enrichment(
+            _message, error_code=_ec, request_id=request_id,
+            failure_layer=failure_layer, failed_at=failed_at,
+            recovery=recovery, reason=reason))
+        _reason = _clip(reason, MAX_ERROR_TYPE)
+        if _reason:
+            info["reason"] = _reason
+    else:
+        _cat = _clip(failure_category, MAX_ERROR_TYPE)
+        if _cat:
+            info["failure_category"] = _cat
+        _layer = _clip(failure_layer, MAX_PHASE)
+        if _layer:
+            info["failure_layer"] = _layer
+        _rid = _clip(request_id, MAX_ACTOR)
+        if _rid:
+            info["request_id"] = _rid
+        _fa = _clip(failed_at, MAX_ACTOR)
+        if _fa:
+            info["failed_at"] = _fa
+        _rec = _clip(recovery, MAX_MESSAGE)
+        if _rec:
+            info["recovery"] = _rec
     return info
 
 
@@ -402,10 +497,16 @@ def parse_failure_info(raw) -> dict:
     # Issue #4767：error_code（机器可读失败码）随结构化字段一并保留，
     # 供 events detail 的 failure_info 区分 LLM_CRED_MISSING / ENV_ASSEMBLY_*。
     for key in ("error_type", "phase", "phase_label", "message", "runtime", "agent",
-                "error_code", "upstream_error_type", "cause"):
+                "error_code", "upstream_error_type", "cause",
+                # Issue #6045：仓库归档失败的结构化证据字段随失败原因一并保留。
+                "failure_category", "failure_layer", "request_id", "failed_at",
+                "recovery", "reason"):
         val = data.get(key)
         if val is not None and str(val).strip():
-            out[key] = _clip(val, MAX_MESSAGE if key in ("message", "cause") else MAX_ACTOR)
+            out[key] = _clip(
+                val, MAX_MESSAGE if key in ("message", "cause", "recovery") else MAX_ACTOR)
+    if data.get("repo_state_fault") is not None:
+        out["repo_state_fault"] = bool(data.get("repo_state_fault"))
     _attr_caps = {"module": MAX_MODULE, "port": MAX_ACTOR,
                   "first_frame": MAX_FIRST_FRAME}
     for key in _ATTRIBUTION_KEYS:
@@ -459,6 +560,12 @@ def finalize_failure_info(raw, *, result: str = "", exit_code=None,
         error_code=info.get("error_code", ""),
         upstream_error_type=upstream,
         cause=cause,
+        failure_category=info.get("failure_category", ""),
+        failure_layer=info.get("failure_layer", ""),
+        request_id=info.get("request_id", ""),
+        failed_at=info.get("failed_at", ""),
+        recovery=info.get("recovery", ""),
+        reason=info.get("reason", ""),
     )
 
 
@@ -568,6 +675,16 @@ def failure_info_for_exit(errors=None, result: str = "", exit_code=None,
         if text:
             parts.append(text[:300])
     message = str(result or "").strip() or "；".join(parts[:3])
+    # Issue #6045：worker 显式上报的结构化归档证据优先（文本可能不含 marker），
+    # 保留其 error_code / reason / request-id / 失败层 / 时间点。
+    _structured: dict = {}
+    for _ev in (errors or []):
+        if not isinstance(_ev, dict):
+            continue
+        if (str(_ev.get("error_code") or "") == REPO_ARCHIVED
+                or bool(_ev.get("repo_state_fault"))):
+            _structured = _ev
+            break
     if fake_completion:
         return build_failure_info(
             error_type="FakeCompletion", phase="completion_gate",
@@ -575,6 +692,13 @@ def failure_info_for_exit(errors=None, result: str = "", exit_code=None,
             exit_code=exit_code)
     _cause = str(cause or "").strip() or parse_term_cause(result, errors)
     stage_text = _workspace_stage_text([result] + list(errors or []))
+    # Issue #6045：展示文本可能被截断掉 request-id，从完整 errors 兜底提取。
+    _req_id = str(_structured.get("request_id") or "") or extract_request_id(message)
+    if not _req_id:
+        for _ev in (errors or []):
+            _req_id = extract_request_id(_ev)
+            if _req_id:
+                break
     phase, error_type, upstream, cause_text = _resolve_attribution(
         message, exit_code,
         cause_label=_cause if _cause in TERM_CAUSES else "",
@@ -588,7 +712,13 @@ def failure_info_for_exit(errors=None, result: str = "", exit_code=None,
         message=message or f"任务失败（exit_code={exit_code}）",
         exit_code=exit_code,
         upstream_error_type=upstream,
-        cause=cause_text)
+        cause=cause_text,
+        error_code=str(_structured.get("error_code") or ""),
+        request_id=_req_id,
+        failed_at=str(_structured.get("failed_at") or ""),
+        failure_layer=str(_structured.get("failure_layer") or ""),
+        recovery=str(_structured.get("recovery") or ""),
+        reason=str(_structured.get("reason") or ""))
 
 
 def failure_info_for_stream(status: str, errors=None, result: str = "",

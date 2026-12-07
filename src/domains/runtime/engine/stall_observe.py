@@ -37,12 +37,14 @@ BLOCK_KIND_CREDENTIAL = "credential"
 BLOCK_KIND_PERMISSION = "permission"
 BLOCK_KIND_CONFIG = "missing_config"
 BLOCK_KIND_WORKSPACE = "workspace"
+BLOCK_KIND_ACCOUNT_SECURITY = "account_security"
 
 _BLOCK_KIND_ERROR_CODE = {
     BLOCK_KIND_CREDENTIAL: "BLOCKED_CREDENTIAL",
     BLOCK_KIND_PERMISSION: "BLOCKED_PERMISSION",
     BLOCK_KIND_CONFIG: "BLOCKED_CONFIG",
     BLOCK_KIND_WORKSPACE: "BLOCKED_WORKSPACE",
+    BLOCK_KIND_ACCOUNT_SECURITY: "ACCOUNT_SECURITY_BLOCKED",
 }
 
 _BLOCK_KIND_FIX_HINT = {
@@ -58,6 +60,9 @@ _BLOCK_KIND_FIX_HINT = {
     BLOCK_KIND_WORKSPACE: (
         "工作区不可用：请检查 git 工作区基线/分支占用/共享目录写权限，"
         "修复后重新派发。"),
+    BLOCK_KIND_ACCOUNT_SECURITY: (
+        "上游账号安全策略拦截回帖：请到该平台完成邮箱验证、开启两步验证或绑定"
+        "第三方账号后重试（受影响账号见任务错误详情）。"),
 }
 
 # Issue 号（如 #401）不得被误判为 HTTP 401：`(?<!#)` 排除紧邻井号的数字。
@@ -114,14 +119,22 @@ def classify_blocking_error(error: Any, *, exit_code: Optional[int] = None,
         return None
     kind = ""
     http_status = 0
-    if _HTTP_401_RE.search(text) or _CREDENTIAL_RE.search(text):
-        kind, http_status = BLOCK_KIND_CREDENTIAL, 401
-    elif _HTTP_403_RE.search(text) or _PERMISSION_RE.search(text):
-        kind, http_status = BLOCK_KIND_PERMISSION, 403
-    elif _WORKSPACE_RE.search(text):
-        kind = BLOCK_KIND_WORKSPACE
-    elif _CONFIG_RE.search(text):
-        kind = BLOCK_KIND_CONFIG
+    # Issue #6026：账号安全策略拦截优先于 4xx/凭据/权限分类（文案特征而非状态码）。
+    try:
+        from src.kernel.account_security import is_account_security_blocked
+        if is_account_security_blocked(None, text):
+            kind, http_status = BLOCK_KIND_ACCOUNT_SECURITY, 0
+    except Exception as e:  # noqa: BLE001 - 分类失败走既有判定
+        log.debug(f"stall_observe: account security classify skipped: {e}")
+    if not kind:
+        if _HTTP_401_RE.search(text) or _CREDENTIAL_RE.search(text):
+            kind, http_status = BLOCK_KIND_CREDENTIAL, 401
+        elif _HTTP_403_RE.search(text) or _PERMISSION_RE.search(text):
+            kind, http_status = BLOCK_KIND_PERMISSION, 403
+        elif _WORKSPACE_RE.search(text):
+            kind = BLOCK_KIND_WORKSPACE
+        elif _CONFIG_RE.search(text):
+            kind = BLOCK_KIND_CONFIG
     if not kind:
         return None
     message = re.sub(r"\s+", " ", text).strip()[:_BLOCK_MESSAGE_LIMIT]
@@ -279,15 +292,16 @@ def _is_write_tool(tool_l: str) -> bool:
 
 
 def _tool_use_scan_blob(tool: Any, input_json: Any) -> str:
-    """构造「长驻进程关键字」扫描文本（Issue #5991）。
+    """构造「长驻进程关键字」扫描文本（Issue #5991 / #6019）。
 
     写入文件正文是数据，不是命令/进程：写文件型调用的正文（heredoc body /
     content / new_string / diff）不得命中 `_LONG_RUNNING_TOOL_TOKENS`；写文件
     的 bash 调用只扫命令主体、目标路径与重定向（`command_for_process_scan`）。
     写文件工具的 `path` 是文件名数据而非命令，不参与扫描（否则
     `tests/test_foo.py` / `src/build/settings.py` 会误命中 test/build）。
-    真实执行命令（`pytest`、`npm install`、`python3 -m http.server`）保持原样，
-    长驻识别能力不回退；无法解析的入参沿用旧的整段文本扫描（保守）。
+    真实执行命令（`pytest`、`npm install`、`python3 -m http.server`、
+    `npm run dev`、`node server.js`）保持原样，长驻识别能力不回退；无法解析的
+    入参沿用旧的整段文本扫描（保守）。
     """
     tool_l = str(tool or "").strip().lower()
     data: Any = input_json

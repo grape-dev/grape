@@ -4763,6 +4763,83 @@ def save_scene_recommend_config(owner: str, repo: str, body: SceneRecommendConfi
     return {"message": "智能推荐规则已保存"}
 
 
+class IssueClosedAutocloseBody(BaseModel):
+    """Issue #6020：源 Issue 关闭自动收口开关。
+
+    ``scene_id`` 非空 = 写场景级开关；为空 = 写仓库级开关。默认关闭。
+    """
+    enabled: bool = False
+    scene_id: str = ""
+
+
+@router.get("/{owner}/{repo}/issue-closed-autoclose",
+            operation_id="repos_issue_closed_autoclose_get",
+            summary="Get issue-closed autoclose switch",
+            description="Reads the repo/scene level optional switch controlling whether a requirement card is auto-cancelled when its source Issue is closed (default off).")
+def get_issue_closed_autoclose(owner: str, repo: str,
+                               provider: str = Query("", description="平台（同名仓跨平台隔离用，可空）"),
+                               scene_id: str = Query("", description="场景级开关的场景 ID（可空=只看仓库级）"),
+                               user: dict = Depends(require_no_session_token)):
+    from src.domains.runtime.issue_closed_autoclose import (
+        get_repo_switch, get_scene_switch, is_enabled)
+    repo_key = _resolve_scene_recommend_repo_key(owner, repo, provider=provider)
+    _scene = (scene_id or "").strip()
+    return {
+        "repo_key": repo_key,
+        "repo_enabled": get_repo_switch(repo_key),
+        "scene_id": _scene,
+        "scene_enabled": get_scene_switch(_scene) if _scene else None,
+        "effective_enabled": is_enabled(repo_key, _scene),
+    }
+
+
+@router.put("/{owner}/{repo}/issue-closed-autoclose",
+            operation_id="repos_issue_closed_autoclose_set",
+            summary="Set issue-closed autoclose switch",
+            description="Sets the repo-level (scene_id empty) or scene-level (scene_id given) optional switch; default off preserves existing behavior.")
+def set_issue_closed_autoclose(owner: str, repo: str, body: IssueClosedAutocloseBody,
+                               provider: str = Query("", description="平台（同名仓跨平台隔离用，可空）"),
+                               user: dict = Depends(require_no_session_token)):
+    from src.domains.runtime.issue_closed_autoclose import (
+        get_repo_switch, get_scene_switch, set_repo_switch, set_scene_switch)
+    repo_key = _resolve_scene_recommend_repo_key(owner, repo, provider=provider)
+    _scene = (body.scene_id or "").strip()
+    # 写后自检（#487 口径）：set_meta_value 内部吞异常只告警，不主动回读会「假成功」。
+    if _scene:
+        try:
+            set_scene_switch(_scene, body.enabled)
+            saved = get_scene_switch(_scene)
+        except Exception as e:  # noqa: BLE001
+            raise HTTPException(status_code=400, detail={
+                "code": 400, "message": f"场景级自动收口开关保存失败：{e}"})
+        if saved != body.enabled:
+            raise HTTPException(status_code=400, detail={
+                "code": 400, "message": "场景级自动收口开关保存失败（落库值未改变），请稍后重试"})
+        log_audit(
+            "repos_issue_closed_autoclose_set",
+            user_id=user.get("id", 0),
+            operator_id=user.get("id", 0),
+            detail={"repo_key": repo_key, "scene_id": _scene, "enabled": saved},
+        )
+        return {"ok": True, "scope": "scene", "scene_id": _scene, "enabled": saved}
+    try:
+        set_repo_switch(repo_key, body.enabled)
+        saved = get_repo_switch(repo_key)
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(status_code=400, detail={
+            "code": 400, "message": f"仓库级自动收口开关保存失败：{e}"})
+    if saved != body.enabled:
+        raise HTTPException(status_code=400, detail={
+            "code": 400, "message": "仓库级自动收口开关保存失败（落库值未改变），请稍后重试"})
+    log_audit(
+        "repos_issue_closed_autoclose_set",
+        user_id=user.get("id", 0),
+        operator_id=user.get("id", 0),
+        detail={"repo_key": repo_key, "scene_id": "", "enabled": saved},
+    )
+    return {"ok": True, "scope": "repo", "repo_key": repo_key, "enabled": saved}
+
+
 class SetDefaultSceneBody(BaseModel):
     """scene_id 为空串 = 清空默认场景（回到智能推荐）。"""
     scene_id: str = ""
