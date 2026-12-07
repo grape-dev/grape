@@ -534,6 +534,7 @@ import AGSelect from '@/components/ui/AGSelect.vue'
 import SceneApplyGuideDialog from './SceneApplyGuideDialog.vue'
 import { buildGuide } from './scene-apply-guide'
 import { pluginsEnabled } from '@/lib/features'
+import { nextSceneName as pickSceneName } from '@/lib/scene-name'
 
 const G = globalThis
 // Issue #3395：插件市场前端入口开关（服务端注入 window.__FEATURES__，默认开）
@@ -1030,6 +1031,39 @@ function onApply(s) {
   // 同一用户基于同一模板建多个场景是正当需求，没有覆盖语义
   showApplyModal(s, owner, repoName, s.display_name || s.name || '', isHw)
 }
+// 同名冲突时自动阶梯命名：通用开发 → 通用开发（副本）→ 通用开发（副本 2）…
+// 市场「应用」要求一步落到项目场景里，不能因为撞名让用户停在弹窗里猜原因。
+// 20 次上限与仓库内同名场景的容忍度对齐：超过则回退原名并显示冲突文案，避免无限尝试。
+var APPLY_NAME_SUFFIX_LIMIT = 20
+// 纯函数在 lib/scene-name.js（node 单测覆盖），这里只注入语言包文案与上限
+function nextSceneName(base, names) {
+  return pickSceneName(base, names, {
+    suffix: tt('apply_scene_copy_suffix'),
+    suffixN: tt('apply_scene_copy_suffix_n'),
+    limit: APPLY_NAME_SUFFIX_LIMIT,
+  })
+}
+function repoFullOf(owner, repoName) {
+  return decodeURIComponent(owner) + '/' + decodeURIComponent(repoName)
+}
+function fetchSceneNames(owner, repoName, cb) {
+  var forSceneId = applyCtx.sceneId
+  G.API.get('/scenes?repo=' + encodeURIComponent(repoFullOf(owner, repoName)))
+    .then(function (d) {
+      // 代次校验：快速切换场景时，上一轮的名单不得套到当前场景
+      if (!applyCtx.open || applyCtx.sceneId !== forSceneId) return
+      var names = ((d && d.scenes) || []).map(function (x) {
+        return x.name || x.display_name || ''
+      })
+      applyCtx.repoSceneNames = names
+      if (cb) cb(names)
+    })
+    .catch(function (e) {
+      console.warn('[scene-market] load repo scene names failed:', e)
+      if (!applyCtx.open || applyCtx.sceneId !== forSceneId) return
+      if (cb) cb(applyCtx.repoSceneNames || [])
+    })
+}
 function showApplyModal(s, owner, repoName, sceneName, isHwCloudScene) {
   applyCtx.sceneId = s.id
   applyCtx.owner = owner
@@ -1044,7 +1078,15 @@ function showApplyModal(s, owner, repoName, sceneName, isHwCloudScene) {
   applyCtx.newBranchRef = ''
   applyCtx.fields = []
   applyCtx.busy = false
+  applyCtx.repoSceneNames = []
+  applyCtx.autoRenamed = false
   applyCtx.open = true
+  // 撞名预检：模板名在仓库里已存在时直接给出「（副本）」名字，避免 409 无感失败
+  fetchSceneNames(owner, repoName, function (names) {
+    if (!applyCtx.open || !applyCtx.sceneId) return
+    var want = (applyCtx.sceneName || '').trim()
+    if (want && names.indexOf(want) >= 0) applyCtx.sceneName = nextSceneName(want, names)
+  })
   // 加载分支列表
   G.API.get('/scenes/branches/' + owner + '/' + repoName)
     .then(function (b) {
@@ -1272,8 +1314,21 @@ function doApplyScene(sceneId, owner, repoName, workBranch, customFields, sceneD
       applyCtx.busy = false
       applyCtx.open = true
       var msg = (e && (e.message || (e.detail && e.detail.message))) || ''
-      if (e && e.status === 409) {
-        applyCtx.sceneNameError = msg || tt('apply_scene_name_conflict')
+      if (e && e.status === 409 && !applyCtx.autoRenamed) {
+        var base = (applyCtx.sceneName || '').trim()
+        fetchSceneNames(applyCtx.owner, applyCtx.repoName, function (names) {
+          // 弹窗已关闭或已自愈过 → 丢弃迟到回调，禁止静默重提
+          if (!applyCtx.open || applyCtx.autoRenamed) return
+          var fixed = nextSceneName(base, names)
+          if (fixed && fixed !== base) {
+            applyCtx.sceneName = fixed
+            applyCtx.sceneNameError = ''
+            applyCtx.autoRenamed = true
+            confirmApply()
+          } else {
+            applyCtx.sceneNameError = msg || tt('apply_scene_name_conflict')
+          }
+        })
         return
       }
       G.app.showToast(tf('toast.apply_failed', '应用失败') + ': ' + msg)

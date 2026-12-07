@@ -23,12 +23,12 @@ SHELL = pathlib.Path(__file__).resolve().parent.parent.parent / "src" / "api" / 
 LOCALES = SHELL / "locales"
 
 
-LOCALE_FINGERPRINT = '907be31909b065ee'  # 重算: dev@db94932ada union 合并树实测指纹
+LOCALE_FINGERPRINT = 'a8520c0201b305c4'  # 重算: dev@db94932ada union 合并树实测指纹
 # 页面 → (当前 cacheVer, 历史下界=base 分支 arch-weekly-11 取值)
 # 2026-12-04 D1：#5462/#5515 语言包新增词条（chat.plugin.*/plugins.deeplink_not_found/
 # skills.scene_apply_guide.*）入库后指纹变化，四页 cacheVer 同步抬档。
 CACHE_VER = {
-    'index.html': ('158', '53'),
+    'index.html': ('159', '53'),
     'admin.html': ('20261208-2', '20261114-23'),
     'register.html': ('120', '45'),
     'forgot.html': ('120', '45'),
