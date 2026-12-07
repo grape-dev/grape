@@ -547,6 +547,8 @@ const DEFAULTS = {
   fail_engine: '执行引擎',
   fail_legacy_hint: '该事件为历史事件，未记录结构化失败原因；可查看下方处理记录与日志排查。',
   fail_actions: '建议操作',
+  fail_retryable_hint: '该失败为上游瞬时抖动（可重试），建议重新派发后再次执行，无需修改代码或凭据。',
+  fail_manual_hint: '该失败需人工介入（通常为代码、凭据或模型配置问题），自动重试无效。',
   btn_fail_retry: '重试',
   btn_contact_human: '联系人工',
   log_copy: '复制',
@@ -872,17 +874,32 @@ const failReasonText = computed(() => {
     if (fi.error_type) html += row(t('fail_type'), fi.error_type)
     const engine = [fi.runtime, fi.agent].filter(Boolean).join(' / ')
     if (engine) html += row(t('fail_engine'), engine)
+    // Issue #5068：可重试类展示「重新派发」引导；永久错误提示需人工介入。
+    // 旧事件缺 retryable 字段 → 不追加提示，保持原文案降级。
+    if (fi.retryable === true) {
+      html +=
+        '<div style="margin-top:4px">' +
+        esc(t('fail_retryable_hint')) +
+        '</div>'
+    } else if (fi.retryable === false) {
+      html +=
+        '<div style="margin-top:4px">' +
+        esc(t('fail_manual_hint')) +
+        '</div>'
+    }
   } else {
     html +=
       '<div style="margin-top:4px;color:var(--t3,#86868b);font-size:11px">' +
       esc(t('fail_legacy_hint')) +
       '</div>'
   }
+  const retryLabel =
+    fi && fi.retryable === true ? t('btn_redispatch') : t('btn_fail_retry')
   html +=
     '<div style="margin-top:8px"><b>' +
     esc(t('fail_actions')) +
     '：</b> <button class="bt bt-o bt-s" data-ev-act="failretry">' +
-    esc(t('btn_fail_retry')) +
+    esc(retryLabel) +
     '</button> <button class="bt bt-o bt-s" style="margin-left:4px" data-ev-act="failfeedback">' +
     esc(t('btn_contact_human')) +
     '</button></div>'

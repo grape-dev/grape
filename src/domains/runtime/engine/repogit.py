@@ -3152,6 +3152,10 @@ _GIT_WRITE_PROBE_TIMEOUT = 60
 # (DEFAULT_GIT_CLONE_TIMEOUT, 120s by default, overridable through
 # GRAPE_GIT_CLONE_TIMEOUT); no separate number is introduced here.
 _GIT_DELIVERY_ALIGN_TIMEOUT = int(DEFAULT_GIT_CLONE_TIMEOUT)
+# Issue #5198：只读 gitdir 场景的任务私有可写 clone 兜底（交付主通道之外的受支持路径）。
+_DELIVERY_CLONE_SUFFIX = "-delivery-clone"
+DELIVERY_CLONE_ENV = "GRAPE_GIT_DELIVERY_CLONE"
+DELIVERY_CLONE_REASON_ENV = "GRAPE_GIT_DELIVERY_CLONE_REASON"
 
 
 def _is_git_dir(path: str) -> bool:
@@ -3320,24 +3324,76 @@ def _stash_context_stale_reason(ctx: dict) -> str:
     return ""
 
 
+# Issue #3482（D）：唯一判只读的 errno 集合（与实写探测同一语义）
+_READONLY_ERRNOS = (errno.EROFS, errno.EACCES, errno.EPERM)
+
+
+def _write_probe(probe: str, *, classify_errno: bool = False,
+                 readonly_only: bool = False,
+                 unlink_failure_fatal: bool = False) -> tuple:
+    """在给定路径实写探测一次，返回 `(ok, reason)`（Issue #5198 三探针共用）。
+
+    - ``classify_errno``：原因用 errno 码归类（`EROFS: Read-only file system`），
+      与 `readonly_errno_reason()` 同一判据源；否则保留原始 strerror。
+    - ``readonly_only``：仅当 errno 命中 EROFS/EACCES/EPERM 时返回原因，其它 IO
+      错误返回空串（调用方按「无法判定只读」处理，不据此降级）。
+    - ``unlink_failure_fatal``：建文件成功但 unlink 残留探针失败时是否判不可写。
+      默认 False（git 元数据探针只在日志告警，避免把「可建不可删」误判只读）；
+      `probe_path_writable` 传 True，保持既有「残留即不可写」语义不放松。
+    """
+    try:
+        fd = os.open(probe, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        os.close(fd)
+        try:
+            os.unlink(probe)
+        except OSError as e:
+            log.warning(f"repogit write probe: failed to remove residual probe {probe}: {e}")
+            if unlink_failure_fatal:
+                if classify_errno:
+                    code = errno.errorcode.get(e.errno, str(e.errno))
+                    return False, f"{code}: {e.strerror or e}"
+                return False, (e.strerror or str(e))
+        return True, ""
+    except OSError as e:
+        if readonly_only and e.errno not in _READONLY_ERRNOS:
+            return False, ""
+        if classify_errno:
+            code = errno.errorcode.get(e.errno, str(e.errno))
+            return False, f"{code}: {e.strerror or e}"
+        return False, (e.strerror or str(e))
+
+
 def probe_path_writable(path: str) -> tuple:
     """实写探测目录可写（root/只读挂载语义与 git 一致，不依赖 os.access）。"""
     if not path or not os.path.isdir(path):
         return False, f"not a directory: {path or '-'}"
     probe = os.path.join(path, f".grape-write-probe-{os.getpid()}-{threading.get_ident()}")
-    try:
-        fd = os.open(probe, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-        os.close(fd)
-        os.unlink(probe)
-        return True, ""
-    except OSError as e:
-        return False, (e.strerror or str(e))
+    return _write_probe(probe, unlink_failure_fatal=True)
+
+
+def _probe_git_write_errno(probe: str) -> tuple:
+    """在单个 git 元数据路径上实写探测一次，返回 `(ok, reason)`（Issue #5198）。
+
+    只读原因用 errno 码归类（`EROFS: Read-only file system`），与
+    `readonly_errno_reason()` 同一判据源；非只读 IO 错误也返回失败，但保留原始
+    strerror，便于日志区分「只读挂载」与「磁盘满/其它 IO 故障」。
+    """
+    return _write_probe(probe, classify_errno=True)
 
 
 def probe_git_write(gitdir: str) -> tuple:
-    """探测 git 元数据目录写权限：优先创建 `.git/index.lock`（与 git 写路径一致）。
+    """探测 git 元数据目录写权限（Issue #5198：覆盖 index/refs/FETCH_HEAD 实写路径）。
 
-    已有 index.lock（其它 git 进程持锁）时不删除他人锁，退化为临时文件探测。
+    只探测 `index.lock` 会在「admin gitdir 可写、refs/ 或 FETCH_HEAD 位于只读子挂载」
+    时漏判——正是 #5198「声明可写、实际 EROFS」的失真来源。这里同时探测：
+
+    1. `index.lock`（add/commit 的索引锁，与 git 写路径一致）；
+    2. `refs/heads/` 目录（`git branch`/commit 更新 ref 的落点，已存在时探测；
+       探针不落 refs/ 根，失败遗留文件不会被 git 当作 broken ref）；
+    3. `FETCH_HEAD` 同目录临时文件（fetch 的写落点）。
+
+    已有 index.lock（其它 git 进程持锁）时不删除他人锁，改为目录级临时文件探测。
+    任一探针失败即判不可写，reason 带 errno 码。
     """
     if not gitdir or not os.path.isdir(gitdir):
         return False, f"git dir missing: {gitdir or '-'}"
@@ -3349,11 +3405,28 @@ def probe_git_write(gitdir: str) -> tuple:
             os.unlink(lock)
         except OSError as e:
             log.warning(f"repogit write probe: failed to remove residual index.lock at {lock}: {e}")
-        return True, ""
     except FileExistsError:
-        return probe_path_writable(gitdir)
+        ok, why = probe_path_writable(gitdir)
+        if not ok:
+            return False, why
     except OSError as e:
-        return False, (e.strerror or str(e))
+        code = errno.errorcode.get(e.errno, str(e.errno))
+        return False, f"{code}: {e.strerror or e}"
+    # refs 探针落在 refs/heads/（真实 ref 落点）；unlink 失败时不会在 refs/ 根留下
+    # 被 git 当作 broken ref 的文件，目录缺失时才回落到 refs/ 本身。
+    refs = os.path.join(gitdir, "refs", "heads")
+    if not os.path.isdir(refs):
+        refs = os.path.join(gitdir, "refs")
+    if os.path.isdir(refs):
+        ok, why = _probe_git_write_errno(
+            os.path.join(refs, f".grape-refs-probe-{os.getpid()}-{threading.get_ident()}"))
+        if not ok:
+            return False, f"refs not writable: {why}"
+    ok, why = _probe_git_write_errno(
+        os.path.join(gitdir, f".grape-fetch-probe-{os.getpid()}-{threading.get_ident()}"))
+    if not ok:
+        return False, f"FETCH_HEAD not writable: {why}"
+    return True, ""
 
 
 def probe_common_write(common_dir: str) -> tuple:
@@ -3394,27 +3467,13 @@ def _is_readonly_git_failure(stderr: str) -> bool:
     return any(marker in text for marker in markers)
 
 
-# Issue #3482（D）：唯一判只读的 errno 集合（与实写探测同一语义）
-_READONLY_ERRNOS = (errno.EROFS, errno.EACCES, errno.EPERM)
-
-
 def _probe_dir_ro_errno_reason(probe_dir: str) -> str:
     """在单个目录上实写探测一次，命中只读 errno 返回原因，否则空串。"""
     if not probe_dir or not os.path.isdir(probe_dir):
         return ""
     probe = os.path.join(probe_dir, f".grape-ro-probe-{os.getpid()}-{threading.get_ident()}")
-    try:
-        fd = os.open(probe, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-        os.close(fd)
-        try:
-            os.unlink(probe)
-        except OSError as e:
-            log.warning(f"repogit readonly probe: failed to remove residual probe {probe}: {e}")
-        return ""
-    except OSError as e:
-        if e.errno in _READONLY_ERRNOS:
-            return f"{errno.errorcode.get(e.errno, e.errno)}: {e.strerror or e}"
-        return ""
+    _ok, reason = _write_probe(probe, classify_errno=True, readonly_only=True)
+    return reason
 
 
 def readonly_errno_reason(target_dir: str, base_dir: str = "") -> str:
@@ -3840,6 +3899,44 @@ def _stash_disabled_hint(reason: str, wt_dir: str = "") -> str:
         "git dir (Issue #5027).")
 
 
+def _gitdir_workspace_local_enabled() -> bool:
+    """Issue #5176：是否把 worktree gitdir 主动迁入会话工作区（workspace-write 范围）。
+
+    背景（用户反馈 20980）：沙箱 ``workspace-write`` 只放行会话 cwd 可写；worktree 的
+    真实 gitdir 落在 ``codebase/worktrees/{agent}``（工作区之外），git fetch/commit/push
+    会被「file access denied」，每次都要 danger-full-access 提权。
+
+    开启后，gitdir 即便 OS 层可写、但位于工作区之外时也迁到 ``<wt>/.git-session``，
+    让 git 元数据与工作区同处可写范围。对象库仍通过 alternates 共享，不复制对象。
+
+    开关：``GRAPE_GITDIR_IN_WORKSPACE`` 显式优先（1/0），未设时跟随沙箱开关
+    ``GRAPE_AGENT_SANDBOX``（沙箱开 = 需要 workspace-write 友好布局）。默认关闭时
+    行为与 #2245 完全一致（仅在只读时迁移）。
+    """
+    raw = (os.environ.get("GRAPE_GITDIR_IN_WORKSPACE") or "").strip().lower()
+    if raw in ("1", "true", "on", "yes"):
+        return True
+    if raw in ("0", "false", "off", "no"):
+        return False
+    try:
+        from src.domains.runtime.agents.sandbox import sandbox_enabled
+        return bool(sandbox_enabled())
+    except Exception:  # noqa: BLE001 - 沙箱模块不可用按关闭处理
+        return False
+
+
+def _gitdir_outside_worktree(wt_dir: str, gitdir: str) -> bool:
+    """gitdir 是否位于会话工作区之外（判定是否需迁入 workspace）。"""
+    if not wt_dir or not gitdir:
+        return False
+    try:
+        _wt = os.path.realpath(wt_dir)
+        _gd = os.path.realpath(gitdir)
+    except OSError:
+        return False
+    return _gd != _wt and not _gd.startswith(_wt + os.sep)
+
+
 def _stash_isolation_enabled() -> bool:
     """Issue #5027：共享 refs/stash 串台时是否迁移到会话 gitdir 隔离（默认开启）。"""
     return (os.environ.get("GRAPE_STASH_ISOLATION", "1") or "1").strip() != "0"
@@ -3978,6 +4075,57 @@ def ensure_worktree_git_writable(repo_key: str, wt_dir: str, token: str = "",
         # linked worktree 的 commit/fetch 还要写共享 common 的 objects/refs；
         # admin gitdir 可写不代表 common 可写，必须一并探测。
         ok, why = probe_common_write(common)
+    # Issue #5176：gitdir 可写但位于会话工作区之外时，sandbox workspace-write 仍会拒绝
+    # 写入（只放行 cwd）。开启 workspace-local gitdir 时主动迁移到 <wt>/.git-session，
+    # 使 git 元数据与工作区同处可写范围，fetch/commit/push 免逐次 danger-full-access。
+    if ok and _gitdir_workspace_local_enabled() and _gitdir_outside_worktree(wt_dir, gitdir):
+        moved = _relocate_gitdir_to_session(repo_key, wt_dir, gitdir, common, token=token)
+        if moved.get("ok"):
+            ctx2 = resolve_git_context(wt_dir, token=token)
+            out.update(writable=True, mode="relocated",
+                       gitdir=moved.get("gitdir", ""),
+                       reason="gitdir relocated into session workspace "
+                              "(sandbox workspace-write)")
+            _stash_status_fields(out, ctx2)
+            log.warning(f"repogit: gitdir was outside session workspace ({gitdir}); "
+                        f"relocated into workspace for sandbox writes: "
+                        f"{moved.get('gitdir', '')}")
+            return out
+        # 迁移失败：原 gitdir 即便 OS 可写，仍落在会话工作区之外，sandbox
+        # workspace-write 会继续拒绝 fetch/commit/push（#5176 原始问题复现）。
+        # 按 AC1/AC4 fail-closed：不再标 writable=native 放行，改标只读，使
+        # inject_git_write_context 置 GRAPE_GIT_WRITABLE=false，交付型 agent 由
+        # validate_workspace_execution_env 显式失败并给出降级指引。
+        if moved.get("workspace_git_lost"):
+            out["mode"] = "missing"
+            out["gitdir"] = resolve_gitdir(wt_dir) or ""
+            out["reason"] = (moved.get("error")
+                             or "git dir lost during workspace-local gitdir relocation")
+            out["hint"] = (
+                "Relocating the gitdir into the session workspace failed AND the original "
+                ".git could not be restored; the worktree has no usable git dir. Treat this "
+                "as a missing workspace (GRAPE_GIT_WORKSPACE_MISSING), not a read-only "
+                "session; provision a preset worktree with a valid .git or rebuild it.")
+            log.error(f"repogit: workspace-local gitdir relocation lost the .git dir: "
+                      f"{wt_dir}: {out['reason']}")
+            return out
+        out["mode"] = "readonly"
+        out["reason"] = (
+            "workspace-local gitdir relocation failed; gitdir still outside the session "
+            f"workspace: {moved.get('error') or 'unknown'}")
+        try:
+            from src.domains.runtime.engine.worktree_guard import (
+                readonly_gitdir_degradation_hint)
+            out["hint"] = readonly_gitdir_degradation_hint(gitdir, out["reason"])
+        except Exception:
+            out["hint"] = (
+                "Git metadata could not be relocated into the session workspace; the gitdir "
+                "stays outside the writable workspace and sandbox writes are refused. "
+                "Degradation path: migrate to a session-writable git dir, or clone into a "
+                "controlled writable directory then rebase/push (Issue #5176/#4972).")
+        log.error(f"repogit: workspace-local gitdir relocation failed, marking git "
+                  f"read-only (fail-closed) {repo_key}: {out['reason']}")
+        return out
     if ok:
         ctx = resolve_git_context(wt_dir, token=token)
         stale = _stash_context_stale_reason(ctx)
@@ -4147,6 +4295,167 @@ def _create_worktree_with_session_gitdir(repo_key: str, issue_dir: str, base: st
     except Exception as e:
         log.warning(f"repogit: session worktree create failed: {e}")
         return False
+
+
+def delivery_clone_dir_for(wt_dir: str) -> str:
+    """任务私有交付 clone 的落点：worktree 的同父级兄弟目录（工作区可写范围内）。
+
+    与 worktree 同级而不是嵌套：嵌套会在 `grape git status` 里表现为未跟踪目录，
+    下一轮复用会被 dirty 闸门拒绝。
+    """
+    return (wt_dir or "").rstrip(os.sep) + _DELIVERY_CLONE_SUFFIX
+
+
+def _ensure_delivery_origin(dest: str, repo_key: str, token: str = "") -> tuple:
+    """把交付 clone 的 `origin` 指回真实远端，返回 `(ok, reason)`（Issue #5198）。
+
+    本地 `clone --shared` 的 origin 是只读基线路径，不能用于 push；复用既有 clone
+    时也可能残留旧 origin。set-url 非零退出或 URL 不可解析都算失败——调用方必须
+    fail-closed，禁止交付一个 push 必失败的 clone。
+    """
+    try:
+        url = clone_url_for(repo_key)
+    except Exception as e:  # noqa: BLE001 - 平台卡缺失等直接判失败
+        return False, f"cannot resolve clone url: {e}"
+    if not url:
+        return False, "cannot resolve clone url: empty"
+    r = _run_git(["-C", dest, "remote", "set-url", "origin", url],
+                 token=token, repo_key=repo_key, timeout=_GIT_WRITE_PROBE_TIMEOUT)
+    if r is None or r.returncode != 0:
+        err = (((r.stderr if r is not None else "git exec failed") or "").strip())[:200]
+        return False, err or "git exec failed"
+    return True, ""
+
+
+def _checkout_delivery_branch(dest: str, br: str, base_branch: str = "",
+                              token: str = "") -> tuple:
+    """在交付 clone 中检出/重建目标分支，返回 `(ok, reason)`（Issue #5198）。"""
+    if not br:
+        return True, ""
+    cur = _run_git(["-C", dest, "rev-parse", "--abbrev-ref", "HEAD"],
+                   token=token, timeout=_GIT_WRITE_PROBE_TIMEOUT)
+    cur_br = ((cur.stdout or "").strip()
+              if cur is not None and cur.returncode == 0 else "")
+    if cur_br == br:
+        return True, ""
+    has = _run_git(["-C", dest, "show-ref", "--verify", "--quiet",
+                    f"refs/heads/{br}"],
+                   token=token, timeout=_GIT_WRITE_PROBE_TIMEOUT)
+    if has is not None and has.returncode == 0:
+        r = _run_git(["-C", dest, "checkout", br],
+                     token=token, timeout=_GIT_WRITE_PROBE_TIMEOUT)
+    else:
+        has_origin = _run_git(["-C", dest, "show-ref", "--verify", "--quiet",
+                               f"refs/remotes/origin/{br}"],
+                              token=token, timeout=_GIT_WRITE_PROBE_TIMEOUT)
+        if has_origin is not None and has_origin.returncode == 0:
+            r = _run_git(["-C", dest, "checkout", "-B", br, f"origin/{br}"],
+                         token=token, timeout=_GIT_WRITE_PROBE_TIMEOUT)
+        elif base_branch:
+            r = _run_git(["-C", dest, "checkout", "-B", br, f"origin/{base_branch}"],
+                         token=token, timeout=_GIT_WRITE_PROBE_TIMEOUT)
+        else:
+            r = _run_git(["-C", dest, "checkout", "-B", br],
+                         token=token, timeout=_GIT_WRITE_PROBE_TIMEOUT)
+    if r is None or r.returncode != 0:
+        err = (((r.stderr if r is not None else "") or "").strip())[:200]
+        return False, err or "unknown"
+    return True, ""
+
+
+def create_task_private_clone(repo_key: str, wt_dir: str, branch: str = "",
+                              base_branch: str = "", token: str = "",
+                              dest: str = "") -> dict:
+    """Issue #5198：只读 gitdir 场景的任务私有可写 clone 兜底（受支持交付通道）。
+
+    当 worktree 的 gitdir 无法就地迁移成可写（`.git` 位于不可改名的只读子挂载等），
+    在 worktree 同父级（工作区可写根内）建立一个任务私有 clone：
+
+    - 优先 `git clone --shared <本地 bare 基线>`（无网络、对象共享、凭据零暴露）；
+      本地基线不可用时回落到远端 `clone_url_for()` + 凭据注入；
+    - 克隆后把 `origin` 指回真实远端 URL，后续 `grape git push` 走既有凭据注入；
+    - 检出/重建目标分支（优先远端同名分支，其次 base 分支）；
+    - 落点与 `.git` 均做实写探测，不可写即 fail-closed 返回原因。
+
+    Returns:
+        ``{"ok": bool, "dir": str, "gitdir": str, "branch": str, "reason": str, "hint": str}``
+    """
+    out = {"ok": False, "dir": "", "gitdir": "", "branch": (branch or "").strip(),
+           "reason": "", "hint": ""}
+    if not wt_dir:
+        out["reason"] = "no worktree dir for delivery clone"
+        return out
+    parent = os.path.dirname(wt_dir.rstrip(os.sep)) or wt_dir
+    ok, why = probe_path_writable(parent)
+    if not ok:
+        out["reason"] = f"delivery clone parent is read-only: {why}"
+        out["hint"] = ("Task-private writable clone cannot be created because the workspace "
+                       "parent is not writable; report the read-only gitdir and stop.")
+        return out
+    dest = dest or delivery_clone_dir_for(wt_dir)
+    dot = os.path.join(dest, ".git")
+    reuse = os.path.isdir(dest) and probe_git_write(dot)[0]
+    if not reuse:
+        if os.path.isdir(dest):
+            shutil.rmtree(dest, ignore_errors=True)
+        base = ""
+        try:
+            _base = repo_base_dir(repo_key)
+            if _is_git_dir(_base):
+                base = _base
+        except Exception:  # noqa: BLE001 - 基线不可用时回落远端 clone
+            base = ""
+        if base:
+            r = _run_git(["clone", "--shared", base, dest],
+                         timeout=git_clone_timeout())
+        else:
+            try:
+                url = clone_url_for(repo_key)
+            except Exception as e:  # noqa: BLE001 - 平台卡缺失等直接判失败
+                out["reason"] = f"cannot resolve clone url: {e}"
+                return out
+            r = _run_git(["clone", url, dest], token=token, repo_key=repo_key,
+                         timeout=git_clone_timeout())
+        if r is None or r.returncode != 0:
+            err = (((r.stderr if r is not None else "git exec failed") or "").strip())[:300]
+            out["reason"] = f"task-private clone failed: {err or 'git exec failed'}"
+            shutil.rmtree(dest, ignore_errors=True)
+            return out
+    # origin 指回真实远端（本地 base clone 的 origin 是只读基线路径，不能用于 push）；
+    # 复用路径同样重设，避免沿用上一轮残留的失效 origin。失败即 fail-closed。
+    ok, why = _ensure_delivery_origin(dest, repo_key, token=token)
+    if not ok:
+        log.warning(f"repogit delivery clone: set origin url failed {repo_key}: {why}")
+        out["reason"] = f"delivery clone origin repair failed: {why}"
+        if not reuse:
+            shutil.rmtree(dest, ignore_errors=True)
+        return out
+    _br = (branch or "").strip()
+    if not _br:
+        r = _run_git(["-C", wt_dir, "rev-parse", "--abbrev-ref", "HEAD"],
+                     token=token, timeout=_GIT_WRITE_PROBE_TIMEOUT)
+        _br = ((r.stdout or "").strip() if r is not None and r.returncode == 0 else "")
+    if not _br or _br == "HEAD":
+        _br = (base_branch or "").strip()
+    ok, why = _checkout_delivery_branch(dest, _br, base_branch=base_branch, token=token)
+    if not ok:
+        out["reason"] = f"delivery clone checkout failed: {why}"
+        if not reuse:
+            shutil.rmtree(dest, ignore_errors=True)
+        return out
+    ok, why = probe_path_writable(dest)
+    if not ok:
+        out["reason"] = f"delivery clone dir not writable: {why}"
+        return out
+    ok, why = probe_git_write(dot)
+    if not ok:
+        out["reason"] = f"delivery clone git dir not writable: {why}"
+        return out
+    out.update(ok=True, dir=dest, gitdir=dot, branch=_br,
+               hint=("Write-type work can proceed in this task-private writable clone; "
+                     "its origin points at the real remote, so `grape git push` uses the "
+                     "existing credential injection."))
+    return out
 
 
 def _utc_stamp() -> str:
@@ -4892,6 +5201,9 @@ def inject_git_write_context(task: dict, env: dict, prompt: str,
             for _k in _REPO_MISMATCH_ENVS:
                 env.pop(_k, None)
             return prompt, {}
+        # Issue #5198：交付 clone 兜底信号只在本轮只读分支重新注入，先清理上一轮残留。
+        env.pop(DELIVERY_CLONE_ENV, None)
+        env.pop(DELIVERY_CLONE_REASON_ENV, None)
         num = issue_num_from((task or {}).get("issue_id") or "")
         # Issue #4353：拒绝降级（真冲突）与只读标记**互斥**——同一轮里已经判过
         # 「refuse degrade」的 (repo, issue, agent) 不再标 read-only，改为透出冲突
@@ -5039,6 +5351,40 @@ def inject_git_write_context(task: dict, env: dict, prompt: str,
             return prompt + block, status
         env["GRAPE_GIT_READONLY"] = "true"
         env["GRAPE_GIT_READONLY_REASON"] = status.get("reason") or ""
+        # Issue #5198：就地迁移失败（worktree 本身不可写）时，提供任务私有可写 clone 作为
+        # 受支持交付通道（同父级、origin 指向真实远端、凭据沿用既有注入），不再要求人工绕道。
+        _ro_branch = ""
+        try:
+            _br = _run_git(["-C", wt, "rev-parse", "--abbrev-ref", "HEAD"],
+                           token=token, timeout=_GIT_WRITE_PROBE_TIMEOUT)
+            _ro_branch = ((_br.stdout or "").strip()
+                          if _br is not None and _br.returncode == 0 else "")
+        except Exception:
+            _ro_branch = ""
+        _fb_block = ""
+        # Issue #5198 复审：detached HEAD（_ro_branch=HEAD）时兜底 clone 无分支可检出，
+        # 回退到场景工作基线（GRAPE_WORK_BRANCH），避免停在 clone 默认分支/prompt 显示 branch ?。
+        _fb_base = (env.get("GRAPE_WORK_BRANCH") or "").strip()
+        try:
+            _fb = create_task_private_clone(
+                rk, wt, branch=_ro_branch, base_branch=_fb_base, token=token)
+        except Exception as _fb_e:  # noqa: BLE001 - 兜底失败不得掩盖只读结论
+            _fb = {"ok": False, "reason": f"delivery clone exception: {_fb_e}"}
+            log.warning(f"repogit: task-private delivery clone failed {rk}: {_fb_e}")
+        if _fb.get("ok"):
+            env[DELIVERY_CLONE_ENV] = _fb.get("dir") or ""
+            env[DELIVERY_CLONE_REASON_ENV] = status.get("reason") or ""
+            status["delivery_clone"] = _fb
+            _fb_block = (
+                "\n\n[grape runtime] FALLBACK DELIVERY CLONE: a task-private writable clone "
+                f"is ready at {_fb.get('dir')} (branch {_fb.get('branch') or '?'}). Use it for "
+                "write-type work (add/commit/fetch/push -> PR); its origin points at the real "
+                "remote so `grape git push` uses the existing credential injection. "
+                f"Machine-readable: {DELIVERY_CLONE_ENV}={_fb.get('dir')}.\n")
+        elif _fb.get("reason"):
+            env[DELIVERY_CLONE_REASON_ENV] = _fb.get("reason")
+            log.warning(f"repogit: task-private delivery clone unavailable {rk}: "
+                        f"{_fb.get('reason')}")
         # Issue #4972 复审：只读分支必须复用统一降级路径文案（迁移 → 受控目录克隆 →
         # 显式 lease），不能再说「禁止 clone 到其它目录 / 只交付只读结论」——那与
         # docs/issue-4972/degradation-path.md 的受控目录克隆路径直接冲突。
@@ -5065,8 +5411,14 @@ def inject_git_write_context(task: dict, env: dict, prompt: str,
             f"{_degrade_hint} "
             "grape git config/fetch/commit/push stay unavailable until a writable git "
             "directory is available; write-type work must follow the degradation path above. "
+            "Do NOT retry git add/commit/fetch/push in this read-only worktree: every write "
+            "attempt fails with EROFS/EACCES/EPERM, and retries waste the session without "
+            "changing the "
+            "mount semantics. Issue #5492: switch to the provided writable target (delivery "
+            "clone if present) and perform git writes there exactly once. "
             "Machine-readable context: GRAPE_GIT_WRITABLE=false, GRAPE_GIT_READONLY=true.\n"
         )
+        block += _fb_block
         block += _stash_prompt_block(
             {"stash_disabled": True, "stash_reason": status.get("reason") or ""})
         block += _preset_block
