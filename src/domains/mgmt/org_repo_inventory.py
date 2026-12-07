@@ -68,19 +68,6 @@ REASON_UPSTREAM_ERROR = "UPSTREAM_ERROR"
 REASON_UNSUPPORTED_PROVIDER = "UNSUPPORTED_PROVIDER"
 REASON_MISSING_CREDENTIAL = "MISSING_CREDENTIAL"
 REASON_ORG_PERSONAL = "ORG_PERSONAL"
-
-# ---- 运行参数（评审 CS2-01：不散落魔法数字；ENV 可覆盖）----
-#: 同组织同步的进程内锁等待。正常路径先由 _INFLIGHT 短路，只有 _INFLIGHT 与锁
-#: 不同步的兜底才走到这里；等超过该值说明另一线程确实在跑，直接报 busy 比排队收益大。
-#: 数值来源：待测量（undecided: 需要同步锁竞争/慢库压测）——当前取保守初值，不作实测结论。
-ORG_REPO_INVENTORY_LOCK_TIMEOUT_SECONDS = float(
-    os.environ.get("ORG_REPO_INVENTORY_LOCK_TIMEOUT_SECONDS", "1"))
-#: 存量补全每轮最多处理的组织数（有界，避免一轮 sweep 打爆上游）。
-ORG_REPO_INVENTORY_BACKFILL_LIMIT = int(
-    os.environ.get("ORG_REPO_INVENTORY_BACKFILL_LIMIT", "3"))
-#: 存量补全只挑「超过该秒数未成功同步」的组织（与 TTL/退避同量纲）。
-ORG_REPO_INVENTORY_BACKFILL_MIN_AGE_SECONDS = int(
-    os.environ.get("ORG_REPO_INVENTORY_BACKFILL_MIN_AGE_SECONDS", "600"))
 REASON_ORG_NOT_FOUND = "ORG_NOT_FOUND"
 
 _DEFAULT_PAGE_SIZE = 100      # 上游 per_page 上限
@@ -139,6 +126,41 @@ def failure_backoff_seconds() -> int:
                     _DEFAULT_FAILURE_BACKOFF_SECONDS, low=0, high=7 * 24 * 3600)
 
 
+def _env_float(name: str, default: float, *, low: float, high: float) -> float:
+    """浮点版 ``_env_int``：非法值/空值回落默认，越界钳制——模块导入期绝不解析。"""
+    raw = str(os.environ.get(name, "") or "").strip()
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return default
+    if value < low:
+        return low
+    return min(value, high)
+
+
+def lock_timeout_seconds() -> float:
+    """同组织同步的进程内锁等待（``ORG_REPO_INVENTORY_LOCK_TIMEOUT_SECONDS``，0.1..60s）。
+
+    正常路径先由 ``_INFLIGHT`` 短路，只有它与锁不同步的兜底才走到这里；
+    等超过该值说明另一线程确实在跑，直接报 busy 比排队收益大。
+    数值来源：待测量（undecided: 同步锁竞争/慢库压测）——当前为保守初值。
+    """
+    return _env_float("ORG_REPO_INVENTORY_LOCK_TIMEOUT_SECONDS", 1.0, low=0.1, high=60.0)
+
+
+def backfill_limit() -> int:
+    """存量补全每轮最多处理的组织数（``ORG_REPO_INVENTORY_BACKFILL_LIMIT``，1..50）。"""
+    return _env_int("ORG_REPO_INVENTORY_BACKFILL_LIMIT", 3, low=1, high=50)
+
+
+def backfill_min_age_seconds() -> int:
+    """存量补全只挑超过该秒数未成功同步的组织（与 TTL/退避同量纲）。"""
+    return _env_int("ORG_REPO_INVENTORY_BACKFILL_MIN_AGE_SECONDS", 600,
+                    low=0, high=7 * 24 * 3600)
+
+
 # ---------------------------------------------------------------------------
 # 并发（进程内 per-org 互斥：懒触发/补全/供给钩子可能同时打过来）
 # ---------------------------------------------------------------------------
@@ -190,7 +212,7 @@ def _db_identity() -> tuple:
 
 
 def ensure_sync_table() -> None:
-    """懒建表（幂等）：迁移 202611280005 已建则空转；单测/新库首次可用。"""
+    """懒建表（幂等）：迁移 202612070002 已建则空转；单测/新库首次可用。"""
     key = _db_identity()
     if key in _ENSURED_DB_KEYS:
         return
@@ -617,7 +639,7 @@ def sync_org_inventory(org_id: str, *, actor_id: str = "", trigger: str = "manua
         return {**(current or _empty_state(org_id)), "cached": bool(current),
                 "busy": True, "synced": False}
     lock = _org_lock(org_id)
-    acquired = lock.acquire(timeout=ORG_REPO_INVENTORY_LOCK_TIMEOUT_SECONDS)
+    acquired = lock.acquire(timeout=lock_timeout_seconds())
     if not acquired:
         # 同进程另一个线程正持锁跑该组织（_INFLIGHT 与锁不同步时的兜底）：
         # 直接报忙，不并发打上游、不双写台账。
@@ -738,15 +760,17 @@ def maybe_sync_inventory(org_id: str, *, refresh: bool = False) -> dict:
 
 
 def backfill_org_inventories(
-    limit: int = ORG_REPO_INVENTORY_BACKFILL_LIMIT,
-    min_age_seconds: int = ORG_REPO_INVENTORY_BACKFILL_MIN_AGE_SECONDS,
+    limit: int | None = None,
+    min_age_seconds: int | None = None,
 ) -> int:
     """存量补全：为「已关联但清单缺失/过期」的团队组织各做一次同步。
 
     只在 mgmt 的 org sweep 循环里调用；有界（``limit``）+ 进程内 in-flight 互斥，
-    并发/重复调用不会放大上游调用量。
+    并发/重复调用不会放大上游调用量。默认值在调用时读环境变量（非法值回落）。
     """
-    limit = max(1, min(int(limit or 3), 50))
+    limit = max(1, min(int(limit if limit is not None else backfill_limit()), 50))
+    min_age_seconds = int(
+        min_age_seconds if min_age_seconds is not None else backfill_min_age_seconds())
     try:
         with org_db_lock:
             rows = org_db.cursor().execute(

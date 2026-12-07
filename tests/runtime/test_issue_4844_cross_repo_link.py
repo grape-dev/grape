@@ -501,7 +501,7 @@ def test_migration_adds_cross_repo_columns_idempotently(monkeypatch):
         "PRAGMA table_info(grape_t_release_guard_cross_issue_audit)").fetchall()}
     assert {"source_repo_key", "target_repo_key"} <= cols
     mig.verify_cross_repo_columns(conn=conn)
-    assert mig.MIGRATION["version"] == "202611260020"
+    assert mig.MIGRATION["version"] == "202612070003"
     assert mig.MIGRATION["domains"] == ("runtime",)
 
 

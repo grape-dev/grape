@@ -428,7 +428,7 @@ def _audit_cross_issue(*, session_key: str, task_issue: int, target_issue: int,
     审计是「谁在何时跨单写入」的追溯依据，但它不是写入的前置条件——落库失败只降级
     为 WARNING（INFO 允许行已先行打出），绝不因审计表不可用而阻断已获准的写入。
 
-    Issue #4844：追加 `source_repo_key` / `target_repo_key` 两列（迁移 202611260020）。
+    Issue #4844：追加 `source_repo_key` / `target_repo_key` 两列（迁移 202612070003）。
     存量库尚未迁移时整行插入会因缺列失败——此处退回旧列插入并按 WARNING 留痕，
     跨单放行语义不因审计表形态变化而中断。
     """

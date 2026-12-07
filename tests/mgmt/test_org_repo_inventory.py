@@ -496,7 +496,7 @@ def test_sync_table_ddl_survives_mysql_key_length():
     """台账表 DDL 必须能通过 MySQL 翻译：TEXT 主键未改写会在 MySQL 8 报 1170。
 
     本表曾以 ``org_id TEXT NOT NULL PRIMARY KEY`` 建表，旧 ``_COL_TEXT_PK_RE`` 只认
-    ``TEXT PRIMARY KEY``，翻译层原样放行 → 迁移 202611280005 建表失败、每次启动重试。
+    ``TEXT PRIMARY KEY``，翻译层原样放行 → 迁移 202612070002 建表失败、每次启动重试。
     """
     from src.domains.mgmt.schema_ddl import _ORG_REPO_SYNC_DDL
     from src.kernel import mysql_compat as mc
@@ -505,3 +505,40 @@ def test_sync_table_ddl_survives_mysql_key_length():
     org_line = next(l for l in out.splitlines() if "org_id" in l)
     assert "VARCHAR(191)" in org_line, org_line
     assert "TEXT NOT NULL PRIMARY KEY" not in out, out
+
+
+def test_run_parameters_are_runtime_env_with_fallback(monkeypatch):
+    """运行参数必须运行时读 env 且非法值回落：不得在 import 期硬解析。
+
+    评审 N1 实测反例：``ORG_REPO_INVENTORY_BACKFILL_LIMIT=abc`` 曾在 import 期抛
+    ValueError，使整个 mgmt 模块不可导入；且常量快照与同文件 ``_env_int`` 的
+    「运行时读取、非法回落」口径相反。
+    """
+    import importlib
+
+    from src.domains.mgmt import org_repo_inventory as inv
+
+    monkeypatch.setenv("ORG_REPO_INVENTORY_BACKFILL_LIMIT", "abc")
+    monkeypatch.setenv("ORG_REPO_INVENTORY_LOCK_TIMEOUT_SECONDS", "not-a-float")
+    importlib.reload(inv)  # 非法值下模块必须仍可导入
+
+    assert inv.backfill_limit() == 3
+    assert inv.lock_timeout_seconds() == 1.0
+
+    monkeypatch.setenv("ORG_REPO_INVENTORY_BACKFILL_LIMIT", "999")   # 越界钳制
+    assert inv.backfill_limit() == 50
+
+    monkeypatch.setenv("ORG_REPO_INVENTORY_BACKFILL_LIMIT", "7")     # 运行时改值即时生效
+    monkeypatch.setenv("ORG_REPO_INVENTORY_LOCK_TIMEOUT_SECONDS", "2.5")
+    assert inv.backfill_limit() == 7
+    assert inv.lock_timeout_seconds() == 2.5
+
+
+def test_provision_sync_delay_falls_back_on_invalid_env(monkeypatch):
+    """org_provision 的同步延迟同样运行时读取、非法值回落（评审 N1 同族）。"""
+    from src.domains.mgmt import org_provision
+
+    monkeypatch.setenv("ORG_PROVISION_INVENTORY_SYNC_DELAY_SECONDS", "oops")
+    assert org_provision._inventory_sync_delay_seconds() == 2.0
+    monkeypatch.setenv("ORG_PROVISION_INVENTORY_SYNC_DELAY_SECONDS", "0.5")
+    assert org_provision._inventory_sync_delay_seconds() == 0.5

@@ -1,4 +1,4 @@
-"""跨单审计表补 source/target repo_key 两列（迁移 202611260020）。
+"""跨单审计表补 source/target repo_key 两列（迁移 202612070003）。
 
 Issue #4844：跨仓归并/转交时源仓任务会话需要能在**目标仓既有 Issue** 上留痕。放行依据
 之一是审计可追溯——`grape_t_release_guard_cross_issue_audit` 原有 `repo_key` 只记目标仓，
@@ -81,12 +81,12 @@ def verify_cross_repo_columns(conn=None) -> None:
     missing = [col for col, _ddl in COLUMNS if col not in cols]
     if missing:
         raise RuntimeError(
-            f"202611260020 post_check 未收敛：{TABLE} 缺列 {missing}（不盖章，下次启动重试）")
-    log.info(f"202611260020 post_check 通过：{TABLE} source/target repo_key 两列在位")
+            f"202612070003 post_check 未收敛：{TABLE} 缺列 {missing}（不盖章，下次启动重试）")
+    log.info(f"202612070003 post_check 通过：{TABLE} source/target repo_key 两列在位")
 
 
 MIGRATION = {
-    "version": "202611260020",
+    "version": "202612070003",
     "name": "release-guard-audit-cross-repo-columns",
     "kind": "safe",
     "fn": add_cross_repo_columns,

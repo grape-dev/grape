@@ -11611,19 +11611,20 @@ def _fn_normalize_org_scene_node_names() -> None:
     if _changed:
         log.info(f"Normalized node labels in {_changed} org scene(s)")
         _audit_ops_event("normalize_org_scene_node_names", {
-            "migration": "202611260019",
+            "migration": "202611260011",
             "changed": _changed,
         })
 
 
-# Issue #4844 取号核对时发现：本迁移原取 202611260011，与 2026-11-25 已登记的
-# takeover-lease-generation-columns 同号（同号异名 → 台账判「已执行」永久跳过，
-# normalize 永不执行）。顺延到 202611260019：013 被 takeover 租约列占用、012 被
-# #4362 agent-run-columns 占用、020 被本批 release-guard 跨仓审计列占用。
-# 审计事件里的版本串必须与本处登记号同值（019），否则 incident triage 指错迁移。
+# Issue #4844 取号核对：本迁移登记号 202611260011 在 dev/main 未被占用 ——
+# 2026-11-25 的已发布快照里 202611260011 就是本迁移（normalize-org-scene-node-labels）。
+# 曾误判「011 与 takeover 同号」而顺延到 019：实际 takeover-lease-generation-columns
+# 是 013、agent-run-columns 是 012、release-guard 跨仓审计列用 020。改号会让已发布
+# 迁移从注册表消失（各环境已盖章，不可逆），发版守卫恒红，故保持 011。
+# 审计事件里的版本串必须与本处登记号同值（011），否则 incident triage 指错迁移。
 # fn 幂等，重跑只做归一。
 register_migration(
-    version="202611260019",
+    version="202611260011",
     name="normalize-org-scene-node-labels",
     kind="safe",
     fn=_fn_normalize_org_scene_node_names,
@@ -13969,8 +13970,9 @@ register_migration(
 
 # ===== Issue #4844：跨单审计表补 source/target repo_key（跨仓归并/转交留痕）=====
 # 跨仓放行必须可追溯「源仓 → 目标仓」；旧表只有 repo_key（目标仓）一个仓库维度。
-# 版本号 202611260020：012 已被 #4362 agent-run-columns 占用、013 为 takeover 租约列，
-# 取号时按 #3759 口径顺延到未被占用的 020。本函数的版本号是唯一事实源——模块内
+# 版本号 202612070003：新迁移号必须大于已发布最大号（基线快照 202612060001），否则
+# tests/arch/test_migration_version_integrity.py 判「与历史区间重叠」；原拟 202611260020
+# 落在历史号段内，已按门禁要求改用新号段。本函数的版本号是唯一事实源——模块内
 # `MIGRATION["version"]`、post_check 与日志文案必须与此处同值（同名异号会让台账判
 # 「已执行」而永久跳过 DDL，登记守卫见 tests/api/test_migration_track_guard.py）。
 from src.domains.runtime.migrations.release_guard_cross_repo_columns import (  # noqa: E402
@@ -13979,7 +13981,7 @@ from src.domains.runtime.migrations.release_guard_cross_repo_columns import (  #
 )
 
 register_migration(
-    version="202611260020",
+    version="202612070003",
     name="release-guard-audit-cross-repo-columns",
     kind="safe",
     domains=("runtime",),
@@ -14487,12 +14489,12 @@ register_migration(
     domains=("runtime",),
     fn=_fn_create_pr_issue_auto_close_table,
     post_check=_postcheck_create_pr_issue_auto_close_table,)
-# ===== Issue #5231：组织仓库清单枚举同步台账表（202611280005）=====
+# ===== Issue #5231：组织仓库清单枚举同步台账表（202612070002）=====
 # 组织关联后需按分页枚举组织命名空间下全部仓库并落 org_repo_map，同步状态
 # （拉取数/截断/失败原因/同步时间）要有落点，否则工作台只能给无原因空列表。
-# 版本号 202611280005：基线 arch-weekly-11-yaw @ 619790beba 已占 202611280001~0003
-# （beta-apply-email / event-action-filter-backfill / a2a-dispatch-fingerprint），
-# 202611280004 为 #4913 run-id-registry-table，故顺延到 005。取号前已 git ls-remote
+# 版本号 202612070002：新迁移号必须大于已发布最大号（基线快照 202612060001）；
+# 原拟 202611280005 落在历史区间（与 202611280001~0004 号段重叠），已改用新号段。
+# 取号前已 git ls-remote
 # + grep 核对；同号会被台账判「已执行」而永久跳过 DDL。模块内 docstring/日志/post_check
 # 的版本串必须与本处登记同值（tests/api/test_migration_track_guard.py 静态对账）。
 # 建表 DDL 住属主域 mgmt/schema_ddl.py，这里只做登记接线。
@@ -14501,7 +14503,7 @@ from src.domains.mgmt.migrations.org_repo_sync_table import (  # noqa: E402
     verify_org_repo_sync_table as _postcheck_org_repo_sync_table,
 )
 register_migration(
-    version="202611280005",
+    version="202612070002",
     name="create-org-repo-sync-table",
     kind="safe",
     domains=("mgmt",),
