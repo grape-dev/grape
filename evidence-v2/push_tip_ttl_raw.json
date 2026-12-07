@@ -1,0 +1,11 @@
+{
+  "samples": 100,
+  "visible_count": 100,
+  "invisible_count": 0,
+  "latency_ms_min": 2.786,
+  "latency_ms_p50": 2.884,
+  "latency_ms_p95": 3.079,
+  "latency_ms_max": 3.345,
+  "single_lsremote_query_ms_p95": 3.079,
+  "environment": "local filesystem git (bare+clone), serial push then immediate ls-remote poll"
+}

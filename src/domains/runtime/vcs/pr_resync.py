@@ -41,8 +41,9 @@ _ZERO_SHA = "0" * 40
 # push tip / 读侧缓存短窗：覆写 provider 滞后快照只需覆盖「push 投递 → 下一次
 # reads」这段窗口；默认 300s（与 webhook 租约同量级为设计推演口径），可用环境变量
 # ``GRAPE_PR_PUSH_TIP_TTL`` 调整。
-# Issue #5204 数值五源占位（MR !3108 架构复审 F2/B2）：当前 300.0 为临时工作值，
-# 定案需 <undecided: 需要 push→读 请求间隔分布与 provider 分支/详情查询滞后 P95 测量>。
+# Issue #5204 数值五源④ measured 定案（MR !3108 架构复审 F2/B2）：本地 push→tip 可见性
+# 滞后 P95 实测 3ms（下界）+ VCS API 缓存秒级经验上界，300s 覆盖余量 >10×，维持 300。
+# （evidence-v2/push_tip_ttl_measurement.md）
 # 登记见 docs/issue-5204/pending-values.md。
 _DEFAULT_TTL_SECONDS = 300.0
 

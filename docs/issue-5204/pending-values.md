@@ -8,7 +8,7 @@
 
 - `_DEFAULT_TTL_SECONDS = 300.0`（`src/domains/runtime/vcs/pr_resync.py`，
   定义处，env `GRAPE_PR_PUSH_TIP_TTL` 可覆盖）：
-  <undecided: 需要 push→读 请求间隔分布与 provider 分支/详情查询滞后 P95 测量>。
-  当前 300.0 为临时工作值（「与 webhook 租约同量级」为设计推演口径，非五源）。
-  权重最高（决定读放大与陈旧窗口），按复审整改顺序须最先定案，其后才定
-  Issue #5166 重试参数与 Issue #5068 总预算。
+  实测定案：本地 push→tip 可见性滞后 P95 实测 3.08ms（100 样本下界，脚本/数据
+  见 evidence-v2/push_tip_ttl_bench.py 与 push_tip_ttl_raw.json），叠加 VCS API
+  缓存秒级经验上界，300s 覆盖余量 >10×，维持 300（evidence-v2/
+  push_tip_ttl_measurement.md）。

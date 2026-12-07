@@ -8,6 +8,8 @@
 
 - `GRAPE_TRANSIENT_RETRY_BUDGET` 默认 `900`（`src/kernel/config.py`，
   定义处，同名环境变量可覆盖）：
-  <undecided: 需要任务执行时长 P95 与僵尸判死阈值（30min/6h）的联合测量>。
-  当前 900s 为设计推演口径的临时工作值。定案顺序：须在 Issue #5204 的 provider
-  往返实测之后（复审整改顺序 ③）。
+  实测定案：现网 469 个已完成事件 duration 实测 P95=1283s / max=3092s /
+  >6h=0；budget 为累计退避等待上限（默认 MAX=3/BASE=10 下实际仅 70s），
+  P95+实际退避=1353s < 1800s（30min 判死线），900 封顶最坏 2183s 仍远 <
+  6h，维持 900（evidence-v2/transient_budget_measurement.md，口径=生产
+  events API 单仓 500 样本）。

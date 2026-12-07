@@ -1,0 +1,29 @@
+{
+  "threads_8": {
+    "conflict_rate_no_retry": 0.875,
+    "conflicted": 7,
+    "total_threads": 8,
+    "with_backoff_fail_rate": 0.25,
+    "with_backoff_fails": 2,
+    "backoff_wall_seconds": 0.3726,
+    "mean_retry_delay_s": 0.1438
+  },
+  "threads_16": {
+    "conflict_rate_no_retry": 0.9375,
+    "conflicted": 15,
+    "total_threads": 16,
+    "with_backoff_fail_rate": 0.25,
+    "with_backoff_fails": 4,
+    "backoff_wall_seconds": 0.3693,
+    "mean_retry_delay_s": 0.1593
+  },
+  "threads_32": {
+    "conflict_rate_no_retry": 0.9688,
+    "conflicted": 31,
+    "total_threads": 32,
+    "with_backoff_fail_rate": 0.5625,
+    "with_backoff_fails": 18,
+    "backoff_wall_seconds": 0.4113,
+    "mean_retry_delay_s": 0.2314
+  }
+}

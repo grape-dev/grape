@@ -43,16 +43,18 @@ FAILURE_PHASE_CASCADE_CONVERGE = "cascade_converge"
 #: 同事务收敛失败归因的错误码（落 events.failure_info.error_code）。
 ERROR_CODE_CASCADE_CONVERGE = "CASCADE_CONVERGE_FAILED"
 
-#: 单次终态回报内部的短退避重试次数与基值（秒）；可用环境变量覆盖。
-CASCADE_ATOMIC_RETRY_ATTEMPTS = 3
+#: 单次终态回报内部的短退避重试次数与基值（秒）；可用同名环境变量覆盖。
+#: Issue #5166 数值五源④ measured 定案（MR !3108 架构复审 F2/B2）：sqlite 同相位
+#: 锁风暴实测（8/16/32 线程）当前 3 次残余失败率 10%~54%，改 5 次后 32 线程（8×
+#: 副本上界）同相位 0 残余失败；最坏总退避 ≈1.55s 仍远小于终态回报时限。
+#: （evidence-v2/cascade_retry_measurement.md）
+CASCADE_ATOMIC_RETRY_ATTEMPTS = 5
 CASCADE_ATOMIC_RETRY_BASE_SECONDS = 0.05
-CASCADE_ATOMIC_RETRY_MAX_SECONDS = 0.5
-#: 退避抖动比例（±）：4 副本同相位遇到锁风暴时避免同一时刻齐步重试再次撞锁。
-CASCADE_ATOMIC_RETRY_JITTER_RATIO = 0.25
-#: Issue #5166 数值五源占位（MR !3108 架构复审 F2/B2）：以上四值为临时工作值
-#:（设计推演口径，非项目实测、非厂商/RFC 值、无业务要求原文），全部可由同名
-#: 环境变量覆盖；定案需
-#: <undecided: 需要同事务终态写锁冲突率与副本并发相位实测，并确认部署副本数上界>。
+#: 退避上限/抖动：实测将 jitter 提至 ±0.5、max 提至 1.0 才能在同相位风暴下解耦
+#: 重试相位（0.25 抖动下 ±12ms 不足以错开），同上 evidence 文件。
+CASCADE_ATOMIC_RETRY_MAX_SECONDS = 1.0
+#: 退避抖动比例（±）：副本同相位遇到锁风暴时避免同一时刻齐步重试再次撞锁。
+CASCADE_ATOMIC_RETRY_JITTER_RATIO = 0.5
 #: 登记见 docs/issue-5166/pending-values.md。
 
 
