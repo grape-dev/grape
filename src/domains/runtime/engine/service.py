@@ -5174,6 +5174,58 @@ def _reset_cascade_failure_backoff() -> None:
         _DIALECT_GUARD_WARNED.clear()
 
 
+def _event_needs_convergence(cursor, event_seq) -> bool:
+    """事件是否仍需终态收敛（Issue #5166 单一判据，两个收敛入口共用）。
+
+    缺失或已终态 → ``False``（无需/无法再收敛，属幂等 noop 而非写失败）；
+    其余状态（pending/running/dispatched，以及 skipped/takeover 等未终态边界态）
+    → ``True``（仍需收敛，保守重试而不是按活跃集白名单漏判）。
+    读取失败 → ``True``（宁可重试，不把未知状态当成已收敛）。
+    """
+    try:
+        row = cursor.execute("SELECT status FROM events WHERE seq=?",
+                             (event_seq,)).fetchone()
+        if not row:
+            return False
+        return (row[0] or "") not in _TERMINAL_STATUSES
+    except Exception:  # noqa: BLE001 - 读不出来按未收敛处理（保守重试）
+        return True
+
+
+def _persist_cascade_failure_phase(cursor, event_seq, *, reason: str = "") -> bool:
+    """把同事务收敛未完成阶段写入 events.failure_info（Issue #5166 AC4）。
+
+    重试耗尽后任务终态仍需提交（否则 worker 回报整体丢失、最终被超时判死），
+    但必须让 sweeper / 看板能区分「级联写失败」与「原始回报丢失」：这里落
+    ``phase=cascade_converge`` 与机器可读 ``error_code``，后续收敛路径保留该阶段。
+    """
+    try:
+        from src.api.event_store import _events_column_exists
+        if not _events_column_exists(cursor, "failure_info"):
+            return False
+        from src.domains.runtime.agents.failure_info import (
+            build_failure_info, failure_info_json, parse_failure_info)
+        row = cursor.execute("SELECT failure_info FROM events WHERE seq=?",
+                             (event_seq,)).fetchone()
+        _prev = parse_failure_info(row[0] if row else None)
+        _info = build_failure_info(
+            error_type="CascadeConvergeError",
+            phase=_cascade.FAILURE_PHASE_CASCADE_CONVERGE,
+            message=(reason or "task terminal committed but event terminal cascade failed"),
+            exit_code=_prev.get("exit_code"),
+            error_code=_cascade.ERROR_CODE_CASCADE_CONVERGE)
+        # 保留既有终态三元组，避免归因写入抹掉 finish_reason/terminal/stalled。
+        for _key in ("finish_reason", "terminal", "stalled"):
+            if _key in _prev:
+                _info[_key] = _prev[_key]
+        cursor.execute("UPDATE events SET failure_info=? WHERE seq=?",
+                       (failure_info_json(_info), event_seq))
+        return True
+    except Exception as _e:  # noqa: BLE001 - 归因写入失败不得拆掉终态提交
+        log.warning(f"_persist_cascade_failure_phase: failed for seq={event_seq}: {_e}")
+        return False
+
+
 class CascadeSqlArityError(RuntimeError):
     """终态 SQL 的占位符数与实参数不一致（Issue #4350）。
 
@@ -5401,6 +5453,22 @@ def _cascade_event_terminal_impl(cursor, event_seq: int, status: str, exit_code:
                 # 交由 failure_info_for_cascade 按 exit_code/result 推断阶段。
                 _phase_hint = ("" if _explicit_reason == FINISH_FAILED
                                else _explicit_reason) or failure_phase
+                # Issue #5166：上游同事务收敛耗尽时已把 phase=cascade_converge 写入
+                # failure_info；后续 sweeper 收敛必须保留该阶段，不得退化成笼统的
+                # 「原始回报丢失」归因（AC4：failure_phase 精确可读）。
+                if not _phase_hint:
+                    try:
+                        from src.domains.runtime.agents.failure_info import (
+                            parse_failure_info)
+                        _pf_row = cursor.execute(
+                            "SELECT failure_info FROM events WHERE seq=?",
+                            (event_seq,)).fetchone()
+                        _prev_phase = parse_failure_info(
+                            _pf_row[0] if _pf_row else None).get("phase", "")
+                        if _prev_phase == _cascade.FAILURE_PHASE_CASCADE_CONVERGE:
+                            _phase_hint = _prev_phase
+                    except Exception:  # noqa: BLE001 - 归因补读失败不阻断收敛
+                        pass
                 _pre_fi = None
                 if _explicit_reason or _phase_hint:
                     _pre_fi = {}
@@ -5712,36 +5780,79 @@ def converge_event_to_task(task_id: str) -> dict:
     if _task_status not in TASK_TERMINAL_STATUSES:
         return {"status": "task_not_terminal", "task_id": task_id,
                 "task_status": _task_status, "event_seq": _seq}
-    with db_lock:
-        c = _rt_db.cursor()
-        c.execute("SELECT status FROM events WHERE seq=?", (_seq,))
-        row = c.fetchone()
-        before = row[0] if row else "(missing)"
-        # Issue #4902 复审：补偿收敛与 update_task_status 同口径——按任务
-        # errors/result 推导终态归因，显式 finish_reason/stalled 传入级联落库，
-        # 避免 completed + EROFS/timeout 在收敛路径再次回落 completed。
-        from src.domains.runtime.engine.finish_reason import terminal_fields
-        _terms = terminal_fields(
-            status=_task_status, exit_code=task.get("exit_code"),
-            errors=task.get("errors"), result=task.get("result_text") or "",
-            task_status=_task_status)
-        converged = _cascade_event_terminal(
-            c, _seq, _task_status, exit_code=task.get("exit_code"),
-            triggered_by=_cascade.TRIGGER_CONVERGE_EVENT,
-            task_result_text=task.get("result_text") or "",
-            task_id=task_id,
-            finish_reason=_terms["finish_reason"],
-            stalled=_terms["stalled"])
-        db.commit()
-        # 回读真实事件终态与归因字段（老库缺列时降级为 before，不阻断补偿主流程）
-        try:
-            _after_row = c.execute(
-                "SELECT status, cascade_reason, report_missing, triggered_by, "
-                "cascade_task_status, cascade_prev_event_status FROM events WHERE seq=?",
-                (_seq,)).fetchone()
-        except Exception as _re:
-            log.warning(f"converge_event_to_task: attribution readback failed seq={_seq}: {_re}")
-            _after_row = None
+    # Issue #5166：收敛写失败即回滚本次事件写并短退避重试；已终态事件幂等 noop，
+    # 重试耗尽把 cascade_converge 阶段写入 failure_info 供 sweeper 精确归因。
+    _attempts = _cascade.atomic_retry_attempts()
+    before = ""
+    converged = False
+    _after_row = None
+    _retry_exhausted = False
+    for _attempt in range(1, _attempts + 1):
+        _final_attempt = _attempt >= _attempts
+        _rollback = False
+        with db_lock:
+            c = _rt_db.cursor()
+            c.execute("SELECT status FROM events WHERE seq=?", (_seq,))
+            row = c.fetchone()
+            _cur_before = row[0] if row else "(missing)"
+            if not before:
+                before = _cur_before
+            # Issue #3877 幂等语义：已终态事件重复触发 → noop（不重写、不投递副作用）。
+            if row and (_cur_before or "") in _TERMINAL_STATUSES:
+                converged = False
+                try:
+                    _after_row = c.execute(
+                        "SELECT status, cascade_reason, report_missing, triggered_by, "
+                        "cascade_task_status, cascade_prev_event_status FROM events WHERE seq=?",
+                        (_seq,)).fetchone()
+                except Exception:  # noqa: BLE001 - 回读失败不阻断幂等结果
+                    _after_row = None
+                break
+            # Issue #4902 复审：补偿收敛与 update_task_status 同口径——按任务
+            # errors/result 推导终态归因，显式 finish_reason/stalled 传入级联落库，
+            # 避免 completed + EROFS/timeout 在收敛路径再次回落 completed。
+            from src.domains.runtime.engine.finish_reason import terminal_fields
+            _terms = terminal_fields(
+                status=_task_status, exit_code=task.get("exit_code"),
+                errors=task.get("errors"), result=task.get("result_text") or "",
+                task_status=_task_status)
+            converged = bool(_cascade_event_terminal(
+                c, _seq, _task_status, exit_code=task.get("exit_code"),
+                triggered_by=_cascade.TRIGGER_CONVERGE_EVENT,
+                task_result_text=task.get("result_text") or "",
+                task_id=task_id,
+                finish_reason=_terms["finish_reason"],
+                stalled=_terms["stalled"],
+                ignore_backoff=True))
+            if _event_needs_convergence(c, _seq):
+                if _final_attempt:
+                    if not _persist_cascade_failure_phase(
+                            c, _seq,
+                            reason=(f"task={task_id} terminal={_task_status} but event "
+                                    f"terminal cascade failed after {_attempts} attempts")):
+                        log.warning(f"converge_event_to_task: failure_phase attribution "
+                                    f"not persisted for seq={_seq}")
+                    _retry_exhausted = True
+                else:
+                    _rollback = True
+            if _rollback:
+                db.rollback()
+            else:
+                db.commit()
+                try:
+                    _after_row = c.execute(
+                        "SELECT status, cascade_reason, report_missing, triggered_by, "
+                        "cascade_task_status, cascade_prev_event_status FROM events WHERE seq=?",
+                        (_seq,)).fetchone()
+                except Exception as _re:
+                    log.warning(f"converge_event_to_task: attribution readback failed seq={_seq}: {_re}")
+                    _after_row = None
+                break
+        if _attempt < _attempts:
+            _delay = _cascade.atomic_retry_delay(_attempt)
+            log.warning(f"converge_event_to_task: seq={_seq} cascade not converged "
+                        f"(attempt {_attempt}/{_attempts}), rolled back, retry in {_delay:.2f}s")
+            time.sleep(_delay)
     _after = (_after_row[0] if _after_row else before)
     # Issue #1667：直接 SQL 收敛终态后补挂排队 drain（旁路兜底）
     if converged:
@@ -5750,7 +5861,12 @@ def converge_event_to_task(task_id: str) -> dict:
             _drain_a2a_queue_after_terminal(_seq)
         except Exception as _qe:
             log.warning(f"converge_event_to_task: a2a queue drain failed: {_qe}")
-    return {"status": "converged" if converged else "noop",
+    _status_out = "failed" if _retry_exhausted else ("converged" if converged else "noop")
+    if _retry_exhausted:
+        log.error(f"converge_event_to_task: cascade retries exhausted for seq={_seq} "
+                  f"task={task_id}; failure_phase="
+                  f"{_cascade.FAILURE_PHASE_CASCADE_CONVERGE}")
+    return {"status": _status_out,
             "task_id": task_id, "task_status": _task_status, "event_seq": _seq,
             "event_status_before": before,
             "event_status_after": _after,
@@ -5940,140 +6056,188 @@ def update_task_status(task_id, status, **kw):
             log.warning(f"update_task_status: big fields write failed, terminal still "
                         f"committed; pending backfill for task {task_id}")
     # ③ 终态/小字段 + 级联（短临界区；重新判定，并发终态赢家先行则短路）。
-    with lock_owner(f"update_task_status:{task_id}"), db_lock:
-        c = _rt_db.cursor()
-        c.execute("SELECT status, runtime_id, started_at FROM agent_tasks WHERE id=?", (task_id,))
-        row = c.fetchone()
-        if not row:
-            return
-        if row[0] in TASK_TERMINAL_STATUSES:
-            return
-        sets = ["status=?"]
-        params = [status]
-        # [ghost-running] running 是「已开始执行」的唯一语义载体：任何写 running 的路径
-        # 都必须在同一事务里落下 started_at，否则该行可能既无引擎归属（重派已把
-        # runtime_id 复位为 0）又没有计时起点 → 无进展巡检（_sweep_no_progress_tasks）
-        # 按 started_at 判据会直接跳过，任务永久停在 running 且占死同 Issue 串行位。
-        # 兜底口径：调用方没显式给 started_at 且现值也为空时，由服务端补写当前时刻。
-        _status_norm = str(status or "").strip().lower()
-        if _status_norm == "running" and not str(kw.get("started_at") or "").strip():
-            if not str(row[2] or "").strip():
-                sets.append("started_at=?")
-                params.append(datetime.now(timezone.utc).isoformat())
-        if status in TASK_TERMINAL_STATUSES:
-            # 终态才写 completed_at；非终态（running 等）不动它，
-            # 否则运行中任务带 completed_at 脏值（2026-08-19 修复：task_start 曾把
-            # running 任务写成 completed_at=启动时刻，干扰终态判断/展示）。
-            sets.append("completed_at=?")
-            params.append(kw.get("completed_at") or datetime.now(timezone.utc).isoformat())
-        for col in _TASK_STATUS_SMALL_COLS:
-            if col in kw:
-                sets.append(f"{col}=?")
-                params.append(kw[col])
-        _where = "id=?"
-        _where_params = [task_id]
-        if _expect_started_at is not None:
-            _where += " AND started_at=?"
-            _where_params.append(_expect_started_at)
-        elif _expect_started_at_is_null:
-            # [ghost-running] 乐观条件支持「当前仍无开始时间」语义：幽灵态任务的
-            # started_at 为空，`started_at=?` 传 None 在 SQL 里恒假（= NULL），
-            # 无法命中，必须显式走 IS NULL 分支。
-            _where += " AND (started_at IS NULL OR started_at='')"
-        c.execute(f"UPDATE agent_tasks SET {', '.join(sets)} WHERE {_where}",
-                  params + _where_params)
-        # [ghost-running] IS NULL 分支必须配同样的 rowcount 门：stage① 读到的「无开始
-        # 时间」在 ② 段锁外写大字段期间可能已被 recover_orphans / reap_stale_runtimes /
-        # requeue_task 复位并重新 claim（新 started_at）。此时 stage③ 命中 0 行，若继续
-        # 往下走就会扣新执行的 busy_slot、结算 session、把事件级联成 failed、吊销新执行
-        # 的 session token——与 #3741 用 rowcount 门防住的「旧执行收口打穿新执行」同类。
-        if ((_expect_started_at is not None or _expect_started_at_is_null)
-                and (getattr(c, "rowcount", -1) or 0) == 0):
-            log.info(f"update_task_status: optimistic started_at guard missed for task "
-                     f"{task_id} (execution superseded), skip terminal write")
-            return
-        # 方案 E：任务真正开始执行（running）→ 事件 pending→running（与 claim 认领语义一致）
-        if status == "running":
-            try:
-                c.execute("SELECT event_seq FROM agent_tasks WHERE id=?", (task_id,))
-                _evt_seq = c.fetchone()
-                if _evt_seq and _evt_seq[0]:
-                    c.execute(
-                        "UPDATE events SET status='running', completed_at='' "
-                        "WHERE seq=? AND status IN ('pending','running')",
-                        (_evt_seq[0],))
-            except Exception as _e:
-                log.warning(f"update_task_status: sync event running failed for task {task_id}: {_e}")
-        # 槽位释放（agent-cluster-design.md §4.2.1）：非终态 → 终态（含 timeout_failed），且任务已绑定引擎 → busy_slots-1
-        if status in TASK_TERMINAL_STATUSES and row[1] and row[1] > 0:
-            release_busy_slot(row[1], cursor=c)
-            # Issue #5400：槽位释放 → 唤醒 created_at 最早的停放排队任务（≤60s 内可被
-            # 下一次认领轮询拿到）。只在云引擎 + 有停放任务时落库，其余 no-op。
-            try:
-                from src.domains.runtime.engine import sandbox_queue as _sq_wake
-                _woken = _sq_wake.wake_earliest_queued(c, int(row[1]))
-                if _woken:
-                    log.info(f"update_task_status: terminal release on runtime={row[1]}, "
-                             f"woke earliest queued task {_woken} (Issue #5400)")
-            except Exception as _we:
-                log.warning(f"update_task_status: wake earliest queued failed for "
-                            f"runtime {row[1]}: {_we}")
-        # Issue #4346（复审 Critical）：终态是「认领收口」的唯一必经点——任何终态
-        # （completed / failed / cancelled / timeout_failed）都必须结算 session 半开
-        # 占位。旧实现只在 completed（note_session_success）与 session 类失败
-        # （_write_failure）复位，取消 / exit!=0 业务失败 / 超时判死全漏 → 占位恒为 1
-        # 而 session_circuit_until 已过期 → 引擎被永久挡在认领闸门外（看板却显示
-        # 未熔断）。同事务内收口，与任务终态原子提交。
-        if status in TASK_TERMINAL_STATUSES and row[1] and row[1] > 0:
-            try:
-                from src.domains.runtime.engine import session_guard as _sg_out
-                _sg_out.note_claim_outcome(c, int(row[1]), status=status)
-            except Exception as _sge:
-                log.debug(f"update_task_status: session claim outcome hook failed "
-                          f"for task {task_id}: {_sge}")
-        # Issue #587：任务终态 → 事件级联收敛（事务内兜底）。
-        # cancel_task / 直接判死路径（pool unreachable 等）此前只写 agent_tasks 不回写 events，
-        # 事件长期 running → A2A 去重无限期阻断同角色新交接。complete_task/fail_task 的
-        # 详写终态路径（update_event_complete 先行）在此为 no-op（事件已终态）。
-        # Issue #1938：触发集合扩到全部 TASK_TERMINAL_STATUSES（含 timeout_failed）。此前只覆盖
-        # completed/failed/cancelled，超时失败任务的事件永远停活跃态，只能靠 event_active_guard
-        # TTL 兜底；补偿结论按 cascade.py 的终态映射落库（timeout_failed → failed + 非零 exit_code）。
+    # Issue #5166：任务终态写与事件终态收敛必须同事务——事件未收敛即整事务回滚并
+    # 短退避重试，杜绝「任务已终态、事件仍 running」中间态被 sweeper 合成补偿终态；
+    # 重试耗尽才提交任务终态并写 failure_phase=cascade_converge 精确归因。
+    _cascade_attempts = _cascade.atomic_retry_attempts()
+    _cascaded_seq = 0
+    _cascade_retry_exhausted = False
+    row = None
+    for _attempt in range(1, _cascade_attempts + 1):
+        _final_attempt = _attempt >= _cascade_attempts
+        _rollback = False
         _cascaded_seq = 0
-        if status in TASK_TERMINAL_STATUSES:
-            try:
-                _evt_row = c.execute("SELECT event_seq FROM agent_tasks WHERE id=?",
-                                     (task_id,)).fetchone()
-                if _evt_row and _evt_row[0]:
-                    # Issue #4902：终态语义单一来源——由本次写入的
-                    # status/exit_code/errors/result 推导，随失败归因落库。
-                    from src.domains.runtime.engine.finish_reason import (
-                        terminal_fields,
-                    )
-                    # Issue #4902 复审：failure_phase 必须真正参与推导（scheduler
-                    # _finalize_no_progress 传 phase=stalled），否则只是误导参数。
-                    _phase = str(kw.get("failure_phase") or "").strip()
-                    _phase_info = {"phase": _phase} if _phase else None
-                    _terms = terminal_fields(
-                        status=status, exit_code=kw.get("exit_code"),
-                        errors=kw.get("errors"), result=kw.get("result_text"),
-                        failure_info=_phase_info,
-                        task_status=status, stalled=kw.get("stalled"))
-                    if _cascade_event_terminal(c, _evt_row[0], status,
-                                               exit_code=kw.get("exit_code"),
-                                               triggered_by=_cascade_trigger,
-                                               task_status=status,
-                                               task_result_text=kw.get("result_text"),
-                                               task_id=task_id,
-                                               failure_phase=kw.get("failure_phase", ""),
-                                               finish_reason=_terms["finish_reason"],
-                                               stalled=_terms["stalled"]):
-                        _cascaded_seq = _evt_row[0]
-                        log.info(f"update_task_status: cascaded event {_evt_row[0]} -> "
-                                 f"{status} for task {task_id} "
-                                 f"(Issue #587 convergence, trigger={_cascade_trigger})")
-            except Exception as _ce:
-                log.warning(f"update_task_status: terminal cascade failed for task {task_id}: {_ce}")
-        _rt_db.commit()
+        with lock_owner(f"update_task_status:{task_id}"), db_lock:
+            c = _rt_db.cursor()
+            c.execute("SELECT status, runtime_id, started_at FROM agent_tasks WHERE id=?", (task_id,))
+            row = c.fetchone()
+            if not row:
+                return
+            if row[0] in TASK_TERMINAL_STATUSES:
+                return
+            sets = ["status=?"]
+            params = [status]
+            # [ghost-running] running 是「已开始执行」的唯一语义载体：任何写 running 的路径
+            # 都必须在同一事务里落下 started_at，否则该行可能既无引擎归属（重派已把
+            # runtime_id 复位为 0）又没有计时起点 → 无进展巡检（_sweep_no_progress_tasks）
+            # 按 started_at 判据会直接跳过，任务永久停在 running 且占死同 Issue 串行位。
+            # 兜底口径：调用方没显式给 started_at 且现值也为空时，由服务端补写当前时刻。
+            _status_norm = str(status or "").strip().lower()
+            if _status_norm == "running" and not str(kw.get("started_at") or "").strip():
+                if not str(row[2] or "").strip():
+                    sets.append("started_at=?")
+                    params.append(datetime.now(timezone.utc).isoformat())
+            if status in TASK_TERMINAL_STATUSES:
+                # 终态才写 completed_at；非终态（running 等）不动它，
+                # 否则运行中任务带 completed_at 脏值（2026-08-19 修复：task_start 曾把
+                # running 任务写成 completed_at=启动时刻，干扰终态判断/展示）。
+                sets.append("completed_at=?")
+                params.append(kw.get("completed_at") or datetime.now(timezone.utc).isoformat())
+            for col in _TASK_STATUS_SMALL_COLS:
+                if col in kw:
+                    sets.append(f"{col}=?")
+                    params.append(kw[col])
+            _where = "id=?"
+            _where_params = [task_id]
+            if _expect_started_at is not None:
+                _where += " AND started_at=?"
+                _where_params.append(_expect_started_at)
+            elif _expect_started_at_is_null:
+                # [ghost-running] 乐观条件支持「当前仍无开始时间」语义：幽灵态任务的
+                # started_at 为空，`started_at=?` 传 None 在 SQL 里恒假（= NULL），
+                # 无法命中，必须显式走 IS NULL 分支。
+                _where += " AND (started_at IS NULL OR started_at='')"
+            c.execute(f"UPDATE agent_tasks SET {', '.join(sets)} WHERE {_where}",
+                      params + _where_params)
+            # [ghost-running] IS NULL 分支必须配同样的 rowcount 门：stage① 读到的「无开始
+            # 时间」在 ② 段锁外写大字段期间可能已被 recover_orphans / reap_stale_runtimes /
+            # requeue_task 复位并重新 claim（新 started_at）。此时 stage③ 命中 0 行，若继续
+            # 往下走就会扣新执行的 busy_slot、结算 session、把事件级联成 failed、吊销新执行
+            # 的 session token——与 #3741 用 rowcount 门防住的「旧执行收口打穿新执行」同类。
+            if ((_expect_started_at is not None or _expect_started_at_is_null)
+                    and (getattr(c, "rowcount", -1) or 0) == 0):
+                log.info(f"update_task_status: optimistic started_at guard missed for task "
+                         f"{task_id} (execution superseded), skip terminal write")
+                return
+            # 方案 E：任务真正开始执行（running）→ 事件 pending→running（与 claim 认领语义一致）
+            if status == "running":
+                try:
+                    c.execute("SELECT event_seq FROM agent_tasks WHERE id=?", (task_id,))
+                    _evt_seq = c.fetchone()
+                    if _evt_seq and _evt_seq[0]:
+                        c.execute(
+                            "UPDATE events SET status='running', completed_at='' "
+                            "WHERE seq=? AND status IN ('pending','running')",
+                            (_evt_seq[0],))
+                except Exception as _e:
+                    log.warning(f"update_task_status: sync event running failed for task {task_id}: {_e}")
+            # 槽位释放（agent-cluster-design.md §4.2.1）：非终态 → 终态（含 timeout_failed），且任务已绑定引擎 → busy_slots-1
+            if status in TASK_TERMINAL_STATUSES and row[1] and row[1] > 0:
+                release_busy_slot(row[1], cursor=c)
+                # Issue #5400：槽位释放 → 唤醒 created_at 最早的停放排队任务（≤60s 内可被
+                # 下一次认领轮询拿到）。只在云引擎 + 有停放任务时落库，其余 no-op。
+                try:
+                    from src.domains.runtime.engine import sandbox_queue as _sq_wake
+                    _woken = _sq_wake.wake_earliest_queued(c, int(row[1]))
+                    if _woken:
+                        log.info(f"update_task_status: terminal release on runtime={row[1]}, "
+                                 f"woke earliest queued task {_woken} (Issue #5400)")
+                except Exception as _we:
+                    log.warning(f"update_task_status: wake earliest queued failed for "
+                                f"runtime {row[1]}: {_we}")
+            # Issue #4346（复审 Critical）：终态是「认领收口」的唯一必经点——任何终态
+            # （completed / failed / cancelled / timeout_failed）都必须结算 session 半开
+            # 占位。旧实现只在 completed（note_session_success）与 session 类失败
+            # （_write_failure）复位，取消 / exit!=0 业务失败 / 超时判死全漏 → 占位恒为 1
+            # 而 session_circuit_until 已过期 → 引擎被永久挡在认领闸门外（看板却显示
+            # 未熔断）。同事务内收口，与任务终态原子提交。
+            if status in TASK_TERMINAL_STATUSES and row[1] and row[1] > 0:
+                try:
+                    from src.domains.runtime.engine import session_guard as _sg_out
+                    _sg_out.note_claim_outcome(c, int(row[1]), status=status)
+                except Exception as _sge:
+                    log.debug(f"update_task_status: session claim outcome hook failed "
+                              f"for task {task_id}: {_sge}")
+            # Issue #587：任务终态 → 事件级联收敛（事务内兜底）。
+            # cancel_task / 直接判死路径（pool unreachable 等）此前只写 agent_tasks 不回写 events，
+            # 事件长期 running → A2A 去重无限期阻断同角色新交接。complete_task/fail_task 的
+            # 详写终态路径（update_event_complete 先行）在此为 no-op（事件已终态）。
+            # Issue #1938：触发集合扩到全部 TASK_TERMINAL_STATUSES（含 timeout_failed）。此前只覆盖
+            # completed/failed/cancelled，超时失败任务的事件永远停活跃态，只能靠 event_active_guard
+            # TTL 兜底；补偿结论按 cascade.py 的终态映射落库（timeout_failed → failed + 非零 exit_code）。
+            _event_seq = 0
+            if status in TASK_TERMINAL_STATUSES:
+                try:
+                    _evt_row = c.execute("SELECT event_seq FROM agent_tasks WHERE id=?",
+                                         (task_id,)).fetchone()
+                    if _evt_row and _evt_row[0]:
+                        _event_seq = _evt_row[0]
+                        # Issue #4902：终态语义单一来源——由本次写入的
+                        # status/exit_code/errors/result 推导，随失败归因落库。
+                        from src.domains.runtime.engine.finish_reason import (
+                            terminal_fields,
+                        )
+                        # Issue #4902 复审：failure_phase 必须真正参与推导（scheduler
+                        # _finalize_no_progress 传 phase=stalled），否则只是误导参数。
+                        # Issue #5166 复审（Required-1）：不得在最后一次尝试前预传
+                        # cascade_converge——末次成功的事件是真实终态，带上该 phase
+                        # 会把「已收敛」误标成「级联失败」；该归因只允许在确认重试
+                        # 耗尽且事件仍未收敛后由 _persist_cascade_failure_phase 落库。
+                        _phase = str(kw.get("failure_phase") or "").strip()
+                        _phase_info = {"phase": _phase} if _phase else None
+                        _terms = terminal_fields(
+                            status=status, exit_code=kw.get("exit_code"),
+                            errors=kw.get("errors"), result=kw.get("result_text"),
+                            failure_info=_phase_info,
+                            task_status=status, stalled=kw.get("stalled"))
+                        # Issue #5166：重试尝试必须穿透 #4350 退避窗口——本次是全新的
+                        # 终态回报，不是同 seq 的周期性重试；否则会被退避短路成中间态。
+                        if _cascade_event_terminal(c, _event_seq, status,
+                                                   exit_code=kw.get("exit_code"),
+                                                   triggered_by=_cascade_trigger,
+                                                   task_status=status,
+                                                   task_result_text=kw.get("result_text"),
+                                                   task_id=task_id,
+                                                   failure_phase=_phase,
+                                                   finish_reason=_terms["finish_reason"],
+                                                   stalled=_terms["stalled"],
+                                                   ignore_backoff=True):
+                            _cascaded_seq = _event_seq
+                            log.info(f"update_task_status: cascaded event {_event_seq} -> "
+                                     f"{status} for task {task_id} "
+                                     f"(Issue #587 convergence, trigger={_cascade_trigger})")
+                except Exception as _ce:
+                    log.warning(f"update_task_status: terminal cascade failed for task {task_id}: {_ce}")
+            # Issue #5166 原子性校验：终态任务必须同时拿到终态事件（或本无事件）。
+            # 事件仍活跃 = 本次级联未成功，除最后一次外整事务回滚后重试。
+            if _event_seq and _event_needs_convergence(c, _event_seq):
+                if _final_attempt:
+                    if not _persist_cascade_failure_phase(
+                            c, _event_seq,
+                            reason=(f"task={task_id} terminal={status} but event terminal "
+                                    f"cascade failed after {_cascade_attempts} attempts")):
+                        log.warning(f"update_task_status: failure_phase attribution not "
+                                    f"persisted for event {_event_seq} (task {task_id})")
+                    _cascade_retry_exhausted = True
+                else:
+                    _rollback = True
+            if _rollback:
+                _rt_db.rollback()
+            else:
+                _rt_db.commit()
+                break
+        # 锁外短退避：回滚已生效，不与 db_lock / event_lock 交叉持锁。
+        if _attempt < _cascade_attempts:
+            _delay = _cascade.atomic_retry_delay(_attempt)
+            log.warning(
+                f"update_task_status: task {task_id} terminal convergence not atomic "
+                f"(attempt {_attempt}/{_cascade_attempts}), rolled back, retry in "
+                f"{_delay:.2f}s")
+            time.sleep(_delay)
+    if _cascade_retry_exhausted:
+        log.error(f"update_task_status: terminal convergence retries exhausted for task "
+                  f"{task_id} (event still active); committed task {status} with "
+                  f"failure_phase={_cascade.FAILURE_PHASE_CASCADE_CONVERGE}")
     if _big_cols and _big_ok:
         _task_big_clear_pending(task_id)
     # Issue #1667：任务级联写终态是「绕过 update_event_status/complete」的直接 SQL 旁路，
@@ -7626,9 +7790,21 @@ def complete_task(task_id, result_text, exit_code=0, usage=None,
                                     if (_result_show or "").strip() else _cause_text)
             _failure_info = None
             if status == "failed":
+                # Issue #5068：耗尽判死时把分类透传给 failure_info，保证
+                # retryable / suggested_action 与 result 摘要同口径。
+                _fail_error_class = ""
+                try:
+                    from src.domains.runtime.engine.transient_retry import (
+                        resolve_failure_retry_record)
+                    _retry_rec = resolve_failure_retry_record(
+                        _task_errors_json(task_id))
+                    _fail_error_class = _retry_rec.get("error_class") or ""
+                except Exception as _fce:
+                    log.warning(f"complete_task: failure class lookup failed for {task_id}: {_fce}")
                 from src.domains.runtime.agents.failure_info import failure_info_for_exit
                 _failure_info = failure_info_for_exit(
-                    None, result_text or _result_show, exit_code, cause=_sig_cause)
+                    None, result_text or _result_show, exit_code,
+                    cause=_sig_cause, error_class=_fail_error_class)
             if _asb_reason:
                 # 看板/任务表可按 error_code 聚合；详情可见结论、原因、动作与账号
                 from src.kernel.account_security import block_failure_info
@@ -9175,6 +9351,7 @@ def fail_task(task_id, error, exit_code=-1, error_code: str = ""):
             _result_show = _ssx
     except Exception as _sxe:
         log.warning(f"fail_task: sandbox setup exhausted summary failed for {task_id}: {_sxe}")
+    _fail_error_class = ""  # Issue #5068：失败分类透传给 failure_info（retryable/建议动作）
     if _archived_hint and not _result_show:
         # Issue #6045：用户可见的失败结论必须区分「仓库状态故障」并附恢复指引。
         _result_show = (
@@ -9188,15 +9365,14 @@ def fail_task(task_id, error, exit_code=-1, error_code: str = ""):
             # issue #403：耗尽后判死 → 分类失败摘要写 result（区分上游抖动 vs 配置错误）
             try:
                 from src.domains.runtime.engine.transient_retry import (
-                    SUMMARY_ERROR_CODES, format_stream_failure_result)
-                _retries = [e for e in _task_errors_json(task_id)
-                            if isinstance(e, dict) and e.get("error_code") in SUMMARY_ERROR_CODES]
-                if _retries:
-                    _ex = next((e for e in _retries
-                                if e.get("error_code") == "TRANSIENT_RETRY_EXHAUSTED"), _retries[-1])
+                    format_stream_failure_result, resolve_failure_retry_record)
+                _retry_rec = resolve_failure_retry_record(
+                    _task_errors_json(task_id))
+                if _retry_rec:
+                    _fail_error_class = _retry_rec.get("error_class") or ""
                     _result_show = format_stream_failure_result(
-                        _ex.get("error_class") or "", _ex.get("attempts") or len(_retries),
-                        _ex.get("max") or len(_retries), _ex.get("reason") or "",
+                        _fail_error_class, _retry_rec.get("attempts") or 0,
+                        _retry_rec.get("max") or 0, _retry_rec.get("reason") or "",
                         exit_code=exit_code, errors=[str(error or "")])
             except Exception as _fe:
                 log.warning(f"fail_task: failure summary build failed for {task_id}: {_fe}")
@@ -9223,7 +9399,8 @@ def fail_task(task_id, error, exit_code=-1, error_code: str = ""):
             # Issue #4767：worker 显式上报的 error_code 写入 failure_info，
             # events detail 可区分 LLM_CRED_MISSING 与 ENV_ASSEMBLY_*。
             _fail_info = failure_info_for_exit(_fail_evidence or None,
-                                               _fail_full, exit_code)
+                                               _fail_full, exit_code,
+                                               error_class=_fail_error_class)
             if error_code and not _archived_hint:
                 _fail_info["error_code"] = str(error_code)[:120]
             if _archived_hint:
