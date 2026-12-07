@@ -975,8 +975,10 @@ def renew_task_token(task_id: str, request: Request):
     task_id = (task_id or "").strip()
     if not task_id:
         raise HTTPException(status_code=400, detail={"code": 400, "message": "缺少 task_id"})
-    with db_lock:
-        row = db.cursor().execute(
+    # agent_tasks 归 runtime 域：走 owner 域连接（cursor_for），不再进程库直连（A11）。
+    from src.kernel.db_registry import cursor_for
+    with cursor_for("runtime") as c:
+        row = c.execute(
             "SELECT repo_key FROM agent_tasks WHERE id=?", (task_id,)).fetchone()
     if not row:
         raise HTTPException(status_code=404, detail={"code": 404, "message": "任务不存在"})

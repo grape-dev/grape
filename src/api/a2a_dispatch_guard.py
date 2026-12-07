@@ -702,28 +702,26 @@ def _collect_inflight_sibling_issues(repo_key: str, issue_number,
     """同仓库近时间窗的未合并兄弟 Issue（运行库 best-effort）。"""
     num = _strip_hash(issue_number)
     cutoff = _utc_now() - timedelta(seconds=window_seconds)
+    # A11：issue 表归 runtime 域，src/api 不再 `cursor_for("runtime")` 裸读，
+    # 统一走 runtime 域 public 只读入口（窗口/状态过滤留在调用方语义层）。
     try:
-        from src.kernel.db_registry import cursor_for
-        with cursor_for("runtime") as c:
-            c.execute(
-                "SELECT issue_number, title, task_description, status, created_at "
-                "FROM issue WHERE repo_key=? AND CAST(issue_number AS TEXT)<>? "
-                "ORDER BY id DESC LIMIT ?",
-                (repo_key, num, _SIBLING_ISSUE_SCAN_LIMIT))
-            rows = c.fetchall() or []
+        from src.domains.runtime import public as runtime_public
+        rows = runtime_public.sibling_issues_recent(
+            repo_key, num, _SIBLING_ISSUE_SCAN_LIMIT)
     except Exception as e:
         raise RuntimeError(f"sibling issue scan failed: {e}") from e
     out = []
-    for n, title, desc, status, created in rows:
-        if str(status or "").strip().lower() in _CLOSED_ISSUE_STATES:
+    for r in rows:
+        status = str(r.get("status") or "")
+        if status.strip().lower() in _CLOSED_ISSUE_STATES:
             continue
-        dt = _parse_ts(created)
+        dt = _parse_ts(r.get("created_at"))
         if dt is None or dt < cutoff:
             continue
         out.append({
-            "number": n,
-            "title": title or "",
-            "body": desc or "",
+            "number": r.get("issue_number"),
+            "title": r.get("title") or "",
+            "body": r.get("description") or "",
         })
     return out
 
