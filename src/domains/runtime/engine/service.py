@@ -7626,9 +7626,21 @@ def complete_task(task_id, result_text, exit_code=0, usage=None,
                                     if (_result_show or "").strip() else _cause_text)
             _failure_info = None
             if status == "failed":
+                # Issue #5068：耗尽判死时把分类透传给 failure_info，保证
+                # retryable / suggested_action 与 result 摘要同口径。
+                _fail_error_class = ""
+                try:
+                    from src.domains.runtime.engine.transient_retry import (
+                        resolve_failure_retry_record)
+                    _retry_rec = resolve_failure_retry_record(
+                        _task_errors_json(task_id))
+                    _fail_error_class = _retry_rec.get("error_class") or ""
+                except Exception as _fce:
+                    log.warning(f"complete_task: failure class lookup failed for {task_id}: {_fce}")
                 from src.domains.runtime.agents.failure_info import failure_info_for_exit
                 _failure_info = failure_info_for_exit(
-                    None, result_text or _result_show, exit_code, cause=_sig_cause)
+                    None, result_text or _result_show, exit_code,
+                    cause=_sig_cause, error_class=_fail_error_class)
             if _asb_reason:
                 # 看板/任务表可按 error_code 聚合；详情可见结论、原因、动作与账号
                 from src.kernel.account_security import block_failure_info
@@ -9175,6 +9187,7 @@ def fail_task(task_id, error, exit_code=-1, error_code: str = ""):
             _result_show = _ssx
     except Exception as _sxe:
         log.warning(f"fail_task: sandbox setup exhausted summary failed for {task_id}: {_sxe}")
+    _fail_error_class = ""  # Issue #5068：失败分类透传给 failure_info（retryable/建议动作）
     if _archived_hint and not _result_show:
         # Issue #6045：用户可见的失败结论必须区分「仓库状态故障」并附恢复指引。
         _result_show = (
@@ -9188,15 +9201,14 @@ def fail_task(task_id, error, exit_code=-1, error_code: str = ""):
             # issue #403：耗尽后判死 → 分类失败摘要写 result（区分上游抖动 vs 配置错误）
             try:
                 from src.domains.runtime.engine.transient_retry import (
-                    SUMMARY_ERROR_CODES, format_stream_failure_result)
-                _retries = [e for e in _task_errors_json(task_id)
-                            if isinstance(e, dict) and e.get("error_code") in SUMMARY_ERROR_CODES]
-                if _retries:
-                    _ex = next((e for e in _retries
-                                if e.get("error_code") == "TRANSIENT_RETRY_EXHAUSTED"), _retries[-1])
+                    format_stream_failure_result, resolve_failure_retry_record)
+                _retry_rec = resolve_failure_retry_record(
+                    _task_errors_json(task_id))
+                if _retry_rec:
+                    _fail_error_class = _retry_rec.get("error_class") or ""
                     _result_show = format_stream_failure_result(
-                        _ex.get("error_class") or "", _ex.get("attempts") or len(_retries),
-                        _ex.get("max") or len(_retries), _ex.get("reason") or "",
+                        _fail_error_class, _retry_rec.get("attempts") or 0,
+                        _retry_rec.get("max") or 0, _retry_rec.get("reason") or "",
                         exit_code=exit_code, errors=[str(error or "")])
             except Exception as _fe:
                 log.warning(f"fail_task: failure summary build failed for {task_id}: {_fe}")
@@ -9223,7 +9235,8 @@ def fail_task(task_id, error, exit_code=-1, error_code: str = ""):
             # Issue #4767：worker 显式上报的 error_code 写入 failure_info，
             # events detail 可区分 LLM_CRED_MISSING 与 ENV_ASSEMBLY_*。
             _fail_info = failure_info_for_exit(_fail_evidence or None,
-                                               _fail_full, exit_code)
+                                               _fail_full, exit_code,
+                                               error_class=_fail_error_class)
             if error_code and not _archived_hint:
                 _fail_info["error_code"] = str(error_code)[:120]
             if _archived_hint:
