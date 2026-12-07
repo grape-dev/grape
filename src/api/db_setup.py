@@ -11611,13 +11611,17 @@ def _fn_normalize_org_scene_node_names() -> None:
     if _changed:
         log.info(f"Normalized node labels in {_changed} org scene(s)")
         _audit_ops_event("normalize_org_scene_node_names", {
-            "migration": "202611260011",
+            "migration": "202611260013",
             "changed": _changed,
         })
 
 
+# Issue #4844 取号核对时发现：本迁移原取 202611260011，与 2026-11-25 已登记的
+# takeover-lease-generation-columns 同号（同号异名 → 台账判「已执行」永久跳过，
+# normalize 永不执行）。按登记先后顺延到未被占用的 202611260013（012 已被
+# release-guard-audit-cross-repo-columns 占用），fn 幂等，重跑只做归一。
 register_migration(
-    version="202611260011",
+    version="202611260013",
     name="normalize-org-scene-node-labels",
     kind="safe",
     fn=_fn_normalize_org_scene_node_names,
@@ -13959,6 +13963,25 @@ register_migration(
     domains=("runtime",),
     fn=_fn_release_guard_audit_table,
     post_check=_postcheck_release_guard_audit_table,
+)
+
+# ===== Issue #4844：跨单审计表补 source/target repo_key（跨仓归并/转交留痕）=====
+# 跨仓放行必须可追溯「源仓 → 目标仓」；旧表只有 repo_key（目标仓）一个仓库维度。
+# 版本号 202611260012：取号前已 `git fetch origin arch-weekly-11-yaw` 并核对已占用号
+# （本地与基线尖端一致，最大 202611260011 = #4361 takeover 租约三列），顺延续取 012；
+# 同号会被台账判「已执行」永久跳过（登记见 tests/api/test_migration_track_guard.py）。
+from src.domains.runtime.migrations.release_guard_cross_repo_columns import (  # noqa: E402
+    add_cross_repo_columns as _fn_release_guard_cross_repo_columns,
+    verify_cross_repo_columns as _post_release_guard_cross_repo_columns,
+)
+
+register_migration(
+    version="202611260012",
+    name="release-guard-audit-cross-repo-columns",
+    kind="safe",
+    domains=("runtime",),
+    fn=_fn_release_guard_cross_repo_columns,
+    post_check=_post_release_guard_cross_repo_columns,
 )
 
 # ===== Issue #3819：task_messages.tool_call_id 补列 =====
