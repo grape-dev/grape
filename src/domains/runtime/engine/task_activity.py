@@ -45,6 +45,13 @@ _MAX_ROWS_PER_TASK = 50
 _MIN_REPEAT_STEPS = 2
 _MAX_REPEAT_STEPS = 200
 
+# Issue #5970：JSON 规范化后的「语义空入参」形态。这些入参不构成可区分指纹——
+# atomcode 上游 tool.started 的 arguments 缺省即 "{}"，若照常参与指纹，同前缀的正常
+# 命令序列会被判成同一步（repeated_step 误杀）。与 #5249 双空降级同域、为其超集。
+# 含 JSON 空串 `'""'`：上游把入参落成 JSON 空串时，`json.loads('""')` → `''` →
+# `json.dumps('')` 归一后仍是 `'""'`（字符串非空但语义为空），一并闭合。
+_SEMANTIC_EMPTY_INPUTS = frozenset(("", "{}", "[]", "null", '""'))
+
 
 def epoch_of(value) -> float | None:
     """库中时间串 → epoch 秒；不可解析返回 None。
@@ -244,9 +251,13 @@ def _tool_input_fingerprint(tool, input_json) -> str:
     input_json 是服务端已脱敏的 JSON 串；同一工具同一入参可能因键序/空白差异得到不同
     字符串，故先尝试解析为对象并按 key 排序重新序列化（失败则原样 strip 兜底）。
     tool 名大小写不敏感（acp 后端存在 `Bash`/`bash` 混写）。
-    返回 sha1 前 16 位十六进制；input 为空（含 tool 非空）即返回空串，调用方跳过。
-    字符串空串、空白串，以及 JSON null / {} / [] 均视为「无入参」，返回空串。
-    Issue #6049：input 为空时直接返回空串，不计为重复证据。
+    返回 sha1 前 16 位十六进制；空指纹表示「该步无可比对内容」，调用方跳过。
+
+    **语义空入参**（空串 `""` / `{}` / `[]` / `null` / JSON 空串 `'""'` 归一后，含 tool 非空）
+    一律返回空串（Issue #5970 / #6049）：atomcode 上游 `tool.started` 的 `arguments` 缺省即 `"{}"`，
+    若照常参与指纹，指纹退化为 `sha1(tool)` 与命令内容无关——tool 名还被上游截断成 90 字符
+    标签时，同前缀的正常命令序列会被 `repeated_tool_steps` 误判为空转（实证 31 步）。
+    #5249 的双空分支（tool 与 input 同时为空）是本判定的子集，语义不变。
     """
     import hashlib
     import json as _json
@@ -263,7 +274,9 @@ def _tool_input_fingerprint(tool, input_json) -> str:
                                 ensure_ascii=False)
         except Exception:
             pass
-    if not _norm:
+    if _norm in _SEMANTIC_EMPTY_INPUTS:
+        # tool 有值也返回空串：入参语义为空时工具名不构成可区分的判据。
+        # 双空（tool 与 input 同时为空）是这里的子集：_norm == "" 已在集合内（Issue #5249 / #6049）。
         return ""
     return hashlib.sha1(f"{_tool}\n{_norm}".encode("utf-8", "replace")).hexdigest()[:16]
 
@@ -289,8 +302,8 @@ def repeated_tool_steps(cursor, task_id, window_seconds: int, min_repeats: int,
         now_epoch: 可注入当前 epoch（测试确定性用）。
 
     Returns:
-        命中返回 `{tool, fingerprint, repeats, first_seq, last_seq, window_seconds}`；
-        未命中/数据不足/查询异常返回 None。
+        命中返回 `{tool, fingerprint, repeats, first_seq, last_seq, skipped,
+        window_seconds}`；未命中/数据不足/查询异常返回 None。
     """
     try:
         _min = int(min_repeats)
@@ -319,15 +332,20 @@ def repeated_tool_steps(cursor, task_id, window_seconds: int, min_repeats: int,
     _base_fp = ""
     _base_tool = ""
     _repeats = 0
+    _skipped = 0
     _first_seq = None
     _last_seq = None
     for _seq, _tool, _input_json, _created in rows:
-        _fp = _tool_input_fingerprint(_tool, _input_json)
-        if not _fp:
-            break
         _epoch = epoch_of(_created)
         if _epoch is not None and _epoch < _cutoff:
             break
+        _fp = _tool_input_fingerprint(_tool, _input_json)
+        if not _fp:
+            # Issue #5970：语义空入参（atomcode 恒 "{}"）不可比对 → 跳过该步、不计入连续
+            # 计数。不在此 break：break 会让「空入参与非空入参混排」提前截断计数，掩盖
+            # 真实空转；跳过只丢该步证据，同 tool+同非空入参的连续语义保持不变。
+            _skipped += 1
+            continue
         if not _base_fp:
             _base_fp = _fp
             _base_tool = str(_tool or "").strip()
@@ -344,6 +362,7 @@ def repeated_tool_steps(cursor, task_id, window_seconds: int, min_repeats: int,
         "tool": _base_tool,
         "fingerprint": _base_fp,
         "repeats": _repeats,
+        "skipped": _skipped,
         "first_seq": _first_seq,
         "last_seq": _last_seq,
         "window_seconds": float(window_seconds),

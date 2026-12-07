@@ -283,6 +283,11 @@ jobs:
         # 与 PR 描述「测试」段同一命令（27 例），PR 上可直接复算用例数。
         run: |
           python -m pytest -q tests/runtime/test_issue_5222_progress_signal.py
+      - name: Atomcode repeated-step semantic-empty-input regression (issue #5970)
+        # Issue #5970：独立 step，避免与承载基线既有红用例的 #3741 step 混跑而淹没守护；
+        # atomcode「截断标签 + input_json={}」31 步误杀形态在此单独复算。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_5970_atomcode_repeated_step.py
       - name: Worktree build failure regression (issue #3923)
         # Issue #3923 复审：建树失败必须阻断（凭据归因不可用时透传 git 原文），
         # 这条不变量此前只在本机跑，CI 里无覆盖。纳入本 job 后 PR 上可直接复算。
