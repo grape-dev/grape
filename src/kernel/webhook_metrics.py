@@ -22,8 +22,11 @@ label（否则单仓基数随仓库数线性膨胀），repo 只在日志里。
 """
 from __future__ import annotations
 
+import logging
 import threading
 from typing import Any
+
+_log = logging.getLogger(__name__)
 
 # 拒绝原因枚举：与 webhook 路由的三个验签入口一一对应
 #   token_mismatch      —— 带了 token/签名但与 managed_repos 的预期值不一致（陈旧 hook 的主形态）
@@ -36,6 +39,7 @@ REJECT_REASONS = ("token_mismatch", "signature_mismatch", "missing_credentials",
 
 DELIVERIES_METRIC = "grape_webhook_deliveries_total"
 REJECTED_METRIC = "grape_webhook_rejected_total"
+ALIGNMENT_METRIC = "grape_webhook_alignment_total"
 
 _LOCK = threading.Lock()
 # [{"registry", "deliveries", "rejected"}]
@@ -57,6 +61,12 @@ def install(registry: Any) -> bool:
 
             _inst = {
                 "registry": registry,
+                "alignment": Counter(
+                    ALIGNMENT_METRIC,
+                    "Webhook secret alignment/reconcile outcomes, by provider and outcome.",
+                    ["provider", "outcome"],
+                    registry=registry,
+                ),
                 "deliveries": Counter(
                     DELIVERIES_METRIC,
                     "Webhook deliveries that reached verification with a parsed repository.",
@@ -120,3 +130,28 @@ def record_reject(provider, reason) -> None:
             inst["rejected"].labels(provider=p, reason=r).inc()
         except Exception:  # pragma: no cover
             pass
+
+
+#: 对齐/对账结果枚举（label 限枚举形态，未知值折到 other）
+ALIGNMENT_OUTCOMES = ("aligned", "pending", "rebuilt", "cleared", "failed", "cooled")
+
+
+def record_alignment(provider, outcome) -> None:
+    """记录一次存量对齐/对账结果（Issue #5374 A13：任务不能只有日志）。
+
+    与投递/拒绝计数同源（`install(registry)` 一次注册三项），未安装时 no-op。
+    """
+    p = _norm_provider(provider)
+    o = str(outcome or "").strip().lower()
+    if o not in ALIGNMENT_OUTCOMES:
+        o = "other"
+    with _LOCK:
+        insts = list(_INSTALLS)
+    for inst in insts:
+        try:
+            inst["alignment"].labels(provider=p, outcome=o).inc()
+        except Exception as e:  # noqa: BLE001 - 指标绝不影响任务，但缺失必须可定位
+            # CS3-01：此前裸 pass，`alignment` 未注册时 KeyError 被吞、指标恒缺且无痕迹
+            # （本单真实踩过这个形状）。降级为 debug，不阻断调度。
+            _log.debug(f"webhook_metrics: alignment counter missing "
+                       f"(provider={p}, outcome={o}): {e}")

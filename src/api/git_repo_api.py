@@ -281,8 +281,8 @@ def _pflag(provider: str, name: str, default=False):
                 _v = getattr(card, _key, None)
                 if _v is not None:  # None=键缺席语义（S40-S42），回退模块开关
                     return bool(_v)
-    except Exception:
-        pass
+    except Exception as e:  # noqa: BLE001 - 卡片开关读取失败回退模块开关（S40-S42 fail-open）
+        log.debug(f"git_repo_api: provider card flag read failed ({provider} {_key}): {e}")
     mod = _provider_module(provider)
     if mod is None:
         return default
@@ -526,6 +526,15 @@ class CommentBody(BaseModel):
         False,
         title="Allow cross-issue write",
         description=_ALLOW_CROSS_ISSUE_DESC,
+        examples=[True],
+    )
+    # Issue #6086：VCS 侧缺号（平台/VCS 同步缺口）时的降级写入开关。默认 false
+    # （404 + 可机读 VCS_ISSUE_MISSING）；true 时把评论落到平台事件流，内容不丢。
+    allow_platform_fallback: bool = Field(
+        False,
+        title="Allow platform event fallback when the VCS issue is missing",
+        description="平台台账有 Issue 但 VCS 侧缺号时，true=评论落平台事件流（degraded），"
+                    "false=返回 404 + error_code=VCS_ISSUE_MISSING",
         examples=[True],
     )
 
@@ -966,6 +975,22 @@ def _repo_404_note(ident: str, upstream_url: str) -> None:
         for _k in [k for k, v in _repo_404_state.items()
                    if v.get("open_until", 0.0) <= now]:
             _repo_404_state.pop(_k, None)
+
+
+def _observe_archived(payload: dict, *, source: str, repo_key: str = "",
+                      evidence: str = "") -> None:
+    """Issue #6045：把归档识别结果交给调度侧观测点（告警 + 运行中任务留证）。
+
+    观测失败不得改变上游错误语义（best-effort，仅告警不抛）。
+    """
+    try:
+        from src.domains.runtime.engine.repo_archive_watch import observe_repo_archived
+        observe_repo_archived(
+            repo_key or payload.get("repo") or "",
+            source=source, payload=payload, evidence=evidence)
+    except Exception as e:  # noqa: BLE001 - 观测链故障不得阻断代理错误返回
+        log.warning(f"repo_archive observe failed source={source} "
+                    f"repo={repo_key or payload.get('repo')}: {e}")
 
 
 
@@ -1503,6 +1528,29 @@ def _vcs_req(provider: str, method: str, url: str, token: str, body: dict | None
         # 归属取自本次 token 携带的 ident（显式传递，不读进程内 ContextVar）。
         if e.status_code == 404 and "project not found" in (e.message or "").lower():
             _repo_404_note(_ident_of(token), url)
+        # Issue #6045：archived 特征响应（403 CH.00905403 / 404 Project not found）
+        # 归一为结构化错误码 repo_archived，携带 request-id + 恢复指引 + 失败层；
+        # 保留上游 HTTP 状态码语义（不把仓库状态故障伪装成代码交付失败）。
+        from src.kernel.repo_archive import (build_error_payload, classify as _archive_reason,
+                                             FAILURE_LAYER_GIT_REPO_API)
+        _arch_reason = _archive_reason(e.status_code, e.message or str(e))
+        if _arch_reason:
+            _ident = _ident_of(token)
+            _pr, _o, _r = ("", "", "")
+            try:
+                from src.kernel.repo_key import parse_repo_key
+                _pr, _o, _r = parse_repo_key(_ident)
+            except Exception:  # noqa: BLE001 - 身份解析失败不阻断结构化错误
+                pass
+            _arch_payload = build_error_payload(
+                status_code=e.status_code, text=e.message or str(e), headers=e.headers,
+                repo=f"{_o}/{_r}" if _o and _r else _ident,
+                provider=provider, layer=FAILURE_LAYER_GIT_REPO_API,
+                request_id=getattr(e, "request_id", "") or "",
+                reason=_arch_reason)
+            _observe_archived(_arch_payload, source="git_repo_api",
+                              repo_key=_ident, evidence=url)
+            raise HTTPException(status_code=e.status_code, detail=_arch_payload)
         msg = e.message or f"{provider} API 上游错误 ({e.status_code})"
         # Issue #3397：仓库级 404 且仓登记显示写法不同 → 返回可诊断文案而非裸 404。
         if e.status_code == 404:
@@ -1515,6 +1563,27 @@ def _vcs_req(provider: str, method: str, url: str, token: str, body: dict | None
             # 与 424 CREDENTIAL_NOT_CONFIGURED（根本没有凭据）区分开。
             # 纯增量字段：上游状态码与 message 语义零变更（#549/#558 契约保持）。
             _detail["error_code"] = "TOKEN_PERMISSION_INSUFFICIENT"
+        # Issue #6026：账号安全策略拦截优先于通用 4xx 分类——上游文案命中
+        # 「安全策略 / 两步验证 / 第三方绑定 / 邮箱未验证」时给出结构化错误码、
+        # 不重试标记、可执行动作与受影响账号，客户端/任务收尾可编程判别。
+        try:
+            from src.kernel.account_security import (
+                is_account_security_blocked, build_error_detail)
+            from src.domains.runtime.vcs.token_error import platform_display_name
+            if is_account_security_blocked(e.status_code, msg):
+                _asb = build_error_detail(
+                    e.status_code, msg,
+                    provider_label=platform_display_name(provider))
+                _detail.update({
+                    "error_code": _asb["error_code"],
+                    "retryable": _asb["retryable"],
+                    "message": _asb["message"],
+                    "action": _asb["action"],
+                    "account": _asb["account"],
+                    "upstream_excerpt": _asb["upstream_excerpt"],
+                })
+        except Exception as _ase:  # noqa: BLE001 - 分类失败保持原 4xx 语义
+            log.debug(f"_vcs_req: account security classify skipped: {_ase}")
         raise HTTPException(status_code=e.status_code, detail=_detail)
     except UpstreamTimeoutError as e:
         _log_upstream_failure(method, provider, url, 504, str(e), kind="upstream timeout")
@@ -3009,6 +3078,93 @@ def create_issue(owner: str, repo: str, body: IssueCreateBody, user: dict = Depe
     return resp
 
 
+def _platform_issue_sync_gap(owner: str, repo: str, number, provider: str) -> dict | None:
+    """Issue #6086：上游 404 时判定「平台台账有、VCS 侧无」。
+
+    返回 None 表示平台台账也没有该 Issue（普通 404，保持原样透传）；返回 dict
+    则携带 `repo_key` + `platform_issue`，供调用方附加可机读同步缺口语义。
+    只读台账，不写仓库级 VCS 台账（与 Issue #3759 用户态读路径口径一致）。
+    """
+    try:
+        from src.kernel.repo_key import to_repo_key
+        from src.domains.runtime.vcs.issue_sync_gap import platform_issue_row
+        # Issue #6086 复审：按 `_repo_keys_of` 的多平台别名超集查台账（gitcode/
+        # github/gitee/gitlab 镜像仓、跨 provider 行），避免只查 token 派生的单键
+        # 漏判同步缺口。provider 前缀即权威时该 helper 同样收敛为单键。
+        from src.domains.runtime.routes.issues import _repo_keys_of
+
+        repo_key = to_repo_key(f"{owner}/{repo}", provider=provider)
+        row = platform_issue_row(_repo_keys_of(owner, repo) or [repo_key], number)
+    except Exception as exc:  # noqa: BLE001 - 判定失败按普通 404 处理，不改变原语义
+        log.warning(f"git-repo issues sync-gap check failed {owner}/{repo}#{number}: {exc}")
+        return None
+    if not row:
+        return None
+    return {"repo_key": str(row.get("repo_key") or repo_key), "row": row}
+
+
+def _vcs_issue_missing_exception(exc: HTTPException, gap: dict, number) -> HTTPException:
+    """把上游 404 增强为可机读的「平台/VCS 同步缺口」错误（HTTP 状态码不变）。"""
+    from src.domains.runtime.vcs.issue_sync_gap import sync_gap_detail
+
+    detail = dict(exc.detail or {}) if isinstance(exc.detail, dict) else {"message": str(exc.detail or "")}
+    _gap = sync_gap_detail(gap.get("repo_key") or "", number)
+    detail.update(_gap)
+    detail["message"] = (
+        f"平台台账存在 Issue #{number}，但代码托管平台侧无此 Issue（平台/VCS 同步缺口）；"
+        f"判定 error_code={_gap['error_code']}，不要按「Issue 不存在」重试"
+    )
+    detail.setdefault("code", exc.status_code)
+    return HTTPException(status_code=exc.status_code, detail=detail, headers=exc.headers)
+
+
+def _record_platform_fallback_comment(owner: str, repo: str, number, body_text: str,
+                                      user: dict, provider: str,
+                                      repo_key: str | None = None) -> int:
+    """Issue #6086 降级评论：VCS 侧缺号时把评论落到平台事件流，内容不丢。
+
+    返回写入的 events.seq；失败抛异常由调用方按 502 返回（不伪造成功）。
+    事件显式标记 ``source=platform_fallback`` 与 payload ``degraded_from``，
+    与真实 webhook 评论可区分，也不会触发流水线派发（仅写 events 表）。
+    """
+    from datetime import datetime, timezone
+    from src.kernel.repo_key import to_repo_key
+    from src.domains.runtime.event_store import append_event
+
+    # 台账可能命中多平台别名行（如请求 github 仓、台账行在 gitcode），优先写入
+    # 命中的同一条 repo_key，保证降级评论与平台台账行同键、后续可读。
+    repo_key = repo_key or to_repo_key(f"{owner}/{repo}", provider=provider)
+    _actor = str((user or {}).get("username") or (user or {}).get("login") or "unknown")
+    _ts = datetime.now(timezone.utc).isoformat()
+    _seq = int(append_event(
+        repo_key=repo_key,
+        event_type="issue_comment",
+        title=f"平台降级评论: Issue #{number}",
+        issue_id=f"#{number}",
+        agent_type="",
+        source="platform_fallback",
+        actor=_actor,
+        summary=body_text,
+        payload={
+            "comment_body": body_text,
+            "issue_number": str(number),
+            "degraded": True,
+            "degraded_from": "vcs_issue_missing",
+            "vcs_check": "missing",
+            "time": _ts,
+        },
+        status="completed",
+    ) or 0)
+    # Issue #6086 复审（QA Required 1）：append_event 内部吞写库异常并 return 0，
+    # 调用方若只按返回值回 200 会把「内容未落库」伪装成降级成功。非正 seq 一律
+    # 视为写失败抛异常，由调用方 502 兜底（不伪造成功）。
+    if _seq <= 0:
+        raise RuntimeError(
+            f"platform fallback comment write failed: append_event seq={_seq} "
+            f"({repo_key}#{number})")
+    return _seq
+
+
 @router.get("/{owner}/{repo}/issues/{number}", operation_id="gitrepo_issues_get", summary="Get issue", description="Returns a single issue.")
 def get_issue(owner: str, repo: str, number: int | str, user: dict = Depends(get_current_user_or_api_key),
               p: str = Depends(_provider)):
@@ -3022,6 +3178,12 @@ def get_issue(owner: str, repo: str, number: int | str, user: dict = Depends(get
     try:
         resp = _vcs_req(p, "GET", _vcs_url(owner, repo, f"/issues/{number}", None, p), _repo_token(owner, repo, user, p))
     except HTTPException as _exc:
+        # Issue #6086：上游 404 且平台台账有该 Issue → 附可机读「VCS 缺失」语义，
+        # 与真正不存在的 404 区分（保持 HTTP 404 不变）。
+        if _exc.status_code == 404:
+            _gap = _platform_issue_sync_gap(owner, repo, number, p)
+            if _gap:
+                raise _vcs_issue_missing_exception(_exc, _gap, number)
         if _is_permanent_upstream_status(_exc.status_code):
             try:
                 from src.domains.runtime.vcs import issue_poll_breaker as _breaker
@@ -3548,8 +3710,42 @@ def create_issue_comment(owner: str, repo: str, number: int | str, body: Comment
     _release_guard_reject(user, operation=f"issues comment #{number}", target_issue=number,
                           body=body.body or "", allow_cross_issue=body.allow_cross_issue,
                           owner=owner, repo=repo, provider=p)
-    resp = _vcs_req(p, "POST", _vcs_url(owner, repo, f"/issues/{number}/comments", None, p),
-                    _repo_token(owner, repo, user, p), {"body": body.body})
+    try:
+        resp = _vcs_req(p, "POST", _vcs_url(owner, repo, f"/issues/{number}/comments", None, p),
+                        _repo_token(owner, repo, user, p), {"body": body.body})
+    except HTTPException as _exc:
+        # Issue #6086：平台台账有、VCS 侧缺号 → 可机读 404；显式开启降级时把评论
+        # 落到平台事件流（内容不丢，返回 degraded=true），不伪造 VCS 写入成功。
+        if _exc.status_code == 404:
+            _gap = _platform_issue_sync_gap(owner, repo, number, p)
+            if _gap:
+                if body.allow_platform_fallback:
+                    try:
+                        _seq = _record_platform_fallback_comment(
+                            owner, repo, number, body.body or "", user, p,
+                            repo_key=_gap.get("repo_key"))
+                    except Exception as _fe:  # noqa: BLE001 - 降级写失败按上游 502 报
+                        log.warning(
+                            f"issues comment platform fallback failed {owner}/{repo}#{number}: {_fe}")
+                        raise HTTPException(status_code=502, detail={
+                            "code": 502,
+                            "error_code": "PLATFORM_FALLBACK_COMMENT_FAILED",
+                            "message": "VCS 侧缺号且平台降级评论写入失败，请稍后重试"})
+                    from src.domains.runtime.vcs.issue_sync_gap import (
+                        ERROR_CODE_VCS_ISSUE_MISSING)
+                    return {
+                        "id": _seq,
+                        "body": body.body,
+                        "degraded": True,
+                        "storage": "platform_event",
+                        "vcs_check": "missing",
+                        "vcs_missing": True,
+                        "error_code": ERROR_CODE_VCS_ISSUE_MISSING,
+                        "platform_event_seq": _seq,
+                        "message": "VCS 侧缺号：评论已降级写入平台事件流（未发到 GitCode）",
+                    }
+                raise _vcs_issue_missing_exception(_exc, _gap, number)
+        raise
     # Issue #453 代发台账（S12 写入点1）：评论入账，webhook 回流按评论 ID 对账。
     # 写侧语义净化（issue-comment-resume-outbound-ledger-fix-design.md §2.2）：台账本质是「系统自回帖
     # 回声抑制」。讨论区经 chat agent 会话（agent_type=chat，_repo_token 解析为**用户 token**）代发的评论
@@ -3680,13 +3876,18 @@ def create_pull(owner: str, repo: str, body: PRCreateBody, user: dict = Depends(
     if (_pflag(p, "CLOSING_REFS_AUTO_CLOSE_DEFAULT")
             and not _qa_failures and not _auto_close_explicit):
         _auto_close = True
+    # Issue #6102：AUTO_CLOSE_ISSUES_AT_CREATE 平台（GitCode close_related_issue）
+    # 上游在创建阶段即关闭关联 Issue，阻断后续 A2A 交办。改为创建阶段只登记待关闭、
+    # 不向上游传关闭开关，由 pull_request_merged 事件原子关闭（见 pr_issue_auto_close）。
+    _defer_auto_close = bool(
+        _auto_close and related and _pflag(p, "AUTO_CLOSE_ISSUES_AT_CREATE"))
     neutral = {
         "title": body.title,
         "head": body.head,
         "base": body.base,
         "body": _body,
         "related_issue_nums": related,
-        "auto_close_issues": _auto_close,
+        "auto_close_issues": False if _defer_auto_close else _auto_close,
         # 必须在 neutral 里显式带上：provider 规则只决定「怎么翻译」，中性字典才是
         # 上游 payload 的唯一来源，漏了这行字段到不了 VCS 且不报错。
         "prune_source_branch": body.prune_source_branch,
@@ -3747,16 +3948,35 @@ def create_pull(owner: str, repo: str, body: PRCreateBody, user: dict = Depends(
                         content_hash=content_hash_md5(_body) if _body else "")
     except Exception as _e:
         log.warning(f"outbound_ledger record (create_pull) failed: {_e}")
+    # Issue #6102：创建阶段不关闭，登记「合入后自动关闭」，由 pull_request_merged
+    # 事件原子执行（best-effort：登记失败不阻断建 PR，但会落 warning 便于追查）。
+    if _defer_auto_close:
+        try:
+            from src.kernel.outbound_ledger import extract_content_id as _ecid
+            from src.kernel.repo_key import to_repo_key as _to_rk
+            from src.domains.runtime.pr_issue_auto_close import register_pending_close
+
+            _pr_s = str(_ecid(resp, "issue") or "").strip()
+            if _pr_s.isdigit():
+                register_pending_close(_to_rk(f"{owner}/{repo}", p), int(_pr_s), related)
+            else:
+                log.warning(f"pr auto-close: create_pull response missing PR number "
+                            f"{owner}/{repo}, defer registration skipped")
+        except Exception as _e:
+            log.warning(f"pr auto-close: defer registration failed (fail-open) "
+                        f"{owner}/{repo}: {_e}")
     return resp
 
 
-@router.get("/{owner}/{repo}/pulls/{number}", operation_id="gitrepo_pulls_get", summary="Get pull request", description="Returns a single pull request. Issue #2324: attaches merge_readiness, the shared combined merge judgement (mergeable && can_merge_check && approval_reviewers_required_passed) also used by the pre-merge check.")
+@router.get("/{owner}/{repo}/pulls/{number}", operation_id="gitrepo_pulls_get", summary="Get pull request", description="Returns a single pull request. Issue #2324: attaches merge_readiness, the shared combined merge judgement (mergeable && can_merge_check && approval_reviewers_required_passed) also used by the pre-merge check. Issue #6022: changed_files/additions/deletions are backfilled from pulls files when the provider omits them (GitCode does not return change stats on /pulls/{number}); the total follows the same rule as pulls files (provider total first, otherwise the fully paged count). When upstream genuinely has no total (2000-file page cap, GitLab overflow=true, unrecognizable shape) or the files fetch fails, the fields are explicit null — never a silent 0. A null `pulls files._pagination.changed_files` only means that single page cannot determine the total; this endpoint's paged count is the authoritative value in that case. Issue #6032: the per-provider response dialect is normalized by the provider hook before this route reads it, so both endpoints share one neutral shape.")
 def get_pull(owner: str, repo: str, number: int | str, user: dict = Depends(get_current_user_or_api_key),
              p: str = Depends(_provider)):
     _detail = _vcs_req(p, "GET", _vcs_url(owner, repo, f"/pulls/{number}", None, p),
                        _repo_token(owner, repo, user, p))
-    # Issue #2324：QA 合并判定与自动合入前置检查共用同一实现（口径一致）。
     if isinstance(_detail, dict):
+        # Issue #6022：缺统计时由 pulls files 回填（失败降级 null，不阻断 get 主流程）
+        _detail = _backfill_pull_stats(_detail, owner, repo, number, user, p)
+        # Issue #2324：QA 合并判定与自动合入前置检查共用同一实现（口径一致）。
         from src.api.merge_readiness import evaluate_merge_readiness
 
         _detail = {**_detail, "merge_readiness": evaluate_merge_readiness(_detail, p)}
@@ -4464,7 +4684,407 @@ def delete_pull_comment(owner: str, repo: str, number: int, comment_id: str,
     return _write_pull_comment_note(p, "DELETE", owner, repo, number, note_id, _token, scope)
 
 
-def _normalize_pull_files_diff(resp):
+# ===== Issue #6022：PR 变更统计回填 + pulls files 输出形态唯一化 =====
+
+_PULL_FILES_PAGE_SIZE = 100
+_PULL_FILES_MAX_PAGES = 20   # 20 × 100 = 2000 文件封顶（与 merge_gate 同口径，防无限翻页）
+_PULL_STAT_FIELDS = ("changed_files", "additions", "deletions")
+
+# ── 变更统计回填缓存（复审待决策 A3/A4 的处置）──────────────────────────────
+# GitCode 恒不返回统计 ⇒ 每个 pulls get 都要多打一次上游：205 文件 PR 实测
+# p50 828ms / p95 887ms（1.38MB 体，纯解析 0.2ms）。按 head sha 缓存完整答案，
+# 同一 head 的重复访问零上游开销；head 一变键即失效，无需额外失效逻辑。
+# TTL 只兜「上游内容被改而 head 未变」这类不该发生的情形，可用 env 关掉（设 0）。
+_PULL_STATS_CACHE: dict = {}          # key -> (stats, expires_at)
+_PULL_STATS_CACHE_LOCK = threading.Lock()   # get_pull 在线程池并发执行，读改写必须串行
+_PULL_STATS_FETCH_LOCKS: dict = {}          # key -> Lock（回源 single-flight，见 _pull_stats_fetch_lock）
+# 锁表上限：与 FastAPI/anyio 默认线程池（40 worker）同量级即可覆盖「同时在建的不同键」；
+# 条目只是一个 Lock 对象（几十字节），超限按最老键逐条淘汰，可用 env 调。
+_PULL_STATS_FETCH_LOCKS_MAX_DEFAULT = 64
+_PULL_STATS_CACHE_MAX = 256
+_PULL_STATS_CACHE_TTL_DEFAULT = 600.0
+# 降级（全 null）负缓存 TTL：远短于正向 600s——既不把一次上游故障钉 10 分钟，又让同键上
+# 排队的并发请求直接短路返回，而不是逐个串行重试（单次上游超时默认 25s，N 个等待者最坏
+# N×25s 串行）。设 0 = 关闭负缓存（立即重试）。
+_PULL_STATS_FAIL_TTL_DEFAULT = 15.0
+
+
+def _env_float(name: str, default: float) -> float:
+    raw = os.environ.get(name)
+    try:
+        return max(0.0, float(raw)) if raw not in (None, "") else default
+    except (TypeError, ValueError):
+        return default
+
+
+def _pull_stats_cache_ttl() -> float:
+    return _env_float("GRAPE_PULL_STATS_CACHE_TTL_S", _PULL_STATS_CACHE_TTL_DEFAULT)
+
+
+def _pull_stats_fail_ttl() -> float:
+    return _env_float("GRAPE_PULL_STATS_FAIL_TTL_S", _PULL_STATS_FAIL_TTL_DEFAULT)
+
+
+def _pull_stats_fetch_locks_max() -> int:
+    raw = os.environ.get("GRAPE_PULL_STATS_FETCH_LOCKS_MAX")
+    try:
+        return max(1, int(raw)) if raw not in (None, "") else _PULL_STATS_FETCH_LOCKS_MAX_DEFAULT
+    except (TypeError, ValueError):
+        return _PULL_STATS_FETCH_LOCKS_MAX_DEFAULT
+
+
+def _pull_stat_is_int(value) -> bool:
+    """统计字段有效值判定：只认 int（bool 是 int 子类，必须排除）。"""
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _pull_file_stat_sum(files: list, key: str):
+    """逐文件统计求和：无任何有效值时返回 None（不静默当 0），空列表返回 0。"""
+    vals = [item[key] for item in files if isinstance(item, dict) and _pull_stat_is_int(item.get(key))]
+    if vals:
+        return sum(vals)
+    return 0 if not files else None
+
+
+def _pull_page_total(files: list, pagination: dict, page: int, per_page: int):
+    """Issue #6022：单页响应可声明的**权威总数**（get/files 两侧同一推导，一处收口）。
+
+    只在总数确知时给值，否则 ``None``（禁止把页内条数冒充总数）：
+    - 上游给总数（分发层/钩子归一出的 ``_pagination.changed_files``）→ 上游值，任一页同一值；
+    - ``page == 1`` 且本页条数**不等于**请求页大小 → 本页即全量（数据流已结束，或上游
+      根本没有分页），本页条数即全量条数。GitCode v5 实测就是后者：无论
+      ``page``/``per_page`` 传什么，``/pulls/{n}/files`` 都返回**同样的全量数组**
+      （205 文件 PR 传 per_page=100 仍返回 205 条），分页参数是空参；
+    - 其余（``page > 1`` 只见一页、``page == 1`` 且恰好满页可能被截断）→ ``None``。
+    """
+    total = pagination.get("changed_files")
+    if _pull_stat_is_int(total):
+        return total
+    if page == 1 and len(files) != per_page:
+        return len(files)
+    return None
+
+
+def _pull_files_hook(provider: str):
+    """provider「PR 变更文件列表」响应归一钩子（无钩子 → ``None``，上游原样进形态识别）。
+
+    与仓库树/文件内容的 ``tree_url``/``normalize_*`` 钩子同形态：方言（字段名、单次全量/
+    截断语义）由 provider 模块收口，路由层只做平台无关的形态识别。内置 gitlab 与自建
+    GitLab 方言卡都经 ``_provider_module`` 拿到同一钩子（自建卡是族模块代理）。
+    """
+    mod = _provider_module(provider)
+    hook = getattr(mod, "normalize_pull_files", None) if mod is not None else None
+    return hook if callable(hook) else None
+
+
+def _pull_files_payload(resp, provider: str):
+    """从上游响应提取 ``(files, pagination, truncated)``；形态不可识别返回 ``(None, {}, False)``。
+
+    先过 provider 归一钩子（如 GitLab 把 ``/merge_requests/{iid}/changes`` 响应归一成
+    ``{files: [...], _pagination: {...}}``，Issue #6032），再做**平台无关**的形态识别：
+    顶层数组 / ``{files: [], _pagination: {...}}``。其余形态（错误回显 ``{"ok": true}``、
+    ``{files: null}``、字符串等）一律视为**未知**：调用方必须显式 null，禁止退化成
+    「0 变更」（Issue #6022 QA Required-1）。
+
+    ``truncated=True`` 表示上游自报**变更集本身被截断**（钩子以中性 ``truncated`` 标出）：
+    条数既不是总数，逐文件汇总也不完整 → 两侧都不得据此出数（QA 建议项 3）。
+    """
+    hook = _pull_files_hook(provider)
+    if hook is not None:
+        try:
+            resp = hook(resp)
+        except Exception as e:  # noqa: BLE001 - 归一失败按「未知形态」显式 null，不阻断端点
+            log.warning(f"pulls files: provider normalize hook failed ({provider}): {e}")
+            return None, {}, False
+    if isinstance(resp, list):
+        return [item for item in resp if isinstance(item, dict)], {}, False
+    if not isinstance(resp, dict):
+        log.warning(f"pulls files: unexpected upstream shape {type(resp).__name__}; treated as unknown")
+        return None, {}, False
+    pagination = resp.get("_pagination")
+    pagination = dict(pagination) if isinstance(pagination, dict) else {}
+    raw = resp.get("files")
+    if not isinstance(raw, list):
+        log.warning(f"pulls files: upstream dict without a files list "
+                    f"(keys={sorted(str(k) for k in resp)[:8]}); treated as unknown")
+        return None, {}, False
+    files = [item for item in raw if isinstance(item, dict)]
+    return files, pagination, resp.get("truncated") is True
+
+
+def _pull_files_fetch_all(owner: str, repo: str, number: int | str, p: str, token: str):
+    """分页拉取 PR 变更文件全量，返回 ``(files, changed_files_hint, complete)``。
+
+    ``complete=True`` 仅表示「逐文件条数与上游总数不矛盾，汇总可信」：
+    - 拿到上游总数并已收满 → complete；
+    - 上游无总数且出现短页/超长页（数据流结束、或上游根本没在分页）→ complete；
+    - 本页无新增条目（上游对任何 page 返回同一份数据）→ 数据流结束，complete；
+    - 上游总数大于实际条数（短页口径不符）、页数封顶仍满页、或上游形态不可识别
+      → ``complete=False``（无总数可用时统计不可信，调用方须显式 null）。
+
+    ⚠️ 结束条件必须同时覆盖「上游忽略分页参数」：GitCode v5 的 ``/pulls/{n}/files``
+    实测无论 ``page``/``per_page`` 传什么都返回同一份全量数组（205 文件 PR 亦然）。
+    只按 ``len(batch) < per_page`` 收尾会让这类上游被翻满 20 页、每页重下一份全量
+    （205 文件 ≈ 1.38MB × 20 ≈ 27MB），且 final ``complete=False`` 把统计打成 null。
+
+    出口即落地 ``.patch.diff`` 契约（与路由侧同一归一键，``warn=False``）：merge gate /
+    files_enrich 等非路由消费方读的是 ``patch.diff``，GitLab 的 ``/changes`` 方言把
+    diff 放在**顶层** ``.diff``，不在此收敛则闸门冲突扫描恒空（Issue #6031 QA）。
+    """
+    files: list = []
+    seen: set = set()
+    hint = None
+    complete = False
+    for page in range(1, _PULL_FILES_MAX_PAGES + 1):
+        resp = _vcs_req(p, "GET", _vcs_url(owner, repo, f"/pulls/{number}/files",
+                                           {"page": page, "per_page": _PULL_FILES_PAGE_SIZE}, p),
+                        token)
+        batch, pagination, truncated = _pull_files_payload(resp, provider=p)
+        if batch is None:
+            # 形态不可识别 → 统计未知（显式 null），不再继续翻页碰运气
+            break
+        if truncated:
+            # 上游自报变更集被截断（钩子已归一为中性 truncated）：单次全量不成立，
+            # 翻页也补不齐 → complete 保持 False（总数与逐文件汇总均显式 null）
+            break
+        batch = _normalize_pull_files_diff(batch, warn=False)
+        # Issue #6112：分页全量出口与路由侧共用同一 status 投影，避免 files_enrich/
+        # 合并闸门读到未回填的文件列表（同一上游的两个消费路径不能再分叉）。
+        batch = _project_pull_files_status(batch)
+        if hint is None and _pull_stat_is_int(pagination.get("changed_files")):
+            hint = pagination["changed_files"]
+        added = 0
+        for item in batch:
+            # 去重键只认平台无关字段（filename 由 provider 钩子保证）；无 filename 时按整条内容
+            key = (item.get("filename") or json.dumps(item, sort_keys=True, default=str))
+            if key in seen:
+                continue
+            seen.add(key)
+            files.append(item)
+            added += 1
+        if hint is not None and len(files) >= hint:
+            complete = True
+            break
+        # 结束判据（顺序敏感）：
+        #   ① 本页无新增 → 上游对任何 page 返回同一份数据（GitCode 实测），已收全；
+        #   ② 本页条数 != 请求页大小 → 数据流结束（短页），或上游无视分页返回全量（超长页）。
+        if added == 0 or len(batch) != _PULL_FILES_PAGE_SIZE:
+            if len(batch) > _PULL_FILES_PAGE_SIZE:
+                log.debug(f"pulls files: upstream ignores pagination "
+                          f"({owner}/{repo}#{number} page={page} got {len(batch)} "
+                          f"> per_page={_PULL_FILES_PAGE_SIZE}); treating as full set")
+            complete = hint is None or len(files) >= hint
+            break
+    return files, hint, complete
+
+
+def _pull_stats_from_files(owner: str, repo: str, number: int | str, p: str, token: str) -> dict:
+    """由 pulls files 汇总变更统计；总数可用则以总数为准，汇总不可信 → 显式 null。"""
+    files, hint, complete = _pull_files_fetch_all(owner, repo, number, p, token)
+    if not complete:
+        # 分页被截断 / 总数与逐文件条数矛盾：总数可用则保留上游总数，逐文件汇总显式 null
+        return {"changed_files": hint, "additions": None, "deletions": None}
+    changed = hint if hint is not None else len(files)
+    return {"changed_files": changed,
+            "additions": _pull_file_stat_sum(files, "additions"),
+            "deletions": _pull_file_stat_sum(files, "deletions")}
+
+
+def _pull_stats_cache_key(owner: str, repo: str, number, p: str, detail: dict,
+                          user: dict | None = None) -> str:
+    """统计缓存键：`(provider, owner, repo, number, head sha, 读权限桶)`。
+
+    - **head sha** 定位版本：变更集只随 head 变，head 不变即同一答案；拿不到 head sha 时
+      返回空串（不缓存）——宁可多打一次上游，也不拿别的版本的数字充数；
+    - **读权限桶**沿用同文件 `_issues_cache_scope` 的既定口径（bot 单桶 / chat 一用户一桶）：
+      命中跨桶缓存会跳过上游鉴权，而 `pulls get` 的 files 拉取正是用调用方自己的 token；
+    - owner/repo 按 `_issues_cache_key` 口径 `lower()`，避免大小写差异生成两条键。
+    """
+    head = detail.get("head")
+    sha = str(((head or {}).get("sha") if isinstance(head, dict) else "") or "").strip()
+    if not sha or sha.lower() in ("none", "null"):
+        return ""
+    scope = _issues_cache_scope(user or {})
+    return (f"{p}:{(owner or '').lower()}/{(repo or '').lower()}#{number}"
+            f"@{sha}:{scope}")
+
+
+def _pull_stats_cached(key: str):
+    """读缓存（持锁：FastAPI 在同步线程池里并发执行 get_pull，读改写必须串行）。"""
+    if not key:
+        return None
+    now = time.time()
+    with _PULL_STATS_CACHE_LOCK:
+        hit = _PULL_STATS_CACHE.get(key)
+        if hit is None:
+            return None
+        stats, expires_at = hit
+        if expires_at < now:
+            _PULL_STATS_CACHE.pop(key, None)
+            return None
+        return dict(stats)
+
+
+def _pull_stats_cache_store(key: str, stats: dict, ttl: float, *, keep_complete: bool = False) -> bool:
+    """落一条缓存（替 key，TTL 由调用方决定）；ttl<=0 = 不落。
+
+    ``keep_complete=True``：该键已有**未过期的完整**（三字段均非 null）条目时放弃本次写入
+    （返回 ``False``）。只给负缓存用：锁表满淘汰在飞锁后同一键可能同时存在两把锁
+    （见 `_pull_stats_fetch_lock`），一败一成并发时，失败方的全 null 不得覆盖刚写成的
+    完整答案（否则 15s 内 PR 统计恒 null）。正向覆盖负向是收敛方向，不需要该保护。
+    """
+    if not key or ttl <= 0:
+        return False
+    now = time.time()
+    with _PULL_STATS_CACHE_LOCK:
+        if keep_complete:
+            cur = _PULL_STATS_CACHE.get(key)
+            if cur is not None:
+                cur_stats, cur_expires_at = cur
+                if cur_expires_at >= now and not any(
+                        cur_stats.get(k) is None for k in _PULL_STAT_FIELDS):
+                    return False
+        if len(_PULL_STATS_CACHE) >= _PULL_STATS_CACHE_MAX:
+            # 简单淘汰：先清过期项，仍超限就整体清空（统计缓存可再生，不值得维护 LRU 链表）。
+            # 快照 `list(...)` 后再删除：直接对 `.items()` 推导 + pop 会在并发写时抛
+            # 「dictionary changed size during iteration」。
+            now = time.time()
+            for k in list(_PULL_STATS_CACHE):
+                if _PULL_STATS_CACHE.get(k, (None, 0.0))[1] < now:
+                    _PULL_STATS_CACHE.pop(k, None)
+            if len(_PULL_STATS_CACHE) >= _PULL_STATS_CACHE_MAX:
+                _PULL_STATS_CACHE.clear()
+        _PULL_STATS_CACHE[key] = (dict(stats), now + ttl)
+        return True
+
+
+def _pull_stats_cache_put(key: str, stats: dict) -> None:
+    """写正向缓存（只缓存**完整**答案；降级结果走 `_pull_stats_fail_put` 的短 TTL 负缓存）。"""
+    if any(stats.get(k) is None for k in _PULL_STAT_FIELDS):
+        return
+    _pull_stats_cache_store(key, stats, _pull_stats_cache_ttl())
+
+
+def _pull_stats_fail_put(key: str, stats: dict) -> None:
+    """写**负缓存**（降级全 null，短 TTL）：同键排队的并发请求直接短路返回，不再逐个串行重试。
+
+    正向 TTL 600s 会把一次上游故障钉 10 分钟，所以降级结果只活 `GRAPE_PULL_STATS_FAIL_TTL_S`
+    （默认 15s）；设 0 = 关闭负缓存（等待者醒来即重试）。
+
+    ``keep_complete=True``：同键已有未过期的完整条目时**不写**。锁表满会淘汰在飞锁
+    （`_pull_stats_fetch_lock`），此后同键可有两把锁并发回源——失败方不得把成功方刚写成
+    的完整答案覆盖成全 null（CS7-10）。
+    """
+    _pull_stats_cache_store(key, stats, _pull_stats_fail_ttl(), keep_complete=True)
+
+
+def _pull_stats_fetch_lock(key: str):
+    """同一缓存键的**回源 single-flight** 锁（冷启动并发只让一个请求打上游）。
+
+    架构守护第 5 轮建议（非发现项）：读未命中时每个线程各回源一次，同一 head 冷启动
+    瞬间 N 个并发请求会各拉一次 1.38MB 文件列表。锁表按 key 建锁、命中即复用；表满时
+    **按最老键逐条淘汰**（不是 ``clear()``：整体清空会让同键的在飞线程各拿一把新锁）。
+    被淘汰的锁若仍在飞，该键最多退化为「多回源一次」，不影响结果——失败方也不得覆盖
+    已写成的完整答案（见 `_pull_stats_fail_put` 的 ``keep_complete``）。
+    """
+    if not key:
+        return None
+    with _PULL_STATS_CACHE_LOCK:
+        lock = _PULL_STATS_FETCH_LOCKS.get(key)
+        if lock is None:
+            limit = _pull_stats_fetch_locks_max()
+            if len(_PULL_STATS_FETCH_LOCKS) >= limit:
+                # 逐条淘汰最老键（不是 clear()）：clear() 会让同键的在飞线程各拿一把新锁，
+                # single-flight 在那一刻退化。淘汰掉正被持有的锁也无害——它只是不再被复用。
+                for stale in list(_PULL_STATS_FETCH_LOCKS)[: max(1, len(_PULL_STATS_FETCH_LOCKS) - limit + 1)]:
+                    _PULL_STATS_FETCH_LOCKS.pop(stale, None)
+            lock = threading.Lock()
+            _PULL_STATS_FETCH_LOCKS[key] = lock
+        return lock
+
+
+def _pull_stats_fetch_and_cache(owner: str, repo: str, number, p: str, user: dict, key: str) -> dict:
+    """回源 + 写缓存；任何失败都降级为全 null（不阻断 PR 详情主流程）。
+
+    失败写**短 TTL 负缓存**：否则同键排队的并发线程等锁醒来仍不命中，会各自回源一次，
+    把「并行失败」放大成 N 次串行上游时延（上游单次超时默认 25s）。
+    """
+    try:
+        stats = _pull_stats_from_files(owner, repo, number, p, _repo_token(owner, repo, user, p))
+    except Exception as e:  # noqa: BLE001 - 单项回填失败不得阻断 PR 详情主流程
+        log.warning(f"pull stats backfill failed (degrade to null) {owner}/{repo}#{number}: {e}")
+        stats = {k: None for k in _PULL_STAT_FIELDS}
+        try:
+            _pull_stats_fail_put(key, stats)
+        except Exception as ce:  # noqa: BLE001 - 负缓存写失败只是退化回串行，不影响结果
+            log.warning(f"pull stats negative cache write failed {owner}/{repo}#{number}: {ce}")
+        return stats
+    try:
+        _pull_stats_cache_put(key, stats)
+    except Exception as e:  # noqa: BLE001 - 缓存写失败绝不影响详情主流程
+        log.warning(f"pull stats cache write failed {owner}/{repo}#{number}: {e}")
+    return stats
+
+
+def _backfill_pull_stats(detail: dict, owner: str, repo: str, number: int | str,
+                         user: dict, p: str) -> dict:
+    """Issue #6022：get_pull 缺统计时由 files 回填；拉取失败降级 null 不阻断主流程。
+
+    时延（复审待决策 A3/A4）：GitCode 恒不返回统计 ⇒ 每个 pulls get 都要多打一次上游，
+    205 文件 PR 实测 p50 828ms / p95 887ms（≈1.38MB 体，纯解析仅 0.2ms）。故按
+    `(provider, repo, number, head sha, 读权限桶)` 缓存完整结果：同一 head 的重复访问零上游
+    开销，head 一变键即失效（不需要额外失效逻辑）。
+    """
+    missing = [k for k in _PULL_STAT_FIELDS if not _pull_stat_is_int(detail.get(k))]
+    if not missing:
+        return detail
+    key = _pull_stats_cache_key(owner, repo, number, p, detail, user)
+    stats = _pull_stats_cached(key)
+    if stats is None:
+        lock = _pull_stats_fetch_lock(key)
+        if lock is None:
+            stats = _pull_stats_fetch_and_cache(owner, repo, number, p, user, key)
+        else:
+            with lock:
+                # 双检：等锁期间同键的另一个请求可能已经把答案写进缓存
+                stats = _pull_stats_cached(key)
+                if stats is None:
+                    stats = _pull_stats_fetch_and_cache(owner, repo, number, p, user, key)
+    return {**detail, **{k: stats.get(k) for k in missing}}
+
+
+def _pull_files_normalize(resp, *, p: str, page: int = 1,
+                          per_page: int = _PULL_FILES_PAGE_SIZE) -> dict:
+    """Issue #6022：pulls files 输出形态唯一化，恒为 ``{files: [], _pagination: {...}}``。
+
+    与 ``_pull_files_fetch_all`` 共用同一形态识别（``_pull_files_payload``，先过 provider
+    归一钩子）：
+    - 包装对象形态（``{files, _pagination}``，含钩子归一后的 GitLab）：保留其
+      ``_pagination``（changed_files 为总数，额外键保留）；
+    - 顶层数组（GitCode v5 / GitHub / GitLab 钩子外的一切平台）：在此收敛为包装对象。
+      无上游总数可读（响应头不在 _vcs_req 契约内）：第 1 页条数 ``!= per_page`` 时条数
+      即全量（数据流已结束，或上游根本没分页——GitCode 实测如此），恰好满页 / page>1
+      一律显式 null；
+    - 钩子标注 ``truncated``（变更集被上游截断，如 GitLab overflow）→ 显式 null；
+    - 不可识别形态：``files=[]`` 且 ``changed_files=null``，与 pulls get 的三字段 null 同口径。
+
+    ``p``（provider）**必传且 keyword-only**：无默认值，漏传 → ``TypeError``；旧位置形态
+    ``(resp, page, per_page)`` 同样 TypeError（不静默把 page 当 provider）——provider 未传
+    会让 GitLab 方言退化成「未知形态 → 显式 null」（QA Standards-2）。
+    """
+    files, pagination, truncated = _pull_files_payload(resp, provider=p)
+    known = files is not None
+    files = files or []
+    # 总数推导与 pulls get 同一 helper（_pull_page_total）：两端口径一处收口，单页条数不冒充总数
+    changed = None if (truncated or not known) else _pull_page_total(
+        files, pagination, page, per_page)
+    out = {"page": page, "per_page": per_page, "changed_files": changed}
+    # 上游额外分页键保留；page/per_page/changed_files 以本端口径为准（不改上游语义）
+    out.update({k: v for k, v in pagination.items() if k not in out})
+    return {"files": files, "_pagination": out}
+
+
+def _normalize_pull_files_diff(resp, warn: bool = True):
     """Issue #731: normalize pull files diff field path to unified ``.patch.diff``.
 
     GitCode may return file objects with a top-level ``.diff`` string (mixed structure
@@ -4505,11 +5125,171 @@ def _normalize_pull_files_diff(resp):
             item["patch"] = {"diff": diff_text}
         final = item.get("patch")
         if not isinstance(final, dict) or not final.get("diff"):
-            log.warning(f"Pull files diff consistency check failed for {item.get('filename')!r}: "
-                        "no non-empty diff at .patch.diff after normalization")
+            if warn:
+                log.warning(f"Pull files diff consistency check failed for {item.get('filename')!r}: "
+                            "no non-empty diff at .patch.diff after normalization")
     return resp
 
 
+
+
+# ===== PR files 变更类型 status 回填（Issue #6112）=====
+
+# GitCode v5 只给新增文件返回 status（"added"），修改/删除/重命名条目省略该字段。
+# 出参契约要求每项都有可消费的变更类型；回填顺序见 _project_pull_files_status。
+_PULL_FILE_STATUS_ALIASES = {
+    "added": "added", "created": "added", "new": "added", "add": "added", "a": "added",
+    "modified": "modified", "changed": "modified", "updated": "modified",
+    "edit": "modified", "modify": "modified", "m": "modified",
+    "removed": "removed", "deleted": "removed", "delete": "removed", "d": "removed",
+    "renamed": "renamed", "rename": "renamed", "r": "renamed",
+    # 上游显式值原样保留：不把 unchanged 改写成 modified（同端点 diff_unavailable_reason
+    # 的 empty_file 判定依赖该值），也不把 copied 改写成 added 丢掉「复制」语义。
+    "unchanged": "unchanged", "copied": "copied", "copy": "copied",
+}
+
+_PULL_FILE_HUNK_RE = re.compile(r"^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@", re.M)
+
+# 变更类型标记只允许出现在首个@@之前的「头部区」，且必须行首锚定：修改文件正文里的
+# 「+--- /dev/null」「+new file mode」「+rename from ...」等字面量不能被误判为新增/删除/改名。
+_PULL_FILE_ADD_HEADER_RE = re.compile(r"^(?:new file mode|--- /dev/null$)", re.M)
+_PULL_FILE_REMOVE_HEADER_RE = re.compile(r"^(?:deleted file mode|\+\+\+ /dev/null$)", re.M)
+_PULL_FILE_RENAME_HEADER_RE = re.compile(r"^(?:rename from|rename to)\b", re.M)
+
+
+def _canonical_pull_file_status(value):
+    """显式 status 归一为规范枚举；未知/缺失返回 None（交给后续推断）。"""
+    if not isinstance(value, str):
+        return None
+    return _PULL_FILE_STATUS_ALIASES.get(value.strip().lower())
+
+
+# GitCode v5 在 ``patch`` 内提供权威变更类型布尔标记（PR #3074 实测 64/64 条目均有
+# ``new_file``/``deleted_file``/``renamed_file``），item 级 ``status`` 只在新增文件出现。
+# 这三个标记是平台真值，必须优先于任何 diff 文本/行数推断消费。
+_PULL_FILE_PATCH_FLAG_KEYS = ("new_file", "deleted_file", "renamed_file")
+
+
+def _pull_file_status_from_flags(*sources):
+    """按上游布尔标记判定变更类型；标记缺失（非 GitCode/GitLab 形态）返回 None。
+
+    只把 ``True`` 当作权威信号：``renamed`` > ``new_file`` > ``deleted_file``（改名条目
+    可能同时带新增/删除标记，语义上先判改名）。标记存在但全为 ``False`` 不是变更类型，
+    由调用方在显式 status 之后按 ``modified`` 兜底——避免把上游显式 ``unchanged`` 等
+    权威值提前改写成 modified。
+    """
+    for flag, status in (("renamed_file", "renamed"), ("new_file", "added"), ("deleted_file", "removed")):
+        if any(isinstance(source, dict) and source.get(flag) is True for source in sources):
+            return status
+    return None
+
+
+def _pull_file_has_flags(*sources) -> bool:
+    """上游是否带权威布尔标记（即使全为 False，也说明这是普通修改）。"""
+    return any(isinstance(source, dict) and
+               any(key in source for key in _PULL_FILE_PATCH_FLAG_KEYS)
+               for source in sources)
+
+
+def _pull_diff_header(diff: str) -> str | None:
+    """返回首个 ``@@`` 之前的头部区；无 hunk 行时返回整段（纯头部 diff）。
+
+    纯头部 diff（空文件新增/删除、100% 改名）没有 ``@@``，头部区就是全文；此时仍要
+    探测行首锚定的 git 标记，否则会把可证的新增/删除/改名误判成 modified。
+    """
+    head = _PULL_FILE_HUNK_RE.search(diff)
+    return diff[:head.start()] if head else diff
+
+
+def _pull_file_is_renamed(item: dict, diff: str) -> bool:
+    """重命名标记：上游改名布尔位、路径字段、或头部区的 rename from/to 头。
+
+    ``old_path`` 在 GitLab/Gitcode 的**普通修改**条目上也存在且等于 ``filename``；
+    只有旧路径与新路径确实不同才是改名，不能只看真值（否则所有条目都被判 renamed）。
+    """
+    if item.get("renamed_file") is True:
+        return True
+    old = item.get("previous_filename") or item.get("old_path") or item.get("old_filename")
+    new = item.get("filename") or item.get("new_path") or ""
+    if old and old != new:
+        return True
+    header = _pull_diff_header(diff)
+    return bool(header and _PULL_FILE_RENAME_HEADER_RE.search(header))
+
+
+def _pull_file_status_from_diff(diff: str) -> str | None:
+    """按统一 diff 的头部/首个 hunk 判断变更类型；无法证明时返回 modified。
+
+    - 头部区（首个 ``@@`` 之前；无 hunk 时即全文）只认行首锚定的 git 标记：
+      new/deleted file mode、``--- /dev/null``/``+++ /dev/null``；
+    - 头部缺失时 ``@@ -0,0 +1,N`` 存在歧义：既可能是新文件，也可能是空文件追加
+      （GitCode 对省略 status 的文件更可能是修改）。F2 取舍：无头部时优先判 modified，
+      只有带了 new file mode/``--- /dev/null`` 头部的新增才判 added。
+    """
+    header = _pull_diff_header(diff) or ""
+    if _PULL_FILE_ADD_HEADER_RE.search(header):
+        return "added"
+    if _PULL_FILE_REMOVE_HEADER_RE.search(header):
+        return "removed"
+    head = _PULL_FILE_HUNK_RE.search(diff)
+    if head:
+        old_start, new_start = int(head.group(1)), int(head.group(2))
+        if new_start == 0 and old_start > 0:
+            return "removed"
+    return "modified"
+
+
+def _project_pull_files_status(resp):
+    """Issue #6112: 为每个 PR 文件条目回填规范 ``status``。
+
+    优先级（权威在前，推断兜底）：
+    1. 上游布尔标记为真（``patch`` 或 item 级 new_file/deleted_file/renamed_file）
+       → added/removed/renamed
+    2. 上游显式 status（同义词归一；已登记的 unchanged/copied 原样保留，未知值继续推断）
+    3. 改名标记（旧路径与新路径不同、或 diff 的 rename from/to）→ ``renamed``
+    4. 上游布尔标记存在但全为 false → ``modified``（证明文件仍在）
+    5. 统一 diff 头（new/deleted file mode、/dev/null、hunk 起始行 0）→ added/removed/modified
+    6. 无任何可证信号 → ``modified``
+
+    入口是「PR 变更文件列表」，出现在此即已发生变更，故无任何可证信号时保守取
+    ``modified``——**绝不回填 ``unchanged``**。尤其二进制/超大文件上传省略 diff
+    （``diff_unavailable_reason=binary/too_large``）但仍是真实变更，标 ``unchanged``
+    会与其原因自相矛盾（QA F2）。上游显式给出的 ``unchanged`` 是权威值，不能改写。
+    """
+    for item in _iter_pull_file_dicts(resp):
+        patch = item.get("patch")
+        diff = item.get("diff")
+        if not isinstance(diff, str) or not diff:
+            diff = patch.get("diff") if isinstance(patch, dict) else ""
+        if not isinstance(diff, str):
+            diff = ""
+
+        flagged = _pull_file_status_from_flags(item, patch)
+        if flagged:
+            item["status"] = flagged
+            continue
+
+        explicit = _canonical_pull_file_status(item.get("status"))
+        if explicit:
+            item["status"] = explicit
+            continue
+
+        if _pull_file_is_renamed(item, diff):
+            item["status"] = "renamed"
+            continue
+
+        if _pull_file_has_flags(item, patch):
+            item["status"] = "modified"
+            continue
+
+        inferred = _pull_file_status_from_diff(diff) if diff else None
+        if inferred:
+            item["status"] = inferred
+            continue
+        # 无 diff 可判：二进制/too_large 或行数证明内容变化 → modified；行数均零/缺失
+        # （无法证明）也不得标 unchanged，列表内条目默认按 modified 处理。
+        item["status"] = "modified"
+    return resp
 
 
 # ===== PR files 顶层 diff 别名投影（Issue #1786，#1790/#1786 移植）=====
@@ -4624,7 +5404,24 @@ def _project_pull_files_diff(resp):
                         "Issue #731: file diff content is always normalized to the unified field path .patch.diff; "
                         "top-level .diff (if returned by the provider) is merged into .patch.diff. "
                         "Issue #750: doubly JSON-encoded patch strings are inner-decoded, so .patch.diff "
-                        "is always a bare diff text string (single json.loads downstream).")
+                        "is always a bare diff text string (single json.loads downstream). "
+                        "Issue #6022: the response shape is always `{files: [], _pagination: {...}}` for every provider "
+                        "(GitHub's top-level array is wrapped here; GitLab /merge_requests/{iid}/changes `changes[]` is "
+                        "unpacked into file objects). `_pagination` always carries page/per_page/changed_files, where "
+                        "`_pagination.changed_files` is the authoritative total only when it is actually knowable: the "
+                        "provider's own total, or a short first page (end of stream). On a full first page, any page>1, "
+                        "an unrecognizable upstream shape, or a GitLab `overflow=true` (change set truncated upstream) it "
+                        "is explicit null — never the page's item count, never a silent 0. pulls get backfills its "
+                        "changed_files/additions/deletions from this endpoint by paging through with the same total rule, "
+                        "so pulls get.changed_files == pulls files._pagination.changed_files whenever the latter is "
+                        "non-null; when it is null the single page cannot determine the total — use pulls get instead. "
+                        "Issue #6032: provider dialects (GitLab /changes entry fields, unpaged single-shot set, "
+                        "truncation flag) are normalized inside the provider module hook; this route only recognizes "
+                        "neutral shapes (top-level array / {files: [...], _pagination: {...}}). "
+                        "Issue #6112: every file entry carries a status. Provider-supplied values "
+                        "(including unchanged/copied) are preserved; when omitted, status is inferred from "
+                        "authoritative patch flags (new_file/deleted_file/renamed_file) first, then rename "
+                        "markers and diff headers. Inference never returns unchanged.")
 def list_pull_files(owner: str, repo: str, number: int, page: int = Query(1, ge=1),
                     per_page: int = Query(100, ge=1, le=100),
                     user: dict = Depends(get_current_user_or_api_key), p: str = Depends(_provider)):
@@ -4633,8 +5430,13 @@ def list_pull_files(owner: str, repo: str, number: int, page: int = Query(1, ge=
     resp = _vcs_req(p, "GET", _vcs_url(owner, repo, f"/pulls/{number}/files",
                                        {"page": page, "per_page": per_page}, p),
                     _repo_token(owner, repo, user, p))
+    # Issue #6022：先收敛输出形态（恒为 {files, _pagination}，GitHub 顶层数组在此包裹）
+    out = _pull_files_normalize(resp, p=p, page=page, per_page=per_page)
+    # Issue #6112：回填变更类型 status（上游仅新增文件带 status）
     # Issue #1786（#1790/#1786 移植）：归一化后纯投影——顶层 diff 别名 + diff_unavailable_reason
-    return _project_pull_files_diff(_normalize_pull_files_diff(resp))
+    out["files"] = _project_pull_files_status(
+        _project_pull_files_diff(_normalize_pull_files_diff(out["files"])))
+    return out
 
 
 # ── Issue #996：产物预检/清理（由 weekly-10 迁入） ──

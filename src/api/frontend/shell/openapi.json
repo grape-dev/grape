@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Agentic DevOps API",
-    "version": "2.3.1a1",
+    "version": "2.3.1b1",
     "x-grape-local-cli-commands": [
       "git",
       "refresh",
@@ -2302,6 +2302,174 @@
             "application/json": {
               "schema": {
                 "$ref": "#/components/schemas/SceneRecommendConfigBody"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "user_only"
+      }
+    },
+    "/api/repos/{owner}/{repo}/issue-closed-autoclose": {
+      "get": {
+        "tags": [
+          "repos"
+        ],
+        "summary": "Get issue-closed autoclose switch",
+        "description": "Reads the repo/scene level optional switch controlling whether a requirement card is auto-cancelled when its source Issue is closed (default off).",
+        "operationId": "repos_issue_closed_autoclose_get",
+        "parameters": [
+          {
+            "name": "owner",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Owner"
+            }
+          },
+          {
+            "name": "repo",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Repo"
+            }
+          },
+          {
+            "name": "provider",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "平台（同名仓跨平台隔离用，可空）",
+              "default": "",
+              "title": "Provider"
+            },
+            "description": "平台（同名仓跨平台隔离用，可空）"
+          },
+          {
+            "name": "scene_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "场景级开关的场景 ID（可空=只看仓库级）",
+              "default": "",
+              "title": "Scene Id"
+            },
+            "description": "场景级开关的场景 ID（可空=只看仓库级）"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "user_only"
+      },
+      "put": {
+        "tags": [
+          "repos"
+        ],
+        "summary": "Set issue-closed autoclose switch",
+        "description": "Sets the repo-level (scene_id empty) or scene-level (scene_id given) optional switch; default off preserves existing behavior.",
+        "operationId": "repos_issue_closed_autoclose_set",
+        "parameters": [
+          {
+            "name": "owner",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Owner"
+            }
+          },
+          {
+            "name": "repo",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Repo"
+            }
+          },
+          {
+            "name": "provider",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "平台（同名仓跨平台隔离用，可空）",
+              "default": "",
+              "title": "Provider"
+            },
+            "description": "平台（同名仓跨平台隔离用，可空）"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/IssueClosedAutocloseBody"
               }
             }
           }
@@ -4885,7 +5053,7 @@
           "git-repo"
         ],
         "summary": "Get pull request",
-        "description": "Returns a single pull request. Issue #2324: attaches merge_readiness, the shared combined merge judgement (mergeable && can_merge_check && approval_reviewers_required_passed) also used by the pre-merge check.",
+        "description": "Returns a single pull request. Issue #2324: attaches merge_readiness, the shared combined merge judgement (mergeable && can_merge_check && approval_reviewers_required_passed) also used by the pre-merge check. Issue #6022: changed_files/additions/deletions are backfilled from pulls files when the provider omits them (GitCode does not return change stats on /pulls/{number}); the total follows the same rule as pulls files (provider total first, otherwise the fully paged count). When upstream genuinely has no total (2000-file page cap, GitLab overflow=true, unrecognizable shape) or the files fetch fails, the fields are explicit null — never a silent 0. A null `pulls files._pagination.changed_files` only means that single page cannot determine the total; this endpoint's paged count is the authoritative value in that case. Issue #6032: the per-provider response dialect is normalized by the provider hook before this route reads it, so both endpoints share one neutral shape.",
         "operationId": "gitrepo_pulls_get",
         "parameters": [
           {
@@ -5616,7 +5784,7 @@
           "git-repo"
         ],
         "summary": "List PR changed files",
-        "description": "Lists files changed in a pull request. Issue #585: page/per_page pass through to the provider (GitHub default per_page=30 silently truncated large PRs; default here is per_page=100). For changed_files>100 PRs, page through manually; tree --depth recursive is a fallback for huge PRs. Issue #731: file diff content is always normalized to the unified field path .patch.diff; top-level .diff (if returned by the provider) is merged into .patch.diff. Issue #750: doubly JSON-encoded patch strings are inner-decoded, so .patch.diff is always a bare diff text string (single json.loads downstream).",
+        "description": "Lists files changed in a pull request. Issue #585: page/per_page pass through to the provider (GitHub default per_page=30 silently truncated large PRs; default here is per_page=100). For changed_files>100 PRs, page through manually; tree --depth recursive is a fallback for huge PRs. Issue #731: file diff content is always normalized to the unified field path .patch.diff; top-level .diff (if returned by the provider) is merged into .patch.diff. Issue #750: doubly JSON-encoded patch strings are inner-decoded, so .patch.diff is always a bare diff text string (single json.loads downstream). Issue #6022: the response shape is always `{files: [], _pagination: {...}}` for every provider (GitHub's top-level array is wrapped here; GitLab /merge_requests/{iid}/changes `changes[]` is unpacked into file objects). `_pagination` always carries page/per_page/changed_files, where `_pagination.changed_files` is the authoritative total only when it is actually knowable: the provider's own total, or a short first page (end of stream). On a full first page, any page>1, an unrecognizable upstream shape, or a GitLab `overflow=true` (change set truncated upstream) it is explicit null — never the page's item count, never a silent 0. pulls get backfills its changed_files/additions/deletions from this endpoint by paging through with the same total rule, so pulls get.changed_files == pulls files._pagination.changed_files whenever the latter is non-null; when it is null the single page cannot determine the total — use pulls get instead. Issue #6032: provider dialects (GitLab /changes entry fields, unpaged single-shot set, truncation flag) are normalized inside the provider module hook; this route only recognizes neutral shapes (top-level array / {files: [...], _pagination: {...}}). Issue #6112: every file entry carries a status. Provider-supplied values (including unchanged/copied) are preserved; when omitted, status is inferred from authoritative patch flags (new_file/deleted_file/renamed_file) first, then rename markers and diff headers. Inference never returns unchanged.",
         "operationId": "gitrepo_pulls_files",
         "parameters": [
           {
@@ -7731,7 +7899,7 @@
           "events"
         ],
         "summary": "List repository events",
-        "description": "Paged event list for a repository with optional filters. `issue` accepts `n`/`#n`/`##n` (normalized to `#n`, exact match on events.issue_id; legacy bare-numeric rows matched too); it uses the SAME scope as the issues views: rows with `entity_type='pull_request'` are excluded, so the count equals `issues detail.events_count` / `issues events.total` (PR-linked events stay visible without the filter or via `#pr_<n>`); `#pr_<n>` is passed through as-is; empty or `#0` yields an empty result. `seq` is an exact match on the live events table `seq` (0/1 hit, ANDed with `issue`); COUNT uses the same filter as the list. Responses carry `seq_scope=live`: `seq` is this deployment's global monotonic events-table sequence and is NOT guaranteed identical across deployments/environments; archive pipeline segments use a separate sequence domain (tagged `seq_source=archive`).",
+        "description": "Paged event list for a repository with optional filters. `issue` accepts `n`/`#n`/`##n` (normalized to `#n`, exact match on events.issue_id; legacy bare-numeric rows matched too); it uses the SAME scope as the issues views: rows with `entity_type='pull_request'` are excluded, so the count equals `issues detail.events_count` / `issues events.total` (PR-linked events stay visible without the filter or via `#pr_<n>`); `#pr_<n>` is passed through as-is; empty or `#0` yields an empty result. `issue_number` (Issue #6027) is an accepted alias of `issue` with identical normalization/scope (matching the `issues` group naming); pass either, or both only when they normalize to the same target (else 400). `seq` is an exact match on the live events table `seq` (0/1 hit, ANDed with the effective issue filter); COUNT uses the same filter as the list. Responses carry `seq_scope=live`: `seq` is this deployment's global monotonic events-table sequence and is NOT guaranteed identical across deployments/environments; archive pipeline segments use a separate sequence domain (tagged `seq_source=archive`).",
         "operationId": "events_list",
         "parameters": [
           {
@@ -7805,6 +7973,24 @@
             "description": "Filter by issue: `n`/`#n`/`##n` normalized to `#n`; same scope as the issues views (excludes entity_type='pull_request'); `#pr_<n>` passthrough; empty or `#0` returns an empty result"
           },
           {
+            "name": "issue_number",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Issue #6027: alias of `issue` (same normalization/scope), aligning the `events` group with the `issues` group naming. Pass either `issue` or `issue_number`; passing both with different normalized targets returns 400.",
+              "title": "Issue Number"
+            },
+            "description": "Issue #6027: alias of `issue` (same normalization/scope), aligning the `events` group with the `issues` group naming. Pass either `issue` or `issue_number`; passing both with different normalized targets returns 400."
+          },
+          {
             "name": "seq",
             "in": "query",
             "required": false,
@@ -7818,10 +8004,10 @@
                   "type": "null"
                 }
               ],
-              "description": "Exact match on the live events table `seq` (this deployment's global monotonic sequence; archive pipelines use a separate domain). 0/1 hit; ANDed with `issue` when both are given; page offset is ignored",
+              "description": "Exact match on the live events table `seq` (this deployment's global monotonic sequence; archive pipelines use a separate domain). 0/1 hit; ANDed with the effective issue filter (`issue` or `issue_number`) when both are given; page offset is ignored",
               "title": "Seq"
             },
-            "description": "Exact match on the live events table `seq` (this deployment's global monotonic sequence; archive pipelines use a separate domain). 0/1 hit; ANDed with `issue` when both are given; page offset is ignored"
+            "description": "Exact match on the live events table `seq` (this deployment's global monotonic sequence; archive pipelines use a separate domain). 0/1 hit; ANDed with the effective issue filter (`issue` or `issue_number`) when both are given; page offset is ignored"
           }
         ],
         "responses": {
@@ -12170,6 +12356,71 @@
             "content": {
               "application/json": {
                 "schema": {}
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "user_only"
+      }
+    },
+    "/api/settings/llm-credentials/{cred_id}/toggle": {
+      "put": {
+        "tags": [
+          "settings"
+        ],
+        "summary": "Toggle LLM credential",
+        "description": "Enable/disable a user-owned LLM credential (owner only).",
+        "operationId": "settings_llm_credential_toggle",
+        "parameters": [
+          {
+            "name": "cred_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Cred Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": true,
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
               }
             }
           }
@@ -18731,6 +18982,18 @@
               "type": "integer",
               "title": "Issue Id"
             }
+          },
+          {
+            "name": "include_consistency",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "description": "Issue #5990: include a read-only platform/VCS state consistency check (platform status/stage vs VCS issue state; no write side effects).",
+              "default": false,
+              "title": "Include Consistency"
+            },
+            "description": "Issue #5990: include a read-only platform/VCS state consistency check (platform status/stage vs VCS issue state; no write side effects)."
           }
         ],
         "responses": {
@@ -31694,7 +31957,7 @@
           "force": {
             "type": "boolean",
             "title": "Force",
-            "description": "立即派发：越过 downstream_running / duplicate_key / active_dispatch 三类派发门禁并立即新建事件。顶层 force（body 顶层）与 payload.force=true 语义等价，任一处为 true 即生效。Issue #2248：idempotency_key 命中终态旧事件（completed/failed/cancelled/timeout）时，force=true 同样越过幂等命中短路，按派生新轮次键落库；活跃事件命中仍返回原事件。注意：对派发门禁（issue+scene+agent 时间窗）更换 idempotency_key 无效。修复轮建议使用带轮次/PR head sha 的新键（如 issue-<N>-a2a-qa-r<轮次>-<sha7>）。Issue #5379：force=true 同时放行 QA 复审的 qa_review_* 门禁（合法重审/人工强制场景），不绕过真实并发保护。",
+            "description": "立即派发：越过 downstream_running / duplicate_key / active_dispatch 三类派发门禁并立即新建事件。顶层 force（body 顶层）与 payload.force=true 语义等价，任一处为 true 即生效。Issue #2248：idempotency_key 命中终态旧事件（completed/failed/cancelled/timeout）时，force=true 同样越过幂等命中短路，按派生新轮次键落库；活跃事件命中仍返回原事件。注意：对派发门禁（issue+scene+agent 时间窗）更换 idempotency_key 无效。修复轮建议使用带轮次/PR head sha 的新键（如 issue-<N>-a2a-qa-r<轮次>-<sha7>）。Issue #5379：force=true 同时放行 QA 复审的 qa_review_* 门禁（合法重审/人工强制场景），不绕过真实并发保护。Issue #6047：对「平台任务 cancelled 且 VCS Issue 仍 open」的生命周期门禁，force=true 可越过并立即重发；VCS Issue 已 closed / VCS 状态不可确认（unknown）时 force=true 一律不放行。",
             "default": false
           },
           "source_event_seq": {
@@ -32809,6 +33072,15 @@
             "type": "boolean",
             "title": "Allow cross-issue write",
             "description": "Explicit opt-in for writing to an Issue/PR whose number differs from the current task Issue (parent/child/sibling/collaborating issues). Default false keeps the pre-release consistency guard. When true the guard re-authorizes instead of bypassing: the session token must belong to this repository and the target Issue must exist here (probe failure is fail-closed), and the allowed write is recorded in grape_t_release_guard_cross_issue_audit. Does not change body-anchor semantics for other issues beyond opting out for this request.",
+            "default": false,
+            "examples": [
+              true
+            ]
+          },
+          "allow_platform_fallback": {
+            "type": "boolean",
+            "title": "Allow platform event fallback when the VCS issue is missing",
+            "description": "平台台账有 Issue 但 VCS 侧缺号时，true=评论落平台事件流（degraded），false=返回 404 + error_code=VCS_ISSUE_MISSING",
             "default": false,
             "examples": [
               true
@@ -34823,6 +35095,23 @@
         ],
         "title": "InstallationStatusBody"
       },
+      "IssueClosedAutocloseBody": {
+        "properties": {
+          "enabled": {
+            "type": "boolean",
+            "title": "Enabled",
+            "default": false
+          },
+          "scene_id": {
+            "type": "string",
+            "title": "Scene Id",
+            "default": ""
+          }
+        },
+        "type": "object",
+        "title": "IssueClosedAutocloseBody",
+        "description": "Issue #6020：源 Issue 关闭自动收口开关。\n\n``scene_id`` 非空 = 写场景级开关；为空 = 写仓库级开关。默认关闭。"
+      },
       "IssueCreateBody": {
         "properties": {
           "title": {
@@ -36156,6 +36445,11 @@
           "run_token": {
             "type": "string",
             "title": "Run Token",
+            "default": ""
+          },
+          "queue_wait": {
+            "type": "string",
+            "title": "Queue Wait",
             "default": ""
           }
         },
@@ -38525,85 +38819,6 @@
         },
         "type": "object",
         "title": "ProgressBody"
-      },
-      "FeedbackBody": {
-        "properties": {
-          "seq": {
-            "type": "integer",
-            "title": "Seq"
-          },
-          "feedback_type": {
-            "type": "string",
-            "title": "Feedback Type",
-            "default": "create_issue"
-          },
-          "comment": {
-            "type": "string",
-            "title": "Comment",
-            "default": ""
-          }
-        },
-        "type": "object",
-        "required": [
-          "seq"
-        ],
-        "title": "FeedbackBody"
-      },
-      "ConfigBody": {
-        "properties": {
-          "sandbox_mode": {
-            "type": "string",
-            "title": "Sandbox Mode",
-            "default": "required"
-          },
-          "degrade_policy": {
-            "type": "string",
-            "title": "Degrade Policy",
-            "default": "compatible"
-          }
-        },
-        "type": "object",
-        "title": "ConfigBody",
-        "description": "沙箱配置 body。"
-      },
-      "WhitelistBody": {
-        "properties": {
-          "backend_name": {
-            "type": "string",
-            "title": "Backend Name"
-          },
-          "domain": {
-            "type": "string",
-            "title": "Domain"
-          },
-          "method": {
-            "type": "string",
-            "title": "Method"
-          },
-          "path_prefix": {
-            "type": "string",
-            "title": "Path Prefix",
-            "default": "*"
-          },
-          "scheme": {
-            "type": "string",
-            "title": "Scheme",
-            "default": "https"
-          },
-          "port": {
-            "type": "integer",
-            "title": "Port",
-            "default": 443
-          }
-        },
-        "type": "object",
-        "required": [
-          "backend_name",
-          "domain",
-          "method"
-        ],
-        "title": "WhitelistBody",
-        "description": "五维白名单规则 body。"
       }
     },
     "securitySchemes": {
@@ -38624,8 +38839,11 @@
     }
   },
   "x-changelog": {
-    "version": "2.3.1a1",
-    "added": [],
+    "version": "2.3.1b1",
+    "added": [
+      "/api/orgs/{org_id}/provision/upgrade",
+      "/api/repos/{owner}/{repo}/issue-closed-autoclose"
+    ],
     "removed": [],
     "deprecated": [
       "/api/dashboard/efficiency"
@@ -38638,7 +38856,9 @@
         "was": "str | list[str]（字符串逗号串透传）",
         "now": "list[str] only（非数组 422）",
         "reason": "#4323 字符串形态静默错挂（用户反馈 14059）——错挂不可逆，宁可显式失败",
-        "migration": "调用方把 \"bug,P1\" 改为 [\"bug\",\"P1\"]"
+        "migration": "调用方把 \"bug,P1\" 改为 [\"bug\",\"P1\"]",
+        "since": "2.3.1a1",
+        "pr": "#2561"
       },
       {
         "operationId": "gitrepo_issues_comments_list",
@@ -38646,7 +38866,9 @@
         "was": "顶层数组（上游单页 20 条静默截断）",
         "now": "信封 {comments,total,page,per_page,has_more,truncated}（shape=array 保留兼容期）",
         "reason": "#4092 静默截断与不可定位",
-        "migration": "jq '.[]' → '.comments[]'，或显式 ?shape=array 过渡"
+        "migration": "jq '.[]' → '.comments[]'，或显式 ?shape=array 过渡",
+        "since": "2.3.1a1",
+        "pr": "#2561"
       },
       {
         "operationId": "gitrepo_contents_root",
@@ -38654,7 +38876,9 @@
         "was": "200 + []（与空目录不可区分）",
         "now": "404 + error_code=ref_not_found（回带 ref/path）",
         "reason": "#3317/#3518/#4455 静默成功语义修复——证据链错标",
-        "migration": "200[] 判空逻辑 → 404 处理；需要列举根目录时省略 ref"
+        "migration": "200[] 判空逻辑 → 404 处理；需要列举根目录时省略 ref",
+        "since": "2.3.1a1",
+        "pr": "#2561"
       },
       {
         "operationId": "gitrepo_pulls_comments_list",
@@ -38662,7 +38886,9 @@
         "was": "上游升序首页（最新评论在末页，列表最后一条=最新）",
         "now": "默认按时间倒序回读最新一页（order=asc 显式保留旧行为）",
         "reason": "#3608 create 假成功回验——默认读回最新评论，旧调用方显式 order=asc 完全兼容",
-        "migration": "依赖升序语义的调用方显式传 order=asc（分页透传行为不变）"
+        "migration": "依赖升序语义的调用方显式传 order=asc（分页透传行为不变）",
+        "since": "2.3.1a1",
+        "pr": "#2561"
       },
       {
         "operationId": "skills_detail",
@@ -38670,7 +38896,9 @@
         "was": "get_current_user_or_api_key_or_admin + 管理台限官方技能守卫在 detail 局部（Issue #3855）",
         "now": "同依赖 get_current_user_or_api_key_or_admin；3855 守卫上移到 _skill_read_access 谓词层（admin 仅 official，detail/files/versions/related/comments/sub 全族同口径，非官方 403）",
         "reason": "守卫位置从单端点上移到读授权单一谓词（Issue #4018 收口的延续），行为语义与 base 一致：管理台仍可读官方技能 200、读非官方 403；普通用户侧无变化",
-        "migration": "无迁移——管理台行为与 base 完全一致（此前 round-10 误删守卫造成的 401 窗口已回补）"
+        "migration": "无迁移——管理台行为与 base 完全一致（此前 round-10 误删守卫造成的 401 窗口已回补）",
+        "since": "2.3.1a1",
+        "pr": "#2561"
       },
       {
         "operationId": "feedback_mine",
@@ -38678,12 +38906,24 @@
         "was": "0-based：page minimum=0 / default=0，page=0 返回首页",
         "now": "1-based：page minimum=1 / default=1，page=0 被拒为 422；合法范围 1..total_pages",
         "reason": "#5012 按 1..total_pages 遍历整页会漏掉最新 feedback（0-based 首页=page 0 未覆盖）——静默漏数据",
-        "migration": "显式传 page 的调用方把 0（首页）改为 1，并按 1..total_pages 遍历；不传 page 的调用方行为不变"
+        "migration": "显式传 page 的调用方把 0（首页）改为 1，并按 1..total_pages 遍历；不传 page 的调用方行为不变",
+        "since": "2.3.1a1",
+        "pr": "#2561"
+      },
+      {
+        "operationId": "gitrepo_pulls_files",
+        "response": "顶层结构",
+        "was": "GitCode/GitHub 返回顶层数组；GitLab /changes 由服务端就地解包",
+        "now": "恒为信封 {files, _pagination:{page,per_page,changed_files}}（_pagination 无上游来源，由本服务产生）",
+        "reason": "#6022 变更统计需与 files 端口径一致；形态分叉导致 GitLab 形态静默取空、大 PR 重复翻页（#6031）",
+        "migration": "jq '.[]' → '.files[]'；总数读 _pagination.changed_files（不可知时为 null，不冒充页内条数）",
+        "since": "2.3.1b1",
+        "pr": "#3070"
       }
     ],
-    "breaking_version": "2.3.1a1"
+    "breaking_version": "2.3.1b1"
   },
-  "x-endpoint-count": 421,
+  "x-endpoint-count": 423,
   "x-groups": [
     "a2a",
     "agents",
@@ -38722,8 +38962,6 @@
     "track",
     "version"
   ],
-  "x-source-commit": "ea274f21c3",
-  "x-generated-at": "2026-12-04T09:38:17.069218+00:00",
-  "tags": [],
-  "x-contract-complete": true
+  "x-source-commit": "a95cf0cd44",
+  "x-generated-at": "2026-12-07T02:17:46.605125+00:00"
 }

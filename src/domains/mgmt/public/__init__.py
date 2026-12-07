@@ -3903,17 +3903,57 @@ def task_proxy_token_row(token_hash: str) -> tuple:
         return tuple(row) if row else ()
 
 
+def _exec_llm_cred_row(sql: str, args: tuple) -> tuple:
+    """LLM 凭据查询的方言安全执行（2026-12-03 部署事故回归；QA 复审 F1 整改）。
+
+    此前两处直写 `%s` 并经 db_registry.cursor("mgmt") 执行：单库 SQLite 拓扑下
+    该游标回落为原生 sqlite3 —— `%s` 原样执行即 `near "%": syntax error`，
+    每个任务第一条 env assembly 就报 stage=select_llm_cred 失败。占位符修法
+    与 fetch_rows 同口径：own-DSN 路径原样（pymysql `%s`），本地库路径按
+    后端切换 `?`。
+
+    F1（REQ-D14 判官同源）：本地回退的连接不再走 db_registry.cursor("mgmt")
+    ——route_of("mgmt")=="local" 时 domain_db 对非 mgmt 角色进程返回 None，
+    RuntimeError 经 env assembly 统一异常出口落成 llm_cred_missing(env_error)，
+    与 near "%" 同一出口、症状只是换了个异常形态。改走
+    db_registry.cursor_for("mgmt")（域侧 public 单点约定，见
+    src/kernel/db_registry.py::cursor_for 的注释）：local 路由用进程主库
+    （session_manager.db，带 db_lock），与进程角色无关。
+
+    占位符翻译用朴素 replace 的前提（QA 复审 O4）：入参 SQL 是本模块常量
+    字面量、不含字面 `%s` 文本；新增调用点若需动态拼接 SQL 不得走本原语。
+    """
+    if db_registry.uses_own_dsn("mgmt"):
+        with db_registry.cursor("mgmt") as c:
+            c.execute(sql, args)
+            row = c.fetchone()
+            return tuple(row) if row else ()
+    from src.kernel.session_manager import _is_mysql_backend
+
+    if not _is_mysql_backend():
+        # QA C-1 整改（2026-12-05）：replace 前提显式化——SQL 中每个 '%' 记号必须
+        # 恰是 '%s' 占位符。出现 LIKE '%x%' / 字面 '%%' 时朴素 replace 会静默损坏
+        # 查询（'%x%' → '?x?'，结果错但不报错），此处直接拒绝而非静默翻译。
+        if any(sql[i + 1 : i + 2] != "s" for i, ch in enumerate(sql) if ch == "%"):
+            raise ValueError(
+                "_exec_llm_cred_row: SQL contains a literal '%' outside '%s' "
+                "placeholders; naive dialect translation is unsafe for this query")
+
+    with db_registry.cursor_for("mgmt") as c:
+        c.execute(sql if _is_mysql_backend() else sql.replace("%s", "?"), args)
+        row = c.fetchone()
+        return tuple(row) if row else ()
+
+
 def repo_llm_credential_row(repo_key: str, engine_type: str) -> tuple:
     """(provider, api_key_enc, base_url, model) —— 仓库级 LLM 凭据，enabled=1 首条。
 
     engine_type 传具体引擎名或 'common'（通用兜底）；无行返回 ()。
     """
-    with db_registry.cursor("mgmt") as c:
-        c.execute("SELECT provider, api_key_enc, base_url, model FROM grape_t_repo_llm_credentials "
-                  "WHERE repo_key=%s AND engine_type=%s AND enabled=1 LIMIT 1",
-                  (repo_key, engine_type))
-        row = c.fetchone()
-        return tuple(row) if row else ()
+    return _exec_llm_cred_row(
+        "SELECT provider, api_key_enc, base_url, model FROM grape_t_repo_llm_credentials "
+        "WHERE repo_key=%s AND engine_type=%s AND enabled=1 LIMIT 1",
+        (repo_key, engine_type))
 
 
 def user_llm_credential_row(user_id, engine_type: str = "common", any_user: bool = False) -> tuple:
@@ -3921,14 +3961,15 @@ def user_llm_credential_row(user_id, engine_type: str = "common", any_user: bool
 
     any_user=True 时忽略 user_id（系统级兜底：用户无凭据 / A2A 任务 user_id=0）。
     """
-    sql = ("SELECT provider, api_key_enc, base_url, model FROM grape_t_user_llm_credentials "
-           "WHERE engine_type=%s AND enabled=1 LIMIT 1") if any_user else           ("SELECT provider, api_key_enc, base_url, model FROM grape_t_user_llm_credentials "
-           "WHERE user_id=%s AND engine_type=%s AND enabled=1 LIMIT 1")
-    args = (engine_type,) if any_user else (user_id, engine_type)
-    with db_registry.cursor("mgmt") as c:
-        c.execute(sql, args)
-        row = c.fetchone()
-        return tuple(row) if row else ()
+    if any_user:
+        sql = ("SELECT provider, api_key_enc, base_url, model FROM grape_t_user_llm_credentials "
+               "WHERE engine_type=%s AND enabled=1 LIMIT 1")
+        args = (engine_type,)
+    else:
+        sql = ("SELECT provider, api_key_enc, base_url, model FROM grape_t_user_llm_credentials "
+               "WHERE user_id=%s AND engine_type=%s AND enabled=1 LIMIT 1")
+        args = (user_id, engine_type)
+    return _exec_llm_cred_row(sql, args)
 
 
 def engine_sandbox_whitelist_rows(backend_name: str) -> list[tuple]:

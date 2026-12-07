@@ -25,11 +25,15 @@ CLI 一次券            mgmt/routes/repos.py::git-credential         用户名�
 
 设计边界（刻意不做）
 --------------------
-- 不做网络/文件 IO，不缓存，不落盘——令牌根本不进这一层（只出地址与用户名）。
+- 不做文件 IO/落盘/缓存；`basic_password` 的用户名派生委托 `clone_identity`
+  （令牌指纹缓存）完成，本模块不保存令牌。
 - 不判断"worker 能不能直连上游"：那是部署形态，不是平台属性。将来要走主控
   代传（bundle / HTTP 代理），是新增通道，不在这里加分支。
 - 无卡即 fail-fast（`CloneEndpointError`），**不静默回退 gitcode.com**：静默回退
   会把 gitee 仓的 clone 伪装成 gitcode 仓，正是本模块要消灭的形态（S7/G1 口径）。
+- Issue #6100：`basic_password` 的克隆用户名**只能由本次令牌派生**，派生失败显式
+  抛 `CloneUsernameUnresolved`，禁止再回退卡 `bot_username` / 仓库 owner。卡上的
+  `bot_username` 仅表示机器人身份（self-loop / 邀请），不参与克隆。
 """
 from __future__ import annotations
 
@@ -67,6 +71,27 @@ class CloneEndpointError(RuntimeError):
         self.code = code
         super().__init__(f"{provider!r} 无可用 clone 端点：{detail}" if detail
                          else f"{provider!r} 无可用 clone 端点")
+
+
+class CloneUsernameUnresolved(CloneEndpointError):
+    """`basic_password` 克隆用户名无法由令牌派生（Issue #6100）。
+
+    显式失败语义：调用方必须据此阻断/报错，**不得**回退平台卡 `bot_username`
+    或仓库 owner（那会发出一个必然被上游拒绝的用户名，把认证失败伪装成网络失败）。
+    错误文案只带 provider / repo_key / reason，绝不回显令牌。
+    """
+
+    def __init__(self, provider: str, repo_key: str = "", reason: str = "",
+                 detail: str = ""):
+        self.repo_key = repo_key
+        self.reason = reason
+        super().__init__(
+            provider,
+            (f"无法由令牌派生 clone 用户名（reason={reason or 'unknown'}, "
+             f"repo_key={repo_key or '-'}）" + (f": {detail}" if detail else "")
+             + "；处置：换一枚有权调用平台 /user 的令牌，或改用该仓库的机器人令牌"
+               "（basic_password 平台不接受占位用户名）"),
+            code="clone_username_unresolved")
 
 
 def _card(provider: str):
@@ -113,57 +138,43 @@ def clone_auth(provider: str) -> str:
     return value or _DEFAULT_CLONE_AUTH
 
 
-def clone_username(provider: str, repo_key: str = "") -> str:
+def clone_username(provider: str, repo_key: str = "", token: str = "") -> str:
     """clone 用的 HTTP Basic 用户名——按 `clone_auth` 派生，不再由调用方写常量。
 
-    派生顺序：
-      1. `clone_auth=basic_password`（gitee）→ 卡 `bot_username`；为空时用仓库 owner
-         （同一个人账号时两者相等；不同则必须由部署在卡里填 bot_username）。
+    派生规则（Issue #6100 收紧）：
+      1. `clone_auth=basic_password`（gitee）→ **必须**由本次令牌派生账号 login；
+         缺令牌/派生失败抛 `CloneUsernameUnresolved`，不再读卡 `bot_username` 或 owner。
       2. 其余形态 → 常量表（x_access_token → x-access-token；oauth2 → oauth2）。
 
     为什么 basic_password 不能给常量：该形态的语义是"真实用户名 + 私人令牌当密码"，
     `x-access-token` / `bot` 这类占位用户名在 gitee 上不是账号，凭据必然被拒。
     """
-    return clone_username_source(provider, repo_key)[0]
+    return clone_username_source(provider, repo_key, token)[0]
 
 
-def clone_username_source(provider: str, repo_key: str = "") -> "tuple[str, str]":
-    """返回 `(username, source)` —— source 让调用方能区分"卡上配置"与"回落猜的"。
+def clone_username_source(provider: str, repo_key: str = "",
+                          token: str = "") -> "tuple[str, str]":
+    """返回 `(username, source)` —— source 让调用方能区分派生来源。
 
-    取值：`card_bot_username` / `owner_fallback` / `scheme_const` / `missing`。
-
-    为什么要把来源暴露出来（2026-11-21）：`basic_password` 平台只接受**令牌所属
-    账号名**，而 `owner_fallback` 只在"个人仓且 owner 恰好等于令牌账号"时正确，
-    组织仓/他人仓必然被上游拒（`The token username invalid` / 403）。此前这个回退
-    只有一条 WARNING，调用方（repogit / 沙箱 / CLI）拿不到任何信号，排障时会去查
-    凭据而不会怀疑用户名派生。带上 source 后日志与审计可以直接区分。
+    取值：`token_derived` / `scheme_const`。`basic_password` 平台只接受**令牌所属
+    账号名**；解析失败直接抛 `CloneUsernameUnresolved`（`code=clone_username_unresolved`），
+    不回退卡值/owner（Issue #6100）。
     """
     scheme = clone_auth(provider)
     if scheme != "basic_password":
         return _USERNAME_BY_SCHEME.get(scheme, "x-access-token"), "scheme_const"
-    card = _card(provider)
-    bot_username = ((getattr(card, "bot_username", "") or "") if card is not None else "").strip()
-    if bot_username:
-        return bot_username, "card_bot_username"
-    owner = ""
-    if repo_key:
-        try:
-            from src.kernel.repo_key import parse_repo_key
+    from src.domains.runtime.vcs.clone_identity import (
+        CloneIdentityError,
+        resolve_login,
+    )
 
-            owner = str(parse_repo_key(repo_key)[1] or "")
-        except Exception:  # noqa: BLE001 - 解析失败不阻断，下面按缺失处理
-            owner = ""
-    if not owner:
-        return "", "missing"
-    if provider not in _warned_providers:
-        _warned_providers.add(provider)
-        log.warning(
-            f"clone_endpoint: {provider} 的平台卡未声明 bot_username（clone_auth=basic_password），"
-            f"用户名回退为仓库 owner（{owner or '-'}，repo_key={repo_key or '-'}）。"
-            f"真机实测：gitee 只接受**令牌所属账号名**（x-access-token / 空用户名均返回 "
-            f"'The token username invalid'）；个人仓 owner 与令牌账号同名时可用，"
-            f"组织仓 / 他人仓必然被拒。请在平台卡 bot_username 填令牌账号名。")
-    return owner, "owner_fallback"
+    try:
+        login = resolve_login(provider, token)
+    except CloneIdentityError as exc:
+        raise CloneUsernameUnresolved(
+            provider, repo_key=repo_key, reason=getattr(exc, "reason", ""),
+            detail=str(exc)) from exc
+    return login, "token_derived"
 
 
 def clone_url(repo_key: str) -> str:
@@ -195,11 +206,17 @@ def proxy_clone_url(repo_key: str, base_url: str) -> str:
     return f"{_base}/api/git-proxy/{owner}/{repo}.git"
 
 
-def clone_params(repo_key: str) -> dict:
+def clone_params(repo_key: str, token: str = "") -> dict:
     """clone 三要素（供 repogit / 沙箱 / 接管 / CLI 一次券共用）。
 
+    Args:
+        repo_key: 带平台前缀的仓库键。
+        token: 本次克隆实际使用的令牌。`basic_password` 平台必须提供——用户名由
+            令牌派生（Issue #6100）；非 basic_password 平台忽略该参数。
+
     Returns:
-        {"provider", "owner", "repo", "clone_url", "clone_auth", "username"}
+        {"provider", "owner", "repo", "clone_url", "clone_auth", "username",
+         "username_source"}
         令牌不在此结构里：调用方各自按既有安全口径注入（extraheader / 一次性券）。
     """
     from src.kernel.repo_key import parse_repo_key
@@ -208,13 +225,15 @@ def clone_params(repo_key: str) -> dict:
     if not owner or not repo:
         raise CloneEndpointError(provider or "?", f"repo_key 无法解析: {repo_key!r}",
                                  code="repo_key_invalid")
+    username, username_source = clone_username_source(provider, repo_key, token)
     return {
         "provider": provider,
         "owner": owner,
         "repo": repo,
         "clone_url": f"https://{clone_host(provider)}/{owner}/{repo}.git",
         "clone_auth": clone_auth(provider),
-        "username": clone_username(provider, repo_key),
+        "username": username,
+        "username_source": username_source,
     }
 
 def bot_token_env_name(repo_key: str) -> str:

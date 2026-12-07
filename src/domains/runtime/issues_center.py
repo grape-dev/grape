@@ -5293,6 +5293,39 @@ async def create_task_via_issue(body: TaskCreateBody, user: dict = Depends(get_c
                     "problems": _pc_problems,
                     "trace_id": _precheck.get("trace_id") or _trace_id,
                 })
+        # Issue #6092 B：任务类型前缀 → 必要节点链约束路由。
+        # 显式 scene_id 缺必要节点时明确拒绝并给出满足链路的候选场景；自动路由
+        # （vod-auto/仓库默认）由下方场景选择阶段改派到满足链路的场景。
+        _route_info: dict = {}
+        try:
+            from src.domains.runtime.task_type_routing import (
+                check_scene_for_task, matching_scenes_for_task,
+            )
+            _task_route_check = check_scene_for_task(
+                body.title.strip(), _scene_for_precheck, repo_key)
+            _route_info = dict(_task_route_check)
+            if (_scene_is_explicit and _task_route_check.get("prefix")
+                    and not _task_route_check.get("ok")):
+                _suggest = matching_scenes_for_task(
+                    body.title.strip(), repo_key, _scene_for_precheck)
+                raise HTTPException(status_code=400, detail={
+                    "code": 400,
+                    "error_code": "task_type_scene_mismatch",
+                    "message": (
+                        f"任务类型 [{_task_route_check.get('prefix')}] 要求场景包含节点 "
+                        f"{', '.join(_task_route_check.get('required') or [])}，"
+                        f"所选场景缺少 {', '.join(_task_route_check.get('missing') or [])}；"
+                        "请改选满足节点链的场景，或显式指定 scene_id。"),
+                    "task_prefix": _task_route_check.get("prefix", ""),
+                    "required_nodes": _task_route_check.get("required", []),
+                    "missing_nodes": _task_route_check.get("missing", []),
+                    "suggested_scenes": _suggest,
+                    "trace_id": _trace_id,
+                })
+        except HTTPException:
+            raise
+        except Exception as _tr_err:  # noqa: BLE001 - 只读约束失败不阻断建单
+            log.warning(f"create_task: task-type routing check failed: {_tr_err}")
         # 拼接 Task Center 上传的附件到 issue body（Issue #648：拼装逻辑抽为可复用函数）
         _desc_with_attach = (body.description or "").strip()
         _pending_attachments = _attach_list(owner, rname, "pending")
@@ -5609,12 +5642,15 @@ async def create_task_via_issue(body: TaskCreateBody, user: dict = Depends(get_c
     #    选智能推荐（vod-auto）或留空 → 仓库无默认场景时不写 scene_id → issue_opened 走智能推荐
     #    Issue #415: 无显式场景且仓库配置默认场景（managed_repos.dev_scene）→ 回退写入，
     #    保证对话通道创建的 Issue 详情页「流水线场景」不显示 --。
+    _scene_written = ""
     try:
         from src.api.session_store import set_issue_scene
         from src.domains.runtime.engine.engine_select import _repo_user_id
         _scene_to_write = ""
+        _scene_written = ""
         if body.scene_id and body.scene_id != "vod-auto":
             _scene_to_write = body.scene_id
+            _route_info["mode"] = "explicit"
         else:
             # 无显式场景 → 仓库默认场景兜底（未配置则保持空，走智能推荐）
             try:
@@ -5623,6 +5659,26 @@ async def create_task_via_issue(body: TaskCreateBody, user: dict = Depends(get_c
             except Exception as _re:
                 log.warning(f"create_task: get_repo_scene failed: {_re}")
                 _scene_to_write = ""
+            # Issue #6092 B：任务类型前缀约束 → 默认场景不满足节点链时改派到
+            # 满足链路的场景（不废弃单据；显式场景已在建单前被严格校验）。
+            if _route_info.get("prefix"):
+                try:
+                    from src.domains.runtime.task_type_routing import select_scene_for_task
+                    _sel = select_scene_for_task(
+                        body.title.strip(), repo_key, _scene_to_write)
+                    _route_info["mode"] = _sel.get("mode") or "preferred"
+                    _route_info["matched_scenes"] = _sel.get("matched") or []
+                    if _sel.get("mode") == "auto_routed" and _sel.get("scene_id"):
+                        log.info(f"create_task: task-type [{_route_info.get('prefix')}] "
+                                 f"auto-route scene {_scene_to_write or '-'} -> {_sel['scene_id']}")
+                        _route_info["auto_routed_from"] = _scene_to_write or ""
+                        _scene_to_write = _sel["scene_id"]
+                    elif _sel.get("mode") == "no_match":
+                        log.warning(f"create_task: task-type [{_route_info.get('prefix')}] "
+                                    f"no scene contains nodes {_route_info.get('required')}; "
+                                    f"keep scene {_scene_to_write or '-'} for recommender")
+                except Exception as _trsel_err:  # noqa: BLE001
+                    log.warning(f"create_task: task-type scene select failed: {_trsel_err}")
         if _scene_to_write:
             # Issue #343 问题十一修复: issue_creator 必须是 GitCode/GitHub 登录名（external_login），
             # 不能用平台名 user["username"]——_repo_user_id 查的是 unified_user_mapping.gitcode_user
@@ -5636,6 +5692,7 @@ async def create_task_via_issue(body: TaskCreateBody, user: dict = Depends(get_c
                 repo_key, _scene_to_write, candidates=(_creator_login,),
                 preferred_uid=_repo_user_id(repo_key, issue_creator=_creator_login)) or None
             set_issue_scene(repo_key, f"#{issue_num}", _scene_to_write, scene_user_id=scene_uid)
+            _scene_written = _scene_to_write
             log.info(f"create_task: scene={_scene_to_write} set for #{issue_num} uid={scene_uid or 'preserve'}"
                      + ("" if (body.scene_id and body.scene_id != "vod-auto") else " (repo default fallback)"))
     except Exception as _e:
@@ -5787,6 +5844,25 @@ async def create_task_via_issue(body: TaskCreateBody, user: dict = Depends(get_c
              "trigger_pipeline": bool(_trigger_pipeline),
              "message": ("任务已创建（挂单，未触发流水线）" if (created and not _trigger_pipeline)
                          else ("任务已创建，Issue 已同步" if created else "任务已创建（复用已有 Issue）"))}
+    # Issue #6092 B：建单响应回显实际路由场景 + 节点链 + 任务类型约束判定，
+    # 调用方无需再从事件/详情反查「到底落到了哪个场景」。
+    try:
+        from src.domains.runtime.task_type_routing import route_echo
+        _echo = route_echo(body.title.strip(), _scene_written, repo_key)
+        _resp["scene_id"] = _echo.get("scene_id", "")
+        _resp["node_chain"] = _echo.get("node_chain", [])
+        _resp["routing"] = {
+            "mode": (_route_info or {}).get("mode", "auto"),
+            "task_prefix": _echo.get("task_prefix", ""),
+            "required_nodes": _echo.get("required_nodes", []),
+            "missing_nodes": _echo.get("missing_nodes", []),
+            "constraint_ok": _echo.get("constraint_ok", True),
+            "auto_routed_from": (_route_info or {}).get("auto_routed_from", ""),
+        }
+        if (_route_info or {}).get("matched_scenes"):
+            _resp["routing"]["candidate_scenes"] = _route_info["matched_scenes"]
+    except Exception as _echo_err:  # noqa: BLE001 - 回显失败不影响建单结果
+        log.warning(f"create_task: route echo failed: {_echo_err}")
     # Issue #4450 Spec-3：降级建单的响应标记（dedup_skipped=true，验收 A2）
     if _dedup_skipped:
         _resp["dedup_skipped"] = True

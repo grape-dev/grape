@@ -1302,22 +1302,35 @@ def apply_market_scene_by_name(repo_key: str, scene_name: str, user_id: int = 0)
     return real_scene_id
 
 
-def scene_exists_in_repo(scene_id: str, repo_key: str) -> bool:
+def scene_exists_in_repo(scene_id: str, repo_key: str, user_id: int = 0) -> bool:
     """校验 scene_id 是否为该仓库内已存在的场景副本（devops_pipeline_scene 行）。
 
     Issue #541 派发侧/写侧共用兜底：仓内查不到的 scene_id 不应被静默当作
     有效绑定（模板名误写场景的判定依据）。空值返回 False。
+
+    Issue #5938：个人场景（scene_market scope='user'）不落 devops_pipeline_scene，
+    仅按仓内行判定会把已绑定的个人场景恒判为 no_scene（失败文案丢失真实阶段）。
+    user_id 已知时补查个人场景（与 get_scene_engine_binding 的 user 兜底同源），
+    命中即视为存在；否则维持原仓内判定语义。
     """
-    if not scene_id or not repo_key:
+    if not scene_id:
         return False
-    from src.domains.mgmt import public as _public
-    try:
-        # 走本域任意拓扑原语：api / runtime 进程调用时进程主库没有本表（视图 0），
-        # 原先直发 SQL 会 1146 被吞成 False，把「仓内存在」误判成「不存在」。
-        return bool(_public.scene_id_exists_any(scene_id, repo_key))
-    except Exception as e:
-        log.warning(f"scene_exists_in_repo: query failed: {e}")
-        return False
+    if repo_key:
+        from src.domains.mgmt import public as _public
+        try:
+            # 走本域任意拓扑原语：api / runtime 进程调用时进程主库没有本表（视图 0），
+            # 原先直发 SQL 会 1146 被吞成 False，把「仓内存在」误判成「不存在」。
+            if _public.scene_id_exists_any(scene_id, repo_key):
+                return True
+        except Exception as e:
+            log.warning(f"scene_exists_in_repo: query failed: {e}")
+    if user_id:
+        try:
+            if _query_user_market_scene_nodes(scene_id, user_id) is not None:
+                return True
+        except Exception as e:
+            log.warning(f"scene_exists_in_repo: user scene query failed: {e}")
+    return False
 
 
 def scene_pool_binding_warning(scene_id: str, repo_key: str) -> str:
@@ -1430,26 +1443,49 @@ def get_scene_engine_binding(scene_id: str, agent_type: str, repo_key: str = "",
     """
     _empty = {"status": "no_scene", "engine_ids": [], "engine_uids": [],
               "engine_priorities": {}}
+    # Issue #5938：repo_key 归一容错——调用方有的传 gitcode:owner/repo、有的传 owner/repo，
+    # 场景行只按落库值精确匹配。先原值、再归一值查询，避免同一场景在 explain/派发两侧
+    # 因前缀形态不同被判 no_scene（读侧作用域分叉）。
+    cfg = None
+    _candidates = [repo_key or ""]
     try:
-        cfg = get_pipeline_config(scene_id, repo_key=repo_key)
-    except Exception as e:
-        log.warning(f"get_scene_engine_binding: scene query failed: {e}")
-        return _empty
-    if not cfg:
-        return _empty
+        from src.kernel.repo_key import from_repo_key as _from_repo_key
+        _norm = (_from_repo_key(repo_key or "") or "").strip()
+        if _norm and _norm != (repo_key or ""):
+            _candidates.append(_norm)
+    except Exception:
+        pass
+    for _rk in _candidates:
+        try:
+            cfg = get_pipeline_config(scene_id, repo_key=_rk)
+        except Exception as e:
+            log.warning(f"get_scene_engine_binding: scene query failed: {e}")
+            cfg = None
+        if cfg and not cfg.get("fallback"):
+            break
     # pipelines.json default 兜底（fallback=True）：请求的 scene_id 未解析到真实场景
-    # → 视为 no_scene（Issue #653：不得把兜底 default 节点当作真实绑定语义）
-    if cfg.get("fallback"):
-        return _empty
+    # → 不得把兜底 default 节点当作真实绑定语义（Issue #653），但仍允许个人场景兜底。
+    _cfg_resolved = bool(cfg) and not cfg.get("fallback")
     node = None
     # Issue #955：id 优先、tag 兜底——节点 id 即角色名（agent_type），tag 为展示
     # 阶段名；非标准 tag（如中文阶段名）的存量场景按 id 匹配恢复引擎绑定
     from src.domains.runtime.public import node_matches_agent_role
-    for n in cfg.get("nodes") or []:
-        if node_matches_agent_role(n, agent_type):
-            node = n
-            break
+    if _cfg_resolved:
+        for n in cfg.get("nodes") or []:
+            if node_matches_agent_role(n, agent_type):
+                node = n
+                break
+    # Issue #5938：个人场景（scene_market scope=user）不落 devops_pipeline_scene，
+    # 标准解析链查不到节点；user_id 已知时按个人场景节点兜底（与 get_node_by_tag 同源）。
+    if node is None and user_id:
+        _user_nodes = _query_user_market_scene_nodes(scene_id, user_id)
+        for n in (_user_nodes or []):
+            if isinstance(n, dict) and node_matches_agent_role(n, agent_type):
+                node = n
+                break
     if node is None:
+        if not _cfg_resolved:
+            return _empty
         return {"status": "no_node", "engine_ids": [], "engine_uids": [],
                 "engine_priorities": {}}
     uids = [str(u or "").strip().lower() for u in (node.get("engine_runtime_uids") or [])

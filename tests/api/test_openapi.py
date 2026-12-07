@@ -106,6 +106,7 @@ EXPECTED_PUBLIC = {
     "scenes_engine_selector_preview": ("post", "/api/scenes/engine-selector-preview"),
     "settings_bind_engine": ("post", "/api/settings/sandbox-templates/{tpl_id}/bind-engine"),
     "settings_llm_credential_create": ("post", "/api/settings/llm-credentials"),
+    "settings_llm_credential_toggle": ("put", "/api/settings/llm-credentials/{cred_id}/toggle"),
     "settings_llm_credential_delete": ("delete", "/api/settings/llm-credentials/{cred_id}"),
     "settings_llm_credentials": ("get", "/api/settings/llm-credentials"),
     "settings_llm_engine_types": ("get", "/api/settings/llm-engine-types"),
@@ -577,13 +578,12 @@ EXPECTED_PUBLIC = {
     "gitrepo_issues_comments_get": ("get", "/api/git-repo/{owner}/{repo}/issues/{number}/comments/{comment_id}"),
     "repos_default_scene_set": ("put", "/api/repos/{owner}/{repo}/default-scene"),
     "scenes_node_skill_set": ("patch", "/api/scenes/{scene_id}/nodes/{node_id}/skill"),
-    # [基线漂移补录 2026-12-04] 合并 origin/dev 后 live 契约比本表多 4 个对外端点：
-    # 3 条是 dev 侧基线自带漏登记（origin/dev 干净树跑同一用例同样红，非本分支引入），
-    # 1 条是本分支的 org 一键升级端点。补录后该门禁重新可拦回归。
-    "version_gate_get": ("get", "/api/version-gate"),
+    # PR #3001 QA F1：insight track 两条认证通道与 version-gate 早已在 schema 中
+    # （基线自带登记缺口，本 PR 把 test_openapi.py 注册进 CI 后该缺口必红），
+    # 此处补齐锁死；collect-anon 为匿名通道（无 security），不在公开 schema。
     "track_collect": ("post", "/api/track/collect"),
     "track_device_token": ("post", "/api/track/device-token"),
-    "orgs_provision_upgrade": ("post", "/api/orgs/{org_id}/provision/upgrade"),
+    "version_gate_get": ("get", "/api/version-gate"),
 }
 
 # 内部（会话认证）或管理类端点，不应出现在契约

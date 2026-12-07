@@ -365,6 +365,11 @@ class ACPWrapper:
                 if output:
                     output_text = output if isinstance(output, str) else json.dumps(output, ensure_ascii=False)[:500]
                     emit_tool_result(output_text)
+                else:
+                    # Issue #5666：hermes 的 tool_call_update 常不带 rawOutput，
+                    # 无输出时也落一条 tool_result（至少 status 摘要），否则沙箱轮
+                    # tool_result 恒 0，工具结局无法与 tool_use 对账。
+                    emit_tool_result(f"Tool {tool_name} {status}")
         elif update_type_norm == "turn_end":
             stop_reason = update.get("stopReason", "")
             self._prompt_result = {"stopReason": stop_reason}

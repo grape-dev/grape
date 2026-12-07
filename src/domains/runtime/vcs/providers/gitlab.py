@@ -218,3 +218,68 @@ def normalize_file(data, path: str = "") -> dict:
         "content": content,
         "encoding": "base64",
     }
+
+
+# ===================== PR 变更文件列表（Issue #6032：/changes 方言在此收口） =====================
+# 网关对上层是 github 契约：/pulls/{n}/files 的响应形态恒为「文件对象列表」，条目带
+# filename/status。GitLab 没有 /files——rewrite_path 把 /merge_requests/{n}/files 改写成
+# /merge_requests/{n}/changes，其响应是**单次全量、不分页**的变更集：
+#   {changes: [{old_path, new_path, new_file, deleted_file, renamed_file, diff}], overflow?}
+# 方言字段（new_path/old_path、new_file/deleted_file/renamed_file、overflow）只在本模块出现，
+# 路由层据钩子输出做平台无关的形态识别（顶层数组 / {files}）。
+
+#: 变更类型布尔位 → 网关 status（顺序即优先级，与 git 语义对齐：新增/删除/重命名）
+_PULL_FILE_STATUS_FLAGS = (
+    ("new_file", "added"),
+    ("deleted_file", "deleted"),
+    ("renamed_file", "renamed"),
+)
+
+
+def normalize_pull_files_item(change) -> dict:
+    """单条 change → 网关文件对象：补 ``filename``/``status``（已有则不覆盖）。
+
+    ``diff`` 文本原样保留——收敛到 ``.patch.diff`` 是路由层对全部平台共用的归一，
+    不在此重复实现（#6022 零重复归一逻辑）。
+    """
+    if not isinstance(change, dict):
+        return {}
+    out = dict(change)
+    path = out.get("new_path") or out.get("old_path")
+    if path and not out.get("filename"):
+        out["filename"] = path
+    if not out.get("status"):
+        for flag, status in _PULL_FILE_STATUS_FLAGS:
+            if out.get(flag):
+                out["status"] = status
+                break
+        else:
+            out["status"] = "modified"
+    return out
+
+
+def normalize_pull_files(resp):
+    """GitLab ``/merge_requests/{iid}/changes`` 响应 → 网关中性形态
+    ``{files: [...], _pagination: {...}}``（可选顶层 ``truncated: True``）。
+
+    - ``changes[]`` → ``files[]``（条目经 :func:`normalize_pull_files_item` 方言归一）；
+    - ``/changes`` 单次即全量：未 overflow 时 ``_pagination.changed_files`` = 条数
+      （上游自带 ``_pagination`` 时以其为准，额外键保留）；
+    - ``overflow: true`` → 上游按上限截断变更集：条数不是总数，故只标 ``truncated: True``
+      且**不写** ``changed_files``；调用方的条数统计与逐文件汇总都必须显式 null。
+
+    非 ``changes`` 形态（错误包络 / 顶层数组 / 非 dict）原样返回，由路由层形态识别
+    兜底（未知形态 → 显式 null，不退化成「0 变更」）。
+    """
+    if not isinstance(resp, dict) or not isinstance(resp.get("changes"), list):
+        return resp
+    files = [normalize_pull_files_item(item) for item in resp["changes"]]
+    files = [item for item in files if item]
+    pagination = resp.get("_pagination")
+    pagination = dict(pagination) if isinstance(pagination, dict) else {}
+    out = {"files": files, "_pagination": pagination}
+    if resp.get("overflow") is True:
+        out["truncated"] = True
+    else:
+        pagination.setdefault("changed_files", len(files))
+    return out

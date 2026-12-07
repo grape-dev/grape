@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Agentic DevOps API",
-    "version": "2.3.1a1",
+    "version": "2.3.1b1",
     "x-grape-local-cli-commands": [
       "git",
       "refresh",
@@ -4885,7 +4885,7 @@
           "git-repo"
         ],
         "summary": "Get pull request",
-        "description": "Returns a single pull request. Issue #2324: attaches merge_readiness, the shared combined merge judgement (mergeable && can_merge_check && approval_reviewers_required_passed) also used by the pre-merge check.",
+        "description": "Returns a single pull request. Issue #2324: attaches merge_readiness, the shared combined merge judgement (mergeable && can_merge_check && approval_reviewers_required_passed) also used by the pre-merge check. Issue #6022: changed_files/additions/deletions are backfilled from pulls files when the provider omits them (GitCode does not return change stats on /pulls/{number}); the total follows the same rule as pulls files (provider total first, otherwise the fully paged count). When upstream genuinely has no total (2000-file page cap, GitLab overflow=true, unrecognizable shape) or the files fetch fails, the fields are explicit null — never a silent 0. A null `pulls files._pagination.changed_files` only means that single page cannot determine the total; this endpoint's paged count is the authoritative value in that case. Issue #6032: the per-provider response dialect is normalized by the provider hook before this route reads it, so both endpoints share one neutral shape.",
         "operationId": "gitrepo_pulls_get",
         "parameters": [
           {
@@ -5616,7 +5616,7 @@
           "git-repo"
         ],
         "summary": "List PR changed files",
-        "description": "Lists files changed in a pull request. Issue #585: page/per_page pass through to the provider (GitHub default per_page=30 silently truncated large PRs; default here is per_page=100). For changed_files>100 PRs, page through manually; tree --depth recursive is a fallback for huge PRs. Issue #731: file diff content is always normalized to the unified field path .patch.diff; top-level .diff (if returned by the provider) is merged into .patch.diff. Issue #750: doubly JSON-encoded patch strings are inner-decoded, so .patch.diff is always a bare diff text string (single json.loads downstream).",
+        "description": "Lists files changed in a pull request. Issue #585: page/per_page pass through to the provider (GitHub default per_page=30 silently truncated large PRs; default here is per_page=100). For changed_files>100 PRs, page through manually; tree --depth recursive is a fallback for huge PRs. Issue #731: file diff content is always normalized to the unified field path .patch.diff; top-level .diff (if returned by the provider) is merged into .patch.diff. Issue #750: doubly JSON-encoded patch strings are inner-decoded, so .patch.diff is always a bare diff text string (single json.loads downstream). Issue #6022: the response shape is always `{files: [], _pagination: {...}}` for every provider (GitHub's top-level array is wrapped here; GitLab /merge_requests/{iid}/changes `changes[]` is unpacked into file objects). `_pagination` always carries page/per_page/changed_files, where `_pagination.changed_files` is the authoritative total only when it is actually knowable: the provider's own total, or a short first page (end of stream). On a full first page, any page>1, an unrecognizable upstream shape, or a GitLab `overflow=true` (change set truncated upstream) it is explicit null — never the page's item count, never a silent 0. pulls get backfills its changed_files/additions/deletions from this endpoint by paging through with the same total rule, so pulls get.changed_files == pulls files._pagination.changed_files whenever the latter is non-null; when it is null the single page cannot determine the total — use pulls get instead. Issue #6032: provider dialects (GitLab /changes entry fields, unpaged single-shot set, truncation flag) are normalized inside the provider module hook; this route only recognizes neutral shapes (top-level array / {files: [...], _pagination: {...}}).",
         "operationId": "gitrepo_pulls_files",
         "parameters": [
           {
@@ -12170,6 +12170,71 @@
             "content": {
               "application/json": {
                 "schema": {}
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "user_only"
+      }
+    },
+    "/api/settings/llm-credentials/{cred_id}/toggle": {
+      "put": {
+        "tags": [
+          "settings"
+        ],
+        "summary": "Toggle LLM credential",
+        "description": "Enable/disable a user-owned LLM credential (owner only).",
+        "operationId": "settings_llm_credential_toggle",
+        "parameters": [
+          {
+            "name": "cred_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Cred Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": true,
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
               }
             }
           }
@@ -25630,59 +25695,6 @@
         "x-token-scope": "user_only"
       }
     },
-    "/api/orgs/{org_id}/provision/upgrade": {
-      "post": {
-        "tags": [
-          "orgs"
-        ],
-        "summary": "Upgrade a legacy organization to a full organization hub",
-        "description": "一键升级历史组织：补组织仓库、组织场景、分支与分析自动化。\n\n仅 owner/admin 可调用；不删除组织、成员、关联仓库或历史数据。\n建仓/托管仍走既有 provisioning，失败可从 provision_error 继续重试。",
-        "operationId": "orgs_provision_upgrade",
-        "parameters": [
-          {
-            "name": "org_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "title": "Org Id"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "apiKey": []
-          },
-          {
-            "privateKey": []
-          },
-          {
-            "accessToken": []
-          }
-        ],
-        "x-token-scope": "user_only"
-      }
-    },
     "/api/orgs/{org_id}/provision/repo": {
       "put": {
         "tags": [
@@ -36157,6 +36169,11 @@
             "type": "string",
             "title": "Run Token",
             "default": ""
+          },
+          "queue_wait": {
+            "type": "string",
+            "title": "Queue Wait",
+            "default": ""
           }
         },
         "type": "object",
@@ -38545,10 +38562,8 @@
     }
   },
   "x-changelog": {
-    "version": "2.3.1a1",
-    "added": [
-      "/api/orgs/{org_id}/provision/upgrade"
-    ],
+    "version": "2.3.1b1",
+    "added": [],
     "removed": [],
     "deprecated": [
       "/api/dashboard/efficiency"
@@ -38561,7 +38576,9 @@
         "was": "str | list[str]（字符串逗号串透传）",
         "now": "list[str] only（非数组 422）",
         "reason": "#4323 字符串形态静默错挂（用户反馈 14059）——错挂不可逆，宁可显式失败",
-        "migration": "调用方把 \"bug,P1\" 改为 [\"bug\",\"P1\"]"
+        "migration": "调用方把 \"bug,P1\" 改为 [\"bug\",\"P1\"]",
+        "since": "2.3.1a1",
+        "pr": "#2561"
       },
       {
         "operationId": "gitrepo_issues_comments_list",
@@ -38569,7 +38586,9 @@
         "was": "顶层数组（上游单页 20 条静默截断）",
         "now": "信封 {comments,total,page,per_page,has_more,truncated}（shape=array 保留兼容期）",
         "reason": "#4092 静默截断与不可定位",
-        "migration": "jq '.[]' → '.comments[]'，或显式 ?shape=array 过渡"
+        "migration": "jq '.[]' → '.comments[]'，或显式 ?shape=array 过渡",
+        "since": "2.3.1a1",
+        "pr": "#2561"
       },
       {
         "operationId": "gitrepo_contents_root",
@@ -38577,7 +38596,9 @@
         "was": "200 + []（与空目录不可区分）",
         "now": "404 + error_code=ref_not_found（回带 ref/path）",
         "reason": "#3317/#3518/#4455 静默成功语义修复——证据链错标",
-        "migration": "200[] 判空逻辑 → 404 处理；需要列举根目录时省略 ref"
+        "migration": "200[] 判空逻辑 → 404 处理；需要列举根目录时省略 ref",
+        "since": "2.3.1a1",
+        "pr": "#2561"
       },
       {
         "operationId": "gitrepo_pulls_comments_list",
@@ -38585,7 +38606,9 @@
         "was": "上游升序首页（最新评论在末页，列表最后一条=最新）",
         "now": "默认按时间倒序回读最新一页（order=asc 显式保留旧行为）",
         "reason": "#3608 create 假成功回验——默认读回最新评论，旧调用方显式 order=asc 完全兼容",
-        "migration": "依赖升序语义的调用方显式传 order=asc（分页透传行为不变）"
+        "migration": "依赖升序语义的调用方显式传 order=asc（分页透传行为不变）",
+        "since": "2.3.1a1",
+        "pr": "#2561"
       },
       {
         "operationId": "skills_detail",
@@ -38593,7 +38616,9 @@
         "was": "get_current_user_or_api_key_or_admin + 管理台限官方技能守卫在 detail 局部（Issue #3855）",
         "now": "同依赖 get_current_user_or_api_key_or_admin；3855 守卫上移到 _skill_read_access 谓词层（admin 仅 official，detail/files/versions/related/comments/sub 全族同口径，非官方 403）",
         "reason": "守卫位置从单端点上移到读授权单一谓词（Issue #4018 收口的延续），行为语义与 base 一致：管理台仍可读官方技能 200、读非官方 403；普通用户侧无变化",
-        "migration": "无迁移——管理台行为与 base 完全一致（此前 round-10 误删守卫造成的 401 窗口已回补）"
+        "migration": "无迁移——管理台行为与 base 完全一致（此前 round-10 误删守卫造成的 401 窗口已回补）",
+        "since": "2.3.1a1",
+        "pr": "#2561"
       },
       {
         "operationId": "feedback_mine",
@@ -38601,10 +38626,22 @@
         "was": "0-based：page minimum=0 / default=0，page=0 返回首页",
         "now": "1-based：page minimum=1 / default=1，page=0 被拒为 422；合法范围 1..total_pages",
         "reason": "#5012 按 1..total_pages 遍历整页会漏掉最新 feedback（0-based 首页=page 0 未覆盖）——静默漏数据",
-        "migration": "显式传 page 的调用方把 0（首页）改为 1，并按 1..total_pages 遍历；不传 page 的调用方行为不变"
+        "migration": "显式传 page 的调用方把 0（首页）改为 1，并按 1..total_pages 遍历；不传 page 的调用方行为不变",
+        "since": "2.3.1a1",
+        "pr": "#2561"
+      },
+      {
+        "operationId": "gitrepo_pulls_files",
+        "response": "顶层结构",
+        "was": "GitCode/GitHub 返回顶层数组；GitLab /changes 由服务端就地解包",
+        "now": "恒为信封 {files, _pagination:{page,per_page,changed_files}}（_pagination 无上游来源，由本服务产生）",
+        "reason": "#6022 变更统计需与 files 端口径一致；形态分叉导致 GitLab 形态静默取空、大 PR 重复翻页（#6031）",
+        "migration": "jq '.[]' → '.files[]'；总数读 _pagination.changed_files（不可知时为 null，不冒充页内条数）",
+        "since": "2.3.1b1",
+        "pr": "#3070"
       }
     ],
-    "breaking_version": "2.3.1a1"
+    "breaking_version": "2.3.1b1"
   },
   "x-endpoint-count": 421,
   "x-groups": [
@@ -38645,8 +38682,8 @@
     "track",
     "version"
   ],
-  "x-source-commit": "fc538a5a28",
-  "x-generated-at": "2026-12-04T08:49:53.143147+00:00",
-  "change_reason": "merge origin/dev: 保留 org 升级端点 /api/orgs/{org_id}/provision/upgrade，端点 420→421",
-  "updated_at": "2026-12-04T08:49:53.333786+00:00"
+  "x-source-commit": "446942cd47",
+  "x-generated-at": "2026-12-06T08:15:49.754997+00:00",
+  "change_reason": "issue #6022/#6031/#6032: pulls files 响应统一为 {files,_pagination} 信封（结构变更，测试线 2.3.1b1）；本次重定基为消息整改 rebase 后重盖章（footer=生成时 HEAD），端点集合与语义均不变（421）",
+  "updated_at": "2026-12-06T08:15:49.758443+00:00"
 }

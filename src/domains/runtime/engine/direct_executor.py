@@ -75,6 +75,17 @@ def _execute_agent(repo_key: str, seq: int, agent_type: str,
         _msg = str(e)
         log.error(f"Exec agent: [Agent:{agent_type}|repo:{repo_key}] "
                   f"workspace baseline blocked before execution: {_msg}")
+        # Issue #5981：锚点漂移兜底——无法对齐执行时 pulls head 时回帖双 sha（不产出 finding）。
+        # direct 路径无执行链 token，传 "" 由 review_anchor 内部解析 bot 身份 token。
+        from src.domains.runtime.engine.review_anchor import post_fallback_for_exception
+        _pr_no = ""
+        try:
+            _pr_no = _pr_num_for_evt(evt)
+        except Exception:
+            _pr_no = ""
+        post_fallback_for_exception(
+            e, repo_key, pr_number=_pr_no, token="",
+            agent_type=agent_type or "qa", log_prefix="Exec agent: ")
         try:
             from src.api.event_store import update_event_complete
             update_event_complete(seq, "failed", exit_code=1,
@@ -293,6 +304,36 @@ def _archive_log_message(data) -> str:
     return str(data)
 
 
+def _apply_account_security_blocked(result_text, errors, stderr, seq):
+    """direct 收尾的账号安全拦截判定 → (reason, 新 result_text)；未命中返回 (None, 原文本)。
+
+    Issue #6026：与 worker ``service.complete_task`` 同口径——结构化 errors 优先，
+    自由文本只认「评论/回帖发布被账号安全策略拦截」强句式（避免讨论该主题的成功任务
+    被误置 blocked）。抽成独立函数以便双路径行为可测，且文案构造走 kernel 共享 helper。
+    """
+    from src.kernel.account_security import (
+        block_result_text, detect_in_task_text, find_structured_error)
+    text = " ".join([
+        str(result_text or ""),
+        " ".join(str(e) for e in (errors or [])),
+        str(stderr or ""),
+    ]).strip()
+    reason = find_structured_error(errors)
+    if not reason:
+        reason = detect_in_task_text(text)
+    if not reason:
+        return None, result_text
+    reason.setdefault("at", datetime.utcnow().isoformat())
+    conclusion = ""
+    try:
+        from src.api.event_store import parse_agent_output_json
+        conclusion = ((parse_agent_output_json(str(result_text or "")) or {})
+                      .get("conclusion") or "")
+    except Exception:
+        conclusion = ""
+    return reason, block_result_text(reason, seq, conclusion or result_text or "")
+
+
 def _execute_agent_inner(repo_key: str, seq: int, agent_type: str,
                          backend: str, skill_name: str, evt: dict, runtime_id: int = 0,
                          task_id: str = ""):
@@ -491,6 +532,7 @@ def _execute_agent_inner(repo_key: str, seq: int, agent_type: str,
 
     # 注入场景环境变量（scene_id / work_branch / custom_fields；direct 模式同样注入，保持与 worker 模式一致）
     # Issue #427：PR 订阅 direct 派发（evt 带 _pr_sub_scene_id）同样按订阅场景注入
+    # Issue #5984：目标场景（TARGET_SCENE_ID/TARGET_SCENE）随 evt 字段注入，与入队路径同口径。
     try:
         from src.domains.runtime.engine.repogit import _read_scene_work_branch
         _wb = _read_scene_work_branch(repo_key, issue_id)
@@ -499,10 +541,29 @@ def _execute_agent_inner(repo_key: str, seq: int, agent_type: str,
     except Exception:
         pass
     _inject_scene_env(env_extra, repo_key, issue_id, agent_type,
-                      scene_id_override=evt.get("_pr_sub_scene_id", ""))
+                      scene_id_override=evt.get("_pr_sub_scene_id", ""),
+                      target_scene_id=str(evt.get("_pr_target_scene_id", "") or ""),
+                      target_scene_name=str(evt.get("_pr_target_scene_name", "") or ""))
+    # Issue #5984 断言：evt 来自 PR 订阅且已解析目标场景时，环境必须实际带上该变量，
+    # 防止 direct/worker 口径再次分叉（缺失即告警并留痕，不静默继续）。
+    if evt.get("_pr_target_scene_id") and not env_extra.get("TARGET_SCENE_ID"):
+        log.warning(f"Exec agent: TARGET_SCENE_ID missing for resolved PR subscription "
+                    f"task={task_id or '-'} seq={seq}")
     # Issue #242: 注入关联仓库列表（coding agent 读取后初始化多仓库 worktree）
+    # Issue #6101：场景目标实现仓与宿主仓分离时并入 linked_repos 并注入目标仓 env。
     try:
         _linked_repos = _read_scene_linked_repos(repo_key, issue_id)
+        # Issue #6101：resolve→augment→inject 收敛到单一 helper（与 webhook /
+        # event_pipeline 同源），失败打 GRAPE_TARGET_REPO_DEGRADED 降级标记。
+        from src.domains.runtime.engine.target_repo_dispatch import (
+            augment_and_inject_target,
+        )
+        _target_res = augment_and_inject_target(
+            repo_key, issue_id, agent_type, env_extra, _linked_repos)
+        _linked_repos = _target_res.get("linked_repos") or _linked_repos
+        if _target_res.get("degraded"):
+            log.warning(f"Exec agent: target repo inject degraded repo={repo_key} "
+                        f"seq={seq}: {_target_res['degraded']}")
         if _linked_repos:
             env_extra["GRAPE_LINKED_REPOS"] = json.dumps(_linked_repos, ensure_ascii=False)
             # Issue #466: 关联仓 token 随 env 分发（worker 端本地无库，纯本地解析必为空）
@@ -525,7 +586,7 @@ def _execute_agent_inner(repo_key: str, seq: int, agent_type: str,
             env_extra["GRAPE_WORKSPACE_STRICT"] = _ws_strict
     except Exception as _ws_e:
         log.debug(f"Exec agent: workspace_strict resolve failed: {_ws_e}")
-    _inject_issue_pr_env(env_extra, evt, repo_key)
+    _inject_issue_pr_env(env_extra, evt, repo_key, agent_type)
 
     # git worktree（coding/qa/sre，direct 模式；见 multi-issue-isolation-design.md §3.4.1）
     # P2（vcs-env-token-boundary-audit）：不再把 GIT_ASKPASS 路径注入 agent env——
@@ -549,18 +610,22 @@ def _execute_agent_inner(repo_key: str, seq: int, agent_type: str,
         if _wt_wanted:
             _wb = env_extra.get("GRAPE_WORK_BRANCH", "")
             _is_inspector = repogit.is_inspector_agent(agent_type)
+            # Issue #6038：PR 触发的 coding 优化任务同样注入被审 PR head，物化侧据此
+            # 把 worktree 同步到 head.sha（不再停留在仅含基线的 PR 维度分支）。
+            _delivery_ctx = bool(_is_inspector or agent_type == "coding")
             _wt = repogit.ensure_issue_worktree(
                 repo_key, agent_type, _gnum,
                 token=repo_gitcode_token, work_branch=_wb,
                 task_id=task_id,
                 strict_override=env_extra.get("GRAPE_WORKSPACE_STRICT"),
                 delivery_branch=f"feat/issue-{_gnum}" if _is_inspector else "",
-                delivery_info=_delivery_info if _is_inspector else None,
+                delivery_info=_delivery_info if _delivery_ctx else None,
                 pr_number=_pr_num,
                 delivery_sha=(env_extra.get("GRAPE_REVIEW_HEAD_SHA") or "").strip()
-                if _is_inspector else "",
+                if _delivery_ctx else "",
                 delivery_ref=(env_extra.get("GRAPE_REVIEW_HEAD_REF") or "").strip()
-                if _is_inspector else "",
+                if _delivery_ctx else "",
+                author_pr_head=bool(agent_type == "coding" and _pr_num),
                 no_progress_task={"repo_key": repo_key, "skill": skill_name or "",
                                   "env_extra": env_extra},
                 event_seq=seq)
@@ -579,6 +644,11 @@ def _execute_agent_inner(repo_key: str, seq: int, agent_type: str,
                               f"(metric={QA_DELIVERY_ENV_BUILD_FAILED_METRIC}, "
                               f"task={task_id or '-'}, issue=#{_gnum}, agent={agent_type})")
                     record_qa_delivery_env_build_failed(agent_type)
+                # Issue #5981：执行时锚点漂移已刷新工作区 → 同步 env 锚点到 live head。
+                from src.domains.runtime.engine.review_anchor import sync_env_anchor_logged
+                sync_env_anchor_logged(
+                    env_extra, _delivery_info,
+                    log_prefix=f"Exec agent: task={task_id or '-'} issue=#{_gnum} ")
     except _WsBaselineError:
         raise
     except Exception as e:
@@ -625,6 +695,27 @@ def _execute_agent_inner(repo_key: str, seq: int, agent_type: str,
             _diag["error_code"] = _wu_code
         _fail_event(seq, _wu_msg, diag=_diag)
         return
+
+    # Issue #5939：git 任务启动自检——git 身份为空/缺键时阻断（fail-closed）。
+    # 放在建树成功之后：工作区不可用仍按 workspace_unavailable 语义失败，不被身份检查抢先。
+    # 不以 "BOT_USERNAME in env" 作前置：env 缺键也必须检查并阻断，不得 fail-open。
+    try:
+        from src.domains.runtime.engine.repogit import is_git_agent as _is_git_agent_d
+        from src.domains.runtime.engine.cli_env_guard import check_git_identity as _check_git_identity_d
+        if _is_git_agent_d(agent_type):
+            _gi = _check_git_identity_d(env=env_extra, log=log.warning)
+            if _gi.get("status") == "blocked":
+                _gi_msg = f"启动自检阻断：{_gi.get('detail')}"
+                log.warning(f"Exec agent: {_gi_msg}")
+                try:
+                    from src.domains.runtime.engine.service import fail_task as _fail_task_gi
+                    _fail_task_gi(task_id, _gi_msg, exit_code=1)
+                except Exception as _fte_gi:
+                    log.warning(f"Exec agent: fail_task for git identity failed: {_fte_gi}")
+                _fail_event(seq, _gi_msg, diag={"git_identity_reasons": _gi.get("reasons")})
+                return
+    except Exception as _gi_e:
+        log.warning(f"Exec agent: git identity self-check skipped: {_gi_e}")
 
     # Issue #3752：建树成功后会话 cwd 收敛到该 worktree（物化/启动/GRAPE_GIT_DIR 同源）；
     # 随后做 CWD ↔ 目标仓归属守卫，不一致时 fail-closed（不在 foreign repo 上跑 git）。
@@ -820,7 +911,7 @@ def _execute_agent_inner(repo_key: str, seq: int, agent_type: str,
         from src.domains.runtime.engine.session_tmpdir import (
             ensure_session_tmpdir, inject_session_tmpdir_env)
         inject_session_tmpdir_env(env_extra, task_id or f"d_{seq}")
-        ensure_session_tmpdir(env_extra, task_id or f"d_{seq}")
+        ensure_session_tmpdir(env_extra, task_id or f"d_{seq}", workspace=ws)
     except Exception as _tmp_e:
         log.warning(f"Exec agent: session tmpdir ensure failed: {_tmp_e}")
 
@@ -1179,6 +1270,23 @@ def _execute_agent_inner(repo_key: str, seq: int, agent_type: str,
                     _append_task_error(task_id, codearts_write_denied_error_entry(_wd, skill_name))
             except Exception as _wde:
                 log.warning(f"Exec agent: write-denied error record failed for seq={seq}: {_wde}")
+    # Issue #6026：账号安全策略拦截回帖——结论已产出但上游 400 拒绝，任务不得
+    # 记为 completed；终态置「需人工处理」(blocked)，errors 结构化落库，事件详情
+    # 可见结论/原因/动作，并走降级发布链（机器人身份 → 平台内记录）。
+    _asb_reason = None
+    _asb_original_result = result_text
+    try:
+        _asb_reason, _asb_result_text = _apply_account_security_blocked(
+            result_text, _exec_done_errors, _exec_done_stderr, seq)
+        if _asb_reason:
+            new_status = "blocked"
+            exit_code = 1
+            result_text = _asb_result_text
+            log.warning(f"Exec agent: seq={seq} account security blocked upstream comment "
+                        f"(code={_asb_reason.get('error_code')}), demoting to blocked")
+    except Exception as _asbe:  # noqa: BLE001 - 分类失败保持既有收尾语义
+        _asb_reason = None
+        log.warning(f"Exec agent: account security detect failed for seq={seq}: {_asbe}")
     # R21.7.1: 成功副作用（session status='idle'）必须在交付核实通过后执行——
     # 未交付仍重置会话成功态会误导 session 兜底判定（#4440 Spec）。
     if new_status == "completed":
@@ -1262,10 +1370,29 @@ def _execute_agent_inner(repo_key: str, seq: int, agent_type: str,
                 _fail_errors_json = json.dumps(_merged)
         except Exception as _e:
             log.warning(f"Exec agent: errors merge for seq={seq} failed: {_e}")
+    if _asb_reason:
+        # 结构化 errors（error_code 可聚合）合并既有诊断，首条保护式保留原有归因。
+        try:
+            _merged = []
+            if task_id:
+                from src.domains.runtime.engine.service import _task_errors_json
+                _merged = [e for e in (_task_errors_json(task_id) or []) if str(e).strip()]
+            _merged.append(_asb_reason)
+            _fail_errors_json = json.dumps(
+                (_merged[:1] + _merged[1:][-4:]) if len(_merged) > 5 else _merged,
+                ensure_ascii=False)
+        except Exception as _ase:
+            _fail_errors_json = json.dumps([_asb_reason], ensure_ascii=False)
+            log.warning(f"Exec agent: account security errors merge failed seq={seq}: {_ase}")
     from src.domains.runtime.agents.failure_info import failure_info_for_stream
     _failure_info_arg = failure_info_for_stream(
         new_status, _exec_done_errors, result_text, exit_code,
         fake_completion=_fake_completion)
+    if _asb_reason:
+        from src.kernel.account_security import block_failure_info
+        _failure_info_arg = block_failure_info(_asb_reason, exit_code)
+    # 事件侧账号安全拦截按 failed 归档（任务侧是 blocked「需人工处理」）。
+    _event_status = "failed" if new_status in ("failed", "blocked") else new_status
     if task_id:
         from src.domains.runtime.engine.service import update_task_status
         if _fail_errors_json is not None:
@@ -1277,7 +1404,7 @@ def _execute_agent_inner(repo_key: str, seq: int, agent_type: str,
         _update_direct_task(seq, new_status, exit_code=exit_code,
                             result_text=result_text, errors=_fail_errors_json)
     update_event_config(seq, inst_name, skill_name, started_at)
-    update_event_complete(seq, new_status, exit_code=exit_code, duration=duration,
+    update_event_complete(seq, _event_status, exit_code=exit_code, duration=duration,
                           agent_logs=agent_logs, completed_at=completed_at, result=result_text,
                           task_id=task_id or "", failure_info=_failure_info_arg)
     log.info(f"Exec agent: seq={seq} -> {new_status}, duration={duration}s, logs={len(agent_logs)}, result={result_text[:80]}\n")
@@ -1302,11 +1429,24 @@ def _execute_agent_inner(repo_key: str, seq: int, agent_type: str,
 
     # 执行完成 → 自动回帖到 Issue（仅 sre 等有实质产出的 Agent，且有关联 Issue）
     # PR 订阅的伪 issue_id（#pr_123_scene_id）不是真实 Issue，跳过 Issue 回帖
-    if new_status == "completed" and result_text and issue_id and not evt.get("_pr_sub_pr_number"):
+    if (new_status == "completed" or _asb_reason) and result_text and issue_id and not evt.get("_pr_sub_pr_number"):
+        # Issue #6026：降级发布文案用「原因 + 结论正文」，不把原始 JSON 泄漏给用户。
+        _post_result_text = result_text
+        if _asb_reason:
+            _concl = ""
+            try:
+                from src.api.event_store import parse_agent_output_json as _parse_asb_out
+                _concl = ((_parse_asb_out(_asb_original_result or "") or {}).get("conclusion")
+                          or "")
+            except Exception:
+                _concl = ""
+            from src.kernel.account_security import block_post_text
+            _post_result_text = block_post_text(
+                _asb_reason, _concl or _asb_original_result or "")
         _issue_num = _issue_num_from(issue_id)
         if _issue_num and repo_gitcode_token:
             try:
-                _post_result_to_issue(repository, _issue_num, result_text, repo_gitcode_token, agent_type, repo_key,
+                _post_result_to_issue(repository, _issue_num, _post_result_text, repo_gitcode_token, agent_type, repo_key,
                                       agent_result=True, task_id=task_id, seq=seq)
             except Exception as _pe:
                 # R20.3.2: _post_result_to_issue 失败时 append RESULT_POST_FAILED

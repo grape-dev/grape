@@ -877,7 +877,7 @@ def _execute_autopilot_direct(repo_key, task, exec_id, agent_type, skill_name,
 
     try:
         from src.domains.runtime.engine.session_tmpdir import ensure_session_tmpdir
-        ensure_session_tmpdir(env_extra, f"autopilot-{exec_id}")
+        ensure_session_tmpdir(env_extra, f"autopilot-{exec_id}", workspace=ws)
     except Exception as _tmp_e:
         log.warning(f"Autopilot exec {exec_id}: ensure session tmpdir failed: {_tmp_e}")
     try:
@@ -921,6 +921,7 @@ def _execute_autopilot_remote(repo_key, task, exec_id, agent_type, skill_name,
                               repo_token, agent_display_name, env_extra, repository, evt):
     """REMOTE / 广播模式：入队让远端 worker 认领执行。"""
     from src.domains.runtime.engine.service import enqueue_task
+    from src.domains.runtime.engine.engine_select import POOL_SOURCE_DIRECTED as _PS_DIRECTED
     from src.domains.runtime.pipeline.event_pipeline import get_agent_workdir as _gaw
     from src.api.session_store import get_or_create_agent_session, get_or_create_issue_session
     from src.kernel.prompt_builder import _resolve_server_url
@@ -963,7 +964,15 @@ def _execute_autopilot_remote(repo_key, task, exec_id, agent_type, skill_name,
     # Issue #3800：两条路径共用 `_probe_task_binding` 一次探测，健康过滤为空统一落
     # error_code（ENGINE_OFFLINE / BINDING_STALE），由 `_execute_task` 收口改走退避/熔断，
     # 不再在此处直接写一句中文 failed 让下一 tick 重来。
+    # Issue #5978：任务级 engine_runtime_ids/uids = 用户在任务上显式圈定的引擎实例集合
+    # （与 engine_config 定向同属「显式」）。入队必须同时落 pool_explicit=1 + 来源标记，
+    # 否则入队侧按「无来源」推导成 0，broadcast_enabled=0 的引擎在 claim/claim_by_tag
+    # 的显式分支（service.py:3076/4110）认领不到任务级绑定任务 → 自动化任务恒 queued
+    # 直至判死（D06 第 6 面）。只有 _pool_engine_ids 非空才置显式（空集合=无约束广播，
+    # 与认领侧「显式 + 集合非空」同一把尺子）。
     _pool_engine_ids = ""
+    _pool_engine_source = ""
+    _pool_explicit = 0
     if engine_id == 0:
         _probe = _probe_task_binding(task, repo_key)
         if _probe.get("mode") and _probe.get("error"):
@@ -977,8 +986,10 @@ def _execute_autopilot_remote(repo_key, task, exec_id, agent_type, skill_name,
         if _probe.get("mode"):
             if _probe.get("healthy"):
                 _pool_engine_ids = json.dumps([m["runtime_id"] for m in _probe["healthy"]])
+                _pool_engine_source = _PS_DIRECTED
+                _pool_explicit = 1
                 log.info(f"Autopilot exec {exec_id}: task 级限定（{_probe['mode']} 模式）"
-                         f"engines={_pool_engine_ids}")
+                         f"engines={_pool_engine_ids} pool_explicit=1")
             else:
                 _code, _msg = _binding_failure_code(_probe)
                 # 单条结构化行由 `_handle_environmental_failure` 在收口段输出（含指纹），
@@ -1040,6 +1051,9 @@ def _execute_autopilot_remote(repo_key, task, exec_id, agent_type, skill_name,
             pool_agent_type=_pool_tag,
             pool_tag=_pool_tag,
             pool_engine_ids=_pool_engine_ids,
+            # Issue #5978：任务级显式集合必须带来源标记 + explicit=1（空集合不置显式）。
+            pool_engine_source=_pool_engine_source,
+            pool_explicit=_pool_explicit,
         )
         if not task_id:
             log.warning(f"Autopilot exec {exec_id}: enqueue_task failed")
@@ -3155,8 +3169,16 @@ def _requeue_workspace_preflight(*, task_id: str, repo_key: str, agent_type: str
             return out
         env = {}
         try:
-            env = _json.loads(env_extra or "{}") if isinstance(env_extra, str) else (env_extra or {})
-        except Exception:
+            if env_extra:
+                # agent_tasks.env_extra 落库为 enc:v1 信封（#2423）；直接 json.loads
+                # 会解信封失败退化为 {}，导致 PR_NUMBER/GRAPE_REVIEW_HEAD_* 丢失、
+                # requeue 重建不进 PR 维度（#6038 QA）。与 agent.py 同口径先解密。
+                from src.domains.runtime.engine.env_extra_security import decrypt_env_extra
+                env = decrypt_env_extra(env_extra, task_id=task_id,
+                                        agent_type=agent_type) or {}
+        except Exception as _env_e:
+            log.warning(f"no_progress: requeue preflight env_extra decrypt failed "
+                        f"task={task_id}: {_env_e}")
             env = {}
         _pr = str(env.get("PR_NUMBER") or env.get("pr_number") or "")
         ws = (cwd or "").strip()
@@ -3192,10 +3214,21 @@ def _requeue_workspace_preflight(*, task_id: str, repo_key: str, agent_type: str
         _rebuilt = False
         if not (os.path.isdir(ws) and os.path.exists(os.path.join(ws, ".git"))):
             _token = _requeue_task_token(repo_key, task_id)
+            _delivery_info: dict = {}
+            # Issue #6038：重建 PR 维度 coding 工位时同样带上被审 PR head，保证
+            # 就绪后 HEAD == PR head.sha（只看 PR_NUMBER 会重建在基线 tip 上）。
+            _delivery_ctx = bool(repogit.is_inspector_agent(agent_type)
+                                 or agent_type == "coding")
             _wt = repogit.ensure_issue_worktree(
                 repo_key, agent_type, _num, token=_token,
                 work_branch=env.get("GRAPE_WORK_BRANCH", "") or env.get("WORK_BRANCH", ""),
-                task_id=task_id, pr_number=_pr)
+                task_id=task_id, pr_number=_pr,
+                delivery_info=_delivery_info if _delivery_ctx else None,
+                delivery_sha=(env.get("GRAPE_REVIEW_HEAD_SHA") or "").strip()
+                if _delivery_ctx else "",
+                delivery_ref=(env.get("GRAPE_REVIEW_HEAD_REF") or "").strip()
+                if _delivery_ctx else "",
+                author_pr_head=bool(agent_type == "coding" and _pr))
             if not _wt:
                 out.update(status="not_ready", detail="ensure_issue_worktree returned no workspace")
                 return out
@@ -3921,7 +3954,7 @@ def _sweep_no_progress_tasks(now_epoch=None) -> int:
             # __iter__ → list(cursor) 在 MySQL 后端必抛 TypeError，扫描整体失效（Issue #3772）。
             c.execute(
                 "SELECT id, event_seq, runtime_id, started_at, created_at, "
-                "skill, repo_key, env_extra, errors "
+                "skill, repo_key, env_extra, errors, agent_type "
                 "FROM agent_tasks WHERE status='running'")
             rows = c.fetchall()
     except Exception as e:
@@ -3931,9 +3964,13 @@ def _sweep_no_progress_tasks(now_epoch=None) -> int:
     _reset_no_progress_scan_failure_streak()
     requeued = 0
     for row in rows or []:
-        tid, evt_seq, _rt_id, started_at, created_at, skill, repo_key, env_extra, errors = row
+        # Issue #6049：agent_type 纳入任务视图，供阈值配置链按 agent 放宽长任务。
+        # 兼容测试替身/旧桩只返回 9 列的场景（缺列按空 agent_type 处理）。
+        (tid, evt_seq, _rt_id, started_at, created_at, skill, repo_key,
+         env_extra, errors) = tuple(row)[:9]
+        agent_type = row[9] if len(row) > 9 else ""
         task = {"skill": skill or "", "repo_key": repo_key or "",
-                "env_extra": env_extra or "{}"}
+                "env_extra": env_extra or "{}", "agent_type": agent_type or ""}
         try:
             enabled = tt.no_progress_enabled(task, cfg)
             threshold, _src = tt.no_progress_timeout_sec(task, cfg)

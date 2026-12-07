@@ -74,6 +74,7 @@ __all__ = [
     "A2A_FINGERPRINT_WINDOW_SECONDS",
     "A2A_FINGERPRINT_DUPLICATE_REASON",
     "A2A_ISSUE_CLOSED_REASON",
+    "A2A_ISSUE_CLOSED_PREMATURELY_REASON",
     "A2A_TASK_CANCELLED_REASON",
     "A2A_TASK_FAILED_REASON",
     "A2A_ISSUE_CLOSED_ERROR_CODE",
@@ -93,6 +94,8 @@ __all__ = [
     "CLOSED_ISSUE_STATES",
     "check_issue_closed",
     "check_issue_lifecycle",
+    "check_issue_state_consistency",
+    "A2A_ISSUE_STATUS_DRIFT_REASON",
     "ISSUE_TASK_BLOCK_CODES",
 ]
 
@@ -114,10 +117,17 @@ from src.kernel.repo_key import (  # noqa: E402
 A2A_FINGERPRINT_WINDOW_SECONDS = 1800
 A2A_FINGERPRINT_DUPLICATE_REASON = "duplicate_fingerprint"
 A2A_ISSUE_CLOSED_REASON = "issue_closed"
+# Issue #6102：Issue 已关闭但本任务关联 PR 尚未合入（登记了「合入后自动关闭」的待关闭
+# 行仍处 pending/closing）→ 属创建阶段被误提前关闭，与「真实收口」区分返回原因。
+A2A_ISSUE_CLOSED_PREMATURELY_REASON = "issue_closed_prematurely"
 # Issue #5357：把「任务被终止/失败」从「Issue 已关闭」中拆出。两者同属
 # Issue 生命周期终态，但触发方与恢复动作不同，调用方必须能分支处理。
 A2A_TASK_CANCELLED_REASON = "task_cancelled"
 A2A_TASK_FAILED_REASON = "task_failed"
+# Issue #5990：平台状态已是终态、但 VCS Issue 仍 open 的同步漂移。
+# 与真实关闭（平台 + VCS 双 closed）区分：漂移可经 force=true 重发恢复，
+# 真实关闭不允许越过（必须先 reopen VCS Issue）。
+A2A_ISSUE_STATUS_DRIFT_REASON = "issue_status_drift"
 ISSUE_TASK_BLOCK_CODES = (
     A2A_TASK_CANCELLED_REASON,
     A2A_TASK_FAILED_REASON,
@@ -543,15 +553,19 @@ def record_issue_closed_skip(repo_key: str, issue_number, agent: str,
 
 def record_dispatch_block_skip(repo_key: str, issue_number, agent: str,
                                code: str, *, task_status: str = "",
-                               issue_state: str = "", source: str = "") -> str:
+                               issue_state: str = "", source: str = "",
+                               source_detail: str = "") -> str:
     """Issue #5357：任务/Issue 生命周期拒绝派发的统一留痕。
 
     ``code`` ∈ ``ISSUE_TASK_BLOCK_CODES``；detail 固定带 task_status / issue_state，
-    调用方与巡检可直接区分「任务被终止」与「Issue 已关闭」。
+    调用方与巡检可直接区分「任务被终止」与「Issue 已关闭」。Issue #6047：归一后的
+    ``source``（vcs / platform_task）之外同时落 ``source_detail``（原始来源如
+    ``issue.status``）供审计。
     """
     _code = str(code or A2A_ISSUE_CLOSED_REASON)
     detail = (f"target={agent} reason={_code} task_status={task_status or ''} "
-              f"issue_state={issue_state or ''} source={source or ''}")
+              f"issue_state={issue_state or ''} source={source or ''}"
+              + (f" state_source_detail={source_detail}" if source_detail else ""))
     try:
         from src.api.event_store import append_skipped_event
         append_skipped_event(
@@ -619,84 +633,274 @@ def check_issue_closed(repo_key: str, issue_number, state_reader=None) -> tuple:
 
 
 def _read_issue_lifecycle_status(repo_key: str, issue_number) -> tuple:
-    """读取运行库 Issue 生命周期 ``(status, completed_reason)``（失败返回空串）。
+    """读取运行库 Issue 生命周期 ``(status, completed_reason, stage)``。
 
-    裸读点已登记 scripts/p4/read_inventory_baseline.json（读点基线）：
-    本进程 runtime 域库，与同文件 :605 ``check_issue_closed`` 同族同口径。
+    返回 ``status=None`` 表示「无该 Issue 行」（调用方走 VCS 兜底）；
+    ``("", "", "")`` 表示读取失败（不得据此判定关闭）。读取点已登记
+    scripts/p4/read_inventory_baseline.json（读点基线）：本进程 runtime 域库，
+    与同文件 :605 ``check_issue_closed`` 同族同口径。
     """
     try:
         from src.kernel.db_registry import cursor_for
         with cursor_for("runtime") as c:
             c.execute(
-                "SELECT status, completed_reason FROM issue "
+                "SELECT status, completed_reason, stage FROM issue "
                 "WHERE repo_key=? AND issue_number=? LIMIT 1",
                 (repo_key, _issue_num(issue_number)))
             row = c.fetchone()
         if row:
             return (str(row[0] or "").strip().lower(),
-                    str(row[1] or "").strip().lower())
+                    str(row[1] or "").strip().lower(),
+                    str(row[2] or "").strip().lower())
+        return None, "", ""
     except Exception as exc:  # noqa: BLE001
         log.warning(f"a2a lifecycle gate: local status read failed: {exc}")
-    return "", ""
+    return "", "", ""
 
 
 def _vcs_issue_state(repo_key: str, issue_number) -> str:
-    """best-effort 读取 Issue 仓库态（open/closed）；读不到返回 unknown。"""
+    """best-effort 读取 Issue 仓库态（open/closed）；读不到返回 unknown。
+
+    Issue #5990：必须区分 ``open`` 与 ``unknown``——旧实现经
+    ``_issue_repo_state_closed``（失败 fail-open 返回 False）把「读失败」误当
+    ``open``，会让漂移判定在 VCS 抖动时给出错误的可恢复信号。这里直接用 VCS
+    client 读原生 state，只有明确 open/closed 才返回对应值。
+    """
     try:
-        from src.domains.runtime.issues_center import _issue_repo_state_closed
-        return "closed" if _issue_repo_state_closed(repo_key, issue_number) else "open"
+        from src.domains.runtime.issues_center import _pr_vcs_client
+        from src.domains.runtime.vcs.api_client import _native_issue_number
+        client = _pr_vcs_client(repo_key)
+        if client is None:
+            return "unknown"
+        _num = _native_issue_number(str(issue_number).lstrip("#"))
+        if not _num:
+            return "unknown"
+        state = str(client.get_issue_state(_num) or "").strip().lower()
+        return state if state in ("open", "closed") else "unknown"
     except Exception as exc:  # noqa: BLE001
         log.debug(f"a2a lifecycle gate: vcs state read failed: {exc}")
         return "unknown"
 
 
+def _flag_premature_close_if_pending(out: dict, repo_key: str,
+                                     issue_number) -> None:
+    """Issue #6102：真实收口时若仍有「合入后自动关闭」待关闭登记 → 区分提前关闭。
+
+    PR 未合入却已关闭说明是创建阶段被误提前关闭；探测失败不改变原收口语义。
+    """
+    if out.get("code") != A2A_ISSUE_CLOSED_REASON:
+        return
+    try:
+        from src.domains.runtime.pr_issue_auto_close import (
+            has_pending_close_for_issue,
+        )
+        if has_pending_close_for_issue(repo_key, issue_number):
+            out["code"] = A2A_ISSUE_CLOSED_PREMATURELY_REASON
+            out["premature"] = True
+    except Exception as exc:  # noqa: BLE001 - 探测失败不改变原 issue_closed 语义
+        log.debug(f"a2a lifecycle gate: premature probe failed: {exc}")
+
+
 def check_issue_lifecycle(repo_key: str, issue_number, state_reader=None) -> dict:
-    """Issue #5357：派发前区分「任务终止/失败」与「Issue 已关闭」。
+    """Issue #5357 / #5990：派发前组合判定平台状态与 VCS 状态。
 
-    返回 ``{"code", "task_status", "issue_state", "state_source",
-    "completed_reason"}``；``code`` 为空表示放行。
+    返回 ``{"code", "task_status", "issue_state", "platform_status", "vcs_state",
+    "drift", "recoverable", "state_source", "completed_reason"}``；``code`` 为空
+    表示放行。
 
-    优先级（保持既有 closed 门禁 fail-open 语义）：
-    1. 运行库 ``issue.status=cancelled`` → ``task_cancelled``；若 VCS 同时确认 Issue
-       已 closed，则升级为 ``issue_closed``（真实关闭更终态）。
-    2. ``check_issue_closed``（DB closed/done/completed 或 VCS closed）→ ``issue_closed``。
-    3. 其余放行（``failed`` 属可重试失败态，只预留 ``task_failed`` 常量，不拦截）。
+    Issue #5990：真实关闭 = 平台终态 **且** VCS closed；平台终态但 VCS open 是
+    「同步漂移」，单独给出 ``drift=True`` / ``recoverable=True``，调用方可用
+    ``force=true`` 重发或先 resume/reopen 恢复。VCS 读取失败按 ``unknown``
+    处理（不能证明漂移，保持既有 fail-open 语义）。
 
-    原先把 DB ``status=cancelled`` 一律并入 ``issue_closed``（#4913）导致「人工终止任务」
-    与「Issue 关闭」同码；此处分流后调用方拿到真实 ``task_status``/``issue_state``。
+    优先级：
+    1. 平台 ``cancelled`` + VCS closed → ``issue_closed``（真实关闭更终态）；
+       平台 ``cancelled`` + VCS open → ``task_cancelled`` + drift/recoverable。
+    2. 平台 completed/done/closed + VCS open → ``issue_status_drift``；
+       其余平台终态 → ``issue_closed``。
+    3. 平台非终态但 VCS 明确 closed → ``issue_closed``。
     """
     out = {"code": "", "task_status": "", "issue_state": "",
-           "state_source": "", "completed_reason": ""}
+           "platform_status": "", "vcs_state": "", "drift": False,
+            "recoverable": False, "state_source": "", "state_source_detail": "",
+            "completed_reason": ""}
     if not (repo_key and issue_number):
         return out
 
-    status, completed_reason = _read_issue_lifecycle_status(repo_key, issue_number)
+    status, completed_reason, stage = _read_issue_lifecycle_status(
+        repo_key, issue_number)
+    _status_missing = status is None
     out["completed_reason"] = completed_reason
-    # 任务被人工/级联终止 → task_cancelled。``failed`` 属于可重试失败态（#4909
-    # 同族口径：failed/cancelled 允许重派），这里只预留 task_failed 常量，不拦截，
-    # 避免把「失败后可重试」误判成永久终态。
-    if status in ("cancelled", "canceled"):
-        _issue_state = _vcs_issue_state(repo_key, issue_number)
-        out.update({
-            "code": (A2A_ISSUE_CLOSED_REASON if _issue_state == "closed"
-                     else A2A_TASK_CANCELLED_REASON),
-            "task_status": "cancelled",
-            "issue_state": _issue_state,
-            "state_source": "issue.status",
-        })
-        return out
+    out["platform_status"] = status or ""
+    out["stage"] = stage
+    # Issue #5990 QA 复审：``platform_closed`` 必须在**所有**返回分支回填——旧实现只在
+    # 主路径赋值，注入 ``state_reader`` / 平台无 Issue 行提前 return 时该项缺失，
+    # ``check_issue_state_consistency`` 取 bool(None)=False 会把终态平台误判成 open。
+    out["platform_closed"] = status in CLOSED_ISSUE_STATES
 
+    # 测试/离线注入的 reader 视为 VCS 权威；仍走组合判定。
     if state_reader is not None:
         closed, state, source = check_issue_closed(
             repo_key, issue_number, state_reader)
-    else:
+        vcs_state = "closed" if closed else "open"
+        out["vcs_state"] = vcs_state
+        out["vcs_closed"] = closed
+        if status in ("cancelled", "canceled"):
+            out.update({
+                "code": (A2A_ISSUE_CLOSED_REASON if closed
+                         else A2A_TASK_CANCELLED_REASON),
+                "task_status": "cancelled",
+                "issue_state": vcs_state,
+                "state_source": "reader",
+                "drift": not closed,
+                "recoverable": not closed,
+            })
+        elif closed:
+            out.update({
+                "code": A2A_ISSUE_CLOSED_REASON,
+                "task_status": status or str(state or "").strip().lower(),
+                "issue_state": "closed",
+                "state_source": source,
+            })
+            _flag_premature_close_if_pending(out, repo_key, issue_number)
+        return out
+
+    if _status_missing:
+        # 平台无该 Issue 行 → 保持既有 VCS 权威兜底（check_issue_closed 同时被
+        # 既有测试注入）。有平台行时不再回退，避免 cancelled 被二次判成 closed。
         closed, state, source = check_issue_closed(repo_key, issue_number)
-    if closed:
-        _task_status = status or str(state or "").strip().lower()
+        out["vcs_state"] = "closed" if closed else "unknown"
+        out["vcs_closed"] = bool(closed)
+        if closed:
+            out.update({
+                "code": A2A_ISSUE_CLOSED_REASON,
+                "task_status": str(state or "").strip().lower() or "closed",
+                "issue_state": "closed",
+                "state_source": source,
+            })
+            _flag_premature_close_if_pending(out, repo_key, issue_number)
+        return out
+
+    vcs_state = _vcs_issue_state(repo_key, issue_number)
+    out["vcs_state"] = vcs_state
+    out["vcs_closed"] = vcs_state == "closed"
+    platform_closed = bool(out["platform_closed"])
+
+    if status in ("cancelled", "canceled"):
+        _real_closed = vcs_state == "closed"
+        _drift = vcs_state == "open"
+        out.update({
+            "code": (A2A_ISSUE_CLOSED_REASON if _real_closed
+                     else A2A_TASK_CANCELLED_REASON),
+            "task_status": "cancelled",
+            "issue_state": vcs_state,
+            "state_source": ("vcs" if _real_closed else "platform_task"),
+            "state_source_detail": "issue.status",
+            "drift": _drift,
+            "recoverable": _drift,
+        })
+        return out
+
+    if platform_closed:
+        if vcs_state == "open":
+            out.update({
+                "code": A2A_ISSUE_STATUS_DRIFT_REASON,
+                "task_status": status,
+                "issue_state": "open",
+                "state_source": "issue.status",
+                "drift": True,
+                "recoverable": True,
+            })
+        else:
+            out.update({
+                "code": A2A_ISSUE_CLOSED_REASON,
+                "task_status": status,
+                "issue_state": "closed",
+                # Issue #6047：平台终态且 VCS 非 open 即视为真实关闭，来源归一为 vcs。
+                "state_source": "vcs",
+                "state_source_detail": "issue.status",
+            })
+            _flag_premature_close_if_pending(out, repo_key, issue_number)
+        return out
+
+    if vcs_state == "closed":
         out.update({
             "code": A2A_ISSUE_CLOSED_REASON,
-            "task_status": _task_status,
+            "task_status": status or "closed",
             "issue_state": "closed",
-            "state_source": source,
+            # Issue #6047：closed 门禁无论细节来源是 VCS / DB issue.status / 注入
+            # reader，本质都是「Issue 本身已关闭」，统一归一为 vcs；原始来源保留在
+            # state_source_detail 供审计（platform_task 仅承载 cancelled/terminated）。
+            "state_source": "vcs",
+            "state_source_detail": "vcs",
         })
+    # Issue #5990：没有命中终态组合时，保留既有 closed 门禁兜底（含调用方/测试
+    # 注入的 VCS reader）。仅 VCS 不可读时回退，避免对已确认 open 的单重复外呼；
+    # cancelled 已在上方单独分支，不会再被兜底误判成 closed。
+    if (not out["code"] and vcs_state == "unknown"
+            and status not in ("cancelled", "canceled")):
+        closed, state, source = check_issue_closed(repo_key, issue_number)
+        if closed:
+            out.update({
+                "code": A2A_ISSUE_CLOSED_REASON,
+                "task_status": status or str(state or "").strip().lower(),
+                "issue_state": "closed",
+                "state_source": source,
+            })
+    _flag_premature_close_if_pending(out, repo_key, issue_number)
     return out
+
+
+# Issue #5990：只读一致性判定话术（供断言/接口直接复用）。
+_STATE_CONSISTENCY_GUIDANCE = {
+    "consistent_open": "平台与 VCS 均为 open，状态一致，可正常交办。",
+    "consistent_closed": "平台与 VCS 均为关闭（真实关闭）；如需继续请先 reopen Issue。",
+    "drift_recoverable": ("平台已终态但 VCS Issue 仍 open（状态漂移）；"
+                          "可用 a2a handoff force=true 立即重发，或先 grape issues "
+                          "resume / reopen 恢复平台状态后重试。"),
+    "platform_open_vcs_closed": ("平台仍 open 但 VCS Issue 已 closed；"
+                                 "VCS 为权威，交办会被拒绝，请先确认 Issue 是否已关闭。"),
+    "unknown": "VCS 状态不可读取，无法完成一致性校验；本次按 fail-open 处理。",
+}
+
+
+def check_issue_state_consistency(repo_key: str, issue_number,
+                                  state_reader=None) -> dict:
+    """Issue #5990：只读平台/VCS 状态一致性校验（无写副作用）。
+
+    输出平台 ``status``/``stage`` 与 VCS ``state`` 对照、``drift`` 判定、
+    ``recoverable`` 与可执行 ``guidance``，供调用方在交办前预检或排障。
+    """
+    lifecycle = check_issue_lifecycle(repo_key, issue_number, state_reader)
+    platform_status = str(lifecycle.get("platform_status") or "")
+    vcs_state = str(lifecycle.get("vcs_state") or "unknown")
+    drift = bool(lifecycle.get("drift"))
+    platform_closed = bool(lifecycle.get("platform_closed"))
+    code = str(lifecycle.get("code") or "")
+
+    if not (repo_key and issue_number):
+        verdict = "unknown"
+    elif vcs_state == "unknown":
+        verdict = "unknown"
+    elif drift:
+        verdict = "drift_recoverable"
+    elif platform_closed and vcs_state == "closed":
+        verdict = "consistent_closed"
+    elif not platform_closed and vcs_state == "closed":
+        verdict = "platform_open_vcs_closed"
+    else:
+        verdict = "consistent_open"
+
+    return {
+        "platform_status": platform_status,
+        "platform_stage": str(lifecycle.get("stage") or ""),
+        "vcs_state": vcs_state,
+        "platform_closed": platform_closed,
+        "vcs_closed": vcs_state == "closed",
+        "drift": drift,
+        "recoverable": bool(lifecycle.get("recoverable")),
+        "consistent": verdict in ("consistent_open", "consistent_closed"),
+        "verdict": verdict,
+        "lifecycle_code": code,
+        "guidance": _STATE_CONSISTENCY_GUIDANCE.get(verdict, ""),
+    }

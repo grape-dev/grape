@@ -13,6 +13,7 @@ from src.kernel.repo_key import (  # noqa: E402
     A2A_AGENT_NOT_IN_SCENE,
     A2A_ALREADY_TAKEN_OVER,
     A2A_ISSUE_CLOSED,
+    A2A_ISSUE_STATUS_DRIFT,
     A2A_MISSING_CROSS_PIPELINE_FIELDS,
     A2A_TASK_CANCELLED,
     A2A_TASK_FAILED,
@@ -916,6 +917,68 @@ def _a2a_qa_verdict_skip_response(repo_key: str, issue_number, agent_name: str,
         error_code=error_code, repo_key=repo_key, source_seq=int(source_seq or 0))
 
 
+def _a2a_target_repo_skip_response(repo_key: str, issue_number, agent_name: str,
+                                   gate: dict, source_seq: int = 0) -> JSONResponse:
+    """Issue #6101：coding 派发前目标实现仓能力不匹配阻断响应（先留痕，再返回）。
+
+    阻断语义：场景声明了与宿主仓分离的目标实现仓，Spec 声明的语言栈 / Affected
+    Modules 在目标仓不存在（或探测失败无法证明匹配）→ fail-closed，不派发 coding。
+    ``mismatch_action=fallback_issue`` 时以 ``target_repo_fallback_issue`` 提示回退
+    issue 阶段补配置仓库。
+    """
+    from src.api.a2a_dispatch_guard import record_skip, detect_dispatch_storm
+
+    reason = str((gate or {}).get("reason") or "target_repo_capability_mismatch")
+    skipped = (reason if reason in ("target_repo_capability_mismatch",
+                                    "target_repo_fallback_issue",
+                                    "target_repo_requirements_unverified")
+               else "target_repo_capability_mismatch")
+    missing_langs = list((gate or {}).get("missing_languages") or [])
+    missing_mods = list((gate or {}).get("missing_modules") or [])
+    unverified_mods = list((gate or {}).get("unverified_modules") or [])
+    target_repo = str((gate or {}).get("target_repo") or "")
+    target_branch = str((gate or {}).get("target_branch") or "")
+    if reason == "target_repo_requirements_unverified":
+        hint = ("目标实现仓已声明，但 Spec 的 Affected Modules 为无法自动探测的描述性"
+                "模块，无法证明目标仓具备所需能力。请在场景高级选项显式配置 "
+                "required_languages / required_modules，或回到 issue 阶段补充目标实现仓"
+                "配置后重试。")
+    else:
+        hint = ("目标实现仓缺少 Spec 声明的能力，未派发 coding。请检查场景高级选项 "
+                "target_repo / required_languages / required_modules，或回到 issue 阶段"
+                "补充目标实现仓配置后重试。")
+    detail = (f"target={agent_name} target_repo={target_repo} "
+              f"target_branch={target_branch} "
+              f"missing_languages={','.join(missing_langs) or '-'} "
+              f"missing_modules={','.join(missing_mods) or '-'} "
+              f"unverified_modules={','.join(unverified_mods) or '-'}")
+    # QA 复审：message 属 _A2A_SKIP_RESERVED_KEYS，放 extra 会被过滤降级为 reason 码；
+    # 必须走 _a2a_skip_response 的 message 关键字参数才能透出可读英文说明。
+    message = ("coding dispatch blocked: target implementation repo does not "
+               "satisfy the Spec-declared language stack / affected modules "
+               "(fail-closed, not dispatched).")
+    extra = {
+        "target_repo": target_repo,
+        "target_branch": target_branch,
+        "missing_languages": missing_langs,
+        "missing_modules": missing_mods,
+        "unverified_modules": unverified_mods,
+        "requirements": (gate or {}).get("requirements") or {},
+    }
+    record_skip(repo_key, issue_number, agent_name, reason, detail=detail)
+    try:
+        detect_dispatch_storm(repo_key, issue_number, agent_name, upcoming=0)
+    except Exception as _se:
+        log.warning(f"A2A #6101: storm detection failed: {_se}")
+    log.info(f"A2A #6101: coding target-repo gate hit — issue=#{issue_number} "
+             f"agent={agent_name} reason={reason} target={target_repo}")
+    return _a2a_skip_response(
+        skipped, agent=agent_name, reason=reason, extra=extra, hint=hint,
+        message=message, mirror_message_to_detail=True,
+        error_code="A2A_TARGET_REPO_CAPABILITY_MISMATCH",
+        repo_key=repo_key, source_seq=int(source_seq or 0))
+
+
 def _qa_review_retry_after_seconds() -> int:
     """Issue #5379：下游 coding 占用时建议的重试间隔（秒）。
 
@@ -1036,9 +1099,16 @@ _A2A_SKIP_REASON_STATIC = {
     "task_failed": ("Issue #{issue_number} 的当前任务已失败（task_status=failed），"
                     "A2A 已拒绝且未创建任务；请先排查失败原因并重新触发该环节，"
                     "或人工恢复任务后重试。"),
-    "issue_closed": ("Issue #{issue_number} 已关闭（issue_state=closed），"
+    "issue_closed": ("Issue #{issue_number} 已关闭（平台与 VCS 均为关闭），"
                      "A2A 已拒绝且未创建任务；如需继续请先重新打开该 Issue（reopen），"
                      "或新建 Issue 后再交办。"),
+    "issue_status_drift": ("Issue #{issue_number} 平台状态与 VCS 状态不一致"
+                           "（platform_status={platform_status},vcs_state={vcs_state}），"
+                           "A2A 已拒绝且未创建任务；可带 force=true 重发，"
+                           "或先恢复平台任务后重试。"),
+    "issue_closed_prematurely": ("Issue #{issue_number} 在关联 PR 合入前即被关闭"
+                                 "（issue_closed_prematurely），疑为创建 PR 阶段误关；"
+                                 "A2A 已拒绝且未创建任务。请先重新打开该 Issue（reopen）后重试。"),
     "repo_mismatch": ("payload.repository 与 Issue 归属不一致："
                       "该 Issue 属于 {expected_repository}，本次收到 {actual_repository}；"
                       "请改用实际归属仓库重试。"),
@@ -1083,6 +1153,8 @@ _A2A_SKIP_REASON_CODES = {
     "task_cancelled": "task_cancelled",
     "task_failed": "task_failed",
     "issue_closed": "issue_closed",
+    "issue_status_drift": "issue_status_drift",
+    "issue_closed_prematurely": "issue_closed_prematurely",
     "pr_subscription_a2a_disabled": "pr_subscription_a2a_disabled",
     "sre_subscribed": "sre_subscribed",
     "dispatch_failed": "dispatch_failed",
@@ -1092,7 +1164,8 @@ _A2A_SKIP_REASON_CODES = {
 _A2A_NON_RETRYABLE_SKIPS = {
     "not_in_scene", "node_disabled", "skill_unresolvable",
     "target_scene_not_found", "target_scene_missing_node",
-    "task_cancelled", "task_failed", "issue_closed", "repo_mismatch",
+    "task_cancelled", "task_failed", "issue_closed", "issue_status_drift",
+    "issue_closed_prematurely", "repo_mismatch",
     "pr_subscription_a2a_disabled",
     "sre_subscribed", "forward_skip_rejected", "already_taken_over",
 }
@@ -1136,11 +1209,15 @@ def _repo_key_to_repository(repo_key: str) -> str:
 
 def _a2a_skip_reason(skipped: str, *, issue_number=None, agent: str = "",
                      expected_repository: str = "",
-                     actual_repository: str = "") -> str:
+                     actual_repository: str = "",
+                     platform_status: str = "",
+                     vcs_state: str = "") -> str:
     """Issue #2555：跳过码 → 中文可读原因（为什么被跳过 + 下一步怎么做）。
 
-    只暴露调用方可理解的信息（单号/仓库/目标 Agent），不含 token、内部路径、
-    scene id 或节点清单。
+    只暴露调用方可理解的信息（单号/仓库/目标 Agent/双态状态），不含 token、内部
+    路径、scene id 或节点清单。Issue #5990：``issue_status_drift`` 模板含
+    ``{platform_status}``/``{vcs_state}`` 占位符，必须在此一并格式化，否则无 reason
+    调用会原样返回花括号模板。
     """
     _template = _A2A_SKIP_REASON_STATIC.get(skipped)
     if not _template:
@@ -1149,18 +1226,24 @@ def _a2a_skip_reason(skipped: str, *, issue_number=None, agent: str = "",
         return _template.format(
             issue_number="" if issue_number is None else issue_number,
             agent=agent, expected_repository=expected_repository or "-",
-            actual_repository=actual_repository or "-")
+            actual_repository=actual_repository or "-",
+            platform_status=platform_status or "unknown",
+            vcs_state=vcs_state or "unknown")
     except (KeyError, IndexError, ValueError):
         return _template
 
 
 # Issue #5357：生命周期失败码 → 可执行恢复指引（机器可读 hint，补充中文 message）。
 _A2A_LIFECYCLE_HINTS = {
-    "task_cancelled": ("重新触发该环节（重新派发任务）；或由人工恢复任务后重试。"
-                       "原样重试会再次被拒绝。"),
+    "task_cancelled": ("平台任务已终止；若 VCS Issue 仍 open（状态漂移），可带 force=true "
+                       "重发，或先 grape issues resume 恢复任务后重试；真实关闭不可越过。"),
     "task_failed": ("先排查任务失败原因并重新触发该环节；或人工恢复任务后重试。"),
-    "issue_closed": ("先重新打开 Issue（reopen）或新建 Issue 后再交办；"
-                     "不要对已关闭 Issue 原样重试。"),
+    "issue_status_drift": ("平台已是终态但 VCS Issue 仍 open（状态漂移）；可带 force=true "
+                           "重发，或先 grape issues reopen 恢复平台状态后重试。"),
+    "issue_closed": ("平台与 VCS 均为关闭（真实关闭）；先重新打开 Issue（reopen）或新建 "
+                     "Issue 后再交办；不要对已关闭 Issue 原样重试。"),
+    "issue_closed_prematurely": ("该 Issue 在关联 PR 合入前被提前关闭（疑为建 PR 阶段误关）；"
+                                 "重新打开 Issue（reopen）后再交办，合入链路会继续。"),
 }
 
 
@@ -1176,7 +1259,7 @@ _A2A_SKIP_RESERVED_KEYS = (
     # Issue #4922：409/跳过响应必须透出可读原因、缺失字段与可执行提示。
     "error_message", "missing_fields", "hint", "example",
     # Issue #5357：失败码细分后回填的生命周期上下文只由构造器写。
-    "task_status", "issue_state",
+    "task_status", "issue_state", "state_source",
     # Issue #4811：统一失败信封字段只由构造器写，extra 不得覆盖。
     "code", "reason_code", "retryable", "queue", "details",
     # Issue #5339：去重原因码与结构化恢复建议只由构造器写。
@@ -1242,6 +1325,7 @@ def _a2a_skip_response(skipped: str, *, reason: str = "", detail: dict | None = 
                        mirror_message_to_detail: bool = False,
                        task_status: str = "",
                        issue_state: str = "",
+                       state_source: str = "",
                        handoff_result: str = HANDOFF_RESULT_REJECTED) -> JSONResponse:
     """Issue #2555：A2A 跳过响应单点收口（只增不删，既有键保持原值）。
 
@@ -1311,6 +1395,10 @@ def _a2a_skip_response(skipped: str, *, reason: str = "", detail: dict | None = 
         content["task_status"] = str(task_status)
     if issue_state:
         content["issue_state"] = str(issue_state)
+    # Issue #6047：状态来源（vcs / platform_task）与生命周期上下文字段并列透出，
+    # 调用方无需解析 detail 即可判断恢复路径。
+    if state_source:
+        content["state_source"] = str(state_source)
     if original_event:
         content["original_event"] = original_event
     if error_code:
@@ -2096,7 +2184,8 @@ async def _process_github_webhook(body: bytes, headers, request: Optional[Reques
             # Issue #3906：再带 hook id，用于定位平台侧是哪条 hook 投递失败。
             log.warning(f"GitHub Webhook rejected: signature mismatch for repo={repo}, "
                         f"event={event_header}, ip={client_host}, body_size={len(body)} "
-                        f"hook={_webhook_hook_id(headers)}")
+                        f"hook={_webhook_hook_id(headers)} "
+                        f"secret_source={_wh_cfg.get('webhook_secret_source') or 'unknown'}")
             _webhook_metrics.record_reject("github", "signature_mismatch")
             return JSONResponse(status_code=403, content={"code": 403, "message": "invalid signature"})
     else:
@@ -2111,6 +2200,7 @@ async def _process_github_webhook(body: bytes, headers, request: Optional[Reques
                         f"reason={_reason} "
                         f"hook={_webhook_hook_id(headers)} "
                         f"managed_hook={_hook_id_label(_wh_cfg)} "
+                        f"secret_source={_wh_cfg.get('webhook_secret_source') or 'unknown'} "
                         f"ip={client_host} xff={xff or 'none'}")
             _record_webhook_reject(repo, "github", event_header, client_host,
                                    token_header, expected)
@@ -2393,7 +2483,9 @@ class A2AHandoffBody(BaseModel):
                     "门禁（issue+scene+agent 时间窗）更换 idempotency_key 无效。修复轮建议"
                     "使用带轮次/PR head sha 的新键（如 issue-<N>-a2a-qa-r<轮次>-<sha7>）。"
                     "Issue #5379：force=true 同时放行 QA 复审的 qa_review_* 门禁（合法重审/"
-                    "人工强制场景），不绕过真实并发保护。")
+                    "人工强制场景），不绕过真实并发保护。Issue #6047：对「平台任务 cancelled "
+                    "且 VCS Issue 仍 open」的生命周期门禁，force=true 可越过并立即重发；"
+                    "VCS Issue 已 closed / VCS 状态不可确认（unknown）时 force=true 一律不放行。")
     source_event_seq: int = Field(
         default=0,
         description="Issue #2050：源段事件 seq（结构化 handoff 调用必带）。"
@@ -3905,9 +3997,47 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
         if not _source_seq and _a2a_ref_seq:
             _source_seq = int(_a2a_ref_seq)
 
+        # Issue #6072：跨段引用 seq 统一为仓库实时事件 seq（live 域）。archive
+        # 档案段序号（如 380xx）与 live events 表序号（如 173xxx）分属两个域，
+        # 不能混写进同一台账引用。这里在新增写入前把非 live 的引用归一为可解析
+        # 的 live 序号；两侧都解析不到时保留原值但标注 scope 为空并告警，绝不
+        # 静默丢弃审计线索。
+        _ref_seq_scope = ""
+        _source_seq_scope = ""
+        try:
+            from src.domains.runtime.event_store import is_live_event_seq as _is_live_seq
+            _ref_live = bool(_a2a_ref_seq) and _is_live_seq(repo_key, int(_a2a_ref_seq))
+            _src_live = bool(_source_seq) and _is_live_seq(repo_key, int(_source_seq))
+            if not _ref_live and _src_live:
+                # 归一不是静默覆盖：留日志保留原 ref 值，审计可回溯（Issue #6072 复审）。
+                log.info(
+                    f"A2A: normalize non-live ref_seq={_a2a_ref_seq} to live "
+                    f"source_seq={_source_seq} (repo={repo_key})")
+                _a2a_ref_seq = int(_source_seq)
+                _ref_live = True
+            if not _src_live and _ref_live:
+                log.info(
+                    f"A2A: normalize non-live source_seq={_source_seq} to live "
+                    f"ref_seq={_a2a_ref_seq} (repo={repo_key})")
+                _source_seq = int(_a2a_ref_seq)
+                _src_live = True
+            _ref_seq_scope = "live" if _ref_live else ""
+            _source_seq_scope = "live" if _src_live else ""
+            if (_a2a_ref_seq or _source_seq) and not (_ref_live or _src_live):
+                log.warning(
+                    f"A2A: cross-segment seq not in live events domain "
+                    f"(ref={_a2a_ref_seq}, source={_source_seq}, repo={repo_key}) — "
+                    f"kept for audit but marked unresolved")
+        except Exception as _seq_scope_e:
+            log.warning(f"A2A: seq domain resolve failed: {_seq_scope_e}")
+
         # Issue #4909 / #5357：Issue 生命周期派发门禁——把「任务被终止/失败」与
         # 「Issue 已关闭」拆成 task_cancelled / task_failed / issue_closed，分别回填
         # task_status / issue_state 与可执行恢复指引；禁止静默建任务（含跨流水线）。
+        # Issue #5990：组合判定平台 status/stage 与 VCS state。真实关闭 = 两者均关闭；
+        # 平台终态 + VCS open 属同步漂移（drift/recoverable），force=true 可重发恢复。
+        _lifecycle_drift_force_recoverable = False
+        _allow_cancelled_handoff = False
         if issue_number:
             from src.api.a2a_dispatch_idempotency import (
                 check_issue_lifecycle, record_dispatch_block_skip)
@@ -3915,6 +4045,22 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
             _lifecycle = await _aio_closed.to_thread(
                 check_issue_lifecycle, repo_key, issue_number)
             _block_code = str((_lifecycle or {}).get("code") or "")
+            _task_status = str((_lifecycle or {}).get("task_status") or "")
+            _issue_state = str((_lifecycle or {}).get("issue_state") or "")
+            _state_source = str((_lifecycle or {}).get("state_source") or "")
+            _state_source_detail = str(
+                (_lifecycle or {}).get("state_source_detail") or "")
+            if _block_code and _force and bool(_lifecycle.get("drift")) and bool(
+                    _lifecycle.get("recoverable")):
+                # Issue #5990：漂移场景的唯一 agent 可达恢复路径——handoff 调用方通常
+                # 是会话 token，无法调用 user-only 的 issues resume/reopen。force=true
+                # 只越过漂移，不越过真实关闭（下面仍按 _block_code 拦截）。
+                _lifecycle_drift_force_recoverable = True
+                log.info(
+                    f"A2A #5990: force=true recover state drift "
+                    f"issue=#{issue_number} platform_status="
+                    f"{_lifecycle.get('platform_status')} vcs_state="
+                    f"{_lifecycle.get('vcs_state')} code={_block_code}")
             if _block_code:
                 # Issue #4933：Issue 虽被级联取消，但上游真实交付已落盘时允许下游
                 # a2a 继续（自动恢复），与既有取消门禁同口径，避免被本前置门禁误杀。
@@ -3933,39 +4079,88 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
                             f"A2A #5357: cancelled issue #{issue_number} has delivered "
                             f"upstream conclusion → auto-recover handoff to {agent_name} "
                             f"(Issue #4933)")
-            if _block_code and not _cancelled_recoverable:
-                _task_status = str(_lifecycle.get("task_status") or "")
-                _issue_state = str(_lifecycle.get("issue_state") or "")
+                        _allow_cancelled_handoff = True
+                    elif _force and _issue_state == "open":
+                        # Issue #6047：force=true 仅对「平台任务 cancelled 且 VCS 仍 open」
+                        # 组合允许重发；VCS closed（check_issue_lifecycle 会升级为
+                        # issue_closed）或 VCS 状态不可确认（unknown）一律不回退。
+                        _allow_cancelled_handoff = True
+                        log.info(
+                            f"A2A #6047: force=true re-dispatch cancelled task "
+                            f"issue=#{issue_number} repository={repository} "
+                            f"agent={agent_name} issue_state={_issue_state} "
+                            f"source={_state_source_detail or _state_source}")
+            if (_block_code and not _cancelled_recoverable
+                    and not _lifecycle_drift_force_recoverable
+                    and not _allow_cancelled_handoff):
+                _platform_status = str(
+                    _lifecycle.get("platform_status") or _task_status or "unknown")
+                _vcs_state = str(
+                    _lifecycle.get("vcs_state") or _issue_state or "unknown")
                 _state_source = str(_lifecycle.get("state_source") or "")
+                _stage = str(_lifecycle.get("stage") or "")
+                _drift = bool(_lifecycle.get("drift"))
+                _recoverable = bool(_lifecycle.get("recoverable"))
                 _block_detail = record_dispatch_block_skip(
                     repo_key, issue_number, agent_name, _block_code,
                     task_status=_task_status, issue_state=_issue_state,
-                    source=_state_source)
+                    source=_state_source, source_detail=_state_source_detail)
                 _block_error_code = {
                     "task_cancelled": A2A_TASK_CANCELLED,
                     "task_failed": A2A_TASK_FAILED,
                     "issue_closed": A2A_ISSUE_CLOSED,
+                    "issue_status_drift": A2A_ISSUE_STATUS_DRIFT,
+                    # Issue #6102：误提前关闭同属 A2A_ISSUE_CLOSED，但 reason_code 可区分
+                    "issue_closed_prematurely": A2A_ISSUE_CLOSED,
                 }.get(_block_code, A2A_ISSUE_CLOSED)
+                _state_note = (f"platform_status={_platform_status},"
+                               f"vcs_state={_vcs_state}")
+                if _block_code == "issue_status_drift":
+                    _block_reason = _a2a_skip_reason(
+                        _block_code, issue_number=issue_number,
+                        platform_status=_platform_status, vcs_state=_vcs_state)
+                else:
+                    _block_reason = _a2a_skip_reason(
+                        _block_code, issue_number=issue_number)
+                    _block_reason = f"{_block_reason}（{_state_note}）"
+                if _block_code == "issue_closed":
+                    _block_hint = _a2a_lifecycle_hint("issue_closed")
+                else:
+                    _block_hint = _a2a_lifecycle_hint(_block_code)
                 log.info(
                     f"A2A #5357: rejected — {_block_code} "
                     f"issue=#{issue_number} repository={repository} "
                     f"agent={agent_name} task_status={_task_status} "
-                    f"issue_state={_issue_state} source={_state_source}")
+                    f"issue_state={_issue_state} platform_status={_platform_status} "
+                    f"vcs_state={_vcs_state} drift={_drift} "
+                    f"recoverable={_recoverable} source={_state_source}")
                 return _a2a_stamp_degraded(_a2a_skip_response(
                     _block_code, agent=agent_name, source_seq=_source_seq,
+                    reason=_block_reason,
                     status="skipped", status_code=200, retryable=False,
                     queue=False, error_code=_block_error_code,
-                    hint=_a2a_lifecycle_hint(_block_code),
+                    hint=_block_hint,
                     task_status=_task_status, issue_state=_issue_state,
+                    state_source=_state_source,
+                    extra={"platform_status": _platform_status,
+                           "vcs_state": _vcs_state,
+                           "platform_stage": _stage,
+                           "drift": _drift,
+                           "recoverable": _recoverable},
                     detail={
                         "issue_number": native_issue_number(issue_number),
                         "repository": repository,
                         "task_status": _task_status,
                         "issue_state": _issue_state,
+                        "platform_status": _platform_status,
+                        "vcs_state": _vcs_state,
+                        "platform_stage": _stage,
+                        "drift": _drift,
+                        "recoverable": _recoverable,
                         "issue_user_state": _issue_state,
                         "status": _task_status,
-                        "recoverable": False,
                         "state_source": _state_source,
+                        "state_source_detail": _state_source_detail,
                         "audit": _block_detail,
                     }), _a2a_degraded)
 
@@ -4098,7 +4293,8 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
         # Issue #3865：issue 属 runtime 域，检查下沉到 _a2a_issue_cancelled（域读 +
         # 失败打 cancel_check_unavailable，不再静默 fail-open）。
         if issue_number and repo_key:
-            if _a2a_issue_cancelled(repo_key, issue_number, degraded=_a2a_degraded):
+            if (_a2a_issue_cancelled(repo_key, issue_number, degraded=_a2a_degraded)
+                    and not _lifecycle_drift_force_recoverable):
                 # Issue #4933：Issue 虽被级联取消，但上游真实交付已落盘（report_missing
                 # 已回填 / 结构化完成事件）时，允许下游 a2a 继续（自动恢复），不再一刀切
                 # 返回 task_cancelled；用户主动取消且无交付证据则维持原拒绝语义。
@@ -4112,6 +4308,13 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
                     log.info(
                         f"A2A: cancelled issue #{issue_number} has delivered upstream "
                         f"conclusion → auto-recover handoff to {agent_name} (Issue #4933)")
+                elif _allow_cancelled_handoff:
+                    # Issue #6047：force=true 已在生命周期门禁确认「VCS 仍 open」，
+                    # 此处的历史 cancelled 门禁同样放行，避免二次拦截。
+                    log.info(
+                        f"A2A #6047: force=true bypass cancelled gate "
+                        f"issue=#{issue_number} repository={repository} "
+                        f"agent={agent_name} (VCS open)")
                 else:
                     _cancel_reason = _a2a_skip_reason(
                         "task_cancelled", issue_number=issue_number)
@@ -4126,6 +4329,7 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
                         error_code=A2A_TASK_CANCELLED,
                         hint=_a2a_lifecycle_hint("task_cancelled"),
                         task_status="cancelled", issue_state="",
+                        state_source="platform_task",
                         detail={
                             "issue_number": native_issue_number(issue_number),
                             "repository": repository,
@@ -4133,6 +4337,7 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
                             "issue_state": "",
                             "status": "cancelled",
                             "recoverable": False,
+                            "state_source": "platform_task",
                         }), _a2a_degraded)
         seq = 0
 
@@ -4659,6 +4864,53 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
             _evt_ext["GRAPE_WORKSPACE_STRICT"] = _ws_strict
             evt["_env_extra"] = _evt_ext
 
+        # Issue #6101：coding 派发前「目标实现仓能力」门禁（建事件之前）。
+        # 场景声明了与宿主仓分离的目标实现仓时，校验目标仓是否具备 Spec 声明的
+        # 语言栈 / Affected Modules；不匹配 fail-closed 阻断（或回退 issue 补配置）。
+        # 无目标仓声明时零改动（不读 Spec、不探测）。
+        if agent_name == "coding" and issue_number:
+            try:
+                import asyncio as _aio_tg
+                from src.domains.runtime.engine.target_repo_dispatch import (
+                    augment_and_inject_target, evaluate_coding_target_dispatch,
+                    fetch_latest_spec_text, resolve_dispatch_context,
+                )
+                # 单点解析 scene + advanced_options（避免 resolve_scene_id /
+                # resolve_target_repo / evaluate 各自重复读库）。
+                _tg_ctx = await _aio_tg.to_thread(
+                    resolve_dispatch_context, repo_key, issue_number)
+                _tg_target = (_tg_ctx or {}).get("target") or {}
+                _tg_repo = str(_tg_target.get("repo_key") or "")
+                if _tg_repo and _tg_repo != repo_key:
+                    _tg_spec = await _aio_tg.to_thread(
+                        fetch_latest_spec_text, repo_key, issue_number)
+                    _target_gate = await _aio_tg.to_thread(
+                        evaluate_coding_target_dispatch, repo_key, issue_number,
+                        (_tg_ctx or {}).get("scene_id") or "", _tg_spec,
+                        None, _tg_ctx)
+                    if _target_gate.get("action") in ("block", "fallback_issue"):
+                        return _a2a_stamp_degraded(
+                            _a2a_target_repo_skip_response(
+                                repo_key, issue_number, agent_name, _target_gate,
+                                source_seq=_source_seq), _a2a_degraded)
+                    _tg_env = evt.get("_env_extra")
+                    if not isinstance(_tg_env, dict):
+                        _tg_env = {}
+                    _tg_res = await _aio_tg.to_thread(
+                        augment_and_inject_target, repo_key, issue_number,
+                        agent_name, _tg_env, None, "", _tg_ctx)
+                    if _tg_env:
+                        evt["_env_extra"] = _tg_env
+                    # 标记本事件已过门禁：下游 _enqueue_pipeline_task 重派兜底不再重复探测。
+                    evt["_target_repo_gated"] = True
+                    if (_tg_res or {}).get("degraded"):
+                        _a2a_degraded.update(_tg_res["degraded"])
+            except Exception as _tg_e:  # noqa: BLE001 - 门禁自身异常不阻断正常派发
+                # QA 复审：fail-open 必须打降级标记，不能仅静默告警。
+                _a2a_degraded["target_repo_gate"] = f"skipped_fail_open: {_tg_e}"
+                log.warning(f"A2A #6101: target-repo gate skipped (degraded) "
+                            f"repo={repo_key} issue=#{issue_number}: {_tg_e}")
+
         # _force / _queue / _a2a_ctx_key 已在 Issue #2248 幂等命中判定前解析并复用：
         # _a2a_ctx_key 基于调用方原始键（重派派生键不改变活跃/排队去重维度）。
         # Issue #1770（审查 P6）：普通 a2a 落库也持久化 Issue 场景维度，避免 scene_id 空值
@@ -5057,7 +5309,15 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
             _a2a_title = f"A2A: {agent_name}"
         # Issue #476：源事件 seq（触发本次交办的调用方事件；无 session 时为 0）。
 # Issue #1948 / #1973：已在派发门禁前解析，复用同一值，保证门禁排除与落库引用一致。
-        _a2a_payload = _attach_skipped_nodes(_copy_redispatch_markers({"repository": repository, "account": account, "issue_number": issue_number, "pr_number": pr_number, "context": context[:500], "source_seq": _source_seq, "is_subtask_mode": _is_subtask_mode, "parent_issue": _parent_issue, "carried_context": carried_context if (target_scene_id or carried_context) else {}, "engine_config": engine_config if (target_scene_id or engine_config) else None, "ref_seq": _a2a_ref_seq, "idempotency_key": _idem_key, "fingerprint": _fingerprint, "dispatch_fingerprint": _dispatch_fp}, payload), _skipped_nodes)
+        _a2a_payload = _attach_skipped_nodes(_copy_redispatch_markers({"repository": repository, "account": account, "issue_number": issue_number, "pr_number": pr_number, "context": context[:500], "source_seq": _source_seq, "is_subtask_mode": _is_subtask_mode, "parent_issue": _parent_issue, "carried_context": carried_context if (target_scene_id or carried_context) else {}, "engine_config": engine_config if (target_scene_id or engine_config) else None, "ref_seq": _a2a_ref_seq, "ref_seq_scope": _ref_seq_scope, "source_seq_scope": _source_seq_scope, "idempotency_key": _idem_key, "fingerprint": _fingerprint, "dispatch_fingerprint": _dispatch_fp}, payload), _skipped_nodes)
+        # Issue #6104 复审：qa 复审分流信号（platform_skill / diff 文件清单）此前被
+        # 白名单丢弃 → A2A 触发路径恒判 unknown。仅透传显式字段，不落任意 payload 键。
+        _sig_ps = payload.get("platform_skill")
+        if _sig_ps is not None:
+            _a2a_payload["platform_skill"] = _sig_ps
+        _sig_files = payload.get("_pr_diff_files")
+        if isinstance(_sig_files, list) and _sig_files:
+            _a2a_payload["_pr_diff_files"] = [str(_f) for _f in _sig_files if _f]
         # Issue #4429：请求级 STRICT 覆盖落库（重派/接管读快照时仍可还原）。
         if _ws_strict is not None:
             _a2a_payload["workspace_strict"] = _ws_strict

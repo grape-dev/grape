@@ -36,7 +36,11 @@ from typing import NamedTuple
 # 的调用方行为不变（OFFSET (page-1)*size 与默认 0 等价）。CLI/调用方按 1..total_pages
 # 遍历即可覆盖全部反馈，不再漏最新一页。
 # 迁移说明见 contracts/required_operations.json 的 breaking_changes 段与 help/api/10-git-repos.md。
-CONTRACT_VERSION = "2.3.1a1"
+# 2.3.1b1（Issues #6022/#6031/#6032）：公开端点 `GET .../pulls/{n}/files` 响应形态统一为
+# 信封 `{files, _pagination}`（此前 GitCode/GitHub 返回顶层数组，GitLab 的 changes 由服务端解包）。
+# 属**响应结构**语义变更 → 必须递进版本，否则 CLI 按旧版本号缓存后仍按下标解析、静默取空。
+# 调用方迁移：`jq '.[]'` → `.files[]`；总数读 `_pagination.changed_files`（未知时为 null）。
+CONTRACT_VERSION = "2.3.1b1"
 
 #: 现网（已发布）契约版本，来自 help/api/openapi-baseline.json 的发布快照。
 # 2026-11-27 promote：2.3.0 发布冻结快照落盘（contracts/released/2.3.0.json，release_index=2），

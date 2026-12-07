@@ -145,6 +145,11 @@ HOSTING_FULL_FLOW = True
 # 其余平台走端口 read_stored_token（bot-only）。实现绑定，非平台名判定。
 LEGACY_REPO_TOKEN_GETTER = True
 
+# Issue #6102：GitCode 原生 close_related_issue 在 PR **创建阶段**即关闭关联 Issue
+# （而非合入时），会阻断后续 A2A 交办。声明该开关后，pulls create 阶段不再向上游
+# 传关闭语义，改由本仓 pull_request_merged 事件原子关闭（pr_issue_auto_close）。
+AUTO_CLOSE_ISSUES_AT_CREATE = True
+
 # PR/MR 网页路径段（前端 PR 详情链接与 QA 门禁链接共用；能力位驱动，业务侧零平台判断）。
 PR_WEB_PATH = "merge_requests"
 

@@ -167,8 +167,8 @@ def _long_running_minutes() -> int:
             v = int(float(_env))
             if v > 0:
                 return v
-        except Exception:
-            pass
+        except Exception as e:  # noqa: BLE001 - 非法 env 值回落默认（显式回落语义）
+            log.debug(f"sweeper: SWEEPER_LONG_RUNNING_MINUTES={_env!r} invalid, fallback default: {e}")
     from src.kernel.config import get_orphan_threshold_minutes
     return get_orphan_threshold_minutes()
 
@@ -686,8 +686,8 @@ def _stale_session_dirs(ttl: float) -> list[str]:
             try:
                 if not os.listdir(legacy_chat_base):
                     os.rmdir(legacy_chat_base)
-            except Exception:
-                pass
+            except Exception as e:  # noqa: BLE001 - 空目录残留清理 best-effort
+                log.debug(f"sweeper: legacy chat dir cleanup skipped {legacy_chat_base!r}: {e}")
     except Exception as e:
         log.warning(f"sweeper legacy chat dir scan failed: {e}")
 
@@ -835,6 +835,147 @@ def _event_active(cursor, seq) -> bool:
         return True
 
 
+_RESULT_CODE_RE = None
+
+
+def _result_has_code_prefix(result) -> bool:
+    """事件 result 是否已带机器可读错误码前缀 ``[CODE] ...``。"""
+    global _RESULT_CODE_RE
+    if _RESULT_CODE_RE is None:
+        import re as _re
+        _RESULT_CODE_RE = _re.compile(r"^\[[A-Za-z0-9_.-]+\]")
+    return bool(_RESULT_CODE_RE.match(str(result or "").strip()))
+
+
+def _read_event_attribution(cursor, seq) -> dict:
+    """读取事件归因（result / failure_info.error_code / payload._fail_diag）。
+
+    Issue #6048：sweeper 兜底不得覆盖已有归因；返回结构化字段供调用方在
+    result 为空时按归因码补齐可读文案（终态⇔result 非空 #1503）。
+    读列失败/事件不存在时返回 unattributed 空结构，交由调用方补写 NO_TASK_ROW。
+    """
+    row = None
+    try:
+        cursor.execute(
+            "SELECT result, payload, failure_info FROM events WHERE seq=?", (seq,))
+        row = cursor.fetchone()
+    except Exception:
+        try:
+            cursor.execute("SELECT result, payload FROM events WHERE seq=?", (seq,))
+            _r = cursor.fetchone()
+            row = (_r[0], _r[1], None) if _r else None
+        except Exception:
+            row = None
+    if not row:
+        return {"result": "", "error_code": "", "diag_code": "",
+                "attributed": False}
+    import json as _json
+    _result, _payload_raw, _fi_raw = row[0], row[1], row[2]
+    _error_code = ""
+    if _fi_raw:
+        try:
+            _fi = _json.loads(_fi_raw) if isinstance(_fi_raw, str) else _fi_raw
+            if isinstance(_fi, dict):
+                _error_code = str(_fi.get("error_code") or "").strip()
+        except Exception:
+            pass
+    _diag_code = ""
+    if _payload_raw:
+        try:
+            _payload = _json.loads(_payload_raw) if isinstance(_payload_raw, str) else _payload_raw
+            if isinstance(_payload, dict) and isinstance(_payload.get("_fail_diag"), dict):
+                _diag_code = str(_payload["_fail_diag"].get("code") or "").strip()
+        except Exception:
+            pass
+    _attributed = bool(_result_has_code_prefix(_result) or _error_code or _diag_code)
+    return {"result": str(_result or ""), "error_code": _error_code,
+            "diag_code": _diag_code, "attributed": _attributed}
+
+
+def _event_has_failure_attribution(cursor, seq) -> bool:
+    """事件是否已有结构化归因（兼容入口，语义同 _read_event_attribution）。"""
+    return bool((_read_event_attribution(cursor, seq) or {}).get("attributed"))
+
+
+_EVENTS_FAILURE_INFO_SUPPORTED = None
+
+
+def _events_supports_failure_info(cursor) -> bool:
+    """events 表是否有 failure_info 列（老库/降级拓扑缺列时回退旧文案）。
+
+    列探测结果按模块缓存（Issue #6048 复审）：同一进程内 schema 不变，
+    避免 sweeper 每个 seq 都跑一次 ``SELECT ... WHERE 1=0``（N+1）。
+    """
+    global _EVENTS_FAILURE_INFO_SUPPORTED
+    if _EVENTS_FAILURE_INFO_SUPPORTED is None:
+        try:
+            cursor.execute("SELECT failure_info FROM events WHERE 1=0")
+            _EVENTS_FAILURE_INFO_SUPPORTED = True
+        except Exception:
+            _EVENTS_FAILURE_INFO_SUPPORTED = False
+    return _EVENTS_FAILURE_INFO_SUPPORTED
+
+
+def _derive_attributed_result(attr: dict, fallback_txt: str) -> str:
+    """已有归因但 result 为空时的可读文案（不覆盖非空 result）。"""
+    _code = str((attr or {}).get("error_code") or (attr or {}).get("diag_code") or "").strip()
+    return f"[{_code}] {fallback_txt}" if _code else fallback_txt
+
+
+def _recover_one_stuck_event(cursor, seq, now_iso: str, *, has_task_row: bool) -> int:
+    """收敛单个无终态归因的僵尸事件（Issue #6048 单点收口）。
+
+    - 已有结构化归因（failure_info.error_code / payload._fail_diag / [CODE] 前缀）：
+      置 failed + 补 completed_at；result 为空时按归因码补齐（终态⇔result 非空
+      #1503），**不覆盖既有非空 result**；
+    - 无归因：写既有兜底文案，并在 failure_info 补 ``error_code=NO_TASK_ROW``
+      （有任务行但超时则保持空码，沿用 _TIMEOUT_TXT 语义）。
+
+    返回受影响行数。缺 failure_info 列时回退不写该列的旧 SQL，保证旧库不报错。
+    兜底 UPDATE 附 ``result 为空`` 守卫，闭合「归因 SELECT 与兜底 UPDATE 非事务」
+    的并发覆盖窗口（并发 _fail_event 已写 result 时不再被兜底文案覆盖）。
+    """
+    _txt = _TIMEOUT_TXT if has_task_row else _NO_TASK_TXT
+    _attr = _read_event_attribution(cursor, seq) or {}
+    if _attr.get("attributed"):
+        _result_now = str(_attr.get("result") or "").strip()
+        _derived = _result_now or _derive_attributed_result(_attr, _txt)
+        cursor.execute(
+            "UPDATE events SET status='failed', exit_code=COALESCE(exit_code, 1), "
+            "completed_at=CASE WHEN completed_at IS NULL OR completed_at='' "
+            "THEN ? ELSE completed_at END, "
+            "result=CASE WHEN result IS NULL OR result='' THEN ? ELSE result END "
+            "WHERE seq=? AND status IN ('pending','running')",
+            (now_iso, _derived, seq))
+        return cursor.rowcount
+    _fi_json = None
+    _error_code = "" if has_task_row else "NO_TASK_ROW"
+    try:
+        from src.domains.runtime.agents.failure_info import (
+            build_failure_info, failure_info_json,
+        )
+        _fi = build_failure_info(
+            error_type="TaskRowMissing" if not has_task_row else "TaskTimeout",
+            phase="dispatch" if not has_task_row else "timeout",
+            message=_txt, exit_code=1, error_code=_error_code)
+        _fi_json = failure_info_json(_fi)
+    except Exception as _fe:
+        log.warning(f"sweeper: build failure_info failed for seq={seq}: {_fe}")
+    if _fi_json is not None and _events_supports_failure_info(cursor):
+        cursor.execute(
+            "UPDATE events SET status='failed', exit_code=1, completed_at=?, result=?, "
+            "failure_info=? WHERE seq=? AND status IN ('pending','running') "
+            "AND (result IS NULL OR result='')",
+            (now_iso, _txt, _fi_json, seq))
+    else:
+        cursor.execute(
+            "UPDATE events SET status='failed', exit_code=1, completed_at=?, result=? "
+            "WHERE seq=? AND status IN ('pending','running') "
+            "AND (result IS NULL OR result='')",
+            (now_iso, _txt, seq))
+    return cursor.rowcount
+
+
 def _recover_stuck_events(dead: list, terminal_by_seq: dict, now_iso: str) -> int:
     """按 seq 逐条精收僵尸事件终态，返回本轮收敛条数（Issue #4303 重构）。
 
@@ -893,12 +1034,8 @@ def _recover_stuck_events(dead: list, terminal_by_seq: dict, now_iso: str) -> in
                             f"degrading to per-seq retry")
                         failed_seqs.append(s)
                     continue
-                _txt = _TIMEOUT_TXT if s in _with_task_rows else _NO_TASK_TXT
-                _c2.execute(
-                    "UPDATE events SET status='failed', exit_code=1, completed_at=?, result=? "
-                    "WHERE seq=? AND status IN ('pending','running')",
-                    (now_iso, _txt, s))
-                fixed += _c2.rowcount
+                fixed += _recover_one_stuck_event(
+                    _c2, s, now_iso, has_task_row=s in _with_task_rows)
             except Exception as _se:
                 log.warning(f"sweeper: per-seq recovery failed for seq={s}: {_se}")
                 failed_seqs.append(s)
@@ -935,12 +1072,8 @@ def _recover_stuck_events(dead: list, terminal_by_seq: dict, now_iso: str) -> in
                                   f"task of seq={s}, leave running for next round")
                     continue
                 _fc.execute("SELECT 1 FROM agent_tasks WHERE event_seq=? LIMIT 1", (s,))
-                _txt = _TIMEOUT_TXT if _fc.fetchone() else _NO_TASK_TXT
-                _fc.execute(
-                    "UPDATE events SET status='failed', exit_code=1, completed_at=?, result=? "
-                    "WHERE seq=? AND status IN ('pending','running')",
-                    (now_iso, _txt, s))
-                fixed += _fc.rowcount
+                fixed += _recover_one_stuck_event(
+                    _fc, s, now_iso, has_task_row=bool(_fc.fetchone()))
         except Exception as _de:
             log.error(f"sweeper: degraded per-seq recovery failed for seq={s}: {_de}")
             _bulk_seqs.append(s)

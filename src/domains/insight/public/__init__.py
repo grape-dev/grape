@@ -865,6 +865,21 @@ def record_webhook_reject(repo_key: str, provider: str = "", event: str = "", ip
                  token=token, expected=expected)
 
 
+def webhook_reject_aggregates(since_iso: str, reasons) -> list:
+    """按仓聚合窗口内密钥类 webhook 拒绝（Issue #5374 复审：跨域读走内部接口）。
+
+    失败（表缺失/域连接不可用）会抛出，调用方必须计入错误而不是当成「没有拒绝」。
+    """
+    from src.domains.insight.observability.webhook_rejects import aggregate_recent as _impl
+    return _impl(since_iso, reasons)
+
+
+def audit_track_event(event_type: str, detail: dict | None = None) -> None:
+    """写一条 insight 域审计留痕（C3）：跨域写操作经内部接口，不直连域表。"""
+    from src.domains.insight.track.store import audit as _impl
+    return _impl(event_type, detail=detail)
+
+
 def record_runtime_credential_reject(token: str = "", ip: str = "", method: str = "",
                                      path: str = "", reason: str = "not_found",
                                      credential_id: int = 0, credential_status: str = "") -> bool:
@@ -903,6 +918,7 @@ __all__ += ["list_alert_rules", "set_alert_rule_policy", "alert_severities",
             "metric_global_dim", "list_slo_summaries", "slo_detail", "create_slo",
             "update_slo", "get_slo", "ingest_logs", "prometheus_registry", "emit_event",
             "resolve_error_messages", "token_fingerprint", "reject_reason",
-            "record_webhook_reject", "record_runtime_credential_reject",
+            "record_webhook_reject", "webhook_reject_aggregates",
+            "audit_track_event", "record_runtime_credential_reject",
             "accept_runtime_credential_log_sample", "clean_runtime_credential_ip",
             "clean_runtime_credential_path"]

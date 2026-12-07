@@ -1,0 +1,39 @@
+"""env 覆盖值解析收口（CS-04）：int/float、非法/空值回落默认、下限夹紧。
+
+此前 create_task_metrics / repo_archive_watch 各自手写同构的
+``os.environ.get`` + strip + try/parse + 回落 + 夹紧样板（4 份拷贝），
+本模块按「一次解析一个值」收口，语义与原实现逐一等同：
+
+- env 未设置 / 空白 → default（不改行为）；
+- 非法值（TypeError/ValueError）→ default（显式回落，不抛）；
+- 解析成功且 ``minimum`` 给定 → ``max(minimum, v)`` 夹紧；
+- 上限夹紧不在此层做（如 alert_threshold 依赖 ``_max_threshold`` 的组合
+  语义），由调用方组合。
+"""
+from __future__ import annotations
+
+import os
+
+
+def env_int(name: str, default: int, minimum: int | None = None) -> int:
+    """读 env 整数值：空/非法回落 default，可选下限夹紧。"""
+    raw = os.environ.get(name)
+    if raw is None or str(raw).strip() == "":
+        return default
+    try:
+        v = int(str(raw).strip())
+    except (TypeError, ValueError):
+        return default
+    return max(minimum, v) if minimum is not None else v
+
+
+def env_float(name: str, default: float, minimum: float | None = None) -> float:
+    """读 env 浮点值：空/非法回落 default，可选下限夹紧。"""
+    raw = os.environ.get(name)
+    if raw is None or str(raw).strip() == "":
+        return default
+    try:
+        v = float(str(raw).strip())
+    except (TypeError, ValueError):
+        return default
+    return max(minimum, v) if minimum is not None else v

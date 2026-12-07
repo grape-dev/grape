@@ -107,7 +107,9 @@ def test_module_contract_version_is_legal_prerelease_of_production():
     # 2026-11-27 promote 2.3.0a1 -> 2.3.0（发布负责人拍板转正，发布快照 release_index=2）。
     # Issue #5012：公开端点 /api/feedback/mine 的 page 0-based -> 1-based（page=0 变 422）
     # 属公开契约语义变更，测试线从 2.3.0 递进为预发布 2.3.1a1（现网仍是 2.3.0）。
-    assert cv.CONTRACT_VERSION == "2.3.1a1"
+    # Issues #6022/#6031/#6032：pulls files 响应形态统一为 {files,_pagination} 信封
+    # （结构变更）→ 测试线再递进为 2.3.1b1，现网仍 2.3.0。
+    assert cv.CONTRACT_VERSION == "2.3.1b1"
     assert cv.PRODUCTION_VERSION == "2.3.0"
     assert cv.is_prerelease(cv.CONTRACT_VERSION) is True
     assert cv.check_successor(cv.PRODUCTION_VERSION, cv.CONTRACT_VERSION) == []

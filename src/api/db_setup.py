@@ -115,6 +115,8 @@ from src.domains.runtime.schema_ddl import (
     _SC_DDL,
     _TAKEOVER_SESSIONS_DDL,
     _WEBHOOK_INBOX_DDL,
+    # Issue #6102：pulls create 的「合入后自动关闭」待关闭登记表
+    _PR_ISSUE_AUTO_CLOSE_DDL,
 )
 
 from src.domains.mgmt import migrations_ddl as mgmt_mig
@@ -594,6 +596,8 @@ CREATE TABLE IF NOT EXISTS user_feedback (
     ("grape_t_event_agent_logs", _EVENT_AGENT_LOGS_DDL),
     ("grape_t_event_agent_logs_backup", _EVENT_AGENT_LOGS_BACKUP_DDL),
     ("autopilot_subscriptions", _AUTOPILOT_SUBSCRIPTIONS_DDL),
+    # Issue #6102：PR 合入后自动关闭关联 Issue 的待关闭登记表
+    ("grape_t_pr_issue_auto_close", _PR_ISSUE_AUTO_CLOSE_DDL),
 ]
 
 # ===== 渠道族（归属 mgmt；DDL 由 scripts/migrations/001 归位到 owner 域）=====
@@ -14315,4 +14319,79 @@ register_migration(
     domains=("runtime",),
     fn=_fn_chat_plugins_columns,
     post_check=_post_chat_plugins_columns,
+)
+
+# ===== Issue #5400：agent_tasks 容量预检排队闭环三列（202612020003）=====
+# 回池/退避/唤醒闭环的状态载体：queue_throttle_streak（连续 throttle 计数）、
+# queue_parked_until（停放截止，认领候选 SQL 过滤）、queue_long_alerted_at（长排队
+# 告警幂等键）。新装库由 runtime/schema_ddl._AGENT_TASKS_DDL 直接带列；存量库靠本条
+# 登记式迁移补列，post_check 断言三列在位后才盖章（Issue #3648 口径）。
+# 版本号 202612020003：取号时基线 dev-zj-sandbox 尖端末号 202612020002，顺延取号；
+# 合入 dev 后最终基线另占用 202612030001 / 202612040001 / 202612040002，与本号互不
+# 撞号（QA I-4 核验：执行器按「未在台账即执行」处理乱序 pending，无跳号风险）。
+from src.domains.runtime.migrations.sandbox_queue_state_columns import (  # noqa: E402
+    add_sandbox_queue_state_columns as _fn_sandbox_queue_state_columns,
+    verify_sandbox_queue_state_columns as _post_sandbox_queue_state_columns,
+)
+register_migration(
+    version="202612020003",
+    name="issue5400-sandbox-queue-state-columns",
+    kind="safe",
+    domains=("runtime",),
+    fn=_fn_sandbox_queue_state_columns,
+    post_check=_post_sandbox_queue_state_columns,
+)
+
+# ===== Issue #5978：agent_tasks.pool_explicit（显式引擎集合标记，202612040002）=====
+# 派发侧把「场景/节点显式圈定的引擎实例集合」与「无约束广播」显式区分：explicit=1
+# 的任务在 broadcast_enabled=0 时仍可被集合内引擎认领；0=广播/自动选择，保持 #5326。
+# 存量行默认 0（零行为变化）。补列 SQL 住属主域 runtime/migrations，这里只做登记接线。
+from src.domains.runtime.migrations.pool_explicit_column import (  # noqa: E402
+    add_pool_explicit_column as _fn_pool_explicit_column,
+    verify_pool_explicit_column as _post_pool_explicit_column,
+)
+register_migration(
+    version="202612040002",
+    name="issue5978-pool-explicit-column",
+    kind="safe",
+    domains=("runtime",),
+    fn=_fn_pool_explicit_column,
+    post_check=_post_pool_explicit_column,)
+
+# ===== Issue #6102：pulls create「合入后自动关闭」登记表（202612060001）=====
+# 创建阶段只登记待关闭，由 pull_request_merged 事件原子认领并关闭；存量库走本迁移
+# 建表（_NEW_TABLES 只服务全新库首跑/legacy 兜底）。CREATE TABLE IF NOT EXISTS 幂等。
+def _fn_create_pr_issue_auto_close_table() -> None:
+    from src.kernel.session_manager import db as _db
+
+    conn = _migration_conn("runtime", default=_db)
+    c = conn.cursor()
+    c.execute(_PR_ISSUE_AUTO_CLOSE_DDL)
+    conn.commit()
+    log.info("Ensured table grape_t_pr_issue_auto_close (Issue #6102)")
+
+
+def _postcheck_create_pr_issue_auto_close_table() -> None:
+    """post_check：登记表在位才盖章（Issue #6102 复审 / #3648 建表迁移口径）。
+
+    建表 fn 是 `CREATE TABLE IF NOT EXISTS` 幂等，但执行器以「fn 正常返回 = 盖章」
+    为约定：没有后置校验时，同号顶替 / 建到非属主库会照盖章，表缺失静默假绿、
+    下次不再重试。这里在 runtime owner 库断言表在位，缺失即抛错不盖章。
+    """
+    from src.kernel.session_manager import db as _db
+
+    conn = _migration_conn("runtime", default=_db)
+    cursor = conn.cursor()
+    if not _table_present(cursor, "grape_t_pr_issue_auto_close"):
+        raise RuntimeError(
+            "grape_t_pr_issue_auto_close 缺失（建表迁移未生效，不盖章，下次启动重试）")
+
+
+register_migration(
+    version="202612060001",
+    name="issue6102-pr-issue-auto-close-table",
+    kind="safe",
+    domains=("runtime",),
+    fn=_fn_create_pr_issue_auto_close_table,
+    post_check=_postcheck_create_pr_issue_auto_close_table,
 )

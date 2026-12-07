@@ -3076,13 +3076,16 @@ def _cleanup_task_workdir(task: dict, env: dict | None = None):
         pass
 
 
-def _submit_linked_repo_prs(task: dict, env: dict):
+def _submit_linked_repo_prs(task: dict, env: dict, main_repo_key: str = ""):
     """Issue #242: coding agent 成功完成后，遍历 GRAPE_LINKED_WORKTREES，
     对每个有改动的关联仓库 worktree 执行 push + create_pr_for_repo 提交 PR。
 
     闭环多仓库 PR 提交流程：coding agent 在关联 worktree 中完成开发后，
     本函数自动 push 改动并向每个关联仓库创建 PR。
     失败只告警，不阻塞任务完成与主仓库 PR 流程。
+
+    Issue #6063：`main_repo_key` 为真实主仓库 repo_key（PR body 关联主仓库字段用），
+    与 direct 端 `_submit_direct_linked_prs(repo_key=...)` 口径一致；缺省回退 task 内值。
     """
     import os as _os
     import json as _json
@@ -3101,6 +3104,7 @@ def _submit_linked_repo_prs(task: dict, env: dict):
         return
 
     _token = _get_task_token(task)
+    _main_repo_key = main_repo_key or (task.get("repo_key") or "")
     _issue_num = ""
     try:
         from src.domains.runtime.engine import repogit
@@ -3137,14 +3141,22 @@ def _submit_linked_repo_prs(task: dict, env: dict):
                      f"{_bot_name}@noreply.git.com"],
                     capture_output=True, text=True, timeout=10)
 
-            # 2. stage 未提交改动
-            _sp.run(["git", "-C", _wt_dir, "add", "-A"],
-                    capture_output=True, text=True, timeout=60)
-            _r_diff = _sp.run(["git", "-C", _wt_dir, "diff", "--cached", "--quiet"],
-                              capture_output=True, text=True, timeout=30)
-            _has_staged = _r_diff.returncode != 0
+            # 2/3. stage 未提交改动并剔除平台自产物（Issue #6063：双通道共用 repogit
+            # helper；Issue #6036：helper 内同时剔除敏感/运行时路径并做凭据 fail-closed）
+            from src.domains.runtime.engine.repogit import stage_linked_worktree_changes
+            _stage = stage_linked_worktree_changes(
+                _wt_dir, session_token=env.get("GRAPE_SESSION_TOKEN", ""))
+            if not _stage.get("ok"):
+                _why = _stage.get("reason") or "stage_failed"
+                log.warning(f"linked PR: staging blocked for {_rk}: {_why} "
+                            f"hits={_stage.get('hits') or []} "
+                            f"error={_stage.get('error') or ''}")
+                _results.append({"repo_key": _rk, "status": "failed",
+                                 "reason": f"credential/staging guard: {_why}"})
+                continue
+            _has_staged = _stage["has_staged"]
 
-            # 3. 检查是否有领先于 base 分支的提交（origin/{base}..HEAD）
+            # 4. 检查是否有领先于 base 分支的提交（origin/{base}..HEAD）
             _r_ahead = _sp.run(
                 ["git", "-C", _wt_dir, "rev-list", "--count",
                  f"origin/{_base_branch}..HEAD"],
@@ -3160,11 +3172,13 @@ def _submit_linked_repo_prs(task: dict, env: dict):
                 _ahead = 1
 
             if not _has_staged and _ahead == 0:
-                log.info(f"linked PR: no changes in {_rk}, skip")
+                _detail = ("staged only platform assets: "
+                           + ", ".join(_stage["assets"][:5])) if _stage["assets"] else "no changes"
+                log.info(f"linked PR: no-change skip in {_rk} ({_detail})")
                 _results.append({"repo_key": _rk, "status": "skipped", "reason": "no changes"})
                 continue
 
-            # 4. commit staged changes
+            # 5. commit staged changes
             if _has_staged:
                 _msg = f"feat: #{_issue_num} linked repo changes"
                 _r_commit = _sp.run(["git", "-C", _wt_dir, "commit", "-m", _msg],
@@ -3174,7 +3188,7 @@ def _submit_linked_repo_prs(task: dict, env: dict):
                     _results.append({"repo_key": _rk, "status": "failed", "reason": "commit failed"})
                     continue
 
-            # 5. push（token 经 http.extraheader 注入，不落盘）
+            # 6. push（token 经 http.extraheader 注入，不落盘）
             from src.domains.runtime.engine.repogit import _run_git
             _r_push = _run_git(
                 ["-C", _wt_dir, "push", "origin", f"HEAD:refs/heads/{_wt_branch}"],
@@ -3182,14 +3196,30 @@ def _submit_linked_repo_prs(task: dict, env: dict):
             if _r_push is None or _r_push.returncode != 0:
                 _err = (_r_push.stderr[:300] if _r_push else "git exec failed") if _r_push else "git exec failed"
                 log.warning(f"linked PR: push failed {_rk}: {_err}")
-                _results.append({"repo_key": _rk, "status": "failed", "reason": f"push: {_err[:100]}"})
+                _entry = {"repo_key": _rk, "status": "failed", "reason": f"push: {_err[:100]}"}
+                # Issue #6045：写路径 push 失败若为仓库归档，归一为结构化证据并观测。
+                try:
+                    from src.domains.runtime.engine.repo_archive_watch import classify_write_failure
+                    _archive = classify_write_failure(
+                        _rk, _err, evidence=f"linked-pr push {_wt_branch}")
+                    if _archive:
+                        _entry.update({
+                            "error_code": _archive["error_code"],
+                            "request_id": _archive.get("request_id") or "",
+                            "failure_layer": _archive.get("failure_layer") or "",
+                            "failed_at": _archive.get("failed_at") or "",
+                            "archive_reason": _archive.get("reason") or "",
+                        })
+                except Exception as _oae:  # noqa: BLE001 - 观测失败不改变失败语义
+                    log.warning(f"linked PR: repo_archive observe failed {_rk}: {_oae}")
+                _results.append(_entry)
                 continue
 
-            # 6. create PR
+            # 7. create PR（Issue #6063：主仓字段用真实主仓 repo_key，不用关联仓 _rk）
             from src.domains.runtime.vcs.api_client import create_pr_for_repo
             _pr_title = f"feat: #{_issue_num} linked repo ({_rk})"
             _pr_body = (f"跨仓库需求开发 PR（Issue #{_issue_num}）\n\n"
-                        f"由 coding agent 自动提交，关联主仓库 {_rk}。\n\n"
+                        f"由 coding agent 自动提交，关联主仓库 {_main_repo_key or _rk}。\n\n"
                         f"Closes #{_issue_num}")
             _pr_result = create_pr_for_repo(
                 repo_key=_rk, token=_token,
@@ -4220,13 +4250,6 @@ async def _execute_task_impl(client, task, engine_name: str = ""):
             env.setdefault("AGENT_SILENT_WINDOW", str(_ag_silent))
             env.setdefault("HERMES_SILENT_TIMEOUT", str(_ag_silent))
             env.setdefault("RUNTIME_TOOL_SILENT_TIMEOUT", str(_ag_silent))
-    # Issue #2225：会话级唯一暂存目录——平台已下发路径则创建校验；缺失/不可写时回退
-    # mktemp -d 并告警，禁止静默退回固定名 /tmp/opencode/body.md。
-    try:
-        from src.domains.runtime.engine.session_tmpdir import ensure_session_tmpdir
-        ensure_session_tmpdir(env, tid)
-    except Exception as _tmp_e:
-        log.warning(f"task {tid}: ensure session tmpdir failed: {_tmp_e}")
     # 本机 worker 修正对外服务地址：任务入队时 plugin 广播 runtime_id=0，server_url 被写成
     # 公网 server_base_url（如 http://123.249.19.227）。本机 worker 抢到任务后，agent 内部
     # A2A/tasks 等调用若走公网会 NAT 回环不通（超时）；必须覆盖为 localhost 直连。
@@ -4302,6 +4325,9 @@ async def _execute_task_impl(client, task, engine_name: str = ""):
         if _wt_wanted:
             _wb = env.get("GRAPE_WORK_BRANCH", "")
             _is_inspector = repogit.is_inspector_agent(_wt_agent)
+            # Issue #6038：PR 触发的 coding 优化任务同样注入被审 PR head，物化侧据此
+            # 把 worktree 同步到 head.sha（不再停留在仅含基线的 PR 维度分支）。
+            _delivery_ctx = bool(_is_inspector or _wt_agent == "coding")
             _wt = repogit.ensure_issue_worktree(
                 task.get("repo_key") or "", task.get("agent_type") or "",
                 _num, token=_get_task_token(task),
@@ -4309,11 +4335,12 @@ async def _execute_task_impl(client, task, engine_name: str = ""):
                 pr_number=env.get("PR_NUMBER", ""),
                 strict_override=env.get("GRAPE_WORKSPACE_STRICT"),
                 delivery_branch=f"feat/issue-{_num}" if _is_inspector else "",
-                delivery_info=_delivery_info if _is_inspector else None,
+                delivery_info=_delivery_info if _delivery_ctx else None,
                 delivery_sha=(env.get("GRAPE_REVIEW_HEAD_SHA") or "").strip()
-                if _is_inspector else "",
+                if _delivery_ctx else "",
                 delivery_ref=(env.get("GRAPE_REVIEW_HEAD_REF") or "").strip()
-                if _is_inspector else "",
+                if _delivery_ctx else "",
+                author_pr_head=bool(_wt_agent == "coding" and env.get("PR_NUMBER", "")),
                 no_progress_task={"repo_key": task.get("repo_key") or "",
                                   "skill": task.get("skill") or "",
                                   "env_extra": env},
@@ -4389,9 +4416,19 @@ async def _execute_task_impl(client, task, engine_name: str = ""):
                               f"(metric={QA_DELIVERY_ENV_BUILD_FAILED_METRIC}, "
                               f"issue=#{_num}, agent={_wt_agent})")
                     record_qa_delivery_env_build_failed(_wt_agent)
+                # Issue #5981：执行时锚点漂移已刷新工作区 → 同步 env 锚点到 live head。
+                from src.domains.runtime.engine.review_anchor import sync_env_anchor_logged
+                sync_env_anchor_logged(env, _delivery_info,
+                                       log_prefix=f"task {tid} issue=#{_num} ")
     except _WsBaselineError as _wb_err:
         log.error(f"task {tid} blocked by workspace baseline guard: {_wb_err} "
                   f"fields={_wb_err.to_dict()}")
+        # Issue #5981：锚点漂移兜底——无法对齐执行时 pulls head 时回帖双 sha（不产出 finding）。
+        from src.domains.runtime.engine.review_anchor import post_fallback_for_exception
+        post_fallback_for_exception(
+            _wb_err, _wt_repo_key, pr_number=env.get("PR_NUMBER", ""),
+            token=_get_task_token(task), agent_type=_wt_agent or "qa",
+            log_prefix=f"task {tid} ")
         _res.dispose()
         return {"_error": str(_wb_err), "_started": False}
     except _PlatformCardMissing as _pc_err:
@@ -4423,6 +4460,16 @@ async def _execute_task_impl(client, task, engine_name: str = ""):
             _res.dispose()
             return {"_error": _wt_msg, "_started": False}
         log.warning(f"git worktree ensure failed: {e}")
+    # Issue #2225 / #6017：会话级唯一暂存目录必须在建树与 cwd rebind **之后**初始化——
+    # 否则只读 /tmp 触发 workspace .tmp 回退时，`.tmp` 会先落进「已存在且无 .git」的
+    # 目标目录，prepare_worktree_target 判定为残留并把整个目录隔离移走，随后重建的
+    # worktree 不含 `.tmp`，$TASK_TMPDIR 指向已不存在的路径。此处 workspace=cwd 已是
+    # 建树后的最终工作区，回退目录随 worktree 生命周期持久。
+    try:
+        from src.domains.runtime.engine.session_tmpdir import ensure_session_tmpdir
+        ensure_session_tmpdir(env, tid, workspace=cwd)
+    except Exception as _tmp_e:
+        log.warning(f"task {tid}: ensure session tmpdir failed: {_tmp_e}")
     # Issue #3752：开工前 CWD ↔ 目标仓归属守卫。工作目录不属于任务目标仓时 fail-closed，
     # 不在 foreign repo 上继续执行（否则 git 凭据注入 403 repo scope mismatch 会被
     # 误读成「仓库没配凭据」，正是本单现场）。
@@ -4625,6 +4672,20 @@ async def _execute_task_impl(client, task, engine_name: str = ""):
             except Exception as e:
                 log.warning(f"codearts data dir setup failed: {e}")
 
+    # Issue #5939：git 任务启动自检——git 身份为空/缺键时阻断（fail-closed），
+    # 避免 runbook 把 user.name/user.email 配成空串后 commit 报 empty ident name。
+    # 不以 "BOT_USERNAME in env" 作前置：包内 env 缺失时也必须检查并阻断，不得 fail-open。
+    try:
+        if _repogit_cwd.is_git_agent(task.get("agent_type") or ""):
+            from src.domains.runtime.engine.cli_env_guard import check_git_identity as _check_git_identity
+            _gi = _check_git_identity(env=env, log=log.warning)
+            if _gi.get("status") == "blocked":
+                _gi_msg = f"git_identity_missing: {_gi.get('detail')}"
+                log.warning(f"task {tid}: startup git identity self-check blocked: {_gi.get('detail')}")
+                return {"_error": _gi_msg, "_started": False}
+    except Exception as _gi_e:
+        log.warning(f"task {tid}: git identity self-check skipped: {_gi_e}")
+
     done = None
     batch = []
     started = False
@@ -4742,7 +4803,8 @@ async def _execute_task_impl(client, task, engine_name: str = ""):
         # Issue #3349：同步建 PR（同步 urllib）不能在事件循环线程内执行，卸载到工作线程
         if done is not None and not (isinstance(done, dict) and done.get("_error")):
             try:
-                await asyncio.to_thread(_submit_linked_repo_prs, task, env)
+                await asyncio.to_thread(_submit_linked_repo_prs, task, env,
+                                        task.get("repo_key") or "")
             except Exception as _e:
                 log.warning(f"linked PR submission failed for task {tid}: {_e}")
         # 可观测性：采集并上报 LLM 用量（引擎已退出，账本已落盘）

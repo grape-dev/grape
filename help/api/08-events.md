@@ -14,9 +14,9 @@
 > scope（x-token-scope）：**dual**（`grape_` API Key / JWT / `tk_` 会话 token 均可）；`tk_` 限定其绑定仓库（跨仓库 → 403）。
 
 | Path | `{owner}` `{repo}` |
-| Query | `page`、`page_size`、`status`、`issue`、`seq`（均可选；组合为 AND） |
+| Query | `page`、`page_size`、`status`、`issue`、`issue_number`（`issue` 的兼容别名）、`seq`（均可选；组合为 AND） |
 | 出参 | `{events: Event[], total, page, page_size, seq_scope: "live"}`（COUNT 与列表同源） |
-| CLI | `grape events list --owner {owner} --repo {repo} [--page N --page_size N --status ...] [--issue N] [--seq S] --json-out` |
+| CLI | `grape events list --owner {owner} --repo {repo} [--page N --page_size N --status ...] [--issue N \| --issue_number N] [--seq S] --json-out` |
 
 Event 字段：`seq / repo_key / issue_id / event_type / source / agent_type / title / status / created_at / started_at / completed_at / duration / summary / result / actor / runtime / skill`
 
@@ -27,6 +27,9 @@ Event 字段：`seq / repo_key / issue_id / event_type / source / agent_type / t
 - `#pr_<n>`（PR 订阅伪 ID）**原样透传**：`--issue "#pr_7"` 只命中 `issue_id="#pr_7"` 的事件，不混入 `#7`；
 - 空（显式传空）或 `#0` → 返回空结果（`total=0`），不回退全量；
 - 可与 `status`/分页叠加，`total` 与实际命中条数一致；同一 Issue 的 `--issue` 命中数恒等于 `issues events.total`。
+- **`issue_number` 兼容别名（Issue #6027）**：`issue_number` 与 `issue` 归一化/过滤口径完全等价（与
+  `issues` 组命名一致）。二者任传其一即可；同传且归一后不一致（如 `--issue 7 --issue_number 8`）→ **400**，
+  不静默取其一。`--issue_number` 与 `--issue` 的过滤结果、`total` 恒等。
 
 **`seq` 过滤（Issue #4162）**：按 `e.seq` 精确匹配（0/1 条命中），仅在 `repo_key` 候选授权集合内收敛（`tk_` 会话 token 仍受绑定仓库 403 限制）；与 `issue` 同时给出按 AND 组合，不一致返回空结果；精确取回时忽略分页偏移（`?seq=S&page=2` 仍返回该事件）。
 

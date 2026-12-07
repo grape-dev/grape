@@ -42,6 +42,19 @@ def _fake_card(provider: str, bot_username: str = ""):
     return types.SimpleNamespace(**cfg)
 
 
+@pytest.fixture(autouse=True)
+def _reset_clone_identity():
+    """clone_identity 的进程内缓存按令牌指纹跨用例存活，这里清空避免串味。"""
+    from src.domains.runtime.vcs import clone_identity as ci
+
+    ci._cache.clear()
+    ci._locks.clear()
+    ci._calls = 0
+    yield
+    ci._cache.clear()
+    ci._locks.clear()
+
+
 @pytest.fixture()
 def cards(monkeypatch):
     """把平台卡替换成内存卡（本机无 DB，不连表）。"""
@@ -79,27 +92,30 @@ def test_clone_username_oauth2(cards):
     assert ce.clone_username("gitlab", "gitlab:foo/bar") == "oauth2"
 
 
-def test_clone_username_basic_password_falls_back_to_owner(cards):
-    """gitee：卡 bot_username 为空 → 仓库 owner（不再给 x-access-token / 空串）。"""
-    assert ce.clone_username("gitee", "gitee:alice/repo") == "alice"
+def test_clone_username_basic_password_is_token_derived(cards, monkeypatch):
+    """gitee：用户名由本次令牌派生（Issue #6100），不读卡 bot_username / owner。"""
+    from src.domains.runtime.vcs import clone_identity as ci
+
+    monkeypatch.setattr(ci, "_fetch_login", lambda p, t: "token-login")
+    assert ce.clone_username("gitee", "gitee:alice/repo", "tok") == "token-login"
+    assert ce.clone_username("gitee", "gitee:some-org/repo", "tok") == "token-login"
 
 
-def test_clone_username_basic_password_prefers_card(cards):
-    """gitee：卡声明了 bot_username → 用卡值（部署里令牌归属账号可配）。"""
-    cards_gitee = lambda p: _fake_card(p, bot_username="gitee-bot") if p == "gitee" else cards(p)
-    import src.domains.runtime.vcs.platform_card as pc
+def test_clone_username_ignores_card_bot_username(cards, monkeypatch):
+    """卡上 bot_username 改成另一账号名也不影响克隆用户名（不再参与克隆语义）。"""
+    from src.domains.runtime.vcs import clone_identity as ci
 
-    orig = pc.get_platform_card
-    pc.get_platform_card = cards_gitee
-    try:
-        assert ce.clone_username("gitee", "gitee:alice/repo") == "gitee-bot"
-    finally:
-        pc.get_platform_card = orig
+    monkeypatch.setattr(ce, "_card",
+                        lambda p: _fake_card(p, bot_username="wrong-bot") if p == "gitee" else cards(p))
+    monkeypatch.setattr(ci, "_fetch_login", lambda p, t: "token-login")
+    assert ce.clone_username("gitee", "gitee:alice/repo", "tok") == "token-login"
 
 
-def test_basic_password_never_returns_empty(cards):
-    """空用户名会让 Basic 头变成 ":token"，上游只能给 401 —— 至少回退到 owner。"""
-    assert ce.clone_username("gitee", "gitee:alice/repo") != ""
+def test_basic_password_without_token_raises(cards):
+    """缺令牌 → 显式 clone_username_unresolved，绝不给空串/卡值。"""
+    with pytest.raises(ce.CloneUsernameUnresolved) as ei:
+        ce.clone_username("gitee", "gitee:alice/repo")
+    assert ei.value.code == "clone_username_unresolved"
 
 
 # ---------------------------------------------------------------- C fail-fast
@@ -120,25 +136,32 @@ def test_repogit_keeps_platform_card_missing_error(cards):
 
 
 # ---------------------------------------------------------------- D 宿主一致性
-def test_clone_params_shape_and_no_token(cards):
-    params = ce.clone_params("gitee:foo/bar")
-    assert set(params) == {"provider", "owner", "repo", "clone_url", "clone_auth", "username"}
+def test_clone_params_shape_and_no_token(cards, monkeypatch):
+    from src.domains.runtime.vcs import clone_identity as ci
+
+    monkeypatch.setattr(ci, "_fetch_login", lambda p, t: "foo")
+    params = ce.clone_params("gitee:foo/bar", "tok")
+    assert set(params) == {"provider", "owner", "repo", "clone_url", "clone_auth",
+                           "username", "username_source"}
+    assert params["username"] == "foo" and params["username_source"] == "token_derived"
     assert not any(k in params for k in ("token", "password", "secret"))
 
 
-def test_git_credential_uses_same_derivation(cards):
-    """CLI 一次性券的 username / clone_url 与 clone_params 同源（过去 username 恒 x-access-token）。"""
+def test_git_credential_uses_same_derivation(cards, monkeypatch):
+    """CLI 一次性券的 username / clone_url 与 clone_params 同源且为 token_derived。"""
     from src.domains.mgmt.routes import repos as mrepos
+    from src.domains.runtime.vcs import clone_identity as ci
 
+    monkeypatch.setattr(ci, "_fetch_login", lambda p, t: "token-login")
     orig = mrepos._repo_platform_token
-    mrepos._repo_platform_token = lambda owner, repo, user, p: "fake-token"
+    mrepos._repo_platform_token = lambda owner, repo, user, p, **kw: ("fake-token", "user")
     try:
         cred = mrepos.get_repo_git_credential("foo", "bar", user={"id": 0}, p="gitee")
     finally:
         mrepos._repo_platform_token = orig
     assert cred["clone_url"] == ce.clone_url("gitee:foo/bar")
-    assert cred["username"] == ce.clone_username("gitee", "gitee:foo/bar")
-    assert cred["username"] != "x-access-token"
+    assert cred["username"] == "token-login"
+    assert cred["username_source"] == "token_derived"
 
 
 @pytest.mark.parametrize("rel", [
@@ -177,52 +200,50 @@ def test_bot_token_from_env_prefers_derived_key_and_keeps_backcompat(cards):
     assert ce.bot_token_from_env({"BOT_GITCODE_TOKEN": "gc"}, "gitee:foo/bar") == "gc"
     assert ce.bot_token_from_env({}, "gitee:foo/bar") == ""
 
-def test_repogit_basic_auth_never_emits_empty_username(cards):
-    """真机回归：basic_password 的用户名派生必须带 repo_key，否则退化成空用户名。
-
-    gitee 私有仓实测（2026-11）：x-access-token / 空用户名均返回
-    "The token username invalid"，只有"令牌所属账号名"能过。因此 repogit 生成的
-    Basic 头里用户名段必须非空（缺 repo_key 会退化成 ""）。
-    """
+def test_repogit_basic_auth_uses_derived_username(cards, monkeypatch):
+    """basic_password 的用户名必须由令牌派生；显式用户名优先，绝不发出空串。"""
     import base64 as _b64
 
     from src.domains.runtime.engine import repogit
+    from src.domains.runtime.vcs import clone_identity as ci
+
+    monkeypatch.setattr(ci, "_fetch_login", lambda p, t: "derived-login")
 
     hdr = repogit._basic_auth("tok", "basic_password", "gitee", repo_key="gitee:alice/repo")
     user = _b64.b64decode(hdr).decode().split(":", 1)[0]
-    assert user == "alice", "basic_password 必须落 owner 兜底，不能是空串"
+    assert user == "derived-login"
 
     hdr2 = repogit._basic_auth("tok", "basic_password", "gitee", username="real-login")
     assert _b64.b64decode(hdr2).decode().split(":", 1)[0] == "real-login", \
-        "调用方已派生好的用户名必须优先（组织仓靠卡 bot_username）"
+        "调用方已派生好的用户名必须优先"
 
 
-def test_clone_username_source_is_observable():
-    """P2：用户名来源必须可区分（卡上配置 vs 回落的 owner vs 常量）。
+def test_repogit_basic_auth_raises_when_unresolvable(cards):
+    import base64 as _b64  # noqa: F401 - 保持与上一用例同风格
 
-    basic_password 平台只接受**令牌所属账号名**：owner_fallback 只在「个人仓且
-    owner 恰等于令牌账号」时正确，组织仓/他人仓会被上游拒。调用方需要这个信号，
-    否则排障会去查凭据而不会怀疑用户名派生。
+    from src.domains.runtime.engine import repogit
+
+    with pytest.raises(ce.CloneUsernameUnresolved):
+        repogit._basic_auth("tok", "basic_password", "gitee", repo_key="gitee:alice/repo")
+
+
+def test_clone_username_source_is_observable(monkeypatch):
+    """用户名来源必须可区分：token_derived vs scheme_const（Issue #6100）。
+
+    basic_password 平台只接受**令牌所属账号名**；来源固定 token_derived。
+    非 basic_password 平台走常量派生。
     """
     from src.domains.runtime.vcs import clone_endpoint as ce
+    from src.domains.runtime.vcs import clone_identity as ci
 
-    # 卡上有 bot_username → card_bot_username（本机 gitee 的实际情况）
     card = type("C", (), {"host": "gitee.com", "clone_auth": "basic_password",
                           "bot_username": "acme", "token_env": ""})()
     orig = ce._card
     ce._card = lambda p: card
+    monkeypatch.setattr(ci, "_fetch_login", lambda p, t: "token-login")
     try:
-        user, src = ce.clone_username_source("gitee", "gitee:some-org/repo")
-        assert user == "acme" and src == "card_bot_username"
-
-        # 卡上无 bot_username → owner_fallback（可观测，不静默）
-        card.bot_username = ""
-        user, src = ce.clone_username_source("gitee", "gitee:some-org/repo")
-        assert user == "some-org" and src == "owner_fallback"
-
-        # 卡上无值 + repo_key 缺失 → missing（不返回猜测值）
-        user, src = ce.clone_username_source("gitee", "")
-        assert user == "" and src == "missing"
+        user, src = ce.clone_username_source("gitee", "gitee:some-org/repo", "tok")
+        assert user == "token-login" and src == "token_derived"
 
         # 非 basic_password → 常量
         card.clone_auth = "x_access_token"
@@ -233,7 +254,6 @@ def test_clone_username_source_is_observable():
         assert ce.clone_username("gitee", "gitee:o/r") == "x-access-token"
     finally:
         ce._card = orig
-        ce._warned_providers.discard("gitee")
 
 
 def test_f_legacy_gitcode_env_fallback_is_logged(monkeypatch, caplog):
