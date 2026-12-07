@@ -49,6 +49,11 @@ CASCADE_ATOMIC_RETRY_BASE_SECONDS = 0.05
 CASCADE_ATOMIC_RETRY_MAX_SECONDS = 0.5
 #: 退避抖动比例（±）：4 副本同相位遇到锁风暴时避免同一时刻齐步重试再次撞锁。
 CASCADE_ATOMIC_RETRY_JITTER_RATIO = 0.25
+#: Issue #5166 数值五源占位（MR !3108 架构复审 F2/B2）：以上四值为临时工作值
+#:（设计推演口径，非项目实测、非厂商/RFC 值、无业务要求原文），全部可由同名
+#: 环境变量覆盖；定案需
+#: <undecided: 需要同事务终态写锁冲突率与副本并发相位实测，并确认部署副本数上界>。
+#: 登记见 docs/issue-5166/pending-values.md。
 
 
 def atomic_retry_attempts() -> int:

@@ -1055,6 +1055,11 @@ BWRAP_RW_ENGINE = {
 # Issue #5068：初始间隔 / 最大间隔 / 总预算三者均可配置，预算耗尽后结构化失败原因
 # 区分「可重试（可重新派发）」与「需人工介入」。
 # 注意：非瞬时错误（鉴权/配置/模型不存在）与有写操作证据的失败不重试（transient_retry.py 分类器+闸门）。
+# Issue #5068 数值五源占位（MR !3108 架构复审 F2/B2）：``GRAPE_TRANSIENT_RETRY_BUDGET``
+# 默认 900s 为设计推演口径的临时工作值（可用同名环境变量覆盖），与 30min/6h 僵尸判死
+# 阈值的匹配未实测；定案需
+# <undecided: 需要任务执行时长 P95 与僵尸判死阈值（30min/6h）的联合测量>。
+# 登记见 docs/issue-5068/pending-values.md。
 GRAPE_TRANSIENT_RETRY_MAX = max(0, int(os.environ.get("GRAPE_TRANSIENT_RETRY_MAX", "3") or 3))
 GRAPE_TRANSIENT_RETRY_BASE = max(1, int(os.environ.get("GRAPE_TRANSIENT_RETRY_BASE", "10") or 10))
 GRAPE_TRANSIENT_RETRY_MAX_DELAY = max(1, int(os.environ.get("GRAPE_TRANSIENT_RETRY_MAX_DELAY", "300") or 300))
