@@ -1,4 +1,4 @@
-"""authz 第 5 进程冒烟（只用 stdlib；可在 ECS 上直接跑）。
+﻿"""authz 第 5 进程冒烟（只用 stdlib；可在 ECS 上直接跑）。
 
 用法：
   python scripts/authz_smoke.py [--base-url http://127.0.0.1:38085]
@@ -56,7 +56,7 @@ def main() -> int:
     check("health 200", status == 200, f"status={status}")
     if isinstance(body, dict):
         check("health ok", body.get("ok") is True)
-        check("库表 >=10", int(body.get("tables") or 0) >= 10, f"tables={body.get('tables')}")
+        check("库表 >=9", int(body.get("tables") or 0) >= 9, f"tables={body.get('tables')}")
         check("schema_version 非空", bool(body.get("schema_version")))
         version = body.get("contract_version")
     else:

@@ -249,5 +249,5 @@ def health() -> dict:
         "dialect": c.dialect,
         "tables": len(tables),
         "schema_version": SCHEMA_VERSION,
-        "required_tables": 10,
+        "required_tables": len(DDL_STATEMENTS) + 1,
     }
