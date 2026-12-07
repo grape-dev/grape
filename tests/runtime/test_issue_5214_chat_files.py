@@ -1,11 +1,14 @@
 """Issue #5214 — chat 文件附件（至少 .xlsx）上传/解析/读取回归。
 
-覆盖：
+MR !3138 第 1 轮整改后口径（A5/A9/C1）：
   1. ChatMessage 保留 file_data 字段（pydantic 不丢字段）
   2. _parse_chat_file_items：合法 / 超限 / 不支持类型 / 非法 base64
-  3. _save_chat_files 落盘 + _build_file_markers
-  4. _understand_files：xlsx 内容（sheet/cell）注入 prompt；解析失败结构化错误
-  5. GET /api/chat/file/{conv_id}/{filename} 回读；路径/扩展名非法 400
+  3. _save_chat_files 经存储抽象写入（A5）：返回对象 key，本地 LocalStorage
+     显式降级；marker 只含 URL（不携带本地磁盘路径）
+  4. _understand_files：xlsx 内容注入 prompt；解析失败结构化错误
+  5. GET /api/chat/file/{conv_id}/{filename} 回读（A9 鉴权 + 会话归属）：
+     无凭据 → 401；他人会话 → 403；路径/扩展名非法 → 400；缺失 → 404
+  6. C1：落盘对象为 AES-GCM 密文（ENC1 前缀、非明文 zip），读回自动解密
 """
 import base64
 import io
@@ -17,20 +20,45 @@ import uuid
 import pytest
 
 from src.api.main import app
-from src.domains.runtime.routes.chat import (
-    ChatMessage,
+from src.api.deps import get_current_user_or_api_key
+from src.domains.runtime.routes.chat import ChatMessage
+from src.domains.runtime.routes import chat_files
+from src.domains.runtime.routes.chat_files import (
     CHAT_FILE_MAX_BYTES,
+    CHAT_FILE_STORAGE_DIR,
     _build_file_markers,
     _parse_chat_file_items,
     _save_chat_files,
     _understand_files,
-    serve_chat_file,
+    chat_file_key,
+    get_chat_file_storage,
 )
+
+UID = 99051
+OWNER_UID = 99052
+
+
+@pytest.fixture(autouse=True)
+def _auth_override():
+    app.dependency_overrides[get_current_user_or_api_key] = lambda: {"id": UID, "username": "cf_tester"}
+    yield
+    app.dependency_overrides.clear()
+
+
+@pytest.fixture(autouse=True)
+def _clean_state():
+    yield
+    from src.kernel.session_manager import db, db_lock
+    with db_lock:
+        db.cursor().execute(
+            "DELETE FROM chat_conversations WHERE user_id IN (?, ?)", (UID, OWNER_UID))
+        db.commit()
+    shutil.rmtree(CHAT_FILE_STORAGE_DIR, ignore_errors=True)
+    chat_files.reset_chat_file_enc_key()
 
 
 def _xlsx_bytes() -> bytes:
     import openpyxl
-
     wb = openpyxl.Workbook()
     ws = wb.active
     ws.title = "销售表"
@@ -54,6 +82,16 @@ def _file_data(name="sales.xlsx", raw=None):
 
 def _conv_id():
     return "cfile5214-" + uuid.uuid4().hex[:8]
+
+
+def _ensure_conversation(conv_id: str, user_id: int) -> None:
+    """直接插行固定 conv_id（create_conversation 自生成 id，不适合本测试）。"""
+    from src.kernel.session_manager import db, db_lock
+    with db_lock:
+        db.cursor().execute(
+            "INSERT INTO chat_conversations (id, user_id) VALUES (?, ?)",
+            (conv_id, user_id))
+        db.commit()
 
 
 def test_chat_message_keeps_file_data_field():
@@ -82,22 +120,38 @@ def test_parse_file_items_unsupported_type_and_bad_base64():
     assert _parse_chat_file_items(bad)[0]["error"]["code"] == "invalid_file_base64"
 
 
-def test_save_files_and_markers():
+def test_save_files_via_storage_abstraction_and_key_markers():
     conv_id = _conv_id()
-    try:
-        saved = _save_chat_files(_file_data(), conv_id)
-        assert len(saved) == 1
-        assert saved[0]["url"] == f"/api/chat/file/{conv_id}/{saved[0]['filename']}"
-        path = os.path.join("data", "chat_files", conv_id, saved[0]["filename"])
-        assert os.path.isfile(path)
-        marker = _build_file_markers(saved)
-        assert f"[chat_file:{saved[0]['url']}:{saved[0]['name']}]" in marker
-    finally:
-        shutil.rmtree(os.path.join("data", "chat_files", conv_id), ignore_errors=True)
+    saved = _save_chat_files(_file_data(), conv_id)
+    assert len(saved) == 1
+    # A5：记录携带对象 key（非本地路径）；URL 仍由 conv_id+filename 确定
+    assert saved[0]["key"] == chat_file_key(conv_id, saved[0]["filename"])
+    assert saved[0]["url"] == f"/api/chat/file/{conv_id}/{saved[0]['filename']}"
+    # 存储抽象可读回（本地 LocalStorage 显式降级形态）
+    storage = get_chat_file_storage()
+    assert storage.backend_name() == "local"
+    assert storage.exists(saved[0]["key"])
+    marker = _build_file_markers(saved)
+    assert f"[chat_file:{saved[0]['url']}:{saved[0]['name']}]" in marker
+    # marker 不携带本地磁盘路径
+    assert CHAT_FILE_STORAGE_DIR not in marker and "/root/" not in marker
 
 
 def test_save_files_rejects_invalid_conv_id():
     assert _save_chat_files(_file_data(), "../evil") == []
+
+
+def test_saved_object_is_encrypted_at_rest():
+    conv_id = _conv_id()
+    saved = _save_chat_files(_file_data(), conv_id)
+    assert len(saved) == 1
+    local_path = os.path.join(CHAT_FILE_STORAGE_DIR, *saved[0]["key"].split("/"))
+    assert os.path.isfile(local_path)
+    with open(local_path, "rb") as f:
+        blob = f.read()
+    # C1：AES-GCM 密文（ENC1 前缀），非明文 xlsx zip（PK 头）
+    assert blob.startswith(b"ENC1")
+    assert not blob.startswith(b"PK")
 
 
 def test_understand_files_injects_xlsx_content():
@@ -122,25 +176,58 @@ def test_understand_files_parse_failure_is_structured():
     assert "file_parse_failed" in text
 
 
-def test_serve_file_endpoint_roundtrip():
+def test_serve_file_endpoint_roundtrip_with_auth():
     from fastapi.testclient import TestClient
-
+    client = TestClient(app)
     conv_id = _conv_id()
-    try:
-        saved = _save_chat_files(_file_data(), conv_id)
-        url = saved[0]["url"]
-        client = TestClient(app)
-        r = client.get(url)
-        assert r.status_code == 200, r.text
-        assert r.content == _xlsx_bytes()
+    _ensure_conversation(conv_id, UID)
+    saved = _save_chat_files(_file_data(), conv_id)
+    url = saved[0]["url"]
 
-        from fastapi import HTTPException
-        for bad_conv, bad_name in (("../evil", "x.xlsx"), (conv_id, "x.exe")):
-            with pytest.raises(HTTPException) as exc:
-                serve_chat_file(bad_conv, bad_name)
-            assert exc.value.status_code == 400
+    # A9：无凭据 → 401
+    app.dependency_overrides.pop(get_current_user_or_api_key, None)
+    r = client.get(url)
+    assert r.status_code == 401, (r.status_code, r.text[:200])
+
+    # 属主 → 200 + C1 解密 roundtrip
+    app.dependency_overrides[get_current_user_or_api_key] = lambda: {"id": UID, "username": "owner"}
+    r = client.get(url)
+    assert r.status_code == 200, r.text
+    assert r.content == _xlsx_bytes()
+    assert "max-age" in r.headers.get("Cache-Control", "")
+
+
+def test_serve_file_rejects_other_owner():
+    from fastapi.testclient import TestClient
+    client = TestClient(app)
+    conv_id = _conv_id()
+    _ensure_conversation(conv_id, OWNER_UID)
+    saved = _save_chat_files(_file_data(), conv_id)
+    app.dependency_overrides[get_current_user_or_api_key] = lambda: {"id": UID, "username": "attacker"}
+    r = client.get(saved[0]["url"])
+    assert r.status_code == 403, (r.status_code, r.text[:200])
+
+
+def test_serve_file_bad_path_and_missing():
+    from fastapi.testclient import TestClient
+    client = TestClient(app)
+    conv_id = _conv_id()
+    _ensure_conversation(conv_id, UID)
+    app.dependency_overrides[get_current_user_or_api_key] = lambda: {"id": UID, "username": "owner"}
+    # 路径穿越被 httpx 在 HTTP 层归一化（../evil/x.xlsx → /api/chat/evil/... 404 无路由），
+    # 400 分支用直接函数调用覆盖（与原第 1 轮测试口径一致）
+    from fastapi import HTTPException
+    from src.domains.runtime.routes.chat_files import serve_chat_file
+    owner = {"id": UID, "username": "owner"}
+    for bad_conv, bad_name in (("../evil", "x.xlsx"), (conv_id, "x.exe")):
         with pytest.raises(HTTPException) as exc:
-            serve_chat_file(conv_id, "missing.xlsx")
-        assert exc.value.status_code == 404
-    finally:
-        shutil.rmtree(os.path.join("data", "chat_files", conv_id), ignore_errors=True)
+            serve_chat_file(bad_conv, bad_name, user=owner)
+        assert exc.value.status_code == 400
+    with pytest.raises(HTTPException) as exc:
+        serve_chat_file(conv_id, "missing.xlsx", user=owner)
+    assert exc.value.status_code == 404
+    r = client.get(f"/api/chat/file/{conv_id}/missing.xlsx")
+    assert r.status_code == 404
+    # 会话不存在 → 404（不暴露他人会话存在性）
+    r = client.get(f"/api/chat/file/{_conv_id()}/missing.xlsx")
+    assert r.status_code == 404
