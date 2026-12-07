@@ -478,6 +478,12 @@ def _send_bounded(proc, payload: bytes, timeout: float) -> None:
     _t.start()
     _t.join(timeout=max(float(timeout), 0.0))
     if _t.is_alive():
+        # CS7-07：writer 线程此际仍阻塞在 write() 上，join 会把调用方一并挂死
+        # （守护线程设计使然）——不能在此 join。留 daemon 线程遗弃的显式痕迹：
+        # 收口由调用方 _terminate_proc_tree 树级终止完成（杀掉持有管道写句柄的
+        # 孙进程后 write 自然解除/抛错，均被 _write 内 except 吞掉，无人再读 box）。
+        log.warning("acp-probe-send writer still blocked after %.1fs; abandoning "
+                    "(tree-kill will release it)", float(timeout))
         raise _ProbeIOTimeout(f"stdin write blocked > {timeout:.1f}s")
     if box.get("err") is not None:
         raise box["err"]
@@ -6987,6 +6993,12 @@ def main():
             from src.domains.runtime.engine.os_adapter import hostname as _hostname
             device = _hostname()
         _local_skills = _scan_local_skills()
+        # 注册/孤儿回收段先刷一次判活心跳（架构守护 Informational 1）：register 与
+        # recover_orphans 在 _startup_liveness() 块**之前**执行，若该段超看门狗 180s
+        # 且尚未写出心跳，daemon 会把健康 worker 树级误杀。探测段入口的同步刷心跳
+        # 只覆盖块内——这里把「块外启动段」也先落一次信号（mtime 基线），后续由
+        # _startup_liveness 的 ticker 续刷。
+        _touch_liveness_heartbeat()
         try:
             ids, probe_url = await client.register(installed, device_name=device,
                                                    cli_version=_read_local_worker_version(),
@@ -7028,6 +7040,8 @@ def main():
         engine_by_rid = _engine_by_rid_from_register(client, ids, installed, device)
         log.info(f"RuntimeAgent registered: {ids} -> {server}, engines={list(engine_by_rid.values())}, "
                  f"poll={poll}s heartbeat={heartbeat}s max_concurrent={max_concurrent}")
+        # 同 register 前的那次（见上方 CS 修）——孤儿回收也在 _startup_liveness() 块外，刷一次心跳。
+        _touch_liveness_heartbeat()
         for rid in ids:
             await client.recover_orphans(rid)
         # 注册成功后立即执行一轮引擎探测（线程池 + 总预算），

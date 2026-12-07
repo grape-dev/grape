@@ -822,26 +822,49 @@ def _pending_self_report_live_seqs(cursor, seqs, batch: int | None = None) -> se
     # 「无有效进展」且「无新心跳」才判死）——heartbeat-only 任务（长构建/静默期）事件侧
     # 必须同样豁免，否则任务侧不回炉、事件侧被回收，两侧分叉（#1071/#5165 误判形态）。
     hb_latest = {}
-    from src.domains.runtime.engine.task_activity import last_heartbeat_epoch as _last_hb
     from src.domains.runtime.engine.timeout_policy import (
         DEFAULT_SILENT_WINDOW_SECONDS as _HB_SILENT,
         derive_heartbeat_interval as _derive_hb_interval,
-        STALE_HEARTBEAT_MULTIPLIER as _HB_STALE_MULT,
+        derive_stale_window as _derive_stale_window,
     )
 
     def _hb_stale_window() -> float:
-        """心跳 stale 窗口（3× 心跳周期，与任务侧 timeout_policy 单一来源同口径）。"""
-        return _derive_hb_interval(_HB_SILENT) * _HB_STALE_MULT
+        """心跳 stale 窗口——与任务侧 timeout_policy 单源同口径（env 可覆盖）。
+
+        事件侧（本函数）与任务侧 scheduler 判活窗必须同源（跨侧分叉即 #1071/#5165
+        误判形态）：心跳周期读 `RUNTIME_HEARTBEAT_INTERVAL`（同 resolve_policy 的
+        proc_env 入口），stale 显式 `RUNTIME_STALE_WINDOW` 优先、缺省按 3× 周期派生
+        ——默认配置下仍为 90s（30s 周期 × 3），行为不变。
+        """
+        _iv = _derive_hb_interval(_HB_SILENT, os.environ.get("RUNTIME_HEARTBEAT_INTERVAL"))
+        _stale = None
+        try:
+            from src.domains.runtime.engine.timeout_policy import _positive_float
+            _stale = _positive_float(os.environ.get("RUNTIME_STALE_WINDOW"))
+        except Exception:
+            _stale = None
+        return _stale if _stale is not None else _derive_stale_window(_iv)
     for i in range(0, len(ids), _batch):
         chunk = ids[i:i + _batch]
-        for tid in chunk:
-            try:
-                _hb = _last_hb(cursor, tid)
+        # CS4-13：一条批量 IN 查询取各任务最新 heartbeat（替代逐 task 单查的 N+1 形态，
+        # 与下方消息查询同批次口径）。ORDER BY id DESC + 首见即取 = 每任务最新一条。
+        try:
+            ph_hb = ",".join("?" * len(chunk))
+            cursor.execute(
+                f"SELECT task_id, created_at FROM task_messages "
+                f"WHERE task_id IN ({ph_hb}) AND type='heartbeat' ORDER BY id DESC", chunk)
+            for tid, created_at in cursor.fetchall() or []:
+                if tid in hb_latest:
+                    continue
+                try:
+                    _hb = parse_dt(str(created_at or ""))
+                except Exception:
+                    _hb = None
                 if _hb is not None:
                     hb_latest[tid] = float(_hb)
-            except Exception as e:
-                log.error(f"sweeper: heartbeat probe failed for task {tid}, "
-                          f"treat as no heartbeat: {e}")
+        except Exception as e:
+            log.error(f"sweeper: heartbeat probe failed for {len(chunk)} task(s), "
+                      f"treat as no heartbeat: {e}")
     for i in range(0, len(ids), _batch):
         chunk = ids[i:i + _batch]
         ph_ids = ",".join("?" * len(chunk))

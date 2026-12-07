@@ -513,9 +513,13 @@ class TestBudgetComposition:
 
     def test_default_budget_equals_documented_composition(self, monkeypatch):
         monkeypatch.delenv("RUNTIME_PROBE_TOTAL_BUDGET", raising=False)
+        # 300s 是 best-effort 上界（策略值），不覆盖串行最坏情况（B2 勘正）：
+        # 4 ACP×90 + 7 cli×30 = 570s ≫ 300s；预算耗尽的引擎由 600s 周期补探纠正。
+        # 断言口径 = 与登记的策略值一致 + 显式不宣称覆盖最坏情况。
         assert pd.probe_total_budget() == 300
-        # 300 = 2×ACP(30+30+30) + 3×cli_run(30) + 冷启动重试(30)
-        assert 300 == 2 * (30 + 30 + 30) + 3 * 30 + 30
+        worst_case = 4 * 90 + 7 * 30
+        assert 300 < worst_case  # 不是「单步相加」的覆盖式推导
+        assert 300 < 600         # 远小于周期补探窗（best-effort 自愈保证）
 
     def test_grace_defaults_to_process_tree_upper_bound(self, monkeypatch):
         monkeypatch.delenv("RUNTIME_PROBE_BUDGET_GRACE", raising=False)

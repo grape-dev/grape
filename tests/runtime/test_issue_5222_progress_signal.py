@@ -43,7 +43,11 @@ def _clean_env(monkeypatch):
               "RUNTIME_NO_PROGRESS_ENABLED", "RUNTIME_NO_PROGRESS_REPEAT_STEPS",
               "NO_PROGRESS_REASONING_EXEMPTION_MAX_SECONDS",
               "PENDING_STREAM_ACTIVE_WINDOW_SECONDS",
-              "GRAPE_TASK_TIMEOUT_CONFIG"):
+              "GRAPE_TASK_TIMEOUT_CONFIG",
+              # CS8-03：判活窗 env 必须清——宿主工位的 runtime.env 可能注入
+              # RUNTIME_STALE_WINDOW（如 45s），不清则事件侧窗口用例假红
+              # （CI 工位装 runtime.env 即触发）。
+              "RUNTIME_HEARTBEAT_INTERVAL", "RUNTIME_STALE_WINDOW"):
         monkeypatch.delenv(k, raising=False)
     _clean()
     yield
@@ -470,3 +474,69 @@ class TestProgressProbe:
         probe2.feed("heartbeat", now=100.0)
         snap2 = probe2.snapshot(now=800.0)
         assert snap2["stall_kind"] == lv2.STALL_STREAM_SILENT
+
+
+class TestEventSideHeartbeatWindowSource:
+    """架构守护第 4 轮 Medium：事件侧心跳 stale 窗必须与任务侧 timeout_policy
+    同源读 env（RUNTIME_HEARTBEAT_INTERVAL / RUNTIME_STALE_WINDOW），非默认配置
+    （长周期心跳/显式 stale）下两侧判活窗不得分叉——默认配置仍 90s。"""
+
+    def test_default_window_is_90s(self):
+        from src.domains.runtime.engine.timeout_policy import (
+            DEFAULT_SILENT_WINDOW_SECONDS, derive_heartbeat_interval, derive_stale_window)
+        iv = derive_heartbeat_interval(DEFAULT_SILENT_WINDOW_SECONDS, None)
+        assert derive_stale_window(iv) == 90.0
+
+    def test_env_interval_scales_event_side_window(self, monkeypatch):
+        """RUNTIME_HEARTBEAT_INTERVAL=120 → 周期被 600 静默窗钳到 60s → 任务侧派生
+        stale=180s；事件侧同读 env → heartbeat 150s 前的任务事件侧仍豁免
+        （90s 写死版会误回收——心跳 150s > 90s）。"""
+        from src.domains.runtime.engine import cleanup as _cleanup_mod
+        from src.domains.runtime.engine import timeout_policy as tp
+        monkeypatch.setenv("RUNTIME_HEARTBEAT_INTERVAL", "120")
+        from src.domains.runtime.engine.cleanup import _pending_self_report_live_seqs
+        seq = SEQ_BASE + 25
+        # 借 EventSide 夹具（类外直接用模块级 _seed 工具不可得 → 内联最小夹具）
+        with db_lock:
+            c = db.cursor()
+            tid = "t_i5222_ev_hbenv"
+            c.execute("DELETE FROM task_messages WHERE task_id=?", (tid,))
+            c.execute("DELETE FROM agent_tasks WHERE id=?", (tid,))
+            c.execute("DELETE FROM events WHERE seq=?", (seq,))
+            c.execute(
+                "INSERT INTO agent_tasks (id, agent_session_id, runtime_id, repo_key, agent_type, "
+                "event_type, status, prompt, cwd, skill_files, env_extra, event_seq, skill, "
+                "started_at) VALUES (?,?,?,?, 'issue','a2a_event','pending_self_report',"
+                "'x','','{}','{}',?,'issue',?)",
+                (tid, "sess-" + tid, RT, RK, seq, _iso_ago(900)))
+            c.execute(
+                "INSERT INTO events (seq, repo_key, event_type, agent_type, status, "
+                "summary, result) VALUES (?,?,?,'issue','running','A2A: → issue','')",
+                (seq, RK, "a2a_event"))
+            for i, (typ, ago) in enumerate([("text", 900), ("heartbeat", 150)], 1):
+                c.execute(
+                    "INSERT INTO task_messages (task_id, seq, type, tool, input_json, content, "
+                    "created_at) VALUES (?,?,?, '', '{}','x',?)", (tid, i, typ, _iso_ago(ago)))
+            db.commit()
+        try:
+            with db_lock:
+                live = _pending_self_report_live_seqs(db.cursor(), [seq])
+            # 任务侧同 env 的派生窗：120s 请求被 600 静默窗 tenth=60s 钳制 → 3×60=180s
+            _win = tp.derive_stale_window(tp.derive_heartbeat_interval(600.0, "120"))
+            assert _win == 180.0
+            assert live == {seq}, (
+                "事件侧 stale 窗未随 env 缩放（90s 写死）→ 心跳 150s 前的存活任务被误回收")
+        finally:
+            with db_lock:
+                c = db.cursor()
+                c.execute("DELETE FROM task_messages WHERE task_id=?", (tid,))
+                c.execute("DELETE FROM agent_tasks WHERE id=?", (tid,))
+                c.execute("DELETE FROM events WHERE seq=?", (seq,))
+                db.commit()
+
+    def test_explicit_stale_env_overrides_derivation(self, monkeypatch):
+        """RUNTIME_STALE_WINDOW 显式覆盖优先于 3× 派生（与 resolve_policy 同优先级）。"""
+        from src.domains.runtime.engine import timeout_policy as tp
+        monkeypatch.setenv("RUNTIME_STALE_WINDOW", "300")
+        p = tp.resolve_policy(env=None)
+        assert p["stale_window"] == 300.0

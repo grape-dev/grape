@@ -85,7 +85,11 @@ def split_task_env(env: dict | None) -> tuple[dict, dict]:
     plain: dict = {}
     sensitive: dict = {}
     for key, value in (env or {}).items():
-        if is_sensitive_name(key) and str(key) not in _KEEP_IN_ENV:
+        # CS6-02：非 POSIX 名（含 `-` 等）的敏感键不进文件通道——render_env_lines 会
+        # skip（无法 source），值既不进文件又已从 env 分离 = 静默丢失。留在 env
+        # （dsh 仍可能清洗，但那是显式失败路径，非静默丢值）。
+        if (is_sensitive_name(key) and str(key) not in _KEEP_IN_ENV
+                and _POSIX_NAME_RE.match(str(key))):
             sensitive[str(key)] = "" if value is None else str(value)
         else:
             plain[key] = value
@@ -246,8 +250,11 @@ def write_task_env_file(cwd: str, items: dict) -> "str | None":
         # 会让 /tmp 凭据文件永久残留（CS4-21）。tempfile 前缀须含目录安全字符，
         # ENV_FILE_PREFIX 以 "." 开头在 POSIX/Windows tempfile 下均合法。
         fd, path = tempfile.mkstemp(prefix=ENV_FILE_PREFIX, suffix=ENV_FILE_SUFFIX)
-        os.write(fd, content.encode("utf-8"))
-        os.close(fd)
+        try:
+            os.write(fd, content.encode("utf-8"))
+        finally:
+            # CS4-21：write 抛错也必须关 fd（否则回退路径每次写失败泄漏一个 fd）
+            os.close(fd)
         os.chmod(path, _ENV_FILE_MODE)
         return path
     except Exception as exc:  # noqa: BLE001 - 写文件失败不阻断执行（退回 env 变量）

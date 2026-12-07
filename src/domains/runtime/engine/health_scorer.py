@@ -597,14 +597,19 @@ def _stall_stats(runtime_id: int) -> dict:
         with lock_owner(f"health:stall:{runtime_id}"):
             with _snapshot_read_lock():
                 c = _db().cursor()
+                # CS4-15：不在 SQL 里做 `LIKE '%NO_PROGRESS%'` 前导通配（索引失效，
+                # 全窗口全表形态扫描）——按 runtime_id + created_at 走索引取窗口行
+                # （该 runtime 窗口内任务数本就有限），error_code 判定在 Python 侧
+                # 结构化解析（与 scheduler 写入口径同一 JSON 载体）。
                 c.execute(
                     "SELECT errors FROM agent_tasks "
-                    "WHERE runtime_id=? AND created_at >= ? "
-                    "AND errors LIKE '%NO_PROGRESS%'",
+                    "WHERE runtime_id=? AND created_at >= ?",
                     (runtime_id, window))
                 rows = list(c.fetchall() or [])
         for (raw,) in rows:
             codes = {e.get("error_code") for e in parse_task_errors(raw) if isinstance(e, dict)}
+            if not any(str(_c or "").startswith("NO_PROGRESS") for _c in codes):
+                continue
             if "NO_PROGRESS_REQUEUE" in codes:
                 out["stall_requeues_recent"] += 1
             if codes & {"NO_PROGRESS_FAILED", "NO_PROGRESS_EXHAUSTED"}:

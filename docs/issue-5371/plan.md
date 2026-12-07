@@ -4,11 +4,21 @@
 
 - `probe_dispatch.probe_total_budget()` 为总预算单源：`RUNTIME_PROBE_TOTAL_BUDGET`
   （默认 300s，合法区间 30~3600s，非法值 WARNING 后回落默认）。
-  - **300s 的来源（复审 B2）：策略上界，非实测值。** 由既有单步超时相加：
-    2 个 ACP 引擎（codearts / hermes）×（initialize 30s + session/new 30s + prompt 30s）
-    = 180s，+ 3 个 cli_run 引擎（codex / dsh / opencode）× 30s = 90s，+ 一次冷启动重试
-    30s = 300s。单步超时出处：`probe_dispatch._PROBE_TIMEOUT=30`、
-    `agent._ACP_PROBE_TIMEOUT=30`、`agent._ACP_PROMPT_TIMEOUT=30`。引擎清单变化时按同式重算。
+  - **300s 的来源（架构守护 B2 复审勘正）：best-effort 上界，不覆盖最坏情况。**
+    串行最坏需求按真实单步量算为 4 个 acp_handshake 引擎（hermes / hwcloud /
+    aishell-dsh / codearts-acp）× 单次尝试上限 90s（`_acp_default_deadline` =
+    probe_timeout×2 + prompt_timeout = 30+30+30）+ 7 个 cli_run 引擎 × 30s
+    = 570s ≫ 300s；冷启动重试是再跑一次完整尝试（再至多 90s）而非 30s。
+    300s 取值依据（五源口径）：
+    - Proposed value：300s（策略值，Business requirement——启动窗口上界）；
+    - Source：启动期判活心跳由 `_startup_liveness` 覆盖（15s 心跳 × 12 = 看门狗
+      180s 窗口），探测须在此之前收口且远小于 worker 周期补探 600s；
+    - Risk lower（<90s）：首个 ACP 引擎单次尝试即超窗，健康引擎首轮恒 fail；
+    - Risk higher（≥600s）：注册后主协程空等最长一整个补探周期，启动变慢；
+    - Confidence：provisional——<undecided: 需多引擎冷启动实测 p95 收紧>；
+    - env 出口：`RUNTIME_PROBE_TOTAL_BUDGET`（30~3600s 边界为护栏防呆，无实测依据）。
+    语义保证：预算耗尽的引擎按 `fail` 记账（暂时性结论）并继续下一引擎，
+    `_worker_probe_loop`（默认 600s 周期）下一轮补探纠正——非永久离线判定。
 - `agent._run_registration_probe(installed)`：
   - 计算 `deadline = monotonic + budget`；
   - `asyncio.create_task(asyncio.to_thread(_probe_after_registration, installed, deadline))`；
@@ -27,8 +37,9 @@
 
 - `_probe_step_timeout(default, deadline) = min(default, remaining)`；预算耗尽返回 0。
 - `_send_bounded(proc, payload, timeout)`：stdin 写入放守护线程，`join(timeout)` 超时
-  抛 `_ProbeIOTimeout`；调用方终止整棵进程树。hermes/hwcloud/aishell 三个 ACP 实现
-  的 `_send` 全部改走它。
+  抛 `_ProbeIOTimeout`（writer 线程显式遗弃留痕，由树级终止收口——CS7-07）；
+  调用方终止整棵进程树。acp_handshake 引擎面现含 hermes / hwcloud / aishell-dsh /
+  codearts-acp 四个（B2 勘正：与 descriptor 清单对齐，旧文「三个」漏 codearts-acp）。
 - `_acp_stderr_tail(proc, timeout=1.0)`：
   - Windows：直接读 `_win_acp_stderr` drain 缓冲区快照（绝不碰管道）；
   - POSIX：`select + os.read` 有界收集 ≤16KB。

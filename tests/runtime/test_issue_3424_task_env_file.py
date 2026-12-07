@@ -542,3 +542,12 @@ def test_suite_is_registered_in_ci_workflow():
     wf = (root / ".github" / "workflows" / "lint.yml").read_text(encoding="utf-8")
     assert "tests/runtime/test_issue_3424_task_env_file.py" in wf, (
         "本套件未登记进 .github/workflows/lint.yml（CI 逐文件白名单，无目录级兜底）")
+
+
+def test_split_task_env_non_posix_sensitive_key_stays_in_env():
+    """CS6-02：非 POSIX 名（含 `-`）的敏感键留在 env——进文件通道会被 render
+    skip（无法 source），值从 env 分离又不落文件 = 静默丢失。"""
+    env_extra = {"VOD-API-TOKEN": "dash-key-secret", "VOD_API_TOKEN": "ok-token"}
+    plain, sensitive = tef.split_task_env(env_extra)
+    assert sensitive == {"VOD_API_TOKEN": "ok-token"}
+    assert plain["VOD-API-TOKEN"] == "dash-key-secret"   # 显式留在 env，不静默丢

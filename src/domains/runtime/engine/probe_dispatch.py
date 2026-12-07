@@ -36,15 +36,29 @@ from src.kernel.config import log
 _PROBE_TIMEOUT = 30  # cli_run 测试对话超时（秒），沿 worker 既有值
 
 # Issue #5371：探测**总预算**语义单源。注册后首轮探测（串行多引擎）必须在有限
-# 时间内收口，否则主流程（_run_loop / 在线态心跳）会被拖住。默认 300s 是**策略
-# 上界（非实测）**，由既有单步超时量加出来，可复核：
-#   2 个 ACP 引擎（codearts / hermes）× (initialize 30s + session/new 30s + prompt 30s)
-#     = 180s
-#   + 3 个 cli_run 引擎（codex / dsh / opencode）× 30s = 90s
-#   + 一次冷启动重试 30s = 300s
-# 单步超时出处：本文件 _PROBE_TIMEOUT=30、agent.py _ACP_PROBE_TIMEOUT=30 /
-# _ACP_PROMPT_TIMEOUT=30；重试只在预算有剩余时发生（agent.py _run_registration_probe）。
-# RUNTIME_PROBE_TOTAL_BUDGET 可调（30~3600s）。
+# 时间内收口，否则主流程（_run_loop / 在线态心跳）会被拖住。
+#
+# 300s 是 **best-effort 上限，不覆盖最坏情况**（架构守护 B2 复审勘正）：串行最坏
+# 需求按真实单步量算远超 300s——
+#   - 单次 ACP 尝试上限 = _acp_default_deadline = probe_timeout×2 + prompt_timeout
+#     = 30+30+30 = 90s（agent.py）；冷启动重试是再跑一次完整尝试（再至多 90s），
+#     不是 30s；
+#   - descriptor 面有 4 个 acp_handshake 引擎（hermes / hwcloud / aishell-dsh /
+#     codearts-acp）+ 7 个 cli_run 引擎，4×90 + 7×30 = 570s ≫ 300s。
+# 预算耗尽的引擎按 fail 记账（agent.py _worker_probe_once）并继续下一引擎，由
+# `_worker_probe_loop`（默认 600s 周期）下一轮补探纠正——探测结果是暂时性结论，
+# 不是永久离线判定。
+#
+# 五源登记（templates/numerical-recommendation.md，详见 docs/issue-5371/plan.md §1）：
+#   Proposed value: 300s（策略值）
+#   Kind: Business requirement（启动窗口上界，非覆盖式推导）
+#   Source: 启动期判活心跳由 _startup_liveness 覆盖（15s 心跳 × 12 = 看门狗 180s
+#           窗口），探测须在此之前收口且远小于 worker 周期补探 600s；
+#   Risk lower(<90s): 首个 ACP 引擎单次尝试即超窗，健康引擎首轮恒 fail；
+#   Risk higher(≥600s): 注册后主协程空等最长一整个补探周期，启动变慢；
+#   Confidence: provisional——<undecided: 需多引擎冷启动实测 p95 收紧>;
+#   env 出口: RUNTIME_PROBE_TOTAL_BUDGET（30~3600s，边界同策略口径、无实测依据，
+#           仅护栏防呆，防误配到亚秒级或小时级）。
 _PROBE_TOTAL_BUDGET = 300.0
 
 

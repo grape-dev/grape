@@ -15,8 +15,6 @@ from unittest.mock import patch
 
 import pytest
 
-pytest.importorskip("cubesandbox")
-
 import requests
 import httpx
 from cubesandbox import ApiError
