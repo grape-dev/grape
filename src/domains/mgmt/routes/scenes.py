@@ -4,6 +4,7 @@ import json, os, re, threading, time
 from typing import Optional
 
 from fastapi.responses import JSONResponse
+from src.domains.mgmt.scene_env_detect import start_detect_job as _start_detect_job  # noqa: E402
 from fastapi import APIRouter, HTTPException, Depends, UploadFile, File, Query, Request, Response
 
 from pydantic import BaseModel
@@ -2741,7 +2742,6 @@ def detect_scene_custom_env(scene_id: str, repo: str = "",
                             user: dict = Depends(get_current_user_or_api_key)):
     """启动「配置项智能识别」任务，立即返回 job_id（A4：不受模型调用阻塞）。"""
     from src.api.deps import check_repo_access
-    from src.domains.mgmt.scene_env_detect import start_detect_job
 
     repo_key = _resolve_scene_repo_key(repo, user)
     if repo_key:
@@ -2750,8 +2750,8 @@ def detect_scene_custom_env(scene_id: str, repo: str = "",
         if _scene_row_exists_in_other_repo(scene_id, repo_key):
             raise _scene_error("scene_forbidden", "场景不属于当前仓库")
         raise _scene_error("scene_not_found", "场景不存在")
-    job_id = start_detect_job(scene_id, repo_key, user.get("id"), lang,
-                             owner_user_id=user.get("id"))
+    job_id = _start_detect_job(scene_id, repo_key, user.get("id"), lang,
+                               owner_user_id=user.get("id"))
     return JSONResponse(status_code=202, content={"job_id": job_id, "status": "running"})
 
 

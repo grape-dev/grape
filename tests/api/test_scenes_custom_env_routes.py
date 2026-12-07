@@ -41,9 +41,7 @@ def test_lang_is_forwarded_to_the_job(monkeypatch):
     monkeypatch.setattr(scenes_mod, "_resolve_scene_repo_key", lambda repo, user: "gitcode:o/r")
     monkeypatch.setattr("src.api.deps.check_repo_access", lambda user, repo_key: None, raising=False)
     monkeypatch.setattr(scenes_mod, "_scene_row_exists", lambda sid, repo_key: True)
-    import src.domains.mgmt.scene_env_detect as detect_mod
-
-    monkeypatch.setattr(detect_mod, "start_detect_job", _start)
+    monkeypatch.setattr(scenes_mod, "_start_detect_job", _start)
 
     resp = scenes_mod.detect_scene_custom_env("custom-x", repo="o/r", lang="en", user=_user())
     assert resp.status_code == 202
