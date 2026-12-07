@@ -6,9 +6,9 @@ Description=Grape Authz Server (PDP, :38085)
 After=network.target grape-server.service
 
 [Service]
-User=grape
+User=root
 WorkingDirectory=/var/tmp/grape-dev-ch
-Environment=HOME=/home/grape
+Environment=HOME=/root
 Environment=PYTHONUNBUFFERED=1
 Environment=GRAPE_AUTHZ_PORT=38085
 # 灰度：off（不调用）| shadow（只记日志）| enforce（真拦）
