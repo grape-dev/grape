@@ -47,7 +47,10 @@ def _cleanup_session_auth_file(cwd: str, auth_file: "str | None",
     因此额外清扫超过陈旧阈值的同名前缀文件，作为后续任务的兜底。
 
     Issue #3424：任务级 env 文件（`.grape-task-*.env`，内含场景自定义凭据）同口径——
-    本任务文件按显式路径删，其余按陈旧阈值清扫（同 cwd 并发任务的活跃文件不能误删）。
+    本任务文件按显式路径删，其余按陈旧阈值清扫（同 cwd 并发任务的活跃文件不能误删：
+    阈值 = 本任务起点 − 6h，活跃并发任务的文件 mtime 落在阈值之后即保留；早于本任务
+    6h 启动且仍活跃的并发任务不在此保证内——与既有 `.tok` 清扫同边界，见
+    `_SESSION_AUTH_FILE_STALE_SECONDS`）。
     """
     for _path in (auth_file, task_env_file):
         if not _path:
@@ -820,10 +823,15 @@ def _stream_acp(prompt, cwd, session_id, event_type, backend,
             _candidate = env.get(ENV_FILE_VAR) or ""
             if _candidate and os.path.basename(_candidate).startswith(ENV_FILE_PREFIX):
                 try:
+                    # 1s 容差：mtime 是秒级精度（且部分文件系统写入延迟抖动），
+                    # 与本任务起点同秒内的文件仍算「本任务落盘」，避免误判为他人文件而不删。
                     if os.path.getmtime(_candidate) >= task_started_at - 1:
                         _task_env_file = _candidate
-                except OSError:
-                    pass  # 文件不在了（写失败/已被清理）→ 无需再删
+                except OSError as _mtime_err:
+                    # 文件不在了（写失败/已被清理）→ 无需再删；但不能静默：
+                    # 静默 except 会越过 tests/silent_except_baseline.json 的 ratchet
+                    #（executor.py 基线 18），且排查「env 文件没删掉」时看不到这一跳。
+                    log.debug(f"task env file mtime probe skipped: {type(_mtime_err).__name__}: {_mtime_err}")
 
     # 技能路径占位符替换（direct 模式：按 skills/<agent_type>/<skill>/ 的结构解析）
     try:

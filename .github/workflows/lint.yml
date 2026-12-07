@@ -1206,6 +1206,14 @@ jobs:
         run: |
           python -m pytest -q tests/runtime/test_issue_5371_probe_budget.py
 
+      - name: "Task-level env file channel regression (issue #3424)"
+        # Issue #3424：dsh 父环境清洗的通用旁路——任务级 env 文件的写入/解析/合并优先级/
+        # git exclude 注册/多行值 round-trip/截断丢弃全在本套件内。lint.yml 是逐文件白名单
+        # （无目录级兜底），未登记即 CI 零命中：#3424 的凭据文件护栏退化后不会变红，
+        # PR 声明的用例数也无法在 CI 上复算。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_3424_task_env_file.py
+
       - name: "Sandbox provider health-check failure reason regression (issue #5009)"
         # 上游单复审 Required：health=false 的 reason 必须区分平台不可达/平台异常/检查侧异常，
         # DevBox SDK 走 httpx 的网络异常不得被误归 checker_error；异常类型+目标 URL 必须可定位。

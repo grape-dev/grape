@@ -66,6 +66,11 @@ class AishellDshACPBackend:
     binary = "aishell"
     prompt_via_stdin = False  # ACP 模式不用 stdin 传 prompt，用 JSON-RPC
 
+    # Issue #3424：[P0a A3] 统一 _stream_acp 之后，executor 靠本钩子判定是否把 env_extra 里
+    # 命中 dsh 清洗正则的键分离出去走任务级 env 文件通道——只有 dsh 框架（其 bash 工具
+    # spawn 时 scrubbedParentEnv()）需要；其它 ACP 引擎保留「原样进 env」的既有语义。
+    task_env_file_channel = True
+
     # [P0a A3] 本机路径 ACP 能力钩子：executor.stream_agent 按 callable(acp_backend)
     # 分派统一 _stream_acp（不再按引擎名）。本 backend 自身就是 ACP 后端 → 返回 self。
     def acp_backend(self):
@@ -76,24 +81,50 @@ class AishellDshACPBackend:
         # （chat 生产路径会取 backend.build_args 组命令，同 src/runtime/hwcloud.py 先例）。
         return ["acp"]
 
-    def prepare_env(self, env: dict, cwd: str = "") -> "str | None":
-        """任务级 env 合并之后的收尾钩子（dsh 框架专属 token 穿透，同 src/runtime/dsh.py）。
+    def prepare_env(self, env: dict, cwd: str = "",
+                    task_env: "dict | None" = None) -> "str | None":
+        """任务级 env 合并之后的收尾钩子（dsh 框架 env 清洗穿透，同 src/runtime/dsh.py）。
 
-        aishell 与 dsh 同框架：其 bash 工具 spawn 时会 scrub 父进程 env 里所有
-        匹配 /KEY|PASSWORD|SECRET|TOKEN/i 的变量名 → GRAPE_SESSION_TOKEN 被洗掉 →
-        grape CLI 无法认证（2026-11-06 远端 Worker vod 场景实证）。
+        两条通道，同一套落盘手法（落工位 cwd / 0600 / `.git/info/exclude` 忽略 /
+        写失败不阻断）：
 
-        解法：token 写 0600 临时文件，路径经 GRAPE_AUTH_FILE 传递（变量名不命中
-        scrub）；grape CLI config 先读该文件再 fallback 环境变量。
+        ① **通用任务级 env 文件通道（Issue #3424）**：`env_extra` 里命中
+           `/KEY|PASSWORD|SECRET|TOKEN/i` 的任务级变量（场景自定义变量，如
+           `VOD_API_TOKEN`）由 executor 分离后经 `task_env` 传入，落
+           `.grape-task-<hex>.env`，路径经 `GRAPE_TASK_ENV_FILE`（并在未被占用时
+           设 `BASH_ENV`）下发。否则它们会被 dsh 的 `scrubbedParentEnv()` 抹成
+           "不存在" → 技能读到空串 → 整步跳过 → 流水线末节点自动结单
+           （#3347/#3385/#3386/#3387/#3390/#3394 实证）。写失败时值退回 env
+           （dsh 仍会洗，但不改变"通道失败不阻断任务"的既有降级语义）。
+
+        ② **会话凭据通道（既有，零回归）**：`GRAPE_SESSION_TOKEN` 写
+           `.grape-sess-<hex>.tok`，路径经 `GRAPE_AUTH_FILE` 传递；grape CLI config
+           先读该文件再 fallback 环境变量。aishell 与 dsh 同框架，bash 工具 spawn 时
+           会 scrub 父进程 env 中匹配同一正则的变量名 → 不落文件则 CLI 无法认证
+           （2026-11-06 远端 Worker vod 场景实证）。
 
         落盘位置优先 cwd（工位目录）：bwrap 沙箱把 /tmp 挂成私有 tmpfs
         （src/agent/sandbox/__init__.py --tmpfs /tmp），沙箱外写入 /tmp 的文件
         沙箱内不可见——coding/worktree 场景曾因此 GRAPE_AUTH_FILE 悬空
         （2026-11-06 event #6 coding 前置检查实证）。cwd 被沙箱 rw-bind 必可见。
         为防污染 git status，同步写入 .git/info/exclude（仓库级忽略，不动跟踪文件）。
-        ⚠️ 必须在 env_extra 合并之后调用（token 是任务级的，get_env 阶段尚未进 env）。
-        返回实际文件路径（executor 在任务结束后负责清理）。
+        ⚠️ 必须在 env_extra 合并之后调用（token 与场景变量都是任务级的，get_env
+        阶段尚未进 env）。
+        返回会话凭据文件路径（executor 在任务结束后负责清理；任务级 env 文件同样由
+        executor 的 finally 清理——本任务路径显式删、崩溃残留按 `.grape-task-*.env`
+        陈旧阈值兜底清扫）。
         """
+        # ① 通用任务级 env 文件通道（Issue #3424）
+        if task_env:
+            try:
+                from src.domains.runtime.engine.task_env_file import apply_task_env_channel
+                apply_task_env_channel(env, cwd, task_env)
+            except Exception as _texc:  # noqa: BLE001 - 通道失败不阻断任务，但必须留痕
+                log.warning("prepare_env: task env file channel failed for cwd=%s: %s "
+                            "(fallback to env)", cwd, _texc)
+                env.update(task_env)
+
+        # ② 会话凭据通道（既有逻辑，行为不变）
         sess_tok = env.get("GRAPE_SESSION_TOKEN", "")
         if not sess_tok:
             return None
@@ -108,36 +139,15 @@ class AishellDshACPBackend:
                 fd = os.open(auth_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
                 with os.fdopen(fd, "w") as _f:
                     _f.write(sess_tok)
-                # 仓库级忽略（.git/info/exclude），不动工作区跟踪文件。
-                # 用 git-path（兼容 linked worktree：返回 per-worktree 的 exclude 路径，
+                # 仓库级忽略（.git/info/exclude），不动工作区跟踪文件。用 git-path
+                # （兼容 linked worktree：返回 per-worktree 的 exclude 路径，
                 # rev-parse --git-dir 会返回主 .git/worktrees/<wt>，主仓 info/exclude
-                # 不作用于该 worktree 的 status——QA 架构守护 C-2 实证）；
-                # 失败必须留痕（log.warning），静默 pass 会让「exclude 没写成功」
-                # 在 token 残留泄漏链路上不可见。
-                try:
-                    import subprocess as _sp
-                    _excl_path = _sp.run(["git", "-C", cwd, "rev-parse", "--git-path", "info/exclude"],
-                                         capture_output=True, text=True, timeout=5).stdout.strip()
-                    if _excl_path:
-                        if not os.path.isabs(_excl_path):
-                            _excl_path = os.path.join(cwd, _excl_path)
-                        os.makedirs(os.path.dirname(_excl_path), exist_ok=True)
-                        # 通配模式一行覆盖所有任务（旧实现写唯一文件名，每任务一行
-                        # 长期累积——QA Optional 建议采纳）
-                        _pat = ".grape-sess-*.tok"
-                        _exists = False
-                        if os.path.isfile(_excl_path):
-                            with open(_excl_path, encoding="utf-8") as _ef:
-                                _exists = _pat in _ef.read().splitlines()
-                        if not _exists:
-                            with open(_excl_path, "a", encoding="utf-8") as _ef:
-                                _ef.write(f"\n{_pat}\n")
-                    else:
-                        log.warning("prepare_env: git-path info/exclude returned empty for cwd=%s "
-                                    "(exclude not registered, token residue risk on crash)", cwd)
-                except Exception as _exc:
-                    log.warning("prepare_env: failed to register .git/info/exclude for cwd=%s: %s "
-                                "(token residue risk on crash)", cwd, _exc)
+                # 不作用于该 worktree 的 status——QA 架构守护 C-2 实证）；通配模式
+                # 一行覆盖所有任务（旧实现写唯一文件名，每任务一行长期累积）。
+                # 失败必须留痕（register_git_exclude 内 log.warning）：「exclude 没写成功」
+                # 在 token 残留泄漏链路上不可静默。
+                from src.domains.runtime.engine.task_env_file import register_git_exclude
+                register_git_exclude(cwd, [".grape-sess-*.tok"])
             else:
                 fd, auth_path = tempfile.mkstemp(prefix="grape-sess-", suffix=".tok")
                 os.write(fd, sess_tok.encode("utf-8"))
