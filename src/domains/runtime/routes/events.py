@@ -1638,11 +1638,8 @@ def _guard_trace_target(seq: int) -> None:
     from src.kernel.session_manager import db_lock
     with db_lock:
         c = _rt_db.cursor()
-        try:
-            c.execute("SELECT event_type, source, actor FROM events WHERE seq=?", (seq,))
-            row = c.fetchone()
-        finally:
-            c.close()
+        c.execute("SELECT event_type, source, actor FROM events WHERE seq=?", (seq,))
+        row = c.fetchone()
     if not row:
         return  # 不存在交给原有 404 路径处理
     if not is_system_trace_event({"event_type": row[0], "source": row[1], "actor": row[2]}):
