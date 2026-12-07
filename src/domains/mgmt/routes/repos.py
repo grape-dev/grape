@@ -2069,7 +2069,10 @@ def _v5_host_precheck(provider: str, owner: str, repo_name: str, api_token: str,
             # 账号级限流：对外 429 + 统一频率文案（优先上游 Retry-After，缺省 60s）
             _retry_after = _upstream_retry_after(e)
             if fail_record is not None:
-                fail_record("precheck_permission", "rate_limited", "partial")
+                # 复审 CS2-05 第 4 轮：本次异常就在手上，落库文案必须与响应体同源。
+                # 回调契约：`(step, code, status, err=None)`；仓内调用方
+                # （host_repo 的 _fail_record、org_provisioning 的 lambda）均兼容 4 参。
+                fail_record("precheck_permission", "rate_limited", "partial", e)
             raise HTTPException(
                 status_code=429,
                 detail=_host_rate_limited_detail(
@@ -2111,7 +2114,11 @@ _HOST_PATH_B_FALLBACK_TEXT = "全局 bot 不可用，已切换为用户令牌模
 _HOST_ERROR_TEXT = {
     "permission_denied": "权限不足：请使用仓库所有者凭据，或授予机器人管理员权限",
     "repo_not_found": "仓库不存在或无权访问",
-    "rate_limited": _rate_limited_message(),
+    # 复审 CS2-05：本表在 import 期求值，写成 `_rate_limited_message()` 会把
+    # 「请 1 分钟后重试」冻结成常量；上游 Retry-After=120 时响应体说 2 分钟、
+    # 落库的 host_error 却说 1 分钟。带真实分钟数的文案只走 `_host_error_text_for(code, err)`，
+    # 本表给出的是「不含等待时长」的通用频率文案。
+    "rate_limited": "操作过于频繁，请稍后重试",
     "upstream_unavailable": "代码托管平台暂时不可用，请稍后重试",
     "token_missing": _CREDENTIAL_ERROR_MESSAGES["TOKEN_MISSING"],
     # Issue #3427：凭据读侧分层错误码（host_error 落库与前端渲染共用）
@@ -2138,8 +2145,15 @@ def _host_error_text(code: str) -> str:
 
 
 def _host_error_text_for(code: str, err_or_data=None) -> str:
-    """失败码 → 用户文案：限流按 Retry-After 渲染，其余沿用稳定文案（Issue #6160）。"""
+    """失败码 → 用户文案：限流按本次 Retry-After 渲染，其余沿用稳定文案（Issue #6160）。
+
+    复审 CS2-05：`rate_limited` 的分钟数只能来自本次失败的上游异常/响应头。拿不到异常时
+    回落不带分钟数的通用频率文案，不编造等待时长——否则落库的 `host_error` 会与
+    429 响应体的真实分钟数分叉（诊断提示刷新后自相矛盾）。
+    """
     if code == "rate_limited":
+        if err_or_data is None:
+            return _HOST_ERROR_TEXT["rate_limited"]
         return _host_rate_limited_text(err_or_data)
     return _host_error_text(code)
 
@@ -2525,13 +2539,17 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
 
     _mark_host = _host_status_marker(_rk_resolve, "host_repo")
 
-    def _fail_record(_step: str, _code: str, _status: str = "failed") -> None:
+    def _fail_record(_step: str, _code: str, _status: str = "failed", _err=None) -> None:
         """Issue #3427：托管失败出口统一落 host_error。
 
         与 ``_host_status_marker`` 共用同一落库口（注册仓 UPDATE / 未注册仓仅
         结构化 warning），本函数只多做「稳定码 → 可读文案」的渲染。
+
+        ``_err`` 传本次失败的上游异常（可选）：限流文案的分钟数来自它的 Retry-After，
+        不传则落不含分钟数的通用频率文案（复审 CS2-05：落库与 429 响应体必须同源，
+        且不得把 import 期冻结的「请 1 分钟后重试」写进台账）。
         """
-        _mark_host(_status, _step, _host_error_text(_code))
+        _mark_host(_status, _step, _host_error_text_for(_code, _err))
 
     # 托管全流程未接入的平台：显式拒绝（不兜底成 github/gitcode，避免 webhook/前缀错配）
     if provider and provider not in _hosting_implemented_providers():
@@ -2617,7 +2635,7 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
     else:
         _detail = credential_error_detail_for(_cred, _pname_tok)
         _detail["repo_key"] = _rk_resolve
-        _fail_record("resolve_token", _host_http_error_code(_detail))
+        _fail_record("resolve_token", _host_http_error_code(_detail), _err=_detail)
         raise HTTPException(status_code=_detail["code"], detail=_detail)
 
     # 回归修复（2026-11-25 1f20d90f4）：owner 令牌与 bot 令牌分离。
@@ -2915,13 +2933,14 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
             # 失败阶段沿用 detail.step（如 owner_token / token_missing），避免所有 HTTP 类
             # 失败都被误标成 precheck_permission，掩盖真实卡点（前端「修复」入口据 stage 引导）。
             _he_detail = getattr(_he, "detail", None)
-            _gh_mark("partial", _host_fail_step(_he_detail), _host_error_text(_host_http_error_code(_he_detail)))
+            _gh_mark("partial", _host_fail_step(_he_detail),
+                     _host_error_text_for(_host_http_error_code(_he_detail), _he_detail))
             raise
         except Exception as e:
             # Issue #455: 502 带上下文（stage/上游状态/retryable），原文仅落日志防泄露
             # 建 webhook 被权限拒绝要单独归类，不能混成“仓库不存在”的上游 404。
             _gh_code = _classify_host_failure(e, "github_web")
-            _gh_mark("partial", "github_host", _host_error_text(_gh_code))
+            _gh_mark("partial", "github_host", _host_error_text_for(_gh_code, e))
             log.warning(f"host_repo GitHub failed: {e}")
             # Issue #5464：权限类 403 可操作，暂时性错误才 502 可重试
             raise _host_failure_exception("github_host", e, _gh_code)
@@ -2969,7 +2988,8 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
         if _dialect == "gitlab_v4":
             # 同 GitHub 分支：预检/建 hook 的真实卡点阶段优先，不一律记成 precheck_permission
             _he_detail = getattr(_he, "detail", None)
-            _fail_record(_host_fail_step(_he_detail), _host_http_error_code(_he_detail), "partial")
+            _fail_record(_host_fail_step(_he_detail), _host_http_error_code(_he_detail),
+                         "partial", _err=_he_detail)
         raise
 
     try:
@@ -3103,7 +3123,7 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
             log.warning(f"host: query existing webhook failed: {_fe}")
             from src.domains.mgmt.user.db import set_host_status as _shs
             _shs(repo_key, "webhook_missing", "query_webhook",
-                 _host_error_text(_classify_host_error(_fe)))
+                 _host_error_text_for(_classify_host_error(_fe), _fe))
             raise HTTPException(status_code=502, detail={
                 "code": 502, "error_code": "WEBHOOK_QUERY_FAILED",
                 "message": "查询现有 webhook 失败，未重复创建，请稍后重试托管",
@@ -3197,7 +3217,7 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
         # 兜底：失败但 webhook 可能已建，标记状态避免死循环，仍可进入项目
         _outer_code = _classify_host_error(e)
         try:
-            _mark("partial", "host_setup", _host_error_text(_outer_code))
+            _mark("partial", "host_setup", _host_error_text_for(_outer_code, e))
         except Exception:
             pass
         log.warning(f"host_repo failed (outer): {e}")
@@ -3397,16 +3417,21 @@ def repair_host(owner: str, repo: str, provider: str = Query("", description="�
         # 查询失败就如实报错，让人/重试处理，不猜。
         log.warning(f"repair_host: query existing webhook failed: {_fe}")
         _qe_code = _classify_host_error(_fe)
-        _qe_text = _host_error_text_for(_qe_code, _fe)
-        _mark("webhook_missing", "query_webhook", _qe_text)
-        _qe_result = {"status": "error", "host_status": "webhook_missing",
-                      "missing": ["webhook"], "step": "query_webhook",
-                      "message": _qe_text}
         if _qe_code == "rate_limited":
-            # Issue #6160：限流不是「webhook 不存在」，给前端等待秒数，话术与三入口一致
-            _qe_result["retry_after"] = _upstream_retry_after(_fe)
-        if _qe_code != "rate_limited":
-            _qe_result["message"] = "查询现有 webhook 失败，未重复创建：请稍后重试修复"
+            # Issue #6160：限流不是「webhook 不存在」——话术与三入口一致，并给出等待
+            # 秒数与 `retryable`（与 429 detail / 其它失败分支同字段集，避免契约不对称）
+            _qe_result = {"status": "error", "host_status": "webhook_missing",
+                          "missing": ["webhook"], "step": "query_webhook",
+                          "message": _host_error_text_for(_qe_code, _fe),
+                          "retryable": True,
+                          "retry_after": _upstream_retry_after(_fe)}
+        else:
+            _qe_result = {"status": "error", "host_status": "webhook_missing",
+                          "missing": ["webhook"], "step": "query_webhook",
+                          "message": "查询现有 webhook 失败，未重复创建：请稍后重试修复"}
+        # 落库口径（复审 Informational-2）：诊断文案按分类渲染（限流带真实分钟数），
+        # 返回体在非限流分支仍用通用「查询失败，未重复创建」提示。
+        _mark("webhook_missing", "query_webhook", _host_error_text_for(_qe_code, _fe))
         return _qe_result
     if hid:
         # Issue #2126 / Issue #5374 S1：幂等修复——复用判定收敛到 `resolve_webhook_reuse`。
@@ -3495,6 +3520,9 @@ def repair_host(owner: str, repo: str, provider: str = Query("", description="�
                           "missing": ["webhook"], "step": "create_webhook",
                           "message": _we_text}
             if _we_code == "rate_limited":
+                # 复审 CS5-16：与 query_webhook / 创建并托管同字段集，调用方只凭
+                # `retryable` 即可判定可重试，不必按 step 特判
+                _we_result["retryable"] = True
                 _we_result["retry_after"] = _upstream_retry_after(_we)
             return _we_result
     if not hid:

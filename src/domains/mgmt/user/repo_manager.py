@@ -579,7 +579,8 @@ def get_member_permission_status(token: str, owner: str, repo: str, username: st
                 continue
             log.warning(f"get_member_permission failed: {e}")
             return {"status": code, "data": None}
-    raise _RateLimitedError(f"GitCode API rate limited: {last}")
+    raise _RateLimitedError(f"GitCode API rate limited: {last}",
+                            headers=getattr(last, "headers", None))
 
 
 def get_member_permission(token: str, owner: str, repo: str, username: str,
@@ -595,7 +596,16 @@ def get_member_permission(token: str, owner: str, repo: str, username: str,
     return res["data"] if res["status"] == 200 else None
 
 class _RateLimitedError(RuntimeError):
-    """GitCode API 限流标记（重试耗尽后抛出），调用方可捕获以提示"稍后重试"。"""
+    """GitCode API 限流标记（重试耗尽后抛出），调用方可捕获以提示「稍后重试」。
+
+    Issue #6160 复审：保留触发限流的那次上游响应头（`headers`，可能为 None），
+    让 `_vcs_error_map.upstream_retry_after` 能读到真实的 `Retry-After`——
+    只在报文里拼文本会让「等待时长取上游头」失效、恒回落 60s 兜底。
+    """
+
+    def __init__(self, message, headers=None):
+        super().__init__(message)
+        self.headers = headers
 
 def fetch_repos_with_role(api_token: str) -> list[dict]:
     """获取用户的项目成员仓库，标注 is_admin。

@@ -17,7 +17,11 @@
 ### In Scope
 
 - 429（上游限流）识别与独立分档：HTTP 429 + `error_code=RATE_LIMITED` + `retryable=true`。
-- 等待时长：优先上游响应头 `Retry-After`（含错误文本内嵌形态），缺失兜底 60s，钳制 1–3600。
+- 等待时长：优先上游响应头 `Retry-After`（含错误文本内嵌形态），缺失兜底 60s；本地不设默认
+  钳制边界（按上游原值执行），需要收窄时由 `GRAPE_HOST_RATE_LIMIT_{MIN,MAX}_SECONDS` 显式
+  配置，非法/矛盾值告警并退回「不钳制」。
+- 落库 `host_error` 的分钟数与响应体同源（取自本次上游异常）；拿不到异常时只写不带
+  分钟数的通用频率文案（避免 import 期冻结的「请 1 分钟」与 429 响应体分叉）。
 - 三入口统一：`host_repo`（托管）、`repair_host`（修复托管）、`create_new_repo(host_after_create)`（创建并托管）。
 - 前端托管入口按 `RATE_LIMITED` 渲染同一频率文案；中英词条同步。
 - 单测覆盖 429 / 5xx 不变 / 敏感信息不外泄 / 三入口一致。
@@ -26,7 +30,10 @@
 
 - 不改重试逻辑、退避策略与托管流程本身。
 - 不改 404 / 401 / 403 / 5xx 既有分档语义。
-- 不新增对外接口或字段契约，不调整上游限流阈值。
+- 不新增对外接口，不调整上游限流阈值。
+- 不改变成功响应契约；失败响应在既有 `detail` 上**新增** `retryable` / `retry_after`
+  两个字段，且托管、修复托管的限流分支由 503 改为 **429**（`error_code=RATE_LIMITED`）。
+  依赖 503 判定的非 Web 调用方需按 `error_code` 分支处理，发布说明须标注这一状态码变化。
 
 ## Technical Approach
 
@@ -39,7 +46,7 @@
 
 1. `src/domains/mgmt/routes/_vcs_error_map.py`
    - `upstream_retry_after(err_or_data, default=60)`：响应头（键名大小写不敏感）→
-     错误文本内嵌 `Retry-After` → 兜底 60s；非数字/非正值回落兜底；钳制 1–3600。
+     错误文本内嵌 `Retry-After` → 兜底 60s；非数字/非正值回落兜底；未配置本地边界则按上游原值。
    - `rate_limited_message(retry_after)`：唯一频率文案生成点，分钟数向上取整且至少 1 分钟
      （60s →「操作过于频繁，请 1 分钟后重试」）。
    - `host_rate_limited_detail(stage, ..., retry_after, step)`：429 结构化 detail
@@ -52,6 +59,9 @@
    - `create_new_repo(host_after_create)` 失败出口按同一文案渲染 `host_error`，不回退 502 文案。
 3. 前端 `src/api/frontend/app/src/views/ReposView.vue` 按 `error_code=RATE_LIMITED` 渲染
    `repos.host.rate_limited`；`shell/locales/{zh,en}/repos.json` 同步词条。
+   展示层只对后端下发的 `detail.retry_after` 做「秒 → 分钟向上取整」，不持有兜底秒值——
+   取整留在前端是为了让英文界面用英文词条（后端 message 只有中文），这属于显式展示规则，
+   不是第二份等待时长口径；后端 `rate_limited_message()` 仍是唯一的文案与钳制来源。
 
 ## Key Decisions
 
@@ -74,8 +84,8 @@
 
 ## Acceptance Criteria
 
-- [ ] 托管、修复托管、创建并托管命中 429 时返回/展示「操作过于频繁，请 1 分钟后重试」，不出现「服务暂时不可用」。
-- [ ] `Retry-After` 存在时按该值换算分钟（向上取整），缺失或非法时用 1 分钟。
+- [x] 托管、修复托管、创建并托管命中 429 时返回/展示「操作过于频繁，请 1 分钟后重试」，不出现「服务暂时不可用」。
+- [x] `Retry-After` 存在时按该值换算分钟（向上取整），缺失或非法时用 1 分钟。
 - [ ] 真正的上游 5xx 仍返回 502「托管服务暂时不可用，请稍后重试」。
 - [ ] 文案与响应体不含账号名、令牌、上游原始报文、内部地址。
 - [ ] 三入口话术一致（同一文案生成函数）。
