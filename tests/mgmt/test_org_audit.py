@@ -527,6 +527,9 @@ class TestResolveEventTypes:
 
         assert "org_provision_upgrade" in EVENT_TYPES
         assert "org_provision_upgrade" in _resolve_event_types("org_provision_")
+        # QA #3101 C3：ready 后异步内容/地图同步失败事件必须可写可查
+        assert "org_content_sync_failed" in EVENT_TYPES
+        assert "org_content_sync_failed" in _resolve_event_types("org_provision_")
 
     def test_dispatch_alias(self):
         from src.domains.mgmt.auth.audit import _resolve_event_types

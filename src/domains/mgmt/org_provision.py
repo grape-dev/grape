@@ -100,6 +100,12 @@ def _safe_int(value) -> int:
         return 0
 
 
+# B2：组织供给内部并行度。两个并行点（建分支∥托管、webhook 查询∥bot 邀请）
+# 都是「互不依赖的两件远端调用」，2 = 覆盖对子数；未做并发容量压测前不放大
+# （放大只会增加上游限流面）。取值登记见 docs/org-pipeline/org-runtime-budget.md §3。
+_ORG_PARALLEL_WORKERS = 2
+
+
 def org_hub_capabilities(org: dict | None, *, fresh: bool = True,
                          binding: dict | None = None) -> dict:
     """组织中枢能力视图（legacy / full / personal）。
@@ -492,7 +498,8 @@ def _org_host_fast_parallel_remote(ctx: dict, org: dict, repo_key: str) -> tuple
 
     _v5_host_precheck(ctx["provider"], ctx["owner"], ctx["name"], ctx["owner_token"],
                       ctx["host_user"], lambda *a, **k: None)
-    with ThreadPoolExecutor(max_workers=2, thread_name_prefix="org-host") as pool:
+    with ThreadPoolExecutor(max_workers=_ORG_PARALLEL_WORKERS,
+                                    thread_name_prefix="org-host") as pool:
         f_hook = pool.submit(ctx["hcfg"]["find_webhook"], ctx["bot_token"],
                              ctx["owner"], ctx["name"], ctx["webhook_url"])
         f_invite = pool.submit(add_collaborator, ctx["owner_token"], ctx["owner"],
@@ -1096,7 +1103,7 @@ def _provision_org_impl(org_id: str) -> dict:
             # 并行执行；两者合计原本 2-3 个远端串行往返，是 5-6s 的主要来源。
             _set_provision_fields(org_id, provision_status="branches_creating")
             from concurrent.futures import ThreadPoolExecutor
-            with ThreadPoolExecutor(max_workers=2,
+            with ThreadPoolExecutor(max_workers=_ORG_PARALLEL_WORKERS,
                                     thread_name_prefix="org-prov") as _pool:
                 _f_host = _pool.submit(_host_org_repo_parallel, org, repo_key)
                 _f_branch = _pool.submit(
