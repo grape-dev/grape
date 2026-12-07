@@ -77,6 +77,7 @@ result = {
     "environment": "local filesystem git (bare+clone), serial push then immediate ls-remote poll",
 }
 print(json.dumps(result, indent=2))
-with open("/root/wt-mr3108/evidence-v2/push_tip_ttl_raw.json", "w") as f:
+with open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                      "push_tip_ttl_raw.json"), "w") as f:
     json.dump(result, f, indent=2)
 sh(tmp, "rm", "-rf", tmp) if False else None
