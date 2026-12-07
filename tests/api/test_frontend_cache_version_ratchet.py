@@ -23,26 +23,15 @@ FROZEN = {
         '.min.js': '1',
         'account-view.js': '72',
         'agent-view.js': '55',
-<<<<<<< HEAD
-        'all-views.css': '174',
-=======
-        'all-views.css': '168',
->>>>>>> origin/dev
-        'api.js': '46',
+        'all-views.css': '175',        'api.js': '46',
         'app.css': '12',
         'app.js': '351',
         'auth.css': '1',
         'auto-recovery.js': '2',
         'autopilot-view.js': '82',
         'browser-check.js': '1',
-<<<<<<< HEAD
         'chat-view.js': '70',
-        'dashboard-view.js': '120',
-=======
-        'chat-view.js': '69',
-        'dashboard-view.js': '154',
->>>>>>> origin/dev
-        'deeplink.js': '1',
+        'dashboard-view.js': '156',        'deeplink.js': '1',
         'echarts.min.js': '1',
         'event-view.js': '76',
         'faro-web-sdk.iife.js': '1',
@@ -71,16 +60,9 @@ FROZEN = {
         'repos-view.js': '77',
         'runtimes-view.js': '109',
         'sandbox-view.js': '17',
-<<<<<<< HEAD
         'scene-market.js': '68',
-        'skills-view.js': '104',
-        'tokens.css': '3',
-=======
-        'scene-market.js': '66',
-        'skills-view.js': '108',
-        'tokens.css': '2',
->>>>>>> origin/dev
-        'vue.global.prod.min.js': '1',
+        'skills-view.js': '109',
+        'tokens.css': '3',        'vue.global.prod.min.js': '1',
         'worker-name.js': '2',
     },
     'admin.html': {
@@ -191,12 +173,7 @@ def test_register_and_forgot_agree():
 # （版本, 指纹）对与上方 FROZEN（同一次提交）。
 
 # all-views.css 与其源的（页面版本, 内容指纹）配对登记
-<<<<<<< HEAD
-ALL_VIEWS = ('174', '618a756471a84e27')
-=======
-ALL_VIEWS = ('168', 'abd981b0446722e5')
->>>>>>> origin/dev
-
+ALL_VIEWS = ('175', '3985e159a80fef2e')
 # admin 三件：AdminView.vue（非 scoped，样式走 admin-view.css）+ 只被 admin chunk
 # 引用的 AdminChannels/AdminPlatforms（其 CSS 并入 admin-view.css，不进 all-views）
 ALL_VIEWS_EXCLUDED = {"AdminView.vue", "AdminChannels.vue", "AdminPlatforms.vue"}
