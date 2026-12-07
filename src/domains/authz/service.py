@@ -343,8 +343,9 @@ def _active_bindings(subject_id: str, scope_ref: str) -> list[dict]:
     rows = db.conn().execute(
         "SELECT b.*, u.code AS bundle_code, u.selector, u.version AS bundle_version"
         " FROM grape_t_auth_binding b JOIN grape_t_auth_bundle u ON u.id=b.bundle_id"
-        " WHERE b.subject_id=? AND b.scope_ref=? AND b.status='active'",
-        (subject_id, scope_ref),
+        " WHERE b.subject_id=? AND b.scope_ref=? AND b.status='active'"
+        " AND (b.valid_until IS NULL OR b.valid_until > ?)",
+        (subject_id, scope_ref, now()),
     ).fetchall()
     return [dict(r) for r in rows]
 
@@ -379,13 +380,15 @@ def _is_member(subject: dict, org_id: str) -> bool:
     if kind == "service":
         row = c.execute(
             "SELECT 1 FROM grape_t_auth_binding WHERE subject_id=? AND status='active'"
+            " AND (valid_until IS NULL OR valid_until > ?)"
             " AND (scope_ref=? OR scope_ref LIKE ?)",
-            (subject["id"], f"org:{org_id}", f"org:{org_id}/repo:%"),
+            (subject["id"], now(), f"org:{org_id}", f"org:{org_id}/repo:%"),
         ).fetchone()
         return row is not None
     row = c.execute(
-        "SELECT 1 FROM grape_t_auth_binding WHERE subject_id=? AND status='active' AND scope_ref=?",
-        (subject["id"], f"org:{org_id}"),
+        "SELECT 1 FROM grape_t_auth_binding WHERE subject_id=? AND status='active'"
+        " AND (valid_until IS NULL OR valid_until > ?) AND scope_ref=?",
+        (subject["id"], now(), f"org:{org_id}"),
     ).fetchone()
     return row is not None
 
@@ -777,11 +780,12 @@ def list_decisions(scope: str = "", reason: str = "", since: float = 0.0,
     return [dict(r) for r in db.conn().execute(sql, tuple(params)).fetchall()]
 
 
-def effective(subject_ref: str, capability: str, scope: str, actor: str = "") -> dict:
-    """解释面：不写审计，只回答命中链路。"""
+def effective(subject_ref: str, capability: str, scope: str, actor: str = "",
+              credential_kind: str = "jwt", tier: str = "write") -> dict:
+    """解释面：不写审计，只回答命中链路（支持按凭据类型/档位解释）。"""
     req = {
         "subject": subject_ref, "capability": capability, "scope": scope,
-        "actor": actor or None, "credential": {"kind": "jwt", "tier": "write"},
+        "actor": actor or None, "credential": {"kind": credential_kind, "tier": tier},
     }
     res = decide(req)
     subject = get_subject(subject_ref)

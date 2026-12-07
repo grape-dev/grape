@@ -107,6 +107,13 @@ def test_effective_explains(seeded):
     assert body["allow"] is True
     assert "repo.code.read" in body["grants"]
     assert body["binding_version"] >= 1
+    # 同一能力，按只读 key 解释 → 收窄原因可复现
+    denied = seeded.get("/v1/effective", params={
+        "subject": "grape:9", "capability": "repo.code.push", "scope": "org:acme/repo:A",
+        "credential_kind": "key", "tier": "read",
+    }).json()
+    assert denied["allow"] is False
+    assert denied["reason"] == "CREDENTIAL_NARROWED"
 
 
 def test_decisions_query(seeded):

@@ -303,8 +303,10 @@ def org_default_put(req: OrgDefault):
 # ---------------------------------------------------------------- 解释
 
 @secure.get("/v1/effective")
-def effective(subject: str, capability: str, scope: str, actor: str = ""):
-    return _run(lambda: {**service.effective(subject, capability, scope, actor),
+def effective(subject: str, capability: str, scope: str, actor: str = "",
+              credential_kind: str = "jwt", tier: str = "write"):
+    return _run(lambda: {**service.effective(subject, capability, scope, actor,
+                                             credential_kind, tier),
                          "contract_version": CONTRACT_VERSION})
 
 

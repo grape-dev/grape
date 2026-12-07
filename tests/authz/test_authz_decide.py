@@ -165,3 +165,46 @@ def test_self_deny_is_not_bypassed(svc):
                       "scope": "self", "credential": _cred()})
     assert res["allow"] is False
     assert res["reason"] == "EXPLICIT_DENY"
+
+
+def test_expired_binding_is_ignored(svc):
+    import time
+
+    svc.grant("grape:2", "repo-writer", "org:acme/repo:A", valid_until=time.time() + 0.2)
+    time.sleep(0.4)
+    res = svc.decide({"subject": "grape:2", "capability": "repo.code.read",
+                      "scope": "org:acme/repo:A", "credential": _cred()})
+    assert res["allow"] is False
+
+
+def test_revoke_is_immediate(svc):
+    svc.grant("grape:2", "repo-writer", "org:acme/repo:A")
+    assert svc.decide({"subject": "grape:2", "capability": "repo.code.read",
+                       "scope": "org:acme/repo:A", "credential": _cred()})["allow"] is True
+    svc.revoke("grape:2", "repo-writer", "org:acme/repo:A")
+    assert svc.decide({"subject": "grape:2", "capability": "repo.code.read",
+                       "scope": "org:acme/repo:A", "credential": _cred()})["allow"] is False
+
+
+def test_blocked_bundle_short_circuits(svc):
+    svc.grant("grape:2", "blocked", "org:acme/repo:A")
+    res = svc.decide({"subject": "grape:2", "capability": "repo.code.read",
+                      "scope": "org:acme/repo:A", "credential": _cred()})
+    assert res["allow"] is False
+    assert res["reason"] == "REPO_BLOCKED"
+
+
+def test_selected_row_without_read_flag_denies(svc):
+    svc.set_org_default("acme", "selected")
+    svc.add_org_repo("acme", "B", False)
+    res = svc.decide({"subject": "grape:2", "capability": "repo.code.read",
+                      "scope": "org:acme/repo:B", "credential": _cred()})
+    assert res["allow"] is False
+
+
+def test_global_scope_read_for_logged_in(svc):
+    svc.create_bundle("global-reader", selector={"actions": ["global.*"]}, is_system=True)
+    svc.grant("grape:1", "global-reader", "global")
+    res = svc.decide({"subject": "grape:1", "capability": "global.skill.read",
+                      "scope": "global", "credential": _cred()})
+    assert res["allow"] is True
