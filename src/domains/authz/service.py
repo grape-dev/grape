@@ -807,6 +807,7 @@ SEED_CAPABILITIES: list[tuple[str, str, str, str, int, str]] = [
     ("org.settings.delete", "org", "settings", "delete", 1, "jwt"),
     ("platform.config.write", "platform", "config", "write", 1, "jwt|key"),
     ("self.credential.read", "self", "credential", "read", 0, "jwt|key"),
+    ("self.credential.write", "self", "credential", "write", 1, "jwt"),
     ("global.skill.read", "global", "skill", "read", 0, "any"),
 ]
 

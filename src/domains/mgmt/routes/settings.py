@@ -445,6 +445,10 @@ def update_credentials(body: UpdateCredentials, user: dict = Depends(require_no_
             "apply_url": BETA_APPLY_URL,
         })
 
+    # 新 auth：凭据写属 self 域，只允许本人（off / shadow / enforce）
+    from src.api.authz_pep_guard import guard_scope
+    guard_scope(user, "self.credential.write", "self")
+
     def _apply_ak_sk(provider: str, ak_field: str, sk_field: str):
         """统一 AK/SK 写入逻辑（user_credentials 表）"""
         if ak_field not in explicit and sk_field not in explicit:

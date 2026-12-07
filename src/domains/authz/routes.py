@@ -30,14 +30,34 @@ public = APIRouter(tags=["authz"])
 secure = APIRouter(tags=["authz"], dependencies=[Depends(lambda: None)])
 
 
+def _strict() -> bool:
+    return os.environ.get("GRAPE_AUTHZ_STRICT", "").strip().lower() in ("1", "true", "yes", "on")
+
+
 def require_service(x_authz_token: str | None = Header(default=None, alias="X-Authz-Token")) -> None:
     expected = os.environ.get("GRAPE_AUTHZ_TOKEN", "").strip()
-    if expected and x_authz_token != expected:
-        raise HTTPException(status_code=401, detail={"code": 401, "error_code": "AUTHZ_TOKEN_INVALID"})
+    if expected:
+        if x_authz_token != expected:
+            raise HTTPException(status_code=401, detail={"code": 401, "error_code": "AUTHZ_TOKEN_INVALID"})
+        return
+    if _strict():
+        raise HTTPException(
+            status_code=503,
+            detail={"code": 503, "error_code": "AUTHZ_TOKEN_NOT_CONFIGURED",
+                    "message": "生产模式必须配置 GRAPE_AUTHZ_TOKEN"},
+        )
 
 
 def version_guard(x_contract_version: str | None = Header(default=None, alias="X-Contract-Version")) -> None:
-    if x_contract_version and x_contract_version != CONTRACT_VERSION:
+    if not x_contract_version:
+        if _strict():
+            raise HTTPException(
+                status_code=503,
+                detail={"code": 503, "error_code": "CONTRACT_VERSION_REQUIRED",
+                        "message": f"生产模式必须带 X-Contract-Version: {CONTRACT_VERSION}"},
+            )
+        return
+    if x_contract_version != CONTRACT_VERSION:
         raise HTTPException(
             status_code=503,
             detail={"code": 503, "error_code": "CONTRACT_VERSION_UNSUPPORTED",
