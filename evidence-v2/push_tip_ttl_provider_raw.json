@@ -90,6 +90,25 @@
       "repo": "grape-dev/grape",
       "pr": "3108",
       "branch": "feat/weekly-mys-1207-to-dev"
+    },
+    {
+      "expected_sha": "ddfec1c7d109a1b327b301e37243975df82fba76",
+      "push_done_epoch": 1796632766.7521226,
+      "pr_head_visible_after_s": 0.0,
+      "branch_tip_visible_after_s": 0.0,
+      "resolution_s": 30.0,
+      "poll_count": 1,
+      "samples": [
+        {
+          "t_s": 0.0,
+          "pr_head_sha": "ddfec1c7d109",
+          "branch_tip_sha": "ddfec1c7d109"
+        }
+      ],
+      "api_base": "https://api.gitcode.com/api/v5",
+      "repo": "grape-dev/grape",
+      "pr": "3108",
+      "branch": "feat/weekly-mys-1207-to-dev"
     }
   ]
 }
