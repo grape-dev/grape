@@ -7,6 +7,27 @@
 > Base：`{{SERVER_URL}}/api/git-repo`
 > 出参结构为 **gitcode 平台实际结构**（与技能 `gitcode-api-reference.md` 一致）；github/gitlab 未来映射。
 
+## 会话 token（tk_）写权限边界（Issue #5307）
+
+会话级 `tk_` 的写操作**白名单**仅有三类：**建 PR、建 Issue、PR/Issue 评论**。以下写操作对 `tk_`
+统一返回 `403 takeover_governance_denied`，需用户级凭据（`grape_` API Key 或 Web JWT）或仓库
+维护者手动配置：
+
+- Issue 元数据 PATCH：`labels` / `assignee` / `milestone_id`（`PATCH .../issues/{number}`）；
+- 里程碑写：`POST .../milestones`、`PATCH .../milestones/{number}`；
+- `merge` / `close` / `patch state` / 删评论 / 清 artifacts。
+
+403 响应体同时携带 `allowed_writes` / `denied_writes` / `degradation` 三个字段，Agent 可直接
+据此收敛而**无需再试错一次 403**。合法降级路径：
+
+1. 标签/负责人/里程碑改以**评论**建议，由维护者手动落地；
+2. 里程碑**只读**查重走 `GET /api/git-repo/{owner}/{repo}/milestones`（`grape git-repo milestones`，`tk_` 可用）。
+
+> 背景：issue-cli 技能曾要求用 `issues update` 写 labels/assignee、`milestones create` 排里程碑，
+> 与上述边界不符导致每轮必然 403（后台反馈 #21826）。技能文档已按本契约给出降级路径
+>（`grape-skills` 仓 `issue-cli` 技能），本接口文案同步可执行化。方案 A（放行上述受限字段）
+> 待平台安全 owner 裁决后再放开，当前维持 403。
+
 ## 后端区分（Git Provider 判定）
 
 Git provider（gitcode / github）**由认证 token 的 `repo_key` 前缀派生**（`gitcode:` / `github:`），
@@ -334,6 +355,8 @@ grapecli git diff --repo Jason7602/hello
 > （不替换、不截断）。唯一例外是 `REPO_WRITE_PERMISSION_REQUIRED` 分支——在其上游原文**尾部追加**
 > 可行动提示（「维护者在仓库设置中创建/授权标签；一次失败即转人工」），原文本身仍在 message 内
 > （#549/#558 契约保持）。`CREDENTIAL_TYPE_UNSUPPORTED` / `TOKEN_PERMISSION_INSUFFICIENT` 不改写 message。
+> ⚠️ 会话 token（`tk_`）调用本端点返回 `403 takeover_governance_denied`（标签写属用户级操作，
+> 见「会话 token 写权限边界」）。Agent 应以评论建议标签、由维护者手动创建/配置。
 
 ---
 
@@ -363,6 +386,10 @@ grapecli git diff --repo Jason7602/hello
 **返回（200/201）**：创建后的里程碑对象（含 `number`，可挂接 `issues update --milestone_id`）。
 **错误**：400（缺 title 等上游校验）/ 422（title 缺失的契约校验）/ 401 / 403 / 409（标题重复）。
 provider 透传（GitHub/GitCode 字段一致，Issue #632 对齐 #577）。
+
+> ⚠️ 会话 token（`tk_`）调用本端点返回 `403 takeover_governance_denied`（里程碑写属用户级操作）。
+> Agent 排期前用 `GET .../milestones` 只读查重；所需里程碑不存在时以评论标注「待人工创建里程碑」，
+> 不要臆造写命令。
 
 ### PATCH /api/git-repo/{owner}/{repo}/milestones/{number}
 

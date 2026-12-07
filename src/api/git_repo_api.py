@@ -84,6 +84,44 @@ _TAKEOVER_ALLOWED_MUTATIONS = (
 )
 
 
+# Issue #5307：会话 token 写权限边界必须「可执行」。用户反馈 issue-cli 按技能文档
+# 调用 `issues update`（labels/assignee/milestone_id）与 `milestones create` 每轮必然撞
+# 一次 403，却只读到「只能建 PR/评论」，不知道标签/负责人/里程碑该如何降级落地。
+# 文案显式列出被拒的 Issue 元数据写与里程碑写，并给出合法降级路径：
+#   ① 标签/负责人/里程碑以评论建议、由维护者手动落地；
+#   ② 里程碑只读查重走 `grape git-repo milestones`（GET，会话 token 可用）。
+GOVERNANCE_DENIED_ERROR_CODE = "takeover_governance_denied"
+GOVERNANCE_ALLOWED_WRITES = "建 PR、建 Issue、PR/Issue 评论"
+GOVERNANCE_DENIED_WRITES = (
+    "Issue 元数据更新（labels/assignee/milestone_id 的 PATCH）、里程碑创建/更新、"
+    "merge、close、patch state、删评论、清 artifacts")
+GOVERNANCE_DEGRADATION_HINT = (
+    "降级路径：标签/负责人/里程碑改以评论建议，由仓库维护者手动落地；"
+    "里程碑只读查重用 `grape git-repo milestones`；上述写操作确需执行时使用用户级凭据"
+    "（grape_ API Key 或 Web JWT）。")
+
+
+def _governance_denied_detail() -> dict:
+    """Issue #5307：403 响应体统一携带允许/拒绝清单与降级路径，便于 Agent 直接收敛。"""
+    return {
+        "code": 403,
+        "error_code": GOVERNANCE_DENIED_ERROR_CODE,
+        "message": (
+            f"会话 token (tk_) 的写权限仅限：{GOVERNANCE_ALLOWED_WRITES}；"
+            f"{GOVERNANCE_DENIED_WRITES} 需用户级凭据（grape_ API Key 或 Web JWT）"
+            f"或维护者手动配置。{GOVERNANCE_DEGRADATION_HINT}"),
+        "allowed_writes": GOVERNANCE_ALLOWED_WRITES,
+        "denied_writes": GOVERNANCE_DENIED_WRITES,
+        "degradation": GOVERNANCE_DEGRADATION_HINT,
+        # Issue #6025：与受限写通道同一套结构化口径（reason/所需凭据/下一步），
+        # 便于 Agent 直接分辨「换凭据」还是「改调用方式」。
+        "reason": "session_token_scope_limited",
+        "required_credential": "user_level",
+        "next_step": ("改 PR body/title/labels 请用 `grape git-repo pulls update`（会话 token 已支持）；"
+                      "关闭/重开 PR、合入、删评论、清 artifacts、建仓库标签改由维护者用用户级凭据执行。"),
+    }
+
+
 def _takeover_mutation_allowed(method: str, path: str, user: dict | None = None) -> bool:
     """Agent token 是否允许该 mutating 请求（路径白名单 + 动作级 scope）。"""
     _m = str(method or "").upper()
@@ -159,17 +197,7 @@ def _deny_takeover_mutations(request: Request,
     log.warning(
         "agent_governance_denied method=%s path=%s session_key=%s",
         request.method, request.url.path, user.get("session_key") or "")
-    raise HTTPException(status_code=403, detail={
-        "code": 403,
-        "error_code": "takeover_governance_denied",
-        # Issue #6025：403 不只给裸报错，带「所需凭据级别 + 可执行下一步」，便于 agent 收敛。
-        "reason": "session_token_scope_limited",
-        "required_credential": "user_level",
-        "next_step": ("改 PR body/title/labels 请用 `grape git-repo pulls update`（会话 token 已支持）；"
-                      "关闭/重开 PR、合入、删评论、清 artifacts、建仓库标签改由维护者用用户级凭据执行。"),
-        "message": ("会话 token 只能建 PR/评论/Issue、关本任务 Issue、改本任务/PR 元数据（不含 state）；"
-                    "merge、patch state、删评论、清 artifacts、建仓库标签需用户级凭据"),
-    })
+    raise HTTPException(status_code=403, detail=_governance_denied_detail())
 
 
 router = APIRouter(prefix="/api/git-repo", tags=["git-repo"], route_class=IdempotentAPIRoute,
