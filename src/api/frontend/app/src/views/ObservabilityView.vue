@@ -2104,6 +2104,20 @@
 </template>
 
 <script setup>
+// D2（PR #3058 架构守护 round-3）：ECharts 系列色改读主题令牌（tokens.css
+// --chart-*，浅深两套随 data-theme 切换）；旧裸 hex 色板废弃。
+function cssToken(name, fallback) {
+  try {
+    const v = getComputedStyle(document.documentElement).getPropertyValue(name).trim()
+    return v || fallback
+  } catch (e) {
+    return fallback
+  }
+}
+const CHART_DANGER = () => cssToken('--chart-danger', '#d64545')
+const CHART_INFO = () => cssToken('--chart-info', '#4a7fd1')
+const CHART_WARN = () => cssToken('--chart-warn', '#e0a02a')
+
 // ECharts 性能基线（2026-11-12）：dirtyRect 只重绘脏区；像素比封顶 1.5，
 // 否则 2x/3x 屏上每次鼠标移动要把整张 canvas 按 4~9 倍像素重画 → 肉眼「不跟鼠标」。
 const ECHARTS_INIT_OPTS = {
@@ -2652,7 +2666,7 @@ function renderOverviewCharts() {
         type: 'bar',
         stack: 'o',
         barMaxWidth: 18,
-        itemStyle: { color: '#d64545' },
+        itemStyle: { color: CHART_DANGER() },
         data: to.failed || [],
       },
       {
@@ -2669,7 +2683,7 @@ function renderOverviewCharts() {
         yAxisIndex: 1,
         connectNulls: true,
         symbolSize: 5,
-        itemStyle: { color: '#4a7fd1' },
+        itemStyle: { color: CHART_INFO() },
         lineStyle: { width: 2 },
         data: to.rate || [],
       },
@@ -2688,7 +2702,7 @@ function renderOverviewCharts() {
         type: 'bar',
         stack: 't',
         barMaxWidth: 18,
-        itemStyle: { color: '#4a7fd1' },
+        itemStyle: { color: CHART_INFO() },
         data: tt.input || [],
       },
       {
@@ -2738,7 +2752,7 @@ function renderOverviewCharts() {
       {
         type: 'bar',
         barMaxWidth: 16,
-        itemStyle: { color: '#4a7fd1' },
+        itemStyle: { color: CHART_INFO() },
         data: ms.map((m) => m.tokens),
       },
     ],
@@ -2838,7 +2852,7 @@ const bannerHtml = computed(() => {
     )
   }
   const crit = s.critical || 0
-  const color = crit ? '#d64545' : '#e0a02a'
+  const color = crit ? CHART_DANGER() : CHART_WARN()
   const lt = s.latest || {}
   const detail = lt.rule_name
     ? t('rule.' + lt.rule_name) + ' · ' + shortRepo(lt.repo_key) + ' · ' + metricVal(lt)
@@ -3267,7 +3281,7 @@ function renderResChart() {
         axisLabel: { fontSize: 10, formatter: '{value}%' },
       },
       series: [
-        mk(t('res.cpu'), 'cpu', '#4a7fd1'),
+        mk(t('res.cpu'), 'cpu', CHART_INFO()),
         mk(t('res.mem'), 'mem', '#22a06b'),
         mk(t('res.disk'), 'disk', '#8b8b8b'),
       ],
@@ -3969,7 +3983,7 @@ function renderPgTrend() {
           type: 'bar',
           stack: 'pg',
           barMaxWidth: 18,
-          itemStyle: { color: '#4a7fd1' },
+          itemStyle: { color: CHART_INFO() },
           data: calls,
         },
         {
@@ -3977,7 +3991,7 @@ function renderPgTrend() {
           type: 'bar',
           stack: 'pg',
           barMaxWidth: 18,
-          itemStyle: { color: '#d64545' },
+          itemStyle: { color: CHART_DANGER() },
           data: failed,
         },
       ],
@@ -4179,7 +4193,7 @@ function openTimeline(traceOrTaskId) {
 const traceMeta = computed(() => traceModal.meta)
 function traceColor(tk) {
   const bad = tk.status === 'failed' || tk.status === 'cancelled'
-  return bad ? '#d64545' : tk.status === 'completed' ? '#22a06b' : '#e0a02a'
+  return bad ? CHART_DANGER() : tk.status === 'completed' ? cssToken('--chart-success', '#22a06b') : CHART_WARN()
 }
 function isTraceBad(tk) {
   return tk.status === 'failed' || tk.status === 'cancelled'
@@ -4684,7 +4698,7 @@ function effThroughputOption(tp) {
         name: t('eff2.leg_created'),
         type: 'bar',
         data: tp.created || [],
-        itemStyle: { color: '#4a7fd1' },
+        itemStyle: { color: CHART_INFO() },
         barMaxWidth: 14,
       },
       {
@@ -4789,7 +4803,7 @@ function renderEffDailyChart() {
         name: t('eff2.leg_created'),
         type: 'bar',
         data: days.map((x) => x.created),
-        itemStyle: { color: '#4a7fd1' },
+        itemStyle: { color: CHART_INFO() },
         barMaxWidth: 16,
       },
       {
@@ -5743,7 +5757,7 @@ onBeforeUnmount(function () {
   margin: 6px 0;
 }
 .obv-trace-fail {
-  color: #d64545;
+  color: var(--chart-danger, #d64545);
   font-size: 12px;
   margin-bottom: 6px;
 }

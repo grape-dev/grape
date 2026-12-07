@@ -2235,7 +2235,9 @@ const selSummaryStyle = computed(function () {
   const hitCount = preview.filter(function (p) { return p.hit }).length
   const offCount = preview.filter(function (p) { return !p.hit && (p.reason === 'offline' || p.reason === 'stale') }).length
   return {
-    color: hitCount ? '#15803d' : offCount ? '#b45309' : '#d32f2f',
+    // D2（PR #3058）：语义色走主题令牌（成功/警告/危险），深浅主题各自映射
+    color: hitCount ? 'var(--chart-success, #15803d)'
+      : offCount ? 'var(--chart-warn, #b45309)' : 'var(--c-danger, #d32f2f)',
   }
 })
 function closeEngineModal() {
@@ -5555,8 +5557,8 @@ onBeforeUnmount(function () {
   white-space: nowrap;
 }
 .ap-nd-plugtag.is-pending {
-  color: #b45309;
-  background: rgba(245, 158, 11, 0.12);
+  color: var(--chart-warn, #b45309);
+  background: var(--chart-warn-soft, rgba(245, 158, 11, 0.12));
 }
 .ap-nd-plugpending {
   margin-left: 4px;
@@ -5683,11 +5685,11 @@ onBeforeUnmount(function () {
    浅色值沿用原内联口径（#f0fdf4/#fffbeb/#f5f5f7），暗色换成同色系低透明度底 + 提亮字。 */
 :deep(.dbv-engbadge.hit) {
   background: #f0fdf4;
-  color: #15803d;
+  color: var(--chart-success, #15803d);
 }
 :deep(.dbv-engbadge.off) {
   background: #fffbeb;
-  color: #b45309;
+  color: var(--chart-warn, #b45309);
 }
 :deep(.dbv-engbadge.zero) {
   background: #f5f5f7;
@@ -6724,10 +6726,10 @@ onBeforeUnmount(function () {
   background: #fafafa;
 }
 .dbv-sectitle.hit {
-  color: #15803d;
+  color: var(--chart-success, #15803d);
 }
 .dbv-sectitle.offline {
-  color: #b45309;
+  color: var(--chart-warn, #b45309);
 }
 .dbv-sectitle.miss {
   color: #6b7280;
@@ -6736,7 +6738,7 @@ onBeforeUnmount(function () {
   color: #34c759;
 }
 .dbv-secgroupt.offline {
-  color: #b45309;
+  color: var(--chart-warn, #b45309);
 }
 .dbv-secgroupt.miss {
   color: #86868b;
@@ -6851,11 +6853,11 @@ onBeforeUnmount(function () {
   color: #34c759;
 }
 .dbv-prevmark.off {
-  color: #b45309;
+  color: var(--chart-warn, #b45309);
 }
 .dbv-prevmarkoff {
   font-size: 11.5px;
-  color: #b45309;
+  color: var(--chart-warn, #b45309);
   flex-shrink: 0;
 }
 .dbv-prevhelp {

@@ -838,13 +838,18 @@ const props = defineProps({
   initialPluginName: { type: String, default: '' },
 })
 
-const PM_GRADIENT = {
-  official: { g1: '#7EA48C', g2: '#4B7359' },
-  repo: { g1: '#8FA9C4', g2: '#53688A' },
-  user: { g1: '#A49AC0', g2: '#72638F' },
-}
+// D2（PR #3058 架构守护 round-3）：scope 三档渐变改读主题令牌（tokens.css
+// --scope-*，浅深两套随 data-theme 切换）；旧裸 hex 色板废弃。
 function pmGradient(p) {
-  return PM_GRADIENT[p.scope] || PM_GRADIENT.repo
+  const scope = (p && p.scope) || 'repo'
+  return {
+    g1: cssToken('--scope-' + scope + '-1'),
+    g2: cssToken('--scope-' + scope + '-2'),
+  }
+}
+function cssToken(name) {
+  return getComputedStyle(document.documentElement).getPropertyValue(name).trim()
+    || '#8fa9c4'
 }
 
 
@@ -2324,7 +2329,7 @@ onBeforeUnmount(function () {
   justify-content: center;
   font-size: 16px;
   color: #fff;
-  background: linear-gradient(135deg, var(--fg1, #8FA9C4), var(--fg2, #53688A));
+  background: linear-gradient(135deg, var(--fg1, var(--scope-repo-1)), var(--fg2, var(--scope-repo-2)));
   flex: none;
 }
 .rc .rn {

@@ -30,7 +30,7 @@ import json
 import threading
 from typing import Any, Callable
 
-from src.kernel.config import log
+from src.kernel.config import env_int, log
 
 #: 自动补派开关（meta）。默认开（消除断链），显式写 0/false/no 关闭。
 AUTO_COMPENSATE_META = "handoff:auto_compensate"
@@ -63,7 +63,14 @@ STATUS_NOT_APPLICABLE = "not_applicable"
 STATUS_NO_IDENTITY = "no_identity"
 
 #: 派发最多等这么久（秒）。a2a 端点内部有 to_thread，正常秒级返回；超时按失败记账。
-_DISPATCH_TIMEOUT_SEC = 30
+#: B2 数值证据门（PR #3058 round-3 Critical）：
+#: <undecided: 需 a2a 派发 P99 实测>——默认 30 为工程临时上限（超时语义=按失败
+#: 记账并告警，偏短会误判失败/重复告警，偏长阻塞请求线程 30s 上限同此值），登记
+#: PR 待决策清单；_CLAIM_TTL_SEC = 4x 由本值推导。可经 HANDOFF_DISPATCH_TIMEOUT_SEC
+#: env 调整。
+_DISPATCH_TIMEOUT_SEC = env_int(
+    "HANDOFF_DISPATCH_TIMEOUT_SEC", 30,
+    why="自动补派派发超时上限（B2 待定值：临时工程占位，见 PR #3058 待决策清单）")
 
 
 def _rt():
