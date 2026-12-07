@@ -898,14 +898,60 @@ def schedule_notify(user_id: int | str, kind: str, text: str, **kw) -> bool:
     return True
 
 
+# Issue #6139：三族通知（task / awaiting / pending_review）的会话模板唯一实现。
+# 此前 issues_center 三份协程各拼一份 add_message 文案，降级口径与措辞容易漂移；
+# 现在模板只在这里维护，入口只负责把业务正文传进来。
+_CONV_NOTE_HEADERS = {
+    "task": "📋 任务已分配 · Issue #{n}",
+    "awaiting": "❓ 需要你补充信息 · Issue #{n}",
+    "pending_review": "🔎 需要你审核确认 · Issue #{n}",
+}
+
+
+def _write_conv_note(conv_id: str, kind: str, *, issue_number: "int | str" = 0,
+                     repo_key: str = "", issue_title: str = "", body: str = "") -> bool:
+    """把一条通知模板写入任务会话（唯一实现，Issue #6139）。
+
+    与旧三协程逐字对齐：
+    - task：标题 + 仓库 + 「去任务中心查看」指引（不含正文，上下文由建会话预写）；
+    - awaiting / pending_review：标题 + 仓库 +（Issue 标题）+ 正文。
+    返回是否成功写入（无 conv_id / 未知 kind → False）。
+    """
+    if not conv_id:
+        return False
+    header = _CONV_NOTE_HEADERS.get(kind)
+    if not header:
+        return False
+    try:
+        from src.kernel.repo_key import from_repo_key
+        _repo_full = from_repo_key(repo_key) or repo_key
+    except Exception:  # noqa: BLE001 - 只影响展示
+        _repo_full = repo_key
+    lines = [header.format(n=issue_number), "", f"仓库: {_repo_full}"]
+    if kind != "task" and (issue_title or "").strip():
+        lines.append(f"标题: {issue_title}")
+    lines += ["", body]
+    try:
+        from src.kernel.session_manager import add_message
+        add_message(conv_id, "agent", "\n".join(lines))
+        return True
+    except Exception as e:  # noqa: BLE001 - 会话写失败不阻断通知扇出
+        log.warning("[im-notify] write conv note failed conv=%s kind=%s: %s", conv_id, kind, e)
+        return False
+
+
 def notify_issue_event(repo_key: str, issue_number: "int | str", kind: str, text: str,
                        conv_id: str = "", event_url: str = "",
-                       fields: Iterable | None = None, attempt: int = 0) -> None:
+                       fields: Iterable | None = None, attempt: int = 0,
+                       issue_title: str = "", pr_titles: Iterable[str] | None = None) -> None:
     """按 repo/issue 解析归属用户后扇出（auto-finalize / review-pass 等路径用）。
 
     ``fields`` / ``attempt``：结构化告警的业务字段与「连续 N 次」计数（Issue #5425）。
     字段随 outbox payload 落库（``_PAYLOAD_KEYS.card_fields``），进程内投递与跨进程
     重投都由 ``build_cards_from_payload`` 重建，不会因为异步消费者拿不到入参而丢卡片字段。
+
+    ``issue_title`` / ``pr_titles``（Issue #6139）：待澄清/待审核/失败通知的卡片要能
+    说清「哪份需求 / 哪个 PR」；缺省为空，既有调用方（交接告警等）行为不变。
     """
     uid, conv, _title = _issue_owner(repo_key, issue_number)
     if not uid:
@@ -913,7 +959,36 @@ def notify_issue_event(repo_key: str, issue_number: "int | str", kind: str, text
         return
     schedule_notify(uid, kind, text, repo_key=repo_key, issue_number=issue_number,
                     conv_id=conv_id or conv, event_url=event_url,
+                    issue_title=issue_title or "", pr_titles=pr_titles,
                     card_fields=_norm_card_fields(fields), attempt=int(attempt or 0))
+
+
+async def notify_issue_event_async(repo_key: str, issue_number: "int | str", kind: str, text: str,
+                                   *, user_id=None, conv_id: str = "", issue_title: str = "",
+                                   pr_titles: Iterable[str] | None = None,
+                                   conv_note_text: str = "", event_url: str = "",
+                                   fields: Iterable | None = None, attempt: int = 0) -> dict:
+    """统一通知入口（异步版，Issue #6139）：写会话模板 + 扇出到用户全部渠道。
+
+    三族通知（task / awaiting / pending_review）共用这一份实现：模板写入统一走
+    ``_write_conv_note``，扇出统一走 ``notify_user``，降级口径由调用方一处维护。
+    ``user_id`` 缺省时按 repo/issue 解析归属；显式传入（已知收件人）时不再重复解析。
+    """
+    if user_id is None:
+        uid, conv, title = _issue_owner(repo_key, issue_number)
+    else:
+        uid, conv, title = norm_uid(user_id or 0), "", ""
+    _conv = conv_id or conv
+    if conv_note_text:
+        _write_conv_note(_conv, kind, issue_number=issue_number, repo_key=repo_key,
+                         issue_title=issue_title or title, body=conv_note_text)
+    if not uid:
+        log.info("[im-notify] no user for %s#%s, skip kind=%s", repo_key, issue_number, kind)
+        return {"sent": [], "failed": [], "skipped": {}}
+    return await notify_user(uid, kind, text, repo_key=repo_key, issue_number=issue_number,
+                             conv_id=_conv, issue_title=str(issue_title or title or "").strip(),
+                             pr_titles=pr_titles, event_url=event_url,
+                             card_fields=_norm_card_fields(fields), attempt=int(attempt or 0))
 
 
 def notify_repo_group(repo_key: str, kind: str, text: str, *, issue_number: int = 0,
@@ -984,6 +1059,7 @@ def notify_repo_group(repo_key: str, kind: str, text: str, *, issue_number: int 
         return res
 
 
-__all__ = ["notify_user", "notify_issue_event", "notify_repo_group", "schedule_notify",
+__all__ = ["notify_user", "notify_issue_event", "notify_issue_event_async",
+           "notify_repo_group", "schedule_notify",
            "build_card", "build_cards_from_payload", "active_targets", "p2p_chat_id",
            "stats", "issue_url", "resolve_engine", "set_running_app"]

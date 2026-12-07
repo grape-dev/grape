@@ -2701,143 +2701,85 @@ def _im_notify_skip(ntype: str, issue_number, user_id, ctx, open_id):
     _im_notify_counter(f"skipped_{_reason}")
     log.warning(f"[im-notify] type={ntype} issue=#{issue_number} user={user_id} reason={_reason}")
 
-async def _run_notify(ctx, api, user_id: str, conv_id: str, open_id: str,
-                      task_description: str, repo_key: str, issue_number: int, cfg: dict):
-    """任务分配通知：仅静态模板消息 + 飞书通知，不执行任何后台 LLM/ChatAgent。
+async def _run_notify_event(ctx, api, user_id: str, conv_id: str, open_id: str,
+                            kind: str, text: str, repo_key: str, issue_number: int,
+                            issue_title: str = "", pr_titles=None,
+                            conv_note_text: str = ""):
+    """统一通知协程（Issue #6139）：写会话模板 + 全渠道扇出 + 统一降级计数。
 
-    §十 原则：ChatAgent 只在用户真实回复消息时执行；任务分配/通知不得触发 opencode/stream，
-    也不注入用户个人 token 用于 GitCode 写操作（见 agent-tasks-direct-create-binding-fix-design.md §10.4）。
+    三族（task / awaiting / pending_review）此前各有一份协程，会话模板与降级口径
+    重复维护易漂移；现在只有这一份实现——模板写入与扇出由
+    ``notify_issue_event_async`` 统一承担，计数口径也只在这里维护一处。
     """
     try:
-        # 静态模板 agent 消息（不生成 LLM 回复，提示用户去任务中心『去对话』）。
-        # 任务上下文/描述已由 _ensure_task_conversation 预写入，此处仅追加指针消息，不重复内容。
-        if conv_id:
-            try:
-                from src.kernel.repo_key import from_repo_key
-                _tpl = (f"📋 任务已分配 · Issue #{issue_number}\n\n"
-                        f"仓库: {from_repo_key(repo_key)}\n\n"
-                        f"请到任务中心『去对话』查看并处理。你的第一条回复将创建会话。")
-                add_message(conv_id, "agent", _tpl)
-                log.info(f"Task notify: static template written to conv={conv_id} (no chat-agent)")
-            except Exception as e:
-                log.warning(f"Task notify: static template write failed: {e}")
-
-        # 飞书仅作通知（D3）
-        _im_notify_begin("task", repo_key, issue_number, user_id, open_id, ctx)
-        # A4（2026-11-10）：扇出到该用户全部已连接渠道（不再只认飞书本人 bot）
-        from src.domains.runtime.im.notify import notify_user
-        notify_text = (f"你有一条新任务待处理。\n\n{task_description}"
-                       if (task_description or "").strip() else "你有一条新任务待处理。")
-        _res = await notify_user(user_id, "task", notify_text, repo_key=repo_key,
-                                 issue_number=issue_number, conv_id=conv_id)
+        _im_notify_begin(kind, repo_key, issue_number, user_id, open_id, ctx)
+        from src.domains.runtime.im.notify import notify_issue_event_async
+        _res = await notify_issue_event_async(
+            repo_key, issue_number, kind, text, user_id=user_id, conv_id=conv_id,
+            issue_title=issue_title, pr_titles=pr_titles, conv_note_text=conv_note_text)
         if _res.get("sent"):
             _im_notify_counter("sent_ok")
         else:
             _im_notify_counter("sent_failed")
             # Issue #2419 移植可观测口径：无任何渠道配置（no_ctx 等价形态）单独计数。
-            # 任务分配族与 awaiting / pending_review 两族必须同口径：修复前三族都由
-            # `_im_notify_skip` 计 skipped_no_ctx，只有这里并进 sent_failed 会让
-            # 「用户没配渠道」在任务族指标里彻底消失（PR #2077 复审 Required）。
+            # 三族必须同口径：有渠道但发送失败只计 sent_failed，不得并进 skipped_no_ctx。
             if not (_res.get("failed") or _res.get("skipped")):
                 _im_notify_counter("skipped_no_ctx")
-            log.warning(f"Task notify: no channel delivered (sent={_res.get('sent')} "
-                        f"failed={_res.get('failed')} skipped={_res.get('skipped')})")
+            log.warning(f"[im-notify] {kind}: no channel delivered "
+                        f"(sent={_res.get('sent')} failed={_res.get('failed')} "
+                        f"skipped={_res.get('skipped')})")
     except Exception as e:
-        log.warning(f"Task notify _run_notify error: {e}")
+        log.warning(f"[im-notify] {kind} _run_notify_event error: {e}")
+
+
+async def _run_notify(ctx, api, user_id: str, conv_id: str, open_id: str,
+                      task_description: str, repo_key: str, issue_number: int, cfg: dict):
+    """任务分配通知（适配器，Issue #6139）：仅静态模板消息 + 通知，不跑 LLM/ChatAgent。
+
+    §十 原则：ChatAgent 只在用户真实回复消息时执行；任务分配/通知不得触发 opencode/stream，
+    也不注入用户个人 token 用于 GitCode 写操作（见 agent-tasks-direct-create-binding-fix-design.md §10.4）。
+    """
+    notify_text = (f"你有一条新任务待处理。\n\n{task_description}"
+                   if (task_description or "").strip() else "你有一条新任务待处理。")
+    await _run_notify_event(
+        ctx, api, user_id, conv_id, open_id, "task", notify_text, repo_key, issue_number,
+        conv_note_text="请到任务中心『去对话』查看并处理。你的第一条回复将创建会话。")
+
 
 async def _run_awaiting_notify(ctx, api, user_id: str, conv_id: str, open_id: str,
                                questions: str, repo_key: str, issue_number: int, cfg: dict,
                                issue_title: str = ""):
-    """待澄清通知：仅静态模板消息 + 飞书卡片，不触发 ChatAgent / 不跑 LLM（与 _run_notify 同规约）。
+    """待澄清通知（适配器，Issue #6139）：解析 PR 标题后交统一入口。
 
     进入 awaiting_input 的语义就是「等用户输入」，必须主动触达用户；fd：本人 chat bot（open_id 为 app 级）。
     issue_title / PR 标题（正文里带 PR 号时 best-effort 取）让卡片说清问的是哪份需求。
     """
-    try:
-        from src.kernel.repo_key import from_repo_key
-        if conv_id:
-            try:
-                _lines = [f"❓ 需要你补充信息 · Issue #{issue_number}", "",
-                          f"仓库: {from_repo_key(repo_key)}"]
-                if (issue_title or "").strip():
-                    _lines.append(f"标题: {issue_title}")
-                _lines += ["", questions]
-                add_message(conv_id, "agent", "\n".join(_lines))
-                log.info(f"Task awaiting: questions written to conv={conv_id} (no chat-agent)")
-            except Exception as e:
-                log.warning(f"Task awaiting: template write failed: {e}")
+    _pr_titles = await asyncio.to_thread(_resolve_pr_titles, repo_key, questions)
+    notify_text = (f"Agent 需要你补充以下信息：\n\n{questions}"
+                   if (questions or "").strip() else "Agent 需要你补充信息。")
+    await _run_notify_event(
+        ctx, api, user_id, conv_id, open_id, "awaiting", notify_text, repo_key, issue_number,
+        issue_title=issue_title, pr_titles=_pr_titles, conv_note_text=questions)
 
-        _im_notify_begin("awaiting", repo_key, issue_number, user_id, open_id, ctx)
-        # Issue #3510：UUID 账号 id 已由 notify_user/outbox 归一，不得在此 int() 短路——
-        # 否则 D105 后所有 UUID 用户都会退化成 skipped_no_ctx（#4158 事故形态）。
-        # A4：全渠道扇出（微信/企微/Slack/企微等没有卡片就降级文本+回数字）
-        from src.domains.runtime.im.notify import notify_user
-        _pr_titles = await asyncio.to_thread(_resolve_pr_titles, repo_key, questions)
-        notify_text = (f"Agent 需要你补充以下信息：\n\n{questions}"
-                       if (questions or "").strip() else "Agent 需要你补充信息。")
-        _res = await notify_user(user_id, "awaiting", notify_text, repo_key=repo_key,
-                                 issue_number=issue_number, conv_id=conv_id,
-                                 issue_title=issue_title, pr_titles=_pr_titles)
-        if _res.get("sent"):
-            _im_notify_counter("sent_ok")
-        else:
-            _im_notify_counter("sent_failed")
-            # Issue #2419 移植可观测口径：无任何渠道配置（no_ctx 等价形态）单独计数，
-            # 保留 A4 全渠道扇出主语义不变。
-            if not (_res.get("failed") or _res.get("skipped")):
-                _im_notify_counter("skipped_no_ctx")
-            log.warning(f"Task awaiting: no channel delivered (sent={_res.get('sent')} "
-                        f"failed={_res.get('failed')} skipped={_res.get('skipped')})")
-    except Exception as e:
-        log.warning(f"Task awaiting _run_awaiting_notify error: {e}")
 
 async def _run_pending_review_notify(ctx, api, user_id: str, conv_id: str, open_id: str,
                                      review_points: str, references: str,
                                      repo_key: str, issue_number: int, cfg: dict,
                                      issue_title: str = ""):
-    """待审核通知：仅静态模板消息 + 飞书卡片，不触发 ChatAgent / 不跑 LLM（与 _run_awaiting_notify 同规约）。
+    """待审核通知（适配器，Issue #6139）：解析 PR 标题后交统一入口。
 
     进入 pending_review 的语义就是「交付审核点请用户拍板」，必须主动触达用户；本机本人 chat bot（open_id 为 app 级）。
     带 issue 标题；references/review_points 里出现 PR 号时再补 PR 标题（best-effort，取不到就只留编号）。
     """
-    try:
-        from src.kernel.repo_key import from_repo_key
-        _refs_suffix = (f"\n\n参考: {references}" if (references or "").strip() else "")
-        if conv_id:
-            try:
-                _lines = [f"🔎 需要你审核确认 · Issue #{issue_number}", "",
-                          f"仓库: {from_repo_key(repo_key)}"]
-                if (issue_title or "").strip():
-                    _lines.append(f"标题: {issue_title}")
-                _lines += ["", f"{review_points}{_refs_suffix}"]
-                add_message(conv_id, "agent", "\n".join(_lines))
-                log.info(f"Issue pending-review: review points written to conv={conv_id} (no chat-agent)")
-            except Exception as e:
-                log.warning(f"Issue pending-review: template write failed: {e}")
-
-        _im_notify_begin("pending_review", repo_key, issue_number, user_id, open_id, ctx)
-        # Issue #3510：UUID 账号 id 已由 notify_user/outbox 归一，不得在此 int() 短路——
-        # 否则 D105 后待审核通知对 UUID 用户永远 reason=skipped_no_ctx（#4158 事故形态）。
-        # A4：全渠道扇出（待审核 = 必须主动触达，用户可能只开着某一个渠）
-        from src.domains.runtime.im.notify import notify_user
-        _pr_titles = await asyncio.to_thread(_resolve_pr_titles, repo_key,
-                                             references, review_points)
-        notify_text = (f"请审核确认以下交付审核点：\n\n{review_points}{_refs_suffix}"
-                       if (review_points or "").strip() else "请审核确认交付结果。")
-        _res = await notify_user(user_id, "pending_review", notify_text, repo_key=repo_key,
-                                 issue_number=issue_number, conv_id=conv_id,
-                                 issue_title=issue_title, pr_titles=_pr_titles)
-        if _res.get("sent"):
-            _im_notify_counter("sent_ok")
-        else:
-            _im_notify_counter("sent_failed")
-            # Issue #2419 移植可观测口径：无任何渠道配置（no_ctx 等价形态）单独计数。
-            if not (_res.get("failed") or _res.get("skipped")):
-                _im_notify_counter("skipped_no_ctx")
-            log.warning(f"Issue pending-review: no channel delivered (sent={_res.get('sent')} "
-                        f"failed={_res.get('failed')} skipped={_res.get('skipped')})")
-    except Exception as e:
-        log.warning(f"Issue pending-review _run_pending_review_notify error: {e}")
+    _refs_suffix = (f"\n\n参考: {references}" if (references or "").strip() else "")
+    _pr_titles = await asyncio.to_thread(_resolve_pr_titles, repo_key,
+                                         references, review_points)
+    notify_text = (f"请审核确认以下交付审核点：\n\n{review_points}{_refs_suffix}"
+                   if (review_points or "").strip() else "请审核确认交付结果。")
+    await _run_notify_event(
+        ctx, api, user_id, conv_id, open_id, "pending_review", notify_text,
+        repo_key, issue_number, issue_title=issue_title, pr_titles=_pr_titles,
+        conv_note_text=f"{review_points}{_refs_suffix}")
 
 
 # 派生通知任务强引用：asyncio 只弱引用 Task，不留引用会被 GC 掉；异常则只剩
