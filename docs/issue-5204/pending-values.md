@@ -8,7 +8,11 @@
 
 - `_DEFAULT_TTL_SECONDS = 300.0`（`src/domains/runtime/vcs/pr_resync.py`，
   定义处，env `GRAPE_PR_PUSH_TIP_TTL` 可覆盖）：
-  实测定案：本地 push→tip 可见性滞后 P95 实测 3.08ms（100 样本下界，脚本/数据
-  见 evidence-v2/push_tip_ttl_bench.py 与 push_tip_ttl_raw.json），叠加 VCS API
-  缓存秒级经验上界，300s 覆盖余量 >10×，维持 300（evidence-v2/
-  push_tip_ttl_measurement.md）。
+  实测定案（第 5 轮补链后）：provider 侧实测见 evidence-v2/
+  push_tip_ttl_measurement.md 三口径——平台事件流推导（push_tip_ttl_
+  event_stream.py + push_tip_ttl_eventstream_raw.json）+ 真实 provider 轮询
+  （push_tip_ttl_provider_poll.py + push_tip_ttl_provider_raw.json，3 轮，
+  MR !3108 自身分支 push 后首个请求即返回新 head）+ 本地下界留档
+  （push_tip_ttl_bench.py，P95 3.08ms）。正常路径滞后秒级以内，300s 余量
+  >10×；事件流 2 条 stale 样本为「head 冻结 >2h」病态（值级陈旧，由
+  pr_resync 权威 tip 覆写治理，非 TTL 窗口问题）。维持 300。
