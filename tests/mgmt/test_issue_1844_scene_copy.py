@@ -23,7 +23,7 @@ import pytest  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
 from src.api.main import app  # noqa: E402
-from src.api.deps import require_no_session_token  # noqa: E402
+from src.api.deps import require_no_session_token, require_org_member  # noqa: E402
 from src.api.pipeline_config import (  # noqa: E402
     create_custom_scene, invalidate_scene_cache)
 from src.kernel.session_manager import db, db_lock  # noqa: E402
@@ -112,8 +112,11 @@ def _clean_scenes():
 @pytest.fixture(autouse=True)
 def _override_auth():
     app.dependency_overrides[require_no_session_token] = lambda: _current["user"]
+    app.dependency_overrides[require_org_member] = lambda: {
+        **_current["user"], "org_id": "", "org_role": ""}
     yield
     app.dependency_overrides.pop(require_no_session_token, None)
+    app.dependency_overrides.pop(require_org_member, None)
 
 
 def _mk_skill(scope, owner, agent_type, prefix="i1844_"):

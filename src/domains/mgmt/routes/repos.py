@@ -310,12 +310,30 @@ def _credential_broken_notice(broken_providers, broken_reason) -> dict:
 
 
 def _drop_broken_platform_rows(rows, broken_providers) -> list:
-    """剔除凭据失效平台的仓库行（含缓存行）——口径乙：坏平台数据一律不展示。"""
-    _broken = {str(p) for p in (broken_providers or [])}
-    if not _broken or not rows:
+    """剔除凭据失效或用户面不可见平台的仓库行（含缓存行）。
+
+    Issue #3943 复审：``/repos/member`` 与 ``operable_repo_keys`` 必须同口径——
+    平台被禁用后缓存行若仍返回，会出现「下拉可见但保存 403」。因此这里统一
+    按 ``is_platform_visible``（真源=平台行 enabled）过滤，并按 provider 缓存
+    判定结果，避免逐行查库。
+    """
+    if not rows:
         return list(rows or [])
+    _broken = {str(p) for p in (broken_providers or [])}
+    from src.domains.platform.public import is_platform_visible
     from src.kernel.repo_key import parse_repo_key
-    return [r for r in rows if parse_repo_key(r.get("repo_key") or "")[0] not in _broken]
+    _visible_cache: dict[str, bool] = {}
+    result = []
+    for r in rows:
+        provider = parse_repo_key(r.get("repo_key") or "")[0]
+        if provider in _broken:
+            continue
+        if provider not in _visible_cache:
+            _visible_cache[provider] = is_platform_visible(provider)
+        if not _visible_cache[provider]:
+            continue
+        result.append(r)
+    return result
 
 
 def _fetch_and_cache(user_id: int, api_token: str, provider: str = "gitcode") -> list[dict]:
@@ -524,6 +542,9 @@ def _filter_repos(user_id: int, repos: list[dict], org_id: str = "", q: str = ""
     managed_org_name = {}
     managed_status = {}
     managed_webhook_url = {}
+    # Issue #3943 复审：托管表读取失败时组织归属未知，禁止把 org_id 置 0
+    # （那会让组织隔离退化为不过滤，跨组织仓库被放行）。用哨兵标记并 fail-closed。
+    _UNKNOWN_ORG = object()
     with _dbl:
         _c = _db.cursor()
         try:
@@ -555,11 +576,11 @@ def _filter_repos(user_id: int, repos: list[dict], org_id: str = "", q: str = ""
                 else:
                     managed_org_display[_rk0] = ""
                     managed_org_name_display[_rk0] = ""
-        except Exception:
-            # 降级：不带 org_id
+        except Exception as e:  # noqa: BLE001 - 兜底分支必须显式 fail-closed
+            log.warning(f"_filter_repos managed lookup failed, failing closed: {e}")
             for r in user_db.get_all_managed_repos():
                 managed[r["repo_key"]] = r["webhook_id"]
-                managed_org[r["repo_key"]] = ""
+                managed_org[r["repo_key"]] = _UNKNOWN_ORG
                 managed_org_name[r["repo_key"]] = ""
                 managed_status[r["repo_key"]] = r.get("host_status", "") or ""
                 managed_webhook_url[r["repo_key"]] = r.get("webhook_url", "") or ""
@@ -575,6 +596,10 @@ def _filter_repos(user_id: int, repos: list[dict], org_id: str = "", q: str = ""
         in_managed = repo_key in managed
         hosted = in_managed and bool(managed.get(repo_key))
         repo_org_id = managed_org.get(repo_key, "")
+
+        # fail-closed：托管表不可读时无法判定组织归属 → 一律隐藏（宁可少显示不越权）
+        if in_managed and repo_org_id is _UNKNOWN_ORG:
+            continue
 
         # 组织隔离：
         # - 团队组织（org_id 非空）：只显示该组织关联的仓库
@@ -656,6 +681,46 @@ def _apply_favorite_order(repos: list[dict]) -> list[dict]:
     others = [r for r in repos if not r.get("is_favorite")]
     favorites.sort(key=lambda r: r.get("favorite_at") or "", reverse=True)
     return favorites + others
+
+
+def operable_repo_keys(user: dict, org_id: str = "") -> set:
+    """当前用户可操作仓库的 repo_key 集合（与 ``GET /repos/member`` 同口径）。
+
+    Issue #3943：场景「关联仓库」保存校验复用本函数，避免在 scenes 路由重复实现
+    组织隔离 + 平台可见性过滤，导致两处口径分叉。口径与 member 一致：
+    - user_repos 缓存经 ``_filter_repos`` 按组织隔离（团队组织严格按 org_id，
+      个人组织放宽到其他个人组织）；
+    - 仅保留用户面可见平台（禁用平台不参与可关联集合）。
+
+    DB 查询异常时 ``_filter_repos`` 对托管表读取失败做 fail-closed：无法判定
+    组织归属的仓库一律隐藏（宁可少显示不越权），而不是把异常向上抛出后静默收窄。
+
+    注意：本函数只读 ``user_repos`` 缓存，不触发 VCS 回源刷新（与
+    ``GET /repos/member`` 的“空/过期自动刷新”相比更保守）。因此写路径
+    依赖前端先加载 ``/repos/member`` 填充缓存；纯 API/深链在缓存为空时
+    可能对确有权限的仓库误判 403，此时应先调用 ``GET /repos/member``
+    （或 ``POST /repos/sync``）刷新缓存后重试。
+    """
+    uid = str((user or {}).get("id") or (user or {}).get("user_id") or "").strip()
+    if not uid or uid == "0":
+        return set()
+    _org_id = str(org_id or (user or {}).get("org_id") or "").strip()
+    from src.domains.mgmt.user.org_db import is_org_personal
+    _personal_org = bool(_org_id) and is_org_personal(_org_id)
+    # 与 GET /repos/member 的 _bound_providers 对齐：已声明但凭据不可用（token
+    # 解不开/空 token）的平台，其缓存仓库不进可关联集合（member 同样不返回）。
+    # 未声明平台不受影响，避免无身份行的历史账号被整体判空。
+    from src.domains.mgmt.auth.grape_account_db import list_platform_links
+    _listable = _repo_listable_providers()
+    _broken_providers = {
+        i.get("provider") for i in list_platform_links(uid)
+        if i.get("provider") in _listable and not i.get("token_usable", True)
+    }
+    cached = user_db.get_user_repos(uid)
+    # 复用 member 的同一过滤实现（凭据失效 + 平台可见性），避免两处口径分叉。
+    visible = _drop_broken_platform_rows(cached, _broken_providers)
+    filtered = _filter_repos(uid, visible, org_id=0 if _personal_org else _org_id)
+    return {r.get("repo_key") for r in filtered if r.get("repo_key")}
 
 
 def _platform_api_root(provider: str, owner: str, repo: str) -> str:
