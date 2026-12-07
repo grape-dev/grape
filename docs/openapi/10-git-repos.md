@@ -544,7 +544,7 @@ provider 透传（GitHub/GitCode 字段一致，Issue #632 对齐 #577）。
 >
 > **Issue #750（单次解析保证）**：`.patch.diff` **恒为裸 diff 文本字符串**（非 JSON 字符串）。平台侧的双重 JSON 编码（patch 字段本身为 `"{\"diff\":\"...\"}"` 字符串）已在代理层 `list_pull_files` 出参归一化中内层解码；裸 diff 字符串按 `{"diff": <raw>}` 包裹。下游**单次** `json.loads(输出)[i]["patch"]["diff"]` 即可直接取到 diff 文本，无需二次解析。
 >
-> **Issue #5204（head 失配时的显式告警）**：head 分支 tip 与记录 `head.sha` 失配时，本接口不再静默返回旧 diff：优先按 `compare/{base}...{head}` 重新取新 diff；compare 不可用时保留 provider 结果。**响应 body 恒为文件数组（契约不变）**，失配与刷新状态通过响应头并列携带：`X-PR-Head-Stale: true`、`X-PR-Head-Stale-Reason: head_sha_mismatch|head_branch_missing`、`X-PR-Recorded-Head-Sha`、`X-PR-Remote-Head-Sha`、`X-PR-Diff-Refreshed: true|false`。head 一致或无法判定时不带这些头。
+> **Issue #5204（head 失配时的显式告警）**：head 分支 tip 与记录 `head.sha` 失配时，本接口不再静默返回旧 diff：优先按 `compare/{base}...{head}` 重新取新 diff；compare 不可用时保留 provider 结果。**响应 body 恒为 Issue #6022 的 `{files, _pagination}` 信封（契约不变）**，失配与刷新状态通过响应头并列携带：`X-PR-Head-Stale: true`、`X-PR-Head-Stale-Reason: head_sha_mismatch|head_branch_missing`、`X-PR-Recorded-Head-Sha`、`X-PR-Remote-Head-Sha`、`X-PR-Diff-Refreshed: true|false`。head 一致或无法判定时不带这些头。
 
 ---
 
