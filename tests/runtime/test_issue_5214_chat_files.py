@@ -141,6 +141,20 @@ def test_save_files_rejects_invalid_conv_id():
     assert _save_chat_files(_file_data(), "../evil") == []
 
 
+def test_save_failure_returns_structured_error_marker():
+    conv_id = _conv_id()
+    from unittest.mock import patch
+    with patch.object(chat_files, "get_chat_file_storage") as _gs:
+        _gs.return_value.backend_name.return_value = "obs"
+        _gs.return_value.save_bytes.side_effect = RuntimeError("obs 503")
+        saved = _save_chat_files(_file_data(), conv_id)
+    assert len(saved) == 1
+    assert saved[0]["error"]["code"] == "file_save_failed"
+    marker = _build_file_markers(saved)
+    assert "[chat_file_error:" in marker and "file_save_failed" in marker
+
+
+
 def test_saved_object_is_encrypted_at_rest():
     conv_id = _conv_id()
     saved = _save_chat_files(_file_data(), conv_id)

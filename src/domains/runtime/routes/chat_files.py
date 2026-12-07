@@ -118,8 +118,15 @@ def _load_enc_key() -> bytes | None:
                 log.warning(f"chat file enc key parse failed, encryption disabled: {e}")
                 key = None
         else:
-            import secrets as _secrets
-            key = _secrets.token_bytes(32)
+            from src.domains.runtime.storage import get_storage as _get_obs
+            if _get_obs() is not None:
+                # CS5-03：OBS 后端必须显式配置 env key（多实例共享）；禁止静默明文写对象
+                log.error("chat file encryption: GRAPE_CHAT_FILE_ENC_KEY required with "
+                          "OBS-backed storage; refusing unencrypted writes")
+                key = None
+            else:
+                import secrets as _secrets
+                key = _secrets.token_bytes(32)
             key_path = os.path.join(CHAT_FILE_STORAGE_DIR, ".enc_key")
             try:
                 os.makedirs(CHAT_FILE_STORAGE_DIR, exist_ok=True)
@@ -144,7 +151,8 @@ def reset_chat_file_enc_key() -> None:
 def _encrypt_bytes(data: bytes) -> bytes:
     key = _load_enc_key()
     if key is None:
-        return data
+        # CS5-03：密钥不可用（OBS 未配 env key / 本地 key 落盘失败）→ 显式失败，不静默明文
+        raise EncryptionUnavailable("chat file encryption key unavailable; set GRAPE_CHAT_FILE_ENC_KEY")
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM
     nonce = os.urandom(12)
     ct = AESGCM(key).encrypt(nonce, data, None)
@@ -164,6 +172,10 @@ def _decrypt_bytes(blob: bytes) -> bytes:
 
 class StorageReadError(RuntimeError):
     """存储读回失败（加密损坏/上游故障），映射 502。"""
+
+
+class EncryptionUnavailable(RuntimeError):
+    """加密密钥不可用（写入侧显式失败，禁止静默明文落盘）。"""
 
 
 def _safe_chat_file_name(name: str, ext: str) -> str:
@@ -250,7 +262,12 @@ def _save_chat_files(file_data: str, conv_id: str) -> list:
         try:
             storage.save_bytes(key, _encrypt_bytes(rec["raw"]))
         except Exception as e:
+            # CS3-01：保存失败不再静默丢弃——回传结构化 error，由调用方拼进消息，
+            # 用户/会话记录可见（「模型看到了文件、会话记录里没有」的分叉消除）
             log.warning(f"Chat: save file to storage failed (key={key}): {e}")
+            saved.append({"name": rec["name"], "ext": rec["ext"],
+                          "error": {"code": "file_save_failed",
+                                    "message": f"附件保存失败: {e}"}})
             continue
         saved.append({"name": rec["name"], "ext": rec["ext"], "filename": fname,
                       "key": key,
@@ -268,7 +285,13 @@ def _build_file_markers(files: list) -> str:
     """
     if not files:
         return ""
-    return "\n" + "\n".join(f"[chat_file:{f['url']}:{f['name']}]" for f in files)
+    parts = []
+    for f in files:
+        if f.get("error"):
+            parts.append(f"[chat_file_error:{json.dumps(f['error'], ensure_ascii=False)}:{f['name']}]")
+        else:
+            parts.append(f"[chat_file:{f['url']}:{f['name']}]")
+    return "\n" + "\n".join(parts)
 
 
 def _parse_xlsx_bytes(raw: bytes) -> str:
@@ -377,4 +400,4 @@ def serve_chat_file(conv_id: str, filename: str,
         raise HTTPException(status_code=502, detail={"code": 502, "message": "附件解密失败"})
     ext = "." + filename.rsplit(".", 1)[-1].lower()
     return Response(content=data, media_type=_CHAT_FILE_MIME.get(ext, "application/octet-stream"),
-                    headers={"Cache-Control": f"public, max-age={CHAT_FILE_CACHE_MAX_AGE}"})
+                    headers={"Cache-Control": f"private, max-age={CHAT_FILE_CACHE_MAX_AGE}"})

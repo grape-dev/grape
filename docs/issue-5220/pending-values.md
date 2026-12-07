@@ -28,3 +28,9 @@
   `A2A_ROOT_CAUSE_ANNOTATED_CACHE_CAP` 可覆盖）：
   <undecided: 需要标注缓存 (repo,agent,关键词) 键基数峰值实测>。
   当前 500 为临时工作值。
+
+- `_ROOT_CAUSE_CACHE_MAX_ENTRIES = 1000`（同上文件根因缓存整表清空阈值，
+  env `A2A_ROOT_CAUSE_CACHE_MAX_ENTRIES` 可覆盖；MR !3138 第 2 轮补登——
+  原为内联 `> 1000` 硬编码漏登）：
+  <undecided: 需要在途根因缓存键基数峰值实测（现策略为超限整表清空，
+  可评估改 LRU 渐进淘汰）>。当前 1000 为临时工作值。

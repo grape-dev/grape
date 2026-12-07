@@ -576,6 +576,9 @@ _INFLIGHT_FETCH_TIMEOUT_SECONDS = float(os.getenv("A2A_INFLIGHT_FETCH_TIMEOUT_SE
 _ROOT_CAUSE_ANNOTATED_CACHE = set()
 # <undecided: 需要标注缓存键基数峰值实测；500 为临时工作值>
 _ROOT_CAUSE_ANNOTATED_CACHE_CAP = int(os.getenv("A2A_ROOT_CAUSE_ANNOTATED_CACHE_CAP", "500"))
+# MR !3138 第 2 轮 B2 数值占位（docs/issue-5220/pending-values.md）：
+# <undecided: 需要在途根因缓存键基数峰值实测（现策略为超限整表清空）；1000 为临时工作值>
+_ROOT_CAUSE_CACHE_MAX_ENTRIES = int(os.getenv("A2A_ROOT_CAUSE_CACHE_MAX_ENTRIES", "1000"))
 
 
 def _strip_hash(value) -> str:
@@ -835,7 +838,9 @@ def find_inflight_root_cause_duplicate(repo_key: str, issue_number,
     if cache_key is not None and result.get("verdict") != "none":
         _ROOT_CAUSE_CACHE[cache_key] = (
             _utc_now().timestamp() + _ROOT_CAUSE_CACHE_TTL_SECONDS, dict(result))
-        if len(_ROOT_CAUSE_CACHE) > 1000:
+        # MR !3138 第 2 轮 B2 数值占位（docs/issue-5220/pending-values.md）：
+        # <undecided: 需要在途根因缓存键基数峰值实测（现策略为超限整表清空）>
+        if len(_ROOT_CAUSE_CACHE) > _ROOT_CAUSE_CACHE_MAX_ENTRIES:
             _ROOT_CAUSE_CACHE.clear()
     return result
 

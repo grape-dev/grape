@@ -161,7 +161,7 @@ def evaluate_engine_dispatch(runtime_id: int, thresholds: dict | None = None,
     reachable = engine_health_ok(
         row.get("credential_id") or 0, row.get("status"), row.get("healthy"),
         row.get("installed"), row.get("last_seen_at"),
-        stale_seconds=int(th.get("heartbeat_stale_seconds") or 100))
+        stale_seconds=int(th.get("heartbeat_stale_seconds") or 0))
     health = _health_snapshot(rid, allow_compute)
 
     base.update({
