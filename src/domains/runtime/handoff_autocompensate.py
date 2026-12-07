@@ -252,8 +252,8 @@ def _observe(result: str) -> None:
         from src.kernel.handoff_metrics import observe_compensation
 
         observe_compensation(result)
-    except Exception:  # noqa: BLE001 - 指标失败不影响补派结论
-        pass
+    except Exception as e:  # noqa: BLE001 - 指标失败不影响补派结论
+        log.warning(f"[handoff-auto] observe failed: {e}")
 
 
 def _record_outcome(task_id: str, status: str, **extra) -> bool:
@@ -280,7 +280,8 @@ def _repo_full(repo_key: str) -> str:
         from src.kernel.repo_key import from_repo_key
 
         return from_repo_key(repo_key) or repo_key
-    except Exception:  # noqa: BLE001 - 只影响载荷拼装
+    except Exception as e:  # noqa: BLE001 - 只影响载荷拼装
+        log.warning(f"[handoff-auto] repo_full fallback repo={repo_key}: {e}")
         return repo_key
 
 
