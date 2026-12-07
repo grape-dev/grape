@@ -40,6 +40,6 @@
     "track",
     "version"
   ],
-  "change_reason": "rebase onto daily 6504ac4ab0 for PR #3101",
-  "source_commit": "9423b7095e"
+  "change_reason": "post-merge artifact refresh at 6f9025b6",
+  "source_commit": "6f9025b6f6"
 }

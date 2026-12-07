@@ -38987,10 +38987,7 @@
   },
   "x-changelog": {
     "version": "2.3.1b1",
-    "added": [
-      "/api/orgs/{org_id}/provision/upgrade",
-      "/api/repos/{owner}/{repo}/issue-closed-autoclose"
-    ],
+    "added": [],
     "removed": [],
     "deprecated": [
       "/api/dashboard/efficiency"
@@ -39109,8 +39106,8 @@
     "track",
     "version"
   ],
-  "x-source-commit": "9423b7095e",
-  "x-generated-at": "2026-12-07T02:41:49.175332+00:00",
-  "change_reason": "rebase onto daily 6504ac4ab0 for PR #3101",
-  "updated_at": "2026-12-07T02:41:49.178557+00:00"
+  "x-source-commit": "6f9025b6f6",
+  "x-generated-at": "2026-12-07T02:44:18.811166+00:00",
+  "change_reason": "post-merge artifact refresh at 6f9025b6",
+  "updated_at": "2026-12-07T02:44:18.814205+00:00"
 }
