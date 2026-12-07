@@ -9026,11 +9026,8 @@ def probe_gate_entry(repo_key: str, ref: str, candidates=None,
     except Exception as e:  # noqa: BLE001 - 探测失败降级为未发现，不阻塞调用方
         result.update(found=False, path="", command="",
                       detail=f"probe_failed: {e}")
-        try:
-            log.warning(f"repogit gate probe failed {repo_key}: "
-                        f"ref={str(ref)[:12]} err={e}")
-        except Exception:
-            pass
+        log.warning(f"repogit gate probe failed {repo_key}: "
+                    f"ref={str(ref)[:12]} err={e}")
     return result
 
 

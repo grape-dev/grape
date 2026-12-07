@@ -228,7 +228,8 @@ def evaluate_dispatch_candidates(runtime_ids: list[int], thresholds: dict | None
     for rid in runtime_ids or []:
         try:
             _rid = int(rid)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError) as _re:
+            log.debug(f"dispatch decision: skip non-numeric runtime id {rid!r}: {_re}")
             continue
         if not _rid or _rid in seen:
             continue
@@ -357,7 +358,8 @@ def scene_binding_runtime_ids(scene_id: str, agent_type: str, repo_key: str = ""
     for x in binding.get("engine_ids") or []:
         try:
             _x = int(x)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError) as _xe:
+            log.debug(f"dispatch decision: skip non-numeric engine id {x!r}: {_xe}")
             continue
         if _x:
             ids.append(_x)

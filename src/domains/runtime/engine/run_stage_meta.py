@@ -223,8 +223,8 @@ def atomic_write_json(path, data) -> str:
     except Exception:
         try:
             os.unlink(tmp)
-        except OSError:
-            pass
+        except OSError as _ue:
+            log.debug(f"stage meta: temp cleanup failed for {path}: {_ue}")
         raise
     return path
 
@@ -252,16 +252,17 @@ def _file_lock(path: str):
                 import fcntl
 
                 fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
-            except (ImportError, OSError):
-                pass  # Windows/受限文件系统：退化为进程内串行
+            except (ImportError, OSError) as _le:
+                log.debug(f"stage meta: flock(LOCK_EX) unavailable, "
+                          f"process-local serialization only: {_le}")
             yield
         finally:
             try:
                 import fcntl
 
                 fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-            except (ImportError, OSError):
-                pass
+            except (ImportError, OSError) as _ue:
+                log.debug(f"stage meta: flock(LOCK_UN) failed: {_ue}")
             handle.close()
 
 

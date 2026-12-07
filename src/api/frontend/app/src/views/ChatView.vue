@@ -584,13 +584,7 @@ const DEFAULTS = {
   send: '发送',
   upload_image: '上传图片',
   video_tooltip: '上传视频（≤50MB）',
-  file_tooltip: '上传文件（.xlsx/.csv/.txt/.md/.json，单个≤5MB）',
   remove_image: '移除图片',
-  remove_file: '移除文件',
-  file_max_reached: '最多 {max} 个文件',
-  file_max_exceeded: '最多 {max} 个文件，超出部分已忽略',
-  file_too_large: '文件过大（单个≤5MB）',
-  file_type_unsupported: '不支持的文件类型',
   engine_config_tip: '切换引擎',
   skill_config_tip: '选择技能',
   engine_label: '引擎',
@@ -1060,7 +1054,7 @@ function onFileSelect(ev) {
       }
       const reader = new FileReader()
       reader.onload = function (e) {
-        pendingFiles.value.push({ data: e.target.result, name: file.name || '文件' })
+        pendingFiles.value.push({ data: e.target.result, name: file.name || t('file_unnamed') })
         updateEditingGuard()
       }
       reader.readAsDataURL(file)
@@ -1437,7 +1431,7 @@ function doSend() {
   const hasMedia = imgs.length > 0 || !!vid || files.length > 0
   // Issue #3169：多选插件随会话上下文提交（plugins=选中插件名数组；后端 C2 能力清单注入生效）
   const submitBody = {
-    message: msg || (files.length ? '请帮我分析这些文件' : '请帮我分析这些图片'),
+    message: msg || t(files.length ? 'analyze_files_prompt' : 'analyze_images_prompt'),
     repo_key: repoKeyOf(),
     conversation_id: convId,
     image_data:

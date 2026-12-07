@@ -892,8 +892,8 @@ def _parse_xlsx_bytes(raw: bytes) -> str:
     finally:
         try:
             wb.close()
-        except Exception:
-            pass
+        except Exception as _ce:
+            log.debug(f"chat xlsx parse: workbook close failed: {_ce}")
     return "\n\n".join(parts)
 
 

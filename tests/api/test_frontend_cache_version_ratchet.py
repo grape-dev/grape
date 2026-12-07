@@ -23,7 +23,7 @@ FROZEN = {
         '.min.js': '1',
         'account-view.js': '74',
         'agent-view.js': '55',
-        'all-views.css': '178',
+        'all-views.css': '180',
         'api.js': '46',
         'app.css': '12',
         'app.js': '351',
@@ -31,7 +31,7 @@ FROZEN = {
         'auto-recovery.js': '2',
         'autopilot-view.js': '82',
         'browser-check.js': '1',
-        'chat-view.js': '71',
+        'chat-view.js': '72',
         'dashboard-view.js': '158',        'deeplink.js': '1',
         'echarts.min.js': '1',
         'event-view.js': '77',
@@ -58,7 +58,7 @@ FROZEN = {
         'pwd-blocklist.js': '3',
         'qrcode.min.js': '1',
         'repo-search.js': '1',
-        'repos-view.js': '77',
+        'repos-view.js': '78',
         'runtimes-view.js': '109',
         'sandbox-view.js': '17',
         'scene-market.js': '68',
@@ -174,7 +174,7 @@ def test_register_and_forgot_agree():
 # （版本, 指纹）对与上方 FROZEN（同一次提交）。
 
 # all-views.css 与其源的（页面版本, 内容指纹）配对登记
-ALL_VIEWS = ('178', '8cf08740fbc6c718')
+ALL_VIEWS = ('180', '62b8ee6ead90020f')
 # admin 三件：AdminView.vue（非 scoped，样式走 admin-view.css）+ 只被 admin chunk
 # 引用的 AdminChannels/AdminPlatforms（其 CSS 并入 admin-view.css，不进 all-views）
 ALL_VIEWS_EXCLUDED = {"AdminView.vue", "AdminChannels.vue", "AdminPlatforms.vue"}

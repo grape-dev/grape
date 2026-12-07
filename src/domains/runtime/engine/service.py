@@ -1423,8 +1423,8 @@ def _claim_capacity_gate(cursor, runtime_id: int) -> bool:
         try:
             from src.domains.runtime.engine import sandbox_capacity as _sc
             _sc.note_capacity_rejection(provider_id, runtime_id, detail)
-        except Exception:
-            pass
+        except Exception as _nr:
+            log.debug(f"claim capacity rejection note failed for {runtime_id}: {_nr}")
         _log_claim_reject_throttled(runtime_id, _reason, detail=f", {detail}")
     except Exception as _e:  # noqa: BLE001 - 计数/日志失败不影响「不认领」结论
         log.warning(f"claim capacity gate metric failed for runtime {runtime_id}: {_e}")

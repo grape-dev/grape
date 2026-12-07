@@ -710,8 +710,8 @@ def run_a2a_dispatch(repo_key: str, seq: int, agent_name: str, evt: dict,
             _evt_payload["potential_related_issues"] = _root_cause["related_issues"]
             try:
                 evt["payload"] = _evt_payload
-            except Exception:
-                pass
+            except Exception as _pe:
+                log.debug(f"a2a dispatch: attach related-issues payload failed: {_pe}")
     if allow_queue is None:
         # 请求级三态：显式 false 优先于 env=1；未传保持 None 交给 env（claimer 闸门）。
         from src.domains.runtime.engine.takeover_window import request_allow_queue
