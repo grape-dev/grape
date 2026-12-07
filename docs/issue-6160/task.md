@@ -8,4 +8,4 @@
 | 4 | 前端词条与分支 | `ReposView.vue` + `locales/{zh,en}/repos.json` | 已完成 |
 | 5 | 单测 | `tests/mgmt/test_issue_6160_rate_limit_copy.py`；同步 `test_issue_2126_host_diagnostics.py` 文案断言 | 已完成 |
 | 6 | 门禁 | pytest 相关用例 + `make lint` + `scripts/check-arch.py` | 已完成 |
-| 7 | 交付 | 原子提交 → push → PR → Issue 评论 → A2A QA | 进行中 |
+| 7 | 交付 | 原子提交 → push → PR #3119 → Issue 评论 → A2A QA | 已完成 |
