@@ -46,14 +46,6 @@ def test_writer_cannot_delete(svc):
     assert res["reason"] == "TIER_INSUFFICIENT"
 
 
-def test_deny_wins_over_allow(svc):
-    svc.add_deny("org:acme/repo:A", "repo.code.push")
-    res = svc.decide({"subject": "grape:1", "capability": "repo.code.push",
-                      "scope": "org:acme/repo:A", "credential": _cred()})
-    assert res["allow"] is False
-    assert res["reason"] == "EXPLICIT_DENY"
-
-
 def test_credential_scope_whitelist(svc):
     res = svc.decide({"subject": "grape:1", "capability": "repo.code.read",
                       "scope": "org:acme/repo:A",
@@ -148,23 +140,6 @@ def test_org_default_all_requires_known_repo(svc):
     known = svc.decide({"subject": "grape:2", "capability": "repo.code.read",
                         "scope": "org:acme/repo:B", "credential": _cred()})
     assert known["allow"] is True
-
-
-def test_platform_deny_covers_fifth_domain(svc):
-    svc.grant("grape:1", "platform-admin", "platform")
-    svc.add_deny("platform", "platform.config.write")
-    res = svc.decide({"subject": "grape:1", "capability": "platform.config.write",
-                      "scope": "platform", "credential": _cred()})
-    assert res["allow"] is False
-    assert res["reason"] == "EXPLICIT_DENY"
-
-
-def test_self_deny_is_not_bypassed(svc):
-    svc.add_deny("self", "self.credential.read")
-    res = svc.decide({"subject": "grape:1", "capability": "self.credential.read",
-                      "scope": "self", "credential": _cred()})
-    assert res["allow"] is False
-    assert res["reason"] == "EXPLICIT_DENY"
 
 
 def test_expired_binding_is_ignored(svc):

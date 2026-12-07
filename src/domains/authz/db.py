@@ -31,7 +31,7 @@ _lock = threading.RLock()
 _conn: Any = None
 _dialect = "sqlite"
 
-SCHEMA_VERSION = "202612070001"
+SCHEMA_VERSION = "202612070002"
 
 
 def target() -> str:
@@ -178,8 +178,17 @@ def _init_schema(conn: _Conn) -> None:
     conn.commit()
 
 
+def _drop_deny_rule(conn: _Conn) -> None:
+    """2026-12-07 决策：删除 deny 模型；紧急止损改用主体禁用。"""
+    conn.execute("DROP TABLE IF EXISTS grape_t_auth_deny_rule")
+    conn.commit()
+
+
 def _migrations() -> list[tuple[str, str, Callable[[_Conn], None]]]:
-    return [(SCHEMA_VERSION, "authz-init-9-tables", _init_schema)]
+    return [
+        ("202612070001", "authz-init-9-tables", _init_schema),
+        (SCHEMA_VERSION, "authz-drop-deny-rule", _drop_deny_rule),
+    ]
 
 
 def migrate(conn: _Conn) -> list[str]:

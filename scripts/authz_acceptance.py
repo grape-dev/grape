@@ -1,9 +1,9 @@
-"""authz 端到端验收脚本（stdlib；M4 在 ECS 上直接跑）。
+﻿"""authz 端到端验收脚本（stdlib；M4 在 ECS 上直接跑）。
 
-覆盖 18 端点里的主路径与拒绝路径，自建数据、不依赖既有绑定：
-  ① health ② 主体登记 ③ 建包+授权 ④ check allow ⑤ check deny
-  ⑥ deny 规则优先 ⑦ 撤销规则恢复 ⑧ 默认档 ⑨ effective ⑩ decisions
-  ⑪ 在用包不可删 ⑫ 撤权即时生效 ⑬ 批量判定 ⑭ 契约版本 503
+覆盖 16 端点里的主路径与拒绝路径，自建数据、不依赖既有绑定：
+  ① health ② 主体登记 ③ 建包+授权 ④ check allow ⑤ 越级拒绝
+  ⑥ 默认档 ⑦ effective ⑧ decisions
+  ⑨ 系统包不可删 ⑩ 撤权即时生效 ⑪ 批量判定 ⑫ 契约版本 503
 
 用法：
   python scripts/authz_acceptance.py [--base-url http://127.0.0.1:38085]
@@ -96,49 +96,36 @@ def main() -> int:
     res = decide("repo.code.read")
     check("④ check allow", res.get("allow") is True, f"reason={res.get('reason')}")
     res = decide("repo.code.delete")
-    check("⑤ check deny（越级）", res.get("allow") is False, f"reason={res.get('reason')}")
-
-    _, added = req("POST", "/v1/deny-rules", {
-        "op": "add", "scope_ref": REPO, "capability": "repo.code.read",
-    })
-    check("⑥ deny 规则登记", added.get("id") is True or bool(added.get("id")), str(added)[:60])
-    res = decide("repo.code.read")
-    check("   deny 优先", res.get("allow") is False and res.get("reason") == "EXPLICIT_DENY",
-          f"reason={res.get('reason')}")
-    deny_id = added.get("id") if isinstance(added, dict) else None
-    if deny_id:
-        req("POST", "/v1/deny-rules", {"op": "remove", "id": deny_id})
-    res = decide("repo.code.read")
-    check("⑦ 撤销 deny 恢复", res.get("allow") is True, f"reason={res.get('reason')}")
+    check("⑤ 越级拒绝", res.get("allow") is False, f"reason={res.get('reason')}")
 
     status, _ = req("PUT", "/v1/org-default", {"org_id": "acc", "mode": "none"})
     mode = req("GET", "/v1/org-default?org_id=acc")[1]
-    check("⑧ 默认档 none", status == 200 and isinstance(mode, dict) and mode.get("mode") == "none")
+    check("⑥ 默认档 none", status == 200 and isinstance(mode, dict) and mode.get("mode") == "none")
 
     status, eff = req("GET", f"/v1/effective?subject=grape:acc&capability=repo.code.read&scope={REPO}")
-    check("⑨ effective", status == 200 and isinstance(eff, dict) and eff.get("allow") is True,
+    check("⑦ effective", status == 200 and isinstance(eff, dict) and eff.get("allow") is True,
           str(eff)[:80])
 
     status, decisions = req("GET", f"/v1/decisions?scope={REPO}")
     items = decisions.get("items") if isinstance(decisions, dict) else []
-    check("⑩ decisions", status == 200 and bool(items), f"items={len(items or [])}")
+    check("⑧ decisions", status == 200 and bool(items), f"items={len(items or [])}")
 
     status, body = req("DELETE", "/v1/roles/repo-writer")
     code = body.get("error_code") if isinstance(body, dict) else ""
-    check("⑪ 系统包不可删", status == 400 and code == "BUNDLE_SYSTEM_READONLY", f"{status}/{code}")
+    check("⑨ 系统包不可删", status == 400 and code == "BUNDLE_SYSTEM_READONLY", f"{status}/{code}")
 
     req("POST", "/v1/bindings", {
         "op": "revoke", "subject": "grape:acc", "bundle": "repo-writer", "scope": REPO,
     })
     res = decide("repo.code.read")
-    check("⑫ 撤权即时生效", res.get("allow") is False, f"reason={res.get('reason')}")
+    check("⑩ 撤权即时生效", res.get("allow") is False, f"reason={res.get('reason')}")
 
     status, batch = req("POST", "/v1/check_batch", {"items": [
         {"subject": "grape:acc", "capability": "repo.code.read", "scope": REPO},
         {"subject": "grape:acc", "capability": "repo.code.push", "scope": REPO},
     ]})
     results = batch.get("results") if isinstance(batch, dict) else []
-    check("⑬ 批量判定", status == 200 and len(results or []) == 2, f"n={len(results or [])}")
+    check("⑪ 批量判定", status == 200 and len(results or []) == 2, f"n={len(results or [])}")
 
     status, _ = req("POST", "/v1/check", {
         "subject": "grape:acc", "capability": "repo.code.read", "scope": REPO,
@@ -158,7 +145,7 @@ def main() -> int:
         version_status = 200
     except urllib.error.HTTPError as exc:
         version_status = exc.code
-    check("⑭ 契约版本不认识 503", version_status == 503, f"status={version_status}")
+    check("⑫ 契约版本不认识 503", version_status == 503, f"status={version_status}")
 
     print("-" * 50)
     if FAILED:

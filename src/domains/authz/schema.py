@@ -91,17 +91,6 @@ DDL_STATEMENTS: list[str] = [
       CHECK (valid_until IS NULL OR valid_until >= valid_from)
     )
     """,
-    # 显式拒绝：五域生效，命中即短路
-    """
-    CREATE TABLE IF NOT EXISTS grape_t_auth_deny_rule (
-      id              VARCHAR(36)  NOT NULL,
-      scope_ref       VARCHAR(255) NOT NULL,
-      capability_code VARCHAR(128) NOT NULL,
-      subject_id      VARCHAR(36)  NOT NULL DEFAULT '',
-      reason          VARCHAR(255) NOT NULL DEFAULT '',
-      PRIMARY KEY (id)
-    )
-    """,
     # 组织仓库投影（真源在 grape 的 managed_repos，D25）
     """
     CREATE TABLE IF NOT EXISTS grape_t_auth_org_repo (
@@ -151,7 +140,6 @@ DDL_STATEMENTS: list[str] = [
 INDEX_STATEMENTS: list[str] = [
     "CREATE INDEX IF NOT EXISTS idx_auth_bind_subject ON grape_t_auth_binding (subject_id, status)",
     "CREATE INDEX IF NOT EXISTS idx_auth_bind_scope ON grape_t_auth_binding (scope_ref, status)",
-    "CREATE INDEX IF NOT EXISTS idx_auth_deny_scope ON grape_t_auth_deny_rule (scope_ref, capability_code)",
     "CREATE INDEX IF NOT EXISTS idx_auth_dl_subject ON grape_t_auth_decision_log (subject_id, ts)",
     "CREATE INDEX IF NOT EXISTS idx_auth_dl_scope ON grape_t_auth_decision_log (scope_ref, ts)",
     "CREATE INDEX IF NOT EXISTS idx_auth_dl_reason ON grape_t_auth_decision_log (reason, ts)",

@@ -68,18 +68,6 @@ def test_check_allows_writer(seeded):
     assert body["contract_version"]
 
 
-def test_deny_rule_overrides(seeded):
-    assert seeded.post("/v1/deny-rules", json={
-        "op": "add", "scope_ref": "org:acme/repo:A", "capability": "repo.code.push",
-    }).status_code == 200
-    body = seeded.post("/v1/check", json={
-        "subject": "grape:9", "capability": "repo.code.push",
-        "scope": "org:acme/repo:A", "credential": {"kind": "jwt", "tier": "write"},
-    }).json()
-    assert body["allow"] is False
-    assert body["reason"] == "EXPLICIT_DENY"
-
-
 def test_bundle_in_use_cannot_be_deleted(seeded):
     assert _put_bundle(seeded, "acc-inuse", ["repo.code.read"]).status_code == 200
     assert seeded.post("/v1/bindings", json={

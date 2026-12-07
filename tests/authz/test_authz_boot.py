@@ -1,4 +1,4 @@
-"""authz 第 5 进程 · 启动与库结构冒烟。"""
+﻿"""authz 第 5 进程 · 启动与库结构冒烟。"""
 
 import pytest
 from fastapi.testclient import TestClient
@@ -9,7 +9,6 @@ EXPECTED_TABLES = {
     "grape_t_auth_bundle_capability",
     "grape_t_auth_capability",
     "grape_t_auth_binding",
-    "grape_t_auth_deny_rule",
     "grape_t_auth_org_repo",
     "grape_t_auth_meta",
     "grape_t_auth_decision_log",
@@ -67,8 +66,8 @@ def test_migration_is_idempotent(auth_db):
     second = db.conn().execute(
         "SELECT COUNT(*) AS n FROM grape_t_auth_schema_migrations"
     ).fetchone()["n"]
-    assert first == 1
-    assert second == 1
+    assert first == 2
+    assert second == 2
 
 
 def test_subject_rejects_unknown_kind(auth_db):

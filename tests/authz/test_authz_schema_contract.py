@@ -1,4 +1,4 @@
-"""authz 库结构契约：关键列必须在，无效列必须不在。"""
+﻿"""authz 库结构契约：关键列必须在，无效列必须不在。"""
 
 import pytest
 
@@ -49,5 +49,5 @@ def test_table_set_is_ten(auth_db):
     names = {r[0] for r in auth_db.execute(
         "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'grape_t_auth_%'"
     ).fetchall()}
-    assert len(names) == 10
+    assert len(names) == 9
     assert "grape_t_auth_schema_migrations" in names

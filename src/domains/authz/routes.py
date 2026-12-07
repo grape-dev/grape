@@ -1,12 +1,11 @@
 """authz 域 · HTTP 路由（第 5 进程 :38085）。
 
-18 个端点：
+16 个端点：
 - 判定 2：check / check_batch（热路径）
 - 目录 2：capabilities / registry/sync
 - 主体 2：subjects / subjects/upsert
 - 包 3：roles GET / PUT / DELETE
 - 绑定 2：bindings GET / POST
-- 拒绝 2：deny-rules GET / POST
 - 默认档 2：org-default GET / PUT
 - 解释 2：effective / decisions
 - 运维 1：health（公开）
@@ -121,15 +120,6 @@ class BindingOp(BaseModel):
     exclusions: list[str] | None = None
     valid_until: float | None = None
     org_id: str = ""
-
-
-class DenyOp(BaseModel):
-    op: str                     # add | remove
-    id: str | None = None
-    scope_ref: str = ""
-    capability: str = ""
-    subject_id: str = ""
-    reason: str = ""
 
 
 class OrgDefault(BaseModel):
@@ -260,27 +250,6 @@ def bindings_op(req: BindingOp):
             req.subject, req.bundle, req.scope,
             exclusions=req.exclusions, org_id=req.org_id, valid_until=req.valid_until,
         ), "contract_version": CONTRACT_VERSION}
-
-    return _run(run)
-
-
-# ---------------------------------------------------------------- 拒绝
-
-@secure.get("/v1/deny-rules")
-def deny_rules(scope_ref: str = "", capability: str = ""):
-    return _run(lambda: {"items": service.list_deny_rules(scope_ref, capability),
-                         "contract_version": CONTRACT_VERSION})
-
-
-@secure.post("/v1/deny-rules")
-def deny_op(req: DenyOp):
-    def run():
-        if req.op == "remove":
-            if not req.id:
-                raise ValueError("DENY_ID_REQUIRED")
-            return {**service.remove_deny(req.id), "contract_version": CONTRACT_VERSION}
-        did = service.add_deny(req.scope_ref, req.capability, req.subject_id, req.reason)
-        return {"id": did, "contract_version": CONTRACT_VERSION}
 
     return _run(run)
 

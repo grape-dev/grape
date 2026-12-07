@@ -1,10 +1,10 @@
-"""authz 域 · 判定内核（模型 v2：授予 → deny → 三轴收窄 → 结论）。
+﻿"""authz 域 · 判定内核（模型 v3：授予并集 → 三轴收窄 → 结论）。
 
 对应 `permission-model-v2.md`：
 - 授予 = 绑定并集 ∪ 组织默认档 ∪ 系统授予；
-- deny 五域全覆盖，先于收窄；
+- 无 deny：错配靠改角色/撤销，紧急止损靠主体禁用（2026-12-07 决策）；
 - 收窄三轴：范围 → 档位（mutating）→ 凭据类型（requires_credential）；
-- 有效结果 = allow / deny + reason + matched；
+- 有效结果 = allow + reason + matched；
 - auth 不持有时间维度（凭据过期、任务终态归认证侧）。
 
 本模块只做数据与判定，不做 HTTP（见 routes.py）。
@@ -29,7 +29,8 @@ CAPABILITY_RETIRED = "CAPABILITY_RETIRED"
 SCOPE_INVALID = "SCOPE_INVALID"
 NOT_MEMBER = "NOT_MEMBER"
 SELF_SCOPE_DENIED = "SELF_SCOPE_DENIED"
-EXPLICIT_DENY = "EXPLICIT_DENY"
+
+
 REPO_BLOCKED = "REPO_BLOCKED"
 ORG_DEFAULT_NONE = "ORG_DEFAULT_NONE"
 TIER_INSUFFICIENT = "TIER_INSUFFICIENT"
@@ -47,7 +48,7 @@ REASON_LABELS_ZH: dict[str, str] = {
     SCOPE_INVALID: "作用域非法",
     NOT_MEMBER: "不是组织成员",
     SELF_SCOPE_DENIED: "只能操作本人",
-    EXPLICIT_DENY: "被显式拒绝",
+
     REPO_BLOCKED: "仓库已被阻断",
     ORG_DEFAULT_NONE: "组织默认档未授权",
     TIER_INSUFFICIENT: "权限档位不足",
@@ -405,20 +406,6 @@ def revoke(subject_ref: str, bundle_code: str, scope_ref: str, *, org_id: str = 
     return {"revoked": 1, "id": cur["id"]}
 
 
-def add_deny(scope_ref: str, capability_code: str, subject_id: str = "", reason: str = "") -> str:
-    if not get_capability(capability_code):
-        raise ValueError(f"UNKNOWN_CAPABILITY: {capability_code}")
-    did = _new_id()
-    c = db.conn()
-    c.execute(
-        "INSERT INTO grape_t_auth_deny_rule(id,scope_ref,capability_code,subject_id,reason)"
-        " VALUES(?,?,?,?,?)",
-        (did, scope_ref, capability_code, subject_id, reason),
-    )
-    c.commit()
-    return did
-
-
 def set_org_default(org_id: str, mode: str) -> None:
     if mode not in ("none", "selected", "all"):
         raise ValueError("ORG_DEFAULT_INVALID")
@@ -568,19 +555,6 @@ def narrow(caps: set[str], scope_ref: str, credential: dict) -> tuple[set[str], 
 
 # ------------------------------------------------------------------ 判定
 
-def _find_deny(subject_id: str, scope_ref: str, capability: str) -> dict | None:
-    rows = db.conn().execute(
-        "SELECT * FROM grape_t_auth_deny_rule WHERE capability_code=?"
-        " AND (subject_id='' OR subject_id=?)",
-        (capability, subject_id),
-    ).fetchall()
-    for row in rows:
-        ref = row["scope_ref"] or ""
-        if scope_ref == ref or scope_ref.startswith(ref.rstrip("/") + "/") or ref == "*":
-            return dict(row)
-    return None
-
-
 def decide(req: dict) -> dict:
     """判定链 0–6。req: subject / actor? / capability / scope / credential? / task_id?"""
     subject = get_subject(req.get("subject", ""))
@@ -607,9 +581,6 @@ def decide(req: dict) -> dict:
     if domain == "self":
         if subject["kind"] != "human" or (actor and actor["id"] != subject["id"]):
             return _d(False, SELF_SCOPE_DENIED)
-        hit = _find_deny(eff["id"], "self", cap["code"])
-        if hit:
-            return _d(False, EXPLICIT_DENY, f"deny_rule {hit['scope_ref']}")
         return _d(True, ALLOW, "self 域：本人 + human")
 
     parts = _parse_scope(scope_ref)
@@ -628,10 +599,6 @@ def decide(req: dict) -> dict:
 
     if blocked:
         return _d(False, REPO_BLOCKED, f"blocked：{scope_ref}")
-
-    hit = _find_deny(eff["id"], scope_ref, cap["code"])
-    if hit:
-        return _d(False, EXPLICIT_DENY, f"deny_rule {hit['scope_ref']}")
 
     if cap["code"] not in caps:
         # 只有「该 scope 一条绑定都没有 + 默认档 none」才归因到默认档；
@@ -864,25 +831,6 @@ def set_subject_status(external_ref: str, status: str) -> dict:
         "SELECT id FROM grape_t_auth_subject WHERE external_ref=?", (external_ref,)
     ).fetchone()
     return {"updated": 1 if row else 0, "id": row["id"] if row else ""}
-
-
-def list_deny_rules(scope_ref: str = "", capability: str = "") -> list[dict]:
-    sql = "SELECT * FROM grape_t_auth_deny_rule WHERE 1=1"
-    params: list[Any] = []
-    if scope_ref:
-        sql += " AND scope_ref=?"
-        params.append(scope_ref)
-    if capability:
-        sql += " AND capability_code=?"
-        params.append(capability)
-    return [dict(r) for r in db.conn().execute(sql, tuple(params)).fetchall()]
-
-
-def remove_deny(deny_id: str) -> dict:
-    c = db.conn()
-    c.execute("DELETE FROM grape_t_auth_deny_rule WHERE id=?", (deny_id,))
-    c.commit()
-    return {"deleted": 1}
 
 
 def list_decisions(scope: str = "", reason: str = "", since: float = 0.0,
