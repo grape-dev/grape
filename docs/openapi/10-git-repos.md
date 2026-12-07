@@ -326,9 +326,9 @@ grapecli git diff --repo Jason7602/hello
 >
 > | `error_code` | 含义 | 处置 |
 > |--------------|------|------|
-> | `CREDENTIAL_TYPE_UNSUPPORTED` | 上游凭据/通道类拒绝（如 GitCode APIG 网关 `CH.00000403 apig token has not permission`）——当前凭据类型不支持该端点 | 换用仓库维护者级凭据，不要重试或换用同类 token |
+> | `CREDENTIAL_TYPE_UNSUPPORTED` | 上游凭据/通道类拒绝（如 GitCode APIG 网关 `CH.00000403 apig token has not permission`）——当前凭据类型不支持该端点；凭据过期/无效类文案不归此码 | 换用仓库维护者级凭据，不要重试或换用同类 token |
 > | `REPO_WRITE_PERMISSION_REQUIRED` | 身份无仓库写权限（上游权限拒绝类）；`message` 尾部附可行动提示 | 由仓库维护者在仓库设置中创建/授权标签后重试；一次失败即转人工 |
-> | `TOKEN_PERMISSION_INSUFFICIENT` | 上游文案未命中上述两类时的回落值（分类永不比现状更差） | 同 `REPO_WRITE_PERMISSION_REQUIRED` 的人工核实路径 |
+> | `TOKEN_PERMISSION_INSUFFICIENT` | 上游文案未命中上述两类时的回落值（含凭据过期/无效类文案，与 401 同口径，不导向换凭据类型；分类永不比现状更差） | 同 `REPO_WRITE_PERMISSION_REQUIRED` 的人工核实路径 |
 >
 > **透传口径**：上游状态码（403）与 `detail.code` 恒原样透传；`detail.message` 以上游原文为主体
 > （不替换、不截断）。唯一例外是 `REPO_WRITE_PERMISSION_REQUIRED` 分支——在其上游原文**尾部追加**
@@ -442,7 +442,8 @@ provider 透传（GitHub/GitCode 字段一致，Issue #632 对齐 #577）。
 > `POST /labels` 同口径二分——`CREDENTIAL_TYPE_UNSUPPORTED`（上游凭据/通道类拒绝，如
 > `CH.00000403 apig token has not permission`）/ `REPO_WRITE_PERMISSION_REQUIRED`
 > （身份无仓库写权限，`message` 附「需维护者在仓库设置中创建/授权标签、一次失败即转人工」提示），
-> 文案未命中时回落 `TOKEN_PERMISSION_INSUFFICIENT`。不含 `labels` 的 PATCH（body/assignee/
+> 文案未命中时回落 `TOKEN_PERMISSION_INSUFFICIENT`（含凭据过期/无效类文案，与 401 同口径）。
+> 不含 `labels` 的 PATCH（body/assignee/
 > milestone_id/state）403 仍为 `TOKEN_PERMISSION_INSUFFICIENT`（#4351 契约不变）。
 
 ### POST /api/git-repo/{owner}/{repo}/issues/{number}/close

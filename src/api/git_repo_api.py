@@ -1502,9 +1502,10 @@ def _log_upstream_failure(method: str, provider: str, url: str, status_code: Any
 # 上游 APIG 网关对无 labels 写权限的会话直接吐裸 `CH.00000403 apig token has not permission`，
 # 与「凭据类型不支持该端点」与「身份无仓库写权限」两类原因混在一句里，agent 无法归因只能盲试。
 # 只在 labels 写路径二分原因码；非 labels 403 语义保持 `TOKEN_PERMISSION_INSUFFICIENT`（#4351 契约）。
-_LABELS_WRITE_CREDENTIAL_HINTS = ("apig", "token has not permission", "invalid token",
-                                  "token expired", "token is invalid", "token not exist",
+_LABELS_WRITE_CREDENTIAL_HINTS = ("apig token", "ch.00000403", "token has not permission",
                                   "no permission to use token")  # 凭据/通道类（APIG 网关文案）
+# 凭据过期/无效（`token expired` / `invalid token` / `token not exist`）不归入本码：正确处置是
+# 刷新凭据而非换凭据类型，故让它回落 `TOKEN_PERMISSION_INSUFFICIENT`（与 401 同口径）。
 _LABELS_WRITE_PERMISSION_HINTS = ("permission", "forbidden", "denied", "not allowed",
                                   "not authorized", "insufficient scope", "权限", "无权")  # 上游权限拒绝类
 _LABELS_WRITE_ACTION_HINT = (

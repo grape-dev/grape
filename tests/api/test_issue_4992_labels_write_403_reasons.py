@@ -142,7 +142,25 @@ def test_update_issue_with_labels_403_identity_denied_requires_repo_write_permis
 
 def test_labels_write_403_unclassified_message_falls_back(monkeypatch):
     """文案未命中任一新分类 → 回落既有原因码（分类永不比现状更差）。"""
-    _wire_failure(monkeypatch, "CH.00000403 upstream gateway rejected the request")
+    _wire_failure(monkeypatch, "upstream gateway rejected the request")
+    with pytest.raises(HTTPException) as ei:
+        gra.create_label("grape-dev", "grape", gra.LabelCreateBody(name="bug", color="d73a4a"),
+                         user=_USER, p=_P)
+    assert ei.value.detail["error_code"] == "TOKEN_PERMISSION_INSUFFICIENT"
+
+
+def test_labels_write_403_credential_expired_falls_back(monkeypatch):
+    """凭据过期/无效类文案不归 CREDENTIAL_TYPE_UNSUPPORTED（正确处置是刷新，不是换类型）。"""
+    _wire_failure(monkeypatch, "token expired, please refresh")
+    with pytest.raises(HTTPException) as ei:
+        gra.create_label("grape-dev", "grape", gra.LabelCreateBody(name="bug", color="d73a4a"),
+                         user=_USER, p=_P)
+    assert ei.value.detail["error_code"] == "TOKEN_PERMISSION_INSUFFICIENT"
+
+
+def test_labels_write_403_bare_apig_substring_not_credential_class(monkeypatch):
+    """裸 `apig` 子串不判凭据类（避免误伤任意含 apig 的 403 文案）。"""
+    _wire_failure(monkeypatch, "apig request rejected by policy")
     with pytest.raises(HTTPException) as ei:
         gra.create_label("grape-dev", "grape", gra.LabelCreateBody(name="bug", color="d73a4a"),
                          user=_USER, p=_P)
