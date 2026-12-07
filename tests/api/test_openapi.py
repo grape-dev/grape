@@ -590,6 +590,9 @@ EXPECTED_PUBLIC = {
     # —— 本批发版新增端点（PR #2372 载荷）——
     "gitrepo_issues_comments_get": ("get", "/api/git-repo/{owner}/{repo}/issues/{number}/comments/{comment_id}"),
     "repos_default_scene_set": ("put", "/api/repos/{owner}/{repo}/default-scene"),
+    # dev #6102/#6112：pulls auto-close 查询/设置（openapi 副本已含）
+    "repos_issue_closed_autoclose_get": ("get", "/api/repos/{owner}/{repo}/issue-closed-autoclose"),
+    "repos_issue_closed_autoclose_set": ("put", "/api/repos/{owner}/{repo}/issue-closed-autoclose"),
     "scenes_node_skill_set": ("patch", "/api/scenes/{scene_id}/nodes/{node_id}/skill"),
   # —— Issue #5461：场景节点插件配置 ——
     "scenes_plugins_for_agent": ("get", "/api/scenes/plugins/{agent_type}"),
