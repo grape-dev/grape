@@ -7179,18 +7179,7 @@ def _enqueue_pipeline_task(repo_key, seq, agent_type, backend, skill_name, evt,
     # Issue #6101：场景声明了与宿主仓分离的目标实现仓时，把目标仓并入 linked_repos
     # 并注入 GRAPE_TARGET_REPO*，direct / worker 同源（复用既有 worktree 初始化链路）。
     try:
-        _linked_repos = _read_scene_linked_repos(repo_key, issue_id)
-        # Issue #6101：resolve→augment→inject 收敛到单一 helper（与 webhook /
-        # direct_executor 同源），失败打 GRAPE_TARGET_REPO_DEGRADED 降级标记。
-        from src.domains.runtime.engine.target_repo_dispatch import (
-            augment_and_inject_target,
-        )
-        _target_res = augment_and_inject_target(
-            repo_key, issue_id, agent_type, env_extra, _linked_repos)
-        _linked_repos = _target_res.get("linked_repos") or _linked_repos
-        if _target_res.get("degraded"):
-            log.warning(f"Pipeline: target repo inject degraded repo={repo_key} "
-                        f"seq={seq}: {_target_res['degraded']}")
+        _linked_repos = _task_linked_repos(repo_key, issue_id, evt)
         if _linked_repos:
             env_extra["GRAPE_LINKED_REPOS"] = json.dumps(_linked_repos, ensure_ascii=False)
             # Issue #466: 关联仓 token 随 env 分发（worker 端本地无库，纯本地解析必为空）
@@ -7473,6 +7462,61 @@ def _read_scene_linked_repos(repo_key: str, issue_id: str = "") -> list:
         return []
 
 
+def _issue_implementation_repo(repo_key: str, issue_id: str = "") -> dict:
+    """读取 Issue carried_context 声明的实现仓库（Issue #4996）。"""
+    try:
+        if not repo_key or not issue_id:
+            return {}
+        import json as _json
+        from src.domains.runtime import public as _rt_public_impl
+        card = _rt_public_impl.read_one_any("issue_card_row", (repo_key, issue_id.lstrip("#")))
+        if not card or not card[10]:
+            return {}
+        carried = _json.loads(card[10])
+        if not isinstance(carried, dict):
+            return {}
+        rk = (carried.get("target_repo_key") or carried.get("target_repository")
+              or carried.get("implementation_repository") or "")
+        rk = str(rk or "").strip()
+        if not rk or "/" not in rk:
+            return {}
+        from src.kernel.repo_key import to_repo_key
+        return {"repo_key": to_repo_key(rk), "target": True,
+                "branch": str(carried.get("target_branch") or "")}
+    except Exception:
+        return {}
+
+
+def _task_linked_repos(repo_key: str, issue_id: str, evt: dict) -> list:
+    """任务授权仓库集合：场景 linked_repos + Issue 声明实现仓（Issue #4996）。"""
+    linked = list(_read_scene_linked_repos(repo_key, issue_id) or [])
+    implementation = _issue_implementation_repo(repo_key, issue_id)
+    if implementation:
+        linked.append(implementation)
+    carried_implementation = _issue_implementation_repo_from_evt(evt)
+    if carried_implementation:
+        linked = [item for item in linked
+                  if item.get("repo_key") != carried_implementation.get("repo_key")]
+        linked.append(carried_implementation)
+    return linked
+
+
+def _issue_implementation_repo_from_evt(evt: dict) -> dict:
+    """从 A2A carried_context 读取显式声明实现仓（Issue #4996）。"""
+    carried = ((evt or {}).get("carried_context")
+               or ((evt or {}).get("payload") or {}).get("carried_context") or {})
+    if not isinstance(carried, dict):
+        return {}
+    repo = (carried.get("target_repo_key") or carried.get("target_repository")
+            or carried.get("implementation_repository") or "")
+    repo = str(repo or "").strip()
+    if not repo or "/" not in repo:
+        return {}
+    from src.kernel.repo_key import to_repo_key
+    return {"repo_key": to_repo_key(repo), "target": True,
+            "branch": str(carried.get("target_branch") or "")}
+
+
 def build_task_env(repo_key: str, agent_type: str, issue_id: str, runtime_id: int = 0,
                    account: str = "", issue_number: str = "", pr_number: str = "",
                    scene_id_override: str = "", suppress_account_alerts: bool = False,
@@ -7540,7 +7584,7 @@ def build_task_env(repo_key: str, agent_type: str, issue_id: str, runtime_id: in
     _inject_scene_env(env, repo_key, issue_id, agent_type,
                       scene_id_override=scene_id_override)
     try:
-        _linked = _read_scene_linked_repos(repo_key, issue_id)
+        _linked = _task_linked_repos(repo_key, issue_id, {})
         if _linked:
             env["GRAPE_LINKED_REPOS"] = _json.dumps(_linked, ensure_ascii=False)
             # Issue #466: 关联仓 token 随 env 分发（worker 端本地无库，纯本地解析必为空）

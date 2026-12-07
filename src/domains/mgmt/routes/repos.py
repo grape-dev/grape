@@ -5190,6 +5190,39 @@ def _strip_provider_prefix(owner: str) -> str:
     return s
 
 
+def _issue_implementation_repo_key(user: dict) -> str:
+    """Issue 声明的实现仓库（Issue #4996），失败返回空且不放宽授权。"""
+    try:
+        session_key = str(user.get("session_key") or "").strip()
+        if session_key.startswith("takeover:"):
+            session_key = session_key[len("takeover:"):]
+        if not session_key:
+            return ""
+        from src.domains.runtime import public as _rt_public
+        row = _rt_public.task_issue_repo(session_key)
+        if not row:
+            return ""
+        issue_id = str(row[0] or "")
+        repo_key = str(row[1] or "")
+        card = _rt_public.read_one_any("issue_card_row", (repo_key, issue_id.lstrip("#")))
+        if not card or not card[10]:
+            return ""
+        import json as _json
+        carried = _json.loads(card[10])
+        if not isinstance(carried, dict):
+            return ""
+        repo = (carried.get("target_repo_key") or carried.get("target_repository")
+                or carried.get("implementation_repository") or "")
+        repo = str(repo or "").strip()
+        if not repo or "/" not in repo:
+            return ""
+        from src.kernel.repo_key import to_repo_key
+        return to_repo_key(repo)
+    except Exception as e:
+        log.debug(f"issue implementation repo resolve skipped: {e}")
+        return ""
+
+
 def _session_scene_linked_repo_keys(user: dict) -> frozenset:
     """会话任务绑定场景的关联仓库 repo_key 集合（Issue #4393）。
 
@@ -5423,17 +5456,26 @@ def _repo_platform_token(owner: str, repo: str, user: dict, provider: str = "git
     from src.kernel.scene_policy import Scene as _Scene, decide as _decide_scene
 
     _target_rk = _trk(f"{provider}:{_strip_provider_prefix(owner)}/{repo}")
-    # Issue #4393：换券授权 = 本仓 ∪ 会话任务绑定场景的 linked_repos
+    # Issue #4393/#4996：换券授权 = 本仓 ∪ 场景 linked_repos ∪ Issue 声明实现仓
     # （takeover 分支上面已做仓级严格校验，这里只对 worker 会话生效）。
-    _linked_repo_keys = (frozenset() if user.get("auth_type") == "takeover"
-                         else _session_scene_linked_repo_keys(user))
+    _linked_repo_keys: set = set()
+    _implementation_repo = ""
+    if user.get("auth_type") != "takeover":
+        _linked_repo_keys = set(_session_scene_linked_repo_keys(user))
+        _implementation_repo = _issue_implementation_repo_key(user)
+        if _implementation_repo:
+            _linked_repo_keys.add(_implementation_repo)
+    _session_repo_key = str(user.get("repo_key") or "").strip()
     _scope = _decide_scene(_Scene.GIT_CREDENTIAL, user.get("repo_key") or "", _target_rk,
-                           target_provider=provider, linked_repos=_linked_repo_keys)
+                           target_provider=provider, linked_repos=sorted(_linked_repo_keys))
     if not _scope.ok:
-        from src.kernel.config import request_id_var
+        _authorized_scope = "linked_repos" if _linked_repo_keys else "repo_bound"
         raise HTTPException(status_code=403, detail={
             "code": 403, "error_code": _scope.code,
-            "request_id": request_id_var.get(),
+            "target_repo_key": _target_rk,
+            "session_repo_key": _session_repo_key,
+            "authorized_scope": _authorized_scope,
+            "missing": list(_scope.missing or ()),
             "message": f"无权使用该仓库的 git 凭据（{_scope.message}）"})
     _start = time.monotonic()
 
@@ -5639,15 +5681,17 @@ def _repo_platform_token(owner: str, repo: str, user: dict, provider: str = "git
         # Issue #4393：关联仓库在场景白名单内但未托管凭据——区分于「作用域不匹配」。
         raise HTTPException(status_code=424, detail={
             "code": "CREDENTIAL_NOT_CONFIGURED",
-            "message": (f"{_provider_display(provider)} 关联仓库未托管 git 凭据（{rk} "
-                        "在场景关联范围内，但无 bot、归属者或会话用户凭据），请先在平台托管该仓库凭据"),
+            "message": (f"{_provider_display(provider)} 授权仓库未托管 git 凭据（{rk} "
+                        "在任务授权范围内，但无 bot、归属者或会话用户凭据），请先在平台托管该仓库凭据"),
         })
     raise HTTPException(status_code=424, detail={
         "code": "CREDENTIAL_NOT_CONFIGURED",
         # Issue #4351 复审：`error_code` 与 /api/git-repo 的 424 同值 —— 两个 424 端点
         # 的「同一个码」落在这个字段上（既有 `code` 断言保持不变）。
         "error_code": "CREDENTIAL_NOT_CONFIGURED",
-        "message": f"{_provider_display(provider)} 该仓库未配置任何可用凭据（无 bot，也无归属者/会话用户凭据）",
+        "message": (f"{_provider_display(provider)} 该仓库未配置任何可用凭据（无 bot，也无归属者/会话用户凭据）"
+                    if not _scope.cross_repo else
+                    f"{_provider_display(provider)} 授权仓库未托管 git 凭据（{rk} 在任务授权范围内）"),
     })
 
 

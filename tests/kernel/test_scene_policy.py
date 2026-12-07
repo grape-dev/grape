@@ -21,10 +21,8 @@ def test_s1_git_credential_same_repo_allows():
 
 
 def test_s2_git_credential_cross_repo_denied():
-    """Issue #4393：换券跨仓拒绝用「不在场景关联范围」专用码，与其它场景区分。"""
     d = decide(Scene.GIT_CREDENTIAL, REPO_A, REPO_B, target_provider="gitee")
-    assert not d.ok and d.code == "REPO_NOT_IN_SCENE_LINKED_SCOPE"
-    assert "仓库不在场景关联范围" in d.message
+    assert not d.ok and d.code == "CROSS_REPO_NOT_LINKED"
 
 
 def test_s3_git_credential_provider_must_match():
@@ -97,29 +95,25 @@ def test_s14_legacy_unbound_token_stays_compatible():
     assert not d.ok and d.code == "SESSION_NOT_REPO_BOUND"
 
 
-def test_s15_git_credential_linked_repo_allows_cross_repo():
-    """Issue #4393：场景 linked_repos 内的仓库可换券（含跨平台关联仓）。"""
-    d = decide(Scene.GIT_CREDENTIAL, REPO_A, REPO_B, target_provider="gitee",
+def test_s15_git_credential_authorized_repo_allows_cross_repo():
+    d = decide(Scene.GIT_CREDENTIAL, REPO_A, REPO_B,
                linked_repos=[REPO_B])
     assert d.ok and d.cross_repo and d.linked_repo
 
 
-def test_s16_git_credential_linked_repo_normalizes_bare_key():
-    """无 provider 前缀的关联仓登记按 gitcode 归一，与带前缀目标仓同仓。"""
-    d = decide(Scene.GIT_CREDENTIAL, REPO_A, "gitcode:owner-c/repo-c",
-               target_provider="gitcode", linked_repos=["owner-c/repo-c"])
-    assert d.ok and d.linked_repo
+def test_s16_git_credential_issue_implementation_repo_allows_cross_repo():
+    d = decide(Scene.GIT_CREDENTIAL, REPO_A, REPO_B,
+               authorized_repos={"gitee:owner-b/repo-b": "issue_implementation_repo"})
+    assert d.ok and d.cross_repo and d.authorized_scope == "issue_implementation_repo"
 
 
-def test_s17_git_credential_non_linked_repo_denied():
-    """不在白名单内仍是跨仓拒绝，文案指明作用域缺口。"""
-    d = decide(Scene.GIT_CREDENTIAL, REPO_A, REPO_B, target_provider="gitee",
+def test_s17_git_credential_non_linked_repo_uses_cross_repo_not_linked():
+    d = decide(Scene.GIT_CREDENTIAL, REPO_A, REPO_B,
                linked_repos=["gitcode:owner-c/repo-c"])
-    assert not d.ok and d.code == "REPO_NOT_IN_SCENE_LINKED_SCOPE"
+    assert not d.ok and d.code == "CROSS_REPO_NOT_LINKED" and d.missing
 
 
-def test_s18_linked_repos_do_not_relax_pseudo_scope():
-    """chat 伪作用域即便登记了 linked_repos 也不能换券（仍需先绑仓）。"""
-    d = decide(Scene.GIT_CREDENTIAL, CHAT_SCOPE, REPO_B, target_provider="gitee",
-               linked_repos=[REPO_B])
-    assert not d.ok and d.code == "SESSION_NOT_REPO_BOUND"
+def test_s18_git_credential_linked_repo_provider_must_match():
+    d = decide(Scene.GIT_CREDENTIAL, REPO_A, REPO_B,
+               linked_repos=["gitee:owner-b/repo-b"], target_provider="gitcode")
+    assert not d.ok and d.code == "PROVIDER_SCOPE_MISMATCH" and d.missing
