@@ -70,6 +70,9 @@ def push_tip_ttl_seconds() -> float:
 # 清扫过期键，超过容量上限（默认 4096，``GRAPE_PR_CACHE_MAX_ENTRIES`` 可调）按
 # LRU 淘汰最久未读的键。读路径未命中/过期返回空（fail-open 语义不变，功能正确
 # 性不依赖缓存）。
+# 值待定案：<undecided: 需要单进程常驻内存预算与缓存键基数峰值测量>（登记于
+# docs/issue-5204/pending-values.md；与仓内既有 4096 档位一致（6045/6048
+# pending-values 同值条目），暂作临时工作值）。
 _DEFAULT_CACHE_MAX_ENTRIES = 4096
 
 

@@ -16,3 +16,11 @@
   （push_tip_ttl_bench.py，P95 3.08ms）。正常路径滞后秒级以内，300s 余量
   >10×；事件流 2 条 stale 样本为「head 冻结 >2h」病态（值级陈旧，由
   pr_resync 权威 tip 覆写治理，非 TTL 窗口问题）。维持 300。
+
+- `_DEFAULT_CACHE_MAX_ENTRIES = 4096`（`src/domains/runtime/vcs/pr_resync.py:73`，
+  定义处，env `GRAPE_PR_CACHE_MAX_ENTRIES` 可覆盖）：
+  `<undecided: 需要单进程常驻内存预算与缓存键基数峰值测量>`——与仓内既有
+  4096 档位一致（6045/6048 pending-values 有同值条目），暂作临时工作值。
+  来源：MR !3108 架构守护 3.0 第 6 轮复审 C-1（B2，CS4-22 引入的 LRU 容量上限）。
+  定案所需证据：单进程常驻内存预算（每键开销 × 容量上限）+ 生产缓存键基数峰值
+  测量；定案后本条改为定案记录，代码注释同步移除 `<undecided: …>` 占位。
