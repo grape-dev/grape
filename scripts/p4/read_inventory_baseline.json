@@ -820,7 +820,7 @@
     },
     {
       "file": "src/domains/runtime/engine/plugin_state.py",
-      "line": 153,
+      "line": 165,
       "func": "_read_registry_plugins",
       "host": "runtime",
       "status": "bare",
@@ -833,7 +833,7 @@
     },
     {
       "file": "src/domains/runtime/engine/plugin_state.py",
-      "line": 184,
+      "line": 196,
       "func": "_read_disabled_plugin_names",
       "host": "runtime",
       "status": "bare",
@@ -846,7 +846,7 @@
     },
     {
       "file": "src/domains/runtime/engine/plugin_state.py",
-      "line": 207,
+      "line": 219,
       "func": "_hidden_plugin_names",
       "host": "runtime",
       "status": "bare",

@@ -23,12 +23,14 @@ import re
 
 from src.domains.mgmt.plugin_market import source_fetch
 from src.domains.mgmt.plugin_market.compat import (
+    A1_MAX_COMMANDS,
     A1_MCP_ENGINES,
     HTTPS_ENDPOINT_RE,
     PluginGenerationError,
     derive_market_manifest,
     network_host,
     normalize_plugin_name,
+    normalize_version,
     project_a1_manifest,
     source_error,
 )
@@ -136,10 +138,14 @@ def convert_mcp_to_plugin(
             ))
 
     plugin_name = normalize_plugin_name(name)
-    tool_names = list(discovered or []) or [plugin_name]
+    # CS5-01（PR #3058 双轨第 1 轮）：version 先归一化再进双清单（避免 manifest 留
+    # 原始 "1.2" 而 plugin.json 派生时归一为 0.0.1 的分叉）；工具名按 A1 契约
+    # maxItems=128 截断（超限时以截断后的清单为准，双清单同源）。
+    _version = normalize_version(version)
+    tool_names = (list(discovered or []) or [plugin_name])[:A1_MAX_COMMANDS]
     manifest = build_manifest(
         name=plugin_name,
-        version=str(version or "0.0.1"),
+        version=_version,
         display_name=display_name or name or plugin_name,
         description=description or f"MCP Server 插件（{url}）",
         author=author,
@@ -172,12 +178,27 @@ def convert_mcp_to_plugin(
         },
         warnings=warnings,
     )
-    # B1 由 A1 机械派生复核（双清单一致性自检：entry/capabilities 同源）
+    # B1 由 A1 机械派生复核（双清单一致性自检：entry/version/capabilities 同源）
     derived = derive_market_manifest(plugin_json)
     if derived.get("entry") != manifest.get("entry"):
         raise PluginGenerationError([source_error(
             "mcp.entry_mismatch",
             f"MCP 插件 entry 与 A1 派生口径不一致: {manifest.get('entry')} vs {derived.get('entry')}",
+            "报告该问题（生成器双清单一致性缺陷），勿手工改清单绕过 L0",
+        )])
+    if str(derived.get("version") or "") != str(manifest.get("version") or ""):
+        raise PluginGenerationError([source_error(
+            "mcp.version_mismatch",
+            f"MCP 插件 version 与 A1 派生口径不一致: {manifest.get('version')} vs {derived.get('version')}",
+            "报告该问题（生成器双清单一致性缺陷），勿手工改清单绕过 L0",
+        )])
+    _tools_declared = len((manifest.get("capabilities") or {}).get("tools") or [])
+    _tools_derived = len((derived.get("capabilities") or {}).get("tools") or [])
+    if _tools_declared != _tools_derived:
+        raise PluginGenerationError([source_error(
+            "mcp.tools_mismatch",
+            f"MCP 插件 capabilities.tools 数量与 A1 派生口径不一致: "
+            f"{_tools_declared} vs {_tools_derived}",
             "报告该问题（生成器双清单一致性缺陷），勿手工改清单绕过 L0",
         )])
     return package

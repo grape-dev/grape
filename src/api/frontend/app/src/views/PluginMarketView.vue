@@ -1091,7 +1091,8 @@ function loadCategories() {
     .then(function (d) {
       categories.value = d.categories || []
     })
-    .catch(function () {})
+    // CS3-01（PR #3058 双轨）：分类加载失败必须可观测（区分「无分类」与「加载失败」）
+    .catch(function (e) { console.warn('plugin categories load failed', e) })
 }
 
 // 列表契约：GET /api/plugins（q/category_id/sort/page/page_size/scope/repo）

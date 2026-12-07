@@ -21,6 +21,11 @@ TABLE = "grape_t_plugin_registry"
 TMP_TABLE = "grape_t_plugin_registry_scope_tmp"
 BAK_TABLE = "grape_t_plugin_registry_scope_bak"
 
+# CS2-01/CS2-04（PR #3058 双轨第 1 轮）：迁移号单一真源常量——所有失败/post_check
+# 文案从注册号常量插值，避免运维按错号重试/排查（实际注册号 202612040006，
+# 登记在 src/api/db_setup.py 的 register_migration；001/002 已被 dev 占用）。
+MIGRATION_VERSION = "202612040006"
+
 COLUMNS = (
     ("scope", "VARCHAR(16) NOT NULL DEFAULT 'org'"),
     ("owner_id", "VARCHAR(191) NOT NULL DEFAULT ''"),
@@ -103,10 +108,10 @@ def _unique_key_expects(c, expected: tuple[str, ...]) -> bool:
 
 
 def _table_rows(c, table: str) -> int:
-    try:
-        return c.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
-    except Exception:
-        return 0
+    # CS3-02（PR #3058 双轨第 1 轮）：守恒闸的两侧 COUNT 异常必须上抛（执行器
+    # 约定「抛错=不盖章」）——吞成 return 0 会在 DB 不稳时读到 0==0 的假守恒，
+    # 恰在最需要校验的时刻把坏交换盖章。
+    return c.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
 
 
 def _assert_owner_base_table(c) -> None:
@@ -144,33 +149,33 @@ def add_plugin_registry_scope(conn=None) -> None:
         if ds._table_present(c, TMP_TABLE):
             if not ds._destructive_ddl(c, f"DROP TABLE IF EXISTS {TMP_TABLE}",
                                        kind_hint="cleanup"):
-                raise RuntimeError("202612040006 被 cleanup 门槛拦截（不盖章）")
+                raise RuntimeError(f"{MIGRATION_VERSION} 被 cleanup 门槛拦截（不盖章）")
         c.execute(_REBUILD_DDL)
         c.execute(_COPY_SQL)
         n_old = _table_rows(c, TABLE)
         n_new = _table_rows(c, TMP_TABLE)
         if n_old != n_new:
             raise RuntimeError(
-                f"202612040006 搬数不守恒 old={n_old} new={n_new}（不盖章，下次重试）")
+                f"{MIGRATION_VERSION} 搬数不守恒 old={n_old} new={n_new}（不盖章，下次重试）")
         target.commit()
         # ── 交换 ──
         if ds._mysql_backend():
             if not ds._destructive_ddl(
                     c, f"RENAME TABLE {TABLE} TO {BAK_TABLE}, {TMP_TABLE} TO {TABLE}",
                     kind_hint="cleanup"):
-                raise RuntimeError("202612040006 被 cleanup 门槛拦截（不盖章）")
+                raise RuntimeError(f"{MIGRATION_VERSION} 被 cleanup 门槛拦截（不盖章）")
         else:
             for src, dst in ((TABLE, BAK_TABLE), (TMP_TABLE, TABLE)):
                 if not ds._destructive_ddl(
                         c, f"ALTER TABLE {src} RENAME TO {dst}", kind_hint="cleanup"):
-                    raise RuntimeError("202612040006 被 cleanup 门槛拦截（不盖章）")
+                    raise RuntimeError(f"{MIGRATION_VERSION} 被 cleanup 门槛拦截（不盖章）")
                 if ds._table_present(c, src) or not ds._table_present(c, dst):
                     raise RuntimeError(
-                        f"202612040006 交换未生效：{src} → {dst}（半交换态，不盖章）")
+                        f"{MIGRATION_VERSION} 交换未生效：{src} → {dst}（半交换态，不盖章）")
         target.commit()
         if not _unique_key_expects(c, ("name", "scope", "owner_id")):
             raise RuntimeError(
-                f"202612040006 交换后唯一键仍非 (name,scope,owner_id)："
+                f"{MIGRATION_VERSION} 交换后唯一键仍非 (name,scope,owner_id)："
                 f"{_unique_key_columns(c)}（不盖章，下次重试）")
         try:
             if not ds._destructive_ddl(c, f"DROP TABLE {BAK_TABLE}", kind_hint="cleanup"):
@@ -178,7 +183,7 @@ def add_plugin_registry_scope(conn=None) -> None:
             target.commit()
         except Exception as e:  # noqa: BLE001 - 备份保留不阻塞主结论
             from src.kernel.config import log
-            log.warning(f"202612040006: 备份表 {BAK_TABLE} 未删除（数据安全）: {e}")
+            log.warning(f"{MIGRATION_VERSION}: 备份表 {BAK_TABLE} 未删除（数据安全）: {e}")
 
 
 def verify_plugin_registry_scope(conn=None) -> None:
@@ -191,10 +196,10 @@ def verify_plugin_registry_scope(conn=None) -> None:
     missing = [col for col, _ddl in COLUMNS if col not in _columns_of(c)]
     if missing:
         raise RuntimeError(
-            f"202612040006 post_check 未收敛：{TABLE} 缺列 {missing}（不盖章，下次启动重试）")
+            f"{MIGRATION_VERSION} post_check 未收敛：{TABLE} 缺列 {missing}（不盖章，下次启动重试）")
     if not _unique_key_expects(c, ("name", "scope", "owner_id")):
         raise RuntimeError(
-            f"202612040006 post_check 未收敛：{TABLE} 唯一键非 (name,scope,owner_id) "
+            f"{MIGRATION_VERSION} post_check 未收敛：{TABLE} 唯一键非 (name,scope,owner_id) "
             f"（实际 {_unique_key_columns(c)}，不盖章）")
 
 
