@@ -4015,7 +4015,8 @@ def _provider_branch_tip(owner: str, repo: str, ref: str, token: str, p: str):
         if e.status_code == 404:
             return {"exists": False, "sha": "", "source": "branches"}
         return None
-    except Exception:  # noqa: BLE001
+    except Exception as e:  # noqa: BLE001 - fail-open，但留痕避免静默降级（MR 3108 CS3-02）
+        log.warning(f"branch tip lookup degraded {owner}/{repo}@{ref}: {e!r}")
         return None
     if isinstance(branches, list):
         for b in branches:
@@ -4112,7 +4113,10 @@ def _pull_compare(owner: str, repo: str, ctx: dict, token: str, p: str):
     try:
         cmp = _vcs_req(p, "GET",
                        _vcs_url(owner, repo, f"/compare/{base}...{head}", None, p), token)
-    except Exception:  # noqa: BLE001 - compare 不可用时保留 provider 结果 + 告警
+    except Exception as e:  # noqa: BLE001 - compare 不可用时保留 provider 结果 + 告警
+        _num = str(ctx.get("number") or "").strip()
+        log.warning(f"pull compare degraded {owner}/{repo}#{_num} "
+                    f"({base}...{head}): {e!r}")
         return None
     return cmp if isinstance(cmp, dict) else None
 
