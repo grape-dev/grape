@@ -342,5 +342,18 @@
   "engine_priority_high": "高",
   "engine_priority_mid": "中",
   "engine_priority_low": "低",
-  "engine_priority_hint": "仅实例绑定生效：池内更高优先级引擎可接取时，本机不接该任务；未配置按最低档处理。"
+  "engine_priority_hint": "仅实例绑定生效：池内更高优先级引擎可接取时，本机不接该任务；未配置按最低档处理。",
+  "custom_config_hint": "若该场景含有自定义配置，运行前请先补齐对应配置项。用户设置支持配置全局华为云 AK/SK，",
+  "custom_config_hint_entry": "去通用设置 / 仓库凭据",
+  "custom_config_hint_tail": "；如果已经配置，可以无需在这里填写 AK/SK。",
+  "ai_detect_config": "配置项智能识别",
+  "ai_detect_busy": "识别中…",
+  "ai_detect_none": "未识别到需要新增的配置项",
+  "ai_detect_done": "已新增 %s 个配置项",
+  "ai_detect_exists": "已存在同名配置项，无需重复添加",
+  "prev_page": "上一页",
+  "next_page": "下一页",
+  "please_fill": "请填入：",
+  "value_suffix": "的值",
+  "config_value": "配置值"
 }

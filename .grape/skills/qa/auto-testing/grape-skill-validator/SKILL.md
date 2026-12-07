@@ -77,25 +77,6 @@ skill 创建流水线的 **qa 环节**（grape-skill-dev：vod → issue → cod
 - 所有 Issue/PR 评论 body 必须以 `[QA Agent]` 开头
 - 引用用户原文：`> {用户评论}\n\n[QA Agent] {回复}`
 
-## 非 skill 产物降级分支（Issue #6104）
-
-被审对象不是 skill 产物（纯文档 / 普通代码 PR）时，本技能不再强行走 A–S 合规清单与
-`scripts/run-checks.sh` 门禁：
-
-- **触发条件**（任一）：Spec/A2A context 明确 `platform_skill=false`；或被检仓库 /
-  PR 不含 skill 产物且仓库无 `scripts/run-checks.sh`。
-- **降级动作**：Step 3.5 机器门禁跳过（不执行不存在的脚本，杜绝 rc=127 中断），改用
-  PR diff 审查清单逐文件审查；Step 2 的 A–S 中仅与 skill 结构强相关的项标注
-  `N/A（非 skill 产物降级）`，通用工程项（安全、证据、命令一致性）照常检查。
-- **留痕（必做）**：结论中记录等效机器验证口径，至少列出实际执行的验证项（例：
-  Markdown 链接/锚点检查、`make lint`、构建、按仓库现状的相关测试）；无任何可执行
-  门禁时显式写「无可用机器门禁，仅 diff 审查 + 文档链接校验」，不得静默跳过。
-- **不降级**：`platform_skill=true` 或存在 skill 产物 → 仍按 A–S 全量检查。
-
-> 派发侧已优先按被审对象类型分流（非技能类绑定通用 PR-review 技能）；本分支是
-> 既有绑定 / 场景未升级时的自愈兜底。判据与降级口径见 `references/validator-runbook.md`
-> Step 3.5 与 qa-runbook「QA 复审技能分流」。
-
 ## 处理流程
 
 > ⚠️ **先读 `references/validator-runbook.md`**：按走查表逐步骤执行（Step 0 前置 → 1 读上下文+skill_path → 2 读 skill 文件 → 3 按清单验证 → 4 交叉验证 → 5 输出报告+评论 → 6 A2A 分流 → 7 收尾）。每个步骤的任意命令 runbook 已给出，**照抄执行，不要 `grape --help` / `grape commands` 逐条探索**。

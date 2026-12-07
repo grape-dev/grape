@@ -17586,6 +17586,153 @@
         "x-token-scope": "dual"
       }
     },
+    "/api/scenes/{scene_id}/custom-env/detect": {
+      "post": {
+        "tags": [
+          "scenes"
+        ],
+        "summary": "Detect custom env vars from bound skills",
+        "description": "AI-assisted detection: read each node's SKILL.md, recall candidate variables by rules, then let the platform LLM decide which ones a user must fill in scene custom config. Returns [{name, fill, placeholder, scope, skill}]. Read-only; result cached by skill content hash.",
+        "operationId": "scenes_custom_env_detect",
+        "parameters": [
+          {
+            "name": "scene_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Scene Id"
+            }
+          },
+          {
+            "name": "repo",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Repo"
+            }
+          },
+          {
+            "name": "lang",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "提示语言：zh | en",
+              "default": "zh",
+              "title": "Lang"
+            },
+            "description": "提示语言：zh | en"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/scenes/{scene_id}/custom-env/detect/jobs/{job_id}": {
+      "get": {
+        "tags": [
+          "scenes"
+        ],
+        "summary": "Poll a custom-env detection job",
+        "description": "Returns {status: running|done|error, items?, skipped?, count?, trace?, error?}. Jobs expire after 10 minutes; ownership is re-checked per request.",
+        "operationId": "scenes_custom_env_detect_job",
+        "parameters": [
+          {
+            "name": "scene_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Scene Id"
+            }
+          },
+          {
+            "name": "job_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Job Id"
+            }
+          },
+          {
+            "name": "repo",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Repo"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
     "/api/scenes/{scene_id}": {
       "get": {
         "tags": [
@@ -25848,6 +25995,59 @@
         ],
         "summary": "Retry organization provisioning",
         "operationId": "orgs_provision_retry",
+        "parameters": [
+          {
+            "name": "org_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Org Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "user_only"
+      }
+    },
+    "/api/orgs/{org_id}/provision/upgrade": {
+      "post": {
+        "tags": [
+          "orgs"
+        ],
+        "summary": "Upgrade a legacy organization to a full organization hub",
+        "description": "一键升级历史组织：补组织仓库、组织场景、分支与分析自动化。\n\n仅 owner/admin 可调用；不删除组织、成员、关联仓库或历史数据。\n建仓/托管仍走既有 provisioning，失败可从 provision_error 继续重试。",
+        "operationId": "orgs_provision_upgrade",
         "parameters": [
           {
             "name": "org_id",
@@ -38766,85 +38966,6 @@
         },
         "type": "object",
         "title": "ProgressBody"
-      },
-      "FeedbackBody": {
-        "properties": {
-          "seq": {
-            "type": "integer",
-            "title": "Seq"
-          },
-          "feedback_type": {
-            "type": "string",
-            "title": "Feedback Type",
-            "default": "create_issue"
-          },
-          "comment": {
-            "type": "string",
-            "title": "Comment",
-            "default": ""
-          }
-        },
-        "type": "object",
-        "required": [
-          "seq"
-        ],
-        "title": "FeedbackBody"
-      },
-      "ConfigBody": {
-        "properties": {
-          "sandbox_mode": {
-            "type": "string",
-            "title": "Sandbox Mode",
-            "default": "required"
-          },
-          "degrade_policy": {
-            "type": "string",
-            "title": "Degrade Policy",
-            "default": "compatible"
-          }
-        },
-        "type": "object",
-        "title": "ConfigBody",
-        "description": "沙箱配置 body。"
-      },
-      "WhitelistBody": {
-        "properties": {
-          "backend_name": {
-            "type": "string",
-            "title": "Backend Name"
-          },
-          "domain": {
-            "type": "string",
-            "title": "Domain"
-          },
-          "method": {
-            "type": "string",
-            "title": "Method"
-          },
-          "path_prefix": {
-            "type": "string",
-            "title": "Path Prefix",
-            "default": "*"
-          },
-          "scheme": {
-            "type": "string",
-            "title": "Scheme",
-            "default": "https"
-          },
-          "port": {
-            "type": "integer",
-            "title": "Port",
-            "default": 443
-          }
-        },
-        "type": "object",
-        "required": [
-          "backend_name",
-          "domain",
-          "method"
-        ],
-        "title": "WhitelistBody",
-        "description": "五维白名单规则 body。"
       }
     },
     "securitySchemes": {
@@ -38866,9 +38987,7 @@
   },
   "x-changelog": {
     "version": "2.3.1b1",
-    "added": [
-      "/api/repos/{owner}/{repo}/issue-closed-autoclose"
-    ],
+    "added": [],
     "removed": [],
     "deprecated": [
       "/api/dashboard/efficiency"
@@ -38948,7 +39067,7 @@
     ],
     "breaking_version": "2.3.1b1"
   },
-  "x-endpoint-count": 422,
+  "x-endpoint-count": 425,
   "x-groups": [
     "a2a",
     "agents",
@@ -38987,11 +39106,6 @@
     "track",
     "version"
   ],
-  "x-source-commit": "70a2d8bd07",
-  "x-generated-at": "2026-12-06T16:30:14.609360+00:00",
-  "tags": [],
-  "x-contract-missing-groups": [],
-  "x-contract-missing-operations": 0,
-  "x-contract-complete": false,
-  "x-contract-degraded-reason": "OpenAPI contract degraded: endpoint_count=422 (baseline exact=421, baseline groups=36). Refusing to serve a contract that deviates from the baseline (see contracts/openapi_baseline.json and contracts/required_operations.json). For intentional changes, re-baseline: python scripts/regenerate_openapi.py --update-baseline --reason '<contract change note>'"
+  "x-source-commit": "6f9025b6f6",
+  "x-generated-at": "2026-12-07T02:44:03.722993+00:00"
 }

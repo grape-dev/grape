@@ -126,6 +126,11 @@ def run_analysis(org_id: str, body: RunAnalysisBody,
                  user: dict = Depends(require_no_session_token)):
     org = _require_team_org(org_id)
     _require_admin(user["id"], org_id)
+    from src.domains.mgmt.org_provision import org_hub_capabilities
+
+    if org_hub_capabilities(org).get("upgrade_required"):
+        raise _error(409, "ORG_HUB_MISSING",
+                     "Organization has not been upgraded; provision its organization repository first")
     mode = (body.mode or "all").strip().lower()
     if mode == "single":
         if not body.repo_key:

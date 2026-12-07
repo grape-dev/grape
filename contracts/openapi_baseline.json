@@ -1,7 +1,7 @@
 {
   "contract_version": "2.3.1b1",
-  "endpoint_count": 421,
-  "min_endpoint_count": 378,
+  "endpoint_count": 425,
+  "min_endpoint_count": 382,
   "groups": [
     "a2a",
     "agents",
@@ -40,6 +40,6 @@
     "track",
     "version"
   ],
-  "change_reason": "issue #6022/#6031/#6032: pulls files 响应统一为 {files,_pagination} 信封（结构变更，测试线 2.3.1b1）；本次重定基为消息整改 rebase 后重盖章（footer=生成时 HEAD），端点集合与语义均不变（421）",
-  "source_commit": "446942cd47"
+  "change_reason": "post-merge artifact refresh at 6f9025b6",
+  "source_commit": "6f9025b6f6"
 }

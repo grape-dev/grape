@@ -26,6 +26,9 @@
             <div class="org__name">
               {{ org.name || '' }}
               <span v-if="org.is_personal" class="org__badge">{{ t('badge_personal') }}</span>
+              <span v-else-if="org.org_mode === 'legacy'" class="org__badge org__badge--legacy">{{
+                t('badge_legacy')
+              }}</span>
             </div>
             <div class="org__meta">
               {{ org.slug || '' }} · {{ org.member_count || 0 }} {{ t('members') }}
@@ -53,6 +56,9 @@
               <div class="org__dname">
                 {{ detail.name || '' }}
                 <span v-if="detail.is_personal" class="org__badge">{{ t('badge_personal') }}</span>
+                <span v-else-if="detail.org_mode === 'legacy'" class="org__badge org__badge--legacy">{{
+                  t('badge_legacy')
+                }}</span>
               </div>
               <div class="org__meta">{{ detail.slug || '' }}</div>
             </div>
@@ -68,6 +74,22 @@
               {{ t('detail.worker_limit') }}: {{ detail.max_workers || 10 }}
             </template>
           </div>
+          <div v-if="detail.org_mode === 'legacy' && !detail.is_personal" class="org-upgrade">
+            <div class="org-upgrade__copy">
+              <strong>{{ t('detail.upgrade_title') }}</strong>
+              <p>{{ t('detail.upgrade_hint') }}</p>
+              <p v-if="upgradeOrgError" class="org-upgrade__err">{{ upgradeOrgError }}</p>
+            </div>
+            <AGButton
+              v-if="canUpgradeOrg"
+              size="sm"
+              :disabled="upgradingOrg"
+              @click="upgradeOrg"
+            >
+              {{ upgradingOrg ? t('detail.upgrade_running') : t('detail.upgrade_button') }}
+            </AGButton>
+            <span v-else class="org__meta">{{ t('detail.upgrade_admin_hint') }}</span>
+          </div>
         </AGCard>
 
         <!-- 仓库地图 + 关联仓库：一个卡片内完成查看能力、进入工作台、跳转平台仓库 -->
@@ -80,15 +102,32 @@
               >
             </h3>
             <div class="org__mhead-actions">
-              <AGButton size="sm" variant="plain" @click="openRepoMapSummary">
+              <AGButton
+                size="sm"
+                variant="plain"
+                :disabled="!canUseOrgHub"
+                @click="openRepoMapSummary"
+              >
                 {{ t('detail.repo_map_summary_view') }}
               </AGButton>
-              <AGButton size="sm" variant="plain" :disabled="mapRunning" @click="analyzeAllMap">
+              <AGButton
+                v-if="canUseOrgHub"
+                size="sm"
+                variant="plain"
+                :disabled="mapRunning"
+                @click="analyzeAllMap"
+              >
                 {{ mapRunning ? t('detail.repo_map_analyzing') : t('detail.repo_map_generate') }}
+              </AGButton>
+              <AGButton v-else-if="canUpgradeOrg" size="sm" :disabled="upgradingOrg" @click="upgradeOrg">
+                {{ upgradingOrg ? t('detail.upgrade_running') : t('detail.upgrade_button') }}
               </AGButton>
             </div>
           </div>
           <p class="org-repo-map__hint">{{ t('detail.repo_map_subtitle') }}</p>
+          <p v-if="!canUseOrgHub" class="org-repo-map__hint org-repo-map__hint--legacy">
+            {{ t('detail.upgrade_map_hint') }}
+          </p>
           <div v-if="!repos.length" class="org__hint">{{ t('detail.repos_empty') }}</div>
           <template v-else>
             <!-- 组织仓库：编排/镜像用，不参与地图分析 -->
@@ -168,7 +207,7 @@
                     >
                     <span class="org-repo__meta">{{ repo.full_name || repo.repo_key }}</span>
                     <span class="org-repo-map__branch" @click.stop>
-                      <template v-if="canManageRepos">
+                      <template v-if="canManageRepos && canUseOrgHub">
                         <AGLazySelect
                           :model-value="repo.analysis_branch || ''"
                           :options="bindableBranchList(repo)"
@@ -240,6 +279,7 @@
                       {{ t('detail.repo_map_view') }}
                     </AGButton>
                     <AGButton
+                      v-if="canUseOrgHub"
                       size="sm"
                       variant="plain"
                       :disabled="mapRunning"
@@ -929,6 +969,19 @@ const linkedBranchUpdating = ref({})
 const linkedBranchError = ref({})
 const linkedBranchTruncated = ref({})
 const mapBusy = ref(false)
+const upgradingOrg = ref(false)
+const upgradeOrgError = ref('')
+// 历史组织没有组织中枢：分析/下派入口必须先升级，不能用普通分析按钮硬试。
+const canUseOrgHub = computed(() => {
+  // 滚动升级兼容：旧后端不返回 capabilities 时保持原有入口，不要把分析入口误隐藏。
+  if (!detail.value || !detail.value.capabilities) return true
+  return !!detail.value.capabilities.org_pipeline
+})
+const canUpgradeOrg = computed(
+  () =>
+    !!(detail.value && detail.value.upgrade_required && !detail.value.is_personal) &&
+    (detail.value.role === 'owner' || detail.value.role === 'admin')
+)
 // 只要还有任一仓库在排队/分析中，所有「分析」按钮都必须置灰
 // （后端 run 接口本身也是全局串行的，前端不能只在当前点击后短暂禁用）。
 const mapRunning = computed(
@@ -1486,6 +1539,47 @@ function _waitProvision(orgId, cb) {
   tick()
 }
 
+function _upgradeErrText(msg) {
+  if (msg) return t('detail.upgrade_failed', { msg: msg })
+  return t('detail.upgrade_failed_fallback')
+}
+
+function upgradeOrg() {
+  if (!detailId.value || upgradingOrg.value) return
+  if (!canUpgradeOrg.value) {
+    G.app.showToast(t('detail.upgrade_admin_hint'))
+    return
+  }
+  upgradingOrg.value = true
+  upgradeOrgError.value = ''
+  G.API.post('/orgs/' + detailId.value + '/provision/upgrade')
+    .then(function (p) {
+      var st = String((p && p.provision_status) || '')
+      if (st === 'failed') {
+        upgradeOrgError.value = _upgradeErrText(p.provision_error)
+        G.app.showToast(upgradeOrgError.value)
+        upgradingOrg.value = false
+        return
+      }
+      G.app.showToast(t('detail.upgrade_started'))
+      _waitProvision(detailId.value, function (res) {
+        upgradingOrg.value = false
+        if (String((res && res.provision_status) || '') === 'failed') {
+          upgradeOrgError.value = _upgradeErrText(res.provision_error)
+          G.app.showToast(upgradeOrgError.value)
+          return
+        }
+        G.app.showToast(t('detail.upgrade_success'))
+        loadDetail(detailId.value)
+      })
+    })
+    .catch(function (e) {
+      upgradingOrg.value = false
+      upgradeOrgError.value = _upgradeErrText((e && e.message) || String(e))
+      G.app.showToast(upgradeOrgError.value)
+    })
+}
+
 function loadDetail(id) {
   _stopMapPoll()
   _stopProvisionPoll()
@@ -1575,6 +1669,10 @@ function summaryResponsibilityText(item) {
   return parts.join('；')
 }
 let _mapPollTimer = null
+// 关联仓库后的自动分析有 10s 去抖；轮询必须覆盖去抖窗口，不能 4s 没看到
+// queued/analyzing 就停止。AI 分析可能持续数分钟，也不能在 60s 硬停。
+const MAP_POLL_GRACE_MS = 15000
+const MAP_POLL_MAX_MS = 30 * 60 * 1000
 function _stopMapPoll() {
   if (_mapPollTimer) {
     clearInterval(_mapPollTimer)
@@ -1919,13 +2017,15 @@ function _startMapPoll() {
         return st === 'analyzing' || st === 'queued'
       })
       var elapsed = Date.now() - started
-      if (!pending && elapsed > 4000) {
+      if (!pending && elapsed > MAP_POLL_GRACE_MS) {
         _stopMapPoll()
         mapBusy.value = false
       }
-      if (elapsed > 60000) {
+      if (elapsed > MAP_POLL_MAX_MS) {
+        // 超长尾只停止轮询，不在仍有 pending 时错误地解除按钮禁用；
+        // 用户刷新后仍会按后端真实状态继续置灰/轮询。
         _stopMapPoll()
-        mapBusy.value = false
+        if (!pending) mapBusy.value = false
       }
     })
   }, 2000)
@@ -2016,6 +2116,10 @@ function ensureRepoMapSynced() {
 }
 
 function openRepoMapSummary() {
+  if (!canUseOrgHub.value) {
+    upgradeOrg()
+    return
+  }
   if (!detailId.value) return
   ensureRepoMapSynced()
     .then(function () {
@@ -2926,6 +3030,34 @@ if (props.initialCreate && !props.initialDetailId) {
   color: var(--c-accent);
   font-weight: 600;
 }
+.org__badge--legacy {
+  background: color-mix(in srgb, var(--c-warning, #b26b00) 14%, transparent);
+  color: var(--c-warning, #b26b00);
+}
+.org-upgrade {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s-3);
+  margin-top: var(--s-3);
+  padding: var(--s-3);
+  border: 1px solid color-mix(in srgb, var(--c-warning, #b26b00) 30%, var(--c-border));
+  border-radius: var(--r-2, 6px);
+  background: color-mix(in srgb, var(--c-warning, #b26b00) 7%, var(--c-bg-elevated));
+}
+.org-upgrade__copy {
+  min-width: 0;
+}
+.org-upgrade__copy p {
+  margin: 4px 0 0;
+  font-size: var(--f-caption);
+  color: var(--c-text-2);
+  line-height: 1.45;
+}
+.org-upgrade__err {
+  color: var(--c-danger, #c62828) !important;
+  word-break: break-word;
+}
 
 /* ── 仓库地图 ── */
 .org-repo-map__hint {
@@ -2933,6 +3065,10 @@ if (props.initialCreate && !props.initialDetailId) {
   font-size: var(--f-caption);
   color: var(--c-text-3);
   line-height: 1.45;
+}
+.org-repo-map__hint--legacy {
+  color: var(--c-warning, #b26b00);
+  font-weight: 500;
 }
 .org-repo-map {
   display: flex;

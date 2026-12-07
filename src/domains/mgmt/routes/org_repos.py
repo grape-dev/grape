@@ -49,6 +49,33 @@ def _schedule_repo_map_analysis(org_id: str, repo_key: str, actor_id: str | int 
     不再按单仓拆任务：10s 去抖窗口把一次批量绑定的多个仓库合并成一次
     mode=all 分析，AI 一次拿到全部关联仓库，逐个分析并回传。
     """
+    # legacy 组织没有组织仓库/场景，先不排队分析；升级后再由用户触发。
+    try:
+        from src.domains.mgmt.org_provision import org_hub_capabilities
+        from src.domains.mgmt.user.org_db import get_org
+
+        _org = get_org(org_id)
+        _caps = org_hub_capabilities(_org) if _org else {}
+        if _caps.get("capability_probe_errors"):
+            # QA #3007（CS3-02）：探测失败不等于 legacy——显式告警后照常排队，
+            # 由分析接口自己判 409，避免把完整组织的分析静默吞掉。
+            log.warning(f"org repo map capability probe degraded org={org_id}: "
+                        f"{_caps.get('capability_probe_errors')}")
+        elif not _org or _caps.get("upgrade_required"):
+            return
+    except Exception as exc:  # noqa: BLE001 - 能力探测失败不阻断绑定
+        log.warning(f"org repo map capability check failed org={org_id}: {exc}")
+        return
+
+    # 立即把 AI 台账写成 queued，再进入 10s 去抖。自动分析不是同步完成，
+    # 前端若在去抖窗口内只看到旧的 ready，会误以为“没在分析”而停止轮询。
+    try:
+        from src.domains.mgmt.org_repo_map import mark_ai_status
+
+        mark_ai_status(org_id, repo_key, "queued", triggered_by="link")
+    except Exception as exc:  # noqa: BLE001 - 状态写入失败不阻断绑定
+        log.warning(f"org repo map mark queued failed org={org_id} repo={repo_key}: {exc}")
+
     def _run():
         try:
             from src.domains.mgmt import org_analysis
@@ -61,6 +88,16 @@ def _schedule_repo_map_analysis(org_id: str, repo_key: str, actor_id: str | int 
             from src.kernel.config import log
 
             log.warning(f"org repo map auto-analyze failed org={org_id} repo={repo_key}: {exc}")
+            try:
+                from src.domains.mgmt.org_repo_map import mark_ai_status
+
+                mark_ai_status(
+                    org_id, repo_key, "failed",
+                    error=f"auto analyze schedule failed: {exc}"[:500],
+                    triggered_by="link")
+            except Exception as exc2:  # noqa: BLE001 - 台账写失败不能静默（QA #3007 CS3-01）
+                log.warning(f"org repo map failed-status write failed "
+                            f"org={org_id} repo={repo_key}: {exc2}")
 
     threading.Thread(
         target=_run, name=f"org-repo-map-{org_id}-{repo_key}", daemon=True,
@@ -664,8 +701,13 @@ def list_org_repo_map(org_id: str, user: dict = Depends(require_org_api_user)):
 @router.post("/{org_id}/repo-map/analyze", operation_id="org_repo_map_analyze_all",
              summary="Analyze all organization repositories")
 def analyze_org_repo_map(org_id: str, user: dict = Depends(require_no_session_token)):
-    _require_team_org(org_id)
+    org = _require_team_org(org_id)
     _require_admin(user["id"], org_id)
+    from src.domains.mgmt.org_provision import org_hub_capabilities
+
+    if org_hub_capabilities(org).get("upgrade_required"):
+        raise _error(409, "ORG_HUB_MISSING",
+                     "Organization has not been upgraded; provision its organization repository first")
     from src.domains.mgmt.org_repo_map import analyze_all
 
     result = analyze_all(org_id, actor_id=str(user["id"]))
@@ -735,8 +777,13 @@ def get_org_repo_map(org_id: str, repo_key: str, user: dict = Depends(require_or
              summary="Analyze one organization repository")
 def analyze_one_org_repo_map(org_id: str, repo_key: str,
                              user: dict = Depends(require_no_session_token)):
-    _require_team_org(org_id)
+    org = _require_team_org(org_id)
     _require_admin(user["id"], org_id)
+    from src.domains.mgmt.org_provision import org_hub_capabilities
+
+    if org_hub_capabilities(org).get("upgrade_required"):
+        raise _error(409, "ORG_HUB_MISSING",
+                     "Organization has not been upgraded; provision its organization repository first")
     from src.domains.mgmt.org_repo_map import analyze_repo
 
     try:
