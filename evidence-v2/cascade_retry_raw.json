@@ -1,0 +1,151 @@
+{
+  "meta": {
+    "rounds_per_group": 20,
+    "groups": [
+      [
+        3,
+        0.05,
+        0.5,
+        0.25
+      ],
+      [
+        3,
+        0.05,
+        0.5,
+        0.5
+      ],
+      [
+        4,
+        0.05,
+        0.5,
+        0.5
+      ],
+      [
+        5,
+        0.05,
+        1.0,
+        0.5
+      ],
+      [
+        3,
+        0.1,
+        1.0,
+        0.5
+      ]
+    ],
+    "threads": [
+      8,
+      16,
+      32
+    ],
+    "env": "local sqlite, busy_timeout=0, barrier-synchronized same-phase",
+    "db_path_policy": "tempfile.gettempdir() default; override via --db"
+  },
+  "no_retry_conflict": {
+    "8": {
+      "conflict_rate": 0.8812,
+      "conflicted_sum": 141,
+      "total_threads": 8,
+      "rounds": 20
+    },
+    "16": {
+      "conflict_rate": 0.9406,
+      "conflicted_sum": 301,
+      "total_threads": 16,
+      "rounds": 20
+    },
+    "32": {
+      "conflict_rate": 0.9703,
+      "conflicted_sum": 621,
+      "total_threads": 32,
+      "rounds": 20
+    }
+  },
+  "grid": {
+    "3/0.05/0.5/0.25": {
+      "8": {
+        "fail_rate": 0.0875,
+        "fails_sum": 14,
+        "rounds": 20
+      },
+      "16": {
+        "fail_rate": 0.3312,
+        "fails_sum": 106,
+        "rounds": 20
+      },
+      "32": {
+        "fail_rate": 0.5375,
+        "fails_sum": 344,
+        "rounds": 20
+      }
+    },
+    "3/0.05/0.5/0.5": {
+      "8": {
+        "fail_rate": 0.025,
+        "fails_sum": 4,
+        "rounds": 20
+      },
+      "16": {
+        "fail_rate": 0.1406,
+        "fails_sum": 45,
+        "rounds": 20
+      },
+      "32": {
+        "fail_rate": 0.3484,
+        "fails_sum": 223,
+        "rounds": 20
+      }
+    },
+    "4/0.05/0.5/0.5": {
+      "8": {
+        "fail_rate": 0.0,
+        "fails_sum": 0,
+        "rounds": 20
+      },
+      "16": {
+        "fail_rate": 0.0031,
+        "fails_sum": 1,
+        "rounds": 20
+      },
+      "32": {
+        "fail_rate": 0.0734,
+        "fails_sum": 47,
+        "rounds": 20
+      }
+    },
+    "5/0.05/1.0/0.5": {
+      "8": {
+        "fail_rate": 0.0,
+        "fails_sum": 0,
+        "rounds": 20
+      },
+      "16": {
+        "fail_rate": 0.0,
+        "fails_sum": 0,
+        "rounds": 20
+      },
+      "32": {
+        "fail_rate": 0.0016,
+        "fails_sum": 1,
+        "rounds": 20
+      }
+    },
+    "3/0.1/1.0/0.5": {
+      "8": {
+        "fail_rate": 0.0125,
+        "fails_sum": 2,
+        "rounds": 20
+      },
+      "16": {
+        "fail_rate": 0.05,
+        "fails_sum": 16,
+        "rounds": 20
+      },
+      "32": {
+        "fail_rate": 0.1641,
+        "fails_sum": 105,
+        "rounds": 20
+      }
+    }
+  }
+}

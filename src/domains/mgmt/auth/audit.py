@@ -68,6 +68,7 @@ EVENT_TYPES = frozenset({
     "credential_decrypt_failed",    # 渠道表凭据密文解密失败（Issue #3054 P1-3：密钥事故显式化，detail 只记 provider/field/column/kid/error，不落密文与明文）
     "scene_secret_reveal",          # 场景自定义变量密钥明文按需取回（Issue #885：二次确认后当次返回，detail 含 scene_id/repo_key/name，不落明文）
     "scene_pin",                    # 场景置顶/取消置顶（Issue #1735：仓库共享状态变更留痕，detail 含 scene_id/repo_key/pinned）
+    "scene_linked_repos_set",       # 场景关联仓库集合变更（MR !3108 架构复审 C-2：create/update/advanced-options 三条写入路径统一留痕，detail 含 scene_id/repo_key/action/linked 数量与键摘要）
     "scene_skill_user_binding",     # 场景节点显式绑定 user 档技能（QA C3/#4041：全仓共享场景写入个人技能留痕，detail 含 scene_id/repo_key/node_tag/skill/skill_id/owner/operator，不落明文口令）
     "webhook.rebuild",              # 托管/修复路径删旧重建 hook 或重建失败（Issue #5374 C3：detail 记 repo_key/provider/hook_id/action/reason，不落密钥值）
     "webhook.stale_clear",          # 路径 A 残留验签密钥清理（同 detail 形状，action=secret_cleared/secret_clear_failed）
@@ -90,6 +91,7 @@ EVENT_TYPES = frozenset({
     "org_content_sync_failed",      # ready 后异步组织内容/地图同步最终失败（QA #3101 C3）
     "issue_pipeline_advanced",      # 流水线确定性推进（manual/patrol；detail 含任务/from/to/seq，不落正文）
     "issue_pipeline_triggered_from_created",  # 挂单首次触发入链（Issue #3621 / #3913 C3：created→vod 留痕；detail 含 repo_key/issue_id/issue_number/from_stage/to_stage/actor/seq）
+    "branch_guard_degraded_push",   # pre-push 分支守卫依赖故障受控降级放行（Issue #4963；detail 含 repo_key/head_branch/port/reason_code/fault_class/safety_precondition，不含凭据）
     # Issue #2112：组织需求跨仓下派（6 类事件，未登记会走 Unknown 分支丢弃）
     "dispatch_created",             # 下派批次创建
     "target_created",               # 单目标子 Issue 创建成功

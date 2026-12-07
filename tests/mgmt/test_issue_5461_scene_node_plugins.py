@@ -15,6 +15,7 @@ ROOT = os.path.join(os.path.dirname(__file__), "..", "..")
 os.environ.setdefault("DEVOPS_DB_PATH", os.path.join(ROOT, "data", "test_sessions.db"))
 
 from src.kernel.session_manager import db, db_lock            # noqa: E402
+from src.api.deps import require_org_member                  # noqa: E402
 from src.api.db_setup import init_database                    # noqa: E402
 
 _REPO = "gitcode:org/plugin-5461"
@@ -220,11 +221,15 @@ def _http_client(monkeypatch):
     """TestClient + 依赖覆盖；隔离引擎校验，聚焦请求体→模型→落库边界。"""
     from fastapi.testclient import TestClient
     from src.api.main import app
-    from src.api.deps import require_no_session_token
+    from src.api.deps import require_no_session_token, require_org_member
     from src.domains.mgmt.routes import scenes
 
-    user = {"id": int(_USER), "username": "u5461", "auth_type": "jwt"}
+    user = {"id": int(_USER), "username": "u5461", "auth_type": "jwt",
+            "org_id": ""}
     app.dependency_overrides[require_no_session_token] = lambda: dict(user)
+    # MR 3108 union: dev-side #3943 upgraded create/update_scene auth to
+    # require_org_member; override it too so the http paths stay auth-isolated.
+    app.dependency_overrides[require_org_member] = lambda: dict(user)
     monkeypatch.setattr(scenes, "_resolve_repo_key", lambda repo: _REPO)
     monkeypatch.setattr(scenes, "_validate_scene_engine_ids", lambda *a, **k: None)
     monkeypatch.setattr(scenes, "_validate_scene_pool_capability", lambda *a, **k: None)
@@ -261,6 +266,7 @@ def test_create_scene_over_http_persists_plugin_confirmation(monkeypatch):
         assert node["plugin_user_confirmed"] == ["p5461-user"]
     finally:
         app.dependency_overrides.pop(dep, None)
+        app.dependency_overrides.pop(require_org_member, None)
 
 
 def test_update_scene_over_http_persists_plugin_confirmation(monkeypatch):
@@ -292,6 +298,7 @@ def test_update_scene_over_http_persists_plugin_confirmation(monkeypatch):
         assert node["plugin_user_confirmed"] == ["p5461-user"]
     finally:
         app.dependency_overrides.pop(dep, None)
+        app.dependency_overrides.pop(require_org_member, None)
 
 
 def test_strip_personal_plugins_merges_existing_pending():

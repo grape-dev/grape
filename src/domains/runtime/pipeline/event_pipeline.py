@@ -3694,6 +3694,15 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
                 event_type = evt["type"]
         except Exception as _promo_e:  # noqa: BLE001 - 补判失败必须放行，保持原事件类型
             log.warning(f"Pipeline: status_changed promote check failed: {_promo_e}")
+    # Issue #5204：push 到达即记录被推送分支的权威 tip。provider 的 MR 记录可能在
+    # 同名 head 分支删除重建/force-push 后仍冻结旧 head.sha；记录 push tip 后，
+    # 后续 `pulls get` / `pulls files` 在 provider 分支查询滞后时优先采用该 tip 重解析。
+    if event_type == "push":
+        try:
+            from src.domains.runtime.vcs.pr_resync import note_push_event
+            note_push_event(repo_key, evt.get("payload") or {})
+        except Exception as _push_e:  # noqa: BLE001 - 记录失败不阻断 push 事件处理
+            log.warning(f"Pipeline: record push tip failed repo={repo_key}: {_push_e}")
 
     # Issue #3375：note_hook_pr 事件构建期预取 PR 作用域（PR 号 + 本次 diff 文件清单），
     # 供 prompt 输出作用域声明；fail-open，取不到不影响事件处理。
@@ -6875,7 +6884,7 @@ def _enqueue_pipeline_task(repo_key, seq, agent_type, backend, skill_name, evt,
             _ev_gate = _evaluate_skill_scope(
                 skill_name, repo_key, skill_id=int(skill_id or 0),
                 node_tag=agent_type or "", scene_id=_gate_scene or "",
-                scene_scope=_gate_scope)
+                scene_scope=_gate_scope, operator_id=user_id or "")
             if _ev_gate.get("source") == "no_scene":
                 # 决策可观测（事件中心/日志可按 decision=no_scene 与 skill_resolve_failed 区分）
                 log.info(
@@ -9298,7 +9307,8 @@ def _gate_scene_context(repo_key: str, evt: dict,
 
 def _evaluate_skill_scope(skill_name: str, repo_key: str, skill_id: int = 0,
                           node_tag: str = "", scene_id: str = "",
-                          scene_scope: str | None = "repo") -> dict:
+                          scene_scope: str | None = "repo",
+                          operator_id: str | int = "") -> dict:
     """派发门禁统一 scope 判定（Issue #1758）：直接调用单一判官。
 
     ``scene_scope`` 默认 ``"repo"``（既有调用口径不变）；**仅**派发侧确认 Issue
@@ -9308,7 +9318,8 @@ def _evaluate_skill_scope(skill_name: str, repo_key: str, skill_id: int = 0,
     from src.api.scene_skill_scope import evaluate
     return evaluate({"skill": skill_name, "skill_id": skill_id,
                      "tag": node_tag or "", "id": node_tag or ""},
-                    repo_key, scene_scope, scene_id=scene_id)
+                    repo_key, scene_scope, scene_id=scene_id,
+                    operator_id=operator_id)
 
 def _fail_skill_resolve_event(repo_key: str, skill_name: str, scene_id: str,
                               agent_type: str, reason: str,

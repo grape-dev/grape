@@ -73,6 +73,7 @@ _SENSITIVE_PREFIXES = (
     ".git-session-original-",
     ".grape/",
     ".grape-workspace-lease.json.",
+    ".m2/",
 )
 #: `.grape/` 同时承载仓库分发的资产（docs/skills）；运行时清理不得误伤它们。
 _GRAPE_ASSET_PREFIXES = (".grape/docs/", ".grape/skills/")
@@ -89,6 +90,7 @@ WORKSPACE_EXCLUDE_PATTERNS = (
     ".grape-workspace-lease.json",
     ".git-askpass.sh",
     ".git-askpass-wrapper.sh",
+    ".m2/",
 )
 
 

@@ -1277,8 +1277,10 @@ def get_skill_scope_info(skill_name: str, repo_key: str = "",
 
     按 repo → official → user（任意 owner）顺序查 skill 表：
     - 命中 repo（owner_id=repo_key）或 official → matched=True（repo 级场景可引用）；
-    - 仅 user scope 存在 → found=True, matched=False
-      （scope 不匹配：repo 级场景不可引用 user 级技能，无论 owner 是谁）；
+    - 仅 user scope 存在 → found=True, matched=False（本函数只做档位匹配）；是否
+      放行由单一判官 ``scene_skill_scope.evaluate`` 决定——显式 skill_id（#4041）
+      或按名且 owner 对当前操作者/仓库属主/场景归属可用的显式绑定（#5187）放行，
+      否则按 scope 冲突拒绝；
     - 全部未命中 → found=False（技能不在 skill 表，如官方内置包形态，
       由调用方走内置包兜底/派发侧门禁，维持存量场景兼容）。
 
