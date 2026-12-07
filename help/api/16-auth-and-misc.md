@@ -464,6 +464,26 @@
 
 参数与响应字段以 `/openapi.json` 为准；组织类错误返回 `detail.error_code`。
 
+### POST /api/orgs/{org_id}/provision/upgrade — orgs_provision_upgrade
+
+> scope：`user_only`
+
+一键升级历史组织：补齐组织仓库、组织场景、分支与仓库地图分析自动化。
+仅 owner/admin 可调用；不删除成员、关联仓库或历史数据。个人组织返回 400。
+返回 `upgrade_required` / `upgrade_started` / `already_upgraded`；建仓与托管异步执行，
+`provision_status` 可经 `GET /api/orgs/{org_id}/provision` 轮询。
+
+参数与响应字段以 `/openapi.json` 为准；组织类错误返回 `detail.error_code`。
+
+### PUT /api/orgs/{org_id}/repos/{repo_key}/branch — org_repos_branch_update
+
+> scope：`user_only`
+
+更新关联仓库的分析分支。分支变化会同步组织上下文并触发仓库地图重新分析；
+组织仓库（`is_org_repo=true`）不允许修改，返回 400。
+
+参数与响应字段以 `/openapi.json` 为准；组织类错误返回 `detail.error_code`。
+
 ### GET /api/orgs/{org_id}/repo-map — org_repo_map_list
 
 > scope：`dual`

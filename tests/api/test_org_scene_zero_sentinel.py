@@ -97,3 +97,14 @@ def test_org_scene_with_org_repo_passes(monkeypatch):
         "repo_key": RK,
         "scene_id": "default",
     }
+
+
+def test_standard_scene_allowed_on_org_repo(monkeypatch):
+    """组织仓库允许普通场景（2026-12-05 修订：组织级同样支持通用开发）。
+
+    此前「组织仓库 + 普通场景」被当成不成对组合 400「组织需求必须同时使用组织
+    仓库与组织场景」，导致组织仓库里选「通用开发」无法建单。
+    """
+    binding = {"repo_key": RK, "org_id": ORG_ID, "is_org_repo": 1}
+    _patch_lookups(monkeypatch, binding, {"scene_type": "standard", "org_id": ""})
+    assert org_context.validate_org_scene_entry(RK, "default", ORG_ID) == {"is_org": False}

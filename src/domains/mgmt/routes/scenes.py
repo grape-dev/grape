@@ -3,6 +3,8 @@
 import json, os, re, threading, time
 from typing import Optional
 
+from fastapi.responses import JSONResponse
+from src.domains.mgmt.scene_env_detect import start_detect_job as _start_detect_job  # noqa: E402
 from fastapi import APIRouter, HTTPException, Depends, UploadFile, File, Query, Request, Response
 
 from pydantic import BaseModel
@@ -2852,6 +2854,55 @@ def audit_scene_skill_scope(repo: str = "", limit: int = Query(default=200, ge=1
             "suggested_skills 仅为改绑指引，需仓库管理员显式改绑。"
         ) if violations else "只读体检：未发现技能 scope 冲突。",
     }
+
+
+@router.post("/{scene_id}/custom-env/detect",
+             operation_id="scenes_custom_env_detect",
+             summary="Detect custom env vars from bound skills",
+             description="AI-assisted detection: read each node's SKILL.md, recall candidate variables by rules, "
+                         "then let the platform LLM decide which ones a user must fill in scene custom config. "
+                         "Returns [{name, fill, placeholder, scope, skill}]. Read-only; result cached by skill content hash.")
+def detect_scene_custom_env(scene_id: str, repo: str = "",
+                            lang: str = Query(default="zh", description="提示语言：zh | en"),
+                            user: dict = Depends(get_current_user_or_api_key)):
+    """启动「配置项智能识别」任务，立即返回 job_id（A4：不受模型调用阻塞）。"""
+    from src.api.deps import check_repo_access
+
+    repo_key = _resolve_scene_repo_key(repo, user)
+    if repo_key:
+        check_repo_access(user, repo_key)
+    if not _scene_row_exists(scene_id, repo_key):
+        if _scene_row_exists_in_other_repo(scene_id, repo_key):
+            raise _scene_error("scene_forbidden", "场景不属于当前仓库")
+        raise _scene_error("scene_not_found", "场景不存在")
+    job_id = _start_detect_job(scene_id, repo_key, user.get("id"), lang,
+                               owner_user_id=user.get("id"))
+    return JSONResponse(status_code=202, content={"job_id": job_id, "status": "running"})
+
+
+@router.get("/{scene_id}/custom-env/detect/jobs/{job_id}",
+            operation_id="scenes_custom_env_detect_job",
+            summary="Poll a custom-env detection job",
+            description="Returns {status: running|done|error, items?, skipped?, count?, trace?, error?}. "
+                        "Jobs expire after 10 minutes; ownership is re-checked per request.")
+def poll_scene_custom_env(scene_id: str, job_id: str, repo: str = "",
+                          user: dict = Depends(get_current_user_or_api_key)):
+    """轮询识别任务结果。"""
+    from src.api.deps import check_repo_access
+    from src.domains.mgmt.scene_env_detect import get_detect_job
+
+    repo_key = _resolve_scene_repo_key(repo, user)
+    if repo_key:
+        check_repo_access(user, repo_key)
+    if not _scene_row_exists(scene_id, repo_key):
+        raise _scene_error("scene_not_found", "场景不存在")
+    job = get_detect_job(job_id, scene_id=scene_id, user_id=user.get("id"))
+    if not job:
+        raise HTTPException(status_code=404, detail={"code": 404, "message": "识别任务不存在或已过期"})
+    out = {"status": job.get("status"), "error": job.get("error") or ""}
+    if job.get("result"):
+        out.update(job["result"])
+    return out
 
 
 @router.get("/{scene_id}", operation_id="scenes_detail", summary="Get scene detail", description="Scene detail with nodes + engine info. Dual: user (JWT/API key) and session token (tk_, agent reads its current scene pipeline on demand). Issue #4502: accepts optional `issue_number` (issue context, e.g. `4502` / `#4502`) and resolves the Issue-bound scene (same source as a2a handoff: get_issue_scene -> get_pipeline_config); scene_id=`auto|current|issue` resolves to the Issue's effective scene. Failures are distinguishable (non-bare 404): scene_not_found (404), scene_no_binding (409), scene_forbidden (403), each with an `alternative` hint (use issues detail pipeline.segments / pass --repo). Existing scene_id direct lookup semantics are preserved (direct hit wins). Issue #1721/#1758/#4041: each node additionally exposes resolvable (bool), skill_scope, skill_owner, is_user_skill and scope_check{ok,skill,actual_scope,skill_scope,owner,is_user_skill,expected_scope,reason} under the single judge (scene_skill_scope.evaluate). Issue #4041: a user-scope skill with a valid explicit skill_id is allowed (resolvable=true, is_user_skill=true) because the whole repo shares that personal asset; name-only user-scope skills are still rejected and an invalid/inactive skill_id falls back to name resolution. Issue #3582: `nodes` is the full scene definition (including disabled/unresolvable nodes) for display and diagnosis; the dispatchable set is `available_nodes` / `valid_targets` (same resolver as a2a handoff, so every listed target is accepted without 409). `valid_targets` contains each valid node's dispatchable role names — any name among the node id or display tag that falls in the platform dispatchable agent whitelist (org/legacy scenes: id=org_*/tag=issue yields `issue`), matching exactly what POST /api/a2a accepts.")

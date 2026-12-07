@@ -170,14 +170,21 @@ def list_knowledge(user: dict = Depends(get_current_user_or_api_key),
     if kid_list:
         placeholders = ",".join("?" * len(kid_list))
         try:
-            with db_lock:
-                ref_rows = db.cursor().execute(
+            # QA #3007（CS7-10）：命中行必须在游标仍持有连接时取完。原先把
+            # fetchall() 挪到 ``with db_lock`` 之外，共享连接上的游标可能被其它
+            # 线程复用而错乱；这里改用域连接原语 cursor_for("mgmt")——自带独立
+            # 游标并在块内关闭，既不做跨线程共享，也不在 db_lock 上做长扫描。
+            from src.kernel.db_registry import cursor_for
+
+            with cursor_for("mgmt") as _ref_cur:
+                _ref_cur.execute(
                     f"SELECT r.knowledge_id, r.scene_id, r.agent_type, r.enabled, s.name "
                     f"FROM scene_knowledge_ref r "
                     f"LEFT JOIN devops_pipeline_scene s ON r.scene_id = s.scene_id AND s.repo_key = ? AND s.is_active=1 "
                     f"WHERE r.knowledge_id IN ({placeholders})",
                     [repo_key] + kid_list
-                ).fetchall()
+                )
+                ref_rows = _ref_cur.fetchall()
             ref_map = {}
             for kid, sid, at, en, sname in ref_rows:
                 ref_map.setdefault(kid, []).append(

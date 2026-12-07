@@ -18,9 +18,12 @@ from src.domains.mgmt.user.org_db import (
     create_org, get_org, get_org_by_slug, list_user_orgs, update_org, delete_org,
     get_org_members, add_org_member, update_member_role, remove_org_member,
     claim_org_provision_retry, get_member_role, is_org_member,
+    update_org_provision_fields,
 )
 from src.domains.mgmt.org_provision import (
     manual_bind_org_repo as manual_bind_org_repo_service,
+    org_hub_capabilities,
+    org_hub_capabilities_many,
     start_provision,
 )
 from src.domains.mgmt.user import db as user_db
@@ -94,6 +97,7 @@ def _provision_payload(org: dict) -> dict:
         "error": error,
         "provisioned_at": org.get("provisioned_at") or "",
         **_repo_create_payload(org),
+        **org_hub_capabilities(org),
     }
 
 
@@ -175,8 +179,13 @@ def _normalize_repo_create_options(body: CreateOrgBody, user: dict) -> dict:
 @router.get("", operation_id="orgs_list", summary="List organizations")
 def list_orgs(user: dict = Depends(require_no_session_token)):
     orgs = list_user_orgs(user["id"])
-    return [
-        {
+    # QA #3007（CS4-13/CS4-11）：能力视图一次批量取绑定 + 复用场景配置缓存，
+    # 避免逐组织 O(N) 次 DB 读（含 use_cache=False 的强制实时查询）。
+    caps = org_hub_capabilities_many(orgs)
+    items = []
+    for o in orgs:
+        cap = caps.get(str(o.get("id") or "")) or org_hub_capabilities(o)
+        items.append({
             "id": o["id"],
             "name": o["name"],
             "slug": o["slug"],
@@ -188,11 +197,15 @@ def list_orgs(user: dict = Depends(require_no_session_token)):
             "max_repos": o.get("max_repos", 20),
             "provision_status": o.get("provision_status") or "none",
             "provision_error": o.get("provision_error") or "",
+            # QA #3007：列表/详情字段 parity——列表此前缺组织仓库/组织场景标识，
+            # 与 /orgs/{id} 详情漂移（同一组织两处判断不一致）。
+            "org_repo_key": o.get("org_repo_key") or "",
+            "org_scene_id": o.get("org_scene_id") or "",
             **_repo_create_payload(o),
+            **cap,
             "created_at": o.get("created_at", ""),
-        }
-        for o in orgs
-    ]
+        })
+    return items
 
 
 # ===== 创建组织弹窗的数据源：账号 + 可建仓空间 =====
@@ -446,13 +459,68 @@ def retry_org_provision(org_id: str, user: dict = Depends(require_no_session_tok
             "message": "Personal organizations do not support provisioning",
         })
     status = org.get("provision_status") or "none"
-    if status == "ready":
+    if status == "ready" and not org_hub_capabilities(org).get("upgrade_required"):
         return _provision_payload(org)
     if status in ("none", "failed"):
         claim_org_provision_retry(org_id)
+    elif status == "ready":
+        # ready 但缺组织仓库/场景：先转 pending，让 provisioning 真正补缺口。
+        update_org_provision_fields(
+            org_id, provision_status="pending", provision_error="")
     start_provision(org_id)
     org = get_org(org_id) or org
     return _provision_payload(org)
+
+
+@router.post("/{org_id}/provision/upgrade", operation_id="orgs_provision_upgrade",
+             summary="Upgrade a legacy organization to a full organization hub")
+def upgrade_org_provision(org_id: str, user: dict = Depends(require_no_session_token)):
+    """一键升级历史组织：补组织仓库、组织场景、分支与分析自动化。
+
+    仅 owner/admin 可调用；不删除组织、成员、关联仓库或历史数据。
+    建仓/托管仍走既有 provisioning，失败可从 provision_error 继续重试。
+    """
+    from src.domains.mgmt.user.org_db import is_org_personal
+
+    org = get_org(org_id)
+    if not org:
+        raise HTTPException(status_code=404, detail={
+            "code": 404, "error_code": "ORG_NOT_FOUND", "message": "Organization not found",
+        })
+    role = get_member_role(user["id"], org_id)
+    if role not in ("owner", "admin"):
+        raise HTTPException(status_code=403, detail={
+            "code": 403, "error_code": "PERMISSION_DENIED",
+            "message": "Organization admin permission required",
+        })
+    if is_org_personal(org_id):
+        raise HTTPException(status_code=400, detail={
+            "code": 400, "error_code": "INVALID_ORG_CONTEXT",
+            "message": "Personal organizations do not support upgrading to an org hub",
+        })
+    caps = org_hub_capabilities(org)
+    if not caps.get("upgrade_required"):
+        return {**_provision_payload(org), "upgrade_started": False,
+                "already_upgraded": True}
+    status = org.get("provision_status") or "none"
+    if status in ("none", "failed"):
+        claim_org_provision_retry(org_id)
+    elif status == "ready":
+        update_org_provision_fields(
+            org_id, provision_status="pending", provision_error="")
+    from src.domains.mgmt.auth.audit import log_audit
+
+    log_audit("org_provision_upgrade", user_id=str(user["id"]),
+              operator_id=str(user["id"]), detail={
+                  "org_id": str(org_id),
+                  "previous_status": status,
+                  "org_repo_key": org.get("org_repo_key") or "",
+                  "org_scene_id": org.get("org_scene_id") or "",
+              })
+    start_provision(org_id)
+    org = get_org(org_id) or org
+    return {**_provision_payload(org), "upgrade_started": True,
+            "already_upgraded": False}
 
 
 @router.put("/{org_id}/provision/repo", operation_id="orgs_provision_manual_bind",

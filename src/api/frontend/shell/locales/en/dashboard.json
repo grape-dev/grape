@@ -361,5 +361,18 @@
   "engine_priority_high": "High",
   "engine_priority_mid": "Medium",
   "engine_priority_low": "Low",
-  "engine_priority_hint": "Instance binding only: this engine yields when a higher-priority engine in the pool can take the task. Unset = lowest tier."
+  "engine_priority_hint": "Instance binding only: this engine yields when a higher-priority engine in the pool can take the task. Unset = lowest tier.",
+  "custom_config_hint": "If this scene has custom settings, fill them in before running. Global Huawei Cloud AK/SK can be configured in ",
+  "custom_config_hint_entry": "General settings / Repository credentials",
+  "custom_config_hint_tail": "; if already configured, you do not need to enter AK/SK here.",
+  "ai_detect_config": "Detect settings",
+  "ai_detect_busy": "Detecting…",
+  "ai_detect_none": "No new settings to add",
+  "ai_detect_done": "Added %s setting(s)",
+  "ai_detect_exists": "Settings with the same name already exist",
+  "prev_page": "Previous page",
+  "next_page": "Next page",
+  "please_fill": "Enter: ",
+  "value_suffix": "value",
+  "config_value": "Value"
 }

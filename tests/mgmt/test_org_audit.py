@@ -521,6 +521,15 @@ class TestResolveEventTypes:
         assert _resolve_event_types("") == set(ORG_AUDIT_EVENT_TYPES)
         assert "org_repo_bind" in ORG_AUDIT_EVENT_TYPES
         assert "dispatch_created" in ORG_AUDIT_EVENT_TYPES
+        # QA #3007 C3：新增端点的事件类型必须登记，否则审计行被 log_audit 静默丢弃
+        # QA #3007 C3：事件类型必须登记进 EVENT_TYPES，否则 log_audit 静默丢弃
+        from src.domains.mgmt.auth.audit import EVENT_TYPES
+
+        assert "org_provision_upgrade" in EVENT_TYPES
+        assert "org_provision_upgrade" in _resolve_event_types("org_provision_")
+        # QA #3101 C3：ready 后异步内容/地图同步失败事件必须可写可查
+        assert "org_content_sync_failed" in EVENT_TYPES
+        assert "org_content_sync_failed" in _resolve_event_types("org_provision_")
 
     def test_dispatch_alias(self):
         from src.domains.mgmt.auth.audit import _resolve_event_types

@@ -521,6 +521,32 @@ def get_managed_repo_binding(repo_key: str) -> dict | None:
         return dict(zip(cols, row))
 
 
+def get_managed_repo_bindings(repo_keys: list[str]) -> dict[str, dict]:
+    """批量读取 managed_repos 的组织关联字段（列表页一次取齐，避免 O(N) 次点查）。
+
+    QA #3007（CS4-13/CS4-11）：组织列表逐行调 get_managed_repo_binding 会形成
+    N+1；这里一次 IN 查询取回。走 cursor_for("mgmt") 的独立游标：批量扫描不背
+    db_lock，也不与其它线程共享游标。
+    """
+    keys = [str(k) for k in (repo_keys or []) if k]
+    if not keys:
+        return {}
+    from src.kernel.db_registry import cursor_for
+
+    placeholders = ",".join("?" * len(keys))
+    with cursor_for("mgmt") as c:
+        c.execute(
+            "SELECT repo_key, repo_owner, repo_name, full_name, webhook_id, "
+            "org_id, is_org_repo, linked_by, linked_at, created_at, "
+            "COALESCE(analysis_branch,'') AS analysis_branch "
+            f"FROM managed_repos WHERE repo_key IN ({placeholders})",
+            keys,
+        )
+        cols = [d[0] for d in c.description]
+        rows = c.fetchall()
+    return {str(r[0]): dict(zip(cols, r)) for r in rows}
+
+
 def bind_repo_as_org_repo(repo_key: str, org_id: str, user_id: str) -> bool:
     """将已托管仓库指定为组织仓库（仅未归属或已属本组织时生效）。
 

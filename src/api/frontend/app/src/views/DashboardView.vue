@@ -164,7 +164,7 @@
         <div class="dbv-advsec">
           <div class="dbv-advsec-t">{{ t('custom_config') }}</div>
           <div class="dbv-cflist">
-            <div v-for="(f, i) in advFields" :key="i" class="dbv-cfrow">
+            <div v-for="(f, i) in advPaged" :key="i" class="dbv-cfrow">
               <input
                 v-model="f.name"
                 class="dbv-cfkey"
@@ -175,21 +175,50 @@
                 v-model="f.value"
                 :type="f.show ? 'text' : 'password'"
                 class="dbv-cfval"
-                :placeholder="f.keepValue ? '********' : 'value'"
+                :placeholder="phHint(f)"
                 @input="onFieldInput(f)"
               />
               <button class="dbv-cfeye" @click="f.keepValue ? openReveal(f) : (f.show = !f.show)">
                 {{ f.show ? '🙈' : '👁' }}
               </button>
-              <button class="dbv-cfdel" @click="advFields.splice(i, 1)">×</button>
+              <button class="dbv-cfdel" @click="removeAdvField(f)">×</button>
             </div>
           </div>
-          <button
-            class="ap-btn dbv-addbtn-sm"
-            @click="advFields.push({ name: '', value: '', show: false })"
-          >
-            + {{ t('add_config') }}
-          </button>
+          <div class="dbv-cf-actions">
+            <button
+              class="ap-btn dbv-addbtn-sm"
+              @click="addAdvField({ name: '', value: '', show: false })"
+            >
+              + {{ t('add_config') }}
+            </button>
+            <div v-if="advFields.length > ADV_PAGE_SIZE" class="dbv-cf-pager">
+              <div class="dbv-pg-group">
+                <button
+                  class="dbv-pg-btn"
+                  :disabled="advPageSafe <= 1"
+                  :aria-label="t('prev_page')"
+                  @click="advPage = advPageSafe - 1"
+                >
+                  <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor"
+                       stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                    <polyline points="15 18 9 12 15 6" />
+                  </svg>
+                </button>
+                <span class="dbv-pg-info"><b>{{ advPageSafe }}</b> / {{ advPageCount }}</span>
+                <button
+                  class="dbv-pg-btn"
+                  :disabled="advPageSafe >= advPageCount"
+                  :aria-label="t('next_page')"
+                  @click="advPage = advPageSafe + 1"
+                >
+                  <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor"
+                       stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                    <polyline points="9 18 15 12 9 6" />
+                  </svg>
+                </button>
+              </div>
+            </div>          </div>
+
         </div>
         <div class="dbv-advsec dbv-advsep">
           <div class="dbv-advsec-t">{{ t('linked_repo_title') }}</div>
@@ -523,9 +552,14 @@
             <button class="ap-btn" @click="createNewBranch()">{{ t('create') }}</button>
           </div>
           <div class="dbv-advsec">
-            <div class="dbv-advsec-t">{{ t('custom_config') }}</div>
+            <div class="dbv-advsec-hd">
+              <div class="dbv-advsec-t">{{ t('custom_config') }}</div>
+            </div>
+            <div class="dbv-advsec-d">
+              {{ t('custom_config_hint') }}<a class="dbv-hint-link" @click="goCredentials">{{ t('custom_config_hint_entry') }}</a>{{ t('custom_config_hint_tail') }}
+            </div>
             <div class="dbv-cflist">
-              <div v-for="(f, i) in advFields" :key="i" class="dbv-cfrow">
+              <div v-for="(f, i) in advPaged" :key="i" class="dbv-cfrow">
                 <template v-if="!f.preset">
                   <input
                     v-model="f.name"
@@ -541,7 +575,7 @@
                   v-model="f.value"
                   :type="f.show ? 'text' : 'password'"
                   class="dbv-cfval"
-                  :placeholder="f.keepValue ? '********' : 'value'"
+                  :placeholder="phHint(f)"
                   @input="onFieldInput(f)"
                 />
                 <button class="dbv-cfeye" @click="f.keepValue ? openReveal(f) : (f.show = !f.show)">
@@ -561,17 +595,49 @@
                     />{{ sc }}
                   </label>
                 </span>
-                <button v-if="!f.preset" class="dbv-cfdel" @click="advFields.splice(i, 1)">
+                <button v-if="!f.preset" class="dbv-cfdel" @click="removeAdvField(f)">
                   ×
                 </button>
               </div>
             </div>
-            <button
-              class="ap-btn dbv-addbtn-sm"
-              @click="advFields.push({ name: '', value: '', show: false, scope: ['all'] })"
-            >
-              + {{ t('add_config') }}
-            </button>
+            <div class="dbv-cf-actions">
+              <button class="ap-btn dbv-detect-btn" :disabled="cfgDetecting" @click="detectConfigItems()">
+                {{ cfgDetecting ? t('ai_detect_busy') : t('ai_detect_config') }}
+              </button>
+              <button
+                class="ap-btn dbv-addbtn-sm"
+                @click="addAdvField({ name: '', value: '', show: false, scope: ['all'] })"
+              >
+                + {{ t('add_config') }}
+              </button>
+            <div v-if="advFields.length > ADV_PAGE_SIZE" class="dbv-cf-pager">
+                <div class="dbv-pg-group">
+                  <button
+                    class="dbv-pg-btn"
+                    :disabled="advPageSafe <= 1"
+                    :aria-label="t('prev_page')"
+                    @click="advPage = advPageSafe - 1"
+                  >
+                    <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor"
+                         stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                      <polyline points="15 18 9 12 15 6" />
+                    </svg>
+                  </button>
+                  <span class="dbv-pg-info"><b>{{ advPageSafe }}</b> / {{ advPageCount }}</span>
+                  <button
+                    class="dbv-pg-btn"
+                    :disabled="advPageSafe >= advPageCount"
+                    :aria-label="t('next_page')"
+                    @click="advPage = advPageSafe + 1"
+                  >
+                    <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor"
+                         stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                      <polyline points="9 18 15 12 9 6" />
+                    </svg>
+                  </button>
+                </div>
+              </div>            </div>
+
           </div>
           <div class="dbv-advsec dbv-advsep">
             <div class="dbv-advsec-t">{{ t('linked_repo_title') }}</div>
@@ -1765,6 +1831,24 @@ function onBranchMenuOpen() {
   if (!branches.value.length && !branchesLoading.value) retryBranches()
 }
 const advFields = ref([])
+const cfgDetecting = ref(false)
+// 自定义配置项分页：每页 10 条，翻页放右下角
+// 每页 10 条：与配置项卡片高度匹配，超过一屏半即分页（产品定稿值）
+const ADV_PAGE_SIZE = 10
+const advPage = ref(1)
+const advPageCount = computed(() => Math.max(1, Math.ceil((advFields.value.length || 0) / ADV_PAGE_SIZE)))
+const advPageSafe = computed(() => Math.min(Math.max(1, advPage.value), advPageCount.value))
+const advStart = computed(() => (advPageSafe.value - 1) * ADV_PAGE_SIZE)
+const advPaged = computed(() => advFields.value.slice(advStart.value, advStart.value + ADV_PAGE_SIZE))
+function addAdvField(row) {
+  advFields.value.push(row)
+  advPage.value = advPageCount.value
+}
+function removeAdvField(f) {
+  const i = advFields.value.indexOf(f)
+  if (i >= 0) advFields.value.splice(i, 1)
+  if (advPage.value > advPageCount.value) advPage.value = advPageCount.value
+}
 const linkedRepos = ref([])
 const linkedRepoOptions = ref([])
 // Issue #4962：关联仓库下拉支持按名称搜索 + 关注优先
@@ -2315,6 +2399,20 @@ function t(key, vars) {
     branches_load_failed: '分支列表加载失败',
     branch_match_count: '命中 {n} / {total} 个分支',
     custom_config: '自定义配置',
+    custom_config_hint:
+      '若该场景含有自定义配置，运行前请先补齐对应配置项。用户设置支持配置全局华为云 AK/SK，',
+    custom_config_hint_entry: '去通用设置 / 仓库凭据',
+    custom_config_hint_tail: '；如果已经配置，可以无需在这里填写 AK/SK。',
+    ai_detect_config: '配置项智能识别',
+    ai_detect_busy: '识别中…',
+    ai_detect_none: '未识别到需要新增的配置项',
+    ai_detect_exists: '已存在同名配置项，无需重复添加',
+    prev_page: '上一页',
+    next_page: '下一页',
+    please_fill: '请填入：',
+    value_suffix: '的值',
+    config_value: '配置值',
+    ai_detect_done: '已新增 %s 个配置项',
     add_config: '添加配置项',
     label_skill: '技能',
     label_plugins: '插件',
@@ -2475,6 +2573,178 @@ const detailUserSkillBadge = computed(() => {
   if (!owners.length) return ''
   return t('dv2.skill_user_badge', { owner: owners.join(', ') })
 })
+// 配置项智能识别：读取场景各节点技能的 SKILL.md，提取自定义变量（{{VAR}} / ${VAR} / 环境变量表），
+// 按节点对应的 agent 生成配置行（值留空，作用域=该 agent），已存在的同名配置跳过。
+async function detectConfigItems() {
+  if (cfgDetecting.value) return
+  var sceneId = (detail.value && detail.value.id) || ''
+  var repo = dashOwner.value && dashName.value ? dashOwner.value + '/' + dashName.value : ''
+  if (!sceneId) {
+    detectConfigItemsLocal()
+    return
+  }
+  var existing = {}
+  ;(advFields.value || []).forEach(function (f) {
+    if (f && f.name) existing[String(f.name).toUpperCase()] = true
+  })
+  cfgDetecting.value = true
+  try {
+    var lang = encodeURIComponent((G.I18N && G.I18N.getLang && G.I18N.getLang()) || 'zh')
+    var detectBase = '/scenes/' + encodeURIComponent(sceneId) + '/custom-env/detect?repo=' +
+      encodeURIComponent(repo) + '&lang=' + lang
+    var start = await G.API.post(detectBase)
+    var jobId = start && start.job_id
+    if (!jobId) throw new Error('detect job not started')
+    var r = null
+    for (var tick = 0; tick < 120; tick++) {
+      await new Promise(function (res) { setTimeout(res, 1200) })
+      var st = await G.API.get('/scenes/' + encodeURIComponent(sceneId) +
+        '/custom-env/detect/jobs/' + encodeURIComponent(jobId) + '?repo=' + encodeURIComponent(repo))
+      if (st && st.status === 'done') { r = st; break }
+      if (st && st.status === 'error') throw new Error(st.error || 'detect failed')
+    }
+    if (!r) throw new Error('detect timeout')
+    var items = (r && r.items) || []
+    var added = 0
+    items.forEach(function (it) {
+      var key = String(it.name || '').toUpperCase()
+      if (!key || existing[key]) return
+      existing[key] = true
+      advFields.value.push({
+        name: it.name,
+        value: '',
+        show: false,
+        keepValue: false,
+        preset: false,
+        hint: it.fill || '',
+        example: it.example || '',
+        scope: it.scope && it.scope.length ? it.scope : ['all'],
+      })
+      added++
+    })
+    if (added) {
+      G.app.showToast((t('ai_detect_done') || '已新增 %s 个配置项').replace('%s', String(added)))
+    } else if (items.length) {
+      G.app.showToast(t('ai_detect_exists') || '已存在同名配置项，无需重复添加')
+    } else {
+      G.app.showToast(t('ai_detect_none'))
+    }
+  } catch (e) {
+    cfgDetecting.value = false
+    detectConfigItemsLocal()   // 后端不可用：回退本地正则
+    return
+  }
+  cfgDetecting.value = false
+}
+
+function goCredentials() {
+  try {
+    if (G && G.app && typeof G.app.nav === 'function') {
+      G.app.nav('account', 'credentials')
+      return
+    }
+  } catch (e) { /* ignore */ }
+  window.location.hash = '#account-credentials'
+}
+
+function detectConfigItemsLocal() {
+  if (cfgDetecting.value) return
+  var nodes = flowEditing.value ? editNodes.value : viewNodes.value
+  var ids = (nodes || [])
+    .map(function (n) { return { id: n.id, skill_id: n.skill_id || 0, skill: n.skill || '' } })
+    .filter(function (n) { return n.skill_id })
+  if (!ids.length) {
+    G.app.showToast(t('ai_detect_none'))
+    return
+  }
+  cfgDetecting.value = true
+  var found = {}
+  var existing = {}
+  ;(advFields.value || []).forEach(function (f) {
+    if (f && f.name) existing[String(f.name).toUpperCase()] = true
+  })
+  var platformSkip = /^(PATH|HOME|USER|SHELL|PWD|LANG|TZ|TMPDIR|HTTP_PROXY|HTTPS_PROXY|NO_PROXY|REPO_[A-Z_]+|ISSUE_NUMBER|PR_NUMBER|ACCOUNT|AGENT_NAME|BOT_USERNAME|CODEOWNERS|WORK_BRANCH|HUAWEICLOUD_SDK_[A-Z]+|DEVOPS_[A-Z_]+|GRAPE_[A-Z_]+)$/
+  function collect(text, agent) {
+    if (!text) return
+    var descMap = {}
+    // 环境变量表：| `NAME` | 说明 | 用法 |
+    var rowRe = /\|\s*`?([A-Z][A-Z0-9_]{2,})`?\s*\|\s*([^|\n]{2,80}?)\s*\|/g
+    var rm
+    while ((rm = rowRe.exec(text)) !== null) {
+      var dn = rm[1]
+      var dd = String(rm[2]).replace(/`/g, '').replace(/\*\*/g, '').trim()
+      if (dn && dd && !descMap[dn]) descMap[dn] = dd
+    }
+    // 未命中的变量：用所在小节的标题作为说明（比空着强，且不编造内容）
+    var sectionByLine = []
+    var curSec = ''
+    var sline = text.split('\n')
+    for (var si = 0; si < sline.length; si++) {
+      var hm = /^#{2,4}\s+(.+?)\s*$/.exec(sline[si])
+      if (hm) curSec = hm[1].replace(/^#+\s*/, '').replace(/^[0-9.]+\s*/, '').trim()
+      sectionByLine.push(curSec)
+    }
+    // 赋值行：取上方最近注释作说明
+    var dlines = text.split('\n')
+    for (var li = 0; li < dlines.length; li++) {
+      var am = /^\s*(?:export\s+)?([A-Z][A-Z0-9_]{2,})=/.exec(dlines[li])
+      if (!am || descMap[am[1]]) continue
+      var secHint = sectionByLine[li] || ''
+      for (var k = li - 1; k >= Math.max(0, li - 3); k--) {
+        var cm = /^\s*#\s*(.+?)\s*$/.exec(dlines[k])
+        if (cm && cm[1] && !/^(set|export|if|fi|then|else|done)$/.test(cm[1])) {
+          descMap[am[1]] = cm[1].replace(/^#+\s*/, '').replace(/^[0-9.]+\s*/, '').slice(0, 60)
+          break
+        }
+      }
+      if (!descMap[am[1]] && secHint && !/^[#\s]/.test(secHint)) descMap[am[1]] = secHint.slice(0, 40)
+    }
+    var re = /\{\{\s*([A-Z][A-Z0-9_]{2,})\s*\}\}|\$\{([A-Z][A-Z0-9_]{2,})\}|\$([A-Z][A-Z0-9_]{2,})\b/g
+    var m
+    while ((m = re.exec(text)) !== null) {
+      var name = m[1] || m[2] || m[3]
+      if (!name || platformSkip.test(name)) continue
+      if (existing[name.toUpperCase()] || found[name.toUpperCase()]) continue
+      found[name.toUpperCase()] = { name: name, agent: agent, hint: descMap[name] || '' }
+    }
+    // 环境变量表 / 赋值行：| `NAME` | ... 或 NAME=...
+    var lineRe = /(?:^|\n)\s*(?:\|\s*`?([A-Z][A-Z0-9_]{2,})`?\s*\||(?:export\s+)?([A-Z][A-Z0-9_]{2,})=)/g
+    var lm
+    while ((lm = lineRe.exec(text)) !== null) {
+      var n2 = lm[1] || lm[2]
+      if (!n2 || platformSkip.test(n2) || n2.indexOf('GRAPE_') === 0) continue
+      if (existing[n2.toUpperCase()] || found[n2.toUpperCase()]) continue
+      found[n2.toUpperCase()] = { name: n2, agent: agent, hint: descMap[n2] || '' }
+    }
+  }
+  var jobs = ids.map(function (n) {
+    return G.API.get('/skills/by-id/' + encodeURIComponent(n.skill_id))
+      .then(function (d) { collect(d && d.content, n.id) })
+      .catch(function () {})
+  })
+  Promise.all(jobs).then(function () {
+    var list = Object.keys(found).map(function (k) { return found[k] })
+    if (!list.length) {
+      G.app.showToast(t('ai_detect_none'))
+      return
+    }
+    list.forEach(function (it) {
+      advFields.value.push({
+        name: it.name,
+        value: '',
+        show: false,
+        keepValue: false,
+        preset: false,
+        hint: it.hint || '',
+        scope: it.agent ? [it.agent] : ['all'],
+      })
+    })
+    G.app.showToast((t('ai_detect_done') || '已新增 %s 个配置项').replace('%s', String(list.length)))
+  }).finally(function () {
+    cfgDetecting.value = false
+  })
+}
+
 function nameError(name) {
   if (!name) return ''
   const fn = G.window._cfNameError
@@ -2518,6 +2788,13 @@ function onScopeToggle(f, sc) {
   }
 }
 // Issue #885: 用户改动密钥输入框 → 取消 keep_value 占位语义
+function phHint(f) {
+  if (!f) return ''
+  if (f.keepValue) return '********'
+  var h = String(f.hint || '').trim()
+  if (!h) h = f.name ? (f.name + ' ' + t('value_suffix')) : t('config_value')
+  return h.indexOf(t('please_fill')) === 0 ? h : t('please_fill') + h
+}
 function onFieldInput(f) {
   f.keepValue = false
 }
@@ -5909,12 +6186,98 @@ onBeforeUnmount(function () {
   border-top: 1px solid rgba(0, 0, 0, 0.04);
   margin-top: 12px;
 }
+.dbv-advsec-hd {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 8px;
+  margin-bottom: 4px;
+}
+.dbv-detect-btn {
+  font-size: 12px;
+  padding: 4px 12px;
+  border-radius: 999px;
+  white-space: nowrap;
+}
+
+.dbv-cf-pager {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  margin-left: auto;
+}
+.dbv-pg-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 999px;
+  background: var(--c);
+  border: 1px solid var(--b);
+  box-shadow: 0 1px 2px rgba(16, 23, 36, 0.05);
+}
+.dbv-pg-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--t2);
+  cursor: pointer;
+  transition: background 0.16s ease, color 0.16s ease;
+}
+.dbv-pg-btn:hover:not(:disabled) {
+  background: var(--bg);
+  color: var(--a);
+}
+.dbv-pg-btn:active:not(:disabled) {
+  background: var(--b);
+}
+.dbv-pg-btn:disabled {
+  opacity: 0.3;
+  cursor: not-allowed;
+}
+.dbv-pg-info {
+  padding: 0 8px;
+  font-size: 12px;
+  color: var(--t3);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.dbv-pg-info b {
+  color: var(--t);
+  font-weight: 600;
+}
+.dbv-cf-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 8px;
+  margin-top: 8px;
+}
+/* 两个按钮同高同基线，避免一高一低 */
+.dbv-cf-actions .dbv-detect-btn,
+.dbv-cf-actions .dbv-addbtn-sm {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 32px;
+  margin: 0;
+  padding: 0 12px;
+  line-height: 1;
+}
 .dbv-advsec-t {
   font-size: 12px;
   font-weight: 600;
   color: var(--t3);
   margin-bottom: 8px;
 }
+.dbv-hint-link { color: var(--a-text); cursor: pointer; text-decoration: underline; text-underline-offset: 2px; }
+.dbv-hint-link:hover { color: var(--ah); }
 .dbv-advsec-d {
   font-size: 11px;
   color: #a1a1a6;

@@ -106,7 +106,17 @@
     "repo_map_status_failed": "Failed",
     "repo_map_started": "Analysis queued for {n} repositories",
     "repo_map_one_done": "Repository map updated",
-    "repo_map_failed": "Repository map operation failed: {msg}"
+    "repo_map_failed": "Repository map operation failed: {msg}",
+    "upgrade_title": "Upgrade to a full organization",
+    "upgrade_hint": "This organization was created before organization repositories existed. Upgrading provisions an organization repository, scene, branches, and repository-map analysis without deleting members, linked repositories, or history.",
+    "upgrade_button": "One-click upgrade",
+    "upgrade_running": "Upgrading…",
+    "upgrade_started": "Upgrade started; provisioning the organization repository and scene…",
+    "upgrade_success": "Organization upgraded; refreshing…",
+    "upgrade_failed": "Upgrade failed: {msg}",
+    "upgrade_admin_hint": "Only organization owners/admins can upgrade",
+    "upgrade_map_hint": "This organization has not been upgraded yet, so repository-map analysis is unavailable. Use one-click upgrade first.",
+    "upgrade_failed_fallback": "Upgrade failed. Please retry."
   },
   "add_member": {
     "title": "Add Member",
@@ -454,5 +464,6 @@
     "open": "Organization Pipeline",
     "back_detail": "← Back to organization",
     "hint": "Create organization requirements and dispatch them to linked repositories; review dispatch status and aggregation here. The org scene and repository are shown in the cards above."
-  }
+  },
+  "badge_legacy": "Legacy group"
 }

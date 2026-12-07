@@ -150,3 +150,25 @@ MIGRATION_INTRO_OVERRIDE = {
     "fn": add_skill_intro_override,
     "domains": ("runtime",),
 }
+
+def add_skill_custom_vars() -> None:
+    """skill 补 custom_vars 列（TEXT，JSON 数组：[{name, desc, example}]）。
+
+    技能作者在详情页「自定义变量说明」里声明本技能运行前需要用户提供的变量；
+    场景的配置项识别优先读取这一份声明，避免每次靠模型扫 SKILL.md 猜。
+    """
+    from src.kernel.session_manager import db, db_lock
+
+    with db_lock:
+        c = db.cursor()
+        _ensure_column(c, "skill", "custom_vars", "TEXT DEFAULT ''")
+        db.commit()
+
+
+MIGRATION_CUSTOM_VARS = {
+    "version": "202612070001",
+    "name": "skill-custom-vars-schema",
+    "kind": "safe",
+    "fn": add_skill_custom_vars,
+    "domains": ("runtime",),
+}

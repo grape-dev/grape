@@ -433,5 +433,14 @@
       "aiUnavailable": "AI settings are not ready — refresh the page and try again"
     }
   },
+  "skill_custom_vars": "Custom variables",
+  "skill_custom_vars_hint": "Variables the user must provide before running this skill; the scene detector reads this list first.",
+  "edit_custom_vars": "Custom variables",
+  "edit_custom_var_desc": "Description (≤200 chars)",
+  "edit_custom_var_example": "Example (optional)",
+  "edit_custom_var_add": "Add variable",
+  "cv_col_name": "Variable",
+  "cv_col_desc": "Description",
+  "cv_col_example": "Example",
   "from_plugin": "From plugin {{name}}"
 }
