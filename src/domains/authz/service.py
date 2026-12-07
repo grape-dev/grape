@@ -539,7 +539,7 @@ def log_decision(req: dict, res: dict) -> None:
         "INSERT INTO grape_t_auth_decision_log(id,ts,actor_id,subject_id,capability,scope_ref,"
         " task_id,credential_kind,allow,reason,matched) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
         (_new_id(), now(), actor["id"] if actor else "", subject["id"] if subject else "",
-         req.get("capability", ""), req.get("scope", ""), req.get("task_id", ""),
+         req.get("capability") or "", req.get("scope") or "", req.get("task_id") or "",
          str((req.get("credential") or {}).get("kind") or ""),
          1 if res["allow"] else 0, res["reason"], res.get("matched", "")),
     )
