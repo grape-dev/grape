@@ -281,8 +281,8 @@ def _pflag(provider: str, name: str, default=False):
                 _v = getattr(card, _key, None)
                 if _v is not None:  # None=键缺席语义（S40-S42），回退模块开关
                     return bool(_v)
-    except Exception:
-        pass
+    except Exception as e:  # noqa: BLE001 - 卡片开关读取失败回退模块开关（S40-S42 fail-open）
+        log.debug(f"git_repo_api: provider card flag read failed ({provider} {_key}): {e}")
     mod = _provider_module(provider)
     if mod is None:
         return default
@@ -977,6 +977,22 @@ def _repo_404_note(ident: str, upstream_url: str) -> None:
             _repo_404_state.pop(_k, None)
 
 
+def _observe_archived(payload: dict, *, source: str, repo_key: str = "",
+                      evidence: str = "") -> None:
+    """Issue #6045：把归档识别结果交给调度侧观测点（告警 + 运行中任务留证）。
+
+    观测失败不得改变上游错误语义（best-effort，仅告警不抛）。
+    """
+    try:
+        from src.domains.runtime.engine.repo_archive_watch import observe_repo_archived
+        observe_repo_archived(
+            repo_key or payload.get("repo") or "",
+            source=source, payload=payload, evidence=evidence)
+    except Exception as e:  # noqa: BLE001 - 观测链故障不得阻断代理错误返回
+        log.warning(f"repo_archive observe failed source={source} "
+                    f"repo={repo_key or payload.get('repo')}: {e}")
+
+
 
 def _capability_guard(owner: str, repo: str, user: dict, provider: str, capability: str) -> None:
     """Write-endpoint capability gate for linked repositories.
@@ -1512,6 +1528,29 @@ def _vcs_req(provider: str, method: str, url: str, token: str, body: dict | None
         # 归属取自本次 token 携带的 ident（显式传递，不读进程内 ContextVar）。
         if e.status_code == 404 and "project not found" in (e.message or "").lower():
             _repo_404_note(_ident_of(token), url)
+        # Issue #6045：archived 特征响应（403 CH.00905403 / 404 Project not found）
+        # 归一为结构化错误码 repo_archived，携带 request-id + 恢复指引 + 失败层；
+        # 保留上游 HTTP 状态码语义（不把仓库状态故障伪装成代码交付失败）。
+        from src.kernel.repo_archive import (build_error_payload, classify as _archive_reason,
+                                             FAILURE_LAYER_GIT_REPO_API)
+        _arch_reason = _archive_reason(e.status_code, e.message or str(e))
+        if _arch_reason:
+            _ident = _ident_of(token)
+            _pr, _o, _r = ("", "", "")
+            try:
+                from src.kernel.repo_key import parse_repo_key
+                _pr, _o, _r = parse_repo_key(_ident)
+            except Exception:  # noqa: BLE001 - 身份解析失败不阻断结构化错误
+                pass
+            _arch_payload = build_error_payload(
+                status_code=e.status_code, text=e.message or str(e), headers=e.headers,
+                repo=f"{_o}/{_r}" if _o and _r else _ident,
+                provider=provider, layer=FAILURE_LAYER_GIT_REPO_API,
+                request_id=getattr(e, "request_id", "") or "",
+                reason=_arch_reason)
+            _observe_archived(_arch_payload, source="git_repo_api",
+                              repo_key=_ident, evidence=url)
+            raise HTTPException(status_code=e.status_code, detail=_arch_payload)
         msg = e.message or f"{provider} API 上游错误 ({e.status_code})"
         # Issue #3397：仓库级 404 且仓登记显示写法不同 → 返回可诊断文案而非裸 404。
         if e.status_code == 404:
@@ -1524,6 +1563,27 @@ def _vcs_req(provider: str, method: str, url: str, token: str, body: dict | None
             # 与 424 CREDENTIAL_NOT_CONFIGURED（根本没有凭据）区分开。
             # 纯增量字段：上游状态码与 message 语义零变更（#549/#558 契约保持）。
             _detail["error_code"] = "TOKEN_PERMISSION_INSUFFICIENT"
+        # Issue #6026：账号安全策略拦截优先于通用 4xx 分类——上游文案命中
+        # 「安全策略 / 两步验证 / 第三方绑定 / 邮箱未验证」时给出结构化错误码、
+        # 不重试标记、可执行动作与受影响账号，客户端/任务收尾可编程判别。
+        try:
+            from src.kernel.account_security import (
+                is_account_security_blocked, build_error_detail)
+            from src.domains.runtime.vcs.token_error import platform_display_name
+            if is_account_security_blocked(e.status_code, msg):
+                _asb = build_error_detail(
+                    e.status_code, msg,
+                    provider_label=platform_display_name(provider))
+                _detail.update({
+                    "error_code": _asb["error_code"],
+                    "retryable": _asb["retryable"],
+                    "message": _asb["message"],
+                    "action": _asb["action"],
+                    "account": _asb["account"],
+                    "upstream_excerpt": _asb["upstream_excerpt"],
+                })
+        except Exception as _ase:  # noqa: BLE001 - 分类失败保持原 4xx 语义
+            log.debug(f"_vcs_req: account security classify skipped: {_ase}")
         raise HTTPException(status_code=e.status_code, detail=_detail)
     except UpstreamTimeoutError as e:
         _log_upstream_failure(method, provider, url, 504, str(e), kind="upstream timeout")

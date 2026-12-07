@@ -877,7 +877,7 @@ def _execute_autopilot_direct(repo_key, task, exec_id, agent_type, skill_name,
 
     try:
         from src.domains.runtime.engine.session_tmpdir import ensure_session_tmpdir
-        ensure_session_tmpdir(env_extra, f"autopilot-{exec_id}")
+        ensure_session_tmpdir(env_extra, f"autopilot-{exec_id}", workspace=ws)
     except Exception as _tmp_e:
         log.warning(f"Autopilot exec {exec_id}: ensure session tmpdir failed: {_tmp_e}")
     try:
@@ -3169,8 +3169,16 @@ def _requeue_workspace_preflight(*, task_id: str, repo_key: str, agent_type: str
             return out
         env = {}
         try:
-            env = _json.loads(env_extra or "{}") if isinstance(env_extra, str) else (env_extra or {})
-        except Exception:
+            if env_extra:
+                # agent_tasks.env_extra 落库为 enc:v1 信封（#2423）；直接 json.loads
+                # 会解信封失败退化为 {}，导致 PR_NUMBER/GRAPE_REVIEW_HEAD_* 丢失、
+                # requeue 重建不进 PR 维度（#6038 QA）。与 agent.py 同口径先解密。
+                from src.domains.runtime.engine.env_extra_security import decrypt_env_extra
+                env = decrypt_env_extra(env_extra, task_id=task_id,
+                                        agent_type=agent_type) or {}
+        except Exception as _env_e:
+            log.warning(f"no_progress: requeue preflight env_extra decrypt failed "
+                        f"task={task_id}: {_env_e}")
             env = {}
         _pr = str(env.get("PR_NUMBER") or env.get("pr_number") or "")
         ws = (cwd or "").strip()
@@ -3206,10 +3214,21 @@ def _requeue_workspace_preflight(*, task_id: str, repo_key: str, agent_type: str
         _rebuilt = False
         if not (os.path.isdir(ws) and os.path.exists(os.path.join(ws, ".git"))):
             _token = _requeue_task_token(repo_key, task_id)
+            _delivery_info: dict = {}
+            # Issue #6038：重建 PR 维度 coding 工位时同样带上被审 PR head，保证
+            # 就绪后 HEAD == PR head.sha（只看 PR_NUMBER 会重建在基线 tip 上）。
+            _delivery_ctx = bool(repogit.is_inspector_agent(agent_type)
+                                 or agent_type == "coding")
             _wt = repogit.ensure_issue_worktree(
                 repo_key, agent_type, _num, token=_token,
                 work_branch=env.get("GRAPE_WORK_BRANCH", "") or env.get("WORK_BRANCH", ""),
-                task_id=task_id, pr_number=_pr)
+                task_id=task_id, pr_number=_pr,
+                delivery_info=_delivery_info if _delivery_ctx else None,
+                delivery_sha=(env.get("GRAPE_REVIEW_HEAD_SHA") or "").strip()
+                if _delivery_ctx else "",
+                delivery_ref=(env.get("GRAPE_REVIEW_HEAD_REF") or "").strip()
+                if _delivery_ctx else "",
+                author_pr_head=bool(agent_type == "coding" and _pr))
             if not _wt:
                 out.update(status="not_ready", detail="ensure_issue_worktree returned no workspace")
                 return out
@@ -3934,7 +3953,7 @@ def _sweep_no_progress_tasks(now_epoch=None) -> int:
             # __iter__ → list(cursor) 在 MySQL 后端必抛 TypeError，扫描整体失效（Issue #3772）。
             c.execute(
                 "SELECT id, event_seq, runtime_id, started_at, created_at, "
-                "skill, repo_key, env_extra, errors "
+                "skill, repo_key, env_extra, errors, agent_type "
                 "FROM agent_tasks WHERE status='running'")
             rows = c.fetchall()
     except Exception as e:
@@ -3944,9 +3963,13 @@ def _sweep_no_progress_tasks(now_epoch=None) -> int:
     _reset_no_progress_scan_failure_streak()
     requeued = 0
     for row in rows or []:
-        tid, evt_seq, _rt_id, started_at, created_at, skill, repo_key, env_extra, errors = row
+        # Issue #6049：agent_type 纳入任务视图，供阈值配置链按 agent 放宽长任务。
+        # 兼容测试替身/旧桩只返回 9 列的场景（缺列按空 agent_type 处理）。
+        (tid, evt_seq, _rt_id, started_at, created_at, skill, repo_key,
+         env_extra, errors) = tuple(row)[:9]
+        agent_type = row[9] if len(row) > 9 else ""
         task = {"skill": skill or "", "repo_key": repo_key or "",
-                "env_extra": env_extra or "{}"}
+                "env_extra": env_extra or "{}", "agent_type": agent_type or ""}
         try:
             enabled = tt.no_progress_enabled(task, cfg)
             threshold, _src = tt.no_progress_timeout_sec(task, cfg)

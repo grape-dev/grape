@@ -1259,7 +1259,7 @@ _A2A_SKIP_RESERVED_KEYS = (
     # Issue #4922：409/跳过响应必须透出可读原因、缺失字段与可执行提示。
     "error_message", "missing_fields", "hint", "example",
     # Issue #5357：失败码细分后回填的生命周期上下文只由构造器写。
-    "task_status", "issue_state",
+    "task_status", "issue_state", "state_source",
     # Issue #4811：统一失败信封字段只由构造器写，extra 不得覆盖。
     "code", "reason_code", "retryable", "queue", "details",
     # Issue #5339：去重原因码与结构化恢复建议只由构造器写。
@@ -1325,6 +1325,7 @@ def _a2a_skip_response(skipped: str, *, reason: str = "", detail: dict | None = 
                        mirror_message_to_detail: bool = False,
                        task_status: str = "",
                        issue_state: str = "",
+                       state_source: str = "",
                        handoff_result: str = HANDOFF_RESULT_REJECTED) -> JSONResponse:
     """Issue #2555：A2A 跳过响应单点收口（只增不删，既有键保持原值）。
 
@@ -1394,6 +1395,10 @@ def _a2a_skip_response(skipped: str, *, reason: str = "", detail: dict | None = 
         content["task_status"] = str(task_status)
     if issue_state:
         content["issue_state"] = str(issue_state)
+    # Issue #6047：状态来源（vcs / platform_task）与生命周期上下文字段并列透出，
+    # 调用方无需解析 detail 即可判断恢复路径。
+    if state_source:
+        content["state_source"] = str(state_source)
     if original_event:
         content["original_event"] = original_event
     if error_code:
@@ -2478,7 +2483,9 @@ class A2AHandoffBody(BaseModel):
                     "门禁（issue+scene+agent 时间窗）更换 idempotency_key 无效。修复轮建议"
                     "使用带轮次/PR head sha 的新键（如 issue-<N>-a2a-qa-r<轮次>-<sha7>）。"
                     "Issue #5379：force=true 同时放行 QA 复审的 qa_review_* 门禁（合法重审/"
-                    "人工强制场景），不绕过真实并发保护。")
+                    "人工强制场景），不绕过真实并发保护。Issue #6047：对「平台任务 cancelled "
+                    "且 VCS Issue 仍 open」的生命周期门禁，force=true 可越过并立即重发；"
+                    "VCS Issue 已 closed / VCS 状态不可确认（unknown）时 force=true 一律不放行。")
     source_event_seq: int = Field(
         default=0,
         description="Issue #2050：源段事件 seq（结构化 handoff 调用必带）。"
@@ -4030,6 +4037,7 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
         # Issue #5990：组合判定平台 status/stage 与 VCS state。真实关闭 = 两者均关闭；
         # 平台终态 + VCS open 属同步漂移（drift/recoverable），force=true 可重发恢复。
         _lifecycle_drift_force_recoverable = False
+        _allow_cancelled_handoff = False
         if issue_number:
             from src.api.a2a_dispatch_idempotency import (
                 check_issue_lifecycle, record_dispatch_block_skip)
@@ -4037,6 +4045,11 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
             _lifecycle = await _aio_closed.to_thread(
                 check_issue_lifecycle, repo_key, issue_number)
             _block_code = str((_lifecycle or {}).get("code") or "")
+            _task_status = str((_lifecycle or {}).get("task_status") or "")
+            _issue_state = str((_lifecycle or {}).get("issue_state") or "")
+            _state_source = str((_lifecycle or {}).get("state_source") or "")
+            _state_source_detail = str(
+                (_lifecycle or {}).get("state_source_detail") or "")
             if _block_code and _force and bool(_lifecycle.get("drift")) and bool(
                     _lifecycle.get("recoverable")):
                 # Issue #5990：漂移场景的唯一 agent 可达恢复路径——handoff 调用方通常
@@ -4066,10 +4079,20 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
                             f"A2A #5357: cancelled issue #{issue_number} has delivered "
                             f"upstream conclusion → auto-recover handoff to {agent_name} "
                             f"(Issue #4933)")
+                        _allow_cancelled_handoff = True
+                    elif _force and _issue_state == "open":
+                        # Issue #6047：force=true 仅对「平台任务 cancelled 且 VCS 仍 open」
+                        # 组合允许重发；VCS closed（check_issue_lifecycle 会升级为
+                        # issue_closed）或 VCS 状态不可确认（unknown）一律不回退。
+                        _allow_cancelled_handoff = True
+                        log.info(
+                            f"A2A #6047: force=true re-dispatch cancelled task "
+                            f"issue=#{issue_number} repository={repository} "
+                            f"agent={agent_name} issue_state={_issue_state} "
+                            f"source={_state_source_detail or _state_source}")
             if (_block_code and not _cancelled_recoverable
-                    and not _lifecycle_drift_force_recoverable):
-                _task_status = str(_lifecycle.get("task_status") or "")
-                _issue_state = str(_lifecycle.get("issue_state") or "")
+                    and not _lifecycle_drift_force_recoverable
+                    and not _allow_cancelled_handoff):
                 _platform_status = str(
                     _lifecycle.get("platform_status") or _task_status or "unknown")
                 _vcs_state = str(
@@ -4080,8 +4103,8 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
                 _recoverable = bool(_lifecycle.get("recoverable"))
                 _block_detail = record_dispatch_block_skip(
                     repo_key, issue_number, agent_name, _block_code,
-                    task_status=_platform_status, issue_state=_vcs_state,
-                    source=_state_source)
+                    task_status=_task_status, issue_state=_issue_state,
+                    source=_state_source, source_detail=_state_source_detail)
                 _block_error_code = {
                     "task_cancelled": A2A_TASK_CANCELLED,
                     "task_failed": A2A_TASK_FAILED,
@@ -4118,6 +4141,7 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
                     queue=False, error_code=_block_error_code,
                     hint=_block_hint,
                     task_status=_task_status, issue_state=_issue_state,
+                    state_source=_state_source,
                     extra={"platform_status": _platform_status,
                            "vcs_state": _vcs_state,
                            "platform_stage": _stage,
@@ -4136,6 +4160,7 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
                         "issue_user_state": _issue_state,
                         "status": _task_status,
                         "state_source": _state_source,
+                        "state_source_detail": _state_source_detail,
                         "audit": _block_detail,
                     }), _a2a_degraded)
 
@@ -4283,6 +4308,13 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
                     log.info(
                         f"A2A: cancelled issue #{issue_number} has delivered upstream "
                         f"conclusion → auto-recover handoff to {agent_name} (Issue #4933)")
+                elif _allow_cancelled_handoff:
+                    # Issue #6047：force=true 已在生命周期门禁确认「VCS 仍 open」，
+                    # 此处的历史 cancelled 门禁同样放行，避免二次拦截。
+                    log.info(
+                        f"A2A #6047: force=true bypass cancelled gate "
+                        f"issue=#{issue_number} repository={repository} "
+                        f"agent={agent_name} (VCS open)")
                 else:
                     _cancel_reason = _a2a_skip_reason(
                         "task_cancelled", issue_number=issue_number)
@@ -4297,6 +4329,7 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
                         error_code=A2A_TASK_CANCELLED,
                         hint=_a2a_lifecycle_hint("task_cancelled"),
                         task_status="cancelled", issue_state="",
+                        state_source="platform_task",
                         detail={
                             "issue_number": native_issue_number(issue_number),
                             "repository": repository,
@@ -4304,6 +4337,7 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
                             "issue_state": "",
                             "status": "cancelled",
                             "recoverable": False,
+                            "state_source": "platform_task",
                         }), _a2a_degraded)
         seq = 0
 

@@ -86,7 +86,7 @@ _rt_db = _DomainDbProxy()
 
 from src.domains.runtime.vcs.adapter import normalize_event, get_event_header
 from src.domains.runtime.vcs.event_types import pr_update_triggers_subscription as _pr_update_triggers_subscription
-from src.api.routing import NON_ISSUE_EVENT_ROUTE, PR_DEFAULT_AGENT, ISSUE_EVENT_TYPES, PR_EVENT_TYPES
+from src.api.routing import NON_ISSUE_EVENT_ROUTE, PR_DEFAULT_AGENT, ISSUE_EVENT_TYPES, PR_EVENT_TYPES, ISSUE_CLOSED
 from src.api.event_store import get_issue_summary
 from src.kernel.session_manager import db, db_lock
 from src.kernel.token_service import is_auth_401_error
@@ -103,6 +103,8 @@ from src.kernel.issue_ident import (
 )
 # Issue #4065：结果评论投递指标（reason 限枚举 + 连续失败告警），kernel 可安装收集器
 from src.kernel import comment_metrics as _comment_metrics
+# Issue #6048：agent_tasks 创建/入队失败指标（fail-closed 收口的结构化观测面）
+from src.kernel import create_task_metrics as _create_task_metrics
 from src.kernel.self_loop_guard import SELF_LOOP_EVENT_TYPES
 
 from src.domains.runtime.engine.direct_executor import (  # noqa: F401 — Phase 3 (#699) 迁往 direct_executor
@@ -132,6 +134,61 @@ def __getattr__(name: str):
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 from src.kernel.event_scope import COMMENT_EVENT_TYPES as _COMMENT_EVENT_TYPES
+
+
+CREATE_TASK_FAILED_CODE = "CREATE_TASK_FAILED"
+
+
+def _exc_summary(exc) -> dict:
+    """异常脱敏摘要（Issue #6048）：类型 + 模块 + 首帧 + 截断消息。
+
+    只提取定位所需字段，消息经 create_task_metrics.redact_summary 去掉常见凭据
+    形态，避免 token/密钥被写进 events.failure_info 或日志。
+    """
+    _type = type(exc).__name__
+    _module = getattr(type(exc), "__module__", "") or ""
+    _frame = ""
+    try:
+        import traceback
+        _tb = traceback.extract_tb(exc.__traceback__)
+        if _tb:
+            _last = _tb[-1]
+            _frame = f"{_last.filename.rsplit('/', 1)[-1]}:{_last.lineno}:{_last.name}"
+            if not _module:
+                _module = str(getattr(_last, "module", "") or "")
+    except Exception as e:  # noqa: BLE001 - 归因失败不影响收口
+        log.debug(f"pipeline: error attribution failed {_type}: {e}")
+    return {
+        "error_type": _type,
+        "module": _module,
+        "first_frame": _frame,
+        "message": _create_task_metrics.redact_summary(exc, limit=200),
+    }
+
+
+def _observe_create_task_failure(reason: str, repo_key: str, seq, detail,
+                                 phase: str = "dispatch") -> None:
+    """记录创建/入队失败指标；连续达阈值时打结构化 ERROR 告警行（Issue #6048）。"""
+    try:
+        _obs = _create_task_metrics.observe_failure(reason, repo_key or "")
+        if _obs.get("alert"):
+            log.error(f"CREATE_TASK_FAILED_ALERT consecutive={_obs['consecutive']} "
+                      f"threshold={_obs['threshold']} reason={_obs['reason']} "
+                      f"repo={repo_key or '-'} seq={seq or '-'} phase={phase} "
+                      f"detail={_create_task_metrics.redact_summary(detail, limit=300)}")
+    except Exception as _oe:  # noqa: BLE001 - 观测失败不阻断收口
+        log.warning(f"Pipeline: create_task failure metric failed seq={seq}: {_oe}")
+
+
+def record_create_task_failure(reason: str, repo_key: str, seq, detail,
+                               phase: str = "dispatch") -> None:
+    """跨模块公共入口（Issue #6048 复审）：避免 routes 直接 import 私有符号。"""
+    _observe_create_task_failure(reason, repo_key, seq, detail, phase=phase)
+
+
+def fail_event(seq: int, reason: str, exit_code: int = 1, diag: dict = None):
+    """跨模块公共入口（Issue #6048 复审）：统一 fail-closed 收口。"""
+    _fail_event(seq, reason, exit_code=exit_code, diag=diag)
 
 
 def _self_loop_clear_bypass_allows(evt: dict, repo_key: str, event_type: str) -> bool:
@@ -256,8 +313,8 @@ def _scene_user_id(repo_key: str, issue_id: str, actor: str = "", scene_id: str 
             log.info(f"Pipeline: scene owner fallback hit -> uid={_scene_uid} "
                      f"scene={scene_id or '-'} issue={issue_id or '-'} (Issue #4486)")
             return _scene_uid
-    except Exception:
-        pass
+    except Exception as e:  # noqa: BLE001 - scene owner 回退失败按无回退处理
+        log.debug(f"pipeline: scene owner fallback failed repo={repo_key} scene={scene_id}: {e}")
     return 0
 
 
@@ -617,8 +674,8 @@ def _scene_qa_skill(repo_key: str, scene_id: str, matches: list) -> str:
             qa_node = next((n for n in nodes if n.get("tag") == "qa" and n.get("enabled", True)), None)
             if qa_node:
                 return qa_node.get("skill", "") or ""
-    except Exception:
-        pass
+    except Exception as e:  # noqa: BLE001 - qa 节点查询失败按无节点处理
+        log.debug(f"pipeline: scene qa node lookup failed repo={repo_key} scene={scene_id}: {e}")
     return ""
 
 
@@ -1110,7 +1167,8 @@ def _query_pr_review_dedupe_rows(repo_key: str, dedupe_key: str,
             continue
         try:
             dt = datetime.fromisoformat(str(normalize_event_time(raw)).replace("Z", "+00:00"))
-        except Exception:
+        except Exception as e:  # noqa: BLE001 - 单条时间戳解析失败跳过该条
+            log.debug(f"pipeline: event time parse skipped raw={raw!r}: {e}")
             continue
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=timezone.utc)
@@ -1142,8 +1200,8 @@ def _record_pr_review_skip(repo_key: str, event_type: str, pr_number, dedupe_key
                 _row = c.fetchone()
                 if _row and _row[0]:
                     report_id = _row[0]
-        except Exception:
-            pass
+        except Exception as e:  # noqa: BLE001 - report_id 反查失败仅降级为无 id
+            log.debug(f"pipeline: dedupe report id lookup failed repo={repo_key} seq={_seq}: {e}")
     detail = (f"key={dedupe_key} reason={reason} existing_task_seq={_seq} "
               f"report_id={report_id} status={_status}")
     try:
@@ -1251,8 +1309,8 @@ def is_plugin_mode() -> bool:
         _mode = (get_meta_value("pipeline_mode") or "").strip().lower()
         if _mode:
             return _mode == "plugin"
-    except Exception:
-        pass
+    except Exception as e:  # noqa: BLE001 - meta 读取失败回退 env 判定
+        log.debug(f"pipeline: pipeline_mode meta read failed, fallback to env: {e}")
     return os.environ.get("GRAPE_PIPELINE_MODE", "plugin").lower() == "plugin"
 
 
@@ -1428,7 +1486,14 @@ def _create_direct_task(repo_key, seq, agent_type, backend, skill_name,
     session = get_or_create_agent_session(repo_key, agent_type, backend or "")
     agent_session_id = session.get("id", "")
     if not agent_session_id:
-        log.warning(f"create_direct_task: no agent_session_id for {repo_key}/{agent_type}")
+        log.error(f"create_direct_task: no agent_session_id for {repo_key}/{agent_type}")
+        _observe_create_task_failure(
+            "insert_failed", repo_key, seq, "no agent_session_id")
+        if seq and not skip_event_config:
+            _fail_event(seq, "任务行创建失败：无 agent_session_id", diag={
+                "code": CREATE_TASK_FAILED_CODE, "phase": "dispatch",
+                "module": "event_pipeline._create_direct_task",
+                "first_frame": "_create_direct_task:no_session"})
         return ""
 
     # 更新 session 的 runtime_id 为实际执行引擎（pick_engine 结果可能与创建时不同）
@@ -1541,8 +1606,18 @@ def _create_direct_task(repo_key, seq, agent_type, backend, skill_name,
     except Exception as e:
         # 排障关键：这里是"任务行没落库"的唯一出口，必须 ERROR 级别带栈（2026-10-19 事故：
         # 缺 pool_engine_source 列值 → ValueError 被 warning 吞掉 → 排障断链）
-        log.error(f"create_direct_task failed for seq={seq}（任务行未落库，事件将卡 running 被 sweeper 判 failed）: {e}",
+        _sum = _exc_summary(e)
+        log.error(f"create_direct_task failed for seq={seq} type={_sum['error_type']} "
+                  f"module={_sum['module']} frame={_sum['first_frame']} "
+                  f"（任务行未落库，已走 fail-closed 收口）: {_sum['message']}",
                   exc_info=True)
+        # Issue #6048：此出口原为 fail-open（只 log 后 return ""，事件卡 running 等 sweeper
+        # 判死）。并入统一收口：指标 + 事件结构化终态，杜绝第二个静默失败通道。
+        _observe_create_task_failure("insert_failed", repo_key, seq, e)
+        if seq and not skip_event_config:
+            _fail_event(seq, f"任务行创建失败 {_sum['message'][:150]}", diag={
+                "code": CREATE_TASK_FAILED_CODE, "phase": "dispatch",
+                "module": _sum["module"], "first_frame": _sum["first_frame"]})
         return ""
     finally:
         if dispatch_lease:
@@ -1555,6 +1630,10 @@ def _create_direct_task(repo_key, seq, agent_type, backend, skill_name,
             update_event_status(seq, "running")
         except Exception as _ee:
             log.warning(f"create_direct_task: set event {seq} running failed: {_ee}")
+    try:
+        _create_task_metrics.observe_success(repo_key)
+    except Exception:
+        pass
     return task_id
 
 
@@ -1773,13 +1852,22 @@ def _update_direct_task(seq, status, exit_code=0, result_text="", errors=None):
                 _merged = []
                 if _row and _row[0]:
                     try:
-                        _merged = [e for e in json.loads(_row[0])
-                                   if isinstance(e, str) and e.strip()]
+                        _parsed = json.loads(_row[0])
+                        _merged = ([e for e in _parsed if (isinstance(e, dict) or str(e).strip())]
+                                   if isinstance(_parsed, list) else [_parsed])
                     except (json.JSONDecodeError, TypeError):
                         _merged = [_row[0]]
                 try:
-                    _new = [str(e).strip()[:500] for e in json.loads(errors)
-                            if str(e).strip()] if errors else []
+                    # Issue #6026：保留结构化 dict 条目（error_code 可聚合），
+                    # 仅对字符串条目做空白裁剪/截断。
+                    _new = []
+                    for e in (json.loads(errors) if errors else []):
+                        if isinstance(e, dict):
+                            _new.append(e)
+                        else:
+                            _s = str(e).strip()[:500]
+                            if _s:
+                                _new.append(_s)
                 except (json.JSONDecodeError, TypeError):
                     _new = []
                 for _e in _new:
@@ -3522,6 +3610,41 @@ def _no_remote_online_engine_5294() -> bool:
         return False
 
 
+def _maybe_autoclose_issue_closed(repo_key: str, event_type: str, evt: dict,
+                                  issue_id: str) -> dict:
+    """Issue #6020：``issue_closed`` 的真实入口（单一接入点）。
+
+    canonical 归一后，close 统一为 ``issue_closed``；该事件既不在
+    ``_STAGE_EVENT_AGENT_MAP``（路由为空、会在 3.2 前 return），现网 L1 规则库也无
+    ``issue_closed/close`` 副作用，因此必须独立接入，不能依赖 L1/3.2 兜底。
+
+    仅在 ``issue_closed`` 且命中自动收口（含重复事件短路）时返回 ``handled=True``；
+    开关关闭 / 存在在跑节点或代码产物 / 非本事件类型一律 ``handled=False``，调用方
+    继续原有逻辑，行为与现状一致。
+    """
+    _out = {"enabled": False, "applied": False, "skip_existing_close": False,
+            "handled": False, "reason": ""}
+    if event_type != ISSUE_CLOSED:
+        _out["reason"] = "not_issue_closed"
+        return _out
+    _num = str(issue_id or "").lstrip("#")
+    if not is_actionable_issue_number(_num):
+        _out["reason"] = "invalid_issue"
+        return _out
+    try:
+        from src.domains.runtime.issue_closed_autoclose import (
+            handle_issue_closed_event)
+        result = handle_issue_closed_event(repo_key, native_issue_number(_num), evt)
+    except Exception as e:  # noqa: BLE001 - 自动收口失败降级为原逻辑，不阻塞事件
+        log.warning(f"Pipeline: issue_closed autoclose failed "
+                    f"{repo_key}/#{_num}: {e}")
+        _out["reason"] = "error"
+        return _out
+    _out.update(result or {})
+    _out["handled"] = bool(_out.get("skip_existing_close"))
+    return _out
+
+
 def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
                  repo_key_override: str = "", replay: bool = False,
                  self_loop_clear_bypass: dict = None) -> dict:
@@ -4142,6 +4265,25 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
                     return result
         except Exception as _loop_e:
             log.warning(f"Pipeline: comment loop metadata check failed (allow-through): {_loop_e}")
+
+    # Issue #6020：issue_closed 的真实入口——必须在阶段路由早退（无路由）与 L1
+    # 规则库之外独立接入，否则「开关开启→自动收口」在真实事件路径不可达。
+    # 仅命中收口/重复事件时短路；开关关闭或存在在跑节点/代码产物时 handled=False，
+    # 继续后续 L1/路由逻辑，行为与现状一致。
+    # ``replay=True`` 是 redispatch 对历史事件的重放（Issue #2381）：重放旧的
+    # issue_closed 会错误取消当前活跃卡片，且 cancelled 不可逆，故重放一律跳过。
+    if event_type == ISSUE_CLOSED and not replay:
+        _ac = _maybe_autoclose_issue_closed(repo_key, event_type, evt, _pre_issue_id)
+        if _ac.get("handled"):
+            log.info(f"Pipeline: issue_closed autoclose "
+                     f"{repo_key}/#{_pre_issue_id} reason={_ac.get('reason')} "
+                     f"(skip remaining pipeline)")
+            from src.api.event_store import append_skipped_event
+            append_skipped_event(repo_key, event_type,
+                                 f"issue_closed_autoclose:{_ac.get('reason')}",
+                                 issue_id=_pre_issue_id)
+            result["skipped"] = f"issue_closed_autoclose:{_ac.get('reason')}"
+            return result
 
     # 2.2 L1 事件准入过滤（Issue #49，可配置规则 event_action_filter）
     # 按 action + 操作者 + changes 判定：过滤无意义动作、edit 需 description 变更、PR update 按操作者、
@@ -5830,17 +5972,68 @@ def _fail_event(seq: int, reason: str, exit_code: int = 1, diag: dict = None):
             error_type=_error_type, phase=_phase, message=_result, exit_code=exit_code,
             module=str((diag or {}).get("module") or ""),
             port=str((diag or {}).get("port") or ""),
-            first_frame=str((diag or {}).get("first_frame") or ""))
+            first_frame=str((diag or {}).get("first_frame") or ""),
+            # Issue #6048：机器可读失败码落 failure_info.error_code，前端/巡检可直接分流
+            # CREATE_TASK_FAILED / NO_TASK_ROW，不再只能靠 error_type=DispatchError 猜。
+            error_code=_code)
         _now = datetime.now(timezone.utc).isoformat()
-        update_event_complete(seq, "failed", exit_code=exit_code,
-                              completed_at=_now, result=_result,
-                              failure_info=_fi)
+        # Issue #6048：终态写库自身失败是第二层 fail-open——重试后仍失败必须补偿直写
+        # 最小终态 + ERROR + 指标，绝不让事件停在 running 等 sweeper 用无归因文案判死。
+        _write_err = None
+        for _attempt in range(3):
+            try:
+                update_event_complete(seq, "failed", exit_code=exit_code,
+                                      completed_at=_now, result=_result,
+                                      failure_info=_fi, raise_on_error=True)
+                _write_err = None
+                break
+            except Exception as _we:  # noqa: BLE001 - 重试后补偿
+                _write_err = _we
+                if _attempt < 2:
+                    try:
+                        import time as _time
+                        _time.sleep(0.05 * (_attempt + 1))
+                    except Exception:
+                        pass
+        if _write_err is not None:
+            # R1（复审）：低层 write 可能真实抛错（raise_on_error=True），此处读库也必须
+            # 用 runtime 域连接 + 同一把域锁，避免 own-DSN 拓扑下锁与连接不同源。
+            from src.domains.runtime.event_store import db as _es_db, db_lock as _es_lock
+            _repo_key = ""
+            try:
+                with _es_lock:
+                    _rc = _es_db.cursor()
+                    _rc.execute("SELECT repo_key FROM events WHERE seq=?", (seq,))
+                    _rr = _rc.fetchone()
+                    _repo_key = (_rr[0] or "") if _rr else ""
+            except Exception:
+                pass
+            _obs = _create_task_metrics.observe_failure(
+                "fail_event_write_failed", _repo_key)
+            log.error(f"CREATE_TASK_FAILED_ALERT consecutive={_obs['consecutive']} "
+                      f"threshold={_obs['threshold']} reason=fail_event_write_failed "
+                      f"repo={_repo_key or '-'} seq={seq} "
+                      f"detail={_create_task_metrics.redact_summary(_write_err, limit=300)}")
+            # 补偿：绕过终态收尾胶水直写最小可读终态，保证事件不悬停 running。
+            try:
+                with _es_lock:
+                    _cc = _es_db.cursor()
+                    _cc.execute(
+                        "UPDATE events SET status='failed', exit_code=?, completed_at=?, "
+                        "result=? WHERE seq=? AND status IN ('pending','running','dispatched')",
+                        (exit_code, _now, _result, seq))
+                    _es_db.commit()
+                    if _cc.rowcount > 0:
+                        log.error(f"Pipeline: _fail_event compensated seq={seq} -> failed "
+                                  f"after write retries exhausted")
+            except Exception as _ce:
+                log.error(f"Pipeline: _fail_event compensation failed seq={seq}: {_ce}")
         # Issue #476：诊断上下文写入 events.payload._fail_diag（幂等：已存在不覆盖）
         if diag:
             try:
-                from src.kernel.session_manager import db, db_lock
-                with db_lock:
-                    c = _rt_db.cursor()
+                from src.domains.runtime.event_store import db as _es_db, db_lock as _es_lock
+                with _es_lock:
+                    c = _es_db.cursor()
                     c.execute("SELECT status, payload FROM events WHERE seq=?", (seq,))
                     _cur = c.fetchone()
                     if _cur and _cur[0] == "failed":
@@ -5855,13 +6048,13 @@ def _fail_event(seq: int, reason: str, exit_code: int = 1, diag: dict = None):
                             _payload["_fail_diag"] = dict(diag)
                             c.execute("UPDATE events SET payload=? WHERE seq=?",
                                       (json.dumps(_payload, ensure_ascii=False), seq))
-                            _rt_db.commit()
+                            _es_db.commit()
             except Exception as _de:
                 log.warning(f"Pipeline: _fail_event diag write failed seq={seq}: {_de}")
         # 同步更新 agent_tasks 表（如果有关联的 task）
-        from src.kernel.session_manager import db, db_lock
-        with db_lock:
-            c = _rt_db.cursor()
+        from src.domains.runtime.event_store import db as _es_db, db_lock as _es_lock
+        with _es_lock:
+            c = _es_db.cursor()
             c.execute(
                 "UPDATE agent_tasks SET status='failed', completed_at=?, "
                 "exit_code=COALESCE(exit_code, ?), "
@@ -5870,15 +6063,17 @@ def _fail_event(seq: int, reason: str, exit_code: int = 1, diag: dict = None):
                 (_now, exit_code,
                  json.dumps([_result][:500]) if _result else None, seq)
             )
-            _rt_db.commit()
+            _es_db.commit()
             if c.rowcount > 0:
                 log.info(f"Pipeline: synced agent_tasks event_seq={seq} -> failed")
         # Issue #4238：失败终态回写需求——无其它在跑节点时 issue.status -> failed。
         # 与 event_store 共用同一胶水（mark_issue_failed_after_event），避免重复实现与口径漂移。
         try:
-            from src.domains.runtime.event_store import mark_issue_failed_after_event
-            with db_lock:
-                _fk = _rt_db.cursor()
+            from src.domains.runtime.event_store import (
+                db as _es_db, db_lock as _es_lock, mark_issue_failed_after_event,
+            )
+            with _es_lock:
+                _fk = _es_db.cursor()
                 _fk.execute("SELECT repo_key, issue_id FROM events WHERE seq=?", (seq,))
                 _fr = _fk.fetchone()
             if _fr:
@@ -5889,7 +6084,7 @@ def _fail_event(seq: int, reason: str, exit_code: int = 1, diag: dict = None):
         _rollback_auto_advance_stage(seq)
         log.info(f"Pipeline: event {seq} -> failed ({_result[:80]})")
     except Exception as e:
-        log.warning(f"Pipeline: _fail_event failed for seq={seq}: {e}")
+        log.error(f"Pipeline: _fail_event failed for seq={seq}: {e}")
 
 
 # 排队派发重入锁（Issue #1667 审查修复④）：
@@ -6821,7 +7016,12 @@ def _enqueue_pipeline_task(repo_key, seq, agent_type, backend, skill_name, evt,
                 runtime_id = _local_ids[0]
                 log.info(f"Pipeline enqueue: legacy runtime_id=0 -> local direct engine {runtime_id} seq={seq}")
             else:
-                _fail_event(seq, "入队失败：无可用引擎（runtime_id 为空）")
+                _observe_create_task_failure(
+                    "enqueue_failed", repo_key, seq, "no available engine (runtime_id=0)")
+                _fail_event(seq, "入队失败：无可用引擎（runtime_id 为空）", diag={
+                    "code": CREATE_TASK_FAILED_CODE, "phase": "dispatch",
+                    "module": "event_pipeline._enqueue_pipeline_task",
+                    "first_frame": "_enqueue_pipeline_task:no_engine"})
                 return ""
     # Issue #630：技能物化完整性校验门禁（enqueue 前，fail-fast）——配置了技能但
     # 内容源全缺失（空壳技能行，如 sid=3276 vod-cli-crossrepo）时显式告警并阻断派发，
@@ -6900,8 +7100,12 @@ def _enqueue_pipeline_task(repo_key, seq, agent_type, backend, skill_name, evt,
             prompt = build_devops_agent_prompt(evt, [], "", [skill_name] if skill_name else [agent_type],
                                   skill_path=skill_path, runtime_id=runtime_id, agent_type=agent_type)
     except Exception as e:
-        log.warning(f"Pipeline enqueue: prompt build failed: {e}")
-        _fail_event(seq, f"入队失败：prompt 构建异常 {str(e)[:150]}")
+        log.error(f"Pipeline enqueue: prompt build failed: {e}")
+        _sum = _exc_summary(e)
+        _observe_create_task_failure("prompt_failed", repo_key, seq, e, phase="prompt")
+        _fail_event(seq, f"入队失败：prompt 构建异常 {_sum['message'][:150]}", diag={
+            "code": CREATE_TASK_FAILED_CODE, "phase": "prompt",
+            "module": _sum["module"], "first_frame": _sum["first_frame"]})
         return ""
 
     from src.kernel.prompt_builder import resolve_task_server_env
@@ -7079,10 +7283,21 @@ def _enqueue_pipeline_task(repo_key, seq, agent_type, backend, skill_name, evt,
             allow_user=False,
         )
     except Exception as e:
-        log.warning(f"Pipeline enqueue: enqueue_task failed for seq={seq}: {e}")
-        _fail_event(seq, f"enqueue_task error {str(e)[:150]}")
+        _sum = _exc_summary(e)
+        log.error(f"Pipeline enqueue: enqueue_task failed for seq={seq} "
+                  f"type={_sum['error_type']} module={_sum['module']} "
+                  f"frame={_sum['first_frame']}: {_sum['message']}")
+        _observe_create_task_failure("enqueue_failed", repo_key, seq, e)
+        _fail_event(seq, f"enqueue_task error {_sum['error_type']}: {_sum['message'][:150]}", diag={
+            "code": CREATE_TASK_FAILED_CODE, "phase": "dispatch",
+            "module": _sum["module"], "first_frame": _sum["first_frame"]})
         return ""
     _mode_tag = "plugin" if is_plugin_mode() else "legacy"
+    # Issue #6048：成功入队清零该仓库连续创建失败计数（告警只在连续失败时触发）
+    try:
+        _create_task_metrics.observe_success(repo_key)
+    except Exception:
+        pass
     log.info(f"Pipeline: enqueued task={tid} seq={seq} repo={repo_key} agent={agent_type} engine={runtime_id} issue_session={issue_session_id or '-'} mode={get_execution_mode()} dispatch={_mode_tag} pool_tag={_pool_tag or '-'}")
 
     # 方案 B self-run 兜底已移除（local-claimer 设计第二个 PR，2026-10-14 issue #6 复发后）：
@@ -7613,8 +7828,18 @@ def _submit_direct_linked_prs(env_extra: dict, repo_key: str, issue_id: str,
                      f"{_bot_name}@noreply.git.com"],
                     capture_output=True, text=True, timeout=10)
 
-            # 2/3. stage 未提交改动并剔除平台自产物（Issue #6063：双通道共用 repogit helper）
-            _stage = repogit.stage_linked_worktree_changes(_wt_dir)
+            # 2/3. stage 未提交改动并剔除平台自产物（Issue #6063：双通道共用 repogit
+            # helper；Issue #6036：helper 内同时剔除敏感/运行时路径并做凭据 fail-closed）
+            _stage = repogit.stage_linked_worktree_changes(
+                _wt_dir, session_token=env_extra.get("GRAPE_SESSION_TOKEN", ""))
+            if not _stage.get("ok"):
+                _why = _stage.get("reason") or "stage_failed"
+                _log.warning(f"direct linked PR: staging blocked for {_rk}: {_why} "
+                             f"hits={_stage.get('hits') or []} "
+                             f"error={_stage.get('error') or ''}")
+                _results.append({"repo_key": _rk, "status": "failed",
+                                 "reason": f"credential/staging guard: {_why}"})
+                continue
             _has_staged = _stage["has_staged"]
 
             # 4. 检查是否有领先于 base 分支的提交
@@ -7662,7 +7887,24 @@ def _submit_direct_linked_prs(env_extra: dict, repo_key: str, issue_id: str,
             if _r_push is None or _r_push.returncode != 0:
                 _err = (_r_push.stderr[:300] if _r_push else "git exec failed") if _r_push else "git exec failed"
                 _log.warning(f"direct linked PR: push failed {_rk}: {_err}")
-                _results.append({"repo_key": _rk, "status": "failed", "reason": f"push: {_err[:100]}"})
+                _entry = {"repo_key": _rk, "status": "failed", "reason": f"push: {_err[:100]}"}
+                # Issue #6045：写路径 push 失败若为仓库归档，归一为结构化证据并观测，
+                # 避免「仓库状态故障」被静默表现为代码交付失败。
+                try:
+                    from src.domains.runtime.engine.repo_archive_watch import classify_write_failure
+                    _archive = classify_write_failure(
+                        _rk, _err, evidence=f"linked-pr push {_wt_branch}")
+                    if _archive:
+                        _entry.update({
+                            "error_code": _archive["error_code"],
+                            "request_id": _archive.get("request_id") or "",
+                            "failure_layer": _archive.get("failure_layer") or "",
+                            "failed_at": _archive.get("failed_at") or "",
+                            "archive_reason": _archive.get("reason") or "",
+                        })
+                except Exception as _oae:  # noqa: BLE001 - 观测失败不改变失败语义
+                    _log.warning(f"direct linked PR: repo_archive observe failed {_rk}: {_oae}")
+                _results.append(_entry)
                 continue
 
             # 7. create PR（Issue #6063：主仓字段用真实主仓 repo_key，不用关联仓 _rk）
@@ -8095,22 +8337,41 @@ def _record_result_comment_skipped(reason, repo_key, issue_ident, agent_type, ta
         task_id, seq, _rk, _ident, idem_key=f"skip:{_reason}:{_ident}")
 
 
-def _record_result_card_fallback(conclusion, repo_key, issue_ident, agent_type, task_id, seq):
-    """Issue #4065：无有效 issue_number 的结果落卡片/事件流（不发评论，留痕可读）。
+def _record_result_card_fallback(conclusion, repo_key, issue_ident, agent_type, task_id, seq,
+                                 reason="no_deliverable_issue_number", detail="",
+                                 event_seq=None):
+    """Issue #4065/#6026：评论无法投递时把结果落卡片/事件流（留痕可读）。
 
     结果正文本身已由 `update_event_complete(result=...)` 写入 events.result；
-    这里补一条任务级留痕（结论截断 500 字），任务中心/事件流可直接看到「结果去哪了」。
+    这里补一条任务级留痕（结论截断 500 字 + 失败原因 + 事件链接），任务中心/
+    事件流可直接看到「结果去哪了」。Issue #6026 起，上游投递失败（含账号安全
+    策略拦截）也走此兜底，不再只打一行 WARNING 丢掉结论。
     """
     _rk = repo_key or ""
     _ident = str(issue_ident or "")
+    _event_seq = event_seq if event_seq not in (None, "") else seq
     log.warning(f"RESULT_CARD_FALLBACK ident={_ident} repo={_rk} task_id={task_id or '-'} "
-                f"reason=no_deliverable_issue_number agent={agent_type or '-'}")
+                f"reason={reason} agent={agent_type or '-'}")
+    _rec = {"error_code": "RESULT_CARD_FALLBACK", "reason": reason,
+            "issue_ident": _ident, "repo_key": _rk, "agent_type": agent_type or "",
+            "conclusion": (conclusion or "")[:500],
+            "at": datetime.now(timezone.utc).isoformat()}
+    if detail:
+        _rec["detail"] = str(detail)[:500]
+    if _event_seq not in (None, ""):
+        _rec["event_seq"] = _event_seq
+        # 深链必须复用仓库唯一约定 handoff_guard.event_detail_url()：
+        # /app/<owner>/<repo>/#event/<seq>。裸 hash 会被登录/仓库上下文吞掉落到首页。
+        try:
+            from src.domains.runtime.handoff_guard import event_detail_url
+            _url = event_detail_url({"event_seq": _event_seq, "repo_key": _rk})
+            if _url:
+                _rec["event_url"] = _url
+        except Exception as _ue:  # noqa: BLE001 - 链接缺失不影响结论留痕
+            log.debug(f"RESULT_CARD_FALLBACK event_url skipped: {_ue}")
     _append_task_error_record(
-        {"error_code": "RESULT_CARD_FALLBACK", "reason": "no_deliverable_issue_number",
-         "issue_ident": _ident, "repo_key": _rk, "agent_type": agent_type or "",
-         "conclusion": (conclusion or "")[:500],
-         "at": datetime.now(timezone.utc).isoformat()},
-        task_id, seq, _rk, _ident, idem_key=f"fallback:{_ident}")
+        _rec, task_id, seq, _rk, _ident,
+        idem_key=f"fallback:{reason}:{_ident}:{_event_seq or ''}")
 
 
 def _task_real_issue_number(task_id, seq, repo_key) -> str:
@@ -8325,6 +8586,18 @@ def _post_result_to_issue(repository: str, issue_number, result_text: str, bot_t
             log.error(f"RESULT_COMMENT_ALERT consecutive={_fail['consecutive']} "
                       f"threshold={_fail['threshold']} reason={_fail['reason']} repo={_rk} "
                       f"ident={issue_number} task_id={task_id or '-'} detail={e}")
+        # Issue #6026：主身份/机器人身份皆投递失败 → 结论落平台内可见记录并给事件链接，
+        # 不再静默丢结论（详情页可读结论 + 失败原因 + 动作）。
+        _fb_reason = "post_failed"
+        try:
+            from src.kernel.account_security import is_account_security_blocked
+            if is_account_security_blocked(None, str(e)):
+                _fb_reason = "account_security_blocked"
+        except Exception:
+            pass
+        _record_result_card_fallback(
+            _conclusion, _rk, issue_number, agent_type, task_id, seq,
+            reason=_fb_reason, detail=str(e)[:500], event_seq=seq)
         return False
 
 
@@ -9459,6 +9732,7 @@ def _post_issue_comment_ledgered(repository: str, issue_num, comment: str, bot_t
     except Exception as _e:  # noqa: BLE001
         _bot_tok = ""
         log.debug(f"bot identity token resolve failed for {_rk}: {_e}")
+    _caller_token = bot_token or ""
     if _bot_tok:
         bot_token = _bot_tok
     elif bot_token:
@@ -9466,16 +9740,41 @@ def _post_issue_comment_ledgered(repository: str, issue_num, comment: str, bot_t
             f"回帖未用 bot 身份（{_rk}）：未取到 bot token，回退调用方 token，"
             f"该评论会以该 token 所属账号发出——请配置仓库 bot 凭据或 "
             f"global_bot_<provider>_token")
-    _c = create_client(_rk, bot_token or "")
-    _resp = _c._request("POST", _c._generic_path(
-        f"/repos/{_c.owner}/{_c.repo}/issues/{_ident}/comments",
-        f"/issues/{_ident}/notes"), {"body": comment})
-    if not isinstance(_resp, dict) or "error" in _resp:
+    # Issue #6026：降级发布链——优先机器人身份；机器人身份被账号安全策略拦截时，
+    # 再尝试调用方身份（若不同），仍失败由上层落平台内记录 + 事件链接。
+    _candidates = []
+    if _bot_tok:
+        _candidates.append(("bot", _bot_tok))
+    if _caller_token and _caller_token != _bot_tok:
+        _candidates.append(("caller", _caller_token))
+    if not _candidates:
+        _candidates.append(("auto", ""))
+    _last_resp = None
+    for _src, _tok in _candidates:
+        _c = create_client(_rk, _tok)
+        _resp = _c._request("POST", _c._generic_path(
+            f"/repos/{_c.owner}/{_c.repo}/issues/{_ident}/comments",
+            f"/issues/{_ident}/notes"), {"body": comment})
+        if isinstance(_resp, dict) and "error" not in _resp:
+            _ledger_record_comment(_provider_of_repo_key(repo_key or repository),
+                                   _rk, repository, _ident, comment, _resp,
+                                   origin_task=origin_task)
+            return True
+        _last_resp = _resp
+        _is_security = False
+        try:
+            from src.kernel.account_security import is_account_security_blocked
+            _is_security = is_account_security_blocked(
+                (_resp or {}).get("status_code"), str((_resp or {}).get("detail") or _resp))
+        except Exception:
+            _is_security = False
+        if _is_security and (_src != _candidates[-1][0]):
+            log.warning(f"结果回帖被账号安全策略拦截（{_rk}，身份={_src}），"
+                        f"尝试降级身份继续发布")
+            continue
         raise RuntimeError(f"post issue comment failed: {_resp}")
-    _ledger_record_comment(_provider_of_repo_key(repo_key or repository),
-                           _rk, repository, _ident, comment, _resp,
-                           origin_task=origin_task)
-    return True
+    # 循环内要么 return 成功，要么 raise；此行为防御性兜底（不可达）。
+    raise RuntimeError(f"post issue comment failed: {_last_resp}")
 
 def _list_issue_comments_card(repo_key: str, repository: str, issue_num, bot_token: str) -> list:
     """卡驱动拉取 Issue 评论列表（D29/S49）。失败抛异常，返回 list。
