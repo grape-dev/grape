@@ -22,16 +22,16 @@ import pytest
 SHELL = pathlib.Path(__file__).resolve().parent.parent.parent / "src" / "api" / "frontend" / "shell"
 LOCALES = SHELL / "locales"
 
-LOCALE_FINGERPRINT = '579a68ba99733d21'
+LOCALE_FINGERPRINT = 'f63aa3b2817d5727'
 
 # 页面 → (当前 cacheVer, 历史下界=base 分支 arch-weekly-11 取值)
 # 2026-12-06 D1（MR !3080 第 1 轮）：skills.json 补 all_offline/health_degraded/
 # scene_scope_repo 三键（zh/en），指纹变化，四页 cacheVer 同步抬档。
 CACHE_VER = {
-    'index.html': ('151', '53'),
-    'admin.html': ('20261203-14', '20261114-23'),
-    'register.html': ('112', '45'),
-    'forgot.html': ('112', '45'),
+    'index.html': ('152', '53'),
+    'admin.html': ('20261203-15', '20261114-23'),
+    'register.html': ('113', '45'),
+    'forgot.html': ('113', '45'),
 }
 
 # 各页面 cacheVer 的取法（三份 auth 页是内联 IIFE，admin 走 I18N.init）

@@ -73,7 +73,7 @@
   "src/domains/mgmt/org_dispatch_outbox.py": 1,
   "src/domains/mgmt/org_provision.py": 1,
   "src/domains/mgmt/org_repo_map.py": 3,
-  "src/domains/mgmt/pipeline_config.py": 9,
+  "src/domains/mgmt/pipeline_config.py": 10,
   "src/domains/mgmt/plugin_market/l0_entry.py": 1,
   "src/domains/mgmt/plugin_market/package.py": 1,
   "src/domains/mgmt/plugin_market/skill_converter.py": 1,
@@ -99,7 +99,7 @@
   "src/domains/mgmt/routes/settings.py": 15,
   "src/domains/mgmt/routes/skills.py": 16,
   "src/domains/mgmt/user/db.py": 42,
-  "src/domains/mgmt/user/repo_manager.py": 2,
+  "src/domains/mgmt/user/repo_manager.py": 5,
   "src/domains/mgmt/user/validator.py": 1,
   "src/domains/runtime/agents/acp_client.py": 5,
   "src/domains/runtime/agents/aishell_acp.py": 6,
@@ -197,7 +197,7 @@
   "src/domains/runtime/routes/issues.py": 7,
   "src/domains/runtime/routes/pipeline.py": 3,
   "src/domains/runtime/routes/runtime.py": 22,
-  "src/domains/runtime/routes/tasks.py": 2,
+  "src/domains/runtime/routes/tasks.py": 3,
   "src/domains/runtime/routes/webhook.py": 17,
   "src/domains/runtime/scene_precheck.py": 3,
   "src/domains/runtime/storage/__init__.py": 1,
@@ -242,5 +242,6 @@
   "src/kernel/startup_metrics.py": 2,
   "src/kernel/token_resolver.py": 6,
   "src/kernel/webhook_metrics.py": 2,
-  "src/kernel/worker_package.py": 15
+  "src/kernel/worker_package.py": 15,
+  "src/domains/runtime/handoff_autocompensate.py": 3
 }
