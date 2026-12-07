@@ -34,7 +34,9 @@ def parse_implementation_repo(carried: Optional[Any]) -> dict:
     rk = (carried.get("target_repo_key")
           or carried.get("target_repository")
           or carried.get("implementation_repository") or "")
-    rk = str(rk or "").strip()
+    if not isinstance(rk, str):
+        return {}
+    rk = rk.strip()
     if not rk or "/" not in rk:
         return {}
     from src.kernel.repo_key import to_repo_key

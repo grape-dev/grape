@@ -7470,12 +7470,13 @@ def _issue_implementation_repo(repo_key: str, issue_id: str) -> dict:
         return {}
     try:
         from src.domains.runtime import public as _rt_public_impl
+        # CS2-01：只读 carried_context 这一列（具名查询），不用 card[10] 位置索引。
         card = _rt_public_impl.read_one_any(
-            "issue_card_row", (repo_key, issue_id.lstrip("#")))
-        if not card or not card[10]:
+            "issue_carried_context_row", (repo_key, issue_id.lstrip("#")))
+        if not card or not card[0]:
             return {}
         from src.kernel.carried_repo import parse_implementation_repo
-        return parse_implementation_repo(card[10])
+        return parse_implementation_repo(card[0])
     except Exception:
         return {}
 

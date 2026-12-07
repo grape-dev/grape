@@ -5204,11 +5204,12 @@ def _issue_implementation_repo_key(user: dict) -> str:
             return ""
         issue_id = str(row[0] or "")
         repo_key = str(row[1] or "")
-        card = _rt_public.read_one_any("issue_card_row", (repo_key, issue_id.lstrip("#")))
-        if not card or not card[10]:
+        # CS2-01：只读 carried_context 这一列（具名查询），不用 card[10] 位置索引。
+        card = _rt_public.read_one_any("issue_carried_context_row", (repo_key, issue_id.lstrip("#")))
+        if not card or not card[0]:
             return ""
         from src.kernel.carried_repo import parse_implementation_repo
-        return str(parse_implementation_repo(card[10]).get("repo_key") or "")
+        return str(parse_implementation_repo(card[0]).get("repo_key") or "")
     except Exception as e:
         log.debug(f"issue implementation repo resolve skipped: {e}")
         return ""

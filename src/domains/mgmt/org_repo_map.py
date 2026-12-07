@@ -622,12 +622,12 @@ def ensure_repo_entries(org_id: str, rows: "list[dict] | list[str]",
         for start in range(0, len(entries), chunk):
             keys = [k for k, _fn in entries[start:start + chunk]]
             marks = ",".join("?" for _ in keys)
-            rows = c.execute(
+            existing_rows = c.execute(
                 "SELECT repo_key, full_name FROM grape_t_org_repo_map "
                 f"WHERE org_id=? AND repo_key IN ({marks})",
                 (_org, *keys),
             ).fetchall() or []
-            for r in rows:
+            for r in existing_rows:
                 current_names[str(r[0])] = str(r[1] or "").strip()
         inserts = []
         updates = []

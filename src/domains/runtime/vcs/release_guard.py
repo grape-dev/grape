@@ -400,10 +400,24 @@ def _audit_db_target():
 
 
 def _is_missing_column(exc: Exception) -> bool:
-    """仅把「新列不存在」类错误视为可回退旧列的缺列信号。"""
+    """仅把「新列不存在」类错误视为可回退旧列的缺列信号。
+
+    MySQL 1054 的文案本身含 ``unknown column``，SQLite 为 ``no such column`` /
+    ``has no column named``；此外只在驱动把 1054 作为结构化错误码放在异常首参时
+    认码。不做裸 ``"1054"`` 子串匹配——行号/ID/时间戳里出现 1054 会被误判成缺列，
+    从而回退旧列再插一次，重复审计行且把真实错误降级成 WARNING。
+    """
     msg = str(exc).lower()
-    return ("unknown column" in msg or "1054" in msg
-            or "no such column" in msg or "has no column named" in msg)
+    if ("unknown column" in msg or "no such column" in msg
+            or "has no column named" in msg):
+        return True
+    args = getattr(exc, "args", ())
+    if args:
+        try:
+            return int(args[0]) == 1054
+        except (TypeError, ValueError):
+            return False
+    return False
 
 
 def _audit_cross_issue(*, session_key: str, task_issue: int, target_issue: int,
