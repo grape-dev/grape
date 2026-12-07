@@ -3632,6 +3632,8 @@ def create_scene(body: CreateSceneRequest, user: dict = Depends(require_org_memb
         raise HTTPException(status_code=500, detail={"code": 500, "message": str(e)})
 
     log.info(f"Scene created: id={scene_id} repo={repo_key} by user={user.get('id')}")
+    # MR !3108 架构复审 C-2：linked_repos 写入留痕（成功路径，与 scene_copy 同口径）
+    _audit_scene_linked_repos_set("create", scene_id, repo_key, _linked_repos, user, request)
     return {"scene_id": scene_id, "db_id": db_id, "message": "场景创建成功"}
 
 def _scene_copy_source_meta(scene_id: str, repo_key: str):
@@ -4136,6 +4138,10 @@ def update_scene(scene_id: str, body: UpdateSceneRequest, user: dict = Depends(r
         linked_repos=_linked_repos, user_id=user.get("id") or 0)
 
     log.info(f"Scene updated: id={scene_id} by user={user.get('id')}")
+    # MR !3108 架构复审 C-2：linked_repos 写入留痕（仅当本次请求携带该字段时记；
+    # None=不更新不落审计行，避免噪音放大）
+    if _linked_repos is not None:
+        _audit_scene_linked_repos_set("update", scene_id, repo_key, _linked_repos, user, request)
     return {"message": "场景更新成功"}
 
 @router.delete("/{scene_id}", operation_id="scenes_delete", summary="Delete scene", description="Deletes a custom scene (soft delete; official undeletable).")
@@ -5080,6 +5086,28 @@ def _validate_linked_repo_access(user: dict, linked_repos: list) -> None:
                 detail={"code": 403, "message": f"关联仓库 {rk} 无操作权限，无法关联"})
 
 
+def _audit_scene_linked_repos_set(action: str, scene_id: str, repo_key: str,
+                                  linked_repos: "list | None", user: dict,
+                                  request=None) -> None:
+    """MR !3108 架构复审 C-2：linked_repos 是跨仓协同的授权面写操作，三条成功
+    写入路径（create / update / advanced-options PUT）统一留痕，与同文件
+    scene_pin / scene_copy / scene_node_skill_set 同口径；审计失败只告警不回滚。
+    detail 只记 scene_id/repo_key/action、linked 数量与 repo_key 摘要，不落分支细节。
+    """
+    try:
+        from src.domains.mgmt.auth import audit as auth_audit
+        _linked = list(linked_repos or [])
+        auth_audit.log_audit(
+            "scene_linked_repos_set", operator_id=user.get("id") or 0,
+            ip=(request.client.host if request and request.client else ""),
+            detail={"scene_id": scene_id, "repo_key": repo_key, "action": action,
+                    "linked_repo_count": len(_linked),
+                    "linked_repo_keys": [str(lr.get("repo_key") or "")
+                                         for lr in _linked if isinstance(lr, dict)]})
+    except Exception as _ae:
+        log.warning(f"scene_linked_repos_set audit failed (write kept): {_ae}")
+
+
 def _normalize_linked_repos(user: dict, linked_repos: list | None) -> list:
     """规范化并校验关联仓库（Issue #3943 三条写入路径统一收口）。
 
@@ -5466,6 +5494,8 @@ def save_advanced_options(scene_id: str, body: AdvancedOptionsRequest,
         raise HTTPException(status_code=500, detail={"code": 500, "message": str(e)})
 
     log.info(f"Advanced options saved: scene={scene_id} repo={repo_key} work_branch={body.work_branch} linked_repos={len(_linked_repos)}")
+    # MR !3108 架构复审 C-2：linked_repos 写入留痕（成功路径，PUT 全量覆盖语义）
+    _audit_scene_linked_repos_set("advanced_options", scene_id, repo_key, _linked_repos, user)
     return {"message": "高级选项已保存"}
 
 class SceneDeployUrlBody(BaseModel):

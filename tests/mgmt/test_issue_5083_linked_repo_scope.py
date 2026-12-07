@@ -649,3 +649,54 @@ def test_frontend_view_wires_create_helpers_to_prevent_duplicate():
     assert "linkedRepos: lr" in src
     assert "sceneCreateDoneTarget(r.scene_id, false)" in src
     assert "sceneCreateDoneTarget(r.scene_id, true)" in src
+
+
+class TestLinkedReposAuditTrail:
+    """MR !3108 架构复审 C-2：linked_repos 是授权面写操作，create/update/advanced-options
+    三条成功写入路径必须落 scene_linked_repos_set 审计行（与 scene_pin/scene_copy 同口径）。"""
+
+    def _rows(self, scene_id, action):
+        with db_lock:
+            rows = db.cursor().execute(
+                "SELECT detail FROM audit_logs WHERE event_type='scene_linked_repos_set' "
+                "AND detail LIKE ?", (f"%{scene_id}%",)).fetchall()
+        out = []
+        for (d,) in rows:
+            j = json.loads(d)
+            if j.get("action") == action:
+                out.append(j)
+        return out
+
+    def _clear(self):
+        with db_lock:
+            db.cursor().execute(
+                "DELETE FROM audit_logs WHERE event_type='scene_linked_repos_set'")
+            db.commit()
+
+    def test_create_scene_with_linked_repos_writes_audit(self):
+        self._clear()
+        _seed_user_repo(UNMANAGED, name="unmanaged5083")
+        try:
+            resp = _create([{"repo_key": UNMANAGED, "branch": "main"}])
+            rows = self._rows(resp["scene_id"], "create")
+            assert len(rows) == 1, (
+                "create 带 linked_repos 必须写 scene_linked_repos_set 审计行（MR !3108 C-2）")
+            assert rows[0]["repo_key"] == RK
+            assert rows[0]["linked_repo_count"] == 1
+            assert rows[0]["linked_repo_keys"] == [UNMANAGED]
+        finally:
+            self._clear()
+
+    def test_update_scene_with_linked_repos_writes_audit(self):
+        self._clear()
+        _seed_scene()
+        _seed_user_repo(UNMANAGED, name="unmanaged5083")
+        try:
+            _update([{"repo_key": UNMANAGED, "branch": "main"}])
+            rows = self._rows(SCENE_ID, "update")
+            assert len(rows) == 1, (
+                "update 带 linked_repos 必须写 scene_linked_repos_set 审计行（MR !3108 C-2）")
+            assert rows[0]["scene_id"] == SCENE_ID
+            assert rows[0]["linked_repo_keys"] == [UNMANAGED]
+        finally:
+            self._clear()
