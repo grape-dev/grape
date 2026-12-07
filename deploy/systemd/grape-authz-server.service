@@ -1,21 +1,22 @@
 # Grape Authz Server（第 5 进程 · PDP）: 38085
-# 前置：grape-server.service（mgmt）与独立库 grape_auth 就绪
-# 配置：DSN / 令牌 / 模式走 /etc/grape/grape.env（600，勿写进 unit）
+# 与旧 grape-auth.service 同端口：部署即替换（旧服务先停，回滚可再启）
+# 运行树与四进程一致：/var/tmp/grape-dev-ch；DSN/令牌走环境文件（600）
 [Unit]
 Description=Grape Authz Server (PDP, :38085)
 After=network.target grape-server.service
 
 [Service]
 User=grape
-WorkingDirectory=/opt/grape
+WorkingDirectory=/var/tmp/grape-dev-ch
+Environment=HOME=/home/grape
 Environment=PYTHONUNBUFFERED=1
 Environment=GRAPE_AUTHZ_PORT=38085
 # 灰度：off（不调用）| shadow（只记日志）| enforce（真拦）
 Environment=GRAPE_AUTHZ_MODE=off
 # 生产必须置 1：服务身份 + 契约版本缺一即 503
 Environment=GRAPE_AUTHZ_STRICT=0
-EnvironmentFile=/etc/grape/grape.env
-ExecStart=/opt/grape/.venv/bin/python /opt/grape/apps/authz/main.py --port 38085
+EnvironmentFile=/etc/grape-authz/env
+ExecStart=/var/tmp/grape-dev-ch/venv/bin/python /var/tmp/grape-dev-ch/apps/authz/main.py --port 38085
 Restart=always
 RestartSec=1
 KillSignal=SIGTERM
