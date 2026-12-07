@@ -2340,6 +2340,13 @@ def ensure_repo_base(repo_key: str, token: str = "", issue_num=None,
                 # Issue #3923：建树失败要能透传 git 原文与失败阶段（不落 not_configured）
                 _fail("fetch", r, _stderr)
                 return None
+            # 空仓可运行：全新仓库（远端 0 分支）是合法初始态，不应被阻断。fetch 已
+            # 成功时由 _seed_empty_repo_base 内部确认 0 refs 后播种（探测失败不播种）。
+            _seeded_branch = _seed_empty_repo_base(
+                base, work_branch or "", repo_key=repo_key, event_seq=event_seq)
+            if _seeded_branch:
+                log.info(f"repo_base empty-repo seeded repo_key={repo_key} "
+                         f"branch={_seeded_branch}")
             # Issue #3923：裸仓 HEAD 必须在 refs/heads/* 下。历史现场里 HEAD 被写成
             # `ref: refs/remotes/origin/<baseline>`（远程跟踪引用），此后每次
             # `git worktree add` 都必然 `fatal: HEAD not found below refs/heads!`。
@@ -2909,6 +2916,107 @@ def _has_any_origin_ref(base: str, token: str = "") -> bool:
     探测失败按「无 refs」处理（与旧实现一致）。
     """
     return bool(_probe_origin_refs(base, token=token))
+
+
+# 空仓播种固定值（CS2-01）：合成提交身份、默认基线、提交说明集中在此，便于统一调整。
+_EMPTY_SEED_AUTHOR = "grape-bot"
+_EMPTY_SEED_EMAIL = "bot@grape.local"
+_EMPTY_SEED_BRANCH = "main"
+_EMPTY_SEED_MESSAGE = "chore: initialize empty repository"
+
+
+def _seed_git(base: str, args: list, env: dict):
+    """空仓播种的本地 git 执行入口（CS5-14）：统一超时与异常归一，不走网络/鉴权。"""
+    try:
+        return subprocess.run(
+            ["git", "-C", base] + args,
+            input="" if args and args[0] == "mktree" else None,
+            capture_output=True, text=True, env=env,
+            timeout=_BRANCH_MIRROR_FETCH_TIMEOUT)
+    except Exception as e:  # noqa: BLE001 - 播种失败不得反噬建树主流程
+        log.warning(f"repogit empty-repo seed git call failed {args[:1]}: {e}")
+        return None
+
+
+def _make_empty_root_commit(base: str, env: dict):
+    """造一个空树的 root 提交并返回其 sha；任一步失败返回 None（CS1-01 拆分）。"""
+    _tm = _seed_git(base, ["mktree"], env)
+    _tree = ((_tm.stdout if _tm is not None else "") or "").strip()
+    if _tm is None or _tm.returncode != 0 or not _tree:
+        log.warning(f"repogit empty-repo seed: mktree failed: "
+                    f"{(_tm.stderr if _tm is not None else 'git exec failed')[:200]}")
+        return None
+    _cm = _seed_git(base, ["commit-tree", _tree, "-m", _EMPTY_SEED_MESSAGE], env)
+    _commit = ((_cm.stdout if _cm is not None else "") or "").strip()
+    if _cm is None or _cm.returncode != 0 or not _commit:
+        log.warning(f"repogit empty-repo seed: commit-tree failed: "
+                    f"{(_cm.stderr if _cm is not None else 'git exec failed')[:200]}")
+        return None
+    return _commit
+
+
+def _seed_empty_repo_base(base: str, branch: str = "", repo_key: str = "",
+                          event_seq=None) -> "str | None":
+    """空仓（远端 0 分支）自动播种一个空根提交，使 worktree 可建。
+
+    为什么需要：全新仓库（远端 0 分支）是**合法初始态**，coding 任务本应能把第一笔
+    提交/分支建出来。但 `git worktree add ... origin/<baseline>` 在远端无任何分支时
+    必然 `fatal: invalid reference: origin/<baseline>`，任务被 empty_repo 阻断——等于
+    「因为仓库还没有代码，所以不许它第一次产出代码」。这里只在**确认**空仓（本地
+    mirror 0 个 origin ref，探测失败不算）时，用空的 root commit 在本地 mirror 造出
+    `refs/remotes/origin/<baseline>` 与 `origin/HEAD`：纯本地、不写远端；agent 完成后的
+    正常交付 push 会把首笔提交带上远端，成为该仓的初始提交。
+
+    返回播种的分支名；非空仓 / 探测失败 / ref 已存在 / 播种失败 → None
+    （保持既有 empty_repo 归因，不静默吞掉失败）。
+    """
+    if not base or not os.path.isdir(base):
+        return None
+    # CS3-08：必须**确认** 0 refs（探测返回 False）才播种；None=探测失败时 fail-closed
+    # 不播种，避免把非空仓误判为空仓、凭空造出 ref 与远端真实历史脱节。
+    if _probe_origin_refs(base, token="") is not False:
+        return None
+    # CS5-16/Critical-1：local-* 哨兵不得作为基线（#5325），归一为真实默认分支。
+    br = (branch or "").strip()
+    if not br or br.startswith("-") or is_local_baseline_sentinel(br):
+        br = _EMPTY_SEED_BRANCH
+    ref = f"refs/remotes/origin/{br}"
+    # 幂等：ref 已在（并发/重复调用）→ 本轮未播种，返回 None（CS2-04 不谎报 seeded）。
+    _chk = _seed_git(base, ["show-ref", "--verify", "--quiet", ref], os.environ.copy())
+    if _chk is not None and _chk.returncode == 0:
+        return None
+    env = os.environ.copy()
+    env.update({
+        "GIT_AUTHOR_NAME": _EMPTY_SEED_AUTHOR,
+        "GIT_AUTHOR_EMAIL": _EMPTY_SEED_EMAIL,
+        "GIT_COMMITTER_NAME": _EMPTY_SEED_AUTHOR,
+        "GIT_COMMITTER_EMAIL": _EMPTY_SEED_EMAIL,
+        "GIT_TERMINAL_PROMPT": "0",
+    })
+    _commit = _make_empty_root_commit(base, env)
+    if not _commit:
+        _metric_bump("empty_repo_seed_failed")
+        return None
+    _ur = _seed_git(base, ["update-ref", ref, _commit], env)
+    if _ur is None or _ur.returncode != 0:
+        log.warning(f"repogit empty-repo seed: update-ref failed {repo_key}: "
+                    f"{(_ur.stderr if _ur is not None else 'git exec failed')[:200]}")
+        _metric_bump("empty_repo_seed_failed")
+        return None
+    # CS3-06：origin/HEAD 设置结果必须校验并记录 stderr；失败仅告警，播种本体仍算成功。
+    _sr = _seed_git(base, ["symbolic-ref", "refs/remotes/origin/HEAD", ref], env)
+    if _sr is None or _sr.returncode != 0:
+        log.warning(f"repogit empty-repo seed: symbolic-ref origin/HEAD failed {repo_key}: "
+                    f"{(_sr.stderr if _sr is not None else 'git exec failed')[:200]}")
+    # A13：观测接入——成功计数（Metrics）+ 事件日志（Logs）。
+    _metric_bump("empty_repo_seeded")
+    log.info(f"repogit empty-repo seeded root commit repo_key={repo_key} "
+             f"branch={br} commit={_commit[:12]} (local mirror only; "
+             f"remote branch will be created by the normal delivery push)")
+    _repo_base_event_log(event_seq, "empty_repo_seed", repo_key,
+                         branch=br, commit=_commit[:12])
+    return br
+
 
 
 def _origin_head_branch(base: str, token: str = "") -> str:
