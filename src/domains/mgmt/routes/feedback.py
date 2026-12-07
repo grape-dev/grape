@@ -27,6 +27,7 @@ from src.api.feedback_status import (
     feedback_needs_verification,
     issue_is_terminal,
     load_issue_state,
+    internal_issue_state_by_number,
 )
 
 # 每个 Agent 任务（tk_ / session_key）最大反馈条数（feedback-openapi-expose-design.md §四.9）
@@ -648,6 +649,8 @@ def update_feedback_status(fid: int, body: dict, user: dict = Depends(require_ad
         return {"error": "无效状态"}
     if new_status == FEEDBACK_STATUS_RESOLVED:
         # Issue #5216：置 resolved 前校验关联 Issue 真实终态；非终态要求二次确认
+        # Issue #5214：无 issue_id 但带 repo_key+issue_number 的内部关联同样要守——
+        # 内部 Issue 卡状态权威，非终态直接拒绝（success=False / ISSUE_NOT_TERMINAL）。
         with db_lock:
             c = db.cursor()
             c.execute("SELECT issue_id, repo_key, issue_number, issue_url "
@@ -655,6 +658,17 @@ def update_feedback_status(fid: int, body: dict, user: dict = Depends(require_ad
             row = c.fetchone()
         if not row:
             raise HTTPException(status_code=404, detail={"code": 404, "message": "反馈记录不存在"})
+        _internal = internal_issue_state_by_number(row[1] or "", row[2] or "")
+        if _internal is not None and not issue_is_terminal(*_internal) \
+                and not body.get("confirm"):
+            return {
+                "success": False,
+                "code": "ISSUE_NOT_TERMINAL",
+                "message": f"关联 Issue 未达终态（{_internal[0] or '-'}/{_internal[1] or '-'}），"
+                           "拒绝标记已解决",
+                "issue_stage": _internal[0],
+                "issue_status": _internal[1],
+            }
         stage, issue_status, known = load_issue_state(
             row[0], row[1] or "", row[2] or "", row[3] or "")
         if known and not issue_is_terminal(stage, issue_status) and not body.get("confirm"):

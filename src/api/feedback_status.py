@@ -90,6 +90,27 @@ def _should_change_status(cur: str, target: str, handler_name: str) -> bool:
     return True
 
 
+def internal_issue_state_by_number(repo_key: str, issue_number) -> tuple | None:
+    """按 repo_key+issue_number 查内部 Issue 卡的 `(stage, status)`（Issue #5214）。
+
+    user_feedback 关联列缺 issue_id 时（repo_key+issue_number 关联），内部卡状态
+    权威；无内部卡返回 None（调用方回落外部 issue_url 拉取口径）。
+    """
+    rk = (repo_key or "").strip()
+    if not rk or not issue_number:
+        return None
+    try:
+        from src.domains.runtime import public as _runtime_public
+        brief = _runtime_public.issue_brief(rk, issue_number)
+    except Exception:
+        log.exception(f"feedback issue state: internal by-number lookup failed "
+                      f"({rk}#{issue_number})")
+        return None
+    if not brief:
+        return None
+    return (str(brief.get("stage") or ""), str(brief.get("status") or ""))
+
+
 def load_issue_state(issue_id=None, repo_key: str = "", issue_number: str = "",
                      issue_url: str = "") -> tuple:
     """关联 Issue 实时状态 `(stage, status, known)`。
