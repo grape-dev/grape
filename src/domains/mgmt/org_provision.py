@@ -442,17 +442,166 @@ def _bind_org_repo(org: dict, repo_key: str) -> None:
     raise RuntimeError(code)
 
 
+def _org_host_fast_context(org: dict, repo_key: str, bound_org_id: str) -> dict | None:
+    """快路径前置：provider/token/bot/方言/URL；不满足返回 None（回退原实现）。"""
+    from src.domains.mgmt.user.db import (
+        _rebuild_webhook_url_for_provider,
+        get_webhook_url,
+    )
+    from src.domains.mgmt.user.repo_manager import get_hosting_provider_config
+    from src.domains.runtime.public import get_platform_card
+    from src.kernel.repo_key import parse_repo_key
+
+    owner_user = _owner_user(org)
+    provider, owner_token = _resolve_repo_provider(org, owner_user)
+    if not owner_token:
+        return None
+    _prov, owner, name = parse_repo_key(repo_key)
+    provider = provider or _prov
+    if getattr(get_platform_card(provider), "webhook_dialect", "") != "gitee_v5":
+        return None
+    hcfg = get_hosting_provider_config(provider)
+    bot_token = str(hcfg.get("bot_token") or "")
+    bot_user = str(hcfg.get("bot_username") or "")
+    webhook_url = get_webhook_url()
+    if webhook_url:
+        webhook_url = _rebuild_webhook_url_for_provider(webhook_url, provider)
+    if not (bot_token and bot_user and webhook_url):
+        return None
+    return {
+        "owner_user": owner_user,
+        "provider": provider,
+        "owner": owner,
+        "name": name,
+        "owner_token": owner_token,
+        "hcfg": hcfg,
+        "bot_token": bot_token,
+        "bot_user": bot_user,
+        "webhook_url": webhook_url,
+        "host_user": {**owner_user, "org_id": bound_org_id},
+        "bound_org_id": bound_org_id,
+    }
+
+
+def _org_host_fast_parallel_remote(ctx: dict, org: dict, repo_key: str) -> tuple:
+    """并行执行只读 webhook 查询与 bot 邀请；返回 (existing_id, invite_ok)。"""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from src.domains.mgmt.routes.repos import _v5_host_precheck
+    from src.domains.mgmt.user.repo_manager import add_collaborator
+
+    _v5_host_precheck(ctx["provider"], ctx["owner"], ctx["name"], ctx["owner_token"],
+                      ctx["host_user"], lambda *a, **k: None)
+    with ThreadPoolExecutor(max_workers=2, thread_name_prefix="org-host") as pool:
+        f_hook = pool.submit(ctx["hcfg"]["find_webhook"], ctx["bot_token"],
+                             ctx["owner"], ctx["name"], ctx["webhook_url"])
+        f_invite = pool.submit(add_collaborator, ctx["owner_token"], ctx["owner"],
+                               ctx["name"], ctx["bot_user"], "maintainer")
+        existing_id = f_hook.result()
+        try:
+            invite_ok = bool((f_invite.result() or (False, ""))[0])
+        except Exception as exc:  # noqa: BLE001 - 邀请异常按未成功处理，权限判定兜底
+            log.warning(f"org host parallel: bot invite failed org={org.get('id')} "
+                        f"repo={repo_key}: {exc}")
+            invite_ok = False
+    return existing_id, invite_ok
+
+
+def _org_host_fast_bot_state(ctx: dict, org: dict, repo_key: str,
+                             invite_ok: bool) -> tuple:
+    """判定路径 A/B 与 bot 可用性；返回 (bot_usable, use_path_b, webhook_secret, webhook_token)。"""
+    import secrets
+
+    from src.domains.mgmt.user.repo_manager import (
+        _RateLimitedError,
+        accept_invite_for_repo,
+        get_member_permission,
+    )
+
+    bot_token, bot_user = ctx["bot_token"], ctx["bot_user"]
+    bot_usable = False
+    use_path_b = False
+    if invite_ok:
+        bot_usable = True
+        try:
+            accept_invite_for_repo(bot_token, ctx["owner"], ctx["name"])
+        except Exception as exc:  # noqa: BLE001 - 接受邀请失败不阻断，权限判定兜底
+            log.warning(f"org host parallel: accept invite failed org={org.get('id')} "
+                        f"repo={repo_key} bot={bot_user}: {exc}")
+        try:
+            _perm = get_member_permission(bot_token, ctx["owner"], ctx["name"], bot_user) or {}
+            if int(_perm.get("access_level") or 0) < 40:
+                use_path_b = True
+                log.warning(f"org host parallel: bot access<40 org={org.get('id')} "
+                            f"repo={repo_key}, fallback path B")
+        except _RateLimitedError as exc:
+            log.warning(f"org host parallel: bot permission rate-limited org={org.get('id')} "
+                        f"repo={repo_key}: {exc}")
+        except Exception as exc:  # noqa: BLE001 - 权限不可判定 → 路径 B，留痕
+            log.warning(f"org host parallel: bot permission probe failed org={org.get('id')} "
+                        f"repo={repo_key}, fallback path B: {exc}")
+            use_path_b = True
+    else:
+        try:
+            _perm = get_member_permission(bot_token, ctx["owner"], ctx["name"], bot_user) or {}
+            bot_usable = int(_perm.get("access_level") or 0) >= 40
+        except Exception as exc:  # noqa: BLE001 - 不可判定 → 路径 B，留痕
+            log.warning(f"org host parallel: bot permission fallback probe failed "
+                        f"org={org.get('id')} repo={repo_key}: {exc}")
+            bot_usable = False
+        use_path_b = not bot_usable
+    if use_path_b:
+        bot_usable = False
+        return bot_usable, True, secrets.token_urlsafe(32), ctx["owner_token"]
+    return bot_usable, False, "", bot_token
+
+
+def _org_host_fast_write(ctx: dict, org: dict, repo_key: str,
+                         bot_usable: bool, use_path_b: bool,
+                         webhook_secret: str, webhook_token: str) -> None:
+    """建 webhook + 落 managed_repos + 绑定 + 会话收尾（唯一写出口）。"""
+    from src.domains.mgmt.user.db import (
+        add_managed_repo,
+        invalidate_user_repos,
+        mark_user_repo_join,
+    )
+
+    hcfg = ctx["hcfg"]
+    hook_id = hcfg["setup_webhook"](
+        webhook_token, ctx["owner"], ctx["name"], ctx["webhook_url"],
+        **hcfg["setup_webhook_kwargs"](webhook_secret, webhook_token, use_path_b))
+    from src.api.onboarding import cleanup_stale_repo_data
+
+    cleanup_stale_repo_data(repo_key)
+    bot_tok_db, bot_name_db = (
+        (ctx["bot_token"], ctx["bot_user"]) if bot_usable else ("", ""))
+    add_managed_repo(
+        repo_key, ctx["owner"], ctx["name"], webhook_id=hook_id,
+        **{hcfg["db_token_field"]: "" if use_path_b else webhook_token,
+           hcfg["db_bot_token_field"]: bot_tok_db},
+        bot_username=bot_name_db, org_id=ctx["bound_org_id"],
+        host_user_id=(str(ctx["host_user"].get("id") or "") if use_path_b else 0),
+        webhook_secret=webhook_secret, webhook_url=ctx["webhook_url"])
+    _bind_org_repo(org, repo_key)
+    try:
+        from src.api.session_store import ensure_default_agent_sessions
+
+        _uid = str(ctx["host_user"].get("id") or "")
+        mark_user_repo_join(_uid, repo_key, is_join=True, is_admin=True)
+        ensure_default_agent_sessions(repo_key)
+        invalidate_user_repos(_uid)
+    except Exception as exc:  # noqa: BLE001 - 收尾失败不推翻已完成的托管写入
+        log.warning(f"org host parallel finalize partial org={org['id']}: {exc}")
+
+
 def _host_org_repo_parallel(org: dict, repo_key: str) -> None:
     """组织建仓托管快路径（v5 方言）：webhook 查询与 bot 邀请并行。
 
-    2026-12-06：托管内部原本 find_webhook 与 add_collaborator 串行，二者互不
-    依赖（前者只读、后者写协作者），并行走可省 1-1.5s。为遵守「只影响组织
-    创建仓库、终态与旧实现一致」，仅在满足全部前置时走快路径：
-      - v5 webhook 方言（gitcode/gitee）
-      - 有全局 bot token/username（路径 A 语义）与 owner token
-      - 仓库尚无既有 webhook（新建组织仓库恒真）
-    其余情况（github/gitlab、无 bot、已有 hook、任一步异常）一律回退原
-    _host_org_repo，保证托管字段/密钥/降级路径逐条一致。
+    2026-12-06：原托管内部 find_webhook 与 add_collaborator 串行，二者互不依赖，
+    并行走节省 1-1.5s。为遵守「只影响组织创建仓库、终态与旧实现一致」，仅在
+    满足全部前置时走快路径（v5 方言 + 全局 bot + owner token + 无既有 hook）；
+    其余情况与非异常降级一路回退原 _host_org_repo。函数拆为「前置/并行探测/
+    bot 判定/写入」四段，主函数只编排流程（QA CS1-01）。
     """
     _renew_org_lease(org["id"])
     binding = get_managed_repo_binding(repo_key)
@@ -465,119 +614,27 @@ def _host_org_repo_parallel(org: dict, repo_key: str) -> None:
             _renew_org_lease(org["id"])
             return
 
-    owner_user = _owner_user(org)
-    provider, owner_token = _resolve_repo_provider(org, owner_user)
-    if not owner_token:
-        return _host_org_repo(org, repo_key)
+    fallback = False
     try:
-        from concurrent.futures import ThreadPoolExecutor
-        import secrets
-
-        from src.domains.mgmt.routes.repos import _v5_host_precheck
-        from src.domains.mgmt.user.db import (
-            _rebuild_webhook_url_for_provider,
-            add_managed_repo,
-            get_webhook_url,
-            invalidate_user_repos,
-            mark_user_repo_join,
-        )
-        from src.domains.mgmt.user.repo_manager import (
-            _RateLimitedError,
-            accept_invite_for_repo,
-            add_collaborator,
-            get_hosting_provider_config,
-            get_member_permission,
-        )
-        from src.domains.runtime.public import get_platform_card
-        from src.kernel.repo_key import parse_repo_key
-
-        _prov, owner, name = parse_repo_key(repo_key)
-        provider = provider or _prov
-        if getattr(get_platform_card(provider), "webhook_dialect", "") != "gitee_v5":
-            return _host_org_repo(org, repo_key)
-        hcfg = get_hosting_provider_config(provider)
-        bot_token = str(hcfg.get("bot_token") or "")
-        bot_user = str(hcfg.get("bot_username") or "")
-        webhook_url = get_webhook_url()
-        if webhook_url:
-            webhook_url = _rebuild_webhook_url_for_provider(webhook_url, provider)
-        if not (bot_token and bot_user and webhook_url):
-            return _host_org_repo(org, repo_key)
-
-        host_user = {**owner_user, "org_id": bound_org_id}
-        _v5_host_precheck(provider, owner, name, owner_token, host_user,
-                          lambda *a, **k: None)
-        # find_webhook（只读）与 bot 邀请（写协作者）并行
-        with ThreadPoolExecutor(max_workers=2, thread_name_prefix="org-host") as pool:
-            f_hook = pool.submit(hcfg["find_webhook"], bot_token, owner, name, webhook_url)
-            f_invite = pool.submit(add_collaborator, owner_token, owner, name,
-                                   bot_user, "maintainer")
-            existing_id = f_hook.result()
-            try:
-                invite_ok = bool((f_invite.result() or (False, ""))[0])
-            except Exception:
-                invite_ok = False
-        if existing_id:
-            # 已有 hook 的密钥校准逻辑与原实现一致：交回原函数处理
-            return _host_org_repo(org, repo_key)
-
-        bot_usable = False
-        use_path_b = False
-        if invite_ok:
-            bot_usable = True
-            try:
-                accept_invite_for_repo(bot_token, owner, name)
-            except Exception:
-                pass
-            try:
-                _perm = get_member_permission(bot_token, owner, name, bot_user) or {}
-                if int(_perm.get("access_level") or 0) < 40:
-                    use_path_b = True
-            except _RateLimitedError:
-                pass
-            except Exception:
-                use_path_b = True
+        ctx = _org_host_fast_context(org, repo_key, bound_org_id)
+        if not ctx:
+            fallback = True
         else:
-            try:
-                _perm = get_member_permission(bot_token, owner, name, bot_user) or {}
-                bot_usable = int(_perm.get("access_level") or 0) >= 40
-            except Exception:
-                bot_usable = False
-            use_path_b = not bot_usable
-        if use_path_b:
-            bot_usable = False
-            webhook_token = owner_token
-            webhook_secret = secrets.token_urlsafe(32)
-        else:
-            webhook_token = bot_token
-            webhook_secret = ""
-        hook_id = hcfg["setup_webhook"](
-            webhook_token, owner, name, webhook_url,
-            **hcfg["setup_webhook_kwargs"](webhook_secret, webhook_token, use_path_b))
-        from src.api.onboarding import cleanup_stale_repo_data
-
-        cleanup_stale_repo_data(repo_key)
-        bot_tok_db, bot_name_db = ((bot_token, bot_user) if bot_usable else ("", ""))
-        add_managed_repo(
-            repo_key, owner, name, webhook_id=hook_id,
-            **{hcfg["db_token_field"]: "" if use_path_b else webhook_token,
-               hcfg["db_bot_token_field"]: bot_tok_db},
-            bot_username=bot_name_db, org_id=bound_org_id,
-            host_user_id=(str(host_user.get("id") or "") if use_path_b else 0),
-            webhook_secret=webhook_secret, webhook_url=webhook_url)
-        _bind_org_repo(org, repo_key)
-        try:
-            from src.api.session_store import ensure_default_agent_sessions
-
-            _uid = str(host_user.get("id") or "")
-            mark_user_repo_join(_uid, repo_key, is_join=True, is_admin=True)
-            ensure_default_agent_sessions(repo_key)
-            invalidate_user_repos(_uid)
-        except Exception as exc:  # noqa: BLE001
-            log.warning(f"org host parallel finalize partial org={org['id']}: {exc}")
-        _renew_org_lease(org["id"])
+            existing_id, invite_ok = _org_host_fast_parallel_remote(ctx, org, repo_key)
+            if existing_id:
+                # 已有 hook 的密钥校准逻辑与原实现一致：交回原函数处理
+                fallback = True
+            else:
+                bot_usable, use_path_b, webhook_secret, webhook_token = (
+                    _org_host_fast_bot_state(ctx, org, repo_key, invite_ok))
+                _org_host_fast_write(ctx, org, repo_key, bot_usable, use_path_b,
+                                     webhook_secret, webhook_token)
+                _renew_org_lease(org["id"])
     except Exception as exc:  # noqa: BLE001 - 快路径任何异常回退原实现（幂等）
         log.warning(f"org host parallel fallback to host_repo org={org.get('id')}: {exc}")
+        fallback = True
+    if fallback:
+        # 回退调用放在 try 之外：原实现自身抛错不得再被本函数捕获重试一次
         return _host_org_repo(org, repo_key)
 
 
@@ -1178,15 +1235,19 @@ def _kick_content_sync(org_id: str) -> None:
         results: dict[str, bool] = {}
         for label, fn in (("context", sync_org_context_to_repo),
                           ("analysis", sync_org_analysis_to_repo)):
-            try:
-                results[label] = bool(fn(org_id))
-                if not results[label]:
-                    log.warning(
-                        f"org_provision async {label} sync skipped/failed org={org_id}")
-            except Exception as exc:  # noqa: BLE001
-                results[label] = False
-                log.warning(
-                    f"org_provision async {label} sync failed org={org_id}: {exc}")
+            # 有限重试（2 次）：瞬时 VCS/网络失败不把一次后台同步变成永久缺失，
+            # 失败仍显式留痕（日志 + 审计事件），不静默吞掉。
+            for attempt in (1, 2):
+                try:
+                    results[label] = bool(fn(org_id))
+                except Exception as exc:  # noqa: BLE001
+                    results[label] = False
+                    log.warning(f"org_provision async {label} sync attempt {attempt} "
+                                f"failed org={org_id}: {exc}")
+                if results[label]:
+                    break
+                if attempt == 1:
+                    time.sleep(2)
         try:
             _refresh_org_overview(org_id)
         except Exception as exc:  # noqa: BLE001
@@ -1194,6 +1255,14 @@ def _kick_content_sync(org_id: str) -> None:
         log.info(
             f"org_provision async content sync done org={org_id} "
             f"context={results.get('context')} analysis={results.get('analysis')}")
+        if not any(results.values()):
+            try:
+                log_audit(
+                    "org_content_sync_failed",
+                    detail={"org_id": org_id, **results},
+                )
+            except Exception as _ae:  # noqa: BLE001
+                log.warning(f"org_provision content sync audit failed org={org_id}: {_ae}")
 
     threading.Thread(target=_run, name=f"org-content-sync-{org_id}", daemon=True).start()
 

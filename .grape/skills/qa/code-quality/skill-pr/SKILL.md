@@ -121,7 +121,7 @@ echo -n "{head.sha}" > ../.last_pr_review/{pr_number}.sha
 
 1. 检查 PR 正文是否引用 Issue：`Closes #N`、`Fixes #N`、`Resolves #N`、`Related #N`
 2. 在对应 Issue 中评论 `📌 关联 PR #{pr_number}`
-3. 对应 Issue 是 bug → 在 Issue 上更新标签 `labels=["bug","triaged"]`（必须数组，逗号字符串 → 422）
+3. 对应 Issue 是 bug → 在 Issue 上更新标签 `labels="bug,triaged"`
 
 ### 阶段 2：审查
 

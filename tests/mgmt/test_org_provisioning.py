@@ -927,3 +927,95 @@ def test_org_host_parallel_writes_same_binding_fields(monkeypatch):
     assert m["webhook_token"] == bot_token
     assert m["bot_token"] == bot_token
     assert captured["bound"] == ("org-1", "gitcode:acme/org-repo")
+
+
+def _run_parallel_host(monkeypatch, *, dialect="gitee_v5", bot="bot-token", find_result=0,
+                       invite=(True, ""), perm=40, find_raises=False):
+    """跑一次组织托管快路径，返回 (captured, fallback_calls)。"""
+    import src.domains.mgmt.org_provision as provision
+    import src.api.onboarding as onboarding
+    import src.api.session_store as session_store
+    from src.domains.mgmt.routes import repos as repos_route
+    from src.domains.mgmt.user import db as user_db, repo_manager
+    from src.domains.runtime import public as rt_public
+
+    captured = {"fallback": 0, "managed": None, "setup": None}
+
+    def _fallback(org, key):
+        captured["fallback"] += 1
+
+    monkeypatch.setattr(provision, "_host_org_repo", _fallback)
+    monkeypatch.setattr(provision, "_owner_user", lambda org: {"id": "u1", "username": "u"})
+    monkeypatch.setattr(provision, "_resolve_repo_provider", lambda org, user: ("gitcode", "owner-token"))
+    monkeypatch.setattr(provision, "get_managed_repo_binding", lambda key: None)
+    monkeypatch.setattr(provision, "_renew_org_lease", lambda oid: None)
+    monkeypatch.setattr(provision, "_bind_org_repo", lambda org, key: None)
+    monkeypatch.setattr(repos_route, "_v5_host_precheck", lambda *a, **k: None)
+    monkeypatch.setattr(user_db, "get_webhook_url", lambda: "https://g/webhook/gitcode")
+    monkeypatch.setattr(user_db, "_rebuild_webhook_url_for_provider", lambda u, p: u)
+    monkeypatch.setattr(user_db, "mark_user_repo_join", lambda *a, **k: None)
+    monkeypatch.setattr(user_db, "invalidate_user_repos", lambda uid: None)
+    monkeypatch.setattr(onboarding, "cleanup_stale_repo_data", lambda key: None)
+    monkeypatch.setattr(session_store, "ensure_default_agent_sessions", lambda key: None)
+
+    def _add(repo_key, owner, name, **kw):
+        captured["managed"] = kw
+        return True
+
+    monkeypatch.setattr(user_db, "add_managed_repo", _add)
+
+    def _find(*a, **k):
+        if find_raises:
+            raise RuntimeError("hook query failed")
+        return find_result
+
+    def _setup(token, owner, name, url, **kw):
+        captured["setup"] = {"token": token, "kw": kw}
+        return 777
+
+    monkeypatch.setattr(repo_manager, "get_hosting_provider_config", lambda p: {
+        "bot_token": bot, "bot_username": "grape-bot" if bot else "",
+        "find_webhook": _find, "setup_webhook": _setup,
+        "setup_webhook_kwargs": lambda secret, token, path_b: {"secret": secret, "path_b": path_b},
+        "db_token_field": "webhook_token", "db_bot_token_field": "bot_token",
+    })
+    monkeypatch.setattr(repo_manager, "add_collaborator", lambda *a, **k: invite)
+    monkeypatch.setattr(repo_manager, "accept_invite_for_repo", lambda *a, **k: True)
+    monkeypatch.setattr(repo_manager, "get_member_permission", lambda *a, **k: {"access_level": perm})
+    monkeypatch.setattr(repo_manager, "_RateLimitedError", RuntimeError)
+
+    class _Card:
+        webhook_dialect = dialect
+
+    monkeypatch.setattr(rt_public, "get_platform_card", lambda p: _Card())
+    provision._host_org_repo_parallel({"id": "org-1", "owner_id": "u1"}, "gitcode:acme/org-repo")
+    return captured
+
+
+def test_parallel_host_falls_back_on_non_v5_dialect(monkeypatch):
+    captured = _run_parallel_host(monkeypatch, dialect="github_web")
+    assert captured["fallback"] == 1 and captured["managed"] is None
+
+
+def test_parallel_host_falls_back_without_global_bot(monkeypatch):
+    captured = _run_parallel_host(monkeypatch, bot="")
+    assert captured["fallback"] == 1 and captured["managed"] is None
+
+
+def test_parallel_host_falls_back_on_existing_webhook(monkeypatch):
+    captured = _run_parallel_host(monkeypatch, find_result=5)
+    assert captured["fallback"] == 1 and captured["managed"] is None
+
+
+def test_parallel_host_falls_back_on_find_webhook_error(monkeypatch):
+    captured = _run_parallel_host(monkeypatch, find_raises=True)
+    assert captured["fallback"] == 1 and captured["managed"] is None
+
+
+def test_parallel_host_path_b_when_bot_not_maintainer(monkeypatch):
+    captured = _run_parallel_host(monkeypatch, invite=(False, "denied"), perm=0)
+    assert captured["fallback"] == 0
+    assert captured["setup"]["token"] == "owner-token"
+    assert captured["setup"]["kw"]["path_b"] is True
+    assert captured["managed"]["webhook_token"] == ""
+    assert captured["managed"]["bot_token"] == ""
