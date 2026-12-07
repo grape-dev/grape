@@ -78,8 +78,10 @@ def test_apply_feature_flags_off_strips_nav_and_marks_html(monkeypatch):
 
     assert "window.__FEATURES__" in out
     assert '"plugins": false' in out or '"plugins":false' in out
-    assert 'id="nav-plugins"' not in out, "flag=0 时侧边栏插件入口必须整块不输出"
-    assert 'id="nav-scene-market"' in out, "只移除插件入口，其它导航不受影响"
+    # 导航改造后服务端不摘导航块（市场聚合入口场景/技能/插件共用）；
+    # 插件入口门控由前端 v-if="showPlugins" 按 __FEATURES__.plugins 收敛。
+    assert 'id="nav-scene-market"' in out, "市场聚合入口不受 plugins flag 影响"
+    assert 'id="nav-plugins"' in out, "样例中的旧锚点不再由服务端摘除（门控已移交前端）"
     assert 'data-plugins-off="1"' in out
 
 
@@ -100,7 +102,8 @@ def test_shell_route_flag_on_keeps_nav_plugin(monkeypatch):
     r = client.get("/")
 
     assert r.status_code == 200
-    assert 'id="nav-plugins"' in r.text
+    # 导航改造后插件市场经「市场」聚合入口进入（插件 Tab 由前端 showPlugins 门控）
+    assert 'id="nav-scene-market"' in r.text
     assert '"plugins": true' in r.text or '"plugins":true' in r.text
 
 
@@ -110,7 +113,8 @@ def test_shell_route_flag_off_hides_nav_plugin(monkeypatch):
     r = client.get("/")
 
     assert r.status_code == 200
-    assert 'id="nav-plugins"' not in r.text
+    # 市场聚合入口场景/技能/插件共用，不受 plugins flag 摘除；门控走 __FEATURES__
+    assert 'id="nav-scene-market"' in r.text
     assert '"plugins": false' in r.text or '"plugins":false' in r.text
     assert 'data-plugins-off="1"' in r.text
 

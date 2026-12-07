@@ -2116,7 +2116,7 @@ function cssToken(name, fallback) {
 }
 const CHART_DANGER = () => cssToken('--chart-danger', '#d64545')
 const CHART_INFO = () => cssToken('--chart-info', '#4a7fd1')
-const CHART_WARN = () => cssToken('--chart-warn', '#e0a02a')
+const CHART_WARN = () => cssToken('--chart-warn', '#b45309')
 
 // ECharts 性能基线（2026-11-12）：dirtyRect 只重绘脏区；像素比封顶 1.5，
 // 否则 2x/3x 屏上每次鼠标移动要把整张 canvas 按 4~9 倍像素重画 → 肉眼「不跟鼠标」。

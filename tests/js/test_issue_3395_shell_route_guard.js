@@ -46,10 +46,11 @@ check('nav() 在 plugins 关闭时回退默认视图（popstate 兜底）', func
   );
 });
 
-check('index.html 仍保留 #plugins 视图 chunk（flag=1 侧边栏经市场聚合入口进入）', function () {
-  // 2026-12 导航改造（PR #3058）：侧栏独立 nav-plugins 锚点收敛进「市场」聚合入口
-  // nav-scene-market；flag=1 时插件市场经市场页一级 Tab 进入，viewjs chunk 保持加载。
-  assert.ok(/id="nav-scene-market"/.test(INDEX), 'flag=1 时市场聚合入口应在 HTML 中');
+check('index.html 保留 #plugins 视图 chunk 与市场聚合入口（存在性；flag 门控见 scene-market tab 用例）', function () {
+  // 2026-12 导航改造（PR #3058）：侧栏独立 nav-plugins 锚点收敛进「市场」聚合入口；
+  // 插件入口的 flag 门控由前端 showPlugins（window.__FEATURES__）实现，由
+  // tests/js/test_issue_3395_scene_market_tab.js 覆盖——本用例只锚定存在性与 chunk 保持加载。
+  assert.ok(/id="nav-scene-market"/.test(INDEX), '市场聚合入口应在 HTML 中');
   assert.ok(/viewjs\/plugins\.js/.test(INDEX), '插件市场 chunk 应继续加载（仅显隐，不下线代码）');
 });
 

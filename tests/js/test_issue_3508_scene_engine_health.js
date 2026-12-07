@@ -96,16 +96,16 @@ check('DashboardView 双指标文案：物理不可达 / 健康分不足分列',
 });
 
 check('DashboardView 场景详情页只渲染引擎徽章与选择引擎入口，不渲染健康芯片', () => {
+  const ENGINE_MODAL_ANCHOR = 'openEngineModal(node.id)';
   const start = DASH.indexOf('v-for="(node, i) in flowEditing ? editNodes : viewNodes"');
   // 2026-12 布局调整（PR #3058）：nodePlugins 分组前移到节点段前部，不再能作切片
-  // 终点锚；改用节点段末尾的引擎徽章/选择引擎按钮之后的稳定结构收口切片。
-  const end = DASH.indexOf('nodePlugins(node)', start);
-  const end2 = DASH.indexOf('engineBadgeHtml(node)', start);
-  const segEnd = Math.max(end, end2 > 0 ? DASH.indexOf('openEngineModal(node.id)', end2) : -1);
-  assert.ok(start > 0 && segEnd > start, '应定位到场景详情页的 Agent 节点渲染段');
-  const detail = DASH.slice(start, segEnd + 'openEngineModal(node.id)'.length);
+  // 终点锚；切片终点锚定到段末稳定结构（引擎徽章 → 选择引擎按钮）收口。
+  const badgeIdx = DASH.indexOf('engineBadgeHtml(node)', start);
+  const modalIdx = DASH.indexOf(ENGINE_MODAL_ANCHOR, badgeIdx);
+  assert.ok(start > 0 && modalIdx > start, '应定位到场景详情页的 Agent 节点渲染段');
+  const detail = DASH.slice(start, modalIdx + ENGINE_MODAL_ANCHOR.length);
   assert.ok(detail.includes('engineBadgeHtml(node)'), '应保留已选引擎徽章');
-  assert.ok(detail.includes('openEngineModal(node.id)'), '编辑态应保留「选择引擎」入口');
+  assert.ok(detail.includes(ENGINE_MODAL_ANCHOR), '编辑态应保留「选择引擎」入口');
   assert.ok(
     !detail.includes('engineHealthChipHtml(node)'),
     '详情页不应再渲染健康芯片（健康去引擎页看）'

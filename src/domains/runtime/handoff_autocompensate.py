@@ -48,12 +48,6 @@ CLAIM_OK = "claimed"
 CLAIM_TAKEN = "taken"
 CLAIM_ERROR = "error"
 
-#: ``dispatching`` 认领的有效期（秒）。进程崩溃或 ``_update_marker`` 写失败会让标记
-#: 永久停在 dispatching，若不做超时回退，后续触发恒 skipped、补派永久断链。
-#: 120s > 派发超时 (_DISPATCH_TIMEOUT_SEC=30s) 留足线程调度余量；重复派发的最终
-#: 防线仍是端点规范交棒键去重。
-_CLAIM_TTL_SEC = 120
-
 #: 补派身份降级/失败等不派发结论
 STATUS_COMPENSATED = "compensated"
 STATUS_DISABLED = "disabled"
@@ -66,11 +60,17 @@ STATUS_NO_IDENTITY = "no_identity"
 #: B2 数值证据门（PR #3058 round-3 Critical）：
 #: <undecided: 需 a2a 派发 P99 实测>——默认 30 为工程临时上限（超时语义=按失败
 #: 记账并告警，偏短会误判失败/重复告警，偏长阻塞请求线程 30s 上限同此值），登记
-#: PR 待决策清单；_CLAIM_TTL_SEC = 4x 由本值推导。可经 HANDOFF_DISPATCH_TIMEOUT_SEC
-#: env 调整。
+#: PR 待决策清单。可经 HANDOFF_DISPATCH_TIMEOUT_SEC env 调整。
 _DISPATCH_TIMEOUT_SEC = env_int(
     "HANDOFF_DISPATCH_TIMEOUT_SEC", 30,
     why="自动补派派发超时上限（B2 待定值：临时工程占位，见 PR #3058 待决策清单）")
+
+#: ``dispatching`` 认领的有效期（秒）。进程崩溃或 ``_update_marker`` 写失败会让标记
+#: 永久停在 dispatching，若不做超时回退，后续触发恒 skipped、补派永久断链。
+#: B2 真派生（PR #3058 round-9 Critical）：TTL 必须随派发超时放大——否则运维把
+#: HANDOFF_DISPATCH_TIMEOUT_SEC 调大后认领先过期，另一触发可重复派发，去重防线失效。
+#: 4x 余量覆盖线程调度/日志落盘抖动；重复派发的最终防线仍是端点规范交棒键去重。
+_CLAIM_TTL_SEC = 4 * _DISPATCH_TIMEOUT_SEC
 
 
 def _rt():

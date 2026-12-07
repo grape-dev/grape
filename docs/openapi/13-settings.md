@@ -161,9 +161,18 @@
 
 > scope：user_only
 
-> 从 DB 读取 Agent 执行引擎列表，含健康态派生与唯一引擎名。可见性：全局 + 个人（owner=当前用户）+ 我所在仓库的仓库级。
+> 从 DB 读取 Agent 执行引擎列表，含健康态派生与唯一引擎名。可见性：全局 + 个人（owner=当前用户）+ 我所在仓库的仓库级。支持分页参数 page/page_size（Issue #185）。
 
-| 出参 | `[{id, name, instance_name, worker_name, worker_ip, scope, owner, status, ...}]` |
+| 出参 | `{runtimes: [...], devices: [...], total: N, page?: P, page_size?: S}` |
+| 返回 | 200 |
+
+### GET /api/settings/runtime-devices — 设备列表（分页）
+
+> scope：user_only
+
+> 按 credential_id 分组返回设备列表及其承载引擎。支持分页参数 page/page_size（Issue #185）。
+
+| 出参 | `{devices: [...], total: N, page: P, page_size: S}` |
 | 返回 | 200 |
 
 ### POST /api/settings/agent-runtimes/refresh — 手动刷新引擎
@@ -186,6 +195,31 @@
 
 | 出参 | 同 `agent-runtimes/refresh` |
 | 返回 | 200；503 |
+
+### GET /api/settings/agent-runtimes/{rid} — 单引擎详情
+
+> scope：user_only
+
+> 按 id 返回单个引擎详情（含 health/health_score/tags/local_skills/alias/worker_name/worker_ip/scope/owner 等弹窗字段）。可见性校验复用引擎列表口径（credential scope + 组织隔离 + repo 过滤），不存在或不可见返回 404（Issue #364）。
+
+| Path | `{rid}` int |
+| 出参 | 引擎详情对象（字段同 `agent-runtimes` 列表项） |
+| 返回 | 200；404 不存在或不可见 |
+
+### PUT /api/settings/agent-runtimes/{rid}/desired-plugins — 写入引擎期望插件
+
+> scope：user_only
+
+> 控制台「期望插件」整体覆盖写（Issue #5490：declaration 而非安装事实——installed/disabled
+> 事实在 `grape_t_plugin_registry`，见 `docs/plugin-install-fact-source.md`）。名称白名单校验
+> （`@owner/name` 可选命名空间）、数量上限 100（`DESIRED_PLUGIN_MAX` 可调）；不可见引擎 404；
+> 写入经 runtime 域 owner 门面（`runtime.public.set_desired_plugins`，三库模式落 runtime 库），
+> 并落审计（`desired_plugins_set`）。
+
+| Path | `{rid}` int |
+| 入参 | `{plugins: [name...]}` |
+| 出参 | `{runtime_id, desired_plugins}` |
+| 返回 | 200；400 名称非法/超上限；404 不可见；500 写入失败 |
 
 ### GET /api/settings/agent-runtimes/{rid}/tags — 引擎标签列表
 
