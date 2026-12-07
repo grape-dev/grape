@@ -129,12 +129,15 @@ def validate_org_scene_entry(repo_key: str, scene_id: str, context_org_id: str) 
         scene_org_id = ""
     is_org_scene = scene_meta.get("scene_type") == "org"
     if scene_org_id and not is_org_scene:
-        # 场景行上的 org_id 并不等于「组织场景」：建场景时会写入创建者归属组织，
-        # 个人组织（organization.is_personal=1）的 org_id 只是归属标记。把它当成
-        # 组织场景，会让「普通仓库 + 个人流水线」被判成「组织仓库/组织场景必须成对」
-        # 而直接 400（grape-dev/grape 下 10 条个人流水线全线建单失败）。
+        # 场景行上的 org_id 只是「归属组织」标记，不等于场景类型：仓库加入组织后，
+        # 其下所有场景（含用户自建的 scene_type='standard' 通用开发场景）都会被
+        # backfill_org_id_by_repo 回填 org_id。若仅凭 org_id 判成组织场景，
+        # 组织仓库 + 普通通用场景（以及普通关联仓库 + 普通场景）都会被组织入口
+        # 规则误伤。这里只把「该组织配置的入口场景」当作组织场景兜底
+        # （兼容 scene_type 尚未迁移成 'org' 的存量入口场景）；其余一律按标准场景处理。
         scene_org = get_org(scene_org_id) or {}
-        if not scene_org.get("is_personal"):
+        if (not scene_org.get("is_personal")
+                and str(scene_org.get("org_scene_id") or "") == str(scene_id)):
             is_org_scene = True
     # Issue #2118 复审：普通仓库引用组织模板（官方 market scope='org' / file
     # scene_type='org' / 其它仓库的 org 场景行）时，本仓库场景表查不到 org 属性，
