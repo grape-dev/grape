@@ -11621,7 +11621,7 @@ def _fn_normalize_org_scene_node_names() -> None:
 # normalize 永不执行）。按登记先后顺延到未被占用的 202611260013（012 已被
 # release-guard-audit-cross-repo-columns 占用），fn 幂等，重跑只做归一。
 register_migration(
-    version="202611260013",
+    version="202611260019",
     name="normalize-org-scene-node-labels",
     kind="safe",
     fn=_fn_normalize_org_scene_node_names,
@@ -13976,7 +13976,7 @@ from src.domains.runtime.migrations.release_guard_cross_repo_columns import (  #
 )
 
 register_migration(
-    version="202611260012",
+    version="202611260020",
     name="release-guard-audit-cross-repo-columns",
     kind="safe",
     domains=("runtime",),
@@ -14496,7 +14496,7 @@ from src.domains.mgmt.migrations.org_repo_sync_table import (  # noqa: E402
     verify_org_repo_sync_table as _postcheck_org_repo_sync_table,
 )
 register_migration(
-    version="202611280004",
+    version="202611280005",
     name="create-org-repo-sync-table",
     kind="safe",
     domains=("mgmt",),

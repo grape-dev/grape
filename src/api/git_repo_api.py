@@ -1935,6 +1935,18 @@ def _release_guard_reject(user: dict, *, operation: str, target_issue=None, titl
             task_issue=task_issue)
         _cross = ctx.get("state") == _SCOPE_CROSS_REPO
         _granted = bool(ctx.get("granted"))
+        # Issue #4393：目标仓在本会话场景 linked_repos 白名单内时，属「场景授权的关联仓写」，
+        # 不能被 #4844 的跨仓受控入口判成未授权跨仓（两者是不同授权来源）。
+        _linked_grant = False
+        if _cross and not _granted and _target_rk:
+            try:
+                from src.domains.mgmt.routes.repos import (
+                    _session_scene_linked_repo_keys as _scene_linked)
+                _linked_grant = _target_rk in (_scene_linked(user or {}) or ())
+            except Exception as _lg_e:  # noqa: BLE001 - 判定不可用即按未授权处理
+                log.debug(f"release guard linked-repo check skipped: {_lg_e}")
+        if _linked_grant:
+            _granted = True
 
         # 任务 Issue 不可确定时维持 #2225 fail-open（不因跨仓判定阻断无上下文会话）；
         # 但**显式声明了来源身份却无法核验**（requested 且未 granted，如
