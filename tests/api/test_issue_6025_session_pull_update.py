@@ -194,9 +194,22 @@ class TestUserCredentialStateRegression:
         assert captured and captured[-1].get("state") == "closed"
 
 
-def test_agent_pr_updatable_fields_whitelist_constant():
-    """Optional（名实一致）采纳：state 恒不在 agent 可更新字段集内。"""
-    assert gra._AGENT_PR_UPDATABLE_FIELDS == frozenset({"title", "body", "labels"})
+def test_agent_pull_update_denied_fields_rejects_unknown_field():
+    """会话 token 可写字段白名单：新增字段必须显式裁决，不得静默进入。"""
+    class _Stub:
+        def model_dump(self, exclude_defaults=True):
+            return {"title": "t", "body": "b", "labels": "", "unknown_future_field": "x"}
+
+    assert gra._agent_pull_denied_fields(_Stub()) == ["unknown_future_field"]
+
+
+def test_agent_pull_update_denied_fields_allows_whitelisted():
+    """白名单内字段（含 state 控制位）不应被拒绝。"""
+    class _Stub:
+        def model_dump(self, exclude_defaults=True):
+            return {"title": "t", "body": "b", "labels": "a", "state": "closed"}
+
+    assert gra._agent_pull_denied_fields(_Stub()) == []
 
 
 class TestSessionTokenPullUpdateAllowlist:

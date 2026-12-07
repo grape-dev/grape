@@ -1,4 +1,4 @@
-"""组织仓库清单枚举同步台账表（迁移 202611280004，Issue #5231）。
+"""组织仓库清单枚举同步台账表（迁移 202611280005，Issue #5231）。
 
 背景：组织关联后平台从未枚举该组织的 VCS 命名空间，``grape_t_org_repo_map``
 只有「已关联仓库被分析」写入的少数行 —— 用户反馈组织下 247 个仓库不可见。
@@ -42,7 +42,7 @@ def ensure_org_repo_sync_table() -> None:
         c = db.cursor()
         c.execute(_ddl())
         db.commit()
-    log.info(f"202611280004: ensured {TABLE} (CREATE TABLE IF NOT EXISTS)")
+    log.info(f"202611280005: ensured {TABLE} (CREATE TABLE IF NOT EXISTS)")
 
 
 def verify_org_repo_sync_table() -> None:
@@ -57,6 +57,6 @@ def verify_org_repo_sync_table() -> None:
     missing = set(REQUIRED_COLUMNS) - cols
     if missing:
         raise RuntimeError(
-            f"202611280004 post_check 未收敛：{TABLE} 缺列 {sorted(missing)}"
+            f"202611280005 post_check 未收敛：{TABLE} 缺列 {sorted(missing)}"
             f"（不盖章，下次启动重试）")
-    log.info(f"202611280004 post_check 通过：{TABLE} 在位")
+    log.info(f"202611280005 post_check 通过：{TABLE} 在位")

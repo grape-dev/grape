@@ -177,7 +177,7 @@ def _db_identity() -> tuple:
 
 
 def ensure_sync_table() -> None:
-    """懒建表（幂等）：迁移 202611280004 已建则空转；单测/新库首次可用。"""
+    """懒建表（幂等）：迁移 202611280005 已建则空转；单测/新库首次可用。"""
     key = _db_identity()
     if key in _ENSURED_DB_KEYS:
         return
