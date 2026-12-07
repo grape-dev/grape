@@ -208,3 +208,22 @@ def test_global_scope_read_for_logged_in(svc):
     res = svc.decide({"subject": "grape:1", "capability": "global.skill.read",
                       "scope": "global", "credential": _cred()})
     assert res["allow"] is True
+
+
+def test_bundle_version_pin_keeps_old_binding(svc):
+    """M8：绑定 pin 模板版本；改包不漂移旧绑定，新绑定才用新版本。"""
+    svc.create_bundle("pin-me", selector={"actions": ["repo.code.read"]}, is_system=False)
+    svc.grant("grape:2", "pin-me", "org:acme/repo:A")
+    assert svc.decide({"subject": "grape:2", "capability": "repo.code.read",
+                       "scope": "org:acme/repo:A", "credential": _cred()})["allow"] is True
+    assert svc.decide({"subject": "grape:2", "capability": "repo.code.push",
+                       "scope": "org:acme/repo:A", "credential": _cred()})["allow"] is False
+
+    svc.update_bundle("pin-me", selector={"actions": ["repo.*"]})
+    # 旧绑定仍按 v1 快照判——不因改包而漂移
+    assert svc.decide({"subject": "grape:2", "capability": "repo.code.push",
+                       "scope": "org:acme/repo:A", "credential": _cred()})["allow"] is False
+
+    svc.grant("grape:1", "pin-me", "org:acme/repo:A")
+    assert svc.decide({"subject": "grape:1", "capability": "repo.code.push",
+                       "scope": "org:acme/repo:A", "credential": _cred()})["allow"] is True
