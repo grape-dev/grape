@@ -46,6 +46,14 @@ _RETRY_HINT_HOST = ("可稍后重试；若 webhook 已创建但托管未完成�
 _RETRY_HINT_HOST_PERMISSION = ("权限类错误不会因重试自行恢复：请使用仓库所有者凭据，"
                                "或将机器人提升为仓库管理员后再试")
 
+# Issue #6160：上游账号级 429 限流是「等待后可恢复」的暂时性错误，必须与
+# 「托管服务暂时不可用」分开——用户既要知道是频率问题，也要知道等多久。
+_MESSAGE_RATE_LIMITED = "操作过于频繁，请 1 分钟后重试"
+_RATE_LIMIT_DEFAULT_SECONDS = 60
+# 被告知等待后盲重试只会继续消耗账号配额。
+_RETRY_HINT_RATE_LIMITED = ("上游平台对当前账号限流：请按提示等待后再试；"
+                            "连续重试会继续消耗该账号配额")
+
 # Issue #3922：4xx（客户端错误）透传的口径——文案兜底 + 重试提示（盲重试无效）
 _MESSAGE_CLIENT_ERROR = "请求参数有误，请检查输入后重试"
 _RETRY_HINT_CLIENT = "请按提示修正输入后重试；此类错误重试无效"
@@ -239,6 +247,97 @@ def host_502_detail(stage: str, err_or_data, message: str = "",
         "upstream": {"stage": stage, "status": code or None, "retryable": retryable},
         "retryable": retryable,
         "retry_hint": retry_hint or _RETRY_HINT_HOST,
+    }
+
+
+def _retry_after_header_value(headers):
+    """从响应头映射里取 Retry-After（键名大小写不敏感）。
+
+    支持普通 dict 与 ``email.message.Message`` 类（均有 ``items()``）；
+    取不到返回 None，交由调用方走文本/缺省兜底。
+    """
+    if not headers:
+        return None
+    try:
+        items = headers.items()
+    except (AttributeError, TypeError):
+        return None
+    for key, value in items:
+        if str(key).strip().lower() == "retry-after":
+            return value
+    return None
+
+
+def upstream_retry_after(err_or_data, default: int = _RATE_LIMIT_DEFAULT_SECONDS) -> int:
+    """从上游 429 错误里提取 Retry-After 秒数（Issue #6160）。
+
+    取值优先级：
+    1. ``err.headers``（``UpstreamAPIError`` 已保留上游响应头）里的 Retry-After；
+    2. 错误文本内嵌的 ``Retry-After: N``（部分链路只把报文拼进异常串）；
+    3. ``default``（缺省 60s）。
+
+    非数字（如 HTTP-date 形态）或非正值一律回落到 ``default``；最终钳制 1–3600，
+    避免上游给 0/超大值导致客户端疯狂重试或长时间挂起。
+    """
+    raw = _retry_after_header_value(getattr(err_or_data, "headers", None))
+    if raw is None and isinstance(err_or_data, dict):
+        raw = _retry_after_header_value(err_or_data.get("headers"))
+    if raw is None:
+        match = re.search(r"(?i)retry-after\s*[:=]\s*([0-9]+)", str(err_or_data or ""))
+        if match:
+            raw = match.group(1)
+    seconds = _as_int(raw) if raw is not None else 0
+    if seconds <= 0:
+        seconds = _as_int(default) or _RATE_LIMIT_DEFAULT_SECONDS
+    return max(1, min(3600, seconds))
+
+
+def rate_limited_message(retry_after: int = _RATE_LIMIT_DEFAULT_SECONDS) -> str:
+    """429 限流的唯一用户文案（Issue #6160）。
+
+    分钟数按 Retry-After 向上取整且至少 1 分钟：60s →「请 1 分钟后重试」，
+    120s →「请 2 分钟后重试」。三入口（托管 / 修复托管 / 创建并托管）共用本函数，
+    保证话术一致且不含账号名、令牌、上游报文、内部地址。
+    """
+    seconds = max(1, min(3600, _as_int(retry_after) or _RATE_LIMIT_DEFAULT_SECONDS))
+    minutes = max(1, (seconds + 59) // 60)
+    return f"操作过于频繁，请 {minutes} 分钟后重试"
+
+
+def host_rate_limited_detail(stage: str, err_or_data=None, message: str = "",
+                             retry_after: int = _RATE_LIMIT_DEFAULT_SECONDS,
+                             step: str = "precheck_permission",
+                             host_status: str = "partial",
+                             missing: list | None = None,
+                             retry_hint: str = "") -> dict:
+    """构造上游 429 限流的 detail（Issue #6160）。
+
+    与 ``host_502_detail`` 的差别是语义而非仅状态码：限流是「等待后可恢复」，
+    客户端应按下发的 ``retry_after`` 退避，而不是当成「平台整体不可用」。
+
+    - HTTP 429 + ``error_code=RATE_LIMITED``；
+    - 结构化 ``retry_after``（秒，1–3600）与文案分钟数同源；
+    - 仅携带阶段/状态码等结构化字段，不拼接上游 URL/报文/账号名（#383/#395 防泄露）。
+
+    Args:
+        stage: 上游链路阶段（用于 ``upstream.stage``）。
+        err_or_data: 上游异常/错误 dict；仅用于语义归类，不读其原文入响应体。
+        message: 面向用户的文案；缺省按 ``retry_after`` 生成统一频率文案。
+        retry_after: 建议等待秒数；越界会被钳制到 1–3600。
+        step: 落库/前端使用的诊断步骤，缺省 ``precheck_permission``。
+    """
+    seconds = max(1, min(3600, _as_int(retry_after) or _RATE_LIMIT_DEFAULT_SECONDS))
+    return {
+        "code": 429,
+        "error_code": "RATE_LIMITED",
+        "message": message or rate_limited_message(seconds),
+        "host_status": host_status,
+        "missing": list(missing or []),
+        "step": step or stage,
+        "upstream": {"stage": stage, "status": 429, "retryable": True},
+        "retryable": True,
+        "retry_after": seconds,
+        "retry_hint": retry_hint or _RETRY_HINT_RATE_LIMITED,
     }
 
 

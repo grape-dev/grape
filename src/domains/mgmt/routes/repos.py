@@ -1574,6 +1574,7 @@ def create_new_repo(body: CreateRepoBody, user: dict = Depends(require_no_sessio
         _hook_id = 0
         _hook_rebuilt = False
         _last_code = "host_failed"
+        _last_err = None
         _reuse_failed = ""
         for _idx in range(_max_attempts):
             _attempts = _idx + 1
@@ -1650,6 +1651,7 @@ def create_new_repo(body: CreateRepoBody, user: dict = Depends(require_no_sessio
                 user_db.mark_user_repo_join(user["id"], _repo_key, is_join=True, is_admin=True)
                 break
             except Exception as e:
+                _last_err = e
                 _last_code = _classify_host_failure(e, _hcfg.get("webhook_dialect", ""))
                 if _idx < len(_retry_delays) and _last_code in _HOST_AFTER_CREATE_RETRYABLE:
                     log.warning(
@@ -1665,7 +1667,14 @@ def create_new_repo(body: CreateRepoBody, user: dict = Depends(require_no_sessio
             # Issue #671: 失败也兜底注册最小 managed_repos 行（幂等），保证进入注册链路，
             # 用户可经 repair-host 自愈（未注册仓 repair-host 会 403）。
             _retry_count = max(0, _attempts - 1)
-            _host_err = f"{_reuse_failed or _host_error_text(_last_code)}（已重试 {_retry_count} 次）"
+            _last_text = _host_error_text_for(_last_code, _last_err)
+            _rate_limited = _last_code == "rate_limited"
+            if _rate_limited:
+                # Issue #6160：限流文案已含等待时长，不追加「已重试 N 次」偏移口径
+                _host_err = _last_text
+                _retry_after = _upstream_retry_after(_last_err)
+            else:
+                _host_err = f"{_reuse_failed or _last_text}（已重试 {_retry_count} 次）"
             # Issue #5374 S1：删旧失败是「密钥不一致」而非「hook 缺失」——后者会让人
             # 以为补建即可，前者必须显式暴露给前端（本次未写入任何密钥）。
             _fail_status = "webhook_mismatch" if _reuse_failed else "webhook_missing"
@@ -1677,10 +1686,15 @@ def create_new_repo(body: CreateRepoBody, user: dict = Depends(require_no_sessio
                 user_db.set_host_status(_repo_key, _fail_status, _fail_step, _host_err)
             except Exception as _reg_e:
                 log.warning(f"create_new_repo: fallback registration failed: {_reg_e}")
-            return {"repo": repo_info, "full_name": full_name, "owner": owner, "name": repo_name, "provider": provider,
-                    "hosted": False, "host_status": _fail_status, "host_error": _host_err,
-                    "retry_count": _retry_count,
-                    "message": f"仓库已创建，但托管失败: {_host_err}"}
+            _result = {"repo": repo_info, "full_name": full_name, "owner": owner, "name": repo_name, "provider": provider,
+                       "hosted": False, "host_status": _fail_status, "host_error": _host_err,
+                       "retry_count": _retry_count,
+                       "message": f"仓库已创建，但托管失败: {_host_err}"}
+            if _rate_limited:
+                # Issue #6160：限流可重试，附带等待秒数供前端/调用方退避
+                _result["retryable"] = True
+                _result["retry_after"] = _retry_after
+            return _result
 
         try:
             from src.api.session_store import ensure_default_agent_sessions
@@ -1811,6 +1825,13 @@ _upstream_status_code = _vcs_error_map.upstream_status_code
 
 _host_502_detail = _vcs_error_map.host_502_detail
 
+# Issue #6160：429 限流的统一 detail + Retry-After 解析 + 频率文案（三入口共用）。
+_host_rate_limited_detail = _vcs_error_map.host_rate_limited_detail
+
+_upstream_retry_after = _vcs_error_map.upstream_retry_after
+
+_rate_limited_message = _vcs_error_map.rate_limited_message
+
 
 def _host_status_marker(repo_key: str, scope: str = "host_repo"):
     """返回托管诊断落库助手（失败仅告警，不阻断主流程；Issue #2126）。
@@ -1872,6 +1893,9 @@ def _gitlab_host_precheck(provider: str, owner: str, repo_name: str, api_token: 
         raise
     except Exception as e:  # noqa: BLE001 - 上游/凭据异常统一 502，原文只落日志
         log.warning(f"host_repo gitlab identity failed: {e}")
+        if _classify_host_error(e) == "rate_limited":
+            # Issue #6160：429 限流独立分档，与托管其它方言口径一致
+            raise _host_failure_exception("gitlab_identity", e, "rate_limited")
         raise HTTPException(status_code=502, detail={
             "code": 502, "error_code": "GITLAB_IDENTITY_FAILED",
             "message": "无法获取 GitLab 用户身份，请确认 PAT 有效且具备 api scope"})
@@ -1886,6 +1910,9 @@ def _gitlab_host_precheck(provider: str, owner: str, repo_name: str, api_token: 
         perm = prov.get_collaborator_permission(api_token, owner, repo_name, login) or {}
     except Exception as e:  # noqa: BLE001
         log.warning(f"host_repo gitlab permission check failed ({owner}/{repo_name}): {e}")
+        if _classify_host_error(e) == "rate_limited":
+            # Issue #6160：协作者权限接口 429 走统一频率文案（优先 Retry-After）
+            raise _host_failure_exception("gitlab_permission", e, "rate_limited")
         raise HTTPException(status_code=502, detail={
             "code": 502, "error_code": "GITLAB_PERMISSION_CHECK_FAILED",
             "message": "无法读取该 GitLab 仓库的成员权限"})
@@ -1956,23 +1983,35 @@ def _v5_host_precheck(provider: str, owner: str, repo_name: str, api_token: str,
         raise
     except RuntimeError as e:
         # Issue #383/#395: 上游 RuntimeError 分流——含内部 API URL 的原文不得透出给用户。
+        # Issue #6160: 统一以 _classify_host_error(e) 为唯一分类源；429 限流不再落
+        # upstream_unavailable + 502，而是 429 + Retry-After，避免用户误判平台故障并连点。
         # _req 报文格式固定：GitCode API {method} {url} failed ({code}): {text}
-        # FR-5.2: 增强错误码——401/403 返回 TOKEN_PERMISSION_INSUFFICIENT 供前端映射
-        import re as _re
-        _m = _re.search(r'failed \((\d{3})\)', str(e))
-        _code = int(_m.group(1)) if _m else 0
         log.warning(f"host_repo upstream failed: {e}")
-        if _code == 404:
+        _class = _classify_host_error(e)
+        if _class == "repo_not_found":
             # 仓库不存在/无权访问（业务语义 404，而非网关故障 502）
             if fail_record is not None:
                 fail_record("precheck_permission", "repo_not_found", "partial")
             raise HTTPException(status_code=404, detail={"code": 404, "message": "仓库不存在或无权访问"})
-        if _code in (401, 403):
+        if _class == "permission_denied":
             # token 失效/无权（with_oauth_token 已做刷新重试，仍失败说明凭据或权限不足）
+            # FR-5.2: 401/403 返回 TOKEN_PERMISSION_INSUFFICIENT 供前端映射
             if fail_record is not None:
                 fail_record("precheck_permission", "permission_denied", "partial")
             raise HTTPException(status_code=403, detail={"code": 403, "error_code": "TOKEN_PERMISSION_INSUFFICIENT",
                 "message": "Token 权限不足或已过期，请更新后重试或改用 OAuth"})
+        if _class == "rate_limited":
+            # 账号级限流：对外 429 + 统一频率文案（优先上游 Retry-After，缺省 60s）
+            _retry_after = _upstream_retry_after(e)
+            if fail_record is not None:
+                fail_record("precheck_permission", "rate_limited", "partial")
+            raise HTTPException(
+                status_code=429,
+                detail=_host_rate_limited_detail(
+                    "gitcode_user_permission", e,
+                    message=_host_rate_limited_text(e),
+                    retry_after=_retry_after, step="precheck_permission"),
+                headers={"Retry-After": str(_retry_after)})
         if fail_record is not None:
             fail_record("precheck_permission", "upstream_unavailable", "partial")
         raise HTTPException(status_code=502, detail=_host_502_detail("gitcode_user_permission", e))
@@ -2007,7 +2046,7 @@ _HOST_PATH_B_FALLBACK_TEXT = "全局 bot 不可用，已切换为用户令牌模
 _HOST_ERROR_TEXT = {
     "permission_denied": "权限不足：请使用仓库所有者凭据，或授予机器人管理员权限",
     "repo_not_found": "仓库不存在或无权访问",
-    "rate_limited": "代码托管平台限流，请稍后重试",
+    "rate_limited": _rate_limited_message(),
     "upstream_unavailable": "代码托管平台暂时不可用，请稍后重试",
     "token_missing": _CREDENTIAL_ERROR_MESSAGES["TOKEN_MISSING"],
     # Issue #3427：凭据读侧分层错误码（host_error 落库与前端渲染共用）
@@ -2031,6 +2070,18 @@ _HOST_ERROR_TEXT = {
 
 def _host_error_text(code: str) -> str:
     return _HOST_ERROR_TEXT.get(code or "", _HOST_ERROR_TEXT["host_failed"])
+
+
+def _host_error_text_for(code: str, err_or_data=None) -> str:
+    """失败码 → 用户文案：限流按 Retry-After 渲染，其余沿用稳定文案（Issue #6160）。"""
+    if code == "rate_limited":
+        return _host_rate_limited_text(err_or_data)
+    return _host_error_text(code)
+
+
+def _host_rate_limited_text(err_or_data=None) -> str:
+    """429 限流的统一文案：按 Retry-After 换算分钟，缺失兜底 1 分钟（Issue #6160）。"""
+    return _rate_limited_message(_upstream_retry_after(err_or_data))
 
 
 #: 路径 A 清不掉 stale secret 时的唯一文案（CS1-14：此前在 2 处各写一遍）
@@ -2191,6 +2242,15 @@ def _host_failure_exception(stage: str, err: Exception, code: str) -> HTTPExcept
         return HTTPException(status_code=403, detail=_vcs_error_map.host_permission_detail(
             stage, _host_error_text(code),
             upstream_status=_upstream_status_code(err), step=stage))
+    if code == "rate_limited":
+        # Issue #6160：429 是「等待后可恢复」的频率限制，不是网关故障——与 502 分离。
+        _retry_after = _upstream_retry_after(err)
+        return HTTPException(
+            status_code=429,
+            detail=_host_rate_limited_detail(
+                stage, err, message=_host_rate_limited_text(err),
+                retry_after=_retry_after, step=stage),
+            headers={"Retry-After": str(_retry_after)})
     return HTTPException(status_code=502, detail=_host_502_detail(
         stage, err, message=_host_error_text(code)))
 
@@ -2318,6 +2378,8 @@ def _host_http_error_code(detail) -> str:
         return "permission_denied"
     if ec == "REPO_NOT_FOUND":
         return "repo_not_found"
+    if ec == "RATE_LIMITED":
+        return "rate_limited"
     if ec == "WEBHOOK_URL_NOT_CONFIGURED":
         return "webhook_url_missing"
     if ec == "TOKEN_NOT_BOUND":
@@ -2902,8 +2964,16 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
                     access_level = (bot_perm or {}).get("access_level", 0) or 0
                 except _RateLimitedError as _rl:
                     log.warning(f"host: perm check rate-limited (non-fatal), mark bot_missing: {_rl}")
-                    _mark("bot_missing", "check_bot", _host_error_text("rate_limited"))
-                    raise HTTPException(status_code=503, detail={"code": 503, "message": "托管暂时失败：GitCode API 调用过于频繁，请稍后重试"})
+                    _retry_after = _upstream_retry_after(_rl)
+                    _rl_text = _host_rate_limited_text(_rl)
+                    _mark("bot_missing", "check_bot", _rl_text)
+                    raise HTTPException(
+                        status_code=429,
+                        detail=_host_rate_limited_detail(
+                            "check_bot", _rl, message=_rl_text,
+                            retry_after=_retry_after, step="check_bot",
+                            host_status="bot_missing", missing=["bot"]),
+                        headers={"Retry-After": str(_retry_after)})
                 except Exception:
                     # §16.1: 非限流异常（401/404）→ 降级到路径 B
                     log.warning(f"host: path A get_member_permission failed, falling back to path B")
@@ -3204,12 +3274,17 @@ def repair_host(owner: str, repo: str, provider: str = Query("", description="�
         from src.domains.mgmt.user.repo_manager import bot_is_maintainer, invite_bot_collaborator
         try:
             bot_ok = bot_is_maintainer(_provider, bot_token, owner, repo, bot_username)
-        except _RateLimitedError:
-            _mark("bot_missing", "check_bot", _host_error_text("rate_limited"))
-            raise HTTPException(status_code=503, detail={
-                "code": 503, "error_code": "RATE_LIMITED",
-                "message": "GitCode API 调用过于频繁，请稍后重试",
-                "host_status": "bot_missing", "missing": ["bot"], "step": "check_bot"})
+        except _RateLimitedError as _rl:
+            _retry_after = _upstream_retry_after(_rl)
+            _rl_text = _host_rate_limited_text(_rl)
+            _mark("bot_missing", "check_bot", _rl_text)
+            raise HTTPException(
+                status_code=429,
+                detail=_host_rate_limited_detail(
+                    "check_bot", _rl, message=_rl_text,
+                    retry_after=_retry_after, step="check_bot",
+                    host_status="bot_missing", missing=["bot"]),
+                headers={"Retry-After": str(_retry_after)})
         except Exception:
             bot_ok = False
 
@@ -3256,11 +3331,18 @@ def repair_host(owner: str, repo: str, provider: str = Query("", description="�
         # 查不到 ≠ 不存在：吞成 None 会再建一条重复 hook（同 URL 挂两条、重复投递）。
         # 查询失败就如实报错，让人/重试处理，不猜。
         log.warning(f"repair_host: query existing webhook failed: {_fe}")
-        _mark("webhook_missing", "query_webhook",
-              _host_error_text(_classify_host_error(_fe)))
-        return {"status": "error", "host_status": "webhook_missing",
-                "missing": ["webhook"], "step": "query_webhook",
-                "message": "查询现有 webhook 失败，未重复创建：请稍后重试修复"}
+        _qe_code = _classify_host_error(_fe)
+        _qe_text = _host_error_text_for(_qe_code, _fe)
+        _mark("webhook_missing", "query_webhook", _qe_text)
+        _qe_result = {"status": "error", "host_status": "webhook_missing",
+                      "missing": ["webhook"], "step": "query_webhook",
+                      "message": _qe_text}
+        if _qe_code == "rate_limited":
+            # Issue #6160：限流不是「webhook 不存在」，给前端等待秒数，话术与三入口一致
+            _qe_result["retry_after"] = _upstream_retry_after(_fe)
+        if _qe_code != "rate_limited":
+            _qe_result["message"] = "查询现有 webhook 失败，未重复创建：请稍后重试修复"
+        return _qe_result
     if hid:
         # Issue #2126 / Issue #5374 S1：幂等修复——复用判定收敛到 `resolve_webhook_reuse`。
         # owner 模式库内有密钥 → 原样复用（禁止轮换）；无密钥 = 旧 hook 按「令牌即密钥」
@@ -3342,10 +3424,14 @@ def repair_host(owner: str, repo: str, provider: str = Query("", description="�
         except Exception as _we:
             log.warning(f"repair_host: create webhook failed: {_we}")
             _we_code = _classify_host_failure(_we, _cfg.get("webhook_dialect", ""))
-            _mark("webhook_missing", "create_webhook", _host_error_text(_we_code))
-            return {"status": "error", "host_status": "webhook_missing",
-                    "missing": ["webhook"], "step": "create_webhook",
-                    "message": _host_error_text(_we_code)}
+            _we_text = _host_error_text_for(_we_code, _we)
+            _mark("webhook_missing", "create_webhook", _we_text)
+            _we_result = {"status": "error", "host_status": "webhook_missing",
+                          "missing": ["webhook"], "step": "create_webhook",
+                          "message": _we_text}
+            if _we_code == "rate_limited":
+                _we_result["retry_after"] = _upstream_retry_after(_we)
+            return _we_result
     if not hid:
         _mark("webhook_missing", "create_webhook", _host_error_text("webhook_failed"))
         return {"status": "error", "host_status": "webhook_missing",

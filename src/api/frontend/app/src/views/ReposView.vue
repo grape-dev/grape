@@ -914,6 +914,11 @@ function hostAndSelect(r, event) {
           toastMsg = t('repos.host.permission_denied')
         } else if (code === 'REPO_NOT_FOUND') {
           toastMsg = t('repos.host.repo_not_found', { repo: fullName })
+        } else if (code === 'RATE_LIMITED') {
+          // Issue #6160：429 限流按 Retry-After（缺失 60s）提示等待分钟数，不显示「服务暂时不可用」
+          const _retry = Number((e && e.detail && e.detail.retry_after) || 60) || 60
+          const _minutes = Math.max(1, Math.ceil(_retry / 60))
+          toastMsg = t('repos.host.rate_limited', { minutes: _minutes })
         } else if (String(code).indexOf('UPSTREAM_') === 0) {
           toastMsg = t('repos.host.upstream_error', { msg: (e && e.message) || '' })
         } else {

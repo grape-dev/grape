@@ -174,7 +174,7 @@ def test_host_error_classification_and_text():
     assert _classify_host_error(_upstream_err(429)) == "rate_limited"
     assert _classify_host_error(_upstream_err(500)) == "upstream_unavailable"
     assert _classify_host_error(Exception("network down")) == "upstream_unavailable"
-    assert _host_error_text("rate_limited") == "代码托管平台限流，请稍后重试"
+    assert _host_error_text("rate_limited") == "操作过于频繁，请 1 分钟后重试"
     assert _host_error_text("unknown_code") == _host_error_text("host_failed")
     assert _host_http_error_code({"error_code": "TOKEN_PERMISSION_INSUFFICIENT"}) == "permission_denied"
     assert _host_http_error_code({"error_code": "REPO_NOT_FOUND"}) == "repo_not_found"
@@ -248,8 +248,8 @@ def test_repair_host_idempotent(monkeypatch):
     calls = {"add": 0, "setup": 0, "remove": 0}
     _patch_repair(monkeypatch, state, calls)
 
-    r1 = repos_mod.repair_host("repair", "idem", {"username": "u", "id": 1})
-    r2 = repos_mod.repair_host("repair", "idem", {"username": "u", "id": 1})
+    r1 = repos_mod.repair_host("repair", "idem", "", {"username": "u", "id": 1})
+    r2 = repos_mod.repair_host("repair", "idem", "", {"username": "u", "id": 1})
     assert r1["status"] == "ok" and r1["missing"] == []
     assert r2["status"] == "ok"
     assert calls == {"add": 1, "setup": 1, "remove": 0}
@@ -262,7 +262,7 @@ def test_repair_host_webhook_failure_is_structured(monkeypatch):
     calls = {"add": 0, "setup": 0, "remove": 0}
     _patch_repair(monkeypatch, state, calls, setup_exc=_upstream_err(403))
 
-    res = repos_mod.repair_host("repair", "fail", {"username": "u", "id": 1})
+    res = repos_mod.repair_host("repair", "fail", "", {"username": "u", "id": 1})
     assert res["status"] == "error"
     assert res["host_status"] == "webhook_missing"
     assert res["missing"] == ["webhook"]
@@ -347,7 +347,7 @@ def test_repair_host_path_b_reuses_existing_webhook(monkeypatch):
     calls = {"add": 0, "setup": 0, "remove": 0}
     _patch_repair(monkeypatch, state, calls, bot_token="", secret="stored-secret")
 
-    res = repos_mod.repair_host("repair", "pathb", {"username": "u", "id": 1})
+    res = repos_mod.repair_host("repair", "pathb", "", {"username": "u", "id": 1})
     assert res["status"] == "ok"
     assert res["webhook_id"] == 555
     assert calls == {"add": 0, "setup": 0, "remove": 0}
@@ -361,7 +361,7 @@ def test_repair_host_path_b_rebuilds_when_secret_mismatched(monkeypatch):
     calls = {"add": 0, "setup": 0, "remove": 0}
     _patch_repair(monkeypatch, state, calls, bot_token="", secret="")
 
-    res = repos_mod.repair_host("repair", "pathb-rebuild", {"username": "u", "id": 1})
+    res = repos_mod.repair_host("repair", "pathb-rebuild", "", {"username": "u", "id": 1})
     assert res["status"] == "ok"
     assert res["webhook_id"] == 4242
     assert calls == {"add": 0, "setup": 1, "remove": 1}
