@@ -276,6 +276,16 @@ def _self_loop_payload(evt: dict) -> dict:
     return pl if isinstance(pl, dict) else {}
 
 
+def _is_internal_trigger_event(evt: dict) -> bool:
+    """S31：平台内部触发事件（建单直发/挂单触发），不是 VCS webhook 投递回放。
+
+    平台建单后 VCS 回投的 issue_opened 回声会被正确拦下并留 outbound_ledger_hit 留痕，
+    而留痕表无保留期——若不豁免，平台自己那条事件的重派会被自己建单的回声永久封死
+    （现网 2026-12-04 event 168773：4 次重派全 409）。
+    """
+    return bool(_self_loop_payload(evt).get("_grape_internal_trigger"))
+
+
 def _self_loop_issue_number(payload: dict) -> str:
     _oa = payload.get("object_attributes")
     _oa = _oa if isinstance(_oa, dict) else {}
@@ -346,6 +356,12 @@ def _self_loop_block_info(evt: dict) -> dict:
             "provider": "", "content_type": "", "content_id": ""}
     evt_type = evt.get("event_type", "") or ""
     if evt_type not in _LEDGER_EVENT_TYPES:
+        return info
+    # S31：内部触发事件（平台自己建单/挂单）不是 webhook 投递回放，重派它不会复活回声，
+    # 与台账源原本就有的内部触发豁免口径对齐——留痕源与台账源一并跳过。
+    if _is_internal_trigger_event(evt):
+        log.info(f"[self-loop-clear] internal-trigger event, skip guard: "
+                 f"repo={evt.get('repo_key', '')} issue={evt.get('issue_id', '')} type={evt_type}")
         return info
     prov, ct, cid = _self_loop_event_meta(evt)
     info.update(provider=prov, content_type=ct, content_id=cid)
@@ -522,8 +538,8 @@ def get_event_detail(seq: int, user: dict = Depends(get_current_user_or_api_key)
     payload = {}
     try:
         payload = json.loads(row[9]) if row[9] else {}
-    except Exception:
-        pass
+    except Exception as e:  # noqa: BLE001 - 历史 payload 解析失败按空 dict 降级回显
+        log.debug(f"events: event payload decode failed row9_len={len(row[9]) if row[9] else 0}: {e}")
 
     # Issue #5108：A2A 事件详情回显 context sha 与 delivery sha（含来源与生成时点），
     # 历史事件无这些字段 → None（兼容降级，不伪造）。
@@ -583,6 +599,14 @@ def get_event_detail(seq: int, user: dict = Depends(get_current_user_or_api_key)
         except Exception:
             _failure_info = None
     result["failure_info"] = _failure_info
+    # 系统留痕（重派/停滞/阻塞）不是执行载体：详情页据此重定向到原事件，
+    # 否则直接打开留痕 seq 仍是「无引擎 / 无日志」空页（QA #5402 F-1）。
+    # 只补展示字段，不改 payload 投影。
+    try:
+        from src.api.pipeline_status import attach_trace_origins_for
+        attach_trace_origins_for(db, db_lock, [result])
+    except Exception as _trace_e:  # noqa: BLE001 - 展示增强，不得影响详情读取
+        log.debug(f"event detail trace origins skipped seq={seq}: {_trace_e!r}")
     # Issue #574：Skill 展示改 display_name（与场景选择处同款查询条件；display_name 为空时前端回退 Skill ID）
     _skill_display_name = ""
     try:
@@ -1598,6 +1622,38 @@ def _run_redispatch(seq: int, *, local_only: bool, user: dict, skip_debounce: bo
     return _result
 
 
+def _guard_trace_target(seq: int) -> None:
+    """留痕事件不是执行载体：重派 / A2A 目标必须是真正的事件行。
+
+    前端已隐藏这两个入口，但接口语义必须自己守：否则 CLI / 脚本 / 旧缓存 chunk
+    对留痕 seq 建任务，会把任务挂到留痕行而不是原事件（QA #5402 F-2）。
+    """
+    from src.api.pipeline_status import is_system_trace_event, trace_origin_resolver
+    from src.kernel.session_manager import db_lock
+    with db_lock:
+        c = _rt_db.cursor()
+        try:
+            c.execute("SELECT event_type, source, actor FROM events WHERE seq=?", (seq,))
+            row = c.fetchone()
+        finally:
+            c.close()
+    if not row:
+        return  # 不存在交给原有 404 路径处理
+    if not is_system_trace_event({"event_type": row[0], "source": row[1], "actor": row[2]}):
+        return
+    origin = 0
+    try:
+        origin = int(trace_origin_resolver(_rt_db, db_lock)([seq]).get(seq) or 0)
+    except Exception:  # noqa: BLE001 - 只用于错误提示，解析失败不影响拒绝语义
+        origin = 0
+    raise HTTPException(status_code=409, detail={
+        "code": 409,
+        "error_code": "TRACE_EVENT_NOT_EXECUTABLE",
+        "message": "该事件是系统留痕（重派/停滞/阻塞），没有任务可重派；请在原事件上操作",
+        "origin_event_seq": origin,
+    })
+
+
 @router.post("/{seq}/redispatch", operation_id="events_redispatch", summary="Redispatch event", description="Manually redispatches an event task (for tasks stuck running>10min or failed). Non-terminal tasks are requeued; terminal/missing tasks are marked failed and re-enqueued. local_only forces the original runtime.")
 def redispatch_event(seq: int, local_only: bool = False, body: RedispatchBody | None = None,
                      user: dict = Depends(require_no_session_token)):
@@ -1616,6 +1672,7 @@ def redispatch_event(seq: int, local_only: bool = False, body: RedispatchBody | 
     Issue #4345：失败审计记 redispatch_failed + dispatch=failed（附 reason/
     candidate_base_url），成功仅在真正派发成功时记 dispatch=ok；失败日志单点 emit。
     """
+    _guard_trace_target(seq)
     return _run_redispatch(
         seq, local_only=local_only, user=user, skip_debounce=False,
         clear_self_loop=bool(getattr(body, "clear_self_loop", False)),
@@ -1754,11 +1811,29 @@ def _enqueue_task_verified(seq: int, **enqueue_kwargs) -> str:
     from src.api.event_store import update_event_status
 
     def _fail(reason: str, code: int):
-        log.warning(f"[redispatch] seq={seq} enqueue not effective: {reason}")
+        # Issue #6048：重派入队失败属于 agent_tasks 创建/入队失败——走统一 fail-closed
+        # 收口（failure_info.error_code=CREATE_TASK_FAILED + 指标），不再只写 result。
+        log.error(f"[redispatch] seq={seq} enqueue not effective: {reason}")
         try:
-            update_event_status(seq, "failed", result=reason)
+            from src.domains.runtime.pipeline.event_pipeline import (
+                CREATE_TASK_FAILED_CODE, fail_event, record_create_task_failure,
+            )
+            _repo_key = ""
+            try:
+                _repo_key = str(enqueue_kwargs.get("repo_key") or "")
+            except Exception:
+                pass
+            record_create_task_failure("enqueue_failed", _repo_key, seq, reason)
+            fail_event(seq, reason, diag={
+                "code": CREATE_TASK_FAILED_CODE, "phase": "dispatch",
+                "module": "routes.events._enqueue_task_verified",
+                "first_frame": "_enqueue_task_verified:_fail"})
         except Exception as ue:
             log.warning(f"[redispatch] seq={seq} failure-reason write failed: {ue}")
+            try:
+                update_event_status(seq, "failed", result=reason)
+            except Exception as ue2:
+                log.warning(f"[redispatch] seq={seq} fallback write failed: {ue2}")
         try:
             from src.domains.mgmt.public import set_meta_value
             set_meta_value(f"redispatch:error:{seq}", reason)
@@ -1795,14 +1870,29 @@ def _enqueue_task_verified(seq: int, **enqueue_kwargs) -> str:
 def _build_enqueue_kwargs(old: dict, *, runtime_id: int, cwd: str, env_extra,
                           issue_session_id: str, plugin: bool,
                           pool_agent_type=None, pool_engine_ids: str = "",
-                          pool_selector: str = "") -> dict:
+                          pool_selector: str = "", pool_explicit=None) -> dict:
     """Issue #2547（QA 复审判断项）：local_only 同机重试与终态重建两处
     _enqueue_task_verified 调用点共享的快照入队字段组装（约 15 字段 Data Clump
     收敛为单一来源）。语义与源线一致：pool_tag 绑定 plugin 模式；pool_agent_type
     缺省跟随 pool_tag，显式空串表示不传池路由。
     [Issue #1208 补漏 2026-11-18] pool_selector/pool_engine_source 随旧任务快照
-    透传——selector/uid 池场景重派后退化为广播抢单会失去圈池语义（见调用点注释）。"""
+    透传——selector/uid 池场景重派后退化为广播抢单会失去圈池语义（见调用点注释）。
+    Issue #5978：pool_explicit 默认沿用旧任务标记（重派不回落为广播）；终态重建按场景
+    重读出新池时由调用方显式传 1（场景绑定 = 显式集合）。"""
     _pool_tag = (old.get("agent_type") or "") if plugin else ""
+    _pool_exp = pool_explicit if pool_explicit is not None else old.get("pool_explicit")
+    if _pool_exp is None:
+        # 未迁移旧库无该列 → 按来源推导（scene/directed → 1），不猜「非空即显式」
+        try:
+            from src.domains.runtime.engine.engine_select import resolve_pool_explicit as _rpe_ev
+            _pool_exp = _rpe_ev(pool_engine_ids, old.get("pool_engine_source") or "")
+        except Exception as _rpe_exc:
+            # QA CS3-02 整改（2026-12-05）：静默回填 pool_explicit=0 无服务端痕迹——落
+            # WARNING + 堆栈。
+            log.warning(f"resolve_pool_explicit fallback failed, defaulting "
+                        f"pool_explicit=0 (broadcast semantics): {_rpe_exc}",
+                        exc_info=True)
+            _pool_exp = 0
     return dict(
         agent_session_id=old.get("agent_session_id") or "",
         runtime_id=runtime_id,
@@ -1832,7 +1922,105 @@ def _build_enqueue_kwargs(old: dict, *, runtime_id: int, cwd: str, env_extra,
         pool_engine_ids=pool_engine_ids,
         pool_selector=pool_selector,
         pool_engine_source=old.get("pool_engine_source") or "",
+        # Issue #5978：重派沿用原显式集合标记（不回落为广播）
+        pool_explicit=_pool_exp,
     )
+
+def _redispatch_prompt_from_event(evt: dict, old: dict) -> tuple[str, str]:
+    """Issue #5934: rebuild a missing task prompt from the persisted event.
+
+    历史 a2a 事件原任务可能由 ``_create_direct_task`` 产生、prompt 未落库；重派
+    终态重建分支此前只按同 ``event_seq`` 的历史任务兜底，历史事件必然 miss。
+    这里优先用与正常 a2a 派发同源的 ``prompt_builder`` 从事件 payload 的
+    ``context`` / 事件 ``summary`` 重建 prompt。返回 ``(prompt, miss_reason)``；
+    ``prompt`` 为空表示无法重建，``miss_reason`` 供 WARNING / blocked_reason 诊断。
+    """
+    import json as _json
+
+    payload = evt.get("payload") or {}
+    if isinstance(payload, str):
+        try:
+            payload = _json.loads(payload)
+        except Exception as _pe:
+            return "", f"payload_parse_error:{type(_pe).__name__}"
+    if not isinstance(payload, dict):
+        payload = {}
+
+    from src.kernel.a2a_context import _ctx_text as _a2a_ctx_text
+    _ctx = _a2a_ctx_text(payload.get("context"))
+    if not _ctx:
+        _ctx = _a2a_ctx_text(payload.get("summary"))
+    if not _ctx:
+        _ctx = _a2a_ctx_text(evt.get("summary"))
+    if not _ctx:
+        _ctx = _a2a_ctx_text(evt.get("title"))
+    if not _ctx:
+        return "", "event_context_and_summary_empty"
+
+    _repo_key = evt.get("repo_key") or old.get("repo_key") or ""
+    try:
+        from src.kernel.repo_key import from_repo_key as _frk
+        _repository = _frk(_repo_key) or _repo_key
+    except Exception:
+        _repository = _repo_key
+    _rebuilt_evt = {
+        "type": evt.get("event_type") or "a2a_event",
+        "repository": _repository,
+        "source": evt.get("source") or "a2a",
+        "issue_id": evt.get("issue_id") or old.get("issue_id") or "",
+        "repo_key": _repo_key,
+        "_a2a_context": _ctx,
+        "payload": payload,
+    }
+    _agent_type = old.get("agent_type") or evt.get("agent_type") or ""
+    _skill = old.get("skill") or _agent_type
+    try:
+        from src.kernel.prompt_builder import build_devops_agent_prompt
+        _prompt = build_devops_agent_prompt(
+            _rebuilt_evt, [], "", [_skill] if _skill else [],
+            runtime_id=old.get("runtime_id") or 0, agent_type=_agent_type)
+    except Exception as _be:
+        return "", f"prompt_build_error:{type(_be).__name__}"
+    _prompt = (_prompt or "").strip()
+    if not _prompt:
+        return "", "prompt_build_empty"
+    return _prompt, ""
+
+
+def _resolve_redispatch_prompt(evt: dict, old: dict, history_lookup) -> tuple[dict, str, str]:
+    """Issue #5934: resolve the prompt for terminal-rebuild redispatch.
+
+    Priority: snapshot (already non-empty) → event payload context/summary →
+    same-event_seq historical task snapshot. Returns
+    ``(task, prompt_source, fallback_missed_reason)`` where prompt_source ∈
+    ``snapshot|event_payload|none``. ``history_lookup(seq) -> task|None`` is
+    injected so the miss/exception path is unit-testable.
+    """
+    _prompt = (old.get("prompt") or "").strip()
+    if _prompt:
+        return old, "snapshot", ""
+    _rebuilt, _rebuild_miss = _redispatch_prompt_from_event(evt, old)
+    if _rebuilt:
+        _task = dict(old)
+        _task["prompt"] = _rebuilt
+        return _task, "event_payload", ""
+    _miss = _rebuild_miss or "event_payload_unavailable"
+    if history_lookup is not None:
+        try:
+            _good = history_lookup(evt.get("seq") or old.get("event_seq"))
+        except Exception as _hle:
+            _miss += f";history_query_error:{type(_hle).__name__}"
+            log.warning(
+                f"[redispatch] seq={evt.get('seq')} historical prompt lookup failed "
+                f"(prior_task_id={old.get('id') or ''}, reason={type(_hle).__name__})")
+        else:
+            if _good and (_good.get("prompt") or "").strip():
+                return _good, "snapshot", ""
+            _miss += ";history_snapshot_empty"
+    else:
+        _miss += ";history_lookup_unavailable"
+    return old, "none", _miss
+
 
 def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
                       skip_debounce: bool = False, clear_self_loop: bool = False,
@@ -2522,22 +2710,39 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
         from src.domains.runtime.pipeline.event_pipeline import is_plugin_mode
         if task_id:
             old = get_task(task_id)
-            # If prompt is empty (from _create_direct_task), find the last task with a prompt
+            _prompt_source = "snapshot"
+            _fallback_missed_reason = ""
+            _prior_task_id = (old.get("id") or task_id) if old else task_id
+            # Issue #5934: snapshot prompt empty (from _create_direct_task) →
+            # rebuild from event payload context/summary first, then fall back to
+            # the last same-event_seq task snapshot. Miss/exception is WARNING,
+            # never a silent `except: pass`.
             if old and not (old.get("prompt") or "").strip():
-                try:
+                def _history_prompt_lookup(_event_seq):
                     with db_lock:
                         c4 = db.cursor()
                         c4.execute(
                             "SELECT id FROM agent_tasks WHERE event_seq=? AND prompt != '' AND prompt IS NOT NULL "
                             "ORDER BY created_at DESC LIMIT 1",
-                            (seq,)
+                            (_event_seq,)
                         )
                         _good_row = c4.fetchone()
-                        if _good_row:
-                            old = get_task(_good_row[0])
-                            log.info(f"[redispatch] seq={seq} recovered prompt from task {_good_row[0]}")
-                except Exception:
-                    pass
+                    if not _good_row:
+                        return None
+                    return get_task(_good_row[0])
+
+                old, _prompt_source, _fallback_missed_reason = _resolve_redispatch_prompt(
+                    evt, old, _history_prompt_lookup)
+                if _prompt_source == "event_payload":
+                    log.info(f"[redispatch] seq={seq} rebuilt prompt from event payload "
+                             f"(prior_task_id={_prior_task_id}, chars={len(old.get('prompt') or '')})")
+                elif _prompt_source == "snapshot":
+                    log.info(f"[redispatch] seq={seq} recovered prompt from historical task "
+                             f"(prior_task_id={_prior_task_id})")
+                if _prompt_source == "none":
+                    log.warning(f"[redispatch] seq={seq} prompt rebuild missed "
+                                f"(prior_task_id={_prior_task_id}, "
+                                f"reason={_fallback_missed_reason or 'unknown'})")
             if old:
                 _sid = old.get("issue_session_id") or ""
                 _env = {}
@@ -2722,6 +2927,17 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
                                     account=old.get("account") or "",
                                     issue_number=old.get("issue_id") or "",
                                     scene_id_override=_redispatch_scene_override(evt))
+                # Issue #5934：把 prompt 来源/兜底失败原因随任务下发，依赖校验在
+                # BLOCKED_CONFIG 时据此输出 prompt_source / fallback_missed_reason
+                # 诊断（env_extra 值必须是字符串，故用 JSON 文本）。
+                try:
+                    if isinstance(_rebuild_env, dict):
+                        _rebuild_env["_GRAPE_PROMPT_DIAG"] = _json.dumps({
+                            "prompt_source": _prompt_source,
+                            "fallback_missed_reason": _fallback_missed_reason,
+                        }, ensure_ascii=False)
+                except Exception as _pde:
+                    log.warning(f"[redispatch] seq={seq} prompt diag inject failed: {_pde}")
                 # Issue #2547：失败不吞——终态重建入队三段式收口（异常/未入队显式
                 # 409/500 + 后置校验；字段组装收敛 _build_enqueue_kwargs 单一来源）
                 # pool 三字段按 [#1208 补漏 2026-11-18] 成对解析口径透传
@@ -2732,7 +2948,9 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
                         old, runtime_id=_rid, cwd=_cwd, env_extra=_rebuild_env,
                         issue_session_id=_sid, plugin=is_plugin_mode(),
                         pool_engine_ids=_pool_ids_253,
-                        pool_selector=_rp_sel_253))
+                        pool_selector=_rp_sel_253,
+                        # Issue #5978：场景现读的新池（authoritative）即显式集合
+                        pool_explicit=(1 if (_pool_253_authoritative and _pool_ids_253) else None)))
                 # Issue #2547 QA Spec-2：出口防御守卫——收口被旁路/契约破坏（返回空）
                 # 直落出口时，先于 reset_event_terminal 与幂等时间戳触发 500，事件保持
                 # 原终态语义，不再产生「悬挂 running + 500」。
@@ -2981,6 +3199,7 @@ async def a2a_redo_event(seq: int, body: A2ARedoBody, user: dict = Depends(requi
     if agent_name not in ("vod", "issue", "coding", "qa", "sre"):
         raise HTTPException(status_code=400, detail={"code": 400, "message": "无效的目标 Agent"})
 
+    _guard_trace_target(seq)
     # 1) 事件存在 + completed + 真实 Issue（PR 订阅伪 Issue 不允许 A2A）
     evt = _load_event(seq)
     if evt.get("status") != "completed":
@@ -3060,7 +3279,7 @@ def _load_event(seq: int) -> dict:
         c = db.cursor()
         try:
             c.execute(
-                "SELECT seq, repo_key, issue_id, agent_type, event_type, title, result, status, payload, source, actor, scene_id FROM events WHERE seq=?",
+                "SELECT seq, repo_key, issue_id, agent_type, event_type, title, result, status, payload, source, actor, scene_id, summary FROM events WHERE seq=?",
                 (seq,))
             row = c.fetchone()
         except Exception:
@@ -3076,7 +3295,7 @@ def _load_event(seq: int) -> dict:
     return {"seq": row[0], "repo_key": row[1], "issue_id": row[2] or "", "agent_type": row[3] or "",
             "event_type": row[4] or "", "title": row[5] or "", "result": row[6] or "", "status": row[7] or "",
             "payload": row[8] or "", "source": row[9] or "gitcode", "actor": row[10] or "",
-            "scene_id": row[11] or "",
+            "scene_id": row[11] or "", "summary": row[12] or "",
             "account": row[1].replace("gitcode:", "") if row[1] else ""}
 
 
@@ -3929,13 +4148,14 @@ def flow_reset(seq: int, body: FlowResetBody, request: Request):
     return {"ok": True, "stage": to_stage, "cancelled": cancelled}
 
 
-@router.get("/{owner}/{repo}", operation_id="events_list", summary="List repository events", description="Paged event list for a repository with optional filters. `issue` accepts `n`/`#n`/`##n` (normalized to `#n`, exact match on events.issue_id; legacy bare-numeric rows matched too); it uses the SAME scope as the issues views: rows with `entity_type='pull_request'` are excluded, so the count equals `issues detail.events_count` / `issues events.total` (PR-linked events stay visible without the filter or via `#pr_<n>`); `#pr_<n>` is passed through as-is; empty or `#0` yields an empty result. `seq` is an exact match on the live events table `seq` (0/1 hit, ANDed with `issue`); COUNT uses the same filter as the list. Responses carry `seq_scope=live`: `seq` is this deployment's global monotonic events-table sequence and is NOT guaranteed identical across deployments/environments; archive pipeline segments use a separate sequence domain (tagged `seq_source=archive`).")
+@router.get("/{owner}/{repo}", operation_id="events_list", summary="List repository events", description="Paged event list for a repository with optional filters. `issue` accepts `n`/`#n`/`##n` (normalized to `#n`, exact match on events.issue_id; legacy bare-numeric rows matched too); it uses the SAME scope as the issues views: rows with `entity_type='pull_request'` are excluded, so the count equals `issues detail.events_count` / `issues events.total` (PR-linked events stay visible without the filter or via `#pr_<n>`); `#pr_<n>` is passed through as-is; empty or `#0` yields an empty result. `issue_number` (Issue #6027) is an accepted alias of `issue` with identical normalization/scope (matching the `issues` group naming); pass either, or both only when they normalize to the same target (else 400). `seq` is an exact match on the live events table `seq` (0/1 hit, ANDed with the effective issue filter); COUNT uses the same filter as the list. Responses carry `seq_scope=live`: `seq` is this deployment's global monotonic events-table sequence and is NOT guaranteed identical across deployments/environments; archive pipeline segments use a separate sequence domain (tagged `seq_source=archive`).")
 def list_events(owner: str, repo: str,
                       page: int = Query(1, ge=1),
                       page_size: int = Query(20, ge=1, le=100),
                       status: str = Query("", pattern="^(pending|running|completed|failed)?$"),
                       issue: Annotated[str | None, Query(description="Filter by issue: `n`/`#n`/`##n` normalized to `#n`; same scope as the issues views (excludes entity_type='pull_request'); `#pr_<n>` passthrough; empty or `#0` returns an empty result")] = None,
-                      seq: Annotated[int | None, Query(ge=1, description="Exact match on the live events table `seq` (this deployment's global monotonic sequence; archive pipelines use a separate domain). 0/1 hit; ANDed with `issue` when both are given; page offset is ignored")] = None,
+                      issue_number: Annotated[str | None, Query(description="Issue #6027: alias of `issue` (same normalization/scope), aligning the `events` group with the `issues` group naming. Pass either `issue` or `issue_number`; passing both with different normalized targets returns 400.")] = None,
+                      seq: Annotated[int | None, Query(ge=1, description="Exact match on the live events table `seq` (this deployment's global monotonic sequence; archive pipelines use a separate domain). 0/1 hit; ANDed with the effective issue filter (`issue` or `issue_number`) when both are given; page offset is ignored")] = None,
                       user: dict = Depends(get_current_user_or_api_key)):
     from src.kernel.repo_key import to_repo_key, repo_key_candidates_ci, same_repo_key
     repo_key = to_repo_key(f"{owner}/{repo}")
@@ -3960,6 +4180,16 @@ def list_events(owner: str, repo: str,
     _owner_repo = f"{owner}/{repo}"
     _repo_keys = sorted(_cand)
     _rk_placeholders = ",".join("?" * len(_repo_keys))
+
+    # Issue #6027：`issue_number` 为 `issue` 的兼容别名（与 issues 组命名一致）。
+    # 两参数同传时必须归一后指向同一目标，否则显式 400（不静默取其一，避免调用方
+    # 误以为过滤条件生效）。归一化只经内核 canonical_issue_ref，不在路由内联规则。
+    if issue is not None and issue_number is not None:
+        if canonical_issue_ref(issue) != canonical_issue_ref(issue_number):
+            raise HTTPException(status_code=400, detail={
+                "code": 400, "message": "issue 与 issue_number 冲突：两者归一后不一致"})
+    if issue is None:
+        issue = issue_number
 
     where_clauses = [f"e.repo_key IN ({_rk_placeholders})"]
     params = list(_repo_keys)

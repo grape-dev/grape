@@ -2439,20 +2439,21 @@ def _run_cloud_sandbox(sandbox, backend, prompt, cwd, proc_env, session_id,
         # https://gitcode.com/{repo}.git，gitee/github/gitlab 仓会被当成 gitcode
         # 仓去 clone，失败与"仓库不存在"不可区分。
         try:
-            from src.domains.runtime.vcs.clone_endpoint import clone_params
+            from src.domains.runtime.vcs.clone_endpoint import (
+                CloneEndpointError,
+                clone_params,
+            )
 
-            _cp = clone_params(repo_full_name)
+            # Issue #6100：basic_password 用户名由本次令牌派生（token_derived），
+            # 失败显式报错，不再回退平台卡 bot_username / owner。
+            _cp = clone_params(repo_full_name, bot_token)
             repo_url = _cp["clone_url"]
             _clone_username = _cp["username"]
-            # basic_password 平台（gitee）：用户名必须是令牌所属账号 login。
-            # 有令牌就现场解析（带本地缓存），解析失败回落卡值——别再依赖人手填准。
-            try:
-                from src.domains.runtime.vcs.clone_identity import username_for_token as _user_for_token
-
-                _clone_username, _cu_src = _user_for_token(_cp["provider"], bot_token, repo_full_name)
-                log.info(f"{label}clone username source={_cu_src}")
-            except Exception as _cu_err:  # noqa: BLE001
-                log.warning(f"{label}clone username dynamic failed: {_cu_err}")
+            log.info(f"{label}clone username source={_cp.get('username_source') or '-'}")
+        except CloneEndpointError as e:
+            log.error(f"{label}clone username/endpoint unresolved for {repo_full_name}: "
+                      f"code={getattr(e, 'code', '') or '-'} err={e}")
+            repo_url, _clone_username = "", ""
         except Exception as e:
             log.warning(f"{label}clone endpoint resolve failed for {repo_full_name}: {e}")
             repo_url, _clone_username = "", ""

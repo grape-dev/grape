@@ -647,6 +647,38 @@ def test_public_primitives_registry_sync():
         assert actual == set(route_config.PUBLIC_PRIMITIVES[domain]), domain
 
 
+def test_issue_4814_new_public_primitives_registered():
+    """Issue #4814 新增 public 原语必须登记（隔离基线存量漂移，防新增漂移被掩盖）。"""
+    expected = {
+        "mgmt": {
+            "sandbox_provider_capacity_config", "sandbox_provider_capacity_rows",
+        },
+        "runtime": {
+            "sandbox_provider_capacity_snapshot", "runtime_info_provider_id",
+            "cloud_sandbox_inflight_claims", "cloud_sandboxes_capacity_count",
+        },
+    }
+    for domain, names in expected.items():
+        registered = set(route_config.PUBLIC_PRIMITIVES[domain])
+        assert names <= registered, (domain, sorted(names - registered))
+
+
+def test_issue_4888_new_public_primitives_registered():
+    """Issue #4888 新增 public 原语必须登记（QA 第 3 轮 I3；同上隔离基线存量漂移）。"""
+    expected = {
+        "mgmt": {
+            "sandbox_providers_all",
+        },
+        "runtime": {
+            "sandbox_provider_ids_visible_to_org", "sandbox_provider_active_max",
+            "alerts_sandbox_resource_metrics",
+        },
+    }
+    for domain, names in expected.items():
+        registered = set(route_config.PUBLIC_PRIMITIVES[domain])
+        assert names <= registered, (domain, sorted(names - registered))
+
+
 def test_known_route_keys_shape():
     keys = route_config.known_route_keys()
     assert len(keys) == len(set(keys))

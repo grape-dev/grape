@@ -556,6 +556,11 @@ import AGSelect from '@/components/ui/AGSelect.vue'
 
 const G = globalThis
 
+// Issue #5515：plugins 页按插件名深链（nav('plugins', name)）时打开详情抽屉。
+const props = defineProps({
+  initialPluginName: { type: String, default: '' },
+})
+
 // ── I18N（plugins.* 命名空间；对齐 skills 视图模式：缺失键回退内置文案）──
 function tp(key, params) {
   const full = 'plugins.' + key
@@ -1540,8 +1545,54 @@ function doUploadAfterGate() {
     })
 }
 
+// Issue #5515：按插件名深链。搜索契约先精确命中 name/display_name；
+// 命中后打开详情抽屉（凭据区在抽屉内），并清理 hash 参数避免刷新重复打开。
+let deepLinkDone = false
+function normalizeDeepLinkName(raw) {
+  if (raw === undefined || raw === null) return ''
+  const name = String(raw).trim()
+  if (!name || name === 'undefined' || name === 'null') return ''
+  return name
+}
+function cleanDeepLinkHash() {
+  try {
+    if (G.window.history && G.window.history.replaceState) {
+      G.window.history.replaceState(
+        { view: 'plugins', param: null, repo: currentRepo.value || null },
+        '',
+        '#plugins'
+      )
+    }
+  } catch (e) {
+    /* replaceState 在隐私模式等场景可能抛错，忽略 */
+  }
+}
+function openInitialPlugin() {
+  const name = normalizeDeepLinkName(props.initialPluginName)
+  if (!name || deepLinkDone) return
+  deepLinkDone = true
+  G.API.get('/plugins/search?q=' + encodeURIComponent(name))
+    .then(function (d) {
+      const rows = (d && d.plugins) || []
+      const hit = rows.filter(function (p) {
+        const pn = p && p.name ? String(p.name) : ''
+        return pn === name || pn.split('/').pop() === name
+      })[0]
+      if (!hit) {
+        G.app.showToast(tp('deeplink_not_found'))
+        return
+      }
+      openDetail(hit.plugin_id || hit.id)
+      cleanDeepLinkHash()
+    })
+    .catch(function () {
+      G.app.showToast(tp('deeplink_not_found'))
+    })
+}
+
 onMounted(function () {
   loadAll()
+  openInitialPlugin()
 })
 
 onBeforeUnmount(function () {

@@ -57,6 +57,222 @@ DONE_STAGES = ("done", "pending_review")
 # 携带真实 agent_type 仅供审计定位。
 DEDUP_LEFTOVER_STATUSES = ("skipped", "deduped")
 
+# 系统留痕事件（重派 / 停滞 / 阻塞）的唯一口径在 `src.kernel.system_trace_events`：
+# 它们不是执行载体，不能当作节点「最新事件」参与状态聚合，否则一条重派记录会把
+# 原节点的真实状态覆盖掉；也不能作为重派/A2A 的目标。
+from src.kernel.system_trace_events import (  # noqa: E402  (常量集中区，放在业务函数前)
+    SYSTEM_TRACE_EVENT_TYPES,
+    TRACE_ACTOR,
+    TRACE_KIND_BY_EVENT_TYPE,
+    TRACE_SOURCE,
+    is_system_trace_event,
+)
+
+__all__ = [
+    "SYSTEM_TRACE_EVENT_TYPES",
+    "TRACE_ACTOR",
+    "TRACE_KIND_BY_EVENT_TYPE",
+    "TRACE_SOURCE",
+    "is_system_trace_event",
+    "attach_trace_origins",
+    "attach_trace_origins_for",
+    "trace_origin_resolver",
+]
+
+
+def _payload_dict(pl) -> dict:
+    """把 payload（dict 或 JSON 文本）规整成 dict；解析不了返回 {}。"""
+    if isinstance(pl, str):
+        try:
+            pl = _json.loads(pl) if pl.strip() else {}
+        except (TypeError, ValueError):
+            return {}
+    return pl if isinstance(pl, dict) else {}
+
+
+def _trace_payload_of(e, extra: dict, seq) -> dict:
+    """留痕行的 payload 视图：行内有 dict 就用行内的，否则用补查结果。
+
+    补查结果只参与归属解析，**不回写响应行**——`payload` 是对外投影
+    （payload_view 仅 files/guard_impact），写回原始列值会改变响应契约
+    （QA #5402 第三轮 F-1）。
+    """
+    inline = _payload_dict(e.get("payload"))
+    raw = _payload_dict(extra.get(seq))
+    if not raw:
+        return inline
+    # 行内的 payload 是对外投影（只有 files/guard_impact），补查结果才带归属字段；
+    # 合并供解析用，冲突时以行内为准（投影已脱敏）。
+    merged = dict(raw)
+    merged.update(inline)
+    return merged
+
+
+def _trace_origin_seq(e, extra=None) -> int:
+    """从留痕事件 payload 里取它指向的原事件 seq；取不到返回 0。"""
+    if not isinstance(e, dict):
+        return 0
+    pl = _trace_payload_of(e, extra or {}, e.get("seq"))
+    try:
+        return int(pl.get("event_seq") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _trace_task_id(e, extra=None) -> str:
+    """从留痕事件 payload 里取它指向的任务 id；取不到返回空串。
+
+    写入侧契约不一致（QA #5402 第二轮 CS8-05）：`runtime_retry` 的 payload 带
+    `event_seq`，而 `runtime_stalled` / `runtime_blocked` 只带 `task_id`
+    （stall_observe.record_observability_timeline 三种 payload 形态）。
+    因此除 event_seq 外还必须能按 task_id 反查原事件。
+    """
+    if not isinstance(e, dict):
+        return ""
+    pl = _trace_payload_of(e, extra or {}, e.get("seq"))
+    return str(pl.get("task_id") or "")
+
+
+def _mark_trace_rows(traces) -> None:
+    """给留痕行打上 `is_trace` / `trace_kind`（前端只消费这两个字段）。"""
+    for e in traces:
+        e["is_trace"] = True
+        e["trace_kind"] = TRACE_KIND_BY_EVENT_TYPE.get(
+            str(e.get("event_type") or ""), "blocked")
+
+
+def trace_origin_resolver(db, db_lock):
+    """构造 `seq -> 原事件 seq` 的批量解析器（**一次** db_lock 内完成两步查询）。
+
+    留痕行的 payload 既不在响应投影里（payload_view 只回 files/guard_impact），
+    三种写入形态还不一致：`runtime_retry` 带 event_seq，`stalled`/`blocked` 只带
+    task_id。因此在同一把锁里先取 payload 列，再按 task_id 批量反查
+    `agent_tasks.event_seq`，避免请求路径上抢两次进程级全局锁（QA #5402 CS7-02）。
+    """
+    def _resolve(seqs):
+        if not seqs:
+            return {}
+        with db_lock:
+            c = db.cursor()
+            try:
+                c.execute(
+                    "SELECT seq, payload FROM events WHERE seq IN ({})".format(
+                        ",".join("?" * len(seqs))),
+                    tuple(seqs))
+                payloads = {int(r[0]): r[1] for r in c.fetchall()}
+                origins, task_ids = {}, {}
+                for seq, rp in payloads.items():
+                    pl = _payload_dict(rp)
+                    try:
+                        origin = int(pl.get("event_seq") or 0)
+                    except (TypeError, ValueError):
+                        origin = 0
+                    if origin:
+                        origins[seq] = origin
+                        continue
+                    tid = str(pl.get("task_id") or "")
+                    if tid:
+                        task_ids[seq] = tid
+                if task_ids:
+                    ids = sorted(set(task_ids.values()))
+                    c.execute(
+                        "SELECT id, event_seq FROM agent_tasks WHERE id IN ({})".format(
+                            ",".join("?" * len(ids))),
+                        tuple(ids))
+                    by_task = {str(r[0]): int(r[1]) for r in c.fetchall()
+                               if r[1] is not None}
+                    for seq, tid in task_ids.items():
+                        if by_task.get(tid):
+                            origins[seq] = by_task[tid]
+                return origins
+            finally:
+                c.close()
+    return _resolve
+
+
+def _resolve_origins(traces, extra, origin_loader) -> dict:
+    """给还没有原事件的留痕行解析 origin：行内 payload 优先，否则批量补查一次。"""
+    resolved, missing = {}, []
+    for e in traces:
+        origin = _trace_origin_seq(e, extra)
+        if origin:
+            resolved[id(e)] = origin
+        else:
+            missing.append(e)
+    if missing and origin_loader is not None:
+        try:
+            extra_origins = origin_loader([int(e["seq"]) for e in missing
+                                           if e.get("seq") is not None]) or {}
+        except (TypeError, ValueError, KeyError) as exc:
+            log.debug(f"trace origins: lookup degraded: {exc!r}")
+            extra_origins = {}
+        except Exception as exc:  # noqa: BLE001 - 展示增强，DB 故障不得影响主查询
+            log.warning(f"trace origins: lookup failed: {exc!r}")
+            extra_origins = {}
+        for e in missing:
+            origin = extra_origins.get(int(e.get("seq") or 0)) or 0
+            if origin:
+                resolved[id(e)] = int(origin)
+    return resolved
+
+
+def _aggregate_trace_marks(traces, resolved, by_seq) -> None:
+    """把每类留痕按原事件聚合成 `trace_marks`，并给原事件行补 `retry_count`。"""
+    marks = {}
+    for e in traces:
+        origin = resolved.get(id(e))
+        if not origin:
+            continue
+        e["origin_event_seq"] = origin
+        kind = str(e.get("trace_kind") or "")
+        bucket = marks.setdefault(origin, {})
+        bucket[kind] = bucket.get(kind, 0) + 1
+    for origin, counts in marks.items():
+        target = by_seq.get(origin)
+        if target is None:
+            # 原事件不在本次窗口内：只留 origin_event_seq，由前端降级成紧凑行。
+            continue
+        target["trace_marks"] = counts
+        if counts.get("retry"):
+            target["retry_count"] = counts["retry"]
+
+
+def attach_trace_origins(events, origin_loader=None) -> None:
+    """回填系统留痕事件的原事件归属，并给留痕行打上 `is_trace` / `trace_kind`。
+
+    只写展示字段（`is_trace` / `trace_kind` / `origin_event_seq` / `trace_marks` /
+    `retry_count`），**绝不改写 `events[].payload`**：那是对外投影，退回原始列文本
+    会让 dict 消费者（CLI `grape issues pipeline detail`、脚本、旧前端 chunk）
+    在留痕行上炸 `'str' object has no attribute 'get'`（QA #5402 F-1）。
+
+    `origin_loader(seqs)` 负责在库里解析仍在窗口外的归属（见 trace_origin_resolver）；
+    缺失或抛错都只降级（留痕行保留无 origin 形态），绝不抛。
+    """
+    if not events:
+        return
+    by_seq = {}
+    for e in events:
+        if not isinstance(e, dict) or e.get("seq") is None:
+            continue
+        try:
+            by_seq[int(e["seq"])] = e
+        except (TypeError, ValueError):
+            continue  # 非数字 seq 的行不参与归属解析（绝不抛，见函数契约）
+    traces = [e for e in by_seq.values() if is_system_trace_event(e)]
+    if not traces:
+        return
+    _mark_trace_rows(traces)
+    resolved = _resolve_origins(traces, {}, origin_loader)
+    _aggregate_trace_marks(traces, resolved, by_seq)
+
+
+def attach_trace_origins_for(db, db_lock, events) -> None:
+    """三条读路径（仓库流水线 / 需求详情 / 事件详情）的唯一装配入口。
+
+    路由只需一行：解析器与锁都由这里决定，新增读路径不必再抄一遍 loader 构造。
+    """
+    attach_trace_origins(events, origin_loader=trace_origin_resolver(db, db_lock))
+
 
 def is_dedup_leftover_event(e) -> bool:
     """Issue #3444：判断事件是否为去重/跳过留痕（不参与节点状态聚合）。
@@ -136,7 +352,10 @@ def compute_node_statuses(nodes, issue_events, current_stage,
     for e in sorted(issue_events, key=lambda x: x.get("seq") or 0):
         at = e.get("agent_type", "")
         if (at and str(e.get("status") or "") != "skipped_takeover"
-                and not is_dedup_leftover_event(e)):
+                and not is_dedup_leftover_event(e)
+                # 系统留痕（重派/停滞/阻塞记录）不是执行载体：混进来会把原节点
+                # 的真实状态覆盖成「已完成/失败」，与「没有引擎执行」是同一类误读。
+                and not is_system_trace_event(e)):
             events_by_agent[at] = e
 
     statuses = []

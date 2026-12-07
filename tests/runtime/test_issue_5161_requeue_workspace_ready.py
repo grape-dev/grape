@@ -125,6 +125,52 @@ class TestRequeueWorkspacePreflight:
         assert (ws / ".git").exists()
         assert (ws / ".skills" / "sre-check" / "SKILL.md").is_file()
 
+    def test_pr_dimension_env_decrypts_head_for_coding(self, tmp_path, monkeypatch):
+        """Issue #6038 QA：env_extra 为 enc:v1 信封（#2423）时也必须解出
+        PR_NUMBER/GRAPE_REVIEW_HEAD_*，requeue 重建 coding 工位才能进 PR 维度并按
+        head sha 对齐；若直接 json.loads 会退化为 {}，head 接线运行期失效。"""
+        from src.domains.runtime.engine.env_extra_security import encrypt_env_extra
+        base = _base_tree(tmp_path)
+        ws = tmp_path / "issues/6038/coding"
+        monkeypatch.setattr(repogit, "repo_base_dir", lambda rk: str(base))
+        monkeypatch.setattr(scheduler, "_requeue_task_token", lambda rk, tid: "")
+        captured = {}
+        head_sha = "a" * 40
+
+        def _ensure(repo_key, agent_type, num, **kw):
+            captured.update({"agent_type": agent_type, "num": num, **kw})
+            (ws / ".git").mkdir(parents=True)
+            (ws / "AGENTS.md").write_text("# repo agents", encoding="utf-8")
+            return str(ws)
+
+        def _materialize(ws_arg, repo_key, agent_type, skill, evt, issue_id, prompt,
+                         engine_name=""):
+            sk = ws / ".skills" / skill
+            sk.mkdir(parents=True, exist_ok=True)
+            (sk / "SKILL.md").write_text("# skill", encoding="utf-8")
+            return prompt
+
+        monkeypatch.setattr(repogit, "ensure_issue_worktree", _ensure)
+        monkeypatch.setattr(event_pipeline, "_materialize_direct_workdir", _materialize)
+
+        env = encrypt_env_extra({
+            "PR_NUMBER": "3030",
+            "GRAPE_REVIEW_HEAD_SHA": head_sha,
+            "GRAPE_REVIEW_HEAD_REF": "feat/issue-6038",
+            "GRAPE_WORK_BRANCH": "weekly-mys",
+        })
+        assert env.startswith("enc:v1:")
+
+        res = _preflight(task_id=TASK_ID, repo_key=RK, agent_type="coding",
+                         issue_id="#6038", skill="coding-cli-1", skill_id=1,
+                         skill_files="{}", cwd="", env_extra=env)
+        assert res["status"] == "rebuilt"
+        assert captured["pr_number"] == "3030"
+        assert captured["author_pr_head"] is True
+        assert captured["delivery_sha"] == head_sha
+        assert captured["delivery_ref"] == "feat/issue-6038"
+        assert captured["work_branch"] == "weekly-mys"
+
     def test_not_ready_when_worktree_fails(self, tmp_path, monkeypatch):
         base = _base_tree(tmp_path)
         ws = tmp_path / "issues/347/sre"

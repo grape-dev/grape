@@ -13,6 +13,7 @@ __pycache__/
 .codegraph/
 .pytest_cache/
 .venv/
+.venv
 data/test_*
 data/backups/
 node_modules/

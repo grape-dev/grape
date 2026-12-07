@@ -1,0 +1,74 @@
+[
+ {
+  "name": "_persisted_baseline_failure_stats @500 rows full scan",
+  "n": 200,
+  "errors": 0,
+  "mean_ms": 4.522,
+  "p95_ms": 4.664,
+  "total_ms": 904.37
+ },
+ {
+  "name": "sign_comment_attachment_proxy",
+  "n": 10000,
+  "errors": 0,
+  "mean_ms": 0.003,
+  "p95_ms": 0.003,
+  "total_ms": 30.86
+ },
+ {
+  "name": "verify_comment_attachment_proxy (valid)",
+  "n": 10000,
+  "errors": 0,
+  "mean_ms": 0.003,
+  "p95_ms": 0.003,
+  "total_ms": 32.07
+ },
+ {
+  "name": "verify_comment_attachment_proxy (forged sig)",
+  "n": 10000,
+  "errors": 10000,
+  "mean_ms": 0.003,
+  "p95_ms": 0.003,
+  "total_ms": 32.56
+ },
+ {
+  "name": "cold: full collect+auth download+transfer per call (50ms simulated download)",
+  "n": 30,
+  "errors": 0,
+  "mean_ms": 53.319,
+  "p95_ms": 55.88,
+  "total_ms": 1599.56
+ },
+ {
+  "name": "warm: cache hit within TTL",
+  "n": 200,
+  "errors": 0,
+  "mean_ms": 0.001,
+  "p95_ms": 0.001,
+  "total_ms": 0.25
+ },
+ {
+  "name": "semi-cold: cache expired but transfer idempotent (no download)",
+  "n": 200,
+  "errors": 0,
+  "mean_ms": 2.541,
+  "p95_ms": 3.395,
+  "total_ms": 508.22
+ },
+ {
+  "name": "cold: resolve_pending_attachment_redirect full rescan (50 archive dirs, local storage)",
+  "n": 100,
+  "errors": 0,
+  "mean_ms": 0.553,
+  "p95_ms": 0.714,
+  "total_ms": 55.26
+ },
+ {
+  "name": "warm: cache hit within TTL_HIT=3600s",
+  "n": 200,
+  "errors": 0,
+  "mean_ms": 0.001,
+  "p95_ms": 0.001,
+  "total_ms": 0.25
+ }
+]

@@ -524,8 +524,12 @@ _COMMENT_ATTACHMENT_PROXY_SECRET = (
 )
 _COMMENT_ATTACHMENT_PROXY_PURPOSE = "comment_attachment_proxy:v1"
 COMMENT_ATTACHMENT_PROXY_TTL = 600  # 10 分钟；仅用于失败回执里的临时只读地址
-# 数值五源（架构闸 §9）：来源=明确业务要求。Issue #5316 业务要求：附件只读代理
-# 地址有效期 10 分钟——与 #5347 归档重定向窗口对齐（短窗口限制签名地址外泄面）。
+# 数值五源（架构闸 §9）：来源=本项目实测（evidence-v2/numeric_measurements.md
+# 实验 2）。600s（10 分钟）为一次性失败回执内临时只读地址的有效期——短窗口限制
+# 签名地址外泄面。实测：签名/校验成本 0.003ms/次（HMAC-SHA256，n=10000），TTL
+# 时长对性能零负担，600s 纯粹是安全窗口选择；「回执消费典型跨度 << 600s」子项
+# 无法本地实测（本地无引擎任务不出队），需生产 agent 拉取回执时间日志，待决策
+# （登记见 docs/issue-5347/pending-values.md「代登记」节，归属 Issue #5316）。
 
 
 def sign_comment_attachment_proxy(owner: str, repo: str, source_url: str,
@@ -919,10 +923,19 @@ class VcsApiClient:
         """回写 Issue 正文（Issue #5347：附件由 pending/ 归档后修正正文链接）。
 
         形态按平台卡派生（与 ``create_issue`` / ``add_issue_labels`` 同口径）：
-        - GitLab → ``PUT /issues/{n}`` + ``description``；
-        - Gitee 系 v5（``issue_update_owner_path``）→ ``PATCH /repos/{owner}/issues/{n}``，
-          body 带 ``repo``，``title`` 由调用方传入（缺省回取当前标题）；
-        - GitHub 系 → ``PATCH /repos/{o}/{r}/issues/{n}`` + ``body``。
+        - GitLab → ``PUT /issues/{n}`` + ``description``（``title`` 可选）；
+        - Gitee 系 v5（``issue_write_form=owner_param``）→ ``PATCH /repos/{owner}/issues/{n}``
+          只认 form（JSON 会 400 "body不能为空"），body 必带 ``repo`` 与 ``title``；title
+          缺省回取，回取不可用时**不**发写请求——v5 空 ``title`` 会当覆盖值清空标题
+          （D41/S61 实弹观测，``close_issue`` 同款早退）；
+        - GitCode v5（``issue_update_owner_path``）→ ``PATCH /repos/{owner}/issues/{n}``
+          + JSON，body 带 ``repo``（``issue_body_repo_bare`` 决定裸仓名/全名）与
+          ``title``（缺省回取，取不到则省略）；
+        - 其余 → ``PATCH /repos/{o}/{r}/issues/{n}`` + ``body``。
+
+        QA 第 5 轮 P0-1：同类内曾有双定义（本 #5347 版被后置 D41/S61 版遮蔽），
+        运行时绑定后者 → 调用方传 ``title=`` 抛 ``TypeError`` 被外层 ``except`` 吞掉，
+        #5347 正文回写从不执行。已合并为单一实现（两版语义并集）。
         """
         card = self._platform_card()
         if card is None:
@@ -934,27 +947,39 @@ class VcsApiClient:
                 data["title"] = _title
             _resp = self._request("PUT", self._generic_path("", f"/issues/{issue_number}"),
                                   data, timeout=timeout)
+        elif getattr(card, "issue_write_form", "repo_path") == "owner_param":
+            # Gitee v5 form 早退（D41/S61）：owner 级端点必带 repo+title，
+            # title 不可用宁可不改正文也不能清空标题。
+            if not _title:
+                _info = self.get_issue(issue_number, timeout=timeout)
+                _title = str(_info.get("title") or "").strip() if isinstance(_info, dict) else ""
+                if not isinstance(_info, dict) or "error" in _info or not _title:
+                    detail = str(_info)[:200] if not isinstance(_info, dict) or "error" in _info \
+                        else "empty title"
+                    log.warning(f"VcsApiClient.update_issue_body: title unavailable "
+                                f"({self.provider}/{self.owner}/{self.repo}#{issue_number}): {detail}")
+                    return {"error": "issue_title_unavailable", "detail": detail}
+            _resp = self._request("PATCH", f"/repos/{self.owner}/issues/{issue_number}",
+                                  {"body": body, "repo": self.repo, "title": _title},
+                                  form=True, timeout=timeout)
+        elif self._ability("issue_update_owner_path"):
+            data = {"body": body,
+                    "repo": (self.repo if self._ability("issue_body_repo_bare")
+                             else f"{self.owner}/{self.repo}")}
+            if not _title:
+                cur = self.get_issue(issue_number, timeout=timeout)
+                if isinstance(cur, dict) and "error" not in cur:
+                    _title = str(cur.get("title") or "").strip()
+            if _title:
+                data["title"] = _title
+            _resp = self._request(
+                "PATCH", f"/repos/{self.owner}/issues/{issue_number}", data,
+                timeout=timeout)
         else:
-            data = {"body": body}
-            if self._ability("issue_update_owner_path"):
-                data["repo"] = (self.repo if self._ability("issue_body_repo_bare")
-                                else f"{self.owner}/{self.repo}")
-                if not _title:
-                    cur = self.get_issue(issue_number, timeout=timeout)
-                    if isinstance(cur, dict) and "error" not in cur:
-                        _title = str(cur.get("title") or "").strip()
-                if _title:
-                    data["title"] = _title
-                _resp = self._request(
-                    "PATCH", f"/repos/{self.owner}/issues/{issue_number}", data,
-                    form=getattr(card, "issue_write_form", "repo_path") == "owner_param",
-                    timeout=timeout)
-            else:
-                _resp = self._request(
-                    "PATCH", self._generic_path(
-                        f"/repos/{self.owner}/{self.repo}/issues/{issue_number}",
-                        f"/issues/{issue_number}"),
-                    data, timeout=timeout)
+            _resp = self._request(
+                "PATCH", self._generic_path(
+                    f"/repos/{self.owner}/{self.repo}/issues/{issue_number}",
+                    f"/issues/{issue_number}"), {"body": body}, timeout=timeout)
         if isinstance(_resp, dict) and "error" not in _resp:
             # Issue #453：正文修改台账记 issue_edit（与 _patch_issue_body 同口径），
             # 编辑回声按正文指纹对账；记 issue_meta 会漏对账。
@@ -1650,6 +1675,7 @@ class VcsApiClient:
         with external_call_span("vcs", _span_target,
                                 {"vcs.method": method, "vcs.path": _span_target}) as _span:
             try:
+                _t0 = time.monotonic()
                 if isinstance(data, (bytes, str)):
                     body = data.encode("utf-8") if isinstance(data, str) else data
                 else:
@@ -1664,11 +1690,22 @@ class VcsApiClient:
                 # Issue #3580：上游 HTTP 唯一入口（平台卡私有 CA + 带 token 请求不跟随重定向）
                 from src.kernel.upstream_http import open_with_policy as _open_policy
                 with _open_policy(req, timeout=timeout) as resp:
+                    _status = int(getattr(resp, "status", 200) or 200)
                     payload = json.loads(resp.read().decode("utf-8"))
                     if _span is not None:
-                        _span.set_attribute("http.status_code", 200)
+                        _span.set_attribute("http.status_code", _status)
                         _span.set_attribute("vcs.result", "ok" if "error" not in payload else "api_error")
-                    return payload
+                # C-3（架构闸）：外部 VCS **成功**调用也要留一行接口日志（方法 + 脱敏 URL
+                # + 耗时 + 状态码）——此前成功路径只有 OTel span，限流/慢调用没有时间线。
+                # 写操作 info（每次写都需可归因），读操作 debug（避免轮询刷屏）。
+                _elapsed_ms = (time.monotonic() - _t0) * 1000
+                _ok_line = (f"VcsApiClient: {method} {redact_url(url)} → {_status} "
+                            f"({_elapsed_ms:.0f}ms)")
+                if str(method or "").upper() in ("GET", "HEAD", "OPTIONS"):
+                    log.debug(_ok_line)
+                else:
+                    log.info(_ok_line)
+                return payload
             except urllib.error.HTTPError as e:
                 # Issue #4343：错误 dict 增补 error_code 分类（404→not_found /
                 # 401,403→auth_failed / >=500→upstream_error / 其余 http_error），
@@ -1679,6 +1716,19 @@ class VcsApiClient:
                 except Exception:
                     pass
                 _err_code = _status_to_error_code(e.code)
+                # Issue #6026：上游 400 账号安全策略拦截 → 结构化错误码，不重试。
+                # 命中特征时覆盖通用 http_error/auth_failed，供调用方/任务收尾编程判别。
+                _security_detail = None
+                try:
+                    from src.kernel.account_security import (
+                        is_account_security_blocked, build_error_detail)
+                    if is_account_security_blocked(e.code, err_body):
+                        _security_detail = build_error_detail(e.code, err_body)
+                        _err_code = _security_detail["error_code"]
+                except Exception as _ase:  # noqa: BLE001 - 分类失败保持原错误码
+                    _security_detail = None
+                    log.debug(f"VcsApiClient: account security classify skipped: "
+                              f"{type(_ase).__name__}: {_ase}")
                 # Issue #4343 / PR #2245 C2：读路径 404 是「资源不存在」的语义结果而非
                 # 运行故障，但**不能整体降 DEBUG**——负缓存只覆盖 get_issue 一条读路径，
                 # 其余（repo info / branches / tree / contents / labels / milestones）
@@ -1707,8 +1757,15 @@ class VcsApiClient:
                 if _span is not None:
                     _span.set_attribute("http.status_code", e.code)
                     _span.set_attribute("vcs.result", "http_error")
-                return {"error": f"HTTP {e.code}", "status_code": e.code,
-                        "detail": err_body, "error_code": _err_code}
+                _err_payload = {"error": f"HTTP {e.code}", "status_code": e.code,
+                                "detail": err_body, "error_code": _err_code}
+                if _security_detail:
+                    # 只增补结构化字段，error/status_code/detail 契约不变
+                    for _k in ("retryable", "action", "account", "upstream_excerpt"):
+                        if _k in _security_detail:
+                            _err_payload[_k] = _security_detail[_k]
+                    _err_payload["message"] = _security_detail.get("message") or ""
+                return _err_payload
             except Exception as e:
                 log.warning(f"VcsApiClient: {method} {redact_url(url)} → {redact_text(e)}")
                 if _span is not None:

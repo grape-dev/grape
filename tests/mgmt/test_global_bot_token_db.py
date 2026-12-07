@@ -1,8 +1,12 @@
-"""Issue #345 方向2：全局 bot token DB 迁移 + 统一入口测试。"""
+"""Issue #345 方向2：全局 bot token DB 迁移 + 统一入口测试。
+
+F-C（Issue #5302）后语义：平台行（grape_t_repo_platforms）是唯一可写事实；
+legacy meta / 种子文件只在平台行为空时做一次性「首次种子」回填。
+本文件按新语义重写解析类用例（原「DB → 文件」两段回落链已删除）。
+"""
 import json
-import os
-import tempfile
 import pytest
+from types import SimpleNamespace
 from unittest.mock import patch, MagicMock
 
 
@@ -29,31 +33,41 @@ def fresh_db():
     return _meta, cursor
 
 
+def _platform_rows(*usernames):
+    """构造 RepoPlatformRepo.list_all 的返回行（只带 bot_username）。"""
+    return [SimpleNamespace(bot_username=u) for u in usernames]
+
+
 class TestGlobalGitcodeBotToken:
-    """统一入口：DB meta 表读取 + 文件 fallback（60s 缓存）。"""
+    """统一入口：平台行 → legacy 首次种子（60s 缓存）。"""
 
     def setup_method(self):
         from src.domains.mgmt.user.db import _invalidate_global_bot_cache
         _invalidate_global_bot_cache()
 
-    def test_db_has_value(self, fresh_db):
-        from src.domains.mgmt.user.db import get_global_gitcode_bot_token
-        with patch("src.domains.mgmt.user.db.get_meta_value", return_value="db_token_123"):
-            result = get_global_gitcode_bot_token()
+    def test_platform_row_wins(self, fresh_db):
+        import src.domains.mgmt.user.db as d
+        with patch.object(d, "_platform_bot_row", return_value={"token_enc": "enc"}), \
+             patch.object(d, "_decrypt_repo_secret", return_value="db_token_123"), \
+             patch.object(d, "_legacy_platform_bot_seed") as seed:
+            result = d.get_global_gitcode_bot_token()
         assert result == "db_token_123"
+        seed.assert_not_called()
 
-    def test_db_empty_fallback_to_file(self, fresh_db):
-        from src.domains.mgmt.user.db import get_global_gitcode_bot_token
-        with patch("src.domains.mgmt.user.db.get_meta_value", return_value=""), \
-             patch("src.domains.mgmt.user.db._read_gbt_file_field", return_value="file_token_456"):
-            result = get_global_gitcode_bot_token()
+    def test_legacy_seed_fills_empty_platform_row(self, fresh_db):
+        import src.domains.mgmt.user.db as d
+        with patch.object(d, "_platform_bot_row", return_value={}), \
+             patch.object(d, "_legacy_platform_bot_seed", return_value="file_token_456"), \
+             patch.object(d, "_backfill_platform_bot") as backfill:
+            result = d.get_global_gitcode_bot_token()
         assert result == "file_token_456"
+        backfill.assert_called_once_with("gitcode", token="file_token_456")
 
-    def test_both_empty_returns_empty(self, fresh_db):
-        from src.domains.mgmt.user.db import get_global_gitcode_bot_token
-        with patch("src.domains.mgmt.user.db.get_meta_value", return_value=""), \
-             patch("src.domains.mgmt.user.db._read_gbt_file_field", return_value=""):
-            result = get_global_gitcode_bot_token()
+    def test_all_sources_empty_returns_empty(self, fresh_db):
+        import src.domains.mgmt.user.db as d
+        with patch.object(d, "_platform_bot_row", return_value={}), \
+             patch.object(d, "_legacy_platform_bot_seed", return_value=""):
+            result = d.get_global_gitcode_bot_token()
         assert result == ""
 
     def test_cache_hits_within_ttl(self):
@@ -90,29 +104,28 @@ class TestGlobalGitcodeBotToken:
             assert result == "new"
             assert mock_get.call_count == 1  # 清缓存后又查了一次
 
-    def test_no_file_fallback_after_migration(self):
-        """迁移完成后（migrated=1），DB 空值不再 fallback 到文件。"""
-        from src.domains.mgmt.user.db import get_global_gitcode_bot_token, _invalidate_global_bot_cache
-        _invalidate_global_bot_cache()
-        # 模拟迁移已完成 + DB 值为空
+    def test_no_seed_file_fallback_after_migration(self):
+        """迁移完成后（migrated=1）：meta 空值不再回落到种子文件。"""
+        import src.domains.mgmt.user.db as d
         _meta_values = {"global_bot_token_migrated": "1", "global_bot_gitcode_token": ""}
-        with patch("src.domains.mgmt.user.db.get_meta_value", side_effect=lambda k: _meta_values.get(k, "")), \
-             patch("src.domains.mgmt.user.db._read_gbt_file_field", return_value="file_old_value") as mock_file:
-            result = get_global_gitcode_bot_token()
-            assert result == ""  # DB 空值，不 fallback 到文件
-            mock_file.assert_not_called()  # 文件 fallback 没被调用
+        with patch.object(d, "_platform_bot_row", return_value={}), \
+             patch.object(d, "get_meta_value", side_effect=lambda k: _meta_values.get(k, "")), \
+             patch.object(d, "_bot_seed_value", return_value="file_old_value") as seed:
+            result = d.get_global_gitcode_bot_token()
+        assert result == ""
+        seed.assert_not_called()
 
-    def test_file_fallback_before_migration(self):
-        """迁移未完成时，DB 空值 fallback 到文件。"""
-        from src.domains.mgmt.user.db import get_global_gitcode_bot_token, _invalidate_global_bot_cache
-        _invalidate_global_bot_cache()
-        # 模拟迁移未完成（无 migrated 标记）+ DB 值为空
+    def test_seed_file_fallback_before_migration(self):
+        """迁移未完成时（无 migrated 标记）：meta 空值回落到种子文件。"""
+        import src.domains.mgmt.user.db as d
         _meta_values = {"global_bot_token_migrated": "", "global_bot_gitcode_token": ""}
-        with patch("src.domains.mgmt.user.db.get_meta_value", side_effect=lambda k: _meta_values.get(k, "")), \
-             patch("src.domains.mgmt.user.db._read_gbt_file_field", return_value="file_old_value") as mock_file:
-            result = get_global_gitcode_bot_token()
-            assert result == "file_old_value"  # fallback 到文件
-            mock_file.assert_called_once()
+        with patch.object(d, "_platform_bot_row", return_value={}), \
+             patch.object(d, "get_meta_value", side_effect=lambda k: _meta_values.get(k, "")), \
+             patch.object(d, "_bot_seed_value", return_value="file_old_value") as seed, \
+             patch.object(d, "_backfill_platform_bot"):
+            result = d.get_global_gitcode_bot_token()
+        assert result == "file_old_value"
+        seed.assert_called_once()
 
 
 class TestGlobalGithubBotToken:
@@ -120,58 +133,78 @@ class TestGlobalGithubBotToken:
         from src.domains.mgmt.user.db import _invalidate_global_bot_cache
         _invalidate_global_bot_cache()
 
-    def test_db_has_value(self):
-        from src.domains.mgmt.user.db import get_global_github_bot_token
-        with patch("src.domains.mgmt.user.db.get_meta_value", return_value="gh_db_token"):
-            result = get_global_github_bot_token()
+    def test_platform_row_wins(self):
+        import src.domains.mgmt.user.db as d
+        with patch.object(d, "_platform_bot_row", return_value={"token_enc": "enc"}), \
+             patch.object(d, "_decrypt_repo_secret", return_value="gh_db_token"):
+            result = d.get_global_github_bot_token()
         assert result == "gh_db_token"
 
-    def test_db_empty_fallback_to_file(self):
-        from src.domains.mgmt.user.db import get_global_github_bot_token
-        with patch("src.domains.mgmt.user.db.get_meta_value", return_value=""), \
-             patch("src.domains.mgmt.user.db._read_gbt_file_field", return_value="gh_file_token"):
-            result = get_global_github_bot_token()
+    def test_legacy_seed_fills_empty_platform_row(self):
+        import src.domains.mgmt.user.db as d
+        with patch.object(d, "_platform_bot_row", return_value={}), \
+             patch.object(d, "_legacy_platform_bot_seed", return_value="gh_file_token"), \
+             patch.object(d, "_backfill_platform_bot"):
+            result = d.get_global_github_bot_token()
         assert result == "gh_file_token"
 
-    def test_both_empty_returns_empty(self):
-        from src.domains.mgmt.user.db import get_global_github_bot_token
-        with patch("src.domains.mgmt.user.db.get_meta_value", return_value=""), \
-             patch("src.domains.mgmt.user.db._read_gbt_file_field", return_value=""):
-            result = get_global_github_bot_token()
+    def test_all_sources_empty_returns_empty(self):
+        import src.domains.mgmt.user.db as d
+        with patch.object(d, "_platform_bot_row", return_value={}), \
+             patch.object(d, "_legacy_platform_bot_seed", return_value=""):
+            result = d.get_global_github_bot_token()
         assert result == ""
 
 
 class TestGlobalBotUsernames:
+    """F-C：名单 = 平台行 ∪ 卡 bot_username；不再回落跨平台 pool。"""
+
     def setup_method(self):
         from src.domains.mgmt.user.db import _invalidate_global_bot_cache
         _invalidate_global_bot_cache()
 
-    def test_db_has_value(self):
-        from src.domains.mgmt.user.db import get_global_bot_usernames
-        with patch("src.domains.mgmt.user.db.get_meta_value", return_value='["bot1","bot2"]'):
-            result = get_global_bot_usernames()
+    def _patch_rows(self, *usernames):
+        import src.kernel.persistence.repositories_platform_object as repo_mod
+        return patch.object(repo_mod.RepoPlatformRepo, "list_all",
+                            return_value=_platform_rows(*usernames))
+
+    def test_platform_rows_are_named(self):
+        import src.domains.mgmt.user.db as d
+        with self._patch_rows("bot1", "bot2"), \
+             patch("src.domains.runtime.public.list_vcs_platforms", return_value=[]):
+            result = d.get_global_bot_usernames()
         assert result == ["bot1", "bot2"]
 
-    def test_db_empty_fallback_to_file(self):
-        from src.domains.mgmt.user.db import get_global_bot_usernames
-        with patch("src.domains.mgmt.user.db.get_meta_value", return_value=""), \
-             patch("src.domains.mgmt.user.db._read_gbt_file_usernames", return_value='["fallback_bot"]'):
-            result = get_global_bot_usernames()
+    def test_card_seed_when_platform_row_empty(self):
+        import src.domains.mgmt.user.db as d
+        fake_card = SimpleNamespace(bot_username="fallback_bot")
+        with self._patch_rows(), \
+             patch("src.domains.runtime.public.list_vcs_platforms", return_value=["github"]), \
+             patch("src.domains.runtime.public.get_platform_card", return_value=fake_card):
+            result = d.get_global_bot_usernames()
         assert result == ["fallback_bot"]
 
     def test_both_empty_returns_empty(self):
-        from src.domains.mgmt.user.db import get_global_bot_usernames
-        with patch("src.domains.mgmt.user.db.get_meta_value", return_value=""), \
-             patch("src.domains.mgmt.user.db._read_gbt_file_usernames", return_value=""):
-            result = get_global_bot_usernames()
+        import src.domains.mgmt.user.db as d
+        with self._patch_rows(), \
+             patch("src.domains.runtime.public.list_vcs_platforms", return_value=[]):
+            result = d.get_global_bot_usernames()
         assert result == []
 
-    def test_db_invalid_json_returns_empty(self):
-        from src.domains.mgmt.user.db import get_global_bot_usernames
-        with patch("src.domains.mgmt.user.db.get_meta_value", return_value="invalid json"), \
-             patch("src.domains.mgmt.user.db._read_gbt_file_usernames", return_value=""):
-            result = get_global_bot_usernames()
-            assert result == []
+    def test_duplicate_usernames_deduplicated(self):
+        import src.domains.mgmt.user.db as d
+        fake_card = SimpleNamespace(bot_username="bot1")
+        with self._patch_rows("bot1"), \
+             patch("src.domains.runtime.public.list_vcs_platforms", return_value=["github"]), \
+             patch("src.domains.runtime.public.get_platform_card", return_value=fake_card):
+            result = d.get_global_bot_usernames()
+        assert result == ["bot1"]
+
+    def test_provider_specific_list_does_not_fall_back_to_pool(self):
+        import src.domains.mgmt.user.db as d
+        with patch.object(d, "_platform_bot_username", return_value=""), \
+             patch.object(d, "_card_bot_username", return_value=""):
+            assert d.get_global_bot_usernames_for("gitee") == []
 
 
 class TestGetGlobalBotCredential:

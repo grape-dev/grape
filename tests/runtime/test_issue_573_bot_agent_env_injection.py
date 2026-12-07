@@ -143,9 +143,10 @@ class TestSingleHelperPath:
     def test_no_coding_gated_bot_username_blocks_left(self):
         """event_pipeline 源码不再存在 coding 门控的 BOT_USERNAME 注入块"""
         src = inspect.getsource(ep)
-        assert 'env_extra["BOT_USERNAME"]' not in src
+        helper_src = inspect.getsource(ep._inject_bot_agent_env)
         assert 'env["BOT_USERNAME"]' not in src
-        # helper 是唯一写入点
+        # helper 是唯一写入点：模块内 BOT_USERNAME 赋值全部落在 helper 体内
+        assert src.count('env_extra["BOT_USERNAME"]') == helper_src.count('env_extra["BOT_USERNAME"]')
         assert src.count('_inject_bot_agent_env(env') >= 3  # enqueue/direct/build_task_env
 
     def test_agent_name_reserved_for_scene_custom_env(self):

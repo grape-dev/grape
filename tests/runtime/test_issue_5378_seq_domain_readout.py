@@ -10,7 +10,7 @@ Seam（公开接口）：
   不再 archive 短路覆盖 live；detail 与 pipeline 同口径。
 - 顶层/ pipeline 均带 `as_of`（读数时点）与 `latest_seq`（所读域最新序号）。
 - 显式 `seq_domain=archive` 且仍有 live 事件时输出 `seq_domain_mismatch`。
-- 复现 eos-cloud-album#87：detail 单次读数即可看到 live coding 段 → 判定 Issue→Coding 已发生。
+- 复现 external-project#87：detail 单次读数即可看到 live coding 段 → 判定 Issue→Coding 已发生。
 """
 import os
 import sys
@@ -161,7 +161,7 @@ class TestDetailReadout:
         assert p["live_latest_seq"] == coding
         assert p["archive_latest_seq"] == _ARCHIVE_LATEST
         assert p["as_of"]
-        # 复现 eos-cloud-album#87：单一读数即可见 live coding 段。
+        # 复现 external-project#87：单一读数即可见 live coding 段。
         assert any(s["agent"] == "coding" and s["seq_source"] == "live"
                    for s in p["segments"])
         # 顶层读数时点/域标注

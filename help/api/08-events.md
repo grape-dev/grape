@@ -14,9 +14,9 @@
 > scope（x-token-scope）：**dual**（`grape_` API Key / JWT / `tk_` 会话 token 均可）；`tk_` 限定其绑定仓库（跨仓库 → 403）。
 
 | Path | `{owner}` `{repo}` |
-| Query | `page`、`page_size`、`status`、`issue`、`seq`（均可选；组合为 AND） |
+| Query | `page`、`page_size`、`status`、`issue`、`issue_number`（`issue` 的兼容别名）、`seq`（均可选；组合为 AND） |
 | 出参 | `{events: Event[], total, page, page_size, seq_scope: "live"}`（COUNT 与列表同源） |
-| CLI | `grape events list --owner {owner} --repo {repo} [--page N --page_size N --status ...] [--issue N] [--seq S] --json-out` |
+| CLI | `grape events list --owner {owner} --repo {repo} [--page N --page_size N --status ...] [--issue N \| --issue_number N] [--seq S] --json-out` |
 
 Event 字段：`seq / repo_key / issue_id / event_type / source / agent_type / title / status / created_at / started_at / completed_at / duration / summary / result / actor / runtime / skill`
 
@@ -27,6 +27,9 @@ Event 字段：`seq / repo_key / issue_id / event_type / source / agent_type / t
 - `#pr_<n>`（PR 订阅伪 ID）**原样透传**：`--issue "#pr_7"` 只命中 `issue_id="#pr_7"` 的事件，不混入 `#7`；
 - 空（显式传空）或 `#0` → 返回空结果（`total=0`），不回退全量；
 - 可与 `status`/分页叠加，`total` 与实际命中条数一致；同一 Issue 的 `--issue` 命中数恒等于 `issues events.total`。
+- **`issue_number` 兼容别名（Issue #6027）**：`issue_number` 与 `issue` 归一化/过滤口径完全等价（与
+  `issues` 组命名一致）。二者任传其一即可；同传且归一后不一致（如 `--issue 7 --issue_number 8`）→ **400**，
+  不静默取其一。`--issue_number` 与 `--issue` 的过滤结果、`total` 恒等。
 
 **`seq` 过滤（Issue #4162）**：按 `e.seq` 精确匹配（0/1 条命中），仅在 `repo_key` 候选授权集合内收敛（`tk_` 会话 token 仍受绑定仓库 403 限制）；与 `issue` 同时给出按 AND 组合，不一致返回空结果；精确取回时忽略分页偏移（`?seq=S&page=2` 仍返回该事件）。
 
@@ -166,3 +169,31 @@ Event 字段：`seq / repo_key / issue_id / event_type / source / agent_type / t
 | 出参 | SSE 流（回放历史 + 实时追帧） |
 | 返回 | 200 |
 | CLI | `grape events chat task stream --task_id {task_id}`（SSE） |
+---
+
+## POST /api/track/collect — 上报埋点批次（认证通道）
+> scope（x-token-scope）：**user_only**（`grape_` API Key / JWT；`tk_` 会话 token → 403 `TOKEN_TYPE_NOT_ALLOWED`）
+> operation_id：`track_collect`
+
+> 调用方：grape-dsh / grape-kit / WebUI 的埋点上报。事件目录在服务端（未登记事件整批拒收），
+> 客户端不得自造事件名；`feedback.*` / `machine.*` 只允许枚举与布尔 props。
+
+| Body | `{"app": {"id", "channel", "version"}, "batch": [{"event_id", "name", "props", "ts"}]}`；`batch` 1~50 条，`event_id` 每条唯一（幂等键） |
+| 出参 | 202 `{"accepted", "rejected", "app_id"}`；队列 ≥80% 时附 `{"sampled": true, "dropped": n}`；队列满 → 503 且可能只收部分 |
+| 4xx | 400 `BAD_REQUEST` / `APP_REQUIRED`；403 `TOKEN_TYPE_NOT_ALLOWED`；413 `TOO_LARGE`；429 `RATE_LIMITED`；503 `OVERLOADED`（带 `retry_after`） |
+| 去重 | 同一 `event_id` 重复上报由 `INSERT IGNORE` 吞掉，`accepted` 仍计客户端视角已接收 |
+| 事件名 | 取 `src/domains/insight/track/catalog.py` 的 `EVENT_CATALOG`（如 `config.save`、`sys.heartbeat`、`ui.error`） |
+
+## POST /api/track/device-token — 为设备换取匿名上报令牌
+> scope（x-token-scope）：**user_only**（`grape_` API Key / JWT）
+> operation_id：`track_device_token`
+
+> 用途：客户端先换取令牌，再用它走 `/api/track/collect-anon`（匿名通道只收 pageview 与心跳）。
+
+| Body | `{"device_id": "<客户端生成的随机标识>"}`；缺失 → 400 `DEVICE_ID_REQUIRED` |
+| 出参 | 200 `{"device_token", "expires_in", "app_id"}`；令牌绑定 `app + device + 签发用户`，TTL 由 `GRAPE_TRACK_DEVICE_TTL_SEC` 控制（默认 86400s） |
+| 4xx | 401 未认证；404 `NOT_ENABLED`（匿名通道未启用，`GRAPE_TRACK_DEVICE_KEY` 未配置）；429 `ISSUE_RATE_LIMITED`（同设备当日已签发） |
+| 审计 | 落 `grape_t_obs_track_audit`（`device_token_issued`），只记绑定关系与 IP 哈希，不记令牌本身 |
+
+> 说明：本端点与 `GET /api/track/health` 不进入 OpenAPI 契约（凭据在请求体/仅运维用），
+> 见 `docs/track-ingest-budget.md`「两个不进契约的端点」。

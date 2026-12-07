@@ -4,12 +4,15 @@ from src.kernel.domain_db import cursor as _domain_cursor
 import io as _io
 
 import hashlib, os, re, tempfile, zipfile, json, shutil, stat as _stat
+import logging
 
 from fastapi import APIRouter, HTTPException, Depends, UploadFile, File, Form, Response, Query, Body, Path
 from typing import Annotated, NamedTuple
 from pydantic import BaseModel
 
 from src.domains.mgmt.user import db as user_db
+
+logger = logging.getLogger(__name__)
 
 from src.domains.mgmt.user.validator import validate_skill as validate_custom_skill, parse_skill_frontmatter
 
@@ -204,6 +207,8 @@ _INTRO_TEXT_MAX = 400
 #           暂用 2000。
 _AI_FILL_CONTENT_MAX_CHARS = int(os.environ.get("GRAPE_AI_FILL_CONTENT_MAX_CHARS", "20000"))
 _AI_FILL_DESCRIPTION_MAX = int(os.environ.get("GRAPE_AI_FILL_DESCRIPTION_MAX", "2000"))
+# AI 指令长度上限：前端 maxlength/计数、后端截断共用同一来源（QA B2：消除三处字面量漂移）
+AI_INSTRUCTION_MAX_CHARS = int(os.environ.get("GRAPE_AI_INSTRUCTION_MAX_CHARS", "200"))
 # 列宽切片上限（与 schema_ddl 的列定义逐字一致，防双后端 silent truncation 漂移）：
 _VERSION_MAX = 64            # grape_t_skill_version.version VARCHAR(64)
 _UPLOADER_MAX = 64           # grape_t_skill_version.uploaded_by VARCHAR(64)
@@ -1095,7 +1100,16 @@ def get_skill_stats(user: dict = Depends(get_current_user_or_api_key)):
 def list_categories(user: dict = Depends(get_current_user_or_api_key)):
     """返回技能分类列表（Issue #179）；附统一分类树（Issue #2761）。"""
     from src.domains.mgmt.user.db import list_skill_categories, list_category_tree
-    return {"categories": list_skill_categories(), "tree": list_category_tree("skill")}
+    from src.kernel.llm import AI_FILL_TIMEOUT_SECONDS
+    return {
+        "categories": list_skill_categories(),
+        "tree": list_category_tree("skill"),
+        # AI 填写契约：前端 maxlength / 计数 / 请求超时都读这里，不再各自写字面量
+        "ai_fill": {
+            "instruction_max_chars": AI_INSTRUCTION_MAX_CHARS,
+            "timeout_seconds": int(AI_FILL_TIMEOUT_SECONDS),
+        },
+    }
 
 @router.get("/tag-suggest", operation_id="skills_tag_suggest",
             summary="Suggest skill tags", description="Rule-based tag candidates (max 3) for skill name/description.")
@@ -1741,7 +1755,7 @@ async def upload_skill(file: UploadFile = File(...), user: dict = Depends(get_cu
                 raise HTTPException(status_code=502, detail=_storage_502_detail(
                     e, label="技能上传", log_action="skill upload",
                     log_context=f"skill={skill_name} storage={storage.backend_name()}"))
-            return {"message": f"技能 {skill_name} 上传成功"}
+            return {"message": f"技能 {skill_name} 上传成功", "skill_id": int(skill_id), "id": int(skill_id)}
         # 存储后端不可用（obs-only 且 OBS 未配置）
         raise HTTPException(status_code=503, detail={"code": 503, "message": "OBS 存储未启用且本地存储被禁用，技能上传失败。请检查服务端存储配置后重试。"})
     except HTTPException:
@@ -2488,6 +2502,9 @@ def _normalize_ai_meta(raw_text: str) -> dict:
         "description": description,
         "intro": intro,
         "tags": tags,
+        # 分类建议（原样透传，合法性在上层按分类树校验）
+        "cat_l1_id": data.get("cat_l1_id"),
+        "cat_l2_id": data.get("cat_l2_id"),
     }
 
 
@@ -2685,8 +2702,16 @@ def save_skill_content(skill_id: int, body: SkillContentRequest,
 @router.post("/by-id/{skill_id}/ai-fill", operation_id="skills_ai_fill",
              summary="Suggest skill metadata from SKILL.md via platform LLM",
              description="Issue #3976: reads the skill's SKILL.md and asks the platform LLM to suggest summary/description/five intro slots/tags. Returns suggestions only (nothing persisted). official skills are read-only.")
-async def ai_fill_skill_meta(skill_id: int, user: dict = Depends(require_no_session_token)):
-    """AI 填写：读 SKILL.md → 平台 LLM → 返回结构化建议（不落库）。"""
+async def ai_fill_skill_meta(skill_id: int, body: dict = Body(default=None),
+                             user: dict = Depends(require_no_session_token)):
+    """AI 填写：读 SKILL.md → 平台 LLM → 返回结构化建议（不落库）。
+
+    body.instruction 可选：把编写者的额外要求拼进提示词（如「语气更专业」「关键步骤拆成 4 条」），
+    只影响本次生成，不落库。
+    """
+    instruction = ""
+    if isinstance(body, dict):
+        instruction = str(body.get("instruction") or "").strip()[:AI_INSTRUCTION_MAX_CHARS]
     import asyncio
     from src.kernel.llm import AI_FILL_MAX_TOKENS
     # QA A4：async handler 内不做同步 DB / OBS 读——全部卸载到线程，避免阻塞事件循环。
@@ -2698,8 +2723,27 @@ async def ai_fill_skill_meta(skill_id: int, user: dict = Depends(require_no_sess
         _require_skill_write_access, row, user)
     _object_key, content, _storage = await asyncio.to_thread(
         _load_skill_md_for_action, int(skill_id), skill_name)
+    # 空内容校验先于任何读库：保持既有 400 语义，也避免无谓查询
     if not content.strip():
         raise HTTPException(status_code=400, detail={"code": 400, "message": "SKILL.md 为空，无法 AI 填写"})
+    # 分类候选（Issue：领域/子领域也要能 AI 选）——读库在线程里做；
+    # 分类表缺失（迁移未执行/测试库）时降级为空树，AI 仍可产出概述，分类保持 0
+    def _cat_options() -> dict:
+        from src.domains.mgmt.user.db import list_category_tree
+        try:
+            return list_category_tree("skill") or []
+        except Exception as e:  # noqa: BLE001 — 分类表异常不得阻断 AI 填写
+            logger.warning("ai_fill: category tree unavailable, degrade to empty: %s", e)
+            return []
+    cat_tree = await asyncio.to_thread(_cat_options)
+    cat_lines = []
+    valid_l2 = {}
+    for l1 in cat_tree:
+        kids = l1.get("children") or []
+        valid_l2[int(l1.get("id") or 0)] = {int(k.get("id") or 0) for k in kids}
+        names = "、".join(f"{k.get('id')}={k.get('name')}" for k in kids) or "无"
+        cat_lines.append(f"- 领域 {l1.get('id')}={l1.get('name')}；子领域 {names}")
+    cat_block = "\n".join(cat_lines)
 
     # 文案规范见 grape_skill/rewrite/CONVENTIONS.md（详情页信息稿统一口径）：
     # 概述用「该 Skill」作主体、可核查能力与边界说话、不写营销词与流程箭头。
@@ -2722,15 +2766,40 @@ async def ai_fill_skill_meta(skill_id: int, user: dict = Depends(require_no_sess
         "review=人工评审点（写清哪类决策、哪种风险、什么条件下需要人工介入，不写「必要时人工确认」这类空话）。"
         "除 scope 外，steps/products/constraints/review 必须逐条列举：每条单独一行、以「1. 2. 3.」编号开头"
         "（JSON 字符串内用 \\n 换行），不要用分号把多条挤成一段\n"
+        f"- cat_l2_id: 从下面「子领域」清单里挑 1 个最贴合的数字 id；若无合适项填 0\n"
+        f"- cat_l1_id: 所挑子领域所属领域的数字 id（cat_l2_id 为 0 时从领域清单挑 1 个）\n"
         f"- tags: 4-{SKILL_MAX_TAGS}个中文标签数组，每个不超过{MAX_TAG_LEN}字，不重复、不与 Agent 类型或分类名重名，"
         "不要使用 vod/issue/coding/qa/sre/chat/auto\n"
+        f"可选分类（只能从这些 id 里挑，不得自造）：\n{cat_block}\n"
         f"SKILL.md 内容：\n{content[:_AI_FILL_CONTENT_MAX_CHARS]}"
     )
+    if instruction:
+        prompt += f"\n额外要求（优先满足，但不得违反上面的行文总规范）：{instruction}"
     raw = await asyncio.to_thread(_platform_llm_chat, prompt, max_tokens=AI_FILL_MAX_TOKENS)
     meta = _normalize_ai_meta(raw)
     if not meta:
         raise HTTPException(status_code=502, detail={
             "code": 502, "message": "AI 填写失败：模型未返回有效字段"})
+    # 分类：只接受真实存在的 id，模型乱填一律按未选处理
+    try:
+        l1_id = int(meta.get("cat_l1_id") or 0)
+    except (TypeError, ValueError):
+        l1_id = 0
+    try:
+        l2_id = int(meta.get("cat_l2_id") or 0)
+    except (TypeError, ValueError):
+        l2_id = 0
+    if l2_id and l2_id in valid_l2.get(l1_id, set()):
+        pass
+    elif l2_id:
+        # 给了子领域但父领域不匹配：按子领域反查父领域
+        parent = next((p for p, kids in valid_l2.items() if l2_id in kids), 0)
+        if parent:
+            l1_id = parent
+        else:
+            l2_id = 0
+    meta["cat_l1_id"] = l1_id if l1_id in valid_l2 else 0
+    meta["cat_l2_id"] = l2_id if meta["cat_l1_id"] else 0
     return meta
 
 

@@ -47,11 +47,13 @@ def test_s2_repo_manager_uses_header_and_keeps_token_out_of_the_url(monkeypatch)
     ("github:acme/r", "x-access-token"),
 ])
 def test_s3_clone_auth_header_follows_the_card(monkeypatch, repo_key, expect_user):
+    from src.domains.runtime.vcs import clone_endpoint as ce
+
     monkeypatch.setattr(
-        rt_pub, "clone_params",
-        lambda rk: {"clone_auth": "basic_password" if rk.startswith("gitee") else "x_access_token",
-                    "username": "" if rk.startswith("gitee") else "x-access-token",
-                    "owner": "acme"},
+        ce, "clone_params",
+        lambda rk, tok="": {"clone_auth": "basic_password" if rk.startswith("gitee") else "x_access_token",
+                            "username": "acme" if rk.startswith("gitee") else "x-access-token",
+                            "owner": "acme"},
     )
     header = rt_pub.clone_auth_header(repo_key, "tok")
     user = base64.b64decode(header.split(" ", 1)[1]).decode().split(":", 1)[0]

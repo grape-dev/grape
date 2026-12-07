@@ -32,12 +32,22 @@ class UpstreamAPIError(RuntimeError):
     """
 
     def __init__(self, method: str, url: str, status_code: int, message: str,
-                 provider: str = "GitCode"):
+                 provider: str = "GitCode", request_id: str = "",
+                 headers=None):
         self.method = method
         self.url = url
         self.status_code = int(status_code)
         self.message = message or ""
         self.provider = provider
+        # Issue #6045：保留上游 request-id（响应头优先，其次错误文本内嵌），
+        # 供 repo_archived 结构化错误与失败证据留痕使用。
+        try:
+            from src.kernel.repo_archive import extract_request_id
+            self.request_id = (str(request_id or "").strip()
+                               or extract_request_id(self.message, headers))
+        except Exception:  # noqa: BLE001 - 归因字段缺失不得影响异常语义
+            self.request_id = str(request_id or "").strip()
+        self.headers = headers
         super().__init__(
             f"{provider} API {method} {url} failed ({self.status_code}): {self.message}"
         )
@@ -342,7 +352,9 @@ def _req(method: str, url: str, token: str = "", body: dict | None = None) -> di
             raise ValueError(f"Unsupported method: {method}")
         if resp.status_code >= 400:
             # Issue #549: 上游真实状态码透传（不截断 message），供 _vcs_req 分流
-            raise UpstreamAPIError(method, url, resp.status_code, resp.text)
+            # Issue #6045：一并保留上游 request-id（响应头），供 repo_archived 留证。
+            raise UpstreamAPIError(method, url, resp.status_code, resp.text,
+                                   headers=getattr(resp, "headers", None))
         if resp.text.strip():
             return resp.json()
         return {}
@@ -541,22 +553,23 @@ def _extract_http_code(err: Exception) -> int:
 # 可重试的限流/服务端瞬时错误
 _RETRYABLE_CODES = {429, 500, 502, 503, 504}
 
-def get_member_permission(token: str, owner: str, repo: str, username: str,
-                          _retries: int = 3) -> dict | None:
-    """查看仓库成员权限详情（GET /collaborators/{username}/permission）。
+def get_member_permission_status(token: str, owner: str, repo: str, username: str,
+                                 _retries: int = 3) -> dict:
+    """带上游状态码的成员权限查询：``{"status": int, "data": dict | None}``。
 
-    token 传全局 bot token（grape_bot 自查自身权限）。
-    返回含 access_level（30=Developer，40=Maintainer）、role_name、permission 等。
-    429/5xx 退避重试（1s/2s/4s）；确定性失败（403/404 等）返回 None。
+    Issue #5464 复审 CS3-01：`get_member_permission` 把确定性 403/404 吞成 None，
+    调用方无法区分「明确无权限」与「没探到」，导致「机器人已被移出仓库」被当成
+    瞬时故障。本函数保留真实状态码（200/401/403/404，网络错误为 0），限流/5xx
+    重试耗尽仍抛 `_RateLimitedError`（语义与旧函数一致）。
     """
     if not username or not token:
-        return None
+        return {"status": 0, "data": None}
     import time
     url = f"{API_BASE}/repos/{owner}/{urllib.parse.quote(repo, safe='')}/collaborators/{urllib.parse.quote(username, safe='')}/permission"
     last = None
     for i in range(_retries):
         try:
-            return _req("GET", url, token)
+            return {"status": 200, "data": _req("GET", url, token)}
         except RuntimeError as e:
             code = _extract_http_code(e) or 0
             if code in _RETRYABLE_CODES or "too large" in str(e) or "429" in str(e):
@@ -565,9 +578,21 @@ def get_member_permission(token: str, owner: str, repo: str, username: str,
                 time.sleep(2 ** i)
                 continue
             log.warning(f"get_member_permission failed: {e}")
-            return None
-    # 重试耗尽：抛限流标记，供调用方区分「未判定」vs「确认无权限」
+            return {"status": code, "data": None}
     raise _RateLimitedError(f"GitCode API rate limited: {last}")
+
+
+def get_member_permission(token: str, owner: str, repo: str, username: str,
+                          _retries: int = 3) -> dict | None:
+    """查看仓库成员权限详情（GET /collaborators/{username}/permission）。
+
+    token 传全局 bot token（grape_bot 自查自身权限）。
+    返回含 access_level（30=Developer，40=Maintainer）、role_name、permission 等。
+    429/5xx 退避重试（1s/2s/4s）；确定性失败（403/404 等）返回 None。
+    （需要区分「确认无权限」时用 `get_member_permission_status`，本函数保持旧契约。）
+    """
+    res = get_member_permission_status(token, owner, repo, username, _retries=_retries)
+    return res["data"] if res["status"] == 200 else None
 
 class _RateLimitedError(RuntimeError):
     """GitCode API 限流标记（重试耗尽后抛出），调用方可捕获以提示"稍后重试"。"""
@@ -1422,17 +1447,353 @@ def resolve_use_path_b(hcfg: dict, bot_token: str) -> bool:
     return bool((hcfg or {}).get("webhook_path_b")) or not (bot_token or "")
 
 
-def _setup_kwargs_fn(dialect: str):
-    """返回 setup_webhook 鉴权参数构造器（入参 secret/wh_token/use_path_b）。"""
-    def _github_style(secret: str, _wh_token: str, use_path_b: bool) -> dict:
-        return {"webhook_secret": secret} if use_path_b else {}
+def _hook_missing_error(err: Exception) -> bool:
+    """上游是否明确回「hook 不存在」（结构化 404）。
 
-    def _gitee_style(secret: str, wh_token: str, use_path_b: bool) -> dict:
-        return {"webhook_password": secret if use_path_b else wh_token}
+    Issue #5374 复审 N2：上游 hook 已被人删掉时，对齐任务每一轮都卡在「删旧」404、
+    候选耗尽即 pending，库内 webhook_id 一直 >0 → 同一行永远选中、永不收敛。
+    删一个已不存在的 hook 属幂等成功，按厂商行为处理（GitHub DELETE 不存在的 hook
+    回 404），允许流程继续走建新。
+
+    Issue #5374 复审 S2：判定只认**结构化**状态码。旧实现在无 `status_code` 时用
+    `"404" in 文本` 兜底，上游 5xx/网关报文里出现「404」（响应体、URL、字节数）会被
+    误判成「hook 已不存在」，流程照常建新 → 同 URL 挂两条 hook、事件重复投递。
+    所有 HTTP 失败都经 `UpstreamAPIError` / `GitLabHookError` 携带 `status_code`，
+    因此结构化判定已足够；文本只在调用方日志里做线索。
+    """
+    return getattr(err, "status_code", None) == 404
+
+
+def remove_repo_webhook(hcfg: dict | None, token: str, owner: str, repo: str,
+                        hook_id: int) -> None:
+    """删一条 hook（唯一实现）：404 视为已删除（幂等）；其它错误上抛。"""
+    remove = (hcfg or {}).get("remove_webhook")
+    if not callable(remove):
+        raise RuntimeError("remove_webhook not available for this provider")
+    try:
+        remove(token, owner, repo, int(hook_id))
+        # C2：成功路径也要留调用痕迹（方法/目标，不含令牌值）——删 hook 是破坏性动作
+        log.info(f"remove_repo_webhook: deleted hook {owner}/{repo}#{hook_id}")
+    except Exception as e:  # noqa: BLE001 - 404 = 已不存在，幂等
+        if _hook_missing_error(e):
+            log.info(f"remove_repo_webhook: hook {owner}/{repo}#{hook_id} already gone (404)")
+            return
+        raise
+
+
+def create_repo_webhook(hcfg: dict | None, token: str, owner: str, repo: str,
+                        webhook_url: str) -> dict:
+    """建一条 hook（唯一实现，密钥统一走 new_webhook_secret）。
+
+    返回 ``{"hook_id", "secret"}``；失败上抛，调用方决定 loud fail / 试下一个令牌。
+    """
+    cfg = hcfg or {}
+    setup = cfg.get("setup_webhook")
+    kwargs_fn = cfg.get("setup_webhook_kwargs")
+    if not (callable(setup) and callable(kwargs_fn)):
+        raise RuntimeError("setup_webhook not available for this provider")
+    secret = new_webhook_secret()
+    new_id = setup(token, owner, repo, webhook_url,
+                   **kwargs_fn(secret, token, True))
+    # 不记 webhook_url 全文（地址里可能带平台侧的一次性标识），只记 hook id 与目标仓
+    log.info(f"create_repo_webhook: created hook {owner}/{repo}#{int(new_id or 0)}")
+    return {"hook_id": int(new_id or 0), "secret": secret}
+
+
+def rebuild_repo_webhook(hcfg: dict | None, token: str, owner: str, repo: str,
+                         webhook_url: str, *, hook_id: int = 0) -> dict:
+    """删旧 → 建新（成对动作的唯一实现）；建新失败时异常上抛，状态由调用方收敛。"""
+    if hook_id:
+        remove_repo_webhook(hcfg, token, owner, repo, hook_id)
+    return create_repo_webhook(hcfg, token, owner, repo, webhook_url)
+
+
+class HookBuildError(RuntimeError):
+    """候选令牌全部失败；``removed`` 表示旧 hook 是否已被删掉（调用方据此清状态）。"""
+
+    def __init__(self, err: Exception, removed: bool):
+        super().__init__(str(err))
+        self.removed = bool(removed)
+
+
+def build_repo_webhook_with_candidates(hcfg: dict | None, repo_key: str, owner: str, repo: str,
+                                       webhook_url: str, hook_id, candidates) -> dict:
+    """按候选令牌逐个「删旧（仅一次）→ 建新」，成功返回 ``hook_id/secret/token_source``。
+
+    Issue #5374 复审 F4：对齐与对账必须同一健壮性——首选令牌被 GitHub 伪 404 时
+    对账也要能换下一个候选，不能只对齐支持重试。
+    """
+    _removed = False
+    _last: Exception | None = None
+    for source, token in candidates or []:
+        try:
+            if hook_id and not _removed:
+                remove_repo_webhook(hcfg, token, owner, repo, int(hook_id))
+                _removed = True
+            built = create_repo_webhook(hcfg, token, owner, repo, webhook_url)
+            return {"hook_id": built["hook_id"], "secret": built["secret"],
+                    "token_source": source}
+        except Exception as e:  # noqa: BLE001 - 试下一个候选
+            _last = e
+            log.warning(f"webhook build candidate source={source} failed for {repo_key}: {e}")
+    raise HookBuildError(_last or RuntimeError("no token candidate available"), _removed)
+
+
+def ensure_github_hook_consistent(hcfg: dict | None, owner: str, repo: str,
+                                  webhook_url: str, hook_id, secret: str, token: str,
+                                  *, ping_probe=None, ping_verify=None,
+                                  repo_key: str = "", actor_user_id="") -> dict:
+    """复用后自愈：ping 校验 → 失败删旧重建一次（Issue #5374 复审）。
+
+    「库里有密钥」只说明我们记得一个值，不说明上游 hook 真用这个值（历史错位、
+    人工改 hook、token-as-secret 遗留都可能）。复用分支因此要做一次正向校验；
+    通过则不动（禁止轮换），失败则删旧 + 用新随机密钥重建一次；重建失败返回
+    ``action=error`` 交调用方 loud fail（不再返回「已托管」假成功）。
+
+    返回 ``{"action": healthy|rebuilt|error|skip, "hook_id", "secret", "error"?}``。
+    """
+    cfg = hcfg or {}
+    _noop = {"action": "skip", "hook_id": int(hook_id or 0), "secret": secret or ""}
+    if not (hook_id and secret and token):
+        return _noop
+    from src.domains.mgmt.user.webhook_alignment import (
+        PING_MISMATCH, PING_OK, probe_github_webhook_ping,
+    )
+    if ping_probe is None:
+        if ping_verify is not None:
+            # 兼容布尔注入（既有用例）：False 视为「确实不一致」才允许重建
+            ping_probe = lambda *a: PING_OK if ping_verify(*a) else PING_MISMATCH  # noqa: E731
+        else:
+            ping_probe = probe_github_webhook_ping
+    try:
+        _state = ping_probe(token, owner, repo, int(hook_id))
+    except Exception as e:  # noqa: BLE001 - 探测异常 = 不可用，不得据此删 hook
+        log.warning(f"webhook reuse ping raised ({owner}/{repo}#{hook_id}): {e}")
+        _state = "unavailable"
+    if _state == PING_OK:
+        return {"action": "healthy", "hook_id": int(hook_id), "secret": secret}
+    if _state != PING_MISMATCH:
+        # 读不到投递/上游不可达：保留现状（不重建），只报 unknown 供调用方记日志
+        log.warning(f"webhook reuse ping unavailable ({owner}/{repo}#{hook_id}), keep hook")
+        return {"action": "unknown", "hook_id": int(hook_id), "secret": secret}
+    # C3（架构守护 F1）：自愈重建同样「删了上游对象」，与 resolve 分支同口径留痕，
+    # 否则「某仓 hook 何时被谁替换」在最需要归因的故障态（库有密钥、上游不一致）无行可查。
+    _rk = repo_key or f"{owner}/{repo}"
+    try:
+        built = rebuild_repo_webhook(cfg, token, owner, repo, webhook_url,
+                                     hook_id=int(hook_id))
+    except Exception as e:  # noqa: BLE001 - 重建失败 loud fail
+        audit_webhook_write(
+            AUDIT_WEBHOOK_REBUILD,
+            {"repo_key": _rk, "provider": _provider_of(_rk),
+             "hook_id": int(hook_id or 0), "action": "error",
+             "reason": "self_heal_rebuild_failed"},
+            actor_user_id=actor_user_id)
+        return {"action": "error", "hook_id": int(hook_id), "secret": secret,
+                "error": str(e)[:ERR_TEXT_MAX]}
+    audit_webhook_write(
+        AUDIT_WEBHOOK_REBUILD,
+        {"repo_key": _rk, "provider": _provider_of(_rk),
+         "hook_id": int(hook_id or 0), "action": "rebuild",
+         "reason": "self_heal_ping_mismatch", "new_hook_id": int(built["hook_id"] or 0)},
+        actor_user_id=actor_user_id)
+    return {"action": "rebuilt", "hook_id": built["hook_id"], "secret": built["secret"]}
+
+
+def _setup_kwargs_fn(dialect: str):
+    """返回 setup_webhook 鉴权参数构造器（入参 secret/wh_token/owner_webhook）。
+
+    Issue #5374 S1：第三参语义统一为 **owner_webhook**（此前传 `use_path_b`）。
+    GitHub owner 模式此前传 `use_path_b=False` → 下发 `{}` →
+    `setup_github_webhook` 回落调用方 token，构成「token 即密钥」的第二入口；
+    现在只要 owner 模式且密钥非空就下发 `webhook_secret`，密钥缺失则不下发，
+    由 `setup_github_webhook` 生成随机密钥并回写 `managed_repos.webhook_secret`
+    （回读确认；写失败删掉刚建的 hook 并 loud fail），不再静默用 token 顶上。
+    """
+    def _github_style(secret: str, _wh_token: str, owner_webhook: bool) -> dict:
+        return {"webhook_secret": secret} if (owner_webhook and secret) else {}
+
+    def _gitee_style(secret: str, wh_token: str, owner_webhook: bool) -> dict:
+        return {"webhook_password": secret if owner_webhook else wh_token}
 
     if dialect == "github_web":
         return _github_style
     return _gitee_style
+
+
+# ===== Issue #5374 S1：托管复用判定（唯一实现） =====
+#: resolve_webhook_reuse 的 action 取值
+WEBHOOK_REUSE_CREATE = "create"
+WEBHOOK_REUSE_REUSE = "reuse"
+WEBHOOK_REUSE_REBUILD = "rebuild"
+WEBHOOK_REUSE_ERROR = "error"
+
+#: <undecided> 错误文本截断长度（日志/审计 detail）——与 webhook_alignment 的
+#: `_ERR_TEXT_MAX` 同源，全仓只此一处定义；具体值待按目标列宽与日志检索需要定。
+ERR_TEXT_MAX = 200
+
+#: C3：托管/修复路径破坏性动作的审计事件名（与 background 的 `webhook.align` /
+#: `rebuild` / `stale_clear` 同前缀口径，便于按前缀检索整条链路）
+AUDIT_WEBHOOK_REBUILD = "webhook.rebuild"
+AUDIT_WEBHOOK_STALE_CLEAR = "webhook.stale_clear"
+
+
+def audit_webhook_write(event_type: str, detail: dict, *, actor_user_id="") -> None:
+    """写一条托管/修复路径的动作留痕（C3：删旧 hook / 重建 / 清密钥必须可归因）。
+
+    `detail` 只放结构（repo_key/provider/hook_id/action/reason/result），**绝不含
+    密钥或令牌值**；审计写失败只告警——留痕不得反过来阻断托管主流程。
+    """
+    try:
+        from src.domains.mgmt.auth.audit import log_audit as _log_audit
+
+        # CS2-04：`user_id` 是「被操作的用户」。webhook 操作的对象是仓库，不是用户，
+        # 因此只落 `operator_id`（谁做的），不把操作者混进「该用户被操作」的检索维度。
+        _log_audit(event_type, user_id=0,
+                   operator_id=actor_user_id or 0, detail=dict(detail))
+    except Exception as e:  # noqa: BLE001 - 审计失败不阻断托管/修复
+        log.warning(f"webhook audit failed ({event_type}): {e}")
+
+
+def _provider_of(repo_key: str) -> str:
+    """repo_key → provider（审计 detail 用；解析失败按默认平台）。"""
+    try:
+        from src.kernel.repo_key import parse_repo_key as _parse
+
+        return _parse(repo_key or "")[0]
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def owner_webhook_mode(hcfg: dict | None, use_path_b: bool) -> bool:
+    """webhook 鉴权是否必须用仓库所有者令牌（路径 B / GitHub 方言）——唯一实现。
+
+    GitHub 只允许仓库 admin 管理 webhook；平台机器人通常只有 push，用它建 hook 会被
+    上游伪造成 404「仓库不存在」。该方言因此恒走「所有者令牌 + 随机密钥」，与是否
+    配置了全局 bot token 无关（bot 仍负责回帖/推分支）。
+
+    Issue #5374：实现从路由层下沉到本模块，路由层 `_owner_webhook_mode` 与
+    `webhook_alignment` 的存量对齐/对账都委托这里，避免「同一判定两份实现」漂移。
+    """
+    return bool(use_path_b) or ((hcfg or {}).get("webhook_dialect") == "github_web")
+
+
+def new_webhook_secret() -> str:
+    """生成 webhook 验签密钥。
+
+    Issue #5374：**只在 create / rebuild 分支调用**——reuse 分支必须原样沿用库内
+    密钥，另生成新值会把「库新、VCS 旧」的错位再制造一遍（投递全量 403）。
+    """
+    import secrets as _secrets
+
+    return _secrets.token_urlsafe(32)
+
+
+def resolve_webhook_reuse(hcfg: dict | None, repo_key: str, existing_id: int | None,
+                          owner_webhook: bool, *, stored_secret: str | None = None,
+                          remove_args: tuple | None = None,
+                          remove_args_provider=None, actor_user_id="") -> dict:
+    """四个托管入口共用的「复用 or 删旧重建」判定（Issue #5374 B 档唯一实现）。
+
+    决策表（owner_webhook = 路径 B / `github_web` 方言，即密钥必须由平台随机生成）：
+
+    | 条件 | action | secret |
+    |---|---|---|
+    | `existing_id` 为空 | `create` | owner：库内有则沿用，否则新生成；路径 A：空 |
+    | owner + 库内 secret 非空 | `reuse` | 库内 secret 原样（**禁止轮换**） |
+    | owner + 库内 secret 空 | `rebuild` | 新生成（旧 hook 是 token-as-secret，不可沿用） |
+    | 非 owner（路径 A）+ 库内 secret 空 | `reuse` | 空（沿用方言 token 语义） |
+    | 非 owner（路径 A）+ 库内 secret 残留 | `rebuild` | 空（B→A 升级后 VCS 侧仍是旧 secret） |
+    | `remove_webhook` 失败 / 不可用 | `error` | 空，且调用方不得写 secret / token |
+
+    参数：
+      `hcfg`         平台卡派生配置（需含 `remove_webhook`，与 find/setup 同源）；
+      `repo_key`     带平台前缀的仓键（库内 secret 由此读取）；
+      `existing_id`  同 URL 已有 hook id（空 → 无 hook）；
+      `owner_webhook` 是否 owner 模式（`_owner_webhook_mode` 的结论）；
+      `stored_secret` 显式传入的库内密钥（默认自行读 `managed_repos.webhook_secret`）；
+      `remove_args`  `(api_token, owner, repo)`，rebuild 时用于删旧 hook；
+      `remove_args_provider` 惰性版本（无参可调用，返回同一 tuple）；**纯复用分支
+                     不得求值它**——取「所有者令牌」的函数在缺令牌时会直接 400，
+                     而库里已有密钥的复用根本不需要令牌（Issue #5374 复审）。
+
+      `actor_user_id` 触发本次判定的操作者（写审计用；后台任务可留空）。
+
+    返回 `{"action", "secret", "hook_id", "reason"}`：
+      `create`/`rebuild` → `hook_id=0`，调用方按 secret 建新 hook；
+      `reuse` → `hook_id=existing_id`，调用方直接用（**绝不重新生成密钥**）；
+      `error` → `hook_id=existing_id`，调用方必须结构化失败（不写 secret、不写 token）。
+    """
+    cfg = hcfg or {}
+    owner = bool(owner_webhook)
+
+    if stored_secret is None:
+        try:
+            from src.domains.mgmt.user.db import get_webhook_secret as _stored
+
+            stored_secret = _stored(repo_key) or ""
+        except Exception as e:  # noqa: BLE001 - 读失败按「无密钥」处理，走重建
+            log.warning(f"resolve_webhook_reuse: read stored secret failed ({repo_key}): {e}")
+            stored_secret = ""
+    stored = str(stored_secret or "")
+
+    def _result(action: str, secret: str, hook_id: int | None, reason: str) -> dict:
+        out = {"action": action, "secret": secret,
+               "hook_id": int(hook_id or 0), "reason": reason}
+        # C3：凡是「动上游对象」的分支都留痕——create（新建 hook）、rebuild（删旧建新）、
+        # error（该删而没删成）。reuse 纯复用不动上游，不在此列（否则日常托管刷满审计链）。
+        if action in (WEBHOOK_REUSE_CREATE, WEBHOOK_REUSE_REBUILD, WEBHOOK_REUSE_ERROR):
+            _action = {WEBHOOK_REUSE_CREATE: "create",
+                       WEBHOOK_REUSE_REBUILD: "rebuild"}.get(action, "error")
+            audit_webhook_write(
+                AUDIT_WEBHOOK_REBUILD,
+                {"repo_key": repo_key, "provider": _provider_of(repo_key),
+                 # 记「被判定/被删的那条 hook」（create 时 0，rebuild 时是刚删掉的旧 id）
+                 "hook_id": int(existing_id or 0),
+                 "action": _action,
+                 "reason": reason},
+                actor_user_id=actor_user_id)
+        return out
+
+    if not existing_id:
+        # 无同 URL hook → 建新。路径 A 的密钥由方言 token 承担（secret 恒空）
+        if not owner:
+            return _result(WEBHOOK_REUSE_CREATE, "", 0, "no_hook_path_a")
+        return _result(WEBHOOK_REUSE_CREATE, stored or new_webhook_secret(), 0, "no_hook")
+
+    if owner and stored:
+        # 库内密钥即已注册密钥：原样复用，另生成会让上游 hook 与库内值不一致
+        return _result(WEBHOOK_REUSE_REUSE, stored, existing_id, "stored_secret")
+    if not owner:
+        if not stored:
+            return _result(WEBHOOK_REUSE_REUSE, "", existing_id, "path_a_token")
+
+    reason = "stored_secret_missing" if owner else "path_a_stale_secret"
+    remove = cfg.get("remove_webhook")
+    args = tuple(remove_args) if remove_args else None
+    if args is None and callable(remove_args_provider):
+        # 只有确定要 rebuild（需要删旧）才求值取令牌，纯复用不触发
+        try:
+            args = tuple(remove_args_provider() or ())
+        except Exception as e:  # noqa: BLE001 - 取不到令牌 → 结构化失败，不静默复用
+            log.warning(
+                f"resolve_webhook_reuse: remove_args_provider failed ({repo_key}, "
+                f"reason={reason}): {e}")
+            args = None
+    if not callable(remove) or not args:
+        # 无法删旧却要走 rebuild：静默复用等于让该仓继续 403，故响亮失败
+        log.warning(
+            f"resolve_webhook_reuse: rebuild required but remove unavailable "
+            f"({repo_key}, reason={reason})")
+        return _result(WEBHOOK_REUSE_ERROR, "", existing_id, "remove_unavailable")
+    try:
+        remove(*args, existing_id)
+    except Exception as e:  # noqa: BLE001 - 删旧失败即 loud fail，不写任何凭据
+        log.warning(
+            f"resolve_webhook_reuse: remove old webhook failed (loud fail, no secret written) "
+            f"{repo_key} hook={existing_id}: {e}")
+        return _result(WEBHOOK_REUSE_ERROR, "", existing_id, "remove_failed")
+    return _result(WEBHOOK_REUSE_REBUILD, new_webhook_secret() if owner else "", 0, reason)
 
 
 _GITHUB_API_BASE = "https://api.github.com"
@@ -1493,14 +1854,31 @@ def _github_req_with_headers(method: str, url: str, token: str = "",
         headers["Authorization"] = f"Bearer {token}"
     data = json.dumps(body).encode() if body else None
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    # A13（架构守护 F1）：urllib 出站此前没有任何 client span（otel 只 hook requests /
+    # httpx），ping / deliveries / hooks 这些上游调用在 Tempo 上完全不可见。这里是
+    # GitHub HTTP 的唯一入口，插一次即覆盖全部调用点；target 只取 host 首段 + path
+    # （token 在 header，不进 span）。
+    from urllib.parse import urlparse as _urlparse
+    _p = _urlparse(url)
+    # host 全量保留（`api.github.com` 的首段只是 "api"，不足以定位依赖）；token 在
+    # header，path 不含凭据，故 host+path 是可安全落 span 的形态。
+    _span_target = "%s%s" % (_p.netloc or "", _p.path or "")
+    from src.kernel.otel import external_call_span
     try:
-        with urllib.request.urlopen(req, timeout=upstream_timeout_seconds()) as resp:
-            raw = resp.read().decode()
-            resp_headers = {str(k).lower(): str(v)
-                            for k, v in (resp.headers.items() if resp.headers else [])}
-            if raw.strip():
-                return json.loads(raw), resp_headers
-            return {}, resp_headers
+        with external_call_span("vcs", _span_target,
+                                {"vcs.method": method, "vcs.path": _span_target}) as _span:
+            with urllib.request.urlopen(req, timeout=upstream_timeout_seconds()) as resp:
+                raw = resp.read().decode()
+                resp_headers = {str(k).lower(): str(v)
+                                for k, v in (resp.headers.items() if resp.headers else [])}
+                if _span is not None:
+                    try:
+                        _span.set_attribute("http.status_code", int(getattr(resp, "status", 0) or 0))
+                    except Exception:  # noqa: BLE001 - 属性写入绝不影响请求
+                        pass
+                if raw.strip():
+                    return json.loads(raw), resp_headers
+                return {}, resp_headers
     except urllib.error.HTTPError as e:
         body = e.read().decode(errors="replace")
         raise UpstreamAPIError(method, url, e.code, body, provider="GitHub")
@@ -1508,7 +1886,14 @@ def _github_req_with_headers(method: str, url: str, token: str = "",
         raise RuntimeError(f"Cannot reach GitHub API: {e.reason}")
 
 
-def _github_req(method: str, url: str, token: str = "", body: dict | None = None) -> dict:
+def _github_req(method: str, url: str, token: str = "",
+                body: dict | None = None) -> "dict | list":
+    """GitHub API 请求（解析后的 JSON）。
+
+    返回类型是**逐端点而变**的：单对象接口回 dict，列表接口（如 `.../deliveries`）
+    回 list——注解据实写成 `dict | list`，调用方按形态判读（`probe_github_webhook_ping`
+    已用 `isinstance(list)` 兼容），不要假设恒为 dict。
+    """
     data, _headers = _github_req_with_headers(method, url, token=token, body=body)
     return data
 
@@ -1608,9 +1993,19 @@ def find_existing_github_webhook(api_token: str, owner: str, repo: str, webhook_
 
 def setup_github_webhook(api_token: str, owner: str, repo: str, webhook_url: str, webhook_secret: str = "",
                          api_base: str = _GITHUB_API_BASE) -> int:
-    """在 GitHub 仓库上创建 webhook，返回 webhook_id。"""
+    """在 GitHub 仓库上创建 webhook，返回 webhook_id。
+
+    Issue #5374 S2/C：**删除「缺 secret 就用调用方 token 顶上」的缺省**。token 是
+    OAuth 凭据，会随刷新/重新授权漂移，一旦当验签密钥写进 hook，GitHub 侧投递
+    （`X-Hub-Signature-256` 用库内密钥算）与 hook 内 token 立刻不一致 → 全量 403，
+    且库侧看不出任何异常。缺省密钥时由本函数生成随机密钥并**回写
+    `managed_repos.webhook_secret`**（回读确认），token 只用于鉴权建/删 hook；
+    回写失败则删掉刚建的 hook 并响亮失败，绝不留「上游新密钥、库内旧值」。
+    """
+    _generated = False
     if not webhook_secret:
-        webhook_secret = api_token
+        webhook_secret = new_webhook_secret()
+        _generated = True
     url = f"{api_base}/repos/{owner}/{urllib.parse.quote(repo, safe='')}/hooks"
     body = {
         "name": "web",
@@ -1627,6 +2022,20 @@ def setup_github_webhook(api_token: str, owner: str, repo: str, webhook_url: str
     hook_id = result.get("id", 0)
     if not hook_id:
         raise RuntimeError(f"Created GitHub webhook but got no id: {json.dumps(result, ensure_ascii=False)[:200]}")
+    if _generated:
+        # 生成的密钥必须落库并与上游一致：回写失败就删掉刚建的 hook（不留半套状态）
+        from src.domains.mgmt.user.db import set_managed_repo_webhook_secret
+        _repo_key = f"github:{owner}/{repo}"
+        if not set_managed_repo_webhook_secret(_repo_key, webhook_secret):
+            try:
+                remove_github_webhook(api_token, owner, repo, hook_id)
+            except Exception as _re:  # noqa: BLE001 - 清理失败不掩盖根因
+                log.warning(f"setup_github_webhook: cleanup after persist failure failed "
+                            f"{owner}/{repo}#{hook_id}: {_re}")
+            raise RuntimeError(
+                "setup_github_webhook: generated webhook_secret could not be persisted "
+                f"({_repo_key}); hook {hook_id} removed to avoid signature mismatch (Issue #5374)")
+        log.info(f"setup_github_webhook: generated and persisted webhook_secret for {_repo_key}")
     return hook_id
 
 
@@ -2049,23 +2458,32 @@ def accept_github_invite(api_token: str, owner: str, repo: str) -> bool:
         log.warning(f"accept_github_invite failed: {e}")
         return False
 
+def get_github_collaborator_permission_status(api_token: str, owner: str, repo: str,
+                                              username: str) -> dict:
+    """GitHub 成员权限 + 上游状态：``{"status": int, "role": str}``（CS3-01）。
+
+    旧函数把 401/403/404 吞成 ""，调用方无法判断「确定无权限」。这里保留状态码
+    （200/401/403/404，网络错误 0），role 取 role_name 或 permission。
+    """
+    if not username or not api_token:
+        return {"status": 0, "role": ""}
+    url = f"{_GITHUB_API_BASE}/repos/{owner}/{urllib.parse.quote(repo, safe='')}/collaborators/{urllib.parse.quote(username, safe='')}/permission"
+    try:
+        data = _github_req("GET", url, api_token)
+        role = (data.get("role_name") or data.get("permission") or "")
+        return {"status": 200, "role": str(role)}
+    except RuntimeError as e:
+        log.warning(f"get_github_collaborator_permission failed: {e}")
+        return {"status": _extract_http_code(e) or 0, "role": ""}
+
+
 def get_github_collaborator_permission(api_token: str, owner: str, repo: str, username: str) -> str:
     """查看 GitHub 仓库成员权限（GET /repos/{owner}/{repo}/collaborators/{username}/permission）。
     
     返回 permission role_name（如 admin/maintain/push），失败返回空字符串。
     注意：需要 admin 权限的 token（通常用仓库 owner 的 token，不是 bot 自己的 token）。
     """
-    if not username or not api_token:
-        return ""
-    url = f"{_GITHUB_API_BASE}/repos/{owner}/{urllib.parse.quote(repo, safe='')}/collaborators/{urllib.parse.quote(username, safe='')}/permission"
-    try:
-        data = _github_req("GET", url, api_token)
-        perm = data.get("permission") or ""
-        role = data.get("role_name") or ""
-        return role or perm or ""
-    except RuntimeError as e:
-        log.warning(f"get_github_collaborator_permission failed: {e}")
-        return ""
+    return get_github_collaborator_permission_status(api_token, owner, repo, username)["role"]
 
 def check_github_is_collaborator(api_token: str, owner: str, repo: str, username: str) -> bool:
     """检查用户是否已是仓库 collaborator（GET /repos/{owner}/{repo}/collaborators/{username}）。
@@ -2192,38 +2610,22 @@ def _webhook_path_from_card(provider: str, fallback: str) -> str:
     return fallback
 
 def resolve_bot_username(provider: str) -> str:
-    """D15/S19：bot 身份统一来源链（抽象解，无平台分支）。
+    """bot 身份统一来源链（F-C/Issue #5302）。
 
-    S88/D64：来源链数据驱动（GLOBAL_BOT_USERNAME_SOURCES）——
-    github=独立单值源 / gitcode=pool / 其余已知平台=仅卡。
-    D105-17 fail-closed：未知/未配卡平台不再兜底 gitcode pool，显式
-    ValueError（消息含平台名 + 配卡指引）。已知平台来源链与卡均空时
-    返回 ""（= 该平台无 bot 协作能力，认领流按无 bot 降级，存量语义）。
+    平台行 `bot_username` 是唯一可写事实；空时用卡文件 `bot_username`
+    作默认/首次种子。**不再回落跨平台 pool / meta 单值源**（会串号）。
+    未知/未配卡平台 fail-closed 显式 ValueError（D105-17）。
     """
-    from src.domains.mgmt.user.db import GLOBAL_BOT_USERNAME_SOURCES
-    # D110：平台行是一级来源（一平台一个 bot），先于历史单值源/pool/卡；
-    # 否则 gitee 这类"来源链只认 meta 单值键"的平台会绕过管理面写的名字。
-    try:
-        from src.domains.mgmt.user.db import _platform_bot_row
+    from src.domains.mgmt.user.db import _platform_bot_username
 
-        _plat_name = (_platform_bot_row(provider) or {}).get("username") or ""
-        if _plat_name:
-            return _plat_name
-    except Exception:
-        pass
-    _src = GLOBAL_BOT_USERNAME_SOURCES.get(provider)
-    if _src is None and provider not in _KNOWN_VCS_PROVIDERS():
+    _plat_name = _platform_bot_username(provider)
+    if _plat_name:
+        return _plat_name
+    if provider not in _KNOWN_VCS_PROVIDERS():
         raise ValueError(
             f"未知 VCS 平台 '{provider}'：无 bot 身份来源且未配置平台卡。"
             f"请在平台卡（src/vcs/platform_card）中配置该平台（含 bot_username）后重试"
         )
-    if _src is not None:
-        # S19 修绿：来源链值过滤空串——未配置的单值源（如 gitee 专属
-        # global_bot_gitee_username）不遮蔽卡 bot_identity，回落卡（S88
-        # 「未配置时 gitee 仅走卡」口径与 test_mine7 行为锁一致）。
-        _us = [u for u in _src() if u]
-        if _us:
-            return _us[0]
     return _card_bot_username(provider)
 
 def _KNOWN_VCS_PROVIDERS():
@@ -2232,14 +2634,10 @@ def _KNOWN_VCS_PROVIDERS():
     return known_providers()
 
 def _card_bot_username(provider: str) -> str:
-    try:
-        from src.domains.runtime.public import get_platform_card
-        card = get_platform_card(provider)
-        if card is not None:
-            return card.bot_username
-    except Exception:
-        pass
-    return ""
+    """卡默认 bot 身份——**实现只有一处**（mgmt/user/db.py）；此处是保留既有
+    打桩点的转发别名，不复制失败语义（QA 第 2 轮：同名两实现会让异常口径分叉）。"""
+    from src.domains.mgmt.user.db import _card_bot_username as _impl
+    return _impl(provider)
 
 """GitCode 存量实现模块——平台通用能力请走 src/token_resolver 适配器端口。
 
@@ -2433,6 +2831,100 @@ def vcs_user_login(provider: str, token: str) -> str:
     # login 是跨平台口径；GitLab 原生字段是 username，适配器未归一的历史实现也要兼容
     return str(info.get("login") or info.get("username") or "")
 
+
+def credential_username_mismatch_detail(repo_key: str, provider: str,
+                                        detail: str = "") -> dict:
+    """仓库凭据保存期「用户名/令牌不可派生」的结构化 400 detail（Issue #6100）。
+
+    basic_password 平台的克隆用户名必须由令牌派生；保存时若无法解析出 login，
+    直接把问题前移到托管阶段，而不是等克隆时被上游 403（再被误判成网络/工作区）。
+    文案只带 repo_key / provider，不含令牌。
+    """
+    from src.kernel.credential_errors import credential_error_detail
+
+    out = credential_error_detail("CREDENTIAL_USERNAME_MISMATCH", provider)
+    out["repo_key"] = repo_key
+    if detail:
+        out["message"] += f"（{detail}）"
+    return out
+
+
+def repo_bot_clone_username_required(repo_key: str, provider: str,
+                                     bot_username: str) -> bool:
+    """该仓库凭据是否必须能派生出 clone 用户名（Issue #6100）。
+
+    `clone_auth=basic_password` 且保存时未解析出 login → 必须拒绝保存。
+    非 basic_password 平台沿用常量用户名，不需要该约束。
+    """
+    if bot_username:
+        return False
+    try:
+        from src.domains.runtime import public as _runtime_public
+
+        return _runtime_public.clone_auth(provider) == "basic_password"
+    except Exception:  # noqa: BLE001 - 取卡失败按未要求处理，不阻断既有保存链
+        return False
+
+
+
+def vcs_token_login_status(provider: str, token: str) -> dict:
+    """令牌持有者登录名 + 上游状态码：``{"status": int, "login": str}``（Issue #5464 Finding-A）。
+
+    用于仓库级凭据未登记 bot_username 的老数据：失效令牌恰恰 probe 不出 login，
+    此时不能直接判 ``unknown`` 而放过自愈——先看令牌本身是否还有效。
+    """
+    _prov = (provider or "").strip().lower()
+    try:
+        if _prov == "github":
+            data = _github_req("GET", "https://api.github.com/user", token)
+        elif _prov == "gitcode":
+            data = _req("GET", f"{API_BASE}/user", token)
+        else:
+            return {"status": 0, "login": ""}
+    except Exception as e:
+        return {"status": _extract_http_code(e) or 0, "login": ""}
+    return {"status": 200, "login": str((data or {}).get("login") or "")}
+
+
+def vcs_user_permission_status(provider: str, token: str, owner: str, repo: str,
+                               login: str) -> dict:
+    """归一化某用户权限 **并保留三态**：``{"state", "is_maintainer", "role", "access_level"}``。
+
+    state（Issue #5464 复审 CS3-01）：
+    - ``ok``     上游 200，权限数据有效；
+    - ``denied`` 上游明确 401/403/404（离仓、令牌失效、仓库不可见）；
+    - ``unknown`` 网络错误/无限流状态/方言不支持——瞬时故障，调用方不得据此删凭据。
+    """
+    # 复审 Finding-2：权限探针**只对 provider=gitcode / github 成立**。
+    # gitee 与 gitcode 共用 gitee_v5 方言，但 get_member_permission_status 固定打 GitCode 的
+    # API_BASE——拿 gitee 令牌去问 GitCode 必然 401/404，会把有效凭据判 denied 后误删；
+    # 其它方言（gitlab 等）同理没有探针。因此按 **provider** 白名单，未支持的一律 unknown（保守不删）。
+    _prov = (provider or "").strip().lower()
+    if _prov not in ("gitcode", "github"):
+        return {"state": "unknown", "is_maintainer": False, "role": "", "access_level": 0}
+    _wd = _dialect_of(provider)
+    if _wd == "github_web":
+        res = get_github_collaborator_permission_status(token, owner, repo, login)
+        role = (res.get("role") or "").lower()
+        if res.get("status") == 200:
+            return {"state": "ok", "is_maintainer": role in ("admin", "maintain"),
+                    "role": role, "access_level": 0}
+        if res.get("status") in (401, 403, 404):
+            return {"state": "denied", "is_maintainer": False, "role": "", "access_level": 0}
+        return {"state": "unknown", "is_maintainer": False, "role": "", "access_level": 0}
+    res = get_member_permission_status(token, owner, repo, login)
+    data = res.get("data") or {}
+    if res.get("status") == 200:
+        try:
+            lvl = int(data.get("access_level", 0) or 0)
+        except (TypeError, ValueError):
+            lvl = 0
+        ok = lvl >= 40 or str(data.get("permission", "") or "").lower() == "admin"
+        return {"state": "ok", "is_maintainer": ok,
+                "role": str(data.get("role_name", "") or ""), "access_level": lvl}
+    if res.get("status") in (401, 403, 404):
+        return {"state": "denied", "is_maintainer": False, "role": "", "access_level": 0}
+    return {"state": "unknown", "is_maintainer": False, "role": "", "access_level": 0}
 
 
 def vcs_user_permission(provider: str, token: str, owner: str, repo: str, login: str) -> dict:

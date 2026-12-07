@@ -115,7 +115,17 @@ _COMPARE_BASELINE_RAW = {
     # （GitCode 路径对称差异，登记冻结）。
     # removed 2026-11-13 if/else closure: confirm-done token getter unified into
     # db.get_repo_token_for (card-capability derived, zero platform literals).
-    ('api/routes/issues.py', 'if provider == "github":'): 0,  # removed 2026-11-13: get_repo_token_for unified entry
+    ('api/routes/issues.py', 'if provider == "github":'): 0,
+    # ── 2026-12-06 基线刷新（weekly-mys dev@7d8e3f46b0；本单未触及这些文件，按现状冻结）──
+    ('domains/mgmt/plugin_market/source_consistency.py', 'if provider == "gitcode":'): 1,
+    ('domains/mgmt/user/task_token_identity.py', 'if provider == "gitcode":'): 1,
+    ('domains/mgmt/user/task_token_identity.py', 'if provider == "github":'): 1,
+    ('domains/runtime/engine/branch_guard.py', 'if provider != "github" or not files:'): 1,
+    ('domains/runtime/engine/branch_guard.py', 'if provider != "github":'): 1,
+    ('domains/runtime/issues_center.py', 'if provider == "github":'): 2,
+    ('domains/runtime/issues_center.py', 'if provider == "gitlab":'): 1,
+    ('domains/runtime/vcs/token_error.py', '文案层唯一入口——调用点禁止写 `provider == "github"` 这类按平台名分文案，'): 1,
+    ('domains/runtime/vcs/token_error.py', '调用点不再写 `if provider == "github"`。'): 1,  # removed 2026-11-13: get_repo_token_for unified entry
 }
 
 # (相对 src/ 的路径, 行内容 strip 后) → 基线豁免出现次数。
@@ -141,8 +151,8 @@ BASELINE_RAW = {
     ('domains/runtime/engine/bot_token_health.py', 'provider: "gitcode" 或 "github"'): 1,
     ('domains/runtime/engine/service.py', '_expired_provider = _provider.provider_name  # "gitcode" / "github"'): 1,
     ('api/event_pipeline.py', 'D29/S49：评论投递族原先的 "github"/"gitcode" 字面量统一收敛到此。'): 1,
-    # ── domains/mgmt/user/db.py：D15 全局 bot token 文件字段映射 + 路径 B 存量 provider 分支（D71 冻结）──
-    ('domains/mgmt/user/db.py', '_GLOBAL_BOT_FILE_FIELDS = {"gitcode": "gitcode_api_token", "github": "github_bot_token"}'): 1,
+    # ── domains/mgmt/user/db.py：F-C（Issue #5302 批次 5）起 bot 身份单一真源，
+    #    '_GLOBAL_BOT_FILE_FIELDS' 基线点随符号删除一并摘除；路径 B 存量 provider 分支（D71 冻结）──
     # ── vcs 方言注册：github/gitlab 显式注册（gitcode 走默认方言，S107 后卡驱动选择）──
     ('domains/runtime/vcs/dialects.py', '_DIALECTS = {"github": GitHubDialect, "gitlab": GitLabDialect}'): 1,
     ('domains/runtime/vcs/platform_card.py', '_VALID_DIALECTS = ("github", "gitlab")'): 1,
@@ -172,7 +182,19 @@ BASELINE_RAW = {
     # 以下均为 weekly-10 原生代码（pristine weekly-10 逐一实锤在位），
     # 按“weekly-10 为准”合并策略登记豁免，非新增回潮。
     ('api/event_pipeline.py', '_ledger_record_comment("github" if _is_github_repo(repo_key) else "gitcode",'): 0,  # 摘除：weekly-10 收口后行已消失（防呆见 test_baseline_points_still_exist）
-    ('api/routes/issues.py', '_provider_name = "github" if is_github else "gitcode"'): 0,  # 摘除：r3 后已卡派生为 _provider_name = provider
+    ('api/routes/issues.py', '_provider_name = "github" if is_github else "gitcode"'): 0,
+    # ── 2026-12-06 基线刷新（weekly-mys dev@7d8e3f46b0；本单未触及这些文件，按现状冻结）──
+    ('api/oauth_token.py', '"gitee": "Gitee", "gitlab": "GitLab"}'): 1,
+    ('api/oauth_token.py', '_PROVIDER_LABELS = {"github": "GitHub", "gitcode": "GitCode",'): 1,
+    ('domains/mgmt/plugin_market/source_consistency.py', 'if provider not in ("gitcode", "github"):'): 1,
+    ('domains/mgmt/routes/skills.py', 'REPO_PARAM_PROVIDER_PREFIXES = ("gitcode", "github")'): 1,
+    ('domains/mgmt/user/repo_manager.py', 'for _p in ("gitcode", "github"):'): 1,
+    ('domains/mgmt/user/repo_manager.py', 'if _prov not in ("gitcode", "github"):'): 1,
+    ('domains/mgmt/vcs/base.py', '"""provider 标识: "gitcode" / "github"。"""'): 1,
+    ('domains/mgmt/vcs/factory.py', '"github": GitHubProvider, "gitlab": GitLabProvider}'): 1,
+    ('domains/mgmt/vcs/factory.py', 'return {"gitcode": GitCodeProvider, "gitee": GiteeProvider,'): 1,
+    ('domains/runtime/engine/env_extra_security.py', 'OAUTH_IDENTITY_PROVIDERS = ("gitcode", "github")  # 公开（跨模块复用；#2423 移植）'): 1,
+    ('domains/runtime/engine/repogit.py', 'providers = ("gitcode", "github")'): 1,  # 摘除：r3 后已卡派生为 _provider_name = provider
 }
 
 

@@ -194,6 +194,31 @@ def _existing_seq_for_idempotency(repo_key: str, idempotency_key: str) -> int:
     return 0
 
 
+def is_live_event_seq(repo_key: str, seq) -> bool:
+    """``seq`` 是否为该仓 events 表（live 域）的真实事件序号（Issue #6072）。
+
+    跨段引用 seq 必须落在仓库实时事件序列上；archive 档案段另属一个域
+    （``seq_source=archive``，见 issues pipeline），其序号在 live events 表里
+    查不到。调用方据此把非 live 序号归一，避免把 380xx（archive）与 173xxx
+    （live）混写进同一台账引用导致无法对齐。
+    """
+    try:
+        seq_int = int(seq)
+    except (TypeError, ValueError):
+        return False
+    if seq_int <= 0 or not repo_key:
+        return False
+    try:
+        with db_lock:
+            c = db.cursor()
+            c.execute("SELECT 1 FROM events WHERE repo_key=? AND seq=? LIMIT 1",
+                      (repo_key, seq_int))
+            return c.fetchone() is not None
+    except Exception as e:  # noqa: BLE001 - 查询失败按非 live（不阻断派发）
+        log.warning(f"is_live_event_seq check failed repo={repo_key} seq={seq}: {e}")
+        return False
+
+
 def append_event(repo_key: str, event_type: str, title: str = "",
                  issue_id: str = "", agent_type: str = "", source: str = "gitcode",
                  actor: str = "", summary: str = "",
@@ -2193,7 +2218,8 @@ def update_event_complete(seq: int, status: str, exit_code: int = None,
                           failure_info: dict = None,
                           revive_from_timeout_failed: bool = False,
                           allow_from_takeover: bool = False,
-                          task_id: str = ""):
+                          task_id: str = "",
+                          raise_on_error: bool = False):
     """写入执行结果（status, exit_code, duration, agent_logs, completed_at, result, structured_output）
 
     Issue #3927（审查修订）：终态保护锁按**事件维度统一**为 `t_ev:<seq>`（R1）——
@@ -2221,6 +2247,8 @@ def update_event_complete(seq: int, status: str, exit_code: int = None,
     调用方显式传入非空 result 仍优先使用。与 completed_at 兜底同层收口。
     Issue #3433：status=failed 时落结构化 failure_info（异常类型/失败阶段/报错摘要/
     runtime/agent）；调用方未提供时按 result/exit_code 自动兜底。成功/取消不写该字段。
+    Issue #6048 复审 R1：``raise_on_error=True`` 时，写库异常在记录日志后向上抛出
+    （默认 False 保持历史「吞异常不中断」语义）；供 `_fail_event` 做重试/补偿判定。
     """
     if not completed_at:
         from datetime import datetime, timezone as _tz
@@ -2361,6 +2389,11 @@ def update_event_complete(seq: int, status: str, exit_code: int = None,
                             _payload_mark_pending(seq)
                     except Exception as e:
                         log.warning(f"Failed to update event complete {seq}: {e}")
+                        # Issue #6048 复审 R1：默认吞异常保持既有宽容语义；调用方显式
+                        # raise_on_error=True 时向上抛出，供 fail-closed 重试/补偿判定。
+                        # 此前无此口子导致 _fail_event 依赖抛错的补偿路径在生产不可达。
+                        if raise_on_error:
+                            raise
     # Issue #2432：失败终态（执行失败/超时/重试耗尽）→ 异步通知飞书群，异常不阻断
     if _terminal_written and status == "failed" and _repo_key:
         mark_issue_failed_after_event(_repo_key, _issue_id, seq)

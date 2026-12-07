@@ -46,6 +46,20 @@ _COLUMNS = (
 
 
 def _column_exists(cur, table: str, column: str) -> bool:
+    """幂等判列：MySQL 走 information_schema，SQLite（单库/测试拓扑）走
+    pragma_table_info。此前只有 MySQL 分支——SQLite 下 `%s` 占位符直接
+    `near "%": syntax error`，启动期每轮刷「202611180002 补列失败」
+    （2026-12-03 部署事故：与 select_llm_cred 同一病根；调用点占位符切换见
+    mgmt public._exec_llm_cred_row。QA 复审 O3：游标兼容层实际符号是
+    db_registry._CompatCursor + src.kernel.mysql_compat（sqlite→MySQL 方向
+    翻译，不覆盖本例的 %s→? 方向），此处判列仍需方言分支，information_schema
+    在 SQLite 上不存在）。"""
+    import sqlite3
+
+    conn = getattr(cur, "connection", None)
+    if isinstance(conn, sqlite3.Connection):
+        cur.execute(f"SELECT COUNT(*) FROM pragma_table_info('{table}') WHERE name=?", (column,))
+        return bool((cur.fetchone() or [0])[0])
     cur.execute(
         "SELECT COUNT(*) FROM information_schema.columns "
         "WHERE table_schema = DATABASE() AND table_name = %s AND column_name = %s",

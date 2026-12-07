@@ -27,7 +27,8 @@
   "usage_retry": true,
   "device_known": false,
   "capabilities": {
-    "sandbox_installable": true
+    "sandbox_installable": true,
+    "session_resume": true
   },
   "usage": {
     "mode": "hwcloud_offset"

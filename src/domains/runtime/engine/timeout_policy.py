@@ -11,7 +11,9 @@
 - 心跳周期 ``heartbeat_interval``（默认 30s，下限 10s / 上限 120s，且 ≤ silent_window/10）；
 - 无进展 stale 阈值 ``stale_window``（默认 3× 心跳周期 = 90s）。
 
-分档（standard 1× / long 2× / xlong 3× / max 4×）由 skill / 场景 / 全局优先级解析。
+分档（standard 1× / long 2× / xlong 3× / max 4×）由 skill / agent_type 兜底 / 场景 / 全局优先级解析；
+默认口径见 docs/issue-516/spec.md：coding=7200（max）、其余 agent=3600（long），
+自定义 skill 名未命中映射表时按 agent_type 兜底，不再静默落到 standard=1800。
 所有数值都允许任务级 env 显式覆盖（手动调参最高优先，且不再重复乘档位）。
 配置文件复用 ``task_timeout.load_timeout_config``（坏配置静默回落默认）。
 """
@@ -22,6 +24,8 @@ import re
 import subprocess
 import threading
 import time
+from collections.abc import Mapping
+from types import MappingProxyType
 from typing import Any, Dict, Optional, Tuple
 
 #: 全局基准静默窗口（秒）——Issue #5165 Spec 基准值。
@@ -44,14 +48,19 @@ TIER_MULTIPLIERS: Dict[str, float] = {
     "max": 4.0,
 }
 
-#: skill → 档位默认映射（skill 覆盖最高优先级；未命中走场景/全局）。
-SKILL_TIERS: Dict[str, str] = {
-    "coding": "long",
-    "coding-cli": "long",
-    "coding-cli-1": "long",
+#: skill 名 → 档位映射（命中即最高优先，覆盖场景/仓库配置与 agent_type 兜底）。
+#: 优先级全貌见 ``resolve_tier`` docstring；任务级显式 env 仍在其上。
+#: 数值口径见 docs/issue-516/spec.md：coding=7200（max），其余 agent=3600（long）。
+#: 与 AGENT_TIER_DEFAULTS 共用同一份表，新增/调整只改这里，避免 skill 命中与
+#: agent_type 兜底两套口径分叉（历史和故障形态就是两处各改一半）。
+_NAME_TIER_DEFAULTS: Dict[str, str] = {
+    "coding": "max",
+    "coding-cli": "max",
+    "coding-cli-1": "max",
     "qa": "long",
     "qa-cli": "long",
-    "sre": "standard",
+    # 文档口径“其余 agent=3600”：sre 由 standard 提升到 long。
+    "sre": "long",
     # vod/issue 保留既有 1200s 静默窗口（长工作流 2.5h/30+ 轮，见
     # agent._AGENT_SILENT_TIMEOUTS），映射到 long 避免档位接入后反而缩短窗口。
     "issue": "long",
@@ -59,6 +68,18 @@ SKILL_TIERS: Dict[str, str] = {
     "vod": "long",
     "vod-cli": "long",
 }
+
+#: 单一来源的两个视图：skill 名命中 / 自定义 skill 未命中时的 agent_type 兜底。
+#: 用只读视图暴露，防止外部 import 后就地改写导致两张语义同时漂移（QA I-2）。
+SKILL_TIERS: Mapping[str, str] = MappingProxyType(_NAME_TIER_DEFAULTS)
+AGENT_TIER_DEFAULTS: Mapping[str, str] = SKILL_TIERS
+
+#: 档位解析结果里的来源标签（归因判定用，避免魔数字符串散落 — CS2-01）。
+_SRC_TASK_ENV = "task-env"
+_SRC_ENV = "env"
+_SRC_RESOLVED = "resolved"
+#: 值相等判定的容差（秒）；归因只做展示，0.5s 足以吸收浮点/取整误差。
+_OVERRIDE_EPS = 0.5
 
 #: 任务级 env 键（显式手动调参，最高优先）。
 _ENV_SILENT_WINDOW = "AGENT_SILENT_WINDOW"
@@ -132,7 +153,8 @@ def resolve_tier(task: Optional[Dict[str, Any]] = None,
                  env: Optional[Dict[str, str]] = None) -> Tuple[str, str]:
     """解析任务档位，返回 ``(tier, source)``。
 
-    优先级（高 → 低）：任务级显式 env > skill 映射 > 场景配置 > 全局 env > standard。
+    优先级（高 → 低）：任务级显式 env > skill 映射 > skill 配置 > 场景配置 >
+    仓库配置 > agent_type 兜底 > 全局 env > standard。
     """
     tenv = _task_env(task)
     proc_env = os.environ if env is None else env
@@ -143,7 +165,10 @@ def resolve_tier(task: Optional[Dict[str, Any]] = None,
         except Exception:
             cfg = {}
 
-    v = normalize_tier(tenv.get(_ENV_TIER) or proc_env.get(_ENV_TIER))
+    # 只有任务级 env 在此最高优先；进程级 env 是部署默认值，必须排在
+    # skill/场景/仓库/agent_type 之后（见下方兜底），否则部署一旦设了
+    # RUNTIME_TIMEOUT_TIER，coding=7200 等映射会被整批旁路。
+    v = normalize_tier(tenv.get(_ENV_TIER))
     if v:
         return v, "task-env"
 
@@ -164,6 +189,12 @@ def resolve_tier(task: Optional[Dict[str, Any]] = None,
         v = normalize_tier(_lookup_section(cfg, "per_repo_tier", repo))
         if v:
             return v, f"repo:{repo}"
+
+    # skill 名未命中（自定义 skill 如 atomic-pr-qa / coding-mattpocock）时按
+    # agent_type 兜底，避免静默落到 standard=1800（文档口径 coding=7200/其余 3600）。
+    agent = str((task or {}).get("agent_type") or "").strip().lower()
+    if agent and agent in AGENT_TIER_DEFAULTS:
+        return AGENT_TIER_DEFAULTS[agent], f"agent:{agent}"
 
     v = normalize_tier(proc_env.get(_ENV_TIER))
     if v:
@@ -421,8 +452,32 @@ def timeout_attribution(task: Optional[Dict[str, Any]] = None,
     try:
         p = resolve_policy(task=task, env=env, cfg=cfg,
                            base_task_timeout=base_task_timeout)
+        # 显式部署/任务 env（RUNTIME_TASK_TIMEOUT / AGENT_SILENT_WINDOW）优先且
+        # 不乘档位：此时档位只影响未显式项。归因必须标出这个前提，否则会出现
+        # 「tier=max + timed out after 3600」这种自相矛盾的串（QA M-1）。
+        _explicit = []
+        _scope = os.environ if env is None else env
+        _tenv = _task_env(task)
+        for _key, _actual, _src in (
+                (_ENV_TASK_TIMEOUT, p["task_timeout"], p["task_timeout_source"]),
+                (_ENV_SILENT_WINDOW, p["silent_window"], p["silent_window_source"])):
+            # 优先信权威来源字段；只有 "resolved"（调用方把实际值当 base 传进来）
+            # 才用值相等反推——否则「配置段恰好等于 env 值」会误标（QA 第6轮）：
+            # task env 优先于进程 env（os.environ 需按 Mapping 读，不是 dict）。
+            _tagged = _src in (_SRC_TASK_ENV, _SRC_ENV)
+            if not _tagged and _src == _SRC_RESOLVED:
+                _raw = _tenv.get(_key)
+                if _positive_float(_raw) is None and isinstance(_scope, Mapping):
+                    _raw = _scope.get(_key)
+                _val = _positive_float(_raw)
+                _tagged = (_val is not None
+                           and abs(float(_actual) - _val) < _OVERRIDE_EPS)
+            if _tagged:
+                _explicit.append(_key)
+        _override = (", overridden_by_env=" + ",".join(_explicit)
+                     if _explicit else "")
         return (f", tier={p['tier']}, "
-                f"silent_window={int(round(p['silent_window']))}s, "
+                f"silent_window={int(round(p['silent_window']))}s{_override}, "
                 f"task_type={timeout_task_type(task)}")
     except Exception:
         return f", task_type={timeout_task_type(task)}"

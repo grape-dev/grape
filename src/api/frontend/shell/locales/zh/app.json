@@ -836,7 +836,8 @@
     "OAUTH_TOKEN_DECRYPT_FAILED": "凭据解密失败，请重新发起",
     "CREDENTIAL_INCORRECT": "账号或密码不正确，请重新输入",
     "ACCOUNT_DEACTIVATED": "该账号已被停用，请联系管理员",
-    "ACCOUNT_DEACTIVATING": "该账号正在注销中，暂时无法登录"
+    "ACCOUNT_DEACTIVATING": "该账号正在注销中，暂时无法登录",
+    "ACCOUNT_SECURITY_BLOCKED": "评论被上游账号安全策略拦截：请到该平台完成邮箱验证、开启两步验证或绑定第三方账号后重试。"
   },
   "deeplink": {
     "repo_not_found": "无法通过该链接进入：仓库不存在、未托管或你没有权限"

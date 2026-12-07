@@ -1,7 +1,7 @@
 {
-  "contract_version": "2.3.1a1",
-  "endpoint_count": 414,
-  "min_endpoint_count": 372,
+  "contract_version": "2.3.1b1",
+  "endpoint_count": 421,
+  "min_endpoint_count": 378,
   "groups": [
     "a2a",
     "agents",
@@ -36,8 +36,10 @@
     "skills",
     "takeover",
     "task",
-    "tasks"
+    "tasks",
+    "track",
+    "version"
   ],
-  "change_reason": "Issue #5012: paginate GET /api/feedback/mine as 1-based (page minimum/default 0->1; page=0 now 422); contract bumps to 2.3.1a1. Issue #5182: runs group restored on the worker process (/api/runs/{run_id}); merged four-process contract re-verified at 414 paths, 34 groups.",
-  "source_commit": "7e269f78e"
+  "change_reason": "issue #6022/#6031/#6032: pulls files 响应统一为 {files,_pagination} 信封（结构变更，测试线 2.3.1b1）；本次重定基为消息整改 rebase 后重盖章（footer=生成时 HEAD），端点集合与语义均不变（421）",
+  "source_commit": "446942cd47"
 }

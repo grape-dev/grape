@@ -272,6 +272,21 @@ def delete_repo_credential_value(repo_key: str, cred_type: str) -> int:
         return int(getattr(cur, "rowcount", 0) or 0)
 
 
+def delete_repo_credentials(repo_key: str, cred_types: list[str] | tuple[str, ...]) -> int:
+    """**多行同事务**删除：一次 `_any_tx()` 内清掉多个 cred_type（返回总删除行数）。
+
+    为什么需要（Issue #5464 复审 CS3-08）：解绑要同时删 `bot` 与 `webhook` 两行，
+    拆成两次 `delete_repo_credential_value` 就是两个独立事务，中途失败会留下
+    「bot 已删、webhook 仍在」的半清状态。与 `upsert_repo_credentials` 对称。
+    """
+    total = 0
+    with _any_tx() as c:
+        for cred_type in cred_types:
+            cur = c.execute(_any_sql("repo_cred_delete"), (repo_key, cred_type))
+            total += int(getattr(cur, "rowcount", 0) or 0)
+    return total
+
+
 def upsert_repo_credentials(repo_key: str, items: list[tuple[str, str]],
                             updated_at: str) -> list[dict]:
     """**多行同事务**幂等 upsert：一次 `_any_tx()` 内写多条 (cred_type, value)。
@@ -850,6 +865,21 @@ def record_webhook_reject(repo_key: str, provider: str = "", event: str = "", ip
                  token=token, expected=expected)
 
 
+def webhook_reject_aggregates(since_iso: str, reasons) -> list:
+    """按仓聚合窗口内密钥类 webhook 拒绝（Issue #5374 复审：跨域读走内部接口）。
+
+    失败（表缺失/域连接不可用）会抛出，调用方必须计入错误而不是当成「没有拒绝」。
+    """
+    from src.domains.insight.observability.webhook_rejects import aggregate_recent as _impl
+    return _impl(since_iso, reasons)
+
+
+def audit_track_event(event_type: str, detail: dict | None = None) -> None:
+    """写一条 insight 域审计留痕（C3）：跨域写操作经内部接口，不直连域表。"""
+    from src.domains.insight.track.store import audit as _impl
+    return _impl(event_type, detail=detail)
+
+
 def record_runtime_credential_reject(token: str = "", ip: str = "", method: str = "",
                                      path: str = "", reason: str = "not_found",
                                      credential_id: int = 0, credential_status: str = "") -> bool:
@@ -888,6 +918,7 @@ __all__ += ["list_alert_rules", "set_alert_rule_policy", "alert_severities",
             "metric_global_dim", "list_slo_summaries", "slo_detail", "create_slo",
             "update_slo", "get_slo", "ingest_logs", "prometheus_registry", "emit_event",
             "resolve_error_messages", "token_fingerprint", "reject_reason",
-            "record_webhook_reject", "record_runtime_credential_reject",
+            "record_webhook_reject", "webhook_reject_aggregates",
+            "audit_track_event", "record_runtime_credential_reject",
             "accept_runtime_credential_log_sample", "clean_runtime_credential_ip",
             "clean_runtime_credential_path"]

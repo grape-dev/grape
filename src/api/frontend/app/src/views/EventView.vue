@@ -473,6 +473,9 @@ function tb(key, params) {
   return v && v !== full ? v : key
 }
 const DEFAULTS = {
+  // 系统留痕事件（重派/停滞/阻塞）没有独立引擎：正常会被重定向到原事件，
+  // 只有 payload 缺原事件号（老数据）才会真的看到这一行。
+  trace_no_engine: '无独立引擎（系统留痕）',
   back_to_requirement: '返回需求详情',
   section_context_info: '事件上下文与信息',
   section_context: '上下文',
@@ -638,6 +641,28 @@ function goBackToTask() {
 
 // Issue/PR 链接
 const isPR = computed(() => String(data.value.issue_id || '').startsWith('#pr_'))
+// 系统留痕事件（重派/停滞/阻塞时间线）：本身没有引擎、没有任务、没有执行日志，
+// 真正的执行挂在 payload.event_seq 指向的原事件上。详情页必须点明这一点，
+// 否则用户会以为「派了一个没人接的任务」，还会在这一行上点重派/重做。
+// 口径单一来源：后端 attach_trace_origins 在事件上写 `is_trace` / `trace_kind`，
+// 前端只消费，不再各自维护事件类型表（QA #5402 第二轮 CS1-11）。
+function isTraceRow(d) {
+  return !!(d && d.is_trace === true)
+}
+const isTraceEvent = computed(() => isTraceRow(data.value))
+// 留痕行对应的原事件：后端已解析好 origin_event_seq（event_seq 或 task_id 反查）。
+function traceOriginSeq(d) {
+  if (!isTraceRow(d)) return 0
+  return Number(d.origin_event_seq) || 0
+}
+// 留痕行不该单独成页：直接换成原事件（replaceState，历史里不留这张空页）。
+// 取不到原事件号时不跳，按普通事件页展示（引擎行会注明这是系统留痕）。
+function redirectIfTrace(d) {
+  const origin = traceOriginSeq(d)
+  if (!origin || String(origin) === String((d && d.seq) || '')) return false
+  navEvent(origin)
+  return true
+}
 const issueLabel = computed(() => {
   const raw = String(data.value.issue_id || '')
   const num = isPR.value ? raw.replace(/^#pr_/, '').split('_')[0] : raw.replace(/^#/, '')
@@ -666,7 +691,11 @@ const infoSummaryText = computed(() => {
 const engineText = computed(() => {
   const d = data.value
   let inner
-  if (!d.engine_instance) inner = '<span class="ts t3">' + esc(t('engine_undispatched')) + '</span>'
+  if (isTraceEvent.value)
+    // 留痕行没有引擎：之前显示「未派发引擎」会被读成「任务没人领」
+    inner = '<span class="ts t3">' + esc(t('trace_no_engine')) + '</span>'
+  else if (!d.engine_instance)
+    inner = '<span class="ts t3">' + esc(t('engine_undispatched')) + '</span>'
   else {
     const h = d.engine_health
     let health = ''
@@ -716,6 +745,8 @@ const durationText = computed(() => {
   return '<span style="color:var(--t3)">Duration:</span> ' + (d.duration ? d.duration + 's' : '—')
 })
 function redispatchVisible(d) {
+  // 系统留痕行不是执行载体：在它上面点「重新派发」会建出一条挂错 event_seq 的任务
+  if (isTraceEvent.value) return false
   const _ts = d.started_at ? new Date(d.started_at).getTime() : 0
   const _created = d.created_at ? new Date(d.created_at).getTime() : 0
   return (
@@ -731,7 +762,12 @@ function redispatchVisible(d) {
 const statusText = computed(() => {
   const d = data.value
   const rv = redispatchVisible(d)
-  const a2a = d.status === 'completed' && d.issue_id && !String(d.issue_id).startsWith('#pr_')
+  // 留痕行不提供 A2A 重做入口：它没有任务可重做，点下去只会再建一条挂错 seq 的任务
+  const a2a =
+    !isTraceEvent.value &&
+    d.status === 'completed' &&
+    d.issue_id &&
+    !String(d.issue_id).startsWith('#pr_')
   const label =
     d.status === 'completed'
       ? t('status_success')
@@ -1474,6 +1510,8 @@ function navEvent(seq) {
   if (!seq || seq < 1) return
   G.API.get('/events/detail/' + seq)
     .then(function (d) {
+      // 留痕行不是执行载体：跳到（或被人手动翻到）它时直接换成原事件页
+      if (redirectIfTrace(d)) return
       const titleEl = document.getElementById('pageTitle')
       if (titleEl) titleEl.textContent = G.I18N.t('events.page_title_prefix', { seq: seq })
       data.value = d
@@ -1505,6 +1543,8 @@ function navEvent(seq) {
 // nav('event', seq) 第二次进来会命中本函数：它只改 data/轮询，不重建 DOM，
 // 而 nav 已把主区写成 loading 占位，页面就永久停在「加载中...」（刷新才恢复）。
 G.window.__eventViewApply = function (d) {
+  // 留痕行（重派/停滞/阻塞）直接重定向到原事件，不渲染空事件页
+  if (redirectIfTrace(d)) return
   data.value = d
   lastFp = fingerprint(d)
   loadConversation()
@@ -2155,6 +2195,7 @@ onMounted(function () {
   // 重新登录（失效→恢复跳变）后仅回启仍处于打开态的详情/日志。
   G.window.addEventListener('grape:session-expired', markSessionExpired)
   G.window.addEventListener('grape:session-restored', resumeAfterSessionRestored)
+  if (redirectIfTrace(data.value)) return
   if (data.value.seq) {
     lastFp = fingerprint(data.value)
     loadConversation()

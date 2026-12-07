@@ -15,6 +15,8 @@
     python3 scripts/deploy_mysql_gate.py --allow-prod --smoke-api http://127.0.0.1:8787
 
 阶段：
+    preflight Issue #4506 关键模块 import 探活（health_scorer / engine.health /
+            runtime.public），半部署状态在此拦下（GATE FAIL），先于任何写操作。
     backup  mysqldump --single-transaction 到 <backup-dir>/<ts>_grape.sql，
             校验非空且含 CREATE TABLE；失败即中止。
     shadow  drop/create 演练库 → 恢复备份 → 执行迁移链 → 自动校验
@@ -220,6 +222,33 @@ def run_migration_chain(db: str, migration_cmd: Optional[str]) -> str:
 
 
 # ----------------------------------------------------------------- phases ---
+def phase_import_probe(role: Optional[str] = None) -> None:
+    """Issue #4506：阶段 0 —— 关键模块 import 探活（与 sqlite 预检同一实现）。
+
+    为什么 mysql 入口也要跑：2026-11-26T16:17:07Z 的半部署事故发生在 A 进程部署目录，
+    与库后端无关；mysql 后端下 `deploy_preflight.py` 直接 exit 2 转本脚本，若这里不复用，
+    mysql 部署路径就完全没有「包完整性」这道闸。探活先于备份/迁移/冒烟，失败即 GATE FAIL。
+
+    复审：未知角色（`--role servr` / 未来新角色）同样 GATE FAIL——`check_critical_imports`
+    对未登记的域判 FAIL，mysql 入口不会因取到空清单而静默跳过探活。
+    """
+    _here = os.path.dirname(os.path.abspath(__file__))
+    if _here not in sys.path:
+        sys.path.insert(0, _here)
+    try:
+        import deploy_preflight as dp  # type: ignore
+    except Exception as exc:  # noqa: BLE001 - 预检脚本本身缺件也必须红
+        raise GateError(f"deploy_preflight 不可导入，无法执行关键模块探活：{exc!r}") from exc
+
+    _role = (role or os.environ.get("GRAPE_PROCESS_ROLE") or "mgmt").strip().lower()
+    check = dp.check_critical_imports(_role)
+    log("import_probe", phase="preflight", role=_role, check=check.name,
+        ok=check.ok, detail=check.detail)
+    if not check.ok:
+        raise GateError(f"关键模块 import 探活失败（role={_role}）：{check.detail}；"
+                        f"{check.hint}")
+
+
 def phase_backup(backup_dir: str, source_db: str) -> str:
     os.makedirs(backup_dir, exist_ok=True)
     logs_dir = os.path.join(backup_dir, "logs")
@@ -444,6 +473,9 @@ def build_parser() -> argparse.ArgumentParser:
                    help="目标 MySQL 密码（本机免密环境留空）")
     p.add_argument("--smoke-api", default=None,
                    help="冒烟 API base URL（如 http://127.0.0.1:8787）")
+    p.add_argument("--role", default=(os.environ.get("GRAPE_PROCESS_ROLE") or "mgmt"),
+                   help="import 探活的进程角色（server/mgmt/worker/event/insight，"
+                        "默认取 GRAPE_PROCESS_ROLE 或 mgmt）")
     return p
 
 
@@ -471,6 +503,9 @@ def main(argv: Optional[list[str]] = None) -> int:
             f"请改用草稿库名（如 {args.source_db}_shadow_<date>）后重试。")
 
     try:
+        # 阶段 0：Issue #4506 关键模块 import 探活（与 sqlite 预检同一实现，先于一切写操作）
+        phase_import_probe(args.role)
+
         # 阶段 1：backup（任何路径都必须先有备份）
         backup_path = phase_backup(args.backup_dir, args.source_db)
 

@@ -116,6 +116,20 @@ def test_resolve_pending_redirect_local(monkeypatch, tmp_path):
     assert ic.resolve_pending_attachment_redirect(OWNER, REPO, "missing.txt") is None
 
 
+def test_pending_redirect_cache_overflow_evicts_oldest_half(monkeypatch):
+    """溢出时按插入序淘汰最旧一半，而非清到只剩最新 1 条（I-5 回归）。"""
+    cache = {}
+    monkeypatch.setattr(ic, "_PENDING_REDIRECT_CACHE", cache)
+    for i in range(ic._PENDING_REDIRECT_CACHE_MAX + 1):
+        ic._pending_redirect_cache_put(f"o/r/f{i}", "https://grape.test/a")
+        assert len(cache) <= ic._PENDING_REDIRECT_CACHE_MAX
+    # 1025 条插入后收敛到约 512（1025-1025//2=513），而非清到只剩 1 条。
+    assert len(cache) == (ic._PENDING_REDIRECT_CACHE_MAX + 1) - \
+        (ic._PENDING_REDIRECT_CACHE_MAX + 1) // 2
+    assert f"o/r/f{ic._PENDING_REDIRECT_CACHE_MAX}" in cache
+    assert "o/r/f0" not in cache
+
+
 def test_static_pending_request_returns_302(monkeypatch, tmp_path):
     """旧 pending/ 静态请求经 302 到达正式归档路径。"""
     target = "https://grape.test/static/issue_attachments/%s/%s/85/x.txt" % (OWNER, REPO)
@@ -145,7 +159,7 @@ def test_repair_issue_pending_links_rewrites_vcs_body(monkeypatch):
         def get_issue(self, number):
             return {"title": "T", "body": pending_body}
 
-        def update_issue_body(self, number, body, title=""):
+        def update_issue_body(self, number, body, title="", timeout=30):
             updates.append((number, body, title))
             return {}
 
@@ -185,7 +199,7 @@ def test_repair_retries_after_transient_failure(monkeypatch, tmp_path):
         def get_issue(self, number):
             return {"title": "T", "body": pending_body}
 
-        def update_issue_body(self, number, body, title=""):
+        def update_issue_body(self, number, body, title="", timeout=30):
             state["n"] += 1
             if state["n"] == 1:
                 return {"error": "transient_upstream"}
@@ -258,3 +272,45 @@ def test_git_repo_get_issue_rewrites_pending_body(monkeypatch, tmp_path):
     out = gra.get_issue(OWNER, REPO, 85, user={"id": 1, "auth_type": "internal"}, p="gitcode")
     assert "/pending/" not in out["body"]
     assert _local_url(85, "direct.txt") in out["body"]
+
+
+def test_update_issue_body_signature_matches_callers():
+    """P0-1 防再犯：真实签名必须含 title/timeout（双定义遮蔽会破坏调用点）。"""
+    import inspect
+    import src.domains.runtime.vcs.api_client as vac
+    params = list(inspect.signature(vac.VcsApiClient.update_issue_body).parameters)
+    assert params == ["self", "issue_number", "body", "title", "timeout"], params
+
+def test_real_client_update_issue_body_accepts_title_kw(monkeypatch):
+    """P0-1 回写路径恢复证据：真实 VcsApiClient 直调 ``title=`` 不抛 TypeError。
+
+    双定义时期运行时绑定 D41/S61 版（无 title 形参），本用例会 TypeError；
+    合并后走真实方法分支（gitcode 卡：issue_write_form=repo_path JSON 路径）。
+    """
+    import src.domains.runtime.vcs.api_client as vac
+
+    c = vac.VcsApiClient("gitcode", "tok", OWNER, REPO)
+    captured = []
+    monkeypatch.setattr(c, "_request",
+                        lambda method, path, data=None, timeout=30, **kw:
+                        (captured.append((method, path, data, kw)), {})[1])
+    resp = c.update_issue_body(85, "new body", title="T")
+    assert resp == {}
+    method, path, data, kw = captured[0]
+    assert method == "PATCH" and "/issues/85" in path
+    assert data["body"] == "new body" and data["title"] == "T"
+
+
+def test_real_client_gitee_form_early_exit(monkeypatch):
+    """合并版保留 D41/S61 v5 form 早退：title 回取不可用时不发写请求。"""
+    import src.domains.runtime.vcs.api_client as vac
+
+    c = vac.VcsApiClient("gitee", "tok", OWNER, REPO)
+    sent = []
+    monkeypatch.setattr(c, "_request",
+                        lambda method, path, data=None, timeout=30, **kw:
+                        (sent.append((method, path, data)), {})[1])
+    monkeypatch.setattr(c, "get_issue", lambda n, timeout=30: {"error": "boom"})
+    resp = c.update_issue_body(85, "new body", title="")
+    assert resp["error"] == "issue_title_unavailable"
+    assert sent == [], "title 不可用时不得发写请求"

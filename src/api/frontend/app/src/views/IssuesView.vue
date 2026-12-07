@@ -1011,6 +1011,10 @@ const TASK_DEFAULTS = {
   'agent_status.skipped': '已跳过',
   pipeline_scene: '流水线',
   event_history: '事件历史',
+  // 系统留痕折叠：原事件行尾的重派徽标 / 无法归属原事件时的紧凑行标签
+  retry_badge: '已重派',
+  stalled_badge: '停滞留痕',
+  blocked_badge: '阻塞留痕',
   scene_default_badge: '默认',
   multi_task_badge: '多任务',
   single_task_badge: '单任务',
@@ -1122,6 +1126,35 @@ function esc(s) {
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&#39;')
+}
+// 系统留痕事件（重派/停滞/阻塞时间线）——由后端 record_observability_timeline 写入，
+// 天生没有引擎、没有执行日志；真正的执行挂在 payload.event_seq 指向的原事件上。
+// 列表里必须折叠到原事件上，否则用户会把它读成「派了一个没人接的任务」。
+// 口径单一来源：后端 attach_trace_origins 在事件上写 `is_trace` / `trace_kind` /
+// `trace_marks`，前端只消费，不再各自维护事件类型表（QA #5402 第二轮 CS1-11）。
+function isSystemTraceEvent(e) {
+  return !!(e && e.is_trace === true)
+}
+function traceKindLabel(kind) {
+  if (kind === 'stalled') return t('stalled_badge')
+  if (kind === 'blocked') return t('blocked_badge')
+  return t('retry_badge')
+}
+// 原事件行尾的留痕徽标：按种类分别计数（重派/停滞/阻塞），不再一律写成「已重派」。
+function traceBadges(e) {
+  const marks = e && e.trace_marks
+  if (!marks || typeof marks !== 'object') {
+    // 兼容老响应：只有 retry_count 时仍按重派徽标渲染。
+    return e && e.retry_count > 0
+      ? ' <span class="isk-retry-badge">↻ ' + esc(t('retry_badge')) + ' ×' + Number(e.retry_count) + '</span>'
+      : ''
+  }
+  return ['retry', 'stalled', 'blocked']
+    .filter(function (k) { return Number(marks[k]) > 0 })
+    .map(function (k) {
+      return ' <span class="isk-retry-badge">↻ ' + esc(traceKindLabel(k)) + ' ×' + Number(marks[k]) + '</span>'
+    })
+    .join('')
 }
 function currentRepo() {
   return app().currentRepo ? app().currentRepo() : null
@@ -2129,8 +2162,26 @@ const pipelineCardHtml = computed(() => {
   if (events.length > 0) {
     html += '<div class="isk-card-tt isk-mt4">' + esc(t('event_history')) + '</div>'
     html += '<div class="isk-evlist">'
-    events.forEach(function (e, i) {
-      const isLast = i === events.length - 1
+    // 系统留痕行折叠：能定位到原事件的就整条隐藏（信息并到原事件行尾的「已重派」徽标），
+    // 原事件不在本次窗口内时降级成一条可跳转到原事件的紧凑行。
+    const _visibleSeq = {}
+    events.forEach(function (e) {
+      if (!isSystemTraceEvent(e)) _visibleSeq[String(e.seq)] = true
+    })
+    const _rows = []
+    events.forEach(function (e) {
+      if (isSystemTraceEvent(e)) {
+        const origin = e.origin_event_seq ? String(e.origin_event_seq) : ''
+        if (origin && _visibleSeq[origin]) return
+        _rows.push({ e: e, trace: true })
+        return
+      }
+      _rows.push({ e: e })
+    })
+    _rows.forEach(function (row, i) {
+      const e = row.e
+      const isTrace = !!row.trace
+      const isLast = i === _rows.length - 1
       const statusCol =
         e.status === 'completed'
           ? 'var(--g)'
@@ -2154,15 +2205,22 @@ const pipelineCardHtml = computed(() => {
         isCrossScene && e.scene_id
           ? ' <span class="isk-cross-badge">' + esc(e.scene_id) + '</span>'
           : ''
-      const evSeq = e.seq || ''
+      const retryBadge = traceBadges(e)
+      // 留痕行点击落到它指向的原事件（那里才有引擎与执行日志）
+      const evSeq = isTrace
+        ? e.origin_event_seq || e.seq || ''
+        : e.seq || ''
       const evAttr = evSeq ? ` data-isk-jump="${evSeq}"` : ''
+      const typeLabel = isTrace
+        ? traceKindLabel(e.trace_kind) + (e.origin_event_seq ? ' → #' + e.origin_event_seq : '')
+        : e.agent_type || e.event_type || ''
       html += `<div class="isk-evrow"${evAttr}>`
       html += '<div class="isk-ev-left">'
       html += `<div class="isk-ev-dot" style="color:${statusCol};background:color-mix(in srgb, ${statusCol} 10%, transparent)">${statusIcon}</div>`
       if (!isLast) html += '<div class="isk-ev-line"></div>'
       html += '</div>'
       html += '<div class="isk-ev-main">'
-      html += `<div class="isk-ev-head"><span class="isk-ev-type">${crossIcon}${esc(e.agent_type || e.event_type || '')}${crossBadge}</span><span class="isk-ev-time">${esc(fmtEventTime(e.created_at))}</span></div>`
+      html += `<div class="isk-ev-head"><span class="isk-ev-type">${crossIcon}${esc(typeLabel)}${crossBadge}${retryBadge}</span><span class="isk-ev-time">${esc(fmtEventTime(e.created_at))}</span></div>`
       if (e.title) html += `<div class="isk-ev-title">${esc(e.title)}</div>`
       if (e.summary) html += `<div class="isk-ev-sum">${esc(e.summary)}</div>`
       html += '</div></div>'
@@ -4543,6 +4601,15 @@ onBeforeUnmount(function () {
   font-size: 9px;
   color: var(--a, #0071e3);
   background: rgba(0, 113, 227, 0.08);
+  border-radius: 999px;
+  padding: 1px 6px;
+}
+/* 系统留痕折叠后在原事件行留下的「已重派 N 次」徽标（与跨场景徽标同量级） */
+.isk :deep(.isk-retry-badge) {
+  font-size: 9px;
+  color: var(--t3, #86868b);
+  /* 用既有灰阶令牌派生底色：暗色档与卡片同色，硬编码 rgba(0,0,0,.05) 会看不见 */
+  background: color-mix(in srgb, var(--t3, #86868b) 12%, transparent);
   border-radius: 999px;
   padding: 1px 6px;
 }

@@ -602,6 +602,19 @@ def _pipeline_window(repo_keys: list, scene_filter: str, need: int):
     return ordered, total, failed
 
 
+def _attach_trace_origins(db, db_lock, events) -> None:
+    """给系统留痕事件回填原事件 seq 与留痕标记（原地修改，只写展示字段）。
+
+    装配与解析都收在 `pipeline_status.attach_trace_origins_for`：三条读路径
+    （仓库流水线 / 需求详情 / 事件详情）共用一份实现，这里只做一行接线。
+    """
+    if not events:
+        return
+    from src.api.pipeline_status import attach_trace_origins_for
+
+    attach_trace_origins_for(db, db_lock, events)
+
+
 @router.get("/{owner}/{repo}", operation_id="pipeline_get", summary="Repository pipeline roadmap", description="Repository pipeline roadmap (stage/nodes/events) for the current user. Issue #542: `history_limit` (default 50) caps the returned history items (most recent first); `history_total` carries the untruncated count. Issue #1077-S: optional `scene_id` scopes the whole response (active/history/stats/history_total) to one scene, so the scene detail page is no longer limited by the repo-wide recent window.")
 def get_pipeline(owner: str, repo: str,
                  history_limit: int = Query(50, ge=1, le=500, description="history 截断条数（最近优先），默认 50"),
@@ -700,6 +713,11 @@ def get_pipeline(owner: str, repo: str,
          "failed_node": (r[13] or "") if len(r) > 13 else ""}
         for r in rows
     ]
+
+    # 系统留痕事件（重派/停滞/阻塞）不是执行载体：给前端补上它指向的原事件 seq，
+    # 并把「被重派次数」回填到原事件上，让需求时间线把它们折叠成原事件的一条
+    # 备注，而不是当成一个「没有引擎」的事件平铺展示（用户投诉的误读形态）。
+    _attach_trace_origins(db, db_lock, events)
 
     issue_ids = (_win_ids if _pushdown_ok else list(dict.fromkeys(e["issue_id"] for e in events if e["issue_id"])))
 

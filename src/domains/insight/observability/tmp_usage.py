@@ -25,12 +25,18 @@ observability.__init__ 注册；worker 包无 prometheus_client 时 Gauge 为 no
 """
 import os
 import shutil
-from datetime import datetime, timezone
 
 try:
     from prometheus_client import Gauge
 except Exception:  # pragma: no cover - worker 包路径
     from src.domains.insight.observability import Gauge  # noqa: F401  (no-op 桩)
+
+# 节点序列的时效判定与摘除逻辑收敛在 observability.node_series（单一真源；
+# Issue #5370 第 5 轮 QA CS1-14/CS1-20：与 codearts_tasks 共用，不再各自实现）。
+from src.domains.insight.observability.node_series import (
+    drop_node_series as _drop_node_series_shared,
+    last_seen_stale as _last_seen_stale,
+)
 
 _tmp_ratio_gauge = None
 _janitor_items_gauge = None
@@ -107,53 +113,11 @@ def collect_tmp_usage() -> None:
         return
 
 
-def _node_metric_stale_seconds() -> float:
-    """节点指标时效窗（秒）：``last_seen_at`` 超窗的 host 不再暴露序列。
-
-    QA 第二轮 Optional：采样只过滤 ``status != 'revoked'`` 时，worker 下线/失联后
-    gauge 会保留最后值——一台曾经 92% 的节点会**永久**触发
-    ``GrapeWorkerTmpUsageCritical``（``for: 5m`` 对静态值无效）。默认 1h（worker 心跳
-    间隔的 12~60 倍），``GRAPE_NODE_TMP_STALE_SECONDS`` 可调。
-    """
-    try:
-        v = float(os.environ.get("GRAPE_NODE_TMP_STALE_SECONDS", "3600") or 3600)
-        return v if v > 0 else 3600.0
-    except (TypeError, ValueError):
-        return 3600.0
-
-
-def _last_seen_stale(raw) -> bool:
-    """``last_seen_at`` 是否超出时效窗（解析不出来的值不判过期，保持原行为）。"""
-    try:
-        _s = str(raw or "").strip().replace("Z", "+00:00")
-        if not _s:
-            return False
-        dt = datetime.fromisoformat(_s)
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)
-        age = (datetime.now(timezone.utc) - dt).total_seconds()
-    except Exception:
-        return False
-    return age > _node_metric_stale_seconds()
-
-
 def _drop_node_series(host: str) -> None:
-    """把某 host 的 3 条节点 gauge 序列从 registry 里摘掉（不存在时静默）。
-
-    ``prometheus_client`` 的 labeled child 一旦 ``labels(host=...)`` 就常驻，
-    ``value=0`` 与「序列不存在」在 PromQL 上语义不同（前者会继续参与
-    ``>0.9`` 比较并钉住告警的 ``for: 5m``）。no-op 桩（worker 包）没有
-    ``remove``，故一律吞异常——埋点绝不拖垮 /metrics。
-    """
-    for _gauge in (_node_ratio_gauge, _node_janitor_items_gauge,
-                   _node_janitor_bytes_gauge):
-        _remove = getattr(_gauge, "remove", None)
-        if _remove is None:
-            continue
-        try:
-            _remove(host)
-        except Exception:
-            continue
+    """把某 host 的 3 条节点 gauge 序列摘掉（实现收敛在 observability.node_series）。"""
+    _drop_node_series_shared(
+        (_node_ratio_gauge, _node_janitor_items_gauge, _node_janitor_bytes_gauge),
+        host)
 
 
 def _collect_node_tmp_metrics() -> None:

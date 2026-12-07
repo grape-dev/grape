@@ -1,6 +1,6 @@
 """工作区基线命名语义（Issue #5325）。
 
-`local-*`（如 `local-liufei`）是**本机（设备级）工作区基线哨兵**：它只描述某台
+`local-*`（如 `local-dev-a`）是**本机（设备级）工作区基线哨兵**：它只描述某台
 设备上的本地工作区，天然不等于任何共享 head，不得作为 `expected_baseline` 参与
 SHA / ahead-behind 比对。本模块只放纯命名判定，供运行时（repogit）与 API 读取侧
 （session_store）共用，避免两边各写一份口径漂移。

@@ -215,6 +215,9 @@ CREATE TABLE IF NOT EXISTS agent_runtimes (
     -- 老库由迁移 202611180002 补列；这里让新库建表即带。
     runtime_type VARCHAR(32) NOT NULL DEFAULT 'local',  -- 引擎类型 local/sandbox（与既有 engine_type 并存）
     runtime_info TEXT,                                  -- 云沙箱路由 JSON（template_id 等）；本机引擎为空 → bwrap
+    -- Issue #4814 B：max_concurrent 的派生来源（老库由迁移 202611280006 补列，新库建表即带）
+    max_concurrent_source TEXT DEFAULT '',              -- manual=人工设置 / derived=provider 派生 / ''=历史未标记
+    max_concurrent_base INTEGER DEFAULT 0,              -- 派生前基线（provider 扩容后按 min(base, max_sandboxes) 回弹）
     updated_at TEXT DEFAULT (datetime('now')),
     UNIQUE (credential_id, name, scope, owner_id, host_name)
 )
@@ -353,6 +356,7 @@ CREATE TABLE IF NOT EXISTS agent_tasks (
     engine_uid         VARCHAR(36) DEFAULT NULL,  -- Issue #646: runtime_id 的 uid 引用（孤儿/历史置 NULL）
     engine_name_snapshot TEXT DEFAULT '',         -- Issue #646: 引擎展示名快照（引擎删除后历史可读）
     pool_engine_source TEXT DEFAULT '',           -- pool_engine_ids 来源：scene=用户场景绑定 / auto=自动选择 / directed=engine_config.runtime_id 定向锁定 / scene_missing=场景未在仓内 scene pool 登记（Issue #3790，与 agent_tasks 降级判别、事件 payload 共用，local-claimer 设计 + Issue #2791）
+    pool_explicit     INTEGER DEFAULT 0,          -- Issue #5978：1=pool_engine_ids 是用户显式圈定的引擎实例集合（场景绑定/定向/Chat 指定），0=无约束广播或系统自动选择；broadcast_enabled=0 的引擎仅可认领 explicit=1 的集合任务
     engine_priorities  TEXT DEFAULT '',           -- Issue #3564：实例绑定优先级映射（JSON {"<engine_id>":1..9}，1 最高；空=未配置=旧行为）
     status            TEXT DEFAULT 'queued', -- queued/dispatched/running/pending_self_report/completed/failed/timeout_failed/cancelled（Issue #537 新增 pending_self_report 中间态 + timeout_failed 终态）
     session_retry_count INTEGER DEFAULT 0,   -- Issue #4346：session/new 超时「换引擎重试」专用计数（与 #403 瞬时重试共用的 attempts 解耦，历史 attempts 不再吞掉重试）
@@ -366,7 +370,10 @@ CREATE TABLE IF NOT EXISTS agent_tasks (
     pending_since     TEXT DEFAULT NULL,     -- 进入 pending_self_report 的时刻（Issue #537：主控停机等 worker 自报的超时基准）
     created_at        TEXT DEFAULT (datetime('now')),
     serial_wait_since TEXT DEFAULT NULL,     -- Issue #3635：最近一次进入 queued 的 900s 硬窗口计时基线（占槽/回收/回炉/重派刷新，claim→running 清空；不改写 created_at 的 FIFO/年龄语义）
-    no_session_redispatch_count INTEGER DEFAULT 0  -- Issue #3635：无会话自动重派专用计数（与通用 attempts 解耦）
+    no_session_redispatch_count INTEGER DEFAULT 0,  -- Issue #3635：无会话自动重派专用计数（与通用 attempts 解耦）
+    queue_throttle_streak INTEGER DEFAULT 0,  -- Issue #5400：连续容量预检 throttle 次数（≥3 进入停放退避）
+    queue_parked_until  TEXT DEFAULT NULL,    -- Issue #5400：停放至（容量预检回池退避截止时刻；到期或槽位释放唤醒后清空）
+    queue_long_alerted_at TEXT DEFAULT NULL   -- Issue #5400：长排队（>900s）告警幂等键（每排队轮次最多 1 条）
 )
 """
 
@@ -803,5 +810,22 @@ CREATE TABLE IF NOT EXISTS grape_t_event_agent_logs_backup (
     agent_logs MEDIUMTEXT,
     created_at VARCHAR(64) DEFAULT '',
     PRIMARY KEY (event_seq)
+)
+"""
+
+# Issue #6102：pulls create 携带 auto_close_issues=true 时「合入后自动关闭」登记表。
+# 创建阶段只登记待关闭（status=pending），由 pull_request_merged 事件原子认领并关闭；
+# 防止上游平台（GitCode close_related_issue）在创建阶段即关单而阻断 A2A 交办。
+# status: pending / closing / closed / failed；issue_number 保留平台原生 ident（gitee IK*）。
+_PR_ISSUE_AUTO_CLOSE_DDL = """
+CREATE TABLE IF NOT EXISTS grape_t_pr_issue_auto_close (
+    repo_key     VARCHAR(255) NOT NULL DEFAULT '',
+    pr_number    BIGINT       NOT NULL DEFAULT 0,
+    issue_number VARCHAR(64)  NOT NULL DEFAULT '',
+    status       VARCHAR(16)  NOT NULL DEFAULT 'pending',
+    reason       VARCHAR(64)  NOT NULL DEFAULT '',
+    created_at   VARCHAR(64)  NOT NULL DEFAULT '',
+    updated_at   VARCHAR(64)  NOT NULL DEFAULT '',
+    PRIMARY KEY (repo_key, pr_number, issue_number)
 )
 """

@@ -32,6 +32,15 @@ _PROTECTED = {"enabled", "client_id_enc", "client_secret_enc", "created_at",
               "bot_token_enc", "bot_username", "bot_token_status", "bot_checked_at"}
 # 其中允许"空值播种"的：配置/平台卡只在当前为空时填一次，之后永不覆盖
 _SEEDABLE_PROTECTED = {"bot_token_enc", "bot_username"}
+# F-C（Issue #5302）：webhook 归一化声明位归平台行，卡文件只作默认/首次种子。
+# 这些键**不是**写保护列（管理面可改），但配置导入只在当前为空时播种，
+# 避免「改平台行后被下一次文件导入冲回」= 卡重新变成可写事实源。
+_SEED_ONCE_DEFINITION = frozenset({
+    "webhook_action_map", "webhook_body_paths", "webhook_content_key_paths",
+    "webhook_redact_keys", "webhook_object_family_paths",
+})
+# 以 JSON 文本持久化的卡字段（dict / list / tuple 写库前编码）。
+_JSON_TEXT_COLUMNS = _SEED_ONCE_DEFINITION
 # 用户面默认不展示的平台（2026-11-15 用户裁定：写在初始化代码里，不进平台卡）。
 # 语义：**只在新建平台行/恢复行时**给 enabled=0，之后 DB 权威（管理面开关），
 # 导入永不覆盖既有行——所以既有实例升级不会把运维已经开着的平台静默关掉。
@@ -60,7 +69,14 @@ def _default_enabled(provider: str) -> int:
     return 0 if str(provider) in DEFAULT_HIDDEN_PLATFORMS else 1
 
 
-def _apply_fields(row, fields: dict) -> None:
+def _encode_json_column(key: str, value):
+    """JSON 声明位写表前编码（其余列原样）；空值保持空串。"""
+    if key in _JSON_TEXT_COLUMNS and isinstance(value, (dict, list, tuple)):
+        return json.dumps(value, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+    return value
+
+
+def _apply_fields(row, fields: dict, seed_only: frozenset = frozenset()) -> None:
     cols = _column_names(type(row))
     for key, value in fields.items():
         if key in _PROTECTED:
@@ -68,11 +84,14 @@ def _apply_fields(row, fields: dict) -> None:
             # 之后导入永不覆盖（否则管理面写的 bot 名/凭据会被下次导入清掉）；
             # enabled/created_at 等其余保护列维持硬跳过（0 也是有效状态，不能被配置复位）。
             if key in _SEEDABLE_PROTECTED and not (getattr(row, key, "") or ""):
-                setattr(row, key, value)
+                setattr(row, key, _encode_json_column(key, value))
             continue
         if key not in cols:
             raise ValueError(f"未知配置键 {key!r}（表 {row.__tablename__}, provider={row.provider}）——整条拒绝")
-        setattr(row, key, value)
+        if key in seed_only and (getattr(row, key, "") or ""):
+            # F-C：卡文件只在平台行该键为空时播种；行已有值即平台行为事实源。
+            continue
+        setattr(row, key, _encode_json_column(key, value))
 
 
 def _upsert_config_row(
@@ -93,7 +112,7 @@ def _upsert_config_row(
         row = model(id=uuid7_str(), provider=provider, source=default_source, config_hash=config_hash)
         if "enabled" in getattr(model, "__table__").columns:
             row.enabled = _default_enabled(provider)
-        _apply_fields(row, fields)
+        _apply_fields(row, fields, seed_only=_SEED_ONCE_DEFINITION)
         session.add(row)
         session.flush()
         return "inserted"
@@ -107,13 +126,13 @@ def _upsert_config_row(
         # 运维在管理面开过的平台莫名其妙关掉。
         row.enabled = 1
         row.config_hash = config_hash
-        _apply_fields(row, fields)
+        _apply_fields(row, fields, seed_only=_SEED_ONCE_DEFINITION)
         row.updated_at = now
         session.flush()
         return "restored"
     if (row.config_hash or "") == config_hash:
         return "skipped"
-    _apply_fields(row, fields)
+    _apply_fields(row, fields, seed_only=_SEED_ONCE_DEFINITION)
     row.config_hash = config_hash
     row.updated_at = now
     session.flush()

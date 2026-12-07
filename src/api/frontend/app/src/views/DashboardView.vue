@@ -2751,6 +2751,10 @@ const hostBanner = computed(() => {
   // Issue #4241：三态之一——webhook 注册地址与当前权威地址漂移，托管实际已失效
   if (hs === 'webhook_stale')
     return { error: true, text: t('dv2.host_webhook_stale') + err, btn: t('dv2.host_recheck') }
+  // Issue #5374：库内验签密钥与上游 hook 不一致。这里不拼 host_error——后端 detail 是
+  // 中文原文，英文界面会中西混排；原因文案由 dv2.host_webhook_mismatch 承担。
+  if (hs === 'webhook_mismatch')
+    return { error: true, text: t('dv2.host_webhook_mismatch'), btn: t('dv2.host_recheck') }
   return { error: false, text: t('dv2.host_flow_incomplete') + err, btn: t('dv2.host_recheck') }
 })
 function repairHost() {

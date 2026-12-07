@@ -145,9 +145,18 @@ def pr_update_triggers_subscription(payload: dict) -> bool:
     if not isinstance(payload, dict):
         return False
     _oa = payload.get("object_attributes", {}) or {}
-    return (bool(payload.get("commits"))
+    if (bool(payload.get("commits"))
             or bool(_oa.get("oldrev"))
-            or pr_target_branch_changed(payload))
+            or pr_target_branch_changed(payload)):
+        return True
+    # GitHub pull_request 载荷既无 commits 数组也无 object_attributes.oldrev（只有
+    # pull_request.commits **计数**）：canonical 出口把 synchronize 归一成 update 后，
+    # 上面三条恒假 → 真推新提交也被判「无新提交」而 skip（PR 复审不再触发）。
+    # GitHub 在顶层给 before/after 两个 head SHA：synchronize 时两者不同；labeled /
+    # edited 等纯元数据动作两者相同 → 仍按「无新提交」过滤。
+    _before = str(payload.get("before") or "").strip()
+    _after = str(payload.get("after") or "").strip()
+    return bool(_before and _after and _before != _after)
 
 
 SKILL_RESOLVE_FAILED = "skill_resolve_failed"

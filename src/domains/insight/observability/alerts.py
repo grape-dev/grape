@@ -88,11 +88,28 @@ SEED_RULES: List[Dict[str, Any]] = [
                        "容量类（no_more_resource/quota_exceeded）会先自动退避重试；持续失败说明平台容量不足或模板/凭据配置错误",
     },
     {
+        "name": "sandbox_resource_requeued", "kind": "metric", "level": "user",
+        "metric": "sandbox_resource_requeued",
+        "comparator": "gte", "threshold": 2, "window_sec": SANDBOX_SETUP_WINDOW_SEC, "for_sec": 0,
+        "severity": "warning", "seed_source": "GrapeSandboxResourceRequeued",
+        "description": "近 5 分钟同一仓库沙箱平台限流/资源不足回队 ≥2 次（ProcessKilled/throttled、"
+                       "CubeMaster 130597/no more resource）；任务不判死、不计引擎健康分，"
+                       "持续出现说明平台容量不足，需扩容或排查泄漏沙箱",
+    },
+    {
         "name": "sandbox_setup_retry_exhausted", "kind": "metric", "level": "user",
         "metric": "sandbox_setup_retry_exhausted",
         "comparator": "gt", "threshold": 0, "window_sec": SANDBOX_SETUP_WINDOW_SEC, "for_sec": 0,
         "severity": "critical", "seed_source": "GrapeSandboxSetupRetryExhausted",
         "description": "近 5 分钟有任务云沙箱建箱容量类失败退避重试耗尽（retry_exhausted），需扩容 CubeMaster 配额或排查泄漏沙箱",
+    },
+    {
+        "name": "sandbox_setup_queued_long", "kind": "metric", "level": "user",
+        "metric": "sandbox_setup_queued_long",
+        "comparator": "gte", "threshold": 1, "window_sec": SANDBOX_SETUP_WINDOW_SEC, "for_sec": 0,
+        "severity": "warning", "seed_source": "GrapeSandboxSetupQueuedLong",
+        "description": "近 5 分钟有任务因云沙箱容量不足排队 >900s（只告警不判死，任务留在池中）；"
+                       "持续出现说明 provider 容量缺口或泄漏沙箱，需扩容排查",
     },
     {
         "name": "task_queue_backlog", "kind": "metric", "level": "user", "metric": "task_queued",
@@ -600,6 +617,19 @@ def _repo_metrics() -> Dict[str, Dict[str, float]]:
                                                           + float(_exh or 0))
             except Exception as _e:
                 log.warning(f"obs sandbox setup metrics skipped: {_e}")
+            # ②f Issue #4888：沙箱平台限流/资源不足回队（非引擎失败），按仓库取和。
+            try:
+                _sr_cutoff = _iso(now - timedelta(seconds=SANDBOX_SETUP_WINDOW_SEC))
+                for (repo_key, _reason, _provider, _rq, _thr, _res) in \
+                        _rt_alerts.alerts_sandbox_resource_metrics(_sr_cutoff):
+                    m = out.setdefault(repo_key, {"task_stuck": 0.0, "task_queued": 0.0,
+                                                  "_done": 0.0, "_bad": 0.0,
+                                                  "_mut0_tot": 0.0, "_mut0_bad": 0.0,
+                                                  "_mut1_tot": 0.0, "_mut1_bad": 0.0})
+                    m["sandbox_resource_requeued"] = (
+                        m.get("sandbox_resource_requeued", 0.0) + float(_rq or 0))
+            except Exception as _e:
+                log.warning(f"obs sandbox resource metrics skipped: {_e}")
             # ③ 突变检测的两个相邻窗口（本窗口 / 上一窗口），同样 SQL 侧计数
             for repo_key, status, n0, n1 in _rt_alerts.alerts_task_mutation(mut0_cutoff, mut1_cutoff):
                 m = out.setdefault(repo_key, {"task_stuck": 0.0, "task_queued": 0.0,

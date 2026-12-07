@@ -23,6 +23,16 @@ from dataclasses import dataclass, field
 from src.kernel.config import log
 from src.kernel.repo_key import parse_repo_key  # S85/D60③：provider 派生单一入口
 
+# F-C（Issue #5302）：webhook 归一化声明位的默认值只有一份（card_defaults），
+# canonical 出口与平台卡 Builder 共用，避免两处各自维护而相互漂移。
+from src.domains.runtime.vcs.card_defaults import (  # noqa: E402
+    DEFAULT_BODY_PATHS,
+    DEFAULT_CONTENT_KEY_PATHS,
+    DEFAULT_OBJECT_FAMILY_PATHS,
+    DEFAULT_REDACT_KEYS,
+    NON_EVENT_TYPE_VALUES,
+)
+
 
 _VALID_DIALECTS = ("github", "gitlab")
 _VALID_API_AUTH = {"query_token", "bearer_header", "token_header", "private_token"}
@@ -132,6 +142,13 @@ class PlatformCard:
     capabilities: tuple = ()
     event_map_overrides: dict = field(default_factory=dict)
     fields_overrides: dict = field(default_factory=dict)
+    # D1（Issue #5302）：webhook 归一化声明位——用数据表达平台差异，不新增平台分支。
+    # 动作词表必须落平台卡（不得落 webhook_dialect 族：gitee_v5 被 gitcode/gitee 共用）。
+    webhook_action_map: dict = field(default_factory=dict)       # 平台动作 → canonical 事件类型（支持按事件族嵌套）
+    webhook_body_paths: tuple = ()                              # 正文回显有序回退链（点分路径）
+    webhook_content_key_paths: tuple = ()                       # 内容键有序回退链（点分路径）
+    webhook_redact_keys: tuple = ()                             # 入库前剥离的载荷键（D1 声明位，消费在 C2）
+    webhook_object_family_paths: tuple = ()                     # 对象族判定：命中即被评论对象是 PR
 
     def token_env_name(self) -> str:
         return self.token_env or f"BOT_{self.provider.upper()}_TOKEN"
@@ -421,6 +438,134 @@ def _build_resources(provider: str, raw: dict) -> dict:
     return out
 
 
+# 构建期算一次：此前每校验一个动作词表条目就重建一次集合（F4-23 重复计算）。
+_CANONICAL_EVENT_NAMES: frozenset | None = None
+
+
+def _canonical_event_names() -> frozenset:
+    """D1：webhook_action_map 值域 = canonical 事件类型（拼错/臆造构建期即红）。"""
+    global _CANONICAL_EVENT_NAMES
+    if _CANONICAL_EVENT_NAMES is None:
+        from .event_types import (
+            ALL_ISSUE_EVENTS, ALL_PR_EVENTS,
+            PUSH, TAG_CREATED, RELEASE_CREATED, BUILD_START, BUILD_FAILURE,
+            DEPLOY_START, DEPLOY_FINISH,
+        )
+        # NON_EVENT_TYPE_VALUES（card_defaults.py）= event_types.py 未登记但归一化结果里
+        # 合法出现的占位值（ping/tag_push/unknown），卡文件声明这些值不得被判非法。
+        _CANONICAL_EVENT_NAMES = frozenset(
+            set(ALL_ISSUE_EVENTS) | set(ALL_PR_EVENTS) | {
+                PUSH, TAG_CREATED, RELEASE_CREATED, BUILD_START, BUILD_FAILURE,
+                DEPLOY_START, DEPLOY_FINISH,
+            } | NON_EVENT_TYPE_VALUES)
+    return _CANONICAL_EVENT_NAMES
+
+
+def _validate_webhook_map_value(provider: str, key: str, value) -> None:
+    allowed = _canonical_event_names()
+    if not isinstance(value, str) or not value:
+        raise PlatformCardError(f"{provider}: webhook_action_map[{key!r}] 必须是 canonical 事件类型字符串: {value!r}")
+    if value not in allowed:
+        raise PlatformCardError(
+            f"{provider}: webhook_action_map[{key!r}]={value!r} 不是登记的事件类型 "
+            f"（合法值见 src/domains/runtime/vcs/event_types.py）")
+
+
+def _build_webhook_action_map(provider: str, raw: dict) -> dict:
+    """构建动作词表：flat {verb: event_type} 或按事件族嵌套
+    {family: {verb: event_type}}（family=issue/pull_request/其他 header 别名）。"""
+    value = raw.get("webhook_action_map")
+    if value in (None, {}):
+        return {}
+    if not isinstance(value, dict):
+        raise PlatformCardError(f"{provider}: webhook_action_map 必须是对象: {value!r}")
+    out: dict = {}
+    for key, sub in value.items():
+        if not isinstance(key, str) or not key:
+            raise PlatformCardError(f"{provider}: webhook_action_map 键必须是字符串: {key!r}")
+        if isinstance(sub, dict):
+            _sub = {}
+            for verb, event_type in sub.items():
+                if not isinstance(verb, str) or not verb:
+                    raise PlatformCardError(
+                        f"{provider}: webhook_action_map[{key!r}] 动作键必须是字符串: {verb!r}")
+                _validate_webhook_map_value(provider, f"{key}.{verb}", event_type)
+                _sub[verb.lower()] = event_type
+            out[key] = _sub
+        else:
+            _validate_webhook_map_value(provider, key, sub)
+            out[key] = sub
+    return out
+
+
+_DEFAULT_BODY_PATHS = DEFAULT_BODY_PATHS
+_DEFAULT_CONTENT_KEY_PATHS = DEFAULT_CONTENT_KEY_PATHS
+_DEFAULT_OBJECT_FAMILY_PATHS = DEFAULT_OBJECT_FAMILY_PATHS
+
+
+def _build_webhook_paths(provider: str, raw: dict, key: str, default: tuple) -> tuple:
+    """有序点分路径声明位校验；键缺席时用内置默认（存量行为零变化）。"""
+    value = raw.get(key)
+    if value is None:
+        return default
+    if not isinstance(value, (list, tuple)):
+        raise PlatformCardError(f"{provider}: {key} 必须是字符串数组: {value!r}")
+    out = []
+    for item in value:
+        if not isinstance(item, str) or not item.strip():
+            raise PlatformCardError(f"{provider}: {key} 路径必须是非空字符串: {item!r}")
+        path = item.strip()
+        if any(not seg for seg in path.split(".")):
+            raise PlatformCardError(f"{provider}: {key} 路径含空段: {path!r}")
+        out.append(path)
+    return tuple(out)
+
+
+def _build_webhook_object_family_paths(provider: str, raw: dict) -> tuple:
+    """对象族判定声明位：字符串=路径存在即 PR；对象={path, equals}——值相等才算 PR。"""
+    value = raw.get("webhook_object_family_paths")
+    if value is None:
+        return _DEFAULT_OBJECT_FAMILY_PATHS
+    if not isinstance(value, (list, tuple)):
+        raise PlatformCardError(
+            f"{provider}: webhook_object_family_paths 必须是数组: {value!r}")
+    out = []
+    for item in value:
+        if isinstance(item, str):
+            path = item.strip()
+            if not path or any(not seg for seg in path.split(".")):
+                raise PlatformCardError(
+                    f"{provider}: webhook_object_family_paths 路径非法: {item!r}")
+            out.append(path)
+        elif isinstance(item, dict):
+            path = str(item.get("path") or "").strip()
+            if not path or any(not seg for seg in path.split(".")):
+                raise PlatformCardError(
+                    f"{provider}: webhook_object_family_paths.path 非法: {item!r}")
+            if "equals" not in item:
+                raise PlatformCardError(
+                    f"{provider}: webhook_object_family_paths 对象必须含 equals（可为 null）: {item!r}")
+            out.append({"path": path, "equals": item.get("equals")})
+        else:
+            raise PlatformCardError(
+                f"{provider}: webhook_object_family_paths 项必须是字符串或对象: {item!r}")
+    return tuple(out)
+
+
+def _build_webhook_redact_keys(provider: str, raw: dict) -> tuple:
+    value = raw.get("webhook_redact_keys")
+    if value is None:
+        return ()
+    if not isinstance(value, (list, tuple)):
+        raise PlatformCardError(f"{provider}: webhook_redact_keys 必须是字符串数组: {value!r}")
+    out = []
+    for item in value:
+        if not isinstance(item, str) or not item.strip():
+            raise PlatformCardError(f"{provider}: webhook_redact_keys 键必须是非空字符串: {item!r}")
+        out.append(item.strip())
+    return tuple(out)
+
+
 def _explicit_or_default(raw: dict, key: str, default: str) -> str:
     """F4/D106：显式空串语义——键存在（含 ""）即尊重原值（""=无物理列存储），
     仅键缺席才回退 default（派生列名）。meta 运行时覆盖与 configs/platforms
@@ -590,6 +735,11 @@ def build_platform_card(provider: str, raw: dict) -> PlatformCard:
         capabilities=_build_capabilities(provider, raw, _res_built),
         event_map_overrides=dict(raw.get("event_map") or {}),
         fields_overrides=dict(raw.get("fields") or {}),
+        webhook_action_map=_build_webhook_action_map(provider, raw),
+        webhook_body_paths=_build_webhook_paths(provider, raw, "webhook_body_paths", _DEFAULT_BODY_PATHS),
+        webhook_content_key_paths=_build_webhook_paths(provider, raw, "webhook_content_key_paths", _DEFAULT_CONTENT_KEY_PATHS),
+        webhook_redact_keys=_build_webhook_redact_keys(provider, raw),
+        webhook_object_family_paths=_build_webhook_object_family_paths(provider, raw),
     )
 
 
@@ -656,6 +806,93 @@ _DEFAULT_CARDS_RAW: dict[str, dict] = {
     },
 }
 
+# F-C（Issue #5302）：configs/platforms/*.json 只是「内置默认 + 首次种子」，
+# 目录缺失时仍要能起卡（断言 22）。这里补齐代码内置默认的 webhook 声明位与
+# gitee 卡——卡文件被移走后，已有平台行仍是事实源，但新库/无行时需要默认兜底。
+_DEFAULT_WEBHOOK_DECLARATIONS: dict[str, dict] = {
+    "gitcode": {
+        "webhook_action_map": {
+            "issue": {"open": "issue_opened", "create": "issue_opened",
+                      "close": "issue_closed", "reopen": "issue_reopened",
+                      "update": "issue_updated"},
+            "merge_request": {"merge": "pull_request_merged",
+                              "open": "pull_request_opened",
+                              "update": "pull_request_updated",
+                              "close": "pull_request_closed",
+                              "reopen": "pull_request_opened",
+                              "review": "pull_request_review",
+                              "approve": "pull_request_review"},
+        },
+    },
+    "github": {
+        "webhook_action_map": {
+            "issue": {"opened": "issue_opened", "closed": "issue_closed",
+                      "reopened": "issue_reopened", "edited": "issue_updated",
+                      "assigned": "issue_assigned", "unassigned": "issue_assigned",
+                      "labeled": "issue_labeled", "unlabeled": "issue_labeled"},
+            "pull_request": {"opened": "pull_request_opened",
+                             "reopened": "pull_request_opened",
+                             "edited": "pull_request_updated",
+                             "synchronize": "pull_request_updated",
+                             "merge": "pull_request_merged"},
+        },
+    },
+    "gitlab": {
+        "webhook_action_map": {
+            "issue": {"open": "issue_opened", "close": "issue_closed",
+                      "reopen": "issue_reopened", "update": "issue_updated"},
+            "pull_request": {"merge": "pull_request_merged",
+                             "open": "pull_request_opened",
+                             "update": "pull_request_updated",
+                             "close": "pull_request_closed",
+                             "reopen": "pull_request_opened"},
+        },
+    },
+    "gitee": {
+        "webhook_action_map": {
+            "issue": {"assign": "issue_assigned", "unassign": "issue_assigned",
+                      "label": "issue_labeled", "unlabel": "issue_labeled",
+                      "edit": "issue_updated", "reopen": "issue_reopened"},
+            "merge_request": {"merge": "pull_request_merged"},
+        },
+    },
+}
+# 建卡默认值不得写字面量：统一引用 card_defaults（唯一默认源），否则改一处
+# 另一处会静默分叉（架构守护 PR #2854 A8）。
+_DEFAULT_WEBHOOK_PATHS = {
+    "webhook_body_paths": DEFAULT_BODY_PATHS,
+    "webhook_content_key_paths": DEFAULT_CONTENT_KEY_PATHS,
+    "webhook_redact_keys": DEFAULT_REDACT_KEYS,
+}
+# 对象族声明是「按平台」的卡侧数据（card_defaults 里的 DEFAULT_OBJECT_FAMILY_PATHS 是
+# 通用空默认，不属于同一份清单），因此这张按平台表留在这里，不是重复定义。
+_DEFAULT_OBJECT_FAMILY = {
+    "gitcode": ({"path": "object_attributes.noteable_type", "equals": "MergeRequest"},),
+    "gitlab": ({"path": "object_attributes.noteable_type", "equals": "MergeRequest"},),
+    "github": ("issue.pull_request",),
+    "gitee": ({"path": "object_attributes.noteable_type", "equals": "MergeRequest"},
+              {"path": "noteable_type", "equals": "MergeRequest"}),
+}
+_DEFAULT_CARDS_RAW.setdefault("gitee", {
+    "name": "Gitee", "dialect": "github", "host": "gitee.com",
+    "webhook_dialect": "gitee_v5", "pr_head_filter": "bare_ref",
+    "webhook_path": "/webhook/gitee", "event_header": "X-Gitee-Event",
+    "api_base": "https://gitee.com/api/v5", "api_auth": "query_token",
+    "webhook_verify": "token_compare", "clone_auth": "basic_password",
+    "issue_write_form": "owner_param", "branch_create_form": "form",
+    "create_repo_options": True,
+    "pat_create_url": "https://gitee.com/profile/personal_access_tokens",
+    "brand_color": "#C71D23",
+    "token_storage_field": "", "webhook_token_field": "",
+})
+for _p, _raw in _DEFAULT_CARDS_RAW.items():
+    _raw.setdefault("webhook_action_map",
+                    _DEFAULT_WEBHOOK_DECLARATIONS.get(_p, {}).get("webhook_action_map", {}))
+    for _k, _v in _DEFAULT_WEBHOOK_PATHS.items():
+        _raw.setdefault(_k, _v)
+    _raw.setdefault("webhook_object_family_paths", _DEFAULT_OBJECT_FAMILY.get(_p, []))
+del _p, _raw
+
 _CACHE: dict[str, PlatformCard] = {}
 _cache_lock = threading.Lock()
 _cache_ts: float = 0.0
@@ -719,6 +956,7 @@ def _builtin_raws_from_dir(dir_path: str) -> "dict[str, dict]":
 
 _TABLE_SKIP = {"id", "provider", "source", "config_hash", "created_at", "updated_at", "enabled"}
 # 契约列**镜像**（与 mgmt.public._PLATFORM_CARD_COLUMNS 同序，凭据列不出域）。
+# F-C（Issue #5302）：webhook_* 五个声明位归平台行（卡文件只作默认/首次种子）。
 # Issue #3632 起运行时不再用本清单做投影——列白名单只由 mgmt 契约/owner 原语
 # 提供（避免第二份投影漂移）；此常量只作为静态锚点，供
 # tests/runtime/test_platform_config_keys_accepted.py 校验两侧清单不漂移。
@@ -731,6 +969,8 @@ _PLATFORM_CARD_COLUMNS = (
     "pat_create_url", "token_storage_field", "webhook_token_field", "bot_username",
     "bot_token_status", "bot_checked_at", "owner_fallback", "download_base",
     "user_images_base", "brand_color", "ca_bundle",
+    "webhook_action_map", "webhook_body_paths", "webhook_content_key_paths",
+    "webhook_redact_keys", "webhook_object_family_paths",
 )
 # 2026-11-14：凭据能力表已删除；这些字段只在平台卡文件里声明（见 configs/platforms/*.json）
 

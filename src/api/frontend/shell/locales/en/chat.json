@@ -75,6 +75,8 @@
   "engine_skill_title": "Model & Skill",
   "engine_skill_desc": "Configure Chat Agent execution engine and skill",
   "engine_label": "Engine",
+  "no_engines": "No engines available: register a worker engine on the Workers page first",
+  "engines_load_failed": "Failed to load the engine list, please retry",
   "engine_config_tip": "Engine Settings",
   "skill_config_tip": "Skill Settings",
   "placeholder": "Ask me anything...",
@@ -242,5 +244,9 @@
     "status_offline": "Offline",
     "status_recently_lost": "Lost connection",
     "status_about_to_gc": "Lost (due for GC)"
+  },
+  "engine_fail_reason": {
+    "query_failed": "Engine query failed",
+    "runtime_domain_unavailable": "Engine service unavailable"
   }
 }

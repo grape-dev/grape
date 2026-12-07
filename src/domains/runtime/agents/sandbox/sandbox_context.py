@@ -42,6 +42,7 @@ class SandboxContext:
     repo_url: str = ""        # 仓库 clone URL（从 env_extra 提取）
     bot_token: str = ""       # git clone 凭据（BOT_<PROVIDER>_TOKEN）
     clone_username: str = ""  # clone 用户名（basic_password 平台按令牌解析出的账号 login）
+    clone_identity_error: str = ""  # 用户名派生失败原因（非空=不可克隆，调用方须显式失败）
     work_branch: str = ""     # 工作分支（GRAPE_WORK_BRANCH）
 
 
@@ -99,6 +100,7 @@ def build_context(task: dict) -> SandboxContext:
     # 仓会被当成 gitcode 仓去 clone；派生失败留空，由调用方按"无仓库"处理。
     repo_url = ""
     clone_username = ""
+    clone_identity_error = ""
     if repo_full_name:
         try:
             from src.domains.runtime.vcs.clone_endpoint import clone_url as _clone_url
@@ -106,16 +108,25 @@ def build_context(task: dict) -> SandboxContext:
             repo_url = _clone_url(repo_full_name)
         except Exception as e:
             log.warning(f"build_context: clone endpoint resolve failed ({repo_full_name}): {e}")
-        # 用户名：basic_password 平台（gitee）必须是令牌所属账号 login。
-        # 过去 ctx 只有 repo_url/bot_token，云沙箱侧只能回退 "bot" 这种占位名。
+        # 用户名：basic_password 平台（gitee）必须是令牌所属账号 login（Issue #6100）。
+        # 派生失败显式标记不可克隆，由调用方（cloud_worker）在建箱前失败，
+        # 不再回退卡 bot_username / owner。
         try:
+            from src.domains.runtime.vcs.clone_endpoint import (
+                CloneEndpointError as _CloneEndpointError,
+            )
             from src.domains.runtime.vcs.clone_identity import username_for_token as _user_for_token
 
             clone_username, _cu_src = _user_for_token(
                 (repo_full_name.split(":", 1)[0] if ":" in repo_full_name else "gitcode"),
                 bot_token, repo_full_name)
             log.debug(f"build_context: clone username source={_cu_src}")
+        except _CloneEndpointError as e:
+            clone_identity_error = str(e)
+            log.error(f"build_context: clone username unresolved ({repo_full_name}): "
+                      f"code={getattr(e, 'code', '') or '-'} err={e}")
         except Exception as e:
+            clone_identity_error = str(e)
             log.warning(f"build_context: clone username resolve failed ({repo_full_name}): {e}")
 
     return SandboxContext(
@@ -137,5 +148,6 @@ def build_context(task: dict) -> SandboxContext:
         repo_url=repo_url,
         bot_token=bot_token,
         clone_username=clone_username,
+        clone_identity_error=clone_identity_error,
         work_branch=work_branch,
     )

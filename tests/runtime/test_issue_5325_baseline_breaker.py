@@ -20,7 +20,7 @@ NUM = "5325"
 PATH = "/tmp/grape-workspaces/issue-5325/coding"
 BASELINE_TEXT = (
     "workspace baseline mismatch: issue=#5325 "
-    f"path={PATH} expected_baseline=local-liufei "
+    f"path={PATH} expected_baseline=local-dev-a "
     "actual_head=feat/issue-5325@abc123 ahead=1 behind=2 "
     "reason=diverged_unaligned"
 )

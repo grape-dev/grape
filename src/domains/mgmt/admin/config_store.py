@@ -657,6 +657,44 @@ def _global_bot_token_swap_wrapper(provider: str, old_token: str, new_token: str
     except Exception as e:
         log.warning(f"global_bot_token_swap: failed for {provider}: {e}")
 
+class WebhookDialectUnresolved(RuntimeError):
+    """平台 webhook 方言无法解析（CS3-08 fail-closed）。
+
+    换发流程必须先知道该平台是 owner 模式（`github_web`，验签密钥恒为平台随机值）
+    还是 path A（hook 密码=bot token）才能决定写什么 secret。判不出来时**不得**
+    回落 `new_token`：对 `github_web` 那等于把 OAuth/bot token 重新当验签密钥写进
+    上游与 rc，正是 Issue #5374 要消除的 token-as-secret 形态，而且库内 secret
+    与新 hook 不一致会继续全量 403。
+    """
+
+
+def _swap_webhook_secret(provider: str, new_token: str) -> tuple[bool, str]:
+    """全局换发时该平台重建 hook 用的密钥（Issue #5374 复审）。
+
+    owner 模式（`github_web`）的验签密钥恒为平台随机密钥，换发 token 只用于鉴权
+    建/删 hook；其余平台沿用「hook 密码=bot token」的 path A 语义。返回
+    ``(is_owner_dialect, secret)``，secret 会同时落 `managed_repos.webhook_secret`
+    （GitHub）与 rc 的 ``webhook`` 行。
+
+    Raises:
+        WebhookDialectUnresolved: 平台卡/方言解析失败——fail-closed（CS3-08）。
+            调用方必须跳过该 provider 的整条换发（此时尚未删/建 hook、未写库），
+            绝不把 token 当 secret 写出去。
+    """
+    try:
+        from src.domains.mgmt.user.repo_manager import (
+            get_hosting_provider_config,
+            new_webhook_secret,
+        )
+        owner = str((get_hosting_provider_config(provider) or {}).get("webhook_dialect")
+                    or "") == "github_web"
+    except Exception as e:  # noqa: BLE001 - 判不出来就停手，见 docstring
+        raise WebhookDialectUnresolved(f"{provider}: {e}") from e
+    if owner:
+        return True, new_webhook_secret()
+    return False, new_token
+
+
 def global_bot_token_swap(provider: str, old_token: str, new_token: str):
     """R21.1.2: 全局 bot token 更换流程（有→有换账号）。
 
@@ -747,6 +785,30 @@ def global_bot_token_swap(provider: str, old_token: str, new_token: str):
     from src.domains.mgmt.user.db import _rebuild_webhook_url_for_provider
     _wh_url = _rebuild_webhook_url_for_provider(_wh_url, provider)
 
+    # Issue #5374 复审：GitHub（owner 模式）验签密钥恒为平台随机密钥，换发 token 重建
+    # hook 时绝不能把新 token 当 secret 写进上游（旧行为 → 库内 secret 与上游错位、
+    # 切读后全量 403）。这里按方言决定 secret 取值，并在写库阶段一并落 secret。
+    # CS3-08：方言判不出来就整条换发停手——此处尚未删/建任何 hook、未写库，
+    # 直接 return 即零副作用；回落 token 当 secret 会在 github_web 上重造该缺陷。
+    try:
+        _owner_webhook_dialect, _swap_secret = _swap_webhook_secret(provider, new_token)
+    except WebhookDialectUnresolved as _de:
+        log.error("global_bot_token_swap: resolve webhook dialect failed "
+                  f"({provider}): {_de}; swap aborted, no hook or secret touched")
+        return
+
+    # C3（架构守护 F1 / 双轨第 9 轮）：全局换发是本单新增的「删 hook + 建 hook +
+    # 改写 webhook_secret」路径，必须留痕，否则「哪个仓的 hook 何时被谁替换、密钥
+    # 何时被改写」事后不可归因。detail 只记结构，不记密钥值。
+    def _audit_swap(_repo_key: str, _hook_id, _action: str, _reason: str) -> None:
+        try:
+            from src.domains.mgmt.user.repo_manager import audit_webhook_write as _aww
+            _aww("webhook.rebuild", {"repo_key": _repo_key, "provider": provider,
+                                     "hook_id": int(_hook_id or 0),
+                                     "action": _action, "reason": _reason})
+        except Exception as _ae:  # noqa: BLE001 - 审计失败不阻断换发
+            log.warning(f"global_bot_token_swap: audit failed ({_repo_key}): {_ae}")
+
     # 遍历每个仓库执行步骤 4-6
     for repo_info in repos:
         repo_key = repo_info["repo_key"]
@@ -772,22 +834,37 @@ def global_bot_token_swap(provider: str, old_token: str, new_token: str):
                 _vcs.remove_webhook(new_token, owner, repo_name, str(_old_hook_id))
             except Exception as e:
                 log.warning(f"global_bot_token_swap: remove old webhook failed for {repo_key}: {e}")
+                _audit_swap(repo_key, _old_hook_id, "error", "remove_failed")
                 continue  # 删旧失败 → 不建新，保留旧状态
 
+        _wh_secret_value = _swap_secret
+        # Issue #5374 C1：落库为信封密文；写到上游 hook 的仍是明文（两处不可混用）
+        from src.domains.mgmt.user.db import _encode_webhook_secret as _enc_ws
+        _wh_secret_db = _enc_ws(_wh_secret_value)
         try:
-            _new_hook_id = _vcs.setup_webhook(new_token, owner, repo_name, _wh_url, webhook_secret=new_token)
+            _new_hook_id = _vcs.setup_webhook(new_token, owner, repo_name, _wh_url,
+                                              webhook_secret=_wh_secret_value)
         except Exception as e:
             log.warning(f"global_bot_token_swap: setup new webhook failed for {repo_key}: {e}")
+            _audit_swap(repo_key, _old_hook_id, "error", "setup_failed")
             continue  # 建新失败 → 不写 DB，保留旧状态
 
         # 步骤 6: 写 DB
         try:
             with db_lock:
                 c = db.cursor()
-                c.execute(
-                    "UPDATE managed_repos SET webhook_id=?, bot_username=? WHERE repo_key=?",
-                    (str(_new_hook_id), new_bot_username, repo_key),
-                )
+                if _owner_webhook_dialect:
+                    # owner 模式：同步落随机密钥（否则上游新 secret、库内旧值 → 403）
+                    c.execute(
+                        "UPDATE managed_repos SET webhook_id=?, bot_username=?, "
+                        "webhook_secret=? WHERE repo_key=?",
+                        (str(_new_hook_id), new_bot_username, _wh_secret_db, repo_key),
+                    )
+                else:
+                    c.execute(
+                        "UPDATE managed_repos SET webhook_id=?, bot_username=? WHERE repo_key=?",
+                        (str(_new_hook_id), new_bot_username, repo_key),
+                    )
                 # S82/D58：凭据单写 rc（managed_repos 列已冻结）
                 # N3：value 通道加密
                 # D99：cred_type 归一 {'bot','webhook'}；两步法 UPDATE→INSERT
@@ -806,7 +883,9 @@ def global_bot_token_swap(provider: str, old_token: str, new_token: str):
                     _gb_done = False
                     if _rt_gb is not None:
                         _rt_gb_ok = _rt_gb
-                        _gb_val = _enc_rs(new_token)
+                        _gb_val = _enc_rs(
+                            _wh_secret_value if (_owner_webhook_dialect and _ct == "webhook")
+                            else new_token)
                         _gb_done = _xw_gb.submit_if_lib(
                             _rt_gb_ok, "runtime", "repo_credential_upsert",
                             f"repo-cred:{repo_key}:{_ct}",
@@ -827,7 +906,12 @@ def global_bot_token_swap(provider: str, old_token: str, new_token: str):
                 db.commit()
         except Exception as e:
             log.warning(f"global_bot_token_swap: DB update failed for {repo_key}: {e}")
+            _audit_swap(repo_key, _new_hook_id, "error", "db_update_failed")
             continue
+        # 写库成功后落一行：hook 已替换（旧 id → 新 id），密钥是否随之改写由 reason 表达
+        _audit_swap(repo_key, _new_hook_id,
+                     "rebuild" if _old_hook_id else "create",
+                     "replaced" if _old_hook_id else "created")
 
         # 步骤 7: best-effort 移除旧 bot
         if old_bot_username and old_bot_username != new_bot_username:

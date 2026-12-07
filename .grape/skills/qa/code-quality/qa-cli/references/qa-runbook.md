@@ -8,6 +8,27 @@
 
 ---
 
+## QA 复审技能分流（Issue #6104，先于分析）
+
+派发侧已按被审对象类型分流绑定技能；QA 侧按同一判据确认本轮走查表，避免检查清单
+与门禁预设不匹配：
+
+| 判据 | 技能类目标 | 非技能类目标 |
+|------|-----------|-------------|
+| Spec `platform_skill`（主键） | `true` | `false` |
+| 产物类型（声明缺失时兜底） | 含 `SKILL.md` / `skills\|.grape/skills` 配套文件 | 纯文档 / 普通代码，无 skill 产物 |
+| 绑定技能 | `grape-skill-validator`（A–S + `scripts/run-checks.sh`） | 通用 PR-review（`qa`），走 PR diff 审查清单 |
+| 门禁 | Step 3.5 `scripts/run-checks.sh` | 无脚本时跳过脚本门禁，记录等效机器验证口径 |
+
+- 事件 payload 的 `qa_skill_route`（target/reason/configured_skill/bound_skill/routed）
+  是派发侧的分流留痕，可直接核对本轮目标类型。
+- 非技能类目标误绑 `grape-skill-validator` 时，按 validator-runbook Step 3.5 降级分支
+  自愈：跳过不存在的 `scripts/run-checks.sh`，改 PR diff 审查，并在结论记录等效验证
+  口径（Markdown 链接检查 / lint / 构建 / 相关测试）。
+- `platform_skill` 缺失且无 diff 文件清单 → 保持原绑定，不现场猜测。
+
+---
+
 ## 分析（每次执行先分析，必须按 0→1→2→3 顺序；上一步未完成不得进入下一步）
 
 ### Step A0 · A2A 触发识别
