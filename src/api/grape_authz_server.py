@@ -15,13 +15,15 @@ from src.api.version_check import ensure_python_version
 ensure_python_version()
 
 from src.api.contract_versioning import CONTRACT_VERSION
-from src.domains.authz import db
+from src.domains.authz import db, service
 from src.domains.authz.routes import router
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     db.init()
+    # 首启最小种子（能力目录 + 系统包）；生产以 registry/sync 覆盖
+    service.seed_min()
     yield
     db.reset()
 

@@ -1,0 +1,137 @@
+"""authz 判定内核 · 模型 v2 的 14 条口径。"""
+
+import pytest
+
+
+@pytest.fixture()
+def svc(tmp_path, monkeypatch):
+    monkeypatch.setenv("GRAPE_AUTHZ_DB", str(tmp_path / "authz.sqlite"))
+    from src.domains.authz import db, service
+
+    db.reset()
+    db.init()
+    service.seed_min()
+    service.create_bundle("org-member", selector={"actions": ["org.member.read"]}, is_system=True)
+    service.create_bundle("org-owner", selector={"actions": ["org.*"]}, is_system=True)
+    service.create_bundle("platform-admin", selector={"actions": ["platform.*"]}, is_system=True)
+    service.upsert_subject("grape:1", "human")
+    service.upsert_subject("grape:2", "human")
+    service.upsert_subject("key:1", "service")
+    service.upsert_subject("agent:1", "agent")
+    service.grant("grape:1", "org-member", "org:acme")
+    service.grant("grape:2", "org-member", "org:acme")
+    service.grant("grape:1", "repo-writer", "org:acme/repo:A")
+    yield service
+    db.reset()
+
+
+def _cred(**kw):
+    base = {"kind": "jwt", "tier": "write"}
+    base.update(kw)
+    return base
+
+
+def test_writer_can_read_and_push(svc):
+    assert svc.decide({"subject": "grape:1", "capability": "repo.code.read",
+                       "scope": "org:acme/repo:A", "credential": _cred()})["allow"]
+    assert svc.decide({"subject": "grape:1", "capability": "repo.code.push",
+                       "scope": "org:acme/repo:A", "credential": _cred()})["allow"]
+
+
+def test_writer_cannot_delete(svc):
+    res = svc.decide({"subject": "grape:1", "capability": "repo.code.delete",
+                      "scope": "org:acme/repo:A", "credential": _cred()})
+    assert res["allow"] is False
+    assert res["reason"] == "TIER_INSUFFICIENT"
+
+
+def test_deny_wins_over_allow(svc):
+    svc.add_deny("org:acme/repo:A", "repo.code.push")
+    res = svc.decide({"subject": "grape:1", "capability": "repo.code.push",
+                      "scope": "org:acme/repo:A", "credential": _cred()})
+    assert res["allow"] is False
+    assert res["reason"] == "EXPLICIT_DENY"
+
+
+def test_credential_scope_whitelist(svc):
+    res = svc.decide({"subject": "grape:1", "capability": "repo.code.read",
+                      "scope": "org:acme/repo:A",
+                      "credential": _cred(scopes=["org:acme/repo:B"])})
+    assert res["allow"] is False
+    assert res["reason"] == "SCOPE_OUT_OF_CREDENTIAL"
+
+
+def test_readonly_credential_cannot_push(svc):
+    res = svc.decide({"subject": "grape:1", "capability": "repo.code.push",
+                      "scope": "org:acme/repo:A", "credential": _cred(tier="read")})
+    assert res["allow"] is False
+    assert res["reason"] == "CREDENTIAL_NARROWED"
+
+
+def test_org_default_all_gives_read_only(svc):
+    svc.set_org_default("acme", "all")
+    assert svc.decide({"subject": "grape:2", "capability": "repo.code.read",
+                       "scope": "org:acme/repo:A", "credential": _cred()})["allow"]
+    push = svc.decide({"subject": "grape:2", "capability": "repo.code.push",
+                       "scope": "org:acme/repo:A", "credential": _cred()})
+    assert push["allow"] is False
+
+
+def test_org_default_none_denies(svc):
+    svc.set_org_default("acme", "none")
+    res = svc.decide({"subject": "grape:2", "capability": "repo.code.read",
+                      "scope": "org:acme/repo:A", "credential": _cred()})
+    assert res["allow"] is False
+    assert res["reason"] == "ORG_DEFAULT_NONE"
+
+
+def test_service_does_not_eat_org_default(svc):
+    svc.grant("key:1", "org-member", "org:acme")
+    svc.set_org_default("acme", "all")
+    res = svc.decide({"subject": "key:1", "capability": "repo.code.read",
+                      "scope": "org:acme/repo:A", "credential": _cred(kind="key")})
+    assert res["allow"] is False
+
+
+def test_platform_scope(svc):
+    svc.grant("grape:1", "platform-admin", "platform")
+    res = svc.decide({"subject": "grape:1", "capability": "platform.config.write",
+                      "scope": "platform", "credential": _cred()})
+    assert res["allow"] is True
+
+
+def test_self_scope_only_self(svc):
+    ok = svc.decide({"subject": "grape:1", "capability": "self.credential.read",
+                     "scope": "self", "credential": _cred()})
+    assert ok["allow"] is True
+    bad = svc.decide({"subject": "grape:1", "actor": "grape:2",
+                      "capability": "self.credential.read", "scope": "self",
+                      "credential": _cred()})
+    assert bad["reason"] == "SELF_SCOPE_DENIED"
+
+
+def test_agent_requires_actor(svc):
+    res = svc.decide({"subject": "agent:1", "capability": "repo.code.read",
+                      "scope": "org:acme/repo:A", "credential": _cred(kind="session")})
+    assert res["reason"] == "ACTOR_MISSING"
+
+
+def test_agent_inherits_actor_caps(svc):
+    ok = svc.decide({"subject": "agent:1", "actor": "grape:1",
+                     "capability": "repo.code.push", "scope": "org:acme/repo:A",
+                     "credential": _cred(kind="session")})
+    assert ok["allow"] is True
+
+
+def test_credential_kind_required(svc):
+    svc.grant("grape:1", "org-owner", "org:acme")
+    res = svc.decide({"subject": "grape:1", "capability": "org.settings.delete",
+                      "scope": "org:acme", "credential": _cred(kind="key")})
+    assert res["allow"] is False
+    assert res["reason"] == "CREDENTIAL_KIND_NOT_ALLOWED"
+
+
+def test_credential_deny_tier(svc):
+    res = svc.decide({"subject": "grape:1", "capability": "repo.code.read",
+                      "scope": "org:acme/repo:A", "credential": _cred(tier="deny")})
+    assert res["reason"] == "CREDENTIAL_NARROWED"

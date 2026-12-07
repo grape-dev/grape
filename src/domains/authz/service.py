@@ -1,0 +1,597 @@
+"""authz 域 · 判定内核（模型 v2：授予 → deny → 三轴收窄 → 结论）。
+
+对应 `permission-model-v2.md`：
+- 授予 = 绑定并集 ∪ 组织默认档 ∪ 系统授予；
+- deny 五域全覆盖，先于收窄；
+- 收窄三轴：范围 → 档位（mutating）→ 凭据类型（requires_credential）；
+- 有效结果 = allow / deny + reason + matched；
+- auth 不持有时间维度（凭据过期、任务终态归认证侧）。
+
+本模块只做数据与判定，不做 HTTP（见 routes.py）。
+"""
+
+from __future__ import annotations
+
+import fnmatch
+import json
+import uuid
+from typing import Any
+
+from src.domains.authz import db
+
+# 五域闭集
+SCOPE_DOMAINS = ("platform", "org", "repo", "self", "global")
+
+# reason 码（与模型文档保持一致）
+ALLOW = "ALLOW"
+UNKNOWN_CAPABILITY = "UNKNOWN_CAPABILITY"
+CAPABILITY_RETIRED = "CAPABILITY_RETIRED"
+SCOPE_INVALID = "SCOPE_INVALID"
+NOT_MEMBER = "NOT_MEMBER"
+SELF_SCOPE_DENIED = "SELF_SCOPE_DENIED"
+EXPLICIT_DENY = "EXPLICIT_DENY"
+REPO_BLOCKED = "REPO_BLOCKED"
+ORG_DEFAULT_NONE = "ORG_DEFAULT_NONE"
+TIER_INSUFFICIENT = "TIER_INSUFFICIENT"
+CREDENTIAL_NARROWED = "CREDENTIAL_NARROWED"
+SCOPE_OUT_OF_CREDENTIAL = "SCOPE_OUT_OF_CREDENTIAL"
+CREDENTIAL_KIND_NOT_ALLOWED = "CREDENTIAL_KIND_NOT_ALLOWED"
+ACTOR_MISSING = "ACTOR_MISSING"
+SUBJECT_DISABLED = "SUBJECT_DISABLED"
+
+
+def now() -> float:
+    import time
+
+    return time.time()
+
+
+def _new_id() -> str:
+    return str(uuid.uuid4())
+
+
+def _json_list(raw: Any) -> list[str]:
+    if not raw:
+        return []
+    try:
+        value = json.loads(raw) if isinstance(raw, str) else raw
+    except Exception:  # noqa: BLE001
+        return []
+    return [str(x) for x in value] if isinstance(value, list) else []
+
+
+def _parse_scope(scope_ref: str) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for seg in (scope_ref or "").split("/"):
+        if ":" in seg:
+            k, v = seg.split(":", 1)
+            out[k] = v
+    return out
+
+
+def scope_domain(scope_ref: str) -> str:
+    if scope_ref == "platform":
+        return "platform"
+    if scope_ref == "global":
+        return "global"
+    if scope_ref == "self":
+        return "self"
+    parts = _parse_scope(scope_ref)
+    if parts.get("org") and parts.get("repo"):
+        return "repo"
+    if parts.get("org"):
+        return "org"
+    return ""
+
+
+# ------------------------------------------------------------------ 读取
+
+def get_subject(ref: str) -> dict | None:
+    if not ref:
+        return None
+    row = db.conn().execute("SELECT * FROM grape_t_auth_subject WHERE id=?", (ref,)).fetchone()
+    if row:
+        return dict(row)
+    row = db.conn().execute(
+        "SELECT * FROM grape_t_auth_subject WHERE external_ref=?", (ref,)
+    ).fetchone()
+    return dict(row) if row else None
+
+
+def get_capability(code: str) -> dict | None:
+    row = db.conn().execute("SELECT * FROM grape_t_auth_capability WHERE code=?", (code,)).fetchone()
+    return dict(row) if row else None
+
+
+def get_bundle(code: str, org_id: str = "") -> dict | None:
+    row = db.conn().execute(
+        "SELECT * FROM grape_t_auth_bundle WHERE code=? AND org_id=?", (code, org_id)
+    ).fetchone()
+    return dict(row) if row else None
+
+
+def binding_version() -> int:
+    row = db.conn().execute("SELECT v FROM grape_t_auth_meta WHERE k='binding_version'").fetchone()
+    return int(row["v"]) if row else 1
+
+
+def _bump() -> None:
+    c = db.conn()
+    cur = c.execute("SELECT v FROM grape_t_auth_meta WHERE k='binding_version'").fetchone()
+    if cur:
+        c.execute("UPDATE grape_t_auth_meta SET v=? WHERE k='binding_version'", (str(int(cur["v"]) + 1),))
+    else:
+        c.execute("INSERT INTO grape_t_auth_meta(k,v) VALUES('binding_version','1')")
+    c.commit()
+
+
+# ------------------------------------------------------------------ 写入
+
+def upsert_subject(external_ref: str, kind: str = "human", accountable: str = "",
+                   origin: str = "system") -> str:
+    c = db.conn()
+    row = c.execute("SELECT id FROM grape_t_auth_subject WHERE external_ref=?", (external_ref,)).fetchone()
+    if row:
+        return row["id"]
+    sid = _new_id()
+    c.execute(
+        "INSERT INTO grape_t_auth_subject(id,kind,external_ref,status,accountable,origin)"
+        " VALUES(?,?,?,'active',?,?)",
+        (sid, kind, external_ref, accountable, origin),
+    )
+    c.commit()
+    return sid
+
+
+def create_bundle(code: str, org_id: str = "", selector: dict | None = None,
+                  caps: list[str] | None = None, is_system: bool = False) -> dict:
+    c = db.conn()
+    row = c.execute(
+        "SELECT id FROM grape_t_auth_bundle WHERE code=? AND org_id=?", (code, org_id)
+    ).fetchone()
+    if row:
+        return {"id": row["id"], "idempotent": True}
+    if selector is not None:
+        _validate_selector(selector)
+    bid = _new_id()
+    c.execute(
+        "INSERT INTO grape_t_auth_bundle(id,code,selector,version,is_system,org_id)"
+        " VALUES(?,?,?,1,?,?)",
+        (bid, code, json.dumps(selector, ensure_ascii=False) if selector else None,
+         1 if is_system else 0, org_id),
+    )
+    for cap in sorted(set(caps or [])):
+        if not get_capability(cap):
+            raise ValueError(f"UNKNOWN_CAPABILITY: {cap}")
+        c.execute(
+            "INSERT INTO grape_t_auth_bundle_capability(bundle_id,capability_code) VALUES(?,?)",
+            (bid, cap),
+        )
+    c.commit()
+    return {"id": bid, "idempotent": False, "version": 1}
+
+
+def _validate_selector(selector: dict) -> None:
+    if not isinstance(selector, dict):
+        raise ValueError("SELECTOR_INVALID")
+    if not (selector.get("actions") or selector.get("capabilities")):
+        raise ValueError("SELECTOR_EMPTY")
+    if selector.get("mutating") not in (None, 0, 1):
+        raise ValueError("SELECTOR_MUTATING_INVALID")
+
+
+def expand_selector(selector: dict) -> set[str]:
+    rows = db.conn().execute(
+        "SELECT code, mutating, lifecycle FROM grape_t_auth_capability"
+    ).fetchall()
+    explicit = selector.get("capabilities")
+    if explicit is not None:
+        out = {str(x) for x in explicit if str(x)}
+    else:
+        pats = [str(x) for x in (selector.get("actions") or [])]
+        out = {
+            r["code"]
+            for r in rows
+            if (r["lifecycle"] or "active") == "active"
+            and any(fnmatch.fnmatchcase(r["code"], p) for p in pats)
+        }
+    if selector.get("mutating") is not None:
+        keep = {r["code"] for r in rows if int(r["mutating"]) == int(selector["mutating"])}
+        out &= keep
+    excludes = [str(x) for x in (selector.get("exclude") or [])]
+    if excludes:
+        out = {code for code in out if not any(fnmatch.fnmatchcase(code, p) for p in excludes)}
+    return out
+
+
+def bundle_caps(bundle: dict) -> set[str]:
+    sel = bundle.get("selector")
+    if sel:
+        return expand_selector(json.loads(sel))
+    rows = db.conn().execute(
+        "SELECT capability_code FROM grape_t_auth_bundle_capability WHERE bundle_id=?",
+        (bundle["id"],),
+    ).fetchall()
+    return {r["capability_code"] for r in rows}
+
+
+def grant(subject_ref: str, bundle_code: str, scope_ref: str, *,
+          exclusions: list[str] | None = None, granted_by: str = "system",
+          org_id: str = "", valid_until: float | None = None) -> dict:
+    """授包：主体 × 包 × scope + 减项；同三元组仅一条 active（幂等）。"""
+    subject = get_subject(subject_ref)
+    if not subject:
+        raise ValueError(f"UNKNOWN_SUBJECT: {subject_ref}")
+    bundle = get_bundle(bundle_code, org_id)
+    if not bundle:
+        raise ValueError(f"UNKNOWN_BUNDLE: {bundle_code}")
+    if scope_ref.startswith("self"):
+        raise ValueError("SCOPE_INVALID: self 域不接受绑定")
+    domain = scope_domain(scope_ref)
+    if domain not in ("platform", "org", "repo", "global"):
+        raise ValueError(f"SCOPE_INVALID: {scope_ref}")
+
+    caps = bundle_caps(bundle)
+    for code in caps:
+        cap = get_capability(code)
+        if not cap or cap["domain"] != domain:
+            raise ValueError(f"CAPABILITY_DOMAIN_MISMATCH: {code} != {domain}")
+
+    excl = sorted({str(x) for x in (exclusions or []) if str(x)})
+    bad = [x for x in excl if x not in caps]
+    if bad:
+        raise ValueError(f"EXCLUSION_NOT_IN_BUNDLE: {','.join(bad[:5])}")
+
+    c = db.conn()
+    cur = c.execute(
+        "SELECT id, exclusions FROM grape_t_auth_binding"
+        " WHERE subject_id=? AND bundle_id=? AND scope_ref=? AND status='active'",
+        (subject["id"], bundle["id"], scope_ref),
+    ).fetchone()
+    if cur:
+        if _json_list(cur["exclusions"]) != excl:
+            snapshot = sorted(caps - set(excl))
+            c.execute(
+                "UPDATE grape_t_auth_binding SET exclusions=?, caps_snapshot=?, template_version=?"
+                " WHERE id=?",
+                (json.dumps(excl, ensure_ascii=False),
+                 json.dumps(snapshot, ensure_ascii=False),
+                 int(bundle["version"]), cur["id"]),
+            )
+            _bump()
+        return {"id": cur["id"], "idempotent": True}
+
+    snapshot = sorted(caps - set(excl))
+    bid = _new_id()
+    c.execute(
+        "INSERT INTO grape_t_auth_binding(id,subject_id,bundle_id,scope_ref,exclusions,"
+        " template_version,caps_snapshot,granted_by,status,valid_from,valid_until,active_flag)"
+        " VALUES(?,?,?,?,?,?,?,?,'active',?,?,1)",
+        (bid, subject["id"], bundle["id"], scope_ref,
+         json.dumps(excl, ensure_ascii=False), int(bundle["version"]),
+         json.dumps(snapshot, ensure_ascii=False), granted_by, now(), valid_until),
+    )
+    _bump()
+    return {"id": bid, "idempotent": False, "template_version": int(bundle["version"])}
+
+
+def revoke(subject_ref: str, bundle_code: str, scope_ref: str, *, org_id: str = "") -> dict:
+    subject = get_subject(subject_ref)
+    bundle = get_bundle(bundle_code, org_id)
+    if not subject or not bundle:
+        return {"revoked": 0}
+    c = db.conn()
+    cur = c.execute(
+        "SELECT id FROM grape_t_auth_binding WHERE subject_id=? AND bundle_id=?"
+        " AND scope_ref=? AND status='active'",
+        (subject["id"], bundle["id"], scope_ref),
+    ).fetchone()
+    if not cur:
+        return {"revoked": 0}
+    t = now()
+    c.execute(
+        "UPDATE grape_t_auth_binding SET status='revoked', revoked_at=?, valid_until=?, active_flag=NULL"
+        " WHERE id=?",
+        (t, t, cur["id"]),
+    )
+    _bump()
+    return {"revoked": 1, "id": cur["id"]}
+
+
+def add_deny(scope_ref: str, capability_code: str, subject_id: str = "", reason: str = "") -> str:
+    if not get_capability(capability_code):
+        raise ValueError(f"UNKNOWN_CAPABILITY: {capability_code}")
+    did = _new_id()
+    c = db.conn()
+    c.execute(
+        "INSERT INTO grape_t_auth_deny_rule(id,scope_ref,capability_code,subject_id,reason)"
+        " VALUES(?,?,?,?,?)",
+        (did, scope_ref, capability_code, subject_id, reason),
+    )
+    c.commit()
+    return did
+
+
+def set_org_default(org_id: str, mode: str) -> None:
+    if mode not in ("none", "selected", "all"):
+        raise ValueError("ORG_DEFAULT_INVALID")
+    c = db.conn()
+    c.execute("DELETE FROM grape_t_auth_meta WHERE k=?", (f"org_default:{org_id}",))
+    c.execute("INSERT INTO grape_t_auth_meta(k,v) VALUES(?,?)", (f"org_default:{org_id}", mode))
+    c.commit()
+
+
+def org_default(org_id: str) -> str:
+    row = db.conn().execute(
+        "SELECT v FROM grape_t_auth_meta WHERE k=?", (f"org_default:{org_id}",)
+    ).fetchone()
+    return row["v"] if row else "none"
+
+
+def add_org_repo(org_id: str, repo_key: str, default_read: bool = True) -> None:
+    c = db.conn()
+    c.execute(
+        "INSERT OR REPLACE INTO grape_t_auth_org_repo(org_id,repo_key,default_read) VALUES(?,?,?)",
+        (org_id, repo_key, 1 if default_read else 0),
+    )
+    c.commit()
+
+
+# ------------------------------------------------------------------ 授予计算
+
+def _active_bindings(subject_id: str, scope_ref: str) -> list[dict]:
+    rows = db.conn().execute(
+        "SELECT b.*, u.code AS bundle_code, u.selector, u.version AS bundle_version"
+        " FROM grape_t_auth_binding b JOIN grape_t_auth_bundle u ON u.id=b.bundle_id"
+        " WHERE b.subject_id=? AND b.scope_ref=? AND b.status='active'",
+        (subject_id, scope_ref),
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def _binding_caps(row: dict) -> set[str]:
+    snap = row.get("caps_snapshot")
+    caps = set(_json_list(snap)) if snap else bundle_caps(
+        {"id": row["bundle_id"], "selector": row.get("selector")}
+    )
+    return caps - set(_json_list(row.get("exclusions")))
+
+
+def caps_for(subject_id: str, scope_ref: str) -> tuple[set[str], bool]:
+    """返回 (能力集合, 是否被 blocked)。org 绑定不并入 repo（M8）。"""
+    return _caps_from_rows(_active_bindings(subject_id, scope_ref))
+
+
+def _caps_from_rows(rows: list[dict]) -> tuple[set[str], bool]:
+    caps: set[str] = set()
+    blocked = False
+    for row in rows:
+        if row.get("bundle_code") == "blocked":
+            blocked = True
+            continue
+        caps |= _binding_caps(row)
+    return caps, blocked
+
+
+def _is_member(subject: dict, org_id: str) -> bool:
+    kind = subject.get("kind")
+    c = db.conn()
+    if kind == "service":
+        row = c.execute(
+            "SELECT 1 FROM grape_t_auth_binding WHERE subject_id=? AND status='active'"
+            " AND (scope_ref=? OR scope_ref LIKE ?)",
+            (subject["id"], f"org:{org_id}", f"org:{org_id}/repo:%"),
+        ).fetchone()
+        return row is not None
+    row = c.execute(
+        "SELECT 1 FROM grape_t_auth_binding WHERE subject_id=? AND status='active' AND scope_ref=?",
+        (subject["id"], f"org:{org_id}"),
+    ).fetchone()
+    return row is not None
+
+
+def default_caps(subject: dict, scope_ref: str) -> set[str]:
+    """组织默认档：只读基线，只给 repo 域 mutating=0 的能力；服务主体不吃（FR-16）。"""
+    if subject.get("kind") == "service":
+        return set()
+    parts = _parse_scope(scope_ref)
+    org, repo = parts.get("org"), parts.get("repo")
+    if not org or not repo:
+        return set()
+    mode = org_default(org)
+    if mode == "none":
+        return set()
+    if mode == "selected":
+        row = db.conn().execute(
+            "SELECT default_read FROM grape_t_auth_org_repo WHERE org_id=? AND repo_key=?",
+            (org, repo),
+        ).fetchone()
+        if not row or not int(row["default_read"]):
+            return set()
+    if not _is_member(subject, org):
+        return set()
+    rows = db.conn().execute(
+        "SELECT code FROM grape_t_auth_capability"
+        " WHERE domain='repo' AND mutating=0 AND lifecycle='active'"
+    ).fetchall()
+    return {r["code"] for r in rows}
+
+
+def _credential_allowed(cap: dict, credential: dict) -> bool:
+    need = str(cap.get("requires_credential") or "any")
+    if need == "any":
+        return True
+    kind = str(credential.get("kind") or "")
+    return kind in {x.strip() for x in need.split("|") if x.strip()}
+
+
+def narrow(caps: set[str], scope_ref: str, credential: dict) -> tuple[set[str], str, str]:
+    """三轴收窄：范围 → 档位 → 凭据类型。返回 (caps, reason, matched)。"""
+    scopes = credential.get("scopes") or []
+    if scopes and scope_ref not in scopes:
+        return set(), SCOPE_OUT_OF_CREDENTIAL, f"范围不在白名单：{scope_ref}"
+    tier = str(credential.get("tier") or "write")
+    if tier == "deny":
+        return set(), CREDENTIAL_NARROWED, "凭据档位=deny"
+    out: set[str] = set()
+    for code in caps:
+        cap = get_capability(code)
+        if not cap:
+            continue
+        if tier == "read" and int(cap.get("mutating") or 0):
+            continue
+        if not _credential_allowed(cap, credential):
+            return set(), CREDENTIAL_KIND_NOT_ALLOWED, f"凭据类型不足：{code}"
+        out.add(code)
+    if tier == "read" and out != caps:
+        return out, CREDENTIAL_NARROWED, "只读凭据不能执行写操作"
+    return out, "", ""
+
+
+# ------------------------------------------------------------------ 判定
+
+def _find_deny(subject_id: str, scope_ref: str, capability: str) -> dict | None:
+    rows = db.conn().execute(
+        "SELECT * FROM grape_t_auth_deny_rule WHERE capability_code=?"
+        " AND (subject_id='' OR subject_id=?)",
+        (capability, subject_id),
+    ).fetchall()
+    for row in rows:
+        ref = row["scope_ref"] or ""
+        if scope_ref == ref or scope_ref.startswith(ref.rstrip("/") + "/") or ref == "*":
+            return dict(row)
+    return None
+
+
+def decide(req: dict) -> dict:
+    """判定链 0–6。req: subject / actor? / capability / scope / credential? / task_id?"""
+    subject = get_subject(req.get("subject", ""))
+    if not subject or subject.get("status") != "active":
+        return _d(False, SUBJECT_DISABLED)
+    credential = dict(req.get("credential") or {})
+    actor_ref = req.get("actor")
+    actor = get_subject(actor_ref) if actor_ref else None
+    if subject["kind"] == "agent" and not actor:
+        return _d(False, ACTOR_MISSING)
+    eff = actor or subject
+
+    cap = get_capability(req.get("capability", ""))
+    if not cap:
+        return _d(False, UNKNOWN_CAPABILITY)
+    if cap.get("lifecycle") != "active":
+        return _d(False, CAPABILITY_RETIRED)
+
+    scope_ref = req.get("scope", "")
+    domain = scope_domain(scope_ref)
+    if not domain:
+        return _d(False, SCOPE_INVALID)
+
+    if domain == "self":
+        if subject["kind"] != "human" or (actor and actor["id"] != subject["id"]):
+            return _d(False, SELF_SCOPE_DENIED)
+        return _d(True, ALLOW, "self 域：本人 + human")
+
+    parts = _parse_scope(scope_ref)
+    if domain in ("org", "repo"):
+        org_id = parts.get("org", "")
+        if not _is_member(eff, org_id):
+            return _d(False, NOT_MEMBER)
+    if domain == "repo" and not parts.get("repo"):
+        return _d(False, SCOPE_INVALID)
+
+    rows = _active_bindings(eff["id"], scope_ref)
+    caps, blocked = _caps_from_rows(rows)
+    has_binding = bool(rows)
+    if domain == "repo":
+        caps |= default_caps(eff, scope_ref)
+
+    if blocked:
+        return _d(False, REPO_BLOCKED, f"blocked：{scope_ref}")
+
+    hit = _find_deny(eff["id"], scope_ref, cap["code"])
+    if hit:
+        return _d(False, EXPLICIT_DENY, f"deny_rule {hit['scope_ref']}")
+
+    if cap["code"] not in caps:
+        # 只有「该 scope 一条绑定都没有 + 默认档 none」才归因到默认档；
+        # 有绑定但不够 → 档位/能力不足，不许把两种原因混报。
+        if domain == "repo" and not has_binding and org_default(parts.get("org", "")) == "none":
+            return _d(False, ORG_DEFAULT_NONE, "组织默认档为 none 且无匹配包")
+        return _d(False, TIER_INSUFFICIENT, f"未命中包：{cap['code']}")
+
+    narrowed, reason, matched = narrow(caps, scope_ref, credential)
+    if reason:
+        return _d(False, reason, matched)
+    if cap["code"] not in narrowed:
+        return _d(False, CREDENTIAL_NARROWED, "凭据收窄后不足")
+
+    return _d(True, ALLOW, "命中包")
+
+
+def _d(allow: bool, reason: str, matched: str = "") -> dict:
+    return {"allow": allow, "reason": reason, "matched": matched}
+
+
+def log_decision(req: dict, res: dict) -> None:
+    subject = get_subject(req.get("subject", ""))
+    actor = get_subject(req.get("actor", "")) if req.get("actor") else None
+    db.conn().execute(
+        "INSERT INTO grape_t_auth_decision_log(id,ts,actor_id,subject_id,capability,scope_ref,"
+        " task_id,credential_kind,allow,reason,matched) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+        (_new_id(), now(), actor["id"] if actor else "", subject["id"] if subject else "",
+         req.get("capability", ""), req.get("scope", ""), req.get("task_id", ""),
+         str((req.get("credential") or {}).get("kind") or ""),
+         1 if res["allow"] else 0, res["reason"], res.get("matched", "")),
+    )
+    db.conn().commit()
+
+
+# ------------------------------------------------------------------ 种子（测试与首启）
+
+SEED_CAPABILITIES: list[tuple[str, str, str, str, int, str]] = [
+    ("repo.code.read", "repo", "code", "read", 0, "any"),
+    ("repo.code.push", "repo", "code", "push", 1, "any"),
+    ("repo.code.delete", "repo", "code", "delete", 1, "any"),
+    ("repo.issue.read", "repo", "issue", "read", 0, "any"),
+    ("repo.issue.create", "repo", "issue", "create", 1, "any"),
+    ("repo.issue.delete", "repo", "issue", "delete", 1, "any"),
+    ("repo.settings.delete", "repo", "settings", "delete", 1, "any"),
+    ("org.member.read", "org", "member", "read", 0, "any"),
+    ("org.member.grant", "org", "member", "grant", 1, "jwt|key"),
+    ("org.settings.delete", "org", "settings", "delete", 1, "jwt"),
+    ("platform.config.write", "platform", "config", "write", 1, "jwt|key"),
+    ("self.credential.read", "self", "credential", "read", 0, "jwt|key"),
+    ("global.skill.read", "global", "skill", "read", 0, "any"),
+]
+
+
+def seed_min() -> None:
+    """最小种子：能力目录 + 系统包（测试与首启用；生产走 registry/sync）。"""
+    c = db.conn()
+    for code, domain, resource, action, mutating, cred in SEED_CAPABILITIES:
+        c.execute(
+            "INSERT OR IGNORE INTO grape_t_auth_capability"
+            "(code,domain,resource,action,mutating,requires_credential,lifecycle,module)"
+            " VALUES(?,?,?,?,?,?,'active','seed')",
+            (code, domain, resource, action, mutating, cred),
+        )
+    if not c.execute("SELECT 1 FROM grape_t_auth_meta WHERE k='binding_version'").fetchone():
+        c.execute("INSERT INTO grape_t_auth_meta(k,v) VALUES('binding_version','1')")
+    c.commit()
+
+    for code, actions, exclude in (
+        ("repo-viewer", ["repo.*.read"], []),
+        ("repo-writer", ["repo.code.*", "repo.issue.*"], ["*.delete"]),
+        ("repo-owner", ["repo.*"], []),
+        ("blocked", [], []),
+    ):
+        row = c.execute(
+            "SELECT id FROM grape_t_auth_bundle WHERE code=? AND org_id=''", (code,)
+        ).fetchone()
+        if row:
+            continue
+        create_bundle(
+            code,
+            selector={"actions": actions, "exclude": exclude} if code != "blocked" else None,
+            is_system=True,
+        )
