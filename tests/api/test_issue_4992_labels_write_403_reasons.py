@@ -258,12 +258,16 @@ def test_update_pull_with_labels_403_apig_is_credential_type_unsupported(monkeyp
 
 
 def test_update_pull_state_only_403_keeps_token_permission_insufficient(monkeypatch):
-    """非 labels 的 PR PATCH（state/title/body）403 不参与二分（#4351 契约）。"""
+    """非 labels 的 PR PATCH（state/title/body）403 不参与二分（#4351 契约）。
+
+    #6025 之后：会话 token 改 PR 只放行 body/title/labels，state 在到达上游前即被
+    结构化拒绝（session_token_scope_limited）；#4351 的二分只适用于已到上游的 403。
+    """
     _wire_failure(monkeypatch, _DENIED_TEXT)
     monkeypatch.setattr(gra, "_pr_labels_via_issues", lambda p: False)
     with pytest.raises(HTTPException) as ei:
         gra.update_pull("grape-dev", "grape", 77, gra.PRUpdateBody(state="closed"),
                         user=_USER, p=_P)
     exc = ei.value
-    assert exc.detail["error_code"] == "TOKEN_PERMISSION_INSUFFICIENT"
+    assert exc.detail["error_code"] == "session_token_scope_limited"
     assert "维护者" not in exc.detail["message"], "非 labels 路径不追加 labels 提示"
