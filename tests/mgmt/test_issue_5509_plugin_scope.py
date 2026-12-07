@@ -43,6 +43,11 @@ def _clean():
                   (PREFIX + "%",))
         c.execute("DELETE FROM skill WHERE skill_name LIKE ?", (PREFIX + "%",))
         c.execute("DELETE FROM grape_t_plugin WHERE name LIKE ?", (PREFIX + "%",))
+        # CS3-08（PR #3129 双轨 Required）：凭据往返用例写 user_credentials，
+        # fixture 不清则残留行让重跑「保存后应有行」由旧行满足、404 用例假红——
+        # 清 plugin:issue5509-* 行让两条用例幂等。
+        c.execute("DELETE FROM user_credentials WHERE provider LIKE ?",
+                  ("plugin:" + PREFIX + "%",))
         db.commit()
 
 

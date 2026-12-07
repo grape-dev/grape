@@ -1114,3 +1114,17 @@ jobs:
         # →/issues、既有 <a> 不被改写、无 repoKey 不链接，正文与会话头共用同一规则。
         # 与 PR 描述「测试」段同一命令，PR 上可直接复算用例数。
         run: node tests/js/test_issue_6099_chat_pr_issue_linkify.js
+      - name: "Plugin regression guards from PR #3129 (A1 manifest / credentials repo context / dangling identifiers)"
+        # CS8-04（PR #3129 双轨 Required）：三组防回归守护此前只在本地跑（make test-js /
+        # check-all 的 glob），CI lint 只跑 AST 门禁不跑用例——合入后守卫回潮只能靠人工
+        # 发现，与「补齐门禁防复发」目标相悖。这里按仓内既有清单式登记：
+        #   - #5430：3355 凭据契约（A1 权威清单优先 plugin_json，B1 仅回退）；
+        #   - #5509：凭据保存 repo 档上下文（声明键收口 + complete 判定 + 落库 +
+        #     裸名 404 不写库；_clean 已补 user_credentials 清理保幂等）；
+        #   - 悬空标识符门禁：47 视图静态扫 <script setup> 调用形标识符，合并丢
+        #     函数定义而调用残留时构建器/语法检查/字节棘轮均静默（PR #2871 P0-1）。
+        # 命令与 PR #3129 描述「测试」段一致，PR 上可直接复算。
+        run: |
+          node tests/js/test_vue_defined_identifiers.js
+          node tests/js/test_issue_3355_plugin_credentials.js
+          python -m pytest -q tests/mgmt/test_issue_5509_plugin_scope.py
