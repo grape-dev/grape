@@ -2,7 +2,9 @@
  * Issue #3169 — 插件市场前端四件套 · Slice 1：市场页视图 + 壳层四处接线（源码级断言）
  *
  * Seam（用户可见行为 → 壳层接线契约 + 列表 API 契约）：
- *   1. 侧边栏「插件市场」入口可见可点 → index.html 有 nav-plugins 锚点（app.nav('plugins')）
+ *   1. 侧边栏「市场」聚合入口可见可点 → index.html 有 nav-scene-market 锚点
+ *      （app.nav('scene-market')）；插件市场经市场页顶部一级 Tab 进入
+ *      （2026-12 导航改造收敛入口，原独立 nav-plugins 锚点已移除）
  *   2. 点击后视图 chunk 被加载 → index.html 加载 /static-vue/viewjs/plugins.js，
  *      app.js VIEWS 含 'plugins'、NO_REPO_VIEWS 含 'plugins'（无仓库也可浏览市场）、
  *      nav 分发存在 view === 'plugins' 分支并调 renderPlugins

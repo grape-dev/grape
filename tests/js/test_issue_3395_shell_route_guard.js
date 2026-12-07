@@ -46,8 +46,10 @@ check('nav() 在 plugins 关闭时回退默认视图（popstate 兜底）', func
   );
 });
 
-check('index.html 仍保留 #plugins 视图 chunk 与 nav-plugins（flag=1 零变化）', function () {
-  assert.ok(/id="nav-plugins"/.test(INDEX), 'flag=1 时侧边栏插件入口应在 HTML 中');
+check('index.html 仍保留 #plugins 视图 chunk（flag=1 侧边栏经市场聚合入口进入）', function () {
+  // 2026-12 导航改造（PR #3058）：侧栏独立 nav-plugins 锚点收敛进「市场」聚合入口
+  // nav-scene-market；flag=1 时插件市场经市场页一级 Tab 进入，viewjs chunk 保持加载。
+  assert.ok(/id="nav-scene-market"/.test(INDEX), 'flag=1 时市场聚合入口应在 HTML 中');
   assert.ok(/viewjs\/plugins\.js/.test(INDEX), '插件市场 chunk 应继续加载（仅显隐，不下线代码）');
 });
 
