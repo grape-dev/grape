@@ -150,7 +150,8 @@ def _task_row(task_id="t_6139a", event_seq=700):
             "issue_id": "#42", "agent_type": "coding"}
 
 
-def _patch_side_channels(monkeypatch, owner_uid):
+def _patch_side_channels(monkeypatch, owner_uid, *, owner_queued=True,
+                         group_queued=1):
     """隔离归属解析 / 链接 / 节点名，只保留通知调用本身可断言。"""
     import src.domains.runtime.handoff_guard as hg
     import src.domains.runtime.pipeline.event_pipeline as ep
@@ -165,10 +166,12 @@ def _patch_side_channels(monkeypatch, owner_uid):
     def _fake_issue_event(repo_key, issue_number, kind, text, **kwargs):
         sent.append({"repo_key": repo_key, "issue_number": issue_number,
                      "kind": kind, "text": text, **kwargs})
+        return owner_queued
 
     def _fake_repo_group(repo_key, kind, text, **kwargs):
         grouped.append({"repo_key": repo_key, "kind": kind, "text": text, **kwargs})
-        return {"queued": 1, "reason": ""}
+        return {"queued": group_queued,
+                "reason": "" if group_queued else "no_binding"}
 
     monkeypatch.setattr(im_notify, "notify_issue_event", _fake_issue_event)
     monkeypatch.setattr(im_notify, "notify_repo_group", _fake_repo_group)
@@ -215,3 +218,59 @@ def test_terminal_failure_skips_non_failed_status(monkeypatch):
         "t_none", _task_row("t_none", 702), "blocked", 1, "", "blocked")
     assert out["notified"] is False and out["reason"] == "non_failed"
     assert not sent and not grouped
+
+
+def test_terminal_failure_repo_group_not_queued_keeps_retry(monkeypatch):
+    """QA Required：兜底 queued=0 落标记会静默丢告警——未入队必须保留可重试。"""
+    _insert_task("t_6139c", event_seq=703)
+    sent, grouped = _patch_side_channels(monkeypatch, 0, group_queued=0)
+
+    out = service._notify_terminal_failure(
+        "t_6139c", _task_row("t_6139c", 703), "engine crashed", -1, "", "failed")
+
+    assert out["notified"] is False and out["reason"] == "no_binding"
+    assert len(grouped) == 1
+    assert not service._has_failure_alert_marker("t_6139c", "FAILURE_ALERTED703")
+
+    # 入队恢复后重试：标记未被永久占用，仍可补发一次
+    sent2, grouped2 = _patch_side_channels(monkeypatch, 0, group_queued=1)
+    out2 = service._notify_terminal_failure(
+        "t_6139c", _task_row("t_6139c", 703), "engine crashed", -1, "", "failed")
+    assert out2["notified"] is True and out2["reason"] == "repo_group"
+    assert len(grouped2) == 1
+    assert service._has_failure_alert_marker("t_6139c", "FAILURE_ALERTED703")
+
+
+def test_terminal_failure_owner_not_queued_keeps_retry(monkeypatch):
+    """归属人路径未真正派发（schedule 返回 False）同样不落标记、可重试。"""
+    _insert_task("t_6139d", event_seq=704)
+    sent, grouped = _patch_side_channels(monkeypatch, "uuid-uid", owner_queued=False)
+
+    out = service._notify_terminal_failure(
+        "t_6139d", _task_row("t_6139d", 704), "engine crashed", -1, "", "failed")
+
+    assert out["notified"] is False and out["reason"] == "not_queued"
+    assert len(sent) == 1
+    assert not service._has_failure_alert_marker("t_6139d", "FAILURE_ALERTED704")
+
+    sent2, grouped2 = _patch_side_channels(monkeypatch, "uuid-uid", owner_queued=True)
+    out2 = service._notify_terminal_failure(
+        "t_6139d", _task_row("t_6139d", 704), "engine crashed", -1, "", "failed")
+    assert out2["notified"] is True and out2["reason"] == "issue_owner"
+    assert len(sent2) == 1
+    assert service._has_failure_alert_marker("t_6139d", "FAILURE_ALERTED704")
+
+
+def test_failure_alert_marker_atomic_claim():
+    """QA Required：标记必须发送前原子抢占，第二抢占者不得重复发送。"""
+    _insert_task("t_6139e", event_seq=705)
+    marker = "FAILURE_ALERTED705"
+
+    assert service._claim_failure_alert_marker("t_6139e", marker) is True
+    assert service._has_failure_alert_marker("t_6139e", marker)
+    # 模拟并发第二进程：发送前抢占即被拒（不等发送完成后才发现）
+    assert service._claim_failure_alert_marker("t_6139e", marker) is False
+    # 回滚后允许补发
+    service._release_failure_alert_marker("t_6139e", marker)
+    assert not service._has_failure_alert_marker("t_6139e", marker)
+    assert service._claim_failure_alert_marker("t_6139e", marker) is True

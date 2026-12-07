@@ -9233,6 +9233,78 @@ def _terminal_failure_retry_count(task_id: str) -> int:
         return 0
 
 
+_FAILURE_ALERTED_MESSAGE = "terminal failure alert sent once"
+
+
+def _claim_failure_alert_marker(task_id: str, marker: str) -> bool:
+    """原子抢占本纪元失败通知标记，返回是否抢到（Issue #6139 QA 竞态修复）。
+
+    「先查标记、后发送、再落标记」是非原子的（并发/多进程重复 ``fail_task`` 会
+    各自读到未通知、各发一张卡）。这里改为发送前用**条件 UPDATE** 抢占：
+    仅当 ``errors`` 尚未含该标记时追加，``rowcount>0`` 才算抢到；抢不到即代表
+    已有他人负责发送。SQLite/MySQL 均原生支持 ``instr``，无方言分支。
+    """
+    if not task_id:
+        return False
+    needle = json.dumps(marker)  # 带引号匹配，避免 epoch 700/7000 前缀互撞
+    try:
+        with db_lock:
+            c = _rt_db.cursor()
+            c.execute("SELECT errors FROM agent_tasks WHERE id=?", (task_id,))
+            row = c.fetchone()
+            errs = []
+            if row and row[0]:
+                try:
+                    errs = json.loads(row[0])
+                    if not isinstance(errs, list):
+                        errs = [str(errs)]
+                except Exception:
+                    errs = [str(row[0])]
+            if any(isinstance(e, dict) and e.get("error_code") == marker for e in errs):
+                return False
+            errs.append({"error_code": marker, "message": _FAILURE_ALERTED_MESSAGE})
+            # 首条保护式（与 _append_task_error_marker 同口径）：头部诊断不被挤掉
+            errs = errs[:1] + errs[1:][-4:] if len(errs) > 5 else errs
+            c.execute(
+                "UPDATE agent_tasks SET errors=? WHERE id=? "
+                "AND (errors IS NULL OR instr(errors, ?) = 0)",
+                (json.dumps(errs), task_id, needle))
+            claimed = int(getattr(c, "rowcount", 0) or 0) > 0
+            _rt_db.commit()
+        return claimed
+    except Exception as e:
+        log.warning(f"failure alert: claim marker failed task={task_id}: {e}")
+        return False
+
+
+def _release_failure_alert_marker(task_id: str, marker: str) -> None:
+    """投递未成功时回滚抢占标记，使后续 ``fail_task`` 仍可补发（不静默吞告警）。"""
+    if not task_id:
+        return
+    try:
+        with db_lock:
+            c = _rt_db.cursor()
+            c.execute("SELECT errors FROM agent_tasks WHERE id=?", (task_id,))
+            row = c.fetchone()
+            if not row or not row[0]:
+                return
+            try:
+                errs = json.loads(row[0])
+                if not isinstance(errs, list):
+                    errs = [str(errs)]
+            except Exception:
+                return
+            kept = [e for e in errs
+                    if not (isinstance(e, dict) and e.get("error_code") == marker)]
+            if len(kept) == len(errs):
+                return
+            c.execute("UPDATE agent_tasks SET errors=? WHERE id=?",
+                      (json.dumps(kept), task_id))
+            _rt_db.commit()
+    except Exception as e:
+        log.warning(f"failure alert: release marker failed task={task_id}: {e}")
+
+
 def _notify_terminal_failure(task_id: str, task: dict, error, exit_code,
                              error_code: str, terminal_status: str) -> dict:
     """Issue #6139：失败终态 IM 通知（kind=error）。
@@ -9285,26 +9357,38 @@ def _notify_terminal_failure(task_id: str, task: dict, error, exit_code,
               ("🏷 错误码", str(error_code or "-")),
               ("🔁 已重试", f"{retries} 次"),
               ("❌ 失败原因", (reason or "—")[:120])]
+    # Issue #6139 QA：发送前原子抢占标记（先落标记再发送），并发/多进程只有
+    # 一个抢占者发送；抢不到 = 已有人负责，直接按已通知收尾。
+    if not _claim_failure_alert_marker(task_id, marker):
+        out["reason"] = "already_alerted"
+        return out
     try:
         from src.domains.runtime.im import notify as im_notify
         uid, _conv, _title = im_notify._issue_owner(repo_key, issue_num)
         if uid:
-            im_notify.notify_issue_event(repo_key, issue_num, "error", text,
-                                         event_url=url, fields=fields)
-            out["reason"] = "issue_owner"
+            queued = bool(im_notify.notify_issue_event(
+                repo_key, issue_num, "error", text, event_url=url, fields=fields))
+            out["reason"] = "issue_owner" if queued else "not_queued"
         else:
             res = im_notify.notify_repo_group(repo_key, "error", text,
                                               issue_number=issue_num,
                                               discriminator=f"error:{epoch}")
-            out["reason"] = ("repo_group" if (res or {}).get("queued")
+            queued = bool((res or {}).get("queued"))
+            out["reason"] = ("repo_group" if queued
                              else str((res or {}).get("reason") or "no_target"))
             log.info(f"fail_task: no owner for {repo_key}#{issue_num}, "
                      f"fallback repo group notify reason={out['reason']}")
-        _append_task_error_marker(task_id, marker,
-                                  message="terminal failure alert sent once")
-        out["notified"] = True
+        if queued:
+            out["notified"] = True
+            return out
+        # 未真正入队（no_binding/no_target/无安装/无归属人）：回滚标记，保留可重试，
+        # 不能把「从未投递」静默标成「已通知」而永久丢告警。
+        _release_failure_alert_marker(task_id, marker)
+        log.warning(f"fail_task: terminal failure notify not queued task={task_id} "
+                    f"reason={out['reason']}")
         return out
     except Exception as e:
+        _release_failure_alert_marker(task_id, marker)
         log.warning(f"fail_task: terminal failure notify failed task={task_id}: {e}")
         out["reason"] = "error"
         return out

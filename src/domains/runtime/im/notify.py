@@ -943,7 +943,7 @@ def _write_conv_note(conv_id: str, kind: str, *, issue_number: "int | str" = 0,
 def notify_issue_event(repo_key: str, issue_number: "int | str", kind: str, text: str,
                        conv_id: str = "", event_url: str = "",
                        fields: Iterable | None = None, attempt: int = 0,
-                       issue_title: str = "", pr_titles: Iterable[str] | None = None) -> None:
+                       issue_title: str = "", pr_titles: Iterable[str] | None = None) -> bool:
     """按 repo/issue 解析归属用户后扇出（auto-finalize / review-pass 等路径用）。
 
     ``fields`` / ``attempt``：结构化告警的业务字段与「连续 N 次」计数（Issue #5425）。
@@ -952,15 +952,18 @@ def notify_issue_event(repo_key: str, issue_number: "int | str", kind: str, text
 
     ``issue_title`` / ``pr_titles``（Issue #6139）：待澄清/待审核/失败通知的卡片要能
     说清「哪份需求 / 哪个 PR」；缺省为空，既有调用方（交接告警等）行为不变。
+
+    Issue #6139 QA：返回「是否真正产生一次通知动作」（无归属人/未入队 → False），
+    供失败终态通知据此决定是否落「已通知」标记（投递失败必须保留可重试）。
     """
     uid, conv, _title = _issue_owner(repo_key, issue_number)
     if not uid:
         log.info("[im-notify] no owner for %s#%s, skip kind=%s", repo_key, issue_number, kind)
-        return
-    schedule_notify(uid, kind, text, repo_key=repo_key, issue_number=issue_number,
-                    conv_id=conv_id or conv, event_url=event_url,
-                    issue_title=issue_title or "", pr_titles=pr_titles,
-                    card_fields=_norm_card_fields(fields), attempt=int(attempt or 0))
+        return False
+    return schedule_notify(uid, kind, text, repo_key=repo_key, issue_number=issue_number,
+                           conv_id=conv_id or conv, event_url=event_url,
+                           issue_title=issue_title or "", pr_titles=pr_titles,
+                           card_fields=_norm_card_fields(fields), attempt=int(attempt or 0))
 
 
 async def notify_issue_event_async(repo_key: str, issue_number: "int | str", kind: str, text: str,
