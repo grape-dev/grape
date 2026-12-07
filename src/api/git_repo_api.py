@@ -994,7 +994,8 @@ def _observe_archived(payload: dict, *, source: str, repo_key: str = "",
 
 
 
-def _capability_guard(owner: str, repo: str, user: dict, provider: str, capability: str) -> None:
+def _capability_guard(owner: str, repo: str, user: dict, provider: str, capability: str,
+                      capability_v2: str = "") -> None:
     """Write-endpoint capability gate for linked repositories.
 
     ``_repo_token`` answers "is this repository inside the token's allowed set";
@@ -1002,10 +1003,17 @@ def _capability_guard(owner: str, repo: str, user: dict, provider: str, capabili
     only grant issue create / issue comment / read; every other write (issue
     update or close, PR open or merge, PR comment, label/milestone writes,
     artifact cleanup) is rejected before any upstream call.
+
+    ``capability_v2``：新 auth 的能力码；给了就再过一道 PEP（off/shadow/enforce）。
+    旧矩阵先判、新判定后判——enforce 时两者都过才放行。
     """
     from src.kernel.repo_key import to_repo_key
 
     check_session_capability(user, to_repo_key(f"{provider}:{owner}/{repo}"), capability)
+    if capability_v2:
+        from src.api.authz_pep_guard import guard_repo
+
+        guard_repo(user, capability_v2, owner, repo)
 
 
 # ── 端到端全 AI：agent 治理写动作的端点侧守卫（安全 owner 裁决放行）─────────────
@@ -3450,7 +3458,7 @@ def close_issue(owner: str, repo: str, number: int | str, user: dict = Depends(g
     - GitHub：PATCH {"state": "closed"}
     - GitCode：PATCH body 必填 repo+title、state 值为 close（reopen/close），title 需先 GET 取回。
     """
-    _capability_guard(owner, repo, user, p, CAP_ISSUES_UPDATE)
+    _capability_guard(owner, repo, user, p, CAP_ISSUES_UPDATE, "repo.issue.close")
     # 端到端全 AI：关闭是治理动作，只允许关「本任务所属 Issue」。
     # 绑定复用 release_guard（Issue #2225/#4933 同一口径：同链/跨单显式授权仍可放行），
     # 与 PATCH 的 state 通道分开——agent 没有改 state=reopen 的能力。
@@ -4230,7 +4238,7 @@ def _rebase_merge_failure(exc: HTTPException, owner: str, repo: str,
 def merge_pull(owner: str, repo: str, number: int, body: PRMergeBody | None = None,
                user: dict = Depends(get_current_user_or_api_key), p: str = Depends(_provider)):
     # Issue #558：merge_method/title 透传（空值过滤，缺省保持 body=None 存量行为）
-    _capability_guard(owner, repo, user, p, CAP_PULLS_WRITE)
+    _capability_guard(owner, repo, user, p, CAP_PULLS_WRITE, "repo.pull_request.merge")
     _payload = None
     if body is not None:
         _filtered = {k: v for k, v in

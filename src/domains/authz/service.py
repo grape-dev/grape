@@ -799,6 +799,8 @@ SEED_CAPABILITIES: list[tuple[str, str, str, str, int, str]] = [
     ("repo.issue.read", "repo", "issue", "read", 0, "any"),
     ("repo.issue.create", "repo", "issue", "create", 1, "any"),
     ("repo.issue.delete", "repo", "issue", "delete", 1, "any"),
+    ("repo.issue.close", "repo", "issue", "close", 1, "any"),
+    ("repo.pull_request.merge", "repo", "pull_request", "merge", 1, "jwt"),
     ("repo.settings.delete", "repo", "settings", "delete", 1, "any"),
     ("org.member.read", "org", "member", "read", 0, "any"),
     ("org.member.grant", "org", "member", "grant", 1, "jwt|key"),
