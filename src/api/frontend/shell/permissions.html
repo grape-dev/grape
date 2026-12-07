@@ -1,0 +1,214 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>权限中心 · grape</title>
+<style>
+  :root{--bg:#0b1224;--panel:#111c36;--line:#22304d;--text:#e6edf7;--muted:#93a4c0;--cy:#38bdf8;--gr:#34d399;--ro:#fb7185;--am:#fbbf24}
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--text);font:14px/1.6 "Microsoft YaHei",system-ui,sans-serif}
+  header{padding:18px 24px;border-bottom:1px solid var(--line);display:flex;align-items:center;gap:12px}
+  header h1{font-size:18px;margin:0}
+  header .sub{color:var(--muted);font-size:12px}
+  main{max-width:1080px;margin:0 auto;padding:20px 24px}
+  .tabs{display:flex;gap:8px;margin-bottom:16px;flex-wrap:wrap}
+  .tabs button{background:var(--panel);color:var(--muted);border:1px solid var(--line);border-radius:8px;padding:8px 14px;cursor:pointer;font-size:13px}
+  .tabs button.on{color:var(--text);border-color:var(--cy)}
+  .card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:16px;margin-bottom:14px}
+  .card h2{font-size:14px;margin:0 0 10px}
+  .row{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px}
+  input,select{background:#0d1730;border:1px solid var(--line);color:var(--text);border-radius:8px;padding:8px 10px;font-size:13px;min-width:180px}
+  button.primary{background:#164e63;border:1px solid var(--cy);color:#e0f2fe;border-radius:8px;padding:8px 14px;cursor:pointer}
+  table{width:100%;border-collapse:collapse;font-size:13px}
+  th,td{border-bottom:1px solid var(--line);padding:8px;text-align:left;vertical-align:top}
+  th{color:var(--muted);font-weight:600}
+  code{color:var(--cy);font-size:12px}
+  .tag{display:inline-block;border:1px solid var(--line);border-radius:999px;padding:1px 8px;font-size:12px;color:var(--muted)}
+  .ok{color:var(--gr)} .no{color:var(--ro)} .warn{color:var(--am)}
+  .hint{color:var(--muted);font-size:12px}
+  .err{color:var(--ro);white-space:pre-wrap;font-size:12px}
+  .hide{display:none}
+</style>
+</head>
+<body>
+<header>
+  <h1>权限中心</h1>
+  <span class="sub">全部中文 · 数据来自 auth 服务（/api/authz）</span>
+</header>
+<main>
+  <div id="needLogin" class="card hide">
+    <h2>未登录</h2>
+    <p class="hint">请先在 grape 正常登录后，从工作台打开本页；页面使用浏览器里的登录令牌。</p>
+  </div>
+
+  <div class="tabs" id="tabs">
+    <button data-tab="mine" class="on">我的权限</button>
+    <button data-tab="verify">权限验证</button>
+    <button data-tab="org">组织配置</button>
+  </div>
+
+  <section id="tab-mine">
+    <div class="card">
+      <h2>我的授权</h2>
+      <div class="hint" id="whoami"></div>
+      <table><thead><tr><th>包</th><th>范围</th><th>减项</th><th>状态</th><th>有效期</th></tr></thead>
+        <tbody id="bindingsBody"><tr><td colspan="5" class="hint">加载中…</td></tr></tbody></table>
+    </div>
+  </section>
+
+  <section id="tab-verify" class="hide">
+    <div class="card">
+      <h2>权限验证（我为什么能 / 不能）</h2>
+      <div class="row">
+        <select id="capSelect"></select>
+        <input id="verifyScope" placeholder="范围，如 org:<组织id>/repo:<仓库名>" value="">
+        <button class="primary" id="verifyBtn">验证</button>
+      </div>
+      <div id="verifyResult" class="hint"></div>
+    </div>
+  </section>
+
+  <section id="tab-org" class="hide">
+    <div class="card">
+      <h2>组织配置</h2>
+      <div class="row">
+        <input id="orgId" placeholder="组织 id（organization.id）">
+        <button class="primary" id="loadOrgBtn">加载</button>
+      </div>
+      <div class="hint">只读展示：包列表与该组织的绑定；写操作走后续页面。</div>
+    </div>
+    <div class="card">
+      <h2>包（角色）</h2>
+      <table><thead><tr><th>名称</th><th>编码</th><th>类型</th><th>版本</th><th>引用</th></tr></thead>
+        <tbody id="rolesBody"><tr><td colspan="5" class="hint">未加载</td></tr></tbody></table>
+    </div>
+    <div class="card">
+      <h2>绑定</h2>
+      <table><thead><tr><th>主体</th><th>包</th><th>范围</th><th>状态</th></tr></thead>
+        <tbody id="orgBindBody"><tr><td colspan="4" class="hint">未加载</td></tr></tbody></table>
+    </div>
+  </section>
+</main>
+<script>
+(function () {
+  var token = '';
+  try { token = localStorage.getItem('token') || ''; } catch (e) { token = ''; }
+  if (!token) {
+    document.getElementById('needLogin').classList.remove('hide');
+    document.getElementById('tabs').classList.add('hide');
+    return;
+  }
+  var subject = '';
+  try {
+    var payload = JSON.parse(decodeURIComponent(escape(atob(token.split('.')[1].replace(/-/g, '+').replace(/_/g, '/')))));
+    subject = 'grape:' + payload.sub;
+    document.getElementById('whoami').textContent = '主体：' + subject + '（用户 ' + (payload.username || '') + '）';
+  } catch (e) {
+    document.getElementById('whoami').textContent = '无法解析登录令牌中的用户信息';
+  }
+
+  function api(path, opts) {
+    opts = opts || {};
+    opts.headers = opts.headers || {};
+    opts.headers['Authorization'] = 'Bearer ' + token;
+    if (opts.body) opts.headers['Content-Type'] = 'application/json';
+    return fetch(path, opts).then(function (r) {
+      return r.text().then(function (t) {
+        var data; try { data = JSON.parse(t); } catch (e) { data = { raw: t }; }
+        if (!r.ok) throw new Error((data.error_code || data.detail && data.detail.error_code || r.status) + ' ' + (data.message || ''));
+        return data;
+      });
+    });
+  }
+
+  function esc(s) { return String(s == null ? '' : s).replace(/[&<>"]/g, function (c) { return ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'})[c]; }); }
+  function capName(it) { return it.name_zh || it.code || ''; }
+  function validText(ts) {
+    if (!ts) return '长期有效';
+    var diff = Number(ts) - Math.floor(Date.now() / 1000);
+    if (diff <= 0) return '已过期';
+    var d = Math.floor(diff / 86400);
+    return d >= 1 ? ('剩余 ' + d + ' 天') : ('剩余 ' + Math.max(1, Math.floor(diff / 3600)) + ' 小时');
+  }
+
+  // 我的权限
+  api('/api/authz/bindings?subject_ref=' + encodeURIComponent(subject))
+    .then(function (res) {
+      var items = res.items || [];
+      var body = document.getElementById('bindingsBody');
+      if (!items.length) { body.innerHTML = '<tr><td colspan="5" class="hint">暂无授权</td></tr>'; return; }
+      body.innerHTML = items.map(function (b) {
+        return '<tr><td>' + esc(b.bundle_code) + '</td><td><code>' + esc(b.scope_ref) + '</code></td><td>' +
+          esc((b.exclusions || []).join(', ') || '—') + '</td><td>' +
+          (b.status === 'active' ? '<span class="ok">生效</span>' : '<span class="warn">已撤销</span>') +
+          '</td><td>' + validText(b.valid_until) + '</td></tr>';
+      }).join('');
+    })
+    .catch(function (e) { document.getElementById('bindingsBody').innerHTML = '<tr><td colspan="5" class="err">' + esc(e.message) + '</td></tr>'; });
+
+  // 能力下拉
+  api('/api/authz/capabilities').then(function (res) {
+    var sel = document.getElementById('capSelect');
+    (res.items || []).forEach(function (it) {
+      var o = document.createElement('option');
+      o.value = it.code; o.textContent = capName(it) + '（' + it.code + '）';
+      sel.appendChild(o);
+    });
+  });
+
+  // 权限验证
+  document.getElementById('verifyBtn').onclick = function () {
+    var cap = document.getElementById('capSelect').value;
+    var scope = document.getElementById('verifyScope').value.trim();
+    var out = document.getElementById('verifyResult');
+    if (!cap || !scope) { out.innerHTML = '<span class="warn">请选择能力并填写范围</span>'; return; }
+    out.textContent = '验证中…';
+    api('/api/authz/effective?subject=' + encodeURIComponent(subject) +
+        '&capability=' + encodeURIComponent(cap) + '&scope=' + encodeURIComponent(scope))
+      .then(function (r) {
+        out.innerHTML = (r.allow ? '<span class="ok">允许</span>' : '<span class="no">拒绝</span>') +
+          ' · ' + esc(r.reason_zh || r.reason || '') +
+          '<div class="hint">命中：' + esc(r.matched || '—') + '</div>';
+      })
+      .catch(function (e) { out.innerHTML = '<span class="err">' + esc(e.message) + '</span>'; });
+  };
+
+  // 组织配置（只读）
+  document.getElementById('loadOrgBtn').onclick = function () {
+    var org = document.getElementById('orgId').value.trim();
+    if (!org) return;
+    document.getElementById('rolesBody').innerHTML = '<tr><td colspan="5" class="hint">加载中…</td></tr>';
+    api('/api/authz/roles?org_id=' + encodeURIComponent(org)).then(function (res) {
+      var items = res.items || [];
+      document.getElementById('rolesBody').innerHTML = items.length ? items.map(function (x) {
+        return '<tr><td>' + esc(x.name_zh || x.code) + '</td><td><code>' + esc(x.code) + '</code></td><td>' +
+          (x.is_system ? '系统' : '自定义') + '</td><td>v' + esc(x.version) + '</td><td>' + esc(x.refs || 0) + '</td></tr>';
+      }).join('') : '<tr><td colspan="5" class="hint">没有包</td></tr>';
+    }).catch(function (e) { document.getElementById('rolesBody').innerHTML = '<tr><td colspan="5" class="err">' + esc(e.message) + '</td></tr>'; });
+
+    document.getElementById('orgBindBody').innerHTML = '<tr><td colspan="4" class="hint">加载中…</td></tr>';
+    api('/api/authz/bindings?scope_ref=' + encodeURIComponent('org:' + org)).then(function (res) {
+      var items = res.items || [];
+      document.getElementById('orgBindBody').innerHTML = items.length ? items.map(function (b) {
+        return '<tr><td>' + esc(b.subject_ref) + '</td><td>' + esc(b.bundle_code) + '</td><td><code>' +
+          esc(b.scope_ref) + '</code></td><td>' + esc(b.status) + '</td></tr>';
+      }).join('') : '<tr><td colspan="4" class="hint">没有绑定</td></tr>';
+    }).catch(function (e) { document.getElementById('orgBindBody').innerHTML = '<tr><td colspan="4" class="err">' + esc(e.message) + '</td></tr>'; });
+  };
+
+  // tab 切换
+  var tabs = document.querySelectorAll('#tabs button');
+  Array.prototype.forEach.call(tabs, function (btn) {
+    btn.onclick = function () {
+      Array.prototype.forEach.call(tabs, function (b) { b.classList.remove('on'); });
+      btn.classList.add('on');
+      ['mine', 'verify', 'org'].forEach(function (name) {
+        document.getElementById('tab-' + name).classList.toggle('hide', name !== btn.dataset.tab);
+      });
+    };
+  });
+})();
+</script>
+</body>
+</html>
