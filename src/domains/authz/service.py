@@ -401,13 +401,15 @@ def default_caps(subject: dict, scope_ref: str) -> set[str]:
     mode = org_default(org)
     if mode == "none":
         return set()
-    if mode == "selected":
-        row = db.conn().execute(
-            "SELECT default_read FROM grape_t_auth_org_repo WHERE org_id=? AND repo_key=?",
-            (org, repo),
-        ).fetchone()
-        if not row or not int(row["default_read"]):
-            return set()
+    # FR-06：默认档必须校验仓库归属——归属未知即 fail-closed（all 也不放行）
+    row = db.conn().execute(
+        "SELECT default_read FROM grape_t_auth_org_repo WHERE org_id=? AND repo_key=?",
+        (org, repo),
+    ).fetchone()
+    if not row:
+        return set()
+    if mode == "selected" and not int(row["default_read"]):
+        return set()
     if not _is_member(subject, org):
         return set()
     rows = db.conn().execute(
@@ -489,6 +491,9 @@ def decide(req: dict) -> dict:
     if domain == "self":
         if subject["kind"] != "human" or (actor and actor["id"] != subject["id"]):
             return _d(False, SELF_SCOPE_DENIED)
+        hit = _find_deny(eff["id"], "self", cap["code"])
+        if hit:
+            return _d(False, EXPLICIT_DENY, f"deny_rule {hit['scope_ref']}")
         return _d(True, ALLOW, "self 域：本人 + human")
 
     parts = _parse_scope(scope_ref)

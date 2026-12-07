@@ -21,6 +21,7 @@ def svc(tmp_path, monkeypatch):
     service.grant("grape:1", "org-member", "org:acme")
     service.grant("grape:2", "org-member", "org:acme")
     service.grant("grape:1", "repo-writer", "org:acme/repo:A")
+    service.add_org_repo("acme", "A", True)
     yield service
     db.reset()
 
@@ -135,3 +136,32 @@ def test_credential_deny_tier(svc):
     res = svc.decide({"subject": "grape:1", "capability": "repo.code.read",
                       "scope": "org:acme/repo:A", "credential": _cred(tier="deny")})
     assert res["reason"] == "CREDENTIAL_NARROWED"
+
+
+def test_org_default_all_requires_known_repo(svc):
+    """FR-06：all 也必须校验仓库归属；未登记仓 → fail-closed。"""
+    svc.set_org_default("acme", "all")
+    unknown = svc.decide({"subject": "grape:2", "capability": "repo.code.read",
+                          "scope": "org:acme/repo:B", "credential": _cred()})
+    assert unknown["allow"] is False
+    svc.add_org_repo("acme", "B", True)
+    known = svc.decide({"subject": "grape:2", "capability": "repo.code.read",
+                        "scope": "org:acme/repo:B", "credential": _cred()})
+    assert known["allow"] is True
+
+
+def test_platform_deny_covers_fifth_domain(svc):
+    svc.grant("grape:1", "platform-admin", "platform")
+    svc.add_deny("platform", "platform.config.write")
+    res = svc.decide({"subject": "grape:1", "capability": "platform.config.write",
+                      "scope": "platform", "credential": _cred()})
+    assert res["allow"] is False
+    assert res["reason"] == "EXPLICIT_DENY"
+
+
+def test_self_deny_is_not_bypassed(svc):
+    svc.add_deny("self", "self.credential.read")
+    res = svc.decide({"subject": "grape:1", "capability": "self.credential.read",
+                      "scope": "self", "credential": _cred()})
+    assert res["allow"] is False
+    assert res["reason"] == "EXPLICIT_DENY"

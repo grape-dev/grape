@@ -123,3 +123,9 @@ def test_contract_version_mismatch_is_503(client):
         "subject": "grape:9", "capability": "repo.code.read", "scope": "org:acme/repo:A",
     })
     assert res.status_code == 503
+
+
+def test_check_batch_rejects_over_200(client):
+    items = [{"subject": "x", "capability": "repo.code.read", "scope": "org:a/repo:b"}] * 201
+    res = client.post("/v1/check_batch", json={"items": items})
+    assert res.status_code == 422

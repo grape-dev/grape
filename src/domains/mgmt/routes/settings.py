@@ -77,6 +77,10 @@ def _resolve_repo_key(owner_repo: str, provider: str = "") -> str:
 
 @router.get("/credentials", operation_id="settings_credentials_get", summary="Get third-party credential status", description="Returns the status of third-party credentials (VCS platform PATs from the platform-card catalog, plus huawei-cloud/codearts) for the current user. Credential secrets (AK/SK/tokens) are never returned in plaintext; only existence flags are exposed.")
 def get_credentials(user: dict = Depends(require_no_session_token), repo_key: str = ""):
+    # 新 auth：凭据读属 self 域，只允许本人（off / shadow / enforce）
+    from src.api.authz_pep_guard import guard_scope
+    guard_scope(user, "self.credential.read", "self")
+
     # 契约登记（2026-11-18，#3200）：legacy 键 gitcode.api_token_exists / github.token_exists
     # 由"含 OAuth 令牌"改为"仅凭据域 PAT"；令牌来源改由 platform_auth.token_source /
     # oauth_bound 表达。仓内消费方为零（前端已改用 <p>_pat.exists + platform_auth），
@@ -293,6 +297,10 @@ def reveal_credential(body: CredentialRevealBody, user: dict = Depends(require_n
     - 明文仅当次返回：Cache-Control: no-store
     - 高频告警：窗口内取回次数达到阈值 → 429（服务端告警日志 + 用户提示）
     """
+    # 新 auth：取回明文比读状态更敏感，仍属 self 域且只允许本人
+    from src.api.authz_pep_guard import guard_scope
+    guard_scope(user, "self.credential.read", "self")
+
     from src.domains.mgmt.auth.password import verify_password
     from src.domains.mgmt.auth.grape_account_db import get_grape_account_by_id
     from src.domains.mgmt.auth import audit as auth_audit
