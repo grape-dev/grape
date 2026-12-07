@@ -8451,6 +8451,69 @@
         "x-token-scope": "user_only"
       }
     },
+    "/api/chat/file/{conv_id}/{filename}": {
+      "get": {
+        "tags": [
+          "chat",
+          "chat"
+        ],
+        "summary": "Serve Chat File",
+        "description": "A9：附件读取端点鉴权 + 会话归属校验（同 chat.py 其余端点口径）。\n\n- 未带凭据/凭据无效 → 401（get_current_user_or_api_key）；\n- 会话不存在 → 404（信息隐藏，不暴露他人会话存在性）；\n- 会话存在但不属于当前用户 → 403；\n- A5：读回经存储抽象（read_object），OBS/本地同一路径，不再直读本地磁盘。",
+        "operationId": "serve_chat_file_api_chat_file__conv_id___filename__get",
+        "parameters": [
+          {
+            "name": "conv_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Conv Id"
+            }
+          },
+          {
+            "name": "filename",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Filename"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
     "/api/chat/send": {
       "post": {
         "tags": [
@@ -40119,7 +40182,9 @@
   },
   "x-changelog": {
     "version": "2.3.1b1",
-    "added": [],
+    "added": [
+      "/api/chat/file/{conv_id}/{filename}"
+    ],
     "removed": [],
     "deprecated": [
       "/api/dashboard/efficiency"
@@ -40199,7 +40264,7 @@
     ],
     "breaking_version": "2.3.1b1"
   },
-  "x-endpoint-count": 435,
+  "x-endpoint-count": 436,
   "x-groups": [
     "a2a",
     "agents",
@@ -40238,6 +40303,6 @@
     "track",
     "version"
   ],
-  "x-source-commit": "ba892a2098",
-  "x-generated-at": "2026-12-07T15:11:09.941366+00:00"
+  "x-source-commit": "04f24b6da6",
+  "x-generated-at": "2026-12-07T15:24:55.628887+00:00"
 }
