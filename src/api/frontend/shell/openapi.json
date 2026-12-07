@@ -39807,85 +39807,6 @@
         },
         "type": "object",
         "title": "ProgressBody"
-      },
-      "FeedbackBody": {
-        "properties": {
-          "seq": {
-            "type": "integer",
-            "title": "Seq"
-          },
-          "feedback_type": {
-            "type": "string",
-            "title": "Feedback Type",
-            "default": "create_issue"
-          },
-          "comment": {
-            "type": "string",
-            "title": "Comment",
-            "default": ""
-          }
-        },
-        "type": "object",
-        "required": [
-          "seq"
-        ],
-        "title": "FeedbackBody"
-      },
-      "ConfigBody": {
-        "properties": {
-          "sandbox_mode": {
-            "type": "string",
-            "title": "Sandbox Mode",
-            "default": "required"
-          },
-          "degrade_policy": {
-            "type": "string",
-            "title": "Degrade Policy",
-            "default": "compatible"
-          }
-        },
-        "type": "object",
-        "title": "ConfigBody",
-        "description": "沙箱配置 body。"
-      },
-      "WhitelistBody": {
-        "properties": {
-          "backend_name": {
-            "type": "string",
-            "title": "Backend Name"
-          },
-          "domain": {
-            "type": "string",
-            "title": "Domain"
-          },
-          "method": {
-            "type": "string",
-            "title": "Method"
-          },
-          "path_prefix": {
-            "type": "string",
-            "title": "Path Prefix",
-            "default": "*"
-          },
-          "scheme": {
-            "type": "string",
-            "title": "Scheme",
-            "default": "https"
-          },
-          "port": {
-            "type": "integer",
-            "title": "Port",
-            "default": 443
-          }
-        },
-        "type": "object",
-        "required": [
-          "backend_name",
-          "domain",
-          "method"
-        ],
-        "title": "WhitelistBody",
-        "description": "五维白名单规则 body。"
       }
     },
     "securitySchemes": {
@@ -39907,9 +39828,7 @@
   },
   "x-changelog": {
     "version": "2.3.1b1",
-    "added": [
-      "/api/repos/{owner}/{repo}/issue-closed-autoclose"
-    ],
+    "added": [],
     "removed": [],
     "deprecated": [
       "/api/dashboard/efficiency"
@@ -40028,11 +39947,6 @@
     "track",
     "version"
   ],
-  "x-source-commit": "eebd89cd3",
-  "x-generated-at": "2026-12-07T02:47:31.437024+00:00",
-  "tags": [],
-  "x-contract-missing-groups": [],
-  "x-contract-missing-operations": 0,
-  "x-contract-complete": false,
-  "x-contract-degraded-reason": "OpenAPI contract degraded: endpoint_count=431 (baseline exact=429, baseline groups=36). Refusing to serve a contract that deviates from the baseline (see contracts/openapi_baseline.json and contracts/required_operations.json). For intentional changes, re-baseline: python scripts/regenerate_openapi.py --update-baseline --reason '<contract change note>'"
+  "x-source-commit": "3fd62d78d",
+  "x-generated-at": "2026-12-07T03:53:50.579212+00:00"
 }

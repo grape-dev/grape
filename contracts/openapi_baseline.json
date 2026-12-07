@@ -1,7 +1,7 @@
 {
   "contract_version": "2.3.1b1",
-  "endpoint_count": 429,
-  "min_endpoint_count": 386,
+  "endpoint_count": 431,
+  "min_endpoint_count": 387,
   "groups": [
     "a2a",
     "agents",
@@ -40,6 +40,6 @@
     "track",
     "version"
   ],
-  "change_reason": "merged re-baseline (dev 7d8e3f46 + branch A14 refresh): union of dev 2.3.1b1 structure changes and the branch-registered obs sandbox/plugin observability endpoints; endpoint_count to be regenerated from the merged tree",
-  "source_commit": "dev-merge-pending"
+  "change_reason": "PR #3058 round-7 contract closure: absorb the two endpoints that drifted past the frozen 429 baseline after the dev merges (issue-closed-autoclose GET + wizard feedback bodies); also re-stamp all three contract artifact footers onto one rewritten-head generation (A14)",
+  "source_commit": "3fd62d78d"
 }
