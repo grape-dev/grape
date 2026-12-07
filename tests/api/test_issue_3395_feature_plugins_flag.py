@@ -2,10 +2,10 @@
 
 Seam（公开接口，不测内部实现）：
 1. 服务端单一下发源 `src.api.frontend_flags`：默认开启；仅 0/false/no/off 关闭。
-2. shell HTML 路由 `/`：
-   - flag=1（默认）：`window.__FEATURES__.plugins === true`，侧边栏 nav-plugins 保留；
-   - flag=0：`window.__FEATURES__.plugins === false`，`<a id="nav-plugins">` 整块不输出，
-     根 `<html>` 带 `data-plugins-off="1"`。
+2. shell HTML 路由 `/`（2026-12 导航改造后语义）：flag 只注入
+   `window.__FEATURES__` 与根 `data-plugins-off="1"`；插件入口门控由前端
+   `v-if="showPlugins"`（读 __FEATURES__）承担，服务端不摘导航块（市场聚合入口
+   nav-scene-market 为场景/技能/插件共用）。
 3. 后端 API 保留：两种 flag 下 `GET /api/plugins` 均 200（不因开关下线）。
 """
 import pytest
@@ -70,7 +70,7 @@ def test_apply_feature_flags_on_keeps_nav(monkeypatch):
     assert "data-plugins-off" not in out
 
 
-def test_apply_feature_flags_off_strips_nav_and_marks_html(monkeypatch):
+def test_apply_feature_flags_off_marks_html_and_keeps_nav(monkeypatch):
     from src.api import frontend_flags as ff
 
     monkeypatch.setenv("GRAPE_FEATURE_PLUGINS", "0")
@@ -96,7 +96,7 @@ def test_apply_feature_flags_is_idempotent(monkeypatch):
     assert twice.count('data-plugins-off="1"') == 1
 
 
-def test_shell_route_flag_on_keeps_nav_plugin(monkeypatch):
+def test_shell_route_flag_on_keeps_market_entry(monkeypatch):
     monkeypatch.setenv("GRAPE_FEATURE_PLUGINS", "1")
     client = TestClient(_frontend_app())
     r = client.get("/")
@@ -107,7 +107,7 @@ def test_shell_route_flag_on_keeps_nav_plugin(monkeypatch):
     assert '"plugins": true' in r.text or '"plugins":true' in r.text
 
 
-def test_shell_route_flag_off_hides_nav_plugin(monkeypatch):
+def test_shell_route_flag_off_keeps_market_entry(monkeypatch):
     monkeypatch.setenv("GRAPE_FEATURE_PLUGINS", "0")
     client = TestClient(_frontend_app())
     r = client.get("/")

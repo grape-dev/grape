@@ -47,8 +47,8 @@ log = logging.getLogger(__name__)
 #: 「防 Prompt 膨胀」定性约束的量化占位），已登记 PR 待决策清单；定值前可经
 #: PLUGIN_LIST_MAX env 调整。不得表述为实测/厂商值。
 PLUGIN_LIST_MAX = env_int(
-    "PLUGIN_LIST_MAX", 20,
-    why="能力清单条目上限（B2 待定值：Spec Risks 定性约束的临时工程占位，见 PR #3058 待决策清单）")
+    "PLUGIN_LIST_MAX", 20, maximum=200,
+    why="能力清单条目上限（B2 待定值：Spec Risks 定性约束的临时工程占位，见 PR #3058 待决策清单；上界 200 防 Prompt 膨胀防护失效）")
 
 # (repo_key, scene_id) -> (ts, items)
 _CAP_CACHE: dict = {}
@@ -56,8 +56,8 @@ _CAP_CACHE: dict = {}
 #: <undecided: 需缓存命中/陈旧窗口测量>——默认 60 为临时工程值（在「停用立即生效
 #: 需跨进程现查 disabled 名单」与「任务下发 DB 查询频度」之间的折中），登记待决策。
 _CAP_CACHE_TTL = env_int(
-    "PLUGIN_CAP_CACHE_TTL", 60,
-    why="能力缓存 TTL（B2 待定值：临时工程折中，见 PR #3058 待决策清单）")
+    "PLUGIN_CAP_CACHE_TTL", 60, maximum=600,
+    why="能力缓存 TTL（B2 待定值：临时工程折中，见 PR #3058 待决策清单；上界 600s 防「停用立即生效」语义退化）")
 
 
 def invalidate_plugin_cache() -> None:

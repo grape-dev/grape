@@ -67,7 +67,7 @@ _DISPATCH_TIMEOUT_SEC = env_int(
 
 #: ``dispatching`` 认领的有效期（秒）。进程崩溃或 ``_update_marker`` 写失败会让标记
 #: 永久停在 dispatching，若不做超时回退，后续触发恒 skipped、补派永久断链。
-#: B2 真派生（PR #3058 round-9 Critical）：TTL 必须随派发超时放大——否则运维把
+#: B2 真派生：TTL 必须随派发超时放大——否则运维把
 #: HANDOFF_DISPATCH_TIMEOUT_SEC 调大后认领先过期，另一触发可重复派发，去重防线失效。
 #: 4x 余量覆盖线程调度/日志落盘抖动；重复派发的最终防线仍是端点规范交棒键去重。
 _CLAIM_TTL_SEC = 4 * _DISPATCH_TIMEOUT_SEC

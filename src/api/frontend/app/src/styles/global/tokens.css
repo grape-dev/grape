@@ -186,18 +186,17 @@
     --glass-border: rgba(255,255,255,.10);
     --glass-hero: var(--glass);
     --glass-hero-strong: var(--glass-strong);
-    --sh: 0 1px 2px rgba(0,0,0,.34);
-  
-  --chart-danger: #e5646b;
-  --chart-info: #6d9be8;
-  --chart-success: #4ade80;
-  --chart-warn: #d4a373;
-  --chart-warn-soft: rgba(245, 158, 11, 0.2);
-  --scope-official-1: #8fb9a1;
-  --scope-official-2: #5f8a70;
-  --scope-repo-1: #a3bad6;
-  --scope-repo-2: #6880a5;
-  --scope-user-1: #b3abd4;
-  --scope-user-2: #8a7fa8;
+      --sh: 0 1px 2px rgba(0,0,0,.34);
+    --chart-danger: #e5646b;
+    --chart-info: #6d9be8;
+    --chart-success: #4ade80;
+    --chart-warn: #d4a373;
+    --chart-warn-soft: rgba(245, 158, 11, 0.2);
+    --scope-official-1: #8fb9a1;
+    --scope-official-2: #5f8a70;
+    --scope-repo-1: #a3bad6;
+    --scope-repo-2: #6880a5;
+    --scope-user-1: #b3abd4;
+    --scope-user-2: #8a7fa8;
 }
 }

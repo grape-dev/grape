@@ -7,6 +7,7 @@
 """
 
 from src.kernel import config
+from src.kernel.config import env_int
 
 
 def test_env_int_uses_default_when_unset(monkeypatch):
@@ -58,3 +59,20 @@ def test_takeover_zip_cap_falls_back_when_dirty(monkeypatch):
     monkeypatch.setenv("SKILL_MAX_EXTRACT_BYTES", "2048")
     monkeypatch.setenv("SKILL_TAKEOVER_ZIP_MAX_BYTES", "4MB")
     assert takeover_engine._skill_zip_max_bytes() == 2048
+
+def test_env_int_clamps_above_maximum(monkeypatch):
+    """B2 上界防护（PR #3058）：越上界钳制到上界值（显式调大的最近合法值），不回退默认。"""
+    monkeypatch.setenv("T3_TEST_ENV_INT", "5000")
+    assert env_int("T3_TEST_ENV_INT", 20, maximum=200) == 200
+
+
+def test_env_int_maximum_none_keeps_value(monkeypatch):
+    """无上界声明（default None）时行为不变：不钳制。"""
+    monkeypatch.setenv("T3_TEST_ENV_INT", "5000")
+    assert env_int("T3_TEST_ENV_INT", 20) == 5000
+
+
+def test_env_int_maximum_within_bound(monkeypatch):
+    """界内值原样通过。"""
+    monkeypatch.setenv("T3_TEST_ENV_INT", "150")
+    assert env_int("T3_TEST_ENV_INT", 20, maximum=200) == 150

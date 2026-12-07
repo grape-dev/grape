@@ -218,13 +218,18 @@ log = logging.getLogger("devops-bot")
 log.addFilter(_RequestIdFilter())
 
 
-def env_int(name: str, default: int, *, minimum: int = 1, why: str = "") -> int:
+def env_int(name: str, default: int, *, minimum: int = 1,
+            maximum: int | None = None, why: str = "") -> int:
     """受控读取整型环境变量：非法/越界一律回退默认值并告警，绝不在 import 期抛错。
 
     CS3-08 整改（PR #2871）：`int(os.environ.get(...))` 直接写在模块顶层时，运维把
     env 填成 `100MB` / 空串会抛 ValueError，连带导入该模块的路由整体启动失败。
     上限类的 env（如 `SKILL_MAX_EXTRACT_BYTES`）由多个模块共用，统一走本函数，
     保证同一枚 env 在各处解析结果一致。
+
+    ``maximum``（B2 上界防护，PR #3058）：有界语义的 env 必须声明上界——否则运维
+    可把保护性上限（如 Prompt 膨胀防护、缓存 TTL）调到失去防护的量级。越上界
+    取上界值并告警（钳制而非回退默认：调用方已显式想调大，语义最近的合法值是上界）。
     """
     raw = os.environ.get(name)
     if raw is None or str(raw).strip() == "":
@@ -239,6 +244,10 @@ def env_int(name: str, default: int, *, minimum: int = 1, why: str = "") -> int:
         log.warning(f"config: env {name}={val} 小于下界 {minimum}，按 {minimum} 处理"
                     + (f"（{why}）" if why else ""))
         return minimum
+    if maximum is not None and val > maximum:
+        log.warning(f"config: env {name}={val} 大于上界 {maximum}，按 {maximum} 处理"
+                    + (f"（{why}）" if why else ""))
+        return maximum
     return val
 
 # ====== 目录常量 ======
