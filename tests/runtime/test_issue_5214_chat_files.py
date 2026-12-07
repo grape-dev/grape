@@ -175,7 +175,8 @@ def test_enc_key_survives_process_restart_roundtrip(monkeypatch):
     chat_files.reset_chat_file_enc_key()
     conv_id = _conv_id()
     _ensure_conversation(conv_id, UID)
-    saved = _save_chat_files(_file_data(), conv_id)
+    raw = _xlsx_bytes()
+    saved = _save_chat_files(_file_data(raw=raw), conv_id)
 
     key_path = os.path.join(CHAT_FILE_STORAGE_DIR, ".enc_key")
     assert os.path.isfile(key_path)
@@ -195,7 +196,7 @@ def test_enc_key_survives_process_restart_roundtrip(monkeypatch):
     app.dependency_overrides[get_current_user_or_api_key] = lambda: {"id": UID, "username": "owner"}
     r = client.get(saved[0]["url"])
     assert r.status_code == 200, r.text[:200]
-    assert r.content == _xlsx_bytes()
+    assert r.content == raw
 
 
 def test_enc_key_corrupt_file_raises_encryption_unavailable(monkeypatch):
