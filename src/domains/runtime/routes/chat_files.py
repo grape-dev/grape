@@ -93,7 +93,8 @@ _enc_key = None
 
 def _load_enc_key() -> bytes | None:
     """加密 key 解析：env GRAPE_CHAT_FILE_ENC_KEY（hex/base64，32 字节）优先；
-    未配置时在存储根生成 .enc_key（0600，仅本地单机语义）。
+    未配置时本地降级先回读存储根已有 .enc_key（重启不换 key），不存在才生成
+    并落盘（0600，仅本地单机语义）；OBS 分支提前返回、不读写本地 key 文件。
 
     多实例/OBS 部署必须显式设置 env key（实例间共享同一 key 才能互读）。
     <undecided: 需要密钥轮换/托管方案（KMS）决策，见 docs/issue-5214/pending-values.md>
@@ -120,24 +121,44 @@ def _load_enc_key() -> bytes | None:
         else:
             from src.domains.runtime.storage import get_storage as _get_obs
             if _get_obs() is not None:
-                # CS5-03：OBS 后端必须显式配置 env key（多实例共享）；禁止静默明文写对象
+                # CS5-03：OBS 后端必须显式配置 env key（多实例共享）；禁止静默明文写对象，
+                # 也不得在 OBS 语义下读写本地 .enc_key 文件——提前返回，不落任何文件。
                 log.error("chat file encryption: GRAPE_CHAT_FILE_ENC_KEY required with "
                           "OBS-backed storage; refusing unencrypted writes")
-                key = None
-            else:
-                import secrets as _secrets
-                key = _secrets.token_bytes(32)
+                _enc_key = None
+                return _enc_key
+            # C1 第 4 轮：本地降级先**回读**已有 .enc_key（重启后进程内缓存丢失，
+            # 仍能用同一把 key 解密旧附件）；不存在才生成新 key 并落盘（0600）。
             key_path = os.path.join(CHAT_FILE_STORAGE_DIR, ".enc_key")
+            key = None
             try:
                 os.makedirs(CHAT_FILE_STORAGE_DIR, exist_ok=True)
-                with open(key_path, "wb") as f:
-                    f.write(key)
-                os.chmod(key_path, 0o600)
-                log.info("chat file encryption: generated local .enc_key "
-                         "(set GRAPE_CHAT_FILE_ENC_KEY for multi-instance deployments)")
+                try:
+                    with open(key_path, "rb") as f:
+                        key = f.read()
+                except FileNotFoundError:
+                    key = None
+                if key is not None and len(key) != 32:
+                    # 已存在的 key 文件损坏/长度不对：不是"没有 key"，统一抛
+                    # EncryptionUnavailable（消 TypeError/静默禁用错型），避免拿错误
+                    # 长度的 key 走 AESGCM 后炸出底层异常。
+                    raise EncryptionUnavailable(
+                        f"chat file local .enc_key corrupt (length={len(key)}, expect 32); "
+                        "fix or remove the file, or set GRAPE_CHAT_FILE_ENC_KEY")
+                if key is None:
+                    import secrets as _secrets
+                    key = _secrets.token_bytes(32)
+                    with open(key_path, "wb") as f:
+                        f.write(key)
+                    os.chmod(key_path, 0o600)
+                    log.info("chat file encryption: generated local .enc_key "
+                             "(set GRAPE_CHAT_FILE_ENC_KEY for multi-instance deployments)")
+            except EncryptionUnavailable:
+                raise
             except OSError as e:
-                log.warning(f"chat file enc key persist failed, encryption disabled: {e}")
-                key = None
+                # 落盘失败与其它失败路径统一为 EncryptionUnavailable 错型
+                raise EncryptionUnavailable(
+                    f"chat file enc key persist failed: {e}") from e
         _enc_key = key
         return _enc_key
 

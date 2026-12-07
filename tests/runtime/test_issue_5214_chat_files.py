@@ -168,6 +168,63 @@ def test_saved_object_is_encrypted_at_rest():
     assert not blob.startswith(b"PK")
 
 
+def test_enc_key_survives_process_restart_roundtrip(monkeypatch):
+    """C1 第 4 轮：重启复现——清进程内 key 缓存 + 重新 _load_enc_key，
+    回读同一把 .enc_key，旧附件仍可解密读回。"""
+    monkeypatch.delenv("GRAPE_CHAT_FILE_ENC_KEY", raising=False)
+    chat_files.reset_chat_file_enc_key()
+    conv_id = _conv_id()
+    _ensure_conversation(conv_id, UID)
+    saved = _save_chat_files(_file_data(), conv_id)
+
+    key_path = os.path.join(CHAT_FILE_STORAGE_DIR, ".enc_key")
+    assert os.path.isfile(key_path)
+    key_before = chat_files._load_enc_key()
+    assert key_before is not None and len(key_before) == 32
+
+    # 模拟重启：进程内缓存清空，重新走 _load_enc_key（应回读而非重新生成）
+    chat_files.reset_chat_file_enc_key()
+    key_after = chat_files._load_enc_key()
+    assert key_after == key_before
+    with open(key_path, "rb") as f:
+        assert f.read() == key_before
+
+    # 旧附件仍可解密读回
+    from fastapi.testclient import TestClient
+    client = TestClient(app)
+    app.dependency_overrides[get_current_user_or_api_key] = lambda: {"id": UID, "username": "owner"}
+    r = client.get(saved[0]["url"])
+    assert r.status_code == 200, r.text[:200]
+    assert r.content == _xlsx_bytes()
+
+
+def test_enc_key_corrupt_file_raises_encryption_unavailable(monkeypatch):
+    """C1 第 4 轮：.enc_key 损坏（长度≠32）→ 统一 EncryptionUnavailable 错型。"""
+    monkeypatch.delenv("GRAPE_CHAT_FILE_ENC_KEY", raising=False)
+    os.makedirs(CHAT_FILE_STORAGE_DIR, exist_ok=True)
+    key_path = os.path.join(CHAT_FILE_STORAGE_DIR, ".enc_key")
+    with open(key_path, "wb") as f:
+        f.write(b"short-corrupt")
+    chat_files.reset_chat_file_enc_key()
+    with pytest.raises(chat_files.EncryptionUnavailable):
+        chat_files._load_enc_key()
+    shutil.rmtree(CHAT_FILE_STORAGE_DIR, ignore_errors=True)
+    chat_files.reset_chat_file_enc_key()
+
+
+def test_obs_backend_without_env_key_writes_no_local_key_file(monkeypatch):
+    """C1 第 4 轮：OBS 后端缺 env key → 提前返回，不写本地 .enc_key
+    （旧实现会落到 f.write(None) 的 TypeError 错型）。"""
+    monkeypatch.delenv("GRAPE_CHAT_FILE_ENC_KEY", raising=False)
+    from unittest.mock import patch
+    with patch("src.domains.runtime.storage.get_storage", return_value=object()):
+        chat_files.reset_chat_file_enc_key()
+        key = chat_files._load_enc_key()
+    assert key is None
+    assert not os.path.exists(os.path.join(CHAT_FILE_STORAGE_DIR, ".enc_key"))
+    chat_files.reset_chat_file_enc_key()
+
+
 def test_understand_files_injects_xlsx_content():
     text = _understand_files(_file_data())
     assert "销售表" in text
