@@ -1046,13 +1046,19 @@ BWRAP_RW_ENGINE = {
 
 
 # ===== 模型流瞬时异常自动重试（issue #403，判定层收口）=====
-# 对可重试的流类瞬时异常（上游 IAM 瞬断/流中断/exit 0 空输出）在任务终态
+# 对可重试的流类瞬时异常（上游 IAM 瞬断/流中断/network error/exit 0 空输出）在任务终态
 # 收敛点延迟 requeue 重跑：
 # - GRAPE_TRANSIENT_RETRY_MAX：最大重试次数（默认 3；0 = 关闭自动重试）
-# - GRAPE_TRANSIENT_RETRY_BASE：指数退避基数秒（第 n 次重试前等待 base × 2^n，封顶 300s）
-# 注意：非瞬时错误（鉴权/配置）与有写操作证据的失败不重试（transient_retry.py 分类器+闸门）。
+# - GRAPE_TRANSIENT_RETRY_BASE：指数退避基数秒（第 n 次重试前等待 base × 2^n）
+# - GRAPE_TRANSIENT_RETRY_MAX_DELAY：单次退避间隔上限秒（默认 300s，禁止无限放大）
+# - GRAPE_TRANSIENT_RETRY_BUDGET：累计退避总预算秒（默认 900s；0 = 不限预算，仅受 MAX 约束）
+# Issue #5068：初始间隔 / 最大间隔 / 总预算三者均可配置，预算耗尽后结构化失败原因
+# 区分「可重试（可重新派发）」与「需人工介入」。
+# 注意：非瞬时错误（鉴权/配置/模型不存在）与有写操作证据的失败不重试（transient_retry.py 分类器+闸门）。
 GRAPE_TRANSIENT_RETRY_MAX = max(0, int(os.environ.get("GRAPE_TRANSIENT_RETRY_MAX", "3") or 3))
 GRAPE_TRANSIENT_RETRY_BASE = max(1, int(os.environ.get("GRAPE_TRANSIENT_RETRY_BASE", "10") or 10))
+GRAPE_TRANSIENT_RETRY_MAX_DELAY = max(1, int(os.environ.get("GRAPE_TRANSIENT_RETRY_MAX_DELAY", "300") or 300))
+GRAPE_TRANSIENT_RETRY_BUDGET = max(0, int(os.environ.get("GRAPE_TRANSIENT_RETRY_BUDGET", "900") or 900))
 
 # ===== Admin Console =====
 ADMIN_CONSOLE_URL = os.environ.get("ADMIN_CONSOLE_URL", "").rstrip("/")

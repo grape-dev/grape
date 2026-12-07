@@ -342,5 +342,8 @@
   "engine_priority_high": "High",
   "engine_priority_mid": "Medium",
   "engine_priority_low": "Low",
-  "engine_priority_hint": "Instance binding only: this engine yields when a higher-priority engine in the pool can take the task. Unset = lowest tier."
+  "engine_priority_hint": "Instance binding only: this engine yields when a higher-priority engine in the pool can take the task. Unset = lowest tier.",
+  "linked_repo_hosted": "Managed",
+  "linked_repo_unmanaged": "Not managed",
+  "linked_repo_branch_fallback": "Unable to load branches for an unmanaged repo; defaulted to main"
 }
