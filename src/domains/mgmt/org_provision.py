@@ -1,6 +1,7 @@
 """Organization repository and default scene provisioning."""
 from __future__ import annotations
 
+import os
 import re
 import threading
 import time
@@ -36,6 +37,11 @@ from src.domains.mgmt.user.org_db import (
 from src.kernel.config import log
 from src.kernel.lock import acquire_lock, release_lock, renew_lock
 from src.kernel.repo_key import from_repo_key, to_repo_key
+
+#: 组织关联就绪后延迟多久触发仓库清单同步（秒）——给 provisioning 结果落库可见留出窗口。
+#: 数值来源：待测量（undecided: 需要 provisioning 落库可见性测量）；ENV 可覆盖。
+ORG_PROVISION_INVENTORY_SYNC_DELAY_SECONDS = float(
+    os.environ.get("ORG_PROVISION_INVENTORY_SYNC_DELAY_SECONDS", "2.0"))
 
 
 _ORG_LOCKS: dict[str, threading.RLock] = {}
@@ -1356,7 +1362,8 @@ def _schedule_repo_inventory_sync(org_id: str) -> None:
     try:
         from src.domains.mgmt.org_repo_inventory import schedule_inventory_sync
 
-        schedule_inventory_sync(org_id, trigger="provision", delay=2.0)
+        schedule_inventory_sync(org_id, trigger="provision",
+                                delay=ORG_PROVISION_INVENTORY_SYNC_DELAY_SECONDS)
     except Exception as exc:  # noqa: BLE001 - 钩子失败不影响供给
         log.warning(f"org_provision inventory sync hook failed org={org_id}: {exc}")
 

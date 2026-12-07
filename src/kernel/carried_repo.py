@@ -2,7 +2,8 @@
 
 三处入口（A2A 事件、Issue 卡片、会话任务）此前各写一份「读取
 carried_context 里的 target_repo_key」逻辑，且都用 ``card[10]`` 位置索引
-取列；issue_card_row 列序一变即三处同时静默返回空。此处收敛为单一解析点。
+取列；issue_card_row 列序一变即三处同时静默返回空。此处收敛为单一解析点，
+调用方改为具名查询 ``issue_carried_context_row``，不再按下标取列。
 """
 
 from __future__ import annotations

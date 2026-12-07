@@ -68,6 +68,19 @@ REASON_UPSTREAM_ERROR = "UPSTREAM_ERROR"
 REASON_UNSUPPORTED_PROVIDER = "UNSUPPORTED_PROVIDER"
 REASON_MISSING_CREDENTIAL = "MISSING_CREDENTIAL"
 REASON_ORG_PERSONAL = "ORG_PERSONAL"
+
+# ---- 运行参数（评审 CS2-01：不散落魔法数字；ENV 可覆盖）----
+#: 同组织同步的进程内锁等待。正常路径先由 _INFLIGHT 短路，只有 _INFLIGHT 与锁
+#: 不同步的兜底才走到这里；等超过该值说明另一线程确实在跑，直接报 busy 比排队收益大。
+#: 数值来源：待测量（undecided: 需要同步锁竞争/慢库压测）——当前取保守初值，不作实测结论。
+ORG_REPO_INVENTORY_LOCK_TIMEOUT_SECONDS = float(
+    os.environ.get("ORG_REPO_INVENTORY_LOCK_TIMEOUT_SECONDS", "1"))
+#: 存量补全每轮最多处理的组织数（有界，避免一轮 sweep 打爆上游）。
+ORG_REPO_INVENTORY_BACKFILL_LIMIT = int(
+    os.environ.get("ORG_REPO_INVENTORY_BACKFILL_LIMIT", "3"))
+#: 存量补全只挑「超过该秒数未成功同步」的组织（与 TTL/退避同量纲）。
+ORG_REPO_INVENTORY_BACKFILL_MIN_AGE_SECONDS = int(
+    os.environ.get("ORG_REPO_INVENTORY_BACKFILL_MIN_AGE_SECONDS", "600"))
 REASON_ORG_NOT_FOUND = "ORG_NOT_FOUND"
 
 _DEFAULT_PAGE_SIZE = 100      # 上游 per_page 上限
@@ -604,7 +617,7 @@ def sync_org_inventory(org_id: str, *, actor_id: str = "", trigger: str = "manua
         return {**(current or _empty_state(org_id)), "cached": bool(current),
                 "busy": True, "synced": False}
     lock = _org_lock(org_id)
-    acquired = lock.acquire(timeout=1)
+    acquired = lock.acquire(timeout=ORG_REPO_INVENTORY_LOCK_TIMEOUT_SECONDS)
     if not acquired:
         # 同进程另一个线程正持锁跑该组织（_INFLIGHT 与锁不同步时的兜底）：
         # 直接报忙，不并发打上游、不双写台账。
@@ -724,7 +737,10 @@ def maybe_sync_inventory(org_id: str, *, refresh: bool = False) -> dict:
     return {"state": state, "pending": True}
 
 
-def backfill_org_inventories(limit: int = 3, min_age_seconds: int = 600) -> int:
+def backfill_org_inventories(
+    limit: int = ORG_REPO_INVENTORY_BACKFILL_LIMIT,
+    min_age_seconds: int = ORG_REPO_INVENTORY_BACKFILL_MIN_AGE_SECONDS,
+) -> int:
     """存量补全：为「已关联但清单缺失/过期」的团队组织各做一次同步。
 
     只在 mgmt 的 org sweep 循环里调用；有界（``limit``）+ 进程内 in-flight 互斥，

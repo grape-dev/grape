@@ -126,6 +126,22 @@ synced_at/last_error`。状态取值：
 - 组织下确实 0 个可见仓库时，`inventory.reason` 明确写 `ORG_NAMESPACE_EMPTY`
   （区分「未同步」与「确实没有」）。
 
+### 5.6 运行参数与来源（数值登记）
+
+| 参数 | 默认值 | ENV 覆盖 | 来源状态 |
+| --- | --- | --- | --- |
+| `page_size` | 100 | `ORG_REPO_INVENTORY_PAGE_SIZE` | 业务要求：上游 `per_page` 上限 |
+| `max_pages` | 40 | `ORG_REPO_INVENTORY_MAX_PAGES` | 业务要求：100×40=4000 仓，覆盖当前最大组织 |
+| TTL | 6h | `ORG_REPO_INVENTORY_TTL_SECONDS` | 业务要求：清单新鲜期 |
+| 失败退避 | 300s | `ORG_REPO_INVENTORY_FAILURE_BACKOFF_SECONDS` | 业务要求：懒触发冷却期 |
+| `ORG_REPO_INVENTORY_LOCK_TIMEOUT_SECONDS` | 1 | 同名 | **待测量**（undecided）：同步锁竞争 / 慢库压测 |
+| `ORG_REPO_INVENTORY_BACKFILL_LIMIT` | 3 | 同名 | **待测量**（undecided）：sweep 周期与上游限速 |
+| `ORG_REPO_INVENTORY_BACKFILL_MIN_AGE_SECONDS` | 600 | 同名 | **待测量**（undecided）：补全时效与上游限速 |
+| `ORG_PROVISION_INVENTORY_SYNC_DELAY_SECONDS` | 2.0 | 同名 | **待测量**（undecided）：provisioning 落库可见性 |
+
+说明：后四项是保守初值，不构成实测结论；测量完成前不得在评审/文档中按「实测值」引用。
+前四项已由本 Spec 的业务口径定为明确要求（非实测）。
+
 ## 6. 风险与缓解
 
 | 风险 | 影响 | 缓解 |
