@@ -2392,7 +2392,7 @@ def finalize_issue_to_pending_review(repo_key: str, issue_id: str, agent_type: s
             except Exception as _se2:
                 log.warning(f"finalize stage=pending_review retry failed {repo_key}/{_tag}: {_se2} "
                             f"(will be compensated on next event)")
-        _notify_done(repo_key, _num, "流水线全部节点已完成，需求进入待确认，请人工确认完成。")
+        # done 通知已按用户裁定移除（2026-12-07）：全链完成不再发 IM 推送。
         log.info(f"last-node finalize -> pending_review {repo_key}/{_tag} by {source} "
                  f"(agent={agent_type})")
         return "pending_review"
@@ -3531,8 +3531,7 @@ def confirm_issue_done(repo_key: str, issue_number: "int | str", confirmed_by: s
         from src.api.session_store import set_issue_stage
         set_issue_stage(repo_key, f"#{issue_number}", "done", "user")
     log.info(f"Issue #{issue_number} confirmed done by {confirmed_by} ({affected} tasks closed)")
-    if affected:
-        _notify_done(repo_key, issue_number, f"需求已确认完成（{confirmed_by}）。")
+    # done 通知已按用户裁定移除（2026-12-07）：结单回执不再发 IM 推送。
     # Issue #1748 补充：关闭后回收平台自动转存的评论媒体/编辑器图片（保留用户手工附件）
     _cleanup_auto_transferred_attachments(repo_key, issue_number)
     return affected
