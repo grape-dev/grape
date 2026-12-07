@@ -6866,7 +6866,7 @@ def _enqueue_pipeline_task(repo_key, seq, agent_type, backend, skill_name, evt,
             _ev_gate = _evaluate_skill_scope(
                 skill_name, repo_key, skill_id=int(skill_id or 0),
                 node_tag=agent_type or "", scene_id=_gate_scene or "",
-                scene_scope=_gate_scope)
+                scene_scope=_gate_scope, operator_id=user_id or "")
             if _ev_gate.get("source") == "no_scene":
                 # 决策可观测（事件中心/日志可按 decision=no_scene 与 skill_resolve_failed 区分）
                 log.info(
@@ -9289,7 +9289,8 @@ def _gate_scene_context(repo_key: str, evt: dict,
 
 def _evaluate_skill_scope(skill_name: str, repo_key: str, skill_id: int = 0,
                           node_tag: str = "", scene_id: str = "",
-                          scene_scope: str | None = "repo") -> dict:
+                          scene_scope: str | None = "repo",
+                          operator_id: str | int = "") -> dict:
     """派发门禁统一 scope 判定（Issue #1758）：直接调用单一判官。
 
     ``scene_scope`` 默认 ``"repo"``（既有调用口径不变）；**仅**派发侧确认 Issue
@@ -9299,7 +9300,8 @@ def _evaluate_skill_scope(skill_name: str, repo_key: str, skill_id: int = 0,
     from src.api.scene_skill_scope import evaluate
     return evaluate({"skill": skill_name, "skill_id": skill_id,
                      "tag": node_tag or "", "id": node_tag or ""},
-                    repo_key, scene_scope, scene_id=scene_id)
+                    repo_key, scene_scope, scene_id=scene_id,
+                    operator_id=operator_id)
 
 def _fail_skill_resolve_event(repo_key: str, skill_name: str, scene_id: str,
                               agent_type: str, reason: str,

@@ -382,7 +382,7 @@ def _check_skill(node: dict, tag: str, repo_key: str,
     skill_id = _node_skill_id(node)
     if not (skill_name or skill_id):
         return
-    result = evaluate(node, repo_key, "repo")
+    result = evaluate(node, repo_key, "repo", operator_id=user_id or "")
     if result["ok"]:
         # Issue #2118 复审：scope 门禁对「不在 skill 表」的形态 fail-open（官方内置包
         # 存量兼容），但建单前仍复用派发链路的物化门禁——确实不可物化的 ghost skill
@@ -572,8 +572,9 @@ def precheck_scene(scene_id: str, repo_key: str, user=None, explicit: bool = Tru
 2) 至少一台可用（沿用派发链路的在线/心跳判定 + 健康分阈值）；
 3) 引擎归属合法（user 档属创建者本人，repo 档属当前仓库）；
 4) 节点技能与 repo 级场景 scope 兼容（Issue #1758 统一委托
-   `scene_skill_scope.evaluate`；按名解析的 user scope 一律拒绝，显式有效
-   `skill_id` 的 user 技能放行，见 Issue #4041）。
+   `scene_skill_scope.evaluate`；显式有效 `skill_id` 的 user 技能放行，见
+   Issue #4041；按名引用的 user 技能 owner 对当前操作者/仓库属主可用时放行，
+   见 Issue #5187）。
 
 另有结构校验（next 悬空 / 节点 id 重复）与三类豁免（非 SRE 空绑定、
 enabled=false、skill 为空）。配置缺失/解析失败回落默认全开（不因缺配置跳过

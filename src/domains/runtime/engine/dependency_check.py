@@ -20,6 +20,31 @@ class DependencyError(Exception):
         super().__init__(f"dependency check failed: {details}")
 
 
+# Issue #5176：工作区运行时前置检查（git 写权限 + Maven 缓存可写）的常量。
+# 交付型 git agent（需要提交/推送）在 git 元数据不可写时必须 fail-closed；
+# qa 等只读校验型会话允许只读降级（#2245），因此不在强制集合内。
+_WORKSPACE_GIT_AGENTS = ("vod", "issue", "coding", "qa", "sre")
+_WORKSPACE_DELIVERY_AGENTS = ("coding", "sre")
+
+_GIT_READONLY_DEGRADE_HINT = (
+    "workspace git metadata is read-only and could not be relocated to a session-writable "
+    "git dir, so git fetch/commit/push cannot proceed. Degradation: provide a preset "
+    "worktree whose gitdir is writable or on the same writable volume as the session "
+    "workspace (Issue #2245/#3442), or clone into the session workspace and push with an "
+    "explicit lease `git push --force-with-lease=<branch>:<remote-sha> origin HEAD` "
+    "(Issue #4972).")
+_MAVEN_READONLY_DEGRADE_HINT = (
+    "Maven workspace cache is not writable, so ./mvnw / mvn -o would fail with "
+    "`Read-only file system` or `not cached`. Degradation: make the session workspace "
+    "writable, point MAVEN_OPTS=-Dmaven.repo.local at a writable path, or copy .m2 and run "
+    "the test within the same command; optionally set GRAPE_MAVEN_SEED_HOME to a readable "
+    "seed cache (Issue #5176).")
+_WORKSPACE_MISSING_DEGRADE_HINT = (
+    "workspace git dir is missing (the worktree was never created). This is not a "
+    "read-only session: provision a preset worktree with a valid .git, or rebuild the "
+    "workspace before running git/build commands (Issue #3482).")
+
+
 class LLMCredentialInjectionError(Exception):
     """Issue #4783: LLM credential injection stage failure with task-level diagnostics.
 
@@ -207,3 +232,67 @@ def validate_task_dependencies(task: dict, engine_name: str = "") -> None:
         raise DependencyError(missing)
 
     log.info(f"Dependency check OK for task={tid} agent={agent_type} engine={engine_name}")
+
+
+def validate_workspace_execution_env(task: dict, env: dict | None = None) -> None:
+    """Issue #5176：工作区运行时前置检查（gitdir/Maven 缓存不可写 → fail-closed）。
+
+    在 **worktree 建好、env 完成 git/Maven 上下文注入之后**调用（此时
+    ``inject_git_write_context`` 已写入 ``GRAPE_GIT_WRITABLE`` /
+    ``GRAPE_GIT_WORKSPACE_MISSING`` / ``GRAPE_GIT_WORKSPACE_CONFLICT`` /
+    ``GRAPE_GIT_REPO_MISMATCH``，``workspace_cache_env`` 已写入
+    ``GRAPE_MAVEN_REPO_READONLY``）。与 ``validate_task_dependencies`` 的分工：
+
+    - ``validate_task_dependencies``：建树**之前**的静态前置（prompt/skill/token/工位一致性）；
+    - 本函数：建树之后、启动引擎之前，按**实际工作区可用性**决定是否 fail-closed，
+      把「只读 gitdir 继续跑、中途报底层 IO 错误」收敛为前置显式失败 + 降级指引。
+
+    失败判据：
+    - 工作区缺失 / 真冲突 / CWD 错仓 → 一律失败（对齐 #3482/#3752）；
+    - 交付型 agent（coding/sre）git 元数据不可写 → 失败（无法提交/推送交付）；
+    - Maven 本地仓库不可写 → 失败（``./mvnw``/``mvn -o`` 必然失败）。
+
+    只读校验型会话（qa）的 gitdir 只读是 #2245 支持的降级形态，不在此拦截；
+    非 git agent 或空 env 零副作用。
+    """
+    env = env if isinstance(env, dict) else {}
+    tid = task.get("id", "")
+    agent_type = task.get("agent_type") or ""
+    if agent_type not in _WORKSPACE_GIT_AGENTS:
+        return
+
+    missing: list[str] = []
+    if env.get("GRAPE_GIT_WORKSPACE_MISSING") == "true":
+        missing.append(f"workspace git dir missing (task={tid}, agent={agent_type})")
+        missing.append(_WORKSPACE_MISSING_DEGRADE_HINT)
+    if env.get("GRAPE_GIT_WORKSPACE_CONFLICT") == "true":
+        _code = env.get("GRAPE_GIT_WORKSPACE_ERROR_CODE") or "WORKSPACE_WORKTREE_CONFLICT"
+        _reason = env.get("GRAPE_GIT_WORKSPACE_CONFLICT_REASON") or "worktree target conflict"
+        missing.append(
+            f"workspace build refused to degrade (error_code={_code}: {_reason}, "
+            f"task={tid}, agent={agent_type})")
+    if env.get("GRAPE_GIT_REPO_MISMATCH") == "true":
+        missing.append(
+            f"session cwd is not the task repository "
+            f"(expected={env.get('GRAPE_GIT_REPO_MISMATCH_EXPECTED') or '?'}, "
+            f"actual={env.get('GRAPE_GIT_REPO_MISMATCH_ACTUAL') or 'unknown'}, "
+            f"task={tid}, agent={agent_type})")
+    if (agent_type in _WORKSPACE_DELIVERY_AGENTS
+            and env.get("GRAPE_GIT_WRITABLE") == "false"):
+        missing.append(
+            f"workspace git metadata is not writable for delivery agent {agent_type} "
+            f"(task={tid}, reason={env.get('GRAPE_GIT_READONLY_REASON') or 'read-only'})")
+        missing.append(_GIT_READONLY_DEGRADE_HINT)
+    if env.get("GRAPE_MAVEN_REPO_READONLY") == "true":
+        missing.append(
+            f"Maven workspace cache is not writable "
+            f"(task={tid}, repo={env.get('GRAPE_MAVEN_REPO_LOCAL') or '?'}, "
+            f"reason={env.get('GRAPE_MAVEN_REPO_READONLY_REASON') or 'read-only'})")
+        missing.append(_MAVEN_READONLY_DEGRADE_HINT)
+
+    if missing:
+        log.error(f"Workspace preflight FAILED for task={tid} agent={agent_type}: "
+                  f"{'; '.join(missing)}")
+        raise DependencyError(missing)
+
+    log.info(f"Workspace preflight OK for task={tid} agent={agent_type}")
