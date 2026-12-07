@@ -47,7 +47,9 @@ def poll_round(api: str, repo: str, pr: str, branch: str, token: str,
         except Exception as ex:
             sha = f"ERR:{type(ex).__name__}"
         try:
-            b = _get(f"{api}/repos/{repo}/branches/{branch}", token)
+            import urllib.parse as _up
+            b = _get(f"{api}/repos/{repo}/branches/{_up.quote(branch, safe='')}",
+                     token)
             bsha = ((b.get("commit") or {}).get("sha")
                     or (b.get("commit") or {}).get("id") or "").strip()
         except Exception as ex:
@@ -94,7 +96,9 @@ def main() -> None:
 
     expected = args.expected_sha.strip()
     if not expected:
-        b = _get(f"{args.api}/repos/{args.repo}/branches/{args.branch}", token)
+        import urllib.parse as _up
+        b = _get(f"{args.api}/repos/{args.repo}/branches/"
+                 f"{_up.quote(args.branch, safe='')}", token)
         expected = ((b.get("commit") or {}).get("sha")
                     or (b.get("commit") or {}).get("id") or "").strip()
     rounds = []

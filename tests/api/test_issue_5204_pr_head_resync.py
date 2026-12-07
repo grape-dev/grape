@@ -10,6 +10,8 @@
 """
 from unittest.mock import patch
 
+import time
+
 import pytest
 from fastapi import HTTPException, Response
 
@@ -242,3 +244,69 @@ def test_refresh_pull_branch_missing_is_not_refreshed():
     assert resp["refresh"]["refreshed"] is False
     assert resp["refresh"]["head_stale_before"]["head_stale_reason"] == "head_branch_missing"
     assert resp["refresh"]["commits_refreshed"] is False
+
+# ===================== CS4-22：有界 TTL 缓存（上限/LRU/过期清扫） =====================
+
+def test_cache_max_entries_lazy_and_fail_safe(monkeypatch):
+    # 与 TTL 同模式：非法/缺失/非正值回退默认 4096
+    monkeypatch.setenv("GRAPE_PR_CACHE_MAX_ENTRIES", "not-a-number")
+    assert pr_resync._cache_max_entries() == 4096
+    monkeypatch.setenv("GRAPE_PR_CACHE_MAX_ENTRIES", "-1")
+    assert pr_resync._cache_max_entries() == 4096
+    monkeypatch.setenv("GRAPE_PR_CACHE_MAX_ENTRIES", "7")
+    assert pr_resync._cache_max_entries() == 7
+
+
+def test_cache_lru_eviction_on_overflow(monkeypatch):
+    monkeypatch.setenv("GRAPE_PR_CACHE_MAX_ENTRIES", "3")
+    pr_resync.clear_push_tips()
+    # 依次写入 4 个 key → 上限 3，最久未读的 key1 应被 LRU 淘汰
+    for i in range(4):
+        pr_resync.note_push_event("gitcode:o/hello", {
+            "ref": f"refs/heads/b{i}", "after": _NEW})
+    assert pr_resync.push_tip("gitcode:o/hello", "b0") == ""
+    for i in (1, 2, 3):
+        assert pr_resync.push_tip("gitcode:o/hello", f"b{i}") == _NEW
+
+
+def test_cache_read_refreshes_lru_order(monkeypatch):
+    monkeypatch.setenv("GRAPE_PR_CACHE_MAX_ENTRIES", "2")
+    pr_resync.clear_push_tips()
+    pr_resync.note_push_event("gitcode:o/hello", {
+        "ref": "refs/heads/a", "after": _NEW})
+    pr_resync.note_push_event("gitcode:o/hello", {
+        "ref": "refs/heads/b", "after": _NEW})
+    assert pr_resync.push_tip("gitcode:o/hello", "a") == _NEW  # a 变为最近使用
+    pr_resync.note_push_event("gitcode:o/hello", {
+        "ref": "refs/heads/c", "after": _NEW})  # 超限淘汰 b 而非 a
+    assert pr_resync.push_tip("gitcode:o/hello", "a") == _NEW
+    assert pr_resync.push_tip("gitcode:o/hello", "b") == ""
+
+
+def test_cache_expired_keys_swept_on_insert(monkeypatch):
+    monkeypatch.setenv("GRAPE_PR_CACHE_MAX_ENTRIES", "4096")
+    monkeypatch.setenv("GRAPE_PR_PUSH_TIP_TTL", "1")
+    pr_resync.clear_push_tips()
+    pr_resync.note_push_event("gitcode:o/hello", {
+        "ref": "refs/heads/stale", "after": _NEW})
+    # 人工把已存条目改成已过期，再插入新键 → 插入路径顺带清扫过期键
+    with pr_resync._TIP_LOCK:
+        pr_resync._TIPS._data["gitcode:o/hello|stale"] = (
+            time.monotonic() - 1.0, _NEW)
+    pr_resync.note_push_event("gitcode:o/hello", {
+        "ref": "refs/heads/fresh", "after": _NEW})
+    assert len(pr_resync._TIPS) == 1
+    assert pr_resync.push_tip("gitcode:o/hello", "stale") == ""
+
+
+def test_cache_branch_and_context_bounds_apply(monkeypatch):
+    # 同一 _BoundedTTLCache 实现覆盖三个缓存；branch/context 走 put 路径同样有界
+    monkeypatch.setenv("GRAPE_PR_CACHE_MAX_ENTRIES", "2")
+    pr_resync.clear_branch_tips()
+    pr_resync.clear_pull_contexts()
+    for i in range(3):
+        pr_resync.remember_branch_tip("gitcode:o/hello", f"b{i}", _NEW)
+        pr_resync.remember_pull_context("gitcode:o/hello", 10 + i,
+                                        {"remote_sha": _NEW})
+    assert len(pr_resync._BRANCH_TIPS) == 2
+    assert len(pr_resync._CONTEXTS) == 2

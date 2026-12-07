@@ -38,7 +38,6 @@ _CONFIG_PATH = os.path.join(os.path.dirname(__file__), "..", "..", "..", "..", "
 # host 失败详情：只提取面向用户的 message，dict detail 不直接透出；原始异常仅落日志。
 _HOST_WARNING_PREFIX = "托管配置失败："
 
-
 def _host_error_message(exc) -> str:
     detail = getattr(exc, "detail", None)
     if isinstance(detail, dict):
@@ -50,6 +49,10 @@ def _host_error_message(exc) -> str:
 # Issue #542：branches 列表进程内 TTL 缓存（分支变更低频，可接受短暂陈旧；
 # TTL 取分析文档建议区间 60~120s 的中值 90s；refresh=1 绕过，建分支主动失效）
 _BRANCHES_CACHE_TTL = 90.0
+# CS2-01（MR !3108 架构复审 Suggestion）：关联仓库解析的魔法值提取常量——
+# 上限与默认分支此前为内联字面量（5 / "main"），多处出现，改值需逐处搜改。
+_MAX_LINKED_REPOS = 5
+_DEFAULT_WORK_BRANCH = "main"
 
 # 与 VcsApiClient.paginate_pages 的默认 max_pages=20 对齐；校验侧
 # org_repos._BRANCH_LIST_MAX_PAGES 也用同一窗口，避免 UI 与校验口径不一致。
@@ -3879,7 +3882,8 @@ def copy_scene(scene_id: str, body: CopySceneRequest | None = None,
         _rk = (lr.get("repo_key") or "").strip()
         if not _rk:
             continue
-        _item = {"repo_key": _rk, "branch": (lr.get("branch") or "").strip() or "main"}
+        _item = {"repo_key": _rk,
+                 "branch": (lr.get("branch") or "").strip() or _DEFAULT_WORK_BRANCH}
         if not is_creator and not _scene_copy_repo_accessible(user, _rk):
             dropped_linked_repos.append(_rk)
             continue
@@ -5092,9 +5096,9 @@ def _normalize_linked_repos(user: dict, linked_repos: list | None) -> list:
         _rk = (lr.get("repo_key") or "").strip()
         _br = (lr.get("branch") or "").strip()
         if _rk:
-            out.append({"repo_key": _rk, "branch": _br or "main"})
-    if len(out) > 5:
-        raise HTTPException(status_code=400, detail={"code": 400, "message": "关联仓库数量不能超过 5 个"})
+            out.append({"repo_key": _rk, "branch": _br or _DEFAULT_WORK_BRANCH})
+    if len(out) > _MAX_LINKED_REPOS:
+        raise HTTPException(status_code=400, detail={"code": 400, "message": f"关联仓库数量不能超过 {_MAX_LINKED_REPOS} 个"})
     _validate_linked_repo_access(user, out)
     return out
 

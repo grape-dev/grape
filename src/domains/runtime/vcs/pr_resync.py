@@ -32,6 +32,7 @@ from __future__ import annotations
 import os
 import threading
 import time
+from collections import OrderedDict
 
 from src.kernel.config import log
 
@@ -64,12 +65,83 @@ def push_tip_ttl_seconds() -> float:
     return value if value > 0 else _DEFAULT_TTL_SECONDS
 
 
+# CS4-22（MR !3108 架构复审 Required）：三个 TTL 缓存原为「只增不减」的普通
+# dict——长驻进程下逐键累积无上界。统一收敛到下面的有界 TTL 缓存：插入时顺带
+# 清扫过期键，超过容量上限（默认 4096，``GRAPE_PR_CACHE_MAX_ENTRIES`` 可调）按
+# LRU 淘汰最久未读的键。读路径未命中/过期返回空（fail-open 语义不变，功能正确
+# 性不依赖缓存）。
+_DEFAULT_CACHE_MAX_ENTRIES = 4096
+
+
+def _cache_max_entries() -> int:
+    """容量上限（惰性读取环境变量，非法值容错回退默认值，与 TTL 同模式）。"""
+    raw = os.environ.get("GRAPE_PR_CACHE_MAX_ENTRIES")
+    if not raw:
+        return _DEFAULT_CACHE_MAX_ENTRIES
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return _DEFAULT_CACHE_MAX_ENTRIES
+    return value if value > 0 else _DEFAULT_CACHE_MAX_ENTRIES
+
+
+class _BoundedTTLCache:
+    """进程内 TTL 缓存：容量上限 + 插入时过期清扫 + LRU 淘汰（CS4-22）。
+
+    键值结构同旧实现：``key -> (expires_at, value)``（expires_at 为
+    ``time.monotonic()`` 基准）。``get`` 命中即视为最近使用（move_to_end），
+    超限淘汰 OrderedDict 头部（最久未读）。锁由调用方持有（与旧三缓存各自的
+    lock 配对，避免双重加锁语义漂移）。
+    """
+
+    __slots__ = ("_data",)
+
+    def __init__(self) -> None:
+        self._data = OrderedDict()
+
+    def put(self, key: str, expires_at: float, value) -> None:
+        data = self._data
+        now = time.monotonic()
+        # 插入时顺带清扫过期键（增量场景 O(n)，n≤上限 4096，写入频率低）
+        for k in [k for k, (e, _v) in data.items() if e <= now]:
+            data.pop(k, None)
+        data[key] = (expires_at, value)
+        data.move_to_end(key)
+        max_entries = _cache_max_entries()
+        while len(data) > max_entries:
+            data.popitem(last=False)
+
+    def get(self, key: str):
+        entry = self._data.get(key)
+        if not entry:
+            return None
+        expires_at, value = entry
+        if time.monotonic() >= expires_at:
+            self._data.pop(key, None)
+            return None
+        self._data.move_to_end(key)
+        return value
+
+    def keys(self):
+        return list(self._data.keys())
+
+    def drop_prefix(self, prefix: str) -> None:
+        for k in [k for k in self._data if k.startswith(prefix)]:
+            self._data.pop(k, None)
+
+    def clear(self) -> None:
+        self._data.clear()
+
+    def __len__(self) -> int:
+        return len(self._data)
+
+
 _TIP_LOCK = threading.Lock()
-_TIPS: dict[str, tuple[float, str]] = {}
+_TIPS = _BoundedTTLCache()
 _BRANCH_LOCK = threading.Lock()
-_BRANCH_TIPS: dict[str, tuple[float, str]] = {}
+_BRANCH_TIPS = _BoundedTTLCache()
 _CONTEXT_LOCK = threading.Lock()
-_CONTEXTS: dict[str, tuple[float, dict]] = {}
+_CONTEXTS = _BoundedTTLCache()
 
 
 def _clean(value) -> str:
@@ -227,7 +299,7 @@ def note_push_event(repo_key: str, payload: dict) -> dict:
     out["resync_required"] = push_requires_pr_resync(payload, "")
     now = time.monotonic()
     with _TIP_LOCK:
-        _TIPS[_tip_key(repo_key, branch)] = (now + push_tip_ttl_seconds(), sha)
+        _TIPS.put(_tip_key(repo_key, branch), now + push_tip_ttl_seconds(), sha)
     # push 改变 tip → 丢弃该仓库的 PR 上下文读侧缓存，避免 files 复用旧上下文。
     _invalidate_pull_contexts(repo_key)
     out["recorded"] = True
@@ -242,14 +314,8 @@ def push_tip(repo_key: str, branch: str) -> str:
         return ""
     key = _tip_key(repo_key, branch)
     with _TIP_LOCK:
-        entry = _TIPS.get(key)
-        if not entry:
-            return ""
-        expires_at, sha = entry
-        if time.monotonic() >= expires_at:
-            _TIPS.pop(key, None)
-            return ""
-        return sha
+        sha = _TIPS.get(key)
+        return sha or ""
 
 
 def clear_push_tips() -> None:
@@ -266,7 +332,7 @@ def remember_branch_tip(repo_key: str, branch: str, sha: str) -> None:
         return
     key = _tip_key(repo_key, branch)
     with _BRANCH_LOCK:
-        _BRANCH_TIPS[key] = (time.monotonic() + push_tip_ttl_seconds(), _clean(sha))
+        _BRANCH_TIPS.put(key, time.monotonic() + push_tip_ttl_seconds(), _clean(sha))
 
 
 def cached_branch_tip(repo_key: str, branch: str) -> str:
@@ -275,14 +341,8 @@ def cached_branch_tip(repo_key: str, branch: str) -> str:
         return ""
     key = _tip_key(repo_key, branch)
     with _BRANCH_LOCK:
-        entry = _BRANCH_TIPS.get(key)
-        if not entry:
-            return ""
-        expires_at, sha = entry
-        if time.monotonic() >= expires_at:
-            _BRANCH_TIPS.pop(key, None)
-            return ""
-        return sha
+        sha = _BRANCH_TIPS.get(key)
+        return sha or ""
 
 
 def clear_branch_tips() -> None:
@@ -299,30 +359,22 @@ def remember_pull_context(repo_key: str, number, ctx: dict | None) -> None:
     if not isinstance(ctx, dict) or not ctx or ctx.get("unknown"):
         return
     with _CONTEXT_LOCK:
-        _CONTEXTS[_context_key(repo_key, number)] = (
-            time.monotonic() + push_tip_ttl_seconds(), dict(ctx))
+        _CONTEXTS.put(_context_key(repo_key, number),
+                      time.monotonic() + push_tip_ttl_seconds(), dict(ctx))
 
 
 def cached_pull_context(repo_key: str, number) -> dict | None:
     """读取未过期的 PR head 上下文缓存；无记录/已过期返回 None。"""
     key = _context_key(repo_key, number)
     with _CONTEXT_LOCK:
-        entry = _CONTEXTS.get(key)
-        if not entry:
-            return None
-        expires_at, ctx = entry
-        if time.monotonic() >= expires_at:
-            _CONTEXTS.pop(key, None)
-            return None
-        return dict(ctx)
+        ctx = _CONTEXTS.get(key)
+        return dict(ctx) if ctx is not None else None
 
 
 def _invalidate_pull_contexts(repo_key: str) -> None:
     """丢弃某仓库的 PR 上下文缓存（push 改写 tip 后调用）。"""
-    prefix = f"{_clean(repo_key)}|#"
     with _CONTEXT_LOCK:
-        for key in [k for k in _CONTEXTS if k.startswith(prefix)]:
-            _CONTEXTS.pop(key, None)
+        _CONTEXTS.drop_prefix(f"{_clean(repo_key)}|#")
 
 
 def clear_pull_contexts() -> None:

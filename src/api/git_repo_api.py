@@ -4036,8 +4036,16 @@ def _provider_branch_tip(owner: str, repo: str, ref: str, token: str, p: str):
         except HTTPException as e:
             if e.status_code == 404 and p in ("gitcode", "github"):
                 return {"exists": False, "sha": "", "source": "commits"}
+            # CS3-02（MR !3108 架构复审）：commits 兜底查询失败此前完全静默，
+            # 排障不可见 → 落 warning（不阻断主路径，返回 None 保持 fail-open）。
+            log.warning(f"pr_resync: branch tip commits fallback failed "
+                        f"owner={owner} repo={repo} ref={ref} provider={p} "
+                        f"status={e.status_code}")
             return None
-        except Exception:  # noqa: BLE001
+        except Exception as e:  # noqa: BLE001
+            log.warning(f"pr_resync: branch tip commits fallback error "
+                        f"owner={owner} repo={repo} ref={ref} provider={p} "
+                        f"{e!r}")
             return None
         if isinstance(commits, list) and commits and isinstance(commits[0], dict):
             sha = str(commits[0].get("sha") or commits[0].get("id") or "").strip()
@@ -4078,7 +4086,11 @@ def _pull_head_context(owner: str, repo: str, number, token: str, p: str,
             return _cached
         try:
             d = _vcs_req(p, "GET", _vcs_url(owner, repo, f"/pulls/{number}", None, p), token)
-        except Exception:  # noqa: BLE001 - 详情取不到不阻断主请求
+        except Exception as e:  # noqa: BLE001 - 详情取不到不阻断主请求
+            # CS3-02（MR !3108 架构复审）：静默 return None 排障不可见 → 落 warning。
+            log.warning(f"pr_resync: pull detail fetch failed for head context "
+                        f"owner={owner} repo={repo} number={number} "
+                        f"provider={p} {e!r}")
             return None
     if not isinstance(d, dict):
         return None
