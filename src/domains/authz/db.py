@@ -1,4 +1,4 @@
-"""authz 域 · 独立库连接与迁移（grape_auth）。
+﻿"""authz 域 · 独立库连接与迁移（grape_auth）。
 
 为什么不在 `src/api/db_setup.py` 里登记迁移：
 - `db_setup` 管理的是既有共享库（mgmt/runtime/insight）的迁移台账；
@@ -249,5 +249,5 @@ def health() -> dict:
         "dialect": c.dialect,
         "tables": len(tables),
         "schema_version": SCHEMA_VERSION,
-        "required_tables": len(DDL_STATEMENTS) + 1,
+        "required_tables": len(DDL_STATEMENTS),
     }
