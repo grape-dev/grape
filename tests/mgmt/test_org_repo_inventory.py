@@ -490,3 +490,18 @@ def test_sync_table_columns_match_schema_ddl():
     for col in REQUIRED_COLUMNS:
         assert col in _ORG_REPO_SYNC_DDL, f"DDL 缺列 {col}"
     assert "CREATE TABLE IF NOT EXISTS grape_t_org_repo_sync" in _ORG_REPO_SYNC_DDL
+
+
+def test_sync_table_ddl_survives_mysql_key_length():
+    """台账表 DDL 必须能通过 MySQL 翻译：TEXT 主键未改写会在 MySQL 8 报 1170。
+
+    本表曾以 ``org_id TEXT NOT NULL PRIMARY KEY`` 建表，旧 ``_COL_TEXT_PK_RE`` 只认
+    ``TEXT PRIMARY KEY``，翻译层原样放行 → 迁移 202611280005 建表失败、每次启动重试。
+    """
+    from src.domains.mgmt.schema_ddl import _ORG_REPO_SYNC_DDL
+    from src.kernel import mysql_compat as mc
+
+    out = mc.translate_sql(_ORG_REPO_SYNC_DDL)
+    org_line = next(l for l in out.splitlines() if "org_id" in l)
+    assert "VARCHAR(191)" in org_line, org_line
+    assert "TEXT NOT NULL PRIMARY KEY" not in out, out
