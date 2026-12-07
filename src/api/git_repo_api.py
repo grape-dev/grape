@@ -4098,8 +4098,8 @@ def _pull_head_context(owner: str, repo: str, number, token: str, p: str,
     try:
         from src.domains.runtime.vcs.pr_resync import remember_pull_context
         remember_pull_context(_rk, number, ctx)
-    except Exception:  # noqa: BLE001
-        pass
+    except Exception as _e:  # noqa: BLE001
+        log.debug(f"pr_resync: cache pull context skipped: {_e}")
     return ctx
 
 

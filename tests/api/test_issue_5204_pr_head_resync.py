@@ -179,7 +179,7 @@ def test_get_pull_consistent_head_no_warning():
 
 # ===================== 路由：pulls files =====================
 
-def test_list_pull_files_stale_keeps_list_shape_and_sets_headers():
+def test_list_pull_files_stale_refreshes_diff_and_sets_headers():
     branches = [{"name": "feat/issue-17", "commit": {"sha": _NEW}}]
     compare = {"files": [{"filename": "a.py", "patch": {"diff": "new-diff"}}]}
     response = Response()
@@ -188,15 +188,16 @@ def test_list_pull_files_stale_keeps_list_shape_and_sets_headers():
             patch.object(git_repo_api, "_repo_token", lambda *a, **k: "tok"):
         resp = list_pull_files("o", "hello", 17, page=1, per_page=100,
                                user={"id": 1}, p="gitcode", response=response)
-    # 契约兼容：body 恒为文件数组，失配告警走响应头。
-    assert isinstance(resp, list)
-    assert resp[0]["diff"] == "new-diff"
+    # Issue #6022 契约：body 恒为 {files, _pagination}；#5204 失配告警走响应头。
+    assert isinstance(resp, dict)
+    assert resp["files"][0]["diff"] == "new-diff"
+    assert "_pagination" in resp
     assert response.headers["X-PR-Head-Stale"] == "true"
     assert response.headers["X-PR-Head-Stale-Reason"] == "head_sha_mismatch"
     assert response.headers["X-PR-Diff-Refreshed"] == "true"
 
 
-def test_list_pull_files_consistent_keeps_list_shape():
+def test_list_pull_files_consistent_keeps_envelope_shape():
     branches = [{"name": "feat/issue-17", "commit": {"sha": _OLD}}]
     detail = _detail(sha=_OLD)
     files = [{"filename": "a.py", "patch": {"diff": "same-diff"}}]
@@ -206,8 +207,10 @@ def test_list_pull_files_consistent_keeps_list_shape():
             patch.object(git_repo_api, "_repo_token", lambda *a, **k: "tok"):
         resp = list_pull_files("o", "hello", 17, page=1, per_page=100,
                                user={"id": 1}, p="gitcode", response=response)
-    assert isinstance(resp, list)
-    assert resp[0]["diff"] == "same-diff"
+    # Issue #6022 契约：恒为 {files, _pagination} 信封。
+    assert isinstance(resp, dict)
+    assert resp["files"][0]["diff"] == "same-diff"
+    assert "_pagination" in resp
     assert "X-PR-Head-Stale" not in response.headers
 
 
