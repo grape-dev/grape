@@ -546,6 +546,250 @@ def log_decision(req: dict, res: dict) -> None:
     db.conn().commit()
 
 
+# ------------------------------------------------------------------ 目录 / 包 / 绑定（配置面）
+
+ACTION_SET = {
+    "read", "list", "create", "write", "delete", "push",
+    "review", "merge", "invoke", "grant", "revoke",
+}
+
+
+def validate_capability_code(code: str) -> tuple[str, str, str]:
+    import re
+
+    parts = str(code or "").split(".")
+    if len(parts) != 3:
+        raise ValueError("CAP_NAME_INVALID")
+    domain, resource, action = parts
+    if domain not in SCOPE_DOMAINS:
+        raise ValueError("CAP_DOMAIN_INVALID")
+    if action not in ACTION_SET:
+        raise ValueError("CAP_ACTION_INVALID")
+    if not re.fullmatch(r"[a-z][a-z0-9_]*", resource):
+        raise ValueError("CAP_RESOURCE_INVALID")
+    return domain, resource, action
+
+
+def registry_sync(module: str, capabilities: list[dict]) -> dict:
+    """manifest 同步：登记新能力码（幂等）；retired 不可复活。"""
+    c = db.conn()
+    applied: list[str] = []
+    rejected: list[dict] = []
+    retired: list[str] = []
+    for item in capabilities or []:
+        code = str((item or {}).get("code") or "")
+        try:
+            domain, resource, action = validate_capability_code(code)
+            scope = str((item or {}).get("scope") or domain)
+            if scope != domain:
+                raise ValueError("CAP_SCOPE_MISMATCH")
+        except ValueError as exc:
+            rejected.append({"code": code, "reason": str(exc)})
+            continue
+        existing = get_capability(code)
+        if existing and existing.get("lifecycle") == "retired":
+            rejected.append({"code": code, "reason": "CAPABILITY_RETIRED"})
+            continue
+        lifecycle = str((item or {}).get("lifecycle") or (existing or {}).get("lifecycle") or "active")
+        if lifecycle == "retired":
+            retired.append(code)
+        c.execute(
+            "INSERT OR REPLACE INTO grape_t_auth_capability"
+            "(code,domain,resource,action,mutating,requires_credential,lifecycle,min_tier,module)"
+            " VALUES(?,?,?,?,?,?,?,?,?)",
+            (code, domain, resource, action,
+             int((item or {}).get("mutating", 1)),
+             str((item or {}).get("requires_credential") or (existing or {}).get("requires_credential") or "any"),
+             lifecycle, (item or {}).get("min_tier") or (existing or {}).get("min_tier"),
+             module or str((item or {}).get("module") or "")),
+        )
+        applied.append(code)
+    c.commit()
+    return {"applied": applied, "retired": retired, "rejected": rejected}
+
+
+def list_capabilities(domain: str = "") -> list[dict]:
+    sql = "SELECT * FROM grape_t_auth_capability"
+    params: tuple = ()
+    if domain:
+        sql += " WHERE domain=?"
+        params = (domain,)
+    sql += " ORDER BY code"
+    return [dict(r) for r in db.conn().execute(sql, params).fetchall()]
+
+
+def list_bundles(org_id: str = "") -> list[dict]:
+    rows = db.conn().execute(
+        "SELECT u.*,"
+        " (SELECT COUNT(*) FROM grape_t_auth_bundle_capability x WHERE x.bundle_id=u.id) AS caps_static,"
+        " (SELECT COUNT(*) FROM grape_t_auth_binding b"
+        "   WHERE b.bundle_id=u.id AND b.status='active') AS refs"
+        " FROM grape_t_auth_bundle u WHERE u.org_id=? ORDER BY u.code",
+        (org_id,),
+    ).fetchall()
+    out = []
+    for r in rows:
+        item = dict(r)
+        if item.get("selector"):
+            try:
+                item["selector"] = json.loads(item["selector"])
+            except Exception:  # noqa: BLE001
+                pass
+        out.append(item)
+    return out
+
+
+def update_bundle(code: str, org_id: str = "", selector: dict | None = None,
+                  capabilities: list[str] | None = None) -> dict:
+    bundle = get_bundle(code, org_id)
+    if not bundle:
+        raise ValueError("UNKNOWN_BUNDLE")
+    if int(bundle.get("is_system") or 0):
+        raise ValueError("BUNDLE_SYSTEM_READONLY")
+    if selector is not None:
+        _validate_selector(selector)
+    c = db.conn()
+    version = int(bundle["version"]) + 1
+    c.execute(
+        "UPDATE grape_t_auth_bundle SET version=?, selector=? WHERE id=?",
+        (version, json.dumps(selector, ensure_ascii=False) if selector is not None else bundle.get("selector"),
+         bundle["id"]),
+    )
+    if capabilities is not None:
+        codes = sorted({str(x) for x in capabilities if str(x)})
+        for code_item in codes:
+            if not get_capability(code_item):
+                raise ValueError(f"UNKNOWN_CAPABILITY: {code_item}")
+        c.execute("DELETE FROM grape_t_auth_bundle_capability WHERE bundle_id=?", (bundle["id"],))
+        for code_item in codes:
+            c.execute(
+                "INSERT INTO grape_t_auth_bundle_capability(bundle_id,capability_code) VALUES(?,?)",
+                (bundle["id"], code_item),
+            )
+    c.commit()
+    return {"id": bundle["id"], "code": code, "version": version}
+
+
+def delete_bundle(code: str, org_id: str = "") -> dict:
+    bundle = get_bundle(code, org_id)
+    if not bundle:
+        raise ValueError("UNKNOWN_BUNDLE")
+    if int(bundle.get("is_system") or 0):
+        raise ValueError("BUNDLE_SYSTEM_READONLY")
+    c = db.conn()
+    used = c.execute(
+        "SELECT COUNT(*) AS n FROM grape_t_auth_binding WHERE bundle_id=? AND status='active'",
+        (bundle["id"],),
+    ).fetchone()["n"]
+    if used:
+        raise ValueError("BUNDLE_IN_USE")
+    c.execute("DELETE FROM grape_t_auth_bundle_capability WHERE bundle_id=?", (bundle["id"],))
+    c.execute("DELETE FROM grape_t_auth_bundle WHERE id=?", (bundle["id"],))
+    c.commit()
+    return {"deleted": 1, "code": code}
+
+
+def list_bindings(scope_ref: str = "", subject_ref: str = "", limit: int = 200) -> list[dict]:
+    sql = (
+        "SELECT b.id, b.subject_id, s.external_ref AS subject_ref, u.code AS bundle_code,"
+        " b.scope_ref, b.exclusions, b.template_version, b.status, b.valid_from, b.valid_until"
+        " FROM grape_t_auth_binding b"
+        " JOIN grape_t_auth_subject s ON s.id=b.subject_id"
+        " JOIN grape_t_auth_bundle u ON u.id=b.bundle_id"
+        " WHERE 1=1"
+    )
+    params: list[Any] = []
+    if scope_ref:
+        sql += " AND b.scope_ref=?"
+        params.append(scope_ref)
+    if subject_ref:
+        sql += " AND s.external_ref=?"
+        params.append(subject_ref)
+    sql += " ORDER BY b.scope_ref, u.code LIMIT ?"
+    params.append(int(limit))
+    return [dict(r) for r in db.conn().execute(sql, tuple(params)).fetchall()]
+
+
+def list_subjects(kind: str = "", q: str = "", limit: int = 200) -> list[dict]:
+    sql = "SELECT id,kind,external_ref,status,accountable,origin FROM grape_t_auth_subject WHERE 1=1"
+    params: list[Any] = []
+    if kind:
+        sql += " AND kind=?"
+        params.append(kind)
+    if q:
+        sql += " AND external_ref LIKE ?"
+        params.append(f"{q}%")
+    sql += " ORDER BY external_ref LIMIT ?"
+    params.append(int(limit))
+    return [dict(r) for r in db.conn().execute(sql, tuple(params)).fetchall()]
+
+
+def set_subject_status(external_ref: str, status: str) -> dict:
+    if status not in ("active", "disabled"):
+        raise ValueError("SUBJECT_STATUS_INVALID")
+    c = db.conn()
+    c.execute(
+        "UPDATE grape_t_auth_subject SET status=? WHERE external_ref=?", (status, external_ref)
+    )
+    c.commit()
+    row = c.execute(
+        "SELECT id FROM grape_t_auth_subject WHERE external_ref=?", (external_ref,)
+    ).fetchone()
+    return {"updated": 1 if row else 0, "id": row["id"] if row else ""}
+
+
+def list_deny_rules(scope_ref: str = "", capability: str = "") -> list[dict]:
+    sql = "SELECT * FROM grape_t_auth_deny_rule WHERE 1=1"
+    params: list[Any] = []
+    if scope_ref:
+        sql += " AND scope_ref=?"
+        params.append(scope_ref)
+    if capability:
+        sql += " AND capability_code=?"
+        params.append(capability)
+    return [dict(r) for r in db.conn().execute(sql, tuple(params)).fetchall()]
+
+
+def remove_deny(deny_id: str) -> dict:
+    c = db.conn()
+    c.execute("DELETE FROM grape_t_auth_deny_rule WHERE id=?", (deny_id,))
+    c.commit()
+    return {"deleted": 1}
+
+
+def list_decisions(scope: str = "", reason: str = "", since: float = 0.0,
+                   limit: int = 200) -> list[dict]:
+    sql = "SELECT * FROM grape_t_auth_decision_log WHERE ts>=?"
+    params: list[Any] = [float(since or 0)]
+    if scope:
+        sql += " AND scope_ref=?"
+        params.append(scope)
+    if reason:
+        sql += " AND reason=?"
+        params.append(reason)
+    sql += " ORDER BY ts DESC LIMIT ?"
+    params.append(int(limit))
+    return [dict(r) for r in db.conn().execute(sql, tuple(params)).fetchall()]
+
+
+def effective(subject_ref: str, capability: str, scope: str, actor: str = "") -> dict:
+    """解释面：不写审计，只回答命中链路。"""
+    req = {
+        "subject": subject_ref, "capability": capability, "scope": scope,
+        "actor": actor or None, "credential": {"kind": "jwt", "tier": "write"},
+    }
+    res = decide(req)
+    subject = get_subject(subject_ref)
+    eff = get_subject(actor) if actor else subject
+    caps, blocked = caps_for(eff["id"], scope) if eff else (set(), False)
+    return {
+        **res,
+        "grants": sorted(caps),
+        "blocked": blocked,
+        "binding_version": binding_version(),
+    }
+
+
 # ------------------------------------------------------------------ 种子（测试与首启）
 
 SEED_CAPABILITIES: list[tuple[str, str, str, str, int, str]] = [
