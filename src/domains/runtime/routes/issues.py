@@ -2120,7 +2120,7 @@ def admin_confirm_issue_done(issue_id: int, user: dict = Depends(require_no_sess
             "confirmed_by": "admin", "synced_tasks": _synced_tasks,
             "issue_closed": _issue_closed}
 
-@router.post("/{issue_id}/cancel", operation_id="issues_cancel", summary="Cancel issue (stop pipeline)", description="Developer cancels the requirement from any stage: terminates agents and stops the pipeline.")
+@router.post("/{issue_id}/cancel", operation_id="issues_cancel", summary="Cancel issue (stop pipeline)", description="Developer cancels the requirement from any stage: terminates agents and stops the pipeline. Existence and ownership are checked separately: 404 only when the issue id does not exist; 403 when it exists but the caller is not its owner (system card user_id=0 stays cancellable by any user), `detail.message` states the missing permission (only the owner may cancel).")
 async def cancel_issue(issue_id: int, user: dict = Depends(require_no_session_token)):
     """开发者取消需求：任何阶段可取消，Agent 终止 + 流水线停止。"""
     from src.domains.runtime.issue_cancel import cancel_issue_core
@@ -3681,6 +3681,7 @@ def my_issues(status: str = Query("", pattern="^(active|processing|awaiting_inpu
                     assignees: str = Query("", description="按创建人筛选(逗号分隔)"),
                     creators: str = Query("", description="按创建人过滤(逗号分隔, Issue #805；前端 mine 分支同款参数，此前被静默丢弃)"),
                     statuses: str = Query("", description="多状态过滤(逗号分隔；Issue #926 列表同款)。与单 status 二选一，同时给出时以 statuses 为准"),
+                    scene_id: str = Query("", max_length=100, description="Filter by scene (pipeline) id; empty means no filter."),
                     q: str = Query("", max_length=200, description="Issue #926：标题/编号模糊搜索（服务端过滤；前端 mine 分支已下推 &q=，此前被静默丢弃）"),
                     page: int = Query(1, ge=1, description="页码（1-based，per_page>0 时生效）"),
                     per_page: int | None = Query(None, ge=0, description="每页条数；缺省=默认 20（ISSUES_DEFAULT_PER_PAGE 可调，置 0 回退 legacy 全量）；0=显式全量；上限 100，超限夹取"),
@@ -3748,6 +3749,9 @@ def my_issues(status: str = Query("", pattern="^(active|processing|awaiting_inpu
     elif status:
         clauses.append("status=?")
         params.append(status)
+    if scene_id:
+        clauses.append("scene_id=?")
+        params.append(scene_id.strip())
     # Issue #926：q 服务端过滤（与 issues_list 同口径：标题/编号 LIKE，参数化）
     _q = (q or "").strip()
     if _q:
@@ -4025,6 +4029,7 @@ def list_repo_issues(owner: str, repo: str,
                      creators: str = Query("", description="按创建人筛选(逗号分隔, Issue #805)"),
                      q: str = Query("", max_length=200, description="Issue #926：标题/编号模糊搜索（服务端过滤）"),
                      statuses: str = Query("", max_length=200, description="Issue #926：多状态筛选（逗号分隔 issue.status）"),
+                     scene_id: str = Query("", max_length=100, description="Filter by scene (pipeline) id; empty means no filter."),
                      page: int = Query(1, ge=1, description="页码（1-based，per_page>0 时生效）"),
                      per_page: int | None = Query(None, ge=0, description="每页条数；缺省=默认 20（ISSUES_DEFAULT_PER_PAGE 可调，置 0 回退 legacy 全量）；0=显式全量（终态不再截断）；上限 100，超限夹取"),
                      recent_terminal: int | None = Query(None, ge=0, description="全量模式下终态(completed/cancelled)保留的最近条数；缺省=30（显式 per_page=0 的全量逃生口缺省=0 不截断）；0=全量"),
@@ -4104,6 +4109,9 @@ def list_repo_issues(owner: str, repo: str,
     elif status:
         clauses.append("status=?")
         params.append(status)
+    if scene_id:
+        clauses.append("scene_id=?")
+        params.append(scene_id.strip())
     # Issue #926：q 搜索（标题/编号子串，大小写不敏感）
     if q:
         clauses.append("(LOWER(title) LIKE ? OR CAST(issue_number AS TEXT) LIKE ?)")

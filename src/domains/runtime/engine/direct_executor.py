@@ -821,6 +821,51 @@ if (_delivery_ctx or _pr_num) else "",
             repogit.begin_workspace_lease(_wt, task_id=task_id, owner=agent_type)
         except Exception as _lease_e:
             log.warning(f"Exec agent: workspace lease write failed {_wt}: {_lease_e}")
+    # Issue #4996：目标实现仓库建树/可写性在技能物化前探测；失败走任务失败，
+    # 降级交付方式是 Issue 评论内联补丁。
+    try:
+        from src.domains.runtime.engine import repogit as _rg_target
+        _targets = _rg_target.target_linked_repos_from_env(env_extra)
+        if _targets:
+            _target_block, _target_wts = _rg_target.target_repo_writable_block(
+                _targets, agent_type, _gnum, env=env_extra, task_id=task_id,
+                pr_number=_pr_num)
+            if _target_block:
+                _target_msg = _target_block.get("_error") or "target_repo_unavailable"
+                log.error(f"Exec agent: target repo preflight blocked: {_target_msg}")
+                if task_id:
+                    try:
+                        from src.domains.runtime.engine.service import fail_task as _fail_target
+                        _fail_target(task_id, _target_msg, exit_code=1)
+                    except Exception as _tf:
+                        log.warning(f"Exec agent: fail_task for target repo failed: {_tf}")
+                _fail_event(seq, _target_msg, diag={
+                    "code": ("target_repo_unresolved"
+                             if "[target_repo_unresolved]" in _target_msg
+                             else "target_repo_unavailable"),
+                    "agent_type": agent_type,
+                    "target_repo_key": _target_block.get("target_repo_key") or "",
+                    "issue_number": str(_gnum)})
+                return
+            if _target_wts:
+                import json as _json_target
+                env_extra["GRAPE_LINKED_WORKTREES"] = _json_target.dumps(
+                    [{"repo_key": w["repo_key"], "branch": w.get("branch") or "",
+                      "dir": w["worktree_dir"]} for w in _target_wts],
+                    ensure_ascii=False)
+    except Exception as _target_err:
+        _target_msg = f"target_repo_unresolved: {_target_err}"
+        log.error(f"Exec agent: target repo preflight failed: {_target_err}")
+        if task_id:
+            try:
+                from src.domains.runtime.engine.service import fail_task as _fail_target2
+                _fail_target2(task_id, _target_msg, exit_code=1)
+            except Exception as _tf2:
+                log.warning(f"Exec agent: fail_task for target repo failed: {_tf2}")
+        _fail_event(seq, _target_msg, diag={
+                    "code": "target_repo_unresolved", "agent_type": agent_type,
+            "issue_number": str(_gnum)})
+        return
 
     # Issue #3482（A）：物化整体下移到建树之后——`.skills` / `.project-info` /
     # `.knowledge` 与 `_skill_consistency` 校验一并搬（不能只移一半），否则目标目录
@@ -949,6 +994,7 @@ if (_delivery_ctx or _pr_num) else "",
         log.warning(f"Exec agent: workspace preflight check skipped: {_wsde_e}")
 
     # Issue #242: 关联仓库 worktree 初始化（direct 模式 coding/sre agent 多仓库并行操作）
+    # Issue #242/#4996: 关联仓库 worktree 初始化（direct 模式 coding/sre agent 多仓库并行操作）
     # 与 worker 端 _execute_task 中的逻辑等价：遍历 GRAPE_LINKED_REPOS → ensure_linked_repo_worktrees
     # → 注入 GRAPE_LINKED_WORKTREES（供 _submit_linked_repo_prs 消费 / SRE 构建部署消费）
     # Issue #466: 传 env（含 GRAPE_LINKED_REPO_TOKENS）——direct 端虽连库，但 env 优先口径与 worker 一致
@@ -965,9 +1011,11 @@ if (_delivery_ctx or _pr_num) else "",
                     token=repo_gitcode_token, env=env_extra, task_id=task_id,
                     pr_number=_pr_num)
                 if _wt_list_dr:
+                    _preflight_dirs_dr = {w.get("worktree_dir") for w in (_target_wts or [])}
                     env_extra["GRAPE_LINKED_WORKTREES"] = _json_lr_dr.dumps(
                         [{"repo_key": w["repo_key"], "branch": w["branch"], "dir": w["worktree_dir"]}
-                         for w in _wt_list_dr], ensure_ascii=False)
+                         for w in _wt_list_dr if w.get("worktree_dir") not in _preflight_dirs_dr],
+                        ensure_ascii=False)
                     log.info(f"Exec agent: linked repos: {len(_wt_list_dr)} worktrees initialized for issue={_gnum_lr} agent={agent_type}")
     except Exception as e:
         log.warning(f"Exec agent: linked repos worktree init failed: {e}")

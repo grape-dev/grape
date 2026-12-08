@@ -19,6 +19,12 @@
   裸 `#N` 兜底改为「抓全词元 + 按形态/位长归类」，不再把 `#F8F9FB`、`#11223344`、
   `#app`、`#123abc` 的词元前缀截断成 Issue 号；409 文案区分「主语不一致」与
   「疑似暂存被覆写」并回显命中 token。
+- 跨仓写入（Issue #4844）：`allow_cross_issue` 只覆盖「同仓不同单」。源仓会话写目标仓
+  Issue 属**跨仓**，必须走受控入口（`cross_link` / `source_repo`+`source_issue`），由服务端
+  以会话 token 的 repo_key 作来源仓身份判定（不接受客户端自称别的仓），目标仓 Issue
+  存在性在**目标仓**探测；未授权跨仓返回独立因由 `cross_repo`（HTTP 403
+  `CROSS_REPO_DENIED`），与跨单一致性冲突的 409 `ISSUE_ASSERT_MISMATCH` 区分开。
+  审计行同时记 `source_repo_key` / `target_repo_key`。
 """
 from __future__ import annotations
 
@@ -115,8 +121,11 @@ REASON_TARGET = "target"
 REASON_ANCHOR = "anchor"
 REASON_TITLE = "title"
 REASON_RELATED = "related"
+# Issue #4844：跨仓写入未获授权（会话 token 的仓库作用域与目标仓不一致，且未走受控入口）。
+# 与上面四种「跨单一致性冲突」不同——它是授权拒绝，HTTP 层映射为 403 CROSS_REPO_DENIED。
+REASON_CROSS_REPO = "cross_repo"
 
-# 409 detail 的 hint：按因由给出「下一步怎么做」，避免 agent 把正常跨单协同当成并发串稿。
+# 409/403 detail 的 hint：按因由给出「下一步怎么做」，避免 agent 把正常跨单协同当成并发串稿。
 REASON_HINTS = {
     REASON_TARGET: "目标 Issue 与当前任务不一致。如确需给父子/姊妹/关联单做协同写入，"
                    "请在同一请求体显式传 allow_cross_issue=true（要求目标单在本仓存在，"
@@ -127,6 +136,12 @@ REASON_HINTS = {
                   "或在确认后显式传 allow_cross_issue=true。",
     REASON_RELATED: "关联 Issue 列表未包含当前任务。请核对关联口径，"
                     "或在确认后显式传 allow_cross_issue=true。",
+    REASON_CROSS_REPO: "目标 Issue 属于另一个仓库，allow_cross_issue 只对本仓会话生效。"
+                       "跨仓归并/转交留痕请走受控入口：同一请求体传 cross_link=true"
+                       "（服务端按会话 token 的仓库作用域派生来源仓与本任务 Issue 号），"
+                       "或传 source_repo=本任务仓 owner/repo 与 source_issue=本任务 Issue 号；"
+                       "服务端核验来源身份并在目标仓探测 Issue 存在性后才放行，"
+                       "放行记 grape_t_release_guard_cross_issue_audit。",
 }
 
 
@@ -384,26 +399,66 @@ def _audit_db_target():
     return sm.db, sm.db_lock, t_runtime(_AUDIT_TABLE)
 
 
+def _is_missing_column(exc: Exception) -> bool:
+    """仅把「新列不存在」类错误视为可回退旧列的缺列信号。
+
+    MySQL 1054 的文案本身含 ``unknown column``，SQLite 为 ``no such column`` /
+    ``has no column named``；此外只在驱动把 1054 作为结构化错误码放在异常首参时
+    认码。不做裸 ``"1054"`` 子串匹配——行号/ID/时间戳里出现 1054 会被误判成缺列，
+    从而回退旧列再插一次，重复审计行且把真实错误降级成 WARNING。
+    """
+    msg = str(exc).lower()
+    if ("unknown column" in msg or "no such column" in msg
+            or "has no column named" in msg):
+        return True
+    args = getattr(exc, "args", ())
+    if args:
+        try:
+            return int(args[0]) == 1054
+        except (TypeError, ValueError):
+            return False
+    return False
+
+
 def _audit_cross_issue(*, session_key: str, task_issue: int, target_issue: int,
-                       operation: str, repo_key: str) -> bool:
-    """跨单放行审计：一行 DB 行 + 一条 INFO 日志双写。
+                       operation: str, repo_key: str,
+                       source_repo_key: str = "", target_repo_key: str = "") -> bool:
+    """跨单/跨仓放行审计：一行 DB 行 + 一条 INFO 日志双写。
 
     审计是「谁在何时跨单写入」的追溯依据，但它不是写入的前置条件——落库失败只降级
     为 WARNING（INFO 允许行已先行打出），绝不因审计表不可用而阻断已获准的写入。
+
+    Issue #4844：追加 `source_repo_key` / `target_repo_key` 两列（迁移 202612070003）。
+    存量库尚未迁移时整行插入会因缺列失败——此处退回旧列插入并按 WARNING 留痕，
+    跨单放行语义不因审计表形态变化而中断。
     """
     log.info(
         f"release guard cross-issue allow session_key={session_key or '-'} "
         f"task=#{task_issue} target=#{target_issue} "
-        f"operation={operation} repo_key={repo_key or '-'}")
+        f"operation={operation} repo_key={repo_key or '-'} "
+        f"source_repo_key={source_repo_key or '-'} target_repo_key={target_repo_key or '-'}")
     try:
         db, lock, table = _audit_db_target()
-        row = (uuid.uuid4().hex, str(session_key or ""), str(task_issue),
-               str(target_issue), str(operation or ""), str(repo_key or ""),
-               datetime.now(timezone.utc).isoformat(timespec="seconds"))
+        _created = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        _row = (uuid.uuid4().hex, str(session_key or ""), str(task_issue),
+                str(target_issue), str(operation or ""), str(repo_key or ""),
+                str(source_repo_key or ""), str(target_repo_key or ""), _created)
         with lock:
-            db.cursor().execute(
-                f"INSERT INTO {table} (id, session_key, task_issue, target_issue, "
-                f"operation, repo_key, created_at) VALUES (?,?,?,?,?,?,?)", row)
+            try:
+                db.cursor().execute(
+                    f"INSERT INTO {table} (id, session_key, task_issue, target_issue, "
+                    f"operation, repo_key, source_repo_key, target_repo_key, created_at) "
+                    f"VALUES (?,?,?,?,?,?,?,?,?)", _row)
+            except Exception as _ce:  # noqa: BLE001 - 缺列（未迁移库）才回退旧列
+                if not _is_missing_column(_ce):
+                    raise
+                log.warning(
+                    f"release guard cross-issue audit: new columns unavailable "
+                    f"({_ce}); falling back to legacy columns")
+                db.cursor().execute(
+                    f"INSERT INTO {table} (id, session_key, task_issue, target_issue, "
+                    f"operation, repo_key, created_at) VALUES (?,?,?,?,?,?,?)",
+                    _row[:6] + (_created,))
             db.commit()
         return True
     except Exception as e:  # noqa: BLE001 - 审计失败不阻断写入
@@ -415,34 +470,55 @@ def _audit_cross_issue(*, session_key: str, task_issue: int, target_issue: int,
 
 def authorize_cross_issue(*, task_issue, target_issue, scope_ok=None, issue_exists=None,
                           session_key: str = "", repo_key: str = "",
-                          operation: str = "write") -> tuple[bool, str, str]:
-    """跨 Issue 显式放行的授权闸（Issue #4446）：返回 (allow, message, reason)。
+                          operation: str = "write", cross_repo: dict | None = None,
+                          source_repo_key: str = "", target_repo_key: str = "") -> tuple[bool, str, str]:
+    """跨 Issue / 跨仓显式放行的授权闸（Issue #4446 / #4844）：返回 (allow, message, reason)。
 
     `check_issue_consistency(allow_cross_issue=True)` 是库级「显式覆盖」原语，只要调用方
     声明就放行；本闸是它上面的一层——HTTP 写路径（`_release_guard_reject`）先过这里，
-    才允许把 `allow_cross_issue=True` 交给断言。只有三条同时成立才放行：
+    才允许把开关交给断言。**同仓跨单**只有三条同时成立才放行：
 
     1. token 属本仓会话（`scope_ok=True`）——「同仓」的判据是会话 token 的 repo_key，
        不是请求里的 owner/repo 字面量；
     2. 目标 Issue 在本仓存在（`issue_exists(target)` 为真）；
     3. 上述探测本身成功——探测抛异常一律 fail-closed（无法核验就不放行）。
 
-    目标即当前任务（`target == task_issue`）时不是跨单写入，直接放行（如「回填本单正文，
-    正文里引用了别的单」）；任务 Issue 不可确定（None/0）时维持 #2225 的 fail-open。
-    放行后落审计（DB 行 + INFO 日志），审计写失败只降级 WARNING，不阻断写入。
+    **跨仓**（Issue #4844）走 `cross_repo` 受控入口：`cross_repo` 是服务端判定的授权结论
+    （`{"granted": bool, "source_repo_key": ..., "target_repo_key": ...}`，由调用方按
+    会话 token 的仓库作用域核验请求声明的来源仓后给出，客户端不能自称别的仓）。
+    跨仓放行同样要求目标仓 Issue 存在性与探测成功，且目标号与任务号相等也**不算**同单
+    （不同仓库的同号 Issue 是两张单）；未授权跨仓返回 `reason=cross_repo`（HTTP 层
+    403 `CROSS_REPO_DENIED`），与跨单一致性冲突的 `reason=target`（409）区分开。
+
+    目标即当前任务（`target == task_issue` 且同仓）时不是跨单写入，直接放行（如「回填本单
+    正文，正文里引用了别的单」）；任务 Issue 不可确定（None/0）时维持 #2225 的 fail-open。
+    放行后落审计（DB 行 + INFO 日志，含来源仓/目标仓），审计写失败只降级 WARNING，
+    不阻断写入。
     """
     expected = _as_int(task_issue)
     if expected is None or expected <= 0:
         return True, "", ""
     target = _as_int(target_issue)
-    if target is None or target == expected:
+    _cross = bool(cross_repo and cross_repo.get("granted"))
+    if not _cross and (target is None or target == expected):
         return True, "", ""
 
-    if scope_ok is False:
+    if scope_ok is False and not _cross:
         return False, (
             f"发布前一致性断言失败：{operation} 目标 Issue #{target} 与当前任务 "
             f"Issue #{expected} 不一致，且当前 token 的会话作用域不属于本仓库，"
-            f"已拒绝跨单写入（allow_cross_issue 只对本仓会话生效）"), REASON_TARGET
+            f"已拒绝跨单写入（allow_cross_issue 只对本仓会话生效；跨仓归并/转交请走"
+            f"受控入口 cross_link=true 或 source_repo+source_issue）"), REASON_CROSS_REPO
+    if _cross and not (source_repo_key or (cross_repo or {}).get("source_repo_key")):
+        # 服务端没能拿到来源仓身份（会话 token 的 repo_key 缺失）：无法核验即不放行。
+        return False, (
+            f"发布前一致性断言失败：{operation} 跨仓写入目标 Issue #{target} 缺少可核验的"
+            f"来源仓身份（会话 token 的仓库作用域不可用），已按 fail-closed 中止"
+            f"（未写入线上）"), REASON_CROSS_REPO
+    if target is None:
+        return False, (
+            f"发布前一致性断言失败：{operation} 跨仓写入缺少目标 Issue 号，"
+            f"已中止（未写入线上）"), REASON_CROSS_REPO
     if issue_exists is None:
         return False, (
             f"发布前一致性断言失败：{operation} 目标 Issue #{target} 与当前任务 "
@@ -458,12 +534,15 @@ def authorize_cross_issue(*, task_issue, target_issue, scope_ok=None, issue_exis
             f"Issue #{expected} 不一致，且探测目标 Issue 是否存在时失败"
             f"（{str(e)[:120]}），已按 fail-closed 中止（未写入线上）"), REASON_TARGET
     if not exists:
+        _where = "目标仓" if _cross else "本仓"
         return False, (
-            f"发布前一致性断言失败：{operation} 目标 Issue #{target} 在本仓不存在，"
-            f"跨单放行被拒绝（allow_cross_issue 只允许写入本仓已存在的 Issue）"), REASON_TARGET
+            f"发布前一致性断言失败：{operation} 目标 Issue #{target} 在{_where}不存在，"
+            f"跨单放行被拒绝（allow_cross_issue 只允许写入已存在的 Issue）"), REASON_TARGET
 
     _audit_cross_issue(session_key=session_key, task_issue=expected, target_issue=target,
-                       operation=operation, repo_key=repo_key)
+                       operation=operation, repo_key=repo_key,
+                       source_repo_key=source_repo_key or (cross_repo or {}).get("source_repo_key", ""),
+                       target_repo_key=target_repo_key or (cross_repo or {}).get("target_repo_key", ""))
     return True, "", ""
 
 

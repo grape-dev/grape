@@ -521,30 +521,46 @@ def get_managed_repo_binding(repo_key: str) -> dict | None:
         return dict(zip(cols, row))
 
 
-def get_managed_repo_bindings(repo_keys: list[str]) -> dict[str, dict]:
-    """批量读取 managed_repos 的组织关联字段（列表页一次取齐，避免 O(N) 次点查）。
+def get_managed_repo_bindings(repo_keys) -> dict[str, dict]:
+    """批量读取 managed_repos 的托管/归属状态（列表页一次取齐，避免 N+1）。
 
-    QA #3007（CS4-13/CS4-11）：组织列表逐行调 get_managed_repo_binding 会形成
-    N+1；这里一次 IN 查询取回。走 cursor_for("mgmt") 的独立游标：批量扫描不背
-    db_lock，也不与其它线程共享游标。
+    同时满足两类调用方：
+    - 组织仓库清单（Issue #5231）：``hosted`` 以 managed_repos 是否有行为准；
+      需要 ``org_id / is_org_repo / org_name / org_slug / org_personal``。
+    - 既有列表页（QA #3007）：需要 repo_owner/full_name/webhook_id 等行字段。
+    按 500 个一批查询（避开 SQLite 变量上限），走 cursor_for("mgmt") 独立游标。
     """
-    keys = [str(k) for k in (repo_keys or []) if k]
+    keys = [str(k or "").strip() for k in (repo_keys or [])]
+    keys = [k for k in dict.fromkeys(keys) if k]
+    out: dict[str, dict] = {}
     if not keys:
-        return {}
+        return out
     from src.kernel.db_registry import cursor_for
 
-    placeholders = ",".join("?" * len(keys))
     with cursor_for("mgmt") as c:
-        c.execute(
-            "SELECT repo_key, repo_owner, repo_name, full_name, webhook_id, "
-            "org_id, is_org_repo, linked_by, linked_at, created_at, "
-            "COALESCE(analysis_branch,'') AS analysis_branch "
-            f"FROM managed_repos WHERE repo_key IN ({placeholders})",
-            keys,
-        )
-        cols = [d[0] for d in c.description]
-        rows = c.fetchall()
-    return {str(r[0]): dict(zip(cols, r)) for r in rows}
+        for start in range(0, len(keys), 500):
+            chunk = keys[start:start + 500]
+            placeholders = ",".join("?" * len(chunk))
+            c.execute(
+                "SELECT m.repo_key, m.repo_owner, m.repo_name, m.full_name, m.webhook_id, "
+                "m.org_id, m.is_org_repo, m.linked_by, m.linked_at, m.created_at, "
+                "COALESCE(m.analysis_branch,'') AS analysis_branch, "
+                "COALESCE(o.name,'') AS org_name, COALESCE(o.slug,'') AS org_slug, "
+                "COALESCE(o.is_personal,0) AS org_personal "
+                "FROM managed_repos m LEFT JOIN organization o ON o.id = m.org_id "
+                f"WHERE m.repo_key IN ({placeholders})",
+                chunk,
+            )
+            cols = [d[0] for d in c.description]
+            for row in c.fetchall():
+                rec = dict(zip(cols, row))
+                rec["org_id"] = str(rec.get("org_id") or "")
+                rec["is_org_repo"] = bool(rec.get("is_org_repo"))
+                rec["org_name"] = str(rec.get("org_name") or "")
+                rec["org_slug"] = str(rec.get("org_slug") or "")
+                rec["org_personal"] = bool(rec.get("org_personal"))
+                out[str(rec["repo_key"])] = rec
+    return out
 
 
 def bind_repo_as_org_repo(repo_key: str, org_id: str, user_id: str) -> bool:

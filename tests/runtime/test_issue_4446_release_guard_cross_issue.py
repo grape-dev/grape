@@ -245,15 +245,23 @@ def test_flag_true_but_probe_failure_is_fail_closed(monkeypatch):
         app.dependency_overrides.clear()
 
 
-def test_flag_true_with_foreign_scope_is_409(monkeypatch):
-    """token 的会话作用域不是本仓 → 开关不生效（拒绝跨仓串写）。"""
+def test_flag_true_with_foreign_scope_is_cross_repo_denied(monkeypatch):
+    """token 的会话作用域不是本仓 → 跨仓语义（Issue #4844 起独立错误码 403）。
+
+    #4446 时该场景统一 409 `ISSUE_ASSERT_MISMATCH`，与跨单一致性冲突不可区分；
+    #4844 把「未授权跨仓」拆成 403 `CROSS_REPO_DENIED`（`reason=cross_repo`），
+    文案仍写明会话作用域，便于调用方定位。
+    """
     _wire(monkeypatch)
     client = _client(_user(repo_key="gitcode:o/other"))
     try:
         resp = client.post(f"/api/git-repo/o/hello/issues/{CHILD}/comments",
                            json={"body": "子单取证结论", "allow_cross_issue": True})
-        assert resp.status_code == 409
-        assert "会话作用域" in resp.json()["detail"]["message"]
+        assert resp.status_code == 403
+        detail = resp.json()["detail"]
+        assert detail["error_code"] == "CROSS_REPO_DENIED"
+        assert detail["reason"] == "cross_repo"
+        assert "仓库作用域" in detail["message"]
     finally:
         app.dependency_overrides.clear()
 
@@ -378,3 +386,20 @@ def test_409_detail_always_carries_reason_and_hint(monkeypatch):
         assert {"code", "error_code", "message", "reason", "hint"} <= set(detail)
     finally:
         app.dependency_overrides.clear()
+
+
+class TestMissingColumnClassification:
+    """`_is_missing_column` 的三条分支：只有「真缺列」才允许回退旧列插入。"""
+
+    def test_message_containing_1054_but_not_missing_column_is_false(self):
+        # 行号/ID 里出现 1054 不能被当成缺列信号（旧实现裸子串匹配会误判）
+        exc = Exception("row 1054 failed: duplicate entry for key")
+        assert release_guard._is_missing_column(exc) is False
+
+    def test_structured_errorcode_1054_is_true(self):
+        exc = Exception(1054, "Unknown column 'x' in 'field list'")
+        assert release_guard._is_missing_column(exc) is True
+
+    def test_unknown_error_is_false(self):
+        assert release_guard._is_missing_column(Exception("connection reset")) is False
+        assert release_guard._is_missing_column(Exception("no such column: y")) is True
