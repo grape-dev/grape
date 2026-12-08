@@ -241,7 +241,7 @@ function save() {
   if (val && !isCredPlaceholder(val)) body.bot_token = val
   if (!body.bot_token) {
     // 未带新凭据 = 没有可验证对象，不要伪造「保存并验证」结论
-    G.app.showToast(t('settings.credentials.bot_token_placeholder_empty'))
+    G.app.showToast(t('settings.credentials.bot_token_verify_requires_value'))
     return
   }
   saving.value = true

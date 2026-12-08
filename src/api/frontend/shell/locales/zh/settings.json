@@ -69,6 +69,7 @@
     "devops_bot_title": "DevOps Bot Token",
     "bot_token_placeholder_configured": "已配置，留空保持不变",
     "bot_token_placeholder_empty": "不设置则不使用 bot，托管动作回落你的个人 PAT",
+    "bot_token_verify_requires_value": "「保存并验证」需要填入新的仓库凭据；留空没有可验证对象，未做任何保存",
     "bot_configured": "✓ 已配置",
     "user_token_active": "用户 Token 驱动中",
     "global_bot_active": "平台 Bot Token 生效中",

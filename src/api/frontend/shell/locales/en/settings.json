@@ -69,6 +69,7 @@
     "devops_bot_title": "DevOps Bot Token",
     "bot_token_placeholder_configured": "Configured, leave empty to keep",
     "bot_token_placeholder_empty": "Not set means no bot: hosting actions fall back to your personal PAT",
+    "bot_token_verify_requires_value": "Save & verify needs a new repository credential; leaving it empty leaves nothing to verify, so nothing was saved",
     "bot_configured": "✓ Configured",
     "user_token_active": "User token active",
     "global_bot_active": "Platform bot token active",
