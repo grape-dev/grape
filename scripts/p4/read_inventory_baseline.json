@@ -1,5 +1,5 @@
 {
-  "files_scanned": 943,
+  "files_scanned": 949,
   "stats": {
     "total": 62,
     "bare": 62,
@@ -141,7 +141,7 @@
   "sites": [
     {
       "file": "src/api/a2a_dispatch.py",
-      "line": 463,
+      "line": 672,
       "func": "_read_event_status",
       "host": "api",
       "status": "bare",
@@ -154,7 +154,7 @@
     },
     {
       "file": "src/api/a2a_dispatch.py",
-      "line": 1356,
+      "line": 1638,
       "func": "_clarify_task_id_for_event",
       "host": "api",
       "status": "bare",
@@ -167,7 +167,7 @@
     },
     {
       "file": "src/api/a2a_dispatch_idempotency.py",
-      "line": 326,
+      "line": 357,
       "func": "_find_fingerprint_duplicate_impl",
       "host": "api",
       "status": "bare",
@@ -180,7 +180,7 @@
     },
     {
       "file": "src/api/a2a_dispatch_idempotency.py",
-      "line": 427,
+      "line": 458,
       "func": "_claim_dispatch_fingerprint_impl",
       "host": "api",
       "status": "bare",
@@ -193,7 +193,7 @@
     },
     {
       "file": "src/api/a2a_dispatch_idempotency.py",
-      "line": 449,
+      "line": 480,
       "func": "_claim_dispatch_fingerprint_impl",
       "host": "api",
       "status": "bare",
@@ -206,7 +206,7 @@
     },
     {
       "file": "src/api/a2a_dispatch_idempotency.py",
-      "line": 632,
+      "line": 663,
       "func": "check_issue_closed",
       "host": "api",
       "status": "bare",
@@ -219,7 +219,7 @@
     },
     {
       "file": "src/api/a2a_dispatch_idempotency.py",
-      "line": 659,
+      "line": 690,
       "func": "_read_issue_lifecycle_status",
       "host": "api",
       "status": "bare",
@@ -911,7 +911,7 @@
     },
     {
       "file": "src/kernel/gsb/route_config.py",
-      "line": 533,
+      "line": 534,
       "func": "_load_all",
       "host": "kernel",
       "status": "bare",
@@ -924,7 +924,7 @@
     },
     {
       "file": "src/kernel/gsb/route_config.py",
-      "line": 619,
+      "line": 620,
       "func": "set_route",
       "host": "kernel",
       "status": "bare",
