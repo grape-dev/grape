@@ -360,11 +360,17 @@ class TestProductionDefaultPasswordGuard:
         assert check_default_admin_password_policy() == ""
 
     def test_startup_check_wires_guard(self):
-        """结构守卫：生产启动门禁必须调用默认口令策略检查。"""
+        """结构守卫：两个 mgmt 启动入口都必须调用默认口令策略检查。
+
+        四进程/容器部署走 grape_server，只在 legacy main.py 挂门禁等于该拓扑下
+        生产保留 admin123 也能启动（复审 F1）。两份实现分别是两份源码，必须逐份断言。
+        """
         import inspect
         import src.api.main as main_mod
-        src_text = inspect.getsource(main_mod._startup_security_check)
-        assert "check_default_admin_password_policy" in src_text
+        import src.api.grape_server as server_mod
+        for fn in (main_mod._startup_security_check, server_mod._startup_security_check):
+            src_text = inspect.getsource(fn)
+            assert "check_default_admin_password_policy" in src_text, fn.__qualname__
 
 
 # ── 5. 两条 admin 身份链同口径（复审 F1：受限 token 不得被当作平台管理员）──
@@ -428,6 +434,23 @@ class TestPlatformAdminScopeConsistency:
                        headers={"Authorization": f"Bearer {second.json()['token']}"})
         assert r.status_code == 403, r.text
         assert r.json()["detail"]["error_code"] == "PASSWORD_CHANGE_REQUIRED"
+
+
+    def test_refresh_without_scope_under_default_password_is_restricted(self, client, admin_state):
+        """F2：无 scope 的 refresh token 在老库默认口令态下轮换也必须变受限。"""
+        from src.domains.mgmt.admin.db import get_admin_token_version
+        from src.domains.mgmt.user.db import set_meta_value
+        from src.kernel.auth_sdk.jwt_utils import (create_refresh_token, verify_access_token,
+                                                   ADMIN_SCOPE_PWD_CHANGE)
+        set_meta_value("admin_pwd_initial", "")          # 老库：meta 缺失，哈希仍是默认
+        token_ver = get_admin_token_version(_admin_id())
+        legacy_refresh = create_refresh_token(_admin_id(), ADMIN_USERNAME, token_ver,
+                                              role="admin")   # 无 scope = 旧全权 refresh
+        client.cookies.set("refresh_token", legacy_refresh)
+        r = client.post("/api/admin/refresh", headers={"X-Requested-With": "XMLHttpRequest"})
+        assert r.status_code == 200, r.text
+        payload = verify_access_token(r.json()["token"])
+        assert payload.get("scope") == ADMIN_SCOPE_PWD_CHANGE
 
     def test_default_password_single_source(self):
         """默认口令字面量只有一个来源：种子/登录/启动门禁共用同一常量。"""
