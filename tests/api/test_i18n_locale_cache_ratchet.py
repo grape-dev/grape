@@ -28,10 +28,10 @@ LOCALE_FINGERPRINT = '907be31909b065ee'  # 重算: dev@db94932ada union 合并�
 # 2026-12-04 D1：#5462/#5515 语言包新增词条（chat.plugin.*/plugins.deeplink_not_found/
 # skills.scene_apply_guide.*）入库后指纹变化，四页 cacheVer 同步抬档。
 CACHE_VER = {
-    'index.html': ('157', '53'),
-    'admin.html': ('20261208-1', '20261114-23'),
-    'register.html': ('119', '45'),
-    'forgot.html': ('119', '45'),
+    'index.html': ('158', '53'),
+    'admin.html': ('20261208-2', '20261114-23'),
+    'register.html': ('120', '45'),
+    'forgot.html': ('120', '45'),
 }
 
 # 各页面 cacheVer 的取法（三份 auth 页是内联 IIFE，admin 走 I18N.init）
