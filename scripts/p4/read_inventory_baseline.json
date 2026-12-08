@@ -820,7 +820,7 @@
     },
     {
       "file": "src/domains/mgmt/routes/settings.py",
-      "line": 2183,
+      "line": 2271,
       "func": "_runtime_console_desired_plugins",
       "host": "mgmt",
       "status": "bare",
