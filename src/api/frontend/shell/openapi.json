@@ -2585,8 +2585,8 @@
         "tags": [
           "repos"
         ],
-        "summary": "Git platform credential for CLI local git (TTL advisory by default; one-shot via git proxy)",
-        "description": "Returns the credential the CLI injects into local git. Two modes, both described truthfully: (1) default/direct — the upstream platform token itself; `expires_in` is an advisory client refresh hint (600s), the upstream git host does NOT reject the value after expiry, so callers must re-issue before the window instead of treating it as a server-enforced TTL, and the value is stable within a session; (2) one_shot=true — a fresh random `gcred_` grant is issued on every call, valid only at /api/git-proxy with a server-enforced TTL and repo binding; requires GRAPE_GIT_PROXY_BASE and the caller must push/fetch against the returned clone_url (the upstream platform token is never exposed). tko_ takeover always returns GRAPE_GIT_PROXY_BASE + tko_ itself (never the upstream bot PAT). Repo-session-only for platform tokens (tk_ worker / tko_ takeover); user API keys are accepted only for criteria repos registered in GRAPE_CRITERIA_REPOS (Issue #5980), with stable error_code otherwise.",
+        "summary": "Git platform credential for CLI local git (TTL advisory by default; fresh proxy grant per call with one_shot)",
+        "description": "Returns the credential the CLI injects into local git. Two modes, both described truthfully: (1) default/direct — the upstream platform token itself; `expires_in` is an advisory client refresh hint (600s), the upstream git host does NOT reject the value after expiry, so callers must re-issue before the window instead of treating it as a server-enforced TTL, and the value is stable within a session; (2) one_shot=true — a fresh random `gcred_` grant is issued on every call, valid only at /api/git-proxy with a server-enforced TTL and repo binding; requires GRAPE_GIT_PROXY_BASE and the caller must push/fetch against the returned clone_url (the upstream platform token is never exposed). `one_shot` means 'fresh grant per call', NOT 'consumed on first use': a single grant stays valid for the same repo for multiple git HTTP requests until its TTL expires (a push alone is info/refs + receive-pack), and the grant is revoked immediately when its session/task reaches a terminal state. tko_ takeover always returns GRAPE_GIT_PROXY_BASE + tko_ itself (never the upstream bot PAT). Repo-session-only for platform tokens (tk_ worker / tko_ takeover); user API keys are accepted only for criteria repos registered in GRAPE_CRITERIA_REPOS (Issue #5980), with stable error_code otherwise.",
         "operationId": "repos_git_credential",
         "parameters": [
           {
@@ -2613,11 +2613,11 @@
             "required": false,
             "schema": {
               "type": "boolean",
-              "description": "签发一次性代理券（gcred_）：每次新值 + 代理强制 TTL，需 GRAPE_GIT_PROXY_BASE 且调用方使用返回的 clone_url",
+              "description": "每次调用签发一枚新的 gcred_ 代理券；单枚券在 TTL 内可复用于同一仓库的多次 git HTTP 请求（不是首次使用即作废），过期/任务终态后由代理拒绝。需 GRAPE_GIT_PROXY_BASE 且调用方使用返回的 clone_url",
               "default": false,
               "title": "One Shot"
             },
-            "description": "签发一次性代理券（gcred_）：每次新值 + 代理强制 TTL，需 GRAPE_GIT_PROXY_BASE 且调用方使用返回的 clone_url"
+            "description": "每次调用签发一枚新的 gcred_ 代理券；单枚券在 TTL 内可复用于同一仓库的多次 git HTTP 请求（不是首次使用即作废），过期/任务终态后由代理拒绝。需 GRAPE_GIT_PROXY_BASE 且调用方使用返回的 clone_url"
           }
         ],
         "responses": {
@@ -40383,6 +40383,6 @@
     "track",
     "version"
   ],
-  "x-source-commit": "cd768af314",
-  "x-generated-at": "2026-12-08T03:46:34.038619+00:00"
+  "x-source-commit": "c119c38315",
+  "x-generated-at": "2026-12-08T04:21:08.848048+00:00"
 }
