@@ -959,23 +959,39 @@ _bot_names_cache = {"ts": 0.0, "provider": "", "names": []}
 
 
 class _IdentToken(str):
-    """携带仓库身份的 token 字符串（ident 随 token 显式传递）。
+    """携带仓库身份与凭据来源的 token 字符串（ident/source 随 token 显式传递）。
 
     Issue #4087 / PR #2186 复审 Optional：此前用进程内 ``ContextVar`` 传 ident 且只
     set 不 reset——新增 async 端点/后台任务后会把 404 归因到上一个仓库、给错的 ident
     开熔断。身份本来就是 ``_repo_token`` 的解析产物，直接挂在它返回的 token 上：
     调用方（``_vcs_req(..., token, ...)``）零改动，进程内也不留任何跨请求状态。
+
+    Issue #4411：仓库归属（ident）≠ 仓库凭据。``USER_SCOPE``／接管／chat 分支返回的
+    同样是 ``_IdentToken``，但 token 来自用户本人（``mod.user_token``，即用户自己的
+    PAT/登录凭据）；只有 bot 分支（``_bot()``）才是仓库维度凭据。401 的处置文案因此
+    必须按 ``source`` 分流：bot → 去仓库设置更新凭据；user → 重新登录/绑定本人账号。
+    只靠 ident 判会把人身份 401 说成「仓库凭据失效」，排障方向跑偏。
     """
 
-    def __new__(cls, token: str, ident: str = ""):
+    def __new__(cls, token: str, ident: str = "", source: str = ""):
         _obj = super().__new__(cls, token)
         _obj.ident = ident          # 形如 "gitcode:owner/repo"；空串=无归属
+        _obj.source = source        # "bot"=仓库维度凭据 / "user"=用户本人凭据；空串=未标注
         return _obj
 
 
 def _ident_of(token) -> str:
     """从 token 取仓库身份（非 ``_IdentToken`` / 已转普通 str 时返回空串，宁可无归属）。"""
     return str(getattr(token, "ident", "") or "")
+
+
+def _cred_source_of(token) -> str:
+    """从 token 取凭据来源（``"bot"`` / ``"user"``；非 ``_IdentToken`` 返回空串）。
+
+    401 文案的判据是「凭据属于谁」，不是「token 有没有仓库归属」——两者在
+    ``USER_SCOPE``／接管分支会同时为真（用户本人凭据也带仓库归属）。
+    """
+    return str(getattr(token, "source", "") or "")
 
 
 def _bot_account_usernames(provider: str) -> list:
@@ -1312,7 +1328,8 @@ def _repo_token(owner: str, repo: str, user: dict, provider: str = "") -> str:
     if has_capability(user, USER_SCOPE):
         tok = _user()
         if tok:
-            return _IdentToken(tok, _ident)
+            # source="user"：本人登录凭据（不是仓库凭据），401 文案走「重新登录/绑定」
+            return _IdentToken(tok, _ident, "user")
         raise HTTPException(status_code=424, detail={
             "code": 424, "error_code": "CREDENTIAL_NOT_CONFIGURED",
             "message": f"用户未配置可用的 {provider} token，无法以本人身份执行该仓库操作"})
@@ -1322,7 +1339,7 @@ def _repo_token(owner: str, repo: str, user: dict, provider: str = "") -> str:
     if is_takeover_session(user):
         tok = _user()
         if tok:
-            return _IdentToken(tok, _ident)
+            return _IdentToken(tok, _ident, "user")
         raise HTTPException(status_code=424, detail={
             "code": 424, "error_code": "TAKEOVER_USER_TOKEN_REQUIRED",
             "message": "接管会话需要用户本人配置 GitCode token；已禁用 bot PAT 回落"})
@@ -1330,7 +1347,7 @@ def _repo_token(owner: str, repo: str, user: dict, provider: str = "") -> str:
     if user.get("agent_type") == "chat":
         tok = _user()
         if tok:
-            return _IdentToken(tok, _ident)
+            return _IdentToken(tok, _ident, "user")
         if not _bot_fallback_enabled():
             raise HTTPException(status_code=424, detail={
                 "code": 424, "error_code": "PLATFORM_BOT_FALLBACK_DISABLED",
@@ -1338,19 +1355,19 @@ def _repo_token(owner: str, repo: str, user: dict, provider: str = "") -> str:
         tok = _bot()
         if tok:
             _audit_bot_credential(user, rk, provider)
-            return _IdentToken(tok, _ident)
+            return _IdentToken(tok, _ident, "bot")
     else:
         tok = _bot()
         if tok:
             _audit_bot_credential(user, rk, provider)
-            return _IdentToken(tok, _ident)
+            return _IdentToken(tok, _ident, "bot")
         if not _bot_fallback_enabled():
             raise HTTPException(status_code=424, detail={
                 "code": 424, "error_code": "PLATFORM_BOT_FALLBACK_DISABLED",
                 "message": "平台已关闭 bot PAT 回落；平台自有任务需要显式服务凭据"})
         tok = _user()
         if tok:
-            return _IdentToken(tok, _ident)
+            return _IdentToken(tok, _ident, "user")
     # Issue #4351：写失败必须可归因——原实现把「链上异常」与「根本没有任何凭据」
     # 折叠成同一句 502，Agent 无法判断是「该配凭据」还是「该查服务端故障」。
     # 两档分开渲染，均带 provider/repo_key（便于按仓聚合告警）。
@@ -1706,13 +1723,24 @@ def _vcs_req(provider: str, method: str, url: str, token: str, body: dict | None
             if _hint:
                 msg = f"{msg}；{_hint}"
         _detail = {"code": e.status_code, "message": msg}
-        # Issue #4411：401 按**凭据类型**分流（不是按平台）。
-        # 本层的 token 若带仓库归属（`_IdentToken`，由 `_repo_token` 解析出的
-        # 仓库 bot/PAT）→ 失效的是仓库凭据，必须给出指向「仓库凭据」的稳定码与
-        # 含仓库名/端点的文案，不能让调用方以为会话 token 掉了。
-        # 无仓库归属的普通 token（会话/平台库路径）语义保持原样（#4351/#4992 契约）。
+        # Issue #4411：401 按**凭据来源**分流（不是按平台，也不是按仓库归属）。
+        # `_repo_token` 的 bot 分支返回仓库维度凭据（Bot Token/PAT）→ 失效后正确
+        # 处置是去控制台「仓库设置」更新该仓库凭据；
+        # USER_SCOPE／接管／chat 分支返回的是**用户本人凭据**（同样带仓库归属，
+        # 但 401 说明本人登录已过期）→ 正确处置是重新登录/重新绑定本人账号，
+        # 说成「仓库凭据失效」会把人带向仓库设置里并不存在的配置项。
+        # 无来源标注的普通 token（会话/平台库路径）语义保持原样（#4351/#4992 契约）。
         _cred_ident = _ident_of(token)
-        if e.status_code == 401 and _cred_ident:
+        _cred_source = _cred_source_of(token)
+        if e.status_code == 401 and _cred_source == "user":
+            from src.domains.runtime.vcs.token_error import user_token_invalid_msg
+            _detail.update({
+                "error_code": "TOKEN_PERMISSION_INSUFFICIENT",
+                "credential_source": "user",
+                "provider": provider,
+                "message": user_token_invalid_msg(provider),
+            })
+        elif e.status_code == 401 and _cred_ident and _cred_source != "user":
             from src.kernel.credential_errors import (
                 CredentialErrorCode, credential_error_detail)
             _endpoint = str(url or "").split("?", 1)[0]
@@ -1721,6 +1749,7 @@ def _vcs_req(provider: str, method: str, url: str, token: str, body: dict | None
                 provider, repo_key=_cred_ident, endpoint=_endpoint)
             _detail.update({
                 "error_code": CredentialErrorCode.CREDENTIAL_TOKEN_REJECTED_UPSTREAM.value,
+                "credential_source": "bot",
                 "repo_key": _cred_ident,
                 "provider": provider,
                 "endpoint": _endpoint,

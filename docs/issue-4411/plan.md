@@ -13,12 +13,14 @@
    │      → credential_error_detail(..., repo_key=, endpoint=)
    │
    ├─(C) git-repo 透传层 src/api/git_repo_api.py::_vcs_req
-   │      → 凭据类型分流：仓库凭据 401 ⇒ CREDENTIAL_TOKEN_REJECTED_UPSTREAM
-   │                        非仓库凭据（会话/平台库）401 ⇒ 原契约不变
+   │      → 凭据来源分流（_IdentToken.source）：bot 仓库凭据 401
+   │        ⇒ CREDENTIAL_TOKEN_REJECTED_UPSTREAM；user 本人凭据 401
+   │        ⇒ TOKEN_PERMISSION_INSUFFICIENT（重新登录口径）；
+   │        非 _IdentToken 的普通 str ⇒ 原契约不变
    │
-   ├─(D) 提示文案分流  src/domains/runtime/vcs/token_error.py
-   │      → repo_credential_invalid_msg()（指向仓库凭据 + 更新入口）
-   │      → credential_failure_message() 按凭据类型分流，不串用会话 token 文案
+   ├─(D) 提示文案单一来源  src/kernel/credential_errors.py
+   │      → 仓库档文案只在 CREDENTIAL_ERROR_MESSAGES 定义一次
+   │        （token_error 不另抄副本；401 判定与文案派生都在生产调用点）
    │
    ├─(E) 保存并验证     src/domains/mgmt/routes/settings.py
    │      → 401 / 通道异常分档稳定错误码；verified + verified_login 回执
@@ -65,15 +67,17 @@
 - 空（普通字符串 token，历史契约断言面）→ 保持 `TOKEN_PERMISSION_INSUFFICIENT`。
 - 403 分支语义完全不动（#4351 / #4992 契约）。
 
-### (D) 文案分流（按凭据类型，不按平台）
+### (D) 文案单一来源 + 按凭据**来源**分流
 
-`token_error.py` 新增：
-- `repo_credential_invalid_msg(provider, repo_key="", endpoint="")`：仓库凭据失效文案
-  （含平台显示名、仓库名、端点、控制台更新入口）；
-- `credential_failure_message(exc_or_result, provider, repo_key="", endpoint="")`：
-  `RepoCredentialRejectedError` / 携带仓库归属的 401 → 仓库凭据文案；
-  其余 401 → 沿用既有会话/用户 token 文案（`user_token_invalid_msg`）。
-- 平台名一律 `platform_display_name()` 派生，无平台字面量分支。
+- 仓库档文案只在 `src/kernel/credential_errors.py::CREDENTIAL_ERROR_MESSAGES` 定义
+  一次，`credential_error_detail(..., repo_key=, endpoint=)` 只追加上下文后缀。
+  `token_error.py` 不再提供同名副本（无生产调用点的双文案会让两处静默漂移）。
+- 401 的判据是**凭据属于谁**，不是「token 有没有仓库归属」：`_repo_token` 的
+  `USER_SCOPE` / 接管 / chat 分支返回的 `_IdentToken` 同样是用户本人凭据
+  （`mod.user_token`），只按仓库归属判会把人身份 401 说成「仓库凭据失效」。
+  因此 `_IdentToken` 增 `source`（`"bot"` / `"user"`），`_vcs_req` 按来源分流：
+  bot → 仓库档（去仓库设置更新）；user → `user_token_invalid_msg`（重新登录）。
+- 未标注来源的普通 `str`（会话/平台库路径）语义不变（#4351 / #4992 契约）。
 
 ### (E) 保存并验证
 
@@ -103,8 +107,8 @@
 | 验收 | 验证方式 |
 |------|---------|
 | 401 文案含仓库名 + 端点 | `tests/mgmt/test_issue_4411_repo_credential_diagnosability.py`（错误码表 + 异常 detail） |
-| 仓库凭据 vs 会话 token 分流 | 同上：`_vcs_req` 带 `_IdentToken` → 新码；普通 str → 旧码；`credential_failure_message` 两档断言 |
-| 保存并验证成功/失败 | 同上：`update_gitcode_repo_config` 桩 provider 三分支（成功落库 / 401 不落库 / 网络 502 不落库） |
+| 仓库凭据 vs 用户凭据分流 | 同上：`_vcs_req` 带 `_IdentToken(source="bot")` → 仓库码；`source="user"` → 用户档 + 不提「仓库设置」；普通 str → 旧码；`_repo_token` USER_SCOPE 分支标 `source=user` |
+| 保存并验证成功/失败 | 同上：`update_gitcode_repo_config` 桩 provider 四分支（成功落库 / 401 不落库 / 网络 502 不落库 / 其余 4xx → 400 TOKEN_INVALID 不落库） |
 | 热更新免重启 | 同上：同进程改 rc 值后 `resolve_credential_detailed()` 立即返回新值（无重启、无缓存失效广播） |
 | 健康状态语义 | 同上：ok/soon/expired/unknown/none + marked_expired |
 | 无回归 | `tests/api/test_issue_4351_*`、`test_issue_4992_*`、`tests/mgmt/test_issue_3427_*`、`tests/kernel/test_token_error.py` + `make lint` + `check-arch.py` |
