@@ -2575,22 +2575,27 @@ def set_repo_requires_workflow_write(repo_key: str, required: "bool | None") -> 
 
 
 # 换券端点传入的「实际推送凭据档位」→ 能力位读取口径。
-# 档位值来自 routes/repos._repo_platform_token 的 source：实际回传的是粗档位
-# ``bot`` / ``user``（见该函数 ``_tok_from = _tok_from or "user"``），另有细档位
-# ``owner_user`` / ``session_user`` / ``pat`` / ``criteria_user`` 来自历史调用面。
+# 档位值来自 routes/repos._repo_platform_token 的 source：``bot`` 或细档位
+# ``owner_user`` / ``session_user``（#6174 复审改为透传选择器 stage，不再压平为
+# ``user``）；``user`` / ``pat`` 为历史调用面的粗档，保留兼容。
 # 所有用户档都读「用户凭据级」能力位（最终推向远端的都是那一枚用户令牌）——
 # 漏掉 ``user`` 会让 GitHub 用户 PAT 档在声明必需时恒判未知并被 424 误拦（#6174 复审）。
 _USER_CREDENTIAL_SOURCES = ("owner_user", "session_user", "user")
 
 
 def workflows_capability_for_credential(repo_key: str, provider: str,
-                                        credential_source: str = "") -> dict:
+                                        credential_source: str = "",
+                                        user_id: str = "") -> dict:
     """Issue #6174：按本次换发的凭据档位读 workflow 写能力（三态，廉价、不换 token）。
 
     与 ``push_workflows_capability`` 的区别：后者重新解析执行令牌（可能触发续期/网络），
     适合 Spec 阶段；本函数只读已落库的能力位（rc 表 / meta / 凭据配置），适合每次
     换券的高频路径。返回 ``{"capability": True|False|None, "source": <档位>}``；
     None = 未知（未探测/未声明），调用方按「声明必需时 fail-closed」处理。
+
+    ``user_id``：仅 ``session_user`` 档使用——下发的是会话用户 PAT，能力位必须读
+    **该会话用户**自己的凭据行；归属者（host_user_id）可能是另一个人，读它会 false-pass
+    后仍被远端裸拒（#6174 复审）。其余用户档（owner_user / pat / 粗档 user）不变。
     """
     source = str(credential_source or "").strip()
     p = str(provider or "").strip().lower()
@@ -2605,16 +2610,19 @@ def workflows_capability_for_credential(repo_key: str, provider: str,
         return {"capability": cap, "source": "bot" if cap is not None else "repo_bot",
                 "capability_key": WORKFLOW_CAPABILITY_KEY}
     if source in _USER_CREDENTIAL_SOURCES or source == "pat":
-        user_id = ""
-        try:
-            from src.kernel.ports import tokens as _tokens
-            user_id = str(_tokens.get_host_user_id(repo_key) or "")
-        except Exception:  # noqa: BLE001 - 取不到归属者按未知处理
-            user_id = ""
-        if user_id in ("", "0") or not p:
+        uid = str(user_id or "").strip()
+        if source != "session_user" or not uid:
+            # owner_user / pat / 粗档 user：下发的是归属者令牌，读归属者能力位。
+            # session_user 未给 id 时同样回落归属者（历史调用面兼容），但不静默猜。
+            try:
+                from src.kernel.ports import tokens as _tokens
+                uid = str(_tokens.get_host_user_id(repo_key) or "")
+            except Exception:  # noqa: BLE001 - 取不到归属者按未知处理
+                uid = ""
+        if uid in ("", "0") or not p:
             return {"capability": None, "source": source or "pat",
                     "capability_key": WORKFLOW_CAPABILITY_KEY}
-        return {"capability": credential_workflows_write(user_id, p),
+        return {"capability": credential_workflows_write(uid, p),
                 "source": "pat",
                 "capability_key": WORKFLOW_CAPABILITY_KEY}
     # criteria_user（受控判据仓用户 PAT 通道）/ 空档 / 其他：无已落库能力位可读 → 未知

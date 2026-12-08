@@ -13,3 +13,8 @@
 - [x] T10 用例三件 + 覆盖矩阵（tests/mgmt/test_issue_6174_workflow_scope_required.py）
 - [x] T11 回归：#3386 / #4301 / S103 / D105M / branch_guard 相关套件
 - [x] T12 standards_check / replay_check / lint / check-arch 收尾证据
+- [x] T13 QA 复审：两份请求契约副本再生 + `BotTokenBody` 纳入
+      `test_openapi_request_schema_drift.py::REQUEST_MODELS`
+- [x] T14 QA 复审建议：绑定路径开关写失败显式 500（与开关-only 同口径），成功响应回显开关状态
+- [x] T15 QA 复审建议：透传细档位 `owner_user`/`session_user`；会话用户档按会话用户 id
+      读能力位（避免回落档误读归属者 → false-pass）

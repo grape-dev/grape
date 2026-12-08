@@ -7051,13 +7051,17 @@ def workflow_probe_token(repo_key: str) -> str:
 
 
 def workflows_capability_for_credential(repo_key: str, provider: str,
-                                        credential_source: str = "") -> dict:
-    """Issue #6174：按本次换发凭据档位读 workflow 写能力（三态，不换 token）。"""
+                                        credential_source: str = "",
+                                        user_id: str = "") -> dict:
+    """Issue #6174：按本次换发凭据档位读 workflow 写能力（三态，不换 token）。
+
+    ``user_id`` 仅 session_user 档使用（读会话用户自己的能力位），见实现侧说明。
+    """
     from src.domains.mgmt.user.repo_manager import (
         workflows_capability_for_credential as _impl,
     )
 
-    return _impl(repo_key, provider, credential_source)
+    return _impl(repo_key, provider, credential_source, user_id=user_id)
 
 
 def resolve_skill_dispatch(skill_name: str, skill_id: int = 0, repo_key: str = "",
