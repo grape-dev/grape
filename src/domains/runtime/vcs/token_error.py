@@ -54,6 +54,49 @@ def bot_token_missing_msg(provider: str) -> str:
     return f"仓库 {_name} Bot Token 未配置" if _name else "仓库 Bot Token 未配置"
 
 
+def repo_credential_invalid_msg(provider: str, repo_key: str = "", endpoint: str = "") -> str:
+    """「仓库凭据失效」文案（Issue #4411；按凭据类型分流的仓库档）。
+
+    与会话/用户 token 档（`user_token_invalid_msg`）**互斥**：仓库凭据是仓库维度
+    的执行凭据（Bot Token / PAT），失效后的正确处置是到控制台更新该仓库凭据并
+    保存（保存即验证），不是重新登录或重注入会话 token——后者只会让人查错方向。
+
+    repo_key/endpoint 缺省时只出通用仓库凭据指引（调用点未必有上下文）。
+    """
+    from src.kernel.credential_errors import repo_key_label  # noqa: PLC0415 - 惰性避免循环
+    _name = platform_display_name(provider) or "平台"
+    _parts = [f"{_name} 仓库凭据已失效（401，已过期或被吊销）"]
+    _repo = repo_key_label(repo_key)
+    if _repo:
+        _parts.append(f"仓库 {_repo}")
+    if endpoint:
+        _parts.append(f"端点 {str(endpoint).split('?', 1)[0]}")
+    _tail = "请在控制台「仓库设置」中更新该仓库凭据并保存（保存即验证）"
+    return f"{'，'.join(_parts)}；{_tail}"
+
+
+def credential_failure_message(exc_or_result, provider: str, repo_key: str = "",
+                               endpoint: str = "") -> str:
+    """401 提示文案的单一派生点：按**凭据类型**分流（Issue #4411）。
+
+    - 仓库凭据失效（`RepoCredentialRejectedError` 或调用方显式给了 repo_key）
+      → 仓库档文案，绝不出现「重新登录/重注入会话 token」；
+    - 其余 401（会话/用户本人凭据）→ 既有用户 token 档；
+    - 非 401 → 仓库 Bot Token 通用档（沿用 #345 语义）。
+
+    判据是「凭据是否属于某个仓库」+ 状态码，不是平台名（无平台字面量分支）。
+    """
+    from src.kernel.credential_errors import RepoCredentialRejectedError
+    _rk = str(getattr(exc_or_result, "repo_key", "") or repo_key or "")
+    _ep = str(getattr(exc_or_result, "endpoint", "") or endpoint or "")
+    if isinstance(exc_or_result, RepoCredentialRejectedError) or _rk:
+        _prov = str(getattr(exc_or_result, "provider", "") or provider or "")
+        return repo_credential_invalid_msg(_prov, _rk, _ep)
+    if is_auth_error_exc(exc_or_result) or is_auth_error_result(exc_or_result):
+        return user_token_invalid_msg(provider)
+    return BOT_TOKEN_INVALID_MSG
+
+
 def extract_http_status_from_exc(exc: Exception) -> int | None:
     """从异常消息提取 HTTP status code。
 
