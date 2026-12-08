@@ -30,6 +30,7 @@
     "friend": "朋友",
     "welcome_back": "欢迎回来，{{name}}",
     "welcome_tip": "今天也要加油哟！Grape帮你打造超级团队!",
+    "unhost_help_link": "如何取消托管？",
     "welcome_to_grape": "欢迎使用 Grape",
     "ws_empty_title": "还没有已托管项目",
     "ws_empty_desc": "将仓库托管到 Grape，工作台会自动汇总你的 Agent 自动化和项目动态。",
@@ -107,7 +108,7 @@
     "upstream_error": "托管服务暂时不可用（{{msg}}），请稍后重试；若 webhook 已创建但托管未完成，可使用「修复托管」自愈"
   },
   "unhost": {
-    "confirm": "确定要解除托管 {{name}} 吗？\n\n解除托管后，将删除该仓库在 Grape 上的所有资产数据（事件记录、会话、Agent 配置、仓库技能、工作区文件），且不可恢复。",
+    "confirm": "确定要解除托管 {{name}} 吗？\n\n解除托管后，将解除该仓库在 Grape 上的 Webhook 与代码平台授权（不再接收事件推送），并清理其在 Grape 上的全部相关数据（需求中心 Issue 卡片、任务与流水线/事件记录、会话、Agent 配置、仓库技能、项目知识基线、场景关联、工作区文件），且不可恢复。\n\n如需保留历史数据，请谨慎操作。",
     "confirm_title": "解除托管",
     "confirm_btn": "解除托管",
     "done": "已解除托管",

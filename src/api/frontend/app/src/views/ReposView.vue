@@ -116,6 +116,15 @@
               <div class="project-section-header">
                 <div class="project-section-header-left">
                   <h2>{{ t('repos.lobby.my_projects') }}</h2>
+                  <!-- Issue #6161：解除托管入口说明，跳转帮助文档 FAQ 步骤 -->
+                  <a
+                    class="project-unhost-help"
+                    :href="unhostHelpUrl"
+                    target="_blank"
+                    rel="noopener"
+                  >
+                    {{ t('repos.lobby.unhost_help_link') }}
+                  </a>
                 </div>
                 <div class="project-section-header-right">
                   <button
@@ -235,6 +244,15 @@
                       @click.stop
                     >
                       {{ t('repos.card.no_permission_host') }}
+                    </button>
+                    <!-- Issue #6161：已托管仓库卡片补齐可发现的「解除托管」入口 -->
+                    <button
+                      v-if="r.is_hosted"
+                      class="project-card-btn project-card-btn-danger"
+                      :title="t('repos.managed.unhost_btn')"
+                      @click.stop="unhostRepo(r, $event)"
+                    >
+                      {{ t('repos.managed.unhost_btn') }}
                     </button>
                   </div>
                 </div>
@@ -434,6 +452,8 @@ const G = globalThis
 
 // static asset must be runtime-bound — vite tries to resolve literal /static/... src as a module
 const logoSrc = '/static/img/grape-logo.jpg?v=1'
+// Issue #6161：解除托管帮助说明入口（FAQ 步骤：GitHub / GitCode 取消托管）
+const unhostHelpUrl = '/static/help.html#/usage/faq#faq-q14-unhost'
 const props = defineProps({
   initialRepos: { type: Array, default: null },
   initialTabName: { type: String, default: '' },
@@ -1367,5 +1387,15 @@ defineExpose({
   color: var(--t3);
   opacity: 0.65;
   cursor: not-allowed;
+}
+/* Issue #6161：解除托管帮助说明入口 */
+.project-unhost-help {
+  font-size: 12px;
+  color: var(--a);
+  text-decoration: none;
+  white-space: nowrap;
+}
+.project-unhost-help:hover {
+  text-decoration: underline;
 }
 </style>

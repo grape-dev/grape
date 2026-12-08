@@ -92,6 +92,8 @@
 .project-card-btn-outline:hover{border-color:var(--a);background:var(--a);color:#fff}
 .project-card-btn-warn{background:var(--c-warning-soft);border:1px solid color-mix(in srgb,var(--c-warning) 50%,transparent);color:color-mix(in srgb,var(--c-warning) 55%,#000);padding:2px 10px}
 .project-card-btn-warn:hover{border-color:var(--c-warning);background:var(--c-warning);color:#fff}
+.project-card-btn-danger{background:color-mix(in srgb,var(--r) 8%,transparent);border:1px solid color-mix(in srgb,var(--r) 45%,transparent);color:var(--r);padding:2px 10px}
+.project-card-btn-danger:hover{border-color:var(--r);background:var(--r);color:#fff}
 
 .project-pager{display:flex;align-items:center;justify-content:center;gap:12px;margin-top:16px;grid-column:1/-1}
 .project-pager button{width:32px;height:32px;border-radius:50%;border:1px solid var(--hairline);background:var(--c);color:var(--t2);font-size:15px;cursor:pointer;transition:all .2s;display:flex;align-items:center;justify-content:center}
