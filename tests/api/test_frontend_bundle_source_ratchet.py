@@ -58,7 +58,7 @@ AG_AGGREGATE = "ag-ui.css"
 # 页面版本 / 注入版本 / 源指纹 / 源清单任一变，都必须同步改本表与对应页面的 ?v=。
 FROZEN = {
     "account-view.js": ("74", None, "2993bf571e761adf", ["components/BindDialog.vue", "components/CredRepoRow.vue", "components/PatDialog.vue", "views/AccountView.vue", "views/LlmCredManager.vue", "views/entries/account-view.js"]),
-    "admin-view.js": ("64", None, "73dd5e5d4dee03bb", ["components/ui/AGHelp.vue", "components/ui/AGPill.vue", "lib/bot-summary.js", "views/AdminChannels.vue", "views/AdminPlatforms.vue", "views/AdminView.vue", "views/entries/admin-view.js"]),
+    "admin-view.js": ("65", None, "51b5b95611db49cf", ["components/ui/AGHelp.vue", "components/ui/AGPill.vue", "lib/bot-summary.js", "views/AdminChannels.vue", "views/AdminPlatforms.vue", "views/AdminView.vue", "views/entries/admin-view.js"]),
     "agent-view.js": ("56", None, "9e57401d703826c7", ["components/ui/AGButton.vue", "components/ui/AGCard.vue", "lib/engineMeta.js", "lib/stage-meta.js", "views/AgentView.vue", "views/entries/agent-view.js"]),
     "autopilot-view.js": ("82", '80', "c29fcde1bd5b2d16", ["components/ui/AGButton.vue", "components/ui/AGCard.vue", "components/ui/AGDrawer.vue", "components/ui/AGHelp.vue", "components/ui/AGInput.vue", "components/ui/AGLazySelect.vue", "components/ui/AGModal.vue", "components/ui/AGNav.vue", "components/ui/AGPill.vue", "components/ui/AGSelect.vue", "components/ui/AGTable.vue", "components/ui/AGToast.vue", "lib/pollGuard.js", "lib/repo-key.js", "lib/repo-provider.js", "styles/bridge.css", "views/AutopilotView.vue", "views/entries/autopilot-view.js"]),
     "chat-view.js": ("72", None, "19db4935af69e819", ["lib/features.js", "lib/onboard.js", "views/ChatView.vue", "views/entries/chat-view.js"]),
@@ -67,7 +67,7 @@ FROZEN = {
     "feedback-dialog.js": ("50", None, "6ab1db5105a856d4", ["views/FeedbackDialog.vue", "views/entries/feedback-dialog.js"]),
     "forgot-view.js": ("5", None, "127d7af7aacb43f7", ["views/ForgotView.vue", "views/entries/forgot-view.js"]),
     "im-channel.js": ("58", None, "88954371061241cf", ["components/ui/AGButton.vue", "components/ui/AGCard.vue", "lib/onboard.js", "views/ImChannel.vue", "views/entries/im-channel.js"]),
-    "issues-view.js": ("94", None, "1b63f4a9b77a1f59", ["lib/agentStatusCard.js", "lib/boardRound.js", "lib/personalOrg.js", "lib/pollGuard.js", "lib/repo-key.js", "views/IssuesView.vue", "views/entries/issues-view.js"]),
+    "issues-view.js": ("95", None, "6f7462c62cf87ec1", ["lib/agentStatusCard.js", "lib/boardRound.js", "lib/personalOrg.js", "lib/pollGuard.js", "lib/repo-key.js", "views/IssuesView.vue", "views/entries/issues-view.js"]),
     "knowledge-view.js": ("49", None, "9e67a352975c636e", ["views/KnowledgeView.vue", "views/entries/knowledge-view.js"]),
     "login-view.js": ("2", '3', "21d5c2e1f3330338", ["views/LoginView.vue", "views/entries/login-view.js"]),
     "my-feedback-detail.js": ("54", None, "8a291e599d32e544", ["components/ui/AGButton.vue", "components/ui/AGCard.vue", "views/MyFeedbackDetail.vue", "views/entries/my-feedback-detail.js"]),
@@ -78,7 +78,7 @@ FROZEN = {
     "pipeline.js": ("63", None, "08acf77f5b229435", ["lib/repo-key.js", "lib/stage-meta.js", "views/Pipeline.vue", "views/entries/pipeline.js"]),
     "plugins.js": ("73", None, "c3d4a6457e79668a", ["components/ui/AGButton.vue", "components/ui/AGModal.vue", "components/ui/AGSelect.vue", "lib/features.js", "views/PluginMarketView.vue", "views/entries/plugins.js"]),
     "register-view.js": ("3", None, "3358ffefb36ef8d4", ["views/RegisterView.vue", "views/entries/register-view.js"]),
-    "repos-view.js": ("78", None, "8d78d7bb32afdae0", ["lib/repo-provider.js", "views/LlmCredManager.vue", "views/ReposView.vue", "views/SettingsView.vue", "views/TemplatesView.vue", "views/entries/repos-view.js"]),
+    "repos-view.js": ("79", None, "aa79739fa8d5a18c", ["lib/repo-provider.js", "views/LlmCredManager.vue", "views/ReposView.vue", "views/SettingsView.vue", "views/TemplatesView.vue", "views/entries/repos-view.js"]),
     "runtimes-view.js": ("109", '86', "d75a8a04659e0797", ["components/ui/AGButton.vue", "components/ui/AGCard.vue", "components/ui/AGDrawer.vue", "components/ui/AGHelp.vue", "components/ui/AGInput.vue", "components/ui/AGLazySelect.vue", "components/ui/AGModal.vue", "components/ui/AGNav.vue", "components/ui/AGPill.vue", "components/ui/AGSelect.vue", "components/ui/AGTable.vue", "components/ui/AGToast.vue", "lib/engineMeta.js", "lib/features.js", "styles/bridge.css", "views/RuntimesView.vue", "views/entries/runtimes-view.js", "views/runtime-plugin-scope.js", "views/runtime-tag-link.js"]),
     "sandbox-view.js": ("17", '11', "627942eaa06cc15b", ["components/ui/AGButton.vue", "components/ui/AGCard.vue", "components/ui/AGDrawer.vue", "components/ui/AGHelp.vue", "components/ui/AGInput.vue", "components/ui/AGLazySelect.vue", "components/ui/AGModal.vue", "components/ui/AGNav.vue", "components/ui/AGPill.vue", "components/ui/AGSelect.vue", "components/ui/AGTable.vue", "components/ui/AGToast.vue", "styles/bridge.css", "views/SandboxView.vue", "views/entries/sandbox-view.js"]),
     "scene-market.js": ("68", None, "5643436e9378740d", ["components/ui/AGButton.vue", "components/ui/AGInput.vue", "components/ui/AGModal.vue", "components/ui/AGSelect.vue", "lib/features.js", "lib/plainTextSummary.js", "views/SceneApplyGuideDialog.vue", "views/SceneCard.vue", "views/SceneMarket.vue", "views/entries/scene-market.js", "views/scene-apply-guide.js"]),
@@ -89,7 +89,7 @@ FROZEN = {
 # 与 FROZEN 在健康树上逐字段相同；留在这里是为了让「只重冻 FROZEN」这条路径变红。
 SHIPPED = {
     "account-view.js": ("74", None, "2993bf571e761adf", None),
-    "admin-view.js": ("64", None, "73dd5e5d4dee03bb", None),
+    "admin-view.js": ("65", None, "51b5b95611db49cf", None),
     "agent-view.js": ("56", None, "9e57401d703826c7", None),
     "autopilot-view.js": ("82", '80', "c29fcde1bd5b2d16", '3d75b821d9487e75'),
     "chat-view.js": ("72", None, "19db4935af69e819", None),
@@ -98,7 +98,7 @@ SHIPPED = {
     "feedback-dialog.js": ("50", None, "6ab1db5105a856d4", None),
     "forgot-view.js": ("5", None, "127d7af7aacb43f7", None),
     "im-channel.js": ("58", None, "88954371061241cf", None),
-    "issues-view.js": ("94", None, "1b63f4a9b77a1f59", None),
+    "issues-view.js": ("95", None, "6f7462c62cf87ec1", None),
     "knowledge-view.js": ("49", None, "9e67a352975c636e", None),
     "login-view.js": ("2", '3', "21d5c2e1f3330338", '9e38c73d758a8d02'),
     "my-feedback-detail.js": ("54", None, "8a291e599d32e544", None),
@@ -109,7 +109,7 @@ SHIPPED = {
     "pipeline.js": ("63", None, "08acf77f5b229435", None),
     "plugins.js": ("73", None, "c3d4a6457e79668a", None),
     "register-view.js": ("3", None, "3358ffefb36ef8d4", None),
-    "repos-view.js": ("78", None, "8d78d7bb32afdae0", None),
+    "repos-view.js": ("79", None, "aa79739fa8d5a18c", None),
     "runtimes-view.js": ("109", '86', "d75a8a04659e0797", '945ffac341ced6a4'),
     "sandbox-view.js": ("17", '11', "627942eaa06cc15b", '473d8a4f4fae2364'),
     "scene-market.js": ("68", None, "5643436e9378740d", None),

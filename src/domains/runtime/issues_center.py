@@ -2392,7 +2392,7 @@ def finalize_issue_to_pending_review(repo_key: str, issue_id: str, agent_type: s
             except Exception as _se2:
                 log.warning(f"finalize stage=pending_review retry failed {repo_key}/{_tag}: {_se2} "
                             f"(will be compensated on next event)")
-        _notify_done(repo_key, _num, "流水线全部节点已完成，需求进入待确认，请人工确认完成。")
+        # done 通知已按用户裁定移除（2026-12-07）：全链完成不再发 IM 推送。
         log.info(f"last-node finalize -> pending_review {repo_key}/{_tag} by {source} "
                  f"(agent={agent_type})")
         return "pending_review"
@@ -2701,143 +2701,85 @@ def _im_notify_skip(ntype: str, issue_number, user_id, ctx, open_id):
     _im_notify_counter(f"skipped_{_reason}")
     log.warning(f"[im-notify] type={ntype} issue=#{issue_number} user={user_id} reason={_reason}")
 
-async def _run_notify(ctx, api, user_id: str, conv_id: str, open_id: str,
-                      task_description: str, repo_key: str, issue_number: int, cfg: dict):
-    """任务分配通知：仅静态模板消息 + 飞书通知，不执行任何后台 LLM/ChatAgent。
+async def _run_notify_event(ctx, api, user_id: str, conv_id: str, open_id: str,
+                            kind: str, text: str, repo_key: str, issue_number: int,
+                            issue_title: str = "", pr_titles=None,
+                            conv_note_text: str = ""):
+    """统一通知协程（Issue #6139）：写会话模板 + 全渠道扇出 + 统一降级计数。
 
-    §十 原则：ChatAgent 只在用户真实回复消息时执行；任务分配/通知不得触发 opencode/stream，
-    也不注入用户个人 token 用于 GitCode 写操作（见 agent-tasks-direct-create-binding-fix-design.md §10.4）。
+    三族（task / awaiting / pending_review）此前各有一份协程，会话模板与降级口径
+    重复维护易漂移；现在只有这一份实现——模板写入与扇出由
+    ``notify_issue_event_async`` 统一承担，计数口径也只在这里维护一处。
     """
     try:
-        # 静态模板 agent 消息（不生成 LLM 回复，提示用户去任务中心『去对话』）。
-        # 任务上下文/描述已由 _ensure_task_conversation 预写入，此处仅追加指针消息，不重复内容。
-        if conv_id:
-            try:
-                from src.kernel.repo_key import from_repo_key
-                _tpl = (f"📋 任务已分配 · Issue #{issue_number}\n\n"
-                        f"仓库: {from_repo_key(repo_key)}\n\n"
-                        f"请到任务中心『去对话』查看并处理。你的第一条回复将创建会话。")
-                add_message(conv_id, "agent", _tpl)
-                log.info(f"Task notify: static template written to conv={conv_id} (no chat-agent)")
-            except Exception as e:
-                log.warning(f"Task notify: static template write failed: {e}")
-
-        # 飞书仅作通知（D3）
-        _im_notify_begin("task", repo_key, issue_number, user_id, open_id, ctx)
-        # A4（2026-11-10）：扇出到该用户全部已连接渠道（不再只认飞书本人 bot）
-        from src.domains.runtime.im.notify import notify_user
-        notify_text = (f"你有一条新任务待处理。\n\n{task_description}"
-                       if (task_description or "").strip() else "你有一条新任务待处理。")
-        _res = await notify_user(user_id, "task", notify_text, repo_key=repo_key,
-                                 issue_number=issue_number, conv_id=conv_id)
+        _im_notify_begin(kind, repo_key, issue_number, user_id, open_id, ctx)
+        from src.domains.runtime.im.notify import notify_issue_event_async
+        _res = await notify_issue_event_async(
+            repo_key, issue_number, kind, text, user_id=user_id, conv_id=conv_id,
+            issue_title=issue_title, pr_titles=pr_titles, conv_note_text=conv_note_text)
         if _res.get("sent"):
             _im_notify_counter("sent_ok")
         else:
             _im_notify_counter("sent_failed")
             # Issue #2419 移植可观测口径：无任何渠道配置（no_ctx 等价形态）单独计数。
-            # 任务分配族与 awaiting / pending_review 两族必须同口径：修复前三族都由
-            # `_im_notify_skip` 计 skipped_no_ctx，只有这里并进 sent_failed 会让
-            # 「用户没配渠道」在任务族指标里彻底消失（PR #2077 复审 Required）。
+            # 三族必须同口径：有渠道但发送失败只计 sent_failed，不得并进 skipped_no_ctx。
             if not (_res.get("failed") or _res.get("skipped")):
                 _im_notify_counter("skipped_no_ctx")
-            log.warning(f"Task notify: no channel delivered (sent={_res.get('sent')} "
-                        f"failed={_res.get('failed')} skipped={_res.get('skipped')})")
+            log.warning(f"[im-notify] {kind}: no channel delivered "
+                        f"(sent={_res.get('sent')} failed={_res.get('failed')} "
+                        f"skipped={_res.get('skipped')})")
     except Exception as e:
-        log.warning(f"Task notify _run_notify error: {e}")
+        log.warning(f"[im-notify] {kind} _run_notify_event error: {e}")
+
+
+async def _run_notify(ctx, api, user_id: str, conv_id: str, open_id: str,
+                      task_description: str, repo_key: str, issue_number: int, cfg: dict):
+    """任务分配通知（适配器，Issue #6139）：仅静态模板消息 + 通知，不跑 LLM/ChatAgent。
+
+    §十 原则：ChatAgent 只在用户真实回复消息时执行；任务分配/通知不得触发 opencode/stream，
+    也不注入用户个人 token 用于 GitCode 写操作（见 agent-tasks-direct-create-binding-fix-design.md §10.4）。
+    """
+    notify_text = (f"你有一条新任务待处理。\n\n{task_description}"
+                   if (task_description or "").strip() else "你有一条新任务待处理。")
+    await _run_notify_event(
+        ctx, api, user_id, conv_id, open_id, "task", notify_text, repo_key, issue_number,
+        conv_note_text="请到任务中心『去对话』查看并处理。你的第一条回复将创建会话。")
+
 
 async def _run_awaiting_notify(ctx, api, user_id: str, conv_id: str, open_id: str,
                                questions: str, repo_key: str, issue_number: int, cfg: dict,
                                issue_title: str = ""):
-    """待澄清通知：仅静态模板消息 + 飞书卡片，不触发 ChatAgent / 不跑 LLM（与 _run_notify 同规约）。
+    """待澄清通知（适配器，Issue #6139）：解析 PR 标题后交统一入口。
 
     进入 awaiting_input 的语义就是「等用户输入」，必须主动触达用户；fd：本人 chat bot（open_id 为 app 级）。
     issue_title / PR 标题（正文里带 PR 号时 best-effort 取）让卡片说清问的是哪份需求。
     """
-    try:
-        from src.kernel.repo_key import from_repo_key
-        if conv_id:
-            try:
-                _lines = [f"❓ 需要你补充信息 · Issue #{issue_number}", "",
-                          f"仓库: {from_repo_key(repo_key)}"]
-                if (issue_title or "").strip():
-                    _lines.append(f"标题: {issue_title}")
-                _lines += ["", questions]
-                add_message(conv_id, "agent", "\n".join(_lines))
-                log.info(f"Task awaiting: questions written to conv={conv_id} (no chat-agent)")
-            except Exception as e:
-                log.warning(f"Task awaiting: template write failed: {e}")
+    _pr_titles = await asyncio.to_thread(_resolve_pr_titles, repo_key, questions)
+    notify_text = (f"Agent 需要你补充以下信息：\n\n{questions}"
+                   if (questions or "").strip() else "Agent 需要你补充信息。")
+    await _run_notify_event(
+        ctx, api, user_id, conv_id, open_id, "awaiting", notify_text, repo_key, issue_number,
+        issue_title=issue_title, pr_titles=_pr_titles, conv_note_text=questions)
 
-        _im_notify_begin("awaiting", repo_key, issue_number, user_id, open_id, ctx)
-        # Issue #3510：UUID 账号 id 已由 notify_user/outbox 归一，不得在此 int() 短路——
-        # 否则 D105 后所有 UUID 用户都会退化成 skipped_no_ctx（#4158 事故形态）。
-        # A4：全渠道扇出（微信/企微/Slack/企微等没有卡片就降级文本+回数字）
-        from src.domains.runtime.im.notify import notify_user
-        _pr_titles = await asyncio.to_thread(_resolve_pr_titles, repo_key, questions)
-        notify_text = (f"Agent 需要你补充以下信息：\n\n{questions}"
-                       if (questions or "").strip() else "Agent 需要你补充信息。")
-        _res = await notify_user(user_id, "awaiting", notify_text, repo_key=repo_key,
-                                 issue_number=issue_number, conv_id=conv_id,
-                                 issue_title=issue_title, pr_titles=_pr_titles)
-        if _res.get("sent"):
-            _im_notify_counter("sent_ok")
-        else:
-            _im_notify_counter("sent_failed")
-            # Issue #2419 移植可观测口径：无任何渠道配置（no_ctx 等价形态）单独计数，
-            # 保留 A4 全渠道扇出主语义不变。
-            if not (_res.get("failed") or _res.get("skipped")):
-                _im_notify_counter("skipped_no_ctx")
-            log.warning(f"Task awaiting: no channel delivered (sent={_res.get('sent')} "
-                        f"failed={_res.get('failed')} skipped={_res.get('skipped')})")
-    except Exception as e:
-        log.warning(f"Task awaiting _run_awaiting_notify error: {e}")
 
 async def _run_pending_review_notify(ctx, api, user_id: str, conv_id: str, open_id: str,
                                      review_points: str, references: str,
                                      repo_key: str, issue_number: int, cfg: dict,
                                      issue_title: str = ""):
-    """待审核通知：仅静态模板消息 + 飞书卡片，不触发 ChatAgent / 不跑 LLM（与 _run_awaiting_notify 同规约）。
+    """待审核通知（适配器，Issue #6139）：解析 PR 标题后交统一入口。
 
     进入 pending_review 的语义就是「交付审核点请用户拍板」，必须主动触达用户；本机本人 chat bot（open_id 为 app 级）。
     带 issue 标题；references/review_points 里出现 PR 号时再补 PR 标题（best-effort，取不到就只留编号）。
     """
-    try:
-        from src.kernel.repo_key import from_repo_key
-        _refs_suffix = (f"\n\n参考: {references}" if (references or "").strip() else "")
-        if conv_id:
-            try:
-                _lines = [f"🔎 需要你审核确认 · Issue #{issue_number}", "",
-                          f"仓库: {from_repo_key(repo_key)}"]
-                if (issue_title or "").strip():
-                    _lines.append(f"标题: {issue_title}")
-                _lines += ["", f"{review_points}{_refs_suffix}"]
-                add_message(conv_id, "agent", "\n".join(_lines))
-                log.info(f"Issue pending-review: review points written to conv={conv_id} (no chat-agent)")
-            except Exception as e:
-                log.warning(f"Issue pending-review: template write failed: {e}")
-
-        _im_notify_begin("pending_review", repo_key, issue_number, user_id, open_id, ctx)
-        # Issue #3510：UUID 账号 id 已由 notify_user/outbox 归一，不得在此 int() 短路——
-        # 否则 D105 后待审核通知对 UUID 用户永远 reason=skipped_no_ctx（#4158 事故形态）。
-        # A4：全渠道扇出（待审核 = 必须主动触达，用户可能只开着某一个渠）
-        from src.domains.runtime.im.notify import notify_user
-        _pr_titles = await asyncio.to_thread(_resolve_pr_titles, repo_key,
-                                             references, review_points)
-        notify_text = (f"请审核确认以下交付审核点：\n\n{review_points}{_refs_suffix}"
-                       if (review_points or "").strip() else "请审核确认交付结果。")
-        _res = await notify_user(user_id, "pending_review", notify_text, repo_key=repo_key,
-                                 issue_number=issue_number, conv_id=conv_id,
-                                 issue_title=issue_title, pr_titles=_pr_titles)
-        if _res.get("sent"):
-            _im_notify_counter("sent_ok")
-        else:
-            _im_notify_counter("sent_failed")
-            # Issue #2419 移植可观测口径：无任何渠道配置（no_ctx 等价形态）单独计数。
-            if not (_res.get("failed") or _res.get("skipped")):
-                _im_notify_counter("skipped_no_ctx")
-            log.warning(f"Issue pending-review: no channel delivered (sent={_res.get('sent')} "
-                        f"failed={_res.get('failed')} skipped={_res.get('skipped')})")
-    except Exception as e:
-        log.warning(f"Issue pending-review _run_pending_review_notify error: {e}")
+    _refs_suffix = (f"\n\n参考: {references}" if (references or "").strip() else "")
+    _pr_titles = await asyncio.to_thread(_resolve_pr_titles, repo_key,
+                                         references, review_points)
+    notify_text = (f"请审核确认以下交付审核点：\n\n{review_points}{_refs_suffix}"
+                   if (review_points or "").strip() else "请审核确认交付结果。")
+    await _run_notify_event(
+        ctx, api, user_id, conv_id, open_id, "pending_review", notify_text,
+        repo_key, issue_number, issue_title=issue_title, pr_titles=_pr_titles,
+        conv_note_text=f"{review_points}{_refs_suffix}")
 
 
 # 派生通知任务强引用：asyncio 只弱引用 Task，不留引用会被 GC 掉；异常则只剩
@@ -2899,9 +2841,36 @@ def _fire_notify_coro(coro) -> None:
         _NOTIFY_TASKS.add(task)
         task.add_done_callback(_reap_notify_task)
         return
-    from src import api as _api_pkg
-    bm = getattr(getattr(_api_pkg, "main", None), "bot_manager", None)
-    loop = getattr(bm, "loop", None)
+    # 2026-12-08（#6139 现场实测）两处修复：
+    # ① BotManager 无 .loop 属性——旧代码 getattr(bm,"loop") 恒 None → 每次都掉进
+    #   asyncio.run 兜底；
+    # ② asyncio.run 会新建一次性 loop 跑协程，而通知协程内部用共享 aiohttp
+    #   ClientSession（绑定主 loop）→ 跨 loop 调用报 "Event loop is closed"、
+    #   卡片静默丢失（awaiting_input 实测复现，且会污染 session 的 loop 绑定）。
+    # 处置：从 feishu ws 引擎拿真正的主 loop（channel adapter 存有绑定的 loop），
+    # 投 run_coroutine_threadsafe；拿不到则记日志放弃（不再 asyncio.run 硬跑）。
+    loop = None
+    try:
+        # 主 loop 探测（v3，2026-12-08）：FeishuAsync 客户端按 app_id 缓存于
+        # engine_wiring._FEISHU_APIS（session 绑定主 loop）；ws channel 侧
+        # BotContext 也持有 api 引用。逐层探测直到拿到带 loop 的 session。
+        from src.domains.runtime.im import engine_wiring as _ew
+        for _api in (getattr(_ew, "_feishu_api_cache", {}) or {}).values():
+            _sess = getattr(_api, "_session", None)
+            _lp = getattr(_sess, "_loop", None) if _sess else None
+            if _lp is not None and _lp.is_running():
+                loop = _lp
+                break
+        if loop is None:
+            # v3 补充（2026-12-08）：supervisor.start() 在主 loop 上运行并把 loop 存
+            # self._loop——这是 ws 长连接真正的事件循环，最可靠的主 loop 引用。
+            from src.api import main as _api_main
+            _sup = getattr(getattr(_api_main, "im_engine", None), "supervisor", None)
+            _lp = getattr(_sup, "_loop", None)
+            if _lp is not None and _lp.is_running():
+                loop = _lp
+    except Exception as _le:
+        log.debug(f"[im-notify] main loop probe failed: {_le}")
     if loop is not None and loop.is_running():
         try:
             fut = asyncio.run_coroutine_threadsafe(coro, loop)
@@ -2911,10 +2880,18 @@ def _fire_notify_coro(coro) -> None:
             return
         except Exception as e:
             log.warning(f"[im-notify] notify dispatch to main loop failed: {e}")
+            return
+    # 兜底 v6（第 4 轮审查整改）：当前线程 asyncio.run 同步跑完（恢复 #4295 的
+    # 「同步上下文也完成投递」语义——线程安全的 DB 载荷照常送达）。
+    # 共享 aiohttp session 的生产载荷在此路径会抛 attached-to-different-loop——
+    # 该异常发生在本兜底自建的一次性 loop 上，不污染主 session 绑定；捕获记日志。
+    # 生产侧这类协程的可靠投递已由 outbox 同步入队路径承接（maybe_notify /
+    # _notify_terminal_failure），此处兜底仅为非 session 载荷保留。
     try:
         asyncio.run(coro)
-    except Exception as e:
-        log.warning(f"[im-notify] background notify run failed: {e}")
+    except Exception as _re:
+        log.warning(f"[im-notify] sync-loop fallback notify failed (payload may bind "
+                    f"a shared aiohttp session to the main loop): {_re}")
 
 
 def _issue_status_by_tag(repo_key: str, issue_id: str) -> str:
@@ -2984,18 +2961,46 @@ def maybe_notify_review_point_status(repo_key: str, issue_number: int, new_statu
     - new_status == "pending_review" → 🔎 需求待审核（red，review_points=text）
     - new_status == "awaiting_input" → ❓ 需求待澄清（orange，questions=text）
     其他状态 no-op。best-effort：失败仅日志，不阻断调用方主流程。
-    复用 #1211 卡片模板与 instance 路由（_resolve_issue_notify_targets → 本人 chat bot）。
+
+    2026-12-08（#6139 现场）：async 端点（pending-review/awaiting-input 路由）有
+    running loop → create_task 正常；但同步端点（PUT /status 走线程池）依赖
+    _fire_notify_coro 的主 loop 探测——多轮实测拿不到（wiring cache 懒 session /
+    im_engine 引用链不通），awaiting 卡片反复静默丢失。改为同步入 outbox
+    （enqueue_user_notify：落库即返回，outbox 消费者在主 loop 上发卡），
+    两种端点形态都不再依赖调用方的 loop 上下文。
     """
     try:
         _num = int(issue_number or 0)
         if not _num or new_status not in ("pending_review", "awaiting_input"):
             return
+        from src.domains.runtime.im.notify import enqueue_user_notify
+        # dedupe=False → INSERT OR REPLACE：状态通知的幂等守卫在调用方
+        # （cur != ns 真实变更才进来），outbox 同单号历史终态行（expired/failed）
+        # 不应吞掉新一次的真实状态变更（否则 pending_review↔processing 往返后
+        # 第二次置位永远无卡）。事件桶单号机制覆盖 handoff_alert 的跨周期场景，
+        # 普通状态通知走 replace 直发。
         if new_status == "pending_review":
-            _schedule_pending_review_notify(repo_key, _num, text or "请审核确认交付结果")
+            _text = (f"审核点：{text or '请审核确认交付结果'}")
+            enqueue_user_notify(_resolve_notify_uid(repo_key, _num), "pending_review",
+                                _text, repo_key=repo_key, issue_number=_num, dedupe=False)
         else:
-            _schedule_awaiting_notify(repo_key, _num, text or "Agent 需要你补充信息。")
+            _text = (f"Agent 需要你补充以下信息：\n\n{text or 'Agent 需要你补充信息。'}")
+            enqueue_user_notify(_resolve_notify_uid(repo_key, _num), "awaiting",
+                                _text, repo_key=repo_key, issue_number=_num, dedupe=False)
     except Exception as e:
         log.warning(f"[im-notify] review-point dispatch {repo_key}#{issue_number}->{new_status} failed: {e}")
+
+
+def _resolve_notify_uid(repo_key: str, issue_number: int):
+    """状态通知收件人：issue 归属 user_id（拿不到时 0 → enqueue 静默跳过）。"""
+    try:
+        c = _rt_db.cursor()
+        c.execute("SELECT user_id FROM issue WHERE repo_key=? AND issue_number=?",
+                  (repo_key, issue_number))
+        row = c.fetchone()
+        return row[0] if row and row[0] else 0
+    except Exception:
+        return 0
 
 
 def set_issue_stage_with_pending_review_notify(repo_key: str, issue_id: str, stage: str,
@@ -3420,11 +3425,13 @@ def _resolve_issue_notify_targets(repo_key: str, issue_number: int) -> dict:
     out = {"user_id": 0, "assignee": "", "title": "", "conv_id": "", "open_id": "",
            "ctx": None, "api": None, "cfg": {}}
     try:
-        with db_lock:
-            c = db.cursor()
-            c.execute("SELECT user_id, assignee, title, conversation_id FROM issue "
-                      "WHERE repo_key=? AND issue_number=?", (repo_key, issue_number))
-            row = c.fetchone()
+        # 三库拓扑修复（#6139 现场排查 2026-12-08）：issue 表归 runtime 域，
+        # 此前用 session_manager.db（mgmt 进程下连 mgmt 库）→ 查必空 → user_id=0
+        # → 状态通知被静默 skip。改走 _rt_db（runtime 域连接，同文件惯例）。
+        c = _rt_db.cursor()
+        c.execute("SELECT user_id, assignee, title, conversation_id FROM issue "
+                  "WHERE repo_key=? AND issue_number=?", (repo_key, issue_number))
+        row = c.fetchone()
         if not row:
             return out
         out["user_id"] = row[0] or 0
@@ -3589,8 +3596,7 @@ def confirm_issue_done(repo_key: str, issue_number: "int | str", confirmed_by: s
         from src.api.session_store import set_issue_stage
         set_issue_stage(repo_key, f"#{issue_number}", "done", "user")
     log.info(f"Issue #{issue_number} confirmed done by {confirmed_by} ({affected} tasks closed)")
-    if affected:
-        _notify_done(repo_key, issue_number, f"需求已确认完成（{confirmed_by}）。")
+    # done 通知已按用户裁定移除（2026-12-07）：结单回执不再发 IM 推送。
     # Issue #1748 补充：关闭后回收平台自动转存的评论媒体/编辑器图片（保留用户手工附件）
     _cleanup_auto_transferred_attachments(repo_key, issue_number)
     return affected

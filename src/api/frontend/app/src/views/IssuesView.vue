@@ -3908,6 +3908,15 @@ onMounted(function () {
   ) {
     G.window._pendingIssueNumber = String(props.initialParam)
     G.window._deeplinkIssueNumber = String(props.initialParam)
+    // 深链直达需求详情：两处视图前提（Issue #341 补齐）——
+    // ① viewMode=repo_all：默认 mine 只看用户级活跃卡，种子/他人需求的卡片
+    //   不在列表里，pending 匹配会 miss；
+    // ② taskView=list：pending 匹配段在 loadTasks 的 .then 里，而 board 模式
+    //   loadBoardAll() 直接 return（列分页），.then 根本不执行——看板下深链
+    //   永远打不开详情。列表模式（serverPagedView）才走匹配段 + API 兜底。
+    viewMode.value = 'repo_all'
+    taskView.value = 'list'
+    try { localStorage.setItem(VIEW_MODE_KEY, 'repo_all') } catch (e) { /* 存储失败不阻断 */ }
   } else {
     G.window._deeplinkIssueNumber = null
   }
