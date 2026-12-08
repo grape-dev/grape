@@ -181,13 +181,17 @@
     Promise.all([
       api('/api/authz/members?org_id=' + encodeURIComponent(orgId)),
       api('/api/authz/roles?org_id=' + encodeURIComponent(orgId)),
-      api('/api/authz/bindings?scope_ref=' + encodeURIComponent(scope)),
       api('/api/authz/capabilities'),
     ]).then(function (res) {
       members = res[0].items || [];
       roles = res[1].items || [];
-      bindings = res[2].items || [];
-      caps = res[3].items || [];
+      caps = res[2].items || [];
+      return Promise.all(members.map(function (m) {
+        return api('/api/authz/bindings?subject_ref=' + encodeURIComponent('grape:' + m.user_id))
+          .then(function (r) { return r.items || []; });
+      }));
+    }).then(function (lists) {
+      bindings = Array.prototype.concat.apply([], lists);
       renderMembers();
       renderGrantSelectors();
       fillSelect(document.getElementById('verifyMember'), members, function (m) { return m.user_id; },
