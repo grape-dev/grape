@@ -381,14 +381,38 @@ def get_carried_context(repo_key: str, issue_number: int) -> dict:
     集中在此避免路由层裸 SQL 绕数据访问层。
     """
     import json as _json
+    # Issue #5455: tolerate "#N" / native-ident callers (pipeline detail passes
+    # the event issue_id), otherwise the lookup silently misses the card row.
+    _num = _issue_num_or_ident(issue_number)
+    if not _num:
+        return {}
     try:
-        row = rt.read_one_any("issue_card_row", (repo_key, issue_number))
+        row = rt.read_one_any("issue_card_row", (repo_key, _num))
         if row and row[10]:
             _cc = row[10]
             return _json.loads(_cc) if isinstance(_cc, str) else (_cc or {})
     except Exception:
         pass
     return {}
+
+
+def set_operator_scene_name(repo_key: str, issue_id: str, scene_name: str) -> None:
+    """Persist the opener-supplied scene name into issue.carried_context (Issue #5455).
+
+    Kept in the existing JSON column (no schema migration). Empty input is a
+    no-op so re-opening an issue does not erase an earlier explicit name.
+    """
+    _name = str(scene_name or "").strip()
+    if not _name:
+        return
+    import json as _json
+    _cc = get_carried_context(repo_key, _issue_num_or_ident(issue_id)) or {}
+    if not isinstance(_cc, dict):
+        _cc = {}
+    _cc["operator_scene_name"] = _name
+    _sync_issue_fields(repo_key, issue_id,
+                       {"carried_context": _json.dumps(_cc, ensure_ascii=False)})
+    log.info(f"OperatorSceneName: repo={repo_key} issue={issue_id} name={_name}")
 
 
 def set_scene_override_flag(repo_key: str, issue_id: str, allowed: bool):

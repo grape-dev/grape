@@ -23,7 +23,7 @@ FROZEN = {
         '.min.js': '1',
         'account-view.js': '74',
         'agent-view.js': '56',
-        'all-views.css': '183',
+        'all-views.css': '185',
         'api.js': '46',
         'app.css': '12',
         'app.js': '353',
@@ -31,10 +31,10 @@ FROZEN = {
         'auto-recovery.js': '2',
         'autopilot-view.js': '82',
         'browser-check.js': '1',
-        'chat-view.js': '72',
+        'chat-view.js': '74',
         'dashboard-view.js': '158',        'deeplink.js': '1',
         'echarts.min.js': '1',
-        'event-view.js': '79',
+        'event-view.js': '81',
         'faro-web-sdk.iife.js': '1',
         'faro-web-tracing.iife.js': '1',        'faro.js': '9',
         'feedback-dialog.js': '50',
@@ -173,7 +173,7 @@ def test_register_and_forgot_agree():
 # （版本, 指纹）对与上方 FROZEN（同一次提交）。
 
 # all-views.css 与其源的（页面版本, 内容指纹）配对登记
-ALL_VIEWS = ('183', '51bbf872b5485feb')  # 重算: feat/issue-6139@db13f113 深链视图切换改动（IssuesView.vue）
+ALL_VIEWS = ('185', '5861c70548bcb4f6')  # 重算: merge dev@10dd179b4f (#6139) 后实测指纹
 # admin 三件：AdminView.vue（非 scoped，样式走 admin-view.css）+ 只被 admin chunk
 # 引用的 AdminChannels/AdminPlatforms（其 CSS 并入 admin-view.css，不进 all-views）
 ALL_VIEWS_EXCLUDED = {"AdminView.vue", "AdminChannels.vue", "AdminPlatforms.vue"}

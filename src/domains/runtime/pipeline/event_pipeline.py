@@ -3719,6 +3719,54 @@ def _maybe_autoclose_issue_closed(repo_key: str, event_type: str, evt: dict,
     return _out
 
 
+# 用户回复「所选分支」的标识：三段式等待确认给出 ①② 两个动作项。
+_WAITING_SELECTION_MARKERS = {
+    "①": "1", "②": "2", "③": "3",
+    "选项一": "1", "选项二": "2", "选项三": "3",
+    "选项1": "1", "选项2": "2", "选项3": "3",
+    "方案一": "1", "方案二": "2", "方案三": "3",
+    "方案1": "1", "方案2": "2", "方案3": "3",
+}
+
+
+def _waiting_selection_from_reply(text: str) -> str:
+    """从用户回复中解析其选择的动作分支（①/② 或 选项1/2 等）。
+
+    仅做显式标识识别，不猜测自然语言意图；无法识别返回空串，交由 agent 按原文理解。
+    """
+    _t = str(text or "").strip()
+    if not _t:
+        return ""
+    for _marker, _value in _WAITING_SELECTION_MARKERS.items():
+        if _marker in _t:
+            return _value
+    # 行首单独数字（1./2.）也视为选择；要求同行无其它编号，避免误读行号。
+    _m = re.match(r"^\s*([123])[\.、\)]?\s*(?:\S|$)", _t)
+    if _m:
+        return _m.group(1)
+    return ""
+
+
+def _resume_issue_from_waiting_reply(repo_key: str, issue_number: int,
+                                     reply_text: str) -> tuple[bool, str]:
+    """处理用户在 ``awaiting_input`` 下的评论回复：解析所选分支并恢复 processing。
+
+    返回 ``(resumed, selection)``。selection 非空表示已消费用户明确所选分支，
+    调用方随事件上下文带给后续 agent；恢复只走 ``_resume_issue_waiting`` 单一实现。
+    """
+    if not is_actionable_issue_number(issue_number):
+        return False, ""
+    selection = _waiting_selection_from_reply(reply_text)
+    try:
+        from src.api.issues_center import _resume_issue_waiting
+        resumed = _resume_issue_waiting(
+            repo_key, native_issue_number(issue_number), preserve_review=True)
+    except Exception as _e:
+        log.warning(f"Pipeline: issue_comment resume failed: {_e}")
+        return False, ""
+    return bool(resumed), (selection if resumed else "")
+
+
 def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
                  repo_key_override: str = "", replay: bool = False,
                  self_loop_clear_bypass: dict = None) -> dict:
@@ -4024,14 +4072,16 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
             # 评论（含 Agent 自身评论）只追加活动记录，审核点稳定驻留。故这里恒
             # preserve_review=True（只恢复 awaiting_input，保留 pending_review）。
             if event_type == "issue_comment" and is_actionable_issue_number(_issue_num):
-                try:
-                    from src.api.issues_center import _resume_issue_waiting
-                    if _resume_issue_waiting(repo_key, native_issue_number(_issue_num), preserve_review=True):
-                        _resume_applied = True  # 等待态恢复已消费用户输入 → 2.0a 台账跳过不成立
-                        log.info(f"Pipeline: issue #{_issue_num} awaiting_input → processing "
-                                 f"(issue_comment reply, pending_review preserved)")
-                except Exception as _re:
-                    log.warning(f"Pipeline: issue_comment resume failed: {_re}")
+                _resumed, _selection = _resume_issue_from_waiting_reply(
+                    repo_key, _issue_num, _note)
+                if _resumed:
+                    _resume_applied = True  # 等待态恢复已消费用户输入 → 2.0a 台账跳过不成立
+                    if _selection:
+                        # 消费用户所选分支：随事件上下文传给本次恢复派发的 agent。
+                        evt["_awaiting_selection"] = _selection
+                    log.info(f"Pipeline: issue #{_issue_num} awaiting_input → processing "
+                             f"(issue_comment reply, pending_review preserved, "
+                             f"selection={_selection or '-'})")
         except Exception as e:
             log.warning(f"Pipeline: developer command / resume check failed: {e}")
 
@@ -6311,17 +6361,33 @@ def _aggregate_recheck_max_attempts() -> int:
         return 3
 
 
+def _not_before_ready(payload: dict) -> bool:
+    """排队事件是否已到可派发时间（Issue #5434）。
+
+    ``_requeue_queued_event`` 把超时/未确认派发的 running 事件回滚为 queued 并写入
+    ``_not_before`` 退避；**所有** queued claim 前必须在同一处校验到期，否则被回滚
+    的事件（通常带 blocking_seqs）会在下一次同 Issue 终态 drain 或巡检时被立即重派，
+    退避形同虚设。缺省/解析失败按「立即到期」处理（兼容历史行）。
+    """
+    if not isinstance(payload, dict):
+        return True
+    _raw = payload.get("_not_before")
+    if not _raw:
+        return True
+    try:
+        due = datetime.fromisoformat(str(_raw).replace("Z", "+00:00"))
+    except Exception:
+        return True
+    if due.tzinfo is None:
+        due = due.replace(tzinfo=timezone.utc)
+    return datetime.now(timezone.utc) >= due
+
+
 def _delayed_recheck_due(payload: dict) -> bool:
     """排队事件是否携带到点的 `_not_before` 延迟派发标记（Issue #2118 复审）。"""
     if not isinstance(payload, dict) or not payload.get("_not_before"):
         return False
-    try:
-        due = datetime.fromisoformat(str(payload.get("_not_before")).replace("Z", "+00:00"))
-    except Exception:
-        return False
-    if due.tzinfo is None:
-        due = due.replace(tzinfo=timezone.utc)
-    return datetime.now(timezone.utc) >= due
+    return _not_before_ready(payload)
 
 
 def _delayed_recheck_should_skip(repo_key: str, issue_id: str, agent_type: str,
@@ -6399,6 +6465,100 @@ def _requeue_or_degrade_aggregate_recheck(qseq: int, repo_key: str, agent_type: 
                       "attempts": attempts, "max_attempts": max_attempts})
 
 
+def _is_engine_unreachable_queue(payload: dict, qinfo: dict) -> bool:
+    """Issue #5418：判断排队行是否因「目标引擎不可达」入队（无阻塞前序，靠恢复续投）。"""
+    if not isinstance(qinfo, dict):
+        return False
+    if str(qinfo.get("queue_kind") or "") == "engine_unreachable":
+        return True
+    return str(qinfo.get("reason") or "") == "engine_unreachable"
+
+
+def _expire_engine_unreachable_queue(qseq: int, payload: dict, qinfo: dict,
+                                     reason: str = "") -> None:
+    """Issue #5418：超过 TTL 的队列事件写 expired 流转后置 failed（留痕、不无限滞留）。"""
+    from src.domains.runtime.event_store import mark_a2a_queue_expired
+    _ttl_reason = (f"A2A 队列事件超过 TTL 仍未投递（engine_unreachable，"
+                   f"attempts={int((qinfo or {}).get('attempts') or 0)}）："
+                   f"{str(reason or (qinfo or {}).get('last_error') or '')[:160]}")
+    mark_a2a_queue_expired(qseq, _ttl_reason)
+    _fail_event(qseq, _ttl_reason, diag={
+        "code": "a2a_queue_ttl_expired",
+        "phase": "queue_expired",
+        "reason": "engine_unreachable",
+        "attempts": int((qinfo or {}).get("attempts") or 0),
+        "expires_at": (qinfo or {}).get("expires_at") or "",
+    })
+
+
+def _retry_engine_unreachable_queue(qseq: int, payload: dict, qinfo: dict,
+                                    reason: str) -> None:
+    """Issue #5418：续投仍不可达 → 回 queued + 退避；超过 TTL 则转终态失败。"""
+    from src.domains.runtime.event_store import mark_a2a_queue_retry
+    _updated = mark_a2a_queue_retry(qseq, reason=reason)
+    if not _updated:
+        # 已非 running（并发终态/被其它路径处置）→ 不再改动。
+        return
+    if _updated.get("expired"):
+        _expire_engine_unreachable_queue(qseq, payload, _updated, reason)
+
+
+def _requeue_queued_event(qseq: int, reason: str, backoff_seconds: int = 30) -> bool:
+    """Issue #5434：派发超时/未确认 → 把已认领的 running 事件回滚为 queued。
+
+    只回滚仍为 running 的事件（已被别处收敛则不动），写 ``_not_before`` 退避，
+    由巡检 ``reconcile_queued_a2a`` 或下一次终态 drain 补派，避免「已认领无人派发」
+    的空洞，也避免超时后立刻原地重试形成忙循环。
+
+    幂等判据（Issue #5434 复审）：``asyncio.wait_for`` 超时只表示调用被取消，
+    不能确认 ``bus.emit`` 未落库。若该 queued 事件 seq 已物化出 ``agent_tasks``
+    （派发已开始/已完成），则**不 requeue**——否则回滚后 reconcile 会二次派发同一
+    seq 的事件，造出重复任务。此时保持 running，由 listener/claimer 正常收敛。
+    """
+    if not qseq:
+        return False
+    try:
+        _now = datetime.now(timezone.utc)
+        _next_at = (_now + timedelta(seconds=max(1, int(backoff_seconds)))).isoformat()
+        with db_lock:
+            c = _rt_db.cursor()
+            c.execute(
+                "SELECT payload, repo_key, agent_type FROM events "
+                "WHERE seq=? AND status='running'", (int(qseq),))
+            _row = c.fetchone()
+            if not _row:
+                return False
+            _repo_key = _row[1] or ""
+            c.execute(
+                "SELECT 1 FROM agent_tasks WHERE repo_key=? AND event_seq=? LIMIT 1",
+                (_repo_key, int(qseq)))
+            if c.fetchone():
+                log.warning(f"a2a queue drain: seq={qseq} dispatch already materialized "
+                            f"(agent_tasks exists), keep running instead of requeue "
+                            f"reason={str(reason)[:120]}")
+                return False
+            try:
+                _payload = json.loads(_row[0] or "{}")
+            except Exception:
+                _payload = {}
+            if not isinstance(_payload, dict):
+                _payload = {}
+            _payload["_not_before"] = _next_at
+            _payload["_requeue_reason"] = str(reason)[:200]
+            c.execute(
+                "UPDATE events SET status='queued', payload=? WHERE seq=? AND status='running'",
+                (json.dumps(_payload, ensure_ascii=False), int(qseq)))
+            _ok = c.rowcount == 1
+            _rt_db.commit()
+        if _ok:
+            log.warning(f"a2a queue drain: requeued seq={qseq} backoff={backoff_seconds}s "
+                        f"reason={str(reason)[:120]}")
+        return _ok
+    except Exception as _re:
+        log.warning(f"a2a queue drain: requeue seq={qseq} failed: {_re}")
+        return False
+
+
 def _claim_and_dispatch_queued(qseq: int, repo_key: str, agent_type: str, issue_id: str,
                                payload: dict, qinfo: dict, prior_seq: int) -> bool:
     """原子抢占一条排队事件（queued→running）并派发；返回是否成功派发。
@@ -6408,7 +6568,15 @@ def _claim_and_dispatch_queued(qseq: int, repo_key: str, agent_type: str, issue_
     入队时阻止创建「终态事件的排队副本」；drain 又只在全部 blocking 前序不再活跃
     （`_active_prior_seqs` 为空）后才补派。因此按排队事件 seq 或幂等键双检恒不
     命中，终态重放拦截统一由 ``run_a2a_dispatch`` 在真正投递前完成。
+
+    Issue #5434：本函数是**所有** queued claim 的唯一收口（drain / reconcile /
+    dispatch_delayed_recheck 都经由此处），``_not_before`` 退避必须在这里统一校验；
+    未到期则保持 queued，等巡检下一轮到期后补派，不得被任一派发入口绕过。
     """
+    if not _not_before_ready(payload):
+        log.info(f"a2a queue claim: seq={qseq} not due yet (_not_before="
+                 f"{(payload or {}).get('_not_before')}), keep queued")
+        return False
     now_iso = datetime.now(timezone.utc).isoformat()
     try:
         with db_lock:
@@ -6479,7 +6647,7 @@ def _claim_and_dispatch_queued(qseq: int, repo_key: str, agent_type: str, issue_
         if _merged:
             evt = dict(evt, payload=_evt_payload)
     try:
-        from src.api.a2a_dispatch import run_a2a_dispatch
+        from src.api.a2a_dispatch import run_a2a_dispatch, A2ADispatchTimeout
         result = run_a2a_dispatch(
             repo_key, qseq, agent_type or "", evt,
             skill_name=dispatch_info.get("skill_name") or (agent_type or ""),
@@ -6508,20 +6676,38 @@ def _claim_and_dispatch_queued(qseq: int, repo_key: str, agent_type: str, issue_
                     str(_reason or "dispatch returned no task"),
                     "a2a_queue_dispatch_failed")
                 return False
+            if _is_engine_unreachable_queue(payload, qinfo):
+                # Issue #5418：目标引擎仍未恢复 → 回 queued 等下一轮巡检，TTL 内持续重试。
+                _retry_engine_unreachable_queue(
+                    qseq, payload, qinfo,
+                    str(_reason or "dispatch returned no task"))
+                return False
             _fail_event(qseq, f"A2A 排队派发失败（queue_seq={qseq}，前序 seq={prior_seq}）: "
                               f"{str(_reason or 'dispatch returned no task')[:200]}",
                         diag={"code": "a2a_queue_dispatch_failed",
                               "phase": "queue_drain", "ref_seq": prior_seq})
             return False
+        if _is_engine_unreachable_queue(payload, qinfo):
+            # Issue #5418：成功补派 → 记录 queued → delivered 状态流转（事件随后由任务终态收口）。
+            from src.domains.runtime.event_store import mark_a2a_queue_delivered
+            mark_a2a_queue_delivered(qseq)
         log.info(f"a2a queue drain: dispatched queue_seq={qseq} "
                  f"agent={agent_type} prior_seq={prior_seq}")
         return True
+    except A2ADispatchTimeout as _dto:
+        # Issue #5434：派发超时 = 未确认派发（可能卡在 db_lock 上）→ 回滚 queued 退避补派，
+        # 不判死；已认领的 running 行不能留成无人派发空洞。
+        _requeue_queued_event(qseq, f"A2A 排队派发超时: {str(_dto)[:150]}")
+        return False
     except Exception as _de:
         log.warning(f"a2a queue drain: dispatch exception queue_seq={qseq}: {_de}")
         if isinstance(payload, dict) and payload.get("aggregate_recheck"):
             _requeue_or_degrade_aggregate_recheck(
                 qseq, repo_key, agent_type, issue_id, payload,
                 str(_de)[:150], "a2a_queue_dispatch_exception")
+            return False
+        if _is_engine_unreachable_queue(payload, qinfo):
+            _retry_engine_unreachable_queue(qseq, payload, qinfo, str(_de)[:200])
             return False
         try:
             _fail_event(qseq, f"A2A 排队派发异常（queue_seq={qseq}，前序 seq={prior_seq}）: "
@@ -6731,6 +6917,19 @@ def reconcile_queued_a2a(repo_key: str = "") -> list:
         dispatched = []
         for qseq, _repo, agent_type, issue_id, payload, qinfo, _linked_seqs in parsed_rows:
             if not _linked_seqs:
+                # Issue #5418：引擎不可达入队的行没有阻塞前序，TTL 内按退避时点持续续投。
+                if _is_engine_unreachable_queue(payload, qinfo):
+                    from src.domains.runtime.event_store import (
+                        a2a_queue_is_expired, a2a_queue_retry_due)
+                    if a2a_queue_is_expired(qinfo):
+                        _expire_engine_unreachable_queue(qseq, payload, qinfo)
+                        continue
+                    if not a2a_queue_retry_due(qinfo):
+                        continue
+                    if _claim_and_dispatch_queued(qseq, _repo, agent_type, issue_id,
+                                                  payload, qinfo, 0):
+                        dispatched.append(qseq)
+                    continue
                 # 无关联前序（历史/异常行）：无法判定，交由人工排障，不盲目派发。
                 # Issue #2118 复审例外：组织聚合「延迟重排」事件到点后由巡检补派——
                 # 持久化事件是重试真源，不依赖进程内定时器。
@@ -7554,13 +7753,20 @@ def _inject_scene_env(env_extra: dict, repo_key: str, issue_id: str = "",
         except Exception as _oe:
             from src.kernel.config import log as _log
             _log.warning(f"inject org env failed: {_oe}")
-        from src.kernel.scene_custom_env import is_upper_name, is_reserved_name, normalize_scope
+        from src.kernel.scene_custom_env import (
+            audit_custom_field_injection,
+            is_upper_name,
+            is_reserved_name,
+            log_injection_audit,
+            normalize_scope,
+        )
         from src.api.session_store import get_scene_advanced_options
         # 读 advanced_options 的 custom_fields（统一口径，避免重复裸 SQL）
         opts = get_scene_advanced_options(repo_key, scene_id)
         if not opts:
             return
         fields = [f for f in (opts.get("custom_fields", []) or []) if f.get("name")]
+        _audited_fields = []
         for f in fields:
             name = (f.get("name") or "").strip()
             if not name:
@@ -7571,12 +7777,23 @@ def _inject_scene_env(env_extra: dict, repo_key: str, issue_id: str = "",
             # scope 多选过滤：["all"] 或包含当前 agent_type 才注入
             scope = normalize_scope(f.get("scope"))
             if agent_type and "all" not in scope and agent_type not in scope:
+                # scope 不适用的字段不属于「注入丢失」，不纳入本次任务审计。
                 continue
+            # 适用于当前 agent 的合法字段纳入审计（平台覆盖仍以最终 env 值判定）。
+            _audited_fields.append(f)
             # Issue #4066：平台已注入的键（如按事件/组织注入的 GRAPE_ORG_ID）优先，
             # 场景 custom_fields 不得覆盖平台上下文（白名单变量放开后的安全边界）。
             if name in env_extra:
                 continue
             env_extra[name] = str(f.get("value", ""))
+        # Issue #5456：字段级注入审计（服务端侧）。仅记录变量名/状态/原因码，
+        # 不记录任何值；密文与非密同构。丢失项（已配置但最终 env 无值）升级为
+        # WARNING，便于区分「未配置」与「注入链路丢失」。
+        _audit = audit_custom_field_injection(None, _audited_fields, env_extra)
+        log_injection_audit(
+            log,
+            f"scene custom env injection scene={scene_id} agent={agent_type or '-'}",
+            _audit)
     except Exception as _e:
         # 注意：本函数内不得再写 `from src.kernel.config import log`——局部 import
         # 会把 log 变成整个函数的局部变量，循环内的 log.warning 触发

@@ -44,7 +44,7 @@
     "skipped_dup": "Issue already has a running event in this scene, duplicate handoff blocked",
     "skipped_no_vod": "Target scene does not contain a vod node",
     "result_unknown": "Unknown handoff result",
-    "a2a_context": "Cross-pipeline continuation: please do a quick review then proceed to issue to confirm Spec",
+    "a2a_context": "Cross-pipeline continuation: please do a quick review then proceed to issue (dev: confirm Spec; review/retro: re-verify existing output/conclusion; if undetermined: follow the target scene node semantics)",
     "continuation_from": "⇄ Continued from",
     "confirm_title": "Confirm Handoff",
     "confirm_message": "You are about to hand off issue #{issue} to the \"{scene}\" pipeline.\nThe target pipeline will take over; the current pipeline stops flowing (history is preserved).\nContinue?",

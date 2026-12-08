@@ -669,6 +669,8 @@ async def lifespan(app: FastAPI):
                         else:
                             log.debug("table maintenance: lock held by another worker, "
                                       "skipping agent_tasks cleanup")
+                    # Issue #5434：清理开关单点收敛在 cleanup_old_task_messages 内部，
+                    # 调度层不再重复判定/重复打日志。
                     async with run_with_distributed_lock("table_maintenance_messages", ttl=3600) as acquired:
                         if acquired:
                             from src.domains.runtime.engine.table_maintenance import cleanup_old_task_messages

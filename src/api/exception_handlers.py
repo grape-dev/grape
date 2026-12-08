@@ -26,7 +26,12 @@ from src.kernel.db_lock_metrics import LockAcquireTimeout
 _INSTALLED_ATTR = "_grape_exception_handlers_installed"
 
 RETRY_AFTER_ENV = "DB_LOCK_RETRY_AFTER_S"
-_RETRY_AFTER_DEFAULT_S = 2
+# Issue #5439：锁重试预算耗尽后的建议回退间隔——2s 远短于实际拥塞窗口（约 6 分钟
+# 持续 503），客户端按 2s 回打继续失败；默认提升到 30s（env 可覆盖，建议 30–60s）。
+# 这是**全局 LockAcquireTimeout 503 的统一默认**（不止 /api/tasks/complete）：503
+# 的语义就是「本进程繁忙、稍后重试」，任何入口耗尽等锁预算都应给出可执行的退避
+# 秒数，而不是只给收口路径特调；env 覆盖可让个别部署回落到更短间隔。
+_RETRY_AFTER_DEFAULT_S = 30
 
 # Issue #4458 C 组：异常日志字段截断（避免超长 repr/SQL 文本把日志撑爆）。
 _EXC_REPR_MAX = 800
@@ -72,7 +77,7 @@ def exception_log_fields(exc: BaseException) -> dict:
 
 
 def _retry_after_s() -> int:
-    """锁等待超时后的建议重试间隔（秒，``DB_LOCK_RETRY_AFTER_S``，默认 2）。"""
+    """锁等待超时后的建议重试间隔（秒，``DB_LOCK_RETRY_AFTER_S``，默认 30）。"""
     try:
         import os
         raw = os.environ.get(RETRY_AFTER_ENV, "")
@@ -134,6 +139,7 @@ def install_exception_handlers(app: FastAPI) -> None:
                 "code": 503,
                 "message": "服务繁忙（数据库锁等待超时），请稍后重试",
                 "reason": "db_lock_acquire_timeout",
+                "retryable": True,
                 "retry_after_s": retry_after,
                 "request_id": rid,
             },

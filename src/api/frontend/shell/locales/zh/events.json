@@ -46,6 +46,8 @@
   "gate_open": "✔ 评论开放中",
   "gate_closed": "✖ 评论已关闭",
   "conv_start_hint": "开始与 {{name}} 对话，了解这次处理。",
+  "conv_processing": "处理中 · 已 {{sec}} 秒",
+  "conv_queued": "排队中 · 第 {{pos}} 位（上一条仍在处理）",
   "conv_load_failed": "加载对话失败: {{msg}}",
   "outcome_title": "💬 对话产出",
   "outcome_knowledge": "知识沉淀",

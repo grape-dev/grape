@@ -456,7 +456,11 @@ def _query_scene_by_id(scene_id: str, repo_key: str = "") -> Optional[dict]:
         try:
             c.execute(
                 f"SELECT scene_id, name, description, nodes_json, onboarding{_extra} FROM devops_pipeline_scene "
-                "WHERE is_active=1 AND scene_id=? AND repo_key=? LIMIT 1",
+                # Issue #5455: scene_id may have several rows (e.g. the built-in
+                # 'default'); pick deterministically by latest update so repeated
+                # card reads always resolve the same name.
+                "WHERE is_active=1 AND scene_id=? AND repo_key=? "
+                "ORDER BY updated_at DESC, id DESC LIMIT 1",
                 (scene_id, repo_key))
             row = c.fetchone()
             if row:

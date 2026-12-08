@@ -6489,6 +6489,119 @@ def list_commit_statuses(owner: str, repo: str, ref: str,
                     f"{p} commit status 通道不可用或该提交无 status 记录: {_ref}",
                     owner, repo, ref)
 
+# ===================== 复盘素材聚合（Issue #5416） =====================
+class ReviewSkillDocBody(BaseModel):
+    name: str = ""
+    path: str = ""
+    content: str = ""
+
+
+class ReviewConclusionBody(BaseModel):
+    text: str
+    sources: list[str] = Field(default_factory=list)
+
+
+class ReviewMaterialsBody(BaseModel):
+    issue_number: int = Field(..., gt=0, description="Issue number to aggregate materials for")
+    pr_number: int | None = Field(None, gt=0, description="PR number; present means the chain contains a PR")
+    event_seq: int | None = Field(None, gt=0, description="Event seq; auto-resolved when omitted on a PR chain")
+    skills: list[ReviewSkillDocBody] = Field(default_factory=list,
+                                             description="Skill docs already loaded by the caller")
+    conclusions: list[ReviewConclusionBody] = Field(default_factory=list,
+                                                    description="Review conclusions; each must declare sources")
+
+
+def _discover_review_event_seq(repo_key: str, issue_number: int, pr_number: int) -> int | None:
+    try:
+        from src.domains.runtime.event_store import find_latest_qa_event_by_pr
+        hit = find_latest_qa_event_by_pr(repo_key, pr_number)
+        if hit and hit.get("seq"):
+            return int(hit["seq"])
+    except Exception as exc:  # noqa: BLE001 - 自动发现失败回落最新事件，不阻断聚合
+        log.debug(f"review-materials qa event lookup failed ({repo_key}#{pr_number}): {exc}")
+    try:
+        brief = _runtime_public.latest_event_brief(repo_key, f"#{int(issue_number)}")
+        if brief and brief.get("seq"):
+            return int(brief["seq"])
+    except Exception as exc:  # noqa: BLE001 - 无事件按缺失提示处理
+        log.debug(f"review-materials latest event lookup failed ({repo_key}#{issue_number}): {exc}")
+    return None
+
+
+@router.post("/{owner}/{repo}/review-materials", operation_id="gitrepo_review_materials",
+             summary="Collect review materials (issue/PR/event/skill)",
+             description="Issue #5416: aggregates the four review material classes in one call. "
+                         "A chain containing pr_number additionally pulls PR comments and event detail "
+                         "(payload/result/agent_logs); missing classes become explicit prompts; every "
+                         "supplied conclusion must declare its material source and is rendered with a "
+                         "source annotation. Chains without pr_number keep the issue+skill behavior and "
+                         "do not call the PR/event paths.")
+def collect_review_materials_endpoint(owner: str, repo: str, body: ReviewMaterialsBody,
+                                      user: dict = Depends(get_current_user_or_api_key),
+                                      p: str = Depends(_provider)):
+    from src.domains.runtime.review_materials import (
+        SOURCE_LABELS,
+        ReviewMaterialError,
+        build_conclusions,
+        collect_review_materials,
+        render_review_report,
+    )
+    from src.kernel.repo_key import to_repo_key
+
+    token = _repo_token(owner, repo, user, p)
+    repo_key = to_repo_key(f"{owner}/{repo}", p)
+    issue_number = int(body.issue_number)
+    pr_number = int(body.pr_number) if body.pr_number is not None else None
+    event_seq = int(body.event_seq) if body.event_seq is not None else None
+    if pr_number is not None and event_seq is None:
+        event_seq = _discover_review_event_seq(repo_key, issue_number, pr_number)
+
+    def _issue_detail():
+        return _vcs_req(p, "GET", _vcs_url(owner, repo, f"/issues/{issue_number}", None, p), token)
+
+    def _issue_comments():
+        items, _truncated = _fetch_all_issue_comments(owner, repo, issue_number, token, p)
+        return items
+
+    def _pr_detail():
+        return _vcs_req(p, "GET", _vcs_url(owner, repo, f"/pulls/{pr_number}", None, p), token)
+
+    def _pr_comments():
+        return _fetch_pull_comments(p, owner, repo, int(pr_number), token)
+
+    def _event_detail():
+        if not event_seq:
+            return None
+        from src.domains.runtime.routes.events import get_event_detail
+        return get_event_detail(int(event_seq), user)
+
+    bundle = collect_review_materials(
+        repository=f"{owner}/{repo}",
+        issue_number=issue_number,
+        pr_number=pr_number,
+        event_seq=event_seq,
+        fetch_issue_detail=_issue_detail,
+        fetch_issue_comments=_issue_comments,
+        fetch_pr_detail=_pr_detail if pr_number is not None else None,
+        fetch_pr_comments=_pr_comments if pr_number is not None else None,
+        fetch_event_detail=_event_detail if pr_number is not None else None,
+        skill_docs=[one.model_dump() for one in body.skills],
+    )
+    try:
+        conclusions = build_conclusions([one.model_dump() for one in body.conclusions])
+    except ReviewMaterialError as exc:
+        raise HTTPException(status_code=400, detail={
+            "code": 400,
+            "error_code": exc.code,
+            "message": exc.message,
+        })
+    payload = bundle.to_dict()
+    payload["source_labels"] = dict(SOURCE_LABELS)
+    payload["conclusions"] = [one.to_dict() for one in conclusions]
+    payload["report_markdown"] = render_review_report(bundle, conclusions)
+    return payload
+
+
 # ===================== 多级命名空间（Issue #3580 复审，对齐 PR #1854） =====================
 # GitLab 子组仓库的全路径是 `<组>/<子组>/<仓>`：两段式 `/{owner}/{repo}` 路由无法
 # 寻址（owner 段自身含 `/`）。这里在既有两段式路由**全部注册之后**追加同名端点的

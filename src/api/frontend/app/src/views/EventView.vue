@@ -227,7 +227,13 @@
             ></div>
           </div>
           <div v-if="convStreaming" class="ev__bubblerow">
-            <div class="ev__bubble">
+            <div class="ev__bubble ev__bubble--progress">
+              <span v-if="convQueuePos" class="ev__progress-text">{{
+                t('conv_queued', { pos: convQueuePos })
+              }}</span>
+              <span v-else class="ev__progress-text">{{
+                t('conv_processing', { sec: convElapsed })
+              }}</span>
               <span class="chat-dots"><span></span><span></span><span></span></span>
             </div>
           </div>
@@ -573,6 +579,8 @@ const DEFAULTS = {
   knowledge_delete_confirm_project: '确认删除项目级知识？该仓库下所有需求共享，删除影响全局。',
   knowledge_deleted: '已删除',
   conv_start_hint: '向 {name} 发起对话…',
+  conv_processing: '处理中 · 已 {sec} 秒',
+  conv_queued: '排队中 · 第 {pos} 位（上一条仍在处理）',
   conv_input_placeholder: '输入消息，Enter 发送',
   btn_send: '发送',
   no_reply: '（无回复）',
@@ -1283,6 +1291,14 @@ const convPanelVisible = ref(false)
 const convMessages = ref([])
 const convDraft = ref('')
 const convStreaming = ref(false)
+// Issue #5429：处理中计时 + 排队位次；断线重连与 /status 兜底轮询
+const convElapsed = ref(0)
+const convQueuePos = ref(0)
+let convStartedAt = 0
+let convElapsedTimer = null
+let convPollTaskId = ''
+let convPollSeq = 0
+let convPrevTaskIds = []
 const knowledge = ref({})
 const knowledgeCards = computed(() =>
   Object.keys(knowledge.value || {}).filter(function (s) {
@@ -1316,8 +1332,8 @@ function renderBubble(m) {
 }
 function loadConversation() {
   const seq = data.value.seq
-  if (!seq) return
-  G.API.get('/events/' + seq + '/thread')
+  if (!seq) return Promise.resolve()
+  return G.API.get('/events/' + seq + '/thread')
     .then(function (d) {
       const gate = d.gate || {}
       const msgs = Array.isArray(d.messages) ? d.messages : []
@@ -1367,6 +1383,119 @@ function clearConvTask(seq) {
     /* ignore */
   }
 }
+// Issue #5429：处理中计时（1s 刷新，显示「已 N 秒」）
+function stopConvProgress() {
+  if (convElapsedTimer) {
+    clearTimeout(convElapsedTimer)
+    convElapsedTimer = null
+  }
+  convElapsed.value = 0
+  convQueuePos.value = 0
+}
+function tickConvElapsed() {
+  convElapsed.value = Math.floor((Date.now() - convStartedAt) / 1000)
+  convElapsedTimer = setTimeout(tickConvElapsed, 1000)
+}
+function startConvProgress(status, position) {
+  stopConvProgress()
+  convStartedAt = Date.now()
+  convElapsed.value = 0
+  convQueuePos.value = status === 'queued' ? position || 1 : 0
+  convElapsedTimer = setTimeout(tickConvElapsed, 1000)
+}
+function stopConvPoll() {
+  convStatusPoller.stop()
+  convPollTaskId = ''
+  convPollSeq = 0
+  convPrevTaskIds = []
+}
+function startConvPoll(taskId, seq) {
+  // 串行队列里前一条被新流 abort 后仍要轮询其终态，保证上一条回复也能及时补拉
+  if (convPollTaskId && convPollTaskId !== taskId) convPrevTaskIds.push(convPollTaskId)
+  convPollTaskId = taskId
+  convPollSeq = seq
+  convStatusPoller.start()
+}
+function pollPrevTasks() {
+  if (!convPrevTaskIds.length) return
+  convPrevTaskIds.slice().forEach(function (pid) {
+    G.API.get('/events/chat/task/' + pid + '/status')
+      .then(function (st) {
+        if (st && (st.status === 'done' || st.status === 'error' || st.status === 'not_found')) {
+          convPrevTaskIds = convPrevTaskIds.filter(function (x) {
+            return x !== pid
+          })
+          loadConversation()
+        }
+      })
+      .catch(function () {
+        /* 上一轮兜底查询失败不阻断当前任务 */
+      })
+  })
+}
+function showConvFailure(reason) {
+  convMessages.value = convMessages.value.filter(function (m) {
+    return !m._streaming
+  })
+  convMessages.value.push({ role: 'agent', content: '⚠️ ' + (reason || t('error_reply')), _failed: true })
+  nextTick(scrollConv)
+}
+function finishConvDone(seq) {
+  convStreaming.value = false
+  stopConvPoll()
+  stopConvProgress()
+  clearConvTask(seq)
+  loadConversation()
+}
+function finishConvFailure(seq, reason) {
+  convStreaming.value = false
+  stopConvPoll()
+  stopConvProgress()
+  clearConvTask(seq)
+  // 先补拉已落库内容，线程里没有终态气泡时再补一条可读失败原因
+  Promise.resolve(loadConversation()).then(function () {
+    const msgs = convMessages.value || []
+    const last = msgs[msgs.length - 1]
+    if (!last || last.role !== 'agent') showConvFailure(reason)
+  })
+}
+// /status 兜底轮询：2s 一次，done/error 后立即补拉 /thread
+const convStatusPoller = createSessionPoller({
+  intervalMs: 2000,
+  degradeIntervalMs: 10000,
+  tick: function () {
+    pollPrevTasks()
+    const tid = convPollTaskId
+    const sq = convPollSeq
+    if (!tid) {
+      convStatusPoller.stop()
+      return
+    }
+    G.API.get('/events/chat/task/' + tid + '/status')
+      .then(function (st) {
+        convStatusPoller.noteSuccess()
+        if (!st || !st.status) return
+        if (st.status === 'queued') {
+          convQueuePos.value = st.queue_position || 1
+          convStreaming.value = true
+          return
+        }
+        if (st.status === 'running') {
+          convQueuePos.value = 0
+          convStreaming.value = true
+          return
+        }
+        if (st.status === 'done') finishConvDone(sq)
+        else if (st.status === 'error')
+          finishConvFailure(sq, st.reason || st.error || st.result || '')
+        else if (st.status === 'not_found') finishConvFailure(sq, t('error_reply'))
+      })
+      .catch(function (e) {
+        convStatusPoller.noteError(e)
+      })
+  },
+  onSessionExpired: markSessionExpired,
+})
 function sendConversation() {
   const seq = data.value.seq
   const msg = (convDraft.value || '').trim()
@@ -1374,19 +1503,25 @@ function sendConversation() {
   convDraft.value = ''
   convMessages.value.push({ role: 'user', content: msg })
   convStreaming.value = true
+  startConvProgress('running')
   nextTick(scrollConv)
   G.API.post('/events/' + seq + '/chat/submit', { message: msg })
     .then(function (r) {
       if (r.status === 'error' || !r.task_id) {
         convStreaming.value = false
+        stopConvProgress()
         convMessages.value.push({ role: 'agent', content: r.error || t('send_failed_paren') })
         return
       }
-      setConvTask(seq, { task_id: r.task_id, status: 'running' })
+      const status = r.status === 'queued' ? 'queued' : 'running'
+      setConvTask(seq, { task_id: r.task_id, status: status })
+      startConvProgress(status, r.queue_position)
+      startConvPoll(r.task_id, seq)
       streamConvTask(r.task_id, seq)
     })
     .catch(function () {
       convStreaming.value = false
+      stopConvProgress()
       convMessages.value.push({ role: 'agent', content: t('send_failed_paren') })
     })
 }
@@ -1406,6 +1541,13 @@ function upsertConvBubble(html) {
   convMessages.value[idx]._html = html
   nextTick(scrollConv)
 }
+function reconnectConvTask(taskId, seq) {
+  // Issue #5429：断线按 task_id 重连；等兜底轮询判定终态后不再重连
+  if (!getConvTask(seq) || convPollTaskId !== taskId) return
+  setTimeout(function () {
+    if (getConvTask(seq) && convPollTaskId === taskId) streamConvTask(taskId, seq)
+  }, 1500)
+}
 async function streamConvTask(taskId, seq) {
   if (convStreamAbort) {
     convStreamAbort.abort()
@@ -1414,16 +1556,19 @@ async function streamConvTask(taskId, seq) {
   const ac = new AbortController()
   convStreamAbort = ac
   let finalText = ''
+  let terminal = false
   try {
     const token = (await G.API.ensureTokenValid()) || ''
     const resp = await fetch('/api/events/chat/task/' + taskId + '/stream', {
       headers: { Authorization: 'Bearer ' + token },
       signal: ac.signal,
     })
+    if (resp.status === 401) {
+      markSessionExpired()
+      return
+    }
     if (!resp.ok || !resp.body) {
-      upsertConvBubble(t('send_failed_paren'))
-      convStreaming.value = false
-      clearConvTask(seq)
+      reconnectConvTask(taskId, seq)
       return
     }
     const reader = resp.body.getReader()
@@ -1440,15 +1585,12 @@ async function streamConvTask(taskId, seq) {
         try {
           const d = JSON.parse(line.substring(6))
           if (d.type === 'done') {
+            terminal = true
             finalText = d.text || finalText
-            upsertConvBubble(renderMarkdown(finalText) || t('no_reply'))
-            convStreaming.value = false
-            clearConvTask(seq)
-            loadConversation()
+            finishConvDone(seq)
           } else if (d.type === 'error') {
-            upsertConvBubble(renderMarkdown(d.text || '') || t('error_reply'))
-            convStreaming.value = false
-            clearConvTask(seq)
+            terminal = true
+            finishConvFailure(seq, d.text || t('error_reply'))
           } else if (d.type === 'text' && d.text) {
             finalText += d.text
             upsertConvBubble(renderMarkdown(finalText))
@@ -1461,9 +1603,10 @@ async function streamConvTask(taskId, seq) {
       })
       nextTick(scrollConv)
     }
+    if (!terminal) reconnectConvTask(taskId, seq)
   } catch (e) {
     if (e && e.name === 'AbortError') return
-    convStreaming.value = true
+    reconnectConvTask(taskId, seq)
   }
 }
 function scrollConv() {
@@ -1478,12 +1621,19 @@ G.window.resumeConvTask = function () {
   if (task && task.task_id) {
     G.API.get('/events/chat/task/' + task.task_id + '/status')
       .then(function (st) {
-        if (st.status === 'running') {
+        if (st.status === 'running' || st.status === 'queued') {
           convStreaming.value = true
+          startConvProgress(st.status, st.queue_position)
+          startConvPoll(task.task_id, seq)
           streamConvTask(task.task_id, seq)
-        } else {
+        } else if (st.status === 'error') {
+          finishConvFailure(seq, st.reason || st.error || st.result || '')
+        } else if (st.status === 'not_found') {
+          stopConvPoll()
           clearConvTask(seq)
           loadConversation()
+        } else {
+          finishConvDone(seq)
         }
       })
       .catch(function () {
@@ -2360,6 +2510,8 @@ onBeforeUnmount(function () {
   G.window.removeEventListener('grape:session-restored', resumeAfterSessionRestored)
   document.removeEventListener('keydown', onFsKeydown)
   if (convStreamAbort) convStreamAbort.abort()
+  stopConvPoll()
+  stopConvProgress()
 })
 
 onMounted(function () {
@@ -2748,6 +2900,15 @@ onMounted(function () {
   background: var(--a);
   color: var(--on-accent);
   border: none;
+}
+.ev__bubble--progress {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--t2);
+}
+.ev__progress-text {
+  font-size: 12px;
 }
 .ev__convhint {
   color: var(--t3);

@@ -2400,11 +2400,19 @@ def get_issue_pipeline_by_id(issue_id: int, user: dict = Depends(require_no_sess
     from src.api.pipeline_status import attach_stall_state, extract_failed_node
     # Issue #2432：失败节点（详细路线图展示失败状态 + 失败节点名，不输出失败原因）
     _failed_node, _failed_node_name = extract_failed_node(nodes)
+    # Issue #5455：与卡片列表/详情同口径解析场景名（开单人显式名 > 注册表 > none）。
+    from src.domains.runtime.scene_name_resolve import resolve_scene_name
+    _operator_scene_name = ""
+    if isinstance(_carried_context, dict):
+        _operator_scene_name = str(_carried_context.get("operator_scene_name") or "")
+    _resolved_scene_name, _resolved_scene_name_source = resolve_scene_name(
+        _scene_id, repo_key=repo_key, operator_name=_operator_scene_name)
     _out = {
         "scene_id": _scene_id,
         "failed_node": _failed_node,
         "failed_node_name": _failed_node_name,
-        "scene_name": (pipe_cfg or {}).get("display_name") or (pipe_cfg or {}).get("name", _scene_id),
+        "scene_name": _resolved_scene_name,
+        "scene_name_source": _resolved_scene_name_source,
         "current_stage": _current_stage,
         "nodes": nodes,
         "events": events,
@@ -2543,6 +2551,7 @@ async def handoff_issue(issue_id: int, body: IssueHandoffBody,
     # 4) 组装 payload：carried_context 读取历史接续信息并补来源场景
     from src.api.session_store import get_carried_context
     from src.api.pipeline_config import get_pipeline_config
+    from src.kernel.handoff_instruction import resolve_issue_handoff_instruction
     _carried = get_carried_context(repo_key, issue_number) or {}
     _carried.setdefault("source_issue_number", issue_number)
     _carried.setdefault("source_scene_id", current_scene_id)
@@ -2550,8 +2559,11 @@ async def handoff_issue(issue_id: int, body: IssueHandoffBody,
     _carried.setdefault("source_scene_name", _src_cfg.get("display_name") or _src_cfg.get("name") or current_scene_id)
 
     _repository, _account = _a2a_identity(repo_key, user)
+    # Issue #5443：尾句随目标场景 issue 节点所绑技能自适应，不再固定断言「确认 Spec」。
+    _target_cfg = get_pipeline_config(target_scene_id, repo_key=repo_key) or {}
+    _handoff_instruction = resolve_issue_handoff_instruction(_target_cfg.get("nodes"))
     _context = (f"用户在需求中心发起跨流水线移交（Issue #{issue_number}）："
-                f"目标场景 {target_scene_id}，请快速复核后流转至 issue 确认 Spec。")
+                f"目标场景 {target_scene_id}，{_handoff_instruction['instruction']}")
 
     # 5) 服务内直调标准 /api/a2a 链路（jwt 分支内部再校验 managed_repos，双保险）
     _res = await _dispatch_a2a("vod", {
@@ -2773,9 +2785,8 @@ async def issue_awaiting_input(issue_id: int, body: TaskAwaitingInputBody,
     - 不终态化、不钉住 task；任务随引擎流结束由 finalize_by_stream_end 照常收尾。
     - **不做**：不触发 ChatAgent / 不执行 opencode / 不注入用户个人 token（§十）。
     """
-    from src.api.issues_center import (_ensure_task_conversation, _get_feishu_open_id,
-                                       _resolve_user_chat_bot, _run_awaiting_notify)
-    from src.kernel.session_manager import db as _db, db_lock as _dl, get_chat_config
+    from src.api.issues_center import declare_issue_awaiting_input
+    from src.kernel.session_manager import db_lock as _dl
 
     questions = (body.questions or "").strip()
     if not questions:
@@ -2833,48 +2844,23 @@ async def issue_awaiting_input(issue_id: int, body: TaskAwaitingInputBody,
                         "可先 grape issues detail --number $ISSUE_NUMBER --json-out 取 id；"
                         "卡片缺行时可在 body 附 issue_number（GitCode 侧编号）触发兜底补建（Issue #667）"})
     issue_card_id, repo_key, issue_number = irow[0], irow[1] or "", irow[2] or 0
-    assignee, issue_user_id, title, cur_status = irow[3] or "", irow[4] or 0, irow[5] or "", irow[6] or ""
+    cur_status = irow[6] or ""
     from src.kernel.repo_key import to_repo_key
     if to_repo_key(repo_key) != to_repo_key(session_repo):
         raise HTTPException(status_code=403, detail={"code": 403, "message": "仓库作用域不匹配"})
     if cur_status in ("completed", "cancelled"):
         return {"ok": True, "issue_id": issue_card_id, "status": cur_status, "changed": False}
 
-    with _dl:
-        c = _rt_db.cursor()
-        c.execute(
-            "UPDATE issue SET status='awaiting_input' WHERE id=? AND status IN ('active','processing')",
-            (issue_card_id,))
-        changed = c.rowcount > 0
-        _rt_db.commit()
-    user_id = issue_user_id
-
-    conv_id = ""
-    if str(user_id or "") not in ("", "0") and changed:
-        try:
-            conv_id = _ensure_task_conversation(user_id, repo_key, issue_number, title, "",
-                                                write_context_on_reuse=False)
-            if conv_id:
-                with _dl:
-                    c = _rt_db.cursor()
-                    c.execute("UPDATE issue SET conversation_id=? WHERE id=?", (conv_id, issue_card_id))
-                    _rt_db.commit()
-        except Exception as e:
-            log.warning(f"Issue awaiting-input: conversation ensure failed: {e}")
-
-    log.info(f"Issue awaiting-input: {repo_key}/#{issue_number} -> awaiting_input issue={issue_card_id} "
-             f"changed={changed} (agent={session_agent}, questions={questions[:60]})")
-    if changed:
-        from src.api.issues_center import _get_feishu_open_id_by_user_id
-        open_id = _get_feishu_open_id_by_user_id(user_id) or _get_feishu_open_id(assignee, repo_key)
-        ctx = _resolve_user_chat_bot(None, user_id)
-        api = _feishu_api_for_ctx(ctx)
-        cfg = get_chat_config(user_id) if user_id else {"backend": "opencode"}
-        asyncio.create_task(_run_awaiting_notify(ctx, api, user_id, conv_id, open_id,
-                                                 questions, repo_key, issue_number, cfg,
-                                                 title or ""))
-
-    return {"ok": True, "issue_id": issue_card_id, "status": "awaiting_input", "changed": changed}
+    # Issue #5454 复审：等待态迁移只保留一份实现，路由与流水线失败收口
+    # 共用 issues_center.declare_issue_awaiting_input（含会话 id 补齐与卡片通知）。
+    result = declare_issue_awaiting_input(repo_key, issue_number, questions, notify=True,
+                                          issue_id=issue_card_id)
+    log.info(f"Issue awaiting-input: {repo_key}/#{issue_number} -> {result.get('status') or 'awaiting_input'} "
+             f"issue={issue_card_id} changed={result.get('changed')} "
+             f"(agent={session_agent}, questions={questions[:60]})")
+    return {"ok": True, "issue_id": issue_card_id,
+            "status": result.get("status") or "awaiting_input",
+            "changed": bool(result.get("changed"))}
 
 
 def _takeover_review_context(user: dict, cursor) -> dict:
@@ -4343,6 +4329,7 @@ async def create_issue(owner: str, repo: str, body: dict = None,
         description=_body.get("description", "") or "",
         assignee=_body.get("assignee", "") or "",
         scene_id=_scene_id,
+        scene_name=_body.get("scene_name", "") or "",
         is_subtask_mode=int(_body.get("is_subtask_mode") or 0),
         attachments=_body.get("attachments") or [],
         trigger_pipeline=_trigger_pipeline,

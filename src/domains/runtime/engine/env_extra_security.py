@@ -55,7 +55,8 @@ ENVELOPE_PREFIX = "enc:v1:"
 # - ENV_EXTRA_KEY_UNKNOWN           ：信封 kid 不在本进程密钥环（读写侧密钥环不一致）
 # - ENV_EXTRA_DECRYPT_FAILED        ：kid 在环内但密文损坏/认证失败
 # - ENV_EXTRA_CRYPTO_UNAVAILABLE    ：本进程缺 cryptography 库，无法解密
-# - ENV_EXTRA_PLAINTEXT_INVALID      ：非信封（存量明文）行不是 JSON 对象，无法解析
+# - ENV_EXTRA_PLAINTEXT_INVALID      ：非信封（存量明文）行 / 开发模式信封内明文不是
+#                                      JSON 对象（含坏 JSON / 非 dict），无法解析
 ENV_EXTRA_NOT_CONFIGURED = "ENV_EXTRA_NOT_CONFIGURED"
 ENV_EXTRA_KEY_UNKNOWN = "ENV_EXTRA_KEY_UNKNOWN"
 ENV_EXTRA_DECRYPT_FAILED = "ENV_EXTRA_DECRYPT_FAILED"
@@ -626,8 +627,16 @@ def decrypt_env_extra_with_status(raw, *, task_id: str = "", row_kind: str = "ag
                                      agent_type=agent_type)
     text = raw[len(ENVELOPE_PREFIX):]
     if text.lstrip().startswith("{"):
-        # 开发模式（无 cryptography 库）信封内为明文 JSON（credential_crypto 降级）
-        return _parse_env_json(text), ""
+        # 开发模式（无 cryptography 库）信封内为明文 JSON（credential_crypto 降级）。
+        # 坏明文/非 dict 不能静默回 {} + 空 status：读侧审计会误判成「环境为空」而
+        # 不触发 degraded，故与存量明文坏值同口径返回 PLAINTEXT_INVALID。
+        try:
+            _dev_env = json.loads(text)
+        except Exception:
+            return {}, ENV_EXTRA_PLAINTEXT_INVALID
+        if not isinstance(_dev_env, dict):
+            return {}, ENV_EXTRA_PLAINTEXT_INVALID
+        return _dev_env, ""
     from src.domains.mgmt.auth.credential_crypto import (
         KeyringConfigError, UnknownKeyError, decrypt)
     kid = text.split(":", 1)[0] if ":" in text else ""

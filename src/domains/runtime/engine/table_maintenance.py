@@ -9,6 +9,7 @@ Designed to run as a periodic background task with distributed lock
 (only one worker executes at a time).
 """
 import logging
+import os
 from src.kernel.config import log
 from src.kernel.owner_db import db_pair as _db_pair
 
@@ -18,6 +19,18 @@ _AGENT_TASKS_RETENTION_DAYS = 7
 _AGENT_TASKS_DELETE_RETENTION_DAYS = 90
 _TASK_MESSAGES_RETENTION_DAYS = 90
 _BATCH_SIZE = 500
+
+
+def task_messages_cleanup_enabled() -> bool:
+    """Issue #5434：task_messages 90 天清理开关（默认停用）。
+
+    ``task_messages.created_at`` 无索引，生产 2334 万行表上 ``DELETE ... WHERE
+    created_at < ...`` 在进程级 db_lock 内全表扫描，单次冻结 20–23s；当前可删行
+    为 0，停用零风险。需要临时恢复时显式设 ``GRAPE_TASK_MESSAGES_CLEANUP_ENABLED=1``
+    （并应先完成索引/出锁改造，见 Issue #5434 C 档）。
+    """
+    return str(os.environ.get("GRAPE_TASK_MESSAGES_CLEANUP_ENABLED", "0")).strip().lower() in (
+        "1", "true", "yes", "on")
 
 # Issue #463 P0：completed 任务需置空的大字段全集（prompt NOT NULL → 置空串，其余置 NULL）
 _AGENT_TASKS_CLEANUP_FIELDS = (
@@ -145,6 +158,11 @@ def cleanup_old_task_messages() -> int:
 
     Returns the number of rows deleted.
     """
+    if not task_messages_cleanup_enabled():
+        # Issue #5434：默认停用（无 created_at 索引 → 锁内全表扫 20s+，当前可删 0 行）。
+        log.debug("task_messages cleanup disabled (Issue #5434); set "
+                  "GRAPE_TASK_MESSAGES_CLEANUP_ENABLED=1 after indexing to enable")
+        return 0
     try:
         db, db_lock = _db_pair("runtime")
         from src.kernel.mysql_compat import get_db_backend
