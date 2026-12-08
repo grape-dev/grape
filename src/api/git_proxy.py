@@ -11,6 +11,8 @@
 边界：
   - 只支持标准 Git smart HTTP（HTTPS）；不支持 SSH / LFS（后续单独加）。
   - 复用 `_repo_token` 的同仓 + active 校验；不重新实现一套凭据判定。
+  - Issue #4430：额外接受 `gcred_` 一次性券（`get_repo_git_credential?one_shot=true`
+    签发），在调用上游前硬校验 TTL 与仓库绑定；通过后以 grant 身份现解析上游 token。
   - 代理进程无状态；会话状态每次查 DB，便于多副本。
 """
 from __future__ import annotations
@@ -26,6 +28,10 @@ from fastapi.responses import JSONResponse, StreamingResponse
 
 from src.api.git_repo_api import _repo_token
 from src.api.auth_caps import SESSION_TOKEN, TAKEOVER
+from src.domains.mgmt.git_credential_grant import (
+    GIT_CREDENTIAL_PREFIX,
+    inspect_git_credential,
+)
 from src.domains.runtime.public import clone_auth_header, clone_url
 from src.kernel.auth_sdk.auth_token import (
     SESSION_TOKEN_PREFIX,
@@ -94,6 +100,41 @@ def _user_from_token(token: str) -> dict:
     raise HTTPException(status_code=401, detail={
         "code": 401, "error_code": "NOT_LOGGED_IN",
         "message": "Git proxy requires a tko_/tk_ session token in Basic Auth"})
+
+
+def _grant_error(state: dict) -> HTTPException:
+    """一次性券的鉴权层拒绝（Issue #4430）：TTL / 仓库绑定在代理处硬校验。"""
+    status = str(state.get("status") or "")
+    if status == "expired":
+        return HTTPException(status_code=401, detail={
+            "code": 401, "error_code": "GIT_CREDENTIAL_EXPIRED",
+            "message": "One-shot git credential expired (past expires_in); request a new one"})
+    if status == "repo_mismatch":
+        return HTTPException(status_code=403, detail={
+            "code": 403, "error_code": "GIT_CREDENTIAL_REPO_MISMATCH",
+            "message": "One-shot git credential is bound to a different repository"})
+    return HTTPException(status_code=401, detail={
+        "code": 401, "error_code": "GIT_CREDENTIAL_INVALID",
+        "message": "Invalid or unknown one-shot git credential; request a new one"})
+
+
+def _grant_user(info: dict) -> dict:
+    """grant 行 → user dict（身份来自签发时落库的记录，不接受客户端自述）。
+
+    代理随后用该身份现解析上游平台 token（`_repo_token`），所以平台 token 永不
+    出现在客户端侧，也不需要在库里保存第二份明文。
+    """
+    # 签发时 session_key 形如 ``gitcredential:<原会话键>:<随机串>``（见 grant 模块），
+    # 取回原会话键供 scene 关联仓作用域判定；worker 任务 id 不含冒号。
+    ns = str(info.get("session_key") or "")
+    orig_key = ns.split(":", 2)[1] if ns.startswith("gitcredential:") else ns
+    return {
+        "id": info.get("user_id") or 0, "username": "", "token": "",
+        "token_type": SESSION_TOKEN, "auth_type": SESSION_TOKEN,
+        "session_kind": "worker", "session_key": orig_key,
+        "repo_key": str(info.get("repo_key") or ""),
+        "agent_type": str(info.get("agent_type") or "worker"),
+    }
 
 
 def _repo_from_path(owner: str, repo: str, user: dict) -> tuple[str, str, str]:
@@ -177,9 +218,25 @@ async def _proxy(request: Request, owner: str, repo: str, suffix: str) -> Respon
             "message": "Git proxy requires Basic Auth (username=tko, password=tko_)"},
             headers={"WWW-Authenticate": 'Basic realm="grape-git-proxy"'})
 
-    user = _user_from_token(token)
-    provider, _owner, _repo = _repo_from_path(owner, repo, user)
-    repo_key = to_repo_key(f"{provider}:{_owner}/{_repo}")
+    # Issue #4430：一次性代理券（gcred_）走同一代理，但身份与 TTL 以签发时落库的
+    # grant 行为准：先用 grant 的仓库键解析 provider/owner/repo，再校验仓库绑定；
+    # 过期券在到达上游前就被拒绝，不会产生远端写入。
+    if token.startswith(GIT_CREDENTIAL_PREFIX):
+        state = inspect_git_credential(token)
+        if state.get("status") != "valid":
+            raise _grant_error(state)
+        info = state.get("info") or {}
+        provider, _owner, _repo = _repo_from_path(owner, repo, {"repo_key": info.get("repo_key")})
+        repo_key = to_repo_key(f"{provider}:{_owner}/{_repo}")
+        from src.kernel.repo_key import same_repo_key
+
+        if not same_repo_key(repo_key, str(info.get("repo_key") or "")):
+            raise _grant_error({"status": "repo_mismatch"})
+        user = _grant_user(info)
+    else:
+        user = _user_from_token(token)
+        provider, _owner, _repo = _repo_from_path(owner, repo, user)
+        repo_key = to_repo_key(f"{provider}:{_owner}/{_repo}")
 
     # A9：git 传输层与 git-repo 端点同口径。关联仓只授权「建单 + 评论 + 读」，
     # 所以 receive-pack（代码写通道）在关联仓必须拒绝——否则 tk_ 能绕过能力闸直接 push。
