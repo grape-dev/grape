@@ -112,17 +112,20 @@ def workflow_scope_required_detail(provider_name: str = "", *,
     task_header / push_precheck），二者只含枚举值，不泄露 token 内容。
     """
     files = [str(f).replace("\\", "/") for f in (workflow_files or [])]
+    total_files = len(files)  # 先计数再截断：截断只作用于展示列表，不得影响总数
     detail = credential_error_detail(CredentialErrorCode.WORKFLOW_SCOPE_REQUIRED.value,
                                      provider_name)
     detail.update({
         "capability": WORKFLOW_CAPABILITY_KEY,
         "capability_source": capability_source or "unknown",
         "requirement": requirement or "unspecified",
-        "workflow_files": files[:10],
+        "workflow_files": files[:10],  # 展示上限 10（避免回执体随文件数线性膨胀）
+        "workflow_files_count": total_files,
     })
     if files:
-        detail["message"] = (f"{detail['message']} 本次改动涉及 {len(files)} 个 workflow 文件"
-                             f"（{', '.join(files[:3])}{'…' if len(files) > 3 else ''}）。")
+        detail["message"] = (f"{detail['message']} 本次改动涉及 {total_files} 个 workflow 文件"
+                             f"（{', '.join(files[:3])}{'…' if total_files > 3 else ''}；"
+                             f"回执列表最多展示 10 个）。")
     detail["guide"] = [
         "补齐推送凭据的 workflow 写权限后重新绑定（经典 PAT 勾选 workflow；"
         "细粒度 PAT 勾选 Workflows: Read and write）",

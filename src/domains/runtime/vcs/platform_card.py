@@ -1181,7 +1181,9 @@ def platform_gates_workflow_write(provider: str) -> bool:
     """
     try:
         card = get_platform_card(provider)
-    except Exception:  # noqa: BLE001 - 取卡通道故障不改变门禁判定（不误报）
+    except Exception as e:  # noqa: BLE001 - 取卡通道故障不改变门禁判定（不误报）
+        # QA 复审 Suggestion：吞异常必须留痕（debug 级即可，不改变判定、不刷屏）。
+        log.debug(f"workflow gate card read failed {provider}: {e}")
         return False
     if card is None:
         return False

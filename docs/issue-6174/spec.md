@@ -32,9 +32,10 @@ create or update workflow without workflow scope`，Required 项无法闭环。
    `workflows_capability_for_credential`，供换券端点在不重复解析令牌的前提下复用。
 3. **错误契约**：`src/kernel/credential_errors.py` 新增 `WORKFLOW_SCOPE_REQUIRED`
    （424）+ 单一文案/结构化 detail 构造器 `workflow_scope_required_detail`。
-4. **凭据换发面**：`git-credential` 回执新增 `workflow_write`（三态）、
+4. **凭据换发面**：门禁平台的 `git-credential` 回执新增 `workflow_write`（三态）、
    `workflow_write_source`、`workflow_write_required`、`workflow_capability_key`；
    命中「任务已声明需要 workflow 写」且能力**不是 True** → 424 fail-fast。
+   未门禁平台（卡 `workflows_write=True`）回执不新增字段（零回归）。
 5. **按需开关**：仓库级 `requires_workflow_write`（rc 表 `cred_type`，默认 false）
    + 任务级换券头 `X-Grape-Requires-Workflow-Write: 1`（默认不声明）。
 6. **推送预检**：`decide_workflow_scope_push` 增 `required` 入参——声明必需时未知态
@@ -86,7 +87,8 @@ create or update workflow without workflow scope`，Required 项无法闭环。
 ## 验收标准
 - [ ] 平台门禁由卡决定：github 走门禁、gitcode/gitee 不门禁；自定义/未注册平台不门禁且不误报。
 - [ ] `WORKFLOW_SCOPE_REQUIRED` 存在于错误码枚举，文案含「所需权限 / 补齐方式 / 降级路径 / 不要重试」。
-- [ ] `git-credential` 恒回执 `workflow_write` 三态 + 来源 + 是否必需。
+- [ ] 门禁平台的 `git-credential` 回执 `workflow_write` 三态 + 来源 + 是否必需；
+      未门禁平台不新增字段（零回归，`not_gated` 仅内部态不回执）。
 - [ ] 仓库声明必需且能力非 True → 换券 424 `WORKFLOW_SCOPE_REQUIRED`，不下发凭据。
 - [ ] 未声明（默认）→ 换券行为与现状一致（零回归）。
 - [ ] `decide_workflow_scope_push` 未声明时未知态仍 advisory；声明时未知态 fail-closed 并带 error_code。
