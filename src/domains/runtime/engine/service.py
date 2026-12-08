@@ -8948,8 +8948,9 @@ def _persisted_baseline_failure_stats(repo_key: str, issue, error_type: str,
             "last_at": last_at or now, "escalated": escalated}
 
 
-def _append_task_error_marker(task_id: str, code: str) -> str:
-    """把熔断标记写入该失败任务的 errors，作为跨进程/跨设备「本链已升级」凭据。"""
+def _append_task_error_marker(task_id: str, code: str,
+                              message: str = "baseline failure breaker escalated once") -> str:
+    """把标记写入该失败任务的 errors，作为跨进程/跨设备「本链已升级/已通知」凭据。"""
     if not task_id:
         return "no_task"
     try:
@@ -8967,8 +8968,7 @@ def _append_task_error_marker(task_id: str, code: str) -> str:
                     errs = [str(row[0])]
             if any(isinstance(e, dict) and e.get("error_code") == code for e in errs):
                 return "present"
-            errs.append({"error_code": code,
-                         "message": "baseline failure breaker escalated once"})
+            errs.append({"error_code": code, "message": message})
             # 首条保护式（与 #4023 失败原因落库同口径）：头部诊断不被挤掉
             errs = errs[:1] + errs[1:][-4:] if len(errs) > 5 else errs
             c.execute("UPDATE agent_tasks SET errors=? WHERE id=?",
@@ -9188,6 +9188,211 @@ def _escalate_baseline_issue(task: dict, struct: dict, record: dict) -> dict:
               f"reason={reason} count={count} threshold={threshold} "
               f"pause={out['pause']} label={out['label']} im={out['im']}")
     return out
+
+
+_FAILURE_ALERTED_PREFIX = "FAILURE_ALERTED"
+
+
+def _failure_alert_epoch(task: dict) -> str:
+    """失败通知纪元键：优先事件 seq，否则任务 id（重派产生新任务 → 新纪元）。"""
+    task = task or {}
+    seq = str(task.get("event_seq") or "").strip()
+    if seq:
+        return seq
+    return str(task.get("id") or "").strip()
+
+
+def _has_failure_alert_marker(task_id: str, marker: str) -> bool:
+    """该任务是否已落过本纪元失败通知标记（errors 结构化条目/原文均可）。"""
+    try:
+        for entry in _task_errors_json(task_id) or []:
+            if isinstance(entry, dict) and str(entry.get("error_code") or "") == marker:
+                return True
+            if isinstance(entry, str) and marker in entry:
+                return True
+    except Exception:
+        return False
+    return False
+
+
+def _terminal_failure_retry_count(task_id: str) -> int:
+    """从已落库的失败记录取「已重试次数」（瞬时类诊断的最大 attempts）。"""
+    try:
+        from src.domains.runtime.engine.transient_retry import SUMMARY_ERROR_CODES
+        retries = 0
+        for entry in _task_errors_json(task_id) or []:
+            if not isinstance(entry, dict):
+                continue
+            if entry.get("error_code") in SUMMARY_ERROR_CODES:
+                try:
+                    retries = max(retries, int(entry.get("attempts") or 0))
+                except (TypeError, ValueError):
+                    pass
+        return retries
+    except Exception:
+        return 0
+
+
+_FAILURE_ALERTED_MESSAGE = "terminal failure alert sent once"
+
+
+def _claim_failure_alert_marker(task_id: str, marker: str) -> bool:
+    """原子抢占本纪元失败通知标记，返回是否抢到（Issue #6139 QA 竞态修复）。
+
+    「先查标记、后发送、再落标记」是非原子的（并发/多进程重复 ``fail_task`` 会
+    各自读到未通知、各发一张卡）。这里改为发送前用**条件 UPDATE** 抢占：
+    仅当 ``errors`` 尚未含该标记时追加，``rowcount>0`` 才算抢到；抢不到即代表
+    已有他人负责发送。SQLite/MySQL 均原生支持 ``instr``，无方言分支。
+    """
+    if not task_id:
+        return False
+    needle = json.dumps(marker)  # 带引号匹配，避免 epoch 700/7000 前缀互撞
+    try:
+        with db_lock:
+            c = _rt_db.cursor()
+            c.execute("SELECT errors FROM agent_tasks WHERE id=?", (task_id,))
+            row = c.fetchone()
+            errs = []
+            if row and row[0]:
+                try:
+                    errs = json.loads(row[0])
+                    if not isinstance(errs, list):
+                        errs = [str(errs)]
+                except Exception:
+                    errs = [str(row[0])]
+            if any(isinstance(e, dict) and e.get("error_code") == marker for e in errs):
+                return False
+            errs.append({"error_code": marker, "message": _FAILURE_ALERTED_MESSAGE})
+            # 首条保护式（与 _append_task_error_marker 同口径）：头部诊断不被挤掉
+            errs = errs[:1] + errs[1:][-4:] if len(errs) > 5 else errs
+            c.execute(
+                "UPDATE agent_tasks SET errors=? WHERE id=? "
+                "AND (errors IS NULL OR instr(errors, ?) = 0)",
+                (json.dumps(errs), task_id, needle))
+            claimed = int(getattr(c, "rowcount", 0) or 0) > 0
+            _rt_db.commit()
+        return claimed
+    except Exception as e:
+        log.warning(f"failure alert: claim marker failed task={task_id}: {e}")
+        return False
+
+
+def _release_failure_alert_marker(task_id: str, marker: str) -> None:
+    """投递未成功时回滚抢占标记，使后续 ``fail_task`` 仍可补发（不静默吞告警）。"""
+    if not task_id:
+        return
+    try:
+        with db_lock:
+            c = _rt_db.cursor()
+            c.execute("SELECT errors FROM agent_tasks WHERE id=?", (task_id,))
+            row = c.fetchone()
+            if not row or not row[0]:
+                return
+            try:
+                errs = json.loads(row[0])
+                if not isinstance(errs, list):
+                    errs = [str(errs)]
+            except Exception:
+                return
+            kept = [e for e in errs
+                    if not (isinstance(e, dict) and e.get("error_code") == marker)]
+            if len(kept) == len(errs):
+                return
+            c.execute("UPDATE agent_tasks SET errors=? WHERE id=?",
+                      (json.dumps(kept), task_id))
+            _rt_db.commit()
+    except Exception as e:
+        log.warning(f"failure alert: release marker failed task={task_id}: {e}")
+
+
+def _notify_terminal_failure(task_id: str, task: dict, error, exit_code,
+                             error_code: str, terminal_status: str) -> dict:
+    """Issue #6139：失败终态 IM 通知（kind=error）。
+
+    - 仅发给 issue 归属人；解析不到归属人时兜底仓库 IM 群（notify_repo_group）。
+    - 防抖：errors 落 ``FAILURE_ALERTED{epoch}``，同任务同失败纪元只发一次；
+      重派产生新纪元（新任务/新 seq）后允许再发一次。
+    - 仅 ``failed`` 终态发；blocked 终态已有 blocked 多级通知，不重复刷屏。
+    - 内容：仓库 / Issue / 节点 / 失败原因 / 错误码 / 已重试次数；URL 跳任务详情。
+    """
+    out = {"notified": False, "reason": ""}
+    if terminal_status != "failed":
+        out["reason"] = "non_failed"
+        return out
+    task = task or {}
+    repo_key = str(task.get("repo_key") or "")
+    ident = str(task.get("issue_id") or "").strip().lstrip("#")
+    issue_num = int(ident) if ident.isdigit() else 0
+    if not repo_key or not issue_num:
+        out["reason"] = "no_issue"
+        return out
+    epoch = _failure_alert_epoch(task)
+    marker = f"{_FAILURE_ALERTED_PREFIX}{epoch}"
+    if _has_failure_alert_marker(task_id, marker):
+        out["reason"] = "already_alerted"
+        return out
+    node = str(task.get("agent_type") or task.get("event_type") or "")
+    try:
+        from src.domains.runtime.pipeline.event_pipeline import get_agent_display_name
+        node = get_agent_display_name(node) or node
+    except Exception:
+        pass
+    reason = str(error or "").strip()
+    retries = _terminal_failure_retry_count(task_id)
+    url = ""
+    try:
+        from src.domains.runtime.handoff_guard import event_detail_url
+        url = event_detail_url(task)
+    except Exception:
+        url = ""
+    text_lines = ["任务在重试阶梯走完后仍失败（终态），请及时处理。", "",
+                  f"Issue：#{issue_num}",
+                  f"节点：{node or '—'}",
+                  f"错误码：{error_code or '-'}",
+                  f"已重试：{retries} 次"]
+    if reason:
+        text_lines.append(f"失败原因：{reason[:300]}")
+    text = "\n".join(text_lines)
+    fields = [("🧩 节点", node or "—"),
+              ("🏷 错误码", str(error_code or "-")),
+              ("🔁 已重试", f"{retries} 次"),
+              ("❌ 失败原因", (reason or "—")[:120])]
+    # Issue #6139 QA：发送前原子抢占标记（先落标记再发送），并发/多进程只有
+    # 一个抢占者发送；抢不到 = 已有人负责，直接按已通知收尾。
+    if not _claim_failure_alert_marker(task_id, marker):
+        out["reason"] = "already_alerted"
+        return out
+    try:
+        from src.domains.runtime.im import notify as im_notify
+        uid, _conv, _title = im_notify._issue_owner(repo_key, issue_num)
+        if uid:
+            queued = bool(im_notify.notify_issue_event(
+                repo_key, issue_num, "error", text, event_url=url, fields=fields,
+                dedupe=False))
+            out["reason"] = "issue_owner" if queued else "not_queued"
+        else:
+            res = im_notify.notify_repo_group(repo_key, "error", text,
+                                              issue_number=issue_num,
+                                              discriminator=f"error:{epoch}")
+            queued = bool((res or {}).get("queued"))
+            out["reason"] = ("repo_group" if queued
+                             else str((res or {}).get("reason") or "no_target"))
+            log.info(f"fail_task: no owner for {repo_key}#{issue_num}, "
+                     f"fallback repo group notify reason={out['reason']}")
+        if queued:
+            out["notified"] = True
+            return out
+        # 未真正入队（no_binding/no_target/无安装/无归属人）：回滚标记，保留可重试，
+        # 不能把「从未投递」静默标成「已通知」而永久丢告警。
+        _release_failure_alert_marker(task_id, marker)
+        log.warning(f"fail_task: terminal failure notify not queued task={task_id} "
+                    f"reason={out['reason']}")
+        return out
+    except Exception as e:
+        _release_failure_alert_marker(task_id, marker)
+        log.warning(f"fail_task: terminal failure notify failed task={task_id}: {e}")
+        out["reason"] = "error"
+        return out
 
 
 def fail_task(task_id, error, exit_code=-1, error_code: str = ""):
@@ -9917,6 +10122,16 @@ def fail_task(task_id, error, exit_code=-1, error_code: str = ""):
         maybe_handle_blocked_failure(task_id, task, error, exit_code)
     except Exception as _boe:
         log.warning(f"fail_task: blocked observability failed task={task_id}: {_boe}")
+    # Issue #6139：失败终态自动 IM 通知（error kind）。放在所有重试阶梯/换实例判定之后
+    # ——只有真正走到判死（含 dead-letter）才发，一次网络抖动不会给用户发三张卡。
+    try:
+        _tf = _notify_terminal_failure(task_id, _ft, error, exit_code, error_code,
+                                       _terminal_status)
+        if _tf.get("notified"):
+            log.info(f"fail_task: terminal failure notified task={task_id} "
+                     f"reason={_tf.get('reason')}")
+    except Exception as _tne:
+        log.warning(f"fail_task: terminal failure notify failed task={task_id}: {_tne}")
 
 
 # ===== 回报异步化（M2，见 concurrency-design.md §2.4）=====
