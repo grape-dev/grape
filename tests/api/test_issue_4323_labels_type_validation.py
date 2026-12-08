@@ -203,8 +203,9 @@ def test_issues_update_labels_empty_array_omitted_from_payload(gitcode_calls, _c
     assert "labels" not in gitcode_calls[-1]["body"]
 
 
-def test_gitcode_pulls_update_labels_string_still_accepted(gitcode_calls, _client):
-    """pulls update 的 labels 不在本 Issue 范围——#581 str|list 存量行为保持。"""
+def test_gitcode_pulls_update_labels_denied_before_upstream(gitcode_calls, _client):
+    """#6383 起 labels 划出会话写面：#581 的 pulls str|list 透传不再对会话 token 开放。"""
     r = _client.patch(f"/api/git-repo/{OWNER}/{REPO}/pulls/9", json={"labels": "bug,P1"})
-    assert r.status_code == 200
-    assert gitcode_calls[-1]["body"]["labels"] == "bug,P1"
+    assert r.status_code == 403
+    assert r.json()["detail"]["error_code"] == "session_token_scope_denied"
+    assert gitcode_calls == []

@@ -149,13 +149,6 @@ class TestSessionTokenAllowMatrix:
         assert r.status_code == 200, r.text
         assert captured and captured[-1]["title"] == "fix: #6383 更正标题"
 
-    def test_labels_stay_writable_with_title(self, monkeypatch, tmp_path):
-        """runbook 的「建 PR 后补 body + labels」是同一次 tk_ 调用，收回会复现 403。"""
-        r, captured = _patch(monkeypatch, tmp_path,
-                             {"title": "fix: #6383 标题", "labels": "auto-pr"})
-        assert r.status_code == 200, r.text
-        assert captured[-1]["labels"] == "auto-pr"
-
     def test_ownership_by_head_branch_when_no_issue_link(self, monkeypatch, tmp_path):
         """平台未写关联 Issue、台账也无来源任务：head 分支是本任务分支即认作本任务 PR。"""
         r, captured = _patch(monkeypatch, tmp_path, {"body": "正文更正（无 Issue 主语）"},
@@ -186,6 +179,17 @@ class TestSessionTokenDenyMatrix:
         assert detail["required_credential"] == "user_level"
         assert captured == []
 
+    def test_labels_denied_even_with_title(self, monkeypatch, tmp_path):
+        """Spec v2 把 labels 划出会话写面（仍属用户级）：与 title 同发仍 403，零上游写。"""
+        r, captured = _patch(monkeypatch, tmp_path,
+                             {"title": "fix: #6383 标题", "labels": "auto-pr"})
+        assert r.status_code == 403, r.text
+        detail = r.json()["detail"]
+        assert detail["error_code"] == _DENIED_CODE
+        assert "labels" in detail["message"]
+        assert detail["required_credential"] == "user_level"
+        assert captured == []
+
     def test_foreign_origin_task_denied(self, monkeypatch, tmp_path):
         """PR 无关联 Issue、台账来源是别的任务 → 非本任务 PR，403 且零上游写。"""
         r, captured = _patch(monkeypatch, tmp_path, {"body": "正文更正"},
@@ -200,6 +204,20 @@ class TestSessionTokenDenyMatrix:
         """三信号皆无（无关联 Issue / 无台账来源 / 分支不是本任务）→ 403。"""
         r, captured = _patch(monkeypatch, tmp_path, {"title": "改外部 PR"},
                              pr_detail={"number": 1, "issues": [], "body": "",
+                                        "head": {"ref": "main"}})
+        assert r.status_code == 403, r.text
+        assert r.json()["detail"]["error_code"] == _DENIED_CODE
+        assert captured == []
+
+    def test_body_mention_without_explicit_link_denied(self, monkeypatch, tmp_path):
+        """正文提及本任务、但无显式 issues 关联且无归属信号 → 403，零上游写。
+
+        归属只认显式关联 / 台账来源 / 任务分支三信号；正文 `#N` 是弱信号，不得据此
+        把外部 PR 认作本任务 PR（否则等于放开非本任务 PR 的写权限）。
+        """
+        r, captured = _patch(monkeypatch, tmp_path, {"title": "hijack foreign PR"},
+                             pr_detail={"number": 1, "issues": [],
+                                        "body": "顺手改一下 #6383 的标题",
                                         "head": {"ref": "main"}})
         assert r.status_code == 403, r.text
         assert r.json()["detail"]["error_code"] == _DENIED_CODE

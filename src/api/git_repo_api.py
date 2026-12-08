@@ -63,7 +63,7 @@ _TAKEOVER_ALLOWED_MUTATIONS = (
     # 干活动作：建 PR / 评论。动作级 scope 决定 agent 是否有这一步。
     ("POST", re.compile(r"/pulls$"), PR_CREATE),
     # Issue #6025：PR 元数据受限更新。动作级 scope 只登记「该端点可写」，端点内
-    # 再按字段白名单（body/title/labels）收口，含 state 等敏感字段仍 403 结构化拒绝。
+    # 再按字段白名单（body/title）收口，含 state 等敏感字段仍 403 结构化拒绝。
     ("PATCH", re.compile(r"/pulls/[^/]+$"), PR_UPDATE),
     ("POST", re.compile(r"/pulls/[^/]+/comments$"), PR_COMMENT),
     ("PATCH", re.compile(r"/pulls/[^/]+/comments/[^/]+$"), PR_COMMENT),
@@ -124,7 +124,7 @@ def _deny_takeover_mutations(request: Request,
     架构评审：权限规则挂在能力位，不按 token 类型散判。
     - USER_SCOPE（人）：放行，由各端点自己做用户级凭据校验；
     - tk_ / tko_ / 未知类型：只允许建 PR + 评论 + 建 Issue + 关单 + 改本任务 Issue 元数据，
-      merge/patch state/delete/clean 一律拒绝；tk_ 额外可改 PR 元数据（body/title/labels），
+      merge/patch state/delete/clean 一律拒绝；tk_ 额外可改 PR 元数据（body/title），
       state 仍由端点内字段白名单拒绝（Issue #6025）；
     - 未知类型因没有 USER_SCOPE 自动 fail-closed，不需要新增 if。
     """
@@ -166,11 +166,11 @@ def _deny_takeover_mutations(request: Request,
         # Issue #6025：403 不只给裸报错，带「所需凭据级别 + 可执行下一步」，便于 agent 收敛。
         "reason": SESSION_TOKEN_SCOPE_DENIED,
         "required_credential": "user_level",
-        "next_step": ("改 PR body/title/labels 请用 `grape git-repo pulls update`（会话 token 已支持，"
+        "next_step": ("改 PR body/title 请用 `grape git-repo pulls update`（会话 token 已支持，"
                       "限本任务 PR）；关闭/重开 PR、合入、删评论、清 artifacts、建仓库标签"
                       "改由维护者用用户级凭据执行。"),
         "message": ("会话 token 只能建 PR/评论/Issue、关本任务 Issue、改本任务 Issue 元数据、"
-                    "改本任务 PR 的 title/body/labels；"
+                    "改本任务 PR 的 title/body；"
                     "merge、patch state、删评论、清 artifacts、建仓库标签需用户级凭据"),
     })
 
@@ -1114,7 +1114,7 @@ def _agent_issue_state_denied(number) -> HTTPException:
 # 会话 token 在 `pulls update` 通道的字段面（Issue #6383）：可写面与用户级字段面各成一份
 # 集合，端点裁决、契约 description 与 `x-session-token-write-fields` 扩展都从这里派生——
 # help 由契约渲染，契约若另写一份字面量，就会再次出现「文档允许、运行 403」。
-_AGENT_PR_UPDATABLE_FIELDS: Final[frozenset] = frozenset({"title", "body", "labels"})
+_AGENT_PR_UPDATABLE_FIELDS: Final[frozenset] = frozenset({"title", "body"})
 _AGENT_PR_USER_ONLY_FIELDS: Final[frozenset] = frozenset({"state", "allow_cross_issue"})
 
 
@@ -1210,7 +1210,7 @@ def _agent_pull_foreign_denial(user: dict, provider: str, owner: str, repo: str,
     _task = resolve_session_task_issue(user)
     if not _task:
         return None
-    if _task in _pr_linked_issue_nums(pr_detail):
+    if _task in _pr_explicit_issue_nums(pr_detail):
         return None
     _head = pr_detail.get("head") if isinstance(pr_detail, dict) else None
     if str((_head or {}).get("ref") or "").strip() == f"feat/issue-{_task}":
@@ -1242,6 +1242,19 @@ def _agent_self_merge_denied(number) -> HTTPException:
         f"PR #{number} 由当前任务创建，同一任务不得合并自己产出的 PR（禁止自审自合）。"
         f"合并应由链上的独立棒位（qa/sre）或维护者执行。",
         degradation="把合并动作交给独立棒位或维护者；本任务继续做实现/修复。")
+
+
+def _pr_explicit_issue_nums(pr_detail) -> list[int]:
+    """PR 显式关联的 Issue 号（只读 `issues`，不从正文回退）。
+
+    归属判定用它而非 `_pr_linked_issue_nums`：正文 `#N` 是弱信号，采信会把
+    「正文提及但无显式关联」的外部 PR 认作本任务，等于放开非本任务 PR 的写权限。
+    """
+    _linked = pr_detail.get("issues") if isinstance(pr_detail, dict) else None
+    if not isinstance(_linked, list):
+        return []
+    return [it["number"] for it in _linked
+            if isinstance(it, dict) and isinstance(it.get("number"), int) and it["number"] > 0]
 
 
 def _pr_linked_issue_nums(pr_detail) -> list[int]:

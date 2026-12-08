@@ -232,8 +232,12 @@ def test_update_issue_with_labels_success_keeps_labels_payload(monkeypatch):
 
 # ---------- ⑤ PR 标签写（GitCode/Gitee/GitLab 的 PATCH /pulls/{n} body）----------
 
-def test_update_pull_with_labels_403_gitcode_channel_requires_repo_write_permission(monkeypatch):
-    """PR 标签写走 PATCH /pulls/{n} body（pr_labels_via_issues=False）→ 与 Issue 标签同口径归因。"""
+def test_update_pull_with_labels_denied_before_upstream(monkeypatch):
+    """#6383 起 labels 划出会话写面：PR 标签 PATCH 到上游前即 403，零上游写。
+
+    #4992 的上游 403 二分只适用于已到上游的失败；会话 token 已无 PR 标签写权限，
+    故此处断言前置拒绝码而非上游归因码。
+    """
     calls = _wire_failure(monkeypatch, _DENIED_TEXT)
     monkeypatch.setattr(gra, "_pr_labels_via_issues", lambda p: False)
     with pytest.raises(HTTPException) as ei:
@@ -241,26 +245,15 @@ def test_update_pull_with_labels_403_gitcode_channel_requires_repo_write_permiss
                         user=_USER, p=_P)
     exc = ei.value
     assert exc.status_code == 403
-    assert exc.detail["error_code"] == "REPO_WRITE_PERMISSION_REQUIRED"
-    assert _DENIED_TEXT in exc.detail["message"], "上游 message 仍是主体（不替换）"
-    assert "维护者" in exc.detail["message"], "需附可行动提示"
-    pulls = [c for c in _patches(calls) if c["url"].split("?")[0].rstrip("/").endswith("/pulls/77")]
-    assert pulls and pulls[0]["body"].get("labels") == "bug", "GitCode 通道 labels 进 PATCH /pulls"
-
-
-def test_update_pull_with_labels_403_apig_is_credential_type_unsupported(monkeypatch):
-    calls = _wire_failure(monkeypatch, _APIG_TEXT)
-    monkeypatch.setattr(gra, "_pr_labels_via_issues", lambda p: False)
-    with pytest.raises(HTTPException) as ei:
-        gra.update_pull("grape-dev", "grape", 77, gra.PRUpdateBody(labels="bug"),
-                        user=_USER, p=_P)
-    assert ei.value.detail["error_code"] == "CREDENTIAL_TYPE_UNSUPPORTED"
+    assert exc.detail["error_code"] == "session_token_scope_denied"
+    assert exc.detail["required_credential"] == "user_level"
+    assert _patches(calls) == [], "会话 token 无 PR 标签写权限，不得发起上游 PATCH"
 
 
 def test_update_pull_state_only_403_keeps_token_permission_insufficient(monkeypatch):
     """非 labels 的 PR PATCH（state/title/body）403 不参与二分（#4351 契约）。
 
-    #6025 之后：会话 token 改 PR 只放行 body/title/labels，state 在到达上游前即被
+    #6025 之后：会话 token 改 PR 只放行 body/title（labels 由 #6383 收回），state 在到达上游前即被
     结构化拒绝（#6383 起统一为 session_token_scope_denied）；#4351 的二分只适用于已到上游的 403。
     """
     _wire_failure(monkeypatch, _DENIED_TEXT)

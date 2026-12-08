@@ -31,7 +31,7 @@
 
 ## 验收标准
 
-- [x] 会话 token 仅改 body/title/labels 时受限通道放行。
+- [x] 会话 token 仅改 body/title/labels 时受限通道放行。（#6383 按权威 Spec v2 收回 labels，仅 title/body）
 - [x] 含 `state` 时 403 且 detail 带 `reason=session_token_scope_denied`（#6383 归一后）、
       `required_credential=user_level`、`next_step`。
 - [x] 接管 token（tko_）对 `PATCH /pulls/{n}` 仍 403。

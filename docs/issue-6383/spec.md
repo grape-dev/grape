@@ -11,7 +11,7 @@
 一旦猜错就撞 403/409，把「改 PR 描述」这类本可自助的动作推给人工。
 
 #6025 已把 tk_ 的 `pulls update` 受限写通道（`title`/`body`/`labels` + 本链 PR 绑定）落地，
-本 Issue 收口它遗留的口径问题：
+本 Issue 收口它遗留的口径问题（并按本 Issue 权威 Spec v2 把 `labels` 收回用户级）：
 
 1. 契约/help 没有声明 tk_ 的可写字段面，与被端点裁决的字段表（`_AGENT_PR_UPDATABLE_FIELDS`）
    是两份事实——正是「文档允许、运行拒绝」的成因；
@@ -39,7 +39,7 @@
 | 决策 | 选择 | 理由 |
 |------|------|------|
 | 字段面事实源 | `_AGENT_PR_UPDATABLE_FIELDS` 一处；契约 description 与 `x-session-token-write-fields` 扩展由它生成 | help 从契约渲染，契约从字段表生成 → 两处不再各写一份 |
-| `labels` 是否随 `title`/`body` 放开 | 放开（沿用 #6025 已发布口径） | coding runbook 的「建 PR 后补 body + `labels: auto-pr`」是同一次 tk_ 调用；收回会立刻复现本 Issue 的 403 |
+| `labels` 是否随 `title`/`body` 放开 | 不放开（遵 Spec v2 Out of Scope，仍属用户级） | #6025 曾把 labels 列入会话写面，但本 Issue 的权威 Spec v2 明确「仅 title/body」，越界即 403 |
 | `allow_cross_issue` | 会话通道显式 403 | 它是同仓跨单的显式旁路，保留等于把「仅本任务 PR」的边界交给调用方自证 |
 | PR 归属判定 | 关联 Issue 含本任务 Issue **或** 台账 `origin_task == 本会话` **或** head 分支 = `feat/issue-{n}` | 三种信号任一是「本任务 PR」；只用关联 Issue 会漏掉未写关联的 PR，只用台账会漏掉建 PR 入账失败 |
 | 无法确定任务 Issue 时 | 跳过归属判定（fail-open，与 #2225 一致） | 无 Issue 上下文的会话（chat 等）本就无的放矢，不因缺上下文阻断 |
@@ -55,10 +55,10 @@
 
 ## 验收标准
 
-- [ ] 本任务 PR：tk_ `{"body": ...}` / `{"title": ...}` PATCH 成功，字段逐字节透传。
-- [ ] 非本任务 PR（关联他号 / 台账来源他任务 / 无归属信号）：tk_ 403，零上游写。
-- [ ] `state`、`allow_cross_issue`、白名单外字段：tk_ 403，`error_code = session_token_scope_denied`。
-- [ ] 403 带 `required_credential=user_level` 与可执行 `next_step`。
-- [ ] `pulls update` 契约 description 与 `x-session-token-write-fields` 由字段表派生，用例断言与运行时字段表一致。
-- [ ] tko_ 仍不能 PATCH PR；用户级凭据（JWT/API key）改 `state` 不受影响。
-- [ ] `tests/api`、`tests/runtime` 相关用例通过。
+- [x] 本任务 PR：tk_ `{"body": ...}` / `{"title": ...}` PATCH 成功，字段逐字节透传。
+- [x] 非本任务 PR（关联他号 / 台账来源他任务 / 无归属信号）：tk_ 403，零上游写。
+- [x] `state`、`allow_cross_issue`、白名单外字段：tk_ 403，`error_code = session_token_scope_denied`。
+- [x] 403 带 `required_credential=user_level` 与可执行 `next_step`。
+- [x] `pulls update` 契约 description 与 `x-session-token-write-fields` 由字段表派生，用例断言与运行时字段表一致。
+- [x] tko_ 仍不能 PATCH PR；用户级凭据（JWT/API key）改 `state` 不受影响。
+- [x] `tests/api`、`tests/runtime` 相关用例通过。
