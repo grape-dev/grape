@@ -27,12 +27,12 @@
 | 受限通道粒度 | 动作级 scope + 端点内字段白名单 | 不扩大敏感字段攻击面 |
 | 新动作 scope | `pr:update`（仅 SESSION_TOKEN 登记） | 与 #5460 `issue:write` 同模型；tko_ 不登记 |
 | 敏感字段判定 | `state` 非空即 403 | 关闭/重开属治理动作，仍走用户级凭据 |
-| 403 形状 | `error_code=session_token_scope_limited` + `reason`/`required_credential`/`next_step` | 可执行、向后兼容 |
+| 403 形状 | `error_code=session_token_scope_limited`（#6383 起统一为 `session_token_scope_denied`）+ `reason`/`required_credential`/`next_step` | 可执行、向后兼容 |
 
 ## 验收标准
 
 - [x] 会话 token 仅改 body/title/labels 时受限通道放行。
-- [x] 含 `state` 时 403 且 detail 带 `reason=session_token_scope_limited`、
+- [x] 含 `state` 时 403 且 detail 带 `reason=session_token_scope_denied`（#6383 归一后）、
       `required_credential=user_level`、`next_step`。
 - [x] 接管 token（tko_）对 `PATCH /pulls/{n}` 仍 403。
 - [x] 未登记的治理写 403 也带 `required_credential`/`next_step`。

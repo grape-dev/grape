@@ -267,8 +267,8 @@ class TestSessionTokenPullStateDenied:
             app.dependency_overrides.clear()
         assert r.status_code == 403, r.text
         detail = r.json()["detail"]
-        assert detail["error_code"] == "session_token_scope_limited"
-        assert detail["reason"] == "session_token_scope_limited"
+        assert detail["error_code"] == "session_token_scope_denied"
+        assert detail["reason"] == "session_token_scope_denied"
         assert detail["required_credential"] == "user_level"
         assert detail["next_step"]
 
