@@ -2015,7 +2015,7 @@ def check_default_admin_password_policy() -> str:
     except Exception:
         return ""
     _allowed = os.environ.get(_ALLOW_DEFAULT_ADMIN_PASSWORD_ENV, "").strip().lower() in ("1", "true", "yes", "on")
-    from src.auth.security_config import is_production
+    from src.kernel.security_config import is_production
     if _allowed:
         log.warning(
             f"[SECURITY] 管理员仍在使用默认口令 '{_DEFAULT_ADMIN_PASSWORD}'，"

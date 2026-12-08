@@ -1,6 +1,6 @@
 ---
 name: qa
-version: 1.0.0
+version: 1.0.1
 description: |
   PR 全生命周期审查 + 工作流质量审查（Agent Work Loop 五维模型）。pr 技能的平替与增强：
   在代码审查基础上，增加对仓库 AI 编码工作流（AGENTS.md、spec、技能、Hook、CI 门禁、经验沉淀）的证据化审查，

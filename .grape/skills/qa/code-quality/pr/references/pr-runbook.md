@@ -90,6 +90,20 @@ grape git-repo pulls files --owner "$REPO_OWNER" --repo "$REPO_NAME" --number "$
 > - **分支 B（通过 + 已合并）**：无 Critical/Required 且当前事件为 `pull_request_merged`（PR 合并验证）→ **A2A 交办 `sre` 部署**——不得以「无问题」为理由省略
 > - **分支 C（通过 + 未合并）**：无问题但 PR 尚未合并（`a2a_event` 首查场景）→ 不交办（下一轮 `pull_request_merged` 事件再交 sre）
 
+
+> 临时目录：见仓库根 `references/temp-dir-snippet.md`。以下 `"$RUN/..."` 均指该片段的 `$RUN`（每次运行唯一子目录），禁止改回绝对临时路径或固定文件名。
+
+```bash
+TMP="${TASK_TMPDIR:-${SESSION_DIR:-}}"
+[ -n "$TMP" ] || TMP="$(mktemp -d)" || exit 1
+mkdir -p "$TMP" 2>/dev/null || TMP="$(mktemp -d)" || exit 1
+if ! ( : > "$TMP/.grape-write-probe.$$" ) 2>/dev/null; then
+  TMP="$(mktemp -d)" || exit 1
+fi
+rm -f "$TMP/.grape-write-probe.$$" 2>/dev/null
+RUN="$(mktemp -d "$TMP/run.XXXXXX")" || exit 1
+```
+
 ```bash
 # ⚠️ 防重复（分支 A/B 都要）：先查 pipeline，已含目标 agent（coding:a2a_event /
 #   sre:a2a_event status≠failed）则不重复 A2A，只发评论
@@ -101,10 +115,10 @@ grape a2a handoff --json '{"agent":"coding","payload":{"repository":"'"$ACCOUNT/
 # 返回后：将 coding 优化结论合并进最终审查评论
 
 # ── 分支 B：交办 sre（通过 + pull_request_merged；构造 payload 用 @file 避免转义）──
-cat > /tmp/a2a-sre-payload.json << 'EOF'
+cat > "$RUN/a2a-sre-payload.json" << 'EOF'
 {"agent":"sre","payload":{"repository":"'"$ACCOUNT/$REPO_NAME"'","account":"{user}","issue_number":'"$ISSUE_NUMBER"',"pr_number":'"$PR_NUMBER"',"context":"PR #'"$PR_NUMBER"' 已合并，QA 审查通过，交办部署验证"}}
 EOF
-grape a2a handoff --json @/tmp/a2a-sre-payload.json --json-out
+grape a2a handoff --json @"$RUN/a2a-sre-payload.json" --json-out
 
 # A2A 失败 → 重试 ≤3 次 → 仍失败：最终评论说明 + next_step 人工介入
 ```
@@ -121,11 +135,11 @@ grape a2a handoff --json @/tmp/a2a-sre-payload.json --json-out
 #    > 审查已通过，但流水线需要 PR 合并才能继续（合并后将自动触发 SRE 部署验证）。
 #    > 请维护者操作：在 GitCode 页面点击【Merge】合并本 PR。"
 grape git-repo pulls comments create --owner "$REPO_OWNER" --repo "$REPO_NAME" --number "$PR_NUMBER" \
-  --json @/tmp/review-body.json
+  --json @"$RUN/review-body.json"
 # ⚠️ 405（pulls comments create 返回 405 Method Not Allowed——GitCode v5 API 端点方法级拒绝，
 #   open/merged PR 均可触发，与 PR 是否合并无关；不要归因为「PR 已合并」）→ 降级：
 #   grape git-repo issues comments create --owner "$REPO_OWNER" --repo "$REPO_NAME" \
-#     --number "$ISSUE_NUMBER" --json @/tmp/review-body.json（发到关联 Issue，body 注明「PR #$PR_NUMBER 审查评论（PR 评论端点 405，降级发至此）」）
+#     --number "$ISSUE_NUMBER" --json @"$RUN/review-body.json"（发到关联 Issue，body 注明「PR #$PR_NUMBER 审查评论（PR 评论端点 405，降级发至此）」）
 #   PR 无关联 Issue 且 405 → 将结论写入 tasks complete result_text（不丢结论）
 ```
 

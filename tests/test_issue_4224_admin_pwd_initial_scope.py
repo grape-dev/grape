@@ -43,8 +43,8 @@ def _sha256(pwd: str) -> str:
 
 def _admin_snapshot() -> dict:
     """快照 admin 账号与相关 meta（含「账号不存在」情形）。"""
-    from src.session_manager import db, db_lock
-    from src.user.db import get_meta_value
+    from src.kernel.session_manager import db, db_lock
+    from src.domains.mgmt.user.db import get_meta_value
     with db_lock:
         c = db.cursor()
         c.execute("SELECT id, username, password_hash, is_super, token_version "
@@ -59,8 +59,8 @@ def _admin_snapshot() -> dict:
 
 def _admin_restore(snap: dict) -> None:
     """还原 admin 账号与 meta 到快照状态。"""
-    from src.session_manager import db, db_lock
-    from src.user.db import set_meta_value
+    from src.kernel.session_manager import db, db_lock
+    from src.domains.mgmt.user.db import set_meta_value
     with db_lock:
         c = db.cursor()
         if snap["row"]:
@@ -75,8 +75,8 @@ def _admin_restore(snap: dict) -> None:
 
 def _set_admin_state(password: str = DEFAULT_PWD, pwd_initial: str = "1") -> int:
     """写入确定的 admin 账号状态（sha256 旧格式哈希，可直接用于登录）。"""
-    from src.session_manager import db, db_lock
-    from src.user.db import set_meta_value
+    from src.kernel.session_manager import db, db_lock
+    from src.domains.mgmt.user.db import set_meta_value
     with db_lock:
         c = db.cursor()
         c.execute("SELECT id FROM admin_accounts WHERE LOWER(username)=LOWER(?)", (ADMIN_USERNAME,))
@@ -96,7 +96,7 @@ def _set_admin_state(password: str = DEFAULT_PWD, pwd_initial: str = "1") -> int
 
 
 def _admin_id() -> int:
-    from src.session_manager import db, db_lock
+    from src.kernel.session_manager import db, db_lock
     with db_lock:
         c = db.cursor()
         c.execute("SELECT id FROM admin_accounts WHERE LOWER(username)=LOWER(?)", (ADMIN_USERNAME,))
@@ -110,7 +110,7 @@ def admin_state():
     """把 admin 恢复成「默认口令未改密」态，用后还原快照。"""
     snap = _admin_snapshot()
     _set_admin_state(password=DEFAULT_PWD, pwd_initial="1")
-    from src.auth import login_throttle
+    from src.domains.mgmt.auth import login_throttle
     try:
         login_throttle.clear_failures("admin:" + ADMIN_USERNAME, "testclient")
     except Exception:
@@ -138,7 +138,7 @@ def _admin_token(password: str = DEFAULT_PWD, scope: str | None = None,
     from src.api.jwt_utils import create_access_token, ADMIN_SCOPE_PWD_CHANGE
     aid = _admin_id()
     if token_version is None:
-        from src.admin.db import get_admin_token_version
+        from src.domains.mgmt.admin.db import get_admin_token_version
         token_version = get_admin_token_version(aid)
     kwargs = {}
     if scope is not None:
@@ -329,7 +329,7 @@ class TestProductionDefaultPasswordGuard:
         assert default_admin_password_active() is False
 
     def test_production_blocks_when_default_in_use(self, admin_state, monkeypatch):
-        import src.auth.security_config as sc
+        import src.kernel.security_config as sc
         from src.api.db_setup import check_default_admin_password_policy
         monkeypatch.delenv("GRAPE_ALLOW_DEFAULT_ADMIN_PASSWORD", raising=False)
         monkeypatch.setattr(sc, "is_production", lambda: True)
@@ -338,21 +338,21 @@ class TestProductionDefaultPasswordGuard:
         assert "GRAPE_ALLOW_DEFAULT_ADMIN_PASSWORD" in msg
 
     def test_production_explicit_allow(self, admin_state, monkeypatch):
-        import src.auth.security_config as sc
+        import src.kernel.security_config as sc
         from src.api.db_setup import check_default_admin_password_policy
         monkeypatch.setenv("GRAPE_ALLOW_DEFAULT_ADMIN_PASSWORD", "1")
         monkeypatch.setattr(sc, "is_production", lambda: True)
         assert check_default_admin_password_policy() == ""
 
     def test_non_production_does_not_block(self, admin_state, monkeypatch):
-        import src.auth.security_config as sc
+        import src.kernel.security_config as sc
         from src.api.db_setup import check_default_admin_password_policy
         monkeypatch.delenv("GRAPE_ALLOW_DEFAULT_ADMIN_PASSWORD", raising=False)
         monkeypatch.setattr(sc, "is_production", lambda: False)
         assert check_default_admin_password_policy() == ""
 
     def test_production_safe_when_password_changed(self, admin_state, monkeypatch):
-        import src.auth.security_config as sc
+        import src.kernel.security_config as sc
         from src.api.db_setup import check_default_admin_password_policy
         monkeypatch.delenv("GRAPE_ALLOW_DEFAULT_ADMIN_PASSWORD", raising=False)
         monkeypatch.setattr(sc, "is_production", lambda: True)
