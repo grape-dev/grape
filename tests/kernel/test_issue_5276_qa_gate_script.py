@@ -131,6 +131,40 @@ def test_prompt_degrades_explicitly_when_probe_unknown(monkeypatch):
     assert "不得声称门禁通过" in prompt
 
 
+# ---------------------------------------------------------------- #5276 接线
+
+
+def test_prompt_consumes_pre_dispatch_existing_scripts(monkeypatch):
+    """映射/被审 head 探测均未命中时，消费 evt["_qa_gate_scripts_existing"]。
+
+    Issue #5276 复审 Required：``_inject_qa_gate_script_probe`` 写入的预探测
+    清单必须被单一入口消费——否则目标仓仅存 ``scripts/check-all.sh`` 时，
+    prompt 反而按降级段下发不存在的 ``scripts/run-checks.sh``。
+    """
+    evt = _qa_evt()
+    evt["_qa_gate_scripts_existing"] = ["scripts/check-all.sh"]
+    _with_probe(monkeypatch, _probe_entry(False, [], detail="not_found"))
+    prompt = build_devops_agent_prompt(evt, [], "", ["qa"], agent_type="qa")
+    assert "门禁 `bash scripts/check-all.sh` 在该 head 上复跑" in prompt
+    assert "门禁入口探测未命中" not in prompt
+    # 优先级不变：被审 head 门禁探测命中时不受 candidates 影响
+    evt2 = _qa_evt()
+    evt2["_qa_gate_scripts_existing"] = ["scripts/run-checks.sh"]
+    _with_probe(monkeypatch, _probe_entry(True, ["make lint"]))
+    prompt2 = build_devops_agent_prompt(evt2, [], "", ["qa"], agent_type="qa")
+    assert "make lint" in prompt2
+    assert "scripts/run-checks.sh" not in prompt2
+
+
+def test_resolve_existing_scripts_falls_back_to_degradation_when_empty(monkeypatch):
+    """预探测清单为空 → 仍走标准降级（不得把空清单当命中）。"""
+    _with_probe(monkeypatch, _probe_entry(False, [], detail="not_found"))
+    plan = pb._resolve_review_gate_plan(
+        "gitcode:owner/repo", 5276, {}, candidates=[])
+    assert plan["source"] == SOURCE_DEGRADED
+    assert plan["commands"] == []
+
+
 # ---------------------------------------------------------------- 派发前探测
 
 

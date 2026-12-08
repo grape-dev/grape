@@ -492,12 +492,17 @@ def _resolve_review_gate_mapping(repo_key: str, issue_id: str = "") -> list:
         return []
 
 
-def _resolve_review_gate_plan(repo_key: str, pr_number, payload, issue_id: str = ""):
+def _resolve_review_gate_plan(repo_key: str, pr_number, payload, issue_id: str = "",
+                              candidates=None):
     """Issue #5409 门禁判定单一入口——映射优先，否则用被审 head 探测结果。
 
     探测分支复用基线 :func:`repogit.probe_gate_entry`（按被审 head ref 探测、
     校验 Makefile ``lint``/``test`` 目标、缺失则回退组成脚本），不再自带默认
     分支资产探测；未命中时装配标准降级 plan（保留 detail / PR 声明命令）。
+
+    ``candidates`` 为 Issue #5276 派发前预探测结果（evt 的
+    ``_qa_gate_scripts_existing``）：映射与被审 head 探测均未命中时，消费
+    该清单解析真实存在的门禁脚本，不再让预探测结果落空。
     """
     mapped = _review_gate.mapped_gate_plan(
         _resolve_review_gate_mapping(repo_key, issue_id))
@@ -505,6 +510,9 @@ def _resolve_review_gate_plan(repo_key: str, pr_number, payload, issue_id: str =
         return mapped
     entry = _probe_review_gate(repo_key, pr_number, payload)
     plan = _review_gate.plan_from_probe_entry(entry)
+    if plan:
+        return plan
+    plan = _review_gate.plan_from_existing_scripts(candidates)
     if plan:
         return plan
     return _review_gate.degraded_gate_plan(entry)
@@ -1442,7 +1450,8 @@ def build_devops_agent_prompt(evt, history, oc_session_id, skills, feishu_ctx=No
         # 一次 QA prompt 只呈现一套门禁口径，不再叠加 #5321 静态段与旧探测段。
         _gate_plan = _resolve_review_gate_plan(
             _rk or f"{evt.get('source', '')}:{evt.get('repository', '')}",
-            _review_pr, _payload_r, evt.get("issue_id", "") or "")
+            _review_pr, _payload_r, evt.get("issue_id", "") or "",
+            candidates=evt.get("_qa_gate_scripts_existing"))
         parts.append(_review_gate.render_gate_section(_gate_plan))
         parts.append("- 任务 env `GRAPE_REVIEW_HEAD_SHA` / `GRAPE_DELIVERY_SHA` 给出被审 ref"
                      "（来源见 `GRAPE_REVIEW_HEAD_SHA_SOURCE`：`pulls.get:head.sha` 为派发时"

@@ -111,6 +111,24 @@ def plan_from_probe_entry(entry: dict | None) -> dict | None:
     return {"source": SOURCE_PROBE, "commands": commands, "not_observed": []}
 
 
+def plan_from_existing_scripts(existing) -> dict | None:
+    """Issue #5276 接线：消费派发前预探测的现存门禁脚本清单。
+
+    ``event_pipeline._inject_qa_gate_script_probe`` 写入
+    ``evt["_qa_gate_scripts_existing"]``（候选脚本在目标 ref 上实际存在的路径），
+    本函数把该清单归一为统一 plan：映射与被审 head 门禁探测均未命中时，
+    以预探测确认存在的脚本（按 ``bash <script>`` 执行）作为门禁命令，
+    避免该预探测结果落空、降级段反而下发不存在的脚本。空清单/非法输入
+    返回 ``None``，由调用方走标准降级。
+    """
+    if not isinstance(existing, (list, tuple)):
+        return None
+    commands = [f"bash {str(p).strip()}" for p in existing if str(p).strip()]
+    if not commands:
+        return None
+    return {"source": SOURCE_PROBE, "commands": commands, "not_observed": []}
+
+
 def degraded_gate_plan(entry: dict | None = None) -> dict:
     """标准降级 plan：命令置空、显式列出未观察项，并保留探测 detail 与 PR 声明命令。"""
     entry = entry if isinstance(entry, dict) else {}
