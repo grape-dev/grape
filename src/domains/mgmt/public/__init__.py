@@ -5464,6 +5464,28 @@ def session_token_set_expiry(session_key: str, expires_at: int) -> int:
         return int(getattr(cur, "rowcount", 0) or 0)
 
 
+def session_token_set_expiry_by_prefix(prefix: str, expires_at: int) -> int:
+    """把 `session_key` 以 prefix 开头的全部 token 有效期改写（按前缀批量吊销）；返回影响行数。
+
+    Issue #4430：一次性 git 券行落在独立命名空间
+    ``gitcredential:<原会话键>:<随机>``，只按精确 session_key 吊销命中不了。任务终态
+    按 ``gitcredential:<原会话键>:`` 前缀批量作废，券不再在会话结束后继续可用。
+
+    LIKE 通配符必须转义（前缀里的 ``%``/``_``/``!`` 不能当通配），用 `!` 作 ESCAPE
+    字符 —— 不能选反斜杠：SQLite 不解释字符串里的反斜杠转义，`ESCAPE '\\\\'`
+    会被判成两个字符而报错，`!` 在 SQLite/MySQL 语义一致。
+    """
+    pattern = (prefix.replace("!", "!!")
+                     .replace("%", "!%")
+                     .replace("_", "!_")) + "%"
+    with _any_cursor(write=True) as c:
+        cur = c.execute(
+            "UPDATE session_api_tokens SET expires_at=? "
+            "WHERE session_key LIKE ? ESCAPE '!'",
+            (int(expires_at), pattern))
+        return int(getattr(cur, "rowcount", 0) or 0)
+
+
 def session_token_shrink_active(session_key: str, expires_at: int, now: int) -> int:
     """只提前作废仍有效的旧 token（已过期的保持原样，交给 purge）；返回影响行数。"""
     with _any_cursor(write=True) as c:

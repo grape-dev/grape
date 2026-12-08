@@ -19,6 +19,8 @@ from src.domains.mgmt.user.repo_manager import (
 from src.api.deps import get_current_user_or_api_key, get_bot_token, get_user_token, get_user_token_with_refresh, get_user_token_for, get_user_github_token_with_refresh, require_no_session_token, require_org_member
 from src.api.oauth_token import with_oauth_token
 from src.kernel.auth_sdk.auth_token import is_takeover_session
+# 单一来源：TTL 常量与「秒 / expires_at<=now 即过期」语义由 grant 模块定义（Issue #4430 CS4）
+from src.domains.mgmt.git_credential_grant import GIT_CREDENTIAL_TTL as _CREDENTIAL_TTL
 from src.domains.mgmt.auth.audit import log_audit
 from src.domains.mgmt.user.org_db import transfer_managed_repo_to_org
 from src.domains.mgmt.user.db import update_managed_repo_bot_token, update_managed_repo_bot_username, repo_has_bot_credential, resolve_managed_repo_key
@@ -5095,7 +5097,6 @@ def set_default_scene(owner: str, repo: str, body: SetDefaultSceneBody,
 # 导致 gitee/gitlab 仓的 agent 会话一律 403「Git provider 未接入」，换不到 git 凭据）。
 _GITCODE_API_BASE = "https://gitcode.com/api/v5"
 _GITHUB_API_BASE = "https://api.github.com"
-_CREDENTIAL_TTL = 600
 
 
 def _transport_providers() -> frozenset:
@@ -5707,7 +5708,7 @@ def _repo_platform_token(owner: str, repo: str, user: dict, provider: str = "git
 
 
 @router.get("/{owner}/{repo}/git-credential", operation_id="repos_git_credential",
-            summary="Git platform credential for CLI local git (TTL advisory by default; one-shot via git proxy)",
+            summary="Git platform credential for CLI local git (TTL advisory by default; fresh proxy grant per call with one_shot)",
             description="Returns the credential the CLI injects into local git. Two modes, both described truthfully: "
                         "(1) default/direct — the upstream platform token itself; `expires_in` is an advisory client refresh hint "
                         "(600s), the upstream git host does NOT reject the value after expiry, so callers must re-issue before "
@@ -5715,12 +5716,15 @@ def _repo_platform_token(owner: str, repo: str, user: dict, provider: str = "git
                         "(2) one_shot=true — a fresh random `gcred_` grant is issued on every call, valid only at "
                         "/api/git-proxy with a server-enforced TTL and repo binding; requires GRAPE_GIT_PROXY_BASE and the "
                         "caller must push/fetch against the returned clone_url (the upstream platform token is never exposed). "
+                        "`one_shot` means 'fresh grant per call', NOT 'consumed on first use': a single grant stays valid for "
+                        "the same repo for multiple git HTTP requests until its TTL expires (a push alone is info/refs + "
+                        "receive-pack), and the grant is revoked immediately when its session/task reaches a terminal state. "
                         "tko_ takeover always returns GRAPE_GIT_PROXY_BASE + tko_ itself (never the upstream bot PAT). "
                         "Repo-session-only for platform tokens (tk_ worker / tko_ takeover); user API keys are accepted only for "
                         "criteria repos registered in GRAPE_CRITERIA_REPOS (Issue #5980), with stable error_code otherwise.")
 def get_repo_git_credential(owner: str, repo: str, user: dict = Depends(get_current_user_or_api_key),
                             p: str = Depends(_repo_provider),
-                            one_shot: bool = Query(False, description="签发一次性代理券（gcred_）：每次新值 + 代理强制 TTL，需 GRAPE_GIT_PROXY_BASE 且调用方使用返回的 clone_url")):
+                            one_shot: bool = Query(False, description="每次调用签发一枚新的 gcred_ 代理券；单枚券在 TTL 内可复用于同一仓库的多次 git HTTP 请求（不是首次使用即作废），过期/任务终态后由代理拒绝。需 GRAPE_GIT_PROXY_BASE 且调用方使用返回的 clone_url")):
     """返回 CLI 本地执行 git 所需的平台凭据。
 
     gitcode：Basic 用 username=`x-access-token`、password=配置的 gitcode token。
@@ -5773,6 +5777,28 @@ def get_repo_git_credential(owner: str, repo: str, user: dict = Depends(get_curr
             "one_shot": False,
             "ttl_enforced": True,
         }
+
+    # Issue #4430 review：one_shot 的前置判定必须在解析上游 token / bot 探测之前。
+    # 无会话身份、受控判据仓（用户 API Key）、未配置代理的请求，本身就不可能签发
+    # 可被代理强制 TTL 的券；先解析上游 PAT 只会让失效 bot 仓以 401 冒充，
+    # 而这里应直接给出 400/503。判定只读 user/env，与 `_repo_platform_token` 无关。
+    _session_key = str(user.get("session_key") or "").strip()
+    _proxy_base = ""
+    if one_shot is True:
+        if has_capability(user, CRITERIA_REPO_WRITE):
+            raise HTTPException(status_code=400, detail={
+                "code": 400, "error_code": "ONE_SHOT_NOT_APPLICABLE",
+                "message": "受控判据仓通道（用户 API Key）不支持一次性代理券；请使用会话 token"})
+        if not _session_key:
+            raise HTTPException(status_code=400, detail={
+                "code": 400, "error_code": "ONE_SHOT_REQUIRES_SESSION",
+                "message": "一次性代理券需要会话 token（tk_），当前身份无 session_key"})
+        _proxy_base = str(os.environ.get("GRAPE_GIT_PROXY_BASE") or "").strip()
+        if not _proxy_base:
+            raise HTTPException(status_code=503, detail={
+                "code": 503, "error_code": "GIT_PROXY_NOT_CONFIGURED",
+                "message": "一次性券只能由 Git 代理校验 TTL；未配置 GRAPE_GIT_PROXY_BASE，"
+                           "已拒绝签发无法在鉴权层失效的券"})
 
     from src.domains.mgmt import repo_bot_status as _rbs
     # Issue #3589：失效记忆命中时直接拒绝——不返回死凭据，也避免 TokenResolver 误报 502
@@ -5873,23 +5899,11 @@ def get_repo_git_credential(owner: str, repo: str, user: dict = Depends(get_curr
     if one_shot is not True:
         return _resp
 
-    # Issue #4430：一次性代理券。落地条件缺一不可——本仓签发 + 代理在鉴权层校验
-    # TTL/仓库绑定；没有代理地址时无法在鉴权层拒绝，显式失败而不是假装一次性。
-    if _tok_source == "criteria_user":
-        raise HTTPException(status_code=400, detail={
-            "code": 400, "error_code": "ONE_SHOT_NOT_APPLICABLE",
-            "message": "受控判据仓通道（用户 API Key）不支持一次性代理券；请使用会话 token"})
-    _session_key = str(user.get("session_key") or "").strip()
-    if not _session_key:
-        raise HTTPException(status_code=400, detail={
-            "code": 400, "error_code": "ONE_SHOT_REQUIRES_SESSION",
-            "message": "一次性代理券需要会话 token（tk_），当前身份无 session_key"})
-    _proxy_base = str(os.environ.get("GRAPE_GIT_PROXY_BASE") or "").strip()
-    if not _proxy_base:
-        raise HTTPException(status_code=503, detail={
-            "code": 503, "error_code": "GIT_PROXY_NOT_CONFIGURED",
-            "message": "一次性券只能由 Git 代理校验 TTL；未配置 GRAPE_GIT_PROXY_BASE，"
-                       "已拒绝签发无法在鉴权层失效的券"})
+    # Issue #4430：一次性代理券。可签发条件已在上游 token 解析之前判定完毕
+    # （受控判据仓 / 会话身份 / 代理地址），此处只签发 + 拼 clone_url。
+    # 语义如实：每次调用签发**新值**；单枚券在 TTL 内可复用于同一仓库的多个
+    # git HTTP 请求（push 是 info/refs + receive-pack 多次请求，消费一次即废
+    # 会打断正常 push）——不是「用一次即作废」。
     from src.domains.mgmt.git_credential_grant import issue_git_credential as _issue_gc
     from src.domains.runtime import public as _rt_clone
 

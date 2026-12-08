@@ -25,6 +25,12 @@ TAKEOVER_TOKEN_TTL = 3600           # 接管 token 默认 TTL（1h）
 TAKEOVER_TOKEN_MAX_TTL = 4 * 3600   # 续期上限（从首次签发起算，4h）
 TAKEOVER_RENEW_WINDOW = 15 * 60     # 剩余不足该值时允许续期（5min 心跳下滚动续满 1h）
 
+#: 一次性 git 券行的 session_key 命名空间（Issue #4430）。
+#: 签发侧在 mgmt 域（`domains/mgmt/git_credential_grant.py`），本侧负责终态吊销；
+#: kernel 不能 import domains（check-arch R1），故前缀字面量单源放在这里，
+#: 由签发侧反向引用，避免两侧各写一份而漂移。
+GIT_CREDENTIAL_SESSION_PREFIX = "gitcredential:"
+
 # 预留 scopes（方式 B，未来 RBAC 扩展）
 _API_KEY_SCOPES = '["public"]'
 
@@ -225,13 +231,28 @@ def classify_session_token_failure(token: str, task_status: str = "") -> str:
 def revoke_session_token(session_key: str) -> bool:
     """会话结束延迟失效：把 expires_at 缩短到 SESSION_TOKEN_REVOKE_GRACE 秒后过期，
     而非立即 DELETE。agent complete 后仍需调 A2A（token mismatch 根因，seq#5613），
-    宽限期内 verify_session_token 仍通过，过期后由 purge_expired_session_tokens 清理。"""
+    宽限期内 verify_session_token 仍通过，过期后由 purge_expired_session_tokens 清理。
+
+    Issue #4430：一次性 git 券行落在独立命名空间
+    （``gitcredential:<session_key>:<随机>``），按精确 session_key 吊销命中不了；
+    任务终态时同时按前缀把券作废（``expires_at=now``，无宽限）——否则任务结束后
+    券仍可在自身 TTL（≤600s）内触发远端 push，与「失效凭据不得产生远端写入」相悖。
+    """
+    now = _now()
+    ok = False
     try:
-        return _tokens.session_token_set_expiry(
-            session_key, _now() + SESSION_TOKEN_REVOKE_GRACE) > 0
+        ok = _tokens.session_token_set_expiry(
+            session_key, now + SESSION_TOKEN_REVOKE_GRACE) > 0
     except Exception as e:
         log.warning(f"Revoke session token failed: {e}")
-        return False
+    try:
+        _n_grant = _tokens.session_token_set_expiry_by_prefix(
+            f"{GIT_CREDENTIAL_SESSION_PREFIX}{session_key}:", now)
+        if _n_grant:
+            log.debug(f"Revoked {_n_grant} git credential grant(s) for {session_key}")
+    except Exception as e:  # noqa: BLE001 - 券吊销失败不得阻断会话主路径（TTL 兜底）
+        log.warning(f"Revoke git credential grants failed for {session_key}: {e}")
+    return ok
 
 
 def purge_expired_session_tokens() -> int:

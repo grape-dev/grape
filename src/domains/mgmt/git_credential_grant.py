@@ -27,11 +27,16 @@ import hashlib
 import secrets
 import time
 
+from src.kernel.auth_sdk.auth_token import GIT_CREDENTIAL_SESSION_PREFIX
 from src.kernel.config import log
 from src.kernel.ports import tokens as _tokens
 
 GIT_CREDENTIAL_PREFIX = "gcred_"
 GIT_CREDENTIAL_KIND = "git_credential"
+#: 券有效期（**秒**）。数值来源：Issue #4430 的 `expires_in=600` 契约口径。
+#: 边界语义：`inspect_git_credential` 判 ``expires_at <= now`` 即过期
+#: （恰好 600s 视为已过期）；代理在到达上游前拒绝，故是服务端强制的 TTL，
+#: 不是客户端刷新提示。调用方（repos.py）只从本常量取值，不得另写一份。
 GIT_CREDENTIAL_TTL = 600
 
 _MISSING = "missing"
@@ -57,7 +62,9 @@ def issue_git_credential(*, session_key: str, repo_key: str,
         raise ValueError("git credential grant requires repo_key")
     token = GIT_CREDENTIAL_PREFIX + secrets.token_urlsafe(32)
     # 独立命名空间：① 不与会话 token 轮换/续期互相影响；② 行查询不冲突。
-    ns_key = f"gitcredential:{session_key or '-'}:{secrets.token_urlsafe(6)}"
+    # 任务终态吊销按 ``<前缀><原会话键>:`` 批量作废（auth_token.revoke_session_token）。
+    ns_key = (f"{GIT_CREDENTIAL_SESSION_PREFIX}{session_key or '-'}:"
+              f"{secrets.token_urlsafe(6)}")
     _tokens.session_token_insert(
         ns_key, repo_key, agent_type or "worker", user_id or 0,
         _sha256(token), _now() + max(1, int(ttl)), kind=GIT_CREDENTIAL_KIND,

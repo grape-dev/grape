@@ -31,6 +31,7 @@ from src.api.auth_caps import SESSION_TOKEN, TAKEOVER
 from src.domains.mgmt.git_credential_grant import (
     GIT_CREDENTIAL_PREFIX,
     inspect_git_credential,
+    verify_git_credential_for_repo,
 )
 from src.domains.runtime.public import clone_auth_header, clone_url
 from src.kernel.auth_sdk.auth_token import (
@@ -222,17 +223,19 @@ async def _proxy(request: Request, owner: str, repo: str, suffix: str) -> Respon
     # grant 行为准：先用 grant 的仓库键解析 provider/owner/repo，再校验仓库绑定；
     # 过期券在到达上游前就被拒绝，不会产生远端写入。
     if token.startswith(GIT_CREDENTIAL_PREFIX):
+        # 先只读取出 grant 的仓库键，用于把请求路径解析成 (provider, owner, repo)；
+        # 仓库绑定判据只走 verify_git_credential_for_repo 单点实现（与单测同源），
+        # 代理这里不再内联第二套 same_repo_key 判据，避免安全关键判据漂移。
         state = inspect_git_credential(token)
         if state.get("status") != "valid":
             raise _grant_error(state)
         info = state.get("info") or {}
         provider, _owner, _repo = _repo_from_path(owner, repo, {"repo_key": info.get("repo_key")})
         repo_key = to_repo_key(f"{provider}:{_owner}/{_repo}")
-        from src.kernel.repo_key import same_repo_key
-
-        if not same_repo_key(repo_key, str(info.get("repo_key") or "")):
-            raise _grant_error({"status": "repo_mismatch"})
-        user = _grant_user(info)
+        state = verify_git_credential_for_repo(token, repo_key)
+        if state.get("status") != "valid":
+            raise _grant_error(state)
+        user = _grant_user(state.get("info") or info)
     else:
         user = _user_from_token(token)
         provider, _owner, _repo = _repo_from_path(owner, repo, user)
