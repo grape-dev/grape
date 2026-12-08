@@ -1431,6 +1431,9 @@ def merge_event_payload(seq: int, extra: dict) -> bool:
 # 首个事件照常派发，后到事件落 status='skipped' 留痕（summary 带源评论
 # id / 原事件 seq），并写 event_skipped(duplicate_comment_content)。
 COMMENT_DEDUP_DEFAULT_WINDOW_SECONDS = 1.0
+# 注：与 failure_phrasing._env_int / review_materials._clip_env_int 为同口径三副本
+# （本处多一层显式告警）；仓库约定为每文件本地小 helper，跨文件抽公共件收益小，
+# 故不复用、保持本地。
 def _env_int(name: str, default: int) -> int:
     """可选整数环境变量：缺省/非法返回默认值并显式告警（不静默吞）。"""
     raw = (os.environ.get(name) or "").strip()

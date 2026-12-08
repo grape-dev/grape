@@ -100,6 +100,9 @@ _ISSUE_WORKSPACE_RE = re.compile(r"[/\\]issues[/\\][^/\\]+[/\\][^/\\]+[/\\]")
 _WORKSPACES_RE = re.compile(r"[/\\]workspaces[/\\]")
 
 
+# 注：与 review_materials._clip_env_int / event_store._env_int 为同口径三副本；
+# 仓库既有约定是每文件本地小 helper（全库 ~20 处同形），跨文件抽公共件收益小
+# 且会新增横切 import，故不复用、保持本地。
 def _env_int(name: str, default: int) -> int:
     """惰性读取 env，避免导入期 int() 非数字崩溃（与 review_materials 同口径）。"""
     try:

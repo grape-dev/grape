@@ -341,14 +341,25 @@ class _Conn:
         return self._row
 
 
+def _fake_read_cursor(row):
+    """runtime 域读连接伪桩（归域后 _audit 走 _dbreg.read_cursor_for）。"""
+    import contextlib
+
+    @contextlib.contextmanager
+    def _rc(_domain):
+        yield _Conn(row)
+
+    return _rc
+
+
 class TestEnvAuditEndpoint:
 
     def _patch_runtime(self, monkeypatch, rt, env):
         import src.api.session_store as store
 
         row = (REPO_KEY, "5456", "coding", json.dumps(env))
-        monkeypatch.setattr(rt, "db", _Conn(row), raising=True)
-        monkeypatch.setattr(rt, "db_lock", threading.RLock(), raising=True)
+        monkeypatch.setattr(rt._dbreg, "read_cursor_for",
+                            _fake_read_cursor(row), raising=True)
         monkeypatch.setattr(rt, "ensure_task_access", lambda *a, **k: None, raising=True)
         # 场景任务默认无 autopilot 关联，隔离 DB 探测；关联场景用例再覆盖。
         monkeypatch.setattr(rt, "_load_autopilot_custom_fields",
@@ -473,8 +484,8 @@ class TestEnvAuditEndpoint:
 
         env = {"SCAN_BRANCH": "main", "GITCODE_REPORTS_TOKEN": "super-secret"}
         row = (REPO_KEY, "", "issue", json.dumps(env))
-        monkeypatch.setattr(rt, "db", _Conn(row), raising=True)
-        monkeypatch.setattr(rt, "db_lock", threading.RLock(), raising=True)
+        monkeypatch.setattr(rt._dbreg, "read_cursor_for",
+                            _fake_read_cursor(row), raising=True)
         monkeypatch.setattr(rt, "ensure_task_access", lambda *a, **k: None, raising=True)
         monkeypatch.setattr(store, "resolve_scene_id", lambda *a, **k: "", raising=True)
         monkeypatch.setattr(rt, "_load_autopilot_custom_fields", lambda _tid, _iid="": ([
@@ -615,8 +626,8 @@ class TestAutopilotProvenance:
 
         env = {"GITCODE_REPORTS_TOKEN": "super-secret"}
         row = (REPO_KEY, "autopilot-a", "issue", json.dumps(env))
-        monkeypatch.setattr(rt, "db", _Conn(row), raising=True)
-        monkeypatch.setattr(rt, "db_lock", threading.RLock(), raising=True)
+        monkeypatch.setattr(rt._dbreg, "read_cursor_for",
+                            _fake_read_cursor(row), raising=True)
         monkeypatch.setattr(rt, "ensure_task_access", lambda *a, **k: None, raising=True)
         # 默认场景回退若被调用会返回非空 scene_fields：必须被 autopilot 来源短路。
         def _fail_resolve(*_a, **_k):
@@ -643,8 +654,8 @@ class TestAutopilotProvenance:
 
         env = {"EXPECTED_TOKEN": "x"}
         row = (REPO_KEY, "autopilot-a", "issue", json.dumps(env))
-        monkeypatch.setattr(rt, "db", _Conn(row), raising=True)
-        monkeypatch.setattr(rt, "db_lock", threading.RLock(), raising=True)
+        monkeypatch.setattr(rt._dbreg, "read_cursor_for",
+                            _fake_read_cursor(row), raising=True)
         monkeypatch.setattr(rt, "ensure_task_access", lambda *a, **k: None, raising=True)
 
         def _boom(_tid):

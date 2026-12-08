@@ -24,6 +24,9 @@ from typing import Any, Callable, Mapping, Sequence
 # （见 docs/issue-5416/pending-values.md）。
 
 
+# 注：与 failure_phrasing._env_int / event_store._env_int 为同口径三副本；
+# 仓库既有约定是每文件本地小 helper（全库 ~20 处同形），跨文件抽公共件收益小
+# 且会新增横切 import，故不复用、保持本地。
 def _clip_env_int(name: str, default: int) -> int:
     try:
         return max(1, int(os.environ.get(name, str(default))))

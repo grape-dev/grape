@@ -3613,8 +3613,17 @@ def _cancel_issue_tasks(repo_key: str, issue_id: str) -> int:
     return cancelled
 
 
+# 会话类数值 env 兜底读取：非法值（非数字/空串）回退默认值，避免导入期
+# ValueError 炸进程（与 _env_int 家族同口径）。
+def _conv_env_float(name: str, default: float) -> float:
+    try:
+        return float(os.environ.get(name, str(default)))
+    except ValueError:
+        return default
+
+
 # Fix 2：直接执行的无输出超时（每次收到事件重置计时；超过则判定疑似挂起）
-_CONV_NO_OUTPUT_TIMEOUT = float(os.environ.get("CONVERSATION_NO_OUTPUT_TIMEOUT", "300"))
+_CONV_NO_OUTPUT_TIMEOUT = _conv_env_float("CONVERSATION_NO_OUTPUT_TIMEOUT", 300.0)
 
 
 class _ConvStuck(Exception):
@@ -4002,10 +4011,10 @@ _conv_queues: dict = {}
 #     实测来收敛>
 # 均有 env override（CONVERSATION_*），测量到位后收敛最终值
 # （登记于 docs/issue-5416/pending-values.md 代登记节，归属 Issue #5429）。
-_CONV_DB_RUNNING_STALE_SEC = float(os.environ.get("CONVERSATION_DB_RUNNING_STALE_SEC", "600"))
+_CONV_DB_RUNNING_STALE_SEC = _conv_env_float("CONVERSATION_DB_RUNNING_STALE_SEC", 600.0)
 # SSE 空闲心跳间隔与流总超时（秒）
-_CONV_HEARTBEAT_INTERVAL_SEC = float(os.environ.get("CONVERSATION_HEARTBEAT_INTERVAL_SEC", "12"))
-_CONV_STREAM_TIMEOUT_SEC = float(os.environ.get("CONVERSATION_STREAM_TIMEOUT_SEC", "300"))
+_CONV_HEARTBEAT_INTERVAL_SEC = _conv_env_float("CONVERSATION_HEARTBEAT_INTERVAL_SEC", 12.0)
+_CONV_STREAM_TIMEOUT_SEC = _conv_env_float("CONVERSATION_STREAM_TIMEOUT_SEC", 300.0)
 
 # 清理过期任务（>30 分钟）
 def _cleanup_conv_tasks():

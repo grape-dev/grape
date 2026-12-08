@@ -2503,6 +2503,8 @@ def _audit_task_custom_fields(task_id: str, requested, credential_id: int) -> di
     `requested` 为 None 时审计当前来源下全部已配置字段（仅用于服务端失败诊断，
     不对外暴露字段全集）。
     """
+    # Issue #5456 归域：与 _load_autopilot_custom_fields 同 owner 域口径，
+    # 读 agent_tasks 走 runtime 域连接（scan_pgconn 棘轮项）。
     with _dbreg.read_cursor_for("runtime") as c:
         row = c.execute(
             "SELECT repo_key, issue_id, agent_type, env_extra FROM agent_tasks WHERE id=?",
