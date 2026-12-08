@@ -13,6 +13,7 @@
 <link rel="stylesheet" href="/static-vue/assets/viewcss/all-views.css?v=187">
 <link rel="stylesheet" href="/static-vue/assets/css/auth.css?v=1">
 <link rel="stylesheet" href="/static-vue/vendor/select2.min.css?v=1">
+<script>
 // Early theme application — prevents flash of unstyled content (FOUC).
 // Reads localStorage 'grapeTheme' before DOM renders. Default: Liquid Glass (apple).
 (function(){var t=localStorage.getItem('grapeTheme');if(t!=='apple'){t='apple';localStorage.setItem('grapeTheme','apple');}document.documentElement.setAttribute('data-theme','apple');var m=localStorage.getItem('grapeThemeMode')||'light';if(m){document.documentElement.setAttribute('data-theme-mode',m);}})();
@@ -216,6 +217,7 @@ html.i18n-loading [data-i18n-placeholder]::placeholder{color:transparent}
 <div class="loading" data-i18n="app.loading">加载中...</div>
 </div>
 </div>
+<script>
 // i18n.js is loaded with defer in <head> — it auto-inits.
 // Here we only update language switch labels after DOMContentLoaded.
 /* 启动看门狗：30 秒仍未渲染出视图 → 只提示 + 给「重试」按钮，不自动重载。
