@@ -81,7 +81,16 @@
     "account": "账户",
     "access_key": "Access Key",
     "secret_key": "Secret Key",
-    "bot_token": "Bot Token"
+    "bot_token": "Bot Token",
+    "save_and_verify": "保存并验证",
+    "verify_in_progress": "正在验证…",
+    "verify_ok": "已通过上游验证（登录账号 {{login}}），保存已生效",
+    "health_ok": "仓库凭据有效",
+    "health_soon": "仓库凭据即将过期（剩 {{days}} 天），请尽快轮换",
+    "health_expired": "仓库凭据已失效：请在下方更新并保存（保存即验证）",
+    "health_unknown": "仓库凭据到期时间无法解析，请确认后重新保存",
+    "health_none": "仓库凭据已配置（平台未提供到期信息）",
+    "health_missing": "该仓库尚未配置仓库凭据"
   },
   "host": {
     "title": "托管仓库",

@@ -81,7 +81,16 @@
     "account": "Account",
     "access_key": "Access Key",
     "secret_key": "Secret Key",
-    "bot_token": "Bot Token"
+    "bot_token": "Bot Token",
+    "save_and_verify": "Save & verify",
+    "verify_in_progress": "Verifying…",
+    "verify_ok": "Verified upstream (account {{login}}); credentials saved",
+    "health_ok": "Repository credential valid",
+    "health_soon": "Repository credential expires in {{days}} days — rotate soon",
+    "health_expired": "Repository credential expired: update and save below (save = verify)",
+    "health_unknown": "Repository credential expiry is unparsable; re-save after checking",
+    "health_none": "Repository credential configured (platform reports no expiry)",
+    "health_missing": "No repository credential configured for this repo"
   },
   "host": {
     "title": "Hosted Repositories",
