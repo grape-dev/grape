@@ -577,6 +577,48 @@ def _probe_evidence_streak(runtime_id: int) -> int:
         return 0
 
 
+def _stall_stats(runtime_id: int) -> dict:
+    """Issue #5222：无进展（NO_PROGRESS_*）任务的「有效进展」维度（观测字段）。
+
+    健康分只透出、不参与计分：`health_score` / `is_healthy` 是派发过滤的依据，判死口径
+    变更会直接影响调度，风险面远超本单范围。这里把「近窗口内被无进展判据命中的任务数」
+    与健康分同源窗口一起透出，运维可在同一视图里看到引擎的「有效进展」健康度：
+
+    - `stall_requeues_recent`：窗口内出现过 `NO_PROGRESS_REQUEUE` 的任务数（重派过）；
+    - `stall_finalized_recent`：窗口内被 `NO_PROGRESS_FAILED` / `NO_PROGRESS_EXHAUSTED`
+      收口的任务数（重派耗尽后判死）。
+
+    异常/旧库缺列 → 全 0（fail-open，不阻断健康分主链路）。
+    """
+    out = {"stall_requeues_recent": 0, "stall_finalized_recent": 0}
+    try:
+        from src.domains.runtime.engine.transient_retry import parse_task_errors
+        window = _to_sql_utc(_effective_window_start(runtime_id))
+        with lock_owner(f"health:stall:{runtime_id}"):
+            with _snapshot_read_lock():
+                c = _db().cursor()
+                # CS4-15：不在 SQL 里做 `LIKE '%NO_PROGRESS%'` 前导通配（索引失效，
+                # 全窗口全表形态扫描）——按 runtime_id + created_at 走索引取窗口行
+                # （该 runtime 窗口内任务数本就有限），error_code 判定在 Python 侧
+                # 结构化解析（与 scheduler 写入口径同一 JSON 载体）。
+                c.execute(
+                    "SELECT errors FROM agent_tasks "
+                    "WHERE runtime_id=? AND created_at >= ?",
+                    (runtime_id, window))
+                rows = list(c.fetchall() or [])
+        for (raw,) in rows:
+            codes = {e.get("error_code") for e in parse_task_errors(raw) if isinstance(e, dict)}
+            if not any(str(_c or "").startswith("NO_PROGRESS") for _c in codes):
+                continue
+            if "NO_PROGRESS_REQUEUE" in codes:
+                out["stall_requeues_recent"] += 1
+            if codes & {"NO_PROGRESS_FAILED", "NO_PROGRESS_EXHAUSTED"}:
+                out["stall_finalized_recent"] += 1
+    except Exception as e:  # noqa: BLE001 - 观测字段缺失不得阻断健康分主链路
+        log.debug(f"health_scorer: stall stats unavailable for runtime={runtime_id}: {e}")
+    return out
+
+
 def _session_fields(runtime_id: int) -> dict:
     """Issue #4346：session 层指标（失败计数/熔断态/provider 校验）透出。
 
@@ -647,6 +689,8 @@ def _compute_and_persist(runtime_id: int) -> dict:
     }
     data.update(_derive_health_flag(data))
     data.update(_session_fields(runtime_id))
+    # Issue #5222：无进展（有效进展维度）观测字段——只透出，不改写 health_score 语义。
+    data.update(_stall_stats(runtime_id))
     # 内存缓存
     with _cache_lock:
         _cache[runtime_id] = {

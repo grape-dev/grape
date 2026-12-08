@@ -22,7 +22,11 @@ from ..types import (
     ExecutionMode, Capability, CredentialMode, CommandResult,
     ExecHandle, HealthStatus, UnsupportedCapability,
 )
-from .cloud_base import CloudSandboxBase, CloudProviderBase
+from .cloud_base import (
+    CloudSandboxBase, CloudProviderBase,
+    HEALTH_FAILURE_CHECKER, HEALTH_FAILURE_UNREACHABLE,
+    health_failure_reason,
+)
 # [USP搬迁] Transport 异常族随 api.py 随迁——Transport 类 raise 用
 from .api import TransportError, TransportTimeout, TransportClosed, coerce_provider_id  # noqa: F401
 
@@ -703,20 +707,37 @@ class DevBoxProvider(CloudProviderBase):
         """检查 API Key + API URL 是否配置。"""
         return bool(self._config.get("api_key") and self._config.get("api_url"))
 
-    def _do_health_check(self) -> bool:
-        """轻量 SDK ping——Sandboxes.list(limit=1) 验证 API 连通性，3s 超时。"""
-        result = {"ok": False}
+    def _health_target(self) -> str:
+        """探测目标（API URL 优先，其次 gateway）——reason 定位用（Issue #5009）。"""
+        return str(self._config.get("api_url") or self._config.get("gateway_url") or "").strip()
+
+    def _do_health_check(self):
+        """轻量 SDK ping——Sandboxes.list(limit=1) 验证 API 连通性，3s 超时。
+
+        Issue #5009：异常不再吞成 False——类别 + 异常类型 + 目标写入 reason；
+        线程超时（3s 未返回）落 `unreachable: Timeout`。
+        """
+        result = {"ok": False, "reason": ""}
+        _target = self._health_target()
+        if not _target:
+            return (False, f"{HEALTH_FAILURE_CHECKER}: missing_config: "
+                           f"api_url/gateway_url 未配置 (platform=devbox)")
+
         def _ping():
             try:
                 client = self._get_client()
                 client.sandboxes.list(limit=1)
                 result["ok"] = True
-            except Exception:
-                result["ok"] = False
+            except Exception as e:  # noqa: BLE001 - 分类后写入 reason
+                result["reason"] = health_failure_reason(e, target_url=_target)
         t = threading.Thread(target=_ping, daemon=True)
         t.start()
         t.join(timeout=3)
-        return result["ok"]
+        if not result["ok"] and not result["reason"]:
+            result["reason"] = (f"{HEALTH_FAILURE_UNREACHABLE}: Timeout"
+                                f"{f' @ {_target}' if _target else ''}: "
+                                f"health probe did not return within 3s")
+        return (result["ok"], "" if result["ok"] else result["reason"])
 
     def _get_client(self) -> Any:
         """懒加载 DevBox SDK 客户端 + 初始化 DNS override + TLS 配置。
@@ -978,15 +999,23 @@ class DevBoxAdapter:
             raise
 
     def health_check(self, config: dict) -> tuple:
+        """返回 (healthy, reason)——reason 非空且可定位（Issue #5009）。"""
+        _cfg = config or {}
+        _target = str(_cfg.get("api_url") or _cfg.get("gateway_url") or "").strip()
+        if not _target:
+            return (False, f"{HEALTH_FAILURE_CHECKER}: missing_config: "
+                           f"api_url/gateway_url 未配置 (platform=devbox)")
         try:
-            _prov = DevBoxProvider(config=config)
+            _prov = DevBoxProvider(config=_cfg)
             result = _prov.health()
             if hasattr(result, "healthy"):
-                return (result.healthy is True, getattr(result, "reason", ""))
+                _reason = str(getattr(result, "reason", "") or "")
+                return (result.healthy is True, "" if result.healthy else _reason)
             return (bool(result), "")
         except Exception as e:
-            log.warning(f"[devbox] health_check failed: {e}")
-            return (False, "health check failed, see server log")
+            _reason = health_failure_reason(e, target_url=_target)
+            log.warning(f"[devbox] health_check failed: {_reason}")
+            return (False, _reason)
 
     def kill_sandbox(self, config: dict, sandbox_id: str) -> bool:
         try:

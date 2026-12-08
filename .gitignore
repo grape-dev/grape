@@ -12,6 +12,8 @@ __pycache__/
 .codeartsdoer/
 .codegraph/
 .pytest_cache/
+.tmp/
+.grape-task-*.env
 .venv/
 .venv
 data/test_*

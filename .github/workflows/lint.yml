@@ -198,6 +198,10 @@ jobs:
                             tests/runtime/test_issue_5370_delivery_platform_artifacts.py
           # PR #2851 换基恢复项守卫：CS4-09 to_thread 卸载 + F1② master 改判计数
           python -m pytest -q tests/runtime/test_issue_5370_pr2851_restore.py
+          # Issue #6090：计数器下沉 kernel 后的源级防回退守卫——此前只在本地跑，
+          # 显式清单制 CI 无入口会让「回退顶层 prometheus/insight 依赖」不被拦截
+          # （PR #3055 QA F1）。同族 codearts 套件并入本步。
+          python -m pytest -q tests/runtime/test_issue_6090_codearts_metrics.py
       - name: Faro disconnect + global handler regression (issue #4248)
         # Issue #4248：客户端中断 → 499、全局兜底日志带异常类名、handler 单一来源。
         # 纳入 CI 才能让 PR 描述的用例计数可复算（新用例不能只跑在本地）。
@@ -270,6 +274,20 @@ jobs:
                             tests/runtime/test_issue_2793_no_progress.py \
                             tests/runtime/test_issue_3772_no_progress_scan.py \
                             tests/runtime/test_ghost_running_started_at.py
+      - name: Effective-progress no-progress judge regression (issue #5222)
+        # Issue #5222（REQ-D15 告警 F2）：本单新增套件此前只在本地跑过——本 job 是逐文件
+        # 白名单、无目录级兜底，5 个 workflow 对 5222 零命中，于是「三态判据
+        # （progress / reasoning_idle / stalled）」「reasoning 豁免上限与 env 下限」
+        # 「四类时间戳采集」「任务侧双向回归（持续 reasoning 不重派 / 真静默仍重派）」
+        # 「seq=151404 轨迹回放」「事件侧与任务侧同一把尺子」被改坏都不会变红。
+        # 与 PR 描述「测试」段同一命令（27 例），PR 上可直接复算用例数。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_5222_progress_signal.py
+      - name: Atomcode repeated-step semantic-empty-input regression (issue #5970)
+        # Issue #5970：独立 step，避免与承载基线既有红用例的 #3741 step 混跑而淹没守护；
+        # atomcode「截断标签 + input_json={}」31 步误杀形态在此单独复算。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_5970_atomcode_repeated_step.py
       - name: Worktree build failure regression (issue #3923)
         # Issue #3923 复审：建树失败必须阻断（凭据归因不可用时透传 git 原文），
         # 这条不变量此前只在本机跑，CI 里无覆盖。纳入本 job 后 PR 上可直接复算。
@@ -1060,6 +1078,7 @@ jobs:
         # 回归不可见。与 PR 描述「测试」段同一组命令，PR 上可直接复算用例数。
         run: |
           python -m pytest -q tests/runtime/test_issue_4447_sandbox_status_contract.py
+
       - name: Descriptor isolation + health score probe alignment regression (issue #5126)
         # Issue #5126: the descriptor impl-registration guard, invalid isolation
         # (siblings keep loading), engines/meta invalid visibility and the
@@ -1178,3 +1197,26 @@ jobs:
           node tests/js/test_vue_defined_identifiers.js
           node tests/js/test_issue_3355_plugin_credentials.js
           python -m pytest -q tests/mgmt/test_issue_5509_plugin_scope.py
+      - name: "Post-registration probe budget + worker stall watchdog (issue #5371, PR #2859)"
+        # PR #2859（QA 复审 F2 / REQ-D15）：本单新增的探测预算/进程树回收/daemon
+        # 看门狗回归套件此前只在本地跑，lint.yml 为显式文件清单式 pytest，无本文件
+        # 入口——预算耗尽不 fail、stdin/stderr 无界阻塞、健康 worker 被看门狗误杀
+        # 任一回归都会静默。F1（心跳 mtime 必须严格递增）与 F4（结构化 retryable
+        # 分类）的用例即在本文件内。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_5371_probe_budget.py
+
+      - name: "Task-level env file channel regression (issue #3424)"
+        # Issue #3424：dsh 父环境清洗的通用旁路——任务级 env 文件的写入/解析/合并优先级/
+        # git exclude 注册/多行值 round-trip/截断丢弃全在本套件内。lint.yml 是逐文件白名单
+        # （无目录级兜底），未登记即 CI 零命中：#3424 的凭据文件护栏退化后不会变红，
+        # PR 声明的用例数也无法在 CI 上复算。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_3424_task_env_file.py
+
+      - name: "Sandbox provider health-check failure reason regression (issue #5009)"
+        # 上游单复审 Required：health=false 的 reason 必须区分平台不可达/平台异常/检查侧异常，
+        # DevBox SDK 走 httpx 的网络异常不得被误归 checker_error；异常类型+目标 URL 必须可定位。
+        # 此前仅本地执行，未接 CI 白名单，分类口径可能静默回归。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_5009_health_check_reason.py

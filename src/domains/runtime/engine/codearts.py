@@ -97,6 +97,9 @@ def write_trust_settings(data_dir: str, trusted_dirs: list[str]) -> None:
 # 启动期自愈把该行改写为默认值语义 ${KERNEL_DATA_DIR:-...}（平台注入优先、
 # 未注入行为不变）；本探针在任务启动前静态校验，命中无条件 export 时
 # log.error + 指标 + 任务上下文标注 codearts_data_dir_overridden，让失效可见。
+# Issue #6090：计数器下沉 kernel（src/kernel/codearts_metrics.py，可安装收集器 +
+# record 入口，未安装即 no-op）——本模块顶层不再自建收集器、不再自取 insight
+# registry，worker 最小依赖下 import 不再产生 WARNING 噪声。
 CODEARTS_WRAPPER_ENV = "CODEARTS_WRAPPER"
 CODEARTS_PER_TASK_DATA_ENV = "CODEARTS_PER_TASK_DATA"
 WRAPPER_STATE_MISSING = "missing"
@@ -105,19 +108,6 @@ WRAPPER_STATE_DEFAULT = "default"
 WRAPPER_STATE_OVERRIDDEN = "unconditional"
 CODEARTS_DATA_DIR_OVERRIDDEN_REASON = "codearts_data_dir_overridden"
 _WRAPPER_ASSIGN_RE = re.compile(r"^\s*(?:export\s+)?KERNEL_DATA_DIR=(?P<value>.*)$")
-
-_codearts_data_dir_overridden_total = None
-try:  # pragma: no cover - 主控环境有 prometheus_client，worker 降级分支难在单测覆盖
-    from prometheus_client import Counter as _PC
-    from src.domains.insight import public as _obs_public
-    _codearts_data_dir_overridden_total = _PC(
-        "grape_codearts_data_dir_overridden_total",
-        "codearts tasks started with an installer wrapper that unconditionally "
-        "overrides KERNEL_DATA_DIR (per-task write allowlist ineffective) (issue #5370)",
-        registry=_obs_public.prometheus_registry())
-except Exception as _e:  # noqa: BLE001 - worker 包无 prometheus_client
-    _codearts_data_dir_overridden_total = None
-    log.warning(f"codearts data-dir-overridden counter unavailable: {type(_e).__name__}: {_e}")
 
 
 def codearts_per_task_data_enabled() -> bool:
@@ -180,6 +170,9 @@ def note_wrapper_overridden(probe: dict) -> str:
 
     调用方把非空返回值写入任务上下文（``codearts_data_dir_overridden``），
     与日志/指标一起构成「per-task 写白名单未生效」的可观测链路。
+
+    Issue #6090：计数走 kernel ``codearts_metrics.record_overridden()``——主控侧由
+    insight 域 install 后计数，worker 侧未安装即 no-op（不再顶层依赖 prometheus_client）。
     """
     if (probe or {}).get("status") != WRAPPER_STATE_OVERRIDDEN:
         return ""
@@ -187,11 +180,8 @@ def note_wrapper_overridden(probe: dict) -> str:
               f"unconditionally overrides KERNEL_DATA_DIR "
               f"({(probe or {}).get('path')}): {(probe or {}).get('line')} "
               f"-> per-task write allowlist will be ignored")
-    if _codearts_data_dir_overridden_total is not None:
-        try:
-            _codearts_data_dir_overridden_total.inc()
-        except Exception:  # noqa: BLE001 - 埋点失败不改变任务执行
-            log.warning("codearts data-dir-overridden metric bump failed")
+    from src.kernel.codearts_metrics import record_overridden as _record_overridden
+    _record_overridden()
     return CODEARTS_DATA_DIR_OVERRIDDEN_REASON
 
 

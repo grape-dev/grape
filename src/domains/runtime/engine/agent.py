@@ -16,6 +16,7 @@ if sys.version_info < (3, 10):
     sys.exit(1)
 
 import asyncio, json, os, random, re, time
+import contextlib
 import base64 as _b64
 import urllib.request as _urllib
 import shutil as _shutil
@@ -209,13 +210,17 @@ _ACP_PROBE_TIMEOUT = 30
 from src.domains.runtime.engine import probe_dispatch as _probe_dispatch
 
 
-def _probe_engine_worker(engine_name: str, cli_path: str) -> dict:
+def _probe_engine_worker(engine_name: str, cli_path: str, deadline=None) -> dict:
     """对本机引擎发起测试对话，返回探测结果（单点分派，无名字分支）。
 
     [P0b B3] 探活分派知识单源=descriptor probe 域 + probe_dispatch；本函数仅转发。
     opencode 模型预检（#3820）在 probe_dispatch 内做（F4 口径）。
+    Issue #5371：deadline（monotonic 绝对时刻）= 本轮探测总预算，逐引擎向下传递，
+    保证任一引擎都不可能脱离总预算无限期阻塞。
     """
-    return _probe_dispatch.probe_deep(engine_name, cli_path)
+    if deadline is None:
+        return _probe_dispatch.probe_deep(engine_name, cli_path)
+    return _probe_dispatch.probe_deep(engine_name, cli_path, deadline=deadline)
 
 
 _ACP_PROMPT_TIMEOUT = 30  # hermes ACP prompt 超时（模型推理需要更长时间）
@@ -413,6 +418,182 @@ def _close_proc_pipes(proc, label: str = "") -> None:
         pass
 
 
+class _ProbeIOTimeout(RuntimeError):
+    """探测 I/O 在 deadline 内未完成（Issue #5371）。"""
+
+
+def _probe_remaining(deadline) -> float | None:
+    """剩余探测预算（秒）；None = 无外部预算。"""
+    if deadline is None:
+        return None
+    return deadline - _time_mod.monotonic()
+
+
+def _probe_step_timeout(default: float, deadline) -> float:
+    """单步超时 = min(默认步长, 剩余总预算)；预算耗尽返回 0（调用方据此立即 fail）。"""
+    _rem = _probe_remaining(deadline)
+    if _rem is None:
+        return float(default)
+    return max(min(float(default), _rem), 0.0)
+
+
+def _acp_default_deadline() -> float:
+    """ACP 探测无外部 deadline 时的自设总预算（单次尝试）。
+
+    Issue #5371：initialize / session/new 各一步（_acp_probe_timeout）+ prompt
+    （_ACP_PROMPT_TIMEOUT）。外部传入总预算时取两者较小值——单次 ACP 尝试不得
+    无限期拖住整轮探测。
+    """
+    return _time_mod.monotonic() + _acp_probe_timeout() * 2 + _ACP_PROMPT_TIMEOUT
+
+
+def _acp_probe_deadline(deadline=None) -> float:
+    """本轮 ACP 探测的绝对 deadline（monotonic）。"""
+    _own = _acp_default_deadline()
+    if deadline is None:
+        return _own
+    return min(float(deadline), _own)
+
+
+def _send_bounded(proc, payload: bytes, timeout: float) -> None:
+    """带 deadline 的 stdin 写入（Issue #5371）。
+
+    Windows 上 `hermes.exe` 是 shim，真正的 `python.exe -I ... acp` 孙进程一旦
+    不再读 stdin，管道写满后 `proc.stdin.write/flush` 会永久阻塞在 `read`
+    表达式求值阶段（finally 也执行不到）。写入放守护线程，超时即抛
+    `_ProbeIOTimeout`，由调用方终止整棵进程树。
+    """
+    if timeout <= 0:
+        raise _ProbeIOTimeout("probe budget exhausted before stdin write")
+    box: dict = {}
+
+    def _write():
+        try:
+            proc.stdin.write(payload)
+            proc.stdin.flush()
+        except Exception as _we:  # noqa: BLE001 - 交给调用线程判定
+            box["err"] = _we
+
+    _t = _threading.Thread(target=_write, daemon=True, name="acp-probe-send")
+    _t.start()
+    _t.join(timeout=max(float(timeout), 0.0))
+    if _t.is_alive():
+        # CS7-07：writer 线程此际仍阻塞在 write() 上，join 会把调用方一并挂死
+        # （守护线程设计使然）——不能在此 join。留 daemon 线程遗弃的显式痕迹：
+        # 收口由调用方 _terminate_proc_tree 树级终止完成（杀掉持有管道写句柄的
+        # 孙进程后 write 自然解除/抛错，均被 _write 内 except 吞掉，无人再读 box）。
+        log.warning("acp-probe-send writer still blocked after %.1fs; abandoning "
+                    "(tree-kill will release it)", float(timeout))
+        raise _ProbeIOTimeout(f"stdin write blocked > {timeout:.1f}s")
+    if box.get("err") is not None:
+        raise box["err"]
+
+
+def _terminate_proc_tree(proc, grace: float = 5.0) -> None:
+    """进程树级终止探测器自己 Popen 的子进程（Issue #5371）。
+
+    仅 `proc.terminate()` 在 Windows 上只终止直接子进程（shim），孙进程
+    `python.exe -I ... acp` 仍持有管道写句柄 → EOF 永不出现 → 读线程唤不醒 →
+    探测线程永久停摆、finally 不可达。这里 Windows 用 `taskkill /T /F` 树级终止，
+    POSIX 用进程组信号（Popen 均以 start_new_session=True 启动）。幂等、不抛异常。
+    """
+    if proc is None:
+        return
+    try:
+        if proc.poll() is not None:
+            return
+    except Exception as _pe:  # noqa: BLE001 - poll 不可用按未退出处理
+        log.debug(f"probe proc poll failed: {type(_pe).__name__}: {_pe}")
+
+    def _kill_tree():
+        if os.name == "nt":
+            try:
+                _subprocess.run(
+                    ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                    capture_output=True, stdin=_subprocess.DEVNULL, timeout=10,
+                )
+            except Exception as _ke:  # noqa: BLE001 - 回退到单进程 kill
+                log.debug(f"taskkill /T pid={getattr(proc, 'pid', None)} failed: "
+                          f"{type(_ke).__name__}: {_ke}")
+        else:
+            try:
+                os.killpg(os.getpgid(proc.pid), 15)  # SIGTERM
+            except Exception as _ke:  # noqa: BLE001 - 回退到单进程 terminate
+                log.debug(f"killpg pid={getattr(proc, 'pid', None)} failed: "
+                          f"{type(_ke).__name__}: {_ke}")
+                try:
+                    proc.terminate()
+                except Exception as _te:  # noqa: BLE001
+                    log.debug(f"terminate pid={getattr(proc, 'pid', None)} failed: {_te}")
+
+    _kill_tree()
+    try:
+        proc.wait(timeout=grace)
+        return
+    except Exception as _we:  # noqa: BLE001 - 未退出则强杀整棵树
+        log.debug(f"probe proc wait({grace}s) timed out: {type(_we).__name__}")
+    if os.name != "nt":
+        try:
+            os.killpg(os.getpgid(proc.pid), 9)  # SIGKILL
+        except Exception:
+            return
+    else:
+        try:
+            _subprocess.run(
+                ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                capture_output=True, stdin=_subprocess.DEVNULL, timeout=10,
+            )
+        except Exception:
+            return
+    try:
+        proc.wait(timeout=2)
+    except Exception as _we:  # noqa: BLE001 - 强杀后仍等不到，交给上层告警
+        log.warning(f"probe proc pid={getattr(proc, 'pid', None)} still alive after tree kill: "
+                    f"{type(_we).__name__}")
+
+
+def _acp_stderr_tail(proc, timeout: float = 1.0) -> str:
+    """取 stderr 尾部（单行化，供探活结果上报）——带 deadline（Issue #5371）。
+
+    旧实现 `proc.stderr.read()` 读到 EOF 才返回；Windows 上 stderr 由 drain 线程
+    抽干，孙进程持写句柄时 EOF 永不出现 → 探测线程永久停摆。Windows 直接读 drain
+    缓冲区快照（不碰管道），POSIX 用 select + 有界 os.read 收集尾部。
+
+    数值口径（复审 F5）：快照上限 16KiB（单条 ACP 日志行的量级 ×百级，足够定位失败原因）、
+    单次读块 64KiB（管道默认缓冲一次读净，避免多次 syscall 拖长 deadline）、
+    只取末 300 字符（reason/事件字段的长度上限，防整段 stderr 灌进上报与告警）。
+    """
+    try:
+        if proc is None:
+            return ""
+        if os.name == "nt":
+            _buf = _win_acp_stderr.get(id(proc)) or b""
+            _text = bytes(_buf[-16384:]).decode("utf-8", "replace")
+            return _text.strip().replace("\n", " | ")[-300:]
+        import select as _sel
+        _fd = proc.stderr.fileno()
+        _deadline = _time_mod.time() + max(float(timeout), 0.0)
+        _chunks: list[bytes] = []
+        _total = 0
+        while _total < 16384:
+            _remaining = _deadline - _time_mod.time()
+            if _remaining <= 0:
+                break
+            _ready, _, _ = _sel.select([_fd], [], [], _remaining)
+            if not _ready:
+                break
+            _chunk = os.read(_fd, 65536)
+            if not _chunk:
+                break
+            _chunks.append(_chunk)
+            _total += len(_chunk)
+        _text = b"".join(_chunks).decode("utf-8", "replace")
+        return _text.strip().replace("\n", " | ")[-300:]
+    except Exception as _e:  # noqa: BLE001 - 诊断信息取不到不影响结论
+        log.debug(f"acp stderr tail unavailable: {type(_e).__name__}: {_e}")
+        return ""
+
+
 _PROBE_INTERVAL = int(os.environ.get("RUNTIME_PROBE_INTERVAL", "600"))  # 引擎探测间隔，默认 600s（10 分钟），可通过 runtime.env 配置
 
 # Issue #2791（P1-13）：首探时延窗口。worker 安装/启动完成（注册成功、或重注册拾起
@@ -523,30 +704,38 @@ def _failure_stderr_hint(result) -> str:
     return (_redact(_text) if _redact is not None else _text)[-2000:]
 
 
-def _acp_stderr_tail(proc) -> str:
-    """terminate 后取 stderr 尾部（单行化，供探活结果上报）。"""
-    try:
-        _out = proc.stderr.read() or b""
-        _text = _out if isinstance(_out, str) else _out.decode("utf-8", "replace")
-        return _text.strip().replace("\n", " | ")[-300:]
-    except Exception:  # noqa: BLE001 - 诊断信息取不到不影响结论
-        return ""
-
-
-def _probe_hermes_acp(cli_path: str) -> dict:
+def _probe_hermes_acp(cli_path: str, deadline=None) -> dict:
     """hermes ACP 探活（冷启动失败重试一次）。
 
     Windows 实测：机器冷启动时 initialize/session/new 会跑到 20~23s，恰好超过
     旧的 15s 预算，于是连续 3 次探活都在 15.0s 处报 no response、把健康的
     hermes 判成离线。这里两件事：
       1. 单步超时改成 env 可调（默认 30s，见 _acp_probe_timeout）
-      2. 只在「no response / timeout」（= 可能是冷启动）时重试一次；
-         provider 侧错误（模型不存在、认证失败）重试没有意义，直接返回。
+      2. 只在「无响应 / 冷启动超时」时重试一次；provider 侧错误（模型不存在、
+         认证失败）重试没有意义，直接返回。
+
+    Issue #5371 / F4：重试判定用结果里的结构化 `retryable` 字段，**不再按错误
+    文案子串匹配**——本 PR 新增的 `_ProbeIOTimeout` 文案含 "timeout"，按文案会被
+    误判成可重试的冷启动超时。`_probe_hermes_acp_once` 对每类失败显式标注
+    retryable，分类不随文案漂移。
+
+    Issue #5371：deadline 为注册探测总预算（monotonic 绝对时刻）。重试只在
+    「总预算尚有剩余」时进行，避免两次冷启动尝试把整轮探测拖出预算。
     """
-    result = _probe_hermes_acp_once(cli_path)
-    if result.get("status") == "fail" and any(
-            k in str(result.get("error", "")) for k in ("no response", "timeout")):
-        retry = _probe_hermes_acp_once(cli_path)
+    if deadline is None:
+        result = _probe_hermes_acp_once(cli_path)
+    else:
+        result = _probe_hermes_acp_once(cli_path, deadline=deadline)
+    if result.get("status") == "fail" and bool(result.get("retryable")):
+        _retry_deadline = deadline
+        _rem = _probe_remaining(deadline)
+        if _rem is not None and _rem <= 0:
+            result["error"] = f"{result.get('error', '')} (retry skipped: probe budget exhausted)"
+            return result
+        if deadline is None:
+            retry = _probe_hermes_acp_once(cli_path)
+        else:
+            retry = _probe_hermes_acp_once(cli_path, deadline=_retry_deadline)
         if retry.get("status") != "fail":
             retry["output"] = (str(retry.get("output", "")) +
                                " (retried after cold-start timeout)").strip()
@@ -558,7 +747,7 @@ def _probe_hermes_acp(cli_path: str) -> dict:
     return result
 
 
-def _probe_hermes_acp_once(cli_path: str) -> dict:
+def _probe_hermes_acp_once(cli_path: str, deadline=None) -> dict:
     """hermes ACP 模式探活：initialize + session/new + 轻量 prompt，端到端验证引擎可用性。
 
     1. 启动 hermes acp 子进程（和实际任务执行路径一致）
@@ -574,7 +763,8 @@ def _probe_hermes_acp_once(cli_path: str) -> dict:
 
     agent_cmd = cli_path or _shutil.which("hermes") or _shutil.which("hermes.cmd")
     if not agent_cmd:
-        return {"status": "fail", "latency": 0, "error": "hermes CLI not found"}
+        return {"status": "fail", "latency": 0, "error": "hermes CLI not found",
+                "retryable": False}
 
     start = _time_mod.time()
     proc = None
@@ -594,11 +784,16 @@ def _probe_hermes_acp_once(cli_path: str) -> dict:
         if os.name == "nt":
             _win_acp_drain_stderr(proc)
 
+        # Issue #5371：本次尝试的绝对 deadline —— 外部总预算与单次 ACP 上限取小。
+        _deadline = _acp_probe_deadline(deadline)
+
         import select as _sel
 
         def _send(msg: dict):
-            proc.stdin.write((_json.dumps(msg) + "\n").encode("utf-8"))
-            proc.stdin.flush()
+            # Issue #5371：stdin 写入带 deadline——shim 孙进程不读 stdin 时
+            # write/flush 会永久阻塞，必须在预算内失败而不是停摆。
+            _send_bounded(proc, (_json.dumps(msg) + "\n").encode("utf-8"),
+                          _probe_step_timeout(_acp_probe_timeout(), _deadline))
 
         # QA 实测复核（Optional#1 升级）：select 就绪后 readline() 遇「半行未换行数据」
         # 会阻塞在 read 系统调用——deadline 只约束 select、管不到 readline（实测
@@ -670,23 +865,20 @@ def _probe_hermes_acp_once(cli_path: str) -> dict:
                "params": {"protocolVersion": 1,
                           "clientInfo": {"name": "grape-probe", "version": "1.0"},
                           "capabilities": {}}})
-        _step_timeout = _acp_probe_timeout()
+        _step_timeout = _probe_step_timeout(_acp_probe_timeout(), _deadline)
         _init_resp = _read_response(1, _step_timeout)
         if not _init_resp:
             latency = round(_time_mod.time() - start, 1)
-            _stderr = ""
-            try:
-                proc.terminate()
-                _stderr = (proc.stderr.read() or "")[:200]
-            except Exception:
-                pass
+            _stderr = _acp_stderr_tail(proc)
+            _terminate_proc_tree(proc)
             return {"status": "fail", "latency": latency,
-                    "error": f"ACP initialize no response: {_stderr}"}
+                    "error": f"ACP initialize no response: {_stderr}",
+                    "retryable": True}
         if "error" in _init_resp:
             latency = round(_time_mod.time() - start, 1)
             _err = _init_resp["error"].get("message", str(_init_resp["error"]))[:200]
             return {"status": "fail", "latency": latency,
-                    "error": f"ACP initialize error: {_err}"}
+                    "error": f"ACP initialize error: {_err}", "retryable": False}
 
         # 2. session/new — 获取真实 sessionId（Issue #441，对齐 _probe_hwcloud_acp）：
         # hermes ACP 服务端对空/不存在的 sessionId 的 prompt 返回 stopReason=refusal，
@@ -701,29 +893,27 @@ def _probe_hermes_acp_once(cli_path: str) -> dict:
         if not _new_resp or "error" in _new_resp:
             latency = round(_time_mod.time() - start, 1)
             _err = "no response" if not _new_resp else _acp_error_detail(_new_resp)
-            return {"status": "fail", "latency": latency, "error": f"ACP session/new: {_err}"}
+            return {"status": "fail", "latency": latency, "error": f"ACP session/new: {_err}",
+                    "retryable": not _new_resp}
         _sid = (_new_resp.get("result") or {}).get("sessionId", "")
         if not _sid:
             # session/new 成功但无 sessionId → 不把空 sessionId 带进 prompt（重蹈 #441 覆辙）
             latency = round(_time_mod.time() - start, 1)
             return {"status": "fail", "latency": latency,
-                    "error": "ACP session/new: response missing sessionId"}
+                    "error": "ACP session/new: response missing sessionId", "retryable": False}
 
         # 3. session/prompt "hi" — 端到端验证 provider + 模型推理（真实 sessionId）
         _send({"jsonrpc": "2.0", "id": 3, "method": "session/prompt",
                "params": {"sessionId": _sid,
                           "prompt": [{"type": "text", "text": "hi"}]}})
-        _prompt_resp = _read_response(3, _ACP_PROMPT_TIMEOUT)
+        _prompt_resp = _read_response(3, _probe_step_timeout(_ACP_PROMPT_TIMEOUT, _deadline))
         if not _prompt_resp:
             latency = round(_time_mod.time() - start, 1)
-            _stderr = ""
-            try:
-                proc.terminate()
-                _stderr = (proc.stderr.read() or "")[:200]
-            except Exception:
-                pass
+            _stderr = _acp_stderr_tail(proc)
+            _terminate_proc_tree(proc)
             return {"status": "fail", "latency": latency,
-                    "error": f"ACP prompt no response (provider/model unreachable?): {_stderr}"}
+                    "error": f"ACP prompt no response (provider/model unreachable?): {_stderr}",
+                    "retryable": True}
         if "error" in _prompt_resp:
             latency = round(_time_mod.time() - start, 1)
             _err = _acp_error_detail(_prompt_resp)
@@ -731,7 +921,7 @@ def _probe_hermes_acp_once(cli_path: str) -> dict:
             if _tail:
                 _err = f"{_err} | stderr: {_tail}"
             return {"status": "fail", "latency": latency,
-                    "error": f"ACP prompt error: {_err}"}
+                    "error": f"ACP prompt error: {_err}", "retryable": False}
 
         # prompt 成功（收到 stopReason）→ 端到端可用
         latency = round(_time_mod.time() - start, 1)
@@ -745,32 +935,37 @@ def _probe_hermes_acp_once(cli_path: str) -> dict:
         return {"status": "ok", "latency": latency, "error": "",
                 "output": f"ACP initialize+session/new+prompt ok (stopReason={_stop})"}
 
+    except _ProbeIOTimeout as e:
+        # Issue #5371：stdin 写入超出 deadline（子进程/孙进程不再消费 stdin）。
+        # F4：这是 I/O 契约失败，不是冷启动超时，重试不会改变子进程不读 stdin
+        # 的事实——显式 retryable=False，避免文案含 "timeout" 被误分类。
+        latency = round(_time_mod.time() - start, 1)
+        return {"status": "fail", "latency": latency,
+                "error": f"ACP probe I/O timeout: {e}", "retryable": False}
     except _subprocess.TimeoutExpired:
         latency = round(_time_mod.time() - start, 1)
         return {"status": "fail", "latency": latency,
-                "error": f"timeout ({_acp_probe_timeout() + _ACP_PROMPT_TIMEOUT}s)"}
+                "error": f"timeout ({_acp_probe_timeout() + _ACP_PROMPT_TIMEOUT}s)",
+                "retryable": True}
     except FileNotFoundError:
-        return {"status": "fail", "latency": 0, "error": "hermes CLI not found"}
+        return {"status": "fail", "latency": 0, "error": "hermes CLI not found",
+                "retryable": False}
     except OSError as e:
         latency = round(_time_mod.time() - start, 1)
         _msg = f"{type(e).__name__}: {e}"[:200]
         if _is_spawn_failure(e):
             return {"status": "spawn_failed", "latency": latency,
-                    "error": f"spawn failed: {_msg}"}
-        return {"status": "fail", "latency": latency, "error": _msg}
+                    "error": f"spawn failed: {_msg}", "retryable": False}
+        return {"status": "fail", "latency": latency, "error": _msg, "retryable": False}
     except Exception as e:
         latency = round(_time_mod.time() - start, 1)
-        return {"status": "fail", "latency": latency, "error": str(e)[:200]}
+        return {"status": "fail", "latency": latency, "error": str(e)[:200],
+                "retryable": False}
     finally:
         if proc:
-            try:
-                proc.terminate()
-                proc.wait(timeout=5)
-            except Exception:
-                try:
-                    proc.kill()
-                except Exception:
-                    pass
+            # Issue #5371：树级终止（Windows shim → python 孙进程），保证 EOF/回收
+            # 必然可达，finally 不再因孙进程持管道句柄而失效。
+            _terminate_proc_tree(proc, grace=5.0)
             _close_proc_pipes(proc)
         # 探针临时 cwd 清理（hwcloud 探针同款；session 随子进程 terminate 终止）
         try:
@@ -781,7 +976,7 @@ def _probe_hermes_acp_once(cli_path: str) -> dict:
 
 
 
-def _probe_hwcloud_acp(cli_path: str) -> dict:
+def _probe_hwcloud_acp(cli_path: str, deadline=None) -> dict:
     """hwcloud ACP 模式探活：initialize + session/new + 轻量 prompt。
 
     与 hermes 探活同构，差异（docs/hwcloud-runtime-acp-design.md 实测行为）：
@@ -817,11 +1012,15 @@ def _probe_hwcloud_acp(cli_path: str) -> dict:
         if os.name == "nt":
             _win_acp_drain_stderr(proc)
 
+        # Issue #5371：本次尝试的绝对 deadline（外部总预算与单次 ACP 上限取小）。
+        _deadline = _acp_probe_deadline(deadline)
+
         import select as _sel
 
         def _send(msg: dict):
-            proc.stdin.write((_json.dumps(msg) + "\n").encode("utf-8"))
-            proc.stdin.flush()
+            # Issue #5371：stdin 写入带 deadline（同 hermes，shim 孙进程不读即失败）。
+            _send_bounded(proc, (_json.dumps(msg) + "\n").encode("utf-8"),
+                          _probe_step_timeout(_acp_probe_timeout(), _deadline))
 
         # select + readline 轮询；二进制模式下 readline 返回 bytes。
         # Issue #423 QA 复核 Optional#1 同构修复：readline() 遇半行未换行数据会阻塞在
@@ -887,7 +1086,7 @@ def _probe_hwcloud_acp(cli_path: str) -> dict:
                "params": {"protocolVersion": 1,
                           "clientInfo": {"name": "grape-probe", "version": "1.0"},
                           "capabilities": {}}})
-        _step_timeout = _acp_probe_timeout()
+        _step_timeout = _probe_step_timeout(_acp_probe_timeout(), _deadline)
         _init_resp = _read_response(1, _step_timeout)
         if not _init_resp or "error" in _init_resp:
             latency = round(_time_mod.time() - start, 1)
@@ -912,11 +1111,11 @@ def _probe_hwcloud_acp(cli_path: str) -> dict:
         _send({"jsonrpc": "2.0", "id": 3, "method": "session/prompt",
                "params": {"sessionId": _sid,
                           "prompt": [{"type": "text", "text": "hi"}]}})
-        _prompt_resp = _read_response(3, _ACP_PROMPT_TIMEOUT)
+        _prompt_resp = _read_response(3, _probe_step_timeout(_ACP_PROMPT_TIMEOUT, _deadline))
         if not _prompt_resp:
             latency = round(_time_mod.time() - start, 1)
             return {"status": "fail", "latency": latency,
-                    "error": f"ACP prompt no response (provider/model unreachable?)"}
+                    "error": f"ACP prompt no response (provider/model unreachable?): {_acp_stderr_tail(proc)}"}
         if "error" in _prompt_resp:
             latency = round(_time_mod.time() - start, 1)
             _err = _prompt_resp["error"].get("message", str(_prompt_resp["error"]))[:200]
@@ -945,19 +1144,13 @@ def _probe_hwcloud_acp(cli_path: str) -> dict:
         return {"status": "fail", "latency": latency, "error": str(e)[:200]}
     finally:
         if proc:
-            try:
-                proc.terminate()
-                proc.wait(timeout=5)
-            except Exception:
-                try:
-                    proc.kill()
-                except Exception:
-                    pass
+            # Issue #5371：树级终止（同 hermes），保证孙进程回收与管道 EOF。
+            _terminate_proc_tree(proc, grace=5.0)
             _close_proc_pipes(proc)
 
 
 
-def _probe_aishell_dsh_acp(cli_path: str) -> dict:
+def _probe_aishell_dsh_acp(cli_path: str, deadline=None) -> dict:
     """aishell-dsh ACP 模式探活：initialize + session/new + set模型 + prompt 四步。
 
     与 _probe_hwcloud_acp 同构（不做 --version 假探活）；差异（阶段 0 实测）：
@@ -1010,8 +1203,9 @@ def _probe_aishell_dsh_acp(cli_path: str) -> dict:
         _threading.Thread(target=_reader, daemon=True).start()
 
         def _send(msg: dict):
-            proc.stdin.write((_json.dumps(msg) + "\n").encode("utf-8"))
-            proc.stdin.flush()
+            _send_bounded(proc, (_json.dumps(msg) + "\n").encode("utf-8"),
+                          _probe_step_timeout(_acp_probe_timeout(),
+                                              _acp_probe_deadline(deadline)))
 
         _next_id = [0]
 
@@ -1134,15 +1328,8 @@ def _probe_aishell_dsh_acp(cli_path: str) -> dict:
                 "error": str(e)[:200]}
     finally:
         if proc is not None:
-            try:
-                proc.stdin.close()
-            except Exception:
-                pass
-            if proc.poll() is None:
-                try:
-                    proc.kill()
-                except Exception:
-                    pass
+            # Issue #5371：先树级终止再关管道——stdin.close() 在管道写满时会阻塞。
+            _terminate_proc_tree(proc, grace=5.0)
             _close_proc_pipes(proc)
 
 
@@ -1567,11 +1754,14 @@ def _handle_tags_probe_result(reporter, rid, reason: str, engine_name: str = "")
     return reason == "id_missing"
 
 
-def _worker_probe_once():
+def _worker_probe_once(deadline=None):
     """同步执行一轮引擎探测，结果写入 _worker_probe_results。
 
     注册成功后立即调用，确保第一次心跳上报时 probe_results 非空，
     使服务端能及时纠正 healthy（ok→1 / fail→0）。
+
+    Issue #5371：deadline（monotonic 绝对时刻）为整轮总预算。预算耗尽的引擎
+    直接按 fail 记账并继续下一引擎（不占用预算），保证整轮必然在有限时间内收口。
     """
     try:
         engines = _discover_local_runtimes()
@@ -1584,8 +1774,23 @@ def _worker_probe_once():
                 with _worker_probe_lock:
                     _worker_probe_results[eng["name"]] = _skip
                 continue
+            _remaining = _probe_remaining(deadline)
+            if _remaining is not None and _remaining <= 0:
+                _budget_fail = {"status": "fail", "latency": 0,
+                                "last_probe": _datetime.datetime.now(
+                                    _datetime.timezone.utc).isoformat() + "Z",
+                                "error": "probe budget exhausted before this engine was probed"}
+                log.warning(f"worker engine probe: {eng['name']} -> fail (probe budget exhausted)")
+                _attach_backend_capability(_budget_fail, eng["name"])
+                with _worker_probe_lock:
+                    _worker_probe_results[eng["name"]] = _budget_fail
+                continue
             log.info(f"worker engine probe: testing {eng['name']}...")
-            result = _probe_engine_worker(eng["name"], eng.get("cli_path", ""))
+            if deadline is None:
+                result = _probe_engine_worker(eng["name"], eng.get("cli_path", ""))
+            else:
+                result = _probe_engine_worker(eng["name"], eng.get("cli_path", ""),
+                                              deadline=deadline)
             _attach_backend_capability(result, eng["name"])
             result["last_probe"] = _datetime.datetime.now(_datetime.timezone.utc).isoformat() + "Z"
             with _worker_probe_lock:
@@ -1595,15 +1800,21 @@ def _worker_probe_once():
         log.warning(f"worker engine probe (initial) error: {e}")
 
 
-def _probe_after_registration(installed) -> list:
+def _probe_after_registration(installed, deadline=None) -> list:
     """「启动完成事件」：立即一轮探测，未 ok 的引擎进首探窗口（Issue #2791 / P1-13）。
 
     先同步探测一轮（首个心跳必须带 probe 观测，服务端才能纠正 healthy），
     再对没 ok 的引擎按指数退避在 60s 窗口内重试——不再干等 600s 周期探测。
     返回进了首探窗口的引擎列表（空 = 全部已 ok）。
+
+    Issue #5371：deadline（monotonic 绝对时刻）= 注册后探测总预算。整轮在预算内
+    收口，超预算的引擎按 fail 记账，_run_loop / 心跳不被探测拖住。
     """
     try:
-        _worker_probe_once()
+        if deadline is None:
+            _worker_probe_once()
+        else:
+            _worker_probe_once(deadline=deadline)
     except Exception as e:
         log.warning(f"worker probe after registration failed: {e}")
     try:
@@ -1615,6 +1826,98 @@ def _probe_after_registration(installed) -> list:
     except Exception as _pfw:
         log.warning(f"worker first-probe window (startup) failed to start: {_pfw}")
     return []
+
+
+# Issue #5371：注册后探测总预算（秒）。等待探测线程的宽限余量：预算已由
+# _worker_probe_once 内部逐引擎执行，外层 asyncio.wait 只在预算耗尽后兜底一次。
+# 默认 10s 的来源（复审 B2）：线程不可取消，预算耗尽后主协程最多再等它「卡在
+# 单个阻塞步」的那一步收口——进程树终止的既有上界即 10s：Windows 走
+# `taskkill /T /F` 的 timeout=10，POSIX 走 `_terminate_proc_tree(grace=5.0)`
+# 的进程级等待 + 管道 drain 采样；取两者较大值 10s，与全程最长阻塞步同源，
+# 不另立新数字。RUNTIME_PROBE_BUDGET_GRACE 可调。
+_PROBE_BUDGET_GRACE = float(os.environ.get("RUNTIME_PROBE_BUDGET_GRACE", "10"))
+
+
+def _iso_epoch_seconds(value) -> float | None:
+    """ISO8601 时间串 → epoch 秒；解析失败返回 None（Issue #5371 复审 CS1-03）。
+
+    不要用字符串比大小：``isoformat()`` 在微秒为 0 时省略小数位，
+    ``…T14Z`` 与 ``…T14.123456Z`` 的字典序与时间序相反，会把本轮新观测判成旧值。
+    读侧兼容本仓两种写法：带时区的 ``…+00:00Z``（isoformat() 后再补 Z）与裸 ``…Z``。
+    """
+    _txt = str(value or "").strip()
+    if not _txt:
+        return None
+    if _txt.endswith("Z"):
+        _txt = _txt[:-1]
+    try:
+        _dt = _datetime.datetime.fromisoformat(_txt)
+    except ValueError:
+        return None
+    if _dt.tzinfo is None:
+        _dt = _dt.replace(tzinfo=_datetime.timezone.utc)
+    return _dt.timestamp()
+
+
+def _mark_unprobed_engines_failed(installed, round_started_iso: str) -> None:
+    """总预算耗尽时，把「本轮尚未产生观测」的已安装引擎按 fail 记账（Issue #5371）。
+
+    依据 last_probe 解析后的时间戳判断本轮是否已探过（不按键序比 ISO 串，见
+    ``_iso_epoch_seconds``）；已探过的结果（ok/fail/refused/skip）原样保留。
+    """
+    _now = _datetime.datetime.now(_datetime.timezone.utc).isoformat() + "Z"
+    _round_epoch = _iso_epoch_seconds(round_started_iso)
+    for eng in (installed or []):
+        if not eng.get("installed"):
+            continue
+        _name = eng.get("name")
+        with _worker_probe_lock:
+            _cur = _worker_probe_results.get(_name)
+            _cur_epoch = _iso_epoch_seconds((_cur or {}).get("last_probe"))
+            _fresh = (_cur_epoch is not None and _round_epoch is not None
+                      and _cur_epoch >= _round_epoch)
+            if _fresh:
+                continue
+            _result = {"status": "fail", "latency": 0, "last_probe": _now,
+                       "error": "probe budget exhausted before this engine was probed"}
+            _worker_probe_results[_name] = _result
+        log.warning(f"worker engine probe: {_name} -> fail (probe budget exhausted, "
+                    f"registration continues)")
+
+
+async def _run_registration_probe(installed, budget: float | None = None) -> None:
+    """注册后首轮探测的**有界**等待（Issue #5371）。
+
+    旧实现 `await asyncio.to_thread(_probe_after_registration, installed)` 把主协程
+    挂在探测线程上：探测线程一旦不返回（Windows shim 孙进程持管道），`_run_loop`
+    永不执行、在线态心跳永不创建，worker 被服务端判离线且无法自愈。
+
+    现在：探测线程带总预算（deadline）执行，主协程只用 asyncio.wait 等「预算 + 宽限」；
+    超时则把未探引擎按 fail 记账并继续启动主循环——`_run_loop` 与
+    `_presence_heartbeat_loop` 必然启动。
+    """
+    _budget = _probe_dispatch.probe_total_budget() if budget is None else float(budget)
+    _round_started = _datetime.datetime.now(_datetime.timezone.utc).isoformat() + "Z"
+    _deadline = _time_mod.monotonic() + _budget
+    # Issue #5371 复审 C-1/F1r：判活心跳由外层 `_startup_liveness()` 覆盖整个启动窗口
+    #（注册 → 首轮探测 → 启动巡检）；这里先同步刷一次，让单独调用本函数时也有信号。
+    _touch_liveness_heartbeat()
+    _probe_task = asyncio.create_task(
+        asyncio.to_thread(_probe_after_registration, installed, _deadline))
+    # 用 asyncio.wait（不取消已超时 future）而不是 wait_for/shield：wait_for 超时会
+    # 等被 shield 的线程任务真正结束，等于又把主协程挂回去（正是本 Issue 的病根）。
+    try:
+        _done, _pending = await asyncio.wait(
+            {_probe_task}, timeout=_budget + _PROBE_BUDGET_GRACE)
+    except asyncio.CancelledError:
+        _probe_task.cancel()
+        raise
+    if not _done:
+        log.warning(f"worker engine probe exceeded total budget {_budget:.0f}s "
+                    f"(+{_PROBE_BUDGET_GRACE:.0f}s grace) — continuing to main loop; "
+                    f"unprobed engines marked fail")
+        _mark_unprobed_engines_failed(installed, _round_started)
+        _probe_task.cancel()
 
 
 def _worker_probe_loop():
@@ -4757,6 +5060,10 @@ if (_delivery_ctx or env.get("PR_NUMBER")) else "",
     batch = []
     started = False
     _last_flush = time.monotonic()  # 实时日志双触发（50条/500ms）时间基
+    # Issue #5222：worker 侧「最后工具调用 / 最后有效进展」探针（所有引擎同一采集点）。
+    # 判定真源是 server 侧 task_messages 时间戳，本探针只把同一 `liveness.classify_progress`
+    # 结论打进 journalctl —— 区分 reasoning 空转与引擎流中断，不必等 sweeper 判死才发现。
+    _progress_probe = None
     try:
         from src.domains.runtime.engine.executor import stream_runtime
         _agent_label = f"[Agent:{task.get('agent_type') or ''}|repo:{task.get('repo_key') or ''}{_engine_tag}]"
@@ -4774,6 +5081,12 @@ if (_delivery_ctx or env.get("PR_NUMBER")) else "",
         if engine_name:
             _esq_parts.append(f"engine:{engine_name}")
         _esq = "|".join(_esq_parts)
+        # Issue #5222：探针在此创建（前缀已算好）；构造失败不影响执行流。
+        try:
+            from src.domains.runtime.engine.liveness import ProgressProbe as _ProgressProbe
+            _progress_probe = _ProgressProbe(label=f"[{_esq}]")
+        except Exception:
+            _progress_probe = None
         # chat 任务以用户身份执行（回帖/建 issue 等 GitCode API 操作）——注入用户级 token。
         # Issue #344: 不再从 task payload 读缓存的明文 token，改为实时从 external_identities
         # 获取（带预刷新），避免缓存过期 token 导致 agent 调 GitCode API 401。
@@ -4835,6 +5148,11 @@ if (_delivery_ctx or env.get("PR_NUMBER")) else "",
             elif evt_type == "task:retry":
                 # issue #403：模型流瞬时异常自动重试（用户侧可感知，事件流已透出）
                 log.warning(f"  [{_esq}] ↻ auto-retry: {data}")
+            # Issue #5222：逐条采集（last_tool_call / last_effective_progress），
+            # 有效进展超窗时打一条诊断 WARNING（reasoning 空转 vs 引擎流中断）。
+            if _progress_probe is not None:
+                _progress_probe.feed(evt_type)
+                _progress_probe.check()
             batch.append({"type": evt_type, "data": data if not isinstance(data, str) else data})
             # Issue #516 M2：进度快照——喂流式事件（内存 tail + 周期原子落盘）
             try:
@@ -4891,6 +5209,20 @@ if (_delivery_ctx or env.get("PR_NUMBER")) else "",
         raise
     except Exception as e:
         log.warning(f"task {tid} stream failed: {e}")
+        # Issue #5222：失败路径一并落一条进展快照（含四类时间戳），便于区分
+        # 「模型流中断/子进程挂起」与「reasoning 空转」，无需再回捞 agent_logs 估算。
+        if _progress_probe is not None:
+            try:
+                _snap = _progress_probe.snapshot()
+                log.warning(
+                    f"[progress][{_esq}] stream failed snapshot: verdict={_snap.get('progress_verdict')} "
+                    f"kind={_snap.get('stall_kind')} "
+                    f"no_effective_progress={_snap.get('last_effective_progress_sec')}s "
+                    f"last_tool_call={_snap.get('last_tool_call_sec')}s "
+                    f"last_reasoning={_snap.get('last_reasoning_sec')}s "
+                    f"tool_calls={_snap.get('tool_calls')} events={_snap.get('events')}")
+            except Exception:
+                pass
         try:      # 失败路径也尽力采一次（部分引擎失败前已产生真实消耗）
             await _report_llm_usage(client, tid, _usage_col, done)
         except Exception:
@@ -5150,14 +5482,112 @@ async def _report_replay_loop(client):
         await asyncio.sleep(_interval)
 
 
+def _liveness_heartbeat_path() -> str:
+    """在线态心跳落盘文件（Issue #5371）：daemon 据此判「主循环是否停滞」。
+
+    与 `data/logs/devops-bot.log` 同目录（start-worker.ps1 的 $BootLogDir）。
+    路径不设 env 覆盖：唯一消费方是 start-worker.ps1 的 daemon 看门狗，其读取
+    路径为固定 `<WorkerDir>/data/logs/worker-heartbeat`——若 worker 落盘路径
+    可被 env 改走而 daemon 仍读固定路径，看门狗会树级误杀健康 worker。
+    测试需要隔离路径时 monkeypatch 本函数（勿新开 env 开关）。
+    """
+    from src.kernel.config import LOG_DIR
+    return os.path.join(LOG_DIR, "worker-heartbeat")
+
+
+def _touch_liveness_heartbeat() -> None:
+    """刷新心跳文件 mtime（失败只记 debug：落盘失败不该影响在线态心跳）。"""
+    try:
+        _path = _liveness_heartbeat_path()
+        _parent = os.path.dirname(_path)
+        if _parent:
+            os.makedirs(_parent, exist_ok=True)
+        with open(_path, "a", encoding="utf-8"):
+            pass
+        # open("a") + close 不保证刷新 mtime（POSIX 实测不变，Windows 同样不可依赖
+        # 文件系统副作用）——daemon 判停滞只看 mtime，必须显式刷新。
+        os.utime(_path, None)
+    except Exception as _e:  # noqa: BLE001 - 只是给 daemon 的可观测信号
+        log.debug(f"liveness heartbeat touch failed: {type(_e).__name__}: {_e}")
+
+
+# Issue #5371 复审 C-1 / CS1-14：启动期判活心跳周期**与在线态同源**——
+# 复用 `RUNTIME_HEARTBEAT_INTERVAL`（默认 15s，`_run_loop` 用同一个 env 取心跳间隔），
+# 不另立字面量；daemon 看门狗默认 180s = 12× 默认心跳，口径见 plan §4/§5。
+_STARTUP_HEARTBEAT_ENV = "RUNTIME_HEARTBEAT_INTERVAL"
+# 0.05s 下限：只防 0/负值把循环打成忙等；两处（默认值分支/覆盖值分支）共用同一常量，
+# 调下限只改这一处，也留住「为什么是 0.05」。
+_STARTUP_HEARTBEAT_FLOOR = 0.05
+_STARTUP_HEARTBEAT_DEFAULT = 15.0
+
+
+def _startup_heartbeat_interval(override: float | None = None) -> float:
+    """启动期判活心跳周期：默认跟随在线态心跳配置，可被子进程/用例覆盖。"""
+    if override is not None:
+        return max(float(override), _STARTUP_HEARTBEAT_FLOOR)
+    return max(_env_float(_STARTUP_HEARTBEAT_ENV, _STARTUP_HEARTBEAT_DEFAULT),
+               _STARTUP_HEARTBEAT_FLOOR)
+
+
+async def _startup_heartbeat_ticker(interval: float | None = None) -> None:
+    """启动期判活心跳：启动窗口（注册探测 + 启动巡检）期间持续刷新 worker-heartbeat 的 mtime。
+
+    覆盖边界由 `_startup_liveness()` 决定：从注册/首轮探测一直包到
+    `_patrol_workspaces_startup()` 收口。巡检里的单个 git 调用上界是 900s
+    （`repogit.py` 默认超时），远大于 daemon 停滞看门狗 180s——只覆盖探测段
+    就等于把 F1r 的病根留到下一段。
+
+    `_presence_heartbeat_loop` 只在 `_run_loop` 里创建，而注册 + 首轮探测最长可达
+    `probe_total_budget() + _PROBE_BUDGET_GRACE`（默认 310s），期间日志可能整段静默
+    （冷启动重试会让单引擎静默约 180s）——daemon 的停滞看门狗（默认 180s）因此会把
+    健康 worker 树级杀掉并进入重启循环，等于把 #5371 要修的病根搬到本地 daemon。
+    这里把「主循环还未启动」这段窗口也纳入判活信号。
+    """
+    _iv = _startup_heartbeat_interval(interval)
+    while True:
+        _touch_liveness_heartbeat()
+        await asyncio.sleep(_iv)
+
+
+@contextlib.asynccontextmanager
+async def _startup_liveness():
+    """整个启动窗口内的判活心跳（Issue #5371 复审 C-1 / F1r）。
+
+    覆盖边界：进入本块 → `_run_loop` 里 `_presence_heartbeat_loop` 被创建之前。
+    刻意包住 `_patrol_workspaces_startup()`：巡检的 git 调用默认上界 900s
+    （`repogit.py` 的 `_GIT_TIMEOUT`），只包探测段会让 daemon 停滞看门狗
+    （默认 180s）在巡检期间把健康 worker 树级杀掉——正是 C-1 搬到下一段的翻版。
+    """
+    _touch_liveness_heartbeat()
+    _task = asyncio.create_task(_startup_heartbeat_ticker())
+    try:
+        yield
+    finally:
+        # 主循环起来后由 _presence_heartbeat_loop 接手判活信号，ticker 收工。
+        # 复审 CS7-07：cancel 后必须 await 收敛——只投递取消请求既不保证立即生效，
+        # 也会让 ticker 里非 CancelledError 的异常成为无人取回的后台异常被静默丢弃。
+        _task.cancel()
+        try:
+            await _task
+        except asyncio.CancelledError:
+            pass
+        except Exception as _e:  # noqa: BLE001 - 心跳线程异常不该掀翻启动流程，但要出声
+            log.warning(f"startup heartbeat ticker exited with error: "
+                        f"{type(_e).__name__}: {_e}")
+
+
 async def _presence_heartbeat_loop(client, runtime_ids, interval: float) -> None:
     """最小在线态心跳：只刷新 last_seen，保证服务端看到的间隔稳定在 interval。
 
     与主循环里的完整心跳分工：完整心跳负责 log_lines / metrics / probe_results 上报和
     cancelled_tasks 回收（发现取消就杀引擎进程），但它排在 claim 之后，节奏被主循环拖长。
     在线态判断只看 last_seen，所以这里单独保活即可，失败也不升级为 reset（交给主循环计数）。
+
+    Issue #5371：每轮同时刷新本地心跳文件（mtime），给 daemon 提供「主循环活着」的
+    独立信号——服务端连不上/心跳失败时也应刷新，停滞判定只看循环是否还在转。
     """
     while True:
+        _touch_liveness_heartbeat()
         try:
             await client.heartbeat(runtime_ids)
         except Exception as _e:
@@ -6563,6 +6993,12 @@ def main():
             from src.domains.runtime.engine.os_adapter import hostname as _hostname
             device = _hostname()
         _local_skills = _scan_local_skills()
+        # 注册/孤儿回收段先刷一次判活心跳（架构守护 Informational 1）：register 与
+        # recover_orphans 在 _startup_liveness() 块**之前**执行，若该段超看门狗 180s
+        # 且尚未写出心跳，daemon 会把健康 worker 树级误杀。探测段入口的同步刷心跳
+        # 只覆盖块内——这里把「块外启动段」也先落一次信号（mtime 基线），后续由
+        # _startup_liveness 的 ticker 续刷。
+        _touch_liveness_heartbeat()
         try:
             ids, probe_url = await client.register(installed, device_name=device,
                                                    cli_version=_read_local_worker_version(),
@@ -6604,17 +7040,24 @@ def main():
         engine_by_rid = _engine_by_rid_from_register(client, ids, installed, device)
         log.info(f"RuntimeAgent registered: {ids} -> {server}, engines={list(engine_by_rid.values())}, "
                  f"poll={poll}s heartbeat={heartbeat}s max_concurrent={max_concurrent}")
+        # 同 register 前的那次（见上方 CS 修）——孤儿回收也在 _startup_liveness() 块外，刷一次心跳。
+        _touch_liveness_heartbeat()
         for rid in ids:
             await client.recover_orphans(rid)
-        # 注册成功后立即执行一轮引擎探测（线程池，不阻塞事件循环），
+        # 注册成功后立即执行一轮引擎探测（线程池 + 总预算），
         # 确保第一次心跳上报时 probe_results 非空，使服务端及时纠正 healthy（ok→升级 / fail→降级）。
         # Issue #2791（P1-13）：注册 = 「启动完成事件」——没 ok 的引擎进首探窗口退避重试，
         # 而不是干等 600s 周期探测。决策/重试链单点在 _probe_after_registration。
-        await asyncio.to_thread(_probe_after_registration, installed)
+        # Issue #5371：旧写法 `await asyncio.to_thread(...)` 无界等待，hermes ACP 探测一旦
+        # 停摆就永远不返回，_run_loop / 在线态心跳永不启动。现在总预算内收口，超时即 fail。
+        # Issue #5371 复审 F1r：判活心跳必须盖住「探测 + 启动巡检」整段——
+        # 巡检里的 git 调用上界 900s，远超 daemon 看门狗窗口 180s。
+        async with _startup_liveness():
+            await _run_registration_probe(installed)
 
-        # Issue #2514：worker 启动巡检——worktree 对账 + prune + 跨 Issue 残留回收
-        #（启动语境无活跃任务，active_dirs 为空；在跑任务由服务端 orphan 恢复后另行保护）。
-        await _patrol_workspaces_startup()
+            # Issue #2514：worker 启动巡检——worktree 对账 + prune + 跨 Issue 残留回收
+            #（启动语境无活跃任务，active_dirs 为空；在跑任务由服务端 orphan 恢复后另行保护）。
+            await _patrol_workspaces_startup()
 
         # sweeper：worker 端定期清理本地磁盘残留（worktree/node_modules/tmp）。
         # 服务端的 sweep_loop 只扫服务端磁盘，远端 worker 的残留无人清理 → 撑满磁盘。

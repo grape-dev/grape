@@ -35,6 +35,58 @@ from src.kernel.config import log
 
 _PROBE_TIMEOUT = 30  # cli_run 测试对话超时（秒），沿 worker 既有值
 
+# Issue #5371：探测**总预算**语义单源。注册后首轮探测（串行多引擎）必须在有限
+# 时间内收口，否则主流程（_run_loop / 在线态心跳）会被拖住。
+#
+# 300s 是 **best-effort 上限，不覆盖最坏情况**（架构守护 B2 复审勘正）：串行最坏
+# 需求按真实单步量算远超 300s——
+#   - 单次 ACP 尝试上限 = _acp_default_deadline = probe_timeout×2 + prompt_timeout
+#     = 30+30+30 = 90s（agent.py）；冷启动重试是再跑一次完整尝试（再至多 90s），
+#     不是 30s；
+#   - descriptor 面有 4 个 acp_handshake 引擎（hermes / hwcloud / aishell-dsh /
+#     codearts-acp）+ 7 个 cli_run 引擎，4×90 + 7×30 = 570s ≫ 300s。
+# 预算耗尽的引擎按 fail 记账（agent.py _worker_probe_once）并继续下一引擎，由
+# `_worker_probe_loop`（默认 600s 周期）下一轮补探纠正——探测结果是暂时性结论，
+# 不是永久离线判定。
+#
+# 五源登记（templates/numerical-recommendation.md，详见 docs/issue-5371/plan.md §1）：
+#   Proposed value: 300s（策略值）
+#   Kind: Business requirement（启动窗口上界，非覆盖式推导）
+#   Source: 启动期判活心跳由 _startup_liveness 覆盖（15s 心跳 × 12 = 看门狗 180s
+#           窗口），探测须在此之前收口且远小于 worker 周期补探 600s；
+#   Risk lower(<90s): 首个 ACP 引擎单次尝试即超窗，健康引擎首轮恒 fail；
+#   Risk higher(≥600s): 注册后主协程空等最长一整个补探周期，启动变慢；
+#   Confidence: provisional——<undecided: 需多引擎冷启动实测 p95 收紧>;
+#   env 出口: RUNTIME_PROBE_TOTAL_BUDGET（30~3600s，边界同策略口径、无实测依据，
+#           仅护栏防呆，防误配到亚秒级或小时级）。
+_PROBE_TOTAL_BUDGET = 300.0
+
+
+def probe_total_budget() -> float:
+    """整轮探测总预算（秒）：env RUNTIME_PROBE_TOTAL_BUDGET，越界回落默认。"""
+    import os
+    raw = (os.environ.get("RUNTIME_PROBE_TOTAL_BUDGET") or "").strip()
+    if not raw:
+        return _PROBE_TOTAL_BUDGET
+    try:
+        val = float(raw)
+    except ValueError:
+        log.warning(f"RUNTIME_PROBE_TOTAL_BUDGET={raw!r} not numeric, "
+                    f"using default {_PROBE_TOTAL_BUDGET:.0f}s")
+        return _PROBE_TOTAL_BUDGET
+    if not (30.0 <= val <= 3600.0):
+        log.warning(f"RUNTIME_PROBE_TOTAL_BUDGET={raw!r} out of range [30, 3600], "
+                    f"using default {_PROBE_TOTAL_BUDGET:.0f}s")
+        return _PROBE_TOTAL_BUDGET
+    return val
+
+
+def probe_remaining(deadline) -> float | None:
+    """距 deadline（monotonic）的剩余预算；None = 无外部预算。"""
+    if deadline is None:
+        return None
+    return deadline - time.monotonic()
+
 # ACP 探活实现表：token → (模块, 函数)。实现留在 worker 侧 agent（含
 # Windows 兼容层），本表只做 token → 符号的声明式映射。
 _ACP_IMPLS: dict[str, tuple[str, str]] = {
@@ -97,11 +149,32 @@ def _load_hook(table: dict, token: str):
     return getattr(mod, fn_name)
 
 
-def probe_deep(engine_name: str, cli_path: str = "") -> dict:
+def _call_acp_impl(fn, cli_path: str, deadline):
+    """调用 ACP 探活实现；实现支持 deadline 则传入（Issue #5371 预算向下传递）。
+
+    实现签名以 `deadline=None` 为可选参数（agent.py 三个 ACP 实现）；不支持该
+    参数的历史实现（如 codearts_acp）保持原调用——外层注册探测的 wait_for 仍是
+    总兜底。
+    """
+    import inspect
+    try:
+        _supports = "deadline" in inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        _supports = False
+    if deadline is not None and _supports:
+        return fn(cli_path, deadline=deadline)
+    return fn(cli_path)
+
+
+def probe_deep(engine_name: str, cli_path: str = "", deadline=None) -> dict:
     """深探单点分派：按 descriptor probe.mode/impl/command 派发，无名字分支。
 
     返回口径沿既有 worker/insight 结果 dict：{status: ok|fail|skip,
     latency, error[, output]}。
+
+    Issue #5371：deadline（monotonic 绝对时刻）可选。传了就把剩余预算作为本次
+    探测的上限（cli_run 的 subprocess timeout / ACP 各步 timeout 都取 min），
+    预算耗尽立即返回 fail 而不是继续起子进程。
     """
     from src.domains.runtime.engine.descriptor import get_registry
     d = get_registry().get(engine_name)
@@ -115,8 +188,12 @@ def probe_deep(engine_name: str, cli_path: str = "") -> dict:
         if not token or token not in _ACP_IMPLS:
             return {"status": "fail", "latency": 0,
                     "error": f"probe.mode=acp_handshake 但 impl 未注册: {token!r}"}
+        _remaining = probe_remaining(deadline)
+        if _remaining is not None and _remaining <= 0:
+            return {"status": "fail", "latency": 0,
+                    "error": "probe budget exhausted before acp handshake"}
         fn = _load_hook(_ACP_IMPLS, token)
-        return fn(cli_path)
+        return _call_acp_impl(fn, cli_path, deadline)
 
     if mode == "none":
         return {"status": "skip", "latency": 0, "error": "probe.mode=none"}
@@ -163,10 +240,15 @@ def probe_deep(engine_name: str, cli_path: str = "") -> dict:
         except Exception as e:
             log.warning(f"{engine_name} probe env hook failed: {e}")
     start = time.time()
+    _remaining = probe_remaining(deadline)
+    if _remaining is not None and _remaining <= 0:
+        return {"status": "fail", "latency": 0,
+                "error": "probe budget exhausted before cli_run"}
+    _timeout = _PROBE_TIMEOUT if _remaining is None else min(float(_PROBE_TIMEOUT), _remaining)
     try:
         result = subprocess.run(
             cmd, capture_output=True, text=True,
-            timeout=_PROBE_TIMEOUT, stdin=subprocess.DEVNULL, env=env,
+            timeout=_timeout, stdin=subprocess.DEVNULL, env=env,
         )
         latency = round(time.time() - start, 1)
         if result.returncode == 0:
@@ -176,7 +258,7 @@ def probe_deep(engine_name: str, cli_path: str = "") -> dict:
         return {"status": "fail", "latency": latency, "error": f"exit={result.returncode}: {err}"}
     except subprocess.TimeoutExpired:
         return {"status": "fail", "latency": round(time.time() - start, 1),
-                "error": f"timeout ({_PROBE_TIMEOUT}s)"}
+                "error": f"timeout ({_timeout:.0f}s)"}
     except FileNotFoundError:
         return {"status": "fail", "latency": 0, "error": "CLI not found"}
     except OSError as e:

@@ -49,6 +49,15 @@ jobs:
           GITCODE_API_TOKEN: test_token
         run: python -m pytest tests/runtime/test_issue_3892_install_worker_register_window.py -v
 
+      - name: "Post-registration probe budget + stall watchdog (issue #5371, PR #2859)"
+        # PR #2859 QA 复审 F1/F2：看门狗按 worker-heartbeat 的 mtime 判停滞，
+        # 而 open('a')+close 在 Windows 同样不保证刷新 mtime——本步骤在 Windows
+        # runner 上实跑心跳严格递增断言与 taskkill /T /F 树级终止源断言，避免
+        # 「健康 worker 每 180s 被误杀」只在 POSIX 绿、Windows 静默回归。
+        env:
+          GITCODE_API_TOKEN: test_token
+        run: python -m pytest tests/runtime/test_issue_5371_probe_budget.py -v
+
 
   linux-backend:
     runs-on: ubuntu-latest
