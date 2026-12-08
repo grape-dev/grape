@@ -12,7 +12,7 @@
 - 空值哨兵：未传 / `null` / `""` 等价「不更新」（`[]` 亦不更新，无法清空标签）
 - 机器契约：模型 schema 与落盘 openapi.json 的 labels 分支只含 array(string)/null，
   不含 string——与 docs/help 文档面的「仅字符串数组」一致（QA 复审硬违规 1）
-- pulls update 的 labels 仍接受 str|list（#581 存量行为，不在本 Issue 范围）
+- pulls update 的 labels 已划出会话写面（#6383），pulls update 会话通道 403；模型层类型放宽仅存于用户级凭据通道
 """
 import json
 import pathlib

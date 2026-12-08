@@ -1,11 +1,12 @@
 """Issue #581：issues/pulls update labels 双通道适配测试.
 
 覆盖：
-- GitHub 通道：labels 数组 → 字符串数组直传（pulls update 仍接受 str|list）
-- GitCode 通道：labels 数组 join 为逗号字符串（pulls update 逗号字符串原样透传保持存量行为）
+- GitHub 通道：labels 数组 → 字符串数组直传
+- GitCode 通道：labels 数组 join 为逗号字符串
 - 空项/边界：空列表、纯空白项
-- Pydantic 模型：pulls update labels 接受 str|list（CLI --json 数组不再 422）；
-  issues update labels 仅接受字符串数组（#4323 收紧）
+- Pydantic 模型：pulls update labels 模型层接受 str|list（CLI --json 数组不再 422）；
+  #6383 起会话 token 的 /pulls 标签 PATCH 在入上游前 403，模型层接受仅供用户级凭据通道
+- issues update labels 仅接受字符串数组（#4323 收紧）
 - 交叉引用：issues update 的标签类型拒绝（非数组 → 422、零上游调用）由
   tests/runtime/test_issue_4323_labels_type_validation.py 独占断言，本文件不重复
 """

@@ -10,8 +10,8 @@
 
 ## 目标
 
-1. 为会话 token（tk_）提供 `pulls update` 的**字段级受限写通道**：仅允许 `body`/`title`/`labels`
-   等非敏感元数据；`state`（关闭/重开）等敏感字段维持拒绝。
+1. 为会话 token（tk_）提供 `pulls update` 的**字段级受限写通道**：仅允许 `body`/`title`
+   等非敏感元数据（#6383 起 `labels` 收回用户级面）；`state`（关闭/重开）等敏感字段维持拒绝。
 2. 403 返回**结构化负载**：`reason` + `required_credential` + `next_step`，agent 可据此收敛/降级。
 3. 不放开 `patch state`、合并等敏感操作；接管 token（tko_）不随 tk_ 一并放开该动作。
 
