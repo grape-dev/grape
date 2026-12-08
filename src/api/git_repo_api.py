@@ -1205,6 +1205,86 @@ def _audit_bot_credential(user: dict, repo_key: str, provider: str) -> None:
     except Exception as e:  # noqa: BLE001 - 审计失败不阻断 Git 路径
         log.warning("git-repo bot credential audit failed: %s", e)
 
+def _repo_bot_credential_stage(repo_key: str) -> str:
+    """仓库级 bot 凭据失效阶段：``expired`` / ``undecryptable`` / 空串（未失效）。
+
+    只读既有探针（仓库 bot 行状态、rc 凭据 meta），不新增出站请求；探测失败降级为空串。
+    """
+    if not repo_key:
+        return ""
+    try:
+        from src.domains.mgmt.repo_bot_status import is_invalid as _is_invalid
+        if _is_invalid(repo_key):
+            return "expired"
+    except Exception as e:  # noqa: BLE001 - 探针故障不阻断失败分类
+        log.debug(f"git-repo credential stage probe (invalid) failed ({repo_key}): {e}")
+    try:
+        from src.domains.mgmt.user.db import get_repo_credential_meta as _meta
+        _row = _meta(repo_key, "bot")
+        if _row and _row.get("undecryptable"):
+            return "undecryptable"
+    except Exception as e:  # noqa: BLE001 - 解密探针故障不阻断失败分类
+        log.debug(f"git-repo credential stage probe (decrypt) failed ({repo_key}): {e}")
+    return ""
+
+
+def _classify_credential_failure(provider: str, repo_key: str, source: str,
+                                 resolve_errors: list) -> dict:
+    """凭据失败单一分类：三档 → detail（code/error_code/stage/retryable/hint/action）。
+
+    优先级：解析链异常（解析失败）→ 已过期/密文不可解（已过期）→ 无可用凭据（未配置）。
+    424/502 的既有 status 码与 message 语义保持不变，仅补字段；401 为新增分支。
+    """
+    from src.domains.runtime.vcs.token_error import platform_display_name
+    _prov = platform_display_name(provider) or provider
+    if resolve_errors:
+        _err = resolve_errors[0]
+        return {
+            "code": 502,
+            "error_code": "CREDENTIAL_RESOLVE_FAILED",
+            "provider": provider,
+            "repo_key": repo_key,
+            "stage": "resolve_failed",
+            "retryable": True,
+            "hint": f"{_prov} 仓库 token 解析链路异常（{type(_err).__name__}）",
+            "action": (f"服务端故障：按 provider + repo_key（{repo_key}）聚合告警后重试；"
+                       f"确认 {_prov} 凭据链路恢复后再执行"),
+            "message": f"{provider} 仓库 token 解析失败（{type(_err).__name__}）",
+        }
+    _stage = _repo_bot_credential_stage(repo_key)
+    if _stage:
+        _why = ("仓库 bot 凭据已过期" if _stage == "expired"
+                else "凭据密文不可解（密钥变更或密文损坏）")
+        return {
+            "code": 401,
+            "error_code": "CREDENTIAL_EXPIRED",
+            "provider": provider,
+            "repo_key": repo_key,
+            "stage": _stage,
+            "retryable": False,
+            "hint": f"{_prov} {_why}",
+            "action": (f"重新绑定仓库 bot token：PUT /api/admin/repo-platforms/{provider}/bot；"
+                       f"或重走 OAuth 绑定刷新凭据"),
+            "message": f"{provider} 该仓库凭据已失效（{_stage}）",
+        }
+    return {
+        "code": 424,
+        "error_code": "CREDENTIAL_NOT_CONFIGURED",
+        "provider": provider,
+        "repo_key": repo_key,
+        "credential_source": source,
+        "stage": "not_configured",
+        "retryable": False,
+        "hint": f"{_prov} 该仓库无可用凭据（无仓库 bot，全局 bot 来源链结论={source}）",
+        "action": (f"请在管理面配置仓库 bot：PUT /api/admin/repo-platforms/{provider}/bot，"
+                   f"或写 meta global_bot_{provider}_token"),
+        "message": (f"{provider} 该仓库无可用凭据（无仓库 bot；路径 A 全局 bot 来源链"
+                    f"「平台行 → meta → 种子文件」结论={source}）；"
+                    f"请在管理面配置 PUT /api/admin/repo-platforms/{provider}/bot "
+                    f"或写 meta global_bot_{provider}_token"),
+    }
+
+
 def _repo_token(owner: str, repo: str, user: dict, provider: str = "") -> str:
     """解析仓库平台 token（git-repo 透传端点共用）。
 
@@ -1217,11 +1297,14 @@ def _repo_token(owner: str, repo: str, user: dict, provider: str = "") -> str:
     - chat agent → **用户 token**（用户身份）
     - devops 事件 agent → **仓库 bot token**（仓库身份）
     - 一种缺失 → 交叉回退；bot + 用户链均返回空 → **424** `CREDENTIAL_NOT_CONFIGURED`
-      （配置问题，可自助修复）；链上解析异常 → **502** `CREDENTIAL_RESOLVE_FAILED`
-      （服务端故障，需查链路）。
+      （配置问题，可自助修复）；仓库 bot 凭据已过期/密文不可解 → **401** `CREDENTIAL_EXPIRED`；
+      链上解析异常 → **502** `CREDENTIAL_RESOLVE_FAILED`（服务端故障，需查链路）。
     """
     if not _is_supported_provider(provider):
         raise ValueError(f"Git provider 未支持: {provider}")
+    # Issue #6326：owner 可能带平台前缀（repo_key 派生面），拼 _ident/rk 前剥离同名前缀一次。
+    # 不剥则 owner="gitee:owner" 拼出 gitee:gitee:owner/repo，仓库级凭据必漏；幂等（裸 owner 不变）。
+    owner = _strip_owner_prefix(provider, owner)
     # Issue #4087：出站前硬校验 owner/repo——空段/含 '/' → 400 INVALID_REPO_FULL_NAME，
     # bot 账号当 owner → 400 REPO_OWNER_IS_BOT；不让畸形身份拼进上游路径。
     from src.kernel.repo_key import validate_owner_repo
@@ -1358,13 +1441,8 @@ def _repo_token(owner: str, repo: str, user: dict, provider: str = "") -> str:
         _err = _resolve_errors[0]
         log.warning(f"git-repo token resolve failed ({rk}, provider={provider}): "
                     f"{type(_err).__name__}: {_err}")
-        raise HTTPException(status_code=502, detail={
-            "code": 502,
-            "error_code": "CREDENTIAL_RESOLVE_FAILED",
-            "provider": provider,
-            "repo_key": rk,
-            "message": f"{provider} 仓库 token 解析失败（{type(_err).__name__}）",
-        })
+        _detail = _classify_credential_failure(provider, rk, "", _resolve_errors)
+        raise HTTPException(status_code=_detail["code"], detail=_detail)
     _source = "none"
     try:
         from src.domains.mgmt.public import global_bot_token_source as _gb_source
@@ -1374,17 +1452,8 @@ def _repo_token(owner: str, repo: str, user: dict, provider: str = "") -> str:
     # 424 = 可判定、可自助修复的凭据问题（与 GET /api/repos/{owner}/{repo}/git-credential
     # 的 424 同口径：两端的符号码同名同值，都落在 `error_code` 字段——客户端只认这一个
     # 字段判档位，不必再区分一端是 int `code`、一端是语法码。
-    raise HTTPException(status_code=424, detail={
-        "code": 424,
-        "error_code": "CREDENTIAL_NOT_CONFIGURED",
-        "provider": provider,
-        "repo_key": rk,
-        "credential_source": _source,
-        "message": (f"{provider} 该仓库无可用凭据（无仓库 bot；路径 A 全局 bot 来源链"
-                    f"「平台行 → meta → 种子文件」结论={_source}）；"
-                    f"请在管理面配置 PUT /api/admin/repo-platforms/{provider}/bot "
-                    f"或写 meta global_bot_{provider}_token"),
-    })
+    _detail = _classify_credential_failure(provider, rk, _source, [])
+    raise HTTPException(status_code=_detail["code"], detail=_detail)
 
 
 def _vcs_url(owner: str, repo: str, subpath: str, params: dict | None = None,

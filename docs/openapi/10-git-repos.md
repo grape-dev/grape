@@ -582,10 +582,12 @@ provider 透传（GitHub/GitCode 字段一致，Issue #632 对齐 #577）。
 | 码 | 含义（message 英文） | body |
 |----|------|------|
 | 401 | Unauthorized（缺失/无效 API Key） | `{"detail":{"code":401,"message":"Not logged in"}}` |
+| 401 | Credential expired（仓库 bot 凭据已过期 / 密文不可解，Issue #6326） | `{"detail":{"code":401,"error_code":"CREDENTIAL_EXPIRED","provider":"gitee","repo_key":"gitee:owner/repo","stage":"expired","retryable":false,"hint":"...","action":"..."}}` |
 | 403 | Forbidden（写操作/白名单外 path/未知 provider） | `{"detail":{"code":403,"message":"Forbidden"}}` |
 | 404 | Not Found（资源不存在/无权） | `{"detail":{"code":404,"message":"Not Found"}}` |
 | 400 | Bad Request（参数缺失/校验失败） | `{"detail":{"code":400,"message":"Invalid parameter"}}` |
-| 502 | Bad Gateway（平台 token 解析失败） | `{"detail":{"code":502,"message":"Git repository token resolve failed"}}` |
+| 424 | Credential not configured（无仓库 bot / 全局 bot 链均空，可自助修复） | `{"detail":{"code":424,"error_code":"CREDENTIAL_NOT_CONFIGURED","provider":"gitee","repo_key":"gitee:owner/repo","credential_source":"none","stage":"not_configured","retryable":false,"hint":"...","action":"..."}}` |
+| 502 | Bad Gateway（凭据解析链路异常，可重试） | `{"detail":{"code":502,"error_code":"CREDENTIAL_RESOLVE_FAILED","provider":"gitee","repo_key":"gitee:owner/repo","stage":"resolve_failed","retryable":true,"hint":"...","action":"..."}}` |
 | 429 | Too Many Requests（平台限流 400/min，4000/hour） | 透传 |
 
 > 技能迁移后：`gitcode-api-reference.md` 中 `api.gitcode.com/api/v5` → `{{SERVER_URL}}/api/git-repo/...`；认证 `$BOT_GITCODE_TOKEN` → `$GRAPE_API_TOKEN`。

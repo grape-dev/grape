@@ -27,6 +27,8 @@ class CredentialErrorCode(str, Enum):
     CREDENTIAL_USERNAME_MISMATCH = "CREDENTIAL_USERNAME_MISMATCH"  # 用户名与令牌账号不一致 → 400
     CREDENTIAL_TOKEN_REJECTED_UPSTREAM = "CREDENTIAL_TOKEN_REJECTED_UPSTREAM"  # 上游 401 → 401
     CREDENTIAL_PERMISSION_DENIED = "CREDENTIAL_PERMISSION_DENIED"  # 令牌无权访问仓库 → 403
+    # Issue #6326：仓库 bot 凭据已过期/密文不可解（既有 401 分支，增量码）。
+    CREDENTIAL_EXPIRED = "CREDENTIAL_EXPIRED"  # 已过期/密文不可解 → 401
     # ---- Issue #5980：受控判据仓 git 写通道 ----
     CRITERIA_REPO_WRITE_NOT_GRANTED = "CRITERIA_REPO_WRITE_NOT_GRANTED"  # 凭据类型无该能力位 → 403
     CRITERIA_REPO_NOT_ALLOWED = "CRITERIA_REPO_NOT_ALLOWED"      # 目标仓不在受控名单 → 403
@@ -61,6 +63,10 @@ CREDENTIAL_ERROR_MESSAGES: dict[str, str] = {
     CredentialErrorCode.CREDENTIAL_PERMISSION_DENIED.value: (
         "令牌账号无权访问该仓库（403）：请确认令牌账号是该仓库成员且有克隆/推送权限，"
         "或改用有权限的令牌"),
+    # Issue #6326：仓库 bot 凭据已过期 / 密文不可解。
+    CredentialErrorCode.CREDENTIAL_EXPIRED.value: (
+        "仓库 bot 凭据已失效或密文不可解（已过期/密钥变更）："
+        "请重新绑定仓库 bot token，或重走 OAuth 绑定刷新凭据"),
     # ---- Issue #5980：受控判据仓 git 写通道 ----
     CredentialErrorCode.CRITERIA_REPO_WRITE_NOT_GRANTED.value: (
         "当前凭据类型未登记受控判据仓 git 写能力（capability=criteria_repo_write，仅用户级 API Key）："
@@ -89,6 +95,8 @@ CREDENTIAL_ERROR_HTTP_STATUS: dict[str, int] = {
     CredentialErrorCode.CREDENTIAL_USERNAME_MISMATCH.value: 400,
     CredentialErrorCode.CREDENTIAL_TOKEN_REJECTED_UPSTREAM.value: 401,
     CredentialErrorCode.CREDENTIAL_PERMISSION_DENIED.value: 403,
+    # Issue #6326：已过期/密文不可解 → 401
+    CredentialErrorCode.CREDENTIAL_EXPIRED.value: 401,
     # Issue #5980：403 = 凭据类型/目标仓不满足；424 = 可自助修复的配置缺失
     CredentialErrorCode.CRITERIA_REPO_WRITE_NOT_GRANTED.value: 403,
     CredentialErrorCode.CRITERIA_REPO_NOT_ALLOWED.value: 403,
