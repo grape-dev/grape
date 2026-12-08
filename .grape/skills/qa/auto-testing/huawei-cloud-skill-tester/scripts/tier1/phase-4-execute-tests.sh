@@ -647,9 +647,7 @@ PYEOF
     echo "============================================================"
     echo "📋 以下 ${manual_count} 个用例因缺少业务数据需手工测试:"
     echo "============================================================"
-    local manual_base; manual_base="${TASK_TMPDIR:-${SESSION_DIR:-}}"
-    [ -n "$manual_base" ] || manual_base="$(mktemp -d)"
-    local manual_tmp; manual_tmp=$(mktemp "$manual_base/manual_test_XXXXXX.json")
+    local manual_tmp; manual_tmp=$(mktemp "${TMPDIR:-/tmp}/manual_test_XXXXXX.json")
     echo "$json_output" > "$manual_tmp"
     local manual_display_py_tmp; manual_display_py_tmp=$(mktemp)
     cat > "$manual_display_py_tmp" << 'PYEOF'

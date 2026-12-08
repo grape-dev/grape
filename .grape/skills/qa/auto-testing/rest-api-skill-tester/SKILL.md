@@ -11,8 +11,6 @@ tools:
   - git
 ---
 
-> 临时目录：见仓库根 `references/temp-dir-snippet.md`（先执行片段取 `TMP`/`RUN`；下文 `"$RUN/..."` 均指该片段的 `$RUN`，每次运行唯一子目录）。
-
 # REST API Skill Tester（通用REST API skill功能验证）v2.1
 
 ## 一、安全硬约束（必须遵守）
@@ -99,7 +97,7 @@ Don't use for: 创建 skill（creator 职责）/ 修改 skill 内容（只读验
 - 凭据检测：前缀推导 → 项目知识（secrets.{PREFIX}_*）→ 环境变量扫描（{PREFIX} 开头 + USERNAME/PASSWORD/TOKEN/API_KEY）→ 读到后 export；auth_type=none 跳过凭据检测；凭据缺失 → ⛔ 终止
 - 测试策略（按 HTTP 方法分类动态适配）：
   - **只读查询类**（GET：list-* / get-*）→ 自动真实调用 API，验证返回数据（非空/字段完整/退出码 0）
-  - **变更类**（POST/PUT/DELETE：create-* / update-* / delete-*）→ 自动执行 + 自动清理（不留垃圾数据）——**同一资源按生命周期顺序**：先 create 拿真实 ID（test-vars.json 里 `--id 1` 是示例值——用 create 返回的真实 ID 替换），再用真实 ID 执行 get/update/delete；文件上传测试前自动建临时测试文件（`echo "test" > "$RUN/test-upload.txt"`），测完清理
+  - **变更类**（POST/PUT/DELETE：create-* / update-* / delete-*）→ 自动执行 + 自动清理（不留垃圾数据）——**同一资源按生命周期顺序**：先 create 拿真实 ID（test-vars.json 里 `--id 1` 是示例值——用 create 返回的真实 ID 替换），再用真实 ID 执行 get/update/delete；文件上传测试前自动建临时测试文件（`echo "test" > /tmp/test-upload.txt`），测完清理
   - **cleanup 执行**：test-vars.json 的 cleanup 是描述性文本（如「执行 delete-article 删除刚创建的测试资源」）——agent 执行 create 后从返回 JSON **递归找 ID**（顶层 id/article_id/aid → 嵌套 data.id/data.article_id），自行拼接 cleanup 命令执行；找不到 ID → 记录警告「⚠️ cleanup 未执行：返回结果无 ID 字段」（不算测试失败）
 - 失败 → 记录原因（退出码/报错/API 错误码）
 - ⚠️ Real-Environment First——**不使用 mock 模式**

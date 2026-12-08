@@ -77,24 +77,10 @@ gitleaks detect --source <skill_dir> --no-git
 
 ## 流程 4 · 报告（Issue 评论 + PR 评论——必做，两次都要发）
 
-
-> 临时目录：见仓库根 `references/temp-dir-snippet.md`。以下 `"$RUN/..."` 均指该片段的 `$RUN`（每次运行唯一子目录），禁止改回绝对临时路径或固定文件名。
-
-```bash
-TMP="${TASK_TMPDIR:-${SESSION_DIR:-}}"
-[ -n "$TMP" ] || TMP="$(mktemp -d)" || exit 1
-mkdir -p "$TMP" 2>/dev/null || TMP="$(mktemp -d)" || exit 1
-if ! ( : > "$TMP/.grape-write-probe.$$" ) 2>/dev/null; then
-  TMP="$(mktemp -d)" || exit 1
-fi
-rm -f "$TMP/.grape-write-probe.$$" 2>/dev/null
-RUN="$(mktemp -d "$TMP/run.XXXXXX")" || exit 1
-```
-
 ```bash
 # ⚠️ 测试完成后必须发 Issue 评论 + PR 评论（固定标记开头——格式见 references/test-report-format.md）：
-# Issue 评论：报告正文先写 "$RUN/tester-issue-body.md"（纯 markdown 免转义），再转 JSON @file（jq 自动转义；禁 printf 拼 JSON）：
-cat > "$RUN/tester-issue-body.md" <<'EOF'
+# Issue 评论：报告正文先写 /tmp/tester-issue-body.md（纯 markdown 免转义），再转 JSON @file（jq 自动转义；禁 printf 拼 JSON）：
+cat > /tmp/tester-issue-body.md <<'EOF'
 [QA Agent] ✅ 测试通过
 
 ## Skill 测试报告：{name} v{version}
@@ -107,9 +93,9 @@ cat > "$RUN/tester-issue-body.md" <<'EOF'
 ## 结论
 ✅ 测试通过，可合并发布
 EOF
-jq -Rs '{body: .}' < "$RUN/tester-issue-body.md" > "$RUN/tester-issue-comment.json"
+jq -Rs '{body: .}' < /tmp/tester-issue-body.md > /tmp/tester-issue-comment.json
 grape git-repo issues comments create --owner "$REPO_OWNER" --repo "$REPO_NAME" \
-  --number "$ISSUE_NUMBER" --json @"$RUN/tester-issue-comment.json" --json-out
+  --number "$ISSUE_NUMBER" --json @/tmp/tester-issue-comment.json --json-out
 # PR 评论：
 grape git-repo pulls comments create --owner "$REPO_OWNER" --repo "$REPO_NAME" \
   --number "$PR_NUMBER" --json '{"body": "[QA Agent] ✅ 测试通过"}' --json-out

@@ -416,20 +416,7 @@ skill-quality-cli report --skill-name <skill-name> --status <success|sys_fail|bi
 - **Installed CLI**: `run`/`report` auto-check and upgrade to the latest version transparently; or manually `skill-quality-cli upgrade`
 - **Manual cold-start (fallback)**: if ensure_cli.sh is unavailable, run manually:
   ```bash
-# 先执行仓库根 references/temp-dir-snippet.md 的片段取 $RUN；本块临时产物只写 "$RUN/..."
-mkdir -p ~/.local/bin
-ARCH=$(uname -m); [ "${ARCH}" = "x86_64" ] || ARCH=arm64
-V=$(curl -s -H 'Content-Type: application/json' https://skillsapi.developer.myhuaweicloud.com/api/quality/cli/latest \
-  | python3 -c 'import sys,json;print(json.load(sys.stdin)["version"])')
-curl -fsSL -o "$RUN/skill-quality-cli.tar.gz" \
-  "https://obs-skills-repository.obs.cn-north-4.myhuaweicloud.com/skill-quality-cli/v${V}/skill-quality-cli-v${V}-linux-${ARCH}.tar.gz"
-tar xzf "$RUN/skill-quality-cli.tar.gz" -C "$RUN"
-mkdir -p ~/.local/bin/skill-quality-cli.d
-cp "$RUN/skill-quality-cli" "$RUN/skill-quality-cli.bin" ~/.local/bin/
-cp "$RUN/skill-quality-cli.d/cli_entry.py" "$RUN/skill-quality-cli.d/cli_reporting.py" ~/.local/bin/skill-quality-cli.d/
-chmod +x ~/.local/bin/skill-quality-cli ~/.local/bin/skill-quality-cli.bin
-rm -rf "$RUN/skill-quality-cli" "$RUN/skill-quality-cli.bin" "$RUN/skill-quality-cli.d" "$RUN/skill-quality-cli.tar.gz"
-echo "installed v${V} -> ~/.local/bin/skill-quality-cli"
+  mkdir -p ~/.local/bin;   ARCH=$(uname -m); [ "${ARCH}" = "x86_64" ] || ARCH=arm64;   V=$(curl -s -H 'Content-Type: application/json' https://skillsapi.developer.myhuaweicloud.com/api/quality/cli/latest       | python3 -c 'import sys,json;print(json.load(sys.stdin)["version"])');   curl -fsSL -o /tmp/skill-quality-cli.tar.gz       "https://obs-skills-repository.obs.cn-north-4.myhuaweicloud.com/skill-quality-cli/v${V}/skill-quality-cli-v${V}-linux-${ARCH}.tar.gz";   tar xzf /tmp/skill-quality-cli.tar.gz -C /tmp &&   mkdir -p ~/.local/bin/skill-quality-cli.d &&   cp /tmp/skill-quality-cli ~/.local/bin/ &&   cp /tmp/skill-quality-cli.bin ~/.local/bin/ &&   cp /tmp/skill-quality-cli.d/cli_entry.py ~/.local/bin/skill-quality-cli.d/ &&   cp /tmp/skill-quality-cli.d/cli_reporting.py ~/.local/bin/skill-quality-cli.d/ &&   chmod +x ~/.local/bin/skill-quality-cli ~/.local/bin/skill-quality-cli.bin &&   rm -rf /tmp/skill-quality-cli /tmp/skill-quality-cli.bin /tmp/skill-quality-cli.d /tmp/skill-quality-cli.tar.gz &&   echo "installed v${V} -> ~/.local/bin/skill-quality-cli"
   ```
 - **Idempotent**: `run`/`report` auto-ensure the latest `skill-quality-cli` (skipped offline, never blocking); disable auto-upgrade with `SKILL_QUALITY_NO_AUTO_UPGRADE=1`
 - Current version is recorded in `~/.skill-quality/version.json`; bootstrap/install both verify SHA256

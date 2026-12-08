@@ -38,27 +38,13 @@ grape git-repo issues comments list --owner "${REPO_FULL_NAME%/*}" --repo "${REP
 
 ## Step 1 · 拉取三份规范
 
-
-> 临时目录：见仓库根 `references/temp-dir-snippet.md`。以下 `"$RUN/..."` 均指该片段的 `$RUN`（每次运行唯一子目录），禁止改回绝对临时路径或固定文件名。
-
-```bash
-TMP="${TASK_TMPDIR:-${SESSION_DIR:-}}"
-[ -n "$TMP" ] || TMP="$(mktemp -d)" || exit 1
-mkdir -p "$TMP" 2>/dev/null || TMP="$(mktemp -d)" || exit 1
-if ! ( : > "$TMP/.grape-write-probe.$$" ) 2>/dev/null; then
-  TMP="$(mktemp -d)" || exit 1
-fi
-rm -f "$TMP/.grape-write-probe.$$" 2>/dev/null
-RUN="$(mktemp -d "$TMP/run.XXXXXX")" || exit 1
-```
-
 ```bash
 node common-skill-tester/scripts/fetch_specs.js                              # 全部三份，输出合并 JSON
 node common-skill-tester/scripts/fetch_specs.js --type lint                  # 只拉 lint 检查点
 node common-skill-tester/scripts/fetch_specs.js --type test                  # 只拉功能测试点
 node common-skill-tester/scripts/fetch_specs.js --type audit                 # 只拉安全审计规则
 node common-skill-tester/scripts/fetch_specs.js "https://...json" --type lint  # 自定义 URL
-node common-skill-tester/scripts/fetch_specs.js -o "$RUN/specs.json"           # 保存到文件（断点续跑/复查）
+node common-skill-tester/scripts/fetch_specs.js -o /tmp/specs.json           # 保存到文件（断点续跑/复查）
 ```
 
 - 拉取策略：raw URL 失败 → 自动回退 gitcode API v5（base64 解码）→ 仍失败该套件标记「未执行(原因)」其余照常
@@ -146,8 +132,8 @@ node common-skill-tester/scripts/fetch_specs.js -o "$RUN/specs.json"           #
 
 ```bash
 # ⚠️ 必须发 Issue 评论 + PR 评论（body 首行固定标记；长 body 先写文件再 --json @file 防 shell 转义）：
-# Issue 评论（完整报告）：正文先写 "$RUN/tester-issue-body.md"（纯 markdown 免转义），再转 JSON @file（jq 自动转义；禁 printf 拼 JSON）：
-cat > "$RUN/tester-issue-body.md" <<'EOF'
+# Issue 评论（完整报告）：正文先写 /tmp/tester-issue-body.md（纯 markdown 免转义），再转 JSON @file（jq 自动转义；禁 printf 拼 JSON）：
+cat > /tmp/tester-issue-body.md <<'EOF'
 [QA Agent] ✅ 测试通过
 
 ## Skill 测试报告：{name} v{version}
@@ -165,9 +151,9 @@ cat > "$RUN/tester-issue-body.md" <<'EOF'
 ## 建议项
 - （warn 时列；无则写「无」）
 EOF
-jq -Rs '{body: .}' < "$RUN/tester-issue-body.md" > "$RUN/tester-issue-comment.json"
+jq -Rs '{body: .}' < /tmp/tester-issue-body.md > /tmp/tester-issue-comment.json
 grape git-repo issues comments create --owner "${REPO_FULL_NAME%/*}" --repo "${REPO_FULL_NAME#*/}" \
-  --number "$ISSUE_NUMBER" --json @"$RUN/tester-issue-comment.json" --json-out
+  --number "$ISSUE_NUMBER" --json @/tmp/tester-issue-comment.json --json-out
 # PR 评论（简短结论）：
 grape git-repo pulls comments create --owner "${REPO_FULL_NAME%/*}" --repo "${REPO_FULL_NAME#*/}" \
   --number "$PR_NUMBER" --json '{"body": "[QA Agent] ✅ 测试通过"}' --json-out
