@@ -123,8 +123,8 @@ def _output_size(stdout_path: str, stderr_path: str) -> int:
             continue
         try:
             total += os.path.getsize(path)
-        except OSError:
-            pass
+        except OSError as e:
+            log.debug(f"resource_stack: output size probe skipped {path}: {e}")
     return total
 
 

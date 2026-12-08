@@ -8,8 +8,11 @@ repo_key 探测候选脚本在目标 ref 上是否存在，供 prompt 下发侧�
 from __future__ import annotations
 
 from src.kernel.config import log
-# 候选清单单一来源：kernel prompt_builder.QA_GATE_SCRIPT_CANDIDATES（优先 check-all.sh）。
-from src.kernel.prompt_builder import QA_GATE_SCRIPT_CANDIDATES
+
+# 候选清单（Issue #5409 复审后自 prompt_builder 迁入本模块，优先 check-all.sh）：
+# prompt_builder 门禁段已收敛为 _resolve_review_gate_plan 单一入口（复用
+# repogit.probe_gate_entry），不再持有候选常量；本探测路径的候选在此单一来源。
+QA_GATE_SCRIPT_CANDIDATES = ("scripts/check-all.sh", "scripts/run-checks.sh")
 
 
 def probe_qa_gate_scripts(repo_key: str, ref: str = "", token: str = "") -> list[str]:

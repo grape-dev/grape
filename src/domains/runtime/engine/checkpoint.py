@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import threading
@@ -22,6 +23,8 @@ import time
 from collections import deque
 from datetime import datetime, timezone
 from typing import Any, Deque, Dict, List, Optional, Tuple
+
+log = logging.getLogger("devops-bot")
 
 #: 默认落盘间隔（秒）——超时被杀前至少有一个可用快照的粒度
 DEFAULT_FLUSH_INTERVAL = 60.0
@@ -85,9 +88,10 @@ class _PathWriteLock:
             try:
                 import fcntl
                 fcntl.flock(self._fd, fcntl.LOCK_EX)
-            except Exception:
-                pass
-        except Exception:
+            except Exception as e:
+                log.debug(f"checkpoint: flock(LOCK_EX) degraded to lockless: {e}")
+        except Exception as e:
+            log.debug(f"checkpoint: write lock setup degraded: {e}")
             self._fd = None
         return self
 
@@ -270,8 +274,8 @@ class TaskCheckpoint:
                 if isinstance(extra, dict):
                     for k, v in extra.items():
                         snap.setdefault(k, v)
-            except Exception:
-                pass
+            except Exception as e:
+                log.debug(f"checkpoint: snapshot provider skipped: {e}")
         return snap or None
 
     # ---- 写侧 ----
@@ -331,8 +335,8 @@ class TaskCheckpoint:
             for p in (self.path, self.path + ".tmp"):
                 try:
                     os.remove(p)
-                except OSError:
-                    pass
+                except OSError as e:
+                    log.debug(f"checkpoint: clear() skipped {p}: {e}")
 
     # ---- 读侧 ----
 

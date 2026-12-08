@@ -29,25 +29,45 @@ def _qa_review_evt() -> dict:
     }
 
 
-def test_prompt_uses_check_all_and_not_run_checks():
+def test_prompt_uses_check_all_and_not_run_checks(monkeypatch):
+    import src.kernel.prompt_builder as pb
     from src.kernel.prompt_builder import build_devops_agent_prompt
 
+    # #5409 复审后门禁段为单一入口（_resolve_review_gate_plan → render_gate_section）；
+    # 探测命中 check-all.sh 时复跑指令锚定 check-all.sh，run-checks 仅出现在
+    # 降级分支的「不得执行」措辞里，不再作为复跑入口。
+    monkeypatch.setattr(pb, "_probe_review_gate", lambda *a, **k: {
+        "found": True, "path": "scripts/check-all.sh",
+        "command": "bash scripts/check-all.sh",
+        "commands": ["bash scripts/check-all.sh"], "detail": "candidate",
+        "pr_commands": []})
     prompt = build_devops_agent_prompt(_qa_review_evt(), [], "", ["qa"], agent_type="qa")
-    assert "scripts/check-all.sh" in prompt
-    # 基线 #5321/#5264 引入按仓库实际形态探测门禁入口，run-checks.sh 仅作为
-    # 「是否存在」的条件分支出现，不再是硬编码的唯一门禁入口；此处守护 #5317 语义：
-    # 不存在无条件把 run-checks.sh 当作复跑入口的写法。
-    assert "- 门禁 `scripts/run-checks.sh` 在该 head 上复跑" not in prompt
+    assert "门禁 `bash scripts/check-all.sh` 在该 head 上复跑" in prompt
+    assert "- 门禁 `bash scripts/run-checks.sh` 在该 head 上复跑" not in prompt
 
 
-def test_prompt_distinguishes_entry_and_interpreter_errors():
+def test_prompt_distinguishes_entry_and_interpreter_errors(monkeypatch):
+    import src.kernel.prompt_builder as pb
     from src.kernel.prompt_builder import build_devops_agent_prompt
+    from src.domains.runtime.pipeline import event_pipeline as epl
 
+    # 门禁入口缺失：prompt 侧显式标注「探测未命中 + 结论标注降级原因」，
+    # 不得声称门禁通过（与代码回归 finding 可区分的降级留痕）。
+    monkeypatch.setattr(pb, "_probe_review_gate", lambda *a, **k: {
+        "found": False, "path": "", "command": "", "commands": [],
+        "detail": "not_found", "pr_commands": []})
     prompt = build_devops_agent_prompt(_qa_review_evt(), [], "", ["qa"], agent_type="qa")
-    assert "门禁入口缺失（environment）" in prompt
-    assert "解释器不可用（environment）" in prompt
-    assert "export GRAPE_PYTHON=/opt/grape/.venv/bin/python" in prompt
-    assert "代码回归 finding" in prompt
+    assert "门禁入口探测未命中" in prompt
+    assert "gate_probe_missing" in prompt
+    assert "不得声称门禁通过" in prompt
+
+    # 解释器口径：#5409 复审后 prompt 不再内联 export 段，GRAPE_PYTHON 注入收敛到
+    # 任务 env（环境段）——默认部署 venv，可被 GRAPE_TASK_PYTHON/GRAPE_PYTHON 覆盖。
+    monkeypatch.delenv("GRAPE_TASK_PYTHON", raising=False)
+    monkeypatch.delenv("GRAPE_PYTHON", raising=False)
+    env: dict = {}
+    epl._inject_task_python_env(env, "qa")
+    assert env["GRAPE_PYTHON"] == "/opt/grape/.venv/bin/python"
 
 
 def test_inject_task_python_env_qa_default(monkeypatch):
