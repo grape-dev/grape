@@ -39,7 +39,7 @@ _SHIM_TEMPLATE = """{marker}
 # dsh scrubs GRAPE_SESSION_TOKEN from the parent env; re-export it from the
 # credential file before any non-interactive command runs.
 if [ -z "${{GRAPE_SESSION_TOKEN:-}}" ] && [ -n "${{GRAPE_AUTH_FILE:-}}" ] && [ -r "${{GRAPE_AUTH_FILE}}" ]; then
-  GRAPE_SESSION_TOKEN="$(cat "${{GRAPE_AUTH_FILE}}" 2>/dev/null | tr -d '\\r\\n')"
+  GRAPE_SESSION_TOKEN="$(cat "${{GRAPE_AUTH_FILE}}" 2>/dev/null | tr -d '[:space:]')"
   export GRAPE_SESSION_TOKEN
 fi
 """
@@ -50,9 +50,41 @@ class SessionTokenFileError(RuntimeError):
 
 
 def read_auth_file_token(path: str) -> str:
-    """读取凭据文件内容并去掉行尾空白；不抛文件内容相关异常细节。"""
+    """读取凭据文件并去除全部空白字符；不抛文件内容相关异常细节。
+
+    与 POSIX ``tr -d '[:space:]'`` / PowerShell ``-replace '\\s',''`` 保持同一口径：
+    多行或带内部空白的文件归一为单个连续 token，避免四份实现各写一套 trim 后漂移。
+    """
     with open(path, "r", encoding="utf-8") as fh:
-        return fh.read().strip()
+        return "".join(fh.read().split())
+
+
+def _sync_auth_file_to_explicit(auth_path: str, token: str, *, source: str) -> bool:
+    """显式 token 与 ``GRAPE_AUTH_FILE`` 并存时，把文件内容刷新为显式 token。
+
+    grape CLI 的通道顺序是 ``--token`` > ``GRAPE_AUTH_FILE`` > ``GRAPE_SESSION_TOKEN``，
+    陈旧凭据文件会压过显式 token；dsh 的 shell shim 也只从文件取值。因此两者值不同时
+    必须把文件校正到显式 token，否则「显式优先」只在进程 env 内成立、下游 CLI/shell
+    仍拿到旧值。只改写已存在的普通文件，失败留痕不判死任务（显式 token 本身可用）。
+    """
+    try:
+        if not os.path.isfile(auth_path):
+            return False
+        current = read_auth_file_token(auth_path)
+        if current == token:
+            return True
+        tmp = f"{auth_path}.{os.getpid()}.sync"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, _AUTH_SHIM_MODE)
+        try:
+            os.write(fd, (token + "\n").encode("utf-8"))
+        finally:
+            os.close(fd)
+        os.replace(tmp, auth_path)
+        return True
+    except Exception as exc:  # noqa: BLE001 - 只暴露异常类型，不带文件内容
+        log.warning("%s: failed to refresh %s (%s): %s", source, AUTH_FILE_ENV,
+                    type(exc).__name__, auth_path)
+        return False
 
 
 def normalize_session_token_env(env: dict, *, strict: bool = False,
@@ -60,12 +92,18 @@ def normalize_session_token_env(env: dict, *, strict: bool = False,
     """把 ``GRAPE_AUTH_FILE`` 归一为 ``GRAPE_SESSION_TOKEN``（就地修改 ``env``）。
 
     优先级：显式 ``GRAPE_SESSION_TOKEN`` > ``GRAPE_AUTH_FILE``。返回是否已有可用 token。
+    两者并存且文件值不同时，会把文件刷新为显式 token（见 :func:`_sync_auth_file_to_explicit`），
+    保证 CLI 文件优先通道与 dsh shim 也解析到显式 token。
 
     ``strict=True`` 时，文件缺失/不可读/为空抛 :class:`SessionTokenFileError`——worker
     启动脚本据此非零退出；``strict=False``（任务进程）只记 error 并返回 False，避免
     历史残留路径把整个任务判死。
     """
-    if (env.get(SESSION_TOKEN_ENV) or "").strip():
+    explicit = (env.get(SESSION_TOKEN_ENV) or "").strip()
+    if explicit:
+        auth_file = (env.get(AUTH_FILE_ENV) or "").strip()
+        if auth_file:
+            _sync_auth_file_to_explicit(auth_file, explicit, source=source)
         return True
     auth_file = (env.get(AUTH_FILE_ENV) or "").strip()
     if not auth_file:
@@ -111,8 +149,10 @@ def _shim_path_for(auth_path: str, cwd: str) -> str:
 
 def _write_shim(cwd: str, auth_path: str) -> str:
     content = render_auth_file_shell_shim()
-    os.makedirs(cwd, exist_ok=True)
     path = _shim_path_for(auth_path, cwd)
+    # cwd 为空时回退到凭据文件所在目录；空串不可 makedirs（F2：此前无条件 makedirs 抛错，
+    # 被 ensure_auth_file_shell_shim 吞成 warning，shim 永远写不出）。
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, _AUTH_SHIM_MODE)
     try:
         os.write(fd, content.encode("utf-8"))

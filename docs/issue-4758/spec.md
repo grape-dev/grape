@@ -31,13 +31,15 @@ Prerequisites 的 `${GRAPE_SESSION_TOKEN:+ok}` 口径一致，消除仅注入文
    `export GRAPE_SESSION_TOKEN`；显式非空不动。文件不可读/为空 → 明确报错并 `exit 1`。
 2. **任务进程**：`agent._execute_task_impl` 与 executor 两条执行链在 env_extra 合并后调用
    `normalize_session_token_env`，把文件内容归一为 token；任务侧文件异常只记 error 不判死任务
-   （严格非零退出由 worker 启动脚本承担）。
+   （严格非零退出由 worker 启动脚本承担）。两者并存且文件值不同时，把陈旧凭据文件刷新为显式
+   token——CLI 文件通道优先级高于环境变量，不刷新会让旧值压过显式 token。
 3. **dsh shell 穿透**：dsh 会 scrub 父环境里匹配 `/KEY|PASSWORD|SECRET|TOKEN/i` 的变量名，
    所以 `prepare_env` 落盘 `GRAPE_AUTH_FILE` 后额外生成 0600 shell shim（`.grape-sess-*.sh`），
    经 `BASH_ENV` 在非交互 bash 启动时从凭据文件重新导出 `GRAPE_SESSION_TOKEN`；随任务凭据
-   文件一并清理。
-4. **CLI 兼容回退**：认证顺序 `--token` > 显式 `GRAPE_SESSION_TOKEN` > `GRAPE_AUTH_FILE` >
-   `GRAPE_API_TOKEN` > config.json；登记到 `grape-cli-reference.md`。
+   文件一并清理。`cwd` 为空时 shim 落到凭据文件所在目录（不再因 `makedirs("")` 静默失败）。
+4. **CLI 兼容回退（实测顺序）**：`--token` > `GRAPE_AUTH_FILE` > `DSH_GRAPE_SESSION_TOKEN` >
+   `GRAPE_SESSION_TOKEN` > `GRAPE_API_TOKEN` > config.json；登记到 `grape-cli-reference.md`。
+   四个归一实现（Python / POSIX / PowerShell / 生成版脚本）统一按「去除全部空白字符」口径读取文件。
 5. **安全**：导出链路不回显 token，不写入日志/命令行参数；shim 文件仅含读取指令，不含 token。
 
 ## Acceptance Criteria

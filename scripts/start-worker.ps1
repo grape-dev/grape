@@ -114,7 +114,8 @@ if (-not $env:GRAPE_SESSION_TOKEN -and $env:GRAPE_AUTH_FILE) {
         exit 1
     }
     $authToken = (Get-Content -LiteralPath $authFile -Raw -ErrorAction SilentlyContinue)
-    if ($null -ne $authToken) { $authToken = $authToken.Trim() }
+    # 与 POSIX `tr -d '[:space:]'` / Python `"".join(split())` 同一口径：去除全部空白字符。
+    if ($null -ne $authToken) { $authToken = $authToken -replace '\s', '' }
     if (-not $authToken) {
         [Console]::Error.WriteLine("[start-worker] ERROR: GRAPE_AUTH_FILE is empty: $authFile (export GRAPE_SESSION_TOKEN or fix the credential file)")
         exit 1
