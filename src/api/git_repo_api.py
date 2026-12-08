@@ -1115,7 +1115,7 @@ def _agent_issue_state_denied(number) -> HTTPException:
 # 集合，端点裁决、契约 description 与 `x-session-token-write-fields` 扩展都从这里派生——
 # help 由契约渲染，契约若另写一份字面量，就会再次出现「文档允许、运行 403」。
 _AGENT_PR_UPDATABLE_FIELDS: Final[frozenset] = frozenset({"title", "body"})
-_AGENT_PR_USER_ONLY_FIELDS: Final[frozenset] = frozenset({"state", "allow_cross_issue"})
+_AGENT_PR_USER_ONLY_FIELDS: Final[frozenset] = frozenset({"labels", "state", "allow_cross_issue"})
 
 
 def _agent_pull_update_scope_note() -> str:
@@ -1185,7 +1185,7 @@ def _agent_pull_update_denied(number: int, fields: "list[str]") -> HTTPException
 def _agent_pull_denied_fields(body) -> "list[str]":
     """本次请求里超出会话 token 可写面的字段名。
 
-    用户级字段（state / allow_cross_issue）不在此处报告：它们各走专用 403 分支，
+    用户级字段（labels / state / allow_cross_issue）不在此处报告：它们各走专用 403 分支，
     报告原因比「不在白名单」更能指向降级路径。
     """
     _fields = set(body.model_dump(exclude_defaults=True))
@@ -4745,7 +4745,8 @@ def update_pull(owner: str, repo: str, number: int, body: PRUpdateBody,
     _body = body.body or ""
     # Issue #6025：会话 token 走字段受限写通道——只有 `_AGENT_PR_UPDATABLE_FIELDS`
     # 内的字段下发上游。用户级字段各有专用 403（reason/required_credential/next_step）：
-    # state（关闭/重开）、allow_cross_issue（跨单写入的显式旁路，Issue #6383）。
+    # labels（标签，Issue #6383 按 Spec v2 收回）、state（关闭/重开）、
+    # allow_cross_issue（跨单写入的显式旁路，Issue #6383）。
     # 非法 state 由下方 B3② 校验统一返回本地 400（对 agent 而言 403 前置，该 400 分支
     # 对 agent 不可达，人机口径一致）。
     _is_agent = _is_agent_caller(user)
@@ -4758,6 +4759,8 @@ def update_pull(owner: str, repo: str, number: int, body: PRUpdateBody,
             raise _agent_pull_cross_issue_denied(number)
         if _state:
             raise _agent_pull_state_denied(number)
+        if "labels" in body.model_dump(exclude_defaults=True):
+            raise _agent_pull_update_denied(number, ["labels"])
     # Issue #6025 QA R1（受控执行）：agent 路径补「本链 PR 目标绑定」——与 merge_pull
     # 同款：先取 PR 详情，把 PR 关联 Issue 号（显式 issues 关联优先，无则回退 body 的
     # #N）传给一致性断言。非本链 PR（关联 Issue 不含当前任务 Issue 且无锚点命中）→

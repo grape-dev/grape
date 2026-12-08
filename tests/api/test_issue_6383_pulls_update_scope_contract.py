@@ -77,6 +77,15 @@ class TestContractDerivesFromRuntimeTable:
     def test_write_face_and_user_only_face_are_disjoint(self):
         assert not (set(gra._AGENT_PR_UPDATABLE_FIELDS) & set(gra._AGENT_PR_USER_ONLY_FIELDS))
 
+    def test_update_body_fields_covered_by_write_and_user_only_faces(self):
+        """`PRUpdateBody` 每个字段必须归入可写面或用户级面——漏一项就是半收敛的字段面。"""
+        body_fields = set(gra.PRUpdateBody.model_fields)
+        writable = set(gra._AGENT_PR_UPDATABLE_FIELDS)
+        user_only = set(gra._AGENT_PR_USER_ONLY_FIELDS)
+        assert body_fields == writable | user_only, (
+            f"未归类字段: {body_fields - (writable | user_only)}；"
+            f"字段表多出: {(writable | user_only) - body_fields}")
+
     def test_operation_stays_session_only(self):
         """tk_ 是该端点的既有通道（#6025），本次只收口字段面，不改 scope 口径。"""
         assert _pull_update_op()["x-token-scope"] == "session_only"
