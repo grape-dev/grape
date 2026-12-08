@@ -1922,15 +1922,12 @@ def resume_issue_after_completed_event(repo_key: str, issue_id: str, seq: int,
     与 :func:`mark_issue_failed_after_event` 对称：节点失败把需求置为 failed，
     该节点随后完成必须把状态拉回，否则卡片停在失败态而流水线已经推进。
     判据（该节点最新流水线事件）与状态翻转由
-    :func:`resume_issue_from_failed_on_latest_event` 在同一条 UPDATE 内完成。
-    异常只记日志，不影响已落库的完成终态。
+    :func:`resume_issue_from_failed_on_latest_event` 在同一条 UPDATE 内完成；
+    该函数自吞异常并记日志，已完成终态不受影响。
     """
-    try:
-        from src.domains.runtime.issues_center import (
-            resume_issue_from_failed_on_latest_event)
-        resume_issue_from_failed_on_latest_event(repo_key, issue_id, seq, agent_type)
-    except Exception as e:
-        log.warning(f"resume issue from failed after completed seq={seq} failed: {e}")
+    from src.domains.runtime.issues_center import (
+        resume_issue_from_failed_on_latest_event)
+    resume_issue_from_failed_on_latest_event(repo_key, issue_id, seq, agent_type)
 
 
 # 向后兼容旧私有名（历史测试/代码引用）。

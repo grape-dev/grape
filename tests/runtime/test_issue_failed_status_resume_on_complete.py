@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """A completed event restores an issue that a failure had set to failed."""
 import os
+import sqlite3
 
 ROOT = os.path.join(os.path.dirname(__file__), "..", "..")
 os.environ.setdefault("DEVOPS_DB_PATH", os.path.join(ROOT, "data", "test_sessions.db"))
@@ -20,8 +21,9 @@ def _clean():
                   "managed_repos", "devops_agent_session"):
             try:
                 c.execute(f"DELETE FROM {t} WHERE repo_key=?", (_REPO,))
-            except Exception:
-                pass
+            except sqlite3.OperationalError:
+                # 旧测试库 schema 可能缺该表；DELETE 的其它失败必须暴露。
+                continue
         db.commit()
 
 
