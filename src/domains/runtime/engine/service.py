@@ -9367,7 +9367,8 @@ def _notify_terminal_failure(task_id: str, task: dict, error, exit_code,
         uid, _conv, _title = im_notify._issue_owner(repo_key, issue_num)
         if uid:
             queued = bool(im_notify.notify_issue_event(
-                repo_key, issue_num, "error", text, event_url=url, fields=fields))
+                repo_key, issue_num, "error", text, event_url=url, fields=fields,
+                dedupe=False))
             out["reason"] = "issue_owner" if queued else "not_queued"
         else:
             res = im_notify.notify_repo_group(repo_key, "error", text,

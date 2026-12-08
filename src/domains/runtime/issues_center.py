@@ -2841,9 +2841,36 @@ def _fire_notify_coro(coro) -> None:
         _NOTIFY_TASKS.add(task)
         task.add_done_callback(_reap_notify_task)
         return
-    from src import api as _api_pkg
-    bm = getattr(getattr(_api_pkg, "main", None), "bot_manager", None)
-    loop = getattr(bm, "loop", None)
+    # 2026-12-08（#6139 现场实测）两处修复：
+    # ① BotManager 无 .loop 属性——旧代码 getattr(bm,"loop") 恒 None → 每次都掉进
+    #   asyncio.run 兜底；
+    # ② asyncio.run 会新建一次性 loop 跑协程，而通知协程内部用共享 aiohttp
+    #   ClientSession（绑定主 loop）→ 跨 loop 调用报 "Event loop is closed"、
+    #   卡片静默丢失（awaiting_input 实测复现，且会污染 session 的 loop 绑定）。
+    # 处置：从 feishu ws 引擎拿真正的主 loop（channel adapter 存有绑定的 loop），
+    # 投 run_coroutine_threadsafe；拿不到则记日志放弃（不再 asyncio.run 硬跑）。
+    loop = None
+    try:
+        # 主 loop 探测（v3，2026-12-08）：FeishuAsync 客户端按 app_id 缓存于
+        # engine_wiring._FEISHU_APIS（session 绑定主 loop）；ws channel 侧
+        # BotContext 也持有 api 引用。逐层探测直到拿到带 loop 的 session。
+        from src.domains.runtime.im import engine_wiring as _ew
+        for _api in (getattr(_ew, "_feishu_api_cache", {}) or {}).values():
+            _sess = getattr(_api, "_session", None)
+            _lp = getattr(_sess, "_loop", None) if _sess else None
+            if _lp is not None and _lp.is_running():
+                loop = _lp
+                break
+        if loop is None:
+            # v3 补充（2026-12-08）：supervisor.start() 在主 loop 上运行并把 loop 存
+            # self._loop——这是 ws 长连接真正的事件循环，最可靠的主 loop 引用。
+            from src.api import main as _api_main
+            _sup = getattr(getattr(_api_main, "im_engine", None), "supervisor", None)
+            _lp = getattr(_sup, "_loop", None)
+            if _lp is not None and _lp.is_running():
+                loop = _lp
+    except Exception as _le:
+        log.debug(f"[im-notify] main loop probe failed: {_le}")
     if loop is not None and loop.is_running():
         try:
             fut = asyncio.run_coroutine_threadsafe(coro, loop)
@@ -2853,10 +2880,9 @@ def _fire_notify_coro(coro) -> None:
             return
         except Exception as e:
             log.warning(f"[im-notify] notify dispatch to main loop failed: {e}")
-    try:
-        asyncio.run(coro)
-    except Exception as e:
-        log.warning(f"[im-notify] background notify run failed: {e}")
+            return
+    log.warning("[im-notify] no main event loop available, drop this notification "
+                 "(asyncio.run would poison the shared aiohttp session's loop binding)")
 
 
 def _issue_status_by_tag(repo_key: str, issue_id: str) -> str:
@@ -2926,18 +2952,46 @@ def maybe_notify_review_point_status(repo_key: str, issue_number: int, new_statu
     - new_status == "pending_review" → 🔎 需求待审核（red，review_points=text）
     - new_status == "awaiting_input" → ❓ 需求待澄清（orange，questions=text）
     其他状态 no-op。best-effort：失败仅日志，不阻断调用方主流程。
-    复用 #1211 卡片模板与 instance 路由（_resolve_issue_notify_targets → 本人 chat bot）。
+
+    2026-12-08（#6139 现场）：async 端点（pending-review/awaiting-input 路由）有
+    running loop → create_task 正常；但同步端点（PUT /status 走线程池）依赖
+    _fire_notify_coro 的主 loop 探测——多轮实测拿不到（wiring cache 懒 session /
+    im_engine 引用链不通），awaiting 卡片反复静默丢失。改为同步入 outbox
+    （enqueue_user_notify：落库即返回，outbox 消费者在主 loop 上发卡），
+    两种端点形态都不再依赖调用方的 loop 上下文。
     """
     try:
         _num = int(issue_number or 0)
         if not _num or new_status not in ("pending_review", "awaiting_input"):
             return
+        from src.domains.runtime.im.notify import enqueue_user_notify
+        # dedupe=False → INSERT OR REPLACE：状态通知的幂等守卫在调用方
+        # （cur != ns 真实变更才进来），outbox 同单号历史终态行（expired/failed）
+        # 不应吞掉新一次的真实状态变更（否则 pending_review↔processing 往返后
+        # 第二次置位永远无卡）。事件桶单号机制覆盖 handoff_alert 的跨周期场景，
+        # 普通状态通知走 replace 直发。
         if new_status == "pending_review":
-            _schedule_pending_review_notify(repo_key, _num, text or "请审核确认交付结果")
+            _text = (f"审核点：{text or '请审核确认交付结果'}")
+            enqueue_user_notify(_resolve_notify_uid(repo_key, _num), "pending_review",
+                                _text, repo_key=repo_key, issue_number=_num, dedupe=False)
         else:
-            _schedule_awaiting_notify(repo_key, _num, text or "Agent 需要你补充信息。")
+            _text = (f"Agent 需要你补充以下信息：\n\n{text or 'Agent 需要你补充信息。'}")
+            enqueue_user_notify(_resolve_notify_uid(repo_key, _num), "awaiting",
+                                _text, repo_key=repo_key, issue_number=_num, dedupe=False)
     except Exception as e:
         log.warning(f"[im-notify] review-point dispatch {repo_key}#{issue_number}->{new_status} failed: {e}")
+
+
+def _resolve_notify_uid(repo_key: str, issue_number: int):
+    """状态通知收件人：issue 归属 user_id（拿不到时 0 → enqueue 静默跳过）。"""
+    try:
+        c = _rt_db.cursor()
+        c.execute("SELECT user_id FROM issue WHERE repo_key=? AND issue_number=?",
+                  (repo_key, issue_number))
+        row = c.fetchone()
+        return row[0] if row and row[0] else 0
+    except Exception:
+        return 0
 
 
 def set_issue_stage_with_pending_review_notify(repo_key: str, issue_id: str, stage: str,
@@ -3362,11 +3416,13 @@ def _resolve_issue_notify_targets(repo_key: str, issue_number: int) -> dict:
     out = {"user_id": 0, "assignee": "", "title": "", "conv_id": "", "open_id": "",
            "ctx": None, "api": None, "cfg": {}}
     try:
-        with db_lock:
-            c = db.cursor()
-            c.execute("SELECT user_id, assignee, title, conversation_id FROM issue "
-                      "WHERE repo_key=? AND issue_number=?", (repo_key, issue_number))
-            row = c.fetchone()
+        # 三库拓扑修复（#6139 现场排查 2026-12-08）：issue 表归 runtime 域，
+        # 此前用 session_manager.db（mgmt 进程下连 mgmt 库）→ 查必空 → user_id=0
+        # → 状态通知被静默 skip。改走 _rt_db（runtime 域连接，同文件惯例）。
+        c = _rt_db.cursor()
+        c.execute("SELECT user_id, assignee, title, conversation_id FROM issue "
+                  "WHERE repo_key=? AND issue_number=?", (repo_key, issue_number))
+        row = c.fetchone()
         if not row:
             return out
         out["user_id"] = row[0] or 0
