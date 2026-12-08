@@ -634,7 +634,12 @@ def fetch_repos_with_role(api_token: str) -> list[dict]:
         log.info(f"fetch_repos page {page}: type={type(data).__name__}, len={len(data) if isinstance(data, (list, dict)) else '?'}")
         if not data:
             break
-        items = _project_items(data)
+        items = data if isinstance(data, list) else []
+        if not items and isinstance(data, dict):
+            for key in ("data", "list", "items", "content"):
+                if key in data and isinstance(data[key], list):
+                    items = data[key]
+                    break
         for r in items:
             full_name = r.get("full_name", "")
             if not full_name or "/" not in full_name:
@@ -659,59 +664,6 @@ def fetch_repos_with_role(api_token: str) -> list[dict]:
         page += 1
     log.info(f"fetch_repos total: {len(repos)} repos (current_user={current_user})")
     return repos
-
-def _project_items(payload) -> list:
-    """GitCode 列表响应 → 项目行列表（容忍裸数组 / {data|list|items|content} 包装）。
-
-    与 `fetch_repos_with_role` 同口径：上游同族端点在不同版本上给过
-    `[...]` / `{"data": [...]}` / `{"list": [...]}` 三种形态，调用方不该各自猜。
-    """
-    if isinstance(payload, list):
-        return payload
-    if isinstance(payload, dict):
-        for key in ("data", "list", "items", "content"):
-            value = payload.get(key)
-            if isinstance(value, list):
-                return value
-    return []
-
-
-def fetch_org_repos(api_token: str, owner: str, page: int = 1,
-                    per_page: int = 100) -> dict:
-    """GitCode 组织仓库单页拉取（Issue #5231）。
-
-    `GET /api/v5/orgs/{owner}/repos?page=&per_page=` —— 组织命名空间下的仓库清单
-    （含私有仓；可见性由 token 权限决定）。返回：
-
-    ``{"items": [...], "page": int, "per_page": int, "total": int}``
-
-    ``total`` 优先取响应体里的总数，取不到回 0（调用方按「短页即止」收敛）。
-    上游 4xx 抛 ``UpstreamAPIError``（携带真实状态码），网络失败抛
-    ``RuntimeError("Cannot reach GitCode API: ...")`` —— 归类成结构化原因由上层做，
-    这里绝不折成空列表（空列表必须区分「真的没有」与「没拉到」）。
-    """
-    if not api_token:
-        raise RuntimeError("GitCode API Token 未配置")
-    name = str(owner or "").strip()
-    if not name:
-        raise ValueError("owner is required")
-    page = max(1, int(page or 1))
-    per_page = max(1, min(int(per_page or 100), 100))
-    url = (f"{API_BASE}/orgs/{urllib.parse.quote(name, safe='')}/repos"
-           f"?page={page}&per_page={per_page}")
-    payload = _req("GET", url, api_token)
-    items = _project_items(payload)
-    total = 0
-    if isinstance(payload, dict):
-        for key in ("total", "total_count", "total_num"):
-            try:
-                total = int(payload.get(key) or 0)
-            except (TypeError, ValueError):
-                total = 0
-            if total:
-                break
-    return {"items": items, "page": page, "per_page": per_page, "total": total}
-
 
 def get_user_gitcode_login_status(api_token: str) -> tuple[str, int]:
     """Issue #3563: (login, status) 变体——透出上游状态码，不抛契约不变。
@@ -1895,144 +1847,13 @@ def _github_check_installation(api_token: str) -> str:
         "然后撤销授权（https://github.com/settings/applications）并重新登录。"
     )
 
-_GITHUB_RENAME_HINT = (
-    "仓库可能已改名（上游 3xx 重定向未跟随）：请核对 owner/repo 是否为仓库最新名称，"
-    "或用改名后的仓库名重试"
-)
-
-
-def _api_base_of(url: str) -> str:
-    """url → scheme://host[:port]（用于在同源上拼回查 URL，不写死 api.github.com）。"""
-    try:
-        parts = urllib.parse.urlsplit(url or "")
-    except Exception:  # noqa: BLE001 - 畸形 URL 按「不可派生」处理
-        return ""
-    if not parts.scheme or not parts.netloc:
-        return ""
-    return f"{parts.scheme}://{parts.netloc}"
-
-
-def _full_name_from_api_url(url: str) -> str:
-    """上游 API URL → `owner/repo`（`/repos/{owner}/{repo}/…` 形态）；其它形态返空串。"""
-    try:
-        segments = [s for s in urllib.parse.urlsplit(url or "").path.split("/") if s]
-    except Exception:  # noqa: BLE001
-        return ""
-    if len(segments) >= 3 and segments[0].lower() == "repos":
-        owner = urllib.parse.unquote(segments[1])
-        repo = urllib.parse.unquote(segments[2])
-        return f"{owner}/{repo}" if owner and repo else ""
-    return ""
-
-
-def _repo_id_from_api_url(url: str) -> str:
-    """上游 API URL → 仓库 id（`/repositories/{id}/…` 形态）；其它形态返空串。
-
-    GitHub 的仓库改名重定向落点就是 id 形式（用户反馈 22917：Location=
-    `https://api.github.com/repositories/1445031888`），是改名映射的天然主键。
-    """
-    try:
-        segments = [s for s in urllib.parse.urlsplit(url or "").path.split("/") if s]
-    except Exception:  # noqa: BLE001
-        return ""
-    if len(segments) >= 2 and segments[0].lower() == "repositories":
-        return segments[1] if segments[1].isdigit() else ""
-    return ""
-
-
-def _canonical_from_repo_id(repo_id: str, base_url: str, token: str) -> str:
-    """仓库 id → 规范 `owner/repo`（先查改名缓存，miss 才回查一次上游）。"""
-    from src.kernel import repo_rename
-
-    cached = repo_rename.full_name_for_id("github", repo_id)
-    if cached:
-        return cached
-    base = _api_base_of(base_url)
-    if not base:
-        return ""
-    try:
-        data = _github_req("GET", f"{base}/repositories/{repo_id}", token=token,
-                           _resolve_rename=False)
-    except Exception as e:  # noqa: BLE001 - 回查失败不影响本次请求结果
-        log.debug(f"_canonical_from_repo_id: lookup {repo_id} failed: {e}")
-        return ""
-    if not isinstance(data, dict):
-        return ""
-    full = str(data.get("full_name") or "").strip()
-    return full if "/" in full else ""
-
-
-def _remember_github_rename(requested_url: str, final_url: str, token: str) -> None:
-    """请求被上游重定向后，把「旧名 → 新名」写入以仓库 id 为主键的缓存（Issue #5407）。
-
-    两条落点形态都支持：
-    - `Location: /repos/{new_owner}/{new_repo}/…` → 直接解析新名；
-    - `Location: /repositories/{id}/…` → 用 id 回查 `full_name`（结果进 id 缓存，
-      后续同仓请求不再回查）。
-    """
-    from src.kernel import repo_rename
-
-    old_full = _full_name_from_api_url(requested_url)
-    if not old_full:
-        return
-    repo_id = _repo_id_from_api_url(final_url)
-    new_full = _full_name_from_api_url(final_url)
-    if not new_full and repo_id:
-        new_full = _canonical_from_repo_id(repo_id, final_url, token)
-    if not new_full:
-        return
-    repo_rename.remember_rename("github", repo_id, old_full, new_full,
-                                source="upstream_redirect")
-
-
-def _redact_url_query(url: str) -> str:
-    """URL 只保留 scheme://host/path：query 可能带凭据（如 access_token），不进对外文案。"""
-    try:
-        parts = urllib.parse.urlsplit(url or "")
-    except Exception:  # noqa: BLE001
-        return ""
-    if not parts.scheme or not parts.netloc:
-        return ""
-    return f"{parts.scheme}://{parts.netloc}{parts.path}"
-
-
-def _redirect_actionable_message(err: urllib.error.HTTPError, url: str,
-                                 body_text: str = "") -> str:
-    """3xx 未能跟随 → 面向使用者的可操作文案（不含 token、不出现裸 HTTPError 文案）。"""
-    from src.kernel.upstream_http import location_of as _location_of
-
-    location = _location_of(getattr(err, "headers", None))
-    shown = _redact_url_query(location)
-    parts = [f"{_GITHUB_RENAME_HINT}（HTTP {err.code}）"]
-    if shown and _api_base_of(location) and _api_base_of(location) != _api_base_of(url):
-        parts.append(f"上游重定向到异域 {shown}，已拒绝跨域跟随（凭据不外带）")
-    elif shown:
-        parts.append(f"上游重定向落点 {shown}")
-    else:
-        parts.append("上游 3xx 未携带 Location，无法自动跟随")
-    if body_text:
-        parts.append(f"上游响应: {body_text.strip()[:200]}")
-    return "；".join(parts)
-
-
 def _github_req_with_headers(method: str, url: str, token: str = "",
-                             body: dict | None = None,
-                             _resolve_rename: bool = True) -> tuple[dict, dict]:
+                             body: dict | None = None) -> tuple[dict, dict]:
     """GitHub API 请求，返回 ``(解析后的 JSON, 响应头小写映射)``。
 
     Issue #3386：部分能力只能从响应头判断（如 ``X-OAuth-Scopes``），
     原 ``_github_req`` 直接丢弃 headers。这里保留完整响应头，供 scope 探测使用；
     ``_github_req`` 继续委托本函数，保持存量调用方零改动。
-
-    Issue #5407（仓库改名 307/308）：
-    - 请求走上游唯一入口 `open_with_policy`，由 `_FollowOnceRedirect` 跟随一次并
-      原样重放（301/302/307/308 保留 method/body/头），替换 urllib 默认语义
-      （默认对 307/308 的 POST 直接抛错、301/302 又降级成 GET）；
-    - 跟随后的落点由 `resp.geturl()` 取到，解析出规范 ``owner/repo`` 并写入
-      仓库 id 主键的改名缓存（``_remember_github_rename``）；
-    - 无法跟随（跨域 / 无 Location / 二次 3xx）不再裸露 ``HTTP Error 307``，
-      而是抛带「仓库可能已改名」指引的 ``UpstreamAPIError``。
-    - ``_resolve_rename=False``：回查规范名时的内部调用，跳过改名回写（防递归）。
     """
     headers = {
         "Content-Type": "application/json",
@@ -2056,21 +1877,10 @@ def _github_req_with_headers(method: str, url: str, token: str = "",
     try:
         with external_call_span("vcs", _span_target,
                                 {"vcs.method": method, "vcs.path": _span_target}) as _span:
-            from src.kernel.upstream_http import open_with_policy as _open_policy
-            # Issue #5407：上游唯一入口跟随一次 3xx（307/308 原样重放），由
-            # `_FollowOnceRedirect` 保证 method/body 不丢；urllib 默认对 307 POST 直接抛错。
-            with _open_policy(req, timeout=upstream_timeout_seconds()) as resp:
+            with urllib.request.urlopen(req, timeout=upstream_timeout_seconds()) as resp:
                 raw = resp.read().decode()
                 resp_headers = {str(k).lower(): str(v)
                                 for k, v in (resp.headers.items() if resp.headers else [])}
-                if _resolve_rename:
-                    # Issue #5407：跟随后的落点解析出规范 owner/repo，写入改名缓存。
-                    try:
-                        _final_url = str(getattr(resp, "geturl", lambda: url)() or url)
-                        if _final_url and _final_url != url:
-                            _remember_github_rename(url, _final_url, token)
-                    except Exception as _rn_e:  # noqa: BLE001 - 改名回写失败不影响请求
-                        log.debug(f"_github_req_with_headers: rename remember skipped: {_rn_e}")
                 if _span is not None:
                     try:
                         _span.set_attribute("http.status_code", int(getattr(resp, "status", 0) or 0))
@@ -2080,26 +1890,21 @@ def _github_req_with_headers(method: str, url: str, token: str = "",
                     return json.loads(raw), resp_headers
                 return {}, resp_headers
     except urllib.error.HTTPError as e:
-        raw = e.read().decode(errors="replace")
-        from src.kernel.upstream_http import is_redirect_code as _is_redirect
-
-        if _resolve_rename and _is_redirect(e.code):
-            raise UpstreamAPIError(method, url, e.code,
-                                   _redirect_actionable_message(e, url, raw),
-                                   provider="GitHub") from None
-        raise UpstreamAPIError(method, url, e.code, raw, provider="GitHub")
+        body = e.read().decode(errors="replace")
+        raise UpstreamAPIError(method, url, e.code, body, provider="GitHub")
     except urllib.error.URLError as e:
         raise RuntimeError(f"Cannot reach GitHub API: {e.reason}")
 
 
-def _github_req(method: str, url: str, token: str = "", body: dict | None = None,
-                _resolve_rename: bool = True) -> dict:
-    """GitHub 请求的薄封装：返回解析后的 JSON。
+def _github_req(method: str, url: str, token: str = "",
+                body: dict | None = None) -> "dict | list":
+    """GitHub API 请求（解析后的 JSON）。
 
-    端点若返回列表（分页/列表类），本层按上游原样返回同一对象；调用方按端点语义取用。
+    返回类型是**逐端点而变**的：单对象接口回 dict，列表接口（如 `.../deliveries`）
+    回 list——注解据实写成 `dict | list`，调用方按形态判读（`probe_github_webhook_ping`
+    已用 `isinstance(list)` 兼容），不要假设恒为 dict。
     """
-    data, _headers = _github_req_with_headers(method, url, token=token, body=body,
-                                              _resolve_rename=_resolve_rename)
+    data, _headers = _github_req_with_headers(method, url, token=token, body=body)
     return data
 
 

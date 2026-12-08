@@ -22,11 +22,15 @@ FROZEN = {
         '.min.css': '1',
         '.min.js': '1',
         'account-view.js': '74',
-        'agent-view.js': '55',
+        'agent-view.js': '56',
         'all-views.css': '181',
         'api.js': '46',
         'app.css': '12',
-        'app.js': '351',
+        'app.js': '352',
+        'all-views.css': '182',
+        'api.js': '46',
+        'app.css': '12',
+        'app.js': '353',
         'auth.css': '1',
         'auto-recovery.js': '2',
         'autopilot-view.js': '82',
@@ -34,14 +38,13 @@ FROZEN = {
         'chat-view.js': '72',
         'dashboard-view.js': '158',        'deeplink.js': '1',
         'echarts.min.js': '1',
-        'event-view.js': '77',
+        'event-view.js': '79',
         'faro-web-sdk.iife.js': '1',
-        'faro-web-tracing.iife.js': '1',
-        'faro.js': '9',
+        'faro-web-tracing.iife.js': '1',        'faro.js': '9',
         'feedback-dialog.js': '50',
         'host-status.js': '1',
         'im-channel.js': '58',
-        'issues-view.js': '93',
+        'issues-view.js': '94',
         'jquery.min.js': '1',
         'knowledge-view.js': '49',
         'login-view.js': '2',
@@ -51,8 +54,9 @@ FROZEN = {
         'oauth-buttons.js': '2',
         'observability-view.js': '70',
         'onboarding-view.js': '14',
-        'organizations.js': '93',
-        'pipeline.js': '61',
+        'organizations.js': '92',
+        'pipeline.js': '62',
+        'pipeline.js': '63',
         'platform-icons.js': '2',
         'plugins.js': '73',
         'pwd-blocklist.js': '3',
@@ -174,8 +178,9 @@ def test_register_and_forgot_agree():
 # （版本, 指纹）对与上方 FROZEN（同一次提交）。
 
 # all-views.css 与其源的（页面版本, 内容指纹）配对登记
-ALL_VIEWS = ('181', 'b99b5d08e75eb388')
+ALL_VIEWS = ('182', 'eaf3f929609a95d3')  # 重算: 合并树(本轮PR并集)后实测指纹
 # admin 三件：AdminView.vue（非 scoped，样式走 admin-view.css）+ 只被 admin chunk
+ALL_VIEWS = ('182', 'eaf3f929609a95d3')# admin 三件：AdminView.vue（非 scoped，样式走 admin-view.css）+ 只被 admin chunk
 # 引用的 AdminChannels/AdminPlatforms（其 CSS 并入 admin-view.css，不进 all-views）
 ALL_VIEWS_EXCLUDED = {"AdminView.vue", "AdminChannels.vue", "AdminPlatforms.vue"}
 

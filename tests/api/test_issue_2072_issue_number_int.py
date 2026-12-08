@@ -62,6 +62,10 @@ def _seed(uid: int) -> dict:
             "INSERT INTO issue (user_id, assignee, repo_key, issue_number, title, status, org_id) "
             "VALUES (?, ?, ?, 2072, 'int row', 'active', 0)",
             (uid, "o2072_user", REPO_KEY))
+        # Issue #5413：detail 入口新增未托管前置校验，用例仓先登记为已托管。
+        c.execute("INSERT OR REPLACE INTO managed_repos "
+                  "(repo_key, repo_owner, repo_name, full_name) VALUES (?,?,?,?)",
+                  (REPO_KEY, OWNER, REPO, f"{OWNER}/{REPO}"))
         db.commit()
         row = c.execute(
             "SELECT id FROM issue WHERE repo_key=? AND issue_number=2072", (REPO_KEY,)).fetchone()
@@ -79,7 +83,9 @@ def seeded():
     yield uid, uname, info
     db, db_lock = _db()
     with db_lock:
-        db.cursor().execute("DELETE FROM issue WHERE repo_key=?", (REPO_KEY,))
+        c = db.cursor()
+        c.execute("DELETE FROM issue WHERE repo_key=?", (REPO_KEY,))
+        c.execute("DELETE FROM managed_repos WHERE repo_key=?", (REPO_KEY,))
         db.commit()
 
 

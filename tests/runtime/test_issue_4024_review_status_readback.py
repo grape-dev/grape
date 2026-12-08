@@ -36,6 +36,24 @@ client = TestClient(app)
 REPO_KEY = "gitcode:org/test4024"
 
 
+def setup_module():
+    # Issue #5413：detail 入口新增未托管前置校验，用例仓先登记为已托管。
+    from src.api.db_setup import init_database
+    init_database()
+    with db_lock:
+        db.cursor().execute(
+            "INSERT OR REPLACE INTO managed_repos "
+            "(repo_key, repo_owner, repo_name, full_name) VALUES (?,?,?,?)",
+            (REPO_KEY, "org", "test4024", "org/test4024"))
+        db.commit()
+
+
+def teardown_module():
+    with db_lock:
+        db.cursor().execute("DELETE FROM managed_repos WHERE repo_key=?", (REPO_KEY,))
+        db.commit()
+
+
 def _swallow(coro, *a, **k):
     try:
         coro.close()

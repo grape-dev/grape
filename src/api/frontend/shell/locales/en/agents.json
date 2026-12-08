@@ -49,7 +49,9 @@
     "prev_page": "‹ Prev",
     "next_page": "Next ›",
     "rows_per_page": "Per page",
-    "page_info": "{{total}} total — page {{page}}/{{pages}}"
+    "page_info": "{{total}} total — page {{page}}/{{pages}}",
+    "back_to_pipeline": "Back to pipeline",
+    "from_context": "From Issue #{{issue}} · {{stage}}"
   },
   "config": {
     "im_title": "IM Configuration",

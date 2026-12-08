@@ -206,7 +206,7 @@
       "no_transfer_target": "No eligible target organization",
       "picker_add": "Link repository",
       "picker_title": "Select repositories to link",
-      "picker_hint": "Lists the hosted repos you can link (unowned or personal-org) plus every repo discovered in this organization (unhosted ones must be hosted in the repo hub first). Multi-select is supported; the org's own repo cannot be selected.",
+      "picker_hint": "Your hosted repositories that can be linked (unbound or owned by a personal org). Multi-select supported; the org auto repo is excluded.",
       "picker_search": "Search name / repo_key",
       "picker_empty": "No linkable repositories (host one in the repo lobby first)",
       "picker_bound": "Linked",
@@ -231,13 +231,7 @@
       "branch_change_success": "Analysis branch changed; re-analysis started",
       "branch_change_pending": "Branch changed; an analysis is still running ({reason})",
       "branch_change_failed": "Failed to change branch: {msg}",
-      "picker_branch_truncated": "Branch list exceeded the upstream page limit; only the first 2000 entries are shown and may be incomplete",
-      "picker_unhosted": "Not hosted",
-      "picker_unhosted_hint": "Host it in the repo hub first, then link it here",
-      "picker_hosted_other_org": "Hosted by another org",
-      "picker_inventory_count": "{visible} repos visible in the org: {bindable} linkable, {unhosted} not hosted",
-      "picker_inventory_syncing": "Syncing the org repo list in the background — refresh shortly for the full list…",
-      "picker_inventory_status": "Org repo list sync status: {status}"
+      "picker_branch_truncated": "Branch list exceeded the upstream page limit; only the first 2000 entries are shown and may be incomplete"
     },
     "demands": {
       "title": "Organization Demands",

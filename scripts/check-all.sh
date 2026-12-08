@@ -5,7 +5,9 @@
 # 全都不可用就直接 fail-loud，而不是让守卫崩在中间。
 if [ -z "${PY:-}" ]; then
   _repo="$(cd "$(dirname "$0")/.." && pwd)"
-  for _cand in "${GRAPE_PYTHON:-}" "$_repo/.venv/bin/python" "$HOME/grape/.venv/bin/python" "python3"; do
+  # Issue #5317：补入部署 venv（/opt/grape/.venv），避免依赖模板/派发注入即可在部署态
+  # 找到可 import fastapi 的解释器；不存在的候选会被下面的 import 探测自动跳过。
+  for _cand in "${GRAPE_PYTHON:-}" "/opt/grape/.venv/bin/python" "$_repo/.venv/bin/python" "$HOME/grape/.venv/bin/python" "python3"; do
     [ -n "$_cand" ] || continue
     if "$_cand" -c "import fastapi" >/dev/null 2>&1; then PY="$_cand"; break; fi
   done

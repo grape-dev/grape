@@ -234,6 +234,20 @@ def revoke_session_token(session_key: str) -> bool:
         return False
 
 
+def revoke_session_token_immediate(session_key: str) -> bool:
+    """立即吊销会话 token（DELETE，无宽限期）。
+
+    Issue #5273：重派/接管前显式终止旧实例时使用——旧实例不得在 #5161 工作区重建
+    期间继续以有效凭据调用平台（``revoke_session_token`` 的 180s 宽限只适用于任务
+    正常终态后的 A2A 收尾，不适用于「被取代的旧写者」）。
+    """
+    try:
+        return _tokens.session_token_delete_by_session(session_key) > 0
+    except Exception as e:
+        log.warning(f"Revoke session token (immediate) failed: {e}")
+        return False
+
+
 def purge_expired_session_tokens() -> int:
     """TTL 兜底清理过期行，返回清理行数。"""
     try:

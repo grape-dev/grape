@@ -393,12 +393,6 @@ def _is_connection_level_error(exc) -> bool:
         "gone away", "lost connection", "connection lost", "broken pipe", "connection reset",
         "connection aborted", "commands out of sync", "can't connect",
     ))
-def _mysql_errno(exc: BaseException) -> int:
-    """从驱动异常里取 MySQL 错误码（pymysql: ``(1064, "msg")``）；取不到返回 0。"""
-    args = getattr(exc, "args", ())
-    if args and isinstance(args[0], int):
-        return int(args[0])
-    return 0
 
 
 class _CompatCursor:
@@ -430,24 +424,14 @@ class _CompatCursor:
 
         if params is not None and not isinstance(params, (tuple, list, dict)):
             params = (params,)
-        # PRAGMA / sqlite_master / CREATE [UNIQUE] INDEX IF NOT EXISTS 方言语句：
-        # translate_sql 只打标记不翻译，必须由游标自行改写（与 mysql_compat.Cursor
-        # 对齐；Issue #5182 起 CREATE INDEX IF NOT EXISTS 走 mysql_compat 公共
-        # helper，判存后建索引）。此前本
+        # PRAGMA / sqlite_master 方言语句：translate_sql 只打标记不翻译，必须由游标
+        # 自行改写为 information_schema 查询（与 mysql_compat.Cursor 对齐）。此前本
         # 兼容游标缺这一段，三库分域拓扑下 PRAGMA table_info 原样透传 MySQL → 1064，
         # 启动迁移（managed_repos / user_repos / events repo_key prefix）全部静默失败。
         try:
             if run_virtual_sql(self._raw, sql, params):
                 return self
-        except Exception as e:  # noqa: BLE001
-            # 驱动返回的服务端错误（args[0] 为 MySQL 错误码，如 1146 / 1170）必须
-            # 原样上抛：兼容层已经把语句下发过一次，回退只是拿原始 SQL 再打一次
-            # 驱动——最终以 1064（语法错）覆盖真实错因，且让迁移失败看起来像
-            # 「方言不支持」而不是「表/列不存在」（Issue #5182 QA Nit）。
-            # 只有非服务端错误（兼容层自身不可用，如最小 fake 缺接口）才降级回退。
-            code = _mysql_errno(e)
-            if 1000 <= code <= 2999:
-                raise
+        except Exception as e:  # 保持原语义：写侧失败上抛，读侧降级为不处理
             log.warning(f"db_registry: virtual sql failed, fallback raw: {sql[:80]!r} ({e})")
         sql2 = translate_sql(sql) or sql
         try:

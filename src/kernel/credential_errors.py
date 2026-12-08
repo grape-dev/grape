@@ -27,11 +27,6 @@ class CredentialErrorCode(str, Enum):
     CREDENTIAL_USERNAME_MISMATCH = "CREDENTIAL_USERNAME_MISMATCH"  # 用户名与令牌账号不一致 → 400
     CREDENTIAL_TOKEN_REJECTED_UPSTREAM = "CREDENTIAL_TOKEN_REJECTED_UPSTREAM"  # 上游 401 → 401
     CREDENTIAL_PERMISSION_DENIED = "CREDENTIAL_PERMISSION_DENIED"  # 令牌无权访问仓库 → 403
-    # ---- Issue #5980：受控判据仓 git 写通道 ----
-    CRITERIA_REPO_WRITE_NOT_GRANTED = "CRITERIA_REPO_WRITE_NOT_GRANTED"  # 凭据类型无该能力位 → 403
-    CRITERIA_REPO_NOT_ALLOWED = "CRITERIA_REPO_NOT_ALLOWED"      # 目标仓不在受控名单 → 403
-    CRITERIA_REPO_PROVIDER_AMBIGUOUS = "CRITERIA_REPO_PROVIDER_AMBIGUOUS"  # 同名仓多平台登记、缺前缀 → 403
-    CRITERIA_REPO_USER_PAT_MISSING = "CRITERIA_REPO_USER_PAT_MISSING"  # 用户未绑平台 PAT → 424
 
 
 # 各错误码的可行动文案（用户可直接照做）
@@ -61,22 +56,6 @@ CREDENTIAL_ERROR_MESSAGES: dict[str, str] = {
     CredentialErrorCode.CREDENTIAL_PERMISSION_DENIED.value: (
         "令牌账号无权访问该仓库（403）：请确认令牌账号是该仓库成员且有克隆/推送权限，"
         "或改用有权限的令牌"),
-    # ---- Issue #5980：受控判据仓 git 写通道 ----
-    CredentialErrorCode.CRITERIA_REPO_WRITE_NOT_GRANTED.value: (
-        "当前凭据类型未登记受控判据仓 git 写能力（capability=criteria_repo_write，仅用户级 API Key）："
-        "会话级 tk_/tko_ 只能在任务仓内换券；写入独立判据仓请改用用户级 API Key"
-        "（GRAPE_CLI_MODE=USER + GRAPE_API_TOKEN），Web 会话 JWT 与本通道无关"),
-    CredentialErrorCode.CRITERIA_REPO_NOT_ALLOWED.value: (
-        "目标仓库未登记为受控判据仓（不在服务端 GRAPE_CRITERIA_REPOS 白名单内）："
-        "请由维护者按「provider:owner/repo」逐仓登记（逗号分隔，不支持通配符），"
-        "或改用平台 API（skills/PATCH 接口）提交变更，不要以长期凭据直写未登记仓库"),
-    CredentialErrorCode.CRITERIA_REPO_PROVIDER_AMBIGUOUS.value: (
-        "无前缀请求无法确定受控判据仓所属平台（同名 owner/repo 在多个平台登记，服务端不猜平台）："
-        "请在请求路径显式带 provider 前缀（如 /api/repos/github:owner/repo/git-credential），"
-        "否则可能把错误平台的长期凭据下发到另一个平台远端"),
-    CredentialErrorCode.CRITERIA_REPO_USER_PAT_MISSING.value: (
-        "受控判据仓校验已通过，但当前用户在平台未绑定对应 VCS 账号 / PAT，无法以用户身份执行 git 写："
-        "请在个人设置绑定平台账号或 PAT 后重试"),
 }
 
 # 错误码 → HTTP 状态码（Spec：401/403 分层）
@@ -89,11 +68,6 @@ CREDENTIAL_ERROR_HTTP_STATUS: dict[str, int] = {
     CredentialErrorCode.CREDENTIAL_USERNAME_MISMATCH.value: 400,
     CredentialErrorCode.CREDENTIAL_TOKEN_REJECTED_UPSTREAM.value: 401,
     CredentialErrorCode.CREDENTIAL_PERMISSION_DENIED.value: 403,
-    # Issue #5980：403 = 凭据类型/目标仓不满足；424 = 可自助修复的配置缺失
-    CredentialErrorCode.CRITERIA_REPO_WRITE_NOT_GRANTED.value: 403,
-    CredentialErrorCode.CRITERIA_REPO_NOT_ALLOWED.value: 403,
-    CredentialErrorCode.CRITERIA_REPO_PROVIDER_AMBIGUOUS.value: 403,
-    CredentialErrorCode.CRITERIA_REPO_USER_PAT_MISSING.value: 424,
 }
 
 

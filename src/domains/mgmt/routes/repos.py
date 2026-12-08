@@ -26,7 +26,7 @@ from src.domains.mgmt.user.repo_naming import validate_repo_name
 from src.domains.mgmt.routes import _vcs_error_map
 from src.domains.mgmt.routes import _host_identity
 from src.kernel.credential_errors import CREDENTIAL_ERROR_MESSAGES as _CREDENTIAL_ERROR_MESSAGES
-from src.api.auth_caps import is_worker_or_api_key, is_worker_session, has_capability, CRITERIA_REPO_WRITE
+from src.api.auth_caps import is_worker_or_api_key, is_worker_session
 
 router = APIRouter(prefix="/api/repos", tags=["repos"])
 
@@ -5142,34 +5142,8 @@ def _repo_provider(request: Request, user: dict = Depends(get_current_user_or_ap
     git-repo-provider-from-token-design.md），保持同平台/无前缀调用向后兼容。
     """
     from src.kernel.repo_key import parse_repo_key
-    _path_provider = _provider_from_path(request.url.path)
-    p = _path_provider \
+    p = _provider_from_path(request.url.path) \
         or parse_repo_key(user.get("repo_key") or "")[0] or "gitcode"
-    if not _path_provider and has_capability(user, CRITERIA_REPO_WRITE):
-        # Issue #5980：用户级 API Key 没有会话 repo_key 可回退平台，判据仓名单是
-        # provider 的唯一来源（`github:o/r` 的判据仓不能被默认 gitcode 吞掉）。
-        from src.kernel.criteria_repo import providers_for_bare_repo
-        _bare = _bare_owner_repo_from_path(request.url.path)
-        _cr_p_s = providers_for_bare_repo(_bare)
-        if len(_cr_p_s) > 1:
-            # QA Required（#5980 复审）：同名 owner/repo 在多个平台登记时**不猜**。
-            # 此前歧义返回空串被当成「无覆盖」→ 回落 gitcode：若名单恰含 gitcode:o/r，
-            # 白名单照样命中，于是把 gitcode PAT 下发/注入到 github 远端。必须显式拒绝，
-            # 由调用方补 provider: 前缀。
-            from src.kernel.credential_errors import CredentialErrorCode, credential_error_detail
-            _detail = credential_error_detail(
-                CredentialErrorCode.CRITERIA_REPO_PROVIDER_AMBIGUOUS.value)
-            _detail.update({"repo": _bare, "providers": list(_cr_p_s)})
-            log.warning("criteria_repo_provider_ambiguous", extra={
-                "event": "criteria_repo_provider_ambiguous",
-                "repo": _bare,
-                "providers": list(_cr_p_s),
-                "auth_type": user.get("auth_type", ""),
-                "user_id": str(user.get("id") or ""),
-            })
-            raise HTTPException(status_code=int(_detail["code"]), detail=_detail)
-        if _cr_p_s:
-            p = _cr_p_s[0]
     if p not in _transport_providers():
         raise HTTPException(status_code=403, detail={"code": 403, "message": f"Git provider 未接入: {p}"})
     return p
@@ -5188,101 +5162,6 @@ def _strip_provider_prefix(owner: str) -> str:
         if low.startswith(f"{p}:"):
             return s[len(p) + 1:]
     return s
-
-
-def _issue_implementation_repo_key(user: dict) -> str:
-    """Issue 声明的实现仓库（Issue #4996），失败返回空且不放宽授权。"""
-    try:
-        session_key = str(user.get("session_key") or "").strip()
-        if session_key.startswith("takeover:"):
-            session_key = session_key[len("takeover:"):]
-        if not session_key:
-            return ""
-        from src.domains.runtime import public as _rt_public
-        row = _rt_public.task_issue_repo(session_key)
-        if not row:
-            return ""
-        issue_id = str(row[0] or "")
-        repo_key = str(row[1] or "")
-        # CS2-01：只读 carried_context 这一列（具名查询），不用 card[10] 位置索引。
-        card = _rt_public.read_one_any("issue_carried_context_row", (repo_key, issue_id.lstrip("#")))
-        if not card or not card[0]:
-            return ""
-        from src.kernel.carried_repo import parse_implementation_repo
-        return str(parse_implementation_repo(card[0]).get("repo_key") or "")
-    except Exception as e:
-        log.debug(f"issue implementation repo resolve skipped: {e}")
-        return ""
-
-
-def _session_scene_linked_repo_keys(user: dict) -> frozenset:
-    """会话任务绑定场景的关联仓库 repo_key 集合（Issue #4393）。
-
-    链路：session_key → agent_tasks(issue_id, repo_key) → issue 绑定场景 →
-    devops_pipeline_scene.linked_repos（独立列优先，advanced_options 回退）。
-
-    容错口径：任何一步缺失/异常都返回空集合——换券仍按原「仅本仓」作用域拒绝，
-    **绝不因解析失败而放宽**。takeover 会话 key 带 `takeover:` 前缀，先剥离再查任务。
-    """
-    try:
-        session_key = str(user.get("session_key") or "").strip()
-        if session_key.startswith("takeover:"):
-            session_key = session_key[len("takeover:"):]
-        if not session_key:
-            return frozenset()
-        from src.domains.runtime import public as _rt_public
-        row = _rt_public.task_issue_repo(session_key)
-        if not row:
-            return frozenset()
-        issue_id = str(row[0] or "")
-        repo_key = str(user.get("repo_key") or row[1] or "")
-        if not repo_key:
-            return frozenset()
-        from src.api.session_store import resolve_scene_id
-        scene_id = resolve_scene_id(repo_key, issue_id)
-        if not scene_id:
-            return frozenset()
-        from src.domains.mgmt import public as _mgmt_public
-        scene_row = _mgmt_public.scene_linked_repos_any(scene_id, repo_key)
-        if not scene_row:
-            return frozenset()
-        import json as _json
-        raw = scene_row[0]
-        if not raw and len(scene_row) > 1 and scene_row[1]:
-            try:
-                raw = (_json.loads(scene_row[1]) or {}).get("linked_repos") or "[]"
-            except Exception:
-                raw = "[]"
-        try:
-            items = _json.loads(raw) if isinstance(raw, str) else (raw or [])
-        except Exception:
-            return frozenset()
-        from src.kernel.repo_key import to_repo_key
-        keys = set()
-        for item in items or []:
-            rk = (item.get("repo_key") if isinstance(item, dict) else item) or ""
-            rk = str(rk).strip()
-            if rk:
-                keys.add(to_repo_key(rk))
-        return frozenset(keys)
-    except Exception as e:
-        log.debug(f"scene linked repos resolve skipped: {e}")
-        return frozenset()
-def _bare_owner_repo_from_path(path: str) -> str:
-    """从 `/api/repos/{owner}/{repo}/...` 取 `owner/repo`（去掉 provider 前缀）。
-
-    Issue #5980：用户级 API Key 无会话 repo_key，目标仓身份只存在于请求路径；
-    判据仓名单反解 provider 需要裸 owner/repo 做匹配。
-    """
-    segs = [s for s in str(path or "").split("/") if s]
-    try:
-        i = segs.index("repos")
-    except ValueError:
-        return ""
-    rest = segs[i + 1:]
-    if len(rest) < 2:
-        return ""
-    return f"{_strip_provider_prefix(rest[0])}/{rest[1]}"
 
 
 GIT_CREDENTIAL_ERROR_CODE = "GIT_CREDENTIAL_UNAVAILABLE"
@@ -5335,116 +5214,30 @@ def _ensure_takeover_repo_scope(user: dict, repo_key: str) -> None:
             "code": 503, "message": f"接管会话校验失败：{e}"})
 
 
-def _criteria_repo_platform_token(owner: str, repo: str, user: dict, provider: str,
-                                  rk: str, with_source: bool = False):
-    """受控判据仓的 git 写凭据（Issue #5980；用户级 API Key 专用）。
-
-    与传统 repo 会话换券的区别（不要合并，也不要绕过）：
-
-    1. 判定单一源 = `auth_caps.criteria_repo_write_denial`（能力位 + 白名单，fail-closed）；
-    2. 下发的是**该用户自己绑定的平台 PAT**，不是仓库 bot token —— 判据仓不在任务仓域内，
-       用 bot 代签会把「用户意图写判据」变成「机器身份写」，审计与署名都失真；
-    3. 失败一律 `credential_error_detail()` 稳定 error_code + 可行动文案，
-       调用方（CLI）据此显式失败，不再回落无凭据 native git。
-    """
-    from src.api.auth_caps import criteria_repo_write_denial
-    from src.kernel.credential_errors import CredentialErrorCode, credential_error_detail
-    from src.kernel.user_ids import has_user_id
-
-    _display = _provider_display(provider)
-    _denial = criteria_repo_write_denial(user, rk)
-    if _denial:
-        _detail = credential_error_detail(_denial, _display)
-        _detail.update({
-            "capability": "criteria_repo_write",
-            "auth_type": user.get("auth_type", ""),
-            "repo_key": rk,
-        })
-        log.warning("criteria_repo_git_write_denied", extra={
-            "event": "criteria_repo_git_write_denied",
-            "provider": provider,
-            "repo_key": rk,
-            "auth_type": user.get("auth_type", ""),
-            "user_id": str(user.get("id") or ""),
-            "error_code": _denial,
-        })
-        raise HTTPException(status_code=int(_detail["code"]), detail=_detail)
-
-    username = user.get("username") or ""
-    uid = user.get("id") or 0
-    if not username and has_user_id(uid):
-        try:
-            from src.domains.mgmt.auth.grape_account_db import get_grape_account_by_id
-            username = (get_grape_account_by_id(str(uid)) or {}).get("username", "")
-        except Exception as _e:  # noqa: BLE001 - 账号读取失败按「无用户 PAT」处理
-            log.debug(f"criteria repo username lookup failed: {_e}")
-    try:
-        from src.api.deps import get_user_token_for as _get_user_token_for
-        token = _get_user_token_for(username, user_id=str(uid), provider=provider) or ""
-    except Exception as e:
-        raise HTTPException(status_code=502, detail={
-            "code": 502, "error_code": "CREDENTIAL_RESOLVE_FAILED",
-            "stage": _GIT_CREDENTIAL_STAGE_USER,
-            "message": f"{_display} 用户凭据解析失败（{type(e).__name__}）",
-        })
-    if not token:
-        _detail = credential_error_detail(
-            CredentialErrorCode.CRITERIA_REPO_USER_PAT_MISSING.value, _display)
-        _detail["repo_key"] = rk
-        raise HTTPException(status_code=int(_detail["code"]), detail=_detail)
-
-    # 审计：长期凭据进入判据仓写通道必须留痕（Spec「名单 + 审计」）。
-    log.warning("criteria_repo_git_write", extra={
-        "event": "criteria_repo_git_write",
-        "provider": provider,
-        "repo_key": rk,
-        "auth_type": user.get("auth_type", ""),
-        "user_id": str(uid),
-    })
-    if with_source:
-        # `_tok_source != "bot"` → 端点不会套用 bot 失效记忆/主动探测（正确：这是用户 PAT）。
-        return token, "criteria_user"
-    return token
-
-
 def _repo_platform_token(owner: str, repo: str, user: dict, provider: str = "gitcode",
                          with_source: bool = False):
-    """平台 token 解析（repo 域会话凭据 tk_/tko_；受控判据仓走 API Key 白名单通道）。
+    """平台 token 解析（repo 域会话凭据 tk_/tko_；用户 API Key / Web JWT 不适用）。
 
     身份判定由能力位 `repo_session` 驱动（`src/api/auth_caps.CAPABILITIES`）：
     worker 会话（tk_）与接管会话（tko_）均为 True，API Key / JWT / internal 为 False。
-    API Key 不再一律 403：无 `repo_session` 时交给 `_criteria_repo_platform_token`
-    （能力位 `criteria_repo_write` + `GRAPE_CRITERIA_REPOS` 白名单，Issue #5980）。
     Issue #3620：tko_ 额外做 repo_key 仓级严格校验 + 接管会话 active 校验。
     chat agent → 用户 token；devops 事件 agent → 仓库 bot token；一种缺失交叉回退；
     均缺失且无解析异常 → 424（配置问题），链上异常 → 502（服务端故障）。
     Issue #1063：分别记录 bot 读取异常 / user 刷新异常 / 两者均空，失败响应带 stage 与错误码。
     """
     from src.api.auth_caps import REPO_SESSION, has_capability
+    if not has_capability(user, REPO_SESSION):
+        raise HTTPException(status_code=403, detail={"code": 403, "message": "Git 仓库接口仅支持会话级临时 token（agent 专用），用户 API Key / Web 会话不适用"})
     from src.kernel.repo_key import to_repo_key
 
     # Issue #466: owner 段可带 provider 前缀（跨平台关联仓换券）；to_repo_key 幂等，
     # 禁止再手工拼前缀，否则会得到双前缀导致 managed_repos 精确匹配不到 → 502。
-    rk = to_repo_key(f"{owner}/{repo}", provider=provider)
-    if not has_capability(user, REPO_SESSION):
-        # Issue #5980：受控判据仓写通道（用户级 API Key，白名单 + 审计）。不在名单 /
-        # 凭据类型无能力位 → 稳定 error_code，不回落无凭据执行。
-        return _criteria_repo_platform_token(owner, repo, user, provider, rk, with_source)
     from src.domains.mgmt.user.repo_manager import repo_token_getters
     # QA C2（2026-11-13）：has_user_id 在 base 就只有使用没有 import（既有缺陷），
     # 本批把 outlet 从 else 分支扩散到 _getters 主路径 → NameError 被 except 吞成
     # 空 token（用户凭据解析全线失效）。这里显式绑定。
     from src.kernel.user_ids import has_user_id
-    # Issue #5407：仓库改名后 managed_repos 会迁到新键，旧 URL 换券必须能回落到新键，
-    # 否则 `grape git push` 对新旧 URL 行为不一致（旧名 424、新名 200）。
-    # 只作用于**凭据查找**：作用域/接管仓级校验仍用调用方原始键，避免越权面变化。
-    _rk_rename_fallback = ""
-    try:
-        from src.kernel.repo_rename import canonical_repo_key as _canonical_repo_key
-
-        _rk_rename_fallback = _canonical_repo_key(rk)
-    except Exception as _cr_err:  # noqa: BLE001 - 映射不可用即无回落（零回归）
-        log.debug(f"git_credential rename fallback skipped: {_cr_err}")
+    rk = to_repo_key(f"{owner}/{repo}", provider=provider)
     if is_takeover_session(user):
         # Issue #3620 复审（2026-11-23）：tko_ 仓级严格校验必须先于场景策略判定——
         # 同是拒绝也由更具体的仓级口径出「仅限其任务仓库」消息，此前被前置场景
@@ -5458,26 +5251,11 @@ def _repo_platform_token(owner: str, repo: str, user: dict, provider: str = "git
     from src.kernel.scene_policy import Scene as _Scene, decide as _decide_scene
 
     _target_rk = _trk(f"{provider}:{_strip_provider_prefix(owner)}/{repo}")
-    # Issue #4393/#4996：换券授权 = 本仓 ∪ 场景 linked_repos ∪ Issue 声明实现仓
-    # （takeover 分支上面已做仓级严格校验，这里只对 worker 会话生效）。
-    _linked_repo_keys: set = set()
-    _implementation_repo = ""
-    if user.get("auth_type") != "takeover":
-        _linked_repo_keys = set(_session_scene_linked_repo_keys(user))
-        _implementation_repo = _issue_implementation_repo_key(user)
-        if _implementation_repo:
-            _linked_repo_keys.add(_implementation_repo)
-    _session_repo_key = str(user.get("repo_key") or "").strip()
     _scope = _decide_scene(_Scene.GIT_CREDENTIAL, user.get("repo_key") or "", _target_rk,
-                           target_provider=provider, linked_repos=sorted(_linked_repo_keys))
+                           target_provider=provider)
     if not _scope.ok:
-        _authorized_scope = "linked_repos" if _linked_repo_keys else "repo_bound"
         raise HTTPException(status_code=403, detail={
             "code": 403, "error_code": _scope.code,
-            "target_repo_key": _target_rk,
-            "session_repo_key": _session_repo_key,
-            "authorized_scope": _authorized_scope,
-            "missing": list(_scope.missing or ()),
             "message": f"无权使用该仓库的 git 凭据（{_scope.message}）"})
     _start = time.monotonic()
 
@@ -5497,12 +5275,7 @@ def _repo_platform_token(owner: str, repo: str, user: dict, provider: str = "git
             try:
                 import importlib
                 _mod, _fn = _getters["bot"]
-                _getter = getattr(importlib.import_module(_mod), _fn)
-                _t = _getter(repo_key=_rk) or ""
-                if not _t and _rk_rename_fallback:
-                    # Issue #5407：旧名键下已无凭据（改名迁移）→ 回落规范名一次
-                    _t = _getter(repo_key=_rk_rename_fallback) or ""
-                return _t, "", None
+                return getattr(importlib.import_module(_mod), _fn)(repo_key=_rk) or "", "", None
             except Exception as e:
                 return _fail(_GIT_CREDENTIAL_STAGE_BOT, e)
 
@@ -5560,10 +5333,6 @@ def _repo_platform_token(owner: str, repo: str, user: dict, provider: str = "git
                 from src.kernel.token_resolver import TokenResolver
                 from src.domains.mgmt.vcs import create_provider
                 _sel = TokenResolver(create_provider(provider)).resolve_exec_token(rk)
-                if not (_sel.token or "") and _rk_rename_fallback:
-                    # Issue #5407：改名后旧名键下已无凭据 → 回落规范名一次
-                    _sel = TokenResolver(create_provider(provider)).resolve_exec_token(
-                        _rk_rename_fallback)
                 return _sel.token, (_sel.stage or ""), None
             except Exception as e:
                 return _fail(_GIT_CREDENTIAL_STAGE_BOT, e)
@@ -5688,21 +5457,12 @@ def _repo_platform_token(owner: str, repo: str, user: dict, provider: str = "git
             "stage": stage or "",
             "message": f"{_provider_display(provider)} 仓库 token 解析失败（{type(exc).__name__}）",
         })
-    if _scope.linked_repo:
-        # Issue #4393：关联仓库在场景白名单内但未托管凭据——区分于「作用域不匹配」。
-        raise HTTPException(status_code=424, detail={
-            "code": "CREDENTIAL_NOT_CONFIGURED",
-            "message": (f"{_provider_display(provider)} 授权仓库未托管 git 凭据（{rk} "
-                        "在任务授权范围内，但无 bot、归属者或会话用户凭据），请先在平台托管该仓库凭据"),
-        })
     raise HTTPException(status_code=424, detail={
         "code": "CREDENTIAL_NOT_CONFIGURED",
         # Issue #4351 复审：`error_code` 与 /api/git-repo 的 424 同值 —— 两个 424 端点
         # 的「同一个码」落在这个字段上（既有 `code` 断言保持不变）。
         "error_code": "CREDENTIAL_NOT_CONFIGURED",
-        "message": (f"{_provider_display(provider)} 该仓库未配置任何可用凭据（无 bot，也无归属者/会话用户凭据）"
-                    if not _scope.cross_repo else
-                    f"{_provider_display(provider)} 授权仓库未托管 git 凭据（{rk} 在任务授权范围内）"),
+        "message": f"{_provider_display(provider)} 该仓库未配置任何可用凭据（无 bot，也无归属者/会话用户凭据）",
     })
 
 
@@ -5711,9 +5471,7 @@ def _repo_platform_token(owner: str, repo: str, user: dict, provider: str = "git
             description="One-shot short-lived platform credential for local git via CLI (in-process, never persisted). "
                         "tko_ takeover returns GRAPE_GIT_PROXY_BASE + tko_ itself (never the upstream bot PAT); "
                         "tk_ worker keeps the existing platform credential path. "
-                        "Repo-session-only for platform tokens (tk_ worker / tko_ takeover); "
-                        "user API keys are accepted only for criteria repos registered in "
-                        "GRAPE_CRITERIA_REPOS (Issue #5980), with stable error_code otherwise.")
+                        "Repo-session-only (tk_ worker / tko_ takeover).")
 def get_repo_git_credential(owner: str, repo: str, user: dict = Depends(get_current_user_or_api_key),
                             p: str = Depends(_repo_provider)):
     """返回 CLI 本地执行 git 所需的平台凭据（一次性/短期，进程内使用不落盘）。
@@ -5768,10 +5526,7 @@ def get_repo_git_credential(owner: str, repo: str, user: dict = Depends(get_curr
     from src.kernel.repo_key import to_repo_key as _rk_ctor
     _rk_c = _rk_ctor(f"{p}:{_strip_provider_prefix(owner)}/{repo}")
     _has_bot = bool(repo_has_bot_credential(_rk_c))
-    # Issue #5980：受控判据仓通道下发的是用户 PAT，与仓库 bot 健康状态无关——
-    # 不能因为该仓 bot 失效就阻断用户写判据（bot 闸只对 bot 档有意义）。
-    _criteria_user = has_capability(user, CRITERIA_REPO_WRITE)
-    if user.get("agent_type") != "chat" and _has_bot and _rbs.is_invalid(_rk_c) and not _criteria_user:
+    if user.get("agent_type") != "chat" and _has_bot and _rbs.is_invalid(_rk_c):
         log.warning("git_credential_bot_token_invalid", extra={
             "event": "git_credential_bot_token_invalid", "provider": p, "repo_key": _rk_c})
         raise HTTPException(status_code=401, detail=_rbs.rebind_detail(
@@ -5802,14 +5557,6 @@ def get_repo_git_credential(owner: str, repo: str, user: dict = Depends(get_curr
     _repo_key_obj = _to_repo_key(f"{p}:{_o}/{repo}")
     # Issue #6100：basic_password 平台的用户名只能由本次令牌派生；失败显式拒绝换券，
     # 不再回退卡 bot_username / owner（猜出来的用户名必然被上游拒）。
-    # Issue #5407：改名后登记/凭据在规范名下——clone 地址同步取新名，返回给 CLI 的
-    # 新旧 URL 行为一致（旧名 push 不再落到已失效的旧地址）。
-    try:
-        from src.kernel.repo_rename import canonical_repo_key as _canon_clone_key
-
-        _repo_key_obj = _canon_clone_key(_repo_key_obj) or _repo_key_obj
-    except Exception as _cc_err:  # noqa: BLE001 - 映射不可用即沿用原键（零回归）
-        log.debug(f"git_credential rename clone key skipped: {_cc_err}")
     try:
         _cp = clone_params(_repo_key_obj, token)
     except CloneEndpointError as e:
@@ -5823,35 +5570,16 @@ def get_repo_git_credential(owner: str, repo: str, user: dict = Depends(get_curr
             "username_source": "token_derived",
             "message": f"{_provider_display(p)} clone 用户名无法派生（repo_key={_repo_key_obj}）: {e}",
         })
-    _uname = _cp["username"]
-    _usrc = _cp.get("username_source") or ""
-    if _tok_source == "criteria_user":
-        # Issue #5980：受控判据仓下发的是用户 PAT，用户名按该 PAT 的登录名派生，
-        # 不用 gitcode 常量 x-access-token（否则审计无法对账到人）。
-        try:
-            _u2, _s2 = _runtime_public.username_for_token(p, token, _repo_key_obj)
-            if _u2:
-                _uname, _usrc = _u2, (_s2 or "token_login")
-        except Exception as _uerr:  # noqa: BLE001 - 派生失败回落常量用户名，但必须留痕
-            # Issue #5980：受控判据仓的目标是「审计可对账到人」。派生失败静默回落
-            # gitcode 常量用户名会让审计署名失真且无从发现，故按 WARNING 留痕并把
-            # 来源标为 fallback_constant（不打印 token）。
-            _usrc = "fallback_constant"
-            log.warning(
-                f"criteria repo username derivation failed repo_key={_repo_key_obj} "
-                f"provider={p} stage=token_login error={_uerr}")
     return {
         "provider": p,
-        "username": _uname,
-        "username_source": _usrc,
+        "username": _cp["username"],
+        "username_source": _cp.get("username_source") or "",
         "password": token,
         "clone_url": _cp["clone_url"],
         "expires_in": _CREDENTIAL_TTL,
         "has_bot_token": _has_bot,
         # Issue #3589：bot 凭据健康状态（ok / invalid / unknown）——死 token 不再静默 200
         "bot_token_status": _bt_status,
-        # Issue #5980：受控判据仓通道回执（用户 PAT，供 CLI 区分档位与审计）
-        "criteria_repo": _tok_source == "criteria_user",
     }
 
 

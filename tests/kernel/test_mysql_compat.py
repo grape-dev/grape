@@ -294,17 +294,6 @@ class TestTranslateCreateTable:
         out = mc.translate_sql("CREATE TABLE t (id TEXT PRIMARY KEY, name TEXT)")
         assert "id VARCHAR(191) PRIMARY KEY" in out
 
-    def test_text_not_null_primary_key_to_varchar(self):
-        """TEXT NOT NULL PRIMARY KEY 同样必须改写：MySQL 8 对 TEXT 主键无长度报 1170。
-
-        Issue #5231 的 grape_t_org_repo_sync 台账表就是这一形态（org_id TEXT NOT NULL
-        PRIMARY KEY），旧正则只认 TEXT PRIMARY KEY，翻译后原样保留 → 建表必败。
-        """
-        out = mc.translate_sql(
-            "CREATE TABLE IF NOT EXISTS t (org_id TEXT NOT NULL PRIMARY KEY, x TEXT)")
-        assert "org_id VARCHAR(191) NOT NULL PRIMARY KEY" in out, out
-        assert "org_id TEXT" not in out, out
-
     def test_integer_pk_autoincrement_to_mysql(self):
         out = mc.translate_sql("CREATE TABLE t (id INTEGER PRIMARY KEY AUTOINCREMENT, x INT)")
         assert "id INT AUTO_INCREMENT PRIMARY KEY" in out

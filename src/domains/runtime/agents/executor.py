@@ -1088,54 +1088,6 @@ def _runtime_contract_scope(env: dict, event_type: str) -> tuple:
 _REPO_IDENTITY_ENV = ("REPO_FULL_NAME", "REPO_OWNER", "REPO_NAME")
 
 
-def _canonicalize_repo_identity_env(env: dict, *, repo_key: str = "") -> list:
-    """仓库改名后把 REPO_* 三元组改写为上游规范名（Issue #5407）。
-
-    背景：`repo_key` 是任务创建时的仓库身份，仓库在 VCS 侧改名后长期停留旧名，
-    技能按 `--repo "$REPO_NAME"` 拼出的命令全命中旧名。上游 3xx 跟随成功与改名
-    webhook 都会把「旧名→新名」写入 `kernel.repo_rename`（仓库 id 主键），这里在
-    注入前按它回写三元组，保证新任务拿到的就是新名。
-
-    只改 `REPO_FULL_NAME`/`REPO_OWNER`/`REPO_NAME`：`REPO_KEY` 是平台内凭据与登记
-    的主键，登记行尚未迁移时改写它会让 bot 凭据查找落空（改名 webhook 负责落库迁移）。
-
-    返回被改写的变量名列表（仅用于日志/诊断，不含任何敏感值）。
-    """
-    full = (env.get("REPO_FULL_NAME") or "").strip()
-    rk = (repo_key or env.get("REPO_KEY") or "").strip()
-    if not full and not rk:
-        return []
-    try:
-        from src.kernel.repo_rename import canonical_full_name, canonical_repo_key
-
-        canonical = canonical_full_name("", full) if full else ""
-        if not canonical and rk:
-            _new_key = canonical_repo_key(rk)
-            if _new_key:
-                canonical = _new_key.split(":", 1)[1]
-        if not canonical and full and ":" in rk:
-            # 无前缀裸名 + 带前缀 repo_key：用 repo_key 的平台前缀再查一次
-            canonical = canonical_full_name(rk.split(":", 1)[0], full)
-        if not canonical or "/" not in canonical:
-            return []
-        owner, _, name = canonical.partition("/")
-        if not owner or not name:
-            return []
-    except Exception as e:  # noqa: BLE001 - 改名映射不可用时保持原值（零回归）
-        log.debug(f"runtime env contract: repo rename canonicalize skipped: {e}")
-        return []
-    changed = []
-    for key, value in zip(_REPO_IDENTITY_ENV, (canonical, owner, name)):
-        if str(env.get(key) or "").strip() != value:
-            env[key] = value
-            changed.append(key)
-    if changed:
-        # 只打变量名与新值（仓库名本身不是敏感信息），便于排查改名同步是否生效
-        log.info(f"runtime env contract: REPO_* canonicalized to {canonical} "
-                 f"(changed={','.join(changed)})")
-    return changed
-
-
 def _fill_repo_identity_env(env: dict, *, repo_key: str = "", label: str = "",
                             backend_name: str = "") -> None:
     """逐变量补齐仓库身份三元组（Issue #4363）。
@@ -1146,13 +1098,10 @@ def _fill_repo_identity_env(env: dict, *, repo_key: str = "", label: str = "",
     derive_repo_identity 派生（REPO_FULL_NAME 优先，缺失回退 repo_key），仅补
     缺失键、不覆盖 env_extra 的显式值，保证 REPO_FULL_NAME == REPO_OWNER/REPO_NAME。
     """
+    if all((env.get(k) or "").strip() for k in _REPO_IDENTITY_ENV):
+        return
     rk = (repo_key or "").strip()
     if rk.startswith("chat:"):
-        return
-    # Issue #5407：改名后三元组可能「齐但旧」——补齐判据之前先按规范名回写，
-    # 否则「已齐」的旧名会原样进任务环境。
-    _canonicalize_repo_identity_env(env, repo_key=rk)
-    if all((env.get(k) or "").strip() for k in _REPO_IDENTITY_ENV):
         return
     repository = (env.get("REPO_FULL_NAME") or "").strip()
     if not repository and not rk:

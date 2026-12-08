@@ -15,18 +15,9 @@ import pytest
 from fastapi import HTTPException
 
 from src.api.auth_caps import (
-    AGENT_SELF,
-    CAPABILITIES,
-    CRITERIA_REPO_WRITE,
-    INTERACTIVE_ONLY,
-    ISSUE_CLOSE,
-    ISSUE_WRITE,
-    PR_CREATE,
-    PR_UPDATE,
-    REPO_CRITERIA_WRITE,
+    AGENT_SELF, CAPABILITIES, INTERACTIVE_ONLY, ISSUE_CLOSE, ISSUE_WRITE, PR_CREATE,
     REPO_MERGE, REPO_SESSION,
-    REPO_PUSH, REVIEW_DECIDE, USER_SCOPE, criteria_repo_write_denial, has_capability,
-    has_scope, is_api_key,
+    REPO_PUSH, REVIEW_DECIDE, USER_SCOPE, has_capability, has_scope, is_api_key,
     is_internal, is_jwt_or_api_key, is_worker_or_api_key, is_worker_session,
     session_can_write_repo,
 )
@@ -38,8 +29,7 @@ def _user(auth_type: str) -> dict:
             "token": "x", "token_type": auth_type}
 
 
-ALL_CAPS = (REPO_SESSION, AGENT_SELF, REVIEW_DECIDE, USER_SCOPE, INTERACTIVE_ONLY,
-            CRITERIA_REPO_WRITE)
+ALL_CAPS = (REPO_SESSION, AGENT_SELF, REVIEW_DECIDE, USER_SCOPE, INTERACTIVE_ONLY)
 ALL_TYPES = ("session_token", "takeover", "api_key", "jwt", "internal")
 
 
@@ -87,36 +77,6 @@ def test_unknown_auth_type_denied():
         assert has_capability(_user("some_new_type"), cap) is False
 
 
-@pytest.mark.parametrize("auth_type,expected", [
-    ("session_token", False), ("takeover", False), ("api_key", True),
-    ("jwt", False), ("internal", False), ("some_new_type", False),
-])
-def test_criteria_repo_write_only_for_api_key(auth_type, expected):
-    """Issue #5980：受控判据仓 git 写能力位只有用户级 API Key 登记（fail-closed）。"""
-    assert has_capability(_user(auth_type), CRITERIA_REPO_WRITE) is expected
-
-
-def test_criteria_repo_write_denial_is_capability_and_allowlist_and(monkeypatch):
-    """两层与关系：能力位 + 名单；任一层不满足都返回稳定拒绝码。"""
-    monkeypatch.setenv("GRAPE_CRITERIA_REPOS", "gitcode:And-ZJ2/my-grape-skills")
-    assert criteria_repo_write_denial(
-        _user("api_key"), "gitcode:and-zj2/my-grape-skills") == ""
-    assert criteria_repo_write_denial(
-        _user("api_key"), "gitcode:other/repo") == "CRITERIA_REPO_NOT_ALLOWED"
-    assert criteria_repo_write_denial(
-        _user("jwt"), "gitcode:and-zj2/my-grape-skills") == "CRITERIA_REPO_WRITE_NOT_GRANTED"
-    monkeypatch.delenv("GRAPE_CRITERIA_REPOS", raising=False)
-    assert criteria_repo_write_denial(
-        _user("api_key"), "gitcode:and-zj2/my-grape-skills") == "CRITERIA_REPO_NOT_ALLOWED"
-
-
-def test_criteria_repo_write_scope_registered_for_api_key_only():
-    """动作级 scope 同步登记：api_key 有 repo:criteria_write，其他类型没有。"""
-    assert has_scope(_user("api_key"), REPO_CRITERIA_WRITE) is True
-    for t in ("session_token", "takeover", "jwt", "internal"):
-        assert has_scope(_user(t), REPO_CRITERIA_WRITE) is False
-
-
 def test_missing_auth_type_defaults_to_jwt():
     assert has_capability({"id": 1}, USER_SCOPE) is True
     assert has_capability({}, INTERACTIVE_ONLY) is True
@@ -162,7 +122,6 @@ class TestActionScopes:
         """端到端全 AI：tk_ 登记了关单/元数据写/合并三个动作（端点侧仍绑本任务目标）。"""
         u = _user("session_token")
         assert has_scope(u, PR_CREATE) is True
-        assert has_scope(u, PR_UPDATE) is True
         assert has_scope(u, REPO_PUSH) is True
         assert has_scope(u, REPO_MERGE) is True
         assert has_scope(u, ISSUE_WRITE) is True
@@ -172,7 +131,6 @@ class TestActionScopes:
         """接管会话（tko_）仍只做建 PR/评论：治理写不随 tk_ 一并放开。"""
         u = _user("takeover")
         assert has_scope(u, PR_CREATE) is True
-        assert has_scope(u, PR_UPDATE) is False
         assert has_scope(u, REPO_PUSH) is True
         assert has_scope(u, REPO_MERGE) is False
         assert has_scope(u, ISSUE_WRITE) is False

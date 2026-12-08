@@ -24,8 +24,6 @@ CREATE TABLE IF NOT EXISTS {_TABLE} (
     target_issue VARCHAR(32) DEFAULT '',
     operation VARCHAR(128) DEFAULT '',
     repo_key VARCHAR(255) DEFAULT '',
-    source_repo_key VARCHAR(255) DEFAULT '',
-    target_repo_key VARCHAR(255) DEFAULT '',
     created_at VARCHAR(32) DEFAULT ''
 )
 """

@@ -40,7 +40,9 @@ from src.kernel.issue_ident import (SYNTHETIC_CARD_STAGE, card_stage_for_new_iss
 from src.kernel.config import log, WORKSPACE_DIR
 
 from src.kernel import task_conversation_metrics
-from src.api.pipeline_constants import FAILED_ISSUE_STATUS, RESUMABLE_ISSUE_STATUSES
+from src.api.pipeline_constants import (
+    DEDUP_TERMINAL_ISSUE_STATUSES, DEDUP_TERMINAL_TASK_STATUSES,
+    FAILED_ISSUE_STATUS, RESUMABLE_ISSUE_STATUSES)
 from src.domains.runtime.im.notify import PR_TITLE_FIELDS_MAX as _NOTIFY_PR_TITLE_FIELDS_MAX
 
 # Issue #4238：failed 状态在 SQL IN 子句中的单源派生，避免字面量在多处散落漂移。
@@ -54,6 +56,14 @@ _FINALIZE_SOURCE_STATUSES = tuple(
 _FINALIZE_SOURCE_SQL = ",".join(f"'{s}'" for s in _FINALIZE_SOURCE_STATUSES)
 # 无其它在跑节点时的收口来源（待审核 / 人工关闭）。
 _ACTIVE_OR_FAILED_SQL = f"'active','processing','{FAILED_ISSUE_STATUS}'"
+# Issue #5304：从常规运行态单源派生，避免 "active"/"processing" 字面量在多处散落。
+# 仅收窄为 active/processing：awaiting_input 表示「等用户输入」，合并事件不得替用户
+# 消化澄清点；纳入会与 #1573「awaiting_input 不恢复、stage 仍推进」契约及 plan.md
+# 「仅命中 active/processing」冲突，并在 stage=qa 下被 #1573 立即拉回 processing。
+_PR_MERGED_WRITEBACK_SOURCE_STATUSES = tuple(
+    s for s in _PROGRESS_SOURCE_STATUSES
+    if s in ("active", "processing"))
+_ISSUE_TERMINAL_STATUSES = ("completed", "cancelled")
 
 
 class _OwnedCursor:
@@ -858,6 +868,174 @@ def is_issue_delivery_terminal(repo_key: str, issue_number) -> bool:
         return False
 
 
+def _issue_has_active_tasks(cursor, repo_key: str, issue_number) -> bool:
+    """是否仍有在跑任务节点（queued/dispatched/running/pending_self_report）。"""
+    from src.kernel.task_states import ACTIVE_TASK_STATUSES
+    _ph = ",".join("?" for _ in ACTIVE_TASK_STATUSES)
+    cursor.execute(
+        "SELECT 1 FROM agent_tasks WHERE repo_key=? AND (issue_id=? OR issue_id=?) "
+        f"AND status IN ({_ph}) LIMIT 1",
+        (repo_key, f"#{issue_number}", str(issue_number), *ACTIVE_TASK_STATUSES))
+    return cursor.fetchone() is not None
+
+
+_pr_merged_recheck_scheduled: set = set()
+_pr_merged_recheck_attempts: dict = {}
+_pr_merged_recheck_lock = threading.Lock()
+
+
+def _pr_merged_recheck_delay() -> int:
+    try:
+        return max(1, int(os.environ.get("GRAPE_PR_MERGED_RECHECK_DELAY", "30")))
+    except Exception:
+        return 30
+
+
+def _pr_merged_recheck_max_attempts() -> int:
+    try:
+        return max(1, int(os.environ.get("GRAPE_PR_MERGED_RECHECK_MAX_ATTEMPTS", "10")))
+    except Exception:
+        return 10
+
+
+def _notify_pr_merged_recheck_gave_up(repo_key: str, num, pr_number=0,
+                                      attempts: int = 0) -> bool:
+    """Issue #5304 复审：PR merged 延迟复查放弃时向 Issue 发可见告警。
+
+    give up 后需求可能静默停留在 processing（在途节点迟迟不收口），此前只记
+    warning，用户无从察觉。这里直投一条卡驱动评论，best-effort（失败只告警，
+    不影响回写主流程）。
+    """
+    try:
+        from src.domains.mgmt.public import get_repo_token_with_refresh
+        from src.domains.runtime.pipeline.event_pipeline import post_issue_comment_ledgered
+        from src.kernel.repo_key import from_repo_key
+        token = get_repo_token_with_refresh(repo_key) or ""
+        repo = from_repo_key(repo_key) or ""
+        if not token or not repo:
+            log.info(f"PR merged recheck: no token/repo for {repo_key}, skip give-up notify")
+            return False
+        return bool(post_issue_comment_ledgered(
+            repo, str(num),
+            f"[Coding Agent] ⚠️ 承载 PR #{int(pr_number or 0)} 已合入，但需求仍有"
+            f"在途节点，自动回写待审核复查 {int(attempts)} 次后放弃；请人工确认需求状态。",
+            token, repo_key=repo_key))
+    except Exception as _e:
+        log.warning(f"PR merged recheck: give-up notify failed {repo_key}/#{num}: {_e}")
+        return False
+
+
+def _schedule_pr_merged_recheck(repo_key: str, num, pr_number=0,
+                                source: str = "pr_merged") -> None:
+    """PR merged 回写因在途任务 noop 时安排延迟复查（有界重试）。
+
+    PR merged 是一次性事件：若因在途任务 noop 就不再复查，需求会永久停在
+    processing——在途节点结束后不会再触发第二次 merged 事件。延迟到在途任务
+    大概率结束后重试；按 (repo, issue, pr) 去重，避免叠加多条 timer 链。
+    """
+    key = (repo_key, int(num), int(pr_number or 0))
+    _give_up = False
+    _max_attempts = _pr_merged_recheck_max_attempts()
+    with _pr_merged_recheck_lock:
+        if key in _pr_merged_recheck_scheduled:
+            return
+        attempt = _pr_merged_recheck_attempts.get(key, 0) + 1
+        if attempt > _max_attempts:
+            _pr_merged_recheck_attempts.pop(key, None)
+            _give_up = True
+            _attempt = attempt - 1
+        else:
+            _pr_merged_recheck_attempts[key] = attempt
+            _pr_merged_recheck_scheduled.add(key)
+    if _give_up:
+        log.warning(f"PR merged recheck: give up {repo_key}/#{num} after "
+                    f"{_attempt} attempts (still active)")
+        # Issue #5304 复审：give up 不能只写日志——长流水线超过复查窗口后需求会
+        # 静默停留在 processing，必须向 Issue 发可见告警请人工确认状态。
+        _notify_pr_merged_recheck_gave_up(repo_key, num, pr_number, _attempt)
+        return
+    delay = _pr_merged_recheck_delay()
+
+    def _run():
+        with _pr_merged_recheck_lock:
+            _pr_merged_recheck_scheduled.discard(key)
+        try:
+            res = writeback_issue_on_pr_merged(repo_key, f"#{num}", pr_number, source=source)
+        except Exception as _e:
+            res = f"noop:error:{_e}"
+            log.warning(f"PR merged recheck failed {repo_key}/#{num}: {_e}")
+        finally:
+            # 仍在途时由本次 writeback 内部再排下一轮（attempt 已在 _attempts 记录）；
+            # 其余结果（回写成功/终态/幂等/放弃）一律清理计数，停止复查。
+            if res != "noop:active_task" or attempt >= _pr_merged_recheck_max_attempts():
+                with _pr_merged_recheck_lock:
+                    _pr_merged_recheck_attempts.pop(key, None)
+
+    t = threading.Timer(delay, _run)
+    t.daemon = True
+    t.start()
+    log.info(f"PR merged recheck: scheduled {repo_key}/#{num} "
+             f"attempt={attempt}/{_pr_merged_recheck_max_attempts()} delay={delay}s")
+
+
+def writeback_issue_on_pr_merged(repo_key: str, issue_ref, pr_number=0,
+                                 source: str = "pr_merged") -> str:
+    """Issue #5304：PR merged 事件自动回写关联需求单状态，消除人工 confirm-done 依赖。
+
+    口径：
+    - 仅真实 Issue（非 PR 订阅伪 ident）且 status ∈ {active, processing} 时迁移；
+      `awaiting_input` 表示「等用户输入」，不纳入回写（维持 #1573 契约：awaiting_input
+      不恢复、stage 仍推进），避免合并事件替用户消化澄清点；
+    - 已 completed/cancelled → noop（终态不回退），已 pending_review → noop（幂等）；
+    - 仍有在跑任务节点 → noop（避免把流水线在途单提前收口，交给正常节点流转）；
+    - 复用域内单源 ``_set_issue_pending_review_with_prior`` 写入：``completed_reason``
+      保持 NULL、补齐 review 快照，避免 UI/审计把「待审核」误读为有完成原因；
+    - 不改 stage，保留 QA→SRE 派发链路（PR merged 若配置 SRE 仍可正常推进部署）。
+    - 回写幂等：条件 UPDATE 只在源状态内命中，重复事件不重复写。
+
+    返回 ``"pending_review"`` / ``"noop:<reason>"``。
+    """
+    from src.kernel.issue_ident import card_ident_number
+    num = card_ident_number(issue_ref)
+    if not num:
+        return "noop:not_issue"
+    try:
+        _defer_active = False
+        with db_lock:
+            c = _rt_db.cursor()
+            c.execute("SELECT status FROM issue WHERE repo_key=? AND issue_number=?",
+                      (repo_key, num))
+            row = c.fetchone()
+            if not row:
+                return "noop:no_issue_row"
+            status = str(row[0] or "")
+            if status in _ISSUE_TERMINAL_STATUSES:
+                return "noop:terminal"
+            if status == "pending_review":
+                return "noop:pending_review"
+            if status not in _PR_MERGED_WRITEBACK_SOURCE_STATUSES:
+                return f"noop:status:{status or 'empty'}"
+            if _issue_has_active_tasks(c, repo_key, num):
+                _defer_active = True
+        if _defer_active:
+            # 在途节点会自然收口，但 merged 事件不会再来；延迟复查（锁外）保证
+            # 在途结束后仍能自动回写，不再永久停在 processing。
+            _schedule_pr_merged_recheck(repo_key, num, pr_number, source)
+            return "noop:active_task"
+        _review = (f"承载 PR #{pr_number} 已合入（{source}），需求状态已自动回写为待审核；"
+                   f"确认无误后关闭。")
+        _, final_status, changed = _set_issue_pending_review_with_prior(
+            repo_key, num, review_points=_review)
+        if changed:
+            log.info(f"PR merged writeback: {repo_key}/#{num} -> {final_status or 'pending_review'} "
+                     f"(pr=#{pr_number}, {_review})")
+            return "pending_review"
+        return f"noop:not_changed:{final_status or status}"
+    except Exception as _e:
+        log.warning(f"PR merged writeback failed {repo_key}/#{num}: {_e}")
+        return f"noop:error:{_e}"
+
+
 # 进入 pending_review 时可能写入的哨兵 owner_agent（非真实流水线节点）；
 # resume 回落 stage 时不能直接采用，避免阶段取值非法。
 _RESUME_STAGE_SENTINELS = ("", "bot_takeover", "issue_closed", "pending_review")
@@ -1554,6 +1732,35 @@ def mark_issue_failed_if_no_active_nodes(repo_key: str, issue_ref, event_seq: in
         return changed
     except Exception as _e:
         log.warning(f"mark issue failed failed {repo_key}/#{num} seq={event_seq}: {_e}")
+        return False
+
+
+def issue_is_failed_without_active_nodes(repo_key: str, issue_ref) -> bool:
+    """Issue #5304：需求是否已处于 ``failed`` 且无在跑节点（可挂重试/告警的恢复态）。
+
+    派发失败主路径里 ``_fail_event`` 会**先**把 ``issue.status`` 置 ``failed``，
+    随后恢复入口 ``handle_qa_dispatch_failure`` 再调 ``mark_issue_failed_if_no_active_nodes``
+    时，条件 UPDATE（仅命中 active/processing）返回 False，导致重试链与可见告警被
+    状态预置抵消。本函数沿用"无其它在跑节点"同一判定，把"已因本次失败置 failed"
+    视为可恢复：只要当前状态就是 failed 且无在跑任务，就允许挂链+告警。
+    """
+    from src.kernel.issue_ident import card_ident_number
+    num = card_ident_number(issue_ref)
+    if not num:
+        return False
+    try:
+        with db_lock:
+            c = _rt_db.cursor()
+            c.execute("SELECT status FROM issue WHERE repo_key=? AND issue_number=?",
+                      (repo_key, num))
+            row = c.fetchone()
+            if not row or str(row[0] or "") != FAILED_ISSUE_STATUS:
+                return False
+            if _issue_has_active_tasks(c, repo_key, num):
+                return False
+        return True
+    except Exception as _e:
+        log.warning(f"issue failed-without-active check failed {repo_key}/#{num}: {_e}")
         return False
 
 
@@ -3950,12 +4157,75 @@ def _dedup_repo_key(owner: str, repo: str, provider: str = "gitcode") -> str:
     return to_repo_key(f"{owner}/{repo}", provider or "gitcode")
 
 
+# Issue #5290：终态词表只在 pipeline_constants 定义，这里派生 SQL IN 子句，避免字面量漂移。
+# （驱动任务终态在 Python 侧 `_dedup_issue_row_is_terminal` 判定，故无需 TASK 的 SQL IN 子句。）
+_DEDUP_TERMINAL_ISSUE_SQL = ",".join(f"'{s}'" for s in DEDUP_TERMINAL_ISSUE_STATUSES)
+
+# 「open」口径（Issue #5290）：issue.status 终态（completed/cancelled/failed）直接放行；
+# 「驱动任务 latest 状态」在 Python 侧用 _dedup_issue_row_is_terminal 叠加判定——
+# pipeline failed 不一定回写 issue.status，单看 issue.status 仍会误判在途并 409。
 _OPEN_ISSUE_LEDGER_SQL = (
-    "SELECT issue_number FROM issue "
+    "SELECT issue_number, status FROM issue "
     "WHERE repo_key=? AND {title_match} AND vcs_exists=1 "
-    "  AND NOT (status='completed' AND completed_reason='issue_closed') "
+    f"  AND COALESCE(status,'') NOT IN ({_DEDUP_TERMINAL_ISSUE_SQL}) "
     "ORDER BY id DESC LIMIT 1"
 )
+
+
+def _dedup_latest_task_status(cursor, repo_key: str, issue_number) -> str:
+    """取该需求 latest 驱动任务状态（`#N` / `N` 两种 issue_id 写法都兼容）。"""
+    variants = _issue_ident_variants(issue_number)
+    if not variants:
+        return ""
+    ph = ",".join("?" for _ in variants)
+    try:
+        row = cursor.execute(
+            f"SELECT status FROM agent_tasks WHERE repo_key=? AND issue_id IN ({ph}) "
+            "ORDER BY created_at DESC, id DESC LIMIT 1",
+            (repo_key, *variants)).fetchone()
+    except Exception as e:  # noqa: BLE001 - 查不到任务按「非终态」保守处理
+        log.warning(f"dedup latest task status query failed repo={repo_key} "
+                    f"issue={issue_number}: {e}")
+        return ""
+    return str(row[0] or "").strip() if row else ""
+
+
+def _dedup_issue_row_is_terminal(cursor, repo_key: str, issue_number,
+                                 issue_status=None) -> bool:
+    """终态判定单源（Issue #5290）：列表 + 驱动任务 latest 状态共用同一词表。
+
+    ``issue_status`` 为调用方已知的 issue.status（台账行已查出时直接传入），
+    缺省则回查台账。两条查重路径（台账 SQL / VCS 降级探针）都收敛到本函数，
+    终态词表只引用 ``pipeline_constants.DEDUP_TERMINAL_*``。
+    """
+    if issue_status is None:
+        row = cursor.execute(
+            "SELECT status FROM issue WHERE repo_key=? AND issue_number=? "
+            "ORDER BY id DESC LIMIT 1", (repo_key, issue_number)).fetchone()
+        issue_status = row[0] if row else ""
+    if str(issue_status or "").strip() in DEDUP_TERMINAL_ISSUE_STATUSES:
+        return True
+    return _dedup_latest_task_status(cursor, repo_key, issue_number) \
+        in DEDUP_TERMINAL_TASK_STATUSES
+
+
+def _dedup_vcs_hit_is_terminal(repo_key: str, issue_number) -> bool:
+    """VCS 降级探针命中后，用与台账同一终态判定决定是否放行（Issue #5290）。
+
+    上游 VCS 的 open 状态无法感知 pipeline failed（失败不关闭 Issue），因此命中
+    同名 open Issue 后回查平台台账/驱动任务。**边界（best-effort）**：无台账行或
+    查询异常时无法判终态 → 返回 False（保守保留命中，仍按重复建单拦截）——即
+    「无台账仓库、上游 open 但流水线已终态」场景本次不予放行，需先由 webhook
+    回流/建单建档补齐台账后才可判定；该边界已在 Spec 风险段认可。
+    """
+    try:
+        with db_lock:
+            # 三库模式：issue/agent_tasks 属 runtime 域，必须走域连接而非进程库（scan_pgconn 棘轮）。
+            return _dedup_issue_row_is_terminal(_rt_db.cursor(), repo_key, issue_number)
+    except Exception as e:  # noqa: BLE001 - 判定失败保守不放行
+        log.warning(f"dedup VCS hit terminal check failed repo={repo_key} "
+                    f"issue={issue_number}: {e}")
+        return False
 
 
 def _find_open_issue_by_title_ledger(owner: str, repo: str, title: str,
@@ -3969,6 +4239,9 @@ def _find_open_issue_by_title_ledger(owner: str, repo: str, title: str,
     成本与仓内 issue 数无关）；② 未命中再退回同仓 `TRIM(title)` 比对（兼容历史行
     标题两端带空白，仓库级索引仍然生效）。
 
+    Issue #5290：命中行若 issue.status 或驱动任务 latest 状态已终态，视为「可放行」，
+    不再当作在途重复单（回归复跑无需改标题）。
+
     Returns:
         (authoritative, issue_number)：
         - ``(True, n)``   台账命中同名 open Issue → 直接复用该单号；
@@ -3981,10 +4254,11 @@ def _find_open_issue_by_title_ledger(owner: str, repo: str, title: str,
         return False, None
     try:
         with db_lock:
-            c = db.cursor()
-            # 「open」口径：VCS 侧未确认删除，且不是「已关闭」终态
-            # （issue_closed 回流会把 status 置 completed + completed_reason='issue_closed'，
-            #  关闭后同名重开仍应放行，见 Issue #343/#3349 口径一致性）。
+            # 三库模式：issue/agent_tasks 属 runtime 域，必须走域连接而非进程库（scan_pgconn 棘轮）。
+            c = _rt_db.cursor()
+            # 「open」口径：VCS 侧未确认删除，且 issue.status 不是终态
+            # （completed/cancelled/failed 均放行；issue_closed 回流落在 completed 内，
+            #  关闭后同名重开仍应放行，见 Issue #343/#3349/#5290 口径一致性）。
             row = c.execute(
                 _OPEN_ISSUE_LEDGER_SQL.format(title_match="title=?"),
                 (repo_key, norm_title)).fetchone()
@@ -3993,7 +4267,10 @@ def _find_open_issue_by_title_ledger(owner: str, repo: str, title: str,
                     _OPEN_ISSUE_LEDGER_SQL.format(title_match="TRIM(title)=?"),
                     (repo_key, norm_title)).fetchone()
             if row and row[0]:
-                return True, int(row[0])
+                # 叠加驱动任务 latest 状态：pipeline failed 时 issue.status 可能仍未终态。
+                if not _dedup_issue_row_is_terminal(c, repo_key, row[0],
+                                                    issue_status=row[1]):
+                    return True, int(row[0])
             has_any = c.execute("SELECT 1 FROM issue WHERE repo_key=? LIMIT 1",
                                 (repo_key,)).fetchone()
         return (bool(has_any), None)
@@ -4017,6 +4294,11 @@ def _find_open_issue_by_title_vcs(api_token: str, owner: str, repo: str, title: 
     Issue #4450：`exclude_number` 透传给适配器（降级建单后的后台补查重钩子），
     用于查找「同名 open Issue 中 number != exclude_number 的另一单」。
 
+    Issue #5290：命中上游 open Issue 后，若平台台账/驱动任务已终态（failed/
+    cancelled/completed），按「终态放行」返回 None——与台账路径共用
+    `_dedup_issue_row_is_terminal` 单源判定。**边界（best-effort）**：无台账行
+    时无法判终态，保守返回命中单号（不放行），Spec 风险段已认可。
+
     Raises:
         RuntimeError: 查重失败（凭据失效/网络不可达/上游异常）——保持 Issue #343
             「查重失败不放行」语义，避免静默重复建单。
@@ -4024,9 +4306,14 @@ def _find_open_issue_by_title_vcs(api_token: str, owner: str, repo: str, title: 
     from src.domains.runtime.vcs.api_client import create_client
     _rk = f"{provider}:{owner}/{repo}"   # 恒带前缀：client 按 provider 选卡/策略
     _client = create_client(_rk, api_token)
-    return _client.find_open_issue_by_title(title, max_pages=max(1, int(max_pages)),
+    _num = _client.find_open_issue_by_title(title, max_pages=max(1, int(max_pages)),
                                             timeout=timeout,
                                             exclude_number=exclude_number)
+    if _num is not None and _dedup_vcs_hit_is_terminal(_rk, _num):
+        log.info(f"dedup VCS hit released as terminal: repo={_rk} issue={_num} "
+                 f"title={str(title or '').strip()[:80]}")
+        return None
+    return _num
 
 
 def _find_open_issue_by_title(api_token: str, owner: str, repo: str, title: str,
@@ -5920,6 +6207,7 @@ async def create_task_via_issue(body: TaskCreateBody, user: dict = Depends(get_c
              "credential_identity": _cred_identity,
              "identity_fallback": _identity_fallback,
              "trigger_pipeline": bool(_trigger_pipeline),
+             "idempotency_key": _idempotency_key,
              "message": ("任务已创建（挂单，未触发流水线）" if (created and not _trigger_pipeline)
                          else ("任务已创建，Issue 已同步" if created else "任务已创建（复用已有 Issue）"))}
     # Issue #6092 B：建单响应回显实际路由场景 + 节点链 + 任务类型约束判定，
@@ -5941,6 +6229,8 @@ async def create_task_via_issue(body: TaskCreateBody, user: dict = Depends(get_c
             _resp["routing"]["candidate_scenes"] = _route_info["matched_scenes"]
     except Exception as _echo_err:  # noqa: BLE001 - 回显失败不影响建单结果
         log.warning(f"create_task: route echo failed: {_echo_err}")
+    # Issue #5290：终态同名单据放行后新建本轮单据，响应携带本轮可判读
+    # issue_number + idempotency_key（调用方复用同一轮次标识，无需改标题加后缀）。
     # Issue #4450 Spec-3：降级建单的响应标记（dedup_skipped=true，验收 A2）
     if _dedup_skipped:
         _resp["dedup_skipped"] = True

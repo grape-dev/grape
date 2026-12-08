@@ -1709,32 +1709,6 @@ def uninstall_runtime_plugin_api(name: str, scope: str = "", repo: str = "",
     return out
 
 
-def _normalize_declared_creds(raw) -> list[dict]:
-    """凭据声明归一化（单点实现）：兼容数组与对象两种 manifest.credentials 形态。
-
-    数组：[{"key": "K", ...}] 原样保留（key 缺失时回退 name）。
-    对象：{"K": {...}} 按键名展开，键名即凭据键，值内属性（required 等）保留。
-    空/非法形态返回空列表，保持「只存声明键」的防御语义。
-    """
-    if not raw:
-        return []
-    if isinstance(raw, dict):
-        out = []
-        for key, value in raw.items():
-            name = str(key)
-            entry = {"key": name, "name": name}
-            if isinstance(value, dict):
-                entry.update(value)
-                entry["key"] = name
-                if not entry.get("name"):
-                    entry["name"] = name
-            out.append(entry)
-        return out
-    if isinstance(raw, list):
-        return [item for item in raw if isinstance(item, dict)]
-    return []
-
-
 @router.post("/{name}/credentials", operation_id="plugins_runtime_save_credentials", summary="Save plugin credentials",
              description="Saves the current user's credentials for a plugin (user_credentials provider=plugin:{name}); consumed by the scene-apply credential negotiation (#1089 hook ①). Values are write-only; GET returns existence only. Optional repo/query context resolves repo-scoped installs (#5509 three-tier; the registry row must be visible before saving).")
 def save_runtime_plugin_credentials_api(name: str, body: dict, repo: str = "",
@@ -1765,9 +1739,8 @@ def save_runtime_plugin_credentials_api(name: str, body: dict, repo: str = "",
     if _mrow2 and _mrow2[0]:
         try: _mkt_manifest = json.loads(_mrow2[0])
         except Exception: pass
-    _declared_creds = _normalize_declared_creds(
-        (get_plugin(name, repo_key=repo_key, user_id=user_id) or {}).get("credentials")
-        or _mkt_manifest.get("credentials"))
+    _declared_creds = (get_plugin(name, repo_key=repo_key, user_id=user_id) or {}).get(
+        "credentials") or _mkt_manifest.get("credentials") or []
     declared_keys = {f.get("key") or f.get("name") for f in _declared_creds if f.get("key") or f.get("name")}
     cleaned = {str(k): ("" if v is None else str(v)) for k, v in config.items() if k in declared_keys}
     if not set_credential(user.get("id", 0), f"plugin:{name}", cleaned):
@@ -1824,30 +1797,25 @@ def get_runtime_plugin_credentials_api(name: str, repo: str = "",
     from src.kernel.session_manager import db as _gdb, db_lock as _gdblock
     repo_key, user_id = _plugin_context(user, repo)
     plugin = get_plugin(name, repo_key=repo_key, user_id=user_id)
-    _mkt_manifest = {}
     if not plugin:
         # B2×C1 归并缝补：市场插件（plugin 表）未走 C1 安装流程时 registry 无行；
         # repo 档必须命中调用方仓库，避免组织成员按名读取他人仓库插件凭据面。
         with _gdblock:
             _grow = _gdb.execute(
-                f"SELECT id, manifest FROM grape_t_plugin WHERE name=? AND status='{STATUS_ACTIVE}' "
+                f"SELECT id FROM grape_t_plugin WHERE name=? AND status='{STATUS_ACTIVE}' "
                 "AND (COALESCE(scope,'')!='repo' OR owner_id=?)",
                 (name, repo_key)).fetchone()
         if not _grow:
             raise HTTPException(status_code=404, detail={"code": 404, "message": f"插件不存在: {name}"})
-        if _grow[1]:
-            try: _mkt_manifest = json.loads(_grow[1])
-            except Exception: pass
     cfg = get_credential(user.get("id", 0), f"plugin:{name}") or {}
     configured_keys = sorted([k for k, v in cfg.items() if str(v or "").strip()])
-    # 保存/读取共用同一归一化：市场插件（registry 无行）也从市场 manifest 取声明键
-    _declared_creds = _normalize_declared_creds(
-        (plugin or {}).get("credentials") or _mkt_manifest.get("credentials"))
-    declared_required_keys = {
-        f.get("key") or f.get("name")
-        for f in _declared_creds
-        if f.get("required") and (f.get("key") or f.get("name"))
-    }
+    # B2 市场插件不在 registry → plugin 可能 None，此时跳过 completeness 判定
+    declared_required_keys = set()
+    if plugin:
+        declared_required_keys = {
+            f.get("key") or f.get("name")
+            for f in (plugin.get("credentials") or []) if f.get("required")
+        }
     complete = declared_required_keys.issubset(set(configured_keys)) if declared_required_keys else None
 
     return {"plugin": name,

@@ -3396,10 +3396,6 @@ _ANY_QUERIES: dict[str, str] = {
     'devops_agent_session_insert_uid': "INSERT OR IGNORE INTO devops_agent_session (id, repo_key, agent_type, runtime_id, engine_uid, skill, skill_id, repo_gitcode_token, status, enable, subscribe_events, last_active_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,datetime('now'))",
     'agent_runtime_name_by_id': 'SELECT name FROM agent_runtimes WHERE id=?',
     'issue_card_row': 'SELECT stage, owner_agent, a2a_seq, updated_at, assignee, scene_id, scene_user_id, parent_issue_id, is_subtask_mode, allow_scene_override, carried_context, status FROM issue WHERE repo_key=? AND issue_number=?',
-    # Issue #4996 复审 CS2-01：carried_context 走「只查这一列」的具名查询。
-    # 调用方不再按 issue_card_row 的列序位置取列（列序一变即静默返回空、
-    # 实现仓授权范围凭空收窄），单列查询的值与列名一一对应。
-    'issue_carried_context_row': 'SELECT carried_context FROM issue WHERE repo_key=? AND issue_number=?',
     # 派发身份：Issue 创建人的 Grape user_id（跨域只读，四进程都读 owner 库权威行）
     'issue_owner_context_row': 'SELECT user_id, org_id FROM issue WHERE repo_key=? AND issue_number=?',
     'issue_card_exists': 'SELECT id FROM issue WHERE repo_key=? AND issue_number=?',
@@ -6834,6 +6830,43 @@ def events_search(repo_keys, agent_type: str, keyword: str = "", page: int = 1,
         c.execute(f"SELECT {_EVENT_SEARCH_COLS} FROM events WHERE {where_sql} "
                   "ORDER BY seq DESC LIMIT ? OFFSET ?", params + [int(page_size), offset])
         return total, [tuple(r) for r in (c.fetchall() or [])]
+
+
+def event_seq_page(repo_keys, agent_type: str, seq: int, keyword: str = "",
+                   page_size: int = 10) -> "int | None":
+    """目标事件在事件历史（seq 倒序）中的页码；不在过滤结果内返回 None。
+
+    与 events_search 使用同一 repo_key/agent_type/keyword 过滤口径，供 Agent
+    详情按 seq 深链定位时计算 page（Issue #5394）。
+    """
+    keys = [str(k) for k in (repo_keys or []) if k]
+    if not keys:
+        return None
+    try:
+        seq = int(seq)
+        page_size = int(page_size or 10)
+    except (TypeError, ValueError):
+        return None
+    if seq <= 0 or page_size <= 0:
+        return None
+    ph = ",".join(["?"] * len(keys))
+    where = [f"repo_key IN ({ph})", "agent_type=?"]
+    params: list = list(keys) + [agent_type]
+    if keyword:
+        kw = f"%{keyword}%"
+        where.append("(CAST(seq AS CHAR) LIKE ? OR issue_id LIKE ? OR event_type LIKE ? "
+                     "OR title LIKE ? OR summary LIKE ? OR actor LIKE ?)")
+        params += [kw] * 6
+    where_sql = " AND ".join(where)
+    with _any_cursor() as c:
+        c.execute(f"SELECT 1 FROM events WHERE {where_sql} AND seq=? LIMIT 1",
+                  params + [seq])
+        if not c.fetchone():
+            return None
+        c.execute(f"SELECT COUNT(*) FROM events WHERE {where_sql} AND seq>?",
+                  params + [seq])
+        rank = int((c.fetchone() or [0])[0] or 0)
+    return rank // page_size + 1
 
 
 def events_search_global(keyword: str) -> list[tuple]:

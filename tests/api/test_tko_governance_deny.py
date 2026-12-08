@@ -76,10 +76,9 @@ def test_takeover_work_mutations_allowed(method, path):
     ("PUT", "/api/git-repo/example-user/demo/pulls/1/merge"),
     ("POST", "/api/git-repo/example-user/demo/issues/1/close"),
     ("PATCH", "/api/git-repo/example-user/demo/issues/1"),
-    ("PATCH", "/api/git-repo/example-user/demo/pulls/1"),
 ])
 def test_session_token_governance_actions_allowed_by_scope(method, path):
-    """tk_ 登记了这些动作，端点侧再绑目标/门禁或字段白名单（Issue #6025 pulls update）。"""
+    """端到端全 AI（安全 owner 裁决放行）：tk_ 登记了这三个动作，端点侧再绑目标与门禁。"""
     assert gra._takeover_mutation_allowed(method, path, dict(_SESSION_USER)) is True
 
 

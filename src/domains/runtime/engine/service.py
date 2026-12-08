@@ -6373,16 +6373,41 @@ def requeue_task(task_id, force: bool = False, expect_started_at: str | None = N
     with db_lock:
         c = _rt_db.cursor()
         # 释放槽位（根因2修复）：requeue 前先查 runtime_id，requeue 后 busy_slots-1
-        c.execute("SELECT runtime_id, status FROM agent_tasks WHERE id=?", (task_id,))
+        c.execute("SELECT runtime_id, status, started_at FROM agent_tasks WHERE id=?",
+                  (task_id,))
         row = c.fetchone()
-        # Issue #1071（P3）：活着的任务不回炉。回炉会改写 started_at，而 started_at 就是
-        # worker 的 run_token → 老 worker 紧接着的 complete/fail 立刻被 409 stale 拒收。
-        # 只拦 running（dispatched 从未开始执行，谈不上「活着」）；窗口化见
-        # TASK_ACTIVITY_GUARD_SECONDS，超窗口仍无产出照旧回炉，不留悬空卡死。
-        if row and (row[1] or "") == "running" and not force and task_recently_active(task_id):
-            log.info(f"requeue_task skipped: task {task_id} has recent task_messages activity "
-                     f"(guard={TASK_ACTIVITY_GUARD_SECONDS}s)")
-            return False
+    # Issue #1071（P3）：活着的任务不回炉。回炉会改写 started_at，而 started_at 就是
+    # worker 的 run_token → 老 worker 紧接着的 complete/fail 立刻被 409 stale 拒收。
+    # 只拦 running（dispatched 从未开始执行，谈不上「活着」）；窗口化见
+    # TASK_ACTIVITY_GUARD_SECONDS，超窗口仍无产出照旧回炉，不留悬空卡死。
+    if row and (row[1] or "") == "running" and not force and task_recently_active(task_id):
+        log.info(f"requeue_task skipped: task {task_id} has recent task_messages activity "
+                 f"(guard={TASK_ACTIVITY_GUARD_SECONDS}s)")
+        return False
+    if not row:
+        return False
+    if expect_started_at and str(row[2] or "") != str(expect_started_at):
+        log.info(f"requeue_task skipped: task {task_id} execution changed "
+                 f"(started_at {expect_started_at} -> {row[2]})")
+        return False
+    # Issue #5273：回队闸门（活跃度守卫 / expect_started_at 代次）先确认「本次确实回炉」，
+    # 再显式终止旧实例——回炉被守卫跳过时不得 abort active 接管、bump generation、广播
+    # terminated（假审计/误伤人工接管）。终止放在锁外执行（terminate 内部自带事务）。
+    # 本函数由 worker 自救/冲突回滚调用（调用方就是当前实例），故不吊销 worker tk_
+    # （会误伤自身在途 A2A），只收口 active 接管 + 广播 + 登记 scratch 交接；
+    # 跨实例单写者由回炉置 started_at=NULL（run_token 失效）兜底。
+    # Issue #5273 QA 复审：dispatched（started_at=NULL）/force 路径不能把 None 当作
+    # 「不校验」——否则窗口内被重新 claim 的新 running 仍会被终止。用 EXPECT_NO_GENERATION
+    # 表达「快照时无代次」：要求终止时当前仍无代次，已被 claim 则跳过。
+    from src.domains.runtime.engine.takeover import (
+        EXPECT_NO_GENERATION, terminate_for_requeue_safe)
+    _exp_gen = EXPECT_NO_GENERATION if row[2] in (None, "") else row[2]
+    terminate_for_requeue_safe(task_id, reason="service_requeue", actor="service/requeue",
+                               revoke_worker=False, expected_started_at=_exp_gen)
+    with db_lock:
+        c = _rt_db.cursor()
+        c.execute("SELECT runtime_id FROM agent_tasks WHERE id=?", (task_id,))
+        _rt_row = c.fetchone()
         # [merge weekly-13 #3635] 回炉 queued 必须刷新 900s 硬窗口计时基线，否则旧任务
         # 下一轮 sweep 会因陈旧 created_at 被立即误判死。基线片段与 force/expect_started_at
         # 参数化 WHERE 并存（沙箱侧 expect_started_at 防旧任务误回炉、force 强制回炉）。
@@ -6422,8 +6447,8 @@ def requeue_task(task_id, force: bool = False, expect_started_at: str | None = N
                       + _qbs_sql + _resume_sql + f" WHERE {_where}",
                       (*_qbs_param, *_resume_param, *_params))
         ret = c.rowcount > 0
-        if ret and row and row[0]:
-            release_busy_slot(row[0], cursor=c)
+        if ret and _rt_row and _rt_row[0]:
+            release_busy_slot(_rt_row[0], cursor=c)
         # 方案 E：任务回落 queued → 事件同步回 pending（语义：尚未被认领）
         if ret:
             try:
@@ -7204,7 +7229,8 @@ def _node_declares_auto_advance(node: dict) -> bool:
 
 
 def _auto_advance_after_complete(task: dict, output: dict | None = None,
-                                 result_text: str = "") -> dict:
+                                 result_text: str = "", idem_suffix: str = "",
+                                 retry_attempt: int = 0) -> dict:
     """Issue #2118：按场景 next/handoff 自动推进已完成节点。
 
     背景：团队/组织技能若因外部依赖（如 #2112 契约未就绪）未显式调用
@@ -7223,6 +7249,9 @@ def _auto_advance_after_complete(task: dict, output: dict | None = None,
     repo_key = (task or {}).get("repo_key") or ""
     issue_id = (task or {}).get("issue_id") or ""
     agent_type = (task or {}).get("agent_type") or ""
+    # Issue #5304 复审：异常分支不得对任意 coding 节点硬编码 next_role="qa"，
+    # 需按已解析出的场景 next 回填；解析前就异常时兜底 qa（coding→qa 默认边）。
+    _next_role = ""
     if not repo_key or not issue_id or not agent_type:
         return {"action": "none", "reason": "missing_task_context"}
     try:
@@ -7333,20 +7362,52 @@ def _auto_advance_after_complete(task: dict, output: dict | None = None,
         _next_role = _transition.get("next_role") or ""
         if not _next_role or _next_role == "done":
             return {"action": "none", "reason": "terminal_next"}
-        _seq = _create_auto_advance_a2a(task, _next_role, _scene_id, _transition)
+        _seq = _create_auto_advance_a2a(task, _next_role, _scene_id, _transition,
+                                        idem_suffix=idem_suffix)
         if not _seq:
+            # Issue #5304：coding→QA 自动派发失败必须显式 failed + 重试 + 告警，
+            # 不得让需求静默停在 stage=coding/processing（93 条同签名堆积根因）。
+            if str(_next_role or "").strip() == "qa" and int(retry_attempt or 0) <= 0:
+                try:
+                    from src.domains.runtime.engine.qa_dispatch_recovery import (
+                        handle_qa_dispatch_failure,
+                    )
+                    handle_qa_dispatch_failure(
+                        task, "dispatch_failed", next_role=_next_role,
+                        result_text=result_text or "")
+                except Exception as _qde:
+                    log.warning(f"auto-advance: qa dispatch recovery failed "
+                                f"issue={issue_id}: {_qde}")
             return {"action": "none", "reason": "dispatch_failed",
                     "next_role": _next_role, "scene_id": _scene_id}
         return {"action": "a2a", "next_role": _next_role, "seq": _seq,
                 "scene_id": _scene_id}
     except Exception as e:
         log.warning(f"auto-advance failed issue={issue_id} agent={agent_type}: {e}")
+        # Issue #5304：异常同属派发静默失败面（coding 完成但下游未派发）；
+        # 仅 coding→qa 边收尾触发恢复，避免其它节点/非 qa 目标节点的偶发异常
+        # 被误升级为「QA 派发失败」。next_role 以已解析场景为准，解析前异常兜底 qa。
+        _exc_next = str(_next_role or "").strip() or "qa"
+        if (str(agent_type or "").strip() == "coding"
+                and _exc_next == "qa"
+                and int(retry_attempt or 0) <= 0):
+            try:
+                from src.domains.runtime.engine.qa_dispatch_recovery import (
+                    handle_qa_dispatch_failure,
+                )
+                handle_qa_dispatch_failure(
+                    task, f"error: {e}", next_role=_exc_next,
+                    result_text=result_text or "")
+            except Exception as _qde:
+                log.warning(f"auto-advance: qa dispatch recovery failed "
+                            f"issue={issue_id}: {_qde}")
         return {"action": "none", "reason": f"error: {e}"}
 
 
 def run_auto_advance_hook(task_id: str, repo_key: str, issue_id: str,
                           agent_type: str, event_seq: int,
-                          result_text: str = "") -> dict:
+                          result_text: str = "", idem_suffix: str = "",
+                          retry_attempt: int = 0) -> dict:
     """本地 direct 收尾的统一 auto-advance 入口（与远程 complete_task 同一判定）。
 
     Issue #2118/#2270：此前只有远程 worker 的 complete_task() 调用
@@ -7360,7 +7421,8 @@ def run_auto_advance_hook(task_id: str, repo_key: str, issue_id: str,
             "agent_type": agent_type, "event_seq": event_seq or 0}
     return _auto_advance_after_complete(
         task, output=parse_agent_output_json(result_text or ""),
-        result_text=result_text or "")
+        result_text=result_text or "", idem_suffix=idem_suffix,
+        retry_attempt=retry_attempt)
 
 
 def _create_auto_advance_a2a(task: dict, next_role: str, scene_id: str,

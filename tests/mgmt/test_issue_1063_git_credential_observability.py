@@ -178,14 +178,12 @@ def test_bot_exception_message_not_in_response(client, monkeypatch, caplog):
 # ---------------------------------------------------------------------------
 
 def test_non_session_token_still_403(client):
-    """API Key 无资格时仍 403——Issue #5980 起带稳定 error_code（未配置判据仓名单）。"""
     _set_user(auth_type="api_key")
     r = client.get(f"/api/repos/{OWNER}/{REPO}/git-credential")
     assert r.status_code == 403
     d = _detail(r)
     assert d["code"] == 403
-    assert d["error_code"] == "CRITERIA_REPO_NOT_ALLOWED"
-    assert "GRAPE_CRITERIA_REPOS" in d["message"]
+    assert "会话级临时 token" in d["message"]
 
 
 # ---------------------------------------------------------------------------

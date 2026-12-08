@@ -54,42 +54,6 @@ function makeDom() {
       closest: () => null,
     };
   }
-  // Issue #4962 之后 `_paintSidebarRepoOptions` 用
-  // `option:not([value="__add__"])` 的数量判断「真实仓库是否一条都没有」；
-  // 默认 mock 返回空数组会让它误判为空并清掉 currentRepo（旧断言因此失败）。
-  // 这里让下拉至少有真实选项。
-  elements.repoSelect.querySelectorAll = (sel) =>
-    sel === 'option:not([value="__add__"])' ? [{}, {}] : [];
-  // 下拉选项由 `sel.innerHTML = '<option ...>'` 生成；mock 不解析 DOM，这里
-  // 按 option 标签解析出 value/data-rk，并让 selectedIndex 同步 value——
-  // `_selectRepoOption` 只写 selectedIndex（Issue #4962 起 value 用 repo_key）。
-  const _rs = elements.repoSelect;
-  let _rsHTML = '';
-  Object.defineProperty(_rs, 'innerHTML', {
-    configurable: true,
-    get() { return _rsHTML; },
-    set(v) {
-      _rsHTML = String(v);
-      _rs.options = [..._rsHTML.matchAll(/<option value="([^"]*)"([^>]*)>/g)].map((m) => ({
-        value: m[1],
-        _rk: (m[2].match(/data-rk="([^"]*)"/) || [])[1] || '',
-        selected: /\sselected(=|\s|$)/.test(m[2]),
-        getAttribute(name) { return name === 'data-rk' ? this._rk : null; },
-      }));
-      // 与真实浏览器一致：带 selected 的 option 成为当前选项。
-      _rs._selectedIndex = _rs.options.findIndex((o) => o.selected);
-      _rs.value = _rs._selectedIndex >= 0 ? _rs.options[_rs._selectedIndex].value : '';
-    },
-  });
-  Object.defineProperty(_rs, 'selectedIndex', {
-    configurable: true,
-    get() { return _rs._selectedIndex == null ? -1 : _rs._selectedIndex; },
-    set(i) {
-      _rs._selectedIndex = i;
-      const opt = _rs.options[i];
-      if (opt) _rs.value = opt.value;
-    },
-  });
   const dom = {
     getElementById(id) { return elements[id] || null; },
     querySelector: () => null,
@@ -338,10 +302,7 @@ async function main() {
     await tick(); await tick();
     const saved = JSON.parse(ss.getItem('currentRepo') || 'null');
     assert.ok(saved && saved.fullName === 'acme/alpha', '#autopilot 入口应自动确定默认仓库');
-    // Issue #4962 起下拉 value 用 repo_key（同名仓跨平台隔离），不再是裸 full_name。
-    const _selOpt = elements.repoSelect.options[elements.repoSelect.selectedIndex] || {};
-    assert.strictEqual(_selOpt._rk || _selOpt.value, 'gitcode:acme/alpha',
-      '仓库下拉应实际选中默认仓库');
+    assert.strictEqual(elements.repoSelect.value, 'acme/alpha', '仓库下拉应实际选中默认仓库');
     assert.strictEqual(window._currentView, 'autopilot', 'ensure 后应继续 nav 到入口视图而非卡在 loading');
     check('#autopilot 入口：ensure → nav 且下拉实际选中（端到端）', function () {});
   }

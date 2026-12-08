@@ -22,16 +22,16 @@ import pytest
 SHELL = pathlib.Path(__file__).resolve().parent.parent.parent / "src" / "api" / "frontend" / "shell"
 LOCALES = SHELL / "locales"
 
-LOCALE_FINGERPRINT = '77c74c18ffcc4428'
 
+LOCALE_FINGERPRINT = 'e9f665434307841f'
 # 页面 → (当前 cacheVer, 历史下界=base 分支 arch-weekly-11 取值)
 # 2026-12-04 D1：#5462/#5515 语言包新增词条（chat.plugin.*/plugins.deeplink_not_found/
 # skills.scene_apply_guide.*）入库后指纹变化，四页 cacheVer 同步抬档。
 CACHE_VER = {
     'index.html': ('157', '53'),
-    'admin.html': ('20261207-3', '20261114-23'),
-    'register.html': ('118', '45'),
-    'forgot.html': ('118', '45'),
+    'admin.html': ('20261208-1', '20261114-23'),
+    'register.html': ('119', '45'),
+    'forgot.html': ('119', '45'),
 }
 
 # 各页面 cacheVer 的取法（三份 auth 页是内联 IIFE，admin 走 I18N.init）
@@ -176,7 +176,7 @@ def test_page_cache_ver_is_current_and_monotonic():
 
 # shell/js/i18n.js 自身的脚本缓存键：日期型版本，同样「只升不降」
 # （复审 R-1：棘轮只认纯数字，这类版本此前没有任何下界检查）
-I18N_JS_VER = ('20261120-4', '20261114-23')  # (当前, base 下界)
+I18N_JS_VER = ('20261120-5', '20261114-23')  # (当前, base 下界)
 
 
 def test_i18n_js_script_version_monotonic():

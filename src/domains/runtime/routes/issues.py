@@ -2120,7 +2120,7 @@ def admin_confirm_issue_done(issue_id: int, user: dict = Depends(require_no_sess
             "confirmed_by": "admin", "synced_tasks": _synced_tasks,
             "issue_closed": _issue_closed}
 
-@router.post("/{issue_id}/cancel", operation_id="issues_cancel", summary="Cancel issue (stop pipeline)", description="Developer cancels the requirement from any stage: terminates agents and stops the pipeline. Existence and ownership are checked separately: 404 only when the issue id does not exist; 403 when it exists but the caller is not its owner (system card user_id=0 stays cancellable by any user), `detail.message` states the missing permission (only the owner may cancel).")
+@router.post("/{issue_id}/cancel", operation_id="issues_cancel", summary="Cancel issue (stop pipeline)", description="Developer cancels the requirement from any stage: terminates agents and stops the pipeline.")
 async def cancel_issue(issue_id: int, user: dict = Depends(require_no_session_token)):
     """开发者取消需求：任何阶段可取消，Agent 终止 + 流水线停止。"""
     from src.domains.runtime.issue_cancel import cancel_issue_core
@@ -2212,6 +2212,16 @@ async def resume_issue(issue_id: int, user: dict = Depends(require_no_session_to
                 except Exception:
                     _candidates = ""
                 log.warning(f"Issue #{issue_id} resume re-dispatch failed: {_e}; {_candidates}")
+            # Issue #5304：把终态期间收到的用户追补消息按 seq 去重补投给恢复目标 agent。
+            try:
+                from src.domains.runtime.engine.terminal_replay import replay_terminal_comments
+                _replay = replay_terminal_comments(repo_key, _issue_id, _resume_stage, _scene_id)
+                if _replay.get("replayed"):
+                    log.info(f"Issue #{issue_id} resumed → replayed "
+                             f"{_replay['replayed']} pending message(s) to {_resume_stage} "
+                             f"seq={_replay.get('replay_seq')}")
+            except Exception as _rpe:
+                log.warning(f"Issue #{issue_id} resume pending-message replay failed: {_rpe}")
     log.info(f"Issue #{issue_id} resumed by user")
     return {"ok": True, "issue_id": issue_id, "status": "processing"}
 
@@ -3671,7 +3681,6 @@ def my_issues(status: str = Query("", pattern="^(active|processing|awaiting_inpu
                     assignees: str = Query("", description="按创建人筛选(逗号分隔)"),
                     creators: str = Query("", description="按创建人过滤(逗号分隔, Issue #805；前端 mine 分支同款参数，此前被静默丢弃)"),
                     statuses: str = Query("", description="多状态过滤(逗号分隔；Issue #926 列表同款)。与单 status 二选一，同时给出时以 statuses 为准"),
-                    scene_id: str = Query("", max_length=100, description="Filter by scene (pipeline) id; empty means no filter."),
                     q: str = Query("", max_length=200, description="Issue #926：标题/编号模糊搜索（服务端过滤；前端 mine 分支已下推 &q=，此前被静默丢弃）"),
                     page: int = Query(1, ge=1, description="页码（1-based，per_page>0 时生效）"),
                     per_page: int | None = Query(None, ge=0, description="每页条数；缺省=默认 20（ISSUES_DEFAULT_PER_PAGE 可调，置 0 回退 legacy 全量）；0=显式全量；上限 100，超限夹取"),
@@ -3739,9 +3748,6 @@ def my_issues(status: str = Query("", pattern="^(active|processing|awaiting_inpu
     elif status:
         clauses.append("status=?")
         params.append(status)
-    if scene_id:
-        clauses.append("scene_id=?")
-        params.append(scene_id.strip())
     # Issue #926：q 服务端过滤（与 issues_list 同口径：标题/编号 LIKE，参数化）
     _q = (q or "").strip()
     if _q:
@@ -4019,7 +4025,6 @@ def list_repo_issues(owner: str, repo: str,
                      creators: str = Query("", description="按创建人筛选(逗号分隔, Issue #805)"),
                      q: str = Query("", max_length=200, description="Issue #926：标题/编号模糊搜索（服务端过滤）"),
                      statuses: str = Query("", max_length=200, description="Issue #926：多状态筛选（逗号分隔 issue.status）"),
-                     scene_id: str = Query("", max_length=100, description="Filter by scene (pipeline) id; empty means no filter."),
                      page: int = Query(1, ge=1, description="页码（1-based，per_page>0 时生效）"),
                      per_page: int | None = Query(None, ge=0, description="每页条数；缺省=默认 20（ISSUES_DEFAULT_PER_PAGE 可调，置 0 回退 legacy 全量）；0=显式全量（终态不再截断）；上限 100，超限夹取"),
                      recent_terminal: int | None = Query(None, ge=0, description="全量模式下终态(completed/cancelled)保留的最近条数；缺省=30（显式 per_page=0 的全量逃生口缺省=0 不截断）；0=全量"),
@@ -4099,9 +4104,6 @@ def list_repo_issues(owner: str, repo: str,
     elif status:
         clauses.append("status=?")
         params.append(status)
-    if scene_id:
-        clauses.append("scene_id=?")
-        params.append(scene_id.strip())
     # Issue #926：q 搜索（标题/编号子串，大小写不敏感）
     if q:
         clauses.append("(LOWER(title) LIKE ? OR CAST(issue_number AS TEXT) LIKE ?)")
@@ -4410,6 +4412,11 @@ def get_issue_detail(owner: str, repo: str, number: str,
                      user: dict = Depends(get_current_user_or_api_key)):
     repo_keys = _repo_keys_of(owner, repo)
     _enforce_session_repo_scope(user, repo_keys)
+    # Issue #5413：仓库未托管/未关联 → 前置 403 REPO_NOT_MANAGED，必须在读台账聚合
+    # 与 VCS 兜底之前快速失败，避免把「未托管」误报成误导性的 404「GitCode 侧无此
+    # Issue」。已托管仓不受影响，404 issue_not_found 语义保持。
+    if not _repo_is_hosted(owner, repo):
+        raise _detail_repo_not_managed(owner, repo)
     # D105 字符串 ident（gitee IK*）：路径参数改 str——纯数字归一去前导零语义不变，
     # 非数字（IK*/#IK*）原样透传给 ledger 查找（number: int 会 422 拒掉 gitee ident）。
     num = _normalize_issue_number(number)
@@ -4824,6 +4831,41 @@ def list_production_releases(issue_id: int, user: dict = Depends(require_no_sess
             "releases": releases, "total": len(releases)}
 
 from src.api.issues_center import cancel_issue_rows
+
+def _repo_is_hosted(owner: str, repo: str) -> bool:
+    """Issue #5413：detail 前置校验用的仓库托管判定（复用 mgmt 域只读口）。
+
+    `is_repo_hosted` 是三态口径（Issue #4246）：已登记 → True，未登记 → False，
+    等锁超预算原样上抛（交 #4295 统一 503），其它查询异常失败开放并告警——
+    不得把「判定不出」误判成「未托管」返回不可重试的 403。runtime 不直连
+    managed_repos 表，跨域只经 mgmt 域的公共只读实现。
+    """
+    from src.domains.mgmt.repo_hosting import is_repo_hosted
+    return is_repo_hosted(owner, repo)
+
+
+def _detail_repo_not_managed(owner: str, repo: str) -> HTTPException:
+    """Issue #5413：仓库未托管/未关联 → 403 + `error_code=REPO_NOT_MANAGED`。
+
+    与 404 `issue_not_found` 严格区分：后者仅在仓库已托管、台账与 VCS 均确认
+    无该 Issue 时返回；未托管仓此前误落 VCS 兜底并报「GitCode 侧无此 Issue」，
+    掩盖真实原因。文案给出两条可操作路径（先托管/关联，或走 git-repo 直连）。
+    """
+    from src.kernel.repo_key import from_repo_key
+    _bare = f"{from_repo_key(owner or '')}/{repo}".strip("/")
+    return HTTPException(status_code=403, detail={
+        "code": 403,
+        "reason": "repo_not_managed",
+        "error_code": "REPO_NOT_MANAGED",
+        "message": (f"仓库 {_bare} 未托管/未关联平台（不在平台托管仓库清单），"
+                    "无法读取平台 Issue 台账；这不代表「GitCode 侧无此 Issue」。"),
+        "suggestion": ("请先托管/关联该仓库后重试，"
+                       "或改用 `grape git-repo issues get` 直连读取"
+                       "（不经平台台账，对未托管仓库同样可用）。"),
+        "repo": _bare,
+        "host_required": True,
+    })
+
 
 def _detail_404(reason: str, number) -> HTTPException:
     """Issue #667：detail 404 语义区分——「Issue 不存在（VCS 侧亦无）」vs「需求不存在（内部缺行）」。

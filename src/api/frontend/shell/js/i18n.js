@@ -858,16 +858,18 @@ var I18N = (function () {
   function _rerenderCurrentPage() {
     // Recover current view from history state or hash
     var state = window.history.state;
-    var view = null, param = null;
+    var view = null, param = null, seq = null;
     if (state && state.view) {
       view = state.view;
       param = state.param;
+      seq = state.seq;
     } else {
       var hash = window.location.hash;
       if (hash && hash.length > 1) {
         var parts = hash.substring(1).split('/');
         view = parts[0];
         param = parts[1] ? decodeURIComponent(parts[1]) : null;
+        seq = parts[2] ? decodeURIComponent(parts[2]) : null;
       }
     }
     if (!view || typeof app === 'undefined' || !app.nav) return true;  // 无视图不算失败
@@ -913,7 +915,7 @@ var I18N = (function () {
       }
     }
 
-    try { app.nav(view, param); return true; }
+    try { app.nav(view, param, seq ? { seq: seq } : undefined); return true; }
     catch (e) {
       console.warn('[i18n] _rerenderCurrentPage app.nav failed:', e.message);
       return false;

@@ -144,18 +144,6 @@ class RepoCapability(ABC):
         """D44/S66 端口：拉仓库协作者列表（分页，平台原生字段）。"""
         return []
 
-    def list_namespace_repos(self, api_token: str, owner: str, page: int = 1,
-                             per_page: int = 100) -> dict:
-        """Issue #5231 端口：拉取「组织/命名空间」下的一页仓库（含私有仓）。
-
-        返回 ``{"items": [...], "page": int, "per_page": int, "total": int}``；
-        平台不支持（无命名空间仓库清单端点）时返回
-        ``{"error": "unsupported_provider"}`` —— **fail-closed**：没验证过的平台
-        绝不返回空列表冒充「组织下没有仓库」（调用方据此给出可执行提示）。
-        上游失败由适配器抛异常（带状态码），不在这里折成空集。
-        """
-        return {"error": "unsupported_provider"}
-
     def normalize_created_repo(self, raw: dict) -> dict:
         """建仓响应 → 全平台同形的仓库身份（补 full_name/owner/name，原字段保留）。
 

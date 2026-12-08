@@ -2022,14 +2022,6 @@ async def org_dispatch_sweep_loop() -> None:
             await asyncio.to_thread(retry_pending_branch_provisions)
         except Exception as exc:
             log.warning(f"org-provision branch retry error: {exc}")
-        try:
-            # Issue #5231：存量组织仓库清单补全（早已 provision ready 但从未枚举过
-            # 组织命名空间的组织，需要一次补全同步才有可关联清单）。
-            from src.domains.mgmt.org_repo_inventory import backfill_org_inventories
-
-            await asyncio.to_thread(backfill_org_inventories)
-        except Exception as exc:
-            log.warning(f"org-repo-inventory backfill error: {exc}")
 
 
 # ---------------------------------------------------------------------------

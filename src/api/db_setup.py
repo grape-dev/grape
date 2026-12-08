@@ -11616,13 +11616,6 @@ def _fn_normalize_org_scene_node_names() -> None:
         })
 
 
-# Issue #4844 取号核对：本迁移登记号 202611260011 在 dev/main 未被占用 ——
-# 2026-11-25 的已发布快照里 202611260011 就是本迁移（normalize-org-scene-node-labels）。
-# 曾误判「011 与 takeover 同号」而顺延到 019：实际 takeover-lease-generation-columns
-# 是 013、agent-run-columns 是 012、release-guard 跨仓审计列用 020。改号会让已发布
-# 迁移从注册表消失（各环境已盖章，不可逆），发版守卫恒红，故保持 011。
-# 审计事件里的版本串必须与本处登记号同值（011），否则 incident triage 指错迁移。
-# fn 幂等，重跑只做归一。
 register_migration(
     version="202611260011",
     name="normalize-org-scene-node-labels",
@@ -13968,27 +13961,6 @@ register_migration(
     post_check=_postcheck_release_guard_audit_table,
 )
 
-# ===== Issue #4844：跨单审计表补 source/target repo_key（跨仓归并/转交留痕）=====
-# 跨仓放行必须可追溯「源仓 → 目标仓」；旧表只有 repo_key（目标仓）一个仓库维度。
-# 版本号 202612070003：新迁移号必须大于已发布最大号（基线快照 202612060001），否则
-# tests/arch/test_migration_version_integrity.py 判「与历史区间重叠」；原拟 202611260020
-# 落在历史号段内，已按门禁要求改用新号段。本函数的版本号是唯一事实源——模块内
-# `MIGRATION["version"]`、post_check 与日志文案必须与此处同值（同名异号会让台账判
-# 「已执行」而永久跳过 DDL，登记守卫见 tests/api/test_migration_track_guard.py）。
-from src.domains.runtime.migrations.release_guard_cross_repo_columns import (  # noqa: E402
-    add_cross_repo_columns as _fn_release_guard_cross_repo_columns,
-    verify_cross_repo_columns as _post_release_guard_cross_repo_columns,
-)
-
-register_migration(
-    version="202612070003",
-    name="release-guard-audit-cross-repo-columns",
-    kind="safe",
-    domains=("runtime",),
-    fn=_fn_release_guard_cross_repo_columns,
-    post_check=_post_release_guard_cross_repo_columns,
-)
-
 # ===== Issue #3819：task_messages.tool_call_id 补列 =====
 # tool_use/tool_finish 的 ACP toolCallId 此前只在实时 SSE fanout 透传，task_messages
 # 无该列 → 页面刷新/断线重连的 SSE 存量补发、跨 master DB 尾随与 GET /messages 回源
@@ -14489,24 +14461,3 @@ register_migration(
     domains=("runtime",),
     fn=_fn_create_pr_issue_auto_close_table,
     post_check=_postcheck_create_pr_issue_auto_close_table,)
-# ===== Issue #5231：组织仓库清单枚举同步台账表（202612070002）=====
-# 组织关联后需按分页枚举组织命名空间下全部仓库并落 org_repo_map，同步状态
-# （拉取数/截断/失败原因/同步时间）要有落点，否则工作台只能给无原因空列表。
-# 版本号 202612070002：新迁移号必须大于已发布最大号（基线快照 202612060001）；
-# 原拟 202611280005 落在历史区间（与 202611280001~202611280004 号段重叠），已改用新号段。
-# 取号前已 git ls-remote
-# + grep 核对；同号会被台账判「已执行」而永久跳过 DDL。模块内 docstring/日志/post_check
-# 的版本串必须与本处登记同值（tests/api/test_migration_track_guard.py 静态对账）。
-# 建表 DDL 住属主域 mgmt/schema_ddl.py，这里只做登记接线。
-from src.domains.mgmt.migrations.org_repo_sync_table import (  # noqa: E402
-    ensure_org_repo_sync_table as _fn_create_org_repo_sync_table,
-    verify_org_repo_sync_table as _postcheck_org_repo_sync_table,
-)
-register_migration(
-    version="202612070002",
-    name="create-org-repo-sync-table",
-    kind="safe",
-    domains=("mgmt",),
-    fn=_fn_create_org_repo_sync_table,
-    post_check=_postcheck_org_repo_sync_table,
-)

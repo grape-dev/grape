@@ -127,22 +127,14 @@ def test_session_token_still_allowed(env):
 
 @pytest.mark.parametrize("auth_type", ["api_key", "jwt", "internal"])
 def test_non_repo_session_credentials_still_forbidden(env, auth_type):
-    """grape_ / JWT / internal 无 repo_session 能力 → 403。
-
-    Issue #5980 起拒绝带稳定 error_code：API Key 只在受控判据仓名单命中时放行
-    （本用例未配置 `GRAPE_CRITERIA_REPOS` → 仍拒绝），其余类型指向会话级 token 出口。
-    """
+    """grape_ / JWT / internal 无 repo_session 能力 → 仍 403。"""
     client, set_user = env
     user = _api_key_user() if auth_type == "api_key" else {
         "id": 42, "username": "taker", "auth_type": auth_type, "token": "x"}
     set_user(user)
     r = _get(client)
     assert r.status_code == 403
-    detail = r.json()["detail"]
-    expected = ("CRITERIA_REPO_NOT_ALLOWED" if auth_type == "api_key"
-                else "CRITERIA_REPO_WRITE_NOT_GRANTED")
-    assert detail["error_code"] == expected
-    assert detail["message"]
+    assert "会话级临时 token" in r.json()["detail"]["message"]
 
 
 def test_takeover_repo_key_without_prefix_normalized(env):

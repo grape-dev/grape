@@ -246,7 +246,7 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
       param === 'undefined' || param === 'null';
   }
 
-  function _pushHistory(view, param) {
+  function _pushHistory(view, param, opts) {
     if (_replaying) return;
     // Issue #4260：skill 视图缺参不生成半截 #skill（刷新/复制链接会复现 undefined 请求），
     // 从生成侧改写为 #skills。
@@ -254,7 +254,11 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
       view = 'skills';
       param = null;
     }
-    const hash = '#' + view + (param !== undefined && param !== null ? '/' + encodeURIComponent(param) : '');
+    // Issue #5394：Agent 事件历史深链带目标事件 seq（#coding/5394/159539），
+    // 刷新/复制链接仍能精确定位；不带 seq 时 hash 形态与现状一致。
+    const seq = opts && opts.seq ? String(opts.seq) : '';
+    const hash = '#' + view + (param !== undefined && param !== null ? '/' + encodeURIComponent(param) : '')
+      + (seq ? '/' + encodeURIComponent(seq) : '');
     if (window.location.hash === hash) return; // 同一视图不重复入栈
     try {
       const fn = _histReady ? 'pushState' : 'replaceState';
@@ -264,6 +268,7 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
         window.history[fn]({
           view: view,
           param: (param !== undefined && param !== null) ? param : null,
+          seq: seq || null,
           repo: currentRepo(),
         }, '', hash);
         _histReady = true;
@@ -1392,6 +1397,9 @@ function loadEngineMeta() {
       const parts = hash.substring(1).split('/');
       const view = parts[0];
       const param = parts[1] ? decodeURIComponent(parts[1]) : undefined;
+      // Issue #5394：第三段为可选事件 seq（#coding/5394/159539）
+      const hashSeq = parts[2] ? decodeURIComponent(parts[2]) : undefined;
+      const hashOpts = hashSeq ? { seq: hashSeq } : undefined;
       // D109 收口：先认「用户↔仓库平台关系」，再看当前仓库。
       // 进需要仓库的视图（含 #repos 本身）时，没有关系一律引导页——
       // sessionStorage 里残留的 currentRepo 不能代替关系（撤绑后它还在）。
@@ -1407,10 +1415,10 @@ function loadEngineMeta() {
         // ensureCurrentRepo 内部已吞掉拉取失败；此处仍兜底 catch，避免 _applyDefaultRepo
         // 抛错（如 sessionStorage 不可用）时 nav 永不执行、页面卡在 loading 占位。
         if (_hasVcsBinding() && AUTO_DEFAULT_REPO_VIEWS.indexOf(view) >= 0 && !currentRepo()) {
-          ensureCurrentRepo().then(function () { nav(view, param); })
-            .catch(function () { nav(view, param); });
+          ensureCurrentRepo().then(function () { nav(view, param, hashOpts); })
+            .catch(function () { nav(view, param, hashOpts); });
         } else {
-          nav(view, param);
+          nav(view, param, hashOpts);
         }
       } else {
         nav('dash');
@@ -2404,7 +2412,8 @@ function loadEngineMeta() {
       // 包含 VIEWS 数组 + nav() 视图开关中的额外视图（不在 VIEWS 但有对应渲染分支）
       var _validHashViews = VIEWS.concat(['skill-sub', 'scene-detail-local', 'autopilot', 'autopilot-detail', 'organizations', 'org-pipeline']);
       if (_validHashViews.indexOf(_hv) !== -1) {
-        nav(_hv, _hp[1] ? decodeURIComponent(_hp[1]) : undefined);
+        nav(_hv, _hp[1] ? decodeURIComponent(_hp[1]) : undefined,
+          _hp[2] ? { seq: decodeURIComponent(_hp[2]) } : undefined);
         _restored = true;
       }
     }
@@ -3147,11 +3156,75 @@ function loadEngineMeta() {
     goToRepos();
   }
 
-  function nav(view, param) {
+  // Issue #5415: event detail's "→ pipeline" entry passes the event's repo_key.
+  // The pipeline page always renders the *current workspace* repo, so a mismatch
+  // would select nothing (or a same-numbered pipeline from another repo). Switch
+  // the workspace context first; abort the navigation when the target is unusable.
+  function _sameRepoKey(a, b) {
+    const _a = String(a || '');
+    const _b = String(b || '');
+    if (!_a || !_b) return false;
+    // Issue #5415：平台前缀必须同侧才可比。两侧都带前缀 → 逐字比较（同名异平台不是同一仓）；
+    // 两侧都裸名 → 裸名比较（无平台信息可区分）；单边带前缀 → 不可断言同平台，判为不同，
+    // 交由清单精确匹配决定切换还是中止（避免 currentRepo().fullName 恒裸名把异平台仓误判同仓）。
+    const _prefixedA = stripRepoPrefix(_a) !== _a;
+    const _prefixedB = stripRepoPrefix(_b) !== _b;
+    if (_prefixedA !== _prefixedB) return false;
+    return _a.toLowerCase() === _b.toLowerCase();
+  }
+  function _findManagedRepo(target) {
+    const pool = (_sidebarReposAll || []).concat(
+      (_cachedReposData && Array.isArray(_cachedReposData.repos)) ? _cachedReposData.repos : []
+    );
+    for (let i = 0; i < pool.length; i++) {
+      const r = pool[i] || {};
+      if (_sameRepoKey(r.repo_key || r.repoKey, target) || _sameRepoKey(r.full_name || r.fullName, target)) {
+        return r;
+      }
+    }
+    return null;
+  }
+  function _ensureRepoForNav(targetRepoKey) {
+    if (!targetRepoKey) return true;
+    const cur = currentRepo();
+    if (cur && (_sameRepoKey(cur.repoKey, targetRepoKey) || _sameRepoKey(cur.fullName, targetRepoKey))) {
+      return true;
+    }
+    const bare = stripRepoPrefix(String(targetRepoKey));
+    const seg = bare.split('/');
+    if (!bare || seg.length < 2) {
+      showToast(I18N.t('events.cross_repo_unresolved') || '无法定位事件所属仓库，已中止跳转');
+      return false;
+    }
+    // Only a repo in the managed/cached list is a resolvable target; a
+    // syntactically valid key that we cannot resolve must abort (spec: no
+    // jumping into an unselected/unusable workspace).
+    const match = _findManagedRepo(targetRepoKey);
+    if (!match) {
+      showToast(I18N.t('events.cross_repo_unresolved') || '无法定位事件所属仓库，已中止跳转');
+      return false;
+    }
+    const state = _defaultRepoState(match);
+    if (!state) {
+      showToast(I18N.t('events.cross_repo_unresolved') || '无法定位事件所属仓库，已中止跳转');
+      return false;
+    }
+    if (!state.repoKey) state.repoKey = String(targetRepoKey);
+    _applyRepoState(state);
+    return true;
+  }
+
+  function nav(view, param, opts) {
     // Issue #3395：#plugins 深链（含 popstate 回放）在开关关闭时回退默认视图。
     if (view === 'plugins' && !PLUGINS_ENABLED) view = 'dash';
     // 组织流水线独立页面已下线：旧深链（#org-pipeline/<id>）回落到组织工作台详情。
     if (view === 'org-pipeline') view = 'organizations';
+    // Issue #5415: pipeline entry from event detail carries the event's repo/stage.
+    const _navOpts = opts || {};
+    if (view === 'pipe' && _navOpts.repoKey && !_ensureRepoForNav(_navOpts.repoKey)) {
+      return;
+    }
+    window._pipeFocusStage = (view === 'pipe' && _navOpts.stage) ? String(_navOpts.stage) : '';
     // 离开引导页模式：清理 .ct.ob-mode 标记
     _obExitMode();
     // 引擎横幅退场（语义对齐 _gotoEnginePage）：无论从哪条路径进入引擎页
@@ -3186,7 +3259,7 @@ function loadEngineMeta() {
       // 不再让用户先被一句话拦住再自己找下拉框；确实一个仓库都没有时才提示。
       ensureCurrentRepo(_sidebarReposAll && _sidebarReposAll.length ? _sidebarReposAll : undefined)
         .then(function (picked) {
-          if (picked && picked.fullName) { nav(view); return; }
+          if (picked && picked.fullName) { nav(view, param, opts); return; }
           showToast(I18N.t('app.repo.pick_first') || '请先在仓库下拉里选择一个仓库');
           loadRepos();
         });
@@ -3195,7 +3268,7 @@ function loadEngineMeta() {
     if (!repo && _nonRepoViews.indexOf(view) < 0) {
       ensureCurrentRepo(_sidebarReposAll && _sidebarReposAll.length ? _sidebarReposAll : undefined)
         .then(function (picked) {
-          if (picked && picked.fullName) { nav(view); return; }
+          if (picked && picked.fullName) { nav(view, param, opts); return; }
           showToast(I18N.t('app.repo.pick_first') || '请先在仓库下拉里选择一个仓库');
           loadRepos();
         });
@@ -3253,7 +3326,7 @@ function loadEngineMeta() {
     }
 
     window._currentParam = param;
-    _pushHistory(view, param);
+    _pushHistory(view, param, opts);
 
     document.querySelectorAll('.sb-nav a').forEach(a => a.classList.remove('act'));
     const navEl = $('nav-' + view);
@@ -3481,7 +3554,8 @@ function loadEngineMeta() {
       // 否则后端按 repo_key_candidates 合并各平台事件，GitHub 仓会看到 GitCode 的流水线。
       var _rkQs = (repo.repoKey && String(repo.repoKey).indexOf(':') > 0)
         ? ('?repo_key=' + encodeURIComponent(repo.repoKey)) : '';
-      API.get('/pipeline/' + repo.owner + '/' + repo.name + _rkQs).then(d => { if (window._currentView !== 'pipe') return; renderPipeline(d, param); }).catch(e => {
+      var _focusStage = window._pipeFocusStage;
+      API.get('/pipeline/' + repo.owner + '/' + repo.name + _rkQs).then(d => { if (window._currentView !== 'pipe') return; renderPipeline(d, param, _focusStage); }).catch(e => {
         if (e.name === 'AbortError' && e.silent) return;
         if (window._currentView !== 'pipe') return;
         // 403/404 = 仓库不属于当前用户 / 已解绑 / 已改名：清上下文回大厅，
@@ -3495,6 +3569,8 @@ function loadEngineMeta() {
       title.textContent = I18N.t('app.current_project');
       if (!repo) { pc.innerHTML = _noRepoPlaceholder(); return; }
       var _agentQs = param ? '?issue_number=' + encodeURIComponent(param) : '';
+      // Issue #5394：可选 seq 透传后端 → highlight_seq + 目标事件所在页
+      if (opts && opts.seq) _agentQs += (_agentQs ? '&' : '?') + 'seq=' + encodeURIComponent(opts.seq);
       API.get('/agents/' + view + '/' + repo.owner + '/' + repo.name + _agentQs).then(d => { if (window._currentView !== view) return; renderAgent(view, d); }).catch(e => {
         if (e.name === 'AbortError' && e.silent) return;
         if (window._currentView !== view) return;
@@ -3646,7 +3722,7 @@ function loadEngineMeta() {
         }
       }
       if (s && s.view === 'repos') goToRepos();          // 全屏仓库选择页
-      else if (s && s.view) nav(s.view, s.param);
+      else if (s && s.view) nav(s.view, s.param, { seq: s.seq });
       else {
         // No state — try hash-based navigation
         const hash = window.location.hash;
@@ -3655,7 +3731,8 @@ function loadEngineMeta() {
           const view = parts[0];
           const noRepoViews = NO_REPO_VIEWS;
           if (noRepoViews.includes(view) || currentRepo()) {
-            nav(view, parts[1] ? decodeURIComponent(parts[1]) : undefined);
+            nav(view, parts[1] ? decodeURIComponent(parts[1]) : undefined,
+              parts[2] ? { seq: decodeURIComponent(parts[2]) } : undefined);
           } else if (currentRepo()) {
             nav('dash');
           } else {

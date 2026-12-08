@@ -160,6 +160,11 @@ class RuntimeServiceLocal(RuntimeService):
         total, rows = _f(repo_keys, agent_type, keyword, page, page_size)
         return {"total": int(total), "rows": [list(r) for r in rows]}
 
+    def event_seq_page(self, repo_keys: list, agent_type: str, seq: int,
+                       keyword: str = "", page_size: int = 10) -> "int | None":
+        from src.domains.runtime.public import event_seq_page as _f
+        return _f(repo_keys, agent_type, seq, keyword=keyword, page_size=page_size)
+
     def get_credential_health_rows(self) -> list:
         """复用 runtime public 的具名查询（不复制 SQL）。"""
         from src.domains.runtime.public import credential_health_rows_any

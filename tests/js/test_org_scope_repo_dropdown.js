@@ -65,9 +65,7 @@ check('已选组织优先，缺失时默认个人组织（不被仓库归属反�
 });
 
 check('仓库下拉按组织作用域过滤', function () {
-  // 作用域过滤实际在 `_paintSidebarRepoOptions`（`_renderSidebarRepoOptions`
-  // 只做入口转发 + 落缓存）；断言要跟着当前实现走。
-  const render = funcBody('_paintSidebarRepoOptions');
+  const render = funcBody('_renderSidebarRepoOptions');
   assert.ok(/_repoInOrgScope\(r, _ctx\)/.test(render), '渲染前应调用 _repoInOrgScope 过滤');
   const scope = funcBody('_repoInOrgScope');
   // 个人：全部托管仓库（含被团队组织关联的普通仓库），只排除组织自动仓库

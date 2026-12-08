@@ -150,7 +150,14 @@ Issue 对象字段：
 | 出参 | `{...Issue 字段, events: Event[], pipeline: Pipeline, synced_by_fallback?, events_read_error?}` |
 
 | 出参 | `{...Issue 字段, state, labels, events: Event[], pipeline: Pipeline, synced_by_fallback?}` |
-| 返回 | 200 成功；404 Issue 不存在（含语义区分，见下）；401 未认证 |
+| 返回 | 200 成功；403 仓库未托管/未关联（`error_code=REPO_NOT_MANAGED`，见下）；404 Issue 不存在（含语义区分，见下）；401 未认证 |
+
+> **未托管仓库前置校验（Issue #5413）**：解析出仓库后、读取平台台账聚合与 VCS 兜底之前，
+> 先校验仓库是否已在平台托管/关联。未托管/未关联 → **403**，错误体含
+> `error_code=REPO_NOT_MANAGED`（`reason=repo_not_managed`），`message` 明确「仓库未托管/未关联」，
+> `suggestion` 提示先托管/关联仓库，或改用 `grape git-repo issues get` 直连读取。
+> 已托管仓库不受影响：台账确无该 Issue 时仍按下方「404 语义区分」返回
+> `issue_not_found`（含 `Retry-After` 头）。`grape git-repo issues *` 直连链路行为不变。
 
 > **events_count 一致性（Issue #4162）**：`events_count` = 本地 events 条目数，与
 > `issues events`（total）同口径同源；VCS 兜底分支不再硬编码 `events_count=0/events=[]`——
@@ -376,10 +383,9 @@ Issue 对象字段：
 | scope（x-token-scope） | **user_only**（`grape_`/JWT；`tk_` → 403） |
 | Path | `{issue_id}` int |
 | 出参 | `{"ok": true, "issue_id": ..., "status": "cancelled", "agents_cancelled": n}`；终态幂等 `already_cancelled: true` |
-| 返回 | 200；400 已完成不可取消；403 存在但非本人（`无权操作该需求：仅需求本人可取消`）；404 需求不存在 |
+| 返回 | 200；400 已完成不可取消；403；404 |
 
 > 取消即终止运行中 agent + 停流水线。
-> **Issue #5211 口径**：先按全局主键判存（不存在才 404），再判归属（非本人 403），与 `PUT /api/issues/{issue_id}/status` 一致——404 只表示记录不存在，不再把「无权限」掩盖成「不存在」。
 
 ### POST /api/issues/{issue_id}/resume — 恢复
 
@@ -735,7 +741,14 @@ Issue 对象字段：
 | 出参 | `{...Issue 字段, events: Event[], pipeline: Pipeline, synced_by_fallback?, events_read_error?}` |
 
 | 出参 | `{...Issue 字段, state, labels, events: Event[], pipeline: Pipeline, synced_by_fallback?}` |
-| 返回 | 200 成功；404 Issue 不存在（含语义区分，见下）；401 未认证 |
+| 返回 | 200 成功；403 仓库未托管/未关联（`error_code=REPO_NOT_MANAGED`，见下）；404 Issue 不存在（含语义区分，见下）；401 未认证 |
+
+> **未托管仓库前置校验（Issue #5413）**：解析出仓库后、读取平台台账聚合与 VCS 兜底之前，
+> 先校验仓库是否已在平台托管/关联。未托管/未关联 → **403**，错误体含
+> `error_code=REPO_NOT_MANAGED`（`reason=repo_not_managed`），`message` 明确「仓库未托管/未关联」，
+> `suggestion` 提示先托管/关联仓库，或改用 `grape git-repo issues get` 直连读取。
+> 已托管仓库不受影响：台账确无该 Issue 时仍按下方「404 语义区分」返回
+> `issue_not_found`（含 `Retry-After` 头）。`grape git-repo issues *` 直连链路行为不变。
 
 > **events_count 一致性（Issue #4162）**：`events_count` = 本地 events 条目数，与
 > `issues events`（total）同口径同源；VCS 兜底分支不再硬编码 `events_count=0/events=[]`——
@@ -961,10 +974,9 @@ Issue 对象字段：
 | scope（x-token-scope） | **user_only**（`grape_`/JWT；`tk_` → 403） |
 | Path | `{issue_id}` int |
 | 出参 | `{"ok": true, "issue_id": ..., "status": "cancelled", "agents_cancelled": n}`；终态幂等 `already_cancelled: true` |
-| 返回 | 200；400 已完成不可取消；403 存在但非本人（`无权操作该需求：仅需求本人可取消`）；404 需求不存在 |
+| 返回 | 200；400 已完成不可取消；403；404 |
 
 > 取消即终止运行中 agent + 停流水线。
-> **Issue #5211 口径**：先按全局主键判存（不存在才 404），再判归属（非本人 403），与 `PUT /api/issues/{issue_id}/status` 一致——404 只表示记录不存在，不再把「无权限」掩盖成「不存在」。
 
 ### POST /api/issues/{issue_id}/resume — 恢复
 

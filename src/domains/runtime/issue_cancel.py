@@ -17,10 +17,6 @@ def cancel_issue_core(issue_id: int, *, user_id: int | None = None) -> dict:
     - ``user_id`` 非空：沿用用户面归属校验（``user_id`` 本人或系统 0 号卡）；
     - ``user_id=None``：调用方已完成权限校验（如组织 owner/admin 取消下派），跳过归属校验。
 
-    Issue #5211：判存与鉴权拆两段——判存走全局主键（0 行 → 404「需求不存在」），
-    存在但非本人 → 403「无权操作该需求」，与 ``PUT /api/issues/{id}/status`` 口径一致；
-    此前归属校验并进存在性 SQL，非本人查得 0 行即 404，把「无权限」误报成「记录不存在」。
-
     返回值语义与原路由一致：``{"ok", "issue_id", "status", "agents_cancelled"}``，
     已取消时返回 ``{"ok": True, "already_cancelled": True}``。
     """
@@ -30,19 +26,16 @@ def cancel_issue_core(issue_id: int, *, user_id: int | None = None) -> dict:
 
     with db_lock:
         c = db.cursor()
-        # 第一段：存在性（全局主键，不带 user 过滤——404 只表达「记录确实不存在」）
-        c.execute(
-            "SELECT user_id, status, repo_key, issue_number FROM issue WHERE id=?",
-            (issue_id,))
+        _sql = "SELECT status, repo_key, issue_number FROM issue WHERE id=?"
+        _params: list = [issue_id]
+        if user_id is not None:
+            _sql += " AND (user_id=? OR user_id=0)"
+            _params.append(user_id)
+        c.execute(_sql, tuple(_params))
         row = c.fetchone()
         if not row:
             raise HTTPException(status_code=404, detail={"code": 404, "message": "需求不存在"})
-        # 第二段：归属（存在才判权限；403 并说明缺失何种权限）。
-        # D105 口径同 change_issue_status：JWT 的 user["id"] 是 str，MySQL 行是 int。
-        if user_id is not None and str(row[0]) not in (str(user_id), "0"):
-            raise HTTPException(status_code=403, detail={
-                "code": 403, "message": "无权操作该需求：仅需求本人可取消"})
-        status, repo_key, issue_number = row[1], row[2], row[3]
+        status, repo_key, issue_number = row[0], row[1], row[2]
         issue_key = f"#{issue_number}" if issue_number else ""
         # Issue #1741：终止 agent 与多行收口复用 issue 路由/中心的共享实现，
         # 避免取消端点、评论取消、组织下派取消三处各写一份。

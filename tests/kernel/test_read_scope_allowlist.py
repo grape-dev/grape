@@ -53,6 +53,7 @@ FROZEN: dict[str, str] = {
     "runtime_sessions_list": "/api/runtime/runtimes/{runtime_id}/sessions",
     "runtime_tasks_list": "/api/runtime/runtimes/{runtime_id}/tasks",
     "runtime_scene_tags_list": "/api/runtime/scene-tags",
+    "runtime_task_detail": "/api/runtime/tasks/{task_id}/detail",
     "runtime_task_status": "/api/runtime/tasks/{task_id}/status",
     # ---- 平台内容管理（模板/分类/知识/评测/巡检） ----
     "external_api_audit_query": "/admin/sandbox/external-api-audit/{task_id}",

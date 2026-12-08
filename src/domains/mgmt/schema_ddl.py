@@ -1039,26 +1039,3 @@ CREATE TABLE IF NOT EXISTS grape_t_org_repo_ai (
     PRIMARY KEY (org_id, repo_key)
 )
 """
-
-# ===== 组织仓库清单枚举同步状态（Issue #5231：组织下全部可见仓库的枚举台账）=====
-# 每组织一行：记录最近一次「按分页枚举组织命名空间全部仓库」的结果。
-# status 取值见 org_repo_inventory：ok / partial / truncated / permission_denied /
-# namespace_unresolved / unsupported_provider / missing_credential / failed / none。
-_ORG_REPO_SYNC_DDL = """
-CREATE TABLE IF NOT EXISTS grape_t_org_repo_sync (
-    org_id          VARCHAR(191) NOT NULL PRIMARY KEY,
-    provider        TEXT DEFAULT '',
-    namespace_owner TEXT DEFAULT '',             -- 被枚举的 VCS 组织/命名空间 login
-    status          TEXT DEFAULT 'none',
-    reason_code     TEXT DEFAULT '',             -- 机器码：PAGE_LIMIT_TRUNCATED / UPSTREAM_403 ...
-    reason          TEXT DEFAULT '',             -- 人类可读（直接进 UI，可用中文）
-    fetched         INTEGER DEFAULT 0,           -- 本次从上游拉到并去重后的仓库数
-    merged          INTEGER DEFAULT 0,           -- 落到 org_repo_map 的行数
-    created         INTEGER DEFAULT 0,           -- 其中新插入的地图行数
-    pages           INTEGER DEFAULT 0,           -- 实际翻页数
-    truncated       INTEGER DEFAULT 0,           -- 1=触到分页上限，清单可能不全
-    synced_at       TEXT DEFAULT '',             -- 最近一次成功（或部分成功）同步时间
-    last_error      TEXT DEFAULT '',
-    updated_at      TEXT DEFAULT (datetime('now'))
-)
-"""

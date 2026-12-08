@@ -43,7 +43,7 @@ BASE_SEQ = 4341000
 def _cleanup():
     with db_lock:
         c = db.cursor()
-        for table in ("events", "issue", "issue_state", "agent_tasks"):
+        for table in ("events", "issue", "issue_state", "agent_tasks", "managed_repos"):
             try:
                 c.execute(f"DELETE FROM {table} WHERE repo_key IN (?,?,?)",
                           (BARE_RK, GITEE_RK, GITCODE_RK))
@@ -57,6 +57,15 @@ def _db():
     from src.api.db_setup import init_database
     init_database()
     _cleanup()
+    # Issue #5413：detail 入口新增未托管前置校验，用例仓先登记为已托管。
+    with db_lock:
+        c = db.cursor()
+        for _rk in (GITEE_RK, GITCODE_RK):
+            c.execute(
+                "INSERT OR REPLACE INTO managed_repos "
+                "(repo_key, repo_owner, repo_name, full_name) VALUES (?,?,?,?)",
+                (_rk, OWNER, REPO, BARE_RK))
+        db.commit()
     yield
     _cleanup()
 

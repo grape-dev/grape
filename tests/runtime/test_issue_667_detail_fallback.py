@@ -83,6 +83,11 @@ def setup_module():
         c = db.cursor()
         c.execute("DELETE FROM issue WHERE repo_key=?", (REPO_KEY,))
         c.execute("DELETE FROM events WHERE repo_key=?", (REPO_KEY,))
+        # Issue #5413：detail 入口新增未托管前置校验，测试仓需先登记为已托管，
+        # 才能继续覆盖「已托管 + 台账缺失」的 404 语义。
+        c.execute("INSERT OR REPLACE INTO managed_repos "
+                  "(repo_key, repo_owner, repo_name, full_name) VALUES (?,?,?,?)",
+                  (REPO_KEY, OWNER, REPO, f"{OWNER}/{REPO}"))
         db.commit()
 
 
@@ -93,6 +98,7 @@ def teardown_module():
         c = db.cursor()
         c.execute("DELETE FROM issue WHERE repo_key=?", (REPO_KEY,))
         c.execute("DELETE FROM events WHERE repo_key=?", (REPO_KEY,))
+        c.execute("DELETE FROM managed_repos WHERE repo_key=?", (REPO_KEY,))
         db.commit()
 
 
