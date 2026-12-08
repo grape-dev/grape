@@ -1472,9 +1472,37 @@ if (_delivery_ctx or _pr_num) else "",
     _fail_errors_json = None
     if new_status == "failed" and _exec_done_errors:
         try:
-            from src.domains.runtime.agents.failure_attribution import failure_summary
+            from src.domains.runtime.agents.failure_attribution import (
+                build_failure_payload, failure_summary)
+            from src.domains.runtime.agents import failure_phrasing as _fp
+            _fp_payload = build_failure_payload(
+                _exec_done_errors, exit_code, stderr=_exec_done_stderr)
+            _needs_decision = _fp.needs_user_decision(_fp_payload)
             if not (result_text or "").strip():
-                result_text = failure_summary(_exec_done_errors, exit_code)
+                result_text = failure_summary(_exec_done_errors, exit_code,
+                                               payload=dict(_fp_payload))
+            # 双通道：用户侧/日志侧各用独立副本，互不消费字段；日志侧始终保留原始
+            # 摘要（Issue #5454 复审 Standards 2：此前 pop("summary") 让日志也丢了）。
+            if _fp.is_new_phrasing_scope():
+                log.warning(f"Exec agent: seq={seq} failure phrasing detail:\n"
+                            f"{_fp.render_log(dict(_fp_payload))}")
+            # 提问即进入等待确认（Issue #5454）：仅三类拒绝需用户判断，未归类不挂起。
+            # 落既有 awaiting_input 单源；用户回复后 event_pipeline 的
+            # awaiting_input → processing 恢复会按所选分支继续，无需新建单据。
+            _declare_num = _issue_num_from(issue_id)
+            if (_declare_num and agent_type in ("issue", "coding", "qa", "sre")
+                    and not evt.get("_pr_sub_pr_number")
+                    and _needs_decision):
+                try:
+                    from src.domains.runtime.issues_center import declare_issue_awaiting_input
+                    _ap = _fp.awaiting_input_payload(dict(_fp_payload))
+                    _aw = declare_issue_awaiting_input(
+                        repo_key, _declare_num, _ap.get("questions", ""), notify=True)
+                    log.info(f"Exec agent: seq={seq} issue #{_declare_num} awaiting_input "
+                             f"declared changed={_aw.get('changed')} "
+                             f"reason={_aw.get('reason') or 'ok'}")
+                except Exception as _ae:
+                    log.warning(f"Exec agent: declare awaiting_input failed seq={seq}: {_ae}")
         except Exception as _e:
             log.warning(f"Exec agent: failure attribution summary failed for seq={seq}: {_e}")
             if not (result_text or "").strip():
@@ -1523,8 +1551,32 @@ if (_delivery_ctx or _pr_num) else "",
         if _fail_errors_json is not None:
             update_task_status(task_id, new_status, exit_code=exit_code,
                                result_text=result_text, errors=_fail_errors_json)
+            # Issue #6139：direct 路径终态失败同样触发 error 卡（与 fail_task
+            # 的 _notify_terminal_failure 同口径）——此前 direct executor 判死
+            # 只落库不通知，用户在 IM 侧看不到任务挂了。
+            if new_status == "failed":
+                try:
+                    from src.domains.runtime.engine.service import (
+                        _notify_terminal_failure, get_task)
+                    _tk = get_task(task_id)
+                    if _tk:
+                        _notify_terminal_failure(task_id, _tk, result_text,
+                                                 exit_code or 1, "", "failed")
+                except Exception as _ne:
+                    log.debug(f"[im-notify] terminal failure notify (direct) failed task={task_id}: {_ne}")
         else:
             update_task_status(task_id, new_status, exit_code=exit_code, result_text=result_text)
+            # Issue #6139：exit≠0 的直接失败（无结构化 errors）同样触发终态 error 卡
+            if new_status == "failed":
+                try:
+                    from src.domains.runtime.engine.service import (
+                        _notify_terminal_failure, get_task)
+                    _tk = get_task(task_id)
+                    if _tk:
+                        _notify_terminal_failure(task_id, _tk, result_text,
+                                                 exit_code or 1, "", "failed")
+                except Exception as _ne:
+                    log.debug(f"[im-notify] terminal failure notify (direct-exit) failed task={task_id}: {_ne}")
     else:
         _update_direct_task(seq, new_status, exit_code=exit_code,
                             result_text=result_text, errors=_fail_errors_json)

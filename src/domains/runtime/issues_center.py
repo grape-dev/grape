@@ -1321,6 +1321,82 @@ def ensure_pr_subscription_card(repo_key: str, issue_number, scene_id: str = "",
         log.warning(f"ensure PR subscription card failed {repo_key}/{_num}: {_e}")
         return None
 
+
+_AWAITING_INPUT_SOURCE_STATUSES = ("active", "processing")
+
+
+def declare_issue_awaiting_input(repo_key: str, issue_number: int,
+                                 questions: str = "", notify: bool = True,
+                                 issue_id: int = 0) -> dict:
+    """把需要用户判断的等待显式落到既有 ``awaiting_input`` 状态（唯一实现）。
+
+    「提问即进入等待确认」的服务端落点，与 ``POST /api/issues/{id}/awaiting-input``
+    **共用同一实现**（Issue #5454 复审 Standards 1/5）：只做 active/processing →
+    awaiting_input 的幂等条件更新，不新增状态枚举；真实变更时补齐 ``conversation_id``
+    并复用既有实现 ``maybe_notify_review_point_status`` → ``_run_awaiting_notify``
+    卡片/会话通知，等待期不推进、不自行收尾。
+
+    返回 ``{"changed": bool, "status": str, "reason": str}``；任何异常都不上抛，
+    调用方据此决定是否继续（失败时 changed=False，仍需按原失败语义收口）。
+    """
+    num = int(issue_number or 0)
+    if not repo_key or not num:
+        return {"changed": False, "status": "", "reason": "missing_repo_or_issue"}
+    text = str(questions or "").strip()
+    if not text:
+        return {"changed": False, "status": "", "reason": "missing_questions"}
+    try:
+        with db_lock:
+            c = _rt_db.cursor()
+            if int(issue_id or 0) > 0:
+                c.execute("SELECT id, user_id, title, status FROM issue WHERE id=?",
+                          (int(issue_id),))
+            else:
+                c.execute("SELECT id, user_id, title, status FROM issue "
+                          "WHERE repo_key=? AND issue_number=? ORDER BY id LIMIT 1",
+                          (repo_key, num))
+            row = c.fetchone()
+            if not row:
+                return {"changed": False, "status": "", "reason": "issue_not_found"}
+            issue_id, user_id, title, cur_status = row[0], row[1] or 0, row[2] or "", row[3] or ""
+            if cur_status in ("completed", "cancelled"):
+                return {"changed": False, "status": cur_status, "reason": ""}
+            placeholders = ",".join("?" for _ in _AWAITING_INPUT_SOURCE_STATUSES)
+            c.execute(
+                f"UPDATE issue SET status='awaiting_input' WHERE id=? "
+                f"AND status IN ({placeholders})",
+                (issue_id,) + _AWAITING_INPUT_SOURCE_STATUSES)
+            changed = c.rowcount > 0
+            _rt_db.commit()
+            c.execute("SELECT status FROM issue WHERE id=?", (issue_id,))
+            _row = c.fetchone()
+            status = (_row[0] or "") if _row else ""
+
+        conv_id = ""
+        if changed and str(user_id or "") not in ("", "0"):
+            # 复用既有通路：补齐任务会话 id（等待期「去对话」可回链该需求）。
+            try:
+                conv_id = _ensure_task_conversation(user_id, repo_key, num, title, "",
+                                                    write_context_on_reuse=False)
+                if conv_id:
+                    with db_lock:
+                        c = _rt_db.cursor()
+                        c.execute("UPDATE issue SET conversation_id=? WHERE id=?",
+                                  (conv_id, issue_id))
+                        _rt_db.commit()
+            except Exception as e:
+                log.warning(f"Issue awaiting-input: conversation ensure failed: {e}")
+
+        if changed:
+            log.info(f"Issue awaiting-input declared: {repo_key}/#{num} -> awaiting_input "
+                     f"issue={issue_id} (questions={text[:60]})")
+            if notify:
+                maybe_notify_review_point_status(repo_key, num, "awaiting_input", text)
+        return {"changed": changed, "status": status, "reason": ""}
+    except Exception as e:
+        log.warning(f"Issue awaiting-input declare failed {repo_key}/#{num}: {e}")
+        return {"changed": False, "status": "", "reason": "error"}
+
 # Issue #2381：末节点判据统一口径——`next=="done"` 与空串（无下游）均视为末节点。
 # 此前 _is_last_stage_node 仅认 "done"、_pipeline_last_node_check 同时认 ""，CLI 流水线
 # 末节点 next 为空串时 review-pass 的末节点放宽失效，target=done 恒 noop:not_pending_review。
@@ -2392,7 +2468,7 @@ def finalize_issue_to_pending_review(repo_key: str, issue_id: str, agent_type: s
             except Exception as _se2:
                 log.warning(f"finalize stage=pending_review retry failed {repo_key}/{_tag}: {_se2} "
                             f"(will be compensated on next event)")
-        _notify_done(repo_key, _num, "流水线全部节点已完成，需求进入待确认，请人工确认完成。")
+        # done 通知已按用户裁定移除（2026-12-07）：全链完成不再发 IM 推送。
         log.info(f"last-node finalize -> pending_review {repo_key}/{_tag} by {source} "
                  f"(agent={agent_type})")
         return "pending_review"
@@ -2701,143 +2777,85 @@ def _im_notify_skip(ntype: str, issue_number, user_id, ctx, open_id):
     _im_notify_counter(f"skipped_{_reason}")
     log.warning(f"[im-notify] type={ntype} issue=#{issue_number} user={user_id} reason={_reason}")
 
-async def _run_notify(ctx, api, user_id: str, conv_id: str, open_id: str,
-                      task_description: str, repo_key: str, issue_number: int, cfg: dict):
-    """任务分配通知：仅静态模板消息 + 飞书通知，不执行任何后台 LLM/ChatAgent。
+async def _run_notify_event(ctx, api, user_id: str, conv_id: str, open_id: str,
+                            kind: str, text: str, repo_key: str, issue_number: int,
+                            issue_title: str = "", pr_titles=None,
+                            conv_note_text: str = ""):
+    """统一通知协程（Issue #6139）：写会话模板 + 全渠道扇出 + 统一降级计数。
 
-    §十 原则：ChatAgent 只在用户真实回复消息时执行；任务分配/通知不得触发 opencode/stream，
-    也不注入用户个人 token 用于 GitCode 写操作（见 agent-tasks-direct-create-binding-fix-design.md §10.4）。
+    三族（task / awaiting / pending_review）此前各有一份协程，会话模板与降级口径
+    重复维护易漂移；现在只有这一份实现——模板写入与扇出由
+    ``notify_issue_event_async`` 统一承担，计数口径也只在这里维护一处。
     """
     try:
-        # 静态模板 agent 消息（不生成 LLM 回复，提示用户去任务中心『去对话』）。
-        # 任务上下文/描述已由 _ensure_task_conversation 预写入，此处仅追加指针消息，不重复内容。
-        if conv_id:
-            try:
-                from src.kernel.repo_key import from_repo_key
-                _tpl = (f"📋 任务已分配 · Issue #{issue_number}\n\n"
-                        f"仓库: {from_repo_key(repo_key)}\n\n"
-                        f"请到任务中心『去对话』查看并处理。你的第一条回复将创建会话。")
-                add_message(conv_id, "agent", _tpl)
-                log.info(f"Task notify: static template written to conv={conv_id} (no chat-agent)")
-            except Exception as e:
-                log.warning(f"Task notify: static template write failed: {e}")
-
-        # 飞书仅作通知（D3）
-        _im_notify_begin("task", repo_key, issue_number, user_id, open_id, ctx)
-        # A4（2026-11-10）：扇出到该用户全部已连接渠道（不再只认飞书本人 bot）
-        from src.domains.runtime.im.notify import notify_user
-        notify_text = (f"你有一条新任务待处理。\n\n{task_description}"
-                       if (task_description or "").strip() else "你有一条新任务待处理。")
-        _res = await notify_user(user_id, "task", notify_text, repo_key=repo_key,
-                                 issue_number=issue_number, conv_id=conv_id)
+        _im_notify_begin(kind, repo_key, issue_number, user_id, open_id, ctx)
+        from src.domains.runtime.im.notify import notify_issue_event_async
+        _res = await notify_issue_event_async(
+            repo_key, issue_number, kind, text, user_id=user_id, conv_id=conv_id,
+            issue_title=issue_title, pr_titles=pr_titles, conv_note_text=conv_note_text)
         if _res.get("sent"):
             _im_notify_counter("sent_ok")
         else:
             _im_notify_counter("sent_failed")
             # Issue #2419 移植可观测口径：无任何渠道配置（no_ctx 等价形态）单独计数。
-            # 任务分配族与 awaiting / pending_review 两族必须同口径：修复前三族都由
-            # `_im_notify_skip` 计 skipped_no_ctx，只有这里并进 sent_failed 会让
-            # 「用户没配渠道」在任务族指标里彻底消失（PR #2077 复审 Required）。
+            # 三族必须同口径：有渠道但发送失败只计 sent_failed，不得并进 skipped_no_ctx。
             if not (_res.get("failed") or _res.get("skipped")):
                 _im_notify_counter("skipped_no_ctx")
-            log.warning(f"Task notify: no channel delivered (sent={_res.get('sent')} "
-                        f"failed={_res.get('failed')} skipped={_res.get('skipped')})")
+            log.warning(f"[im-notify] {kind}: no channel delivered "
+                        f"(sent={_res.get('sent')} failed={_res.get('failed')} "
+                        f"skipped={_res.get('skipped')})")
     except Exception as e:
-        log.warning(f"Task notify _run_notify error: {e}")
+        log.warning(f"[im-notify] {kind} _run_notify_event error: {e}")
+
+
+async def _run_notify(ctx, api, user_id: str, conv_id: str, open_id: str,
+                      task_description: str, repo_key: str, issue_number: int, cfg: dict):
+    """任务分配通知（适配器，Issue #6139）：仅静态模板消息 + 通知，不跑 LLM/ChatAgent。
+
+    §十 原则：ChatAgent 只在用户真实回复消息时执行；任务分配/通知不得触发 opencode/stream，
+    也不注入用户个人 token 用于 GitCode 写操作（见 agent-tasks-direct-create-binding-fix-design.md §10.4）。
+    """
+    notify_text = (f"你有一条新任务待处理。\n\n{task_description}"
+                   if (task_description or "").strip() else "你有一条新任务待处理。")
+    await _run_notify_event(
+        ctx, api, user_id, conv_id, open_id, "task", notify_text, repo_key, issue_number,
+        conv_note_text="请到任务中心『去对话』查看并处理。你的第一条回复将创建会话。")
+
 
 async def _run_awaiting_notify(ctx, api, user_id: str, conv_id: str, open_id: str,
                                questions: str, repo_key: str, issue_number: int, cfg: dict,
                                issue_title: str = ""):
-    """待澄清通知：仅静态模板消息 + 飞书卡片，不触发 ChatAgent / 不跑 LLM（与 _run_notify 同规约）。
+    """待澄清通知（适配器，Issue #6139）：解析 PR 标题后交统一入口。
 
     进入 awaiting_input 的语义就是「等用户输入」，必须主动触达用户；fd：本人 chat bot（open_id 为 app 级）。
     issue_title / PR 标题（正文里带 PR 号时 best-effort 取）让卡片说清问的是哪份需求。
     """
-    try:
-        from src.kernel.repo_key import from_repo_key
-        if conv_id:
-            try:
-                _lines = [f"❓ 需要你补充信息 · Issue #{issue_number}", "",
-                          f"仓库: {from_repo_key(repo_key)}"]
-                if (issue_title or "").strip():
-                    _lines.append(f"标题: {issue_title}")
-                _lines += ["", questions]
-                add_message(conv_id, "agent", "\n".join(_lines))
-                log.info(f"Task awaiting: questions written to conv={conv_id} (no chat-agent)")
-            except Exception as e:
-                log.warning(f"Task awaiting: template write failed: {e}")
+    _pr_titles = await asyncio.to_thread(_resolve_pr_titles, repo_key, questions)
+    notify_text = (f"Agent 需要你补充以下信息：\n\n{questions}"
+                   if (questions or "").strip() else "Agent 需要你补充信息。")
+    await _run_notify_event(
+        ctx, api, user_id, conv_id, open_id, "awaiting", notify_text, repo_key, issue_number,
+        issue_title=issue_title, pr_titles=_pr_titles, conv_note_text=questions)
 
-        _im_notify_begin("awaiting", repo_key, issue_number, user_id, open_id, ctx)
-        # Issue #3510：UUID 账号 id 已由 notify_user/outbox 归一，不得在此 int() 短路——
-        # 否则 D105 后所有 UUID 用户都会退化成 skipped_no_ctx（#4158 事故形态）。
-        # A4：全渠道扇出（微信/企微/Slack/企微等没有卡片就降级文本+回数字）
-        from src.domains.runtime.im.notify import notify_user
-        _pr_titles = await asyncio.to_thread(_resolve_pr_titles, repo_key, questions)
-        notify_text = (f"Agent 需要你补充以下信息：\n\n{questions}"
-                       if (questions or "").strip() else "Agent 需要你补充信息。")
-        _res = await notify_user(user_id, "awaiting", notify_text, repo_key=repo_key,
-                                 issue_number=issue_number, conv_id=conv_id,
-                                 issue_title=issue_title, pr_titles=_pr_titles)
-        if _res.get("sent"):
-            _im_notify_counter("sent_ok")
-        else:
-            _im_notify_counter("sent_failed")
-            # Issue #2419 移植可观测口径：无任何渠道配置（no_ctx 等价形态）单独计数，
-            # 保留 A4 全渠道扇出主语义不变。
-            if not (_res.get("failed") or _res.get("skipped")):
-                _im_notify_counter("skipped_no_ctx")
-            log.warning(f"Task awaiting: no channel delivered (sent={_res.get('sent')} "
-                        f"failed={_res.get('failed')} skipped={_res.get('skipped')})")
-    except Exception as e:
-        log.warning(f"Task awaiting _run_awaiting_notify error: {e}")
 
 async def _run_pending_review_notify(ctx, api, user_id: str, conv_id: str, open_id: str,
                                      review_points: str, references: str,
                                      repo_key: str, issue_number: int, cfg: dict,
                                      issue_title: str = ""):
-    """待审核通知：仅静态模板消息 + 飞书卡片，不触发 ChatAgent / 不跑 LLM（与 _run_awaiting_notify 同规约）。
+    """待审核通知（适配器，Issue #6139）：解析 PR 标题后交统一入口。
 
     进入 pending_review 的语义就是「交付审核点请用户拍板」，必须主动触达用户；本机本人 chat bot（open_id 为 app 级）。
     带 issue 标题；references/review_points 里出现 PR 号时再补 PR 标题（best-effort，取不到就只留编号）。
     """
-    try:
-        from src.kernel.repo_key import from_repo_key
-        _refs_suffix = (f"\n\n参考: {references}" if (references or "").strip() else "")
-        if conv_id:
-            try:
-                _lines = [f"🔎 需要你审核确认 · Issue #{issue_number}", "",
-                          f"仓库: {from_repo_key(repo_key)}"]
-                if (issue_title or "").strip():
-                    _lines.append(f"标题: {issue_title}")
-                _lines += ["", f"{review_points}{_refs_suffix}"]
-                add_message(conv_id, "agent", "\n".join(_lines))
-                log.info(f"Issue pending-review: review points written to conv={conv_id} (no chat-agent)")
-            except Exception as e:
-                log.warning(f"Issue pending-review: template write failed: {e}")
-
-        _im_notify_begin("pending_review", repo_key, issue_number, user_id, open_id, ctx)
-        # Issue #3510：UUID 账号 id 已由 notify_user/outbox 归一，不得在此 int() 短路——
-        # 否则 D105 后待审核通知对 UUID 用户永远 reason=skipped_no_ctx（#4158 事故形态）。
-        # A4：全渠道扇出（待审核 = 必须主动触达，用户可能只开着某一个渠）
-        from src.domains.runtime.im.notify import notify_user
-        _pr_titles = await asyncio.to_thread(_resolve_pr_titles, repo_key,
-                                             references, review_points)
-        notify_text = (f"请审核确认以下交付审核点：\n\n{review_points}{_refs_suffix}"
-                       if (review_points or "").strip() else "请审核确认交付结果。")
-        _res = await notify_user(user_id, "pending_review", notify_text, repo_key=repo_key,
-                                 issue_number=issue_number, conv_id=conv_id,
-                                 issue_title=issue_title, pr_titles=_pr_titles)
-        if _res.get("sent"):
-            _im_notify_counter("sent_ok")
-        else:
-            _im_notify_counter("sent_failed")
-            # Issue #2419 移植可观测口径：无任何渠道配置（no_ctx 等价形态）单独计数。
-            if not (_res.get("failed") or _res.get("skipped")):
-                _im_notify_counter("skipped_no_ctx")
-            log.warning(f"Issue pending-review: no channel delivered (sent={_res.get('sent')} "
-                        f"failed={_res.get('failed')} skipped={_res.get('skipped')})")
-    except Exception as e:
-        log.warning(f"Issue pending-review _run_pending_review_notify error: {e}")
+    _refs_suffix = (f"\n\n参考: {references}" if (references or "").strip() else "")
+    _pr_titles = await asyncio.to_thread(_resolve_pr_titles, repo_key,
+                                         references, review_points)
+    notify_text = (f"请审核确认以下交付审核点：\n\n{review_points}{_refs_suffix}"
+                   if (review_points or "").strip() else "请审核确认交付结果。")
+    await _run_notify_event(
+        ctx, api, user_id, conv_id, open_id, "pending_review", notify_text,
+        repo_key, issue_number, issue_title=issue_title, pr_titles=_pr_titles,
+        conv_note_text=f"{review_points}{_refs_suffix}")
 
 
 # 派生通知任务强引用：asyncio 只弱引用 Task，不留引用会被 GC 掉；异常则只剩
@@ -2899,9 +2917,36 @@ def _fire_notify_coro(coro) -> None:
         _NOTIFY_TASKS.add(task)
         task.add_done_callback(_reap_notify_task)
         return
-    from src import api as _api_pkg
-    bm = getattr(getattr(_api_pkg, "main", None), "bot_manager", None)
-    loop = getattr(bm, "loop", None)
+    # 2026-12-08（#6139 现场实测）两处修复：
+    # ① BotManager 无 .loop 属性——旧代码 getattr(bm,"loop") 恒 None → 每次都掉进
+    #   asyncio.run 兜底；
+    # ② asyncio.run 会新建一次性 loop 跑协程，而通知协程内部用共享 aiohttp
+    #   ClientSession（绑定主 loop）→ 跨 loop 调用报 "Event loop is closed"、
+    #   卡片静默丢失（awaiting_input 实测复现，且会污染 session 的 loop 绑定）。
+    # 处置：从 feishu ws 引擎拿真正的主 loop（channel adapter 存有绑定的 loop），
+    # 投 run_coroutine_threadsafe；拿不到则记日志放弃（不再 asyncio.run 硬跑）。
+    loop = None
+    try:
+        # 主 loop 探测（v3，2026-12-08）：FeishuAsync 客户端按 app_id 缓存于
+        # engine_wiring._FEISHU_APIS（session 绑定主 loop）；ws channel 侧
+        # BotContext 也持有 api 引用。逐层探测直到拿到带 loop 的 session。
+        from src.domains.runtime.im import engine_wiring as _ew
+        for _api in (getattr(_ew, "_feishu_api_cache", {}) or {}).values():
+            _sess = getattr(_api, "_session", None)
+            _lp = getattr(_sess, "_loop", None) if _sess else None
+            if _lp is not None and _lp.is_running():
+                loop = _lp
+                break
+        if loop is None:
+            # v3 补充（2026-12-08）：supervisor.start() 在主 loop 上运行并把 loop 存
+            # self._loop——这是 ws 长连接真正的事件循环，最可靠的主 loop 引用。
+            from src.api import main as _api_main
+            _sup = getattr(getattr(_api_main, "im_engine", None), "supervisor", None)
+            _lp = getattr(_sup, "_loop", None)
+            if _lp is not None and _lp.is_running():
+                loop = _lp
+    except Exception as _le:
+        log.debug(f"[im-notify] main loop probe failed: {_le}")
     if loop is not None and loop.is_running():
         try:
             fut = asyncio.run_coroutine_threadsafe(coro, loop)
@@ -2911,10 +2956,18 @@ def _fire_notify_coro(coro) -> None:
             return
         except Exception as e:
             log.warning(f"[im-notify] notify dispatch to main loop failed: {e}")
+            return
+    # 兜底 v6（第 4 轮审查整改）：当前线程 asyncio.run 同步跑完（恢复 #4295 的
+    # 「同步上下文也完成投递」语义——线程安全的 DB 载荷照常送达）。
+    # 共享 aiohttp session 的生产载荷在此路径会抛 attached-to-different-loop——
+    # 该异常发生在本兜底自建的一次性 loop 上，不污染主 session 绑定；捕获记日志。
+    # 生产侧这类协程的可靠投递已由 outbox 同步入队路径承接（maybe_notify /
+    # _notify_terminal_failure），此处兜底仅为非 session 载荷保留。
     try:
         asyncio.run(coro)
-    except Exception as e:
-        log.warning(f"[im-notify] background notify run failed: {e}")
+    except Exception as _re:
+        log.warning(f"[im-notify] sync-loop fallback notify failed (payload may bind "
+                    f"a shared aiohttp session to the main loop): {_re}")
 
 
 def _issue_status_by_tag(repo_key: str, issue_id: str) -> str:
@@ -2984,18 +3037,46 @@ def maybe_notify_review_point_status(repo_key: str, issue_number: int, new_statu
     - new_status == "pending_review" → 🔎 需求待审核（red，review_points=text）
     - new_status == "awaiting_input" → ❓ 需求待澄清（orange，questions=text）
     其他状态 no-op。best-effort：失败仅日志，不阻断调用方主流程。
-    复用 #1211 卡片模板与 instance 路由（_resolve_issue_notify_targets → 本人 chat bot）。
+
+    2026-12-08（#6139 现场）：async 端点（pending-review/awaiting-input 路由）有
+    running loop → create_task 正常；但同步端点（PUT /status 走线程池）依赖
+    _fire_notify_coro 的主 loop 探测——多轮实测拿不到（wiring cache 懒 session /
+    im_engine 引用链不通），awaiting 卡片反复静默丢失。改为同步入 outbox
+    （enqueue_user_notify：落库即返回，outbox 消费者在主 loop 上发卡），
+    两种端点形态都不再依赖调用方的 loop 上下文。
     """
     try:
         _num = int(issue_number or 0)
         if not _num or new_status not in ("pending_review", "awaiting_input"):
             return
+        from src.domains.runtime.im.notify import enqueue_user_notify
+        # dedupe=False → INSERT OR REPLACE：状态通知的幂等守卫在调用方
+        # （cur != ns 真实变更才进来），outbox 同单号历史终态行（expired/failed）
+        # 不应吞掉新一次的真实状态变更（否则 pending_review↔processing 往返后
+        # 第二次置位永远无卡）。事件桶单号机制覆盖 handoff_alert 的跨周期场景，
+        # 普通状态通知走 replace 直发。
         if new_status == "pending_review":
-            _schedule_pending_review_notify(repo_key, _num, text or "请审核确认交付结果")
+            _text = (f"审核点：{text or '请审核确认交付结果'}")
+            enqueue_user_notify(_resolve_notify_uid(repo_key, _num), "pending_review",
+                                _text, repo_key=repo_key, issue_number=_num, dedupe=False)
         else:
-            _schedule_awaiting_notify(repo_key, _num, text or "Agent 需要你补充信息。")
+            _text = (f"Agent 需要你补充以下信息：\n\n{text or 'Agent 需要你补充信息。'}")
+            enqueue_user_notify(_resolve_notify_uid(repo_key, _num), "awaiting",
+                                _text, repo_key=repo_key, issue_number=_num, dedupe=False)
     except Exception as e:
         log.warning(f"[im-notify] review-point dispatch {repo_key}#{issue_number}->{new_status} failed: {e}")
+
+
+def _resolve_notify_uid(repo_key: str, issue_number: int):
+    """状态通知收件人：issue 归属 user_id（拿不到时 0 → enqueue 静默跳过）。"""
+    try:
+        c = _rt_db.cursor()
+        c.execute("SELECT user_id FROM issue WHERE repo_key=? AND issue_number=?",
+                  (repo_key, issue_number))
+        row = c.fetchone()
+        return row[0] if row and row[0] else 0
+    except Exception:
+        return 0
 
 
 def set_issue_stage_with_pending_review_notify(repo_key: str, issue_id: str, stage: str,
@@ -3420,11 +3501,13 @@ def _resolve_issue_notify_targets(repo_key: str, issue_number: int) -> dict:
     out = {"user_id": 0, "assignee": "", "title": "", "conv_id": "", "open_id": "",
            "ctx": None, "api": None, "cfg": {}}
     try:
-        with db_lock:
-            c = db.cursor()
-            c.execute("SELECT user_id, assignee, title, conversation_id FROM issue "
-                      "WHERE repo_key=? AND issue_number=?", (repo_key, issue_number))
-            row = c.fetchone()
+        # 三库拓扑修复（#6139 现场排查 2026-12-08）：issue 表归 runtime 域，
+        # 此前用 session_manager.db（mgmt 进程下连 mgmt 库）→ 查必空 → user_id=0
+        # → 状态通知被静默 skip。改走 _rt_db（runtime 域连接，同文件惯例）。
+        c = _rt_db.cursor()
+        c.execute("SELECT user_id, assignee, title, conversation_id FROM issue "
+                  "WHERE repo_key=? AND issue_number=?", (repo_key, issue_number))
+        row = c.fetchone()
         if not row:
             return out
         out["user_id"] = row[0] or 0
@@ -3496,6 +3579,9 @@ class TaskCreateBody(BaseModel):
     description: str = ""
     assignee: str = ""
     scene_id: str = ""
+    # Issue #5455: opener-supplied scene name; when set it wins over the registry
+    # name. Persisted in issue.carried_context (no schema change).
+    scene_name: str = ""
     is_subtask_mode: int = 0
     # 内部字段：组织下派子任务的组织上下文快照引用（不参与普通建单）
     org_context_snapshot_id: str = ""
@@ -3589,8 +3675,7 @@ def confirm_issue_done(repo_key: str, issue_number: "int | str", confirmed_by: s
         from src.api.session_store import set_issue_stage
         set_issue_stage(repo_key, f"#{issue_number}", "done", "user")
     log.info(f"Issue #{issue_number} confirmed done by {confirmed_by} ({affected} tasks closed)")
-    if affected:
-        _notify_done(repo_key, issue_number, f"需求已确认完成（{confirmed_by}）。")
+    # done 通知已按用户裁定移除（2026-12-07）：结单回执不再发 IM 推送。
     # Issue #1748 补充：关闭后回收平台自动转存的评论媒体/编辑器图片（保留用户手工附件）
     _cleanup_auto_transferred_attachments(repo_key, issue_number)
     return affected
@@ -3731,15 +3816,15 @@ class ProductionReleaseError(Exception):
 _PRODUCTION_RELEASE_APPROVAL_TTL = int(
     os.environ.get("PRODUCTION_RELEASE_APPROVAL_TTL") or 24 * 3600)
 
-_SHA40_RE = None  # lazy import re
+_FULL_SHA_RE = None  # lazy import re
 
 def _is_full_sha(candidate_sha: str) -> bool:
-    """候选提交须为完整 40 位十六进制 SHA（短 SHA 不足以钉住候选版本）。"""
-    global _SHA40_RE
-    if _SHA40_RE is None:
+    """候选提交须为完整 SHA（SHA-1=40 / SHA-256=64 位十六进制；短 SHA 不足以钉住候选版本）。"""
+    global _FULL_SHA_RE
+    if _FULL_SHA_RE is None:
         import re
-        _SHA40_RE = re.compile(r"^[0-9a-fA-F]{40}$")
-    return bool(_SHA40_RE.match(candidate_sha or ""))
+        _FULL_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$|^[0-9a-fA-F]{64}$")
+    return bool(_FULL_SHA_RE.match(candidate_sha or ""))
 
 def _latest_sre_acceptance(repo_key: str, issue_number: int) -> dict | None:
     """取该需求最近一条已完成 sre 事件（验收证据锚点）。
@@ -3842,8 +3927,8 @@ def create_release_subissue(repo_key: str, issue_number: "int | str", candidate_
     不建平台 Issue、不动 issue 行、不增删 events，原验收证据天然保留）：
     1. 终态前置：源需求 issue.status 必须为 completed（非终态走正常流水线，拒绝）；
     2. SRE 验收前置：无已完成 sre 事件 → 拒绝（未验收不能发布）；
-    3. 候选一致性：candidate_sha 须为完整 40 位 SHA 且与 sre 验收 payload 中的
-       candidate_sha（如有记录）一致；
+    3. 候选一致性：candidate_sha 须为完整 SHA（SHA-1=40 / SHA-256=64 位十六进制）且与
+       sre 验收 payload 中的 candidate_sha（如有记录）一致；
     4. 目标环境：非空且 ≤64 字符；
     5. 批准时效：approved_at 距今 ≤ TTL（默认 24h）；
     6. 唯一性：同（源需求+候选SHA+目标环境）已存在发布子单（任意终态）→ 409 duplicate。
@@ -3886,7 +3971,7 @@ def create_release_subissue(repo_key: str, issue_number: "int | str", candidate_
     if not _is_full_sha(candidate_sha):
         raise ProductionReleaseError(
             "invalid_candidate_sha",
-            "candidate_sha 必须为完整 40 位十六进制提交 SHA（短 SHA 不足以钉住候选版本）")
+            "candidate_sha 必须为完整 SHA（40 位 SHA-1 或 64 位 SHA-256 十六进制；短 SHA 不足以钉住候选版本）")
     _accepted_sha = str(_sre_ev["payload"].get("candidate_sha") or "").strip()
     if _accepted_sha and _accepted_sha.lower() != candidate_sha.lower():
         raise ProductionReleaseError(
@@ -6058,6 +6143,7 @@ async def create_task_via_issue(body: TaskCreateBody, user: dict = Depends(get_c
     #    Issue #415: 无显式场景且仓库配置默认场景（managed_repos.dev_scene）→ 回退写入，
     #    保证对话通道创建的 Issue 详情页「流水线场景」不显示 --。
     _scene_written = ""
+    _scene_to_write = ""
     try:
         from src.api.session_store import set_issue_scene
         from src.domains.runtime.engine.engine_select import _repo_user_id
@@ -6110,6 +6196,14 @@ async def create_task_via_issue(body: TaskCreateBody, user: dict = Depends(get_c
             _scene_written = _scene_to_write
             log.info(f"create_task: scene={_scene_to_write} set for #{issue_num} uid={scene_uid or 'preserve'}"
                      + ("" if (body.scene_id and body.scene_id != "vod-auto") else " (repo default fallback)"))
+        # Issue #5455: persist the opener-supplied scene name (no schema change) so
+        # every read surface resolves the same operator override.
+        if str(getattr(body, "scene_name", "") or "").strip():
+            try:
+                from src.api.session_store import set_operator_scene_name
+                set_operator_scene_name(repo_key, f"#{issue_num}", body.scene_name)
+            except Exception as _osn:
+                log.warning(f"create_task: persist operator scene name failed: {_osn}")
     except Exception as _e:
         # log 为模块顶部导入（L17）。勿在此加局部 import log——except 内先引用
         # 后 import 会 UnboundLocalError 吞真实异常（D102-C 教训，曾实弹）。
@@ -6251,9 +6345,22 @@ async def create_task_via_issue(body: TaskCreateBody, user: dict = Depends(get_c
     else:
         _cred_identity = _identity_of(_resolver_source)
     _identity_fallback = bool(_fell_back)
+    # Issue #5455: resolve the card-visible scene name once at create time so the
+    # create response matches subsequent card list/detail reads.
+    try:
+        from src.domains.runtime.scene_name_resolve import resolve_scene_name
+        _create_scene_name, _create_scene_name_source = resolve_scene_name(
+            _scene_to_write, repo_key=repo_key,
+            operator_name=str(getattr(body, "scene_name", "") or ""))
+    except Exception as _snre:
+        log.debug(f"create_task: scene name resolve failed: {_snre}")
+        _create_scene_name, _create_scene_name_source = "", "none"
     _resp = {"ok": True, "issue_id": task_id, "task_id": task_id,
              "issue_number": issue_num, "created": created,
              "assignee": assignee, "is_subtask_mode": _auto_subtask_mode,
+             "scene_id": _scene_to_write,
+             "scene_name": _create_scene_name,
+             "scene_name_source": _create_scene_name_source,
              "credential_identity": _cred_identity,
              "identity_fallback": _identity_fallback,
              "trigger_pipeline": bool(_trigger_pipeline),
@@ -7195,6 +7302,24 @@ def _warn_stage_empty_once(repo_key: str, issue_number, exit_name: str = "mine/q
     log.warning(_msg)
 
 
+def _operator_scene_name(raw_carried) -> str:
+    """Extract the opener-supplied scene name from issue.carried_context (Issue #5455).
+
+    Stored under ``operator_scene_name`` by create_task_via_issue when the create
+    body carries ``scene_name``. Invalid/legacy JSON degrades to "" (registry path).
+    """
+    if not raw_carried:
+        return ""
+    try:
+        import json as _json
+        _cc = _json.loads(raw_carried) if isinstance(raw_carried, str) else raw_carried
+        if isinstance(_cc, dict):
+            return str(_cc.get("operator_scene_name") or "").strip()
+    except Exception as _e:  # noqa: BLE001 - malformed legacy context must not break cards
+        log.debug(f"operator_scene_name parse failed: {_e}")
+    return ""
+
+
 def _query_tasks(where: str, params: list, order_by: str, include_user_id: bool = False,
                  limit: int = None, offset: int = 0) -> list[dict]:
     """查询 tasks 并富化（scene / stage / is_running / is_pr）为对外 dict（my_tasks / repo_all_tasks 共享）。
@@ -7209,9 +7334,10 @@ def _query_tasks(where: str, params: list, order_by: str, include_user_id: bool 
         "SELECT id, assignee, repo_key, issue_number, title, task_description, conversation_id, "
         "status, completed_reason, created_at, completed_at, is_subtask_mode, parent_issue_number, parent_issue_id, created_by, org_id"
         + (", user_id" if include_user_id else "")
-        + ", vcs_exists, vcs_checked_at"
+        + ", vcs_exists, vcs_checked_at, carried_context"
     )
     _vcs_idx = 16 + (1 if include_user_id else 0)
+    _carried_idx = _vcs_idx + 2
     _limit_sql = ""
     if limit is not None and int(limit) > 0:
         _limit_sql = f" LIMIT {int(limit)} OFFSET {int(offset)}"
@@ -7225,9 +7351,6 @@ def _query_tasks(where: str, params: list, order_by: str, include_user_id: bool 
             rows = []
     if not rows:
         return []
-
-    from src.kernel.repo_key import to_repo_key, from_repo_key
-    from src.domains.mgmt.public import get_pipeline_config  # 跨域走 owner public
 
     _keys = [(r[2] or "", f"#{r[3]}") for r in rows]
     _stage_map = _batch_fetch_issue_state(_keys)
@@ -7261,23 +7384,19 @@ def _query_tasks(where: str, params: list, order_by: str, include_user_id: bool 
         _keys, scene_ids=_issue_scene_ids, stages=_issue_stages)
     _pr_issue_keys = _batch_fetch_pr_issue_keys(_keys)
 
-    # P1-B: Pre-resolve scene names in batch (loop-out).
-    # Collect unique (scene_id, repo_key) pairs and resolve once, instead of
-    # calling get_pipeline_config per-card (348× → 2-5× with cache).
-    _scene_name_cache: dict[tuple, str] = {}
+    # Issue #5455: pre-resolve (scene_name, source) in batch via the single-point
+    # resolver. Key includes the operator-supplied name (read from
+    # issue.carried_context) because it overrides the registry.
+    from src.domains.runtime.scene_name_resolve import resolve_scene_name
+    _scene_name_cache: dict[tuple, tuple[str, str]] = {}
     for idx, r in enumerate(rows):
         _rk = _keys[idx][0]
         _issue_scene_id = _issue_scene_ids.get(_keys[idx], "")
-        _scene_key = (_issue_scene_id, _rk)
+        _op_name = _operator_scene_name(r[_carried_idx] if len(r) > _carried_idx else "")
+        _scene_key = (_issue_scene_id, _rk, _op_name)
         if _scene_key not in _scene_name_cache:
-            _scene_name = ""
-            try:
-                _cfg = get_pipeline_config(_issue_scene_id, repo_key=_rk)
-                if _cfg:
-                    _scene_name = _cfg.get("display_name") or _cfg.get("name", _issue_scene_id)
-            except Exception as _e:
-                log.debug(f"cursor close failed: {_e}")
-            _scene_name_cache[_scene_key] = _scene_name
+            _scene_name_cache[_scene_key] = resolve_scene_name(
+                _issue_scene_id, repo_key=_rk, operator_name=_op_name)
 
     tasks_out = []
     for idx, r in enumerate(rows):
@@ -7305,7 +7424,9 @@ def _query_tasks(where: str, params: list, order_by: str, include_user_id: bool 
             # 无 Issue 级场景 → 仓库默认场景（Issue #415：回退展示，避免详情页显示 --）
             _scene_id = _repo_default_scene.get(_rk, "")
             _scene_source = "repo_default"
-        _scene_name = _scene_name_cache.get((_scene_id, _rk), "")
+        _op_scene_name = _operator_scene_name(r[_carried_idx] if len(r) > _carried_idx else "")
+        _scene_name, _scene_name_source = _scene_name_cache.get(
+            (_scene_id, _rk, _op_scene_name), ("", "none"))
         _has_running_agent = bool(r[3]) and _stage in ("vod", "issue", "coding", "qa", "sre") and ((_rk, _issue_id) in _running)
         # Issue #2072: 数值形态的字符串编号归一为 int（与 DB 列/Pydantic 模型/其他端点一致）。
         # 但不能无条件 int()——gitee 等平台的 issue_number 是字母 ident（如 IKSQ4O），
@@ -7327,6 +7448,7 @@ def _query_tasks(where: str, params: list, order_by: str, include_user_id: bool 
             "org_id": r[15] or "",
             "scene_id": _scene_id,
             "scene_name": _scene_name,
+            "scene_name_source": _scene_name_source,
             "scene_source": _scene_source,
             "stage": _stage,
             # Issue #4354：合成卡标识（前端据此隐藏 `#0` 并标注「PR 订阅卡」）。

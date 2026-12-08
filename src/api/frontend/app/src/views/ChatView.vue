@@ -78,6 +78,18 @@
           </div>
         </div>
 
+        <!-- Issue #5445：离开底部时浮现，点击平滑回底并恢复自动跟随 -->
+        <button
+          v-show="showScrollBottom"
+          class="cv__scrolldown"
+          type="button"
+          :title="t('back_to_bottom')"
+          @click="scrollToBottom"
+        >
+          <span class="cv__scrolldown-arrow">↓</span>
+          <span class="cv__scrolldown-label">{{ t('back_to_bottom') }}</span>
+        </button>
+
         <!-- 图片/视频预览区 -->
         <div v-show="pendingImages.length || pendingVideo || pendingFiles.length" id="chatImgPreview" class="cv__preview">
           <div v-for="(img, i) in pendingImages" :key="'img' + i" class="cv__pv-item">
@@ -582,6 +594,7 @@ const DEFAULTS = {
   'header.title': 'Chat Agent',
   placeholder: '输入消息，Enter 发送，Shift+Enter 换行',
   send: '发送',
+  back_to_bottom: '回到底部',
   upload_image: '上传图片',
   video_tooltip: '上传视频（≤50MB）',
   remove_image: '移除图片',
@@ -727,6 +740,17 @@ const currentConvId = ref(null)
 const messages = ref([])
 const bodyLoading = ref(false)
 const bodyError = ref(false)
+// Issue #5445：滚动跟随条件化——仅当用户位于底部时自动跟随，上滑离开底部后锁定阅读位置。
+const SCROLL_BOTTOM_TOLERANCE = 32
+// Policy bound (arch gate B2, Issue #5445): 32px bottom-detection tolerance is
+// not a measured value. <undecided: needs measured sub-pixel/async height
+// drift on target browsers to tighten; env override not applicable for compiled
+// frontend constants. Tracked in docs/issue-5416/pending-values.md.>
+const followBottom = ref(true)
+const showScrollBottom = ref(false)
+let scrollRafId = 0
+let programmaticScroll = false
+let programmaticScrollTimer = 0
 const draft = ref('')
 const hdrTitle = ref('')
 const engineBadge = ref('')
@@ -1132,6 +1156,9 @@ function newConversation() {
       loadConversations()
       messages.value = []
       hdrTitle.value = ''
+      // Issue #5445：新会话默认处于底部并恢复跟随。
+      followBottom.value = true
+      showScrollBottom.value = false
     })
     .catch(function (e) {
       G.app.showToast(t('conversation.create_failed') + (e.message ? ': ' + e.message : ''))
@@ -1320,7 +1347,10 @@ function switchConversation(convId) {
       hdrTitle.value = prefix + linkifyIssueNumbers(safeTitle, conv.repo_key || '')
       messages.value = dedupeMessages(msgs)
       bodyLoading.value = false
-      nextTick(scrollBody)
+      // Issue #5445：首次进入 / 切换会话强制定位最新消息（突破条件跟随）。
+      nextTick(function () {
+        scrollBody(true)
+      })
       // v31: 最后一条 user 消息带 task_id → 检查运行中任务并 SSE 重连
       const lastMsg = msgs[msgs.length - 1]
       if (lastMsg && lastMsg.role === 'user' && lastMsg.task_id) {
@@ -1377,9 +1407,68 @@ function switchConversation(convId) {
       bodyError.value = true
     })
 }
-function scrollBody() {
+// Issue #5445：底部判定（阈值容差），流式渲染存在亚像素/异步高度变化，用容差更稳定。
+function isNearBottom(el) {
+  if (!el) return true
+  return el.scrollHeight - el.scrollTop - el.clientHeight <= SCROLL_BOTTOM_TOLERANCE
+}
+function updateFollowState() {
   const el = document.getElementById('chatBody')
-  if (el) el.scrollTop = el.scrollHeight
+  if (!el) return
+  const near = isNearBottom(el)
+  // 平滑回底动画期间位置会短暂离开底部：到达底部或超时后再结算，避免按钮闪动。
+  if (programmaticScroll) {
+    if (!near) return
+    programmaticScroll = false
+    if (programmaticScrollTimer) {
+      clearTimeout(programmaticScrollTimer)
+      programmaticScrollTimer = 0
+    }
+  }
+  followBottom.value = near
+  showScrollBottom.value = !near
+}
+function onBodyScroll() {
+  if (scrollRafId) return
+  scrollRafId = G.window.requestAnimationFrame(function () {
+    scrollRafId = 0
+    updateFollowState()
+  })
+}
+// force=true：首次进入 / 切换会话 / 主动发送，强制定位最新消息并恢复跟随。
+function scrollBody(force) {
+  const el = document.getElementById('chatBody')
+  if (!el) return
+  if (force) {
+    followBottom.value = true
+    showScrollBottom.value = false
+  } else if (!followBottom.value) {
+    return
+  }
+  el.scrollTop = el.scrollHeight
+}
+// 「回到底部」浮层按钮：平滑回底并恢复自动跟随。
+function scrollToBottom() {
+  const el = document.getElementById('chatBody')
+  if (!el) return
+  followBottom.value = true
+  showScrollBottom.value = false
+  programmaticScroll = true
+  if (typeof el.scrollTo === 'function') {
+    el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' })
+  } else {
+    el.scrollTop = el.scrollHeight
+  }
+  if (programmaticScrollTimer) clearTimeout(programmaticScrollTimer)
+// Policy bound (arch gate B2, Issue #5445): 1000ms programmatic-scroll settle
+// window is not a measured value. <undecided: needs measured smooth-scroll
+// settle duration on target browsers; env override not applicable for compiled
+// frontend constants. Tracked in docs/issue-5416/pending-values.md.>
+  programmaticScrollTimer = setTimeout(function () {
+    programmaticScrollTimer = 0
+    programmaticScroll = false
+    updateFollowState()
+  }, 1000)
 }
 function autoResize(ev) {
   const el = ev && ev.target
@@ -1427,7 +1516,10 @@ function doSend() {
   // 流式占位气泡
   const tid = 't' + Date.now()
   streaming.value = { elId: tid, stepText: '' }
-  nextTick(scrollBody)
+  // Issue #5445：用户主动发送时强制回底并恢复跟随（发送动作即表达关注最新消息）。
+  nextTick(function () {
+    scrollBody(true)
+  })
   const hasMedia = imgs.length > 0 || !!vid || files.length > 0
   // Issue #3169：多选插件随会话上下文提交（plugins=选中插件名数组；后端 C2 能力清单注入生效）
   const submitBody = {
@@ -2170,6 +2262,16 @@ function syncAbortBridge() {
 onBeforeUnmount(function () {
   G.window.removeEventListener('resize', onPickerResize)
   G.document.removeEventListener('click', onPickerDocClick, true)
+  const chatBodyEl = document.getElementById('chatBody')
+  if (chatBodyEl) chatBodyEl.removeEventListener('scroll', onBodyScroll)
+  if (scrollRafId) {
+    G.window.cancelAnimationFrame(scrollRafId)
+    scrollRafId = 0
+  }
+  if (programmaticScrollTimer) {
+    clearTimeout(programmaticScrollTimer)
+    programmaticScrollTimer = 0
+  }
   stopOnboardPoll()
   if (countdownTimer) clearInterval(countdownTimer)
   if (streamAbort) streamAbort.abort()
@@ -2187,6 +2289,9 @@ onMounted(function () {
   loadConfigData()
   G.window.addEventListener('resize', onPickerResize)
   G.document.addEventListener('click', onPickerDocClick, true)
+  // Issue #5445：监听消息容器滚动，维护底部判定与「回到底部」按钮显隐。
+  const chatBodyEl = document.getElementById('chatBody')
+  if (chatBodyEl) chatBodyEl.addEventListener('scroll', onBodyScroll, { passive: true })
 })
 </script>
 
@@ -2274,6 +2379,46 @@ onMounted(function () {
 }
 .cv__hide {
   display: none;
+}
+/* Issue #5445：消息区「回到底部」浮层按钮 */
+.chat-main {
+  position: relative;
+}
+.cv__scrolldown {
+  position: absolute;
+  right: 24px;
+  bottom: 76px;
+  z-index: 20;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 6px 12px;
+  border-radius: 16px;
+  border: 1px solid var(--b);
+  background: var(--c);
+  color: var(--t2);
+  font-size: 12px;
+  line-height: 1.4;
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.12);
+  cursor: pointer;
+  transition: all 0.15s;
+}
+.cv__scrolldown:hover {
+  color: var(--a);
+  border-color: var(--a);
+}
+.cv__scrolldown-arrow {
+  font-size: 13px;
+  font-weight: 600;
+}
+@media (max-width: 768px) {
+  .cv__scrolldown {
+    right: 14px;
+    bottom: 68px;
+  }
+  .cv__scrolldown-label {
+    display: none;
+  }
 }
 .cv__tool-btn {
   cursor: pointer;

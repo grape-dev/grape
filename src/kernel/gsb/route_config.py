@@ -128,6 +128,7 @@ PUBLIC_PRIMITIVES: dict[str, tuple[str, ...]] = {
         "any_repo_credential_for_repos", "api_token_by_sha", "api_token_insert",
         "api_token_list", "api_token_revoke", "api_token_touch", "audit_recent_rows",
         "autopilot_subscribers_any", "autopilot_task_brief_any",
+        "autopilot_task_custom_fields_any",
         "autopilot_task_last_run_any", "autopilot_task_row_any",
         "backfill_org_id_by_repo", "baseline_knowledge_files_any",
         "bind_feishu_mapping_row", "category_dict_active_map", "category_dict_rows",

@@ -200,8 +200,13 @@ def test_resolve_issue_notify_targets_keeps_uuid(fresh_counters, monkeypatch):
         def commit(self):
             pass
 
+    # #6139（2026-12-08）：_resolve_issue_notify_targets 改走 _rt_db（runtime 域代理），
+    # 其 cursor() 内部从 session_manager 取连接——patch 源头模块而非 ic 别名，
+    # 否则 _FakeDB 替换了 ic.db 却拦不住 _rt_db 的函数内 import。
+    import src.kernel.session_manager as _sm
     monkeypatch.setattr(ic, "db", _FakeDB())
     monkeypatch.setattr(ic, "db_lock", contextlib.nullcontext())
+    monkeypatch.setattr(_sm, "db", _FakeDB())
     monkeypatch.setattr(ic, "_ensure_task_conversation", lambda *a, **k: "", raising=False)
 
     open_id_calls: list[str] = []

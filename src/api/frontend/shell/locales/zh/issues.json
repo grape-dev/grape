@@ -44,7 +44,7 @@
     "skipped_dup": "该需求已在此场景有未完成事件，已拦截重复移交",
     "skipped_no_vod": "目标场景不含 vod 节点",
     "result_unknown": "移交结果未知",
-    "a2a_context": "跨流水线接续：请快速复核后流转至 issue 确认 Spec",
+    "a2a_context": "跨流水线接续：请快速复核后流转至 issue（开发类确认 Spec；复盘/评审类复核确认既有产出/结论；无法判定时按目标场景节点语义执行）",
     "continuation_from": "⇄ 接续自",
     "confirm_title": "确认移交",
     "confirm_message": "即将把需求 #{issue} 移交到「{scene}」流水线。\n移交后由目标流水线接续处理，原流水线停止流转（历史记录保留）。\n确定继续吗？",

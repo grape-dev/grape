@@ -456,7 +456,11 @@ def _query_scene_by_id(scene_id: str, repo_key: str = "") -> Optional[dict]:
         try:
             c.execute(
                 f"SELECT scene_id, name, description, nodes_json, onboarding{_extra} FROM devops_pipeline_scene "
-                "WHERE is_active=1 AND scene_id=? AND repo_key=? LIMIT 1",
+                # Issue #5455: scene_id may have several rows (e.g. the built-in
+                # 'default'); pick deterministically by latest update so repeated
+                # card reads always resolve the same name.
+                "WHERE is_active=1 AND scene_id=? AND repo_key=? "
+                "ORDER BY updated_at DESC, id DESC LIMIT 1",
                 (scene_id, repo_key))
             row = c.fetchone()
             if row:
@@ -817,6 +821,22 @@ def node_role(node: dict) -> str:
     if not isinstance(node, dict):
         return ""
     return str(node.get("tag") or node.get("id") or "").strip()
+
+
+def node_waits_for_dispatch(node: dict, next_node: dict) -> bool:
+    """本节点的推进权是否在组织下派批次终态，而不是 agent 的交接。
+
+    组织下派节点、org-dispatch-cli 技能、下一节点是组织聚合，或节点显式声明
+    ``wait_for_dispatch=true``。这类节点由批次终态钩子推进；判成缺交接会误发
+    告警并把正常聚合链续跑一遍。
+    """
+    cur = node if isinstance(node, dict) else {}
+    nxt = next_node if isinstance(next_node, dict) else {}
+    if cur.get("wait_for_dispatch") or nxt.get("wait_for_dispatch"):
+        return True
+    return (str(cur.get("id") or "") == "org_dispatch"
+            or str(cur.get("skill") or "") == "org-dispatch-cli"
+            or str(nxt.get("skill") or "") == "org-aggregate-cli")
 
 
 def get_pipeline_transition(scene_id: str, agent_role: str,

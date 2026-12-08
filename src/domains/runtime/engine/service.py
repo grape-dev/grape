@@ -5,7 +5,7 @@
 → stream_runtime → report/complete/fail。本机引擎走 direct（`_execute_agent`），不走队列。
 """
 from src.kernel.user_ids import has_user_id
-import os, json, re, threading, time, uuid, contextlib
+import contextlib, hashlib, json, os, re, threading, time, uuid
 from contextvars import ContextVar
 from datetime import datetime, timezone, timedelta
 from src.kernel.session_manager import db, db_lock
@@ -7255,7 +7255,7 @@ def _auto_advance_after_complete(task: dict, output: dict | None = None,
     if not repo_key or not issue_id or not agent_type:
         return {"action": "none", "reason": "missing_task_context"}
     try:
-        from src.api.pipeline_config import get_pipeline_transition
+        from src.domains.mgmt.public import get_pipeline_transition, node_waits_for_dispatch
         from src.api.session_store import get_issue_scene, get_issue_stage, set_issue_stage
 
         _st = get_issue_stage(repo_key, issue_id) or {}
@@ -7336,13 +7336,7 @@ def _auto_advance_after_complete(task: dict, output: dict | None = None,
         _cur_node = _transition.get("node") or {}
         _next_node = _transition.get("next_node") or {}
         _cur_id = str(_cur_node.get("id") or "")
-        _cur_skill = str(_cur_node.get("skill") or "")
-        _next_skill = str(_next_node.get("skill") or "")
-        if (_cur_id == "org_dispatch"
-                or _cur_skill == "org-dispatch-cli"
-                or _next_skill == "org-aggregate-cli"
-                or _cur_node.get("wait_for_dispatch")
-                or _next_node.get("wait_for_dispatch")):
+        if node_waits_for_dispatch(_cur_node, _next_node):
             return {"action": "wait_for_dispatch", "node": _cur_id or "org_dispatch",
                     "scene_id": _scene_id}
         # Issue #3688：自动推进兜底必须由场景节点显式声明 auto_advance=true 才启用。
@@ -7625,6 +7619,60 @@ def _schedule_auto_advance_after_complete(task: dict, output: dict | None,
     return _run_auto_advance_after_complete(task, output, result_text or "")
 
 
+def _worker_failure_phrasing(task, result_text, result_show, exit_code):
+    """Issue #5454：worker/complete_task 失败收口也走统一失败话术与等待确认。
+
+    与 direct 收尾同口径：能确认为结构化工具失败（只读/权限/策略）时渲染三段式并落
+    ``awaiting_input``；通用未归类技术失败（如超时）保留原摘要（兼容 #494）。
+    """
+    try:
+        import json as _json_fp
+        from src.domains.runtime.agents.failure_attribution import (
+            build_failure_payload, failure_summary)
+        from src.domains.runtime.agents import failure_phrasing as _fp
+        _raw = []
+        for _t in (result_text, result_show):
+            if str(_t or "").strip():
+                _raw.append(str(_t).strip()[:2000])
+                break
+        _stored = (task or {}).get("errors")
+        if _stored:
+            try:
+                _parsed = _json_fp.loads(_stored) if isinstance(_stored, str) else _stored
+                if isinstance(_parsed, list):
+                    _raw.extend(_parsed)
+                elif _parsed:
+                    _raw.append(_parsed)
+            except Exception:
+                _raw.append(str(_stored))
+        if not _raw:
+            return result_show
+        _payload = build_failure_payload(_raw, exit_code)
+        _user = failure_summary(_raw, exit_code, payload=dict(_payload))
+        if _user and not str(result_show or "").strip():
+            result_show = _user
+        if _fp.is_new_phrasing_scope():
+            log.warning(f"Task {(task or {}).get('id') or '-'} failure phrasing detail:\n"
+                        f"{_fp.render_log(dict(_payload))}")
+        _issue_id = (task or {}).get("issue_id") or ""
+        _agent = (task or {}).get("agent_type") or ""
+        if (_issue_id and _agent in ("issue", "coding", "qa", "sre")
+                and _fp.needs_user_decision(_payload)):
+            from src.domains.runtime.pipeline.event_pipeline import _issue_num_from
+            from src.domains.runtime.issues_center import declare_issue_awaiting_input
+            _num = _issue_num_from(_issue_id)
+            if _num:
+                _ap = _fp.awaiting_input_payload(dict(_payload))
+                _aw = declare_issue_awaiting_input(
+                    (task or {}).get("repo_key") or "", _num, _ap.get("questions", ""),
+                    notify=True)
+                log.info(f"Worker issue #{_num} awaiting_input declared "
+                         f"changed={_aw.get('changed')} reason={_aw.get('reason') or 'ok'}")
+    except Exception as _e:  # noqa: BLE001 - 话术生成失败只降级，不阻断收口
+        log.warning(f"worker failure phrasing failed: {_e}")
+    return result_show
+
+
 def complete_task(task_id, result_text, exit_code=0, usage=None,
                   revive_from_timeout_failed: bool = False):
     """完成：解析结构化 output → 业务失败检测 → finalize_event_archive → update_event_complete → 终态。
@@ -7883,6 +7931,8 @@ def complete_task(task_id, result_text, exit_code=0, usage=None,
                     _fail_error_class = _retry_rec.get("error_class") or ""
                 except Exception as _fce:
                     log.warning(f"complete_task: failure class lookup failed for {task_id}: {_fce}")
+                _result_show = _worker_failure_phrasing(
+                    task, result_text, _result_show, exit_code)
                 from src.domains.runtime.agents.failure_info import failure_info_for_exit
                 _failure_info = failure_info_for_exit(
                     None, result_text or _result_show, exit_code,
@@ -8162,12 +8212,170 @@ def set_task_signal(task_id: str, signal: str, result_text: str = "") -> bool:
             _rt_db.commit()
         return _first
     except Exception as e:
+        # Issue #5439：锁重试预算耗尽仍拿不到锁时，必须把 503 语义抛给 API 层，
+        # 不能被这里的宽 catch 吞成 False（否则收口被静默记为 already 假成功）。
+        from src.kernel.db_lock_metrics import LockAcquireTimeout
+        if isinstance(e, LockAcquireTimeout):
+            raise
         log.warning(f"set_task_signal({signal}) failed for {task_id}: {e}")
         return False
 
 
+_finalize_locks_guard = threading.Lock()
+_finalize_locks: dict[str, list] = {}   # task_id -> [RLock, 引用计数]
+
+
+# 等待上限与 worker 端 RuntimeClient 的单次请求超时同档（total=30s，client.py 默认值）：
+# 调用方已超时后再等只剩空转，故不让后到的收尾等在超时之后。
+_FINALIZE_LOCK_TIMEOUT_SEC = 30.0
+
+
+def _acquire_finalize_lock(task_id: str, timeout: float | None = None):
+    """按任务取收尾单飞锁；同任务的流收尾必须串行判定。
+
+    worker 补报队列会重放仍在等待 ack 的上报，同一任务可能同时到达两份
+    stream-end。两份并发跑交接检测时，一份把任务置终态会让另一份的续跑
+    前置条件（status=running）失效，链就只剩告警。这里让后到的一份等先到
+    的一份定案，再按新状态判幂等。
+    """
+    if timeout is None:
+        timeout = _FINALIZE_LOCK_TIMEOUT_SEC
+    with _finalize_locks_guard:
+        slot = _finalize_locks.get(task_id)
+        if slot is None:
+            slot = _finalize_locks[task_id] = [threading.RLock(), 0]
+        slot[1] += 1
+        lock = slot[0]
+    if not lock.acquire(timeout=timeout):
+        _drop_finalize_ref(task_id)
+        return None
+    return lock
+
+
+def _drop_finalize_ref(task_id: str) -> None:
+    with _finalize_locks_guard:
+        slot = _finalize_locks.get(task_id)
+        if slot is None:
+            return
+        slot[1] -= 1
+        if slot[1] <= 0:
+            _finalize_locks.pop(task_id, None)
+
+
+def _release_finalize_lock(task_id: str, lock) -> None:
+    try:
+        lock.release()
+    finally:
+        _drop_finalize_ref(task_id)
+
+
+_FINALIZE_DB_LOCK_PREFIX = "grape:finalize:"
+#: MySQL GET_LOCK 名上限 64 字符（8.0 手册：Lock names are limited to 64 characters）。
+_FINALIZE_DB_LOCK_NAME_HASH_LEN = 40
+
+
+class _FinalizeClaim:
+    """跨进程收尾认领句柄：池外专用连接上取/放 MySQL 命名锁，同一物理会话贯穿。
+
+    为什么不用池化连接：`_rt_db` / `pooled=True` 的域连接在 commit 后把连接还回池，
+    会话以 Sleep 驻留下来继续持锁；release 再从池首借出的往往不是那条会话，
+    `RELEASE_LOCK` 落空返回 0 → 锁泄漏，续跑后的同一任务再收尾会被自己的旧锁挡掉。
+    仓库既有 `_ReplicaLock`（engine/cleanup.py）同法：`pooled=False` 连接持有到本节结束。
+
+    锁名用 task_id 的摘要而不是截断原文：超长 id 截断会撞名，摘要则稳定且落在
+    GET_LOCK 的 64 字符上限内。
+    """
+
+    def __init__(self, task_id: str):
+        self.task_id = str(task_id or "")
+        leg = hashlib.sha256(self.task_id.encode("utf-8")).hexdigest()
+        self.name = _FINALIZE_DB_LOCK_PREFIX + leg[:_FINALIZE_DB_LOCK_NAME_HASH_LEN]
+        self._conn = None
+        self._held = False
+
+    def acquire(self) -> bool:
+        conn = None
+        try:
+            from src.kernel import db_registry
+            conn = db_registry.new_connection("runtime", autocommit=True, pooled=False)
+            cur = conn.cursor()
+            cur.execute("SELECT GET_LOCK(?, 0)", (self.name,))
+            row = cur.fetchone()
+            value = None if row is None else row[0]
+            if value is None:
+                # GET_LOCK 出错返回 NULL，与「他处持有返回 0」不是一回事：
+                # 放行收尾（不阻断），只记 warning 供排障。
+                log.warning(f"finalize claim errored task={self.task_id}: lock query NULL")
+                self._close(conn)
+                return True
+            if int(value) == 1:
+                self._conn, self._held = conn, True
+                return True
+            self._close(conn)
+            return False
+        except RuntimeError as e:
+            # 无自有 DSN（sqlite 测试）/ 后端不提供命名锁：进程内锁兜底。
+            log.debug(f"finalize claim unsupported task={self.task_id}: {e}")
+            self._close(conn)
+            return True
+        except Exception as e:  # noqa: BLE001 - 取锁故障不阻断收尾
+            log.warning(f"finalize claim failed task={self.task_id}: {e}")
+            self._close(conn)
+            return True
+
+    def release(self) -> None:
+        if self._conn is None:
+            return
+        try:
+            if self._held:
+                cur = self._conn.cursor()
+                cur.execute("SELECT RELEASE_LOCK(?)", (self.name,))
+                row = cur.fetchone()
+                if not (row and int(row[0] or 0) == 1):
+                    log.warning(f"finalize claim release missed task={self.task_id}: "
+                                f"holding session gone, lock dropped with it")
+        except Exception as e:  # noqa: BLE001 - 会话已断时锁已自动释放
+            log.warning(f"finalize claim release failed task={self.task_id}: {e}")
+        finally:
+            self._close(self._conn)
+            self._conn, self._held = None, False
+
+    @staticmethod
+    def _close(conn) -> None:
+        if conn is None:
+            return
+        try:
+            conn.close()
+        except Exception as e:  # noqa: BLE001
+            log.debug(f"finalize claim conn close failed: {e}")
+
+
 def finalize_by_stream_end(task_id: str, fallback_text: str = "", exit_code: int = 0,
                            usage: dict | None = None) -> bool:
+    """单信号收尾入口：同一任务串行，重复上报幂等返回 False。"""
+    task = get_task(task_id)
+    if not task:
+        return False
+    _lock = _acquire_finalize_lock(task_id)
+    if _lock is None:
+        log.warning(f"finalize_by_stream_end: task {task_id} finalize lock timeout, "
+                    f"skip duplicate stream-end")
+        return False
+    _claim = _FinalizeClaim(task_id)
+    if not _claim.acquire():
+        _release_finalize_lock(task_id, _lock)
+        log.info(f"finalize_by_stream_end: task {task_id} already claimed by another "
+                 f"finalize, skip duplicate stream-end")
+        return False
+    try:
+        return _finalize_stream_end_locked(task_id, fallback_text, exit_code, usage, task)
+    finally:
+        _claim.release()
+        _release_finalize_lock(task_id, _lock)
+
+
+def _finalize_stream_end_locked(task_id: str, fallback_text: str = "", exit_code: int = 0,
+                                usage: dict | None = None, task: dict | None = None) -> bool:
     """单信号收尾（stream-end-finalize-single-signal-design.md）：引擎流结束即任务终态。
 
     不再区分「自报/普通」技能、不再等双信号；结构化 self_report 只是产物而非闸门：
@@ -8176,7 +8384,10 @@ def finalize_by_stream_end(task_id: str, fallback_text: str = "", exit_code: int
     complete_task 负责全部落库副作用（事件、结果、回帖、stage、token 延迟失效）。
     已终态 → 幂等返回 False（补挂走 enrich_task_on_late_report）。
     """
-    task = get_task(task_id)
+    if task is None or task.get("status") not in TASK_TERMINAL_STATUSES:
+        # 入参快照取自锁外：只有「已终态」可以直接复用，否则进锁后必须重读，
+        # 避免把等锁期间完成的同一任务当成仍在跑再收一次尾。
+        task = get_task(task_id) or task
     if not task:
         return False
     _st = task.get("status")
@@ -8230,65 +8441,43 @@ def finalize_by_stream_end(task_id: str, fallback_text: str = "", exit_code: int
         else:
             _rep = _hg.check_task_handoff(task)
         if _rep.get("status") == _hg.STATUS_MISSING:
-            # Issue #6092 A：编排收尾先尝试自动交办下游节点；成功则无需续跑/告警。
-            _auto = {}
-            _auto_statuses = ()
-            try:
-                from src.domains.runtime import auto_handoff
+            # 缺交接不代交办：续跑一次，把交棒出口（a2a / pending_review /
+            # awaiting_input）回灌给 agent 补；不可续跑才升级告警。
+            _miss = _hg.register_missing_handoff(task, alert_at=1) or {}
+            _sent = False
+            # 流结束路径 alert_at=1 会让首次缺交接立即 should_alert；续跑优先于告警：
+            # 先尝试续跑一次，成功则不收尾、不告警；不可续跑才升级。
+            if (_miss.get("attempt") or 0) == 1:
+                _resume = _hg.resume_missing_handoff(
+                    task, dict(_rep, attempt=1), source="stream_end") or {}
+                try:
+                    from src.kernel.handoff_metrics import observe_resume
 
-                _auto_statuses = (auto_handoff.STATUS_DISPATCHED,
-                                  auto_handoff.STATUS_IDEMPOTENT)
-                _auto = auto_handoff.dispatch_next_node(task, source="stream_end") or {}
-            except Exception as _ah_err:  # noqa: BLE001 - 自动交办失败回落既有续跑/告警
-                log.warning(f"finalize_by_stream_end: auto handoff failed "
-                            f"task={task_id}: {_ah_err}")
-            if _auto.get("status") == "waiting":
-                # Issue #2270：组织下派节点等批次终态，由批次终态钩子触发聚合；
-                # 这里既不算缺交接、也不告警，收尾当前任务即可。
-                log.info(f"finalize_by_stream_end: task {task_id} waits for "
-                         f"dispatch terminal (node={_rep.get('node')}, "
-                         f"target={_auto.get('target_agent')})")
-            elif _auto.get("status") in _auto_statuses:
-                log.info(f"finalize_by_stream_end: task {task_id} auto-handoff "
-                         f"{_auto.get('status')} node={_rep.get('node')} -> "
-                         f"{_auto.get('target_agent')} seq={_auto.get('seq')}")
-            else:
-                _miss = _hg.register_missing_handoff(task, alert_at=1) or {}
-                _sent = False
-                # 流结束路径 alert_at=1 会让首次缺交接立即 should_alert；续跑优先于告警：
-                # 先尝试续跑一次，成功则不收尾、不告警；不可续跑才升级（既有行为）。
-                if (_miss.get("attempt") or 0) == 1:
-                    _resume = _hg.resume_missing_handoff(
-                        task, dict(_rep, attempt=1), source="stream_end") or {}
-                    try:
-                        from src.kernel.handoff_metrics import observe_resume
-
-                        observe_resume("started" if _resume.get("started")
-                                       else (_resume.get("reason") or "skipped"))
-                    except Exception:  # noqa: BLE001 - 指标失败不影响收尾
-                        pass
-                    if _resume.get("started"):
-                        log.info(f"finalize_by_stream_end: task {task_id} requeued for "
-                                 f"handoff resume (node={_rep.get('node')})")
-                        return False
-                    _miss["should_alert"] = True   # 续跑不可用 → 按既有 alert_at=1 升级
-                if _miss.get("should_alert"):
-                    _sent = bool(_hg.notify_missing_handoff(
-                        task, dict(_rep, attempt=_miss.get("attempt") or 0)))
-                    if _sent:
-                        _hg.mark_alerted(task, _miss.get("attempt") or 0)
-                try:  # 指标与端点路径同口径（A13）
-                    from src.kernel.handoff_metrics import observe_alert, observe_check
-
-                    observe_check(_hg.STATUS_MISSING)
-                    observe_alert("sent" if _sent else "deferred")
+                    observe_resume("started" if _resume.get("started")
+                                   else (_resume.get("reason") or "skipped"))
                 except Exception:  # noqa: BLE001 - 指标失败不影响收尾
                     pass
-                log.info(f"finalize_by_stream_end: task {task_id} completes with missing handoff "
-                         f"(auto={_auto.get('status') or 'n/a'}:{_auto.get('reason') or ''}, "
-                         f"attempt={_miss.get('attempt')}, "
-                         f"should_alert={_miss.get('should_alert')}, "
-                         f"notified={_sent}, node={_rep.get('node')})")
+                if _resume.get("started"):
+                    log.info(f"finalize_by_stream_end: task {task_id} requeued for "
+                             f"handoff resume (node={_rep.get('node')})")
+                    return False
+                _miss["should_alert"] = True   # 续跑不可用 → 升级告警
+            if _miss.get("should_alert"):
+                _sent = bool(_hg.notify_missing_handoff(
+                    task, dict(_rep, attempt=_miss.get("attempt") or 0)))
+                if _sent:
+                    _hg.mark_alerted(task, _miss.get("attempt") or 0)
+            try:  # 指标与端点路径同口径（A13）
+                from src.kernel.handoff_metrics import observe_alert, observe_check
+
+                observe_check(_hg.STATUS_MISSING)
+                observe_alert("sent" if _sent else "deferred")
+            except Exception:  # noqa: BLE001 - 指标失败不影响收尾
+                pass
+            log.info(f"finalize_by_stream_end: task {task_id} completes with missing handoff "
+                     f"(attempt={_miss.get('attempt')}, "
+                     f"should_alert={_miss.get('should_alert')}, "
+                     f"notified={_sent}, node={_rep.get('node')})")
     except Exception as e:  # noqa: BLE001 - 闸门异常不得阻断正常收尾
         log.warning(f"finalize_by_stream_end: handoff gate skipped task={task_id}: {e}")
     result_text = fallback_text or ""
@@ -8948,8 +9137,9 @@ def _persisted_baseline_failure_stats(repo_key: str, issue, error_type: str,
             "last_at": last_at or now, "escalated": escalated}
 
 
-def _append_task_error_marker(task_id: str, code: str) -> str:
-    """把熔断标记写入该失败任务的 errors，作为跨进程/跨设备「本链已升级」凭据。"""
+def _append_task_error_marker(task_id: str, code: str,
+                              message: str = "baseline failure breaker escalated once") -> str:
+    """把标记写入该失败任务的 errors，作为跨进程/跨设备「本链已升级/已通知」凭据。"""
     if not task_id:
         return "no_task"
     try:
@@ -8967,8 +9157,7 @@ def _append_task_error_marker(task_id: str, code: str) -> str:
                     errs = [str(row[0])]
             if any(isinstance(e, dict) and e.get("error_code") == code for e in errs):
                 return "present"
-            errs.append({"error_code": code,
-                         "message": "baseline failure breaker escalated once"})
+            errs.append({"error_code": code, "message": message})
             # 首条保护式（与 #4023 失败原因落库同口径）：头部诊断不被挤掉
             errs = errs[:1] + errs[1:][-4:] if len(errs) > 5 else errs
             c.execute("UPDATE agent_tasks SET errors=? WHERE id=?",
@@ -9188,6 +9377,211 @@ def _escalate_baseline_issue(task: dict, struct: dict, record: dict) -> dict:
               f"reason={reason} count={count} threshold={threshold} "
               f"pause={out['pause']} label={out['label']} im={out['im']}")
     return out
+
+
+_FAILURE_ALERTED_PREFIX = "FAILURE_ALERTED"
+
+
+def _failure_alert_epoch(task: dict) -> str:
+    """失败通知纪元键：优先事件 seq，否则任务 id（重派产生新任务 → 新纪元）。"""
+    task = task or {}
+    seq = str(task.get("event_seq") or "").strip()
+    if seq:
+        return seq
+    return str(task.get("id") or "").strip()
+
+
+def _has_failure_alert_marker(task_id: str, marker: str) -> bool:
+    """该任务是否已落过本纪元失败通知标记（errors 结构化条目/原文均可）。"""
+    try:
+        for entry in _task_errors_json(task_id) or []:
+            if isinstance(entry, dict) and str(entry.get("error_code") or "") == marker:
+                return True
+            if isinstance(entry, str) and marker in entry:
+                return True
+    except Exception:
+        return False
+    return False
+
+
+def _terminal_failure_retry_count(task_id: str) -> int:
+    """从已落库的失败记录取「已重试次数」（瞬时类诊断的最大 attempts）。"""
+    try:
+        from src.domains.runtime.engine.transient_retry import SUMMARY_ERROR_CODES
+        retries = 0
+        for entry in _task_errors_json(task_id) or []:
+            if not isinstance(entry, dict):
+                continue
+            if entry.get("error_code") in SUMMARY_ERROR_CODES:
+                try:
+                    retries = max(retries, int(entry.get("attempts") or 0))
+                except (TypeError, ValueError):
+                    pass
+        return retries
+    except Exception:
+        return 0
+
+
+_FAILURE_ALERTED_MESSAGE = "terminal failure alert sent once"
+
+
+def _claim_failure_alert_marker(task_id: str, marker: str) -> bool:
+    """原子抢占本纪元失败通知标记，返回是否抢到（Issue #6139 QA 竞态修复）。
+
+    「先查标记、后发送、再落标记」是非原子的（并发/多进程重复 ``fail_task`` 会
+    各自读到未通知、各发一张卡）。这里改为发送前用**条件 UPDATE** 抢占：
+    仅当 ``errors`` 尚未含该标记时追加，``rowcount>0`` 才算抢到；抢不到即代表
+    已有他人负责发送。SQLite/MySQL 均原生支持 ``instr``，无方言分支。
+    """
+    if not task_id:
+        return False
+    needle = json.dumps(marker)  # 带引号匹配，避免 epoch 700/7000 前缀互撞
+    try:
+        with db_lock:
+            c = _rt_db.cursor()
+            c.execute("SELECT errors FROM agent_tasks WHERE id=?", (task_id,))
+            row = c.fetchone()
+            errs = []
+            if row and row[0]:
+                try:
+                    errs = json.loads(row[0])
+                    if not isinstance(errs, list):
+                        errs = [str(errs)]
+                except Exception:
+                    errs = [str(row[0])]
+            if any(isinstance(e, dict) and e.get("error_code") == marker for e in errs):
+                return False
+            errs.append({"error_code": marker, "message": _FAILURE_ALERTED_MESSAGE})
+            # 首条保护式（与 _append_task_error_marker 同口径）：头部诊断不被挤掉
+            errs = errs[:1] + errs[1:][-4:] if len(errs) > 5 else errs
+            c.execute(
+                "UPDATE agent_tasks SET errors=? WHERE id=? "
+                "AND (errors IS NULL OR instr(errors, ?) = 0)",
+                (json.dumps(errs), task_id, needle))
+            claimed = int(getattr(c, "rowcount", 0) or 0) > 0
+            _rt_db.commit()
+        return claimed
+    except Exception as e:
+        log.warning(f"failure alert: claim marker failed task={task_id}: {e}")
+        return False
+
+
+def _release_failure_alert_marker(task_id: str, marker: str) -> None:
+    """投递未成功时回滚抢占标记，使后续 ``fail_task`` 仍可补发（不静默吞告警）。"""
+    if not task_id:
+        return
+    try:
+        with db_lock:
+            c = _rt_db.cursor()
+            c.execute("SELECT errors FROM agent_tasks WHERE id=?", (task_id,))
+            row = c.fetchone()
+            if not row or not row[0]:
+                return
+            try:
+                errs = json.loads(row[0])
+                if not isinstance(errs, list):
+                    errs = [str(errs)]
+            except Exception:
+                return
+            kept = [e for e in errs
+                    if not (isinstance(e, dict) and e.get("error_code") == marker)]
+            if len(kept) == len(errs):
+                return
+            c.execute("UPDATE agent_tasks SET errors=? WHERE id=?",
+                      (json.dumps(kept), task_id))
+            _rt_db.commit()
+    except Exception as e:
+        log.warning(f"failure alert: release marker failed task={task_id}: {e}")
+
+
+def _notify_terminal_failure(task_id: str, task: dict, error, exit_code,
+                             error_code: str, terminal_status: str) -> dict:
+    """Issue #6139：失败终态 IM 通知（kind=error）。
+
+    - 仅发给 issue 归属人；解析不到归属人时兜底仓库 IM 群（notify_repo_group）。
+    - 防抖：errors 落 ``FAILURE_ALERTED{epoch}``，同任务同失败纪元只发一次；
+      重派产生新纪元（新任务/新 seq）后允许再发一次。
+    - 仅 ``failed`` 终态发；blocked 终态已有 blocked 多级通知，不重复刷屏。
+    - 内容：仓库 / Issue / 节点 / 失败原因 / 错误码 / 已重试次数；URL 跳任务详情。
+    """
+    out = {"notified": False, "reason": ""}
+    if terminal_status != "failed":
+        out["reason"] = "non_failed"
+        return out
+    task = task or {}
+    repo_key = str(task.get("repo_key") or "")
+    ident = str(task.get("issue_id") or "").strip().lstrip("#")
+    issue_num = int(ident) if ident.isdigit() else 0
+    if not repo_key or not issue_num:
+        out["reason"] = "no_issue"
+        return out
+    epoch = _failure_alert_epoch(task)
+    marker = f"{_FAILURE_ALERTED_PREFIX}{epoch}"
+    if _has_failure_alert_marker(task_id, marker):
+        out["reason"] = "already_alerted"
+        return out
+    node = str(task.get("agent_type") or task.get("event_type") or "")
+    try:
+        from src.domains.runtime.pipeline.event_pipeline import get_agent_display_name
+        node = get_agent_display_name(node) or node
+    except Exception:
+        pass
+    reason = str(error or "").strip()
+    retries = _terminal_failure_retry_count(task_id)
+    url = ""
+    try:
+        from src.domains.runtime.handoff_guard import event_detail_url
+        url = event_detail_url(task)
+    except Exception:
+        url = ""
+    text_lines = ["任务在重试阶梯走完后仍失败（终态），请及时处理。", "",
+                  f"Issue：#{issue_num}",
+                  f"节点：{node or '—'}",
+                  f"错误码：{error_code or '-'}",
+                  f"已重试：{retries} 次"]
+    if reason:
+        text_lines.append(f"失败原因：{reason[:300]}")
+    text = "\n".join(text_lines)
+    fields = [("🧩 节点", node or "—"),
+              ("🏷 错误码", str(error_code or "-")),
+              ("🔁 已重试", f"{retries} 次"),
+              ("❌ 失败原因", (reason or "—")[:120])]
+    # Issue #6139 QA：发送前原子抢占标记（先落标记再发送），并发/多进程只有
+    # 一个抢占者发送；抢不到 = 已有人负责，直接按已通知收尾。
+    if not _claim_failure_alert_marker(task_id, marker):
+        out["reason"] = "already_alerted"
+        return out
+    try:
+        from src.domains.runtime.im import notify as im_notify
+        uid, _conv, _title = im_notify._issue_owner(repo_key, issue_num)
+        if uid:
+            queued = bool(im_notify.notify_issue_event(
+                repo_key, issue_num, "error", text, event_url=url, fields=fields,
+                dedupe=False))
+            out["reason"] = "issue_owner" if queued else "not_queued"
+        else:
+            res = im_notify.notify_repo_group(repo_key, "error", text,
+                                              issue_number=issue_num,
+                                              discriminator=f"error:{epoch}")
+            queued = bool((res or {}).get("queued"))
+            out["reason"] = ("repo_group" if queued
+                             else str((res or {}).get("reason") or "no_target"))
+            log.info(f"fail_task: no owner for {repo_key}#{issue_num}, "
+                     f"fallback repo group notify reason={out['reason']}")
+        if queued:
+            out["notified"] = True
+            return out
+        # 未真正入队（no_binding/no_target/无安装/无归属人）：回滚标记，保留可重试，
+        # 不能把「从未投递」静默标成「已通知」而永久丢告警。
+        _release_failure_alert_marker(task_id, marker)
+        log.warning(f"fail_task: terminal failure notify not queued task={task_id} "
+                    f"reason={out['reason']}")
+        return out
+    except Exception as e:
+        _release_failure_alert_marker(task_id, marker)
+        log.warning(f"fail_task: terminal failure notify failed task={task_id}: {e}")
+        out["reason"] = "error"
+        return out
 
 
 def fail_task(task_id, error, exit_code=-1, error_code: str = ""):
@@ -9917,6 +10311,16 @@ def fail_task(task_id, error, exit_code=-1, error_code: str = ""):
         maybe_handle_blocked_failure(task_id, task, error, exit_code)
     except Exception as _boe:
         log.warning(f"fail_task: blocked observability failed task={task_id}: {_boe}")
+    # Issue #6139：失败终态自动 IM 通知（error kind）。放在所有重试阶梯/换实例判定之后
+    # ——只有真正走到判死（含 dead-letter）才发，一次网络抖动不会给用户发三张卡。
+    try:
+        _tf = _notify_terminal_failure(task_id, _ft, error, exit_code, error_code,
+                                       _terminal_status)
+        if _tf.get("notified"):
+            log.info(f"fail_task: terminal failure notified task={task_id} "
+                     f"reason={_tf.get('reason')}")
+    except Exception as _tne:
+        log.warning(f"fail_task: terminal failure notify failed task={task_id}: {_tne}")
 
 
 # ===== 回报异步化（M2，见 concurrency-design.md §2.4）=====

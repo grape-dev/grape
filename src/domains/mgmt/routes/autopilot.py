@@ -241,6 +241,23 @@ def _validate_custom_fields(fields) -> None:
         })
 
 
+def _load_old_custom_fields(task_id: int) -> list:
+    """只读加载任务已落库的 custom_fields（失败返回空列表，不阻断更新）。
+
+    Issue #5456：复用 mgmt public 的具名查询 `autopilot_task_custom_fields_any`，
+    不再裸 SQL 读同一列（避免列名/解析口径分叉）。
+    """
+    try:
+        from src.domains.mgmt import public as _mgmt_public
+        raw = _mgmt_public.autopilot_task_custom_fields_any(task_id)
+        if raw:
+            parsed = json.loads(raw) if isinstance(raw, str) else raw
+            return parsed if isinstance(parsed, list) else []
+    except Exception as e:  # noqa: BLE001 - 读取失败按「无旧值」处理
+        log.warning(f"Autopilot: load old custom_fields failed for task {task_id}: {e}")
+    return []
+
+
 _MGMT_STATE_BLOCKED_PAYLOAD = AUTOPILOT_STATE_BLOCKED_PAYLOAD
 _MGMT_STATE_BLOCKED_PAYLOAD_REPEAT = AUTOPILOT_STATE_BLOCKED_PAYLOAD_REPEAT
 
@@ -653,6 +670,10 @@ def update_task(task_id: int, body: UpdateTaskBody, user: dict = Depends(get_cur
     # Issue #4066：提交了 custom_fields 才校验（部分更新语义），保留前缀/非法名 400
     if body.custom_fields is not None:
         _validate_custom_fields(body.custom_fields)
+        # Issue #5456：密文字段占位/空值回传时保留旧值，避免「只更新任务」把密钥清空。
+        from src.kernel.scene_custom_env import preserve_custom_field_values
+        body.custom_fields = preserve_custom_field_values(
+            body.custom_fields, _load_old_custom_fields(task_id))
     updates = body.model_dump(exclude_none=True)
     if (updates.get("instruction") or "").strip():
         _payload_detail = _payload_rejection(

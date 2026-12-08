@@ -1382,6 +1382,7 @@ __all__ = ['installation_active_row', 'installation_config_by_app', 'installatio
            # 场景节点按行号覆写/读取（runtime/engine/scene_nodes_write.py；任意拓扑，游标可选）
            "scene_nodes_write_by_id", "scene_nodes_row_by_id_any",
            "autopilot_task_brief_any", "scene_names_by_repo_any",
+           "autopilot_task_custom_fields_any",
            # 能效看板取数（insight/observability/efficiency.py；任意拓扑）
            "account_name_rows_by_ids", "scene_display_name_rows",
            # 巡检任务调度（runtime/engine/scheduler.py；任意拓扑）
@@ -2585,6 +2586,10 @@ _ANY_QUERIES: dict[str, str] = {
         "AND owner_user_id IS NOT NULL AND owner_user_id<>'' LIMIT 1"),
     "autopilot_task_brief_row": (
         "SELECT repo_key, name FROM autopilot_tasks WHERE id=? LIMIT 1"),
+    # Issue #5456：字段级审计按列名取 custom_fields，避免调用方按行序魔法下标解析
+    # （列序变更会静默错位）。
+    "autopilot_task_custom_fields_row": (
+        "SELECT custom_fields FROM autopilot_tasks WHERE id=? LIMIT 1"),
     "scene_names_by_repo": (
         "SELECT scene_id, name FROM devops_pipeline_scene "
         "WHERE repo_key=? AND is_active=1 ORDER BY name"),
@@ -3301,6 +3306,15 @@ def autopilot_task_brief_any(task_id) -> tuple | None:
     """取巡检任务的 (repo_key, name)（任意拓扑）；不存在返回 None。"""
     row = read_one_any("autopilot_task_brief_row", (int(task_id),))
     return tuple(row) if row else None
+
+
+def autopilot_task_custom_fields_any(task_id) -> str | None:
+    """按列名取巡检任务的 custom_fields（任意拓扑）；任务不存在返回 None。
+
+    Issue #5456：供 runtime 字段级审计反查任务侧配置，避免按整行位置下标解析。
+    """
+    row = read_one_any("autopilot_task_custom_fields_row", (int(task_id),))
+    return row[0] if row else None
 
 
 def scene_names_by_repo_any(repo_key: str) -> list[tuple]:
@@ -5199,6 +5213,38 @@ def patrol_findings_known() -> set:
     with _any_cursor() as c:
         c.execute("SELECT kind, task_id FROM grape_t_patrol_findings WHERE task_id != ''")
         return {(r[0], r[1]) for r in (c.fetchall() or [])}
+
+
+def patrol_findings_known_episodes() -> dict:
+    """已落库 `broken_chain` finding 的 ``(kind, task_id) -> {episode}``（Issue #5453）。
+
+    episode 口径与 ``patrol.notify_patrol_findings`` 一致：detail.completed_at，
+    缺失回退 task_id。供断链/未交接检测判断「同任务是否已是同一停滞期」——
+    同名任务在恢复后再次停滞（completed_at 变化）视为新 episode，需重新提醒。
+    读失败返回空 dict（调用方按原 (kind, task_id) 短路，保持旧行为）。
+    """
+    import json
+    out: dict = {}
+    try:
+        with _any_cursor() as c:
+            c.execute("SELECT kind, task_id, detail FROM grape_t_patrol_findings "
+                      "WHERE kind='broken_chain' AND task_id != ''")
+            rows = c.fetchall() or []
+    except Exception as e:  # noqa: BLE001 - 读失败保持旧短路语义
+        import logging
+        logging.getLogger(__name__).warning(
+            "patrol_findings_known_episodes failed: %s", e)
+        return out
+    for kind, task_id, detail in rows:
+        try:
+            d = json.loads(detail or "{}")
+        except Exception:  # noqa: BLE001 - 历史脏 JSON 按无 episode
+            d = {}
+        ep = str((d or {}).get("completed_at") or task_id or "")
+        if not ep:
+            continue
+        out.setdefault((kind, task_id), set()).add(ep)
+    return out
 
 
 _PATROL_FINDING_INSERT_SQL = (
@@ -7475,6 +7521,14 @@ get_pipeline_config = pipeline_config
 get_scenes = scene_list
 _query_scene_by_id = scene_by_id
 get_pipeline_transition = pipeline_transition
+
+
+def node_waits_for_dispatch(node: dict, next_node: dict) -> bool:
+    """节点是否等待组织下派批次终态的契约口（实现见 mgmt.pipeline_config）。"""
+    from src.domains.mgmt.pipeline_config import (
+        node_waits_for_dispatch as _impl,
+    )
+    return _impl(node or {}, next_node or {})
 
 
 # ---- 出网口原语：mgmt.user.repo_manager 的 GitCode REST 通道（vcs provider 用） ----

@@ -7340,20 +7340,18 @@ def alerts_task_timeout(fail_cutoff: str, signature: str) -> list[tuple]:
         return [tuple(r) for r in (c.fetchall() or [])]
 
 
-#: 完成时点缺交接标记（Issue #5484）：与
-#: `runtime.handoff_autocompensate.COMPLETED_NO_HANDOFF` 同一字面量；跨域不 import 对方
-#: 内部模块，常量在本域单独声明，改动需两侧同步。
-COMPLETED_NO_HANDOFF_SIGNATURE = "COMPLETED_NO_HANDOFF"
+#: 任务 errors 里的缺交接判定条目（`HANDOFF_MISSING`，handoff_guard 判定缺交接时写入）。
+HANDOFF_MISSING_SIGNATURE = "HANDOFF_MISSING"
 
 
 def alerts_completed_no_handoff_split(
         window_cutoff: str, presence_cutoff: str,
-        signature: str = COMPLETED_NO_HANDOFF_SIGNATURE) -> list[tuple]:
+        signature: str = HANDOFF_MISSING_SIGNATURE) -> list[tuple]:
     """按「存在期」保留维度、按「统计窗口」计数：[(repo_key, window_count)]。
 
     口径：`status='completed'` + `completed_at` 时间下界 + errors 里出现
-    `COMPLETED_NO_HANDOFF` 结构化标记（handoff 自动补派链路在完成时点写入，
-    开关关闭也写，status 为 compensated/disabled/failed/no_identity 均计入）。
+    `HANDOFF_MISSING` 结构化条目（交接闸门判定缺交接时由 guard 写入，
+    之后告警是否发出不影响计入）。
     失败任务的缺交接不计入本规则（失败率另有 task_failure_rate）。
 
     Issue #5484 P1：告警求值器只遍历本轮有指标的仓库；若某仓库的缺交接完成后
@@ -10032,3 +10030,21 @@ def stall_observe_enabled() -> bool:
     )
 
     return _impl()
+
+
+def result_looks_like_question(text) -> bool:
+    """形态②「结果含提问但未进 awaiting_input」文本启发式（Issue #5453）。"""
+    from src.domains.runtime.engine.stall_observe import (
+        result_looks_like_question as _impl,
+    )
+
+    return bool(_impl(text))
+
+
+def dispatch_observability_notification(*args, **kwargs):
+    """停滞/阻塞通知派发（Issue #5453 patrol 复用同源，不另建通知链）。"""
+    from src.domains.runtime.engine.stall_observe import (
+        dispatch_observability_notification as _impl,
+    )
+
+    return _impl(*args, **kwargs)

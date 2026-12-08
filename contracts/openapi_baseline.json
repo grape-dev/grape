@@ -1,7 +1,7 @@
 {
   "contract_version": "2.3.1b1",
-  "endpoint_count": 436,
-  "min_endpoint_count": 392,
+  "endpoint_count": 437,
+  "min_endpoint_count": 393,
   "groups": [
     "a2a",
     "agents",
@@ -41,6 +41,6 @@
     "track",
     "version"
   ],
-  "change_reason": "rebaseline to include new serve_chat_file endpoint group (MR 3138 F3)",
-  "source_commit": "2b2fc7a890"
+  "change_reason": "Issue #5416 add git-repo review-materials aggregation endpoint; rebaseline onto weekly-mys 496ee97744",
+  "source_commit": "683f28ec49"
 }

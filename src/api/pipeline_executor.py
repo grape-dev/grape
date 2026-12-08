@@ -21,8 +21,27 @@ from src.api.event_bus import get_event_bus, GrapeEvent, EventDomain
 from src.api.pipeline_config import get_pipeline_config, get_node_by_tag, get_next_node, is_node_skipped
 
 from src.kernel.config import log
+from src.kernel.db_registry import db_lock_held
 
 _bus = get_event_bus()
+
+
+async def _enqueue_lock_aware(*args):
+    """按调用方持锁状态选择执行线程（Issue #5434）。
+
+    派发链在终态 drain / 巡检等路径上可能被已经持锁的线程同步调用；RLock 跨线程
+    不可重入，此时再经 ``run_in_executor`` 把同步入队丢进线程池会永久阻塞（持锁者
+    等 future、线程池等同一把锁 = 跨线程自死锁）。持锁判据统一收敛到 kernel
+    ``db_registry.db_lock_held``，不在本模块另设副本。
+
+    - 调用方已持 db_lock → **同线程**直接执行（RLock 可重入，不跨线程取锁）；
+    - 未持锁 → 维持原路径：线程池执行，避免阻塞事件循环。
+    """
+    if db_lock_held():
+        return _enqueue_via_pipeline(*args)
+    return await asyncio.get_running_loop().run_in_executor(
+        None, _enqueue_via_pipeline, *args)
+
 
 async def dispatch_node(
     scene_id: str,
@@ -98,10 +117,8 @@ async def _dispatch_emit(node, repo_key, issue_id, event_seq, evt,
     tag = node.get("tag", node["id"])
     _pool_tag = pool_tag or tag
 
-    # Enqueue via existing infrastructure (sync call wrapped in executor)
-    result = await asyncio.get_event_loop().run_in_executor(
-        None,
-        _enqueue_via_pipeline,
+    # Enqueue via existing infrastructure (Issue #5434: lock-aware thread selection)
+    result = await _enqueue_lock_aware(
         repo_key, event_seq, node.get("tag", node["id"]),
         node.get("skill", skill_name), evt, runtime_id, issue_id, _pool_tag,
         skill_id, skill_path,
@@ -166,9 +183,7 @@ async def _dispatch_serial(node, repo_key, issue_id, event_seq, evt,
         l_skill = listener_config.get("skill", skill_name)
         _pool_tag = pool_tag or l_tag
 
-        result = await asyncio.get_event_loop().run_in_executor(
-            None,
-            _enqueue_via_pipeline,
+        result = await _enqueue_lock_aware(
             repo_key, event_seq, l_tag, l_skill, evt, runtime_id, issue_id, _pool_tag,
             skill_id, skill_path,
         )
@@ -192,9 +207,7 @@ async def _dispatch_parallel(node, repo_key, issue_id, event_seq, evt,
         l_tag = listener_config.get("tag", tag)
         l_skill = listener_config.get("skill", skill_name)
         _pool_tag = pool_tag or l_tag
-        return await asyncio.get_event_loop().run_in_executor(
-            None,
-            _enqueue_via_pipeline,
+        return await _enqueue_lock_aware(
             repo_key, event_seq, l_tag, l_skill, evt, runtime_id, issue_id, _pool_tag,
             skill_id, skill_path,
         )

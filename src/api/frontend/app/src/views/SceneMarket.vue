@@ -1085,7 +1085,14 @@ function showApplyModal(s, owner, repoName, sceneName, isHwCloudScene) {
   fetchSceneNames(owner, repoName, function (names) {
     if (!applyCtx.open || !applyCtx.sceneId) return
     var want = (applyCtx.sceneName || '').trim()
-    if (want && names.indexOf(want) >= 0) applyCtx.sceneName = nextSceneName(want, names)
+    if (!want || names.indexOf(want) < 0) return
+    var picked = nextSceneName(want, names)
+    if (picked) {
+      applyCtx.sceneName = picked
+    } else {
+      // 阶梯用尽（QA I-3）：保持原名并亮出冲突文案，交给用户手改，不得把输入框清空
+      applyCtx.sceneNameError = tt('apply_scene_name_conflict')
+    }
   })
   // 加载分支列表
   G.API.get('/scenes/branches/' + owner + '/' + repoName)

@@ -733,6 +733,14 @@ def task_preflight(repo_key: str = Query(..., min_length=1),
 
 @router.post("/complete", operation_id="tasks_complete", summary="Self-report task complete", description="Agent self-reports completion of an execution instance. body.task_id takes priority; a session token falls back to session_key when task_id is absent, and the task must belong to that session (403 otherwise). A user-level caller needs task_id, or issue_number + node for an external node report. overwrite=true rewrites the stored terminal result via CAS on expected_result_text (409 on mismatch). Structured fields build a structured result_text.")
 def self_complete_task(body: TaskSelfCompleteBody, user: dict = Depends(get_current_user_or_api_key)):
+    """Agent 动作收尾后显式自报完成（Issue #5439：锁等待有界退避重试包装）。"""
+    from src.kernel import db_lock_metrics as _dlm
+
+    with _dlm.complete_lock_retry():
+        return _self_complete_task_impl(body, user)
+
+
+def _self_complete_task_impl(body: TaskSelfCompleteBody, user: dict):
     """Agent 动作收尾后显式自报完成（issue-45-task-complete-endpoint-design.md）。
 
     - 寻址（Issue #3604）：body.task_id 优先；缺失时才会话 token 回退 session_key
@@ -810,6 +818,11 @@ def self_complete_task(body: TaskSelfCompleteBody, user: dict = Depends(get_curr
                     task_id, reason="tasks complete self-report after cascade cancel",
                     trigger="tasks_complete")
         except Exception as _cre:  # noqa: BLE001 - 恢复探测失败保持原幂等语义
+            # Issue #5439 S3：锁重试预算耗尽必须按 503 抛给 API 层，不能吞成
+            # already:true 假成功（与 set_task_signal 同口径）。
+            from src.kernel.db_lock_metrics import LockAcquireTimeout as _LockAcquireTimeout
+            if isinstance(_cre, _LockAcquireTimeout):
+                raise
             log.warning(f"tasks complete: cascade resume failed task={task_id}: {_cre}")
         if not _resumed.get("ok"):
             # Issue #5248：任务被级联取消，但本节点工作其实已完成且显式携带
@@ -898,7 +911,8 @@ def self_complete_task(body: TaskSelfCompleteBody, user: dict = Depends(get_curr
             _gate_on = _hg.gate_active(getattr(body, "client_version", ""))
             _miss.update(_hg.register_missing_handoff(_gate_task) or {})
             if _miss.get("should_alert"):
-                if _hg.notify_missing_handoff(_gate_task, _handoff):
+                if _hg.notify_missing_handoff(
+                        _gate_task, dict(_handoff, attempt=_miss.get("attempt") or 0)):
                     _hg.mark_alerted(_gate_task, _miss.get("attempt") or 0)
                     _miss["notified"] = True
                 try:  # 与流结束路径同口径（A13：升级告警也必须进指标）
@@ -909,14 +923,6 @@ def self_complete_task(body: TaskSelfCompleteBody, user: dict = Depends(get_curr
                     log.debug(f"handoff alert metric skipped task={task_id}: {e}")
         except Exception as _he:  # noqa: BLE001 - 闸门失败绝不把一次自报变成 500
             log.warning(f"handoff gate failed task={task_id}: {_he}")
-        # Issue #5484：告警升级（第二次命中）→ 默认自动补派下游（开关 handoff:auto_compensate），
-        # 关闭时只告警不补派。后台线程执行，不阻塞自报响应。
-        try:
-            from src.domains.runtime import handoff_autocompensate as _hac
-
-            _hac.compensate_after_alert(_gate_task, _handoff, _miss)
-        except Exception as _ae:  # noqa: BLE001 - 补派失败/异常不影响自报结果
-            log.warning(f"handoff auto-compensate skipped task={task_id}: {_ae}")
         if _gate_on and not _miss.get("should_alert") and not _miss.get("alerted"):
             _handoff = dict(_handoff, handoff_required=True,
                             attempt=_miss.get("attempt") or 0)

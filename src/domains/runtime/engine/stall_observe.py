@@ -521,6 +521,35 @@ STALL_REASON_NO_EFFECTIVE_PROGRESS = "no_effective_progress"
 STALL_REASON_HEARTBEAT_ONLY = "heartbeat_without_progress"
 STALL_REASON_LOG_ONLY = "log_without_progress"
 
+#: 停滞原因 → 卡片可读文案（Issue #5453：卡片「原因」字段单一来源）。
+STALL_REASON_LABELS = {
+    STALL_REASON_HEARTBEAT_ONLY: "心跳正常但无有效进展",
+    STALL_REASON_LOG_ONLY: "仅日志连接、无有效进展",
+    STALL_REASON_NO_EFFECTIVE_PROGRESS: "无有效进展（疑似停摆）",
+}
+
+#: 形态②「结果含提问但未进 awaiting_input」文本启发式（保守、可解释；宁可少报）。
+_QUESTION_MARKERS = (
+    "请确认", "请选择", "请提供", "请告诉我", "请问", "需要你", "需要确认",
+    "是否", "你希望", "你想要", "确认一下", "需要补充",
+)
+
+
+def result_looks_like_question(text: Any) -> bool:
+    """结果文本是否像「向用户提问」（形态②判定，Issue #5453）。
+
+    保守启发式：去尾部标点后以问号结尾，或尾部片段命中明确求助/确认词。
+    只用于「任务 completed 且 issue 未进 awaiting_input」的停滞归因，不改变任务状态。
+    """
+    s = str(text or "").strip()
+    if not s:
+        return False
+    tail = s.rstrip("。.!！；; \n\t\r")
+    if tail.endswith(("?", "？")):
+        return True
+    tail = tail[-500:]
+    return any(m in tail for m in _QUESTION_MARKERS)
+
 
 def evaluate_stall(snapshot: Dict[str, Any], *, threshold_sec: float,
                    now_epoch: Optional[float] = None) -> Dict[str, Any]:
@@ -558,19 +587,41 @@ def evaluate_stall(snapshot: Dict[str, Any], *, threshold_sec: float,
 
 
 def build_stalled_notification_text(snapshot: Dict[str, Any], stall: Dict[str, Any], *,
-                                    repo_key: str = "", issue_number: Any = 0) -> str:
+                                    repo_key: str = "", issue_number: Any = 0,
+                                    stage: str = "", reason: str = "") -> str:
+    """停滞通知正文（纯文本渠道可读；卡片四要素另由 build_card 渲染）。"""
     ref = f"{repo_key}#{issue_number}" if repo_key else f"#{issue_number}"
     last = (snapshot.get("effective_progress") or {}).get("last_at") or "无"
-    return (
-        f"⏳ 任务疑似静默停摆：{ref}\n"
+    _lines = [f"⏳ 任务疑似静默停摆：{ref}"]
+    if stage:
+        _lines.append(f"- 阶段：{stage}")
+    _lines.append(
         f"- 有效进展已静默 {stall.get('effective_silent_sec')}s"
-        f"（阈值 {stall.get('threshold_sec')}s）\n"
-        f"- 最后有效进展：{last}\n"
+        f"（阈值 {stall.get('threshold_sec')}s）")
+    if reason:
+        _lines.append(f"- 停滞原因：{reason}")
+    _lines.extend([
+        f"- 最后有效进展：{last}",
         f"- 心跳：{snapshot.get('heartbeat_at') or '未知'}"
-        f" · 设备健康：{(snapshot.get('device_health') or {}).get('status') or '未知'}\n"
-        f"- 说明：连接与心跳正常但 CLI 无有效输出；可在事件上「重置并重试」"
-        f"（保留 Issue/PR/输入与历史 attempt）。"
-    )
+        f" · 设备健康：{(snapshot.get('device_health') or {}).get('status') or '未知'}",
+        "- 说明：连接与心跳正常但 CLI 无有效输出；可在事件上「重置并重试」"
+        "（保留 Issue/PR/输入与历史 attempt）。",
+    ])
+    return "\n".join(_lines)
+
+
+def build_retry_url(task: Dict[str, Any]) -> str:
+    """停滞卡片的「重派本阶段」入口（事件详情页内可重派，Issue #5453）。
+
+    复用 ``handoff_guard.event_detail_url`` 的公开基址/仓库路由口径（单源），
+    同轮次重复点击由服务端 ``retry_idempotency_key`` 幂等，链接本身无副作用。
+    """
+    try:
+        from src.domains.runtime.handoff_guard import event_detail_url
+        return event_detail_url(task or {})
+    except Exception as e:      # 链接失败只影响按钮，不影响通知
+        log.debug(f"stall_observe: build retry url skipped: {e}")
+        return ""
 
 
 # ── 时间线留痕（events 表，幂等） ────────────────────────────────────────
@@ -610,10 +661,17 @@ def record_observability_timeline(*, repo_key: str, issue_id: str, agent_type: s
 # ── 通知派发（会话内 / IM / 通知中心）────────────────────────────────────
 
 def dispatch_observability_notification(*, repo_key: str, issue_number: Any, kind: str,
-                                        text: str, discriminator: str = "") -> Dict[str, Any]:
+                                        text: str, discriminator: str = "",
+                                        issue_title: str = "", stage: str = "",
+                                        stalled_minutes: float = 0, reason: str = "",
+                                        question_text: str = "",
+                                        retry_url: str = "",
+                                        event_url: str = "") -> Dict[str, Any]:
     """多级通知派发：Issue 归属人（会话内/IM/通知中心扇出）+ 仓库群兜底。
 
     全部同步入队、best-effort：任一渠道失败不影响其它渠道与调用方主流程。
+    Issue #5453：``discriminator`` 作为 episode 幂等键（同一停滞期只提醒一次），
+    阶段/时长/原因/问题原文/重派入口随卡片下发。
     """
     out = {"issue_owner": False, "repo_group": False, "channels": []}
     if not repo_key:
@@ -621,7 +679,11 @@ def dispatch_observability_notification(*, repo_key: str, issue_number: Any, kin
     try:
         from src.domains.runtime.im import notify as _notify
         try:
-            _notify.notify_issue_event(repo_key, issue_number, kind, text)
+            _notify.notify_issue_event(
+                repo_key, issue_number, kind, text, event_key=discriminator,
+                event_url=event_url, issue_title=issue_title, stage=stage,
+                stalled_minutes=stalled_minutes, reason=reason,
+                question_text=question_text, retry_url=retry_url)
             out["issue_owner"] = True
             out["channels"].append("issue_owner")
         except Exception as _e:
@@ -629,7 +691,10 @@ def dispatch_observability_notification(*, repo_key: str, issue_number: Any, kin
         try:
             _res = _notify.notify_repo_group(
                 repo_key, kind, text, issue_number=int(issue_number or 0) if str(issue_number).isdigit() else 0,
-                discriminator=discriminator)
+                discriminator=discriminator, issue_title=issue_title, stage=stage,
+                stalled_minutes=stalled_minutes, reason=reason,
+                question_text=question_text, retry_url=retry_url,
+                event_url=event_url)
             if isinstance(_res, dict) and int(_res.get("queued") or 0) > 0:
                 out["repo_group"] = True
                 out["channels"].append("repo_group")
@@ -789,7 +854,10 @@ def maybe_handle_blocked_failure(task_id: str, task: Optional[Dict[str, Any]],
         dispatch_observability_notification(
             repo_key=repo_key, issue_number=issue_number,
             kind="runtime_blocked", text=text,
-            discriminator=f"{tid}:{reason.get('error_code')}")
+            discriminator=f"{tid}:{reason.get('error_code')}",
+            stage=str(t.get("agent_type") or t.get("skill") or ""),
+            reason=str(reason.get("message") or reason.get("kind") or ""),
+            retry_url=build_retry_url(t), event_url=build_retry_url(t))
         log.warning(f"stall_observe: task {tid} blocked kind={reason.get('kind')} "
                     f"code={reason.get('error_code')}")
         return reason
@@ -971,8 +1039,13 @@ def sweep_stall_observability(now_epoch: Optional[float] = None,
         issue_id = str(task.get("issue_id") or "")
         issue_number = issue_id.lstrip("#") if issue_id else 0
         _metrics_stall_inc(str(stall.get("signal") or ""), str(stall.get("stall_reason") or ""))
+        _stage = str(task.get("agent_type") or task.get("skill") or "")
+        _reason_label = STALL_REASON_LABELS.get(str(stall.get("reason") or ""), "")
+        _minutes = round(float(stall.get("effective_silent_sec") or 0) / 60.0, 1)
+        _retry_url = build_retry_url(task)
         text = build_stalled_notification_text(
-            snapshot, stall, repo_key=repo_key, issue_number=issue_number)
+            snapshot, stall, repo_key=repo_key, issue_number=issue_number,
+            stage=_stage, reason=_reason_label)
         record_observability_timeline(
             repo_key=repo_key, issue_id=issue_id,
             agent_type=str(task.get("agent_type") or ""),
@@ -986,7 +1059,9 @@ def sweep_stall_observability(now_epoch: Optional[float] = None,
             idempotency_key=f"stalled:{episode_key}", status="running")
         dispatch_observability_notification(
             repo_key=repo_key, issue_number=issue_number,
-            kind="runtime_stalled", text=text, discriminator=episode_key)
+            kind="runtime_stalled", text=text, discriminator=episode_key,
+            stage=_stage, stalled_minutes=_minutes, reason=_reason_label,
+            retry_url=_retry_url, event_url=_retry_url)
         found += 1
         log.warning(f"stall_observe: task {tid} stalled "
                     f"(effective_silent={stall.get('effective_silent_sec')}s, "
@@ -1027,6 +1102,9 @@ def _observe_blocked_error_stream(task: Dict[str, Any], tid: str,
         dispatch_observability_notification(
             repo_key=repo_key, issue_number=issue_number,
             kind="runtime_blocked", text=text,
-            discriminator=episode)
+            discriminator=episode,
+            stage=str(task.get("agent_type") or task.get("skill") or ""),
+            reason=str(reason.get("message") or reason.get("kind") or ""),
+            retry_url=build_retry_url(task), event_url=build_retry_url(task))
         log.warning(f"stall_observe: task {tid} blocking error in stream "
                     f"code={reason.get('error_code')} (still running, observe-only)")

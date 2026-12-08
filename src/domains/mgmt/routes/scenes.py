@@ -5470,18 +5470,13 @@ def save_advanced_options(scene_id: str, body: AdvancedOptionsRequest,
                     (scene_id, repo_key))
                 _row = _c.fetchone()
             _old = _json.loads(_row[0]) if (_row and _row[0]) else {}
-            _old_map = {f.get("name"): f.get("value", "") for f in (_old.get("custom_fields", []) or []) if f.get("name")}
-            _keep_map = {
+            _keep_names = {
                 (f.get("name") or "").strip()
                 for f in (body.custom_fields or []) if isinstance(f, dict) and f.get("keep_value")
             }
-            for _f in _custom_fields:
-                # keep_value（掩码未改）/ secret 空值或 "********" 掩码回显（清空无效；
-                # Issue #885 前端占位掩码回传）→ 保留旧值
-                if ((_f["name"] in _keep_map)
-                        or (_f.get("is_secret") and (not _f.get("value") or _f.get("value") == "********"))) \
-                        and _f["name"] in _old_map:
-                    _f["value"] = _old_map[_f["name"]]
+            from src.kernel.scene_custom_env import preserve_custom_field_values
+            _custom_fields = preserve_custom_field_values(
+                _custom_fields, _old.get("custom_fields", []) or [], _keep_names)
         except Exception:
             pass
 
