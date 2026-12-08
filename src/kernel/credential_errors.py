@@ -8,9 +8,15 @@ repos host / POST /api/issues / a2a 三入口共用。
 - 解密失败（密钥变更/密文损坏）不与「未配置」合并——排障需要区分；
 - 上游 401 在解析成功后立即探活（GET /user）暴露，避免误报「未配置」；
 - a2a 403 与 token 类错误解耦，指向 user_repos 未关联。
+
+Issue #4411 补充：401 必须按**凭据类型**分流。仓库凭据（Bot Token / PAT）失效与会话
+登录失效是两种凭据、两种处置——`RepoCredentialRejectedError` 把
+`repo_key / provider / endpoint` 随异常带出，两条 401 文案指向「仓库凭据」，
+避免把用户指向「重新登录/重注入会话 token」这条错路。
 """
 from __future__ import annotations
 
+import re
 from enum import Enum
 
 
@@ -45,8 +51,9 @@ CREDENTIAL_ERROR_MESSAGES: dict[str, str] = {
         "请调用 PUT /api/repos/{owner}/{repo}/bot-token 重新绑定仓库级 Bot Token，"
         "或重新走 OAuth 绑定流程刷新用户凭据"),
     CredentialErrorCode.TOKEN_REJECTED_UPSTREAM.value: (
-        "凭据已被上游平台拒绝（401，token 已失效或被吊销）："
-        "请在平台重新生成 PAT，并调用 PUT /api/repos/{owner}/{repo}/bot-token 重新绑定"),
+        "仓库凭据已被上游平台拒绝（401，已失效或被吊销），与会话登录无关："
+        "请在控制台「仓库设置」中更新该仓库凭据并保存（保存即验证），"
+        "或调用 PUT /api/repos/{owner}/{repo}/bot-token 重新绑定"),
     CredentialErrorCode.REPO_NOT_BOUND_TO_USER.value: (
         "当前用户未关联该仓库（user_repos 无关联记录，与凭据无关）："
         "请先同步/加入该仓库，或由托管人在仓库成员中添加后再发起 A2A"),
@@ -57,7 +64,8 @@ CREDENTIAL_ERROR_MESSAGES: dict[str, str] = {
         "请把 bot_username 改为机器人令牌所属账号 login（该字段仅用于机器人身份/"
         "self-loop/协作者邀请，不参与克隆），或更换为与该用户名匹配的令牌"),
     CredentialErrorCode.CREDENTIAL_TOKEN_REJECTED_UPSTREAM.value: (
-        "令牌已被上游平台拒绝（401，失效或被吊销）：请在平台重新生成 PAT 后重新绑定"),
+        "仓库凭据已被上游平台拒绝（401，已失效或被吊销），与会话登录无关："
+        "请在控制台「仓库设置」中更新该仓库凭据并保存（保存即验证）"),
     CredentialErrorCode.CREDENTIAL_PERMISSION_DENIED.value: (
         "令牌账号无权访问该仓库（403）：请确认令牌账号是该仓库成员且有克隆/推送权限，"
         "或改用有权限的令牌"),
@@ -97,17 +105,127 @@ CREDENTIAL_ERROR_HTTP_STATUS: dict[str, int] = {
 }
 
 
-def credential_error_detail(error_code: str, provider_name: str = "") -> dict:
+def repo_key_label(repo_key: str) -> str:
+    """repo_key → 用户可读仓库名（`"github:a/b"` → `"a/b"`；空/畸形返回空串）。
+
+    文案不得回显 `provider:` 前缀（用户面对的是仓库，不是内部键格式）。
+    """
+    raw = str(repo_key or "").strip()
+    if not raw:
+        return ""
+    body = raw.split(":", 1)[1] if ":" in raw else raw
+    return body.strip("/")
+
+
+def _strip_query(url: str) -> str:
+    """端点去 query/fragment——`access_token` 可能在 query 里，绝不出现在文案中。"""
+    return str(url or "").split("#", 1)[0].split("?", 1)[0].strip()
+
+
+def _upstream_endpoint_of(exc: Exception) -> str:
+    """从上游异常提取端点（优先 `.url`，其次消息内首个 URL），统一剥 query。"""
+    url = str(getattr(exc, "url", "") or "")
+    if not url:
+        m = re.search(r"https?://[^\s'\"）)]+", str(exc))
+        url = m.group(0) if m else ""
+    return _strip_query(url)
+
+
+def _upstream_status_of(exc: Exception) -> "int | None":
+    """从上游异常提取 HTTP 状态码（`.status_code` 优先，其次消息内 `(401)`/`HTTP 401`）。"""
+    raw = getattr(exc, "status_code", None)
+    try:
+        if raw is not None and int(raw):
+            return int(raw)
+    except (TypeError, ValueError):
+        pass
+    msg = str(exc)
+    m = re.search(r"\((\d{3})\)", msg) or re.search(r"\bHTTP[ _-]?(\d{3})\b", msg)
+    return int(m.group(1)) if m else None
+
+
+class RepoCredentialRejectedError(RuntimeError):
+    """仓库凭据被上游拒绝（Issue #4411）。
+
+    为什么单独成型：此前上游 401 只剩一句 `Bad credentials`，错误码还是
+    「权限不足」，文案又被解释成「会话 token 失效」——排障方向整个偏到登录上。
+    本异常把**凭据类型 + 仓库 + 端点**随异常一起带出，让每一层都能渲染
+    「仓库凭据失效」而不是猜。
+
+    继承 RuntimeError：既有 `except RuntimeError` 调用点零改动；`str()` 保留
+    `... failed (401): ...` 形态，`extract_http_status_from_exc` 判定不破。
+    只携带上下文，不携带任何令牌明文或 query 串。
+    """
+
+    error_code = CredentialErrorCode.CREDENTIAL_TOKEN_REJECTED_UPSTREAM.value
+
+    def __init__(self, provider: str = "", repo_key: str = "", endpoint: str = "",
+                 upstream: str = ""):
+        self.provider = str(provider or "")
+        self.repo_key = str(repo_key or "")
+        self.endpoint = _strip_query(endpoint)
+        self.status_code = 401
+        self.upstream = str(upstream or "")
+        self.message = CREDENTIAL_ERROR_MESSAGES[self.error_code]
+        super().__init__(self._render())
+
+    def _render(self) -> str:
+        _who = self.provider or "upstream"
+        _at = f" {self.endpoint}" if self.endpoint else ""
+        return f"{_who} API{_at} failed (401): {self.upstream or 'Bad credentials'}"
+
+    def detail(self) -> dict:
+        """HTTPException.detail：稳定错误码 + 仓库名 + 端点 + 可行动文案。"""
+        out = credential_error_detail(
+            self.error_code, self.provider,
+            repo_key=self.repo_key, endpoint=self.endpoint)
+        if self.repo_key:
+            out["repo_key"] = self.repo_key
+        if self.endpoint:
+            out["endpoint"] = self.endpoint
+        return out
+
+
+def as_repo_credential_error(exc: Exception, provider: str = "",
+                             repo_key: str = "", endpoint: str = "",
+                             ) -> "RepoCredentialRejectedError | None":
+    """上游异常 → 仓库凭据失效错误；非 401 返回 None（调用方原样抛出）。
+
+    判据是**状态码**而非平台：任何平台的上游 401 都说明「凭据在但被拒」，
+    与「会话 token 失效」是两种凭据，不能共用一句排障建议。
+    """
+    if isinstance(exc, RepoCredentialRejectedError):
+        return exc
+    if _upstream_status_of(exc) != 401:
+        return None
+    return RepoCredentialRejectedError(
+        provider=provider,
+        repo_key=repo_key,
+        endpoint=endpoint or _upstream_endpoint_of(exc),
+        upstream=str(getattr(exc, "message", "") or exc),
+    )
+
+
+def credential_error_detail(error_code: str, provider_name: str = "",
+                            repo_key: str = "", endpoint: str = "") -> dict:
     """构造 HTTPException.detail dict：code + error_code + 可行动 message。
 
-    provider_name 仅用于拼接上下文前缀；不泄露任何 token/密文内容。
+    provider_name / repo_key / endpoint 仅用于拼接上下文前言，不泄露任何
+    token/密文内容（endpoint 一律剥 query）。后两个参数缺省空串 = 旧调用零改动。
     """
     message = CREDENTIAL_ERROR_MESSAGES.get(error_code, f"凭据读取失败（{error_code}）")
     prefix = f"{provider_name}: " if provider_name else ""
+    _ctx: list[str] = []
+    _repo = repo_key_label(repo_key)
+    if _repo:
+        _ctx.append(f"仓库 {_repo}")
+    if endpoint:
+        _ctx.append(f"端点 {_strip_query(endpoint)}")
+    suffix = f"（{'，'.join(_ctx)}）" if _ctx else ""
     return {
         "code": CREDENTIAL_ERROR_HTTP_STATUS.get(error_code, 400),
         "error_code": error_code,
-        "message": f"{prefix}{message}",
+        "message": f"{prefix}{message}{suffix}",
     }
 
 
@@ -131,6 +249,9 @@ __all__ = [
     "CredentialErrorCode",
     "CREDENTIAL_ERROR_MESSAGES",
     "CREDENTIAL_ERROR_HTTP_STATUS",
+    "RepoCredentialRejectedError",
+    "as_repo_credential_error",
+    "repo_key_label",
     "credential_error_detail",
     "credential_error_code_for",
     "credential_error_detail_for",
