@@ -244,3 +244,8 @@ def test_custom_org_bundle_grant_resolves_by_scope_org(svc):
     res = svc.decide({"subject": "grape:2", "capability": "repo.code.read",
                       "scope": "org:acme/repo:A", "credential": _cred()})
     assert res["allow"] is True
+def test_last_owner_cannot_be_revoked(svc):
+    svc.grant("grape:1", "org-owner", "org:acme")
+    import pytest
+    with pytest.raises(ValueError):
+        svc.revoke("grape:1", "org-owner", "org:acme")

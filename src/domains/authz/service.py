@@ -434,6 +434,15 @@ def revoke(subject_ref: str, bundle_code: str, scope_ref: str, *, org_id: str = 
     ).fetchone()
     if not cur:
         return {"revoked": 0}
+    if bundle.get("code") == "org-owner" and "/repo:" not in scope_ref:
+        row = c.execute(
+            "SELECT COUNT(*) AS n FROM grape_t_auth_binding b"
+            " JOIN grape_t_auth_bundle u ON u.id=b.bundle_id"
+            " WHERE b.scope_ref=? AND b.status='active' AND u.code='org-owner'",
+            (scope_ref,),
+        ).fetchone()
+        if int((dict(row).get("n") if row else 0) or 0) <= 1:
+            raise ValueError("LAST_OWNER_PROTECTED")
     t = now()
     c.execute(
         "UPDATE grape_t_auth_binding SET status='revoked', revoked_at=?, valid_until=?, active_flag=NULL"
@@ -1044,9 +1053,7 @@ def seed_min() -> None:
     for code, actions, exclude in (
         ("repo-viewer", ["repo.*.read"], []),
         ("repo-admin", ["repo.*"], []),
-        ("repo-reporter", ["repo.*.read", "repo.issue.create", "repo.comment.create"], []),
         ("repo-writer", ["repo.code.*", "repo.issue.*"], ["*.delete"]),
-        ("repo-maintainer", ["repo.*"], ["*.delete"]),
         ("repo-owner", ["repo.*"], []),
         ("org-member", ["org.member.read"], []),
         ("org-admin", ["org.member.*", "org.role.grant", "org.settings.write", "org.repo.create"], []),
