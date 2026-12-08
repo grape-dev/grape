@@ -2575,10 +2575,12 @@ def set_repo_requires_workflow_write(repo_key: str, required: "bool | None") -> 
 
 
 # 换券端点传入的「实际推送凭据档位」→ 能力位读取口径。
-# 档位值来自 routes/repos._repo_platform_token 的 source（bot / owner_user /
-# session_user / criteria_user / 空）。三种用户档都读「用户凭据级」能力位，
-# 因为最终推向远端的都是那一枚用户令牌。
-_USER_CREDENTIAL_SOURCES = ("owner_user", "session_user")
+# 档位值来自 routes/repos._repo_platform_token 的 source：实际回传的是粗档位
+# ``bot`` / ``user``（见该函数 ``_tok_from = _tok_from or "user"``），另有细档位
+# ``owner_user`` / ``session_user`` / ``pat`` / ``criteria_user`` 来自历史调用面。
+# 所有用户档都读「用户凭据级」能力位（最终推向远端的都是那一枚用户令牌）——
+# 漏掉 ``user`` 会让 GitHub 用户 PAT 档在声明必需时恒判未知并被 424 误拦（#6174 复审）。
+_USER_CREDENTIAL_SOURCES = ("owner_user", "session_user", "user")
 
 
 def workflows_capability_for_credential(repo_key: str, provider: str,
@@ -2615,7 +2617,7 @@ def workflows_capability_for_credential(repo_key: str, provider: str,
         return {"capability": credential_workflows_write(user_id, p),
                 "source": "pat",
                 "capability_key": WORKFLOW_CAPABILITY_KEY}
-    # criteria_user（用户 PAT 通道）/ 空档 / 其他：无已落库能力位可读 → 未知
+    # criteria_user（受控判据仓用户 PAT 通道）/ 空档 / 其他：无已落库能力位可读 → 未知
     return {"capability": None, "source": source or "unknown",
             "capability_key": WORKFLOW_CAPABILITY_KEY}
 
