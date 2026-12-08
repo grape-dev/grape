@@ -37,10 +37,12 @@ def upsert_subject(external_ref: str, kind: str = "human", op: str = "upsert") -
 
 def grant(*, subject: str, bundle: str, scope: str,
           exclusions: list[str] | None = None, org_id: str = "",
+          granted_by: str = "system",
           valid_until: float | None = None) -> dict:
     return authz_pep._post("/v1/bindings", {
         "op": "grant", "subject": subject, "bundle": bundle, "scope": scope,
-        "exclusions": exclusions, "org_id": org_id, "valid_until": valid_until,
+        "exclusions": exclusions, "org_id": org_id, "granted_by": granted_by,
+        "valid_until": valid_until,
     })
 
 

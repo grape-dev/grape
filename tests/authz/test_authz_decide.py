@@ -249,3 +249,7 @@ def test_last_owner_cannot_be_revoked(svc):
     import pytest
     with pytest.raises(ValueError):
         svc.revoke("grape:1", "org-owner", "org:acme")
+def test_self_grant_owner_denied(svc):
+    import pytest
+    with pytest.raises(ValueError):
+        svc.grant("grape:1", "org-owner", "org:acme", granted_by="grape:1")

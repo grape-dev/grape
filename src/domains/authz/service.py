@@ -368,6 +368,13 @@ def grant(subject_ref: str, bundle_code: str, scope_ref: str, *,
     bundle = get_bundle(bundle_code, org_id) or get_bundle(bundle_code, "")
     if not bundle:
         raise ValueError(f"UNKNOWN_BUNDLE: {bundle_code}")
+    if bundle.get("code") == "org-owner":
+        _gb = str(granted_by or "")
+        if _gb and _gb != "system":
+            for _k in ("external_ref", "id"):
+                _sid = str(subject.get(_k) or "")
+                if _sid and (_sid == _gb or _sid.endswith(":" + _gb)):
+                    raise ValueError("SELF_ESCALATION_DENIED")
     if scope_ref.startswith("self"):
         raise ValueError("SCOPE_INVALID: self 域不接受绑定")
     domain = scope_domain(scope_ref)

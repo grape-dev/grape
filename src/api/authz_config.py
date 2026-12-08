@@ -1,4 +1,4 @@
-"""BFF · 权限配置面路由（浏览器 → grape → auth）。
+﻿"""BFF · 权限配置面路由（浏览器 → grape → auth）。
 
 边界：
 - 浏览器不直连 auth；本层用登录态 + 服务身份转发；
@@ -45,6 +45,7 @@ class BindingOp(BaseModel):
     exclusions: list[str] | None = None
     valid_until: float | None = None
     org_id: str = ""
+    granted_by: str = "system"
 
 
 class BundleUpsert(BaseModel):
@@ -126,7 +127,7 @@ def api_key_grants(token_id: str, req: KeyGrant, user: dict = Depends(get_curren
                                                        org_id=req.org_id)}
         authz_bff.upsert_role(code, req.org_id, {"capabilities": caps})
         authz_bff.revoke(subject=ref, bundle=code, scope=req.scope, org_id=req.org_id)
-        granted = authz_bff.grant(subject=ref, bundle=code, scope=req.scope, org_id=req.org_id)
+        granted = authz_bff.grant(subject=ref, bundle=code, scope=req.scope, org_id=req.org_id, granted_by=str(user.get("id") or ""))
         return {"revoked": False, "granted": granted, "capabilities": caps}
 
     return _run(run)
@@ -220,7 +221,7 @@ def bindings_op(req: BindingOp, user: dict = Depends(get_current_user_or_api_key
                                     scope=req.scope, org_id=req.org_id)
         return authz_bff.grant(subject=req.subject, bundle=req.bundle, scope=req.scope,
                                exclusions=req.exclusions, org_id=req.org_id,
-                               valid_until=req.valid_until)
+                               granted_by=str(user.get("id") or ""), valid_until=req.valid_until)
 
     return _run(run)
 

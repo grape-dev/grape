@@ -1,4 +1,4 @@
-"""authz 域 · HTTP 路由（第 5 进程 :38085）。
+﻿"""authz 域 · HTTP 路由（第 5 进程 :38085）。
 
 16 个端点：
 - 判定 2：check / check_batch（热路径）
@@ -120,6 +120,7 @@ class BindingOp(BaseModel):
     exclusions: list[str] | None = None
     valid_until: float | None = None
     org_id: str = ""
+    granted_by: str = "system"
 
 
 class OrgDefault(BaseModel):
@@ -254,7 +255,7 @@ def bindings_op(req: BindingOp):
                     "contract_version": CONTRACT_VERSION}
         return {**service.grant(
             req.subject, req.bundle, req.scope,
-            exclusions=req.exclusions, org_id=req.org_id, valid_until=req.valid_until,
+            exclusions=req.exclusions, org_id=req.org_id, granted_by=req.granted_by, valid_until=req.valid_until,
         ), "contract_version": CONTRACT_VERSION}
 
     return _run(run)
