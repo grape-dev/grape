@@ -80,6 +80,22 @@ def api_tokens(user: dict = Depends(get_current_user_or_api_key)):
     return _run(run)
 
 
+@router.get("/repos")
+def repos(org_id: str, user: dict = Depends(get_current_user_or_api_key)):
+    def run():
+        guard_scope(user, "org.member.read", _org(org_id))
+        from src.api.db_setup import db, db_lock
+
+        with db_lock:
+            rows = db.execute(
+                "SELECT DISTINCT repo_name FROM managed_repos WHERE org_id=? ORDER BY repo_name",
+                (org_id,),
+            ).fetchall()
+        return {"items": [{"name": str(r[0])} for r in rows if r and r[0]]}
+
+    return _run(run)
+
+
 @router.post("/subjects/upsert")
 def subject_upsert(req: SubjectUpsert, user: dict = Depends(get_current_user_or_api_key)):
     def run():

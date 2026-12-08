@@ -238,3 +238,9 @@ def test_repo_binding_overrides_default(svc):
                       "scope": "org:acme/repo:A", "credential": _cred()})
     assert res["allow"] is False
     assert res["reason"] == "REPO_BLOCKED"
+def test_custom_org_bundle_grant_resolves_by_scope_org(svc):
+    svc.create_bundle("repo-custom", org_id="acme", selector={"capabilities": ["repo.code.read"]})
+    svc.grant("grape:2", "repo-custom", "org:acme/repo:A")
+    res = svc.decide({"subject": "grape:2", "capability": "repo.code.read",
+                      "scope": "org:acme/repo:A", "credential": _cred()})
+    assert res["allow"] is True

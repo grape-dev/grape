@@ -331,7 +331,9 @@ def grant(subject_ref: str, bundle_code: str, scope_ref: str, *,
     subject = get_subject(subject_ref)
     if not subject:
         raise ValueError(f"UNKNOWN_SUBJECT: {subject_ref}")
-    bundle = get_bundle(bundle_code, org_id)
+    if not org_id and scope_ref.startswith("org:"):
+        org_id = scope_ref.split("/repo:", 1)[0][4:]
+    bundle = get_bundle(bundle_code, org_id) or get_bundle(bundle_code, "")
     if not bundle:
         raise ValueError(f"UNKNOWN_BUNDLE: {bundle_code}")
     if scope_ref.startswith("self"):
@@ -387,7 +389,9 @@ def grant(subject_ref: str, bundle_code: str, scope_ref: str, *,
 
 def revoke(subject_ref: str, bundle_code: str, scope_ref: str, *, org_id: str = "") -> dict:
     subject = get_subject(subject_ref)
-    bundle = get_bundle(bundle_code, org_id)
+    if not org_id and scope_ref.startswith("org:"):
+        org_id = scope_ref.split("/repo:", 1)[0][4:]
+    bundle = get_bundle(bundle_code, org_id) or get_bundle(bundle_code, "")
     if not subject or not bundle:
         return {"revoked": 0}
     c = db.conn()
