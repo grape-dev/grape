@@ -36,8 +36,52 @@ REQUIRED_A2A_FIELDS = (
     REQUIRED_CONTEXT,
 )
 
+# A13 观测接入（架构守护终审 2026-12-08）：入口校验缺字段计数。
+# 注册失败降级 None 不阻断校验路径；重导入经 registry 锚点复用同一实例（模式对齐
+# a2a_sha_authority.py / stale_uid.py 的 _obs_counter，避免 DuplicateTimeseries）。
+_A2A_ENTRY_VALIDATION_ANCHOR = "_grape_runtime_a2a_entry_validation_total"
+
+
+def _obs_counter(anchor: str, name: str, doc: str, labels=None):
+    from src.domains.insight import public as _obs_public
+    _reg = _obs_public.prometheus_registry()
+    _existing = getattr(_reg, anchor, None)
+    if _existing is not None:
+        return _existing
+    from prometheus_client import Counter
+    _counter = Counter(name, doc, labels or [], registry=_reg)
+    try:
+        setattr(_reg, anchor, _counter)
+    except Exception:  # noqa: BLE001
+        pass
+    return _counter
+
+
+_a2a_entry_validation_total = None
+try:  # pragma: no cover - 主控环境必有 prometheus_client，降级分支难在单测覆盖
+    _a2a_entry_validation_total = _obs_counter(
+        _A2A_ENTRY_VALIDATION_ANCHOR,
+        "grape_runtime_a2a_entry_validation_total",
+        "a2a entry validation missing required fields by field (issue #6003)",
+        ["field"])
+except Exception as _e:  # noqa: BLE001
+    _a2a_entry_validation_total = None
+    from src.kernel.config import log as _cfg_log
+    _cfg_log.warning(f"a2a entry validation counter unavailable: "
+                     f"{type(_e).__name__}: {_e}")
+
+
+def _metrics_validation_inc(field: str) -> None:
+    """埋点失败不改变校验判定（Metrics 不可用 = 降级观测）。"""
+    if _a2a_entry_validation_total is not None:
+        try:
+            _a2a_entry_validation_total.labels(field=field).inc()
+        except Exception:  # noqa: BLE001
+            pass
+
 
 def _missing(field: str, reason: str) -> dict:
+    _metrics_validation_inc(field)
     return {"field": field, "reason": reason}
 
 

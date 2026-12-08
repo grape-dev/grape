@@ -11720,6 +11720,12 @@ def _check_stale_queued_tasks():
                                 if _release_stuck_binding_to_global(
                                         c, tid, _bind_streak, _bind_thr, _engine_ids,
                                         _scene_id, task_tag or "", _bind_bucket):
+                                    try:
+                                        from src.domains.runtime.engine.binding_health import (
+                                            metrics_binding_inc as _mbi5512)
+                                        _mbi5512("degraded")
+                                    except Exception:  # noqa: BLE001 - 埋点失败不阻断降级
+                                        pass
                                     continue
                     except Exception as _bs5512:
                         log.warning(f"_check_stale_queued_tasks: binding-never-claim check "
@@ -11797,6 +11803,12 @@ def _check_stale_queued_tasks():
                                                 f"_check_stale_queued_tasks: scene={_scene_id} "
                                                 f"agent={task_tag} {_streak} consecutive unclaimed -> "
                                                 f"degrade task {tid} to global pool (Issue #5512)")
+                                            try:
+                                                from src.domains.runtime.engine.binding_health import (
+                                                    metrics_binding_inc as _mbi5512)
+                                                _mbi5512("degraded")
+                                            except Exception:  # noqa: BLE001 - 埋点失败不阻断降级
+                                                pass
                                             continue
                                 except Exception as _dg5512:
                                     log.warning(f"_check_stale_queued_tasks: degrade check failed "

@@ -49,6 +49,47 @@ _sweep_state: dict = {}
 _sweep_lock = threading.Lock()
 _sweep_last_at = 0.0
 
+# A13 观测接入（架构守护终审 2026-12-08）：绑定健康 unbound/degraded/fast-fail 三计数。
+# 注册失败降级 None 不阻断判定路径；重导入经 registry 锚点复用同一实例（模式对齐
+# a2a_sha_authority.py / stale_uid.py 的 _obs_counter，避免 DuplicateTimeseries）。
+_BINDING_HEALTH_ANCHOR = "_grape_runtime_binding_health_total"
+
+
+def _obs_counter(anchor: str, name: str, doc: str, labels=None):
+    from src.domains.insight import public as _obs_public
+    _reg = _obs_public.prometheus_registry()
+    _existing = getattr(_reg, anchor, None)
+    if _existing is not None:
+        return _existing
+    from prometheus_client import Counter
+    _counter = Counter(name, doc, labels or [], registry=_reg)
+    try:
+        setattr(_reg, anchor, _counter)
+    except Exception:  # noqa: BLE001
+        pass
+    return _counter
+
+
+_binding_health_total = None
+try:  # pragma: no cover - 主控环境必有 prometheus_client，降级分支难在单测覆盖
+    _binding_health_total = _obs_counter(
+        _BINDING_HEALTH_ANCHOR,
+        "grape_runtime_binding_health_total",
+        "scene binding health outcomes (issue #5512): unbound/degraded/fast_fail",
+        ["outcome"])
+except Exception as _e:  # noqa: BLE001
+    _binding_health_total = None
+    log.warning(f"binding health counter unavailable: {type(_e).__name__}: {_e}")
+
+
+def metrics_binding_inc(outcome: str) -> None:
+    """埋点失败不改变绑定判定（Metrics 不可用 = 降级观测）。"""
+    if _binding_health_total is not None:
+        try:
+            _binding_health_total.labels(outcome=outcome).inc()
+        except Exception:  # noqa: BLE001
+            pass
+
 
 def _int_env(name: str, default: int, lo: int, hi: int) -> int:
     """健壮解析整数型 env：缺省/非法/越界回落默认值，绝不在导入期抛异常。"""
@@ -106,6 +147,7 @@ def classify_binding(declared_count: int, resolved_count: int) -> str:
     if int(declared_count or 0) <= 0:
         return NO_BINDING
     if int(resolved_count or 0) <= 0:
+        metrics_binding_inc("unbound")
         return UNBOUND
     if int(resolved_count) < int(declared_count):
         return PARTIAL
@@ -181,6 +223,7 @@ def scene_binding_state(scene_id: str, agent_type: str, repo_key: str = "",
 
 def unbound_fast_fail_reason(state: dict, repo_key: str = "") -> str:
     """unbound 状态的统一失败文案（原因码 ``[unbound]``，与 offline/unclaimed 可区分）。"""
+    metrics_binding_inc("fast_fail")
     scene_id = (state or {}).get("scene_id") or ""
     agent_type = (state or {}).get("agent_type") or ""
     uids = (state or {}).get("declared_uids") or []

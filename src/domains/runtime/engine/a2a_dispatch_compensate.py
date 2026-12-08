@@ -21,6 +21,48 @@ from src.kernel.config import log
 COMPENSATION_KEY = "_a2a_dispatch_compensation"
 MAX_COMPENSATION_ATTEMPTS = 1
 
+# A13 观测接入（架构守护终审 2026-12-08）：dispatch 补偿 claimed/applied 两计数。
+# 注册失败降级 None 不阻断补偿路径；重导入经 registry 锚点复用同一实例（模式对齐
+# a2a_sha_authority.py / stale_uid.py 的 _obs_counter，避免 DuplicateTimeseries）。
+_A2A_COMPENSATION_ANCHOR = "_grape_runtime_a2a_dispatch_compensation_total"
+
+
+def _obs_counter(anchor: str, name: str, doc: str, labels=None):
+    from src.domains.insight import public as _obs_public
+    _reg = _obs_public.prometheus_registry()
+    _existing = getattr(_reg, anchor, None)
+    if _existing is not None:
+        return _existing
+    from prometheus_client import Counter
+    _counter = Counter(name, doc, labels or [], registry=_reg)
+    try:
+        setattr(_reg, anchor, _counter)
+    except Exception:  # noqa: BLE001
+        pass
+    return _counter
+
+
+_a2a_compensation_total = None
+try:  # pragma: no cover - 主控环境必有 prometheus_client，降级分支难在单测覆盖
+    _a2a_compensation_total = _obs_counter(
+        _A2A_COMPENSATION_ANCHOR,
+        "grape_runtime_a2a_dispatch_compensation_total",
+        "a2a dispatch compensation outcomes (issue #6003): claimed/applied",
+        ["outcome"])
+except Exception as _e:  # noqa: BLE001
+    _a2a_compensation_total = None
+    log.warning(f"a2a dispatch compensation counter unavailable: "
+                f"{type(_e).__name__}: {_e}")
+
+
+def _metrics_compensation_inc(outcome: str) -> None:
+    """埋点失败不改变补偿判定（Metrics 不可用 = 降级观测）。"""
+    if _a2a_compensation_total is not None:
+        try:
+            _a2a_compensation_total.labels(outcome=outcome).inc()
+        except Exception:  # noqa: BLE001
+            pass
+
 
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
@@ -97,6 +139,7 @@ def claim_dispatch_compensation(seq: int, idempotency_key: str = "") -> dict | N
         c.execute("UPDATE events SET payload=? WHERE seq=?",
                   (json.dumps(payload, ensure_ascii=False), _seq))
         db.commit()
+        _metrics_compensation_inc("claimed")
         log.info(f"A2A #6003: claimed dispatch compensation seq={_seq} "
                  f"idem={marker['idempotency_key'] or '-'}")
         return dict(marker)
@@ -113,7 +156,10 @@ def record_compensation_outcome(seq: int, outcome: str, *,
         patch["dispatch_status"] = str(status)
     if error:
         patch["error"] = str(error)[:500]
-    return _update_marker(seq, patch)
+    _updated = _update_marker(seq, patch)
+    if str(outcome or "").strip() == "dispatched":
+        _metrics_compensation_inc("applied")
+    return _updated
 
 
 def compensation_marker(seq: int) -> dict:
