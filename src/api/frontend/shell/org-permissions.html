@@ -12,10 +12,13 @@
   header h1{font-size:18px;margin:0}
   header .sub{color:var(--muted);font-size:12px}
   main{max-width:1200px;margin:0 auto;padding:18px 24px}
+  .tabs{display:flex;gap:8px;margin-bottom:14px;flex-wrap:wrap}
+  .tabs button{background:var(--panel);color:var(--muted);border:1px solid var(--line);border-radius:8px;padding:7px 14px;cursor:pointer}
+  .tabs button.on{color:var(--text);border-color:var(--cy)}
   .card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:14px 16px;margin-bottom:14px}
   .card h2{font-size:14px;margin:0 0 10px}
   .row{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px}
-  select,input{background:#0d1730;border:1px solid var(--line);color:var(--text);border-radius:8px;padding:7px 10px;font-size:13px;min-width:170px}
+  select,input{background:#0d1730;border:1px solid var(--line);color:var(--text);border-radius:8px;padding:7px 10px;font-size:13px;min-width:160px}
   button{background:#164e63;border:1px solid var(--cy);color:#e0f2fe;border-radius:8px;padding:7px 13px;cursor:pointer;font-size:13px}
   button.ghost{background:#1a2338;border-color:var(--line);color:var(--muted)}
   button.danger{background:#3b1620;border-color:#7f1d2d;color:#fecdd3}
@@ -24,22 +27,22 @@
   th{color:var(--muted);font-weight:600}
   code{color:var(--cy);font-size:12px}
   .hint{color:var(--muted);font-size:12px}
-  .ok{color:var(--gr)} .no{color:var(--ro)} .warn{color:var(--am)}
+  .ok{color:var(--gr)} .no{color:var(--ro)}
   .tag{display:inline-block;border:1px solid var(--line);border-radius:999px;padding:1px 8px;font-size:12px;color:var(--muted);margin:1px 2px}
   .hide{display:none}
+  .caps{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:4px;max-height:340px;overflow:auto;border:1px solid var(--line);border-radius:8px;padding:8px}
+  .caps label{font-size:13px;color:#cbd5e1;display:flex;gap:6px;align-items:flex-start;padding:2px 0}
+  .caps small{color:var(--muted);font-size:11px}
   pre{white-space:pre-wrap;background:#0a1327;border:1px solid var(--line);border-radius:8px;padding:8px;font-size:12px;color:#cbd5e1}
 </style>
 </head>
 <body>
 <header>
   <h1>组织权限</h1>
-  <div class="sub">成员 × 包（角色）× 作用域 · 授予 / 撤销 / 生效验证</div>
+  <div class="sub">成员授权 · 角色与权限（勾选权限点）· API Key 授权</div>
 </header>
 <main>
-  <div id="needLogin" class="card hide">
-    <h2>未登录</h2>
-    <p class="hint">请先在 grape 登录，再从工作台打开本页。</p>
-  </div>
+  <div id="needLogin" class="card hide"><h2>未登录</h2><p class="hint">请先在 grape 登录后打开本页。</p></div>
 
   <div class="card">
     <h2>组织</h2>
@@ -50,87 +53,131 @@
     </div>
   </div>
 
-  <div class="card">
-    <h2>成员与当前角色</h2>
-    <table>
-      <thead><tr><th>成员</th><th>组织角色</th><th>已授包</th><th>操作</th></tr></thead>
-      <tbody id="membersBody"><tr><td colspan="4" class="hint">加载中…</td></tr></tbody>
-    </table>
+  <div class="tabs" id="tabs">
+    <button data-tab="members" class="on">成员授权</button>
+    <button data-tab="roles">角色与权限</button>
+    <button data-tab="apikey">API Key</button>
   </div>
 
-  <div class="card">
-    <h2>授包</h2>
-    <div class="row">
-      <select id="grantMember"></select>
-      <select id="grantBundle"></select>
-      <input id="grantScope" placeholder="作用域：org:&lt;组织id&gt; 或 org:&lt;id&gt;/repo:&lt;仓库&gt;">
-      <button id="grantBtn">授予</button>
+  <section id="tab-members">
+    <div class="card">
+      <h2>成员与当前授权</h2>
+      <table><thead><tr><th>成员</th><th>组织角色</th><th>已授包</th><th>操作</th></tr></thead>
+        <tbody id="membersBody"><tr><td colspan="4" class="hint">加载中…</td></tr></tbody></table>
     </div>
-    <div class="hint">包只能引用已有能力；系统包只读，自定义包由组织维护。</div>
-  </div>
+    <div class="card">
+      <h2>授包 / 撤销</h2>
+      <div class="row">
+        <select id="grantMember"></select>
+        <select id="grantBundle"></select>
+        <input id="grantScope" placeholder="org:<id> 或 org:<id>/repo:<name>">
+        <button id="grantBtn">授予</button>
+      </div>
+      <div class="hint">授包后立即生效；撤销后回落到默认档（组织成员只读）。</div>
+    </div>
+    <div class="card">
+      <h2>生效验证</h2>
+      <div class="row">
+        <select id="verifyMember"></select>
+        <select id="verifyCap"></select>
+        <input id="verifyScope" placeholder="作用域">
+        <button id="verifyBtn">验证</button>
+      </div>
+      <div id="verifyResult" class="hint">—</div>
+    </div>
+  </section>
 
-  <div class="card">
-    <h2>生效验证</h2>
-    <div class="row">
-      <select id="verifyMember"></select>
-      <select id="verifyCap"></select>
-      <input id="verifyScope" placeholder="作用域">
-      <button id="verifyBtn">验证</button>
+  <section id="tab-roles" class="hide">
+    <div class="card">
+      <h2>权限点选择（创建/更新自定义角色）</h2>
+      <div class="row">
+        <select id="roleDomain">
+          <option value="org">组织权限点</option>
+          <option value="repo">资源权限点</option>
+        </select>
+        <input id="roleCode" placeholder="角色编码，如 frontend-reader">
+        <button id="saveRoleBtn">保存角色</button>
+        <button class="ghost" id="clearRoleBtn">清空勾选</button>
+      </div>
+      <div class="caps" id="capList"></div>
+      <div class="hint">系统包只读，不能改；自定义包只能引用已有权限点。资源权限点需绑定到资源作用域。</div>
     </div>
-    <div id="verifyResult" class="hint">—</div>
-  </div>
+    <div class="card">
+      <h2>已有角色</h2>
+      <table><thead><tr><th>角色</th><th>类型</th><th>版本</th><th>操作</th></tr></thead>
+        <tbody id="rolesBody"><tr><td colspan="4" class="hint">加载中…</td></tr></tbody></table>
+    </div>
+  </section>
+
+  <section id="tab-apikey" class="hide">
+    <div class="card">
+      <h2>API Key 授权（service 主体，不吃默认档）</h2>
+      <div class="row">
+        <select id="tokenSel"></select>
+        <select id="keyBundle"></select>
+        <input id="keyScope" placeholder="org:<id> 或 org:<id>/repo:<name>">
+        <button id="keyGrantBtn">授权</button>
+      </div>
+      <div class="hint">API Key 在 auth 中映射为主体 <code>key:&lt;token_id&gt;</code>，kind=service；必须显式绑定，默认档对它无效。</div>
+    </div>
+    <div class="card">
+      <h2>API Key 生效验证</h2>
+      <div class="row">
+        <select id="keyCap"></select>
+        <input id="keyVerifyScope" placeholder="作用域">
+        <button id="keyVerifyBtn">验证</button>
+      </div>
+      <div id="keyResult" class="hint">—</div>
+    </div>
+  </section>
 
   <div id="errBox" class="card hide"><h2>错误</h2><pre id="errText"></pre></div>
 </main>
-
 <script>
 (function () {
   var token = '';
   try { token = localStorage.getItem('token') || ''; } catch (e) {}
-  if (!token) {
-    document.getElementById('needLogin').classList.remove('hide');
-    return;
-  }
+  if (!token) { document.getElementById('needLogin').classList.remove('hide'); return; }
 
-  var orgId = '';
-  var members = [];
-  var roles = [];
-  var bindings = [];
-  var caps = [];
+  var orgId = '', members = [], roles = [], bindings = [], caps = [], tokens = [];
 
   function esc(s) { return String(s == null ? '' : s).replace(/[&<>"]/g, function (c) { return ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'})[c]; }); }
-  function showErr(e) {
-    var box = document.getElementById('errBox');
-    document.getElementById('errText').textContent = String((e && (e.error_code || e.message)) || e || 'UNKNOWN');
-    box.classList.remove('hide');
-  }
+  function showErr(e) { document.getElementById('errText').textContent = String((e && (e.error_code || e.message)) || e); document.getElementById('errBox').classList.remove('hide'); }
   function clearErr() { document.getElementById('errBox').classList.add('hide'); }
 
   function api(path, opts) {
-    opts = opts || {};
-    opts.headers = opts.headers || {};
+    opts = opts || {}; opts.headers = opts.headers || {};
     opts.headers['Authorization'] = 'Bearer ' + token;
     if (opts.body) opts.headers['Content-Type'] = 'application/json';
     return fetch(path, opts).then(function (r) {
       return r.text().then(function (t) {
         var d; try { d = JSON.parse(t); } catch (e) { d = { raw: t }; }
-        if (!r.ok) { throw (d.error_code || (d.detail && d.detail.error_code)) ? d : new Error(r.status + ' ' + t.slice(0, 120)); }
+        if (!r.ok) { throw (d.error_code || (d.detail && d.detail.error_code)) ? d : new Error(r.status + ' ' + t.slice(0, 140)); }
         return d;
       });
     });
   }
 
   function subjectOf(uid) { return 'grape:' + uid; }
-  function grantsOf(uid) {
-    return bindings.filter(function (b) { return b.subject_ref === subjectOf(uid) && b.status === 'active'; });
+  function grantsOf(ref) {
+    return bindings.filter(function (b) { return b.subject_ref === ref && b.status === 'active'; });
   }
-
   function fillSelect(sel, items, valueFn, labelFn) {
     sel.innerHTML = '';
     items.forEach(function (it) {
       var o = document.createElement('option');
-      o.value = valueFn(it); o.textContent = labelFn(it);
-      sel.appendChild(o);
+      o.value = valueFn(it); o.textContent = labelFn(it); sel.appendChild(o);
+    });
+  }
+  function scopeKind(scope) { return scope.indexOf('/repo:') >= 0 ? 'repo' : 'org'; }
+  function filterBundles(scope) {
+    var kind = scopeKind(scope);
+    return roles.filter(function (r) {
+      if (r.is_system) {
+        if (kind === 'org') return r.code.indexOf('repo-') !== 0 && r.code.indexOf('platform') !== 0;
+        return r.code.indexOf('org-') !== 0 && r.code.indexOf('platform') !== 0;
+      }
+      return true;
     });
   }
 
@@ -138,24 +185,24 @@
     var body = document.getElementById('membersBody');
     if (!members.length) { body.innerHTML = '<tr><td colspan="4" class="hint">无成员</td></tr>'; return; }
     body.innerHTML = members.map(function (m) {
-      var gs = grantsOf(m.user_id);
+      var gs = grantsOf(subjectOf(m.user_id));
       var tags = gs.map(function (g) {
-        return '<span class="tag">' + esc(g.bundle_code) + ' @ ' + esc(g.scope_ref) + ' ' +
-          '<button class="danger" style="padding:0 6px" data-subject="' + esc(g.subject_ref) +
+        return '<span class="tag">' + esc(g.bundle_code) + ' @ ' + esc(g.scope_ref) +
+          ' <button class="danger" style="padding:0 6px" data-subject="' + esc(g.subject_ref) +
           '" data-bundle="' + esc(g.bundle_code) + '" data-scope="' + esc(g.scope_ref) + '">撤</button></span>';
       }).join(' ') || '<span class="hint">—</span>';
       return '<tr><td>' + esc(m.username || m.user_id) + '<div class="hint"><code>' + esc(m.user_id) + '</code></div></td>' +
         '<td>' + esc(m.role) + '</td><td>' + tags + '</td>' +
         '<td><button class="ghost" data-pick="' + esc(m.user_id) + '">选为授予对象</button></td></tr>';
     }).join('');
-    Array.prototype.forEach.call(body.querySelectorAll('button[data-pick]'), function (btn) {
-      btn.onclick = function () { document.getElementById('grantMember').value = btn.dataset.pick; };
+    Array.prototype.forEach.call(body.querySelectorAll('button[data-pick]'), function (b) {
+      b.onclick = function () { document.getElementById('grantMember').value = b.dataset.pick; };
     });
-    Array.prototype.forEach.call(body.querySelectorAll('button[data-subject]'), function (btn) {
-      btn.onclick = function () {
+    Array.prototype.forEach.call(body.querySelectorAll('button[data-subject]'), function (b) {
+      b.onclick = function () {
         clearErr();
         api('/api/authz/bindings', { method: 'POST', body: JSON.stringify({
-          op: 'revoke', subject: btn.dataset.subject, bundle: btn.dataset.bundle, scope: btn.dataset.scope,
+          op: 'revoke', subject: b.dataset.subject, bundle: b.dataset.bundle, scope: b.dataset.scope,
         }) }).then(loadOrg).catch(showErr);
       };
     });
@@ -164,8 +211,54 @@
   function renderGrantSelectors() {
     fillSelect(document.getElementById('grantMember'), members, function (m) { return m.user_id; },
       function (m) { return (m.username || m.user_id) + '（' + m.role + '）'; });
-    fillSelect(document.getElementById('grantBundle'), roles, function (r) { return r.code; },
-      function (r) { return (r.name_zh || r.code) + (r.is_system ? '（系统）' : ''); });
+    fillSelect(document.getElementById('grantBundle'), filterBundles(document.getElementById('grantScope').value || 'org:' + orgId),
+      function (r) { return r.code; }, function (r) { return (r.name_zh || r.code) + (r.is_system ? '（系统）' : '（自定义）'); });
+    fillSelect(document.getElementById('verifyMember'), members, function (m) { return m.user_id; },
+      function (m) { return m.username || m.user_id; });
+    fillSelect(document.getElementById('verifyCap'), caps, function (c) { return c.code; },
+      function (c) { return (c.name_zh || c.code) + '（' + c.code + '）'; });
+    fillSelect(document.getElementById('keyBundle'), roles, function (r) { return r.code; },
+      function (r) { return (r.name_zh || r.code) + (r.is_system ? '（系统）' : '（自定义）'); });
+    fillSelect(document.getElementById('keyCap'), caps, function (c) { return c.code; },
+      function (c) { return (c.name_zh || c.code) + '（' + c.code + '）'; });
+  }
+
+  function renderRoles() {
+    var body = document.getElementById('rolesBody');
+    body.innerHTML = roles.map(function (r) {
+      return '<tr><td>' + esc(r.name_zh || r.code) + '<div class="hint"><code>' + esc(r.code) + '</code></div></td>' +
+        '<td>' + (r.is_system ? '系统（只读）' : '自定义') + '</td><td>v' + esc(r.version) + '</td>' +
+        '<td>' + (r.is_system ? '—' : '<button class="danger" data-del="' + esc(r.code) + '">删除</button>') + '</td></tr>';
+    }).join('');
+    Array.prototype.forEach.call(body.querySelectorAll('button[data-del]'), function (b) {
+      b.onclick = function () {
+        if (!confirm('确认删除角色 ' + b.dataset.del + ' ?')) return;
+        clearErr();
+        api('/api/authz/roles/' + encodeURIComponent(b.dataset.del), { method: 'DELETE' })
+          .then(loadOrg).catch(showErr);
+      };
+    });
+  }
+
+  function renderCaps() {
+    var domain = document.getElementById('roleDomain').value;
+    var list = document.getElementById('capList');
+    var items = caps.filter(function (c) { return c.domain === domain; });
+    list.innerHTML = items.map(function (c) {
+      return '<label><input type="checkbox" value="' + esc(c.code) + '"> <span>' + esc(c.name_zh || c.code) +
+        ' <small><code>' + esc(c.code) + '</code>' + (Number(c.mutating) ? ' · 写' : ' · 读') + '</small></span></label>';
+    }).join('') || '<span class="hint">该域没有权限点</span>';
+  }
+
+  function loadTokens() {
+    return api('/api/authz/api-tokens').then(function (r) {
+      tokens = r.items || [];
+      fillSelect(document.getElementById('tokenSel'), tokens, function (t) { return t.id; },
+        function (t) { return '#' + t.id + ' ' + (t.name || 'API Token'); });
+      if (!tokens.length) {
+        document.getElementById('tokenSel').innerHTML = '<option value="">（当前用户没有可用 API Token）</option>';
+      }
+    });
   }
 
   function loadOrg() {
@@ -173,42 +266,43 @@
     orgId = document.getElementById('orgSel').value;
     if (!orgId) return;
     document.getElementById('orgHint').textContent = 'org: ' + orgId;
-    var scope = 'org:' + orgId;
-    document.getElementById('grantScope').value = scope;
-    document.getElementById('verifyScope').value = scope;
+    document.getElementById('grantScope').value = 'org:' + orgId;
+    document.getElementById('verifyScope').value = 'org:' + orgId;
+    document.getElementById('keyScope').value = 'org:' + orgId;
+    document.getElementById('keyVerifyScope').value = 'org:' + orgId;
     document.getElementById('membersBody').innerHTML = '<tr><td colspan="4" class="hint">加载中…</td></tr>';
 
     Promise.all([
       api('/api/authz/members?org_id=' + encodeURIComponent(orgId)),
       api('/api/authz/roles?org_id=' + encodeURIComponent(orgId)),
       api('/api/authz/capabilities'),
+      loadTokens(),
     ]).then(function (res) {
       members = res[0].items || [];
       roles = res[1].items || [];
       caps = res[2].items || [];
       return Promise.all(members.map(function (m) {
-        return api('/api/authz/bindings?subject_ref=' + encodeURIComponent('grape:' + m.user_id))
+        return api('/api/authz/bindings?subject_ref=' + encodeURIComponent(subjectOf(m.user_id)))
           .then(function (r) { return r.items || []; });
       }));
     }).then(function (lists) {
       bindings = Array.prototype.concat.apply([], lists);
-      renderMembers();
-      renderGrantSelectors();
-      fillSelect(document.getElementById('verifyMember'), members, function (m) { return m.user_id; },
-        function (m) { return m.username || m.user_id; });
-      fillSelect(document.getElementById('verifyCap'), caps, function (c) { return c.code; },
-        function (c) { return (c.name_zh || c.code) + '（' + c.code + '）'; });
+      renderMembers(); renderGrantSelectors(); renderRoles(); renderCaps();
     }).catch(showErr);
   }
 
   api('/api/orgs').then(function (res) {
-    var orgs = res.orgs || res.items || res || [];
+    var orgs = res.orgs || res.items || (Array.isArray(res) ? res : []);
     fillSelect(document.getElementById('orgSel'), orgs, function (o) { return o.id; },
       function (o) { return (o.name || o.slug || o.id) + (o.is_personal ? '（个人）' : ''); });
     loadOrg();
   }).catch(showErr);
 
   document.getElementById('reloadBtn').onclick = loadOrg;
+  document.getElementById('roleDomain').onchange = renderCaps;
+  document.getElementById('clearRoleBtn').onclick = function () {
+    Array.prototype.forEach.call(document.querySelectorAll('#capList input[type=checkbox]'), function (c) { c.checked = false; });
+  };
 
   document.getElementById('grantBtn').onclick = function () {
     clearErr();
@@ -230,12 +324,61 @@
     api('/api/authz/effective?subject=' + encodeURIComponent(subjectOf(uid)) +
         '&capability=' + encodeURIComponent(cap) + '&scope=' + encodeURIComponent(scope))
       .then(function (r) {
-        var el = document.getElementById('verifyResult');
-        el.innerHTML = (r.allow ? '<span class="ok">允许</span>' : '<span class="no">拒绝</span>') +
-          ' · ' + esc(r.reason_zh || r.reason || '') +
-          '<div class="hint">命中：' + esc(r.matched || '—') + '</div>';
+        document.getElementById('verifyResult').innerHTML = (r.allow ? '<span class="ok">允许</span>' : '<span class="no">拒绝</span>') +
+          ' · ' + esc(r.reason_zh || r.reason || '') + '<div class="hint">命中：' + esc(r.matched || '—') + '</div>';
       }).catch(showErr);
   };
+
+  document.getElementById('saveRoleBtn').onclick = function () {
+    clearErr();
+    var code = document.getElementById('roleCode').value.trim();
+    var picked = Array.prototype.slice.call(document.querySelectorAll('#capList input:checked')).map(function (c) { return c.value; });
+    if (!code || !picked.length) { showErr(new Error('请填写角色编码并至少勾选一个权限点')); return; }
+    api('/api/authz/roles/' + encodeURIComponent(code), { method: 'PUT', body: JSON.stringify({
+      code: code, org_id: orgId, selector: { capabilities: picked },
+    }) }).then(loadOrg).catch(showErr);
+  };
+
+  document.getElementById('keyGrantBtn').onclick = function () {
+    clearErr();
+    var tid = document.getElementById('tokenSel').value;
+    var bundle = document.getElementById('keyBundle').value;
+    var scope = document.getElementById('keyScope').value.trim();
+    if (!tid || !bundle || !scope) { showErr(new Error('请选择 API Key / 包并填写作用域')); return; }
+    var ref = 'key:' + tid;
+    api('/api/authz/subjects/upsert', { method: 'POST', body: JSON.stringify({
+      external_ref: ref, kind: 'service', org_id: orgId,
+    }) }).then(function () {
+      return api('/api/authz/bindings', { method: 'POST', body: JSON.stringify({
+        op: 'grant', subject: ref, bundle: bundle, scope: scope,
+      }) });
+    }).then(loadOrg).catch(showErr);
+  };
+
+  document.getElementById('keyVerifyBtn').onclick = function () {
+    clearErr();
+    var tid = document.getElementById('tokenSel').value;
+    var cap = document.getElementById('keyCap').value;
+    var scope = document.getElementById('keyVerifyScope').value.trim();
+    if (!tid || !cap || !scope) { showErr(new Error('请选择 API Key / 能力并填写作用域')); return; }
+    api('/api/authz/effective?subject=' + encodeURIComponent('key:' + tid) +
+        '&capability=' + encodeURIComponent(cap) + '&scope=' + encodeURIComponent(scope) +
+        '&credential_kind=key')
+      .then(function (r) {
+        document.getElementById('keyResult').innerHTML = (r.allow ? '<span class="ok">允许</span>' : '<span class="no">拒绝</span>') +
+          ' · ' + esc(r.reason_zh || r.reason || '') + '<div class="hint">命中：' + esc(r.matched || '—') + '</div>';
+      }).catch(showErr);
+  };
+
+  Array.prototype.forEach.call(document.querySelectorAll('#tabs button'), function (btn) {
+    btn.onclick = function () {
+      Array.prototype.forEach.call(document.querySelectorAll('#tabs button'), function (b) { b.classList.remove('on'); });
+      btn.classList.add('on');
+      ['members', 'roles', 'apikey'].forEach(function (t) {
+        document.getElementById('tab-' + t).classList.toggle('hide', t !== btn.dataset.tab);
+      });
+    };
+  });
 })();
 </script>
 </body>
