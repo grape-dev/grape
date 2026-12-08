@@ -211,9 +211,9 @@ async function main() {
     assert.ok(guard > 0, '症状入口且无 currentRepo 应有 ensure 分支');
     const ensure = body.indexOf('ensureCurrentRepo()', guard);
     assert.ok(ensure > guard, '分支内应调用 ensureCurrentRepo()');
-    const nav = body.indexOf('nav(view, param)', ensure);
-    assert.ok(nav > ensure, 'ensureCurrentRepo 必须先于 nav(view, param)');
-    const catchIdx = body.indexOf('.catch(function () { nav(view, param); });', nav);
+    const nav = body.indexOf('nav(view, param', ensure);
+    assert.ok(nav > ensure, 'ensureCurrentRepo 必须先于 nav(view, param[, opts])');
+    const catchIdx = body.indexOf('.catch(function () { nav(view, param', nav);
     assert.ok(catchIdx > nav, 'ensure 失败时仍应 nav，避免卡在 loading 占位');
   });
 
