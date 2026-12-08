@@ -77,6 +77,10 @@ def delete_role(code: str, org_id: str = "") -> dict:
     return authz_pep._delete(f"/v1/roles/{code}{suffix}")
 
 
+def role_capabilities(code: str, org_id: str = "") -> dict:
+    return authz_pep._get(f"/v1/roles/{code}/capabilities", {"org_id": org_id})
+
+
 def get_effective(*, subject: str, capability: str, scope: str,
                   actor: str = "", credential_kind: str = "jwt", tier: str = "write") -> dict:
     return authz_pep._get("/v1/effective", {

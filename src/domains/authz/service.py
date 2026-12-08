@@ -816,6 +816,27 @@ def list_bundles(org_id: str = "") -> list[dict]:
     return out
 
 
+def bundle_capability_details(code: str, org_id: str = "") -> dict:
+    """角色详情：展开 selector 后的能力项（含中文名/分类/读写）。"""
+    bundle = get_bundle(code, org_id)
+    if not bundle:
+        raise ValueError("UNKNOWN_BUNDLE")
+    items = []
+    for cap_code in sorted(bundle_caps(bundle)):
+        cap = get_capability(cap_code)
+        if not cap:
+            continue
+        items.append({
+            "code": cap_code,
+            "name_zh": cap_label_zh(cap_code),
+            "mutating": int(cap.get("mutating") or 0),
+            "category": CAP_CATEGORY_ZH.get(cap.get("resource", ""), "其他"),
+            "domain": cap.get("domain", ""),
+        })
+    return {"code": bundle["code"], "is_system": int(bundle.get("is_system") or 0),
+            "items": items}
+
+
 def update_bundle(code: str, org_id: str = "", selector: dict | None = None,
                   capabilities: list[str] | None = None) -> dict:
     bundle = get_bundle(code, org_id)

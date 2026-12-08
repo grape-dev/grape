@@ -159,9 +159,18 @@
       <div class="card">
         <h2>角色列表</h2>
         <table>
-          <thead><tr><th>角色</th><th style="width:90px">类型</th><th style="width:80px">版本</th><th style="width:80px">引用</th><th style="width:70px">操作</th></tr></thead>
+          <thead><tr><th>角色</th><th style="width:90px">类型</th><th style="width:80px">版本</th><th style="width:80px">引用</th><th style="width:130px">操作</th></tr></thead>
           <tbody id="rolesBody"></tbody>
         </table>
+      </div>
+
+      <div class="card hide" id="roleDetailCard">
+        <h2>角色详情 <span class="muted" id="roleDetailName"></span></h2>
+        <div class="cap-grid" id="roleDetailCaps"></div>
+        <div class="row" style="margin-top:12px">
+          <button class="primary" id="copyRoleBtn">复制为新角色</button>
+          <button id="closeRoleDetailBtn">关闭</button>
+        </div>
       </div>
     </section>
 
@@ -213,7 +222,7 @@
   try { token = localStorage.getItem('token') || ''; } catch (e) {}
   if (!token) { document.getElementById('needLogin').classList.remove('hide'); return; }
 
-  var orgId = '', orgs = [], members = [], roles = [], bindings = [], caps = [], tokens = [], repos = [];
+  var orgId = '', orgs = [], members = [], roles = [], bindings = [], caps = [], tokens = [], repos = [], roleDetail = null;
 
   function $(id) { return document.getElementById(id); }
   function esc(s) { return String(s == null ? '' : s).replace(/[&<>"]/g, function (c) { return ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'})[c]; }); }
@@ -293,8 +302,13 @@
       return '<tr><td><b>' + esc(r.name_zh || r.code) + '</b><div class="muted"><code>' + esc(r.code) + '</code></div></td>' +
         '<td>' + (r.is_system ? '<span class="badge">系统</span>' : '<span class="badge green">自定义</span>') + '</td>' +
         '<td>v' + esc(r.version) + '</td><td>' + esc(r.refs || 0) + '</td>' +
-        '<td>' + (r.is_system ? '<span class="muted">—</span>' : '<button class="link danger" data-del="' + esc(r.code) + '">删除</button>') + '</td></tr>';
+        '<td><button class="link" data-detail="' + esc(r.code) + '">详情</button>' +
+        (r.is_system ? '' : ' <button class="link danger" data-del="' + esc(r.code) + '">删除</button>') +
+        '</td></tr>';
     }).join('');
+    Array.prototype.forEach.call(body.querySelectorAll('button[data-detail]'), function (b) {
+      b.onclick = function () { showRoleDetail(b.dataset.detail); };
+    });
     Array.prototype.forEach.call(body.querySelectorAll('button[data-del]'), function (b) {
       b.onclick = function () {
         if (!confirm('确认删除角色 ' + b.dataset.del + '？')) return;
@@ -303,6 +317,44 @@
           .then(loadOrg).catch(showErr);
       };
     });
+  }
+
+  function showRoleDetail(code) {
+    clearErr();
+    api('/api/authz/roles/' + encodeURIComponent(code) + '/capabilities?org_id=' + encodeURIComponent(orgId))
+      .then(function (r) {
+        roleDetail = r;
+        $('roleDetailName').textContent = r.code + (r.is_system ? '（系统）' : '（自定义）');
+        var items = (r.items || []).slice().sort(function (a, b) {
+          return (a.category || '').localeCompare(b.category || '', 'zh') || a.code.localeCompare(b.code);
+        });
+        var html = '', last = '';
+        items.forEach(function (c) {
+          if ((c.category || '其他') !== last) { last = c.category || '其他'; html += '<div class="cap-cat">' + esc(last) + '</div>'; }
+          html += '<label><span>' + esc(c.name_zh || c.code) + '<br><small><code>' + esc(c.code) + '</code> · ' + (Number(c.mutating) ? '写' : '读') + '</small></span></label>';
+        });
+        $('roleDetailCaps').innerHTML = html || '<span class="muted">该角色没有能力项</span>';
+        $('roleDetailCard').classList.remove('hide');
+        $('roleDetailCard').scrollIntoView({ behavior: 'smooth' });
+      }).catch(showErr);
+  }
+
+  function copyRole() {
+    if (!roleDetail) return;
+    var domains = {};
+    (roleDetail.items || []).forEach(function (i) { domains[i.domain || ''] = 1; });
+    var keys = Object.keys(domains);
+    if (keys.length !== 1) { showErr(new Error('混合域角色暂不支持复制')); return; }
+    $('roleDomain').value = keys[0];
+    renderCaps();
+    var codes = (roleDetail.items || []).map(function (i) { return i.code; });
+    Array.prototype.forEach.call(document.querySelectorAll('#capList input'), function (c) {
+      c.checked = codes.indexOf(c.value) >= 0;
+    });
+    updatePicked();
+    $('roleCode').value = roleDetail.code + '-copy';
+    $('roleCode').scrollIntoView({ behavior: 'smooth' });
+    $('roleCode').focus();
   }
 
   function renderCaps() {
@@ -441,6 +493,8 @@
   }).catch(showErr);
 
   $('reloadBtn').onclick = loadOrg;
+  $('copyRoleBtn').onclick = copyRole;
+  $('closeRoleDetailBtn').onclick = function () { $('roleDetailCard').classList.add('hide'); };
   $('roleDomain').onchange = renderCaps;
   $('capList').addEventListener('change', updatePicked);
   $('clearRoleBtn').onclick = function () {

@@ -170,6 +170,16 @@ def members(org_id: str, user: dict = Depends(get_current_user_or_api_key)):
     return _run(run)
 
 
+@router.get("/roles/{role_id}/capabilities")
+def role_capabilities(role_id: str, org_id: str = "",
+                      user: dict = Depends(get_current_user_or_api_key)):
+    def run():
+        guard_scope(user, "org.role.read", _org(org_id))
+        return authz_bff.role_capabilities(role_id, org_id)
+
+    return _run(run)
+
+
 @router.put("/roles/{role_id}")
 def role_upsert(role_id: str, req: BundleUpsert,
                 user: dict = Depends(get_current_user_or_api_key)):

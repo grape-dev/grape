@@ -212,6 +212,12 @@ def roles(org_id: str = ""):
                          "contract_version": CONTRACT_VERSION})
 
 
+@secure.get("/v1/roles/{role_id}/capabilities")
+def role_capabilities(role_id: str, org_id: str = ""):
+    return _run(lambda: {**service.bundle_capability_details(role_id, org_id),
+                         "contract_version": CONTRACT_VERSION})
+
+
 @secure.put("/v1/roles/{role_id}")
 def role_upsert(role_id: str, req: BundleUpsert):
     def run():
