@@ -50,6 +50,7 @@
   .cap-grid label{display:flex;gap:8px;align-items:flex-start;font-size:13px;padding:5px 2px;color:#24292f}
   .cap-grid small{color:var(--muted);font-size:11px}
   .cap-grid code{font-size:11px;color:#57606a}
+  .cap-cat{grid-column:1/-1;font-size:12px;color:#57606a;font-weight:600;margin:8px 0 2px;border-bottom:1px solid #eef0f2;padding:0 0 4px}
   .err{background:#ffebe9;border:1px solid #ffcecb;color:var(--red);border-radius:8px;padding:10px 14px;font-size:12px;white-space:pre-wrap;margin-bottom:14px}
   .ok{color:var(--green)} .no{color:var(--red)}
   .result{margin-top:10px;padding:10px 12px;border:1px solid var(--line);border-radius:6px;background:#fafbfc;font-size:13px}
@@ -305,10 +306,19 @@
 
   function renderCaps() {
     var domain = $('roleDomain').value;
-    $('capList').innerHTML = capsFor(domain).map(function (c) {
-      return '<label><input type="checkbox" value="' + esc(c.code) + '"><span>' + esc(c.name_zh || c.code) +
+    var items = capsFor(domain).slice().sort(function (a, b) {
+      return (a.category || '').localeCompare(b.category || '', 'zh') || a.resource.localeCompare(b.resource) || a.code.localeCompare(b.code);
+    });
+    var html = '', last = '';
+    items.forEach(function (c) {
+      if ((c.category || '其他') !== last) {
+        last = c.category || '其他';
+        html += '<div class="cap-cat">' + esc(last) + '</div>';
+      }
+      html += '<label><input type="checkbox" value="' + esc(c.code) + '"><span>' + esc(c.name_zh || c.code) +
         '<br><small><code>' + esc(c.code) + '</code> · ' + (Number(c.mutating) ? '写' : '读') + '</small></span></label>';
-    }).join('') || '<span class="muted">该域暂无权限点</span>';
+    });
+    $('capList').innerHTML = html || '<span class="muted">该域暂无权限点</span>';
     updatePicked();
   }
   function updatePicked() {
@@ -366,7 +376,9 @@
       loadTokens(),
     ]).then(function (res) {
       members = res[0].items || [];
-      roles = (res[1].items || []).filter(function (r) { return r.is_system || r.org_id === orgId; });
+      roles = (res[1].items || []).filter(function (r) {
+        return (r.is_system || r.org_id === orgId) && r.code.indexOf('platform-') !== 0 && r.code !== 'blocked';
+      });
       caps = res[2].items || [];
       repos = res[3].items || [];
       $('repoList').innerHTML = repos.map(function (r) { return '<option value="' + esc(r.name) + '">'; }).join('');

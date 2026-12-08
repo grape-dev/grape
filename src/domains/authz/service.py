@@ -117,6 +117,30 @@ BUNDLE_LABELS_ZH: dict[str, str] = {
 }
 
 
+CAP_CATEGORY_ZH: dict[str, str] = {
+    "issue": "需求中心",
+    "pull_request": "评审中心",
+    "code": "代码中心",
+    "comment": "评论互动",
+    "task": "流水线",
+    "scene": "场景中心",
+    "artifact": "产物",
+    "settings": "仓库设置",
+    "member": "组织与成员",
+    "role": "组织与成员",
+    "info": "组织与成员",
+    "repo": "仓库管理",
+    "knowledge": "知识库",
+    "context": "上下文",
+    "audit": "审计",
+    "dispatch": "跨仓调度",
+    "credential": "平台凭据",
+    "provision": "provision",
+    "bundle": "权限角色",
+    "capability": "权限目录",
+}
+
+
 def cap_label_zh(code: str) -> str:
     if code in CAP_LABELS_ZH:
         return CAP_LABELS_ZH[code]
@@ -765,6 +789,7 @@ def list_capabilities(domain: str = "") -> list[dict]:
     for r in db.conn().execute(sql, params).fetchall():
         item = dict(r)
         item["name_zh"] = cap_label_zh(item["code"])
+        item["category"] = CAP_CATEGORY_ZH.get(item.get("resource", ""), "其他")
         out.append(item)
     return out
 
