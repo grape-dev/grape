@@ -81,6 +81,7 @@
   "skill_config_tip": "Skill Settings",
   "placeholder": "Ask me anything...",
   "send": "Send",
+  "back_to_bottom": "Back to bottom",
   "upload_image": "Upload Image",
   "upload_video": "Upload Video",
   "video_tooltip": "Supports MP4/MOV/WebM etc. Max 50MB. Videos longer than 2 minutes will be analyzed using keyframes from the first 2 minutes only",

@@ -64,6 +64,7 @@ _HOLDS: Any = None
 _TIMEOUTS: Any = None
 _WATCHDOG_HITS_METRIC: Any = None
 _HOLD_MAX_HITS: Any = None
+_COMPLETE_RETRIES: Any = None
 
 # Issue #4366：持锁上限护栏（默认 5s）。超限只告警 + 计数 + 降级标记，**不 kill**：
 # 强制 rollback 会丢 messages 回报形成数据缺口；降级由调用方把幂等追加写改走无锁短事务。
@@ -113,6 +114,32 @@ def owner_kind(owner: str) -> str:
 
 ACQUIRE_TIMEOUT_ENV = "DB_LOCK_ACQUIRE_TIMEOUT_S"
 _ACQUIRE_TIMEOUT_DEFAULT_S = 5.0
+
+# Issue #5439：`tasks complete` 收口路径的锁等待有界退避重试（服务端内部）。
+# 一次等锁超预算不再立刻 503，而是在预算内按 1s→2s→4s→8s→16s 退避重试；
+# 重试只发生在**获取锁**这一层（进入临界区之前），业务分支不重放。
+#
+# 预算口径（Issue #5439 QA S1）：``DB_LOCK_COMPLETE_RETRY_BUDGET_S`` 是**整个请求**的
+# 剩余锁等待预算，不再是「单次 acquire」——``_self_complete_task_impl`` 会顺序多次取
+# db_lock（任务快照 / set_task_signal / late-result / handoff append），若每次 acquire
+# 各自重置 30s，多段叠加会逼近网关 ``proxy_read_timeout``。现在由 contextvar 里的
+# 请求级状态共享 ``consumed``（只累计实际等锁时长，sleep 不计）并对整请求设**绝对截止**
+# ``deadline = 入口时刻 + budget + Σ退避档``；后续 acquire 只吃剩余额度，额度耗尽即
+# 退化为一次非阻塞尝试后失败。最坏总耗时 ≈ budget + Σ退避(31s)，默认 30+31≈61s，
+# 与 acquire 次数无关，仍远小于网关 300s。
+#
+# ⚠️ 约束（QA S2）：五档退避全部可达要求 ``DB_LOCK_ACQUIRE_TIMEOUT_S``（单次等锁预算 B）
+# 满足 ``5×B < DB_LOCK_COMPLETE_RETRY_BUDGET_S``（默认 5×5s=25s < 30s）。若把 B 调到
+# ≥6s，30s 预算在 16s 档前就会被等锁吃光，末档不再触发；提高 B 时必须同步提高总预算。
+COMPLETE_RETRY_BUDGET_ENV = "DB_LOCK_COMPLETE_RETRY_BUDGET_S"
+_COMPLETE_RETRY_BUDGET_DEFAULT_S = 30.0
+_COMPLETE_RETRY_BACKOFF_S = (1.0, 2.0, 4.0, 8.0, 16.0)
+# 剩余额度低于该阈值即视作耗尽（防测量抖动残留极小余额触发多余退避）。
+_COMPLETE_RETRY_MIN_REMAINING_S = 0.001
+# 请求级状态：{"budget": 总锁等待预算, "consumed": 已等锁时长, "deadline": 绝对截止}。
+# 名字沿用 *_OVERRIDE 以兼容既有测试/复位代码；存入的是 dict 而非裸 float。
+_COMPLETE_RETRY_BUDGET_OVERRIDE: contextvars.ContextVar = contextvars.ContextVar(
+    "db_lock_complete_retry_state", default=None)
 # 超时 ERROR 日志按 owner 去重（默认 60s）：拥塞窗口里同一 owner 反复超时不再刷屏，
 # 指标（grape_db_lock_acquire_timeouts_total）仍逐次累加。
 TIMEOUT_LOG_DEDUP_ENV = "DB_LOCK_TIMEOUT_LOG_DEDUP_S"
@@ -198,6 +225,67 @@ def foreground_lock_budget(seconds: float | None = None):
         yield budget
     finally:
         _BUDGET_OVERRIDE.reset(tok)
+
+
+def _complete_retry_state() -> dict | None:
+    """当前请求的收口锁预算状态（无则 None）。"""
+    return _COMPLETE_RETRY_BUDGET_OVERRIDE.get()
+
+
+def complete_retry_budget_s() -> float:
+    """``tasks complete`` 收口路径当前请求**剩余**的锁等待预算（秒）；0 = 未启用/已耗尽。
+
+    预算由 ``complete_lock_retry()`` 在入口处解析（env
+    ``DB_LOCK_COMPLETE_RETRY_BUDGET_S``，默认 30）后写入请求级状态；本函数只读该
+    状态，**不在调用时重读 env**。计入预算的是本请求各次 acquire 的实际等锁耗时
+    （``consumed``），退避 sleep 不计。返回的是**整请求剩余额度**，因此后续 acquire
+    共享同一预算，不会各段叠加。
+    """
+    state = _COMPLETE_RETRY_BUDGET_OVERRIDE.get()
+    if not state:
+        return 0.0
+    return max(0.0, float(state.get("budget") or 0.0)
+               - float(state.get("consumed") or 0.0))
+
+
+def _complete_attempt_budget(state: dict | None, budget: float) -> float:
+    """本次 acquire 可用的等锁超时：单次预算 / 请求剩余额度 / 绝对截止三者取小。
+
+    请求额度耗尽（返回 0）时调用方仍会做一次非阻塞尝试：锁恰好空闲就成功，否则
+    立即失败，避免为已耗尽的请求再等一整个单次预算。
+    """
+    if not state:
+        return float(budget)
+    rem = float(state.get("budget") or 0.0) - float(state.get("consumed") or 0.0)
+    deadline = state.get("deadline")
+    if deadline is not None:
+        rem = min(rem, float(deadline) - time.monotonic())
+    rem = min(float(budget), max(0.0, rem))
+    # 剩余不足 1ms 视作耗尽：避免测量抖动留下的极小余额触发一轮 1~16s 的多余退避。
+    return 0.0 if rem < _COMPLETE_RETRY_MIN_REMAINING_S else rem
+
+
+@contextlib.contextmanager
+def complete_lock_retry(seconds: float | None = None):
+    """在 ``tasks complete`` 收口路径内启用锁等待有界退避重试（Issue #5439）。
+
+    ``seconds=None``：使用 env 预算（默认 30s，只计实际等锁时长，不含退避 sleep）；
+    正数：显式预算；``0``：关闭。预算为**整个请求共享**（``consumed`` 累计），并附
+    绝对截止 ``deadline = 入口时刻 + budget + Σ退避档``，使总耗时与 acquire 次数无关。
+    重试由 ``TrackedRLock.acquire`` 在剩余预算耗尽前执行，不重放业务分支。
+    """
+    budget = (_env_float(COMPLETE_RETRY_BUDGET_ENV, _COMPLETE_RETRY_BUDGET_DEFAULT_S)
+              if seconds is None else max(0.0, float(seconds)))
+    state = {
+        "budget": budget,
+        "consumed": 0.0,
+        "deadline": time.monotonic() + budget + sum(_COMPLETE_RETRY_BACKOFF_S),
+    }
+    tok = _COMPLETE_RETRY_BUDGET_OVERRIDE.set(state if budget > 0 else None)
+    try:
+        yield budget
+    finally:
+        _COMPLETE_RETRY_BUDGET_OVERRIDE.reset(tok)
 
 # thread_ident -> {owner, rid, since, depth}
 _STATE: dict[int, dict] = {}
@@ -316,7 +404,7 @@ def install(registry: Any) -> None:
     collector 并清空 `_CHILD_CACHE` —— 缓存的子 metric 属于上一个 registry，不清空
     会让新 registry 永远读到 0。生产只有一份 registry，行为不受影响。
     """
-    global _WAIT, _HOLD, _WAITERS, _HOLDER, _HOLDS, _TIMEOUTS, _WATCHDOG_HITS_METRIC, _HOLD_MAX_HITS
+    global _WAIT, _HOLD, _WAITERS, _HOLDER, _HOLDS, _TIMEOUTS, _WATCHDOG_HITS_METRIC, _HOLD_MAX_HITS, _COMPLETE_RETRIES
     from prometheus_client import Counter, Gauge, Histogram
 
     try:
@@ -366,6 +454,13 @@ def install(registry: Any) -> None:
         _HOLD_MAX_HITS = Counter(
             "grape_db_lock_hold_max_exceeded_total",
             "db_lock holds that exceeded DB_LOCK_HOLD_MAX_S (Issue #4366).",
+            ["owner"],
+            registry=registry,
+        )
+        # Issue #5439：tasks complete 收口路径的锁重试尝试次数（退避层，业务不重放）。
+        _COMPLETE_RETRIES = Counter(
+            "grape_db_lock_complete_retry_attempts_total",
+            "db_lock acquire retry attempts on the tasks complete path (Issue #5439).",
             ["owner"],
             registry=registry,
         )
@@ -460,11 +555,41 @@ class TrackedRLock:
         # blocking=False 不能带 timeout（threading 语义：ValueError），预算只在阻塞等锁时生效
         budget = (acquire_budget_s()
                   if (bounded and blocking and self._bound_in_request) else 0.0)
+        state = _complete_retry_state() if budget > 0 else None
+        if state is not None and float(state.get("budget") or 0.0) <= 0:
+            state = None
+        attempt = 0
+        lock_waited = 0.0
         if _WAITERS is not None:
             _WAITERS.inc()
         try:
-            if budget > 0:
+            if budget > 0 and state is not None:
+                # 请求级预算（Issue #5439 S1）：首次尝试即受剩余额度/绝对截止约束；
+                # 额度耗尽时超时为 0，退化成一次非阻塞尝试，不再为后续 acquire 重开
+                # 一整个预算（这正是多段 acquire 叠加逼近网关超时的根因）。
+                _t_attempt = time.perf_counter()
+                ok = self._lock.acquire(blocking, _complete_attempt_budget(state, budget))
+                _waited_now = time.perf_counter() - _t_attempt
+                lock_waited += _waited_now
+                state["consumed"] = float(state.get("consumed") or 0.0) + _waited_now
+                # 退避只按**等锁时长**收敛剩余预算（sleep 不计），且每档最多一次。
+                while (not ok
+                       and attempt < len(_COMPLETE_RETRY_BACKOFF_S)
+                       and _complete_attempt_budget(state, budget) > 0):
+                    delay = _COMPLETE_RETRY_BACKOFF_S[attempt]
+                    attempt += 1
+                    self._on_retry(attempt, delay, time.perf_counter() - t0,
+                                   holder_before)
+                    time.sleep(delay)
+                    _t_attempt = time.perf_counter()
+                    ok = self._lock.acquire(blocking, _complete_attempt_budget(state, budget))
+                    _waited_now = time.perf_counter() - _t_attempt
+                    lock_waited += _waited_now
+                    state["consumed"] = float(state.get("consumed") or 0.0) + _waited_now
+            elif budget > 0:
+                _t_attempt = time.perf_counter()
                 ok = self._lock.acquire(blocking, budget)
+                lock_waited += time.perf_counter() - _t_attempt
             elif bounded:
                 ok = self._lock.acquire(blocking)
             else:
@@ -476,7 +601,8 @@ class TrackedRLock:
         if ok:
             self._on_acquired(waited, holder_before)
         elif budget > 0:
-            self._on_budget_exhausted(budget, waited, holder_before)
+            self._on_budget_exhausted(budget, waited, holder_before,
+                                      retries=attempt)
         return ok
 
     def release(self) -> None:
@@ -534,8 +660,26 @@ class TrackedRLock:
                 except Exception as _me:
                     _dbg.debug("db_lock holder metric failed: %s", _me)
 
-    def _on_budget_exhausted(self, budget: float, waited: float, holder_before: str) -> None:
+    def _on_retry(self, attempt: int, delay: float, waited: float,
+                  holder_before: str) -> None:
+        """收口路径等锁超预算后的一次有界退避重试（Issue #5439）。"""
+        owner = _owner_key()
+        if _COMPLETE_RETRIES is not None:
+            try:
+                _COMPLETE_RETRIES.labels(owner=owner).inc()
+            except Exception as _me:  # pragma: no cover - 指标绝不阻断主流程
+                _dbg.debug("db_lock complete retry metric failed: %s", _me)
+        _dbg.info(
+            "db_lock acquire retry: attempt=%s delay=%.1fs waited=%.2fs "
+            "waiter=%s holder=%s",
+            attempt, delay, waited, f"{owner}#{_request_id()}", holder_before)
+
+    def _on_budget_exhausted(self, budget: float, waited: float, holder_before: str,
+                             retries: int = 0) -> None:
         """前台请求等锁超预算：记指标 + ERROR（按 owner 去重），然后抛 LockAcquireTimeout。
+
+        ``retries`` = 本次已执行的退避重试次数，写入 ERROR 日志与 ``extra``
+        （``db_lock_retries``）——拥塞复盘时能直接看到耗尽前试过几档退避。
 
         指标逐次累加（拥塞窗口的真实次数必须保留）；ERROR 日志按 owner
         ``DB_LOCK_TIMEOUT_LOG_DEDUP_S``（默认 60s）去重，与看门狗口径一致——
@@ -570,11 +714,13 @@ class TrackedRLock:
         if emit:
             try:
                 _log().error(
-                    "db_lock acquire timeout: budget=%.2fs waited=%.2fs waiter=%s holder=%s",
-                    budget, waited, f"{owner}#{_request_id()}", holder_before,
+                    "db_lock acquire timeout: budget=%.2fs waited=%.2fs retries=%d "
+                    "waiter=%s holder=%s",
+                    budget, waited, retries, f"{owner}#{_request_id()}", holder_before,
                     extra={"db_lock_waited_s": round(waited, 3),
                            "db_lock_holder": holder_before,
-                           "db_lock_budget_s": round(budget, 3)},
+                           "db_lock_budget_s": round(budget, 3),
+                           "db_lock_retries": int(retries)},
                 )
             except Exception as _le:  # pragma: no cover
                 _dbg.debug("db_lock timeout log failed: %s", _le)

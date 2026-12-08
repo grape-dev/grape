@@ -692,21 +692,34 @@ def create_conversation(user_id: int, repo_key: str = "", im_channel_id: str = "
     cid = str(uuid.uuid4())
     _conv_type = conv_type or "general"
     _issue_no = issue_number or 0
+    # Issue #5444：只有 issue 绑定的任务会话才允许 get-or-create 防重复用；
+    # general 会话必须每次新插入并返回新 id（否则「新建对话」会复用旧窗口）。
+    try:
+        _is_task_conv = _conv_type == "task" and int(_issue_no) > 0
+    except (TypeError, ValueError):
+        _is_task_conv = False
     try:
         _im.exec_any("conversation_insert",
                      (cid, user_id, agent_session_id, "", repo_key, im_channel_id, title,
                       user_gitcode_token, _conv_type, _issue_no))
         return cid
     except Exception as exc:
-        # MySQL 上 (user_id, repo_key, issue_number, conv_type) 是唯一键（sqlite 测试库无此约束）：
-        # 命中即「会话已存在」，返回既有 id —— 创建会话本就是 get-or-create 语义。
         msg = str(exc)
         if not ("1062" in msg or "Duplicate" in msg or "UNIQUE" in msg):
             raise
+        _want = native_issue_number(_issue_no)
+        if not _is_task_conv:
+            # general（及非 issue 绑定的）会话不允许复用：命中唯一键说明库上还
+            # 残留错误的全列唯一索引（迁移 010 未执行），显式失败而非静默复用。
+            raise ConversationDuplicateUnresolved(
+                f"general conversation must not be deduplicated "
+                f"(user_id={user_id}, repo_key={repo_key}, "
+                f"issue_number={_want}, conv_type={_conv_type})",
+                user_id=user_id, repo_key=repo_key,
+                issue_number=_want, conv_type=_conv_type)
         # Issue #4183：1062 兜底复用同一具名查询（业务键精确检索），不得再走
         # get_user_conversations(limit=50) 窗口——旧 Issue 的会话已滑出窗口，
         # 复用窗口重查必然再次查不到，会把原本可恢复的 get-or-create 变成失败。
-        _want = native_issue_number(_issue_no)
         row = _im.read_one_any(
             "conversation_by_repo_issue_type", (user_id, repo_key, _want, _conv_type))
         if row:

@@ -44,6 +44,8 @@
   "gate_open": "✔ Comments open",
   "gate_closed": "✖ Comments closed",
   "conv_start_hint": "Start chatting with {{name}} to learn about this run.",
+  "conv_processing": "Processing · {{sec}}s",
+  "conv_queued": "Queued · #{{pos}} (previous message still running)",
   "conv_load_failed": "Failed to load conversation: {{msg}}",
   "outcome_title": "💬 Conversation Output",
   "outcome_knowledge": "Knowledge",

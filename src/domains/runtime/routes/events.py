@@ -3565,12 +3565,15 @@ def _list_thread(anchor_seq: int, limit: int = 50) -> list:
     with db_lock:
         c = db.cursor()
         try:
-            c.execute("SELECT id, role, content, created_by, created_at FROM event_thread WHERE anchor_seq=? ORDER BY id ASC LIMIT ?",
+            c.execute("SELECT id, role, content, created_by, created_at, task_id, generate_status "
+                      "FROM event_thread WHERE anchor_seq=? ORDER BY id ASC LIMIT ?",
                       (anchor_seq, limit))
             rows = c.fetchall()
         except Exception:
             rows = []
-    return [{"id": r[0], "role": r[1], "content": r[2], "created_by": r[3] or "", "created_at": normalize_event_time(r[4])} for r in rows]
+    return [{"id": r[0], "role": r[1], "content": r[2], "created_by": r[3] or "",
+             "created_at": normalize_event_time(r[4]), "task_id": r[5] or "",
+             "generate_status": r[6]} for r in rows]
 
 
 def _require_event_bot_token(request: Request, repo_key: str):
@@ -3610,8 +3613,17 @@ def _cancel_issue_tasks(repo_key: str, issue_id: str) -> int:
     return cancelled
 
 
+# 会话类数值 env 兜底读取：非法值（非数字/空串）回退默认值，避免导入期
+# ValueError 炸进程（与 _env_int 家族同口径）。
+def _conv_env_float(name: str, default: float) -> float:
+    try:
+        return float(os.environ.get(name, str(default)))
+    except ValueError:
+        return default
+
+
 # Fix 2：直接执行的无输出超时（每次收到事件重置计时；超过则判定疑似挂起）
-_CONV_NO_OUTPUT_TIMEOUT = float(os.environ.get("CONVERSATION_NO_OUTPUT_TIMEOUT", "300"))
+_CONV_NO_OUTPUT_TIMEOUT = _conv_env_float("CONVERSATION_NO_OUTPUT_TIMEOUT", 300.0)
 
 
 class _ConvStuck(Exception):
@@ -3983,7 +3995,26 @@ import time as _conv_time
 import uuid as _conv_uuid
 
 _conv_tasks: dict = {}
-_conv_tasks_lock = _conv_threading.Lock()
+_conv_tasks_lock = _conv_threading.RLock()
+
+# Issue #5429：会话级串行队列。键=anchor_seq（同一事件对话串行），
+# _conv_active 记录每个会话当前持有执行权的 task_id，_conv_queues 记录排队 task_id。
+_conv_active: dict = {}
+_conv_queues: dict = {}
+# DB 兜底「生成中」的最长保留窗口：超过即视为服务中断（与 stall 阈值一致）。
+# 数值口径（架构守护 B2 占位法，policy bound 非实测最终值）：
+#   _CONV_DB_RUNNING_STALE_SEC=600 <undecided: 需要「DB 生成中→流端真实产出」
+#     空窗分布（p99）实测来收敛（过短误判中断，过长卡 SSE 等待）>
+#   _CONV_HEARTBEAT_INTERVAL_SEC=12 <undecided: 需要代理/网关空闲断连窗口实测
+#     （心跳须小于该窗口并留余量）>
+#   _CONV_STREAM_TIMEOUT_SEC=300 <undecided: 需要会话流式总时长分布（p95）
+#     实测来收敛>
+# 均有 env override（CONVERSATION_*），测量到位后收敛最终值
+# （登记于 docs/issue-5416/pending-values.md 代登记节，归属 Issue #5429）。
+_CONV_DB_RUNNING_STALE_SEC = _conv_env_float("CONVERSATION_DB_RUNNING_STALE_SEC", 600.0)
+# SSE 空闲心跳间隔与流总超时（秒）
+_CONV_HEARTBEAT_INTERVAL_SEC = _conv_env_float("CONVERSATION_HEARTBEAT_INTERVAL_SEC", 12.0)
+_CONV_STREAM_TIMEOUT_SEC = _conv_env_float("CONVERSATION_STREAM_TIMEOUT_SEC", 300.0)
 
 # 清理过期任务（>30 分钟）
 def _cleanup_conv_tasks():
@@ -3993,6 +4024,94 @@ def _cleanup_conv_tasks():
                    if t.get("finished_at") and now - t["finished_at"] > 1800]
         for tid in expired:
             _conv_tasks.pop(tid, None)
+            for _seq, _q in list(_conv_queues.items()):
+                if tid in _q:
+                    _q.remove(tid)
+
+
+def _conv_register_task(seq: int, task_id: str):
+    """登记任务到会话队列；返回 (should_start, queue_position)。
+
+    同一 seq 已有未终态任务 → 排到队尾，position 从 1 计数；否则由本任务持有执行权。
+    """
+    with _conv_tasks_lock:
+        active = _conv_active.get(seq)
+        active_task = _conv_tasks.get(active) if active else None
+        if active_task and active_task.get("status") not in ("done", "error"):
+            q = _conv_queues.setdefault(seq, [])
+            if task_id not in q:
+                q.append(task_id)
+            return False, len(q)
+        _conv_active[seq] = task_id
+        return True, 0
+
+
+def _conv_finish_task(seq: int, task_id: str):
+    """释放会话执行权并晋升队首；返回下一个应执行的 task_id（无则 None）。"""
+    with _conv_tasks_lock:
+        q = _conv_queues.get(seq)
+        if q and task_id in q:
+            q.remove(task_id)
+        if _conv_active.get(seq) != task_id:
+            return None
+        _conv_active.pop(seq, None)
+        while q:
+            nid = q.pop(0)
+            t = _conv_tasks.get(nid)
+            if t and t.get("status") not in ("done", "error"):
+                _conv_active[seq] = nid
+                return nid
+        _conv_queues.pop(seq, None)
+        return None
+
+
+def _conv_queue_position(seq: int, task_id: str) -> int:
+    """排队位次（1 起）；不在队列中返回 0。"""
+    with _conv_tasks_lock:
+        q = _conv_queues.get(seq) or []
+        try:
+            return q.index(task_id) + 1
+        except ValueError:
+            return 0
+
+
+def _conv_start_next_task(seq: int, task_id: str, loop):
+    """当前任务收尾后启动下一条排队任务（若存在）。"""
+    if loop is None:
+        return
+    nxt = _conv_finish_task(seq, task_id)
+    if not nxt:
+        return
+    with _conv_tasks_lock:
+        t = _conv_tasks.get(nxt)
+        if t:
+            t["status"] = "running"
+    try:
+        loop.run_in_executor(None, _execute_conv_task, nxt, loop)
+    except Exception as _e:
+        log.warning(f"Event dialogue: start queued task {nxt} failed: {_e}")
+
+
+def _conv_elapsed_seconds(created_at, finished_at=None, now=None) -> int:
+    """由内存时间戳或 DB created_at 文本计算已耗时秒数；不可解析返回 0。"""
+    now = now if now is not None else _conv_time.time()
+    if isinstance(created_at, (int, float)):
+        end = finished_at if finished_at else now
+        return max(0, int(end - created_at))
+    if not created_at:
+        return 0
+    try:
+        from datetime import datetime, timezone
+        # DB created_at 为无时区墙钟：MySQL=CST(+08:00)、SQLite=UTC，必须交由
+        # normalize_event_time 按 backend 语义归一化后再取 UTC 时间戳，否则
+        # MySQL 下按 UTC 解析会使 elapsed 恒 0、中断阈值永不触发（AC5）。
+        normalized = normalize_event_time(created_at)
+        dt = datetime.fromisoformat(str(normalized).replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return max(0, int(now - dt.timestamp()))
+    except Exception:
+        return 0
 
 
 @router.post("/{seq}/chat/submit", operation_id="events_chat_submit", summary="Submit event conversation (async)", description="Submits a conversation query and immediately returns a task_id; the agent executes in the background.")
@@ -4018,18 +4137,29 @@ async def submit_conversation(seq: int, body: ConversationMessage, user: dict = 
     # 写入内存任务缓冲
     with _conv_tasks_lock:
         _conv_tasks[conv_task_id] = {
-            "status": "running", "events": [], "result": "", "error": "",
+            "status": "queued", "events": [], "result": "", "error": "",
             "seq": seq, "repo_key": evt["repo_key"], "agent_type": evt["agent_type"],
             "issue_id": evt["issue_id"], "username": username,
             "message": body.message.strip(),
             "created_at": _conv_time.time(), "finished_at": 0,
         }
 
-    # 启动后台执行（run_in_executor）
+    # Issue #5429：同会话串行门禁——上一条未终态时排队，不并发执行
+    should_start, position = _conv_register_task(seq, conv_task_id)
     loop = asyncio.get_running_loop()
+    if not should_start:
+        return {"task_id": conv_task_id, "seq": seq, "status": "queued",
+                "queue_position": position}
+
+    with _conv_tasks_lock:
+        t = _conv_tasks.get(conv_task_id)
+        if t:
+            t["status"] = "running"
+    # 启动后台执行（run_in_executor）
     loop.run_in_executor(None, _execute_conv_task, conv_task_id, loop)
 
-    return {"task_id": conv_task_id, "seq": seq, "status": "running"}
+    return {"task_id": conv_task_id, "seq": seq, "status": "running",
+            "queue_position": 0}
 
 
 def _execute_conv_task(task_id: str, loop):
@@ -4037,6 +4167,7 @@ def _execute_conv_task(task_id: str, loop):
     import json as _json
     _worker_final_text = ""
     injected_ids = []
+    _conv_failed = False
     with _conv_tasks_lock:
         task = _conv_tasks.get(task_id)
         if not task:
@@ -4143,66 +4274,83 @@ def _execute_conv_task(task_id: str, loop):
                 break
             elif evt_type == "error":
                 _conv_error_detail = str(data)[:500]
+                _conv_failed = True
+                if not _worker_final_text:
+                    _worker_final_text = f"（对话执行失败：{str(data)[:500]}）"
                 loop.call_soon_threadsafe(_push_conv_event, task_id, "error", str(data)[:500])
                 break
     except Exception as e:
+        _conv_failed = True
         _worker_final_text = f"（对话执行失败：{e}）"
         _conv_error_detail = str(e)[:500]
         loop.call_soon_threadsafe(_push_conv_event, task_id, "error", _worker_final_text)
 
     # finally 写 DB（带 task_id + generate_status）
-    # R20.8b.1: 401 标记——防止 token 过期后用户重发 event dialogue 死循环
-    if repo_key and _conv_error_detail:
-        _err_lower = _conv_error_detail.lower()
-        _is_401 = is_auth_401_error(_err_lower)
-        if _is_401:
-            try:
-                from src.kernel.token_service import detect_and_mark_expired
-                _conv_error_code = detect_and_mark_expired(repo_key) or ""
-                if _conv_error_code:
-                    log.warning(f"Event dialogue: token expired (error_code={_conv_error_code}), repo={repo_key}")
-            except Exception as _ve:
-                log.warning(f"Event dialogue: 401 detect failed: {_ve}")
-    if _worker_final_text:
-        _add_thread_message(seq, repo_key, issue_id, agent_type, "agent", _worker_final_text, agent_type,
-                            task_id=task_id, generate_status=2)
-    else:
-        _add_thread_message(seq, repo_key, issue_id, agent_type, "agent", "（无返回内容）", agent_type,
-                            task_id=task_id, generate_status=3)
-        _worker_final_text = "（无返回内容）"
-
-    # Issue #67: 记录注入的知识 ID 到事件线程
-    if injected_ids:
-        _add_thread_message(seq, repo_key, issue_id, agent_type, "system",
-                            f"📌 本次注入知识：{', '.join(str(i) for i in injected_ids)}")
-
-    with _conv_tasks_lock:
-        t = _conv_tasks.get(task_id)
-        if t:
-            t["status"] = "done"
-            t["result"] = _worker_final_text
-            t["finished_at"] = _conv_time.time()
-            t["events"].append({"type": "done", "data": _worker_final_text})
-    # R20.15.5: event dialogue 完成后将 session 置 idle → check_running_task
-    # session 兜底不再命中 → 用户后续评论可正常触发流水线（R21.7.1）。
+    # Issue #5429：收尾必须保证释放会话执行权（下一条排队任务晋升），
+    # 因此把写库/归档/落台账包进 try/finally，避免 _add_thread_message 等写库异常
+    # 跳过 _conv_start_next_task 导致整个会话串行队列被永久钉死。
     try:
-        from src.kernel.session_manager import db_lock as _sdbl
-        _sdb = _rt_db
-        with _sdbl:
-            c = _sdb.cursor()
-            c.execute(
-                "UPDATE devops_agent_session SET status='idle' "
-                "WHERE repo_key=? AND agent_type=?",
-                (repo_key, agent_type),
-            )
-            _sdb.commit()
-    except Exception:
-        pass
-    loop.call_soon_threadsafe(_push_conv_event, task_id, "done", _worker_final_text)
-    # 用量落台账：放在**最后**（客户端已收到 done、DB 已写），1s 短重试不拖慢任何用户可见动作。
-    # `_mu` 可能因前置步骤失败而未创建 → 判空 + 吞异常。
-    if _mu is not None:
-        _mu.finish(session_id=oc_session_id)
+        # R20.8b.1: 401 标记——防止 token 过期后用户重发 event dialogue 死循环
+        if repo_key and _conv_error_detail:
+            _err_lower = _conv_error_detail.lower()
+            _is_401 = is_auth_401_error(_err_lower)
+            if _is_401:
+                try:
+                    from src.kernel.token_service import detect_and_mark_expired
+                    _conv_error_code = detect_and_mark_expired(repo_key) or ""
+                    if _conv_error_code:
+                        log.warning(f"Event dialogue: token expired (error_code={_conv_error_code}), repo={repo_key}")
+                except Exception as _ve:
+                    log.warning(f"Event dialogue: 401 detect failed: {_ve}")
+        if not _worker_final_text:
+            _conv_failed = True
+            _worker_final_text = "（无返回内容）"
+        _conv_reason = (_conv_error_detail or "").strip() or ("无返回内容" if _conv_failed else "")
+        if _conv_failed:
+            _add_thread_message(seq, repo_key, issue_id, agent_type, "agent", _worker_final_text, agent_type,
+                                task_id=task_id, generate_status=3)
+        else:
+            _add_thread_message(seq, repo_key, issue_id, agent_type, "agent", _worker_final_text, agent_type,
+                                task_id=task_id, generate_status=2)
+
+        # Issue #67: 记录注入的知识 ID 到事件线程
+        if injected_ids:
+            _add_thread_message(seq, repo_key, issue_id, agent_type, "system",
+                                f"📌 本次注入知识：{', '.join(str(i) for i in injected_ids)}")
+
+        with _conv_tasks_lock:
+            t = _conv_tasks.get(task_id)
+            if t:
+                t["status"] = "error" if _conv_failed else "done"
+                t["result"] = _worker_final_text
+                t["error"] = _conv_reason
+                t["finished_at"] = _conv_time.time()
+                if not _conv_failed:
+                    t["events"].append({"type": "done", "data": _worker_final_text})
+        # R20.15.5: event dialogue 完成后将 session 置 idle → check_running_task
+        # session 兜底不再命中 → 用户后续评论可正常触发流水线（R21.7.1）。
+        try:
+            from src.kernel.session_manager import db_lock as _sdbl
+            _sdb = _rt_db
+            with _sdbl:
+                c = _sdb.cursor()
+                c.execute(
+                    "UPDATE devops_agent_session SET status='idle' "
+                    "WHERE repo_key=? AND agent_type=?",
+                    (repo_key, agent_type),
+                )
+                _sdb.commit()
+        except Exception:
+            pass
+        if not _conv_failed:
+            loop.call_soon_threadsafe(_push_conv_event, task_id, "done", _worker_final_text)
+        # 用量落台账：放在**最后**（客户端已收到 done、DB 已写），1s 短重试不拖慢任何用户可见动作。
+        # `_mu` 可能因前置步骤失败而未创建 → 判空 + 吞异常。
+        if _mu is not None:
+            _mu.finish(session_id=oc_session_id)
+    finally:
+        # Issue #5429：释放会话执行权并启动下一条排队任务（异常也必须执行）
+        _conv_start_next_task(seq, task_id, loop)
 
 
 async def _collect_conv_events(gen, task_id: str, loop):
@@ -4239,27 +4387,48 @@ def conv_task_status(task_id: str, user: dict = Depends(require_no_session_token
     with _conv_tasks_lock:
         task = _conv_tasks.get(task_id)
         if task:
-            return {"task_id": task_id, "status": task["status"],
-                    "result": task.get("result", ""), "seq": task.get("seq", 0)}
+            created = task.get("created_at") or 0
+            finished = task.get("finished_at") or 0
+            status = task["status"]
+            payload = {
+                "task_id": task_id, "status": status,
+                "result": task.get("result", ""), "seq": task.get("seq", 0),
+                "created_at": created, "elapsed": _conv_elapsed_seconds(created, finished),
+                "reason": task.get("error", ""),
+            }
+            if status == "queued":
+                payload["queue_position"] = _conv_queue_position(task.get("seq", 0), task_id)
+            return payload
 
     # 2. DB 兜底（event_thread by task_id）
     from src.kernel.session_manager import db_lock
     db = _rt_db
     with db_lock:
         c = db.cursor()
-        c.execute("SELECT role, generate_status, content FROM event_thread WHERE task_id=? ORDER BY id", (task_id,))
+        c.execute("SELECT role, generate_status, content, created_at FROM event_thread WHERE task_id=? ORDER BY id", (task_id,))
         rows = c.fetchall()
     has_user = any(r[0] == "user" for r in rows)
     has_agent = any(r[0] == "agent" for r in rows)
+    created_at = rows[0][3] if rows else ""
     if has_agent:
         for r in rows:
             if r[0] == "agent":
                 gen = r[1]
-                return {"task_id": task_id, "status": "done" if gen == 2 else "error",
-                        "result": r[2] or ""}
+                ok = gen == 2
+                return {"task_id": task_id, "status": "done" if ok else "error",
+                        "result": r[2] or "", "reason": "" if ok else (r[2] or ""),
+                        "created_at": created_at,
+                        "elapsed": _conv_elapsed_seconds(created_at)}
     if has_user and not has_agent:
+        elapsed = _conv_elapsed_seconds(created_at)
+        # 未超过中断阈值：可能在本进程外仍在执行，返回 running 而非误判失败
+        if elapsed < _CONV_DB_RUNNING_STALE_SEC:
+            return {"task_id": task_id, "status": "running", "result": "",
+                    "created_at": created_at, "elapsed": elapsed}
         return {"task_id": task_id, "status": "error",
-                "result": "", "error": "查询已中断（服务重启），请重新发送消息"}
+                "result": "", "error": "查询已中断（服务重启），请重新发送消息",
+                "reason": "查询已中断（服务重启），请重新发送消息",
+                "created_at": created_at, "elapsed": elapsed}
     return {"task_id": task_id, "status": "not_found"}
 
 
@@ -4270,54 +4439,93 @@ async def conv_task_stream(task_id: str, user: dict = Depends(require_no_session
 
     async def event_stream():
         import json as _json
+        import time as _wt
         sent = 0
+        last_yield = _wt.time()
+
+        def _sse(obj):
+            return f"data: {_json.dumps(obj)}\n\n"
+
+        def _db_lookup():
+            from src.kernel.session_manager import db_lock
+            with db_lock:
+                c = _rt_db.cursor()
+                c.execute("SELECT role, generate_status, content, created_at FROM event_thread WHERE task_id=? ORDER BY id", (task_id,))
+                rows = c.fetchall()
+            user_row = next((r for r in rows if r[0] == "user"), None)
+            agent_row = next((r for r in rows if r[0] == "agent"), None)
+            return user_row, agent_row
+
         # 重放已有事件
         with _conv_tasks_lock:
             task = _conv_tasks.get(task_id)
-            if task:
-                events = list(task["events"])
-            else:
-                events = []
+            events = list(task["events"]) if task else []
         for evt in events:
-            yield f"data: {_json.dumps({'type': evt['type'], 'text': evt['data']})}\n\n"
+            yield _sse({"type": evt["type"], "text": evt["data"]})
             sent += 1
-        # 如果任务已完成，直接结束
+            last_yield = _wt.time()
+
+        # 内存任务已完成 → 结束
         with _conv_tasks_lock:
             task = _conv_tasks.get(task_id)
             if task and task["status"] in ("done", "error"):
                 return
-            if not task:
-                # 查 DB 看是否有结果
-                from src.kernel.session_manager import db_lock
-                db = _rt_db
-                with db_lock:
-                    c = db.cursor()
-                    c.execute("SELECT role, generate_status, content FROM event_thread WHERE task_id=? AND role='agent' ORDER BY id DESC LIMIT 1", (task_id,))
-                    row = c.fetchone()
-                if row:
-                    yield f"data: {_json.dumps({'type': 'done', 'text': row[2] or ''})}\n\n"
+            missing = task is None
+        if missing:
+            # 内存缺失（跨进程/重启）：回落 DB 返回终态，而不是空流立即结束
+            user_row, agent_row = _db_lookup()
+            if agent_row:
+                gen = agent_row[1]
+                if gen == 2:
+                    yield _sse({"type": "done", "text": agent_row[2] or ""})
                 else:
-                    yield f"data: {_json.dumps({'type': 'error', 'text': '任务不存在'})}\n\n"
+                    yield _sse({"type": "error", "text": agent_row[2] or "对话执行失败"})
                 return
-        # 实时追加新事件
-        import time as _wt
-        timeout = _wt.time() + 300  # 5 分钟超时
+            if not user_row:
+                yield _sse({"type": "error", "text": "任务不存在"})
+                return
+            # 用户行存在但无 agent 行：可能是其它进程仍在执行，带心跳等待终态
+        # 实时追加新事件（带心跳保活）
+        timeout = _wt.time() + _CONV_STREAM_TIMEOUT_SEC
+        heartbeat_interval = _CONV_HEARTBEAT_INTERVAL_SEC
         while _wt.time() < timeout:
             await asyncio.sleep(0.5)
             with _conv_tasks_lock:
                 task = _conv_tasks.get(task_id)
                 if not task:
-                    break
-                new_events = task["events"][sent:]
-                sent = len(task["events"])
-                done = task["status"] in ("done", "error")
+                    new_events = []
+                    done = False
+                else:
+                    new_events = task["events"][sent:]
+                    sent = len(task["events"])
+                    done = task["status"] in ("done", "error")
             for evt in new_events:
-                yield f"data: {_json.dumps({'type': evt['type'], 'text': evt['data']})}\n\n"
+                yield _sse({"type": evt["type"], "text": evt["data"]})
+                last_yield = _wt.time()
             if done:
                 break
+            if not task:
+                # 跨进程：轮询 DB 终态，超过中断阈值则报错
+                user_row, agent_row = _db_lookup()
+                if agent_row:
+                    if agent_row[1] == 2:
+                        yield _sse({"type": "done", "text": agent_row[2] or ""})
+                    else:
+                        yield _sse({"type": "error", "text": agent_row[2] or "对话执行失败"})
+                    break
+                if not user_row:
+                    yield _sse({"type": "error", "text": "任务不存在"})
+                    break
+                if _conv_elapsed_seconds(user_row[3]) >= _CONV_DB_RUNNING_STALE_SEC:
+                    yield _sse({"type": "error", "text": "查询已中断（服务重启），请重新发送消息"})
+                    break
+            if _wt.time() - last_yield >= heartbeat_interval:
+                yield ": keepalive\n\n"
+                last_yield = _wt.time()
 
     return StreamingResponse(event_stream(), media_type="text/event-stream",
-                             headers={"Cache-Control": "no-cache", "Connection": "keep-alive"})
+                             headers={"Cache-Control": "no-cache", "Connection": "keep-alive",
+                                      "X-Accel-Buffering": "no"})
 
 
 @router.post("/{seq}/knowledge")

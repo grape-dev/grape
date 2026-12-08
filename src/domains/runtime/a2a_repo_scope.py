@@ -228,7 +228,8 @@ def bot_account_names() -> set[str]:
 
 def outbound_target_error(repo_key: str, account_names=None, *,
                           resolution_source: str = "",
-                          skip_provider_check: bool = False) -> str:
+                          skip_provider_check: bool = False,
+                          skip_account_check: bool = False) -> str:
     """出站前 owner/repo 硬校验（返回空串=通过，否则错误码）。
 
     与 :func:`src.kernel.repo_key.outbound_repo_key_error` 的分工：kernel 只做
@@ -239,12 +240,18 @@ def outbound_target_error(repo_key: str, account_names=None, *,
     ``resolution_source == managed_repos``（键由注册表命中）或调用方显式
     ``skip_provider_check``（可达性补录后已注册）时跳过运行时 provider 枚举——
     注册表证据强于平台卡目录，枚举退化不得把已注册仓判成非法前缀（审查 Required）。
+
+    Issue #5466：同一注册表证据也意味着跳过账号名启发式（``skip_account_check``）——
+    已注册仓允许 ``bot_username == owner`` 的自反部署形态；未注册/derived 键
+    （``resolution_source`` 为空）仍按既有语义拒绝账号名属主。
     """
     names = bot_account_names() if account_names is None else account_names
     return outbound_repo_key_error(
         repo_key, names,
         skip_provider_check=(skip_provider_check
-                             or resolution_source == RESOLUTION_SOURCE_MANAGED))
+                             or resolution_source == RESOLUTION_SOURCE_MANAGED),
+        skip_account_check=(skip_account_check
+                            or resolution_source == RESOLUTION_SOURCE_MANAGED))
 
 
 class IssueRepoScope:

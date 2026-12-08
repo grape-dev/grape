@@ -268,6 +268,24 @@ _CREATE_INDEX_RE = re.compile(
 # 被 `"UNIQUE" in sql.upper()` 子串判定误加唯一约束（Issue #5182 Nit）。
 _CREATE_INDEX_HEAD_RE = re.compile(r"^\s*CREATE\s+(UNIQUE\s+)?INDEX\s+IF\s+NOT\s+EXISTS\b", re.I)
 _CREATE_INDEX_WHERE_RE = re.compile(r"\bWHERE\b", re.I)
+
+# Issue #5444：MySQL 不支持部分唯一索引，但直接丢弃 WHERE 子句会把
+# predicated 唯一约束放大成全列唯一（general 会话被一并约束 → 新建对话恒复用）。
+# 对 chat_conversations 的防重索引改用「生成列 + 唯一索引」等价实现：
+# 仅任务会话（issue_number>0 AND repo_key<>'' AND conv_type='task'）生成业务键，
+# general 会话生成 NULL；MySQL 唯一索引允许多个 NULL，天然不约束 general。
+CHAT_CONV_PARTIAL_UNIQUE_INDEX = "idx_chat_conv_repo_issue"
+CHAT_CONV_DEDUPE_COLUMN = "conv_dedupe_key"
+CHAT_CONV_DEDUPE_EXPRESSION = (
+    "CASE WHEN issue_number > 0 AND repo_key <> '' AND conv_type = 'task' "
+    "THEN CONCAT(user_id, '|', repo_key, '|', issue_number) ELSE NULL END"
+)
+# VARCHAR(768) 足够容纳 user_id/repo_key/issue_number 各 191 字符 + 分隔符；
+# utf8mb4 下 768*4=3072 字节，恰好在 InnoDB DYNAMIC 行格式的唯一键上限内。
+CHAT_CONV_DEDUPE_COLUMN_DDL = (
+    f"`{CHAT_CONV_DEDUPE_COLUMN}` VARCHAR(768) "
+    f"GENERATED ALWAYS AS ({CHAT_CONV_DEDUPE_EXPRESSION}) VIRTUAL"
+)
 _PRAGMA_IGNORE_RE = re.compile(
     r"^\s*PRAGMA\s+(journal_mode|busy_timeout|synchronous|foreign_keys|locking_mode|cache_size|wal_autocheckpoint|temp_store)",
     re.I,
@@ -348,11 +366,61 @@ def _split_create_columns(body: str) -> list[str]:
     return cols
 
 
+def _ensure_chat_conv_partial_unique(raw_cursor, tbl: str, idx: str) -> None:
+    """用「生成列 + 唯一索引」模拟 chat_conversations 的部分唯一索引。
+
+    目标语义：仅 issue 绑定的任务会话防重；general 会话在生成列上为 NULL，
+    MySQL 唯一索引允许多个 NULL，故新建 general 会话不再撞 1062。
+    幂等：列/索引分别按 information_schema 判存在；并兼容并发建列/建索引。
+    """
+    raw_cursor.execute(
+        "SELECT COUNT(*) FROM information_schema.columns "
+        "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=%s AND COLUMN_NAME=%s",
+        (tbl, CHAT_CONV_DEDUPE_COLUMN),
+    )
+    row = raw_cursor.fetchone()
+    if not int((row[0] if row else 0) or 0):
+        try:
+            raw_cursor.execute(
+                f"ALTER TABLE `{tbl}` ADD COLUMN {CHAT_CONV_DEDUPE_COLUMN_DDL}")
+        except Exception as e:  # 并发启动另一实例已加列 → 1060，幂等放行
+            msg = str(e)
+            if not ("1060" in msg or "Duplicate column" in msg):
+                raise
+    raw_cursor.execute(
+        "SELECT COLUMN_NAME FROM information_schema.statistics "
+        "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=%s AND INDEX_NAME=%s "
+        "ORDER BY SEQ_IN_INDEX",
+        (tbl, idx),
+    )
+    existing = [r[0] for r in (raw_cursor.fetchall() or [])]
+    if existing and existing != [CHAT_CONV_DEDUPE_COLUMN]:
+        # 存量库仍是旧的全列唯一索引：交由迁移 010 DROP 后重建，这里不贸然
+        # 在线 DROP（避免启动期多实例并发破坏约束）。新库不会走到这条。
+        log.warning(
+            "mysql_compat: %s on %s is still full-column unique %s; "
+            "run scripts/migrations/010_chat_conv_partial_unique_mysql.py "
+            "--apply to converge to %s",
+            idx, tbl, existing, CHAT_CONV_DEDUPE_COLUMN)
+        return
+    if not existing:
+        try:
+            raw_cursor.execute(
+                f"CREATE UNIQUE INDEX `{idx}` ON `{tbl}` "
+                f"(`{CHAT_CONV_DEDUPE_COLUMN}`)")
+        except Exception as e:  # 并发启动另一实例已建索引 → 1061，幂等放行
+            msg = str(e)
+            if not ("1061" in msg or "Duplicate key name" in msg):
+                raise
+
+
 def execute_create_index_if_not_exists(raw_cursor, sql: str) -> bool:
     """执行 `CREATE [UNIQUE] INDEX IF NOT EXISTS ...`（MySQL 不支持 IF NOT EXISTS）。
 
     先查 information_schema.statistics 判存，不存在再建；TEXT/BLOB 列自动补 (191)
-    前缀（MySQL 键长限制）；部分索引（WHERE 子句）降级为全列唯一索引。返回是否
+    前缀（MySQL 键长限制）。带 WHERE 子句的部分 **唯一** 索引不再静默降级为全列
+    唯一索引（Issue #5444）：chat_conversations 的防重索引用生成列 + 唯一索引等价
+    实现，其余部分唯一索引显式跳过并 WARNING；非唯一索引丢弃 WHERE 无害。返回是否
     认领该语句（未匹配返回 False，调用方继续走翻译层）。
 
     Issue #5182：会话游标 `Cursor.execute` 与分域游标 `db_registry._CompatCursor`
@@ -368,8 +436,19 @@ def execute_create_index_if_not_exists(raw_cursor, sql: str) -> bool:
     mh = _CREATE_INDEX_HEAD_RE.match(sql)
     unique = "UNIQUE " if (mh and mh.group(1)) else ""
     idx, tbl, cols = m.group(1), m.group(2), m.group(3)
-    # MySQL 不支持部分索引（WHERE 子句），降级为全列唯一索引。
-    # m.group(4) 是 WHERE 子句，MySQL 端丢弃不用。
+    where = m.group(4)
+    # Issue #5444：部分 UNIQUE 索引不能再静默降级成全列唯一索引。
+    if unique and where:
+        if idx == CHAT_CONV_PARTIAL_UNIQUE_INDEX and tbl == "chat_conversations":
+            _ensure_chat_conv_partial_unique(raw_cursor, tbl, idx)
+        else:
+            # 无等价实现的部分唯一索引显式跳过并 WARNING，绝不放大约束语义。
+            log.warning(
+                "mysql_compat: skip partial unique index %s on %s "
+                "(MySQL has no partial index; refusing to widen to full-column "
+                "unique). WHERE %s", idx, tbl, where)
+        return True
+    # MySQL 不支持部分索引（WHERE 子句），非唯一索引丢弃 WHERE 无害。
     raw_cursor.execute(
         "SELECT COUNT(*) FROM information_schema.statistics "
         "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=%s AND INDEX_NAME=%s",

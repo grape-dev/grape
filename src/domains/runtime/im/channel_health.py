@@ -695,6 +695,20 @@ def health_rows() -> list[dict]:
     return rows
 
 
+def recent_successful_channels(user_id: Any, limit: int = 200) -> list[str]:
+    """该用户最近成功送达的渠道类型（MRU，最新在前）——Issue #5453 渠道优选。
+
+    只读复用 outbox 表（`grape_t_channel_outbound_card` 最近 `sent` 行）；读失败或
+    outbox 未迁移 → 空列表（调用方保持原顺序，不阻断通知）。
+    """
+    try:
+        from src.domains.runtime.im.outbox import recent_sent_channels
+        return recent_sent_channels(user_id, limit=limit)
+    except Exception as e:      # outbox 不可用只让对方回落默认顺序
+        log.debug("[im-channel-health] recent channels read skipped: %s", e)
+        return []
+
+
 def _wake_pending_rows(installation_id: str) -> None:
     """恢复成功后立即补投：清掉该安装 pending 行的暂停退避（best-effort）。
 
@@ -774,5 +788,5 @@ __all__ = [
     "PEER_STATE_REFRESH_SECONDS",
     "RECOVER_ACTIONS", "ChannelHealthState", "ChannelHealthStore",
     "ChannelHealthTracker", "HourlyLogAggregator", "log_summary",
-    "default_store", "health_rows", "recover_channel",
+    "default_store", "health_rows", "recover_channel", "recent_successful_channels",
 ]
