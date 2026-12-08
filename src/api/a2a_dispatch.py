@@ -13,6 +13,11 @@ from src.kernel.issue_ident import native_issue_number
 
 #: Issue #5434：handoff 事件同步投递的总超时（秒）。持锁派发/线程池回取同一把
 #: db_lock 会永久阻塞；超时后抛 A2ADispatchTimeout，排队 drain 侧回滚为 queued。
+# 数值口径（架构守护 B2 占位法，policy bound 非实测最终值）：
+#   _DEFAULT_DISPATCH_TIMEOUT_SECONDS=30.0 <undecided: 需要 bus.emit(handoff)
+#   端到端时长分布（p99）实测——超时即抛 A2ADispatchTimeout 并回滚为 queued>
+# 已有 env override（GRAPE_A2A_DISPATCH_TIMEOUT），测量到位后收敛最终值
+# （登记于 docs/issue-5418/pending-values.md 代登记节）。
 _DEFAULT_DISPATCH_TIMEOUT_SECONDS = 30.0
 
 

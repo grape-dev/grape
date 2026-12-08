@@ -11,12 +11,26 @@ import asyncio
 import os
 import sys
 
+import pytest
+
 ROOT = os.path.join(os.path.dirname(__file__), "..", "..", "..")
 sys.path.insert(0, ROOT)
 
 from src.domains.runtime.im import notify as N
 from src.domains.runtime.im.channel.capability import Capability
 from tests.runtime.im.conftest import FakeChannel, FakeEngine
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _ensure_outbox_schema():
+    """测试隔离（架构守护 MR !3290 条件 3）：本文件用例经 notify_user 直打真实
+    outbox 表，不得依赖其他测试/启动初始化先建 ``grape_t_channel_outbound_card``。
+
+    幂等跑启动迁移 001+004（建渠道表 + ensure_notify_outbox_schema 补列同源），
+    单独或靠前执行本文件时自建 schema，不再报 no such table。"""
+    from src.domains.runtime.im import engine_wiring
+    engine_wiring.run_startup_migration(engine_wiring.default_db_path())
+    yield
 
 
 def _fields(card):

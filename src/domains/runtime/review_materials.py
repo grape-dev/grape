@@ -8,8 +8,34 @@
 """
 from __future__ import annotations
 
+import os
+
 from dataclasses import dataclass, field
 from typing import Any, Callable, Mapping, Sequence
+
+# 数值口径（架构守护 B2 占位法，policy bound 非实测最终值）：
+#   _CLIP_BODY_LIMIT=20000 <undecided: 需要评论/事件 detail 正文字节数分布（p95）实测
+#     来收敛（超限静默截断，影响素材召回面）>
+#   _CLIP_TITLE_LIMIT=500 <undecided: 需要标题长度分布（p95）实测>
+#   _CLIP_SUMMARY_LIMIT=2000 <undecided: 需要摘要字段长度分布（p95）实测>
+#   _CLIP_DETAIL_SUMMARY_LIMIT=4000 <undecided: 需要事件 detail 摘要长度分布实测>
+#   _CLIP_DETAIL_TITLE_LIMIT=1000 <undecided: 需要事件 detail 标题长度分布实测>
+# 已有 env override（GRAPE_REVIEW_CLIP_*），测量到位后收敛最终值
+# （见 docs/issue-5416/pending-values.md）。
+
+
+def _clip_env_int(name: str, default: int) -> int:
+    try:
+        return max(1, int(os.environ.get(name, str(default))))
+    except Exception:
+        return default
+
+
+_CLIP_BODY_LIMIT = _clip_env_int("GRAPE_REVIEW_CLIP_BODY", 20000)
+_CLIP_TITLE_LIMIT = _clip_env_int("GRAPE_REVIEW_CLIP_TITLE", 500)
+_CLIP_SUMMARY_LIMIT = _clip_env_int("GRAPE_REVIEW_CLIP_SUMMARY", 2000)
+_CLIP_DETAIL_SUMMARY_LIMIT = _clip_env_int("GRAPE_REVIEW_CLIP_DETAIL_SUMMARY", 4000)
+_CLIP_DETAIL_TITLE_LIMIT = _clip_env_int("GRAPE_REVIEW_CLIP_DETAIL_TITLE", 1000)
 
 SOURCE_ISSUE_DETAIL = "issue_detail"
 SOURCE_ISSUE_COMMENT = "issue_comment"
@@ -178,7 +204,7 @@ def _as_text(value: Any) -> str:
     return value if isinstance(value, str) else str(value)
 
 
-def _clip(value: Any, limit: int = 20000) -> str:
+def _clip(value: Any, limit: int = _CLIP_BODY_LIMIT) -> str:
     text = _as_text(value)
     return text if len(text) <= limit else text[:limit] + "…"
 
@@ -203,9 +229,9 @@ def _normalize_comments(raw: Any, source: str) -> list[MaterialItem]:
             source=source,
             ref=_id_of(one),
             author=_author_of(one),
-            title=_clip(one.get("title"), 500),
+            title=_clip(one.get("title"), _CLIP_TITLE_LIMIT),
             body=_clip(one.get("body")),
-            summary=_clip(one.get("summary"), 2000),
+            summary=_clip(one.get("summary"), _CLIP_SUMMARY_LIMIT),
             extra=dict(one),
         ))
     return items
@@ -215,12 +241,12 @@ def _normalize_detail(raw: Any, source: str, fallback_ref: str = "") -> Material
     if not isinstance(raw, Mapping) or not raw:
         return None
     body = _clip(raw.get("body") or raw.get("result"))
-    summary = _clip(raw.get("summary") or raw.get("result"), 4000)
+    summary = _clip(raw.get("summary") or raw.get("result"), _CLIP_DETAIL_SUMMARY_LIMIT)
     return MaterialItem(
         source=source,
         ref=_id_of(raw) or fallback_ref,
         author=_author_of(raw),
-        title=_clip(raw.get("title"), 1000),
+        title=_clip(raw.get("title"), _CLIP_DETAIL_TITLE_LIMIT),
         body=body,
         summary=summary,
         extra=dict(raw),
@@ -243,7 +269,7 @@ def _normalize_skills(raw: Any) -> list[MaterialItem]:
                 author="",
                 title=name,
                 body=_clip(content),
-                summary=_clip(content, 2000),
+                summary=_clip(content, _CLIP_SUMMARY_LIMIT),
                 extra=dict(one),
             ))
         elif one:
@@ -251,7 +277,7 @@ def _normalize_skills(raw: Any) -> list[MaterialItem]:
                 source=SOURCE_SKILL_DOC,
                 title=_as_text(one),
                 body=_clip(one),
-                summary=_clip(one, 2000),
+                summary=_clip(one, _CLIP_SUMMARY_LIMIT),
             ))
     return items
 

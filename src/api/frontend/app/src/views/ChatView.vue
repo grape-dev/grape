@@ -742,6 +742,10 @@ const bodyLoading = ref(false)
 const bodyError = ref(false)
 // Issue #5445：滚动跟随条件化——仅当用户位于底部时自动跟随，上滑离开底部后锁定阅读位置。
 const SCROLL_BOTTOM_TOLERANCE = 32
+// Policy bound (arch gate B2, Issue #5445): 32px bottom-detection tolerance is
+// not a measured value. <undecided: needs measured sub-pixel/async height
+// drift on target browsers to tighten; env override not applicable for compiled
+// frontend constants. Tracked in docs/issue-5416/pending-values.md.>
 const followBottom = ref(true)
 const showScrollBottom = ref(false)
 let scrollRafId = 0
@@ -1456,6 +1460,10 @@ function scrollToBottom() {
     el.scrollTop = el.scrollHeight
   }
   if (programmaticScrollTimer) clearTimeout(programmaticScrollTimer)
+// Policy bound (arch gate B2, Issue #5445): 1000ms programmatic-scroll settle
+// window is not a measured value. <undecided: needs measured smooth-scroll
+// settle duration on target browsers; env override not applicable for compiled
+// frontend constants. Tracked in docs/issue-5416/pending-values.md.>
   programmaticScrollTimer = setTimeout(function () {
     programmaticScrollTimer = 0
     programmaticScroll = false

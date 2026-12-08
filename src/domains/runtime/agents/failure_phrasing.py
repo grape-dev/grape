@@ -98,8 +98,23 @@ _TARGET_RE = re.compile(r"(?P<path>[A-Za-z0-9_./\\-]+\.[A-Za-z0-9]+):(?P<line>\d
 _TARGET_LINE_RE = re.compile(r"(?P<path>[A-Za-z0-9_./\\-]+\.[A-Za-z0-9]+)\s*(?:第)?\s*(?P<line>\d+)\s*行")
 _ISSUE_WORKSPACE_RE = re.compile(r"[/\\]issues[/\\][^/\\]+[/\\][^/\\]+[/\\]")
 _WORKSPACES_RE = re.compile(r"[/\\]workspaces[/\\]")
-_SUMMARY_MAX = 120
-_LOG_TEXT_MAX = 8000
+
+
+def _env_int(name: str, default: int) -> int:
+    """惰性读取 env，避免导入期 int() 非数字崩溃（与 review_materials 同口径）。"""
+    try:
+        return max(1, int(os.environ.get(name, str(default))))
+    except Exception:
+        return default
+
+
+# 数值口径（架构守护 B2 占位法，policy bound 非实测最终值）：
+#   _SUMMARY_MAX=120 <undecided: 需要失败事件摘要长度分布（p95）实测>
+#   _LOG_TEXT_MAX=8000 <undecided: 需要失败日志尾部长度与卡片渲染成本分布实测>
+# 均有 env override（GRAPE_FAILURE_*），测量到位后收敛最终值
+# （见 docs/issue-5416/pending-values.md 代登记节）。
+_SUMMARY_MAX = _env_int("GRAPE_FAILURE_SUMMARY_MAX", 120)
+_LOG_TEXT_MAX = _env_int("GRAPE_FAILURE_LOG_TEXT_MAX", 8000)
 
 
 def resolve_scope(scope=None) -> str:

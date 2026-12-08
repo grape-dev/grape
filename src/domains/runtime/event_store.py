@@ -370,6 +370,13 @@ def append_queued_a2a_event(repo_key: str, *, issue_id: str, agent_type: str,
 
 # ====== Issue #5418：A2A 目标引擎不可达时的持久排队 ======
 A2A_QUEUE_REASON_ENGINE_UNREACHABLE = "engine_unreachable"
+# 数值口径（架构守护 B2 占位法，policy bound 非实测最终值）：
+#   A2A_QUEUE_TTL_DEFAULT_SECONDS=86400 <undecided: 需要目标引擎最长不可达窗口
+#     （多实例滚动升级/故障恢复时长分布 p99）实测——TTL 过短丢排队事件，过长积压>
+#   A2A_QUEUE_RETRY_BACKOFF_DEFAULT_SECONDS=30 <undecided: 需要目标引擎恢复时长
+#     分布（p95）实测来收敛续投退避>
+# 已有 env override（GRAPE_A2A_QUEUE_*），测量到位后收敛最终值
+# （见 docs/issue-5418/pending-values.md）。
 A2A_QUEUE_TTL_DEFAULT_SECONDS = 86400
 A2A_QUEUE_RETRY_BACKOFF_DEFAULT_SECONDS = 30
 

@@ -3993,10 +3993,19 @@ _conv_tasks_lock = _conv_threading.RLock()
 _conv_active: dict = {}
 _conv_queues: dict = {}
 # DB 兜底「生成中」的最长保留窗口：超过即视为服务中断（与 stall 阈值一致）。
-_CONV_DB_RUNNING_STALE_SEC = 600
+# 数值口径（架构守护 B2 占位法，policy bound 非实测最终值）：
+#   _CONV_DB_RUNNING_STALE_SEC=600 <undecided: 需要「DB 生成中→流端真实产出」
+#     空窗分布（p99）实测来收敛（过短误判中断，过长卡 SSE 等待）>
+#   _CONV_HEARTBEAT_INTERVAL_SEC=12 <undecided: 需要代理/网关空闲断连窗口实测
+#     （心跳须小于该窗口并留余量）>
+#   _CONV_STREAM_TIMEOUT_SEC=300 <undecided: 需要会话流式总时长分布（p95）
+#     实测来收敛>
+# 均有 env override（CONVERSATION_*），测量到位后收敛最终值
+# （登记于 docs/issue-5416/pending-values.md 代登记节，归属 Issue #5429）。
+_CONV_DB_RUNNING_STALE_SEC = float(os.environ.get("CONVERSATION_DB_RUNNING_STALE_SEC", "600"))
 # SSE 空闲心跳间隔与流总超时（秒）
-_CONV_HEARTBEAT_INTERVAL_SEC = 12
-_CONV_STREAM_TIMEOUT_SEC = 300
+_CONV_HEARTBEAT_INTERVAL_SEC = float(os.environ.get("CONVERSATION_HEARTBEAT_INTERVAL_SEC", "12"))
+_CONV_STREAM_TIMEOUT_SEC = float(os.environ.get("CONVERSATION_STREAM_TIMEOUT_SEC", "300"))
 
 # 清理过期任务（>30 分钟）
 def _cleanup_conv_tasks():
