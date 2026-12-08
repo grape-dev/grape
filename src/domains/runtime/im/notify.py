@@ -105,6 +105,57 @@ _KIND_META = {
 _STALL_KINDS = frozenset({"stalled", "runtime_stalled", "runtime_blocked"})
 
 
+def task_chat_url(repo_key: str, conv_id: str) -> str:
+    """会话深链：/app/<owner>/<repo>/#chat/<conv_id>。
+
+    awaiting / pending_review / task 的会话按钮目标——直达 Chat 视图并选中该会话
+    （ChatView.openConvId 原生支持 conv_id 直连）。conv_id 为 UUID，无 / 与 :，
+    hash 路由往返安全。基址口径同 task_conv_url。
+    """
+    try:
+        from src.kernel.repo_key import split_owner_repo
+
+        if not repo_key or not conv_id:
+            return ""
+        owner, repo = split_owner_repo(repo_key)
+        if not owner or not repo:
+            return ""
+        from src.domains.runtime.handoff_guard import _public_base
+
+        base = _public_base()
+        if not base:
+            return ""
+        return f"{base}/app/{owner}/{repo}/#chat/{conv_id}"
+    except Exception:
+        return ""
+
+
+def task_conv_url(repo_key: str, issue_number) -> str:
+    """任务详情页深链：/app/<owner>/<repo>/#tasks/<N>。
+
+    error / handoff_alert 的主按钮目标（排障现场：结果/日志/重派入口都在任务详情页）。
+    基址同 event_detail_url 口径：meta web_base_url → 公网可达才出，否则返回空。
+    """
+    try:
+        from src.kernel.repo_key import split_owner_repo
+        from src.kernel.issue_ident import native_issue_number
+
+        n = native_issue_number(issue_number or 0)
+        if not repo_key or not n:
+            return ""
+        owner, repo = split_owner_repo(repo_key)
+        if not owner or not repo:
+            return ""
+        from src.domains.runtime.handoff_guard import _public_base
+
+        base = _public_base()
+        if not base:
+            return ""
+        return f"{base}/app/{owner}/{repo}/#tasks/{n}"
+    except Exception:
+        return ""
+
+
 def issue_url(repo_key: str, issue_number: int) -> str:
     """repo_key → Issue 公开页（host/路径按平台卡方言派生；坏值 → 空）。"""
     try:
@@ -204,28 +255,58 @@ def build_card(kind: str, *, text: str, repo_key: str = "", issue_number: int = 
         blocks.append(fields_block(*pairs))
 
     open_action = None
-    if conv_id and kind != "handoff_alert":
-        # 交接告警只留「事件详情」URL 按钮：卡片的 action 按钮依赖飞书回调地址，
-        # 回调没配好时点下去会落到平台首页（用户实测），不如统一走普通 URL。
+    if kind in ("awaiting", "pending_review", "task") and conv_id:
+        # 按钮/编号按 kind 分流（Issue #6139 用户裁定，2026-12-07 二次修正）：
+        # · awaiting / pending_review —— 「进入会话」PRIMARY 主按钮：点击直达 Chat 视图
+        #   并选中该需求会话（澄清/审核的交流现场，不是任务详情页）；
+        # · task —— 知会场景保留同款会话入口（DEFAULT 次级）；
+        # · error / handoff_alert —— 不出会话按钮（见下方 #tasks 深链）。
+        # URL 形态 #chat/<conv_id>：conv_id 为 UUID，无 / 与 :，hash 路由
+        # encodeURIComponent/decodeURIComponent 往返安全；ChatView.openConvId
+        # 原生支持 conv_id 直连。不用 issue:N:repo 形态（含 / 会被 hash 拆断）。
+        _chat_url = ""
+        try:
+            _chat_url = task_chat_url(repo_key, conv_id)
+        except Exception:
+            _chat_url = ""
+        _prim = kind in ("awaiting", "pending_review")
         open_action = Action(
-            id="task-open", label="💬 进入任务会话", style=ButtonStyle.PRIMARY,
-            params={"repo_key": repo_key,
-                    "issue_number": f"#{issue_number}" if issue_number else "",
-                    "conv_id": conv_id},
+            id="task-open", label="💬 进入会话",
+            style=ButtonStyle.PRIMARY if _prim else ButtonStyle.DEFAULT,
+            url=_chat_url,
+            params=({} if _chat_url else {"repo_key": repo_key,
+                       "issue_number": f"#{issue_number}" if issue_number else "",
+                       "conv_id": conv_id}),
         )
         blocks.append(row_block(open_action))
         if numbered:
-            # 仅文本降级版带编号选项：无按钮渠道会渲染成「1. 进入任务会话 · 回复数字选择」
+            # 仅文本降级版带编号选项：无按钮渠道会渲染成「1. 进入会话 · 回复数字选择」
             blocks.append(select_block("回复数字处理", [open_action]))
 
-    # 交接异常告警要的是「出问题的 event」，VCS 的 Issue 页对排查没意义 → 这个 kind
-    # 只出事件详情按钮（Issue #5453 不为它新增 Issue 链接）。
     url = issue_url(repo_key, issue_number)
-    if url and kind != "handoff_alert":
+    _detail_first = kind in ("error", "handoff_alert")
+    if url and not _detail_first:
         blocks.append(row_block(Action(id="open-issue", label="🔗 查看 Issue", url=url)))
-    if event_url:
+    if _detail_first:
+        # 事件详情页深链（error/handoff_alert 主按钮，用户裁定 2026-12-08）：
+        # 失败原因与重派入口都在事件详情页（失败详情卡片 + 重新派发确认框），
+        # 比需求详情页更贴近排障动作。seq 从 payload 不可得时回退需求详情页。
+        _tasks_url = ""
+        try:
+            _tasks_url = task_conv_url(repo_key, issue_number)
+        except Exception:
+            _tasks_url = ""
+        if event_url:
+            blocks.append(row_block(Action(id="open-event", label="🔎 查看事件详情",
+                                           style=ButtonStyle.PRIMARY, url=event_url)))
+        elif _tasks_url:
+            blocks.append(row_block(Action(id="open-tasks", label="📋 查看需求详情",
+                                           style=ButtonStyle.PRIMARY, url=_tasks_url)))
+    if event_url and not _detail_first:
+        # 非 error/handoff kind 的事件链接（如有）保持次级
         blocks.append(row_block(Action(id="open-event", label="🔎 查看事件详情",
-                                       style=ButtonStyle.PRIMARY, url=event_url)))
+                                       style=ButtonStyle.DEFAULT,
+                                       url=event_url)))
         if numbered:
             # 无富文本/无按钮的渠道：链接必须落进正文，否则点了没处可去
             blocks.append(text_block(f"🔎 事件详情：{event_url}"))
@@ -1115,12 +1196,56 @@ def schedule_notify(user_id: int | str, kind: str, text: str, **kw) -> bool:
     return True
 
 
+# Issue #6139：三族通知（task / awaiting / pending_review）的会话模板唯一实现。
+# 此前 issues_center 三份协程各拼一份 add_message 文案，降级口径与措辞容易漂移；
+# 现在模板只在这里维护，入口只负责把业务正文传进来。
+_CONV_NOTE_HEADERS = {
+    "task": "📋 任务已分配 · Issue #{n}",
+    "awaiting": "❓ 需要你补充信息 · Issue #{n}",
+    "pending_review": "🔎 需要你审核确认 · Issue #{n}",
+}
+
+
+def _write_conv_note(conv_id: str, kind: str, *, issue_number: "int | str" = 0,
+                     repo_key: str = "", issue_title: str = "", body: str = "") -> bool:
+    """把一条通知模板写入任务会话（唯一实现，Issue #6139）。
+
+    与旧三协程逐字对齐：
+    - task：标题 + 仓库 + 「去任务中心查看」指引（不含正文，上下文由建会话预写）；
+    - awaiting / pending_review：标题 + 仓库 +（Issue 标题）+ 正文。
+    返回是否成功写入（无 conv_id / 未知 kind → False）。
+    """
+    if not conv_id:
+        return False
+    header = _CONV_NOTE_HEADERS.get(kind)
+    if not header:
+        return False
+    try:
+        from src.kernel.repo_key import from_repo_key
+        _repo_full = from_repo_key(repo_key) or repo_key
+    except Exception:  # noqa: BLE001 - 只影响展示
+        _repo_full = repo_key
+    lines = [header.format(n=issue_number), "", f"仓库: {_repo_full}"]
+    if kind != "task" and (issue_title or "").strip():
+        lines.append(f"标题: {issue_title}")
+    lines += ["", body]
+    try:
+        from src.kernel.session_manager import add_message
+        add_message(conv_id, "agent", "\n".join(lines))
+        return True
+    except Exception as e:  # noqa: BLE001 - 会话写失败不阻断通知扇出
+        log.warning("[im-notify] write conv note failed conv=%s kind=%s: %s", conv_id, kind, e)
+        return False
+
+
 def notify_issue_event(repo_key: str, issue_number: "int | str", kind: str, text: str,
                        conv_id: str = "", event_url: str = "",
                        fields: Iterable | None = None, attempt: int = 0,
                        issue_title: str = "", event_key: str = "", stage: str = "",
                        stalled_minutes: float = 0, reason: str = "",
-                       question_text: str = "", retry_url: str = "") -> None:
+                       question_text: str = "", retry_url: str = "",
+                       pr_titles: Iterable[str] | None = None,
+                       dedupe: bool = True) -> bool:
     """按 repo/issue 解析归属用户后扇出（auto-finalize / review-pass 等路径用）。
 
     ``fields`` / ``attempt``：结构化告警的业务字段与「连续 N 次」计数（Issue #5425）。
@@ -1130,17 +1255,55 @@ def notify_issue_event(repo_key: str, issue_number: "int | str", kind: str, text
     归属解析时拿到的 Issue 标题——两者都没有时卡片跳标题字段。
     ``event_key`` / ``stage`` / ``stalled_minutes`` / ``reason`` / ``question_text`` /
     ``retry_url``：Issue #5453 停滞 episode 幂等键与停滞卡片四要素。
+    ``pr_titles``（Issue #6139）：待澄清/待审核/失败通知的卡片要说清「哪个 PR」，
+    缺省为空，既有调用方行为不变。
+    ``dedupe``（Issue #6139 QA）：透传防抖开关；返回「是否真正产生一次通知动作」
+    （无归属人/未入队 → False），供失败终态通知据此决定是否落「已通知」标记
+    （投递失败必须保留可重试）。
     """
     uid, conv, _title = _issue_owner(repo_key, issue_number)
     if not uid:
         log.info("[im-notify] no owner for %s#%s, skip kind=%s", repo_key, issue_number, kind)
-        return
-    schedule_notify(uid, kind, text, repo_key=repo_key, issue_number=issue_number,
+        return False
+    # #6139（2026-12-08）：dedupe 透传——调用方自带纪元级防抖（如失败告警的
+    # FAILURE_ALERTED{epoch} marker）时传 False，避免 outbox 同单号幂等把新纪元
+    # 通知吞掉（INSERT OR IGNORE 对历史 sent/failed 行静默）。
+    return schedule_notify(uid, kind, text, repo_key=repo_key, issue_number=issue_number,
                     conv_id=conv_id or conv, event_url=event_url,
                     card_fields=_norm_card_fields(fields), attempt=int(attempt or 0),
-                    issue_title=str(issue_title or _title or ""), event_key=event_key, stage=stage,
+                    issue_title=str(issue_title or _title or ""),
+                    event_key=event_key, stage=stage,
                     stalled_minutes=stalled_minutes, reason=reason,
-                    question_text=question_text, retry_url=retry_url)
+                    question_text=question_text, retry_url=retry_url,
+                    pr_titles=pr_titles, dedupe=dedupe)
+
+
+async def notify_issue_event_async(repo_key: str, issue_number: "int | str", kind: str, text: str,
+                                   *, user_id=None, conv_id: str = "", issue_title: str = "",
+                                   pr_titles: Iterable[str] | None = None,
+                                   conv_note_text: str = "", event_url: str = "",
+                                   fields: Iterable | None = None, attempt: int = 0) -> dict:
+    """统一通知入口（异步版，Issue #6139）：写会话模板 + 扇出到用户全部渠道。
+
+    三族通知（task / awaiting / pending_review）共用这一份实现：模板写入统一走
+    ``_write_conv_note``，扇出统一走 ``notify_user``，降级口径由调用方一处维护。
+    ``user_id`` 缺省时按 repo/issue 解析归属；显式传入（已知收件人）时不再重复解析。
+    """
+    if user_id is None:
+        uid, conv, title = _issue_owner(repo_key, issue_number)
+    else:
+        uid, conv, title = norm_uid(user_id or 0), "", ""
+    _conv = conv_id or conv
+    if conv_note_text:
+        _write_conv_note(_conv, kind, issue_number=issue_number, repo_key=repo_key,
+                         issue_title=issue_title or title, body=conv_note_text)
+    if not uid:
+        log.info("[im-notify] no user for %s#%s, skip kind=%s", repo_key, issue_number, kind)
+        return {"sent": [], "failed": [], "skipped": {}}
+    return await notify_user(uid, kind, text, repo_key=repo_key, issue_number=issue_number,
+                             conv_id=_conv, issue_title=str(issue_title or title or "").strip(),
+                             pr_titles=pr_titles, event_url=event_url,
+                             card_fields=_norm_card_fields(fields), attempt=int(attempt or 0))
 
 
 def notify_repo_group(repo_key: str, kind: str, text: str, *, issue_number: int = 0,
@@ -1221,6 +1384,7 @@ def notify_repo_group(repo_key: str, kind: str, text: str, *, issue_number: int 
         return res
 
 
-__all__ = ["notify_user", "notify_issue_event", "notify_repo_group", "schedule_notify",
+__all__ = ["notify_user", "notify_issue_event", "notify_issue_event_async",
+           "notify_repo_group", "schedule_notify",
            "build_card", "build_cards_from_payload", "active_targets", "p2p_chat_id",
            "stats", "issue_url", "resolve_engine", "set_running_app"]

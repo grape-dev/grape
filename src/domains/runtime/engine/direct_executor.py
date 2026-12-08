@@ -1551,8 +1551,32 @@ if (_delivery_ctx or _pr_num) else "",
         if _fail_errors_json is not None:
             update_task_status(task_id, new_status, exit_code=exit_code,
                                result_text=result_text, errors=_fail_errors_json)
+            # Issue #6139：direct 路径终态失败同样触发 error 卡（与 fail_task
+            # 的 _notify_terminal_failure 同口径）——此前 direct executor 判死
+            # 只落库不通知，用户在 IM 侧看不到任务挂了。
+            if new_status == "failed":
+                try:
+                    from src.domains.runtime.engine.service import (
+                        _notify_terminal_failure, get_task)
+                    _tk = get_task(task_id)
+                    if _tk:
+                        _notify_terminal_failure(task_id, _tk, result_text,
+                                                 exit_code or 1, "", "failed")
+                except Exception as _ne:
+                    log.debug(f"[im-notify] terminal failure notify (direct) failed task={task_id}: {_ne}")
         else:
             update_task_status(task_id, new_status, exit_code=exit_code, result_text=result_text)
+            # Issue #6139：exit≠0 的直接失败（无结构化 errors）同样触发终态 error 卡
+            if new_status == "failed":
+                try:
+                    from src.domains.runtime.engine.service import (
+                        _notify_terminal_failure, get_task)
+                    _tk = get_task(task_id)
+                    if _tk:
+                        _notify_terminal_failure(task_id, _tk, result_text,
+                                                 exit_code or 1, "", "failed")
+                except Exception as _ne:
+                    log.debug(f"[im-notify] terminal failure notify (direct-exit) failed task={task_id}: {_ne}")
     else:
         _update_direct_task(seq, new_status, exit_code=exit_code,
                             result_text=result_text, errors=_fail_errors_json)
