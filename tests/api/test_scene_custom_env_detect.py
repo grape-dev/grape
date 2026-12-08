@@ -148,3 +148,64 @@ def test_detect_job_runs_and_reports(monkeypatch):
     assert detect_mod.get_detect_job(job_id, scene_id="other-scene", user_id=1) is None
     assert detect_mod.get_detect_job(job_id, scene_id="s1", user_id=2) is None
     assert detect_mod.get_detect_job(job_id, scene_id="s1", user_id=1) is not None
+
+
+def test_assigned_script_vars_are_not_sent_to_the_model(monkeypatch):
+    """脚本内赋值的 RUN 不该出现在模型 prompt 里（它是 mktemp 出来的）。"""
+    import src.domains.mgmt.scene_env_detect as m
+
+    content = (
+        "RUN=\"$(mktemp -d \"$TMP/run.XXXXXX\")\"\n"
+        "| `HUAWEI_AK` | 华为云 Access Key |\n"
+    )
+    monkeypatch.setattr(m, "_skill_text", lambda sid: ("demo", "demo", content))
+    seen = {}
+
+    def fake_chat(prompt, stats=None):
+        seen["prompt"] = prompt
+        return '{"required":[{"name":"HUAWEI_AK","fill":"华为云 AK","example":"20 位"}],"other":[]}'
+
+    monkeypatch.setattr(m, "_chat", fake_chat)
+    _name, req, _other = m._skill_result(9001, "sre", {}, "zh")
+    assert "RUN=" not in seen["prompt"] and "- RUN" not in seen["prompt"]
+    assert [r["name"] for r in req] == ["HUAWEI_AK"]
+
+
+def test_model_may_not_invent_variables(monkeypatch):
+    """模型凭空补的 TASK_ID / BUILD_ENV 不在候选集里，必须丢弃。"""
+    import src.domains.mgmt.scene_env_detect as m
+
+    content = "| `VODTOKEN` | Grape 用户 API key |\n"
+    monkeypatch.setattr(m, "_skill_text", lambda sid: ("demo", "demo", content))
+    monkeypatch.setattr(
+        m, "_chat",
+        lambda prompt, stats=None: '{"required":[{"name":"TASK_ID"},{"name":"BUILD_ENV"},'
+                                   '{"name":"VODTOKEN","fill":"用户 API key"}],"other":[]}',
+    )
+    _name, req, _other = m._skill_result(9002, "vod", {}, "zh")
+    assert [r["name"] for r in req] == ["VODTOKEN"]
+
+
+def test_stripped_platform_alias_is_reserved():
+    """文档里的 $WORK_BRANCH 是 GRAPE_WORK_BRANCH 的解析别名，不能当成用户输入。"""
+    import src.domains.mgmt.scene_env_detect as m
+
+    assert m._is_platform("WORK_BRANCH")
+    assert m._is_platform("GRAPE_WORK_BRANCH")
+
+
+def test_credential_candidate_survives_assignment_example(monkeypatch):
+    """凭据类变量同时出现在表格行与 `VAR=` 示例里时，仍应保留（不能按脚本内部值剔除）。"""
+    import src.domains.mgmt.scene_env_detect as m
+
+    content = (
+        "| `HUAWEICLOUD_SDK_AK` | 华为云凭证 |\n"
+        "示例：`HUAWEICLOUD_SDK_AK=your-ak`\n"
+    )
+    monkeypatch.setattr(m, "_skill_text", lambda sid: ("demo", "demo", content))
+    monkeypatch.setattr(
+        m, "_chat",
+        lambda prompt, stats=None: '{"required":[{"name":"HUAWEICLOUD_SDK_AK","fill":"华为云 AK"}],"other":[]}',
+    )
+    _name, req, _other = m._skill_result(9003, "sre", {}, "zh")
+    assert [r["name"] for r in req] == ["HUAWEICLOUD_SDK_AK"]

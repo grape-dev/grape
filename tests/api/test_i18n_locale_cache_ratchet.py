@@ -23,16 +23,16 @@ SHELL = pathlib.Path(__file__).resolve().parent.parent.parent / "src" / "api" / 
 LOCALES = SHELL / "locales"
 
 
-LOCALE_FINGERPRINT = '93929b7d115482ef'  # 重算: #5486 场景未就绪提示移包（tasks.json zh/en create.scene_not_ready_* 各 +2 键）
+LOCALE_FINGERPRINT = '0a4fc5c2c1419b3f'  # 重算: 并入 dev@dd9d929afa 后合并树实测指纹（#5486 提示移包 + dev skills.json 词条）
 # 页面 → (当前 cacheVer, 历史下界=base 分支 arch-weekly-11 取值)
 # 2026-12-04 D1：#5462/#5515 语言包新增词条（chat.plugin.*/plugins.deeplink_not_found/
 # skills.scene_apply_guide.*）入库后指纹变化，四页 cacheVer 同步抬档。
-# 2026-12-08：#5486 followup 同款抬档（162→163 / 20261208-6→-7 / 124→125×2）。
+# 2026-12-08：#5486 followup 同款抬档（162→163 / 20261208-6→-7 / 124→125×2）；并入 dev 后再抬（163→164 / -7→-8 / 125→126×2）。
 CACHE_VER = {
-    'index.html': ('163', '53'),
-    'admin.html': ('20261208-7', '20261114-23'),
-    'register.html': ('125', '45'),
-    'forgot.html': ('125', '45'),
+    'index.html': ('164', '53'),
+    'admin.html': ('20261208-8', '20261114-23'),
+    'register.html': ('126', '45'),
+    'forgot.html': ('126', '45'),
 }
 
 # 各页面 cacheVer 的取法（三份 auth 页是内联 IIFE，admin 走 I18N.init）

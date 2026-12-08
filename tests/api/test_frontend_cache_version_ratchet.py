@@ -40,7 +40,7 @@ FROZEN = {
         'feedback-dialog.js': '50',
         'host-status.js': '1',
         'im-channel.js': '58',
-        'issues-view.js': '96',
+        'issues-view.js': '97',
         'jquery.min.js': '1',
         'knowledge-view.js': '49',
         'login-view.js': '2',
@@ -60,7 +60,7 @@ FROZEN = {
         'repos-view.js': '80',
         'runtimes-view.js': '109',
         'sandbox-view.js': '17',
-        'scene-market.js': '68',
+        'scene-market.js': '71',
         'skills-view.js': '109',
         'tokens.css': '3',        'vue.global.prod.min.js': '1',
         'worker-name.js': '2',
@@ -173,7 +173,7 @@ def test_register_and_forgot_agree():
 # （版本, 指纹）对与上方 FROZEN（同一次提交）。
 
 # all-views.css 与其源的（页面版本, 内容指纹）配对登记
-ALL_VIEWS = ('188', '39cd65716a46b25f')  # 重算: #5486 followup——IssuesView 场景未就绪提示移 locales（t() 键名变更，.vue 字节变）
+ALL_VIEWS = ('188', '66833ef082437f68')  # 重算: 并入 dev@dd9d929afa 后合并树实测指纹（IssuesView 场景文案移 locales + dev 场景名/语言包改动）
 # admin 三件：AdminView.vue（非 scoped，样式走 admin-view.css）+ 只被 admin chunk
 # 引用的 AdminChannels/AdminPlatforms（其 CSS 并入 admin-view.css，不进 all-views）
 ALL_VIEWS_EXCLUDED = {"AdminView.vue", "AdminChannels.vue", "AdminPlatforms.vue"}
