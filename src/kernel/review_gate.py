@@ -1,20 +1,20 @@
-"""Issue #5409: PR 审查门禁命令的探测式解析。
+"""Issue #5409: PR 审查门禁命令的映射优先与统一记录口径。
 
 背景：PR 审查任务模板/任务锚点 gate 段曾硬编码 ``scripts/run-checks.sh``，
 但该脚本并非各接入仓通用；脚本缺失时整段门禁降级、QA 自行组合命令、记录
 口径不可比。
 
-本模块把「仓库 → 门禁命令」的判定收敛为单一可测入口：
+职责收敛（Issue #5409 复审）：
+- **探测单一原语**：仓库资产探测统一复用基线的
+  ``repogit.probe_gate_entry``（按被审 head ref 探测 + 校验 Makefile
+  ``lint``/``test`` 目标 + 组成脚本回退），本模块不再自带一套默认分支探测；
+- **映射优先**：场景 ``REVIEW_GATE_COMMANDS`` > 模板层
+  ``configs/review-gate-mapping.json``，映射非空时不探测；
+- **统一记录格式**：把映射/探测/降级结果渲染为同一 ``gate_source`` /
+  ``executed`` / ``not_observed`` 口径，一次 QA prompt 只呈现一套门禁段。
 
-1. **映射优先**：场景/模板层显式配置的命令优先于自动探测；
-2. **探测回退链**：``scripts/run-checks.sh`` → ``Makefile`` →
-   ``scripts/check-all.sh`` / ``scripts/check-arch.py`` → ``scripts/check-flyway.sh``；
-3. **标准降级**：仓库没有任何约定门禁时，不声称门禁通过，命令置空并显式
-   列出未观察项，统一记录格式。
-
-Kernel 层不 import domains；真正的仓库资产探测发生在 agent 工位或 prompt
-生成侧的 VCS 读路径。调用方把已存在的仓库相对路径集合传给
-:func:`probe_gate_plan`，或把探测结果作为 plan 传给 :func:`render_gate_section`。
+探测结果的归一化与降级装配由 :func:`plan_from_probe_entry` /
+:func:`degraded_gate_plan` 完成；:func:`render_gate_section` 只负责渲染。
 """
 
 from __future__ import annotations
@@ -33,9 +33,6 @@ CHECK_FLYWAY = "scripts/check-flyway.sh"
 SOURCE_MAPPING = "scene_mapping"
 SOURCE_PROBE = "probe"
 SOURCE_DEGRADED = "degraded"
-
-# prompt 生成侧预探测的仓库门禁候选资产（顺序即回退优先级）。
-PROBE_CANDIDATES = (RUN_CHECKS, MAKEFILE, CHECK_ALL, CHECK_ARCH, CHECK_FLYWAY)
 
 # 标准降级时无法从仓库资产判定覆盖面的检查项。
 STANDARD_NOT_OBSERVED = ("unit/integration test suite", "static analysis / architecture guard")
@@ -85,47 +82,48 @@ def normalize_mapping_commands(raw) -> list[str]:
     return out
 
 
-def probe_gate_plan(present_paths) -> dict:
-    """按探测回退链从仓库已有资产解析门禁命令。
-
-    ``present_paths`` 为仓库相对路径集合；返回::
-
-        {"source": source, "commands": [...], "not_observed": [...]}
-
-    - 命中 ``scripts/run-checks.sh``：只跑它（有脚本仓库行为不变）；
-    - 否则命中 ``Makefile``：``make lint`` + ``make test``；
-    - 否则命中 ``scripts/check-all.sh`` / ``scripts/check-arch.py``：逐个执行；
-    - 否则命中 ``scripts/check-flyway.sh``：``bash scripts/check-flyway.sh``
-      （VodTeam/VOD-Project 等只有数据库迁移门禁的仓库）；
-    - 均无：``degraded``，命令为空并列出标准未观察项。
-    """
-    present = {
-        str(p or "").strip().lstrip("./")
-        for p in (present_paths or ())
-        if str(p or "").strip()
-    }
-    if RUN_CHECKS in present:
-        return {"source": SOURCE_PROBE, "commands": [f"bash {RUN_CHECKS}"], "not_observed": []}
-    if MAKEFILE in present:
-        return {"source": SOURCE_PROBE, "commands": ["make lint", "make test"], "not_observed": []}
-    commands: list[str] = []
-    if CHECK_ALL in present:
-        commands.append(f"bash {CHECK_ALL}")
-    if CHECK_ARCH in present:
-        commands.append(f"python3 {CHECK_ARCH}")
-    if commands:
-        return {"source": SOURCE_PROBE, "commands": commands, "not_observed": []}
-    if CHECK_FLYWAY in present:
-        return {"source": SOURCE_PROBE, "commands": [f"bash {CHECK_FLYWAY}"], "not_observed": []}
-    return {"source": SOURCE_DEGRADED, "commands": [], "not_observed": list(STANDARD_NOT_OBSERVED)}
-
-
 def mapped_gate_plan(raw) -> dict | None:
     """映射优先：归一后命令非空即用映射，否则返回 ``None`` 交调用方探测。"""
     commands = normalize_mapping_commands(raw)
     if not commands:
         return None
     return {"source": SOURCE_MAPPING, "commands": commands, "not_observed": []}
+
+
+def plan_from_probe_entry(entry: dict | None) -> dict | None:
+    """把 ``repogit.probe_gate_entry`` 的探测结果归一为统一 plan。
+
+    命中 → ``{"source": "probe", "commands": [...]}``；未命中返回 ``None``，
+    由调用方转 :func:`degraded_gate_plan`（保留 detail / PR 声明命令用于降级）。
+    """
+    if not isinstance(entry, dict) or not entry.get("found"):
+        return None
+    commands = entry.get("commands")
+    if isinstance(commands, list):
+        commands = [str(c).strip() for c in commands if str(c).strip()]
+    else:
+        commands = []
+    if not commands:
+        single = str(entry.get("command") or "").strip()
+        commands = [single] if single else []
+    if not commands:
+        return None
+    return {"source": SOURCE_PROBE, "commands": commands, "not_observed": []}
+
+
+def degraded_gate_plan(entry: dict | None = None) -> dict:
+    """标准降级 plan：命令置空、显式列出未观察项，并保留探测 detail 与 PR 声明命令。"""
+    entry = entry if isinstance(entry, dict) else {}
+    pr_commands = entry.get("pr_commands")
+    pr_commands = ([str(c).strip() for c in pr_commands if str(c).strip()]
+                   if isinstance(pr_commands, list) else [])
+    return {
+        "source": SOURCE_DEGRADED,
+        "commands": [],
+        "not_observed": list(STANDARD_NOT_OBSERVED),
+        "detail": str(entry.get("detail") or "not_found"),
+        "pr_commands": pr_commands,
+    }
 
 
 def load_repo_gate_mapping(repo_key: str, config_path: str = "") -> list[str]:
@@ -153,19 +151,33 @@ def load_repo_gate_mapping(repo_key: str, config_path: str = "") -> list[str]:
     return normalize_mapping_commands(raw)
 
 
-def render_gate_section(plan: dict | None = None) -> str:
-    """生成 QA prompt 的门禁段。
+_RECORD_FORMAT_LINES = (
+    "统一记录格式（必须原样写入审查结论）：",
+    "```",
+    "gate_source: scene_mapping|probe|degraded",
+    'executed: [{"cmd": "<实际执行命令>", "rc": <退出码>}, ...]',
+    "not_observed: [<未观察项>]",
+    "```",
+)
 
-    ``plan`` 为 :func:`probe_gate_plan` / :func:`mapped_gate_plan` 的结果：
+
+def render_gate_section(plan: dict | None = None) -> str:
+    """生成 QA prompt 的**唯一**门禁段（Issue #5409 单一入口）。
+
+    ``plan`` 为 :func:`mapped_gate_plan` / :func:`plan_from_probe_entry` /
+    :func:`degraded_gate_plan` 的结果：
     - ``scene_mapping``：列出场景/模板映射命令并声明优先；
-    - ``probe``：列出生成时预探测到的该仓可执行命令；
-    - ``degraded``：明确标准降级与未观察项；
+    - ``probe``：列出被审 head 探测到的该仓可执行命令；
+    - ``degraded``：明确标准降级与未观察项，保留 #5264 的降级措辞；
     - ``None``：探测不可用时输出通用回退链指引（不得声称已判定）。
     """
-    lines = ["\n## PR 审查门禁（探测式门禁链，Issue #5409）"]
-    source = plan.get("source") if isinstance(plan, dict) else None
-    commands = list(plan.get("commands") or []) if isinstance(plan, dict) else []
-    not_observed = list(plan.get("not_observed") or []) if isinstance(plan, dict) else []
+    lines = ["\n## PR 审查门禁（单一入口，Issue #5409）"]
+    dict_plan = plan if isinstance(plan, dict) else None
+    source = dict_plan.get("source") if dict_plan else None
+    commands = list(dict_plan.get("commands") or []) if dict_plan else []
+    not_observed = list(dict_plan.get("not_observed") or []) if dict_plan else []
+    detail = str(dict_plan.get("detail") or "") if dict_plan else ""
+    pr_commands = list(dict_plan.get("pr_commands") or []) if dict_plan else []
 
     if source == SOURCE_MAPPING and commands:
         lines.append("本仓库门禁命令来自场景/模板映射，**优先于自动探测**：")
@@ -173,16 +185,30 @@ def render_gate_section(plan: dict | None = None) -> str:
             lines.append(f"- `{cmd}`")
         lines.append("按上述命令执行；映射未覆盖的检查项列入 `not_observed`。")
     elif source == SOURCE_PROBE and commands:
-        lines.append("已按仓库资产预探测得到本仓库可执行门禁命令，在该 head 上执行：")
+        lines.append("已按被审 head 预探测得到本仓库可执行门禁命令，在该 head 上执行：")
         for cmd in commands:
-            lines.append(f"- `{cmd}`")
+            lines.append(f"- 门禁 `{cmd}` 在该 head 上复跑；")
         lines.append("按上述命令执行并记录 rc；执行失败按失败上报，不得静默降级。")
         if not_observed:
             lines.append("未由上述命令覆盖、需列入 `not_observed` 的检查项：")
             for item in not_observed:
                 lines.append(f"- {item}")
+        lines.append("本段即本 prompt 的唯一门禁口径，不得再叠加其它静态门禁清单。")
     elif source == SOURCE_DEGRADED:
-        lines.append("本仓库未探测到约定门禁资产 → **标准降级**：不得声称门禁通过，"
+        detail = detail or "not_found"
+        lines.append("- 门禁入口探测未命中（"
+                     f"detail={detail}）：不得执行不存在的 "
+                     "`scripts/run-checks.sh`；")
+        if pr_commands:
+            joined = " / ".join(f"`{c}`" for c in pr_commands[:3])
+            lines.append(f"  - 优先复跑 PR 描述声明的测试命令：{joined}；")
+        else:
+            lines.append("  - PR 描述未声明测试命令：显式记录"
+                         "「未发现门禁脚本，采用 <替代验证方式>」；")
+        lines.append("  - 在 `tasks complete` 的 `conclusion` 标注降级原因"
+                     "（如 `gate_probe_missing: scripts/run-checks.sh`，"
+                     f"本次 detail={detail}）。")
+        lines.append("本仓库未由探测确认到可执行门禁 → **标准降级**：不得声称门禁通过，"
                      "命令置空并显式列出未观察项。")
         for item in not_observed:
             lines.append(f"- {item}")
@@ -190,16 +216,12 @@ def render_gate_section(plan: dict | None = None) -> str:
         lines.append("门禁命令不得硬编码单一脚本名，按以下顺序探测，命中即用：")
         lines.append(f"1. 存在 `{RUN_CHECKS}` → `bash {RUN_CHECKS}`；")
         lines.append(
-            f"2. 否则存在 `{MAKEFILE}` → 依次 `make lint`、`make test`（目标缺失则继续回退）；")
+            f"2. 否则存在 `{MAKEFILE}` 且含 `lint`/`test` 目标 → 执行对应 `make`；"
+            "目标缺失则继续回退；")
         lines.append(
             f"3. 否则存在 `{CHECK_ALL}` / `{CHECK_ARCH}` → 逐个执行 "
             f"`bash {CHECK_ALL}`、`python3 {CHECK_ARCH}`（存在哪个跑哪个）；")
         lines.append(f"4. 否则存在 `{CHECK_FLYWAY}` → `bash {CHECK_FLYWAY}`；")
         lines.append("5. 均无 → **标准降级**：不得声称门禁通过，命令置空并显式列出未观察项。")
-    lines.append("统一记录格式（必须原样写入审查结论）：")
-    lines.append("```")
-    lines.append("gate_source: scene_mapping|probe|degraded")
-    lines.append('executed: [{"cmd": "<实际执行命令>", "rc": <退出码>}, ...]')
-    lines.append("not_observed: [<未观察项>]")
-    lines.append("```")
+    lines.extend(_RECORD_FORMAT_LINES)
     return "\n".join(lines)

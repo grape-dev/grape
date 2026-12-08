@@ -376,8 +376,6 @@ def _has_manual_ref(repo_key: str, agent_type: str = "", issue_num: int = 0, sce
         return False
 
 _advanced_options_cache: dict = {}  # (repo_key, issue_id) -> (options_str, timestamp)
-_gate_asset_cache: dict = {}  # repo_key -> (present_paths | None, timestamp)
-_GATE_ASSET_CACHE_TTL = 300
 
 
 def _scene_advanced_options(repo_key: str, issue_id: str = "") -> tuple[dict, str]:
@@ -494,36 +492,22 @@ def _resolve_review_gate_mapping(repo_key: str, issue_id: str = "") -> list:
         return []
 
 
-def _probe_repo_gate_assets(repo_key: str):
-    """Issue #5409：生成时预探测仓库门禁候选资产（经 pipeline 端口，5 分钟缓存）。
+def _resolve_review_gate_plan(repo_key: str, pr_number, payload, issue_id: str = ""):
+    """Issue #5409 门禁判定单一入口——映射优先，否则用被审 head 探测结果。
 
-    返回存在的相对路径列表；探测不可用（端口未绑定/网络/鉴权失败）返回 ``None``，
-    由调用方回退到通用探测指引，不得把探测失败误判成「仓库无门禁」。
+    探测分支复用基线 :func:`repogit.probe_gate_entry`（按被审 head ref 探测、
+    校验 Makefile ``lint``/``test`` 目标、缺失则回退组成脚本），不再自带默认
+    分支资产探测；未命中时装配标准降级 plan（保留 detail / PR 声明命令）。
     """
-    import time as _time
-    now = _time.time()
-    cached = _gate_asset_cache.get(repo_key)
-    if cached and now - cached[1] < _GATE_ASSET_CACHE_TTL:
-        return cached[0]
-    try:
-        present = _pipeline.probe_repo_gate_assets(repo_key)
-    except Exception as _e:
-        _log_safe("debug", f"prompt_builder: repo gate asset probe failed: {_e}")
-        present = None
-    _gate_asset_cache[repo_key] = (present, now)
-    return present
-
-
-def _resolve_review_gate_plan(repo_key: str, issue_id: str = ""):
-    """Issue #5409：门禁判定统一入口——映射优先，否则用生成时资产探测结果。"""
     mapped = _review_gate.mapped_gate_plan(
         _resolve_review_gate_mapping(repo_key, issue_id))
     if mapped:
         return mapped
-    present = _probe_repo_gate_assets(repo_key)
-    if present is not None:
-        return _review_gate.probe_gate_plan(present)
-    return None
+    entry = _probe_review_gate(repo_key, pr_number, payload)
+    plan = _review_gate.plan_from_probe_entry(entry)
+    if plan:
+        return plan
+    return _review_gate.degraded_gate_plan(entry)
 
 
 def _build_cross_pipeline_baseline(repo_key: str, issue_id: str = "") -> str:
@@ -879,9 +863,9 @@ def _probe_review_gate(repo_key: str, pr_number, payload) -> dict:
     """探测被审 ref 上的门禁入口（Issue #5264，经 pipeline 端口，内核不直连 domains）。
 
     探测失败/端口未绑定/异常一律降级为「未发现」，不阻塞 QA。
-    返回 ``{found, path, command, detail, pr_commands}``。
+    返回 ``{found, path, command, commands, detail, pr_commands}``。
     """
-    out = {"found": False, "path": "", "command": "",
+    out = {"found": False, "path": "", "command": "", "commands": [],
            "detail": "unavailable", "pr_commands": []}
     _payload = payload if isinstance(payload, dict) else {}
     ref = _review_head_sha_from_payload(_payload)
@@ -902,7 +886,7 @@ def _probe_review_gate(repo_key: str, pr_number, payload) -> dict:
         if not isinstance(probed, dict):
             out["detail"] = "probe_failed: unexpected response"
             return out
-        for key in ("found", "path", "command", "detail", "pr_commands"):
+        for key in ("found", "path", "command", "commands", "detail", "pr_commands"):
             if key in probed:
                 out[key] = probed[key]
         return out
@@ -1451,47 +1435,15 @@ def build_devops_agent_prompt(evt, history, oc_session_id, skills, feishu_ctx=No
                      f"{_head_sha_r or '以 `grape git-repo pulls get` 返回的 head.sha 为准'}。\n")
         parts.append("- 会话 worktree 必须检出到该 head sha（HEAD sha == pulls head.sha），"
                      "并在该 head 上复跑门禁；\n")
-        # Issue #5321：门禁入口按仓库实际形态选择，不无条件假设存在
-        # `scripts/run-checks.sh`（部分仓库无此脚本，硬编码会让 QA 空转/误报）。
-        # 无脚本时给出最小组成门禁（make lint = 导入/未定义名/重复定义等静态守卫；
-        # check-arch.py 架构环；check-openapi-endpoints.py 契约端点），只是下限，
-        # 并非 `scripts/check-all.sh` 的全量口径：后者另含 i18n/CSS/密钥/危险 DDL/
-        # F811/前端棘轮等门禁，且不含 make lint / check-arch.py。存在 check-all.sh
-        # 时应优先直接跑全量，不得把本最小清单当成等价全量。
-        parts.append("- 门禁入口按仓库形态判断是否存在 `scripts/run-checks.sh`：\n")
-        parts.append("  - 存在 → 直接执行该脚本（`scripts/run-checks.sh`），不要重复拼装组成门禁；\n")
-        parts.append("  - 不存在 → 至少执行以下组成门禁（最小集，非全量）：`make lint` + "
-                     "`python3 scripts/check-arch.py` + "
-                     "`python3 scripts/check-openapi-endpoints.py` + 相关 pytest；"
-                     "`scripts/check-all.sh` 另含 i18n/CSS/密钥/危险 DDL/F811/前端棘轮等门禁"
-                     "（且不含 make lint / check-arch.py），存在时应优先直接跑该脚本覆盖全量；\n")
-        # Issue #5264：按被审 ref 实际文件树探测门禁入口，命中保留复跑指令，
-        # 未命中/探测失败注入降级段落（不得对无脚本仓库下发不可执行指令）。
-        _gate = _probe_review_gate(_rk, _review_pr, _payload_r)
-        if _gate.get("found"):
-            _gate_cmd = str(_gate.get("command") or "").strip()
-            _gate_path = str(_gate.get("path") or "").strip()
-            if _gate_cmd:
-                parts.append(f"- 门禁 `{_gate_cmd}`（{_gate_path}）在该 head 上复跑；\n")
-            else:
-                parts.append("- 门禁 `scripts/run-checks.sh` 在该 head 上复跑；\n")
-        else:
-            _gate_detail = str(_gate.get("detail") or "not_found")
-            _pr_cmds = _gate.get("pr_commands") if isinstance(
-                _gate.get("pr_commands"), list) else []
-            _pr_cmds = [str(c).strip() for c in _pr_cmds if str(c).strip()]
-            parts.append("- 门禁入口探测未命中（"
-                         f"detail={_gate_detail}）：不得执行不存在的 "
-                         "`scripts/run-checks.sh`；\n")
-            if _pr_cmds:
-                _joined = " / ".join(f"`{c}`" for c in _pr_cmds[:3])
-                parts.append(f"  - 优先复跑 PR 描述声明的测试命令：{_joined}；\n")
-            else:
-                parts.append("  - PR 描述未声明测试命令：显式记录"
-                             "「未发现门禁脚本，采用 <替代验证方式>」；\n")
-            parts.append("  - 在 `tasks complete` 的 `conclusion` 标注降级原因"
-                         "（如 `gate_probe_missing: scripts/run-checks.sh`，"
-                         f"本次 detail={_gate_detail}）。\n")
+        # Issue #5409 复审：门禁段收敛为单一入口——映射优先（场景
+        # REVIEW_GATE_COMMANDS > configs/review-gate-mapping.json），否则复用
+        # repogit.probe_gate_entry 按被审 head ref 探测（校验 Makefile
+        # lint/test 目标、缺失则回退组成脚本），统一记录格式。
+        # 一次 QA prompt 只呈现一套门禁口径，不再叠加 #5321 静态段与旧探测段。
+        _gate_plan = _resolve_review_gate_plan(
+            _rk or f"{evt.get('source', '')}:{evt.get('repository', '')}",
+            _review_pr, _payload_r, evt.get("issue_id", "") or "")
+        parts.append(_review_gate.render_gate_section(_gate_plan))
         parts.append("- 任务 env `GRAPE_REVIEW_HEAD_SHA` / `GRAPE_DELIVERY_SHA` 给出被审 ref"
                      "（来源见 `GRAPE_REVIEW_HEAD_SHA_SOURCE`：`pulls.get:head.sha` 为派发时"
                      "权威解析；`payload:*` 表示未取到权威值、可能滞后，以 `pulls get` 为准）；"
@@ -1516,12 +1468,6 @@ def build_devops_agent_prompt(evt, history, oc_session_id, skills, feishu_ctx=No
                      "`repogit.read_file_at_ref_via_api`（VCS contents API ref=<sha>），"
                      "不要用必然失败的 `git show`；\n")
         parts.append("  - 任一形态都应在结论中注明只读降级。\n")
-        # Issue #5409：门禁段由固定脚本名改为「映射优先 + 探测回退链」，
-        # 无 run-checks.sh 的仓库不再整体降级。
-        _gate_plan = _resolve_review_gate_plan(
-            _rk or f"{evt.get('source', '')}:{evt.get('repository', '')}",
-            evt.get("issue_id", "") or "")
-        parts.append(_review_gate.render_gate_section(_gate_plan))
     # 关联仓库提示（QA/SRE agent 需要知道关联仓库信息以做联合验证/部署；
     # Issue #6101 QA 复审：coding 也必须知道目标实现仓是其真实落点，否则只在宿主仓空跑）。
     _env_extra_map = evt.get("_env_extra", {}) if isinstance(evt.get("_env_extra"), dict) else {}

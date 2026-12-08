@@ -9011,6 +9011,12 @@ def read_file_at_ref_via_api(repo_key: str, sha: str, rel_path: str,
 _GATE_ENTRY_CANDIDATES = ("scripts/run-checks.sh",)
 _GATE_MAKEFILE_NAMES = ("Makefile", "makefile", "GNUmakefile")
 _GATE_MAKE_TARGETS = ("test", "lint", "test-domains")
+# Issue #5409：Makefile 缺少 lint/test 目标时继续回退的组成门禁脚本（存在即执行）。
+_GATE_FALLBACK_SCRIPTS = (
+    ("scripts/check-all.sh", "bash"),
+    ("scripts/check-arch.py", "python3"),
+    ("scripts/check-flyway.sh", "bash"),
+)
 _GATE_MAKE_TARGET_RE = re.compile(r"^([A-Za-z0-9_.-]+)\s*:", re.M)
 _GATE_CMD_KEYWORDS = (
     "pytest", "unittest", "make test", "make lint", "make test-domains",
@@ -9063,15 +9069,17 @@ def probe_gate_entry(repo_key: str, ref: str, candidates=None,
                      pr_number="", token: str = "") -> dict:
     """探测被审 ref 上的门禁入口（Issue #5264）。
 
-    返回 ``{found, path, command, detail, pr_commands}``：
+    返回 ``{found, path, command, commands, detail, pr_commands}``：
     - 先按 ``candidates``（默认 ``scripts/run-checks.sh``）逐条探测；
     - 未命中再看仓库约定入口：``Makefile`` 的 ``test``/``lint``/``test-domains``
-      目标，其次 ``tests/README.md`` 声明的测试命令；
+      目标（目标缺失则不下发不可执行命令，继续回退），
+      其次 ``scripts/check-all.sh`` / ``scripts/check-arch.py`` /
+      ``scripts/check-flyway.sh`` 组成门禁，再次 ``tests/README.md`` 声明的测试命令；
     - 仍未命中时（且给 ``pr_number``）附上 PR 描述声明的测试命令，供锚点降级使用；
     - 任何异常/超时把 ``found`` 置 False、``detail`` 记 ``probe_failed``，不抛出。
     """
-    result = {"found": False, "path": "", "command": "", "detail": "not_found",
-              "pr_commands": []}
+    result = {"found": False, "path": "", "command": "", "commands": [],
+              "detail": "not_found", "pr_commands": []}
     try:
         if not repo_key or not ref:
             result["detail"] = "no_ref"
@@ -9080,8 +9088,9 @@ def probe_gate_entry(repo_key: str, ref: str, candidates=None,
         for path in cands:
             content = read_file_at_ref_via_api(repo_key, ref, path, token=token)
             if content is not None:
-                result.update(found=True, path=path,
-                              command=f"bash {path}", detail="candidate")
+                cmd = f"bash {path}"
+                result.update(found=True, path=path, command=cmd,
+                              commands=[cmd], detail="candidate")
                 return result
         for mk in _GATE_MAKEFILE_NAMES:
             content = read_file_at_ref_via_api(repo_key, ref, mk, token=token)
@@ -9090,15 +9099,27 @@ def probe_gate_entry(repo_key: str, ref: str, candidates=None,
             targets = set(_GATE_MAKE_TARGET_RE.findall(content))
             for t in _GATE_MAKE_TARGETS:
                 if t in targets:
-                    result.update(found=True, path=mk, command=f"make {t}",
-                                  detail="makefile_target")
+                    cmd = f"make {t}"
+                    result.update(found=True, path=mk, command=cmd,
+                                  commands=[cmd], detail="makefile_target")
                     return result
+        composites: list = []
+        for path, runner in _GATE_FALLBACK_SCRIPTS:
+            content = read_file_at_ref_via_api(repo_key, ref, path, token=token)
+            if content:
+                composites.append(f"{runner} {path}")
+        if composites:
+            result.update(found=True, path=", ".join(
+                c.split(" ", 1)[-1] for c in composites),
+                command=" && ".join(composites), commands=composites,
+                detail="fallback_scripts")
+            return result
         readme = read_file_at_ref_via_api(repo_key, ref, "tests/README.md",
                                          token=token)
         cmds = _extract_gate_commands(readme)
         if cmds:
             result.update(found=True, path="tests/README.md", command=cmds[0],
-                          detail="readme_declared")
+                          commands=[cmds[0]], detail="readme_declared")
             return result
         if pr_number:
             result["pr_commands"] = _pr_declared_commands(repo_key, pr_number,
@@ -9109,42 +9130,6 @@ def probe_gate_entry(repo_key: str, ref: str, candidates=None,
         log.warning(f"repogit gate probe failed {repo_key}: "
                     f"ref={str(ref)[:12]} err={e}")
     return result
-
-
-def probe_repo_gate_assets(repo_key: str, ref: str = "", token: str = "") -> list | None:
-    """Issue #5409：生成侧预探测仓库门禁候选资产。
-
-    对 :data:`src.kernel.review_gate.PROBE_CANDIDATES` 中的仓库相对路径逐个走
-    VCS contents API 判断是否存在（文件非空即视为存在）。返回存在的路径列表；
-    当客户端创建失败或所有候选读取都返回错误（网络/鉴权）时返回 ``None``，
-    由调用方回退到通用探测指引，避免把「探测失败」误判成「仓库无门禁」。
-    """
-    if not repo_key:
-        return None
-    from src.kernel.review_gate import PROBE_CANDIDATES
-    try:
-        from src.domains.runtime.vcs.api_client import create_client
-        client = create_client(repo_key, token)
-    except Exception as e:  # noqa: BLE001 - 探测失败交回调用方降级
-        log.warning(f"repogit gate asset probe client failed {repo_key}: {e}")
-        return None
-    present: list[str] = []
-    errors = 0
-    for path in PROBE_CANDIDATES:
-        try:
-            data = client.get_file(path, ref=ref)
-        except Exception as e:  # noqa: BLE001 - 单候选取不到按不存在处理，全失败才算探测失败
-            errors += 1
-            log.debug(f"repogit gate asset probe error {repo_key}: path={path} err={e}")
-            continue
-        if not isinstance(data, dict) or data.get("error"):
-            errors += 1
-            continue
-        if str(data.get("content") or "") != "":
-            present.append(path)
-    if errors == len(PROBE_CANDIDATES):
-        return None
-    return present
 
 
 def _delivery_info(sha: str = "", aligned: bool = False, old_sha: str = "",
