@@ -3,7 +3,7 @@
 钉死三件事：
 
 1. 指标口径 = 「完成时点缺交接」的任务数（按仓库，窗口 1 小时）：
-   只数 ``status='completed'`` 且 errors 里有 ``COMPLETED_NO_HANDOFF`` 标记的任务
+   只数 ``status='completed'`` 且 errors 里有 ``HANDOFF_MISSING`` 标记的任务
    （标记由 handoff 自动补派链路在完成时点写入，开关关闭也写——缺交接是事实）；
    失败任务、无标记任务、窗口外的完成都不计；
 2. 种子规则 ``completed_no_handoff`` 字段与需求一致（user 级 / gt 0 / 1h 窗口）；
@@ -29,7 +29,7 @@ from src.kernel.session_manager import db, db_lock
 
 RULE = "completed_no_handoff"
 REPO = "gitcode:cno/repo"
-MARKER = '{"error_code": "COMPLETED_NO_HANDOFF", "status": "compensated"}'
+MARKER = '{"error_code": "HANDOFF_MISSING", "status": "compensated"}'
 
 
 def _clean():
@@ -126,8 +126,8 @@ class TestMetric:
 
     def test_counts_all_marker_statuses(self):
         """开关关闭（status=disabled）也算「完成时点缺交接」的事实。"""
-        _insert(5, errors='{"error_code": "COMPLETED_NO_HANDOFF", "status": "disabled"}')
-        _insert(6, errors='{"error_code": "COMPLETED_NO_HANDOFF", "status": "failed"}')
+        _insert(5, errors='{"error_code": "HANDOFF_MISSING", "status": "disabled"}')
+        _insert(6, errors='{"error_code": "HANDOFF_MISSING", "status": "failed"}')
         assert _count(_cutoff()) == [(REPO, 2)]
 
 

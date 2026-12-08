@@ -823,6 +823,22 @@ def node_role(node: dict) -> str:
     return str(node.get("tag") or node.get("id") or "").strip()
 
 
+def node_waits_for_dispatch(node: dict, next_node: dict) -> bool:
+    """本节点的推进权是否在组织下派批次终态，而不是 agent 的交接。
+
+    组织下派节点、org-dispatch-cli 技能、下一节点是组织聚合，或节点显式声明
+    ``wait_for_dispatch=true``。这类节点由批次终态钩子推进；判成缺交接会误发
+    告警并把正常聚合链续跑一遍。
+    """
+    cur = node if isinstance(node, dict) else {}
+    nxt = next_node if isinstance(next_node, dict) else {}
+    if cur.get("wait_for_dispatch") or nxt.get("wait_for_dispatch"):
+        return True
+    return (str(cur.get("id") or "") == "org_dispatch"
+            or str(cur.get("skill") or "") == "org-dispatch-cli"
+            or str(nxt.get("skill") or "") == "org-aggregate-cli")
+
+
 def get_pipeline_transition(scene_id: str, agent_role: str,
                             repo_key: str = "") -> Optional[dict]:
     """按 agent 角色（id 或 tag）解析节点与下一个节点的推进信息。

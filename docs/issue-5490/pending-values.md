@@ -1,5 +1,8 @@
 # Issue #5490 待决策数值（pending-values）
 
+> 存档说明：本文引用的 `handoff_autocompensate.py` 与 `_DISPATCH_TIMEOUT_SEC` 已由 PR #3304 移除，仅作历史记录。
+
+
 落地来源：PR #3058 架构守护第 10/11 轮 B2 Critical——「待定数值以生效默认落库 +
 上界同为无来源数值」。登记规则同 docs/issue-5347/pending-values.md：每条记录
 取值位置（文件:行）、当前临时工作值、定案所需证据；定案后本节保留定案记录，

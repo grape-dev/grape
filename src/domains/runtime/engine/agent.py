@@ -6024,6 +6024,7 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                            # Issue #5370：零产出判非成功证据随补报重放一起持久化
                            "write_denied": bool(kw.get("write_denied")),
                            "engine_uid": _task_engine_uid})
+                    q.mark_inflight(_tid)
                     try:
                         if kind == "failed":
                             resp = await client.fail(_tid, text, exit_code=exit_code, run_token=_run_token,
@@ -6034,6 +6035,8 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                                                          engine_uid=_task_engine_uid, **kw)
                     except Exception:
                         return  # 保留补报队列，重连后由 replay 重放
+                    finally:
+                        q.clear_inflight(_tid)
                     if resp is not None:
                         q.remove(_tid)
 

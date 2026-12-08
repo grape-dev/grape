@@ -911,7 +911,8 @@ def _self_complete_task_impl(body: TaskSelfCompleteBody, user: dict):
             _gate_on = _hg.gate_active(getattr(body, "client_version", ""))
             _miss.update(_hg.register_missing_handoff(_gate_task) or {})
             if _miss.get("should_alert"):
-                if _hg.notify_missing_handoff(_gate_task, _handoff):
+                if _hg.notify_missing_handoff(
+                        _gate_task, dict(_handoff, attempt=_miss.get("attempt") or 0)):
                     _hg.mark_alerted(_gate_task, _miss.get("attempt") or 0)
                     _miss["notified"] = True
                 try:  # 与流结束路径同口径（A13：升级告警也必须进指标）
@@ -922,14 +923,6 @@ def _self_complete_task_impl(body: TaskSelfCompleteBody, user: dict):
                     log.debug(f"handoff alert metric skipped task={task_id}: {e}")
         except Exception as _he:  # noqa: BLE001 - 闸门失败绝不把一次自报变成 500
             log.warning(f"handoff gate failed task={task_id}: {_he}")
-        # Issue #5484：告警升级（第二次命中）→ 默认自动补派下游（开关 handoff:auto_compensate），
-        # 关闭时只告警不补派。后台线程执行，不阻塞自报响应。
-        try:
-            from src.domains.runtime import handoff_autocompensate as _hac
-
-            _hac.compensate_after_alert(_gate_task, _handoff, _miss)
-        except Exception as _ae:  # noqa: BLE001 - 补派失败/异常不影响自报结果
-            log.warning(f"handoff auto-compensate skipped task={task_id}: {_ae}")
         if _gate_on and not _miss.get("should_alert") and not _miss.get("alerted"):
             _handoff = dict(_handoff, handoff_required=True,
                             attempt=_miss.get("attempt") or 0)

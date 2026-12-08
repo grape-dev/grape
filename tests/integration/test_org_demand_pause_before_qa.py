@@ -65,17 +65,17 @@ def test_dispatch_pauses_at_coding_until_all_children_closed(
     dispatch_id = body["dispatch_id"]
     by_repo = {t["repo_key"]: t for t in body["targets"]}
 
-    # 1) 子任务仍在跑：dispatch 节点 stream_end 自动交办必须暂停，不建 qa 事件
-    from src.domains.runtime import auto_handoff
+    # 1) 子任务仍在跑：dispatch 节点无交接义务，不建 qa 事件
+    from src.domains.runtime import handoff_guard
 
-    res = auto_handoff.dispatch_next_node({
+    res = handoff_guard.check_task_handoff({
         "id": "t-2270-dispatch-wait",
         "repo_key": e2e.org_repo_key,
         "agent_type": "coding",
         "issue_id": f"#{22700}",
         "event_seq": 0,
-    }, source="stream_end")
-    assert res["status"] == "waiting", res
+    })
+    assert res["status"] == handoff_guard.STATUS_NOT_REQUIRED, res
     assert res["reason"] == "wait_for_dispatch", res
     assert _aggregate_events(dispatch_id) == [], "子任务未收口不得触发 QA"
 
