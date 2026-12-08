@@ -65,6 +65,12 @@ class SubjectUpsert(BaseModel):
     org_id: str = ""
 
 
+class KeyGrant(BaseModel):
+    org_id: str
+    scope: str
+    capabilities: list[str] = []
+
+
 @router.get("/api-tokens")
 def api_tokens(user: dict = Depends(get_current_user_or_api_key)):
     def run():
@@ -101,6 +107,26 @@ def subject_upsert(req: SubjectUpsert, user: dict = Depends(get_current_user_or_
     def run():
         guard_scope(user, "org.member.grant", _org(req.org_id))
         return authz_bff.upsert_subject(req.external_ref, req.kind)
+
+    return _run(run)
+
+
+@router.put("/api-keys/{token_id}/grants")
+def api_key_grants(token_id: str, req: KeyGrant, user: dict = Depends(get_current_user_or_api_key)):
+    """原子保存某个 API Key 在一个作用域上的能力项；空集 = 撤销。"""
+    def run():
+        guard_scope(user, "org.member.grant", _org(req.org_id))
+        ref = f"key:{token_id}"
+        code = f"key-{token_id}"
+        caps = [str(c) for c in (req.capabilities or []) if str(c)]
+        authz_bff.upsert_subject(ref, "service")
+        if not caps:
+            return {"revoked": True, **authz_bff.revoke(subject=ref, bundle=code, scope=req.scope,
+                                                       org_id=req.org_id)}
+        authz_bff.upsert_role(code, req.org_id, {"capabilities": caps})
+        authz_bff.revoke(subject=ref, bundle=code, scope=req.scope, org_id=req.org_id)
+        granted = authz_bff.grant(subject=ref, bundle=code, scope=req.scope, org_id=req.org_id)
+        return {"revoked": False, "granted": granted, "capabilities": caps}
 
     return _run(run)
 

@@ -96,7 +96,7 @@
           <span class="muted" id="memberCount"></span>
         </div>
         <table>
-          <thead><tr><th style="width:220px">成员</th><th style="width:110px">组织角色</th><th>已授包</th><th style="width:90px">操作</th></tr></thead>
+          <thead><tr><th style="width:220px">成员</th><th style="width:110px">组织角色</th><th>已授包</th></tr></thead>
           <tbody id="membersBody"></tbody>
         </table>
       </div>
@@ -171,17 +171,19 @@
 
       <div class="card">
         <h2>授权 API Key</h2>
+        <div class="desc">直接勾选能力项，系统合成内部能力包后绑定到 Key；不出现角色。</div>
         <div class="row">
           <div><label class="fld">API Key</label><select id="tokenSel"></select></div>
-          <div><label class="fld">角色</label><select id="keyBundle"></select></div>
           <div><label class="fld">作用范围</label>
             <div class="row" style="margin:0">
               <select class="scope-kind" data-for="key"><option value="org">本组织</option><option value="repo">指定仓库</option></select>
               <input type="text" class="scope-repo hide" data-for="key" list="repoList" placeholder="仓库名">
             </div>
           </div>
-          <div style="padding-top:18px"><button class="primary" id="keyGrantBtn">授权</button></div>
+          <div style="padding-top:18px"><button class="primary" id="keyGrantBtn">保存授权</button></div>
         </div>
+        <div class="cap-grid" id="keyCaps"></div>
+        <div class="hint" id="keyHint" style="margin-top:8px">勾选能力项；清空后保存 = 撤销该作用域授权。</div>
       </div>
 
       <div class="card">
@@ -261,7 +263,7 @@
 
   function renderMembers() {
     var body = $('membersBody');
-    if (!members.length) { body.innerHTML = '<tr><td colspan="4" class="empty">本组织暂无成员</td></tr>'; return; }
+    if (!members.length) { body.innerHTML = '<tr><td colspan="3" class="empty">本组织暂无成员</td></tr>'; return; }
     body.innerHTML = members.map(function (m) {
       var gs = grantsOf(subjectOf(m.user_id));
       var tags = gs.map(function (g) {
@@ -270,8 +272,7 @@
           '" data-scope="' + esc(g.scope_ref) + '">撤销</a></span>';
       }).join('') || '<span class="muted">仅默认档（成员只读）</span>';
       return '<tr><td><span class="avatar">' + esc((m.username || '?').slice(0, 1).toUpperCase()) + '</span>' +
-        esc(m.username || m.user_id) + '</td><td><span class="badge">' + esc(m.role) + '</span></td><td>' + tags + '</td>' +
-        '<td><button class="link" data-pick="' + esc(m.user_id) + '">授权</button></td></tr>';
+        esc(m.username || m.user_id) + '</td><td><span class="badge">' + esc(m.role) + '</span></td><td>' + tags + '</td></tr>';
     }).join('');
     Array.prototype.forEach.call(body.querySelectorAll('button[data-pick]'), function (b) {
       b.onclick = function () { $('grantMember').value = b.dataset.pick; window.scrollTo({ top: 0, behavior: 'smooth' }); };
@@ -326,6 +327,38 @@
     $('pickedCount').textContent = n ? ('已选 ' + n + ' 个权限点') : '未选择权限点';
   }
 
+  function renderKeyCaps() {
+    var kind = scopeKindOf('key');
+    var items = capsFor(kind).slice().sort(function (a, b) {
+      return (a.category || '').localeCompare(b.category || '', 'zh') || a.code.localeCompare(b.code);
+    });
+    var html = '', last = '';
+    items.forEach(function (c) {
+      if ((c.category || '其他') !== last) { last = c.category || '其他'; html += '<div class="cap-cat">' + esc(last) + '</div>'; }
+      html += '<label><input type="checkbox" class="key-cap" value="' + esc(c.code) + '"><span>' +
+        esc(c.name_zh || c.code) + '<br><small><code>' + esc(c.code) + '</code> · ' + (Number(c.mutating) ? '写' : '读') + '</small></span></label>';
+    });
+    $('keyCaps').innerHTML = html || '<span class="muted">该域暂无权限点</span>';
+    loadKeySelection();
+  }
+
+  function loadKeySelection() {
+    var tid = $('tokenSel').value, scope = scopeOf('key');
+    if (!tid || !scope) { $('keyHint').textContent = '选择 Key 与作用范围'; return; }
+    api('/api/authz/bindings?subject_ref=' + encodeURIComponent('key:' + tid)).then(function (r) {
+      var b = (r.items || []).filter(function (x) { return x.scope_ref === scope && x.status === 'active'; })[0];
+      var selected = [];
+      if (b) {
+        var role = roles.filter(function (x) { return x.code === b.bundle_code; })[0];
+        if (role && role.selector && role.selector.capabilities) selected = role.selector.capabilities;
+      }
+      Array.prototype.forEach.call(document.querySelectorAll('#keyCaps input'), function (c) {
+        c.checked = selected.indexOf(c.value) >= 0;
+      });
+      $('keyHint').textContent = b ? ('当前已授权 ' + selected.length + ' 项 · ' + scopeLabel(scope)) : '当前无授权';
+    }).catch(showErr);
+  }
+
   function refreshScopeUI(key) {
     var kind = document.querySelector('.scope-kind[data-for="' + key + '"]').value;
     var repoInput = document.querySelector('.scope-repo[data-for="' + key + '"]');
@@ -337,7 +370,8 @@
       fill($('verifyCap'), capsFor(kind), function (c) { return c.code; }, function (c) { return (c.name_zh || c.code) + '（' + c.code + '）'; });
     }
     if (key === 'key') {
-      fill($('keyBundle'), filterBundles(kind), function (r) { return r.code; }, function (r) { return (r.name_zh || r.code) + (r.is_system ? '' : '（自定义）'); });
+      renderKeyCaps();
+      loadKeySelection();
     }
     if (key === 'keyverify') {
       fill($('keyCap'), capsFor(kind), function (c) { return c.code; }, function (c) { return (c.name_zh || c.code) + '（' + c.code + '）'; });
@@ -416,6 +450,9 @@
   Array.prototype.forEach.call(document.querySelectorAll('.scope-kind'), function (s) {
     s.onchange = function () { refreshScopeUI(s.dataset.for); };
   });
+  $('tokenSel').addEventListener('change', loadKeySelection);
+  var keyRepoInput = document.querySelector('.scope-repo[data-for="key"]');
+  if (keyRepoInput) keyRepoInput.addEventListener('input', loadKeySelection);
 
   $('grantBtn').onclick = function () {
     clearErr();
@@ -451,15 +488,11 @@
 
   $('keyGrantBtn').onclick = function () {
     clearErr();
-    var tid = $('tokenSel').value, bundle = $('keyBundle').value, scope = scopeOf('key');
-    if (!tid || !bundle || !scope) { showErr(new Error('请选择 API Key、角色与作用范围')); return; }
-    var ref = 'key:' + tid;
-    api('/api/authz/subjects/upsert', { method: 'POST', body: JSON.stringify({
-      external_ref: ref, kind: 'service', org_id: orgId,
-    }) }).then(function () {
-      return api('/api/authz/bindings', { method: 'POST', body: JSON.stringify({
-        op: 'grant', subject: ref, bundle: bundle, scope: scope,
-      }) });
+    var tid = $('tokenSel').value, scope = scopeOf('key');
+    var caps = Array.prototype.slice.call(document.querySelectorAll('#keyCaps input:checked')).map(function (c) { return c.value; });
+    if (!tid || !scope) { showErr(new Error('请选择 API Key 与作用范围')); return; }
+    api('/api/authz/api-keys/' + encodeURIComponent(tid) + '/grants', {
+      method: 'PUT', body: JSON.stringify({ org_id: orgId, scope: scope, capabilities: caps }),
     }).then(loadOrg).catch(showErr);
   };
 
