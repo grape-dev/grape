@@ -1,4 +1,4 @@
-"""authz 域 · 授权真源表结构（grape_t_auth_* · 9 张业务表 + 1 张迁移台账）。
+﻿"""authz 域 · 授权真源表结构（grape_t_auth_* · 9 张业务表 + 1 张迁移台账）。
 
 口径（与 permission-model-v2.md 对齐）：
 - 表名统一 `grape_t_auth_` 前缀；
@@ -83,6 +83,7 @@ DDL_STATEMENTS: list[str] = [
       status           VARCHAR(16)  NOT NULL DEFAULT 'active',
       valid_from       DOUBLE       NOT NULL,
       valid_until      DOUBLE       NULL,
+      layer            VARCHAR(16)  NULL,
       revoked_at       DOUBLE       NULL,
       active_flag      INTEGER      NULL,
       PRIMARY KEY (id),

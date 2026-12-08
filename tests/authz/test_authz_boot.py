@@ -66,8 +66,8 @@ def test_migration_is_idempotent(auth_db):
     second = db.conn().execute(
         "SELECT COUNT(*) AS n FROM grape_t_auth_schema_migrations"
     ).fetchone()["n"]
-    assert first == 2
-    assert second == 2
+    assert first == 3
+    assert second == 3
 
 
 def test_subject_rejects_unknown_kind(auth_db):

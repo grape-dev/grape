@@ -1,4 +1,4 @@
-﻿"""Mgmt 进程（grape_server :38080）——用户面 API、身份认证、配置管理、IM WS、前端托管。
+"""Mgmt 进程（grape_server :38080）——用户面 API、身份认证、配置管理、IM WS、前端托管。
 
 Issue #699 Phase 4 四进程拆分：本进程把 main.py 的「用户面」职责独立出来，
 只注册 Mgmt 域路由 + 跨进程路由的用户面端点（issues/chat/events/runtime 只读），
@@ -740,6 +740,19 @@ def _serve_permissions_page():
     page = os.path.join(os.path.dirname(__file__), "frontend", "shell", "permissions.html")
     if not os.path.isfile(page):
         raise HTTPException(status_code=404, detail="permissions.html not found")
+    resp = FileResponse(page)
+    resp.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
+    return resp
+
+
+@app.get("/org-permissions", include_in_schema=False)
+def _serve_org_permissions_page():
+    from fastapi import HTTPException
+    from fastapi.responses import FileResponse
+
+    page = os.path.join(os.path.dirname(__file__), "frontend", "shell", "org-permissions.html")
+    if not os.path.isfile(page):
+        raise HTTPException(status_code=404, detail="org-permissions.html not found")
     resp = FileResponse(page)
     resp.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
     return resp

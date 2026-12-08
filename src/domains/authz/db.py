@@ -31,7 +31,7 @@ _lock = threading.RLock()
 _conn: Any = None
 _dialect = "sqlite"
 
-SCHEMA_VERSION = "202612070002"
+SCHEMA_VERSION = "202612080001"
 
 
 def target() -> str:
@@ -184,10 +184,25 @@ def _drop_deny_rule(conn: _Conn) -> None:
     conn.commit()
 
 
+def _add_binding_layer(conn: _Conn) -> None:
+    """给 binding 补 layer（就近覆盖的依据）；MySQL 重复列按 1060 忽略。"""
+    if conn.dialect == "mysql":
+        try:
+            conn.execute("ALTER TABLE grape_t_auth_binding ADD COLUMN layer VARCHAR(16) NULL")
+        except Exception as exc:  # noqa: BLE001
+            if (getattr(exc, "args", ()) or [None])[0] != 1060:
+                raise
+    else:
+        cols = [r["name"] for r in conn.execute("PRAGMA table_info(grape_t_auth_binding)").fetchall()]
+        if "layer" not in cols:
+            conn.execute("ALTER TABLE grape_t_auth_binding ADD COLUMN layer TEXT NULL")
+    conn.commit()
+
 def _migrations() -> list[tuple[str, str, Callable[[_Conn], None]]]:
     return [
         ("202612070001", "authz-init-9-tables", _init_schema),
-        (SCHEMA_VERSION, "authz-drop-deny-rule", _drop_deny_rule),
+        ("202612070002", "authz-drop-deny-rule", _drop_deny_rule),
+        (SCHEMA_VERSION, "authz-binding-layer", _add_binding_layer),
     ]
 
 

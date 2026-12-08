@@ -1,4 +1,4 @@
-﻿"""authz 域 · 判定内核（模型 v3：授予并集 → 三轴收窄 → 结论）。
+"""authz 域 · 判定内核（模型 v3：授予并集 → 三轴收窄 → 结论）。
 
 对应 `permission-model-v2.md`：
 - 授予 = 绑定并集 ∪ 组织默认档 ∪ 系统授予；
@@ -325,7 +325,8 @@ def bundle_caps(bundle: dict) -> set[str]:
 
 def grant(subject_ref: str, bundle_code: str, scope_ref: str, *,
           exclusions: list[str] | None = None, granted_by: str = "system",
-          org_id: str = "", valid_until: float | None = None) -> dict:
+          org_id: str = "", valid_until: float | None = None,
+          layer: str = "") -> dict:
     """授包：主体 × 包 × scope + 减项；同三元组仅一条 active（幂等）。"""
     subject = get_subject(subject_ref)
     if not subject:
@@ -338,6 +339,7 @@ def grant(subject_ref: str, bundle_code: str, scope_ref: str, *,
     domain = scope_domain(scope_ref)
     if domain not in ("platform", "org", "repo", "global"):
         raise ValueError(f"SCOPE_INVALID: {scope_ref}")
+    layer = layer or _scope_layer(scope_ref)
 
     caps = bundle_caps(bundle)
     for code in caps:
@@ -373,11 +375,11 @@ def grant(subject_ref: str, bundle_code: str, scope_ref: str, *,
     bid = _new_id()
     c.execute(
         "INSERT INTO grape_t_auth_binding(id,subject_id,bundle_id,scope_ref,exclusions,"
-        " template_version,caps_snapshot,granted_by,status,valid_from,valid_until,active_flag)"
-        " VALUES(?,?,?,?,?,?,?,?,'active',?,?,1)",
+        " template_version,caps_snapshot,granted_by,status,valid_from,valid_until,active_flag,layer)"
+        " VALUES(?,?,?,?,?,?,?,?,'active',?,?,1,?)",
         (bid, subject["id"], bundle["id"], scope_ref,
          json.dumps(excl, ensure_ascii=False), int(bundle["version"]),
-         json.dumps(snapshot, ensure_ascii=False), granted_by, now(), valid_until),
+         json.dumps(snapshot, ensure_ascii=False), granted_by, now(), valid_until, layer),
     )
     _bump()
     return {"id": bid, "idempotent": False, "template_version": int(bundle["version"])}
@@ -407,7 +409,7 @@ def revoke(subject_ref: str, bundle_code: str, scope_ref: str, *, org_id: str = 
 
 
 def set_org_default(org_id: str, mode: str) -> None:
-    if mode not in ("none", "selected", "all"):
+    if mode not in ("none", "selected", "all", "members"):
         raise ValueError("ORG_DEFAULT_INVALID")
     c = db.conn()
     c.execute("DELETE FROM grape_t_auth_meta WHERE k=?", (f"org_default:{org_id}",))
@@ -439,6 +441,55 @@ def add_org_repo(org_id: str, repo_key: str, default_read: bool = True) -> None:
 
 # ------------------------------------------------------------------ 授予计算
 
+def _scope_layer(scope_ref: str) -> str:
+    if scope_ref == "platform":
+        return "platform"
+    if scope_ref == "global" or scope_ref.startswith("global:"):
+        return "global"
+    if "/repo:" in scope_ref:
+        return "resource"
+    return "org"
+
+
+_LAYER_PRIORITY = {"resource": 0, "org": 1, "platform": 2, "global": 3}
+_ADMIN_BUNDLES = {"org-owner", "org-admin", "platform-admin"}
+
+
+def _scope_candidates(scope_ref: str) -> set[str]:
+    out = {scope_ref}
+    if "/repo:" in scope_ref:
+        out.add(scope_ref.split("/repo:")[0])
+        out.add("platform")
+    elif scope_ref.startswith("org:"):
+        out.add("platform")
+    return out
+
+
+def _active_bindings_nearest(subject_id: str, scope_ref: str) -> list[dict]:
+    """最近一层：命中层整体接管；同层并集；管理员包始终叠加。"""
+    rows = db.conn().execute(
+        "SELECT b.*, u.code AS bundle_code, u.selector, u.version AS bundle_version"
+        " FROM grape_t_auth_binding b JOIN grape_t_auth_bundle u ON u.id=b.bundle_id"
+        " WHERE b.subject_id=? AND b.status='active'"
+        " AND (b.valid_until IS NULL OR b.valid_until > ?)",
+        (subject_id, now()),
+    ).fetchall()
+    cands = [dict(r) for r in rows
+             if (r["scope_ref"] or "") in _scope_candidates(scope_ref)]
+    if not cands:
+        return []
+    for row in cands:
+        row["_layer"] = row.get("layer") or _scope_layer(row["scope_ref"])
+    nearest = min(_LAYER_PRIORITY.get(r["_layer"], 9) for r in cands)
+    picked = [r for r in cands if _LAYER_PRIORITY.get(r["_layer"], 9) == nearest]
+    seen = {r["id"] for r in picked}
+    for r in cands:
+        if r["bundle_code"] in _ADMIN_BUNDLES and r["id"] not in seen:
+            picked.append(r)
+            seen.add(r["id"])
+    return picked
+
+
 def _active_bindings(subject_id: str, scope_ref: str) -> list[dict]:
     rows = db.conn().execute(
         "SELECT b.*, u.code AS bundle_code, u.selector, u.version AS bundle_version"
@@ -459,7 +510,7 @@ def _binding_caps(row: dict) -> set[str]:
 
 
 def caps_for(subject_id: str, scope_ref: str) -> tuple[set[str], bool]:
-    """返回 (能力集合, 是否被 blocked)。org 绑定不并入 repo（M8）。"""
+    """返回 (能力集合, 是否被 blocked)。按最近一层取绑定（v3 就近覆盖）。"""
     return _caps_from_rows(_active_bindings(subject_id, scope_ref))
 
 
@@ -511,7 +562,7 @@ def default_caps(subject: dict, scope_ref: str) -> set[str]:
     ).fetchone()
     if not row:
         return set()
-    if mode == "selected" and not int(row["default_read"]):
+    if mode in ("selected", "members") and not int(row["default_read"]):
         return set()
     if not _is_member(subject, org):
         return set()
@@ -591,10 +642,12 @@ def decide(req: dict) -> dict:
     if domain == "repo" and not parts.get("repo"):
         return _d(False, SCOPE_INVALID)
 
-    rows = _active_bindings(eff["id"], scope_ref)
+    rows = _active_bindings_nearest(eff["id"], scope_ref)
     caps, blocked = _caps_from_rows(rows)
-    has_binding = bool(rows)
-    if domain == "repo":
+    # 资源层绑定存在时，它就是最近一层，默认档不再并入；否则默认档兜底。
+    repo_bound = any(_scope_layer(r["scope_ref"]) == "resource" for r in rows)
+    has_binding = repo_bound
+    if domain == "repo" and not repo_bound:
         caps |= default_caps(eff, scope_ref)
 
     if blocked:

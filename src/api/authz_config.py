@@ -76,6 +76,29 @@ def roles(org_id: str = "", user: dict = Depends(get_current_user_or_api_key)):
     return _run(run)
 
 
+@router.get("/members")
+def members(org_id: str, user: dict = Depends(get_current_user_or_api_key)):
+    def run():
+        guard_scope(user, "org.member.read", _org(org_id))
+        from src.api.db_setup import db, db_lock
+
+        with db_lock:
+            rows = db.execute(
+                "SELECT m.user_id AS user_id, a.username AS username, m.role AS role"
+                " FROM org_member m LEFT JOIN grape_accounts a ON a.id=m.user_id"
+                " WHERE m.org_id=? ORDER BY m.role, a.username",
+                (org_id,),
+            ).fetchall()
+        items = []
+        for r in rows:
+            d = dict(r)
+            items.append({"user_id": d.get("user_id") or "", "username": d.get("username") or "",
+                          "role": d.get("role") or "member"})
+        return {"items": items}
+
+    return _run(run)
+
+
 @router.put("/roles/{role_id}")
 def role_upsert(role_id: str, req: BundleUpsert,
                 user: dict = Depends(get_current_user_or_api_key)):

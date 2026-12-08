@@ -1,0 +1,238 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>组织权限 · grape</title>
+<style>
+  :root{--bg:#0b1224;--panel:#111c36;--line:#22304d;--text:#e6edf7;--muted:#93a4c0;--cy:#38bdf8;--gr:#34d399;--ro:#fb7185;--am:#fbbf24}
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--text);font:14px/1.65 "Microsoft YaHei",system-ui,sans-serif}
+  header{padding:16px 24px;border-bottom:1px solid var(--line)}
+  header h1{font-size:18px;margin:0}
+  header .sub{color:var(--muted);font-size:12px}
+  main{max-width:1200px;margin:0 auto;padding:18px 24px}
+  .card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:14px 16px;margin-bottom:14px}
+  .card h2{font-size:14px;margin:0 0 10px}
+  .row{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px}
+  select,input{background:#0d1730;border:1px solid var(--line);color:var(--text);border-radius:8px;padding:7px 10px;font-size:13px;min-width:170px}
+  button{background:#164e63;border:1px solid var(--cy);color:#e0f2fe;border-radius:8px;padding:7px 13px;cursor:pointer;font-size:13px}
+  button.ghost{background:#1a2338;border-color:var(--line);color:var(--muted)}
+  button.danger{background:#3b1620;border-color:#7f1d2d;color:#fecdd3}
+  table{width:100%;border-collapse:collapse;font-size:13px}
+  th,td{border-bottom:1px solid var(--line);padding:8px;text-align:left;vertical-align:top}
+  th{color:var(--muted);font-weight:600}
+  code{color:var(--cy);font-size:12px}
+  .hint{color:var(--muted);font-size:12px}
+  .ok{color:var(--gr)} .no{color:var(--ro)} .warn{color:var(--am)}
+  .tag{display:inline-block;border:1px solid var(--line);border-radius:999px;padding:1px 8px;font-size:12px;color:var(--muted);margin:1px 2px}
+  .hide{display:none}
+  pre{white-space:pre-wrap;background:#0a1327;border:1px solid var(--line);border-radius:8px;padding:8px;font-size:12px;color:#cbd5e1}
+</style>
+</head>
+<body>
+<header>
+  <h1>组织权限</h1>
+  <div class="sub">成员 × 包（角色）× 作用域 · 授予 / 撤销 / 生效验证</div>
+</header>
+<main>
+  <div id="needLogin" class="card hide">
+    <h2>未登录</h2>
+    <p class="hint">请先在 grape 登录，再从工作台打开本页。</p>
+  </div>
+
+  <div class="card">
+    <h2>组织</h2>
+    <div class="row">
+      <select id="orgSel"></select>
+      <button id="reloadBtn">加载</button>
+      <span class="hint" id="orgHint"></span>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>成员与当前角色</h2>
+    <table>
+      <thead><tr><th>成员</th><th>组织角色</th><th>已授包</th><th>操作</th></tr></thead>
+      <tbody id="membersBody"><tr><td colspan="4" class="hint">加载中…</td></tr></tbody>
+    </table>
+  </div>
+
+  <div class="card">
+    <h2>授包</h2>
+    <div class="row">
+      <select id="grantMember"></select>
+      <select id="grantBundle"></select>
+      <input id="grantScope" placeholder="作用域：org:&lt;组织id&gt; 或 org:&lt;id&gt;/repo:&lt;仓库&gt;">
+      <button id="grantBtn">授予</button>
+    </div>
+    <div class="hint">包只能引用已有能力；系统包只读，自定义包由组织维护。</div>
+  </div>
+
+  <div class="card">
+    <h2>生效验证</h2>
+    <div class="row">
+      <select id="verifyMember"></select>
+      <select id="verifyCap"></select>
+      <input id="verifyScope" placeholder="作用域">
+      <button id="verifyBtn">验证</button>
+    </div>
+    <div id="verifyResult" class="hint">—</div>
+  </div>
+
+  <div id="errBox" class="card hide"><h2>错误</h2><pre id="errText"></pre></div>
+</main>
+
+<script>
+(function () {
+  var token = '';
+  try { token = localStorage.getItem('token') || ''; } catch (e) {}
+  if (!token) {
+    document.getElementById('needLogin').classList.remove('hide');
+    return;
+  }
+
+  var orgId = '';
+  var members = [];
+  var roles = [];
+  var bindings = [];
+  var caps = [];
+
+  function esc(s) { return String(s == null ? '' : s).replace(/[&<>"]/g, function (c) { return ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'})[c]; }); }
+  function showErr(e) {
+    var box = document.getElementById('errBox');
+    document.getElementById('errText').textContent = String((e && (e.error_code || e.message)) || e || 'UNKNOWN');
+    box.classList.remove('hide');
+  }
+  function clearErr() { document.getElementById('errBox').classList.add('hide'); }
+
+  function api(path, opts) {
+    opts = opts || {};
+    opts.headers = opts.headers || {};
+    opts.headers['Authorization'] = 'Bearer ' + token;
+    if (opts.body) opts.headers['Content-Type'] = 'application/json';
+    return fetch(path, opts).then(function (r) {
+      return r.text().then(function (t) {
+        var d; try { d = JSON.parse(t); } catch (e) { d = { raw: t }; }
+        if (!r.ok) { throw (d.error_code || (d.detail && d.detail.error_code)) ? d : new Error(r.status + ' ' + t.slice(0, 120)); }
+        return d;
+      });
+    });
+  }
+
+  function subjectOf(uid) { return 'grape:' + uid; }
+  function grantsOf(uid) {
+    return bindings.filter(function (b) { return b.subject_ref === subjectOf(uid) && b.status === 'active'; });
+  }
+
+  function fillSelect(sel, items, valueFn, labelFn) {
+    sel.innerHTML = '';
+    items.forEach(function (it) {
+      var o = document.createElement('option');
+      o.value = valueFn(it); o.textContent = labelFn(it);
+      sel.appendChild(o);
+    });
+  }
+
+  function renderMembers() {
+    var body = document.getElementById('membersBody');
+    if (!members.length) { body.innerHTML = '<tr><td colspan="4" class="hint">无成员</td></tr>'; return; }
+    body.innerHTML = members.map(function (m) {
+      var gs = grantsOf(m.user_id);
+      var tags = gs.map(function (g) {
+        return '<span class="tag">' + esc(g.bundle_code) + ' @ ' + esc(g.scope_ref) + ' ' +
+          '<button class="danger" style="padding:0 6px" data-subject="' + esc(g.subject_ref) +
+          '" data-bundle="' + esc(g.bundle_code) + '" data-scope="' + esc(g.scope_ref) + '">撤</button></span>';
+      }).join(' ') || '<span class="hint">—</span>';
+      return '<tr><td>' + esc(m.username || m.user_id) + '<div class="hint"><code>' + esc(m.user_id) + '</code></div></td>' +
+        '<td>' + esc(m.role) + '</td><td>' + tags + '</td>' +
+        '<td><button class="ghost" data-pick="' + esc(m.user_id) + '">选为授予对象</button></td></tr>';
+    }).join('');
+    Array.prototype.forEach.call(body.querySelectorAll('button[data-pick]'), function (btn) {
+      btn.onclick = function () { document.getElementById('grantMember').value = btn.dataset.pick; };
+    });
+    Array.prototype.forEach.call(body.querySelectorAll('button[data-subject]'), function (btn) {
+      btn.onclick = function () {
+        clearErr();
+        api('/api/authz/bindings', { method: 'POST', body: JSON.stringify({
+          op: 'revoke', subject: btn.dataset.subject, bundle: btn.dataset.bundle, scope: btn.dataset.scope,
+        }) }).then(loadOrg).catch(showErr);
+      };
+    });
+  }
+
+  function renderGrantSelectors() {
+    fillSelect(document.getElementById('grantMember'), members, function (m) { return m.user_id; },
+      function (m) { return (m.username || m.user_id) + '（' + m.role + '）'; });
+    fillSelect(document.getElementById('grantBundle'), roles, function (r) { return r.code; },
+      function (r) { return (r.name_zh || r.code) + (r.is_system ? '（系统）' : ''); });
+  }
+
+  function loadOrg() {
+    clearErr();
+    orgId = document.getElementById('orgSel').value;
+    if (!orgId) return;
+    document.getElementById('orgHint').textContent = 'org: ' + orgId;
+    var scope = 'org:' + orgId;
+    document.getElementById('grantScope').value = scope;
+    document.getElementById('verifyScope').value = scope;
+    document.getElementById('membersBody').innerHTML = '<tr><td colspan="4" class="hint">加载中…</td></tr>';
+
+    Promise.all([
+      api('/api/authz/members?org_id=' + encodeURIComponent(orgId)),
+      api('/api/authz/roles?org_id=' + encodeURIComponent(orgId)),
+      api('/api/authz/bindings?scope_ref=' + encodeURIComponent(scope)),
+      api('/api/authz/capabilities'),
+    ]).then(function (res) {
+      members = res[0].items || [];
+      roles = res[1].items || [];
+      bindings = res[2].items || [];
+      caps = res[3].items || [];
+      renderMembers();
+      renderGrantSelectors();
+      fillSelect(document.getElementById('verifyMember'), members, function (m) { return m.user_id; },
+        function (m) { return m.username || m.user_id; });
+      fillSelect(document.getElementById('verifyCap'), caps, function (c) { return c.code; },
+        function (c) { return (c.name_zh || c.code) + '（' + c.code + '）'; });
+    }).catch(showErr);
+  }
+
+  api('/api/orgs').then(function (res) {
+    var orgs = res.orgs || res.items || res || [];
+    fillSelect(document.getElementById('orgSel'), orgs, function (o) { return o.id; },
+      function (o) { return (o.name || o.slug || o.id) + (o.is_personal ? '（个人）' : ''); });
+    loadOrg();
+  }).catch(showErr);
+
+  document.getElementById('reloadBtn').onclick = loadOrg;
+
+  document.getElementById('grantBtn').onclick = function () {
+    clearErr();
+    var uid = document.getElementById('grantMember').value;
+    var bundle = document.getElementById('grantBundle').value;
+    var scope = document.getElementById('grantScope').value.trim();
+    if (!uid || !bundle || !scope) { showErr(new Error('请选择成员/包并填写作用域')); return; }
+    api('/api/authz/bindings', { method: 'POST', body: JSON.stringify({
+      op: 'grant', subject: subjectOf(uid), bundle: bundle, scope: scope,
+    }) }).then(loadOrg).catch(showErr);
+  };
+
+  document.getElementById('verifyBtn').onclick = function () {
+    clearErr();
+    var uid = document.getElementById('verifyMember').value;
+    var cap = document.getElementById('verifyCap').value;
+    var scope = document.getElementById('verifyScope').value.trim();
+    if (!uid || !cap || !scope) { showErr(new Error('请选择成员/能力并填写作用域')); return; }
+    api('/api/authz/effective?subject=' + encodeURIComponent(subjectOf(uid)) +
+        '&capability=' + encodeURIComponent(cap) + '&scope=' + encodeURIComponent(scope))
+      .then(function (r) {
+        var el = document.getElementById('verifyResult');
+        el.innerHTML = (r.allow ? '<span class="ok">允许</span>' : '<span class="no">拒绝</span>') +
+          ' · ' + esc(r.reason_zh || r.reason || '') +
+          '<div class="hint">命中：' + esc(r.matched || '—') + '</div>';
+      }).catch(showErr);
+  };
+})();
+</script>
+</body>
+</html>

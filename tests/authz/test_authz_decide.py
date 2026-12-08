@@ -1,4 +1,4 @@
-"""authz 判定内核 · 模型 v2 的 14 条口径。"""
+﻿"""authz 判定内核 · 模型 v2 的 14 条口径。"""
 
 import pytest
 
@@ -216,3 +216,25 @@ def test_effective_explains_takeover(svc):
     res = svc.effective("grape:1", "self.credential.read", "self",
                         credential_kind="takeover")
     assert res["allow"] is True
+def test_default_members_allows_member_read(svc):
+    svc.set_org_default("acme", "members")
+    res = svc.decide({"subject": "grape:2", "capability": "repo.code.read",
+                      "scope": "org:acme/repo:A", "credential": _cred()})
+    assert res["allow"] is True
+
+
+def test_default_members_can_be_opted_out_per_repo(svc):
+    svc.set_org_default("acme", "members")
+    svc.add_org_repo("acme", "A", False)
+    res = svc.decide({"subject": "grape:2", "capability": "repo.code.read",
+                      "scope": "org:acme/repo:A", "credential": _cred()})
+    assert res["allow"] is False
+
+
+def test_repo_binding_overrides_default(svc):
+    svc.set_org_default("acme", "members")
+    svc.grant("grape:2", "blocked", "org:acme/repo:A")
+    res = svc.decide({"subject": "grape:2", "capability": "repo.code.read",
+                      "scope": "org:acme/repo:A", "credential": _cred()})
+    assert res["allow"] is False
+    assert res["reason"] == "REPO_BLOCKED"
