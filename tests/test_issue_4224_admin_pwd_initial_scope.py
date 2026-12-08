@@ -400,12 +400,34 @@ class TestPlatformAdminScopeConsistency:
         assert r.status_code == 403, r.text
         assert r.json()["detail"]["error_code"] == "PASSWORD_CHANGE_REQUIRED"
 
-    def test_default_password_predicate_unified(self, admin_state):
-        """meta 被清成 0 但口令哈希仍是默认值时，判据仍应认定「默认口令在用」。"""
+    def test_default_password_predicate_meta_missing_uses_hash(self, admin_state):
+        """meta 缺失（老库）时用口令哈希兜底：仍判默认口令在用。"""
+        from src.domains.mgmt.admin import db as admin_db
+        from src.domains.mgmt.user.db import set_meta_value
+        set_meta_value("admin_pwd_initial", "")
+        assert admin_db.admin_default_password_active("admin") is True
+
+    def test_default_password_predicate_explicit_zero_is_changed(self, admin_state):
+        """meta 显式 0 = 已改密（仓库既有约定），不再按哈希兜底判受限。"""
         from src.domains.mgmt.admin import db as admin_db
         from src.domains.mgmt.user.db import set_meta_value
         set_meta_value("admin_pwd_initial", "0")
-        assert admin_db.admin_default_password_active("admin") is True
+        assert admin_db.admin_default_password_active("admin") is False
+
+    def test_legacy_db_second_login_stays_restricted(self, client, admin_state):
+        """R5-1：meta 缺失 + 默认哈希，首登的 bcrypt 透明升级不得让第二次登录变全权。"""
+        from src.domains.mgmt.user.db import set_meta_value
+        set_meta_value("admin_pwd_initial", "")      # 老库：该键不存在
+        first = _login(client, DEFAULT_PWD)
+        assert first.status_code == 200, first.text
+        assert first.json()["pwd_initial"] is True
+        second = _login(client, DEFAULT_PWD)          # 此时哈希已被升级为 bcrypt
+        assert second.status_code == 200, second.text
+        assert second.json()["pwd_initial"] is True, second.text
+        r = client.get("/api/admin/users",
+                       headers={"Authorization": f"Bearer {second.json()['token']}"})
+        assert r.status_code == 403, r.text
+        assert r.json()["detail"]["error_code"] == "PASSWORD_CHANGE_REQUIRED"
 
     def test_default_password_single_source(self):
         """默认口令字面量只有一个来源：种子/登录/启动门禁共用同一常量。"""

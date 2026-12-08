@@ -103,10 +103,22 @@ def admin_login(body: AdminLoginBody, response: Response, request: Request):
     from src.domains.mgmt.user.db import get_meta_value
     # Issue #4224：初始/默认口令未改密 → 只签发受限 token（仅可改密），
     # 服务端强制先改密，pwd_initial 不再只是前端提示。
-    # 判据与启动门禁同口径：meta 标记 或 口令哈希仍是默认值（meta 缺失的存量库），
-    # 不能只看 meta——否则「门禁拦启动、登录发全权」两处判分叉。
-    pwd_initial = (get_meta_value("admin_pwd_initial") == "1"
-                   or admin_db.is_default_password_hash(admin.get("password_hash") or ""))
+    # 判据与启动门禁同口径（admin_default_password_active）：meta=1，或 meta 缺失
+    # 且口令哈希仍是默认值（老库兜底）。命中「缺失+默认哈希」时必须把 meta 落成 1，
+    # 否则本次登录的 bcrypt 透明升级会让下一次登录变成全权（复审 R5-1）。
+    # 注意：verify_admin() 已把库内 sha256 透明升级为 bcrypt（返回的是升级前快照），
+    # 所以这里必须用返回快照的哈希判定，不能回读库——回读拿到的是 bcrypt，兜底会漏判。
+    _meta_initial = (get_meta_value("admin_pwd_initial") or "").strip()
+    if _meta_initial == "1":
+        pwd_initial = True
+    elif _meta_initial:
+        pwd_initial = False          # 显式 0 = 已改密
+    else:
+        pwd_initial = admin_db.is_default_password_hash(admin.get("password_hash") or "")
+        if pwd_initial:
+            # R5-1：把「默认口令在用」落成持久 meta，否则首登的哈希升级会让
+            # 第二次登录走不到兜底、直接签全权 token。
+            admin_db.mark_default_password_initial(admin["username"])
     _scope = ADMIN_SCOPE_PWD_CHANGE if pwd_initial else ""
     access_token = create_access_token(admin["id"], admin["username"],
                                        admin["token_version"], role="admin",
@@ -146,9 +158,10 @@ def admin_refresh(request: Request, response: Response):
     # Issue #4224：受限作用域必须随轮换继续携带——否则「受限 token → /refresh → 全权 token」
     # 构成绕过路径。双重判定：旧 refresh token 已受限 OR meta 仍标记初始口令，任一成立即受限
     # （改密后 meta=0 且 token_version+1，旧 refresh 版本失配，状态自然自愈）。
-    from src.domains.mgmt.user.db import get_meta_value
+    # Issue #4224 复审 R5-1：与登录/启动门禁同一判据（meta 或老库哈希兜底），
+    # 防「受限 refresh → 全权 access」以及「旧全权 token 在默认口令态续命」。
     _restricted = (is_restricted_admin_scope(payload.get("scope"))
-                   or get_meta_value("admin_pwd_initial") == "1")
+                   or admin_db.admin_default_password_active(username))
     _scope = ADMIN_SCOPE_PWD_CHANGE if _restricted else ""
     new_access = create_access_token(uid, username, db_ver, role="admin", scope=_scope)
     new_refresh = create_refresh_token(uid, username, db_ver,
