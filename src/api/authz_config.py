@@ -78,10 +78,11 @@ def api_tokens(user: dict = Depends(get_current_user_or_api_key)):
 
         with db_lock:
             rows = db.execute(
-                "SELECT id, name FROM api_tokens WHERE user_id=? AND revoked=0 ORDER BY id DESC",
+                "SELECT id, name, created_at FROM api_tokens WHERE user_id=? AND revoked=0 ORDER BY id DESC",
                 (str(user.get("id") or ""),),
             ).fetchall()
-        return {"items": [{"id": str(r[0]), "name": str(r[1] or "")} for r in rows]}
+        return {"items": [{"id": str(r[0]), "name": str(r[1] or ""),
+                           "created_at": str(r[2] or "")} for r in rows]}
 
     return _run(run)
 

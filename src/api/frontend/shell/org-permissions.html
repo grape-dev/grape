@@ -182,8 +182,8 @@
         <h2>API Key 列表</h2>
         <div class="desc">当前用户的 API Key 及其已授权作用域；点「编辑」回填到下方。</div>
         <table>
-          <thead><tr><th>Key</th><th>名称</th><th>已授权</th><th style="width:80px">操作</th></tr></thead>
-          <tbody id="tokenListBody"><tr><td colspan="4" class="empty">加载中…</td></tr></tbody>
+          <thead><tr><th>Key</th><th>名称</th><th style="width:150px">创建时间</th><th>已授权</th><th style="width:80px">操作</th></tr></thead>
+          <tbody id="tokenListBody"><tr><td colspan="5" class="empty">加载中…</td></tr></tbody>
         </table>
       </div>
 
@@ -192,6 +192,7 @@
         <div class="desc">直接勾选能力项，系统合成内部能力包后绑定到 Key；不出现角色。</div>
         <div class="row">
           <div><label class="fld">API Key</label><select id="tokenSel"></select></div>
+          <div><label class="fld">已授权作用域</label><select id="keyScopePick"></select></div>
           <div><label class="fld">作用范围</label>
             <div class="row" style="margin:0">
               <select class="scope-kind" data-for="key"><option value="org">本组织</option><option value="repo">指定仓库</option></select>
@@ -423,15 +424,19 @@
     if (!tid || !scope) { $('keyHint').textContent = '选择 Key 与作用范围'; return; }
     api('/api/authz/bindings?subject_ref=' + encodeURIComponent('key:' + tid)).then(function (r) {
       var b = (r.items || []).filter(function (x) { return x.scope_ref === scope && x.status === 'active'; })[0];
-      var selected = [];
-      if (b) {
-        var role = roles.filter(function (x) { return x.code === b.bundle_code; })[0];
-        if (role && role.selector && role.selector.capabilities) selected = role.selector.capabilities;
+      if (!b) {
+        Array.prototype.forEach.call(document.querySelectorAll('#keyCaps input'), function (c) { c.checked = false; });
+        $('keyHint').textContent = '当前无授权';
+        return;
       }
-      Array.prototype.forEach.call(document.querySelectorAll('#keyCaps input'), function (c) {
-        c.checked = selected.indexOf(c.value) >= 0;
-      });
-      $('keyHint').textContent = b ? ('当前已授权 ' + selected.length + ' 项 · ' + scopeLabel(scope)) : '当前无授权';
+      return api('/api/authz/roles/' + encodeURIComponent(b.bundle_code) + '/capabilities?org_id=' + encodeURIComponent(orgId))
+        .then(function (d) {
+          var selected = (d.items || []).map(function (i) { return i.code; });
+          Array.prototype.forEach.call(document.querySelectorAll('#keyCaps input'), function (c) {
+            c.checked = selected.indexOf(c.value) >= 0;
+          });
+          $('keyHint').textContent = '当前已授权 ' + selected.length + ' 项 · ' + scopeLabel(scope);
+        });
     }).catch(showErr);
   }
 
@@ -471,25 +476,44 @@
         return api('/api/authz/bindings?subject_ref=' + encodeURIComponent('key:' + t.id))
           .then(function (x) { tokenBindings[t.id] = x.items || []; });
       }));
-    }).then(renderTokenList);
+    }).then(function () {
+      if (tokens.length) populateScopePick(tokens[0].id, null);
+      renderTokenList();
+    });
+  }
+
+  function tokenScopes(tid) {
+    var gs = tokenBindings[tid] || [], seen = {}, out = [];
+    gs.forEach(function (g) { if (g.scope_ref && !seen[g.scope_ref]) { seen[g.scope_ref] = 1; out.push(g.scope_ref); } });
+    return out;
+  }
+
+  function populateScopePick(tid, selected) {
+    var list = tokenScopes(tid);
+    var opts = '<option value="__new__">新增作用域…</option>' + list.map(function (s) {
+      return '<option value="' + esc(s) + '">' + esc(scopeLabel(s)) + '</option>';
+    }).join('');
+    $('keyScopePick').innerHTML = opts;
+    $('keyScopePick').value = (selected && list.indexOf(selected) >= 0) ? selected : (list[0] || '__new__');
   }
 
   function renderTokenList() {
     var body = $('tokenListBody');
-    if (!tokens.length) { body.innerHTML = '<tr><td colspan="4" class="empty">当前用户没有 API Key</td></tr>'; return; }
+    if (!tokens.length) { body.innerHTML = '<tr><td colspan="5" class="empty">当前用户没有 API Key</td></tr>'; return; }
     body.innerHTML = tokens.map(function (t) {
-      var gs = tokenBindings[t.id] || [];
-      var tags = gs.map(function (g) {
-        return '<span class="badge blue">' + esc(g.bundle_code) + ' · ' + esc(scopeLabel(g.scope_ref)) + '</span>';
-      }).join(' ') || '<span class="muted">无授权</span>';
-      return '<tr><td><code>#' + esc(t.id) + '</code></td><td>' + esc(t.name || '') + '</td><td>' + tags + '</td>' +
-        '<td><button class="link" data-edit-token="' + esc(t.id) + '" data-scope="' + esc(gs.length ? gs[0].scope_ref : '') + '">编辑</button></td></tr>';
+      var scopes = tokenScopes(t.id);
+      var chips = scopes.map(function (s) { return '<span class="badge blue">' + esc(scopeLabel(s)) + '</span>'; }).join(' ')
+        || '<span class="muted">无授权</span>';
+      return '<tr><td><code>#' + esc(t.id) + '</code></td><td>' + esc(t.name || '') + '</td>' +
+        '<td class="muted">' + esc(t.created_at || '—') + '</td><td>' + chips + '</td>' +
+        '<td><button class="link" data-edit-token="' + esc(t.id) + '" data-scope="' + esc(scopes[0] || '') + '">编辑</button></td></tr>';
     }).join('');
     Array.prototype.forEach.call(body.querySelectorAll('button[data-edit-token]'), function (b) {
       b.onclick = function () {
         $('tokenSel').value = b.dataset.editToken;
-        if (b.dataset.scope) applyKeyScope(b.dataset.scope);
-        loadKeySelection();
+        populateScopePick(b.dataset.editToken, b.dataset.scope || null);
+        var chosen = $('keyScopePick').value;
+        if (chosen !== '__new__') applyKeyScope(chosen); else loadKeySelection();
         $('keyGrantBtn').scrollIntoView({ behavior: 'smooth' });
       };
     });
@@ -568,7 +592,15 @@
   Array.prototype.forEach.call(document.querySelectorAll('.scope-kind'), function (s) {
     s.onchange = function () { refreshScopeUI(s.dataset.for); };
   });
-  $('tokenSel').addEventListener('change', loadKeySelection);
+  $('tokenSel').addEventListener('change', function () {
+    populateScopePick(this.value, null);
+    var chosen = $('keyScopePick').value;
+    if (chosen !== '__new__') applyKeyScope(chosen); else loadKeySelection();
+  });
+  $('keyScopePick').addEventListener('change', function () {
+    if (this.value !== '__new__') { applyKeyScope(this.value); }
+    else { document.querySelector('.scope-kind[data-for="key"]').value = 'org'; document.querySelector('.scope-repo[data-for="key"]').value = ''; renderKeyCaps(); }
+  });
   var keyRepoInput = document.querySelector('.scope-repo[data-for="key"]');
   if (keyRepoInput) keyRepoInput.addEventListener('input', loadKeySelection);
 
