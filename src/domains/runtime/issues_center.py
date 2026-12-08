@@ -1785,6 +1785,54 @@ def resume_issue_from_failed(repo_key: str, issue_ref) -> bool:
         return False
 
 
+def resume_issue_from_failed_on_latest_event(repo_key: str, issue_ref, event_seq: int,
+                                             agent_type: str = "") -> bool:
+    """把 failed 的需求恢复为 processing：只认失败节点自己的重试完成。
+
+    判据与状态翻转压在同一条条件 UPDATE 内，读判据与写不跨锁：有更新的流水线
+    事件在此期间落地时，该 UPDATE 不命中，恢复不会把最新状态吞掉。
+
+    留痕事件（``SYSTEM_TRACE_EVENT_TYPES``）不是执行载体，不参与判据——它们恰好
+    落在失败与重试完成之间，计入判据会让恢复永不发生。
+
+    节点维度：本次事件必须是该 Issue 的最新流水线事件，且同一 ``agent_type``
+    的上一条流水线事件是 failed。另一个节点的完成不代表本节点已恢复；只有
+    「失败后由本节点自己重试完成」才翻转。
+    """
+    from src.kernel.issue_ident import card_ident_number
+    from src.kernel.system_trace_events import SYSTEM_TRACE_EVENT_TYPES
+    num = card_ident_number(issue_ref)
+    if not num:
+        return False
+    _tr_ph = ",".join("?" * len(SYSTEM_TRACE_EVENT_TYPES))
+    try:
+        with db_lock:
+            c = _rt_db.cursor()
+            c.execute(
+                "UPDATE issue SET status='processing', completed_reason=NULL, completed_at=NULL "
+                "WHERE repo_key=? AND issue_number=? AND status='failed' "
+                "AND ? = (SELECT MAX(seq) FROM events WHERE repo_key=? "
+                "AND (issue_id=? OR issue_id=?) "
+                f"AND event_type NOT IN ({_tr_ph})) "
+                "AND 'failed' = (SELECT status FROM events WHERE repo_key=? "
+                "AND (issue_id=? OR issue_id=?) AND agent_type=? "
+                f"AND event_type NOT IN ({_tr_ph}) AND seq < ? "
+                "ORDER BY seq DESC LIMIT 1)",
+                (repo_key, num, int(event_seq or 0), repo_key, f"#{num}", str(num))
+                + SYSTEM_TRACE_EVENT_TYPES
+                + (repo_key, f"#{num}", str(num), agent_type)
+                + SYSTEM_TRACE_EVENT_TYPES + (int(event_seq or 0),))
+            changed = c.rowcount > 0
+            _rt_db.commit()
+        if changed:
+            log.info(f"Issue #{num} resumed from failed on latest event seq={event_seq}")
+        return changed
+    except Exception as _e:
+        log.warning(f"resume issue from failed on latest event failed "
+                    f"{repo_key}/#{num} seq={event_seq}: {_e}")
+        return False
+
+
 # Issue #5087：失败终态派生/存量回填——列表与详情同源（均落 issue.status）。
 # 只从非终态来源派生 failed，避免覆盖 completed/cancelled/pending_review/awaiting_input。
 # 与 _PROGRESS_SOURCE_SQL 同源取「常规运行态」子集，避免字面量在多处散落漂移。

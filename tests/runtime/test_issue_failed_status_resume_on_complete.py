@@ -45,12 +45,12 @@ def _status():
         return (row[0] or "") if row else ""
 
 
-def _mk_event():
+def _mk_event(agent="coding", status="running", event_type="a2a_event"):
     from src.domains.runtime.event_store import append_event
     return append_event(
-        repo_key=_REPO, event_type="a2a_event", title="resume-on-complete",
-        issue_id=f"#{_NUM}", source="a2a", agent_type="coding", actor="tester",
-        summary="resume fixture", payload={}, status="running",
+        repo_key=_REPO, event_type=event_type, title="resume-on-complete",
+        issue_id=f"#{_NUM}", source="a2a", agent_type=agent, actor="tester",
+        summary="resume fixture", payload={}, status=status,
         scene_id="", entity_type="",
     )
 
@@ -70,13 +70,32 @@ class TestResumeOnCompletedEvent:
 
     def test_completed_event_restores_processing(self):
         _mk_issue("failed")
+        _mk_event(status="failed")
         seq = _mk_event()
         _complete(seq)
         assert _status() == "processing"
 
-    def test_completed_event_before_newer_event_keeps_failed(self):
+    def test_newer_event_of_same_node_keeps_failed(self):
         _mk_issue("failed")
+        _mk_event(status="failed")
         seq = _mk_event()
         _mk_event()
         _complete(seq)
+        assert _status() == "failed"
+
+    def test_trace_event_between_failure_and_completion_still_restores(self):
+        from src.kernel.system_trace_events import SYSTEM_TRACE_EVENT_TYPES
+        _mk_issue("failed")
+        _mk_event(status="failed")
+        seq = _mk_event()
+        _mk_event(agent="coding", status="completed",
+                  event_type=SYSTEM_TRACE_EVENT_TYPES[0])
+        _complete(seq)
+        assert _status() == "processing"
+
+    def test_completion_of_another_node_keeps_failed(self):
+        _mk_issue("failed")
+        _mk_event(agent="coding", status="failed")
+        other = _mk_event(agent="qa", status="running")
+        _complete(other)
         assert _status() == "failed"
