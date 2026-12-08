@@ -328,7 +328,16 @@ def _enqueue_via_pipeline(repo_key, seq, agent_type, skill_name, evt,
             if _pool_eids is None:
                 # 方案A：场景绑定的引擎全部离线/失联 → 不入队，明确报错
                 log.warning(f"Pipeline emit: scene={_scene_id} agent={agent_type} engines all offline (Issue #259)")
-                return {"error": f"场景绑定的引擎全部离线（scene={_scene_id}, agent={agent_type}）"}
+                _err5208 = f"场景绑定的引擎全部离线（scene={_scene_id}, agent={agent_type}）"
+                try:
+                    from src.domains.runtime.engine.dispatch_decision import (
+                        scene_dispatch_failure_detail, format_dispatch_failure_reason)
+                    _d5208 = scene_dispatch_failure_detail(
+                        _scene_id, agent_type, repo_key=repo_key or "")
+                    _err5208 = format_dispatch_failure_reason(_d5208, _err5208)
+                except Exception as _e5208:
+                    log.warning(f"Pipeline emit: dispatch detail build failed (Issue #5208): {_e5208}")
+                return {"error": _err5208}
         elif not runtime_id:
             _picked = pick_engine(repo_key, agent_type, fallback_runtime_id=0)
             if _picked is None:

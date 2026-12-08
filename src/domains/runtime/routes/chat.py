@@ -117,6 +117,7 @@ class ChatMessage(BaseModel):
     conversation_id: str = ""
     image_data: str = ""  # JSON array of base64 strings, or single base64 string
     video_data: str = ""  # base64 encoded video data
+    file_data: str = ""  # Issue #5214: JSON array of {name, data(base64/dataURL)} file attachments
     # Issue #3169：Chat 插件多选（选中插件名数组）——必须显式声明，
     # 否则 pydantic v2 默认丢弃未声明字段，选择永不进入会话 Prompt。
     # Issue #5462：None=未携带（回退会话默认 plugins），[]=本条显式不携带。
@@ -748,6 +749,18 @@ def _understand_video(video_data: str) -> str:
         log.warning(f"Web Chat: video understanding failed: {e}")
         return f"用户上传了视频，但分析出错: {e}"
 
+
+# ── Issue #5214：chat 文件附件（A8：拆出 routes/chat_files.py，本文件只留挂接）────
+# A5：附件落盘/读回已改经 StorageBackend（OBS 优先、LocalStorage 显式降级），
+# marker/记录存对象 key；A9：serve 端点鉴权 + 会话归属校验；C1：AES-GCM-256 静态加密。
+from src.domains.runtime.routes import chat_files as _chat_files_mod
+from src.domains.runtime.routes.chat_files import (  # noqa: E402
+    CHAT_FILE_MAX_BYTES, CHAT_FILE_MAX_COUNT,
+    _build_file_markers, _parse_chat_file_items, _save_chat_files,
+    _understand_files, serve_chat_file, chat_file_key, get_chat_file_storage,
+)
+router.include_router(_chat_files_mod.router)
+
 # direct 模式 chat 会话凭据注入（chat-direct-session-token-injection-design.md / feishu-task 版）：
 # 公共 helper 与飞书 IM 共用，防两组逻辑漂移（src/api/chat_session_env.py）。
 from src.api.chat_session_env import chat_session_env_extra, chat_repo_env
@@ -764,7 +777,7 @@ async def send_message(body: ChatMessage, user: dict = Depends(require_no_sessio
         conv_id = create_conversation(user["id"], body.repo_key)
         conv = get_conversation(conv_id)
 
-    add_message(conv_id, "user", body.message + _build_image_markers(_save_chat_images(body.image_data, conv_id)))
+    add_message(conv_id, "user", body.message + _build_image_markers(_save_chat_images(body.image_data, conv_id)) + _build_file_markers(_save_chat_files(body.file_data, conv_id)))
 
     # Issue #51: Chat Agent 指令检测（任务完成/取消任务/恢复任务）
     _msg_stripped = body.message.strip()
@@ -846,6 +859,10 @@ async def send_message(body: ChatMessage, user: dict = Depends(require_no_sessio
     if body.image_data:
         prompt += "\n\n" + _understand_image(body.image_data)
 
+    # 文件附件解析注入（Issue #5214）
+    if body.file_data:
+        prompt += "\n\n" + _understand_files(body.file_data)
+
     # 视频理解注入
     if body.video_data:
         prompt += "\n\n" + _understand_video(body.video_data)
@@ -862,7 +879,7 @@ async def send_message(body: ChatMessage, user: dict = Depends(require_no_sessio
     kind = runtime_execution_kind(_rid)
     if kind != EXEC_MODE_DIRECT:
         # M2 D5：入队 + 前端轮询任务状态（打字机效果降级）
-        return _enqueue_chat(user, conv_id, body.message, repo_key, skill_name, skill_id, gitcode_token, body.image_data, body.video_data, _plugins)
+        return _enqueue_chat(user, conv_id, body.message, repo_key, skill_name, skill_id, gitcode_token, body.image_data, body.video_data, _plugins, body.file_data)
 
     from src.domains.runtime.engine.executor import stream_chat_agent
     loop = asyncio.get_event_loop()
@@ -987,7 +1004,7 @@ async def send_message_stream(body: ChatMessage, user: dict = Depends(require_no
 
     import uuid as _uuid
     chat_task_id = "chat_" + _uuid.uuid4().hex[:12]
-    add_message(conv_id, "user", body.message + _build_image_markers(_save_chat_images(body.image_data, conv_id)), task_id=chat_task_id, generate_status=1)
+    add_message(conv_id, "user", body.message + _build_image_markers(_save_chat_images(body.image_data, conv_id)) + _build_file_markers(_save_chat_files(body.file_data, conv_id)), task_id=chat_task_id, generate_status=1)
     # 任务会话收到真实用户消息 → active→processing（task-status-processing-trigger-fix.md §3.1）
     mark_task_processing_by_conversation(conv_id)
 
@@ -1022,6 +1039,10 @@ async def send_message_stream(body: ChatMessage, user: dict = Depends(require_no
     # 图片理解注入
     if body.image_data:
         prompt += "\n\n" + _understand_image(body.image_data)
+
+    # 文件附件解析注入（Issue #5214）
+    if body.file_data:
+        prompt += "\n\n" + _understand_files(body.file_data)
 
     # 视频理解注入
     if body.video_data:
@@ -1356,7 +1377,7 @@ async def send_message_stream(body: ChatMessage, user: dict = Depends(require_no
                  "X-Accel-Buffering": "no"},
     )
 
-def _enqueue_chat(user, conv_id, message, repo_key, skill_name, skill_id, gitcode_token, image_data="", video_data="", plugins=None):
+def _enqueue_chat(user, conv_id, message, repo_key, skill_name, skill_id, gitcode_token, image_data="", video_data="", plugins=None, file_data=""):
     """M2 D5：chat 入队 + 轮询任务状态（打字机效果降级，见 implementation-plan §三）。
 
     返回 {task_id, reply(占位), conversation_id}；前端轮询 GET /api/runtime/tasks/{id}/status。
@@ -1447,6 +1468,9 @@ def _enqueue_chat(user, conv_id, message, repo_key, skill_name, skill_id, gitcod
     # 视频理解注入
     if video_data:
         prompt += "\n\n" + _understand_video(video_data)
+    # 文件附件解析注入（Issue #5214）
+    if file_data:
+        prompt += "\n\n" + _understand_files(file_data)
     tid = enqueue_task(
         agent_session_id=session.get("id") or "",
         runtime_id=runtime_id,
@@ -2272,7 +2296,7 @@ async def chat_submit(body: ChatMessage, user: dict = Depends(require_no_session
 
     import uuid as _uuid
     chat_task_id = "chat_" + _uuid.uuid4().hex[:12]
-    message_id = add_message(conv_id, "user", body.message + _build_image_markers(_save_chat_images(body.image_data, conv_id)), task_id=chat_task_id, generate_status=1)
+    message_id = add_message(conv_id, "user", body.message + _build_image_markers(_save_chat_images(body.image_data, conv_id)) + _build_file_markers(_save_chat_files(body.file_data, conv_id)), task_id=chat_task_id, generate_status=1)
     mark_task_processing_by_conversation(conv_id)
 
     cfg = _get_chat_config(user["id"])
@@ -2305,6 +2329,10 @@ async def chat_submit(body: ChatMessage, user: dict = Depends(require_no_session
     # 图片理解注入
     if body.image_data:
         prompt += "\n\n" + _understand_image(body.image_data)
+
+    # 文件附件解析注入（Issue #5214）
+    if body.file_data:
+        prompt += "\n\n" + _understand_files(body.file_data)
 
     # 视频理解不在 submit 同步执行（耗时 30-60s 会导致前端 timeout），
     # 改为在 agent_fn 内部执行，通过 SSE 推送"正在分析视频"步骤
@@ -2724,7 +2752,7 @@ def _sync_send_async(body: ChatMessage, user: dict) -> dict:
 
     import uuid as _uuid
     chat_task_id = "chat_" + _uuid.uuid4().hex[:12]
-    add_message(conv_id, "user", body.message + _build_image_markers(_save_chat_images(body.image_data, conv_id)), task_id=chat_task_id, generate_status=1)
+    add_message(conv_id, "user", body.message + _build_image_markers(_save_chat_images(body.image_data, conv_id)) + _build_file_markers(_save_chat_files(body.file_data, conv_id)), task_id=chat_task_id, generate_status=1)
     mark_task_processing_by_conversation(conv_id)
 
     cfg = _get_chat_config(user["id"])
@@ -2754,6 +2782,10 @@ def _sync_send_async(body: ChatMessage, user: dict) -> dict:
     # 图片理解注入
     if body.image_data:
         prompt += "\n\n" + _understand_image(body.image_data)
+
+    # 文件附件解析注入（Issue #5214）
+    if body.file_data:
+        prompt += "\n\n" + _understand_files(body.file_data)
 
     # 视频理解注入
     if body.video_data:

@@ -179,12 +179,18 @@ def inspect_session_token(token: str) -> dict:
         "user_id": row[4],
     }
     try:
-        expired = int(row[5]) <= _now()
+        _expires_at = int(row[5])
+        expired = _expires_at <= _now()
     except (TypeError, ValueError):
+        _expires_at = 0
         expired = True
+    # Issue #5248：执行期续签需要判断「即将过期」，暴露 expires_at 供调用方按剩余
+    # TTL 决策（不改变 valid/expired 的主体语义，旧调用方忽略该字段即零回归）。
     if expired:
-        return {"status": "expired", "info": info, "session_key": row[1]}
-    return {"status": "valid", "info": info, "session_key": row[1]}
+        return {"status": "expired", "info": info, "session_key": row[1],
+                "expires_at": _expires_at}
+    return {"status": "valid", "info": info, "session_key": row[1],
+            "expires_at": _expires_at}
 
 
 def _is_task_finished(task_status: str) -> bool:

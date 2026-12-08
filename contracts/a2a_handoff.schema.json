@@ -18,7 +18,7 @@
         "repository": {"type": "string", "pattern": "^[^/]+/[^/]+$"},
         "issue_number": {"type": ["integer", "string"], "description": "Numeric issue number (integer or digit string) or a letter-based ident (D102-G). Issue #5129: optional when pr_number is supplied (at least one anchor is required)."},
         "pr_number": {"type": ["integer", "string"], "description": "Issue #5129: PR number anchor for a PR that has no linked Issue. When issue_number is absent, the event is recorded by PR dimension (#pr_<n>) with entity_type=pull_request; at least one of issue_number / pr_number is required."},
-        "context": {"type": "string"},
+        "context": {"type": "string", "description": "Issue #5260: for a closed Issue (e.g. auto-closed by a merged PR), an explicit follow-up marker in context (followup/follow-up/post-merge/re-review/reopen/复审/复核/重新审查/后续交办/后续 PR/链式, case-insensitive) allows the handoff instead of being rejected as issue_closed."},
         "source_event_seq": {"type": "integer", "minimum": 0},
         "source_seq": {"type": "integer", "minimum": 0},
         "target_scene_id": {"type": "string", "description": "Issue #4922: cross-pipeline handoff target scene. Passing this field opts the request into cross_pipeline mode. Issue #4922 (A14 remediation 2026-11-28): target_node stays optional with the legacy default vod; omitting it is answered with a deprecation notice in response detail instead of a 400."},
@@ -28,7 +28,7 @@
     "idempotency_key": {"type": "string", "maxLength": 128, "description": "Idempotency key, e.g. handoff:{task_id}:{target_agent}. Same (repo_key, key) returns the existing event. Issue #2248: fix rounds SHOULD use a round/head-sha based key, e.g. issue-<N>-a2a-qa-r<round>-<sha7>."},
     "source_event_seq": {"type": "integer", "minimum": 0, "description": "Source pipeline segment seq (top-level, preferred). Falls back to the caller session's event_seq server-side."},
     "queue": {"type": "boolean"},
-    "force": {"type": "boolean", "description": "Issue #1942: bypass downstream_running / duplicate_key / active_dispatch gates. Issue #2248: when idempotency_key hits a terminal event (completed/failed/cancelled/timeout), force=true also bypasses the idempotency short-circuit and creates a new event under a derived round key; an active hit still returns the existing event. Top-level force and payload.force=true are equivalent."}
+    "force": {"type": "boolean", "description": "Issue #1942: bypass downstream_running / duplicate_key / active_dispatch gates. Issue #2248: when idempotency_key hits a terminal event (completed/failed/cancelled/timeout), force=true also bypasses the idempotency short-circuit and creates a new event under a derived round key; an active hit still returns the existing event. Issue #5260: force=true also allows dispatching to a closed Issue (explicit follow-up semantics); without force or a follow-up context marker the closed gate rejects with structured alternatives (reopen / PR-level handoff / followup retry). Top-level force and payload.force=true are equivalent."}
   },
   "required": ["agent", "payload"],
   "additionalProperties": true

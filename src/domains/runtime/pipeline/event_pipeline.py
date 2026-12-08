@@ -636,26 +636,38 @@ def _fail_scene_all_offline(seq: int, scene_id: str, agent_type: str, context: s
     """
     _ctx = context or "Pipeline"
     log.warning(f"{_ctx}: scene={scene_id} {agent_type} engines all offline, skip (Issue #259)")
-    # 反查场景绑定的引擎名列表，拼人话
-    _engine_names = []
+    # Issue #5208：统一走派发判定明细——逐引擎 heartbeat/health_score/阈值/失败率/
+    # 命中规则；心跳正常而被健康分/失败率拒绝时不再误报「全部离线」。
+    _reason = ""
     try:
-        from src.api.pipeline_config import get_scene_engine_ids
-        _eids = get_scene_engine_ids(scene_id, agent_type, repo_key=repo_key) or []
-        if _eids:
-            from src.domains.runtime.engine.engine_select import engine_name as _en
-            _seen = set()
-            for _eid in _eids:
-                _nm = _en(int(_eid))
-                if _nm and _nm not in _seen:
-                    _seen.add(_nm)
-                    _engine_names.append(_nm)
+        from src.domains.runtime.engine.dispatch_decision import (
+            scene_dispatch_failure_detail, format_dispatch_failure_reason)
+        _detail = scene_dispatch_failure_detail(
+            scene_id, agent_type, repo_key=repo_key or "")
+        _reason = format_dispatch_failure_reason(_detail)
     except Exception as _e:
-        log.warning(f"_fail_scene_all_offline: engine name lookup failed: {_e}")
-    if _engine_names:
-        _reason = (f"绑定的 {len(_engine_names)} 台引擎（{', '.join(_engine_names)}）全部离线，"
-                   f"任务无法派发（scene={scene_id}, agent={agent_type}）")
-    else:
-        _reason = f"场景绑定的引擎全部离线，任务无法派发（scene={scene_id}, agent={agent_type}）"
+        log.warning(f"_fail_scene_all_offline: dispatch detail failed: {_e}")
+    if not _reason:
+        # 兜底：反查场景绑定的引擎名列表，拼人话（旧口径）
+        _engine_names = []
+        try:
+            from src.api.pipeline_config import get_scene_engine_ids
+            _eids = get_scene_engine_ids(scene_id, agent_type, repo_key=repo_key) or []
+            if _eids:
+                from src.domains.runtime.engine.engine_select import engine_name as _en
+                _seen = set()
+                for _eid in _eids:
+                    _nm = _en(int(_eid))
+                    if _nm and _nm not in _seen:
+                        _seen.add(_nm)
+                        _engine_names.append(_nm)
+        except Exception as _e:
+            log.warning(f"_fail_scene_all_offline: engine name lookup failed: {_e}")
+        if _engine_names:
+            _reason = (f"绑定的 {len(_engine_names)} 台引擎（{', '.join(_engine_names)}）全部离线，"
+                       f"任务无法派发（scene={scene_id}, agent={agent_type}）")
+        else:
+            _reason = f"场景绑定的引擎全部离线，任务无法派发（scene={scene_id}, agent={agent_type}）"
     _fail_event(seq, _reason)
 
 def _scene_qa_skill(repo_key: str, scene_id: str, matches: list) -> str:
@@ -4345,6 +4357,22 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
     # 3. 路由判定（D9 阶段矩阵 + 非 Issue 静态映射，替代 agent_type.subscribe_events，见 vod-skill-upgrade-plan §3.0.4）
     _is_scene_recommend = False  # 智能推荐模式标记
     if event_type == "issue_opened":
+        # Issue #627 方案 C / #5252：发布子单由发布入口直通 sre（创建时已 stage=sre +
+        # 派发 sre a2a），平台 webhook 回声不再路由 vod/智能推荐，避免二次派发污染子单
+        # 时间线。判定须先于 set_issue_stage / 路由。
+        _rel_rid = resolve_issue_id(evt.get("payload", {}) or {}) or evt.get("issue_id", "")
+        if _rel_rid:
+            try:
+                from src.domains.runtime.issues_center import is_release_subissue
+                if is_release_subissue(repo_key, _rel_rid):
+                    log.info(f"Pipeline: release sub-issue {_rel_rid} skip vod "
+                             f"(direct sre dispatch, Issue #627 Plan C)")
+                    from src.api.event_store import append_skipped_event
+                    append_skipped_event(repo_key, event_type, "release_subissue",
+                                         issue_id=_rel_rid)
+                    return result
+            except Exception as _rel_e:
+                log.warning(f"Pipeline: release sub-issue check failed, fallback to vod: {_rel_e}")
         # Issue #2118 复审修复：路由使用「等待后的场景绑定」结果。原先在
         # 重试等待之前判定 org 场景，Task Center 建单竞态下 scene_id 尚未落库，
         # 组织 Issue 会被当成普通 Issue 落到 vod。
@@ -5301,7 +5329,7 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
         _create_failed_task(repo_key, seq, agent_type, backend or "", skill_name,
                             skill_path, skill_id, evt, issue_id, runtime_id or 0,
                             pool_engine_source=_pool_source)
-        # Issue #5938：绑定场景池解析为空时输出阶段化原因（deregistered/tag_filtered/
+# Issue #5938：绑定场景池解析为空时输出阶段化原因（deregistered/tag_filtered/
         # heartbeat/all_offline）；诊断函数异常时降级为通用文案（catch 真正兜住异常）。
         try:
             _reason_offline = scene_dispatch_failure_reason(
@@ -5317,6 +5345,18 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
         if _no_remote_online_engine_5294():
             _reason_offline += ("；本机引擎识别已关闭（disable_recognize_local_engine），"
                                 "本机直连引擎不参与派发，请配置 worker 引擎后重派")
+        # Issue #5208：逐引擎判定明细（心跳/健康分/阈值/失败率/命中规则）；
+        # 心跳正常而被健康分/失败率拒绝时不得报「全部离线」。阶段化文案已含明细时跳过。
+        try:
+            from src.domains.runtime.engine.dispatch_decision import (
+                scene_dispatch_failure_detail, format_dispatch_failure_reason)
+            _d5208 = scene_dispatch_failure_detail(
+                _issue_scene or "", agent_type, repo_key=repo_key or "")
+            _fdd5208 = format_dispatch_failure_reason(_d5208, "")
+            if _fdd5208 and _fdd5208 not in _reason_offline:
+                _reason_offline = f"{_reason_offline}；{_fdd5208}"
+        except Exception as _e5208:
+            log.warning(f"Pipeline: dispatch detail build failed (Issue #5208): {_e5208}")
         # Issue #3790：场景未登记时不得归档成「引擎全部离线」，先报仓内不存在（原因码 scene_missing）
         if _scene_missing:
             _reason_offline = _scene_missing_failure_reason(_issue_scene, agent_type, repo_key)
@@ -6089,6 +6129,15 @@ def _fail_event(seq: int, reason: str, exit_code: int = 1, diag: dict = None):
                 _fr = _fk.fetchone()
             if _fr:
                 mark_issue_failed_after_event(_fr[0] or "", _fr[1] or "", int(seq))
+                # Issue #5206：skill_mismatch 守卫拦截后统一失败收敛
+                # （失败评论含缺失文件清单 + 状态收敛 awaiting_input/failed + seq 留痕）。
+                from src.domains.runtime.engine.skill_mismatch_converge import (
+                    converge_skill_mismatch_failure, is_skill_mismatch_reason)
+                if is_skill_mismatch_reason(_result, diag):
+                    converge_skill_mismatch_failure(
+                        _fr[0] or "", _fr[1] or "", int(seq), _result,
+                        diag=dict(diag or {}, agent_type=str((diag or {}).get("agent_type") or "")),
+                        agent_type=str((diag or {}).get("agent_type") or ""))
         except Exception as _ife:
             log.warning(f"Pipeline: _fail_event issue writeback failed seq={seq}: {_ife}")
         # Issue #2118 复审：自动推进事件失败时回滚被提前推进的 stage（幂等）。
@@ -7048,7 +7097,15 @@ def _enqueue_pipeline_task(repo_key, seq, agent_type, backend, skill_name, evt,
             log.warning(f"Pipeline skill gate BLOCKED seq={seq} agent={agent_type} "
                         f"skill={skill_name} sid={_gate_sid}: {_gate_reason}")
             _fail_event(seq, f"技能物化校验未通过，已阻断派发（skill={skill_name}）: "
-                             f"{_gate_reason[:200]}")
+                             f"{_gate_reason[:200]}",
+                        diag={"code": "skill_gate",
+                              "skill": skill_name,
+                              "skill_id": _gate_sid,
+                              "actual": "",
+                              "agent_type": agent_type,
+                              "reason": str(_gate_reason or "")[:300],
+                              "missing_files": [f"{skill_name}/SKILL.md（技能内容源缺失）"],
+                              "recoverable": True})
             return ""
     # 引擎实例名（`{type}-{device}`，与 UI 同源）：runtime_id 反查，查不到回退类型名。
     # 注意：engine_select v2 派发已选定具体引擎（runtime_id>0），无 pool_mode 路径；

@@ -248,5 +248,14 @@
   "engine_fail_reason": {
     "query_failed": "引擎查询失败",
     "runtime_domain_unavailable": "引擎服务不可用"
-  }
+  },
+  "file_tooltip": "上传文件（.xlsx/.csv/.txt/.md/.json，单个≤5MB）",
+  "remove_file": "移除文件",
+  "file_max_reached": "最多 {max} 个文件",
+  "file_max_exceeded": "最多 {max} 个文件，超出部分已忽略",
+  "file_too_large": "文件过大（单个≤5MB）",
+  "file_type_unsupported": "不支持的文件类型",
+  "file_unnamed": "文件",
+  "analyze_files_prompt": "请帮我分析这些文件",
+  "analyze_images_prompt": "请帮我分析这些图片"
 }

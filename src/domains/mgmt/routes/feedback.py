@@ -22,6 +22,13 @@ from src.kernel.config import log
 from src.kernel.session_manager import db, db_lock
 from src.domains.runtime import public as _rt_public  # 跨域读一律走 owner 域 public
 from src.api.auth_caps import is_worker_session
+from src.api.feedback_status import (
+    FEEDBACK_STATUS_RESOLVED,
+    feedback_needs_verification,
+    issue_is_terminal,
+    load_issue_state,
+    internal_issue_state_by_number,
+)
 
 # 每个 Agent 任务（tk_ / session_key）最大反馈条数（feedback-openapi-expose-design.md §四.9）
 FEEDBACK_MAX_PER_AGENT_TASK = 2
@@ -172,6 +179,42 @@ def _client_ctx_columns_ready() -> bool:
             "feedback: user_feedback 缺客户端上下文三列（迁移 202611270007 未生效？）；"
             "本进程降级为不含三列的老 SQL，渠道/版本/系统暂为空。修复迁移后重启即恢复。")
     return ready
+
+
+def _annotate_issue_states(items: list) -> list:
+    """给反馈列表/详情项补关联 Issue 实时 stage/status（Issue #5216）。
+
+    内部 issue_id → 批量查 runtime 域 issue 表（一次 IN 查询）；
+    外部 issue（无内部映射）仅在反馈已 resolved 时拉取 open/closed 判定「待验证」，
+    避免列表逐行打外部 API。查不到状态时 `issue_terminal=None`、不误判待验证。
+    """
+    ids = [it.get("issue_id") for it in items if it.get("issue_id")]
+    state_map = {}
+    if ids:
+        try:
+            for r in _rt_public.issue_stage_status_rows(ids):
+                state_map[str(r[0])] = (r[1] or "", r[2] or "", True)
+        except Exception as e:  # noqa: BLE001 - 状态透出失败不阻断反馈列表
+            log.warning(f"feedback issue state lookup failed: {e}")
+    for it in items:
+        iid = it.get("issue_id")
+        stage, status, known = ("", "", False)
+        if iid and str(iid) in state_map:
+            stage, status, known = state_map[str(iid)]
+        elif it.get("issue_url") and it.get("status") == FEEDBACK_STATUS_RESOLVED:
+            try:
+                stage, status, known = load_issue_state(
+                    None, it.get("repo_key", ""), it.get("issue_number", ""),
+                    it.get("issue_url", ""))
+            except Exception as e:  # noqa: BLE001 - 外部拉取失败按未知处理
+                log.debug(f"feedback external issue state lookup failed: {e}")
+        it["issue_stage"] = stage
+        it["issue_status"] = status
+        it["issue_terminal"] = issue_is_terminal(stage, status) if known else None
+        it["needs_verification"] = (
+            feedback_needs_verification(it.get("status", ""), stage, status)
+            if known else False)
+    return items
 
 
 def _check_context_access(user: dict, repo_key: str) -> None:
@@ -555,7 +598,7 @@ def list_feedback(
                 f"SELECT id, user_id, username, category, title, description, "
                 f"page_url, repo_key, attachment_url, attachment_name, status, priority, "
                 f"handler_name, handler_remark, handled_at, created_at, updated_at, "
-                f"source, skill_id, skill_name, skill_scope, issue_url, issue_number"
+                f"source, skill_id, skill_name, skill_scope, issue_url, issue_number, issue_id"
                 + (", client_channel, plugin_version, client_os" if has_ctx else "") +
                 f" FROM user_feedback{where} ORDER BY created_at DESC LIMIT ? OFFSET ?",
                 tuple(params + [size, page * size]))
@@ -574,10 +617,12 @@ def list_feedback(
                 "updated_at": r[16] or '',
                 "source": r[17] or 'user', "skill_id": r[18], "skill_name": r[19] or '',
                 "skill_scope": r[20] or '', "issue_url": r[21] or '', "issue_number": r[22] or '',
-                "client_channel": (r[23] if has_ctx else '') or '',
-                "plugin_version": (r[24] if has_ctx else '') or '',
-                "client_os": (r[25] if has_ctx else '') or '',
+                "issue_id": r[23],
+                "client_channel": (r[24] if has_ctx else '') or '',
+                "plugin_version": (r[25] if has_ctx else '') or '',
+                "client_os": (r[26] if has_ctx else '') or '',
             })
+        _annotate_issue_states(items)
 
         # 统计
         stats = _get_stats()
@@ -602,6 +647,39 @@ def update_feedback_status(fid: int, body: dict, user: dict = Depends(require_ad
     handler_remark = body.get("handler_remark", "")
     if new_status not in ("open", "in_progress", "resolved", "closed"):
         return {"error": "无效状态"}
+    if new_status == FEEDBACK_STATUS_RESOLVED:
+        # Issue #5216：置 resolved 前校验关联 Issue 真实终态；非终态要求二次确认
+        # Issue #5214：无 issue_id 但带 repo_key+issue_number 的内部关联同样要守——
+        # 内部 Issue 卡状态权威，非终态直接拒绝（success=False / ISSUE_NOT_TERMINAL）。
+        with db_lock:
+            c = db.cursor()
+            c.execute("SELECT issue_id, repo_key, issue_number, issue_url "
+                      "FROM user_feedback WHERE id=? AND is_deleted=0", (fid,))
+            row = c.fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail={"code": 404, "message": "反馈记录不存在"})
+        _internal = internal_issue_state_by_number(row[1] or "", row[2] or "")
+        if _internal is not None and not issue_is_terminal(*_internal) \
+                and not body.get("confirm"):
+            return {
+                "success": False,
+                "code": "ISSUE_NOT_TERMINAL",
+                "message": f"关联 Issue 未达终态（{_internal[0] or '-'}/{_internal[1] or '-'}），"
+                           "拒绝标记已解决",
+                "issue_stage": _internal[0],
+                "issue_status": _internal[1],
+            }
+        stage, issue_status, known = load_issue_state(
+            row[0], row[1] or "", row[2] or "", row[3] or "")
+        if known and not issue_is_terminal(stage, issue_status) and not body.get("confirm"):
+            raise HTTPException(status_code=409, detail={
+                "code": 409,
+                "message": f"关联 Issue 未达终态（{stage or '-'}/{issue_status or '-'}），"
+                           "如确认仍要标记已解决，请携带 confirm=true 二次确认",
+                "issue_stage": stage,
+                "issue_status": issue_status,
+                "needs_confirmation": True,
+            })
     try:
         with db_lock:
             c = db.cursor()
@@ -691,7 +769,7 @@ def my_feedback(
             c.execute(
                 "SELECT id, category, title, description, attachment_url, attachment_name, "
                 "status, priority, handler_name, handler_remark, created_at, updated_at, "
-                "source, skill_name, issue_url, issue_number"
+                "source, skill_name, issue_url, issue_number, issue_id, repo_key"
                 + (", client_channel, plugin_version, client_os" if has_ctx else "")
                 + " FROM user_feedback WHERE user_id=? AND is_deleted=0 ORDER BY created_at DESC LIMIT ? OFFSET ?",
                 (uid, size, (page - 1) * size))
@@ -706,11 +784,13 @@ def my_feedback(
                 "created_at": r[10] or '', "updated_at": r[11] or '',
                 "source": r[12] or 'user', "skill_name": r[13] or '',
                 "issue_url": r[14] or '', "issue_number": r[15] or '',
+                "issue_id": r[16], "repo_key": r[17] or '',
                 # Issue #4588：客户端上下文三字段（旧行为空串）
-                "client_channel": (r[16] if has_ctx else '') or '',
-                "plugin_version": (r[17] if has_ctx else '') or '',
-                "client_os": (r[18] if has_ctx else '') or '',
+                "client_channel": (r[18] if has_ctx else '') or '',
+                "plugin_version": (r[19] if has_ctx else '') or '',
+                "client_os": (r[20] if has_ctx else '') or '',
             })
+        _annotate_issue_states(items)
         return {"items": items, "total": total, "page": page,
                 "total_pages": max(1, (total + size - 1) // size)}
     except Exception as e:

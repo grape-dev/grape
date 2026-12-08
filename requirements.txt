@@ -43,3 +43,5 @@ opentelemetry-instrumentation-httpx>=0.48b0,<1
 
 # Persistence layer (S78+): src/persistence ORM modules import sqlalchemy at module level (required for service start)
 SQLAlchemy>=2.0
+# Issue #5214: chat file attachments (.xlsx/.xlsm parsing)
+openpyxl>=3.1

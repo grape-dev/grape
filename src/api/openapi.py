@@ -61,19 +61,44 @@ def _iter_deps(dependant):
         yield from _iter_deps(dep)
 
 
-def _iter_routes(route):
+class _PrefixedRoute:
+    """`_iter_routes` 展开时的前缀视图（MR 3138 F1）。
+
+    惰性 `_IncludedRouter` 展开出的子路由 `.path` 是相对路径（`/file/...`），
+    契约渲染需要叠加 include 前缀后的全量路径。原 APIRoute 是与真实路由表共享的
+    对象，不能改写 `.path`（会污染运行时路由匹配），故只覆写 path、其余属性透传。
+    """
+    __slots__ = ("_route", "path")
+
+    def __init__(self, route, prefix):
+        object.__setattr__(self, "_route", route)
+        object.__setattr__(self, "path", prefix + (getattr(route, "path", "") or ""))
+
+    def __getattr__(self, name):
+        return getattr(self._route, name)
+
+
+def _iter_routes(route, _prefix=""):
     """递归产出 APIRoute（兼容 fastapi>=0.140 的惰性 `_IncludedRouter` 包装：
 
     新版 fastapi `include_router` 以 `original_router.routes` 惰性挂载，
     `app.routes` 里是 `_IncludedRouter` 而非 APIRoute，需展开后做对外判定。
+
+    MR 3138 F1：嵌套 include（如 chat_files 挂进 prefix='/api/chat' 的 chat
+    router）在惰性挂载下子路由 `.path` 不带父级前缀——契约 public 面 path 与
+    schema paths 对不上，`/api/chat/file` 整条从渲染中漏掉。展开时读取
+    `_IncludedRouter.include_context.prefix`（d109 `_iter_route_paths` 同一实证
+    口径）逐级叠加，产出覆写 path 的 `_PrefixedRoute` 视图。
     """
     if isinstance(route, APIRoute):
-        yield route
+        yield _PrefixedRoute(route, _prefix) if _prefix else route
         return
     orig = getattr(route, "original_router", None)
     if orig is not None:
+        ctx = getattr(route, "include_context", None)
+        inc_prefix = (getattr(ctx, "prefix", "") or "") if ctx is not None else ""
         for r in getattr(orig, "routes", []) or []:
-            yield from _iter_routes(r)
+            yield from _iter_routes(r, _prefix + inc_prefix)
 
 
 # 视为「对外安全路由」的认证依赖名（契约收录范围）
@@ -125,8 +150,13 @@ _SESSION_ONLY_PATH_PREFIXES = ("/api/git-repo/",)
 
 
 def route_is_public(route) -> bool:
-    """路由是否对外：依赖链中含对外认证依赖即收录进契约。"""
-    if not isinstance(route, APIRoute):
+    """路由是否对外：依赖链中含对外认证依赖即收录进契约。
+
+    MR 3138 F1：`_iter_routes` 在惰性挂载下产出的 `_PrefixedRoute` 视图不是
+    `APIRoute` 实例，isinstance 守卫会把它误杀（契约漏端点）；改为按 `dependant`
+    存在性做鸭子判定，真实 APIRoute 行为不变。
+    """
+    if getattr(route, "dependant", None) is None:
         return False
     names = {getattr(d.call, "__name__", "") for d in _iter_deps(route.dependant)}
     return bool(names & _PUBLIC_AUTH_DEPS)
@@ -144,7 +174,7 @@ def token_scope(route) -> str | None:
       / `get_user_or_none`                                   → dual
     - 其余（依赖链无对外认证）                               → None（不进契约或未知）
     """
-    if not isinstance(route, APIRoute):
+    if getattr(route, "dependant", None) is None:  # 鸭子判定（同 route_is_public，MR 3138 F1）
         return None
     names = {getattr(d.call, "__name__", "") for d in _iter_deps(route.dependant)}
     op_id = getattr(route, "operation_id", "") or ""

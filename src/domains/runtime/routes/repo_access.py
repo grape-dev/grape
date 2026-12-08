@@ -18,6 +18,10 @@ def require_repo_access(user: dict, repo_key: str):
             raise HTTPException(status_code=403, detail={"code": 403, "message": "无权访问该仓库任务（作用域不匹配）"})
         return
     from src.domains.mgmt import public as _user_db
+    # MR !3138 A9：候选集由平台卡清单派生（同 src/api/deps.py check_repo_access 口径，
+    # 大小写 + 托管前缀均不敏感，避免登记写法与前缀差异造成误拒/旁路）。
+    from src.kernel.repo_key import to_repo_key, repo_key_candidates
+    _cands = {repo_key_casefold(c) for c in repo_key_candidates(to_repo_key(repo_key))}
     _managed = {repo_key_casefold(r.get("repo_key")) for r in _user_db.get_managed_repos(user.get("id") or 0)}
-    if repo_key_casefold(repo_key) not in _managed:
+    if not (_managed & _cands):
         raise HTTPException(status_code=403, detail={"code": 403, "message": "无权访问该仓库任务"})

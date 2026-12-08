@@ -248,5 +248,14 @@
   "engine_fail_reason": {
     "query_failed": "Engine query failed",
     "runtime_domain_unavailable": "Engine service unavailable"
-  }
+  },
+  "file_tooltip": "Upload files (.xlsx/.csv/.txt/.md/.json, max 5MB each)",
+  "remove_file": "Remove file",
+  "file_max_reached": "Up to {max} files",
+  "file_max_exceeded": "Up to {max} files; extras were ignored",
+  "file_too_large": "File too large (max 5MB each)",
+  "file_type_unsupported": "Unsupported file type",
+  "file_unnamed": "file",
+  "analyze_files_prompt": "Please analyze these files",
+  "analyze_images_prompt": "Please analyze these images"
 }

@@ -97,6 +97,13 @@ __all__ = [
     "check_issue_state_consistency",
     "A2A_ISSUE_STATUS_DRIFT_REASON",
     "ISSUE_TASK_BLOCK_CODES",
+    # Issue #5260: closed Issue follow-up handoff gate.
+    "A2A_CLOSED_FOLLOWUP_PAYLOAD_KEY",
+    "A2A_FOLLOWUP_CONTEXT_MARKERS",
+    "detect_followup_semantics",
+    "has_followup_semantics",
+    "should_allow_closed_dispatch",
+    "closed_issue_alternatives",
 ]
 
 from src.kernel.repo_key import (  # noqa: E402
@@ -544,11 +551,17 @@ def record_fingerprint_skip(repo_key: str, issue_number, agent: str,
 
 
 def record_issue_closed_skip(repo_key: str, issue_number, agent: str,
-                             state: str = "closed", source: str = "") -> str:
-    """closed Issue 拒绝派发留痕（event_skipped + 日志）。"""
+                             state: str = "closed", source: str = "",
+                             followup_source: str = "") -> str:
+    """closed Issue 拒绝/放行留痕（event_skipped + 日志）。
+
+    Issue #5260：``followup_source`` 非空表示携带显式后续语义而放行，留痕里
+    同时记录放行依据（force / context:<marker>），供审计区分「拒绝」与「豁免」。
+    """
     return record_dispatch_block_skip(
         repo_key, issue_number, agent, A2A_ISSUE_CLOSED_REASON,
-        task_status=state, issue_state="closed", source=source)
+        task_status=state, issue_state="closed", source=source,
+        source_detail=(f"followup={followup_source}" if followup_source else ""))
 
 
 def record_dispatch_block_skip(repo_key: str, issue_number, agent: str,
@@ -904,3 +917,115 @@ def check_issue_state_consistency(repo_key: str, issue_number,
         "lifecycle_code": code,
         "guidance": _STATE_CONSISTENCY_GUIDANCE.get(verdict, ""),
     }
+
+
+# ---------------------------------------------------------------------------
+# Issue #5260：closed Issue 的显式后续语义放行（口径 A）与结构化替代指引（口径 B）
+# ---------------------------------------------------------------------------
+
+A2A_ISSUE_CLOSED_ERROR_CODE = "A2A_ISSUE_CLOSED"
+# 放行事件在 payload 里的豁免标记：排队 drain / 派发入口据此跳过终态守卫，
+# 不再对「显式后续语义」的合法交办二次短路。
+A2A_CLOSED_FOLLOWUP_PAYLOAD_KEY = "_closed_followup"
+
+# 可判定的显式后续语义标记（大小写不敏感，含中英文）。命中任一即视为
+# 「调用方明确声明本次是合并后仍需继续的后续交办」，允许对 closed Issue 派发。
+# 命名对齐既有契约：_closed_followup 只是 payload 内部标记，不属于对外字段。
+A2A_FOLLOWUP_CONTEXT_MARKERS = (
+    "followup", "follow-up", "follow_up",
+    "post-merge", "post_merge", "after merge", "after-merge", "aftermerge",
+    "reopen", "re-open",
+    "re-review", "rereview", "re-review", "recheck", "re-check",
+    "复审", "复核", "重新审查", "重新复核", "重新打开", "后续交办",
+    "后续 PR", "后续pr", "链式", "qa review", "qa 审查",
+)
+
+
+def detect_followup_semantics(context="", force=False) -> str:
+    """返回显式后续语义来源：``""``（无）/ ``force`` / ``context:<marker>``。
+
+    Issue #5260 口径 A：closed Issue 只有携带显式后续语义时才放行派发，
+    避免对已关闭 Issue 的重复派发被 ``force`` 之外的自然语言误触发。
+    """
+    if force:
+        return "force"
+    text = str(context or "").strip().lower()
+    if not text:
+        return ""
+    for marker in A2A_FOLLOWUP_CONTEXT_MARKERS:
+        if marker in text:
+            return f"context:{marker}"
+    return ""
+
+
+def has_followup_semantics(context="", force=False) -> bool:
+    """是否携带显式后续语义（``force=true`` 或 context 含后续标记）。"""
+    return bool(detect_followup_semantics(context, force=force))
+
+
+def should_allow_closed_dispatch(closed: bool, context="", force=False) -> tuple:
+    """closed 门禁组合判定：``(allow: bool, followup_source: str)``。
+
+    ``allow`` 仅在「Issue 已关闭」且「携带显式后续语义」时为 True；未关闭一律
+    返回 False（交给既有门禁继续判定）。调用方据此把门禁从「一律拒绝」放宽为
+    「显式后续语义放行、其余仍拒绝」。
+    """
+    if not closed:
+        return False, ""
+    source = detect_followup_semantics(context, force=force)
+    return bool(source), source
+
+
+def closed_issue_alternatives(repository: str = "", issue_number="",
+                              agent: str = "", pr_number="") -> list:
+    """口径 B：closed Issue 结构化拒绝附带的**可执行替代**清单。
+
+    覆盖 reopen 指引、显式后续语义重试（口径 A）、force 强制派发与 PR 级交办
+    入口，调用方（CLI / Agent）可直接照做，不再只有 ``issue_closed`` 字符串。
+    """
+    repo = str(repository or "<owner/repo>").strip() or "<owner/repo>"
+    num = str(issue_number if issue_number not in (None, "") else "<N>").strip()
+    target = str(agent or "qa").strip() or "qa"
+    pr = str(pr_number if pr_number not in (None, "") else "<PR>").strip()
+    return [
+        {
+            "kind": "followup",
+            "action": "retry_with_followup_context",
+            "description": ("在 payload.context 写明后续语义（如「复审」/「重新审查」/"
+                            "followup）后重试，服务端将按口径 A 放行派发"),
+            "command": (
+                "grape a2a handoff --json '{\"agent\":\"%s\",\"payload\":"
+                "{\"repository\":\"%s\",\"issue_number\":\"%s\",\"pr_number\":\"%s\","
+                "\"context\":\"后续复审：<说明>\"}}'" % (target, repo, num, pr)),
+        },
+        {
+            "kind": "force",
+            "action": "retry_with_force",
+            "description": "显式 force=true 强制派发（知悉 Issue 已关闭仍要交办）",
+            "command": (
+                "grape a2a handoff --json '{\"agent\":\"%s\",\"force\":true,\"payload\":"
+                "{\"repository\":\"%s\",\"issue_number\":\"%s\",\"pr_number\":\"%s\","
+                "\"context\":\"合并后后续处理\"}}'" % (target, repo, num, pr)),
+        },
+        {
+            "kind": "reopen",
+            "action": "reopen_issue",
+            "description": "先重新打开 Issue（state=open）后再发起交办",
+            "command": (
+                "grape git-repo issues update --owner %s --repo %s --number %s "
+                "--json '{\"state\":\"open\"}'" % (
+                    repo.split("/", 1)[0] if "/" in repo else "<owner>",
+                    repo.split("/", 1)[1] if "/" in repo else "<repo>", num)),
+        },
+        {
+            "kind": "pr_level",
+            "action": "handoff_via_pr_event",
+            "description": ("改用 PR 级交办入口（PR 评论触发 PR 订阅可见性，"
+                            "不经 Issue 状态门禁）"),
+            "command": (
+                "grape git-repo pulls comments create --owner %s --repo %s "
+                "--number %s --json '{\"body\":\"[followup] 请复审合并后改动\"}'" % (
+                    repo.split("/", 1)[0] if "/" in repo else "<owner>",
+                    repo.split("/", 1)[1] if "/" in repo else "<repo>", pr)),
+        },
+    ]

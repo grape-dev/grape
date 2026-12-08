@@ -559,8 +559,9 @@ def detect(scene_id: str, repo_key: str = "", user_id=None, lang: str = "zh") ->
         try:
             from src.kernel.repo_key import to_repo_key
             repo_key = to_repo_key(repo_key) or repo_key
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as _rke:  # noqa: BLE001
+            log.debug(f"scene env detect: repo_key normalize failed for "
+                      f"{repo_key!r}, keep as-is: {_rke}")
     stats: dict = {"skills": 0, "contract_hits": 0, "llm_calls": 0, "llm_ms": 0, "cache_hits": 0}
     warnings: list[dict] = []
     items: list[dict] = []

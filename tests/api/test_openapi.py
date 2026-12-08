@@ -97,6 +97,7 @@ EXPECTED_PUBLIC = {
     # [基址刷新 2026-11-25] weekly-mys 新增只读 /api/engines/meta（descriptor 派生），
     # 实现已带 operation_id/summary/security，但契约副本与清单未同步，重生成后补录。
     "engines_meta": ("get", "/api/engines/meta"),
+    "serve_chat_file": ("get", "/api/chat/file/{conv_id}/{filename}"),
     # 误完成回退端点（arch-weekly-11 新增，实现已带 operation_id/summary/security）
     "issues_reopen": ("post", "/api/issues/{issue_id}/reopen"),
     # [rebase 2026-11-12] uuid+沙箱+#1208 线新增对外端点（42 个：沙箱管理/凭据/LLM 凭据/绑定/selector 预览）
@@ -473,6 +474,7 @@ EXPECTED_PUBLIC = {
     "settings_runtime_credentials": ("get", "/api/settings/runtime-credentials"),
     "settings_runtime_devices": ("get", "/api/settings/runtime-devices"),
     "engines_meta": ("get", "/api/engines/meta"),
+    "serve_chat_file": ("get", "/api/chat/file/{conv_id}/{filename}"),
     "skills_agent_stats": ("get", "/api/skills/agent-stats"),
     "skills_categories": ("get", "/api/skills/categories"),
     "skills_ai_fill": ("post", "/api/skills/by-id/{skill_id}/ai-fill"),

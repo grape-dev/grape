@@ -1,7 +1,7 @@
 {
   "contract_version": "2.3.1b1",
-  "endpoint_count": 435,
-  "min_endpoint_count": 391,
+  "endpoint_count": 436,
+  "min_endpoint_count": 392,
   "groups": [
     "a2a",
     "agents",
@@ -32,6 +32,7 @@
     "sandbox",
     "scenes",
     "search",
+    "serve",
     "settings",
     "skills",
     "takeover",
@@ -40,6 +41,6 @@
     "track",
     "version"
   ],
-  "change_reason": "MR 3108 union merge of dev 288808d501: scenes advanced-options linked_repos (#3943) and plugin-scope (#5461) contract additions absorbed",
-  "source_commit": "unknown"
+  "change_reason": "rebaseline to include new serve_chat_file endpoint group (MR 3138 F3)",
+  "source_commit": "2b2fc7a890"
 }
