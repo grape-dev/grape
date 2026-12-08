@@ -41,6 +41,6 @@
     "track",
     "version"
   ],
-  "change_reason": "rebaseline to include new serve_chat_file endpoint group (MR 3138 F3)",
-  "source_commit": "2b2fc7a890"
+  "change_reason": "Issue #4430 git-credential one_shot contract truthfulness; repair stale source_commit footers",
+  "source_commit": "cac5f00987"
 }
