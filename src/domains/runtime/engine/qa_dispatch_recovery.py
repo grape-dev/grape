@@ -24,6 +24,9 @@ from src.kernel.config import log
 
 QA_DISPATCH_FAILURE_CODE = "QA_DISPATCH_FAILED"
 
+# B2 五源登记（本项目记录）：3 次退避覆盖一次引擎短离线/入队抖动窗口又避免持续
+# 故障时长时间 failed↔resume 抖动；60s/300s 与 #496 pr_merged_sre_retry.py:31-35 同口径。
+# 出处 + rationale 见 docs/issue-5304/plan.md §数值登记。
 _DEFAULT_ATTEMPTS = 3
 _DEFAULT_BASE_DELAY = 60
 _MAX_DELAY = 300

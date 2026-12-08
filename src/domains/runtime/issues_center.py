@@ -885,6 +885,7 @@ _pr_merged_recheck_lock = threading.Lock()
 
 
 def _pr_merged_recheck_delay() -> int:
+    # 来源=五源登记：本项目记录 docs/issue-5304/plan.md §数值登记（rationale 见该节）。
     try:
         return max(1, int(os.environ.get("GRAPE_PR_MERGED_RECHECK_DELAY", "30")))
     except Exception:
@@ -892,6 +893,7 @@ def _pr_merged_recheck_delay() -> int:
 
 
 def _pr_merged_recheck_max_attempts() -> int:
+    # 来源=五源登记：本项目记录 docs/issue-5304/plan.md §数值登记（rationale 见该节）。
     try:
         return max(1, int(os.environ.get("GRAPE_PR_MERGED_RECHECK_MAX_ATTEMPTS", "10")))
     except Exception:

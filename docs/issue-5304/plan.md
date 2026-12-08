@@ -23,6 +23,22 @@
   按合并上下文 ≤1800 字符分批（单条超长整条成批、不截断），每批派发一条 a2a 事件且
   仅标记该批 seq；成功后标记 `replayed`，失败保留待下次 resume 重试。
 
+## 数值登记（B2 五源）
+
+> 规则 B2「代码不允许有魔鬼数字」：以下默认值按「五源之一 = 本项目已记录该数值
+> （含 rationale）」登记，均非实测值，env 仍为权威可覆盖项。
+
+- `qa_dispatch_recovery._DEFAULT_ATTEMPTS = 3`：QA 派发仅针对「coding 完成 → qa」
+  单次自动推进；失败常见于引擎短暂离线或入队抖动，3 次指数退避（60s→120s→240s，
+  单次封顶 300s，总窗口 ≈ 7min）足以覆盖一次引擎重启窗口，又不会在持续故障时
+  长时间 failed↔resume 抖动；耗尽后保留 failed + 可见告警交人工。
+- `qa_dispatch_recovery._DEFAULT_BASE_DELAY = 60`、`_MAX_DELAY = 300`：与本项目既有
+  #496 `src/domains/runtime/pr_merged_sre_retry.py:31-35` 的退避常量（base=60 /
+  max=300）保持同一口径，避免两套派发重试各自漂移。
+- `issues_center._pr_merged_recheck_delay()` 默认 30、`_pr_merged_recheck_max_attempts()`
+  默认 10：PR merged 回写为 eventually-consistent，30s 首次复查给平台 writeback 收敛
+  时间；10 次 × 30s ≈ 5min 为复查上限，耗尽后发可见告警，避免在途单无限复查。
+
 ## 验证
 
 - `tests/runtime/test_issue_5304_silent_failure_recovery.py`（24 用例）
