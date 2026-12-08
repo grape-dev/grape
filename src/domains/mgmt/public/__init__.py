@@ -7523,6 +7523,14 @@ _query_scene_by_id = scene_by_id
 get_pipeline_transition = pipeline_transition
 
 
+def node_waits_for_dispatch(node: dict, next_node: dict) -> bool:
+    """节点是否等待组织下派批次终态的契约口（实现见 mgmt.pipeline_config）。"""
+    from src.domains.mgmt.pipeline_config import (
+        node_waits_for_dispatch as _impl,
+    )
+    return _impl(node or {}, next_node or {})
+
+
 # ---- 出网口原语：mgmt.user.repo_manager 的 GitCode REST 通道（vcs provider 用） ----
 # runtime 的 vcs providers 原先函数内 `from src.domains.mgmt.user import repo_manager
 # as _rm` 直接摸内部 `_req` / `_requests` / `UpstreamAPIError`。这里收敛成 public 具名

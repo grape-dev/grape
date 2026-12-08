@@ -239,8 +239,8 @@ SEED_RULES: List[Dict[str, Any]] = [
                        "（未注册/残留 worker 用失效 rta_ 凭据持续重试，需定位主机并回收凭据）",
     },
     # Issue #5484：完成时点缺交接（complete 没带 next_step/A2A 语义）按仓库计数。
-    # 数据源：handoff 自动补派链路在「完成时点」写进 agent_tasks.errors 的
-    # COMPLETED_NO_HANDOFF 标记（开关关闭时也写——缺交接是事实，开关只决定是否补派）。
+    # 数据源：handoff 闸门在判定缺交接时写进 agent_tasks.errors 的
+    # HANDOFF_MISSING 条目（告警是否发出不影响计数，缺交接是事实）。
     # 阈值 >0：一次完成时点断链就值得看一眼；窗口 1h 与失败率/超时规则同粒度。
     {
         "name": "completed_no_handoff", "kind": "metric", "level": "user",
@@ -596,7 +596,7 @@ def _repo_metrics() -> Dict[str, Dict[str, float]]:
                                               "_mut0_tot": 0.0, "_mut0_bad": 0.0,
                                               "_mut1_tot": 0.0, "_mut1_bad": 0.0})
                 m["task_model_config_alert"] = m.get("task_model_config_alert", 0.0) + float(n or 0)
-            # ②e Issue #5484：完成时点缺交接（errors 的 COMPLETED_NO_HANDOFF 标记），
+            # ②e Issue #5484：完成时点缺交接（errors 的 HANDOFF_MISSING 条目），
             # 按仓库、1h 窗口聚合；仓库维度按 2h 存在期保留，完成滑出窗口后计数为 0
             # → 求值器走 resolved 分支（与 #3750 PRESENCE 同型）。独立 try/except：
             # 旧库/查询失败只丢这一项。
