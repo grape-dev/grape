@@ -1,5 +1,8 @@
 # Issue #6092 Plan — 实现方案
 
+> 存档说明：本文引用的 `auto_handoff.py` 与 `test_issue_6092_auto_handoff.py` 已由 PR #3304 删除，仅作历史记录。
+
+
 ## A 自动交办
 
 新增 `src/domains/runtime/auto_handoff.py`：

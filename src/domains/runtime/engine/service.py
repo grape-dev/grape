@@ -5,7 +5,7 @@
 → stream_runtime → report/complete/fail。本机引擎走 direct（`_execute_agent`），不走队列。
 """
 from src.kernel.user_ids import has_user_id
-import os, json, re, threading, time, uuid, contextlib
+import contextlib, hashlib, json, os, re, threading, time, uuid
 from contextvars import ContextVar
 from datetime import datetime, timezone, timedelta
 from src.kernel.session_manager import db, db_lock
@@ -7255,7 +7255,7 @@ def _auto_advance_after_complete(task: dict, output: dict | None = None,
     if not repo_key or not issue_id or not agent_type:
         return {"action": "none", "reason": "missing_task_context"}
     try:
-        from src.api.pipeline_config import get_pipeline_transition
+        from src.domains.mgmt.public import get_pipeline_transition, node_waits_for_dispatch
         from src.api.session_store import get_issue_scene, get_issue_stage, set_issue_stage
 
         _st = get_issue_stage(repo_key, issue_id) or {}
@@ -7336,13 +7336,7 @@ def _auto_advance_after_complete(task: dict, output: dict | None = None,
         _cur_node = _transition.get("node") or {}
         _next_node = _transition.get("next_node") or {}
         _cur_id = str(_cur_node.get("id") or "")
-        _cur_skill = str(_cur_node.get("skill") or "")
-        _next_skill = str(_next_node.get("skill") or "")
-        if (_cur_id == "org_dispatch"
-                or _cur_skill == "org-dispatch-cli"
-                or _next_skill == "org-aggregate-cli"
-                or _cur_node.get("wait_for_dispatch")
-                or _next_node.get("wait_for_dispatch")):
+        if node_waits_for_dispatch(_cur_node, _next_node):
             return {"action": "wait_for_dispatch", "node": _cur_id or "org_dispatch",
                     "scene_id": _scene_id}
         # Issue #3688：自动推进兜底必须由场景节点显式声明 auto_advance=true 才启用。
@@ -8227,8 +8221,161 @@ def set_task_signal(task_id: str, signal: str, result_text: str = "") -> bool:
         return False
 
 
+_finalize_locks_guard = threading.Lock()
+_finalize_locks: dict[str, list] = {}   # task_id -> [RLock, 引用计数]
+
+
+# 等待上限与 worker 端 RuntimeClient 的单次请求超时同档（total=30s，client.py 默认值）：
+# 调用方已超时后再等只剩空转，故不让后到的收尾等在超时之后。
+_FINALIZE_LOCK_TIMEOUT_SEC = 30.0
+
+
+def _acquire_finalize_lock(task_id: str, timeout: float | None = None):
+    """按任务取收尾单飞锁；同任务的流收尾必须串行判定。
+
+    worker 补报队列会重放仍在等待 ack 的上报，同一任务可能同时到达两份
+    stream-end。两份并发跑交接检测时，一份把任务置终态会让另一份的续跑
+    前置条件（status=running）失效，链就只剩告警。这里让后到的一份等先到
+    的一份定案，再按新状态判幂等。
+    """
+    if timeout is None:
+        timeout = _FINALIZE_LOCK_TIMEOUT_SEC
+    with _finalize_locks_guard:
+        slot = _finalize_locks.get(task_id)
+        if slot is None:
+            slot = _finalize_locks[task_id] = [threading.RLock(), 0]
+        slot[1] += 1
+        lock = slot[0]
+    if not lock.acquire(timeout=timeout):
+        _drop_finalize_ref(task_id)
+        return None
+    return lock
+
+
+def _drop_finalize_ref(task_id: str) -> None:
+    with _finalize_locks_guard:
+        slot = _finalize_locks.get(task_id)
+        if slot is None:
+            return
+        slot[1] -= 1
+        if slot[1] <= 0:
+            _finalize_locks.pop(task_id, None)
+
+
+def _release_finalize_lock(task_id: str, lock) -> None:
+    try:
+        lock.release()
+    finally:
+        _drop_finalize_ref(task_id)
+
+
+_FINALIZE_DB_LOCK_PREFIX = "grape:finalize:"
+#: MySQL GET_LOCK 名上限 64 字符（8.0 手册：Lock names are limited to 64 characters）。
+_FINALIZE_DB_LOCK_NAME_HASH_LEN = 40
+
+
+class _FinalizeClaim:
+    """跨进程收尾认领句柄：池外专用连接上取/放 MySQL 命名锁，同一物理会话贯穿。
+
+    为什么不用池化连接：`_rt_db` / `pooled=True` 的域连接在 commit 后把连接还回池，
+    会话以 Sleep 驻留下来继续持锁；release 再从池首借出的往往不是那条会话，
+    `RELEASE_LOCK` 落空返回 0 → 锁泄漏，续跑后的同一任务再收尾会被自己的旧锁挡掉。
+    仓库既有 `_ReplicaLock`（engine/cleanup.py）同法：`pooled=False` 连接持有到本节结束。
+
+    锁名用 task_id 的摘要而不是截断原文：超长 id 截断会撞名，摘要则稳定且落在
+    GET_LOCK 的 64 字符上限内。
+    """
+
+    def __init__(self, task_id: str):
+        self.task_id = str(task_id or "")
+        leg = hashlib.sha256(self.task_id.encode("utf-8")).hexdigest()
+        self.name = _FINALIZE_DB_LOCK_PREFIX + leg[:_FINALIZE_DB_LOCK_NAME_HASH_LEN]
+        self._conn = None
+        self._held = False
+
+    def acquire(self) -> bool:
+        conn = None
+        try:
+            from src.kernel import db_registry
+            conn = db_registry.new_connection("runtime", autocommit=True, pooled=False)
+            cur = conn.cursor()
+            cur.execute("SELECT GET_LOCK(?, 0)", (self.name,))
+            row = cur.fetchone()
+            value = None if row is None else row[0]
+            if value is None:
+                # GET_LOCK 出错返回 NULL，与「他处持有返回 0」不是一回事：
+                # 放行收尾（不阻断），只记 warning 供排障。
+                log.warning(f"finalize claim errored task={self.task_id}: lock query NULL")
+                self._close(conn)
+                return True
+            if int(value) == 1:
+                self._conn, self._held = conn, True
+                return True
+            self._close(conn)
+            return False
+        except RuntimeError as e:
+            # 无自有 DSN（sqlite 测试）/ 后端不提供命名锁：进程内锁兜底。
+            log.debug(f"finalize claim unsupported task={self.task_id}: {e}")
+            self._close(conn)
+            return True
+        except Exception as e:  # noqa: BLE001 - 取锁故障不阻断收尾
+            log.warning(f"finalize claim failed task={self.task_id}: {e}")
+            self._close(conn)
+            return True
+
+    def release(self) -> None:
+        if self._conn is None:
+            return
+        try:
+            if self._held:
+                cur = self._conn.cursor()
+                cur.execute("SELECT RELEASE_LOCK(?)", (self.name,))
+                row = cur.fetchone()
+                if not (row and int(row[0] or 0) == 1):
+                    log.warning(f"finalize claim release missed task={self.task_id}: "
+                                f"holding session gone, lock dropped with it")
+        except Exception as e:  # noqa: BLE001 - 会话已断时锁已自动释放
+            log.warning(f"finalize claim release failed task={self.task_id}: {e}")
+        finally:
+            self._close(self._conn)
+            self._conn, self._held = None, False
+
+    @staticmethod
+    def _close(conn) -> None:
+        if conn is None:
+            return
+        try:
+            conn.close()
+        except Exception as e:  # noqa: BLE001
+            log.debug(f"finalize claim conn close failed: {e}")
+
+
 def finalize_by_stream_end(task_id: str, fallback_text: str = "", exit_code: int = 0,
                            usage: dict | None = None) -> bool:
+    """单信号收尾入口：同一任务串行，重复上报幂等返回 False。"""
+    task = get_task(task_id)
+    if not task:
+        return False
+    _lock = _acquire_finalize_lock(task_id)
+    if _lock is None:
+        log.warning(f"finalize_by_stream_end: task {task_id} finalize lock timeout, "
+                    f"skip duplicate stream-end")
+        return False
+    _claim = _FinalizeClaim(task_id)
+    if not _claim.acquire():
+        _release_finalize_lock(task_id, _lock)
+        log.info(f"finalize_by_stream_end: task {task_id} already claimed by another "
+                 f"finalize, skip duplicate stream-end")
+        return False
+    try:
+        return _finalize_stream_end_locked(task_id, fallback_text, exit_code, usage, task)
+    finally:
+        _claim.release()
+        _release_finalize_lock(task_id, _lock)
+
+
+def _finalize_stream_end_locked(task_id: str, fallback_text: str = "", exit_code: int = 0,
+                                usage: dict | None = None, task: dict | None = None) -> bool:
     """单信号收尾（stream-end-finalize-single-signal-design.md）：引擎流结束即任务终态。
 
     不再区分「自报/普通」技能、不再等双信号；结构化 self_report 只是产物而非闸门：
@@ -8237,7 +8384,10 @@ def finalize_by_stream_end(task_id: str, fallback_text: str = "", exit_code: int
     complete_task 负责全部落库副作用（事件、结果、回帖、stage、token 延迟失效）。
     已终态 → 幂等返回 False（补挂走 enrich_task_on_late_report）。
     """
-    task = get_task(task_id)
+    if task is None or task.get("status") not in TASK_TERMINAL_STATUSES:
+        # 入参快照取自锁外：只有「已终态」可以直接复用，否则进锁后必须重读，
+        # 避免把等锁期间完成的同一任务当成仍在跑再收一次尾。
+        task = get_task(task_id) or task
     if not task:
         return False
     _st = task.get("status")
@@ -8291,65 +8441,43 @@ def finalize_by_stream_end(task_id: str, fallback_text: str = "", exit_code: int
         else:
             _rep = _hg.check_task_handoff(task)
         if _rep.get("status") == _hg.STATUS_MISSING:
-            # Issue #6092 A：编排收尾先尝试自动交办下游节点；成功则无需续跑/告警。
-            _auto = {}
-            _auto_statuses = ()
-            try:
-                from src.domains.runtime import auto_handoff
+            # 缺交接不代交办：续跑一次，把交棒出口（a2a / pending_review /
+            # awaiting_input）回灌给 agent 补；不可续跑才升级告警。
+            _miss = _hg.register_missing_handoff(task, alert_at=1) or {}
+            _sent = False
+            # 流结束路径 alert_at=1 会让首次缺交接立即 should_alert；续跑优先于告警：
+            # 先尝试续跑一次，成功则不收尾、不告警；不可续跑才升级。
+            if (_miss.get("attempt") or 0) == 1:
+                _resume = _hg.resume_missing_handoff(
+                    task, dict(_rep, attempt=1), source="stream_end") or {}
+                try:
+                    from src.kernel.handoff_metrics import observe_resume
 
-                _auto_statuses = (auto_handoff.STATUS_DISPATCHED,
-                                  auto_handoff.STATUS_IDEMPOTENT)
-                _auto = auto_handoff.dispatch_next_node(task, source="stream_end") or {}
-            except Exception as _ah_err:  # noqa: BLE001 - 自动交办失败回落既有续跑/告警
-                log.warning(f"finalize_by_stream_end: auto handoff failed "
-                            f"task={task_id}: {_ah_err}")
-            if _auto.get("status") == "waiting":
-                # Issue #2270：组织下派节点等批次终态，由批次终态钩子触发聚合；
-                # 这里既不算缺交接、也不告警，收尾当前任务即可。
-                log.info(f"finalize_by_stream_end: task {task_id} waits for "
-                         f"dispatch terminal (node={_rep.get('node')}, "
-                         f"target={_auto.get('target_agent')})")
-            elif _auto.get("status") in _auto_statuses:
-                log.info(f"finalize_by_stream_end: task {task_id} auto-handoff "
-                         f"{_auto.get('status')} node={_rep.get('node')} -> "
-                         f"{_auto.get('target_agent')} seq={_auto.get('seq')}")
-            else:
-                _miss = _hg.register_missing_handoff(task, alert_at=1) or {}
-                _sent = False
-                # 流结束路径 alert_at=1 会让首次缺交接立即 should_alert；续跑优先于告警：
-                # 先尝试续跑一次，成功则不收尾、不告警；不可续跑才升级（既有行为）。
-                if (_miss.get("attempt") or 0) == 1:
-                    _resume = _hg.resume_missing_handoff(
-                        task, dict(_rep, attempt=1), source="stream_end") or {}
-                    try:
-                        from src.kernel.handoff_metrics import observe_resume
-
-                        observe_resume("started" if _resume.get("started")
-                                       else (_resume.get("reason") or "skipped"))
-                    except Exception:  # noqa: BLE001 - 指标失败不影响收尾
-                        pass
-                    if _resume.get("started"):
-                        log.info(f"finalize_by_stream_end: task {task_id} requeued for "
-                                 f"handoff resume (node={_rep.get('node')})")
-                        return False
-                    _miss["should_alert"] = True   # 续跑不可用 → 按既有 alert_at=1 升级
-                if _miss.get("should_alert"):
-                    _sent = bool(_hg.notify_missing_handoff(
-                        task, dict(_rep, attempt=_miss.get("attempt") or 0)))
-                    if _sent:
-                        _hg.mark_alerted(task, _miss.get("attempt") or 0)
-                try:  # 指标与端点路径同口径（A13）
-                    from src.kernel.handoff_metrics import observe_alert, observe_check
-
-                    observe_check(_hg.STATUS_MISSING)
-                    observe_alert("sent" if _sent else "deferred")
+                    observe_resume("started" if _resume.get("started")
+                                   else (_resume.get("reason") or "skipped"))
                 except Exception:  # noqa: BLE001 - 指标失败不影响收尾
                     pass
-                log.info(f"finalize_by_stream_end: task {task_id} completes with missing handoff "
-                         f"(auto={_auto.get('status') or 'n/a'}:{_auto.get('reason') or ''}, "
-                         f"attempt={_miss.get('attempt')}, "
-                         f"should_alert={_miss.get('should_alert')}, "
-                         f"notified={_sent}, node={_rep.get('node')})")
+                if _resume.get("started"):
+                    log.info(f"finalize_by_stream_end: task {task_id} requeued for "
+                             f"handoff resume (node={_rep.get('node')})")
+                    return False
+                _miss["should_alert"] = True   # 续跑不可用 → 升级告警
+            if _miss.get("should_alert"):
+                _sent = bool(_hg.notify_missing_handoff(
+                    task, dict(_rep, attempt=_miss.get("attempt") or 0)))
+                if _sent:
+                    _hg.mark_alerted(task, _miss.get("attempt") or 0)
+            try:  # 指标与端点路径同口径（A13）
+                from src.kernel.handoff_metrics import observe_alert, observe_check
+
+                observe_check(_hg.STATUS_MISSING)
+                observe_alert("sent" if _sent else "deferred")
+            except Exception:  # noqa: BLE001 - 指标失败不影响收尾
+                pass
+            log.info(f"finalize_by_stream_end: task {task_id} completes with missing handoff "
+                     f"(attempt={_miss.get('attempt')}, "
+                     f"should_alert={_miss.get('should_alert')}, "
+                     f"notified={_sent}, node={_rep.get('node')})")
     except Exception as e:  # noqa: BLE001 - 闸门异常不得阻断正常收尾
         log.warning(f"finalize_by_stream_end: handoff gate skipped task={task_id}: {e}")
     result_text = fallback_text or ""

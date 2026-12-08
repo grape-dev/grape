@@ -56,6 +56,29 @@ class TestWorkerReportQueue:
         # 明确：cap<len 时至少不报错且仍可操作
         assert q.pending()
 
+    def test_replay_skips_inflight(self, q_path):
+        """主上报在途时不重放：同一任务的第二次收尾会让交接检测并发互踩。"""
+        class _FakeClient:
+            def __init__(self):
+                self.calls = []
+
+            async def complete(self, tid, text, exit_code=0, **kw):
+                self.calls.append(tid)
+                return {"status": "ok"}
+
+        q = wrq.WorkerReportQueue(path=q_path)
+        q.add(_entry("t_busy"))
+        q.mark_inflight("t_busy")
+        client = _FakeClient()
+        asyncio.run(wrq.replay_pending_reports(client, q))
+        assert client.calls == [], "在途任务不得重放"
+        assert q.size() == 1
+
+        q.clear_inflight("t_busy")
+        asyncio.run(wrq.replay_pending_reports(client, q))
+        assert client.calls == ["t_busy"]
+        assert q.size() == 0
+
     def test_replay_ack_dequeues(self, q_path):
         class _FakeClient:
             def __init__(self, resp):

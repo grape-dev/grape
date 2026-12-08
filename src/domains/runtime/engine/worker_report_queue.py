@@ -41,6 +41,8 @@ class WorkerReportQueue:
         self.cap = cap
         self._lock = threading.Lock()
         self._pending: dict[str, dict] = {}
+        # 主上报在途的任务：重放循环跳过，避免同一任务双报并发收尾。
+        self._inflight: set[str] = set()
         self._load()
 
     def _load(self):
@@ -141,6 +143,19 @@ class WorkerReportQueue:
         with self._lock:
             return [dict(v) for v in self._pending.values()]
 
+    def mark_inflight(self, task_id: str) -> None:
+        """主上报发出前置位；在途期间重放循环不得重发同一任务。"""
+        with self._lock:
+            self._inflight.add(task_id)
+
+    def clear_inflight(self, task_id: str) -> None:
+        with self._lock:
+            self._inflight.discard(task_id)
+
+    def inflight(self, task_id: str) -> bool:
+        with self._lock:
+            return task_id in self._inflight
+
     def size(self) -> int:
         with self._lock:
             return len(self._pending)
@@ -156,6 +171,9 @@ async def replay_pending_reports(client, queue: WorkerReportQueue):
         task_id = entry.get("task_id") or ""
         if entry.get("kind") == "messages":
             await _replay_messages(client, queue, entry)
+            continue
+        if queue.inflight(task_id):
+            # 主上报还没拿到 ack：此时重放会让同一任务两份收尾并发跑交接判定。
             continue
         run_token = entry.get("run_token") or ""
         # Issue #1011：重放同样走 v2-first（entry 带 engine_uid 时按 uid 校验归属）

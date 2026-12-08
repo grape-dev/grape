@@ -242,6 +242,5 @@
   "src/kernel/startup_metrics.py": 2,
   "src/kernel/token_resolver.py": 6,
   "src/kernel/webhook_metrics.py": 2,
-  "src/kernel/worker_package.py": 15,
-  "src/domains/runtime/handoff_autocompensate.py": 3
+  "src/kernel/worker_package.py": 15
 }
