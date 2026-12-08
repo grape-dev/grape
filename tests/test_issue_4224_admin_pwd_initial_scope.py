@@ -365,3 +365,50 @@ class TestProductionDefaultPasswordGuard:
         import src.api.main as main_mod
         src_text = inspect.getsource(main_mod._startup_security_check)
         assert "check_default_admin_password_policy" in src_text
+
+
+# ── 5. 两条 admin 身份链同口径（复审 F1：受限 token 不得被当作平台管理员）──
+
+class TestPlatformAdminScopeConsistency:
+    def test_restricted_token_rejected_on_platform_admin_chain(self, admin_state):
+        """受限 token 经 _resolve_user_or_platform_admin 也必须 403，不能放行管理态写。"""
+        from fastapi import HTTPException
+        from src.api.deps import _resolve_user_or_platform_admin
+        token = _admin_token(scope="restricted")
+        with pytest.raises(HTTPException) as ei:
+            _resolve_user_or_platform_admin(
+                request=_make_request("PUT", "/api/runtimes/1/tags"),
+                authorization=f"Bearer {token}")
+        assert ei.value.status_code == 403
+        assert ei.value.detail["error_code"] == "PASSWORD_CHANGE_REQUIRED"
+
+    def test_full_token_still_platform_admin(self, admin_state):
+        """无 scope claim 的旧/全权 token 行为不变：仍按平台管理员放行。"""
+        from src.api.deps import _resolve_user_or_platform_admin
+        token = _admin_token()
+        user = _resolve_user_or_platform_admin(
+            request=_make_request("PUT", "/api/runtimes/1/tags"),
+            authorization=f"Bearer {token}")
+        assert user["is_platform_admin"] is True
+
+    def test_restricted_token_blocked_on_desired_plugins_write(self, client, admin_state):
+        """端到端：受限 token 对 /api/settings/agent-runtimes/* 写端点返回 403。"""
+        token = _admin_token(scope="restricted")
+        r = client.put("/api/settings/agent-runtimes/1/desired-plugins",
+                       headers={"Authorization": f"Bearer {token}"},
+                       json={"plugins": []})
+        assert r.status_code == 403, r.text
+        assert r.json()["detail"]["error_code"] == "PASSWORD_CHANGE_REQUIRED"
+
+    def test_default_password_predicate_unified(self, admin_state):
+        """meta 被清成 0 但口令哈希仍是默认值时，判据仍应认定「默认口令在用」。"""
+        from src.domains.mgmt.admin import db as admin_db
+        from src.domains.mgmt.user.db import set_meta_value
+        set_meta_value("admin_pwd_initial", "0")
+        assert admin_db.admin_default_password_active("admin") is True
+
+    def test_default_password_single_source(self):
+        """默认口令字面量只有一个来源：种子/登录/启动门禁共用同一常量。"""
+        from src.api import db_setup
+        from src.domains.mgmt.admin.db import DEFAULT_ADMIN_PASSWORD
+        assert db_setup._DEFAULT_ADMIN_PASSWORD == DEFAULT_ADMIN_PASSWORD

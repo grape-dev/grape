@@ -103,7 +103,10 @@ def admin_login(body: AdminLoginBody, response: Response, request: Request):
     from src.domains.mgmt.user.db import get_meta_value
     # Issue #4224：初始/默认口令未改密 → 只签发受限 token（仅可改密），
     # 服务端强制先改密，pwd_initial 不再只是前端提示。
-    pwd_initial = get_meta_value("admin_pwd_initial") == "1"
+    # 判据与启动门禁同口径：meta 标记 或 口令哈希仍是默认值（meta 缺失的存量库），
+    # 不能只看 meta——否则「门禁拦启动、登录发全权」两处判分叉。
+    pwd_initial = (get_meta_value("admin_pwd_initial") == "1"
+                   or admin_db.is_default_password_hash(admin.get("password_hash") or ""))
     _scope = ADMIN_SCOPE_PWD_CHANGE if pwd_initial else ""
     access_token = create_access_token(admin["id"], admin["username"],
                                        admin["token_version"], role="admin",

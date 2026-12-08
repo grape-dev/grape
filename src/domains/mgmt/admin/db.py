@@ -31,6 +31,31 @@ def get_admin_by_username(username: str) -> dict | None:
     }
 
 
+#: 文档化默认管理员口令——种子、登录受限判定、启动门禁三处共用这一个值。
+#: 任何一处另写字面量都会让「门禁把库判为默认口令、登录却发全权 token」分叉。
+DEFAULT_ADMIN_PASSWORD = "admin123"
+
+
+def is_default_password_hash(password_hash: str) -> bool:
+    """口令哈希是否仍等于 sha256(默认口令)（兼容 meta 缺失的存量库）。"""
+    import hashlib
+    return (password_hash or "") == hashlib.sha256(DEFAULT_ADMIN_PASSWORD.encode()).hexdigest()
+
+
+def admin_default_password_active(username: str = "admin") -> bool:
+    """当前库的 admin 是否仍在使用初始/默认口令（meta 与口令哈希单一口径）。
+
+    与 `api/db_setup.default_admin_password_active` 共用同一判据：meta
+    `admin_pwd_initial=1` 优先，缺失时用口令哈希兜底。登录/刷新/启动门禁
+    都走这里，避免一边判「受限」一边发「全权」。
+    """
+    from src.domains.mgmt.user.db import get_meta_value
+    if get_meta_value("admin_pwd_initial") == "1":
+        return True
+    admin = get_admin_by_username(username)
+    return bool(admin) and is_default_password_hash(admin.get("password_hash") or "")
+
+
 def verify_admin(username: str, password: str) -> dict | None:
     """校验 admin 用户名密码，成功返回含 token_version 的信息。
 
