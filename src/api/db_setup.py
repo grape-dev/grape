@@ -120,6 +120,7 @@ from src.domains.runtime.schema_ddl import (
 )
 
 from src.domains.mgmt import migrations_ddl as mgmt_mig
+from src.domains.mgmt.admin.db import DEFAULT_ADMIN_PASSWORD
 from src.domains.runtime import migrations_ddl as runtime_mig
 from src.domains.insight import migrations_ddl as insight_mig
 from src.kernel.session_manager import db, db_lock
@@ -1972,7 +1973,7 @@ def _init_skill_featured():
 # ===== Issue #4224：默认管理员口令生产门禁 =====
 # 生产环境仍在使用默认口令 admin123（初始口令未改密）时拒绝启动；
 # 显式设置 GRAPE_ALLOW_DEFAULT_ADMIN_PASSWORD=1 可放行（WARNING 留痕）。
-_DEFAULT_ADMIN_PASSWORD = "admin123"
+_DEFAULT_ADMIN_PASSWORD = DEFAULT_ADMIN_PASSWORD  # 单一来源：mgmt/admin/db.py（种子/登录/启动门禁共用）
 _ALLOW_DEFAULT_ADMIN_PASSWORD_ENV = "GRAPE_ALLOW_DEFAULT_ADMIN_PASSWORD"
 
 
@@ -1981,28 +1982,18 @@ def default_admin_password_active() -> bool:
 
     判定（任一成立即生效）：
     - `admin` 账号存在且 meta `admin_pwd_initial == "1"`（初始口令未改密）；
-    - `admin` 口令哈希等于 sha256("admin123")（兼容 meta 缺失的存量库）。
+    - `admin` 口令哈希等于 sha256(默认口令)（兼容 meta 缺失的存量库）。
     检测异常一律返回 False 并落 CRITICAL 日志（fail-open 仅限检测本身，M1）：
     不因一次检测失败拒绝启动，但必须让告警面看见。
     非 owner 进程（runtime/insight/worker）按 table_ownership 跳过判定。
     """
     try:
-        from src.domains.mgmt.user.db import get_meta_value
-        # meta 标记优先（账号被改名也成立）：admin_pwd_initial=1 = 初始/默认口令未改密
-        if get_meta_value("admin_pwd_initial") == "1":
-            return True
-        # A11：admin_accounts 归 mgmt 域，裸 SELECT 是跨域读；非 owner 进程里这张表即便
-        # 存在也是单库时代的空壳，读到的是别人库里的副本。与 _seed_admin_accounts 同口径：
-        # 非 owner 进程跳过判定，读也走 mgmt 的具名访问器而不是在 api 侧拼 SQL。
+        # A11：admin_accounts 归 mgmt 域；非 owner 进程里这张表即便存在也是单库时代的空壳。
+        # 与 _seed_admin_accounts 同口径跳过，判定本身复用 mgmt 的具名访问器。
         if _owned_skip("admin_accounts", "probe default admin password"):
             return False
-        from src.domains.mgmt.admin.db import get_admin_by_username
-        admin = get_admin_by_username("admin")
-        if not admin:
-            return False
-        import hashlib
-        return (admin.get("password_hash") or "") == hashlib.sha256(
-            _DEFAULT_ADMIN_PASSWORD.encode()).hexdigest()
+        from src.domains.mgmt.admin.db import admin_default_password_active
+        return admin_default_password_active("admin")
     except Exception as exc:  # noqa: BLE001 - 检测失败不阻断启动，但必须留痕
         # M1：生产安全门禁不允许静默 fail-open。保持「不阻断启动」的既有契约（DB
         # 瞬时异常时拒绝启动代价更大），但落 CRITICAL 让告警面可见。
@@ -2070,7 +2061,7 @@ def _seed_admin_accounts():
     if _table_own.should_skip("admin_accounts"):
         log.info("[seed] admin_accounts owner=mgmt，非本域进程跳过种子")
         return
-    _default_pwd = os.environ.get("GRAPE_ADMIN_PASSWORD") or "admin123"
+    _default_pwd = os.environ.get("GRAPE_ADMIN_PASSWORD") or _DEFAULT_ADMIN_PASSWORD
     try:
         with db_lock:
             c = db.cursor()
@@ -2080,18 +2071,18 @@ def _seed_admin_accounts():
                 c.execute(mgmt_mig.INSERT_ADMIN_ACCOUNTS,
                           ("admin", _pw_hash))
                 db.commit()
-                _src = "GRAPE_ADMIN_PASSWORD env" if os.environ.get("GRAPE_ADMIN_PASSWORD") else "default admin123"
+                _src = "GRAPE_ADMIN_PASSWORD env" if os.environ.get("GRAPE_ADMIN_PASSWORD") else f"default {_DEFAULT_ADMIN_PASSWORD}"
                 log.info(f"Seeded default admin account: admin (password from {_src})")
                 # Issue #452: 默认口令安全告警——使用默认密码时打 WARNING 提示改密
-                if _default_pwd == "admin123":
+                if _default_pwd == _DEFAULT_ADMIN_PASSWORD:
                     log.warning(
-                        "⚠️  SECURITY: Admin account using default password 'admin123'. "
+                        f"⚠️  SECURITY: Admin account using default password '{_DEFAULT_ADMIN_PASSWORD}'. "
                         "Set GRAPE_ADMIN_PASSWORD env var or change password after first login. "
                         "(meta admin_pwd_initial=1, frontend will prompt change on next login)"
                     )
         set_meta_value("admin_initialized", "1")
         if not get_meta_value("admin_pwd_initial"):
-            set_meta_value("admin_pwd_initial", "1" if _default_pwd == "admin123" else "0")
+            set_meta_value("admin_pwd_initial", "1" if _default_pwd == _DEFAULT_ADMIN_PASSWORD else "0")
     except Exception as e:
         log.warning(f"Seed admin account failed: {e}")
 

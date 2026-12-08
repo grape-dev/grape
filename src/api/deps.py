@@ -56,9 +56,19 @@ def _admin_scope_exempt(request) -> bool:
     try:
         path = (getattr(getattr(request, "url", None), "path", "") or "").rstrip("/") or "/"
         method = (getattr(request, "method", "") or "").upper()
-    except Exception:
+    except Exception as exc:  # noqa: BLE001 - 判定失败按不放行处理（安全方向），但需留痕
+        log.warning(f"admin scope exempt probe failed (treat as not exempt): {exc}")
         return False
     return (method, path) in _ADMIN_SCOPE_EXEMPT
+
+
+def _pwd_change_required_403() -> HTTPException:
+    """受限管理员的统一 403——两条 admin 身份链（require_admin / 平台管理员解析）共用。"""
+    return HTTPException(status_code=403, detail={
+        "code": 403,
+        "error_code": "PASSWORD_CHANGE_REQUIRED",
+        "message": "Password change required: initial/default admin password is still in use / 须先修改初始密码后才能访问管理接口",
+    })
 
 
 # 用户活跃状态追踪——内存缓冲，定时批量 flush
@@ -349,11 +359,7 @@ def require_admin(request: Request = None, authorization: str = Header(None)) ->
     from src.api.jwt_utils import is_restricted_admin_scope
     scope = payload.get("scope", "")
     if is_restricted_admin_scope(scope) and not _admin_scope_exempt(request):
-        raise HTTPException(status_code=403, detail={
-            "code": 403,
-            "error_code": "PASSWORD_CHANGE_REQUIRED",
-            "message": "Password change required: initial/default admin password is still in use / 须先修改初始密码后才能访问管理接口",
-        })
+        raise _pwd_change_required_403()
     return {"id": uid, "username": username, "token": token, "token_type": TOKEN_TYPE_ADMIN,
             "scope": scope}
 
@@ -470,6 +476,14 @@ def _resolve_user_or_platform_admin(request: Request, authorization: str = Heade
             except Exception:
                 db_ver = -1
             if uid and db_ver >= 0 and int(payload.get("ver", 0) or 0) == db_ver:
+                # Issue #4224 复审 F1：受限作用域（初始/默认口令未改）不得被当作平台管理员。
+                # 否则「/api/admin/* 被 403」只挡住了一条身份链，settings/runtimes 等
+                # require_*_or_admin 写端点仍会把同一 token 按平台管理员放行。
+                # 与 require_admin 共用同一判据与 403 文案，两条链同口径。
+                from src.api.jwt_utils import is_restricted_admin_scope
+                if (is_restricted_admin_scope(payload.get("scope", ""))
+                        and not _admin_scope_exempt(request)):
+                    raise _pwd_change_required_403()
                 return {"id": uid, "username": payload.get("username", ""), "token": token,
                         "token_type": TOKEN_TYPE_ADMIN, "auth_type": "jwt",
                         "is_platform_admin": True}
