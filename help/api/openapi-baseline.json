@@ -34092,9 +34092,26 @@
             "title": "Full Name"
           },
           "bot_token": {
-            "type": "string",
-            "title": "Bot Token",
-            "default": ""
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Bot Token"
+          },
+          "requires_workflow_write": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Requires Workflow Write"
           }
         },
         "type": "object",

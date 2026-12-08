@@ -34102,9 +34102,26 @@
             "title": "Full Name"
           },
           "bot_token": {
-            "type": "string",
-            "title": "Bot Token",
-            "default": ""
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Bot Token"
+          },
+          "requires_workflow_write": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Requires Workflow Write"
           }
         },
         "type": "object",
@@ -40371,6 +40388,6 @@
     "track",
     "version"
   ],
-  "x-source-commit": "367e936a3",
-  "x-generated-at": "2026-12-08T00:58:49.321530+00:00"
+  "x-source-commit": "5936b56057",
+  "x-generated-at": "2026-12-08T05:18:04.739043+00:00"
 }
