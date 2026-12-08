@@ -1982,22 +1982,33 @@ def default_admin_password_active() -> bool:
     判定（任一成立即生效）：
     - `admin` 账号存在且 meta `admin_pwd_initial == "1"`（初始口令未改密）；
     - `admin` 口令哈希等于 sha256("admin123")（兼容 meta 缺失的存量库）。
-    检测异常一律返回 False——不因检测失败影响启动（fail-open 仅限检测本身）。
+    检测异常一律返回 False 并落 CRITICAL 日志（fail-open 仅限检测本身，M1）：
+    不因一次检测失败拒绝启动，但必须让告警面看见。
+    非 owner 进程（runtime/insight/worker）按 table_ownership 跳过判定。
     """
     try:
         from src.domains.mgmt.user.db import get_meta_value
         # meta 标记优先（账号被改名也成立）：admin_pwd_initial=1 = 初始/默认口令未改密
         if get_meta_value("admin_pwd_initial") == "1":
             return True
-        with db_lock:
-            c = db.cursor()
-            c.execute("SELECT password_hash FROM admin_accounts WHERE LOWER(username)='admin'")
-            row = c.fetchone()
-        if not row:
+        # A11：admin_accounts 归 mgmt 域，裸 SELECT 是跨域读；非 owner 进程里这张表即便
+        # 存在也是单库时代的空壳，读到的是别人库里的副本。与 _seed_admin_accounts 同口径：
+        # 非 owner 进程跳过判定，读也走 mgmt 的具名访问器而不是在 api 侧拼 SQL。
+        if _owned_skip("admin_accounts", "probe default admin password"):
+            return False
+        from src.domains.mgmt.admin.db import get_admin_by_username
+        admin = get_admin_by_username("admin")
+        if not admin:
             return False
         import hashlib
-        return (row[0] or "") == hashlib.sha256(_DEFAULT_ADMIN_PASSWORD.encode()).hexdigest()
-    except Exception:
+        return (admin.get("password_hash") or "") == hashlib.sha256(
+            _DEFAULT_ADMIN_PASSWORD.encode()).hexdigest()
+    except Exception as exc:  # noqa: BLE001 - 检测失败不阻断启动，但必须留痕
+        # M1：生产安全门禁不允许静默 fail-open。保持「不阻断启动」的既有契约（DB
+        # 瞬时异常时拒绝启动代价更大），但落 CRITICAL 让告警面可见。
+        log.critical(
+            "[SECURITY] default admin password probe failed (fail-open, M1); "
+            f"gate treated as not-in-use: {exc}")
         return False
 
 
@@ -11677,7 +11688,7 @@ def _fn_normalize_org_scene_node_names() -> None:
     if _changed:
         log.info(f"Normalized node labels in {_changed} org scene(s)")
         _audit_ops_event("normalize_org_scene_node_names", {
-            "migration": "202611260013",
+            "migration": "202611260011",
             "changed": _changed,
         })
 
@@ -11690,7 +11701,7 @@ def _fn_normalize_org_scene_node_names() -> None:
 # 审计事件里的版本串必须与本处登记号同值（011），否则 incident triage 指错迁移。
 # fn 幂等，重跑只做归一。
 register_migration(
-    version="202611260019",
+    version="202611260011",
     name="normalize-org-scene-node-labels",
     kind="safe",
     fn=_fn_normalize_org_scene_node_names,
