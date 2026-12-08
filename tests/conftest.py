@@ -406,3 +406,27 @@ def _reset_repo_bot_token_cache():
         _fallback_warn_at.clear()
     except Exception:  # noqa: BLE001
         pass
+
+
+@pytest.fixture(autouse=True)
+def _reset_git_credential_cache():
+    """git-credential 会话级凭据缓存（Issue #6331，reland #3504）在用例间必须复位。
+
+    缓存条目/失败短缓存/在飞 single-flight 都是进程级状态；用例共用固定
+    repo_key + 逐用例重播种的写法，不复位会让后续用例命中上一用例的凭据
+    （假绿）或在飞线程跨用例回填（假红随机漂移）。reset 递增 epoch，晚到的
+    在飞写入按 epoch 失配丢弃。
+    """
+    try:
+        from src.domains.mgmt import git_credential_cache
+
+        git_credential_cache.reset()
+    except Exception:  # noqa: BLE001 - 模块未就位时不阻塞用例
+        pass
+    yield
+    try:
+        from src.domains.mgmt import git_credential_cache
+
+        git_credential_cache.reset()
+    except Exception:  # noqa: BLE001
+        pass
