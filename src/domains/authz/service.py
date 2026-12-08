@@ -818,7 +818,7 @@ def list_bundles(org_id: str = "") -> list[dict]:
 
 def bundle_capability_details(code: str, org_id: str = "") -> dict:
     """角色详情：展开 selector 后的能力项（含中文名/分类/读写）。"""
-    bundle = get_bundle(code, org_id)
+    bundle = get_bundle(code, org_id) or get_bundle(code, "")
     if not bundle:
         raise ValueError("UNKNOWN_BUNDLE")
     items = []
