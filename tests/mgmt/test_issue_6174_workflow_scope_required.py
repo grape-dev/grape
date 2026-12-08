@@ -13,11 +13,13 @@ import os
 
 os.environ.setdefault("GRAPE_CREDENTIAL_KEYS", "dev:test")
 
+import io
 import uuid
 
 import pytest
 
 NS = "i6174"
+ERR_VERIFICATION_FAILED = "verification-failed"
 
 
 def _rk(provider: str = "github") -> str:
@@ -62,7 +64,9 @@ def test_detail_strips_windows_separators_and_caps_file_list():
     files = [f".github/workflows/w{i}.yml" for i in range(15)]
     detail = workflow_scope_required_detail("GitHub", workflow_files=files)
     assert detail["workflow_files"] == [f".github/workflows/w{i}.yml" for i in range(10)]
-    assert "10" in detail["message"] or "15" in detail["message"]
+    assert detail["workflow_files_count"] == 15, "计数先于截断：总数不得被展示上限截断"
+    assert "15" in detail["message"], "文案必须回报真实文件总数"
+    assert "10" in detail["message"], "文案须说明展示上限来源"
 
     win = workflow_scope_required_detail(
         "GitHub", workflow_files=[".github\\workflows\\ci.yml"])
@@ -199,6 +203,52 @@ def test_check_precheck_uses_requirement_switch(monkeypatch):
     assert verdict.get("requirement") == "repo_switch"
 
 
+def _wire_hook_for_workflow_block(monkeypatch, verdict):
+    """把 `_hook_main` 的租约/仓库依赖打桩，只留 workflow 预检分支。"""
+    from src.domains.runtime.engine import branch_guard as bg
+
+    monkeypatch.setattr(bg, "_missing_hook_deps", lambda: [])
+    monkeypatch.setattr(bg, "_hook_repo_dir", lambda: "/tmp/wt")
+    monkeypatch.setattr(bg, "_initial_expected", lambda *a, **k: None)
+    monkeypatch.setattr(bg, "acquire_branch_lease", lambda *a, **k: {"ok": True})
+    monkeypatch.setattr(bg, "release_branch_lease", lambda *a, **k: None)
+    monkeypatch.setattr(bg, "check_workflow_scope_push", lambda *a, **k: dict(verdict))
+    monkeypatch.setattr(bg.sys, "stdin", io.StringIO(
+        "refs/heads/main abc123 refs/heads/main def456\n"))
+
+
+def test_workflow_block_surfaces_stable_error_code_on_stderr(monkeypatch, capsys):
+    """Required 2：预检阻断必须把 `WORKFLOW_SCOPE_REQUIRED` 原样写到 stderr（CLI 契约）。"""
+    from src.domains.runtime.engine import branch_guard as bg
+
+    _wire_hook_for_workflow_block(monkeypatch, {
+        "allowed": False,
+        "reason": "workflow_scope_required",
+        "error_code": "WORKFLOW_SCOPE_REQUIRED",
+        "message": "补齐 workflow 写权限后重新绑定，不要重复重试同一推送",
+    })
+    assert bg._hook_main(["github:o/r"]) == 1
+    err = capsys.readouterr().err
+    assert "WORKFLOW_SCOPE_REQUIRED" in err, \
+        f"stderr 必须透出稳定 error_code（实际: {err!r}）"
+    assert ERR_VERIFICATION_FAILED not in err
+
+
+def test_workflow_block_falls_back_to_verification_failed(monkeypatch, capsys):
+    """旧判定无 error_code 时保留 #6075 兜底码（不伪造成能力缺失）。"""
+    from src.domains.runtime.engine import branch_guard as bg
+
+    _wire_hook_for_workflow_block(monkeypatch, {
+        "allowed": False,
+        "reason": "workflow_scope_missing",
+        "message": "workflow scope missing",
+    })
+    assert bg._hook_main(["github:o/r"]) == 1
+    err = capsys.readouterr().err
+    assert ERR_VERIFICATION_FAILED in err
+    assert "WORKFLOW_SCOPE_REQUIRED" not in err
+
+
 # ------------------------------------------------------------ 4. 按需开关
 
 
@@ -241,6 +291,63 @@ def test_requirement_switch_read_failure_defaults_false(monkeypatch):
 
     monkeypatch.setattr(insight_public, "repo_credential_value", _boom)
     assert rm.repo_requires_workflow_write(_rk()) is False
+
+
+def test_bot_token_body_distinguishes_absent_from_explicit_empty():
+    """Required 3：字段未提供（None）≠ 显式空串（""）——后者才是 R15.5 清除语义。"""
+    from src.domains.mgmt.routes import repos as r
+
+    assert r.BotTokenBody(full_name="o/r").bot_token is None
+    assert r.BotTokenBody(full_name="o/r", bot_token="").bot_token == ""
+
+
+def _wire_bot_token_route(monkeypatch, *, switch_result=True):
+    """只保留开关写入路径；任何 bot 令牌清除/绑定动作都不得被触达。"""
+    from src.domains.mgmt.routes import repos as r
+    import src.domains.mgmt.auth.audit as audit
+    import src.domains.mgmt.user.db as udb
+    import src.domains.mgmt.user.repo_manager as rm
+
+    calls = {"set": [], "cleared": False}
+
+    def _set(repo_key, required):
+        calls["set"].append((repo_key, required))
+        return switch_result
+
+    monkeypatch.setattr(r, "_require_repo_bot_token_owner",
+                        lambda user, repo_key, verb="配置": None)
+    monkeypatch.setattr(udb, "resolve_managed_repo_key", lambda owner, repo: "github:o/r")
+    monkeypatch.setattr(rm, "set_repo_requires_workflow_write", _set)
+    monkeypatch.setattr(audit, "log_audit", lambda *a, **k: None)
+    return calls
+
+
+def test_switch_only_write_does_not_touch_bot_token(monkeypatch):
+    """Required 3：只带开关（bot_token 未提供）→ 提前返回，不进入 R15.5 清除分支。"""
+    from src.domains.mgmt.routes import repos as r
+
+    calls = _wire_bot_token_route(monkeypatch)
+    body = r.BotTokenBody(full_name="o/r", requires_workflow_write=True)
+    got = r.set_repo_bot_token(body, user={"id": "u1", "role": "admin"})
+    assert calls["set"] == [("github:o/r", True)]
+    assert got["requires_workflow_write"] is True
+    assert "Bot Token 未改动" in got["message"], \
+        "只切开关不应回报「Bot Token 已清除」，更不得清空 bot 凭据"
+
+
+def test_switch_only_write_failure_does_not_clear_bot_token(monkeypatch):
+    """Required 3：开关写入失败必须显式失败，且明确未改动 bot 令牌。"""
+    from fastapi import HTTPException
+
+    from src.domains.mgmt.routes import repos as r
+
+    _wire_bot_token_route(monkeypatch, switch_result=False)
+    body = r.BotTokenBody(full_name="o/r", requires_workflow_write=False)
+    with pytest.raises(HTTPException) as exc:
+        r.set_repo_bot_token(body, user={"id": "u1", "role": "admin"})
+    assert exc.value.status_code == 500
+    assert exc.value.detail["error_code"] == "WORKFLOW_REQUIREMENT_PERSIST_FAILED"
+    assert "未被改动" in exc.value.detail["message"]
 
 
 # --------------------------------------------------- 5. 换券面回执与 fail-fast
@@ -319,9 +426,11 @@ def test_capability_for_credential_user_levels(monkeypatch):
     rk = _rk()
     monkeypatch.setattr(rm, "credential_workflows_write", lambda uid, p: True)
     monkeypatch.setattr("src.kernel.ports.tokens.get_host_user_id", lambda repo_key: "u6174")
-    for source in ("pat", "owner_user", "session_user"):
+    # `user` 是 `_repo_platform_token` 实际回传的粗档位（#6174 复审 Required 1）；
+    # 其余为细档位，必须与它同口径读用户凭据级能力位。
+    for source in ("pat", "owner_user", "session_user", "user"):
         got = rm.workflows_capability_for_credential(rk, "github", source)
-        assert got["capability"] is True
+        assert got["capability"] is True, f"{source} 档必须读用户凭据能力位（不得落入未知）"
         assert got["source"] == "pat", "用户档统一读用户凭据级能力位"
 
 
@@ -366,6 +475,60 @@ def _wire_credential_route(monkeypatch, *, capability, capability_source="bot",
 def _session_user():
     return {"auth_type": "session_token", "agent_type": "coding", "id": "u6174",
             "username": "someone", "repo_key": "", "session_key": ""}
+
+
+def _wire_real_platform_token(monkeypatch, *, token="tok-user", host_user_id="u6174"):
+    """只打桩 `_repo_platform_token` 的下层，保留真实档位推导。
+
+    QA 复审 Required 1：既有端点用例把 `_repo_platform_token` 直接打桩成
+    ``("...", "bot")``，绕过了真实 ``source`` 语义（``bot`` / ``user``），因此
+    「user 档落入未知」漏检。这里让真实函数跑起来，只用下层 token getter 供值。
+    """
+    import src.api.deps as deps
+    import src.domains.mgmt.user.db as udb
+    import src.domains.mgmt.user.repo_manager as rm
+    import src.kernel.token_resolver as tr
+
+    monkeypatch.setattr(rm, "repo_token_getters", lambda provider: {})
+    monkeypatch.setattr(udb, "get_repo_credential_meta", lambda repo_key, cred_type: None)
+    monkeypatch.setattr(udb, "get_host_user_id", lambda repo_key: host_user_id)
+    monkeypatch.setattr(udb, "get_host_vcs_username", lambda repo_key: "owner")
+    monkeypatch.setattr(
+        deps, "get_user_token_for",
+        lambda username, user_id="", provider="gitcode": token)
+
+    class _EmptyBotResolver:
+        def __init__(self, provider, *, bypass_path_b=False):
+            pass
+
+        def resolve_exec_token(self, repo_key):
+            from src.kernel.token_resolver import TokenResult
+
+            return TokenResult(token="", level="", repo_key=repo_key)
+
+        def get_token(self, repo_key):
+            return ""
+
+    monkeypatch.setattr(tr, "TokenResolver", _EmptyBotResolver)
+    import src.domains.mgmt.vcs as mgmt_vcs
+    monkeypatch.setattr(mgmt_vcs, "create_provider", lambda provider: object())
+
+
+def test_real_platform_token_user_source_drives_capability(monkeypatch):
+    """真实 `_repo_platform_token` 的 user 档位 → 能力位被读到（Required 1 接线回归）。"""
+    from src.domains.mgmt.routes import repos as r
+    from src.domains.mgmt.user import repo_manager as rm
+
+    _wire_real_platform_token(monkeypatch)
+    user = dict(_session_user(), repo_key="github:o/r")
+    token, source = r._repo_platform_token("o", "r", user, "github", with_source=True)
+    assert token == "tok-user"
+    assert source == "user", "真实粗档位语义是 user（不得只按细档位口径读能力）"
+
+    monkeypatch.setattr(rm, "credential_workflows_write", lambda uid, p: True)
+    monkeypatch.setattr("src.kernel.ports.tokens.get_host_user_id", lambda repo_key: "u6174")
+    got = rm.workflows_capability_for_credential("github:o/r", "github", source)
+    assert got["capability"] is True, "user 档必须读到已落库能力位，不得判未知"
 
 
 def test_git_credential_blocks_with_424_when_required_and_not_capable(monkeypatch):
@@ -422,6 +585,33 @@ def test_git_credential_task_header_declares_requirement(monkeypatch):
     with pytest.raises(HTTPException) as exc:
         r.get_repo_git_credential("o", "r", request=req, user=_session_user(), p="github")
     assert exc.value.detail["requirement"] == "task_header"
+
+
+def test_git_credential_user_source_reads_capability_end_to_end(monkeypatch):
+    """Required 1 端点级：真实 user 档位 + 已落库能力 True → 声明必需也放行且回执 true。"""
+    from src.domains.mgmt.routes import repos as r
+    from src.domains.mgmt import repo_bot_status as rbs
+    import src.domains.mgmt.user.repo_manager as rm
+    import src.domains.runtime.public as runtime_public
+
+    _wire_real_platform_token(monkeypatch)
+    monkeypatch.setattr(r, "repo_has_bot_credential", lambda repo_key: False)
+    monkeypatch.setattr(rbs, "public_status", lambda repo_key, has_bot: "")
+    monkeypatch.setattr(
+        runtime_public, "clone_params",
+        lambda repo_key, token: {"username": "userlogin",
+                                 "username_source": "card_bot_username",
+                                 "clone_url": "https://example.invalid/o/r.git"})
+    monkeypatch.setattr(rm, "repo_requires_workflow_write", lambda repo_key: True)
+    monkeypatch.setattr(rm, "credential_workflows_write", lambda uid, p: True)
+    monkeypatch.setattr("src.kernel.ports.tokens.get_host_user_id", lambda repo_key: "u6174")
+
+    user = dict(_session_user(), repo_key="github:o/r")
+    got = r.get_repo_git_credential("o", "r", request=None, user=user, p="github")
+    assert got["password"] == "tok-user"
+    assert got["workflow_write"] is True, "user 档能力 True 必须回执 true（不得恒 null）"
+    assert got["workflow_write_source"] == "pat"
+    assert got["workflow_write_required"] is True
 
 
 def test_non_gated_platform_keeps_legacy_response_shape(monkeypatch):
