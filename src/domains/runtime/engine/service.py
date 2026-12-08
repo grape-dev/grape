@@ -1705,6 +1705,19 @@ def _check_pool_selector_reachable(selector: dict, tag: str, repo_key: str = "",
     return False
 
 
+def _selector_candidate_engine_ids(selector: dict, tag: str, repo_key: str = "",
+                                   task_user_id: int = 0) -> list:
+    """selector 轨圈出的候选引擎 id 列表（``selector_candidate_engines`` 单一入口）。
+
+    供 ``_classify_selector_unclaimed_reason`` 与 Issue #5470 容量宽限的释放速率统计
+    复用同一把尺子，避免两处重复调用导致漂移。Lock contract：调用方已持有 db_lock。
+    """
+    from src.domains.runtime.engine.engine_select import selector_candidate_engines
+    _matched, _ = selector_candidate_engines(
+        selector, tag or "", repo_key=repo_key, user_id=task_user_id)
+    return [m.get("runtime_id") for m in _matched if m.get("runtime_id")]
+
+
 def _classify_selector_unclaimed_reason(c, selector: dict, tag: str, repo_key: str = "",
                                         task_user_id: int = 0) -> str:
     """Issue #5360：selector 轨复用 id 轨 ``_classify_unclaimed_reason`` 同一把尺子。
@@ -1714,10 +1727,8 @@ def _classify_selector_unclaimed_reason(c, selector: dict, tag: str, repo_key: s
     all_busy / capability_mismatch / physically_unreachable 保持既有口径立即判死。
     Lock contract：调用方已持有 db_lock。
     """
-    from src.domains.runtime.engine.engine_select import selector_candidate_engines
-    _matched, _ = selector_candidate_engines(
-        selector, tag or "", repo_key=repo_key, user_id=task_user_id)
-    _ids = [m.get("runtime_id") for m in _matched if m.get("runtime_id")]
+    _ids = _selector_candidate_engine_ids(
+        selector, tag or "", repo_key=repo_key, task_user_id=task_user_id)
     return _classify_unclaimed_reason(
         c, _ids, tag or "", repo_key=repo_key, task_user_id=task_user_id)
 
@@ -10699,6 +10710,16 @@ def reap_stale_runtimes() -> dict:
     except Exception as _ce:
         log.warning(f"reap_stale_runtimes: cloud max_concurrent reconcile failed: {_ce}")
 
+    # Issue #5512：场景引擎绑定健康周期巡检——绑定实例全部解析不到即产出可观测告警，
+    # 与 engine-status 的 unbound_nodes 同源。只读 + 告警（节流 600s），不改绑定。
+    try:
+        from src.domains.runtime.engine.binding_health import sweep_scene_binding_health
+        _bh = sweep_scene_binding_health()
+        if not _bh.get("skipped") and (_bh.get("unbound") or _bh.get("error")):
+            log.info(f"reap_stale_runtimes: binding health sweep {_bh}")
+    except Exception as _bh_e:
+        log.warning(f"reap_stale_runtimes: binding health sweep failed: {_bh_e}")
+
     # 引擎绑定真实性同步：离线超阈值（默认 8h）的引擎，真实清理场景绑定 + 审计留痕。
     # 设计文档 docs/weekly-06/engine-binding-truth-sync-design.md §4.2。
     try:
@@ -10737,6 +10758,29 @@ _UNCLAIMED_GRACE_ENABLED = (
 
 _UNCLAIMED_GRACE_EXHAUSTED_NOTE = (
     "已复查同会话占槽与 claimer 可认领性并延长一次宽限，宽限用尽仍未被认领（Issue #5360）")
+
+# ===== Issue #5470：all_busy 硬窗口判死前的容量宽限 =====
+# all_busy（可用引擎全部满载）判死前区分「满载但即将释放」与「容量真不足」：
+# 近 N 秒内池内引擎有终态任务释放 → 授予一次宽限继续等待认领；否则维持判死，
+# 并在真容量不足时输出 WARNING 容量告警/扩池建议。容量事实源仍为 _real_active_count，
+# 释放速率取既有 agent_tasks.completed_at（无需新增表）。宽限只授予一次（marker
+# 写后校验 fail-closed），与 unclaimed marker 互不覆盖。
+_ALL_BUSY_GRACE_MARKER = "all_busy_grace_at="
+_ALL_BUSY_GRACE_SECONDS = int(
+    os.environ.get("HEALTH_STALE_QUEUED_ALL_BUSY_GRACE_SECONDS", "120"))
+_ALL_BUSY_GRACE_ENABLED = (
+    os.environ.get("HEALTH_STALE_QUEUED_ALL_BUSY_GRACE_ENABLED", "1").strip().lower()
+    not in ("0", "false", "off", "no"))
+_ALL_BUSY_RELEASE_WINDOW_SECONDS = int(
+    os.environ.get("HEALTH_STALE_QUEUED_ALL_BUSY_RELEASE_WINDOW_SECONDS", "30"))
+_ALL_BUSY_RELEASE_MIN_COUNT = int(
+    os.environ.get("HEALTH_STALE_QUEUED_ALL_BUSY_RELEASE_MIN_COUNT", "1"))
+
+_ALL_BUSY_GRACE_EXHAUSTED_NOTE = (
+    "已为满载但近窗口有释放的池延长一次容量宽限，宽限用尽仍满载（Issue #5470）")
+_ALL_BUSY_CAPACITY_SHORTAGE_NOTE = (
+    "近窗口内池内无可释放终态任务，判定容量真不足，建议扩池（提高 max_concurrent 或新增引擎）"
+    "（Issue #5470）")
 
 
 def _read_task_errors(c, task_id: str):
@@ -10833,6 +10877,270 @@ def _unclaimed_grace_decision(c, task_id: str, track: str) -> str:
         _request_claim_pull()
         return "waiting"
     return "exhausted"
+
+
+def _recent_release_count(c, engine_ids: list, window_seconds: int):
+    """Issue #5470：统计池内引擎近 ``window_seconds`` 秒的终态释放数。
+
+    数据源为既有 ``agent_tasks.completed_at``（无需新增表）；终态集合复用单源
+    ``TASK_TERMINAL_STATUSES``（含 timeout_failed / blocked），与 update_task_status
+    释放槽位口径一致，避免只由这两类释放时被误判为容量真不足。
+    查询限定 ``runtime_id`` 集合 + 时间窗，命中 ``idx_agent_tasks_runtime_status`` 的
+    ``(runtime_id,status)`` 前缀做过滤；``completed_at`` 不在该索引内，仍需回表取列，
+    并非纯覆盖索引扫描。
+    读取失败返回 ``None``，调用方据此保守回落到既有判死逻辑（不引入新失败模式）。
+    Lock contract：调用方已持有 db_lock。
+    """
+    if not engine_ids or window_seconds <= 0:
+        return 0
+    _ids = []
+    for _eid in engine_ids:
+        try:
+            _ids.append(int(_eid))
+        except (TypeError, ValueError):
+            continue
+    if not _ids:
+        return 0
+    _cutoff = (datetime.now(timezone.utc) - timedelta(seconds=window_seconds)).isoformat()
+    _ph = ",".join("?" for _ in _ids)
+    _st_ph = ",".join("?" for _ in TASK_TERMINAL_STATUSES)
+    try:
+        c.execute(
+            "SELECT COUNT(*) FROM agent_tasks WHERE runtime_id IN (" + _ph + ") "
+            "AND status IN (" + _st_ph + ") AND completed_at >= ?",
+            tuple(_ids) + tuple(TASK_TERMINAL_STATUSES) + (_cutoff,))
+        _r = c.fetchone()
+        return int(_r[0]) if _r else 0
+    except Exception as _e:
+        log.warning(f"_recent_release_count failed for engines {_ids}: {_e}")
+        return None
+
+
+def _all_busy_grace_granted_epoch(errors_text: str):
+    """errors 中的 all_busy 宽限授予时间戳（epoch 秒）；未授予/不可解析 → None。
+
+    取**最后**一个 marker：跨排队 episode 的历史 marker 由决策/授予路径清理，
+    仍保留取最后以防顺序异常。
+    """
+    _ms = re.findall(_ALL_BUSY_GRACE_MARKER + r"([0-9T:.\-+Z]+)", errors_text or "")
+    if not _ms:
+        return None
+    try:
+        from src.domains.runtime.engine.health import parse_dt
+        return parse_dt(_ms[-1])
+    except Exception:
+        return None
+
+
+def _strip_all_busy_grace_markers(text: str) -> str:
+    """清掉历史 all_busy 宽限 marker（跨排队 episode 时避免旧 marker 被当作本轮已授予）。"""
+    return re.sub(_ALL_BUSY_GRACE_MARKER + r"[0-9T:.\-+Z]+", "", text or "")
+
+
+def _task_queued_episode_epoch(c, task_id: str):
+    """当前排队 episode 起点 epoch（= max(created_at, serial_wait_since)）；无法判定 → None。
+
+    各回收/回炉/重派路径均经 ``_queued_baseline_set_fragment`` 刷新 ``serial_wait_since``，
+    claim→running 时清空；用它圈定「本轮排队」，使上一轮遗留的 all_busy marker 失效。
+    ``None`` 表示无法判定（读失败/无时间列）→ 调用方按 marker 仍属本轮处理（保守）。
+    """
+    try:
+        from src.domains.runtime.engine.health import parse_dt
+        _col = "serial_wait_since" if _has_queued_baseline_column() else "NULL"
+        _row = c.execute(
+            f"SELECT created_at, {_col} FROM agent_tasks WHERE id=?", (task_id,)).fetchone()
+    except Exception:
+        return None
+    if not _row:
+        return None
+    _epochs = []
+    for _v in (_row[0], _row[1]):
+        if not _v:
+            continue
+        try:
+            _e = parse_dt(_v)
+        except Exception:
+            _e = None
+        if _e is not None:
+            _epochs.append(_e)
+    return max(_epochs) if _epochs else None
+
+
+def _all_busy_grace_marker_is_current(c, task_id: str, granted_epoch) -> bool:
+    """marker 是否属于当前排队 episode（granted_epoch >= 本轮排队基线）。"""
+    if granted_epoch is None:
+        return False
+    _base = _task_queued_episode_epoch(c, task_id)
+    if _base is None:
+        return True  # 无法判定基线 → 保守按本轮处理，避免重复授予
+    return granted_epoch >= _base
+
+
+def _grant_all_busy_grace(c, task_id: str, track: str, errors_text: str,
+                          recent_release: int) -> bool:
+    """授予一次 all_busy 容量宽限（marker 写 errors，写后校验 fail-closed）。
+
+    UPDATE 带 ``marker 缺省`` 谓词：多主控并发只有一方能写入成功（rowcount>0），
+    另一方 rowcount=0 由调用方复读判定为已授予（waiting），不会重复授予或误判死。
+    Lock contract：调用方已持有 db_lock。
+    """
+    _now = datetime.now(timezone.utc).isoformat()
+    _note = (f"{_ALL_BUSY_GRACE_MARKER}{_now} [all_busy_grace] {track} 轨在 "
+             f"{_STALE_QUEUED_HARD_THRESHOLD}s 硬窗口命中 all_busy；近 "
+             f"{_ALL_BUSY_RELEASE_WINDOW_SECONDS}s 内池内释放 {recent_release} 个终态任务，"
+             f"判定为满载但即将释放，延长 {_ALL_BUSY_GRACE_SECONDS}s 容量宽限（Issue #5470）")
+    try:
+        from src.domains.runtime.engine.queue_starve import append_diag
+        _new = append_diag(_strip_all_busy_grace_markers(errors_text), _note)
+        # 写后校验：marker 必须真的落进 errors，否则下一轮判「未授予」反复宽限、
+        # 永不到期（fail-open）。无法确认 → 拒绝授予，调用方立即判死。
+        if _ALL_BUSY_GRACE_MARKER not in (_new or ""):
+            log.warning(f"_check_stale_queued_tasks: all_busy grace marker not persisted for "
+                        f"{task_id} -> refuse grant (fail-closed)")
+            return False
+        # marker 缺省谓词：并发两主控只有先写者拿到 rowcount>0，后者失败转 waiting。
+        c.execute(
+            "UPDATE agent_tasks SET errors=? WHERE id=? AND status='queued' "
+            "AND (errors IS NULL OR instr(errors, ?) = 0)",
+            (_new, task_id, _ALL_BUSY_GRACE_MARKER))
+        if c.rowcount <= 0:
+            return False
+        _rt_db.commit()
+    except Exception as _e:
+        log.warning(f"_check_stale_queued_tasks: grant all_busy grace failed for {task_id}: {_e}")
+        return False
+    _request_claim_pull()
+    log.warning(f"_check_stale_queued_tasks: task {task_id} hard-window all_busy -> "
+                f"granted one {_ALL_BUSY_GRACE_SECONDS}s capacity grace "
+                f"(recent_release={recent_release}, Issue #5470)")
+    return True
+
+
+def _all_busy_grace_decision(c, task_id: str, engine_ids: list, track: str) -> tuple:
+    """all_busy 判死前的容量宽限决策（Issue #5470）。
+
+    返回 ``(state, recent_release)``，``recent_release`` 供告警复用、避免二次查询：
+
+    - granted：本轮刚授予一次宽限（调用方跳过判死）；
+    - waiting：宽限进行中（调用方继续等待）；
+    - exhausted：宽限已用尽仍满载（调用方判死并写明已宽限）；
+    - no_capacity：近窗口内无释放，容量真不足（调用方判死并输出容量告警）；
+    - disabled：宽限关闭或释放速率读取失败，保守回落既有判死逻辑。
+
+    marker 只在当前排队 episode 内有效：任务被 claim 后再次回炉（serial_wait_since 刷新）
+    时旧 marker 视为过期，可重新获得一轮宽限。
+    Lock contract：调用方已持有 db_lock。
+    """
+    if not _ALL_BUSY_GRACE_ENABLED:
+        return "disabled", None
+    _errors = _read_task_errors(c, task_id)
+    if _errors is None:
+        return "disabled", None
+    _granted = (_all_busy_grace_granted_epoch(_errors)
+                if _ALL_BUSY_GRACE_MARKER in (_errors or "") else None)
+    if _granted is not None and _all_busy_grace_marker_is_current(c, task_id, _granted):
+        if time.time() < _granted + _ALL_BUSY_GRACE_SECONDS:
+            _request_claim_pull()
+            return "waiting", None
+        return "exhausted", None
+    if _granted is not None:
+        # 上一轮排队 episode 遗留的 marker：先清掉，本轮才可重新授予（marker 缺省谓词
+        # 否则会挡住本次 UPDATE）。清理失配由复读/判死兜底，不引入误判。
+        _cleared = _strip_all_busy_grace_markers(_errors)
+        if _ALL_BUSY_GRACE_MARKER not in _cleared:
+            try:
+                c.execute("UPDATE agent_tasks SET errors=? WHERE id=? AND status='queued'",
+                          (_cleared, task_id))
+                if c.rowcount > 0:
+                    _rt_db.commit()
+                    _errors = _cleared
+            except Exception as _ce:
+                log.warning(f"_check_stale_queued_tasks: clear stale all_busy marker "
+                            f"failed for {task_id}: {_ce}")
+    _recent = _recent_release_count(c, engine_ids, _ALL_BUSY_RELEASE_WINDOW_SECONDS)
+    # 读失败保守回落：不引入新失败模式，按既有判死逻辑处理。
+    if _recent is None:
+        return "disabled", None
+    if _recent < _ALL_BUSY_RELEASE_MIN_COUNT:
+        return "no_capacity", _recent
+    if _grant_all_busy_grace(c, task_id, track, _errors, _recent):
+        return "granted", _recent
+    # 授予写失败：可能是并发另一方已先写（marker 缺省谓词挡住本次 UPDATE）→ 复读按 waiting。
+    _now_errors = _read_task_errors(c, task_id)
+    if _now_errors is not None:
+        _now_granted = _all_busy_grace_granted_epoch(_now_errors)
+        if _now_granted is not None and _all_busy_grace_marker_is_current(
+                c, task_id, _now_granted):
+            return "waiting", _recent
+    return "disabled", None
+
+
+def _evaluate_all_busy_grace(c, task_id: str, engine_ids: list, track: str,
+                             pool_tag: str = "") -> tuple:
+    """id/selector 双轨共用的 all_busy 宽限收口，避免两轨决策/告警块漂移。
+
+    返回 ``(skip, note)``：``skip=True`` 表示调用方应 continue 等待；否则 ``note`` 为
+    判死附注（exhausted/no_capacity 时非空，且已输出容量告警）。Lock contract：已持有 db_lock。
+    """
+    try:
+        _state, _recent = _all_busy_grace_decision(c, task_id, engine_ids, track)
+    except Exception as _e:
+        log.warning(f"_check_stale_queued_tasks: {track} all_busy grace decision "
+                    f"failed for {task_id}: {_e}")
+        return False, ""
+    if _state in ("granted", "waiting"):
+        return True, ""
+    if _state in ("exhausted", "no_capacity"):
+        _note = (_ALL_BUSY_GRACE_EXHAUSTED_NOTE if _state == "exhausted"
+                 else _ALL_BUSY_CAPACITY_SHORTAGE_NOTE)
+        _log_all_busy_capacity_alert(c, task_id, engine_ids, pool_tag, _recent)
+        return False, _note
+    return False, ""
+
+
+def _log_all_busy_capacity_alert(c, task_id: str, engine_ids: list, pool_tag: str = "",
+                                 recent_release=None):
+    """Issue #5470：真容量不足判死时输出 WARNING 容量告警/扩池建议。
+
+    只为可观测：包含池 tag、各引擎实占/max、近窗口释放计数。引擎信息与实占均批量查询
+    （避免 db_lock 内逐引擎 N+1）；``recent_release`` 由决策结果复用，缺省时才回查。
+    Lock contract：调用方已持有 db_lock。
+    """
+    _ids = []
+    for _eid in engine_ids:
+        try:
+            _ids.append(int(_eid))
+        except (TypeError, ValueError):
+            continue
+    _details = []
+    if _ids:
+        _ph = ",".join("?" for _ in _ids)
+        try:
+            c.execute("SELECT id, name, max_concurrent FROM agent_runtimes WHERE id IN ("
+                      + _ph + ")", tuple(_ids))
+            _cfg = {int(_r[0]): (_r[1], _r[2]) for _r in c.fetchall()}
+        except Exception:
+            _cfg = {}
+        try:
+            c.execute("SELECT runtime_id, COUNT(*) FROM agent_tasks WHERE runtime_id IN ("
+                      + _ph + ") AND status IN ('running','dispatched','pending_self_report') "
+                      "GROUP BY runtime_id", tuple(_ids))
+            _active = {int(_r[0]): int(_r[1] or 0) for _r in c.fetchall()}
+        except Exception:
+            _active = {}
+        for _eid in _ids:
+            _name, _max = _cfg.get(_eid, (None, None))
+            _n = _active.get(_eid, 0)
+            if _max is None:
+                _details.append(f"{_name or _eid}(active={_n})")
+            else:
+                _details.append(f"{_name or _eid}(active={_n}/max={_max})")
+    if recent_release is None:
+        recent_release = _recent_release_count(c, engine_ids, _ALL_BUSY_RELEASE_WINDOW_SECONDS)
+    log.warning(
+        f"all_busy capacity exhausted for task {task_id}: pool_tag={pool_tag or '-'} "
+        f"engines=[{', '.join(_details)}] recent_release({_ALL_BUSY_RELEASE_WINDOW_SECONDS}s)="
+        f"{recent_release}; 建议扩池（提高 max_concurrent 或新增引擎）(Issue #5470)")
 
 
 def _has_queued_baseline_column() -> bool:
@@ -10956,6 +11264,146 @@ def _resolve_stale_broadcast_disabled(c, task_id, engine_ids, task_tag, task_rep
     return True
 
 
+def _fail_task_binding_unbound(c, task_id: str, state: dict, repo_key: str = "",
+                               agent_type: str = ""):
+    """Issue #5512：场景绑定实例全部解析不到（unbound）→ 快速失败 + 告警。
+
+    与 ``_fail_task_pool_unreachable``（引擎存在但不可达）区分：这里绑定本身已悬空，
+    重试/等待都不会自愈，必须显式失败并产出告警事件，提示重新绑定。
+    Lock contract：调用方已持有 db_lock。
+    """
+    from datetime import datetime, timezone
+    try:
+        from src.domains.runtime.engine.binding_health import (
+            alert_binding_unbound, fast_fail_seconds, unbound_fast_fail_reason)
+    except Exception:  # noqa: BLE001 - 观测模块异常不得阻断判死
+        fast_fail_seconds = lambda: 120  # noqa: E731
+        unbound_fast_fail_reason = lambda s, repo_key="": "[unbound] 绑定实例全部解析不到"  # noqa: E731
+        alert_binding_unbound = None
+    scene_id = (state or {}).get("scene_id") or ""
+    reason = unbound_fast_fail_reason(state or {}, repo_key=repo_key)
+    reason += f"（快速失败窗口 {fast_fail_seconds()}s）"
+    if alert_binding_unbound is not None and scene_id:
+        try:
+            alert_binding_unbound(repo_key, scene_id, agent_type, state or {})
+        except Exception as _ae:
+            log.warning(f"_fail_task_binding_unbound: alert failed for {task_id}: {_ae}")
+    _now = datetime.now(timezone.utc).isoformat()
+    _fail_task_with_reason(
+        c, task_id, reason, _now,
+        log_msg=f"task {task_id} failed: scene binding unbound (Issue #5512) "
+                f"scene={scene_id} agent={agent_type}")
+
+
+def _consecutive_unclaimed_streak(c, scene_id: str, agent_type: str,
+                                  limit: int = 20) -> int:
+    """Issue #5512：同场景同角色最近连续 unclaimed 失败次数（可审计留痕）。
+
+    只统计「连续」：从最近一条终态任务往前数，遇到非 unclaimed 失败/成功即停止。
+    查询异常回落 0（不因一次 DB 抖动误触发降级）。Lock contract：调用方已持有锁。
+    """
+    if not scene_id:
+        return 0
+    try:
+        c.execute(
+            "SELECT a.status, a.errors FROM agent_tasks a "
+            "JOIN events e ON e.seq = a.event_seq "
+            "WHERE e.scene_id=? AND a.agent_type=? "
+            "AND a.status IN ('failed','completed') AND a.completed_at IS NOT NULL "
+            "ORDER BY a.completed_at DESC LIMIT ?",
+            (scene_id, agent_type or "", int(limit)))
+        rows = c.fetchall()
+    except Exception as e:
+        log.warning(f"_consecutive_unclaimed_streak: query failed scene={scene_id}: {e}")
+        return 0
+    streak = 0
+    for status, errors in rows:
+        txt = (errors or "")
+        if status == "failed" and "unclaimed" in txt.lower():
+            streak += 1
+        else:
+            break
+    return streak
+
+
+def _binding_key(engine_ids) -> str:
+    """Issue #5512：任务级绑定集合的稳定键（顺序无关的 int 列表 JSON）。"""
+    try:
+        _ids = sorted({int(x) for x in (engine_ids or []) if int(x) > 0})
+    except (TypeError, ValueError):
+        return ""
+    return json.dumps(_ids) if _ids else ""
+
+
+def _consecutive_unclaimed_streak_by_binding(c, engine_ids, agent_type: str,
+                                             limit: int = 20) -> int:
+    """Issue #5512：同一任务级绑定集合最近连续 unclaimed 失败次数。
+
+    与按 scene 计数不同：issue_comment 触发的 QA 各自属于不同 scene，却绑定同一组
+    engine（如 opencode/hwcloud）。以 pool_engine_ids 集合为键聚合，才能识别「绑定
+    可用但永不 claim」的跨任务持续态。查询异常回落 0，不误触发降级。
+    Lock contract：调用方已持有锁。
+    """
+    key = _binding_key(engine_ids)
+    if not key:
+        return 0
+    try:
+        c.execute(
+            "SELECT status, errors FROM agent_tasks "
+            "WHERE pool_engine_ids=? AND agent_type=? "
+            "AND status IN ('failed','completed') AND completed_at IS NOT NULL "
+            "ORDER BY completed_at DESC LIMIT ?",
+            (key, agent_type or "", int(limit)))
+        rows = c.fetchall()
+    except Exception as e:
+        log.warning(f"_consecutive_unclaimed_streak_by_binding: query failed: {e}")
+        return 0
+    streak = 0
+    for status, errors in rows:
+        txt = (errors or "")
+        if status == "failed" and "unclaimed" in txt.lower():
+            streak += 1
+        else:
+            break
+    return streak
+
+
+def _release_stuck_binding_to_global(c, task_id: str, streak: int, threshold: int,
+                                     engine_ids, scene_id: str, agent_type: str,
+                                     reason_bucket: str) -> bool:
+    """Issue #5512：绑定可用但持续无人 claim → 释放池绑定为全局池并留痕。
+
+    仅在绑定已有连续 unclaimed 史（>= 阈值）时调用，避免首轮抖动误降级；保留
+    ``source=degraded`` 审计标记，不暂停订阅。Lock contract：调用方已持有 db_lock。
+    """
+    try:
+        c.execute("SELECT pool_engine_source FROM agent_tasks WHERE id=?", (task_id,))
+        _r = c.fetchone()
+        _src = (_r[0] or "") if _r else ""
+        if _src not in ("scene", ""):
+            return False
+        _where = (f"scene={scene_id}" if scene_id else
+                  f"engines={_binding_key(engine_ids)}")
+        c.execute(
+            "UPDATE agent_tasks SET pool_engine_ids='', pool_engine_source='degraded', "
+            "result_text=COALESCE(NULLIF(result_text,''), ?) "
+            "WHERE id=? AND status='queued'",
+            (f"[degraded] {streak} consecutive unclaimed (>= {threshold}) for {_where} "
+             f"agent={agent_type}, reason={reason_bucket} at "
+             f"{datetime.now(timezone.utc).isoformat()}; rebind available engines "
+             f"(Issue #5512)", task_id))
+        if c.rowcount <= 0:
+            return False
+        _rt_db.commit()
+        log.warning(f"_check_stale_queued_tasks: {_where} agent={agent_type} "
+                    f"{streak} consecutive unclaimed -> degrade task {task_id} to global pool "
+                    f"(Issue #5512)")
+        return True
+    except Exception as e:
+        log.warning(f"_release_stuck_binding_to_global failed for {task_id}: {e}")
+        return False
+
+
 def _check_stale_queued_tasks():
     """Issue #253 改动3 / Issue #3635：queued 任务超时 → 限时等待收敛（宁失败，不跑飞）。
 
@@ -10978,7 +11426,10 @@ def _check_stale_queued_tasks():
 
     空绑定任务不进本函数（查询条件 pool_engine_ids!=''），广播语义不受影响。
     """
-    cutoff = (datetime.now(timezone.utc) - timedelta(seconds=_STALE_QUEUED_THRESHOLD)).isoformat()
+    _now = datetime.now(timezone.utc)
+    cutoff = (_now - timedelta(seconds=_STALE_QUEUED_THRESHOLD)).isoformat()
+    # Issue #5512：原 120s 门槛的 epoch——非 unbound 分支仍按原窗口放行。
+    _stale_cutoff_epoch = _now.timestamp() - _STALE_QUEUED_THRESHOLD
     try:
         with db_lock:
             c = _rt_db.cursor()
@@ -10995,13 +11446,29 @@ def _check_stale_queued_tasks():
             # 判死归因必须传 require_broadcast=False，故查询补取定向标记列。
             _source_sel = ("pool_engine_source"
                            if "pool_engine_source" in _tasks_cols else "''")
+            # Issue #5512：事件 seq 用于回查场景，再解析绑定实例是否 unbound。
+            _evseq_sel = ("event_seq"
+                          if "event_seq" in _tasks_cols else "0")
+            # Issue #5512：快速失败窗口接线——unbound 分支的判龄门槛取该配置
+            # （60..900s），而非固定复用 _STALE_QUEUED_THRESHOLD。扫描下界取两者
+            # 较小值，使小于 120s 的窗口配置也能让年轻任务进入 unbound 判定；
+            # 其余分支仍只处理越过原 120s 门槛的任务（下方 _stale_eligible 守卫）。
+            try:
+                from src.domains.runtime.engine.binding_health import (
+                    fast_fail_seconds as _ff_seconds_fn)
+                _ff_seconds = max(1, int(_ff_seconds_fn()))
+            except Exception:
+                _ff_seconds = _STALE_QUEUED_THRESHOLD
+            _ff_cutoff_epoch = _now.timestamp() - _ff_seconds
+            _scan_cutoff = (_now - timedelta(
+                seconds=min(_STALE_QUEUED_THRESHOLD, _ff_seconds))).isoformat()
             # 查询超时的 queued 任务（带 pool_engine_ids 限定）
             c.execute(
                 "SELECT id, pool_engine_ids, pool_tag, repo_key, user_id, created_at, "
-                f"{_serial_sel}, {_exp_sel}, runtime_id, {_source_sel} FROM agent_tasks "
+                f"{_serial_sel}, {_exp_sel}, runtime_id, {_source_sel}, {_evseq_sel} FROM agent_tasks "
                 "WHERE status='queued' AND pool_engine_ids!='' AND pool_engine_ids IS NOT NULL "
                 "AND created_at <= ?",
-                (cutoff,))
+                (_scan_cutoff,))
             stale_tasks = c.fetchall()
             import json as _json
             from src.domains.runtime.engine.health import parse_dt as _parse_dt
@@ -11086,6 +11553,7 @@ def _check_stale_queued_tasks():
                         # claim 拉取；all_busy/capability_mismatch/physically_unreachable
                         # 保持既有口径立即判死，不宽限。
                         _gd = "disabled"
+                        _sel_note = ""
                         if _reachable:
                             try:
                                 _sel_bucket = _classify_selector_unclaimed_reason(
@@ -11099,10 +11567,28 @@ def _check_stale_queued_tasks():
                                 _gd = _unclaimed_grace_decision(c, tid, "selector")
                                 if _gd in ("granted", "waiting"):
                                     continue
+                            elif _sel_bucket == "all_busy":
+                                # Issue #5470：selector 轨与 id 轨复用同一容量宽限收口。
+                                try:
+                                    _sel_ids = _selector_candidate_engine_ids(
+                                        _sel, task_tag or "", repo_key=task_repo or "",
+                                        task_user_id=task_uid or 0)
+                                    _skip, _sel_note = _evaluate_all_busy_grace(
+                                        c, tid, _sel_ids, "selector", task_tag or "")
+                                except Exception as _ab:
+                                    log.warning(f"_check_stale_queued_tasks: selector all_busy "
+                                                f"grace decision failed for {tid}: {_ab}")
+                                    _skip, _sel_note = False, ""
+                                if _skip:
+                                    continue
                         if _gd == "exhausted":
                             _fail_task_selector(
                                 c, tid, _selector_hard_reason + "；"
                                 + _UNCLAIMED_GRACE_EXHAUSTED_NOTE)
+                            continue
+                        if _sel_note:
+                            _fail_task_selector(
+                                c, tid, _selector_hard_reason + "；" + _sel_note)
                             continue
                         _fail_task_selector(c, tid, _selector_hard_reason)
                         continue
@@ -11144,7 +11630,7 @@ def _check_stale_queued_tasks():
                 return
             for (tid, peids, task_tag, task_repo, task_uid,
                  task_created, task_serial, task_exp,
-                 task_runtime_id, task_source) in stale_tasks:
+                 task_runtime_id, task_source, task_evseq) in stale_tasks:
                 # Issue #3635：判死前先核查同会话串行占槽。同 issue_session 已有
                 # dispatched/running 兄弟 → 排队合法，本轮跳过并重置计时基线。
                 # 查询异常（None）→ 本轮跳过判死（fail-closed 于误杀）。
@@ -11171,12 +11657,80 @@ def _check_stale_queued_tasks():
                              or bool(task_exp)
                              or (task_source or "") == "scene")
                 _require_broadcast = not _directed
+                # Issue #5512：该任务真实入队年龄基线（max(created_at, serial_wait_since)），
+                # 供 unbound 快速失败与 900s 硬窗口共用同一条计时口径。
+                _baseline_epoch = _hard_baseline_epoch(task_created, task_serial)
+                _created_epoch = _parse_dt(task_created)
+                # 扫描下界可能被下调到快速失败窗口（<120s）；其余分支仍只应处理越过
+                # 原 120s 门槛的任务，避免普通任务被提前判死。
+                _stale_eligible = (_created_epoch is None
+                                   or _created_epoch <= _stale_cutoff_epoch)
+                # Issue #5512：回查场景并显式判定绑定是否已全部解析不到（unbound）。
+                # 绑定在入队后失效（实例行被删/迁移）时，旧池 id 可能仍存在却永远无人
+                # 认领，旧链要等到 900s 硬窗口才判死；这里在快速失败窗口内失败并告警。
+                _scene_id = ""
+                if task_evseq:
+                    try:
+                        c.execute("SELECT scene_id FROM events WHERE seq=?", (task_evseq,))
+                        _sr = c.fetchone()
+                        _scene_id = (_sr[0] or "") if _sr else ""
+                    except Exception as _se5512:
+                        log.warning(f"_check_stale_queued_tasks: scene lookup failed for {tid}: {_se5512}")
+                _binding_status = ""
+                if _scene_id:
+                    try:
+                        from src.domains.runtime.engine.binding_health import (
+                            UNBOUND as _UNBOUND, scene_binding_state as _sbs)
+                        _bstate = _sbs(_scene_id, task_tag or "", repo_key=task_repo or "",
+                                       user_id=task_uid or 0)
+                        _binding_status = _bstate.get("status") or ""
+                        if _binding_status == _UNBOUND:
+                            if (_baseline_epoch is None
+                                    or _baseline_epoch <= _ff_cutoff_epoch):
+                                log.warning(f"_check_stale_queued_tasks: task {tid} scene binding unbound "
+                                            f"(scene={_scene_id}, agent={task_tag}) -> fast fail (Issue #5512)")
+                                _fail_task_binding_unbound(
+                                    c, tid, _bstate, repo_key=task_repo or "",
+                                    agent_type=task_tag or "")
+                                continue
+                            # unbound 但未达快速失败窗口：保持 queued，不落其他判死分支。
+                            continue
+                    except Exception as _be5512:
+                        log.warning(f"_check_stale_queued_tasks: binding state check failed for {tid}: {_be5512}")
+                # Issue #5512 第二态（Issue 证据评论 2026-12-04T09:10 第 2 点）：绑定
+                # 可解析/被判可用却始终无人 claim（issue_comment 触发的 QA 绑定的是任务级
+                # engine 集合而非场景节点 uid）。同一绑定集合跨场景连续 N 次 unclaimed 后，
+                # 在快速失败窗口内释放为全局池留痕，让池内其他引擎认领；首次仍走 #5360
+                # 宽限到期路径，不提前误杀。
+                if (_baseline_epoch is not None and _baseline_epoch <= _ff_cutoff_epoch
+                        and _binding_status in ("", "bound", "partial", "no_binding")):
+                    try:
+                        from src.domains.runtime.engine.binding_health import (
+                            degrade_threshold as _dt5512)
+                        _bind_bucket = _classify_unclaimed_reason(
+                            c, _engine_ids, task_tag or "", repo_key=task_repo or "",
+                            task_user_id=task_uid or 0, require_broadcast=_require_broadcast)
+                        if _bind_bucket in ("unclaimed", "all_busy"):
+                            _bind_thr = _dt5512()
+                            _bind_streak = _consecutive_unclaimed_streak_by_binding(
+                                c, _engine_ids, task_tag or "",
+                                limit=max(_bind_thr + 1, 10))
+                            if (_bind_streak >= _bind_thr
+                                    and (task_source or "") in ("scene", "")):
+                                if _release_stuck_binding_to_global(
+                                        c, tid, _bind_streak, _bind_thr, _engine_ids,
+                                        _scene_id, task_tag or "", _bind_bucket):
+                                    continue
+                    except Exception as _bs5512:
+                        log.warning(f"_check_stale_queued_tasks: binding-never-claim check "
+                                    f"failed for {tid}: {_bs5512}")
+                if not _stale_eligible:
+                    continue
                 # Issue #1487 改动C：健康分与物理可达性是两把尺子，分别算；矛盾时以物理为准。
                 _reachable = _check_pool_engines_reachable(
                     _engine_ids, task_tag or "", task_repo or "", task_user_id=task_uid or 0,
                     require_broadcast=_require_broadcast)
                 _has_healthy = _check_pool_has_healthy(_engine_ids)
-                _baseline_epoch = _hard_baseline_epoch(task_created, task_serial)
                 _hard_expired = (_baseline_epoch is not None
                                  and _baseline_epoch <= _hard_cutoff_epoch)
                 if _has_healthy:
@@ -11211,6 +11765,49 @@ def _check_stale_queued_tasks():
                             continue
                         if _gd == "exhausted":
                             _note = _UNCLAIMED_GRACE_EXHAUSTED_NOTE
+                            # Issue #5512：同场景连续 N 次 unclaimed → 自动降级留痕
+                            # （释放为全局池，与 source=auto 降级同款；不暂停订阅，
+                            # 避免一次抖动永久停摆）。仅显式场景绑定/历史未标记生效。
+                            if _scene_id:
+                                try:
+                                    from src.domains.runtime.engine.binding_health import (
+                                        degrade_threshold as _dt5512)
+                                    _thr = _dt5512()
+                                    _streak = _consecutive_unclaimed_streak(
+                                        c, _scene_id, task_tag or "",
+                                        limit=max(_thr + 1, 10))
+                                    if _streak >= _thr:
+                                        c.execute(
+                                            "SELECT pool_engine_source FROM agent_tasks WHERE id=?",
+                                            (tid,))
+                                        _src_r = c.fetchone()
+                                        _src5512 = (_src_r[0] or "") if _src_r else ""
+                                        if _src5512 in ("scene", ""):
+                                            c.execute(
+                                                "UPDATE agent_tasks SET pool_engine_ids='', "
+                                                "pool_engine_source='degraded', "
+                                                "result_text=COALESCE(NULLIF(result_text,''), ?) "
+                                                "WHERE id=? AND status='queued'",
+                                                (f"[degraded] {_streak} consecutive unclaimed "
+                                                 f"(>= {_thr}) for scene={_scene_id} agent="
+                                                 f"{task_tag} at {datetime.now(timezone.utc).isoformat()}; "
+                                                 f"released to global pool (Issue #5512)", tid))
+                                            _rt_db.commit()
+                                            log.warning(
+                                                f"_check_stale_queued_tasks: scene={_scene_id} "
+                                                f"agent={task_tag} {_streak} consecutive unclaimed -> "
+                                                f"degrade task {tid} to global pool (Issue #5512)")
+                                            continue
+                                except Exception as _dg5512:
+                                    log.warning(f"_check_stale_queued_tasks: degrade check failed "
+                                                f"for {tid}: {_dg5512}")
+                    elif _bucket == "all_busy":
+                        # Issue #5470：full-load 但近窗口有释放 → 授予一次容量宽限；
+                        # 真容量不足（无释放迹象）→ 判死并输出容量告警/扩池建议。
+                        _skip, _note = _evaluate_all_busy_grace(
+                            c, tid, _engine_ids, "id", task_tag or "")
+                        if _skip:
+                            continue
                     log.warning(f"_check_stale_queued_tasks: task {tid} queued past hard window "
                                 f"({_STALE_QUEUED_HARD_THRESHOLD}s) with reachable pool -> fail (Issue #3635)")
                     _fail_task_pool_unclaimed(c, tid, _engine_ids, task_tag or "",

@@ -2325,6 +2325,106 @@ def _watchdog_timeout_for(env: dict | None = None) -> float:
         return 3600.0
 
 
+def _progress_age_for_task(task_id: str):
+    """Issue #5471：任务进度新鲜度（秒）；None=从未观测到进度。
+
+    优先读进程内流式事件/心跳登记（同 worker 进程，实时）；回退 checkpoint
+    文件 mtime（跨进程 / 重启场景兜底）。
+    """
+    try:
+        from src.domains.runtime.engine.checkpoint import checkpoint_progress_age
+        return checkpoint_progress_age(task_id)
+    except Exception:
+        return None
+
+
+async def _await_exec_with_progress(coro, *, task_id: str, task_timeout: float,
+                                    policy: dict,
+                                    progress_age_provider=None):
+    """Issue #5471：外层看门狗「分段等待 + 进度感知续跑」。
+
+    旧实现 ``asyncio.wait_for(_execute_task(...), timeout=task_timeout)`` 在
+    基础预算到期时**无条件** kill，即便 progress_snapshot/心跳显示仍在持续产出，
+    与静默卡死同待遇，还会整体重跑。这里改为分段等待：
+
+    - 每 ``progress_poll_interval`` 检查一次任务进度/心跳；
+    - 有持续进度 → 继续等待（不 kill），直到 ``total_budget`` 硬上限；
+    - 仅当静默达 ``silent_window`` 无任何输出 → 判静默超时；
+    - 基础预算耗尽且无新进度 → 判预算耗尽超时。
+
+    终态超时抛 ``asyncio.TimeoutError``，args[0] 为触发原因（供 fail 文案归因）。
+    调用方负责 kill 引擎与重试；本函数只负责等待与判定。
+    """
+    loop = asyncio.get_running_loop()
+    # Issue #5471（QA 复审 Required）：显式区分「键缺失/None」与「值为 0」。
+    # 旧实现 ``policy.get("total_budget") or task_timeout`` 会把调用方跨 attempt
+    # 扣减后的 0（预算已耗尽）回落到满额 task_timeout，使下方 ``<= 0`` 立即终态
+    # 分支不可达，max 档最坏重新突破 Spec §四 4× 上限。
+    _raw_budget = policy.get("total_budget")
+    if _raw_budget is None:
+        total_budget = float(task_timeout)
+    else:
+        try:
+            total_budget = float(_raw_budget)
+        except (TypeError, ValueError):
+            total_budget = float(task_timeout)
+    _raw_silent = policy.get("silent_window")
+    silent_window = 600.0 if _raw_silent is None else float(_raw_silent)
+    _raw_poll = policy.get("progress_poll_interval")
+    poll = 30.0 if _raw_poll is None else float(_raw_poll)
+    if poll <= 0:
+        poll = 30.0
+    if progress_age_provider is None:
+        def progress_age_provider():
+            return _progress_age_for_task(task_id)
+
+    from src.domains.runtime.engine.timeout_policy import decide_timeout_action
+
+    start = loop.time()
+    last_progress = start
+    exec_task = asyncio.ensure_future(coro)
+    try:
+        if total_budget <= 0:
+            # 跨 attempt 共享预算已耗尽（由调用方扣减后传入）→ 立即终态。
+            raise asyncio.TimeoutError("timeout_budget_exhausted")
+        while True:
+            now = loop.time()
+            wait_until = min(now + poll, start + max(total_budget, 0.0))
+            timeout = max(0.0, wait_until - now)
+            done, _pending = await asyncio.wait({exec_task}, timeout=timeout)
+            if exec_task in done:
+                return exec_task.result()
+            now = loop.time()
+            elapsed = now - start
+            try:
+                age = progress_age_provider()
+            except Exception:
+                age = None
+            if age is not None:
+                last_progress = now - float(age)
+            silent_elapsed = now - last_progress
+            progress_active = (age is not None
+                               and float(age) <= silent_window)
+            decision = decide_timeout_action(
+                elapsed=elapsed,
+                task_timeout=float(task_timeout),
+                total_budget=total_budget,
+                silent_elapsed=silent_elapsed,
+                silent_window=silent_window,
+                progress_active=progress_active,
+            )
+            if decision.get("action") == "continue":
+                continue
+            raise asyncio.TimeoutError(decision.get("reason") or "timeout")
+    finally:
+        if not exec_task.done():
+            exec_task.cancel()
+            try:
+                await exec_task
+            except BaseException:
+                pass
+
+
 def _env_int(name, default):
     try:
         return int(os.environ.get(name, default))
@@ -5937,33 +6037,101 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                 _TIMED_OUT = object()
                 _result = _TIMED_OUT
                 _timeout_attempts = 0  # Issue #516 M2：超时触发的尝试次数（观测/fail 消息用）
+                _timeout_reason = ""   # Issue #5471：超时触发原因（静默/总预算/无进度）
                 try:
                     if _test_execute is not None:
                         await _test_execute(client, t, e)
                     elif _execute_fn is not None:
-                        # [沙箱迁移] cloud_worker 注入的云沙箱执行函数（与 _test_execute 同位）
-                        _result = await _execute_fn(client, t, e)
+                        # [沙箱迁移] cloud_worker 注入的云沙箱执行函数（与 _test_execute 同位）。
+                        # Issue #5471（QA 复审 Required）：云沙箱路径同样接入外层进度感知
+                        # 看门狗——此前直接 await，无 total_budget / phase / timeout_reason，
+                        # 长 QA 走云路径时 AC1/AC4 覆盖不到；cloud_worker 的
+                        # ``max_exec_seconds`` 同步改用 total_budget（见 _cloud_execute_task）。
+                        # 云沙箱不做多 attempt 重跑（执行函数自带沙箱生命周期），只施加
+                        # 同一总预算硬上限与终态归因。
+                        _cloud_budget = _to_policy.get("total_budget")
+                        _cloud_policy = dict(_to_policy)
+                        _cloud_policy["total_budget"] = (
+                            float(task_timeout) if _cloud_budget is None
+                            else float(_cloud_budget))
+                        try:
+                            _result = await _await_exec_with_progress(
+                                _execute_fn(client, t, e),
+                                task_id=_tid,
+                                task_timeout=task_timeout,
+                                policy=_cloud_policy)
+                        except asyncio.TimeoutError as _te:
+                            _timeout_attempts = 1
+                            _timeout_reason = str(_te.args[0]) if _te.args else ""
+                            log.warning(
+                                f"cloud task {_tid} timed out after {task_timeout}s "
+                                f"(source={_timeout_src}, "
+                                f"reason={_timeout_reason or 'timeout'}), "
+                                f"killing sandbox and failing")
+                            _kill_stale_engine(t, _backend_for_engine(e))
+                            record_task_term_cause(
+                                _tid, "task_timeout",
+                                f"cloud watchdog kill after {task_timeout}s")
+                            _result = _TIMED_OUT
                     else:
                         # timeout 只保护流式执行阶段，complete/fail 在 timeout 外处理。
                         # Issue #516 M2：超时失败有限次自动重试——每次超时 kill 引擎 →
                         # 退避 → 从 checkpoint 快照续跑（_execute_task 内注入续跑上下文）；
                         # 重试耗尽仍超时才走 fail 路径。
+                        # Issue #5471：总预算跨 attempt 共享扣减——退避与上一轮耗时
+                        # 均计入同一 wall-clock 截止点，避免每次重试重置满额预算
+                        # （max 档 2 次 × 7200s = 8×基准，突破 Spec §四 4× 硬顶）。
+                        _loop_time = asyncio.get_running_loop().time
+                        _raw_total = _to_policy.get("total_budget")
+                        if _raw_total is None:
+                            _raw_total = task_timeout
+                        try:
+                            _total_budget = float(_raw_total)
+                        except (TypeError, ValueError):
+                            _total_budget = float(task_timeout)
+                        _budget_deadline = _loop_time() + _total_budget
                         for _attempt in range(1, _retry_max + 2):
                             if _attempt > 1:
+                                _remaining = _budget_deadline - _loop_time()
+                                # Issue #5471（QA 复审 Required）：预算耗尽或退避
+                                # 会跨过截止点时不再发起新 attempt（否则退避后
+                                # 立即以 0 预算终态，白等一个 backoff 且日志误导）。
+                                if _remaining <= 0 or _remaining <= _retry_backoff:
+                                    log.warning(
+                                        f"task {_tid} skip timeout auto-retry "
+                                        f"{_attempt - 1}/{_retry_max}: remaining "
+                                        f"budget {_remaining:.3f}s <= backoff "
+                                        f"{_retry_backoff}s (exhausted/crossing deadline)")
+                                    break
                                 log.info(f"task {_tid} timeout auto-retry {_attempt - 1}/{_retry_max}"
-                                         f" (backoff {_retry_backoff}s, resume from checkpoint)")
+                                         f" (backoff {_retry_backoff}s, remaining "
+                                         f"{_remaining:.1f}s, resume from checkpoint)")
                                 await asyncio.sleep(_retry_backoff)
                                 t["_grape_resume_attempt"] = _attempt
                             try:
-                                _result = await asyncio.wait_for(
-                                    _execute_task(client, t, e), timeout=task_timeout)
+                                # Issue #5471：分段等待 + 进度感知续跑——有持续进度时
+                                # 不因基础预算到期直接 kill，仅静默窗口无输出或总预算
+                                # 耗尽才判超时（替代旧 asyncio.wait_for 单次等待）。
+                                _attempt_policy = dict(_to_policy)
+                                _attempt_policy["total_budget"] = max(
+                                    0.0, _budget_deadline - _loop_time())
+                                _result = await _await_exec_with_progress(
+                                    _execute_task(client, t, e),
+                                    task_id=_tid,
+                                    task_timeout=task_timeout,
+                                    policy=_attempt_policy)
                                 break  # 拿到结果（含 _error dict），交给下方 complete/fail 判定
-                            except asyncio.TimeoutError:
+                            except asyncio.TimeoutError as _te:
                                 _timeout_attempts = _attempt
-                                _will_retry = _attempt <= _retry_max
+                                _timeout_reason = str(_te.args[0]) if _te.args else ""
+                                _remaining = _budget_deadline - _loop_time()
+                                _will_retry = (_attempt <= _retry_max
+                                               and _remaining > 0
+                                               and _remaining > _retry_backoff)
                                 log.warning(
                                     f"task {_tid} timed out after {task_timeout}s (attempt "
-                                    f"{_attempt}/{_retry_max + 1}, source={_timeout_src}), killing "
+                                    f"{_attempt}/{_retry_max + 1}, source={_timeout_src}, "
+                                    f"reason={_timeout_reason or 'timeout'}), killing "
                                     f"child processes and failing" +
                                     (", will retry" if _will_retry else ""))
                                 _kill_stale_engine(t, _backend_for_engine(e))
@@ -6084,10 +6252,16 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                             # 与可续跑工作快照（worktree diff / todo）；归因值由
                             # timeout_policy 单一来源解析，避免与 executor 实际窗口分叉。
                             _ps_txt = ""
+                            # Issue #5471（QA 复审 Judgment）：phase 不再恒为字符串 "timeout"，
+                            # 取最近流式事件的真实执行阶段（tool_use/step_start/text…）；
+                            # timeout 语义仍由 "timed out after" 签名 + timeout_reason 承载。
+                            _exec_phase = "execution"
                             try:
-                                from src.domains.runtime.engine.checkpoint import TaskCheckpoint
+                                from src.domains.runtime.engine.checkpoint import (
+                                    TaskCheckpoint, checkpoint_progress_phase)
                                 from src.domains.runtime.engine.timeout_policy import (
                                     render_progress_snapshot_text)
+                                _exec_phase = checkpoint_progress_phase(_tid) or "execution"
                                 _snap = TaskCheckpoint(_tid).load() or {}
                                 _ps_txt = render_progress_snapshot_text(
                                     _snap.get("progress_snapshot")) or ""
@@ -6103,12 +6277,17 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                                     t, task_timeout,
                                     attempts=_timeout_attempts,
                                     retries=_retry_max,
-                                    snapshot_text=_ps_txt)
+                                    snapshot_text=_ps_txt,
+                                    phase=_exec_phase,
+                                    timeout_reason=_timeout_reason)
                             except Exception:
                                 _to_msg = f"task timed out after {task_timeout}s"
                                 if _timeout_attempts > 1:
                                     _to_msg += (f" (attempts: {_timeout_attempts}, "
                                                 f"retries: {_retry_max})")
+                                _to_msg += f", phase={_exec_phase}"
+                                if _timeout_reason:
+                                    _to_msg += f", timeout_reason={_timeout_reason}"
                                 if _ps_txt:
                                     _to_msg += "\n" + _ps_txt
                             # Issue #4448：超时语义已由 "timed out after" 签名承载（服务端

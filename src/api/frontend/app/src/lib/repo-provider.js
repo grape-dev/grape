@@ -30,10 +30,29 @@ export function repoKeyOf(row) {
 
 // 可一键创建的平台 = 服务端 /auth/platform-links 的 providers（关系 ∪ PAT 口径）
 // ∪ 已加载仓库的 repo_key 前缀；tags 用调用方传入的取名函数（platformLabel）。
-export function platformChoices(providers, repos, labelOf) {
+// order 可选：给定平台固定优先级时按其排序（同旧口径），缺省保持来源顺序。
+export function platformChoices(providers, repos, labelOf, order) {
   const seen = []
-  const push = (k) => { if (k && seen.indexOf(k) < 0) seen.push(k) }
+  const push = (k) => {
+    const p = String(k || '')
+    if (p && seen.indexOf(p) < 0) seen.push(p)
+  }
   ;(providers || []).forEach(push)
   ;(repos || []).forEach((r) => push(providerFromRepoKey((r && r.repo_key) || '')))
+  if (Array.isArray(order)) {
+    const rank = (k) => {
+      const i = order.indexOf(k)
+      return i < 0 ? Number.MAX_SAFE_INTEGER : i
+    }
+    seen.sort((a, b) => rank(a) - rank(b) || a.localeCompare(b))
+  }
   return seen.map((k) => ({ key: k, name: (labelOf && labelOf(k)) || k }))
+}
+
+// 新建项目弹窗的可建仓平台（Issue #6004）：只来自服务端
+// /auth/platform-links.providers（身份绑定 ∪ PAT 可用，已与仓库列表解耦），
+// 使「已绑定但 0 仓库」的平台也能被选中建首仓。复用 platformChoices 的
+// 去重/取名逻辑，仅额外传入平台固定优先级。
+export function createPlatformChoices(providers, labelOf, order) {
+  return platformChoices(providers, [], labelOf, order)
 }

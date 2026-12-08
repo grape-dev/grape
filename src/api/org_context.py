@@ -127,7 +127,12 @@ def validate_org_scene_entry(repo_key: str, scene_id: str, context_org_id: str) 
     if scene_org_id in ("0", "0.0"):
         # D105-15 哨兵：'0' 表示无组织，不能当成组织场景（bool('0') 为 True）
         scene_org_id = ""
-    is_org_scene = scene_meta.get("scene_type") == "org"
+    scene_type = str(scene_meta.get("scene_type") or "").strip()
+    # Issue #5485：场景类型只认显式类型来源（scene_type='org' 及下方模板标识），
+    # 与 pipeline_config.scene_is_org_scoped 口径一致：大小写/首尾空白不敏感。
+    # 场景行上的 org_id 是 backfill_org_id_by_repo 写入的归属标记，不参与类型判定。
+    is_org_scene = scene_type.lower() == "org"
+    scene_source = "scene_type" if is_org_scene else ""
     if scene_org_id and not is_org_scene:
         # 场景行上的 org_id 只是「归属组织」标记，不等于场景类型：仓库加入组织后，
         # 其下所有场景（含用户自建的 scene_type='standard' 通用开发场景）都会被
@@ -148,6 +153,7 @@ def validate_org_scene_entry(repo_key: str, scene_id: str, context_org_id: str) 
             from src.api.pipeline_config import scene_is_org_scoped
             if scene_is_org_scoped(scene_id):
                 is_org_scene = True
+                scene_source = "template"
         except Exception as exc:
             log.warning(
                 "validate_org_scene_entry: org-scope probe failed scene_id=%s repo=%s error=%s",
@@ -161,10 +167,23 @@ def validate_org_scene_entry(repo_key: str, scene_id: str, context_org_id: str) 
     # 组织模板必须拒绝）。「组织仓库 + 普通场景」放行——组织级同样支持通用开发，
     # 不能因为仓库是组织仓库就把普通场景建单一律 400。
     if is_org_scene and not is_org_repo:
+        # Issue #5485：报错给出仓库/场景类型当前值、有效判定来源与可执行指引，
+        # 避免「普通仓库 + 组织模板」场景被误导去「换用组织场景」（方向相反）。
+        # 仅输出布尔/类型值与来源标签，不泄露内部组织 id。
+        source_desc = "（模板来源）" if scene_source == "template" else ""
         raise HTTPException(status_code=400, detail={
             "code": 400,
             "error_code": "INVALID_ORG_CONTEXT",
-            "message": "组织需求必须同时使用组织仓库与组织场景",
+            "message": (
+                "仓库/场景类型不匹配：is_org_repo={}，scene_type={}，"
+                "is_org_scene={}{}。当前场景是组织场景但仓库不是组织仓库；"
+                "请改用组织仓库，或换用普通（非组织）场景后重试。"
+            ).format(
+                int(is_org_repo),
+                scene_type or "未设置",
+                int(is_org_scene),
+                source_desc,
+            ),
         })
     if not is_org_scene:
         return {"is_org": False}

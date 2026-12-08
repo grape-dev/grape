@@ -50,6 +50,7 @@ EVENT_TYPES = frozenset({
     "admin_config_saved",            # admin 保存平台凭据配置
     "dev_verification_code_used",   # 固定验证码使用（需求8/16）
     "repo_cascade_cleanup",         # 仓库级联清理（Issue #340：解除托管/仓库删除清空关联数据）
+    "repo_bot_credential_invalidated",  # 仓库级 bot 凭据失效清理（Issue #5472：只剩令牌不再等于有权限；detail 只记 repo/provider/reason/deleted，不落 token）
     "repo_default_scene_set",       # 仓库默认场景绑定（grape-kit 报告 P3/P5：应用场景 ≠ 切换默认场景，需可审计）
     "scene_node_skill_set",         # 节点级换技能（QA round-13 C3）：scenes.py PATCH 端点的审计事件类型此前未登记，调用点写了但永不落库
     "a2a_force_handoff",            # force 越过 A2A 派发门禁（E1：宿主可用 CLI 带 force，必须服务端留痕）

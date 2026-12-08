@@ -62,7 +62,9 @@ def _run(path: Path, role: str | None, *, json_out: bool = False,
     if role:
         env["GRAPE_PROCESS_ROLE"] = role
     env["DEVOPS_DB_BACKEND"] = "sqlite"
-    cmd = [sys.executable, str(SCRIPT), "--db-path", str(path)]
+    # Issue #5486：本文件只校验 DB/契约/角色，技能物化门禁用 --warn-only 隔离
+    # （专项门禁用例见 tests/api/test_issue_5486_pipeline_skill_gate.py）。
+    cmd = [sys.executable, str(SCRIPT), "--db-path", str(path), "--warn-only"]
     if contracts_dir is not None:
         cmd += ["--contracts-dir", str(contracts_dir)]
     if json_out:

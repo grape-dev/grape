@@ -474,7 +474,11 @@ def build_failure_info(*, error_type: str = "", phase: str = "", message: str = 
                        request_id: str = "", failed_at: str = "",
                        recovery: str = "", reason: str = "",
                        error_class: str = "", retryable=None,
-                       suggested_action: str = "", action_label: str = "") -> dict:
+                       suggested_action: str = "", action_label: str = "",
+                       manual_redispatch_required: bool = False,
+                       compensation_attempted: bool = False,
+                       compensation_exhausted: bool = False,
+                       suggested_command: str = "") -> dict:
     """构造结构化失败原因；字段统一截断，便于落库与前端分字段展示。
 
     Issue #4887：message 若带 PortNotBound / ModuleNotFoundError 特征，自动补齐
@@ -519,6 +523,16 @@ def build_failure_info(*, error_type: str = "", phase: str = "", message: str = 
     _cause = _clip(cause, MAX_MESSAGE)
     if _cause:
         info["cause"] = _cause
+    # Issue #6003：dispatch 阶段自动补偿用尽 → 显式标记需人工重派 + 建议命令。
+    if manual_redispatch_required:
+        info["manual_redispatch_required"] = True
+    if compensation_attempted:
+        info["compensation_attempted"] = True
+    if compensation_exhausted:
+        info["compensation_exhausted"] = True
+    _cmd = _clip(suggested_command, MAX_MESSAGE)
+    if _cmd:
+        info["suggested_command"] = _cmd
     if exit_code is not None:
         info["exit_code"] = exit_code
     # Issue #6045：归档失败优先于通用分类，统一补齐结构化证据字段。
@@ -609,6 +623,15 @@ def parse_failure_info(raw) -> dict:
         _stalled = _coerce_bool(data.get("stalled"))
         if _stalled is not None:
             out["stalled"] = _stalled
+    # Issue #6003：需人工重派标记 / 建议命令随失败归因落库并原样读回。
+    if "manual_redispatch_required" in data:
+        out["manual_redispatch_required"] = bool(data.get("manual_redispatch_required"))
+    if "compensation_attempted" in data:
+        out["compensation_attempted"] = bool(data.get("compensation_attempted"))
+    if "compensation_exhausted" in data:
+        out["compensation_exhausted"] = bool(data.get("compensation_exhausted"))
+    if data.get("suggested_command"):
+        out["suggested_command"] = _clip(data.get("suggested_command"), MAX_MESSAGE)
     return out
 
 
@@ -656,6 +679,10 @@ def finalize_failure_info(raw, *, result: str = "", exit_code=None,
         retryable=info.get("retryable"),
         suggested_action=info.get("suggested_action", ""),
         action_label=info.get("action_label", ""),
+        manual_redispatch_required=bool(info.get("manual_redispatch_required")),
+        compensation_attempted=bool(info.get("compensation_attempted")),
+        compensation_exhausted=bool(info.get("compensation_exhausted")),
+        suggested_command=info.get("suggested_command", ""),
     )
 
 

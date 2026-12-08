@@ -33,7 +33,11 @@ en 模式回落 zh——英文用户直接看到中文。本守卫把各页面�
     #5415 注册（2026-12-08，变基到 weekly-mys@0cc16c0d38）：EventView 127→130 为
     事件页阶段徽标/入口新增的 3 个 t() zh 兜底串（pipeline_entry /
     non_pipeline_event / stage_progress_title，键已同步 locales/{zh,en}/events.json），
-    只减不增。"""
+    只减不增。
+    现状重刷（2026-12-08，weekly-mys 刷新到 dev@10dd179b4f 之后）：EventView 130→132
+    为 #5429 会话处理中/排队提示的 2 个 t() zh 兜底串（conv_processing / conv_queued，
+    键已同步 locales/{zh,en}/events.json），本单变基并集后实测 132，按「现状重刷、
+    此后只减不增」如实入账。"""
 import re
 from pathlib import Path
 
@@ -44,7 +48,7 @@ ZH = re.compile(r"['\"]([^'\"]*[\u4e00-\u9fff][^'\"]*)['\"]")
 FROZEN = {
     "AccountView.vue": 102, "AdminView.vue": 1, "AgentView.vue": 0,
 "AutopilotView.vue": 13, "ChatView.vue": 92, "DashboardView.vue": 122,
-    "EventView.vue": 130, "FeedbackDialog.vue": 36, "ImChannel.vue": 0,
+    "EventView.vue": 132, "FeedbackDialog.vue": 36, "ImChannel.vue": 0,
     "IssuesView.vue": 180, "KnowledgeView.vue": 11, "MyFeedback.vue": 0,
     "MyFeedbackDetail.vue": 0, "ObservabilityView.vue": 3, "Organizations.vue": 17,
     "Pipeline.vue": 5, "ReposView.vue": 19, "RuntimesView.vue": 19,

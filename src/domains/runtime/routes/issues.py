@@ -1609,6 +1609,9 @@ def reset_workspace(issue_id: int, body: _WorkspaceResetBody | None = None,
     from src.domains.runtime.engine import repogit
     workdir = repogit.issue_dir_for(repo_key, agent, issue_number, pr_number=pr_number)
     existed = os.path.isdir(workdir)
+    # Issue #5474：人工处置前采集处置前 baseline/HEAD，供 runtime_disposal 轨迹留痕。
+    _snapshot = repogit.workspace_disposal_snapshot(
+        repo_key, agent, issue_number, pr_number=pr_number)
     removed = False
     result = "absent"
     if existed:
@@ -1651,11 +1654,39 @@ def reset_workspace(issue_id: int, body: _WorkspaceResetBody | None = None,
                 "existed": existed,
                 "removed": removed,
                 "result": result,
+                "baseline": _snapshot.get("baseline") or "",
+                "head_before": _snapshot.get("head") or "",
+                "branch": _snapshot.get("branch") or "",
+                "failed_event_seq": _snapshot.get("failed_event_seq"),
             },
             status="completed",
         )
     except Exception as e:  # noqa: BLE001 - 审计失败不阻断恢复动作，但必须可观测
         log.warning(f"issues: workspace reset audit failed issue=#{issue_number}: {e}")
+
+    # Issue #5474：人工处置写 disposal 轨迹（trigger=manual，actor=操作者），
+    # 与失败-成功链路按 issue_id 关联；处置后工作区被移除 → after 为空/absent。
+    try:
+        from src.domains.runtime.engine.stall_observe import (
+            record_disposal_timeline, DISPOSAL_ACTION_WORKSPACE_RESET,
+            DISPOSAL_TRIGGER_MANUAL)
+        record_disposal_timeline(
+            repo_key=repo_key, issue_id=f"#{issue_number}", agent_type=agent,
+            action_type=DISPOSAL_ACTION_WORKSPACE_RESET,
+            trigger=DISPOSAL_TRIGGER_MANUAL, actor=operator,
+            baseline_before=_snapshot.get("baseline") or "",
+            baseline_after="",
+            head_before=_snapshot.get("head") or "",
+            head_after="" if removed else (_snapshot.get("head") or ""),
+            reason=result, source="workspace_reset", task_id="", event_seq=None,
+            failed_event_seq=_snapshot.get("failed_event_seq"),
+            extra={"workdir": workdir, "removed": removed, "result": result,
+                   "pr_number": pr_number, "auth_type": auth_type},
+            idempotency_key=(f"disposal:workspace_reset:{repo_key}:"
+                             f"#{issue_number}:{agent}:{result}:{pr_number}"))
+    except Exception as e:  # noqa: BLE001 - 留痕失败不阻断恢复动作
+        log.warning(f"issues: workspace reset disposal trace failed "
+                    f"issue=#{issue_number}: {e}")
 
     # Issue #4429（QA 必修）：失败不得伪装成 2xx ok——归档守卫拒绝删除 / 清理异常时
     # 运维必须能直接从 HTTP 状态区分「已恢复」与「未恢复」。

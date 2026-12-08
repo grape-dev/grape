@@ -201,8 +201,21 @@ def _record_dispatch_not_confirmed(event, payload: dict, evt, target_agent: str,
     attribution = attribution or {}
     try:
         from src.domains.runtime.pipeline.event_pipeline import _fail_event
+        from src.domains.runtime.engine.a2a_dispatch_compensate import (
+            compensation_marker, manual_redispatch_hint)
         _ref_seq = ((payload or {}).get("evt") or {}).get("ref_seq") \
             or (payload or {}).get("ref_seq") or 0
+        # Issue #6003：区分「已尝试补偿且仍失败」与「未尝试补偿」。
+        # 只有前者才能声称「自动补偿已用尽」；blocked/unknown 等未补偿路径仍需人工
+        # 重派，但不得渲染成补偿耗尽。
+        _comp = compensation_marker(seq)
+        _comp_attempted = bool(_comp.get("attempts"))
+        _comp_outcome = str(_comp.get("outcome") or "")
+        _comp_exhausted = _comp_attempted and _comp_outcome in (
+            "failed", "exception", "unknown", "blocked", "")
+        _comp_error = str(_comp.get("error") or "")
+        if _comp_exhausted and _comp_error and _comp_error not in reason:
+            reason = f"{reason}；补偿失败：{_comp_error[:200]}"
         _fail_event(
             seq, reason,
             diag={
@@ -215,6 +228,12 @@ def _record_dispatch_not_confirmed(event, payload: dict, evt, target_agent: str,
                 "module": attribution.get("module", ""),
                 "port": attribution.get("port", ""),
                 "first_frame": attribution.get("first_frame", ""),
+                # Issue #6003：人工重派标记独立于补偿结果；仅补偿已尝试且失败才声明耗尽。
+                "manual_redispatch_required": True,
+                "compensation_attempted": _comp_attempted,
+                "compensation_exhausted": _comp_exhausted,
+                "suggested_command": manual_redispatch_hint(seq),
+                "compensation": _comp,
             },
         )
     except Exception as exc:
@@ -358,8 +377,8 @@ async def _on_handoff_dispatch(event):
 
     log.info(f"agent/handoff listener: dispatching {target_agent} (node={node_id}, scene={scene_id}, uid={scene_user_id})")
 
-    try:
-        result = await dispatch_node(
+    async def _run_dispatch():
+        return await dispatch_node(
             scene_id=scene_id,
             node_id=node_id,
             repo_key=event.repo_key,
@@ -373,6 +392,34 @@ async def _on_handoff_dispatch(event):
             pool_tag=target_agent,
             user_id=scene_user_id,
         )
+
+    async def _try_compensate():
+        """Issue #6003：dispatch 失败后按 idempotency_key 自动补偿恰好一次。"""
+        from src.domains.runtime.engine.a2a_dispatch_compensate import (
+            claim_dispatch_compensation, record_compensation_outcome)
+        _state = _resolve_event_payload(event, evt)
+        _idem = str(_state.get("idempotency_key")
+                    or (evt or {}).get("idempotency_key") or "")
+        if not claim_dispatch_compensation(event.seq, _idem):
+            return None
+        log.info(f"agent/handoff listener: compensating dispatch once "
+                 f"seq={event.seq} agent={target_agent} idem={_idem or '-'}")
+        try:
+            _cres = await _run_dispatch()
+        except Exception as _ce:
+            record_compensation_outcome(event.seq, "exception", error=str(_ce))
+            log.warning(f"agent/handoff listener: compensation raised seq={event.seq}: {_ce}")
+            return {"status": "failed", "error": str(_ce)}
+        _cstatus = str((_cres or {}).get("status") or "").lower()
+        record_compensation_outcome(
+            event.seq, _cstatus or "unknown", status=_cstatus,
+            error=str((_cres or {}).get("error") or "")[:500])
+        log.info(f"agent/handoff listener: compensation result seq={event.seq} "
+                 f"status={_cstatus or 'unknown'}")
+        return _cres
+
+    try:
+        result = await _run_dispatch()
         log.info(f"agent/handoff listener: result={result}")
         status = str((result or {}).get("status") or "").lower()
         if status == "failed":
@@ -394,6 +441,11 @@ async def _on_handoff_dispatch(event):
                     log.info(f"agent/handoff listener: queue=true engine unreachable -> "
                              f"queued seq={event.seq} target={target_agent}")
                     return
+            # Issue #6003：一次自动补偿；成功则继续 running，由下游正常收敛 completed。
+            _comp = await _try_compensate()
+            if _comp and str((_comp or {}).get("status") or "").lower() == "dispatched":
+                _advance_auto_advance_stage(event, evt)
+                return
             _record_dispatch_not_confirmed(
                 event, payload, evt, target_agent, node_id,
                 f"A2A 交办派发失败（target={target_agent}, node={node_id}）：{str(_err)[:200]}",
@@ -432,6 +484,11 @@ async def _on_handoff_dispatch(event):
                 log.info(f"agent/handoff listener: queue=true exception -> queued "
                          f"seq={event.seq} target={target_agent}")
                 return
+        # Issue #6003：dispatch 阶段异常同样先自动补偿一次；成功则不判失败。
+        _comp = await _try_compensate()
+        if _comp and str((_comp or {}).get("status") or "").lower() == "dispatched":
+            _advance_auto_advance_stage(event, evt)
+            return
         # Issue #2118 复审（Critical）：异常路径只调用共享收口，由
         # _record_dispatch_not_confirmed 内部决定「重排」或「终态失败」。
         # 此前在收口之后又无条件 _fail_event，会把刚写回的 queued 重排事件
@@ -557,6 +614,54 @@ def _record_takeover(repo_key: str, issue_number, agent_name: str,
         log.warning(f"A2A #4360: record takeover window failed: {_ae}")
 
 
+def _apply_base_snapshot(payload: dict, persisted: dict, fields: dict,
+                         *, seq: int, agent_name: str) -> None:
+    """Issue #5514：目标 base 快照 / 失配标记 / 对齐清空（从 apply 主函数抽离）。
+
+    - 上次快照与实时 tip 不一致 → 写失配标记并用实时 tip 重派；
+    - 一致 → 显式清空失配/重派标记（保留 ``base_sha_snapshot`` 审计）；
+    - 本次解析失败 → 保留既有快照并显式标 unresolved；首次即失败 → 显式
+      unresolved 卡片态，不再派发「空快照且无标记」的卡片。
+    """
+    from src.kernel.sha_snapshot import (
+        SNAPSHOT_FIELD, SNAPSHOT_SOURCE_FIELD, SNAPSHOT_UNRESOLVED_FIELD,
+        clear_base_sha_mismatch, detect_mismatch, mark_base_sha_mismatch,
+    )
+    from src.domains.runtime.engine.a2a_sha_authority import _metrics_sha_inc
+
+    prev_base = str(payload.get(SNAPSHOT_FIELD)
+                    or persisted.get(SNAPSHOT_FIELD) or "").strip()
+    new_base = str(fields.get(SNAPSHOT_FIELD) or "").strip()
+    unresolved = bool(fields.get(SNAPSHOT_UNRESOLVED_FIELD))
+    if prev_base and new_base:
+        mm = detect_mismatch(prev_base, new_base)
+        if mm["mismatch"]:
+            # 只整形 fields；由外层统一 payload.update(fields) 写入一次，避免重复写。
+            fields.update(mark_base_sha_mismatch(
+                None, prev_base, new_base, redispatch=True))
+            fields[SNAPSHOT_FIELD] = new_base
+            _metrics_sha_inc("apply", "base_sha_mismatch")
+        else:
+            cleared = clear_base_sha_mismatch(payload, persisted)
+            if cleared:
+                fields.update(cleared)
+                _metrics_sha_inc("apply", "base_sha_mismatch_cleared")
+    elif prev_base and not new_base:
+        # 本次 base 解析失败：不得丢掉既有快照，显式标 unresolved 供下游告警。
+        fields[SNAPSHOT_FIELD] = prev_base
+        fields[SNAPSHOT_SOURCE_FIELD] = str(
+            persisted.get(SNAPSHOT_SOURCE_FIELD)
+            or fields.get(SNAPSHOT_SOURCE_FIELD) or "")
+        fields[SNAPSHOT_UNRESOLVED_FIELD] = True
+        payload.setdefault(SNAPSHOT_FIELD, prev_base)
+        payload[SNAPSHOT_UNRESOLVED_FIELD] = True
+        _metrics_sha_inc("apply", "base_sha_unresolved")
+    elif not prev_base and unresolved:
+        # 首次派发即解析失败：显式 unresolved 卡片态（下游按缺快照告警/重派）。
+        payload[SNAPSHOT_UNRESOLVED_FIELD] = True
+        _metrics_sha_inc("apply", "base_sha_unresolved")
+
+
 def apply_a2a_sha_authority(repo_key: str, seq: int, agent_name: str,
                             evt: dict, payload: dict) -> dict:
     """在真正派发前把 context 基准 sha 对齐到最新 PR head（Issue #5108）。
@@ -565,6 +670,11 @@ def apply_a2a_sha_authority(repo_key: str, seq: int, agent_name: str,
     这里按当前 head 重写 context 的基准 sha，并把 context_sha / delivery_sha 及来源、
     时点落库到事件 payload，供事件详情回显。无法解析 delivery sha 时保留历史 context，
     但写「context_sha 仅供参考、以 GRAPE_DELIVERY_SHA 为准」权威标注。
+
+    Issue #5514：派发卡片同时固化目标分支 base sha 快照 ``target_base_sha``；若事件
+    上一次派发已带快照且基线已推进，显式写 ``base_sha_mismatch`` 并用实时 tip 作为
+    新的卡片快照重派（``base_sha_redispatched=True``），旧快照保留在
+    ``base_sha_snapshot`` 供审计。
 
     best-effort：解析/写库失败只告警，不阻断派发。返回写回的字段（无则空 dict）。
     """
@@ -576,21 +686,23 @@ def apply_a2a_sha_authority(repo_key: str, seq: int, agent_name: str,
         from src.domains.runtime.engine.a2a_sha_authority import _metrics_sha_inc
         _metrics_sha_inc("apply", "skipped")
         return {}
-    context_generated_at = str(payload.get("context_generated_at") or "")
-    if not context_generated_at and int(seq or 0) > 0:
+    _persisted: dict = {}
+    if int(seq or 0) > 0:
         try:
             from src.domains.runtime import public as _rt_public
             _persisted = _rt_public.event_payload(int(seq)) or {}
-            context_generated_at = str(_persisted.get("context_generated_at") or "")
-        except Exception as exc:  # noqa: BLE001 - 读不到生成时点不影响对齐
-            log.debug(f"A2A sha authority: load context_generated_at failed seq={seq}: {exc}")
+        except Exception as exc:  # noqa: BLE001 - 读不到历史 payload 不影响对齐
+            log.debug(f"A2A sha authority: load persisted payload failed seq={seq}: {exc}")
+    context_generated_at = (str(payload.get("context_generated_at") or "")
+                            or str(_persisted.get("context_generated_at") or ""))
     try:
         from src.domains.runtime.engine.a2a_sha_authority import (
             build_sha_authority_payload,
         )
         info = build_sha_authority_payload(
             context, pr_number, repo_key, agent_name,
-            context_generated_at=context_generated_at)
+            context_generated_at=context_generated_at,
+            capture_base=True)
     except Exception as exc:  # noqa: BLE001 - 对齐失败降级，不阻断派发
         log.warning(f"A2A sha authority: build failed seq={seq} agent={agent_name}: {exc}")
         from src.domains.runtime.engine.a2a_sha_authority import _metrics_sha_inc
@@ -601,6 +713,12 @@ def apply_a2a_sha_authority(repo_key: str, seq: int, agent_name: str,
         _metrics_sha_inc("apply", "no_info")
         return {}
     fields = {k: v for k, v in info.items() if k != "context"}
+    # Issue #5514：目标 base sha 快照 + 基线推进失配标记 / 对齐清空。
+    try:
+        _apply_base_snapshot(payload, _persisted, fields, seq=seq,
+                             agent_name=agent_name)
+    except Exception as exc:  # noqa: BLE001 - 快照失败降级，不阻断派发
+        log.warning(f"A2A base sha snapshot: seq={seq} agent={agent_name}: {exc}")
     from src.domains.runtime.engine.a2a_sha_authority import _metrics_sha_inc
     _metrics_sha_inc("apply", "aligned")
     new_context = str(info.get("context") or context)
@@ -614,6 +732,9 @@ def apply_a2a_sha_authority(repo_key: str, seq: int, agent_name: str,
         evt["_a2a_context"] = new_context
         # 把解析出的交付 sha 固定进任务 env，保证建树/交付环境用同一提交，
         # 消除「派发对齐后 head 又前进」的窗口（direct / worker 同源消费 _env_extra）。
+        ext = evt.get("_env_extra")
+        if not isinstance(ext, dict):
+            ext = {}
         if fields.get("delivery_sha"):
             ext = evt.get("_env_extra")
             if not isinstance(ext, dict):
@@ -628,6 +749,12 @@ def apply_a2a_sha_authority(repo_key: str, seq: int, agent_name: str,
                 fields.get("delivery_sha_source") or DELIVERY_SHA_SOURCE_API)
             if fields.get("delivery_ref"):
                 ext["GRAPE_REVIEW_HEAD_REF"] = fields["delivery_ref"]
+            evt["_env_extra"] = ext
+        # Issue #5514：目标 base sha 快照进任务 env，下游 non_ff/conflict 以它为准。
+        if fields.get("target_base_sha"):
+            ext.setdefault("GRAPE_TARGET_BASE_SHA", fields["target_base_sha"])
+            if fields.get("target_base_ref"):
+                ext.setdefault("GRAPE_TARGET_BASE_REF", fields["target_base_ref"])
             evt["_env_extra"] = ext
     if int(seq or 0) > 0:
         try:
@@ -653,6 +780,8 @@ def apply_a2a_sha_authority(repo_key: str, seq: int, agent_name: str,
     log.info(f"A2A sha authority: seq={seq} agent={agent_name} "
              f"context_sha={fields.get('context_sha') or '-'} "
              f"delivery_sha={fields.get('delivery_sha') or '-'} "
+             f"target_base_sha={fields.get('target_base_sha') or '-'} "
+             f"base_sha_mismatch={bool(fields.get('base_sha_mismatch'))} "
              f"rewritten={bool(fields.get('context_sha_original'))}")
     return fields
 

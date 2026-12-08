@@ -138,7 +138,14 @@
     "err_check_failed": "Check failed: {{msg}}",
     "space_label": "Owner space",
     "space_personal": "Personal account",
-    "space_hint": "Leave empty to create under your personal account; pick an organization/group to create inside it."
+    "space_hint": "Leave empty to create under your personal account; pick an organization/group to create inside it.",
+    "platform_loading": "Loading available platforms…",
+    "no_platform_unbound": "No platform available for creating repositories: you may not have bound a platform or configured credentials, or the platform does not support repository creation. Bind a platform or set a PAT and retry.",
+    "no_platform_cred": "Platform credentials have expired, so repositories cannot be created right now. Update the credentials and retry; if the platform itself does not support repository creation, it cannot be used here.",
+    "no_platform_failed": "Failed to load platform choices. Retry, or bind / update credentials and try again.",
+    "go_bind": "Bind / update credentials",
+    "retry": "Retry",
+    "err_no_platform": "No platform available for repository creation; bind a platform or configure credentials first"
   },
   "brand_sub": "Agentic DevOps",
   "repositories": "Repositories",

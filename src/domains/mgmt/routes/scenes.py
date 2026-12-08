@@ -496,6 +496,18 @@ def list_scenes(user: dict = Depends(get_current_user_or_api_key), repo: str = "
         scenes = get_scenes(repo_key=repo_key, limit=page_size, offset=_start, q=q, sort=sort, minimal=_minimal)
     else:
         scenes = get_scenes(repo_key=repo_key, q=q, sort=sort, minimal=_minimal)
+    # Issue #5486：非 minimal 列表为组织场景补 scene 级 ready/缺失技能（与预检同源）；
+    # 普通场景 ready 恒 True，响应仅新增字段。
+    if not _minimal:
+        from src.api.scene_precheck import scene_skill_readiness
+        _uid_ctx = user.get("id", "")
+        for s in scenes:
+            ready, missing_skills = True, []
+            if str(s.get("scene_type") or "") == "org":
+                _rd = scene_skill_readiness(s.get("nodes") or [], repo_key, _uid_ctx)
+                ready, missing_skills = bool(_rd.get("ready")), list(_rd.get("missing") or [])
+            s["ready"] = ready
+            s["missing_skills"] = missing_skills
     return {"scenes": scenes, "total": total}
 
 
@@ -571,6 +583,13 @@ def list_scenes_with_pipeline(user: dict = Depends(get_current_user_or_api_key),
         # 判定复用 scene_targets 的单一投影（evaluate 结果），不在此重复推导。
         cfg["nodes"] = _attach_node_scope_checks(
             cfg.get("nodes") or [], repo_key, s["id"], operator_id=_uid_ctx)
+        # Issue #5486：组织场景输出 scene 级 ready + 缺失技能清单（与建单预检同源判据），
+        # 供前端置灰不可选；普通场景 ready 恒 True，行为不变。
+        _ready, _missing_skills = True, []
+        if str(s.get("scene_type") or "") == "org":
+            from src.api.scene_precheck import scene_skill_readiness
+            _rd = scene_skill_readiness(cfg.get("nodes") or [], repo_key, _uid_ctx)
+            _ready, _missing_skills = bool(_rd.get("ready")), list(_rd.get("missing") or [])
         # Issue #501: 引擎在线探测已从本接口移出——N 场景 × M 节点的探测改为
         # 按需接口 GET /scenes/{scene_id}/engine-status（需求中心弹窗选中场景时才探测）。
         # 本接口不再返回 offline_nodes/sre_unbound/all_offline。
@@ -581,6 +600,8 @@ def list_scenes_with_pipeline(user: dict = Depends(get_current_user_or_api_key),
                        "created_by": s.get("created_by") or "",
                        "scene_type": s.get("scene_type") or "standard",
                        "pr_subscription_enabled": bool(s.get("pr_subscription_enabled", 0)),
+                       "ready": _ready,
+                       "missing_skills": _missing_skills,
                        "linked_repos": s.get("linked_repos") or [],
                        "is_pinned": int(s.get("is_pinned") or 0),
                        "pinned_at": s.get("pinned_at") or "",
@@ -839,8 +860,12 @@ def _scene_engine_status(scene_id: str, cfg_nodes: list, repo_key: str = "",
     此处 reachability 复用派发侧同一 `_health_ok` 健康判据，但未按角色能力标签、
     后端可认领态与 /tmp 水位过滤——是派发的必要非充分条件，可作健康互证，
     不等于派发候选全集。
+
+    Issue #5512：绑定声明非空但解析不到任何实例时显式记入 ``unbound_nodes``，
+    并计入 ``all_offline``——消除「engines=[] 却 all_offline=false」三态矛盾。
     """
     offline_nodes: list[str] = []
+    unbound_nodes: list[str] = []
     low_score_nodes: list[str] = []
     degraded_nodes: list[str] = []
     engines: list[dict] = []
@@ -852,6 +877,8 @@ def _scene_engine_status(scene_id: str, cfg_nodes: list, repo_key: str = "",
                                                selector_candidate_engines,
                                                node_agent_role as _nar,
                                                runtime_ids_by_engine_uids)
+        from src.domains.runtime.engine.binding_health import (
+            classify_binding, UNBOUND as _UNBOUND)
 
         def _node_runtime_ids(_ids, _uids) -> list:
             # Issue #5938：与 get_scene_engine_binding / 派发池统一——uids 为权威（D11 升格后
@@ -859,7 +886,10 @@ def _scene_engine_status(scene_id: str, cfg_nodes: list, repo_key: str = "",
             _out = []
             if _uids:
                 try:
-                    _resolved = [int(x) for x in (runtime_ids_by_engine_uids(list(_uids)) or []) if x]
+                    # Issue #5512：runtime_ids_by_engine_uids 对缺失 uid 以 0 占位；
+                    # 0 不是可用实例，必须剔除，否则会被当作「引擎不存在」而非「unbound」。
+                    _resolved = [int(x) for x in (runtime_ids_by_engine_uids(list(_uids)) or [])
+                                 if str(x).strip() and int(x) > 0]
                     if _resolved:
                         return _resolved
                 except Exception as _ue:
@@ -867,8 +897,8 @@ def _scene_engine_status(scene_id: str, cfg_nodes: list, repo_key: str = "",
             if _ids:
                 for _x in _ids:
                     _ci = _coerce_engine_id(_x)
-                    if _ci is not None:
-                        _out.append(_ci)
+                    if _ci is not None and int(_ci) > 0:
+                        _out.append(int(_ci))
                 return _out
             return _out
 
@@ -901,9 +931,23 @@ def _scene_engine_status(scene_id: str, cfg_nodes: list, repo_key: str = "",
             if not _eids and not _uids:
                 # Issue #3396：空绑定=广播模式（SRE 禁广播特例已删），不再置 sre_unbound
                 continue
+            # Issue #5512：声明数（uid 优先）与可解析实例数对比，显式 unbound。
+            # 声明与解析喂同一套去重口径（S3），再交 classify_binding 单一尺子（S4）：
+            # 仅「声明了但一个都解析不到」记入 unbound_nodes；partial（仍有在线实例）
+            # 与派发/巡检口径一致，不再被判为全灭。
+            _uids_clean = list(dict.fromkeys(
+                str(u).strip() for u in _uids if str(u or "").strip()))
+            if _uids_clean:
+                _declared_count = len(_uids_clean)
+            else:
+                _declared_count = len({
+                    _c for _c in (_coerce_engine_id(x) for x in _eids)
+                    if _c is not None and int(_c) > 0})
+            _resolved_ids = _node_runtime_ids(_eids, _uids_clean)
+            _resolved_count = len(set(int(x) for x in _resolved_ids))
             # Issue #3508：逐引擎结构化健康条目（单引擎异常隔离）
             _node_entries = []
-            for _rid in _node_runtime_ids(_eids, _uids):
+            for _rid in _resolved_ids:
                 try:
                     _entry = _engine_health_entry(_rid, str(_tag))
                 except Exception as _ee:
@@ -911,6 +955,10 @@ def _scene_engine_status(scene_id: str, cfg_nodes: list, repo_key: str = "",
                     continue
                 engines.append(_entry)
                 _node_entries.append(_entry)
+            if classify_binding(_declared_count, _resolved_count) == _UNBOUND:
+                # 绑定声明非空但一个实例都解析不到：显式暴露，不再静默 continue
+                # 导致 engines=[] 且 all_offline=false。
+                unbound_nodes.append(str(_tag))
             if not _node_entries:
                 continue
             # Issue #4506：健康数据缺失节点单列降级，不参与 offline/low_score 口径
@@ -943,10 +991,11 @@ def _scene_engine_status(scene_id: str, cfg_nodes: list, repo_key: str = "",
     except Exception as _te:
         log.warning(f"engine-status: dispatch thresholds read failed: {_te}")
     return {"offline_nodes": offline_nodes,
+            "unbound_nodes": unbound_nodes,
             "sre_unbound": sre_unbound,
             "selector_dead_nodes": selector_dead_nodes,
             "selector_offline_nodes": selector_offline_nodes,
-            "all_offline": bool(offline_nodes) or sre_unbound
+            "all_offline": bool(offline_nodes) or bool(unbound_nodes) or sre_unbound
                            or bool(selector_dead_nodes) or bool(selector_offline_nodes),
             "low_score_nodes": low_score_nodes,
 "degraded_nodes": degraded_nodes,
@@ -1038,7 +1087,8 @@ def get_scene_engine_status(scene_id: str, user: dict = Depends(get_current_user
 
     # Issue #3508：健康提示功能自身不允许裸 500——配置读取/状态计算任一异常
     # 都降级为 2xx + {degraded, error}，前端据此展示可读错误 + 重试入口。
-    _degraded = {"scene_id": scene_id, "offline_nodes": [], "low_score_nodes": [],
+    _degraded = {"scene_id": scene_id, "offline_nodes": [], "unbound_nodes": [],
+                 "low_score_nodes": [],
                  "degraded_nodes": [], "health_unavailable": True,
                  "engines": [], "sre_unbound": False, "all_offline": False,
                  "degraded": True, "error": "引擎健康状态查询失败，请稍后重试"}
@@ -1063,7 +1113,8 @@ def get_scene_engine_status(scene_id: str, user: dict = Depends(get_current_user
     # 返回误导性 sre_unbound 警告。回退（fallback=True 或解析出的 scene_id
     # 与请求不一致）时按「场景不存在」处理：不标记、不拦创建入口。
     if cfg.get("fallback") or (cfg.get("scene_id") and cfg.get("scene_id") != scene_id):
-        return {"scene_id": scene_id, "offline_nodes": [], "low_score_nodes": [],
+        return {"scene_id": scene_id, "offline_nodes": [], "unbound_nodes": [],
+                "low_score_nodes": [],
                 "degraded_nodes": [], "health_unavailable": False,
                 "engines": [], "sre_unbound": False, "all_offline": False}
     cfg_nodes = cfg.get("nodes") or []

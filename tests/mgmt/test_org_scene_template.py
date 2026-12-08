@@ -448,6 +448,43 @@ def test_ordinary_repo_scene_entry_is_unchanged():
     ) == {"is_org": False}
 
 
+def test_team_org_plain_scene_entry_survives_org_id_backfill():
+    """Issue #5485: ownership backfill must not turn a plain scene into an org scene."""
+    from src.api.org_context import validate_org_scene_entry
+    from src.api.pipeline_config import invalidate_scene_cache
+    from src.domains.mgmt import public as mgmt_public
+
+    org_id = _seed_org_scene()
+    _seed_managed_repo(NORMAL_REPO_KEY, org_id=org_id)
+    _seed_standard_scene(NORMAL_REPO_KEY)
+
+    # Simulate backfill_org_id_by_repo writing the team-org ownership onto the row.
+    stats = mgmt_public.backfill_org_id_by_repo({NORMAL_REPO_KEY: str(org_id)})
+    assert stats["devops_pipeline_scene"] >= 1
+    invalidate_scene_cache(NORMAL_SCENE_ID, NORMAL_REPO_KEY)
+
+    with db_lock:
+        c = db.cursor()
+        scene_type, scene_org_id = c.execute(
+            "SELECT scene_type, org_id FROM devops_pipeline_scene "
+            "WHERE scene_id=? AND repo_key=?",
+            (NORMAL_SCENE_ID, NORMAL_REPO_KEY),
+        ).fetchone()
+    assert scene_type == "standard"
+    assert str(scene_org_id) == str(org_id)
+
+    assert validate_org_scene_entry(
+        NORMAL_REPO_KEY, NORMAL_SCENE_ID, context_org_id=org_id
+    ) == {"is_org": False}
+
+    # Re-running the idempotent backfill keeps the same result (no type drift).
+    mgmt_public.backfill_org_id_by_repo({NORMAL_REPO_KEY: str(org_id)})
+    invalidate_scene_cache(NORMAL_SCENE_ID, NORMAL_REPO_KEY)
+    assert validate_org_scene_entry(
+        NORMAL_REPO_KEY, NORMAL_SCENE_ID, context_org_id=org_id
+    ) == {"is_org": False}
+
+
 def test_org_scene_metadata_lookup_failure_is_fail_closed(monkeypatch, caplog):
     from fastapi import HTTPException
 

@@ -29,6 +29,7 @@ from src.domains.insight.track.ddl import OBS_TRACK_DDL_LIST
 from src.domains.mgmt.schema_ddl import (
     _EVENT_ROUTE_CONFIG_DDL,
     _PATROL_FINDINGS_DDL,
+    _REPO_HOST_FAILURES_DDL,
     _SCHEMA_MIGRATIONS_DDL,
     _FEISHU_ONBOARD_TASK_DDL,
     _PIPELINE_INSTANCES_DDL,
@@ -14509,4 +14510,32 @@ register_migration(
     domains=("mgmt",),
     fn=_fn_create_org_repo_sync_table,
     post_check=_postcheck_org_repo_sync_table,
+)
+# ===== Issue #5472：未注册仓库托管失败诊断落库（202611280009）=====
+# 背景：内部要求未注册仓库托管失败也要可查询（阶段 + 原因码），但 upsert_host_status
+# 不得往 managed_repos 插诊断行（会污染 managed_repo_exists，短路 repair-host 自证放行）。
+# 因此新增独立失败表 repo_host_failures，按 repo_key 唯一 upsert；注册仓仍走
+# managed_repos.host_* 既有诊断列。取号前已 fetch origin/weekly-mys 并 grep 占用号，
+# 基线最大 202611280008，本号顺延（#3759）。
+def _fn_create_repo_host_failures() -> None:
+    with db_lock:
+        db.execute(_REPO_HOST_FAILURES_DDL)
+        db.commit()
+
+
+def _postcheck_repo_host_failures() -> None:
+    with db_lock:
+        c = db.cursor()
+        if not _table_present(c, "repo_host_failures"):
+            raise RuntimeError(
+                "202611280009 post_check 未收敛：repo_host_failures 缺表（不盖章，下次启动重试）")
+    log.info("202611280009 post_check 通过：repo_host_failures 在位")
+
+
+register_migration(
+    version="202611280009",
+    name="issue5472-repo-host-failures",
+    kind="safe",
+    fn=_fn_create_repo_host_failures,
+    post_check=_postcheck_repo_host_failures,
 )

@@ -1975,25 +1975,119 @@ def get_managed_repo_owner_row(repo_key: str) -> "dict | None":
             "host_status": row[6] or ""}
 
 
-def upsert_host_status(repo_key: str, status: str = "", step: str = "", error: str = ""):
-    """写入托管失败诊断（Issue #3427；复审修正：不再补插诊断行）。
+def upsert_host_failure(repo_key: str, status: str = "", step: str = "",
+                        error: str = "", provider: str = "") -> bool:
+    """未注册仓库的托管失败诊断落库（Issue #5472）。
 
-    失败出口（token 解析 / 权限 / 422 / webhook）统一调用本函数，避免
-    `set_host_status` 纯 UPDATE 对未注册仓库静默丢弃诊断。**但诊断绝不
-    INSERT 进 managed_repos 主表**——那会让 `managed_repo_exists` 由 False
-    变 True，短路 repair_host 未注册仓自证放行（Issue #671）、绕过
-    bind_repo_bot_token 的 404 守卫。未注册仓仅记结构化 warning（诊断
-    不落库，由日志排障），注册仓复用 `set_host_status` 同一 UPDATE。
+    独立于 managed_repos：只写 repo_host_failures 表，按 repo_key 幂等 upsert。
+    status 为空 = 清空该仓失败记录（托管已成功/进入注册链路）。
     """
+    from src.kernel.repo_key import parse_repo_key, to_repo_key
+    rk = to_repo_key(repo_key) or str(repo_key or "")
+    if not rk:
+        return False
+    if not (status or ""):
+        return clear_host_failure(rk) >= 0
+    _now = time.strftime("%Y-%m-%d %H:%M:%S")
+    _prov = provider or (parse_repo_key(rk)[0] if ":" in rk else "")
+    try:
+        with db_lock:
+            c = _mg_db.cursor()
+            cur = c.execute(
+                "UPDATE repo_host_failures SET provider=?, status=?, step=?, "
+                "error=?, updated_at=? WHERE repo_key=?",
+                (_prov, status or "", step or "", error or "", _now, rk))
+            if int(getattr(cur, "rowcount", 0) or 0) == 0:
+                try:
+                    from src.kernel.id_gen import uuid7_str
+                    c.execute(
+                        "INSERT INTO repo_host_failures "
+                        "(id, repo_key, provider, status, step, error, created_at, updated_at) "
+                        "VALUES (?,?,?,?,?,?,?,?)",
+                        (uuid7_str(), rk, _prov, status or "", step or "",
+                         error or "", _now, _now))
+                except Exception:
+                    # 并发插入撞 UNIQUE(repo_key) → retry UPDATE
+                    c.execute(
+                        "UPDATE repo_host_failures SET provider=?, status=?, step=?, "
+                        "error=?, updated_at=? WHERE repo_key=?",
+                        (_prov, status or "", step or "", error or "", _now, rk))
+            _mg_db.commit()
+        return True
+    except Exception as e:
+        try:
+            _mg_db.rollback()
+        except Exception:
+            pass
+        log.warning(f"upsert_host_failure failed repo={rk}: {e}")
+        return False
+
+
+def get_host_failure(repo_key: str) -> "dict | None":
+    """读取未注册仓库的托管失败诊断；无记录返回 None。"""
     from src.kernel.repo_key import to_repo_key
+    rk = to_repo_key(repo_key) or str(repo_key or "")
+    if not rk:
+        return None
+    try:
+        with db_lock:
+            c = _mg_db.cursor()
+            c.execute(
+                "SELECT repo_key, provider, status, step, error, updated_at "
+                "FROM repo_host_failures WHERE repo_key=?", (rk,))
+            row = c.fetchone()
+    except Exception as e:
+        log.warning(f"get_host_failure failed repo={rk}: {e}")
+        return None
+    if not row:
+        return None
+    return {"repo_key": row[0], "provider": row[1] or "", "status": row[2] or "",
+            "step": row[3] or "", "error": row[4] or "", "updated_at": row[5] or ""}
+
+
+def clear_host_failure(repo_key: str) -> int:
+    """删除未注册仓库失败记录（幂等）；返回删除行数（异常返回 -1）。"""
+    from src.kernel.repo_key import to_repo_key
+    rk = to_repo_key(repo_key) or str(repo_key or "")
+    if not rk:
+        return 0
+    try:
+        with db_lock:
+            c = _mg_db.cursor()
+            cur = c.execute("DELETE FROM repo_host_failures WHERE repo_key=?", (rk,))
+            _mg_db.commit()
+            return int(getattr(cur, "rowcount", 0) or 0)
+    except Exception as e:
+        try:
+            _mg_db.rollback()
+        except Exception:
+            pass
+        log.warning(f"clear_host_failure failed repo={rk}: {e}")
+        return -1
+
+
+def upsert_host_status(repo_key: str, status: str = "", step: str = "", error: str = ""):
+    """写入托管失败诊断（Issue #3427 / #5472）。
+
+    失败出口统一调用本函数。注册仓写 managed_repos.host_*（既有口径）；
+    未注册仓写独立 repo_host_failures 表（Issue #5472：失败必须可查询）。
+    **绝不把诊断 INSERT 进 managed_repos 主表**——那会让
+    `managed_repo_exists` 由 False 变 True，短路 repair_host 未注册仓自证放行
+    （Issue #671）、绕过 bind_repo_bot_token 的 404 守卫。
+    status 为空表示对应失败已解除：注册仓清 managed 诊断，同时清失败表记录。
+    """
+    from src.kernel.repo_key import parse_repo_key, to_repo_key
     rk = to_repo_key(repo_key) or ""
     _status = status or ""
     if managed_repo_exists(rk):
         set_host_status(rk, _status, step, error)
+        if not _status:
+            clear_host_failure(rk)
     elif _status:
-        log.warning(f"upsert_host_status: unregistered repo, drop diagnostic "
-                    f"repo={rk} status={_status} step={step or ''} "
-                    f"error={error or ''}")
+        upsert_host_failure(rk, _status, step, error,
+                            provider=(parse_repo_key(rk)[0] if rk else ""))
+    else:
+        clear_host_failure(rk)
 
 
 def get_host_status(repo_key: str) -> str:

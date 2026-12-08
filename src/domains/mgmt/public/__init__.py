@@ -5151,6 +5151,9 @@ def backfill_org_id_by_repo(mapping: dict) -> dict[str, int]:
 
     替代原来的 `UPDATE <表> SET org_id=(SELECT ... FROM managed_repos ...) WHERE repo_key IN (...)`
     跨域关联子查询：映射由本域取，回填落在各自 owner 库。
+
+    Issue #5485：只写 `org_id` 归属列，**不得触碰 scene_type 等类型列**。组织场景
+    的类型判定由 `scene_type='org'`/模板来源决定，回填不能把普通场景升级为组织场景。
     """
     out: dict[str, int] = {}
     if not mapping:
@@ -5628,7 +5631,9 @@ def api_token_list(user_id) -> list[tuple]:
 
 #: 以 repo_key 为索引的 mgmt 表（固定白名单，不接受调用方传表名）
 REPO_KEY_TABLES = ("event_route_config", "agent_shared_knowledge",
-                   "devops_pipeline_scene", "pipeline_instances")
+                   "devops_pipeline_scene", "pipeline_instances",
+                   # Issue #5472：未注册仓托管失败诊断随仓库级联清理，避免残留。
+                   "repo_host_failures")
 
 
 def _mg_existing_tables(c) -> set:
@@ -5794,6 +5799,58 @@ def purge_repo_rows(keys, dry_run: bool = False) -> dict[str, int]:
             cur = c.execute(f"DELETE FROM {tbl} WHERE repo_key IN ({ph})", _keys)
             stats[tbl] = int(getattr(cur, "rowcount", 0) or 0)
     return stats
+
+
+def _mgmt_purge_cred_types() -> tuple:
+    """凭据清理口径的单一来源（域根常量，避免跨域依赖 repo_manager 私有符号）。"""
+    from src.domains.mgmt import REPO_CRED_TYPES_ALL
+    return tuple(REPO_CRED_TYPES_ALL)
+
+
+def purge_repo_credentials(keys, dry_run: bool = False) -> dict[str, int]:
+    """删除/统计仓库级凭据行（Issue #5472：解除托管必须清 bot/webhook/workflows_write）。
+
+    表归 insight 域，删除走该域 public 原语；本函数只是 mgmt/kernel 级联清理
+    的统一调用口，避免 kernel 直连 insight（架构 R1）。``dry_run`` 只统计非空行，
+    **不解密令牌**（避免只读审计触发解密）；返回统计 dict。
+    """
+    _keys = [str(k) for k in (keys or []) if k]
+    if not _keys:
+        return {}
+    try:
+        from src.domains.insight import public as _insight_public
+    except Exception as e:
+        log.warning(f"purge_repo_credentials: insight public unavailable: {e}")
+        return {}
+    # 与 invalidate_repo_bot_credentials 共用同一凭据口径/删除实现，避免双份逻辑。
+    _cred_types = _mgmt_purge_cred_types()
+    if not _cred_types:
+        return {}
+    count = 0
+    for rk in _keys:
+        if dry_run:
+            for cred_type in _cred_types:
+                try:
+                    if _insight_public.repo_credential_value(rk, cred_type):
+                        count += 1
+                except Exception as e:
+                    log.warning(f"purge_repo_credentials: {cred_type} failed repo={rk}: {e}")
+            continue
+        # 仅非 dry-run 且确要撤销时才解密明文令牌；dry-run 只做存在性统计。
+        _bot_token = ""
+        try:
+            _bot_token = repo_credential_value(rk, "bot") or ""
+        except Exception:
+            _bot_token = ""
+        try:
+            from src.domains.mgmt.user.repo_manager import (
+                purge_repo_credential_types as _purge_cred_types,
+            )
+            _res = _purge_cred_types(rk, _cred_types, token=_bot_token)
+            count += sum(int(v or 0) for v in (_res.get("deleted") or {}).values())
+        except Exception as e:
+            log.warning(f"purge_repo_credentials: purge failed repo={rk}: {e}")
+    return {"grape_t_repo_credentials": count} if (count or not dry_run) else {}
 
 
 # ---------- 渠道租约续用（bot_lease 的 acquire/续期/批量视角；表归 mgmt） ----------
@@ -7104,6 +7161,21 @@ def get_host_detail(repo_key: str) -> Any:
     from src.domains.mgmt.user.db import get_host_detail as _impl
 
     return _impl(repo_key)
+
+
+def get_host_failure(repo_key: str) -> Any:
+    """未注册仓库的托管失败诊断（Issue #5472；None=无记录）。"""
+    from src.domains.mgmt.user.db import get_host_failure as _impl
+
+    return _impl(repo_key)
+
+
+def upsert_host_failure(repo_key: str, status: str = "", step: str = "",
+                        error: str = "", provider: str = "") -> bool:
+    """写未注册仓库托管失败诊断（Issue #5472）。"""
+    from src.domains.mgmt.user.db import upsert_host_failure as _impl
+
+    return _impl(repo_key, status, step, error, provider)
 
 
 def set_host_status(repo_key: str, status: str = '', step: str = '', error: str = '') -> Any:

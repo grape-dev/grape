@@ -53,7 +53,7 @@ class TestTierResolution:
 
     def test_custom_skill_inherits_agent_type_coding(self):
         tier, src = tp.resolve_tier(
-            {"skill": "coding-mattpocock", "agent_type": "coding"}, cfg={}, env={})
+            {"skill": "atomic-pr-coding", "agent_type": "coding"}, cfg={}, env={})
         assert tier == "max"
         assert src == "agent:coding"
 

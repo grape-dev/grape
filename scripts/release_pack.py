@@ -540,15 +540,32 @@ def pack_database(ts):
     _, vfile = _export_domain(cfg, out, ts, SEED_TABLES, meta_seed=True, views_out=views_out)
     return [out] + ([vfile] if vfile else [])
 
-def pack_skills(ts):
-    """skills: 从独立仓库 grape-dev/grape-skills 读取全量（skills + scenes）"""
-    out = os.path.join(OUT_DIR, f"staging/skills/grape-skills-{ts}.tar.gz")
-    os.makedirs(os.path.dirname(out), exist_ok=True)
+# Issue #5486：随本仓库提交、由 sync_skills.sh 保留而不由 grape-skills 下发的技能目录。
+# release_pack 此前只打包 grape-skills 的 skills/，org 三包（组织场景引用）未进入发布产物，
+# 部署实例技能目录停在旧快照 → 组织场景建单被预检拦截。必须随 skills 子包一起下发。
+LOCAL_SKILL_DIRS = ("org",)
+
+
+def _local_skill_items():
+    """仓库内保留的技能目录（如 .grape/skills/org）→ skills 子包内路径。"""
+    items = []
+    skills_root = os.path.join(ROOT, ".grape", "skills")
+    for group in LOCAL_SKILL_DIRS:
+        gdir = os.path.join(skills_root, group)
+        if not os.path.isdir(gdir):
+            continue
+        for item in sorted(os.listdir(gdir)):
+            s = os.path.join(gdir, item)
+            if not os.path.isdir(s):
+                continue
+            items.append((s, os.path.join(".grape", "skills", group, item)))
+    return items
+
+
+def _skill_pack_items():
+    """skills 子包收集清单：grape-skills 全量 + 仓库本地保留技能（org）。"""
     skills_dir = os.path.join(SKILLS_REPO, "skills")
     scenes_dir = os.path.join(SKILLS_REPO, "scenes")
-    if not os.path.isdir(skills_dir):
-        print(f"[WARN] skills 目录不存在 ({SKILLS_REPO}/skills)，跳过")
-        return None
     # Issue #699 Phase 0: skills → .grape/skills/, scenes → configs/scenes/
     items = []
     if os.path.isdir(skills_dir):
@@ -556,6 +573,8 @@ def pack_skills(ts):
             s = os.path.join(skills_dir, item)
             a = os.path.join(".grape", "skills", item)
             items.append((s, a))
+    else:
+        print(f"[WARN] skills 目录不存在 ({SKILLS_REPO}/skills)，仍打包仓库本地技能")
     if os.path.isdir(scenes_dir):
         for item in os.listdir(scenes_dir):
             s = os.path.join(scenes_dir, item)
@@ -563,6 +582,18 @@ def pack_skills(ts):
             items.append((s, a))
     else:
         print(f"[WARN] scenes 目录不存在 ({SKILLS_REPO}/scenes)，仅打包 skills")
+    items.extend(_local_skill_items())
+    return items
+
+
+def pack_skills(ts):
+    """skills: 从独立仓库 grape-dev/grape-skills 读取全量（skills + scenes）+ 本地保留技能。"""
+    out = os.path.join(OUT_DIR, f"staging/skills/grape-skills-{ts}.tar.gz")
+    os.makedirs(os.path.dirname(out), exist_ok=True)
+    items = _skill_pack_items()
+    if not items:
+        print(f"[WARN] 无任何技能可打包（{SKILLS_REPO}/skills 与本地技能目录均缺失）")
+        return None
     make_subtar_gz(items, out)
     return out
 
