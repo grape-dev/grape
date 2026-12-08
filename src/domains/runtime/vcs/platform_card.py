@@ -1168,6 +1168,26 @@ def list_vcs_platforms() -> list[str]:
     return sorted(_CACHE.keys())
 
 
+def platform_gates_workflow_write(provider: str) -> bool:
+    """Issue #6174：该平台是否按凭据 scope 门禁 workflow 文件写（卡驱动，唯一判定）。
+
+    取值自平台卡 ``workflows_write``（D105-18 既有位，语义即「平台默认是否允许写
+    `.github/workflows`」）：``False`` = 平台默认不具备（凭据必须显式声明/探测到 scope
+    才能推送），``True`` = 平台无此门禁（GitCode/Gitee 等实测无 workflow scope 概念）。
+
+    消费侧（换券回执 / 推送预检 / 平台名不再出现在判定条件里）只读本函数，
+    **禁止**再写 ``provider == "<平台名>"`` 或平台名集合。无卡/读卡异常 → ``False``
+    （不误报阻断：Issue #4301 实测 89 个 gitcode/gitee 仓会因误判门禁被错误阻断）。
+    """
+    try:
+        card = get_platform_card(provider)
+    except Exception:  # noqa: BLE001 - 取卡通道故障不改变门禁判定（不误报）
+        return False
+    if card is None:
+        return False
+    return not bool(card.workflows_write)
+
+
 def display_name_for_repo_key(repo_key: str) -> str:
     """S76/D51：平台展示名按 repo_key 前缀取卡 name（无卡回退存量二分
     默认——裸键=gitcode）。替代 chat/IM 展示层的 "GitHub"/"GitCode" 字面

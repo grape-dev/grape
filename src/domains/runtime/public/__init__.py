@@ -8982,6 +8982,15 @@ def list_vcs_platforms() -> list[str]:
     return _impl()
 
 
+def platform_gates_workflow_write(provider: str) -> bool:
+    """Issue #6174：该平台是否按凭据 scope 门禁 workflow 文件写（读平台卡 workflows_write）。"""
+    from src.domains.runtime.vcs.platform_card import (
+        platform_gates_workflow_write as _impl,
+    )
+
+    return _impl(provider)
+
+
 def invalidate_platform_card_cache() -> None:
     """主动失效平台卡内存缓存（表配置写入后调用）。"""
     from src.domains.runtime.vcs.platform_card import invalidate_platform_card_cache as _impl
