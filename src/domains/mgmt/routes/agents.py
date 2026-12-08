@@ -222,6 +222,7 @@ def list_agent_types():
 
 @router.get("/{name}/{owner}/{repo}", operation_id="agents_detail", summary="Get agent config", description="Returns the agent session config (runtime/skill/engine bindings) for name/owner/repo. metrics.total_events is the sum of the five whitelisted statuses (pending/completed/running/failed/cancelled, unknown statuses excluded); the unbounded raw count is returned separately as metrics.total_events_raw.")
 def get_agent_detail(name: str, owner: str, repo: str, issue_number: str = "",
+                     seq: int = Query(0, ge=0, description="目标事件序号，命中时返回 highlight_seq 并定位所在页"),
                      keyword: str = Query("", description="事件关键词搜索（seq/issue_id/event_type/title/summary/actor）"),
                      page: int = Query(1, ge=1, description="页码，从 1 开始"),
                      page_size: int = Query(10, ge=1, le=100, description="每页条数"),
@@ -253,6 +254,10 @@ def get_agent_detail(name: str, owner: str, repo: str, issue_number: str = "",
         _inum = str(issue_number).strip().lstrip("#")
         if _inum:
             highlight_issue_id = f"#{_inum}"
+
+    # Issue #5394：可选 seq 精确定位到「用户点的那一条」事件。目标事件不在
+    # 当前页时按 seq 倒序计算出所在页（与 events_search 的过滤口径一致）。
+    highlight_seq = int(seq or 0)
 
     from src.kernel.session_manager import db, db_lock
     session_data = {}
@@ -286,6 +291,24 @@ def get_agent_detail(name: str, owner: str, repo: str, issue_number: str = "",
         _gs_svc_pre = _gs_pre("runtime")
     except Exception as _ge_pre:  # noqa: BLE001
         log.debug(f"agents: gsb runtime service unavailable: {_ge_pre}")
+    # Issue #5394：seq→目标页必须与事件详情行同源（runtime 权威 events）。
+    # GSB 可用时由 runtime 服务按同一过滤口径算页；仅 GSB 不可用才回落本地。
+    if highlight_seq > 0:
+        _target_page = None
+        _page_resolved = False
+        if _gs_svc_pre is not None:
+            try:
+                _target_page = _gs_svc_pre.event_seq_page(
+                    _repo_keys, name, highlight_seq, keyword=keyword, page_size=page_size)
+                _page_resolved = True
+            except Exception as _ge_pre:  # noqa: BLE001
+                log.debug(f"agents: provider event_seq_page failed, fallback: {_ge_pre}")
+        if not _page_resolved:
+            _target_page = _rt_agents.event_seq_page(
+                _repo_keys, name, highlight_seq, keyword=keyword, page_size=page_size)
+        if _target_page:
+            page = _target_page
+
     if _gs_svc_pre is not None:
         try:
             _gs_row_pre = _gs_svc_pre.get_agent_session_row(_repo_keys, name, _token_col_pre)
@@ -567,6 +590,7 @@ def get_agent_detail(name: str, owner: str, repo: str, issue_number: str = "",
         "events_page": page,
         "events_page_size": page_size,
         "highlight_issue_id": highlight_issue_id,
+        "highlight_seq": highlight_seq,
         "im": {
             "im_app_id": _vod_app_id,
             "connected": vod_bot_connected,

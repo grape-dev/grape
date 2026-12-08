@@ -56,6 +56,15 @@ class RuntimeService(ABC):
         """事件历史搜索 → {"total": int, "rows": list}。"""
 
     @abstractmethod
+    def event_seq_page(self, repo_keys: list, agent_type: str, seq: int,
+                       keyword: str = "", page_size: int = 10) -> "int | None":
+        """目标事件在事件历史（seq 倒序）中的页码；不在过滤结果内返回 None。
+
+        与 search_events 使用同一 repo_key/agent_type/keyword 过滤口径，供 Mgmt
+        详情按 seq 深链定位时算页（Issue #5394）。目标页必须与事件详情行同源。
+        """
+
+    @abstractmethod
     def get_credential_health_rows(self) -> list:
         """全部未吊销凭据的 (name, status, last_seen_at)（DevStage 环境列表用）。"""
 

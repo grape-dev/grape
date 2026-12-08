@@ -1715,6 +1715,11 @@ def _create_failed_task(repo_key, seq, agent_type, backend, skill_name,
         issue_id = evt.get("issue_id", "") or evt.get("payload", {}).get("issue_number", "") or ""
 
     # 构建 prompt（重派复用）
+    # Issue #5276：失败快照 prompt 落库后会被 direct_executor 的复派路径直接复用
+    # （`_reused_prompt` 命中即跳过重建），故必须在构建前同样按 repo_key 探测真实
+    # QA 门禁脚本，与 `_enqueue_pipeline_task` / direct_executor 重建路径同序，
+    # 否则重派/接管会绕过存在性校验、以 fallback 的错误脚本下发。
+    _inject_qa_gate_script_probe(evt, repo_key, agent_type)
     prompt = ""
     try:
         from src.kernel.prompt_builder import build_devops_agent_prompt
@@ -1755,6 +1760,7 @@ def _create_failed_task(repo_key, seq, agent_type, backend, skill_name,
         if repo_key:
             env_extra.setdefault("REPO_KEY", repo_key)
         _inject_issue_pr_env(env_extra, evt, repo_key, agent_type)
+        _inject_task_python_env(env_extra, agent_type)
         # Issue #4087：事件携带 REPO_FULL_NAME 时来源为 invoked（build_task_env 默认
         # 只有 repo_key → fallback），让任务终态的身份来源可审计。
         _repository = evt.get("repository", "") or ""
@@ -1777,6 +1783,7 @@ def _create_failed_task(repo_key, seq, agent_type, backend, skill_name,
             if _resolved_account:
                 env_extra["ACCOUNT"] = _resolved_account
             _inject_issue_pr_env(env_extra, evt, repo_key, agent_type)
+            _inject_task_python_env(env_extra, agent_type)
         except Exception as _min_e:  # noqa: BLE001 - 降级再失败只丢扩展项
             log.warning(f"create_failed_task: degraded env snapshot failed seq={seq}: {_min_e}")
 
@@ -2685,6 +2692,59 @@ def _inject_issue_pr_env(env_extra: dict, evt: dict, repo_key: str,
         log.warning(f"Pipeline env: {_event_type or 'pr'} PR number parse failed "
                     f"(issue=#{_issue_num or '-'}, title={evt.get('title', '') or '-'})")
         env_extra["PR_NUMBER_PARSE_FAILED"] = "1"
+
+
+def _inject_qa_gate_script_probe(evt: dict, repo_key: str, agent_type: str) -> None:
+    """派发前按 repo_key 探测 QA 门禁脚本存在性（Issue #5276）。
+
+    仅对 qa 复核 PR 任务生效（与 prompt_builder 的被审 PR head 锚点/``_INSPECTOR_AGENTS``
+    对齐）：探测目标 ref（优先被审 PR head sha，缺失回退默认分支）上实际存在的
+    ``scripts/check-all.sh`` / ``scripts/run-checks.sh``，结果写入
+    ``evt["_qa_gate_scripts_existing"]`` 供 prompt 解析真实门禁命令。探测失败
+    降级为空清单，prompt 侧回退到已知真实脚本并附可探测说明，绝不阻断派发。
+    """
+    if agent_type != "qa" or not repo_key:
+        return
+    if "_qa_gate_scripts_existing" in evt:
+        return
+    from src.kernel.prompt_builder import _pr_number_from_event
+    if not _pr_number_from_event(evt):
+        return
+    try:
+        from src.domains.runtime.vcs.repo_scripts import probe_qa_gate_scripts
+        _ref = resolve_pr_head_sha(evt) or ""
+        evt["_qa_gate_scripts_existing"] = probe_qa_gate_scripts(repo_key, ref=_ref)
+    except Exception as e:  # noqa: BLE001 - 探测失败降级，不阻断派发
+        log.warning(f"QA gate script probe failed (repo={repo_key}): {e}")
+# Issue #5317：QA 任务模板复跑门禁统一入口为 `scripts/check-all.sh`；该脚本按
+# `GRAPE_PYTHON` → 部署 venv → 仓内 `.venv` → `$HOME/grape/.venv` → `python3`
+# 挑选可 `import fastapi` 的解释器。部署默认 python3 为 3.9，缺依赖时会把环境问题
+# 误判成代码回归，故派发 qa 任务时显式注入部署 venv 解释器路径。
+DEFAULT_TASK_PYTHON = "/opt/grape/.venv/bin/python"
+
+
+def _resolve_task_python() -> str:
+    """qa 任务门禁解释器：`GRAPE_TASK_PYTHON` → `GRAPE_PYTHON` → 部署默认 venv。"""
+    for _key in ("GRAPE_TASK_PYTHON", "GRAPE_PYTHON"):
+        _val = (os.environ.get(_key) or "").strip()
+        if _val:
+            return _val
+    return DEFAULT_TASK_PYTHON
+
+
+def _inject_task_python_env(env_extra: dict, agent_type: str = "") -> None:
+    """向 qa 任务 env 注入 GRAPE_PYTHON（Issue #5317，不覆盖显式值）。
+
+    仅 qa 任务需要按模板复跑门禁，避免影响其它 agent 的 env 契约；调用方已注入
+    GRAPE_PYTHON（场景 custom_fields / 事件 _env_extra）时保持原值。
+    """
+    if str(agent_type or "").strip().lower() != "qa":
+        return
+    if (env_extra.get("GRAPE_PYTHON") or "").strip():
+        return
+    _py = _resolve_task_python()
+    if _py:
+        env_extra["GRAPE_PYTHON"] = _py
 
 
 def _pr_num_for_evt(evt: dict) -> str:
@@ -3782,35 +3842,65 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
         _bot_usernames_early = get_all_bot_usernames()
     _is_bot_actor = actor in _bot_usernames_early if actor else False
 
+    # Issue #5304：PR merged 事件自动回写关联需求单状态（消除人工 confirm-done 依赖）。
+    # 放在路由前且不改 stage，保留 QA→SRE 派发链路；幂等（条件 UPDATE 只命中
+    # active/processing），有在跑任务节点时 noop，避免把在途单提前收口。
+    if event_type == "pull_request_merged" and _pre_issue_id \
+            and is_actionable_issue_number(str(_pre_issue_id).lstrip("#")):
+        try:
+            _wb_pr = _extract_pr_number(evt, evt.get("payload", {}) or {}, event_type)[0]
+            from src.domains.runtime.issues_center import writeback_issue_on_pr_merged
+            _wb = writeback_issue_on_pr_merged(
+                repo_key, _pre_issue_id, _wb_pr,
+                source="pull_request_merged")
+            log.info(f"Pipeline: PR merged writeback repo={repo_key} "
+                     f"issue={_pre_issue_id} pr={_wb_pr or '?'} -> {_wb}")
+        except Exception as _wb_e:
+            log.warning(f"Pipeline: PR merged writeback failed "
+                        f"repo={repo_key} issue={_pre_issue_id}: {_wb_e}")
+
     # Issue #4170：交付终态（承载 PR 已 merged + Issue 仓库态 closed）后 issue_comment
     # 仅记录、不派发——在派发入口单点短路（早于 2.0b 的等待态恢复，避免复位审核点）。
     # 事件仍写 events(status='skipped')/event_skipped，审计可查；非终态行为不变。
     if event_type == "issue_comment" and _pre_issue_id \
             and is_actionable_issue_number(_pre_issue_id.lstrip("#")):
         try:
-            from src.api.issues_center import is_issue_delivery_terminal
+            from src.domains.runtime.issues_center import is_issue_delivery_terminal
             if is_issue_delivery_terminal(repo_key, _pre_issue_id):
-                _ts_payload = evt.get("payload", {}) or {}
-                _ts_cid = ""
+                # Issue #5304 复审：cancelled/failed 单的用户追补消息应由下方
+                # 「待补投守卫」落库、resume 时补投；不能被交付终态守卫先短路，
+                # 否则「已合 PR + 仓库 closed」的终态单评论永不进入补投队列。
+                _td_status = ""
                 try:
-                    from src.kernel.repo_key import parse_repo_key
-                    from src.kernel.outbound_ledger import extract_event_content_id
-                    _ts_cid = extract_event_content_id(parse_repo_key(repo_key)[0], _ts_payload)
-                except Exception as _ts_ce:
-                    log.warning(f"Pipeline: terminal guard comment id resolve failed: {_ts_ce}")
-                from src.api.event_store import append_terminal_suppressed_event
-                _ts_seq = append_terminal_suppressed_event(
-                    repo_key, event_type=event_type,
-                    title=evt.get("title", "") or event_type,
-                    issue_id=_pre_issue_id, source=source, actor=actor,
-                    summary=f"@{actor} 评论了 Issue {_pre_issue_id}（交付终态，仅记录不派发）",
-                    payload=_ts_payload, entity_type="issue", comment_id=_ts_cid)
-                result["seq"] = _ts_seq if _ts_seq > 0 else 0
-                result["skipped"] = "terminal_delivery_suppressed"
-                log.info(f"Pipeline: issue_comment terminal suppressed — repo={repo_key}, "
-                         f"issue={_pre_issue_id}, comment={_ts_cid or '?'}, seq={result['seq']} "
-                         f"(recorded only, no dispatch / no stage reset)")
-                return result
+                    from src.api.session_store import get_issue_status
+                    _td_status = str(get_issue_status(repo_key, _pre_issue_id) or "")
+                except Exception:
+                    _td_status = ""
+                if _td_status in ("cancelled", "failed"):
+                    log.info(f"Pipeline: #4170 terminal guard skips {_td_status} "
+                             f"issue={_pre_issue_id} (fall through to pending replay)")
+                else:
+                    _ts_payload = evt.get("payload", {}) or {}
+                    _ts_cid = ""
+                    try:
+                        from src.kernel.repo_key import parse_repo_key
+                        from src.kernel.outbound_ledger import extract_event_content_id
+                        _ts_cid = extract_event_content_id(parse_repo_key(repo_key)[0], _ts_payload)
+                    except Exception as _ts_ce:
+                        log.warning(f"Pipeline: terminal guard comment id resolve failed: {_ts_ce}")
+                    from src.api.event_store import append_terminal_suppressed_event
+                    _ts_seq = append_terminal_suppressed_event(
+                        repo_key, event_type=event_type,
+                        title=evt.get("title", "") or event_type,
+                        issue_id=_pre_issue_id, source=source, actor=actor,
+                        summary=f"@{actor} 评论了 Issue {_pre_issue_id}（交付终态，仅记录不派发）",
+                        payload=_ts_payload, entity_type="issue", comment_id=_ts_cid)
+                    result["seq"] = _ts_seq if _ts_seq > 0 else 0
+                    result["skipped"] = "terminal_delivery_suppressed"
+                    log.info(f"Pipeline: issue_comment terminal suppressed — repo={repo_key}, "
+                             f"issue={_pre_issue_id}, comment={_ts_cid or '?'}, seq={result['seq']} "
+                             f"(recorded only, no dispatch / no stage reset)")
+                    return result
         except Exception as _ts_e:
             log.warning(f"Pipeline: terminal delivery guard failed (allow-through): {_ts_e}")
 
@@ -3944,6 +4034,48 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
                     log.warning(f"Pipeline: issue_comment resume failed: {_re}")
         except Exception as e:
             log.warning(f"Pipeline: developer command / resume check failed: {e}")
+
+    # Issue #5304：cancelled/failed 终态单的用户评论不丢弃，落「待补投」事件，
+    # resume 时按 seq 去重补投（新单派发正常，故障面仅限终态单追补）。
+    # 放在开发者指令之后：/resume 等指令仍即时生效，普通追补消息才入待补投队列。
+    if event_type == "issue_comment" and _pre_issue_id and not _is_bot_actor \
+            and is_actionable_issue_number(str(_pre_issue_id).lstrip("#")):
+        try:
+            from src.api.session_store import get_issue_status
+            _tc_status = str(get_issue_status(repo_key, _pre_issue_id) or "")
+            if _tc_status in ("cancelled", "failed"):
+                _tc_payload = evt.get("payload", {}) or {}
+                _tc_cid = ""
+                try:
+                    from src.kernel.repo_key import parse_repo_key
+                    from src.kernel.outbound_ledger import extract_event_content_id
+                    _tc_cid = extract_event_content_id(parse_repo_key(repo_key)[0], _tc_payload)
+                except Exception as _tc_ce:
+                    log.warning(f"Pipeline: terminal pending comment id resolve failed: {_tc_ce}")
+                from src.api.event_store import append_terminal_suppressed_event
+                _tc_seq = append_terminal_suppressed_event(
+                    repo_key, event_type=event_type,
+                    title=evt.get("title", "") or event_type,
+                    issue_id=_pre_issue_id, source=source, actor=actor,
+                    summary=f"@{actor} 评论了终态 Issue {_pre_issue_id}（待 resume 补投）",
+                    payload=_tc_payload, entity_type="issue", comment_id=_tc_cid,
+                    reason="issue_terminal_pending")
+                if _tc_seq == 0:
+                    # Issue #5304 复审：events 行写入失败（仅落 event_skipped 审计）时
+                    # 不得假装已入待补投队列（seq=0 却报 issue_terminal_pending = 静默
+                    # 丢弃边角）。显式告警后放行后续处理，避免把失败伪装成「已排队」。
+                    log.warning(f"Pipeline: issue_comment pending replay INSERT failed "
+                                f"repo={repo_key} issue={_pre_issue_id} status={_tc_status} "
+                                f"comment={_tc_cid or '?'} (event_skipped audit only, "
+                                f"allow-through)")
+                else:
+                    result["seq"] = _tc_seq if _tc_seq > 0 else abs(_tc_seq)
+                    result["skipped"] = "issue_terminal_pending"
+                    log.info(f"Pipeline: issue_comment pending replay recorded repo={repo_key} "
+                             f"issue={_pre_issue_id} status={_tc_status} seq={result['seq']}")
+                    return result
+        except Exception as _tc_e:
+            log.warning(f"Pipeline: issue terminal pending guard failed (allow-through): {_tc_e}")
 
     # 2.0 自循环检测（R20.6.1/R18.6.8: 统一走 handler.is_self_loop_actor()）
     # 路径 A（bot token）：actor in bot_usernames → skip
@@ -7156,6 +7288,8 @@ def _enqueue_pipeline_task(repo_key, seq, agent_type, backend, skill_name, evt,
 
 
     # 4) 构建 prompt（含技能占位符化，见 skill-delivery-remote.md）
+    # Issue #5276：QA 门禁命令按 repo_key 探测真实脚本后再拼 prompt（存在性校验）。
+    _inject_qa_gate_script_probe(evt, repo_key, agent_type)
     try:
         evt["repo_key"] = repo_key
         evt["issue_id"] = issue_id
@@ -7262,6 +7396,7 @@ def _enqueue_pipeline_task(repo_key, seq, agent_type, backend, skill_name, evt,
     # issue-runbook Step 4 机器人接管 assignee 拿不到值）；源/兜底见 _inject_bot_agent_env。
     _inject_bot_agent_env(env_extra, repo_key, agent_type)
     _inject_issue_pr_env(env_extra, evt, repo_key, agent_type)
+    _inject_task_python_env(env_extra, agent_type)
 
     # 方案 D 防御：有关联 Issue 时，Issue 级会话指针不得指向其他 Issue 的 workdir（防 cwd/session 错位回归）
     try:
@@ -7650,6 +7785,7 @@ def build_task_env(repo_key: str, agent_type: str, issue_id: str, runtime_id: in
     _pn = str(pr_number or "").lstrip("#")
     if _pn.isdigit():
         env["PR_NUMBER"] = _pn
+    _inject_task_python_env(env, agent_type)
     return env
 
 
@@ -9871,6 +10007,15 @@ def _post_issue_comment_ledgered(repository: str, issue_num, comment: str, bot_t
         raise RuntimeError(f"post issue comment failed: {_resp}")
     # 循环内要么 return 成功，要么 raise；此行为防御性兜底（不可达）。
     raise RuntimeError(f"post issue comment failed: {_last_resp}")
+
+
+def post_issue_comment_ledgered(repository: str, issue_num, comment: str, bot_token: str,
+                                repo_key: str = "", origin_task: str = "") -> bool:
+    """卡驱动发 Issue 评论 + 记账的**公开**入口（供其他域复用，避免直取私有名）。"""
+    return _post_issue_comment_ledgered(
+        repository, issue_num, comment, bot_token,
+        repo_key=repo_key, origin_task=origin_task)
+
 
 def _list_issue_comments_card(repo_key: str, repository: str, issue_num, bot_token: str) -> list:
     """卡驱动拉取 Issue 评论列表（D29/S49）。失败抛异常，返回 list。

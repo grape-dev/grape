@@ -3434,6 +3434,17 @@ def _requeue_no_progress(task_id, started_at, diagnostic, exec_mode: str = "") -
         _snapshot = _peek_requeue_row(task_id, started_at)
         if not _snapshot:
             return False
+        # Issue #5273：回炉闸门（CAS 复核：仍是同一 running 执行代次）先于终止——回炉被
+        # 跳过时不得 abort active 接管 / bump generation / 广播 terminated。确认后终止旧实例，
+        # 仍必须早于 #5161 工作区预检/回炉事务（保持「终止 → 重建 → 回炉」顺序），
+        # 否则重建期间旧实例仍持权可写。异常不阻断重派主路径。
+        _gate = _peek_requeue_row(task_id, started_at)
+        if not _gate:
+            return False
+        from src.domains.runtime.engine.takeover import terminate_for_requeue_safe
+        terminate_for_requeue_safe(task_id, reason="no_progress_requeue",
+                                   actor="scheduler/no_progress",
+                                   expected_started_at=started_at)
         (_p_evt_seq, _p_errors, _p_rt_id, _p_pool_tag, _p_pool_agent_type, _p_agent_type,
          _p_repo_key, _p_issue_id, _p_skill, _p_skill_id, _p_skill_files, _p_cwd,
          _p_env_extra) = _snapshot

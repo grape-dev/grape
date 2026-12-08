@@ -102,7 +102,7 @@ function testReposBranchBeforeNavFallback() {
   const funcIdx = I18N_JS.indexOf('function _rerenderCurrentPage');
   const funcBody = I18N_JS.slice(funcIdx);
   const reposIdx = funcBody.indexOf("view === 'repos'");
-  const navIdx = funcBody.indexOf('app.nav(view, param)');
+  const navIdx = funcBody.indexOf('app.nav(view, param,');
   assert.ok(reposIdx >= 0 && navIdx >= 0 && reposIdx < navIdx,
     'repos branch should come before app.nav fallback');
   console.log('  PASS: T8 i18n.js repos 分支在 app.nav fallback 之前');

@@ -502,7 +502,11 @@
     </template>
 
     <!-- ═══ 全屏任务详情（看板/深链进入） ═══ -->
-    <div v-if="detailView" class="isk-detailpage">
+    <div
+      v-if="detailView"
+      class="isk-detailpage"
+      :class="{ 'isk-detailpage--grid': !detailView.is_pr_event }"
+    >
       <!-- PR 详情 -->
       <template v-if="detailView.is_pr_event">
         <div class="isk-dp-head">
@@ -626,7 +630,7 @@
             ⇄ {{ t2('cross_pipeline.handoff_btn') }}
           </button>
         </div>
-        <div v-html="detailCardHtml"></div>
+        <div class="isk-detail-card" v-html="detailCardHtml"></div>
         <div v-if="dispatchLoading" class="isk-card isk-dispatch-card">
           <div class="isk-card-tt">{{ t('dispatch.title') }}</div>
           <div class="isk-muted">{{ t('loading') }}</div>
@@ -700,8 +704,12 @@
             </div>
           </div>
         </div>
-        <div v-html="reviewBannerHtml"></div>
-        <div @click="onPipelineClick($event)" v-html="agentStatusCardHtml"></div>
+        <div class="isk-vhtml-review" v-html="reviewBannerHtml"></div>
+        <div
+          class="isk-vhtml-agent"
+          @click="onPipelineClick($event)"
+          v-html="agentStatusCardHtml"
+        ></div>
         <div class="isk-attach-card">
           <div class="isk-card-tt">{{ td('attachments') }}</div>
           <div class="isk-attach-list">
@@ -4851,10 +4859,45 @@ onBeforeUnmount(function () {
 /* 全屏详情页 */
 .isk-detailpage {
   padding: 0;
+  width: 100%;
   max-width: 720px;
   margin: 0 auto;
   flex: 1;
   overflow-y: auto;
+}
+/*
+ * Issue #5393：宽屏内容区自适应 + 纵向高度压缩。
+ * A 档（必做）：默认仍为 720px，≥1600px 放宽到 min(1200px, 92%)。
+ *   `width:100%` 必需——容器 `.isk` 是 flex column，`margin:0 auto` 会让
+ *   本元素退化为 fit-content 宽度，仅靠 max-width 无法真正撑开到 1200px。
+ * B 档：A 档无法压缩纵向高度（.isk-row 单行不换行，加宽不降高），故 ≥1281px
+ *   以 1080px 为基准启用两列栅格；1281 而非 1280 保证「≤1280 与当前完全一致
+ *   （720px）」。派发/验收、节点/附件、详情字段/流水线两两并排以真正压缩纵向
+ *   高度；并在栅格内放宽 `.isk-row b` 占比，补偿半宽列造成的省略率回升。
+ *   PR 详情分支不带 isk-detailpage--grid，栅格不生效（只受宽度档影响）。
+ */
+@media (min-width: 1281px) {
+  .isk-detailpage {
+    max-width: min(1080px, 92%);
+  }
+  .isk-detailpage--grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    column-gap: 12px;
+    align-items: start;
+  }
+  .isk-detailpage--grid > .isk-dp-head,
+  .isk-detailpage--grid > .isk-dp-actions {
+    grid-column: 1 / -1;
+  }
+  .isk-detailpage--grid :deep(.isk-row b) {
+    max-width: 74%;
+  }
+}
+@media (min-width: 1600px) {
+  .isk-detailpage {
+    max-width: min(1200px, 92%);
+  }
 }
 /* 任务派发详情 */
 .isk-dispatch-card {

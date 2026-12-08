@@ -59,6 +59,14 @@ def setup_module():
                   "VALUES (?,?,?,?,datetime('now'))", (_uid["id"], "i672_eric", "ou_i672", "Eric672"))
         db.commit()
     user_db.mark_user_repo_join(_uid["id"], "gitcode:org/test", True, True)
+    # Issue #5413：detail 入口新增未托管前置校验，用例仓先登记为已托管。
+    with db_lock:
+        c = db.cursor()
+        for _rk in ("gitcode:org/test", "gitcode:org/other"):
+            c.execute("INSERT OR REPLACE INTO managed_repos "
+                      "(repo_key, repo_owner, repo_name, full_name) VALUES (?,?,?,?)",
+                      (_rk, "org", _rk.split("/", 1)[-1], _rk.split(":")[-1]))
+        db.commit()
 
 
 def teardown_module():
@@ -68,6 +76,7 @@ def teardown_module():
         c = db.cursor()
         c.execute("DELETE FROM grape_accounts WHERE username='i672_user'")
         c.execute("DELETE FROM unified_user_mapping WHERE gitcode_user='i672_eric'")
+        c.execute("DELETE FROM managed_repos WHERE repo_key IN ('gitcode:org/test','gitcode:org/other')")
         db.commit()
 
 

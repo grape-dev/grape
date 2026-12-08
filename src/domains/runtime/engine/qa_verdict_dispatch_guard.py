@@ -24,6 +24,41 @@ from src.kernel.config import log
 
 REASON_VERDICT_ALIGNED = "qa_verdict_head_aligned"
 REASON_VERDICT_DUPLICATE = "qa_verdict_duplicate"
+# Issue #5270：QA pass + head 一致，但本次派发是 rebase/squash 等不改代码的工序类
+# 交办 → 放行（不进入代码修复去重阻断），并落可查询 reason 供审计。
+REASON_PROCEDURE_DISPATCH = "qa_verdict_procedure_dispatch"
+
+# Issue #5270：工序类意图判据。显式字段优先，其次 context/description 文本
+# （必须同时出现「无代码改动」语义与 rebase/squash 等工序语义，避免把
+# 「rebase 后修复冲突」这类真实代码修复误判为纯工序）。
+_PROCEDURE_INTENT_FIELDS = (
+    "task_kind", "task_type", "intent", "dispatch_intent", "change_kind",
+    "_dispatch_intent",
+)
+_PROCEDURE_INTENT_VALUES = frozenset({
+    "procedure", "ops", "operation", "housekeeping", "maintenance",
+    "rebase", "squash", "no_code_change", "no-code-change",
+    "baseline_sync", "git_housekeeping",
+})
+_PROCEDURE_TEXT_FIELDS = (
+    "context", "message", "summary", "description", "intent_text",
+)
+_NO_CODE_CHANGE_RE = re.compile(
+    r"(未[^。\n；;]{0,16}?代码[^。\n；;]{0,6}(?:改动|变更|修改|change)"
+    # Issue #5270：兼容动宾语序「未改动代码/未修改任何代码/未变更代码」。
+    r"|未[^。\n；;]{0,6}(?:改动|修改|变更)[^。\n；;]{0,8}?代码"
+    r"|不[^。\n；;]{0,6}(?:改|修改|改动)[^。\n；;]{0,6}代码"
+    r"|无[^。\n；;]{0,6}代码[^。\n；;]{0,6}(?:改动|变更|修改)"
+    r"|no[ _-]?code[ _-]?changes?"
+    r"|without[ _-]?(?:any[ _-]?)?code[ _-]?changes?"
+    r"|docs?[ _-]?only)",
+    re.IGNORECASE,
+)
+_PROCEDURE_OP_RE = re.compile(
+    r"\b(?:rebase|squash|baseline[ _-]?sync|merge[ _-]?baseline|housekeeping)\b"
+    r"|变基|压合|压栈|合并基线|基线同步|纯工序|工序类|流程类|门禁维护",
+    re.IGNORECASE,
+)
 
 # A13 观测接入（架构守护 S0a 整改 2026-11-30）：门禁判定结果计数。
 # 注册失败降级 None 不阻断门禁路径；重导入经 registry 锚点复用同一实例
@@ -237,22 +272,53 @@ def build_fresh_coding_context(verdict_info: dict, live_head: str = "",
     return "\n".join(parts)
 
 
-def evaluate_coding_dispatch(repo_key: str, pr_number) -> dict:
+def detect_procedure_intent(dispatch_payload: dict) -> str:
+    """Issue #5270：识别「仅 rebase/squash 等不改代码工序」的交办意图。
+
+    返回非空字符串 = 命中工序意图（值说明命中来源，便于审计）；空串 = 未命中。
+    显式 ``payload.task_kind=procedure`` 等字段优先；文本判据必须**同时**出现
+    「无代码改动」语义与 rebase/squash 等工序语义，避免把「rebase 后修复冲突」
+    误判成纯工序而放行真实代码修复。
+    """
+    if not isinstance(dispatch_payload, dict):
+        return ""
+    for key in _PROCEDURE_INTENT_FIELDS:
+        val = str(dispatch_payload.get(key) or "").strip().lower()
+        if val.replace("-", "_") in _PROCEDURE_INTENT_VALUES:
+            return f"explicit:{key}={val}"
+    for key in ("no_code_change", "no_code_changes"):
+        if dispatch_payload.get(key) is True:
+            return f"explicit:{key}"
+    for key in ("code_changes", "changes_code", "code_changed"):
+        val = dispatch_payload.get(key)
+        if val is False or str(val or "").strip().lower() in ("false", "no", "0"):
+            return f"explicit:{key}=false"
+    text = "\n".join(str(dispatch_payload.get(k) or "")
+                     for k in _PROCEDURE_TEXT_FIELDS)
+    if text and _NO_CODE_CHANGE_RE.search(text) and _PROCEDURE_OP_RE.search(text):
+        return "text:no_code_change+procedure"
+    return ""
+
+
+def evaluate_coding_dispatch(repo_key: str, pr_number,
+                             dispatch_payload: dict | None = None) -> dict:
     """coding 派发前门禁判定（A13：出结果后单点埋点，不改判定逻辑）。
 
     返回 ``{action, verdict, verdict_seq, verdict_head_sha, live_head_sha,
-    existing_seq, fresh_context, reason}``；``action`` ∈ allow/block/dedupe。
-    任何读取/解析异常均 fail-open（action=allow）并告警。
+    existing_seq, fresh_context, procedure_intent, reason}``；``action`` ∈
+    allow/block/dedupe。``dispatch_payload`` 用于 Issue #5270 识别工序类意图
+    （缺省不传时维持原行为）。任何读取/解析异常均 fail-open（action=allow）并告警。
     """
-    out = _evaluate_coding_dispatch_impl(repo_key, pr_number)
+    out = _evaluate_coding_dispatch_impl(repo_key, pr_number, dispatch_payload)
     _metrics_guard_inc(out.get("action") or "allow", out.get("reason") or "")
     return out
 
 
-def _evaluate_coding_dispatch_impl(repo_key: str, pr_number) -> dict:
+def _evaluate_coding_dispatch_impl(repo_key: str, pr_number,
+                                   dispatch_payload: dict | None = None) -> dict:
     out = {"action": "allow", "verdict": "", "verdict_seq": 0,
            "verdict_head_sha": "", "live_head_sha": "", "existing_seq": 0,
-           "fresh_context": "", "reason": ""}
+           "fresh_context": "", "procedure_intent": "", "reason": ""}
     _pr = _normalize_pr(pr_number)
     if not (repo_key and _pr):
         return out
@@ -292,6 +358,15 @@ def _evaluate_coding_dispatch_impl(repo_key: str, pr_number) -> dict:
             out["reason"] = "head_mismatch"
             return out
         if verdict == "pass":
+            # Issue #5270：pass + head 一致时先识别工序类意图；rebase/squash 等
+            # 不改代码的交办放行（保留 head 一致前提），其余仍按「已审完」阻断。
+            procedure = detect_procedure_intent(dispatch_payload or {})
+            if procedure:
+                out["procedure_intent"] = procedure
+                out["reason"] = REASON_PROCEDURE_DISPATCH
+                log.info(f"qa verdict guard: procedure dispatch allowed pr=#{_pr} "
+                         f"verdict_seq={out['verdict_seq']} intent={procedure}")
+                return out
             out["action"] = "block"
             out["reason"] = REASON_VERDICT_ALIGNED
             return out

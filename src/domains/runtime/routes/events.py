@@ -585,6 +585,9 @@ def get_event_detail(seq: int, user: dict = Depends(get_current_user_or_api_key)
         "started_at": normalize_event_time(row[17] or ""),
         "completed_at": normalize_event_time(row[18] or ""),
         "result": row[19] or "",
+        # Issue #5415：只读投影已 SELECT 的 scene_id（row[21]），供事件页按自定义场景
+        # 渲染实际节点；不改写 payload/数据结构，缺值时前端退化标准五阶段。
+        "scene_id": (row[21] if len(row) > 21 else "") or "",
     }
     if _a2a_sha_echo:
         result["a2a_sha_authority"] = _a2a_sha_echo

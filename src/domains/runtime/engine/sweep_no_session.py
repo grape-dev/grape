@@ -51,7 +51,8 @@ def sweep_claim_without_session_once() -> int:
         # 用 sweeper 专用游标（三库拓扑走独立连接），避免与请求路径抢进程级 db_lock
         with _sweep_cursor() as c:
             c.execute(
-                "SELECT t.id, t.runtime_id, t.event_seq, COALESCE(t.attempts,0) FROM agent_tasks t "
+                "SELECT t.id, t.runtime_id, t.event_seq, COALESCE(t.attempts,0), "
+                "COALESCE(t.started_at,'') FROM agent_tasks t "
                 "WHERE t.status IN ('running','dispatched') "
                 "AND COALESCE(t.runtime_session_id,'')='' "
                 "AND COALESCE(t.started_at, t.created_at) < ? "
@@ -59,7 +60,18 @@ def sweep_claim_without_session_once() -> int:
                 "                WHERE m.task_id=t.id AND m.created_at > ?)",
                 (cutoff, msg_cutoff))
             rows = c.fetchall()
-            for tid, rid, ev_seq, attempts in rows:
+            for tid, rid, ev_seq, attempts, started_snap in rows:
+                # Issue #5273：回队写前显式终止可能残留的旧实例（吊销 tko_/tk_、广播
+                # takeover 事件、登记 scratch 交接）。sweeper 是跨实例回收方，吊销 worker
+                # tk_ 安全；异常不阻断回队。
+                # QA 复审：传递快照代次作为终止闸门——若 sweeper 快照后该 task 被新 worker
+                # 重新 claim（started_at 已变），不得误终止新执行；UPDATE 同步加代次条件。
+                from src.domains.runtime.engine.takeover import (
+                    EXPECT_NO_GENERATION, terminate_for_requeue_safe)
+                _exp_gen = started_snap or EXPECT_NO_GENERATION
+                terminate_for_requeue_safe(str(tid), reason="no_session_requeue",
+                                           actor="sweeper/no_session",
+                                           expected_started_at=_exp_gen)
                 # Issue #3353：先原地回队重派（次数受限），把「认领方没起来」当可恢复故障。
                 # 保留 runtime_id：worker 重启后引擎 id 稳定，可被原引擎重新认领；
                 # 超过重试次数仍无会话 → 落 timeout_failed 终态，交给人工/上层处置。
@@ -70,8 +82,9 @@ def sweep_claim_without_session_once() -> int:
                     _qbs_sql, _qbs_param = _queued_baseline_set_fragment()
                     cur = c.execute(
                         "UPDATE agent_tasks SET status='queued', attempts=?, started_at=NULL"
-                        + _qbs_sql + " WHERE id=? AND status IN ('running','dispatched')",
-                        (_att,) + _qbs_param + (tid,))
+                        + _qbs_sql + " WHERE id=? AND status IN ('running','dispatched') "
+                        "AND COALESCE(started_at,'')=?",
+                        (_att,) + _qbs_param + (tid, started_snap))
                     if not (getattr(cur, "rowcount", 0) or 0):
                         continue
                     retried += 1
@@ -94,8 +107,9 @@ def sweep_claim_without_session_once() -> int:
                 cur = c.execute(
                     "UPDATE agent_tasks SET status='failed', exit_code=1, "
                     "result_text=?, completed_at=? "
-                    "WHERE id=? AND status IN ('running','dispatched')",
-                    (FAIL_TXT, now.isoformat(), tid))
+                    "WHERE id=? AND status IN ('running','dispatched') "
+                    "AND COALESCE(started_at,'')=?",
+                    (FAIL_TXT, now.isoformat(), tid, started_snap))
                 if not (getattr(cur, "rowcount", 0) or 0):
                     continue
                 fixed += 1

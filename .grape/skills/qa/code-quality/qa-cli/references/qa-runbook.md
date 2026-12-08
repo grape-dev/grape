@@ -19,8 +19,15 @@
 ```bash
 # 取 PR 详情；同时解析目标合入分支（PR 的 base）供 Step 4 工作流审查核对基准
 grape git-repo pulls get --owner "$REPO_OWNER" --repo "$REPO_NAME" --number "$PR_NUMBER" --json-out   # 取 head.sha / base.ref
-WORK_BRANCH="${GRAPE_WORK_BRANCH:-$(grape git-repo pulls get --owner "$REPO_OWNER" --repo "$REPO_NAME" --number "$PR_NUMBER" --json-out | jq -r '.base.ref // "main"')}"
-echo "work_branch=$WORK_BRANCH"   # 缺省仓库默认分支，不要写死 main
+WORK_BRANCH="${GRAPE_WORK_BRANCH:-$(grape git-repo pulls get --owner "$REPO_OWNER" --repo "$REPO_NAME" --number "$PR_NUMBER" --json-out | jq -r '.base.ref // empty')}"
+WORK_BRANCH="${WORK_BRANCH:-$(grape git-repo repo --owner "$REPO_OWNER" --repo "$REPO_NAME" --json-out | jq -r '.default_branch // "main"')}"
+echo "work_branch=$WORK_BRANCH"   # 缺省 PR base.ref，再退仓库默认分支，不要写死 main
+# 基线 ref 新鲜度自检（Issue #5286）：本地基线 ref 落后 origin 会让基线 diff 误计入已合入产物
+BASE_LOCAL="$(grape git rev-parse --verify --quiet "refs/heads/$WORK_BRANCH" 2>/dev/null || true)"
+BASE_ORIGIN="$(grape git rev-parse --verify --quiet "origin/$WORK_BRANCH" 2>/dev/null || true)"
+if [ -n "$BASE_ORIGIN" ] && [ "$BASE_LOCAL" != "$BASE_ORIGIN" ]; then
+  echo "WARN baseline_ref_stale local=${BASE_LOCAL:-absent} origin=$BASE_ORIGIN → 基线 diff 必须用 origin/$WORK_BRANCH" >&2
+fi
 # 需求卡片内部 id（pending-review / review-pass / review-reject 的 --issue_id 用，非 issue 编号）
 # ⚠️ 优先用已注入的环境变量 $GRAPE_ISSUE_ID；未注入时才降级用 issues detail 解析（兜底）
 ISSUE_ID="${GRAPE_ISSUE_ID:-$(grape issues detail --owner "$REPO_OWNER" --repo "$REPO_NAME" --number "$ISSUE_NUMBER" --json-out | jq -r '.id' 2>/dev/null)}"
@@ -36,9 +43,23 @@ echo "issue_id=$ISSUE_ID"   # 解析为空 → 说明无法确定 issue_id，与
 ### Step A2 · 变更检视
 ```bash
 cat ../.last_pr_review/{$PR_NUMBER}.sha 2>/dev/null   # 本机标记文件
+
+# 基线 diff 一律以远端权威 origin/$WORK_BRANCH 为基准（Issue #5286），必要时先 fetch
+# 缺省解析（A2A 事件跳过 Step A1 时）：已解析的 $WORK_BRANCH → 注入的 $GRAPE_WORK_BRANCH → PR base.ref → 仓库默认分支，不写死 main
+WORK_BRANCH="${WORK_BRANCH:-${GRAPE_WORK_BRANCH:-$(grape git-repo pulls get --owner "$REPO_OWNER" --repo "$REPO_NAME" --number "$PR_NUMBER" --json-out | jq -r '.base.ref // empty')}}"
+WORK_BRANCH="${WORK_BRANCH:-$(grape git-repo repo --owner "$REPO_OWNER" --repo "$REPO_NAME" --json-out | jq -r '.default_branch // "main"')}"
+grape git fetch origin "$WORK_BRANCH" >/dev/null 2>&1 || true   # fetch 失败仅降级，沿用已有 refs
+BASE_LOCAL="$(grape git rev-parse --verify --quiet "refs/heads/$WORK_BRANCH" 2>/dev/null || true)"
+BASE_ORIGIN="$(grape git rev-parse --verify --quiet "origin/$WORK_BRANCH" 2>/dev/null || true)"
+if [ -n "$BASE_ORIGIN" ] && [ "$BASE_LOCAL" != "$BASE_ORIGIN" ]; then
+  echo "WARN baseline_ref_stale local=${BASE_LOCAL:-absent} origin=$BASE_ORIGIN（本地基线落后，勿用本地 $WORK_BRANCH 做 diff）" >&2
+fi
+BASE_DIFF_FILES="$(grape git diff --name-only "origin/$WORK_BRANCH...HEAD" 2>/dev/null || true)"
+echo "baseline_diff_files=$(printf '%s\n' "$BASE_DIFF_FILES" | sed '/^$/d' | wc -l)"   # 应与 pulls files changed_files 一致
 ```
 - 不存在 / SHA 不同 → 有新变更，继续。
 - SHA 相同 → 无新变更，跳过以下所有能力项（配置检查评论仍发送），进入 Step 6 收尾。
+- ⚠️ **基线 diff 必须用 `origin/$WORK_BRANCH...HEAD`，禁止用可能过期的本地 `$WORK_BRANCH`**：本地基线 ref 落后时三个点 diff 会把已合入产物（如已合入的 run 产物）误计入本次 PR。`baseline_diff_files` 与 `grape git-repo pulls files` 的 `changed_files` 不一致 → 先 `grape git fetch origin "$WORK_BRANCH"` 再复核；仍不一致在汇总评论显式标注取证偏差，不得据此扩大/缩小审查范围。
 
 ### Step A3 · 任务类型判断
 | 判断条件 | 任务类型（按顺序执行） |

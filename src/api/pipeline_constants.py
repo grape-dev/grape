@@ -61,3 +61,11 @@ TARGET_SOURCE_UNKNOWN = ""
 HANDOFF_RESULT_OK = "ok"
 HANDOFF_RESULT_FAILED = "failed"
 HANDOFF_RESULT_REJECTED = "rejected"
+
+# Issue #5290：建单同标题查重「终态放行」词表单源。
+# issue.status 已终态（completed/cancelled/failed）命中后，同标题复跑不应再 409；
+# pending_review 仍属在途（与 RESUMABLE_ISSUE_STATUSES 口径一致），不得纳入。
+DEDUP_TERMINAL_ISSUE_STATUSES = ("completed", "cancelled", FAILED_ISSUE_STATUS)
+# 驱动任务终态失败（agent_tasks.status 口径）：pipeline failed 不会关闭 VCS issue，
+# issue.status 可能仍是 processing，需叠加任务终态才能放行回归复跑。
+DEDUP_TERMINAL_TASK_STATUSES = ("failed", "timeout_failed")

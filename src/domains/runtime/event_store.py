@@ -992,7 +992,8 @@ def _utc_now_str(offset_seconds: int = 0) -> str:
 def append_terminal_suppressed_event(repo_key: str, *, event_type: str, title: str,
                                      issue_id: str, source: str, actor: str, summary: str,
                                      payload: dict, scene_id: str = "",
-                                     entity_type: str = "", comment_id: str = "") -> int:
+                                     entity_type: str = "", comment_id: str = "",
+                                     reason: str = "terminal_delivery_suppressed") -> int:
     """Issue #4170：交付终态后 ``issue_comment`` 的「仅记录、不派发」落库。
 
     终态（承载 PR merged + Issue 仓库态 closed）后的新评论不再派发下游 Agent，
@@ -1000,12 +1001,16 @@ def append_terminal_suppressed_event(repo_key: str, *, event_type: str, title: s
     保留审计轨迹，事件列表/详情可查；同时补 event_skipped 审计。
     保留评论 id 幂等键，重复投递不落重复行。
 
+    Issue #5304：``reason`` 可覆盖（cancelled/failed 终态单的用户追补消息用
+    ``issue_terminal_pending``），resume 时据此按 seq 去重补投。
+
     返回 seq：>0 新写入；<0 幂等命中已存在（abs 为已存在 seq）；0 写入失败。
     """
     _payload = dict(payload or {})
+    _reason = reason or "terminal_delivery_suppressed"
     _payload["_terminal_suppressed"] = {
         "suppressed": True,
-        "reason": "terminal_delivery_suppressed",
+        "reason": _reason,
         "comment_id": str(comment_id or ""),
         "issue_id": str(issue_id or ""),
     }
@@ -1013,12 +1018,12 @@ def append_terminal_suppressed_event(repo_key: str, *, event_type: str, title: s
     _seq = append_event(
         repo_key, event_type, title=title, issue_id=issue_id, agent_type="",
         source=source, actor=actor, summary=_summary, payload=_payload,
-        status="skipped", result="terminal_delivery_suppressed",
+        status="skipped", result=_reason,
         scene_id=scene_id, entity_type=entity_type,
         idempotency_key=(f"comment:{comment_id}" if comment_id else ""))
     if _seq > 0:
         append_skipped_event(
-            repo_key, event_type, "terminal_delivery_suppressed",
+            repo_key, event_type, _reason,
             detail=(f"comment_id={comment_id or '?'} issue={issue_id or '?'}"),
             issue_id=issue_id or "")
     elif _seq == 0:
@@ -1027,7 +1032,7 @@ def append_terminal_suppressed_event(repo_key: str, *, event_type: str, title: s
                     f"fallback to event_skipped (repo={repo_key}, issue={issue_id}, "
                     f"comment={comment_id or '?'})")
         append_skipped_event(
-            repo_key, event_type, "terminal_delivery_suppressed",
+            repo_key, event_type, _reason,
             detail=(f"events_insert_failed comment_id={comment_id or '?'} "
                     f"issue={issue_id or '?'}"),
             issue_id=issue_id or "")

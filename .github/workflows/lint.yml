@@ -60,10 +60,13 @@ jobs:
           node tests/js/test_issue_4931_default_repo_entry.js
           node tests/js/test_issue_205_beta_apply_persist.js
           node tests/js/test_issue_4919_agent_event_search_restore.js
+          node tests/js/test_issue_5394_pipeline_event_highlight.js
           node tests/js/test_chat_dedupe_empty_task_id.js
           # Issue #4481 补修：内联 handler 必须挂在 window.app 导出表上
           # （线上事故：申请内测弹窗 app.sendBetaApplyCode is not a function）
           node tests/js/test_beta_apply_inline_handlers.js
+          # Issue #5415：事件页阶段徽标/迷你进度条 + 流水线阶段入口
+          node tests/js/test_issue_5415_event_stage_badge.js
           # System trace events (runtime_retry/stalled/blocked) are not execution
           # carriers: the issue timeline must fold them into the originating event.
           node tests/js/test_issue_timeline_trace_fold.js
@@ -147,6 +150,16 @@ jobs:
         # fallback for legacy rows.
         run: |
           python -m pytest -q tests/runtime/test_issue_4486_scene_owner_uid.py
+      - name: "QA gate script resolution regression (issue #5276)"
+        # QA 复审 Required：本单新增的 `test_issue_5276_qa_gate_script.py` 与承载
+        # `resolve_qa_gate_script()` 的 `test_prompt_builder.py` 此前只在本地跑过，
+        # 本 job 逐文件列举 pytest step、无全量兜底，CI 里 0 命中 → PR 声明的
+        # 「按仓库实际脚本清单解析 check-all / run-checks / 双缺失回退」与 prompt
+        # 锚点产出无法在 PR 上复算，退回写死 `scripts/run-checks.sh` 也不会变红。
+        # 与 PR 描述「测试」段同一组命令，PR 上可直接复算用例数。
+        run: |
+          python -m pytest -q tests/kernel/test_issue_5276_qa_gate_script.py \
+                            tests/kernel/test_prompt_builder.py
       - name: Repo identity single-source regression (issue #4087)
         # PR #2186 复审 Optional：新回归文件未挂 CI，合入后「身份单点解析 + 出站硬校验 +
         # 404 熔断归因」只靠人工 pytest。本步把 #4087 用例与 #1660 派生口径一起纳入门禁。

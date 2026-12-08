@@ -6836,6 +6836,43 @@ def events_search(repo_keys, agent_type: str, keyword: str = "", page: int = 1,
         return total, [tuple(r) for r in (c.fetchall() or [])]
 
 
+def event_seq_page(repo_keys, agent_type: str, seq: int, keyword: str = "",
+                   page_size: int = 10) -> "int | None":
+    """目标事件在事件历史（seq 倒序）中的页码；不在过滤结果内返回 None。
+
+    与 events_search 使用同一 repo_key/agent_type/keyword 过滤口径，供 Agent
+    详情按 seq 深链定位时计算 page（Issue #5394）。
+    """
+    keys = [str(k) for k in (repo_keys or []) if k]
+    if not keys:
+        return None
+    try:
+        seq = int(seq)
+        page_size = int(page_size or 10)
+    except (TypeError, ValueError):
+        return None
+    if seq <= 0 or page_size <= 0:
+        return None
+    ph = ",".join(["?"] * len(keys))
+    where = [f"repo_key IN ({ph})", "agent_type=?"]
+    params: list = list(keys) + [agent_type]
+    if keyword:
+        kw = f"%{keyword}%"
+        where.append("(CAST(seq AS CHAR) LIKE ? OR issue_id LIKE ? OR event_type LIKE ? "
+                     "OR title LIKE ? OR summary LIKE ? OR actor LIKE ?)")
+        params += [kw] * 6
+    where_sql = " AND ".join(where)
+    with _any_cursor() as c:
+        c.execute(f"SELECT 1 FROM events WHERE {where_sql} AND seq=? LIMIT 1",
+                  params + [seq])
+        if not c.fetchone():
+            return None
+        c.execute(f"SELECT COUNT(*) FROM events WHERE {where_sql} AND seq>?",
+                  params + [seq])
+        rank = int((c.fetchone() or [0])[0] or 0)
+    return rank // page_size + 1
+
+
 def events_search_global(keyword: str) -> list[tuple]:
     """全局事件搜索候选行（5 列：seq, repo_key, event_type, title, status）。
 

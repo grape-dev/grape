@@ -67,7 +67,7 @@ check('T2 nav skill 分支守卫位于取数之前且直接回退技能列表', 
 });
 
 check('T3 _pushHistory 对 skill 缺参改写为 #skills（消除半截 hash）', function () {
-  const fnIdx = appJs.indexOf('function _pushHistory(view, param) {');
+  const fnIdx = appJs.indexOf('function _pushHistory(view, param, opts) {');
   assert.ok(fnIdx >= 0, '应存在 _pushHistory');
   const body = appJs.slice(fnIdx, fnIdx + 700);
   assert.ok(/view === 'skill' && _isMissingSkillParam\(param\)/.test(body),

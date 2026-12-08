@@ -629,7 +629,7 @@ def record_model_config_error(task_id, reason: str = "", error_class: str = CONF
     return out
 
 
-def _do_requeue(task_id):
+def _do_requeue(task_id, expected_started_at=None):
     """R51：重置回 queued（含信号/产出字段复位，防 cleanup 双信号判死误收）。
 
     与 requeue_task 的差异：requeue_task 不复位 stream_ended/self_reported/
@@ -639,6 +639,17 @@ def _do_requeue(task_id):
     6h 绝对上限），不留静默卡 running。
     """
     from src.domains.runtime.engine.service import release_busy_slot
+    # Issue #5273：回队写前显式终止旧实例并广播（收口 active 接管 + 登记 scratch 交接）。
+    # 本函数由 worker 进程 Timer 调用（调用方即当前实例），故不吊销自身 worker tk_；
+    # 跨实例单写者由回炉置 started_at=NULL（run_token 失效）兜底。
+    from src.domains.runtime.engine.takeover import (
+        EXPECT_NO_GENERATION, terminate_for_requeue_safe)
+    # expected_started_at=None → 直调（既有测试）不校验；空串（快照时无代次）→ 要求当前仍无代次。
+    _exp_gen = (None if expected_started_at is None
+                else (expected_started_at or EXPECT_NO_GENERATION))
+    terminate_for_requeue_safe(task_id, reason="transient_retry_requeue",
+                               actor="transient_retry", revoke_worker=False,
+                               expected_started_at=_exp_gen)
     try:
         with db_lock:
             c = db.cursor()
@@ -672,13 +683,20 @@ def _do_requeue(task_id):
             # Issue #3635：回炉到 queued 同步刷新 900s 硬窗口计时基线。
             from src.domains.runtime.engine.service import _queued_baseline_set_fragment
             _qbs_sql, _qbs_param = _queued_baseline_set_fragment()
+            # Issue #5273 QA 复审：UPDATE 与终止闸门同口径——只在执行代次未变时回炉，
+            # 已被新 worker 重新 claim（started_at 改变）则不回炉、不误伤新执行。
+            _where = "id=? AND status='running'"
+            _tail: tuple = (task_id,)
+            if expected_started_at is not None:
+                _where += " AND COALESCE(started_at,'')=?"
+                _tail = (task_id, str(expected_started_at or ""))
             c.execute(
                 "UPDATE agent_tasks SET status='queued', started_at=NULL, runtime_id=0, "
                 "attempts=attempts+1, stream_ended=0, self_reported=0, "
                 "exit_code=NULL, result_text='', pool_tag=?, pool_agent_type=?, created_at=?, "
                 "errors=?"
                 f"{_qbs_sql} "
-                "WHERE id=? AND status='running'",
+                f"WHERE {_where}",
                 (_tag, _pool_agent_type,
                  datetime.now(timezone.utc).isoformat(),
                  json.dumps(_carried + [{
@@ -691,7 +709,7 @@ def _do_requeue(task_id):
                              "retry records and feeding stale transient keywords "
                              "back into classification; "
                              "MODEL_CONFIG_ALERT(counter) is carried over (#3822)"}]))
-                + _qbs_param + (task_id,))
+                + _qbs_param + _tail)
             ret = c.rowcount > 0
             if ret:
                 if runtime_id:
@@ -774,11 +792,12 @@ def retry_transient_task(task_id, exit_code, error_text: str, has_output: bool =
     try:
         with db_lock:
             c = db.cursor()
-            row = c.execute("SELECT status, attempts, errors, event_seq FROM agent_tasks WHERE id=?",
+            row = c.execute("SELECT status, attempts, errors, event_seq, started_at "
+                            "FROM agent_tasks WHERE id=?",
                             (task_id,)).fetchone()
         if not row:
             return False
-        status, attempts, _stored_errors, event_seq = row
+        status, attempts, _stored_errors, event_seq, _started_snap = row
         # Issue #4888：任务已被沙箱资源/容量路径回队时，迟到的失败上报视为「已处理」，
         # 由调用方跳过判死；不得再排一次重试（避免重复回队/代次漂移）。
         if status == "queued":
@@ -925,7 +944,9 @@ def retry_transient_task(task_id, exit_code, error_text: str, has_output: bool =
     _delay = _planned_delay
     log.info(f"transient_retry: task {task_id} {(_cls['error_class'])} -> retry in {_delay}s "
              f"(attempt {_attempts + 1}/{retry_max()}, budget={retry_budget()}s)")
-    t = threading.Timer(_delay, _do_requeue, args=(task_id,))
+    # Issue #5273 QA 复审：捕获安排重试时的执行代次（started_at），Timer 触发后作为
+    # 回炉闸门——若窗口内任务已被回炉并重新 claim 为新 running，不得误终止新执行。
+    t = threading.Timer(_delay, _do_requeue, args=(task_id, _started_snap))
     t.daemon = True
     t.start()
     return True

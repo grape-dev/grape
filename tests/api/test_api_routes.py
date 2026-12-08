@@ -756,6 +756,8 @@ class TestEvents:
         d = r.json()
         assert d["event_type"] == "push"
         assert d["agent_type"] == "vod"
+        # Issue #5415：详情结果投影已 SELECT 的 scene_id（无值时为 ""），供事件页自定义场景渲染。
+        assert d.get("scene_id") == ""
         # Test feedback
         r = client.post("/api/chat/feedback", json={"seq": seq, "feedback_type": "create_issue", "comment": "test"}, headers=_headers)
         assert r.status_code == 200

@@ -373,7 +373,8 @@ def _execute_agent_inner(repo_key: str, seq: int, agent_type: str,
     # pipeline 侧 helper 在此函数级延迟 import（模块级会成环）。
     from src.domains.runtime.pipeline.event_pipeline import (
         _fail_event, _inject_bot_agent_env, _inject_issue_pr_env, _inject_linked_repo_tokens,
-        _inject_scene_env, _issue_num_from, _post_all_subtasks_done,
+        _inject_qa_gate_script_probe,
+        _inject_scene_env, _inject_task_python_env, _issue_num_from, _post_all_subtasks_done,
         _post_result_to_issue, _post_result_to_pr, _post_subtask_completion_to_parent,
         _read_scene_linked_repos, _redispatch_vod_after_recommend, _submit_direct_linked_prs,
         _sync_issue_comments_to_conversation, _update_direct_task, get_agent_display_name,
@@ -505,6 +506,8 @@ def _execute_agent_inner(repo_key: str, seq: int, agent_type: str,
             prompt = _reused_prompt
             log.info(f"Exec agent: reuse enqueued task prompt ({len(prompt)} chars, task={task_id}), skip rebuild")
         else:
+            # Issue #5276：重建 prompt 前按 repo_key 探测真实 QA 门禁脚本。
+            _inject_qa_gate_script_probe(evt, repo_key, agent_type)
             prompt = build_devops_agent_prompt(evt, [], "", [skill_name] if skill_name else [agent_type],
                                   skill_path=evt.get("_skill_path", ""), runtime_id=runtime_id, agent_type=agent_type)
     except Exception as e:
@@ -618,6 +621,7 @@ def _execute_agent_inner(repo_key: str, seq: int, agent_type: str,
     except Exception as _ws_e:
         log.debug(f"Exec agent: workspace_strict resolve failed: {_ws_e}")
     _inject_issue_pr_env(env_extra, evt, repo_key, agent_type)
+    _inject_task_python_env(env_extra, agent_type)
 
     # git worktree（coding/qa/sre，direct 模式；见 multi-issue-isolation-design.md §3.4.1）
     # P2（vcs-env-token-boundary-audit）：不再把 GIT_ASKPASS 路径注入 agent env——

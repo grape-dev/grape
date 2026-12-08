@@ -32,6 +32,8 @@ def _patch_aggregate(monkeypatch, ri, number: str = "4092"):
 
     monkeypatch.setattr(ri, "_repo_keys_of", lambda o, r: [REPO])
     monkeypatch.setattr(ri, "_enforce_session_repo_scope", lambda u, ks: None)
+    # Issue #5413：detail 新增仓库托管前置校验；本文件聚焦 state/labels 出口，托管判定固定为真。
+    monkeypatch.setattr(ri, "_repo_is_hosted", lambda o, r: True)
     monkeypatch.setattr(ri, "_issue_stage_map", lambda ks, numbers=None: {number: {"stage": "coding"}})
     monkeypatch.setattr(ri, "_task_status_map", lambda ks, numbers=None: {})
     monkeypatch.setattr(ri, "_group_events_by_issue", lambda ks, numbers=None: {number: []})

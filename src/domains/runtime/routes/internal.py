@@ -50,6 +50,15 @@ async def search_events(body: dict) -> dict:
         body.get("keyword") or "", int(body.get("page") or 1), int(body.get("page_size") or 10))
 
 
+@router.post("/events/seq-page", operation_id="runtime_events_seq_page_internal", include_in_schema=False)
+async def event_seq_page(body: dict) -> dict:
+    """供 RuntimeServiceRemote.event_seq_page() 调用（Issue #5394）。"""
+    page = _get_local("runtime").event_seq_page(
+        body.get("repo_keys") or [], body.get("agent_type") or "", int(body.get("seq") or 0),
+        keyword=body.get("keyword") or "", page_size=int(body.get("page_size") or 10))
+    return {"page": page}
+
+
 @router.get("/events/{seq}", operation_id="runtime_events_detail", include_in_schema=False)
 async def get_event(seq: int) -> dict:
     """供 RuntimeServiceRemote.get_event_detail() 调用。"""
