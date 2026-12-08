@@ -29,7 +29,7 @@ LOCALE_FINGERPRINT = '980fa320a84fa8b2'  # 重算: merge dev 10dd179b 后 locale
 # skills.scene_apply_guide.*）入库后指纹变化，四页 cacheVer 同步抬档。
 CACHE_VER = {
     'index.html': ('159', '53'),
-    'admin.html': ('20261208-2', '20261114-23'),
+    'admin.html': ('20261208-3', '20261114-23'),
     'register.html': ('120', '45'),
     'forgot.html': ('120', '45'),
 }

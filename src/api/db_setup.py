@@ -2023,7 +2023,12 @@ def check_default_admin_password_policy() -> str:
     try:
         if not default_admin_password_active():
             return ""
-    except Exception:
+    except Exception as exc:  # noqa: BLE001 - 检测失败按未生效处理，但必须留痕
+        # M1：外层兜底也不允许静默。startup 门禁的 fail-open 取舍由
+        # default_admin_password_active() 承担，这里只保证任何异常都有 CRITICAL 痕迹。
+        log.critical(
+            "[SECURITY] default admin password policy probe failed (fail-open, M1); "
+            f"startup gate treated as not-in-use: {exc}")
         return ""
     _allowed = os.environ.get(_ALLOW_DEFAULT_ADMIN_PASSWORD_ENV, "").strip().lower() in ("1", "true", "yes", "on")
     from src.kernel.security_config import is_production
