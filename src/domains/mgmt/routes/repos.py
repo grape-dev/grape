@@ -3803,7 +3803,10 @@ class RepoConnectionBody(BaseModel):
 
 class BotTokenBody(BaseModel):
     full_name: str
-    bot_token: str = ""
+    # Issue #6174 复审 Required 3：``None`` = 字段未提供（只切开关时不得触发 R15.5
+    # 清除分支），显式 ``""`` 才表示「清除仓库 bot 令牌」——以此把开关写入与 bot
+    # 令牌生命周期解耦。
+    bot_token: "str | None" = None
     # Issue #6174：仓库级「本仓任务需要推送 workflow 文件」开关（按需启用，默认不改动）。
     # None = 不动；True = 打开（换券/推送预检对未知能力 fail-closed）；
     # False = 关闭（删除该 rc 行，等价默认）。与 workflows_write 同门径，零 DDL。
@@ -3960,13 +3963,14 @@ def set_repo_bot_token(body: BotTokenBody, user: dict = Depends(require_no_sessi
 
     # Issue #6174：仓库级 workflow 需求开关（按需启用）。与 bot 令牌生命周期解耦——
     # 放在清除/绑定分支之前，两条路径都能改；未带（None）不动，默认关闭。
-    # 失败只记日志，不改本次绑定/清除结果。
-    if getattr(body, "requires_workflow_write", None) is not None:
+    _wf_req = getattr(body, "requires_workflow_write", None)
+    _wf_req_ok = None
+    if _wf_req is not None:
         try:
             from src.domains.mgmt.user.repo_manager import (
                 set_repo_requires_workflow_write as _set_wf_req,
             )
-            _wf_req_ok = _set_wf_req(repo_key, bool(body.requires_workflow_write))
+            _wf_req_ok = _set_wf_req(repo_key, bool(_wf_req))
             if _wf_req_ok:
                 # 开关改变「换券/推送是否确定性阻断」，属策略变更 → 独立审计行。
                 from src.domains.mgmt.auth.audit import log_audit as _log_audit2
@@ -3975,10 +3979,27 @@ def set_repo_bot_token(body: BotTokenBody, user: dict = Depends(require_no_sessi
                             operator_id=str((user or {}).get("id") or ""),
                             detail={"repo_key": repo_key,
                                     "cred_type": "requires_workflow_write",
-                                    "required": bool(body.requires_workflow_write),
+                                    "required": bool(_wf_req),
                                     "source": "repos_bot_token"})
         except Exception as _wfqe:
+            _wf_req_ok = False
             log.warning(f"set_repo_bot_token: persist requires_workflow_write failed: {_wfqe}")
+
+    # Issue #6174 复审 Required 3：只提交开关（bot_token 字段未提供）时提前返回，
+    # 不得落入 R15.5 清除分支——否则维护者仅切换开关就会销毁仓库 bot 凭据。
+    # 显式传空串 "" 仍按 R15.5 清除（既有语义保持不变）。
+    if _wf_req is not None and body.bot_token is None:
+        if not _wf_req_ok:
+            raise HTTPException(status_code=500, detail={
+                "code": 500,
+                "error_code": "WORKFLOW_REQUIREMENT_PERSIST_FAILED",
+                "message": "workflow 需求开关写入失败；仓库 Bot Token 未被改动，请重试",
+            })
+        return {
+            "message": "workflow 需求开关已更新，仓库 Bot Token 未改动",
+            "repo_key": repo_key,
+            "requires_workflow_write": bool(_wf_req),
+        }
 
     # R15.5: 传空串时清除仓库级 bot token
     if not body.bot_token:
