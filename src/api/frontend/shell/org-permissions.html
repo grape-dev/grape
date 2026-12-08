@@ -96,14 +96,14 @@
           <span class="muted" id="memberCount"></span>
         </div>
         <table>
-          <thead><tr><th style="width:220px">成员</th><th style="width:110px">组织角色</th><th>已授包</th></tr></thead>
+          <thead><tr><th style="width:220px">成员</th><th style="width:110px">组织角色</th><th>已授角色</th><th style="width:180px">操作</th></tr></thead>
           <tbody id="membersBody"></tbody>
         </table>
       </div>
 
-      <div class="card">
-        <h2>授包</h2>
-        <div class="desc">把角色授给成员；授包即时生效。撤销后回落到默认档（组织成员只读）。</div>
+      <div class="card" id="grantCard">
+        <h2>授予角色</h2>
+        <div class="desc">把角色授给成员；授予即时生效。撤销后回落到默认档（组织成员只读）。</div>
         <div class="row">
           <div><label class="fld">成员</label><select id="grantMember"></select></div>
           <div><label class="fld">角色</label><select id="grantBundle"></select></div>
@@ -113,7 +113,7 @@
               <input type="text" class="scope-repo hide" data-for="grant" list="repoList" placeholder="仓库名">
             </div>
           </div>
-          <div style="padding-top:18px"><button class="primary" id="grantBtn">授包</button></div>
+          <div style="padding-top:18px"><button class="primary" id="grantBtn">授予</button></div>
         </div>
       </div>
 
@@ -179,6 +179,15 @@
       <div class="page-sub">API Key 在 auth 中是 service 主体（<code>key:&lt;token_id&gt;</code>），不吃默认档，必须显式授权。</div>
 
       <div class="card">
+        <h2>API Key 列表</h2>
+        <div class="desc">当前用户的 API Key 及其已授权作用域；点「编辑」回填到下方。</div>
+        <table>
+          <thead><tr><th>Key</th><th>名称</th><th>已授权</th><th style="width:80px">操作</th></tr></thead>
+          <tbody id="tokenListBody"><tr><td colspan="4" class="empty">加载中…</td></tr></tbody>
+        </table>
+      </div>
+
+      <div class="card">
         <h2>授权 API Key</h2>
         <div class="desc">直接勾选能力项，系统合成内部能力包后绑定到 Key；不出现角色。</div>
         <div class="row">
@@ -222,7 +231,13 @@
   try { token = localStorage.getItem('token') || ''; } catch (e) {}
   if (!token) { document.getElementById('needLogin').classList.remove('hide'); return; }
 
-  var orgId = '', orgs = [], members = [], roles = [], bindings = [], caps = [], tokens = [], repos = [], roleDetail = null;
+  var HIDDEN_ROLES = { blocked: 1, 'repo-maintainer': 1, 'repo-owner': 1, 'repo-reporter': 1, 'repo-writer': 1 };
+  var currentUid = '';
+  try {
+    var _payload = JSON.parse(decodeURIComponent(escape(atob(token.split('.')[1].replace(/-/g, '+').replace(/_/g, '/')))));
+    currentUid = String(_payload.sub || '');
+  } catch (e) { currentUid = ''; }
+  var orgId = '', orgs = [], members = [], roles = [], bindings = [], caps = [], tokens = [], repos = [], roleDetail = null, isPersonal = false, tokenBindings = {};
 
   function $(id) { return document.getElementById(id); }
   function esc(s) { return String(s == null ? '' : s).replace(/[&<>"]/g, function (c) { return ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'})[c]; }); }
@@ -272,21 +287,30 @@
 
   function renderMembers() {
     var body = $('membersBody');
-    if (!members.length) { body.innerHTML = '<tr><td colspan="3" class="empty">本组织暂无成员</td></tr>'; return; }
+    if (!members.length) { body.innerHTML = '<tr><td colspan="4" class="empty">本组织暂无成员</td></tr>'; return; }
     body.innerHTML = members.map(function (m) {
+      var self = String(m.user_id) === String(currentUid);
       var gs = grantsOf(subjectOf(m.user_id));
       var tags = gs.map(function (g) {
-        return '<span class="badge blue">' + esc(g.bundle_code) + ' · ' + esc(scopeLabel(g.scope_ref)) +
-          ' <a class="revoke" data-subject="' + esc(g.subject_ref) + '" data-bundle="' + esc(g.bundle_code) +
-          '" data-scope="' + esc(g.scope_ref) + '">撤销</a></span>';
+        return '<span class="badge blue role-tag" data-role="' + esc(g.bundle_code) + '">' +
+          esc(g.bundle_code) + ' · ' + esc(scopeLabel(g.scope_ref)) + '</span>';
       }).join('') || '<span class="muted">仅默认档（成员只读）</span>';
+      var ops = [];
+      if (!isPersonal) {
+        gs.forEach(function (g) {
+          if (self && (g.bundle_code === 'org-owner' || g.bundle_code === 'org-admin')) return;
+          ops.push('<button class="link revoke" data-subject="' + esc(g.subject_ref) + '" data-bundle="' +
+            esc(g.bundle_code) + '" data-scope="' + esc(g.scope_ref) + '">撤销 ' + esc(g.bundle_code) + '</button>');
+        });
+      }
       return '<tr><td><span class="avatar">' + esc((m.username || '?').slice(0, 1).toUpperCase()) + '</span>' +
-        esc(m.username || m.user_id) + '</td><td><span class="badge">' + esc(m.role) + '</span></td><td>' + tags + '</td></tr>';
+        esc(m.username || m.user_id) + '</td><td><span class="badge">' + esc(m.role) + '</span></td><td>' + tags + '</td>' +
+        '<td>' + (ops.join(' ') || '<span class="muted">—</span>') + '</td></tr>';
     }).join('');
-    Array.prototype.forEach.call(body.querySelectorAll('button[data-pick]'), function (b) {
-      b.onclick = function () { $('grantMember').value = b.dataset.pick; window.scrollTo({ top: 0, behavior: 'smooth' }); };
+    Array.prototype.forEach.call(body.querySelectorAll('.role-tag'), function (t) {
+      t.onclick = function () { showRoleDetail(t.dataset.role); };
     });
-    Array.prototype.forEach.call(body.querySelectorAll('a.revoke'), function (a) {
+    Array.prototype.forEach.call(body.querySelectorAll('button.revoke'), function (a) {
       a.onclick = function () {
         clearErr();
         api('/api/authz/bindings', { method: 'POST', body: JSON.stringify({
@@ -443,7 +467,42 @@
       var opts = tokens.map(function (t) { return { id: t.id, name: '#' + t.id + ' ' + (t.name || 'Token') }; });
       fill($('tokenSel'), opts, function (t) { return t.id; }, function (t) { return t.name; });
       fill($('keyVerifyToken'), opts, function (t) { return t.id; }, function (t) { return t.name; });
+      return Promise.all(tokens.map(function (t) {
+        return api('/api/authz/bindings?subject_ref=' + encodeURIComponent('key:' + t.id))
+          .then(function (x) { tokenBindings[t.id] = x.items || []; });
+      }));
+    }).then(renderTokenList);
+  }
+
+  function renderTokenList() {
+    var body = $('tokenListBody');
+    if (!tokens.length) { body.innerHTML = '<tr><td colspan="4" class="empty">当前用户没有 API Key</td></tr>'; return; }
+    body.innerHTML = tokens.map(function (t) {
+      var gs = tokenBindings[t.id] || [];
+      var tags = gs.map(function (g) {
+        return '<span class="badge blue">' + esc(g.bundle_code) + ' · ' + esc(scopeLabel(g.scope_ref)) + '</span>';
+      }).join(' ') || '<span class="muted">无授权</span>';
+      return '<tr><td><code>#' + esc(t.id) + '</code></td><td>' + esc(t.name || '') + '</td><td>' + tags + '</td>' +
+        '<td><button class="link" data-edit-token="' + esc(t.id) + '" data-scope="' + esc(gs.length ? gs[0].scope_ref : '') + '">编辑</button></td></tr>';
+    }).join('');
+    Array.prototype.forEach.call(body.querySelectorAll('button[data-edit-token]'), function (b) {
+      b.onclick = function () {
+        $('tokenSel').value = b.dataset.editToken;
+        if (b.dataset.scope) applyKeyScope(b.dataset.scope);
+        loadKeySelection();
+        $('keyGrantBtn').scrollIntoView({ behavior: 'smooth' });
+      };
     });
+  }
+
+  function applyKeyScope(scope) {
+    var kind = scope.indexOf('/repo:') >= 0 ? 'repo' : 'org';
+    var sel = document.querySelector('.scope-kind[data-for="key"]');
+    var repo = document.querySelector('.scope-repo[data-for="key"]');
+    if (!sel || !repo) return;
+    sel.value = kind;
+    repo.value = kind === 'repo' ? scope.split('/repo:')[1] : '';
+    refreshScopeUI('key');
   }
 
   function loadOrg() {
@@ -451,7 +510,11 @@
     orgId = $('orgSel').value;
     if (!orgId) return;
     var current = orgs.filter(function (o) { return o.id === orgId; })[0] || {};
-    $('orgDesc').textContent = (current.name || current.slug || orgId) + ' · 组织设置 / 权限';
+    isPersonal = !!current.is_personal;
+    $('grantCard').classList.toggle('hide', isPersonal);
+    var roleNav = document.querySelector('.nav-item[data-tab="roles"]');
+    if (roleNav) roleNav.classList.toggle('hide', isPersonal);
+    $('orgDesc').textContent = (current.name || current.slug || orgId) + (isPersonal ? ' · 个人空间（默认全部权限）' : ' · 组织设置 / 权限');
     $('membersBody').innerHTML = '<tr><td colspan="4" class="empty">加载中…</td></tr>';
 
     Promise.all([
@@ -463,7 +526,8 @@
     ]).then(function (res) {
       members = res[0].items || [];
       roles = (res[1].items || []).filter(function (r) {
-        return (r.is_system || r.org_id === orgId) && r.code.indexOf('platform-') !== 0 && r.code !== 'blocked';
+        return (r.is_system || r.org_id === orgId) && !HIDDEN_ROLES[r.code]
+          && r.code.indexOf('platform-') !== 0 && r.code.indexOf('key-') !== 0;
       });
       caps = res[2].items || [];
       repos = res[3].items || [];
