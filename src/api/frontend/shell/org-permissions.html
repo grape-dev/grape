@@ -423,7 +423,8 @@
     var tid = $('tokenSel').value, scope = scopeOf('key');
     if (!tid || !scope) { $('keyHint').textContent = '选择 Key 与作用范围'; return; }
     api('/api/authz/bindings?subject_ref=' + encodeURIComponent('key:' + tid)).then(function (r) {
-      var b = (r.items || []).filter(function (x) { return x.scope_ref === scope && x.status === 'active'; })[0];
+      var cands = (r.items || []).filter(function (x) { return x.scope_ref === scope && x.status === 'active'; });
+      var b = cands.filter(function (x) { return x.bundle_code === 'key-' + tid; })[0] || cands[0];
       if (!b) {
         Array.prototype.forEach.call(document.querySelectorAll('#keyCaps input'), function (c) { c.checked = false; });
         $('keyHint').textContent = '当前无授权';
