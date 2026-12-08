@@ -533,12 +533,24 @@ def test_run_parameters_are_runtime_env_with_fallback(monkeypatch):
     assert inv.backfill_limit() == 7
     assert inv.lock_timeout_seconds() == 2.5
 
+    # CS3-08：nan/inf 是 float() 能解析但语义非法的值。nan 会让
+    # threading.Lock.acquire(timeout=nan) 抛 ValueError；inf 也不是可用的
+    # 等待时长。统一按「非法值回落默认」，不做钳制藏值。
+    monkeypatch.setenv("ORG_REPO_INVENTORY_LOCK_TIMEOUT_SECONDS", "nan")
+    assert inv.lock_timeout_seconds() == 1.0
+    monkeypatch.setenv("ORG_REPO_INVENTORY_LOCK_TIMEOUT_SECONDS", "inf")
+    assert inv.lock_timeout_seconds() == 1.0
+    monkeypatch.setenv("ORG_REPO_INVENTORY_LOCK_TIMEOUT_SECONDS", "-inf")
+    assert inv.lock_timeout_seconds() == 1.0
+
 
 def test_provision_sync_delay_falls_back_on_invalid_env(monkeypatch):
     """org_provision 的同步延迟同样运行时读取、非法值回落（评审 N1 同族）。"""
     from src.domains.mgmt import org_provision
 
     monkeypatch.setenv("ORG_PROVISION_INVENTORY_SYNC_DELAY_SECONDS", "oops")
+    assert org_provision._inventory_sync_delay_seconds() == 2.0
+    monkeypatch.setenv("ORG_PROVISION_INVENTORY_SYNC_DELAY_SECONDS", "nan")
     assert org_provision._inventory_sync_delay_seconds() == 2.0
     monkeypatch.setenv("ORG_PROVISION_INVENTORY_SYNC_DELAY_SECONDS", "0.5")
     assert org_provision._inventory_sync_delay_seconds() == 0.5

@@ -1,6 +1,7 @@
 """Organization repository and default scene provisioning."""
 from __future__ import annotations
 
+import math
 import os
 import re
 import threading
@@ -47,6 +48,9 @@ def _inventory_sync_delay_seconds() -> float:
     try:
         value = float(raw)
     except (TypeError, ValueError):
+        return 2.0
+    if not math.isfinite(value):
+        # nan / inf 同属非法响应：nan 会让 `asyncio.sleep(nan)` / 定时器解析抛错。
         return 2.0
     return max(0.0, min(value, 60.0))
 

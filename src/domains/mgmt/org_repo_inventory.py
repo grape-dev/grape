@@ -22,6 +22,7 @@ VCS 命名空间：地图行只在「已关联仓库被分析」时由 ``analyze
 """
 from __future__ import annotations
 
+import math
 import os
 import threading
 from datetime import datetime, timezone
@@ -134,6 +135,10 @@ def _env_float(name: str, default: float, *, low: float, high: float) -> float:
     try:
         value = float(raw)
     except (TypeError, ValueError):
+        return default
+    if not math.isfinite(value):
+        # nan / inf 同属非法响应：inf 会被钳制藏起来，nan 会让下游
+        # `threading.Lock.acquire(timeout=nan)` 抛 ValueError（CS3-08）。
         return default
     if value < low:
         return low
