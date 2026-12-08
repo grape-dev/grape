@@ -91,9 +91,8 @@ def members(org_id: str, user: dict = Depends(get_current_user_or_api_key)):
             ).fetchall()
         items = []
         for r in rows:
-            d = dict(r)
-            items.append({"user_id": d.get("user_id") or "", "username": d.get("username") or "",
-                          "role": d.get("role") or "member"})
+            items.append({"user_id": str(r[0] or ""), "username": str(r[1] or ""),
+                          "role": str(r[2] or "member")})
         return {"items": items}
 
     return _run(run)
