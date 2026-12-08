@@ -23,7 +23,7 @@ FROZEN = {
         '.min.js': '1',
         'account-view.js': '74',
         'agent-view.js': '56',
-        'all-views.css': '188',
+        'all-views.css': '189',
         'api.js': '46',
         'app.css': '12',
         'app.js': '353',
@@ -60,7 +60,7 @@ FROZEN = {
         'repos-view.js': '80',
         'runtimes-view.js': '109',
         'sandbox-view.js': '17',
-        'scene-market.js': '68',
+        'scene-market.js': '71',
         'skills-view.js': '109',
         'tokens.css': '3',        'vue.global.prod.min.js': '1',
         'worker-name.js': '2',
@@ -173,7 +173,7 @@ def test_register_and_forgot_agree():
 # （版本, 指纹）对与上方 FROZEN（同一次提交）。
 
 # all-views.css 与其源的（页面版本, 内容指纹）配对登记
-ALL_VIEWS = ('188', '39cd65716a46b25f')  # 重算: #5486 followup——IssuesView 场景未就绪提示移 locales（t() 键名变更，.vue 字节变）
+ALL_VIEWS = ('189', '66833ef082437f68')  # 重算: merge dev head dd9d929afa (v1.4.8 dev-forward absorption) 后实测指纹
 # admin 三件：AdminView.vue（非 scoped，样式走 admin-view.css）+ 只被 admin chunk
 # 引用的 AdminChannels/AdminPlatforms（其 CSS 并入 admin-view.css，不进 all-views）
 ALL_VIEWS_EXCLUDED = {"AdminView.vue", "AdminChannels.vue", "AdminPlatforms.vue"}
