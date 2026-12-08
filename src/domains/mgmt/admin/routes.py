@@ -109,16 +109,12 @@ def admin_login(body: AdminLoginBody, response: Response, request: Request):
     # 注意：verify_admin() 已把库内 sha256 透明升级为 bcrypt（返回的是升级前快照），
     # 所以这里必须用返回快照的哈希判定，不能回读库——回读拿到的是 bcrypt，兜底会漏判。
     _meta_initial = (get_meta_value("admin_pwd_initial") or "").strip()
-    if _meta_initial == "1":
-        pwd_initial = True
-    elif _meta_initial:
-        pwd_initial = False          # 显式 0 = 已改密
-    else:
-        pwd_initial = admin_db.is_default_password_hash(admin.get("password_hash") or "")
-        if pwd_initial:
-            # R5-1：把「默认口令在用」落成持久 meta，否则首登的哈希升级会让
-            # 第二次登录走不到兜底、直接签全权 token。
-            admin_db.mark_default_password_initial(admin["username"])
+    pwd_initial = admin_db.pwd_initial_from_snapshot(
+        _meta_initial, admin.get("password_hash") or "")
+    if pwd_initial and _meta_initial != "1":
+        # R5-1：把「默认口令在用」落成持久 meta，否则首登的哈希升级会让
+        # 第二次登录走不到兜底、直接签全权 token。
+        admin_db.mark_default_password_initial(admin["username"])
     _scope = ADMIN_SCOPE_PWD_CHANGE if pwd_initial else ""
     access_token = create_access_token(admin["id"], admin["username"],
                                        admin["token_version"], role="admin",

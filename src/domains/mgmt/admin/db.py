@@ -57,12 +57,24 @@ def admin_default_password_active(username: str = "admin") -> bool:
     """
     from src.domains.mgmt.user.db import get_meta_value
     meta = (get_meta_value("admin_pwd_initial") or "").strip()
-    if meta == "1":
-        return True
     if meta:
-        return False
+        return pwd_initial_from_snapshot(meta, "")
     admin = get_admin_by_username(username)
-    return bool(admin) and is_default_password_hash(admin.get("password_hash") or "")
+    return pwd_initial_from_snapshot(meta, (admin or {}).get("password_hash") or "")
+
+
+def pwd_initial_from_snapshot(meta: str, password_hash: str) -> bool:
+    """默认口令判据的**单一实现**（登录侧传 verify_admin 的升级前快照）。
+
+    meta=1 在用；meta 显式 0 已改密；meta 缺失才用口令哈希兜底。
+    登录与 `admin_default_password_active` 共用本函数，避免同一套三分支两份拷贝。
+    """
+    m = (meta or "").strip()
+    if m == "1":
+        return True
+    if m:
+        return False
+    return is_default_password_hash(password_hash)
 
 
 def mark_default_password_initial(username: str = "admin") -> None:
