@@ -385,7 +385,9 @@ def get_current_user_or_api_key_or_admin(request: Request) -> dict:
             from src.kernel.auth_sdk.jwt_utils import verify_access_token
             _payload = verify_access_token(token)
             if _payload and _payload.get("role") == TOKEN_TYPE_ADMIN:
-                return require_admin(authorization=auth)
+                # R5-2：把 request 一并传入，否则 _admin_scope_exempt(None) 恒 False，
+                # 该链上的改密/状态豁免不可达（fail-closed，但语义与 require_admin 不一致）。
+                return require_admin(request=request, authorization=auth)
     return get_current_user_or_api_key(request)
 
 def require_user_or_takeover(user: dict = Depends(get_current_user_or_api_key)) -> dict:
