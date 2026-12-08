@@ -1979,7 +1979,7 @@ def upsert_host_failure(repo_key: str, status: str = "", step: str = "",
                         error: str = "", provider: str = "") -> bool:
     """未注册仓库的托管失败诊断落库（Issue #5472）。
 
-    独立于 managed_repos：只写 repo_host_failures 表，按 repo_key 幂等 upsert。
+    独立于 managed_repos：只写 grape_t_repo_host_failures 表，按 repo_key 幂等 upsert。
     status 为空 = 清空该仓失败记录（托管已成功/进入注册链路）。
     """
     from src.kernel.repo_key import parse_repo_key, to_repo_key
@@ -1994,14 +1994,14 @@ def upsert_host_failure(repo_key: str, status: str = "", step: str = "",
         with db_lock:
             c = _mg_db.cursor()
             cur = c.execute(
-                "UPDATE repo_host_failures SET provider=?, status=?, step=?, "
+                "UPDATE grape_t_repo_host_failures SET provider=?, status=?, step=?, "
                 "error=?, updated_at=? WHERE repo_key=?",
                 (_prov, status or "", step or "", error or "", _now, rk))
             if int(getattr(cur, "rowcount", 0) or 0) == 0:
                 try:
                     from src.kernel.id_gen import uuid7_str
                     c.execute(
-                        "INSERT INTO repo_host_failures "
+                        "INSERT INTO grape_t_repo_host_failures "
                         "(id, repo_key, provider, status, step, error, created_at, updated_at) "
                         "VALUES (?,?,?,?,?,?,?,?)",
                         (uuid7_str(), rk, _prov, status or "", step or "",
@@ -2009,7 +2009,7 @@ def upsert_host_failure(repo_key: str, status: str = "", step: str = "",
                 except Exception:
                     # 并发插入撞 UNIQUE(repo_key) → retry UPDATE
                     c.execute(
-                        "UPDATE repo_host_failures SET provider=?, status=?, step=?, "
+                        "UPDATE grape_t_repo_host_failures SET provider=?, status=?, step=?, "
                         "error=?, updated_at=? WHERE repo_key=?",
                         (_prov, status or "", step or "", error or "", _now, rk))
             _mg_db.commit()
@@ -2034,7 +2034,7 @@ def get_host_failure(repo_key: str) -> "dict | None":
             c = _mg_db.cursor()
             c.execute(
                 "SELECT repo_key, provider, status, step, error, updated_at "
-                "FROM repo_host_failures WHERE repo_key=?", (rk,))
+                "FROM grape_t_repo_host_failures WHERE repo_key=?", (rk,))
             row = c.fetchone()
     except Exception as e:
         log.warning(f"get_host_failure failed repo={rk}: {e}")
@@ -2054,7 +2054,7 @@ def clear_host_failure(repo_key: str) -> int:
     try:
         with db_lock:
             c = _mg_db.cursor()
-            cur = c.execute("DELETE FROM repo_host_failures WHERE repo_key=?", (rk,))
+            cur = c.execute("DELETE FROM grape_t_repo_host_failures WHERE repo_key=?", (rk,))
             _mg_db.commit()
             return int(getattr(cur, "rowcount", 0) or 0)
     except Exception as e:
@@ -2070,7 +2070,7 @@ def upsert_host_status(repo_key: str, status: str = "", step: str = "", error: s
     """写入托管失败诊断（Issue #3427 / #5472）。
 
     失败出口统一调用本函数。注册仓写 managed_repos.host_*（既有口径）；
-    未注册仓写独立 repo_host_failures 表（Issue #5472：失败必须可查询）。
+    未注册仓写独立 grape_t_repo_host_failures 表（Issue #5472：失败必须可查询）。
     **绝不把诊断 INSERT 进 managed_repos 主表**——那会让
     `managed_repo_exists` 由 False 变 True，短路 repair_host 未注册仓自证放行
     （Issue #671）、绕过 bind_repo_bot_token 的 404 守卫。

@@ -3336,7 +3336,7 @@ def get_repo_host_failure(owner: str, repo: str,
                           user: dict = Depends(require_no_session_token)):
     """查询最近一次托管失败阶段/原因（含未注册仓库，Issue #5472）。
 
-    注册仓读 managed_repos.host_*；未注册仓读 repo_host_failures。只返回阶段与
+    注册仓读 managed_repos.host_*；未注册仓读 grape_t_repo_host_failures。只返回阶段与
     可读原因，不含 token/内部 URL。未传 provider 时对跨平台候选逐仓探测，避免
     github/gitee 的未注册失败记录被默认 gitcode 前缀遮蔽（Issue #5472 复审 minor）。
     """

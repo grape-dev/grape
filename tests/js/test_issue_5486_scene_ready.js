@@ -55,14 +55,23 @@ function anonFnAfter(marker) {
   throw new Error(marker + ' 括号不闭合');
 }
 
-// 用例文案取组件内真实默认值，避免测试自带一份「假文案」。
-function defaultText(key) {
-  const m = src.match(new RegExp("'" + key.replace(/\./g, '\\.') + "':\\s*'([^']*)'"));
-  if (!m) throw new Error('缺少默认文案 ' + key);
-  return m[1];
+// 用例文案改从 locales tasks.json 取（e80340ea 起 IssuesView 的未就绪文案已移出组件，
+// 组件内自带「假文案」的兜底默认值已删，测试必须与 locales 单一事实源对齐）。
+const LOCALES_ZH = JSON.parse(
+  fs.readFileSync(
+    path.resolve(__dirname, '../../src/api/frontend/shell/locales/zh/tasks.json'),
+    'utf8',
+  ),
+);
+function localeText(key) {
+  const val = key.split('.').reduce(function (o, k) {
+    return o == null ? o : o[k];
+  }, LOCALES_ZH);
+  if (typeof val !== 'string') throw new Error('缺少 locales 文案 ' + key);
+  return val;
 }
-const NOT_READY_TAG = defaultText('create.scene_not_ready');
-const NOT_READY_HINT = defaultText('create.scene_not_ready_hint');
+const NOT_READY_TAG = localeText('create.scene_not_ready_suffix');
+const NOT_READY_HINT = localeText('create.scene_not_ready_hint');
 
 // ── 极简 Vue 模板绑定求值（只覆盖本片段用到的 {{ }} 与 :attr）──
 function evalExpr(expr, scope) {
@@ -104,7 +113,7 @@ const FIXTURE = [
     };
   };
   const t = function (key) {
-    if (key === 'create.scene_not_ready') return NOT_READY_TAG;
+    if (key === 'create.scene_not_ready_suffix') return NOT_READY_TAG;
     if (key === 'create.scene_not_ready_hint') return NOT_READY_HINT;
     return key;
   };

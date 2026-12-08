@@ -35,7 +35,7 @@ def _clean():
         c = db.cursor()
         for sql, params in (
             ("DELETE FROM managed_repos WHERE repo_key IN (?,?,?,?)", _keys),
-            ("DELETE FROM repo_host_failures WHERE repo_key IN (?,?,?,?)", _keys),
+            ("DELETE FROM grape_t_repo_host_failures WHERE repo_key IN (?,?,?,?)", _keys),
         ):
             try:
                 c.execute(sql, params)

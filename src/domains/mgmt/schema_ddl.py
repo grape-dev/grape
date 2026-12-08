@@ -38,7 +38,7 @@ CREATE TABLE IF NOT EXISTS grape_t_patrol_findings (
 """
 
 _REPO_HOST_FAILURES_DDL = """
-CREATE TABLE IF NOT EXISTS repo_host_failures (
+CREATE TABLE IF NOT EXISTS grape_t_repo_host_failures (
     id          TEXT PRIMARY KEY,             -- uuid（新表主键一律 UUID，禁自增）
     repo_key    TEXT NOT NULL,
     provider    VARCHAR(32) DEFAULT '',

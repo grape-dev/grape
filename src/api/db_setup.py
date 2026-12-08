@@ -14514,28 +14514,72 @@ register_migration(
 # ===== Issue #5472：未注册仓库托管失败诊断落库（202611280009）=====
 # 背景：内部要求未注册仓库托管失败也要可查询（阶段 + 原因码），但 upsert_host_status
 # 不得往 managed_repos 插诊断行（会污染 managed_repo_exists，短路 repair-host 自证放行）。
-# 因此新增独立失败表 repo_host_failures，按 repo_key 唯一 upsert；注册仓仍走
+# 因此新增独立失败表 grape_t_repo_host_failures，按 repo_key 唯一 upsert；注册仓仍走
 # managed_repos.host_* 既有诊断列。取号前已 fetch origin/weekly-mys 并 grep 占用号，
 # 基线最大 202611280008，本号顺延（#3759）。
-def _fn_create_repo_host_failures() -> None:
+def _fn_create_grape_t_repo_host_failures() -> None:
     with db_lock:
         db.execute(_REPO_HOST_FAILURES_DDL)
         db.commit()
 
 
-def _postcheck_repo_host_failures() -> None:
+def _postcheck_grape_t_repo_host_failures() -> None:
     with db_lock:
         c = db.cursor()
-        if not _table_present(c, "repo_host_failures"):
+        if not _table_present(c, "grape_t_repo_host_failures"):
             raise RuntimeError(
-                "202611280009 post_check 未收敛：repo_host_failures 缺表（不盖章，下次启动重试）")
-    log.info("202611280009 post_check 通过：repo_host_failures 在位")
+                "202611280009 post_check 未收敛：grape_t_repo_host_failures 缺表（不盖章，下次启动重试）")
+    log.info("202611280009 post_check 通过：grape_t_repo_host_failures 在位")
 
 
 register_migration(
     version="202611280009",
     name="issue5472-repo-host-failures",
     kind="safe",
-    fn=_fn_create_repo_host_failures,
-    post_check=_postcheck_repo_host_failures,
+    fn=_fn_create_grape_t_repo_host_failures,
+    post_check=_postcheck_grape_t_repo_host_failures,
+)
+# ===== MR !3383 R1-F6：表名规范，repo_host_failures → grape_t_repo_host_failures
+# （202612080001）=====
+# 背景：架构第 1 轮 BLOCKED 项——新表违反命名规范（非 legacy 白名单表一律
+# grape_t_ 前缀）。202611280009 在部分环境已盖章建出旧名表，本号增量做
+# ALTER TABLE RENAME 收敛；未跑过旧号的全新库直接按新 DDL 建新名表，本号幂等跳过。
+# 取号前已 grep 源码注册号，基线最大 202612070002，本号顺延。
+def _fn_rename_repo_host_failures() -> None:
+    with db_lock:
+        c = db.cursor()
+        old = _table_present(c, "repo_host_failures")
+        new = _table_present(c, "grape_t_repo_host_failures")
+        if old and not new:
+            c.execute("ALTER TABLE repo_host_failures RENAME TO "
+                      "grape_t_repo_host_failures")
+            db.commit()
+        elif not old and not new:
+            # 两表都不在（异常落库序列）——直接按新 DDL 幂等建表，不留空转。
+            db.execute(_REPO_HOST_FAILURES_DDL)
+            db.commit()
+        elif old and new:
+            # 旧新并存（异常态：改名号与建表号同库乱序落库）——不猜数据归属，
+            # 抛错不盖章，留人工对账。
+            raise RuntimeError("202612080001 repo_host_failures 与 "
+                               "grape_t_repo_host_failures 并存，需人工对账")
+
+
+def _postcheck_rename_repo_host_failures() -> None:
+    with db_lock:
+        c = db.cursor()
+        if not _table_present(c, "grape_t_repo_host_failures"):
+            raise RuntimeError(
+                "202612080001 post_check 未收敛：grape_t_repo_host_failures "
+                "缺表（不盖章，下次启动重试）")
+    log.info("202612080001 post_check 通过：grape_t_repo_host_failures 在位")
+
+
+register_migration(
+    version="202612080001",
+    name="rename-repo-host-failures-table",
+    kind="safe",
+    domains=("mgmt",),
+    fn=_fn_rename_repo_host_failures,
+    post_check=_postcheck_rename_repo_host_failures,
 )

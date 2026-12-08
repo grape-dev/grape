@@ -5633,7 +5633,7 @@ def api_token_list(user_id) -> list[tuple]:
 REPO_KEY_TABLES = ("event_route_config", "agent_shared_knowledge",
                    "devops_pipeline_scene", "pipeline_instances",
                    # Issue #5472：未注册仓托管失败诊断随仓库级联清理，避免残留。
-                   "repo_host_failures")
+                   "grape_t_repo_host_failures")
 
 
 def _mg_existing_tables(c) -> set:

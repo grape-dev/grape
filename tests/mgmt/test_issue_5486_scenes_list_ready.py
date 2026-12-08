@@ -34,7 +34,7 @@ def _call(monkeypatch, scene_type: str, readiness: dict):
     monkeypatch.setattr(pc, "_count_scenes_from_db", lambda *a, **kw: 1)
     monkeypatch.setattr(sd, "build_skill_display_map", lambda **kw: {})
     monkeypatch.setattr(sd, "resolve_node_skill_display", lambda *a, **kw: "")
-    monkeypatch.setattr(st, "_attach_node_scope_checks", lambda nodes, *a: nodes)
+    monkeypatch.setattr(st, "_attach_node_scope_checks", lambda nodes, *a, **kw: nodes)
     monkeypatch.setattr(sp, "scene_skill_readiness", lambda *a, **kw: readiness)
     return routes.list_scenes_with_pipeline(user={"id": "1"}, repo="foo/bar")
 
