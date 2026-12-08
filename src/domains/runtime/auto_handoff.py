@@ -25,6 +25,7 @@ from src.kernel.config import log
 STATUS_DISPATCHED = "dispatched"
 STATUS_IDEMPOTENT = "idempotent"
 STATUS_SKIPPED = "skipped"
+STATUS_WAITING = "waiting"
 STATUS_FAILED = "failed"
 
 
@@ -47,6 +48,22 @@ def _issue_row(repo_key: str, ident: str):
             "WHERE repo_key=? AND issue_number=? ORDER BY id LIMIT 1",
             (repo_key, ident),
         ).fetchone()
+
+
+def _wait_for_dispatch(cur_node: dict, next_node: dict) -> bool:
+    """当前节点是否必须等组织下派批次终态后再推进（Issue #2270）。
+
+    语义判定而不是写死 id：组织下派节点、org-dispatch-cli 技能、下一节点是
+    组织聚合，或节点显式声明 ``wait_for_dispatch=true``（用户自建需求下派场景
+    用该字段与普通场景区分）。
+    """
+    cur = cur_node or {}
+    nxt = next_node or {}
+    if cur.get("wait_for_dispatch") or nxt.get("wait_for_dispatch"):
+        return True
+    return (str(cur.get("id") or "") == "org_dispatch"
+            or str(cur.get("skill") or "") == "org-dispatch-cli"
+            or str(nxt.get("skill") or "") == "org-aggregate-cli")
 
 
 def _next_target(repo_key: str, scene_id: str, agent_type: str) -> tuple[str, str]:
@@ -182,6 +199,26 @@ def dispatch_next_node(task: dict, *, source: str = "stream_end") -> dict:
             out["reason"] = skip_reason
             return out
 
+        # Issue #2270：组织下派节点必须等批次所有 target 终态后再推进聚合，
+        # 不允许 stream_end 自动交办提前把 qa 建出来。用户自建“需求下派”场景
+        # 通过节点字段 wait_for_dispatch=true 声明同语义（与普通场景区分）。
+        try:
+            from src.api.pipeline_config import get_pipeline_transition
+
+            _tr = get_pipeline_transition(scene_id, agent_type, repo_key=repo_key) or {}
+        except Exception as exc:  # noqa: BLE001 - 场景解析失败不阻断后续既有判定
+            log.warning(f"[auto-handoff] transition lookup failed "
+                        f"repo={repo_key} scene={scene_id} agent={agent_type}: {exc}")
+            _tr = {}
+        if _wait_for_dispatch(_tr.get("node") or {}, _tr.get("next_node") or {}):
+            out.update(status=STATUS_WAITING, target_agent=target,
+                       reason="wait_for_dispatch")
+            _record(task_id, status=STATUS_WAITING, target=target,
+                    reason="wait_for_dispatch")
+            log.info(f"[auto-handoff] {repo_key}#{ident} {agent_type} -> {target} "
+                     f"waiting for dispatch terminal (scene={scene_id})")
+            return out
+
         source_seq = int(task.get("event_seq") or 0)
         idem_key = idempotency_key(ident, target)
         existing = _existing_handoff(repo_key, ident, target, source_seq, idem_key)
@@ -273,6 +310,9 @@ def dispatch_next_node(task: dict, *, source: str = "stream_end") -> dict:
             "idempotency_key": idem_key,
             "auto_handoff": True,
         }
+        # Issue #6092：enqueue 前 prompt_builder 需要 evt["payload"]（正常 A2A
+        # 事件从库里加载自带 payload；自动交办是手工合成 evt，必须显式补齐）。
+        evt["payload"] = payload
         kind, value = append_guarded_a2a_event(
             repo_key, ident, target, scene_id,
             title=title,

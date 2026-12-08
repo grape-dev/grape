@@ -10,6 +10,7 @@ from fastapi import APIRouter, HTTPException, Depends, UploadFile, File, Query, 
 from pydantic import BaseModel
 
 from src.kernel.domain_db import cursor as _domain_cursor
+from src.kernel.org_scope import engine_visible_for_org
 from src.api.deps import get_current_user_or_api_key, require_no_session_token, require_org_member
 from src.api.auth_caps import bound_repo_key, is_repo_session, is_worker_or_api_key
 from src.api.oauth_token import with_oauth_token
@@ -3138,6 +3139,9 @@ class SceneNodeInput(BaseModel):
     mode: str = "emit"
     next: str = "done"
     handoff: str = "a2a"
+    # 需求下派节点：等组织下派批次所有 target 终态后，聚合节点才推进。
+    # 普通场景/普通节点默认 False；用户自建需求下派场景显式置 True。
+    wait_for_dispatch: bool = False
     skip: list = []
     enabled: bool = True
     engine_runtime_ids: list = []
@@ -3708,8 +3712,8 @@ def _scene_copy_allowed_engines(repo_key: str, username: str, org_id: str = ""):
             if _rid in _seen:
                 continue
             _seen.add(_rid)
-            # Issue #2265：global 引擎（org_id=''）平台共享，团队组织场景也可绑定
-            if _filter_org and str(e.get("org_id") or "") and str(e.get("org_id")) != _filter_org:
+            # Issue #2265 / org_id 归一：公共引擎（''）平台共享，只隔离其它组织引擎
+            if not engine_visible_for_org(e, _filter_org):
                 continue
             _ids_out.append(_rid)
         _cache[role] = _ids_out

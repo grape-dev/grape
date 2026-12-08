@@ -4020,12 +4020,9 @@ def _org_key(v) -> str:
       - 真实归属值归一为去空白字符串（5 / '5' / ' 5 ' → '5'）。
     接受行 dict（取 org_id 字段）或裸 org_id 值，供端点判定与 _org_unassigned 共用。
     """
-    if isinstance(v, dict):
-        v = v.get("org_id")
-    if not v:
-        return ""
-    key = str(v).strip()
-    return "" if key in ("0", "None") else key
+    from src.kernel.org_scope import normalize_org_id
+
+    return normalize_org_id(v)
 
 
 def _org_unassigned(v) -> bool:

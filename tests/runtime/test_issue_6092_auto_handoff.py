@@ -40,7 +40,9 @@ def _wipe():
     with db_lock:
         c = db.cursor()
         for tid in ("t-6092a", "t-6092a-idem", "t-6092a-offline",
-                    "t-6092a-term", "t-6092a-final"):
+                    "t-6092a-term", "t-6092a-final", "t-6092a-payload",
+                    "t-6092a-wait", "t-6092a-custom-wait",
+                    "t-6092a-final-wait"):
             c.execute("DELETE FROM agent_tasks WHERE id=?", (tid,))
         c.execute("DELETE FROM issue WHERE repo_key=? AND issue_number=?", (REPO, str(ISSUE_NUM)))
         c.execute("DELETE FROM devops_pipeline_scene WHERE scene_id='scene-6092a'")
@@ -71,6 +73,11 @@ def _seed_scene(agent_type="coding", nodes=None):
             (REPO, str(ISSUE_NUM)),
         )
         db.commit()
+    try:
+        from src.api.pipeline_config import invalidate_scene_cache
+        invalidate_scene_cache("scene-6092a", REPO)
+    except Exception:
+        pass
 
 
 def _seed_task(task_id="t-6092a", agent_type="coding", status="running"):
@@ -180,3 +187,89 @@ def test_finalize_auto_handoff_success_skips_resume(monkeypatch):
         row = db.cursor().execute(
             "SELECT status FROM agent_tasks WHERE id='t-6092a-final'").fetchone()
     assert row[0] == "completed"
+
+# ===== Issue #6092 补修：合成 evt 必须带 payload；组织下派必须等批次终态 =====
+
+ORG_NODES = [
+    {"id": "org_intake", "tag": "issue", "skill": "org-intake-cli",
+     "next": "org_dispatch", "handoff": "a2a"},
+    {"id": "org_dispatch", "tag": "coding", "skill": "org-dispatch-cli",
+     "next": "org_aggregate", "handoff": "a2a", "wait_for_dispatch": True},
+    {"id": "org_aggregate", "tag": "qa", "skill": "org-aggregate-cli",
+     "next": "done", "handoff": "complete"},
+]
+
+
+def test_auto_handoff_event_carries_payload_for_prompt(monkeypatch):
+    """正常节点自动交办：合成 evt 必须自带 payload，否则 prompt 构建必挂。"""
+    _seed_scene(nodes=[
+        {"id": "coding", "tag": "coding", "next": "qa", "handoff": "a2a"},
+        {"id": "qa", "tag": "qa", "next": "done", "handoff": "complete"},
+    ])
+    task = _seed_task("t-6092a-payload")
+    _patch_success(monkeypatch)
+    captured = {}
+
+    def _cap(repo_key, seq, target, backend, skill_name, evt, *a, **k):
+        captured["evt"] = dict(evt)
+        return "t-auto-child"
+
+    monkeypatch.setattr(ep, "_enqueue_pipeline_task", _cap)
+    res = ah.dispatch_next_node(task, source="stream_end")
+    assert res["status"] == ah.STATUS_DISPATCHED, res
+    evt = captured["evt"]
+    assert "payload" in evt, evt
+    assert str(evt["payload"]["issue_number"]) == str(ISSUE_NUM)
+    assert evt["payload"]["auto_handoff"] is True
+    # prompt_builder 第一行读 evt['payload']，必须能构建成功
+    from src.kernel.prompt_builder import build_devops_agent_prompt
+
+    build_devops_agent_prompt(evt, [], "", ["qa"], agent_type="qa")
+
+
+def test_dispatch_node_waits_for_batch_terminal(monkeypatch):
+    """组织下派节点：batch 未终态前不得自动 A2A 到 org_aggregate。"""
+    _seed_scene(nodes=ORG_NODES)
+    task = _seed_task("t-6092a-wait")
+    _patch_success(monkeypatch)
+    monkeypatch.setattr(ep, "_enqueue_pipeline_task", lambda *a, **k: (
+        (_ for _ in ()).throw(AssertionError("dispatch node must not enqueue qa"))))
+    res = ah.dispatch_next_node(task, source="stream_end")
+    assert res["status"] == ah.STATUS_WAITING, res
+    assert res["target_agent"] == "org_aggregate"
+    assert res["reason"] == "wait_for_dispatch"
+    assert _events() == []
+
+
+def test_custom_scene_wait_flag_waits_like_org_dispatch(monkeypatch):
+    """用户自建需求下派场景：节点 wait_for_dispatch=true 即同语义等待。"""
+    _seed_scene(nodes=[
+        {"id": "my_demand_intake", "tag": "issue", "skill": "custom-intake",
+         "next": "my_dispatch", "handoff": "a2a"},
+        {"id": "my_dispatch", "tag": "coding", "skill": "custom-dispatch-cli",
+         "next": "my_aggregate", "handoff": "a2a", "wait_for_dispatch": True},
+        {"id": "my_aggregate", "tag": "qa", "skill": "custom-aggregate-cli",
+         "next": "done", "handoff": "complete"},
+    ])
+    task = _seed_task("t-6092a-custom-wait")
+    _patch_success(monkeypatch)
+    monkeypatch.setattr(ep, "_enqueue_pipeline_task", lambda *a, **k: (
+        (_ for _ in ()).throw(AssertionError("custom dispatch node must wait"))))
+    res = ah.dispatch_next_node(task, source="stream_end")
+    assert res["status"] == ah.STATUS_WAITING, res
+    assert res["target_agent"] == "my_aggregate"
+    assert res["reason"] == "wait_for_dispatch"
+
+
+def test_finalize_waiting_skips_missing_handoff_alert(monkeypatch):
+    """等待批次终态不是“缺交接”：不得 register_missing/告警。"""
+    _seed_scene(nodes=ORG_NODES)
+    _seed_task("t-6092a-final-wait")
+    monkeypatch.setattr(ah, "dispatch_next_node",
+                        lambda task, source="stream_end": {
+                            "status": "waiting", "target_agent": "qa",
+                            "seq": 0, "reason": "wait_for_dispatch", "source": source})
+    monkeypatch.setattr(hg, "register_missing_handoff",
+                        lambda *a, **k: (_ for _ in ()).throw(
+                            AssertionError("waiting must not register missing handoff")))
+    assert svc.finalize_by_stream_end("t-6092a-final-wait", "stream ended", 0) is True
