@@ -33,6 +33,13 @@ router = APIRouter(prefix="/api/repos", tags=["repos"])
 # 仓库列表缓存有效期（秒）：超过后自动从 GitCode 重新拉取
 REPOS_CACHE_TTL = 1800  # 30 分钟（避免频繁触发 GitCode N+1 权限查询）
 
+# 托管仓库元数据（name/full_name）刷新 TTL（秒）：进入托管列表页时按仓库
+# 从 GitCode 拉取最新仓库名并回写本地，避免每次请求全量拉取。
+MANAGED_REPO_META_TTL = float(
+    os.environ.get("GRAPE_MANAGED_REPO_META_TTL_SECONDS", "300") or 300)
+_managed_meta_refreshed_at: dict[str, float] = {}
+_managed_meta_lock = threading.Lock()
+
 # 单轮多平台回源的整轮截止时间（秒）：超时平台按失败处理，避免单个 provider 挂起
 # 长期占用 singleflight key、拖住首次同步请求。
 # env 解析：空/非数字 → 回退默认 20s（不阻断应用启动）；<=0 → None = 显式关闭
@@ -3599,6 +3606,111 @@ def repair_host(owner: str, repo: str, provider: str = Query("", description="�
             "message": "托管已修复（webhook 已就绪）" if _use_path_b else "托管已修复（bot 已加入成员，webhook 已就绪）"}
 
 
+def _managed_meta_is_stale(repo_key: str, now: float) -> bool:
+    if MANAGED_REPO_META_TTL <= 0:
+        return True
+    with _managed_meta_lock:
+        ts = _managed_meta_refreshed_at.get(repo_key)
+    return ts is None or now - ts > MANAGED_REPO_META_TTL
+
+
+def _mark_managed_meta_refreshed(repo_key: str, now: float) -> None:
+    with _managed_meta_lock:
+        _managed_meta_refreshed_at[repo_key] = now
+        if len(_managed_meta_refreshed_at) > 4096:
+            ordered = sorted(_managed_meta_refreshed_at.items(), key=lambda kv: kv[1])
+            for key, _ in ordered[:len(ordered) // 2]:
+                _managed_meta_refreshed_at.pop(key, None)
+
+
+def _refresh_managed_repo_metadata(user: dict, repos: list[dict]) -> None:
+    """进入托管列表页时按仓库最新元数据兜底刷新（Issue #6277）。
+
+    GitCode 侧仓库改名后本地托管登记仍留旧名；读路径按仓库当前名向 GitCode 拉取
+    最新 name/full_name，命中改名时回写本地记录的展示字段。只更新 name/full_name，
+    不改 repo_key 主键与 webhook/凭据，避免列表查询触发跨域迁移。
+
+    失败一律回退本地缓存旧值（fail-open）：单个仓库查询/回写失败不阻断列表。
+    """
+    if not repos:
+        return
+    from src.kernel.repo_key import parse_repo_key, from_repo_key
+    from src.domains.runtime.public import VcsApiClient, list_vcs_platforms
+
+    username = str(user.get("username") or "")
+    if not username:
+        try:
+            from src.domains.mgmt.auth.grape_account_db import get_grape_account_by_id
+            username = (get_grape_account_by_id(user.get("id")) or {}).get("username", "") or ""
+        except Exception:
+            username = ""
+    user_id = user.get("id") or 0
+    try:
+        known_platforms = set(list_vcs_platforms())
+    except Exception:
+        known_platforms = set()
+
+    token_cache: dict[str, str] = {}
+    now = time.time()
+    for r in repos:
+        repo_key = r.get("repo_key") or ""
+        if not repo_key or not _managed_meta_is_stale(repo_key, now):
+            continue
+        provider, owner, repo_name = parse_repo_key(repo_key)
+        if not owner or not repo_name:
+            _mark_managed_meta_refreshed(repo_key, now)
+            continue
+        if known_platforms and provider not in known_platforms:
+            _mark_managed_meta_refreshed(repo_key, now)
+            continue
+        if provider not in token_cache:
+            token_cache[provider] = _probe_repo_token(username, user_id, provider)
+        token = token_cache[provider]
+        if not token:
+            continue
+        try:
+            info = VcsApiClient(provider, token, owner, repo_name).get_repo_info(timeout=5) or {}
+        except Exception as e:
+            log.warning(f"managed metadata refresh: get_repo_info failed for {repo_key}: {e}")
+            _mark_managed_meta_refreshed(repo_key, now)
+            continue
+        if not isinstance(info, dict) or info.get("error"):
+            _mark_managed_meta_refreshed(repo_key, now)
+            continue
+
+        new_full = str(info.get("full_name") or "").strip()
+        if not new_full:
+            new_full = str(info.get("path_with_namespace") or "").strip()
+        new_name = str(info.get("name") or "").strip()
+        if not new_full:
+            _mark_managed_meta_refreshed(repo_key, now)
+            continue
+        new_owner, _, new_repo = new_full.rpartition("/")
+        new_name = new_name or new_repo
+        if not new_owner or not new_repo:
+            _mark_managed_meta_refreshed(repo_key, now)
+            continue
+
+        current_full = from_repo_key(repo_key)
+        stored_name = str(r.get("repo_name") or "")
+        if new_full == current_full and new_name == stored_name:
+            _mark_managed_meta_refreshed(repo_key, now)
+            continue
+
+        if user_db.update_managed_repo_metadata(repo_key, new_owner, new_name, new_full):
+            r["repo_owner"] = new_owner
+            r["repo_name"] = new_name
+            r["full_name"] = new_full
+            try:
+                from src.kernel import repo_rename
+                repo_rename.remember_rename(
+                    provider, info.get("id") or "", current_full, new_full,
+                    source="managed_list_refresh")
+            except Exception as e:
+                log.debug(f"managed metadata refresh: rename cache write skipped: {e}")
+        _mark_managed_meta_refreshed(repo_key, now)
+
+
 @router.get("/managed", operation_id="repos_managed", summary="List managed repositories", description="Lists repositories hosted by the platform for the current user. Issue #4962: ?q=<substring> filters rows by project name or repo key (name / full_name / <provider>:<owner>/<repo>, case-insensitive, trimmed), every row carries is_favorite/favorite_at, and favorited rows always sort first (most recently favorited first).")
 def list_managed_repos(user: dict = Depends(require_org_member), q: str = ""):
     org_id = user.get("org_id", "")
@@ -3612,6 +3724,9 @@ def list_managed_repos(user: dict = Depends(require_org_member), q: str = ""):
         except Exception:
             _personal_org = False
     repos = user_db.get_managed_repos(user["id"], org_id=org_id, personal_org=_personal_org)
+    # Issue #6277：进入托管列表页时按仓库最新元数据兜底刷新 name/full_name，
+    # 修复 GitCode 侧仓库改名后列表仍展示旧仓库名（TTL 控制刷新频率）。
+    _refresh_managed_repo_metadata(user, repos)
     # Issue #4241：webhook 三态（ok/stale/absent/unknown）。权威地址取一次，
     # 逐行只做前缀比对（零远程调用，列表接口不做 VCS 查询）。
     _wh_authority = user_db.get_webhook_url()
