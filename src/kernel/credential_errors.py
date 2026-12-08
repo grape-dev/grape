@@ -32,6 +32,10 @@ class CredentialErrorCode(str, Enum):
     CRITERIA_REPO_NOT_ALLOWED = "CRITERIA_REPO_NOT_ALLOWED"      # 目标仓不在受控名单 → 403
     CRITERIA_REPO_PROVIDER_AMBIGUOUS = "CRITERIA_REPO_PROVIDER_AMBIGUOUS"  # 同名仓多平台登记、缺前缀 → 403
     CRITERIA_REPO_USER_PAT_MISSING = "CRITERIA_REPO_USER_PAT_MISSING"  # 用户未绑平台 PAT → 424
+    # ---- Issue #6174：workflow scope（.github/workflows 写能力）缺失 ----
+    # 424 语义：可自助修复的凭据能力缺失（补齐 scope / 换凭据即恢复），不是服务端故障，
+    # 也不是仓库不存在；换券端点与推送预检共用本码，CLI 侧据此输出结构化指引且不重试。
+    WORKFLOW_SCOPE_REQUIRED = "WORKFLOW_SCOPE_REQUIRED"
 
 
 # 各错误码的可行动文案（用户可直接照做）
@@ -77,7 +81,57 @@ CREDENTIAL_ERROR_MESSAGES: dict[str, str] = {
     CredentialErrorCode.CRITERIA_REPO_USER_PAT_MISSING.value: (
         "受控判据仓校验已通过，但当前用户在平台未绑定对应 VCS 账号 / PAT，无法以用户身份执行 git 写："
         "请在个人设置绑定平台账号或 PAT 后重试"),
+    # ---- Issue #6174：workflow scope 缺失（含「所需权限 / 补齐方式 / 降级路径 / 不要重试」）----
+    CredentialErrorCode.WORKFLOW_SCOPE_REQUIRED.value: (
+        "本次改动声明需要推送 workflow 文件（.github/workflows/*），但当前推送凭据的 "
+        "workflows_write 能力位未确认具备：远端会以「refusing to allow a Personal Access "
+        "Token to create or update workflow without workflow scope」拒绝，且重试不会改变结果。"
+        "补齐方式：重新创建带 workflow 写权限的凭据后重新绑定——经典 PAT 勾选 workflow（及 repo）；"
+        "细粒度 PAT 勾选 Workflows: Read and write；GitHub App token 在 App 安装配置中开启 "
+        "Workflows 写权限；仓库级/平台级 Bot 令牌由维护者更换。"
+        "降级路径：把 CI 文件改动拆到独立提交/任务，交由具备该权限的凭据或人工通道交付，"
+        "本次任务不带 .github/workflows/* 推送。"),
 }
+
+# Issue #6174：workflow 能力位键名（平台卡字段名即契约键，CLI/前端按此对齐）。
+WORKFLOW_CAPABILITY_KEY = "workflows_write"
+# Issue #6174：仓库级「本仓任务需要推送 workflow 文件」开关的 rc 表 cred_type（默认 false）。
+WORKFLOW_REQUIREMENT_CRED_TYPE = "requires_workflow_write"
+
+
+def workflow_scope_required_detail(provider_name: str = "", *,
+                                   capability_source: str = "",
+                                   requirement: str = "",
+                                   workflow_files: "list | tuple" = ()) -> dict:
+    """Issue #6174：`WORKFLOW_SCOPE_REQUIRED`（424）的单一 detail 构造器。
+
+    换券端点（GET /api/repos/{owner}/{repo}/git-credential）与推送预检共用，
+    避免文案/字段两处漂移。``capability_source`` 指明结论来源（repo_bot /
+    global_bot / pat / login_channel / declared_restricted / scope_probe /
+    git_proxy / unknown），``requirement`` 指明声明来源（repo_switch /
+    task_header / push_precheck），二者只含枚举值，不泄露 token 内容。
+    """
+    files = [str(f).replace("\\", "/") for f in (workflow_files or [])]
+    detail = credential_error_detail(CredentialErrorCode.WORKFLOW_SCOPE_REQUIRED.value,
+                                     provider_name)
+    detail.update({
+        "capability": WORKFLOW_CAPABILITY_KEY,
+        "capability_source": capability_source or "unknown",
+        "requirement": requirement or "unspecified",
+        "workflow_files": files[:10],
+    })
+    if files:
+        detail["message"] = (f"{detail['message']} 本次改动涉及 {len(files)} 个 workflow 文件"
+                             f"（{', '.join(files[:3])}{'…' if len(files) > 3 else ''}）。")
+    detail["guide"] = [
+        "补齐推送凭据的 workflow 写权限后重新绑定（经典 PAT 勾选 workflow；"
+        "细粒度 PAT 勾选 Workflows: Read and write）",
+        "或由维护者更换仓库级/平台级 Bot 令牌为具备 workflow 权限的令牌",
+        "降级：把 .github/workflows/* 改动拆成独立提交/任务，由具备该权限的通道交付",
+    ]
+    detail["do_not_retry"] = True
+    return detail
+
 
 # 错误码 → HTTP 状态码（Spec：401/403 分层）
 CREDENTIAL_ERROR_HTTP_STATUS: dict[str, int] = {
@@ -94,6 +148,8 @@ CREDENTIAL_ERROR_HTTP_STATUS: dict[str, int] = {
     CredentialErrorCode.CRITERIA_REPO_NOT_ALLOWED.value: 403,
     CredentialErrorCode.CRITERIA_REPO_PROVIDER_AMBIGUOUS.value: 403,
     CredentialErrorCode.CRITERIA_REPO_USER_PAT_MISSING.value: 424,
+    # Issue #6174：workflow 能力缺失同样是「可自助修复的配置缺失」→ 424
+    CredentialErrorCode.WORKFLOW_SCOPE_REQUIRED.value: 424,
 }
 
 
@@ -131,7 +187,10 @@ __all__ = [
     "CredentialErrorCode",
     "CREDENTIAL_ERROR_MESSAGES",
     "CREDENTIAL_ERROR_HTTP_STATUS",
+    "WORKFLOW_CAPABILITY_KEY",
+    "WORKFLOW_REQUIREMENT_CRED_TYPE",
     "credential_error_detail",
     "credential_error_code_for",
     "credential_error_detail_for",
+    "workflow_scope_required_detail",
 ]
