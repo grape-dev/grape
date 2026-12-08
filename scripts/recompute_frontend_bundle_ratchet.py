@@ -94,9 +94,10 @@ def _rewrite_tables(mod, actual: dict) -> None:
     shipped_lines.append("}")
 
     text = TEST_FILE.read_text(encoding="utf-8")
-    text = re.sub(r"FROZEN = \{.*?\n\}\n", "\n".join(frozen_lines) + "\n", text,
+    # 表尾可能是独立 `}` 行，也可能与最后一条同行收尾（`]),}`），统一吃到首个 `}\n`。
+    text = re.sub(r"FROZEN = \{.*?\}\n", "\n".join(frozen_lines) + "\n", text,
                   count=1, flags=re.S)
-    text = re.sub(r"SHIPPED = \{.*?\n\}\n", "\n".join(shipped_lines) + "\n", text,
+    text = re.sub(r"SHIPPED = \{.*?\}\n", "\n".join(shipped_lines) + "\n", text,
                   count=1, flags=re.S)
     TEST_FILE.write_text(text, encoding="utf-8")
 

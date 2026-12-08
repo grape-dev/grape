@@ -242,6 +242,7 @@ EXPECTED_PUBLIC = {
     "gitrepo_pulls_issues_unlink": ("delete", "/api/git-repo/{owner}/{repo}/pulls/{number}/issues/{issue_number}"),
     "gitrepo_pulls_refresh": ("post", "/api/git-repo/{owner}/{repo}/pulls/{number}/refresh"),
     "gitrepo_pulls_update": ("patch", "/api/git-repo/{owner}/{repo}/pulls/{number}"),
+    "gitrepo_review_materials": ("post", "/api/git-repo/{owner}/{repo}/review-materials"),
     "gitrepo_repo": ("get", "/api/git-repo/{owner}/{repo}"),
     "gitrepo_tree": ("get", "/api/git-repo/{owner}/{repo}/tree"),
     "grape_auth_me": ("get", "/api/auth/me"),

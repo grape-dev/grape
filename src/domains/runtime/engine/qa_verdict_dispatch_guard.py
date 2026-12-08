@@ -103,7 +103,7 @@ def _metrics_guard_inc(action: str, reason: str) -> None:
 
 
 _SHA_TEXT_RE = re.compile(
-    r"\b(?:commit|head(?:\s*sha)?|sha|被审\s*head)\s*[:=]?\s*([0-9a-f]{7,40})\b",
+    r"\b(?:commit|head(?:\s*sha)?|sha|被审\s*head)\s*[:=]?\s*([0-9a-f]{7,64})\b",
     re.IGNORECASE,
 )
 _HEAD_FIELDS = ("_review_head_sha", "review_head_sha", "head_sha",
@@ -118,7 +118,7 @@ def _normalize_pr(pr_number) -> str:
 
 
 def _sha_aligned(a: str, b: str) -> bool:
-    """head sha 对齐判定：允许 7-40 位短 sha，二者其一为另一前缀即一致。"""
+    """head sha 对齐判定：允许 7-64 位短 sha（SHA-1/SHA-256），二者其一为另一前缀即一致。"""
     _a = str(a or "").strip().lower()
     _b = str(b or "").strip().lower()
     if len(_a) < _MIN_SHA_LEN or len(_b) < _MIN_SHA_LEN:

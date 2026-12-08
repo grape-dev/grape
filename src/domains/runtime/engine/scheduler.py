@@ -725,15 +725,29 @@ def _execute_autopilot_agent(repo_key: str, task: dict, exec_id: int):
         _cf_skipped: list = []
         try:
             _cf_list = json.loads(_task_custom_fields) if isinstance(_task_custom_fields, str) else _task_custom_fields
-            from src.kernel.scene_custom_env import is_upper_name, is_reserved_name
+            from src.kernel.scene_custom_env import (
+                audit_custom_field_injection,
+                is_upper_name,
+                is_reserved_name,
+                log_injection_audit,
+            )
+            _cf_audited: list = []
             for _f in (_cf_list or []):
                 _fname = (_f.get("name") or "").strip() if isinstance(_f, dict) else ""
-                if (not _fname or not is_upper_name(_fname)
-                        or is_reserved_name(_fname) or _fname in env_extra):
+                if not _fname or not is_upper_name(_fname) or is_reserved_name(_fname):
+                    _cf_skipped.append(_fname)
+                    continue
+                # 合法字段纳入审计（即使被平台键覆盖，也应以最终 env 值判定为已注入）。
+                _cf_audited.append(_f)
+                if _fname in env_extra:
                     _cf_skipped.append(_fname)
                     continue
                 env_extra[_fname] = str(_f.get("value", ""))
                 _cf_injected.append(_fname)
+            # Issue #5456：字段级注入审计——密文与非密同口径；只记录变量名/状态，
+            # 不记录值。已配置但最终 env 无值 → 注入链路丢失，单条 WARNING 可定位。
+            _audit = audit_custom_field_injection(None, _cf_audited, env_extra)
+            log_injection_audit(log, f"Autopilot exec {exec_id}", _audit)
         except Exception as _e:
             log.warning(f"Autopilot exec {exec_id}: inject custom_fields failed: {_e}")
         if _cf_injected or _cf_skipped:
@@ -778,6 +792,22 @@ def _execute_autopilot_agent(repo_key: str, task: dict, exec_id: int):
         _execute_autopilot_remote(repo_key, task, exec_id, agent_type, skill_name,
                                   engine_id, backend, inst_name, ws, prompt,
                                   repo_token, agent_display_name, env_extra, repository, evt)
+
+def _persist_execution_agent_task_id(exec_id: int, task_id) -> None:
+    """Issue #5456：回写 autopilot_executions.agent_task_id（direct/remote 同口径）。
+
+    agent_task_id 是字段级审计反查任务侧 custom_fields 的唯一权威关联；direct 模式
+    历史只在 enqueue 后就绪，直发从未回写 → 已配置且已注入字段被误报未配置。
+    回写失败只告警，不影响派发主流程（历史空值行另有受约束兜底）。
+    """
+    try:
+        with _rt_cursor_for("runtime", write=True) as _c:
+            _c.execute(
+                "UPDATE autopilot_executions SET agent_task_id=? WHERE id=?",
+                (str(task_id), exec_id))
+    except Exception as _at_e:
+        log.warning(f"Autopilot exec {exec_id}: persist agent_task_id failed: {_at_e}")
+
 
 def _execute_autopilot_direct(repo_key, task, exec_id, agent_type, skill_name,
                               engine_id, backend, inst_name, ws, prompt,
@@ -832,6 +862,9 @@ def _execute_autopilot_direct(repo_key, task, exec_id, agent_type, skill_name,
         log.warning(f"Autopilot exec {exec_id}: _create_direct_task failed")
         _update_execution_result(exec_id, "failed", error="创建任务记录失败")
         return
+
+    # Issue #5456：直发模式与远端同口径回写 agent_task_id，供审计反查任务侧配置。
+    _persist_execution_agent_task_id(exec_id, task_id)
 
     log.info(f"Autopilot exec {exec_id}: starting direct agent={agent_type} engine={inst_name}")
 
@@ -1062,13 +1095,8 @@ def _execute_autopilot_remote(repo_key, task, exec_id, agent_type, skill_name,
 
         # Issue #1546：执行记录直接持有 agent_tasks.id，反查不再依赖 event_seq 撞号。
         # 回写失败只告警，不影响派发主流程（历史空值行走受约束兜底）。
-        try:
-            with _rt_cursor_for("runtime", write=True) as _c:
-                _c.execute(
-                    "UPDATE autopilot_executions SET agent_task_id=? WHERE id=?",
-                    (str(task_id), exec_id))
-        except Exception as _at_e:
-            log.warning(f"Autopilot exec {exec_id}: persist agent_task_id failed: {_at_e}")
+        # Issue #5456：与 direct 模式共用同一回写口径。
+        _persist_execution_agent_task_id(exec_id, task_id)
 
         log.info(f"Autopilot exec {exec_id}: enqueued task_id={task_id}, waiting for worker...")
 

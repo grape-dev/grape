@@ -2440,6 +2440,220 @@ def runtime_task_env(task_id: str, credential_id: int = Depends(_require_credent
     return {"env": env}
 
 
+def _load_autopilot_custom_fields(task_id: str, issue_id: str = "") -> tuple[list, bool]:
+    """Issue #5456：按任务来源反查 autopilot 任务已配置的 custom_fields。
+
+    返回 `(fields, degraded)`：
+    - 来源判定优先用 `issue_id`：autopilot 合成 issue 键 `autopilot-<字母>` 直接
+      编码巡检任务 id（`autopilot_task_id_from_issue_ref`），不依赖
+      `autopilot_executions.agent_task_id` 是否已回写（direct 历史断点）；
+    - 非合成键时回退 `autopilot_executions.agent_task_id` 权威关联；
+    - 读取异常 → `degraded=True` 且 fields 为空，调用方必须标注原因未知，不得
+      把「读不到」等同于「未配置」。
+    """
+    try:
+        from src.kernel.issue_ident import autopilot_task_id_from_issue_ref
+        task_ref = autopilot_task_id_from_issue_ref(issue_id) if issue_id else 0
+        if not task_ref:
+            with _dbreg.read_cursor_for("runtime") as c:
+                c.execute(
+                    "SELECT task_id FROM autopilot_executions WHERE agent_task_id=? "
+                    "ORDER BY id DESC LIMIT 1", (task_id,))
+                row = c.fetchone()
+            if not row or not row[0]:
+                return [], False
+            try:
+                task_ref = int(row[0])
+            except (TypeError, ValueError):
+                return [], False
+        from src.domains.mgmt import public as _mgmt_public
+        raw = _mgmt_public.autopilot_task_custom_fields_any(task_ref)
+        if raw is None:
+            return [], False
+        parsed = json.loads(raw) if isinstance(raw, str) and raw.strip() else raw
+        return (parsed if isinstance(parsed, list) else []), False
+    except Exception as e:  # noqa: BLE001 - 只读自查按「配置未知」降级，但留日志
+        log.warning(f"env-audit: load autopilot custom_fields failed task={task_id}: {e}")
+        return [], True
+
+
+@router.get("/tasks/{task_id}/env-audit", operation_id="runtime_task_env_audit",
+            summary="Read-only custom_fields injection audit for a task",
+            description="Issue #5456: field-level, read-only self-check of scene/autopilot custom_fields env injection. Returns per-field name/status/reason_code only (never values): not configured vs configured-but-injection-lost. `fields` is required (comma/space separated variable names).")
+def runtime_task_env_audit(task_id: str,
+                           fields: str = Query(..., description="逗号/空格分隔的待审计变量名（必填）"),
+                           credential_id: int = Depends(_require_credential)):
+    """worker 只读自查：判断 custom_fields（场景或 autopilot，含 is_secret）是否注入本任务。
+
+    与注入链路同源读取：任务 env_extra（解密后）+ 场景 advanced_options.custom_fields
+    +（无场景时）autopilot 任务 custom_fields。仅审计显式传入的字段，输出
+    字段名/状态/原因码，**不含字段值**；密文与非密同构脱敏。
+    """
+    ensure_task_access(task_id, credential_id)
+    requested = [x.strip() for x in str(fields or "").replace(",", " ").split() if x.strip()]
+    if not requested:
+        raise HTTPException(status_code=400,
+                            detail={"code": 400, "message": "fields 不能为空，请显式传入待审计变量名"})
+    return _audit_task_custom_fields(task_id, requested, credential_id)
+
+
+def _audit_task_custom_fields(task_id: str, requested, credential_id: int) -> dict:
+    """字段级注入审计单一实现（端点显式字段 / 终态诊断全量字段共用）。
+
+    `requested` 为 None 时审计当前来源下全部已配置字段（仅用于服务端失败诊断，
+    不对外暴露字段全集）。
+    """
+    with db_lock:
+        c = db.cursor()
+        row = c.execute(
+            "SELECT repo_key, issue_id, agent_type, env_extra FROM agent_tasks WHERE id=?",
+            (task_id,)).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail={"code": 404, "message": "任务不存在"})
+    repo_key, issue_id, agent_type, env_raw = (
+        row[0] or "", row[1] or "", row[2] or "", row[3])
+    from src.domains.runtime.engine.env_extra_security import (
+        ENV_EXTRA_NOT_CONFIGURED,
+        decrypt_env_extra_with_status,
+    )
+    env, env_status = decrypt_env_extra_with_status(
+        env_raw, task_id=task_id, plaintext_policy="report",
+        credential_id=credential_id)
+    # 解密失败（未知 kid/密钥环拒绝/缺 crypto/坏明文）时该函数只回 {}，不能把
+    # 「读不到 env」误判成所有已配置字段都 injection_lost（QA 复审 Spec-High）。
+    env_unreadable = bool(env_status) and env_status != ENV_EXTRA_NOT_CONFIGURED
+    from src.kernel.issue_ident import is_autopilot_issue_ref
+    from src.kernel.scene_custom_env import (
+        FIELD_STATUS_INJECTED,
+        FIELD_STATUS_INJECTED_EMPTY,
+        FIELD_STATUS_INJECTION_LOST,
+        FIELD_STATUS_NOT_CONFIGURED,
+        FIELD_STATUS_REJECTED,
+        FIELD_STATUS_SCOPE_EXCLUDED,
+        FIELD_STATUS_UNKNOWN,
+        FIELD_STATUS_REASON_AUDIT_UNAVAILABLE,
+        audit_custom_field_injection,
+        rejected_field_names,
+        scope_excluded_field_names,
+    )
+    is_autopilot = is_autopilot_issue_ref(issue_id)
+    degraded_reasons: list = []
+    if env_unreadable:
+        log.warning(f"env-audit: decrypt env_extra failed task={task_id} status={env_status}")
+        degraded_reasons.append("env_decrypt_unavailable")
+    scene_id = ""
+    scene_fields: list = []
+    if not is_autopilot:
+        # autopilot 合成 issue 的 default 场景回退是伪配置：任务侧 custom_fields
+        # 才是权威来源（QA 复审 Spec-High）。autopilot 来源直接跳过场景解析。
+        scene_id = str(env.get("GRAPE_SCENE_ID") or "").strip()
+        if not scene_id:
+            try:
+                from src.api.session_store import resolve_scene_id
+                scene_id = resolve_scene_id(repo_key, issue_id) or ""
+            except Exception as e:  # noqa: BLE001 - 场景解析失败按未知降级，但留日志
+                log.warning(f"env-audit: resolve scene failed task={task_id} repo={repo_key}: {e}")
+                degraded_reasons.append("scene_resolve_unavailable")
+        if scene_id:
+            try:
+                from src.api.session_store import get_scene_advanced_options
+                options = get_scene_advanced_options(repo_key, scene_id) or {}
+                scene_fields = options.get("custom_fields", []) or []
+            except Exception as e:  # noqa: BLE001 - 场景配置读取失败按未知降级，但留日志
+                log.warning(f"env-audit: load scene custom_fields failed task={task_id} "
+                            f"scene={scene_id}: {e}")
+                degraded_reasons.append("scene_config_unavailable")
+    # autopilot 任务无场景：configured 必须来自任务侧 custom_fields，避免误报未配置。
+    # 历史 autopilot 行的 issue_id 可能不是 autopilot-* 合成键，默认场景回退会解析出
+    # 非空 scene_fields；此时若仍有关联 agent_task_id，任务侧配置才是权威来源。
+    autopilot_fields: list = []
+    if is_autopilot or not scene_id or not scene_fields:
+        autopilot_fields, _ap_degraded = _load_autopilot_custom_fields(task_id, issue_id)
+        if _ap_degraded:
+            degraded_reasons.append("autopilot_config_unavailable")
+    else:
+        _ap_fields, _ap_degraded = _load_autopilot_custom_fields(task_id, issue_id)
+        if _ap_degraded:
+            degraded_reasons.append("autopilot_config_unavailable")
+        elif _ap_fields:
+            autopilot_fields = _ap_fields
+    if autopilot_fields:
+        # 任务侧权威：不掺入只配置在场景里的字段，避免误报 not_configured。
+        scope_excluded: list = []
+        configured = list(autopilot_fields)
+    else:
+        scope_excluded = scope_excluded_field_names(scene_fields, agent_type)
+        configured = list(scene_fields)
+    rejected = rejected_field_names(configured)
+    audit = audit_custom_field_injection(
+        requested, configured, env, scope_excluded_names=scope_excluded,
+        rejected_names=rejected)
+    if degraded_reasons:
+        # 配置来源读取失败时，未配置/注入丢失结论不可信 → 标 unknown，不谎报。
+        # env 解密失败时 injection_lost 也是伪结论（env 只是读不到，不是没注入）。
+        for _a in audit:
+            _st = _a.get("status")
+            if _st == FIELD_STATUS_NOT_CONFIGURED or (
+                    _st == FIELD_STATUS_INJECTION_LOST and env_unreadable):
+                _a["status"] = FIELD_STATUS_UNKNOWN
+                _a["reason_code"] = FIELD_STATUS_REASON_AUDIT_UNAVAILABLE
+    grouped: dict = {}
+    for _a in audit:
+        grouped.setdefault(_a.get("status") or "", []).append(_a["name"])
+
+    def _names(status: str) -> list:
+        return grouped.get(status, [])
+
+    return {
+        "task_id": task_id,
+        "repo_key": repo_key,
+        "scene_id": scene_id,
+        "source": "autopilot" if (is_autopilot or autopilot_fields) else "scene",
+        "degraded": bool(degraded_reasons),
+        "degraded_reasons": degraded_reasons,
+        "env_status": env_status,
+        "agent_type": agent_type,
+        "requested_fields": requested,
+        "custom_fields": audit,
+        "not_configured": _names(FIELD_STATUS_NOT_CONFIGURED),
+        "injection_lost": _names(FIELD_STATUS_INJECTION_LOST),
+        "scope_excluded": _names(FIELD_STATUS_SCOPE_EXCLUDED),
+        "rejected": _names(FIELD_STATUS_REJECTED),
+        "injected_empty": _names(FIELD_STATUS_INJECTED_EMPTY),
+        "injected": _names(FIELD_STATUS_INJECTED),
+        "unknown": _names(FIELD_STATUS_UNKNOWN),
+    }
+
+
+def _task_env_injection_diagnostic(task_id: str, credential_id: int) -> dict | None:
+    """任务终态失败时返回可区分的 custom_fields 注入诊断（Issue #5456 Spec-Med）。
+
+    只在存在「已配置但注入丢失」或来源读取降级时返回；否则 None（不增加正常
+    成功路径负担，也不枚举字段全集）。输出仅原因码 + 字段名 + 降级原因，
+    绝不含字段值。诊断失败自身不阻断终态写入。
+    """
+    try:
+        from src.kernel.scene_custom_env import (
+            FIELD_STATUS_REASON_AUDIT_UNAVAILABLE,
+            SCENE_CUSTOM_FIELD_INJECTION_LOST)
+        result = _audit_task_custom_fields(task_id, None, credential_id)
+        lost = result.get("injection_lost") or []
+        degraded = result.get("degraded") or False
+        if not lost and not degraded:
+            return None
+        diag: dict = {"fields": lost}
+        if lost:
+            diag["reason_code"] = SCENE_CUSTOM_FIELD_INJECTION_LOST
+        if degraded:
+            diag["degraded"] = True
+            diag["degraded_reasons"] = result.get("degraded_reasons") or []
+            diag.setdefault("reason_code", FIELD_STATUS_REASON_AUDIT_UNAVAILABLE)
+        return diag
+    except Exception as e:  # noqa: BLE001 - 诊断失败不阻断终态写入
+        log.warning(f"env-audit: task completion diagnostic failed task={task_id}: {e}")
+        return None
+
+
 @router.post("/runtimes/{runtime_id}/tasks/claim-by-tag/{tag}")
 async def runtime_claim_by_tag(runtime_id: int, tag: str,
                                body: RuntimeClaimBody | None = None,
@@ -3098,7 +3312,13 @@ def runtime_task_complete(task_id: str, body: CompleteBody, credential_id: int =
               "write_denied": bool(body.write_denied)}
     service.set_task_signal(task_id, "stream_ended")
     service.finalize_by_stream_end(task_id, body.result_text or "", body.exit_code, usage=_usage)
-    return {"status": "completed"}
+    resp = {"status": "completed"}
+    # Issue #5456 Spec-Med：失败收尾（exit_code 非 0）返回可区分注入诊断。
+    if body.exit_code:
+        diag = _task_env_injection_diagnostic(task_id, credential_id)
+        if diag:
+            resp["env_audit"] = diag
+    return resp
 
 
 @router.post("/tasks/{task_id}/fail")
@@ -3135,7 +3355,12 @@ def runtime_task_fail(task_id: str, body: FailBody, credential_id: int = Depends
     # fail_task 回填 task_errors 与 failure_info。
     service.fail_task(task_id, body.error or body.failure_reason or "unknown error",
                       exit_code=body.exit_code, error_code=body.error_code)
-    return {"status": "failed"}
+    resp = {"status": "failed"}
+    # Issue #5456 Spec-Med：失败返回结构化注入原因码 + 字段名（只读诊断，不含值）。
+    diag = _task_env_injection_diagnostic(task_id, credential_id)
+    if diag:
+        resp["env_audit"] = diag
+    return resp
 
 
 @router.post("/tasks/{task_id}/requeue")

@@ -52,7 +52,8 @@ _PENDING_TTL = 1800.0     # 回数字选择的有效期（30 分钟）
 
 # outbox payload 的统一键集（入队与消费重建卡片共用一份口径——QA #1314 S5 data clump）
 _PAYLOAD_KEYS = ("kind", "text", "repo_key", "issue_number", "conv_id", "user_id", "note",
-                 "issue_title", "pr_titles", "event_url", "card_fields", "attempt")
+                 "issue_title", "pr_titles", "event_url", "card_fields", "attempt",
+                 "stage", "stalled_minutes", "reason", "question_text", "retry_url")
 
 _DEDUPE: dict[str, float] = {}
 _STATS: dict[str, int] = {
@@ -94,7 +95,14 @@ _KIND_META = {
     "error": ("⚠️ 任务失败", None),
     "handoff_alert": ("⚠️ 任务异常，需要人为确认", None),
     "pipeline_failed": ("⚠️ 流水线节点失败", None),
+    # Issue #5453：流水线停滞（completed 未交接 / 有提问未进待澄清 / 运行中静默）。
+    "stalled": ("⏳ 流水线停滞", None),
+    "runtime_stalled": ("⏳ 流水线停滞", None),
+    "runtime_blocked": ("⛔ 流水线阻塞", None),
 }
+
+# Issue #5453：渠道 MRU 优选与「降级注明」只服务停滞类通知，避免扩散到全 kind。
+_STALL_KINDS = frozenset({"stalled", "runtime_stalled", "runtime_blocked"})
 
 
 def issue_url(repo_key: str, issue_number: int) -> str:
@@ -129,7 +137,8 @@ def build_card(kind: str, *, text: str, repo_key: str = "", issue_number: int = 
                conv_id: str = "", note: str = "", numbered: bool = False,
                issue_title: str = "", pr_titles: Iterable[str] | None = None,
                event_url: str = "", card_fields: Iterable | None = None,
-               attempt: int = 0) -> Any:
+               attempt: int = 0, stage: str = "", stalled_minutes: float = 0,
+               reason: str = "", question_text: str = "", retry_url: str = "") -> Any:
     """通知内容 → Card IR（同一份内容各渠道自行渲染，业务层不出现平台格式）。"""
     from src.domains.runtime.im.channel.card import (
         Action, ButtonStyle, Card, Tone, fields_block, row_block, select_block,
@@ -182,6 +191,15 @@ def build_card(kind: str, *, text: str, repo_key: str = "", issue_number: int = 
         _k, _v = _clip(_k, 30), _clip(_v)
         if _k and _v and all(_k != k for k, _ in pairs):
             pairs.append((_k, _v))
+    # Issue #5453：停滞卡片四要素（阶段/时长/原因/问题原文），复用一个 fields 区块渲染。
+    if _clip(stage):
+        pairs.append(("🧭 阶段", _clip(stage)))
+    if stalled_minutes and float(stalled_minutes) > 0:
+        pairs.append(("⏱ 停滞时长", f"{int(round(float(stalled_minutes)))} 分钟"))
+    if _clip(reason):
+        pairs.append(("❗ 原因", _clip(reason)))
+    if _clip(question_text, 200):
+        pairs.append(("❓ 问题原文", _clip(question_text, 200)))
     if pairs:
         blocks.append(fields_block(*pairs))
 
@@ -201,7 +219,7 @@ def build_card(kind: str, *, text: str, repo_key: str = "", issue_number: int = 
             blocks.append(select_block("回复数字处理", [open_action]))
 
     # 交接异常告警要的是「出问题的 event」，VCS 的 Issue 页对排查没意义 → 这个 kind
-    # 不出 Issue 按钮，只出事件详情按钮（纯文本渠道再附一行可点链接）。
+    # 只出事件详情按钮（Issue #5453 不为它新增 Issue 链接）。
     url = issue_url(repo_key, issue_number)
     if url and kind != "handoff_alert":
         blocks.append(row_block(Action(id="open-issue", label="🔗 查看 Issue", url=url)))
@@ -211,10 +229,17 @@ def build_card(kind: str, *, text: str, repo_key: str = "", issue_number: int = 
         if numbered:
             # 无富文本/无按钮的渠道：链接必须落进正文，否则点了没处可去
             blocks.append(text_block(f"🔎 事件详情：{event_url}"))
+    if retry_url:
+        blocks.append(row_block(Action(id="retry-stage", label="🔁 重派本阶段",
+                                       style=ButtonStyle.PRIMARY, url=retry_url)))
+        if numbered:
+            blocks.append(text_block(f"🔁 重派本阶段：{retry_url}"))
 
     tone = {"awaiting": Tone.WARNING, "pending_review": Tone.WARNING,
             "done": Tone.SUCCESS, "error": Tone.DANGER, "handoff_alert": Tone.DANGER,
-            "pipeline_failed": Tone.DANGER}.get(kind, Tone.INFO)
+            "pipeline_failed": Tone.DANGER, "stalled": Tone.WARNING,
+            "runtime_stalled": Tone.WARNING, "runtime_blocked": Tone.WARNING}.get(
+                kind, Tone.INFO)
     return Card(title=title, tone=tone, blocks=tuple(blocks), hint=note or "")
 
 
@@ -238,14 +263,26 @@ def build_cards_from_payload(payload: dict) -> tuple:
         attempt = int(payload.get("attempt") or 0)
     except (TypeError, ValueError):
         attempt = 0
+    stage = str(payload.get("stage", "") or "")
+    try:
+        stalled_minutes = float(payload.get("stalled_minutes") or 0)
+    except (TypeError, ValueError):
+        stalled_minutes = 0.0
+    reason = str(payload.get("reason", "") or "")
+    question_text = str(payload.get("question_text", "") or "")
+    retry_url = str(payload.get("retry_url", "") or "")
     card = build_card(kind, text=text, repo_key=repo_key, issue_number=issue_number,
                       conv_id=conv_id, note=note, issue_title=issue_title,
                       pr_titles=pr_titles, event_url=event_url,
-                      card_fields=card_fields, attempt=attempt)
+                      card_fields=card_fields, attempt=attempt, stage=stage,
+                      stalled_minutes=stalled_minutes, reason=reason,
+                      question_text=question_text, retry_url=retry_url)
     text_card = build_card(kind, text=text, repo_key=repo_key, issue_number=issue_number,
                            conv_id=conv_id, note=note, numbered=True,
                            issue_title=issue_title, pr_titles=pr_titles, event_url=event_url,
-                           card_fields=card_fields, attempt=attempt)
+                           card_fields=card_fields, attempt=attempt, stage=stage,
+                           stalled_minutes=stalled_minutes, reason=reason,
+                           question_text=question_text, retry_url=retry_url)
     return card, text_card
 
 
@@ -500,7 +537,8 @@ def _make_payload(kind: str, text: str, repo_key: str, issue_number: int,
                   conv_id: str, uid: int | str, note: str,
                   issue_title: str = "", pr_titles: Iterable[str] | None = None,
                   event_url: str = "", card_fields: Iterable | None = None,
-                  attempt: int = 0) -> dict:
+                  attempt: int = 0, stage: str = "", stalled_minutes: float = 0,
+                  reason: str = "", question_text: str = "", retry_url: str = "") -> dict:
     """入队 payload（键集 = _PAYLOAD_KEYS，消费侧 build_cards_from_payload 同口径）。
 
     ``user_id`` 统一走 ``norm_uid``：数字仍是 int（兼容既有消费侧），UUID 保留字符串
@@ -508,7 +546,13 @@ def _make_payload(kind: str, text: str, repo_key: str, issue_number: int,
 
     ``issue_title`` / ``pr_titles``：待澄清、待审核卡片要能说清「审的是哪份需求/哪个 PR」，
     没有就留空（消费侧渲染时跳过对应字段）。
+    ``stage`` / ``stalled_minutes`` / ``reason`` / ``question_text`` / ``retry_url``：
+    Issue #5453 停滞卡片的阶段/时长/原因/问题原文/重派入口。
     """
+    try:
+        _minutes = round(float(stalled_minutes or 0), 1)
+    except (TypeError, ValueError):
+        _minutes = 0.0
     return {"kind": kind, "text": text, "repo_key": repo_key or "",
             "issue_number": native_issue_number(issue_number or 0), "conv_id": conv_id or "",
             "user_id": norm_uid(uid), "note": note,
@@ -516,7 +560,12 @@ def _make_payload(kind: str, text: str, repo_key: str, issue_number: int,
             "pr_titles": [str(x).strip() for x in (pr_titles or []) if str(x or "").strip()],
             "event_url": str(event_url or "").strip(),
             "card_fields": _norm_card_fields(card_fields),
-            "attempt": int(attempt or 0)}
+            "attempt": int(attempt or 0),
+            "stage": str(stage or "").strip(),
+            "stalled_minutes": _minutes,
+            "reason": str(reason or "").strip(),
+            "question_text": str(question_text or "").strip(),
+            "retry_url": str(retry_url or "").strip()}
 
 
 def _event_bucket() -> str:
@@ -557,9 +606,11 @@ async def _handle_target(target: dict, *, uid: int | str, kind: str, text: str,
                          note: str, eng, dedupe: bool, OB,
                          issue_title: str = "",
                          pr_titles: Iterable[str] | None = None,
-                         event_url: str = "",
+                         event_url: str = "", event_key: str = "",
                          card_fields: Iterable | None = None,
-                         attempt: int = 0) -> None:
+                         attempt: int = 0, stage: str = "", stalled_minutes: float = 0,
+                         reason: str = "", question_text: str = "",
+                         retry_url: str = "") -> None:
     """单渠道：入队 → 认领 → 投递 → 落终态（notify_user 的循环体，QA #1314 S2 抽取）。"""
     sent: list = target.setdefault("_sent", [])
     failed: list = target.setdefault("_failed", [])
@@ -568,10 +619,16 @@ async def _handle_target(target: dict, *, uid: int | str, kind: str, text: str,
     ctype = str(target.get("channel_type") or "")
     cid = str(target.get("chat_id") or "") or await asyncio.to_thread(p2p_chat_id, inst)
 
+    _deg = str(target.get("_degraded_note") or "")
+    if _deg:
+        note = f"{note}\n{_deg}" if note else _deg
     payload = _make_payload(kind, text, repo_key, issue_number, conv_id, uid, note,
                             issue_title=issue_title, pr_titles=pr_titles,
-                            event_url=event_url, card_fields=card_fields, attempt=attempt)
-    track = OB.out_track_id(uid, kind, repo_key, issue_number, ctype, inst) if OB else ""
+                            event_url=event_url, card_fields=card_fields, attempt=attempt,
+                            stage=stage, stalled_minutes=stalled_minutes, reason=reason,
+                            question_text=question_text, retry_url=retry_url)
+    track = OB.out_track_id(uid, kind, repo_key, issue_number, ctype, inst,
+                            event_key=event_key) if OB else ""
     # 归属库解析统一由 outbox._conn() 负责（表归 mgmt：三库拓扑走归属库）
     inserted = False
     if OB is not None and track:
@@ -604,8 +661,10 @@ async def _handle_target(target: dict, *, uid: int | str, kind: str, text: str,
             # 必须发出去；用 90s 事件桶派生新单号（同事件并发仍同桶 → 仍只 1 行）。
             old = await asyncio.to_thread(OB.get_row, track)
             if old and str(old.get("status") or "") in ("sent", "failed", "expired"):
+                # Issue #5453：带显式 episode（event_key）时沿用同一键——同一停滞期
+                # 的重复派发应命中同一终态行并回填，不因 90s 桶被误判成新一轮而重发。
                 track = OB.out_track_id(uid, kind, repo_key, issue_number, ctype, inst,
-                                        event_key=_event_bucket())
+                                        event_key=event_key or _event_bucket())
                 try:
                     inserted = await asyncio.to_thread(
                         OB.enqueue, out_track_id=track, installation_id=inst,
@@ -698,15 +757,104 @@ async def _handle_target(target: dict, *, uid: int | str, kind: str, text: str,
             log.warning("[im-notify] outbox mark failed inst=%s: %s", inst, e)
 
 
+def _store_paused_types(targets: list[dict]) -> tuple[list[str], set[str]]:
+    """同步路径（无事件循环）用默认健康仓储判 paused 渠道（TTL 口径同 tracker）。
+
+    返回 (渠道类型列表, 暂停安装集合)；安装集合用于「同类型另一条健康安装仍可送达」判定。
+    """
+    out: list[str] = []
+    paused_insts: set[str] = set()
+    try:
+        from src.domains.runtime.im.channel_health import (
+            PAUSE_STATE_TTL_SECONDS, default_store)
+        states = default_store().load()
+        now = time.time()
+        for target in targets:
+            inst = str(target.get("installation_id") or "")
+            st = states.get(inst)
+            if not st or not st.paused:
+                continue
+            if st.last_pause_at and now - st.last_pause_at > PAUSE_STATE_TTL_SECONDS:
+                continue
+            paused_insts.add(inst)
+            ct = str(target.get("channel_type") or "")
+            if ct and ct not in out:
+                out.append(ct)
+    except Exception as e:      # 健康态不可读 → 不做降级声明（保持原样）
+        log.debug("[im-notify] paused store check skipped: %s", e)
+    return out, paused_insts
+
+
+def _record_sync_degradations(targets: list[dict], paused_insts: set[str]) -> None:
+    """同步入队路径补记「暂停渠道降级」事实（Issue #5453 AC3）。
+
+    生产停滞通知经 ``asyncio.to_thread`` 调用本模块 → 无事件循环 → 走
+    ``enqueue_user_notify``；该路径原先只写卡片 note、不落渠道健康记录，导致
+    ``record_degraded_delivery`` 在同步路径缺失。这里用默认仓储补同一口径的
+    记录（失败不影响入队）。
+    """
+    if not paused_insts:
+        return
+    try:
+        from src.domains.runtime.im.channel_health import (
+            ChannelHealthTracker, default_store)
+        tracker = ChannelHealthTracker(store=default_store())
+    except Exception as e:  # noqa: BLE001 - 健康态不可用不阻断通知
+        log.debug("[im-notify] sync degradation tracker skipped: %s", e)
+        return
+    live = {str(t.get("installation_id") or ""): str(t.get("channel_type") or "")
+            for t in targets
+            if str(t.get("installation_id") or "") not in paused_insts}
+    for target in targets:
+        inst = str(target.get("installation_id") or "")
+        ctype = str(target.get("channel_type") or "")
+        if not inst or not ctype or inst not in paused_insts:
+            continue
+        alt = next((c for i2, c in live.items() if i2 != inst and c), "")
+        try:
+            tracker.record_degraded_delivery(inst, ctype, to=alt, ok=bool(alt))
+        except Exception as e:  # noqa: BLE001 - 记录失败不得影响通知
+            log.warning("[im-notify] sync record degradation failed inst=%s: %s", inst, e)
+
+
+def _degradation_note(paused_types: list[str], channel_type: str, has_live: bool) -> str:
+    """降级事实文案：有可用渠道→改由本渠道送达；全 paused→排队恢复后补投。"""
+    _from = "、".join(paused_types)
+    if not _from:
+        return ""
+    if has_live:
+        return (f"⚠️ 原渠道 {_from} 不可用（paused），本条已改由"
+                f"{channel_type or '其它渠道'} 送达。")
+    return f"⚠️ 所有已连接渠道均暂停（{_from}），本条已排队，恢复后补投。"
+
+
+def _order_targets_by_mru(user_id: int | str, targets: list[dict]) -> list[dict]:
+    """按「最近成功送达渠道」MRU 排序，未知渠道保持原顺序（稳定排序，Issue #5453）。"""
+    if len(targets) < 2:
+        return targets
+    try:
+        from src.domains.runtime.im.channel_health import recent_successful_channels
+        mru = recent_successful_channels(user_id)
+    except Exception as e:
+        log.debug("[im-notify] mru order skipped: %s", e)
+        return targets
+    if not mru:
+        return targets
+    rank = {str(ct): i for i, ct in enumerate(mru)}
+    return sorted(targets, key=lambda t: rank.get(str(t.get("channel_type") or ""), len(rank)))
+
+
 async def notify_user(user_id: int | str, kind: str, text: str, *,
                       repo_key: str = "", issue_number: int = 0, conv_id: str = "",
                       targets: Optional[Iterable[dict]] = None,
                       engine: Any = None, dedupe: bool = True,
                       issue_title: str = "",
                       pr_titles: Iterable[str] | None = None,
-                      event_url: str = "",
+                      event_url: str = "", event_key: str = "",
                       card_fields: Iterable | None = None,
-                      attempt: int = 0) -> dict:
+                      attempt: int = 0, stage: str = "", stalled_minutes: float = 0,
+                      reason: str = "", question_text: str = "",
+                      retry_url: str = "") -> dict:
     """主动通知该用户的全部已连接渠道（每渠独立成败）。
 
     targets：测试/特殊场景显式指定（[{installation_id, channel_type, chat_id?}]）；
@@ -719,11 +867,15 @@ async def notify_user(user_id: int | str, kind: str, text: str, *,
          认领失败（消费者已持有）→ 不投，回填行状态；引擎不可用 → 行保持 pending，
          由持有该安装租约的 A 实例消费者接力（≤1s 轮询）；
       4. 同单号已存在（sent/sending/pending/failed...）→ 本轮不再投递（防重复发送）。
+
+    Issue #5453：``event_key``（停滞 episode/幂等键）进 outbox 单号与内存去重键，
+    保证「同一停滞期只提醒一次、恢复后再停（新 episode）重新提醒」；扇出前按
+    最近成功送达渠道 MRU 排序（偏好用户可用主渠道），paused 渠道降级事实写卡片 note。
     """
     uid = norm_uid(user_id or 0)      # UUID 原样保留；数字仍为 int（Issue #3510）
     if not uid:
         return {"skipped": "no_user", "sent": [], "failed": []}
-    key = f"{uid}:{kind}:{repo_key}:{issue_number}"
+    key = f"{uid}:{kind}:{repo_key}:{issue_number}:{event_key}"
     if dedupe:
         now = time.time()
         if _DEDUPE.get(key, 0) > now:
@@ -736,10 +888,45 @@ async def notify_user(user_id: int | str, kind: str, text: str, *,
 
     pick = list(targets) if targets is not None else await asyncio.to_thread(active_targets, uid)
 
+    # Issue #5453：停滞通知渠道 MRU 优先（只读 outbox 最近 sent；失败返回空 → 保持原顺序）。
+    if kind in _STALL_KINDS:
+        pick = _order_targets_by_mru(uid, pick)
+
     try:
         from src.domains.runtime.im import outbox as OB
     except Exception:
         OB = None                                   # outbox 不可用 → 退化旧行为（直投）
+
+    # Issue #5453：paused 渠道降级事实写进送达卡片的 note（发送前预判，避免"静默改投"）。
+    health = getattr(eng, "health_tracker", None) if eng is not None else None
+    _paused_types: list[str] = []
+    _paused_insts: set[str] = set()
+    if kind in _STALL_KINDS and health is not None:
+        for target in pick:
+            try:
+                _paused = await asyncio.to_thread(
+                    health.is_paused, str(target.get("installation_id") or ""))
+            except Exception:
+                _paused = False
+            if _paused:
+                _paused_insts.add(str(target.get("installation_id") or ""))
+                _ct = str(target.get("channel_type") or "")
+                if _ct and _ct not in _paused_types:
+                    _paused_types.append(_ct)
+        if _paused_types:
+            _from = "、".join(_paused_types)
+            # 「可用渠道」按 installation 判定：同类型另一条健康安装也算可用（PR #1983 口径）。
+            _live = [t for t in pick
+                     if str(t.get("installation_id") or "") not in _paused_insts]
+            if _live:
+                for target in _live:
+                    target["_degraded_note"] = (
+                        f"⚠️ 原渠道 {_from} 不可用（paused），本条已改由"
+                        f"{target.get('channel_type') or '其它渠道'} 送达。")
+            else:
+                for target in pick:
+                    target["_degraded_note"] = (
+                        f"⚠️ 所有已连接渠道均暂停（{_from}），本条已排队，恢复后补投。")
 
     _bump("attempted")
     # 多渠并发（2026-11-18）：顺序 await 会让微信先到、飞书晚 1~2s（用户体感"不是同时"）。
@@ -750,7 +937,10 @@ async def notify_user(user_id: int | str, kind: str, text: str, *,
                        conv_id=conv_id, note=note, eng=eng,
                        dedupe=dedupe, OB=OB,
                        issue_title=issue_title, pr_titles=pr_titles,
-                       event_url=event_url, card_fields=card_fields, attempt=attempt)
+                       event_url=event_url, event_key=event_key,
+                       card_fields=card_fields, attempt=attempt,
+                       stage=stage, stalled_minutes=stalled_minutes, reason=reason,
+                       question_text=question_text, retry_url=retry_url)
         for target in pick
     ])
 
@@ -795,7 +985,10 @@ async def notify_user(user_id: int | str, kind: str, text: str, *,
 def enqueue_user_notify(user_id, kind: str, text: str, *, dedupe: bool = True,
                         repo_key: str = "", issue_number: int = 0, conv_id: str = "",
                         issue_title: str = "", pr_titles=None, event_url: str = "",
-                        card_fields: Iterable | None = None, attempt: int = 0) -> bool:
+                        event_key: str = "", card_fields: Iterable | None = None,
+                        attempt: int = 0, stage: str = "",
+                        stalled_minutes: float = 0, reason: str = "",
+                        question_text: str = "", retry_url: str = "") -> bool:
     """**同步**把通知写进 IM outbox（调用方在没有事件循环的线程里时用）。
 
     与 `notify_user` 共用 active_targets / payload / out_track_id 口径，只是把
@@ -819,6 +1012,16 @@ def enqueue_user_notify(user_id, kind: str, text: str, *, dedupe: bool = True,
         return False
 
     queued = False
+    # Issue #5453：MRU/降级注明只用于停滞类；其余 kind 保持既有顺序与文案。
+    _paused_types: list[str] = []
+    _paused_insts: set[str] = set()
+    if kind in _STALL_KINDS:
+        targets = _order_targets_by_mru(uid, targets)
+        _paused_types, _paused_insts = _store_paused_types(targets)
+        _record_sync_degradations(targets, _paused_insts)
+    _live = [t for t in targets
+             if str(t.get("installation_id") or "") not in _paused_insts]
+    _base_note = f"发送时间：{time.strftime('%Y-%m-%d %H:%M')}"
     # 归属库解析统一由 outbox._conn() 负责（表归 mgmt：三库拓扑走归属库，单库走进程库）
     for target in targets:
         inst = str(target.get("installation_id") or "")
@@ -827,13 +1030,21 @@ def enqueue_user_notify(user_id, kind: str, text: str, *, dedupe: bool = True,
             continue
         try:
             cid = p2p_chat_id(inst) or ""
-            payload = _make_payload(kind, text, repo_key, issue_number, conv_id, uid, "",
+            _note = _base_note
+            if _paused_types:
+                _deg = _degradation_note(_paused_types, ctype, bool(_live) and
+                                         inst not in _paused_insts)
+                if _deg:
+                    _note = f"{_note}\n{_deg}"
+            payload = _make_payload(kind, text, repo_key, issue_number, conv_id, uid, _note,
                                     issue_title=issue_title, pr_titles=pr_titles,
                                     event_url=event_url, card_fields=card_fields,
-                                    attempt=attempt)
+                                    attempt=attempt, stage=stage,
+                                    stalled_minutes=stalled_minutes, reason=reason,
+                                    question_text=question_text, retry_url=retry_url)
             # 同一 issue 的同类告警会重复（同一单号 → 旧行已 sent，新告警被幂等吞掉）：
-            # 交接异常按 90s 事件桶派生单号，与异步路径 _event_bucket 同口径。
-            _ev_key = _event_bucket() if kind == "handoff_alert" else ""
+            # 交接异常按 90s 事件桶派生单号；Issue #5453 停滞按显式 episode 键派生。
+            _ev_key = event_key or (_event_bucket() if kind == "handoff_alert" else "")
             track = OB.out_track_id(uid, kind, repo_key, issue_number, ctype, inst,
                                     event_key=_ev_key)
             if not cid:
@@ -885,7 +1096,13 @@ def schedule_notify(user_id: int | str, kind: str, text: str, **kw) -> bool:
             pr_titles=kw.get("pr_titles") or None,
             event_url=str(kw.get("event_url") or ""),
             card_fields=kw.get("card_fields") or None,
-            attempt=int(kw.get("attempt") or 0))
+            attempt=int(kw.get("attempt") or 0),
+            event_key=str(kw.get("event_key") or ""),
+            stage=str(kw.get("stage") or ""),
+            stalled_minutes=kw.get("stalled_minutes") or 0,
+            reason=str(kw.get("reason") or ""),
+            question_text=str(kw.get("question_text") or ""),
+            retry_url=str(kw.get("retry_url") or ""))
     task = loop.create_task(notify_user(uid, kind, text, **kw))
 
     def _done(t: asyncio.Task) -> None:
@@ -900,12 +1117,19 @@ def schedule_notify(user_id: int | str, kind: str, text: str, **kw) -> bool:
 
 def notify_issue_event(repo_key: str, issue_number: "int | str", kind: str, text: str,
                        conv_id: str = "", event_url: str = "",
-                       fields: Iterable | None = None, attempt: int = 0) -> None:
+                       fields: Iterable | None = None, attempt: int = 0,
+                       issue_title: str = "", event_key: str = "", stage: str = "",
+                       stalled_minutes: float = 0, reason: str = "",
+                       question_text: str = "", retry_url: str = "") -> None:
     """按 repo/issue 解析归属用户后扇出（auto-finalize / review-pass 等路径用）。
 
     ``fields`` / ``attempt``：结构化告警的业务字段与「连续 N 次」计数（Issue #5425）。
     字段随 outbox payload 落库（``_PAYLOAD_KEYS.card_fields``），进程内投递与跨进程
     重投都由 ``build_cards_from_payload`` 重建，不会因为异步消费者拿不到入参而丢卡片字段。
+    ``issue_title``：调用方显式传入的标题优先（Issue #5453 停滞卡片），缺省回退
+    归属解析时拿到的 Issue 标题——两者都没有时卡片跳标题字段。
+    ``event_key`` / ``stage`` / ``stalled_minutes`` / ``reason`` / ``question_text`` /
+    ``retry_url``：Issue #5453 停滞 episode 幂等键与停滞卡片四要素。
     """
     uid, conv, _title = _issue_owner(repo_key, issue_number)
     if not uid:
@@ -913,11 +1137,17 @@ def notify_issue_event(repo_key: str, issue_number: "int | str", kind: str, text
         return
     schedule_notify(uid, kind, text, repo_key=repo_key, issue_number=issue_number,
                     conv_id=conv_id or conv, event_url=event_url,
-                    card_fields=_norm_card_fields(fields), attempt=int(attempt or 0))
+                    card_fields=_norm_card_fields(fields), attempt=int(attempt or 0),
+                    issue_title=str(issue_title or _title or ""), event_key=event_key, stage=stage,
+                    stalled_minutes=stalled_minutes, reason=reason,
+                    question_text=question_text, retry_url=retry_url)
 
 
 def notify_repo_group(repo_key: str, kind: str, text: str, *, issue_number: int = 0,
-                      discriminator: str = "") -> dict:
+                      discriminator: str = "", issue_title: str = "", stage: str = "",
+                      stalled_minutes: float = 0, reason: str = "",
+                      question_text: str = "", retry_url: str = "",
+                      event_url: str = "") -> dict:
     """向仓库绑定的 IM 群推送通知（Issue #2432：流水线失败通知走飞书群）。
 
     仅入队 outbox（同步、轻量、异常不上抛），实际发送由 IM outbox 消费者异步完成
@@ -955,7 +1185,14 @@ def notify_repo_group(repo_key: str, kind: str, text: str, *, issue_number: int 
         note = f"发送时间：{time.strftime('%Y-%m-%d %H:%M')}"
         payload = {"kind": kind, "text": text, "repo_key": repo_key,
                    "issue_number": native_issue_number(issue_number or 0), "conv_id": "",
-                   "user_id": 0, "note": note}
+                   "user_id": 0, "note": note,
+                   "issue_title": str(issue_title or "").strip(),
+                   "stage": str(stage or "").strip(),
+                   "stalled_minutes": float(stalled_minutes or 0),
+                   "reason": str(reason or "").strip(),
+                   "question_text": str(question_text or "").strip(),
+                   "retry_url": str(retry_url or "").strip(),
+                   "event_url": str(event_url or "").strip()}
         for chat_id, provider, app_id, _notify_enabled in rows:
             provider = str(provider or "feishu").strip() or "feishu"
             # 群绑定的 im_app_id 是发送该群的 bot；按它过滤安装，避免同仓库多 bot 时用错 app

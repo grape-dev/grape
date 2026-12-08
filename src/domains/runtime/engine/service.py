@@ -7625,6 +7625,60 @@ def _schedule_auto_advance_after_complete(task: dict, output: dict | None,
     return _run_auto_advance_after_complete(task, output, result_text or "")
 
 
+def _worker_failure_phrasing(task, result_text, result_show, exit_code):
+    """Issue #5454：worker/complete_task 失败收口也走统一失败话术与等待确认。
+
+    与 direct 收尾同口径：能确认为结构化工具失败（只读/权限/策略）时渲染三段式并落
+    ``awaiting_input``；通用未归类技术失败（如超时）保留原摘要（兼容 #494）。
+    """
+    try:
+        import json as _json_fp
+        from src.domains.runtime.agents.failure_attribution import (
+            build_failure_payload, failure_summary)
+        from src.domains.runtime.agents import failure_phrasing as _fp
+        _raw = []
+        for _t in (result_text, result_show):
+            if str(_t or "").strip():
+                _raw.append(str(_t).strip()[:2000])
+                break
+        _stored = (task or {}).get("errors")
+        if _stored:
+            try:
+                _parsed = _json_fp.loads(_stored) if isinstance(_stored, str) else _stored
+                if isinstance(_parsed, list):
+                    _raw.extend(_parsed)
+                elif _parsed:
+                    _raw.append(_parsed)
+            except Exception:
+                _raw.append(str(_stored))
+        if not _raw:
+            return result_show
+        _payload = build_failure_payload(_raw, exit_code)
+        _user = failure_summary(_raw, exit_code, payload=dict(_payload))
+        if _user and not str(result_show or "").strip():
+            result_show = _user
+        if _fp.is_new_phrasing_scope():
+            log.warning(f"Task {(task or {}).get('id') or '-'} failure phrasing detail:\n"
+                        f"{_fp.render_log(dict(_payload))}")
+        _issue_id = (task or {}).get("issue_id") or ""
+        _agent = (task or {}).get("agent_type") or ""
+        if (_issue_id and _agent in ("issue", "coding", "qa", "sre")
+                and _fp.needs_user_decision(_payload)):
+            from src.domains.runtime.pipeline.event_pipeline import _issue_num_from
+            from src.domains.runtime.issues_center import declare_issue_awaiting_input
+            _num = _issue_num_from(_issue_id)
+            if _num:
+                _ap = _fp.awaiting_input_payload(dict(_payload))
+                _aw = declare_issue_awaiting_input(
+                    (task or {}).get("repo_key") or "", _num, _ap.get("questions", ""),
+                    notify=True)
+                log.info(f"Worker issue #{_num} awaiting_input declared "
+                         f"changed={_aw.get('changed')} reason={_aw.get('reason') or 'ok'}")
+    except Exception as _e:  # noqa: BLE001 - 话术生成失败只降级，不阻断收口
+        log.warning(f"worker failure phrasing failed: {_e}")
+    return result_show
+
+
 def complete_task(task_id, result_text, exit_code=0, usage=None,
                   revive_from_timeout_failed: bool = False):
     """完成：解析结构化 output → 业务失败检测 → finalize_event_archive → update_event_complete → 终态。
@@ -7883,6 +7937,8 @@ def complete_task(task_id, result_text, exit_code=0, usage=None,
                     _fail_error_class = _retry_rec.get("error_class") or ""
                 except Exception as _fce:
                     log.warning(f"complete_task: failure class lookup failed for {task_id}: {_fce}")
+                _result_show = _worker_failure_phrasing(
+                    task, result_text, _result_show, exit_code)
                 from src.domains.runtime.agents.failure_info import failure_info_for_exit
                 _failure_info = failure_info_for_exit(
                     None, result_text or _result_show, exit_code,
@@ -8162,6 +8218,11 @@ def set_task_signal(task_id: str, signal: str, result_text: str = "") -> bool:
             _rt_db.commit()
         return _first
     except Exception as e:
+        # Issue #5439：锁重试预算耗尽仍拿不到锁时，必须把 503 语义抛给 API 层，
+        # 不能被这里的宽 catch 吞成 False（否则收口被静默记为 already 假成功）。
+        from src.kernel.db_lock_metrics import LockAcquireTimeout
+        if isinstance(e, LockAcquireTimeout):
+            raise
         log.warning(f"set_task_signal({signal}) failed for {task_id}: {e}")
         return False
 

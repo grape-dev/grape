@@ -301,8 +301,10 @@ class TestTableMaintenance:
             c.execute("DELETE FROM agent_tasks WHERE id='test_357_1'")
             db.commit()
 
-    def test_cleanup_old_task_messages(self):
+    def test_cleanup_old_task_messages(self, monkeypatch):
         """cleanup_old_task_messages deletes old messages."""
+        # Issue #5434：清理默认停用，验证删除逻辑时显式开启。
+        monkeypatch.setenv("GRAPE_TASK_MESSAGES_CLEANUP_ENABLED", "1")
         from src.domains.runtime.engine.table_maintenance import cleanup_old_task_messages
         from src.kernel.session_manager import db, db_lock
 

@@ -167,6 +167,12 @@ def inspect_session_token(token: str) -> dict:
         # kernel 经 tokens 端口调用（端口在装配层绑定，kernel 不 import domains）。
         row = _tokens.session_token_by_sha(_sha256(token))
     except Exception as e:
+        # Issue #5439 P1：单库拓扑下 token 表查询经 _any_cursor 取进程 db_lock；
+        # 等锁超预算不是「token 无效」，不能吞成 unknown→401（客户端会当认证失败
+        # 不再重试）。原样抛给全局 LockAcquireTimeout 处理器 → 503 + Retry-After。
+        from src.kernel.db_lock_metrics import LockAcquireTimeout
+        if isinstance(e, LockAcquireTimeout):
+            raise
         log.warning(f"Inspect session token failed: {e}")
         return {"status": "unknown"}
     if not row:

@@ -6180,6 +6180,78 @@
         "x-token-scope": "session_only"
       }
     },
+    "/api/git-repo/{owner}/{repo}/review-materials": {
+      "post": {
+        "tags": [
+          "git-repo"
+        ],
+        "summary": "Collect review materials (issue/PR/event/skill)",
+        "description": "Issue #5416: aggregates the four review material classes in one call. A chain containing pr_number additionally pulls PR comments and event detail (payload/result/agent_logs); missing classes become explicit prompts; every supplied conclusion must declare its material source and is rendered with a source annotation. Chains without pr_number keep the issue+skill behavior and do not call the PR/event paths.",
+        "operationId": "gitrepo_review_materials",
+        "parameters": [
+          {
+            "name": "owner",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Owner"
+            }
+          },
+          {
+            "name": "repo",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Repo"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReviewMaterialsBody"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "session_only"
+      }
+    },
     "/api/dashboard/efficiency": {
       "get": {
         "tags": [
@@ -6976,6 +7048,19 @@
               "default": "",
               "title": "Issue Number"
             }
+          },
+          {
+            "name": "seq",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "目标事件序号，命中时返回 highlight_seq 并定位所在页",
+              "default": 0,
+              "title": "Seq"
+            },
+            "description": "目标事件序号，命中时返回 highlight_seq 并定位所在页"
           },
           {
             "name": "keyword",
@@ -21228,6 +21313,19 @@
             "description": "多状态过滤(逗号分隔；Issue #926 列表同款)。与单 status 二选一，同时给出时以 statuses 为准"
           },
           {
+            "name": "scene_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 100,
+              "description": "Filter by scene (pipeline) id; empty means no filter.",
+              "default": "",
+              "title": "Scene Id"
+            },
+            "description": "Filter by scene (pipeline) id; empty means no filter."
+          },
+          {
             "name": "q",
             "in": "query",
             "required": false,
@@ -21420,6 +21518,19 @@
               "title": "Statuses"
             },
             "description": "Issue #926：多状态筛选（逗号分隔 issue.status）"
+          },
+          {
+            "name": "scene_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 100,
+              "description": "Filter by scene (pipeline) id; empty means no filter.",
+              "default": "",
+              "title": "Scene Id"
+            },
+            "description": "Filter by scene (pipeline) id; empty means no filter."
           },
           {
             "name": "page",
@@ -37840,6 +37951,104 @@
         ],
         "title": "ResetPasswordBody"
       },
+      "ReviewConclusionBody": {
+        "properties": {
+          "text": {
+            "type": "string",
+            "title": "Text"
+          },
+          "sources": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Sources"
+          }
+        },
+        "type": "object",
+        "required": [
+          "text"
+        ],
+        "title": "ReviewConclusionBody"
+      },
+      "ReviewMaterialsBody": {
+        "properties": {
+          "issue_number": {
+            "type": "integer",
+            "exclusiveMinimum": 0.0,
+            "title": "Issue Number",
+            "description": "Issue number to aggregate materials for"
+          },
+          "pr_number": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "exclusiveMinimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pr Number",
+            "description": "PR number; present means the chain contains a PR"
+          },
+          "event_seq": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "exclusiveMinimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Event Seq",
+            "description": "Event seq; auto-resolved when omitted on a PR chain"
+          },
+          "skills": {
+            "items": {
+              "$ref": "#/components/schemas/ReviewSkillDocBody"
+            },
+            "type": "array",
+            "title": "Skills",
+            "description": "Skill docs already loaded by the caller"
+          },
+          "conclusions": {
+            "items": {
+              "$ref": "#/components/schemas/ReviewConclusionBody"
+            },
+            "type": "array",
+            "title": "Conclusions",
+            "description": "Review conclusions; each must declare sources"
+          }
+        },
+        "type": "object",
+        "required": [
+          "issue_number"
+        ],
+        "title": "ReviewMaterialsBody"
+      },
+      "ReviewSkillDocBody": {
+        "properties": {
+          "name": {
+            "type": "string",
+            "title": "Name",
+            "default": ""
+          },
+          "path": {
+            "type": "string",
+            "title": "Path",
+            "default": ""
+          },
+          "content": {
+            "type": "string",
+            "title": "Content",
+            "default": ""
+          }
+        },
+        "type": "object",
+        "title": "ReviewSkillDocBody"
+      },
       "RevokeBody": {
         "properties": {
           "confirm": {
@@ -40251,7 +40460,9 @@
   },
   "x-changelog": {
     "version": "2.3.1b1",
-    "added": [],
+    "added": [
+      "/api/git-repo/{owner}/{repo}/review-materials"
+    ],
     "removed": [],
     "deprecated": [
       "/api/dashboard/efficiency"
@@ -40331,7 +40542,7 @@
     ],
     "breaking_version": "2.3.1b1"
   },
-  "x-endpoint-count": 436,
+  "x-endpoint-count": 437,
   "x-groups": [
     "a2a",
     "agents",
@@ -40371,6 +40582,6 @@
     "track",
     "version"
   ],
-  "x-source-commit": "367e936a3",
-  "x-generated-at": "2026-12-08T00:58:49.321530+00:00"
+  "x-source-commit": "683f28ec49",
+  "x-generated-at": "2026-12-08T06:00:24.224813+00:00"
 }

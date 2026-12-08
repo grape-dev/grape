@@ -423,6 +423,8 @@ async def lifespan(app: FastAPI):
 
         async def _table_maintenance_messages_worker():
             import asyncio as _aio
+            # Issue #5434：清理开关单点收敛在 cleanup_old_task_messages 内部，
+            # 调度层不再重复判定/重复打日志。
             await _aio.sleep(600)  # 10 min after startup (avoid migration race)
             while True:
                 try:

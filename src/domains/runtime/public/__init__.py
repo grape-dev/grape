@@ -10032,3 +10032,21 @@ def stall_observe_enabled() -> bool:
     )
 
     return _impl()
+
+
+def result_looks_like_question(text) -> bool:
+    """形态②「结果含提问但未进 awaiting_input」文本启发式（Issue #5453）。"""
+    from src.domains.runtime.engine.stall_observe import (
+        result_looks_like_question as _impl,
+    )
+
+    return bool(_impl(text))
+
+
+def dispatch_observability_notification(*args, **kwargs):
+    """停滞/阻塞通知派发（Issue #5453 patrol 复用同源，不另建通知链）。"""
+    from src.domains.runtime.engine.stall_observe import (
+        dispatch_observability_notification as _impl,
+    )
+
+    return _impl(*args, **kwargs)

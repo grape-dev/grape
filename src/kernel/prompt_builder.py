@@ -939,6 +939,18 @@ Notes:
 - If you cannot determine an action or conclusion, use empty arrays/empty strings - do not fabricate.
 - `issue_summary` must reflect the latest state at the tail of the current chain, for downstream Agents to skim.
 
+## Tool Failure Wording (all pipeline skills share this contract)
+
+When a tool/command fails, do NOT invent your own failure wording or infer that the user rejected the plan.
+Declare only the three structured elements and let the server render the user-facing three-part message
+(object → reason → action):
+- object: target file/path + line (or the affected resource);
+- reason: one of `readonly_protected` / `permission` / `security_policy` / `unclassified`;
+- action: at least two concrete options you offer the user.
+Tool name, raw error code and internal path prefixes belong only in the task log, never in the user-facing text.
+If the failure needs a user decision, the server moves the Issue to the existing `awaiting_input` state and
+waits; after the user replies the pipeline resumes from that point without reopening the Issue.
+
 ## Comment Reply
 ⚠️ Thinking must never appear in external output: any thinking narration (e.g. "让我…", "现在我…", "Let me…", "Now I…")
 may only appear in natural language before a tool call - never in the final answer, a report, or the {_vcs} comment body.

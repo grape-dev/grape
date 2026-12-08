@@ -1,8 +1,10 @@
 """Event Store — 事件记录与查询（shared events table）"""
 import json, re, threading, asyncio, random, time, contextlib, os
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext as _nullcontext, contextmanager as _contextmanager
 from datetime import datetime
 from src.kernel.owner_db import db_pair
+from src.kernel.db_registry import db_lock_held
 
 db, db_lock = db_pair("runtime")
 from src.kernel.lock_instrument import task_lock, lock_owner, event_lock
@@ -364,6 +366,326 @@ def append_queued_a2a_event(repo_key: str, *, issue_id: str, agent_type: str,
             if _existing:
                 return _existing
             return 0
+
+
+# ====== Issue #5418：A2A 目标引擎不可达时的持久排队 ======
+A2A_QUEUE_REASON_ENGINE_UNREACHABLE = "engine_unreachable"
+A2A_QUEUE_TTL_DEFAULT_SECONDS = 86400
+A2A_QUEUE_RETRY_BACKOFF_DEFAULT_SECONDS = 30
+
+
+def a2a_queue_ttl_seconds() -> int:
+    """Issue #5418：队列事件 TTL（秒，env 可调，默认 24h）。"""
+    try:
+        return max(60, int(_env_int("GRAPE_A2A_QUEUE_TTL_SECONDS",
+                                    A2A_QUEUE_TTL_DEFAULT_SECONDS)))
+    except Exception:
+        return A2A_QUEUE_TTL_DEFAULT_SECONDS
+
+
+def a2a_queue_retry_backoff_seconds() -> int:
+    """Issue #5418：目标仍不可达时的续投退避（秒，env 可调，默认 30s）。"""
+    try:
+        return max(1, int(_env_int("GRAPE_A2A_QUEUE_RETRY_BACKOFF_SECONDS",
+                                   A2A_QUEUE_RETRY_BACKOFF_DEFAULT_SECONDS)))
+    except Exception:
+        return A2A_QUEUE_RETRY_BACKOFF_DEFAULT_SECONDS
+
+
+def _a2a_queue_iso_after(seconds: int) -> str:
+    from datetime import datetime, timedelta, timezone as _tz
+    return (datetime.now(_tz.utc) + timedelta(seconds=max(0, int(seconds or 0)))).isoformat()
+
+
+def _a2a_queue_parse_iso(value) -> datetime | None:
+    from datetime import datetime, timezone as _tz
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except Exception:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=_tz.utc)
+    return dt
+
+
+def a2a_queue_is_expired(qinfo: dict) -> bool:
+    """队列事件是否已超过 TTL（无 expires_at 视为未过期，兼容历史行）。"""
+    from datetime import datetime, timezone as _tz
+    if not isinstance(qinfo, dict):
+        return False
+    exp = _a2a_queue_parse_iso(qinfo.get("expires_at"))
+    return bool(exp and exp <= datetime.now(_tz.utc))
+
+
+def a2a_queue_retry_due(qinfo: dict) -> bool:
+    """续投退避是否已到点；无 next_attempt_at 视为立即可投。"""
+    from datetime import datetime, timezone as _tz
+    if not isinstance(qinfo, dict):
+        return True
+    due = _a2a_queue_parse_iso(qinfo.get("next_attempt_at"))
+    return due is None or due <= datetime.now(_tz.utc)
+
+
+def _a2a_queue_history(qinfo: dict, state: str, at: str, reason: str = "") -> list:
+    history = qinfo.get("history")
+    history = list(history) if isinstance(history, list) else []
+    entry = {"state": state, "at": at}
+    if reason:
+        entry["reason"] = str(reason)[:200]
+    history.append(entry)
+    return history[-20:]
+
+
+def requeue_a2a_event_engine_unreachable(
+        seq: int, *, reason: str = A2A_QUEUE_REASON_ENGINE_UNREACHABLE,
+        dispatch_evt: dict | None = None, dedup_key: str = "",
+        ttl_seconds: int | None = None, runtime_id: int = 0,
+        backend: str = "", skill_name: str = "", skill_id: int = 0,
+        skill_path: str = "") -> dict:
+    """Issue #5418：queue=true 且目标引擎不可达时，把已建事件原地转回持久 queued。
+
+    复用同一事件 seq（不新建失败/排队双行），调用方响应与巡检看到的是同一对象：
+    - 状态 running/dispatched → queued，清空终态/启动时间；
+    - payload._a2a_queue 写入 dedup_key / TTL / 退避时点 / 状态流转历史；
+    - dispatch 段保留重投所需 evt/技能/runtime 信息。
+
+    仅允许非终态事件转换；事件不存在或已终态返回空 dict（由调用方回退失败语义）。
+    """
+    seq = int(seq or 0)
+    if seq <= 0:
+        return {}
+    ttl = a2a_queue_ttl_seconds() if ttl_seconds is None else max(60, int(ttl_seconds))
+    from datetime import datetime, timezone as _tz
+    now = datetime.now(_tz.utc)
+    now_iso = now.isoformat()
+    with db_lock:
+        c = db.cursor()
+        try:
+            row = c.execute(
+                "SELECT repo_key, issue_id, agent_type, payload, status, idempotency_key "
+                "FROM events WHERE seq=?", (seq,)).fetchone()
+            if not row or str(row[4] or "") not in ("running", "dispatched"):
+                return {}
+            _repo_key, _issue_id, _agent_type, _raw, _status, _ik = row
+            try:
+                payload = json.loads(_raw or "{}")
+            except Exception:
+                payload = {}
+            if not isinstance(payload, dict):
+                payload = {}
+            qinfo = payload.get("_a2a_queue")
+            if not isinstance(qinfo, dict):
+                qinfo = {}
+            expires_at = qinfo.get("expires_at") or _a2a_queue_iso_after(ttl)
+            if not dedup_key:
+                dedup_key = (qinfo.get("dedup_key") or qinfo.get("context_key")
+                             or a2a_event_context_key(_ik or "", _raw or ""))
+            _dedup_key = dedup_key
+            qinfo.update({
+                "queue_kind": A2A_QUEUE_REASON_ENGINE_UNREACHABLE,
+                "state": "queued",
+                "reason": reason,
+                "dedup_key": _dedup_key,
+                "ttl_seconds": ttl,
+                "expires_at": expires_at,
+                "enqueued_at": qinfo.get("enqueued_at") or now_iso,
+                "next_attempt_at": now_iso,
+                "attempts": int(qinfo.get("attempts") or 0),
+                "history": _a2a_queue_history(qinfo, "queued", now_iso, reason),
+            })
+            dispatch_info = qinfo.get("dispatch")
+            if not isinstance(dispatch_info, dict):
+                dispatch_info = {}
+            dispatch_info.update({
+                "runtime_id": int(runtime_id or dispatch_info.get("runtime_id") or 0),
+                "backend": backend or dispatch_info.get("backend") or "",
+                "skill_name": skill_name or dispatch_info.get("skill_name") or "",
+                "skill_id": skill_id or dispatch_info.get("skill_id") or 0,
+                "skill_path": skill_path or dispatch_info.get("skill_path") or "",
+            })
+            if isinstance(dispatch_evt, dict):
+                dispatch_info["evt"] = dispatch_evt
+            qinfo["dispatch"] = dispatch_info
+            payload["_a2a_queue"] = qinfo
+            result = f"[a2a_queued] {reason}"[:500]
+            c.execute(
+                "UPDATE events SET status='queued', payload=?, result=?, "
+                "started_at='', completed_at='', exit_code=NULL "
+                "WHERE seq=? AND status IN ('running','dispatched')",
+                (json.dumps(payload, ensure_ascii=False), result, seq))
+            ok = c.rowcount == 1
+            if ok:
+                db.commit()
+            else:
+                db.rollback()
+                return {}
+            log.info(f"A2A #5418: event requeued for engine_unreachable seq={seq} "
+                     f"repo={_repo_key} agent={_agent_type} expires_at={expires_at}")
+        except Exception as e:
+            log.warning(f"A2A #5418: requeue event failed seq={seq}: {e}")
+            try:
+                db.rollback()
+            except Exception:
+                pass
+            return {}
+    # 保留/重占活跃守卫：queued 期间仍应阻止同 issue+agent 并发直派（补派时 allow_seq 放行）。
+    try:
+        from src.domains.runtime.event_store import claim_event_guard, update_event_guard_seq
+        claim_event_guard(_repo_key, _issue_id or "#0", _agent_type)
+        update_event_guard_seq(_repo_key, _issue_id or "#0", _agent_type, seq)
+    except Exception as e:
+        log.debug(f"A2A #5418: re-claim guard failed seq={seq}: {e}")
+    return {"queued": True, "queue_seq": seq, "seq": seq,
+            "reason": reason, "expires_at": expires_at,
+            "dedup_key": _dedup_key, "ttl_seconds": ttl}
+
+
+def mark_a2a_queue_delivered(seq: int) -> bool:
+    """Issue #5418：队列补派成功后记录 queued → delivered 流转（payload 维度）。"""
+    seq = int(seq or 0)
+    if seq <= 0:
+        return False
+    from datetime import datetime, timezone as _tz
+    now_iso = datetime.now(_tz.utc).isoformat()
+    with db_lock:
+        c = db.cursor()
+        try:
+            row = c.execute("SELECT payload FROM events WHERE seq=?", (seq,)).fetchone()
+            if not row:
+                return False
+            try:
+                payload = json.loads(row[0] or "{}")
+            except Exception:
+                payload = {}
+            if not isinstance(payload, dict):
+                payload = {}
+            qinfo = payload.get("_a2a_queue")
+            if not isinstance(qinfo, dict):
+                qinfo = {}
+            qinfo.update({
+                "state": "delivered",
+                "delivered_at": now_iso,
+                "last_error": "",
+                "history": _a2a_queue_history(qinfo, "delivered", now_iso),
+            })
+            payload["_a2a_queue"] = qinfo
+            c.execute("UPDATE events SET payload=? WHERE seq=?",
+                      (json.dumps(payload, ensure_ascii=False), seq))
+            db.commit()
+            log.info(f"A2A #5418: queued event delivered seq={seq}")
+            return True
+        except Exception as e:
+            log.warning(f"A2A #5418: mark delivered failed seq={seq}: {e}")
+            try:
+                db.rollback()
+            except Exception:
+                pass
+            return False
+
+
+def mark_a2a_queue_retry(seq: int, *, reason: str = "",
+                         backoff_seconds: int | None = None) -> dict:
+    """Issue #5418：续投失败仍不可达时回 queued，累加 attempts 并写退避时点。
+
+    返回更新后的 qinfo（含 expired 标记）；事件不存在/已非 running 返回空 dict。
+    超过 TTL 时调用方应改走终态失败（本函数不再把事件回 queued）。
+    """
+    seq = int(seq or 0)
+    if seq <= 0:
+        return {}
+    backoff = (a2a_queue_retry_backoff_seconds() if backoff_seconds is None
+               else max(1, int(backoff_seconds)))
+    from datetime import datetime, timezone as _tz
+    now_iso = datetime.now(_tz.utc).isoformat()
+    with db_lock:
+        c = db.cursor()
+        try:
+            row = c.execute("SELECT payload, status FROM events WHERE seq=?", (seq,)).fetchone()
+            if not row or str(row[1] or "") != "running":
+                return {}
+            try:
+                payload = json.loads(row[0] or "{}")
+            except Exception:
+                payload = {}
+            if not isinstance(payload, dict):
+                payload = {}
+            qinfo = payload.get("_a2a_queue")
+            if not isinstance(qinfo, dict):
+                qinfo = {}
+            if a2a_queue_is_expired(qinfo):
+                return {"expired": True, **qinfo}
+            qinfo.update({
+                "state": "queued",
+                "attempts": int(qinfo.get("attempts") or 0) + 1,
+                "last_error": str(reason or "")[:200],
+                "next_attempt_at": _a2a_queue_iso_after(backoff),
+                "history": _a2a_queue_history(qinfo, "queued", now_iso,
+                                              f"retry: {str(reason or '')[:160]}"),
+            })
+            payload["_a2a_queue"] = qinfo
+            c.execute(
+                "UPDATE events SET status='queued', payload=?, result=?, "
+                "started_at='', completed_at='', exit_code=NULL "
+                "WHERE seq=? AND status='running'",
+                (json.dumps(payload, ensure_ascii=False),
+                 f"[a2a_queue_retry] {str(reason or '')[:200]}", seq))
+            if c.rowcount != 1:
+                db.rollback()
+                return {}
+            db.commit()
+            return qinfo
+        except Exception as e:
+            log.warning(f"A2A #5418: mark retry failed seq={seq}: {e}")
+            try:
+                db.rollback()
+            except Exception:
+                pass
+            return {}
+
+
+def mark_a2a_queue_expired(seq: int, reason: str = "") -> bool:
+    """Issue #5418：给 TTL 过期事件写 expired 状态流转留痕（终态由 _fail_event 写）。"""
+    seq = int(seq or 0)
+    if seq <= 0:
+        return False
+    from datetime import datetime, timezone as _tz
+    now_iso = datetime.now(_tz.utc).isoformat()
+    with db_lock:
+        c = db.cursor()
+        try:
+            row = c.execute("SELECT payload FROM events WHERE seq=?", (seq,)).fetchone()
+            if not row:
+                return False
+            try:
+                payload = json.loads(row[0] or "{}")
+            except Exception:
+                payload = {}
+            if not isinstance(payload, dict):
+                payload = {}
+            qinfo = payload.get("_a2a_queue")
+            if not isinstance(qinfo, dict):
+                qinfo = {}
+            qinfo.update({
+                "state": "expired",
+                "expired_at": now_iso,
+                "last_error": str(reason or "")[:200],
+                "history": _a2a_queue_history(qinfo, "expired", now_iso, reason),
+            })
+            payload["_a2a_queue"] = qinfo
+            c.execute("UPDATE events SET payload=? WHERE seq=?",
+                      (json.dumps(payload, ensure_ascii=False), seq))
+            db.commit()
+            return True
+        except Exception as e:
+            log.warning(f"A2A #5418: mark expired failed seq={seq}: {e}")
+            try:
+                db.rollback()
+            except Exception:
+                pass
+            return False
 
 
 def find_event_by_idempotency_key(repo_key: str, idempotency_key: str) -> dict | None:
@@ -2065,13 +2387,42 @@ def update_event_status(seq: int, status: str, result: str = "", exit_code: int 
 
 
 
+#: Issue #5434：持锁调用方触发的 drain 卸载到独立单线程执行器。
+#: 单线程保证 drain/派发串行（与 `_A2A_DRAIN_LOCK` 语义一致），且该线程不持有
+#: 调用方的 db_lock——等到锁释放后再补派，派发不再压在锁内。
+_DRAIN_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="a2a-drain")
+
+
+def _submit_deferred_drain(seq: int) -> None:
+    try:
+        _DRAIN_EXECUTOR.submit(_drain_deferred, seq)
+    except Exception as e:  # noqa: BLE001 - 卸载失败不能影响终态写入
+        log.warning(f"A2A queue drain deferred submit failed seq={seq}: {e}")
+
+
+def _drain_deferred(seq: int) -> None:
+    """在独立后台线程执行 drain（用于调用方持锁、不能内联派发的场景）。
+
+    Issue #5434 复审：原名 ``_drain_a2a_queue_after_terminal_no_lock`` 语义误导
+    （实际只是避免复用调用方线程/锁，并非「无锁」）；改为表达「延迟 drain」。
+    """
+    try:
+        from src.domains.runtime.pipeline.event_pipeline import drain_queued_a2a
+        drain_queued_a2a(seq)
+    except Exception as e:  # noqa: BLE001
+        log.warning(f"A2A queue drain deferred failed seq={seq}: {e}")
+
+
 def _drain_a2a_queue_after_terminal(seq: int) -> None:
     """Issue #1667：事件终态后触发 A2A 排队派发（失败不影响终态写入）。
 
     审查修复④（阻塞/递归）：
     - 有运行中的事件循环（FastAPI 异步路径）→ 卸载到线程池执行，终态写入不再
       被网络派发阻塞，也不在异步上下文里新建事件循环；
-    - 无事件循环（脚本/同步 worker/测试）→ 同步执行，保持确定性；
+    - 无事件循环（脚本/同步 worker/测试）：
+        * 调用方仍持 db_lock（Issue #5434 巡检判死路径）→ 卸载到独立后台线程，
+          等锁释放后再补派，绝不在持锁线程内联派发；
+        * 否则同步执行，保持确定性；
     - 派发本身带重入锁（event_pipeline._A2A_DRAIN_LOCK），由 _fail_event 触发的
       二次终态钩子在 drain 期间直接短路，不形成递归链。
     """
@@ -2083,6 +2434,8 @@ def _drain_a2a_queue_after_terminal(seq: int) -> None:
             _loop = None
         if _loop is not None:
             _loop.create_task(asyncio.to_thread(drain_queued_a2a, seq))
+        elif db_lock_held():
+            _submit_deferred_drain(seq)
         else:
             drain_queued_a2a(seq)
     except Exception as e:

@@ -108,7 +108,7 @@ def _shape_commits(refs: list[str]) -> list[dict]:
     import re as _re
     out = []
     for ref in refs:
-        if _re.fullmatch(r"[0-9a-f]{7,40}", ref, _re.IGNORECASE):
+        if _re.fullmatch(r"[0-9a-f]{7,64}", ref, _re.IGNORECASE):
             out.append({"sha": ref, "branch": ""})
         else:
             out.append({"sha": "", "branch": ref})

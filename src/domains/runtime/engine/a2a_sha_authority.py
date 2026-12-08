@@ -70,8 +70,9 @@ def _metrics_sha_inc(operation: str, outcome: str) -> None:
             pass
 
 
-# 至少含一个 a-f 的 7~40 位十六进制串；排除纯数字（issue/日期等）避免误判。
-_SHA_RE = re.compile(r"(?<![0-9A-Za-z])(?=[0-9a-f]*[a-f])[0-9a-f]{7,40}(?![0-9A-Za-z])")
+# 至少含一个 a-f 的 7~64 位十六进制串（Issue #5440：SHA-1=40 / SHA-256=64）；
+# 排除纯数字（issue/日期等）避免误判，边界断言防止命中更长 alnum 串的片段。
+_SHA_RE = re.compile(r"(?<![0-9A-Za-z])(?=[0-9a-f]*[a-f])[0-9a-f]{7,64}(?![0-9A-Za-z])")
 
 # 「基准」语义提示词：优先取紧邻这些词的 sha，避免把正文里的其它提交号当基准。
 _BASIS_HINTS = ("为基准", "基准", "base", "head", "sha", "commit", "提交")
@@ -102,7 +103,7 @@ def reconcile_context_sha(context: str, delivery_sha: str) -> dict:
 
     - 上下文里没有 sha → 不重写；
     - 基准 sha 已指向 delivery_sha（短 sha 前缀匹配）→ 不重写；
-    - 否则把该基准 sha 的全部出现替换为 delivery_sha（全 40 位，消除歧义）。
+    - 否则把该基准 sha 的全部出现替换为 delivery_sha（交付 sha 全长度，消除歧义）。
 
     返回 ``{context, context_sha, context_sha_original, rewritten}``。
     """

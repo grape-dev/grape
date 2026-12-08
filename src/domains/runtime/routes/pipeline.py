@@ -425,8 +425,18 @@ def _get_issue_pipeline(repo_key: str, issue_id: str, events: list,
             if _sid:
                 scene_id = _sid
                 break
-    # 解析场景名称（内置 + 成员自定义）——使用缓存回调
-    scene_name = ""
+    # 解析场景名称（内置 + 成员自定义）——单点解析（Issue #5455），
+    # 卡片详情与卡片列表/create 返回同口径：开单人显式名 > 注册表 > none。
+    from src.domains.runtime.scene_name_resolve import resolve_scene_name
+    _operator_scene_name = ""
+    try:
+        from src.api.session_store import get_carried_context
+        _cc = get_carried_context(repo_key, issue_id) or {}
+        _operator_scene_name = str(_cc.get("operator_scene_name") or "")
+    except Exception as _cce:  # noqa: BLE001 - annotation must not break detail
+        log.debug(f"scene name: carried_context read failed: {_cce}")
+    scene_name, scene_name_source = resolve_scene_name(
+        scene_id, repo_key=repo_key, operator_name=_operator_scene_name)
     issue_pipeline_config = None
     if scene_id:
         _cfg = get_pipe_cfg(scene_id) if get_pipe_cfg else None
@@ -434,7 +444,6 @@ def _get_issue_pipeline(repo_key: str, issue_id: str, events: list,
             from src.api.pipeline_config import get_pipeline_config
             _cfg = get_pipeline_config(scene_id, repo_key=repo_key)
         if _cfg:
-            scene_name = _cfg.get("display_name") or _cfg.get("name", scene_id)
             issue_pipeline_config = _cfg
 
     # 总执行时长：所有已完成事件的 duration 之和
@@ -468,6 +477,7 @@ def _get_issue_pipeline(repo_key: str, issue_id: str, events: list,
         "stage": stage,
         "scene_id": scene_id,
         "scene_name": scene_name,
+        "scene_name_source": scene_name_source,
         "pipeline_config": issue_pipeline_config,
         "agents": involved_agents,
         "current_owner": current_owner,

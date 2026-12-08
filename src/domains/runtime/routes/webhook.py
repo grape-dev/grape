@@ -2885,7 +2885,8 @@ def _dispatch_handoff_a2a(repo_key: str, seq: int, target_node: str, evt: dict,
                           issue_number, repository: str, ref_seq: int = 0,
                           skill_name: str = "", skill_id: int = 0,
                           skill_path: str = "", backend: str = "",
-                          guard_state: dict | None = None) -> dict:
+                          guard_state: dict | None = None,
+                          queue_requested: bool = False) -> dict:
     """Issue #2327：handoff 建事件后统一走正常 A2A 派发实现（引擎选择 + 入队）。
 
     不再自行构造 `agent/handoff` 事件手搓 payload（原实现绕过 `run_a2a_dispatch`，
@@ -2912,6 +2913,7 @@ def _dispatch_handoff_a2a(repo_key: str, seq: int, target_node: str, evt: dict,
                 repository=repository, ref_seq=int(ref_seq or 0),
                 guard_state=guard_state,
                 allow_queue=False,
+                queue_requested=bool(queue_requested),
             )
         except Exception as _de:
             result = {"status": "failed", "seq": 0, "error": str(_de)}
@@ -2931,6 +2933,11 @@ def _dispatch_handoff_a2a(repo_key: str, seq: int, target_node: str, evt: dict,
                         f"reason={result.get('error') or ''}"[:300])
             return {"status": "failed", "attempts": attempt, "dispatch": result,
                     "reason": result.get("error") or ""}
+        if isinstance(result, dict) and result.get("status") == "queued":
+            # Issue #5418：queue=true 且目标引擎不可达 → 事件已原地转持久 queued，
+            # 不再触发重试/终态失败，回显 queued 语义给调用方。
+            log.info(f"A2A #5418: handoff dispatch queued (engine unreachable) seq={seq}")
+            return {"status": "queued", "attempts": attempt, "dispatch": result}
         if isinstance(result, dict) and result.get("status") != "failed" and result.get("seq"):
             if attempt > 1:
                 log.info(f"A2A #2327: handoff dispatch succeeded on attempt {attempt} seq={seq}")
@@ -2979,7 +2986,7 @@ def _cross_pipeline_handoff(
     carried_context: dict, target_assignee: str, engine_config, context: str,
     repository: str, account: str, source_seq: int = 0,
     guard_state: dict | None = None, degraded: dict | None = None,
-    workspace_strict: str = "",
+    workspace_strict: str = "", queue_requested: bool = False,
 ) -> dict:
     """Issue #329: Cross-pipeline handoff — redirect A2A to target scene's vod node.
 
@@ -3229,7 +3236,15 @@ def _cross_pipeline_handoff(
     # The target_node (vod) will receive the carried_context via the a2a context field.
     _handoff_context = context
     if not _handoff_context and _cc:
-        _handoff_context = f"跨流水线接续：来源 Issue #{_cc.get('source_issue_number', issue_number)}，目标场景 {target_scene_id}，评级 {_cc.get('rating', 'N/A')}。Spec 参考: {_cc.get('spec_ref', 'N/A')}"
+        # Issue #5443：空 context 兜底尾句同样随目标场景 issue 节点技能自适应，
+        # 复盘/评审类场景不再预设 Spec 概念（原固定「Spec 参考: ...」）。
+        from src.kernel.handoff_instruction import resolve_issue_handoff_instruction
+        _instr_5443 = resolve_issue_handoff_instruction(target_nodes)
+        _base_5443 = (f"跨流水线接续：来源 Issue #{_cc.get('source_issue_number', issue_number)}，"
+                      f"目标场景 {target_scene_id}，评级 {_cc.get('rating', 'N/A')}。")
+        if _instr_5443["mentions_spec"]:
+            _base_5443 += f"Spec 参考: {_cc.get('spec_ref', 'N/A')}。"
+        _handoff_context = _base_5443 + _instr_5443["instruction"]
     # Issue #1753: 显式在 A2A 上下文中声明承接基线，承接侧 issue Agent 可直接比对
     # Spec 头部目标分支；不一致时以该值为准纠正并留痕。
     # 复审：声明同样以 target_branch_source == target_scene_work_branch 为门——承接场景
@@ -3333,8 +3348,24 @@ def _cross_pipeline_handoff(
             repo_key, seq, target_node, _handoff_evt,
             issue_number=issue_number, repository=repository,
             ref_seq=int(source_seq or 0), skill_name=_handoff_skill,
-            guard_state=guard_state,
+            guard_state=guard_state, queue_requested=bool(queue_requested),
         )
+        if _dispatch_res.get("status") == "queued":
+            # Issue #5418：queue=true 且目标引擎不可达 → 事件原地持久排队，回显 queued。
+            _qd = _dispatch_res.get("dispatch") or {}
+            log.info(f"A2A #5418: cross-pipeline handoff queued seq={seq} "
+                     f"target={target_node} scene={target_scene_id}")
+            return {"ok": True, "response": {
+                "status": "ok", "seq": seq, "agent": target_node,
+                "scene": target_scene_id, "cross_pipeline": True,
+                "skipped": "queued", "queued": True,
+                "queue_seq": int(_qd.get("queue_seq") or seq or 0),
+                "queued_count": int(_qd.get("queued_count") or 1),
+                "handoff_result": HANDOFF_RESULT_OK,
+                "source_seq": int(source_seq or 0),
+                "reason": _qd.get("reason") or "engine_unreachable",
+                "message": _qd.get("message") or "",
+            }}
         if _dispatch_res.get("status") == "rejected":
             # 终态 guard 短路：事件已由 run_a2a_dispatch 落 cancelled + event_skipped，
             # 按 A2A 契约回显 skipped/rejected，供调用方（页面/Agent）识别为拦截。
@@ -3535,7 +3566,17 @@ def a2a_status_endpoint(request: Request,
                                "idempotency_key": _p.get("idempotency_key", ""),
                                "queued": bool(_qinfo) and row[3] == "queued",
                                "existing_seq": int(_qinfo.get("existing_seq") or 0),
-                               "queue_seq": row[0] if (_qinfo and row[3] == "queued") else 0})
+                               "queue_seq": row[0] if (_qinfo and row[3] == "queued") else 0,
+                               # Issue #5418：queued → delivered 状态流转与 TTL/去重可观测。
+                               "queue_state": _qinfo.get("state") or row[3],
+                               "queue_kind": _qinfo.get("queue_kind") or "",
+                               "queue_reason": _qinfo.get("reason") or "",
+                               "dedup_key": _qinfo.get("dedup_key") or "",
+                               "ttl_seconds": int(_qinfo.get("ttl_seconds") or 0),
+                               "expires_at": _qinfo.get("expires_at") or "",
+                               "enqueued_at": _qinfo.get("enqueued_at") or "",
+                               "delivered_at": _qinfo.get("delivered_at") or "",
+                               "queue_attempts": int(_qinfo.get("attempts") or 0)})
     except Exception as e:
         log.warning(f"A2A status lookup failed: {e}")
         raise _a2a_http_error(
@@ -4673,6 +4714,7 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
                 source_seq=_source_seq, guard_state=_cross_guard,
                 degraded=_a2a_degraded,
                 workspace_strict=_ws_strict or "",
+                queue_requested=bool(_queue),
             )
             if _redirect.get("ok"):
                 # Issue #2327 评审 O7：ok=True 只表示「redirect 分支已处理」，不代表派发成功——
@@ -4889,7 +4931,11 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
         # 枚举（缺 ``configs/platforms`` 的老 worker 枚举出空集，会误拒已注册的
         # gitee/github 仓）。「平台不支持该 provider」由探测结论
         # ``unsupported`` → ``A2A_TARGET_INVALID_PROVIDER``（_A2A_REPO_VERDICT_CODES）给出。
-        _target_err = _outbound_err(repo_key, skip_provider_check=True)
+        # Issue #5466：账号名启发式同样跳过——已注册/补录完成即注册表证据，允许
+        # ``managed_repos.bot_username == owner`` 的自反部署形态正常派发；该启发式
+        # 仅保留给未注册/derived 键（未注册分支已在上面落终态或补录）。
+        _target_err = _outbound_err(repo_key, skip_provider_check=True,
+                                    skip_account_check=True)
         if _target_err:
             raise _a2a_target_failure(
                 repo_key=repo_key, repository=repository,
@@ -6097,6 +6143,7 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
             force=bool(_force),
             guard_state=(_terminal if (issue_number and not _force) else None),
             allow_queue=_allow_queue_req,
+            queue_requested=bool(_queue),
         )
         return _a2a_stamp_degraded(_a2a_attach_compensation_notice(
             _augment_a2a_dispatch_response(

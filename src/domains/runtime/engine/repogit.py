@@ -2357,6 +2357,110 @@ def repo_base_integrity(repo_key: str) -> dict:
     return out
 
 
+# ---------------------------------------------------------------------------
+# Issue #5440：远端仓库 object format（SHA-1 / SHA-256）适配
+#
+# `git init --bare` 默认建 SHA-1 仓；若远端是 SHA-256，fetch 会以
+# 「mismatched algorithms」失败。这里统一提供格式检出/能力判定，供基线建仓与
+# 纳管前置校验复用。
+# ---------------------------------------------------------------------------
+OBJECT_FORMAT_SHA1 = "sha1"
+OBJECT_FORMAT_SHA256 = "sha256"
+#: bare 仓/远端 ref oid 长度 → object format（SHA-1=40，SHA-256=64 位十六进制）。
+_OID_LEN_TO_OBJECT_FORMAT = {40: OBJECT_FORMAT_SHA1, 64: OBJECT_FORMAT_SHA256}
+#: `git init --object-format=sha256` / `rev-parse --show-object-format` 起始版本。
+MIN_SHA256_GIT_VERSION = (2, 29, 0)
+#: git<2.29 等环境不支持目标格式时的稳定失败码（区别于网络类失败）。
+GIT_OBJECT_FORMAT_UNSUPPORTED = "GIT_OBJECT_FORMAT_UNSUPPORTED"
+
+_GIT_VERSION_RE = re.compile(r"git version (\d+)\.(\d+)(?:\.(\d+))?")
+_MISMATCH_SERVER_FORMAT_RE = re.compile(r"server (sha1|sha256)", re.IGNORECASE)
+
+
+def parse_git_version(text: str) -> tuple:
+    """`git version 2.34.1` → ``(2, 34, 1)``；无法解析返回 ``(0, 0, 0)``。"""
+    match = _GIT_VERSION_RE.search(str(text or ""))
+    if not match:
+        return (0, 0, 0)
+    return (int(match.group(1)), int(match.group(2)), int(match.group(3) or 0))
+
+
+def git_version_tuple() -> tuple:
+    """本机 git 版本（失败返回 ``(0, 0, 0)``，调用方按不支持处理）。"""
+    r = _run_git(["--version"], timeout=30)
+    if r is None or r.returncode != 0:
+        return (0, 0, 0)
+    return parse_git_version(r.stdout or "")
+
+
+def object_format_supported(fmt: str = OBJECT_FORMAT_SHA256,
+                            version: tuple | None = None) -> bool:
+    """目标 object format 是否被本机 git 支持。
+
+    SHA-1 恒支持；SHA-256 需 git>=2.29（``--object-format`` 起始版本）。
+    ``version`` 可显式传入便于测试/复用一次探测结果。
+    """
+    normalized = str(fmt or "").strip().lower()
+    if normalized in ("", OBJECT_FORMAT_SHA1):
+        return True
+    if normalized != OBJECT_FORMAT_SHA256:
+        return False
+    ver = version if version is not None else git_version_tuple()
+    return tuple(ver) >= MIN_SHA256_GIT_VERSION
+
+
+def oid_object_format(oid: str) -> str:
+    """按 oid 长度判定 object format（40→sha1，64→sha256，其它→空串）。"""
+    return _OID_LEN_TO_OBJECT_FORMAT.get(len(str(oid or "").strip()), "")
+
+
+def object_format_from_mismatch_stderr(stderr: str) -> str:
+    """从 fetch 的 ``mismatched algorithms`` 报错推断远端格式（兜底信号）。"""
+    match = _MISMATCH_SERVER_FORMAT_RE.search(str(stderr or ""))
+    return match.group(1).lower() if match else ""
+
+
+def repo_object_format(base: str) -> str:
+    """读取本地 bare 仓的 object format（``sha1``/``sha256``，失败返回空串）。"""
+    if not base or not os.path.isdir(base):
+        return ""
+    r = _run_git(["-C", base, "rev-parse", "--show-object-format"], timeout=30)
+    if r is None or r.returncode != 0:
+        return ""
+    fmt = (r.stdout or "").strip().lower()
+    return fmt if fmt in (OBJECT_FORMAT_SHA1, OBJECT_FORMAT_SHA256) else ""
+
+
+def detect_remote_object_format(repo_key: str, token: str = "",
+                                timeout: int = 30, scheme: str = "",
+                                provider: str = "", username: str = "",
+                                url: str = "") -> str:
+    """best-effort 检出远端 object format。
+
+    通过 ``git ls-remote --heads`` 的 ref oid 长度判定（SHA-1=40，SHA-256=64）。
+    空仓/网络/鉴权失败返回空串（未知，调用方回落 SHA-1 并由 fetch 报错兜底）。
+    """
+    try:
+        target = url or clone_url_for(repo_key)
+    except Exception as e:  # noqa: BLE001 - URL 派生出错 → 未知格式
+        log.warning(f"repogit object format: clone url derive failed {repo_key}: {e}")
+        return ""
+    if not target:
+        return ""
+    r = _run_git_retry(["ls-remote", "--heads", target], token=token,
+                       timeout=timeout, scheme=scheme, provider=provider,
+                       username=username, repo_key=repo_key, retries=1,
+                       abort_on_timeout=True)
+    if r is None or r.returncode != 0:
+        return ""
+    for line in (r.stdout or "").splitlines():
+        oid = line.split("\t", 1)[0].split(" ", 1)[0].strip()
+        fmt = oid_object_format(oid)
+        if fmt:
+            return fmt
+    return ""
+
+
 def heal_repo_base_for_requeue(repo_key: str) -> dict:
     """重排前对 repo_base 做完整性检查，**仅在损坏时**清理重建用目录（Issue #5006）。
 
@@ -2407,6 +2511,10 @@ def ensure_repo_base(repo_key: str, token: str = "", issue_num=None,
     可覆盖，并按任务生效的 no_progress 阈值收敛）；超时/网络失败分别落
     `GIT_FETCH_TIMEOUT` / `GIT_FETCH_NETWORK`，不再写 `WORKSPACE_WORKTREE_CONFLICT`；
     起止与失败写入事件 agent_logs（repo_key/耗时/git 退出码）。
+
+    Issue #5440：建裸库前先检出远端 object format（SHA-1/SHA-256），按实际格式
+    ``git init --bare --object-format=<fmt>``；已有 base 与远端格式不一致时复用
+    corrupt 清理路径幂等重建，fetch ``mismatched algorithms`` 作为兜底信号。
     """
     base = repo_base_dir(repo_key)
     url = clone_url_for(repo_key)
@@ -2445,6 +2553,26 @@ def ensure_repo_base(repo_key: str, token: str = "", issue_num=None,
                              error_code=_code, stderr=_err_text[:300])
         return None
 
+    # Issue #5440：先检出远端 object format（SHA-1/SHA-256）。空串=未知，回落 SHA-1，
+    # 由 fetch 的 mismatched algorithms 报错兜底重建。
+    # 热路径优化：已有健康 base、格式可读且 origin 指向同一 URL 时跳过网络 ls-remote
+    #（每次建树都联网成本高）；远端若已切换格式，后续 fetch 的 mismatched algorithms
+    # 兜底会触发清理重建。
+    _pre_integ = repo_base_integrity(repo_key)
+    _pre_local_fmt = repo_object_format(base) if _pre_integ.get("exists") else ""
+    _origin_url = ""
+    if _pre_integ.get("healthy") and _pre_local_fmt:
+        _ru = _run_git(["-C", base, "remote", "get-url", "origin"], timeout=30)
+        if _ru is not None and _ru.returncode == 0:
+            _origin_url = (_ru.stdout or "").strip()
+    if _pre_integ.get("healthy") and _pre_local_fmt and _origin_url and _origin_url == url:
+        _remote_object_format = _pre_local_fmt
+    else:
+        _remote_object_format = detect_remote_object_format(
+            repo_key, token=token, timeout=_timeout, scheme=_scheme,
+            provider=_provider, username=_clone_user)
+    log.info(f"repo_base object_format repo_key={repo_key} "
+             f"remote={_remote_object_format or 'unknown'}")
     def _fail(op: str, r, stderr: str, code: str = ""):
         code = code or classify_repo_base_error(r)
         elapsed = round(time.time() - _t0, 3)
@@ -2465,6 +2593,54 @@ def ensure_repo_base(repo_key: str, token: str = "", issue_num=None,
                                  issue_num=issue_num, agent_type=agent_type,
                                  error_code=code)
 
+    def _init_bare_and_remote(fmt: str) -> bool:
+        """按 object format 建 bare 仓并挂 origin；失败已落现场，返回 False。"""
+        if not object_format_supported(fmt):
+            _ver = ".".join(str(x) for x in git_version_tuple())
+            _stderr = (f"git {_ver} does not support object-format={fmt} "
+                       f"(requires git>=2.29)")
+            log.warning(f"repogit init unsupported object format {repo_key}: {_stderr}")
+            _fail("init", None, _stderr, code=GIT_OBJECT_FORMAT_UNSUPPORTED)
+            return False
+        os.makedirs(os.path.dirname(base), exist_ok=True)
+        _init_args = ["init", "--bare"]
+        if fmt != OBJECT_FORMAT_SHA1:
+            _init_args.append(f"--object-format={fmt}")
+        _init_args.append(base)
+        r = _run_git_retry(_init_args, token=token, scheme=_scheme,
+                           provider=_provider, username=_clone_user,
+                           timeout=_timeout, abort_on_timeout=True)
+        if r is None or r.returncode != 0:
+            _stderr = (r.stderr if r is not None else "git exec failed") or ""
+            log.warning(f"repogit init failed {repo_key}: {_stderr[:300]}")
+            # Issue #3923：init 失败同样写失败现场——不写会导致
+            # worktree_failure_error 为空、任务不阻断而在无工作区状态继续执行
+            _fail("init", r, _stderr)
+            return False
+        r = _run_git_retry(["-C", base, "remote", "add", "origin", url], token=token, scheme=_scheme,
+                           provider=_provider, username=_clone_user,
+                           timeout=_timeout, abort_on_timeout=True)
+        if r is None or r.returncode != 0:
+            _stderr = (r.stderr if r is not None else "git exec failed") or ""
+            log.warning(f"repogit remote add failed {repo_key}: {_stderr[:300]}")
+            _fail("remote_add", r, _stderr)
+            return False
+        return True
+
+    def _fetch_origin():
+        return _run_git_retry(
+            ["-C", base, "fetch", "--prune", "origin",
+             "+refs/heads/*:refs/remotes/origin/*", "+refs/tags/*:refs/tags/*"],
+            token=token, scheme=_scheme, provider=_provider, username=_clone_user,
+            timeout=_timeout, abort_on_timeout=True)
+
+    def _cleanup_for_mismatch(reason: str) -> None:
+        """格式不匹配：复用 corrupt 自愈路径幂等清理 bare 镜像（可重建缓存）。"""
+        log.warning(f"repo_base {reason} repo_key={repo_key} base={base} "
+                    f"-> cleanup and rebuild")
+        _repo_base_event_log(event_seq, "cleanup", repo_key, reason=reason)
+        _cleanup_repo_base_dir(base, repo_key, reason)
+
     with _repo_lock(base):
         try:
             _integ = repo_base_integrity(repo_key)
@@ -2474,36 +2650,45 @@ def ensure_repo_base(repo_key: str, token: str = "", issue_num=None,
                 _repo_base_event_log(event_seq, "cleanup", repo_key,
                                      reason=_integ.get("reason") or "")
                 _cleanup_repo_base_dir(base, repo_key, _integ.get("reason") or "")
+            # Issue #5440：已有基线格式与远端不一致 → 复用 corrupt 自愈路径幂等重建。
+            _current_fmt = repo_object_format(base)
+            if (_remote_object_format and _current_fmt
+                    and _current_fmt != _remote_object_format):
+                _cleanup_for_mismatch(
+                    f"object_format_mismatch local={_current_fmt} "
+                    f"remote={_remote_object_format}")
+                _current_fmt = ""
             if not os.path.isdir(base):
-                os.makedirs(os.path.dirname(base), exist_ok=True)
-                r = _run_git_retry(["init", "--bare", base], token=token, scheme=_scheme,
-                              provider=_provider, username=_clone_user,
-                              timeout=_timeout, abort_on_timeout=True)
-                if r is None or r.returncode != 0:
-                    _stderr = (r.stderr if r is not None else "git exec failed") or ""
-                    log.warning(f"repogit init failed {repo_key}: {_stderr[:300]}")
-                    # Issue #3923：init 失败同样写失败现场——不写会导致
-                    # worktree_failure_error 为空、任务不阻断而在无工作区状态继续执行
-                    _fail("init", r, _stderr)
+                _target_fmt = _remote_object_format or OBJECT_FORMAT_SHA1
+                if not _init_bare_and_remote(_target_fmt):
                     return None
-                r = _run_git_retry(["-C", base, "remote", "add", "origin", url], token=token, scheme=_scheme,
-                                provider=_provider, username=_clone_user,
-                                timeout=_timeout, abort_on_timeout=True)
-                if r is None or r.returncode != 0:
-                    _stderr = (r.stderr if r is not None else "git exec failed") or ""
-                    log.warning(f"repogit remote add failed {repo_key}: {_stderr[:300]}")
-                    _fail("remote_add", r, _stderr)
-                    return None
-            r = _run_git_retry(["-C", base, "fetch", "--prune", "origin", "+refs/heads/*:refs/remotes/origin/*",
-                                "+refs/tags/*:refs/tags/*"], token=token, scheme=_scheme,
-                               provider=_provider, username=_clone_user,
-                               timeout=_timeout, abort_on_timeout=True)
+                _current_fmt = _target_fmt
+            r = _fetch_origin()
             if r is None or r.returncode != 0:
                 _stderr = (r.stderr if r is not None else "git exec failed") or ""
-                log.warning(f"repogit fetch failed {repo_key}: {_stderr[:300]}")
-                # Issue #3923：建树失败要能透传 git 原文与失败阶段（不落 not_configured）
-                _fail("fetch", r, _stderr)
-                return None
+                # Issue #5440 兜底：格式检出未知但 fetch 报 mismatched algorithms →
+                # 按报错里的 server 格式清理重建后重试一次。
+                _inferred_fmt = ""
+                if "mismatched algorithms" in _stderr.lower():
+                    _inferred_fmt = object_format_from_mismatch_stderr(_stderr)
+                if (_inferred_fmt and _inferred_fmt != _current_fmt
+                        and object_format_supported(_inferred_fmt)):
+                    _cleanup_for_mismatch(
+                        f"object_format_mismatch_fetch local={_current_fmt} "
+                        f"remote={_inferred_fmt}")
+                    # init/remote_add 失败已在 _init_bare_and_remote 内按真实 op 落现场
+                    # （如 GIT_OBJECT_FORMAT_UNSUPPORTED），此处直接返回，避免被 fetch
+                    # 失败覆盖成 GIT_FETCH_NETWORK。
+                    if not _init_bare_and_remote(_inferred_fmt):
+                        return None
+                    _current_fmt = _inferred_fmt
+                    r = _fetch_origin()
+                    _stderr = (r.stderr if r is not None else "git exec failed") or ""
+                if r is None or r.returncode != 0:
+                    log.warning(f"repogit fetch failed {repo_key}: {_stderr[:300]}")
+                    # Issue #3923：建树失败要能透传 git 原文与失败阶段（不落 not_configured）
+                    _fail("fetch", r, _stderr)
+                    return None
             # 空仓可运行：全新仓库（远端 0 分支）是合法初始态，不应被阻断。fetch 已
             # 成功时由 _seed_empty_repo_base 内部确认 0 refs 后播种（探测失败不播种）。
             _seeded_branch = _seed_empty_repo_base(
