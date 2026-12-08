@@ -1,0 +1,82 @@
+# -*- coding: utf-8 -*-
+"""A completed event restores an issue that a failure had set to failed."""
+import os
+
+ROOT = os.path.join(os.path.dirname(__file__), "..", "..")
+os.environ.setdefault("DEVOPS_DB_PATH", os.path.join(ROOT, "data", "test_sessions.db"))
+
+import pytest
+
+from src.kernel.session_manager import db, db_lock
+
+_REPO = "gitcode:resume-on-complete/repo"
+_NUM = 11
+
+
+def _clean():
+    with db_lock:
+        c = db.cursor()
+        for t in ("agent_tasks", "events", "issue", "event_active_guard",
+                  "managed_repos", "devops_agent_session"):
+            try:
+                c.execute(f"DELETE FROM {t} WHERE repo_key=?", (_REPO,))
+            except Exception:
+                pass
+        db.commit()
+
+
+def _mk_issue(status):
+    with db_lock:
+        c = db.cursor()
+        c.execute(
+            "INSERT INTO issue (user_id, assignee, repo_key, issue_number, title, "
+            "task_description, status, stage, owner_agent) "
+            "VALUES ('u1', 'tester', ?, ?, 'resume-on-complete', '', ?, 'coding', 'coding')",
+            (_REPO, _NUM, status))
+        db.commit()
+
+
+def _status():
+    with db_lock:
+        c = db.cursor()
+        row = c.execute(
+            "SELECT status FROM issue WHERE repo_key=? AND issue_number=?",
+            (_REPO, _NUM)).fetchone()
+        return (row[0] or "") if row else ""
+
+
+def _mk_event():
+    from src.domains.runtime.event_store import append_event
+    return append_event(
+        repo_key=_REPO, event_type="a2a_event", title="resume-on-complete",
+        issue_id=f"#{_NUM}", source="a2a", agent_type="coding", actor="tester",
+        summary="resume fixture", payload={}, status="running",
+        scene_id="", entity_type="",
+    )
+
+
+def _complete(seq):
+    from src.domains.runtime.event_store import update_event_complete
+    update_event_complete(seq, "completed", exit_code=0, duration=1.0,
+                          result="ok", completed_at="")
+
+
+class TestResumeOnCompletedEvent:
+    @pytest.fixture(autouse=True)
+    def _setup(self):
+        _clean()
+        yield
+        _clean()
+
+    def test_completed_event_restores_processing(self):
+        _mk_issue("failed")
+        seq = _mk_event()
+        _complete(seq)
+        assert _status() == "processing"
+
+    def test_completed_event_before_newer_event_keeps_failed(self):
+        _mk_issue("failed")
+        seq = _mk_event()
+        _mk_event()
+        _complete(seq)
+        assert _status() == "failed"

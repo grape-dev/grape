@@ -1915,6 +1915,39 @@ def mark_issue_failed_after_event(repo_key: str, issue_id: str, seq: int) -> Non
         log.warning(f"Pipeline issue failed writeback failed seq={seq}: {e}")
 
 
+def resume_issue_after_completed_event(repo_key: str, issue_id: str, seq: int) -> None:
+    """把失败节点的需求状态恢复为 processing。
+
+    完成事件与失败回写（:func:`mark_issue_failed_after_event`）对称：节点失败把
+    需求置为 failed，同一节点重跑成功必须把状态拉回，否则卡片停在失败态而流水线
+    已经推进。
+
+    依赖 issue.status 是需求面唯一状态源；:func:`resume_issue_from_failed`
+    只命中 failed，不覆盖 completed/cancelled/pending_review/awaiting_input。
+    多节点并行时只认本事件是该 Issue 的最大 seq：另一个节点的完成不代表失败
+    节点已经恢复。
+    """
+    try:
+        with db_lock:
+            c = db.cursor()
+            c.execute(
+                "SELECT MAX(seq) FROM events WHERE repo_key=? AND issue_id=?",
+                (repo_key, issue_id))
+            _row = c.fetchone()
+        _max_seq = int(_row[0] or 0) if _row else 0
+    except Exception as e:
+        log.warning(f"resume-from-failed max seq read failed seq={seq}: {e}")
+        return
+    if _max_seq and int(seq or 0) < _max_seq:
+        return
+    try:
+        from src.domains.runtime.issues_center import resume_issue_from_failed
+        if resume_issue_from_failed(repo_key, issue_id):
+            log.info(f"Issue {issue_id} resumed from failed after completed seq={seq}")
+    except Exception as e:
+        log.warning(f"resume issue from failed after completed seq={seq} failed: {e}")
+
+
 # 向后兼容旧私有名（历史测试/代码引用）。
 _mark_issue_failed_after_event = mark_issue_failed_after_event
 
@@ -2452,6 +2485,12 @@ def update_event_complete(seq: int, status: str, exit_code: int = None,
     if _terminal_written and status == "failed" and _repo_key:
         mark_issue_failed_after_event(_repo_key, _issue_id, seq)
         _notify_pipeline_failure(_repo_key, _issue_id, _agent_type, seq)
+    # 完成事件与 mark_issue_failed_after_event 对称：失败节点重跑成功后恢复需求状态。
+    if _terminal_written and status == "completed" and _repo_key:
+        try:
+            resume_issue_after_completed_event(_repo_key, _issue_id, seq)
+        except Exception as _re:  # 恢复失败不影响已完成终态落库
+            log.warning(f"resume issue from failed hook failed seq={seq}: {_re}")
     # 事件进入终态 → 释放活跃守卫（允许同 (issue,agent) 开启新事件）
     if status in ("completed", "failed", "cancelled"):
         _release_guard_by_seq(seq)
