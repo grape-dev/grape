@@ -10,6 +10,7 @@ from src.kernel.ports import tokens as _tokens
 from src.kernel.ports import vcs_cards as _vcs_cards
 from src.kernel.ports import plugins as _plugins
 from src.kernel.ports import repos as _repos
+from src.kernel.ports import pipeline as _pipeline
 
 # 部署根目录（历史遗留路径 devops-bot 已迁至 grape；统一由 DB_PATH 推导）
 _DEPLOY_ROOT = os.path.dirname(os.path.dirname(DB_PATH))
@@ -789,6 +790,43 @@ def _review_head_sha_from_payload(payload) -> str:
     return str(sha or "").strip()
 
 
+def _probe_review_gate(repo_key: str, pr_number, payload) -> dict:
+    """探测被审 ref 上的门禁入口（Issue #5264，经 pipeline 端口，内核不直连 domains）。
+
+    探测失败/端口未绑定/异常一律降级为「未发现」，不阻塞 QA。
+    返回 ``{found, path, command, detail, pr_commands}``。
+    """
+    out = {"found": False, "path": "", "command": "",
+           "detail": "unavailable", "pr_commands": []}
+    _payload = payload if isinstance(payload, dict) else {}
+    ref = _review_head_sha_from_payload(_payload)
+    if not ref:
+        pr_obj = _payload.get("pull_request") or _payload.get("merge_request") or {}
+        if isinstance(pr_obj, dict):
+            head = pr_obj.get("head") if isinstance(pr_obj.get("head"), dict) else {}
+            ref = str(head.get("ref") or pr_obj.get("source_branch") or "").strip()
+    try:
+        if not ref and pr_number:
+            _ph = _pipeline.resolve_pr_head_from_api(repo_key, pr_number)
+            if isinstance(_ph, dict):
+                ref = str(_ph.get("sha") or _ph.get("ref") or "").strip()
+        if not ref:
+            out["detail"] = "no_ref"
+            return out
+        probed = _pipeline.probe_gate_entry(repo_key, ref, pr_number=pr_number)
+        if not isinstance(probed, dict):
+            out["detail"] = "probe_failed: unexpected response"
+            return out
+        for key in ("found", "path", "command", "detail", "pr_commands"):
+            if key in probed:
+                out[key] = probed[key]
+        return out
+    except Exception as e:  # noqa: BLE001 - 探测失败降级为未发现
+        out.update(found=False, path="", command="",
+                   detail=f"probe_failed: {e}")
+        return out
+
+
 def _build_output_contract(repo_key: str = "") -> str:
     """处理记录输出要求 + 行为约束（所有 DevOps agent 共用，见 agent-runtime-event-full-design.md §8）。
 
@@ -1342,6 +1380,33 @@ def build_devops_agent_prompt(evt, history, oc_session_id, skills, feishu_ctx=No
                      "`python3 scripts/check-openapi-endpoints.py` + 相关 pytest；"
                      "`scripts/check-all.sh` 另含 i18n/CSS/密钥/危险 DDL/F811/前端棘轮等门禁"
                      "（且不含 make lint / check-arch.py），存在时应优先直接跑该脚本覆盖全量；\n")
+        # Issue #5264：按被审 ref 实际文件树探测门禁入口，命中保留复跑指令，
+        # 未命中/探测失败注入降级段落（不得对无脚本仓库下发不可执行指令）。
+        _gate = _probe_review_gate(_rk, _review_pr, _payload_r)
+        if _gate.get("found"):
+            _gate_cmd = str(_gate.get("command") or "").strip()
+            _gate_path = str(_gate.get("path") or "").strip()
+            if _gate_cmd:
+                parts.append(f"- 门禁 `{_gate_cmd}`（{_gate_path}）在该 head 上复跑；\n")
+            else:
+                parts.append("- 门禁 `scripts/run-checks.sh` 在该 head 上复跑；\n")
+        else:
+            _gate_detail = str(_gate.get("detail") or "not_found")
+            _pr_cmds = _gate.get("pr_commands") if isinstance(
+                _gate.get("pr_commands"), list) else []
+            _pr_cmds = [str(c).strip() for c in _pr_cmds if str(c).strip()]
+            parts.append("- 门禁入口探测未命中（"
+                         f"detail={_gate_detail}）：不得执行不存在的 "
+                         "`scripts/run-checks.sh`；\n")
+            if _pr_cmds:
+                _joined = " / ".join(f"`{c}`" for c in _pr_cmds[:3])
+                parts.append(f"  - 优先复跑 PR 描述声明的测试命令：{_joined}；\n")
+            else:
+                parts.append("  - PR 描述未声明测试命令：显式记录"
+                             "「未发现门禁脚本，采用 <替代验证方式>」；\n")
+            parts.append("  - 在 `tasks complete` 的 `conclusion` 标注降级原因"
+                         "（如 `gate_probe_missing: scripts/run-checks.sh`，"
+                         f"本次 detail={_gate_detail}）。\n")
         parts.append("- 任务 env `GRAPE_REVIEW_HEAD_SHA` / `GRAPE_DELIVERY_SHA` 给出被审 ref"
                      "（来源见 `GRAPE_REVIEW_HEAD_SHA_SOURCE`：`pulls.get:head.sha` 为派发时"
                      "权威解析；`payload:*` 表示未取到权威值、可能滞后，以 `pulls get` 为准）；"

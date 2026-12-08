@@ -3054,6 +3054,9 @@ function engineHealthEntriesFor(node) {
 // Issue #3508：原因码集合（后端 health_reason 结构化字段，不按中文文案反推）
 const REASON_CODES = ['low_score', 'consecutive_failures', 'heartbeat_lost']
 function engineReasonText(h) {
+  // Issue #5208：优先展示后端同口径门槛差距文案（含实际值/阈值/gap），
+  // 回退到结构化 reason_code 的本地词条。
+  if (h && h.reason) return h.reason
   const code = h && h.health_reason
   return code ? t('engine_reason_' + code) : ''
 }

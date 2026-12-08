@@ -664,6 +664,54 @@ def run_a2a_dispatch(repo_key: str, seq: int, agent_name: str, evt: dict,
                     "skipped": TERMINAL_EVENT_REPLAY_REASON,
                     "reason": f"{TERMINAL_EVENT_REPLAY_REASON}:{_replay.get('seq', seq)}",
                     "original_event": _replay}
+    # Issue #5220：派发 coding 前「同技能 + 同根因」在途复核（open PR + 未合并
+    # 兄弟 Issue）。命中同根因 → 归并，仅保留一条开发链；边界不明确 → 仅在事件
+    # payload 标注潜在关联并留痕，不阻断；查询失败 → fail-open 放行。
+    # force / reissue（人工强制/重派）保持越过语义，与既有门禁一致。
+    if (issue_number and not _manual_replay and not force
+            and str(agent_name or "").strip().lower() == "coding"):
+        try:
+            from src.api import a2a_dispatch_guard as _root_cause_guard
+            _root_cause = _root_cause_guard.guard_inflight_root_cause_dispatch(
+                repo_key, issue_number, agent_name, skill_name=skill_name)
+        except Exception as _rce:
+            log.warning(f"A2A #5220: in-flight root-cause review failed (fail-open) "
+                        f"seq={seq} issue=#{issue_number}: {_rce}")
+            _root_cause = {}
+        if isinstance(_root_cause, dict) and _root_cause.get("verdict") == "merge":
+            _rc_dup = _root_cause.get("duplicate") or {}
+            _rc_ref = str(_rc_dup.get("ref") or "").strip() or "in-flight delivery"
+            if int(seq or 0) > 0:
+                try:
+                    from src.api.event_store import update_event_status
+                    update_event_status(
+                        int(seq), "skipped",
+                        result=f"duplicate_root_cause: folded into {_rc_ref}"[:500],
+                        exit_code=0,
+                    )
+                except Exception as _rcue:
+                    log.warning(f"A2A #5220: mark folded event skipped failed "
+                                f"seq={seq}: {_rcue}")
+            log.info(f"A2A #5220: in-flight same root cause folded seq={seq} "
+                     f"issue=#{issue_number} duplicate={_rc_ref}")
+            return {
+                "status": "skipped", "seq": int(seq or 0), "agent": agent_name,
+                "skipped": "duplicate_root_cause",
+                "reason": f"duplicate_root_cause:{_rc_ref}",
+                "duplicate": _rc_dup,
+                "folded": True,
+                "handoff_result": "rejected",
+                "message": ("an in-flight sibling delivery with the same skill and "
+                            "root cause was found; this handoff was folded into it "
+                            "and not dispatched, so only one development chain runs. "
+                            "Use force=true to override manually."),
+            }
+        if isinstance(_root_cause, dict) and _root_cause.get("related_issues"):
+            _evt_payload["potential_related_issues"] = _root_cause["related_issues"]
+            try:
+                evt["payload"] = _evt_payload
+            except Exception as _pe:
+                log.debug(f"a2a dispatch: attach related-issues payload failed: {_pe}")
     if allow_queue is None:
         # 请求级三态：显式 false 优先于 env=1；未传保持 None 交给 env（claimer 闸门）。
         from src.domains.runtime.engine.takeover_window import request_allow_queue

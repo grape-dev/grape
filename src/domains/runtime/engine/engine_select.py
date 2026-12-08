@@ -2962,7 +2962,7 @@ def scene_dispatch_failure_reason(scene_id: str, agent_type: str, repo_key: str 
         return f"场景未绑定引擎（scene={scene_id}, agent={agent_type}, stage=unbound），请在场景中为该 Agent 配置引擎"
     if stage == "deregistered":
         return (f"场景绑定的引擎已注销或不存在（scene={scene_id}, agent={agent_type}, "
-                f"engines={_bind}，stage=deregistered），请检查引擎注册状态后重新配置（Issue #653）")
+f"engines={_bind}，stage=deregistered），请检查引擎注册状态后重新配置（Issue #653）")
     if stage == "tag_filtered":
         _detail = "; ".join(
             f"{d.get('name') or '?'}(id={d.get('runtime_id')}):{d.get('reason')}"
@@ -2974,9 +2974,23 @@ def scene_dispatch_failure_reason(scene_id: str, agent_type: str, repo_key: str 
         _detail = "; ".join(
             f"{d.get('name') or '?'}(id={d.get('runtime_id')}):{d.get('reason')}"
             for d in (diag.get("details") or []))
-        return (f"场景绑定的引擎全部离线（scene={scene_id}, agent={agent_type}, engines={_bind}, "
-                f"stage={stage}；{_detail or 'no healthy engine'}），请检查引擎在线状态与心跳"
-                f"（可与 /engine-status 的 reachability 互证）")
+        _reason = (f"场景绑定的引擎全部离线（scene={scene_id}, agent={agent_type}, engines={_bind}, "
+                   f"stage={stage}；{_detail or 'no healthy engine'}），请检查引擎在线状态与心跳"
+                   f"（可与 /engine-status 的 reachability 互证）")
+        # Issue #5208：逐引擎暴露 heartbeat/health_score/阈值/失败率/命中规则；与场景
+        # 编辑页 engine-status 共用同一阈值来源，作为阶段化文案的明细补充。
+        try:
+            from src.domains.runtime.engine.dispatch_decision import (
+                build_dispatch_failure_detail, format_dispatch_failure_reason)
+            if ids:
+                _fdd = format_dispatch_failure_reason(
+                    build_dispatch_failure_detail(
+                        list(ids), scene_id=scene_id, agent_type=agent_type))
+                if _fdd:
+                    _reason = f"{_reason}；{_fdd}"
+        except Exception as _de:
+            log.warning(f"scene_dispatch_failure_reason: detail build failed: {_de}")
+        return _reason
     return (f"场景绑定的引擎当前无可用候选（scene={scene_id}, agent={agent_type}, "
             f"engines={_bind}, stage={stage or 'unknown'}），请检查引擎在线状态")
 

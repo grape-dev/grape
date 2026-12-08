@@ -1804,6 +1804,172 @@ def mark_platform_assets_restored(repo_key: str, issue_num, agent_type: str,
     return True
 
 
+# Issue #5266：reset 恢复链路在「回放红线 commit」之后对账 archive dirty.patch。
+# 回执写回最新重置记录（机器可读）+ 归档 manifest（永久取证），并在下一轮
+# inject_reset_context 注入结构化行动项（不再仅依赖 GRAPE_WORKTREE_RESET_INFO
+# 里的一次性 notice，Agent 无需解析环境变量即可获知待 apply / 已 applied / 冲突）。
+DIRTY_PATCH_RECONCILE_KEY = "dirty_patch_reconcile"
+
+
+def _dirty_patch_files(patch_path: str) -> list:
+    """从 unified diff 的 `diff --git a/X b/Y` 行解析受影响的仓内路径（去重保序）。"""
+    files: list = []
+    seen = set()
+    try:
+        with open(patch_path, "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if not line.startswith("diff --git "):
+                    continue
+                parts = line.strip().split(" ")
+                if len(parts) < 4:
+                    continue
+                b = parts[3]
+                rel = b[2:] if b.startswith("b/") else b
+                if rel and rel not in seen:
+                    seen.add(rel)
+                    files.append(rel)
+    except Exception as e:  # noqa: BLE001 - 解析失败不阻断对账
+        log.warning(f"worktree reset guard: dirty patch parse failed {patch_path}: {e}")
+    return files
+
+
+def latest_archived_dirty_patch(repo_key: str, issue_num, agent_type: str = "") -> str:
+    """该 (repo, issue, agent) 最近一次归档的 dirty.patch 路径；无归档返回 ""。
+
+    优先读重置记录的 dirty_patch 字段；记录缺失/路径被清理时回退扫描
+    archive/{issue}/*/dirty.patch 取 mtime 最新者（与 latest_archived_bundle 同口径）。
+    """
+    try:
+        rec = load_reset_record(repo_key, issue_num, agent_type) if agent_type else None
+        if rec and rec.get("dirty_patch"):
+            p = rec["dirty_patch"]
+            if os.path.isfile(p):
+                return p
+        root = os.path.join(reset_archive_root(repo_key), str(issue_num or "0"))
+        cands = []
+        if os.path.isdir(root):
+            for name in os.listdir(root):
+                p = os.path.join(root, name, DIRTY_PATCH_NAME)
+                if os.path.isfile(p):
+                    cands.append((os.path.getmtime(p), p))
+        return max(cands)[1] if cands else ""
+    except Exception as e:  # noqa: BLE001 - 查找失败按无补丁处理
+        log.warning(f"worktree reset guard: dirty patch lookup failed "
+                    f"{repo_key} issue={issue_num} agent={agent_type}: {e}")
+        return ""
+
+
+def _collect_conflict_files(wt_dir: str, files: list) -> list:
+    """`git apply --reject` 会为失败 hunk 生成 `<file>.rej`；据此识别冲突文件。"""
+    out = []
+    for rel in files:
+        if os.path.isfile(os.path.join(wt_dir, rel + ".rej")):
+            out.append(rel)
+    return out
+
+
+def _persist_dirty_patch_reconcile(repo_key: str, issue_num, agent_type: str,
+                                   receipt: dict, patch_path: str = "") -> None:
+    """把对账回执写回最新重置记录（下一轮 inject 读取）与归档 manifest（永久取证）。"""
+    rec = load_reset_record(repo_key, issue_num, agent_type)
+    if rec:
+        rec[DIRTY_PATCH_RECONCILE_KEY] = dict(receipt)
+        path = reset_record_path(repo_key, issue_num, agent_type)
+        if not _atomic_json_write(path, rec):
+            log.warning(f"worktree reset guard: write reconcile receipt failed {path}")
+    _pp = patch_path or str(receipt.get("patch_path") or "")
+    if _pp:
+        manifest = os.path.join(os.path.dirname(_pp), MANIFEST_NAME)
+        try:
+            if os.path.isfile(manifest):
+                with open(manifest, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                if isinstance(data, dict):
+                    data[DIRTY_PATCH_RECONCILE_KEY] = dict(receipt)
+                    _atomic_json_write(manifest, data)
+        except Exception as e:  # noqa: BLE001 - manifest 取证失败不影响对账结论
+            log.warning(f"worktree reset guard: write reconcile to manifest failed "
+                        f"{manifest}: {e}")
+
+
+def reconcile_archived_dirty_patch(wt_dir: str, repo_key: str, issue_num,
+                                   agent_type: str = "", token: str = "") -> dict:
+    """Issue #5266：重置回放红线提交后，自动对账 archive 的 dirty.patch。
+
+    在 ``ensure_issue_worktree`` 完成红线 commit 回放（bundle fetch+reset / 分支 ref
+    复用）之后调用，对恢复后的工作区尝试应用归档的未提交改动：
+
+    - 无归档 / 空补丁 / 工作区缺失 → status=skipped（幂等，零副作用）；
+    - `git apply --reverse --check` 成功 → 说明改动已在工作区，status=skipped
+      （already_applied，避免二次 apply 污染）；
+    - `git apply --check` + `git apply` 成功 → status=clean（自动 apply）；
+    - 否则 `git apply --reject` 保留现场（.rej / 冲突标记），status=conflict，
+      conflict_files 列出冲突文件，交 Agent 决策（禁止静默丢弃）。
+
+    返回结构化回执 {"status", "reason", "patch_path", "file_count", "files",
+    "conflict_files", "applied_at"}，并写回重置记录 / 归档 manifest。
+    """
+    from datetime import datetime, timezone
+    res = {"status": "skipped", "reason": "", "patch_path": "", "file_count": 0,
+           "files": [], "conflict_files": [], "applied_at": ""}
+    if not wt_dir or not os.path.isdir(wt_dir):
+        res["reason"] = "no_worktree"
+        return res
+    patch_path = latest_archived_dirty_patch(repo_key, issue_num, agent_type)
+    if not patch_path:
+        res["reason"] = "no_patch"
+        return res
+    res["patch_path"] = patch_path
+    try:
+        if os.path.getsize(patch_path) == 0:
+            res["reason"] = "empty_patch"
+            return res
+    except Exception:
+        res["reason"] = "patch_unreadable"
+        return res
+    files = _dirty_patch_files(patch_path)
+    res["files"] = files
+    res["file_count"] = len(files)
+    from src.domains.runtime.engine.repogit import _run_git
+
+    # 幂等：改动已在工作区（上一次已 apply / 红线回放带出）→ 不重复应用。
+    chk_rev = _run_git(["-C", wt_dir, "apply", "--reverse", "--check", patch_path],
+                       token=token)
+    if chk_rev is not None and chk_rev.returncode == 0:
+        res["reason"] = "already_applied"
+        _persist_dirty_patch_reconcile(repo_key, issue_num, agent_type, res, patch_path)
+        log.info(f"worktree reset guard: dirty.patch already applied, skip "
+                 f"(repo={repo_key} issue={issue_num} agent={agent_type})")
+        return res
+
+    chk = _run_git(["-C", wt_dir, "apply", "--check", patch_path], token=token)
+    if chk is not None and chk.returncode == 0:
+        ap = _run_git(["-C", wt_dir, "apply", patch_path], token=token)
+        if ap is not None and ap.returncode == 0:
+            res["status"] = "clean"
+            res["reason"] = "applied"
+            res["applied_at"] = datetime.now(timezone.utc).isoformat()
+            _persist_dirty_patch_reconcile(repo_key, issue_num, agent_type, res, patch_path)
+            log.info(f"worktree reset guard: dirty.patch auto-applied clean "
+                     f"(repo={repo_key} issue={issue_num} agent={agent_type} "
+                     f"files={len(files)})")
+            return res
+
+    # 冲突：--reject 尽量应用可行 hunk，失败 hunk 留 .rej，保留现场交 Agent 决策。
+    rej = _run_git(["-C", wt_dir, "apply", "--reject", patch_path], token=token)
+    _err = ((rej.stderr if rej is not None else "") or "").strip()
+    conflict_files = _collect_conflict_files(wt_dir, files) or list(files)
+    res["status"] = "conflict"
+    res["reason"] = (f"apply_conflict: {_err[:300]}" if _err else "apply_conflict")
+    res["conflict_files"] = conflict_files
+    res["applied_at"] = datetime.now(timezone.utc).isoformat()
+    _persist_dirty_patch_reconcile(repo_key, issue_num, agent_type, res, patch_path)
+    log.warning(f"worktree reset guard: dirty.patch conflict, scene kept "
+                f"(repo={repo_key} issue={issue_num} agent={agent_type} "
+                f"conflict_files={', '.join(conflict_files)})")
+    return res
+
+
 def inject_reset_context(task: dict, env: dict, prompt: str) -> tuple:
     """下一轮任务注入重置告知（worker _execute_task / direct_executor 调用）。
 
@@ -1835,7 +2001,8 @@ def inject_reset_context(task: dict, env: dict, prompt: str) -> tuple:
         fields = {k: record.get(k) for k in
                   ("worktree_reset", "lost_commits", "bundle_path", "archived_at",
                    "reset_reason", "unpushed_count", "auto_restored",
-                   "auto_restored_head", "auto_restored_source")}
+                   "auto_restored_head", "auto_restored_source",
+                   DIRTY_PATCH_RECONCILE_KEY)}
         _branch = record.get("branch") or f"feat/issue-{num}"
         _push_retry = (f"git push origin HEAD:refs/heads/{_branch}")
         if record.get("auto_restored"):
@@ -1878,6 +2045,69 @@ def inject_reset_context(task: dict, env: dict, prompt: str) -> tuple:
                 + json.dumps(fields, ensure_ascii=False)
                 + "\n"
             )
+        # Issue #5266：dirty.patch 对账回执 / 结构化「待 apply」行动项。
+        # 不再让 Agent 只能解析 GRAPE_WORKTREE_RESET_INFO 的一次性 notice：
+        # 回执（clean/conflict/skipped）进 env + prompt，冲突给出显式告警。
+        _reconcile = record.get(DIRTY_PATCH_RECONCILE_KEY) or {}
+        _dirty_block = ""
+        if isinstance(_reconcile, dict) and _reconcile:
+            _status = str(_reconcile.get("status") or "")
+            _pp = str(_reconcile.get("patch_path") or "?")
+            _cfl = [str(x) for x in (_reconcile.get("conflict_files") or [])]
+            _files = [str(x) for x in (_reconcile.get("files") or [])]
+            _n = _reconcile.get("file_count") or len(_files)
+            _listing = ", ".join((_files or _cfl)[:20]) or "-"
+            env["GRAPE_WORKTREE_DIRTY_PATCH_INFO"] = json.dumps(_reconcile, ensure_ascii=False)
+            if _status == "conflict":
+                _action = {
+                    "action": "apply_dirty_patch",
+                    "status": "conflict",
+                    "patch_path": _pp,
+                    "file_count": _n,
+                    "files": _files,
+                    "conflict_files": _cfl,
+                    "message": ("archived dirty.patch failed to apply cleanly; "
+                                "conflicts are preserved in-place (.rej files / "
+                                "conflict markers) - resolve before re-implementing"),
+                }
+                env["GRAPE_WORKTREE_DIRTY_PATCH_ACTION"] = json.dumps(
+                    _action, ensure_ascii=False)
+                _dirty_block = (
+                    "\n\n[grape runtime] dirty.patch reconciliation CONFLICT: the archived "
+                    f"uncommitted patch ({_pp}, {_n} file(s): {_listing}) could not apply "
+                    "cleanly on top of the restored commits. The conflict scene is PRESERVED "
+                    f"in-place (conflict_files: {', '.join(_cfl) or _listing}; look for "
+                    "`*.rej` files / conflict markers). Resolve these conflicts before "
+                    "re-implementing or continuing - do NOT silently drop the archived changes. "
+                    "Machine-readable action item: "
+                    + json.dumps(_action, ensure_ascii=False)
+                    + "\n"
+                )
+            elif _status == "clean":
+                _action = {
+                    "action": "dirty_patch_applied",
+                    "status": "clean",
+                    "patch_path": _pp,
+                    "file_count": _n,
+                    "files": _files,
+                }
+                env["GRAPE_WORKTREE_DIRTY_PATCH_ACTION"] = json.dumps(
+                    _action, ensure_ascii=False)
+                _dirty_block = (
+                    "\n\n[grape runtime] dirty.patch reconciliation OK: the archived "
+                    f"uncommitted patch ({_pp}, {_n} file(s): {_listing}) was auto-applied "
+                    "onto the restored worktree. Verify with `git status`; do NOT "
+                    "re-implement these changes. Machine-readable receipt: "
+                    + json.dumps(_action, ensure_ascii=False)
+                    + "\n"
+                )
+            elif _reconcile.get("reason") == "already_applied":
+                _dirty_block = (
+                    "\n\n[grape runtime] dirty.patch reconciliation: the archived patch "
+                    f"({_pp}, {_n} file(s)) is ALREADY present in the worktree - "
+                    "nothing to re-apply.\n"
+                )
+        block = block + _dirty_block
         _task_id = str((task or {}).get("task_id") or (task or {}).get("id") or "")
         mark_reset_record_consumed(rk, num, ag, task_id=_task_id)
         return prompt + block, True

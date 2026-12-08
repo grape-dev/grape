@@ -319,6 +319,54 @@ def upstream_delivered(repo_key: str, issue_number) -> bool:
     return False
 
 
+def node_work_completed(event_seq) -> bool:
+    """源节点事件的工作是否已真实完成（Issue #5248 轻量交棒判据）。
+
+    用于「节点工作已完成但任务/事件被系统级联取消」：此时允许下游 A2A 继续，
+    而不是一律 ``task_cancelled``。判据（任一命中即完成）：
+    - 事件 ``status == completed``；
+    - 事件已有结构化产出 ``structured_output``；
+    - 事件为 ``report_missing_backfilled``（原始回报丢失但真实结论已回填）。
+
+    ``report_missing_synthesized`` 是补偿文案（无真实结论），**不算完成**。
+    查询失败/事件缺失一律 False（fail-closed，不误放行用户真实取消的单）。
+    """
+    try:
+        _seq = int(event_seq or 0)
+    except (TypeError, ValueError):
+        return False
+    if _seq <= 0:
+        return False
+    try:
+        from src.kernel.db_registry import cursor_for
+
+        with cursor_for("runtime") as c:
+            try:
+                row = c.execute(
+                    "SELECT status, cascade_reason, structured_output, result "
+                    "FROM events WHERE seq=?", (_seq,)).fetchone()
+            except Exception:
+                row = c.execute(
+                    "SELECT status, '', '', result FROM events WHERE seq=?",
+                    (_seq,)).fetchone()
+    except Exception as e:  # noqa: BLE001 - 判定失败按未完成处理
+        log.warning(f"cascade_resume: node work probe failed seq={_seq}: {e}")
+        return False
+    if not row:
+        return False
+    _status = str(row[0] or "")
+    _reason = str(row[1] or "")
+    _structured = str(row[2] or "").strip()
+    if _status == "completed":
+        return True
+    if _structured:
+        return True
+    from src.domains.runtime.engine import cascade as _cascade
+    if _reason == _cascade.REASON_BACKFILLED:
+        return True
+    return False
+
+
 def issue_cancelled_recoverable(repo_key: str, issue_number) -> bool:
     """Issue 处于 cancelled 且上游已交付 → 允许下游 a2a/自报继续（自动恢复）。
 

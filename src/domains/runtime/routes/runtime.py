@@ -3353,6 +3353,18 @@ def runtime_recover_orphans(runtime_id: int, body: RecoverOrphansBody | None = N
                 from src.domains.runtime.engine.service import release_busy_slot
                 release_busy_slot(rid, cursor=c)
         db.commit()
+    # Issue #5248（T2）：引擎重启续跑强制重铸会话 token。被回炉（recovered）的任务
+    # 会由重启后的 worker 重新 claim 执行，旧进程手里的 tk_ 可能已过期/被撤销——
+    # 不沿用旧值，强制走 sync_task_session_token(force=True) 轮换并回写 env_extra，
+    # 与 cascade_resume.revive_and_reissue 同一 token 重签发原语。
+    for _tid in recovered:
+        try:
+            from src.domains.runtime.engine.service import sync_task_session_token
+            _new_tk = sync_task_session_token(_tid, force=True)
+            if not _new_tk:
+                log.warning(f"recover-orphans: token reissue returned empty for task {_tid}")
+        except Exception as _tke:  # noqa: BLE001 - 换发失败不阻断判死/回炉主流程
+            log.warning(f"recover-orphans: token reissue failed for task {_tid}: {_tke}")
     # Issue #369：attempts 封顶判死 → 完整回写关联事件诊断字段
     # （result/exit_code/completed_at，对齐 event_pipeline._fail_event 语义；
     # update_event_complete 终态保护天然幂等，双主 scp 同步两侧重复回写安全）

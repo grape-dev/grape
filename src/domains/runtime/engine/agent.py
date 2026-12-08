@@ -4337,9 +4337,9 @@ async def _execute_task_impl(client, task, engine_name: str = ""):
                 delivery_branch=f"feat/issue-{_num}" if _is_inspector else "",
                 delivery_info=_delivery_info if _delivery_ctx else None,
                 delivery_sha=(env.get("GRAPE_REVIEW_HEAD_SHA") or "").strip()
-                if _delivery_ctx else "",
+if (_delivery_ctx or env.get("PR_NUMBER")) else "",
                 delivery_ref=(env.get("GRAPE_REVIEW_HEAD_REF") or "").strip()
-                if _delivery_ctx else "",
+                if (_delivery_ctx or env.get("PR_NUMBER")) else "",
                 author_pr_head=bool(_wt_agent == "coding" and env.get("PR_NUMBER", "")),
                 no_progress_task={"repo_key": task.get("repo_key") or "",
                                   "skill": task.get("skill") or "",
@@ -4374,6 +4374,24 @@ async def _execute_task_impl(client, task, engine_name: str = ""):
                                     f"{_ag.get('detail') or '-'}")
                 except Exception as _ag_e:
                     log.warning(f"task {tid}: AGENTS.md claim-side repair failed: {_ag_e}")
+            # Issue #5241：把 worktree 落盘的 PR head 元数据补进任务 env（payload 未带
+            # head sha、仅 A2A 给 pr_number 时由建树层从 pulls get 解析），供 Agent
+            # Step 0 校验本地 HEAD；不覆盖派发侧已注入的权威值。
+            if _wt and _num:
+                try:
+                    _prh = repogit.read_workspace_pr_head(_wt)
+                    if _prh.get("sha"):
+                        env.setdefault("GRAPE_PR_HEAD_SHA", _prh["sha"])
+                        env.setdefault("GRAPE_PR_HEAD_REF", _prh["ref"])
+                        env.setdefault("GRAPE_REVIEW_HEAD_SHA", _prh["sha"])
+                        env.setdefault("GRAPE_REVIEW_HEAD_REF", _prh["ref"])
+                    if _prh.get("head_check"):
+                        env.setdefault("GRAPE_PR_HEAD_ALIGNED",
+                                       "1" if _prh["head_check"] == "verified" else "0")
+                    if _prh.get("hint"):
+                        env.setdefault("GRAPE_PR_HEAD_HINT", _prh["hint"])
+                except Exception as _prh_e:
+                    log.debug(f"task {tid}: pr head env inject failed: {_prh_e}")
             # Issue #3713：建树没成且凭据侧不可用 → 把 stage 带进 task errors 并阻断，
             # 不再放任 agent 以「git 元数据只读」自述降级、零交付仍 completed。
             if not _wt:

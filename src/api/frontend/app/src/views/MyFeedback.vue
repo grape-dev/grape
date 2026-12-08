@@ -20,6 +20,9 @@
       <div v-for="item in items" :key="item.id" class="myfb__row" @click="goDetail(item.id)">
         <div class="myfb__row-head">
           <span :class="['myfb__status', `st-${item.status}`]">{{ statusLabel(item.status) }}</span>
+          <span v-if="item.needs_verification" class="myfb__verify">{{
+            t('status_pending_verify')
+          }}</span>
           <span class="myfb__title">{{ item.title || '—' }}</span>
           <!-- Issue #673：反馈转换成需求后展示 Issue 链接（点击不触发整行跳详情） -->
           <a
@@ -39,6 +42,9 @@
         </div>
         <div class="myfb__row-meta">
           <span>{{ catIcon(item.category) }} {{ item.category || '' }}</span>
+          <span v-if="item.issue_stage || item.issue_status" class="myfb__issue-state">{{
+            t('issue_live_status', { state: issueStateLabel(item) })
+          }}</span>
           <!-- Issue #4588：客户端上下文（渠道 · 系统 · 插件版本），旧反馈为空不渲染 -->
           <span v-if="clientLabel(item)" class="myfb__client">{{ clientLabel(item) }}</span>
           <span v-if="item.attachment_url" class="myfb__attach">
@@ -100,6 +106,10 @@ function statusLabel(st) {
     closed: t('status_closed'),
   }
   return map[st] || st
+}
+// Issue #5216：关联 Issue 实时状态，形如 "coding / processing"
+function issueStateLabel(it) {
+  return [it.issue_stage, it.issue_status].filter(Boolean).join(' / ')
 }
 function catIcon(c) {
   return { bug: '🐛', suggestion: '💡', question: '❓', other: '📝' }[c] || '📝'
@@ -247,6 +257,19 @@ onMounted(load)
   color: var(--c-success);
 }
 .myfb__status.st-closed {
+  color: var(--c-text-3);
+}
+/* Issue #5216：resolved 但关联 Issue 未终态 → 待验证 */
+.myfb__verify {
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--c-warning);
+  border: 1px solid var(--c-warning);
+  border-radius: var(--r-control);
+  padding: 0 5px;
+  flex-shrink: 0;
+}
+.myfb__issue-state {
   color: var(--c-text-3);
 }
 .myfb__title {

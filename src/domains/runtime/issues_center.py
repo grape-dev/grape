@@ -976,6 +976,40 @@ def _resume_issue_waiting(repo_key: str, issue_number: int,
         log.warning(f"resume issue from waiting failed {repo_key}/#{issue_number}: {_e}")
         return False
 
+
+# Issue #5260：closed Issue 显式后续交办的回流豁免。``close_issue_tasks`` / VCS
+# issue_closed 回流会把 Issue 置 completed(completed_reason='issue_closed') 或
+# pending_review；一旦入口门禁按口径 A 放行了显式后续语义交办，这里把 Issue 拉回
+# processing，避免下游流水线刚派发就被「交付终态」判定再次短路。
+_CLOSED_FOLLOWUP_RESUME_STATUSES = (
+    "awaiting_input", "pending_review", "completed", FAILED_ISSUE_STATUS,
+)
+
+
+def resume_issue_for_closed_followup(repo_key: str, issue_number,
+                                     followup_source: str = "") -> bool:
+    """Issue #5260：closed Issue 显式后续交办后恢复活动态（幂等）。
+
+    与 ``_resume_issue_waiting`` 的差异：**显式绕过** ``is_issue_delivery_terminal``
+    短路（交付终态 = PR merged + Issue closed），因为调用方已声明本次是合并后
+    仍需继续的后续交办（复审/后续 PR）。仅迁移状态，不改 stage 归属；返回是否
+    发生真实翻转。
+    """
+    num = native_issue_number(issue_number)
+    if not (repo_key and num not in ("", None)):
+        return False
+    try:
+        changed, _stage, _owner = _resume_issue_rows(
+            repo_key, num, _CLOSED_FOLLOWUP_RESUME_STATUSES,
+            fallback_pending_review_stage=True)
+        if changed:
+            log.info(f"Issue #5260: closed-followup reflow exempted "
+                     f"{repo_key}/#{num} → processing (followup={followup_source or '-'})")
+        return changed
+    except Exception as exc:  # noqa: BLE001
+        log.warning(f"resume closed-followup failed {repo_key}/#{num}: {exc}")
+        return False
+
 # 可被审核点置位覆盖的源状态（与旧 UPDATE 的 IN 集合严格一致）。
 # Issue #4238：failed 与 finalize_issue_to_pending_review/_review_pass 的 SQL 口径对齐，
 # 失败单据被迟到审核通过/审核点结算时可收口到 pending_review；直接复用同一份单源集合。
@@ -1062,6 +1096,50 @@ def _set_issue_pending_review(repo_key: str, issue_number: int,
     _, _, _changed = _set_issue_pending_review_with_prior(
         repo_key, issue_number, review_points, references)
     return _changed
+
+
+def ensure_pr_subscription_card(repo_key: str, issue_number, scene_id: str = "",
+                                title: str = "", user_id=0, assignee: str = "") -> dict | None:
+    """Issue #5246：为 PR-only（PR 无关联 Issue）任务建立/复用可写审核点载体（幂等）。
+
+    PR 订阅伪 id（`#pr_<pr_num>_<scene_id>`）在 issue 表无行，pending-review 无处落点。
+    这里建一张**最小需求卡片行**承载审核点态（复用 `issue.status`/`review_points`/
+    `review_refs` 单源读回），issue_number 存伪 id 去掉 `#` 后的合成键（`pr_<pr_num>_<scene>`），
+    stage 固定 `synthetic/pr` 标记隔离。真实数字 Issue 永不落入本函数（调用方先判伪 id）。
+
+    幂等：已存在则直接复用（沿用其 status/review 快照，不重复插入）。
+    失败返回 None（调用方按载体不可用显式失败，不静默降级）。
+    """
+    _num = str(issue_number or "").strip()
+    if not _num or not _num.lower().startswith("pr_"):
+        return None
+    _cols = ("id, repo_key, issue_number, assignee, user_id, title, status, stage, owner_agent")
+    try:
+        with db_lock:
+            c = _rt_db.cursor()
+            c.execute(
+                "SELECT id, repo_key, issue_number, assignee, user_id, title, status, stage, owner_agent "
+                "FROM issue WHERE repo_key=? AND issue_number=? ORDER BY id ASC LIMIT 1",
+                (repo_key, _num))
+            row = c.fetchone()
+            if row:
+                return dict(zip(_cols.split(", "), row))
+            _title = (title or "").strip() or f"PR #{_num.replace('pr_', '').split('_', 1)[0]}"
+            c.execute(
+                "INSERT INTO issue (user_id, assignee, repo_key, issue_number, title, "
+                "task_description, status, stage, scene_id) "
+                "VALUES (?,?,?,?,?,?,'active',?,?)",
+                (user_id or 0, assignee or "", repo_key, _num, _title, "",
+                 SYNTHETIC_CARD_STAGE, scene_id or ""))
+            _rt_db.commit()
+            c.execute(
+                "SELECT id, repo_key, issue_number, assignee, user_id, title, status, stage, owner_agent "
+                "FROM issue WHERE id=?", (c.lastrowid,))
+            row = c.fetchone()
+            return dict(zip(_cols.split(", "), row)) if row else None
+    except Exception as _e:
+        log.warning(f"ensure PR subscription card failed {repo_key}/{_num}: {_e}")
+        return None
 
 # Issue #2381：末节点判据统一口径——`next=="done"` 与空串（无下游）均视为末节点。
 # 此前 _is_last_stage_node 仅认 "done"、_pipeline_last_node_check 同时认 ""，CLI 流水线

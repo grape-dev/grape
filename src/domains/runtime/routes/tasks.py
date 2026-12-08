@@ -345,6 +345,9 @@ class TaskSelfCompleteBody(BaseModel):
     task_id: str = ""
     result_text: str = ""
     next_step: str = ""
+    # Issue #5248：轻量交棒——自报完成时直接派发指定下游 agent（不重置/不重跑本节点）。
+    # 与 next_step（自由文本，仅归档）不同，next_hop 是机器可执行的下游意图。
+    next_hop: str = ""
     # 结构化产出（可选）：服务端据此组装结构化 result_text，供下游事件对话/结构化解析识别
     actions: list = []
     conclusion: str = ""
@@ -598,6 +601,81 @@ def _complete_external_node_report(body: TaskSelfCompleteBody, user: dict) -> di
     }
 
 
+_VALID_NEXT_HOPS = ("vod", "issue", "coding", "qa", "sre")
+
+
+def _dispatch_next_hop(task: dict, next_hop: str, *, source: str = "tasks_complete") -> dict:
+    """Issue #5248：自报完成 / 级联取消后「轻量交棒」到指定下游 agent。
+
+    - 只创建并派发一条 a2a_event，**不重置任务状态、不重跑本节点**；
+    - 幂等键复用 ``_create_auto_advance_a2a`` 的 ``auto:{task_key}:{hop}``：与场景
+      自动推进同一维度去重，重复自报/重试不会重复落产物；
+    - 显式 next_hop 允许偏离场景默认 next（补救路径），下游 skill 仍由场景选择。
+    返回 ``{ok, seq, next_hop, reason}``，失败不抛异常（交棒失败不能把自报变成 500）。
+    """
+    hop = str(next_hop or "").strip()
+    if hop not in _VALID_NEXT_HOPS:
+        return {"ok": False, "seq": 0, "next_hop": hop, "reason": "invalid_next_hop"}
+    repo_key = task.get("repo_key") or ""
+    issue_id = task.get("issue_id") or ""
+    if not repo_key or not issue_id:
+        return {"ok": False, "seq": 0, "next_hop": hop, "reason": "missing_task_context"}
+    try:
+        from src.api.session_store import get_issue_scene
+        _scene = get_issue_scene(repo_key, issue_id)
+        scene_id = ((_scene[0] if _scene else "") or "default")
+    except Exception:
+        scene_id = "default"
+    transition = None
+    try:
+        from src.api.pipeline_config import get_pipeline_transition
+        transition = get_pipeline_transition(
+            scene_id, task.get("agent_type") or "", repo_key=repo_key)
+    except Exception as e:  # noqa: BLE001 - 场景解析失败按显式 next_hop 兜底
+        log.warning(f"next_hop: resolve transition failed issue={issue_id}: {e}")
+    if not isinstance(transition, dict):
+        transition = {}
+    # 显式 next_hop 优先：场景 next 不是它时，用最小 transition 保证下游可达。
+    if str(transition.get("next_role") or "") != hop:
+        transition = {
+            "node": transition.get("node") or {"id": task.get("agent_type") or ""},
+            "next_node": {"id": hop},
+            "next_role": hop,
+            "handoff": "a2a",
+            "terminal": False,
+        }
+    dispatch_task = dict(task)
+    try:
+        from src.kernel.repo_key import from_repo_key
+        _repo = from_repo_key(repo_key) or ""
+        if _repo and not dispatch_task.get("account"):
+            dispatch_task["account"] = _repo.split("/", 1)[0]
+    except Exception:
+        pass
+    try:
+        from src.domains.runtime.engine.service import _create_auto_advance_a2a
+        seq = _create_auto_advance_a2a(
+            dispatch_task, hop, scene_id, transition,
+            payload_extra={"lightweight_handoff": True, "handoff_source": source})
+    except Exception as e:  # noqa: BLE001 - 交棒失败只回传，不改自报结果
+        log.warning(f"next_hop: dispatch failed issue={issue_id} hop={hop}: {e}")
+        return {"ok": False, "seq": 0, "next_hop": hop, "reason": f"dispatch_error:{type(e).__name__}"}
+    if seq is None:
+        seq = 0
+    if seq < 0:
+        # append_event 撞幂等键 → 已有同一 task+hop 的 a2a_event，轻量交棒幂等命中，
+        # 不重复落事件/产物（这才是「产物不重复」的保证）。
+        log.info(f"next_hop: idempotent hit issue={issue_id} hop={hop} "
+                 f"existing_seq={abs(int(seq))}")
+        return {"ok": True, "seq": abs(int(seq)), "next_hop": hop, "reason": "",
+                "deduplicated": True}
+    if not seq:
+        return {"ok": False, "seq": 0, "next_hop": hop, "reason": "dispatch_failed"}
+    log.info(f"next_hop: lightweight handoff issue={issue_id} {task.get('agent_type')}"
+             f"→{hop} seq={seq} source={source}")
+    return {"ok": True, "seq": int(seq), "next_hop": hop, "reason": ""}
+
+
 def _handoff_alert(task: dict) -> dict | None:
     """自报完成时的交接校验（handoff guard）。
 
@@ -734,6 +812,19 @@ def self_complete_task(body: TaskSelfCompleteBody, user: dict = Depends(get_curr
         except Exception as _cre:  # noqa: BLE001 - 恢复探测失败保持原幂等语义
             log.warning(f"tasks complete: cascade resume failed task={task_id}: {_cre}")
         if not _resumed.get("ok"):
+            # Issue #5248：任务被级联取消，但本节点工作其实已完成且显式携带
+            # next_hop → 走「轻量交棒」：只派发下游 a2a_event，不复活/不重跑本节点、
+            # 不重复落产物；否则维持既有幂等（用户主动取消不得被自动复活）。
+            _work_done = bool(
+                _self_reported or body.result_text or body.actions
+                or body.artifacts or body.conclusion or body.issue_summary
+                or str(_gate_task.get("result_text") or "").strip())
+            if str(body.next_hop or "").strip() and _work_done:
+                _hop = _dispatch_next_hop(
+                    _gate_task, body.next_hop, source="tasks_complete_cancelled")
+                return {"ok": True, "task_id": task_id, "status": _status,
+                        "already": True, "recoverable_from_cascade": False,
+                        "lightweight_handoff": _hop}
             # 取消不提升（单信号下唯不可补挂的终态）；仅回显可恢复线索。
             return {"ok": True, "task_id": task_id, "status": _status, "already": True,
                     "recoverable_from_cascade": False}
@@ -845,9 +936,15 @@ def self_complete_task(body: TaskSelfCompleteBody, user: dict = Depends(get_curr
     # 若流结束已先定案（completed/failed）→ 宽限窗内幂等补挂/受控提升。
     _first = _svc.set_task_signal(task_id, "self_reported", result_text)
     _enriched = _svc.enrich_task_on_late_report(task_id, result_text)
+    # Issue #5248：自报成功即按 next_hop 轻量交棒（只建 a2a_event，不重跑本节点）；
+    # 仅在首次自报/迟报补挂成功时派发，重复自报由 a2a 幂等键兜底不重复落产物。
+    _hop_kv = {}
+    if str(body.next_hop or "").strip() and (_first or _enriched in ("attached", "promoted")):
+        _hop_kv = {"next_hop": _dispatch_next_hop(
+            _gate_task, body.next_hop, source="tasks_complete")}
     if _enriched in ("attached", "promoted"):
         return {"ok": True, "task_id": task_id, "status": "completed", "enriched": _enriched,
-                "artifacts_warnings": _gate_warnings, **_handoff_kv}
+                "artifacts_warnings": _gate_warnings, **_handoff_kv, **_hop_kv}
     _cur = _svc.get_task(task_id) or {}
     _cur_status = _cur.get("status") or "queued"
     # Issue #4412（QA 第二轮）：自报终态清单收敛到 TASK_TERMINAL_STATUSES 单源
@@ -862,7 +959,83 @@ def self_complete_task(body: TaskSelfCompleteBody, user: dict = Depends(get_curr
                 "artifacts_warnings": _gate_warnings, **_handoff_kv}
     return {"ok": True, "task_id": task_id, "status": _cur_status, "self_reported": True,
             "pending_finalize": _cur.get("stream_ended") != 1,
-            "artifacts_warnings": _gate_warnings, **_handoff_kv}
+            "artifacts_warnings": _gate_warnings, **_handoff_kv, **_hop_kv}
+
+
+@router.post("/{task_id}/token/renew", operation_id="tasks_token_renew", summary="Renew task session token (Agent runtime)", description="Rotates the task-level tk_ session token and writes the new value back to agent_tasks.env_extra snapshot. Accepts a valid session token, or an expired-but-unrotated session token (possession proves the session) so an execution that outlived its TTL can self-heal; user/API-key callers need repo ownership. Does not change task state or rerun the node.")
+def renew_task_token(task_id: str, request: Request):
+    """执行期会话 token 续签（Issue #5248 T1）。
+
+    - tk_：校验 session_key == task_id 且 repo 作用域匹配；已过期但未被轮换的
+      token 仍可用（握有原凭据即证明会话归属），轮换后旧值立即作废（unknown），
+      不再允许续签。
+    - JWT/API Key：必须托管任务所属仓库（复用 _require_repo_access 语义）。
+    - 只轮换 token + 回写 env_extra，不改任务状态、不重跑节点。
+    """
+    task_id = (task_id or "").strip()
+    if not task_id:
+        raise HTTPException(status_code=400, detail={"code": 400, "message": "缺少 task_id"})
+    # agent_tasks 归 runtime 域：走 owner 域连接（cursor_for），不再进程库直连（A11）。
+    from src.kernel.db_registry import cursor_for
+    with cursor_for("runtime") as c:
+        row = c.execute(
+            "SELECT repo_key, agent_type FROM agent_tasks WHERE id=?", (task_id,)).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail={"code": 404, "message": "任务不存在"})
+    task_repo = row[0] or ""
+
+    from src.api.deps import _extract_api_token
+    raw_token = (_extract_api_token(request) or "").strip()
+    if not raw_token:
+        raise HTTPException(status_code=401, detail={"code": 401,
+                                                     "error_code": "NOT_LOGGED_IN",
+                                                     "message": "缺少凭据"})
+    from src.kernel.auth_sdk.auth_token import (
+        SESSION_TOKEN_PREFIX, inspect_session_token, verify_session_token,
+    )
+    if raw_token.startswith(SESSION_TOKEN_PREFIX):
+        info = verify_session_token(raw_token)
+        if not info:
+            state = inspect_session_token(raw_token) or {}
+            if state.get("status") != "expired":
+                raise HTTPException(status_code=401, detail={
+                    "code": 401, "error_code": "SESSION_TOKEN_INVALID",
+                    "message": "Invalid or expired session token"})
+            info = state.get("info") or {}
+        if str(info.get("session_key") or "") != task_id:
+            raise HTTPException(status_code=403, detail={
+                "code": 403, "message": "无权续签该任务（会话不匹配）"})
+        from src.kernel.repo_key import same_repo_key as _same_rk
+        if info.get("repo_key") and task_repo and not _same_rk(info["repo_key"], task_repo):
+            raise HTTPException(status_code=403, detail={
+                "code": 403, "message": "无权续签该任务（仓库作用域不匹配）"})
+    else:
+        user = get_current_user_or_api_key(request)
+        if not is_worker_session(user):
+            # MR !3138 A9：自建归属校验改走统一守卫（casefold 归一 + 托管前缀候选集，
+            # 与 check_repo_access / runs 路由同一口径，消除鉴权旁路）。
+            from src.domains.runtime.routes.repo_access import require_repo_access
+            require_repo_access(user, task_repo)
+
+    from src.domains.runtime.engine.service import renew_task_session_token
+    result = renew_task_session_token(task_id, force=True)
+    if not result.get("ok"):
+        raise HTTPException(status_code=503, detail={
+            "code": 503, "message": "会话 token 续签失败，请稍后重试",
+            "reason": result.get("reason") or ""})
+    log.info(f"tasks token renew: task={task_id} exp={result.get('expires_at')}")
+    # MR !3138 R7 C3：token 轮换是凭据生命周期写操作，成功后 best-effort 落审计
+    # （detail 只放 task_id/agent_type/expires_at，不落 token 值；审计失败不阻断轮换本体）。
+    try:
+        from src.domains.mgmt.public import log_audit
+        log_audit("task_token_renewed",
+                  detail={"task_id": str(task_id),
+                          "agent_type": str(row[1] or ""),
+                          "expires_at": result.get("expires_at") or 0})
+    except Exception as _au:  # noqa: BLE001 - 审计失败不阻断 token 轮换
+        log.warning(f"task {task_id} token renew audit log failed: {_au}")
+    return {"ok": True, "task_id": task_id, "token": result.get("token") or "",
+            "expires_at": result.get("expires_at") or 0}
 
 
 @router.get("/current", operation_id="tasks_current", summary="Get current task detail (Agent runtime)", description="Agent runtime introspection: returns the current execution instance (task + issue + events) for this session token. Session-only (tk_); API key/JWT -> 403.")

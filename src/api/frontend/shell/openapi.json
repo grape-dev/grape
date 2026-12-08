@@ -2586,7 +2586,7 @@
           "repos"
         ],
         "summary": "One-shot git platform credential (CLI internal, TTL)",
-        "description": "One-shot short-lived platform credential for local git via CLI (in-process, never persisted). tko_ takeover returns GRAPE_GIT_PROXY_BASE + tko_ itself (never the upstream bot PAT); tk_ worker keeps the existing platform credential path. Repo-session-only for platform tokens (tk_ worker / tko_ takeover); user API keys are accepted only for criteria repos registered in GRAPE_CRITERIA_REPOS (Issue #5980), with stable error_code otherwise.",
+        "description": "One-shot short-lived platform credential for local git via CLI (in-process, never persisted). tko_ takeover returns GRAPE_GIT_PROXY_BASE + tko_ itself (never the upstream bot PAT); tk_ worker keeps the existing platform credential path. Repo-session-only (tk_ worker / tko_ takeover).",
         "operationId": "repos_git_credential",
         "parameters": [
           {
@@ -7334,6 +7334,16 @@
               "default": false,
               "title": "Local Only"
             }
+          },
+          {
+            "name": "refresh_binding",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": false,
+              "title": "Refresh Binding"
+            }
           }
         ],
         "requestBody": {
@@ -7446,7 +7456,7 @@
           "events"
         ],
         "summary": "A2A redo (manual handoff)",
-        "description": "Manually re-sends a downstream A2A handoff for a completed event whose agent did not actually hand off. Does NOT touch the original event/task (unlike redispatch); simply creates a new a2a_event via the standard A2A path.",
+        "description": "Manually re-sends a downstream A2A handoff for a completed or cancelled event whose agent did not actually hand off. Does NOT touch the original event/task (unlike redispatch); simply creates a new a2a_event via the standard A2A path.",
         "operationId": "events_a2a_redo",
         "parameters": [
           {
@@ -8439,6 +8449,69 @@
           }
         ],
         "x-token-scope": "user_only"
+      }
+    },
+    "/api/chat/file/{conv_id}/{filename}": {
+      "get": {
+        "tags": [
+          "chat",
+          "chat"
+        ],
+        "summary": "Read chat conversation file attachment (Chat)",
+        "description": "Issue #5214 chat attachment readback endpoint. Requires credentials (grape_ API Key / JWT / tk_ session token) plus conversation ownership: missing or invalid credentials -> 401, conversation exists but owned by another user -> 403, conversation or file not found -> 404. Reads through the storage abstraction (OBS first, local fallback, at-rest encrypted).",
+        "operationId": "serve_chat_file",
+        "parameters": [
+          {
+            "name": "conv_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Conv Id"
+            }
+          },
+          {
+            "name": "filename",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Filename"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
       }
     },
     "/api/chat/send": {
@@ -19748,7 +19821,7 @@
           "issues"
         ],
         "summary": "Query issue status (polling)",
-        "description": "Returns the Issue status with context for CLI 'grape issues wait' polling. Authoritative status is `issue.status` (same row as `issues detail.task_status`); `review_point.status`/`review_point.references` are read-only projections of that row (Issue #4063). Issue #4024: also exposes the write-read unified review-point state via `review_status`, derived from the SAME single source (`issue.status` + `issue.stage`) as `issues pending-review` / `issues detail.pipeline.review_status`, so a pending-review set is immediately observable here (`review_status=pending_review`, never stuck at in_progress). CLI availability note (Issue #4026): the `grape issues status get --issue_id` subcommand exists in CLI >= 0.3.4; CLI 0.3.2 does not provide this subcommand.",
+        "description": "Returns the Issue status with context for CLI 'grape issues wait' polling. Authoritative status is `issue.status` (same row as `issues detail.task_status`); `review_point.status`/`review_point.references` are read-only projections of that row (Issue #4063). Issue #4024: also exposes the write-read unified review-point state via `review_status`, derived from the SAME single source (`issue.status` + `issue.stage`) as `issues pending-review` / `issues detail.pipeline.review_status`, so a pending-review set is immediately observable here (`review_status=pending_review`, never stuck at in_progress). CLI availability note (Issue #4026): the `grape issues status get --issue_id` subcommand exists in CLI >= 0.3.4; CLI 0.3.2 does not provide this subcommand. Issue #5246: accepts either the numeric internal card id or a PR subscription pseudo id `#pr_<pr_num>_<scene_id>`.",
         "operationId": "issues_status_get",
         "parameters": [
           {
@@ -19756,7 +19829,7 @@
             "in": "path",
             "required": true,
             "schema": {
-              "type": "integer",
+              "type": "string",
               "title": "Issue Id"
             }
           },
@@ -20066,7 +20139,7 @@
           "issues"
         ],
         "summary": "Cancel issue (stop pipeline)",
-        "description": "Developer cancels the requirement from any stage: terminates agents and stops the pipeline. Existence and ownership are checked separately: 404 only when the issue id does not exist; 403 when it exists but the caller is not its owner (system card user_id=0 stays cancellable by any user), `detail.message` states the missing permission (only the owner may cancel).",
+        "description": "Developer cancels the requirement from any stage: terminates agents and stops the pipeline.",
         "operationId": "issues_cancel",
         "parameters": [
           {
@@ -20626,7 +20699,7 @@
           "issues"
         ],
         "summary": "Agent declares issue pending_review (阶段审核点)",
-        "description": "任意 devops agent（vod/issue/coding/qa/sre 或 issue 绑定场景节点角色，Issue #655）显式将 issue 置为待审核（阶段性审核点）：active/processing/awaiting_input -> pending_review，不改 stage，审核点写入任务会话。幂等（Issue #725/#4063）：已在位且 review_points/references 未变时短路返回 200（status + idempotent:true，changed:false，不重复写会话/发通知）；审核点**内容变更**时 changed:true 并刷新快照。Issue #4103：回执新增 prior_status（写入前同事务实读状态），与 status（写后实读）成对返回；changed 仅表示本次真实写入（rowcount>0），并发 CAS 未命中时为 false，不重复触发通知。`issue.status` 是权威状态，`issues detail.task_status` 与 `issues status get.status` 均回读同一行（detail 的 `review_point.status` 为其派生只读投影）。Issue #4024：响应 `status` 回读落库真值，并携带与 `issues status get` / `issues detail.pipeline.review_status` 同源（`issue.status` + `issue.stage`，`derive_review_status`）的 `review_status`，置位响应与立即读回同口径。非审核事件（issue_comment 等）不驱动 pending_review 流转。Session-only (tk_)，repo 匹配。与 awaiting-input 对称（等用户双态）。issue_id 必须是纯数字内部 id（Issue #2695：空/非数字在入口前置返回 400 invalid issue_id，不是 GitCode issue number）。",
+        "description": "任意 devops agent（vod/issue/coding/qa/sre 或 issue 绑定场景节点角色，Issue #655）显式将 issue 置为待审核（阶段性审核点）：active/processing/awaiting_input -> pending_review，不改 stage，审核点写入任务会话。幂等（Issue #725/#4063）：已在位且 review_points/references 未变时短路返回 200（status + idempotent:true，changed:false，不重复写会话/发通知）；审核点**内容变更**时 changed:true 并刷新快照。Issue #4103：回执新增 prior_status（写入前同事务实读状态），与 status（写后实读）成对返回；changed 仅表示本次真实写入（rowcount>0），并发 CAS 未命中时为 false，不重复触发通知。`issue.status` 是权威状态，`issues detail.task_status` 与 `issues status get.status` 均回读同一行（detail 的 `review_point.status` 为其派生只读投影）。Issue #4024：响应 `status` 回读落库真值，并携带与 `issues status get` / `issues detail.pipeline.review_status` 同源（`issue.status` + `issue.stage`，`derive_review_status`）的 `review_status`，置位响应与立即读回同口径。非审核事件（issue_comment 等）不驱动 pending_review 流转。Session-only (tk_)，repo 匹配。与 awaiting-input 对称（等用户双态）。issue_id 接受纯数字内部 id 或 PR 订阅伪 id `#pr_<pr_num>_<scene_id>`（Issue #5246：PR-only 任务按会话仓库作用域建/复用审核点载体卡片后置位，detail/status/pipeline 同源读回；Issue #2695：空/畸形 id 在入口前置返回 400 invalid issue_id，不是 GitCode issue number）。",
         "operationId": "issues_pending-review",
         "parameters": [
           {
@@ -20634,7 +20707,7 @@
             "in": "path",
             "required": true,
             "schema": {
-              "type": "integer",
+              "type": "string",
               "title": "Issue Id"
             }
           }
@@ -22262,7 +22335,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "user_or_admin"
+        "x-token-scope": "user_only"
       }
     },
     "/api/runtime/tasks/{task_id}/cancel": {
@@ -34166,6 +34239,11 @@
             "title": "Video Data",
             "default": ""
           },
+          "file_data": {
+            "type": "string",
+            "title": "File Data",
+            "default": ""
+          },
           "plugins": {
             "anyOf": [
               {
@@ -34209,33 +34287,6 @@
             "default": false,
             "examples": [
               true
-            ]
-          },
-          "cross_link": {
-            "type": "boolean",
-            "title": "Controlled cross-repo link",
-            "description": "Enable the controlled cross-repository entry for this request and auto-embed the source link (`owner/repo#N`, derived from the session token's repo_key + current task Issue) into the written body. Default false.",
-            "default": false,
-            "examples": [
-              true
-            ]
-          },
-          "source_repo": {
-            "type": "string",
-            "title": "Source repository",
-            "description": "Optional explicit declaration of the source repository (owner/repo or provider:owner/repo). Must equal the session token's repo_key, otherwise the request is rejected with 403 CROSS_REPO_DENIED. Presence of this field also enables the controlled cross-repository entry.",
-            "default": "",
-            "examples": [
-              "grape-dev/grape-skills"
-            ]
-          },
-          "source_issue": {
-            "type": "string",
-            "title": "Source Issue number",
-            "description": "Optional explicit declaration of the source Issue number (accepts `N` or `#N`). Must equal the current task Issue when that is resolvable; otherwise 403 CROSS_REPO_DENIED.",
-            "default": "",
-            "examples": [
-              "12042"
             ]
           }
         },
@@ -36323,33 +36374,6 @@
             "default": false,
             "examples": [
               true
-            ]
-          },
-          "cross_link": {
-            "type": "boolean",
-            "title": "Controlled cross-repo link",
-            "description": "Enable the controlled cross-repository entry for this request and auto-embed the source link (`owner/repo#N`, derived from the session token's repo_key + current task Issue) into the written body. Default false.",
-            "default": false,
-            "examples": [
-              true
-            ]
-          },
-          "source_repo": {
-            "type": "string",
-            "title": "Source repository",
-            "description": "Optional explicit declaration of the source repository (owner/repo or provider:owner/repo). Must equal the session token's repo_key, otherwise the request is rejected with 403 CROSS_REPO_DENIED. Presence of this field also enables the controlled cross-repository entry.",
-            "default": "",
-            "examples": [
-              "grape-dev/grape-skills"
-            ]
-          },
-          "source_issue": {
-            "type": "string",
-            "title": "Source Issue number",
-            "description": "Optional explicit declaration of the source Issue number (accepts `N` or `#N`). Must equal the current task Issue when that is resolvable; otherwise 403 CROSS_REPO_DENIED.",
-            "default": "",
-            "examples": [
-              "12042"
             ]
           }
         },
@@ -38628,6 +38652,11 @@
             "title": "Next Step",
             "default": ""
           },
+          "next_hop": {
+            "type": "string",
+            "title": "Next Hop",
+            "default": ""
+          },
           "actions": {
             "items": {},
             "type": "array",
@@ -40153,7 +40182,9 @@
   },
   "x-changelog": {
     "version": "2.3.1b1",
-    "added": [],
+    "added": [
+      "/api/chat/file/{conv_id}/{filename}"
+    ],
     "removed": [],
     "deprecated": [
       "/api/dashboard/efficiency"
@@ -40233,7 +40264,7 @@
     ],
     "breaking_version": "2.3.1b1"
   },
-  "x-endpoint-count": 435,
+  "x-endpoint-count": 436,
   "x-groups": [
     "a2a",
     "agents",
@@ -40264,6 +40295,7 @@
     "sandbox",
     "scenes",
     "search",
+    "serve",
     "settings",
     "skills",
     "takeover",
@@ -40272,6 +40304,6 @@
     "track",
     "version"
   ],
-  "x-source-commit": "9722a66479",
-  "x-generated-at": "2026-12-07T12:30:48.086551+00:00"
+  "x-source-commit": "5f3eefa59e",
+  "x-generated-at": "2026-12-07T16:21:40.904199+00:00"
 }

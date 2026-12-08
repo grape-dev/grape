@@ -482,6 +482,8 @@
     "field_issue": "关联 Issue",
     "issue_none": "暂无",
     "issue_progress": "处理进度：{status}",
+    "issue_live_status": "关联 Issue 状态：{state}",
+    "status_pending_verify": "待验证",
     "field_channel": "渠道",
     "field_os": "系统",
     "field_plugin_version": "插件版本",

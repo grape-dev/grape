@@ -699,6 +699,39 @@ def recent_issues(repo_key: str, limit: int = 100) -> list[dict[str, Any]]:
     ]
 
 
+def sibling_issues_recent(repo_key: str, exclude_issue_number,
+                           limit: int = 200) -> list[dict[str, Any]]:
+    """同仓库最近 Issue 只读扫描，排除指定编号（跨域只读口，供 API 侧
+    a2a 调度守护的兄弟 Issue 时间窗扫描使用；窗口/状态过滤留在调用方）。
+
+    消 A11：`src/api/a2a_dispatch_guard.py` 不得再用 `cursor_for("runtime")`
+    裸读 issue 表，统一走本域 public 只读入口。
+    """
+    try:
+        num = str(native_issue_number(exclude_issue_number))
+    except Exception:
+        num = str(exclude_issue_number or "").strip().lstrip("#")
+    limit = max(1, min(int(limit or 200), 500))
+    with _any_cursor() as c:
+        c.execute(
+            "SELECT issue_number, title, task_description, status, created_at "
+            "FROM issue WHERE repo_key=? AND CAST(issue_number AS TEXT)<>? "
+            "ORDER BY id DESC LIMIT ?",
+            (repo_key, num, limit),
+        )
+        rows = c.fetchall()
+    return [
+        {
+            "issue_number": native_issue_number(r[0]),
+            "title": str(r[1] or ""),
+            "description": str(r[2] or ""),
+            "status": str(r[3] or ""),
+            "created_at": str(r[4] or ""),
+        }
+        for r in rows
+    ]
+
+
 def latest_task_status(repo_key: str, issue_id: str) -> str:
     """某 Issue 最新 agent_task 状态；无任务返回空串。"""
     with _any_cursor() as c:

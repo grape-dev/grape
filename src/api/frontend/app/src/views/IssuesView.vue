@@ -3154,6 +3154,9 @@ function buildSceneWarn(sceneId, d) {
       return e.reason
     })
     .map(function (e) {
+      // Issue #5208：后端 reason 已含实际值/阈值/差距（与派发错误体同口径），
+      // 无 reason 时回退结构化 reason_code 词条。
+      if (e.reason) return e.name + ': ' + e.reason
       const code = e.health_reason
       return e.name + ': ' + (code ? td('engine_reason_' + code) : '')
     })

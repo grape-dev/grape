@@ -121,18 +121,32 @@ def _node_name(agent_type: str) -> str:
         return agent_type
 
 
-def build_failure_text(issue_number: int, title: str, node_name: str) -> str:
-    """失败通知正文：Issue 编号/标题 + 失败节点名（不含失败原因）。"""
+_SKILL_MISMATCH_MARKS = ("[skill_mismatch]", "技能物化校验未通过")
+
+
+def build_failure_text(issue_number: int, title: str, node_name: str,
+                       reason: str = "") -> str:
+    """失败通知正文：Issue 编号/标题 + 失败节点名；Issue #5206 起附失败原因与修复指引。
+
+    仅当 reason 属 skill_mismatch 族时追加「修复指引」，其余失败保持原文案
+    （避免通用失败通知被无差别扩写）。
+    """
     lines = ["流水线节点执行失败，请及时跟进。", ""]
     if issue_number:
         lines.append(f"Issue：#{issue_number}")
     if title:
         lines.append(f"标题：{title}")
     lines.append(f"失败节点：{node_name or '—'}")
+    _reason = str(reason or "").strip()
+    if _reason:
+        lines.append(f"失败原因：{_reason[:500]}")
+    if any(m in _reason for m in _SKILL_MISMATCH_MARKS):
+        lines.append("修复指引：补齐 references/SKILL.md 后重传技能，清理残留技能缓存，再重新派发。")
     return "\n".join(lines)
 
 
-def notify_node_failure(repo_key: str, issue_id: str, agent_type: str, seq: int = 0) -> dict:
+def notify_node_failure(repo_key: str, issue_id: str, agent_type: str, seq: int = 0,
+                        reason: str = "") -> dict:
     """失败节点通知入口（同步：仅入队 outbox，实际发送由异步消费者完成）。
 
     返回 {"notified": bool, "reason": str}，任何异常都不上抛。
@@ -151,7 +165,7 @@ def notify_node_failure(repo_key: str, issue_id: str, agent_type: str, seq: int 
                 return {"notified": False, "reason": "duplicate_cycle"}
         node_name = _node_name(agent_type)
         title = _issue_title(repo_key, issue_number)
-        text = build_failure_text(issue_number, title, node_name)
+        text = build_failure_text(issue_number, title, node_name, reason=reason)
         from src.domains.runtime.im.notify import notify_repo_group
         res = notify_repo_group(
             repo_key, "pipeline_failed", text, issue_number=issue_number,

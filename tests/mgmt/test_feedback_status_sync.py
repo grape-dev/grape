@@ -23,16 +23,17 @@ from unittest import mock
 import src.api.feedback_status as fstat
 
 
-def _insert_feedback(status="open", issue_url="", issue_id=None, source="user"):
+def _insert_feedback(status="open", issue_url="", issue_id=None, source="user",
+                     handler_name=""):
     with db_lock:
         c = db.cursor()
         c.execute(
             "INSERT INTO user_feedback "
             "(user_id, username, category, title, description, repo_key, status, source, "
-            "issue_id, issue_url, issue_number, is_deleted) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?,0)",
+            "issue_id, issue_url, issue_number, handler_name, is_deleted) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,0)",
             (0, "u", "bug", "t", "d", "gitcode:o/r", status, source, issue_id,
-             issue_url, "1" if issue_url else ""))
+             issue_url, "1" if issue_url else "", handler_name))
         db.commit()
         return c.lastrowid
 
@@ -94,15 +95,45 @@ class TestSyncFeedbackStatuses:
             _cleanup_feedback(fid)
             _cleanup_issue(iid)
 
-    def test_sync_no_downgrade(self):
+    def test_sync_no_downgrade_manual_resolved(self):
+        """Issue #5216：admin 手工 resolved（handler_name 非空）不被自动对账回退。"""
         iid = _insert_issue(stage="vod", status="active")
-        fid = _insert_feedback(status="resolved", issue_url="u", issue_id=iid)
+        fid = _insert_feedback(status="resolved", issue_url="u", issue_id=iid,
+                               handler_name="admin")
         try:
             sync_feedback_statuses()
             with db_lock:
                 st = db.execute("SELECT status FROM user_feedback WHERE id=?",
                                 (fid,)).fetchone()[0]
             assert st == "resolved"
+        finally:
+            _cleanup_feedback(fid)
+            _cleanup_issue(iid)
+
+    def test_sync_rolls_back_auto_resolved_to_non_terminal(self):
+        """Issue #5216：自动推导的 resolved，关联 Issue 非终态时回退为推导状态。"""
+        iid = _insert_issue(stage="coding", status="processing")
+        fid = _insert_feedback(status="resolved", issue_url="u", issue_id=iid)
+        try:
+            assert sync_feedback_statuses() >= 1
+            with db_lock:
+                st = db.execute("SELECT status FROM user_feedback WHERE id=?",
+                                (fid,)).fetchone()[0]
+            assert st == FEEDBACK_STATUS_IN_PROGRESS
+        finally:
+            _cleanup_feedback(fid)
+            _cleanup_issue(iid)
+
+    def test_sync_failed_issue_does_not_keep_resolved(self):
+        """Issue #5216：关联 Issue failed（非终态）→ 自动 resolved 回退。"""
+        iid = _insert_issue(stage="sre", status="failed")
+        fid = _insert_feedback(status="resolved", issue_url="u", issue_id=iid)
+        try:
+            sync_feedback_statuses()
+            with db_lock:
+                st = db.execute("SELECT status FROM user_feedback WHERE id=?",
+                                (fid,)).fetchone()[0]
+            assert st != FEEDBACK_STATUS_RESOLVED
         finally:
             _cleanup_feedback(fid)
             _cleanup_issue(iid)
@@ -146,7 +177,8 @@ class TestSyncExternalFeedbackStatuses:
         finally:
             _cleanup_feedback(fid)
 
-    def test_open_external_no_downgrade(self):
+    def test_open_external_rolls_back_auto_resolved(self):
+        """Issue #5216：外部 Issue 仍 open（非终态）→ 自动 resolved 回退为 open。"""
         fid = _insert_feedback(status="resolved", issue_url="https://gitcode.com/o/r/issues/10")
         try:
             with mock.patch.object(fstat, "_fetch_external_issue_state",
@@ -157,7 +189,40 @@ class TestSyncExternalFeedbackStatuses:
             with db_lock:
                 st = db.execute("SELECT status FROM user_feedback WHERE id=?",
                                 (fid,)).fetchone()[0]
-            assert st == "resolved"
+            assert st == FEEDBACK_STATUS_OPEN
+        finally:
+            _cleanup_feedback(fid)
+
+    def test_open_external_keeps_manual_resolved(self):
+        """Issue #5216：admin 手工 resolved 不被外部 open 回退。"""
+        fid = _insert_feedback(status="resolved",
+                               issue_url="https://gitcode.com/o/r/issues/12",
+                               handler_name="admin")
+        try:
+            with mock.patch.object(fstat, "_fetch_external_issue_state",
+                                   return_value="open"), \
+                 mock.patch.object(fstat, "_repo_bot_token", return_value="B"):
+                sync_external_feedback_statuses()
+            with db_lock:
+                st = db.execute("SELECT status FROM user_feedback WHERE id=?",
+                                (fid,)).fetchone()[0]
+            assert st == FEEDBACK_STATUS_RESOLVED
+        finally:
+            _cleanup_feedback(fid)
+
+    def test_external_fetch_failure_keeps_state(self):
+        """Issue #5216：外部拉取失败（state='') → 保留原状态，不默认已解决也不回退。"""
+        fid = _insert_feedback(status="resolved",
+                               issue_url="https://gitcode.com/o/r/issues/13")
+        try:
+            with mock.patch.object(fstat, "_fetch_external_issue_state",
+                                   return_value=""), \
+                 mock.patch.object(fstat, "_repo_bot_token", return_value="B"):
+                sync_external_feedback_statuses()
+            with db_lock:
+                st = db.execute("SELECT status FROM user_feedback WHERE id=?",
+                                (fid,)).fetchone()[0]
+            assert st == FEEDBACK_STATUS_RESOLVED
         finally:
             _cleanup_feedback(fid)
 

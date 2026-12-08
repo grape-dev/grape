@@ -66,22 +66,36 @@
               <button class="bt bt-p" @click="showSetPassword">{{ t('set_password') }}</button>
             </template>
           </div>
-          <!-- 邮箱管理（无邮箱配置时隐藏，R7） -->
-          <div v-if="emailConfigured !== false" class="cd">
+          <!-- 邮箱管理（Issue #5236：邮件服务未配置时保留降级说明卡，不再整块隐藏） -->
+          <div class="cd">
             <div class="cd-h">
               <h2>{{ t('email_label') }}</h2>
             </div>
-            <p class="tx t2 ac__mb">{{ profile.email || t('email_not_set') }}</p>
-            <!-- Issue #4481：内测申请邮箱在建号/登录后已同步（或冲突保留）的提示 -->
-            <p v-if="betaEmailSynced" class="tx t2 ac__mb ac__betasync">
-              {{ t('beta_email_synced', { email: betaApplyEmailStatus.email_masked }) }}
-            </p>
-            <p v-else-if="betaEmailConflict" class="tx t2 ac__mb ac__betasync">
-              {{ t('beta_email_conflict', { email: betaApplyEmailStatus.email_masked }) }}
-            </p>
-            <button class="bt bt-o" @click="showChangeEmail">
-              {{ profile.email ? t('change_email_btn') : t('set_email') }}
-            </button>
+            <template v-if="emailConfigured === false">
+              <p class="tx t2 ac__mb">{{ t('email_service_not_configured_card') }}</p>
+              <p class="tx t2 ac__mb">
+                <a
+                  class="ac__helplink"
+                  :href="EMAIL_CONFIG_HELP_URL"
+                  target="_blank"
+                  rel="noopener"
+                  >{{ t('email_view_config_help') }}</a
+                >
+              </p>
+            </template>
+            <template v-else>
+              <p class="tx t2 ac__mb">{{ profile.email || t('email_not_set') }}</p>
+              <!-- Issue #4481：内测申请邮箱在建号/登录后已同步（或冲突保留）的提示 -->
+              <p v-if="betaEmailSynced" class="tx t2 ac__mb ac__betasync">
+                {{ t('beta_email_synced', { email: betaApplyEmailStatus.email_masked }) }}
+              </p>
+              <p v-else-if="betaEmailConflict" class="tx t2 ac__mb ac__betasync">
+                {{ t('beta_email_conflict', { email: betaApplyEmailStatus.email_masked }) }}
+              </p>
+              <button class="bt bt-o" @click="showChangeEmail">
+                {{ profile.email ? t('change_email_btn') : t('set_email') }}
+              </button>
+            </template>
           </div>
           <!-- 第三方账号 -->
           <div class="cd">
@@ -1081,11 +1095,21 @@ function showChangePassword() {
     if (forgot) forgot.onclick = showResetPassword
   })
 }
+// Issue #5236：邮件服务未配置的统一提示——入口级专用文案 + 配置帮助深链
+// 沿用 shell/js/app.js showToast(msg, desc, duration, {text, url}) 四参约定。
+const EMAIL_CONFIG_HELP_URL = '/static/help.html#/developer/04-storage-and-email'
+function showEmailNotConfiguredToast(msgKey) {
+  G.app.showToast(t(msgKey), t('email_not_configured_hint'), 6000, {
+    text: t('email_view_config_help'),
+    url: EMAIL_CONFIG_HELP_URL,
+  })
+}
 function showResetPassword() {
   const email = profile.value.email
   // Issue #3469 验收 11：有 email 列但收不到信时不给重置入口
   if (!email || profile.value.email_deliverable === false || emailConfigured.value === false) {
-    if (emailConfigured.value === false) G.app.showToast(t('email_not_configured'))
+    if (emailConfigured.value === false)
+      showEmailNotConfiguredToast('reset_pwd_blocked_by_email')
     else G.app.showToast(t('set_password_needs_email'))
     return
   }
@@ -1159,7 +1183,7 @@ function showResetPassword() {
 }
 function showSetPassword() {
   if (emailConfigured.value === false) {
-    G.app.showToast(t('email_not_configured'))
+    showEmailNotConfiguredToast('set_pwd_blocked_by_email')
     return
   }
   if (!profile.value.email) {
@@ -1280,7 +1304,7 @@ function renderChangeEmailFactor(root, factor) {
 }
 function showChangeEmail() {
   if (emailConfigured.value === false) {
-    G.app.showToast(t('email_not_configured'))
+    showEmailNotConfiguredToast('change_email_blocked_by_email')
     return
   }
   const html =
@@ -2117,6 +2141,11 @@ onMounted(function () {
 }
 .ac__mb {
   margin-bottom: 12px;
+}
+/* Issue #5236：邮件服务未配置降级卡的配置帮助深链 */
+.ac__helplink {
+  color: var(--a);
+  text-decoration: underline;
 }
 /* Issue #4254：内测提示条（非阻断） */
 .ac__betahint {

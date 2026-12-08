@@ -1920,10 +1920,20 @@ def _notify_pipeline_failure(repo_key: str, issue_id: str, agent_type: str, seq:
     去重按「需求+节点」并绑定节点状态周期：同一节点上一终态仍为 failed 时
     视为同一失败周期，不重复通知；节点恢复（completed/cancelled）后再次失败会重新通知。
     通知失败只记日志，绝不影响终态写入与流水线主流程。
+    Issue #5206：携带事件 result 作为失败原因，skill_mismatch 族额外附修复指引。
     """
     try:
         from src.domains.runtime.pipeline_failure_notify import notify_node_failure
-        notify_node_failure(repo_key, issue_id, agent_type, seq)
+        _reason = ""
+        try:
+            with db_lock:
+                c = db.cursor()
+                c.execute("SELECT result FROM events WHERE seq=?", (int(seq or 0),))
+                _row = c.fetchone()
+            _reason = (_row[0] or "") if _row else ""
+        except Exception as _re:
+            log.debug(f"Pipeline failure notify reason read failed seq={seq}: {_re}")
+        notify_node_failure(repo_key, issue_id, agent_type, seq, reason=_reason)
     except Exception as e:
         log.warning(f"Pipeline failure notify failed seq={seq}: {e}")
 
