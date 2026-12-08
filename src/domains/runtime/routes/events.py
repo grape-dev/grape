@@ -250,6 +250,8 @@ def _audit_admin_action(repo_key: str, target_seq: int, action: str, user: dict,
 # 代发台账命中记录，再复用既有重派逻辑。任何未授权的调用仍按原 409 拒绝，且
 # 错误体携带可点击的自助入口标识，便于前端引导有权限的 owner 处理。
 _SELF_LOOP_REASONS = ("self_loop", "self_loop_path_b", "outbound_ledger_hit")
+# 内容源留痕（台账命中）：证明该内容由平台代发，与操作者无关，重派必须永久拦下。
+_CONTENT_SKIP_REASONS = ("outbound_ledger_hit",)
 # 单源拼装 IN 列表（避免 SQL 与常量各写一份字面量漂移）
 _SELF_LOOP_REASONS_SQL = "(" + ",".join("?" for _ in _SELF_LOOP_REASONS) + ")"
 _SELF_SERVICE_ACTION = "clear_self_loop_redispatch"
@@ -345,14 +347,67 @@ def _self_loop_replay_bypass(evt: dict) -> dict:
     }
 
 
+def _self_loop_path_b_verdict(evt: dict, actor: str) -> bool | None:
+    """路径 B：user-token 仓里操作者与仓库主机账号同源且该 Issue 有在跑任务。
+
+    返回 None 表示判据此刻不可用（配置级别解析或主机账号查询失败）。
+    """
+    evt_type = evt.get("event_type", "") or ""
+    repo_key = evt.get("repo_key", "") or ""
+    try:
+        from src.kernel.token_resolver import TokenResolver, create_action_handler
+        from src.domains.mgmt.public import create_provider_from_repo_key
+        provider = create_provider_from_repo_key(repo_key)
+        config_result = TokenResolver(provider).resolve_config_level(repo_key)
+        config_result.issue_id = evt.get("issue_id", "") or ""
+        handler = create_action_handler(config_result)
+        if handler is None:
+            return False
+        return bool(handler.is_self_loop_actor(actor, evt_type, config_result))
+    except Exception as e:  # noqa: BLE001
+        log.warning(f"[self-loop] path B verdict failed: {e}")
+        return None
+
+
+def _self_loop_actor_verdict(evt: dict, actor: str) -> str | None:
+    """按首派消费者同一判据判定本条事件是否自家回声。
+
+    判据与 run_pipeline 的自循环检测同源：路径 A 为操作者命中 bot 用户名表，
+    路径 B 为 user-token 仓里操作者与仓库主机账号同源且该 Issue 有在跑任务。
+
+    返回 "" 表示非自循环；返回 reason 表示命中；返回 None 表示判据此刻不可用
+    （操作者为空、bot 名单或配置级别解析失败），调用方回退留痕判定。
+    """
+    evt_type = evt.get("event_type", "") or ""
+    repo_key = evt.get("repo_key", "") or ""
+    if not actor or not repo_key:
+        return None
+    try:
+        from src.kernel.self_loop_guard import SELF_LOOP_EVENT_TYPES
+        from src.domains.mgmt.public import get_all_bot_usernames
+        bot_usernames = get_all_bot_usernames()
+    except Exception as e:  # noqa: BLE001
+        log.warning(f"[self-loop] bot usernames resolve failed: {e}")
+        return None
+    if not isinstance(bot_usernames, (list, tuple, set, frozenset)):
+        return None
+    if evt_type in SELF_LOOP_EVENT_TYPES and actor in bot_usernames:
+        return "self_loop"
+    path_b = _self_loop_path_b_verdict(evt, actor)
+    if path_b is None:
+        return None
+    if path_b:
+        return "self_loop_path_b"
+    return ""
+
+
 def _self_loop_block_info(evt: dict) -> dict:
     """判定事件是否被自循环护栏拦截，返回可读拦截信息（与重派拦截点同口径）。
 
-    - event_skipped 留痕优先（与既有 1.0a 判定顺序一致）；
-    - 无留痕时核对代发台账命中（30 天窗口内）；
-    - 查询异常一律按「未拦截」处理（与原 allow-through 语义一致）。
+    先按本条事件的操作者现算（与首派同源）；代发台账命中留痕按内容坐标永久拦下，
+    与操作者无关；操作者类留痕只在现算判据不可用时回退。
     """
-    info = {"blocked": False, "reason": "", "source": "",
+    info = {"blocked": False, "reason": "", "source": "", "actor": "",
             "provider": "", "content_type": "", "content_id": ""}
     evt_type = evt.get("event_type", "") or ""
     if evt_type not in _LEDGER_EVENT_TYPES:
@@ -365,19 +420,38 @@ def _self_loop_block_info(evt: dict) -> dict:
         return info
     prov, ct, cid = _self_loop_event_meta(evt)
     info.update(provider=prov, content_type=ct, content_id=cid)
+    actor = ""
+    try:
+        from src.domains.runtime.pipeline.event_pipeline import resolve_actor
+        actor = resolve_actor(_self_loop_payload(evt), evt) or ""
+    except Exception as e:  # noqa: BLE001
+        log.warning(f"[self-loop] actor resolve failed: {e}")
+    info["actor"] = actor
+    verdict = _self_loop_actor_verdict(evt, actor)
+    if verdict:
+        info.update(blocked=True, reason=verdict, source="actor")
+        return info
+    # 内容源留痕（台账命中）：证明该内容由平台代发，与操作者无关，重派必须永久拦下；
+    # 操作者类留痕（self_loop / self_loop_path_b）只在现算判据不可用时兜底，
+    # 避免同 Issue 其他操作者留下的痕迹改变本条事件的判定。
+    skip_reasons = _CONTENT_SKIP_REASONS + (_SELF_LOOP_REASONS if verdict is None else ())
     try:
         from src.kernel.session_manager import db_lock
         with db_lock:
             c = _rt_db.cursor()
+            _ph = "(" + ",".join("?" for _ in skip_reasons) + ")"
             c.execute("SELECT reason FROM event_skipped WHERE repo_key=? AND issue_id=? "
-                      f"AND event_type=? AND reason IN {_SELF_LOOP_REASONS_SQL} LIMIT 1",
+                      f"AND event_type=? AND reason IN {_ph} LIMIT 1",
                       (evt.get("repo_key", "") or "", evt.get("issue_id", "") or "", evt_type,
-                       *_SELF_LOOP_REASONS))
+                       *skip_reasons))
             row = c.fetchone()
         if row:
             info.update(blocked=True, reason=row[0] or "", source="event_skipped")
             return info
-        if prov and cid:
+    except Exception as e:  # noqa: BLE001 - 与既有拦截点一致：查询异常放行
+        log.warning(f"[self-loop-clear] fallback skip check failed (allow-through): {e}")
+    if prov and cid:
+        try:
             from src.kernel.outbound_ledger import is_our_outbound, content_hash_md5
             # issue_edit 读侧要求「编号 + 正文字数指纹」双命中才拦（防误拦用户编辑同号 issue），
             # 这里与读侧同源传入同一指纹，否则仅有台账命中时永远判不出 blocked，清除也会被跳过。
@@ -389,8 +463,8 @@ def _self_loop_block_info(evt: dict) -> dict:
             if is_our_outbound(prov, evt.get("repo_key", "") or "", ct, cid,
                                content_hash=_hash):
                 info.update(blocked=True, reason="outbound_ledger_hit", source="ledger")
-    except Exception as e:  # noqa: BLE001 - 与既有拦截点一致：查询异常放行
-        log.warning(f"[self-loop-clear] block info check failed (allow-through): {e}")
+        except Exception as e:  # noqa: BLE001 - 与既有拦截点一致：查询异常放行
+            log.warning(f"[self-loop-clear] ledger check failed (allow-through): {e}")
     return info
 
 
@@ -895,7 +969,7 @@ def get_event_detail(seq: int, user: dict = Depends(get_current_user_or_api_key)
     try:
         _ss_evt = {
             "seq": row[0], "repo_key": row[1] or "", "issue_id": row[2] or "",
-            "event_type": row[3] or "", "payload": payload,
+            "event_type": row[3] or "", "actor": row[7] or "", "payload": payload,
         }
         _ss_block = _self_loop_block_info(_ss_evt)
         result["self_loop_blocked"] = bool(_ss_block.get("blocked"))
@@ -2270,21 +2344,19 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
                 "takeover_id": _tko_sess.get("id") or "",
             })
 
-    # 1.0a）Issue #453 修复点 3：自循环被拦事件禁止重派（S7）——重派不得复活被拦事件。
-    # 双源判定：① event_skipped 留痕（self_loop / self_loop_path_b / outbound_ledger_hit，
-    # 历史被拦，**事件类型级匹配**——审查 D3 修正：只拦同类型被拦事件的重派，不因该 issue
-    # 历史上有过 bot 留痕就封禁整个 issue 的所有事件重派，事故仓每 issue 上千条留痕会误杀
-    # 正常重派。S29-G3 修正：留痕表无保留期（永久），补 outbound_ledger_hit 后该守卫不再
-    # 受台账 30 天保留期约束——路径 B 用户身份回声（bot 名单拦不住）30 天后也无法经人工
-    # 重派复活）；② 台账命中（该事件内容是我们代发的，30 天内）。任一命中 → 409 拒绝。
+    # 1.0a）自循环回声禁止经重派复活。
+    # 判定按本条事件现算，与首派同源：操作者命中 bot 名单（路径 A）或 user-token 仓里
+    # 操作者与主机账号同源且有在跑任务（路径 B）→ 拦；此外内容命中代发台账 → 拦
+    # （该内容是我们代发的，与操作者无关）。留痕只在判据此刻不可用时兜底，不因同一
+    # Issue 的历史留痕封禁同类型的正常事件。
     #
-    # Issue #4965：拦截判定本身不变；只是在拦截命中时提供 owner/维护者的受控清除分支
+    # Issue #4965：拦截命中时提供 owner/维护者的受控清除分支
     # （clear_self_loop=True + 必填 reason + 仓库 owner/维护者强校验）。被拦事件无 agent_task，
     # 重派只能走 no-task 的 run_pipeline(replay=True)，故向本次重放传一次性放行坐标打破
     # 「清除等重派成功 / 重派等清除标记」死锁（详见 _self_loop_replay_bypass）；重派成功后
     # 再由 _run_redispatch 调 _finalize_self_loop_clear 清除标记并写审计（失败路径不删标记，
     # 无需补偿，避免「已清除未重派」半完成态）。
-    # 未携带清除意图的调用仍按原行为 409 拒绝，并在错误体携带自助入口标识。
+    # 未携带清除意图的调用仍 409 拒绝，并在错误体携带自助入口标识。
     _blk = _self_loop_block_info(evt)
     # 仅在「确实被拦截 + owner/维护者校验通过 + 原因非空」时才授予一次性放行；
     # 未拦截事件即使携带 clear_self_loop 也不放行（否则普通仓库成员可借清除参数
@@ -2307,7 +2379,10 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
                 })
             _clear_authorized = True
         else:
-            _msg = ("事件曾被自循环检测拦截（" + (_blk.get("reason") or "") + "），重派需管理台人工处置"
+            _msg = (("事件操作者为平台账号（" + (_blk.get("reason") or "") + "），重派会复活自循环"
+                     "；仓库 owner/维护者可填原因受控清除后重派")
+                    if _blk.get("source") == "actor" else
+                    "事件曾被自循环检测拦截（" + (_blk.get("reason") or "") + "），重派需管理台人工处置"
                     if _blk.get("source") == "event_skipped" else
                     "事件内容为系统代发（台账命中），重派会复活自循环，已拒绝")
             raise HTTPException(status_code=409, detail={
