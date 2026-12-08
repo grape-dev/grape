@@ -38,6 +38,7 @@
           "mode": "emit",
           "next": "org_aggregate",
           "handoff": "a2a",
+          "wait_for_dispatch": true,
           "skip": [],
           "enabled": true,
           "auto_advance": true,

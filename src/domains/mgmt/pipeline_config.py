@@ -892,6 +892,9 @@ ORG_SCENE_NODES = [
         "mode": "emit",
         "next": "org_aggregate",
         "handoff": "a2a",
+        # 组织需求下派：建完批次后必须等所有 target 终态，聚合（qa）才真正出发。
+        # 该字段是用户自建需求下派场景与普通场景的区分标记（语义判定不写死 id）。
+        "wait_for_dispatch": True,
         "skip": [],
         "enabled": True,
         "auto_advance": True,
