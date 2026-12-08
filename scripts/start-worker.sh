@@ -7,6 +7,39 @@ if [ -z "${GRAPE_WORKER_DIR:-}" ] && [ -f "$SCRIPT_DIR/../quickstart.py" ]; then
   WORKER_DIR="$(dirname "$SCRIPT_DIR")"
 fi
 PYTHON="${GRAPE_PYTHON:-$WORKER_DIR/.venv/bin/python}"
+# runtime.env 位置三口径（写侧事实键 → 脚本位置派生 → 共享家目录）：
+# ① GRAPE_WORKER_CONFIG_DIR：安装器注入的专有事实键（安装/自动升级路径；
+#   不复用仓内已有别语义消费者的 GRAPE_CONFIG_DIR）。
+# ② 脚本位置派生：本脚本在 <install>/start-worker.sh，干净会话手工启动无
+#   事实键——<install>/etc/runtime.env 存在即用（自定义 --dir 实例）。
+# ③ 共享家目录：默认目录/裸跑形态。与 start-worker.ps1 同口径。
+if [ -n "${GRAPE_WORKER_CONFIG_DIR:-}" ]; then
+  ENV_FILE="$GRAPE_WORKER_CONFIG_DIR/runtime.env"
+elif [ -f "$SCRIPT_DIR/etc/runtime.env" ]; then
+  ENV_FILE="$SCRIPT_DIR/etc/runtime.env"
+else
+  ENV_FILE="$HOME/.grape/runtime.env"
+fi
+if [ -f "$ENV_FILE" ]; then
+  set -a; . "$ENV_FILE"; set +a
+fi
+# Issue #4758：任务/设备只注入 GRAPE_AUTH_FILE（tk_ 凭据文件）时，启动阶段归一导出
+# GRAPE_SESSION_TOKEN，使 grape CLI 与技能 Prerequisites 的 ${GRAPE_SESSION_TOKEN:+ok}
+# 口径一致。显式 token 优先；文件不可读/为空 → 明确报错并非零退出。不回显 token。
+if [ -z "${GRAPE_SESSION_TOKEN:-}" ] && [ -n "${GRAPE_AUTH_FILE:-}" ]; then
+  if [ ! -f "$GRAPE_AUTH_FILE" ]; then
+    echo "[start-worker] ERROR: GRAPE_AUTH_FILE is not readable: $GRAPE_AUTH_FILE (export GRAPE_SESSION_TOKEN or fix the credential file)" >&2
+    exit 1
+  fi
+  _grape_auth_tok="$(cat "$GRAPE_AUTH_FILE" 2>/dev/null | tr -d '[:space:]')"
+  if [ -z "$_grape_auth_tok" ]; then
+    echo "[start-worker] ERROR: GRAPE_AUTH_FILE is empty: $GRAPE_AUTH_FILE (export GRAPE_SESSION_TOKEN or fix the credential file)" >&2
+    exit 1
+  fi
+  export GRAPE_SESSION_TOKEN="$_grape_auth_tok"
+  unset _grape_auth_tok
+fi
+
 MAX_RESTARTS=10
 RESTART_WINDOW=3600
 RESTART_DELAY=5
@@ -52,22 +85,7 @@ unset PYTHONPATH
 unset PYTHONHOME
 # .venv/bin 前置：agent shell 里的 `grape` 命中安装期生成的净化包装入口（#4479）。
 export PATH="$WORKER_DIR/.venv/bin:$HOME/.local/bin:$HOME/.local/npm-global/bin:$HOME/.local/share/pnpm:${GRAPE_GO_BIN_DIR:-/usr/local/go/bin}:$PATH"
-# runtime.env 位置三口径（写侧事实键 → 脚本位置派生 → 共享家目录）：
-# ① GRAPE_WORKER_CONFIG_DIR：安装器注入的专有事实键（安装/自动升级路径；
-#   不复用仓内已有别语义消费者的 GRAPE_CONFIG_DIR）。
-# ② 脚本位置派生：本脚本在 <install>/start-worker.sh，干净会话手工启动无
-#   事实键——<install>/etc/runtime.env 存在即用（自定义 --dir 实例）。
-# ③ 共享家目录：默认目录/裸跑形态。与 start-worker.ps1 同口径。
-if [ -n "${GRAPE_WORKER_CONFIG_DIR:-}" ]; then
-  ENV_FILE="$GRAPE_WORKER_CONFIG_DIR/runtime.env"
-elif [ -f "$SCRIPT_DIR/etc/runtime.env" ]; then
-  ENV_FILE="$SCRIPT_DIR/etc/runtime.env"
-else
-  ENV_FILE="$HOME/.grape/runtime.env"
-fi
-if [ -f "$ENV_FILE" ]; then
-  set -a; . "$ENV_FILE"; set +a
-fi
+# Issue #4758：凭据归一已在 daemon 分支前完成，runtime.env 亦已加载（见脚本头部）。
 unset JWT_SECRET
 if [ -d "${PWSH_HOME:-/opt/pwsh}" ]; then
   export PATH="$PATH:${PWSH_HOME:-/opt/pwsh}"

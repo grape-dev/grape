@@ -4720,6 +4720,13 @@ async def _execute_task_impl(client, task, engine_name: str = ""):
         _sanitize_task_env(env)
     except Exception as e:
         log.warning(f"task {tid} python env sanitize skipped: {e}")
+    # Issue #4758：任务 env 仅带 GRAPE_AUTH_FILE 时归一导出 GRAPE_SESSION_TOKEN。
+    # 显式 token 优先；文件异常只留痕不判死任务（worker 启动脚本侧才严格非零退出）。
+    try:
+        from src.domains.runtime.engine.session_token_env import normalize_session_token_env as _norm_token
+        _norm_token(env, source=f"task {tid} env")
+    except Exception as e:
+        log.warning(f"task {tid} session token normalize skipped: {e}")
     try:
         await _refresh_session_token_before_execution(client, tid, task, env)
     except Exception as _tk_pf_err:

@@ -39,6 +39,11 @@ from ..engine.child_process_ownership import (
     release_popen,
     spawn_popen,
 )
+from ..engine.session_token_env import (
+    AUTH_SHIM_GLOB,
+    ensure_auth_file_shell_shim,
+    normalize_session_token_env,
+)
 
 _bwrap_fail_notified = False
 _SESSION_AUTH_FILE_GLOB = ".grape-sess-*.tok"
@@ -153,12 +158,22 @@ def _cleanup_session_auth_file(cwd: str, auth_file: "str | None",
             pass
         except OSError as _exc:
             log.warning("cleanup: failed to remove task file %s: %s", _path, _exc)
+        # Issue #4758：shim 与凭据文件同 stem（<auth>.sh），随本任务文件一并收口。
+        if _path.endswith(".tok"):
+            _shim = _path[:-4] + ".sh"
+            try:
+                os.unlink(_shim)
+            except FileNotFoundError:
+                pass
+            except OSError as _exc:
+                log.warning("cleanup: failed to remove auth shim %s: %s", _shim, _exc)
     if not cwd or not os.path.isdir(cwd):
         return
     import glob as _glob
     cutoff = (task_started_at if task_started_at is not None else time.time()) \
         - _SESSION_AUTH_FILE_STALE_SECONDS
     for _stale in _glob.glob(os.path.join(cwd, _SESSION_AUTH_FILE_GLOB)) + \
+            _glob.glob(os.path.join(cwd, AUTH_SHIM_GLOB)) + \
             _glob.glob(os.path.join(cwd, ENV_FILE_GLOB)):
         try:
             if os.path.getmtime(_stale) < cutoff:
@@ -1945,6 +1960,8 @@ def _stream_acp(prompt, cwd, session_id, event_type, backend,
                 _task_env_items.setdefault(_k, _v)
         except Exception as _sfe:
             log.warning(f"{label}session tmpdir fact items failed: {_sfe}")
+    # Issue #4758：仅注入 GRAPE_AUTH_FILE 时归一导出 GRAPE_SESSION_TOKEN（显式 token 优先）。
+    normalize_session_token_env(env, source=f"{label}task env")
     from src.domains.runtime.engine.cli_env_guard import sanitize_engine_env
     sanitize_engine_env(env)
     _apply_runtime_env_contract(env, event_type=event_type, account=account,
@@ -1992,7 +2009,8 @@ def _stream_acp(prompt, cwd, session_id, event_type, backend,
                         backend_name=(getattr(backend, "name", "") or ""))
     _check_auth_env_contract(env, file_channel=_auth_file_channel, label=label,
                              backend_name=(getattr(backend, "name", "") or ""))
-
+    if _auth_file:
+        ensure_auth_file_shell_shim(env, cwd)
     try:
         from src.kernel.config import replace_skill_dir_placeholders
         prompt = replace_skill_dir_placeholders(prompt)
@@ -3135,6 +3153,8 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
                 _task_env_items.setdefault(_k, _v)
         except Exception as _sfe:
             log.warning(f"{label}session tmpdir fact items failed: {_sfe}")
+    # Issue #4758：仅注入 GRAPE_AUTH_FILE 时归一导出 GRAPE_SESSION_TOKEN（显式 token 优先）。
+    normalize_session_token_env(env, source=f"{label}task env")
     # Issue #7320：临时目录事件按引擎归属。
     env.setdefault("GRAPE_ENGINE_NAME", getattr(backend, "name", "") or "")
     from src.domains.runtime.engine.cli_env_guard import sanitize_engine_env
@@ -3173,6 +3193,8 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
                                       f"{type(_mtime_err).__name__}: {_mtime_err}")
     except Exception as _pe:
         log.warning(f"{label}prepare_env failed: {_pe}")
+    if _auth_file:
+        ensure_auth_file_shell_shim(env, cwd)
 
     # Issue #6851：prepare_env 之后才记录，清单才包含它落盘的
     # GRAPE_AUTH_FILE / GRAPE_TASK_ENV_FILE 等最终注入键。

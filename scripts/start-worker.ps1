@@ -104,6 +104,25 @@ try {
     $script:WorkerInstanceLock.Flush()
 } catch {}
 
+# Issue #4758：只注入 GRAPE_AUTH_FILE 时，启动阶段归一导出 GRAPE_SESSION_TOKEN，
+# 使 grape CLI 与技能 Prerequisites 口径一致。显式 token 优先；文件不可读/为空 →
+# 明确报错并非零退出。不回显 token。
+if (-not $env:GRAPE_SESSION_TOKEN -and $env:GRAPE_AUTH_FILE) {
+    $authFile = $env:GRAPE_AUTH_FILE
+    if (-not (Test-Path -LiteralPath $authFile -PathType Leaf)) {
+        [Console]::Error.WriteLine("[start-worker] ERROR: GRAPE_AUTH_FILE is not readable: $authFile (export GRAPE_SESSION_TOKEN or fix the credential file)")
+        exit 1
+    }
+    $authToken = (Get-Content -LiteralPath $authFile -Raw -ErrorAction SilentlyContinue)
+    if ($null -ne $authToken) { $authToken = $authToken.Trim() }
+    if (-not $authToken) {
+        [Console]::Error.WriteLine("[start-worker] ERROR: GRAPE_AUTH_FILE is empty: $authFile (export GRAPE_SESSION_TOKEN or fix the credential file)")
+        exit 1
+    }
+    $env:GRAPE_SESSION_TOKEN = $authToken
+    Remove-Variable authToken -ErrorAction SilentlyContinue
+}
+
 # ===== daemon 模式（默认）=====
 if (-not $NoDaemon) {
     # 子进程 stdout/stderr 落盘：Python logging 只覆盖 main() 之后的阶段；__main__ 早退

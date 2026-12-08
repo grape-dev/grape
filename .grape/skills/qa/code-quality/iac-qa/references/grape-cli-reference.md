@@ -24,7 +24,7 @@ grape --version      # 确认版本（≥0.3.4）
 |----|------|
 | `$GRAPE_SESSION_TOKEN` | 服务端注入，任务级临时 token（`tk_` 前缀），`grape` 自动读取，不需手动 export |
 | `$GRAPE_SERVER_URL` | 服务端注入，指向 API 地址 |
-| Token 优先级 | `--token` > `GRAPE_SESSION_TOKEN` > `GRAPE_API_TOKEN` > config.json |
+| Token 优先级 | `--token` > 显式 `GRAPE_SESSION_TOKEN`（tk_；worker 启动可由 `GRAPE_AUTH_FILE` 归一导出）> `GRAPE_AUTH_FILE`（CLI 兼容文件回退）> `GRAPE_API_TOKEN`（grape_）> config.json |
 | base_url 优先级 | `--base-url` > `GRAPE_BASE_URL` > `GRAPE_SERVER_URL` > config.json > `http://localhost:8000` |
 
 ---

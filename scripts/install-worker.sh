@@ -2627,6 +2627,26 @@ MAX_RESTARTS=10
 RESTART_WINDOW=3600
 RESTART_DELAY=5
 
+# Issue #4758：只注入 GRAPE_AUTH_FILE 时，启动阶段归一导出 GRAPE_SESSION_TOKEN，
+# 使 grape CLI 与技能 Prerequisites 口径一致。显式 token 优先；文件不可读/为空 → 明确
+# 报错并非零退出。不回显 token。
+if [ -f "$ENV_FILE" ]; then
+  set -a; . "$ENV_FILE"; set +a
+fi
+if [ -z "\${GRAPE_SESSION_TOKEN:-}" ] && [ -n "\${GRAPE_AUTH_FILE:-}" ]; then
+  if [ ! -r "\$GRAPE_AUTH_FILE" ]; then
+    echo "[start-worker] ERROR: GRAPE_AUTH_FILE is not readable: \$GRAPE_AUTH_FILE (export GRAPE_SESSION_TOKEN or fix the credential file)" >&2
+    exit 1
+  fi
+  _grape_auth_tok="\$(cat "\$GRAPE_AUTH_FILE" 2>/dev/null | tr -d '[:space:]')"
+  if [ -z "\$_grape_auth_tok" ]; then
+    echo "[start-worker] ERROR: GRAPE_AUTH_FILE is empty: \$GRAPE_AUTH_FILE (export GRAPE_SESSION_TOKEN or fix the credential file)" >&2
+    exit 1
+  fi
+  export GRAPE_SESSION_TOKEN="\$_grape_auth_tok"
+  unset _grape_auth_tok
+fi
+
 if [ "\$1" != "--no-daemon" ]; then
   echo \$\$ > "$INSTALL_DIR/data/worker.pid"
   RESTART_COUNT=0
