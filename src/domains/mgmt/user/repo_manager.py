@@ -3136,6 +3136,8 @@ def vcs_user_permission_status(provider: str, token: str, owner: str, repo: str,
 # 「库里有令牌」不等于「机器人仍有仓库权限」。托管/修复托管/存量修复统一走
 # 本校验；401/403/404 或权限不足判失效，由调用方清理并回落邀请流程。
 _BOT_WRITE_ROLES = ("admin", "maintain", "push")
+# <undecided: 数值 40 为临时工程占位（GitLab access_level 数字枚举未在官方 API
+# 文档明示，存厂商文档缺口）；定案证据缺口见 docs/issue-5472/pending-values.md>
 _BOT_WRITE_ACCESS_LEVEL = 40
 
 

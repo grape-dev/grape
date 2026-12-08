@@ -40,9 +40,11 @@ _DEGRADE_DEFAULT = 3
 _DEGRADE_ENV = "BINDING_UNCLAIMED_DEGRADE_THRESHOLD"
 
 # 周期巡检收敛窗口（同 scene+agent 的 unbound 告警窗口内只完整输出一次）。
-_SWEEP_ALERT_WINDOW = 300
-_SWEEP_ALERT_TTL = 3600
-_SWEEP_MAX_KEYS = 512
+# 三个数值均为临时工程占位（非 measured），env 可覆盖；定案证据缺口见
+# docs/issue-5469/pending-values.md。
+_SWEEP_ALERT_WINDOW_ENV = "BINDING_SWEEP_ALERT_WINDOW"
+_SWEEP_ALERT_TTL_ENV = "BINDING_SWEEP_ALERT_TTL"
+_SWEEP_MAX_KEYS_ENV = "BINDING_SWEEP_MAX_KEYS"
 _sweep_state: dict = {}
 _sweep_lock = threading.Lock()
 _sweep_last_at = 0.0
@@ -73,6 +75,24 @@ def fast_fail_seconds() -> int:
 def degrade_threshold() -> int:
     """同场景连续 unclaimed 自动降级阈值（次），默认 3、限制 1..100。"""
     return _int_env(_DEGRADE_ENV, _DEGRADE_DEFAULT, 1, 100)
+
+
+# <undecided: 需要巡检告警频次、(repo, scene, agent) 组合规模分布与告警
+# 重复率测量定案；当前默认值均为临时工程占位，见
+# docs/issue-5469/pending-values.md>
+def sweep_alert_window() -> int:
+    """unbound 告警收敛窗口（秒），默认 300、限制 60..3600。"""
+    return _int_env(_SWEEP_ALERT_WINDOW_ENV, 300, 60, 3600)
+
+
+def sweep_alert_ttl() -> int:
+    """巡检状态留存 TTL（秒），默认 3600、限制 600..86400。"""
+    return _int_env(_SWEEP_ALERT_TTL_ENV, 3600, 600, 86400)
+
+
+def sweep_max_keys() -> int:
+    """巡检状态字典键上限，默认 512、限制 32..8192。"""
+    return _int_env(_SWEEP_MAX_KEYS_ENV, 512, 32, 8192)
 
 
 def classify_binding(declared_count: int, resolved_count: int) -> str:
@@ -174,10 +194,10 @@ def unbound_fast_fail_reason(state: dict, repo_key: str = "") -> str:
 
 def _prune_sweep_state(now: float) -> None:
     stale = [k for k, v in _sweep_state.items()
-             if now - float(v.get("last_emit") or 0) > _SWEEP_ALERT_TTL]
+             if now - float(v.get("last_emit") or 0) > sweep_alert_ttl()]
     for k in stale:
         _sweep_state.pop(k, None)
-    if len(_sweep_state) <= _SWEEP_MAX_KEYS:
+    if len(_sweep_state) <= sweep_max_keys():
         return
     overflow = sorted(_sweep_state.items(), key=lambda kv: float(kv[1].get("last_emit") or 0))
     for k, _v in overflow[:len(overflow) // 2]:
@@ -198,7 +218,7 @@ def alert_binding_unbound(repo_key: str, scene_id: str, agent_type: str,
             _sweep_state[key] = st
         st["count"] = int(st.get("count") or 0) + 1
         total = int(st["count"])
-        emitted = now - float(st.get("last_emit") or 0) >= _SWEEP_ALERT_WINDOW
+        emitted = now - float(st.get("last_emit") or 0) >= sweep_alert_window()
         if emitted:
             suppressed = int(st.get("suppressed") or 0)
             window_count = total - int(st.get("last_emit_count") or 0)
