@@ -166,6 +166,12 @@ jobs:
         run: python -m pytest tests/api/test_issue_1011_integration.py -v
       - name: Frontend source-assertion tests (issue #473)
         run: node tests/js/test_issue_473_range_filter.js
+      - name: Shell HTML script tag balance guard (PR #3405 QA follow-up)
+        # PR #3405: orphan </script> in shell/index.html serialized JS as page
+        # text and silently killed i18n auto-init; no existing gate parsed HTML.
+        env:
+          GITCODE_API_TOKEN: test_token
+        run: python -m pytest tests/api/test_shell_html_script_balance.py -v
       - name: Org pipeline page source-assertion tests (org detail split)
         run: node tests/js/test_org_pipeline_page.js
       - name: IM adapter tests (issue #1613)

@@ -27,6 +27,10 @@ echo "=== Running all contract checks ==="
 # Issue #4338：浏览器基线一致性 + 前端产物语法门禁（?. / ?? / ??= / ||= / &&=）。
 # 产物未构建时只检查配置并 SKIP 产物扫描；CI / 部署构建后带 --require-artifacts。
 "$PY" scripts/check_frontend_syntax_target.py || exit 1
+# PR #3405 QA 缺口收口：入仓 shell HTML 的 <script> 开/闭标签平衡静态守卫。
+# 修复前 dev 上孤儿 </script>（open 44/close 46）把 JS 正文序列化成页面文本，
+# i18n 内联脚本永不执行——bundle/cache/i18n 三棘轮只锁版本号与指纹，探不出标签失衡。
+"$PY" -m pytest -q tests/api/test_shell_html_script_balance.py || exit 1
 "$PY" scripts/check-health-contract.py || exit 1
 "$PY" scripts/check-secrets.py || exit 1
 # Issue #536：危险 DDL 卡点——db_setup.py 新增 DROP/RENAME/MODIFY COLUMN 必须收口
