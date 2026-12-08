@@ -2503,8 +2503,7 @@ def _audit_task_custom_fields(task_id: str, requested, credential_id: int) -> di
     `requested` 为 None 时审计当前来源下全部已配置字段（仅用于服务端失败诊断，
     不对外暴露字段全集）。
     """
-    with db_lock:
-        c = db.cursor()
+    with _dbreg.read_cursor_for("runtime") as c:
         row = c.execute(
             "SELECT repo_key, issue_id, agent_type, env_extra FROM agent_tasks WHERE id=?",
             (task_id,)).fetchone()
