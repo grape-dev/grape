@@ -7022,6 +7022,44 @@ def github_token_scopes(token: str):
     return _impl(token)
 
 
+def workflow_token_scopes(provider: str, token: str):
+    """Issue #6174：探测某平台 token 的 scope 集合（None = 未登记探测器/未知）。
+
+    推送预检（runtime 域）经本端口取 scope，调用点只传 provider、不判断平台名。
+    """
+    from src.domains.mgmt.user.repo_manager import (
+        probe_workflow_token_scopes as _impl,
+    )
+
+    return _impl(provider, token)
+
+
+def repo_requires_workflow_write(repo_key: str) -> bool:
+    """Issue #6174：仓库级 workflow 需求开关（rc 数据行，默认 False）。"""
+    from src.domains.mgmt.user.repo_manager import (
+        repo_requires_workflow_write as _impl,
+    )
+
+    return _impl(repo_key)
+
+
+def workflow_probe_token(repo_key: str) -> str:
+    """Issue #6174：取推送链路实际令牌用于 scope 探测（空串=未知/无凭据）。"""
+    from src.domains.mgmt.user.repo_manager import workflow_probe_token as _impl
+
+    return _impl(repo_key)
+
+
+def workflows_capability_for_credential(repo_key: str, provider: str,
+                                        credential_source: str = "") -> dict:
+    """Issue #6174：按本次换发凭据档位读 workflow 写能力（三态，不换 token）。"""
+    from src.domains.mgmt.user.repo_manager import (
+        workflows_capability_for_credential as _impl,
+    )
+
+    return _impl(repo_key, provider, credential_source)
+
+
 def resolve_skill_dispatch(skill_name: str, skill_id: int = 0, repo_key: str = "",
                            user_id: "str | int" = "", scene_id: str = "",
                            node_tag: str = "", agent_type: str = "",

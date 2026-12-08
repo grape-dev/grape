@@ -5,6 +5,12 @@ import json, urllib.request, urllib.error, urllib.parse, os, shutil, tempfile
 import requests as _requests
 
 from src.kernel.config import log
+# Issue #6174：workflow 能力位键与「按需开关」的 rc cred_type 由 kernel 单一真源提供，
+# 避免能力键名在 mgmt/routes/kernel 三处各写一份而漂移（同源口径）。
+from src.kernel.credential_errors import (
+    WORKFLOW_CAPABILITY_KEY,
+    WORKFLOW_REQUIREMENT_CRED_TYPE,
+)
 
 # GitCode API 端点迁移：api.gitcode.com 上 /user/repos 和 /repos/... 已全部 404，
 # 仓库相关 API 改走 gitcode.com（证书正常，不需要 verify=False）。
@@ -2337,13 +2343,49 @@ def workflows_write_from_scopes(scopes: "str | None") -> "bool | None":
     return None if parsed is None else ("workflow" in parsed)
 
 
-# Platforms whose token verification returns X-OAuth-Scopes (GitHub only today).
-_WORKFLOWS_SCOPE_PLATFORMS = frozenset({"github"})
+# Issue #6174：探测器注册表——能力绑定集中一处，调用点零平台分支。
+# 键 = provider，值 = 本模块内实现函数名（按函数名间接取，导入顺序无关）。
+# 是否「该平台门禁 workflow 写」不在这里登记：那由平台卡 workflows_write 决定
+# （见 workflows_probe_supported），两件事分开，避免平台名成为判定维度。
+_WORKFLOW_SCOPE_PROBES: dict[str, str] = {
+    "github": "get_github_token_scopes",
+}
 
 
 def workflows_probe_supported(provider: str) -> bool:
-    """Whether a platform can be probed for workflow capability via its scope header."""
-    return str(provider or "").strip().lower() in _WORKFLOWS_SCOPE_PLATFORMS
+    """卡驱动：该平台按凭据 scope 门禁 workflow 写、且登记了 scope 枚举实现 → 才探测。
+
+    Issue #6174：判定只读平台卡 ``workflows_write``（``platform_gates_workflow_write``），
+    并与探测器注册表取交集；不再维护平台名集合（R-vcs-S5）。GitCode/Gitee 卡声明
+    ``workflows_write=True``（无 workflow scope 概念）→ 恒 False，避免 #4301 实测的
+    89 仓误报阻断；未知/未注册平台同样 False（不误报）。
+    """
+    p = str(provider or "").strip().lower()
+    if not p or not _WORKFLOW_SCOPE_PROBES.get(p):
+        return False
+    try:
+        from src.domains.runtime.public import platform_gates_workflow_write
+        return bool(platform_gates_workflow_write(p))
+    except Exception as e:  # noqa: BLE001 - 取卡通道故障按「不门禁」处理（不误报）
+        log.debug(f"workflows_probe_supported: gate read failed {p}: {e}")
+        return False
+
+
+def probe_workflow_token_scopes(provider: str, token: str) -> "set[str] | None":
+    """按注册表探测 token 的 OAuth scope 集合（None = 未登记平台/探测失败/未知）。
+
+    Issue #6174：把推送预检里对 ``get_github_token_scopes`` 的直接依赖收敛到这里，
+    调用方只传 provider，不判断平台名（零平台分支）。
+    """
+    name = _WORKFLOW_SCOPE_PROBES.get(str(provider or "").strip().lower(), "")
+    fn = globals().get(name) if name else None
+    if fn is None or not token:
+        return None
+    try:
+        return fn(token)
+    except Exception as e:  # noqa: BLE001 - 探测失败=未知，调用方按未知态处理
+        log.warning(f"probe_workflow_token_scopes failed provider={provider}: {e}")
+        return None
 
 
 # Blocker wording per credential level: same failure, different remedy.
@@ -2484,6 +2526,113 @@ def push_workflows_capability(repo_key: str) -> dict:
     if user_id in ("", "0"):
         return {"capability": None, "source": ""}
     return {"capability": None, "source": "pat"}
+
+
+def repo_requires_workflow_write(repo_key: str) -> bool:
+    """Issue #6174：仓库级「本仓任务需要推送 workflow 文件」开关（默认 False）。
+
+    值存 rc 表 ``cred_type=WORKFLOW_REQUIREMENT_CRED_TYPE``（数据行，零 DDL），
+    与 ``workflows_write`` 能力位同门径：读侧不猜、只认显式 ``true``；未配置/读失败
+    → False（默认关闭，最小权限；未声明任务的换券行为与既有实现完全一致）。
+    """
+    if not repo_key:
+        return False
+    try:
+        from src.domains.insight.public import repo_credential_value as _rcv
+        raw = str(_rcv(repo_key, WORKFLOW_REQUIREMENT_CRED_TYPE) or "").strip().lower()
+    except Exception:  # noqa: BLE001 - 读取故障按默认关处理，不放宽也不误阻断
+        return False
+    return raw == "true"
+
+
+def set_repo_requires_workflow_write(repo_key: str, required: "bool | None") -> bool:
+    """写仓库级 workflow 需求开关；``None`` = 清除（恢复默认 false）。返回是否写入成功。
+
+    仅接受显式取值：``True`` → 'true'，``False``/``None`` → 删除该行（等价默认关闭，
+    避免留下「配了 false」的噪音行）。写失败只记日志、返回 False，不向上抛。
+    """
+    if not repo_key:
+        return False
+    try:
+        from datetime import datetime, timezone
+        from src.domains.insight.public import (
+            delete_repo_credential_value as _rc_del,
+            upsert_repo_credential_value as _rc_upsert,
+        )
+    except Exception as e:  # noqa: BLE001
+        log.warning(f"set_repo_requires_workflow_write: port unavailable: {e}")
+        return False
+    try:
+        if required is None or required is False:
+            _rc_del(repo_key, WORKFLOW_REQUIREMENT_CRED_TYPE)
+        else:
+            _rc_upsert(repo_key, WORKFLOW_REQUIREMENT_CRED_TYPE, "true",
+                       datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"))
+        return True
+    except Exception as e:  # noqa: BLE001
+        log.warning(f"set_repo_requires_workflow_write failed {repo_key}: {e}")
+        return False
+
+
+# 换券端点传入的「实际推送凭据档位」→ 能力位读取口径。
+# 档位值来自 routes/repos._repo_platform_token 的 source（bot / owner_user /
+# session_user / criteria_user / 空）。三种用户档都读「用户凭据级」能力位，
+# 因为最终推向远端的都是那一枚用户令牌。
+_USER_CREDENTIAL_SOURCES = ("owner_user", "session_user")
+
+
+def workflows_capability_for_credential(repo_key: str, provider: str,
+                                        credential_source: str = "") -> dict:
+    """Issue #6174：按本次换发的凭据档位读 workflow 写能力（三态，廉价、不换 token）。
+
+    与 ``push_workflows_capability`` 的区别：后者重新解析执行令牌（可能触发续期/网络），
+    适合 Spec 阶段；本函数只读已落库的能力位（rc 表 / meta / 凭据配置），适合每次
+    换券的高频路径。返回 ``{"capability": True|False|None, "source": <档位>}``；
+    None = 未知（未探测/未声明），调用方按「声明必需时 fail-closed」处理。
+    """
+    source = str(credential_source or "").strip()
+    p = str(provider or "").strip().lower()
+    if not repo_key:
+        return {"capability": None, "source": source,
+                "capability_key": WORKFLOW_CAPABILITY_KEY}
+    if source == "bot":
+        # 仓库级 Bot 优先于平台级 Bot：rc 位未声明时回落到平台级 meta 位。
+        cap = _repo_bot_workflows_write(repo_key)
+        if cap is None and p:
+            cap = _global_bot_workflows_write(p)
+        return {"capability": cap, "source": "bot" if cap is not None else "repo_bot",
+                "capability_key": WORKFLOW_CAPABILITY_KEY}
+    if source in _USER_CREDENTIAL_SOURCES or source == "pat":
+        user_id = ""
+        try:
+            from src.kernel.ports import tokens as _tokens
+            user_id = str(_tokens.get_host_user_id(repo_key) or "")
+        except Exception:  # noqa: BLE001 - 取不到归属者按未知处理
+            user_id = ""
+        if user_id in ("", "0") or not p:
+            return {"capability": None, "source": source or "pat",
+                    "capability_key": WORKFLOW_CAPABILITY_KEY}
+        return {"capability": credential_workflows_write(user_id, p),
+                "source": "pat",
+                "capability_key": WORKFLOW_CAPABILITY_KEY}
+    # criteria_user（用户 PAT 通道）/ 空档 / 其他：无已落库能力位可读 → 未知
+    return {"capability": None, "source": source or "unknown",
+            "capability_key": WORKFLOW_CAPABILITY_KEY}
+
+
+def workflow_probe_token(repo_key: str) -> str:
+    """Issue #6174：取推送链路实际令牌，供 scope 探测（失败/无凭据 → 空串，不阻断）。
+
+    与 ``push_workflows_capability`` 同源（都走 ``resolve_exec_token``），
+    因此「探测的是哪一枚令牌」恒等于「真正会推送的令牌」，不会漂移。
+    """
+    try:
+        from src.kernel.token_resolver import resolve_exec_token
+        res = resolve_exec_token(repo_key or "")
+        return str(getattr(res, "token", "") or "")
+    except Exception as e:  # noqa: BLE001 - 探测令牌取不到=未知，调用方按未知处理
+        log.debug(f"workflow_probe_token failed {repo_key}: {e}")
+        return ""
 
 
 def workflows_capability_blocker(user_id, provider: str,
