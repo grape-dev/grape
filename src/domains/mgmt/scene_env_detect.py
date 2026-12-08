@@ -30,6 +30,9 @@ _PLATFORM_EXACT = {
     "ORG_ISSUE_NUMBER", "DISPATCH_ID", "REPO_KEY", "REPO_IDENTITY_SOURCE",
     "GRAPE_ISSUE_ID", "GRAPE_ORG_ID", "ORG_ID", "CODEOWNERS", "ACCOUNT",
     "ISSUE_NUMBER", "PR_NUMBER", "AGENT_NAME", "BOT_USERNAME",
+    # 去前缀写法：技能文档里的 `$WORK_BRANCH` 是 `GRAPE_WORK_BRANCH` 的解析结果，
+    # 同样由服务端注入，不能当成用户要填的分支名。
+    "WORK_BRANCH", "ISSUE_ID", "SCENE_ID",
 }
 
 _NAME_RE = re.compile(r"^[A-Z][A-Z0-9_]*$")
@@ -147,7 +150,7 @@ def _chat(prompt: str, stats: dict | None = None) -> str:
 
 
 # 缓存版本：召回正则 / PROMPT 口径变化时必须递增，否则旧结果不会失效
-_CACHE_VERSION = 30
+_CACHE_VERSION = 32
 # 并发上限：场景节点常见 4–5 个；实测 3 并发墙钟≈最慢单次（2.1s），再高只放大网关限流
 _MAX_WORKERS = 4
 # 响应里回传的 skipped 明细上限（完整清单仍可用于排障日志）
@@ -240,6 +243,8 @@ def _judge(text: str, cands: dict[str, str], *, skill_label: str = "", stats: di
         for item in d.get("required") or d.get("keep") or []:
             name = str((item or {}).get("name") or "").strip()
             if not name or name in seen or not _NAME_RE.match(name):
+                continue
+            if name not in cands:   # 模型可能凭空补变量（如 TASK_ID/BUILD_ENV），一律丢弃
                 continue
             seen.add(name)
             fill = str(item.get("fill") or "").strip()[:_FILL_MAX] or (_FILL_HINTS.get(name) or (None, f"{name} 的值"))[1]
@@ -490,6 +495,13 @@ def _skill_result(skill_id: int, agent: str, stats: dict | None = None, lang: st
             k: v for k, v in cands.items()
             if (k in _cred_names and _key_in_contract(content, k)) or not _is_platform(k)
         }
+        # 同一份文档里出现 `VAR=` 定义（mktemp、case 探测、固定 URL 拼接）时，
+        # 该名字是脚本内部值：不送模型，避免被「必须由用户提供」式表格带偏。
+        # 凭据类即使另有 `VAR=` 示例也保留（文档常附带配置样例）。
+        _assigned = {m.group(1) for m in _ASSIGN_RE.finditer(content)}
+        judge_cands = {k: v for k, v in judge_cands.items()
+                       if k not in _assigned or ("{{" + k + "}}") in content
+                       or (k in _cred_names and _key_in_contract(content, k))}
         if judge_cands:
             _bump(stats, "contract_hits")
         judged = _judge(content, judge_cands, skill_label=name, stats=stats, lang=lang)
