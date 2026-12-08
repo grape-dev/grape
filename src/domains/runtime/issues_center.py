@@ -2881,8 +2881,17 @@ def _fire_notify_coro(coro) -> None:
         except Exception as e:
             log.warning(f"[im-notify] notify dispatch to main loop failed: {e}")
             return
-    log.warning("[im-notify] no main event loop available, drop this notification "
-                 "(asyncio.run would poison the shared aiohttp session's loop binding)")
+    # 兜底 v6（第 4 轮审查整改）：当前线程 asyncio.run 同步跑完（恢复 #4295 的
+    # 「同步上下文也完成投递」语义——线程安全的 DB 载荷照常送达）。
+    # 共享 aiohttp session 的生产载荷在此路径会抛 attached-to-different-loop——
+    # 该异常发生在本兜底自建的一次性 loop 上，不污染主 session 绑定；捕获记日志。
+    # 生产侧这类协程的可靠投递已由 outbox 同步入队路径承接（maybe_notify /
+    # _notify_terminal_failure），此处兜底仅为非 session 载荷保留。
+    try:
+        asyncio.run(coro)
+    except Exception as _re:
+        log.warning(f"[im-notify] sync-loop fallback notify failed (payload may bind "
+                    f"a shared aiohttp session to the main loop): {_re}")
 
 
 def _issue_status_by_tag(repo_key: str, issue_id: str) -> str:
