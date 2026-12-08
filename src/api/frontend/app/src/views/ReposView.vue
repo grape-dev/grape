@@ -933,14 +933,15 @@ function hostAndSelect(r, event) {
     G.window._grapeConfirm(
       {
         title: t('repos.host.confirm_title'),
-        message: t('repos.host.confirm'),
+        // Issue #4232：确认框正文必须带目标仓库全名，避免多卡片浏览时点错
+        message: t('repos.host.confirm', { repo: fullName }),
         confirmText: t('repos.host.confirm_btn'),
         onConfirm: doHost,
       },
       event
     )
   } else {
-    G.app.showConfirm(t('repos.host.confirm'), doHost, { confirmText: t('repos.host.confirm_btn') })
+    G.app.showConfirm(t('repos.host.confirm', { repo: fullName }), doHost, { confirmText: t('repos.host.confirm_btn') })
   }
 }
 

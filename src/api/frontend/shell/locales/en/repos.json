@@ -99,7 +99,7 @@
   },
   "host": {
     "confirm_title": "Add Hosting",
-    "confirm": "Add this repository to the hosting list?",
+    "confirm": "Add repository {{repo}} to the hosting list?",
     "confirm_btn": "Confirm",
     "permission_denied": "No permission to host this repository: use the repository owner's credentials, or grant the bot admin permission and retry",
     "repo_not_found": "Repository {{repo}} does not exist on the code hosting platform or you have no access; check repository ownership and authorization",

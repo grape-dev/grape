@@ -27,6 +27,7 @@
   "pwd_modal": {
     "title": "Set Admin Password",
     "desc": "You are using the default password. For security, please change it immediately. Old sessions will be invalidated after change.",
+    "desc_forced": "The server detected that the admin still uses the initial/default password. You must change it before using admin features (this dialog cannot be skipped).",
     "old_password": "Current password",
     "new_password": "New password (min 8 chars)",
     "confirm_password": "Confirm new password",
