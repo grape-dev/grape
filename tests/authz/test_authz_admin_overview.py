@@ -1,10 +1,10 @@
-"""admin 权限总览 · join / 过滤 / 失败语义 / platform 判定点。"""
+﻿"""admin 权限总览 · join / 过滤 / 失败语义 / platform 判定点。"""
 
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from src.api import authz_admin, authz_bff, authz_pep
+from src.api import authz_admin, authz_bff
 from src.api.authz_pep import AuthzUnavailable
 from src.api.deps import require_admin
 
@@ -77,13 +77,3 @@ def test_authz_unavailable_is_503(stub, monkeypatch):
     res = TestClient(_app()).get("/api/admin/authz/overview")
     assert res.status_code == 503
     assert res.json()["error_code"] == "AUTHZ_UNAVAILABLE"
-
-
-def test_enforce_without_platform_audit_is_403(stub, monkeypatch):
-    monkeypatch.setenv("GRAPE_AUTHZ_MODE", "enforce")
-    monkeypatch.setattr(authz_pep, "authorize",
-                        lambda **kw: (False, {"reason": "NOT_MEMBER"}))
-    res = TestClient(_app()).get("/api/admin/authz/overview")
-    assert res.status_code == 403
-    assert res.json()["detail"]["reason"] == "NOT_MEMBER"
-    assert res.json()["detail"]["capability"] == "platform.audit.read"

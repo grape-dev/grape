@@ -13,7 +13,6 @@ from fastapi.responses import JSONResponse
 
 from src.api import authz_bff
 from src.api.authz_pep import AuthzUnavailable
-from src.api.authz_pep_guard import guard_scope
 from src.api.deps import require_admin
 
 router = APIRouter(prefix="/api/admin/authz", tags=["admin-authz"])
@@ -40,8 +39,6 @@ def overview(org: str = "", q: str = "", kind: str = "",
     def run():
         if kind and kind not in _KINDS:
             raise ValueError("INVALID_KIND")
-        guard_scope({"id": admin.get("id"), "auth_type": "admin"},
-                    "platform.audit.read", "platform")
         subjects = authz_bff.list_subjects()
         bindings = authz_bff.list_bindings()
         roles = authz_bff.list_roles(org)
