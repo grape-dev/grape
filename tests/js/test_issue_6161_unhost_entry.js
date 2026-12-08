@@ -44,11 +44,13 @@ function check(name, fn) {
 
 check('已托管卡片渲染「解除托管」按钮（danger 样式 + unhostRepo 接线）', function () {
   assert.ok(
-    /<button\s+v-if="r\.is_hosted"\s+class="project-card-btn project-card-btn-danger"[\s\S]{0,120}@click\.stop="unhostRepo\(r, \$event\)"[\s\S]{0,80}t\('repos\.managed\.unhost_btn'\)/.test(
+    /<button\s+v-if="r\.is_hosted"\s+class="project-card-btn project-card-btn-danger"[\s\S]{0,260}@click\.stop="unhostRepo\(r, \$event\)"[\s\S]{0,80}t\('repos\.managed\.unhost_btn'\)/.test(
       VIEW
     ),
     '已托管卡片应有 danger「解除托管」按钮并接线 unhostRepo(r, $event)'
   );
+  assert.ok(/unhostingRepo === repoIdentity\(r\)/.test(VIEW),
+    '解除托管按钮应在在途请求期间禁用（unhostingRepo 守卫）');
 });
 
 check('解除托管复用 /repos/remove，带 repo_key/provider 做同名仓隔离', function () {

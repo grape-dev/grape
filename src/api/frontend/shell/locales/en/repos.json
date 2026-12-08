@@ -108,7 +108,7 @@
     "upstream_error": "Hosting service temporarily unavailable ({{msg}}), please retry later; if the webhook was created but hosting is unfinished, use 'Repair Hosting' to self-heal"
   },
   "unhost": {
-    "confirm": "Are you sure you want to unhost {{name}}?\n\nThis will remove the repository's webhook and code-platform authorization on Grape (no more event pushes), and delete all related data on Grape (Issues Center cards, tasks and pipeline/event records, sessions, Agent configs, repo skills, project knowledge baseline, scene bindings, workspace files). This cannot be undone.\n\nPlease proceed with caution if you need to keep historical data.",
+    "confirm": "Are you sure you want to unhost {{name}}?\n\nThis will remove the webhook created for this repository during hosting and clean the repository-level credentials on Grape (this does not affect your platform account authorization). It will also delete all related data on Grape (Issues Center cards, tasks and pipeline/event records, sessions, Agent configs, repo skills, project knowledge baseline, scene bindings, workspace files). This cannot be undone.\n\nPlease proceed with caution if you need to keep historical data.",
     "confirm_title": "Unhost Repository",
     "confirm_btn": "Unhost",
     "done": "Unhosted successfully",

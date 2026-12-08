@@ -250,6 +250,7 @@
                       v-if="r.is_hosted"
                       class="project-card-btn project-card-btn-danger"
                       :title="t('repos.managed.unhost_btn')"
+                      :disabled="unhostingRepo === repoIdentity(r)"
                       @click.stop="unhostRepo(r, $event)"
                     >
                       {{ t('repos.managed.unhost_btn') }}
@@ -474,6 +475,7 @@ const onlyHosted = ref(false)
 const platformFilter = ref('')
 const refreshing = ref(false)
 const repairingRepo = ref('')
+const unhostingRepo = ref('')
 const wsLoaded = ref(false)
 const templatesRef = ref(null)
 const crNameRef = ref(null)
@@ -1007,7 +1009,12 @@ function unhostRepo(repoOrName, event) {
   const _r = typeof repoOrName === 'string' ? { full_name: repoOrName } : (repoOrName || {})
   const fullName = _r.full_name || ''
   const _rk = _r.repo_key || ''
+  const _id = repoIdentity(_r) || fullName
+  // 在途去重：确认后重复点击会对已删仓库再发一次 /repos/remove，得到 404 失败提示
+  if (unhostingRepo.value) return
   const doUnhost = function () {
+    if (unhostingRepo.value) return
+    unhostingRepo.value = _id
     // 同名仓跨平台隔离：一定把带前缀 repo_key 带上，否则后端只能按默认平台/候选集猜，
     // 可能把另一个平台的同名仓解绑
     G.API.post('/repos/remove', {
@@ -1016,6 +1023,7 @@ function unhostRepo(repoOrName, event) {
       provider: providerFromRepoKey(_rk),
     })
       .then(() => {
+        unhostingRepo.value = ''
         G.app.showToast(t('repos.unhost.done'))
         try {
           localStorage.removeItem('repo_member_cache')
@@ -1053,7 +1061,10 @@ function unhostRepo(repoOrName, event) {
           })
         })
       })
-      .catch((e) => G.app.showToast(t('repos.unhost.failed', { msg: e.message })))
+      .catch((e) => {
+        unhostingRepo.value = ''
+        G.app.showToast(t('repos.unhost.failed', { msg: e.message }))
+      })
   }
   if (G.window._grapeConfirm) {
     G.window._grapeConfirm(
