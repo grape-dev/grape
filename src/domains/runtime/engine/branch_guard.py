@@ -2188,10 +2188,15 @@ def _hook_main(argv: list | None = None) -> int:
                 _wf = check_workflow_scope_push(
                     repo_key, repo_dir or os.getcwd(), local_sha, remote_sha=remote_sha)
                 if not _wf.get("allowed"):
+                    # Issue #6174 复审 Required 2：判定已带稳定 error_code
+                    # （WORKFLOW_SCOPE_REQUIRED），必须原样透出到 stderr/CLI——
+                    # 固定 verification-failed 会让 Agent 无法区分「能力缺失可自助修复」
+                    # 与「普通守卫校验失败」，从而盲目重试同一推送。
                     _block(f"workflow scope blocked push {repo_key}:{pushed}: "
                            f"{_wf.get('reason')}",
                            _wf.get("message") or "workflow scope missing",
-                           code=ERR_CODE_VERIFICATION_FAILED)
+                           code=_wf.get("error_code") or _wf.get("code")
+                           or ERR_CODE_VERIFICATION_FAILED)
                     return 1
                 # Spec：未知 scope 仅 fail-open 放行不够——必须可见提示（不阻断）
                 _advise_workflow_scope_unknown(_wf, repo_key, pushed)
