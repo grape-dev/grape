@@ -102,6 +102,11 @@ def _ensure_test_db():
     # S106：文件删除已上移到 conftest 导入期（见上），此处只做建表初始化
     from src.api.db_setup import init_database
     init_database()
+    # Issue #4224：测试库代表「已初始化完成的部署」——把 admin_pwd_initial 置 0，
+    # 否则默认口令态会让所有 admin 接口 403 PASSWORD_CHANGE_REQUIRED，非本议题用例全红。
+    # 受限态用例（tests/test_issue_4224_admin_pwd_initial_scope.py）自己显式置 1 并还原。
+    from src.domains.mgmt.user.db import set_meta_value as _set_meta
+    _set_meta("admin_pwd_initial", "0")  # set_meta_value 内部自带 db_lock
     yield
 
 
