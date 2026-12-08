@@ -102,6 +102,8 @@
     "scene_hint": "不选则由智能推荐自动识别",
     "scene_none": "不指定（由智能推荐自动识别）",
     "scene_vod_auto": "智能推荐",
+    "scene_not_ready_suffix": "（未就绪）",
+    "scene_not_ready_hint": "该场景依赖技能尚未交付，暂不可选；请改用普通流水线建单",
     "assignee_hint": "创建人 = 当前登录账号，自动设置",
     "creator_label": "创建人：",
     "subtask_mode_label": "多需求模式",

@@ -54,6 +54,9 @@ _REPO_KEY_TABLES = (
     "devops_agent_session",
     "repo_im_group_binding",
     "pipeline_instances",
+    # Issue #5472：仓库级 bot/webhook 凭据行（实际删除经 insight public 原语，
+    # 见下方 _repos.purge_repo_credentials；此处登记保证清单/审计口径完整）。
+    "grape_t_repo_credentials",
 )
 
 
@@ -129,6 +132,18 @@ def cascade_cleanup_repo_data(repo_key: str, owner: str, repo: str,
         _audit(repo_key, trigger, operator_id,
                {"error": str(e), "runtime_committed": True, "segment": "mgmt"})
         raise RepoCleanupError(f"cascade cleanup failed at mgmt segment: {e}") from e
+    # Issue #5472：仓库级凭据（bot/webhook）必须随解除托管清空，否则再次托管会
+    # 复用已失效令牌并跳过邀请 → 必然 403。凭据表归 insight，经 mgmt public 原语
+    # 删除（跨库拓扑可生效），与本段统计合并。
+    try:
+        _cred_stats = _repos.purge_repo_credentials(keys, dry_run=bool(dry_run))
+    except Exception as e:
+        log.warning(f"Cascade cleanup credential segment failed {repo_key}: {e}")
+        _audit(repo_key, trigger, operator_id,
+               {"error": str(e), "segment": "credentials"})
+        raise RepoCleanupError(f"cascade cleanup failed at credential segment: {e}") from e
+    _rt_stats = dict(_rt_stats)
+    _mg_stats = {**_mg_stats, **_cred_stats}
     stats["tables"] = sum(_rt_stats.values()) + sum(_mg_stats.values())
     stats["by_table"] = {**_rt_stats, **_mg_stats}
 

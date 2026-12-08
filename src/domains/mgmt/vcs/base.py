@@ -59,6 +59,15 @@ class TokenCapability(ABC):
         """
         return {}
 
+    def revoke_token(self, token: str) -> bool:
+        """尽力撤销该 PAT（Issue #5472：解除托管/失效清理时撤销机器人令牌）。
+
+        默认 False（平台不提供第三方代撤销能力）；有能力撤销自身 PAT 的平台
+        （如 GitLab `DELETE /personal_access_tokens/self`）覆盖。调用方按 best-effort
+        处理，撤销失败由凭据行删除 + 审计兜底。
+        """
+        return False
+
     @abstractmethod
     def token_storage_field(self) -> str:
         """仓库级 bot token 存储列名。"""

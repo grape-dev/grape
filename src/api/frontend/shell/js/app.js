@@ -668,10 +668,8 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
     // 唯一新增：如果过滤后一条都不剩（仓库 org_id 指向别的账号组织 / 已被置空），
     // 才回落到全量清单，避免「明明有仓库却是空列表」。
     // 与基线（weekly-13）一致：只按组织作用域过滤，不做「为空就回落全量」的兜底。
-    if (window.__orgsList && window.__orgsList.length) {
-      var _ctx = _orgContext();
-      repos = (repos || []).filter(function(r) { return _repoInOrgScope(r, _ctx); });
-    }
+    // 统一走 _scopedRepoList（组织清单未就绪时内部 fail-open）。
+    repos = _scopedRepoList(repos);
     var current = currentRepo();
     var orgRepos = [];
     var normal = [];
@@ -801,11 +799,7 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
     if (!wrap) return;
     // 与列表同作用域：来源标签只呈现当前组织作用域内真实可见的来源，
     // 否则跨组织账号会看到「有该来源标签、筛选却是 0 条」（架构守护附加观察）。
-    var pool = _sidebarReposAll;
-    if (window.__orgsList && window.__orgsList.length) {
-      var _ctx = _orgContext();
-      pool = (pool || []).filter(function(r) { return _repoInOrgScope(r, _ctx); });
-    }
+    var pool = _scopedRepoList(_sidebarReposAll);
     var present = _providersOfRepoList(pool);
     if (!present.length) { wrap.hidden = true; wrap.innerHTML = ''; return; }
     var order = (window.__REPO_PLATFORMS__ || [])
@@ -877,6 +871,9 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
     if (!label) return;
     var cur = null;
     try { cur = currentRepo(); } catch (_) {}
+    // Issue #5483：触发器文案也必须受组织作用域约束。作用域外的当前仓库不得再以
+    // currentRepo 文案或 selectedIndex 兜底留在标签上（否则出现「列表空、标签仍有值」）。
+    if (cur && !_repoInScope(cur)) cur = null;
     var want = cur ? String(cur.repoKey || cur.fullName || '') : '';
     var wantBare = cur ? stripRepoPrefix(String(cur.fullName || cur.repoKey || '')) : '';
     var text = '';
@@ -897,7 +894,9 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
       }
     }
     if (!text && cur && (cur.fullName || cur.repoKey)) text = String(cur.fullName || cur.repoKey);
-    if (!text && sel && sel.selectedIndex >= 0 && sel.options[sel.selectedIndex]) {
+    // 仅在作用域内有有效当前仓库时才允许 selectedIndex 兜底；否则保持占位文案，
+    // 避免下拉重建后把「新增仓库托管」等非仓库项误当成当前仓库名。
+    if (!text && cur && sel && sel.selectedIndex >= 0 && sel.options[sel.selectedIndex]) {
       var selOpt = sel.options[sel.selectedIndex];
       if (String(selOpt.value == null ? '' : selOpt.value) !== '') text = String(selOpt.textContent || '');
     }
@@ -1064,7 +1063,14 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
     const ctx = _appPathCtx();
     if (!ctx) return Promise.resolve(false);
     const cur = currentRepo();
-    if (cur && window.GrapeDeepLink.sameRepo(cur.fullName, ctx.full)) return Promise.resolve(true);
+    if (cur && window.GrapeDeepLink.sameRepo(cur.fullName, ctx.full)) {
+      // Issue #5483：深链仓库与 session 快照同名但组织未对齐时（旧会话 current_org_id
+      // 指向 0 仓库组织），先按仓库归属对齐组织，避免 nav 作用域判定把合法深链清掉。
+      if (cur.orgId) {
+        try { localStorage.setItem('current_org_id', String(cur.orgId)); } catch (e) {}
+      }
+      return Promise.resolve(true);
+    }
 
     function pick(list) {
       // 同名仓可能多平台并存：先收齐命中项，再按「已存在的平台 > gitcode > 列表首个」
@@ -1143,6 +1149,14 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
   }
 
   function _bootRestore() {
+    // Issue #5483：刷新/深链路由前必须先拿到组织清单，否则 _repoInScope 只能
+    // fail-open（组织未就绪不做过滤），sessionStorage 里上一组织的 currentRepo
+    // 会在 nav → tasks/autopilot 渲染时被当成合法上下文继续发仓库级请求。
+    _fetchOrgs().then(function () { _bootRestoreInner(); })
+      .catch(function () { _bootRestoreInner(); });
+  }
+
+  function _bootRestoreInner() {
     var _ctx0 = _appPathCtx();
     // D109 收口（2026-11-14 复核）：关系为空时不得复用任何残留仓库入口（URL 深链 /
     // sessionStorage currentRepo）——否则「清空全部 PAT 且无 OAuth」的用户刷新首页仍
@@ -1698,6 +1712,111 @@ function loadEngineMeta() {
     return oid === String(ctx.id);
   }
 
+  // Issue #5483：组织作用域的唯一入口。批量走 _scopedRepoList，单条谓词 _repoInScope
+  // 内部复用同一批量入口（_scopedRepoList([r])），避免两套作用域判定漂移。
+  // ctx 可选：switchOrg 已明确目标组织（团队/个人）时直接传入，避免再走
+  // _ensureOrgContext 读取尚未落地的 current_org_id。不传则取当前组织上下文。
+  function _scopedRepoList(list, ctx) {
+    if (!Array.isArray(list)) return [];
+    if (!window.__orgsList || !window.__orgsList.length) return list.slice(); // 清单未就绪：fail-open
+    ctx = ctx || _orgContext();
+    return list.filter(function(r) { return _repoInOrgScope(r, ctx); });
+  }
+
+  function _repoInScope(r) {
+    if (!r) return false;
+    // 复用批量唯一入口：单条即「过滤后仍保留」。
+    return _scopedRepoList([r]).length === 1;
+  }
+
+  // 当前组织（团队）是否已无可作用域仓库：用于区分「自动补仓」与「组织空态」。
+  // 清单未加载 / 传入列表为空（未知）时返回 false，交给其它分支处理。
+  function _orgScopeEmpty(list) {
+    if (!window.__orgsList || !window.__orgsList.length) return false;
+    var all = (list === undefined) ? _sidebarReposAll : list;
+    if (!all || !all.length) return false;
+    return _scopedRepoList(all).length === 0;
+  }
+
+  // 团队组织上下文下按仓库归属反向对齐顶栏组织。返回是否发生切换，调用方据此重绘下拉。
+  // 复用 _orgMetaById 缓存，避免每次两次 list.find；缓存未命中再回落清单查找。
+  function _syncOrgFromRepo(repoOrgId) {
+    var oid = String(repoOrgId || '');
+    if (!oid) return false;
+    var list = window.__orgsList || [];
+    var metaById = window._orgMetaById || {};
+    var _meta = function(id) {
+      return metaById[id] || list.find(function(o) { return String(o.id) === id; }) || null;
+    };
+    var curId = String(localStorage.getItem('current_org_id') || '');
+    var curMeta = _meta(curId);
+    var repoMeta = _meta(oid);
+    if (!curMeta) return false;
+    // 当前已是个人空间：保留现行为（个人空间可见全部可访问仓库，不被仓库归属改写）。
+    if (curMeta.is_personal) return false;
+    if (!repoMeta) return false;
+    if (String(repoMeta.id) === curId) return false;
+    // 个人空间本就可见全部可访问仓库：团队组织显式选中个人归属仓库时切到个人空间，
+    // 避免随后被作用域判定清掉、被静默替换成团队默认仓。
+    localStorage.setItem('current_org_id', oid);
+    return true;
+  }
+
+  // 空态占位统一 builder：组织空态（_renderOrgEmptyWorkspace）与仓库维度空态
+  // （nav 的 _noRepoPlaceholder）骨架/内联样式同源，避免两份漂移。
+  // I18N.t 未命中返回 key 本身，故不再拼不可达的 `|| '中文兜底'` 链。
+  function _repoEmptyPlaceholderHtml(opts) {
+    var o = opts || {};
+    var title = o.title || I18N.t('organizations.switch_org.no_repos');
+    var hint = o.hint || '';
+    return '<div style="display:flex;flex-direction:column;align-items:center;justify-content:center;height:100%;gap:16px;padding:40px">' +
+      '<div style="font-size:48px">📦</div>' +
+      '<div style="font-size:16px;font-weight:600;color:var(--t1)">' + title + '</div>' +
+      (hint ? '<div style="font-size:13px;color:var(--t3);text-align:center;max-width:420px">' + hint + '</div>' : '') +
+      '<button onclick="app.goToRepos()" style="padding:10px 24px;border:none;border-radius:10px;background:var(--a);color:#fff;cursor:pointer;font-size:13px;font-weight:600">' +
+      I18N.t('app.repo.back_to_select') + '</button>' +
+      '</div>';
+  }
+
+  // 空态入口统一清理仓库上下文：当前仓库与视图参数都不得跨组织/跨空态残留。
+  function _clearRepoContextForEmpty() {
+    try { sessionStorage.removeItem('currentRepo'); } catch (e) {}
+    try { sessionStorage.removeItem('_bindReturnView'); } catch (e) {}
+    window._currentParam = null;
+  }
+
+  // 组织空态主体（无跨组织仓库请求、不沿用上一个仓库的场景/webhook）。
+  function _orgEmptyPlaceholderHtml() {
+    return _repoEmptyPlaceholderHtml({
+      title: I18N.t('app.repo.org_scope_empty'),
+      hint: I18N.t('app.repo.org_empty_hint')
+    });
+  }
+
+  function _renderOrgEmptyWorkspace(view) {
+    _clearRepoContextForEmpty();
+    var sidebar = $('sidebar');
+    var tb = $('tb');
+    var mv = $('mainView');
+    if (sidebar) sidebar.style.display = 'flex';
+    if (tb) tb.style.display = 'flex';
+    if (mv) {
+      mv.style.display = 'flex';
+      mv.style.position = '';
+      mv.style.inset = '';
+      mv.style.zIndex = '';
+    }
+    var pt = $('pageTitle');
+    if (pt) pt.textContent = I18N.t('app.current_project');
+    var rt = $('repoTitle');
+    if (rt) rt.textContent = '';
+    var pc = $('pageContent');
+    if (pc) pc.innerHTML = _orgEmptyPlaceholderHtml();
+    if (view) window._currentView = view;
+    _updateRepoOrgBadge();
+    _updateTbOrgName();
+  }
+
   // 创建组织弹窗的数据源预热：organizations 页 / 全局创建弹窗复用同一个请求
   // （window.__orgNsPromise），避免每次打开弹窗都等 1.5~2.5s 的 VCS 外部调用。
   function _warmOrgNamespaces() {
@@ -2126,9 +2245,12 @@ function loadEngineMeta() {
           nav(window._currentView, _currentParam);
         }
       } else {
-        // 没有已托管仓库 — 清除当前仓库选择，刷新页面显示空态
-        sessionStorage.removeItem('currentRepo');
-        sessionStorage.removeItem('_bindReturnView');  // 绑定返回标记不跨会话残留
+        // Issue #5483：目标组织 0 仓库 —— 必须收敛到组织空态，而不是沿用上一个
+        // 组织的仓库（nav 会自动补仓的根因是陈旧 _sidebarReposAll + _currentParam）。
+        // 与其它空态入口共用 _clearRepoContextForEmpty，清空当前仓库与视图参数；
+        // 再用 orgEmpty 标记让 nav 跳过补仓。
+        _clearRepoContextForEmpty();
+        _sidebarReposAll = [];
         initSidebarRepos();
         showToast(I18N.t("organizations.switch_org.no_repos"));
         // 切换组织后所有视图都重新加载（显示空态或刷新数据）
@@ -2137,7 +2259,7 @@ function loadEngineMeta() {
         } else if (window._currentView === 'organizations' || window._currentView === 'org-pipeline') {
           nav(window._currentView, orgId);
         } else if (window._currentView) {
-          nav(window._currentView, _currentParam);
+          nav(window._currentView, null, { orgEmpty: true });
         }
       }
       // 刷新右上角组织名
@@ -2174,26 +2296,16 @@ function loadEngineMeta() {
     // 切到团队组织：进入该组织的「组织仓库」工作台（/app/<owner>/<org-repo>/#dash）。
     // 注意：只认 is_org_repo=1 的组织仓库，不自动选关联的其它仓库；组织仓库尚未
     // provisioning 完成时才回落到组织详情页。
-    // 组织作用域过滤：
+    // 组织作用域过滤统一走 _scopedRepoList（不再保留第二份 _scopeRepos 判定）：
     // - 个人组织：全部托管仓库都可选（含被团队组织关联的普通仓库），只排除组织自动仓库；
     // - 团队组织：只保留本组织仓库。
-    function _scopeRepos(list, _orgId, _isPersonal) {
-      return (list || []).filter(function(r) {
-        if (_isPersonal) {
-          return !(r && (r.is_org_repo || r.isOrgRepo ||
-            (window._managedRepoFlags && r.full_name && window._managedRepoFlags[r.full_name])));
-        }
-        var oid = String((r && (r.org_id || r.orgId)) || '');
-        return oid === String(_orgId);
-      });
-    }
-
     function _enterTeamOrgWorkbench() {
       sessionStorage.removeItem('currentRepo');
       sessionStorage.removeItem('_bindReturnView');
       _updateTbOrgName();
       API.get('/repos/managed').then(function(md) {
-        var list = _scopeRepos((md && md.repos) || [], orgId, false);
+        var _teamCtx = { id: String(orgId), isPersonal: false };
+        var list = _scopedRepoList((md && md.repos) || [], _teamCtx);
         var orgRepo = list.find(function(r) { return !!r.is_org_repo; });
         if (orgRepo && orgRepo.full_name) {
           var parts = String(orgRepo.full_name).split('/');
@@ -2230,10 +2342,11 @@ function loadEngineMeta() {
       API.get('/repos/member').then(function(d) {
         var repos = (d && d.repos) || [];
         try { localStorage.setItem(REPO_CACHE_KEY, JSON.stringify({repos: repos, ts: Date.now()})); } catch(e) {}
-        var memberScoped = _scopeRepos(repos.filter(function(r) { return r.is_hosted || r.is_joined; }),
-                                        orgId, _isPersonal);
+        var _switchCtx = { id: String(orgId), isPersonal: !!_isPersonal };
+        var memberScoped = _scopedRepoList(
+          repos.filter(function(r) { return r.is_hosted || r.is_joined; }), _switchCtx);
         API.get('/repos/managed').then(function(md) {
-          var orgRepos = _scopeRepos(_orgScopedRepos(md), orgId, _isPersonal);
+          var orgRepos = _scopedRepoList(_orgScopedRepos(md), _switchCtx);
           _applyOrgRepoSelection(orgRepos.length ? orgRepos : memberScoped);
         }).catch(function() {
           _applyOrgRepoSelection(memberScoped);
@@ -2360,19 +2473,23 @@ function loadEngineMeta() {
   }
 
   function renderReposFromData(repos) {
-    const managedRepos = repos.filter(r => r.is_joined || r.is_hosted);
+    let managedRepos = repos.filter(r => r.is_joined || r.is_hosted);
     console.log("[loadRepos] repos", JSON.stringify({total: repos.length, managed: managedRepos.length}));
     initSidebarRepos();
-    const current = currentRepo();
+    // Issue #5483：当前仓库必须在当前组织作用域内，否则按「无当前仓库」处理，
+    // 由作用域内列表重新选，避免团队组织上下文沿用别组织的仓库。
+    let current = currentRepo();
+    if (current && !_repoInScope(current)) current = null;
     // 引擎兜底引导仅服务"已进入仓库上下文（有选中仓库）"的场景（dash 渲染时
     // dashboard.js 会调 app._checkEngineBanner 补位）。此处调用只覆盖"有仓库
     // 工作台"分支的进入路径；零托管仓库分支（managedRepos.length===0，落 repos
     // 项目大厅）不弹——该场景用户的第一要务是托管仓库，引擎引导属于超前打扰
     //（历史注释曾写"两个分支都需要兜底引导"，与 _checkEngineBanner 的
     // NO_REPO_VIEWS 视图守卫矛盾，已修正——守卫本来就会拦掉 repos 视图）。
-    if (managedRepos.length > 0) _checkEngineBanner();
 
     if (managedRepos.length === 0) {
+      // Issue #5483：账号整体 0 托管仓库同样是空态入口，必须清掉上一仓库/视图参数。
+      _clearRepoContextForEmpty();
       _pushHistory('repos', null);
       $('sidebar').style.display = 'none';
       $('tb').style.display = 'none';
@@ -2385,6 +2502,18 @@ function loadEngineMeta() {
       renderRepoSelection(repos);
       return;
     }
+
+    // Issue #5483：当前组织作用域内 0 仓库（但账号在其它组织有仓库）时，停在
+    // 组织空态，禁止跨组织补仓（这正是刷新/深链后「复活」上一个仓库的主因）。
+    // _scopedRepoList 内部已对「组织清单未就绪」fail-open，无需在调用方再判一次。
+    var _orgScoped = _scopedRepoList(managedRepos);
+    if (_orgScoped.length === 0) {
+      _renderOrgEmptyWorkspace(window._currentView || 'dash');
+      return;
+    }
+    // 后续工作台一律使用作用域内清单（默认仓选择不得跨组织）。
+    managedRepos = _orgScoped;
+    if (managedRepos.length > 0) _checkEngineBanner();
 
     $('sidebar').style.display = 'flex';
     $('tb').style.display = 'flex';
@@ -2484,13 +2613,16 @@ function loadEngineMeta() {
   // 缺省时按当前组织拉 /repos/managed，失败不设默认值、保留原引导路径。
   function ensureCurrentRepo(repos) {
     var cur = currentRepo();
-    if (cur && cur.fullName) return Promise.resolve(cur);
+    // Issue #5483：当前仓库在作用域内才可直接沿用；作用域外（切组织/大厅选仓/深链
+    // 落到别的组织）必须丢弃，交给作用域过滤后的列表重新选，绝不能跨组织补仓。
+    if (cur && cur.fullName && _repoInScope(cur)) return Promise.resolve(cur);
     if (Array.isArray(repos)) {
-      return Promise.resolve(_applyDefaultRepo(_pickDefaultRepo(repos)));
+      return Promise.resolve(_applyDefaultRepo(_pickDefaultRepo(_scopedRepoList(repos))));
     }
     return API.get('/repos/managed').then(function(d) {
       var list = (d && d.repos) || [];
-      return _applyDefaultRepo(_pickDefaultRepo(list));
+      if (!_sidebarReposAll || !_sidebarReposAll.length) _sidebarReposAll = list;
+      return _applyDefaultRepo(_pickDefaultRepo(_scopedRepoList(list)));
     }).catch(function(e) {
       console.warn('[ensureCurrentRepo] /repos/managed failed:', e);
       return null;
@@ -2530,6 +2662,12 @@ function loadEngineMeta() {
               window._managedRepoFlags[_cur.fullName] || _cur.isOrgRepo);
             sessionStorage.setItem('currentRepo', JSON.stringify(_cur));
           }
+        }
+        // Issue #5483：回填 orgId 后，若处于团队组织上下文且仓库归属与顶栏组织不一致，
+        // 以仓库为准反向对齐（覆盖大厅选仓 / 深链 / 旧会话快照）。个人空间保持不变。
+        var _curAlign = currentRepo();
+        if (_curAlign && _curAlign.orgId && _syncOrgFromRepo(_curAlign.orgId)) {
+          _updateTbOrgName();
         }
         _ensureOrgContext(orgs);
         if (repos.length === 0) {
@@ -2618,6 +2756,10 @@ function loadEngineMeta() {
     // 任意托管仓库（含被团队组织关联的）。仅上下文缺失时用仓库归属兜底。
     if (!localStorage.getItem('current_org_id') && _repoOrgId) {
       localStorage.setItem('current_org_id', _repoOrgId);
+    } else if (_syncOrgFromRepo(_repoOrgId)) {
+      // Issue #5483：团队组织上下文下，显式选仓以仓库归属为准反向对齐顶栏组织，
+      // 个人空间不切（_syncOrgFromRepo 内部已排除）。对齐后重绘下拉作用域。
+      initSidebarRepos();
     }
     _syncAppPath(parts[0], parts[1]);   // 路径跟随仓库，深链分享不会指错仓
     // 同步侧边栏下拉选中项（同名仓必须按带前缀的 repo_key 定位，裸名会命中另一个平台）
@@ -3236,10 +3378,27 @@ function loadEngineMeta() {
     if (view === 'knowledge' && window._currentView === 'knowledge' && typeof _knowledgeVueApp !== 'undefined' && _knowledgeVueApp) {
       return;
     }
-    const repo = currentRepo();
+    let repo = currentRepo();
+    // Issue #5483：仓库维度视图只认「作用域内的当前仓库」；作用域外一律当作无仓库，
+    // 由作用域内列表重新选或落组织空态，杜绝用旧组织仓库渲染主体/发请求。
+    // 同时清理 sessionStorage.currentRepo：tasks/autopilot 等 NO_REPO_VIEWS 的 Vue
+    // 组件直接读 app.currentRepo() 发仓库级请求，只把局部 repo 置空无法阻止它们
+    // 在刷新/深链进入 0 仓库组织后继续读上一个组织的仓库。
+    if (repo && !_repoInScope(repo)) {
+      try { sessionStorage.removeItem('currentRepo'); } catch (e) {}
+      repo = null;
+    }
     // 需求17: 未绑定平台守卫——依赖仓库的视图需检查 bindings
     var _repoDependentViews = ['dash', 'pipe', 'vod', 'issue', 'coding', 'qa', 'sre', 'chat', 'im-channel', 'skills', 'skill', 'knowledge', 'scene-market', 'scene-detail', 'scene-detail-local'];
     var _nonRepoViews = NO_REPO_VIEWS;
+    // Issue #5483：切到 0 仓库组织时 switchOrg 携带 orgEmpty 标记——早退到组织空态，
+    // 跳过 ensureCurrentRepo 的自动补仓（否则会拿其它组织的仓库复活上一个上下文）。
+    if (opts && opts.orgEmpty && _repoDependentViews.indexOf(view) >= 0) {
+      window._currentParam = param;
+      _pushHistory(view, param);
+      _renderOrgEmptyWorkspace(view);
+      return;
+    }
     if (!repo && _repoDependentViews.indexOf(view) >= 0) {
       // 检查是否未绑定
       // 判据用「用户↔仓库平台关系」（PAT 也算接入）；bindings 只有 OAuth 身份行，
@@ -3260,6 +3419,8 @@ function loadEngineMeta() {
       ensureCurrentRepo(_sidebarReposAll && _sidebarReposAll.length ? _sidebarReposAll : undefined)
         .then(function (picked) {
           if (picked && picked.fullName) { nav(view, param, opts); return; }
+          // Issue #5483：当前组织作用域内无仓库 → 组织空态，不再提示 pick_first/跳大厅。
+          if (_orgScopeEmpty()) { _renderOrgEmptyWorkspace(view); return; }
           showToast(I18N.t('app.repo.pick_first') || '请先在仓库下拉里选择一个仓库');
           loadRepos();
         });
@@ -3269,6 +3430,8 @@ function loadEngineMeta() {
       ensureCurrentRepo(_sidebarReposAll && _sidebarReposAll.length ? _sidebarReposAll : undefined)
         .then(function (picked) {
           if (picked && picked.fullName) { nav(view, param, opts); return; }
+          // Issue #5483：当前组织作用域内无仓库 → 组织空态，不再提示 pick_first/跳大厅。
+          if (_orgScopeEmpty()) { _renderOrgEmptyWorkspace(view); return; }
           showToast(I18N.t('app.repo.pick_first') || '请先在仓库下拉里选择一个仓库');
           loadRepos();
         });
@@ -3447,13 +3610,9 @@ function loadEngineMeta() {
       _updateRepoOrgBadge();
     }
 
-    // 无仓库时的统一空态引导
+    // 无仓库时的统一空态引导（与组织空态共用 builder，见 _repoEmptyPlaceholderHtml）
     function _noRepoPlaceholder() {
-      return '<div style="display:flex;flex-direction:column;align-items:center;justify-content:center;height:100%;gap:16px;padding:40px">' +
-        '<div style="font-size:48px">📦</div>' +
-        '<div style="font-size:16px;font-weight:600;color:var(--t1)">' + (I18N.t("organizations.switch_org.no_repos") || "该组织下暂无托管仓库") + '</div>' +
-        '<button onclick="app.goToRepos()" style="padding:10px 24px;border:none;border-radius:10px;background:var(--a);color:#fff;cursor:pointer;font-size:13px;font-weight:600">' + (I18N.t("app.repo.back_to_select") || "返回选择仓库") + '</button>' +
-        '</div>';
+      return _repoEmptyPlaceholderHtml({ title: I18N.t('organizations.switch_org.no_repos') });
     }
 
     if (view === 'dash') {
@@ -5717,7 +5876,7 @@ function openBetaApply() {
 
   // 注：`search` 已随旧版顶栏搜索框一起移除（全仓无调用方），不要再挂进导出表——
   // 悬空引用会让 IIFE 求值即抛 ReferenceError，window.app 永不出现（壳整页空白）。
-  return {nav, clearSidebarRepoSearch, clearRepoProviders, toggleRepoProvider, pickSidebarRepo, closeRepoPicker, toggleRepoPicker, sendBetaApplyCode, _openOrgManagement, refreshRepoLinks, syncAppPath: _syncAppPath, oauthLogin, renderOAuthButtons, openBetaApply, closeBetaApply, submitBetaApply, baSelectIdentity, baToggleOther, logout, showToast, errMsg, openHelp, closeHelp, toggleHelpFullscreen, openHelpNewTab, switchRepo, filterSidebarRepos, setRepoContext: _applyRepoState, switchOrg, goToRepos, currentRepo, showLogin, init, loadRepos, ensureCurrentRepo, _restoreNavAfterLogin, _openOrgDemandCenter, _forceSyncRepos, _renderBindingGuide, _rerenderReposView, _clearCachedReposData, _clearSensitiveModals, initSidebarRepos, _updateSidebarRepos, loadProfile, getTheme, getThemeMode, setTheme, setThemeMode, toggleGroup, toggleSidebar, showConfirm, closeConfirm, showModal, closeModal, showPrompt, _toggleOrgDropdown, _updateTbOrgName, _toggleLobbyOrgDropdown, _updateLobbyOrgName, _toggleUserMenu, _toggleLobbyUserMenu, _toggleTbUserMenu, _loadTbUserMenu, _accountGoBack, pwdLogin, _toggleLoginPwd, _blurValidateLogin, _clearLoginError, _submitValidateLogin, saveProfile, showChangePassword, doChangePassword, showSetPassword, sendSetPasswordCode, doSetPassword, showChangeEmail, sendChangeEmailCode, doChangeEmail, bindProvider, _openBindModal, deleteAccount, _daChoosePwd, _daChooseCode, sendDeleteAccountCode, doDeleteAccount, _checkOAuthCompletion, _dismissOAuthCompletion, _copyEngineCmd, _dismissEngineBanner, _gotoEnginePage, _checkEngineBanner};
+  return {nav, clearSidebarRepoSearch, clearRepoProviders, toggleRepoProvider, pickSidebarRepo, closeRepoPicker, toggleRepoPicker, sendBetaApplyCode, _openOrgManagement, refreshRepoLinks, syncAppPath: _syncAppPath, oauthLogin, renderOAuthButtons, openBetaApply, closeBetaApply, submitBetaApply, baSelectIdentity, baToggleOther, logout, showToast, errMsg, openHelp, closeHelp, toggleHelpFullscreen, openHelpNewTab, switchRepo, filterSidebarRepos, setRepoContext: _applyRepoState, switchOrg, goToRepos, currentRepo, showLogin, init, loadRepos, ensureCurrentRepo, _restoreNavAfterLogin, _openOrgDemandCenter, _forceSyncRepos, _renderBindingGuide, _rerenderReposView, _clearCachedReposData, _clearSensitiveModals, initSidebarRepos, _updateSidebarRepos, loadProfile, getTheme, getThemeMode, setTheme, setThemeMode, toggleGroup, toggleSidebar, showConfirm, closeConfirm, showModal, closeModal, showPrompt, _toggleOrgDropdown, _updateTbOrgName, _toggleLobbyOrgDropdown, _updateLobbyOrgName, _toggleUserMenu, _toggleLobbyUserMenu, _toggleTbUserMenu, _loadTbUserMenu, _accountGoBack, pwdLogin, _toggleLoginPwd, _blurValidateLogin, _clearLoginError, _submitValidateLogin, saveProfile, showChangePassword, doChangePassword, showSetPassword, sendSetPasswordCode, doSetPassword, showChangeEmail, sendChangeEmailCode, doChangeEmail, bindProvider, _openBindModal, deleteAccount, _daChoosePwd, _daChooseCode, sendDeleteAccountCode, doDeleteAccount, _checkOAuthCompletion, _dismissOAuthCompletion, _copyEngineCmd, _dismissEngineBanner, _gotoEnginePage, _checkEngineBanner, _syncRepoPickerTrigger, _renderSidebarRepoOptions, _repoInScope, _scopedRepoList, _orgContext, _orgScopeEmpty, _syncOrgFromRepo};
 })();
 
 /** 根据 repo_key 生成 VCS 平台 URL（仓库/Issue 等通用）。 */

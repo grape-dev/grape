@@ -6217,7 +6217,11 @@ def clone_auth_header(repo_key: str, token: str) -> str:
 
 
 def backfill_org_id_by_repo(mapping: dict) -> dict[str, int]:
-    """按 repo_key→org_id 映射回填本域表的空 org_id（逐仓库 UPDATE，幂等）。"""
+    """按 repo_key→org_id 映射回填本域表的空 org_id（逐仓库 UPDATE，幂等）。
+
+    Issue #5485：只写 `org_id` 归属列，不得改动类型语义列（如 scene_type）；
+    组织场景判定不依赖 org_id，回填前后建单结果必须一致。
+    """
     out: dict[str, int] = {}
     if not mapping:
         return out

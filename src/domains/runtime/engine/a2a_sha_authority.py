@@ -98,6 +98,12 @@ def extract_reference_sha(context: str) -> str:
     return matches[0].group(0)
 
 
+def _same_commit(left: str, right: str) -> bool:
+    """短/全 sha 判同一提交（Issue #5514 QA：统一委托 kernel.sha_snapshot）。"""
+    from src.kernel.sha_snapshot import same_commit
+    return same_commit(left, right)
+
+
 def reconcile_context_sha(context: str, delivery_sha: str) -> dict:
     """把 context 基准 sha 对齐到 delivery sha。
 
@@ -131,12 +137,17 @@ def build_sha_authority_payload(context: str, pr_number, repo_key: str,
                                 agent_name: str, *,
                                 context_generated_at: str = "",
                                 resolved_at: str = "",
-                                resolver=None) -> dict:
+                                resolver=None,
+                                capture_base: bool = False) -> dict:
     """构造 context/delivery 双 sha 的 payload 字段（含对齐后的 context）。
 
     仅在「带 PR 号」且「目标是 inspector（qa）或 context 已带 sha」时解析交付 sha，
     避免给所有 A2A 交办增加一次 PR 查询。解析失败不抛异常：保留历史 context 并
     写权威标注，派发继续。
+
+    Issue #5514：``capture_base=True`` 时即使目标不是 inspector、context 也无 sha，
+    也解析同一 ``pulls get`` 响应里的目标分支 base sha 并写入 ``target_base_sha``
+    快照（派发卡片必须携带目标 base）。默认 False 保持存量调用行为不变。
 
     返回：``{context, ...payload fields...}``；不适用时返回 ``{}``。
     """
@@ -150,7 +161,7 @@ def build_sha_authority_payload(context: str, pr_number, repo_key: str,
         inspector = bool(is_inspector_agent(agent_name))
     except Exception:  # noqa: BLE001 - 判定失败按非 inspector 处理，仅在带 sha 时解析
         inspector = False
-    if not (inspector or context_sha):
+    if not (inspector or context_sha or capture_base):
         return {}
 
     delivery_sha = ""
@@ -170,15 +181,18 @@ def build_sha_authority_payload(context: str, pr_number, repo_key: str,
             except Exception:  # noqa: BLE001 - 取不到常量时回落同值
                 _ATTEMPTS = 3
             resolved_info = resolve_pr_head_from_api(
-                repo_key, pr, attempts=_ATTEMPTS) or {}
+                repo_key, pr, attempts=_ATTEMPTS, with_base=capture_base) or {}
         else:
             resolved_info = resolver(repo_key, pr) or {}
         delivery_sha = str(resolved_info.get("sha") or "").strip()
         delivery_ref = str(resolved_info.get("ref") or "").strip()
+        base_sha = str(resolved_info.get("base_sha") or "").strip()
+        base_ref = str(resolved_info.get("base_ref") or "").strip()
         if not delivery_sha:
             error = str(resolved_info.get("reason") or "no_head_sha")
     except Exception as exc:  # noqa: BLE001 - PR 查询失败降级为权威标注，不阻断派发
         error = f"pr_query_failed: {exc}"
+        base_sha, base_ref = "", ""
 
     reconciled = reconcile_context_sha(text, delivery_sha)
     new_context = reconciled["context"]
@@ -198,6 +212,11 @@ def build_sha_authority_payload(context: str, pr_number, repo_key: str,
         "sha_authority": ("delivery_sha" if delivery_sha
                           else ("context_sha" if final_context_sha else "")),
     }
+    # Issue #5514：仅派发路径（capture_base=True）写目标 base 快照；默认 False
+    # 严格保持存量返回结构不变（不额外产出 target_base_sha="" / source=unresolved）。
+    if capture_base:
+        from src.kernel.sha_snapshot import snapshot_fields
+        fields.update(snapshot_fields(base_sha, base_ref, resolved_at=resolved))
     if delivery_ref:
         fields["delivery_ref"] = delivery_ref
     if original_sha:
@@ -225,7 +244,8 @@ def build_event_sha_echo(payload: dict) -> dict | None:
     if not isinstance(payload, dict):
         return None
     keys = ("context_sha", "delivery_sha", "sha_authority_note",
-            "context_sha_original", "delivery_sha_error")
+            "context_sha_original", "delivery_sha_error",
+            "target_base_sha", "base_sha_mismatch")
     if not any(str(payload.get(k) or "").strip() for k in keys):
         return None
     delivery_sha = str(payload.get("delivery_sha") or "").strip()
@@ -243,4 +263,16 @@ def build_event_sha_echo(payload: dict) -> dict | None:
         "authoritative_sha": ("delivery_sha" if delivery_sha
                               else ("context_sha" if context_sha else "")),
         "authority_note": str(payload.get("sha_authority_note") or ""),
+        # Issue #5514：目标 base sha 快照与失配标记。
+        "target_base_sha": str(payload.get("target_base_sha") or ""),
+        "target_base_ref": str(payload.get("target_base_ref") or ""),
+        "target_base_sha_source": str(payload.get("target_base_sha_source") or ""),
+        "target_base_sha_at": str(payload.get("target_base_sha_at") or ""),
+        "target_base_sha_error": str(payload.get("target_base_sha_error") or ""),
+        "base_sha_mismatch": bool(payload.get("base_sha_mismatch")),
+        "base_sha_snapshot": str(payload.get("base_sha_snapshot") or ""),
+        "base_sha_live": str(payload.get("base_sha_live") or ""),
+        "base_sha_mismatch_reason": str(payload.get("base_sha_mismatch_reason") or ""),
+        "base_sha_mismatch_at": str(payload.get("base_sha_mismatch_at") or ""),
+        "base_sha_redispatched": bool(payload.get("base_sha_redispatched")),
     }

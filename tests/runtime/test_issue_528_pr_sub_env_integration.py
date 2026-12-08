@@ -105,6 +105,9 @@ def _run_hook(actor, pr_num=257, title="feature update", resolve_pr_issue=None):
         patch("src.domains.runtime.pipeline.event_pipeline.is_plugin_mode", return_value=True),
         patch("src.domains.runtime.engine.service.get_execution_mode", return_value="remote"),
         patch("src.domains.runtime.engine.service.enqueue_task", side_effect=_fake_enqueue),
+        # Issue #5468：本用例只校验 env 注入，不依赖官方技能包是否已上传（CI/本地一致）。
+        patch("src.domains.runtime.engine.service.verify_skill_materializable",
+              return_value=(True, "", 0)),
         patch("src.domains.mgmt.user.db.get_agent_bot_token", return_value=""),
         patch("src.domains.mgmt.user.db.get_all_bot_usernames", return_value=["grape_bot"]),
     ]
@@ -146,6 +149,8 @@ class TestPRSubEnvIntegration:
             issue_num = env.get("ISSUE_NUMBER", "")
             assert issue_num == "" or issue_num.isdigit(), \
                 f"ISSUE_NUMBER 不得为非数字占位值: {issue_num!r}"
+            assert env.get("ISSUE_NUMBER_MISSING") == "1", \
+                f"无关联 Issue 应显式标注 ISSUE_NUMBER_MISSING: {env}"
             assert "GRAPE_ISSUE_ID" not in env or env["GRAPE_ISSUE_ID"] == ""
             pr_num = env.get("PR_NUMBER", "")
             assert pr_num == "257", f"PR_NUMBER 应为纯数字 PR 号 257, 实际 {pr_num!r}"
@@ -158,3 +163,5 @@ class TestPRSubEnvIntegration:
         assert linked, f"关联 Issue 场景应注入数字 ISSUE_NUMBER: {envs}"
         for env in linked:
             assert env["ISSUE_NUMBER"] == "66"
+            assert "ISSUE_NUMBER_MISSING" not in env
+            assert env.get("PR_NUMBER") == "258"

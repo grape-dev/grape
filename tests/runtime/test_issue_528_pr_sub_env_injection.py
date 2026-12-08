@@ -34,11 +34,13 @@ def _pr_sub_evt(pr_num=257, scene_id="default", issue_id=None, payload_pr_number
 
 
 class TestInjectIssuePrEnv:
-    def test_pr_sub_no_linked_issue_skips_issue_number(self):
-        """无关联 Issue 的 PR 订阅事件：ISSUE_NUMBER/GRAPE_ISSUE_ID 不注入（伪 id 非数字）"""
+    def test_pr_sub_no_linked_issue_explicitly_empty(self):
+        """无关联 Issue 的 PR 订阅事件：ISSUE_NUMBER 显式置空并标注（Issue #5468）"""
         env = {}
         _inject_issue_pr_env(env, _pr_sub_evt(), _TEST_REPO)
-        assert "ISSUE_NUMBER" not in env, f"不应注入非数字 ISSUE_NUMBER: {env.get('ISSUE_NUMBER')}"
+        assert env.get("ISSUE_NUMBER") == "", \
+            f"ISSUE_NUMBER 应显式置空: {env.get('ISSUE_NUMBER')!r}"
+        assert env.get("ISSUE_NUMBER_MISSING") == "1"
         assert "GRAPE_ISSUE_ID" not in env
 
     def test_pr_sub_injects_numeric_pr_number(self):

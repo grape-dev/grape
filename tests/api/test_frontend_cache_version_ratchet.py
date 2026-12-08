@@ -23,16 +23,16 @@ FROZEN = {
         '.min.js': '1',
         'account-view.js': '74',
         'agent-view.js': '56',
-        'all-views.css': '187',
+        'all-views.css': '189',
         'api.js': '46',
         'app.css': '12',
         'app.js': '353',
         'auth.css': '1',
         'auto-recovery.js': '2',
-        'autopilot-view.js': '82',
+        'autopilot-view.js': '83',
         'browser-check.js': '1',
         'chat-view.js': '74',
-        'dashboard-view.js': '158',        'deeplink.js': '1',
+        'dashboard-view.js': '160',        'deeplink.js': '1',
         'echarts.min.js': '1',
         'event-view.js': '81',
         'faro-web-sdk.iife.js': '1',
@@ -40,7 +40,7 @@ FROZEN = {
         'feedback-dialog.js': '50',
         'host-status.js': '1',
         'im-channel.js': '58',
-        'issues-view.js': '95',
+        'issues-view.js': '97',
         'jquery.min.js': '1',
         'knowledge-view.js': '49',
         'login-view.js': '2',
@@ -57,7 +57,7 @@ FROZEN = {
         'pwd-blocklist.js': '3',
         'qrcode.min.js': '1',
         'repo-search.js': '1',
-        'repos-view.js': '79',
+        'repos-view.js': '80',
         'runtimes-view.js': '109',
         'sandbox-view.js': '17',
         'scene-market.js': '71',
@@ -173,7 +173,7 @@ def test_register_and_forgot_agree():
 # （版本, 指纹）对与上方 FROZEN（同一次提交）。
 
 # all-views.css 与其源的（页面版本, 内容指纹）配对登记
-ALL_VIEWS = ('187', '97dcc7e8dc4b8364')  # 重算: merge dev@10dd179b4f (#6139) 后实测指纹
+ALL_VIEWS = ('189', '66833ef082437f68')  # 重算: merge dev head dd9d929afa (v1.4.8 dev-forward absorption) 后实测指纹
 # admin 三件：AdminView.vue（非 scoped，样式走 admin-view.css）+ 只被 admin chunk
 # 引用的 AdminChannels/AdminPlatforms（其 CSS 并入 admin-view.css，不进 all-views）
 ALL_VIEWS_EXCLUDED = {"AdminView.vue", "AdminChannels.vue", "AdminPlatforms.vue"}

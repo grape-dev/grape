@@ -629,6 +629,20 @@ def build_retry_url(task: Dict[str, Any]) -> str:
 EVENT_TYPE_BLOCKED = "runtime_blocked"
 EVENT_TYPE_STALLED = "runtime_stalled"
 EVENT_TYPE_RETRY = "runtime_retry"
+# Issue #5474：派发失败段处置动作留痕（自愈/人工处置）。与上面三类同属系统
+# 留痕族：不携带任务，执行归属在 payload.task_id / payload.event_seq 指向的原
+# 事件/任务上，读侧按 trace 折叠口径与失败-成功链路关联。
+EVENT_TYPE_DISPOSAL = "runtime_disposal"
+
+#: 处置动作类型（写进 payload.action_type，看板/复盘按它分类）。
+DISPOSAL_ACTION_BASELINE_REALIGN = "baseline_realign"
+DISPOSAL_ACTION_BASELINE_FAST_FORWARD = "baseline_fast_forward"
+DISPOSAL_ACTION_WORKSPACE_RESET = "workspace_reset"
+
+#: 处置触发方（自愈自动处置 vs 人工处置）。actor 区分到具体操作者/系统。
+DISPOSAL_TRIGGER_AUTO = "auto"
+DISPOSAL_TRIGGER_MANUAL = "manual"
+DISPOSAL_ACTOR_SYSTEM = "system"
 
 
 def record_observability_timeline(*, repo_key: str, issue_id: str, agent_type: str,
@@ -656,6 +670,76 @@ def record_observability_timeline(*, repo_key: str, issue_id: str, agent_type: s
     except Exception as e:  # noqa: BLE001 - 留痕失败不阻断主链路
         log.warning(f"stall_observe: timeline append failed type={event_type}: {e}")
         return 0
+
+
+def build_disposal_payload(*, action_type: str, trigger: str, actor: str,
+                           occurred_at: str = "", baseline_before: str = "",
+                           baseline_after: str = "", head_before: str = "",
+                           head_after: str = "", reason: str = "", source: str = "",
+                           task_id: str = "", event_seq: Any = None,
+                           failed_event_seq: Any = None,
+                           extra: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """构造处置轨迹的结构化 detail（Issue #5474 验收字段单一来源）。
+
+    字段：action_type / trigger(auto|manual) / actor / occurred_at / 处置前后
+    baseline 与 HEAD / reason / source / task_id / event_seq（本次/后续成功 attempt）
+    / failed_event_seq（被处置的失败 attempt）。``event_seq``/``failed_event_seq``
+    允许为空（人工处置可能只按 issue 维度记录）。
+    """
+    ts = occurred_at or datetime.now(timezone.utc).isoformat()
+    payload: Dict[str, Any] = {
+        "action_type": str(action_type or ""),
+        "trigger": str(trigger or ""),
+        "actor": str(actor or ""),
+        "occurred_at": ts,
+        "baseline": {"before": str(baseline_before or ""),
+                     "after": str(baseline_after or "")},
+        "head": {"before": str(head_before or ""), "after": str(head_after or "")},
+        "reason": str(reason or ""),
+        "source": str(source or ""),
+        "task_id": str(task_id or ""),
+        "event_seq": event_seq,
+        "failed_event_seq": failed_event_seq,
+    }
+    if extra:
+        payload.update(extra)
+    return payload
+
+
+def record_disposal_timeline(*, repo_key: str, issue_id: str = "",
+                             agent_type: str = "", action_type: str = "",
+                             trigger: str = DISPOSAL_TRIGGER_AUTO,
+                             actor: str = DISPOSAL_ACTOR_SYSTEM,
+                             occurred_at: str = "", baseline_before: str = "",
+                             baseline_after: str = "", head_before: str = "",
+                             head_after: str = "", reason: str = "",
+                             source: str = "", task_id: str = "",
+                             event_seq: Any = None, failed_event_seq: Any = None,
+                             summary: str = "", extra: Optional[Dict[str, Any]] = None,
+                             idempotency_key: str = "") -> int:
+    """写一条「处置动作」时间线留痕（best-effort，失败不阻断处置主路径）。
+
+    复用系统 trace 事件机制：event_type=``runtime_disposal``。处置动作在写入时
+    已经完成（rebase/重置/快进已落盘），故 status=completed 直接可查；它与
+    runtime_retry/stalled/blocked 同属系统留痕族（cleanup/迁移清扫排除）。
+    payload 即结构化 detail。
+    """
+    if not repo_key:
+        return 0
+    payload = build_disposal_payload(
+        action_type=action_type, trigger=trigger, actor=actor,
+        occurred_at=occurred_at, baseline_before=baseline_before,
+        baseline_after=baseline_after, head_before=head_before,
+        head_after=head_after, reason=reason, source=source, task_id=task_id,
+        event_seq=event_seq, failed_event_seq=failed_event_seq, extra=extra)
+    text = summary or (
+        f"处置动作：{action_type or '-'} · trigger={trigger or '-'} · "
+        f"actor={actor or '-'} · baseline {baseline_before or '-'}→"
+        f"{baseline_after or '-'} · HEAD {head_before or '-'}→{head_after or '-'}")
+    return record_observability_timeline(
+        repo_key=repo_key, issue_id=issue_id or "", agent_type=agent_type or "",
+        event_type=EVENT_TYPE_DISPOSAL, summary=text[:500], result=text,
+        payload=payload, idempotency_key=idempotency_key or "", status="completed")
 
 
 # ── 通知派发（会话内 / IM / 通知中心）────────────────────────────────────

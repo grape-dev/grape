@@ -376,6 +376,8 @@
     "back_to_website": "返回官网",
     "add_new": "新增仓库托管",
     "pick_first": "请先在仓库下拉里选择一个仓库",
+    "org_scope_empty": "该组织暂无仓库",
+    "org_empty_hint": "当前组织下没有可用的仓库，请切换组织或前往仓库大厅选择其它组织的仓库",
     "forbidden": "没有该仓库的访问权限，已切回仓库大厅",
     "org_repo": "组织仓库",
     "org_group": "组织",

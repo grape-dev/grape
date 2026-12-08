@@ -58,6 +58,6 @@ def test_ops_timeline_excludes_trace_event_types(tmp_path):
         f"SELECT seq FROM events WHERE {where}", tuple(SYSTEM_TRACE_EVENT_TYPES))]
     assert got == [4, 5], f"trace rows leaked: {got}"
 
-    # 留痕类型确实是清单里的三类（防止清单漂移后本用例失去意义）。
+    # 留痕类型确实是清单里的系统留痕（防止清单漂移后本用例失去意义）。
     assert SYSTEM_TRACE_EVENT_TYPES == (
-        "runtime_retry", "runtime_stalled", "runtime_blocked")
+        "runtime_retry", "runtime_stalled", "runtime_blocked", "runtime_disposal")

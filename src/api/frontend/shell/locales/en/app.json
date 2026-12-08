@@ -376,6 +376,8 @@
     "back_to_website": "Back to website",
     "add_new": "Add new repository",
     "pick_first": "Pick a repository from the dropdown first",
+    "org_scope_empty": "No repositories in this organization",
+    "org_empty_hint": "This organization has no available repositories. Switch organization or pick a repository from another organization in the lobby",
     "forbidden": "No access to this repository; back to the repository lobby",
     "org_repo": "Organization repo",
     "org_group": "Organization",

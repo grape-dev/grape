@@ -69,6 +69,17 @@ _NAME_TIER_DEFAULTS: Dict[str, str] = {
     "vod-cli": "long",
 }
 
+#: Issue #5471：外层看门狗总预算倍率——基础 task_timeout 之外允许进度感知续跑的总时长上限。
+#: 默认 2×：持续有进度的任务可在基础预算之外再跑同样长的时间，避免长 QA 被 1800s 截断；
+#: 同时保留硬上限，防止长任务无限占用槽位。
+DEFAULT_TOTAL_BUDGET_MULTIPLIER = 2.0
+#: Issue #5471：总预算相对全局基准 task_timeout 的硬顶倍率（Spec §四「max 档硬顶 4× 基准」）。
+#: 派生总预算不得超过 ``DEFAULT_TASK_TIMEOUT_SECONDS × 4 = 7200s``——否则 max 档
+#: 2×7200=14400s 会突破档位上限。显式 env/配置属运维手动覆盖，不受此派生硬顶约束。
+DEFAULT_TOTAL_BUDGET_CAP_MULTIPLIER = 4.0
+#: Issue #5471：进度轮询间隔上限（秒）——分段等待期间检查 progress_snapshot/心跳的粒度。
+DEFAULT_PROGRESS_POLL_INTERVAL_SECONDS = 30.0
+
 #: 单一来源的两个视图：skill 名命中 / 自定义 skill 未命中时的 agent_type 兜底。
 #: 用只读视图暴露，防止外部 import 后就地改写导致两张语义同时漂移（QA I-2）。
 SKILL_TIERS: Mapping[str, str] = MappingProxyType(_NAME_TIER_DEFAULTS)
@@ -87,6 +98,12 @@ _ENV_TASK_TIMEOUT = "RUNTIME_TASK_TIMEOUT"
 _ENV_HEARTBEAT_INTERVAL = "RUNTIME_HEARTBEAT_INTERVAL"
 _ENV_TIER = "RUNTIME_TIMEOUT_TIER"
 _ENV_STALE_WINDOW = "RUNTIME_STALE_WINDOW"
+#: Issue #5471：外层看门狗总预算 / 进度轮询间隔（任务级 env 最高优先）。
+#: 总预算同时接受 Spec §四 的 ``RUNTIME_TASK_TOTAL_BUDGET``（规范名）与历史短名
+#: ``RUNTIME_TOTAL_BUDGET``。任务级 env 中任一键命中即优先于进程级 env。
+_ENV_TOTAL_BUDGET_TASK = "RUNTIME_TASK_TOTAL_BUDGET"
+_ENV_TOTAL_BUDGET = "RUNTIME_TOTAL_BUDGET"
+_ENV_PROGRESS_POLL = "RUNTIME_PROGRESS_POLL_INTERVAL"
 
 #: 服务端开关：缺心跳字段是否即判无进展。默认关闭（旧 worker 兼容窗口期内不误杀）。
 HEARTBEAT_ENFORCE_AFTER_ENV = "HEARTBEAT_ENFORCE_AFTER"
@@ -148,6 +165,26 @@ def normalize_tier(name: Any) -> str:
     return t if t in TIER_MULTIPLIERS else ""
 
 
+def match_skill_tier(skill: Any) -> str:
+    """skill → SKILL_TIERS 键（精确优先，其次按 ``key-`` 前缀最长匹配）。
+
+    Issue #5471：旧实现只做精确匹配，``qa-mattpocock`` / ``coding-cli-2`` 这类
+    带后缀的场景 skill 会漏配落到 standard（1800s），长 QA 因此被外层超时截断。
+    这里做前缀归一：``qa-mattpocock`` → ``qa``，``coding-cli-2`` → ``coding-cli``。
+    匹配必须落在 ``-`` 边界上，避免 ``coder`` 误命中 ``coding``。
+    """
+    s = str(skill or "").strip().lower()
+    if not s:
+        return ""
+    if s in SKILL_TIERS:
+        return s
+    best = ""
+    for key in SKILL_TIERS:
+        if s.startswith(key + "-") and len(key) > len(best):
+            best = key
+    return best
+
+
 def resolve_tier(task: Optional[Dict[str, Any]] = None,
                  cfg: Optional[Dict[str, Any]] = None,
                  env: Optional[Dict[str, str]] = None) -> Tuple[str, str]:
@@ -173,8 +210,10 @@ def resolve_tier(task: Optional[Dict[str, Any]] = None,
         return v, "task-env"
 
     skill = str((task or {}).get("skill") or "").strip().lower()
-    if skill and skill in SKILL_TIERS:
-        return SKILL_TIERS[skill], f"skill:{skill}"
+    tier_key = match_skill_tier(skill)
+    if tier_key:
+        src = f"skill:{skill}" if tier_key == skill else f"skill-prefix:{tier_key}"
+        return SKILL_TIERS[tier_key], src
     v = normalize_tier(_lookup_section(cfg, "per_skill_tier", skill))
     if v:
         return v, f"skill-config:{skill}"
@@ -190,7 +229,7 @@ def resolve_tier(task: Optional[Dict[str, Any]] = None,
         if v:
             return v, f"repo:{repo}"
 
-    # skill 名未命中（自定义 skill 如 atomic-pr-qa / coding-mattpocock）时按
+    # skill 名未命中（自定义 skill 如 atomic-pr-qa / deploy-cli）时按
     # agent_type 兜底，避免静默落到 standard=1800（文档口径 coding=7200/其余 3600）。
     agent = str((task or {}).get("agent_type") or "").strip().lower()
     if agent and agent in AGENT_TIER_DEFAULTS:
@@ -313,6 +352,47 @@ def resolve_policy(task: Optional[Dict[str, Any]] = None,
         stale = derive_stale_window(heartbeat)
         stale_src = "derived"
 
+    # Issue #5471：外层看门狗「基础预算 + 进度感知续跑」额度。
+    # - total_budget：绝对墙钟上限（含续跑），默认 2× 基础 task_timeout，且硬顶 4× 基准；
+    # - progress_poll_interval：分段等待期间检查进度/心跳的轮询间隔。
+    # 优先级：任务级 env（规范名/历史短名）> 进程 env（同两键）> 配置 total_budget > 派生。
+    total_budget = None
+    total_budget_src = ""
+    for _key in (_ENV_TOTAL_BUDGET_TASK, _ENV_TOTAL_BUDGET):
+        total_budget = _positive_float(tenv.get(_key))
+        if total_budget is not None:
+            total_budget_src = "task-env"
+            break
+    if total_budget is None:
+        for _key in (_ENV_TOTAL_BUDGET_TASK, _ENV_TOTAL_BUDGET):
+            total_budget = _positive_float(proc_env.get(_key))
+            if total_budget is not None:
+                total_budget_src = "env"
+                break
+    if total_budget is None:
+        total_budget = _positive_float(cfg.get("total_budget"))
+        if total_budget is not None:
+            total_budget_src = "config"
+    if total_budget is None:
+        # Spec §四：max 档硬顶 4× 基准，派生总预算不得突破该上限。
+        total_budget_cap = DEFAULT_TASK_TIMEOUT_SECONDS * DEFAULT_TOTAL_BUDGET_CAP_MULTIPLIER
+        total_budget = min(float(task_timeout) * DEFAULT_TOTAL_BUDGET_MULTIPLIER,
+                           total_budget_cap)
+        total_budget_src = "derived"
+    # 总预算不得低于基础预算（显式配置过小时回退到基础值，避免配置把长任务瞬间判死）。
+    if total_budget < float(task_timeout):
+        total_budget = float(task_timeout)
+        total_budget_src = "clamped"
+
+    poll = _positive_float(tenv.get(_ENV_PROGRESS_POLL))
+    if poll is None:
+        poll = _positive_float(proc_env.get(_ENV_PROGRESS_POLL))
+    if poll is None:
+        # 至少覆盖两个心跳周期，且不超过 30s；极小窗口（测试缩放）按窗口/10 收缩。
+        poll = min(DEFAULT_PROGRESS_POLL_INTERVAL_SECONDS,
+                   max(0.01, float(silent) / 10.0),
+                   max(0.01, float(task_timeout) / 10.0))
+
     return {
         "tier": tier,
         "tier_source": tier_src,
@@ -323,6 +403,9 @@ def resolve_policy(task: Optional[Dict[str, Any]] = None,
         "heartbeat_interval": float(heartbeat),
         "stale_window": float(stale),
         "stale_window_source": stale_src,
+        "total_budget": float(total_budget),
+        "total_budget_source": total_budget_src,
+        "progress_poll_interval": float(poll),
     }
 
 
@@ -433,6 +516,64 @@ def silence_verdict(*, silent_elapsed: float, silent_window: float,
     }
 
 
+def decide_timeout_action(*, elapsed: float, task_timeout: float,
+                          total_budget: float, silent_elapsed: float,
+                          silent_window: float, progress_active: bool) -> Dict[str, Any]:
+    """Issue #5471：外层看门狗到期决策（纯函数）。
+
+    输入：任务已运行时长、基础预算、总预算、距上次进度/心跳的静默时长、静默窗口、
+    当前是否有持续进度（progress_snapshot/心跳新鲜）。
+
+    规则（与 #3634/#5165 口径一致）：
+    1. 先看总预算：``elapsed >= total_budget`` → 必然判超时（硬上限，防无限占用槽位）；
+    2. 有持续进度 → 继续等待（不 kill），即便已超过基础 task_timeout；
+    3. 无进度且静默已达 ``silent_window`` → 静默超时（真静默 600s 即判死）；
+    4. 无进度但尚未静默满窗 → 短续期继续观察；
+    5. 已过基础预算且无新进度 → 预算耗尽超时（不再无限等静默）。
+
+    说明：内置档位的 silent_window 均小于 task_timeout，规则 3 先命中，故规则 5
+    的 ``no_progress_after_budget`` 仅在显式把 ``AGENT_SILENT_WINDOW`` 调到大于
+    ``task_timeout``（或配置更长静默窗）时可达——属显式手动调参下的合法分支。
+    """
+    try:
+        elapsed_v = float(elapsed)
+    except (TypeError, ValueError):
+        elapsed_v = 0.0
+    try:
+        budget_v = float(total_budget)
+    except (TypeError, ValueError):
+        budget_v = 0.0
+    try:
+        base_v = float(task_timeout)
+    except (TypeError, ValueError):
+        base_v = 0.0
+    try:
+        silent_v = float(silent_elapsed)
+    except (TypeError, ValueError):
+        silent_v = 0.0
+    try:
+        window_v = float(silent_window)
+    except (TypeError, ValueError):
+        window_v = DEFAULT_SILENT_WINDOW_SECONDS
+
+    if budget_v > 0 and elapsed_v >= budget_v:
+        return {"action": "timeout", "reason": "timeout_budget_exhausted",
+                "progress_active": bool(progress_active),
+                "elapsed": elapsed_v, "total_budget": budget_v}
+    if progress_active:
+        return {"action": "continue", "reason": "progress",
+                "progress_active": True, "elapsed": elapsed_v}
+    if silent_v >= window_v:
+        return {"action": "timeout", "reason": "silent_timeout",
+                "progress_active": False, "silent_elapsed": silent_v,
+                "silent_window": window_v}
+    if base_v > 0 and elapsed_v >= base_v:
+        return {"action": "timeout", "reason": "no_progress_after_budget",
+                "progress_active": False, "elapsed": elapsed_v}
+    return {"action": "continue", "reason": "grace",
+            "progress_active": False, "elapsed": elapsed_v}
+
+
 def timeout_task_type(task: Optional[Dict[str, Any]]) -> str:
     """超时归因里的任务类型：agent_type 优先，其次 skill，最后 unknown。"""
     if not isinstance(task, dict):
@@ -489,16 +630,24 @@ def build_timeout_failure_message(task: Optional[Dict[str, Any]],
                                   retries: int = 0,
                                   snapshot_text: str = "",
                                   cfg: Optional[Dict[str, Any]] = None,
-                                  env: Optional[Dict[str, str]] = None) -> str:
+                                  env: Optional[Dict[str, str]] = None,
+                                  phase: str = "timeout",
+                                  timeout_reason: str = "") -> str:
     """构造分档超时 fail 文案（含归因与可选 progress_snapshot）。
 
     保留 ``task timed out after {N}s`` 签名（Issue #516 / #4448 的 classify_phase
     依赖），在签名后追加归因；自动重试时保留 attempts/retries。
+    Issue #5471：终态显式带 ``phase`` 与触发原因（``silent_timeout`` /
+    ``timeout_budget_exhausted`` / ``no_progress_after_budget``），便于归因。
     """
     msg = f"task timed out after {task_timeout}s"
     if attempts > 1:
         msg += f" (attempts: {attempts}, retries: {retries})"
     msg += f" (timeout attribution{timeout_attribution(task, base_task_timeout=task_timeout, cfg=cfg, env=env)})"
+    if phase:
+        msg += f", phase={phase}"
+    if timeout_reason:
+        msg += f", timeout_reason={timeout_reason}"
     if snapshot_text:
         msg += "\n" + snapshot_text
     return msg
@@ -626,6 +775,8 @@ def render_progress_snapshot_text(snap: Optional[Dict[str, Any]]) -> str:
             snap.get(k) for k in ("worktree_diff_stat", "todo", "last_step")):
         return ""
     parts = ["[progress_snapshot]"]
+    if snap.get("phase"):
+        parts.append(f"phase={snap['phase']}")
     if snap.get("worktree_diff_stat"):
         parts.append("worktree_diff_stat:\n" + str(snap["worktree_diff_stat"]))
     if snap.get("todo"):

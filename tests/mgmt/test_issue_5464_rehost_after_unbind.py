@@ -845,8 +845,12 @@ class TestHostRepoStaleRcIntegration:
                              provider="gitcode")
 
         assert result["webhook_id"] == 4242
-        # 1) 失效 rc 被清
-        assert seen["deleted"] == [("gitcode:i5464org/repo", "bot")]
+        # 1) 失效 rc 被清（Issue #5472 起同一凭据口径清 bot/webhook/workflows_write 行）
+        assert set(seen["deleted"]) == {
+            ("gitcode:i5464org/repo", "bot"),
+            ("gitcode:i5464org/repo", "webhook"),
+            ("gitcode:i5464org/repo", "workflows_write"),
+        }
         # 2) 邀请用全局 bot 令牌，不是失效的 rc 令牌
         assert seen["invites"], "失效 rc 后必须重新邀请机器人"
         assert seen["invites"][0]["owner_token"] == "owner-token"

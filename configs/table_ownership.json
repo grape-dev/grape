@@ -90,6 +90,7 @@
     "grape_t_ov_credential_cell_revocations": "mgmt",
     "grape_t_plugin_install_requests": "runtime",
     "grape_t_repo_credentials": "insight",
+    "grape_t_repo_host_failures": "mgmt",
     "grape_t_repo_platforms": "mgmt",
     "grape_t_webhook_inbox": "runtime",
     "grape_t_webhook_inbox_archive": "runtime",

@@ -102,6 +102,8 @@
     "scene_hint": "If not selected, smart recommend will auto-detect",
     "scene_none": "Not specified (auto-detected by smart recommend)",
     "scene_vod_auto": "Smart Recommend",
+    "scene_not_ready_suffix": " (not ready)",
+    "scene_not_ready_hint": "The scene depends on skills not yet delivered and is not selectable; please create the task with a normal pipeline instead",
     "assignee_hint": "Creator = current logged-in account, set automatically",
     "creator_label": "Creator: ",
     "subtask_mode_label": "Multi-Requirement Mode",

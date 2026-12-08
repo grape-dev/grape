@@ -84,7 +84,8 @@ def _run_cli(path: Path, flag: str, conf_path: Path, *, json_out: bool = True) -
            and not k.startswith("GRAPE_DSN_") and k != "GRAPE_DOMAIN_LIB"}
     env["GRAPE_PROCESS_ROLE"] = "mgmt"
     env["DEVOPS_DB_BACKEND"] = "sqlite"
-    cmd = [sys.executable, str(SCRIPT), "--db-path", str(path), flag, str(conf_path)]
+    cmd = [sys.executable, str(SCRIPT), "--db-path", str(path), flag, str(conf_path),
+           "--warn-only"]
     if json_out:
         cmd.append("--json")
     return subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=180)

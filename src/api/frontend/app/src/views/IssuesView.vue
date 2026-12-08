@@ -832,9 +832,12 @@
                 <span class="isk-fld-hint">{{ t('create.scene_hint') }}</span>
                 <select v-model="modal.sceneId" @change="updateSceneWarn">
                   <option value="">{{ t('create.scene_vod_auto') }}</option>
-                  <option v-for="s in modal.scenes" :key="s.id" :value="s.id">{{ s.label }}</option>
+                  <option v-for="s in modal.scenes" :key="s.id" :value="s.id" :disabled="s.ready === false" :title="s.hint || undefined">{{ s.label }}</option>
                 </select>
               </label>
+              <div v-if="selectedSceneHint" class="isk-fld-hint isk-scene-not-ready-hint">
+                {{ selectedSceneHint }}
+              </div>
               <div v-if="modal.sceneWarn" class="isk-scene-warn">
                 ⚠️ {{ modal.sceneWarn.reason }}
                 <a @click="goSceneRebind">去换绑 →</a>
@@ -1038,6 +1041,8 @@ const TASK_DEFAULTS = {
   operation_failed: '操作失败：{msg}',
   // Issue #4237（架构 I-1）：t() 的兜底只查本表，键必须落在 TASK_DEFAULTS 才生效
   'dispatch.personal_hint': '个人空间无组织派发',
+  // Issue #5486：场景未就绪提示已移 locales/{zh,en}/tasks.json（create.scene_not_ready_*），
+  // zh 兜底串随之删除（chinese_literal_ratchet 只减不增）。
 }
 const ISSUE_DEFAULTS = {
   detail_title: '需求详情',
@@ -3008,6 +3013,13 @@ const modal = reactive({
   crossTargets: [],
   crossHint: false,
 })
+// Issue #5486：选中未就绪场景时在下方常驻展示替代路径提示（option 的 title 仅悬停可见）
+const selectedSceneHint = computed(function () {
+  const s = modal.scenes.find(function (x) {
+    return x.id === modal.sceneId
+  })
+  return (s && s.hint) || ''
+})
 const createAttachments = ref([])
 function currentUsername() {
   try {
@@ -3130,9 +3142,16 @@ function loadScenes(repoName, withOfflineWarn) {
     .get('/scenes/with-pipeline?repo=' + encodeURIComponent(repoName))
     .then(function (d) {
       modal.scenes = (d.scenes || []).map(function (s) {
+        // Issue #5486：组织场景技能未就绪时置灰不可选，并标注替代路径。
+        const notReady = s.ready === false
         return {
           id: s.id,
-          label: (s.display_name || s.name || s.id) + (s.scope === 'repo' ? ' ' + td('repo_scope_tag') : ''),
+          ready: !notReady,
+          label:
+            (s.display_name || s.name || s.id) +
+            (s.scope === 'repo' ? ' ' + td('repo_scope_tag') : '') +
+            (notReady ? ' ' + t('create.scene_not_ready_suffix') : ''),
+          hint: notReady ? t('create.scene_not_ready_hint') : '',
         }
       })
       updateSceneWarn()
