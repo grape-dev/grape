@@ -1041,9 +1041,8 @@ const TASK_DEFAULTS = {
   operation_failed: '操作失败：{msg}',
   // Issue #4237（架构 I-1）：t() 的兜底只查本表，键必须落在 TASK_DEFAULTS 才生效
   'dispatch.personal_hint': '个人空间无组织派发',
-  // Issue #5486：组织场景技能未就绪 → 置灰不可选，并提示替代路径
-  'create.scene_not_ready': '（未就绪）',
-  'create.scene_not_ready_hint': '该场景依赖技能尚未交付，暂不可选；请改用普通流水线建单',
+  // Issue #5486：场景未就绪提示已移 locales/{zh,en}/tasks.json（create.scene_not_ready_*），
+  // zh 兜底串随之删除（chinese_literal_ratchet 只减不增）。
 }
 const ISSUE_DEFAULTS = {
   detail_title: '需求详情',
@@ -3151,7 +3150,7 @@ function loadScenes(repoName, withOfflineWarn) {
           label:
             (s.display_name || s.name || s.id) +
             (s.scope === 'repo' ? ' ' + td('repo_scope_tag') : '') +
-            (notReady ? ' ' + t('create.scene_not_ready') : ''),
+            (notReady ? ' ' + t('create.scene_not_ready_suffix') : ''),
           hint: notReady ? t('create.scene_not_ready_hint') : '',
         }
       })
