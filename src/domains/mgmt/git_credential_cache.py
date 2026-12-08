@@ -34,6 +34,19 @@ MAX_ENTRIES_ENV = "GIT_CREDENTIAL_CACHE_MAX"
 RESOLVE_TIMEOUT_ENV = "GIT_CREDENTIAL_RESOLVE_TIMEOUT_S"
 FAILURE_TTL_ENV = "GIT_CREDENTIAL_FAILURE_TTL_S"
 
+# 默认值口径（来源 / 单位 / 边界，env 名见上一组常量）：
+# · RESOLVE_TIMEOUT=3s：CLI 换券等满自身 30s 超时后回退 native git（#3504 实测），
+#   服务端在 3s 就返回 502，让 CLI 在自身超时前拿到可用的快速回退信号，只占 CLI
+#   预算的十分之一。单位秒；0 = 不设上界（一直等到解析完成）。
+# · TTL=300s：与 repo_bot_status 的探活缓存 TTL（GRAPE_BOT_TOKEN_PROBE_TTL 默认
+#   300s）同量级——同一仓库的凭据在探活窗口内复用，平台侧轮换传播到本缓存的延迟
+#   容忍 ≤300s。单位秒；0 = 关闭缓存与 single-flight（逐请求解析）。
+# · FAILURE_TTL=5s：秒级窗口，覆盖等待上界 3s 加解析收尾，使解析失败期间每条
+#   `grape git` 不再各打一次平台，上游恢复后 ≤5s 自愈；未按实测校准
+#   <undecided: 解析失败到自愈的实测时延，用于收敛失败窗口>。单位秒；0 = 失败不缓存。
+# · MAX=256：内存护栏，条目存的是凭据串（单条约 1KB），256 条即约 256KB 上界，
+#   单进程同时活跃的「仓库 × 身份」组合远低于此，LRU 淘汰在正常负载下不触发；
+#   未按实测校准 <undecided: 生产单进程活跃「仓库 × 身份」组合数实测>。单位条。
 TTL_DEFAULT_S = 300.0
 MAX_ENTRIES_DEFAULT = 256
 RESOLVE_TIMEOUT_DEFAULT_S = 3.0
