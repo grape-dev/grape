@@ -1706,7 +1706,27 @@ def _vcs_req(provider: str, method: str, url: str, token: str, body: dict | None
             if _hint:
                 msg = f"{msg}；{_hint}"
         _detail = {"code": e.status_code, "message": msg}
-        if e.status_code in (401, 403):
+        # Issue #4411：401 按**凭据类型**分流（不是按平台）。
+        # 本层的 token 若带仓库归属（`_IdentToken`，由 `_repo_token` 解析出的
+        # 仓库 bot/PAT）→ 失效的是仓库凭据，必须给出指向「仓库凭据」的稳定码与
+        # 含仓库名/端点的文案，不能让调用方以为会话 token 掉了。
+        # 无仓库归属的普通 token（会话/平台库路径）语义保持原样（#4351/#4992 契约）。
+        _cred_ident = _ident_of(token)
+        if e.status_code == 401 and _cred_ident:
+            from src.kernel.credential_errors import (
+                CredentialErrorCode, credential_error_detail)
+            _endpoint = str(url or "").split("?", 1)[0]
+            _rc_detail = credential_error_detail(
+                CredentialErrorCode.CREDENTIAL_TOKEN_REJECTED_UPSTREAM.value,
+                provider, repo_key=_cred_ident, endpoint=_endpoint)
+            _detail.update({
+                "error_code": CredentialErrorCode.CREDENTIAL_TOKEN_REJECTED_UPSTREAM.value,
+                "repo_key": _cred_ident,
+                "provider": provider,
+                "endpoint": _endpoint,
+                "message": _rc_detail["message"],
+            })
+        elif e.status_code in (401, 403):
             # Issue #4351：写失败必须可归因——401/403 是「凭据在但无权限/已过期」，
             # 与 424 CREDENTIAL_NOT_CONFIGURED（根本没有凭据）区分开。
             # 纯增量字段：上游状态码与 message 语义零变更（#549/#558 契约保持）。

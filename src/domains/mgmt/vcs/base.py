@@ -272,6 +272,16 @@ class GenericVcsProvider(VCSProvider):
             log.warning(f"vcs upstream {self._card.provider} {method} "
                         f"{self._card.api_base}{_log_path} -> {e.code} "
                         f"{( _time.monotonic() - _t0) * 1000:.0f}ms")
+            if int(getattr(e, "code", 0) or 0) == 401:
+                # Issue #4411：上游 401 只说明「凭据在但被拒」，与会话登录是两种凭据。
+                # 抛携带 provider/endpoint 的仓库凭据失效错误（端点剥 query，防
+                # access_token 外泄），让每一层都渲染「仓库凭据」而不是猜。
+                from src.kernel.credential_errors import RepoCredentialRejectedError
+                raise RepoCredentialRejectedError(
+                    provider=self._card.provider,
+                    endpoint=f"{self._card.api_base}{_log_path}",
+                    upstream=(str(getattr(e, "msg", "") or "") or "Bad credentials"),
+                ) from e
             raise RuntimeError(
                 f"{self._card.name} API {method} {path} failed ({e.code}): {e}"
                 + (f" | {_detail}" if _detail else "")) from e
