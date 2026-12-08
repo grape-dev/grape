@@ -37,6 +37,11 @@ python3 scripts/check-arch.py
   `test_create_task_github_user_source_401_not_bot_502`；`tests/mgmt/test_s63_credential_family_card_driven.py` 4 例、
   `tests/mgmt/test_uc40_dual_authority.py` 1 例、`tests/mgmt/test_issue4301_push_capability_chain.py` 4 例；
   `tests/api/test_api_routes.py` + `tests/runtime/test_issue_395_bugfixes.py` 27 例（基线/本次失败集合 diff 为空）。
+- 基线红（**非本单引入**，`git worktree add` 取基线 `cd768af314` 实跑逐条比对，失败签名一致）：
+  `tests/js/test_issue_reopen_button.js`（断言 `async def reopen_issue(`，基线代码已是 `def reopen_issue(`）、
+  `tests/js/test_qa_i18n_no_hardcoded_zh.js`（T1/T3：`BetaApply.vue` 模板中文、`TemplatesView.vue` 标签未 key 化）、
+  `tests/js/test_repo_persist_on_refresh.js`（2 例：`Cannot read properties of null (reading 'fullName')`）。
+  `scripts/check-all.sh` 的 JS 段因此红；Python 段（读点清单、i18n 键集、棘轮、契约）全绿。
 - S63 源级守卫随迁：列名卡派生搬入 `_repo_credential_snapshot` 后，`test_s63_settings_repo_config_columns` 改指新家
   （并补「GET 必须走同源读口」断言），避免守卫悬空。
 - 门禁：`make lint` PASS、`python3 scripts/check-arch.py` PASS、`kb_lint` ok。
