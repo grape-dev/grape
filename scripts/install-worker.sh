@@ -2634,7 +2634,7 @@ if [ -f "$ENV_FILE" ]; then
   set -a; . "$ENV_FILE"; set +a
 fi
 if [ -z "\${GRAPE_SESSION_TOKEN:-}" ] && [ -n "\${GRAPE_AUTH_FILE:-}" ]; then
-  if [ ! -r "\$GRAPE_AUTH_FILE" ]; then
+  if [ ! -f "\$GRAPE_AUTH_FILE" ]; then
     echo "[start-worker] ERROR: GRAPE_AUTH_FILE is not readable: \$GRAPE_AUTH_FILE (export GRAPE_SESSION_TOKEN or fix the credential file)" >&2
     exit 1
   fi
