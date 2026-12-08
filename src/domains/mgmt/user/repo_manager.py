@@ -2094,6 +2094,10 @@ def _github_req_with_headers(method: str, url: str, token: str = "",
 
 def _github_req(method: str, url: str, token: str = "", body: dict | None = None,
                 _resolve_rename: bool = True) -> dict:
+    """GitHub 请求的薄封装：返回解析后的 JSON。
+
+    端点若返回列表（分页/列表类），本层按上游原样返回同一对象；调用方按端点语义取用。
+    """
     data, _headers = _github_req_with_headers(method, url, token=token, body=body,
                                               _resolve_rename=_resolve_rename)
     return data

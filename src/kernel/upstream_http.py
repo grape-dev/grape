@@ -89,7 +89,8 @@ def strip_credentials(headers: dict, *, cross_origin: bool) -> dict:
     """重定向重放用的请求头副本：跨域落点剥离凭据头，同源原样返回。
 
     Out of Scope 已明确「跨域不跟随」，本函数是二道防线——任何调用方即便对异域
-    发请求也不会带上平台 token（安全硬约束）。
+    发请求也不会带上平台 token（安全硬约束）。当前唯一调用点在 `same_origin` 判定
+    之后，故实参恒为 False；保留该参数是为将来解禁跨域跟随时不改调用面。
     """
     if not cross_origin:
         return dict(headers or {})

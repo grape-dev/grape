@@ -27510,7 +27510,7 @@
           "orgs"
         ],
         "summary": "List repositories available to link",
-        "description": "返回当前用户名下可关联的托管仓库（Issue #2263 多选列表）。",
+        "description": "返回「可关联仓库清单」（Issue #2263 多选列表 + Issue #5231 组织全量枚举）。\n\n两部分合并（按 ``repo_key`` 去重，已托管优先）：\n\n1. **可勾选**：当前用户名下已托管、未归属/属个人组织/已属本组织的仓库\n   —— 与 ``/repos/batch`` 的放行条件一致，可直接多选关联；\n2. **组织可见**：该组织 VCS 命名空间下枚举到的仓库（``org_repo_map`` 落库，\n   Issue #5231）。未托管的不出现在旧版清单里，正是用户反馈「看不到组织下全部\n   代码仓」的直接原因；此处仍然列出，但 ``hosted``/``bindable``/``state``/\n   ``reason_code`` 按 ``managed_repos`` 的真实托管/归属派生：\n   - 真正未托管 → ``hosted=False``、``REPO_NOT_HOSTED``（先托管再关联）；\n   - 已托管到其它团队组织 → ``hosted=True``、``hosted_other_org`` /\n     ``REPO_HOSTED_OTHER_ORG``（先在源组织解绑/转移，去托管只会 conflict）；\n   - 已托管但调用者无访问权 → ``hosted=True``、``REPO_ACCESS_REQUIRED``。\n\n顶层 ``inventory`` 给组织级同步状态与计数，用于区分「组织未同步」\n「组织下无可见仓库」「权限不足」，避免无原因的空列表。\n``?refresh=1`` 同步穿透一次上游枚举（默认走后台 + 6h TTL）。",
         "operationId": "org_repos_available",
         "parameters": [
           {
@@ -27520,6 +27520,16 @@
             "schema": {
               "type": "string",
               "title": "Org Id"
+            }
+          },
+          {
+            "name": "refresh",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": false,
+              "title": "Refresh"
             }
           }
         ],
@@ -38334,6 +38344,11 @@
             "title": "Handoff",
             "default": "a2a"
           },
+          "wait_for_dispatch": {
+            "type": "boolean",
+            "title": "Wait For Dispatch",
+            "default": false
+          },
           "skip": {
             "items": {},
             "type": "array",
@@ -40236,9 +40251,7 @@
   },
   "x-changelog": {
     "version": "2.3.1b1",
-    "added": [
-      "/api/chat/file/{conv_id}/{filename}"
-    ],
+    "added": [],
     "removed": [],
     "deprecated": [
       "/api/dashboard/efficiency"
@@ -40358,6 +40371,6 @@
     "track",
     "version"
   ],
-  "x-source-commit": "5f3eefa59e",
-  "x-generated-at": "2026-12-07T16:21:40.904199+00:00"
+  "x-source-commit": "367e936a3",
+  "x-generated-at": "2026-12-08T00:58:49.321530+00:00"
 }

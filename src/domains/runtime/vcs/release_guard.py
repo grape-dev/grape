@@ -399,6 +399,27 @@ def _audit_db_target():
     return sm.db, sm.db_lock, t_runtime(_AUDIT_TABLE)
 
 
+def _is_missing_column(exc: Exception) -> bool:
+    """仅把「新列不存在」类错误视为可回退旧列的缺列信号。
+
+    MySQL 1054 的文案本身含 ``unknown column``，SQLite 为 ``no such column`` /
+    ``has no column named``；此外只在驱动把 1054 作为结构化错误码放在异常首参时
+    认码。不做裸 ``"1054"`` 子串匹配——行号/ID/时间戳里出现 1054 会被误判成缺列，
+    从而回退旧列再插一次，重复审计行且把真实错误降级成 WARNING。
+    """
+    msg = str(exc).lower()
+    if ("unknown column" in msg or "no such column" in msg
+            or "has no column named" in msg):
+        return True
+    args = getattr(exc, "args", ())
+    if args:
+        try:
+            return int(args[0]) == 1054
+        except (TypeError, ValueError):
+            return False
+    return False
+
+
 def _audit_cross_issue(*, session_key: str, task_issue: int, target_issue: int,
                        operation: str, repo_key: str,
                        source_repo_key: str = "", target_repo_key: str = "") -> bool:
@@ -407,7 +428,7 @@ def _audit_cross_issue(*, session_key: str, task_issue: int, target_issue: int,
     审计是「谁在何时跨单写入」的追溯依据，但它不是写入的前置条件——落库失败只降级
     为 WARNING（INFO 允许行已先行打出），绝不因审计表不可用而阻断已获准的写入。
 
-    Issue #4844：追加 `source_repo_key` / `target_repo_key` 两列（迁移 202611260012）。
+    Issue #4844：追加 `source_repo_key` / `target_repo_key` 两列（迁移 202612070003）。
     存量库尚未迁移时整行插入会因缺列失败——此处退回旧列插入并按 WARNING 留痕，
     跨单放行语义不因审计表形态变化而中断。
     """
@@ -428,7 +449,9 @@ def _audit_cross_issue(*, session_key: str, task_issue: int, target_issue: int,
                     f"INSERT INTO {table} (id, session_key, task_issue, target_issue, "
                     f"operation, repo_key, source_repo_key, target_repo_key, created_at) "
                     f"VALUES (?,?,?,?,?,?,?,?,?)", _row)
-            except Exception as _ce:  # noqa: BLE001 - 缺列（未迁移库）退回旧列插入
+            except Exception as _ce:  # noqa: BLE001 - 缺列（未迁移库）才回退旧列
+                if not _is_missing_column(_ce):
+                    raise
                 log.warning(
                     f"release guard cross-issue audit: new columns unavailable "
                     f"({_ce}); falling back to legacy columns")

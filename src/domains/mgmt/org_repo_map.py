@@ -610,31 +610,48 @@ def ensure_repo_entries(org_id: str, rows: "list[dict] | list[str]",
     existing = 0
     if not entries:
         return {"created": 0, "existing": 0, "total": 0}
+    # CS4-13：组织仓库上限 4000（org_repo_inventory 的分页上限），逐行 SELECT 再写
+    # 最坏约 8000 次往返且全程持写锁。改为「分块 IN 取现有行 → 内存比对 → 批量写」：
+    # 块大小按 SQLite 999 变量上限留余量（200 键 + org_id 参数）。
+    chunk = 200
+    _org = str(org_id)
+    _flag = 1 if is_org_repo else 0
     with db_lock:
         c = db.cursor()
+        current_names: dict = {}
+        for start in range(0, len(entries), chunk):
+            keys = [k for k, _fn in entries[start:start + chunk]]
+            marks = ",".join("?" for _ in keys)
+            existing_rows = c.execute(
+                "SELECT repo_key, full_name FROM grape_t_org_repo_map "
+                f"WHERE org_id=? AND repo_key IN ({marks})",
+                (_org, *keys),
+            ).fetchall() or []
+            for r in existing_rows:
+                current_names[str(r[0])] = str(r[1] or "").strip()
+        inserts = []
+        updates = []
         for key, full_name in entries:
-            row = c.execute(
-                "SELECT full_name FROM grape_t_org_repo_map WHERE org_id=? AND repo_key=?",
-                (str(org_id), key),
-            ).fetchone()
-            if row is None:
-                c.execute(
-                    "INSERT INTO grape_t_org_repo_map "
-                    "(id, org_id, repo_key, full_name, is_org_repo, status, updated_at) "
-                    "VALUES (?, ?, ?, ?, ?, 'none', datetime('now'))",
-                    (uuid.uuid4().hex, str(org_id), key, full_name,
-                     1 if is_org_repo else 0),
-                )
+            if key not in current_names:
+                inserts.append((uuid.uuid4().hex, _org, key, full_name, _flag))
                 created += 1
                 continue
             existing += 1
-            current = str(row[0] or "").strip()
-            if full_name and full_name != current:
-                c.execute(
-                    "UPDATE grape_t_org_repo_map SET full_name=?, updated_at=datetime('now') "
-                    "WHERE org_id=? AND repo_key=?",
-                    (full_name, str(org_id), key),
-                )
+            if full_name and full_name != current_names[key]:
+                updates.append((full_name, _org, key))
+        if inserts:
+            c.executemany(
+                "INSERT INTO grape_t_org_repo_map "
+                "(id, org_id, repo_key, full_name, is_org_repo, status, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, 'none', datetime('now'))",
+                inserts,
+            )
+        if updates:
+            c.executemany(
+                "UPDATE grape_t_org_repo_map SET full_name=?, updated_at=datetime('now') "
+                "WHERE org_id=? AND repo_key=?",
+                updates,
+            )
         db.commit()
     return {"created": created, "existing": existing, "total": len(entries)}
 

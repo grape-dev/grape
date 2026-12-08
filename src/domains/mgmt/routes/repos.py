@@ -5204,20 +5204,12 @@ def _issue_implementation_repo_key(user: dict) -> str:
             return ""
         issue_id = str(row[0] or "")
         repo_key = str(row[1] or "")
-        card = _rt_public.read_one_any("issue_card_row", (repo_key, issue_id.lstrip("#")))
-        if not card or not card[10]:
+        # CS2-01：只读 carried_context 这一列（具名查询），不用 card[10] 位置索引。
+        card = _rt_public.read_one_any("issue_carried_context_row", (repo_key, issue_id.lstrip("#")))
+        if not card or not card[0]:
             return ""
-        import json as _json
-        carried = _json.loads(card[10])
-        if not isinstance(carried, dict):
-            return ""
-        repo = (carried.get("target_repo_key") or carried.get("target_repository")
-                or carried.get("implementation_repository") or "")
-        repo = str(repo or "").strip()
-        if not repo or "/" not in repo:
-            return ""
-        from src.kernel.repo_key import to_repo_key
-        return to_repo_key(repo)
+        from src.kernel.carried_repo import parse_implementation_repo
+        return str(parse_implementation_repo(card[0]).get("repo_key") or "")
     except Exception as e:
         log.debug(f"issue implementation repo resolve skipped: {e}")
         return ""
@@ -5443,7 +5435,6 @@ def _repo_platform_token(owner: str, repo: str, user: dict, provider: str = "git
     # 本批把 outlet 从 else 分支扩散到 _getters 主路径 → NameError 被 except 吞成
     # 空 token（用户凭据解析全线失效）。这里显式绑定。
     from src.kernel.user_ids import has_user_id
-    rk = to_repo_key(f"{owner}/{repo}", provider=provider)
     # Issue #5407：仓库改名后 managed_repos 会迁到新键，旧 URL 换券必须能回落到新键，
     # 否则 `grape git push` 对新旧 URL 行为不一致（旧名 424、新名 200）。
     # 只作用于**凭据查找**：作用域/接管仓级校验仍用调用方原始键，避免越权面变化。
@@ -5841,8 +5832,14 @@ def get_repo_git_credential(owner: str, repo: str, user: dict = Depends(get_curr
             _u2, _s2 = _runtime_public.username_for_token(p, token, _repo_key_obj)
             if _u2:
                 _uname, _usrc = _u2, (_s2 or "token_login")
-        except Exception:
-            pass
+        except Exception as _uerr:  # noqa: BLE001 - 派生失败回落常量用户名，但必须留痕
+            # Issue #5980：受控判据仓的目标是「审计可对账到人」。派生失败静默回落
+            # gitcode 常量用户名会让审计署名失真且无从发现，故按 WARNING 留痕并把
+            # 来源标为 fallback_constant（不打印 token）。
+            _usrc = "fallback_constant"
+            log.warning(
+                f"criteria repo username derivation failed repo_key={_repo_key_obj} "
+                f"provider={p} stage=token_login error={_uerr}")
     return {
         "provider": p,
         "username": _uname,

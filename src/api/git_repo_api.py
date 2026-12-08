@@ -1105,11 +1105,33 @@ def _agent_pull_state_denied(number) -> HTTPException:
                    "（GRAPE_CLI_MODE=USER + GRAPE_API_TOKEN）执行。"))
 
 
-# Issue #6025：会话 token 在 pulls update 通道的显式字段白名单（名实一致，QA R1
-# 复审 Optional 采纳）。实现层是「只拒 state」的单字段黑名单——因为 PRUpdateBody
-# 的可写面就是 title/body/labels/state，其余键不进模型即被 FastAPI 丢弃；集中到
-# 一个常量，模型后续新增字段时在此显式裁决是否随通道放开，不再散落 endpoint 内。
+# Issue #6025：会话 token 在 pulls update 通道的显式字段白名单。原实现只有「只拒
+# state」的黑名单，常量未被任何 handler 引用（名实不符）——PRUpdateBody 之后新增
+# 字段会静默随通道放开。现由 update_pull 用 _agent_pull_denied_fields 对实际下发
+# 的字段做一次裁决：白名单外一律结构化 403，不再依赖「模型里没有这个字段」。
 _AGENT_PR_UPDATABLE_FIELDS: Final[frozenset] = frozenset({"title", "body", "labels"})
+# 控制位：不放行任何上游可写字段，只是本通道的开关，故不在字段白名单内但可携带。
+_AGENT_PR_CONTROL_FIELDS: Final[frozenset] = frozenset({"allow_cross_issue"})
+
+
+def _agent_pull_update_denied(number: int, fields: "list[str]") -> HTTPException:
+    """Issue #6025：字段超出会话 token 可写面时显式 403（不静默丢弃）。"""
+    _names = "/".join(fields)
+    return _agent_write_error(
+        "session_token_scope_limited",
+        f"会话 token 不能通过 PATCH 改 PR #{number} 的 {_names}：受限通道只允许 body/title/labels。",
+        reason="session_token_scope_limited",
+        required_credential="user_level",
+        next_step=(f"仅需改 PR #{number} 的 body/title/labels 时去掉 {_names} 字段重试；"
+                   f"其余字段请由维护者用用户级凭据"
+                   f"（GRAPE_CLI_MODE=USER + GRAPE_API_TOKEN）执行。"))
+
+
+def _agent_pull_denied_fields(body) -> "list[str]":
+    """本次请求里超出会话 token 可写面的字段名（state 走专用 403 分支）。"""
+    _fields = set(body.model_dump(exclude_defaults=True))
+    _allowed = _AGENT_PR_UPDATABLE_FIELDS | _AGENT_PR_CONTROL_FIELDS | {"state"}
+    return sorted(_fields - _allowed)
 
 
 def _agent_issue_body_append_only(current_body: str, new_body: str) -> None:
@@ -4617,8 +4639,12 @@ def update_pull(owner: str, repo: str, number: int, body: PRUpdateBody,
     # 敏感字段，命中即结构化 403（不静默丢弃）。非法 state 由下方 B3② 校验统一
     # 返回本地 400（对 agent 而言 403 前置，该 400 分支对 agent 不可达，人机口径一致）。
     _state = (body.state or "").strip().lower()
-    if _is_agent_caller(user) and _state:
-        raise _agent_pull_state_denied(number)
+    if _is_agent_caller(user):
+        _denied_fields = _agent_pull_denied_fields(body)
+        if _denied_fields:
+            raise _agent_pull_update_denied(number, _denied_fields)
+        if _state:
+            raise _agent_pull_state_denied(number)
     # Issue #6025 QA R1（受控执行）：agent 路径补「本链 PR 目标绑定」——与 merge_pull
     # 同款：先取 PR 详情，把 PR 关联 Issue 号（显式 issues 关联优先，无则回退 body 的
     # #N）传给一致性断言。非本链 PR（关联 Issue 不含当前任务 Issue 且无锚点命中）→

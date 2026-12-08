@@ -7521,27 +7521,19 @@ def _read_scene_linked_repos(repo_key: str, issue_id: str = "") -> list:
         return []
 
 
-def _issue_implementation_repo(repo_key: str, issue_id: str = "") -> dict:
+def _issue_implementation_repo(repo_key: str, issue_id: str) -> dict:
     """读取 Issue carried_context 声明的实现仓库（Issue #4996）。"""
+    if not repo_key or not issue_id:
+        return {}
     try:
-        if not repo_key or not issue_id:
-            return {}
-        import json as _json
         from src.domains.runtime import public as _rt_public_impl
-        card = _rt_public_impl.read_one_any("issue_card_row", (repo_key, issue_id.lstrip("#")))
-        if not card or not card[10]:
+        # CS2-01：只读 carried_context 这一列（具名查询），不用 card[10] 位置索引。
+        card = _rt_public_impl.read_one_any(
+            "issue_carried_context_row", (repo_key, issue_id.lstrip("#")))
+        if not card or not card[0]:
             return {}
-        carried = _json.loads(card[10])
-        if not isinstance(carried, dict):
-            return {}
-        rk = (carried.get("target_repo_key") or carried.get("target_repository")
-              or carried.get("implementation_repository") or "")
-        rk = str(rk or "").strip()
-        if not rk or "/" not in rk:
-            return {}
-        from src.kernel.repo_key import to_repo_key
-        return {"repo_key": to_repo_key(rk), "target": True,
-                "branch": str(carried.get("target_branch") or "")}
+        from src.kernel.carried_repo import parse_implementation_repo
+        return parse_implementation_repo(card[0])
     except Exception:
         return {}
 
@@ -7562,18 +7554,8 @@ def _task_linked_repos(repo_key: str, issue_id: str, evt: dict) -> list:
 
 def _issue_implementation_repo_from_evt(evt: dict) -> dict:
     """从 A2A carried_context 读取显式声明实现仓（Issue #4996）。"""
-    carried = ((evt or {}).get("carried_context")
-               or ((evt or {}).get("payload") or {}).get("carried_context") or {})
-    if not isinstance(carried, dict):
-        return {}
-    repo = (carried.get("target_repo_key") or carried.get("target_repository")
-            or carried.get("implementation_repository") or "")
-    repo = str(repo or "").strip()
-    if not repo or "/" not in repo:
-        return {}
-    from src.kernel.repo_key import to_repo_key
-    return {"repo_key": to_repo_key(repo), "target": True,
-            "branch": str(carried.get("target_branch") or "")}
+    from src.kernel.carried_repo import implementation_repo_from_event
+    return implementation_repo_from_event(evt)
 
 
 def build_task_env(repo_key: str, agent_type: str, issue_id: str, runtime_id: int = 0,

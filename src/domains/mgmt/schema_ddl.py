@@ -1046,7 +1046,7 @@ CREATE TABLE IF NOT EXISTS grape_t_org_repo_ai (
 # namespace_unresolved / unsupported_provider / missing_credential / failed / none。
 _ORG_REPO_SYNC_DDL = """
 CREATE TABLE IF NOT EXISTS grape_t_org_repo_sync (
-    org_id          TEXT NOT NULL PRIMARY KEY,
+    org_id          VARCHAR(191) NOT NULL PRIMARY KEY,
     provider        TEXT DEFAULT '',
     namespace_owner TEXT DEFAULT '',             -- 被枚举的 VCS 组织/命名空间 login
     status          TEXT DEFAULT 'none',

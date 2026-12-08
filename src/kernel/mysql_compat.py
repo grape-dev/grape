@@ -284,7 +284,7 @@ _CONCAT_RE = re.compile(r"'gitcode:'\s*\|\|\s*([A-Za-z_][A-Za-z0-9_.]*)")
 _LIT_CONCAT_RE = re.compile(r"'((?:[^'\\]|\\.)*)'\s*\|\|\s*([A-Za-z_][A-Za-z0-9_.]*)")
 
 # CREATE TABLE 语句中的列行级翻译
-_COL_TEXT_PK_RE = re.compile(r"^(\s*)([`\"\w]+)\s+TEXT\s+PRIMARY\s+KEY\b", re.I)
+_COL_TEXT_PK_RE = re.compile(r"^(\s*)([`\"\w]+)\s+TEXT(\s+NOT\s+NULL)?\s+PRIMARY\s+KEY\b", re.I)
 # TEXT 系列列（TEXT/MEDIUMTEXT/LONGTEXT）DEFAULT 字面量 → 表达式（MySQL 8.0.13 前不允许 DEFAULT 字面量）
 _COL_TEXT_DEFAULT_RE = re.compile(
     r"^(\s*)([`\"\w]+)\s+(?:MEDIUMTEXT|LONGTEXT|TEXT)\s+NOT\s+NULL\s+DEFAULT\s+'((?:[^'\\]|\\.)*)'(?=[,\s)]|$)", re.I
@@ -532,8 +532,11 @@ def _translate_create_table(sql: str) -> str:
         # name TEXT NOT NULL UNIQUE —— TEXT 与 UNIQUE 之间允许列修饰符，否则 MySQL 1170）
         if re.search(r"\bTEXT\b[^,]*\bUNIQUE\b", c, re.I) and not re.search(r"\bUNIQUE\s*\(", c, re.I):
             c = re.sub(r"\bTEXT\b", "VARCHAR(191)", c, count=1, flags=re.I)
-        # TEXT PRIMARY KEY（单列主键）
-        c = _COL_TEXT_PK_RE.sub(lambda mm: f"{mm.group(1)}{mm.group(2)} VARCHAR(191) PRIMARY KEY", c)
+        # TEXT [NOT NULL] PRIMARY KEY（单列主键；NOT NULL 修饰保留，PK 隐含非空但保持列定义原样）
+        c = _COL_TEXT_PK_RE.sub(
+            lambda mm: f"{mm.group(1)}{mm.group(2)} VARCHAR(191){mm.group(3) or ''} PRIMARY KEY",
+            c,
+        )
         # INTEGER PRIMARY KEY AUTOINCREMENT → INT AUTO_INCREMENT PRIMARY KEY
         c = _COL_INT_PK_AUTOINC_RE.sub(
             lambda mm: f"{mm.group(1)}{mm.group(2)} INT AUTO_INCREMENT PRIMARY KEY", c
