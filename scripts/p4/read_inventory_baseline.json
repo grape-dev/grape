@@ -1,5 +1,5 @@
 {
-  "files_scanned": 951,
+  "files_scanned": 955,
   "stats": {
     "total": 62,
     "bare": 62,
@@ -167,7 +167,7 @@
     },
     {
       "file": "src/api/a2a_dispatch_idempotency.py",
-      "line": 451,
+      "line": 453,
       "func": "_find_fingerprint_duplicate_impl",
       "host": "api",
       "status": "bare",
@@ -180,7 +180,7 @@
     },
     {
       "file": "src/api/a2a_dispatch_idempotency.py",
-      "line": 552,
+      "line": 554,
       "func": "_claim_dispatch_fingerprint_impl",
       "host": "api",
       "status": "bare",
@@ -193,7 +193,7 @@
     },
     {
       "file": "src/api/a2a_dispatch_idempotency.py",
-      "line": 574,
+      "line": 576,
       "func": "_claim_dispatch_fingerprint_impl",
       "host": "api",
       "status": "bare",
@@ -206,7 +206,7 @@
     },
     {
       "file": "src/api/a2a_dispatch_idempotency.py",
-      "line": 757,
+      "line": 769,
       "func": "check_issue_closed",
       "host": "api",
       "status": "bare",
@@ -219,7 +219,7 @@
     },
     {
       "file": "src/api/a2a_dispatch_idempotency.py",
-      "line": 784,
+      "line": 796,
       "func": "_read_issue_lifecycle_status",
       "host": "api",
       "status": "bare",
@@ -232,7 +232,7 @@
     },
     {
       "file": "src/api/db_setup.py",
-      "line": 1138,
+      "line": 1142,
       "func": "_copy_backend_to_runtime",
       "host": "api",
       "status": "bare",
@@ -245,7 +245,7 @@
     },
     {
       "file": "src/api/db_setup.py",
-      "line": 6886,
+      "line": 6890,
       "func": "_migrate_tables",
       "host": "api",
       "status": "bare",
@@ -258,7 +258,7 @@
     },
     {
       "file": "src/api/db_setup.py",
-      "line": 6889,
+      "line": 6893,
       "func": "_migrate_tables",
       "host": "api",
       "status": "bare",
@@ -271,7 +271,7 @@
     },
     {
       "file": "src/api/db_setup.py",
-      "line": 6891,
+      "line": 6895,
       "func": "_migrate_tables",
       "host": "api",
       "status": "bare",
@@ -284,7 +284,7 @@
     },
     {
       "file": "src/api/db_setup.py",
-      "line": 8838,
+      "line": 8842,
       "func": "_fn_strip_org_analysis_reserved_fields",
       "host": "api",
       "status": "bare",
@@ -297,7 +297,7 @@
     },
     {
       "file": "src/api/db_setup.py",
-      "line": 8894,
+      "line": 8898,
       "func": "_fn_seed_platform_bot",
       "host": "api",
       "status": "bare",
@@ -310,7 +310,7 @@
     },
     {
       "file": "src/api/db_setup.py",
-      "line": 8918,
+      "line": 8922,
       "func": "_fn_seed_platform_bot",
       "host": "api",
       "status": "bare",
@@ -323,7 +323,7 @@
     },
     {
       "file": "src/api/db_setup.py",
-      "line": 8931,
+      "line": 8935,
       "func": "_fn_seed_platform_bot",
       "host": "api",
       "status": "bare",
@@ -336,7 +336,7 @@
     },
     {
       "file": "src/api/db_setup.py",
-      "line": 9089,
+      "line": 9093,
       "func": "_fn_retire_vcs_platforms_hidden",
       "host": "api",
       "status": "bare",
@@ -349,7 +349,7 @@
     },
     {
       "file": "src/api/db_setup.py",
-      "line": 9570,
+      "line": 9574,
       "func": "_migration_646_backfill_uids",
       "host": "api",
       "status": "bare",
@@ -362,7 +362,7 @@
     },
     {
       "file": "src/api/db_setup.py",
-      "line": 9575,
+      "line": 9579,
       "func": "_migration_646_backfill_uids",
       "host": "api",
       "status": "bare",
@@ -375,7 +375,7 @@
     },
     {
       "file": "src/api/db_setup.py",
-      "line": 9578,
+      "line": 9582,
       "func": "_migration_646_backfill_uids",
       "host": "api",
       "status": "bare",
@@ -388,7 +388,7 @@
     },
     {
       "file": "src/api/db_setup.py",
-      "line": 9610,
+      "line": 9614,
       "func": "_migration_646_backfill_uids",
       "host": "api",
       "status": "bare",
@@ -401,7 +401,7 @@
     },
     {
       "file": "src/api/db_setup.py",
-      "line": 9629,
+      "line": 9633,
       "func": "_migration_646_backfill_uids",
       "host": "api",
       "status": "bare",
@@ -414,7 +414,7 @@
     },
     {
       "file": "src/api/db_setup.py",
-      "line": 9668,
+      "line": 9672,
       "func": "_migration_646_backfill_uids",
       "host": "api",
       "status": "bare",
@@ -428,7 +428,7 @@
     },
     {
       "file": "src/api/db_setup.py",
-      "line": 9896,
+      "line": 9900,
       "func": "_meta",
       "host": "api",
       "status": "bare",
@@ -441,7 +441,7 @@
     },
     {
       "file": "src/api/db_setup.py",
-      "line": 9899,
+      "line": 9903,
       "func": "_fn_seed_platform_bot_from_meta",
       "host": "api",
       "status": "bare",
@@ -454,7 +454,7 @@
     },
     {
       "file": "src/api/db_setup.py",
-      "line": 9955,
+      "line": 9959,
       "func": "_meta",
       "host": "api",
       "status": "bare",
@@ -467,7 +467,7 @@
     },
     {
       "file": "src/api/db_setup.py",
-      "line": 9958,
+      "line": 9962,
       "func": "_postcheck_seed_platform_bot_from_meta",
       "host": "api",
       "status": "bare",
@@ -480,7 +480,7 @@
     },
     {
       "file": "src/api/db_setup.py",
-      "line": 10188,
+      "line": 10192,
       "func": "_migration_868_backfill_session_uids",
       "host": "api",
       "status": "bare",
@@ -493,7 +493,7 @@
     },
     {
       "file": "src/api/db_setup.py",
-      "line": 10315,
+      "line": 10319,
       "func": "_migration_1011_backfill_rederive_engine_uids",
       "host": "api",
       "status": "bare",
@@ -506,7 +506,7 @@
     },
     {
       "file": "src/api/db_setup.py",
-      "line": 10322,
+      "line": 10326,
       "func": "_migration_1011_backfill_rederive_engine_uids",
       "host": "api",
       "status": "bare",
@@ -519,7 +519,7 @@
     },
     {
       "file": "src/api/db_setup.py",
-      "line": 10373,
+      "line": 10377,
       "func": "_backfill_missing_migration_reports",
       "host": "api",
       "status": "bare",
@@ -532,7 +532,7 @@
     },
     {
       "file": "src/api/db_setup.py",
-      "line": 10900,
+      "line": 10904,
       "func": "_migration_1208_backfill_scene_uids",
       "host": "api",
       "status": "bare",
@@ -545,7 +545,7 @@
     },
     {
       "file": "src/api/db_setup.py",
-      "line": 10942,
+      "line": 10946,
       "func": "_migration_1208_backfill_scene_uids",
       "host": "api",
       "status": "bare",
@@ -558,7 +558,7 @@
     },
     {
       "file": "src/api/db_setup.py",
-      "line": 11008,
+      "line": 11012,
       "func": "_migration_1208_backfill_derived_agent_tags",
       "host": "api",
       "status": "bare",
@@ -572,7 +572,7 @@
     },
     {
       "file": "src/api/db_setup.py",
-      "line": 11030,
+      "line": 11034,
       "func": "_migration_1208_backfill_derived_agent_tags",
       "host": "api",
       "status": "bare",
@@ -585,7 +585,7 @@
     },
     {
       "file": "src/api/db_setup.py",
-      "line": 11399,
+      "line": 11403,
       "func": "_fn_issue3054_tombstone_table",
       "host": "api",
       "status": "bare",
@@ -598,7 +598,7 @@
     },
     {
       "file": "src/api/db_setup.py",
-      "line": 11417,
+      "line": 11421,
       "func": "_fn_issue3054_tombstone_table",
       "host": "api",
       "status": "bare",
@@ -611,7 +611,7 @@
     },
     {
       "file": "src/api/db_setup.py",
-      "line": 11744,
+      "line": 11748,
       "func": "_fn_org_dispatch_closure_revision",
       "host": "api",
       "status": "bare",
@@ -625,7 +625,7 @@
     },
     {
       "file": "src/api/db_setup.py",
-      "line": 11777,
+      "line": 11781,
       "func": "_post_org_dispatch_closure_revision",
       "host": "api",
       "status": "bare",
@@ -638,7 +638,7 @@
     },
     {
       "file": "src/api/db_setup.py",
-      "line": 11778,
+      "line": 11782,
       "func": "_post_org_dispatch_closure_revision",
       "host": "api",
       "status": "bare",
@@ -651,7 +651,7 @@
     },
     {
       "file": "src/api/db_setup.py",
-      "line": 11779,
+      "line": 11783,
       "func": "_post_org_dispatch_closure_revision",
       "host": "api",
       "status": "bare",
@@ -664,7 +664,7 @@
     },
     {
       "file": "src/api/db_setup.py",
-      "line": 11780,
+      "line": 11784,
       "func": "_post_org_dispatch_closure_revision",
       "host": "api",
       "status": "bare",
@@ -677,7 +677,7 @@
     },
     {
       "file": "src/api/db_setup.py",
-      "line": 12257,
+      "line": 12261,
       "func": "_postcheck_skill_custom_vars_column",
       "host": "api",
       "status": "bare",

@@ -2722,7 +2722,7 @@
           "repos"
         ],
         "summary": "Repository workspace path (local git via CLI)",
-        "description": "Returns the grape-managed local workspace path for the repository (CLI local git on the server). Session-only.",
+        "description": "Returns the grape-managed local workspace path for the repository (CLI local git on the server). Session-only. Issue #6158: optional task_id returns the task-isolated workspace + commit binding readback (workspace_id/task_sha/head_ref/base_ref).",
         "operationId": "repos_workspace",
         "parameters": [
           {
@@ -2742,6 +2742,18 @@
               "type": "string",
               "title": "Repo"
             }
+          },
+          {
+            "name": "task_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "Issue #6158: 任务维度过滤，回传该认领的隔离工作区与提交绑定",
+              "default": "",
+              "title": "Task Id"
+            },
+            "description": "Issue #6158: 任务维度过滤，回传该认领的隔离工作区与提交绑定"
           }
         ],
         "responses": {
@@ -19921,6 +19933,112 @@
         "x-token-scope": "session_only"
       }
     },
+    "/api/tasks/commit-binding": {
+      "post": {
+        "tags": [
+          "tasks"
+        ],
+        "summary": "Write task commit binding (Worker/control plane)",
+        "description": "记录任务隔离工作区与提交三元组（workspace_id + task_sha + head_ref/base_ref）。expected_old_sha 做 CAS：与当前 task_sha 不一致时返回 409 + 结构化 error_code=COMMIT_BINDING_CONFLICT（含 current_task_sha），调用方据此重读后重试。会话 token（tk_）自动取 session_key 作为 task_id。",
+        "operationId": "tasks_commit_binding_write",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CommitBindingBody"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      },
+      "get": {
+        "tags": [
+          "tasks"
+        ],
+        "summary": "Read task commit binding (Worker/control plane)",
+        "description": "独立读回任务的 task_id/workspace_id/task_sha/head_ref/base_ref。绑定缺失/工作区缺失/缺 task_sha 时返回 runtime_binding=unverified 及可区分根因（runtime_binding_reason）与恢复路径（runtime_binding_recovery），不静默返回 null。会话 token（tk_）可零参自动定位当前任务。",
+        "operationId": "tasks_commit_binding_read",
+        "parameters": [
+          {
+            "name": "task_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "任务 id；会话 token 可省略（取 session_key）",
+              "default": "",
+              "title": "Task Id"
+            },
+            "description": "任务 id；会话 token 可省略（取 session_key）"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
     "/api/issues/{issue_id}/start": {
       "post": {
         "tags": [
@@ -34518,6 +34636,48 @@
         ],
         "title": "CommentBody"
       },
+      "CommitBindingBody": {
+        "properties": {
+          "task_id": {
+            "type": "string",
+            "title": "Task Id",
+            "default": ""
+          },
+          "workspace_id": {
+            "type": "string",
+            "title": "Workspace Id",
+            "default": ""
+          },
+          "task_sha": {
+            "type": "string",
+            "title": "Task Sha",
+            "default": ""
+          },
+          "head_ref": {
+            "type": "string",
+            "title": "Head Ref",
+            "default": ""
+          },
+          "base_ref": {
+            "type": "string",
+            "title": "Base Ref",
+            "default": ""
+          },
+          "repo_key": {
+            "type": "string",
+            "title": "Repo Key",
+            "default": ""
+          },
+          "expected_old_sha": {
+            "type": "string",
+            "title": "Expected Old Sha",
+            "description": "CAS 比较基准：当前已记录的 task_sha；首写传空串。",
+            "default": ""
+          }
+        },
+        "type": "object",
+        "title": "CommitBindingBody"
+      },
       "CompleteBody": {
         "properties": {
           "result_text": {
@@ -40540,7 +40700,8 @@
   "x-changelog": {
     "version": "2.3.1b1",
     "added": [
-      "/api/repos/{owner}/{repo}/host-failure"
+      "/api/repos/{owner}/{repo}/host-failure",
+      "/api/tasks/commit-binding"
     ],
     "removed": [],
     "deprecated": [
@@ -40621,7 +40782,7 @@
     ],
     "breaking_version": "2.3.1b1"
   },
-  "x-endpoint-count": 438,
+  "x-endpoint-count": 439,
   "x-groups": [
     "a2a",
     "agents",
@@ -40661,6 +40822,6 @@
     "track",
     "version"
   ],
-  "x-source-commit": "e80340ea31",
-  "x-generated-at": "2026-12-08T14:17:32.372990+00:00"
+  "x-source-commit": "2282e02ae8",
+  "x-generated-at": "2026-12-09T02:22:39.860774+00:00"
 }
