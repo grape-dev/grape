@@ -228,6 +228,128 @@ def format_rebind_hint(candidates: list | None,
     return f"可改绑为：{names}" if names else fallback
 
 
+# Issue #6249：场景 scope ↔ 引用技能 scope 一致性校验的结构化产出。
+# 保存/更新入口与派发前置校验共用本模块的根因标记与修复路径，避免两处各写
+# 一套文案导致口径漂移。
+ROOT_CAUSE_SCOPE_MISMATCH = "scope_mismatch"
+ROOT_CAUSE_LOOKUP_ERROR = "scope_lookup_error"
+ROOT_CAUSE_INVALID_SKILL = "skill_invalid"
+ROOT_CAUSE_UNRESOLVED = "skill_unresolved"
+ROOT_CAUSE_DENIED = "skill_scope_denied"
+
+
+def failure_root_cause(result: dict | None) -> str:
+    """把判官结论归一为 failed 留痕的根因标记（Issue #6249）。
+
+    ``scope_mismatch`` 只在技能与场景 scope 实际冲突时返回；DB 查询异常 /
+    skill_id 失效 / 官方包未登记各有独立根因，便于与环境类失败区分。
+    """
+    result = result if isinstance(result, dict) else {}
+    source = str(result.get("source") or "")
+    if source == "db_error":
+        return ROOT_CAUSE_LOOKUP_ERROR
+    if source == "invalid_skill_id":
+        return ROOT_CAUSE_INVALID_SKILL
+    if source == "unresolved":
+        return ROOT_CAUSE_UNRESOLVED
+    if str(result.get("actual_scope") or ""):
+        return ROOT_CAUSE_SCOPE_MISMATCH
+    return ROOT_CAUSE_DENIED
+
+
+def repair_paths(result: dict | None) -> list:
+    """给出一条及以上可执行修复路径（Issue #6249，返回永不为空）。"""
+    result = result if isinstance(result, dict) else {}
+    node = str(result.get("node_tag") or result.get("node_id") or "").strip()
+    skill = str(result.get("skill") or "").strip()
+    actual = str(result.get("actual_scope") or "").strip()
+    expected = str(result.get("expected_scope") or SCENE_SCOPE_REPO).strip()
+    candidates = list(result.get("rebind_candidates") or [])
+    source = str(result.get("source") or "")
+    paths = []
+    if source == "db_error":
+        # 查询类失败：技能表本身查不到，给出改绑/上传建议会误导运维。
+        return [f"检查数据库连接与技能 scope 查询是否可用后重试"
+                f"（node={node or '-'}，skill={skill or '-'}）"]
+    if candidates:
+        paths.append(f"将节点 {node or '-'} 的引用{format_rebind_hint(candidates)}")
+    if skill:
+        paths.append(f"将技能 '{skill}' 上传/发布为 repo 级或 official 级技能后重试")
+    paths.append(f"调整节点 {node or '-'} 引用的技能为当前仓库可用的 repo/official 级技能")
+    if actual and actual != expected:
+        paths.append(f"如确需使用 {actual} 级技能，调整场景 scope 使其与技能 scope 一致"
+                     f"（当前场景 scope={expected or SCENE_SCOPE_REPO}）")
+    out = []
+    for p in paths:
+        if p and p not in out:
+            out.append(p)
+    return out
+
+
+def _violation(node, repo_key: str, expected: str, scene_id: str,
+               operator_id, on_error: str, cache: dict | None) -> dict | None:
+    """单节点一致性判决投影；``ok`` 时返回 None（供聚合器过滤）。"""
+    result = evaluate(node, repo_key, expected, scene_id=scene_id,
+                      operator_id=operator_id, on_error=on_error, cache=cache)
+    if result.get("ok"):
+        return None
+    return {
+        "node_id": result.get("node_id") or result.get("node_tag") or "",
+        "node_tag": result.get("node_tag") or result.get("node_id") or "",
+        "skill": result.get("skill") or "",
+        "skill_id": result.get("skill_id") or 0,
+        "actual_scope": result.get("actual_scope") or "",
+        "expected_scope": result.get("expected_scope") or expected,
+        "owner_id": result.get("owner_id") or "",
+        "source": result.get("source") or "",
+        "reason": result.get("reason") or "",
+        "root_cause": failure_root_cause(result),
+        "repair_paths": repair_paths(result),
+        "rebind_candidates": list(result.get("rebind_candidates") or []),
+    }
+
+
+def evaluate_scene_consistency(nodes, repo_key: str,
+                               scene_scope: str = SCENE_SCOPE_REPO, *,
+                               scene_id: str = "", operator_id: str | int = "",
+                               on_error: str = "",
+                               cache: dict | None = None) -> dict:
+    """场景级一致性校验（Issue #6249）：场景 scope 与其引用技能 scope。
+
+    保存/更新与派发前置共用同一判官（:func:`evaluate`）。``ok=False`` 时返回
+    ``root_cause``、至少一条 ``repair_paths`` 与逐节点 ``violations``（含改绑候选）。
+    """
+    expected = SCENE_SCOPE_REPO if scene_scope is None else (scene_scope or SCENE_SCOPE_REPO)
+    if cache is None:
+        cache = {}
+    violations = []
+    for node in nodes or []:
+        if not isinstance(node, dict):
+            continue
+        violations.append(_violation(node, repo_key, expected, scene_id,
+                                     operator_id, on_error, cache))
+    violations = [v for v in violations if v is not None]
+    if not violations:
+        return {"ok": True, "scene_scope": expected, "root_cause": "",
+                "message": "", "repair_paths": [], "violations": []}
+    root = ROOT_CAUSE_SCOPE_MISMATCH if any(
+        v["root_cause"] == ROOT_CAUSE_SCOPE_MISMATCH for v in violations
+    ) else violations[0]["root_cause"]
+    repairs = []
+    for v in violations:
+        for p in v["repair_paths"]:
+            if p not in repairs:
+                repairs.append(p)
+    return {
+        "ok": False,
+        "scene_scope": expected,
+        "root_cause": root,
+        "message": "；".join(v["reason"] for v in violations if v.get("reason")),
+        "repair_paths": repairs,
+        "violations": violations,
+    }
+
+
 def _mismatch(node: dict, expected_scope: str, skill: str, actual_scope: str,
               *, skill_id: int = 0, owner_id: str = "", source: str = "",
               reason: str = "", repo_key: str = "") -> dict:

@@ -61,3 +61,8 @@ pyyaml>=6.0
 # MR !3138 A9 顺手项：chat-file 落 xlsx 需 openpyxl（test capture xlsx bytes 依赖），
 # 与 pyyaml 同理声明版本下限，避免离线打包缺轮子。
 openpyxl>=3.1
+# Issue #5329: QA workstation runs `make lint` (scripts/check_f811.py F811 gate) in the
+# worker venv; without ruff the gate is permanently red in the QA environment. Preinstall
+# ruff with the worker deps. Version band mirrors pyproject [dev]/[worker]: the F811
+# baseline is tied to the ruff rule version, so keep it pinned (ruff>=0.6,<0.18).
+ruff>=0.6,<0.18

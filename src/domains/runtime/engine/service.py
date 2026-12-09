@@ -560,7 +560,8 @@ def _check_pool_engines_reachable(engine_ids: list, tag: str, repo_key: str = ""
 
 
 
-def _sync_event_failed(seq, reason: str, exit_code: int = 1, completed_at: str = ""):
+def _sync_event_failed(seq, reason: str, exit_code: int = 1, completed_at: str = "",
+                       failure_info: dict | None = None):
     """任务判死 → 回写关联事件完整终态（Issue #369）。
 
     对齐 event_pipeline._fail_event 语义：status=failed + result=reason + exit_code +
@@ -568,6 +569,8 @@ def _sync_event_failed(seq, reason: str, exit_code: int = 1, completed_at: str =
     事件 result/exit_code/completed_at 全空，排障零信息）。
     幂等：update_event_complete 自带终态保护（terminal→terminal 跳过），
     双主 scp 同步场景下两侧重复回写不冲突、不覆盖。
+    Issue #5098：可选 failure_info（error_class/retryable/suggested_action）显式透传，
+    保证派发期瞬时不可达耗尽判死时失败体可机器分流。
     """
     if not seq:
         return
@@ -576,7 +579,7 @@ def _sync_event_failed(seq, reason: str, exit_code: int = 1, completed_at: str =
         update_event_complete(
             seq, "failed", exit_code=exit_code,
             completed_at=completed_at or datetime.now(timezone.utc).isoformat(),
-            result=(reason or "")[:200])
+            result=(reason or "")[:200], failure_info=failure_info)
     except Exception as _e:
         log.warning(f"_sync_event_failed failed for seq={seq}: {_e}")
 
@@ -591,18 +594,28 @@ def _classify_pool_unreachable_reasons(c, engine_ids: list, pool_tag: str = "",
     - backend_degraded：后端健康态 claim_allowed 拒绝（Issue #3928 R2）
     - no_tag：无 pool_tag 对应能力
     - scope_mismatch：repo/user scope 不匹配
+    - engine_missing：绑定的引擎行在 agent_runtimes 已不存在（Issue #5098，永久错误）
     - unclassified：所有尺子都通过却仍被判不可达（防御分类漏网，绝不归 offline）
     Lock contract：调用方已持有 db_lock。
     """
     _buckets = {"offline": [], "stale_heartbeat": [], "backend_degraded": [],
-                "no_tag": [], "scope_mismatch": [], "unclassified": []}
+                "no_tag": [], "scope_mismatch": [], "engine_missing": [],
+                "unclassified": []}
     for _eid in engine_ids:
         try:
             _f = _engine_facts(c, _eid, pool_tag, repo_key, task_user_id)
         except Exception:
             _f = None
         if not _f:
-            _buckets["offline"].append(str(_eid))
+            # Issue #5098：区分「引擎行缺失」（永久配置错误）与「事实探测异常」
+            # （DB 抖动，按瞬时离线处理，避免一次查询异常把任务永久判死）。
+            _row_exists = True
+            try:
+                c.execute("SELECT 1 FROM agent_runtimes WHERE id=?", (int(_eid),))
+                _row_exists = bool(c.fetchone())
+            except Exception:
+                _row_exists = True
+            _buckets["engine_missing" if not _row_exists else "offline"].append(str(_eid))
             continue
         _name = _f["name"]
         if not _f["physical"]:
@@ -632,9 +645,12 @@ def _classify_pool_unreachable_reasons(c, engine_ids: list, pool_tag: str = "",
     return _buckets
 
 
-def _fail_task_with_reason(c, task_id: str, reason: str, now_iso: str = "", log_msg: str = ""):
+def _fail_task_with_reason(c, task_id: str, reason: str, now_iso: str = "", log_msg: str = "",
+                           failure_info: dict | None = None, errors_value: str | None = None):
     """把 queued 任务写成 failed + 同步事件终态（Issue #253/#1487 共用内核）。
 
+    ``errors_value``：可选，显式指定落库的 errors 列内容（Issue #5098 派发期瞬时
+    重试耗尽时保留结构化重试记录；缺省沿用历史行为写人类可读 reason）。
     Lock contract：调用方已持有 db_lock。
     """
     from datetime import datetime, timezone
@@ -644,7 +660,7 @@ def _fail_task_with_reason(c, task_id: str, reason: str, now_iso: str = "", log_
             "UPDATE agent_tasks SET status='failed', result_text='', errors=?, "
             "completed_at=?, stream_ended=1, exit_code=COALESCE(exit_code, 1) "
             "WHERE id=? AND status='queued'",
-            (reason, _now, task_id))
+            (errors_value if errors_value is not None else reason, _now, task_id))
         if c.rowcount:
             _rt_db.commit()
             log.warning(log_msg or f"task {task_id} failed: {reason[:120]}")
@@ -652,7 +668,8 @@ def _fail_task_with_reason(c, task_id: str, reason: str, now_iso: str = "", log_
             c.execute("SELECT event_seq FROM agent_tasks WHERE id=?", (task_id,))
             _es = c.fetchone()
             if _es and _es[0]:
-                _sync_event_failed(_es[0], reason, completed_at=_now)
+                _sync_event_failed(_es[0], reason, completed_at=_now,
+                                   failure_info=failure_info)
     except Exception as _e:
         log.warning(f"_fail_task_with_reason failed for task {task_id}: {_e}")
         try:
@@ -697,6 +714,240 @@ def _fail_task_chat_unclaimed(c, task_id: str, runtime_id: int, reason: str,
             _rt_db.rollback()
         except Exception:
             pass
+# ===== Issue #5098：派发期瞬时不可达判定（可重试 vs 永久）=====
+#: 可重试桶：任一命中即可退避重试（验收「混合原因任一瞬时即可重试」）。
+_DISPATCH_TRANSIENT_BUCKETS = ("offline", "stale_heartbeat", "backend_degraded")
+_DISPATCH_RETRY_CODE = "DISPATCH_TRANSIENT_RETRY"
+_DISPATCH_RETRY_EXHAUSTED_CODE = "DISPATCH_TRANSIENT_RETRY_EXHAUSTED"
+_DISPATCH_RETRY_LOG_TAG = "[DISPATCH_TRANSIENT_RETRY]"
+
+
+def _dispatch_retry_state(c, task_id: str):
+    """读取派发期重试状态：{status, errors_text, event_seq, parked_until}；无行 → None。
+
+    只在列存在时读 ``queue_parked_until``（旧库/精简测试 schema 缺列时退化为
+    「仅记 attempt、下轮直接重试」，不隐式改 schema）。Lock contract：调用方持有 db_lock。
+    """
+    try:
+        _cols = _table_columns("agent_tasks") or set()
+    except Exception:
+        _cols = set()
+    _has_park = "queue_parked_until" in _cols
+    _sel = "status, errors, event_seq" + (", queue_parked_until" if _has_park else "")
+    try:
+        c.execute(f"SELECT {_sel} FROM agent_tasks WHERE id=?", (task_id,))
+        _row = c.fetchone()
+    except Exception:
+        return None
+    if not _row:
+        return None
+    return {
+        "status": _row[0] or "",
+        "errors_text": _row[1] or "",
+        "event_seq": _row[2],
+        "parked_until": ((_row[3] or "") if _has_park and len(_row) > 3 else ""),
+        "has_park": _has_park,
+    }
+
+
+def _dispatch_retry_attempt(entries: list) -> int:
+    """errors 中已有的派发期重试最大 attempt（无记录 → 0）。"""
+    _attempts = []
+    for _e in (entries or []):
+        if isinstance(_e, dict) and _e.get("error_code") == _DISPATCH_RETRY_CODE:
+            try:
+                _attempts.append(int(_e.get("attempt") or 0))
+            except (TypeError, ValueError):
+                continue
+    return max(_attempts) if _attempts else 0
+
+
+def _dispatch_park_seconds(attempt: int) -> tuple[str, int]:
+    """按 sandbox_queue.park_backoffs() 梯度取第 attempt 次停放时长。
+
+    复用既有停放梯度（默认 60/300/900s，env ``GRAPE_SANDBOX_QUEUE_PARK_BACKOFFS``），
+    超出梯度取最后一档；梯度不可用时回退 60s。返回 (parked_until, seconds)。
+
+    不复用 ``sandbox_queue.park_backoff_seconds``：后者按 throttle streak 语义做
+    ``THROTTLE_STREAK_LIMIT`` 偏移（前几次命中恒落首档），而派发期重试的 attempt
+    是 1-based 直接映射梯度（首次 60s、第二次 300s），两者索引口径不同，故此处
+    直接读 ``park_backoffs()`` 保持梯度单源。
+    """
+    _secs = 60
+    try:
+        from src.domains.runtime.engine import sandbox_queue as _sq
+        _ladder = _sq.park_backoffs() or (60,)
+        _idx = min(max(int(attempt) - 1, 0), len(_ladder) - 1)
+        _secs = int(_ladder[_idx])
+    except Exception:
+        _secs = 60
+    _until = (datetime.now(timezone.utc) + timedelta(seconds=_secs)).isoformat()
+    return _until, _secs
+
+
+def _dispatch_record(code: str, attempt: int, max_retries: int,
+                     reason_detail: str, parked_until: str = "",
+                     park_secs: int = 0) -> dict:
+    """构造结构化重试/耗尽记录（Issues #5098）。
+
+    重试记录带 ``attempt/next_retry_at``，耗尽记录带 ``attempts``；两者都附机器
+    可读失败提示，供事件详情与再派发判断共用。
+    """
+    from src.domains.runtime.engine.transient_retry import (
+        DISPATCH_UNREACHABLE, failure_hints)
+    _rec = {
+        "error_code": code,
+        "error_class": DISPATCH_UNREACHABLE,
+        "max": max_retries,
+        "reason": reason_detail[:200],
+        **failure_hints(DISPATCH_UNREACHABLE),
+    }
+    if code == _DISPATCH_RETRY_EXHAUSTED_CODE:
+        _rec["attempts"] = attempt
+    else:
+        _rec.update({"attempt": attempt, "next_retry_at": parked_until,
+                     "park_seconds": park_secs})
+    return _rec
+
+
+def _without_dispatch_retry(entries: list) -> list:
+    """剔除上一轮的重试/耗尽记录，避免同一条 errors 累积多条重试噪声。"""
+    return [e for e in entries
+            if not (isinstance(e, dict)
+                    and e.get("error_code") in (_DISPATCH_RETRY_CODE,
+                                                _DISPATCH_RETRY_EXHAUSTED_CODE))]
+
+
+def _write_dispatch_exhausted(c, task_id: str, reason: str, reason_detail: str,
+                              entries: list, prior: int, max_retries: int) -> str:
+    """耗尽：落 exhausted 结构化记录 + 判死（failure_info 机器可读）。"""
+    from src.domains.runtime.engine.transient_retry import DISPATCH_UNREACHABLE
+    _exhausted = _dispatch_record(_DISPATCH_RETRY_EXHAUSTED_CODE, prior,
+                                  max_retries, reason_detail)
+    _records = _without_dispatch_retry(entries)
+    _records.append(_exhausted)
+    _attempts = int(_exhausted["attempts"] or 0)
+    _final_reason = f"{reason}；自动重试 {_attempts}/{max_retries} 次耗尽"
+    try:
+        log.error(f"{_DISPATCH_RETRY_LOG_TAG} task {task_id} transient dispatch "
+                  f"unreachable exhausted after {_attempts}/{max_retries} retries: "
+                  f"{reason_detail[:200]}")
+    except Exception:
+        pass
+    _fail_task_with_reason(
+        c, task_id, _final_reason, datetime.now(timezone.utc).isoformat(),
+        log_msg=f"task {task_id} failed: transient dispatch unreachable exhausted "
+                f"({_attempts}/{max_retries}, Issue #5098)",
+        failure_info={
+            "error_type": "DispatchError", "phase": "dispatch",
+            "message": _final_reason, "error_class": DISPATCH_UNREACHABLE,
+            "retryable": True, "suggested_action": "redispatch",
+            "attempts": _attempts, "max": max_retries,
+        },
+        errors_value=json.dumps(_records, ensure_ascii=False))
+    return "exhausted"
+
+
+def _write_dispatch_park(c, task_id: str, state: dict, records: list, *,
+                         attempt: int, max_retries: int, parked_until: str,
+                         park_secs: int) -> str:
+    """未耗尽：写 attempt/next_retry_at 到 errors，设停放列，保持 queued + 事件 pending。"""
+    try:
+        from src.domains.runtime.engine.transient_retry import (
+            TASK_ERROR_SLOTS as _slots, _prune_task_errors as _prune)
+        records = _prune(records, _slots)
+    except Exception:
+        records = records[-5:]
+    _sets = ["errors=?"]
+    _params = [json.dumps(records, ensure_ascii=False)]
+    if state["has_park"]:
+        _sets.append("queue_parked_until=?")
+        _params.append(parked_until)
+    # 刷新 900s 硬窗口计时基线（专用列存在时），避免重试期间被排队超时网再判死。
+    try:
+        from src.domains.runtime.engine.queued_baseline import (
+            queued_baseline_set_fragment as _qset)
+        _qsql, _qparam = _qset()
+    except Exception:
+        _qsql, _qparam = "", ()
+    _params.append(task_id)
+    try:
+        c.execute(
+            f"UPDATE agent_tasks SET {', '.join(_sets)}{_qsql} "
+            "WHERE id=? AND status='queued'",
+            tuple(_params[:-1]) + tuple(_qparam) + (_params[-1],))
+        if c.rowcount <= 0:
+            return "skipped"
+        _evt = state.get("event_seq")
+        if _evt:
+            try:
+                c.execute(
+                    "UPDATE events SET status='pending', result=? "
+                    "WHERE seq=? AND status IN ('running','pending','dispatched','queued')",
+                    (f"引擎瞬时不可达，已安排自动重试（{attempt}/{max_retries}，"
+                     f"下次约 {park_secs}s 后，Issue #5098）", _evt))
+            except Exception as _ee:
+                log.warning(f"{_DISPATCH_RETRY_LOG_TAG} task {task_id} sync event pending "
+                            f"failed: {_ee}")
+        _rt_db.commit()
+    except Exception as _we:
+        log.warning(f"{_DISPATCH_RETRY_LOG_TAG} task {task_id} park write failed: {_we}")
+        try:
+            _rt_db.rollback()
+        except Exception:
+            pass
+        return "skipped"
+    log.warning(f"{_DISPATCH_RETRY_LOG_TAG} task {task_id} transient dispatch unreachable "
+                f"-> retry {attempt}/{max_retries} parked {park_secs}s until {parked_until}")
+    return "parked"
+
+
+def _handle_dispatch_transient_unreachable(c, task_id: str, reason: str,
+                                           reason_detail: str) -> str:
+    """瞬时不可达 → 回队列 + 停放退避；耗尽 → 判死并写结构化失败体。
+
+    返回 ``parked``（已停放，事件保持 pending）/ ``skipped``（非 queued 或已在停
+    放窗口内，本轮不动）/ ``exhausted``（已判死）/ ``immediate``（重试关闭或状态
+    不可读，调用方按瞬时类直接判死）。Lock contract：调用方持有 db_lock。
+    """
+    from src.domains.runtime.engine.transient_retry import parse_task_errors
+    try:
+        from src.kernel.config import dispatch_transient_retry_max
+        _max = int(dispatch_transient_retry_max())
+    except Exception:
+        _max = 3
+    if _max <= 0:
+        # 配置关闭派发期瞬时重试 → 退化为旧行为（调用方按瞬时类直接判死并给
+        # 可重新派发建议），保留人类可读 errors 文案，不写结构化重试记录。
+        return "immediate"
+    _state = _dispatch_retry_state(c, task_id)
+    if not _state or _state["status"] != "queued":
+        return "skipped"
+    # 停放窗口内不重复消耗 attempt（sweep 约 60s 一轮，停放 300/900s 必须真正生效）。
+    _parked = _state.get("parked_until") or ""
+    if _parked:
+        try:
+            from src.domains.runtime.engine.health import parse_dt as _parse_dt
+            _ts = _parse_dt(_parked)
+            if _ts is not None and _ts > datetime.now(timezone.utc).timestamp():
+                return "skipped"
+        except Exception:
+            pass
+    _entries = parse_task_errors(_state["errors_text"])
+    _prior = _dispatch_retry_attempt(_entries)
+    _attempt = _prior + 1
+    if _attempt > _max:
+        return _write_dispatch_exhausted(c, task_id, reason, reason_detail,
+                                         _entries, _prior, _max)
+    _parked_until, _park_secs = _dispatch_park_seconds(_attempt)
+    _records = _without_dispatch_retry(_entries)
+    _records.append(_dispatch_record(_DISPATCH_RETRY_CODE, _attempt, _max,
+                                     reason_detail, _parked_until, _park_secs))
+    return _write_dispatch_park(c, task_id, _state, _records, attempt=_attempt,
+                                max_retries=_max, parked_until=_parked_until,
+                                park_secs=_park_secs)
+
+
 def _fail_task_pool_unreachable(c, task_id: str, engine_ids: list, pool_tag: str = "",
                                 repo_key: str = "", task_user_id: int = 0, note: str = "",
                                 explicit: bool = False):
@@ -705,7 +956,12 @@ def _fail_task_pool_unreachable(c, task_id: str, engine_ids: list, pool_tag: str
     claim / claim_by_tag 认领时发现 pool_engine_ids 内引擎全部不可达（离线/心跳过期/
     无 tag/scope 不符）时调用。满槽继续排队。替代原"清空 pool_engine_ids 放行全站"的降级。
 
-    Issue #1487 改动D：文案按引擎归类四类原因（离线/心跳过期/无对应标签能力/scope 不匹配）。
+    Issue #1487 改动D：文案按引擎归类原因（离线/心跳过期/无对应标签能力/scope 不匹配）。
+    Issue #5098：判死前先二分——
+    - 任一瞬时桶（offline/stale_heartbeat/backend_degraded）→ 回队列 + 停放退避，
+      事件保持 pending，attempt/max/next_retry_at 记入 task errors；耗尽才判死 + 告警；
+    - 仅永久桶（no_tag/scope_mismatch/engine_missing/unclassified）→ 立即判死并给
+      逐引擎原因码与可操作建议。混合原因按「任一瞬时即可重试」规则（验收 AC4）。
 
     Lock contract：调用方必须已持有 db_lock（与 _check_pool_engines_reachable 相同）。
     c 为调用方传入的已持有锁事务的 cursor；本函数内部 commit 并同步事件终态。
@@ -724,6 +980,8 @@ def _fail_task_pool_unreachable(c, task_id: str, engine_ids: list, pool_tag: str
         _parts.append(f"scope 不匹配（{', '.join(_buckets['scope_mismatch'])}）")
     if _buckets["backend_degraded"]:
         _parts.append(f"后端健康降级（{', '.join(_buckets['backend_degraded'])}）")
+    if _buckets["engine_missing"]:
+        _parts.append(f"引擎行缺失（{', '.join(_buckets['engine_missing'])}）")
     if _buckets["unclassified"]:
         _parts.append(f"未归类（{', '.join(_buckets['unclassified'])}）")
     _reason_detail = '；'.join(_parts) or '未知原因'
@@ -733,11 +991,38 @@ def _fail_task_pool_unreachable(c, task_id: str, engine_ids: list, pool_tag: str
     _lead = (f"指定引擎集合（{len(engine_ids)} 台）全部不可用"
              if explicit else f"绑定的 {len(engine_ids)} 台引擎全部不可达")
     _reason = (f"{_lead}，任务停止派发"
-               f"{'，标签=' + pool_tag if pool_tag else ''}：{_reason_detail}（Issue #253）")
+               f"{'，标签=' + pool_tag if pool_tag else ''}：{_reason_detail}"
+               f"（grape#253）")
     if note:
         _reason += f"；{note}"
-    _fail_task_with_reason(c, task_id, _reason, _now,
-                           log_msg=f"task {task_id} failed: pool engines {engine_ids} all unreachable (Issue #253)")
+    _transient = any(_buckets[_k] for _k in _DISPATCH_TRANSIENT_BUCKETS)
+    if _transient:
+        _outcome = _handle_dispatch_transient_unreachable(c, task_id, _reason, _reason_detail)
+        if _outcome in ("parked", "skipped", "exhausted"):
+            return
+        # immediate（配置关闭/状态不可读）→ 走下面瞬时类判死，仍然机器可读。
+    # 永久错误或瞬时类重试关闭 → 立即判死；failure_info 显式带 error_class/retryable/建议动作。
+    try:
+        from src.domains.runtime.engine.transient_retry import (
+            DISPATCH_PERMANENT, DISPATCH_UNREACHABLE, failure_hints)
+        _error_class = DISPATCH_UNREACHABLE if _transient else DISPATCH_PERMANENT
+        _hints = failure_hints(_error_class)
+    except Exception:
+        _error_class = "dispatch_unreachable_permanent"
+        _hints = {"retryable": False, "suggested_action": "manual_intervention"}
+    _failure_info = {
+        "error_type": "DispatchError", "phase": "dispatch",
+        "message": _reason, "error_class": _error_class,
+        "retryable": bool(_hints.get("retryable")),
+        "suggested_action": _hints.get("suggested_action", ""),
+    }
+    if _hints.get("action_label"):
+        _failure_info["action_label"] = _hints["action_label"]
+    _fail_task_with_reason(
+        c, task_id, _reason, _now,
+        log_msg=f"task {task_id} failed: pool engines {engine_ids} all unreachable "
+                f"({_error_class}, grape#253)",
+        failure_info=_failure_info)
 
 
 def _classify_unclaimed_reason(c, engine_ids: list, pool_tag: str = "",
@@ -882,7 +1167,7 @@ def _fail_task_pool_unhealthy(c, task_id: str, engine_ids: list, waited_seconds:
     _lead = (f"指定引擎集合（{len(engine_ids)} 台）不可用"
              if explicit else f"绑定的 {len(engine_ids)} 台引擎")
     _reason = (f"{_lead}（{_name_str}）在线但健康分不足，"
-               f"等待 {waited_seconds}s 未恢复，任务停止派发（Issue #253）")
+               f"等待 {waited_seconds}s 未恢复，任务停止派发（grape#253）")
     try:
         c.execute(
             "UPDATE agent_tasks SET status='failed', result_text='', errors=?, "
@@ -892,7 +1177,7 @@ def _fail_task_pool_unhealthy(c, task_id: str, engine_ids: list, waited_seconds:
         if c.rowcount:
             _rt_db.commit()
             log.warning(f"task {task_id} failed: pool engines {engine_ids} unhealthy "
-                        f"after {waited_seconds}s wait (Issue #253)")
+                        f"after {waited_seconds}s wait (grape#253)")
             c.execute("SELECT event_seq FROM agent_tasks WHERE id=?", (task_id,))
             _es = c.fetchone()
             if _es and _es[0]:
@@ -1192,7 +1477,7 @@ _TASK_COLUMNS = (
     "prompt, cwd, runtime_session_id, event_type, account, user_id, repo_gitcode_token, "
     "user_gitcode_token, "
     "env_extra, skill_files, server_url, sandbox_server_url, issue_session_id, project_info_files, project_info_meta, "
-    "knowledge_files, project_info_file_urls, knowledge_file_urls, attempts, pool_agent_type, affinity_runtime_id, pool_tag, pool_engine_ids, "
+    "knowledge_files, project_info_file_urls, knowledge_file_urls, attachments, attempts, pool_agent_type, affinity_runtime_id, pool_tag, pool_engine_ids, "
     "pool_engine_uids, pool_selector, engine_uid, engine_name_snapshot, "
     "pool_engine_source, pool_explicit, engine_priorities, "
     "status, stream_ended, self_reported, pending_since, "
@@ -2611,6 +2896,16 @@ def acquire_repo_dispatch_lease(repo_key: str) -> tuple[str, float]:
     return dispatch_lease_key, _lease_waited
 
 
+def _collect_dispatch_attachments(repo_key: str, issue_id: str, agent_type: str) -> list:
+    """Issue #4555：入队时采集 Issue 附件清单（复用 _attach_list，补 expires_at）。
+
+    仅对会消费附件的角色（vod/issue/coding）采集；失败降级空清单，不阻断入队。
+    角色门控与清单采集统一复用 ``issues_center.collect_task_attachments``。
+    """
+    from src.domains.runtime.issues_center import collect_task_attachments
+    return collect_task_attachments(repo_key, issue_id, agent_type)
+
+
 def enqueue_task(*, agent_session_id, runtime_id, prompt, cwd="",
                  runtime_session_id="", event_type="", account="", user_id=0,
                  repo_gitcode_token="", user_gitcode_token="", env_extra=None,
@@ -2618,6 +2913,7 @@ def enqueue_task(*, agent_session_id, runtime_id, prompt, cwd="",
                  skill="", skill_path="", skill_id=0, server_url="", issue_session_id="",
                  project_info_files=None, project_info_meta=None, knowledge_files=None,
                  project_info_file_urls=None, knowledge_file_urls=None,
+                 attachments=None,
                  pool_agent_type="", affinity_runtime_id=0, pool_tag="", pool_engine_ids="",
                  pool_engine_source="", pool_selector="", engine_priorities="",
                  pool_explicit=None, allow_user=True):
@@ -2796,6 +3092,12 @@ def enqueue_task(*, agent_session_id, runtime_id, prompt, cwd="",
     if knowledge_file_urls:
         knowledge_files = {k: ("" if k in knowledge_file_urls else v)
                            for k, v in (knowledge_files or {}).items()}
+    # Issue #4555：附件清单随任务 payload 下发；worker/direct 在 worktree 初始化后
+    # 物化到 {ws}/attachments/。调用方未显式传时按 Issue 采集（复用 _attach_list）。
+    if attachments is None:
+        attachments = _collect_dispatch_attachments(repo_key, issue_id, agent_type)
+    if not isinstance(attachments, list):
+        attachments = []
     env = dict(env_extra or {})
     for k, v in _collect_server_env(user_id, account, agent_type=agent_type).items():
         env.setdefault(k, v)
@@ -2945,6 +3247,7 @@ def enqueue_task(*, agent_session_id, runtime_id, prompt, cwd="",
                 "project_info_files": json.dumps(project_info_files), "project_info_meta": json.dumps(project_info_meta),
                 "knowledge_files": json.dumps(knowledge_files),
                 "project_info_file_urls": json.dumps(project_info_file_urls), "knowledge_file_urls": json.dumps(knowledge_file_urls),
+                "attachments": json.dumps(attachments, ensure_ascii=False),
                 "attempts": 0, "pool_agent_type": pool_agent_type or "", "affinity_runtime_id": affinity_runtime_id or 0,
                 "pool_tag": pool_tag or "", "pool_engine_ids": pool_engine_ids or "",
                 # Issue #646：uid 引用 + 引擎展示名快照（引擎删除后历史可读；失败不阻断任务创建）
@@ -12140,7 +12443,7 @@ def _check_stale_queued_tasks():
                 # 物理不可达 → 直接失败（不撕证放行全站）
                 if _reachable:
                     log.info(f"_check_stale_queued_tasks: engine(s) {_engine_ids} unhealthy but reachable, "
-                             f"wait window elapsed -> fail task {tid} (Issue #253)")
+                             f"wait window elapsed -> fail task {tid} (grape#253)")
                     _fail_task_pool_unhealthy(c, tid, _engine_ids, _STALE_QUEUED_THRESHOLD,
                                               explicit=bool(task_exp))
                 else:

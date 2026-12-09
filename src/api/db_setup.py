@@ -14825,22 +14825,20 @@ register_migration(
     post_check=_post_nickname_override_column,
 )
 
-# ===== Issue #5237：repo 作用域凭据多仓绑定集合（202612090002）=====
-# 内容：建 runtime_credential_repos 表 + 两条索引 + 存量 scope='repo' 单仓凭据回填
-# 一条绑定行（回填只 INSERT IGNORE，重复执行零写入）。新装库另有 _NEW_TABLES 登记；
-# 存量库靠本迁移（已盖 legacy-stamp 的库启动不跑 _create_tables()）。
-# 取号：原 PR 取 202611280004；合并进 integrate/batch2 时该号已被 issue4913
-# run-id-registry 占用（同号异名会被台账判已执行而永久跳过），故改用新号段
-# 202612090002（> 已发布基线 max 202612060001，且本树最大号 202612090001 之后）。
-from src.domains.runtime.migrations.credential_multi_repo_bindings import (  # noqa: E402
-    ensure_credential_repo_bindings as _fn_credential_repo_bindings,
-    verify_credential_repo_bindings as _post_credential_repo_bindings,
+# ===== Issue #4555：agent_tasks.attachments 附件派发清单（202612090002）=====
+# 派发 task payload 增加附件清单（复用 issues_center._attach_list 并补 expires_at），
+# worker/direct 据此物化到 {ws}/attachments/，prompt 引用真实本地路径、缺失降级签名 URL。
+# 新装库由 runtime/schema_ddl._AGENT_TASKS_DDL 直接带列；存量库靠本条登记式迁移补列。
+# 取号：rebase 到 weekly-mys@34026471ba 后基线末号为 202612090001，顺延取 202612090002
+# （原号 202612080001 已被基线 repo-host-failures 改名迁移占用，同号会被台账判已执行）。
+from src.domains.runtime.migrations.attachments_json_column import (  # noqa: E402
+    add_attachments_json_column as _fn_attachments_json_column,
+    verify_attachments_json_column as _post_attachments_json_column,
 )
 register_migration(
     version="202612090002",
-    name="credential-multi-repo-bindings",
+    name="issue4555-attachments-column",
     kind="safe",
     domains=("runtime",),
-    fn=_fn_credential_repo_bindings,
-    post_check=_post_credential_repo_bindings,
-)
+    fn=_fn_attachments_json_column,
+    post_check=_post_attachments_json_column,)
