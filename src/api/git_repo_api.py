@@ -3698,8 +3698,14 @@ def update_milestone(owner: str, repo: str, number: int, body: MilestoneUpdateBo
                     "code": 400,
                     "message": (f"更新里程碑 #{number} 需回填 due_on，但读回 due_on 为空"
                                 f"（该里程碑从未设置截止日）；请显式传 due_on。")})
-    data = _vcs_req(p, "PATCH", _vcs_url(owner, repo, f"/milestones/{number}", None, p),
-                    _repo_token(owner, repo, user, p), payload)
+    try:
+        data = _vcs_req(p, "PATCH", _vcs_url(owner, repo, f"/milestones/{number}", None, p),
+                        _repo_token(owner, repo, user, p), payload)
+    except HTTPException as e:
+        # PR #3462 审查 CS1-11：update 与 create 同口径，上游 403 补齐
+        # required_permission / upgrade_path / auth_type（凭据失效类原样返回）。
+        raise _structured_write_403(e, CAP_MILESTONES_WRITE, auth_type_of(user),
+                                    _MILESTONE_WRITE_ACTION_HINT)
     # Issue #2996：写后读回校验 due_on 落库（GitCode/GitHub 实证开关；v5 响应不回显），
     # 响应回显落库值；上游静默忽略 → 422；回读上游故障 → 502（update 有幂等键可重放）。
     data = _verify_milestone_due_on(owner, repo, user, p, data, due_on, number=number)

@@ -77,6 +77,21 @@ def test_create_milestone_403_has_required_permission_and_upgrade_path(monkeypat
     assert exc.detail["auth_type"] == "session_token"
 
 
+def test_update_milestone_403_has_required_permission_and_upgrade_path(monkeypatch):
+    """PR #3462 审查 CS1-11：update（PATCH）与 create 同口径补结构化 403。"""
+    _wire_failure(monkeypatch, _MILESTONE_DENIED_TEXT)
+    with pytest.raises(HTTPException) as ei:
+        gra.update_milestone("grape-dev", "grape", 3,
+                             gra.MilestoneUpdateBody(title="v1.0", due_on="2026-12-20"),
+                             user=_USER, p=_P)
+    exc = ei.value
+    assert exc.status_code == 403, "上游状态码必须原样透传"
+    assert _MILESTONE_DENIED_TEXT in exc.detail["message"]
+    assert exc.detail["required_permission"] == gra.CAP_MILESTONES_WRITE
+    assert "GRAPE_CLI_MODE=USER" in exc.detail["upgrade_path"]
+    assert exc.detail["auth_type"] == "session_token"
+
+
 def test_milestone_create_403_apig_keeps_error_code_with_upgrade(monkeypatch):
     _wire_failure(monkeypatch, _APIG_TEXT)
     with pytest.raises(HTTPException) as ei:

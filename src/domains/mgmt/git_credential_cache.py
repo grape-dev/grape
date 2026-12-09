@@ -41,14 +41,18 @@ FAILURE_TTL_ENV = "GIT_CREDENTIAL_FAILURE_TTL_S"
 # · TTL=300s：与 repo_bot_status 的探活缓存 TTL（GRAPE_BOT_TOKEN_PROBE_TTL 默认
 #   300s）同量级——同一仓库的凭据在探活窗口内复用，平台侧轮换传播到本缓存的延迟
 #   容忍 ≤300s。单位秒；0 = 关闭缓存与 single-flight（逐请求解析）。
-# · FAILURE_TTL：None = 失败不进入缓存。
-#   <undecided: 需要解析失败到自愈的实测时延，用于收敛失败窗口>。单位秒；0 = 失败不缓存。
-# · MAX：None = 不设硬上限（不做容量裁剪）。
-#   <undecided: 需要生产单进程活跃「仓库 × 身份」组合数与单条内存上限测量>。单位条。
+# · FAILURE_TTL：30s = 解析失败后的快速失败窗口（PR #3462 审查 CS4-22 定值）。
+#   来源口径：CLI 单条 git 命令整条重试节奏在 10s 量级（#3504 实测），30s 覆盖
+#   「一次失败 → 命令重试 → 换新会话」窗口，窗口内不再重复解析（防解析风暴）；
+#   超窗后自愈重试。单位秒；0 = 失败不缓存。
+# · MAX：4096 = 防御性容量上限（PR #3462 审查 CS4-22 定值），非业务语义。
+#   来源口径：13 台 worker × 常用「仓库 × 身份」组合百量级 ≈ 数干条，4096 留量级余量；
+#   条目只存进程内 token 字符串，单条 KB 级。单位条；0 = 不做容量裁剪。
+#   超限先清扫已过期条目，再按 LRU 淘汰最旧条目。
 TTL_DEFAULT_S = 300.0
-MAX_ENTRIES_DEFAULT = None  # <undecided: 需要生产单进程活跃「仓库 × 身份」组合数与单条内存上限测量；None = 不设硬上限>
+MAX_ENTRIES_DEFAULT = 4096  # 防御性上限，非业务值（见上）
 RESOLVE_TIMEOUT_DEFAULT_S = 3.0
-FAILURE_TTL_DEFAULT_S = None  # <undecided: 需要解析失败到自愈的实测时延；None = 失败不进入缓存>
+FAILURE_TTL_DEFAULT_S = 30.0  # 快速失败窗口（见上），超窗后自愈重试
 
 TIMEOUT_ERROR_CODE = "CREDENTIAL_RESOLVE_TIMEOUT"
 
@@ -106,7 +110,8 @@ def _env_max_entries() -> int | None:
     if not raw:
         return MAX_ENTRIES_DEFAULT
     try:
-        return max(1, int(raw))
+        value = int(raw)
+        return None if value <= 0 else value
     except ValueError:
         if (MAX_ENTRIES_ENV, raw) not in _bad_env_warned:
             _bad_env_warned.add((MAX_ENTRIES_ENV, raw))
@@ -264,7 +269,7 @@ def _finish_success(key: str, flight: "_Flight", claim_epoch: int, value: dict,
     with _lock:
         if _epoch == claim_epoch:
             _entries[key] = [value, now + ttl, now]
-            _bound_entries_locked()
+            _bound_entries_locked(now)
             if _inflight.get(key) is flight:
                 _inflight.pop(key, None)
     flight.value = value
@@ -301,26 +306,25 @@ def _finish_failure(key: str, flight: "_Flight", claim_epoch: int,
     })
 
 
-def _bound_entries_locked() -> None:
+def _bound_entries_locked(now: float) -> None:
     limit = _env_max_entries()
-    if limit is None:
-        _warn_undecided(
-            "max_entries",
-            "max entries undecided, no hard cap is applied (set "
-            f"{MAX_ENTRIES_ENV} to enable capacity trimming)")
+    if limit is None:  # 显式 0 = 关闭容量裁剪
         return
+    # PR #3462 审查 CS4-22：超限时先清扫全部过期条目（不再等逐次读命中），
+    # 再按 LRU 淘汰，避免「过期条目占坑 → 有效条目被提前淘汰」。
+    for k in [k for k, e in _entries.items() if e[1] <= now]:
+        _entries.pop(k, None)
     while len(_entries) > limit:
         _entries.popitem(last=False)
 
 
 def _bound_failures_locked() -> None:
     limit = _env_max_entries()
-    if limit is None:
-        _warn_undecided(
-            "max_entries",
-            "max entries undecided, no hard cap is applied (set "
-            f"{MAX_ENTRIES_ENV} to enable capacity trimming)")
+    if limit is None:  # 显式 0 = 关闭容量裁剪
         return
+    now = time.monotonic()
+    for k in [k for k, f in _failures.items() if f[1] <= now]:
+        _failures.pop(k, None)
     while len(_failures) > limit:
         _failures.pop(next(iter(_failures)))
 

@@ -1568,25 +1568,31 @@ def sync_nickname_on_login(grape_user_id: str, provider: str, external_name: str
     if not new_name:
         return False
     try:
+        # PR #3462 审查 CS7-10：读旧名、判条件、写回必须在同一把锁/同一事务内完成，
+        # 且 UPDATE 自带 nickname_override=0 条件——否则两次登录并发时，
+        # 「读→判→写」之间的手动接管会被后到的自动同步覆盖。行数=0 表示未命中
+        # （账号已接管/已删除/昵称已同值），按无需同步处理。
         with db_lock:
             c = _mg_db.cursor()
             c.execute(
-                "SELECT nickname, nickname_override FROM grape_accounts WHERE id=?",
+                "SELECT nickname FROM grape_accounts WHERE id=? AND nickname_override=0",
                 (grape_user_id,),
             )
             row = c.fetchone()
-        if not row:
-            return False
-        old_name = row[0] or ""
-        if row[1] or new_name == old_name:
-            return False
-        with db_lock:
-            c = _mg_db.cursor()
+            if not row:
+                return False
+            old_name = row[0] or ""
+            if new_name == old_name:
+                return False
             c.execute(
-                "UPDATE grape_accounts SET nickname=?, updated_at=datetime('now') WHERE id=?",
+                "UPDATE grape_accounts SET nickname=?, updated_at=datetime('now') "
+                "WHERE id=? AND nickname_override=0",
                 (new_name, grape_user_id),
             )
+            changed = c.rowcount
             _mg_db.commit()
+        if not changed:
+            return False
     except Exception as e:
         log.warning(f"Sync nickname failed for user {grape_user_id} provider {provider}: {e}")
         return False

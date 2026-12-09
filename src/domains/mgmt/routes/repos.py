@@ -35,29 +35,9 @@ REPOS_CACHE_TTL = 1800  # 30 分钟（避免频繁触发 GitCode N+1 权限查�
 
 # 托管仓库元数据（name/full_name）刷新 TTL（秒）：进入托管列表页时按仓库
 # 从 GitCode 拉取最新仓库名并回写本地，避免每次请求全量拉取。
-# 300 沿用同域 repo_bot_status 探活缓存 TTL 的 300s 档位（GRAPE_BOT_TOKEN_PROBE_TTL，
-# src/domains/mgmt/repo_bot_status.py；该处按换券频率与上游限流给出 rationale），
-# 属同量级上游读取缓存窗口，非本刷新路径的实测值；env 可覆盖。
-MANAGED_REPO_META_TTL = float(
-    os.environ.get("GRAPE_MANAGED_REPO_META_TTL_SECONDS", "300") or 300)
-# 刷新时间表的防御性上界（进程内内存封顶，非业务语义）：超限按刷新时间淘汰最旧一半。
-# 4096 与同域路由层既有进程内字典上界同档位（routes/settings.py::_SUBMIT_HITS_MAX_KEYS、
-# user/webhook_alignment.py::_COOLDOWN_MAX），非本路径的实测最终值。
-_MANAGED_META_CACHE_MAX = 4096
-# 单仓元数据拉取请求超时（秒）：与 runtime/vcs issue_poll_breaker 的 /repos 探测
-# 同口径（PROBE_TIMEOUT_SECONDS=5：批量 8 并发实测正常响应 <1s，留 3 倍抖动余量）。
-# 超时按失败处理，列表回退本地旧值。
-_MANAGED_META_FETCH_TIMEOUT_S = 5
-_managed_meta_refreshed_at: dict[str, float] = {}
-_managed_meta_lock = threading.Lock()
-# 后台刷新的进程内单飞状态：请求只入队，由常驻单线程执行器落地，避免读路径
-# 同步访问上游，也避免每次请求新建线程。已有刷新在队/在飞时后续请求直接跳过，
-# 待其结束后由下一次列表请求重新触发。
-_managed_meta_refresh_guard = threading.Lock()
-_managed_meta_refresh_inflight = False
-_managed_meta_refresh_done = threading.Event()
-_managed_meta_refresh_done.set()
-_managed_meta_refresh_executor: "concurrent.futures.ThreadPoolExecutor | None" = None
+# 托管仓库元数据刷新已拆到独立模块（PR #3462 审查 CS1-01）：
+# src/domains/mgmt/managed_repo_metadata.py；本文件只保留兼容入口。
+from src.domains.mgmt import managed_repo_metadata as _managed_meta_refresh_mod
 
 # 单轮多平台回源的整轮截止时间（秒）：超时平台按失败处理，避免单个 provider 挂起
 # 长期占用 singleflight key、拖住首次同步请求。
@@ -3806,164 +3786,16 @@ def repair_host(owner: str, repo: str, provider: str = Query("", description="�
             "message": "托管已修复（webhook 已就绪）" if _use_path_b else "托管已修复（bot 已加入成员，webhook 已就绪）"}
 
 
-def _managed_meta_is_stale(repo_key: str, now: float) -> bool:
-    if MANAGED_REPO_META_TTL <= 0:
-        return True
-    with _managed_meta_lock:
-        ts = _managed_meta_refreshed_at.get(repo_key)
-    return ts is None or now - ts > MANAGED_REPO_META_TTL
-
-
-def _mark_managed_meta_refreshed(repo_key: str, now: float) -> None:
-    with _managed_meta_lock:
-        _managed_meta_refreshed_at[repo_key] = now
-        if len(_managed_meta_refreshed_at) > _MANAGED_META_CACHE_MAX:
-            ordered = sorted(_managed_meta_refreshed_at.items(), key=lambda kv: kv[1])
-            for key, _ in ordered[:len(ordered) // 2]:
-                _managed_meta_refreshed_at.pop(key, None)
-
-
-def _refresh_managed_repo_metadata(user: dict, repos: list[dict]) -> None:
-    """后台按仓库最新元数据兜底刷新（Issue #6277），不运行在读路径上。
-
-    GitCode 侧仓库改名后本地托管登记仍留旧名；后台按仓库当前名向 GitCode 拉取
-    最新 name/full_name，命中改名时回写本地记录的展示字段。只更新 name/full_name，
-    不改 repo_key 主键与 webhook/凭据，避免列表查询触发跨域迁移。
-
-    失败一律回退本地缓存旧值（fail-open）：单个仓库查询/回写失败不影响列表。
-    """
-    if not repos:
-        return
-    from src.kernel.repo_key import parse_repo_key
-    from src.domains.runtime.public import VcsApiClient, list_vcs_platforms
-
-    username = str(user.get("username") or "")
-    if not username:
-        try:
-            from src.domains.mgmt.auth.grape_account_db import get_grape_account_by_id
-            username = (get_grape_account_by_id(user.get("id")) or {}).get("username", "") or ""
-        except Exception:
-            username = ""
-    user_id = user.get("id") or 0
-    try:
-        known_platforms = set(list_vcs_platforms())
-    except Exception:
-        known_platforms = set()
-
-    token_cache: dict[str, str] = {}
-    now = time.time()
-    for r in repos:
-        repo_key = r.get("repo_key") or ""
-        if not repo_key or not _managed_meta_is_stale(repo_key, now):
-            continue
-        provider, owner, repo_name = parse_repo_key(repo_key)
-        if not owner or not repo_name:
-            _mark_managed_meta_refreshed(repo_key, now)
-            continue
-        if known_platforms and provider not in known_platforms:
-            _mark_managed_meta_refreshed(repo_key, now)
-            continue
-        if provider not in token_cache:
-            token_cache[provider] = _probe_repo_token(username, user_id, provider)
-        token = token_cache[provider]
-        if not token:
-            # 无 token 时同样写入刷新时间：否则该仓每次列表请求都重复探测 token。
-            _mark_managed_meta_refreshed(repo_key, now)
-            continue
-        try:
-            info = VcsApiClient(provider, token, owner, repo_name).get_repo_info(
-                timeout=_MANAGED_META_FETCH_TIMEOUT_S) or {}
-        except Exception as e:
-            log.warning(f"managed metadata refresh: get_repo_info failed for {repo_key}: {e}")
-            _mark_managed_meta_refreshed(repo_key, now)
-            continue
-        if not isinstance(info, dict) or info.get("error"):
-            _mark_managed_meta_refreshed(repo_key, now)
-            continue
-
-        new_full = str(info.get("full_name") or "").strip()
-        if not new_full:
-            new_full = str(info.get("path_with_namespace") or "").strip()
-        new_name = str(info.get("name") or "").strip()
-        if not new_full:
-            _mark_managed_meta_refreshed(repo_key, now)
-            continue
-        new_owner, _, new_repo = new_full.rpartition("/")
-        new_name = new_name or new_repo
-        if not new_owner or not new_repo:
-            _mark_managed_meta_refreshed(repo_key, now)
-            continue
-
-        # 基准取存储行值：repo_key 不随改名更新，以它为基准会让短路条件恒不成立。
-        current_full = str(r.get("full_name") or "").strip()
-        stored_name = str(r.get("repo_name") or "")
-        if new_full == current_full and new_name == stored_name:
-            _mark_managed_meta_refreshed(repo_key, now)
-            continue
-
-        if user_db.update_managed_repo_metadata(repo_key, new_owner, new_name, new_full):
-            r["repo_owner"] = new_owner
-            r["repo_name"] = new_name
-            r["full_name"] = new_full
-            try:
-                from src.kernel import repo_rename
-                repo_rename.remember_rename(
-                    provider, info.get("id") or "", current_full, new_full,
-                    source="managed_list_refresh")
-            except Exception as e:
-                log.debug(f"managed metadata refresh: rename cache write skipped: {e}")
-        _mark_managed_meta_refreshed(repo_key, now)
-
-
-def _run_managed_repo_metadata_refresh(user: dict, repos: list[dict]) -> None:
-    """后台执行一次元数据刷新；任何异常吞掉并记日志，不影响列表响应。"""
-    global _managed_meta_refresh_inflight
-    try:
-        _refresh_managed_repo_metadata(user, repos)
-    except Exception as e:
-        log.warning(f"managed metadata refresh: background task failed: {e}")
-    finally:
-        with _managed_meta_refresh_guard:
-            _managed_meta_refresh_inflight = False
-            _managed_meta_refresh_done.set()
+# 兼容入口：测试与既有调用方仍按原私有名访问（#6277 刷新链已拆出）。
+_managed_meta_refreshed_at = _managed_meta_refresh_mod.refreshed_at
 
 
 def _wait_managed_meta_refresh(timeout: float = 0) -> bool:
-    """等待本轮后台刷新结束；当前无在飞刷新视为已结束。"""
-    with _managed_meta_refresh_guard:
-        event = _managed_meta_refresh_done
-        if not _managed_meta_refresh_inflight:
-            return True
-    return event.wait(timeout)
+    return _managed_meta_refresh_mod.wait(timeout)
 
 
 def _schedule_managed_repo_metadata_refresh(user: dict, repos: list[dict]) -> None:
-    """列表请求只登记后台刷新后立即返回，不在读路径上访问上游。
-
-    进程内单飞：已有刷新在队/在飞时直接跳过，常驻执行器的线程只在首次登记时创建。
-    """
-    global _managed_meta_refresh_inflight, _managed_meta_refresh_executor
-    if not repos:
-        return
-    with _managed_meta_refresh_guard:
-        if _managed_meta_refresh_inflight:
-            return
-        _managed_meta_refresh_inflight = True
-        _managed_meta_refresh_done.clear()
-        if _managed_meta_refresh_executor is None:
-            _managed_meta_refresh_executor = concurrent.futures.ThreadPoolExecutor(
-                max_workers=1, thread_name_prefix="managed-repo-meta-refresh")
-        executor = _managed_meta_refresh_executor
-    try:
-        # 快照与请求响应解耦：后台回写不会改动本次响应正在读取的行。
-        executor.submit(_run_managed_repo_metadata_refresh, user, [dict(r) for r in repos])
-    except Exception as e:
-        log.warning(f"managed metadata refresh: schedule failed: {e}")
-        with _managed_meta_refresh_guard:
-            _managed_meta_refresh_inflight = False
-            _managed_meta_refresh_done.set()
-            if _managed_meta_refresh_executor is executor:
-                _managed_meta_refresh_executor = None
+    _managed_meta_refresh_mod.schedule(user, repos)
 
 
 @router.get("/managed", operation_id="repos_managed", summary="List managed repositories", description="Lists repositories hosted by the platform for the current user. Issue #4962: ?q=<substring> filters rows by project name or repo key (name / full_name / <provider>:<owner>/<repo>, case-insensitive, trimmed), every row carries is_favorite/favorite_at, and favorited rows always sort first (most recently favorited first).")
