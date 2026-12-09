@@ -1769,7 +1769,7 @@ def set_runtime_credential_scope(cid: str, scope: str, repo_key: str, owner_id: 
 def delete_runtime_credential(cid: str) -> int:
     """删除凭据行 + 清理其多仓绑定行（Issue #5237，避免孤儿绑定）。"""
     with _any_cursor(write=True) as c:
-        c.execute("DELETE FROM runtime_credential_repos WHERE credential_id=?", (str(cid),))
+        c.execute("DELETE FROM grape_t_runtime_credential_repos WHERE credential_id=?", (str(cid),))
         c.execute("DELETE FROM runtime_credentials WHERE id=?", (str(cid),))
         return int(c.rowcount or 0)
 
@@ -2432,7 +2432,7 @@ def purge_runtime_credential(cid: str, detach_sessions: bool = True,
             c.execute(f"DELETE FROM agent_runtimes WHERE id IN ({ph})", tuple(rids))
             out["engines"] = int(c.rowcount or 0)
         # Issue #5237：凭据吊销同事务清理多仓绑定行（Issue #646 显式清理链覆盖新表）
-        c.execute("DELETE FROM runtime_credential_repos WHERE credential_id=?", (cid_s,))
+        c.execute("DELETE FROM grape_t_runtime_credential_repos WHERE credential_id=?", (cid_s,))
         c.execute("DELETE FROM runtime_credentials WHERE id=?", (cid_s,))
         out["deleted"] = int(c.rowcount or 0)
     return out
@@ -3159,8 +3159,8 @@ def credential_repo_keys(credential_id: int) -> list[str]:
     if cid <= 0:
         return []
     with _any_cursor() as c:
-        c.execute("SELECT repo_key FROM runtime_credential_repos "
-                  "WHERE credential_id=? ORDER BY id", (cid,))
+        c.execute("SELECT repo_key FROM grape_t_runtime_credential_repos "
+                  "WHERE credential_id=? ORDER BY seq, id", (cid,))
         bound = [str(r[0] or "") for r in (c.fetchall() or [])]
         c.execute("SELECT COALESCE(repo_key,''), COALESCE(owner_id,''), COALESCE(scope,'') "
                   "FROM runtime_credentials WHERE id=?", (cid,))
@@ -3196,8 +3196,8 @@ def credential_repo_map(credential_ids=None) -> dict[int, list[str]]:
     with _any_cursor() as c:
         for chunk in chunks:
             ph = ",".join(["?"] * len(chunk))
-            c.execute("SELECT credential_id, repo_key FROM runtime_credential_repos "
-                      f"WHERE credential_id IN ({ph}) ORDER BY id", tuple(chunk))
+            c.execute("SELECT credential_id, repo_key FROM grape_t_runtime_credential_repos "
+                      f"WHERE credential_id IN ({ph}) ORDER BY seq, id", tuple(chunk))
             for cid, key in (c.fetchall() or []):
                 out.setdefault(int(cid), []).append(str(key or ""))
     return out
@@ -3216,6 +3216,7 @@ def set_credential_repos(credential_id: int, repo_keys, scope: str = "") -> list
     keys = _norm_repo_keys(repo_keys)
     if cid <= 0:
         return []
+    from src.kernel.id_gen import uuid7_str
     with _any_cursor(write=True) as c:
         if scope == "repo":
             c.execute("SELECT COALESCE(repo_key,''), COALESCE(owner_id,'') "
@@ -3223,10 +3224,11 @@ def set_credential_repos(credential_id: int, repo_keys, scope: str = "") -> list
             row = c.fetchone()
         else:
             row = None
-        c.execute("DELETE FROM runtime_credential_repos WHERE credential_id=?", (cid,))
-        for key in keys:
-            c.execute("INSERT OR IGNORE INTO runtime_credential_repos "
-                      "(credential_id, repo_key) VALUES (?,?)", (cid, key))
+        c.execute("DELETE FROM grape_t_runtime_credential_repos WHERE credential_id=?", (cid,))
+        for _seq, key in enumerate(keys):
+            c.execute("INSERT OR IGNORE INTO grape_t_runtime_credential_repos "
+                      "(id, credential_id, repo_key, seq) VALUES (?,?,?,?)",
+                      (uuid7_str(), cid, key, _seq))
         if scope == "repo" and keys:
             primary = keys[0]
             if not row or (row[0] or "", row[1] or "") != (primary, primary):
@@ -7990,7 +7992,7 @@ def _cred_visibility_where(org_id: str = "", personal_org: bool = True,
         return (
             " AND (scope='global' OR (scope='user' AND owner_name=?)"
             f" OR repo_key IN ({ph}) OR owner_id IN ({ph})"
-            " OR id IN (SELECT credential_id FROM runtime_credential_repos"
+            " OR id IN (SELECT credential_id FROM grape_t_runtime_credential_repos"
             f" WHERE repo_key IN ({ph})))",
             [uname, *_expanded, *_expanded, *_expanded])
     return " AND (scope='global' OR (scope='user' AND owner_name=?))", [uname]

@@ -2224,8 +2224,13 @@ def _vcs_req(provider: str, method: str, url: str, token: str, body: dict | None
             _auth_fields = auth_failure_fields(
                 e.status_code, e.message or str(e), provider_name=provider)
             _detail.update(_auth_fields)
-            _detail["message"] = attribute_message(
-                _detail.get("message") or msg, _auth_fields)
+            if e.status_code == 401 and _cred_source == "user":
+                # 用户本人凭据 401 的处置是重新登录/绑定本人账号（#4411）；token_resolve
+                # 的通用 recovery 指向「仓库凭据被上游拒绝」，不能套用到用户凭据上。
+                _detail["recovery"] = _detail.get("message") or ""
+            else:
+                _detail["message"] = attribute_message(
+                    _detail.get("message") or msg, _auth_fields)
         raise HTTPException(status_code=e.status_code, detail=_detail)
     except UpstreamTimeoutError as e:
         _log_upstream_failure(method, provider, url, 504, str(e), kind="upstream timeout")

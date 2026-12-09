@@ -417,7 +417,7 @@ _NEW_TABLES = [
     ("runtime_credentials", _RUNTIME_CREDENTIALS_DDL),
     # Issue #5237：repo 作用域凭据多仓绑定集合表（新装库在此首跑；存量库由注册式
     # 迁移 202612090002 建表 + 存量回填）。
-    ("runtime_credential_repos", _RUNTIME_CREDENTIAL_REPOS_DDL),
+    ("grape_t_runtime_credential_repos", _RUNTIME_CREDENTIAL_REPOS_DDL),
     # issue_state: 保留创建（session_store.py 兜底读取 + 测试引用），
     # C5 DROP 条件性跳过（生产环境确认无孤儿后才删，测试环境保留）
     ("issue_state", _ISSUE_STATE_DDL),
@@ -14826,7 +14826,7 @@ register_migration(
 )
 
 # ===== Issue #5237：repo 作用域凭据多仓绑定集合（202612090002）=====
-# 内容：建 runtime_credential_repos 表 + 两条索引 + 存量 scope='repo' 单仓凭据回填
+# 内容：建 grape_t_runtime_credential_repos 表 + 两条索引 + 存量 scope='repo' 单仓凭据回填
 # 一条绑定行（回填只 INSERT IGNORE，重复执行零写入）。新装库另有 _NEW_TABLES 登记；
 # 存量库靠本迁移（已盖 legacy-stamp 的库启动不跑 _create_tables()）。
 # 取号：原 PR 取 202611280004；合并进 integrate/batch2 时该号已被 issue4913
