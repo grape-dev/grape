@@ -579,7 +579,8 @@ def get_member_permission_status(token: str, owner: str, repo: str, username: st
                 continue
             log.warning(f"get_member_permission failed: {e}")
             return {"status": code, "data": None}
-    raise _RateLimitedError(f"GitCode API rate limited: {last}")
+    raise _RateLimitedError(f"GitCode API rate limited: {last}",
+                            headers=getattr(last, "headers", None))
 
 
 def get_member_permission(token: str, owner: str, repo: str, username: str,
@@ -595,7 +596,16 @@ def get_member_permission(token: str, owner: str, repo: str, username: str,
     return res["data"] if res["status"] == 200 else None
 
 class _RateLimitedError(RuntimeError):
-    """GitCode API 限流标记（重试耗尽后抛出），调用方可捕获以提示"稍后重试"。"""
+    """GitCode API 限流标记（重试耗尽后抛出），调用方可捕获以提示「稍后重试」。
+
+    Issue #6160 复审：保留触发限流的那次上游响应头（`headers`，可能为 None），
+    让 `_vcs_error_map.upstream_retry_after` 能读到真实的 `Retry-After`——
+    只在报文里拼文本会让「等待时长取上游头」失效、恒回落 60s 兜底。
+    """
+
+    def __init__(self, message, headers=None):
+        super().__init__(message)
+        self.headers = headers
 
 def fetch_repos_with_role(api_token: str) -> list[dict]:
     """获取用户的项目成员仓库，标注 is_admin。
@@ -624,12 +634,7 @@ def fetch_repos_with_role(api_token: str) -> list[dict]:
         log.info(f"fetch_repos page {page}: type={type(data).__name__}, len={len(data) if isinstance(data, (list, dict)) else '?'}")
         if not data:
             break
-        items = data if isinstance(data, list) else []
-        if not items and isinstance(data, dict):
-            for key in ("data", "list", "items", "content"):
-                if key in data and isinstance(data[key], list):
-                    items = data[key]
-                    break
+        items = _project_items(data)
         for r in items:
             full_name = r.get("full_name", "")
             if not full_name or "/" not in full_name:
@@ -654,6 +659,59 @@ def fetch_repos_with_role(api_token: str) -> list[dict]:
         page += 1
     log.info(f"fetch_repos total: {len(repos)} repos (current_user={current_user})")
     return repos
+
+def _project_items(payload) -> list:
+    """GitCode 列表响应 → 项目行列表（容忍裸数组 / {data|list|items|content} 包装）。
+
+    与 `fetch_repos_with_role` 同口径：上游同族端点在不同版本上给过
+    `[...]` / `{"data": [...]}` / `{"list": [...]}` 三种形态，调用方不该各自猜。
+    """
+    if isinstance(payload, list):
+        return payload
+    if isinstance(payload, dict):
+        for key in ("data", "list", "items", "content"):
+            value = payload.get(key)
+            if isinstance(value, list):
+                return value
+    return []
+
+
+def fetch_org_repos(api_token: str, owner: str, page: int = 1,
+                    per_page: int = 100) -> dict:
+    """GitCode 组织仓库单页拉取（Issue #5231）。
+
+    `GET /api/v5/orgs/{owner}/repos?page=&per_page=` —— 组织命名空间下的仓库清单
+    （含私有仓；可见性由 token 权限决定）。返回：
+
+    ``{"items": [...], "page": int, "per_page": int, "total": int}``
+
+    ``total`` 优先取响应体里的总数，取不到回 0（调用方按「短页即止」收敛）。
+    上游 4xx 抛 ``UpstreamAPIError``（携带真实状态码），网络失败抛
+    ``RuntimeError("Cannot reach GitCode API: ...")`` —— 归类成结构化原因由上层做，
+    这里绝不折成空列表（空列表必须区分「真的没有」与「没拉到」）。
+    """
+    if not api_token:
+        raise RuntimeError("GitCode API Token 未配置")
+    name = str(owner or "").strip()
+    if not name:
+        raise ValueError("owner is required")
+    page = max(1, int(page or 1))
+    per_page = max(1, min(int(per_page or 100), 100))
+    url = (f"{API_BASE}/orgs/{urllib.parse.quote(name, safe='')}/repos"
+           f"?page={page}&per_page={per_page}")
+    payload = _req("GET", url, api_token)
+    items = _project_items(payload)
+    total = 0
+    if isinstance(payload, dict):
+        for key in ("total", "total_count", "total_num"):
+            try:
+                total = int(payload.get(key) or 0)
+            except (TypeError, ValueError):
+                total = 0
+            if total:
+                break
+    return {"items": items, "page": page, "per_page": per_page, "total": total}
+
 
 def get_user_gitcode_login_status(api_token: str) -> tuple[str, int]:
     """Issue #3563: (login, status) 变体——透出上游状态码，不抛契约不变。
@@ -1837,13 +1895,144 @@ def _github_check_installation(api_token: str) -> str:
         "然后撤销授权（https://github.com/settings/applications）并重新登录。"
     )
 
+_GITHUB_RENAME_HINT = (
+    "仓库可能已改名（上游 3xx 重定向未跟随）：请核对 owner/repo 是否为仓库最新名称，"
+    "或用改名后的仓库名重试"
+)
+
+
+def _api_base_of(url: str) -> str:
+    """url → scheme://host[:port]（用于在同源上拼回查 URL，不写死 api.github.com）。"""
+    try:
+        parts = urllib.parse.urlsplit(url or "")
+    except Exception:  # noqa: BLE001 - 畸形 URL 按「不可派生」处理
+        return ""
+    if not parts.scheme or not parts.netloc:
+        return ""
+    return f"{parts.scheme}://{parts.netloc}"
+
+
+def _full_name_from_api_url(url: str) -> str:
+    """上游 API URL → `owner/repo`（`/repos/{owner}/{repo}/…` 形态）；其它形态返空串。"""
+    try:
+        segments = [s for s in urllib.parse.urlsplit(url or "").path.split("/") if s]
+    except Exception:  # noqa: BLE001
+        return ""
+    if len(segments) >= 3 and segments[0].lower() == "repos":
+        owner = urllib.parse.unquote(segments[1])
+        repo = urllib.parse.unquote(segments[2])
+        return f"{owner}/{repo}" if owner and repo else ""
+    return ""
+
+
+def _repo_id_from_api_url(url: str) -> str:
+    """上游 API URL → 仓库 id（`/repositories/{id}/…` 形态）；其它形态返空串。
+
+    GitHub 的仓库改名重定向落点就是 id 形式（用户反馈 22917：Location=
+    `https://api.github.com/repositories/1445031888`），是改名映射的天然主键。
+    """
+    try:
+        segments = [s for s in urllib.parse.urlsplit(url or "").path.split("/") if s]
+    except Exception:  # noqa: BLE001
+        return ""
+    if len(segments) >= 2 and segments[0].lower() == "repositories":
+        return segments[1] if segments[1].isdigit() else ""
+    return ""
+
+
+def _canonical_from_repo_id(repo_id: str, base_url: str, token: str) -> str:
+    """仓库 id → 规范 `owner/repo`（先查改名缓存，miss 才回查一次上游）。"""
+    from src.kernel import repo_rename
+
+    cached = repo_rename.full_name_for_id("github", repo_id)
+    if cached:
+        return cached
+    base = _api_base_of(base_url)
+    if not base:
+        return ""
+    try:
+        data = _github_req("GET", f"{base}/repositories/{repo_id}", token=token,
+                           _resolve_rename=False)
+    except Exception as e:  # noqa: BLE001 - 回查失败不影响本次请求结果
+        log.debug(f"_canonical_from_repo_id: lookup {repo_id} failed: {e}")
+        return ""
+    if not isinstance(data, dict):
+        return ""
+    full = str(data.get("full_name") or "").strip()
+    return full if "/" in full else ""
+
+
+def _remember_github_rename(requested_url: str, final_url: str, token: str) -> None:
+    """请求被上游重定向后，把「旧名 → 新名」写入以仓库 id 为主键的缓存（Issue #5407）。
+
+    两条落点形态都支持：
+    - `Location: /repos/{new_owner}/{new_repo}/…` → 直接解析新名；
+    - `Location: /repositories/{id}/…` → 用 id 回查 `full_name`（结果进 id 缓存，
+      后续同仓请求不再回查）。
+    """
+    from src.kernel import repo_rename
+
+    old_full = _full_name_from_api_url(requested_url)
+    if not old_full:
+        return
+    repo_id = _repo_id_from_api_url(final_url)
+    new_full = _full_name_from_api_url(final_url)
+    if not new_full and repo_id:
+        new_full = _canonical_from_repo_id(repo_id, final_url, token)
+    if not new_full:
+        return
+    repo_rename.remember_rename("github", repo_id, old_full, new_full,
+                                source="upstream_redirect")
+
+
+def _redact_url_query(url: str) -> str:
+    """URL 只保留 scheme://host/path：query 可能带凭据（如 access_token），不进对外文案。"""
+    try:
+        parts = urllib.parse.urlsplit(url or "")
+    except Exception:  # noqa: BLE001
+        return ""
+    if not parts.scheme or not parts.netloc:
+        return ""
+    return f"{parts.scheme}://{parts.netloc}{parts.path}"
+
+
+def _redirect_actionable_message(err: urllib.error.HTTPError, url: str,
+                                 body_text: str = "") -> str:
+    """3xx 未能跟随 → 面向使用者的可操作文案（不含 token、不出现裸 HTTPError 文案）。"""
+    from src.kernel.upstream_http import location_of as _location_of
+
+    location = _location_of(getattr(err, "headers", None))
+    shown = _redact_url_query(location)
+    parts = [f"{_GITHUB_RENAME_HINT}（HTTP {err.code}）"]
+    if shown and _api_base_of(location) and _api_base_of(location) != _api_base_of(url):
+        parts.append(f"上游重定向到异域 {shown}，已拒绝跨域跟随（凭据不外带）")
+    elif shown:
+        parts.append(f"上游重定向落点 {shown}")
+    else:
+        parts.append("上游 3xx 未携带 Location，无法自动跟随")
+    if body_text:
+        parts.append(f"上游响应: {body_text.strip()[:200]}")
+    return "；".join(parts)
+
+
 def _github_req_with_headers(method: str, url: str, token: str = "",
-                             body: dict | None = None) -> tuple[dict, dict]:
+                             body: dict | None = None,
+                             _resolve_rename: bool = True) -> tuple[dict, dict]:
     """GitHub API 请求，返回 ``(解析后的 JSON, 响应头小写映射)``。
 
     Issue #3386：部分能力只能从响应头判断（如 ``X-OAuth-Scopes``），
     原 ``_github_req`` 直接丢弃 headers。这里保留完整响应头，供 scope 探测使用；
     ``_github_req`` 继续委托本函数，保持存量调用方零改动。
+
+    Issue #5407（仓库改名 307/308）：
+    - 请求走上游唯一入口 `open_with_policy`，由 `_FollowOnceRedirect` 跟随一次并
+      原样重放（301/302/307/308 保留 method/body/头），替换 urllib 默认语义
+      （默认对 307/308 的 POST 直接抛错、301/302 又降级成 GET）；
+    - 跟随后的落点由 `resp.geturl()` 取到，解析出规范 ``owner/repo`` 并写入
+      仓库 id 主键的改名缓存（``_remember_github_rename``）；
+    - 无法跟随（跨域 / 无 Location / 二次 3xx）不再裸露 ``HTTP Error 307``，
+      而是抛带「仓库可能已改名」指引的 ``UpstreamAPIError``。
+    - ``_resolve_rename=False``：回查规范名时的内部调用，跳过改名回写（防递归）。
     """
     headers = {
         "Content-Type": "application/json",
@@ -1867,10 +2056,21 @@ def _github_req_with_headers(method: str, url: str, token: str = "",
     try:
         with external_call_span("vcs", _span_target,
                                 {"vcs.method": method, "vcs.path": _span_target}) as _span:
-            with urllib.request.urlopen(req, timeout=upstream_timeout_seconds()) as resp:
+            from src.kernel.upstream_http import open_with_policy as _open_policy
+            # Issue #5407：上游唯一入口跟随一次 3xx（307/308 原样重放），由
+            # `_FollowOnceRedirect` 保证 method/body 不丢；urllib 默认对 307 POST 直接抛错。
+            with _open_policy(req, timeout=upstream_timeout_seconds()) as resp:
                 raw = resp.read().decode()
                 resp_headers = {str(k).lower(): str(v)
                                 for k, v in (resp.headers.items() if resp.headers else [])}
+                if _resolve_rename:
+                    # Issue #5407：跟随后的落点解析出规范 owner/repo，写入改名缓存。
+                    try:
+                        _final_url = str(getattr(resp, "geturl", lambda: url)() or url)
+                        if _final_url and _final_url != url:
+                            _remember_github_rename(url, _final_url, token)
+                    except Exception as _rn_e:  # noqa: BLE001 - 改名回写失败不影响请求
+                        log.debug(f"_github_req_with_headers: rename remember skipped: {_rn_e}")
                 if _span is not None:
                     try:
                         _span.set_attribute("http.status_code", int(getattr(resp, "status", 0) or 0))
@@ -1880,21 +2080,26 @@ def _github_req_with_headers(method: str, url: str, token: str = "",
                     return json.loads(raw), resp_headers
                 return {}, resp_headers
     except urllib.error.HTTPError as e:
-        body = e.read().decode(errors="replace")
-        raise UpstreamAPIError(method, url, e.code, body, provider="GitHub")
+        raw = e.read().decode(errors="replace")
+        from src.kernel.upstream_http import is_redirect_code as _is_redirect
+
+        if _resolve_rename and _is_redirect(e.code):
+            raise UpstreamAPIError(method, url, e.code,
+                                   _redirect_actionable_message(e, url, raw),
+                                   provider="GitHub") from None
+        raise UpstreamAPIError(method, url, e.code, raw, provider="GitHub")
     except urllib.error.URLError as e:
         raise RuntimeError(f"Cannot reach GitHub API: {e.reason}")
 
 
-def _github_req(method: str, url: str, token: str = "",
-                body: dict | None = None) -> "dict | list":
-    """GitHub API 请求（解析后的 JSON）。
+def _github_req(method: str, url: str, token: str = "", body: dict | None = None,
+                _resolve_rename: bool = True) -> dict:
+    """GitHub 请求的薄封装：返回解析后的 JSON。
 
-    返回类型是**逐端点而变**的：单对象接口回 dict，列表接口（如 `.../deliveries`）
-    回 list——注解据实写成 `dict | list`，调用方按形态判读（`probe_github_webhook_ping`
-    已用 `isinstance(list)` 兼容），不要假设恒为 dict。
+    端点若返回列表（分页/列表类），本层按上游原样返回同一对象；调用方按端点语义取用。
     """
-    data, _headers = _github_req_with_headers(method, url, token=token, body=body)
+    data, _headers = _github_req_with_headers(method, url, token=token, body=body,
+                                              _resolve_rename=_resolve_rename)
     return data
 
 
@@ -2925,6 +3130,253 @@ def vcs_user_permission_status(provider: str, token: str, owner: str, repo: str,
     if res.get("status") in (401, 403, 404):
         return {"state": "denied", "is_maintainer": False, "role": "", "access_level": 0}
     return {"state": "unknown", "is_maintainer": False, "role": "", "access_level": 0}
+
+
+# ── Issue #5472：仓库级 bot 凭据有效性校验 / 失效清理 ──────────────────────
+# 「库里有令牌」不等于「机器人仍有仓库权限」。托管/修复托管/存量修复统一走
+# 本校验；401/403/404 或权限不足判失效，由调用方清理并回落邀请流程。
+_BOT_WRITE_ROLES = ("admin", "maintain", "push")
+# <undecided: 数值 40 为临时工程占位（GitLab access_level 数字枚举未在官方 API
+# 文档明示，存厂商文档缺口）；定案证据缺口见 docs/issue-5472/pending-values.md>
+_BOT_WRITE_ACCESS_LEVEL = 40
+
+
+def _bot_cred_result(state: str, reason: str, http_code: int = 0,
+                     permission=None) -> dict:
+    return {"usable": state == "valid", "state": state, "reason": reason,
+            "http_code": int(http_code or 0), "permission": permission or {}}
+
+
+def validate_repo_bot_credential(provider: str, token: str, owner: str,
+                                 repo: str, bot_username: str = "") -> dict:
+    """校验仓库级 bot 在该仓是否仍有可写权限（Issue #5472）。
+
+    返回 ``{"usable": bool, "state": "valid"|"invalid"|"unknown",
+    "reason": str, "http_code": int, "permission": dict}``。
+
+    判据（与托管邀请口径一致）：
+    - GitHub：GET /repos/{o}/{r} 的 ``permissions`` 含 admin/maintain/push；
+    - Gitee 系（gitcode/gitee）：协作者权限 access_level >= 40（或 permission=admin）；
+    - 401/403/404：明确失效（令牌被吊销 / 机器人已离仓 / 仓库不可见）；
+    - 429/5xx/网络异常：``unknown``——不作失效结论，避免误删有效凭据。
+    """
+    if not token:
+        return _bot_cred_result("invalid", "credential_missing")
+    username = str(bot_username or "").strip()
+    if not username:
+        try:
+            from src.domains.mgmt.vcs import create_provider
+            info = create_provider(provider).verify_token(token) or {}
+            username = str(info.get("login") or info.get("username") or "") if isinstance(info, dict) else ""
+        except Exception as e:  # noqa: BLE001
+            code = _extract_http_code(e)
+            if code in (401, 403, 404):
+                return _bot_cred_result("invalid", "credential_rejected", code)
+            return _bot_cred_result("unknown", "identity_unverifiable", code)
+        if not username:
+            return _bot_cred_result("unknown", "identity_unverifiable")
+
+    try:
+        dialect = _dialect_of(provider)
+    except Exception as e:  # noqa: BLE001
+        log.warning(f"validate_repo_bot_credential: unknown provider {provider}: {e}")
+        return _bot_cred_result("unknown", "provider_unknown")
+
+    if dialect == "github_web":
+        try:
+            import urllib.parse as _up
+            data = _github_req(
+                "GET",
+                f"{_GITHUB_API_BASE}/repos/{_up.quote(owner, safe='')}/{_up.quote(repo, safe='')}",
+                token)
+        except Exception as e:  # noqa: BLE001
+            code = _extract_http_code(e)
+            if code in (401, 403, 404):
+                return _bot_cred_result("invalid", "credential_rejected", code)
+            return _bot_cred_result("unknown", "upstream_unavailable", code)
+        perms = (data.get("permissions") or {}) if isinstance(data, dict) else {}
+        if any(bool(perms.get(k)) for k in _BOT_WRITE_ROLES):
+            return _bot_cred_result("valid", "write_permission", permission=perms)
+        return _bot_cred_result("invalid", "insufficient_permission", permission=perms)
+
+    if dialect == "gitlab_v4":
+        try:
+            from src.domains.mgmt.vcs import create_provider
+            perm = create_provider(provider).get_collaborator_permission(
+                token, owner, repo, username)
+        except Exception as e:  # noqa: BLE001
+            code = _extract_http_code(e)
+            # GitLab 已不再吞异常：4xx（令牌被吊销/机器人离仓/仓库不可见）= invalid，
+            # 5xx/网络 = unknown（不清理有效凭据，Issue #5472 复审）。
+            if code in (401, 403, 404):
+                return _bot_cred_result("invalid", "credential_rejected", code)
+            return _bot_cred_result("unknown", "upstream_unavailable", code)
+        if not isinstance(perm, dict) or not perm:
+            return _bot_cred_result("unknown", "permission_unverifiable")
+        try:
+            level = int(perm.get("access_level", 0) or 0)
+        except (TypeError, ValueError):
+            level = 0
+        if level >= _BOT_WRITE_ACCESS_LEVEL or str(perm.get("permission", "")).lower() == "admin":
+            return _bot_cred_result("valid", "write_permission", permission=perm)
+        return _bot_cred_result("invalid", "insufficient_permission", permission=perm)
+
+    # Gitee 系 v5：协作者权限接口
+    try:
+        from src.domains.runtime.public import get_platform_card
+        card = get_platform_card(provider)
+        base = (getattr(card, "api_base", "") or API_BASE).rstrip("/")
+    except Exception:
+        base = API_BASE
+    import urllib.parse as _up
+    url = (f"{base}/repos/{_up.quote(owner, safe='')}/{_up.quote(repo, safe='')}"
+           f"/collaborators/{_up.quote(username, safe='')}/permission")
+    try:
+        data = _req("GET", url, token) or {}
+    except _RateLimitedError:
+        return _bot_cred_result("unknown", "rate_limited", 429)
+    except Exception as e:  # noqa: BLE001
+        code = _extract_http_code(e)
+        if code in (401, 403, 404):
+            return _bot_cred_result("invalid", "credential_rejected", code)
+        return _bot_cred_result("unknown", "upstream_unavailable", code)
+    if not isinstance(data, dict):
+        return _bot_cred_result("unknown", "permission_unverifiable")
+    try:
+        level = int(data.get("access_level", 0) or 0)
+    except (TypeError, ValueError):
+        level = 0
+    if level >= _BOT_WRITE_ACCESS_LEVEL or str(data.get("permission", "")).lower() == "admin":
+        return _bot_cred_result("valid", "write_permission", permission=data)
+    return _bot_cred_result("invalid", "insufficient_permission", permission=data)
+
+
+def revoke_bot_token_best_effort(provider: str, token: str) -> bool:
+    """尽力撤销上游 bot 令牌（Issue #5472）；平台适配器无 revoke 能力时返回 False。
+
+    平台 PAT 通常不允许第三方代撤销，本函数不阻断调用方：能撤就撤，不能撤由
+    凭据行删除 + 审计记录兜底（令牌随即不再被平台读取）。
+    """
+    if not token:
+        return False
+    try:
+        from src.domains.mgmt.vcs import create_provider
+        _revoke = getattr(create_provider(provider), "revoke_token", None)
+        return bool(_revoke(token)) if callable(_revoke) else False
+    except Exception as e:  # noqa: BLE001
+        log.warning(f"revoke_bot_token_best_effort failed provider={provider}: {e}")
+        return False
+
+
+# Issue #5472：仓库级凭据删除的单一实现（repo_manager / mgmt.public 共用口径）。
+# 口径常量定义在域根（src.domains.mgmt），避免 public 反向依赖本模块私有符号。
+from src.domains.mgmt import REPO_CRED_TYPES_ALL as _REPO_CRED_TYPES_ALL
+
+
+def purge_repo_credential_types(repo_key: str, cred_types=_REPO_CRED_TYPES_ALL,
+                                *, token: str = "", provider: str = "") -> dict:
+    """删除指定类型的仓库级凭据行（单一实现），可选尽力撤销上游令牌。
+
+    只做「删凭据行（+ 可选 revoke）」，不动 managed_repos 历史列；需要清 legacy
+    列的调用方在拿到结果后自行处理。返回 ``{repo_key, provider, deleted, revoked}``。
+    """
+    from src.kernel.repo_key import parse_repo_key, to_repo_key
+    rk = to_repo_key(repo_key) or str(repo_key or "")
+    prov = provider or (parse_repo_key(rk)[0] if rk else "")
+    deleted: dict[str, int] = {}
+    try:
+        from src.domains.insight import public as _insight_public
+        for ct in tuple(cred_types or ()):
+            try:
+                deleted[ct] = int(_insight_public.delete_repo_credential_value(rk, ct) or 0)
+            except Exception as e:  # noqa: BLE001
+                log.warning(f"purge_repo_credential_types: delete {ct} failed "
+                            f"repo={rk}: {e}")
+    except Exception as e:  # noqa: BLE001
+        log.warning(f"purge_repo_credential_types: insight public unavailable "
+                    f"repo={rk}: {e}")
+    _revoked = revoke_bot_token_best_effort(prov, token) if token else False
+    return {"repo_key": rk, "provider": prov, "deleted": deleted, "revoked": _revoked}
+
+
+def invalidate_repo_bot_credentials(repo_key: str, provider: str = "",
+                                    reason: str = "", token: str = "",
+                                    *, cred_types=None, clear_webhook_columns: bool = True,
+                                    revoke_token: bool = True) -> dict:
+    """删除失效的仓库级 bot/webhook 凭据并清 legacy 列（Issue #5472）。
+
+    默认口径（托管/级联清理）：删 bot/webhook/workflows_write 行，清 bot 与 webhook
+    列，并按 ``revoke_token`` 尽力撤销令牌。存量修复脚本调用
+    ``invalidate_stale_bot_credential``（只删 bot 行、保留 webhook 凭据/密钥与平台
+    webhook 列、不 revoke），避免破坏 path B 的验签链路与不可逆撤销 PAT。
+    返回 ``{repo_key, deleted, revoked}``。
+    """
+    _ctypes = _REPO_CRED_TYPES_ALL if cred_types is None else tuple(cred_types or ())
+    _purged = purge_repo_credential_types(
+        repo_key, _ctypes, token=(token if revoke_token else ""), provider=provider)
+    rk = _purged["repo_key"]
+    prov = _purged["provider"]
+    deleted = _purged["deleted"]
+    _revoked = _purged["revoked"]
+
+    try:
+        import re as _re_col
+        from src.domains.mgmt.user import db as _udb
+        _db = _udb._mg_db
+        _db_lock = _udb.db_lock
+        _bot_col = ""
+        _wh_col = ""
+        try:
+            from src.domains.mgmt.vcs import create_provider
+            _prov_obj = create_provider(prov)
+            _bot_col = _prov_obj.token_storage_field() or ""
+            _wh_col = _prov_obj.webhook_token_field() or ""
+        except Exception:
+            pass
+        _sets = ["bot_token_status=''"]
+        if _bot_col and _re_col.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", _bot_col):
+            _sets.append(f"{_bot_col}=''")
+        if clear_webhook_columns:
+            _sets.append("webhook_secret=''")
+            if _wh_col and _re_col.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", _wh_col):
+                _sets.append(f"{_wh_col}=''")
+        with _db_lock:
+            c = _db.cursor()
+            c.execute(f"UPDATE managed_repos SET {', '.join(_sets)} WHERE repo_key=?", (rk,))
+            _db.commit()
+    except Exception as e:  # noqa: BLE001
+        try:
+            _db.rollback()
+        except Exception:
+            pass
+        log.warning(f"invalidate_repo_bot_credentials: clear legacy columns failed "
+                    f"repo={rk}: {e}")
+
+    try:
+        from src.domains.mgmt.auth.audit import log_audit
+        log_audit("repo_bot_credential_invalidated", detail={
+            "repo_key": rk, "provider": prov, "reason": reason or "",
+            "deleted": deleted, "token_revoked": _revoked,
+            "cred_types": list(_ctypes),
+            "webhook_columns_cleared": bool(clear_webhook_columns),
+        })
+    except Exception as e:  # noqa: BLE001
+        log.warning(f"invalidate_repo_bot_credentials: audit failed repo={rk}: {e}")
+    return {"repo_key": rk, "deleted": deleted, "revoked": _revoked}
+
+
+def invalidate_stale_bot_credential(repo_key: str, provider: str = "",
+                                    reason: str = "", token: str = "") -> dict:
+    """存量修复专用：只删 rc bot 行，保留 webhook 凭据/密钥与平台 webhook 列，不 revoke。
+
+    ``scripts/repair_stale_repo_credentials.py --execute`` 必须走本入口：path B
+    （github/gitlab/无全局 bot 的 gitee）验签依赖 ``webhook_secret``，清空会让
+    webhook 判 unmanaged 404；同时 GitLab PAT 撤销不可逆，存量修复不默认撤销。
+    """
+    return invalidate_repo_bot_credentials(
+        repo_key, provider, reason=reason, token=token,
+        cred_types=("bot",), clear_webhook_columns=False, revoke_token=False)
+
 
 
 def vcs_user_permission(provider: str, token: str, owner: str, repo: str, login: str) -> dict:

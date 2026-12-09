@@ -174,7 +174,13 @@ def _long_running_minutes() -> int:
 
 _QUEUED_STALE_TXT = "中断：queued 超时无 worker 认领（sweeper 兜底回收）"
 
-_DEAD_RUNTIME_TXT = "中断：running/dispatched 悬空，所属 runtime 已离线或不存在（sweeper 兜底回收）"
+def _dead_runtime_reason(runtime_id, last_seen, last_seen_age_min: float,
+                         threshold_min: int) -> str:
+    return (f"中断：running/dispatched 悬空，所属 runtime #{runtime_id} 二次复核仍为 offline；"
+            f"最后心跳 {last_seen or '未知'}（距今 {last_seen_age_min:.0f} 分钟，"
+            f"阈值 {threshold_min} 分钟），判定依据：重启护栏外 + 二次心跳证据确认离线"
+            f"（sweeper 兜底回收）")
+
 
 _LONG_RUNNING_TXT = "中断：running/dispatched 超长未收敛（sweeper 兜底回收，worker 任务超时阈值 1h）"
 _IDLE_RUNNING_TXT = ("中断：running 任务长时间无执行消息（complete/fail 回报丢失，"
@@ -199,15 +205,16 @@ _TIMEOUT_TXT = "中断：running 超时无活跃任务执行记录（sweeper 兜
 #: 收敛由 _converge_timeline_events 按被引用任务的终态完成。
 _TIMELINE_EVENT_TYPES = SYSTEM_TRACE_EVENT_TYPES  # 唯一口径：src.kernel.system_trace_events
 _TIMELINE_REF_TXT = ("时间线留痕（非执行事件）：关联任务 {tid} 终态 {st}；"
-                     "本行只记录重派/停摆/阻塞诊断，执行结果看该任务与原事件。")
+                     "本行只记录重派/停摆/阻塞/处置诊断，执行结果看该任务与原事件。")
 
 # pending_self_report 任务的执行流活跃窗：主控重启会把「worker 还在跑」的 REMOTE 任务转成
 # pending_self_report（等 worker 自报），此后任务不再属于 queued/dispatched/running。
 # 事件层回收若只认这三个状态（见 sweep_stuck_events_once），就会把仍在产执行流的事件判
 # failed —— 实测 2026-11-24：coding 事件 18:12 被判失败，同一任务 18:15 仍在写消息。
-# 这里按 task_messages 活跃度补判。窗口值与任务侧共用（liveness 模块单一来源），避免
-# 「任务侧 600 / 事件侧被 env 改成 900」这类判据分叉。
-from src.domains.runtime.engine.liveness import (  # noqa: E402
+# 这里按 task_messages 活跃度 + 有效进展补判（Issue #5222：判定走 liveness.classify_progress，
+# 窗口与任务侧共用 liveness 模块单一来源），避免「任务侧 600 / 事件侧被 env 改成 900」判据分叉。
+# 别名保留：源级守卫（tests/runtime/test_pending_self_report_convergence.py）断言两侧同一对象。
+from src.domains.runtime.engine.liveness import (  # noqa: E402,F401
     PENDING_STREAM_ACTIVE_WINDOW_SECONDS as _PENDING_STREAM_ACTIVE_WINDOW_SECONDS,
 )
 
@@ -755,9 +762,19 @@ def _stale_session_dirs(ttl: float) -> list[str]:
 def _pending_self_report_live_seqs(cursor, seqs, batch: int | None = None) -> set:
     """pending_self_report 事件里「worker 仍在产执行流」的 seq 集合（活跃窗内）。
 
-    判据与任务侧活跃流豁免同源（`liveness.PENDING_STREAM_ACTIVE_WINDOW_SECONDS`）：
-    task_messages 最新一条 created_at 距 now < 窗口。数据缺失（无消息/解析失败）一律
-    不豁免：宁可照旧回收，也不留一个永远判不死的僵尸事件。
+    判据与任务侧同源（Issue #1071 + Issue #4902 + Issue #5222）：窗口取
+    `liveness.progress_stall_window_seconds()`（env `LIVENESS_PROGRESS_STALL_SECONDS`，
+    与任务侧缺省进展窗同一来源），判定用 `liveness.classify_progress`——不再各写一份
+    `< window` 比较。模块别名 `_PENDING_STREAM_ACTIVE_WINDOW_SECONDS` 仍保留（活跃窗
+    与源级守卫），但判死口径已收敛到这个函数。
+
+    Issue #5222 判据变化：只有 reasoning 在输出（工具调用/消息产出都超窗）的执行，
+    原先恒被当作「活跃」（reasoning 也是 task_messages 行）→ 事件永远不回收；
+    现在按同一把尺子判：reasoning 在窗内且有效进展未超豁免上限 → 仍豁免（有界）；
+    超上限或执行流也停了 → 判 stalled，事件照旧可回收。
+
+    数据缺失（无消息/解析失败/无任务行）一律不豁免：宁可照旧回收，也不留一个永远
+    判不死的僵尸事件。
 
     健壮性：IN 查询按 `batch`（默认 200）分片，避免僵尸规模大时一次绑定撞驱动参数上限；
     某一批探测失败只让该批不豁免，并在日志里带数量（log.error），不让整轮静默失效
@@ -768,52 +785,143 @@ def _pending_self_report_live_seqs(cursor, seqs, batch: int | None = None) -> se
     _batch = int(batch or _PROBE_BATCH)
     from datetime import datetime, timezone
 
+    from src.domains.runtime.engine import liveness as _lv
     from src.domains.runtime.engine.health import parse_dt
     now_ts = datetime.now(timezone.utc).timestamp()
     out = set()
-    pend = []
-    # ① 事件 → pending 任务
+    pend = []      # [(event_seq, task_id, since_epoch)]
+    # ① 事件 → pending 任务（连带取本轮计时基线：started_at > created_at > pending_since）
     for i in range(0, len(seqs), _batch):
         chunk = list(seqs)[i:i + _batch]
         ph = ",".join("?" * len(chunk))
         try:
             cursor.execute(
-                f"SELECT event_seq, id FROM agent_tasks WHERE event_seq IN ({ph}) "
+                f"SELECT event_seq, id, started_at, created_at, pending_since "
+                f"FROM agent_tasks WHERE event_seq IN ({ph}) "
                 "AND status='pending_self_report'", chunk)
-            pend.extend((r[0], r[1]) for r in cursor.fetchall() if r[0] is not None)
+            for _row in cursor.fetchall() or []:
+                if _row[0] is None:
+                    continue
+                _since = None
+                for _raw in (_row[2], _row[3], _row[4]):
+                    if not str(_raw or "").strip():
+                        continue
+                    try:
+                        _e = parse_dt(str(_raw))
+                    except Exception:
+                        _e = None
+                    if _e is not None:
+                        _since = float(_e)
+                        break
+                pend.append((_row[0], _row[1], _since))
         except Exception as e:
             log.error(f"sweeper: pending task probe failed for {len(chunk)} event seq(s), "
                       f"treat as not exempt: {e}")
     if not pend:
         return out
-    # ② 任务 → 最新消息时刻（只在候选任务集上查）
+    # ② 任务 → 四类时间戳（一次分片查询，按 id DESC 取每类最新一条即可早停）
     ids = list(dict.fromkeys(r[1] for r in pend))
-    latest = {}
+    stamps = {}
+    # ②b 任务 → 最近一条结构化心跳（type='heartbeat'）——「进程存活」信号，与四类
+    # 时间戳双轨独立（#5165：executor 周期写 heartbeat 行，只证明进程活着、不算进展）。
+    # 事件侧与任务侧同口径（scheduler._sweep_no_progress_tasks 的双轨判活：
+    # 「无有效进展」且「无新心跳」才判死）——heartbeat-only 任务（长构建/静默期）事件侧
+    # 必须同样豁免，否则任务侧不回炉、事件侧被回收，两侧分叉（#1071/#5165 误判形态）。
+    hb_latest = {}
+    from src.domains.runtime.engine.timeout_policy import (
+        DEFAULT_SILENT_WINDOW_SECONDS as _HB_SILENT,
+        derive_heartbeat_interval as _derive_hb_interval,
+        derive_stale_window as _derive_stale_window,
+    )
+
+    def _hb_stale_window() -> float:
+        """心跳 stale 窗口——与任务侧 timeout_policy 单源同口径（env 可覆盖）。
+
+        事件侧（本函数）与任务侧 scheduler 判活窗必须同源（跨侧分叉即 #1071/#5165
+        误判形态）：心跳周期读 `RUNTIME_HEARTBEAT_INTERVAL`（同 resolve_policy 的
+        proc_env 入口），stale 显式 `RUNTIME_STALE_WINDOW` 优先、缺省按 3× 周期派生
+        ——默认配置下仍为 90s（30s 周期 × 3），行为不变。
+        """
+        _iv = _derive_hb_interval(_HB_SILENT, os.environ.get("RUNTIME_HEARTBEAT_INTERVAL"))
+        _stale = None
+        try:
+            from src.domains.runtime.engine.timeout_policy import _positive_float
+            _stale = _positive_float(os.environ.get("RUNTIME_STALE_WINDOW"))
+        except Exception:
+            _stale = None
+        return _stale if _stale is not None else _derive_stale_window(_iv)
+    for i in range(0, len(ids), _batch):
+        chunk = ids[i:i + _batch]
+        # CS4-13：一条批量 IN 查询取各任务最新 heartbeat（替代逐 task 单查的 N+1 形态，
+        # 与下方消息查询同批次口径）。ORDER BY id DESC + 首见即取 = 每任务最新一条。
+        try:
+            ph_hb = ",".join("?" * len(chunk))
+            cursor.execute(
+                f"SELECT task_id, created_at FROM task_messages "
+                f"WHERE task_id IN ({ph_hb}) AND type='heartbeat' ORDER BY id DESC", chunk)
+            for tid, created_at in cursor.fetchall() or []:
+                if tid in hb_latest:
+                    continue
+                try:
+                    _hb = parse_dt(str(created_at or ""))
+                except Exception:
+                    _hb = None
+                if _hb is not None:
+                    hb_latest[tid] = float(_hb)
+        except Exception as e:
+            log.error(f"sweeper: heartbeat probe failed for {len(chunk)} task(s), "
+                      f"treat as no heartbeat: {e}")
     for i in range(0, len(ids), _batch):
         chunk = ids[i:i + _batch]
         ph_ids = ",".join("?" * len(chunk))
         try:
             cursor.execute(
-                f"SELECT task_id, created_at FROM task_messages WHERE task_id IN ({ph_ids}) "
-                "ORDER BY id DESC", chunk)
-            for tid, created_at in cursor.fetchall():
-                if tid in latest:
-                    continue  # 已取到该任务最新一条（ORDER BY id DESC）
-                latest[tid] = created_at
+                f"SELECT task_id, type, created_at FROM task_messages "
+                f"WHERE task_id IN ({ph_ids}) ORDER BY id DESC", chunk)
+            for tid, mtype, created_at in cursor.fetchall() or []:
+                try:
+                    _e = parse_dt(str(created_at or ""))
+                except Exception:
+                    _e = None
+                if _e is None:
+                    continue
+                _d = stamps.setdefault(tid, {})
+                if len(_d) >= 4:
+                    continue
+                _kind = _lv.classify_event(mtype)
+                if _kind == "unknown":
+                    continue
+                _d.setdefault("last_activity_at", float(_e))
+                if _kind == "tool_call":
+                    _d.setdefault("last_tool_call_at", float(_e))
+                    _d.setdefault("last_effective_progress_at", float(_e))
+                elif _kind == "progress":
+                    _d.setdefault("last_effective_progress_at", float(_e))
+                elif _kind == "reasoning":
+                    _d.setdefault("last_reasoning_at", float(_e))
         except Exception as e:
             log.error(f"sweeper: message probe failed for {len(chunk)} pending task(s), "
                       f"treat as not exempt: {e}")
-    for seq, tid in pend:
-        raw = (latest.get(tid) or "").strip()
-        if not raw:
+    for seq, tid, since in pend:
+        _d = stamps.get(tid) or {}
+        if not _d:
             continue
-        try:
-            ts = parse_dt(raw)
-        except Exception:
-            ts = None
-        if ts is None:
+        _verdict = _lv.classify_progress(
+            now_epoch=now_ts, since_epoch=since,
+            threshold=_lv.progress_stall_window_seconds(),
+            last_activity_at=_d.get("last_activity_at"),
+            last_tool_call_at=_d.get("last_tool_call_at"),
+            last_reasoning_at=_d.get("last_reasoning_at"),
+            last_effective_progress_at=_d.get("last_effective_progress_at"))
+        if _verdict["progress_verdict"] != _lv.PROGRESS_VERDICT_STALLED:
+            out.add(seq)
             continue
-        if now_ts - float(ts) < _PENDING_STREAM_ACTIVE_WINDOW_SECONDS:
+        # 双轨判活（与任务侧 scheduler #6049/#5165 同口径）：无有效进展但心跳仍在
+        # stale 窗口内（3× 心跳周期，timeout_policy 单一来源）→ 进程还活着，豁免；
+        # 心跳也停了（或从未有过）→ 判死照旧回收。
+        _hb = hb_latest.get(tid)
+        _hb_alive = _hb is not None and (now_ts - _hb) <= _hb_stale_window()
+        if _hb_alive:
             out.add(seq)
     return out
 
@@ -1102,8 +1210,8 @@ def _recover_stuck_events(dead: list, terminal_by_seq: dict, now_iso: str) -> in
 def _converge_timeline_events(no_start_minutes: int = 10) -> int:
     """系统时间线留痕事件按被引用任务的终态收敛（替代「无任务 ⇒ 判死」）。
 
-    留痕行（runtime_retry / runtime_stalled / runtime_blocked）自身 seq 没有
-    agent_tasks 关联，payload 里带 task_id（重派另带 event_seq）。判据：
+    留痕行（runtime_retry / runtime_stalled / runtime_blocked / runtime_disposal）自身
+    seq 没有 agent_tasks 关联，payload 里带 task_id（重派另带 event_seq）。判据：
     - 被引用任务已终态（completed/failed/cancelled/timeout_failed）→ 留痕行镜像
       该终态，并写明「非执行事件」；result 为空时补一句可读说明，不覆盖既有诊断正文；
     - 被引用任务仍非终态 / payload 解析不出引用 → 保持 running，等下一轮；
@@ -1325,8 +1433,14 @@ def sweep_stuck_agent_tasks_once(queued_stale_minutes: int | None = None,
       t_1a1a9c440f9a（事件 2219 已 completed、structured_output 齐全，任务却恒 running 亮雷达）。
     - `running`/`dispatched` 且 started_at 超 long_running_minutes（默认 360min，worker 侧任务超时 1h，
       6h 仍运行必为孤儿，与 runtime 是否在线无关）→ 判死。
-    - `running`/`dispatched` 且 runtime_id!=0 且 runtime 已离线/不存在，且 started_at 超
-      dead_runtime_minutes（默认 30min）→ 判死。
+    - `running`/`dispatched` 且 runtime_id!=0 且二次复查确认 runtime 离线，且 started_at 超
+      dead_runtime_minutes（默认 30min）且 runtime last_seen_at 也超同一阈值 → 判死。
+      Issue #5469：单次 online 快照不再作为判死依据——候选 runtime 按 id 批量二次查询
+      status/last_seen_at；证据不足（记录缺失/last_seen 缺失/状态不确定/最近有心跳）一律
+      保持非终态转下轮复查；单轮二次复核确认离线 runtime 数达阈值（默认 3，
+      SWEEPER_DEAD_RUNTIME_BATCH_THRESHOLD 可调，<=0 关闭告警）时 ERROR 告警，
+      已确认离线任务仍按证据回收（避免只能等 6h 长超时兜底）。
+      重启恢复窗口（_restart_grace_minutes，默认 10min）内跳过 dead-runtime 分支。
     started_at 为空的 running（本机 direct 自执行）与 runtime_id=0 均按上述年龄规则保守判定，不盲杀；
     但双信号规则无年龄要求（信号齐即完成态）。
     关联事件若仍 running 一并置 failed（与 sweep_stuck_events_once 语义一致）。
@@ -1340,6 +1454,14 @@ def sweep_stuck_agent_tasks_once(queued_stale_minutes: int | None = None,
     if l_stale <= d_stale:
         l_stale = d_stale  # 长超时阈值不得小于 runtime 死亡阈值（避免重叠误读）
 
+    _grace_min = _restart_grace_minutes()
+    _grace_active = (_grace_min > 0
+                     and (time.time() - _PROCESS_STARTED_AT) < _grace_min * 60)
+    if _grace_active:
+        log.info(f"sweeper: restart grace window active "
+                 f"({time.time() - _PROCESS_STARTED_AT:.0f}s since process start "
+                 f"< {_grace_min:.0f}min) — skip dead-runtime task judgement this round")
+
     online: set = set()
     try:
         with _sweep_cursor() as c:
@@ -1349,7 +1471,8 @@ def sweep_stuck_agent_tasks_once(queued_stale_minutes: int | None = None,
         log.warning(f"sweeper agent_tasks runtime scan failed: {e}")
         return 0
 
-    dead: list = []  # (task_id, event_seq, result_text, runtime_id)
+    dead: list = []  # (task_id, event_seq, result_text, runtime_id, ok)
+    dead_runtime_candidates: list = []  # (task_id, event_seq, runtime_id, age_minutes)
     try:
         with _sweep_cursor() as c:
             c.execute("SELECT id, event_seq, runtime_id, created_at, started_at, status, "
@@ -1374,7 +1497,10 @@ def sweep_stuck_agent_tasks_once(queued_stale_minutes: int | None = None,
                         dead.append((tid, event_seq, _LONG_RUNNING_TXT, rid, False))
                     elif (rid and rid != 0 and rid not in online
                           and age is not None and age >= d_stale):
-                        dead.append((tid, event_seq, _DEAD_RUNTIME_TXT, rid, False))
+                        if not _grace_active:
+                            dead_runtime_candidates.append((tid, event_seq, rid, age))
+                        # 命中 dead-runtime 候选即保留原优先级：护栏窗口/待复查期间不再走
+                        # idle 分支，避免同一任务被另一条判据在本轮直接置终态。
                     elif str(rt_session or "").strip() and age is not None:
                         # Issue #3352：有会话但长时间没有执行消息 —— 引擎在跑却不再产出，
                         # 典型是 complete/fail 回报丢了（网关 504/断网），必须回收槽位。
@@ -1386,6 +1512,72 @@ def sweep_stuck_agent_tasks_once(queued_stale_minutes: int | None = None,
     except Exception as e:
         log.warning(f"sweeper agent_tasks scan failed: {e}")
         return 0
+
+    if dead_runtime_candidates:
+        _runtime_ids = sorted({int(_rid) for _, _, _rid, _ in dead_runtime_candidates})
+        _evidence: dict = {}
+        try:
+            with _sweep_cursor() as c:
+                for _i in range(0, len(_runtime_ids), _PROBE_BATCH):
+                    _batch = _runtime_ids[_i:_i + _PROBE_BATCH]
+                    _ph = ",".join("?" * len(_batch))
+                    c.execute(f"SELECT id, status, last_seen_at FROM agent_runtimes "
+                              f"WHERE id IN ({_ph})", _batch)
+                    for _rid, _status, _last_seen in c.fetchall():
+                        _evidence[_rid] = (_status or "", _last_seen)
+        except Exception as e:  # noqa: BLE001 - 二次复核失败按证据不足处理
+            log.warning(f"sweeper dead-runtime second-pass probe failed: {e}")
+
+        # 二次复核：只有「二次查询仍 offline + last_seen_at 也超阈值」才算确认死亡。
+        # 任一证据不足（记录缺失 / 状态非 offline / last_seen 缺失 / 最近有心跳）一律
+        # 保持非终态转下轮复查——这正对应 Issue #5469 期望改动 2 的「仍可疑则等待」。
+        # 说明：agent_tasks 的 claim 只消费 status='queued'（见 claim FIFO 候选查询），
+        # 直接置 pending 会永不被认领而悬空，故本仓以「保持 running/dispatched 非终态 +
+        # 下一轮重新取证」实现等待语义，而非写 pending。
+        _confirmed: list = []  # (task_id, event_seq, runtime_id, last_seen, last_seen_age_min)
+        _confirmed_runtime_ids: set = set()
+        for tid, event_seq, rid, _age in dead_runtime_candidates:
+            _ev = _evidence.get(int(rid))
+            if not _ev:
+                log.info(f"sweeper: defer task {tid} (runtime #{rid} record missing on "
+                         f"second check, evidence insufficient)")
+                continue
+            _rt_status, _last_seen = _ev
+            if str(_rt_status).strip().lower() != "offline":
+                log.info(f"sweeper: defer task {tid} (runtime #{rid} second check status="
+                         f"{_rt_status!r}, not confirmed offline)")
+                continue
+            _ls_age = _dt_age_minutes(_last_seen, now)
+            if _ls_age is None:
+                log.info(f"sweeper: defer task {tid} (runtime #{rid} last_seen_at missing, "
+                         f"evidence insufficient)")
+                continue
+            if _ls_age < d_stale:
+                log.info(f"sweeper: defer task {tid} (runtime #{rid} last heartbeat "
+                         f"{_ls_age:.0f}min ago < {d_stale}min, recent activity)")
+                continue
+            _confirmed.append((tid, event_seq, rid, _last_seen, _ls_age))
+            _confirmed_runtime_ids.add(int(rid))
+
+        # 批量告警以「二次复核确认离线」的 runtime 数计数（而非首轮候选数），日志口径
+        # 如实标注 confirmed offline。真实离线任务仍按确认结果回收（否则只能等 6h
+        # 长超时兜底，违背「真实离线超阈值 → failed 且原因明确」）；未确认的候选保持
+        # 非终态转下轮，控制面抖动不再批量误杀（Issue #5469 期望改动 3）。
+        _batch_threshold = _sweeper_env_int("SWEEPER_DEAD_RUNTIME_BATCH_THRESHOLD", 3, minimum=0)
+        if _batch_threshold > 0 and len(_confirmed_runtime_ids) >= _batch_threshold:
+            _summary = ", ".join(
+                f"#{_rid}:{(_evidence.get(_rid) or ('?', '?'))[1] or 'never'}"
+                for _rid in sorted(_confirmed_runtime_ids))
+            log.error(
+                f"sweeper: dead-runtime batch alert — {len(_confirmed_runtime_ids)} runtime(s) "
+                f"confirmed offline in one round (>= {_batch_threshold}); recycling "
+                f"{len(_confirmed)} confirmed dead task(s), deferring "
+                f"{len(dead_runtime_candidates) - len(_confirmed)} unconfirmed candidate(s); "
+                f"runtimes={_summary}")
+        for tid, event_seq, rid, _last_seen, _ls_age in _confirmed:
+            dead.append((tid, event_seq,
+                         _dead_runtime_reason(rid, _last_seen, _ls_age, d_stale),
+                         rid, False))
 
     if not dead:
         return 0

@@ -211,10 +211,14 @@ class TestStuckAgentTasks:
                  started_at, repo_key, stream_ended, self_reported))
             db.commit()
 
-    def _mk_runtime(self, rid, status):
+    def _mk_runtime(self, rid, status, last_seen_at=None):
+        # repo_key 与任务一致，便于 _clean fixture 同口径删除，避免跨用例残留行触发
+        # agent_runtimes 唯一约束（name/credential/scope/owner/host 组合）误失败。
         with db_lock:
             db.cursor().execute(
-                "INSERT INTO agent_runtimes (id, name, status, credential_id) VALUES (?, 'rt', ?, 0)", (rid, status))
+                "INSERT INTO agent_runtimes (id, name, status, last_seen_at, "
+                "credential_id, repo_key) VALUES (?, 'rt', ?, ?, 0, 'gitcode:org/sweep')",
+                (rid, status, last_seen_at))
             db.commit()
 
     def _status(self, tid):
@@ -257,8 +261,13 @@ class TestStuckAgentTasks:
         assert ev[0] == "completed", "已完成事件不得被回写"
 
     def test_running_dead_runtime_recycled(self):
-        self._mk_task("t-dead", "running", runtime_id=999, started_at=_OLD)
-        cleanup.sweep_stuck_agent_tasks_once(queued_stale_minutes=10, dead_runtime_minutes=10)
+        # dead-runtime 判据：runtime 二次复核仍 offline 且心跳也超阈值 → failed。
+        # started_at 只用 60min（远未达 6h 长超时），确保命中 dead-runtime 分支而非长超时兜底。
+        self._mk_runtime(999, "offline", last_seen_at=_OLD)
+        self._mk_task("t-dead", "running", runtime_id=999,
+                      started_at=(datetime.now(timezone.utc) - timedelta(minutes=60)).isoformat())
+        cleanup.sweep_stuck_agent_tasks_once(queued_stale_minutes=10, dead_runtime_minutes=10,
+                                             long_running_minutes=360)
         assert self._status("t-dead") == "failed"
 
     def test_running_runtime_id_zero_kept(self):
@@ -277,9 +286,13 @@ class TestStuckAgentTasks:
         assert self._status("t-online") == "running"
 
     def test_running_offline_runtime_recycled(self):
-        self._mk_runtime(25, "offline")
-        self._mk_task("t-offline", "running", runtime_id=25, started_at=_OLD)
-        cleanup.sweep_stuck_agent_tasks_once(queued_stale_minutes=10, dead_runtime_minutes=10)
+        # runtime 二次复核仍 offline，且 last_seen_at 与 started_at 均超阈值 → 回收。
+        # started_at 仅 60min，避免误命中 6h 长超时兜底分支（Issue #5469 QA 反馈）。
+        self._mk_runtime(25, "offline", last_seen_at=_OLD)
+        self._mk_task("t-offline", "running", runtime_id=25,
+                      started_at=(datetime.now(timezone.utc) - timedelta(minutes=60)).isoformat())
+        cleanup.sweep_stuck_agent_tasks_once(queued_stale_minutes=10, dead_runtime_minutes=10,
+                                             long_running_minutes=360)
         assert self._status("t-offline") == "failed"
 
     def test_running_long_stale_recycled_even_online(self):

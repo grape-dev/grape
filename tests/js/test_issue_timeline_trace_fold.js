@@ -1,5 +1,5 @@
 /*
- * 系统留痕事件（runtime_retry / runtime_stalled / runtime_blocked）展示契约
+ * 系统留痕事件（runtime_retry / runtime_stalled / runtime_blocked / runtime_disposal）展示契约
  *
  * 背景：这类行由 record_observability_timeline 写入，天生没有引擎、没有任务、
  * 没有执行日志；真正的执行挂在原事件上。此前前端把它当普通事件平铺渲染，
@@ -55,15 +55,15 @@ function extractPredicate(src, label) {
 const isTraceIssues = extractPredicate(ISSUES, 'IssuesView.vue');
 const isTraceEvent = extractPredicate(EVENT, 'EventView.vue');
 
-check('三类留痕由后端 is_trace 标记判定', () => {
-  ['retry', 'stalled', 'blocked'].forEach((k) => {
+check('系统留痕由后端 is_trace 标记判定', () => {
+  ['retry', 'stalled', 'blocked', 'disposal'].forEach((k) => {
     assert.strictEqual(isTraceIssues({ is_trace: true, trace_kind: k }), true, k);
     assert.strictEqual(isTraceEvent({ is_trace: true, trace_kind: k }), true, k);
   });
 });
 
 check('前端不再按 event_type 自行推断留痕（口径唯一）', () => {
-  ['runtime_retry', 'runtime_stalled', 'runtime_blocked'].forEach((t) => {
+  ['runtime_retry', 'runtime_stalled', 'runtime_blocked', 'runtime_disposal'].forEach((t) => {
     assert.strictEqual(isTraceIssues({ event_type: t, actor: 'grape-runtime' }), false, t);
     assert.strictEqual(isTraceEvent({ event_type: t, source: 'system' }), false, t);
   });
@@ -162,7 +162,7 @@ check('新增词条 zh/en 双包齐备', () => {
 // ── 5. 后端契约 ──
 check('节点状态聚合排除系统留痕事件', () => {
   // 清单与判定本体在 kernel（唯一口径），业务层只引用
-  assert.ok(/SYSTEM_TRACE_EVENT_TYPES = \("runtime_retry", "runtime_stalled", "runtime_blocked"\)/.test(KERNEL));
+  assert.ok(/SYSTEM_TRACE_EVENT_TYPES = \("runtime_retry", "runtime_stalled", "runtime_blocked", "runtime_disposal"\)/.test(KERNEL));
   assert.ok(/def is_system_trace_event\(/.test(KERNEL));
   assert.ok(/from src\.kernel\.system_trace_events import/.test(PIPELINE_STATUS), '未从 kernel 引用口径');
   const agg = PIPELINE_STATUS.slice(PIPELINE_STATUS.indexOf('events_by_agent = {}'));

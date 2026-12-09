@@ -699,6 +699,39 @@ def recent_issues(repo_key: str, limit: int = 100) -> list[dict[str, Any]]:
     ]
 
 
+def sibling_issues_recent(repo_key: str, exclude_issue_number,
+                           limit: int = 200) -> list[dict[str, Any]]:
+    """同仓库最近 Issue 只读扫描，排除指定编号（跨域只读口，供 API 侧
+    a2a 调度守护的兄弟 Issue 时间窗扫描使用；窗口/状态过滤留在调用方）。
+
+    消 A11：`src/api/a2a_dispatch_guard.py` 不得再用 `cursor_for("runtime")`
+    裸读 issue 表，统一走本域 public 只读入口。
+    """
+    try:
+        num = str(native_issue_number(exclude_issue_number))
+    except Exception:
+        num = str(exclude_issue_number or "").strip().lstrip("#")
+    limit = max(1, min(int(limit or 200), 500))
+    with _any_cursor() as c:
+        c.execute(
+            "SELECT issue_number, title, task_description, status, created_at "
+            "FROM issue WHERE repo_key=? AND CAST(issue_number AS TEXT)<>? "
+            "ORDER BY id DESC LIMIT ?",
+            (repo_key, num, limit),
+        )
+        rows = c.fetchall()
+    return [
+        {
+            "issue_number": native_issue_number(r[0]),
+            "title": str(r[1] or ""),
+            "description": str(r[2] or ""),
+            "status": str(r[3] or ""),
+            "created_at": str(r[4] or ""),
+        }
+        for r in rows
+    ]
+
+
 def latest_task_status(repo_key: str, issue_id: str) -> str:
     """某 Issue 最新 agent_task 状态；无任务返回空串。"""
     with _any_cursor() as c:
@@ -3363,6 +3396,10 @@ _ANY_QUERIES: dict[str, str] = {
     'devops_agent_session_insert_uid': "INSERT OR IGNORE INTO devops_agent_session (id, repo_key, agent_type, runtime_id, engine_uid, skill, skill_id, repo_gitcode_token, status, enable, subscribe_events, last_active_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,datetime('now'))",
     'agent_runtime_name_by_id': 'SELECT name FROM agent_runtimes WHERE id=?',
     'issue_card_row': 'SELECT stage, owner_agent, a2a_seq, updated_at, assignee, scene_id, scene_user_id, parent_issue_id, is_subtask_mode, allow_scene_override, carried_context, status FROM issue WHERE repo_key=? AND issue_number=?',
+    # Issue #4996 复审 CS2-01：carried_context 走「只查这一列」的具名查询。
+    # 调用方不再按 issue_card_row 的列序位置取列（列序一变即静默返回空、
+    # 实现仓授权范围凭空收窄），单列查询的值与列名一一对应。
+    'issue_carried_context_row': 'SELECT carried_context FROM issue WHERE repo_key=? AND issue_number=?',
     # 派发身份：Issue 创建人的 Grape user_id（跨域只读，四进程都读 owner 库权威行）
     'issue_owner_context_row': 'SELECT user_id, org_id FROM issue WHERE repo_key=? AND issue_number=?',
     'issue_card_exists': 'SELECT id FROM issue WHERE repo_key=? AND issue_number=?',
@@ -6180,7 +6217,11 @@ def clone_auth_header(repo_key: str, token: str) -> str:
 
 
 def backfill_org_id_by_repo(mapping: dict) -> dict[str, int]:
-    """按 repo_key→org_id 映射回填本域表的空 org_id（逐仓库 UPDATE，幂等）。"""
+    """按 repo_key→org_id 映射回填本域表的空 org_id（逐仓库 UPDATE，幂等）。
+
+    Issue #5485：只写 `org_id` 归属列，不得改动类型语义列（如 scene_type）；
+    组织场景判定不依赖 org_id，回填前后建单结果必须一致。
+    """
     out: dict[str, int] = {}
     if not mapping:
         return out
@@ -6799,6 +6840,43 @@ def events_search(repo_keys, agent_type: str, keyword: str = "", page: int = 1,
         return total, [tuple(r) for r in (c.fetchall() or [])]
 
 
+def event_seq_page(repo_keys, agent_type: str, seq: int, keyword: str = "",
+                   page_size: int = 10) -> "int | None":
+    """目标事件在事件历史（seq 倒序）中的页码；不在过滤结果内返回 None。
+
+    与 events_search 使用同一 repo_key/agent_type/keyword 过滤口径，供 Agent
+    详情按 seq 深链定位时计算 page（Issue #5394）。
+    """
+    keys = [str(k) for k in (repo_keys or []) if k]
+    if not keys:
+        return None
+    try:
+        seq = int(seq)
+        page_size = int(page_size or 10)
+    except (TypeError, ValueError):
+        return None
+    if seq <= 0 or page_size <= 0:
+        return None
+    ph = ",".join(["?"] * len(keys))
+    where = [f"repo_key IN ({ph})", "agent_type=?"]
+    params: list = list(keys) + [agent_type]
+    if keyword:
+        kw = f"%{keyword}%"
+        where.append("(CAST(seq AS CHAR) LIKE ? OR issue_id LIKE ? OR event_type LIKE ? "
+                     "OR title LIKE ? OR summary LIKE ? OR actor LIKE ?)")
+        params += [kw] * 6
+    where_sql = " AND ".join(where)
+    with _any_cursor() as c:
+        c.execute(f"SELECT 1 FROM events WHERE {where_sql} AND seq=? LIMIT 1",
+                  params + [seq])
+        if not c.fetchone():
+            return None
+        c.execute(f"SELECT COUNT(*) FROM events WHERE {where_sql} AND seq>?",
+                  params + [seq])
+        rank = int((c.fetchone() or [0])[0] or 0)
+    return rank // page_size + 1
+
+
 def events_search_global(keyword: str) -> list[tuple]:
     """全局事件搜索候选行（5 列：seq, repo_key, event_type, title, status）。
 
@@ -7266,20 +7344,18 @@ def alerts_task_timeout(fail_cutoff: str, signature: str) -> list[tuple]:
         return [tuple(r) for r in (c.fetchall() or [])]
 
 
-#: 完成时点缺交接标记（Issue #5484）：与
-#: `runtime.handoff_autocompensate.COMPLETED_NO_HANDOFF` 同一字面量；跨域不 import 对方
-#: 内部模块，常量在本域单独声明，改动需两侧同步。
-COMPLETED_NO_HANDOFF_SIGNATURE = "COMPLETED_NO_HANDOFF"
+#: 任务 errors 里的缺交接判定条目（`HANDOFF_MISSING`，handoff_guard 判定缺交接时写入）。
+HANDOFF_MISSING_SIGNATURE = "HANDOFF_MISSING"
 
 
 def alerts_completed_no_handoff_split(
         window_cutoff: str, presence_cutoff: str,
-        signature: str = COMPLETED_NO_HANDOFF_SIGNATURE) -> list[tuple]:
+        signature: str = HANDOFF_MISSING_SIGNATURE) -> list[tuple]:
     """按「存在期」保留维度、按「统计窗口」计数：[(repo_key, window_count)]。
 
     口径：`status='completed'` + `completed_at` 时间下界 + errors 里出现
-    `COMPLETED_NO_HANDOFF` 结构化标记（handoff 自动补派链路在完成时点写入，
-    开关关闭也写，status 为 compensated/disabled/failed/no_identity 均计入）。
+    `HANDOFF_MISSING` 结构化条目（交接闸门判定缺交接时由 guard 写入，
+    之后告警是否发出不影响计入）。
     失败任务的缺交接不计入本规则（失败率另有 task_failure_rate）。
 
     Issue #5484 P1：告警求值器只遍历本轮有指标的仓库；若某仓库的缺交接完成后
@@ -9958,3 +10034,21 @@ def stall_observe_enabled() -> bool:
     )
 
     return _impl()
+
+
+def result_looks_like_question(text) -> bool:
+    """形态②「结果含提问但未进 awaiting_input」文本启发式（Issue #5453）。"""
+    from src.domains.runtime.engine.stall_observe import (
+        result_looks_like_question as _impl,
+    )
+
+    return bool(_impl(text))
+
+
+def dispatch_observability_notification(*args, **kwargs):
+    """停滞/阻塞通知派发（Issue #5453 patrol 复用同源，不另建通知链）。"""
+    from src.domains.runtime.engine.stall_observe import (
+        dispatch_observability_notification as _impl,
+    )
+
+    return _impl(*args, **kwargs)

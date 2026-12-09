@@ -40,6 +40,30 @@
               ⧉
             </button></span
           >
+          <!-- Issue #5415：阶段徽标 + 迷你进度条（仅流水线事件） -->
+          <span
+            v-if="isPipelineEvent"
+            class="ev__stagebadge"
+            :style="{ color: stageBadgeColor, borderColor: stageBadgeColor }"
+            :title="stageHoverTitle"
+          >
+            <span class="ev__stagedot" :style="{ background: stageBadgeColor }"></span>
+            {{ stageBadgeLabel }}
+          </span>
+          <span
+            v-if="isPipelineEvent"
+            class="ev__ministage"
+            :title="t('stage_progress_title')"
+          >
+            <span
+              v-for="(node, i) in stageNodes"
+              :key="nodeTag(node) || i"
+              :class="['ev__minidot', 'ev__minidot--' + miniKind(node, i)]"
+              :style="{ background: miniColor(node, i) }"
+              :title="miniTitle(node)"
+            ></span>
+          </span>
+          <span v-else class="ev__nonpipeline">{{ t('non_pipeline_event') }}</span>
           <span v-if="data.nav_scope === 'issue' && data.nav_issue_id" class="ts t3 ev__navscope"
             >{{ t('nav_same_issue', { id: data.nav_issue_id }) }}</span
           >
@@ -51,14 +75,23 @@
           >
             ›
           </button>
-          <button
-            v-if="data.status === 'failed'"
-            class="bt bt-o bt-s ev__feedback"
-            :title="t('btn_feedback_title')"
-            @click="openFeedback"
-          >
-            {{ t('btn_feedback') }}
-          </button>
+          <span class="ev__navactions">
+            <button
+              v-if="data.status === 'failed'"
+              class="bt bt-o bt-s"
+              :title="t('btn_feedback_title')"
+              @click="openFeedback"
+            >
+              {{ t('btn_feedback') }}
+            </button>
+            <button
+              v-if="isPipelineEvent"
+              class="bt bt-o bt-s ev__pipelink"
+              @click="goPipeline"
+            >
+              {{ t('pipeline_entry') }}
+            </button>
+          </span>
         </div>
 
         <!-- 区块1：Context & Info（可折叠，默认展开） -->
@@ -194,7 +227,13 @@
             ></div>
           </div>
           <div v-if="convStreaming" class="ev__bubblerow">
-            <div class="ev__bubble">
+            <div class="ev__bubble ev__bubble--progress">
+              <span v-if="convQueuePos" class="ev__progress-text">{{
+                t('conv_queued', { pos: convQueuePos })
+              }}</span>
+              <span v-else class="ev__progress-text">{{
+                t('conv_processing', { sec: convElapsed })
+              }}</span>
               <span class="chat-dots"><span></span><span></span><span></span></span>
             </div>
           </div>
@@ -443,6 +482,18 @@
 import { ref, reactive, computed, onMounted, onBeforeUnmount, nextTick, watch } from 'vue'
 // Issue #3812：会话感知轮询器（401 停机 / 连续失败降频 / 会话事件订阅）
 import { createSessionPoller } from '../lib/pollGuard.js'
+// Issue #5415：repo_key 前缀剥离统一走前端唯一入口（与 Pipeline 同口径）
+import { stripRepoPrefix } from '../lib/repo-key.js'
+// Issue #5415：阶段顺序/配色/节点状态与流水线页共用同一常量，避免双维护
+import {
+  STAGE_ORDER,
+  TAG_COLORS,
+  normalizeStage,
+  nodeTag,
+  stageColor,
+  stageLabel,
+  stageIndexOf,
+} from '../lib/stage-meta.js'
 
 const G = globalThis
 
@@ -489,6 +540,9 @@ const DEFAULTS = {
   prev_event_title: '上一个事件（{name}）',
   next_event_title: '下一个事件（{name}）',
   nav_same_issue: '同需求 {id} 内',
+  pipeline_entry: '→ 流水线',
+  non_pipeline_event: '非流水线事件',
+  stage_progress_title: '阶段进度',
   btn_feedback: '反馈',
   btn_feedback_title: '针对该失败事件提交问题反馈（自动携带仓库/任务/引擎上下文）',
   btn_redispatch: '重新派发',
@@ -525,6 +579,8 @@ const DEFAULTS = {
   knowledge_delete_confirm_project: '确认删除项目级知识？该仓库下所有需求共享，删除影响全局。',
   knowledge_deleted: '已删除',
   conv_start_hint: '向 {name} 发起对话…',
+  conv_processing: '处理中 · 已 {sec} 秒',
+  conv_queued: '排队中 · 第 {pos} 位（上一条仍在处理）',
   conv_input_placeholder: '输入消息，Enter 发送',
   btn_send: '发送',
   no_reply: '（无回复）',
@@ -547,6 +603,8 @@ const DEFAULTS = {
   fail_engine: '执行引擎',
   fail_legacy_hint: '该事件为历史事件，未记录结构化失败原因；可查看下方处理记录与日志排查。',
   fail_actions: '建议操作',
+  fail_retryable_hint: '该失败为上游瞬时抖动（可重试），建议重新派发后再次执行，无需修改代码或凭据。',
+  fail_manual_hint: '该失败需人工介入（通常为代码、凭据或模型配置问题），自动重试无效。',
   btn_fail_retry: '重试',
   btn_contact_human: '联系人工',
   log_copy: '复制',
@@ -674,6 +732,104 @@ const issueUrl = computed(() => {
   if (!num || !data.value.repo_key) return ''
   return vcsUrl(data.value.repo_key, isPR.value ? '/pull/' + num : '/issues/' + num)
 })
+
+// ── Issue #5415：阶段徽标 / 迷你进度条 / 流水线入口 ──
+const pipelineStage = computed(() => normalizeStage(data.value.agent_type))
+const pipelineIssueNum = computed(() => {
+  const raw = String(data.value.issue_id || '')
+  if (!raw || raw.startsWith('#pr_')) return ''
+  const m = raw.match(/(\d+)/)
+  if (!m) return ''
+  const num = Number(m[1])
+  return num > 0 ? m[1] : ''
+})
+const isPipelineEvent = computed(() => !!pipelineStage.value && !!pipelineIssueNum.value)
+const stageBadgeColor = computed(() => stageColor(pipelineStage.value))
+const stageBadgeLabel = computed(
+  () => stageLabel(pipelineStage.value, (k) => G.I18N.t(k)) || data.value.agent_type || ''
+)
+const stageSkillName = computed(() => data.value.skill_display_name || data.value.skill || '')
+const stageHoverTitle = computed(() => {
+  const name = stageBadgeLabel.value
+  return stageSkillName.value ? name + ' · ' + stageSkillName.value : name
+})
+
+// Scene node list: reuse the page's existing scene/pipeline payload when available
+// (so custom scenes without sre render only their real nodes); degrade to the
+// standard five stages when it cannot be resolved. No backend interface change.
+const sceneNodesByScene = ref({})
+let sceneLoadRepo = ''
+let sceneLoadPromise = null
+function loadSceneNodes() {
+  if (isPR.value) {
+    sceneNodesByScene.value = {}
+    return
+  }
+  const repo = String(data.value.repo_key || '')
+  const bare = stripRepoPrefix(repo)
+  if (!bare) return
+  if (sceneLoadRepo === bare && sceneLoadPromise) return
+  sceneLoadRepo = bare
+  sceneLoadPromise = G.API.get('/scenes/with-pipeline?repo=' + encodeURIComponent(bare))
+    .then(function (res) {
+      // 慢响应可能在本事件已切到别的仓库/PR 后返回：仅在仓库与 PR 态仍一致时回填，
+      // 否则丢弃，避免用旧仓场景节点覆盖当前进度。
+      const nowBare = stripRepoPrefix(String(data.value.repo_key || ''))
+      if (isPR.value || nowBare !== bare) return
+      const map = {}
+      const scenes = (res && res.scenes) || []
+      scenes.forEach(function (s) {
+        const nodes = (s && s.pipeline && s.pipeline.nodes) || []
+        if (s && s.id && nodes.length) map[s.id] = nodes
+      })
+      sceneNodesByScene.value = map
+    })
+    .catch(function () {
+      /* 场景节点不可得时退化为标准五阶段，不阻断事件页 */
+    })
+    .then(function () {
+      sceneLoadPromise = null
+    })
+}
+const stageNodes = computed(() => {
+  const sceneId = String(data.value.scene_id || '')
+  const found = sceneId ? sceneNodesByScene.value[sceneId] : null
+  if (found && found.length) return found
+  return STAGE_ORDER.map(function (id) {
+    return { id: id, tag: id, skill: '' }
+  })
+})
+const stageCurrentIndex = computed(() => stageIndexOf(stageNodes.value, pipelineStage.value))
+function miniKind(node, i) {
+  const cur = stageCurrentIndex.value
+  if (cur < 0) return 'dim'
+  if (i === cur) {
+    if (data.value.status === 'completed') return 'done'
+    if (data.value.status === 'failed') return 'failed'
+    return 'run'
+  }
+  return i < cur ? 'done' : 'dim'
+}
+function miniColor(node, i) {
+  if (miniKind(node, i) === 'dim') return 'var(--c-text-3)'
+  const tag = nodeTag(node)
+  return stageColor(tag) || TAG_COLORS[STAGE_ORDER[i]] || 'var(--a)'
+}
+function miniTitle(node) {
+  const tag = nodeTag(node)
+  const name = stageLabel(tag, (k) => G.I18N.t(k)) || tag
+  const skill = node.skill_display_name || node.skill || ''
+  return skill ? name + ' · ' + skill : name
+}
+function goPipeline() {
+  if (!isPipelineEvent.value) return
+  const nav = G.app && G.app.nav
+  if (!nav) return
+  nav('pipe', pipelineIssueNum.value, {
+    repoKey: data.value.repo_key || '',
+    stage: pipelineStage.value,
+  })
+}
 
 // ── 动态片段（Issue #342 等价：全量渲染与轮询更新共用）──
 const infoSummaryText = computed(() => {
@@ -872,17 +1028,32 @@ const failReasonText = computed(() => {
     if (fi.error_type) html += row(t('fail_type'), fi.error_type)
     const engine = [fi.runtime, fi.agent].filter(Boolean).join(' / ')
     if (engine) html += row(t('fail_engine'), engine)
+    // Issue #5068：可重试类展示「重新派发」引导；永久错误提示需人工介入。
+    // 旧事件缺 retryable 字段 → 不追加提示，保持原文案降级。
+    if (fi.retryable === true) {
+      html +=
+        '<div style="margin-top:4px">' +
+        esc(t('fail_retryable_hint')) +
+        '</div>'
+    } else if (fi.retryable === false) {
+      html +=
+        '<div style="margin-top:4px">' +
+        esc(t('fail_manual_hint')) +
+        '</div>'
+    }
   } else {
     html +=
       '<div style="margin-top:4px;color:var(--t3,#86868b);font-size:11px">' +
       esc(t('fail_legacy_hint')) +
       '</div>'
   }
+  const retryLabel =
+    fi && fi.retryable === true ? t('btn_redispatch') : t('btn_fail_retry')
   html +=
     '<div style="margin-top:8px"><b>' +
     esc(t('fail_actions')) +
     '：</b> <button class="bt bt-o bt-s" data-ev-act="failretry">' +
-    esc(t('btn_fail_retry')) +
+    esc(retryLabel) +
     '</button> <button class="bt bt-o bt-s" style="margin-left:4px" data-ev-act="failfeedback">' +
     esc(t('btn_contact_human')) +
     '</button></div>'
@@ -894,6 +1065,16 @@ watch(
   () => data.value && data.value.seq,
   () => {
     failExpanded.value = false
+  }
+)
+// Issue #5415: repo or PR/Issue mode changed → reload that repo's scene nodes for the mini progress.
+// (PR→non-PR in the same repo must also reload, so track isPR as well.)
+watch(
+  () => [data.value && data.value.repo_key, isPR.value],
+  () => {
+    sceneLoadRepo = ''
+    sceneLoadPromise = null
+    loadSceneNodes()
   }
 )
 const logRowText = computed(() => {
@@ -1110,6 +1291,14 @@ const convPanelVisible = ref(false)
 const convMessages = ref([])
 const convDraft = ref('')
 const convStreaming = ref(false)
+// Issue #5429：处理中计时 + 排队位次；断线重连与 /status 兜底轮询
+const convElapsed = ref(0)
+const convQueuePos = ref(0)
+let convStartedAt = 0
+let convElapsedTimer = null
+let convPollTaskId = ''
+let convPollSeq = 0
+let convPrevTaskIds = []
 const knowledge = ref({})
 const knowledgeCards = computed(() =>
   Object.keys(knowledge.value || {}).filter(function (s) {
@@ -1143,8 +1332,8 @@ function renderBubble(m) {
 }
 function loadConversation() {
   const seq = data.value.seq
-  if (!seq) return
-  G.API.get('/events/' + seq + '/thread')
+  if (!seq) return Promise.resolve()
+  return G.API.get('/events/' + seq + '/thread')
     .then(function (d) {
       const gate = d.gate || {}
       const msgs = Array.isArray(d.messages) ? d.messages : []
@@ -1194,6 +1383,119 @@ function clearConvTask(seq) {
     /* ignore */
   }
 }
+// Issue #5429：处理中计时（1s 刷新，显示「已 N 秒」）
+function stopConvProgress() {
+  if (convElapsedTimer) {
+    clearTimeout(convElapsedTimer)
+    convElapsedTimer = null
+  }
+  convElapsed.value = 0
+  convQueuePos.value = 0
+}
+function tickConvElapsed() {
+  convElapsed.value = Math.floor((Date.now() - convStartedAt) / 1000)
+  convElapsedTimer = setTimeout(tickConvElapsed, 1000)
+}
+function startConvProgress(status, position) {
+  stopConvProgress()
+  convStartedAt = Date.now()
+  convElapsed.value = 0
+  convQueuePos.value = status === 'queued' ? position || 1 : 0
+  convElapsedTimer = setTimeout(tickConvElapsed, 1000)
+}
+function stopConvPoll() {
+  convStatusPoller.stop()
+  convPollTaskId = ''
+  convPollSeq = 0
+  convPrevTaskIds = []
+}
+function startConvPoll(taskId, seq) {
+  // 串行队列里前一条被新流 abort 后仍要轮询其终态，保证上一条回复也能及时补拉
+  if (convPollTaskId && convPollTaskId !== taskId) convPrevTaskIds.push(convPollTaskId)
+  convPollTaskId = taskId
+  convPollSeq = seq
+  convStatusPoller.start()
+}
+function pollPrevTasks() {
+  if (!convPrevTaskIds.length) return
+  convPrevTaskIds.slice().forEach(function (pid) {
+    G.API.get('/events/chat/task/' + pid + '/status')
+      .then(function (st) {
+        if (st && (st.status === 'done' || st.status === 'error' || st.status === 'not_found')) {
+          convPrevTaskIds = convPrevTaskIds.filter(function (x) {
+            return x !== pid
+          })
+          loadConversation()
+        }
+      })
+      .catch(function () {
+        /* 上一轮兜底查询失败不阻断当前任务 */
+      })
+  })
+}
+function showConvFailure(reason) {
+  convMessages.value = convMessages.value.filter(function (m) {
+    return !m._streaming
+  })
+  convMessages.value.push({ role: 'agent', content: '⚠️ ' + (reason || t('error_reply')), _failed: true })
+  nextTick(scrollConv)
+}
+function finishConvDone(seq) {
+  convStreaming.value = false
+  stopConvPoll()
+  stopConvProgress()
+  clearConvTask(seq)
+  loadConversation()
+}
+function finishConvFailure(seq, reason) {
+  convStreaming.value = false
+  stopConvPoll()
+  stopConvProgress()
+  clearConvTask(seq)
+  // 先补拉已落库内容，线程里没有终态气泡时再补一条可读失败原因
+  Promise.resolve(loadConversation()).then(function () {
+    const msgs = convMessages.value || []
+    const last = msgs[msgs.length - 1]
+    if (!last || last.role !== 'agent') showConvFailure(reason)
+  })
+}
+// /status 兜底轮询：2s 一次，done/error 后立即补拉 /thread
+const convStatusPoller = createSessionPoller({
+  intervalMs: 2000,
+  degradeIntervalMs: 10000,
+  tick: function () {
+    pollPrevTasks()
+    const tid = convPollTaskId
+    const sq = convPollSeq
+    if (!tid) {
+      convStatusPoller.stop()
+      return
+    }
+    G.API.get('/events/chat/task/' + tid + '/status')
+      .then(function (st) {
+        convStatusPoller.noteSuccess()
+        if (!st || !st.status) return
+        if (st.status === 'queued') {
+          convQueuePos.value = st.queue_position || 1
+          convStreaming.value = true
+          return
+        }
+        if (st.status === 'running') {
+          convQueuePos.value = 0
+          convStreaming.value = true
+          return
+        }
+        if (st.status === 'done') finishConvDone(sq)
+        else if (st.status === 'error')
+          finishConvFailure(sq, st.reason || st.error || st.result || '')
+        else if (st.status === 'not_found') finishConvFailure(sq, t('error_reply'))
+      })
+      .catch(function (e) {
+        convStatusPoller.noteError(e)
+      })
+  },
+  onSessionExpired: markSessionExpired,
+})
 function sendConversation() {
   const seq = data.value.seq
   const msg = (convDraft.value || '').trim()
@@ -1201,19 +1503,25 @@ function sendConversation() {
   convDraft.value = ''
   convMessages.value.push({ role: 'user', content: msg })
   convStreaming.value = true
+  startConvProgress('running')
   nextTick(scrollConv)
   G.API.post('/events/' + seq + '/chat/submit', { message: msg })
     .then(function (r) {
       if (r.status === 'error' || !r.task_id) {
         convStreaming.value = false
+        stopConvProgress()
         convMessages.value.push({ role: 'agent', content: r.error || t('send_failed_paren') })
         return
       }
-      setConvTask(seq, { task_id: r.task_id, status: 'running' })
+      const status = r.status === 'queued' ? 'queued' : 'running'
+      setConvTask(seq, { task_id: r.task_id, status: status })
+      startConvProgress(status, r.queue_position)
+      startConvPoll(r.task_id, seq)
       streamConvTask(r.task_id, seq)
     })
     .catch(function () {
       convStreaming.value = false
+      stopConvProgress()
       convMessages.value.push({ role: 'agent', content: t('send_failed_paren') })
     })
 }
@@ -1233,6 +1541,13 @@ function upsertConvBubble(html) {
   convMessages.value[idx]._html = html
   nextTick(scrollConv)
 }
+function reconnectConvTask(taskId, seq) {
+  // Issue #5429：断线按 task_id 重连；等兜底轮询判定终态后不再重连
+  if (!getConvTask(seq) || convPollTaskId !== taskId) return
+  setTimeout(function () {
+    if (getConvTask(seq) && convPollTaskId === taskId) streamConvTask(taskId, seq)
+  }, 1500)
+}
 async function streamConvTask(taskId, seq) {
   if (convStreamAbort) {
     convStreamAbort.abort()
@@ -1241,16 +1556,19 @@ async function streamConvTask(taskId, seq) {
   const ac = new AbortController()
   convStreamAbort = ac
   let finalText = ''
+  let terminal = false
   try {
     const token = (await G.API.ensureTokenValid()) || ''
     const resp = await fetch('/api/events/chat/task/' + taskId + '/stream', {
       headers: { Authorization: 'Bearer ' + token },
       signal: ac.signal,
     })
+    if (resp.status === 401) {
+      markSessionExpired()
+      return
+    }
     if (!resp.ok || !resp.body) {
-      upsertConvBubble(t('send_failed_paren'))
-      convStreaming.value = false
-      clearConvTask(seq)
+      reconnectConvTask(taskId, seq)
       return
     }
     const reader = resp.body.getReader()
@@ -1267,15 +1585,12 @@ async function streamConvTask(taskId, seq) {
         try {
           const d = JSON.parse(line.substring(6))
           if (d.type === 'done') {
+            terminal = true
             finalText = d.text || finalText
-            upsertConvBubble(renderMarkdown(finalText) || t('no_reply'))
-            convStreaming.value = false
-            clearConvTask(seq)
-            loadConversation()
+            finishConvDone(seq)
           } else if (d.type === 'error') {
-            upsertConvBubble(renderMarkdown(d.text || '') || t('error_reply'))
-            convStreaming.value = false
-            clearConvTask(seq)
+            terminal = true
+            finishConvFailure(seq, d.text || t('error_reply'))
           } else if (d.type === 'text' && d.text) {
             finalText += d.text
             upsertConvBubble(renderMarkdown(finalText))
@@ -1288,9 +1603,10 @@ async function streamConvTask(taskId, seq) {
       })
       nextTick(scrollConv)
     }
+    if (!terminal) reconnectConvTask(taskId, seq)
   } catch (e) {
     if (e && e.name === 'AbortError') return
-    convStreaming.value = true
+    reconnectConvTask(taskId, seq)
   }
 }
 function scrollConv() {
@@ -1305,12 +1621,19 @@ G.window.resumeConvTask = function () {
   if (task && task.task_id) {
     G.API.get('/events/chat/task/' + task.task_id + '/status')
       .then(function (st) {
-        if (st.status === 'running') {
+        if (st.status === 'running' || st.status === 'queued') {
           convStreaming.value = true
+          startConvProgress(st.status, st.queue_position)
+          startConvPoll(task.task_id, seq)
           streamConvTask(task.task_id, seq)
-        } else {
+        } else if (st.status === 'error') {
+          finishConvFailure(seq, st.reason || st.error || st.result || '')
+        } else if (st.status === 'not_found') {
+          stopConvPoll()
           clearConvTask(seq)
           loadConversation()
+        } else {
+          finishConvDone(seq)
         }
       })
       .catch(function () {
@@ -2187,10 +2510,13 @@ onBeforeUnmount(function () {
   G.window.removeEventListener('grape:session-restored', resumeAfterSessionRestored)
   document.removeEventListener('keydown', onFsKeydown)
   if (convStreamAbort) convStreamAbort.abort()
+  stopConvPoll()
+  stopConvProgress()
 })
 
 onMounted(function () {
   document.addEventListener('keydown', onFsKeydown)
+  loadSceneNodes()
   // Issue #3812：api.js 401 清 token 后广播；本页收到即停机 + 亮横幅（幂等），
   // 重新登录（失效→恢复跳变）后仅回启仍处于打开态的详情/日志。
   G.window.addEventListener('grape:session-expired', markSessionExpired)
@@ -2264,6 +2590,68 @@ onMounted(function () {
 }
 .ev__feedback {
   margin-left: auto;
+}
+/* Issue #5415：阶段徽标 + 迷你进度条 + 流水线入口 */
+.ev__navactions {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.ev__stagebadge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 9px;
+  border: 1px solid;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+  background: color-mix(in srgb, currentColor 12%, transparent);
+}
+.ev__stagedot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+.ev__ministage {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+.ev__minidot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  transition: transform 0.15s;
+}
+.ev__minidot--run {
+  animation: evStagePulse 1.2s ease-in-out infinite;
+}
+.ev__minidot--failed {
+  box-shadow: 0 0 0 2px rgba(220, 40, 40, 0.35);
+}
+@keyframes evStagePulse {
+  0%,
+  100% {
+    transform: scale(1);
+    opacity: 1;
+  }
+  50% {
+    transform: scale(1.35);
+    opacity: 0.65;
+  }
+}
+.ev__nonpipeline {
+  font-size: 11px;
+  color: var(--t3);
+  padding: 1px 8px;
+  border-radius: 999px;
+  background: var(--chip-bg, rgba(120, 120, 128, 0.12));
+  white-space: nowrap;
 }
 .ev__section {
   flex-shrink: 0;
@@ -2512,6 +2900,15 @@ onMounted(function () {
   background: var(--a);
   color: var(--on-accent);
   border: none;
+}
+.ev__bubble--progress {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--t2);
+}
+.ev__progress-text {
+  font-size: 12px;
 }
 .ev__convhint {
   color: var(--t3);

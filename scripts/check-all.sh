@@ -5,7 +5,9 @@
 # 全都不可用就直接 fail-loud，而不是让守卫崩在中间。
 if [ -z "${PY:-}" ]; then
   _repo="$(cd "$(dirname "$0")/.." && pwd)"
-  for _cand in "${GRAPE_PYTHON:-}" "$_repo/.venv/bin/python" "$HOME/grape/.venv/bin/python" "python3"; do
+  # Issue #5317：补入部署 venv（/opt/grape/.venv），避免依赖模板/派发注入即可在部署态
+  # 找到可 import fastapi 的解释器；不存在的候选会被下面的 import 探测自动跳过。
+  for _cand in "${GRAPE_PYTHON:-}" "/opt/grape/.venv/bin/python" "$_repo/.venv/bin/python" "$HOME/grape/.venv/bin/python" "python3"; do
     [ -n "$_cand" ] || continue
     if "$_cand" -c "import fastapi" >/dev/null 2>&1; then PY="$_cand"; break; fi
   done
@@ -25,6 +27,10 @@ echo "=== Running all contract checks ==="
 # Issue #4338：浏览器基线一致性 + 前端产物语法门禁（?. / ?? / ??= / ||= / &&=）。
 # 产物未构建时只检查配置并 SKIP 产物扫描；CI / 部署构建后带 --require-artifacts。
 "$PY" scripts/check_frontend_syntax_target.py || exit 1
+# PR #3405 QA 缺口收口：入仓 shell HTML 的 <script> 开/闭标签平衡静态守卫。
+# 修复前 dev 上孤儿 </script>（open 44/close 46）把 JS 正文序列化成页面文本，
+# i18n 内联脚本永不执行——bundle/cache/i18n 三棘轮只锁版本号与指纹，探不出标签失衡。
+"$PY" -m pytest -q tests/api/test_shell_html_script_balance.py || exit 1
 "$PY" scripts/check-health-contract.py || exit 1
 "$PY" scripts/check-secrets.py || exit 1
 # Issue #536：危险 DDL 卡点——db_setup.py 新增 DROP/RENAME/MODIFY COLUMN 必须收口

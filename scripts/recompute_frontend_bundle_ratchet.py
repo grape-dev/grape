@@ -76,7 +76,8 @@ def _bump_inject_versions(mod, bundles: dict) -> dict:
 
 
 def _fmt_src_list(srcs: list) -> str:
-    return "[" + ", ".join(f'"{s}"' for s in srcs) + "]"
+    # 统一 POSIX 分隔符：Windows 反斜杠会让生成的字符串字面量变成 \uXXXX 转义
+    return "[" + ", ".join(f'"{str(s).replace(chr(92), "/")}"' for s in srcs) + "]"
 
 
 def _rewrite_tables(mod, actual: dict) -> None:
@@ -94,10 +95,11 @@ def _rewrite_tables(mod, actual: dict) -> None:
     shipped_lines.append("}")
 
     text = TEST_FILE.read_text(encoding="utf-8")
-    text = re.sub(r"FROZEN = \{.*?\n\}\n", "\n".join(frozen_lines) + "\n", text,
-                  count=1, flags=re.S)
-    text = re.sub(r"SHIPPED = \{.*?\n\}\n", "\n".join(shipped_lines) + "\n", text,
-                  count=1, flags=re.S)
+    # 用 lambda 传替换文本：Windows 路径里的反斜杠不能被当成转义序列（\B/\U…）
+    _frozen = "\n".join(frozen_lines) + "\n"
+    _shipped = "\n".join(shipped_lines) + "\n"
+    text = re.sub(r"FROZEN = \{.*?\}\n", lambda _m: _frozen, text, count=1, flags=re.S)
+    text = re.sub(r"SHIPPED = \{.*?\}\n", lambda _m: _shipped, text, count=1, flags=re.S)
     TEST_FILE.write_text(text, encoding="utf-8")
 
 

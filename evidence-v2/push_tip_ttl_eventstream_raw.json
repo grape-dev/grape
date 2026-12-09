@@ -1,0 +1,31 @@
+{
+  "meta": {
+    "api": "https://www.grapedev.cn",
+    "repo": "grape-dev/grape",
+    "since": "2026-12-04",
+    "collected_at": "2026-12-07T08:29:39.368997+00:00",
+    "method": "pull_request_updated(last_commit.id, created_at) joined with next a2a delivery_sha/delivery_sha_resolved_at (pulls.get:head.sha); fresh=upper bound, stale=lower bound of provider visibility lag (includes dispatch pipeline latency)"
+  },
+  "push_events": 115,
+  "a2a_sha_records": 478,
+  "paired": 2,
+  "fresh_upper_bounds": [],
+  "stale_lower_bounds": [
+    {
+      "pr": "2927",
+      "dt_s": 7057.4,
+      "fresh": false,
+      "resolved_at": "2026-12-04T05:36:09.447283+00:00",
+      "resolved_sha": "ad57425fe8f3",
+      "pushed_sha": "b97585394c16"
+    },
+    {
+      "pr": "3108",
+      "dt_s": 9410.4,
+      "fresh": false,
+      "resolved_at": "2026-12-07T07:02:04.416501+00:00",
+      "resolved_sha": "2b7751300f6c",
+      "pushed_sha": "bcd90762009b"
+    }
+  ]
+}

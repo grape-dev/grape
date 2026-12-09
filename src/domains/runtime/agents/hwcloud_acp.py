@@ -40,6 +40,8 @@ import json
 
 import hashlib
 
+import inspect
+
 import time
 
 import threading
@@ -83,6 +85,78 @@ def _note_bwrap_fail_once(message: str) -> None:
 _PROCESS_BANNER_RE = re.compile(
     r"^\[process:\s*(?P<id>[^\]]+)\]\s*PID:\s*(?P<pid>\d+)\s*[—\-]\s*(?P<status>.*)$")
 _OUTPUT_FILES_MARK = "── output files ──"
+
+# Issue #5300：后台化进程结束前输出文件为空，读取前等待 exit.code 落盘。
+# 默认上限 120s，可经 HWCLOUD_PROCESS_WAIT_SECONDS 覆盖（任务 env 优先）。
+DEFAULT_PROCESS_WAIT_SECONDS = 120.0
+_PROCESS_POLL_INTERVAL = 0.1
+# Issue #5300（H1）：等待计数器惰性初始化锁；主循环据此把「等待后台化结果」
+# 视为活跃期，豁免 text 静默超时，避免等待期间被 assuming done 截断。
+_WAIT_STATE_INIT_LOCK = threading.Lock()
+
+# Issue #5300：幂等敏感、重试有副作用的命令（push 非幂等，盲目重试会产生
+# cannot lock ref 误导——首次可能已成功）。命中且结果未确认时显式提示勿重试。
+_RETRY_UNSAFE_RE = re.compile(
+    r"(?:^|[\s;&|()])git\s+(?:push|tag\s+-d|branch\s+-D|reset\s+--hard|clean\s+-[a-z]*f)",
+    re.IGNORECASE,
+)
+
+
+def _process_wait_seconds(env: dict | None = None) -> float:
+    """后台化结果等待上限（秒）。`HWCLOUD_PROCESS_WAIT_SECONDS` 可覆盖，0 关闭等待。"""
+    _src = (env or {}).get("HWCLOUD_PROCESS_WAIT_SECONDS") or \
+        os.environ.get("HWCLOUD_PROCESS_WAIT_SECONDS")
+    if _src in (None, ""):
+        return DEFAULT_PROCESS_WAIT_SECONDS
+    try:
+        return max(0.0, float(_src))
+    except (TypeError, ValueError):
+        return DEFAULT_PROCESS_WAIT_SECONDS
+
+
+def _is_retry_unsafe_command(command: str) -> bool:
+    """命令是否属于幂等敏感/重试有副作用（如 git push）。"""
+    return bool(_RETRY_UNSAFE_RE.search(command or ""))
+
+
+_WAIT_KWARGS = ("wait", "wait_timeout", "poll_interval")
+
+
+def _reader_accepted_wait_kwargs(reader) -> set:
+    """回读器接受哪些完成等待参数（逐参检测）。
+
+    Issue #5300（J2）：用 `inspect.signature` 判定能力，不用 `try/except TypeError`
+    ——后者会把回读器内部真实的 TypeError 误判为「签名不兼容」并二次调用吞错。
+    `**kwargs` 视为全部支持；否则只返回签名中显式声明的参数名，避免对
+    「只接受 wait」的旧回读器附加 `wait_timeout`/`poll_interval` 触发 TypeError。
+    """
+    try:
+        params = inspect.signature(reader).parameters
+    except (TypeError, ValueError):
+        return set()
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return set(_WAIT_KWARGS)
+    return {name for name in _WAIT_KWARGS if name in params}
+
+
+def _call_process_reader(reader, snapshot: dict, lines: int,
+                         wait: bool, wait_timeout: float) -> dict:
+    """调用 process_output_reader，按签名能力逐参决定是否传等待参数。"""
+    kwargs = {
+        "stdout_path": snapshot.get("stdout_path", ""),
+        "stderr_path": snapshot.get("stderr_path", ""),
+        "exit_code_path": snapshot.get("exit_code_path", ""),
+        "lines": lines,
+    }
+    if wait:
+        accepted = _reader_accepted_wait_kwargs(reader)
+        if "wait" in accepted:
+            kwargs["wait"] = True
+        if "wait_timeout" in accepted:
+            kwargs["wait_timeout"] = wait_timeout
+        if "poll_interval" in accepted:
+            kwargs["poll_interval"] = _PROCESS_POLL_INTERVAL
+    return reader(**kwargs)
 
 
 def _output_tail_lines(env: dict | None = None) -> int:
@@ -157,7 +231,8 @@ def _parse_process_snapshot(output_text: str) -> dict:
     return info
 
 
-def _format_tail_section(snapshot: dict, result: dict, lines: int) -> str:
+def _format_tail_section(snapshot: dict, result: dict, lines: int,
+                         warning: str = "") -> str:
     """把尾部回显段落拼到快照文本末尾（无尾部内容时至少回显日志路径）。"""
     chunks = []
     stdout_tail = (result.get("stdout_tail") or "").rstrip("\n")
@@ -172,6 +247,8 @@ def _format_tail_section(snapshot: dict, result: dict, lines: int) -> str:
     log_path = result.get("log_path") or snapshot.get("stdout_path") or ""
     if log_path:
         chunks.append(f"[log: {log_path}]")
+    if warning:
+        chunks.append(warning)
     if not chunks:
         return ""
     return "\n" + "\n".join(chunks) + "\n"
@@ -413,6 +490,7 @@ class HwcloudACPBackend:
         # Issue #5054：长命令尾部回显配置（N 可配，默认 20）+ TaskResourceStack 回读器。
         client.output_tail_lines = _output_tail_lines(env)
         client.no_wrap_all = _no_wrap_enabled(env)
+        client.process_wait_seconds = _process_wait_seconds(env)
         client.process_output_reader = _res.read_process_output
         client.track_process_output = _res.track_process_output
         client.process_results = []
@@ -664,6 +742,12 @@ class HwcloudACPBackend:
                         _last_event_type = et
                         yield (et, data)
 
+                # Issue #5300（H1）：reader 线程正在等待后台化命令 exit.code/输出
+                # settle 时视为活跃期——更新活动时间，豁免下方 text 静默超时，
+                # 否则等待期间末事件为 text 会在 60s 被 assuming done 截断任务。
+                if getattr(client, "process_wait_active", False):
+                    _last_activity = time.time()
+
                 if prompt_done.is_set():
                     break
 
@@ -840,6 +924,33 @@ _IGNORED_UPDATE_TYPES = {
 class _HwcloudACPSimpleClient(_ACPSimpleClientBase):
     """hwcloud 版 ACP 客户端 = 单源机制 + hwcloud quirk 覆写（不复制基类代码）。"""
 
+    def _ensure_wait_state(self):
+        """惰性初始化后台化结果等待计数器（reader 线程写 / 主循环读）。"""
+        if getattr(self, "_process_wait_lock", None) is None:
+            with _WAIT_STATE_INIT_LOCK:
+                if getattr(self, "_process_wait_lock", None) is None:
+                    self._process_wait_lock = threading.Lock()
+                    self._process_wait_count = 0
+
+    def process_wait_begin(self):
+        self._ensure_wait_state()
+        with self._process_wait_lock:
+            self._process_wait_count += 1
+
+    def process_wait_end(self):
+        self._ensure_wait_state()
+        with self._process_wait_lock:
+            if self._process_wait_count > 0:
+                self._process_wait_count -= 1
+
+    @property
+    def process_wait_active(self) -> bool:
+        lock = getattr(self, "_process_wait_lock", None)
+        if lock is None:
+            return False
+        with lock:
+            return getattr(self, "_process_wait_count", 0) > 0
+
     def _ignore_update(self, update_type_norm: str) -> bool:
         return update_type_norm in _IGNORED_UPDATE_TYPES
 
@@ -881,7 +992,8 @@ class _HwcloudACPSimpleClient(_ACPSimpleClientBase):
         - `--no-wrap`（命令参数）或 `HWCLOUD_SESSION_NO_WRAP=1`（全局）→ 原样透传；
         - 非进程快照（普通命令完整输出）→ 不改动；
         - 快照 → 经 TaskResourceStack 回读 stdout/stderr 尾部 N 行、exit.code，
-          返回 `{exit_code, stdout_tail, stderr_tail, log_path}` 供 tool_finish/done 归档。
+          返回 `{exit_code, stdout_tail, stderr_tail, log_path, completed}`
+          供 tool_finish/done 归档；`completed` 以回读器判定为准。
         """
         if getattr(self, "no_wrap_all", False):
             return output_text, {}
@@ -896,17 +1008,32 @@ class _HwcloudACPSimpleClient(_ACPSimpleClientBase):
             return output_text, {}
 
         lines = int(getattr(self, "output_tail_lines", DEFAULT_OUTPUT_TAIL_LINES))
+        # Issue #5300：后台化快照返回时子进程可能仍在运行（output 文件为空）。
+        # 先以 exit.code 为完成哨兵阻塞等待（受 HWCLOUD_PROCESS_WAIT_SECONDS 限），
+        # 落盘可读后再回读，避免空 exit_code/stdout/stderr。
+        wait_seconds = float(getattr(self, "process_wait_seconds", 0.0) or 0.0)
+        # Issue #5300：只要拿到快照就带 wait 回读——即使 exit.code 已就绪，也等
+        # stdout/stderr 大小 settle（openagent-go 可能先写 exit.code 再 flush）。
+        should_wait = bool(snapshot.get("exit_code_path")) and wait_seconds > 0
         reader = getattr(self, "process_output_reader", None)
         if callable(reader):
-            result = reader(
-                stdout_path=snapshot.get("stdout_path", ""),
-                stderr_path=snapshot.get("stderr_path", ""),
-                exit_code_path=snapshot.get("exit_code_path", ""),
-                lines=lines,
-            )
+            if should_wait:
+                # H1：等待期间登记忙碌，主循环据此豁免 text 静默超时；快照命令的
+                # stdout/stderr 已重定向到文件，ACP pipe 不会被该命令写满，等待
+                # 不会阻塞 reader 排空（无背压死锁）。
+                self.process_wait_begin()
+            try:
+                result = _call_process_reader(
+                    reader, snapshot, lines,
+                    wait=should_wait,
+                    wait_timeout=wait_seconds,
+                )
+            finally:
+                if should_wait:
+                    self.process_wait_end()
         else:
             result = {"exit_code": None, "stdout_tail": "", "stderr_tail": "",
-                      "log_path": snapshot.get("stdout_path", "")}
+                      "log_path": snapshot.get("stdout_path", ""), "completed": False}
         tracker = getattr(self, "track_process_output", None)
         if callable(tracker):
             try:
@@ -916,12 +1043,35 @@ class _HwcloudACPSimpleClient(_ACPSimpleClientBase):
             except Exception as _track_e:
                 log.warning(f"{self.label}track_process_output failed: {_track_e}")
 
+        # Issue #5300（J1）：统一以回读器返回的 completed 为准，不再用 exit_code
+        # 重算（避免与 resource_stack 内部判定不一致的竞态）。
+        completed = result.get("completed")
+        if completed is None:
+            completed = result.get("exit_code") is not None
+        completed = bool(completed)
+        retry_unsafe = _is_retry_unsafe_command(_command)
+        warning = ""
+        if not completed:
+            if retry_unsafe:
+                warning = (
+                    "[result unknown] 该命令重试有副作用（如 git push 可能已成功），"
+                    "请先核对远端 ref / PR 状态（git ls-remote、git-repo pulls get）"
+                    "再决定是否重试，勿盲目重试。"
+                )
+            else:
+                warning = (
+                    "[result unknown] 进程仍未结束或 exit.code 未落盘，"
+                    f"请查看日志确认后再决定是否重试（等待上限 {wait_seconds:g}s）。"
+                )
         structured = {
             "exit_code": result.get("exit_code"),
             "stdout_tail": result.get("stdout_tail", ""),
             "stderr_tail": result.get("stderr_tail", ""),
             "log_path": result.get("log_path", "") or snapshot.get("stdout_path", ""),
+            "completed": completed,
         }
+        if not completed:
+            structured["retry_unsafe"] = retry_unsafe
         # Issue #5054：按 toolCallId 去重，重复 completed update 不产生重复归档。
         _seen = getattr(self, "_process_result_ids", None)
         if _seen is None:
@@ -935,7 +1085,8 @@ class _HwcloudACPSimpleClient(_ACPSimpleClientBase):
                     _seen.add(_tool_call_id)
         except Exception as _append_e:
             log.warning(f"{self.label}append process_result failed: {_append_e}")
-        return output_text + _format_tail_section(snapshot, structured, lines), structured
+        return output_text + _format_tail_section(snapshot, structured, lines,
+                                                   warning=warning), structured
 
     def _process_extra_update(self, update_type_norm: str, update: dict):
         # hwcloud 新增：计划条目更新，映射 text 透传（一期不单独建事件类型）

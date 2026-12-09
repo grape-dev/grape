@@ -845,7 +845,8 @@ A2A_ERROR_CODES = (
 
 
 def outbound_repo_key_error(repo_key: str, account_names=(), *,
-                            skip_provider_check: bool = False) -> str:
+                            skip_provider_check: bool = False,
+                            skip_account_check: bool = False) -> str:
     """Issue #4091：出站前 owner/repo 硬校验（返回空串=通过，否则错误码）。
 
     校验项（Spec「出站前 owner/repo 硬校验」）：
@@ -860,6 +861,12 @@ def outbound_repo_key_error(repo_key: str, account_names=(), *,
     置 True（Issue #4091 审查 Required）：provider 白名单依赖运行时平台卡枚举，
     枚举退化（老 worker 无 ``configs/platforms``）不得把已注册的 gitee/github 仓
     判成非法前缀——注册表命中本身就是比运行时枚举更强的证据。
+
+    ``skip_account_check``（Issue #5466）：由调用方在「键已由注册表证据背书」时
+    置 True，跳过第 ④ 项账号名启发式。注册仓允许 ``managed_repos.bot_username``
+    与仓库 owner 相同的「自有账号既当属主又当 bot」部署形态；该启发式原意只为
+    拦截未注册/derived 键把账号名猜成属主的事故路径。默认 False，保持纯函数
+    「会拒账号名属主」的原语义，未注册键仍按既有语义拒绝。
     """
     key = str(repo_key or "").strip()
     if not key:
@@ -874,6 +881,6 @@ def outbound_repo_key_error(repo_key: str, account_names=(), *,
     if not skip_provider_check and provider not in provider_prefixes():
         return A2A_TARGET_INVALID_PROVIDER
     names = {str(n).strip().lower() for n in (account_names or ()) if str(n).strip()}
-    if owner.strip().lower() in names:
+    if not skip_account_check and owner.strip().lower() in names:
         return A2A_TARGET_ACCOUNT_OWNER
     return ""

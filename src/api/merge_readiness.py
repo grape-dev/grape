@@ -21,6 +21,8 @@ GitHub 的 ``mergeable_state`` 是字符串枚举，schema 不同，暂不在本
 """
 from __future__ import annotations
 
+from src.kernel.sha_snapshot import evaluate_conflict, evaluate_non_ff
+
 READY = "ready"
 PENDING_REVIEW = "pending_review"
 NOT_MERGEABLE = "not_mergeable"
@@ -31,7 +33,8 @@ _LABEL_BLOCKED = "待评审/不可合入"
 _LABEL_UNKNOWN = "无法判定"
 
 _SUPPORTED_PROVIDER = "gitcode"
-_MISSING_MERGEABLE_CODES = {"mergeable", "can_merge_check"}
+_MISSING_MERGEABLE_CODES = {"mergeable", "can_merge_check", "base_sha_mismatch",
+                            "non_ff_base_snapshot"}
 
 
 def _empty(warnings: list[str]) -> dict:
@@ -50,8 +53,13 @@ def _bool_missing(code: str, value, value_false_message: str) -> dict:
     return _item(code, value_false_message)
 
 
-def evaluate_merge_readiness(detail, provider: str = _SUPPORTED_PROVIDER) -> dict:
+def evaluate_merge_readiness(detail, provider: str = _SUPPORTED_PROVIDER,
+                             target_base_sha: str = "") -> dict:
     """组合判定 PR 合并就绪度，返回 ``{ready, verdict, label, summary, missing, warnings, fields}``。
+
+    Issue #5514：``target_base_sha`` 为派发卡片固化的目标 base 快照；与 PR 当前
+    base.sha 不一致时判 ``base_sha_mismatch``（not_mergeable），提示重派，避免用
+    已漂移的基线继续合入。
 
     ``verdict``：
     - ``ready``：mergeable/can_merge_check/reviewers 校验全部满足；
@@ -129,6 +137,36 @@ def evaluate_merge_readiness(detail, provider: str = _SUPPORTED_PROVIDER) -> dic
             _warnings.append(_it["message"])
 
     _fields["approval_reviewers"] = detail.get("approval_reviewers")
+
+    # Issue #5514：派发快照 vs 实时 base tip。仅调用方传入快照时才判定
+    # （存量调用无行为变化）；失配显式阻断，不用实时 tip 静默推翻旧结论。
+    # 判定统一走 kernel.sha_snapshot.evaluate_conflict（basis 只取快照，不回落实时 tip）。
+    _snapshot_base = str(target_base_sha or "").strip()
+    _base_obj = detail.get("base") if isinstance(detail.get("base"), dict) else {}
+    _live_base = str(_base_obj.get("sha") or detail.get("base_sha") or "").strip()
+    _fields["target_base_sha"] = _snapshot_base
+    _fields["live_base_sha"] = _live_base
+    _conflict = evaluate_conflict(_snapshot_base, _live_base)
+    _fields["base_sha_basis"] = _conflict["basis"]
+    if _conflict["mismatch"]:
+        _missing.append(_item(
+            "base_sha_mismatch",
+            f"目标 base sha 失配：派发快照 {_snapshot_base[:12]}，实时 tip "
+            f"{_live_base[:12]}；请按新快照重派后再合入（Issue #5514）"))
+    # non_ff 也以快照为基准：VCS 已给出 non_ff_passed 时用它作 ancestor 结果，
+    # 由 evaluate_non_ff 统一产出 basis/reason，避免各消费方再拿实时 tip 重算。
+    _head_obj = detail.get("head") if isinstance(detail.get("head"), dict) else {}
+    _head_sha = str(_head_obj.get("sha") or detail.get("head_sha") or "").strip()
+    _non_ff_flag = _state.get("non_ff_passed")
+    if _snapshot_base and _head_sha and isinstance(_non_ff_flag, bool):
+        _non_ff = evaluate_non_ff(
+            _snapshot_base, _head_sha, lambda _b, _h, _flag=_non_ff_flag: _flag)
+        _fields["non_ff"] = _non_ff
+        if _non_ff["passed"] is False:
+            _missing.append(_item(
+                "non_ff_base_snapshot",
+                f"非快进校验未通过：head {_head_sha[:12]} 不是派发快照 base "
+                f"{_snapshot_base[:12]} 的后代；请按新快照重派（Issue #5514）"))
 
     if not _missing:
         return {

@@ -46,10 +46,10 @@ KNOWN_SOURCES = ("git", "vcs", "deploy_evidence")
 
 # 客户端产物串中的标识提取（best-effort，只做键存在性判定，不做身份校验）
 _PR_RE = re.compile(r"(?:PR|pull request|merge request|合并请求)\s*#?\s*(\d{1,8})", re.IGNORECASE)
-# commit 只认「显式 commit/sha/提交 语义 + hex」或「完整 40 位 sha」——避免把
-# branch 名里的数字/短 hex（如 release/20261125）误判成 commit（QA S5）。
-_COMMIT_KW_RE = re.compile(r"(?:commit|sha|提交)\s*[:：#=]?\s*([0-9a-f]{7,40})\b", re.IGNORECASE)
-_SHA_FULL_RE = re.compile(r"\b([0-9a-f]{40})\b", re.IGNORECASE)
+# commit 只认「显式 commit/sha/提交 语义 + hex」或「完整 sha（SHA-1=40 / SHA-256=64）」——
+# 避免把 branch 名里的数字/短 hex（如 release/20261125）误判成 commit（QA S5）。
+_COMMIT_KW_RE = re.compile(r"(?:commit|sha|提交)\s*[:：#=]?\s*([0-9a-f]{7,64})\b", re.IGNORECASE)
+_SHA_FULL_RE = re.compile(r"\b([0-9a-f]{40}(?:[0-9a-f]{24})?)\b", re.IGNORECASE)
 # branch 认「显式 branch/分支 关键字」或「裸的含 `/` 名字」（feat/issue-4362、release/20261125）。
 _BRANCH_KW_RE = re.compile(r"(?:branch|分支)\s*[:：=]?\s*([A-Za-z0-9._\-/]+)", re.IGNORECASE)
 _BRANCH_BARE_RE = re.compile(
@@ -66,7 +66,7 @@ _GEN_BARE_RE = re.compile(r"(?m)^\s*generation\s*[:=]\s*([0-9]+)\s*$", re.IGNORE
 
 # 产物字符串键归类（简写产物 → 声明 key 的启发式映射；命中即视为该 key 已产出）。
 # 顺序：pr → branch → commit —— branch 先于 commit，避免分支名里的数字/短 hex
-# 被 commit 规则抢占（QA S5）；commit 规则本身也已收紧为显式语义/40 位 sha。
+# 被 commit 规则抢占（QA S5）；commit 规则本身也已收紧为显式语义/完整 sha。
 _KEY_HINTS = (
     ("pr", _PR_RE),
     ("branch", _BRANCH_KW_RE),
@@ -272,8 +272,9 @@ def extract_commit_refs(artifacts) -> list[str]:
             continue
         if isinstance(entry, str):
             refs.extend(_refs_from_text(entry))
-    # sha（7-40 位 hex）优先于分支名，但不丢分支名（/commits?sha=<branch> 同样可回读）
-    shas = [r for r in refs if re.fullmatch(r"[0-9a-f]{7,40}", r, re.IGNORECASE)]
+    # sha（7-64 位 hex，兼容 SHA-1/SHA-256）优先于分支名，但不丢分支名
+    #（/commits?sha=<branch> 同样可回读）
+    shas = [r for r in refs if re.fullmatch(r"[0-9a-f]{7,64}", r, re.IGNORECASE)]
     ordered = shas + [r for r in refs if r not in shas]
     # 去重保序
     seen: set[str] = set()

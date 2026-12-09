@@ -253,6 +253,7 @@ class TestViewConsistency:
                 {"filename": "b.md", "url": "u2", "size": 2, "is_image": False}]
         monkeypatch.setattr(ri, "_repo_keys_of", lambda o, r: [repo])
         monkeypatch.setattr(ri, "_enforce_session_repo_scope", lambda u, ks: None)
+        monkeypatch.setattr(ri, "_repo_is_hosted", lambda o, r: True)
         monkeypatch.setattr(ri, "_issue_stage_map", lambda ks, numbers=None: {"9": {"stage": "vod"}})
         monkeypatch.setattr(ri, "_task_status_map", lambda ks, numbers=None: {})
         monkeypatch.setattr(ri, "_group_events_by_issue", lambda ks, numbers=None: {"9": []})

@@ -169,6 +169,34 @@ def test_outbound_target_error_uses_bot_registry(monkeypatch):
     assert outbound_target_error("gitcode:grape-dev/grape-skills") == ""
 
 
+# ── 2a-2. Issue #5466：注册表证据优先，自反（owner==bot_username）放行 ──
+
+def test_managed_account_owner_skips_account_check(monkeypatch):
+    """已注册 + owner == 本仓 bot_username → 账号名判据放行（空错误码）。
+
+    该形态是「自有账号既当属主又当 bot」的单仓实例部署，注册表命中即平台信任面，
+    账号名启发式原意只拦未注册/derived 键把账号名猜成属主的事故路径。
+    """
+    from src.domains.runtime import a2a_repo_scope
+
+    monkeypatch.setattr(a2a_repo_scope, "bot_account_names", lambda: {"grape_dev_bot"})
+    assert outbound_target_error(UNMANAGED_KEY,
+                                 resolution_source="managed_repos") == ""
+    # kernel 纯函数：调用方显式声明注册证据时同样短路账号名判据
+    assert outbound_repo_key_error(UNMANAGED_KEY, {"grape_dev_bot"},
+                                   skip_account_check=True) == ""
+
+
+def test_unregistered_account_owner_still_rejected(monkeypatch):
+    """未注册/derived 键同 owner → 仍 A2A_TARGET_ACCOUNT_OWNER（守卫不回退）。"""
+    from src.domains.runtime import a2a_repo_scope
+
+    monkeypatch.setattr(a2a_repo_scope, "bot_account_names", lambda: {"grape_dev_bot"})
+    assert outbound_target_error(UNMANAGED_KEY) == A2A_TARGET_ACCOUNT_OWNER
+    assert outbound_target_error(UNMANAGED_KEY,
+                                 resolution_source="") == A2A_TARGET_ACCOUNT_OWNER
+
+
 # ──────── 2b. 运行时 provider 枚举退化不得误拒已注册仓（审查 Required）────────
 
 def test_managed_repo_skips_provider_whitelist_when_catalog_degraded(monkeypatch):
@@ -250,26 +278,57 @@ def test_endpoint_dispatches_registered_repo_when_catalog_degraded(monkeypatch):
     assert _event_rows(REGISTERED_KEY) == []
 
 
-def test_endpoint_rejects_account_owner_even_with_registry_evidence(monkeypatch):
-    """审查 R2：跳过的只是 provider 维度——账号名属主仍必须在本端点内被拒。
+def test_endpoint_dispatches_registered_account_owner(monkeypatch):
+    """Issue #5466：注册已命中（managed_repos）+ owner==bot_username → 正常派发。
 
-    ``A2A_TARGET_INVALID_PROVIDER`` 不再是端点内唯一可能命中的白名单码，
-    但「账号名不是仓库属主」这条事故判据不得随 R2 一起变成死分支。
+    修复前一票否决会把「自有账号既当属主又当 bot」的注册仓打成
+    ``A2A_TARGET_ACCOUNT_OWNER``、任务零派发；注册表证据优先后必须放行。
     """
-    _seed_managed(UNMANAGED_KEY)
+    _seed_managed(UNMANAGED_KEY, bot_username="grape_dev_bot")
     import src.api.session_store as session_store
+    import src.api.event_store as event_store
     from src.domains.runtime import a2a_repo_scope
     from src.domains.runtime.routes import webhook
 
     monkeypatch.setattr(a2a_repo_scope, "bot_account_names", lambda: {"grape_dev_bot"})
     monkeypatch.setattr(webhook, "_authorize_a2a",
                         lambda request, repo_key: {"user_id": 1, "username": "u"})
+    monkeypatch.setattr(webhook, "_issue_exists_in_db",
+                        lambda repo_key, issue_number: True)
+    monkeypatch.setattr(webhook, "_scene_node_check",
+                        lambda repo_key, issue_number, agent_name: {"in_scene": True})
+    monkeypatch.setattr(webhook, "run_a2a_dispatch",
+                        lambda *a, **kw: {"status": "ok", "seq": 4344, "agent": "coding"})
     monkeypatch.setattr(session_store, "is_agent_enabled", lambda repo_key, agent: True)
-    with pytest.raises(HTTPException) as ei:
-        _run_endpoint(webhook, UNMANAGED)  # 裸 owner/repo → managed_repos 命中
-    assert ei.value.status_code == 400
-    assert ei.value.detail["error_code"] == A2A_TARGET_ACCOUNT_OWNER
-    assert ei.value.detail["repo_key"] == UNMANAGED_KEY
+    monkeypatch.setattr(event_store, "append_event", lambda **kw: 4344)
+    out = _run_endpoint(webhook, UNMANAGED)
+    assert out["seq"] == 4344
+    assert _event_rows(UNMANAGED_KEY) == []
+
+
+def test_endpoint_dispatches_backfilled_account_owner(monkeypatch):
+    """Issue #5466：未注册但可达性 ok + 补录完成 → 同样按注册证据放行。"""
+    import src.api.session_store as session_store
+    import src.api.event_store as event_store
+    from src.domains.runtime import a2a_repo_scope
+    from src.domains.runtime.routes import webhook
+
+    monkeypatch.setattr(a2a_repo_scope, "bot_account_names", lambda: {"grape_dev_bot"})
+    monkeypatch.setattr(webhook, "_a2a_repo_fallback_check",
+                        lambda repo_key, hint: "ok")
+    monkeypatch.setattr(webhook, "_a2a_register_repo", lambda repo_key: None)
+    monkeypatch.setattr(webhook, "_authorize_a2a",
+                        lambda request, repo_key: {"user_id": 1, "username": "u"})
+    monkeypatch.setattr(webhook, "_issue_exists_in_db",
+                        lambda repo_key, issue_number: True)
+    monkeypatch.setattr(webhook, "_scene_node_check",
+                        lambda repo_key, issue_number, agent_name: {"in_scene": True})
+    monkeypatch.setattr(webhook, "run_a2a_dispatch",
+                        lambda *a, **kw: {"status": "ok", "seq": 4345, "agent": "coding"})
+    monkeypatch.setattr(session_store, "is_agent_enabled", lambda repo_key, agent: True)
+    monkeypatch.setattr(event_store, "append_event", lambda **kw: 4345)
+    out = _run_endpoint(webhook, UNMANAGED)
+    assert out["seq"] == 4345
 
 
 # ────────────────────────── 3. defer 吞错 → fail-fast 403 ──────────────────────────

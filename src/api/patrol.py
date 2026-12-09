@@ -1006,6 +1006,38 @@ def _known_task_ids() -> set:
     except Exception:
         return set()
 
+def _known_episodes() -> dict:
+    """已落库断链 finding 的 (kind, task_id) → episode 集合（Issue #5453）。"""
+    try:
+        return _mgmt_patrol.patrol_findings_known_episodes()
+    except Exception:
+        return {}
+
+
+def _finding_episode(f: dict) -> str:
+    """finding → 停滞 episode（与通知/时间线口径一致：completed_at 优先，回退 task_id）。"""
+    try:
+        detail = json.loads(f.get("detail") or "{}")
+    except Exception:  # noqa: BLE001 - 脏 JSON 按无 completed_at
+        detail = {}
+    return str((detail or {}).get("completed_at") or f.get("task_id") or "")
+
+
+def _episode_already_known(kind: str, task_id: str, episode: str,
+                           known_episodes: dict | None) -> bool:
+    """同一 (kind, task_id) 的该 episode 是否已落库。
+
+    ``known_episodes`` 为空（读失败/独立调用）→ 维持旧「(kind, task_id) 命中即跳过」。
+    有 episode 明细时，仅当本次 episode 已见过才跳过；恢复后新 episode 不跳过。
+    """
+    if not known_episodes:
+        return True
+    episodes = known_episodes.get((kind, task_id))
+    if not episodes:
+        return True
+    return str(episode or "") in episodes
+
+
 def insert_findings_batch(findings: list, chunk: int = 500) -> int:
     """批量落库（S48/R20-A）：攒批 executemany + 每块单次 commit。
 
@@ -1139,6 +1171,97 @@ def notify_handoff_findings(findings: list, now=None) -> int:
     return 1
 
 
+def _stalled_reason_label(reason: str, kind: str = "") -> str:
+    """finding → 卡片「停滞原因」文案（Issue #5453）。"""
+    if reason == "question_unanswered":
+        return "结果含提问但未进入待澄清"
+    if reason == "no_handoff_evidence":
+        return "未交接（完成后无下一棒/未挂待审核）"
+    return {
+        "dispatch_stalled": "事件派发卡死（未被认领/派发失败）",
+    }.get(str(kind or ""), str(reason or kind or "无有效进展"))
+
+
+def notify_patrol_findings(findings: list, known: set | None = None,
+                           known_episodes: dict | None = None) -> int:
+    """把本轮**新增**断链/停滞 findings 推送到 Issue 归属人（Issue #5453）。
+
+    与既有 ``notify_handoff_findings``（webhook 汇总）并存不替代：webhook 面向值守群，
+    这里面向「需求提交者」，让 completed 未交接 / 提问未进待澄清在 10 分钟内被感知。
+    只推已知集之外的新 finding（同 finding 只提醒一次）；幂等键锚定
+    ``stage:episode``（episode=completed_at 或 task_id），恢复后再停重新提醒。
+    永不抛出（通知失败不影响巡检结果）。
+    """
+    if not findings:
+        return 0
+    if known is None:
+        known = _known_task_ids()
+        known_episodes = _known_episodes() if known_episodes is None else known_episodes
+    new = [f for f in findings
+           if not ((f.get("kind"), f.get("task_id")) in known
+                   and _episode_already_known(
+                       str(f.get("kind") or ""), str(f.get("task_id") or ""),
+                       _finding_episode(f), known_episodes))]
+    if not new:
+        return 0
+    seqs = {}
+    tids = [str(f.get("task_id") or "") for f in new if f.get("task_id")]
+    try:
+        if tids:
+            seqs = _rt_patrol.task_event_seqs(tids)
+    except Exception as e:  # noqa: BLE001 - event_seq 只影响重派按钮，不影响通知
+        log.warning(f"[patrol] stalled notify event_seq prefetch failed: {e}")
+    sent = 0
+    for f in new:
+        try:
+            repo_key = str(f.get("repo_key") or "")
+            issue_id = str(f.get("issue_id") or "")
+            if not repo_key or not issue_id:
+                continue
+            try:
+                detail = json.loads(f.get("detail") or "{}")
+            except Exception:  # noqa: BLE001 - 历史脏 JSON 按空处理
+                detail = {}
+            stage = str(detail.get("agent_type") or "")
+            try:
+                minutes = round(float(detail.get("age_minutes") or 0), 1)
+            except (TypeError, ValueError):
+                minutes = 0.0
+            reason = _stalled_reason_label(str(detail.get("reason") or ""),
+                                           str(f.get("kind") or ""))
+            question_text = str(detail.get("question_text") or "")
+            tid = str(f.get("task_id") or "")
+            episode = str(detail.get("completed_at") or tid or "")
+            _num = issue_id.lstrip("#")
+            retry_url = ""
+            seq = int(seqs.get(tid) or f.get("event_seq") or 0)
+            if seq > 0:
+                try:
+                    from src.domains.runtime.handoff_guard import event_detail_url
+                    retry_url = event_detail_url(
+                        {"repo_key": repo_key, "event_seq": seq})
+                except Exception:  # noqa: BLE001
+                    retry_url = ""
+            text = (f"⏳ 流水线停滞：{repo_key} #{_num}\n"
+                    f"- 阶段：{stage or '未知'}\n"
+                    f"- 停滞时长：{int(round(minutes))} 分钟\n"
+                    f"- 原因：{reason}")
+            if question_text:
+                text += f"\n- 问题原文：{question_text[:200]}"
+            _res = _rt_patrol.dispatch_observability_notification(
+                repo_key=repo_key, issue_number=_num, kind="stalled", text=text,
+                discriminator=f"{stage}:{episode}", stage=stage,
+                stalled_minutes=minutes, reason=reason,
+                question_text=question_text, retry_url=retry_url,
+                event_url=retry_url)
+            # 只有至少一个渠道真正发出才算本轮送达；全失败不得虚报 sent。
+            if isinstance(_res, dict) and (_res.get("issue_owner") or _res.get("repo_group")):
+                sent += 1
+        except Exception as e:  # noqa: BLE001 - 单条通知失败不中断其余
+            log.warning(f"[patrol] stalled notify failed task={f.get('task_id')}: {e}")
+    return sent
+
+
 def _observe_alert(result: str) -> str:
     """记一次告警投递结果（A13 可巡检）；指标故障绝不影响巡检主流程。"""
     try:
@@ -1220,7 +1343,7 @@ def _iter_completed_tasks(cutoff: str, chunk: int = 500):
             last_completed_at = rows[-1][4] or ""
 
 def detect_broken_chains(lookback_cutoff_iso: str = "", known: set = None,
-                         timings: dict = None) -> list[dict]:
+                         timings: dict = None, known_episodes: dict | None = None) -> list[dict]:
     """三层判定断链（Phase 1 只读）。返回 finding 描述列表（不落库，由调用方聚合）。
 
     known：S31 已知集共享参数（S51/R22——轮内一次拉取、双检测共享引用；
@@ -1244,8 +1367,9 @@ def detect_broken_chains(lookback_cutoff_iso: str = "", known: set = None,
     prefiltered = []
     for (tid, repo_key, issue_id, agent_type, completed_at) in rows:
         try:
-            if ("broken_chain", tid) in known:
-                continue  # S31：已落库（含各终态），重扫不再反查
+            if ("broken_chain", tid) in known and _episode_already_known(
+                    "broken_chain", tid, completed_at or tid, known_episodes):
+                continue  # S31：同一 episode 已落库（含各终态），重扫不再反查
             if _is_pr_subscription_chain(issue_id or ""):
                 continue  # D17：PR 订阅链无交棒语义
             if not repo_key or not issue_id:
@@ -1400,7 +1524,8 @@ def _scene_missing(repo_key: str, issue_id: str) -> bool:
         return False
 
 def detect_no_handoff_tasks(lookback_cutoff_iso: str = "", known: set | None = None,
-                            timings: dict | None = None) -> list[dict]:
+                            timings: dict | None = None,
+                            known_episodes: dict | None = None) -> list[dict]:
     """交接缺失（弱信号）：任务完成超确认窗后，整条链彻底停住。
 
     与 detect_broken_chains 的分工：后者靠 `next_step`/场景序推导目标 agent 再做
@@ -1424,8 +1549,9 @@ def detect_no_handoff_tasks(lookback_cutoff_iso: str = "", known: set | None = N
     for (tid, repo_key, issue_id, agent_type, completed_at) in _iter_completed_tasks(
             lookback_cutoff_iso):
         try:
-            if ("broken_chain", tid) in known:
-                continue  # 同任务已有一条断链 finding（含本检测上一轮产出），不重复
+            if ("broken_chain", tid) in known and _episode_already_known(
+                    "broken_chain", tid, completed_at or tid, known_episodes):
+                continue  # 同一 episode 已有一条断链 finding，不重复；新 episode 重新判
             if _is_pr_subscription_chain(issue_id or "") or not repo_key or not issue_id:
                 continue
             age_min = _minutes_since(_parse_dt(completed_at or ""))
@@ -1443,18 +1569,37 @@ def detect_no_handoff_tasks(lookback_cutoff_iso: str = "", known: set | None = N
                 continue  # 结构化交棒已发生
             if has_newer_issue_event(repo_key, issue_id or "", completed_at or ""):
                 continue  # 完成之后有新段事件：链在推进（换人/重派），不判停摆
+            # Issue #5453 形态②：结果文本含「向用户提问」但 issue 未进 awaiting_input
+            # → 归因 question_unanswered，卡片附问题原文（截断 200 字）。
+            _reason = "no_handoff_evidence"
+            _question = ""
+            try:
+                _rt = _fetch_result_texts([tid]).get(tid, "") or ""
+            except Exception:
+                _rt = ""
+            if _rt:
+                try:
+                    _is_question = bool(_rt_patrol.result_looks_like_question(_rt))
+                except Exception:      # 启发式不可用 → 保守按未交接归因
+                    _is_question = False
+                if _is_question:
+                    _reason = "question_unanswered"
+                    _question = _rt.strip()[:200]
+            _detail = {
+                "reason": _reason,
+                "agent_type": agent_type or "",
+                "completed_at": completed_at or "",
+                "age_minutes": round(max(age_min, 0), 1),
+            }
+            if _question:
+                _detail["question_text"] = _question
             findings.append({
                 "kind": "broken_chain",
                 "task_id": tid,
                 "event_seq": 0,
                 "repo_key": repo_key,
                 "issue_id": issue_id,
-                "detail": json.dumps({
-                    "reason": "no_handoff_evidence",
-                    "agent_type": agent_type or "",
-                    "completed_at": completed_at or "",
-                    "age_minutes": round(max(age_min, 0), 1),
-                }, ensure_ascii=False),
+                "detail": json.dumps(_detail, ensure_ascii=False),
                 "suggestion": ("任务已结束且完成后再无任何流水线事件：agent 既没交下一棒、"
                                "也没挂待审核/待澄清。核对是否漏交接；确需人处置则挂 pending-review"),
             })
@@ -1930,13 +2075,14 @@ def _run_patrol_once_inner(mode: str) -> dict:
             phase_timings[label] = int((time.time() - started) * 1000)
 
     known = _timed("known_set", _known_task_ids)   # S51/R22：轮内一次拉取，双检测共享引用（原两检测各自全表拉同一集合）
+    known_episodes = _timed("known_episodes", _known_episodes)   # Issue #5453：episode 维度去重
     broken = _timed("broken_chain", lambda: detect_broken_chains(
-        cutoff, known, timings=phase_timings))
+        cutoff, known, timings=phase_timings, known_episodes=known_episodes))
     zombies = _timed("zombie", detect_zombies, known)
     dispatch_stalled = _timed("dispatch_stalled", detect_dispatch_stalled, cutoff, known)   # Issue #2327
     # 交接缺失（弱信号）：完成后再无任何事件=彻底停摆；与断链检测同 kind 共用去重。
     no_handoff = _timed("no_handoff", lambda: detect_no_handoff_tasks(
-        cutoff, known, timings=phase_timings))
+        cutoff, known, timings=phase_timings, known_episodes=known_episodes))
     stalled = derive_stalled_issues(broken) + dispatch_stalled
     inserted = _timed("insert", insert_findings_batch, broken + no_handoff + zombies + stalled)   # S48/R20-A：批量攒批+单块单 commit
     purged = _timed("purge", cleanup_terminal_findings)   # R11/D21：终态行 TTL 随轮执行（0=关闭）
@@ -1948,6 +2094,12 @@ def _run_patrol_once_inner(mode: str) -> dict:
         _timed("handoff_notify", notify_handoff_findings, _new_broken)
     except Exception as e:  # noqa: BLE001 - 通知失败不影响本轮扫描结果
         log.warning(f"[patrol] handoff notify skipped: {e}")
+    # Issue #5453：新增断链/停滞 findings 直接送达 Issue 归属人 IM（与 webhook 并存）。
+    try:
+        _timed("stalled_user_notify", notify_patrol_findings,
+               broken + no_handoff + dispatch_stalled, known, known_episodes)
+    except Exception as e:  # noqa: BLE001 - 用户通知失败不影响扫描结果
+        log.warning(f"[patrol] stalled user notify skipped: {e}")
     duration_ms = int((time.time() - t0) * 1000)
     log.info(f"[patrol] scan done: broken={len(broken)} zombie={len(zombies)} "
              f"stalled={len(stalled)} dispatch_stalled={len(dispatch_stalled)} "

@@ -34,6 +34,7 @@ grape git-repo pulls list --owner {owner} --repo {repo} --state open --json-out
 grape git-repo pulls get --owner {owner} --repo {repo} --number {pr} --json-out
 grape git-repo pulls files --owner {owner} --repo {repo} --number {pr} --json-out
 grape git-repo pulls comments list --owner {owner} --repo {repo} --number {pr} --json-out
+grape git-repo issues comments list --owner {owner} --repo {repo} --number {n} --json-out
 grape git-repo commits --owner {owner} --repo {repo} --json-out
 
 # 报告发布（唯一业务写操作）

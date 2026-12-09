@@ -133,3 +133,49 @@ def test_missing_issue_row_is_not_reported():
     """issue 行不存在（子任务/已清理）时无从判定，宁可漏报不误报。"""
     _task("nh-9", 9009)
     assert _find() == []
+
+def _set_result(tid: str, text: str):
+    with db_lock:
+        db.cursor().execute("UPDATE agent_tasks SET result_text=? WHERE id=?", (text, tid))
+        db.commit()
+
+
+def test_result_with_question_is_attributed_question_unanswered():
+    """Issue #5453 形态②：结果含提问但 issue 未进 awaiting_input → question_unanswered。"""
+    _issue(9010)
+    tid = _task("nh-10", 9010)
+    _set_result(tid, "我需要你确认：是否继续使用当前方案？")
+    out = _find()
+    assert len(out) == 1
+    detail = json.loads(out[0]["detail"])
+    assert detail["reason"] == "question_unanswered"
+    assert "是否继续" in detail["question_text"]
+
+
+def test_result_without_question_stays_no_handoff_evidence():
+    _issue(9011)
+    tid = _task("nh-11", 9011)
+    _set_result(tid, "已完成实现并提交 PR，测试通过。")
+    out = _find()
+    detail = json.loads(out[0]["detail"])
+    assert detail["reason"] == "no_handoff_evidence"
+    assert "question_text" not in detail
+
+
+def test_same_task_new_episode_is_rejudged():
+    """Issue #5453 AC4：同任务 completed_at 变化=新停滞期，已知集不得整条短路。"""
+    _issue(9012)
+    tid = _task("nh-12", 9012)
+    first = _find()
+    assert len(first) == 1
+    episode = json.loads(first[0]["detail"])["completed_at"]
+    known = {("broken_chain", tid)}
+    same = patrol.detect_no_handoff_tasks(
+        "", known=known,
+        known_episodes={("broken_chain", tid): {episode}})
+    assert same == []
+    newer = patrol.detect_no_handoff_tasks(
+        "", known=known,
+        known_episodes={("broken_chain", tid): {"2000-01-01T00:00:00"}})
+    assert len(newer) == 1
+    assert json.loads(newer[0]["detail"])["completed_at"] == episode

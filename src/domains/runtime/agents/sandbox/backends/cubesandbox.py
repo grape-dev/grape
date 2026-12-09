@@ -19,7 +19,10 @@ import threading
 import shlex   # [USP搬迁] CubeSandboxTransport 用 shlex.quote——hermes_acp 顶部 import 随迁
 from typing import Any, Iterator
 
-from .cloud_base import CloudSandboxBase, CloudProviderBase, ExecSession, _now_iso
+from .cloud_base import (
+    CloudSandboxBase, CloudProviderBase, ExecSession, _now_iso,
+    HEALTH_FAILURE_CHECKER, health_failure_reason, health_from_probe_result,
+)
 # [USP搬迁] Transport 异常族随 api.py 随迁——Transport 类 raise 用
 from .api import TransportError, TransportTimeout, TransportClosed, coerce_provider_id  # noqa: F401
 from ..types import Capability, ExecutionMode
@@ -705,21 +708,39 @@ class CubeSandboxProvider(CloudProviderBase):
     def is_configured(self) -> bool:
         return bool(self._config.get("api_url"))
 
-    def _do_health_check(self) -> bool:
-        """CubeSandbox SDK: Sandbox.health()。"""
+    def _health_target(self) -> str:
+        """探测目标 URL——reason 定位用（Issue #5009）。"""
+        return str(self._config.get("api_url") or "").strip()
+
+    def _do_health_check(self):
+        """CubeSandbox SDK: Sandbox.health() → (healthy, reason)。
+
+        Issue #5009：不再吞异常返回 `(False, "")`——endpoint 缺失、SDK 未装、
+        网络不可达、HTTP 非 2xx、平台返回非 ok 状态各自落类别并带定位信息。
+        """
+        _api_url = self._health_target()
+        if not _api_url:
+            return (False, f"{HEALTH_FAILURE_CHECKER}: missing_config: "
+                           f"api_url/endpoint 未配置 (platform=cubesandbox)")
         try:
             from cubesandbox import Sandbox, Config
+        except ImportError as e:
+            log.warning(f"[cubesandbox] health check SDK unavailable: {e}")
+            return (False, health_failure_reason(e, target_url=_api_url))
+        try:
             cfg = Config(
-                api_url=self._config.get("api_url", ""),
+                api_url=_api_url,
                 api_key=self._config.get("api_key") or None,
                 sandbox_domain=self._config.get("sandbox_domain", "cube.app"),
-            proxy_node_ip=self._config.get("proxy_node_ip") or None,
+                proxy_node_ip=self._config.get("proxy_node_ip") or None,
                 request_timeout=3,
             )
             result = Sandbox.health(config=cfg)
-            return bool(result)
-        except Exception:
-            return False
+        except Exception as e:
+            _reason = health_failure_reason(e, target_url=_api_url)
+            log.warning(f"[cubesandbox] health check failed: {_reason}")
+            return (False, _reason)
+        return health_from_probe_result(result, target_url=_api_url)
 
     def create_sandbox(self, cwd="", exec_backend="", task_id="", runtime_id=None, template_id="", **kwargs) -> CubeSandboxInstance:
         """创建 CubeSandbox 沙箱实例。
@@ -1055,15 +1076,23 @@ class CubeSandboxAdapter:
         return result
 
     def health_check(self, config: dict) -> tuple:
+        """返回 (healthy, reason)——reason 非空且可定位（Issue #5009）。"""
+        _cfg = config or {}
+        _api_url = str(_cfg.get("api_url") or "").strip()
+        if not _api_url:
+            return (False, f"{HEALTH_FAILURE_CHECKER}: missing_config: "
+                           f"api_url/endpoint 未配置 (platform=cubesandbox)")
         try:
-            _prov = CubeSandboxProvider(config=config)
+            _prov = CubeSandboxProvider(config=_cfg)
             result = _prov.health()
             if hasattr(result, "healthy"):
-                return (result.healthy is True, getattr(result, "reason", ""))
+                _reason = str(getattr(result, "reason", "") or "")
+                return (result.healthy is True, "" if result.healthy else _reason)
             return (bool(result), "")
         except Exception as e:
-            log.warning(f"[cubesandbox] health_check failed: {e}")
-            return (False, "health check failed, see server log")
+            _reason = health_failure_reason(e, target_url=_api_url)
+            log.warning(f"[cubesandbox] health_check failed: {_reason}")
+            return (False, _reason)
 
     def list_templates(self, config: dict) -> list[dict] | None:
         """CubeSandbox SDK: Template.list() → 统一格式。

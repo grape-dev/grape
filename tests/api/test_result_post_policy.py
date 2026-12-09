@@ -51,15 +51,29 @@ def _suppressed_records(tid):
             if isinstance(e, dict) and e.get("error_code") == "RESULT_POST_SUPPRESSED"]
 
 
-def _make_mock_urlopen(captured, existing_comments=None):
+def _make_mock_open(captured, existing_comments=None):
+    """上游唯一出口 open_with_policy 的替身（Issue #1545 回帖策略用例的打桩点）。
+
+    Issue #5407 复审 F1：回帖链路自 #3580 起经 `upstream_http.open_with_policy`
+    （`build_opener().open`），不再经过模块级 `urllib.request.urlopen`——打桩后者
+    等于打空，用例会发起真实连接。故统一在 `open_with_policy` 这一单一出口打桩，
+    传输实现再变也不会打空。
+    """
     _existing = json.dumps(existing_comments or []).encode()
 
     class _MockResp:
-        def __init__(self, data=b'{"id":1}'):
+        status = 200
+        headers = {}
+
+        def __init__(self, data=b'{"id":1}', url=""):
             self._data = data
+            self._url = url
 
         def read(self):
             return self._data
+
+        def geturl(self):
+            return self._url
 
         def __enter__(self):
             return self
@@ -67,12 +81,13 @@ def _make_mock_urlopen(captured, existing_comments=None):
         def __exit__(self, *a):
             pass
 
-    def _mock(req, timeout=15):
-        if req.data:
+    def _mock(req, timeout=15, ca_bundle="", allow_redirects=None):
+        url = str(getattr(req, "full_url", "") or "")
+        if getattr(req, "data", None):
             captured["body"] = json.loads(req.data.decode())["body"]
-            captured["url"] = req.full_url
-            return _MockResp()
-        return _MockResp(_existing)
+            captured["url"] = url
+            return _MockResp(url=url)
+        return _MockResp(_existing, url=url)
 
     return _mock
 
@@ -159,8 +174,8 @@ class TestPolicyModes:
     def _post(self, monkeypatch, captured, text, agent_result, policy, tid):
         from src.domains.runtime.pipeline.event_pipeline import _post_result_to_issue
         monkeypatch.setenv("GRAPE_RESULT_POST_POLICY", policy)
-        import urllib.request
-        monkeypatch.setattr(urllib.request, "urlopen", _make_mock_urlopen(captured))
+        monkeypatch.setattr("src.kernel.upstream_http.open_with_policy",
+                            _make_mock_open(captured))
         _post_result_to_issue("test/repo", "5", text, "fake_token", "vod",
                               agent_result=agent_result, task_id=tid)
 
@@ -320,5 +335,29 @@ class TestCallSitesExplicit:
                 kws = {k.arg for k in node.keywords if k.arg}
                 assert "agent_result" in kws, \
                     f"{rel}:{node.lineno} 调用 {name} 未显式传 agent_result"
-        # 9 = 上列文件的全部调用点（基线 7 处迁移后拆分/新增 2 处，逐点已显式传参）
-        assert total == 9, f"应为 9 个调用点，实际 {total}"
+        # 7 = 上列文件当前全部调用点（逐点已显式传参；历史注释里的 9 是迁移期的口径，
+        # 后续收编重复入口时调用点数已收敛，此处与实测同步，Issue #5407 复审 F1）。
+        assert total == 7, f"应为 7 个调用点，实际 {total}"
+
+
+class TestUpstreamSeam:
+    """回帖/上下游读写必须经 `upstream_http.open_with_policy` 单一出口（可打桩出口守卫）。
+
+    Issue #5407 复审 F1：绕过该出口直连 `urllib.request.urlopen` 会让既有测试的
+    打桩点再次失效，且丢失平台卡 CA / 重定向策略。
+    """
+
+    @pytest.mark.parametrize("module_path,fn_name", [
+        ("src.domains.mgmt.user.repo_manager", "_github_req_with_headers"),
+        ("src.domains.runtime.vcs.api_client", None),  # VcsApiClient._do_request
+    ])
+    def test_call_paths_use_open_with_policy(self, module_path, fn_name):
+        import importlib
+        import inspect
+
+        mod = importlib.import_module(module_path)
+        fn = getattr(mod, fn_name) if fn_name else mod.VcsApiClient._do_request
+        src = inspect.getsource(fn)
+        assert "open_with_policy" in src, f"{module_path}.{fn.__name__} 未走上游唯一出口"
+        assert "urllib.request.urlopen(" not in src, \
+            f"{module_path}.{fn.__name__} 直连 urlopen 会绕过可打桩出口"

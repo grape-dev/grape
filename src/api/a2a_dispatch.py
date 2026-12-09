@@ -5,8 +5,97 @@ Issue #1667：排队（queue）语义需要在前序事件终态后重新派发�
 循环依赖，并保证正常路径与排队路径使用同一套派发实现。
 """
 import os
+from concurrent.futures import ThreadPoolExecutor
 from src.kernel.config import log
+from src.kernel.db_registry import db_lock_held
 from src.kernel.issue_ident import native_issue_number
+
+
+#: Issue #5434：handoff 事件同步投递的总超时（秒）。持锁派发/线程池回取同一把
+#: db_lock 会永久阻塞；超时后抛 A2ADispatchTimeout，排队 drain 侧回滚为 queued。
+# 数值口径（架构守护 B2 占位法，policy bound 非实测最终值）：
+#   _DEFAULT_DISPATCH_TIMEOUT_SECONDS=30.0 <undecided: 需要 bus.emit(handoff)
+#   端到端时长分布（p99）实测——超时即抛 A2ADispatchTimeout 并回滚为 queued>
+# 已有 env override（GRAPE_A2A_DISPATCH_TIMEOUT），测量到位后收敛最终值
+# （登记于 docs/issue-5418/pending-values.md 代登记节）。
+_DEFAULT_DISPATCH_TIMEOUT_SECONDS = 30.0
+
+
+class A2ADispatchTimeout(RuntimeError):
+    """handoff 同步投递超过总超时（Issue #5434）。"""
+
+
+def _dispatch_timeout_seconds() -> float:
+    try:
+        _v = float(os.environ.get("GRAPE_A2A_DISPATCH_TIMEOUT",
+                                  str(_DEFAULT_DISPATCH_TIMEOUT_SECONDS)))
+    except Exception:
+        _v = _DEFAULT_DISPATCH_TIMEOUT_SECONDS
+    return _v if _v > 0 else _DEFAULT_DISPATCH_TIMEOUT_SECONDS
+
+
+#: Issue #5434：持锁调用方的 handoff 投递卸载到独立线程（不持有调用方锁）。
+_HANDOFF_DEFER_EXECUTOR = ThreadPoolExecutor(max_workers=2,
+                                             thread_name_prefix="a2a-handoff")
+
+
+def _requeue_after_deferred_failure(seq: int, err: Exception) -> None:
+    """deferred handoff 投递失败 → 回滚 queued 退避补派（Issue #5434 复审）。
+
+    原实现仅 ``log.warning``：持锁入口返回 ``async/deferred`` 后事件停在 running，
+    投递却已失败，形成无人派发的 running 空洞。这里复用 drain 侧回滚收口；
+    ``_requeue_queued_event`` 内已有「agent_tasks 已物化则不回滚」的幂等判据，
+    不会二次派发已开始的事件。
+    """
+    try:
+        from src.domains.runtime.pipeline.event_pipeline import _requeue_queued_event
+        _requeue_queued_event(
+            seq, f"A2A deferred handoff emit failed: {str(err)[:150]}")
+    except Exception as _re:  # noqa: BLE001 - 回滚失败只留痕，不抛回投递线程
+        log.warning(f"A2A deferred handoff requeue failed seq={seq}: {_re}")
+
+
+def _emit_handoff_deferred(bus, handoff_event, seq: int) -> None:
+    def _run() -> None:
+        import asyncio as _a
+        try:
+            _a.run(bus.emit(handoff_event))
+        except Exception as e:  # noqa: BLE001
+            log.warning(f"A2A deferred handoff emit failed seq={seq}: {e}")
+            _requeue_after_deferred_failure(seq, e)
+
+    try:
+        _HANDOFF_DEFER_EXECUTOR.submit(_run)
+    except Exception as e:  # noqa: BLE001
+        log.warning(f"A2A deferred handoff submit failed seq={seq}: {e}")
+        _requeue_after_deferred_failure(seq, e)
+
+
+def _run_handoff_emit_bounded(bus, handoff_event) -> None:
+    """无运行中事件循环时同步投递 handoff，并加总超时兜底（Issue #5434）。
+
+    原实现 ``asyncio.run(bus.emit(...))`` 无超时：一旦派发链阻塞（如跨线程回取
+    db_lock），调用线程会永久挂起。这里用独立 loop + ``wait_for`` 限定总时长。
+    """
+    import asyncio as _a
+    _timeout = _dispatch_timeout_seconds()
+    loop = _a.new_event_loop()
+    try:
+        _a.set_event_loop(loop)
+        loop.run_until_complete(_a.wait_for(bus.emit(handoff_event), timeout=_timeout))
+    except _a.TimeoutError as _te:
+        raise A2ADispatchTimeout(
+            f"agent/handoff dispatch timed out after {_timeout}s") from _te
+    finally:
+        try:
+            loop.run_until_complete(loop.shutdown_asyncgens())
+        except Exception:
+            pass
+        try:
+            _a.set_event_loop(None)
+        except Exception:
+            pass
+        loop.close()
 
 
 def _scene_strict_dispatch() -> bool:
@@ -112,8 +201,21 @@ def _record_dispatch_not_confirmed(event, payload: dict, evt, target_agent: str,
     attribution = attribution or {}
     try:
         from src.domains.runtime.pipeline.event_pipeline import _fail_event
+        from src.domains.runtime.engine.a2a_dispatch_compensate import (
+            compensation_marker, manual_redispatch_hint)
         _ref_seq = ((payload or {}).get("evt") or {}).get("ref_seq") \
             or (payload or {}).get("ref_seq") or 0
+        # Issue #6003：区分「已尝试补偿且仍失败」与「未尝试补偿」。
+        # 只有前者才能声称「自动补偿已用尽」；blocked/unknown 等未补偿路径仍需人工
+        # 重派，但不得渲染成补偿耗尽。
+        _comp = compensation_marker(seq)
+        _comp_attempted = bool(_comp.get("attempts"))
+        _comp_outcome = str(_comp.get("outcome") or "")
+        _comp_exhausted = _comp_attempted and _comp_outcome in (
+            "failed", "exception", "unknown", "blocked", "")
+        _comp_error = str(_comp.get("error") or "")
+        if _comp_exhausted and _comp_error and _comp_error not in reason:
+            reason = f"{reason}；补偿失败：{_comp_error[:200]}"
         _fail_event(
             seq, reason,
             diag={
@@ -126,6 +228,12 @@ def _record_dispatch_not_confirmed(event, payload: dict, evt, target_agent: str,
                 "module": attribution.get("module", ""),
                 "port": attribution.get("port", ""),
                 "first_frame": attribution.get("first_frame", ""),
+                # Issue #6003：人工重派标记独立于补偿结果；仅补偿已尝试且失败才声明耗尽。
+                "manual_redispatch_required": True,
+                "compensation_attempted": _comp_attempted,
+                "compensation_exhausted": _comp_exhausted,
+                "suggested_command": manual_redispatch_hint(seq),
+                "compensation": _comp,
             },
         )
     except Exception as exc:
@@ -155,6 +263,97 @@ def _attribution_from_exception(exc: BaseException) -> dict:
         return {}
 
 
+_ENGINE_UNREACHABLE_MARKERS = (
+    "no engine available", "no available engine", "engine_unavailable",
+    "engines all offline", "all offline", "引擎全部离线", "引擎离线",
+    "目标引擎不可用", "engine not online", "unreachable", "connection refused",
+    "timed out", "connecterror",
+)
+
+
+def _looks_engine_unreachable(message: str) -> bool:
+    """Issue #5418：判定失败文案是否属「目标引擎不可达」（可持久排队而非终态失败）。"""
+    text = str(message or "").lower()
+    return any(marker in text for marker in _ENGINE_UNREACHABLE_MARKERS)
+
+
+def requeue_a2a_on_engine_unreachable(
+        repo_key: str, seq: int, agent_name: str, evt: dict, issue_number="",
+        reason: str = "engine_unreachable", runtime_id: int = 0, backend: str = "",
+        skill_name: str = "", skill_id: int = 0, skill_path: str = "") -> dict | None:
+    """Issue #5418：把已建事件原地转为持久 queued 并返回统一排队响应。
+
+    返回 None 表示事件已不可转换（终态/不存在），调用方应继续原失败语义。
+    """
+    from src.domains.runtime.event_store import requeue_a2a_event_engine_unreachable
+    info = requeue_a2a_event_engine_unreachable(
+        int(seq or 0), reason=reason or "engine_unreachable",
+        dispatch_evt=evt if isinstance(evt, dict) else None,
+        runtime_id=runtime_id, backend=backend, skill_name=skill_name,
+        skill_id=skill_id, skill_path=skill_path)
+    if not info:
+        return None
+    return {
+        "status": "queued", "seq": int(seq or 0), "agent": agent_name,
+        "skipped": "queued", "queued": True,
+        "queue_seq": int(info.get("queue_seq") or seq or 0),
+        "queued_count": 1,
+        "handoff_result": "ok",
+        "reason": reason or "engine_unreachable",
+        "queue_expires_at": info.get("expires_at") or "",
+        "message": ("目标引擎当前不可达；事件已进入持久排队，引擎恢复后自动续投，"
+                    "无需人工 redispatch"),
+    }
+
+
+def _engine_unreachable_reason(repo_key: str, agent_name: str, evt: dict,
+                               issue_number="", runtime_id: int = 0,
+                               target_scene_id: str = "") -> str:
+    """Issue #5418：派发前尽力判定目标引擎是否确定不可达（不确定返回空串）。
+
+    只拦截「已确定无可用引擎」的两类证据：定向引擎心跳不活、场景绑定池全离线。
+    其余不确定情况交回原派发路径，避免把配置错误误排成队列。
+    """
+    try:
+        from src.domains.runtime.engine.engine_select import resolve_directive_engine
+        _payload = evt.get("payload") if isinstance(evt, dict) else {}
+        _payload = _payload if isinstance(_payload, dict) else {}
+        _directive = resolve_directive_engine(
+            _payload.get("engine_config"), repo_key, agent_name)
+        if _directive and _directive.get("hit"):
+            _rid = int(_directive.get("runtime_id") or 0)
+            if _rid:
+                try:
+                    from src.domains.runtime import public as _rt_public
+                    if not _rt_public.runtime_heartbeat_alive_any(_rid):
+                        return (f"定向引擎不可达（runtime_id={_rid}，"
+                                f"engine={_directive.get('engine_name') or '-'}）")
+                except Exception as _he:
+                    log.warning(f"A2A #5418: directed engine heartbeat check failed: {_he}")
+            return ""
+        _scene_id = target_scene_id
+        _scene_uid = 0
+        if not _scene_id and issue_number:
+            try:
+                from src.api.session_store import get_issue_scene
+                _sid, _scene_uid = get_issue_scene(repo_key, f"#{issue_number}")
+                _scene_id = _sid or ""
+            except Exception:
+                _scene_id = ""
+        _scene_id = _scene_id or "default"
+        from src.domains.runtime.pipeline.event_pipeline import _scene_pool_gate
+        _mode, _gate_payload, _gate_fail = _scene_pool_gate(
+            _scene_id, agent_name, repo_key=repo_key, user_id=_scene_uid)
+        if _mode == "pool":
+            _pool = (_gate_payload or {}).get("pool_engine_ids")
+            if _pool is None:
+                return (f"场景绑定的引擎全部离线（scene={_scene_id}，"
+                        f"agent={agent_name}）")
+    except Exception as exc:  # noqa: BLE001 - 预判失败不阻断原派发
+        log.debug(f"A2A #5418: engine unreachable preflight failed: {exc}")
+    return ""
+
+
 async def _on_handoff_dispatch(event):
     """Event-driven A2A dispatch listener (Phase 4).
 
@@ -173,11 +372,13 @@ async def _on_handoff_dispatch(event):
     scene_user_id = payload.get("scene_user_id", 0)
     node_id = payload.get("node_id", target_agent)
     evt = payload.get("evt", {})
+    # Issue #5418：请求声明 queue=true 时，listener 是异步派发失败的唯一收口点。
+    queue_requested = bool(payload.get("queue"))
 
     log.info(f"agent/handoff listener: dispatching {target_agent} (node={node_id}, scene={scene_id}, uid={scene_user_id})")
 
-    try:
-        result = await dispatch_node(
+    async def _run_dispatch():
+        return await dispatch_node(
             scene_id=scene_id,
             node_id=node_id,
             repo_key=event.repo_key,
@@ -191,6 +392,34 @@ async def _on_handoff_dispatch(event):
             pool_tag=target_agent,
             user_id=scene_user_id,
         )
+
+    async def _try_compensate():
+        """Issue #6003：dispatch 失败后按 idempotency_key 自动补偿恰好一次。"""
+        from src.domains.runtime.engine.a2a_dispatch_compensate import (
+            claim_dispatch_compensation, record_compensation_outcome)
+        _state = _resolve_event_payload(event, evt)
+        _idem = str(_state.get("idempotency_key")
+                    or (evt or {}).get("idempotency_key") or "")
+        if not claim_dispatch_compensation(event.seq, _idem):
+            return None
+        log.info(f"agent/handoff listener: compensating dispatch once "
+                 f"seq={event.seq} agent={target_agent} idem={_idem or '-'}")
+        try:
+            _cres = await _run_dispatch()
+        except Exception as _ce:
+            record_compensation_outcome(event.seq, "exception", error=str(_ce))
+            log.warning(f"agent/handoff listener: compensation raised seq={event.seq}: {_ce}")
+            return {"status": "failed", "error": str(_ce)}
+        _cstatus = str((_cres or {}).get("status") or "").lower()
+        record_compensation_outcome(
+            event.seq, _cstatus or "unknown", status=_cstatus,
+            error=str((_cres or {}).get("error") or "")[:500])
+        log.info(f"agent/handoff listener: compensation result seq={event.seq} "
+                 f"status={_cstatus or 'unknown'}")
+        return _cres
+
+    try:
+        result = await _run_dispatch()
         log.info(f"agent/handoff listener: result={result}")
         status = str((result or {}).get("status") or "").lower()
         if status == "failed":
@@ -198,6 +427,25 @@ async def _on_handoff_dispatch(event):
             _err = result.get("error") or result.get("errors") or "dispatch_node 返回 failed"
             if isinstance(_err, list):
                 _err = "; ".join(str(x) for x in _err)
+            # Issue #5418：queue=true 且目标引擎不可达 → 原地转持久 queued，不落终态失败。
+            if queue_requested and _looks_engine_unreachable(str(_err)):
+                _q_resp = requeue_a2a_on_engine_unreachable(
+                    event.repo_key, event.seq, target_agent, evt,
+                    str(event.issue_id or "").lstrip("#"),
+                    f"A2A 交办派发失败（target={target_agent}, node={node_id}）："
+                    f"{str(_err)[:200]}",
+                    runtime_id=runtime_id, backend=str(payload.get("backend") or ""),
+                    skill_name=str(skill_name or ""), skill_id=int(skill_id or 0),
+                    skill_path=str(skill_path or ""))
+                if _q_resp:
+                    log.info(f"agent/handoff listener: queue=true engine unreachable -> "
+                             f"queued seq={event.seq} target={target_agent}")
+                    return
+            # Issue #6003：一次自动补偿；成功则继续 running，由下游正常收敛 completed。
+            _comp = await _try_compensate()
+            if _comp and str((_comp or {}).get("status") or "").lower() == "dispatched":
+                _advance_auto_advance_stage(event, evt)
+                return
             _record_dispatch_not_confirmed(
                 event, payload, evt, target_agent, node_id,
                 f"A2A 交办派发失败（target={target_agent}, node={node_id}）：{str(_err)[:200]}",
@@ -223,6 +471,24 @@ async def _on_handoff_dispatch(event):
             )
     except Exception as e:
         log.warning(f"agent/handoff listener failed: {e}")
+        # Issue #5418：queue=true 且异常属可达性（连接/超时）→ 持久排队等待恢复。
+        if queue_requested and _looks_engine_unreachable(str(e)):
+            _q_resp = requeue_a2a_on_engine_unreachable(
+                event.repo_key, event.seq, target_agent, evt,
+                str(event.issue_id or "").lstrip("#"),
+                f"A2A 交办派发异常（target={target_agent}, node={node_id}）：{str(e)[:200]}",
+                runtime_id=runtime_id, backend=str(payload.get("backend") or ""),
+                skill_name=str(skill_name or ""), skill_id=int(skill_id or 0),
+                skill_path=str(skill_path or ""))
+            if _q_resp:
+                log.info(f"agent/handoff listener: queue=true exception -> queued "
+                         f"seq={event.seq} target={target_agent}")
+                return
+        # Issue #6003：dispatch 阶段异常同样先自动补偿一次；成功则不判失败。
+        _comp = await _try_compensate()
+        if _comp and str((_comp or {}).get("status") or "").lower() == "dispatched":
+            _advance_auto_advance_stage(event, evt)
+            return
         # Issue #2118 复审（Critical）：异常路径只调用共享收口，由
         # _record_dispatch_not_confirmed 内部决定「重排」或「终态失败」。
         # 此前在收口之后又无条件 _fail_event，会把刚写回的 queued 重排事件
@@ -348,6 +614,54 @@ def _record_takeover(repo_key: str, issue_number, agent_name: str,
         log.warning(f"A2A #4360: record takeover window failed: {_ae}")
 
 
+def _apply_base_snapshot(payload: dict, persisted: dict, fields: dict,
+                         *, seq: int, agent_name: str) -> None:
+    """Issue #5514：目标 base 快照 / 失配标记 / 对齐清空（从 apply 主函数抽离）。
+
+    - 上次快照与实时 tip 不一致 → 写失配标记并用实时 tip 重派；
+    - 一致 → 显式清空失配/重派标记（保留 ``base_sha_snapshot`` 审计）；
+    - 本次解析失败 → 保留既有快照并显式标 unresolved；首次即失败 → 显式
+      unresolved 卡片态，不再派发「空快照且无标记」的卡片。
+    """
+    from src.kernel.sha_snapshot import (
+        SNAPSHOT_FIELD, SNAPSHOT_SOURCE_FIELD, SNAPSHOT_UNRESOLVED_FIELD,
+        clear_base_sha_mismatch, detect_mismatch, mark_base_sha_mismatch,
+    )
+    from src.domains.runtime.engine.a2a_sha_authority import _metrics_sha_inc
+
+    prev_base = str(payload.get(SNAPSHOT_FIELD)
+                    or persisted.get(SNAPSHOT_FIELD) or "").strip()
+    new_base = str(fields.get(SNAPSHOT_FIELD) or "").strip()
+    unresolved = bool(fields.get(SNAPSHOT_UNRESOLVED_FIELD))
+    if prev_base and new_base:
+        mm = detect_mismatch(prev_base, new_base)
+        if mm["mismatch"]:
+            # 只整形 fields；由外层统一 payload.update(fields) 写入一次，避免重复写。
+            fields.update(mark_base_sha_mismatch(
+                None, prev_base, new_base, redispatch=True))
+            fields[SNAPSHOT_FIELD] = new_base
+            _metrics_sha_inc("apply", "base_sha_mismatch")
+        else:
+            cleared = clear_base_sha_mismatch(payload, persisted)
+            if cleared:
+                fields.update(cleared)
+                _metrics_sha_inc("apply", "base_sha_mismatch_cleared")
+    elif prev_base and not new_base:
+        # 本次 base 解析失败：不得丢掉既有快照，显式标 unresolved 供下游告警。
+        fields[SNAPSHOT_FIELD] = prev_base
+        fields[SNAPSHOT_SOURCE_FIELD] = str(
+            persisted.get(SNAPSHOT_SOURCE_FIELD)
+            or fields.get(SNAPSHOT_SOURCE_FIELD) or "")
+        fields[SNAPSHOT_UNRESOLVED_FIELD] = True
+        payload.setdefault(SNAPSHOT_FIELD, prev_base)
+        payload[SNAPSHOT_UNRESOLVED_FIELD] = True
+        _metrics_sha_inc("apply", "base_sha_unresolved")
+    elif not prev_base and unresolved:
+        # 首次派发即解析失败：显式 unresolved 卡片态（下游按缺快照告警/重派）。
+        payload[SNAPSHOT_UNRESOLVED_FIELD] = True
+        _metrics_sha_inc("apply", "base_sha_unresolved")
+
+
 def apply_a2a_sha_authority(repo_key: str, seq: int, agent_name: str,
                             evt: dict, payload: dict) -> dict:
     """在真正派发前把 context 基准 sha 对齐到最新 PR head（Issue #5108）。
@@ -356,6 +670,11 @@ def apply_a2a_sha_authority(repo_key: str, seq: int, agent_name: str,
     这里按当前 head 重写 context 的基准 sha，并把 context_sha / delivery_sha 及来源、
     时点落库到事件 payload，供事件详情回显。无法解析 delivery sha 时保留历史 context，
     但写「context_sha 仅供参考、以 GRAPE_DELIVERY_SHA 为准」权威标注。
+
+    Issue #5514：派发卡片同时固化目标分支 base sha 快照 ``target_base_sha``；若事件
+    上一次派发已带快照且基线已推进，显式写 ``base_sha_mismatch`` 并用实时 tip 作为
+    新的卡片快照重派（``base_sha_redispatched=True``），旧快照保留在
+    ``base_sha_snapshot`` 供审计。
 
     best-effort：解析/写库失败只告警，不阻断派发。返回写回的字段（无则空 dict）。
     """
@@ -367,21 +686,23 @@ def apply_a2a_sha_authority(repo_key: str, seq: int, agent_name: str,
         from src.domains.runtime.engine.a2a_sha_authority import _metrics_sha_inc
         _metrics_sha_inc("apply", "skipped")
         return {}
-    context_generated_at = str(payload.get("context_generated_at") or "")
-    if not context_generated_at and int(seq or 0) > 0:
+    _persisted: dict = {}
+    if int(seq or 0) > 0:
         try:
             from src.domains.runtime import public as _rt_public
             _persisted = _rt_public.event_payload(int(seq)) or {}
-            context_generated_at = str(_persisted.get("context_generated_at") or "")
-        except Exception as exc:  # noqa: BLE001 - 读不到生成时点不影响对齐
-            log.debug(f"A2A sha authority: load context_generated_at failed seq={seq}: {exc}")
+        except Exception as exc:  # noqa: BLE001 - 读不到历史 payload 不影响对齐
+            log.debug(f"A2A sha authority: load persisted payload failed seq={seq}: {exc}")
+    context_generated_at = (str(payload.get("context_generated_at") or "")
+                            or str(_persisted.get("context_generated_at") or ""))
     try:
         from src.domains.runtime.engine.a2a_sha_authority import (
             build_sha_authority_payload,
         )
         info = build_sha_authority_payload(
             context, pr_number, repo_key, agent_name,
-            context_generated_at=context_generated_at)
+            context_generated_at=context_generated_at,
+            capture_base=True)
     except Exception as exc:  # noqa: BLE001 - 对齐失败降级，不阻断派发
         log.warning(f"A2A sha authority: build failed seq={seq} agent={agent_name}: {exc}")
         from src.domains.runtime.engine.a2a_sha_authority import _metrics_sha_inc
@@ -392,6 +713,12 @@ def apply_a2a_sha_authority(repo_key: str, seq: int, agent_name: str,
         _metrics_sha_inc("apply", "no_info")
         return {}
     fields = {k: v for k, v in info.items() if k != "context"}
+    # Issue #5514：目标 base sha 快照 + 基线推进失配标记 / 对齐清空。
+    try:
+        _apply_base_snapshot(payload, _persisted, fields, seq=seq,
+                             agent_name=agent_name)
+    except Exception as exc:  # noqa: BLE001 - 快照失败降级，不阻断派发
+        log.warning(f"A2A base sha snapshot: seq={seq} agent={agent_name}: {exc}")
     from src.domains.runtime.engine.a2a_sha_authority import _metrics_sha_inc
     _metrics_sha_inc("apply", "aligned")
     new_context = str(info.get("context") or context)
@@ -405,6 +732,9 @@ def apply_a2a_sha_authority(repo_key: str, seq: int, agent_name: str,
         evt["_a2a_context"] = new_context
         # 把解析出的交付 sha 固定进任务 env，保证建树/交付环境用同一提交，
         # 消除「派发对齐后 head 又前进」的窗口（direct / worker 同源消费 _env_extra）。
+        ext = evt.get("_env_extra")
+        if not isinstance(ext, dict):
+            ext = {}
         if fields.get("delivery_sha"):
             ext = evt.get("_env_extra")
             if not isinstance(ext, dict):
@@ -419,6 +749,12 @@ def apply_a2a_sha_authority(repo_key: str, seq: int, agent_name: str,
                 fields.get("delivery_sha_source") or DELIVERY_SHA_SOURCE_API)
             if fields.get("delivery_ref"):
                 ext["GRAPE_REVIEW_HEAD_REF"] = fields["delivery_ref"]
+            evt["_env_extra"] = ext
+        # Issue #5514：目标 base sha 快照进任务 env，下游 non_ff/conflict 以它为准。
+        if fields.get("target_base_sha"):
+            ext.setdefault("GRAPE_TARGET_BASE_SHA", fields["target_base_sha"])
+            if fields.get("target_base_ref"):
+                ext.setdefault("GRAPE_TARGET_BASE_REF", fields["target_base_ref"])
             evt["_env_extra"] = ext
     if int(seq or 0) > 0:
         try:
@@ -444,6 +780,8 @@ def apply_a2a_sha_authority(repo_key: str, seq: int, agent_name: str,
     log.info(f"A2A sha authority: seq={seq} agent={agent_name} "
              f"context_sha={fields.get('context_sha') or '-'} "
              f"delivery_sha={fields.get('delivery_sha') or '-'} "
+             f"target_base_sha={fields.get('target_base_sha') or '-'} "
+             f"base_sha_mismatch={bool(fields.get('base_sha_mismatch'))} "
              f"rewritten={bool(fields.get('context_sha_original'))}")
     return fields
 
@@ -489,7 +827,7 @@ def run_a2a_dispatch(repo_key: str, seq: int, agent_name: str, evt: dict,
                      repository: str = "", ref_seq: int = 0,
                      reissue: bool = False, force: bool = False,
                      guard_state: dict | None = None,
-                     allow_queue=None) -> dict:
+                     allow_queue=None, queue_requested: bool = False) -> dict:
     """派发已创建的 A2A 事件（plugin 事件总线优先，legacy 派发兜底）。
 
     Issue #1667：从 webhook.a2a_endpoint 抽出，供正常 A2A 与排队 drain 复用。
@@ -580,7 +918,10 @@ def run_a2a_dispatch(repo_key: str, seq: int, agent_name: str, evt: dict,
     from src.api.event_store import find_terminal_event_replay, is_event_reissue
     from src.api.pipeline_constants import TERMINAL_EVENT_REPLAY_REASON
     _manual_replay = bool(reissue or is_event_reissue(seq))
-    _issue_ref = f"#{str(issue_number).lstrip('#')}" if issue_number else ""
+    # Issue #5129：PR 锚点事件在 endpoint 侧以 evt.issue_id='#pr_<n>' 落库；
+    # 终态重放/内容维度也按同一锚点核对，避免 issue_number 为空时退化为无锚点。
+    _issue_ref = str((evt or {}).get("issue_id") or
+                     (f"#{str(issue_number).lstrip('#')}" if issue_number else ""))
     _evt_payload = (evt or {}).get("payload") or (evt or {}).get("payload_raw") or "{}"
     if isinstance(_evt_payload, str):
         import json as _json_2508
@@ -661,6 +1002,54 @@ def run_a2a_dispatch(repo_key: str, seq: int, agent_name: str, evt: dict,
                     "skipped": TERMINAL_EVENT_REPLAY_REASON,
                     "reason": f"{TERMINAL_EVENT_REPLAY_REASON}:{_replay.get('seq', seq)}",
                     "original_event": _replay}
+    # Issue #5220：派发 coding 前「同技能 + 同根因」在途复核（open PR + 未合并
+    # 兄弟 Issue）。命中同根因 → 归并，仅保留一条开发链；边界不明确 → 仅在事件
+    # payload 标注潜在关联并留痕，不阻断；查询失败 → fail-open 放行。
+    # force / reissue（人工强制/重派）保持越过语义，与既有门禁一致。
+    if (issue_number and not _manual_replay and not force
+            and str(agent_name or "").strip().lower() == "coding"):
+        try:
+            from src.api import a2a_dispatch_guard as _root_cause_guard
+            _root_cause = _root_cause_guard.guard_inflight_root_cause_dispatch(
+                repo_key, issue_number, agent_name, skill_name=skill_name)
+        except Exception as _rce:
+            log.warning(f"A2A #5220: in-flight root-cause review failed (fail-open) "
+                        f"seq={seq} issue=#{issue_number}: {_rce}")
+            _root_cause = {}
+        if isinstance(_root_cause, dict) and _root_cause.get("verdict") == "merge":
+            _rc_dup = _root_cause.get("duplicate") or {}
+            _rc_ref = str(_rc_dup.get("ref") or "").strip() or "in-flight delivery"
+            if int(seq or 0) > 0:
+                try:
+                    from src.api.event_store import update_event_status
+                    update_event_status(
+                        int(seq), "skipped",
+                        result=f"duplicate_root_cause: folded into {_rc_ref}"[:500],
+                        exit_code=0,
+                    )
+                except Exception as _rcue:
+                    log.warning(f"A2A #5220: mark folded event skipped failed "
+                                f"seq={seq}: {_rcue}")
+            log.info(f"A2A #5220: in-flight same root cause folded seq={seq} "
+                     f"issue=#{issue_number} duplicate={_rc_ref}")
+            return {
+                "status": "skipped", "seq": int(seq or 0), "agent": agent_name,
+                "skipped": "duplicate_root_cause",
+                "reason": f"duplicate_root_cause:{_rc_ref}",
+                "duplicate": _rc_dup,
+                "folded": True,
+                "handoff_result": "rejected",
+                "message": ("an in-flight sibling delivery with the same skill and "
+                            "root cause was found; this handoff was folded into it "
+                            "and not dispatched, so only one development chain runs. "
+                            "Use force=true to override manually."),
+            }
+        if isinstance(_root_cause, dict) and _root_cause.get("related_issues"):
+            _evt_payload["potential_related_issues"] = _root_cause["related_issues"]
+            try:
+                evt["payload"] = _evt_payload
+            except Exception as _pe:
+                log.debug(f"a2a dispatch: attach related-issues payload failed: {_pe}")
     if allow_queue is None:
         # 请求级三态：显式 false 优先于 env=1；未传保持 None 交给 env（claimer 闸门）。
         from src.domains.runtime.engine.takeover_window import request_allow_queue
@@ -675,6 +1064,20 @@ def run_a2a_dispatch(repo_key: str, seq: int, agent_name: str, evt: dict,
         return _hold
     # Issue #5108：派发瞬间按最新 PR head 对齐 context 基准 sha，并把双 sha 落库回显。
     apply_a2a_sha_authority(repo_key, seq, agent_name, evt, _evt_payload)
+    # Issue #5418：queue=true 且目标引擎已确定不可达 → 原地转持久 queued，不再同步失败。
+    if queue_requested:
+        _pre_reason = _engine_unreachable_reason(
+            repo_key, agent_name, evt, issue_number, runtime_id,
+            target_scene_id=str(_evt_payload.get("target_scene_id") or ""))
+        if _pre_reason:
+            _pre_q = requeue_a2a_on_engine_unreachable(
+                repo_key, seq, agent_name, evt, issue_number, _pre_reason,
+                runtime_id=runtime_id, backend=backend, skill_name=skill_name,
+                skill_id=skill_id, skill_path=skill_path)
+            if _pre_q:
+                log.info(f"A2A #5418: queue=true engine unreachable preflight -> queued "
+                         f"seq={seq} agent={agent_name}: {_pre_reason[:160]}")
+                return _pre_q
     try:
         from src.domains.runtime.pipeline.event_pipeline import is_plugin_mode
         from src.domains.runtime.engine.service import get_execution_mode, EXEC_MODE_DIRECT
@@ -700,7 +1103,7 @@ def run_a2a_dispatch(repo_key: str, seq: int, agent_name: str, evt: dict,
                 domain=EventDomain.AGENT,
                 type="agent/handoff",
                 repo_key=repo_key,
-                issue_id=f"#{issue_number}" if issue_number else "",
+                issue_id=evt.get("issue_id") or (f"#{issue_number}" if issue_number else ""),
                 agent_type=agent_name,
                 seq=seq,
                 payload={
@@ -714,6 +1117,8 @@ def run_a2a_dispatch(repo_key: str, seq: int, agent_name: str, evt: dict,
                     "scene_user_id": scene_user_id,
                     "node_id": node["id"] if node else agent_name,
                     "ref_seq": ref_seq,
+                    # Issue #5418：reader 侧（listener）据此把「引擎不可达」转为持久排队。
+                    "queue": bool(queue_requested),
                     "evt": dict(evt, ref_seq=ref_seq),
                 },
             )
@@ -725,14 +1130,22 @@ def run_a2a_dispatch(repo_key: str, seq: int, agent_name: str, evt: dict,
 
             # Emit the handoff event (async, run in background thread for sync endpoint)
             try:
-                loop = _aio.get_event_loop()
+                loop = _aio.get_running_loop()
             except RuntimeError:
-                # 线程池（如排队 drain）无当前事件循环 → 建临时 loop 执行
-                loop = _aio.new_event_loop()
-            if loop.is_running():
+                loop = None
+            if loop is not None:
                 _aio.ensure_future(bus.emit(handoff_event))
+            elif db_lock_held():
+                # Issue #5434 入口持锁守卫：调用方仍持 db_lock 时绝不在本线程内联
+                # 派发（会长时间占锁/跨线程回取同一把锁）。卸载到独立线程，锁释放后
+                # 再由 listener 完成入队与 stage 推进（与既有 async 语义一致）。
+                log.warning(f"A2A plugin: caller holds db_lock, defer handoff emit "
+                            f"agent={agent_name} seq={seq} (Issue #5434)")
+                _emit_handoff_deferred(bus, handoff_event, seq)
+                return {"status": "ok", "seq": seq, "agent": agent_name,
+                        "mode": "event-driven", "async": True, "deferred": "db_lock_held"}
             else:
-                _aio.run(bus.emit(handoff_event))
+                _run_handoff_emit_bounded(bus, handoff_event)
 
             log.info(f"A2A (plugin): agent/handoff emitted for {agent_name}, seq={seq}, mode={mode}")
             # async=True：仅表示 handoff 事件已发出，dispatch_node 结果稍后由 listener
@@ -740,6 +1153,10 @@ def run_a2a_dispatch(repo_key: str, seq: int, agent_name: str, evt: dict,
             # listener 后置 failed 时 stage 已指向从未运行的下游。
             return {"status": "ok", "seq": seq, "agent": agent_name,
                     "mode": "event-driven", "async": True}
+    except A2ADispatchTimeout:
+        # Issue #5434：超时是「未确认派发」，交给调用方回滚为 queued；不得
+        # 落入 legacy 兜底再派一次（会造成同事件双派发）。
+        raise
     except Exception as e:
         log.warning(f"A2A plugin event-driven path failed: {e}, falling back to legacy dispatch")
 
@@ -850,6 +1267,17 @@ def run_a2a_dispatch(repo_key: str, seq: int, agent_name: str, evt: dict,
                                 scene_id=_a2a_scene, user_id=_a2a_scene_uid)
     if engine_id is None:
         log.info(f"A2A: no available engine for repo={repo_key} agent={agent_name}, seq={seq}, skip")
+        # Issue #5418：queue=true 时不写终态失败，事件原地转持久 queued，等待引擎恢复续投。
+        if queue_requested:
+            _q_reason = (f"无可用引擎（pick_engine=None，agent={agent_name}，repo={repository}）")
+            _q_resp = requeue_a2a_on_engine_unreachable(
+                repo_key, seq, agent_name, evt, issue_number, _q_reason,
+                runtime_id=runtime_id, backend=backend, skill_name=skill_name,
+                skill_id=skill_id, skill_path=skill_path)
+            if _q_resp:
+                log.info(f"A2A #5418: queue=true no-engine -> queued seq={seq} "
+                         f"agent={agent_name}")
+                return _q_resp
         # Issue #418：早退统一走 _fail_event，回写 result/exit_code/completed_at
         # （原裸 update_event_status 落库无诊断字段，排障需倒查日志）
         _fail_reason = (f"A2A 派发失败：无可用引擎（pick_engine=None，agent={agent_name}，"
@@ -910,6 +1338,18 @@ def run_a2a_dispatch(repo_key: str, seq: int, agent_name: str, evt: dict,
                             exc_info=True)
                 _pool_exp_a2a = 0
         if _pool_eids is None:
+            # Issue #5418：queue=true 且场景绑定引擎全离线 → 持久排队，不写终态失败。
+            if queue_requested:
+                _q_reason = (f"场景绑定的引擎全部离线（scene={_a2a_scene}，"
+                             f"agent={agent_name}）")
+                _q_resp = requeue_a2a_on_engine_unreachable(
+                    repo_key, seq, agent_name, evt, issue_number, _q_reason,
+                    runtime_id=runtime_id, backend=backend, skill_name=skill_name,
+                    skill_id=skill_id, skill_path=skill_path)
+                if _q_resp:
+                    log.info(f"A2A #5418: queue=true scene all-offline -> queued "
+                             f"seq={seq} agent={agent_name} scene={_a2a_scene}")
+                    return _q_resp
             # Issue #259 方案A：场景派发失败 → 不入队，事件置 failed 并明确提示
             # Issue #541：报错区分「场景仓内不存在 / 未绑定引擎 / 引擎全部离线」
             log.warning(f"A2A: scene={_a2a_scene} agent={agent_name} engines all offline, skip (Issue #259)")
@@ -936,7 +1376,7 @@ def run_a2a_dispatch(repo_key: str, seq: int, agent_name: str, evt: dict,
         _enq_args = (
             repo_key, seq, agent_name, _be, skill_name or agent_name, evt,
             skill_id, skill_path or "", engine_id,
-            f"#{issue_number}" if issue_number else "",
+            _issue_ref,
         )
         try:
             _bcast_task_id = _enqueue_pipeline_task(
@@ -988,6 +1428,18 @@ def run_a2a_dispatch(repo_key: str, seq: int, agent_name: str, evt: dict,
                 log.info(f"A2A: auto-selected local engine id={engine_id} name={_be}, seq={seq}")
             else:
                 log.info(f"A2A: engine_id=0 no online engine for {agent_name}, seq={seq}, skip")
+                # Issue #5418：queue=true → 持久排队，等引擎恢复自动续投。
+                if queue_requested:
+                    _q_resp = requeue_a2a_on_engine_unreachable(
+                        repo_key, seq, agent_name, evt, issue_number,
+                        f"无在线本机引擎（auto-select 空集，agent={agent_name}）",
+                        runtime_id=runtime_id, backend=backend,
+                        skill_name=skill_name, skill_id=skill_id,
+                        skill_path=skill_path)
+                    if _q_resp:
+                        log.info(f"A2A #5418: queue=true auto-select empty -> queued "
+                                 f"seq={seq} agent={agent_name}")
+                        return _q_resp
                 # Issue #418：auto-select 空集早退统一走 _fail_event（完整诊断回写）
                 try:
                     from src.domains.runtime.pipeline.event_pipeline import (
@@ -1005,6 +1457,16 @@ def run_a2a_dispatch(repo_key: str, seq: int, agent_name: str, evt: dict,
                 return {"status": "ok", "seq": 0, "agent": agent_name}
         except Exception as _ae:
             log.warning(f"A2A: auto-select engine failed: {_ae}")
+            # Issue #5418：queue=true 时引擎可达性探测异常也按不可达排队，避免链路断。
+            if queue_requested:
+                _q_resp = requeue_a2a_on_engine_unreachable(
+                    repo_key, seq, agent_name, evt, issue_number,
+                    f"引擎可达性探测异常（auto-select: {str(_ae)[:150]}）",
+                    runtime_id=runtime_id, backend=backend,
+                    skill_name=skill_name, skill_id=skill_id,
+                    skill_path=skill_path)
+                if _q_resp:
+                    return _q_resp
             # Issue #418：auto-select 异常早退统一走 _fail_event（完整诊断回写）
             try:
                 from src.domains.runtime.pipeline.event_pipeline import _fail_event
@@ -1016,7 +1478,7 @@ def run_a2a_dispatch(repo_key: str, seq: int, agent_name: str, evt: dict,
     if kind == EXEC_MODE_DIRECT:
         from src.domains.runtime.pipeline.event_pipeline import _create_direct_task
         from src.domains.runtime.engine.direct_executor import start_direct_agent, _execute_agent
-        _issue_id = f"#{issue_number}" if issue_number else ""
+        _issue_id = _issue_ref
         evt["_skill_id"] = skill_id
         # Issue #3790 复审 R1'：direct 分支不走 _enqueue_pipeline_task，来源需显式落任务行
         # （定向派发以 directed 收口，定向不读场景池）。
@@ -1051,7 +1513,7 @@ def run_a2a_dispatch(repo_key: str, seq: int, agent_name: str, evt: dict,
         _remote_task_id = _enqueue_pipeline_task(repo_key, seq, agent_name, _be,
                                skill_name or agent_name, evt,
                                skill_id, skill_path, engine_id,
-                               f"#{issue_number}" if issue_number else "",
+                               _issue_ref,
                                user_id=_a2a_scene_uid,
                                pool_engine_source=_a2a_pool_src,
                                scene_id=_a2a_scene, pool_explicit=_a2a_pool_exp)

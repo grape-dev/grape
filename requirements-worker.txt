@@ -58,3 +58,6 @@ cryptography>=42
 # worker falls back to a parser that cannot handle sequences. Declare pyyaml so the
 # bundled wheels (incl. win_amd64) cover it and Windows worker onboard works offline.
 pyyaml>=6.0
+# MR !3138 A9 顺手项：chat-file 落 xlsx 需 openpyxl（test capture xlsx bytes 依赖），
+# 与 pyyaml 同理声明版本下限，避免离线打包缺轮子。
+openpyxl>=3.1

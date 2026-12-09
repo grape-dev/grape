@@ -13,8 +13,8 @@ from fastapi import APIRouter, HTTPException, Depends, Request, Query
 # Issue #4000：trace 中继入口读 body 阶段客户端断连的显式收口（异常类型唯一来源=starlette）
 from starlette.requests import ClientDisconnect
 from pydantic import BaseModel, field_validator, model_validator
-from src.api.deps import (require_no_session_token, require_org_member,
-                           require_runtime_owner_or_admin)
+from src.api.deps import (require_no_session_token, require_no_session_token_or_admin,
+                           require_org_member, require_runtime_owner_or_admin)
 from src.api.auth_caps import is_worker_or_api_key
 from src.domains.runtime.engine.health import apply_runtime_state
 from src.kernel.config import log
@@ -37,7 +37,9 @@ from src.domains.runtime.engine.engine_select import KNOWN_AGENT_ROLES as AGENT_
 from src.domains.runtime.engine.role_caps import _DEFAULT_MAX_CONCURRENT
 # Issue #4422（A 档止血）：worker 端点按 task_id 取数的对象级归属校验
 # （凭据 ↔ 任务 runtime/owner 双锚，fail-closed；详见 task_access.py 模块注释）。
-from src.domains.runtime.task_access import ensure_task_access
+from src.domains.runtime.task_access import (
+    ensure_task_access, ensure_task_user_access,
+)
 from src.domains.runtime.engine.health import apply_runtime_state, parse_dt  # Issue #1496 unified writer
 
 # Issue #1982 复审：spawn_failed 独立计数兜底阈值——连续 N 次 spawn_failed（资源类
@@ -2438,6 +2440,221 @@ def runtime_task_env(task_id: str, credential_id: int = Depends(_require_credent
     return {"env": env}
 
 
+def _load_autopilot_custom_fields(task_id: str, issue_id: str = "") -> tuple[list, bool]:
+    """Issue #5456：按任务来源反查 autopilot 任务已配置的 custom_fields。
+
+    返回 `(fields, degraded)`：
+    - 来源判定优先用 `issue_id`：autopilot 合成 issue 键 `autopilot-<字母>` 直接
+      编码巡检任务 id（`autopilot_task_id_from_issue_ref`），不依赖
+      `autopilot_executions.agent_task_id` 是否已回写（direct 历史断点）；
+    - 非合成键时回退 `autopilot_executions.agent_task_id` 权威关联；
+    - 读取异常 → `degraded=True` 且 fields 为空，调用方必须标注原因未知，不得
+      把「读不到」等同于「未配置」。
+    """
+    try:
+        from src.kernel.issue_ident import autopilot_task_id_from_issue_ref
+        task_ref = autopilot_task_id_from_issue_ref(issue_id) if issue_id else 0
+        if not task_ref:
+            with _dbreg.read_cursor_for("runtime") as c:
+                c.execute(
+                    "SELECT task_id FROM autopilot_executions WHERE agent_task_id=? "
+                    "ORDER BY id DESC LIMIT 1", (task_id,))
+                row = c.fetchone()
+            if not row or not row[0]:
+                return [], False
+            try:
+                task_ref = int(row[0])
+            except (TypeError, ValueError):
+                return [], False
+        from src.domains.mgmt import public as _mgmt_public
+        raw = _mgmt_public.autopilot_task_custom_fields_any(task_ref)
+        if raw is None:
+            return [], False
+        parsed = json.loads(raw) if isinstance(raw, str) and raw.strip() else raw
+        return (parsed if isinstance(parsed, list) else []), False
+    except Exception as e:  # noqa: BLE001 - 只读自查按「配置未知」降级，但留日志
+        log.warning(f"env-audit: load autopilot custom_fields failed task={task_id}: {e}")
+        return [], True
+
+
+@router.get("/tasks/{task_id}/env-audit", operation_id="runtime_task_env_audit",
+            summary="Read-only custom_fields injection audit for a task",
+            description="Issue #5456: field-level, read-only self-check of scene/autopilot custom_fields env injection. Returns per-field name/status/reason_code only (never values): not configured vs configured-but-injection-lost. `fields` is required (comma/space separated variable names).")
+def runtime_task_env_audit(task_id: str,
+                           fields: str = Query(..., description="逗号/空格分隔的待审计变量名（必填）"),
+                           credential_id: int = Depends(_require_credential)):
+    """worker 只读自查：判断 custom_fields（场景或 autopilot，含 is_secret）是否注入本任务。
+
+    与注入链路同源读取：任务 env_extra（解密后）+ 场景 advanced_options.custom_fields
+    +（无场景时）autopilot 任务 custom_fields。仅审计显式传入的字段，输出
+    字段名/状态/原因码，**不含字段值**；密文与非密同构脱敏。
+    """
+    ensure_task_access(task_id, credential_id)
+    requested = [x.strip() for x in str(fields or "").replace(",", " ").split() if x.strip()]
+    if not requested:
+        raise HTTPException(status_code=400,
+                            detail={"code": 400, "message": "fields 不能为空，请显式传入待审计变量名"})
+    return _audit_task_custom_fields(task_id, requested, credential_id)
+
+
+def _audit_task_custom_fields(task_id: str, requested, credential_id: int) -> dict:
+    """字段级注入审计单一实现（端点显式字段 / 终态诊断全量字段共用）。
+
+    `requested` 为 None 时审计当前来源下全部已配置字段（仅用于服务端失败诊断，
+    不对外暴露字段全集）。
+    """
+    # Issue #5456 归域：与 _load_autopilot_custom_fields 同 owner 域口径，
+    # 读 agent_tasks 走 runtime 域连接（scan_pgconn 棘轮项）。
+    with _dbreg.read_cursor_for("runtime") as c:
+        row = c.execute(
+            "SELECT repo_key, issue_id, agent_type, env_extra FROM agent_tasks WHERE id=?",
+            (task_id,)).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail={"code": 404, "message": "任务不存在"})
+    repo_key, issue_id, agent_type, env_raw = (
+        row[0] or "", row[1] or "", row[2] or "", row[3])
+    from src.domains.runtime.engine.env_extra_security import (
+        ENV_EXTRA_NOT_CONFIGURED,
+        decrypt_env_extra_with_status,
+    )
+    env, env_status = decrypt_env_extra_with_status(
+        env_raw, task_id=task_id, plaintext_policy="report",
+        credential_id=credential_id)
+    # 解密失败（未知 kid/密钥环拒绝/缺 crypto/坏明文）时该函数只回 {}，不能把
+    # 「读不到 env」误判成所有已配置字段都 injection_lost（QA 复审 Spec-High）。
+    env_unreadable = bool(env_status) and env_status != ENV_EXTRA_NOT_CONFIGURED
+    from src.kernel.issue_ident import is_autopilot_issue_ref
+    from src.kernel.scene_custom_env import (
+        FIELD_STATUS_INJECTED,
+        FIELD_STATUS_INJECTED_EMPTY,
+        FIELD_STATUS_INJECTION_LOST,
+        FIELD_STATUS_NOT_CONFIGURED,
+        FIELD_STATUS_REJECTED,
+        FIELD_STATUS_SCOPE_EXCLUDED,
+        FIELD_STATUS_UNKNOWN,
+        FIELD_STATUS_REASON_AUDIT_UNAVAILABLE,
+        audit_custom_field_injection,
+        rejected_field_names,
+        scope_excluded_field_names,
+    )
+    is_autopilot = is_autopilot_issue_ref(issue_id)
+    degraded_reasons: list = []
+    if env_unreadable:
+        log.warning(f"env-audit: decrypt env_extra failed task={task_id} status={env_status}")
+        degraded_reasons.append("env_decrypt_unavailable")
+    scene_id = ""
+    scene_fields: list = []
+    if not is_autopilot:
+        # autopilot 合成 issue 的 default 场景回退是伪配置：任务侧 custom_fields
+        # 才是权威来源（QA 复审 Spec-High）。autopilot 来源直接跳过场景解析。
+        scene_id = str(env.get("GRAPE_SCENE_ID") or "").strip()
+        if not scene_id:
+            try:
+                from src.api.session_store import resolve_scene_id
+                scene_id = resolve_scene_id(repo_key, issue_id) or ""
+            except Exception as e:  # noqa: BLE001 - 场景解析失败按未知降级，但留日志
+                log.warning(f"env-audit: resolve scene failed task={task_id} repo={repo_key}: {e}")
+                degraded_reasons.append("scene_resolve_unavailable")
+        if scene_id:
+            try:
+                from src.api.session_store import get_scene_advanced_options
+                options = get_scene_advanced_options(repo_key, scene_id) or {}
+                scene_fields = options.get("custom_fields", []) or []
+            except Exception as e:  # noqa: BLE001 - 场景配置读取失败按未知降级，但留日志
+                log.warning(f"env-audit: load scene custom_fields failed task={task_id} "
+                            f"scene={scene_id}: {e}")
+                degraded_reasons.append("scene_config_unavailable")
+    # autopilot 任务无场景：configured 必须来自任务侧 custom_fields，避免误报未配置。
+    # 历史 autopilot 行的 issue_id 可能不是 autopilot-* 合成键，默认场景回退会解析出
+    # 非空 scene_fields；此时若仍有关联 agent_task_id，任务侧配置才是权威来源。
+    autopilot_fields: list = []
+    if is_autopilot or not scene_id or not scene_fields:
+        autopilot_fields, _ap_degraded = _load_autopilot_custom_fields(task_id, issue_id)
+        if _ap_degraded:
+            degraded_reasons.append("autopilot_config_unavailable")
+    else:
+        _ap_fields, _ap_degraded = _load_autopilot_custom_fields(task_id, issue_id)
+        if _ap_degraded:
+            degraded_reasons.append("autopilot_config_unavailable")
+        elif _ap_fields:
+            autopilot_fields = _ap_fields
+    if autopilot_fields:
+        # 任务侧权威：不掺入只配置在场景里的字段，避免误报 not_configured。
+        scope_excluded: list = []
+        configured = list(autopilot_fields)
+    else:
+        scope_excluded = scope_excluded_field_names(scene_fields, agent_type)
+        configured = list(scene_fields)
+    rejected = rejected_field_names(configured)
+    audit = audit_custom_field_injection(
+        requested, configured, env, scope_excluded_names=scope_excluded,
+        rejected_names=rejected)
+    if degraded_reasons:
+        # 配置来源读取失败时，未配置/注入丢失结论不可信 → 标 unknown，不谎报。
+        # env 解密失败时 injection_lost 也是伪结论（env 只是读不到，不是没注入）。
+        for _a in audit:
+            _st = _a.get("status")
+            if _st == FIELD_STATUS_NOT_CONFIGURED or (
+                    _st == FIELD_STATUS_INJECTION_LOST and env_unreadable):
+                _a["status"] = FIELD_STATUS_UNKNOWN
+                _a["reason_code"] = FIELD_STATUS_REASON_AUDIT_UNAVAILABLE
+    grouped: dict = {}
+    for _a in audit:
+        grouped.setdefault(_a.get("status") or "", []).append(_a["name"])
+
+    def _names(status: str) -> list:
+        return grouped.get(status, [])
+
+    return {
+        "task_id": task_id,
+        "repo_key": repo_key,
+        "scene_id": scene_id,
+        "source": "autopilot" if (is_autopilot or autopilot_fields) else "scene",
+        "degraded": bool(degraded_reasons),
+        "degraded_reasons": degraded_reasons,
+        "env_status": env_status,
+        "agent_type": agent_type,
+        "requested_fields": requested,
+        "custom_fields": audit,
+        "not_configured": _names(FIELD_STATUS_NOT_CONFIGURED),
+        "injection_lost": _names(FIELD_STATUS_INJECTION_LOST),
+        "scope_excluded": _names(FIELD_STATUS_SCOPE_EXCLUDED),
+        "rejected": _names(FIELD_STATUS_REJECTED),
+        "injected_empty": _names(FIELD_STATUS_INJECTED_EMPTY),
+        "injected": _names(FIELD_STATUS_INJECTED),
+        "unknown": _names(FIELD_STATUS_UNKNOWN),
+    }
+
+
+def _task_env_injection_diagnostic(task_id: str, credential_id: int) -> dict | None:
+    """任务终态失败时返回可区分的 custom_fields 注入诊断（Issue #5456 Spec-Med）。
+
+    只在存在「已配置但注入丢失」或来源读取降级时返回；否则 None（不增加正常
+    成功路径负担，也不枚举字段全集）。输出仅原因码 + 字段名 + 降级原因，
+    绝不含字段值。诊断失败自身不阻断终态写入。
+    """
+    try:
+        from src.kernel.scene_custom_env import (
+            FIELD_STATUS_REASON_AUDIT_UNAVAILABLE,
+            SCENE_CUSTOM_FIELD_INJECTION_LOST)
+        result = _audit_task_custom_fields(task_id, None, credential_id)
+        lost = result.get("injection_lost") or []
+        degraded = result.get("degraded") or False
+        if not lost and not degraded:
+            return None
+        diag: dict = {"fields": lost}
+        if lost:
+            diag["reason_code"] = SCENE_CUSTOM_FIELD_INJECTION_LOST
+        if degraded:
+            diag["degraded"] = True
+            diag["degraded_reasons"] = result.get("degraded_reasons") or []
+            diag.setdefault("reason_code", FIELD_STATUS_REASON_AUDIT_UNAVAILABLE)
+        return diag
+    except Exception as e:  # noqa: BLE001 - 诊断失败不阻断终态写入
+        log.warning(f"env-audit: task completion diagnostic failed task={task_id}: {e}")
+        return None
+
+
 @router.post("/runtimes/{runtime_id}/tasks/claim-by-tag/{tag}")
 async def runtime_claim_by_tag(runtime_id: int, tag: str,
                                body: RuntimeClaimBody | None = None,
@@ -3096,7 +3313,13 @@ def runtime_task_complete(task_id: str, body: CompleteBody, credential_id: int =
               "write_denied": bool(body.write_denied)}
     service.set_task_signal(task_id, "stream_ended")
     service.finalize_by_stream_end(task_id, body.result_text or "", body.exit_code, usage=_usage)
-    return {"status": "completed"}
+    resp = {"status": "completed"}
+    # Issue #5456 Spec-Med：失败收尾（exit_code 非 0）返回可区分注入诊断。
+    if body.exit_code:
+        diag = _task_env_injection_diagnostic(task_id, credential_id)
+        if diag:
+            resp["env_audit"] = diag
+    return resp
 
 
 @router.post("/tasks/{task_id}/fail")
@@ -3133,7 +3356,12 @@ def runtime_task_fail(task_id: str, body: FailBody, credential_id: int = Depends
     # fail_task 回填 task_errors 与 failure_info。
     service.fail_task(task_id, body.error or body.failure_reason or "unknown error",
                       exit_code=body.exit_code, error_code=body.error_code)
-    return {"status": "failed"}
+    resp = {"status": "failed"}
+    # Issue #5456 Spec-Med：失败返回结构化注入原因码 + 字段名（只读诊断，不含值）。
+    diag = _task_env_injection_diagnostic(task_id, credential_id)
+    if diag:
+        resp["env_audit"] = diag
+    return resp
 
 
 @router.post("/tasks/{task_id}/requeue")
@@ -3351,6 +3579,18 @@ def runtime_recover_orphans(runtime_id: int, body: RecoverOrphansBody | None = N
                 from src.domains.runtime.engine.service import release_busy_slot
                 release_busy_slot(rid, cursor=c)
         db.commit()
+    # Issue #5248（T2）：引擎重启续跑强制重铸会话 token。被回炉（recovered）的任务
+    # 会由重启后的 worker 重新 claim 执行，旧进程手里的 tk_ 可能已过期/被撤销——
+    # 不沿用旧值，强制走 sync_task_session_token(force=True) 轮换并回写 env_extra，
+    # 与 cascade_resume.revive_and_reissue 同一 token 重签发原语。
+    for _tid in recovered:
+        try:
+            from src.domains.runtime.engine.service import sync_task_session_token
+            _new_tk = sync_task_session_token(_tid, force=True)
+            if not _new_tk:
+                log.warning(f"recover-orphans: token reissue returned empty for task {_tid}")
+        except Exception as _tke:  # noqa: BLE001 - 换发失败不阻断判死/回炉主流程
+            log.warning(f"recover-orphans: token reissue failed for task {_tid}: {_tke}")
     # Issue #369：attempts 封顶判死 → 完整回写关联事件诊断字段
     # （result/exit_code/completed_at，对齐 event_pipeline._fail_event 语义；
     # update_event_complete 终态保护天然幂等，双主 scp 同步两侧重复回写安全）
@@ -3427,6 +3667,11 @@ def takeover_context(repo_key: str = Query(..., description="Repository key (e.g
     - prompt / env_extra / skill / cwd → 重建执行环境
     - messages（最近 200 条）→ agent 的思考和操作历史
     - task_id → 用于后续 cancel
+
+    [Issue #6083] 与 /tasks/{task_id}/detail 同口径收口：
+    - 任务归属校验（所属用户 / 仓库成员 / 平台管理员）先于读消息与组装响应；
+    - env_extra 解密后由服务端按键名脱敏，明文凭据不再出网；
+    - 越权与任务不存在同形 404，不泄露任务存在性。
     """
     from src.kernel.session_manager import db, db_lock
     _issue_id = f"#{issue_number.lstrip('#')}"
@@ -3441,20 +3686,27 @@ def takeover_context(repo_key: str = Query(..., description="Repository key (e.g
             (repo_key, _issue_id))
         row = c.fetchone()
     if not row:
-        raise HTTPException(status_code=404, detail={"code": 404, "message": f"没有找到 Issue #{issue_number} 正在运行的任务"})
+        # 与越权拒绝同形：不泄露该 Issue 是否存在运行中任务。
+        raise HTTPException(status_code=404, detail="not found")
     task_id, status, agent_type, skill, prompt, env_extra, cwd, runtime_id, task_repo_key, task_issue_id = row
+    ensure_task_user_access(task_id, user)
     # ② 查最近 200 条消息（必须取"最新"而非"最早"，否则长任务接管时看到的
     #    是几小时前的任务开头，而不是当前进展。先按 seq DESC 取，再反转为正序阅读）
     messages = service.list_task_messages_recent(task_id, limit=200)
     # Issue #3770（QA 审查 Optional）：env_extra 不再原样返回——信封行返回的是密文
     # （接管重建实际已失效），明文行则把凭据直接给到 API。改走 decrypt_env_extra：
     # 两种形态都还原为明文 JSON 串（类型不变，契约无感），顺带对存量明文行就地自愈。
+    # Issue #6083：解密后的明文不得直接出网——按键名脱敏后再序列化（敏感键占位符），
+    # 拒绝服务端正则覆盖不到的键（GRAPEKEY/GRAFANAKEY 等）明文泄露。
     env_extra_error = ""
     try:
-        from src.domains.runtime.engine.env_extra_security import decrypt_env_extra_with_status
+        from src.domains.runtime.engine.env_extra_security import (
+            decrypt_env_extra_with_status, redact_env_extra,
+        )
         _cred_id = service.runtime_credential_id(runtime_id)
         _env_ctx, env_extra_error = decrypt_env_extra_with_status(
             env_extra, task_id=task_id, credential_id=_cred_id)
+        _env_ctx = redact_env_extra(_env_ctx if isinstance(_env_ctx, dict) else {})
         env_extra = json.dumps(_env_ctx if isinstance(_env_ctx, dict) else {},
                                ensure_ascii=False)
     except Exception as _env_e:
@@ -3477,11 +3729,22 @@ def takeover_context(repo_key: str = Query(..., description="Repository key (e.g
 
 
 @router.get("/tasks/{task_id}/detail", operation_id="runtime_task_detail", summary="Task detail (takeover)", description="Returns full task fields for interactive takeover: prompt, env_extra, skill, cwd, etc.")
-def get_task_detail(task_id: str, user: dict = Depends(require_no_session_token)):
-    """任务详情（接管用）：返回完整字段供 dsh-web 创建交互式 session。"""
+def get_task_detail(task_id: str, user: dict = Depends(require_no_session_token_or_admin)):
+    """任务详情（接管用）：返回完整字段供 dsh-web 创建交互式 session。
+
+    [Issue #6083] 任一端点不得成为越权读取面：
+    - 归属校验（任务所属用户 / 仓库成员 / 平台管理员）先于读任务与组装响应，
+      越权与任务不存在同形 404，不泄露存在于否；
+    - 即使有权限，`env_extra` 也由服务端按键名脱敏（token/key/secret/password 等，
+      含 GRAPEKEY/GRAFANAKEY），客户端正则不覆盖的键不再明文出网。
+    """
+    ensure_task_user_access(task_id, user)
     task = service.get_task(task_id)
     if not task:
-        raise HTTPException(status_code=404, detail={"code": 404, "message": "任务不存在"})
+        # 归属校验已对任务不存在抛 404；此处仅覆盖校验后瞬态删除的竞态，同形收口。
+        raise HTTPException(status_code=404, detail="not found")
+    from src.domains.runtime.engine.env_extra_security import redact_env_extra
+    _env_extra = redact_env_extra(task.get("env_extra") or {})
     from src.kernel.pr_scope import pr_number_from_env_extra
     _pr_cwd = pr_number_from_env_extra(task.get("env_extra"))
     _cwd = _cwd_or_derived(task.get("cwd") or "", task.get("repo_key") or "",
@@ -3493,7 +3756,7 @@ def get_task_detail(task_id: str, user: dict = Depends(require_no_session_token)
         "agent_type": task.get("agent_type") or "",
         "skill": task.get("skill") or "",
         "prompt": task.get("prompt") or "",
-        "env_extra": task.get("env_extra") or "{}",
+        "env_extra": _env_extra,
         "env_extra_error": task.get("env_extra_error") or "",
         "cwd": _cwd,
         "repo_key": task.get("repo_key") or "",

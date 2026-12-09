@@ -21,9 +21,45 @@ from __future__ import annotations
 import re
 
 from src.kernel.config import log
+from src.kernel.sha_snapshot import MIN_SHA_LEN as _MIN_SHA_LEN
 
 REASON_VERDICT_ALIGNED = "qa_verdict_head_aligned"
 REASON_VERDICT_DUPLICATE = "qa_verdict_duplicate"
+# Issue #5270：QA pass + head 一致，但本次派发是 rebase/squash 等不改代码的工序类
+# 交办 → 放行（不进入代码修复去重阻断），并落可查询 reason 供审计。
+REASON_PROCEDURE_DISPATCH = "qa_verdict_procedure_dispatch"
+
+# Issue #5270：工序类意图判据。显式字段优先，其次 context/description 文本
+# （必须同时出现「无代码改动」语义与 rebase/squash 等工序语义，避免把
+# 「rebase 后修复冲突」这类真实代码修复误判为纯工序）。
+_PROCEDURE_INTENT_FIELDS = (
+    "task_kind", "task_type", "intent", "dispatch_intent", "change_kind",
+    "_dispatch_intent",
+)
+_PROCEDURE_INTENT_VALUES = frozenset({
+    "procedure", "ops", "operation", "housekeeping", "maintenance",
+    "rebase", "squash", "no_code_change", "no-code-change",
+    "baseline_sync", "git_housekeeping",
+})
+_PROCEDURE_TEXT_FIELDS = (
+    "context", "message", "summary", "description", "intent_text",
+)
+_NO_CODE_CHANGE_RE = re.compile(
+    r"(未[^。\n；;]{0,16}?代码[^。\n；;]{0,6}(?:改动|变更|修改|change)"
+    # Issue #5270：兼容动宾语序「未改动代码/未修改任何代码/未变更代码」。
+    r"|未[^。\n；;]{0,6}(?:改动|修改|变更)[^。\n；;]{0,8}?代码"
+    r"|不[^。\n；;]{0,6}(?:改|修改|改动)[^。\n；;]{0,6}代码"
+    r"|无[^。\n；;]{0,6}代码[^。\n；;]{0,6}(?:改动|变更|修改)"
+    r"|no[ _-]?code[ _-]?changes?"
+    r"|without[ _-]?(?:any[ _-]?)?code[ _-]?changes?"
+    r"|docs?[ _-]?only)",
+    re.IGNORECASE,
+)
+_PROCEDURE_OP_RE = re.compile(
+    r"\b(?:rebase|squash|baseline[ _-]?sync|merge[ _-]?baseline|housekeeping)\b"
+    r"|变基|压合|压栈|合并基线|基线同步|纯工序|工序类|流程类|门禁维护",
+    re.IGNORECASE,
+)
 
 # A13 观测接入（架构守护 S0a 整改 2026-11-30）：门禁判定结果计数。
 # 注册失败降级 None 不阻断门禁路径；重导入经 registry 锚点复用同一实例
@@ -68,12 +104,11 @@ def _metrics_guard_inc(action: str, reason: str) -> None:
 
 
 _SHA_TEXT_RE = re.compile(
-    r"\b(?:commit|head(?:\s*sha)?|sha|被审\s*head)\s*[:=]?\s*([0-9a-f]{7,40})\b",
+    r"\b(?:commit|head(?:\s*sha)?|sha|被审\s*head)\s*[:=]?\s*([0-9a-f]{7,64})\b",
     re.IGNORECASE,
 )
 _HEAD_FIELDS = ("_review_head_sha", "review_head_sha", "head_sha",
                 "_pr_sub_head_sha", "reviewed_head_sha", "_reviewed_head_sha")
-_MIN_SHA_LEN = 7
 # Issue #5034 R2：复用 #4842 的有界重试，避免一次抖动即 fail-open 放行重复派发。
 _LIVE_HEAD_ATTEMPTS = 3
 
@@ -83,12 +118,9 @@ def _normalize_pr(pr_number) -> str:
 
 
 def _sha_aligned(a: str, b: str) -> bool:
-    """head sha 对齐判定：允许 7-40 位短 sha，二者其一为另一前缀即一致。"""
-    _a = str(a or "").strip().lower()
-    _b = str(b or "").strip().lower()
-    if len(_a) < _MIN_SHA_LEN or len(_b) < _MIN_SHA_LEN:
-        return False
-    return _a.startswith(_b) or _b.startswith(_a)
+    """head sha 对齐判定（Issue #5514 QA：统一委托 kernel.sha_snapshot.same_commit）。"""
+    from src.kernel.sha_snapshot import same_commit
+    return same_commit(a, b)
 
 
 def _extract_sha_from_text(*texts) -> str:
@@ -138,8 +170,15 @@ def pr_review_meta_from_payload(payload: dict) -> tuple[str, str]:
     obj_attrs = payload.get("object_attributes") or {}
     if not isinstance(obj_attrs, dict):
         obj_attrs = {}
+    # Issue #5468 复审：Note Hook 的 object_attributes.iid 是评论自身 id，PR 号在
+    # noteable_iid；noteable_type=MergeRequest 时只能取 noteable_iid，不能回落 iid。
+    noteable = str(obj_attrs.get("noteable_type") or "").strip().lower()
+    is_note_on_mr = noteable in ("mergerequest", "merge_request",
+                                 "pullrequest", "pull_request")
     pr_number = str(pr_obj.get("number") or pr_obj.get("iid") or "").strip().lstrip("#")
-    if not pr_number:
+    if not pr_number and is_note_on_mr:
+        pr_number = str(obj_attrs.get("noteable_iid") or "").strip().lstrip("#")
+    if not pr_number and not is_note_on_mr:
         pr_number = str(obj_attrs.get("iid") or obj_attrs.get("number") or "").strip().lstrip("#")
     head_obj = pr_obj.get("head") if isinstance(pr_obj.get("head"), dict) else {}
     head_sha = str(head_obj.get("sha") or pr_obj.get("sha") or "").strip().lower()
@@ -149,10 +188,21 @@ def pr_review_meta_from_payload(payload: dict) -> tuple[str, str]:
 
 
 def ensure_pr_review_meta(payload: dict) -> dict:
-    """补齐 qa 事件 payload 的顶层 ``pr_number`` / ``_review_head_sha``（不覆盖已有值）。"""
+    """补齐 qa 事件 payload 的顶层 ``pr_number`` / ``_review_head_sha``（不覆盖已有值）。
+
+    Issue #5468 复审：Note Hook（noteable_type=MergeRequest）的顶层 ``pr_number``
+    可能已被历史 `ensure_pr_review_meta` 用评论 id（``object_attributes.iid``）污染；
+    此时若能从 ``noteable_iid`` 得到真实 PR 号，必须覆盖该污染值，不能因「已有值」
+    而保留。
+    """
     out = dict(payload) if isinstance(payload, dict) else {}
     pr_number, head_sha = pr_review_meta_from_payload(out)
-    if pr_number and not str(out.get("pr_number") or "").strip():
+    obj_attrs = out.get("object_attributes")
+    noteable = (str(obj_attrs.get("noteable_type") or "").strip().lower()
+                if isinstance(obj_attrs, dict) else "")
+    is_note_on_mr = noteable in ("mergerequest", "merge_request",
+                                 "pullrequest", "pull_request")
+    if pr_number and (is_note_on_mr or not str(out.get("pr_number") or "").strip()):
         out["pr_number"] = pr_number
     if head_sha and not any(str(out.get(_k) or "").strip()
                             for _k in ("_review_head_sha", "review_head_sha")):
@@ -237,22 +287,53 @@ def build_fresh_coding_context(verdict_info: dict, live_head: str = "",
     return "\n".join(parts)
 
 
-def evaluate_coding_dispatch(repo_key: str, pr_number) -> dict:
+def detect_procedure_intent(dispatch_payload: dict) -> str:
+    """Issue #5270：识别「仅 rebase/squash 等不改代码工序」的交办意图。
+
+    返回非空字符串 = 命中工序意图（值说明命中来源，便于审计）；空串 = 未命中。
+    显式 ``payload.task_kind=procedure`` 等字段优先；文本判据必须**同时**出现
+    「无代码改动」语义与 rebase/squash 等工序语义，避免把「rebase 后修复冲突」
+    误判成纯工序而放行真实代码修复。
+    """
+    if not isinstance(dispatch_payload, dict):
+        return ""
+    for key in _PROCEDURE_INTENT_FIELDS:
+        val = str(dispatch_payload.get(key) or "").strip().lower()
+        if val.replace("-", "_") in _PROCEDURE_INTENT_VALUES:
+            return f"explicit:{key}={val}"
+    for key in ("no_code_change", "no_code_changes"):
+        if dispatch_payload.get(key) is True:
+            return f"explicit:{key}"
+    for key in ("code_changes", "changes_code", "code_changed"):
+        val = dispatch_payload.get(key)
+        if val is False or str(val or "").strip().lower() in ("false", "no", "0"):
+            return f"explicit:{key}=false"
+    text = "\n".join(str(dispatch_payload.get(k) or "")
+                     for k in _PROCEDURE_TEXT_FIELDS)
+    if text and _NO_CODE_CHANGE_RE.search(text) and _PROCEDURE_OP_RE.search(text):
+        return "text:no_code_change+procedure"
+    return ""
+
+
+def evaluate_coding_dispatch(repo_key: str, pr_number,
+                             dispatch_payload: dict | None = None) -> dict:
     """coding 派发前门禁判定（A13：出结果后单点埋点，不改判定逻辑）。
 
     返回 ``{action, verdict, verdict_seq, verdict_head_sha, live_head_sha,
-    existing_seq, fresh_context, reason}``；``action`` ∈ allow/block/dedupe。
-    任何读取/解析异常均 fail-open（action=allow）并告警。
+    existing_seq, fresh_context, procedure_intent, reason}``；``action`` ∈
+    allow/block/dedupe。``dispatch_payload`` 用于 Issue #5270 识别工序类意图
+    （缺省不传时维持原行为）。任何读取/解析异常均 fail-open（action=allow）并告警。
     """
-    out = _evaluate_coding_dispatch_impl(repo_key, pr_number)
+    out = _evaluate_coding_dispatch_impl(repo_key, pr_number, dispatch_payload)
     _metrics_guard_inc(out.get("action") or "allow", out.get("reason") or "")
     return out
 
 
-def _evaluate_coding_dispatch_impl(repo_key: str, pr_number) -> dict:
+def _evaluate_coding_dispatch_impl(repo_key: str, pr_number,
+                                   dispatch_payload: dict | None = None) -> dict:
     out = {"action": "allow", "verdict": "", "verdict_seq": 0,
            "verdict_head_sha": "", "live_head_sha": "", "existing_seq": 0,
-           "fresh_context": "", "reason": ""}
+           "fresh_context": "", "procedure_intent": "", "reason": ""}
     _pr = _normalize_pr(pr_number)
     if not (repo_key and _pr):
         return out
@@ -292,6 +373,15 @@ def _evaluate_coding_dispatch_impl(repo_key: str, pr_number) -> dict:
             out["reason"] = "head_mismatch"
             return out
         if verdict == "pass":
+            # Issue #5270：pass + head 一致时先识别工序类意图；rebase/squash 等
+            # 不改代码的交办放行（保留 head 一致前提），其余仍按「已审完」阻断。
+            procedure = detect_procedure_intent(dispatch_payload or {})
+            if procedure:
+                out["procedure_intent"] = procedure
+                out["reason"] = REASON_PROCEDURE_DISPATCH
+                log.info(f"qa verdict guard: procedure dispatch allowed pr=#{_pr} "
+                         f"verdict_seq={out['verdict_seq']} intent={procedure}")
+                return out
             out["action"] = "block"
             out["reason"] = REASON_VERDICT_ALIGNED
             return out

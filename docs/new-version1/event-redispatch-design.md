@@ -367,3 +367,54 @@ function redispatchEvent(seq) {
 ---
 
 *本文为设计文档，纳入 git（docs/new-version2/event-redispatch-design.md）。*
+
+## 8. refresh_binding：按场景当前绑定重跑（Issue #5207）
+
+### 8.1 语义
+
+`redispatch` 默认是**原样重放**：沿用原事件/任务载荷里的 `skill`/`engine` 绑定，
+适合「同一次执行重跑」。但用户在修改场景节点的 skill/engine 绑定后再点重派，
+任务日志仍显示旧技能（`[skill] source: bound=<旧技能>`），产生「改了绑定也没用」
+的误判。
+
+为此 `POST /api/events/{seq}/redispatch` 新增可选参数：
+
+| 参数 | 类型 | 默认 | 语义 |
+|------|------|------|------|
+| `refresh_binding` | bool | `false` | `false`＝原样重放（保持现状）；`true`＝按场景当前 skill/engine 绑定重建任务载荷 |
+
+`refresh_binding=true` 时：
+
+1. 读取事件所属 Issue 当前场景节点的 skill 名与权威 `skill_id`（`resolve_skill_dispatch`，
+   `allow_user=False`，与首次派发同源），替换任务 `skill`/`skill_id`/`skill_allow_user`
+   并重建 prompt（避免 prompt 内嵌旧技能名造成双源漂移）；
+2. engine 绑定延续既有「场景现行配置优先」的重读口径（`_redispatch_pool_columns`）；
+3. queued 复用 / dispatched-running requeue 分支会把刷新后的 skill/prompt 写回原任务行，
+   终态重建分支直接用刷新后的快照入队；
+4. 场景无绑定或读取失败 → **沿用原载荷并标注降级**，不阻断重派。
+
+### 8.2 回执与日志
+
+回执（成功响应体）新增：
+
+| 字段 | 说明 |
+|------|------|
+| `binding_source` | `original_payload`（原载荷）/ `refreshed`（按场景当前绑定刷新） |
+| `binding_degraded` | `true`＝请求了刷新但场景绑定缺失，已回退原载荷 |
+| `effective_skill` / `effective_skill_id` | 本次实际生效的 skill 及 id |
+| `engine_source` | `original_payload` / `refreshed` |
+| `effective_engine` | 本次实际生效的 runtime_id（可得时） |
+
+任务日志同时打印
+`[redispatch] seq=<n> binding source=<...> skill=<...> engine=<...> engine_source=<...> degraded=<0|1>`。
+
+### 8.3 与 a2a redo 的差异
+
+| | redispatch（`/{seq}/redispatch`） | a2a redo（`/{seq}/a2a-redo`） |
+|---|---|---|
+| 对象 | 本事件任务重跑 | 补发下游 A2A 交办 |
+| 原事件/任务 | 置回 running，任务重排/重建 | 一律不动，只新增一条事件 |
+| 绑定来源 | 默认原载荷；`refresh_binding=true` 按场景当前绑定重建 | 新事件由标准 A2A 链路创建，天然按场景当前绑定执行 |
+
+因此「改绑定后按新绑定重跑本节点」用 `redispatch + refresh_binding=true`；「补发/重跑下游
+节点」用 a2a redo。

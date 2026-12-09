@@ -269,7 +269,11 @@ def delete_repo_credential_value(repo_key: str, cred_type: str) -> int:
     """
     with _any_tx() as c:
         cur = c.execute(_any_sql("repo_cred_delete"), (repo_key, cred_type))
-        return int(getattr(cur, "rowcount", 0) or 0)
+        affected = int(getattr(cur, "rowcount", 0) or 0)
+    # Issue #5472：删行即「无凭据」，解析缓存必须同步失效（与 clear 同口径，
+    # 否则 60s TTL 内解析器仍可能返回已删 token）。
+    _invalidate_token_resolve_cache(repo_key)
+    return affected
 
 
 def delete_repo_credentials(repo_key: str, cred_types: list[str] | tuple[str, ...]) -> int:

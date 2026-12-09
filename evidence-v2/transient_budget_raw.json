@@ -1,0 +1,15 @@
+{
+  "n_requested": 500,
+  "n_with_duration": 469,
+  "duration_unit": "seconds (events.duration column, platform production events API)",
+  "p50": 355.8,
+  "p90": 994.9,
+  "p95": 1283.5,
+  "p99": 2803.0,
+  "max": 3092.3,
+  "min": 4.0,
+  "mean": 471.6,
+  "over_900s": 54,
+  "over_1800s": 17,
+  "over_10800s": 0
+}

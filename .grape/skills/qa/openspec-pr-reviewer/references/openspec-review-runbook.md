@@ -15,7 +15,7 @@ grape events detail --seq {seq} --json-out        # 读前序 A2A payload，取 
 grape scenes detail --scene_id "$GRAPE_SCENE_ID" --json-out   # 场景节点核验（确认目标 agent 节点存在）
 ```
 
-- `$PR_NUMBER` 未注入时，从 A2A payload 的 `pr_number` 取；仍缺 → `grape git-repo pulls list --owner "$REPO_OWNER" --repo "$REPO_NAME" --state open --json-out` 找待审 PR，无法确定 → 评论说明并收尾（next_step=reply_comment）。
+- `$PR_NUMBER` 未注入/非纯数字时，回落 `grape events detail --seq {seq}` payload（顶层 `pr_number` → `pull_request.number|iid` → `merge_request.number|iid` → `object_attributes.noteable_iid`（Note Hook on MR）→ `object_attributes.iid`（仅非 `note_hook_pr`）→ PR URL）；仍缺 → `grape git-repo pulls list --owner "$REPO_OWNER" --repo "$REPO_NAME" --state open --json-out` 找待审 PR，无法确定 → 评论说明并收尾（next_step=reply_comment）。
 - **先读两轨清单**：`references/openspec-checklist.md`（§0-§7 合规审查项唯一依据）+ `references/code-smells-checklist.md`（§CS1-§CS8 坏味道审查项唯一依据）。
 
 ### Step 1 · 拉取 PR 审查材料（必做，全只读）

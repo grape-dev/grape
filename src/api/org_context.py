@@ -127,14 +127,22 @@ def validate_org_scene_entry(repo_key: str, scene_id: str, context_org_id: str) 
     if scene_org_id in ("0", "0.0"):
         # D105-15 哨兵：'0' 表示无组织，不能当成组织场景（bool('0') 为 True）
         scene_org_id = ""
-    is_org_scene = scene_meta.get("scene_type") == "org"
+    scene_type = str(scene_meta.get("scene_type") or "").strip()
+    # Issue #5485：场景类型只认显式类型来源（scene_type='org' 及下方模板标识），
+    # 与 pipeline_config.scene_is_org_scoped 口径一致：大小写/首尾空白不敏感。
+    # 场景行上的 org_id 是 backfill_org_id_by_repo 写入的归属标记，不参与类型判定。
+    is_org_scene = scene_type.lower() == "org"
+    scene_source = "scene_type" if is_org_scene else ""
     if scene_org_id and not is_org_scene:
-        # 场景行上的 org_id 并不等于「组织场景」：建场景时会写入创建者归属组织，
-        # 个人组织（organization.is_personal=1）的 org_id 只是归属标记。把它当成
-        # 组织场景，会让「普通仓库 + 个人流水线」被判成「组织仓库/组织场景必须成对」
-        # 而直接 400（grape-dev/grape 下 10 条个人流水线全线建单失败）。
+        # 场景行上的 org_id 只是「归属组织」标记，不等于场景类型：仓库加入组织后，
+        # 其下所有场景（含用户自建的 scene_type='standard' 通用开发场景）都会被
+        # backfill_org_id_by_repo 回填 org_id。若仅凭 org_id 判成组织场景，
+        # 组织仓库 + 普通通用场景（以及普通关联仓库 + 普通场景）都会被组织入口
+        # 规则误伤。这里只把「该组织配置的入口场景」当作组织场景兜底
+        # （兼容 scene_type 尚未迁移成 'org' 的存量入口场景）；其余一律按标准场景处理。
         scene_org = get_org(scene_org_id) or {}
-        if not scene_org.get("is_personal"):
+        if (not scene_org.get("is_personal")
+                and str(scene_org.get("org_scene_id") or "") == str(scene_id)):
             is_org_scene = True
     # Issue #2118 复审：普通仓库引用组织模板（官方 market scope='org' / file
     # scene_type='org' / 其它仓库的 org 场景行）时，本仓库场景表查不到 org 属性，
@@ -145,6 +153,7 @@ def validate_org_scene_entry(repo_key: str, scene_id: str, context_org_id: str) 
             from src.api.pipeline_config import scene_is_org_scoped
             if scene_is_org_scoped(scene_id):
                 is_org_scene = True
+                scene_source = "template"
         except Exception as exc:
             log.warning(
                 "validate_org_scene_entry: org-scope probe failed scene_id=%s repo=%s error=%s",
@@ -158,10 +167,23 @@ def validate_org_scene_entry(repo_key: str, scene_id: str, context_org_id: str) 
     # 组织模板必须拒绝）。「组织仓库 + 普通场景」放行——组织级同样支持通用开发，
     # 不能因为仓库是组织仓库就把普通场景建单一律 400。
     if is_org_scene and not is_org_repo:
+        # Issue #5485：报错给出仓库/场景类型当前值、有效判定来源与可执行指引，
+        # 避免「普通仓库 + 组织模板」场景被误导去「换用组织场景」（方向相反）。
+        # 仅输出布尔/类型值与来源标签，不泄露内部组织 id。
+        source_desc = "（模板来源）" if scene_source == "template" else ""
         raise HTTPException(status_code=400, detail={
             "code": 400,
             "error_code": "INVALID_ORG_CONTEXT",
-            "message": "组织需求必须同时使用组织仓库与组织场景",
+            "message": (
+                "仓库/场景类型不匹配：is_org_repo={}，scene_type={}，"
+                "is_org_scene={}{}。当前场景是组织场景但仓库不是组织仓库；"
+                "请改用组织仓库，或换用普通（非组织）场景后重试。"
+            ).format(
+                int(is_org_repo),
+                scene_type or "未设置",
+                int(is_org_scene),
+                source_desc,
+            ),
         })
     if not is_org_scene:
         return {"is_org": False}

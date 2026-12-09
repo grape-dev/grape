@@ -106,15 +106,19 @@ def _ensure_test_db():
 
 
 @pytest.fixture(scope="session", autouse=True)
-def _ensure_help_page_generated():
-    """测试前先把 help/ markdown 渲染为 src/api/frontend/shell/help.html。
+def _ensure_help_page_generated(tmp_path_factory):
+    """把 help/ markdown 渲染到临时目录，测试期绝不写回受控的 help.html。
 
-    help.html 已是生成物（.gitignore）；全新检查/克隆环境未启动服务时文件可能缺失，
-    测试前调用生成器保证 test_help_directory.py 等对 help.html 的断言有确定输入。
+    src/api/frontend/shell/help.html 是随仓库分发的生成物（已入仓、部署即用），
+    test_help_directory.py / test_help_page_generation.py 直接读入仓文件作为确定输入。
+    旧实现在测试前把渲染结果覆写回受控路径 —— 一旦 help/ 源与入仓产物有差异（或
+    运行环境不同），就会把 coding/qa worktree 弄脏（`git status` 出现 M，Issue #5179）。
+    这里改为生成到临时目录，仅验证生成器可运行，受控文件保持不变。
     """
     from src.kernel.help_page_gen import generate as _gen_help_page
 
-    _gen_help_page()
+    _tmp_out = tmp_path_factory.mktemp("help_page") / "help.html"
+    _gen_help_page(out_path=_tmp_out)
     yield
 
 

@@ -1,5 +1,8 @@
 # 任务交接校验（handoff guard）：自报完成时提示 + 巡检兜底告警
 
+> 存档说明：本文引用的 `test_issue_5484_handoff_autocompensate.py` 已由 PR #3304 删除，仅作历史记录。
+
+
 ## 要解决的问题
 
 agent 自报「任务完成」后，本该走三条出口之一把活交出去：

@@ -59,6 +59,14 @@ def setup_module():
     if not _uid:
         _uid = grape_account_db.get_grape_account_by_username("i3891_user")
     _cleanup()
+    # Issue #5413：detail 入口新增未托管前置校验；本用例验证的是「已托管仓」的
+    # 存在性解析语义，故先把仓库登记为已托管。
+    with db_lock:
+        db.cursor().execute(
+            "INSERT OR REPLACE INTO managed_repos "
+            "(repo_key, repo_owner, repo_name, full_name) VALUES (?,?,?,?)",
+            (REPO_KEY, OWNER, REPO, f"{OWNER}/{REPO}"))
+        db.commit()
 
 
 def teardown_module():
@@ -67,7 +75,9 @@ def teardown_module():
         from src.domains.mgmt.auth import grape_account_db
         grape_account_db.soft_delete_account(_uid["id"])
     with db_lock:
-        db.cursor().execute("DELETE FROM grape_accounts WHERE username='i3891_user'")
+        c = db.cursor()
+        c.execute("DELETE FROM grape_accounts WHERE username='i3891_user'")
+        c.execute("DELETE FROM managed_repos WHERE repo_key=?", (REPO_KEY,))
         db.commit()
 
 

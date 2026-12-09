@@ -1,8 +1,10 @@
 """Event Store — 事件记录与查询（shared events table）"""
 import json, re, threading, asyncio, random, time, contextlib, os
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext as _nullcontext, contextmanager as _contextmanager
 from datetime import datetime
 from src.kernel.owner_db import db_pair
+from src.kernel.db_registry import db_lock_held
 
 db, db_lock = db_pair("runtime")
 from src.kernel.lock_instrument import task_lock, lock_owner, event_lock
@@ -366,6 +368,333 @@ def append_queued_a2a_event(repo_key: str, *, issue_id: str, agent_type: str,
             return 0
 
 
+# ====== Issue #5418：A2A 目标引擎不可达时的持久排队 ======
+A2A_QUEUE_REASON_ENGINE_UNREACHABLE = "engine_unreachable"
+# 数值口径（架构守护 B2 占位法，policy bound 非实测最终值）：
+#   A2A_QUEUE_TTL_DEFAULT_SECONDS=86400 <undecided: 需要目标引擎最长不可达窗口
+#     （多实例滚动升级/故障恢复时长分布 p99）实测——TTL 过短丢排队事件，过长积压>
+#   A2A_QUEUE_RETRY_BACKOFF_DEFAULT_SECONDS=30 <undecided: 需要目标引擎恢复时长
+#     分布（p95）实测来收敛续投退避>
+# 已有 env override（GRAPE_A2A_QUEUE_*），测量到位后收敛最终值
+# （见 docs/issue-5418/pending-values.md）。
+A2A_QUEUE_TTL_DEFAULT_SECONDS = 86400
+A2A_QUEUE_RETRY_BACKOFF_DEFAULT_SECONDS = 30
+
+
+def a2a_queue_ttl_seconds() -> int:
+    """Issue #5418：队列事件 TTL（秒，env 可调，默认 24h）。"""
+    try:
+        return max(60, int(_env_int("GRAPE_A2A_QUEUE_TTL_SECONDS",
+                                    A2A_QUEUE_TTL_DEFAULT_SECONDS)))
+    except Exception:
+        return A2A_QUEUE_TTL_DEFAULT_SECONDS
+
+
+def a2a_queue_retry_backoff_seconds() -> int:
+    """Issue #5418：目标仍不可达时的续投退避（秒，env 可调，默认 30s）。"""
+    try:
+        return max(1, int(_env_int("GRAPE_A2A_QUEUE_RETRY_BACKOFF_SECONDS",
+                                   A2A_QUEUE_RETRY_BACKOFF_DEFAULT_SECONDS)))
+    except Exception:
+        return A2A_QUEUE_RETRY_BACKOFF_DEFAULT_SECONDS
+
+
+def _a2a_queue_iso_after(seconds: int) -> str:
+    from datetime import datetime, timedelta, timezone as _tz
+    return (datetime.now(_tz.utc) + timedelta(seconds=max(0, int(seconds or 0)))).isoformat()
+
+
+def _a2a_queue_parse_iso(value) -> datetime | None:
+    from datetime import datetime, timezone as _tz
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except Exception:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=_tz.utc)
+    return dt
+
+
+def a2a_queue_is_expired(qinfo: dict) -> bool:
+    """队列事件是否已超过 TTL（无 expires_at 视为未过期，兼容历史行）。"""
+    from datetime import datetime, timezone as _tz
+    if not isinstance(qinfo, dict):
+        return False
+    exp = _a2a_queue_parse_iso(qinfo.get("expires_at"))
+    return bool(exp and exp <= datetime.now(_tz.utc))
+
+
+def a2a_queue_retry_due(qinfo: dict) -> bool:
+    """续投退避是否已到点；无 next_attempt_at 视为立即可投。"""
+    from datetime import datetime, timezone as _tz
+    if not isinstance(qinfo, dict):
+        return True
+    due = _a2a_queue_parse_iso(qinfo.get("next_attempt_at"))
+    return due is None or due <= datetime.now(_tz.utc)
+
+
+def _a2a_queue_history(qinfo: dict, state: str, at: str, reason: str = "") -> list:
+    history = qinfo.get("history")
+    history = list(history) if isinstance(history, list) else []
+    entry = {"state": state, "at": at}
+    if reason:
+        entry["reason"] = str(reason)[:200]
+    history.append(entry)
+    return history[-20:]
+
+
+def requeue_a2a_event_engine_unreachable(
+        seq: int, *, reason: str = A2A_QUEUE_REASON_ENGINE_UNREACHABLE,
+        dispatch_evt: dict | None = None, dedup_key: str = "",
+        ttl_seconds: int | None = None, runtime_id: int = 0,
+        backend: str = "", skill_name: str = "", skill_id: int = 0,
+        skill_path: str = "") -> dict:
+    """Issue #5418：queue=true 且目标引擎不可达时，把已建事件原地转回持久 queued。
+
+    复用同一事件 seq（不新建失败/排队双行），调用方响应与巡检看到的是同一对象：
+    - 状态 running/dispatched → queued，清空终态/启动时间；
+    - payload._a2a_queue 写入 dedup_key / TTL / 退避时点 / 状态流转历史；
+    - dispatch 段保留重投所需 evt/技能/runtime 信息。
+
+    仅允许非终态事件转换；事件不存在或已终态返回空 dict（由调用方回退失败语义）。
+    """
+    seq = int(seq or 0)
+    if seq <= 0:
+        return {}
+    ttl = a2a_queue_ttl_seconds() if ttl_seconds is None else max(60, int(ttl_seconds))
+    from datetime import datetime, timezone as _tz
+    now = datetime.now(_tz.utc)
+    now_iso = now.isoformat()
+    with db_lock:
+        c = db.cursor()
+        try:
+            row = c.execute(
+                "SELECT repo_key, issue_id, agent_type, payload, status, idempotency_key "
+                "FROM events WHERE seq=?", (seq,)).fetchone()
+            if not row or str(row[4] or "") not in ("running", "dispatched"):
+                return {}
+            _repo_key, _issue_id, _agent_type, _raw, _status, _ik = row
+            try:
+                payload = json.loads(_raw or "{}")
+            except Exception:
+                payload = {}
+            if not isinstance(payload, dict):
+                payload = {}
+            qinfo = payload.get("_a2a_queue")
+            if not isinstance(qinfo, dict):
+                qinfo = {}
+            expires_at = qinfo.get("expires_at") or _a2a_queue_iso_after(ttl)
+            if not dedup_key:
+                dedup_key = (qinfo.get("dedup_key") or qinfo.get("context_key")
+                             or a2a_event_context_key(_ik or "", _raw or ""))
+            _dedup_key = dedup_key
+            qinfo.update({
+                "queue_kind": A2A_QUEUE_REASON_ENGINE_UNREACHABLE,
+                "state": "queued",
+                "reason": reason,
+                "dedup_key": _dedup_key,
+                "ttl_seconds": ttl,
+                "expires_at": expires_at,
+                "enqueued_at": qinfo.get("enqueued_at") or now_iso,
+                "next_attempt_at": now_iso,
+                "attempts": int(qinfo.get("attempts") or 0),
+                "history": _a2a_queue_history(qinfo, "queued", now_iso, reason),
+            })
+            dispatch_info = qinfo.get("dispatch")
+            if not isinstance(dispatch_info, dict):
+                dispatch_info = {}
+            dispatch_info.update({
+                "runtime_id": int(runtime_id or dispatch_info.get("runtime_id") or 0),
+                "backend": backend or dispatch_info.get("backend") or "",
+                "skill_name": skill_name or dispatch_info.get("skill_name") or "",
+                "skill_id": skill_id or dispatch_info.get("skill_id") or 0,
+                "skill_path": skill_path or dispatch_info.get("skill_path") or "",
+            })
+            if isinstance(dispatch_evt, dict):
+                dispatch_info["evt"] = dispatch_evt
+            qinfo["dispatch"] = dispatch_info
+            payload["_a2a_queue"] = qinfo
+            result = f"[a2a_queued] {reason}"[:500]
+            c.execute(
+                "UPDATE events SET status='queued', payload=?, result=?, "
+                "started_at='', completed_at='', exit_code=NULL "
+                "WHERE seq=? AND status IN ('running','dispatched')",
+                (json.dumps(payload, ensure_ascii=False), result, seq))
+            ok = c.rowcount == 1
+            if ok:
+                db.commit()
+            else:
+                db.rollback()
+                return {}
+            log.info(f"A2A #5418: event requeued for engine_unreachable seq={seq} "
+                     f"repo={_repo_key} agent={_agent_type} expires_at={expires_at}")
+        except Exception as e:
+            log.warning(f"A2A #5418: requeue event failed seq={seq}: {e}")
+            try:
+                db.rollback()
+            except Exception:
+                pass
+            return {}
+    # 保留/重占活跃守卫：queued 期间仍应阻止同 issue+agent 并发直派（补派时 allow_seq 放行）。
+    try:
+        from src.domains.runtime.event_store import claim_event_guard, update_event_guard_seq
+        claim_event_guard(_repo_key, _issue_id or "#0", _agent_type)
+        update_event_guard_seq(_repo_key, _issue_id or "#0", _agent_type, seq)
+    except Exception as e:
+        log.debug(f"A2A #5418: re-claim guard failed seq={seq}: {e}")
+    return {"queued": True, "queue_seq": seq, "seq": seq,
+            "reason": reason, "expires_at": expires_at,
+            "dedup_key": _dedup_key, "ttl_seconds": ttl}
+
+
+def mark_a2a_queue_delivered(seq: int) -> bool:
+    """Issue #5418：队列补派成功后记录 queued → delivered 流转（payload 维度）。"""
+    seq = int(seq or 0)
+    if seq <= 0:
+        return False
+    from datetime import datetime, timezone as _tz
+    now_iso = datetime.now(_tz.utc).isoformat()
+    with db_lock:
+        c = db.cursor()
+        try:
+            row = c.execute("SELECT payload FROM events WHERE seq=?", (seq,)).fetchone()
+            if not row:
+                return False
+            try:
+                payload = json.loads(row[0] or "{}")
+            except Exception:
+                payload = {}
+            if not isinstance(payload, dict):
+                payload = {}
+            qinfo = payload.get("_a2a_queue")
+            if not isinstance(qinfo, dict):
+                qinfo = {}
+            qinfo.update({
+                "state": "delivered",
+                "delivered_at": now_iso,
+                "last_error": "",
+                "history": _a2a_queue_history(qinfo, "delivered", now_iso),
+            })
+            payload["_a2a_queue"] = qinfo
+            c.execute("UPDATE events SET payload=? WHERE seq=?",
+                      (json.dumps(payload, ensure_ascii=False), seq))
+            db.commit()
+            log.info(f"A2A #5418: queued event delivered seq={seq}")
+            return True
+        except Exception as e:
+            log.warning(f"A2A #5418: mark delivered failed seq={seq}: {e}")
+            try:
+                db.rollback()
+            except Exception:
+                pass
+            return False
+
+
+def mark_a2a_queue_retry(seq: int, *, reason: str = "",
+                         backoff_seconds: int | None = None) -> dict:
+    """Issue #5418：续投失败仍不可达时回 queued，累加 attempts 并写退避时点。
+
+    返回更新后的 qinfo（含 expired 标记）；事件不存在/已非 running 返回空 dict。
+    超过 TTL 时调用方应改走终态失败（本函数不再把事件回 queued）。
+    """
+    seq = int(seq or 0)
+    if seq <= 0:
+        return {}
+    backoff = (a2a_queue_retry_backoff_seconds() if backoff_seconds is None
+               else max(1, int(backoff_seconds)))
+    from datetime import datetime, timezone as _tz
+    now_iso = datetime.now(_tz.utc).isoformat()
+    with db_lock:
+        c = db.cursor()
+        try:
+            row = c.execute("SELECT payload, status FROM events WHERE seq=?", (seq,)).fetchone()
+            if not row or str(row[1] or "") != "running":
+                return {}
+            try:
+                payload = json.loads(row[0] or "{}")
+            except Exception:
+                payload = {}
+            if not isinstance(payload, dict):
+                payload = {}
+            qinfo = payload.get("_a2a_queue")
+            if not isinstance(qinfo, dict):
+                qinfo = {}
+            if a2a_queue_is_expired(qinfo):
+                return {"expired": True, **qinfo}
+            qinfo.update({
+                "state": "queued",
+                "attempts": int(qinfo.get("attempts") or 0) + 1,
+                "last_error": str(reason or "")[:200],
+                "next_attempt_at": _a2a_queue_iso_after(backoff),
+                "history": _a2a_queue_history(qinfo, "queued", now_iso,
+                                              f"retry: {str(reason or '')[:160]}"),
+            })
+            payload["_a2a_queue"] = qinfo
+            c.execute(
+                "UPDATE events SET status='queued', payload=?, result=?, "
+                "started_at='', completed_at='', exit_code=NULL "
+                "WHERE seq=? AND status='running'",
+                (json.dumps(payload, ensure_ascii=False),
+                 f"[a2a_queue_retry] {str(reason or '')[:200]}", seq))
+            if c.rowcount != 1:
+                db.rollback()
+                return {}
+            db.commit()
+            return qinfo
+        except Exception as e:
+            log.warning(f"A2A #5418: mark retry failed seq={seq}: {e}")
+            try:
+                db.rollback()
+            except Exception:
+                pass
+            return {}
+
+
+def mark_a2a_queue_expired(seq: int, reason: str = "") -> bool:
+    """Issue #5418：给 TTL 过期事件写 expired 状态流转留痕（终态由 _fail_event 写）。"""
+    seq = int(seq or 0)
+    if seq <= 0:
+        return False
+    from datetime import datetime, timezone as _tz
+    now_iso = datetime.now(_tz.utc).isoformat()
+    with db_lock:
+        c = db.cursor()
+        try:
+            row = c.execute("SELECT payload FROM events WHERE seq=?", (seq,)).fetchone()
+            if not row:
+                return False
+            try:
+                payload = json.loads(row[0] or "{}")
+            except Exception:
+                payload = {}
+            if not isinstance(payload, dict):
+                payload = {}
+            qinfo = payload.get("_a2a_queue")
+            if not isinstance(qinfo, dict):
+                qinfo = {}
+            qinfo.update({
+                "state": "expired",
+                "expired_at": now_iso,
+                "last_error": str(reason or "")[:200],
+                "history": _a2a_queue_history(qinfo, "expired", now_iso, reason),
+            })
+            payload["_a2a_queue"] = qinfo
+            c.execute("UPDATE events SET payload=? WHERE seq=?",
+                      (json.dumps(payload, ensure_ascii=False), seq))
+            db.commit()
+            return True
+        except Exception as e:
+            log.warning(f"A2A #5418: mark expired failed seq={seq}: {e}")
+            try:
+                db.rollback()
+            except Exception:
+                pass
+            return False
+
+
 def find_event_by_idempotency_key(repo_key: str, idempotency_key: str) -> dict | None:
     """Issue #544 L2：按 (repo_key, idempotency_key) 查已有 A2A 事件（核对/去重共用）。"""
     if not repo_key or not idempotency_key:
@@ -388,6 +717,45 @@ def find_event_by_idempotency_key(repo_key: str, idempotency_key: str) -> dict |
     except Exception as e:
         log.warning(f"find_event_by_idempotency_key failed: {e}")
         return None
+
+
+#: 不计入「已被受理」的证据事件状态（失败/跳过/取消/超时/阻塞均不代表交办成功）。
+#: 从 kernel 单一终态词表 ``TERMINAL_TASK_STATUSES`` 派生，再补齐 events 域专用别名：
+#: - ``timeout``：``events.status`` 的超时终态（见本模块 ``append_event`` 的终态集，
+#:   ``timeout_failed`` 仅是 ``agent_tasks`` 词表，不是 events.status 枚举值）；
+#: - ``skipped``：事件级跳过（与 ``_GUARD_TERMINAL_EVENT_STATUSES`` 对齐）。
+#: 这样 ``events``/``agent_tasks`` 两套词表的终态不再各维护一份、漏掉 ``timeout``。
+_A2A_REJECTED_EVENT_STATUSES = tuple(sorted(
+    (set(TERMINAL_TASK_STATUSES) - {"completed"}) | {"timeout", "skipped"}))
+
+
+def find_accepted_a2a_repo_key(repo_keys) -> str:
+    """在候选键里找出已有**被受理** a2a 事件的 repo_key（Issue #5193）。
+
+    用途：``a2a status`` 与 ``a2a handoff`` 共用同一托管判定——handoff 已受理
+    的仓库（事件以某个候选键落库）即使尚未落 ``managed_repos`` 行，也应视为
+    已知目标，不得在查询侧再报 ``A2A_TARGET_NOT_MANAGED``。失败/跳过/取消类
+    事件不算证据（交办并未成功），无命中返回空串。
+    """
+    keys = [str(k) for k in (repo_keys or []) if str(k)]
+    if not keys:
+        return ""
+    ph = ",".join(["?"] * len(keys))
+    rejected = ",".join(["?"] * len(_A2A_REJECTED_EVENT_STATUSES))
+    try:
+        with db_lock:
+            c = db.cursor()
+            c.execute(
+                "SELECT repo_key FROM events WHERE event_type='a2a_event' "
+                f"AND repo_key IN ({ph}) "
+                f"AND (status IS NULL OR status NOT IN ({rejected})) "
+                "ORDER BY seq DESC LIMIT 1",
+                tuple(keys) + tuple(_A2A_REJECTED_EVENT_STATUSES))
+            row = c.fetchone()
+        return str(row[0]) if row and row[0] else ""
+    except Exception as e:
+        log.warning(f"find_accepted_a2a_repo_key failed: {e}")
+        return ""
 
 
 def find_recent_same_event(repo_key: str, issue_id: str, agent_type: str,
@@ -953,7 +1321,8 @@ def _utc_now_str(offset_seconds: int = 0) -> str:
 def append_terminal_suppressed_event(repo_key: str, *, event_type: str, title: str,
                                      issue_id: str, source: str, actor: str, summary: str,
                                      payload: dict, scene_id: str = "",
-                                     entity_type: str = "", comment_id: str = "") -> int:
+                                     entity_type: str = "", comment_id: str = "",
+                                     reason: str = "terminal_delivery_suppressed") -> int:
     """Issue #4170：交付终态后 ``issue_comment`` 的「仅记录、不派发」落库。
 
     终态（承载 PR merged + Issue 仓库态 closed）后的新评论不再派发下游 Agent，
@@ -961,12 +1330,16 @@ def append_terminal_suppressed_event(repo_key: str, *, event_type: str, title: s
     保留审计轨迹，事件列表/详情可查；同时补 event_skipped 审计。
     保留评论 id 幂等键，重复投递不落重复行。
 
+    Issue #5304：``reason`` 可覆盖（cancelled/failed 终态单的用户追补消息用
+    ``issue_terminal_pending``），resume 时据此按 seq 去重补投。
+
     返回 seq：>0 新写入；<0 幂等命中已存在（abs 为已存在 seq）；0 写入失败。
     """
     _payload = dict(payload or {})
+    _reason = reason or "terminal_delivery_suppressed"
     _payload["_terminal_suppressed"] = {
         "suppressed": True,
-        "reason": "terminal_delivery_suppressed",
+        "reason": _reason,
         "comment_id": str(comment_id or ""),
         "issue_id": str(issue_id or ""),
     }
@@ -974,12 +1347,12 @@ def append_terminal_suppressed_event(repo_key: str, *, event_type: str, title: s
     _seq = append_event(
         repo_key, event_type, title=title, issue_id=issue_id, agent_type="",
         source=source, actor=actor, summary=_summary, payload=_payload,
-        status="skipped", result="terminal_delivery_suppressed",
+        status="skipped", result=_reason,
         scene_id=scene_id, entity_type=entity_type,
         idempotency_key=(f"comment:{comment_id}" if comment_id else ""))
     if _seq > 0:
         append_skipped_event(
-            repo_key, event_type, "terminal_delivery_suppressed",
+            repo_key, event_type, _reason,
             detail=(f"comment_id={comment_id or '?'} issue={issue_id or '?'}"),
             issue_id=issue_id or "")
     elif _seq == 0:
@@ -988,7 +1361,7 @@ def append_terminal_suppressed_event(repo_key: str, *, event_type: str, title: s
                     f"fallback to event_skipped (repo={repo_key}, issue={issue_id}, "
                     f"comment={comment_id or '?'})")
         append_skipped_event(
-            repo_key, event_type, "terminal_delivery_suppressed",
+            repo_key, event_type, _reason,
             detail=(f"events_insert_failed comment_id={comment_id or '?'} "
                     f"issue={issue_id or '?'}"),
             issue_id=issue_id or "")
@@ -1058,6 +1431,9 @@ def merge_event_payload(seq: int, extra: dict) -> bool:
 # 首个事件照常派发，后到事件落 status='skipped' 留痕（summary 带源评论
 # id / 原事件 seq），并写 event_skipped(duplicate_comment_content)。
 COMMENT_DEDUP_DEFAULT_WINDOW_SECONDS = 1.0
+# 注：与 failure_phrasing._env_int / review_materials._clip_env_int 为同口径三副本
+# （本处多一层显式告警）；仓库约定为每文件本地小 helper，跨文件抽公共件收益小，
+# 故不复用、保持本地。
 def _env_int(name: str, default: int) -> int:
     """可选整数环境变量：缺省/非法返回默认值并显式告警（不静默吞）。"""
     raw = (os.environ.get(name) or "").strip()
@@ -1871,6 +2247,21 @@ def mark_issue_failed_after_event(repo_key: str, issue_id: str, seq: int) -> Non
         log.warning(f"Pipeline issue failed writeback failed seq={seq}: {e}")
 
 
+def resume_issue_after_completed_event(repo_key: str, issue_id: str, seq: int,
+                                       agent_type: str = "") -> None:
+    """把停在 failed 的需求恢复为 processing。
+
+    与 :func:`mark_issue_failed_after_event` 对称：节点失败把需求置为 failed，
+    该节点随后完成必须把状态拉回，否则卡片停在失败态而流水线已经推进。
+    判据（该节点最新流水线事件）与状态翻转由
+    :func:`resume_issue_from_failed_on_latest_event` 在同一条 UPDATE 内完成；
+    该函数自吞异常并记日志，已完成终态不受影响。
+    """
+    from src.domains.runtime.issues_center import (
+        resume_issue_from_failed_on_latest_event)
+    resume_issue_from_failed_on_latest_event(repo_key, issue_id, seq, agent_type)
+
+
 # 向后兼容旧私有名（历史测试/代码引用）。
 _mark_issue_failed_after_event = mark_issue_failed_after_event
 
@@ -1881,10 +2272,20 @@ def _notify_pipeline_failure(repo_key: str, issue_id: str, agent_type: str, seq:
     去重按「需求+节点」并绑定节点状态周期：同一节点上一终态仍为 failed 时
     视为同一失败周期，不重复通知；节点恢复（completed/cancelled）后再次失败会重新通知。
     通知失败只记日志，绝不影响终态写入与流水线主流程。
+    Issue #5206：携带事件 result 作为失败原因，skill_mismatch 族额外附修复指引。
     """
     try:
         from src.domains.runtime.pipeline_failure_notify import notify_node_failure
-        notify_node_failure(repo_key, issue_id, agent_type, seq)
+        _reason = ""
+        try:
+            with db_lock:
+                c = db.cursor()
+                c.execute("SELECT result FROM events WHERE seq=?", (int(seq or 0),))
+                _row = c.fetchone()
+            _reason = (_row[0] or "") if _row else ""
+        except Exception as _re:
+            log.debug(f"Pipeline failure notify reason read failed seq={seq}: {_re}")
+        notify_node_failure(repo_key, issue_id, agent_type, seq, reason=_reason)
     except Exception as e:
         log.warning(f"Pipeline failure notify failed seq={seq}: {e}")
 
@@ -2011,13 +2412,42 @@ def update_event_status(seq: int, status: str, result: str = "", exit_code: int 
 
 
 
+#: Issue #5434：持锁调用方触发的 drain 卸载到独立单线程执行器。
+#: 单线程保证 drain/派发串行（与 `_A2A_DRAIN_LOCK` 语义一致），且该线程不持有
+#: 调用方的 db_lock——等到锁释放后再补派，派发不再压在锁内。
+_DRAIN_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="a2a-drain")
+
+
+def _submit_deferred_drain(seq: int) -> None:
+    try:
+        _DRAIN_EXECUTOR.submit(_drain_deferred, seq)
+    except Exception as e:  # noqa: BLE001 - 卸载失败不能影响终态写入
+        log.warning(f"A2A queue drain deferred submit failed seq={seq}: {e}")
+
+
+def _drain_deferred(seq: int) -> None:
+    """在独立后台线程执行 drain（用于调用方持锁、不能内联派发的场景）。
+
+    Issue #5434 复审：原名 ``_drain_a2a_queue_after_terminal_no_lock`` 语义误导
+    （实际只是避免复用调用方线程/锁，并非「无锁」）；改为表达「延迟 drain」。
+    """
+    try:
+        from src.domains.runtime.pipeline.event_pipeline import drain_queued_a2a
+        drain_queued_a2a(seq)
+    except Exception as e:  # noqa: BLE001
+        log.warning(f"A2A queue drain deferred failed seq={seq}: {e}")
+
+
 def _drain_a2a_queue_after_terminal(seq: int) -> None:
     """Issue #1667：事件终态后触发 A2A 排队派发（失败不影响终态写入）。
 
     审查修复④（阻塞/递归）：
     - 有运行中的事件循环（FastAPI 异步路径）→ 卸载到线程池执行，终态写入不再
       被网络派发阻塞，也不在异步上下文里新建事件循环；
-    - 无事件循环（脚本/同步 worker/测试）→ 同步执行，保持确定性；
+    - 无事件循环（脚本/同步 worker/测试）：
+        * 调用方仍持 db_lock（Issue #5434 巡检判死路径）→ 卸载到独立后台线程，
+          等锁释放后再补派，绝不在持锁线程内联派发；
+        * 否则同步执行，保持确定性；
     - 派发本身带重入锁（event_pipeline._A2A_DRAIN_LOCK），由 _fail_event 触发的
       二次终态钩子在 drain 期间直接短路，不形成递归链。
     """
@@ -2029,6 +2459,8 @@ def _drain_a2a_queue_after_terminal(seq: int) -> None:
             _loop = None
         if _loop is not None:
             _loop.create_task(asyncio.to_thread(drain_queued_a2a, seq))
+        elif db_lock_held():
+            _submit_deferred_drain(seq)
         else:
             drain_queued_a2a(seq)
     except Exception as e:
@@ -2398,6 +2830,9 @@ def update_event_complete(seq: int, status: str, exit_code: int = None,
     if _terminal_written and status == "failed" and _repo_key:
         mark_issue_failed_after_event(_repo_key, _issue_id, seq)
         _notify_pipeline_failure(_repo_key, _issue_id, _agent_type, seq)
+    # 完成事件与 mark_issue_failed_after_event 对称：失败节点重跑成功后恢复需求状态。
+    if _terminal_written and status == "completed" and _repo_key and _issue_id:
+        resume_issue_after_completed_event(_repo_key, _issue_id, seq, _agent_type)
     # 事件进入终态 → 释放活跃守卫（允许同 (issue,agent) 开启新事件）
     if status in ("completed", "failed", "cancelled"):
         _release_guard_by_seq(seq)
@@ -3152,6 +3587,47 @@ def claim_comment_dispatch_guard(repo_key: str, agent_type: str, comment_id: str
                 "VALUES (?,?,?,?,?,?)",
                 (repo_key, agent_type, comment_id, int(event_seq or 0), "", _utc_now_str()))
             ok = c.rowcount == 1
+            if not ok:
+                # Issue #5480：failed/cancelled/timeout 允许立即重派。既有守卫在窗口内
+                # 一律拦截，会把「首派失败后的重投」当成重复派发丢弃。这里读取守卫绑定
+                # 事件的真实状态：失败/取消/超时态 → 原子回收守卫后重新抢占；
+                # 活跃/完成态（含尚未绑定 event_seq=0 的在途占位、事件暂不可见）仍判重复。
+                c.execute(
+                    "SELECT event_seq FROM grape_t_comment_dispatch_guard "
+                    "WHERE repo_key=? AND agent_type=? AND comment_id=? LIMIT 1",
+                    (repo_key, agent_type, comment_id))
+                _g = c.fetchone()
+                _bound_seq = int((_g[0] if _g else 0) or 0)
+                _retryable = False
+                if _bound_seq > 0:
+                    c.execute("SELECT status FROM events WHERE seq=? LIMIT 1",
+                              (_bound_seq,))
+                    _er = c.fetchone()
+                    # 失败态口径与 fingerprint 台账
+                    # （a2a_dispatch_idempotency._claim_dispatch_fingerprint_impl）
+                    # 收敛：绑定事件「不存在」或显式 failed/cancelled/timeout →
+                    # 回收守卫并允许立即重派；活跃/完成态仍判重复。
+                    # 本守卫仅由 pipeline 以 event_seq=seq 调用（事件行已先落库），
+                    # 因此「绑定事件行不存在」不可能是并发在途/守卫先于事件写入，
+                    # 只能是旧事件已被清理/删除——若不回收，窗口内会吞掉合法重派。
+                    # event_seq=0 的在途占位（_bound_seq<=0）保持拦截。
+                    if _er is None:
+                        _retryable = True
+                    elif str(_er[0] or "").strip().lower() in (
+                            "failed", "cancelled", "canceled", "timeout"):
+                        _retryable = True
+                if _retryable:
+                    c.execute(
+                        "DELETE FROM grape_t_comment_dispatch_guard "
+                        "WHERE repo_key=? AND agent_type=? AND comment_id=? AND event_seq=?",
+                        (repo_key, agent_type, comment_id, _bound_seq))
+                    c.execute(
+                        "INSERT OR IGNORE INTO grape_t_comment_dispatch_guard "
+                        "(repo_key, agent_type, comment_id, event_seq, task_id, created_at) "
+                        "VALUES (?,?,?,?,?,?)",
+                        (repo_key, agent_type, comment_id, int(event_seq or 0), "",
+                         _utc_now_str()))
+                    ok = c.rowcount == 1
             db.commit()
         return ok
     except Exception as e:

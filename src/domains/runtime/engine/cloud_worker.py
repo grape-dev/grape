@@ -918,6 +918,25 @@ async def _get_task_env_with_retry(client, tid: str, _log):
     return task_env, attempts, diag_lines
 
 
+def _resolve_max_exec_seconds(policy: dict | None, task_timeout: int) -> int:
+    """Issue #5471：云沙箱内层硬上限 = 策略 total_budget（含续跑），不低于基础预算。
+
+    ``policy`` 为空（策略解析失败）或 total_budget 非法 → 回退基础 ``task_timeout``；
+    total_budget 小于基础预算时抬回基础预算，避免配置把长任务提前判死。
+    """
+    max_exec = int(task_timeout)
+    if policy:
+        raw_total = policy.get("total_budget")
+        if raw_total is not None:
+            try:
+                max_exec = int(round(float(raw_total)))
+            except (TypeError, ValueError):
+                max_exec = int(task_timeout)
+    if max_exec < int(task_timeout):
+        max_exec = int(task_timeout)
+    return max_exec
+
+
 async def _cloud_execute_task(client, task, engine_name: str = ""):
     """云沙箱任务执行：claim 拿到 task dict → 创建/复用沙箱 → dispatch_execution → 回报。
 
@@ -1549,10 +1568,14 @@ async def _cloud_execute_task(client, task, engine_name: str = ""):
             await _log("fail", f"get_backend failed: backend_name={backend_name} err={e}")
             return {"_error": f"unknown backend: {backend_name}"}
 
-        # M-3 修复：max_exec_seconds 用 task_timeout，不用 _dispatch_execution 的 600。
+        # M-3 修复：max_exec_seconds 不再用 _dispatch_execution 的 600。
         # Issue #5165：优先用档位策略解析值（与 watchdog/scheduler 同源），未解析时回退 env。
+        # Issue #5471（QA 复审 Required）：内层硬上限改用 total_budget——外层看门狗
+        # 已按进度感知续跑到总预算，内层若仍以基础 task_timeout 作 max_exec_seconds
+        # 会在基础预算处提前杀掉长 QA，导致云路径续跑失效；total_budget 与看门狗同源。
         _task_timeout = int(round(_policy["task_timeout"])) if _policy else int(
             os.environ.get("RUNTIME_TASK_TIMEOUT", "3600"))
+        _max_exec_seconds = _resolve_max_exec_seconds(_policy, _task_timeout)
 
         # 用量采集器（与 worker/direct 同口径）：backend 已确定才建——记录的 source
         # 就是引擎名（辅助调用带 :suffix），turn 用采集器单调轮次，服务端据此算稳定
@@ -1566,14 +1589,22 @@ async def _cloud_execute_task(client, task, engine_name: str = ""):
         _remember_engine_model(backend_name, task_env.get("_LLM_MODEL") or "")
 
         from src.domains.runtime.agents.executor import dispatch_execution_async
+        # Issue #5471：云沙箱流式事件同步登记外层看门狗进度（同 agent._execute_task 口径），
+        # 否则外层只有 checkpoint 文件兜底、读不到云路径实时进度，会在 silent_window
+        # 处把仍在产出的长 QA 误判静默超时。
+        from src.domains.runtime.engine.checkpoint import record_activity as _record_activity
         _text_buf = []  # text/reasoning 事件合并缓冲（ACP 流式输出会将一条消息拆成多个 chunk）
         _buf_type = None  # 当前缓冲的事件类型（text 或 reasoning）
         async for evt_type, data in dispatch_execution_async(
             _sandbox, backend, prompt, cwd, env,
             session_id=session_id,
             label=_engine_tag,
-            max_exec_seconds=_task_timeout,
+            max_exec_seconds=_max_exec_seconds,
         ):
+            try:
+                _record_activity(tid, phase=str(evt_type or ""))
+            except Exception:
+                pass
             # [沙箱迁移] 服务端取消 → 中断执行（finally 会 _sandbox.kill() 清理远端沙箱）
             if _task_cancelled.is_set():
                 _result = {"_error": "cancelled", "cancelled": True}

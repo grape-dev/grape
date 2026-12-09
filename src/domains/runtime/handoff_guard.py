@@ -37,9 +37,8 @@
 
 副作用边界：只在 `agent_tasks.errors` 里记 `HANDOFF_MISSING`/`HANDOFF_ALERTED`
 结构化条目并发一条通知——本模块不改任务终态、不改 issue 状态、不派发、不重跑；
-告警标记在**通知成功之后**才落库（失败可重试）。「完成时点自动补派下游」是独立动作，
-在 `handoff_autocompensate`（Issue #5484，默认开、可关），由两条完成路径在告警
-升级后调用。
+告警标记在**通知成功之后**才落库（失败可重试）。平台不代 agent 决定下一棒：
+缺交接只做「续跑一次，把交棒出口回灌会话」，不可续跑才升级告警，由人或 agent 自己推进。
 任何判定失败（场景解析不到、节点不在流水线、库读异常、ident 非流水线单号）
 一律 fail-open 返回 `not_required`——宁可漏提示，不可对正常单喊话。
 """
@@ -81,15 +80,11 @@ HANDOFF_MISSING_CODE = "HANDOFF_MISSING"
 HANDOFF_ALERTED_CODE = "HANDOFF_ALERTED"
 HANDOFF_RESUME_CODE = "HANDOFF_RESUME"
 HANDOFF_RESUME_SKIPPED_CODE = "HANDOFF_RESUME_SKIPPED"
-# Issue #6092：编排收尾自动交办结果（dispatched/idempotent/failed）留痕。
-HANDOFF_AUTO_CODE = "HANDOFF_AUTO"
 # transient_retry 裁剪窗口必须保活的交接条目码（errors 只留 5 槽，计数/标记
 # 被挤出 = 续跑闸门失效；_pin_codes 经此单一事实源取值）。
-# dev 合并（#6092）：并入 HANDOFF_AUTO——自动交办留痕与计数/续跑标记同受保活。
 HANDOFF_CARRY_CODES = frozenset({
     HANDOFF_MISSING_CODE, HANDOFF_ALERTED_CODE,
     HANDOFF_RESUME_CODE, HANDOFF_RESUME_SKIPPED_CODE,
-    HANDOFF_AUTO_CODE,
 })
 ESCALATE_AT = 2
 
@@ -104,11 +99,9 @@ RESUME_SKIP_REASONS = (
 
 # transient_retry 裁剪窗口必须保活的交接条目码（errors 只留 5 槽，计数/标记
 # 被挤出 = 续跑闸门失效；_pin_codes 经此单一事实源取值）。
-# dev 合并（#6092）：并入 HANDOFF_AUTO——自动交办留痕同受保活。
 HANDOFF_CARRY_CODES = frozenset({
     HANDOFF_MISSING_CODE, HANDOFF_ALERTED_CODE,
     HANDOFF_RESUME_CODE, HANDOFF_RESUME_SKIPPED_CODE,
-    HANDOFF_AUTO_CODE,
 })
 
 
@@ -201,6 +194,21 @@ def _obligation_of(node: dict) -> tuple[str, str]:
     if nxt in ("", "done"):
         return "", "node_terminal"
     return nxt, ""
+
+
+def _waits_for_dispatch(node: dict) -> bool:
+    """本节点是否必须等组织下派批次终态后再推进。
+
+    组织下派节点、org-dispatch-cli 技能、下一节点是组织聚合，或节点显式声明
+    ``wait_for_dispatch=true``。这类节点的推进权在批次终态钩子，不在 agent；
+    判成缺交接会误发告警并把正常聚合链续跑一遍。
+    `node` 由 `resolve_node` 一次解析给出，这里不再二次取流水线配置。
+    """
+    try:
+        from src.domains.mgmt.public import node_waits_for_dispatch as _impl
+        return _impl(node or {}, {})
+    except Exception:  # noqa: BLE001 - 解析失败按无豁免处理（保持既有判定）
+        return False
 
 
 def _handoff_event_exists(repo_key: str, ident: str, event_seq: int) -> bool:
@@ -411,6 +419,12 @@ def check_task_handoff(task: dict, *, event_seq: int | None = None) -> dict:
             return report
         report["target_agent"] = target_agent
 
+        # 组织下派 / 声明 wait_for_dispatch 的节点：下一棒由批次终态驱动，
+        # 不是 agent 该交的棒。判为无义务，避免流收尾被误判缺交接后告警。
+        if _waits_for_dispatch(node):
+            report["reason"] = "wait_for_dispatch"
+            return report
+
         if _handoff_event_exists(repo_key, ident, seq):
             report["status"] = STATUS_OK
             report["reason"] = "a2a_event"
@@ -603,8 +617,14 @@ def notify_missing_handoff(task: dict, report: dict) -> bool:
             return False
         node = str((report or {}).get("node") or (task or {}).get("agent_type") or "")
         target = str((report or {}).get("target_agent") or "")
+        try:
+            _att = int((report or {}).get("attempt") or 0)
+        except (TypeError, ValueError):
+            _att = 0
+        _lead = (f"该任务已连续 {_att} 次自报完成" if _att > 1
+                 else "该任务自报完成")
         text = (
-            f"该任务已连续 {ESCALATE_AT} 次自报完成，但既没交下一棒、也没挂待审核/待澄清，"
+            f"{_lead}，但既没交下一棒、也没挂待审核/待澄清，"
             f"平台不会自动推进，请人工处理。\n"
             f"仓库：{_repo_full(repo_key)} / Issue：#{ident} / 节点：{node}"
             f"{('（下一棒 ' + target + '）') if target else ''}"
@@ -843,21 +863,6 @@ def _store_resume_entry(task_id: str, entry: dict):
         c.execute("UPDATE agent_tasks SET errors=? WHERE id=?",
                   (json.dumps(final, ensure_ascii=False), task_id))
         db.commit()
-
-
-def record_auto_handoff(task_id: str, *, status: str, target_agent: str,
-                        seq: int = 0, reason: str = "") -> None:
-    """落编排收尾自动交办结果条目（Issue #6092 A 留痕，同类只保留最后一条）。"""
-    if not task_id:
-        return
-    _store_resume_entry(task_id, {
-        "error_code": HANDOFF_AUTO_CODE,
-        "status": str(status or ""),
-        "target_agent": str(target_agent or ""),
-        "seq": int(seq or 0),
-        "reason": str(reason or ""),
-        "at": _now_iso(),
-    })
 
 
 def _append_resume_marker(task: dict, source: str) -> None:

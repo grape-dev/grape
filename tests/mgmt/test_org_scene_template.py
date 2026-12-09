@@ -448,6 +448,43 @@ def test_ordinary_repo_scene_entry_is_unchanged():
     ) == {"is_org": False}
 
 
+def test_team_org_plain_scene_entry_survives_org_id_backfill():
+    """Issue #5485: ownership backfill must not turn a plain scene into an org scene."""
+    from src.api.org_context import validate_org_scene_entry
+    from src.api.pipeline_config import invalidate_scene_cache
+    from src.domains.mgmt import public as mgmt_public
+
+    org_id = _seed_org_scene()
+    _seed_managed_repo(NORMAL_REPO_KEY, org_id=org_id)
+    _seed_standard_scene(NORMAL_REPO_KEY)
+
+    # Simulate backfill_org_id_by_repo writing the team-org ownership onto the row.
+    stats = mgmt_public.backfill_org_id_by_repo({NORMAL_REPO_KEY: str(org_id)})
+    assert stats["devops_pipeline_scene"] >= 1
+    invalidate_scene_cache(NORMAL_SCENE_ID, NORMAL_REPO_KEY)
+
+    with db_lock:
+        c = db.cursor()
+        scene_type, scene_org_id = c.execute(
+            "SELECT scene_type, org_id FROM devops_pipeline_scene "
+            "WHERE scene_id=? AND repo_key=?",
+            (NORMAL_SCENE_ID, NORMAL_REPO_KEY),
+        ).fetchone()
+    assert scene_type == "standard"
+    assert str(scene_org_id) == str(org_id)
+
+    assert validate_org_scene_entry(
+        NORMAL_REPO_KEY, NORMAL_SCENE_ID, context_org_id=org_id
+    ) == {"is_org": False}
+
+    # Re-running the idempotent backfill keeps the same result (no type drift).
+    mgmt_public.backfill_org_id_by_repo({NORMAL_REPO_KEY: str(org_id)})
+    invalidate_scene_cache(NORMAL_SCENE_ID, NORMAL_REPO_KEY)
+    assert validate_org_scene_entry(
+        NORMAL_REPO_KEY, NORMAL_SCENE_ID, context_org_id=org_id
+    ) == {"is_org": False}
+
+
 def test_org_scene_metadata_lookup_failure_is_fail_closed(monkeypatch, caplog):
     from fastapi import HTTPException
 
@@ -707,9 +744,9 @@ def test_scene_is_org_scoped_detects_file_and_market_templates():
 def test_user_created_scene_in_org_repo_runs_normally():
     """组织仓库里用户自建的场景按普通场景跑，不受组织入口/预检影响。
 
-    落库口径与 POST /scenes 一致：`create_custom_scene(scene_type='standard')`
-    且不写 `devops_pipeline_scene.org_id`。因此它不是组织场景（scene_type/模板
-    两条判定都不命中），入口放行、预检与普通仓库同口径。
+    落库口径与 POST /scenes 一致：`create_custom_scene(scene_type='standard')`；
+    仓库加入组织后该行 org_id 会被 backfill_org_id_by_repo 回填（本用例显式模拟），
+    但 org_id 只是归属标记、不等于组织场景。因此入口必须放行、预检与普通仓库同口径。
     """
     from src.api.org_context import validate_org_scene_entry
     from src.api.pipeline_config import create_custom_scene, invalidate_scene_cache
@@ -734,6 +771,14 @@ def test_user_created_scene_in_org_repo_runs_normally():
         repo_key=ORG_REPO_KEY, nodes=nodes, created_by=USERNAME,
         scene_type="standard",
     )
+    # 模拟仓库入组织后的 org_id 回填：归属组织 ≠ 组织场景，仍须按普通场景放行
+    with db_lock:
+        c = db.cursor()
+        c.execute(
+            "UPDATE devops_pipeline_scene SET org_id=? "
+            "WHERE scene_id=? AND repo_key=?",
+            (org_id, scene_id, ORG_REPO_KEY))
+        db.commit()
     invalidate_scene_cache(scene_id, ORG_REPO_KEY)
 
     # 入口：组织仓库 + 用户普通场景 → 放行（不按组织场景要求配 org_repo_key/org_scene_id）

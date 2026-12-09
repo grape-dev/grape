@@ -538,6 +538,70 @@ GitLab `/merge_requests/{iid}/changes` 的 `changes[]` 均在服务端收敛/解
 
 ---
 
+## 10. 复盘素材聚合（Issue #5416）
+
+### POST /api/git-repo/{owner}/{repo}/review-materials
+> scope（x-token-scope）：**session_only**（仅 `tk_` 会话 token；API Key / JWT → 403）
+> CLI：`grape git-repo review-materials --owner {owner} --repo {repo} --json @file`（operation_id=`gitrepo_review_materials`）。
+
+一次取齐复盘四类素材（Issue / PR / 事件 / 技能）。链路含 `pr_number` 时追加 PR 评论
+与事件 detail（`payload` / `result` / `agent_logs`）；不含 PR 时只取 Issue + 技能，
+行为与既有 intake 一致。任一类别缺失都会在 `missing` 与 `report_markdown` 中显式提示
+（缺哪类、影响哪段结论），不静默跳过。
+
+**入参（JSON body）**
+
+| 字段 | 类型 | 说明 |
+|------|------|------|
+| `issue_number` | int（必填） | 复盘目标 Issue；取 Issue 详情与评论 |
+| `pr_number` | int（可选） | 链路含 PR 时填写；触发 PR 评论 + 事件 detail 双路拉取 |
+| `event_seq` | int（可选） | 事件 seq；缺省时按「同 PR 最新 qa 事件 → 同 Issue 最新事件」自动解析 |
+| `skills` | array（可选） | 已由调用方加载的技能文档 `{name,path,content}`，作为技能类素材并入 |
+| `conclusions` | array（可选） | 复盘结论 `{text,sources}`；`sources` 取值见下表，每条结论必须声明来源 |
+
+**素材来源 `sources`**
+
+| 值 | 含义 |
+|----|------|
+| `issue_detail` | Issue 详情 |
+| `issue_comment` | Issue 评论 |
+| `pr_detail` | PR 详情 |
+| `pr_comment` | PR 评论（含 QA 审查报告） |
+| `event_detail` | 事件 detail（payload / result / agent_logs） |
+| `skill_doc` | 技能文档 |
+
+**返回（200）**
+
+```json
+{
+  "repository": "owner/repo",
+  "issue_number": 5416,
+  "pr_number": 419,
+  "event_seq": 353,
+  "pr_chain": true,
+  "material_count": 6,
+  "sources": {
+    "pr_comment": {"label": "PR 评论", "present": true, "count": 1,
+                   "items": [{"source": "pr_comment", "source_label": "PR 评论",
+                              "ref": "9001", "author": "qa-agent", "body": "[qa] PR 审查报告"}]}
+  },
+  "missing": [
+    {"category": "event", "source": "event_detail", "message": "缺少事件 detail 素材…",
+     "affects": ["执行过程/异常分析"]}
+  ],
+  "conclusions": [
+    {"text": "QA 审查已通过", "sources": ["pr_comment"],
+     "annotated_text": "QA 审查已通过（来源：PR 评论）"}
+  ],
+  "report_markdown": "# 复盘素材报告\n…"
+}
+```
+
+**错误**：400（结论缺来源 `CONCLUSION_SOURCE_REQUIRED` / 未知来源 `CONCLUSION_SOURCE_UNKNOWN`）、
+401、403、404。
+
+---
+
 ## 通用错误（全接口一致）
 
 > `detail.message` 英文；格式见 `README.md`「错误响应统一格式」。

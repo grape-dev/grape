@@ -310,7 +310,7 @@ class TestNoProgressSweep:
         _seed_task(tid, seq, started_secs_ago=900, runtime_id=7)
         _seed_message(tid, 1, 5)
 
-        def _fake_verdict(cursor, task_id, runtime_id, now_epoch, exec_mode=None):
+        def _fake_verdict(cursor, task_id, runtime_id, now_epoch, exec_mode=None, ts=None):
             return {"stalled": True, "finish_reason": "stalled",
                     "stall_reason": "heartbeat_missing", "terminal": False,
                     "heartbeat_age": 900.0, "progress_age": 5.0}
@@ -326,7 +326,7 @@ class TestNoProgressSweep:
         _seed_task(tid, seq, started_secs_ago=900, runtime_id=7)
         _seed_message(tid, 1, 900)
 
-        def _fake_verdict(cursor, task_id, runtime_id, now_epoch, exec_mode=None):
+        def _fake_verdict(cursor, task_id, runtime_id, now_epoch, exec_mode=None, ts=None):
             return {"stalled": True, "finish_reason": "stalled",
                     "stall_reason": "heartbeat_missing", "terminal": False,
                     "heartbeat_age": 900.0, "progress_age": 900.0}
@@ -377,3 +377,25 @@ class TestNoProgressSweep:
         assert n >= 1
         assert _task_row(slow_id)[0] == "running"
         assert _task_row(fast_id)[0] == "queued"
+
+def test_sweep_logs_instead_of_silently_skipping_on_judge_error(monkeypatch, caplog):
+    """架构守护 F1 复盘：判据抛错不得静默吞成「本任务无需回炉」。
+
+    复现基线：`_task_stall_verdict` 新增 `ts` 参数后，旧测试桩签名不匹配 →
+    TypeError 被 `except Exception: continue` 吞掉 → `_sweep_no_progress_tasks`
+    整批返回 0，看不出任何痕迹。现在必须落 warning。
+    """
+    tid, seq = "t_i2793_np_sigerr", SEQ_BASE + 29
+    _seed_task(tid, seq, started_secs_ago=900, runtime_id=7)
+    _seed_message(tid, 1, 900)
+
+    def _boom(*args, **kwargs):
+        raise TypeError("simulated judge signature drift")
+
+    monkeypatch.setattr(scheduler, "_task_stall_verdict", _boom)
+    with caplog.at_level("WARNING"):
+        n = scheduler._sweep_no_progress_tasks(now_epoch=time.time())
+
+    assert n == 0
+    hits = [r.getMessage() for r in caplog.records if "no-progress sweep skipped task" in r.getMessage()]
+    assert hits and "TypeError" in hits[0], caplog.records[-5:]

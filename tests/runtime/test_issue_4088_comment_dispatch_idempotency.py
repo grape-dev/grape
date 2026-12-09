@@ -127,6 +127,17 @@ def _guard_exists(comment_id) -> bool:
         return c.fetchone() is not None
 
 
+def _insert_event(seq: int, status: str = "running", agent: str = "qa") -> int:
+    with db_lock:
+        c = db.cursor()
+        c.execute(
+            "INSERT INTO events (seq, repo_key, event_type, agent_type, status, issue_id) "
+            "VALUES (?,?,?,?,?,?)",
+            (seq, RK, "issue_comment", agent, status, "#9"))
+        db.commit()
+    return seq
+
+
 def _insert_task(task_id: str, event_seq: int, status: str):
     with db_lock:
         c = db.cursor()
@@ -142,10 +153,11 @@ class TestDispatchGuardHelpers:
 
     def test_claim_then_hit_within_window(self, monkeypatch):
         monkeypatch.setenv("GRAPE_COMMENT_DISPATCH_GUARD_WINDOW_SECONDS", "3600")
+        _insert_event(77)
         assert es.claim_comment_dispatch_guard(RK, "qa", "90001", event_seq=77)
         hit = es.find_comment_dispatch_guard_hit(RK, "qa", "90001")
         assert hit.get("event_seq") == 77
-        # 同键二次抢占失败（命中）
+        # 同键二次抢占失败（绑定事件仍活跃 → 命中）
         assert not es.claim_comment_dispatch_guard(RK, "qa", "90001", event_seq=78)
         # 跨 Agent 各自独立一次
         assert es.claim_comment_dispatch_guard(RK, "coding", "90001", event_seq=79)
@@ -169,6 +181,8 @@ class TestDispatchGuardHelpers:
 
     def test_concurrent_claims_only_one_wins(self, monkeypatch):
         monkeypatch.setenv("GRAPE_COMMENT_DISPATCH_GUARD_WINDOW_SECONDS", "3600")
+        for i in range(8):
+            _insert_event(100 + i)
         results = []
         lock = threading.Lock()
 
@@ -213,12 +227,20 @@ class TestPipelineDispatchIdempotency:
         assert rows[0][3] == r1["seq"], rows
 
     def test_guard_hit_short_circuits_dispatch_with_echo(self):
-        # 模拟 #4085 同源不同键变体：守卫已登记该评论的首派（seq=77）
-        assert es.claim_comment_dispatch_guard(RK, _routed_agent(), "90012", event_seq=77)
+        # 模拟 #4085 同源不同键变体：守卫已登记该评论的首派，且首派事件行真实存在。
+        # #5480 起「绑定事件行不存在」视为可重派（与 fingerprint 台账口径收敛），
+        # 因此这里必须让首派事件可见（活跃态）才构成重复派发。
+        agent = _routed_agent()
+        with db_lock:
+            c = db.cursor()
+            c.execute("SELECT MAX(seq) FROM events WHERE repo_key=?", (RK,))
+            first_seq = int(c.fetchone()[0] or 0)
+        assert first_seq > 0
+        assert es.claim_comment_dispatch_guard(RK, agent, "90012", event_seq=first_seq)
         r = _run(_issue_comment_payload(note="变体重放", cid=90012))
         assert r.get("skipped") == "duplicate_comment_dispatch", r
         assert r.get("idempotent") is True, r
-        assert r.get("idempotent_hit_seq") == 77, r
+        assert r.get("idempotent_hit_seq") == first_seq, r
         # 事件段标记 skipped，不派发（无任务入队）；非 skipped 段仅探测事件 1 条
         rows = _events()
         skipped_rows = [r for r in rows if r[1] == "skipped"]
@@ -227,7 +249,7 @@ class TestPipelineDispatchIdempotency:
         assert len([r for r in rows if r[1] != "skipped"]) == 1, rows
         cnt, detail = _skipped("duplicate_comment_dispatch")
         assert cnt == 1, detail
-        assert "idempotent_hit_seq=77" in detail, detail
+        assert f"idempotent_hit_seq={first_seq}" in detail, detail
 
     def test_guard_window_expiry_allows_redispatch_delivery(self, monkeypatch):
         monkeypatch.setenv("GRAPE_COMMENT_DISPATCH_GUARD_WINDOW_SECONDS", "3600")
@@ -346,6 +368,7 @@ class TestDispatchGuardHitEcho:
     def test_guard_hit_without_hit_seq_echoes_unknown(self, monkeypatch):
         monkeypatch.setenv("GRAPE_COMMENT_DISPATCH_GUARD_WINDOW_SECONDS", "3600")
         agent = _routed_agent()
+        _insert_event(501, agent=agent)
         assert es.claim_comment_dispatch_guard(RK, agent, "90041", event_seq=501)
         monkeypatch.setattr(es, "find_comment_dispatch_guard_hit", lambda *a, **k: {})
         r = _run(_issue_comment_payload(note="命中但读不到 seq", cid=90041))

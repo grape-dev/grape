@@ -1,0 +1,380 @@
+"""Issue #5512：场景引擎绑定失效 —— unbound 显式化 / 快速失败 / 连续 unclaimed 降级。
+
+覆盖 Spec 验收：
+1. 绑定声明 vs 实例解析三态分类（no_binding/bound/partial/unbound）；
+2. 场景绑定全部解析不到 → engine-status 归入 unbound_nodes 且 all_offline 一致；
+3. 派发后绑定失效 → 120s 窗口内快速失败（`[unbound]` 原因，不再空等 900s）；
+4. 同场景连续 N 次 unclaimed → 自动降级留痕（释放全局池，source=degraded）；
+5. 快速失败窗口可配置且有边界。
+"""
+import json
+import os
+import sys
+from datetime import datetime, timedelta, timezone
+
+import pytest
+
+ROOT = os.path.join(os.path.dirname(__file__), "..", "..")
+sys.path.insert(0, ROOT)
+os.environ.setdefault("DEVOPS_DB_PATH", os.path.join(ROOT, "data", "test_sessions.db"))
+
+from src.kernel.session_manager import db, db_lock  # noqa: E402
+
+SID = "is5512"
+EVT_BASE = 55120
+SCENE = "scene-5512-unbound"
+
+
+def _iso(seconds_ago: float = 0) -> str:
+    return (datetime.now(timezone.utc) - timedelta(seconds=seconds_ago)).isoformat()
+
+
+def _clean():
+    with db_lock:
+        c = db.cursor()
+        try:
+            c.execute("DELETE FROM agent_tasks WHERE id LIKE 't_i5512%'")
+            c.execute("DELETE FROM events WHERE seq >= ? AND seq < ?", (EVT_BASE, EVT_BASE + 100))
+            c.execute("DELETE FROM agent_runtimes WHERE id >= 55120 AND id < 55140")
+            c.execute("DELETE FROM engine_capabilities WHERE runtime_id >= 55120 AND runtime_id < 55140")
+            c.execute("DELETE FROM runtime_credentials WHERE id >= 55120 AND id < 55140")
+            c.execute("DELETE FROM task_messages WHERE task_id LIKE 't_i5512%'")
+        except Exception:
+            pass
+        db.commit()
+
+
+@pytest.fixture(autouse=True)
+def _reset():
+    _clean()
+    yield
+    _clean()
+
+
+def _mk_task(tid: str, status: str, *, seq=None, ago=0, pool=None, tag="qa",
+             source="scene", scene=SCENE, isid=SID, runtime_id=0, errors=""):
+    with db_lock:
+        c = db.cursor()
+        c.execute(
+            "INSERT OR REPLACE INTO agent_tasks (id, status, runtime_id, pool_tag, "
+            "pool_engine_ids, pool_engine_source, agent_session_id, issue_session_id, "
+            "created_at, agent_type, pool_agent_type, repo_key, event_seq, pending_since, "
+            "started_at, errors, attempts, runtime_session_id, prompt, skill_files, "
+            "serial_wait_since, no_session_redispatch_count) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (tid, status, runtime_id, tag, json.dumps(pool) if pool else "",
+             source, tid + "-sess", isid, _iso(ago), tag, tag,
+             "gitcode:x/5512", seq, None,
+             _iso(0) if status in ("running", "dispatched") else None,
+             errors, 0, "", "test prompt", "{}", None, 0))
+        if seq:
+            c.execute(
+                "INSERT OR REPLACE INTO events (seq, repo_key, event_type, status, scene_id) "
+                "VALUES (?, 'gitcode:x/5512', 'a2a_event', 'running', ?)", (seq, scene or ""))
+        db.commit()
+
+
+def _row(tid: str):
+    with db_lock:
+        return db.cursor().execute(
+            "SELECT status, result_text, errors, pool_engine_ids, pool_engine_source "
+            "FROM agent_tasks WHERE id=?", (tid,)).fetchone()
+
+
+# ===== 1. 三态分类 =====
+
+class TestClassifyBinding:
+    def test_no_binding(self):
+        from src.domains.runtime.engine.binding_health import classify_binding, NO_BINDING
+        assert classify_binding(0, 0) == NO_BINDING
+
+    def test_bound(self):
+        from src.domains.runtime.engine.binding_health import classify_binding, BOUND
+        assert classify_binding(3, 3) == BOUND
+
+    def test_partial(self):
+        from src.domains.runtime.engine.binding_health import classify_binding, PARTIAL
+        assert classify_binding(3, 1) == PARTIAL
+        assert classify_binding(3, 2) == PARTIAL
+
+    def test_unbound(self):
+        from src.domains.runtime.engine.binding_health import classify_binding, UNBOUND
+        assert classify_binding(3, 0) == UNBOUND
+
+
+# ===== 2. 快速失败窗口配置 =====
+
+def test_fast_fail_seconds_default_and_clamp(monkeypatch):
+    from src.domains.runtime.engine import binding_health as bh
+    monkeypatch.delenv("BINDING_FAST_FAIL_SECONDS", raising=False)
+    assert 60 <= bh.fast_fail_seconds() <= 120
+    monkeypatch.setenv("BINDING_FAST_FAIL_SECONDS", "90")
+    assert bh.fast_fail_seconds() == 90
+    monkeypatch.setenv("BINDING_FAST_FAIL_SECONDS", "abc")
+    assert 60 <= bh.fast_fail_seconds() <= 120  # 非法回落默认，不抛
+    monkeypatch.setenv("BINDING_FAST_FAIL_SECONDS", "5")
+    assert bh.fast_fail_seconds() >= 60  # 越界收敛
+
+
+# ===== 2b. 快速失败窗口真实接线（判龄门槛，非仅文案） =====
+
+def test_fast_fail_window_gates_unbound_task_age_short(monkeypatch):
+    """配置 <120s 时，年轻 unbound 任务按配置窗口快速失败（SP1 接线断言）。"""
+    from src.domains.runtime.engine import service as svc
+    from src.domains.runtime.engine import binding_health as bh
+
+    monkeypatch.setenv("BINDING_FAST_FAIL_SECONDS", "90")
+    _mk_task("t_i5512_ff_short", "queued", ago=100, pool=[55120],
+             seq=EVT_BASE + 11, tag="qa")
+    monkeypatch.setattr(bh, "scene_binding_state", lambda *a, **kw: {
+        "scene_id": SCENE, "agent_type": "qa", "status": bh.UNBOUND,
+        "declared_count": 2, "resolved_count": 0,
+        "declared_uids": ["u1", "u2"], "unresolved_uids": ["u1", "u2"]}, raising=True)
+    monkeypatch.setattr(bh, "alert_binding_unbound",
+                        lambda *a, **kw: {"emitted": False}, raising=True)
+
+    svc._check_stale_queued_tasks()
+
+    status, _rt, errors, _pool, _src = _row("t_i5512_ff_short")
+    assert status == "failed", f"90s 窗口下 100s unbound 任务应快速失败，实际 {status}"
+    assert "[unbound]" in (errors or "")
+
+
+def test_fast_fail_window_gates_unbound_task_age_long(monkeypatch):
+    """配置 >120s 时，未达窗口的 unbound 任务不应在 120s 提前失败（SP1 接线断言）。"""
+    from src.domains.runtime.engine import service as svc
+    from src.domains.runtime.engine import binding_health as bh
+
+    monkeypatch.setenv("BINDING_FAST_FAIL_SECONDS", "180")
+    _mk_task("t_i5512_ff_long", "queued",
+             ago=svc._STALE_QUEUED_THRESHOLD + 10, pool=[55123],
+             seq=EVT_BASE + 12, tag="qa")
+    monkeypatch.setattr(bh, "scene_binding_state", lambda *a, **kw: {
+        "scene_id": SCENE, "agent_type": "qa", "status": bh.UNBOUND,
+        "declared_count": 2, "resolved_count": 0,
+        "declared_uids": ["u1", "u2"], "unresolved_uids": ["u1", "u2"]}, raising=True)
+    monkeypatch.setattr(bh, "alert_binding_unbound",
+                        lambda *a, **kw: {"emitted": False}, raising=True)
+
+    svc._check_stale_queued_tasks()
+
+    status, _rt, _errors, _pool, _src = _row("t_i5512_ff_long")
+    assert status == "queued", f"180s 窗口下 130s unbound 任务不应提前失败，实际 {status}"
+
+
+# ===== 3. scene_binding_state 显式 unbound =====
+
+def test_scene_binding_state_unbound_when_all_uids_missing(monkeypatch):
+    import src.domains.mgmt.pipeline_config as pc
+    import src.domains.runtime.engine.engine_select as es
+    from src.domains.runtime.engine import binding_health as bh
+
+    monkeypatch.setattr(pc, "get_scene_engine_binding", lambda *a, **kw: {
+        "status": "bound", "engine_ids": [],
+        "engine_uids": ["79cf577f-0000-4000-8000-000000000001",
+                        "3d37b12e-0000-4000-8000-000000000002"],
+        "engine_priorities": {}}, raising=True)
+    monkeypatch.setattr(es, "_engines_by_uids", lambda *a, **kw: [], raising=True)
+    monkeypatch.setattr(es, "load_engine_selection", lambda *a, **kw: {}, raising=True)
+    monkeypatch.setattr(es, "_norm_repo", lambda r: r, raising=True)
+
+    st = bh.scene_binding_state(SCENE, "qa", repo_key="gitcode:x/5512")
+    assert st["status"] == bh.UNBOUND
+    assert st["declared_count"] == 2 and st["resolved_count"] == 0
+    assert len(st["unresolved_uids"]) == 2
+    reason = bh.unbound_fast_fail_reason(st, repo_key="gitcode:x/5512")
+    assert "[unbound]" in reason
+
+
+def test_scene_binding_state_bound_when_all_resolved(monkeypatch):
+    import src.domains.mgmt.pipeline_config as pc
+    import src.domains.runtime.engine.engine_select as es
+    from src.domains.runtime.engine import binding_health as bh
+
+    monkeypatch.setattr(pc, "get_scene_engine_binding", lambda *a, **kw: {
+        "status": "bound", "engine_ids": [7], "engine_uids": [],
+        "engine_priorities": {}}, raising=True)
+    monkeypatch.setattr(es, "_engines_by_ids", lambda *a, **kw: [
+        {"runtime_id": 7, "name": "opencode"}], raising=True)
+    monkeypatch.setattr(es, "load_engine_selection", lambda *a, **kw: {}, raising=True)
+    monkeypatch.setattr(es, "_norm_repo", lambda r: r, raising=True)
+
+    st = bh.scene_binding_state(SCENE, "qa", repo_key="gitcode:x/5512")
+    assert st["status"] == bh.BOUND
+    assert st["declared_count"] == 1 and st["resolved_count"] == 1
+
+
+# ===== 4. 派发后绑定失效 → 快速失败（[unbound]） =====
+
+def test_stale_queued_task_unbound_fast_fails(monkeypatch):
+    from src.domains.runtime.engine import service as svc
+    from src.domains.runtime.engine import binding_health as bh
+
+    _mk_task("t_i5512_unbound", "queued", ago=svc._STALE_QUEUED_THRESHOLD + 10,
+             pool=[55120], seq=EVT_BASE + 1, scene=SCENE, tag="qa")
+
+    monkeypatch.setattr(bh, "scene_binding_state", lambda *a, **kw: {
+        "scene_id": SCENE, "agent_type": "qa", "status": bh.UNBOUND,
+        "declared_count": 3, "resolved_count": 0,
+        "declared_uids": ["u1", "u2", "u3"], "unresolved_uids": ["u1", "u2", "u3"],
+    }, raising=True)
+    monkeypatch.setattr(bh, "alert_binding_unbound", lambda *a, **kw: {"emitted": True},
+                        raising=True)
+
+    svc._check_stale_queued_tasks()
+
+    status, _rt, errors, _pool, _src = _row("t_i5512_unbound")
+    assert status == "failed", f"绑定全失效应快速失败，实际 {status}"
+    assert "[unbound]" in (errors or ""), f"失败原因须显式 unbound，实际 {errors!r}"
+    assert "Issue #5512" in (errors or "")
+
+
+def test_binding_usable_but_never_claimed_degrades(monkeypatch):
+    """第二态：绑定可用但永不 claim（任务级绑定、非场景节点 uid）→ 达阈值降级留痕。"""
+    from src.domains.runtime.engine import service as svc
+    from src.domains.runtime.engine import binding_health as bh
+
+    _mk_task("t_i5512_never", "queued",
+             ago=svc._STALE_QUEUED_THRESHOLD + 10, pool=[55124],
+             seq=EVT_BASE + 13, tag="qa")
+    monkeypatch.setattr(bh, "scene_binding_state", lambda *a, **kw: {
+        "scene_id": SCENE, "agent_type": "qa", "status": bh.BOUND,
+        "declared_count": 1, "resolved_count": 1,
+        "declared_uids": [], "unresolved_uids": []}, raising=True)
+    monkeypatch.setattr(svc, "_classify_unclaimed_reason",
+                        lambda *a, **kw: "unclaimed", raising=True)
+    monkeypatch.setattr(svc, "_consecutive_unclaimed_streak_by_binding",
+                        lambda *a, **kw: 3, raising=True)
+
+    svc._check_stale_queued_tasks()
+
+    status, result_text, _e, pool, source = _row("t_i5512_never")
+    assert status == "queued", f"降级后应留队列待全局认领，实际 {status}"
+    assert pool in ("", None), f"降级须释放池绑定，实际 pool={pool!r}"
+    assert source == "degraded", f"降级须标记 source=degraded，实际 {source!r}"
+    assert "consecutive unclaimed" in (result_text or ""), (
+        f"第二态降级须留审计文案，实际 {result_text!r}")
+
+
+# ===== 5. 连续 N 次 unclaimed → 自动降级留痕 =====
+
+def test_consecutive_unclaimed_degrades_to_global_pool(monkeypatch):
+    from src.domains.runtime.engine import service as svc
+    from src.domains.runtime.engine import binding_health as bh
+
+    _mk_task("t_i5512_deg", "queued",
+             ago=svc._STALE_QUEUED_HARD_THRESHOLD + 60,
+             pool=[55121], seq=EVT_BASE + 2, scene=SCENE, tag="qa")
+    # 绑定仍有效（避免走 unbound 快速失败分支）
+    monkeypatch.setattr(bh, "scene_binding_state", lambda *a, **kw: {
+        "scene_id": SCENE, "agent_type": "qa", "status": bh.BOUND,
+        "declared_count": 1, "resolved_count": 1,
+        "declared_uids": [], "unresolved_uids": [],
+    }, raising=True)
+    monkeypatch.setattr(svc, "_session_serial_holder", lambda *a, **kw: "", raising=True)
+    monkeypatch.setattr(svc, "_check_pool_has_healthy", lambda *a, **kw: True, raising=True)
+    monkeypatch.setattr(svc, "_check_pool_engines_reachable", lambda *a, **kw: True, raising=True)
+    monkeypatch.setattr(svc, "_classify_unclaimed_reason", lambda *a, **kw: "unclaimed", raising=True)
+    monkeypatch.setattr(svc, "_unclaimed_grace_decision", lambda *a, **kw: "exhausted", raising=True)
+    monkeypatch.setattr(svc, "_consecutive_unclaimed_streak", lambda *a, **kw: 3, raising=True)
+
+    svc._check_stale_queued_tasks()
+
+    status, result_text, errors, pool, source = _row("t_i5512_deg")
+    assert status == "queued", f"降级后应留队列待全局认领，实际 {status}"
+    assert pool in ("", None), f"降级须释放池绑定，实际 pool={pool!r}"
+    assert source == "degraded", f"降级须标记 source=degraded，实际 {source!r}"
+    assert "consecutive unclaimed" in (result_text or ""), (
+        f"降级须留审计文案，实际 {result_text!r}")
+
+
+def test_below_threshold_unclaimed_still_fails(monkeypatch):
+    from src.domains.runtime.engine import service as svc
+    from src.domains.runtime.engine import binding_health as bh
+
+    _mk_task("t_i5512_no_deg", "queued",
+             ago=svc._STALE_QUEUED_HARD_THRESHOLD + 60,
+             pool=[55122], seq=EVT_BASE + 3, scene=SCENE, tag="qa")
+    monkeypatch.setattr(bh, "scene_binding_state", lambda *a, **kw: {
+        "scene_id": SCENE, "agent_type": "qa", "status": bh.BOUND,
+        "declared_count": 1, "resolved_count": 1,
+        "declared_uids": [], "unresolved_uids": [],
+    }, raising=True)
+    monkeypatch.setattr(svc, "_session_serial_holder", lambda *a, **kw: "", raising=True)
+    monkeypatch.setattr(svc, "_check_pool_has_healthy", lambda *a, **kw: True, raising=True)
+    monkeypatch.setattr(svc, "_check_pool_engines_reachable", lambda *a, **kw: True, raising=True)
+    monkeypatch.setattr(svc, "_classify_unclaimed_reason", lambda *a, **kw: "unclaimed", raising=True)
+    monkeypatch.setattr(svc, "_unclaimed_grace_decision", lambda *a, **kw: "exhausted", raising=True)
+    monkeypatch.setattr(svc, "_consecutive_unclaimed_streak", lambda *a, **kw: 1, raising=True)
+    monkeypatch.setattr(svc, "_fail_task_pool_unclaimed", lambda *a, **kw: None, raising=True)
+
+    svc._check_stale_queued_tasks()
+
+    status, _rt, _e, pool, source = _row("t_i5512_no_deg")
+    assert status == "queued", "未达阈值的 unclaimed 不应降级"
+    assert pool and pool != "" and source == "scene"
+
+# ===== 6. engine-status：绑定全解析不到 → unbound_nodes 与 all_offline 一致 =====
+
+def test_engine_status_unbound_node_no_contradiction(monkeypatch):
+    import src.domains.runtime.public as rp
+    from src.domains.mgmt.routes.scenes import _scene_engine_status
+
+    monkeypatch.setattr(rp, "runtime_ids_by_engine_uids",
+                        lambda uids: [0 for _ in uids], raising=True)
+    nodes = [{"id": "qa", "tag": "qa", "enabled": True,
+              "engine_runtime_uids": ["u1", "u2", "u3"]}]
+    st = _scene_engine_status(SCENE, nodes)
+    assert st["unbound_nodes"] == ["qa"]
+    assert st["engines"] == []
+    assert st["all_offline"] is True, (
+        "engines=[] 时 all_offline 必须为真，消除三态矛盾")
+
+
+def test_engine_status_partial_not_unbound(monkeypatch):
+    """partial（仍有在线实例）不得记 unbound_nodes，与派发/巡检同一尺子（S4）。"""
+    import src.domains.mgmt.routes.scenes as scenes_mod
+    import src.domains.runtime.public as rp
+    from src.domains.mgmt.routes.scenes import _scene_engine_status
+
+    monkeypatch.setattr(rp, "runtime_ids_by_engine_uids",
+                        lambda uids: [0, 0, 7], raising=True)
+    monkeypatch.setattr(
+        scenes_mod, "_engine_health_entry",
+        lambda rid, tag: {"id": rid, "name": "eng", "node": tag,
+                          "health_score": 1.0, "reachability": "reachable",
+                          "health_degraded": False, "query_failed": False,
+                          "health_abnormal": False}, raising=True)
+    nodes = [{"id": "qa", "tag": "qa", "enabled": True,
+              "engine_runtime_uids": ["u1", "u2", "u3"]}]
+    st = _scene_engine_status(SCENE, nodes)
+    assert st["unbound_nodes"] == [], "仍有在线实例的 partial 不应记 unbound"
+    assert 7 in [e["id"] for e in st["engines"]]
+    assert st["all_offline"] is False
+
+
+# ===== 7. 周期巡检：active 场景 unbound 即产出可观测告警 =====
+
+def test_sweep_scene_binding_health_emits_unbound_alert(monkeypatch):
+    import src.domains.mgmt.public as mp
+    from src.domains.runtime.engine import binding_health as bh
+
+    nodes = json.dumps([{"id": "qa", "tag": "qa", "enabled": True,
+                         "engine_runtime_uids": ["u1", "u2"]}])
+    monkeypatch.setattr(mp, "list_active_scene_bindings",
+                        lambda: [(1, "gitcode:x/5512", SCENE, nodes)],
+                        raising=True)
+    monkeypatch.setattr(bh, "_sweep_last_at", 0.0, raising=False)
+    monkeypatch.setattr(bh, "scene_binding_state", lambda *a, **kw: {
+        "scene_id": SCENE, "agent_type": "qa", "status": bh.UNBOUND,
+        "declared_count": 2, "resolved_count": 0, "declared_uids": ["u1", "u2"],
+        "unresolved_uids": ["u1", "u2"]}, raising=True)
+    _calls = []
+    monkeypatch.setattr(bh, "alert_binding_unbound",
+                        lambda *a, **kw: _calls.append(1) or {"emitted": True},
+                        raising=True)
+
+    stats = bh.sweep_scene_binding_health(force=True)
+    assert stats["unbound"] == 1
+    assert stats["alerts"] == 1
+    assert _calls, "unbound 场景必须产出告警"

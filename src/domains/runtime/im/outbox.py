@@ -686,6 +686,45 @@ def recent_undelivered(limit: int = 20) -> list[dict]:
     return out
 
 
+def recent_sent_channels(user_id: int | str, limit: int = 200) -> list[str]:
+    """该用户最近成功送达的渠道类型（MRU，最新在前）——渠道优选只读口（Issue #5453）。
+
+    表无 user_id 列，归属信息在 payload JSON 里：取最近 ``status='sent'`` 若干行，
+    在 Python 侧解析 payload 后用 ``norm_uid`` 与目标用户比对（跨 SQLite/MySQL 方言
+    一致，不依赖库内 JSON 函数）。读失败 → 空列表（调用方回落原顺序，不阻断通知）。
+    """
+    uid = norm_uid(user_id or 0)
+    if not uid:
+        return []
+    limit = max(1, min(int(limit or 200), 500))
+    conn = _conn()
+    try:
+        rows = conn.execute(
+            f"SELECT installation_id, channel_type, payload FROM {_TABLE} "
+            "WHERE status='sent' ORDER BY updated_at DESC, created_at DESC LIMIT ?",
+            (limit,)).fetchall()
+    except Exception as e:
+        log.warning("[outbox] recent_sent_channels failed: %s", e)
+        return []
+    finally:
+        conn.close()
+    out: list[str] = []
+    seen: set[str] = set()
+    for _inst, ctype, payload in rows or []:
+        ct = str(ctype or "").strip()
+        if not ct or ct in seen:
+            continue
+        try:
+            p = json.loads(payload or "{}") if isinstance(payload, str) else (payload or {})
+        except Exception:
+            p = {}
+        if norm_uid((p or {}).get("user_id") or 0) != uid:
+            continue
+        seen.add(ct)
+        out.append(ct)
+    return out
+
+
 def list_rows(status: str = "", limit: int = 50) -> list[dict]:
     """出站明细查询（/api/im/outbound）。status 空 = 全部。"""
     limit = max(1, min(int(limit or 50), 200))

@@ -29,6 +29,7 @@ from src.domains.insight.track.ddl import OBS_TRACK_DDL_LIST
 from src.domains.mgmt.schema_ddl import (
     _EVENT_ROUTE_CONFIG_DDL,
     _PATROL_FINDINGS_DDL,
+    _REPO_HOST_FAILURES_DDL,
     _SCHEMA_MIGRATIONS_DDL,
     _FEISHU_ONBOARD_TASK_DDL,
     _PIPELINE_INSTANCES_DDL,
@@ -11616,6 +11617,13 @@ def _fn_normalize_org_scene_node_names() -> None:
         })
 
 
+# Issue #4844 取号核对：本迁移登记号 202611260011 在 dev/main 未被占用 ——
+# 2026-11-25 的已发布快照里 202611260011 就是本迁移（normalize-org-scene-node-labels）。
+# 曾误判「011 与 takeover 同号」而顺延到 019：实际 takeover-lease-generation-columns
+# 是 013、agent-run-columns 是 012、release-guard 跨仓审计列用 020。改号会让已发布
+# 迁移从注册表消失（各环境已盖章，不可逆），发版守卫恒红，故保持 011。
+# 审计事件里的版本串必须与本处登记号同值（011），否则 incident triage 指错迁移。
+# fn 幂等，重跑只做归一。
 register_migration(
     version="202611260011",
     name="normalize-org-scene-node-labels",
@@ -13961,6 +13969,27 @@ register_migration(
     post_check=_postcheck_release_guard_audit_table,
 )
 
+# ===== Issue #4844：跨单审计表补 source/target repo_key（跨仓归并/转交留痕）=====
+# 跨仓放行必须可追溯「源仓 → 目标仓」；旧表只有 repo_key（目标仓）一个仓库维度。
+# 版本号 202612070003：新迁移号必须大于已发布最大号（基线快照 202612060001），否则
+# tests/arch/test_migration_version_integrity.py 判「与历史区间重叠」；原拟 202611260020
+# 落在历史号段内，已按门禁要求改用新号段。本函数的版本号是唯一事实源——模块内
+# `MIGRATION["version"]`、post_check 与日志文案必须与此处同值（同名异号会让台账判
+# 「已执行」而永久跳过 DDL，登记守卫见 tests/api/test_migration_track_guard.py）。
+from src.domains.runtime.migrations.release_guard_cross_repo_columns import (  # noqa: E402
+    add_cross_repo_columns as _fn_release_guard_cross_repo_columns,
+    verify_cross_repo_columns as _post_release_guard_cross_repo_columns,
+)
+
+register_migration(
+    version="202612070003",
+    name="release-guard-audit-cross-repo-columns",
+    kind="safe",
+    domains=("runtime",),
+    fn=_fn_release_guard_cross_repo_columns,
+    post_check=_post_release_guard_cross_repo_columns,
+)
+
 # ===== Issue #3819：task_messages.tool_call_id 补列 =====
 # tool_use/tool_finish 的 ACP toolCallId 此前只在实时 SSE fanout 透传，task_messages
 # 无该列 → 页面刷新/断线重连的 SSE 存量补发、跨 master DB 尾随与 GET /messages 回源
@@ -14461,3 +14490,96 @@ register_migration(
     domains=("runtime",),
     fn=_fn_create_pr_issue_auto_close_table,
     post_check=_postcheck_create_pr_issue_auto_close_table,)
+# ===== Issue #5231：组织仓库清单枚举同步台账表（202612070002）=====
+# 组织关联后需按分页枚举组织命名空间下全部仓库并落 org_repo_map，同步状态
+# （拉取数/截断/失败原因/同步时间）要有落点，否则工作台只能给无原因空列表。
+# 版本号 202612070002：新迁移号必须大于已发布最大号（基线快照 202612060001）；
+# 原拟 202611280005 落在历史区间（与 202611280001~202611280004 号段重叠），已改用新号段。
+# 取号前已 git ls-remote
+# + grep 核对；同号会被台账判「已执行」而永久跳过 DDL。模块内 docstring/日志/post_check
+# 的版本串必须与本处登记同值（tests/api/test_migration_track_guard.py 静态对账）。
+# 建表 DDL 住属主域 mgmt/schema_ddl.py，这里只做登记接线。
+from src.domains.mgmt.migrations.org_repo_sync_table import (  # noqa: E402
+    ensure_org_repo_sync_table as _fn_create_org_repo_sync_table,
+    verify_org_repo_sync_table as _postcheck_org_repo_sync_table,
+)
+register_migration(
+    version="202612070002",
+    name="create-org-repo-sync-table",
+    kind="safe",
+    domains=("mgmt",),
+    fn=_fn_create_org_repo_sync_table,
+    post_check=_postcheck_org_repo_sync_table,
+)
+# ===== Issue #5472：未注册仓库托管失败诊断落库（202611280009）=====
+# 背景：内部要求未注册仓库托管失败也要可查询（阶段 + 原因码），但 upsert_host_status
+# 不得往 managed_repos 插诊断行（会污染 managed_repo_exists，短路 repair-host 自证放行）。
+# 因此新增独立失败表 grape_t_repo_host_failures，按 repo_key 唯一 upsert；注册仓仍走
+# managed_repos.host_* 既有诊断列。取号前已 fetch origin/weekly-mys 并 grep 占用号，
+# 基线最大 202611280008，本号顺延（#3759）。
+def _fn_create_grape_t_repo_host_failures() -> None:
+    with db_lock:
+        db.execute(_REPO_HOST_FAILURES_DDL)
+        db.commit()
+
+
+def _postcheck_grape_t_repo_host_failures() -> None:
+    with db_lock:
+        c = db.cursor()
+        if not _table_present(c, "grape_t_repo_host_failures"):
+            raise RuntimeError(
+                "202611280009 post_check 未收敛：grape_t_repo_host_failures 缺表（不盖章，下次启动重试）")
+    log.info("202611280009 post_check 通过：grape_t_repo_host_failures 在位")
+
+
+register_migration(
+    version="202611280009",
+    name="issue5472-repo-host-failures",
+    kind="safe",
+    fn=_fn_create_grape_t_repo_host_failures,
+    post_check=_postcheck_grape_t_repo_host_failures,
+)
+# ===== MR !3383 R1-F6：表名规范，repo_host_failures → grape_t_repo_host_failures
+# （202612080001）=====
+# 背景：架构第 1 轮 BLOCKED 项——新表违反命名规范（非 legacy 白名单表一律
+# grape_t_ 前缀）。202611280009 在部分环境已盖章建出旧名表，本号增量做
+# ALTER TABLE RENAME 收敛；未跑过旧号的全新库直接按新 DDL 建新名表，本号幂等跳过。
+# 取号前已 grep 源码注册号，基线最大 202612070002，本号顺延。
+def _fn_rename_repo_host_failures() -> None:
+    with db_lock:
+        c = db.cursor()
+        old = _table_present(c, "repo_host_failures")
+        new = _table_present(c, "grape_t_repo_host_failures")
+        if old and not new:
+            c.execute("ALTER TABLE repo_host_failures RENAME TO "
+                      "grape_t_repo_host_failures")
+            db.commit()
+        elif not old and not new:
+            # 两表都不在（异常落库序列）——直接按新 DDL 幂等建表，不留空转。
+            db.execute(_REPO_HOST_FAILURES_DDL)
+            db.commit()
+        elif old and new:
+            # 旧新并存（异常态：改名号与建表号同库乱序落库）——不猜数据归属，
+            # 抛错不盖章，留人工对账。
+            raise RuntimeError("202612080001 repo_host_failures 与 "
+                               "grape_t_repo_host_failures 并存，需人工对账")
+
+
+def _postcheck_rename_repo_host_failures() -> None:
+    with db_lock:
+        c = db.cursor()
+        if not _table_present(c, "grape_t_repo_host_failures"):
+            raise RuntimeError(
+                "202612080001 post_check 未收敛：grape_t_repo_host_failures "
+                "缺表（不盖章，下次启动重试）")
+    log.info("202612080001 post_check 通过：grape_t_repo_host_failures 在位")
+
+
+register_migration(
+    version="202612080001",
+    name="rename-repo-host-failures-table",
+    kind="safe",
+    domains=("mgmt",),
+    fn=_fn_rename_repo_host_failures,
+    post_check=_postcheck_rename_repo_host_failures,
+)

@@ -66,7 +66,7 @@ def _routes(app: FastAPI):
 
 def test_contract_methods_implemented_both_sides():
     runtime_methods = ("list_skills", "get_skill_detail", "list_engine_capabilities",
-                       "get_runtime_credential_meta", "get_meta_namespace",
+                       "get_runtime_credential_meta", "get_meta_namespace", "event_seq_page",
                        "get_tasks_batch", "get_task_stats")
     mgmt_methods = ("get_repo_bundle", "get_account", "get_knowledge",
                     "get_user_mapping_batch", "get_repo_platform_cards")
@@ -94,7 +94,8 @@ def test_runtime_mounts_p2_endpoints():
     for path in ("/internal/skills", "/internal/skills/{skill_id}",
                  "/internal/engine-capabilities", "/internal/runtime-credentials/{runtime_id}",
                  "/internal/meta/{namespace}", "/internal/tasks/batch",
-                 "/internal/stats/tasks", "/internal/xwrite/apply"):
+                 "/internal/stats/tasks", "/internal/xwrite/apply",
+                 "/internal/events/seq-page"):
         assert path in routes, f"runtime 缺 {path}"
 
 
@@ -108,6 +109,9 @@ def test_runtime_endpoints_behaviour():
     assert asyncio.run(rt.get_tasks_batch({"task_ids": []})) == []
     stats = asyncio.run(rt.get_task_stats({"repo_key": "no/such-repo"}))
     assert isinstance(stats, dict) and "aggregate" in stats
+    seq_page = asyncio.run(rt.event_seq_page(
+        {"repo_keys": [], "agent_type": "coding", "seq": 1}))
+    assert seq_page == {"page": None}
     with_meta = asyncio.run(rt.get_meta_namespace("allow_signup"))
     assert isinstance(with_meta, dict)
 

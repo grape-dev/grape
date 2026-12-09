@@ -11,6 +11,12 @@
 | 目的 | 本事件任务重跑 | 补发下游交办 |
 | 影响对象 | 原事件置 running、task 重置/重入队 | 原事件/task 一律不动，只新增一条事件 |
 | 走的链路 | routes/events.py `/{seq}/redispatch` | webhook.py `POST /api/a2a` 的组事件+入队逻辑 |
+| 绑定来源 | 默认原载荷；`refresh_binding=true`（Issue #5207）按场景当前 skill/engine 绑定重建 | 新事件走标准 A2A 链路，天然按当前绑定执行 |
+
+> 语义速记：需要「改绑定后按新绑定重跑本节点」用 `redispatch + refresh_binding=true`；
+> 需要「补发/重跑下游节点」用 a2a redo。详见
+> `docs/new-version1/event-redispatch-design.md` §8。`refresh_binding=false`（默认）仍是
+> 原样重放，不会读取场景新绑定。
 
 ## 2. 交互方案（已定：方案 B）
 

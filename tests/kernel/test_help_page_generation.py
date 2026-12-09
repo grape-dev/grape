@@ -160,16 +160,18 @@ class TestRenderedStructure:
 
 
 class TestGenerate:
-    def test_source_count(self):
-        n = gen.generate()
+    def test_source_count(self, tmp_path):
+        # Issue #5179：生成目标注入临时目录，测试期不得写回受跟踪的 help.html。
+        n = gen.generate(out_path=tmp_path / "help.html")
         expected = len(gen.USAGE_ORDER) + len(API_FILES) + len(gen.REFERENCE_ORDER) + len(gen.DEVELOPER_ORDER)
         assert n == expected, f"expected {expected} source docs, got {n}"
 
-    def test_repeatable_bytes(self):
-        gen.generate()
-        first = HELP_HTML.read_bytes()
-        gen.generate()
-        second = HELP_HTML.read_bytes()
+    def test_repeatable_bytes(self, tmp_path):
+        out = tmp_path / "help.html"
+        gen.generate(out_path=out)
+        first = out.read_bytes()
+        gen.generate(out_path=out)
+        second = out.read_bytes()
         assert first == second, "generation not deterministic"
 
 

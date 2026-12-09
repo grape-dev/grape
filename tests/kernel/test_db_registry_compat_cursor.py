@@ -12,6 +12,8 @@ skill sync / feedback reconcile / feedback status sync / table maintenance
 - `execute()` / `executemany()` → 返回游标自身；
 - 需要行数的调用方读 `c.rowcount`（`exec_any` 就是这么写的）。
 """
+import pytest
+
 from src.kernel import db_registry
 
 _EXPECTED_ROW = ("holder", 123)
@@ -93,3 +95,134 @@ def test_mysql_dialect_translation_preserved():
     c = _compat_cursor()
     assert c.execute("SELECT * FROM t WHERE a=? AND b=?", (1, 2)) is c
     assert "%s" in (translate_sql("SELECT * FROM t WHERE a=?") or "")
+
+class _CreateIndexRawCursor:
+    """记录语句并模拟 information_schema 判存（索引不存在、列类型 varchar）。"""
+
+    def __init__(self):
+        self.statements = []
+        self.rowcount = 0
+        self._row = None
+
+    def execute(self, sql, params=None):
+        self.statements.append((sql, params))
+        if "information_schema.statistics" in sql:
+            self._row = (0,)
+        elif "information_schema.columns" in sql:
+            self._row = ("varchar",)
+        else:
+            self._row = ()
+        return self.rowcount
+
+    def fetchone(self):
+        return self._row
+
+    def fetchall(self):
+        return [self._row] if self._row else []
+
+    def close(self):
+        pass
+
+
+class _CreateIndexRawConn:
+    def __init__(self):
+        self.cur = _CreateIndexRawCursor()
+
+    def cursor(self, *a, **kw):
+        return self.cur
+
+    def commit(self):
+        pass
+
+    def rollback(self):
+        pass
+
+    def close(self):
+        pass
+
+
+def test_compat_cursor_create_index_if_not_exists_routed_through_helper():
+    """Issue #5182：真实缺陷路径 `_CompatCursor.execute` → `run_virtual_sql`。
+
+    CREATE INDEX IF NOT EXISTS 必须先查 information_schema 判存再建普通索引，
+    不得把 MySQL 8 不支持的 `IF NOT EXISTS` 原样下发给驱动（1064）。
+    """
+    conn = _CreateIndexRawConn()
+    c = db_registry._CompatConn(conn).cursor()
+
+    assert c.execute("CREATE INDEX IF NOT EXISTS idx_run ON agent_tasks(run_id)") is c
+
+    statements = [sql for sql, _ in conn.cur.statements]
+    assert any("information_schema.statistics" in s for s in statements), statements
+    assert not any("IF NOT EXISTS" in s.upper() for s in statements), statements
+    created = [s for s in statements if s.lstrip().upper().startswith("CREATE")]
+    assert created and "idx_run" in created[0], statements
+
+
+class _ErrorRawCursor:
+    """execute information_schema 时抛指定异常；其余语句记账后成功。"""
+
+    def __init__(self, exc: BaseException):
+        self._exc = exc
+        self.statements: list = []
+        self.rowcount = 0
+
+    def execute(self, sql, params=None):
+        self.statements.append(sql)
+        if "information_schema" in sql:
+            raise self._exc
+        return self.rowcount
+
+    def fetchone(self):
+        return None
+
+    def fetchall(self):
+        return []
+
+    def close(self):
+        pass
+
+
+class _ErrorRawConn:
+    def __init__(self, cur):
+        self.cur = cur
+
+    def cursor(self, *a, **kw):
+        return self.cur
+
+    def commit(self):
+        pass
+
+    def rollback(self):
+        pass
+
+    def close(self):
+        pass
+
+
+def test_server_error_propagates_without_1064_rewrite():
+    """判存阶段的服务端错误（1146 表不存在）必须原样上抛。
+
+    旧实现无条件回退原生 SQL，把原始 `CREATE INDEX IF NOT EXISTS ...` 再打一次
+    驱动 → 最终只剩 1064（语法错），真实错因（表不存在）被掩盖（Issue #5182 QA Nit）。
+    """
+    exc = RuntimeError(1146, "Table 'grape_test.agent_tasks' doesn't exist")
+    conn = _ErrorRawConn(_ErrorRawCursor(exc))
+    c = db_registry._CompatConn(conn).cursor()
+
+    with pytest.raises(RuntimeError) as ei:
+        c.execute("CREATE INDEX IF NOT EXISTS idx_run ON agent_tasks(run_id)")
+
+    assert ei.value.args[0] == 1146, ei.value
+    assert not any("IF NOT EXISTS" in s.upper() for s in conn.cur.statements), (
+        "服务端错误不得回退重放原始语句（否则错因被 1064 覆盖）")
+
+
+def test_non_server_error_still_falls_back_to_raw():
+    """兼容层自身不可用（非驱动错误）保持历史降级语义：回退原生 SQL。"""
+    exc = RuntimeError("virtual layer unavailable")
+    conn = _ErrorRawConn(_ErrorRawCursor(exc))
+    c = db_registry._CompatConn(conn).cursor()
+
+    assert c.execute("CREATE INDEX IF NOT EXISTS idx_run ON agent_tasks(run_id)") is c
+    assert any("CREATE" in s.upper() for s in conn.cur.statements), conn.cur.statements

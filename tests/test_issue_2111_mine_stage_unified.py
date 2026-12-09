@@ -48,6 +48,14 @@ def setup_module():
         _uid = grape_account_db.get_grape_account_by_username("test2111mine_user")
     _token = _jwt_access_token(_uid["id"], _uid["username"])
     _headers = {"Authorization": f"Bearer {_token}"}
+    # Issue #5413：detail 入口新增未托管前置校验，用例仓先登记为已托管。
+    with db_lock:
+        c = db.cursor()
+        c.execute("INSERT OR REPLACE INTO managed_repos "
+                  "(repo_key, repo_owner, repo_name, full_name) VALUES (?,?,?,?)",
+                  ("gitcode:org/issue2111mine", "org", "issue2111mine",
+                   "org/issue2111mine"))
+        db.commit()
 
 
 def teardown_module():
@@ -56,6 +64,7 @@ def teardown_module():
     with db_lock:
         c = db.cursor()
         c.execute("DELETE FROM grape_accounts WHERE username='test2111mine_user'")
+        c.execute("DELETE FROM managed_repos WHERE repo_key='gitcode:org/issue2111mine'")
         db.commit()
 
 

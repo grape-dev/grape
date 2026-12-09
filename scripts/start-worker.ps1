@@ -12,6 +12,16 @@ if (-not $Python) { $Python = Join-Path $WorkerDir ".venv\Scripts\python.exe" }
 $MaxRestarts = 10
 $RestartWindow = 3600
 $RestartDelay = 5
+# Issue #5371：进程存活 != 主循环活着。主协程被引擎探测挂住时进程一直活着、
+# 日志不再增长，旧 daemon 永不重启（实测 >16h 离线）。新增停滞看门狗：
+# worker 每轮在线态心跳刷新 data\logs\worker-heartbeat 的 mtime，超过窗口
+# 未刷新即判定停滞，树级终止后走重启。0 = 关闭看门狗。
+$StallTimeout = 180
+if ($env:GRAPE_WORKER_STALL_TIMEOUT) {
+    try { $StallTimeout = [int]$env:GRAPE_WORKER_STALL_TIMEOUT } catch { $StallTimeout = 180 }
+}
+$WorkerLog = Join-Path $WorkerDir "data\logs\devops-bot.log"
+$HeartbeatFile = Join-Path $WorkerDir "data\logs\worker-heartbeat"
 
 # ===== 公共路径：加载 runtime.env + 扩展 PATH =====
 # 必须在 daemon 分支之前执行，确保子进程能继承环境变量
@@ -59,6 +69,35 @@ if (-not $NoDaemon) {
         $inner = '/c ""' + $Python + '" -m src.domains.runtime.engine.agent >> "' + $BootLog + '" 2>&1"'
         $proc = Start-Process -FilePath $env:ComSpec -ArgumentList $inner `
             -WorkingDirectory $WorkerDir -WindowStyle Hidden -PassThru
+        # Issue #5371：WaitForExit() 只判「进程是否退出」；主协程挂住时进程一直活着，
+        # daemon 永远不重启。改为轮询 + 停滞看门狗：心跳文件（其次日志文件）超过
+        # $StallTimeout 秒未刷新 → 树级终止该 worker 进程树，落 STALL 日志并走重启。
+        $LaunchUtc = [DateTime]::UtcNow
+        $Stalled = $false
+        while (-not $proc.HasExited) {
+            Start-Sleep -Seconds 5
+            # 5s 轮询周期：远小于判活粒度（心跳 15s / 窗口 180s）即可，
+            # 每轮只做两次 Get-Item，成本可忽略；= StallTimeout/36，窗口内至少 36 次采样。
+            if ($StallTimeout -le 0) { continue }
+            $sigUtc = $null
+            if (Test-Path $HeartbeatFile) { $sigUtc = (Get-Item $HeartbeatFile).LastWriteTimeUtc }
+            elseif (Test-Path $WorkerLog) { $sigUtc = (Get-Item $WorkerLog).LastWriteTimeUtc }
+            # Issue #5371 复审 C-1：上一轮崩溃留下的心跳文件可能比本次启动还「新」
+            # （脚本既不清理也不与启动时刻比对），会把 idle 算成超窗 → 树级杀掉刚启动的
+            # 健康 worker。基线取 max(信号 mtime, 本次启动时刻)。
+            if ($null -eq $sigUtc -or $sigUtc -lt $LaunchUtc) { $sigUtc = $LaunchUtc }
+            # 启动宽限：进程刚起来、worker 还没写出第一份信号时先给一个窗口自证活着
+            #（worker 侧同期在注册/探测期间每 15s 刷新心跳，见 agent._startup_heartbeat_ticker）。
+            if (([DateTime]::UtcNow - $LaunchUtc).TotalSeconds -lt $StallTimeout) { continue }
+            $idle = ([DateTime]::UtcNow - $sigUtc).TotalSeconds
+            if ($idle -gt $StallTimeout) {
+                $tsStall = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
+                Write-Host "[$tsStall] STALL: heartbeat/log idle $([int]$idle)s (limit $($StallTimeout)s); killing worker tree pid=$($proc.Id)"
+                & "$env:SystemRoot\System32\taskkill.exe" /PID $proc.Id /T /F | Out-Null
+                $Stalled = $true
+                break
+            }
+        }
         $proc.WaitForExit()
         $ExitCode = $proc.ExitCode
         if ($ExitCode -ne 0) {
@@ -83,6 +122,9 @@ if (-not $NoDaemon) {
         if ($RestartCount -ge $MaxRestarts) {
             Write-Host "[$ts] CRITICAL: Worker crashed $RestartCount times, stopping daemon."
             exit 1
+        }
+        if ($Stalled) {
+            Write-Host "[$ts] Worker was stalled (no heartbeat/log progress); killed for self-heal."
         }
         Write-Host "[$ts] Worker exited (code=$ExitCode), restarting in ${RestartDelay}s... ($RestartCount/$MaxRestarts)"
         Start-Sleep -Seconds $RestartDelay

@@ -35,7 +35,9 @@ _init_sandbox 编排（v4 重构——模板方法 + 能力声明 + EnginePlugin
 """
 from __future__ import annotations
 
+import errno
 import logging
+import re
 import time
 from typing import Any, Callable, Iterator
 
@@ -89,6 +91,174 @@ log = logging.getLogger(__name__)
 # health 缓存 TTL（秒）——健康时缓存 30s，不健康时缓存 5s（快速重试）
 _HEALTH_TTL_HEALTHY = 30
 _HEALTH_TTL_UNHEALTHY = 5
+
+# ---- 健康检查失败分类（Issue #5009）----
+# reason 结构：``<类别>: <详情>``；详情至少含异常类型 / 目标 URL / HTTP 状态码之一，
+# 使运维能区分「检查侧异常」「平台不可达」「平台返回异常」。
+HEALTH_FAILURE_CHECKER = "checker_error"      # SDK 未装、endpoint/凭据配置缺失
+HEALTH_FAILURE_UNREACHABLE = "unreachable"    # 连接超时 / DNS / 连接被拒
+HEALTH_FAILURE_PLATFORM = "platform_error"    # HTTP 非 2xx / 平台返回非 ok 状态
+
+# errno 判据——网络栈层面的不可达（不用异常文案猜测）
+_NETWORK_ERRNOS = frozenset({
+    errno.ECONNREFUSED, errno.ETIMEDOUT, errno.EHOSTUNREACH,
+    errno.ENETUNREACH, errno.EHOSTDOWN, errno.ENETDOWN,
+})
+
+# 文案兜底只认带 HTTP 前缀的状态码（复审 F4）：裸三位数会把
+# 「request timed out after 500ms」误读成 500 → 归 platform_error 抬错排障方向。
+# 属性路径（status_code/http_status/code）仍按数值判定，不受此限。
+_HTTP_STATUS_RE = re.compile(r"\bHTTP[ _-]?([45]\d{2})\b", re.IGNORECASE)
+
+
+def _http_status_of(exc: BaseException) -> int:
+    """从异常提取 HTTP 状态码（SDK/requests 异常属性优先，其次异常文案）。"""
+    for attr in ("status_code", "http_status", "code"):
+        val = getattr(exc, attr, None)
+        if isinstance(val, int) and not isinstance(val, bool) and 100 <= val <= 599:
+            return val
+    resp = getattr(exc, "response", None)
+    val = getattr(resp, "status_code", None)
+    if isinstance(val, int) and 100 <= val <= 599:
+        return val
+    m = _HTTP_STATUS_RE.search(str(exc) or "")
+    return int(m.group(1)) if m else 0
+
+
+def _is_network_failure(exc: BaseException) -> bool:
+    """网络层不可达判据：errno / socket / requests / httpx 连接与超时异常。
+
+    DevBox SDK 走 httpx（devbox.py `_get_client` 传入 http_transport），
+    其 ConnectError/ConnectTimeout/ReadTimeout 等均继承 httpx.TransportError；
+    httpx.HTTPStatusError 不在 TransportError 族内，仍由状态码分支归 platform_error。
+    """
+    if isinstance(exc, (TimeoutError, ConnectionError)):
+        return True
+    try:
+        import socket
+        if isinstance(exc, socket.gaierror):
+            return True
+    except ImportError as _ie:  # pragma: no cover - socket 恒可用
+        # 可选依赖兜底：只吞 ImportError 并出声（静默 except 会越过
+        # tests/silent_except_baseline.json 的 ratchet；cloud_base 为本 PR 新增文件）
+        log.debug(f"network probe skipped socket import: {type(_ie).__name__}: {_ie}")
+    if isinstance(exc, OSError) and exc.errno in _NETWORK_ERRNOS:
+        return True
+    try:
+        import requests.exceptions as rex
+        if isinstance(exc, (rex.ConnectTimeout, rex.ReadTimeout, rex.ConnectionError)):
+            return True
+        # urllib3 MaxRetry / NewConnectionError 均包在 requests.ConnectionError 内；
+        # 其它 RequestException（HTTPError 已在状态码分支处理）归网络不可达。
+        # 配置类异常（缺 schema / URL 非法 / 缺 URL）不是平台不可达——归 platform_error，
+        # 否则排障会被引到「网络不通」的错误方向（复审 CS3-04）。
+        if isinstance(exc, rex.RequestException) and not isinstance(
+                exc, (rex.SSLError, rex.InvalidURL, rex.HTTPError,
+                      rex.MissingSchema, rex.InvalidSchema, rex.URLRequired)):
+            return True
+    except ImportError as _ie:  # pragma: no cover - requests 可选依赖
+        log.debug(f"network probe skipped requests import: {type(_ie).__name__}: {_ie}")
+    try:
+        import httpx
+        # TransportError 覆盖 ConnectError/ConnectTimeout/ReadTimeout/WriteTimeout/
+        # PoolTimeout/NetworkError 等网络层失败；HTTPStatusError 不在此族（走状态码分支）。
+        if isinstance(exc, httpx.TransportError):
+            return True
+    except ImportError as _ie:  # pragma: no cover - httpx 可选依赖
+        log.debug(f"network probe skipped httpx import: {type(_ie).__name__}: {_ie}")
+    return False
+
+
+def _is_checker_failure(exc: BaseException) -> bool:
+    """检查侧异常判据：SDK 导入失败、endpoint/凭据解析失败、TLS 配置错误。"""
+    if isinstance(exc, ImportError):  # ModuleNotFoundError ⊂ ImportError（SDK 未安装）
+        return True
+    if isinstance(exc, ValueError):   # endpoint/凭据解析、配置字段非法
+        return True
+    try:
+        import requests.exceptions as rex
+        if isinstance(exc, (rex.SSLError, rex.InvalidURL)):
+            return True
+    except ImportError as _ie:  # pragma: no cover - requests 可选依赖
+        log.debug(f"checker probe skipped requests import: {type(_ie).__name__}: {_ie}")
+    return False
+
+
+def health_failure_reason(exc: BaseException, *, target_url: str = "") -> str:
+    """把健康检查异常组装成可定位的 reason（Issue #5009）。
+
+    分类优先级：检查侧配置错误 > 网络不可达 > HTTP 非 2xx（Spec 约定）。
+    返回形如 ``unreachable: ConnectTimeout @ http://host:3000: <msg>``；
+    ``healthy`` 布尔语义不变——本函数只产出非空 reason。
+    """
+    _target = (target_url or "").strip()
+    _exc_name = type(exc).__name__
+    _detail = str(exc).strip() or _exc_name
+    _at = f" @ {_target}" if _target else ""
+
+    if isinstance(exc, ImportError):
+        return (f"{HEALTH_FAILURE_CHECKER}: sdk_missing{_at}: "
+                f"provider SDK unavailable ({_exc_name}: {_detail})")
+    if _is_checker_failure(exc):
+        return (f"{HEALTH_FAILURE_CHECKER}: {_exc_name}{_at}: {_detail}")
+    if _is_network_failure(exc):
+        return (f"{HEALTH_FAILURE_UNREACHABLE}: {_exc_name}{_at}: {_detail}")
+    _status = _http_status_of(exc)
+    if _status:
+        return (f"{HEALTH_FAILURE_PLATFORM}: {_exc_name} HTTP {_status}{_at}: {_detail}")
+    _module = type(exc).__module__ or ""
+    if _module.split(".")[0] == "cubesandbox":
+        return (f"{HEALTH_FAILURE_PLATFORM}: {_exc_name}{_at}: {_detail}")
+    # 未知异常来源——按检查侧异常落类，保证 reason 非空且不伪装成平台不可达
+    return (f"{HEALTH_FAILURE_CHECKER}: {_exc_name}{_at}: {_detail}")
+
+
+def split_health_result(result) -> tuple[bool, str]:
+    """兼容 ``_do_health_check`` 的两种返回形态：bool 或 (healthy, reason)。"""
+    if isinstance(result, tuple):
+        if not result:
+            return False, ""
+        healthy = bool(result[0])
+        reason = str(result[1] or "").strip() if len(result) > 1 else ""
+        return healthy, reason
+    return bool(result), ""
+
+
+_HEALTH_OK_STATUSES = frozenset({"ok", "healthy", "up", "running", "pass", "true", "success"})
+
+
+def health_from_probe_result(result, *, target_url: str = "") -> tuple[bool, str]:
+    """把平台 health 探测的**返回值**（非异常路径）归一为 (healthy, reason)。
+
+    SDK 常见形态是 ``{"status": "ok"}``；非 ok 状态（如 ``{"status": "error",
+    "code": 503}``）属「平台返回异常」→ ``platform_error`` 并带状态码。
+    无 status 字段时回退旧语义 ``bool(result)``，保持 healthy 布尔契约不变。
+    """
+    _at = f" @ {target_url}" if target_url else ""
+    if isinstance(result, dict):
+        _status = result.get("status", result.get("state"))
+        if _status is None:
+            healthy = bool(result)
+            return (healthy, "" if healthy else
+                    f"{HEALTH_FAILURE_PLATFORM}: empty_response{_at}: "
+                    f"health probe returned empty payload")
+        _s = str(_status).strip().lower()
+        if _s in _HEALTH_OK_STATUSES:
+            return True, ""
+        _code = result.get("code", result.get("status_code"))
+        _code_part = f"HTTP {_code}" if isinstance(_code, int) and 100 <= _code <= 599 else ""
+        return (False, f"{HEALTH_FAILURE_PLATFORM}: status={_s or '<empty>'}"
+                       f"{' ' + _code_part if _code_part else ''}{_at}: "
+                       f"platform health endpoint reported unhealthy")
+    if isinstance(result, str):
+        _s = result.strip().lower()
+        if _s in _HEALTH_OK_STATUSES:
+            return True, ""
+        return (False, f"{HEALTH_FAILURE_PLATFORM}: status={_s or '<empty>'}{_at}: "
+                       f"platform health endpoint reported unhealthy")
+    healthy = bool(result)
+    return (healthy, "" if healthy else
+            f"{HEALTH_FAILURE_PLATFORM}: empty_response{_at}: health probe returned no payload")
 
 
 class CloudSandboxBase:
@@ -545,6 +715,10 @@ class CloudProviderBase:
 
         健康时缓存 30s，不健康时缓存 5s（快速重试）。
         首次调用同步 ping 一次，之后惰性刷新。
+
+        Issue #5009：`healthy=false` 时 reason 必须非空且可定位——
+        异常经 `health_failure_reason()` 分类（checker/unreachable/platform），
+        子类返回 unhealthy 但无详情时兜底标注检查侧异常。
         """
         now = time.time()
         if self._health_cache:
@@ -554,17 +728,34 @@ class CloudProviderBase:
 
         # 缓存过期或首次——同步 ping
         try:
-            healthy = self._do_health_check()
-            self._health_cache = HealthStatus(healthy=healthy, last_check=now, reason="")
+            healthy, reason = split_health_result(self._do_health_check())
+            if healthy:
+                reason = ""
+            elif not reason:
+                _target = self._health_target()
+                reason = (f"{HEALTH_FAILURE_CHECKER}: no_detail"
+                          f"{f' @ {_target}' if _target else ''}: "
+                          f"provider '{self.provider_name}' reported unhealthy "
+                          f"without exception detail")
+            self._health_cache = HealthStatus(healthy=healthy, last_check=now, reason=reason)
         except Exception as e:
-            log.warning(f"health check failed: {e}")
-            self._health_cache = HealthStatus(healthy=False, last_check=now, reason=str(e))
+            reason = health_failure_reason(e, target_url=self._health_target())
+            log.warning(f"[{self.provider_name}] health check failed: {reason}")
+            self._health_cache = HealthStatus(healthy=False, last_check=now, reason=reason)
 
         self._health_cache_time = now
         return self._health_cache
 
-    def _do_health_check(self) -> bool:
-        """平台 API ping——子类实现。超时 1-2s。"""
+    def _health_target(self) -> str:
+        """健康检查探测目标 URL——子类 override 供 reason 定位。"""
+        return ""
+
+    def _do_health_check(self):
+        """平台 API ping——子类实现。超时 1-2s。
+
+        返回 ``bool``（兼容旧实现）或 ``(healthy, reason)``；后者可携带
+        可定位的失败原因（Issue #5009）。
+        """
         raise NotImplementedError
 
     def is_configured(self) -> bool:

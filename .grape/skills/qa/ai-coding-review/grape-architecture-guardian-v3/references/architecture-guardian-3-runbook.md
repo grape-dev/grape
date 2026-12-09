@@ -16,7 +16,8 @@ grape git-repo pulls comments list --owner "$REPO_OWNER" --repo "$REPO_NAME" --n
 ```
 
 - 从 payload/context 提取：**模式**（audit/design/plan/review/security/scale/verify）、审查对象（PR 编号或 commit sha/文件清单）、审查范围。
-- `$PR_NUMBER` 未注入 → 从 A2A payload 的 `pr_number` 取；仍缺 → `grape git-repo pulls list --owner "$REPO_OWNER" --repo "$REPO_NAME" --state open --json-out` 找待审 PR；无法确定 → 评论说明 + 收尾（next_step=reply_comment）。
+- `$PR_NUMBER` 应为派发注入的纯数字（Issue #5468），`pulls comments` / `pulls files` 直接用它；**未注入/非纯数字时回落 `events detail` payload 兜底（兼容旧派发）**：`grape events detail --seq {seq}` 的顶层 `pr_number` → `pull_request.number|iid` → `merge_request.number|iid` → `object_attributes.noteable_iid`（Note Hook on MR）→ `object_attributes.iid`（仅非 `note_hook_pr`；Note Hook 的 iid 是评论 id）→ PR URL（`.../pulls/<N>`、`.../merge_requests/<N>`）。仍缺 → `grape git-repo pulls list --owner "$REPO_OWNER" --repo "$REPO_NAME" --state open --json-out` 找待审 PR；无法确定 → 评论说明 + 收尾（next_step=reply_comment）。
+- `$ISSUE_NUMBER`：有值时直接用于 `issues detail` 与 A2A `issue_number`；显式为空且 `ISSUE_NUMBER_MISSING=1` = PR 无关联 Issue（派发已标注，不是变量缺失），此时跳过 Issue 相关命令，结论走 PR 评论，**不发起 A2A**。
 - 模式推断不出且上下文无法回答 → 按 `review`（最保守，产出唯一裁决）执行，并在报告首行标注「模式推断：review」。
 
 ### Step 1 · 模式执行矩阵（必做，先定模式再取材料）

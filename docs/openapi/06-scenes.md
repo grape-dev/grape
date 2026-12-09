@@ -30,14 +30,14 @@
 
 请求头：`Content-Type: application/json`
 
-请求体（CreateSceneRequest）：`{scene_id, name, description, scope: "repo"|"user", nodes: [SceneNodeInput], icon}`
+请求体（CreateSceneRequest）：`{scene_id, name, description, scope: "repo"|"user", nodes: [SceneNodeInput], icon, linked_repos: [{repo_key, branch}]}`
 
 > Issue #4041：场景节点可为**显式** `skill_id` 绑定 `user` 档个人技能（`skill` 名按名引用仍拒绝）。
 > 个人技能随场景全仓共享，前端须提示风险；复制/市场应用/体验一律剥离为 `skill_pending`（同仓复制同口径）。
 
 | Query | `repo`（可选） |
 | 出参 | `{"ok": true, ...}` |
-| 返回 | 200；400 scope 非法/参数缺失 |
+| 返回 | 200；400 scope 非法/参数缺失/关联仓库超 5 个；403 关联仓库无操作权限（Issue #3943） |
 
 ---
 
@@ -308,10 +308,10 @@
 
 请求头：`Content-Type: application/json`
 
-请求体（UpdateSceneRequest）：`{"name","description","nodes":[...]}`
+请求体（UpdateSceneRequest）：`{"name","description","nodes":[...],"linked_repos":[{repo_key, branch}]|null}`
 
 | 出参 | `{"ok": true}` |
-| 返回 | 200；404 |
+| 返回 | 200；400 关联仓库超 5 个；403 关联仓库无操作权限（Issue #3943）；404 |
 
 ---
 
@@ -360,11 +360,12 @@
 |------|------|:---:|------|
 | `work_branch` | string | 否 | 工作分支（默认 main） |
 | `custom_fields` | list | 否 | 自定义 key:value 数组 `[{key, value}]` |
+| `linked_repos` | list | 否 | 关联仓库 `[{repo_key, branch}]`，上限 5 个（Issue #3943） |
 | `custom_fields[].keep_value` | bool | 否 | Issue #885：密钥字段值未变更时置 `true`，服务端保留库内旧值（不回传明文；`is_secret` 空值或 `"********"` 掩码回显同样保留旧值） |
 
 | Path | `{scene_id}` |
 | 出参 | `{"ok": true}` |
-| 返回 | 200；400；404 |
+| 返回 | 200；400 关联仓库超 5 个；403 关联仓库无操作权限；404 |
 
 ---
 

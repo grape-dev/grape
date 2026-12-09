@@ -15,7 +15,7 @@ grape git-repo pulls comments list --owner "$REPO_OWNER" --repo "$REPO_NAME" --n
 ```
 
 - 提取：**模式**（audit / review）、审查对象（PR 编号 / commit sha / 文件清单）、审查范围与既有报告（防重复发布）。
-- `$PR_NUMBER` 未注入 → 取 A2A payload `pr_number`；仍缺 → `grape git-repo pulls list --owner "$REPO_OWNER" --repo "$REPO_NAME" --state open --json-out`；无法确定 → 评论说明 + 收尾（`next_step=reply_comment`）。
+- `$PR_NUMBER` 未注入/非纯数字 → 先回落 `grape events detail --seq {seq}` payload：顶层 `pr_number` → `pull_request.number|iid` → `merge_request.number|iid` → `object_attributes.noteable_iid`（Note Hook on MR）→ `object_attributes.iid`（仅非 `note_hook_pr`）→ PR URL；仍缺 → `grape git-repo pulls list --owner "$REPO_OWNER" --repo "$REPO_NAME" --state open --json-out`；无法确定 → 评论说明 + 收尾（`next_step=reply_comment`）。
 - 模式推断不出 → 按 `review`（最保守，产出唯一裁决）执行，报告首行标注「模式推断：review」。
 
 ### Step 1 · 模式判定与取材范围
@@ -110,15 +110,37 @@ python3 "$SKILL_DIR/scripts/dependency_inventory.py" "$REPO_PATH" --json        
 ```bash
 # PR 审查：发 PR 评论
 grape git-repo pulls comments create --owner "$REPO_OWNER" --repo "$REPO_NAME" --number "$PR_NUMBER" \
-  --json '{"body":"[QA Agent] 架构守护审查报告（PR #'"$PR_NUMBER"'｜head sha: {sha8}｜模式 review）\n\n{首屏裁决 + 四级统计 + Medium 清单 + 待决策条数}\n\n{报告正文}"}' --json-out
+  --json '{"body":"[QA Agent] 架构守护审查报告（PR #'"$PR_NUMBER"'｜head sha: `{sha8}`｜模式 review）\n\n{首屏裁决 + 四级统计 + Medium 清单 + 待决策条数}\n\n{报告正文}"}' --json-out
 
 # Issue 场景（无 PR 编号）：发 Issue 评论
 grape git-repo issues comments create --owner "$REPO_OWNER" --repo "$REPO_NAME" --number "$ISSUE_NUMBER" \
-  --json '{"body":"[QA Agent] 架构守护审计报告（Issue #'"$ISSUE_NUMBER"'｜模式 audit）\n\n{报告正文}"}' --json-out
+  --json '{"body":"[QA Agent] 架构守护审计报告（Issue #'"$ISSUE_NUMBER"'｜head sha: `{sha8}`｜模式 audit）\n\n{报告正文}"}' --json-out
 ```
 
-- 返回的 `comment id` 记入收尾 artifacts；已有同轮同 `head sha` 的报告（`[QA Agent]` 前缀）→ 不重复发布。
-- 发布失败重试 ≤3 次；仍失败 → 另一入口评论说明并标注人工介入（`pulls comments create` 422 时可降级 `issues comments create --number {PR_NUMBER}`）。
+> audit 模式无 PR：`{sha8}` 取**审查对象的仓库 HEAD 提交 sha**（`grape git-repo commits --owner ... --repo ... --per_page 1` 最新提交；或本次审查所依据 `--ref` 的 commit sha），**base 记 `N/A`**（Issue 场景无 PR base）。
+
+- 返回的 `comment id` 记入收尾 artifacts。
+- **重复派发核验口径（重复派发时必遵，含并行与串行；review / audit 两模式均适用）**：
+  - **判定先行（只读）**：发布前先读取既有 `[QA Agent]` 报告——review 模式取 `pulls comments list`，audit 模式取 `issues comments list`——提取其 head sha、base sha 与 `comment id`。**同轮以 head sha 为准**（base 仅记录，不作同轮判定依据）。
+    - **sha 数据源（两模式区分）**：review 模式「本次 head/base sha」取自 `grape git-repo pulls get` 的 `head.sha` / `base.sha`；audit 模式按上方审计模板口径取仓库 HEAD 提交 sha，base 为 `N/A`。既有 audit 报告正文可能未携带 sha：能提取则用，**缺失则在该项标注「既有报告未记录 sha，无法对比（N/A）」，不得推断为一致**。
+  - **同轮同 head sha（已有报告）**：**不重复发布完整报告**，但仍须发布**一条**简短核验评论（body 同样以 `[QA Agent]` 开头），必含（字段按模式区分）：
+    1. 本次 head sha，以及本次 base sha（review 模式必填；audit 模式写 `N/A`）；
+    2. 与既有报告的 head/base 漂移结论：**仅在双方该项数据均可得且相等时**写「一致，无漂移」；base 变动则写明 `base {old_base}→{new_base}`；既有报告缺该项数据则写「无法对比（N/A）」；
+    3. 既有报告 `comment id`（引用）；
+    4. 本次不重复发布完整报告的原因（同轮同 head sha）。
+    > 注意：**「不重复发布完整报告」≠「不发核验评论」**，核验评论是本口径的强制产出。
+    示例（字段按实际情况替换，`{...}` 为占位符；漂移结论按上述规则如实填写，不得预设「一致」）：
+    ```bash
+    # review 模式（PR）
+    grape git-repo pulls comments create --owner "$REPO_OWNER" --repo "$REPO_NAME" --number "$PR_NUMBER" \
+      --json '{"body":"[QA Agent] 架构守护审查核验（PR #'"$PR_NUMBER"'｜模式 review）：本次 head sha `{sha8}`、base `{base}`，与既有报告（comment id `{existing_id}`）head/base 经核对一致，无漂移；同轮同 head sha，不重复发布完整报告。"}' --json-out
+
+    # audit 模式（Issue）
+    grape git-repo issues comments create --owner "$REPO_OWNER" --repo "$REPO_NAME" --number "$ISSUE_NUMBER" \
+      --json '{"body":"[QA Agent] 架构守护审计核验（Issue #'"$ISSUE_NUMBER"'｜模式 audit）：本次 head sha `{sha8}`、base `N/A`，与既有报告（comment id `{existing_id}`）head sha 经核对一致，无漂移，base 为 N/A；同轮同 head sha，不重复发布完整报告。"}' --json-out
+    ```
+  - **head sha 已漂移（非同一提交）**：视为**新轮次**，按上文「发布报告」正常发布完整报告，并在报告首屏注明与既有报告的 sha 关系（如「上一轮 `{old_sha8}` → 本轮 `{new_sha8}`，base `{old_base}` → `{new_base}`（未变则写未变）」），同时引用既有报告 `comment id`。
+  - **发布后收尾与容错**：核验评论或新轮次报告发布即完成本轮发布（`comment id` 记入 artifacts）；**除核验评论/新轮次报告外不再新增业务写操作**，收尾与 A2A 仍按 Step 8 执行。发布失败重试 ≤3 次与降级口径沿用本节既有规则（`pulls comments create` 422 可降级 `issues comments create --number {PR_NUMBER}`）。
 
 ### Step 8 · 收尾 / 交办（必做，任何分支执行到最后）
 

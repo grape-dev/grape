@@ -240,6 +240,8 @@ def test_table_maintenance_messages_skipped_when_lock_held(monkeypatch):
     """table_maintenance_messages 锁被其它实例持有时不执行清理（正/反双向）。"""
     from src.domains.runtime.engine import table_maintenance as tm
 
+    # Issue #5434：清理默认停用；本契约验证锁语义，显式开启。
+    monkeypatch.setenv("GRAPE_TASK_MESSAGES_CLEANUP_ENABLED", "1")
     calls = []
     monkeypatch.setattr(tm, "_TABLE_MAINTENANCE_STARTUP_DELAY_SECONDS", 0)
     monkeypatch.setattr(tm, "_TABLE_MAINTENANCE_INTERVAL_SECONDS", 0.01)

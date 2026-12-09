@@ -49,8 +49,12 @@
         <div
           v-for="(node, i) in pipeNodes"
           :key="i"
-          :class="['pl__nd', { dim: nodeStatus(i) === 0, run: nodeStatus(i) === 1 }]"
-          @click="nodeClick(node)"
+           :class="[
+             'pl__nd',
+             { dim: nodeStatus(i) === 0, run: nodeStatus(i) === 1, focus: isFocusNode(node) },
+           ]"
+           :style="focusNodeStyle(node, i)"
+           @click="nodeClick(node, i)"
         >
           <!-- 执行中雷达扫描：与需求中心卡片（tsk-radar-sweep）同一视觉语言。
                此前这里只有 .pl__nd-dot 的 plPulse 缩放脉冲，节点卡片本身没有任何扫描效果，
@@ -210,8 +214,16 @@
 </template>
 
 <script setup>
-import { ref, computed, watch, onMounted, onBeforeUnmount } from 'vue'
+import { ref, computed, watch, onMounted, onBeforeUnmount, nextTick } from 'vue'
 import { stripRepoPrefix } from '../lib/repo-key.js'
+import {
+  STAGE_ORDER,
+  TAG_COLORS,
+  TAG_CLASSES,
+  normalizeStage,
+  nodeTag,
+  stageLabel as sharedStageLabel,
+} from '../lib/stage-meta.js'
 
 const G = globalThis
 
@@ -223,23 +235,17 @@ const HISTORY_PAGE = 100
 const pipeData = ref(props.data)
 const loadingMore = ref(false)
 let pollTimer = null
-const agentIds = ['vod', 'issue', 'coding', 'qa', 'sre']
-const tagCls = ['tg-v', 'tg-i', 'tg-c', 'tg-q', 'tg-s']
-const agentColors = ['#e86aa8', '#ff7a70', '#6fb4ff', '#b39bf2', '#ffc66e']
-const TAG_COLORS = {
-  vod: '#e86aa8',
-  issue: '#ff7a70',
-  coding: '#6fb4ff',
-  qa: '#b39bf2',
-  sre: '#ffc66e',
-  chat: '#67cbe8',
-}
+const agentIds = STAGE_ORDER
+const tagCls = STAGE_ORDER.map((id) => TAG_CLASSES[id])
+const agentColors = STAGE_ORDER.map((id) => TAG_COLORS[id])
 const MODE_ICONS = { emit: '→', waterfall: '◇', serial: '↻', parallel: '⇄' }
 
 const query = ref('')
 const appliedQuery = ref('')
 const page = ref(1)
 const activeIdx = ref(0)
+// Issue #5415: stage passed by EventView's "→ pipeline" entry; highlighted once.
+const focusStage = ref('')
 
 function t(key, params) {
   return G.I18N.t(key, params)
@@ -255,15 +261,7 @@ function agentLabel(idx) {
   return t(keys[idx]) || agentIds[idx]
 }
 function stageLabelFn(stage) {
-  const map = {
-    vod: 'pipeline.agent_vod',
-    issue: 'pipeline.agent_issue',
-    coding: 'pipeline.agent_coding',
-    qa: 'pipeline.agent_qa',
-    sre: 'pipeline.agent_sre',
-    done: 'pipeline.stage_done',
-  }
-  return map[stage] ? t(map[stage]) || stage : stage
+  return sharedStageLabel(stage, t)
 }
 
 const allPipes = computed(function () {
@@ -423,6 +421,15 @@ function nodeColor(node, i) {
   const tag = node.tag || node.id
   return TAG_COLORS[tag] || agentColors[i % agentColors.length]
 }
+// Issue #5415: EventView passes the event's stage so the matching node is
+// highlighted after landing; absent stage keeps the legacy focus(num) behavior.
+function isFocusNode(node) {
+  return !!focusStage.value && nodeTag(node) === focusStage.value
+}
+function focusNodeStyle(node, i) {
+  if (!isFocusNode(node)) return null
+  return { boxShadow: '0 0 0 2px ' + nodeColor(node, i) }
+}
 // 执行中雷达底色：取节点主题色 + 约 13% alpha 的扇形，旋转后形成扫描带
 function nodeRadarStyle(node, i) {
   const c = nodeColor(node, i)
@@ -471,13 +478,19 @@ function statusText(i) {
   if (sc === 5) return t('pipeline.status_skipped') || '已跳过'
   return t('pipeline.status_pending')
 }
-function nodeClick(node) {
+function nodeClick(node, i) {
+  // Issue #5394：灰节点（未执行）不做行为跳转，避免落到与需求无关的全量历史页。
+  if (nodeStatus(i) === 0) return
   const num = String(displayPipe.value.issue_id || '').replace(/^#/, '')
-  G.app.nav(node.tag || node.id, num)
+  const stage = (displayPipe.value.stages || [])[i] || {}
+  const seq = stage.latest_event && stage.latest_event.seq
+  G.app.nav(node.tag || node.id, num, seq ? { seq: seq } : undefined)
 }
 
 function selPipe(idx) {
   activeIdx.value = idx
+  // Manual selection is a new context: drop the incoming stage highlight.
+  focusStage.value = ''
 }
 function applySearch() {
   appliedQuery.value = query.value
@@ -689,16 +702,33 @@ function rowDblClick(idx) {
 }
 
 // focusIssueNum parity: preselect the issue's pipeline
-function focus(num) {
+// Issue #5415: optional stage highlights the matching node; legacy focus(num)
+// (stage omitted) keeps the exact previous behavior.
+function focus(num, stage) {
   const target = String(num).replace(/^#/, '')
   const idx = allPipes.value.findIndex(function (p) {
     return String(p.issue_id || '').replace(/^#/, '') === target
   })
+  // Issue #5415: only highlight the stage when the target row is actually
+  // selected; otherwise a not-yet-loaded issue would light a node with no row.
+  // Legacy focus(num) (stage omitted) keeps its exact previous behavior: select
+  // the row, clear any highlight, and do not scroll.
   if (idx >= 0) {
+    const focusId = normalizeStage(stage)
+    focusStage.value = focusId
     activeIdx.value = idx
     page.value = Math.floor(filteredPipes.value.indexOf(allPipes.value[idx]) / PER_PAGE) + 1
     clampPage()
+    if (focusId) scrollSelectedRow()
+  } else {
+    focusStage.value = ''
   }
+}
+function scrollSelectedRow() {
+  nextTick(function () {
+    const row = document.querySelector('.pl .pl__table tbody tr.sel')
+    if (row && row.scrollIntoView) row.scrollIntoView({ block: 'center' })
+  })
 }
 defineExpose({ focus })
 // 换数据源（重新 renderPipeline）时重置分页与选中
@@ -839,6 +869,10 @@ onBeforeUnmount(function () {
   box-shadow: var(--shadow-2);
   transform: translateY(-1px);
 }
+/* Issue #5415: node highlighted from EventView's stage entry. */
+.pl__nd.focus {
+  background: var(--c-bg-elevated);
+}
 .pl__nd-bar {
   position: absolute;
   top: 0;
@@ -893,6 +927,7 @@ onBeforeUnmount(function () {
 .pl__nd.dim {
   opacity: 0.5;
   filter: grayscale(0.6);
+  cursor: default;
 }
 .pl__nd.run {
   background: color-mix(in srgb, var(--c-warning) 12%, transparent);

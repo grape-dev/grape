@@ -162,6 +162,11 @@ def pr_update_triggers_subscription(payload: dict) -> bool:
 SKILL_RESOLVE_FAILED = "skill_resolve_failed"
 
 
+# === Issue #5204：push 驱动的 MR head 重解析单点实现在 pr_resync ===
+# （旧 push_target_branch / push_head_tip / push_requires_pr_resync 薄封装已删除：
+#  生产决策路径统一走 event_pipeline.note_push_event + git_repo_api 读侧重解析，
+#  这三个函数无任何生产调用，仅测试引用，属死代码，按 QA 意见清理。）
+
 FILE_EVENT_TYPES = {PUSH, PR_MERGED, PR_UPDATED}
 
 

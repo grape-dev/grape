@@ -213,7 +213,12 @@ async def start_mgmt_tasks(app) -> dict:
                 log.info(f"Help: help.html regenerated ({_n_help} sources)")
             except Exception as e:
                 log.warning(f"Help: help.html generation failed (kept last generated file): {e}")
-        asyncio.create_task(_regen_help_bg())
+        from src.kernel.help_page_gen import should_refresh_on_startup as _should_refresh_artifacts
+        if _should_refresh_artifacts():
+            asyncio.create_task(_regen_help_bg())
+        else:
+            # Issue #5179：测试期（TestClient(app) 触发 lifespan）不得写回受控生成物。
+            log.info("Help: skip startup regeneration in test environment")
 
         # OpenAPI 契约落盘：help/api/openapi.json（规范副本）+ static/openapi.json
         # 4 进程拆分后由 mgmt 作为契约 owner 合并四进程 spec（tasks/patrol/pipeline-handoff
@@ -227,7 +232,11 @@ async def start_mgmt_tasks(app) -> dict:
                 await dump_contract_with_retry(app)
             except Exception as e:  # 兜底：契约落盘不得影响启动
                 log.warning(f"OpenAPI: contract dump retry loop failed: {e}")
-        asyncio.create_task(_dump_contract_bg())
+        if _should_refresh_artifacts():
+            asyncio.create_task(_dump_contract_bg())
+        else:
+            # Issue #5179：测试期不落盘契约，避免把受跟踪的 openapi.json 改成 M。
+            log.info("OpenAPI: skip contract dump in test environment")
 
         # lease 模式：默认开启（方式 A），BOT_LEASE_DISABLED=true 退回旧模式
         from src.kernel.config import BOT_LEASE_DISABLED

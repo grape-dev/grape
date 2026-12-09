@@ -81,6 +81,7 @@
   "skill_config_tip": "技能配置",
   "placeholder": "问我任何问题...",
   "send": "发送",
+  "back_to_bottom": "回到底部",
   "upload_image": "上传图片",
   "upload_video": "上传视频",
   "video_tooltip": "支持 MP4/MOV/WebM 等常见格式，文件不超过 50MB；视频时长超过 2 分钟时，将截取前 2 分钟的关键帧进行分析",
@@ -248,5 +249,14 @@
   "engine_fail_reason": {
     "query_failed": "引擎查询失败",
     "runtime_domain_unavailable": "引擎服务不可用"
-  }
+  },
+  "file_tooltip": "上传文件（.xlsx/.csv/.txt/.md/.json，单个≤5MB）",
+  "remove_file": "移除文件",
+  "file_max_reached": "最多 {max} 个文件",
+  "file_max_exceeded": "最多 {max} 个文件，超出部分已忽略",
+  "file_too_large": "文件过大（单个≤5MB）",
+  "file_type_unsupported": "不支持的文件类型",
+  "file_unnamed": "文件",
+  "analyze_files_prompt": "请帮我分析这些文件",
+  "analyze_images_prompt": "请帮我分析这些图片"
 }

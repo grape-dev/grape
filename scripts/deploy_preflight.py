@@ -293,6 +293,108 @@ def check_contracts_registry(contracts_dir: str) -> Check:
     return c
 
 
+# Issue #5486：随仓库分发的组织流水线技能包（configs/pipelines.json scenes.org 引用）。
+ORG_SKILLS = ("org-intake-cli", "org-dispatch-cli", "org-aggregate-cli")
+
+
+def check_org_skill_bundles(skills_root: str | None = None) -> Check:
+    """Issue #5486 ①：组织三包交付一致性（随发布进入运行时技能目录）。
+
+    缺陷实例是部署实例 `.grape/skills` 停在旧快照，模板先于技能包生效导致建单被
+    预检拦截。发布前置断言三包存在且 SKILL.md + references 完整，缺失即阻断发布。
+    """
+    c = Check("org_skill_bundles")
+    root = Path(skills_root) if skills_root else (REPO / ".grape" / "skills")
+    problems: list[str] = []
+    for skill in ORG_SKILLS:
+        sdir = root / "org" / skill
+        if not (sdir / "SKILL.md").is_file():
+            problems.append(f"{skill}: SKILL.md 缺失")
+            continue
+        refs = sdir / "references"
+        if not refs.is_dir() or not any(refs.iterdir()):
+            problems.append(f"{skill}: references/ 缺失或为空")
+    if problems:
+        return c.fail(
+            f"组织技能包未随发布就位（{root / 'org'}）: " + "；".join(problems),
+            "确保 .grape/skills/org/ 随发布产物进入运行时技能目录（release_pack 的 "
+            "skills 子包 / sync_skills.sh 保留 org），否则组织场景建单会被预检拦截。")
+    c.detail = f"{root / 'org'}（{len(ORG_SKILLS)} 包）"
+    return c
+
+
+def _iter_pipeline_skill_refs(pipelines_path: Path):
+    """展开 configs/pipelines.json 全量场景节点的技能引用（去重保序）。"""
+    data = json.loads(Path(pipelines_path).read_text(encoding="utf-8"))
+    seen: set[tuple[str, int]] = set()
+    refs: list[dict] = []
+    for scene_name, scene in (data.get("scenes") or {}).items():
+        for node in (scene or {}).get("nodes") or []:
+            node = node if isinstance(node, dict) else {}
+            skill = str(node.get("skill") or "").strip()
+            if not skill:
+                continue
+            try:
+                sid = int(node.get("skill_id") or 0)
+            except (TypeError, ValueError):
+                sid = 0
+            key = (skill, sid)
+            if key in seen:
+                continue
+            seen.add(key)
+            refs.append({"scene": scene_name, "node": str(node.get("id") or node.get("tag") or ""),
+                         "skill": skill, "skill_id": sid})
+    return refs
+
+
+def _verify_skill_materializable(skill: str, skill_id: int = 0) -> tuple:
+    """包装唯一物化判据（便于单测替换），不在预检里重写解析链。"""
+    from src.domains.runtime.engine.service import verify_skill_materializable
+    return verify_skill_materializable(skill, skill_id=skill_id, allow_user=False)
+
+
+def check_pipeline_skills(pipelines_path: str | None = None, *,
+                          warn_only: bool = False) -> Check:
+    """Issue #5486 ②：configs/pipelines.json 全技能物化门禁。
+
+    逐技能复用 `verify_skill_materializable`（skill 表 / OBS / 本地目录 / 官方内置包），
+    缺失项输出「场景 / 节点 / 技能 / reason」。默认非零退出阻断发布，
+    `--warn-only` 保留紧急热修通道（仍打印告警，不失败）。
+    """
+    c = Check("pipeline_skills")
+    path = Path(pipelines_path) if pipelines_path else (REPO / "configs" / "pipelines.json")
+    if not path.is_file():
+        c.detail = f"pipelines 不存在，跳过: {path}"
+        return c
+    try:
+        refs = _iter_pipeline_skill_refs(path)
+    except Exception as exc:  # noqa: BLE001 - 配置损坏本身也要暴露
+        return c.fail(f"pipelines.json 解析失败（{path}）: {exc}",
+                      "修正 configs/pipelines.json 后重新发布")
+    missing: list[str] = []
+    for ref in refs:
+        try:
+            ok, reason, _sid = _verify_skill_materializable(ref["skill"], ref["skill_id"])
+        except Exception as exc:  # noqa: BLE001 - 判据自身异常按不可物化处理（保守）
+            ok, reason = False, f"materialization check failed: {exc}"
+        if ok:
+            continue
+        missing.append(
+            f"场景 {ref['scene']} / 节点 {ref['node'] or '-'} / "
+            f"技能 {ref['skill']} / reason {reason}")
+    if not missing:
+        c.detail = f"{path}（{len(refs)} 个技能引用全部可物化）"
+        return c
+    detail = "以下技能不可物化：\n  " + "\n  ".join(missing)
+    if warn_only:
+        c.detail = "WARN（--warn-only，未阻断）" + detail
+        return c
+    return c.fail(
+        detail,
+        "补齐缺失技能（随发布进入 .grape/skills 或登记 skill 表/OBS）后重新发布；"
+        "紧急热修可用 --warn-only 显式放行并留痕。")
+
+
 def check_db(path: str) -> tuple[Check, sqlite3.Connection | None]:
     c = Check("db_reachable")
     if not path or not Path(path).is_file():
@@ -825,7 +927,10 @@ def parse_ports(spec: str | None) -> dict[str, int]:
 def run(db_path: str, role: str, contracts_dir: str | None = None, *,
         nginx_text: str | None = None,
         ports: dict[str, int] | None = None, nginx_source: str = "",
-        nginx_sources: list[NginxSource] | None = None) -> list[Check]:
+        nginx_sources: list[NginxSource] | None = None,
+        pipelines_path: str | None = None,
+        warn_only: bool = False,
+        skills_root: str | None = None) -> list[Check]:
     """运行全部预检；nginx 入口优先级：nginx_sources > (nginx_text, nginx_source)。
 
     main() 恒传 nginx_sources（多文件逐条断言），nginx_text/nginx_source 仅保留
@@ -834,6 +939,7 @@ def run(db_path: str, role: str, contracts_dir: str | None = None, *,
     Issue #4506 复审：角色在入口统一归一化（systemd 用 server/event/worker），
     让 check_role、owned_tables_exist 与 import 探活看到同一个域，避免「按 server
     传给预检 → role_env 先 FAIL」的别名断链。
+    Issue #5486：skills 门禁默认阻断（warn_only=true 仅告警）。
     """
     role = _domain_of_role(role)
     checks: list[Check] = [
@@ -841,6 +947,8 @@ def run(db_path: str, role: str, contracts_dir: str | None = None, *,
         check_contracts_registry(contracts_dir or str(REPO / "contracts")),
         # Issue #4506：import 探活先于 DB 检查——DB 不可用时也要先暴露「包不完整」
         check_critical_imports(role),
+        check_org_skill_bundles(skills_root),
+        check_pipeline_skills(pipelines_path, warn_only=warn_only),
     ]
     db_check, conn = check_db(db_path)
     checks.append(db_check)
@@ -875,6 +983,14 @@ def main() -> int:
                     help="`nginx -T` 转储文件路径（与 --nginx-conf 等价）")
     ap.add_argument("--ports", default=os.environ.get("GRAPE_PROCESS_PORTS", ""),
                     help="覆盖端口事实源，如 worker=8083 或 mgmt=8081,event=8082,...")
+    ap.add_argument("--pipelines", default=os.environ.get("GRAPE_PIPELINES_PATH")
+                    or str(REPO / "configs" / "pipelines.json"),
+                    help="configs/pipelines.json 路径（默认仓库内文件）")
+    ap.add_argument("--skills-root", default=os.environ.get("GRAPE_SKILLS_DIR")
+                    or str(REPO / ".grape" / "skills"),
+                    help="运行时技能目录（默认 .grape/skills）")
+    ap.add_argument("--warn-only", action="store_true",
+                    help="技能物化门禁仅告警不阻断（紧急热修留痕）")
     args = ap.parse_args()
 
     if os.environ.get("DEVOPS_DB_BACKEND", "sqlite").lower() == "mysql":
@@ -896,7 +1012,9 @@ def main() -> int:
     db_path = args.db_path or str(REPO / "data" / "sessions.db")
     role = _domain_of_role(args.role)
     checks = run(db_path, args.role, args.contracts_dir,
-                 ports=ports, nginx_sources=nginx_sources)
+                 ports=ports, nginx_sources=nginx_sources,
+                 pipelines_path=args.pipelines, warn_only=args.warn_only,
+                 skills_root=args.skills_root)
     failed = [c for c in checks if not c.ok]
 
     if args.json:

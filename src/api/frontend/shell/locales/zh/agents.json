@@ -49,7 +49,9 @@
     "prev_page": "‹ 上一页",
     "next_page": "下一页 ›",
     "rows_per_page": "每页",
-    "page_info": "共 {{total}} 条 — 第 {{page}}/{{pages}} 页"
+    "page_info": "共 {{total}} 条 — 第 {{page}}/{{pages}} 页",
+    "back_to_pipeline": "返回流水线",
+    "from_context": "来自 Issue #{{issue}} · {{stage}}"
   },
   "config": {
     "im_title": "IM 配置",

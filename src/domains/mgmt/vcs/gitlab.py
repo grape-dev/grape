@@ -224,20 +224,47 @@ class GitLabProvider(GenericVcsProvider):
         return out
 
     def get_collaborator_permission(self, api_token, owner, repo, username):
+        # Issue #5472：不再吞异常返回 None。None 会被凭据校验当成「无法确认」而恒
+        # unknown，导致 401/403（机器人离仓/令牌被吊销）永远判不出失效。
+        # 语义分层（QA 复审回归修复）：
+        # - 「用户存在但非仓库成员」→ GitLab members 端点回 404，归一到
+        #   access_level=0（确定性无权限），托管预检据此回 403 PERMISSION_DENIED，
+        #   不能把 404 当上游故障折成 502；
+        # - 401/403（令牌失效/scope 不足）与 5xx/网络异常仍上抛，由调用方按状态码
+        #   分流 4xx=invalid / 5xx+网络=unknown。
+        users = self._http("GET", f"/users?username={username}", api_token)
+        uid = 0
+        if isinstance(users, list) and users and isinstance(users[0], dict):
+            uid = int(users[0].get("id", 0) or 0)
+        if not uid:
+            return {"access_level": 0, "permission": ""}
         try:
-            users = self._http("GET", f"/users?username={username}", api_token)
-            uid = 0
-            if isinstance(users, list) and users and isinstance(users[0], dict):
-                uid = int(users[0].get("id", 0) or 0)
-            if not uid:
-                return None
             m = self._http("GET", f"{self._pid(owner, repo)}/members/all/{uid}", api_token)
-            if isinstance(m, dict):
-                lvl = int(m.get("access_level", 0) or 0)
-                return {"access_level": lvl, "permission": "admin" if lvl >= self._GL_MAINTAINER else ""}
-            return None
-        except Exception:
-            return None
+        except Exception as e:  # noqa: BLE001
+            from src.domains.mgmt.user.repo_manager import _extract_http_code
+            if _extract_http_code(e) == 404:
+                # 用户存在但不是该仓库成员（GitLab members 端点 404 语义）。
+                return {"access_level": 0, "permission": ""}
+            raise
+        if isinstance(m, dict):
+            lvl = int(m.get("access_level", 0) or 0)
+            return {"access_level": lvl, "permission": "admin" if lvl >= self._GL_MAINTAINER else ""}
+        return {"access_level": 0, "permission": ""}
+
+    def revoke_token(self, token: str) -> bool:
+        """撤销当前 GitLab PAT（`DELETE /personal_access_tokens/self`，GitLab 15.4+）。
+
+        best-effort：机器人令牌被吊销/离仓后的失效清理与解除托管时调用；平台
+        不支持自撤销（旧版本）时返回 False，由凭据行删除兜底。
+        """
+        if not token:
+            return False
+        try:
+            self._http("DELETE", "/personal_access_tokens/self", token)
+            return True
+        except Exception as e:  # noqa: BLE001
+            log.warning(f"gitlab revoke_token failed: {e}")
+            return False
 
     def list_collaborators(self, api_token, owner, repo):
         members = self._http("GET", f"{self._pid(owner, repo)}/members/all?per_page=100", api_token)

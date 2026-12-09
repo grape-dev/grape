@@ -37,7 +37,7 @@ check('VIEWS 路由表在 flag=0 时过滤 plugins（#plugins 深链不恢复）
 });
 
 check('nav() 在 plugins 关闭时回退默认视图（popstate 兜底）', function () {
-  const i = APP.indexOf('function nav(view, param)');
+  const i = APP.indexOf('function nav(view, param, opts)');
   assert.ok(i >= 0, '未找到 nav 定义');
   const seg = APP.slice(i, i + 500);
   assert.ok(

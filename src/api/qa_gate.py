@@ -522,41 +522,114 @@ def _classify_qa_text(blob: str) -> str:
     return "unknown"
 
 
+_STRUCTURED_VERDICT_KEYS = ("verdict", "qa_verdict", "result_verdict")
+_VERDICT_PASS_TOKENS = ("pass", "passed", "ok", "approve", "approved",
+                        "success", "succeeded", "通过", "已通过")
+_VERDICT_FAIL_TOKENS = ("fail", "failed", "failure", "reject", "rejected",
+                        "block", "blocked", "不通过", "未通过", "失败", "驳回")
+
+
+def _normalize_verdict_token(value) -> str | None:
+    """把结构化显式 verdict 归一为 ``pass``/``fail``；无法识别返回 None。"""
+    _s = str(value or "").strip().lower()
+    if not _s:
+        return None
+    if _s in _VERDICT_PASS_TOKENS:
+        return "pass"
+    if _s in _VERDICT_FAIL_TOKENS:
+        return "fail"
+    return None
+
+
+def _qa_verdict_source(status: str, text: str,
+                       structured: dict | None = None) -> tuple[str, str]:
+    """单一取值入口：返回 ``(verdict, conclusion_text)``。
+
+    事实源优先级（Issue #5442）：
+    1. 事件终态 status（failed/cancelled 等直接 fail；running 类 unknown）；
+    2. 结构化显式 verdict（``verdict``/``qa_verdict``/``result_verdict``）；
+    3. 结构化 conclusion 文本（缺失时回退 result 文本）的分类结果；
+    4. 仅当 verdict 仍不可判定时，``next_step`` 才作兜底（a2a_coding → fail）。
+
+    ``next_step`` 缺失/截断或与已判定的 verdict 语义冲突时一律以 verdict 为准，
+    只记录告警，不改变结论。``conclusion_text`` 与 verdict 同源，供门评论正文引用，
+    避免头体分别取值造成矛盾。
+    """
+    _st = (status or "").strip().lower()
+    _raw = (text or "").strip()
+    if _st in ("failed", "failure", "error", "cancelled", "canceled"):
+        return "fail", _raw
+    if _st in ("running", "dispatched", "pending", "queued"):
+        return "unknown", _raw
+    if _st not in ("", "completed", "success", "succeeded"):
+        return "unknown", _raw
+
+    _structured_conclusion = ""
+    _next_step = ""
+    _explicit = None
+    if isinstance(structured, dict):
+        _structured_conclusion = str(structured.get("conclusion") or "").strip()
+        _next_step = str(structured.get("next_step") or "").strip().lower()
+        for _key in _STRUCTURED_VERDICT_KEYS:
+            _explicit = _normalize_verdict_token(structured.get(_key))
+            if _explicit:
+                break
+
+    _blob = _structured_conclusion or _raw
+    _text_verdict = _classify_qa_text(_blob) if _blob else "unknown"
+
+    if _explicit:
+        _verdict = _explicit
+        if _text_verdict in ("pass", "fail") and _text_verdict != _explicit:
+            log.warning(f"qa gate: structured verdict {_explicit} conflicts with "
+                        f"conclusion text ({_text_verdict}); verdict wins")
+    elif _text_verdict != "unknown":
+        _verdict = _text_verdict
+    elif _next_step.startswith("a2a_coding"):
+        _verdict = "fail"
+    else:
+        _verdict = "unknown"
+
+    if (_verdict in ("pass", "fail") and _next_step.startswith("a2a_coding")
+            and _verdict == "pass"):
+        log.warning("qa gate: next_step suggests a2a_coding but verdict is pass; "
+                    "verdict wins (next_step ignored)")
+    return _verdict, _blob
+
+
+def _verdict_consistent_reason(verdict: str, text: str) -> str:
+    """把正文引用文本收敛到与 verdict 一致，避免“结论=未通过 而措辞=通过”。
+
+    若引用文本自身的分类与权威 verdict 相反（典型：result 前置为“复审通过”但
+    整体被判 fail，或 next_step 截断导致误读），回退到 verdict 权威措辞并告警，
+    保证门评论头部结论与正文结论始终同向（Issue #5442 一致性兜底）。
+    """
+    _t = " ".join((text or "").split())
+    if verdict not in ("pass", "fail"):
+        return _t
+    if not _t:
+        return "通过" if verdict == "pass" else "未通过"
+    _excerpt = _t[:300]
+    _text_verdict = _classify_qa_text(_excerpt)
+    if _text_verdict in ("pass", "fail") and _text_verdict != verdict:
+        log.warning(f"qa gate: body/verdict mismatch (verdict={verdict}, "
+                    f"text={_text_verdict}); fall back to verdict authoritative value")
+        return "通过（详见 QA 事件原文）" if verdict == "pass" else "未通过（详见 QA 事件原文）"
+    return _excerpt
+
+
 def classify_qa_conclusion(status: str, text: str,
                            structured: dict | None = None) -> str:
-    """判定 QA 结论：``fail`` / ``pass`` / ``unknown``。
+    """判定 QA 结论：``fail`` / ``pass`` / ``unknown``（统一走 ``_qa_verdict_source``）。
 
     - status=failed/cancelled/error/failure → fail（Spec：取消同样视为未通过）；
     - running/dispatched/pending/queued → unknown（尚无结论）；
-    - completed 时优先使用结构化产出 ``archive.output``：
-      ``conclusion`` 作为结论文本，``next_step`` 指示需 coding 修复时兜底判 fail；
+    - completed 时优先使用结构化产出 ``archive.output``：显式 verdict 优先，
+      其次 ``conclusion`` 文本，``next_step`` 仅作不可判定时的兜底；
     - 无结构化时解析 result 文本（先剔除否定语境，失败语义优先，其次通过语义）；
       其中“无法通过/not passed”等否定式通过判 fail。
     """
-    _st = (status or "").strip().lower()
-    if _st in ("failed", "failure", "error", "cancelled", "canceled"):
-        return "fail"
-    if _st in ("running", "dispatched", "pending", "queued"):
-        return "unknown"
-    if _st not in ("", "completed", "success", "succeeded"):
-        return "unknown"
-
-    _blob = (text or "").strip()
-    _next_step = ""
-    if isinstance(structured, dict):
-        _structured_conclusion = str(structured.get("conclusion") or "").strip()
-        if _structured_conclusion:
-            _blob = _structured_conclusion
-        _next_step = str(structured.get("next_step") or "").strip().lower()
-    if not _blob:
-        # 结构化产出无 conclusion，但 next_step 明确交办 coding 修复 → 未通过。
-        if _next_step.startswith("a2a_coding"):
-            return "fail"
-        return "unknown"
-    _verdict = _classify_qa_text(_blob)
-    if _verdict == "unknown" and _next_step.startswith("a2a_coding"):
-        return "fail"
-    return _verdict
+    return _qa_verdict_source(status, text, structured=structured)[0]
 
 
 def qa_gate_check(repo_key: str, issue_number) -> dict:
@@ -577,11 +650,14 @@ def qa_gate_check(repo_key: str, issue_number) -> dict:
         if not _evt:
             return _result
         _result.update(event_seq=_evt.get("seq") or 0, status=_evt.get("status") or "")
-        _verdict = classify_qa_conclusion(_result["status"], _evt.get("result") or "",
-                                          structured=_evt.get("structured"))
+        # Issue #5442：verdict 与正文引用同源单次取值，头体由同一 verdict 派生。
+        _verdict, _conclusion_text = _qa_verdict_source(
+            _result["status"], _evt.get("result") or "",
+            structured=_evt.get("structured"))
         _result["conclusion"] = _verdict
+        _result["conclusion_text"] = _conclusion_text
         if _verdict == "fail":
-            _reason = " ".join((_evt.get("result") or "").split())[:300]
+            _reason = _verdict_consistent_reason(_verdict, _conclusion_text)
             _result["blocked"] = True
             _result["reason"] = _reason or f"qa {_result['status']}"
             log.info(f"qa gate: blocked {repo_key}/#{issue_number} "
@@ -607,9 +683,13 @@ def gate_or_annotate(repo_key: str, issue_number, pr_number: int = 0,
     _annotate_info = None
     if node_failure:
         _annotate_info = dict(_info or {})
+        # 节点失败语义本身就是失败；verdict 与正文一并归一到 fail，避免头体矛盾。
+        _annotate_info["conclusion"] = "fail"
         if not _annotate_info.get("reason"):
             _annotate_info["reason"] = (node_failure.get("reason")
                                         or "qa 节点失败")
+        _annotate_info["reason"] = _verdict_consistent_reason(
+            "fail", _annotate_info.get("reason") or "qa 节点失败")
         if not _annotate_info.get("status"):
             _annotate_info["status"] = node_failure.get("status") or ""
     elif _info.get("blocked"):
@@ -739,15 +819,28 @@ def annotate_qa_failure(repo_key: str, issue_number, qa_info: dict,
         _seq = int((qa_info or {}).get("event_seq") or 0)
         if not _num:
             return "skipped"
-        _reason = (qa_info or {}).get("reason") or "qa 未通过"
+        # Issue #5442：头部结论与正文引用均由同一权威 verdict 派生，单处渲染；
+        # 只有失败语义入口（未传结论时默认 fail），但若传入 verdict=pass 也不得
+        # 渲染出“未通过+整改”的矛盾文案。
+        _verdict = str((qa_info or {}).get("conclusion") or "").strip().lower()
+        if _verdict not in ("pass", "fail"):
+            _verdict = "fail"
+        _reason = _verdict_consistent_reason(
+            _verdict,
+            (qa_info or {}).get("reason")
+            or ("通过" if _verdict == "pass" else "qa 未通过"))
         _status = (qa_info or {}).get("status") or ""
         _token = _annotation_token(_seq, _status, _reason)
         _key = (repo_key, _num, _token)
         if _is_annotated(_key):
             return "skipped"
         _pr = int(pr_number or 0) or _latest_pr_number(repo_key, _num)
+        if _verdict == "pass":
+            _header = "[Grape QA Gate] ✅ QA 已通过，Issue 可按原逻辑自动关闭。"
+        else:
+            _header = "[Grape QA Gate] ⚠️ QA 未通过，Issue 暂不自动关闭。"
         _lines = [
-            "[Grape QA Gate] ⚠️ QA 未通过，Issue 暂不自动关闭。",
+            _header,
             "",
             f"- QA 结论：{_reason}",
             f"- QA 事件：seq {_seq}（status={_status or 'unknown'}）",
@@ -756,7 +849,10 @@ def annotate_qa_failure(repo_key: str, issue_number, qa_info: dict,
             _link = _pr_link(repo_key, _pr)
             _lines.append(f"- 关联 PR：#{_pr}" + (f"（{_link}）" if _link else ""))
         _lines.append("")
-        _lines.append("请完成整改并重新通过 QA 验证；QA 通过后将按原逻辑自动关闭。")
+        if _verdict == "pass":
+            _lines.append("QA 已通过，按原逻辑自动关闭。")
+        else:
+            _lines.append("请完成整改并重新通过 QA 验证；QA 通过后将按原逻辑自动关闭。")
         _lines.append(_token)
         _body = "\n".join(_lines)
         return _post_issue_comment(repo_key, _num, _body, _key)

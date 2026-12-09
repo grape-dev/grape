@@ -70,6 +70,14 @@ class RuntimeServiceRemote(RuntimeService):
                                         "keyword": keyword, "page": page, "page_size": page_size})
         return r or {"total": 0, "rows": []}
 
+    def event_seq_page(self, repo_keys: list, agent_type: str, seq: int,
+                       keyword: str = "", page_size: int = 10) -> "int | None":
+        r = self.client.post("/internal/events/seq-page",
+                             json_data={"repo_keys": list(repo_keys or []), "agent_type": agent_type,
+                                        "seq": int(seq), "keyword": keyword, "page_size": page_size})
+        page = (r or {}).get("page")
+        return int(page) if page else None
+
     def get_credential_health_rows(self) -> list:
         return self.client.get("/internal/credentials/health")
 

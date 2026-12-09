@@ -426,7 +426,11 @@ def _porcelain_entries(issue_dir: str, token: str = "", untracked_all: bool = Fa
 
 
 def _worktree_state(issue_dir: str, token: str = "") -> tuple:
-    """(脏文件数, HEAD 分支, HEAD sha12)；git 不可用 → (-1, '', '')。"""
+    """(脏文件数, HEAD 分支, HEAD 完整 sha)；git 不可用 → (-1, '', '')。
+
+    Issue #5474：HEAD 统一取完整 SHA，供 runtime_disposal payload.head.before
+    与自动自愈路径（_preserve_sha/worktree_head_sha）同粒度比对。
+    """
     entries = _porcelain_entries(issue_dir, token=token)
     if entries is not None:
         dirty = sum(1 for _flag, path in entries if not _is_ignored_dirt(path))
@@ -436,7 +440,7 @@ def _worktree_state(issue_dir: str, token: str = "") -> tuple:
             branch = (br.stdout or "").strip()
         sha = _run_git(["-C", issue_dir, "rev-parse", "HEAD"], token=token)
         if sha is not None and sha.returncode == 0:
-            head = (sha.stdout or "").strip()[:12]
+            head = (sha.stdout or "").strip()
         return dirty, branch, head
     return -1, "", ""
 
@@ -455,13 +459,36 @@ def _read_workspace_marker(issue_dir: str) -> dict:
         return {}
 
 
+def read_workspace_pr_head(issue_dir: str) -> dict:
+    """读取工作区标记中的 PR head 元数据（Issue #5241）。
+
+    返回 ``{"available": bool|None, "ref": str, "sha": str,
+    "head_check": str, "hint": str}``；非 PR 工作区/标记缺失时 available=None。
+    供执行侧把 ``pr_head_*`` 注入任务 env，让 Agent 在 Step 0 校验本地 HEAD。
+    """
+    marker = _read_workspace_marker(issue_dir)
+    if not marker or "pr_head_available" not in marker:
+        return {"available": None, "ref": "", "sha": "",
+                "head_check": "", "hint": ""}
+    return {
+        "available": bool(marker.get("pr_head_available")),
+        "ref": str(marker.get("pr_head_ref") or ""),
+        "sha": str(marker.get("pr_head_sha") or ""),
+        "head_check": str(marker.get("pr_head_head_check") or ""),
+        "hint": str(marker.get("pr_head_hint") or ""),
+    }
+
+
 def _write_workspace_marker(issue_dir: str, issue_num, agent_type: str,
                             baseline: str = "", task_id: str = "",
                             branch_delivered=None, branch_delivered_hint: str = "",
                             branch_delivered_aligned=None,
                             branch_delivered_head_check: str = "",
                             preset_gitdir_relocation_failed=None,
-                            preset_gitdir_relocation_error: str = "") -> None:
+                            preset_gitdir_relocation_error: str = "",
+                            pr_head_ref: str = "", pr_head_sha: str = "",
+                            pr_head_available=None, pr_head_head_check: str = "",
+                            pr_head_hint: str = "") -> None:
     """写入/刷新归属标记（issue_number/agent/baseline/task_id/created_at）。
 
     Issue #5139：``branch_delivered`` 非 None 时落 ``branch_delivered`` 元数据；
@@ -472,6 +499,10 @@ def _write_workspace_marker(issue_dir: str, issue_num, agent_type: str,
     「已按被审 PR head sha 对齐」。``branch_delivered_aligned`` /
     ``branch_delivered_head_check`` 单独记录对齐核验结论，供消费侧区分
     「分支存在但 head 未核验（degraded_unverified）」与「已对齐」。
+
+    Issue #5241：``pr_head_available`` 非 None 时落 PR head 元数据（ref/sha/可用性
+    与 HEAD 核验结论 ``pr_head_head_check``），供 Agent 在 Step 0 校验预置 worktree
+    是否已检出 PR head，未命中时按 ``pr_head_hint`` 切换/同步。
     """
     from datetime import datetime, timezone
     if baseline and is_local_baseline_sentinel(baseline):
@@ -518,6 +549,19 @@ def _write_workspace_marker(issue_dir: str, issue_num, agent_type: str,
         else:
             marker.pop("preset_gitdir_relocation_failed", None)
             marker.pop("preset_gitdir_relocation_error", None)
+        # Issue #5241：PR head 元数据（仅 PR 上下文写，非 PR 工作流不改动既有标记）
+        if pr_head_available is not None or pr_head_sha or pr_head_ref:
+            marker["pr_head_available"] = bool(pr_head_available) if pr_head_available is not None else bool(pr_head_sha)
+            marker["pr_head_ref"] = pr_head_ref or ""
+            marker["pr_head_sha"] = pr_head_sha or ""
+            if pr_head_head_check:
+                marker["pr_head_head_check"] = pr_head_head_check
+            else:
+                marker.pop("pr_head_head_check", None)
+            if pr_head_hint:
+                marker["pr_head_hint"] = pr_head_hint
+            else:
+                marker.pop("pr_head_hint", None)
         with open(_marker_path(issue_dir), "w", encoding="utf-8") as f:
             json.dump(marker, f, ensure_ascii=False, indent=1)
     except Exception as e:
@@ -1076,6 +1120,48 @@ def _resolve_base_branch(base: str, token: str = "", repo_key: str = "",
     return resolved, requested, reason
 
 
+def _resolve_baseline_commit(base: str, base_branch: str, token: str = "",
+                             repo_key: str = "", timeout: int = 120) -> tuple:
+    """Issue #5275：把基线 ref 解析成确定的 commit SHA 后再交给 ``--detach``。
+
+    ``git checkout --detach <arg>`` 的语义是「能解析为 commit 就检出，否则当路径
+    处理」：基线 ref 在裸镜不可解析时报 ``--detach does not take a path argument``。
+    因此这里先 ``rev-parse --verify --quiet <ref>^{commit}``；不可解析时按
+    ``_resolve_base_branch`` 口径 ``fetch`` 该分支一次后重试；仍不可解析返回
+    ``("", "baseline ref not resolvable: <ref>")``，让调用方显式走
+    ``WORKTREE_STAGE_BUILD_EXCEPTION``，不再把 git 的 pathspec 歧义报错当作最终错误。
+
+    Returns ``(sha, error)``；成功时 ``error`` 为空串。
+    """
+    branch = (base_branch or "").strip()
+    ref = f"origin/{branch}" if branch else ""
+
+    def _rev_parse(rev: str) -> str:
+        if not rev:
+            return ""
+        r = _run_git(["-C", base, "rev-parse", "--verify", "--quiet",
+                      f"{rev}^{{commit}}"], token=token)
+        if r is not None and r.returncode == 0:
+            return (r.stdout or "").strip()
+        return ""
+
+    # 先试 remote-tracking ref，再试原值本身（分支名 / SHA 形态）。
+    for cand in (ref, branch):
+        sha = _rev_parse(cand)
+        if sha:
+            return sha, ""
+    if branch:
+        # 本地不可解析 → 按基线解析口径 fetch 一次后重试。
+        _run_git_retry(["-C", base, "fetch", "--no-tags", "origin", branch],
+                       token=token, timeout=timeout, retries=2, base_delay=0.5,
+                       repo_key=repo_key)
+        for cand in (ref, branch):
+            sha = _rev_parse(cand)
+            if sha:
+                return sha, ""
+    return "", f"baseline ref not resolvable: {ref or branch or '<empty>'}"
+
+
 def _baseline_tip_info(issue_dir, expected: str, token: str = "") -> tuple:
     """#4410：采集 expected 基线的 tip sha（12 位）与生成（提交）时间。
 
@@ -1160,9 +1246,63 @@ def _metrics_self_heal_inc(stage: str, strategy: str) -> None:
             pass
 
 
+# ── Issue #5474：处置动作留痕（每次自愈/人工处置写一条 runtime_disposal） ──
+
+def _latest_failed_event_seq(repo_key: str, issue_id: str):
+    """该 Issue 最近一条 failed 事件的 seq（处置动作据此关联被处置的失败 attempt）。"""
+    try:
+        from src.domains.runtime.event_store import get_events
+        rows = get_events(repo_key, issue_id=issue_id or "", status="failed", limit=1)
+        return rows[0]["seq"] if rows else None
+    except Exception as e:  # noqa: BLE001 - 关联失败不阻断处置留痕
+        log.debug(f"disposal: latest failed event lookup failed repo={repo_key}: {e}")
+        return None
+
+
+def _record_workspace_disposal(repo_key: str, issue_num, agent_type: str, *,
+                               action_type: str, trigger: str = "auto",
+                               actor: str = "system", baseline_before: str = "",
+                               baseline_after: str = "", head_before: str = "",
+                               head_after: str = "", reason: str = "",
+                               source: str = "", task_id: str = "",
+                               event_seq=None) -> None:
+    """写处置动作轨迹（best-effort：异常只告警，绝不阻断处置/派发主链路）。
+
+    采集处置前后 baseline 与 HEAD，并与失败 attempt（最近 failed 事件）和本次
+    派发 attempt（task_id/event_seq）关联，供复盘侧仅凭 events 解释状态变化。
+    """
+    if not repo_key:
+        return
+    try:
+        from src.domains.runtime.engine.stall_observe import record_disposal_timeline
+        _iid = f"#{issue_num}" if issue_num else ""
+        _failed = _latest_failed_event_seq(repo_key, _iid)
+        record_disposal_timeline(
+            repo_key=repo_key, issue_id=_iid, agent_type=agent_type,
+            action_type=action_type, trigger=trigger, actor=actor,
+            baseline_before=baseline_before, baseline_after=baseline_after,
+            head_before=head_before, head_after=head_after, reason=reason,
+            source=source, task_id=task_id, event_seq=event_seq,
+            failed_event_seq=_failed,
+            idempotency_key=(f"disposal:{action_type}:{repo_key}:{_iid}:"
+                             f"{task_id or event_seq or 0}:{head_after or ''}"))
+    except Exception as e:  # noqa: BLE001 - 留痕增强不得改写处置结果
+        log.warning(f"disposal: record workspace disposal failed repo={repo_key} "
+                    f"issue={issue_num} action={action_type}: {e}")
+
+
+def _preserve_sha(issue_dir: str, ref: str, token: str = "") -> str:
+    """解析 preserved ref 指向的 commit sha（处置前 HEAD 口径，非 ref 名）。"""
+    if not ref:
+        return ""
+    r = _run_git(["-C", issue_dir, "rev-parse", ref], token=token)
+    return (r.stdout or "").strip() if r is not None and r.returncode == 0 else ""
+
 
 def _self_heal_diverged_branch(issue_dir, issue_num, agent_type, expected, branch_name,
-                               head, ahead, behind, token: str = "") -> bool:
+                               head, ahead, behind, token: str = "",
+                               task_id: str = "", event_seq=None,
+                               repo_key: str = "") -> bool:
     """Issue #4429：本流水线分支（feat/issue-*）真分叉时的自愈。
 
     只处理「工作区干净 + 属本流水线分支」：先 rebase origin/<baseline>（保留提交历史），
@@ -1199,6 +1339,15 @@ def _self_heal_diverged_branch(issue_dir, issue_num, agent_type, expected, branc
                  f"path={issue_dir} baseline={expected} strategy=rebase "
                  f"preserved={preserved or '-'} head={head} ahead={ahead} behind={behind}")
         _metrics_self_heal_inc("healed", "rebase")
+        _after_sha = _run_git(["-C", issue_dir, "rev-parse", "HEAD"], token=token)
+        _record_workspace_disposal(
+            repo_key, issue_num, agent_type,
+            action_type="baseline_realign", trigger="auto", actor="system",
+            baseline_before=expected, baseline_after=expected,
+            head_before=(_preserve_sha(issue_dir, preserved, token=token) or head),
+            head_after=((_after_sha.stdout or "").strip()
+                        if _after_sha is not None and _after_sha.returncode == 0 else ""),
+            reason="rebase", source="self_heal", task_id=task_id, event_seq=event_seq)
         return True
     # rebase 冲突/失败 → 回滚到分叉原点，改用 reset + 重放自有提交
     _run_git(["-C", issue_dir, "rebase", "--abort"], token=token)
@@ -1230,6 +1379,17 @@ def _self_heal_diverged_branch(issue_dir, issue_num, agent_type, expected, branc
                      f"commits={len(patches)} preserved={preserved or '-'} "
                      f"head={head} ahead={ahead} behind={behind}")
             _metrics_self_heal_inc("healed", "reset_replay")
+            _after_sha = _run_git(["-C", issue_dir, "rev-parse", "HEAD"], token=token)
+            _record_workspace_disposal(
+                repo_key, issue_num, agent_type,
+                action_type="baseline_realign", trigger="auto", actor="system",
+                baseline_before=expected, baseline_after=expected,
+                head_before=(_preserve_sha(issue_dir, preserved, token=token) or head),
+                head_after=((_after_sha.stdout or "").strip()
+                            if _after_sha is not None and _after_sha.returncode == 0
+                            else ""),
+                reason="reset_replay", source="self_heal", task_id=task_id,
+                event_seq=event_seq)
             return True
         # 重放失败：恢复原 tip（preserved ref 是提交不丢的最后保障），保持显式失败
         _run_git(["-C", issue_dir, "am", "--abort"], token=token)
@@ -1244,11 +1404,81 @@ def _self_heal_diverged_branch(issue_dir, issue_num, agent_type, expected, branc
         shutil.rmtree(tmpdir, ignore_errors=True)
 
 
+def _refresh_baseline_ref(issue_dir, expected: str, token: str = "",
+                          repo_key: str = "") -> tuple:
+    """Issue #5286：刷新基线 ref（`origin/<expected>` 与本地 `<expected>`）。
+
+    只刷新 ref，**不移动 HEAD、不做 ff/checkout**：inspector（qa/sre）工作区 HEAD 对齐
+    交付 sha 时，过期本地基线会让 `git diff <base>...HEAD` 把已合入产物误计入本次 PR。
+    fetch 失败（只读 gitdir/离线，#2245/#1891）仅告警并返回，沿用 mirror 已有 refs。
+
+    Returns:
+        (origin_sha, local_updated)：origin tip sha（取不到为空串）与本地 ref 是否更新。
+    """
+    if not expected:
+        return "", False
+    fetch = _run_git_retry(["-C", issue_dir, "fetch", "origin", expected],
+                           token=token, timeout=120, repo_key=repo_key)
+    if fetch is None or fetch.returncode != 0:
+        log.warning(f"workspace.baseline_ref_fetch_failed path={issue_dir} "
+                    f"baseline={expected} (keep existing refs)")
+        return "", False
+    tip = _run_git(["-C", issue_dir, "rev-parse", "--verify", "--quiet",
+                    f"origin/{expected}"], token=token)
+    origin_sha = (tip.stdout or "").strip() if tip is not None and tip.returncode == 0 else ""
+    if not origin_sha:
+        return "", False
+    # 本地基线分支若被其它 worktree 检出，改写 ref 会让其 HEAD 指向发生变化
+    # （等效移动那个工作树的 HEAD），故只刷新 origin ref 并显式告警。
+    # 探测失败时按「可能被检出」处理（fail-closed），避免极端抖动下改写别人检出的分支。
+    holder = _branch_checked_out_worktree(issue_dir, expected, token=token)
+    if holder is None:
+        log.warning(f"workspace.baseline_ref_local_skip path={issue_dir} "
+                    f"baseline={expected} (worktree probe failed; only origin ref refreshed)")
+        return origin_sha, False
+    if holder:
+        log.warning(f"workspace.baseline_ref_local_skip path={issue_dir} "
+                    f"baseline={expected} holder={holder} "
+                    f"(branch checked out elsewhere; only origin ref refreshed)")
+        return origin_sha, False
+    # 改写未被检出的本地基线分支前，若该 ref 存在 origin 未包含的本地提交（非快进），
+    # 先落 refs/grape-preserved/ 保底，避免静默覆盖未推送工作。
+    local_tip = _run_git(["-C", issue_dir, "rev-parse", "--verify", "--quiet",
+                          f"refs/heads/{expected}"], token=token)
+    local_sha = (local_tip.stdout or "").strip() if (
+        local_tip is not None and local_tip.returncode == 0) else ""
+    if local_sha and local_sha != origin_sha:
+        anc = _run_git(["-C", issue_dir, "merge-base", "--is-ancestor",
+                        local_sha, origin_sha], token=token)
+        if anc is None or anc.returncode != 0:
+            preserved_ref = (f"refs/grape-preserved/baseline-"
+                             f"{expected.replace('/', '-')}-{local_sha[:12]}")
+            pres = _run_git(["-C", issue_dir, "update-ref", preserved_ref, local_sha],
+                            token=token)
+            if pres is None or pres.returncode != 0:
+                log.warning(f"workspace.baseline_ref_preserve_failed path={issue_dir} "
+                            f"baseline={expected} sha={local_sha[:12]} "
+                            f"(skip local ref rewrite)")
+                return origin_sha, False
+            log.warning(f"workspace.baseline_ref_preserved path={issue_dir} "
+                        f"baseline={expected} sha={local_sha[:12]} ref={preserved_ref}")
+    upd = _run_git(["-C", issue_dir, "update-ref", f"refs/heads/{expected}", origin_sha],
+                   token=token)
+    if upd is None or upd.returncode != 0:
+        log.warning(f"workspace.baseline_ref_local_update_failed path={issue_dir} "
+                    f"baseline={expected} sha={origin_sha[:12]}")
+        return origin_sha, False
+    return origin_sha, True
+
+
 def _validate_issue_baseline(issue_dir, issue_num, agent_type, expected,
                              token: str = "", requested: str = "", repo_key: str = "",
                              strict_override=None, expected_branch: str = "",
                              pre_align_failed: str = "",
-                             skip_for_author_pr: bool = False) -> None:
+                             skip_for_author_pr: bool = False,
+                             baseline_refreshed: bool = False,
+                             task_id: str = "",
+                             event_seq=None) -> None:
     """#2514 闸门三：HEAD 与 origin/<expected> 的一致性显式校验（#4410 改「先自愈」）。
 
     `expected` 必须是 `_resolve_base_branch` 返回的 resolved 基线（已在远端核实）。
@@ -1277,8 +1507,22 @@ def _validate_issue_baseline(issue_dir, issue_num, agent_type, expected,
             requested=requested, repo_key=repo_key)
         return
     if is_inspector_agent(agent_type):
+        # Issue #5286：inspector 不走分支基线闸门（HEAD 对齐交付 sha），但基线 ref 必须
+        # 刷新——过期本地基线会让 qa `git diff <base>...HEAD` 把已合入产物误计入本次 PR。
+        # 仅刷新 origin/<expected> 与本地 <expected> ref；不移动 HEAD、不做 ff。
+        # `baseline_refreshed=True` 表示调用方（ensure_issue_worktree 检出 PR head 后）
+        # 已显式刷新过，避免同一 ensure 内重复支付一次 fetch。
+        if baseline_refreshed:
+            log.info(f"workspace baseline gate skipped for inspector agent={agent_type} "
+                     f"issue={issue_num} baseline={expected} "
+                     f"(baseline ref already refreshed after delivery checkout)")
+            return
+        _origin_sha, _local_updated = _refresh_baseline_ref(
+            issue_dir, expected, token=token, repo_key=repo_key)
         log.info(f"workspace baseline gate skipped for inspector agent={agent_type} "
-                 f"issue={issue_num} (head aligned to delivery)")
+                 f"issue={issue_num} baseline={expected} "
+                 f"origin_sha={(_origin_sha or '-')[:12]} "
+                 f"local_updated={_local_updated} (head aligned to delivery)")
         return
     # 显式 fetch 刷新该基线 ref（失败仅告警：只读 gitdir #2245/#1891，用 mirror 已有 refs 判）
     # B2 数值来源（架构守护整改 2026-11-28）：fetch timeout=120/retries=2/
@@ -1290,9 +1534,11 @@ def _validate_issue_baseline(issue_dir, issue_num, agent_type, expected,
     r = _run_git(["-C", issue_dir, "rev-list", "--left-right", "--count",
                   f"HEAD...origin/{expected}"], token=token)
     head = "unknown"
+    head_sha_full = ""
     sha = _run_git(["-C", issue_dir, "rev-parse", "HEAD"], token=token)
     if sha is not None and sha.returncode == 0:
-        head = (sha.stdout or "").strip()[:12]
+        head_sha_full = (sha.stdout or "").strip()
+        head = head_sha_full[:12]
     branch_name = ""
     br = _run_git(["-C", issue_dir, "rev-parse", "--abbrev-ref", "HEAD"], token=token)
     if br is not None and br.returncode == 0:
@@ -1323,6 +1569,16 @@ def _validate_issue_baseline(issue_dir, issue_num, agent_type, expected,
             return
         log.info(f"workspace.baseline_fast_forward issue={issue_num} agent={agent_type} "
                  f"path={issue_dir} baseline={expected} head={head} behind={behind}")
+        _ff_after = _run_git(["-C", issue_dir, "rev-parse", "HEAD"], token=token)
+        _record_workspace_disposal(
+            repo_key, issue_num, agent_type,
+            action_type="baseline_fast_forward", trigger="auto", actor="system",
+            baseline_before=expected, baseline_after=expected,
+            head_before=head_sha_full or head,
+            head_after=((_ff_after.stdout or "").strip()
+                        if _ff_after is not None and _ff_after.returncode == 0 else ""),
+            reason="fast_forward", source="gate", task_id=task_id,
+            event_seq=event_seq)
         return
     if ahead > 0 and behind > 0:
         # Issue #4410：真分叉不再直接阻断——先尝试自愈（旧实现这里必然 failed，
@@ -1342,7 +1598,8 @@ def _validate_issue_baseline(issue_dir, issue_num, agent_type, expected,
             return
         _align = align_diverged_worktree(issue_dir, issue_num, agent_type, expected,
                                          token=token, repo_key=repo_key, source="gate",
-                                         expected_branch=expected_branch)
+                                         expected_branch=expected_branch,
+                                         task_id=task_id, event_seq=event_seq)
         if _align.get("ok"):
             # 闸门内对齐发生在 save_baseline 之后，成功的 rebase 会改写树上文件；
             # 不刷新保真基线会让收尾 verify_fidelity 把基线带来的变更误报为「工作区被改动」。
@@ -2193,6 +2450,110 @@ def repo_base_integrity(repo_key: str) -> dict:
     return out
 
 
+# ---------------------------------------------------------------------------
+# Issue #5440：远端仓库 object format（SHA-1 / SHA-256）适配
+#
+# `git init --bare` 默认建 SHA-1 仓；若远端是 SHA-256，fetch 会以
+# 「mismatched algorithms」失败。这里统一提供格式检出/能力判定，供基线建仓与
+# 纳管前置校验复用。
+# ---------------------------------------------------------------------------
+OBJECT_FORMAT_SHA1 = "sha1"
+OBJECT_FORMAT_SHA256 = "sha256"
+#: bare 仓/远端 ref oid 长度 → object format（SHA-1=40，SHA-256=64 位十六进制）。
+_OID_LEN_TO_OBJECT_FORMAT = {40: OBJECT_FORMAT_SHA1, 64: OBJECT_FORMAT_SHA256}
+#: `git init --object-format=sha256` / `rev-parse --show-object-format` 起始版本。
+MIN_SHA256_GIT_VERSION = (2, 29, 0)
+#: git<2.29 等环境不支持目标格式时的稳定失败码（区别于网络类失败）。
+GIT_OBJECT_FORMAT_UNSUPPORTED = "GIT_OBJECT_FORMAT_UNSUPPORTED"
+
+_GIT_VERSION_RE = re.compile(r"git version (\d+)\.(\d+)(?:\.(\d+))?")
+_MISMATCH_SERVER_FORMAT_RE = re.compile(r"server (sha1|sha256)", re.IGNORECASE)
+
+
+def parse_git_version(text: str) -> tuple:
+    """`git version 2.34.1` → ``(2, 34, 1)``；无法解析返回 ``(0, 0, 0)``。"""
+    match = _GIT_VERSION_RE.search(str(text or ""))
+    if not match:
+        return (0, 0, 0)
+    return (int(match.group(1)), int(match.group(2)), int(match.group(3) or 0))
+
+
+def git_version_tuple() -> tuple:
+    """本机 git 版本（失败返回 ``(0, 0, 0)``，调用方按不支持处理）。"""
+    r = _run_git(["--version"], timeout=30)
+    if r is None or r.returncode != 0:
+        return (0, 0, 0)
+    return parse_git_version(r.stdout or "")
+
+
+def object_format_supported(fmt: str = OBJECT_FORMAT_SHA256,
+                            version: tuple | None = None) -> bool:
+    """目标 object format 是否被本机 git 支持。
+
+    SHA-1 恒支持；SHA-256 需 git>=2.29（``--object-format`` 起始版本）。
+    ``version`` 可显式传入便于测试/复用一次探测结果。
+    """
+    normalized = str(fmt or "").strip().lower()
+    if normalized in ("", OBJECT_FORMAT_SHA1):
+        return True
+    if normalized != OBJECT_FORMAT_SHA256:
+        return False
+    ver = version if version is not None else git_version_tuple()
+    return tuple(ver) >= MIN_SHA256_GIT_VERSION
+
+
+def oid_object_format(oid: str) -> str:
+    """按 oid 长度判定 object format（40→sha1，64→sha256，其它→空串）。"""
+    return _OID_LEN_TO_OBJECT_FORMAT.get(len(str(oid or "").strip()), "")
+
+
+def object_format_from_mismatch_stderr(stderr: str) -> str:
+    """从 fetch 的 ``mismatched algorithms`` 报错推断远端格式（兜底信号）。"""
+    match = _MISMATCH_SERVER_FORMAT_RE.search(str(stderr or ""))
+    return match.group(1).lower() if match else ""
+
+
+def repo_object_format(base: str) -> str:
+    """读取本地 bare 仓的 object format（``sha1``/``sha256``，失败返回空串）。"""
+    if not base or not os.path.isdir(base):
+        return ""
+    r = _run_git(["-C", base, "rev-parse", "--show-object-format"], timeout=30)
+    if r is None or r.returncode != 0:
+        return ""
+    fmt = (r.stdout or "").strip().lower()
+    return fmt if fmt in (OBJECT_FORMAT_SHA1, OBJECT_FORMAT_SHA256) else ""
+
+
+def detect_remote_object_format(repo_key: str, token: str = "",
+                                timeout: int = 30, scheme: str = "",
+                                provider: str = "", username: str = "",
+                                url: str = "") -> str:
+    """best-effort 检出远端 object format。
+
+    通过 ``git ls-remote --heads`` 的 ref oid 长度判定（SHA-1=40，SHA-256=64）。
+    空仓/网络/鉴权失败返回空串（未知，调用方回落 SHA-1 并由 fetch 报错兜底）。
+    """
+    try:
+        target = url or clone_url_for(repo_key)
+    except Exception as e:  # noqa: BLE001 - URL 派生出错 → 未知格式
+        log.warning(f"repogit object format: clone url derive failed {repo_key}: {e}")
+        return ""
+    if not target:
+        return ""
+    r = _run_git_retry(["ls-remote", "--heads", target], token=token,
+                       timeout=timeout, scheme=scheme, provider=provider,
+                       username=username, repo_key=repo_key, retries=1,
+                       abort_on_timeout=True)
+    if r is None or r.returncode != 0:
+        return ""
+    for line in (r.stdout or "").splitlines():
+        oid = line.split("\t", 1)[0].split(" ", 1)[0].strip()
+        fmt = oid_object_format(oid)
+        if fmt:
+            return fmt
+    return ""
+
+
 def heal_repo_base_for_requeue(repo_key: str) -> dict:
     """重排前对 repo_base 做完整性检查，**仅在损坏时**清理重建用目录（Issue #5006）。
 
@@ -2243,6 +2604,10 @@ def ensure_repo_base(repo_key: str, token: str = "", issue_num=None,
     可覆盖，并按任务生效的 no_progress 阈值收敛）；超时/网络失败分别落
     `GIT_FETCH_TIMEOUT` / `GIT_FETCH_NETWORK`，不再写 `WORKSPACE_WORKTREE_CONFLICT`；
     起止与失败写入事件 agent_logs（repo_key/耗时/git 退出码）。
+
+    Issue #5440：建裸库前先检出远端 object format（SHA-1/SHA-256），按实际格式
+    ``git init --bare --object-format=<fmt>``；已有 base 与远端格式不一致时复用
+    corrupt 清理路径幂等重建，fetch ``mismatched algorithms`` 作为兜底信号。
     """
     base = repo_base_dir(repo_key)
     url = clone_url_for(repo_key)
@@ -2281,6 +2646,26 @@ def ensure_repo_base(repo_key: str, token: str = "", issue_num=None,
                              error_code=_code, stderr=_err_text[:300])
         return None
 
+    # Issue #5440：先检出远端 object format（SHA-1/SHA-256）。空串=未知，回落 SHA-1，
+    # 由 fetch 的 mismatched algorithms 报错兜底重建。
+    # 热路径优化：已有健康 base、格式可读且 origin 指向同一 URL 时跳过网络 ls-remote
+    #（每次建树都联网成本高）；远端若已切换格式，后续 fetch 的 mismatched algorithms
+    # 兜底会触发清理重建。
+    _pre_integ = repo_base_integrity(repo_key)
+    _pre_local_fmt = repo_object_format(base) if _pre_integ.get("exists") else ""
+    _origin_url = ""
+    if _pre_integ.get("healthy") and _pre_local_fmt:
+        _ru = _run_git(["-C", base, "remote", "get-url", "origin"], timeout=30)
+        if _ru is not None and _ru.returncode == 0:
+            _origin_url = (_ru.stdout or "").strip()
+    if _pre_integ.get("healthy") and _pre_local_fmt and _origin_url and _origin_url == url:
+        _remote_object_format = _pre_local_fmt
+    else:
+        _remote_object_format = detect_remote_object_format(
+            repo_key, token=token, timeout=_timeout, scheme=_scheme,
+            provider=_provider, username=_clone_user)
+    log.info(f"repo_base object_format repo_key={repo_key} "
+             f"remote={_remote_object_format or 'unknown'}")
     def _fail(op: str, r, stderr: str, code: str = ""):
         code = code or classify_repo_base_error(r)
         elapsed = round(time.time() - _t0, 3)
@@ -2301,6 +2686,54 @@ def ensure_repo_base(repo_key: str, token: str = "", issue_num=None,
                                  issue_num=issue_num, agent_type=agent_type,
                                  error_code=code)
 
+    def _init_bare_and_remote(fmt: str) -> bool:
+        """按 object format 建 bare 仓并挂 origin；失败已落现场，返回 False。"""
+        if not object_format_supported(fmt):
+            _ver = ".".join(str(x) for x in git_version_tuple())
+            _stderr = (f"git {_ver} does not support object-format={fmt} "
+                       f"(requires git>=2.29)")
+            log.warning(f"repogit init unsupported object format {repo_key}: {_stderr}")
+            _fail("init", None, _stderr, code=GIT_OBJECT_FORMAT_UNSUPPORTED)
+            return False
+        os.makedirs(os.path.dirname(base), exist_ok=True)
+        _init_args = ["init", "--bare"]
+        if fmt != OBJECT_FORMAT_SHA1:
+            _init_args.append(f"--object-format={fmt}")
+        _init_args.append(base)
+        r = _run_git_retry(_init_args, token=token, scheme=_scheme,
+                           provider=_provider, username=_clone_user,
+                           timeout=_timeout, abort_on_timeout=True)
+        if r is None or r.returncode != 0:
+            _stderr = (r.stderr if r is not None else "git exec failed") or ""
+            log.warning(f"repogit init failed {repo_key}: {_stderr[:300]}")
+            # Issue #3923：init 失败同样写失败现场——不写会导致
+            # worktree_failure_error 为空、任务不阻断而在无工作区状态继续执行
+            _fail("init", r, _stderr)
+            return False
+        r = _run_git_retry(["-C", base, "remote", "add", "origin", url], token=token, scheme=_scheme,
+                           provider=_provider, username=_clone_user,
+                           timeout=_timeout, abort_on_timeout=True)
+        if r is None or r.returncode != 0:
+            _stderr = (r.stderr if r is not None else "git exec failed") or ""
+            log.warning(f"repogit remote add failed {repo_key}: {_stderr[:300]}")
+            _fail("remote_add", r, _stderr)
+            return False
+        return True
+
+    def _fetch_origin():
+        return _run_git_retry(
+            ["-C", base, "fetch", "--prune", "origin",
+             "+refs/heads/*:refs/remotes/origin/*", "+refs/tags/*:refs/tags/*"],
+            token=token, scheme=_scheme, provider=_provider, username=_clone_user,
+            timeout=_timeout, abort_on_timeout=True)
+
+    def _cleanup_for_mismatch(reason: str) -> None:
+        """格式不匹配：复用 corrupt 自愈路径幂等清理 bare 镜像（可重建缓存）。"""
+        log.warning(f"repo_base {reason} repo_key={repo_key} base={base} "
+                    f"-> cleanup and rebuild")
+        _repo_base_event_log(event_seq, "cleanup", repo_key, reason=reason)
+        _cleanup_repo_base_dir(base, repo_key, reason)
+
     with _repo_lock(base):
         try:
             _integ = repo_base_integrity(repo_key)
@@ -2310,36 +2743,52 @@ def ensure_repo_base(repo_key: str, token: str = "", issue_num=None,
                 _repo_base_event_log(event_seq, "cleanup", repo_key,
                                      reason=_integ.get("reason") or "")
                 _cleanup_repo_base_dir(base, repo_key, _integ.get("reason") or "")
+            # Issue #5440：已有基线格式与远端不一致 → 复用 corrupt 自愈路径幂等重建。
+            _current_fmt = repo_object_format(base)
+            if (_remote_object_format and _current_fmt
+                    and _current_fmt != _remote_object_format):
+                _cleanup_for_mismatch(
+                    f"object_format_mismatch local={_current_fmt} "
+                    f"remote={_remote_object_format}")
+                _current_fmt = ""
             if not os.path.isdir(base):
-                os.makedirs(os.path.dirname(base), exist_ok=True)
-                r = _run_git_retry(["init", "--bare", base], token=token, scheme=_scheme,
-                              provider=_provider, username=_clone_user,
-                              timeout=_timeout, abort_on_timeout=True)
-                if r is None or r.returncode != 0:
-                    _stderr = (r.stderr if r is not None else "git exec failed") or ""
-                    log.warning(f"repogit init failed {repo_key}: {_stderr[:300]}")
-                    # Issue #3923：init 失败同样写失败现场——不写会导致
-                    # worktree_failure_error 为空、任务不阻断而在无工作区状态继续执行
-                    _fail("init", r, _stderr)
+                _target_fmt = _remote_object_format or OBJECT_FORMAT_SHA1
+                if not _init_bare_and_remote(_target_fmt):
                     return None
-                r = _run_git_retry(["-C", base, "remote", "add", "origin", url], token=token, scheme=_scheme,
-                                provider=_provider, username=_clone_user,
-                                timeout=_timeout, abort_on_timeout=True)
-                if r is None or r.returncode != 0:
-                    _stderr = (r.stderr if r is not None else "git exec failed") or ""
-                    log.warning(f"repogit remote add failed {repo_key}: {_stderr[:300]}")
-                    _fail("remote_add", r, _stderr)
-                    return None
-            r = _run_git_retry(["-C", base, "fetch", "--prune", "origin", "+refs/heads/*:refs/remotes/origin/*",
-                                "+refs/tags/*:refs/tags/*"], token=token, scheme=_scheme,
-                               provider=_provider, username=_clone_user,
-                               timeout=_timeout, abort_on_timeout=True)
+                _current_fmt = _target_fmt
+            r = _fetch_origin()
             if r is None or r.returncode != 0:
                 _stderr = (r.stderr if r is not None else "git exec failed") or ""
-                log.warning(f"repogit fetch failed {repo_key}: {_stderr[:300]}")
-                # Issue #3923：建树失败要能透传 git 原文与失败阶段（不落 not_configured）
-                _fail("fetch", r, _stderr)
-                return None
+                # Issue #5440 兜底：格式检出未知但 fetch 报 mismatched algorithms →
+                # 按报错里的 server 格式清理重建后重试一次。
+                _inferred_fmt = ""
+                if "mismatched algorithms" in _stderr.lower():
+                    _inferred_fmt = object_format_from_mismatch_stderr(_stderr)
+                if (_inferred_fmt and _inferred_fmt != _current_fmt
+                        and object_format_supported(_inferred_fmt)):
+                    _cleanup_for_mismatch(
+                        f"object_format_mismatch_fetch local={_current_fmt} "
+                        f"remote={_inferred_fmt}")
+                    # init/remote_add 失败已在 _init_bare_and_remote 内按真实 op 落现场
+                    # （如 GIT_OBJECT_FORMAT_UNSUPPORTED），此处直接返回，避免被 fetch
+                    # 失败覆盖成 GIT_FETCH_NETWORK。
+                    if not _init_bare_and_remote(_inferred_fmt):
+                        return None
+                    _current_fmt = _inferred_fmt
+                    r = _fetch_origin()
+                    _stderr = (r.stderr if r is not None else "git exec failed") or ""
+                if r is None or r.returncode != 0:
+                    log.warning(f"repogit fetch failed {repo_key}: {_stderr[:300]}")
+                    # Issue #3923：建树失败要能透传 git 原文与失败阶段（不落 not_configured）
+                    _fail("fetch", r, _stderr)
+                    return None
+            # 空仓可运行：全新仓库（远端 0 分支）是合法初始态，不应被阻断。fetch 已
+            # 成功时由 _seed_empty_repo_base 内部确认 0 refs 后播种（探测失败不播种）。
+            _seeded_branch = _seed_empty_repo_base(
+                base, work_branch or "", repo_key=repo_key, event_seq=event_seq)
+            if _seeded_branch:
+                log.info(f"repo_base empty-repo seeded repo_key={repo_key} "
+                         f"branch={_seeded_branch}")
             # Issue #3923：裸仓 HEAD 必须在 refs/heads/* 下。历史现场里 HEAD 被写成
             # `ref: refs/remotes/origin/<baseline>`（远程跟踪引用），此后每次
             # `git worktree add` 都必然 `fatal: HEAD not found below refs/heads!`。
@@ -2453,6 +2902,83 @@ def _linked_repo_token(repo_key: str, env: dict = None) -> str:
     except Exception as e:
         log.warning(f"linked repo token resolve failed for {repo_key}: {e}")
         return ""
+
+
+def target_linked_repos_from_env(env: dict = None) -> list:
+    """解析 Issue #4996 显式标记的实现仓库集合。"""
+    raw = ((env or {}).get("GRAPE_LINKED_REPOS")
+           or os.environ.get("GRAPE_LINKED_REPOS", ""))
+    if not raw:
+        return []
+    try:
+        import json
+        items = json.loads(raw)
+        if not isinstance(items, list):
+            raise ValueError("GRAPE_LINKED_REPOS must be a JSON list")
+        return [item for item in items
+                if isinstance(item, dict) and item.get("target")
+                and str(item.get("repo_key") or "").strip()]
+    except Exception as e:
+        log.warning(f"target linked repos env parse failed: {e}")
+        return []
+
+
+def target_repo_writable_block(target_repos: list, agent_type: str, issue_num,
+                                env: dict = None, task_id: str = "",
+                                pr_number: str = "", record: bool = True):
+    """Issue #4996：开工前探测实现仓库并返回 fail-closed 阻断结果。
+
+    返回 ``(block, worktrees)``：任一实现仓库不可写时 block 为
+    ``{"_error", "_started": False, "target_repo_key"}``；全部可写时为 ``(None, [...])``。
+    实现仓库由派发 env 中 ``target=true`` 显式标记；普通 linked repo 不参与强前置。
+    """
+    if not is_git_agent(agent_type):
+        return None, []
+    worktrees = []
+    for item in (target_repos or []):
+        if not isinstance(item, dict) or not item.get("target"):
+            continue
+        rk = str((item or {}).get("repo_key") or "").strip()
+        if not rk:
+            return ({"_error": ("[target_repo_unresolved] 实现仓库声明无效：repo_key 为空；"
+                                "任务已在前置阶段阻断。降级交付方式：在 Issue 评论提供内联补丁。"),
+                     "_started": False, "target_repo_key": ""},
+                    worktrees)
+        branch = str((item or {}).get("branch") or "")
+        token = _linked_repo_token(rk, env)
+        reason = ""
+        if not token:
+            reason = "credential_missing（任务未派发该仓库可用 git 凭据）"
+        else:
+            try:
+                wt = ensure_issue_worktree(
+                    rk, agent_type, issue_num, token=token, work_branch=branch,
+                    task_id=task_id, pr_number=pr_number)
+                if wt:
+                    status = ensure_worktree_git_writable(rk, wt, token=token)
+                    if status.get("writable"):
+                        worktrees.append({"repo_key": rk, "branch": branch,
+                                          "worktree_dir": wt})
+                        continue
+                    reason = (f"git metadata not writable ({status.get('reason') or 'unknown'})")
+                else:
+                    reason = worktree_failure_error(
+                        rk, issue_num=issue_num, agent_type=agent_type) or "worktree build failed"
+            except WorkspaceBaselineError as exc:
+                reason = f"workspace baseline guard: {exc}"
+            except Exception as exc:
+                reason = f"worktree build failed: {exc}"
+        msg = (f"[target_repo_unavailable] {rk} 不可写或不可建树：{reason}；"
+               "任务已在前置阶段阻断。降级交付方式：在 Issue 评论提供内联补丁。")
+        if record:
+            _record_worktree_failure(rk, WORKTREE_STAGE_TARGET_WRITABLE, reason,
+                                     issue_num=issue_num, agent_type=agent_type)
+        log.error(f"repogit workspace.target_repo_unavailable repo={rk} "
+                  f"issue={issue_num} agent={agent_type} reason={reason}")
+        return ({"_error": msg, "_started": False, "target_repo_key": rk},
+                worktrees)
+    return None, worktrees
+
 
 def ensure_linked_repo_worktrees(linked_repos: list, agent_type: str, issue_num,
                                   token: str = "", env: dict = None,
@@ -2911,6 +3437,107 @@ def _has_any_origin_ref(base: str, token: str = "") -> bool:
     return bool(_probe_origin_refs(base, token=token))
 
 
+# 空仓播种固定值（CS2-01）：合成提交身份、默认基线、提交说明集中在此，便于统一调整。
+_EMPTY_SEED_AUTHOR = "grape-bot"
+_EMPTY_SEED_EMAIL = "bot@grape.local"
+_EMPTY_SEED_BRANCH = "main"
+_EMPTY_SEED_MESSAGE = "chore: initialize empty repository"
+
+
+def _seed_git(base: str, args: list, env: dict):
+    """空仓播种的本地 git 执行入口（CS5-14）：统一超时与异常归一，不走网络/鉴权。"""
+    try:
+        return subprocess.run(
+            ["git", "-C", base] + args,
+            input="" if args and args[0] == "mktree" else None,
+            capture_output=True, text=True, env=env,
+            timeout=_BRANCH_MIRROR_FETCH_TIMEOUT)
+    except Exception as e:  # noqa: BLE001 - 播种失败不得反噬建树主流程
+        log.warning(f"repogit empty-repo seed git call failed {args[:1]}: {e}")
+        return None
+
+
+def _make_empty_root_commit(base: str, env: dict):
+    """造一个空树的 root 提交并返回其 sha；任一步失败返回 None（CS1-01 拆分）。"""
+    _tm = _seed_git(base, ["mktree"], env)
+    _tree = ((_tm.stdout if _tm is not None else "") or "").strip()
+    if _tm is None or _tm.returncode != 0 or not _tree:
+        log.warning(f"repogit empty-repo seed: mktree failed: "
+                    f"{(_tm.stderr if _tm is not None else 'git exec failed')[:200]}")
+        return None
+    _cm = _seed_git(base, ["commit-tree", _tree, "-m", _EMPTY_SEED_MESSAGE], env)
+    _commit = ((_cm.stdout if _cm is not None else "") or "").strip()
+    if _cm is None or _cm.returncode != 0 or not _commit:
+        log.warning(f"repogit empty-repo seed: commit-tree failed: "
+                    f"{(_cm.stderr if _cm is not None else 'git exec failed')[:200]}")
+        return None
+    return _commit
+
+
+def _seed_empty_repo_base(base: str, branch: str = "", repo_key: str = "",
+                          event_seq=None) -> "str | None":
+    """空仓（远端 0 分支）自动播种一个空根提交，使 worktree 可建。
+
+    为什么需要：全新仓库（远端 0 分支）是**合法初始态**，coding 任务本应能把第一笔
+    提交/分支建出来。但 `git worktree add ... origin/<baseline>` 在远端无任何分支时
+    必然 `fatal: invalid reference: origin/<baseline>`，任务被 empty_repo 阻断——等于
+    「因为仓库还没有代码，所以不许它第一次产出代码」。这里只在**确认**空仓（本地
+    mirror 0 个 origin ref，探测失败不算）时，用空的 root commit 在本地 mirror 造出
+    `refs/remotes/origin/<baseline>` 与 `origin/HEAD`：纯本地、不写远端；agent 完成后的
+    正常交付 push 会把首笔提交带上远端，成为该仓的初始提交。
+
+    返回播种的分支名；非空仓 / 探测失败 / ref 已存在 / 播种失败 → None
+    （保持既有 empty_repo 归因，不静默吞掉失败）。
+    """
+    if not base or not os.path.isdir(base):
+        return None
+    # CS3-08：必须**确认** 0 refs（探测返回 False）才播种；None=探测失败时 fail-closed
+    # 不播种，避免把非空仓误判为空仓、凭空造出 ref 与远端真实历史脱节。
+    if _probe_origin_refs(base, token="") is not False:
+        return None
+    # CS5-16/Critical-1：local-* 哨兵不得作为基线（#5325），归一为真实默认分支。
+    br = (branch or "").strip()
+    if not br or br.startswith("-") or is_local_baseline_sentinel(br):
+        br = _EMPTY_SEED_BRANCH
+    ref = f"refs/remotes/origin/{br}"
+    # 幂等：ref 已在（并发/重复调用）→ 本轮未播种，返回 None（CS2-04 不谎报 seeded）。
+    _chk = _seed_git(base, ["show-ref", "--verify", "--quiet", ref], os.environ.copy())
+    if _chk is not None and _chk.returncode == 0:
+        return None
+    env = os.environ.copy()
+    env.update({
+        "GIT_AUTHOR_NAME": _EMPTY_SEED_AUTHOR,
+        "GIT_AUTHOR_EMAIL": _EMPTY_SEED_EMAIL,
+        "GIT_COMMITTER_NAME": _EMPTY_SEED_AUTHOR,
+        "GIT_COMMITTER_EMAIL": _EMPTY_SEED_EMAIL,
+        "GIT_TERMINAL_PROMPT": "0",
+    })
+    _commit = _make_empty_root_commit(base, env)
+    if not _commit:
+        _metric_bump("empty_repo_seed_failed")
+        return None
+    _ur = _seed_git(base, ["update-ref", ref, _commit], env)
+    if _ur is None or _ur.returncode != 0:
+        log.warning(f"repogit empty-repo seed: update-ref failed {repo_key}: "
+                    f"{(_ur.stderr if _ur is not None else 'git exec failed')[:200]}")
+        _metric_bump("empty_repo_seed_failed")
+        return None
+    # CS3-06：origin/HEAD 设置结果必须校验并记录 stderr；失败仅告警，播种本体仍算成功。
+    _sr = _seed_git(base, ["symbolic-ref", "refs/remotes/origin/HEAD", ref], env)
+    if _sr is None or _sr.returncode != 0:
+        log.warning(f"repogit empty-repo seed: symbolic-ref origin/HEAD failed {repo_key}: "
+                    f"{(_sr.stderr if _sr is not None else 'git exec failed')[:200]}")
+    # A13：观测接入——成功计数（Metrics）+ 事件日志（Logs）。
+    _metric_bump("empty_repo_seeded")
+    log.info(f"repogit empty-repo seeded root commit repo_key={repo_key} "
+             f"branch={br} commit={_commit[:12]} (local mirror only; "
+             f"remote branch will be created by the normal delivery push)")
+    _repo_base_event_log(event_seq, "empty_repo_seed", repo_key,
+                         branch=br, commit=_commit[:12])
+    return br
+
+
+
 def _origin_head_branch(base: str, token: str = "") -> str:
     """读取 bare mirror 的 `refs/remotes/origin/HEAD` symbolic-ref 目标分支。
 
@@ -3152,6 +3779,10 @@ _GIT_WRITE_PROBE_TIMEOUT = 60
 # (DEFAULT_GIT_CLONE_TIMEOUT, 120s by default, overridable through
 # GRAPE_GIT_CLONE_TIMEOUT); no separate number is introduced here.
 _GIT_DELIVERY_ALIGN_TIMEOUT = int(DEFAULT_GIT_CLONE_TIMEOUT)
+# Issue #5198：只读 gitdir 场景的任务私有可写 clone 兜底（交付主通道之外的受支持路径）。
+_DELIVERY_CLONE_SUFFIX = "-delivery-clone"
+DELIVERY_CLONE_ENV = "GRAPE_GIT_DELIVERY_CLONE"
+DELIVERY_CLONE_REASON_ENV = "GRAPE_GIT_DELIVERY_CLONE_REASON"
 
 
 def _is_git_dir(path: str) -> bool:
@@ -3320,24 +3951,76 @@ def _stash_context_stale_reason(ctx: dict) -> str:
     return ""
 
 
+# Issue #3482（D）：唯一判只读的 errno 集合（与实写探测同一语义）
+_READONLY_ERRNOS = (errno.EROFS, errno.EACCES, errno.EPERM)
+
+
+def _write_probe(probe: str, *, classify_errno: bool = False,
+                 readonly_only: bool = False,
+                 unlink_failure_fatal: bool = False) -> tuple:
+    """在给定路径实写探测一次，返回 `(ok, reason)`（Issue #5198 三探针共用）。
+
+    - ``classify_errno``：原因用 errno 码归类（`EROFS: Read-only file system`），
+      与 `readonly_errno_reason()` 同一判据源；否则保留原始 strerror。
+    - ``readonly_only``：仅当 errno 命中 EROFS/EACCES/EPERM 时返回原因，其它 IO
+      错误返回空串（调用方按「无法判定只读」处理，不据此降级）。
+    - ``unlink_failure_fatal``：建文件成功但 unlink 残留探针失败时是否判不可写。
+      默认 False（git 元数据探针只在日志告警，避免把「可建不可删」误判只读）；
+      `probe_path_writable` 传 True，保持既有「残留即不可写」语义不放松。
+    """
+    try:
+        fd = os.open(probe, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        os.close(fd)
+        try:
+            os.unlink(probe)
+        except OSError as e:
+            log.warning(f"repogit write probe: failed to remove residual probe {probe}: {e}")
+            if unlink_failure_fatal:
+                if classify_errno:
+                    code = errno.errorcode.get(e.errno, str(e.errno))
+                    return False, f"{code}: {e.strerror or e}"
+                return False, (e.strerror or str(e))
+        return True, ""
+    except OSError as e:
+        if readonly_only and e.errno not in _READONLY_ERRNOS:
+            return False, ""
+        if classify_errno:
+            code = errno.errorcode.get(e.errno, str(e.errno))
+            return False, f"{code}: {e.strerror or e}"
+        return False, (e.strerror or str(e))
+
+
 def probe_path_writable(path: str) -> tuple:
     """实写探测目录可写（root/只读挂载语义与 git 一致，不依赖 os.access）。"""
     if not path or not os.path.isdir(path):
         return False, f"not a directory: {path or '-'}"
     probe = os.path.join(path, f".grape-write-probe-{os.getpid()}-{threading.get_ident()}")
-    try:
-        fd = os.open(probe, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-        os.close(fd)
-        os.unlink(probe)
-        return True, ""
-    except OSError as e:
-        return False, (e.strerror or str(e))
+    return _write_probe(probe, unlink_failure_fatal=True)
+
+
+def _probe_git_write_errno(probe: str) -> tuple:
+    """在单个 git 元数据路径上实写探测一次，返回 `(ok, reason)`（Issue #5198）。
+
+    只读原因用 errno 码归类（`EROFS: Read-only file system`），与
+    `readonly_errno_reason()` 同一判据源；非只读 IO 错误也返回失败，但保留原始
+    strerror，便于日志区分「只读挂载」与「磁盘满/其它 IO 故障」。
+    """
+    return _write_probe(probe, classify_errno=True)
 
 
 def probe_git_write(gitdir: str) -> tuple:
-    """探测 git 元数据目录写权限：优先创建 `.git/index.lock`（与 git 写路径一致）。
+    """探测 git 元数据目录写权限（Issue #5198：覆盖 index/refs/FETCH_HEAD 实写路径）。
 
-    已有 index.lock（其它 git 进程持锁）时不删除他人锁，退化为临时文件探测。
+    只探测 `index.lock` 会在「admin gitdir 可写、refs/ 或 FETCH_HEAD 位于只读子挂载」
+    时漏判——正是 #5198「声明可写、实际 EROFS」的失真来源。这里同时探测：
+
+    1. `index.lock`（add/commit 的索引锁，与 git 写路径一致）；
+    2. `refs/heads/` 目录（`git branch`/commit 更新 ref 的落点，已存在时探测；
+       探针不落 refs/ 根，失败遗留文件不会被 git 当作 broken ref）；
+    3. `FETCH_HEAD` 同目录临时文件（fetch 的写落点）。
+
+    已有 index.lock（其它 git 进程持锁）时不删除他人锁，改为目录级临时文件探测。
+    任一探针失败即判不可写，reason 带 errno 码。
     """
     if not gitdir or not os.path.isdir(gitdir):
         return False, f"git dir missing: {gitdir or '-'}"
@@ -3349,11 +4032,28 @@ def probe_git_write(gitdir: str) -> tuple:
             os.unlink(lock)
         except OSError as e:
             log.warning(f"repogit write probe: failed to remove residual index.lock at {lock}: {e}")
-        return True, ""
     except FileExistsError:
-        return probe_path_writable(gitdir)
+        ok, why = probe_path_writable(gitdir)
+        if not ok:
+            return False, why
     except OSError as e:
-        return False, (e.strerror or str(e))
+        code = errno.errorcode.get(e.errno, str(e.errno))
+        return False, f"{code}: {e.strerror or e}"
+    # refs 探针落在 refs/heads/（真实 ref 落点）；unlink 失败时不会在 refs/ 根留下
+    # 被 git 当作 broken ref 的文件，目录缺失时才回落到 refs/ 本身。
+    refs = os.path.join(gitdir, "refs", "heads")
+    if not os.path.isdir(refs):
+        refs = os.path.join(gitdir, "refs")
+    if os.path.isdir(refs):
+        ok, why = _probe_git_write_errno(
+            os.path.join(refs, f".grape-refs-probe-{os.getpid()}-{threading.get_ident()}"))
+        if not ok:
+            return False, f"refs not writable: {why}"
+    ok, why = _probe_git_write_errno(
+        os.path.join(gitdir, f".grape-fetch-probe-{os.getpid()}-{threading.get_ident()}"))
+    if not ok:
+        return False, f"FETCH_HEAD not writable: {why}"
+    return True, ""
 
 
 def probe_common_write(common_dir: str) -> tuple:
@@ -3394,27 +4094,13 @@ def _is_readonly_git_failure(stderr: str) -> bool:
     return any(marker in text for marker in markers)
 
 
-# Issue #3482（D）：唯一判只读的 errno 集合（与实写探测同一语义）
-_READONLY_ERRNOS = (errno.EROFS, errno.EACCES, errno.EPERM)
-
-
 def _probe_dir_ro_errno_reason(probe_dir: str) -> str:
     """在单个目录上实写探测一次，命中只读 errno 返回原因，否则空串。"""
     if not probe_dir or not os.path.isdir(probe_dir):
         return ""
     probe = os.path.join(probe_dir, f".grape-ro-probe-{os.getpid()}-{threading.get_ident()}")
-    try:
-        fd = os.open(probe, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-        os.close(fd)
-        try:
-            os.unlink(probe)
-        except OSError as e:
-            log.warning(f"repogit readonly probe: failed to remove residual probe {probe}: {e}")
-        return ""
-    except OSError as e:
-        if e.errno in _READONLY_ERRNOS:
-            return f"{errno.errorcode.get(e.errno, e.errno)}: {e.strerror or e}"
-        return ""
+    _ok, reason = _write_probe(probe, classify_errno=True, readonly_only=True)
+    return reason
 
 
 def readonly_errno_reason(target_dir: str, base_dir: str = "") -> str:
@@ -3840,6 +4526,44 @@ def _stash_disabled_hint(reason: str, wt_dir: str = "") -> str:
         "git dir (Issue #5027).")
 
 
+def _gitdir_workspace_local_enabled() -> bool:
+    """Issue #5176：是否把 worktree gitdir 主动迁入会话工作区（workspace-write 范围）。
+
+    背景（用户反馈 20980）：沙箱 ``workspace-write`` 只放行会话 cwd 可写；worktree 的
+    真实 gitdir 落在 ``codebase/worktrees/{agent}``（工作区之外），git fetch/commit/push
+    会被「file access denied」，每次都要 danger-full-access 提权。
+
+    开启后，gitdir 即便 OS 层可写、但位于工作区之外时也迁到 ``<wt>/.git-session``，
+    让 git 元数据与工作区同处可写范围。对象库仍通过 alternates 共享，不复制对象。
+
+    开关：``GRAPE_GITDIR_IN_WORKSPACE`` 显式优先（1/0），未设时跟随沙箱开关
+    ``GRAPE_AGENT_SANDBOX``（沙箱开 = 需要 workspace-write 友好布局）。默认关闭时
+    行为与 #2245 完全一致（仅在只读时迁移）。
+    """
+    raw = (os.environ.get("GRAPE_GITDIR_IN_WORKSPACE") or "").strip().lower()
+    if raw in ("1", "true", "on", "yes"):
+        return True
+    if raw in ("0", "false", "off", "no"):
+        return False
+    try:
+        from src.domains.runtime.agents.sandbox import sandbox_enabled
+        return bool(sandbox_enabled())
+    except Exception:  # noqa: BLE001 - 沙箱模块不可用按关闭处理
+        return False
+
+
+def _gitdir_outside_worktree(wt_dir: str, gitdir: str) -> bool:
+    """gitdir 是否位于会话工作区之外（判定是否需迁入 workspace）。"""
+    if not wt_dir or not gitdir:
+        return False
+    try:
+        _wt = os.path.realpath(wt_dir)
+        _gd = os.path.realpath(gitdir)
+    except OSError:
+        return False
+    return _gd != _wt and not _gd.startswith(_wt + os.sep)
+
+
 def _stash_isolation_enabled() -> bool:
     """Issue #5027：共享 refs/stash 串台时是否迁移到会话 gitdir 隔离（默认开启）。"""
     return (os.environ.get("GRAPE_STASH_ISOLATION", "1") or "1").strip() != "0"
@@ -3978,6 +4702,57 @@ def ensure_worktree_git_writable(repo_key: str, wt_dir: str, token: str = "",
         # linked worktree 的 commit/fetch 还要写共享 common 的 objects/refs；
         # admin gitdir 可写不代表 common 可写，必须一并探测。
         ok, why = probe_common_write(common)
+    # Issue #5176：gitdir 可写但位于会话工作区之外时，sandbox workspace-write 仍会拒绝
+    # 写入（只放行 cwd）。开启 workspace-local gitdir 时主动迁移到 <wt>/.git-session，
+    # 使 git 元数据与工作区同处可写范围，fetch/commit/push 免逐次 danger-full-access。
+    if ok and _gitdir_workspace_local_enabled() and _gitdir_outside_worktree(wt_dir, gitdir):
+        moved = _relocate_gitdir_to_session(repo_key, wt_dir, gitdir, common, token=token)
+        if moved.get("ok"):
+            ctx2 = resolve_git_context(wt_dir, token=token)
+            out.update(writable=True, mode="relocated",
+                       gitdir=moved.get("gitdir", ""),
+                       reason="gitdir relocated into session workspace "
+                              "(sandbox workspace-write)")
+            _stash_status_fields(out, ctx2)
+            log.warning(f"repogit: gitdir was outside session workspace ({gitdir}); "
+                        f"relocated into workspace for sandbox writes: "
+                        f"{moved.get('gitdir', '')}")
+            return out
+        # 迁移失败：原 gitdir 即便 OS 可写，仍落在会话工作区之外，sandbox
+        # workspace-write 会继续拒绝 fetch/commit/push（#5176 原始问题复现）。
+        # 按 AC1/AC4 fail-closed：不再标 writable=native 放行，改标只读，使
+        # inject_git_write_context 置 GRAPE_GIT_WRITABLE=false，交付型 agent 由
+        # validate_workspace_execution_env 显式失败并给出降级指引。
+        if moved.get("workspace_git_lost"):
+            out["mode"] = "missing"
+            out["gitdir"] = resolve_gitdir(wt_dir) or ""
+            out["reason"] = (moved.get("error")
+                             or "git dir lost during workspace-local gitdir relocation")
+            out["hint"] = (
+                "Relocating the gitdir into the session workspace failed AND the original "
+                ".git could not be restored; the worktree has no usable git dir. Treat this "
+                "as a missing workspace (GRAPE_GIT_WORKSPACE_MISSING), not a read-only "
+                "session; provision a preset worktree with a valid .git or rebuild it.")
+            log.error(f"repogit: workspace-local gitdir relocation lost the .git dir: "
+                      f"{wt_dir}: {out['reason']}")
+            return out
+        out["mode"] = "readonly"
+        out["reason"] = (
+            "workspace-local gitdir relocation failed; gitdir still outside the session "
+            f"workspace: {moved.get('error') or 'unknown'}")
+        try:
+            from src.domains.runtime.engine.worktree_guard import (
+                readonly_gitdir_degradation_hint)
+            out["hint"] = readonly_gitdir_degradation_hint(gitdir, out["reason"])
+        except Exception:
+            out["hint"] = (
+                "Git metadata could not be relocated into the session workspace; the gitdir "
+                "stays outside the writable workspace and sandbox writes are refused. "
+                "Degradation path: migrate to a session-writable git dir, or clone into a "
+                "controlled writable directory then rebase/push (Issue #5176/#4972).")
+        log.error(f"repogit: workspace-local gitdir relocation failed, marking git "
+                  f"read-only (fail-closed) {repo_key}: {out['reason']}")
+        return out
     if ok:
         ctx = resolve_git_context(wt_dir, token=token)
         stale = _stash_context_stale_reason(ctx)
@@ -4147,6 +4922,167 @@ def _create_worktree_with_session_gitdir(repo_key: str, issue_dir: str, base: st
     except Exception as e:
         log.warning(f"repogit: session worktree create failed: {e}")
         return False
+
+
+def delivery_clone_dir_for(wt_dir: str) -> str:
+    """任务私有交付 clone 的落点：worktree 的同父级兄弟目录（工作区可写范围内）。
+
+    与 worktree 同级而不是嵌套：嵌套会在 `grape git status` 里表现为未跟踪目录，
+    下一轮复用会被 dirty 闸门拒绝。
+    """
+    return (wt_dir or "").rstrip(os.sep) + _DELIVERY_CLONE_SUFFIX
+
+
+def _ensure_delivery_origin(dest: str, repo_key: str, token: str = "") -> tuple:
+    """把交付 clone 的 `origin` 指回真实远端，返回 `(ok, reason)`（Issue #5198）。
+
+    本地 `clone --shared` 的 origin 是只读基线路径，不能用于 push；复用既有 clone
+    时也可能残留旧 origin。set-url 非零退出或 URL 不可解析都算失败——调用方必须
+    fail-closed，禁止交付一个 push 必失败的 clone。
+    """
+    try:
+        url = clone_url_for(repo_key)
+    except Exception as e:  # noqa: BLE001 - 平台卡缺失等直接判失败
+        return False, f"cannot resolve clone url: {e}"
+    if not url:
+        return False, "cannot resolve clone url: empty"
+    r = _run_git(["-C", dest, "remote", "set-url", "origin", url],
+                 token=token, repo_key=repo_key, timeout=_GIT_WRITE_PROBE_TIMEOUT)
+    if r is None or r.returncode != 0:
+        err = (((r.stderr if r is not None else "git exec failed") or "").strip())[:200]
+        return False, err or "git exec failed"
+    return True, ""
+
+
+def _checkout_delivery_branch(dest: str, br: str, base_branch: str = "",
+                              token: str = "") -> tuple:
+    """在交付 clone 中检出/重建目标分支，返回 `(ok, reason)`（Issue #5198）。"""
+    if not br:
+        return True, ""
+    cur = _run_git(["-C", dest, "rev-parse", "--abbrev-ref", "HEAD"],
+                   token=token, timeout=_GIT_WRITE_PROBE_TIMEOUT)
+    cur_br = ((cur.stdout or "").strip()
+              if cur is not None and cur.returncode == 0 else "")
+    if cur_br == br:
+        return True, ""
+    has = _run_git(["-C", dest, "show-ref", "--verify", "--quiet",
+                    f"refs/heads/{br}"],
+                   token=token, timeout=_GIT_WRITE_PROBE_TIMEOUT)
+    if has is not None and has.returncode == 0:
+        r = _run_git(["-C", dest, "checkout", br],
+                     token=token, timeout=_GIT_WRITE_PROBE_TIMEOUT)
+    else:
+        has_origin = _run_git(["-C", dest, "show-ref", "--verify", "--quiet",
+                               f"refs/remotes/origin/{br}"],
+                              token=token, timeout=_GIT_WRITE_PROBE_TIMEOUT)
+        if has_origin is not None and has_origin.returncode == 0:
+            r = _run_git(["-C", dest, "checkout", "-B", br, f"origin/{br}"],
+                         token=token, timeout=_GIT_WRITE_PROBE_TIMEOUT)
+        elif base_branch:
+            r = _run_git(["-C", dest, "checkout", "-B", br, f"origin/{base_branch}"],
+                         token=token, timeout=_GIT_WRITE_PROBE_TIMEOUT)
+        else:
+            r = _run_git(["-C", dest, "checkout", "-B", br],
+                         token=token, timeout=_GIT_WRITE_PROBE_TIMEOUT)
+    if r is None or r.returncode != 0:
+        err = (((r.stderr if r is not None else "") or "").strip())[:200]
+        return False, err or "unknown"
+    return True, ""
+
+
+def create_task_private_clone(repo_key: str, wt_dir: str, branch: str = "",
+                              base_branch: str = "", token: str = "",
+                              dest: str = "") -> dict:
+    """Issue #5198：只读 gitdir 场景的任务私有可写 clone 兜底（受支持交付通道）。
+
+    当 worktree 的 gitdir 无法就地迁移成可写（`.git` 位于不可改名的只读子挂载等），
+    在 worktree 同父级（工作区可写根内）建立一个任务私有 clone：
+
+    - 优先 `git clone --shared <本地 bare 基线>`（无网络、对象共享、凭据零暴露）；
+      本地基线不可用时回落到远端 `clone_url_for()` + 凭据注入；
+    - 克隆后把 `origin` 指回真实远端 URL，后续 `grape git push` 走既有凭据注入；
+    - 检出/重建目标分支（优先远端同名分支，其次 base 分支）；
+    - 落点与 `.git` 均做实写探测，不可写即 fail-closed 返回原因。
+
+    Returns:
+        ``{"ok": bool, "dir": str, "gitdir": str, "branch": str, "reason": str, "hint": str}``
+    """
+    out = {"ok": False, "dir": "", "gitdir": "", "branch": (branch or "").strip(),
+           "reason": "", "hint": ""}
+    if not wt_dir:
+        out["reason"] = "no worktree dir for delivery clone"
+        return out
+    parent = os.path.dirname(wt_dir.rstrip(os.sep)) or wt_dir
+    ok, why = probe_path_writable(parent)
+    if not ok:
+        out["reason"] = f"delivery clone parent is read-only: {why}"
+        out["hint"] = ("Task-private writable clone cannot be created because the workspace "
+                       "parent is not writable; report the read-only gitdir and stop.")
+        return out
+    dest = dest or delivery_clone_dir_for(wt_dir)
+    dot = os.path.join(dest, ".git")
+    reuse = os.path.isdir(dest) and probe_git_write(dot)[0]
+    if not reuse:
+        if os.path.isdir(dest):
+            shutil.rmtree(dest, ignore_errors=True)
+        base = ""
+        try:
+            _base = repo_base_dir(repo_key)
+            if _is_git_dir(_base):
+                base = _base
+        except Exception:  # noqa: BLE001 - 基线不可用时回落远端 clone
+            base = ""
+        if base:
+            r = _run_git(["clone", "--shared", base, dest],
+                         timeout=git_clone_timeout())
+        else:
+            try:
+                url = clone_url_for(repo_key)
+            except Exception as e:  # noqa: BLE001 - 平台卡缺失等直接判失败
+                out["reason"] = f"cannot resolve clone url: {e}"
+                return out
+            r = _run_git(["clone", url, dest], token=token, repo_key=repo_key,
+                         timeout=git_clone_timeout())
+        if r is None or r.returncode != 0:
+            err = (((r.stderr if r is not None else "git exec failed") or "").strip())[:300]
+            out["reason"] = f"task-private clone failed: {err or 'git exec failed'}"
+            shutil.rmtree(dest, ignore_errors=True)
+            return out
+    # origin 指回真实远端（本地 base clone 的 origin 是只读基线路径，不能用于 push）；
+    # 复用路径同样重设，避免沿用上一轮残留的失效 origin。失败即 fail-closed。
+    ok, why = _ensure_delivery_origin(dest, repo_key, token=token)
+    if not ok:
+        log.warning(f"repogit delivery clone: set origin url failed {repo_key}: {why}")
+        out["reason"] = f"delivery clone origin repair failed: {why}"
+        if not reuse:
+            shutil.rmtree(dest, ignore_errors=True)
+        return out
+    _br = (branch or "").strip()
+    if not _br:
+        r = _run_git(["-C", wt_dir, "rev-parse", "--abbrev-ref", "HEAD"],
+                     token=token, timeout=_GIT_WRITE_PROBE_TIMEOUT)
+        _br = ((r.stdout or "").strip() if r is not None and r.returncode == 0 else "")
+    if not _br or _br == "HEAD":
+        _br = (base_branch or "").strip()
+    ok, why = _checkout_delivery_branch(dest, _br, base_branch=base_branch, token=token)
+    if not ok:
+        out["reason"] = f"delivery clone checkout failed: {why}"
+        if not reuse:
+            shutil.rmtree(dest, ignore_errors=True)
+        return out
+    ok, why = probe_path_writable(dest)
+    if not ok:
+        out["reason"] = f"delivery clone dir not writable: {why}"
+        return out
+    ok, why = probe_git_write(dot)
+    if not ok:
+        out["reason"] = f"delivery clone git dir not writable: {why}"
+        return out
+    out.update(ok=True, dir=dest, gitdir=dot, branch=_br,
+               hint=("Write-type work can proceed in this task-private writable clone; "
+                     "its origin points at the real remote, so `grape git push` uses the "
+                     "existing credential injection."))
+    return out
 
 
 def _utc_stamp() -> str:
@@ -4892,6 +5828,9 @@ def inject_git_write_context(task: dict, env: dict, prompt: str,
             for _k in _REPO_MISMATCH_ENVS:
                 env.pop(_k, None)
             return prompt, {}
+        # Issue #5198：交付 clone 兜底信号只在本轮只读分支重新注入，先清理上一轮残留。
+        env.pop(DELIVERY_CLONE_ENV, None)
+        env.pop(DELIVERY_CLONE_REASON_ENV, None)
         num = issue_num_from((task or {}).get("issue_id") or "")
         # Issue #4353：拒绝降级（真冲突）与只读标记**互斥**——同一轮里已经判过
         # 「refuse degrade」的 (repo, issue, agent) 不再标 read-only，改为透出冲突
@@ -5039,6 +5978,40 @@ def inject_git_write_context(task: dict, env: dict, prompt: str,
             return prompt + block, status
         env["GRAPE_GIT_READONLY"] = "true"
         env["GRAPE_GIT_READONLY_REASON"] = status.get("reason") or ""
+        # Issue #5198：就地迁移失败（worktree 本身不可写）时，提供任务私有可写 clone 作为
+        # 受支持交付通道（同父级、origin 指向真实远端、凭据沿用既有注入），不再要求人工绕道。
+        _ro_branch = ""
+        try:
+            _br = _run_git(["-C", wt, "rev-parse", "--abbrev-ref", "HEAD"],
+                           token=token, timeout=_GIT_WRITE_PROBE_TIMEOUT)
+            _ro_branch = ((_br.stdout or "").strip()
+                          if _br is not None and _br.returncode == 0 else "")
+        except Exception:
+            _ro_branch = ""
+        _fb_block = ""
+        # Issue #5198 复审：detached HEAD（_ro_branch=HEAD）时兜底 clone 无分支可检出，
+        # 回退到场景工作基线（GRAPE_WORK_BRANCH），避免停在 clone 默认分支/prompt 显示 branch ?。
+        _fb_base = (env.get("GRAPE_WORK_BRANCH") or "").strip()
+        try:
+            _fb = create_task_private_clone(
+                rk, wt, branch=_ro_branch, base_branch=_fb_base, token=token)
+        except Exception as _fb_e:  # noqa: BLE001 - 兜底失败不得掩盖只读结论
+            _fb = {"ok": False, "reason": f"delivery clone exception: {_fb_e}"}
+            log.warning(f"repogit: task-private delivery clone failed {rk}: {_fb_e}")
+        if _fb.get("ok"):
+            env[DELIVERY_CLONE_ENV] = _fb.get("dir") or ""
+            env[DELIVERY_CLONE_REASON_ENV] = status.get("reason") or ""
+            status["delivery_clone"] = _fb
+            _fb_block = (
+                "\n\n[grape runtime] FALLBACK DELIVERY CLONE: a task-private writable clone "
+                f"is ready at {_fb.get('dir')} (branch {_fb.get('branch') or '?'}). Use it for "
+                "write-type work (add/commit/fetch/push -> PR); its origin points at the real "
+                "remote so `grape git push` uses the existing credential injection. "
+                f"Machine-readable: {DELIVERY_CLONE_ENV}={_fb.get('dir')}.\n")
+        elif _fb.get("reason"):
+            env[DELIVERY_CLONE_REASON_ENV] = _fb.get("reason")
+            log.warning(f"repogit: task-private delivery clone unavailable {rk}: "
+                        f"{_fb.get('reason')}")
         # Issue #4972 复审：只读分支必须复用统一降级路径文案（迁移 → 受控目录克隆 →
         # 显式 lease），不能再说「禁止 clone 到其它目录 / 只交付只读结论」——那与
         # docs/issue-4972/degradation-path.md 的受控目录克隆路径直接冲突。
@@ -5065,8 +6038,14 @@ def inject_git_write_context(task: dict, env: dict, prompt: str,
             f"{_degrade_hint} "
             "grape git config/fetch/commit/push stay unavailable until a writable git "
             "directory is available; write-type work must follow the degradation path above. "
+            "Do NOT retry git add/commit/fetch/push in this read-only worktree: every write "
+            "attempt fails with EROFS/EACCES/EPERM, and retries waste the session without "
+            "changing the "
+            "mount semantics. Issue #5492: switch to the provided writable target (delivery "
+            "clone if present) and perform git writes there exactly once. "
             "Machine-readable context: GRAPE_GIT_WRITABLE=false, GRAPE_GIT_READONLY=true.\n"
         )
+        block += _fb_block
         block += _stash_prompt_block(
             {"stash_disabled": True, "stash_reason": status.get("reason") or ""})
         block += _preset_block
@@ -5618,12 +6597,16 @@ def _preserve_diverged_branch(base: str, branch: str, issue_num, token: str = ""
     return ref
 
 
-def _branch_checked_out_worktree(base: str, branch: str, token: str = "") -> str:
-    """返回检出 `refs/heads/<branch>` 的 worktree 路径；无人检出 → ""。"""
+def _branch_checked_out_worktree(base: str, branch: str,
+                                  token: str = "") -> "str | None":
+    """返回检出 `refs/heads/<branch>` 的 worktree 路径；无人检出 → ""。
+
+    探测失败（git 异常）→ ``None``，与「无人检出」区分，调用方可据此 fail-closed。
+    """
     r = _run_git(["-C", base, "worktree", "list", "--porcelain"], token=token,
                  timeout=_GIT_WRITE_PROBE_TIMEOUT)
     if r is None or r.returncode != 0:
-        return ""
+        return None
     path = ""
     for line in (r.stdout or "").splitlines():
         if line.startswith("worktree "):
@@ -5753,7 +6736,8 @@ def _preserve_tip_ref(work_dir: str, issue_num, token: str = "") -> dict:
 
 def align_diverged_worktree(work_dir: str, issue_num, agent_type: str, base_branch: str,
                             token: str = "", repo_key: str = "",
-                            source: str = "reuse", expected_branch: str = "") -> dict:
+                            source: str = "reuse", expected_branch: str = "",
+                            task_id: str = "", event_seq=None) -> dict:
     """#4410：作者类分叉工作区自愈对齐（preserve 旧 tip → rebase → 校验 behind==0）。
 
     只在工作区**干净**时动手（脏树 rebase 会带着改动冲突或丢失，直接保留旧树交给上层）；
@@ -5824,6 +6808,13 @@ def align_diverged_worktree(work_dir: str, issue_num, agent_type: str, base_bran
                     f"abort={'ok' if abort_ok else 'failed'} "
                     f"recover={_recovered or '-'} "
                     f"head={out['head_sha'][:12]} stderr={stderr}")
+        _record_workspace_disposal(
+            repo_key, issue_num, agent_type,
+            action_type="baseline_realign", trigger="auto", actor="system",
+            baseline_before=base_branch, baseline_after=base_branch,
+            head_before=out["old_sha"], head_after=out["head_sha"],
+            reason="rebase_conflict", source=source, task_id=task_id,
+            event_seq=event_seq)
         return out
     # 3) 校验：behind 必须归零（对齐成功的唯一客观判据）
     rel = _run_git(["-C", work_dir, "rev-list", "--left-right", "--count",
@@ -5848,12 +6839,19 @@ def align_diverged_worktree(work_dir: str, issue_num, agent_type: str, base_bran
                 f"source={source} path={work_dir} baseline={base_branch} "
                 f"preserved={out['preserved']} old_sha={out['old_sha'][:12]} "
                 f"head={out['head_sha'][:12]} ahead_after={out['ahead']} behind_after=0")
+    _record_workspace_disposal(
+        repo_key, issue_num, agent_type,
+        action_type="baseline_realign", trigger="auto", actor="system",
+        baseline_before=base_branch, baseline_after=base_branch,
+        head_before=out["old_sha"], head_after=out["head_sha"],
+        reason="rebase", source=source, task_id=task_id, event_seq=event_seq)
     return out
 
 
 def precheck_baseline_alignment(repo_key: str, agent_type: str, issue_num, base_branch: str,
                                 base: str = "", work_branch: str = "", token: str = "",
-                                threshold=None, work_dir: str = "", pr_number="") -> dict:
+                                threshold=None, work_dir: str = "", pr_number="",
+                                task_id: str = "", event_seq=None) -> dict:
     """#4410：派发前预检——比较 `origin/<baseline>` tip，behind 超阈值先对齐再派。
 
     - inspector（qa）工作区 HEAD 按交付 sha 对齐、**不走基线闸门**（另两处接入点同口径），
@@ -5890,6 +6888,7 @@ def precheck_baseline_alignment(repo_key: str, agent_type: str, issue_num, base_
         # 纯落后：没有任何本地提交可丢，直接快进（有工作区就按工作区 ff，保证
         # 检出的 HEAD 真的前移；无工作区只能改分支 ref）。
         _wt_ok = bool(work_dir) and os.path.exists(os.path.join(work_dir, ".git"))
+        _head_before_ff = worktree_head_sha(work_dir, token=token) if _wt_ok else ""
         if _wt_ok:
             # 分支归属校验（#4410 复审 Required）：ff 只能落在期望分支上——残留/
             # 借用/分支不符的工位不得按本 Issue 的分叉计数被快进。
@@ -5918,6 +6917,14 @@ def precheck_baseline_alignment(repo_key: str, agent_type: str, issue_num, base_
             log.warning(f"workspace.precheck_aligned issue={issue_num} agent={agent_type} "
                         f"mode=ff baseline={base_branch} behind_before={st.get('behind')} "
                         f"behind_after={out['behind']} threshold={thr}")
+            _record_workspace_disposal(
+                repo_key, issue_num, agent_type,
+                action_type="baseline_fast_forward", trigger="auto", actor="system",
+                baseline_before=base_branch, baseline_after=base_branch,
+                head_before=_head_before_ff,
+                head_after=(worktree_head_sha(work_dir, token=token) if _wt_ok else ""),
+                reason="fast_forward", source="precheck", task_id=task_id,
+                event_seq=event_seq)
         else:
             out.update({"ok": False, "action": "failed", "reason": "reset_failed"})
         return out
@@ -5929,7 +6936,8 @@ def precheck_baseline_alignment(repo_key: str, agent_type: str, issue_num, base_
         return out
     res = align_diverged_worktree(work_dir, issue_num, agent_type, base_branch,
                                   token=token, repo_key=repo_key, source="precheck",
-                                  expected_branch=branch)
+                                  expected_branch=branch, task_id=task_id,
+                                  event_seq=event_seq)
     out.update({"ahead": res.get("ahead", -1), "behind": res.get("behind", -1),
                 "reason": res.get("reason") or ""})
     if res.get("ok"):
@@ -6090,6 +7098,7 @@ WORKTREE_STAGE_BUILD_EXCEPTION = "worktree_build_exception"
 # Issue #3752：会话 CWD 挂在其它仓库（foreign repo）——目标仓 worktree 从未可用。
 # 这不是「凭据不可用」也不是「gitdir 只读」，必须能单独区分。
 WORKTREE_STAGE_REPO_MISMATCH = "repo_session_mismatch"
+WORKTREE_STAGE_TARGET_WRITABLE = "target_repo_writable"
 
 # 阶段 → 事实措辞（Issue #3923 审查 Required）：阶段名不能一律渲染成
 # 「git worktree add 失败」，否则 repo_base（clone/fetch 失败）会被误述。
@@ -6100,6 +7109,7 @@ _WORKTREE_STAGE_FAILURE_TEXT = {
     WORKTREE_STAGE_HEAD_REPAIR: "HEAD 自愈后重试仍失败",
     WORKTREE_STAGE_BUILD_EXCEPTION: "建树过程异常（目录/文件系统）",
     WORKTREE_STAGE_REPO_MISMATCH: "会话 CWD 不属于任务目标仓库",
+    WORKTREE_STAGE_TARGET_WRITABLE: "目标实现仓库不可写",
 }
 
 # 阶段优先级（Issue #3923 复审 Required）：同一任务键**不全量覆盖**。
@@ -6114,6 +7124,7 @@ WORKTREE_STAGE_PRIORITY = {
     WORKTREE_STAGE_BUILD_EXCEPTION: 1,
     # CWD 错挂是「工作区根本没绑到目标仓」的根因层，优先于 add 类现场
     WORKTREE_STAGE_REPO_MISMATCH: 4,
+    WORKTREE_STAGE_TARGET_WRITABLE: 5,
 }
 
 # 最近一次建树失败的现场（供失败后的错误面透传 git 原文与失败阶段）
@@ -6694,8 +7705,56 @@ def _ensure_issue_worktree_impl(repo_key: str, agent_type: str, issue_num, token
                     f"missing_branch={_delivery_branch} baseline={base_branch}")
     elif _branch_delivered is not None and isinstance(delivery_info, dict):
         delivery_info["branch_delivered"] = True
+    # Issue #5241：PR 优化场景（场景 B）承接到作者类（coding）时，worktree 预置的检出
+    # 内容必须对齐 PR head——独立 `feat/issue-N-pr-P` 分支基于 PR head tip 创建并
+    # tracking `origin/<PR head ref>`。PR head 无法解析/拉取时**显式告警降级**到基线，
+    # 不静默回退 origin/main（避免再次「读旧内容」）。非 PR（issue）工作流 pr_number
+    # 为空，检出基准维持原行为不变。
+    _pr_head_ref = (delivery_ref or "").strip()
+    _pr_head_sha = (delivery_sha or "").strip()
+    _pr_head_reason = ""
+    _pr_head_mode = False
+    _pr_head_available = None
+    _pr_head_unresolved_hint = ""
+    # strict_delivery=False 用于关联仓（主仓被审 PR 号不可套用到关联仓，Issue #4842 R3），
+    # 不启用 PR head 检出模式。
+    if _pr_dir_key(pr_number) and strict_delivery and not is_inspector_agent(agent_type):
+        _pr_head_available = True
+        if not _pr_head_sha:
+            _prh = resolve_pr_head_from_api(repo_key, pr_number, token=token)
+            _pr_head_sha = (_prh.get("sha") or "").strip()
+            _pr_head_ref = _pr_head_ref or (_prh.get("ref") or "").strip()
+            _pr_head_reason = _prh.get("reason") or ""
+        if not _pr_head_sha:
+            _pr_head_available = False
+            _pr_head_reason = _pr_head_reason or "pr_head_unresolved"
     with _repo_lock(base):
         try:
+            # Issue #5241：PR head 提交对象必须在本地可用（fetch sha → ref →
+            # refs/pull/<n>/head），建分支/检出才有锚点；失败显式降级并记录原因，
+            # 不静默用 origin/main 冒充 PR head。
+            if _pr_head_available and _pr_head_sha:
+                _ph_avail = ensure_delivery_commit(
+                    base, _pr_head_sha, ref=_pr_head_ref, pr_number=pr_number,
+                    token=token, target_dir=base, repo_key=repo_key)
+                if _ph_avail.get("ok"):
+                    _pr_head_mode = True
+                else:
+                    _pr_head_available = False
+                    _pr_head_reason = (_ph_avail.get("reason")
+                                       or _pr_head_reason or "pr_head_unreachable")
+            if _pr_head_available is not None and not _pr_head_mode:
+                _pr_head_unresolved_hint = (
+                    f"PR #{pr_number} head 未能解析/拉取（{_pr_head_reason or 'unknown'}）；"
+                    f"worktree 已降级为基线 {base_branch} 检出，HEAD 不代表 PR head，"
+                    f"请先 fetch/checkout PR head 再修改。")
+                log.warning(f"issue5241: pr head unavailable, explicit degrade to baseline "
+                            f"issue={issue_num} pr=#{pr_number} agent={agent_type} "
+                            f"reason={_pr_head_reason or 'unknown'} baseline={base_branch}")
+            elif _pr_head_mode:
+                log.info(f"issue5241: pr head checkout mode issue={issue_num} "
+                         f"pr=#{pr_number} sha={_pr_head_sha[:12]} "
+                         f"ref={_pr_head_ref or '-'} agent={agent_type}")
             # Issue #4087：建树前 prune 失效 worktree 登记（目录已删除的旧条目），
             # 避免陈旧登记把分支/路径判定成「已占用」而升级为 refuse degrade；
             # prune 只清失效元数据，不影响活的工作树（Issue #4353 统一辅助函数）。
@@ -6766,14 +7825,18 @@ def _ensure_issue_worktree_impl(repo_key: str, agent_type: str, issue_num, token
                     # 启动）。检测/发布类环境、或提交已推到远端的，按分叉拒绝复用，
                     # 走下面的重建对齐路径；作者类 coding 未推提交仍复用，但 #4410 起
                     # 会在建树后**先落 preserved ref 再 rebase 对齐**（不再直接阻断）。
-                    _st = _branch_vs_baseline(base, branch, base_branch, token=token, repo_key=repo_key)
-                    if (_st["ahead"] > 0 and _st["behind"] > 0
-                            and not is_inspector_agent(agent_type)
-                            and (agent_type in _REUSE_CLEAN_AGENTS or _st["pushed"])):
-                        reason = "diverged_ahead"
-                    elif _st["ahead"] > 0 and _st["behind"] > 0:
-                        # 作者类未推送分叉：保留复用，交给下方自愈段 preserve + rebase
-                        _diverged_st = dict(_st)
+                    # Issue #5241：PR head 检出模式下分支基准是 PR head 而非 origin/base，
+                    # 禁止按基线的 ahead/behind 判 diverged（否则会把 PR head 内容
+                    # rebase 回基线）。
+                    if not _pr_head_mode:
+                        _st = _branch_vs_baseline(base, branch, base_branch, token=token, repo_key=repo_key)
+                        if (_st["ahead"] > 0 and _st["behind"] > 0
+                                and not is_inspector_agent(agent_type)
+                                and (agent_type in _REUSE_CLEAN_AGENTS or _st["pushed"])):
+                            reason = "diverged_ahead"
+                        elif _st["ahead"] > 0 and _st["behind"] > 0:
+                            # 作者类未推送分叉：保留复用，交给下方自愈段 preserve + rebase
+                            _diverged_st = dict(_st)
                 if reason:
                     # 拒绝复用 = 存档 + 移除 + 重建；移除失败（#1891 只读 gitdir）才降级为复用
                     if not _refuse_reuse(issue_dir, base, repo_key, issue_num,
@@ -6786,12 +7849,14 @@ def _ensure_issue_worktree_impl(repo_key: str, agent_type: str, issue_num, token
                     # 预检会 ff/rebase 工作区，绝不能落在残留/借用/分支不符的工位上；
                     # inspector（qa）工位按交付 sha 对齐，预检内部直接 not_needed；
                     # author PR（coding）工位稍后按 PR head sha 重置，也不做基线预检。
-                    if not is_inspector_agent(agent_type) and not _author_pr:
+                    # Issue #5241：PR head 检出模式不跑基线预检（会对 PR head 做 ff/rebase）。
+                    if (not is_inspector_agent(agent_type) and not _author_pr
+                            and not _pr_head_mode):
                         try:
                             _pre = precheck_baseline_alignment(
                                 repo_key, agent_type, issue_num, base_branch, base=base,
                                 work_branch=work_branch, token=token, work_dir=issue_dir,
-                                pr_number=pr_number)
+                                pr_number=pr_number, task_id=task_id, event_seq=event_seq)
                             if _pre.get("action") == "aligned":
                                 # 已对齐 → 不再走建树后的自愈段（避免二次 rebase）
                                 _diverged_st = None
@@ -6810,15 +7875,17 @@ def _ensure_issue_worktree_impl(repo_key: str, agent_type: str, issue_num, token
                     log.info(f"workspace.reuse_ok issue={issue_num} agent={agent_type} "
                              f"path={issue_dir} baseline={base_branch}")
                     reuse = True
-            elif not is_inspector_agent(agent_type) and not _author_pr:
+            elif (not is_inspector_agent(agent_type) and not _author_pr
+                    and not _pr_head_mode):
                 # 无合法 worktree：target 归属已由 prepare_worktree_target 校验，这里只
                 # 按分支 ref 做「纯落后 fast-forward」；ahead>0 无工作区 → skipped，留给
                 # 建树后对齐（分支 ref 改写与 add 必须在同一把锁内串行）。
+                # Issue #5241：PR head 检出模式不跑基线预检（分支基准是 PR head）。
                 try:
                     _pre = precheck_baseline_alignment(
                         repo_key, agent_type, issue_num, base_branch, base=base,
                         work_branch=work_branch, token=token, work_dir="",
-                        pr_number=pr_number)
+                        pr_number=pr_number, task_id=task_id, event_seq=event_seq)
                     if _pre.get("action") not in ("not_needed",):
                         log.info(f"workspace.precheck issue={issue_num} agent={agent_type} "
                                  f"action={_pre.get('action')} baseline={base_branch} "
@@ -6829,12 +7896,40 @@ def _ensure_issue_worktree_impl(repo_key: str, agent_type: str, issue_num, token
                     log.warning(f"workspace.precheck_failed issue={issue_num} "
                                 f"agent={agent_type}: {_pre_e}")
             _branch_reused = False
+            _baseline_sha = ""
             if not reuse:
-                if _baseline_checkout:
+                if _pr_head_mode:
+                    # Issue #5241：PR 维度工位分支基于 PR head tip 创建（不再从
+                    # origin/base 起），并 tracking origin/<PR head ref>。分支 ref 已
+                    # 存在（上一轮工位）时先保留旧 tip 再对齐到当前 PR head。
+                    br = _run_git(["-C", base, "show-ref", "--verify", "--quiet",
+                                   f"refs/heads/{branch}"], token=token)
+                    _branch_reused = br is not None and br.returncode == 0
+                    if _branch_reused:
+                        _preserve_diverged_branch(base, branch, issue_num, token=token)
+                        r = _run_git(["-C", base, "worktree", "add", "--force",
+                                      issue_dir, branch], token=token)
+                    else:
+                        r = _run_git(["-C", base, "worktree", "add", issue_dir,
+                                      "-b", branch, _pr_head_sha], token=token)
+                elif _baseline_checkout:
                     # Issue #5139：远端交付分支缺失 → 直接检出基线（detached），
                     # 不创建同名本地占位分支；detached 也避免多 Issue 争用同一基线分支。
+                    # Issue #5275：先把基线 ref 解析为确定 SHA，避免不可解析的 ref
+                    # 被 git 当作 pathspec（--detach does not take a path argument）。
+                    _baseline_sha, _baseline_err = _resolve_baseline_commit(
+                        base, base_branch, token=token, repo_key=repo_key)
+                    if not _baseline_sha:
+                        log.warning(f"repogit baseline ref unresolvable {repo_key}: "
+                                    f"{_baseline_err}")
+                        _record_worktree_failure(
+                            repo_key, WORKTREE_STAGE_BUILD_EXCEPTION,
+                            f"ensure_issue_worktree baseline checkout failed: "
+                            f"{_baseline_err}",
+                            issue_num=issue_num, agent_type=agent_type)
+                        return None
                     r = _run_git(["-C", base, "worktree", "add", "--detach", issue_dir,
-                                  f"origin/{base_branch}"], token=token)
+                                  _baseline_sha], token=token)
                 else:
                     br = _run_git(["-C", base, "show-ref", "--verify", "--quiet",
                                    f"refs/heads/{branch}"], token=token)
@@ -6894,8 +7989,15 @@ def _ensure_issue_worktree_impl(repo_key: str, agent_type: str, issue_num, token
                                     f"previous={_repair.get('previous') or '-'} "
                                     f"current={_repair.get('current')}")
                         if _baseline_checkout:
+                            # Issue #5275：复用上面解析出的确定 SHA，不再传 ref。
                             r = _run_git(["-C", base, "worktree", "add", "--detach",
-                                          issue_dir, f"origin/{base_branch}"], token=token)
+                                          issue_dir, _baseline_sha], token=token)
+                        elif _pr_head_mode and _branch_reused:
+                            r = _run_git(["-C", base, "worktree", "add", "--force",
+                                          issue_dir, branch], token=token)
+                        elif _pr_head_mode:
+                            r = _run_git(["-C", base, "worktree", "add", issue_dir,
+                                          "-b", branch, _pr_head_sha], token=token)
                         elif _branch_reused:
                             r = _run_git(["-C", base, "worktree", "add", "--force",
                                           issue_dir, branch], token=token)
@@ -6995,6 +8097,47 @@ def _ensure_issue_worktree_impl(repo_key: str, agent_type: str, issue_num, token
                 if not _git_status.get("writable"):
                     log.warning(f"repogit: reuse worktree in read-only git mode {repo_key}: "
                                 f"{_git_status.get('reason', '')}")
+            # Issue #5241：PR head 检出模式在工位就绪后确认 HEAD == PR head sha，并把
+            # 分支 tracking 指向 origin/<PR head ref>（不再指向 origin/base）。
+            # - 新建分支已从 head tip 创建；复用分支在此对齐（先 preserve 旧 tip 再 reset）；
+            # - 脏树不对齐（避免覆盖未提交内容），仅告警，由 marker 的 head_check 反映。
+            if _pr_head_mode:
+                _cur_pr_head = worktree_head_sha(issue_dir, token=token)
+                if _cur_pr_head != _pr_head_sha:
+                    _pdirty, _pbranch, _ = _worktree_state(issue_dir, token=token)
+                    if _pdirty == 0 and _pbranch == branch:
+                        # 先落 preserved ref 再 reset，保证「对齐 PR head」不会丢未推送提交
+                        _preserve_diverged_branch(base, branch, issue_num, token=token)
+                        _run_git(["-C", issue_dir, "reset", "--hard", _pr_head_sha],
+                                 token=token)
+                        _cur_pr_head = worktree_head_sha(issue_dir, token=token)
+                        log.warning(f"issue5241: worktree reset to pr head issue={issue_num} "
+                                    f"pr=#{pr_number} path={issue_dir} "
+                                    f"head={_cur_pr_head[:12] or '-'}")
+                    else:
+                        log.warning(f"issue5241: worktree head != pr head, dirty/unreadable, "
+                                    f"skip reset issue={issue_num} pr=#{pr_number} "
+                                    f"head={_cur_pr_head[:12] or '-'} "
+                                    f"expected={_pr_head_sha[:12]} branch={_pbranch or '-'} "
+                                    f"dirty={_pdirty}")
+                if _cur_pr_head == _pr_head_sha and _pr_head_ref:
+                    _ref_ok = _run_git(
+                        ["-C", base, "show-ref", "--verify", "--quiet",
+                         f"refs/remotes/origin/{_pr_head_ref}"], token=token)
+                    if _ref_ok is not None and _ref_ok.returncode == 0:
+                        _up = _run_git(
+                            ["-C", issue_dir, "branch", "--set-upstream-to",
+                             f"origin/{_pr_head_ref}", branch], token=token)
+                        if _up is None or _up.returncode != 0:
+                            log.warning(f"issue5241: set upstream origin/{_pr_head_ref} "
+                                        f"failed issue={issue_num} pr=#{pr_number}: "
+                                        f"{((_up.stderr if _up is not None else 'git exec failed') or '')[:200]}")
+                        else:
+                            log.info(f"issue5241: tracking set to origin/{_pr_head_ref} "
+                                     f"issue={issue_num} pr=#{pr_number} branch={branch}")
+                    else:
+                        log.warning(f"issue5241: origin/{_pr_head_ref} absent, "
+                                    f"cannot set tracking issue={issue_num} pr=#{pr_number}")
             # Issue #5139 R1：远端交付分支确认缺失时，复用工位可能仍 detached 在上一轮
             # 的旧交付 sha 上（新建路径已在 worktree add 时 --detach origin/<base>）。
             # 此处强制检出基线，保证 marker/hint 宣称的「已改检出基线」与真实 HEAD 一致；
@@ -7006,11 +8149,19 @@ def _ensure_issue_worktree_impl(repo_key: str, agent_type: str, issue_num, token
                     log.warning(f"issue5139: baseline tracking ref unavailable "
                                 f"issue={issue_num} agent={agent_type} "
                                 f"path={issue_dir}: {_ref_err[:200]}")
-                _co = _run_git(["-C", issue_dir, "checkout", "--detach",
-                                f"origin/{base_branch}"], token=token)
-                if _co is None or _co.returncode != 0:
+                # Issue #5275：先解析为确定 SHA 再传 --detach；ref 不可解析时显式
+                # 失败（原因写明基线 ref 不可解析），不把 git 的 pathspec 报错当结论。
+                _reuse_sha, _reuse_err = _resolve_baseline_commit(
+                    base, base_branch, token=token, repo_key=repo_key)
+                if _reuse_sha:
+                    _co = _run_git(["-C", issue_dir, "checkout", "--detach",
+                                    _reuse_sha], token=token)
                     _co_err = ((_co.stderr if _co is not None else "git exec failed")
                                or "").strip()
+                else:
+                    _co = None
+                    _co_err = _reuse_err
+                if _co is None or _co.returncode != 0:
                     log.warning(f"issue5139: reused inspector baseline checkout failed "
                                 f"issue={issue_num} agent={agent_type} path={issue_dir}: "
                                 f"{_co_err[:300]}")
@@ -7031,7 +8182,7 @@ def _ensure_issue_worktree_impl(repo_key: str, agent_type: str, issue_num, token
                     log.info(f"issue5139: reused inspector checked out baseline "
                              f"issue={issue_num} agent={agent_type} baseline={base_branch}")
             _write_askpass(issue_dir, repo_key)
-            if not reuse and _branch_reused:
+            if not reuse and _branch_reused and not _pr_head_mode:
                 # Issue #2281：分支 ref 仍在 → 上一轮 commit 随分支保留，标记
                 # 「已自动找回（source=branch）」，下一轮提示先重试 push。
                 _br_head = _run_git(["-C", issue_dir, "rev-parse", "HEAD"], token=token)
@@ -7040,7 +8191,7 @@ def _ensure_issue_worktree_impl(repo_key: str, agent_type: str, issue_num, token
                     head=((_br_head.stdout or "").strip()
                           if _br_head is not None and _br_head.returncode == 0 else ""),
                     source="branch")
-            elif not reuse and not _baseline_checkout:
+            elif not reuse and not _baseline_checkout and not _pr_head_mode:
                 # Issue #2281：分支 ref 已从 bare mirror 消失（重克隆/被清理）→ 从
                 # 最近归档 bundle 找回上一轮未推送 commit（fetch + reset --hard
                 # FETCH_HEAD）。只在刚新建的基线 worktree 上执行，不覆盖当轮改动；
@@ -7067,6 +8218,31 @@ def _ensure_issue_worktree_impl(repo_key: str, agent_type: str, issue_num, token
                 else:
                     log.info(f"repogit: no archived bundle to recover "
                              f"{repo_key} issue={issue_num} agent={agent_type}")
+            # Issue #5266：红线 commit 回放（分支 ref 复用 / bundle fetch+reset）之后，
+            # 自动对账 archive 的 dirty.patch：优先 git apply，冲突保留 .rej 现场并显式
+            # 告警；回执写回重置记录，下一轮 inject_reset_context 注入结构化行动项。
+            # 仅作者类 agent 的新建基线 worktree 执行，不动 inspector 审查基线。
+            if (not reuse and not foreign_kept and not _baseline_checkout
+                    and not is_inspector_agent(agent_type)):
+                try:
+                    from src.domains.runtime.engine.worktree_guard import (
+                        reconcile_archived_dirty_patch as _reconcile_dirty_patch)
+                    _dpr = _reconcile_dirty_patch(
+                        issue_dir, repo_key, issue_num, agent_type, token=token)
+                    _dpr_status = str(_dpr.get("status") or "")
+                    if _dpr_status == "clean":
+                        log.warning(
+                            f"repogit: archived dirty.patch auto-applied "
+                            f"{repo_key} issue={issue_num} agent={agent_type} "
+                            f"files={_dpr.get('file_count', 0)}")
+                    elif _dpr_status == "conflict":
+                        log.warning(
+                            f"repogit: archived dirty.patch conflict (scene kept) "
+                            f"{repo_key} issue={issue_num} agent={agent_type} "
+                            f"conflict_files={', '.join(_dpr.get('conflict_files') or [])}")
+                except Exception as _dpr_e:  # noqa: BLE001 - 对账失败不阻断建树
+                    log.warning(f"repogit: dirty.patch reconcile error "
+                                f"{repo_key} issue={issue_num}: {_dpr_e}")
             # Issue #5044：工作区可能因目录消失/重置被重建（ensure 入口已识别并
             # 重建 worktree）；此处检测 .skills 等平台物化目录缺失并从最近快照
             # 恢复，恢复结果写日志与重置记录（下一轮可区分已找回/未找回）。
@@ -7095,7 +8271,8 @@ def _ensure_issue_worktree_impl(repo_key: str, agent_type: str, issue_num, token
                 try:
                     _align_res = align_diverged_worktree(
                         issue_dir, issue_num, agent_type, base_branch, token=token,
-                        repo_key=repo_key, source="reuse", expected_branch=branch)
+                        repo_key=repo_key, source="reuse", expected_branch=branch,
+                        task_id=task_id, event_seq=event_seq)
                     _align_ok = bool(_align_res.get("ok"))
                     _fail_reason = _align_res.get("reason") or "rebase_conflict"
                 except Exception as _al_e:  # noqa: BLE001 - 对齐失败交给闸门判定
@@ -7108,7 +8285,8 @@ def _ensure_issue_worktree_impl(repo_key: str, agent_type: str, issue_num, token
                         if _self_heal_diverged_branch(
                                 issue_dir, issue_num, agent_type, base_branch, branch,
                                 "", _diverged_st.get("ahead"), _diverged_st.get("behind"),
-                                token=token):
+                                token=token, task_id=task_id, event_seq=event_seq,
+                                repo_key=repo_key):
                             _align_ok = True
                         else:
                             _align_failed = _fail_reason
@@ -7150,6 +8328,9 @@ def _ensure_issue_worktree_impl(repo_key: str, agent_type: str, issue_num, token
             # head 一致性校验；对齐后不走分支基线闸门。不一致在非只读场景显式失败。
             # #6038：author PR（coding）按同一 head sha 同步本地 PR 分支（不 detach），
             # 就绪后 HEAD == head.sha；不一致/不可刷新显式失败。
+            # Issue #5286：`_bs_refreshed` 仅表示 inspector 基线 ref fetch 成功；
+            # 失败不抑制闸门内重试。
+            _bs_refreshed = False
             if _author_pr:
                 _align_res = _align_author_pr_delivery(
                     issue_dir, base, issue_num,
@@ -7216,6 +8397,19 @@ def _ensure_issue_worktree_impl(repo_key: str, agent_type: str, issue_num, token
                             # 每次调用都会重取 pulls get，故保留注入锚点用于漂移判定）。
                             continue
                         raise
+                # Issue #5286：inspector 检出被审 PR head 后**显式**刷新基线 ref
+                # （origin/<base> 与本地 <base>），保证后续基线 diff 以最新基线为基准；
+                # 仅刷新 ref，不移动已对齐的 HEAD、不做 ff。只读/离线失败仅告警。
+                # `_bs_refreshed` 仅表示 fetch 成功（succeeded）；失败不抑制闸门内重试。
+                if is_inspector_agent(agent_type):
+                    _bs_origin, _bs_local = _refresh_baseline_ref(
+                        issue_dir, base_branch, token=token, repo_key=repo_key)
+                    _bs_refreshed = bool(_bs_origin)
+                    log.info(f"workspace.inspector_baseline_refreshed issue={issue_num} "
+                             f"agent={agent_type} baseline={base_branch} "
+                             f"attempted=True succeeded={_bs_refreshed} "
+                             f"origin_sha={(_bs_origin or '-')[:12]} "
+                             f"local_updated={_bs_local}")
             # Issue #5139 QA SP2（状态自相矛盾）：探测判定「分支缺失」后若
             # `_align_inspector_delivery` 又按被审 PR head.sha 成功对齐，工作区实际
             # 已检出真实交付内容——此时 marker/env 若仍写 false + 「已改检出基线」
@@ -7254,6 +8448,27 @@ def _ensure_issue_worktree_impl(repo_key: str, agent_type: str, issue_num, token
             # #2514：归属标记 + git exclude（防 add -A 误提交 / status 误报脏）。
             # 放在 inspector 对齐之后写：marker 的 branch_delivered 与工作区实际
             # HEAD 同一次结论落盘，不再出现「marker 写完又被对齐改写」的矛盾。
+            # Issue #5241：落 PR head 核验结论（verified / mismatch /
+            # degraded_unresolved），供 Agent Step 0 校验本地 HEAD 是否 == PR head。
+            _pr_head_head_check = ""
+            _pr_head_hint = _pr_head_unresolved_hint
+            if _pr_head_available is not None:
+                if _pr_head_mode:
+                    _final_pr_head = worktree_head_sha(issue_dir, token=token)
+                    if _final_pr_head == _pr_head_sha:
+                        _pr_head_head_check = "verified"
+                        _pr_head_hint = ""
+                    else:
+                        _pr_head_head_check = "mismatch"
+                        _pr_head_hint = (
+                            f"worktree HEAD {_final_pr_head[:12] or '-'} != PR #{pr_number} "
+                            f"head {_pr_head_sha[:12]}；请先 `git fetch origin "
+                            f"{_pr_head_ref or '<head-ref>'}` 并 checkout/reset 到 PR head 再修改。")
+                        log.warning(f"issue5241: pr head mismatch issue={issue_num} "
+                                    f"pr=#{pr_number} head={_final_pr_head[:12] or '-'} "
+                                    f"expected={_pr_head_sha[:12]}")
+                else:
+                    _pr_head_head_check = "degraded_unresolved"
             if foreign_kept:
                 # 外来脏树（拒绝复用但移除失败）保持无归属状态，避免重标为本 Issue
                 log.warning(f"workspace.reuse_refused keep_foreign_unmarked "
@@ -7265,17 +8480,27 @@ def _ensure_issue_worktree_impl(repo_key: str, agent_type: str, issue_num, token
                                         branch_delivered_hint=_branch_delivered_hint,
                                         branch_delivered_aligned=_branch_delivered_aligned,
                                         branch_delivered_head_check=_branch_delivered_head_check,
-                                        preset_gitdir_relocation_failed=_preset_reloc_failed,
+preset_gitdir_relocation_failed=_preset_reloc_failed,
                                         preset_gitdir_relocation_error=_preset_reloc_error
-                                        if _preset_reloc_failed else "")
+                                        if _preset_reloc_failed else "",
+                                        pr_head_ref=_pr_head_ref,
+                                        pr_head_sha=_pr_head_sha,
+                                        pr_head_available=_pr_head_available,
+                                        pr_head_head_check=_pr_head_head_check,
+                                        pr_head_hint=_pr_head_hint)
                 _exclude_marker_in_git(issue_dir, token=token)
             # #2514 闸门三：HEAD 与 resolved 基线显式校验（分叉抛错阻断）
-            _validate_issue_baseline(issue_dir, issue_num, agent_type, base_branch,
-                                     token=token, requested=requested_branch,
-                                     strict_override=strict_override,
-                                     expected_branch=branch,
-                                     pre_align_failed=_align_failed,
-                                     skip_for_author_pr=_author_pr)
+# Issue #5241：PR head 检出模式分支基准是 PR head 而非基线，跳过基线闸门
+            # （否则会把 PR head 内容判 diverged 并 rebase 回 origin/base）。
+            if not _pr_head_mode:
+                _validate_issue_baseline(issue_dir, issue_num, agent_type, base_branch,
+                                         token=token, requested=requested_branch,
+                                         strict_override=strict_override,
+                                         expected_branch=branch,
+                                         pre_align_failed=_align_failed,
+                                         skip_for_author_pr=_author_pr,
+                                         baseline_refreshed=_bs_refreshed,
+                                         task_id=task_id, event_seq=event_seq)
             clear_worktree_failure(repo_key, issue_num=issue_num, agent_type=agent_type)
             return issue_dir
         except WorkspaceBaselineError:
@@ -7605,6 +8830,27 @@ def cleanup_pr_worktree(repo_key: str, agent_type: str, pr_number,
         log.info(f"workspace.cleanup pr={pr_number} agent={agent_type} "
                  f"path={issue_dir} reason={reason or 'unspecified'}")
     return removed
+
+
+def workspace_disposal_snapshot(repo_key: str, agent_type: str, issue_num,
+                                pr_number="") -> dict:
+    """Issue #5474：人工处置前采集处置前 baseline/HEAD（供 runtime_disposal 留痕）。
+
+    API 层只调用本公开函数，不 import engine 私有符号（架构守护）。
+    """
+    issue_dir = issue_dir_for(repo_key, agent_type, issue_num, pr_number=pr_number)
+    marker = _read_workspace_marker(issue_dir)
+    dirty, branch, head = _worktree_state(issue_dir, token="")
+    _iid = f"#{issue_num}" if issue_num else ""
+    return {
+        "workdir": issue_dir,
+        "baseline": str(marker.get("baseline") or ""),
+        "branch": branch,
+        "head": head,
+        "dirty": dirty,
+        "exists": os.path.isdir(issue_dir),
+        "failed_event_seq": _latest_failed_event_seq(repo_key, _iid),
+    }
 
 
 def cleanup_issue_worktree(repo_key: str, agent_type: str, issue_num,
@@ -8005,7 +9251,7 @@ def resolve_delivery_sha(base: str, branch: str, token: str = "",
 
 
 def resolve_pr_head_from_api(repo_key: str, pr_number, token: str = "",
-                             attempts: int = 3) -> dict:
+                             attempts: int = 3, with_base: bool = False) -> dict:
     """从 `pulls get` 取被审 PR 的 head sha / head ref（Issue #4842）。
 
     事件 payload 不一定带 head sha（例如 A2A 只看 pr_number），物化层必须能按 PR
@@ -8014,8 +9260,13 @@ def resolve_pr_head_from_api(repo_key: str, pr_number, token: str = "",
     ``{"sha": "", "ref": "", "reason": "pr_query_failed: ..."}``，由调用方显式标记
     ``degraded_unverified``（不得回落分支自洽后报 verified）。号码非法 / 404 /
     鉴权失败返回 ``pr_query_rejected`` / ``invalid_pr_number``，由调用方 fail-closed。
+
+    Issue #5514：``with_base=True`` 时同一次响应额外返回 ``base_sha`` / ``base_ref``
+    （默认 False 保持存量返回结构不变，避免影响既有调用方与用例）。
     """
     out = {"sha": "", "ref": "", "reason": ""}
+    if with_base:
+        out.update(base_sha="", base_ref="")
     try:
         n = int(str(pr_number or "").strip().lstrip("#"))
     except (TypeError, ValueError):
@@ -8056,6 +9307,11 @@ def resolve_pr_head_from_api(repo_key: str, pr_number, token: str = "",
                 sha = str(head.get("sha") or pr.get("sha") or "").strip()
                 ref = str(head.get("ref") or pr.get("source_branch") or "").strip()
                 out["sha"], out["ref"] = sha, ref
+                if with_base:
+                    base = pr.get("base") if isinstance(pr.get("base"), dict) else {}
+                    out["base_sha"] = str(base.get("sha") or pr.get("base_sha") or "").strip()
+                    out["base_ref"] = str(base.get("ref") or pr.get("target_branch")
+                                          or pr.get("base_branch") or "").strip()
                 if not sha:
                     out["reason"] = "no_head_sha"
                 return out
@@ -8252,6 +9508,133 @@ def read_file_at_ref_via_api(repo_key: str, sha: str, rel_path: str,
         log.warning(f"repogit delivery api ref read failed {repo_key}: "
                     f"sha={str(sha)[:12]} path={rel_path} err={e}")
         return None
+
+
+# Issue #5264：QA 任务锚点门禁入口探测。
+# 候选按序：显式脚本 -> 仓库约定入口（Makefile 目标 / tests/README.md 声明）。
+# 任何异常/超时一律降级为「未发现」，绝不抛给调用方（不阻塞 QA）。
+_GATE_ENTRY_CANDIDATES = ("scripts/run-checks.sh",)
+_GATE_MAKEFILE_NAMES = ("Makefile", "makefile", "GNUmakefile")
+_GATE_MAKE_TARGETS = ("test", "lint", "test-domains")
+# Issue #5409：Makefile 缺少 lint/test 目标时继续回退的组成门禁脚本（存在即执行）。
+_GATE_FALLBACK_SCRIPTS = (
+    ("scripts/check-all.sh", "bash"),
+    ("scripts/check-arch.py", "python3"),
+    ("scripts/check-flyway.sh", "bash"),
+)
+_GATE_MAKE_TARGET_RE = re.compile(r"^([A-Za-z0-9_.-]+)\s*:", re.M)
+_GATE_CMD_KEYWORDS = (
+    "pytest", "unittest", "make test", "make lint", "make test-domains",
+    "npm test", "npm run test", "yarn test", "pnpm test", "go test",
+    "cargo test", "mvn test", "gradle test", "dotnet test",
+)
+
+
+def _extract_gate_commands(text) -> list:
+    """从 PR 描述/README 文本提取声明的测试命令（行级，保守匹配）。"""
+    out = []
+    if not text:
+        return out
+    for raw in str(text).splitlines():
+        line = raw.strip().strip("`").strip()
+        if not line:
+            continue
+        low = line.lower()
+        if " " not in line:  # 纯关键词不算可执行命令
+            continue
+        if any(k in low for k in _GATE_CMD_KEYWORDS):
+            line = line.lstrip("$ ").strip()
+            if line and line not in out:
+                out.append(line)
+    return out[:5]
+
+
+def _pr_declared_commands(repo_key: str, pr_number, token: str = "") -> list:
+    """从被审 PR 描述提取声明的测试命令；失败返回空列表（降级）。"""
+    try:
+        n = int(str(pr_number or "").strip().lstrip("#"))
+    except (TypeError, ValueError):
+        return []
+    if n <= 0:
+        return []
+    try:
+        from src.domains.runtime.vcs.api_client import create_client
+        client = create_client(repo_key, token)
+        pr = client.get_pr(n)
+        if not isinstance(pr, dict) or pr.get("error"):
+            return []
+        return _extract_gate_commands(pr.get("body") or pr.get("description") or "")
+    except Exception as e:  # noqa: BLE001 - 描述取用失败按「无声明」降级
+        log.warning(f"repogit gate probe pr description failed {repo_key}: "
+                    f"pr={pr_number} err={e}")
+        return []
+
+
+def probe_gate_entry(repo_key: str, ref: str, candidates=None,
+                     pr_number="", token: str = "") -> dict:
+    """探测被审 ref 上的门禁入口（Issue #5264）。
+
+    返回 ``{found, path, command, commands, detail, pr_commands}``：
+    - 先按 ``candidates``（默认 ``scripts/run-checks.sh``）逐条探测；
+    - 未命中再看仓库约定入口：``Makefile`` 的 ``test``/``lint``/``test-domains``
+      目标（目标缺失则不下发不可执行命令，继续回退），
+      其次 ``scripts/check-all.sh`` / ``scripts/check-arch.py`` /
+      ``scripts/check-flyway.sh`` 组成门禁，再次 ``tests/README.md`` 声明的测试命令；
+    - 仍未命中时（且给 ``pr_number``）附上 PR 描述声明的测试命令，供锚点降级使用；
+    - 任何异常/超时把 ``found`` 置 False、``detail`` 记 ``probe_failed``，不抛出。
+    """
+    result = {"found": False, "path": "", "command": "", "commands": [],
+              "detail": "not_found", "pr_commands": []}
+    try:
+        if not repo_key or not ref:
+            result["detail"] = "no_ref"
+            return result
+        cands = tuple(candidates) if candidates else _GATE_ENTRY_CANDIDATES
+        for path in cands:
+            content = read_file_at_ref_via_api(repo_key, ref, path, token=token)
+            if content is not None:
+                cmd = f"bash {path}"
+                result.update(found=True, path=path, command=cmd,
+                              commands=[cmd], detail="candidate")
+                return result
+        for mk in _GATE_MAKEFILE_NAMES:
+            content = read_file_at_ref_via_api(repo_key, ref, mk, token=token)
+            if not content:
+                continue
+            targets = set(_GATE_MAKE_TARGET_RE.findall(content))
+            for t in _GATE_MAKE_TARGETS:
+                if t in targets:
+                    cmd = f"make {t}"
+                    result.update(found=True, path=mk, command=cmd,
+                                  commands=[cmd], detail="makefile_target")
+                    return result
+        composites: list = []
+        for path, runner in _GATE_FALLBACK_SCRIPTS:
+            content = read_file_at_ref_via_api(repo_key, ref, path, token=token)
+            if content:
+                composites.append(f"{runner} {path}")
+        if composites:
+            result.update(found=True, path=", ".join(
+                c.split(" ", 1)[-1] for c in composites),
+                command=" && ".join(composites), commands=composites,
+                detail="fallback_scripts")
+            return result
+        readme = read_file_at_ref_via_api(repo_key, ref, "tests/README.md",
+                                         token=token)
+        cmds = _extract_gate_commands(readme)
+        if cmds:
+            result.update(found=True, path="tests/README.md", command=cmds[0],
+                          commands=[cmds[0]], detail="readme_declared")
+            return result
+        if pr_number:
+            result["pr_commands"] = _pr_declared_commands(repo_key, pr_number,
+                                                          token=token)
+    except Exception as e:  # noqa: BLE001 - 探测失败降级为未发现，不阻塞调用方
+        result.update(found=False, path="", command="",
+                      detail=f"probe_failed: {e}")
+        log.warning(f"repogit gate probe failed {repo_key}: "
+                    f"ref={str(ref)[:12]} err={e}")
+    return result
 
 
 def _delivery_info(sha: str = "", aligned: bool = False, old_sha: str = "",

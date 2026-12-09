@@ -104,6 +104,22 @@ def is_autopilot_issue_ref(value) -> bool:
     t = str(value).strip().lstrip("#").strip()
     return bool(_AUTOPILOT_ISSUE_REF_RE.fullmatch(t))
 
+
+def autopilot_task_id_from_issue_ref(value) -> int:
+    """由 `autopilot-<纯字母>` 回链键还原巡检任务 id（Issue #5456）。
+
+    与 `scheduler._autopilot_issue_ref` 的字母编码互逆（a=1, z=26，逐位 base26）。
+    非 autopilot 形态/非法键返回 0，供审计按任务来源直接反查任务侧配置，
+    不依赖 `autopilot_executions.agent_task_id` 是否已回写。
+    """
+    if not is_autopilot_issue_ref(value):
+        return 0
+    t = str(value).strip().lstrip("#").strip()[len(SYNTHETIC_CARD_PREFIX):]
+    n = 0
+    for ch in t:
+        n = n * 26 + (ord(ch) - ord("a") + 1)
+    return n
+
 # 卡片主键字符域：数字 / 字母开头的紧凑标识（拒空白、分隔文本、URL 片段）
 _CARD_IDENT_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_\-]*")
 

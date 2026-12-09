@@ -22,6 +22,55 @@ _DEFAULT_TITLES = {
     "dev": "引导·二次开发",
 }
 
+# Issue #5440：SHA-256 对象格式仓库纳管前置校验。
+OBJECT_FORMAT_BLOCK_REASON = "SHA256_OBJECT_FORMAT_UNSUPPORTED"
+OBJECT_FORMAT_MIGRATION_GUIDANCE = (
+    "当前 worker 运行环境不支持 SHA-256 对象格式仓库。请将 worker 节点 git 升级到 "
+    "2.29 及以上后重试纳管；或在代码托管平台保持/迁移为 SHA-1 仓库"
+    "（上游不支持 SHA-256→SHA-1 就地转换，需重建仓库）。"
+)
+
+
+def _repo_bot_token(repo_key: str) -> str:
+    try:
+        from src.kernel.repo import Repo
+        return Repo(repo_key).bot_token or ""
+    except Exception:  # noqa: BLE001 - 本地无登记行时无法取令牌（按未检出处理）
+        return ""
+
+
+def preflight_object_format(repo_key: str, token: str = "") -> dict:
+    """纳管前置校验远端 object format 与本机 git 能力（Issue #5440）。
+
+    - 远端确认为 SHA-256 且本机 git<2.29 → ``ok=False``，返回拦截原因+迁移指引；
+    - 远端格式无法检出（空仓/网络/鉴权）→ 放行，由基线阶段 fetch 报错兜底；
+    - SHA-1 恒放行（无回归）。
+    """
+    from src.domains.runtime.engine import repogit as _rg
+    if not token:
+        token = _repo_bot_token(repo_key)
+    try:
+        remote_format = _rg.detect_remote_object_format(repo_key, token=token)
+    except Exception as e:  # noqa: BLE001 - 检出异常不阻断纳管
+        log.warning(f"[Onboarding|repo:{repo_key}] object format detect failed: {e}")
+        remote_format = ""
+    version = _rg.git_version_tuple()
+    supported = _rg.object_format_supported(
+        remote_format or _rg.OBJECT_FORMAT_SHA1, version=version)
+    blocked = (remote_format == _rg.OBJECT_FORMAT_SHA256 and not supported)
+    version_text = ("" if version == (0, 0, 0)
+                    else ".".join(str(x) for x in version))
+    return {
+        "ok": not blocked,
+        "repo_key": repo_key,
+        "remote_object_format": remote_format,
+        "git_version": version_text,
+        "git_supported": supported,
+        "reason": OBJECT_FORMAT_BLOCK_REASON if blocked else "",
+        "message": ("暂不支持 SHA-256 对象格式仓库纳管" if blocked else ""),
+        "migration": OBJECT_FORMAT_MIGRATION_GUIDANCE if blocked else "",
+    }
+
 
 def _is_onboarded(repo_key: str) -> bool:
     from src.domains.mgmt.public import get_meta_value  # 跨域走 owner public
@@ -276,7 +325,7 @@ def _load_onboarding_template(repo_key: str, scene_id: str = "", template_id: st
         return []
 
 
-def _create_onboarding_tasks(repo_key: str, owner: str, template_id: str = ""):
+def _create_onboarding_tasks(repo_key: str, owner: str, template_id: str = "") -> dict:
     """按模板任务列表创建 onboarding 标准任务（真实 Issue 先创建 → ensure_issue_task 建档）。
 
     - 任务集合由模板决定（默认：体验部署 + 二次开发）
@@ -284,21 +333,30 @@ def _create_onboarding_tasks(repo_key: str, owner: str, template_id: str = ""):
     - 创建层幂等：create_standard_task 内按 title 查重，不重复建 Issue
     - 完成层自愈：仅创建 `onboarded_task:{repo}:{type}` 未完成的任务；全部成功后置位总闸
     - 全部任务同步创建（同请求内完成），每个任务仅 1 条任务上下文消息
+    - Issue #5440：SHA-256 仓 + 环境不支持时前置拦截，不创建注定失败的引导任务；
+      拦截原因/迁移指引通过返回值回传，供纳管创建结果（API/UI）展示。
     """
+    _preflight = preflight_object_format(repo_key)
+    if not _preflight.get("ok"):
+        log.warning(f"[Onboarding|repo:{repo_key}] blocked: "
+                    f"reason={_preflight.get('reason')} "
+                    f"remote_object_format={_preflight.get('remote_object_format') or '-'} "
+                    f"git_version={_preflight.get('git_version') or '-'} "
+                    f"guidance={_preflight.get('migration')}")
+        return dict(_preflight, created=0)
     from src.domains.runtime.routes.tasks import create_standard_task
     task_defs = _load_onboarding_template(repo_key, template_id=template_id)
     if not task_defs:
         log.info(f"[Onboarding|repo:{repo_key}] 无 onboarding 任务模板，跳过")
-        return
-    from src.kernel.repo import Repo
-    bot_token = Repo(repo_key).bot_token
+        return {"ok": False, "reason": "no_onboarding_template", "created": 0}
+    bot_token = _repo_bot_token(repo_key)
     if not bot_token:
         log.warning(f"[Onboarding|repo:{repo_key}] 无仓库 bot token，跳过 onboarding 任务创建")
-        return
+        return {"ok": False, "reason": "no_bot_token", "created": 0}
     pending = [t for t in task_defs if not _task_done(repo_key, t["type"])]
     if not pending:
         log.info(f"[Onboarding|repo:{repo_key}] 全部 onboarding 任务已完成，跳过")
-        return
+        return {"ok": True, "reason": "already_complete", "created": 0}
     _mark_onboarding_started(repo_key)
     # 读取仓库当前场景（managed_repos.dev_scene），用于绑定到每个 onboarding Issue
     _repo_scene = ""
@@ -348,19 +406,24 @@ def _create_onboarding_tasks(repo_key: str, owner: str, template_id: str = ""):
             log.warning(f"[Onboarding|repo:{repo_key}] task type={_type} create failed: {r}")
     if ok_count == len(task_defs):
         log.info(f"[Onboarding|repo:{repo_key}] 全部 {ok_count} 个 onboarding 任务就绪")
+    return {"ok": ok_count == len(task_defs), "reason": "" if ok_count == len(task_defs)
+            else "partial_create_failed", "created": ok_count, "total": len(task_defs)}
 
 
-def trigger_onboarding(repo_key: str, owner: str, template_id: str = ""):
+def trigger_onboarding(repo_key: str, owner: str, template_id: str = "") -> dict:
     """模板一键创建完成后调用：触发引导（按模板任务列表创建，任务级幂等自愈）。
 
     仅在 templates.create_from_template 中调用（手动托管 /repos/host 不调用）。
     场景信息不再用于选技能（模拟事件机制已移除），任务集完全由模板决定。
     template_id 传入时优先从 examples/{template_id}/onboarding-tasks.json 读取模板专属任务。
+    返回创建结果（含拦截原因/迁移指引），供调用方回传给纳管结果。
     """
     try:
-        _create_onboarding_tasks(repo_key, owner, template_id=template_id)
+        return _create_onboarding_tasks(repo_key, owner, template_id=template_id)
     except Exception as e:
         log.warning(f"[Onboarding|repo:{repo_key}] trigger failed: {e}")
+        return {"ok": False, "reason": "onboarding_trigger_failed", "message": str(e),
+                "migration": "", "created": 0}
 
 
 def retry_onboarding_task(repo_key: str, owner: str, task_type: str) -> dict:
@@ -369,6 +432,11 @@ def retry_onboarding_task(repo_key: str, owner: str, task_type: str) -> dict:
     供重派（events redispatch）调用，避免依赖 `onboarded:*` 全量标记。
     仅当该 type 在模板中存在且尚未完成时创建。
     """
+    _preflight = preflight_object_format(repo_key)
+    if not _preflight.get("ok"):
+        return {"ok": False, "reason": _preflight.get("reason") or OBJECT_FORMAT_BLOCK_REASON,
+                "message": _preflight.get("message") or "",
+                "migration": _preflight.get("migration") or ""}
     task_defs = _load_onboarding_template(repo_key)
     target = next((t for t in task_defs if t.get("type") == task_type), None)
     if not target:
@@ -376,8 +444,7 @@ def retry_onboarding_task(repo_key: str, owner: str, task_type: str) -> dict:
     if _task_done(repo_key, task_type):
         return {"ok": True, "reason": "task already complete, no retry needed"}
     from src.domains.runtime.routes.tasks import create_standard_task
-    from src.kernel.repo import Repo
-    bot_token = Repo(repo_key).bot_token
+    bot_token = _repo_bot_token(repo_key)
     if not bot_token:
         return {"ok": False, "reason": "no repo bot token"}
     try:

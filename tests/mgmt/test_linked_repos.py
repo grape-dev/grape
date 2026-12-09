@@ -425,3 +425,64 @@ def test_repogit_submit_linked_repo_prs_removed():
     """
     from src.domains.runtime.engine import repogit
     assert not hasattr(repogit, "submit_linked_repo_prs")
+
+
+def test_issue_implementation_repo_is_added_to_task_scope(monkeypatch):
+    from src.domains.runtime.pipeline.event_pipeline import _task_linked_repos
+    monkeypatch.setattr(
+        "src.domains.runtime.pipeline.event_pipeline._read_scene_linked_repos",
+        lambda repo_key, issue_id: [])
+    monkeypatch.setattr(
+        "src.domains.runtime.pipeline.event_pipeline._issue_implementation_repo",
+        lambda repo_key, issue_id: {"repo_key": "gitcode:org/repo-b",
+                                    "branch": "main", "target": True})
+    assert _task_linked_repos(RK, "#12", {}) == [
+        {"repo_key": "gitcode:org/repo-b", "branch": "main", "target": True}
+    ]
+
+
+def test_a2a_target_repo_context_is_added_to_task_scope(monkeypatch):
+    from src.domains.runtime.pipeline.event_pipeline import _task_linked_repos
+    monkeypatch.setattr(
+        "src.domains.runtime.pipeline.event_pipeline._read_scene_linked_repos",
+        lambda repo_key, issue_id: [])
+    monkeypatch.setattr(
+        "src.domains.runtime.pipeline.event_pipeline._issue_implementation_repo",
+        lambda repo_key, issue_id: {})
+    evt = {"carried_context": {"target_repo_key": "gitcode:org/repo-b",
+                               "target_branch": "main"}}
+    assert _task_linked_repos(RK, "#12", evt) == [
+        {"repo_key": "gitcode:org/repo-b", "branch": "main", "target": True}
+    ]
+
+
+def test_scene_and_issue_implementation_repos_are_merged(monkeypatch):
+    from src.domains.runtime.pipeline.event_pipeline import _task_linked_repos
+    monkeypatch.setattr(
+        "src.domains.runtime.pipeline.event_pipeline._read_scene_linked_repos",
+        lambda repo_key, issue_id: [{"repo_key": "gitcode:org/repo-a",
+                                     "branch": "main"}])
+    monkeypatch.setattr(
+        "src.domains.runtime.pipeline.event_pipeline._issue_implementation_repo",
+        lambda repo_key, issue_id: {"repo_key": "gitcode:org/repo-b", "branch": "dev",
+                                    "target": True})
+    assert _task_linked_repos(RK, "#12", {}) == [
+        {"repo_key": "gitcode:org/repo-a", "branch": "main"},
+        {"repo_key": "gitcode:org/repo-b", "branch": "dev", "target": True}
+    ]
+
+
+def test_a2a_target_repo_deduplicates_issue_repo(monkeypatch):
+    from src.domains.runtime.pipeline.event_pipeline import _task_linked_repos
+    monkeypatch.setattr(
+        "src.domains.runtime.pipeline.event_pipeline._read_scene_linked_repos",
+        lambda repo_key, issue_id: [])
+    monkeypatch.setattr(
+        "src.domains.runtime.pipeline.event_pipeline._issue_implementation_repo",
+        lambda repo_key, issue_id: {"repo_key": "gitcode:org/repo-b",
+                                    "branch": "main", "target": True})
+    evt = {"carried_context": {"target_repo_key": "gitcode:org/repo-b",
+                               "target_branch": "dev"}}
+    assert _task_linked_repos(RK, "#12", evt) == [
+        {"repo_key": "gitcode:org/repo-b", "branch": "dev", "target": True}
+    ]

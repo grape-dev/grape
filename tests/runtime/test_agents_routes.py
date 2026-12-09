@@ -233,6 +233,72 @@ class TestDetail:
         assert data["events_page_size"] == 5
         assert len(data["recent_events"]) == 5
 
+    # ── Issue #5394: seq 精确定位 + 跨分页 ──
+
+    def test_detail_seq_highlight_and_target_page(self, _client):
+        """seq 定位：目标事件不在第 1 页时回目标页与 highlight_seq"""
+        _seed_agent_types()
+        rk = "gitcode:org/agseq1"
+        _seed_session(rk, "coding")
+        with db_lock:
+            c = db.cursor()
+            for i in range(15):
+                c.execute("INSERT INTO events (repo_key, event_type, agent_type, title, payload, status, seq) VALUES (?,?,?,?,?,?,?)",
+                          (rk, "a2a_event", "coding", f"evt-{i}", "{}", "completed", 800 + i))
+            db.commit()
+        # seq 倒序第 15 条（最小 seq）→ page 2
+        r = _client.get("/api/agents/coding/org/agseq1?seq=800&page=1&page_size=10")
+        assert r.status_code == 200
+        data = r.json()
+        assert data["highlight_seq"] == 800
+        assert data["events_page"] == 2
+        assert any(ev["seq"] == 800 for ev in data["recent_events"])
+
+    def test_detail_seq_absent_backward_compatible(self, _client):
+        """不带 seq 时 highlight_seq=0、page 行为与现状一致"""
+        _seed_agent_types()
+        rk = "gitcode:org/agseq2"
+        _seed_session(rk, "coding")
+        with db_lock:
+            c = db.cursor()
+            for i in range(15):
+                c.execute("INSERT INTO events (repo_key, event_type, agent_type, title, payload, status, seq) VALUES (?,?,?,?,?,?,?)",
+                          (rk, "a2a_event", "coding", f"evt-{i}", "{}", "completed", 900 + i))
+            db.commit()
+        r = _client.get("/api/agents/coding/org/agseq2?page=1&page_size=10")
+        assert r.status_code == 200
+        data = r.json()
+        assert data["highlight_seq"] == 0
+        assert data["events_page"] == 1
+        assert len(data["recent_events"]) == 10
+
+    def test_detail_seq_respects_keyword_filter(self, _client):
+        """seq 在 keyword 过滤结果内才重算页码，否则保持传入 page"""
+        _seed_agent_types()
+        rk = "gitcode:org/agseq3"
+        _seed_session(rk, "coding")
+        with db_lock:
+            c = db.cursor()
+            for i in range(6):
+                c.execute("INSERT INTO events (repo_key, event_type, agent_type, title, payload, status, seq) VALUES (?,?,?,?,?,?,?)",
+                          (rk, "a2a_event", "coding", f"target-{i}", "{}", "completed", 950 + i))
+            for i in range(6):
+                c.execute("INSERT INTO events (repo_key, event_type, agent_type, title, payload, status, seq) VALUES (?,?,?,?,?,?,?)",
+                          (rk, "a2a_event", "coding", f"other-{i}", "{}", "completed", 960 + i))
+            db.commit()
+        # 过滤 target 后正好 6 条、page_size=5，最小 seq 950 落在第 2 页
+        r = _client.get("/api/agents/coding/org/agseq3?keyword=target&seq=950&page=1&page_size=5")
+        assert r.status_code == 200
+        data = r.json()
+        assert data["highlight_seq"] == 950
+        assert data["events_page"] == 2
+        assert any(ev["seq"] == 950 for ev in data["recent_events"])
+        # 不在过滤结果内的 seq → 不重算页码
+        r2 = _client.get("/api/agents/coding/org/agseq3?keyword=target&seq=960&page=1&page_size=5")
+        data2 = r2.json()
+        assert data2["highlight_seq"] == 960
+        assert data2["events_page"] == 1
+
     def test_detail_keyword_search_by_title(self, _client):
         """keyword 搜索 title 字段"""
         _seed_agent_types()

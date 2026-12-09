@@ -33,8 +33,11 @@ def _fn(src, name):
 
 def test_paint_filters_by_org_scope_without_fallback():
     body = _fn(_src(APP_JS), "_paintSidebarRepoOptions")
-    assert "_repoInOrgScope(r, _ctx)" in body, "组织作用域过滤是基线逻辑，必须保留"
-    assert "_scoped" not in body, "不得再引入「过滤后为空就换全量」的中间变量/分支"
+    # Issue #5483：组织作用域过滤收敛到唯一入口 _scopedRepoList（内部调用 _repoInOrgScope），
+    # 仍不得出现「过滤后为空就换全量」的兜底分支。
+    assert "_scopedRepoList(repos)" in body, "组织作用域过滤是基线逻辑，必须保留"
+    assert "if (_scoped" not in body and "if (!_scoped" not in body, \
+        "不得引入「过滤后为空就换全量」的分支"
 
 
 def test_render_draws_once_and_never_refetches():

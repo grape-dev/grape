@@ -200,6 +200,91 @@ def _available_engines(rows: list[dict]) -> list[dict]:
         log.warning(f"scene_precheck: health score lookup failed, degrade to online check: {e}")
         return healthy
 
+def _pipeline_skill_names() -> set[str]:
+    """configs/pipelines.json 引用的官方/平台技能名集合（Issue #5486 报错分层）。
+
+    被随仓库发布的场景模板引用 = 平台负责交付；不在其中且物化失败 = 用户配置问题。
+    文件缺失/解析失败返回空集合（分层降级为用户配置，不误判平台缺包）。
+    """
+    names: set[str] = set()
+    try:
+        with open(os.path.join(CONFIG_DIR, "pipelines.json"), "r", encoding="utf-8") as f:
+            data = json.load(f)
+        for scene in (data.get("scenes") or {}).values():
+            for node in (scene or {}).get("nodes") or []:
+                skill = str((node or {}).get("skill") or "").strip()
+                if skill:
+                    names.add(skill)
+    except Exception as e:
+        log.warning(f"scene_precheck: pipelines.json skill set unavailable: {e}")
+    return names
+
+
+def _skill_failure_layer(skill_name: str) -> str:
+    """技能物化失败归因：`platform`（平台未交付）或 `user`（用户配置/拼写）。"""
+    skill_name = (skill_name or "").strip()
+    if not skill_name:
+        return "user"
+    try:
+        _cfg = os.path.join(CONFIG_DIR, "skill-description.json")
+        if os.path.isfile(_cfg):
+            with open(_cfg, "r", encoding="utf-8") as f:
+                _data = json.load(f)
+            if isinstance(_data, dict) and skill_name in _data:
+                return "platform"
+    except Exception as e:
+        log.warning(f"scene_precheck: skill-description read failed: {e}")
+    return "platform" if skill_name in _pipeline_skill_names() else "user"
+
+
+def scene_skill_readiness(nodes: list, repo_key: str, user_id: str = "") -> dict:
+    """场景级技能就绪度（Issue #5486）：返回 {ready, missing:[{node,skill,reason}]}。
+
+    判据与建单预检同源：`evaluate` scope 判定 + `_skill_resolvable`（resolve→物化门禁），
+    不另写解析链。仅用于列表可见性（未就绪置灰），不新增阻断。
+    """
+    from src.api.scene_skill_scope import evaluate
+    missing: list[dict] = []
+    for n in nodes or []:
+        if not isinstance(n, dict) or n.get("enabled") is False:
+            continue
+        skill_name = str(n.get("skill") or "").strip()
+        skill_id = _node_skill_id(n)
+        if not (skill_name or skill_id):
+            continue
+        tag = _node_key(n)
+        result = evaluate(n, repo_key, "repo")
+        if not result.get("ok"):
+            missing.append({
+                "node": tag,
+                "skill": skill_name or str(skill_id),
+                "reason": result.get("reason") or "skill scope 不匹配",
+                "reason_code": "skill_unresolvable",
+                "layer": "user",
+            })
+            continue
+        if result.get("source") == "unresolved" and not _skill_resolvable(
+                n, repo_key, user_id or ""):
+            _reason = f"skill '{skill_name}' 不可物化（skill 表无行且官方内置包缺失）"
+            try:
+                from src.domains.runtime.engine.service import verify_skill_materializable
+                _ok, _detail, _sid = verify_skill_materializable(
+                    skill_name, skill_id=skill_id, repo_key=repo_key,
+                    user_id=user_id or "", allow_user=False)
+                if _detail:
+                    _reason = _detail
+            except Exception as e:
+                log.warning(f"scene_precheck: readiness verify failed (fail-open): {e}")
+            missing.append({
+                "node": tag,
+                "skill": skill_name,
+                "reason": _reason,
+                "reason_code": "skill_unresolvable",
+                "layer": _skill_failure_layer(skill_name),
+            })
+    return {"ready": not missing, "missing": missing}
+
+
 def _skill_resolvable(node: dict, repo_key: str, user_id: str) -> bool:
     skill_name = str(node.get("skill") or "").strip()
     skill_id = _node_skill_id(node)
@@ -262,16 +347,25 @@ def _ownership_problem(rows: list[dict], repo_key: str,
     return None
 
 def _append_problem(problems: list, cfg: dict, reason_code: str, node_tag: str,
-                    engine_ids=None, message: str = "", suggestion: str = "") -> None:
+                    engine_ids=None, message: str = "", suggestion: str = "",
+                    detail: dict | None = None) -> None:
     if not cfg["reasons"].get(reason_code, True):
         return
-    problems.append({
+    item = {
         "node_tag": node_tag or "",
         "engine_ids": list(engine_ids or []),
         "reason_code": reason_code,
         "message": message,
         "suggestion": suggestion,
-    })
+    }
+    # Issue #5208：建单拒绝错误体按候选引擎逐条透出判定明细与阈值（可选附加字段，
+    # 不改变既有消费方对 reason_code/message 的读取）。
+    if detail:
+        item["candidates"] = detail.get("candidates") or []
+        item["thresholds"] = detail.get("thresholds") or {}
+        item["threshold_source"] = detail.get("threshold_source") or ""
+        item["candidate_reason_codes"] = detail.get("reason_codes") or []
+    problems.append(item)
 
 def summarize_problems(problems: list, limit: int = 3) -> str:
     """把 problems 压成一行摘要（API / webhook 共用，避免重复实现）。"""
@@ -358,7 +452,7 @@ def _check_engine_binding(tag: str, eids: list[int], scene_id: str,
 
     available = _available_engines(existing)
     if not available:
-        # Issue #5294：开关开启时「全部离线」文案会把「本机行被开关隐藏」误报成机器掉线，
+# Issue #5294：开关开启时「全部离线」文案会把「本机行被开关隐藏」误报成机器掉线，
         # 用户按提示去启机器/选本机仍是同一个空池——只绑本机行时点明开关与替代路径。
         from src.domains.runtime.engine.engine_select import (
             disable_recognize_local_engine, is_local_direct_member)
@@ -370,10 +464,23 @@ def _check_engine_binding(tag: str, eids: list[int], scene_id: str,
                         f"（disable_recognize_local_engine）：{_ids}",
                 suggestion="为该场景绑定 worker 引擎，或关闭 disable_recognize_local_engine 后重试")
         else:
+            # Issue #5208：拒绝体逐引擎给 heartbeat/health_score/阈值/失败率/命中规则，
+            # 心跳正常而被健康分/失败率拒绝时不再笼统报「全部离线」。
+            detail = None
+            try:
+                from src.domains.runtime.engine.dispatch_decision import (
+                    build_dispatch_failure_detail, format_dispatch_failure_reason)
+                detail = build_dispatch_failure_detail(
+                    [r["runtime_id"] for r in existing], scene_id=scene_id, agent_type=tag)
+                _message = (f"节点 {tag} 绑定的引擎全部离线或健康分不足：{_ids}；"
+                            f"{format_dispatch_failure_reason(detail)}")
+            except Exception as _de:
+                log.warning(f"scene_precheck: dispatch detail build failed node={tag}: {_de}")
+                _message = (f"节点 {tag} 绑定的引擎全部离线或健康分不足：{_ids}")
             _append_problem(
                 problems, cfg, "engine_all_offline", tag, _ids,
-                message=f"节点 {tag} 绑定的引擎全部离线或健康分不足：{_ids}",
-                suggestion="启动引擎或重新选择在线机器后重试")
+                message=_message,
+                suggestion="启动引擎或重新选择在线机器后重试", detail=detail)
 
 def _check_skill(node: dict, tag: str, repo_key: str,
                  cfg: dict, problems: list, user_id: str = "") -> None:
@@ -382,18 +489,28 @@ def _check_skill(node: dict, tag: str, repo_key: str,
     skill_id = _node_skill_id(node)
     if not (skill_name or skill_id):
         return
-    result = evaluate(node, repo_key, "repo")
+    result = evaluate(node, repo_key, "repo", operator_id=user_id or "")
     if result["ok"]:
         # Issue #2118 复审：scope 门禁对「不在 skill 表」的形态 fail-open（官方内置包
         # 存量兼容），但建单前仍复用派发链路的物化门禁——确实不可物化的 ghost skill
         # 必须在这里拦住，否则会建出永远跑不起来的死单。
         if result.get("source") == "unresolved" and not _skill_resolvable(
                 node, repo_key, user_id):
+            # Issue #5486：报错分层——平台内置技能包未交付 vs 用户配置问题。
+            # 平台缺包时用户无自救手段，必须给出「改用普通流水线」替代路径，
+            # 不能把平台交付缺口描述成用户拼写/上传问题。
+            if _skill_failure_layer(skill_name) == "platform":
+                message = (f"节点 {tag} 的技能未交付：{skill_name or skill_id}"
+                           "（平台内置技能包缺失，不是你的配置问题）")
+                suggestion = ("该技能尚未随发布交付，请联系平台维护者；"
+                              "如需继续建单，请改用当前仓库可用的普通流水线场景")
+            else:
+                message = (f"节点 {tag} 的技能不可解析：{skill_name or skill_id}"
+                           "（skill 表无行且本地/官方技能包均不可物化）")
+                suggestion = "重新选择技能、上传技能包，或确认技能名称拼写"
             _append_problem(
                 problems, cfg, "skill_unresolvable", tag, [],
-                message=f"节点 {tag} 的技能不可解析：{skill_name or skill_id}"
-                        "（skill 表无行且官方内置包不可物化）",
-                suggestion="重新选择技能、上传技能包，或确认技能名称拼写")
+                message=message, suggestion=suggestion)
         return
     _suggestion = "重新选择技能或确认技能对当前用户/仓库可见"
     _cand = list(result.get("rebind_candidates") or [])
@@ -572,8 +689,9 @@ def precheck_scene(scene_id: str, repo_key: str, user=None, explicit: bool = Tru
 2) 至少一台可用（沿用派发链路的在线/心跳判定 + 健康分阈值）；
 3) 引擎归属合法（user 档属创建者本人，repo 档属当前仓库）；
 4) 节点技能与 repo 级场景 scope 兼容（Issue #1758 统一委托
-   `scene_skill_scope.evaluate`；按名解析的 user scope 一律拒绝，显式有效
-   `skill_id` 的 user 技能放行，见 Issue #4041）。
+   `scene_skill_scope.evaluate`；显式有效 `skill_id` 的 user 技能放行，见
+   Issue #4041；按名引用的 user 技能 owner 对当前操作者/仓库属主可用时放行，
+   见 Issue #5187）。
 
 另有结构校验（next 悬空 / 节点 id 重复）与三类豁免（非 SRE 空绑定、
 enabled=false、skill 为空）。配置缺失/解析失败回落默认全开（不因缺配置跳过

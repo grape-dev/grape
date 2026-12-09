@@ -85,7 +85,20 @@ def test_non_numeric_issue_id_returns_400():
 
 def test_numeric_like_but_invalid_forms_return_400():
     """其他非纯数字形态（小数/十六进制/带符号）同样 400。"""
-    for bad in ("12.5", "0x1F", "+12", "1e3", "%23pr_1"):
+    for bad in ("12.5", "0x1F", "+12", "1e3"):
+        r = client.post(f"/api/issues/{bad}/pending-review",
+                        headers=_session_headers(agent_type="qa"),
+                        json={"review_points": "x"})
+        _assert_invalid_issue_id(r)
+
+
+def test_malformed_pr_pseudo_issue_id_returns_400():
+    """Issue #5246：合法 `#pr_<pr_num>_<scene>` 放宽通过入口，畸形伪 id 仍 400。
+
+    合法形态（`#pr_12` / `#pr_12_scene`）不在本例——它们会进入 PR-only 载体分支，
+    由不存在 PR 订阅时返回 404；此处只钉死畸形伪 id 的入口 400 契约。
+    """
+    for bad in ("%23pr_", "%23pr_abc_x", "%23pr_0_scene", "%23pr_12_", "%23pr_12_%20"):
         r = client.post(f"/api/issues/{bad}/pending-review",
                         headers=_session_headers(agent_type="qa"),
                         json={"review_points": "x"})

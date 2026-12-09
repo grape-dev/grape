@@ -167,6 +167,12 @@ def inspect_session_token(token: str) -> dict:
         # kernel 经 tokens 端口调用（端口在装配层绑定，kernel 不 import domains）。
         row = _tokens.session_token_by_sha(_sha256(token))
     except Exception as e:
+        # Issue #5439 P1：单库拓扑下 token 表查询经 _any_cursor 取进程 db_lock；
+        # 等锁超预算不是「token 无效」，不能吞成 unknown→401（客户端会当认证失败
+        # 不再重试）。原样抛给全局 LockAcquireTimeout 处理器 → 503 + Retry-After。
+        from src.kernel.db_lock_metrics import LockAcquireTimeout
+        if isinstance(e, LockAcquireTimeout):
+            raise
         log.warning(f"Inspect session token failed: {e}")
         return {"status": "unknown"}
     if not row:
@@ -179,12 +185,18 @@ def inspect_session_token(token: str) -> dict:
         "user_id": row[4],
     }
     try:
-        expired = int(row[5]) <= _now()
+        _expires_at = int(row[5])
+        expired = _expires_at <= _now()
     except (TypeError, ValueError):
+        _expires_at = 0
         expired = True
+    # Issue #5248：执行期续签需要判断「即将过期」，暴露 expires_at 供调用方按剩余
+    # TTL 决策（不改变 valid/expired 的主体语义，旧调用方忽略该字段即零回归）。
     if expired:
-        return {"status": "expired", "info": info, "session_key": row[1]}
-    return {"status": "valid", "info": info, "session_key": row[1]}
+        return {"status": "expired", "info": info, "session_key": row[1],
+                "expires_at": _expires_at}
+    return {"status": "valid", "info": info, "session_key": row[1],
+            "expires_at": _expires_at}
 
 
 def _is_task_finished(task_status: str) -> bool:
@@ -225,6 +237,20 @@ def revoke_session_token(session_key: str) -> bool:
             session_key, _now() + SESSION_TOKEN_REVOKE_GRACE) > 0
     except Exception as e:
         log.warning(f"Revoke session token failed: {e}")
+        return False
+
+
+def revoke_session_token_immediate(session_key: str) -> bool:
+    """立即吊销会话 token（DELETE，无宽限期）。
+
+    Issue #5273：重派/接管前显式终止旧实例时使用——旧实例不得在 #5161 工作区重建
+    期间继续以有效凭据调用平台（``revoke_session_token`` 的 180s 宽限只适用于任务
+    正常终态后的 A2A 收尾，不适用于「被取代的旧写者」）。
+    """
+    try:
+        return _tokens.session_token_delete_by_session(session_key) > 0
+    except Exception as e:
+        log.warning(f"Revoke session token (immediate) failed: {e}")
         return False
 
 

@@ -73,6 +73,14 @@ def _metrics_fingerprint_inc(operation: str, outcome: str) -> None:
 __all__ = [
     "A2A_FINGERPRINT_WINDOW_SECONDS",
     "A2A_FINGERPRINT_DUPLICATE_REASON",
+    "COMMENT_DISPATCH_NAMESPACE",
+    "COMMENT_DISPATCH_DUPLICATE_REASON",
+    "resolve_comment_dispatch_scope",
+    "compute_comment_dispatch_fingerprint",
+    "claim_comment_dispatch_fingerprint",
+    "bind_comment_dispatch_fingerprint",
+    "release_comment_dispatch_fingerprint",
+    "record_comment_dispatch_skip",
     "A2A_ISSUE_CLOSED_REASON",
     "A2A_ISSUE_CLOSED_PREMATURELY_REASON",
     "A2A_TASK_CANCELLED_REASON",
@@ -81,6 +89,7 @@ __all__ = [
     "A2A_TASK_CANCELLED_ERROR_CODE",
     "A2A_TASK_FAILED_ERROR_CODE",
     "canonical_payload",
+    "trigger_comment_id",
     "compute_dispatch_fingerprint",
     "fingerprint_window_seconds",
     "find_fingerprint_duplicate",
@@ -97,6 +106,13 @@ __all__ = [
     "check_issue_state_consistency",
     "A2A_ISSUE_STATUS_DRIFT_REASON",
     "ISSUE_TASK_BLOCK_CODES",
+    # Issue #5260: closed Issue follow-up handoff gate.
+    "A2A_CLOSED_FOLLOWUP_PAYLOAD_KEY",
+    "A2A_FOLLOWUP_CONTEXT_MARKERS",
+    "detect_followup_semantics",
+    "has_followup_semantics",
+    "should_allow_closed_dispatch",
+    "closed_issue_alternatives",
 ]
 
 from src.kernel.repo_key import (  # noqa: E402
@@ -260,22 +276,138 @@ def canonical_payload(payload) -> str:
                       separators=(",", ":"))
 
 
+_TRIGGER_COMMENT_KEYS = (
+    "trigger_comment_id", "comment_id", "source_comment_id", "note_id",
+)
+
+
+def trigger_comment_id(payload) -> str:
+    """提取本次派发的触发评论 id（Issue #5365：去重键「issue+触发评论+Agent 域」）。
+
+    兼容 payload 顶层键与 ``object_attributes``/``comment``/``note`` 嵌套形态；
+    取不到返回空串（保持既有「issue+agent+payload」维度，不改变历史指纹）。
+    """
+    if not isinstance(payload, dict):
+        return ""
+    for key in _TRIGGER_COMMENT_KEYS:
+        _v = payload.get(key)
+        if _v not in (None, ""):
+            return str(_v).strip()
+    for nest in ("object_attributes", "comment", "note"):
+        _obj = payload.get(nest)
+        if isinstance(_obj, dict):
+            for key in ("id", "noteable_id", "comment_id"):
+                _v = _obj.get(key)
+                if _v not in (None, ""):
+                    return str(_v).strip()
+    return ""
+
+
 def compute_dispatch_fingerprint(repository, issue_number, agent, payload) -> str:
-    """派发 fingerprint：``a2afp:<sha256(repository|issue|agent|canonical payload)>``。
+    """派发 fingerprint：``a2afp:<sha256(repository|issue|agent|trigger_comment|payload)>``。
 
     返回 32 位十六进制摘要（``a2afp:`` 前缀 40 位，落在台账 80 位上界内）。
+    Issue #5365：payload 携带触发评论 id 时纳入摘要，使同一 issue 不同触发评论的
+    派发相互独立（细粒度避免误伤正常协作）；无评论 id 时摘要与历史口径一致。
     """
-    import re
     repo = str(repository or "").strip().lower()
     num = str(issue_number or "").strip().lstrip("#")
     role = str(agent or "").strip().lower()
-    raw = f"{repo}|{num}|{role}|{canonical_payload(payload)}"
+    _cid = trigger_comment_id(payload)
+    _cid_part = f"|c:{_cid}" if _cid else ""
+    raw = f"{repo}|{num}|{role}{_cid_part}|{canonical_payload(payload)}"
     digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
     return "a2afp:" + digest
 
 
 def _issue_num(issue_number) -> str:
     return str(issue_number or "").strip().lstrip("#")
+
+
+# ---------------------------------------------------------------------------
+# 评论派发语义幂等（Issue #5480）
+# ---------------------------------------------------------------------------
+# 同一 issue_comment 被平台以不同 delivery/seq 多次投递时，既有 delivery_id 与
+# ``comment:<id>`` 幂等键都覆盖不到；这里以「repo_key + issue_number + 平台评论
+# 对象 id + 目标 agent」为语义键，复用同构 fingerprint 台账但使用**独立命名空间**
+# ``cmtdisp:``——与 a2a payload 指纹 ``a2afp:`` 完全隔离，禁止互相复用键。
+# 评论对象 id 缺失时回退正文 sha256（与 webhook_inbox delivery 摘要同口径）。
+COMMENT_DISPATCH_NAMESPACE = "cmtdisp"
+COMMENT_DISPATCH_DUPLICATE_REASON = "duplicate_comment_dispatch"
+
+
+def resolve_comment_dispatch_scope(comment_id, body="") -> str:
+    """评论幂等作用域：平台评论对象 id 优先，缺失回退正文 sha256。
+
+    返回 ``cid:<id>`` 或 ``body-sha256:<hex>``。正文摘要口径与
+    ``webhook_inbox.delivery_id_from`` 的 ``sha256:<hex>`` 一致（仅前缀区分来源）。
+    """
+    cid = str(comment_id or "").strip()
+    if cid:
+        return "cid:" + cid
+    digest = hashlib.sha256(str(body or "").encode("utf-8")).hexdigest()
+    return "body-sha256:" + digest
+
+
+def compute_comment_dispatch_fingerprint(repository, issue_number, comment_id,
+                                         agent, body="") -> str:
+    """评论派发语义指纹：``cmtdisp:<sha256(repo|issue|agent|scope)>``（32 hex）。
+
+    与 ``compute_dispatch_fingerprint`` 同构但命名空间独立；评论对象 id 缺失时
+    ``scope`` 回退正文 sha256，保证同正文重投仍合并。
+    """
+    repo = str(repository or "").strip().lower()
+    num = _issue_num(issue_number)
+    role = str(agent or "").strip().lower()
+    scope = resolve_comment_dispatch_scope(comment_id, body)
+    raw = f"{repo}|{num}|{role}|{scope}"
+    digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
+    return COMMENT_DISPATCH_NAMESPACE + ":" + digest
+
+
+def claim_comment_dispatch_fingerprint(repo_key: str, issue_number, agent: str,
+                                       fingerprint: str,
+                                       window_seconds: int | None = None) -> tuple:
+    """评论派发语义闸门抢占（复用 fingerprint 台账，独立命名空间键）。
+
+    返回 ``("claimed", 0)`` / ``("duplicate", {...})`` / ``("degraded", 0)``。
+    台账 ``UNIQUE(repo_key, fingerprint)`` 保证并发同评论同 agent 仅一路成功；
+    绑定事件 failed/cancelled/timeout（不在命中态集合）或窗口过期时自动回收占位，
+    允许立即重派。
+    """
+    return claim_dispatch_fingerprint(repo_key, issue_number, agent, fingerprint,
+                                      window_seconds)
+
+
+def bind_comment_dispatch_fingerprint(repo_key: str, fingerprint: str, event_seq: int,
+                                      status: str = "running") -> bool:
+    """绑定评论派发语义指纹到实际事件 seq。"""
+    return bind_dispatch_fingerprint(repo_key, fingerprint, event_seq, status)
+
+
+def release_comment_dispatch_fingerprint(repo_key: str, fingerprint: str) -> None:
+    """事件落库/入队失败时释放评论语义占位，避免窗口内后续派发被阻塞。"""
+    release_dispatch_fingerprint(repo_key, fingerprint)
+
+
+def record_comment_dispatch_skip(repo_key: str, issue_number, agent: str,
+                                 fingerprint: str, info: dict,
+                                 comment_id="", body_sha256="",
+                                 event_type="issue_comment") -> str:
+    """重复评论派发跳过留痕（event_skipped reason=duplicate_comment_dispatch）。"""
+    _seq = int((info or {}).get("seq") or 0)
+    detail = (f"target={agent} comment_id={comment_id or ''} "
+              f"body_sha256={body_sha256 or ''} fingerprint={fingerprint} "
+              f"existing_seq={_seq} status={(info or {}).get('status', '')}")
+    try:
+        from src.api.event_store import append_skipped_event
+        append_skipped_event(
+            repo_key, event_type or "issue_comment",
+            COMMENT_DISPATCH_DUPLICATE_REASON, detail,
+            issue_id=f"#{_issue_num(issue_number)}" if issue_number else "")
+    except Exception as exc:  # noqa: BLE001
+        log.warning(f"comment dispatch fingerprint: record skip failed: {exc}")
+    return detail
 
 
 # ---------------------------------------------------------------------------
@@ -544,11 +676,17 @@ def record_fingerprint_skip(repo_key: str, issue_number, agent: str,
 
 
 def record_issue_closed_skip(repo_key: str, issue_number, agent: str,
-                             state: str = "closed", source: str = "") -> str:
-    """closed Issue 拒绝派发留痕（event_skipped + 日志）。"""
+                             state: str = "closed", source: str = "",
+                             followup_source: str = "") -> str:
+    """closed Issue 拒绝/放行留痕（event_skipped + 日志）。
+
+    Issue #5260：``followup_source`` 非空表示携带显式后续语义而放行，留痕里
+    同时记录放行依据（force / context:<marker>），供审计区分「拒绝」与「豁免」。
+    """
     return record_dispatch_block_skip(
         repo_key, issue_number, agent, A2A_ISSUE_CLOSED_REASON,
-        task_status=state, issue_state="closed", source=source)
+        task_status=state, issue_state="closed", source=source,
+        source_detail=(f"followup={followup_source}" if followup_source else ""))
 
 
 def record_dispatch_block_skip(repo_key: str, issue_number, agent: str,
@@ -904,3 +1042,115 @@ def check_issue_state_consistency(repo_key: str, issue_number,
         "lifecycle_code": code,
         "guidance": _STATE_CONSISTENCY_GUIDANCE.get(verdict, ""),
     }
+
+
+# ---------------------------------------------------------------------------
+# Issue #5260：closed Issue 的显式后续语义放行（口径 A）与结构化替代指引（口径 B）
+# ---------------------------------------------------------------------------
+
+A2A_ISSUE_CLOSED_ERROR_CODE = "A2A_ISSUE_CLOSED"
+# 放行事件在 payload 里的豁免标记：排队 drain / 派发入口据此跳过终态守卫，
+# 不再对「显式后续语义」的合法交办二次短路。
+A2A_CLOSED_FOLLOWUP_PAYLOAD_KEY = "_closed_followup"
+
+# 可判定的显式后续语义标记（大小写不敏感，含中英文）。命中任一即视为
+# 「调用方明确声明本次是合并后仍需继续的后续交办」，允许对 closed Issue 派发。
+# 命名对齐既有契约：_closed_followup 只是 payload 内部标记，不属于对外字段。
+A2A_FOLLOWUP_CONTEXT_MARKERS = (
+    "followup", "follow-up", "follow_up",
+    "post-merge", "post_merge", "after merge", "after-merge", "aftermerge",
+    "reopen", "re-open",
+    "re-review", "rereview", "re-review", "recheck", "re-check",
+    "复审", "复核", "重新审查", "重新复核", "重新打开", "后续交办",
+    "后续 PR", "后续pr", "链式", "qa review", "qa 审查",
+)
+
+
+def detect_followup_semantics(context="", force=False) -> str:
+    """返回显式后续语义来源：``""``（无）/ ``force`` / ``context:<marker>``。
+
+    Issue #5260 口径 A：closed Issue 只有携带显式后续语义时才放行派发，
+    避免对已关闭 Issue 的重复派发被 ``force`` 之外的自然语言误触发。
+    """
+    if force:
+        return "force"
+    text = str(context or "").strip().lower()
+    if not text:
+        return ""
+    for marker in A2A_FOLLOWUP_CONTEXT_MARKERS:
+        if marker in text:
+            return f"context:{marker}"
+    return ""
+
+
+def has_followup_semantics(context="", force=False) -> bool:
+    """是否携带显式后续语义（``force=true`` 或 context 含后续标记）。"""
+    return bool(detect_followup_semantics(context, force=force))
+
+
+def should_allow_closed_dispatch(closed: bool, context="", force=False) -> tuple:
+    """closed 门禁组合判定：``(allow: bool, followup_source: str)``。
+
+    ``allow`` 仅在「Issue 已关闭」且「携带显式后续语义」时为 True；未关闭一律
+    返回 False（交给既有门禁继续判定）。调用方据此把门禁从「一律拒绝」放宽为
+    「显式后续语义放行、其余仍拒绝」。
+    """
+    if not closed:
+        return False, ""
+    source = detect_followup_semantics(context, force=force)
+    return bool(source), source
+
+
+def closed_issue_alternatives(repository: str = "", issue_number="",
+                              agent: str = "", pr_number="") -> list:
+    """口径 B：closed Issue 结构化拒绝附带的**可执行替代**清单。
+
+    覆盖 reopen 指引、显式后续语义重试（口径 A）、force 强制派发与 PR 级交办
+    入口，调用方（CLI / Agent）可直接照做，不再只有 ``issue_closed`` 字符串。
+    """
+    repo = str(repository or "<owner/repo>").strip() or "<owner/repo>"
+    num = str(issue_number if issue_number not in (None, "") else "<N>").strip()
+    target = str(agent or "qa").strip() or "qa"
+    pr = str(pr_number if pr_number not in (None, "") else "<PR>").strip()
+    return [
+        {
+            "kind": "followup",
+            "action": "retry_with_followup_context",
+            "description": ("在 payload.context 写明后续语义（如「复审」/「重新审查」/"
+                            "followup）后重试，服务端将按口径 A 放行派发"),
+            "command": (
+                "grape a2a handoff --json '{\"agent\":\"%s\",\"payload\":"
+                "{\"repository\":\"%s\",\"issue_number\":\"%s\",\"pr_number\":\"%s\","
+                "\"context\":\"后续复审：<说明>\"}}'" % (target, repo, num, pr)),
+        },
+        {
+            "kind": "force",
+            "action": "retry_with_force",
+            "description": "显式 force=true 强制派发（知悉 Issue 已关闭仍要交办）",
+            "command": (
+                "grape a2a handoff --json '{\"agent\":\"%s\",\"force\":true,\"payload\":"
+                "{\"repository\":\"%s\",\"issue_number\":\"%s\",\"pr_number\":\"%s\","
+                "\"context\":\"合并后后续处理\"}}'" % (target, repo, num, pr)),
+        },
+        {
+            "kind": "reopen",
+            "action": "reopen_issue",
+            "description": "先重新打开 Issue（state=open）后再发起交办",
+            "command": (
+                "grape git-repo issues update --owner %s --repo %s --number %s "
+                "--json '{\"state\":\"open\"}'" % (
+                    repo.split("/", 1)[0] if "/" in repo else "<owner>",
+                    repo.split("/", 1)[1] if "/" in repo else "<repo>", num)),
+        },
+        {
+            "kind": "pr_level",
+            "action": "handoff_via_pr_event",
+            "description": ("改用 PR 级交办入口（PR 评论触发 PR 订阅可见性，"
+                            "不经 Issue 状态门禁）"),
+            "command": (
+                "grape git-repo pulls comments create --owner %s --repo %s "
+                "--number %s --json '{\"body\":\"[followup] 请复审合并后改动\"}'" % (
+                    repo.split("/", 1)[0] if "/" in repo else "<owner>",
+                    repo.split("/", 1)[1] if "/" in repo else "<repo>", pr)),
+        },
+    ]

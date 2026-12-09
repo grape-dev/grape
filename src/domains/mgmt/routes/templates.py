@@ -432,6 +432,7 @@ async def create_from_template(body: CreateTemplateRequest,
     # 4. 异步首次托管引导（仅模板创建触发）
     #    仓库托管时 apply_default_scene_to_repo 已应用默认「通用开发」场景。
     #    如果模板自带 scene_id（如 hello-world），覆盖为模板对应的场景。
+    _onb_result: dict = {}
     try:
         from src.kernel.repo_key import to_repo_key
         from src.api.onboarding import trigger_onboarding, cleanup_stale_repo_data
@@ -463,13 +464,24 @@ async def create_from_template(body: CreateTemplateRequest,
             except Exception as e:
                 log.warning(f"template scene override failed for '{tpl_scene_id}': {e}")
 
-        trigger_onboarding(repo_key, owner, template_id=body.template_id)
+        _onb_result = trigger_onboarding(repo_key, owner, template_id=body.template_id) or {}
     except Exception as e:
         log.warning(f"template onboarding trigger failed: {e}")
+        _onb_result = {"ok": False, "reason": "onboarding_trigger_failed"}
+
+    # Issue #5440：SHA-256 前置拦截的可读原因/迁移指引必须回传到纳管创建结果（API/UI 可见）
+    if _onb_result.get("reason") == "SHA256_OBJECT_FORMAT_UNSUPPORTED":
+        _onb_hint = _onb_result.get("message") or "暂不支持 SHA-256 对象格式仓库纳管"
+        _migration = _onb_result.get("migration") or ""
+        if _migration:
+            _onb_hint = f"{_onb_hint}：{_migration}"
+        host_warning = (f"{host_warning}；{_onb_hint}" if host_warning else _onb_hint)
+        msg = f"{msg}。⚠️ {_onb_hint}"
 
     from src.kernel.repo_key import to_repo_key as _to_rk
     return {"full_name": full_name, "webhook_id": webhook_id,
             "host_warning": host_warning,
+            "onboarding": _onb_result,
             "pushed_to": pushed_to,
             "message": msg,
             "provider": provider,

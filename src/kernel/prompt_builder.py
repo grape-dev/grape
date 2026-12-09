@@ -9,7 +9,9 @@ from src.kernel.ports import engines as _engines
 from src.kernel.ports import tokens as _tokens
 from src.kernel.ports import vcs_cards as _vcs_cards
 from src.kernel.ports import plugins as _plugins
+from src.kernel.ports import pipeline as _pipeline
 from src.kernel.ports import repos as _repos
+from src.kernel import review_gate as _review_gate
 
 # 部署根目录（历史遗留路径 devops-bot 已迁至 grape；统一由 DB_PATH 推导）
 _DEPLOY_ROOT = os.path.dirname(os.path.dirname(DB_PATH))
@@ -375,13 +377,33 @@ def _has_manual_ref(repo_key: str, agent_type: str = "", issue_num: int = 0, sce
 
 _advanced_options_cache: dict = {}  # (repo_key, issue_id) -> (options_str, timestamp)
 
+
+def _scene_advanced_options(repo_key: str, issue_id: str = "") -> tuple[dict, str]:
+    """Issue #5409：统一解析 Issue 绑定场景并读取 advanced_options。
+
+    webhook / repogit / prompt_builder 共用 session_store 的 resolve_scene_id +
+    get_scene_advanced_options；此前 prompt_builder 内两处重复做 scene_id 解析与
+    options 读取，场景层门禁映射与自定义字段读取口径因此分叉。查询失败返回空。
+    """
+    if not repo_key:
+        return {}, ""
+    try:
+        from src.api.session_store import resolve_scene_id, get_scene_advanced_options
+        scene_id = resolve_scene_id(repo_key, issue_id)
+        if not scene_id:
+            return {}, ""
+        opts = get_scene_advanced_options(repo_key, scene_id) or {}
+        return (opts if isinstance(opts, dict) else {}), scene_id
+    except Exception as _e:
+        _log_safe("debug", f"prompt_builder: scene advanced options failed: {_e}")
+        return {}, ""
+
+
 def _build_scene_advanced_options(repo_key: str, issue_id: str = "") -> str:
     """注入场景高级选项指引（仅执行类 agent coding/qa/sre）。
 
     值不暴露在 prompt 文本里——通过环境变量注入（GRAPE_WORK_BRANCH / 自定义变量名），
     prompt 只输出固定指引文本，agent 自行 printenv 读取。
-
-    优先读 issue_state.scene_id（Issue 级快照），空则回退 managed_repos.dev_scene。
     60s TTL 内存缓存减少 DB 查询，缓存 key 为 (repo_key, issue_id)。
     """
     import time as _time
@@ -391,28 +413,10 @@ def _build_scene_advanced_options(repo_key: str, issue_id: str = "") -> str:
     if cached and now - cached[1] < 60:
         return cached[0]
     try:
-        # 1. 优先读 issue_state.scene_id（Issue 级快照），空则回退 managed_repos.dev_scene
-        scene_id = ""
-        if issue_id:
-            try:
-                from src.api.session_store import get_issue_scene
-                scene_id, _ = get_issue_scene(repo_key, issue_id)
-            except Exception:
-                scene_id = ""
-        if not scene_id:
-            scene_id = _tokens.repo_dev_scene(repo_key)
-        if not scene_id:
-            return ""
-        # 2. 读 devops_pipeline_scene.advanced_options
-        # Issue #1753：统一走 session_store 公共 helper，避免与 webhook/repogit 重复查询。
-        from src.api.session_store import resolve_scene_id, get_scene_advanced_options
-        scene_id = resolve_scene_id(repo_key, issue_id)
-        if not scene_id:
-            return ""
-        opts = get_scene_advanced_options(repo_key, scene_id)
+        opts, _scene_id = _scene_advanced_options(repo_key, issue_id)
         if not opts:
             return ""
-        # 3. 判断有哪些配置项（决定是否输出指引；自定义变量指引按 Issue #236 移除，使用方式见技能 SKILL.md）
+        # 判断有哪些配置项（决定是否输出指引；自定义变量指引按 Issue #236 移除，使用方式见技能 SKILL.md）
         wb = opts.get("work_branch", "")
         fields = [f for f in (opts.get("custom_fields", []) or []) if f.get("name")]
         # Issue #6101：仅声明目标实现仓（无 work_branch/custom_fields）时也需透出指引。
@@ -423,7 +427,7 @@ def _build_scene_advanced_options(repo_key: str, issue_id: str = "") -> str:
         has_any = bool(wb) or bool(fields) or _has_target
         if not has_any:
             return ""
-        # 4. 输出固定指引文本（不暴露任何值）
+        # 输出固定指引文本（不暴露任何值）
         lines = ["\n## Scene Custom Options"]
         lines.append("Custom scene options are injected as environment variables. Before executing, you MUST read the following environment variables:")
         if wb:
@@ -439,6 +443,80 @@ def _build_scene_advanced_options(repo_key: str, issue_id: str = "") -> str:
     except Exception as _e:
         _log_safe("warning", f"prompt_builder: inject advanced options failed: {_e}")
         return ""
+
+
+def _review_gate_commands_from_opts(opts: dict) -> list:
+    """Issue #5409：从场景高级选项提取门禁命令。
+
+    场景写入口只持久化 work_branch/custom_fields/linked_repos，自定义字段名强制
+    大写，因此可写路径是 ``custom_fields`` 里的 ``REVIEW_GATE_COMMANDS``；顶层
+    ``review_gate_commands`` 仅为历史/手工配置兼容。
+    """
+    if not isinstance(opts, dict):
+        return []
+    cmds = _review_gate.normalize_mapping_commands(opts.get("review_gate_commands"))
+    if cmds:
+        return cmds
+    for field in opts.get("custom_fields") or []:
+        if not isinstance(field, dict):
+            continue
+        name = str(field.get("name") or "").strip().upper()
+        if name == "REVIEW_GATE_COMMANDS":
+            raw = field.get("value")
+            if isinstance(raw, str):
+                raw = [line.strip() for line in raw.replace(",", "\n").splitlines()]
+            cmds = _review_gate.normalize_mapping_commands(raw)
+            if cmds:
+                return cmds
+    return []
+
+
+def _resolve_review_gate_mapping(repo_key: str, issue_id: str = "") -> list:
+    """Issue #5409：解析「仓库 → 门禁命令」映射，优先于自动探测。
+
+    优先级：场景高级选项 ``REVIEW_GATE_COMMANDS`` 自定义字段（场景层）> 模板层
+    映射文件 ``configs/review-gate-mapping.json``。均未配置返回空列表，由 prompt
+    输出探测结果或回退链。读取失败一律降级为空，不阻断 prompt 生成。
+    """
+    try:
+        opts, _scene_id = _scene_advanced_options(repo_key, issue_id)
+        cmds = _review_gate_commands_from_opts(opts)
+        if cmds:
+            return cmds
+    except Exception as _e:
+        _log_safe("debug", f"prompt_builder: scene review gate mapping failed: {_e}")
+    try:
+        return _review_gate.load_repo_gate_mapping(repo_key)
+    except Exception as _e:
+        _log_safe("debug", f"prompt_builder: repo review gate mapping failed: {_e}")
+        return []
+
+
+def _resolve_review_gate_plan(repo_key: str, pr_number, payload, issue_id: str = "",
+                              candidates=None):
+    """Issue #5409 门禁判定单一入口——映射优先，否则用被审 head 探测结果。
+
+    探测分支复用基线 :func:`repogit.probe_gate_entry`（按被审 head ref 探测、
+    校验 Makefile ``lint``/``test`` 目标、缺失则回退组成脚本），不再自带默认
+    分支资产探测；未命中时装配标准降级 plan（保留 detail / PR 声明命令）。
+
+    ``candidates`` 为 Issue #5276 派发前预探测结果（evt 的
+    ``_qa_gate_scripts_existing``）：映射与被审 head 探测均未命中时，消费
+    该清单解析真实存在的门禁脚本，不再让预探测结果落空。
+    """
+    mapped = _review_gate.mapped_gate_plan(
+        _resolve_review_gate_mapping(repo_key, issue_id))
+    if mapped:
+        return mapped
+    entry = _probe_review_gate(repo_key, pr_number, payload)
+    plan = _review_gate.plan_from_probe_entry(entry)
+    if plan:
+        return plan
+    plan = _review_gate.plan_from_existing_scripts(candidates)
+    if plan:
+        return plan
+    return _review_gate.degraded_gate_plan(entry)
+
 
 def _build_cross_pipeline_baseline(repo_key: str, issue_id: str = "") -> str:
     """Issue #1753: 承接侧基线一致性校验指引。
@@ -789,6 +867,55 @@ def _review_head_sha_from_payload(payload) -> str:
     return str(sha or "").strip()
 
 
+def _probe_review_gate(repo_key: str, pr_number, payload) -> dict:
+    """探测被审 ref 上的门禁入口（Issue #5264，经 pipeline 端口，内核不直连 domains）。
+
+    探测失败/端口未绑定/异常一律降级为「未发现」，不阻塞 QA。
+    返回 ``{found, path, command, commands, detail, pr_commands}``。
+    """
+    out = {"found": False, "path": "", "command": "", "commands": [],
+           "detail": "unavailable", "pr_commands": []}
+    _payload = payload if isinstance(payload, dict) else {}
+    ref = _review_head_sha_from_payload(_payload)
+    if not ref:
+        pr_obj = _payload.get("pull_request") or _payload.get("merge_request") or {}
+        if isinstance(pr_obj, dict):
+            head = pr_obj.get("head") if isinstance(pr_obj.get("head"), dict) else {}
+            ref = str(head.get("ref") or pr_obj.get("source_branch") or "").strip()
+    try:
+        if not ref and pr_number:
+            _ph = _pipeline.resolve_pr_head_from_api(repo_key, pr_number)
+            if isinstance(_ph, dict):
+                ref = str(_ph.get("sha") or _ph.get("ref") or "").strip()
+        if not ref:
+            out["detail"] = "no_ref"
+            return out
+        probed = _pipeline.probe_gate_entry(repo_key, ref, pr_number=pr_number)
+        if not isinstance(probed, dict):
+            out["detail"] = "probe_failed: unexpected response"
+            return out
+        for key in ("found", "path", "command", "commands", "detail", "pr_commands"):
+            if key in probed:
+                out[key] = probed[key]
+        return out
+    except Exception as e:  # noqa: BLE001 - 探测失败降级为未发现
+        out.update(found=False, path="", command="",
+                   detail=f"probe_failed: {e}")
+        return out
+
+
+def _target_base_sha_from_payload(payload) -> str:
+    """派发卡片的目标 base sha 快照（Issue #5514，统一委托 kernel.sha_snapshot）。"""
+    from src.kernel.sha_snapshot import target_base_sha_from_payload
+    return target_base_sha_from_payload(payload)
+
+
+def _target_base_ref_from_payload(payload) -> str:
+    """派发卡片的目标分支名（展示/审计用，Issue #5514，统一委托 kernel.sha_snapshot）。"""
+    from src.kernel.sha_snapshot import target_base_ref_from_payload
+    return target_base_ref_from_payload(payload)
+
+
 def _build_output_contract(repo_key: str = "") -> str:
     """处理记录输出要求 + 行为约束（所有 DevOps agent 共用，见 agent-runtime-event-full-design.md §8）。
 
@@ -823,6 +950,18 @@ Notes:
 - In Case 2, output exactly one JSON block at the end of your answer; pure JSON, not mixed with prose, and the only trailing content permitted.
 - If you cannot determine an action or conclusion, use empty arrays/empty strings - do not fabricate.
 - `issue_summary` must reflect the latest state at the tail of the current chain, for downstream Agents to skim.
+
+## Tool Failure Wording (all pipeline skills share this contract)
+
+When a tool/command fails, do NOT invent your own failure wording or infer that the user rejected the plan.
+Declare only the three structured elements and let the server render the user-facing three-part message
+(object → reason → action):
+- object: target file/path + line (or the affected resource);
+- reason: one of `readonly_protected` / `permission` / `security_policy` / `unclassified`;
+- action: at least two concrete options you offer the user.
+Tool name, raw error code and internal path prefixes belong only in the task log, never in the user-facing text.
+If the failure needs a user decision, the server moves the Issue to the existing `awaiting_input` state and
+waits; after the user replies the pipeline resumes from that point without reopening the Issue.
 
 ## Comment Reply
 ⚠️ Thinking must never appear in external output: any thinking narration (e.g. "让我…", "现在我…", "Let me…", "Now I…")
@@ -1328,20 +1467,16 @@ def build_devops_agent_prompt(evt, history, oc_session_id, skills, feishu_ctx=No
                      f"{_head_sha_r or '以 `grape git-repo pulls get` 返回的 head.sha 为准'}。\n")
         parts.append("- 会话 worktree 必须检出到该 head sha（HEAD sha == pulls head.sha），"
                      "并在该 head 上复跑门禁；\n")
-        # Issue #5321：门禁入口按仓库实际形态选择，不无条件假设存在
-        # `scripts/run-checks.sh`（部分仓库无此脚本，硬编码会让 QA 空转/误报）。
-        # 无脚本时给出最小组成门禁（make lint = 导入/未定义名/重复定义等静态守卫；
-        # check-arch.py 架构环；check-openapi-endpoints.py 契约端点），只是下限，
-        # 并非 `scripts/check-all.sh` 的全量口径：后者另含 i18n/CSS/密钥/危险 DDL/
-        # F811/前端棘轮等门禁，且不含 make lint / check-arch.py。存在 check-all.sh
-        # 时应优先直接跑全量，不得把本最小清单当成等价全量。
-        parts.append("- 门禁入口按仓库形态判断是否存在 `scripts/run-checks.sh`：\n")
-        parts.append("  - 存在 → 直接执行该脚本（`scripts/run-checks.sh`），不要重复拼装组成门禁；\n")
-        parts.append("  - 不存在 → 至少执行以下组成门禁（最小集，非全量）：`make lint` + "
-                     "`python3 scripts/check-arch.py` + "
-                     "`python3 scripts/check-openapi-endpoints.py` + 相关 pytest；"
-                     "`scripts/check-all.sh` 另含 i18n/CSS/密钥/危险 DDL/F811/前端棘轮等门禁"
-                     "（且不含 make lint / check-arch.py），存在时应优先直接跑该脚本覆盖全量；\n")
+        # Issue #5409 复审：门禁段收敛为单一入口——映射优先（场景
+        # REVIEW_GATE_COMMANDS > configs/review-gate-mapping.json），否则复用
+        # repogit.probe_gate_entry 按被审 head ref 探测（校验 Makefile
+        # lint/test 目标、缺失则回退组成脚本），统一记录格式。
+        # 一次 QA prompt 只呈现一套门禁口径，不再叠加 #5321 静态段与旧探测段。
+        _gate_plan = _resolve_review_gate_plan(
+            _rk or f"{evt.get('source', '')}:{evt.get('repository', '')}",
+            _review_pr, _payload_r, evt.get("issue_id", "") or "",
+            candidates=evt.get("_qa_gate_scripts_existing"))
+        parts.append(_review_gate.render_gate_section(_gate_plan))
         parts.append("- 任务 env `GRAPE_REVIEW_HEAD_SHA` / `GRAPE_DELIVERY_SHA` 给出被审 ref"
                      "（来源见 `GRAPE_REVIEW_HEAD_SHA_SOURCE`：`pulls.get:head.sha` 为派发时"
                      "权威解析；`payload:*` 表示未取到权威值、可能滞后，以 `pulls get` 为准）；"
@@ -1366,6 +1501,33 @@ def build_devops_agent_prompt(evt, history, oc_session_id, skills, feishu_ctx=No
                      "`repogit.read_file_at_ref_via_api`（VCS contents API ref=<sha>），"
                      "不要用必然失败的 `git show`；\n")
         parts.append("  - 任一形态都应在结论中注明只读降级。\n")
+    # Issue #5514：派发（变基）卡片的目标 base sha 快照。下游 non_ff/conflict
+    # 必须以该快照为基准；实时 tip 推进不得静默推翻已通过的结论。
+    _payload_base = evt.get("payload") if isinstance(evt.get("payload"), dict) else {}
+    _target_base_sha = _target_base_sha_from_payload(_payload_base)
+    _target_base_ref = _target_base_ref_from_payload(_payload_base)
+    _base_unresolved = bool(_payload_base.get("target_base_sha_unresolved"))
+    if _target_base_sha or _payload_base.get("base_sha_mismatch") or _base_unresolved:
+        parts.append("\n## 目标 base sha（派发当刻快照，Issue #5514）\n")
+        if _base_unresolved and not _target_base_sha:
+            parts.append("- ⚠️ 本次未解析到目标 base sha（卡片显式标记 "
+                         "`target_base_sha_unresolved`）；**不得回落实时 tip 判定**，"
+                         "请先按 unresolved 告警并重新解析/重派，再继续 non_ff/conflict。\n")
+        else:
+            parts.append(f"- target_base_sha={_target_base_sha or '-'}"
+                         f"{(' (target_base_ref=' + _target_base_ref + ')') if _target_base_ref else ''}。\n")
+            parts.append("- non_ff / conflict 校验**以该快照为基准**，不得改用目标分支实时 tip；"
+                         "快照不变时判定结果不得因基线推进而反复置 false。\n")
+            parts.append("- push 后应立即复核并合入；若目标分支实时 tip 已与快照不一致，"
+                         "显式记录 `base_sha_mismatch`（旧快照/实时 tip/时点）并触发重派，"
+                         "不得静默让已有 rebase 结果失效。\n")
+        if _payload_base.get("base_sha_mismatch"):
+            parts.append(f"- 本卡片已标记 base_sha_mismatch：snapshot="
+                         f"{_payload_base.get('base_sha_snapshot') or '-'}，live="
+                         f"{_payload_base.get('base_sha_live') or '-'}；"
+                         f"已按实时 tip 重派（base_sha_redispatched="
+                         f"{bool(_payload_base.get('base_sha_redispatched'))}）。\n")
+
     # 关联仓库提示（QA/SRE agent 需要知道关联仓库信息以做联合验证/部署；
     # Issue #6101 QA 复审：coding 也必须知道目标实现仓是其真实落点，否则只在宿主仓空跑）。
     _env_extra_map = evt.get("_env_extra", {}) if isinstance(evt.get("_env_extra"), dict) else {}

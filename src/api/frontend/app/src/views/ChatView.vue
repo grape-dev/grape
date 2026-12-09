@@ -78,8 +78,20 @@
           </div>
         </div>
 
+        <!-- Issue #5445：离开底部时浮现，点击平滑回底并恢复自动跟随 -->
+        <button
+          v-show="showScrollBottom"
+          class="cv__scrolldown"
+          type="button"
+          :title="t('back_to_bottom')"
+          @click="scrollToBottom"
+        >
+          <span class="cv__scrolldown-arrow">↓</span>
+          <span class="cv__scrolldown-label">{{ t('back_to_bottom') }}</span>
+        </button>
+
         <!-- 图片/视频预览区 -->
-        <div v-show="pendingImages.length || pendingVideo" id="chatImgPreview" class="cv__preview">
+        <div v-show="pendingImages.length || pendingVideo || pendingFiles.length" id="chatImgPreview" class="cv__preview">
           <div v-for="(img, i) in pendingImages" :key="'img' + i" class="cv__pv-item">
             <img :src="img.data" @click="G.window.open(img.data, '_blank')" />
             <button class="cv__pv-x" :title="t('remove_image')" @click="removeImage(i)">✕</button>
@@ -111,6 +123,25 @@
               </svg>
             </div>
             <button class="cv__pv-x" @click="removeVideo">✕</button>
+          </div>
+          <div v-for="(f, i) in pendingFiles" :key="'file' + i" class="cv__pv-item" data-file-preview="1">
+            <div class="cv__pv-video" :title="f.name" @click="G.window.open(f.data, '_blank')">
+              <svg
+                width="24"
+                height="24"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="var(--t2)"
+                stroke-width="2"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              >
+                <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+                <polyline points="14 2 14 8 20 8" />
+              </svg>
+            </div>
+            <div class="cv__pv-fname">{{ f.name }}</div>
+            <button class="cv__pv-x" :title="t('remove_file')" @click="removeFile(i)">✕</button>
           </div>
         </div>
 
@@ -154,6 +185,27 @@
               <rect x="1" y="5" width="15" height="14" rx="2" ry="2" />
             </svg>
             <input type="file" accept="video/*" class="cv__hide" @change="onVideoSelect($event)" />
+          </label>
+          <label class="chat-img-btn cv__tool-btn" :title="t('file_tooltip')">
+            <svg
+              width="20"
+              height="20"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            >
+              <path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48" />
+            </svg>
+            <input
+              type="file"
+              accept=".xlsx,.xlsm,.csv,.txt,.md,.json"
+              multiple
+              class="cv__hide"
+              @change="onFileSelect($event)"
+            />
           </label>
           <textarea
             id="chatInput"
@@ -542,6 +594,7 @@ const DEFAULTS = {
   'header.title': 'Chat Agent',
   placeholder: '输入消息，Enter 发送，Shift+Enter 换行',
   send: '发送',
+  back_to_bottom: '回到底部',
   upload_image: '上传图片',
   video_tooltip: '上传视频（≤50MB）',
   remove_image: '移除图片',
@@ -687,6 +740,17 @@ const currentConvId = ref(null)
 const messages = ref([])
 const bodyLoading = ref(false)
 const bodyError = ref(false)
+// Issue #5445：滚动跟随条件化——仅当用户位于底部时自动跟随，上滑离开底部后锁定阅读位置。
+const SCROLL_BOTTOM_TOLERANCE = 32
+// Policy bound (arch gate B2, Issue #5445): 32px bottom-detection tolerance is
+// not a measured value. <undecided: needs measured sub-pixel/async height
+// drift on target browsers to tighten; env override not applicable for compiled
+// frontend constants. Tracked in docs/issue-5416/pending-values.md.>
+const followBottom = ref(true)
+const showScrollBottom = ref(false)
+let scrollRafId = 0
+let programmaticScroll = false
+let programmaticScrollTimer = 0
 const draft = ref('')
 const hdrTitle = ref('')
 const engineBadge = ref('')
@@ -826,11 +890,17 @@ function clearStoredTask(convId) {
 // ── 图片/视频附件（Issue #407：IndexedDB 持久化 + 编辑守卫）──
 const MAX_IMAGES = 9
 const MAX_VIDEO_SIZE = 50 * 1024 * 1024
+// Issue #5214：chat 文件附件（至少 .xlsx），与后端 CHAT_FILE_* 白名单/上限对齐
+const MAX_FILES = 5
+const MAX_FILE_SIZE = 5 * 1024 * 1024
+const FILE_ACCEPT_EXTS = ['xlsx', 'xlsm', 'csv', 'txt', 'md', 'json']
 const pendingImages = ref([])
 const pendingVideo = ref(null)
+const pendingFiles = ref([])
 function updateEditingGuard() {
   try {
-    G.window._chatEditing = pendingImages.value.length > 0 || !!pendingVideo.value
+    G.window._chatEditing =
+      pendingImages.value.length > 0 || !!pendingVideo.value || pendingFiles.value.length > 0
   } catch (e) {
     /* storage 不可用降级 */
   }
@@ -980,6 +1050,50 @@ function clearVideo() {
   pendingVideo.value = null
   updateEditingGuard()
 }
+function _fileExt(name) {
+  const n = String(name || '')
+  const i = n.lastIndexOf('.')
+  return i >= 0 ? n.slice(i + 1).toLowerCase() : ''
+}
+function onFileSelect(ev) {
+  const files = ev.target.files
+  if (!files || !files.length) return
+  const remaining = MAX_FILES - pendingFiles.value.length
+  if (remaining <= 0) {
+    G.app.showToast(t('file_max_reached', { max: MAX_FILES }))
+    ev.target.value = ''
+    return
+  }
+  if (files.length > remaining) G.app.showToast(t('file_max_exceeded', { max: MAX_FILES }))
+  const toLoad = Math.min(files.length, remaining)
+  for (let i = 0; i < toLoad; i++) {
+    ;(function (file) {
+      if (FILE_ACCEPT_EXTS.indexOf(_fileExt(file.name)) === -1) {
+        G.app.showToast(t('file_type_unsupported') + ': ' + (file.name || ''))
+        return
+      }
+      if (file.size > MAX_FILE_SIZE) {
+        G.app.showToast(t('file_too_large') + ': ' + (file.name || ''))
+        return
+      }
+      const reader = new FileReader()
+      reader.onload = function (e) {
+        pendingFiles.value.push({ data: e.target.result, name: file.name || t('file_unnamed') })
+        updateEditingGuard()
+      }
+      reader.readAsDataURL(file)
+    })(files[i])
+  }
+  ev.target.value = ''
+}
+function removeFile(idx) {
+  pendingFiles.value.splice(idx, 1)
+  updateEditingGuard()
+}
+function clearFiles() {
+  pendingFiles.value = []
+  updateEditingGuard()
+}
 
 // ── 会话列表 ──
 function loadConversations(autoSelect) {
@@ -1035,12 +1149,16 @@ function newConversation() {
         saveChatImages(currentConvId.value, pendingImages.value)
         pendingImages.value = []
         clearVideo()
+        clearFiles()
       }
       currentConvId.value = d.conversation_id
       saveLastConv(d.conversation_id)
       loadConversations()
       messages.value = []
       hdrTitle.value = ''
+      // Issue #5445：新会话默认处于底部并恢复跟随。
+      followBottom.value = true
+      showScrollBottom.value = false
     })
     .catch(function (e) {
       G.app.showToast(t('conversation.create_failed') + (e.message ? ': ' + e.message : ''))
@@ -1200,6 +1318,7 @@ function switchConversation(convId) {
     if (currentConvId.value) saveChatImages(currentConvId.value, pendingImages.value)
     pendingImages.value = []
     clearVideo()
+    clearFiles()
   }
   currentConvId.value = convId
   saveLastConv(convId)
@@ -1228,7 +1347,10 @@ function switchConversation(convId) {
       hdrTitle.value = prefix + linkifyIssueNumbers(safeTitle, conv.repo_key || '')
       messages.value = dedupeMessages(msgs)
       bodyLoading.value = false
-      nextTick(scrollBody)
+      // Issue #5445：首次进入 / 切换会话强制定位最新消息（突破条件跟随）。
+      nextTick(function () {
+        scrollBody(true)
+      })
       // v31: 最后一条 user 消息带 task_id → 检查运行中任务并 SSE 重连
       const lastMsg = msgs[msgs.length - 1]
       if (lastMsg && lastMsg.role === 'user' && lastMsg.task_id) {
@@ -1285,9 +1407,68 @@ function switchConversation(convId) {
       bodyError.value = true
     })
 }
-function scrollBody() {
+// Issue #5445：底部判定（阈值容差），流式渲染存在亚像素/异步高度变化，用容差更稳定。
+function isNearBottom(el) {
+  if (!el) return true
+  return el.scrollHeight - el.scrollTop - el.clientHeight <= SCROLL_BOTTOM_TOLERANCE
+}
+function updateFollowState() {
   const el = document.getElementById('chatBody')
-  if (el) el.scrollTop = el.scrollHeight
+  if (!el) return
+  const near = isNearBottom(el)
+  // 平滑回底动画期间位置会短暂离开底部：到达底部或超时后再结算，避免按钮闪动。
+  if (programmaticScroll) {
+    if (!near) return
+    programmaticScroll = false
+    if (programmaticScrollTimer) {
+      clearTimeout(programmaticScrollTimer)
+      programmaticScrollTimer = 0
+    }
+  }
+  followBottom.value = near
+  showScrollBottom.value = !near
+}
+function onBodyScroll() {
+  if (scrollRafId) return
+  scrollRafId = G.window.requestAnimationFrame(function () {
+    scrollRafId = 0
+    updateFollowState()
+  })
+}
+// force=true：首次进入 / 切换会话 / 主动发送，强制定位最新消息并恢复跟随。
+function scrollBody(force) {
+  const el = document.getElementById('chatBody')
+  if (!el) return
+  if (force) {
+    followBottom.value = true
+    showScrollBottom.value = false
+  } else if (!followBottom.value) {
+    return
+  }
+  el.scrollTop = el.scrollHeight
+}
+// 「回到底部」浮层按钮：平滑回底并恢复自动跟随。
+function scrollToBottom() {
+  const el = document.getElementById('chatBody')
+  if (!el) return
+  followBottom.value = true
+  showScrollBottom.value = false
+  programmaticScroll = true
+  if (typeof el.scrollTo === 'function') {
+    el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' })
+  } else {
+    el.scrollTop = el.scrollHeight
+  }
+  if (programmaticScrollTimer) clearTimeout(programmaticScrollTimer)
+// Policy bound (arch gate B2, Issue #5445): 1000ms programmatic-scroll settle
+// window is not a measured value. <undecided: needs measured smooth-scroll
+// settle duration on target browsers; env override not applicable for compiled
+// frontend constants. Tracked in docs/issue-5416/pending-values.md.>
+  programmaticScrollTimer = setTimeout(function () {
+    programmaticScrollTimer = 0
+    programmaticScroll = false
+    updateFollowState()
+  }, 1000)
 }
 function autoResize(ev) {
   const el = ev && ev.target
@@ -1300,7 +1481,8 @@ function autoResize(ev) {
 const streaming = ref(null) // {elId, stepText}
 function sendChatStream() {
   const text = (draft.value || '').trim()
-  if (!text && pendingImages.value.length === 0 && !pendingVideo.value) return
+  if (!text && pendingImages.value.length === 0 && !pendingVideo.value && pendingFiles.value.length === 0)
+    return
   if (!currentConvId.value) {
     G.API.post('/chat/conversations', currentRepo() ? { repo_key: repoKeyOf() } : {})
       .then(function (d) {
@@ -1320,23 +1502,28 @@ function doSend() {
   const msg = (draft.value || '').trim()
   const imgs = pendingImages.value.slice()
   const vid = pendingVideo.value ? pendingVideo.value.data : ''
-  if (!msg && imgs.length === 0) return
+  const files = pendingFiles.value.slice()
+  if (!msg && imgs.length === 0 && !vid && files.length === 0) return
   const convId = currentConvId.value
   draft.value = ''
   clearDraft(convId)
   pendingImages.value = []
   clearVideo()
+  clearFiles()
   // 用户消息立即上屏
   const userMsg = { role: 'user', content: msg }
   messages.value.push(userMsg)
   // 流式占位气泡
   const tid = 't' + Date.now()
   streaming.value = { elId: tid, stepText: '' }
-  nextTick(scrollBody)
-  const hasMedia = imgs.length > 0 || !!vid
+  // Issue #5445：用户主动发送时强制回底并恢复跟随（发送动作即表达关注最新消息）。
+  nextTick(function () {
+    scrollBody(true)
+  })
+  const hasMedia = imgs.length > 0 || !!vid || files.length > 0
   // Issue #3169：多选插件随会话上下文提交（plugins=选中插件名数组；后端 C2 能力清单注入生效）
   const submitBody = {
-    message: msg || '请帮我分析这些图片',
+    message: msg || t(files.length ? 'analyze_files_prompt' : 'analyze_images_prompt'),
     repo_key: repoKeyOf(),
     conversation_id: convId,
     image_data:
@@ -1348,6 +1535,15 @@ function doSend() {
           )
         : '',
     video_data: vid || '',
+    // Issue #5214：文件附件（[{name, data}]，与后端 file_data 契约一致）
+    file_data:
+      files.length > 0
+        ? JSON.stringify(
+            files.map(function (f) {
+              return { name: f.name, data: f.data }
+            })
+          )
+        : '',
   }
   // Issue #5462：始终显式携带 plugins（空数组=本条不携带），后端据此区分「取默认/本条为空」。
   // CS2-05（PR #2871 双轨第 24 轮）：不得加 length 守卫——用户取消全部插件后省略键会被
@@ -2066,6 +2262,16 @@ function syncAbortBridge() {
 onBeforeUnmount(function () {
   G.window.removeEventListener('resize', onPickerResize)
   G.document.removeEventListener('click', onPickerDocClick, true)
+  const chatBodyEl = document.getElementById('chatBody')
+  if (chatBodyEl) chatBodyEl.removeEventListener('scroll', onBodyScroll)
+  if (scrollRafId) {
+    G.window.cancelAnimationFrame(scrollRafId)
+    scrollRafId = 0
+  }
+  if (programmaticScrollTimer) {
+    clearTimeout(programmaticScrollTimer)
+    programmaticScrollTimer = 0
+  }
   stopOnboardPoll()
   if (countdownTimer) clearInterval(countdownTimer)
   if (streamAbort) streamAbort.abort()
@@ -2083,6 +2289,9 @@ onMounted(function () {
   loadConfigData()
   G.window.addEventListener('resize', onPickerResize)
   G.document.addEventListener('click', onPickerDocClick, true)
+  // Issue #5445：监听消息容器滚动，维护底部判定与「回到底部」按钮显隐。
+  const chatBodyEl = document.getElementById('chatBody')
+  if (chatBodyEl) chatBodyEl.addEventListener('scroll', onBodyScroll, { passive: true })
 })
 </script>
 
@@ -2170,6 +2379,46 @@ onMounted(function () {
 }
 .cv__hide {
   display: none;
+}
+/* Issue #5445：消息区「回到底部」浮层按钮 */
+.chat-main {
+  position: relative;
+}
+.cv__scrolldown {
+  position: absolute;
+  right: 24px;
+  bottom: 76px;
+  z-index: 20;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 6px 12px;
+  border-radius: 16px;
+  border: 1px solid var(--b);
+  background: var(--c);
+  color: var(--t2);
+  font-size: 12px;
+  line-height: 1.4;
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.12);
+  cursor: pointer;
+  transition: all 0.15s;
+}
+.cv__scrolldown:hover {
+  color: var(--a);
+  border-color: var(--a);
+}
+.cv__scrolldown-arrow {
+  font-size: 13px;
+  font-weight: 600;
+}
+@media (max-width: 768px) {
+  .cv__scrolldown {
+    right: 14px;
+    bottom: 68px;
+  }
+  .cv__scrolldown-label {
+    display: none;
+  }
 }
 .cv__tool-btn {
   cursor: pointer;

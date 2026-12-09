@@ -249,6 +249,68 @@ class TestRepeatedToolSteps:
         _seed_messages(tid, specs)
         assert self._call(tid) is None
 
+    # ── Issue #5970：语义空入参不参与指纹判据 ──────────────────────
+
+    def test_identical_steps_report_no_skipped(self):
+        tid = "t_i3741_rep_noskip"
+        _seed_messages(tid, _repeated_spec(8))
+        got = self._call(tid)
+        assert got is not None and got["repeats"] == 8
+        assert got["skipped"] == 0
+
+    @pytest.mark.parametrize("inp", ["", "  ", "{}", "{ }", "[]", "null", '""'])
+    def test_semantic_empty_input_forms_never_hit(self, inp):
+        """空入参的任意常见形态都不得构成可区分指纹（#5970）。"""
+        tid = "t_i3741_rep_empty"
+        _seed_messages(tid, _repeated_spec(31, inp=inp))
+        assert self._call(tid) is None
+
+    def test_truncated_label_with_empty_input_not_hit(self):
+        """atomcode 形态：90 字符截断标签 + input_json="{}"，31 步不得判空转。"""
+        tid = "t_i3741_rep_trunc"
+        label = ("terminal: cd /tmp/ci-builder/grape-workspace/repo-checkouts/"
+                 "issues/5970/coding/.skills/...")
+        assert len(label) == 90
+        _seed_messages(tid, _repeated_spec(31, tool=label, inp="{}"))
+        assert self._call(tid) is None
+
+    def test_empty_input_steps_are_skipped_not_break(self):
+        """空指纹步只跳过、不中断计数：混排序列里的真实重复仍要命中。"""
+        tid = "t_i3741_rep_mixed"
+        inner = _repeated_spec(8, ago=20)
+        inner.append(("tool_use", "bash", "{}", 5))   # 最新一步是空入参
+        _seed_messages(tid, inner)
+        got = self._call(tid)
+        assert got is not None
+        assert got["repeats"] == 8
+        assert got["skipped"] == 1
+        assert got["first_seq"] == 1 and got["last_seq"] == 8
+
+    def test_empty_input_between_repeats_still_hits(self):
+        """空入参夹在重复序列中间时不得让计数提前截断（旧 break 语义会 miss）。"""
+        tid = "t_i3741_rep_mixed_mid"
+        specs = _repeated_spec(4, ago=20)                      # seq 1-4
+        specs.append(("tool_use", "bash", "[]", 12))           # seq 5 空入参
+        specs.extend(_repeated_spec(4, ago=8))                 # seq 6-9
+        _seed_messages(tid, specs)
+        got = self._call(tid)
+        assert got is not None and got["repeats"] == 8 and got["skipped"] == 1
+
+    def test_all_empty_input_never_counts(self):
+        tid = "t_i3741_rep_empty_all"
+        _seed_messages(tid, _repeated_spec(31, inp="null"))
+        assert self._call(tid) is None
+
+
+def test_fingerprint_semantic_empty_returns_empty_string():
+    """空入参 → 空指纹（含 tool 非空的 #5970 形态）；非空入参照常出指纹。"""
+    fp = ta._tool_input_fingerprint
+    for inp in ("", "  ", "{}", "{ }", "[]", "null", '""', None):
+        assert fp("terminal: x...", inp) == "", inp
+    assert fp("bash", '{"command": "ls"}') != ""
+    assert fp("bash", '{"command": "ls"}') == fp("Bash", '{"command":"ls"}')
+    assert fp("bash", '{"command": "ls"}') != fp("", '{"command": "ls"}')
+
 
 # ── 巡检 + 收口 ────────────────────────────────────────────────
 

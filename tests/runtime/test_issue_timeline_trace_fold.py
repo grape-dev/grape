@@ -61,13 +61,14 @@ class _CountingLock:
         return False
 
 
-def test_trace_event_types_are_the_three_system_records():
+def test_trace_event_types_are_the_system_records():
     from src.api.pipeline_status import SYSTEM_TRACE_EVENT_TYPES
 
     assert SYSTEM_TRACE_EVENT_TYPES == (
         "runtime_retry",
         "runtime_stalled",
         "runtime_blocked",
+        "runtime_disposal",
     )
 
 
@@ -343,7 +344,7 @@ def test_trace_type_list_has_a_single_python_source():
     from pathlib import Path
 
     root = Path(__file__).resolve().parents[2]
-    decl = '("runtime_retry", "runtime_stalled", "runtime_blocked")'
+    decl = '("runtime_retry", "runtime_stalled", "runtime_blocked", "runtime_disposal")'
     hits = []
     for path in (root / "src").rglob("*.py"):
         text = path.read_text(encoding="utf-8", errors="ignore")

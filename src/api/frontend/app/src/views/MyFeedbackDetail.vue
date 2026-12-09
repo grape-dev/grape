@@ -12,6 +12,9 @@
       <AGCard class="mfd__card">
         <div class="mfd__head">
           <span :class="['mfd__status', `st-${item.status}`]">{{ statusLabel(item.status) }}</span>
+          <span v-if="item.needs_verification" class="mfd__verify">{{
+            t('status_pending_verify')
+          }}</span>
           <h2 class="mfd__title">{{ item.title || '—' }}</h2>
         </div>
         <div class="mfd__grid">
@@ -28,11 +31,19 @@
           <!-- Issue #673：反馈转换成的 Issue 链接 + 处理进度 -->
           <div>
             <span class="mfd__label">{{ t('field_issue') }}</span>
-            <template v-if="item.issue_url">
-              <a :href="item.issue_url" target="_blank" rel="noopener" class="mfd__issue"
+            <template v-if="item.issue_url || item.issue_id">
+              <a
+                v-if="item.issue_url"
+                :href="item.issue_url"
+                target="_blank"
+                rel="noopener"
+                class="mfd__issue"
                 >#{{ item.issue_number || '' }}</a
               >
-              <span class="mfd__issue-prog">{{
+              <span v-if="item.issue_stage || item.issue_status" class="mfd__issue-prog">{{
+                t('issue_live_status', { state: issueStateLabel(item) })
+              }}</span>
+              <span v-else class="mfd__issue-prog">{{
                 t('issue_progress', { status: statusLabel(item.status) })
               }}</span>
             </template>
@@ -128,6 +139,10 @@ function statusLabel(st) {
     closed: t('status_closed'),
   }
   return map[st] || st
+}
+// Issue #5216：关联 Issue 实时状态，形如 "coding / processing"，缺省一段则只显示另一段
+function issueStateLabel(it) {
+  return [it.issue_stage, it.issue_status].filter(Boolean).join(' / ')
 }
 function catIcon(c) {
   return { bug: '🐛', suggestion: '💡', question: '❓', other: '📝' }[c] || '📝'
@@ -238,6 +253,16 @@ onMounted(function () {
 }
 .mfd__status.st-closed {
   color: var(--c-text-3);
+}
+/* Issue #5216：resolved 但关联 Issue 未终态 → 待验证 */
+.mfd__verify {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--c-warning);
+  border: 1px solid var(--c-warning);
+  border-radius: var(--r-control);
+  padding: 1px 6px;
+  flex-shrink: 0;
 }
 .mfd__title {
   font-size: 17px;

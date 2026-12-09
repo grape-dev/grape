@@ -74,6 +74,7 @@
 
 | 出参 | `{"full_name", "webhook_id", "host_warning", "message"}` |
 | 返回 | 200；托管失败不中断，返回 host_warning |
+| 返回（限流，Issue #6160） | **429**，`detail={code:429, error_code:"RATE_LIMITED", retryable:true, retry_after:<秒，默认取上游 Retry-After 原值>, message, host_status, step}`，响应头带 `Retry-After`；文案「操作过于频繁，请 N 分钟后重试」|
 
 ---
 
@@ -83,6 +84,7 @@
 | Path | `{owner}` `{repo}` |
 | 出参 | `{"ok": true, ...}` |
 | 返回 | 200；未托管 404 |
+| 返回（限流，Issue #6160） | **429**（bot 维护者/权限查询限流），`error_code=RATE_LIMITED` + `retryable` + `retry_after`，响应头 `Retry-After`；webhook 查/建阶段限流则返回 `{status:"error", step:"query_webhook"|"create_webhook", retryable:true, retry_after}` |
 
 ---
 

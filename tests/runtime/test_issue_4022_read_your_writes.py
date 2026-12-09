@@ -52,7 +52,7 @@ def _clean_all():
     with db_lock:
         c = db.cursor()
         for _rk in _REPO_KEYS:
-            for t in ("events", "issue_state", "agent_tasks", "issue"):
+            for t in ("events", "issue_state", "agent_tasks", "issue", "managed_repos"):
                 try:
                     c.execute(f"DELETE FROM {t} WHERE repo_key=?", (_rk,))
                 except Exception:
@@ -83,6 +83,14 @@ class _Ctx:
         self.repo = "rw"
         self.repo_key = f"gitcode:{self.owner}/{self.repo}"
         _REPO_KEYS.append(self.repo_key)
+        # Issue #5413：detail 入口新增未托管前置校验，用例仓先登记为已托管。
+        with db_lock:
+            _c = db.cursor()
+            _c.execute(
+                "INSERT OR REPLACE INTO managed_repos "
+                "(repo_key, repo_owner, repo_name, full_name) VALUES (?,?,?,?)",
+                (self.repo_key, self.owner, self.repo, f"{self.owner}/{self.repo}"))
+            db.commit()
         self.jwt = _jwt_headers(_UID)
         self.session = _session_headers(_UID, self.repo_key)
 

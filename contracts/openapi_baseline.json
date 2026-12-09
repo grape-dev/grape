@@ -1,7 +1,7 @@
 {
   "contract_version": "2.3.1b1",
-  "endpoint_count": 434,
-  "min_endpoint_count": 390,
+  "endpoint_count": 437,
+  "min_endpoint_count": 393,
   "groups": [
     "a2a",
     "agents",
@@ -32,6 +32,7 @@
     "sandbox",
     "scenes",
     "search",
+    "serve",
     "settings",
     "skills",
     "takeover",
@@ -40,6 +41,6 @@
     "track",
     "version"
   ],
-  "change_reason": "PR #3058 post-dev-merge re-baseline: absorb the #3101 org-legacy endpoints and re-stamp all three contract artifact footers onto the merge head (A14 one-generation rule)",
-  "source_commit": "c3adb14ec"
+  "change_reason": "Issue #5416 add git-repo review-materials aggregation endpoint; rebaseline onto weekly-mys 496ee97744",
+  "source_commit": "683f28ec49"
 }

@@ -1382,6 +1382,7 @@ __all__ = ['installation_active_row', 'installation_config_by_app', 'installatio
            # 场景节点按行号覆写/读取（runtime/engine/scene_nodes_write.py；任意拓扑，游标可选）
            "scene_nodes_write_by_id", "scene_nodes_row_by_id_any",
            "autopilot_task_brief_any", "scene_names_by_repo_any",
+           "autopilot_task_custom_fields_any",
            # 能效看板取数（insight/observability/efficiency.py；任意拓扑）
            "account_name_rows_by_ids", "scene_display_name_rows",
            # 巡检任务调度（runtime/engine/scheduler.py；任意拓扑）
@@ -2585,6 +2586,10 @@ _ANY_QUERIES: dict[str, str] = {
         "AND owner_user_id IS NOT NULL AND owner_user_id<>'' LIMIT 1"),
     "autopilot_task_brief_row": (
         "SELECT repo_key, name FROM autopilot_tasks WHERE id=? LIMIT 1"),
+    # Issue #5456：字段级审计按列名取 custom_fields，避免调用方按行序魔法下标解析
+    # （列序变更会静默错位）。
+    "autopilot_task_custom_fields_row": (
+        "SELECT custom_fields FROM autopilot_tasks WHERE id=? LIMIT 1"),
     "scene_names_by_repo": (
         "SELECT scene_id, name FROM devops_pipeline_scene "
         "WHERE repo_key=? AND is_active=1 ORDER BY name"),
@@ -2776,7 +2781,7 @@ _ANY_QUERIES: dict[str, str] = {
     # 右表（issue，runtime 域）由调用方用 `issue_stage_status_rows` 取回后做 Python 内连接；
     # `id > ?` 是拆分引入的键集分页锚点（ORDER BY id 不变，最终行集合与 LIMIT 口径一致）。
     "feedback_external_sync_rows": (
-        "SELECT f.id, f.status, f.repo_key, f.issue_number, f.issue_url "
+        "SELECT f.id, f.status, f.repo_key, f.issue_number, f.issue_url, f.handler_name "
         "FROM user_feedback f "
         "WHERE f.source='user' AND f.issue_url!='' "
         "AND (f.issue_id IS NULL OR f.issue_id=0) AND f.is_deleted=0 "
@@ -2787,7 +2792,7 @@ _ANY_QUERIES: dict[str, str] = {
     "feedback_external_mark_status": (
         "UPDATE user_feedback SET status=? WHERE id=? AND is_deleted=0"),
     "feedback_internal_sync_page": (
-        "SELECT f.id, f.status, f.issue_id FROM user_feedback f "
+        "SELECT f.id, f.status, f.issue_id, f.handler_name FROM user_feedback f "
         "WHERE f.issue_url!='' AND f.issue_id IS NOT NULL AND f.is_deleted=0 "
         "AND f.id > ? ORDER BY f.id LIMIT ?"),
     # 内部联动原语句没有任何 is_deleted 守卫（已转换行的回写不看软删标记），照抄。
@@ -3301,6 +3306,15 @@ def autopilot_task_brief_any(task_id) -> tuple | None:
     """取巡检任务的 (repo_key, name)（任意拓扑）；不存在返回 None。"""
     row = read_one_any("autopilot_task_brief_row", (int(task_id),))
     return tuple(row) if row else None
+
+
+def autopilot_task_custom_fields_any(task_id) -> str | None:
+    """按列名取巡检任务的 custom_fields（任意拓扑）；任务不存在返回 None。
+
+    Issue #5456：供 runtime 字段级审计反查任务侧配置，避免按整行位置下标解析。
+    """
+    row = read_one_any("autopilot_task_custom_fields_row", (int(task_id),))
+    return row[0] if row else None
 
 
 def scene_names_by_repo_any(repo_key: str) -> list[tuple]:
@@ -5137,6 +5151,9 @@ def backfill_org_id_by_repo(mapping: dict) -> dict[str, int]:
 
     替代原来的 `UPDATE <表> SET org_id=(SELECT ... FROM managed_repos ...) WHERE repo_key IN (...)`
     跨域关联子查询：映射由本域取，回填落在各自 owner 库。
+
+    Issue #5485：只写 `org_id` 归属列，**不得触碰 scene_type 等类型列**。组织场景
+    的类型判定由 `scene_type='org'`/模板来源决定，回填不能把普通场景升级为组织场景。
     """
     out: dict[str, int] = {}
     if not mapping:
@@ -5199,6 +5216,38 @@ def patrol_findings_known() -> set:
     with _any_cursor() as c:
         c.execute("SELECT kind, task_id FROM grape_t_patrol_findings WHERE task_id != ''")
         return {(r[0], r[1]) for r in (c.fetchall() or [])}
+
+
+def patrol_findings_known_episodes() -> dict:
+    """已落库 `broken_chain` finding 的 ``(kind, task_id) -> {episode}``（Issue #5453）。
+
+    episode 口径与 ``patrol.notify_patrol_findings`` 一致：detail.completed_at，
+    缺失回退 task_id。供断链/未交接检测判断「同任务是否已是同一停滞期」——
+    同名任务在恢复后再次停滞（completed_at 变化）视为新 episode，需重新提醒。
+    读失败返回空 dict（调用方按原 (kind, task_id) 短路，保持旧行为）。
+    """
+    import json
+    out: dict = {}
+    try:
+        with _any_cursor() as c:
+            c.execute("SELECT kind, task_id, detail FROM grape_t_patrol_findings "
+                      "WHERE kind='broken_chain' AND task_id != ''")
+            rows = c.fetchall() or []
+    except Exception as e:  # noqa: BLE001 - 读失败保持旧短路语义
+        import logging
+        logging.getLogger(__name__).warning(
+            "patrol_findings_known_episodes failed: %s", e)
+        return out
+    for kind, task_id, detail in rows:
+        try:
+            d = json.loads(detail or "{}")
+        except Exception:  # noqa: BLE001 - 历史脏 JSON 按无 episode
+            d = {}
+        ep = str((d or {}).get("completed_at") or task_id or "")
+        if not ep:
+            continue
+        out.setdefault((kind, task_id), set()).add(ep)
+    return out
 
 
 _PATROL_FINDING_INSERT_SQL = (
@@ -5582,7 +5631,9 @@ def api_token_list(user_id) -> list[tuple]:
 
 #: 以 repo_key 为索引的 mgmt 表（固定白名单，不接受调用方传表名）
 REPO_KEY_TABLES = ("event_route_config", "agent_shared_knowledge",
-                   "devops_pipeline_scene", "pipeline_instances")
+                   "devops_pipeline_scene", "pipeline_instances",
+                   # Issue #5472：未注册仓托管失败诊断随仓库级联清理，避免残留。
+                   "grape_t_repo_host_failures")
 
 
 def _mg_existing_tables(c) -> set:
@@ -5748,6 +5799,58 @@ def purge_repo_rows(keys, dry_run: bool = False) -> dict[str, int]:
             cur = c.execute(f"DELETE FROM {tbl} WHERE repo_key IN ({ph})", _keys)
             stats[tbl] = int(getattr(cur, "rowcount", 0) or 0)
     return stats
+
+
+def _mgmt_purge_cred_types() -> tuple:
+    """凭据清理口径的单一来源（域根常量，避免跨域依赖 repo_manager 私有符号）。"""
+    from src.domains.mgmt import REPO_CRED_TYPES_ALL
+    return tuple(REPO_CRED_TYPES_ALL)
+
+
+def purge_repo_credentials(keys, dry_run: bool = False) -> dict[str, int]:
+    """删除/统计仓库级凭据行（Issue #5472：解除托管必须清 bot/webhook/workflows_write）。
+
+    表归 insight 域，删除走该域 public 原语；本函数只是 mgmt/kernel 级联清理
+    的统一调用口，避免 kernel 直连 insight（架构 R1）。``dry_run`` 只统计非空行，
+    **不解密令牌**（避免只读审计触发解密）；返回统计 dict。
+    """
+    _keys = [str(k) for k in (keys or []) if k]
+    if not _keys:
+        return {}
+    try:
+        from src.domains.insight import public as _insight_public
+    except Exception as e:
+        log.warning(f"purge_repo_credentials: insight public unavailable: {e}")
+        return {}
+    # 与 invalidate_repo_bot_credentials 共用同一凭据口径/删除实现，避免双份逻辑。
+    _cred_types = _mgmt_purge_cred_types()
+    if not _cred_types:
+        return {}
+    count = 0
+    for rk in _keys:
+        if dry_run:
+            for cred_type in _cred_types:
+                try:
+                    if _insight_public.repo_credential_value(rk, cred_type):
+                        count += 1
+                except Exception as e:
+                    log.warning(f"purge_repo_credentials: {cred_type} failed repo={rk}: {e}")
+            continue
+        # 仅非 dry-run 且确要撤销时才解密明文令牌；dry-run 只做存在性统计。
+        _bot_token = ""
+        try:
+            _bot_token = repo_credential_value(rk, "bot") or ""
+        except Exception:
+            _bot_token = ""
+        try:
+            from src.domains.mgmt.user.repo_manager import (
+                purge_repo_credential_types as _purge_cred_types,
+            )
+            _res = _purge_cred_types(rk, _cred_types, token=_bot_token)
+            count += sum(int(v or 0) for v in (_res.get("deleted") or {}).values())
+        except Exception as e:
+            log.warning(f"purge_repo_credentials: purge failed repo={rk}: {e}")
+    return {"grape_t_repo_credentials": count} if (count or not dry_run) else {}
 
 
 # ---------- 渠道租约续用（bot_lease 的 acquire/续期/批量视角；表归 mgmt） ----------
@@ -6392,7 +6495,8 @@ def gsb_purge_stale(cutoff: float) -> int:
 
 
 def feedback_external_sync_page(after_id: Any, limit: int) -> list[tuple]:
-    """外部 Issue 联动的待同步行 [(id, status, repo_key, issue_number, issue_url)]。
+    """外部 Issue 联动的待同步行
+    [(id, status, repo_key, issue_number, issue_url, handler_name)]。
 
     列序与原查询逐字一致（调用方按下标解包）。只取 source='user'、已转换
     （issue_url 非空）、无内部 issue 映射（issue_id 为 NULL 或 0）、未软删、
@@ -6413,7 +6517,7 @@ def feedback_mark_status_if_live(fid: Any, status: str) -> int:
 
 
 def feedback_internal_sync_page(after_id: Any, limit: int) -> list[tuple]:
-    """内部映射联动的待评估行 [(id, status, issue_id)]，按 id 升序键集分页。
+    """内部映射联动的待评估行 [(id, status, issue_id, handler_name)]，按 id 升序键集分页。
 
     列序与原 JOIN 语句的左表列逐字一致；右表（issue，runtime 域）由调用方取回后
     在 Python 侧做内连接。谓词照抄：issue_url 非空、issue_id 非 NULL、未软删。
@@ -7059,6 +7163,21 @@ def get_host_detail(repo_key: str) -> Any:
     return _impl(repo_key)
 
 
+def get_host_failure(repo_key: str) -> Any:
+    """未注册仓库的托管失败诊断（Issue #5472；None=无记录）。"""
+    from src.domains.mgmt.user.db import get_host_failure as _impl
+
+    return _impl(repo_key)
+
+
+def upsert_host_failure(repo_key: str, status: str = "", step: str = "",
+                        error: str = "", provider: str = "") -> bool:
+    """写未注册仓库托管失败诊断（Issue #5472）。"""
+    from src.domains.mgmt.user.db import upsert_host_failure as _impl
+
+    return _impl(repo_key, status, step, error, provider)
+
+
 def set_host_status(repo_key: str, status: str = '', step: str = '', error: str = '') -> Any:
     """写仓库 host 部署状态。"""
     from src.domains.mgmt.user.db import set_host_status as _impl
@@ -7474,6 +7593,14 @@ get_pipeline_config = pipeline_config
 get_scenes = scene_list
 _query_scene_by_id = scene_by_id
 get_pipeline_transition = pipeline_transition
+
+
+def node_waits_for_dispatch(node: dict, next_node: dict) -> bool:
+    """节点是否等待组织下派批次终态的契约口（实现见 mgmt.pipeline_config）。"""
+    from src.domains.mgmt.pipeline_config import (
+        node_waits_for_dispatch as _impl,
+    )
+    return _impl(node or {}, next_node or {})
 
 
 # ---- 出网口原语：mgmt.user.repo_manager 的 GitCode REST 通道（vcs provider 用） ----

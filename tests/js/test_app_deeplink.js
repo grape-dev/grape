@@ -152,6 +152,7 @@ function buildSandbox(opts) {
     API: {
       get: function (path) {
         calls.apiPath = path;
+        (calls.apiPaths = calls.apiPaths || []).push(path);
         return Promise.resolve({ repos: opts.repos || [] });
       }
     },
@@ -166,8 +167,9 @@ function buildSandbox(opts) {
   if (opts.cachedRepos) store['grape_repos_cache'] = JSON.stringify({ repos: opts.cachedRepos });
   if (opts.currentRepo) session['currentRepo'] = JSON.stringify(opts.currentRepo);
 
-  const names = ['currentRepo', '_appPathCtx', '_setCurrentRepoFromDeeplink',
-                 '_applyAppPathRepo', '_bootRestore', '_syncAppPath', '_appPathPrefix',
+  const names = ['currentRepo', 'stripRepoPrefix', '_appPathCtx', '_setCurrentRepoFromDeeplink',
+                 '_applyAppPathRepo', '_bootRestore', '_bootRestoreInner', '_fetchOrgs',
+                 '_syncAppPath', '_appPathPrefix',
                  '_syncAppPathToRoot', '_hasVcsBinding'];
   const body = names.map(n => extractFn(appJs, n)).join('\n');
   // D109 引导门：_bootRestore 现在先判关系（_hasVcsBinding → window.__repoPlatformLinks），
@@ -175,7 +177,12 @@ function buildSandbox(opts) {
   win.__repoPlatformLinks = opts.links === undefined
     ? { source: 'table', has_any: true }
     : opts.links;
-  const routedFn = 'function _restoreNavAfterLogin() { window.__routed = (window.__routed || 0) + 1; }\n' +
+  const routedFn = 'var _orgsFetchPromise = null;\n' +
+    'function _cacheOrgs() {}\n' +
+    'function _updateTbOrgName() {}\n' +
+    'function initSidebarRepos() {}\n' +
+    'function _resumeScenePollAfterLogin() { window.__resumed = (window.__resumed || 0) + 1; }\n' +
+    'function _restoreNavAfterLogin() { window.__routed = (window.__routed || 0) + 1; }\n' +
     'function nav(v, p) { window.__nav = (v || "") + "/" + (p === undefined || p === null ? "" : p); }\n' +
     'function goToRepos() { window.__wentRepos = (window.__wentRepos || 0) + 1; }';
   const runner = new Function('window', 'GrapeDeepLink', 'sessionStorage', 'localStorage',
@@ -217,6 +224,9 @@ function flush() { return new Promise(r => setImmediate(r)); }
     await flush();
     ok(env.sandbox.sessionStorage.getItem('currentRepo') === null, '7b 未命中不写 currentRepo');
     ok(env.calls.toast.length === 1, '7b 弹一次「无权/未托管」提示');
+    // app.js 未命中深链会先 400ms 重试一次（token 落地/接口抖动宽限），
+    // _restoreNavAfterLogin 在重试后才被调用。
+    await new Promise(r => setTimeout(r, 450));
     ok(env.win.__routed === 1, '7b 提示后仍继续路由（走引导页/仓库选择）');
   }
 
@@ -238,7 +248,9 @@ function flush() { return new Promise(r => setImmediate(r)); }
     const env = buildSandbox({ pathname: '/', hash: '#tasks/1', repos: [] });
     env.api.boot();
     await flush();
-    ok(env.calls.apiPath === undefined, '7d 非深链不发 /repos/member 请求');
+    // Issue #5483：boot 现在恒发一次 /orgs（组织上下文前置），非深链只须不发 /repos/member。
+    ok(!(env.calls.apiPaths || []).includes('/repos/member'),
+       '7d 非深链不发 /repos/member 请求');
     ok(env.win.__routed === 1, '7d 直接走原有路由');
   }
 
@@ -289,6 +301,8 @@ function flush() { return new Promise(r => setImmediate(r)); }
     const env = buildSandbox({ pathname: '/app/secret/nope/', hash: '', repos: [] });
     env.api.boot();
     await flush();
+    // 同 7b：未命中深链先走 400ms 重试，路由恢复在重试之后。
+    await new Promise(r => setTimeout(r, 450));
     ok(env.win.__nav === undefined && env.win.__routed === 1, '7j 未命中仓库走原路由并提示');
     ok(env.calls.toast.length === 1, '7j 有提示');
   }

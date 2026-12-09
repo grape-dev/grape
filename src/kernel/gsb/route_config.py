@@ -55,6 +55,7 @@ CONTRACT_METHODS: dict[str, tuple[str, ...]] = {
         # 本轮新增（mgmt → runtime 跨域读迁移）
         "get_issue_card", "get_credential_health_rows", "get_inflight_task_count",
         "get_agent_session_row", "get_event_status_counts", "search_events",
+        "event_seq_page",
         "list_credential_rows", "list_engine_tags",
         # Issue #3054（用户业务数据移交）：引擎引用对账 / 业务表计数 / 数据移交
         "reconcile_engine_references", "transfer_user_business_data",
@@ -127,6 +128,7 @@ PUBLIC_PRIMITIVES: dict[str, tuple[str, ...]] = {
         "any_repo_credential_for_repos", "api_token_by_sha", "api_token_insert",
         "api_token_list", "api_token_revoke", "api_token_touch", "audit_recent_rows",
         "autopilot_subscribers_any", "autopilot_task_brief_any",
+        "autopilot_task_custom_fields_any",
         "autopilot_task_last_run_any", "autopilot_task_row_any",
         "backfill_org_id_by_repo", "baseline_knowledge_files_any",
         "bind_feishu_mapping_row", "category_dict_active_map", "category_dict_rows",

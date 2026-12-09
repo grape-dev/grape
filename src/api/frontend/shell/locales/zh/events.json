@@ -46,6 +46,8 @@
   "gate_open": "✔ 评论开放中",
   "gate_closed": "✖ 评论已关闭",
   "conv_start_hint": "开始与 {{name}} 对话，了解这次处理。",
+  "conv_processing": "处理中 · 已 {{sec}} 秒",
+  "conv_queued": "排队中 · 第 {{pos}} 位（上一条仍在处理）",
   "conv_load_failed": "加载对话失败: {{msg}}",
   "outcome_title": "💬 对话产出",
   "outcome_knowledge": "知识沉淀",
@@ -150,5 +152,11 @@
   "btn_fail_retry": "重试",
   "btn_contact_human": "联系人工",
   "back_to_requirement": "返回需求详情",
-  "trace_no_engine": "无独立引擎（系统留痕）"
+  "trace_no_engine": "无独立引擎（系统留痕）",
+  "fail_retryable_hint": "该失败为上游瞬时抖动（可重试），建议重新派发后再次执行，无需修改代码或凭据。",
+  "fail_manual_hint": "该失败需人工介入（通常为代码、凭据或模型配置问题），自动重试无效。",
+  "pipeline_entry": "→ 流水线",
+  "non_pipeline_event": "非流水线事件",
+  "cross_repo_unresolved": "无法定位事件所属仓库，已中止跳转",
+  "stage_progress_title": "阶段进度"
 }

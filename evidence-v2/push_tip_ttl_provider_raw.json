@@ -1,0 +1,114 @@
+{
+  "meta": {
+    "method": "real provider polling: after each git push to the MR head branch, poll GET pulls/{n} head.sha and GET branches/{branch} tip every 30s for 5min; resolution=30s, first request seconds after push",
+    "repo": "grape-dev/grape",
+    "pr": 3108,
+    "branch": "feat/weekly-mys-1207-to-dev",
+    "rounds": 3,
+    "note": "round1 branch endpoint errored (unquoted slash in branch name, script bug fixed after round 1; not a provider result)"
+  },
+  "rounds": [
+    {
+      "expected_sha": "a1f68edf671892eb8da96b59512c4b46cc2f754d",
+      "push_done_epoch": 1796632194.7282338,
+      "pr_head_visible_after_s": 0.0,
+      "branch_tip_visible_after_s": null,
+      "resolution_s": 30.0,
+      "poll_count": 10,
+      "samples": [
+        {
+          "t_s": 0.0,
+          "pr_head_sha": "a1f68edf6718",
+          "branch_tip_sha": "ERR:HTTPErro"
+        },
+        {
+          "t_s": 30.78,
+          "pr_head_sha": "a1f68edf6718",
+          "branch_tip_sha": "ERR:HTTPErro"
+        },
+        {
+          "t_s": 61.61,
+          "pr_head_sha": "a1f68edf6718",
+          "branch_tip_sha": "ERR:HTTPErro"
+        },
+        {
+          "t_s": 92.43,
+          "pr_head_sha": "a1f68edf6718",
+          "branch_tip_sha": "ERR:HTTPErro"
+        },
+        {
+          "t_s": 123.16,
+          "pr_head_sha": "a1f68edf6718",
+          "branch_tip_sha": "ERR:HTTPErro"
+        },
+        {
+          "t_s": 153.98,
+          "pr_head_sha": "a1f68edf6718",
+          "branch_tip_sha": "ERR:HTTPErro"
+        },
+        {
+          "t_s": 184.75,
+          "pr_head_sha": "a1f68edf6718",
+          "branch_tip_sha": "ERR:HTTPErro"
+        },
+        {
+          "t_s": 215.58,
+          "pr_head_sha": "a1f68edf6718",
+          "branch_tip_sha": "ERR:HTTPErro"
+        },
+        {
+          "t_s": 246.44,
+          "pr_head_sha": "a1f68edf6718",
+          "branch_tip_sha": "ERR:HTTPErro"
+        },
+        {
+          "t_s": 277.29,
+          "pr_head_sha": "a1f68edf6718",
+          "branch_tip_sha": "ERR:HTTPErro"
+        }
+      ],
+      "api_base": "https://api.gitcode.com/api/v5",
+      "repo": "grape-dev/grape",
+      "pr": "3108",
+      "branch": "feat/weekly-mys-1207-to-dev"
+    },
+    {
+      "expected_sha": "c7021a3c727c27b8bb186bd07c3a924d3b2b825e",
+      "push_done_epoch": 1796632570.7007647,
+      "pr_head_visible_after_s": 0.0,
+      "branch_tip_visible_after_s": 0.0,
+      "resolution_s": 30.0,
+      "poll_count": 1,
+      "samples": [
+        {
+          "t_s": 0.0,
+          "pr_head_sha": "c7021a3c727c",
+          "branch_tip_sha": "c7021a3c727c"
+        }
+      ],
+      "api_base": "https://api.gitcode.com/api/v5",
+      "repo": "grape-dev/grape",
+      "pr": "3108",
+      "branch": "feat/weekly-mys-1207-to-dev"
+    },
+    {
+      "expected_sha": "ddfec1c7d109a1b327b301e37243975df82fba76",
+      "push_done_epoch": 1796632766.7521226,
+      "pr_head_visible_after_s": 0.0,
+      "branch_tip_visible_after_s": 0.0,
+      "resolution_s": 30.0,
+      "poll_count": 1,
+      "samples": [
+        {
+          "t_s": 0.0,
+          "pr_head_sha": "ddfec1c7d109",
+          "branch_tip_sha": "ddfec1c7d109"
+        }
+      ],
+      "api_base": "https://api.gitcode.com/api/v5",
+      "repo": "grape-dev/grape",
+      "pr": "3108",
+      "branch": "feat/weekly-mys-1207-to-dev"
+    }
+  ]
+}

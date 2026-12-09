@@ -472,6 +472,20 @@ def guard_terminal_dispatch(repo_key: str, issue_number, target_agent: str,
     if str(target_agent or "").strip().lower() != "coding":
         return {}  # 只短路 coding 阶段（Spec 范围）
     payload = evt_payload if isinstance(evt_payload, dict) else {}
+    # Issue #5260：携带显式后续语义的 closed Issue 交办（_closed_followup）已由
+    # 入口门禁放行，终态守卫不得二次短路；否则链式复审仍被断在派发入口。
+    try:
+        from src.api.a2a_dispatch_idempotency import (
+            A2A_CLOSED_FOLLOWUP_PAYLOAD_KEY,
+        )
+        _followup = payload.get(A2A_CLOSED_FOLLOWUP_PAYLOAD_KEY)
+    except Exception:  # noqa: BLE001 - 常量不可用时保持既有短路语义
+        _followup = ""
+    if _followup:
+        log.info(f"A2A #5260: terminal guard exempted for explicit follow-up "
+                 f"repo={repo_key} issue=#{issue_number} target={target_agent} "
+                 f"followup={_followup}")
+        return {}
     explicit_pr = 0
     for key in ("carrier_pr", "pr_number"):
         raw = payload.get(key)

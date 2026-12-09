@@ -44,6 +44,29 @@ _SECRET_SUFFIXES = (
     "_KEY", "_SK", "_SECRET", "_TOKEN", "_PASSWORD", "_PWD", "_CREDENTIALS",
 )
 
+# 字段级注入审计原因码（Issue #5456）：
+# 区分「场景/任务未配置该字段」与「已配置但注入链路丢失」，供自查/审计回传。
+# 只返回字段名与状态，绝不返回字段值（密文与非密一致脱敏）。
+SCENE_CUSTOM_FIELD_NOT_CONFIGURED = "scene_custom_field_not_configured"
+SCENE_CUSTOM_FIELD_INJECTION_LOST = "scene_custom_field_injection_lost"
+SCENE_CUSTOM_FIELD_REJECTED = "scene_custom_field_rejected"
+
+FIELD_STATUS_INJECTED = "injected"
+FIELD_STATUS_INJECTED_EMPTY = "injected_empty"
+FIELD_STATUS_NOT_CONFIGURED = "not_configured"
+FIELD_STATUS_INJECTION_LOST = "injection_lost"
+FIELD_STATUS_SCOPE_EXCLUDED = "scope_excluded"
+# 配置了但注入侧会主动跳过（非法大写 / 保留名，Issue #5456 QA 复审 Spec-Med）：
+# 不属于「注入丢失」，也不得与「未配置」混同。
+FIELD_STATUS_REJECTED = "rejected"
+# 配置来源读取失败（DB/场景/任务读取异常）时字段注入状态未知：
+# 不得把「读不到」等同「未配置」（Issue #5456 QA 复审 Standards-Low）。
+FIELD_STATUS_UNKNOWN = "unknown"
+FIELD_STATUS_REASON_AUDIT_UNAVAILABLE = "custom_field_audit_unavailable"
+
+# 前端密文回显占位：这些字面量表示「未重新录入」，不能覆盖库内旧值（Issue #5456）
+_SECRET_MASK_VALUES = frozenset({"********", "#####"})
+
 _UPPER_NAME_RE = re.compile(r"^[A-Z][A-Z0-9_]*$")
 
 # 注入范围枚举（与场景 pipeline node agent 一致）
@@ -156,3 +179,165 @@ def normalize_custom_field(f: dict) -> dict:
         "scope": scope, "preset": preset, "default_value": default_value,
         "description": description,
     }
+
+
+def preserve_custom_field_values(new_fields, old_fields, keep_names=None) -> list:
+    """更新 custom_fields 时保留未重新录入的密文/掩码字段旧值（Issue #5456）。
+
+    场景与自动化任务共用同一口径：
+    - `keep_value=true` 或名字在 `keep_names` → 用户未修改，保留旧值；
+    - `is_secret` 且 value 为空/掩码占位（`********` / `#####`）→ 保留旧值；
+    - 承载旧值的来源是同名 `old_fields` 项。
+    返回新列表并剔除 `keep_value` 控制字段；不修改入参。
+    """
+    old_map: dict = {}
+    for f in (old_fields or []):
+        if not isinstance(f, dict):
+            continue
+        name = str(f.get("name") or "").strip()
+        if name:
+            old_map[name] = f.get("value", "")
+    keep = {str(n or "").strip() for n in (keep_names or []) if str(n or "").strip()}
+    merged: list = []
+    for f in (new_fields or []):
+        if not isinstance(f, dict):
+            merged.append(f)
+            continue
+        item = {k: v for k, v in f.items() if k != "keep_value"}
+        name = str(item.get("name") or "").strip()
+        if name and name in old_map:
+            is_secret = compute_is_secret(
+                name, item.get("is_secret") if "is_secret" in item else None)
+            value = item.get("value")
+            blank_secret = is_secret and (not value or value in _SECRET_MASK_VALUES)
+            if bool(f.get("keep_value")) or name in keep or blank_secret:
+                item["value"] = old_map[name]
+        merged.append(item)
+    return merged
+
+
+def _configured_field_map(fields) -> dict:
+    """把 custom_fields 归一到 {name: 归一字段}（忽略空名/非 dict）。
+
+    注入审计只关心「声明了哪些字段」，值只在内部用于判定是否注入成功，
+    绝不进入返回结构（Issue #5456）；调用方无需暴露该映射。
+    """
+    out: dict = {}
+    for f in (fields or []):
+        if not isinstance(f, dict):
+            continue
+        nf = normalize_custom_field(f)
+        if nf.get("name"):
+            out[nf["name"]] = nf
+    return out
+
+
+def scope_excluded_field_names(fields, agent_type: str) -> list:
+    """返回配置了但 scope 不适用当前 agent 的字段名（Issue #5456）。
+
+    与 `_inject_scene_env` 的 scope 过滤同口径：scope 含 "all" 或含当前
+    agent_type 才适用。这些字段不属于「注入丢失」，审计时应标注
+    scope_excluded 而不是 injection_lost。
+    """
+    if not agent_type:
+        return []
+    out: list = []
+    for name, nf in _configured_field_map(fields).items():
+        scope = normalize_scope(nf.get("scope"))
+        if "all" not in scope and agent_type not in scope:
+            out.append(name)
+    return out
+
+
+def rejected_field_names(fields) -> list:
+    """返回配置了但注入侧会拒绝的字段名（非法大写/保留名，Issue #5456）。
+
+    与 `event_pipeline` / `scheduler` 注入前过滤同口径：`is_upper_name` 且
+    `not is_reserved_name`。审计侧据此把存量非法字段归类为 rejected，而不是
+    误报 injection_lost。
+    """
+    out: list = []
+    for name in _configured_field_map(fields).keys():
+        if not is_upper_name(name) or is_reserved_name(name):
+            out.append(name)
+    return out
+
+
+def audit_custom_field_injection(names, configured_fields, injected_env,
+                                 scope_excluded_names=(), rejected_names=()) -> list:
+    """字段级注入审计（Issue #5456）。
+
+    `names` 为空时审计全部已配置字段；显式给 names 时按名字审计（含未配置项，
+    这样调用方可以问「我需要的字段为什么没有」并得到可区分原因）。
+    返回每项：name / configured / injected / is_secret / status / reason_code。
+
+    - 配置了但 scope 不适用当前 agent → status=scope_excluded（不计丢失）；
+    - 配置了但注入侧会拒绝（非法大写/保留名）→ status=rejected（不计丢失）；
+    - 未配置 → status=not_configured + reason_code=scene_custom_field_not_configured；
+    - 已配置且 env 中存在非空值 → status=injected（reason_code 空）；
+    - 已配置且 env 中存在但值为空 → status=injected_empty（空值是合法注入结果，不计丢失）；
+    - 已配置但 env 中完全没有该键 → status=injection_lost + scene_custom_field_injection_lost。
+    输出不含 value，密文/非密路径同构（脱敏）。
+    """
+    conf = _configured_field_map(configured_fields)
+    env = injected_env if isinstance(injected_env, dict) else {}
+    excluded = {str(n or "").strip() for n in (scope_excluded_names or [])
+                if str(n or "").strip()}
+    rejected = {str(n or "").strip() for n in (rejected_names or [])
+                if str(n or "").strip()}
+    requested: list = []
+    if names:
+        for n in names:
+            _n = str(n or "").strip()
+            if _n and _n not in requested:
+                requested.append(_n)
+    else:
+        requested = list(conf.keys())
+    audit: list = []
+    for name in requested:
+        field = conf.get(name)
+        configured = field is not None
+        injected = name in env
+        is_secret = bool(field.get("is_secret")) if configured else compute_is_secret(name)
+        if configured and name in excluded:
+            status, reason = FIELD_STATUS_SCOPE_EXCLUDED, ""
+        elif configured and name in rejected:
+            status, reason = FIELD_STATUS_REJECTED, SCENE_CUSTOM_FIELD_REJECTED
+        elif not configured:
+            status, reason = FIELD_STATUS_NOT_CONFIGURED, SCENE_CUSTOM_FIELD_NOT_CONFIGURED
+        elif not injected:
+            status, reason = FIELD_STATUS_INJECTION_LOST, SCENE_CUSTOM_FIELD_INJECTION_LOST
+        elif str(env.get(name) or "").strip():
+            status, reason = FIELD_STATUS_INJECTED, ""
+        else:
+            status, reason = FIELD_STATUS_INJECTED_EMPTY, ""
+        audit.append({
+            "name": name,
+            "configured": configured,
+            "injected": injected,
+            "is_secret": is_secret,
+            "status": status,
+            "reason_code": reason,
+        })
+    return audit
+
+
+def injection_lost_names(audit) -> list:
+    """从审计结果提取「已配置但注入链路丢失」的字段名（Issue #5456）。"""
+    return [a["name"] for a in (audit or [])
+            if a.get("status") == FIELD_STATUS_INJECTION_LOST]
+
+
+def log_injection_audit(log, context: str, audit) -> list:
+    """统一记录字段级注入审计（Issue #5456）。
+
+    丢失项单条 WARNING（只含字段名/原因码，不含值）；无丢失时 debug 汇总。
+    返回丢失字段名，供调用方复用，避免 event_pipeline / scheduler 各写一份。
+    """
+    lost = injection_lost_names(audit)
+    if lost:
+        log.warning("%s: custom env injection incomplete fields=%s reason_code=%s",
+                    context, ",".join(lost), SCENE_CUSTOM_FIELD_INJECTION_LOST)
+    else:
+        log.debug("%s: custom env injection ok injected=%d", context, len(audit or []))
+    return lost

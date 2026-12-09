@@ -64,6 +64,11 @@ class GitCodeProvider(GenericVcsProvider):
         # D44/S66：存量委托（feishu_async 存量实现，含分页与字段形态）
         return _im._fetch_gitcode_collaborators(owner, repo, api_token)
 
+    def list_namespace_repos(self, api_token, owner, page=1, per_page=100):
+        # Issue #5231：组织仓库分页枚举委托存量网络缝 repo_manager.fetch_org_repos
+        # （v5 /orgs/{owner}/repos；4xx→UpstreamAPIError 带状态码，上层归类成原因）
+        return _repos.fetch_org_repos(api_token, owner, page=page, per_page=per_page)
+
     def setup_webhook(self, api_token, owner, repo, webhook_url, webhook_secret=""):
         return _repos.setup_webhook(api_token, owner, repo, webhook_url, webhook_password=webhook_secret)
 

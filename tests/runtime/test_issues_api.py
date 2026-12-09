@@ -51,11 +51,18 @@ def setup_module():
         db_setup.init_database()
     except Exception:
         pass
+    # Issue #5413：detail 入口新增未托管前置校验，用例仓先登记为已托管。
+    with db_lock:
+        db.cursor().execute(
+            "INSERT OR REPLACE INTO managed_repos "
+            "(repo_key, repo_owner, repo_name, full_name) VALUES (?,?,?,?)",
+            (REPO_KEY, OWNER, REPO, f"{OWNER}/{REPO}"))
+        db.commit()
 
 def teardown_module():
     with db_lock:
         c = db.cursor()
-        for t in ("events", "issue_state", "issue", "agent_tasks"):
+        for t in ("events", "issue_state", "issue", "agent_tasks", "managed_repos"):
             try:
                 c.execute(f"DELETE FROM {t} WHERE repo_key=?", (REPO_KEY,))
             except Exception:

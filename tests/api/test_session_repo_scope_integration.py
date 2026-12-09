@@ -145,7 +145,8 @@ def test_enforce_own_repo_all_capabilities_unchanged(monkeypatch, env):
         ("issue create", lambda: api.create_issue("demo", "main", api.IssueCreateBody(title="t"), user, "gitcode")),
         ("issue comment", lambda: api.create_issue_comment("demo", "main", 7, api.CommentBody(body="c"), user, "gitcode")),
         ("pull create", lambda: api.create_pull("demo", "main", api.PRCreateBody(title="p"), user, "gitcode")),
-        ("issue update", lambda: api.update_issue("demo", "main", 7, api.IssueUpdateBody(body="b"), user, "gitcode")),
+        # 会话 token 对 Issue 正文只能追加（_agent_issue_body_append_only），元数据更新不受限
+        ("issue update", lambda: api.update_issue("demo", "main", 7, api.IssueUpdateBody(labels=["triage"]), user, "gitcode")),
         ("label create", lambda: api.create_label("demo", "main", api.LabelCreateBody(name="l"), user, "gitcode")),
     ]
     for name, fn in cases:

@@ -101,6 +101,11 @@ if mode == 'hang':
 if mode == 'resume_error':
     emit('run.failed', message='session not found')
     sys.exit(1)
+if mode == 'tmpdir':
+    emit('message.delta', text=os.environ.get('TASK_TMPDIR', ''))
+    emit('message.delta', text='|' + os.environ.get('SESSION_DIR', ''))
+    emit('turn.completed', exit_code=0, stop_reason='end_turn')
+    sys.exit(0)
 if mode == 'no_usage':
     # 进程被提前终止：没有每轮 usage 事件，只有 turn.completed 的整轮汇总
     emit('message.delta', text='你')
@@ -523,3 +528,138 @@ def test_abort_task_terminal_survives_kill_failure(monkeypatch):
 
     assert seen == {"kill": 1, "dispose": 1, "cleanup": 1}
     assert ret == {"_error": "task terminated by server (aborted probe)", "_started": True}
+
+
+# ── Issue #6034：atomcode fs world 只认 cwd 为可写根 ─────────────────────────
+
+def test_prepare_env_maps_outside_tmpdir_into_workspace(runtime, tmp_path):
+    """平台注入的 /tmp/opencode/<task> 在工位外 → 映射到 <workspace>/.tmp。"""
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    outside = tmp_path / "outside-tmp" / "t_task1"
+    outside.mkdir(parents=True)
+    env = {"TASK_TMPDIR": str(outside), "SESSION_DIR": str(outside),
+           "HOME": str(tmp_path / "home"), "KEEP": "1"}
+
+    mapped = runtime.prepare_env(env, cwd=str(ws))
+
+    expected = str(ws / ".tmp")
+    assert mapped and os.path.realpath(mapped) == os.path.realpath(expected)
+    assert env["TASK_TMPDIR"] == expected
+    assert env["SESSION_DIR"] == expected
+    assert env["GRAPE_ATOMCODE_TMPDIR_MAPPED"] == "1"
+    assert env["GRAPE_ATOMCODE_TMPDIR_ORIGINAL"] == str(outside)
+    # 目录已建且可写（fence 内可承载 write_file）
+    probe = ws / ".tmp" / "body.md"
+    probe.write_text("ok", encoding="utf-8")
+    assert probe.read_text(encoding="utf-8") == "ok"
+    # 其它 env 键（工作区外路径）保持原样，未获任何额外授权
+    assert env["HOME"] == str(tmp_path / "home") and env["KEEP"] == "1"
+
+
+def test_prepare_env_keeps_tmpdir_inside_workspace(runtime, tmp_path):
+    """已在工位内的会话临时目录保持原值，不重复改写。"""
+    ws = tmp_path / "ws"
+    inside = ws / "scratch" / "t_task2"
+    inside.mkdir(parents=True)
+    env = {"TASK_TMPDIR": str(inside), "SESSION_DIR": str(inside)}
+
+    mapped = runtime.prepare_env(env, cwd=str(ws))
+
+    assert os.path.realpath(mapped) == os.path.realpath(inside)
+    assert env["TASK_TMPDIR"] == str(inside)
+    assert "GRAPE_ATOMCODE_TMPDIR_MAPPED" not in env
+    assert not (ws / ".tmp").exists()
+
+
+def test_prepare_env_defaults_missing_tmpdir_into_workspace(runtime, tmp_path):
+    """未声明会话临时目录时补 <workspace>/.tmp，避免 agent 自行落到工位外。"""
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    env = {"KEEP": "1"}
+
+    assert runtime.prepare_env(env, cwd=str(ws)) == str(ws / ".tmp")
+    assert env["TASK_TMPDIR"] == env["SESSION_DIR"] == str(ws / ".tmp")
+
+
+def test_prepare_env_does_not_widen_write_scope(runtime, tmp_path):
+    """只改会话临时目录两把键：工位外非临时路径仍无任何授权。"""
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    outside = tmp_path / "elsewhere"
+    outside.mkdir()
+    arbitrary = {
+        "TASK_TMPDIR": str(outside),
+        "SESSION_DIR": str(outside),
+        "ATOMCODE_ALSO_WRITABLE": str(outside),
+        "GRAPE_WORKDIR_OUTSIDE": str(outside),
+    }
+
+    runtime.prepare_env(arbitrary, cwd=str(ws))
+
+    # 非会话临时目录键原样保留（适配层不碰、不放行）
+    assert arbitrary["ATOMCODE_ALSO_WRITABLE"] == str(outside)
+    assert arbitrary["GRAPE_WORKDIR_OUTSIDE"] == str(outside)
+    # 映射后不存在任何指向工位外的可写授权键
+    for key, value in arbitrary.items():
+        if key in ("GRAPE_ATOMCODE_TMPDIR_ORIGINAL",):
+            continue
+        assert not str(value).startswith(str(outside) + os.sep), key
+    # 工位外目录未被创建任何内容
+    assert os.listdir(outside) == []
+
+
+def test_prepare_env_noop_on_non_directory_cwd(runtime, tmp_path):
+    """cwd 不存在时不改 env（fail-open，保持旧行为）。"""
+    env = {"TASK_TMPDIR": "/tmp/opencode/t_x"}
+    assert runtime.prepare_env(env, cwd=str(tmp_path / "missing")) is None
+    assert env == {"TASK_TMPDIR": "/tmp/opencode/t_x"}
+
+
+def test_executor_calls_prepare_env_after_env_extra(fake_cli, tmp_path):
+    """executor 在 env_extra 合并后调用 prepare_env：fake CLI 实际读到的
+    TASK_TMPDIR 已收敛到工位内，符合 atomcode fs world 可写根。"""
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    outside = tmp_path / "outside-tmp" / "t_task3"
+    outside.mkdir(parents=True)
+    events = list(fake_cli.stream_agent(
+        "中文\nlong prompt\n", str(ws), backend_name="atomcode",
+        env_extra={"ATOMCODE_TEST_MODE": "tmpdir",
+                   "TASK_TMPDIR": str(outside), "SESSION_DIR": str(outside)},
+    ))
+    done = next(data for kind, data in events if kind == "done")
+    expected = str(ws / ".tmp")
+    assert done["exit_code"] == 0
+    assert done["text"] == f"{expected}|{expected}"
+
+
+def test_cleanup_session_auth_file_skips_directory_without_warning(tmp_path, caplog):
+    """复审 CS5-16：prepare_env 返回的是 `.tmp` 目录而非凭据文件——收尾清理按目录跳过。
+
+    修复前每任务刷一条 `cleanup: failed to remove credential file <cwd>/.tmp:
+    [Errno 21] Is a directory`，把真实凭据残留告警稀释掉。
+    """
+    from src.domains.runtime.agents import executor as ex
+    ws = tmp_path / "ws"
+    tmpdir = ws / ".tmp"
+    tmpdir.mkdir(parents=True)
+    with caplog.at_level("WARNING"):
+        ex._cleanup_session_auth_file(str(ws), str(tmpdir))
+    assert tmpdir.is_dir(), "目录不得被当作凭据文件删除"
+    assert not [r for r in caplog.records if "credential file" in r.getMessage()]
+
+
+def test_gitignore_ignores_workspace_tmp(tmp_path):
+    """.gitignore 的 `.tmp/` 行必须真的生效（复审 §3-4：曾写成字面量 `+.tmp/`）。
+
+    atomcode 把会话临时目录改写到 `<workspace>/.tmp`，交付 diff 依赖该忽略生效；
+    写成 `+.tmp/` 时 `git check-ignore .tmp/foo.txt` 返回 rc=1（未忽略）。
+    """
+    import subprocess
+    root = Path(__file__).resolve().parents[2]
+    probe = root / ".tmp" / "qa-probe.txt"
+    done = subprocess.run(["git", "-C", str(root), "check-ignore", "-v", ".tmp/qa-probe.txt"],
+                          capture_output=True, text=True, timeout=30)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert ".gitignore" in done.stdout

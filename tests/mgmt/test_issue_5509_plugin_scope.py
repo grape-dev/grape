@@ -43,6 +43,11 @@ def _clean():
                   (PREFIX + "%",))
         c.execute("DELETE FROM skill WHERE skill_name LIKE ?", (PREFIX + "%",))
         c.execute("DELETE FROM grape_t_plugin WHERE name LIKE ?", (PREFIX + "%",))
+        # CS3-08（PR #3129 双轨 Required）：凭据往返用例写 user_credentials，
+        # fixture 不清则残留行让重跑「保存后应有行」由旧行满足、404 用例假红——
+        # 清 plugin:issue5509-* 行让两条用例幂等。
+        c.execute("DELETE FROM user_credentials WHERE provider LIKE ?",
+                  ("plugin:" + PREFIX + "%",))
         db.commit()
 
 
@@ -245,6 +250,60 @@ class TestInstallApi:
         _seed_member("p6", REPO_A)
         got6 = client6.get("/api/plugins/installed", params={"repo": REPO_A})
         assert PREFIX + "api-user" not in [p["name"] for p in got6.json()["plugins"]]
+
+    # ── PR #3058 测试缺口补齐：凭据保存/回显端点的 repo 上下文（#5509 A1）──
+    # 回归形态（PR #2871 P1-3，58553e9a7 修复）：save 端点曾以无上下文
+    # get_plugin(name) 查 registry——repo 档安装行不可见 → 404 早于写库，
+    # 凭据从未保存且 declared_keys=∅ 静默丢键。本用例锁住 repo 档三链路。
+    def test_repo_tier_credentials_save_get_roundtrip(self):
+        from src.domains.mgmt.user.db import get_credential, set_credential
+        from src.kernel.session_manager import db as _db
+        _seed_member("p7", REPO_A)
+        client = _client("p7")
+        r = client.post("/api/plugins/install", json={
+            **_manifest("cred-repo"), "scope": "repo", "repo": REPO_A,
+            "credentials": [{"key": "MY_TOKEN", "required": True}]})
+        assert r.status_code == 200, r.text
+        # save：带 repo 上下文应命中 registry 行（曾为 404「插件不存在」）
+        r = client.post(f"/api/plugins/{PREFIX}cred-repo/credentials",
+                        json={"config": {"MY_TOKEN": "secret-1", "FREE_KEY": "nope"}},
+                        params={"repo": REPO_A})
+        assert r.status_code == 200, r.text
+        body = r.json()
+        # 只收声明键（未声明键被丢弃，防注入）
+        assert body.get("configured_keys") == ["MY_TOKEN"], body
+        # GET 存在性回显 + complete 判定（required 声明键齐）
+        g = client.get(f"/api/plugins/{PREFIX}cred-repo/credentials",
+                       params={"repo": REPO_A})
+        assert g.status_code == 200, g.text
+        gj = g.json()
+        assert gj.get("configured_keys") == ["MY_TOKEN"], gj
+        assert gj.get("complete") is True, gj
+        # 数据面：user_credentials 有 provider=plugin:{name} 行
+        with db_lock:
+            row = _db.execute(
+                "SELECT config_json FROM user_credentials WHERE user_id=? AND provider=?",
+                ("p7", f"plugin:{PREFIX}cred-repo")).fetchone()
+        assert row is not None, "凭据应写入 user_credentials（repo 档上下文贯通）"
+
+    def test_repo_tier_credentials_save_without_context_404(self):
+        # 无 repo 上下文（裸名调用）：repo 档行不可见——save 端点按不存在拒绝，
+        # 不得静默落一个无声明面（曾为 200 + configured_keys=[] 假成功）。
+        from src.kernel.session_manager import db as _db
+        _seed_member("p8", REPO_A)
+        client = _client("p8")
+        r = client.post("/api/plugins/install", json={
+            **_manifest("cred-ctx"), "scope": "repo", "repo": REPO_A,
+            "credentials": [{"key": "MY_TOKEN", "required": True}]})
+        assert r.status_code == 200, r.text
+        r = client.post(f"/api/plugins/{PREFIX}cred-ctx/credentials",
+                        json={"config": {"MY_TOKEN": "secret-1"}})
+        assert r.status_code == 404, r.text
+        with db_lock:
+            row = _db.execute(
+                "SELECT 1 FROM user_credentials WHERE user_id=? AND provider=?",
+                ("p8", f"plugin:{PREFIX}cred-ctx")).fetchone()
+        assert row is None, "无上下文拒绝路径不得写凭据"
 
 
 class TestMigrationIdempotent:

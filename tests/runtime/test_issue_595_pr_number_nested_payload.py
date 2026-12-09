@@ -97,7 +97,8 @@ class TestPrSubscriptionNoRegression:
         }
         env = {}
         _inject_issue_pr_env(env, evt, _TEST_REPO)
-        assert "ISSUE_NUMBER" not in env
+        assert env.get("ISSUE_NUMBER") == ""
+        assert env.get("ISSUE_NUMBER_MISSING") == "1"
         assert env.get("PR_NUMBER") == "257"
 
     def test_pr_sub_without_any_source_injects_nothing(self):

@@ -259,6 +259,8 @@ def test_task_detail_route_surfaces_env_extra_error(monkeypatch):
         "repo_key": "gitcode:owner/repo", "issue_id": "#4368",
         "runtime_id": 0, "event_seq": 1, "server_url": "http://localhost",
     })
+    # Issue #6083：/detail 先做归属校验（不在本用例范围，旁路以聚焦 env_extra_error 透出）。
+    monkeypatch.setattr(rt, "ensure_task_user_access", lambda *a, **k: None)
 
-    res = rt.get_task_detail("t_detail_4368", user={})
+    res = rt.get_task_detail("t_detail_4368", user={"token_type": "admin"})
     assert res["env_extra_error"] == ENV_EXTRA_KEY_UNKNOWN

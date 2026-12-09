@@ -308,66 +308,188 @@ def test_missing_verdict_is_counted_by_metric():
         hm._INSTALLS[:] = [i for i in hm._INSTALLS if i["registry"] is not reg]
 
 
-# ---------------------------------------------------------------- Issue #5484
-# 完成时点缺交接 → 自动补派（默认开、可关）。接线行为级断言：两条收尾路径
-# （端点二次命中 / 引擎流结束）在告警升级后都必须发起一次自动补派。
+# 缺交接的处理口径：续跑一次把交棒出口回灌 agent；不可续跑才告警。
 
 
-def _record_compensation(monkeypatch):
-    calls: list = []
-    from src.domains.runtime import handoff_autocompensate as hac
-
-    def _fake(task, report):
-        calls.append({"task_id": (task or {}).get("id"),
-                      "target": (report or {}).get("target_agent"),
-                      "status": (report or {}).get("status")})
-        return True
-
-    monkeypatch.setattr(hac, "start_auto_compensation", _fake)
-    return calls
-
-
-def test_second_missing_report_starts_auto_compensation(monkeypatch):
-    """端点二次命中（告警升级）→ 发起一次自动补派，既有自报语义不变。"""
+def test_second_missing_report_alerts_without_auto_dispatch(monkeypatch):
+    """端点二次命中：只升级告警，不代 agent 补派下游。"""
     _seed()
     from src.domains.runtime import handoff_guard
+
+    alerts: list = []
     monkeypatch.setattr(handoff_guard, "notify_missing_handoff",
-                        lambda task, rep: True)
-    calls = _record_compensation(monkeypatch)
+                        lambda task, rep: alerts.append(rep) or True)
 
     first = _complete(_token(), {"client_version": "0.3.5"}).json()
     assert first["handoff_required"] is True
-    assert calls == [], "第一次缺交接只给引导，不补派"
+    assert alerts == []
 
     second = _complete(_token(), {"actions": ["a"], "conclusion": "c",
                                   "client_version": "0.3.5"}).json()
     assert second["self_reported"] is True, "A14：二次命中仍放行自报"
-    assert calls == [{"task_id": TASK, "target": "qa", "status": "missing"}]
+    assert alerts and alerts[-1].get("attempt") == 2, "升级告警要带真实次数"
 
 
-def test_first_refusal_does_not_start_auto_compensation(monkeypatch):
-    """首次缺交接被拒（handoff_required）不能触发补派——agent 还有机会自己交棒。"""
-    _seed()
-    calls = _record_compensation(monkeypatch)
-    _complete(_token(), {"client_version": "0.3.5"})
-    assert calls == []
-
-
-def test_stream_end_starts_auto_compensation(monkeypatch):
-    """流结束仍缺交接 → 告警 + 自动交办下游（#6092 起由 auto_handoff 承担补派）。"""
+def test_stream_end_does_not_dispatch_downstream(monkeypatch):
+    """流结束缺交接：先续跑回灌，不替 agent 决定下一棒。"""
     _seed()
     from src.domains.runtime import handoff_guard
+    from src.domains.runtime.engine import service as svc
+
+    registered: list = []
+    resumed: list = []
+
     monkeypatch.setattr(handoff_guard, "notify_missing_handoff",
                         lambda task, rep: True)
-    calls: list = []
-    from src.domains.runtime import auto_handoff as ah
+    monkeypatch.setattr(handoff_guard, "register_missing_handoff",
+                        lambda task, alert_at=2: registered.append(alert_at) or
+                        {"attempt": 1, "should_alert": True})
+    monkeypatch.setattr(handoff_guard, "resume_missing_handoff",
+                        lambda task, report, source="": resumed.append(report.get("attempt")) or
+                        {"started": True})
 
-    def _fake_dispatch(task, source=""):
-        # #6092：dispatch_next_node 成功（dispatched）→ 不走续跑/告警分支
-        calls.append({"task_id": (task or {}).get("id"), "source": source})
-        return {"status": ah.STATUS_DISPATCHED, "target_agent": "qa", "seq": 1}
+    assert svc.finalize_by_stream_end(TASK, "stream ended", 0) is False
+    assert registered == [1], "流结束路径首次缺交接就带 alert_at=1"
+    assert resumed == [1], "先续跑一次把交棒出口回灌"
 
-    monkeypatch.setattr(ah, "dispatch_next_node", _fake_dispatch)
+
+def test_finalize_claim_keeps_one_dedicated_connection(monkeypatch):
+    """认领与释放落在同一池外连接上：取锁、收尾、释放、关闭全程同源。"""
+    from src.kernel import db_registry
     from src.domains.runtime.engine import service as svc
-    assert svc.finalize_by_stream_end(TASK, "stream ended", 0) is True
-    assert calls == [{"task_id": TASK, "source": "stream_end"}]
+
+    class _Cur:
+        def __init__(self, conn):
+            self._conn = conn
+
+        def execute(self, sql, args=None):
+            self._conn.calls.append((sql, args))
+
+        def fetchone(self):
+            return (1,)
+
+    class _Conn:
+        def __init__(self):
+            self.calls = []
+            self.closed = False
+
+        def cursor(self):
+            return _Cur(self)
+
+        def close(self):
+            self.closed = True
+
+    conn = _Conn()
+    monkeypatch.setattr(db_registry, "new_connection", lambda *a, **k: conn)
+    claim = svc._FinalizeClaim("t-same-conn")
+    assert claim.acquire() is True
+    claim.release()
+    sqls = [c[0] for c in conn.calls]
+    assert "GET_LOCK" in sqls[0]
+    assert any("RELEASE_LOCK" in s for s in sqls)
+    assert conn.closed is True, "释放后池外连接必须真关"
+
+    again = svc._FinalizeClaim("t-same-conn")
+    assert again.name == claim.name, "同名任务认领锁名稳定"
+    assert again.acquire() is True
+
+
+def test_finalize_claim_null_fails_open(monkeypatch):
+    """GET_LOCK 返回 NULL（执行出错）不能当成「他处持有」：放行收尾，只记 warning。"""
+    from src.kernel import db_registry
+    from src.domains.runtime.engine import service as svc
+
+    class _Cur:
+        def __init__(self, conn):
+            self._conn = conn
+
+        def execute(self, sql, args=None):
+            self._conn.calls.append(sql)
+
+        def fetchone(self):
+            return (None,)
+
+    class _Conn:
+        def __init__(self):
+            self.calls = []
+            self.closed = False
+
+        def cursor(self):
+            return _Cur(self)
+
+        def close(self):
+            self.closed = True
+
+    conn = _Conn()
+    monkeypatch.setattr(db_registry, "new_connection", lambda *a, **k: conn)
+    claim = svc._FinalizeClaim("t-null")
+    assert claim.acquire() is True, "执行出错要 fail-open，不能静默丢掉唯一的一份 stream-end"
+    assert conn.closed is True
+
+
+def test_finalize_lock_timeout_skips_duplicate(monkeypatch):
+    """同任务另一线程正持锁：等待上限到点即让出，不重复进入收尾。"""
+    import threading
+
+    _seed()
+    from src.domains.runtime.engine import service as svc
+
+    monkeypatch.setattr(svc, "_FINALIZE_LOCK_TIMEOUT_SEC", 0.05)
+    held = svc._acquire_finalize_lock(TASK)
+    assert held is not None
+    out: list = []
+    worker = threading.Thread(
+        target=lambda: out.append(svc.finalize_by_stream_end(TASK, "replayed", 0)))
+    worker.start()
+    worker.join(3)
+    svc._release_finalize_lock(TASK, held)
+    assert out == [False]
+
+
+def test_finalize_skips_when_another_process_claimed(monkeypatch):
+    """跨进程认领被他处持有时：本次收尾让出，不跑检测、不落终态。"""
+    _seed()
+    from src.domains.runtime.engine import service as svc
+
+    before = svc.get_task(TASK)
+    monkeypatch.setattr(svc._FinalizeClaim, "acquire", lambda self: False)
+    assert svc.finalize_by_stream_end(TASK, "stream ended", 0) is False
+    after = svc.get_task(TASK)
+    assert (after or {}).get("status") == (before or {}).get("status")
+
+
+def test_concurrent_stream_end_finalizes_once(monkeypatch):
+    """补报重放带来的同任务双收尾：串行进入，第二份按终态幂等退出。"""
+    import threading
+    import time
+
+    _seed()
+    from src.domains.runtime.engine import service as svc
+
+    inside = threading.Event()
+    release = threading.Event()
+    completed: list = []
+    real_complete = svc.complete_task
+
+    def _slow_complete(task_id, result_text, exit_code=0, usage=None, **kw):
+        completed.append(task_id)
+        inside.set()
+        release.wait(5)
+        return real_complete(task_id, result_text, exit_code, usage=usage or {}, **kw)
+
+    monkeypatch.setattr(svc, "complete_task", _slow_complete)
+    results: list = []
+    t1 = threading.Thread(target=lambda: results.append(
+        svc.finalize_by_stream_end(TASK, "stream ended", 0)))
+    t1.start()
+    assert inside.wait(5)
+    t2 = threading.Thread(target=lambda: results.append(
+        svc.finalize_by_stream_end(TASK, "stream ended (replayed)", 0)))
+    t2.start()
+    time.sleep(0.3)
+    assert completed == [TASK], "第二份收尾必须等第一份定案，不得并发进入"
+    release.set()
+    t1.join(10)
+    t2.join(10)
+    assert completed == [TASK]
+    assert results.count(True) == 1

@@ -3191,6 +3191,276 @@ def abort_active_takeover_for_task(task_id: str, *, reason: str = "task_cancelle
     return False
 
 
+# Issue #5273：非人工重派/接管路径的终止原因（审计/事件 payload 可查询）。
+REQUEUE_TERMINATE_ACTION = "takeover_requeue_terminate"
+REQUEUE_TERMINATE_DEFAULT_REASON = "requeue_redispatch"
+
+
+def _requeue_terminate_wait() -> float:
+    """调用时读取本机旧引擎进程退出等待上限（秒）；0=不等待。
+
+    Issue #5273 QA 复审：原为 import 时求值的模块级常量，运行期改
+    ``GRAPE_REQUEUE_TERMINATE_WAIT`` 不生效（可测性/运维判断项）→ 改为调用时读取。
+    """
+    try:
+        return float(os.environ.get("GRAPE_REQUEUE_TERMINATE_WAIT", "2"))
+    except Exception:
+        return 2.0
+
+
+#: 仍可能持有执行权的任务状态；已终态/queued 不再终止（避免误伤人工接管或补报）。
+_REQUEUE_ACTIVE_STATUSES = ("dispatched", "running", "pending_self_report")
+
+
+class _ExpectNoGeneration:
+    """``expected_started_at`` sentinel：期望任务当前「无执行代次」（``started_at`` 为空）。
+
+    用于 ``dispatched``/force 等 ``started_at=NULL`` 的回炉路径——与「不校验」（``None``）
+    区分：若回炉窗口内任务已被新 worker 重新 claim（``started_at`` 变为非空），视为
+    执行代次已变，跳过终止（不得吊销新执行 tk_/abort 其 takeover/bump generation）。
+    """
+
+    __slots__ = ()
+
+    def __repr__(self) -> str:
+        return "EXPECT_NO_GENERATION"
+
+
+EXPECT_NO_GENERATION = _ExpectNoGeneration()
+
+
+def _engine_backend(engine_name: str) -> str:
+    name = str(engine_name or "").lower()
+    for backend in ("hermes", "codearts", "codex", "dsh", "hwcloud", "atomcode"):
+        if backend in name:
+            return backend
+    return "opencode"
+
+
+def _terminate_local_engine(cwd: str, engine_name: str) -> tuple[bool, bool | None]:
+    """尽力终止本机上旧任务的引擎进程并等待其退出。
+
+    返回 ``(killed, exited)``：``exited=None`` 表示本机未观测到该 cwd 的进程（旧实例可能
+    在远端 worker，无法在本机判定退出，只能由即时吊销 token + 回炉 run_token 失效兜底）。
+    """
+    if not cwd:
+        return False, None
+    try:
+        from src.domains.runtime.engine.os_adapter import (
+            find_process_by_cwd, kill_process_tree,
+        )
+        backend = _engine_backend(engine_name)
+        pids = find_process_by_cwd(backend, cwd)
+        if not pids:
+            return False, None
+        for pid in pids:
+            kill_process_tree(pid, force=False)
+        deadline = time.monotonic() + max(0.0, _requeue_terminate_wait())
+        while time.monotonic() < deadline:
+            if not find_process_by_cwd(backend, cwd):
+                return True, True
+            time.sleep(0.1)
+        for pid in find_process_by_cwd(backend, cwd):
+            kill_process_tree(pid, force=True)
+        return True, not bool(find_process_by_cwd(backend, cwd))
+    except Exception as e:  # noqa: BLE001 - 本机 reap 失败不阻断重派
+        log.warning(f"takeover: requeue terminate local engine reap failed cwd={cwd}: {e}")
+        return False, None
+
+
+def terminate_for_requeue(task_id: str, *, reason: str = REQUEUE_TERMINATE_DEFAULT_REASON,
+                          actor: str = "system/requeue", revoke_worker: bool = True,
+                          expected_started_at: str | None = None) -> dict:
+    """Issue #5273：重派/接管写前显式终止旧实例并广播（同一 task 单写者）。
+
+    与 ``abort_active_takeover_for_task`` 的职责差异：
+      - abort_*：面向「外部取消」，只收口 active 接管会话；
+      - 本函数：面向「非人工的重排/重派路径」，在把任务写回 queued **之前**显式终止旧执行：
+        即时吊销接管 token（``tko_``）与旧 worker 会话 token（``tk_``，无 180s 宽限）、
+        尽力终止本机旧引擎进程并等待退出、接管会话置 aborted 并 ``generation+1``
+        （旧 run 迟到写入被 ``validate_run_token`` 判 stale 拒收）、把 scratch 快照登记为
+        显式交接（``checkpoint.record_handoff``），最后落一条可查询的 ``takeover`` 事件。
+
+    ``expected_started_at``：回炉闸门已确认的执行代次。与当前 ``started_at`` 不一致时说明
+    任务已被新执行取代/已终态，**不做任何副作用**（不 abort 接管、不 bump generation、
+    不广播），避免「回炉被跳过仍 broadcast terminated」的假审计。传
+    ``EXPECT_NO_GENERATION`` 表示快照时任务无代次（``started_at=NULL``），要求当前仍无代次；
+    传 ``None`` 表示调用方不校验代次（兼容既有直调）。
+
+    幂等：无 active 接管时跳过会话收口；worker token 撤销本身幂等（会话不存在为 no-op）。
+    任何异常都不阻断调用方重派主路径。返回终止摘要 dict。
+    """
+    out: dict = {
+        "task_id": str(task_id or ""),
+        "reason": str(reason or REQUEUE_TERMINATE_DEFAULT_REASON)[:200],
+        "terminated": False,
+        "skipped": "",
+        "takeover_session_id": "",
+        "generation": None,
+        "worker_token_revoked": False,
+        "process_killed": False,
+        "process_exited": None,
+        "handoff_path": "",
+        "event_seq": 0,
+    }
+    tid = str(task_id or "")
+    if not tid:
+        return out
+    # 1) 锁内只读：任务视图 + active 接管会话（不持有锁做 IO/外部调用）。
+    sess_ctx: dict = {}
+    task_ctx: dict = {}
+    try:
+        with db_lock:
+            c = db.cursor()
+            row = c.execute(
+                "SELECT repo_key, issue_id, agent_type, event_seq, status, started_at, "
+                "cwd, engine_name_snapshot FROM agent_tasks WHERE id=?",
+                (tid,)).fetchone()
+            task_ctx = dict(zip(("repo_key", "issue_id", "agent_type", "event_seq",
+                                 "status", "started_at", "cwd", "engine_name_snapshot"),
+                                row)) if row else {}
+            srow = c.execute(
+                "SELECT id, repo_key, issue_id, event_seq, agent_type, generation "
+                "FROM takeover_sessions WHERE task_id=? AND status=? LIMIT 1",
+                (tid, ST_ACTIVE)).fetchone()
+            sess_ctx = dict(zip(("id", "repo_key", "issue_id", "event_seq", "agent_type",
+                                 "generation"), srow)) if srow else {}
+    except Exception as e:  # noqa: BLE001 - 只读失败不阻断重派
+        log.warning(f"takeover: requeue terminate lookup failed task={tid}: {e}")
+        return out
+    if not task_ctx:
+        return out
+    _cur_status = str(task_ctx.get("status") or "")
+    _cur_started = task_ctx.get("started_at")
+    # 闸门复核：执行代次已变 / 任务已终态 → 不产生任何终止副作用。
+    # - ``EXPECT_NO_GENERATION``：回炉快照时任务无代次（started_at=NULL），要求当前仍无代次；
+    # - ``None``：调用方不校验代次（兼容既有直调）；
+    # - 字符串：要求当前 started_at 与该代次一致。
+    if expected_started_at is EXPECT_NO_GENERATION:
+        if _cur_started not in (None, ""):
+            out["skipped"] = "execution_changed"
+            log.info(f"takeover: requeue terminate skipped task={tid} (task was claimed "
+                     f"after no-generation snapshot, started_at -> {_cur_started})")
+            return out
+    elif expected_started_at is not None and str(_cur_started or "") != str(expected_started_at):
+        out["skipped"] = "execution_changed"
+        log.info(f"takeover: requeue terminate skipped task={tid} (started_at changed "
+                 f"{expected_started_at} -> {_cur_started})")
+        return out
+    if _cur_status not in _REQUEUE_ACTIVE_STATUSES:
+        out["skipped"] = f"status_{_cur_status or 'unknown'}"
+        return out
+    repo_key = str((sess_ctx or task_ctx).get("repo_key") or "")
+    issue_id = str((sess_ctx or task_ctx).get("issue_id") or "")
+    agent_type = str((sess_ctx or task_ctx).get("agent_type") or "")
+    event_seq = (sess_ctx or task_ctx).get("event_seq") or 0
+    sid = str(sess_ctx.get("id") or "")
+    # 2) 接管会话收口：吊销 tko_ → aborted + active_key=NULL + generation+1。
+    if sid:
+        try:
+            from src.kernel.auth_sdk.auth_token import revoke_takeover_token
+            revoke_takeover_token(tid)
+        except Exception as e:  # noqa: BLE001
+            log.warning(f"takeover: requeue terminate revoke tko_ failed task={tid}: {e}")
+        try:
+            payload = json.dumps({"cancelled_reason": out["reason"],
+                                  "cancelled_by": actor}, ensure_ascii=False)
+            with db_lock:
+                c = db.cursor()
+                cur = c.execute(
+                    "UPDATE takeover_sessions SET status=?, active_key=NULL, "
+                    "generation=COALESCE(generation,0)+1, result_json=?, finished_at=?, "
+                    "updated_at=? WHERE id=? AND status=?",
+                    (ST_ABORTED, payload, _now_iso(), _now_iso(), sid, ST_ACTIVE))
+                db.commit()
+                if getattr(cur, "rowcount", 0):
+                    grow = c.execute(
+                        "SELECT generation FROM takeover_sessions WHERE id=?", (sid,)).fetchone()
+                    out["terminated"] = True
+                    out["takeover_session_id"] = sid
+                    out["generation"] = (int(grow[0]) if grow and grow[0] is not None
+                                         else int(sess_ctx.get("generation") or 0) + 1)
+                    log.info(f"takeover: requeue terminate aborted session={sid} task={tid} "
+                             f"reason={out['reason']}")
+        except Exception as e:  # noqa: BLE001
+            log.warning(f"takeover: requeue terminate persist failed session={sid}: {e}")
+    # 3) 即时吊销旧 worker 会话 token（tk_）——不给 180s 宽限，旧实例平台调用立即失效。
+    if revoke_worker:
+        try:
+            from src.kernel.auth_sdk.auth_token import revoke_session_token_immediate
+            out["worker_token_revoked"] = bool(revoke_session_token_immediate(tid))
+        except Exception as e:  # noqa: BLE001
+            log.warning(f"takeover: requeue terminate revoke tk_ failed task={tid}: {e}")
+    # 4) 尽力终止本机旧引擎进程并等待退出（远端 worker 由 token/run_token 失效兜底）。
+    if revoke_worker:
+        out["process_killed"], out["process_exited"] = _terminate_local_engine(
+            str(task_ctx.get("cwd") or ""), str(task_ctx.get("engine_name_snapshot") or ""))
+    # 5) scratch 显式交接：把旧实例快照登记为交接来源，供新实例 load_handoff 显式读取。
+    try:
+        from src.domains.runtime.engine.checkpoint import record_handoff
+        handoff = record_handoff(
+            tid, source_task_id=tid, source_session_id=sid, reason=out["reason"],
+            repo_key=repo_key, issue_id=issue_id, agent_type=agent_type)
+        if handoff:
+            out["handoff_path"] = str(handoff.get("snapshot_path") or "")
+    except Exception as e:  # noqa: BLE001
+        log.warning(f"takeover: requeue terminate scratch handoff failed task={tid}: {e}")
+    # 6) 广播可查询 takeover 事件（agent_type 留空 → 不参与流水线最新态查询）。
+    if repo_key:
+        try:
+            from src.domains.runtime.event_store import append_event
+            # 幂等键绑定「执行代次」（started_at）而非 event_seq：event_seq=0 时不再因
+            # 同一个 0 把后续接管/重派的审计事件全部吃掉；同一代次重复调用仍只一条。
+            _exec_key = str(_cur_started or event_seq or "")
+            out["event_seq"] = int(append_event(
+                repo_key=repo_key,
+                event_type="takeover",
+                title=f"Takeover requeue terminate: task {tid}",
+                issue_id=issue_id if str(issue_id).startswith("#") else "",
+                agent_type="",
+                source="system",
+                actor=actor,
+                summary=(f"重派前终止旧实例（reason={out['reason']}, "
+                         f"takeover_session={sid or 'none'}, generation={out['generation']}, "
+                         f"worker_tk_revoked={out['worker_token_revoked']}, "
+                         f"process_exited={out['process_exited']}）"),
+                payload={
+                    "action": REQUEUE_TERMINATE_ACTION,
+                    "actor": actor,
+                    "task_id": tid,
+                    "target_event_seq": event_seq,
+                    "takeover_session_id": sid,
+                    "generation": out["generation"],
+                    "reason": out["reason"],
+                    "worker_token_revoked": out["worker_token_revoked"],
+                    "process_killed": out["process_killed"],
+                    "process_exited": out["process_exited"],
+                    "scratch_handoff_path": out["handoff_path"],
+                },
+                status="completed",
+                idempotency_key=f"{REQUEUE_TERMINATE_ACTION}:{tid}:{_exec_key}",
+            ) or 0)
+            if out["event_seq"] < 0:
+                out["event_seq"] = abs(out["event_seq"])
+        except Exception as e:  # noqa: BLE001 - 审计失败不阻断重派
+            log.warning(f"takeover: requeue terminate broadcast failed task={tid}: {e}")
+    return out
+
+
+def terminate_for_requeue_safe(task_id: str, *, reason: str = REQUEUE_TERMINATE_DEFAULT_REASON,
+                               actor: str = "system/requeue", revoke_worker: bool = True,
+                               expected_started_at: str | None = None) -> dict:
+    """``terminate_for_requeue`` 的单一安全入口：吞掉异常并留日志，供 4 条重派路径复用。"""
+    try:
+        return terminate_for_requeue(
+            task_id, reason=reason, actor=actor, revoke_worker=revoke_worker,
+            expected_started_at=expected_started_at)
+    except Exception as e:  # noqa: BLE001 - 终止失败不阻断调用方重派主路径
+        log.warning(f"takeover: terminate_for_requeue_safe failed task={task_id}: {e}")
+        return {"task_id": str(task_id or ""), "terminated": False, "skipped": "error",
+                "error": str(e)}
+
+
 def abort_takeover(*, session_id: str, user: dict, reason: str = "", redispatch: bool = True) -> dict:
     """放弃接管：会话 aborted + 吊销 token；节点默认**交还流水线重新派发**。
 

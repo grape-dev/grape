@@ -159,6 +159,11 @@ from src.kernel.chat_queue_metrics import install as _install_chat_queue_metrics
 # （同 #4219 的教训）。install 前 record 是 no-op，worker 包不带 prometheus_client 也能 import。
 from src.kernel.beta_apply_metrics import install as _install_beta_apply_metrics
 from src.kernel.runs_dedupe_metrics import install as _install_runs_dedupe_metrics
+# Issue #6090：codearts per-task 数据目录覆盖计数（grape_codearts_data_dir_overridden_total）。
+# #5370 的计数此前由 codearts 业务模块顶层自建并直接向本域取 registry——worker 包不带
+# prometheus_client 时每次启动刷一条 "counter unavailable" WARNING。收集器下沉 kernel
+# （kernel 不依赖 domains），在这里注册进本模块 registry，主控 /metrics 口径不变。
+from src.kernel.codearts_metrics import install as _install_codearts_metrics
 
 _install_gsb_metrics(registry)
 _install_org_metrics(registry)
@@ -247,6 +252,9 @@ _install_node_disk(registry)
 from src.kernel.claim_disk_metrics import install as _install_claim_disk_metrics
 
 _install_claim_disk_metrics(registry)
+
+# Issue #6090：codearts data-dir-overridden 计数器（未安装前 record 是 no-op）。
+_install_codearts_metrics(registry)
 
 HTTP_IN_FLIGHT = Gauge(
     "grape_http_in_flight_requests",

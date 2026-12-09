@@ -502,7 +502,11 @@
     </template>
 
     <!-- ═══ 全屏任务详情（看板/深链进入） ═══ -->
-    <div v-if="detailView" class="isk-detailpage">
+    <div
+      v-if="detailView"
+      class="isk-detailpage"
+      :class="{ 'isk-detailpage--grid': !detailView.is_pr_event }"
+    >
       <!-- PR 详情 -->
       <template v-if="detailView.is_pr_event">
         <div class="isk-dp-head">
@@ -626,7 +630,7 @@
             ⇄ {{ t2('cross_pipeline.handoff_btn') }}
           </button>
         </div>
-        <div v-html="detailCardHtml"></div>
+        <div class="isk-detail-card" v-html="detailCardHtml"></div>
         <div v-if="dispatchLoading" class="isk-card isk-dispatch-card">
           <div class="isk-card-tt">{{ t('dispatch.title') }}</div>
           <div class="isk-muted">{{ t('loading') }}</div>
@@ -700,8 +704,12 @@
             </div>
           </div>
         </div>
-        <div v-html="reviewBannerHtml"></div>
-        <div @click="onPipelineClick($event)" v-html="agentStatusCardHtml"></div>
+        <div class="isk-vhtml-review" v-html="reviewBannerHtml"></div>
+        <div
+          class="isk-vhtml-agent"
+          @click="onPipelineClick($event)"
+          v-html="agentStatusCardHtml"
+        ></div>
         <div class="isk-attach-card">
           <div class="isk-card-tt">{{ td('attachments') }}</div>
           <div class="isk-attach-list">
@@ -824,9 +832,12 @@
                 <span class="isk-fld-hint">{{ t('create.scene_hint') }}</span>
                 <select v-model="modal.sceneId" @change="updateSceneWarn">
                   <option value="">{{ t('create.scene_vod_auto') }}</option>
-                  <option v-for="s in modal.scenes" :key="s.id" :value="s.id">{{ s.label }}</option>
+                  <option v-for="s in modal.scenes" :key="s.id" :value="s.id" :disabled="s.ready === false" :title="s.hint || undefined">{{ s.label }}</option>
                 </select>
               </label>
+              <div v-if="selectedSceneHint" class="isk-fld-hint isk-scene-not-ready-hint">
+                {{ selectedSceneHint }}
+              </div>
               <div v-if="modal.sceneWarn" class="isk-scene-warn">
                 ⚠️ {{ modal.sceneWarn.reason }}
                 <a @click="goSceneRebind">去换绑 →</a>
@@ -1030,6 +1041,8 @@ const TASK_DEFAULTS = {
   operation_failed: '操作失败：{msg}',
   // Issue #4237（架构 I-1）：t() 的兜底只查本表，键必须落在 TASK_DEFAULTS 才生效
   'dispatch.personal_hint': '个人空间无组织派发',
+  // Issue #5486：场景未就绪提示已移 locales/{zh,en}/tasks.json（create.scene_not_ready_*），
+  // zh 兜底串随之删除（chinese_literal_ratchet 只减不增）。
 }
 const ISSUE_DEFAULTS = {
   detail_title: '需求详情',
@@ -3000,6 +3013,13 @@ const modal = reactive({
   crossTargets: [],
   crossHint: false,
 })
+// Issue #5486：选中未就绪场景时在下方常驻展示替代路径提示（option 的 title 仅悬停可见）
+const selectedSceneHint = computed(function () {
+  const s = modal.scenes.find(function (x) {
+    return x.id === modal.sceneId
+  })
+  return (s && s.hint) || ''
+})
 const createAttachments = ref([])
 function currentUsername() {
   try {
@@ -3122,9 +3142,16 @@ function loadScenes(repoName, withOfflineWarn) {
     .get('/scenes/with-pipeline?repo=' + encodeURIComponent(repoName))
     .then(function (d) {
       modal.scenes = (d.scenes || []).map(function (s) {
+        // Issue #5486：组织场景技能未就绪时置灰不可选，并标注替代路径。
+        const notReady = s.ready === false
         return {
           id: s.id,
-          label: (s.display_name || s.name || s.id) + (s.scope === 'repo' ? ' ' + td('repo_scope_tag') : ''),
+          ready: !notReady,
+          label:
+            (s.display_name || s.name || s.id) +
+            (s.scope === 'repo' ? ' ' + td('repo_scope_tag') : '') +
+            (notReady ? ' ' + t('create.scene_not_ready_suffix') : ''),
+          hint: notReady ? t('create.scene_not_ready_hint') : '',
         }
       })
       updateSceneWarn()
@@ -3154,6 +3181,9 @@ function buildSceneWarn(sceneId, d) {
       return e.reason
     })
     .map(function (e) {
+      // Issue #5208：后端 reason 已含实际值/阈值/差距（与派发错误体同口径），
+      // 无 reason 时回退结构化 reason_code 词条。
+      if (e.reason) return e.name + ': ' + e.reason
       const code = e.health_reason
       return e.name + ': ' + (code ? td('engine_reason_' + code) : '')
     })
@@ -3897,6 +3927,15 @@ onMounted(function () {
   ) {
     G.window._pendingIssueNumber = String(props.initialParam)
     G.window._deeplinkIssueNumber = String(props.initialParam)
+    // 深链直达需求详情：两处视图前提（Issue #341 补齐）——
+    // ① viewMode=repo_all：默认 mine 只看用户级活跃卡，种子/他人需求的卡片
+    //   不在列表里，pending 匹配会 miss；
+    // ② taskView=list：pending 匹配段在 loadTasks 的 .then 里，而 board 模式
+    //   loadBoardAll() 直接 return（列分页），.then 根本不执行——看板下深链
+    //   永远打不开详情。列表模式（serverPagedView）才走匹配段 + API 兜底。
+    viewMode.value = 'repo_all'
+    taskView.value = 'list'
+    try { localStorage.setItem(VIEW_MODE_KEY, 'repo_all') } catch (e) { /* 存储失败不阻断 */ }
   } else {
     G.window._deeplinkIssueNumber = null
   }
@@ -4848,10 +4887,45 @@ onBeforeUnmount(function () {
 /* 全屏详情页 */
 .isk-detailpage {
   padding: 0;
+  width: 100%;
   max-width: 720px;
   margin: 0 auto;
   flex: 1;
   overflow-y: auto;
+}
+/*
+ * Issue #5393：宽屏内容区自适应 + 纵向高度压缩。
+ * A 档（必做）：默认仍为 720px，≥1600px 放宽到 min(1200px, 92%)。
+ *   `width:100%` 必需——容器 `.isk` 是 flex column，`margin:0 auto` 会让
+ *   本元素退化为 fit-content 宽度，仅靠 max-width 无法真正撑开到 1200px。
+ * B 档：A 档无法压缩纵向高度（.isk-row 单行不换行，加宽不降高），故 ≥1281px
+ *   以 1080px 为基准启用两列栅格；1281 而非 1280 保证「≤1280 与当前完全一致
+ *   （720px）」。派发/验收、节点/附件、详情字段/流水线两两并排以真正压缩纵向
+ *   高度；并在栅格内放宽 `.isk-row b` 占比，补偿半宽列造成的省略率回升。
+ *   PR 详情分支不带 isk-detailpage--grid，栅格不生效（只受宽度档影响）。
+ */
+@media (min-width: 1281px) {
+  .isk-detailpage {
+    max-width: min(1080px, 92%);
+  }
+  .isk-detailpage--grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    column-gap: 12px;
+    align-items: start;
+  }
+  .isk-detailpage--grid > .isk-dp-head,
+  .isk-detailpage--grid > .isk-dp-actions {
+    grid-column: 1 / -1;
+  }
+  .isk-detailpage--grid :deep(.isk-row b) {
+    max-width: 74%;
+  }
+}
+@media (min-width: 1600px) {
+  .isk-detailpage {
+    max-width: min(1200px, 92%);
+  }
 }
 /* 任务派发详情 */
 .isk-dispatch-card {

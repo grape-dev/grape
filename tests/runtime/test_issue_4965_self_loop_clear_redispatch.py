@@ -53,6 +53,9 @@ def env(monkeypatch):
     monkeypatch.setattr(ev, "_rt_db", conn)
     monkeypatch.setattr("src.kernel.session_manager.db_lock", _Lock())
     monkeypatch.setattr("src.api.deps.check_repo_access", lambda user, repo_key: None)
+    # 操作者判据固定为不可用，使留痕成为唯一判定源，用例不依赖实库 bot 名单
+    # 与配置级别解析。
+    monkeypatch.setattr(ev, "_self_loop_actor_verdict", lambda evt, actor: None)
     yield conn
     conn.close()
 
@@ -198,6 +201,24 @@ def test_unblocked_event_not_blocked(env, monkeypatch):
     # 无 event_skipped 留痕、payload 为空 → 未拦截；普通重派不命中自循环守卫
     info = ev._self_loop_block_info(_evt())
     assert info.get("blocked") is False
+
+
+def test_human_comment_not_blocked_by_other_actors_skipped_rows(env, monkeypatch):
+    """同 Issue 同类型的留痕只属别人（bot 回声）时，人类评论的重派必须放行。"""
+    _seed_skipped(env, reason="self_loop")
+    _as_manager(monkeypatch, allowed=True)
+    monkeypatch.setattr(ev, "_self_loop_actor_verdict", lambda evt, actor: "")
+    info = ev._self_loop_block_info(_evt(actor="realuser"))
+    assert info.get("blocked") is False
+    assert info.get("source") == ""
+
+
+def test_actor_verdict_path_a_uses_bot_usernames(monkeypatch):
+    """路径 A 判据与首派同源：操作者在全局 bot 名单里才命中。"""
+    monkeypatch.setattr(mgmt_public, "get_all_bot_usernames", lambda: ["grapedev-bot"])
+    monkeypatch.setattr(ev, "_self_loop_path_b_verdict", lambda evt, actor: False)
+    assert ev._self_loop_actor_verdict(_evt(), "grapedev-bot") == "self_loop"
+    assert ev._self_loop_actor_verdict(_evt(), "realuser") == ""
 
 
 @pytest.mark.parametrize("evt_type,content_type", [

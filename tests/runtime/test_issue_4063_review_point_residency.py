@@ -89,6 +89,10 @@ def _seed(status="processing", stage="qa", owner_agent="qa", num=NUM):
             "INSERT INTO issue (user_id, assignee, repo_key, issue_number, title, task_description, status) "
             "VALUES (?,?,?,?,?,?,?)",
             (1, "realuser", RK, num, "审核点驻留需求", "desc", status))
+        # Issue #5413：detail 入口新增未托管前置校验，用例仓先登记为已托管。
+        c.execute("INSERT OR REPLACE INTO managed_repos "
+                  "(repo_key, repo_owner, repo_name, full_name) VALUES (?,?,?,?)",
+                  (RK, "test", "i4063", "test/i4063"))
         db.commit()
     if stage:
         from src.api.session_store import set_issue_stage

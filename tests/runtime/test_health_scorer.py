@@ -1142,3 +1142,78 @@ class TestIssue498PersistColumns:
         assert read["health_score"] == 60
         assert read["failed_tasks_effective"] == 0  # 缺省兜底
         assert read["last_failure_at"] == ""
+
+
+class TestIssue5222StallStats:
+    """Issue #5222（CS8-02 回归）：`_stall_stats` 观测字段三态——
+    requeue 计数 / finalized 计数 / 异常 fail-open 全 0。
+
+    errors 载体与生产 scheduler 写入口径一致：JSON 列表、条目含
+    `error_code` 键（scheduler.py:4227 NO_PROGRESS_REQUEUE / :4190
+    NO_PROGRESS_FAILED / :4173 NO_PROGRESS_EXHAUSTED 同构）。
+    """
+
+    RID = 522299
+    TIDS = ["t_stall_requeue", "t_stall_failed", "t_stall_other", "t_stall_garbage"]
+
+    def _cleanup(self):
+        with db_lock:
+            c = db.cursor()
+            for tid in self.TIDS:
+                c.execute("DELETE FROM agent_tasks WHERE id=?", (tid,))
+            c.execute("DELETE FROM runtime_health_scores WHERE runtime_id=?", (self.RID,))
+            c.execute("DELETE FROM agent_runtimes WHERE id=?", (self.RID,))
+            db.commit()
+
+    def _insert_task(self, tid, errors_raw):
+        _now_lit = datetime.now(timezone.utc).isoformat()
+        with db_lock:
+            db.cursor().execute(
+                "INSERT INTO agent_tasks (id, agent_session_id, runtime_id, attempts, status, created_at, prompt, errors) "
+                "VALUES (?,?,?,?,?,?,?,?)",
+                (tid, tid, self.RID, 0, "failed", _now_lit, "", errors_raw))
+            db.commit()
+
+    def setup_method(self):
+        self._cleanup()
+        with db_lock:
+            db.cursor().execute(
+                "INSERT INTO agent_runtimes (id, name, busy_slots, max_concurrent) VALUES (?,?,?,?)",
+                (self.RID, "stall-stats", 0, 4))
+            db.commit()
+
+    def teardown_method(self):
+        self._cleanup()
+
+    def test_stall_stats_counts_requeue_and_finalized(self):
+        self._insert_task("t_stall_requeue", json.dumps(
+            [{"error_code": "NO_PROGRESS_REQUEUE", "reason": "no_activity"}]))
+        self._insert_task("t_stall_failed", json.dumps(
+            [{"error_code": "NO_PROGRESS_FAILED"}]))
+        self._insert_task("t_stall_other", json.dumps(
+            [{"error_code": "MODEL_CONFIG_ALERT"}]))
+        out = health_scorer._stall_stats(self.RID)
+        assert out["stall_requeues_recent"] == 1
+        assert out["stall_finalized_recent"] == 1  # FAILED 命中、OTHER 不计、非 NO_PROGRESS 行不进窗口
+
+    def test_stall_stats_exhausted_counts_as_finalized(self):
+        self._insert_task("t_stall_failed", json.dumps(
+            [{"error_code": "NO_PROGRESS_EXHAUSTED"}]))
+        out = health_scorer._stall_stats(self.RID)
+        assert out["stall_finalized_recent"] == 1
+        assert out["stall_requeues_recent"] == 0
+
+    def test_stall_stats_garbage_errors_fail_open_to_zero(self):
+        self._insert_task("t_stall_garbage", "not-json[[")
+        out = health_scorer._stall_stats(self.RID)
+        assert out == {"stall_requeues_recent": 0, "stall_finalized_recent": 0}
+
+    def test_stall_stats_no_rows_returns_zeroes(self):
+        out = health_scorer._stall_stats(self.RID)
+        assert out == {"stall_requeues_recent": 0, "stall_finalized_recent": 0}
+
+    def test_stall_stats_db_error_fails_open(self):
+        """读库异常 → fail-open 全 0，不抛（健康分主链路不得被观测字段阻断）。"""
+        with patch.object(health_scorer, "_db", side_effect=RuntimeError("db gone")):
+            out = health_scorer._stall_stats(self.RID)
+        assert out == {"stall_requeues_recent": 0, "stall_finalized_recent": 0}

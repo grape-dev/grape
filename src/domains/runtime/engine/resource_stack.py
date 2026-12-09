@@ -10,6 +10,7 @@ import logging
 import os
 import shutil
 import signal
+import time
 
 log = logging.getLogger("devops-bot")
 
@@ -77,23 +78,149 @@ def _read_exit_code(path: str):
         return None
 
 
+def exit_code_ready(exit_code_path: str) -> bool:
+    """exit.code 是否已可解析（后台化进程完成的可靠哨兵）。"""
+    return bool(exit_code_path) and _read_exit_code(exit_code_path) is not None
+
+
+def wait_for_exit_code(exit_code_path: str, timeout: float = 0.0,
+                       poll_interval: float = 0.1) -> bool:
+    """Issue #5300：阻塞等待 exit.code 落盘可读，避免读到空输出/半截输出。
+
+    后台化命令的 `stdout.log` / `stderr.log` / `exit.code` 由子进程结束后写入；
+    完成前读取只能拿到空文件。这里以 `exit.code` 可解析作为完成哨兵轮询等待，
+    超时返回 False（不抛异常，调用方降级为「结果未知」）。
+    """
+    if not exit_code_path:
+        return False
+    if _read_exit_code(exit_code_path) is not None:
+        return True
+    try:
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        interval = max(0.01, float(poll_interval or 0.1))
+    except (TypeError, ValueError):
+        return False
+    while time.monotonic() < deadline:
+        time.sleep(interval)
+        if _read_exit_code(exit_code_path) is not None:
+            return True
+    return _read_exit_code(exit_code_path) is not None
+
+
+# Issue #5300：exit.code 落盘后输出文件仍可能被后续 flush 追加（openagent-go
+# 不保证 exit.code 一定最后写）。回读前要求 stdout/stderr 大小连续稳定
+# `_OUTPUT_SETTLE_SECONDS` 才认定写入完成，规避「exit.code 先写、输出后写」
+# 导致的原缺陷复现。注意：exit.code 已就绪但输出仍为空时，空文件的大小稳定
+# 不能作为完成证据（可能是 flush 延迟），须继续等到出现内容或预算耗尽。
+_OUTPUT_SETTLE_SECONDS = 0.3
+_OUTPUT_SETTLE_TIMEOUT = 2.0
+
+
+def _output_size(stdout_path: str, stderr_path: str) -> int:
+    total = 0
+    for path in (stdout_path, stderr_path):
+        if not path:
+            continue
+        try:
+            total += os.path.getsize(path)
+        except OSError as e:
+            log.debug(f"resource_stack: output size probe skipped {path}: {e}")
+    return total
+
+
+def wait_for_output_settle(stdout_path: str = "", stderr_path: str = "",
+                           settle_seconds: float = _OUTPUT_SETTLE_SECONDS,
+                           timeout: float = _OUTPUT_SETTLE_TIMEOUT,
+                           poll_interval: float = 0.1,
+                           exit_code_path: str = "") -> bool:
+    """Issue #5300：等 stdout/stderr 写入稳定，确认后台进程输出写完。
+
+    `exit.code` 只是「进程退出」哨兵，不保证 stdout/stderr 已 flush（写入顺序
+    由 openagent-go 决定）。这里以文件大小在 `settle_seconds` 内不再变化作为
+    settle 判定，最多等 `timeout`。
+
+    J4：当 `exit_code_path` 已就绪、但输出仍为空（大小恒 0）时，空文件稳定
+    可能是「先写 exit.code、后 flush 输出」的 lag 假象（见 Issue #5300 原缺陷），
+    不能据此提前收尾——继续轮询直到出现非空内容或预算耗尽，确保 lag > settle
+    窗口时也能读到迟到的输出。始终返回 True（超时降级为按当前内容回读），
+    不阻断命令结果。
+    """
+    if not stdout_path and not stderr_path:
+        return True
+    try:
+        settle = max(0.0, float(settle_seconds))
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        interval = max(0.01, float(poll_interval or 0.1))
+    except (TypeError, ValueError):
+        return True
+    pending_exit = bool(exit_code_path) and exit_code_ready(exit_code_path)
+    last_size = _output_size(stdout_path, stderr_path)
+    stable_since = time.monotonic()
+    while time.monotonic() < deadline:
+        time.sleep(interval)
+        cur_size = _output_size(stdout_path, stderr_path)
+        now = time.monotonic()
+        if cur_size != last_size:
+            last_size = cur_size
+            stable_since = now
+            continue
+        if pending_exit and cur_size == 0:
+            # exit.code 已落盘但输出仍为空：可能是 flush 延迟，空文件稳定不算完成。
+            continue
+        if now - stable_since >= settle:
+            return True
+    return True
+
+
 def read_process_output(stdout_path: str = "", stderr_path: str = "",
                         exit_code_path: str = "",
-                        lines: int = DEFAULT_OUTPUT_TAIL_LINES) -> dict:
+                        lines: int = DEFAULT_OUTPUT_TAIL_LINES,
+                        wait: bool = False, wait_timeout: float = 0.0,
+                        poll_interval: float = 0.1) -> dict:
     """Issue #5054：长命令落盘结果的结构化回读。
 
-    返回 `{exit_code, stdout_tail, stderr_tail, log_path}`：
+    返回 `{exit_code, stdout_tail, stderr_tail, log_path, completed}`：
     - `exit_code`：exit.code 文件解析值（int），进程仍在运行/不可读时为 None；
     - `stdout_tail`/`stderr_tail`：尾部 N 行（默认 20）；
-    - `log_path`：stdout.log 路径（无 stdout 路径时回退 stderr.log）。
-    任何字段读取失败都降级为空值，不阻断命令结果。
+    - `log_path`：stdout.log 路径（无 stdout 路径时回退 stderr.log）；
+    - `completed`：exit.code 是否已可读（Issue #5300 完成哨兵）。
+
+    Issue #5300：`wait=True` 时先等 exit.code 落盘，再等 stdout/stderr settle，
+    然后才回读。等待总预算以 `wait_timeout` 为上限：settle 复用 exit.code 等待
+    后的剩余预算（不再额外叠加一个 `_OUTPUT_SETTLE_TIMEOUT`，避免总耗时接近
+    2× 上限）。exit.code 未就绪（等待超时）时不追加 settle，直接按当前内容
+    回读并标记 `completed=False`。`completed` 与 `exit_code` 同源计算，不会
+    出现「completed=False 但 exit_code 非 None」的竞态。任何字段读取失败都
+    降级为空值，不阻断命令结果。
     """
-    return {
-        "exit_code": _read_exit_code(exit_code_path),
+    exit_code = _read_exit_code(exit_code_path)
+    if wait and wait_timeout:
+        try:
+            budget = max(float(wait_timeout), 0.0)
+        except (TypeError, ValueError):
+            budget = 0.0
+        budget_start = time.monotonic()
+        if exit_code is None:
+            wait_for_exit_code(exit_code_path, budget, poll_interval)
+            exit_code = _read_exit_code(exit_code_path)
+        if exit_code is not None:
+            # exit.code 先于 flush 落盘时，等输出文件稳定后再回读；settle 复用
+            # 同一份等待预算的剩余部分。
+            remaining = max(0.0, budget - (time.monotonic() - budget_start))
+            settle_timeout = min(_OUTPUT_SETTLE_TIMEOUT, remaining)
+            wait_for_output_settle(stdout_path, stderr_path,
+                                   timeout=settle_timeout,
+                                   poll_interval=poll_interval,
+                                   exit_code_path=exit_code_path)
+            exit_code = _read_exit_code(exit_code_path)
+    result = {
+        "exit_code": exit_code,
         "stdout_tail": tail_lines(stdout_path, lines),
         "stderr_tail": tail_lines(stderr_path, lines),
         "log_path": stdout_path or stderr_path,
+        "completed": exit_code is not None,
     }
+    return result
 
 
 class TaskResourceStack:
@@ -166,9 +293,17 @@ class TaskResourceStack:
 
     def read_process_output(self, stdout_path: str = "", stderr_path: str = "",
                             exit_code_path: str = "",
-                            lines: int = DEFAULT_OUTPUT_TAIL_LINES) -> dict:
-        """Issue #5054：回读长命令输出尾部与退出码（进程执行结果结构化字段）。"""
-        return read_process_output(stdout_path, stderr_path, exit_code_path, lines)
+                            lines: int = DEFAULT_OUTPUT_TAIL_LINES,
+                            wait: bool = False, wait_timeout: float = 0.0,
+                            poll_interval: float = 0.1) -> dict:
+        """Issue #5054/#5300：回读长命令输出尾部与退出码（进程执行结果结构化字段）。
+
+        Issue #5300：`wait=True` 时先等 exit.code 落盘再回读，避免空输出。
+        """
+        return read_process_output(
+            stdout_path, stderr_path, exit_code_path, lines,
+            wait=wait, wait_timeout=wait_timeout, poll_interval=poll_interval,
+        )
 
     def dispose(self, kill_procs: bool = True, keep_overlays: bool = False):
         """Release all tracked resources. Idempotent.

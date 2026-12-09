@@ -620,3 +620,100 @@ class TestDivergedSelfHeal:
         snap = repogit.workspace_metrics()
         snap["reuse_branch_aligned"] = 99
         assert repogit.workspace_metrics()["reuse_branch_aligned"] == 0
+
+
+class TestEmptyRepoSeed:
+    """空仓可运行：全新仓库（远端 0 分支）不应被 empty_repo 阻断。
+
+    回归背景：远端无任何分支时 `git worktree add ... origin/<baseline>` 必然
+    `fatal: invalid reference`，任务落 empty_repo/exit=-1。修复后应本地播种空根
+    提交让工作区可建（纯本地，不写远端）。
+    """
+
+    def _empty_remote(self, tmp_path):
+        bare = tmp_path / "empty-remote.git"
+        subprocess.run(["git", "init", "--bare", "-q", str(bare)], check=True)
+        return bare
+
+    def test_seed_helper_creates_origin_ref_and_worktree(self, tmp_path):
+        bare = self._empty_remote(tmp_path)
+        base = tmp_path / "base.git"
+        subprocess.run(["git", "init", "--bare", "-q", str(base)], check=True)
+        subprocess.run(["git", "-C", str(base), "remote", "add", "origin", str(bare)], check=True)
+        # 空仓 fetch 成功、0 refs
+        subprocess.run(["git", "-C", str(base), "fetch", "--prune", "origin",
+                        "+refs/heads/*:refs/remotes/origin/*"], check=True)
+        assert repogit._has_any_origin_ref(str(base)) is False
+
+        seeded = repogit._seed_empty_repo_base(str(base), "main", repo_key="gitcode:empty/repo")
+        assert seeded == "main"
+        assert repogit._has_any_origin_ref(str(base)) is True
+        # origin/main 是合法 commit
+        chk = subprocess.run(["git", "-C", str(base), "rev-parse", "--verify",
+                              "refs/remotes/origin/main"], capture_output=True, text=True)
+        assert chk.returncode == 0 and chk.stdout.strip()
+        # 现在能建 worktree（修复前这里 fatal: invalid reference）
+        wt = tmp_path / "wt"
+        add = subprocess.run(["git", "-C", str(base), "worktree", "add", str(wt),
+                              "-b", "feat/issue-1", "origin/main"],
+                             capture_output=True, text=True)
+        assert add.returncode == 0, add.stderr
+        assert (wt / ".git").exists()
+
+    def test_seed_is_idempotent_and_skips_non_empty(self, tmp_path):
+        bare = self._empty_remote(tmp_path)
+        base = tmp_path / "base.git"
+        subprocess.run(["git", "init", "--bare", "-q", str(base)], check=True)
+        subprocess.run(["git", "-C", str(base), "remote", "add", "origin", str(bare)], check=True)
+        subprocess.run(["git", "-C", str(base), "fetch", "--prune", "origin",
+                        "+refs/heads/*:refs/remotes/origin/*"], check=True)
+        assert repogit._seed_empty_repo_base(str(base), "main") == "main"
+        first = subprocess.run(["git", "-C", str(base), "rev-parse",
+                                "refs/remotes/origin/main"],
+                               capture_output=True, text=True).stdout.strip()
+        # 种子落库后仓库已非空：再次调用直接跳过（返回 None），且不重造 commit。
+        assert repogit._seed_empty_repo_base(str(base), "main") is None
+        second = subprocess.run(["git", "-C", str(base), "rev-parse",
+                                 "refs/remotes/origin/main"],
+                                capture_output=True, text=True).stdout.strip()
+        assert first == second
+
+    def test_ensure_repo_base_lets_empty_repo_build_worktree(self, tmp_path, monkeypatch):
+        """集成：空仓经 ensure_repo_base + ensure_issue_worktree 能建出工作区（不再 None）。"""
+        bare = self._empty_remote(tmp_path)
+        monkeypatch.setattr(repogit, "clone_url_for", lambda repo_key: str(bare))
+        monkeypatch.setattr("src.kernel.config.WORKSPACE_DIR", str(tmp_path / "ws2"))
+        repo = "gitcode:empty/repo"
+        base = repogit.ensure_repo_base(repo, token="", issue_num="1", agent_type="coding")
+        assert base and os.path.isdir(base), "空仓也应成功初始化 bare 基线"
+        wt = repogit.ensure_issue_worktree(repo, "coding", "1", token="")
+        assert wt and os.path.isdir(wt), "空仓应能建出 Issue 工作区，而不是被 empty_repo 阻断"
+        assert os.path.exists(os.path.join(wt, ".git"))
+
+    def test_seed_normalizes_local_sentinel_branch(self, tmp_path):
+        bare = self._empty_remote(tmp_path)
+        base = tmp_path / "base.git"
+        subprocess.run(["git", "init", "--bare", "-q", str(base)], check=True)
+        subprocess.run(["git", "-C", str(base), "remote", "add", "origin", str(bare)], check=True)
+        subprocess.run(["git", "-C", str(base), "fetch", "--prune", "origin",
+                        "+refs/heads/*:refs/remotes/origin/*"], check=True)
+        seeded = repogit._seed_empty_repo_base(str(base), "local-dev-a")
+        assert seeded == "main", seeded
+        head = subprocess.run(["git", "-C", str(base), "symbolic-ref", "--short",
+                               "refs/remotes/origin/HEAD"],
+                              capture_output=True, text=True)
+        assert "local-" not in (head.stdout or ""), head.stdout
+        resolved = repogit._default_base_branch(str(base), token="")
+        assert not repogit.is_local_baseline_sentinel(resolved), resolved
+
+    def test_seed_skips_when_probe_fails(self, tmp_path, monkeypatch):
+        bare = self._empty_remote(tmp_path)
+        base = tmp_path / "base.git"
+        subprocess.run(["git", "init", "--bare", "-q", str(base)], check=True)
+        subprocess.run(["git", "-C", str(base), "remote", "add", "origin", str(bare)], check=True)
+        subprocess.run(["git", "-C", str(base), "fetch", "--prune", "origin",
+                        "+refs/heads/*:refs/remotes/origin/*"], check=True)
+        # 探测失败（None）必须 fail-closed，不播种、不造 ref
+        monkeypatch.setattr(repogit, "_probe_origin_refs", lambda base, token="": None)
+        assert repogit._seed_empty_repo_base(str(base), "main") is None
+        assert repogit._has_any_origin_ref(str(base)) is False

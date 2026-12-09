@@ -77,6 +77,7 @@ def test_lock_wait_timeout_returns_503_with_retry_after(env_timeout):
     assert resp.headers.get("Retry-After") == "3"
     assert body["code"] == 503
     assert body["reason"] == "db_lock_acquire_timeout"
+    assert body["retryable"] is True
     assert body["retry_after_s"] == 3
     assert body["request_id"], "响应必须带 request_id，便于与日志/trace 对账"
 
@@ -100,11 +101,12 @@ def test_generic_error_still_maps_to_500(env_timeout):
 def test_retry_after_default_is_used_when_env_unset(monkeypatch):
     monkeypatch.delenv(RETRY_AFTER_ENV, raising=False)
     from src.api.exception_handlers import _retry_after_s
-    assert _retry_after_s() == 2
-    monkeypatch.setenv(RETRY_AFTER_ENV, "0")  # 下限夹到 1
+    # Issue #5439：默认回退间隔提升到 30s，落在建议的 30–60s 窗口
+    assert 30 <= _retry_after_s() <= 60
+    monkeypatch.setenv(RETRY_AFTER_ENV, "0")  # 下限夹到 1（显式 env 覆盖仍生效）
     assert _retry_after_s() == 1
     monkeypatch.setenv(RETRY_AFTER_ENV, "not-a-number")
-    assert _retry_after_s() == 2
+    assert 30 <= _retry_after_s() <= 60
 
 
 def test_install_is_idempotent_and_keeps_single_handler_set():

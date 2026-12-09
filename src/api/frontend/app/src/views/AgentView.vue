@@ -2,9 +2,13 @@
   <div class="ag" :style="{ '--agent-hue': hueOf(name) }">
     <!-- Agent 头卡（Liquid Glass + agent-hue 染色） -->
     <div class="ag__head">
+      <button class="ag__back" @click="backToPipeline">← {{ t('agents.event.back_to_pipeline') }}</button>
       <div class="ag__icon">{{ meta.icon || '?' }}</div>
       <div class="ag__info">
         <h2>{{ typeDisplay }}</h2>
+        <div v-if="sourceIssue" class="ag__src">
+          {{ t('agents.event.from_context', { issue: sourceIssue, stage: typeDisplay }) }}
+        </div>
         <div class="ag__desc">{{ typeDesc }}</div>
       </div>
       <!-- 2026-11-19：头卡不再挂引擎 chip。它展示的是「该 agent 会话最近绑定的引擎」
@@ -78,7 +82,7 @@
             <tr
               v-for="ev in events"
               :key="ev.seq"
-              :class="{ 'hl-flash': isHighlighted(ev) }"
+              :class="{ 'hl-flash': isHighlighted(ev), 'is-current': isCurrent(ev) }"
               @click="rowClick(ev)"
             >
               <td class="seq">#{{ ev.seq || '?' }}</td>
@@ -137,6 +141,8 @@ import { ref, computed } from 'vue'
 import AGCard from '@/components/ui/AGCard.vue'
 import AGButton from '@/components/ui/AGButton.vue'
 import { loadEngineMeta } from '@/lib/engineMeta.js'
+// Issue #5415：阶段顺序与流水线/事件页共用同一常量（仅引用，不改既有高亮逻辑）
+import { STAGE_ORDER } from '@/lib/stage-meta.js'
 
 const G = globalThis
 
@@ -204,13 +210,17 @@ function restoreEventSearch() {
 function t(key, params) {
   return G.I18N.t(key, params)
 }
-const HUES = {
+const HUE_VARS = {
   vod: 'var(--pk)',
   issue: 'var(--r)',
   coding: 'var(--a)',
   qa: 'var(--pu)',
   sre: 'var(--or)',
 }
+const HUES = {}
+STAGE_ORDER.forEach(function (id) {
+  if (HUE_VARS[id]) HUES[id] = HUE_VARS[id]
+})
 function hueOf(n) {
   return HUES[n] || 'var(--a)'
 }
@@ -270,6 +280,12 @@ const rawTotal = computed(function () {
 const highlightId = computed(function () {
   return props.data.highlight_issue_id || ''
 })
+const highlightSeq = computed(function () {
+  return Number(props.data.highlight_seq) || 0
+})
+const sourceIssue = computed(function () {
+  return normIss(highlightId.value)
+})
 const totalPages = computed(function () {
   return Math.max(1, Math.ceil(evtTotal.value / pageSize.value))
 })
@@ -280,7 +296,11 @@ function fmtTime(s) {
 function normIss(s) {
   return String(s || '').replace(/^#/, '')
 }
+function isCurrent(ev) {
+  return highlightSeq.value > 0 && Number(ev.seq) === highlightSeq.value
+}
 function isHighlighted(ev) {
+  if (highlightSeq.value > 0) return isCurrent(ev)
   return highlightId.value && normIss(ev.issue_id) === normIss(highlightId.value)
 }
 function issueLabel(ev) {
@@ -303,6 +323,19 @@ function statusText(ev) {
   const key = 'common.status.' + ev.status
   const val = t(key)
   return val !== key ? val : ev.status
+}
+
+// Issue #5394：返回流水线并保留原选中流水线（用 issue 号 focus）；无来源时退回浏览器历史。
+function backToPipeline() {
+  if (sourceIssue.value && G.app && typeof G.app.nav === 'function') {
+    G.app.nav('pipe', sourceIssue.value)
+    return
+  }
+  try {
+    G.window.history.back()
+  } catch (e) {
+    if (G.app && typeof G.app.nav === 'function') G.app.nav('pipe')
+  }
 }
 
 function firstPage() {
@@ -391,10 +424,11 @@ import { onMounted } from 'vue'
 onMounted(function () {
   loadEngineMeta() // [P0b B6] 引擎徽标元数据（/api/engines/meta，descriptor 派生）
   // Issue #4919: 挂载时恢复上次搜索条件，并以同一条件重新拉取结果列表
-  if (restoreEventSearch()) reload()
-  if (highlightId.value) {
+  // Issue #5394：带 seq 深链时目标定位优先，避免恢复的搜索页码覆盖后端算出的目标页
+  if (!highlightSeq.value && restoreEventSearch()) reload()
+  if (highlightSeq.value || highlightId.value) {
     setTimeout(function () {
-      const el = document.querySelector('.hl-flash')
+      const el = document.querySelector('.is-current') || document.querySelector('.hl-flash')
       if (el) el.scrollIntoView({ behavior: 'smooth', block: 'center' })
     }, 120)
   }
@@ -420,6 +454,26 @@ onMounted(function () {
   align-items: center;
   gap: var(--s-3);
   margin-bottom: var(--s-4);
+}
+.ag__back {
+  flex-shrink: 0;
+  align-self: flex-start;
+  padding: 5px 10px;
+  border: 1px solid var(--glass-border);
+  border-radius: var(--r-control);
+  background: var(--c-bg);
+  color: var(--c-text-2);
+  font-size: var(--f-caption);
+  cursor: pointer;
+}
+.ag__back:hover {
+  color: var(--c-text);
+  border-color: var(--c-accent);
+}
+.ag__src {
+  font-size: var(--f-caption);
+  color: color-mix(in srgb, var(--agent-hue) 70%, var(--c-text));
+  margin-bottom: 2px;
 }
 .ag__icon {
   width: 44px;
@@ -595,6 +649,25 @@ onMounted(function () {
 }
 .ag__evt-table tbody tr:hover td {
   background: var(--c-bg);
+}
+/* Issue #5394：从流水线点进来的目标事件持久高亮（seq 精确匹配）。
+   左侧 3px 主题色竖条 + 淡背景 + 一次性呼吸动画，动画结束保留标记。 */
+.ag__evt-table tbody tr.hl-flash td,
+.ag__evt-table tbody tr.is-current td {
+  background: color-mix(in srgb, var(--agent-hue) 12%, transparent);
+  animation: agHlBreathe 1.2s ease-out 1;
+}
+.ag__evt-table tbody tr.hl-flash td:first-child,
+.ag__evt-table tbody tr.is-current td:first-child {
+  box-shadow: inset 3px 0 0 var(--agent-hue);
+}
+@keyframes agHlBreathe {
+  0% {
+    background: color-mix(in srgb, var(--agent-hue) 28%, transparent);
+  }
+  100% {
+    background: color-mix(in srgb, var(--agent-hue) 12%, transparent);
+  }
 }
 .ag__evt-table .seq {
   font-weight: 600;
