@@ -14,7 +14,8 @@ from fastapi import APIRouter, HTTPException, Depends, Request, Query
 from starlette.requests import ClientDisconnect
 from pydantic import BaseModel, field_validator, model_validator
 from src.api.deps import (require_no_session_token, require_no_session_token_or_admin,
-                           require_org_member, require_runtime_owner_or_admin)
+                           require_org_member, require_runtime_owner_or_admin,
+                           get_current_user_or_api_key)
 from src.api.auth_caps import is_worker_or_api_key
 from src.domains.runtime.engine.health import apply_runtime_state
 from src.kernel.config import log
@@ -1048,6 +1049,9 @@ class CompleteBody(BaseModel):
     work_dir: str = ""
     engine: str = ""
     run_token: str = ""  # Step 4：认领时刻 started_at，补报守卫
+    # Issue #5281：引擎 turn/stream 级 error 帧（一手失败证据），服务端据此写
+    # failure_info.message 并标记 error_source；旧 worker 不传则空列表，行为不变。
+    task_errors: list[str] = []
     # Issue #5370：worker 侧已核实「输出含拒绝写证据 ∧ 工作区无 git 改动/commit」。
     # 服务端据此按 fail-closed 改记 codearts_write_denied（旧 worker 不传 = False，行为不变）。
     write_denied: bool = False
@@ -3145,6 +3149,9 @@ def runtime_task_complete_v2(task_id: str, body: CompleteBodyV2,
     v1_body = CompleteBody(result_text=body.result_text, exit_code=body.exit_code,
                            session_id=body.session_id, work_dir=body.work_dir,
                            engine=body.engine, run_token=body.run_token,
+                           # Issue #5281：v2 必须同步透传一手错误帧，否则按 uid 上报
+                           # 的任务失败原因仍会退化成进度叙述。
+                           task_errors=body.task_errors,
                            write_denied=body.write_denied)
     return runtime_task_complete(task_id, v1_body, credential_id)
 
@@ -3367,7 +3374,10 @@ def runtime_task_complete(task_id: str, body: CompleteBody, credential_id: int =
               # Issue #5370：零产出判非成功的 worker 侧证据（complete_task 消费）
               "write_denied": bool(body.write_denied)}
     service.set_task_signal(task_id, "stream_ended")
-    service.finalize_by_stream_end(task_id, body.result_text or "", body.exit_code, usage=_usage)
+    # Issue #5281：worker 上报的 turn/stream 级 error 帧透传收口，作为 failure_info
+    # 的首选证据源（无帧时收口继续按进程退出信息兜底）。
+    service.finalize_by_stream_end(task_id, body.result_text or "", body.exit_code,
+                                   usage=_usage, task_errors=body.task_errors)
     resp = {"status": "completed"}
     # Issue #5456 Spec-Med：失败收尾（exit_code 非 0）返回可区分注入诊断。
     if body.exit_code:
@@ -5196,6 +5206,10 @@ class SandboxStatusBody(BaseModel):
     engine_type: str = ""
     provider_id: "int | str" = ""
     error: str = ""   # [沙箱迁移] state=setup_failed 时的失败原因（建箱/引擎初始化异常）
+    # Issue #5432：provider 显式生命周期事件（created/evicted/oom_killed/host_shutdown）；
+    # 缺省时由 state 推导（running/creating → created，evicted/oom_killed/host_shutdown 同名）。
+    event_type: str = ""
+    event_seq: "int | str" = ""   # 可选：调用方已知事件序号时直接对齐，否则按 task 反查
 
     @field_validator("issue_id", "provider_id", mode="before")
     @classmethod
@@ -5279,14 +5293,16 @@ def runtime_sandbox_status(task_id: str, body: SandboxStatusBody, cred: Credenti
     """
     _task_user_id = _check_task_access(task_id, cred)
     _now = datetime.now(timezone.utc).isoformat()
+    _created = False
     # 表 owner=runtime（configs/table_ownership.json）。本端点在 runtime 域进程内运行，
     # 写走进程主库即属主库，不做跨域写；读侧（列表/kill/计数）才需按域解析兜底历史落库。
     try:
-        with db_lock:
-            c = db.cursor()
-            if body.state == 'killed':
-                # 2026-12-07：killed 台账必须带 last_error——此前只改 state，
-                # egress_blocked 的真因（哪个 URL/什么码）落库即丢，事件只剩一个词。
+        if body.state == 'killed':
+            # 2026-12-07：killed 台账必须带 last_error——此前只改 state，
+            # egress_blocked 的真因（哪个 URL/什么码）落库即丢，事件只剩一个词。
+            # 事件采集放在锁外：与主线一致，写锁只圈台账写。
+            with db_lock:
+                c = db.cursor()
                 c.execute(
                     "UPDATE grape_t_cloud_sandboxes SET state='killed', last_refresh_at=?, "
                     "last_error=CASE WHEN ?!='' THEN ? ELSE last_error END "
@@ -5294,7 +5310,10 @@ def runtime_sandbox_status(task_id: str, body: SandboxStatusBody, cred: Credenti
                     (_now, body.error or "", (body.error or "")[:300], body.sandbox_id),
                 )
                 db.commit()
-                return {"status": "ok"}
+            _record_lifecycle_event_safely(task_id, body, _now, created=False)
+            return {"status": "ok"}
+        with db_lock:
+            c = db.cursor()
             c.execute(
                 "UPDATE grape_t_cloud_sandboxes SET state='stale' "
                 "WHERE task_id=? AND state IN ('running', 'creating') AND sandbox_id != ?",
@@ -5310,6 +5329,7 @@ def runtime_sandbox_status(task_id: str, body: SandboxStatusBody, cred: Credenti
                  body.state, _now, _now, body.agent_installed, task_id, _task_user_id or 0,
                  body.template_id, body.template_name, body.engine_type, body.error or ""),
             )
+            _created = c.rowcount == 1
             # 模板/引擎快照列不随 UPDATE 覆盖（建箱时固化；老上报无值时补写）
             c.execute(
                 "UPDATE grape_t_cloud_sandboxes SET provider=?, state=?, last_refresh_at=?, agent_installed=?, "
@@ -5326,7 +5346,82 @@ def runtime_sandbox_status(task_id: str, body: SandboxStatusBody, cred: Credenti
     except Exception as e:
         log.warning(f"sandbox-status write failed: {e}")
         return {"status": "error", "detail": str(e)}
+    # Issue #5432：平台侧生命周期事件采集（在台账写成功后落，失败不阻断上报）。
+    _record_lifecycle_event_safely(task_id, body, _now, created=_created)
     return {"status": "ok"}
+
+
+def _record_lifecycle_event_safely(task_id: str, body, now: str, *, created: bool = False):
+    """生命周期事件采集失败只留痕，不影响 sandbox-status 的状态上报结论。"""
+    try:
+        _record_sandbox_lifecycle_event(task_id, body, now, created=created)
+    except Exception as e:  # noqa: BLE001 - 事件采集失败不得影响状态上报
+        log.warning(f"sandbox-status lifecycle event record failed: {e}")
+
+
+def _record_sandbox_lifecycle_event(task_id: str, body, now: str, *, created: bool = False):
+    """把一次 sandbox-status 上报映射为平台侧生命周期事件（Issue #5432）。
+
+    - 显式 ``body.event_type`` 优先；
+    - 新建沙箱（INSERT 命中）或 state=creating/running → created；
+    - state=evicted/oom_killed/host_shutdown → 同名事件；
+    - 其余状态（killed/setup_failed/stale…）是主动操作或建箱失败，不是驱逐证据，不落事件。
+    """
+    from src.domains.runtime.agents.sandbox.lifecycle_events import (
+        lifecycle_event_exists, normalize_event_type, record_sandbox_lifecycle_event)
+    if not body.sandbox_id:
+        return
+    etype = normalize_event_type(body.event_type) if body.event_type else ""
+    if not etype:
+        state = str(body.state or "").strip().lower()
+        if state in ("evicted", "oom_killed", "oomkilled", "host_shutdown"):
+            etype = normalize_event_type(state)
+        elif created or state in ("creating", "running"):
+            etype = "created"
+    if not etype:
+        return
+    # 库级唯一约束的读侧前置：重复上报不再解析 event_seq/provider_uid，也不做脱敏。
+    if lifecycle_event_exists(sandbox_id=body.sandbox_id, event_type=etype):
+        return
+    _seq = body.event_seq
+    if _seq in (None, ""):
+        try:
+            # agent_tasks 归 runtime（见 configs/table_ownership.json），读走域连接
+            # 不直连进程库（三库拓扑下进程库未必是本域库，Issue #3527 口径）。
+            rows = _fetch_across_domains(
+                "SELECT event_seq FROM agent_tasks WHERE id=? LIMIT 1",
+                (task_id,), ("runtime",))
+            _seq = rows[0][0] if rows and rows[0][0] is not None else ""
+        except Exception as e:  # noqa: BLE001 - event_seq 只作对齐增强，缺失不阻断采集
+            log.warning(f"lifecycle event_seq lookup failed task_id={task_id}: {e}")
+            _seq = ""
+    _provider_uid = ""
+    _provider_id = getattr(body, "provider_id", "") or ""
+    if _provider_id:
+        try:
+            # provider 稳定键在 mgmt 域（provider_uid），经 owner public 取，不直读配置表。
+            from src.domains.mgmt import public as _mg_prov
+            _provider_uid = _mg_prov.sandbox_provider_uid(_provider_id)
+        except Exception as e:  # noqa: BLE001 - uid 解析失败不阻断事件采集
+            log.warning(
+                f"lifecycle provider_uid lookup failed sandbox_id={body.sandbox_id} "
+                f"provider_id={_provider_id}: {e}")
+            _provider_uid = ""
+    _detail = body.error or ""
+    try:
+        # F8：上报的 error 文本可能夹带 endpoint/凭据片段，入库前掩码（查询面可见）。
+        from src.domains.runtime.engine.payload_guard import redact as _redact_detail
+        _detail = _redact_detail(_detail)
+    except Exception as e:  # noqa: BLE001 - 脱敏失败即丢弃原文：宁可无 detail 不落未脱敏的 provider 文本
+        log.warning(
+            f"lifecycle event redact failed, detail dropped "
+            f"sandbox_id={body.sandbox_id}: {e}")
+        _detail = ""
+    record_sandbox_lifecycle_event(
+        sandbox_id=body.sandbox_id, event_type=etype,
+        provider_uid=_provider_uid,
+        task_id=task_id, event_seq=_seq, detail=_detail,
+        created_at=now)
 
 
 def _fetch_across_domains(sql: str, params=(), domains=("runtime",)) -> list:
@@ -5691,6 +5786,58 @@ def runtime_list_cloud_sandboxes(
         })
 
     return {"total": total, "page": page, "page_size": page_size, "sandboxes": sandboxes}
+
+
+@router.get("/sandbox-lifecycle-events", operation_id="runtime_sandbox_lifecycle_events",
+            summary="List sandbox lifecycle events",
+            description="Lists provider lifecycle events (created/evicted/oom_killed/"
+                        "host_shutdown) by sandbox_id or task_id, with sandbox_id→task_id reverse lookup.")
+def runtime_sandbox_lifecycle_events(
+    sandbox_id: str = "",
+    task_id: str = "",
+    event_type: str = "",
+    limit: int | None = None,
+    user: dict = Depends(get_current_user_or_api_key),
+):
+    """Issue #5432：沙箱平台侧生命周期事件查询面（AC2 反查通道）。
+
+    有 repo_key 归属的沙箱走 BOLA 校验，按 sandbox_id 查；无归属（如建箱即失败）
+    或无台账行时 task_id 必填且必须可读，并且事件按该 task_id 收敛——传入任意
+    可读 task_id 不能放大到别的任务在该沙箱下的事件。
+    """
+    from src.api.deps import check_repo_access
+    from src.domains.runtime.agents.sandbox.lifecycle_events import (
+        query_sandbox_lifecycle_events)
+
+    sandbox_id = (sandbox_id or "").strip()
+    task_id = (task_id or "").strip()
+    if not sandbox_id and not task_id:
+        raise HTTPException(status_code=400, detail={
+            "code": 400, "message": "sandbox_id or task_id is required"})
+    sandbox_owned = False
+    if sandbox_id:
+        rows = _fetch_across_domains(
+            "SELECT repo_key FROM grape_t_cloud_sandboxes WHERE sandbox_id=?",
+            (sandbox_id,), ("runtime",))
+        repo_key = rows[0][0] if rows and rows[0][0] else ""
+        if repo_key:
+            check_repo_access(user, repo_key)
+            sandbox_owned = True
+        elif not task_id:
+            raise HTTPException(status_code=404, detail={
+                "code": 404, "message": "sandbox not found"})
+    if task_id:
+        # 传了 task_id 就必须可读，且无归属沙箱的查询要按它收敛（见下）。
+        rows = _fetch_across_domains(
+            "SELECT repo_key FROM agent_tasks WHERE id=? LIMIT 1", (task_id,), ("runtime",))
+        if not rows or not rows[0][0]:
+            raise HTTPException(status_code=404, detail={
+                "code": 404, "message": "task not found"})
+        check_repo_access(user, rows[0][0])
+    events = query_sandbox_lifecycle_events(
+        sandbox_id=sandbox_id, task_id=("" if sandbox_owned else task_id),
+        event_type=event_type, limit=limit)
+    return {"total": len(events), "events": events}
 
 
 @router.delete("/cloud-sandboxes/{sandbox_id}", operation_id="runtime_cloud_sandbox_kill",

@@ -808,6 +808,18 @@ class CloudProviderBase:
         raise NotImplementedError(f"{self.provider_name} must implement _do_kill_sandbox or kill_sandbox")
 
 
+# 单引擎 --version 探测超时：箱内冷启动实测 12-15s，15s 会卡在边界上。
+_PROBE_VERSION_TIMEOUT = 30
+
+
+class ProbeEngineTimeout(RuntimeError):
+    """建箱层引擎探测因超时未完成（区别于「引擎未安装」）。
+
+    上报给编排层时必须算作探测失败——空结果会被写成 ok=true 负缓存，
+    下一轮直接跳过该模板，冷启动慢的引擎就永远探测不到。
+    """
+
+
 class E2BAdapterBase:
     """E2B 系云平台 Adapter 公共基类（cube/devbox 同族共用）。
 
@@ -855,7 +867,9 @@ class E2BAdapterBase:
         _MISS_MARKS = ("command not found", "not found", "no such file", "is not recognized")
         for engine in self._PROBE_WHITELIST:
             try:
-                ec, ver = sandbox.run_cmd(f"{engine} --version 2>&1 | head -1", timeout=15)
+                # 超时 15s → 30s：箱内冷启动实测 12-15s（懒装依赖 + ACP 初始化），
+                # 15s 正好卡在边界上，慢一拍的模板会被判成「无引擎」。
+                ec, ver = sandbox.run_cmd(f"{engine} --version 2>&1 | head -1", timeout=_PROBE_VERSION_TIMEOUT)
                 _v = (ver or "").strip().splitlines()[0][:64] if (ver or "").strip() else ""
                 _vl = _v.lower()
                 if ec == 0 and _v and not any(m in _vl for m in _MISS_MARKS):
@@ -891,12 +905,43 @@ class E2BAdapterBase:
                         except Exception:
                             _acp_ok = False
                         if not _acp_ok:
-                            continue  # 深检失败不上报——不注册调不通的引擎
+                            # 深检失败不上报（不注册调不通的引擎），但不能静默：
+                            # 「有 --version 无 ACP」的模板带病注册后只在任务期炸。
+                            log.warning(f"[engine-probe] ACP deep check failed for {engine} "
+                                        f"— not registering it this round")
+                            continue
                     out.append({"engine": engine, "version": _v, "source": "shell"})
             except Exception as _e:
-                log.debug(f"engine probe failed for one engine, keep batch: {_e}")
-                continue  # 单引擎探测失败不拖垮整批
+                if self._is_probe_timeout(_e):
+                    # 超时不是「引擎不存在」：抛给编排层算本轮探测失败，
+                    # 不写 ok=true 负缓存，退避后重探。
+                    log.warning(f"[engine-probe] {engine} --version timeout after "
+                                f"{_PROBE_VERSION_TIMEOUT}s — likely cold start, "
+                                f"re-probe next round: {_e}")
+                    raise ProbeEngineTimeout(f"{engine} version probe timed out") from _e
+                # 单引擎探测失败不拖垮整批
+                log.warning(f"engine probe failed for one engine, keep batch: {_e}")
+                continue
         return out
+
+    @staticmethod
+    def _is_probe_timeout(exc: BaseException) -> bool:
+        """按结构化信号判定超时（异常类型 / errno / cause 链），不靠消息文本。
+
+        消息里出现 "timed out" 的普通异常不算超时——DSL 层可能只是复述文案。
+        """
+        seen: set = set()
+        cur: BaseException | None = exc
+        while cur is not None and id(cur) not in seen:
+            seen.add(id(cur))
+            if isinstance(cur, (TimeoutError,)):
+                return True
+            if isinstance(cur, OSError) and getattr(cur, "errno", None) == errno.ETIMEDOUT:
+                return True
+            if "timeout" in type(cur).__name__.lower():
+                return True
+            cur = cur.__cause__ or cur.__context__
+        return False
 
     def probe_engines(self, config: dict, template_id: str = "") -> list | None:
         """[引擎探测] 探测平台模板内预装引擎（元数据层 + 建箱层）。

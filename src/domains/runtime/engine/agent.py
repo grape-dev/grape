@@ -678,7 +678,9 @@ def _format_no_done_event_message(result) -> str:
             _bits.append(f"result.keys()={sorted(result.keys())}")
         except Exception:  # noqa: BLE001 - 异构 key 排序失败不影响报错
             _bits.append(f"result.keys()={list(result.keys())}")
-        _bits.append(f"sandbox_id={result.get('sandbox_id') or 'n/a'}")
+        # Issue #5432：缺值显式 null，不用 'n/a'（跨仓对账区分「确实没有」与「字段未采」）。
+        _sid = result.get("sandbox_id")
+        _bits.append(f"sandbox_id={_sid if _sid not in (None, '') else 'null'}")
     _ctx = f" ({', '.join(_bits)})" if _bits else ""
     return f"no done event{_ctx}"
 
@@ -2560,7 +2562,13 @@ def _discover_local_runtimes() -> list[dict]:
         _llm_state = None
         try:
             from src.domains.runtime.engine.provider_check import validate_engine_llm_provider
-            _llm_state = validate_engine_llm_provider(r["name"])
+            # Issue #6021：传 runtime_type——cloud/沙箱引擎的 LLM key 由任务期 /env 注入，
+            # 注册期本机无 key 不得误判「明确缺配置」；本地 direct 引擎仍走本地配置校验。
+            # 进程级回落前提：cloud worker 模式下本机发现的引擎均为沙箱引擎（key 由任务期
+            # 注入），条目未自带 runtime_type 时才按 cloud 放行；若同机存在真正的 local
+            # direct 引擎，须由其发现条目自带 runtime_type=local 显式声明，避免被误放行。
+            _runtime_type = r.get("runtime_type") or ("cloud" if _is_cloud_worker_mode() else "")
+            _llm_state = validate_engine_llm_provider(r["name"], runtime_type=_runtime_type)
             if not _llm_state.get("ok"):
                 healthy = False
                 log.error(f"[provider-check] {r['name']} rejected healthy registration: "
@@ -3012,13 +3020,14 @@ def _current_username() -> "str | None":
 # 进程的三个终止点登记 cause，done(exit<0) 上报时取出并统一文案
 # ``SIGTERM(cause=<cause>) exit_code=<n>`` 前置进上报文本（服务端 parse_agent_output_json
 # 为 regex 搜索式解析，前置不破坏结构化收尾识别）；无登记的负数退出码兜底归
-# sandbox_evict（沙箱/宿主驱逐是 worker 唯一无法在终止前观测的场景）。
+# unknown_termination（Issue #5432：无平台侧证据不得断言 sandbox_evict）。
 _task_term_causes: dict = {}
 
 
 def record_task_term_cause(tid: str, cause: str, detail: str = ""):
     """终止点登记任务被终止原因（user_cancel / task_timeout / sandbox_evict /
-    engine_crash / daemon_shutdown 五类；非法标签丢弃，防止脏数据污染上报文本）。"""
+    unknown_termination / engine_crash / daemon_shutdown；非法标签丢弃，防止
+    脏数据污染上报文本）。"""
     from src.domains.runtime.agents.failure_info import TERM_CAUSES
     if not tid or cause not in TERM_CAUSES:
         return
@@ -3034,7 +3043,8 @@ def task_term_cause_report_prefix(tid: str, exit_code, text: str = "",
                                   errors=None) -> str:
     """done(exit<0) 上报文本的 cause 前缀构造（取出即消费登记）。
 
-    - 取登记 cause；无登记的负数退出码兜底 sandbox_evict；
+    - 取登记 cause；无登记的负数退出码兜底 unknown_termination（Issue #5432：
+      无平台侧证据不得断言 sandbox_evict）；
     - 文本已携带 cause 标签 → 返回空串（不重复前缀）；
     - 非负退出码一律返回空串（信号归因只对负数退出码有意义）；
     - 无 text 时把 errors 头两条附进前缀（引擎侧归因一并上报，QA 验收：errors 可读）。
@@ -3053,7 +3063,7 @@ def task_term_cause_report_prefix(tid: str, exit_code, text: str = "",
     if "cause=" in _joined:
         return ""
     rec = take_task_term_cause(tid) or {}
-    cause = rec.get("cause") or "sandbox_evict"
+    cause = rec.get("cause") or "unknown_termination"
     prefix = build_term_cause_text(cause, _exit)
     if rec.get("detail"):
         prefix += f" ({rec['detail']})"
@@ -6392,6 +6402,8 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                            "session_id": kw.get("session_id", ""),
                            "work_dir": kw.get("work_dir", ""),
                            "engine": kw.get("engine", e),
+# Issue #5281：一手错误帧随补报条目持久化，重放时同样透传
+                           "task_errors": kw.get("task_errors") or [],
                            # Issue #4802 / 复审 Optional-3：error_code 随补报条目持久化，
                            # 否则重放会丢掉枚举归因（只剩文本），failure_info 无法按枚举聚合。
                            "error_code": str(kw.get("error_code") or ""),
@@ -6537,7 +6549,7 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                                 elif not _errs:
                                     _msg += " (engine reported no error details; check worker logs)"
                                 # Issue #4448：负数退出码（信号终止）→ fail 文本带可区分
-                                # cause 前缀（登记值优先，无登记兜底 sandbox_evict）。
+                                # cause 前缀（登记值优先，无登记兜底 unknown_termination）。
                                 # Issue #6128：引擎自报错误（stopReason=error）改用
                                 # self_reported_error 标记，不合成 SIGHUP。
                                 if _self_reported_error:
@@ -6556,6 +6568,9 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                                         _tid, _exit, _text, _errs)
                                 else:
                                     _text = apply_term_cause_to_report(_tid, _exit, _text, _errs)
+                                # Issue #5281：exit!=0 但产出文本时，error 帧此前只进
+                                # cause 前缀、随即丢弃 → 服务端 failure_info 只能拿到进度
+                                # 叙述。此处把一手错误帧随 complete 上报，收口据此写失败原因。
                                 # Issue #5370：codearts 拒绝写证据 + 无 git 改动/commit →
                                 # 零产出不得记纯成功。判定在工作区所在节点（本机）完成，
                                 # 随 complete 上报 write_denied，服务端复用 delivery_verify
@@ -6589,6 +6604,7 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                                 await _do_report("completed", _text, _exit,
                                                  session_id=_result.get("oc_session_id", ""),
                                                  work_dir=t.get("cwd") or ".", engine=e,
+                                                 task_errors=_result.get("error_frames") or _errs,
                                                  write_denied=_write_denied)
                         else:
                             # Issue #4802：兜底消息附 result.keys()/sandbox_id 上下文，

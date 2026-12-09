@@ -5215,7 +5215,7 @@
           "git-repo"
         ],
         "summary": "Update pull request",
-        "description": "Updates a pull request (title/body/labels/state). `state` accepts open/closed and is forwarded to the provider PATCH body (empty = unchanged); providers without state semantics keep returning the unchanged pull request.",
+        "description": "Updates a pull request (title/body/labels/state). `state` accepts open/closed and is forwarded to the provider PATCH body (empty = unchanged); providers without state semantics keep returning the unchanged pull request. Session tokens (tk_) may update body/title on the pull request of their own task only; allow_cross_issue/labels/state are user-level and are rejected with `session_token_scope_denied`.",
         "operationId": "gitrepo_pulls_update",
         "parameters": [
           {
@@ -5322,6 +5322,15 @@
             }
           }
         },
+        "x-session-token-write-fields": [
+          "body",
+          "title"
+        ],
+        "x-session-token-user-only-fields": [
+          "allow_cross_issue",
+          "labels",
+          "state"
+        ],
         "security": [
           {
             "apiKey": []
@@ -23598,6 +23607,90 @@
         "x-token-scope": "user_only"
       }
     },
+    "/api/runtime/sandbox-lifecycle-events": {
+      "get": {
+        "tags": [
+          "runtime"
+        ],
+        "summary": "List sandbox lifecycle events",
+        "description": "Lists provider lifecycle events (created/evicted/oom_killed/host_shutdown) by sandbox_id or task_id, with sandbox_id→task_id reverse lookup.",
+        "operationId": "runtime_sandbox_lifecycle_events",
+        "parameters": [
+          {
+            "name": "sandbox_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Sandbox Id"
+            }
+          },
+          {
+            "name": "task_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Task Id"
+            }
+          },
+          {
+            "name": "event_type",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Event Type"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 100,
+              "title": "Limit"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
     "/api/runtime/cloud-sandboxes/{sandbox_id}": {
       "delete": {
         "tags": [
@@ -34826,6 +34919,14 @@
             "title": "Run Token",
             "default": ""
           },
+          "task_errors": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Task Errors",
+            "default": []
+          },
           "write_denied": {
             "type": "boolean",
             "title": "Write Denied",
@@ -34866,6 +34967,14 @@
             "type": "string",
             "title": "Run Token",
             "default": ""
+          },
+          "task_errors": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Task Errors",
+            "default": []
           },
           "write_denied": {
             "type": "boolean",
@@ -38770,6 +38879,23 @@
             "type": "string",
             "title": "Error",
             "default": ""
+          },
+          "event_type": {
+            "type": "string",
+            "title": "Event Type",
+            "default": ""
+          },
+          "event_seq": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "string"
+              }
+            ],
+            "title": "Event Seq",
+            "default": ""
           }
         },
         "type": "object",
@@ -40283,6 +40409,11 @@
             "type": "string",
             "title": "Devbox Relay Url",
             "default": ""
+          },
+          "devbox_api_url": {
+            "type": "string",
+            "title": "Devbox Api Url",
+            "default": ""
           }
         },
         "type": "object",
@@ -40852,7 +40983,9 @@
   },
   "x-changelog": {
     "version": "2.3.1b1",
-    "added": [],
+    "added": [
+      "/api/runtime/sandbox-lifecycle-events"
+    ],
     "removed": [],
     "deprecated": [
       "/api/dashboard/efficiency"
@@ -40932,7 +41065,7 @@
     ],
     "breaking_version": "2.3.1b1"
   },
-  "x-endpoint-count": 442,
+  "x-endpoint-count": 443,
   "x-groups": [
     "a2a",
     "agents",
@@ -40973,8 +41106,8 @@
     "track",
     "version"
   ],
-  "x-source-commit": "1cf9fd1414",
-  "x-generated-at": "2026-12-09T06:28:08.566064+00:00",
-  "change_reason": "rebase onto dev 31041b88a8: footer stamps the feat commit (self-referential single-commit chain)",
-  "updated_at": "2026-12-09T06:28:08.570422+00:00"
+  "x-source-commit": "fa438e4eea",
+  "x-generated-at": "2026-12-09T09:29:36.792686+00:00",
+  "change_reason": "rebase onto dev@fa438e4eea: restamp contracts, dual-scope lifecycle-events read",
+  "updated_at": "2026-12-09T09:29:36.798363+00:00"
 }
