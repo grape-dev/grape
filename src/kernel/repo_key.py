@@ -459,6 +459,37 @@ def derive_repo_identity(repository: str = "", repo_key: str = "") -> tuple[str,
     return res["full_name"], res["owner"], res["name"]
 
 
+# bot 账号类型取值（结构化 bot 身份）；之外的显式类型（user/human/…）视为普通账号。
+_BOT_ACCOUNT_TYPES = frozenset({"bot", "robot", "service", "app"})
+
+
+def _bot_entry_blocks_owner(entry, low_owner: str) -> bool:
+    """判断单条 bot 身份记录是否应拦截 owner（Issue #5403 同名消歧）。
+
+    - 纯字符串（旧口径）：仅按用户名 lower 等值拦截，保持既有测试与安全边界。
+    - 结构化 dict：用户名命中后，再按账号事实判定：
+      * ``verified=False``（登记名与 bot 凭据账号不同名 / 解析失败）→ 放行，避免同名误杀；
+      * 账号类型为显式非 bot（user/human/normal）→ 放行；
+      * 其余（确认的 bot 类型 / 旧式无类型记录）→ 拦截。
+
+    判据只到「登记名 vs bot 凭据账号」，不引入 owner 账号 id：owner 的账号事实在
+    出站路径上无从取得，接一个无调用方的 id 参数只会让文档与实现不一致（PR #3229
+    复审 Optional）。
+    """
+    if isinstance(entry, dict):
+        username = str(entry.get("username") or entry.get("login") or "").strip()
+        if not username or username.lower() != low_owner:
+            return False
+        if entry.get("verified") is False:
+            return False
+        _type = str(entry.get("type") or entry.get("account_type") or "").strip().lower()
+        if _type and _type not in _BOT_ACCOUNT_TYPES:
+            return False
+        return True
+    _name = str(entry or "").strip()
+    return bool(_name) and _name.lower() == low_owner
+
+
 def validate_owner_repo(owner: str, repo: str, bot_accounts=(), provider: str = "gitcode") -> str:
     """出站前硬校验 owner/repo（Issue #4087），返回空串=合法，否则结构化错误码。
 
@@ -466,7 +497,9 @@ def validate_owner_repo(owner: str, repo: str, bot_accounts=(), provider: str = 
     - ``INVALID_REPO_FULL_NAME``：owner 或 repo 为空 / 含路径分隔符（畸形路径不得进路由，
       否则会落到框架层 405，掩盖真正的身份错位）；``.`` / ``..`` 同样视为非法段。
     - ``REPO_OWNER_IS_BOT``：owner 命中 bot 账号名（把 bot 账号当仓库属主是 404
-      ``Project not found`` 的直接根因）。
+      ``Project not found`` 的直接根因）。Issue #5403：同一用户名可能既是真实属主
+      也被（陈旧/错配地）登记为 bot；结构化 bot 记录（``{username,type,verified}``）
+      仅在「登记名与 bot 凭据账号同名且类型确认为 bot」时拒绝，同名普通账号放行。
 
     GitLab 家族（多级命名空间）owner 允许含 ``/``——由 ``_namespace_provider`` 判定，
     其余平台 owner 段不得含 ``/``（零回归：gitcode/github 语义不变）。
@@ -479,6 +512,10 @@ def validate_owner_repo(owner: str, repo: str, bot_accounts=(), provider: str = 
     自建 GitLab 实例卡（``dialect: gitlab``）同理需在卡注册表内。
     """
     o = str(owner or "").strip()
+    # Issue #5403：裸 owner 与 `provider:<owner>` 等价——校验前先归一前缀，
+    # 避免前缀写法绕过 bot 判定、裸写法又被同名误杀。
+    if ":" in o:
+        o = strip_provider_prefix(o)
     r = str(repo or "").strip()
     if not o or not r or o in (".", "..") or r in (".", "..") or "/" in r:
         return REPO_IDENTITY_ERR_INVALID
@@ -486,8 +523,7 @@ def validate_owner_repo(owner: str, repo: str, bot_accounts=(), provider: str = 
         return REPO_IDENTITY_ERR_INVALID
     low = o.lower()
     for b in bot_accounts or ():
-        bs = str(b or "").strip().lower()
-        if bs and bs == low:
+        if _bot_entry_blocks_owner(b, low):
             return REPO_IDENTITY_ERR_OWNER_IS_BOT
     return ""
 

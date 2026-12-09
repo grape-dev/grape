@@ -322,6 +322,22 @@ def _strip_owner_prefix(provider: str, owner: str) -> str:
     return _owner
 
 
+def _repo_key_for(provider: str, owner: str, repo: str) -> str:
+    """由 (provider, owner, repo) 派生 repo_key；owner 的 `provider:` 前缀先剥离。
+
+    Issue #5403：``to_repo_key`` 见冒号即原样返回（``src/kernel/repo_key.py``），
+    因此带前缀的 owner 直接拼装会得到 ``gitcode:gitcode:o/r``——与会话仓/台账键
+    不等（``canonical_repo_key`` 不折叠嵌套前缀）。同源消费方：会话仓 scope/capability
+    校验、bot 凭据查询与审计键、出站台账的 PR 归属（自合闸门）。前缀输入必须与裸
+    owner 落到同一个键。
+    """
+    from src.kernel.repo_key import to_repo_key
+    _bare = _strip_owner_prefix(provider, owner)
+    if provider:
+        return to_repo_key(f"{provider}:{_bare}/{repo}")
+    return to_repo_key(f"{_bare}/{repo}")
+
+
 def _quote_owner_repo(owner: str, repo: str, provider: str) -> tuple[str, str]:
     """owner/repo 去前缀 + 逐段 percent-encode。"""
     import urllib.parse
@@ -932,9 +948,8 @@ def _repo_case_mismatch_hint() -> str:
     if not provider or not owner or not repo:
         return ""
     try:
-        from src.kernel.repo_key import (parse_repo_key, repo_keys_ci,
-                                         resolve_repo_key_ci, to_repo_key)
-        _key = to_repo_key(f"{owner}/{repo}", provider)
+        from src.kernel.repo_key import (parse_repo_key, repo_keys_ci, resolve_repo_key_ci)
+        _key = _repo_key_for(provider, owner, repo)
         resolved = resolve_repo_key_ci(_key)
         if not resolved:
             # Issue #3397：歧义（仅大小写不同的多仓）不得静默裸 404——给出可操作诊断。
@@ -995,22 +1010,71 @@ def _ident_of(token) -> str:
     return str(getattr(token, "ident", "") or "")
 
 
-def _bot_account_usernames(provider: str) -> list:
-    """bot 账号名单（Issue #4087 REPO_OWNER_IS_BOT 判据，60s 进程内缓存）。"""
+def _probe_bot_account_identity(provider: str, username: str) -> dict | None:
+    """取该登记名的账号事实（Issue #5403 同名消歧，经 mgmt 公共门面）。
+
+    见 ``mgmt.public.get_global_bot_account_identity``：返回 ``{username, id, type,
+    verified}`` 或 ``None``（无凭据/网络异常，fail-open）。
+    """
+    try:
+        from src.domains.mgmt.public import get_global_bot_account_identity
+        return get_global_bot_account_identity(provider, username)
+    except Exception as e:  # noqa: BLE001 - 探测失败不误拦
+        log.debug(f"bot account identity probe failed ({provider}/{username}): {e}")
+        return None
+
+
+def _bot_account_usernames(provider: str, owner: str = "") -> list:
+    """bot 账号身份名单（Issue #4087 REPO_OWNER_IS_BOT 判据，60s 进程内缓存）。
+
+    Issue #5403：由「仅用户名列表」升级为结构化身份记录（username + 账号 id/type），
+    供 ``validate_owner_repo`` 做同名消歧。只有 owner 命中登记名时才探测账号事实
+    （避免普通请求打上游 /user）；探测失败仍 fail-open（返回不可确认记录，不误拦
+    同名真实属主）。``owner`` 为空时返回纯用户名列表（既有调用方兼容）。
+    """
     now = time.monotonic()
     if (_bot_names_cache["provider"] == provider
             and now - _bot_names_cache["ts"] <= _REPO_BOT_NAMES_CACHE_TTL_S):
-        return _bot_names_cache["names"]
-    try:
-        # PR #2186 复审 Optional：域间调用走公共门面（src.domains.mgmt.public 已薄转发
-        # mgmt.user.db），不直接 import 其它域的内部 db 模块。
-        from src.domains.mgmt.public import get_global_bot_usernames_for
-        names = [u for u in (get_global_bot_usernames_for(provider) or []) if u]
-    except Exception as e:  # noqa: BLE001 - 解析失败不误拦（空名单）
-        log.debug(f"bot account names resolve failed ({provider}): {e}")
-        names = []
-    _bot_names_cache.update({"ts": now, "provider": provider, "names": names})
-    return names
+        names = _bot_names_cache["names"]
+    else:
+        try:
+            # PR #2186 复审 Optional：域间调用走公共门面（src.domains.mgmt.public 已薄转发
+            # mgmt.user.db），不直接 import 其它域的内部 db 模块。
+            from src.domains.mgmt.public import get_global_bot_usernames_for
+            names = [u for u in (get_global_bot_usernames_for(provider) or []) if u]
+        except Exception as e:  # noqa: BLE001 - 解析失败不误拦（空名单）
+            log.debug(f"bot account names resolve failed ({provider}): {e}")
+            names = []
+        _bot_names_cache.update({"ts": now, "provider": provider, "names": names})
+    if not owner:
+        return names
+    low_owner = str(owner or "").strip().lower()
+    if not low_owner:
+        return names
+    matched = [n for n in names if str(n or "").strip().lower() == low_owner]
+    if not matched:
+        return []
+    records = []
+    for name in matched:
+        ident = _bot_account_identity_cached(provider, name, now)
+        # 探测不可用 → 记录为不可确认（verified=False），fail-open 不误杀同名真人。
+        records.append(ident or {"username": name, "id": "", "type": "", "verified": False})
+    return records
+
+
+_bot_identity_cache: dict = {}
+
+
+def _bot_account_identity_cached(provider: str, username: str, now: float):
+    """按 (provider, username) 缓存 bot 账号事实，TTL 同名单缓存。"""
+    key = (str(provider or ""), str(username or "").strip().lower())
+    cached = _bot_identity_cache.get(key)
+    if cached and now < cached[1]:
+        return cached[0]
+    ident = _probe_bot_account_identity(provider, username)
+    # 失败（None）也缓存，避免同名仓高频请求反复打上游 /user。
+    _bot_identity_cache[key] = (ident, now + _REPO_BOT_NAMES_CACHE_TTL_S)
+    return ident
 
 
 def _repo_identity_error_detail(error_code: str, owner: str, repo: str) -> dict:
@@ -1079,9 +1143,8 @@ def _capability_guard(owner: str, repo: str, user: dict, provider: str, capabili
     update or close, PR open or merge, PR comment, label/milestone writes,
     artifact cleanup) is rejected before any upstream call.
     """
-    from src.kernel.repo_key import to_repo_key
-
-    check_session_capability(user, to_repo_key(f"{provider}:{owner}/{repo}"), capability)
+    # Issue #5403：owner 带 `provider:` 前缀时先归一再拼键（否则同源双前缀 → 关联仓写被 403）。
+    check_session_capability(user, _repo_key_for(provider, owner, repo), capability)
 
 
 # ── 端到端全 AI：agent 治理写动作的端点侧守卫（安全 owner 裁决放行）─────────────
@@ -1235,8 +1298,8 @@ def _pr_origin_task(provider: str, owner: str, repo: str, number) -> str:
     """台账里这条 PR 由哪个任务创建；查不到（存量/外部 PR）返回空串。"""
     try:
         from src.kernel.outbound_ledger import origin_task_of
-        from src.kernel.repo_key import to_repo_key
-        return origin_task_of(provider, to_repo_key(f"{owner}/{repo}", provider),
+        # Issue #5403：前缀 owner 归一（双前缀键查不到归属 → 自合闸门静默失效）。
+        return origin_task_of(provider, _repo_key_for(provider, owner, repo),
                               "pr", str(number))
     except Exception as _e:  # noqa: BLE001 - 台账是旁证，查不到不阻断
         log.warning(f"merge self-merge check skipped (ledger lookup failed): {_e}")
@@ -1285,17 +1348,20 @@ def _repo_token(owner: str, repo: str, user: dict, provider: str = "") -> str:
     """
     if not _is_supported_provider(provider):
         raise ValueError(f"Git provider 未支持: {provider}")
+    # Issue #5403：裸 owner 与 `provider:<owner>` 前缀等价——校验/身份拼接前统一剥离，
+    # 使两种写法走同一判据（前缀写法不再绕过 bot 消歧，裸写法不再被同名误杀）。
+    _owner = _strip_owner_prefix(provider, owner)
     # Issue #4087：出站前硬校验 owner/repo——空段/含 '/' → 400 INVALID_REPO_FULL_NAME，
     # bot 账号当 owner → 400 REPO_OWNER_IS_BOT；不让畸形身份拼进上游路径。
     from src.kernel.repo_key import validate_owner_repo
-    _ident_err = validate_owner_repo(owner, repo, _bot_account_usernames(provider),
+    _ident_err = validate_owner_repo(_owner, repo, _bot_account_usernames(provider, _owner),
                                      provider=provider)
     if _ident_err:
         log.warning(f"repo_identity.reject_outbound {_ident_err} provider={provider} "
-                    f"owner={owner!r} repo={repo!r}")
+                    f"owner={_owner!r} repo={repo!r}")
         raise HTTPException(status_code=400,
-                            detail=_repo_identity_error_detail(_ident_err, owner, repo))
-    _ident = f"{provider}:{owner}/{repo}"
+                            detail=_repo_identity_error_detail(_ident_err, _owner, repo))
+    _ident = f"{provider}:{_owner}/{repo}"
     # Issue #4087：短熔断——近期反复 Project not found 的仓库直接 404，不再打上游。
     if _repo_404_breaker_open(_ident):
         raise HTTPException(status_code=404, detail={
@@ -1303,11 +1369,12 @@ def _repo_token(owner: str, repo: str, user: dict, provider: str = "") -> str:
             "reason": "REPO_NOT_FOUND_CIRCUIT_OPEN",
             "message": (f"repository {_ident} repeatedly returned 'Project not found'; "
                         "short circuit is open, retry later")})
-    from src.kernel.repo_key import to_repo_key
     mod = _provider_module(provider)
     if mod is None:
         raise ValueError(f"Git provider 未支持: {provider}")
-    rk = to_repo_key(f"{provider}:{owner}/{repo}")
+    # Issue #5403：rk 与 _ident 同口径（用剥离前缀后的 _owner）——前缀输入不得产出
+    # `gitcode:gitcode:<owner>/<repo>`，否则 scope enforce 403、bot 凭据与审计键错位。
+    rk = _repo_key_for(provider, _owner, repo)
     auth_type = str(user.get("auth_type") or "")
     session_kind = str(user.get("session_kind") or "")
     # 人（USER_SCOPE）走用户 token；agent 身份（tk_ / tko_）走会话校验。
@@ -1877,9 +1944,9 @@ def _release_guard_scope_state(user: dict, owner: str, repo: str, provider: str)
     scope = str((user or {}).get("repo_key") or "").strip()
     if not scope:
         return _SCOPE_NOT_APPLICABLE, ""
-    from src.kernel.repo_key import same_repo_key, to_repo_key
+    from src.kernel.repo_key import same_repo_key
 
-    if same_repo_key(scope, to_repo_key(f"{owner}/{repo}", provider)):
+    if same_repo_key(scope, _repo_key_for(provider, owner, repo)):
         return _SCOPE_SAME_REPO, scope
     return _SCOPE_CROSS_REPO, scope
 
@@ -1926,7 +1993,7 @@ def _release_guard_cross_repo(user: dict, *, owner: str, repo: str, provider: st
     from src.kernel.repo_key import same_repo_key, to_repo_key
 
     state, session_repo = _release_guard_scope_state(user, owner, repo, provider)
-    target_key = to_repo_key(f"{owner}/{repo}", provider) if owner and repo else ""
+    target_key = _repo_key_for(provider, owner, repo) if owner and repo else ""
     declared_repo = str(source_repo or "").strip()
     declared_issue = _issue_int(source_issue)
     task_issue_num = _issue_int(task_issue)
@@ -2038,8 +2105,7 @@ def _release_guard_reject(user: dict, *, operation: str, target_issue=None, titl
             resolve_session_task_issue)
 
         task_issue = resolve_session_task_issue(user)
-        from src.kernel.repo_key import to_repo_key
-        _target_rk = to_repo_key(f"{owner}/{repo}", provider) if owner and repo else ""
+        _target_rk = _repo_key_for(provider, owner, repo) if owner and repo else ""
         ctx = _release_guard_cross_repo(
             user or {}, owner=owner, repo=repo, provider=provider,
             source_repo=source_repo, source_issue=source_issue, cross_link=cross_link,
@@ -3516,8 +3582,7 @@ def create_issue(owner: str, repo: str, body: IssueCreateBody, user: dict = Depe
     # Issue #453 代发台账（S12 写入点1）：建 Issue 入账，webhook 回流按编号对账
     try:
         from src.kernel.outbound_ledger import record_outbound, extract_content_id, content_hash_md5
-        from src.kernel.repo_key import to_repo_key
-        _rk = to_repo_key(f"{owner}/{repo}", p)
+        _rk = _repo_key_for(p, owner, repo)
         _cid = extract_content_id(resp, "issue")
         record_outbound(p, _rk, "issue", _cid, issue_number=_cid,
                         content_hash=content_hash_md5(_body))
@@ -3534,14 +3599,13 @@ def _platform_issue_sync_gap(owner: str, repo: str, number, provider: str) -> di
     只读台账，不写仓库级 VCS 台账（与 Issue #3759 用户态读路径口径一致）。
     """
     try:
-        from src.kernel.repo_key import to_repo_key
         from src.domains.runtime.vcs.issue_sync_gap import platform_issue_row
         # Issue #6086 复审：按 `_repo_keys_of` 的多平台别名超集查台账（gitcode/
         # github/gitee/gitlab 镜像仓、跨 provider 行），避免只查 token 派生的单键
         # 漏判同步缺口。provider 前缀即权威时该 helper 同样收敛为单键。
         from src.domains.runtime.routes.issues import _repo_keys_of
 
-        repo_key = to_repo_key(f"{owner}/{repo}", provider=provider)
+        repo_key = _repo_key_for(provider, owner, repo)
         row = platform_issue_row(_repo_keys_of(owner, repo) or [repo_key], number)
     except Exception as exc:  # noqa: BLE001 - 判定失败按普通 404 处理，不改变原语义
         log.warning(f"git-repo issues sync-gap check failed {owner}/{repo}#{number}: {exc}")
@@ -3576,12 +3640,11 @@ def _record_platform_fallback_comment(owner: str, repo: str, number, body_text: 
     与真实 webhook 评论可区分，也不会触发流水线派发（仅写 events 表）。
     """
     from datetime import datetime, timezone
-    from src.kernel.repo_key import to_repo_key
     from src.domains.runtime.event_store import append_event
 
     # 台账可能命中多平台别名行（如请求 github 仓、台账行在 gitcode），优先写入
     # 命中的同一条 repo_key，保证降级评论与平台台账行同键、后续可读。
-    repo_key = repo_key or to_repo_key(f"{owner}/{repo}", provider=provider)
+    repo_key = repo_key or _repo_key_for(provider, owner, repo)
     _actor = str((user or {}).get("username") or (user or {}).get("login") or "unknown")
     _ts = datetime.now(timezone.utc).isoformat()
     _seq = int(append_event(
@@ -3798,8 +3861,7 @@ def update_issue(owner: str, repo: str, number: int | str, body: IssueUpdateBody
     # S19：非 body 修改（assignee/labels/state）记 issue_meta（编号键）——元数据回声对账
     try:
         from src.kernel.outbound_ledger import record_outbound, content_hash_md5
-        from src.kernel.repo_key import to_repo_key
-        _rk = to_repo_key(f"{owner}/{repo}", p)
+        _rk = _repo_key_for(p, owner, repo)
         if _body:
             record_outbound(p, _rk, "issue_edit", str(number),
                             issue_number=str(number), content_hash=content_hash_md5(_body))
@@ -4209,8 +4271,7 @@ def create_issue_comment(owner: str, repo: str, number: int | str, body: Comment
     if user.get("agent_type") != "chat":
         try:
             from src.kernel.outbound_ledger import record_outbound, extract_content_id, content_hash_md5
-            from src.kernel.repo_key import to_repo_key
-            _rk = to_repo_key(f"{owner}/{repo}", p)
+            _rk = _repo_key_for(p, owner, repo)
             record_outbound(p, _rk, "issue_comment", extract_content_id(resp, "issue_comment"),
                             issue_number=str(number), content_hash=content_hash_md5(_comment_body),
                             actor_identity=user.get("username") or "")
@@ -4311,9 +4372,8 @@ def create_pull(owner: str, repo: str, body: PRCreateBody, user: dict = Depends(
     if related:
         try:
             from src.api.qa_gate import collect_qa_failures
-            from src.kernel.repo_key import to_repo_key
 
-            _qa_rk = to_repo_key(f"{owner}/{repo}", p)
+            _qa_rk = _repo_key_for(p, owner, repo)
             _qa_failures = collect_qa_failures(_qa_rk, related)
             if _qa_failures:
                 _auto_close = False
@@ -4401,8 +4461,7 @@ def create_pull(owner: str, repo: str, body: PRCreateBody, user: dict = Depends(
     # QA，不受影响；外部用户建的 PR 无记录 → 放行（判定逻辑不变）。
     try:
         from src.kernel.outbound_ledger import record_outbound, extract_content_id, content_hash_md5
-        from src.kernel.repo_key import to_repo_key
-        record_outbound(p, to_repo_key(f"{owner}/{repo}", p), "pr", extract_content_id(resp, "issue"),
+        record_outbound(p, _repo_key_for(p, owner, repo), "pr", extract_content_id(resp, "issue"),
                         issue_number=extract_content_id(resp, "issue"),
                         origin_task=str((user or {}).get("session_key") or ""),
                         content_hash=content_hash_md5(_body) if _body else "")
@@ -4774,8 +4833,7 @@ def update_pull(owner: str, repo: str, number: int, body: PRUpdateBody,
     # Issue #453 台账（S25，第十一轮补漏）：agent 改 PR → pull_request_updated 回声对账
     try:
         from src.kernel.outbound_ledger import record_outbound, content_hash_md5
-        from src.kernel.repo_key import to_repo_key
-        record_outbound(p, to_repo_key(f"{owner}/{repo}", p), "pr", str(number),
+        record_outbound(p, _repo_key_for(p, owner, repo), "pr", str(number),
                         issue_number=str(number),
                         content_hash=content_hash_md5(_body) if _body else "")
     except Exception as _e:
@@ -4816,8 +4874,7 @@ def unlink_pull_issue(owner: str, repo: str, number: int, issue_number: int,
     # Issue #453 台账（对齐 update_pull：PR 变更入账，best-effort 不阻断）
     try:
         from src.kernel.outbound_ledger import record_outbound
-        from src.kernel.repo_key import to_repo_key
-        record_outbound(p, to_repo_key(f"{owner}/{repo}", p), "pr", str(number),
+        record_outbound(p, _repo_key_for(p, owner, repo), "pr", str(number),
                         issue_number=str(issue_number))
     except Exception as _e:
         log.warning(f"outbound_ledger record (unlink_pull_issue) failed: {_e}")
@@ -4854,7 +4911,6 @@ def _pre_merge_qa_gate(owner: str, repo: str, number: int, p: str, token: str,
     """
     from src.api.merge_gate import record_gate_log
     from src.api.qa_gate import annotate_qa_failures, collect_qa_failures
-    from src.kernel.repo_key import to_repo_key
     from src.domains.runtime.vcs.issue_ref_filter import extract_related_issue_nums
 
     _failures: list[dict] = []
@@ -4878,13 +4934,13 @@ def _pre_merge_qa_gate(owner: str, repo: str, number: int, p: str, token: str,
             _rel_nums.extend(extract_related_issue_nums(_pr_body))
         _rel_nums = list(dict.fromkeys(_rel_nums))  # 去重且保序
         if _rel_nums:
-            _failures = collect_qa_failures(to_repo_key(f"{owner}/{repo}", p), _rel_nums)
+            _failures = collect_qa_failures(_repo_key_for(p, owner, repo), _rel_nums)
     except Exception as _e:
         log.warning(f"qa gate: merge pre-check failed (fail-open) {owner}/{repo}#{number}: {_e}")
         return
     if not _failures:
         return
-    _qa_rk = to_repo_key(f"{owner}/{repo}", p)
+    _qa_rk = _repo_key_for(p, owner, repo)
     annotate_qa_failures(_qa_rk, _failures, pr_number=number)
     _first = _failures[0]
     record_gate_log(repo_key, number, "pre_merge_qa", "blocked",
@@ -5054,8 +5110,7 @@ def merge_pull(owner: str, repo: str, number: int, body: PRMergeBody | None = No
         # 阻断留痕①（承接 Issue #754）：台账 pr_merge_blocked，best-effort 不影响阻断本身
         try:
             from src.kernel.outbound_ledger import record_outbound
-            from src.kernel.repo_key import to_repo_key
-            record_outbound(p, to_repo_key(f"{owner}/{repo}", p), "pr_merge_blocked", str(number),
+            record_outbound(p, _repo_key_for(p, owner, repo), "pr_merge_blocked", str(number),
                             issue_number=str(number), origin_channel="api")
         except Exception as _le:
             log.warning(f"outbound_ledger record (pr_merge_blocked) failed: {_le}")
@@ -5106,8 +5161,7 @@ def merge_pull(owner: str, repo: str, number: int, body: PRMergeBody | None = No
     # 已入账，网关直调路径此处分账）
     try:
         from src.kernel.outbound_ledger import record_outbound
-        from src.kernel.repo_key import to_repo_key
-        record_outbound(p, to_repo_key(f"{owner}/{repo}", p), "pr_merge", str(number),
+        record_outbound(p, _repo_key_for(p, owner, repo), "pr_merge", str(number),
                         issue_number=str(number))
     except Exception as _e:
         log.warning(f"outbound_ledger record (merge_pull) failed: {_e}")
@@ -5216,8 +5270,7 @@ def create_pull_comment(owner: str, repo: str, number: int, body: CommentBody,
     # note_hook_pr 回声即命中。best-effort 不阻断。
     try:
         from src.kernel.outbound_ledger import record_outbound, extract_content_id, content_hash_md5
-        from src.kernel.repo_key import to_repo_key
-        record_outbound(p, to_repo_key(f"{owner}/{repo}", p), "issue_comment",
+        record_outbound(p, _repo_key_for(p, owner, repo), "issue_comment",
                         extract_content_id(resp, "issue_comment"),
                         issue_number=str(number), content_hash=content_hash_md5(_body))
     except Exception as _e:
@@ -6258,13 +6311,12 @@ def clean_issue_artifacts_endpoint(owner: str, repo: str, number: int | str, bod
     # （与 issues 族其余端点 int | str 口径对齐）。
     _capability_guard(owner, repo, user, p, CAP_ARTIFACTS_CLEAN)
     body = body or ArtifactCleanBody(dry_run=True, ref='', message='')
-    from src.kernel.repo_key import to_repo_key
     from src.domains.runtime.engine.cleanup import ArtifactScope, precheck_issue_artifacts
     from src.domains.runtime.vcs.guard_impact import delete_issue_artifacts
 
     token = _repo_token(owner, repo, user, p)
     ref = (body.ref or "").strip() or _default_ref(p, owner, repo, user)
-    scope = ArtifactScope(repo_key=to_repo_key(f"{owner}/{repo}", p), ref=ref,
+    scope = ArtifactScope(repo_key=_repo_key_for(p, owner, repo), ref=ref,
                           issue_number=number, token=token, provider=p)
     pre = precheck_issue_artifacts(scope)
     paths = pre.get("paths") or []
