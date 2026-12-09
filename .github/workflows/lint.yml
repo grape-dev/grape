@@ -1395,6 +1395,16 @@ jobs:
                             tests/runtime/test_claim_gate_7887_fail_closed.py \
                             tests/runtime/test_pull_worker_trust.py
 
+      - name: "Runtime jq supply + unavailable-warning regression (issue #6422, PR #3427)"
+        # PR #3427 复审 Required（REQ-D15）：本单新增的 jq 探针回归此前只在本地跑，而本
+        # workflow 是逐文件白名单、无目录兜底——合入后「exit-3 占位桩被判可用 / 告警修复
+        # 命令缺 sudo / 构建期或安装期另写一份判据」任一退化在 CI 都不会变红。用例含修复
+        # 命令带 sudo 的告警断言（GC-3427-1）与判据单源断言（F2 / REQ-D14），与 PR 描述
+        # 「测试」段同一命令。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_6422_jq_guard.py
+
+
   frontend-browser-baseline:
     runs-on: ubuntu-latest
     timeout-minutes: 20
