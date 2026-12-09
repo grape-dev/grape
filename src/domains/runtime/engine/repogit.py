@@ -718,6 +718,87 @@ def workspace_identity(work_dir: str, base_branch: str = "", token: str = "",
     }
 
 
+def _raise_baseline_error(issue_num, work_dir, base_branch, st, reason,
+                          expected_tip: str = ""):
+    """抛结构化基线错误（六要素 + 期望基线 tip）。"""
+    raise WorkspaceBaselineError(
+        issue_num, work_dir, base_branch or "", st.get("head_sha", ""),
+        st.get("ahead"), st.get("behind"), reason=reason,
+        expected_baseline_tip=expected_tip)
+
+
+def _decide_baseline_action(st: dict, work_dir: str, base_branch: str,
+                            repo_key: str, token: str, *, skip: bool):
+    """Issue #2136：判定基线动作（只读探测，不写工作区）。
+
+    返回 ``(action, reason, extra)``：action ∈
+    ``skip`` / ``keep`` / ``raise`` / ``readonly`` / ``rebase`` / ``reset``；
+    ``raise`` 时 reason 为基线错误 reason、extra["tip"] 为期望基线 tip；
+    ``rebase`` 时 extra["expected_branch"] 为保留本地提交所需分支名。
+    """
+    if skip or is_local_baseline_sentinel(base_branch):
+        return "skip", "", {}
+    if not work_dir or not base_branch or st.get("reason") == "baseline_unresolved":
+        return "raise", "stale_baseline_unresolved", {"tip": st.get("baseline_sha", "")}
+    if st.get("contains_baseline") is True:
+        return "keep", "", {}
+    try:
+        _ro = readonly_errno_reason(work_dir, repo_base_dir(repo_key))
+    except Exception:
+        _ro = ""
+    if _ro:
+        return "readonly", _ro, {}
+    dirty, branch, _head = _worktree_state(work_dir, token=token)
+    if dirty < 0:
+        return "raise", "stale_baseline_unreadable", {}
+    if dirty > 0:
+        return "raise", "stale_baseline_dirty", {}
+    expected_branch = branch if branch and branch != "HEAD" else ""
+    ahead = st.get("ahead", -1)
+    if ahead > 0:
+        return "rebase", "", {"expected_branch": expected_branch}
+    if ahead == 0:
+        return "reset", "", {}
+    # ahead<0：rev-list 失败/未知，无法证明工作区未含未推送提交。
+    # fail-closed——不得按「纯落后」硬复位，避免丢本地提交。
+    return "raise", "stale_baseline_ahead_unknown", {"tip": st.get("baseline_sha", "")}
+
+
+def _apply_baseline_rebase(st: dict, work_dir: str, base_branch: str,
+                           repo_key: str, token: str, *, issue_num,
+                           agent_type: str, expected_branch: str) -> bool:
+    """作者类分叉自愈（preserve+rebase）；失败时在 st 上记录并返回 False。
+
+    自愈失败（无分支归属 / rebase 冲突）交由下游 #2514 基线闸门抛结构化错误，
+    保留 requested_baseline 等六要素，不在预置层抢占闸门语义。
+    """
+    if not expected_branch:
+        st["skipped"] = True
+        st["reason"] = "diverged_no_branch"
+        log.warning(f"workspace.diverged_align_failed issue={issue_num} "
+                    f"agent={agent_type} path={work_dir} baseline={base_branch} "
+                    f"ahead={st.get('ahead')} behind={st.get('behind')} "
+                    f"reason=no_branch source=stale (defer baseline gate)")
+        return False
+    log.warning(f"workspace.diverged_align issue={issue_num} agent={agent_type} "
+                f"path={work_dir} baseline={base_branch} ahead={st.get('ahead')} "
+                f"behind={st.get('behind')} source=stale")
+    res = align_diverged_worktree(
+        work_dir, issue_num, agent_type, base_branch, token=token,
+        repo_key=repo_key, source="stale", expected_branch=expected_branch)
+    if not res.get("ok"):
+        st["skipped"] = True
+        st["reason"] = f"diverged_align_{res.get('reason') or 'failed'}"
+        st["align_failed"] = st["reason"]
+        log.warning(f"workspace.diverged_align_failed issue={issue_num} "
+                    f"agent={agent_type} path={work_dir} baseline={base_branch} "
+                    f"ahead={st.get('ahead')} behind={st.get('behind')} "
+                    f"reason={res.get('reason') or 'failed'} "
+                    f"source=stale (defer baseline gate)")
+        return False
+    return True
+
+
 def ensure_workspace_baseline_materialized(repo_key: str, work_dir: str,
                                            base_branch: str, *, token: str = "",
                                            issue_num=None, agent_type: str = "",
@@ -740,92 +821,42 @@ def ensure_workspace_baseline_materialized(repo_key: str, work_dir: str,
     st["rematerialized"] = False
     st["skipped"] = bool(skip)
     st["readonly_degraded"] = False
-    if skip or is_local_baseline_sentinel(base_branch):
+    action, reason, extra = _decide_baseline_action(
+        st, work_dir, base_branch, repo_key, token, skip=skip)
+    if action == "skip":
         st["skipped"] = True
         return st
-    if not work_dir or not base_branch or st.get("reason") == "baseline_unresolved":
-        raise WorkspaceBaselineError(
-            issue_num, work_dir, base_branch or "", st.get("head_sha", ""),
-            st.get("ahead"), st.get("behind"), reason="stale_baseline_unresolved",
-            expected_baseline_tip=st.get("baseline_sha", ""))
-    if st.get("contains_baseline") is True:
+    if action == "keep":
         return st
-    try:
-        _ro = readonly_errno_reason(work_dir, repo_base_dir(repo_key))
-    except Exception:
-        _ro = ""
-    if _ro:
+    if action == "raise":
+        _raise_baseline_error(issue_num, work_dir, base_branch, st, reason,
+                              extra.get("tip", ""))
+    if action == "readonly":
         st["readonly_degraded"] = True
         log.warning(f"workspace.stale_readonly issue={issue_num} agent={agent_type} "
-                    f"path={work_dir} baseline={base_branch} reason={_ro} "
+                    f"path={work_dir} baseline={base_branch} reason={reason} "
                     f"(read-only gitdir, skip rematerialize)")
         return st
-    dirty, branch, _head = _worktree_state(work_dir, token=token)
-    if dirty < 0:
-        raise WorkspaceBaselineError(
-            issue_num, work_dir, base_branch, st.get("head_sha", ""),
-            st.get("ahead"), st.get("behind"), reason="stale_baseline_unreadable")
-    if dirty > 0:
-        raise WorkspaceBaselineError(
-            issue_num, work_dir, base_branch, st.get("head_sha", ""),
-            st.get("ahead"), st.get("behind"), reason="stale_baseline_dirty")
-    expected_branch = branch if branch and branch != "HEAD" else ""
-    if st.get("ahead", -1) > 0:
-        # 有本地提交（ahead>0）却落后：作者类分叉，preserve+rebase 自愈（#4410）。
-        # 自愈失败（无分支归属 / rebase 冲突）在此显式记录警告并返回，交由下游
-        # #2514 基线闸门抛出结构化错误（保留 requested_baseline 等六要素），
-        # 既不再静默 skip，也不在预置层抢占闸门语义。
-        if not expected_branch:
-            st["skipped"] = True
-            st["reason"] = "diverged_no_branch"
-            log.warning(f"workspace.diverged_align_failed issue={issue_num} "
-                        f"agent={agent_type} path={work_dir} baseline={base_branch} "
-                        f"ahead={st.get('ahead')} behind={st.get('behind')} "
-                        f"reason=no_branch source=stale (defer baseline gate)")
+    if action == "rebase":
+        if not _apply_baseline_rebase(
+                st, work_dir, base_branch, repo_key, token, issue_num=issue_num,
+                agent_type=agent_type, expected_branch=extra.get("expected_branch", "")):
             return st
-        log.warning(f"workspace.diverged_align issue={issue_num} agent={agent_type} "
-                    f"path={work_dir} baseline={base_branch} ahead={st.get('ahead')} "
-                    f"behind={st.get('behind')} source=stale")
-        res = align_diverged_worktree(
-            work_dir, issue_num, agent_type, base_branch, token=token,
-            repo_key=repo_key, source="stale", expected_branch=expected_branch)
-        if not res.get("ok"):
-            st["skipped"] = True
-            st["reason"] = f"diverged_align_{res.get('reason') or 'failed'}"
-            st["align_failed"] = st["reason"]
-            log.warning(f"workspace.diverged_align_failed issue={issue_num} "
-                        f"agent={agent_type} path={work_dir} baseline={base_branch} "
-                        f"ahead={st.get('ahead')} behind={st.get('behind')} "
-                        f"reason={res.get('reason') or 'failed'} "
-                        f"source=stale (defer baseline gate)")
-            return st
-    elif st.get("ahead") == 0:
+    elif action == "reset":
         rr = _run_git(["-C", work_dir, "reset", "--hard", f"origin/{base_branch}"],
                       token=token, repo_key=repo_key)
         if rr is None or rr.returncode != 0:
-            raise WorkspaceBaselineError(
-                issue_num, work_dir, base_branch, st.get("head_sha", ""),
-                st.get("ahead"), st.get("behind"),
-                reason="stale_baseline_reset_failed",
-                expected_baseline_tip=st.get("baseline_sha", ""))
-    else:
-        # ahead<0：rev-list 失败/未知，无法证明工作区未含未推送提交。
-        # fail-closed——不得按「纯落后」硬复位，避免丢本地提交。
-        raise WorkspaceBaselineError(
-            issue_num, work_dir, base_branch, st.get("head_sha", ""),
-            st.get("ahead"), st.get("behind"),
-            reason="stale_baseline_ahead_unknown",
-            expected_baseline_tip=st.get("baseline_sha", ""))
+            _raise_baseline_error(
+                issue_num, work_dir, base_branch, st, "stale_baseline_reset_failed",
+                st.get("baseline_sha", ""))
     after = workspace_baseline_state(work_dir, base_branch, token=token)
     after["rematerialized"] = True
     after["skipped"] = False
     after["readonly_degraded"] = False
     if after.get("contains_baseline") is not True:
-        raise WorkspaceBaselineError(
-            issue_num, work_dir, base_branch, after.get("head_sha", ""),
-            after.get("ahead"), after.get("behind"),
-            reason="stale_baseline_unrepaired",
-            expected_baseline_tip=after.get("baseline_sha", ""))
+        _raise_baseline_error(
+            issue_num, work_dir, base_branch, after, "stale_baseline_unrepaired",
+            after.get("baseline_sha", ""))
     log.warning(f"workspace.rematerialized issue={issue_num} agent={agent_type} "
                 f"path={work_dir} baseline={base_branch} "
                 f"head={after.get('head_sha', '')[:12]} "
