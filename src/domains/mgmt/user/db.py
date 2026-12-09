@@ -2176,7 +2176,7 @@ def get_managed_repos(user_id: int, org_id: str = "", personal_org: bool = False
         _mg_db.commit()
         return [{
             "repo_key": r[0], "repo_owner": r[1], "repo_name": r[2],
-            "full_name": from_repo_key(r[0]), "webhook_id": r[4],
+            "full_name": (r[3] or "").strip() or from_repo_key(r[0]), "webhook_id": r[4],
             "bot_gitcode_token": r[5] or "", "gitcode_webhook_token": r[6] or "",
             "bot_username": r[7] or "", "created_at": r[8],
             "is_join": bool(r[9]), "is_admin": bool(r[10]),
@@ -2354,6 +2354,29 @@ def update_managed_repo_bot_username(repo_key: str, bot_username: str) -> bool:
             return c.rowcount > 0
     except Exception as e:
         log.warning(f"Update managed repo bot username failed: {e}")
+        return False
+
+
+def update_managed_repo_metadata(repo_key: str, repo_owner: str,
+                                 repo_name: str, full_name: str) -> bool:
+    """按仓库键回写托管仓库元数据（name/full_name）。
+
+    只更新展示字段，不改写 repo_key 主键：改名同步走读路径兜底，避免在列表查询
+    时触发跨域 repo_key 迁移。返回是否命中并更新。
+    """
+    from src.kernel.repo_key import to_repo_key
+    repo_key = to_repo_key(repo_key)
+    try:
+        with db_lock:
+            c = _mg_db.cursor()
+            c.execute(
+                "UPDATE managed_repos SET repo_owner=?, repo_name=?, full_name=? "
+                "WHERE repo_key=?",
+                (repo_owner, repo_name, full_name, repo_key))
+            _mg_db.commit()
+            return c.rowcount > 0
+    except Exception as e:
+        log.warning(f"Update managed repo metadata failed for {repo_key}: {e}")
         return False
 
 
