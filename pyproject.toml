@@ -94,6 +94,10 @@ worker = [
     # domain DB — a missing pymysql fails the task stream on every packed worker.
     "pymysql>=1.1",
     "DBUtils>=3.0",
+    # Issue #5329：QA 工位走 make lint（scripts/check_f811.py 的 F811 门禁）时需要 ruff；
+    # QA 会话复用 worker venv，故把 ruff 随 worker 依赖预置，避免 QA 环境因缺工具恒红。
+    # 版本带与 [dev] 上限一致：F811 基线受 ruff 规则版本影响。
+    "ruff>=0.6,<0.18",
 ]
 # Development / testing
 dev = [

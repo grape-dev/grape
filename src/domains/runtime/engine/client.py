@@ -810,9 +810,16 @@ class RuntimeClient:
             return None
         return data
 
-    async def task_start(self, task_id: str):
-        """标记任务 running。返回 _request 结果（None=失败），调用方据此判断是否成功。"""
-        return await self._request("POST", f"/api/runtime/tasks/{task_id}/start", {})
+    async def task_start(self, task_id: str, workspace_identity: dict | None = None):
+        """标记任务 running。返回 _request 结果（None=失败），调用方据此判断是否成功。
+
+        Issue #2136：可携带工作区身份（HEAD + submodule 状态），服务端并入任务开始
+        事件 payload；无身份时保持空 body（旧服务端兼容）。
+        """
+        payload = {}
+        if workspace_identity:
+            payload["workspace_identity"] = dict(workspace_identity)
+        return await self._request("POST", f"/api/runtime/tasks/{task_id}/start", payload)
 
     async def heartbeat(self, runtime_ids: list[int], log_lines: list = None, metrics: dict = None, probe_results: dict = None) -> dict | None:
         """发送心跳。返回完整响应 dict（含 cancelled_tasks）或 None（网络错误/服务端不可达）。

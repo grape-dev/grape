@@ -9,7 +9,7 @@
  * 验证点（前端契约，静态断言）：
  *   1. index.html #helpDrawer 头部含全屏/还原按钮（#helpFullscreenBtn）与新标签页按钮（#helpNewTabBtn）
  *   2. app.js 暴露 toggleHelpFullscreen / openHelpNewTab（app 返回对象 + onclick 绑定）
- *   3. openHelp 仍只创建一次 iframe（全屏切换不重建 iframe → 阅读位置保留）
+ *   3. openHelp / openHelpNewTab 统一复用 HELP_DOC_URL 常量以新标签页打开（Issue #6239）
  *   4. app.css 含 .help-drawer.fullscreen 全屏态（width:100vw 铺满）
  *   5. i18n.js zh/en 均含 app.help.fullscreen / exit_fullscreen / open_new_tab 文案
  */
@@ -71,15 +71,23 @@ check('app.js: toggle 切换 fullscreen 类而非重建 iframe', () => {
   assert.ok(/classList\.toggle\('fullscreen'\)/.test(fn[0]), 'should toggle CSS class, not rebuild iframe');
   assert.ok(!/innerHTML/.test(fn[0]), 'toggle must not touch body.innerHTML (would lose scroll position)');
 });
-check('app.js: openHelpNewTab 以 _blank 打开 /static/help.html 且带 noopener', () => {
+check('app.js: 定义单一帮助文档常量 HELP_DOC_URL 指向新文档站', () => {
+  const m = appJs.match(/const HELP_DOC_URL = '([^']+)'/);
+  assert.ok(m, 'HELP_DOC_URL not defined');
+  assert.strictEqual(m[1], 'https://www.grapedev.cn/docs/01-get-started/intro.html', 'HELP_DOC_URL has wrong target');
+});
+check('app.js: openHelpNewTab 以 _blank 打开 HELP_DOC_URL 且带 noopener', () => {
   const fn = appJs.match(/function openHelpNewTab\(\)[\s\S]*?\n  \}/);
   assert.ok(fn, 'function openHelpNewTab not found');
-  assert.ok(/window\.open\('\/static\/help\.html'[^)]*noopener/.test(fn[0]), 'should window.open /static/help.html with noopener');
+  assert.ok(/window\.open\(HELP_DOC_URL,\s*'_blank',\s*'noopener'\)/.test(fn[0]), 'should window.open HELP_DOC_URL with noopener');
+  assert.ok(!/\/static\/help\.html/.test(fn[0]), 'openHelpNewTab must not use old /static/help.html');
 });
-check('app.js: openHelp 仍只创建一次 iframe（!body.querySelector(\'iframe\') 守卫）', () => {
+check('app.js: openHelp 复用 HELP_DOC_URL 以新标签页打开（Issue #6239）', () => {
   const fn = appJs.match(/function openHelp\(\)[\s\S]*?\n  \}/);
   assert.ok(fn, 'function openHelp not found');
-  assert.ok(/querySelector\('iframe'\)/.test(fn[0]), 'iframe created-once guard missing');
+  assert.ok(/window\.open\(HELP_DOC_URL,\s*'_blank',\s*'noopener'\)/.test(fn[0]), 'openHelp should open HELP_DOC_URL in new tab with noopener');
+  assert.ok(!/\/static\/help\.html/.test(fn[0]), 'openHelp must not use old /static/help.html');
+  assert.ok(!/querySelector\('iframe'\)/.test(fn[0]), 'openHelp must not embed cross-origin docs in iframe');
 });
 check('app.js: toggleHelpFullscreen / openHelpNewTab 在 return 导出表中', () => {
   const ret = appJs.match(/return \{[\s\S]*\};/);

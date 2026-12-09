@@ -39508,6 +39508,24 @@
         "type": "object",
         "title": "TaskSelfCompleteBody"
       },
+      "TaskStartBody": {
+        "properties": {
+          "workspace_identity": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Workspace Identity"
+          }
+        },
+        "type": "object",
+        "title": "TaskStartBody"
+      },
       "ToggleLoginWhitelistBody": {
         "properties": {
           "enabled": {

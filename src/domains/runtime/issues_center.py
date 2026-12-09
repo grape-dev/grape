@@ -6543,19 +6543,37 @@ def _attach_count(owner: str, repo: str, issue_number) -> int:
                    if os.path.isfile(os.path.join(attach_dir, f)))
     return 0
 
+def _attach_expires_at(expires: int) -> str:
+    """附件签名 URL 过期时刻（UTC ISO8601）；expires<=0 视为永久链接 → 空串。
+
+    Issue #4555：派发清单补 ``expires_at``（与 #1996 同源口径），prompt URL 兜底
+    文案据此注明有效期，超期提示重新调用附件接口刷新。
+    """
+    if not expires or int(expires) <= 0:
+        return ""
+    from datetime import datetime as _dt, timedelta, timezone as _tz
+    return (_dt.now(_tz.utc) + timedelta(seconds=int(expires))).isoformat()
+
+
 def _attach_list(owner: str, repo: str, issue_number, *,
-                 expires: int = _ATTACH_URL_EXPIRES) -> list[dict]:
-    """列出附件。返回 [{filename, url, size, is_image}]。
+                 expires: int = _ATTACH_URL_EXPIRES,
+                 materialize_meta: bool = False) -> list[dict]:
+    """列出附件。返回 [{filename, url, size, is_image, expires_at}]。
 
     ``expires`` 仅作用于 OBS 签名 URL：列表/上传用 7 天，Issue 正文永久链接用
     ``_ATTACH_SYNC_URL_EXPIRES``（与 VCS 评论同步口径一致）。
+
+    Issue #4555：``expires_at`` 为该签名 URL 的过期时刻（UTC ISO8601，本地永久
+    链接为空串）。``materialize_meta=True``（仅派发物化链路内部使用）时额外返回
+    ``storage_key``/``local_path`` 供 worker/direct 优先走存储直连或同机本地复制；
+    默认 False 不暴露服务端对象键/磁盘路径给 API 响应。
     """
     from src.domains.runtime.storage import get_storage
     storage = get_storage()
+    _expires_at = _attach_expires_at(expires) if storage else ""
     if storage:
         prefix_key = _attach_obs_key(owner, repo, issue_number, "")
         items, _ = storage.list_objects_with_meta(prefix_key)
-        from src.domains.mgmt.public import get_meta_value as _gmv  # 跨域走 owner public
         result = []
         for item in items:
             fname = item["key"].rsplit("/", 1)[-1]
@@ -6568,7 +6586,11 @@ def _attach_list(owner: str, repo: str, issue_number, *,
                                    expires=expires, storage=storage),
                 "size": item.get("size", 0),
                 "is_image": ext in _ATTACH_IMAGE_EXTS,
+                "expires_at": _expires_at,
             })
+            if materialize_meta:
+                result[-1]["storage_key"] = item["key"]
+                result[-1]["local_path"] = ""
         return result
     # 本地降级（Issue #471 E1：附件 URL 是浏览器面地址——走 browser_callback_url）
     attach_dir = _attach_base_dir(owner, repo, issue_number)
@@ -6584,8 +6606,37 @@ def _attach_list(owner: str, repo: str, issue_number, *,
                 "url": _attach_url(owner, repo, issue_number, fname, storage=None),
                 "size": os.path.getsize(fpath),
                 "is_image": ext in _ATTACH_IMAGE_EXTS,
+                "expires_at": "",  # 本地静态链接永久有效
             })
+            if materialize_meta:
+                result[-1]["storage_key"] = ""
+                result[-1]["local_path"] = fpath
     return result
+
+
+def collect_task_attachments(repo_key: str, issue_id, agent_type: str) -> list[dict]:
+    """Issue #4555：按角色采集任务附件清单（派发 + worker/direct 回退的唯一实现）。
+
+    仅对会消费附件的角色（vod/issue/coding）采集；repo/issue 缺失或 ``_attach_list``
+    异常一律降级空清单，不阻断主链路。角色门控由本函数统一承担，调用方无需重复判断，
+    避免 service/agent/event_pipeline 三处口径漂移。
+    """
+    if (agent_type or "") not in ("vod", "issue", "coding"):
+        return []
+    num = str(issue_id or "").lstrip("#").strip()
+    if not num or not repo_key:
+        return []
+    try:
+        from src.kernel.repo_key import split_owner_repo
+        owner, rname = split_owner_repo(repo_key)
+        if not owner or not rname:
+            return []
+        return _attach_list(owner, rname, num, materialize_meta=True) or []
+    except Exception as e:  # noqa: BLE001 - 附件清单失败降级空，不阻断派发
+        log.warning(f"collect_task_attachments failed repo={repo_key} "
+                    f"issue={issue_id} agent={agent_type}: {e}")
+        return []
+
 
 _ATTACH_HTTP_URL_RE = re.compile(r"https?://[^\s)\]<>\"']+")
 _ATTACH_PATH_PENDING_RE = re.compile(

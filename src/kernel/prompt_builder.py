@@ -133,14 +133,16 @@ def _resolve_business_server_url(runtime_id: int = 0) -> str:
     （issues / git-repo 等全量 261 端点），worker runtime / A2A 回连基址改由
     `RUNTIME_SERVER_URL`（见 `_resolve_server_url`）独立承载。
 
-    Issue #3766：业务 API 注入前统一走校验+候选链——不再对「显式配置
+    Issue #3766 / #6023：业务 API 注入前统一走校验+候选链——不再对「显式配置
     `task_business_api_url` / 远程 runtime」跳过探测（它们同样可能被网关转到
     admin 前端）。默认按候选链 `task_business_api_url` → 本机业务端口 →
-    `server_base_url` 逐个做业务 API 可达性探测（health → openapi 业务路由族 →
-    `/api/issues/mine`），返回首个通过者；全部候选均不可用时回退到显式配置/
-    `server_base_url`（运维声明意图）并 `error` 告警，`GRAPE_BUSINESS_API_GUARD=strict`
-    时直接阻断注入；`=off` 保留 Issue #1731 旧语义（显式配置最高优先且不探测、
-    远程直接用对外基址）。求值异常时仍先探测本机业务端口再兜底。
+    `server_base_url` 逐个做业务 API 可达性探测（`/api/health` 2xx 即短路 →
+    `/api/issues/mine` 兜底，默认链路不依赖 `/openapi.json`），返回首个通过者；
+    全部候选均不可用时回退到显式配置/`server_base_url`（运维声明意图），失败日志
+    默认 WARNING（含候选基址/阶段/耗时/错误类型），同基址连续 N 次失败才升 ERROR，
+    `GRAPE_BUSINESS_API_GUARD=strict` 时直接阻断注入；`=off` 保留 Issue #1731 旧语义
+    （显式配置最高优先且不探测、远程直接用对外基址）。求值异常时仍先探测本机业务
+    端口再兜底。
     """
     url, _source = _resolve_business_base(runtime_id)
     return url
@@ -189,6 +191,35 @@ def resolve_task_server_env(runtime_id: int = 0) -> dict:
         f"GRAPE_A2A_BASE_URL={_redact_url(env['GRAPE_A2A_BASE_URL'])}; "
         f"sources={env['GRAPE_BASE_URL_SOURCES']}")
     return env
+
+# Issue #4507：任务执行环境业务 API 基址缺失的错误码（任务侧 fail-closed 判据）。
+SERVER_URL_MISSING_CODE = "server_url_missing"
+
+def ensure_task_business_base_env(env: dict, *, fallback: str = "",
+                                  where: str = "worker") -> tuple[bool, str]:
+    """校验/补齐任务执行环境的业务 API 基址 `GRAPE_SERVER_URL`（Issue #4507）。
+
+    派发/执行环境组装后 `GRAPE_SERVER_URL` 必须非空——否则 worker 内 `grape` CLI
+    会静默回落默认 `http://localhost:8000`（多数 worker / 云沙箱上不可达），任务被
+    误判为「服务故障」。本守卫在派发注入之外补一道读取侧闸：缺失且不能由 `fallback`
+    （云沙箱 worker 自身主控地址 / 任务 server_url）补齐时显式失败，不再静默降级地址执行。
+
+    返回 `(ok, message)`；`ok=False` 时 `message` 含错误码、实际回连基址与处置建议。
+    """
+    url = (env.get("GRAPE_SERVER_URL") or "").strip()
+    if not url and fallback:
+        url = (fallback or "").strip()
+    if url:
+        env["GRAPE_SERVER_URL"] = url
+        return True, ""
+    runtime_url = (env.get("RUNTIME_SERVER_URL") or "").strip()
+    message = (
+        f"[{SERVER_URL_MISSING_CODE}] 任务执行环境未注入业务 API 基址 GRAPE_SERVER_URL"
+        f"（{where}）；grape CLI 会静默回落 http://localhost:8000 导致连接被拒，"
+        "易被误判为服务故障。处置：由服务端派发/运行环境注入 GRAPE_SERVER_URL"
+        "（取值锚定该任务会话 token 所属业务基址），或重派任务使 "
+        f"resolve_task_server_env 重新注入；RUNTIME_SERVER_URL={_redact_url(runtime_url) or '-'}。")
+    return False, message
 
 _PROJECT_INFO_SUMMARY_CHARS = 400
 
@@ -1166,14 +1197,30 @@ def _collect_comment_files_for_injection(repo_key: str, owner: str, repo: str, i
     return "\n".join(lines) + "\n"
 
 
+def _attachment_local_ref(filename) -> str:
+    """附件本地引用占位符（Issue #4555，口径见 kernel.attachment_refs）。"""
+    from src.kernel.attachment_refs import attachment_local_ref
+    return attachment_local_ref(filename)
+
+
+def _attachment_url_suffix(att) -> str:
+    """URL 兜底后缀：带过期时间与刷新说明（#1996 同源口径）。"""
+    from src.kernel.attachment_refs import url_fallback_suffix
+    return url_fallback_suffix(att)
+
+
 def _inject_attachments_by_role(parts, repo_key, issue_id, agent_type, runtime_id=0, evt=None):
     """统一附件注入入口。按 agent_type 分级，从 OBS/文件系统扫描附件。
 
     所有 agent_type 都走此函数，内部按角色决定注入内容：
-    - vod:     图片+文件 URL + 完整处理指引（分析图片 / 下载附件）
-    - issue:   只注入文件名清单（无 URL、无下载指引）
-    - coding:  非图片附件的文件名 + URL + 简短下载指引
+    - vod:     图片+文件 URL + 完整处理指引（分析图片 / 下载附件）；首站尚未物化，保留 URL
+    - issue:   非图片附件注入物化后的本地绝对路径（占位符，worker/direct 替换）
+    - coding:  非图片附件注入物化后的本地绝对路径 + 签名 URL 兜底（带 expires_at）
     - qa/sre:  不注入
+
+    Issue #4555：派发侧把附件物化到 ``{ws}/attachments/`` 后，issue/coding 角色
+    引用真实存在的本地路径；路径存在性自检（worker/direct 物化后）发现缺失时
+    改写为带 expires_at 的签名 URL，prompt 中不再出现死路径。
 
     Issue #315: 追加 GitCode 编辑器上传图片（raw.gitcode.com/user-images）鉴权下载结果注入；
     失败项注入明确降级说明（含原因），无静默丢失、不阻塞主流程。
@@ -1197,8 +1244,7 @@ def _inject_attachments_by_role(parts, repo_key, issue_id, agent_type, runtime_i
     if not _issue_num or not str(_issue_num).strip():
         return
 
-    # 通过 tasks._attach_list 获取附件列表（自动适配 OBS/本地）
-    # 注意：_attach_list 尚未实现（远端 bbca2f9a 引用但未定义），容错跳过
+    # 通过 tasks._attach_list 获取附件列表（自动适配 OBS/本地；Issue #4555 补 expires_at）
     try:
         from src.api.issues_center import _attach_list
     except ImportError:
@@ -1230,9 +1276,9 @@ def _inject_attachments_by_role(parts, repo_key, issue_id, agent_type, runtime_i
     if agent_type == "vod" and _has_generic_attachments:
         _lines = []
         for a in _images:
-            _lines.append(f"- image {a['filename']}: {a['url']}")
+            _lines.append(f"- image {a['filename']}: {a['url']}" + _attachment_url_suffix(a))
         for a in _files:
-            _lines.append(f"- file {a['filename']}: {a['url']}")
+            _lines.append(f"- file {a['filename']}: {a['url']}" + _attachment_url_suffix(a))
         _guide = []
         if _images:
             _guide.append("- " + _IMAGE_ANALYZE_GUIDE)
@@ -1256,22 +1302,25 @@ def _inject_attachments_by_role(parts, repo_key, issue_id, agent_type, runtime_i
         _names = [a["filename"] for a in _files] + [a["filename"] for a in _images]
         if _names:
             _lines = [f"The user uploaded {len(_names)} attachment(s): {', '.join(_names)}"]
-            if _images:
-                _lines.append(_images_analyzed_note)
             if _files:
                 _lines.append(
-                    "Non-image attachments can be referenced by filename when "
-                    "handing off to the coding agent via A2A.")
+                    "Non-image attachments are materialized at these local paths "
+                    "(read them directly; hand the paths to the coding agent via A2A):")
+                _lines.extend(f"- {_attachment_local_ref(a['filename'])}" for a in _files)
+            if _images:
+                _lines.append(_images_analyzed_note)
             parts.append("\n## User Attachments\n" + "\n".join(_lines) + "\n")
 
-    # --- Coding：非图片附件文件名 + URL + 强制读取指引 ---
+    # --- Coding：非图片附件本地绝对路径优先 + 签名 URL 兜底 + 强制读取指引 ---
     elif agent_type == "coding":
         if _files:
-            _lines = [f"- {a['filename']}: {a['url']}" for a in _files]
+            _lines = [f"- {a['filename']}: {_attachment_local_ref(a['filename'])} "
+                      f"(fallback signed URL: {a['url']}" + _attachment_url_suffix(a) + ")"
+                      for a in _files]
             parts.append(
                 "\n## User Attachments\n"
-                f"The following {len(_files)} user-uploaded file(s) must ALL be downloaded "
-                "into the current working directory and read with the read tool, "
+                f"The following {len(_files)} user-uploaded file(s) must ALL be read "
+                "from their local materialized paths with the read tool, "
                 "as reference material for implementing the requirement:\n"
                 + "\n".join(_lines) + "\n"
                 + (_images_analyzed_note + "\n" if _images else "")
@@ -2444,25 +2493,54 @@ def _probe_openapi_family(base_url: str, timeout: float) -> bool:
                 return True
     return False
 
-def _remember_probe_result(base: str, ok: bool) -> None:
-    """写入探测缓存：先清过期项，再按最旧优先淘汰，保持条数上限。"""
+def _business_probe_fail_threshold() -> int:
+    """同基址连续失败升级 ERROR 的阈值，可由 GRAPE_BUSINESS_API_PROBE_FAIL_THRESHOLD 覆盖。"""
+    try:
+        return max(1, int(os.environ.get("GRAPE_BUSINESS_API_PROBE_FAIL_THRESHOLD")
+                          or _BUSINESS_PROBE_FAIL_THRESHOLD))
+    except (TypeError, ValueError):
+        return _BUSINESS_PROBE_FAIL_THRESHOLD
+
+def _remember_probe_result(base: str, ok: bool, detail: dict | None = None) -> None:
+    """写入探测缓存：先清过期项，再按最旧优先淘汰，保持条数上限；保留诊断明细。"""
     now = time.monotonic()
     ttl = _business_probe_ttl()
     with _business_probe_lock:
-        _business_probe_cache[base] = (now, ok)
-        stale = [k for k, (ts, _) in _business_probe_cache.items() if now - ts >= ttl]
+        _business_probe_cache[base] = (now, ok, detail or {})
+        stale = [k for k, rec in _business_probe_cache.items() if now - rec[0] >= ttl]
         for k in stale:
             _business_probe_cache.pop(k, None)
         while len(_business_probe_cache) > _BUSINESS_PROBE_CACHE_MAX:
             oldest = min(_business_probe_cache, key=lambda k: _business_probe_cache[k][0])
             _business_probe_cache.pop(oldest, None)
 
-def _probe_business_api(base_url: str) -> bool:
-    """探测候选基址是否承载业务 API（health → openapi 端点族 → `/api/issues/mine`）。
+def _probe_detail(base: str) -> dict:
+    """取某基址最近一次探测诊断明细（无则空 dict）。"""
+    with _business_probe_lock:
+        record = _business_probe_cache.get(base)
+    if record and len(record) >= 3 and isinstance(record[2], dict):
+        return record[2]
+    return {}
 
-    Issue #3766：health/openapi 均不可用时，再用业务 router 真实注册的
-    `/api/issues/mine` 端点确认（未授权 401 视为业务 API，301/404/HTML 视为前端接管）。
-    结果按基址进程内缓存（TTL 默认 60s），同一任务/多次派发不重复探测。
+def _probe_fail_streak(base: str) -> int:
+    with _business_probe_lock:
+        return int(_business_probe_fail_streak.get(base, 0))
+
+def _classify_probe_error(elapsed: float, budget: float) -> str:
+    """按耗时把失败归类为 timeout（预算耗尽）或 unreachable（快速拒绝/误配）。"""
+    if budget > 0 and elapsed >= max(budget - 0.05, budget * 0.9):
+        return "timeout"
+    return "unreachable"
+
+def _probe_business_api(base_url: str) -> bool:
+    """探测候选基址是否承载业务 API（health → `/api/issues/mine`）。
+
+    Issue #3766：health 不可用时，再用业务 router 真实注册的 `/api/issues/mine`
+    端点确认（未授权 401 视为业务 API，301/404/HTML 视为前端接管）。
+    Issue #6023：默认链路移除 `/openapi.json`（公网返回 403 HTML，误判不可达）；
+    `/api/health` 2xx 即短路判可达，整体预算默认 3s 以覆盖慢 TLS/网关往返。
+    结果按基址进程内缓存（TTL 默认 60s），同一任务/多次派发不重复探测；
+    每次真实失败累计连续失败次数，驱动日志分级。
     """
     base = (base_url or "").strip().rstrip("/")
     if not base:
@@ -2473,25 +2551,79 @@ def _probe_business_api(base_url: str) -> bool:
         cached = _business_probe_cache.get(base)
         if cached and now - cached[0] < ttl:
             return cached[1]
-    deadline = now + _business_probe_timeout()
-    ok = _probe_health(base, max(0.05, deadline - time.monotonic()))
-    if not ok:
+    budget = _business_probe_timeout()
+    deadline = now + budget
+    stages: list[dict] = []
+    ok = False
+    for stage_name, stage_fn in (("health", _probe_health),
+                                 ("issues", _probe_business_issues)):
         remaining = deadline - time.monotonic()
-        if remaining >= 0.05:
-            ok = _probe_openapi_family(base, remaining)
-    if not ok:
-        # Issue #3766：health/openapi 均被 admin 前端拦截时，再用 Skill 真实调用的
-        # `/api/issues/mine` 端点确认，301→404 等前端接管签名判为不可用。
-        remaining = deadline - time.monotonic()
-        if remaining >= 0.05:
-            ok = _probe_business_issues(base, remaining)
-    _remember_probe_result(base, ok)
+        if remaining < 0.05:
+            stages.append({"stage": stage_name, "ok": False, "skipped": True,
+                           "elapsed_ms": 0.0, "error_type": "budget_exhausted"})
+            continue
+        started = time.monotonic()
+        try:
+            ok = bool(stage_fn(base, remaining))
+            error_type = "" if ok else _classify_probe_error(
+                time.monotonic() - started, remaining)
+        except Exception as exc:  # noqa: BLE001 - 单阶段异常降级为不可达
+            ok = False
+            error_type = type(exc).__name__
+        stages.append({
+            "stage": stage_name, "ok": ok, "skipped": False,
+            "elapsed_ms": round((time.monotonic() - started) * 1000, 1),
+            "error_type": error_type,
+        })
+        if ok:
+            break
+    detail = {
+        "base": base,
+        "stages": stages,
+        "elapsed_ms": round((time.monotonic() - now) * 1000, 1),
+    }
+    _remember_probe_result(base, ok, detail)
+    with _business_probe_lock:
+        if ok:
+            _business_probe_fail_streak.pop(base, None)
+        else:
+            _business_probe_fail_streak[base] = _business_probe_fail_streak.get(base, 0) + 1
     return ok
 
+def _should_log_probe_failure(base: str, trace_key: object) -> bool:
+    """同一 trace + 同一基址在 TTL 内只输出一次失败日志（Issue #6023 去重）。"""
+    now = time.monotonic()
+    ttl = _business_probe_ttl()
+    key = (trace_key, base)
+    with _business_probe_lock:
+        last = _business_probe_fail_log_cache.get(key)
+        if last is not None and now - last < ttl:
+            return False
+        _business_probe_fail_log_cache[key] = now
+        stale = [k for k, ts in _business_probe_fail_log_cache.items() if now - ts >= ttl]
+        for k in stale:
+            _business_probe_fail_log_cache.pop(k, None)
+    return True
+
+def _format_probe_stages(detail: dict) -> str:
+    """把单候选探测明细压成 `stage=result(elapsed,error)` 串，供结构化日志。"""
+    stages = detail.get("stages") or []
+    if not stages:
+        return "stage_detail=unavailable"
+    parts = []
+    for stage in stages:
+        result = "ok" if stage.get("ok") else (stage.get("error_type") or "fail")
+        if stage.get("skipped"):
+            result = f"skipped:{stage.get('error_type') or 'budget_exhausted'}"
+        parts.append(f"{stage.get('stage')}={result}({stage.get('elapsed_ms', 0)}ms)")
+    return "stages=[" + ", ".join(parts) + f"], total={detail.get('elapsed_ms', '?')}ms"
+
 def _clear_business_probe_cache() -> None:
-    """清空探测缓存（测试与配置热更新场景用）。"""
+    """清空探测缓存与失败计数/去重状态（测试与配置热更新场景用）。"""
     with _business_probe_lock:
         _business_probe_cache.clear()
+        _business_probe_fail_streak.clear()
+        _business_probe_fail_log_cache.clear()
 
 def _log_safe(level: str, message: str) -> None:
     """审计/诊断日志尽力而为，不因日志依赖异常影响基址解析。"""
@@ -2555,13 +2687,13 @@ def _select_local_business_base(public_url: str) -> tuple[str, str]:
     if _probe_business_api(local_base):
         return local_base, "local_business_port"
     _log_safe(
-        "info",
+        "debug",
         "prompt_builder: local business API candidate unreachable "
         f"({_redact_url(local_base)}); falling back to server_base_url")
     if public_url and _probe_business_api(public_url):
         return public_url, "server_base_url"
     _log_safe(
-        "warning",
+        "debug",
         "prompt_builder: no reachable business API candidate "
         f"(local={_redact_url(local_base)}, "
         f"server_base_url={_redact_url(public_url) or '-'}); "
@@ -2632,9 +2764,13 @@ def _resolve_business_base(runtime_id: int = 0) -> tuple[str, str]:
             if local is False:
                 return public_url, "server_base_url"
             return _select_local_business_base(public_url)
+        failed: list[tuple[str, str, dict]] = []
+        max_streak = 0
         for url, source in candidates:
             if _probe_business_api(url):
                 return url, source
+            failed.append((url, source, _probe_detail(url)))
+            max_streak = max(max_streak, _probe_fail_streak(url))
         # 没有任何候选通过探测：优先保留显式配置/server_base_url（运维声明的意图）。
         preferred = next(
             ((url, source) for url, source in candidates
@@ -2642,17 +2778,28 @@ def _resolve_business_base(runtime_id: int = 0) -> tuple[str, str]:
             candidates[0] if candidates else ("", ""),
         )
         if preferred[0]:
+            stage_detail = " | ".join(
+                f"{_redact_url(u)}({s}) {_format_probe_stages(d)}"
+                for u, s, d in failed
+            ) or "stage_detail=unavailable"
             message = (
                 "prompt_builder: business API injection guard failed — no reachable "
                 "business API candidate (checked: "
-                + ", ".join(f"{_redact_url(u)}({s})" for u, s in candidates)
-                + f"); falling back to {_redact_url(preferred[0])} ({preferred[1]}). "
-                "Fix task_business_api_url / gateway routing so /api/issues no longer "
+                + ", ".join(f"{_redact_url(u)}({s})" for u, s, _ in failed)
+                + f"; {stage_detail}; fail_streak={max_streak}/"
+                f"{_business_probe_fail_threshold()}). "
+                f"Falling back to {_redact_url(preferred[0])} ({preferred[1]}). "
+                "Fix task_business_api_url / gateway routing so /api/issues/mine no longer "
                 "returns 301→404 (Issue #3766)."
             )
             if mode == "strict":
                 raise BusinessApiGuardError(message)
-            _log_safe("error", message)
+            # Issue #6023：默认 WARNING 降噪；strict 直接阻断，同基址连续 N 次
+            # 真实失败才升 ERROR，保留 #3766 对 admin 前端误配的告警能力。
+            level = ("error" if max_streak >= _business_probe_fail_threshold()
+                     else "warning")
+            if _should_log_probe_failure(preferred[0], runtime_id):
+                _log_safe(level, message)
             return preferred[0], "unreachable_fallback"
         # 无任何候选（极端配置缺失）：远程 runtime 不得注入本机回环。
         if local is False:
@@ -2854,24 +3001,31 @@ def _collect_comment_media_for_injection(repo_key: str, owner: str, repo: str, i
         lines.append(f"- ⚠️ attachment collection failed: {collect_error}")
     return "\n".join(lines) + "\n"
 
-# ===== Issue #1731：业务 API 基址可用性探测 =====
+# ===== Issue #1731 / #6023：业务 API 基址可用性探测 =====
 # 本机 runtime 场景下 GRAPE_PORT 可能指向 runtime 网关（如 8083），直接把它当作
 # 业务基址会让 issues/knowledge/repos 全量 404。返回回环候选前先探测业务端点，
 # 失败即跳过并回退 server_base_url。
-# 取值依据（MR !1145 Critical-3，均为内网实测口径）：
-# - 1.0s：单机回环 /api/health + /openapi.json 实测 P99 约 12~40ms（本机 20k issue 压测环境），
-#   1s 取其 ~25 倍余量，同时把「业务口不可达」的最坏等待限制在派发可接受的量级。
+# 取值依据（Issue #6023 公网实测口径）：
+# - 3.0s：公网 TLS 握手 + 网关往返常超过旧 1.0s 共享预算，导致 health 探针被
+#   deadline 截断后误判不可达。3s 覆盖慢链路，同时仍把最坏等待限制在派发可接受量级。
 # - 60s：与仓库内其它事件级缓存（PR 存在性、媒体注入）同量级，覆盖一次派发风暴内复用，
 #   又能在端口修好后一分钟内自愈。
 # - 64：按「单部署最多几十个候选基址（本机口 + server_base_url + 少数多地址）」取整，
 #   超出按最旧淘汰，避免长驻进程无界增长。
-_BUSINESS_PROBE_DEFAULT_TIMEOUT = 1.0   # 秒；整体探测预算（health + openapi 共享）
+# - 3：同一基址连续 3 次真实探测失败才把日志从 WARNING 升为 ERROR（strict 仍直接阻断）。
+_BUSINESS_PROBE_DEFAULT_TIMEOUT = 3.0   # 秒；整体探测预算（health → issues 共享）
 
 _BUSINESS_PROBE_DEFAULT_TTL = 60.0      # 秒；同一候选基址的进程内探测结果缓存
 
 _BUSINESS_PROBE_CACHE_MAX = 64          # 缓存条数上限（长驻进程防无界增长）
 
-_business_probe_cache: dict = {}
+_BUSINESS_PROBE_FAIL_THRESHOLD = 3      # 同基址连续真实失败次数，达到即升 ERROR
+
+_business_probe_cache: dict = {}        # base -> (ts, ok, detail)
+
+_business_probe_fail_streak: dict = {}  # base -> 连续真实探测失败次数
+
+_business_probe_fail_log_cache: dict = {}  # (trace_key, base) -> 最近失败日志时间
 
 _business_probe_lock = threading.Lock()
 

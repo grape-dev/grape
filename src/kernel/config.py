@@ -1098,6 +1098,25 @@ GRAPE_TRANSIENT_RETRY_BASE = max(1, int(os.environ.get("GRAPE_TRANSIENT_RETRY_BA
 GRAPE_TRANSIENT_RETRY_MAX_DELAY = max(1, int(os.environ.get("GRAPE_TRANSIENT_RETRY_MAX_DELAY", "300") or 300))
 GRAPE_TRANSIENT_RETRY_BUDGET = max(0, int(os.environ.get("GRAPE_TRANSIENT_RETRY_BUDGET", "900") or 900))
 
+
+def dispatch_transient_retry_max() -> int:
+    """Issue #5098：派发期瞬时不可达（离线/心跳过期/后端降级）的最大重试次数。
+
+    与 ``GRAPE_TRANSIENT_RETRY_MAX``（执行期模型流重试）相互独立：
+    - ``GRAPE_DISPATCH_TRANSIENT_RETRY_MAX``：默认 3；``0`` = 关闭派发期瞬时重试
+      （退化为立即判死，保持库外旧行为）。
+    运行期读取：每次判定都读 env，避免在 import 期固化导致改配置需重启。
+    非法值/空值回退默认 3，不炸模块 import（service 是认领/派发热路径依赖）。
+    """
+    raw = (os.environ.get("GRAPE_DISPATCH_TRANSIENT_RETRY_MAX", "") or "").strip()
+    if not raw:
+        return 3
+    try:
+        return max(0, int(raw))
+    except (TypeError, ValueError):
+        return 3
+
+
 # ===== Admin Console =====
 ADMIN_CONSOLE_URL = os.environ.get("ADMIN_CONSOLE_URL", "").rstrip("/")
 ADMIN_BETA_APPLY_API_KEY = os.environ.get("ADMIN_BETA_APPLY_API_KEY", "")
