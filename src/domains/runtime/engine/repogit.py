@@ -4060,7 +4060,7 @@ def _baseline_probe_ttl_seconds() -> float:
     """基线补推幂等缓存 TTL（秒）：GRAPE_BASELINE_PUSH_PROBE_TTL，缺省/非法/非正 → 300。
 
     300 为经验值（#6189 交付基线补推族）。
-    <undecided: 需要交付间远端清空/重置事件的时间间隔分布（p50/p99）实测来收敛 TTL>。
+    <undecided: 需要远端基线被清空→探测确认的时间间隔分布（p50/p99）实测来收敛 TTL>。
     """
     raw = os.environ.get("GRAPE_BASELINE_PUSH_PROBE_TTL", "")
     try:

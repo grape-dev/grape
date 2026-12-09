@@ -160,3 +160,29 @@ def test_chat_task_manager_propagates_error_category():
     finally:
         with ChatTaskManager._lock:
             ChatTaskManager._tasks.pop(tid, None)
+
+# ── MR 3454 C-2：退避基数/上限 env 化（GRAPE_CHAT_MODEL_RETRY_BACKOFF_BASE/_MAX）──
+def test_model_retry_backoff_env_helpers_default_and_overrides(monkeypatch):
+    from src.domains.runtime.agents import executor as ex
+    # 默认：基数 2 / 上限 8（经验值，登记 docs/issue-6009/pending-values.md）
+    assert ex._model_retry_backoff_base() == 2
+    assert ex._model_retry_backoff_max() == 8.0
+    # env 覆盖
+    monkeypatch.setenv("GRAPE_CHAT_MODEL_RETRY_BACKOFF_BASE", "3")
+    monkeypatch.setenv("GRAPE_CHAT_MODEL_RETRY_BACKOFF_MAX", "20")
+    assert ex._model_retry_backoff_base() == 3
+    assert ex._model_retry_backoff_max() == 20.0
+    # 脏值回退默认
+    monkeypatch.setenv("GRAPE_CHAT_MODEL_RETRY_BACKOFF_BASE", "junk")
+    monkeypatch.setenv("GRAPE_CHAT_MODEL_RETRY_BACKOFF_MAX", "-1")
+    assert ex._model_retry_backoff_base() == 2
+    assert ex._model_retry_backoff_max() == 8.0
+
+
+def test_model_retry_backoff_delay_formula_matches_env():
+    from src.domains.runtime.agents.executor import (
+        _model_retry_backoff_base, _model_retry_backoff_max)
+    # 与代码口径一致：_delay = min(base ** (ra - 1), max)
+    for ra in range(1, 6):
+        assert min(_model_retry_backoff_base() ** (ra - 1),
+                   _model_retry_backoff_max()) == min(2 ** (ra - 1), 8)

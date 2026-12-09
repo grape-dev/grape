@@ -1060,6 +1060,30 @@ _RUNTIME_CONTRACT_ISSUE_VARS = ("ACCOUNT", "GRAPE_ISSUE_ID", "GRAPE_WORK_BRANCH"
 # 连续 N 次全缺说明派发侧整条链路丢 env（正是 #3905 的生产形态），必须升级为 ERROR。
 RUNTIME_CONTRACT_STREAK_ALERT = int(os.environ.get("GRAPE_ENV_CONTRACT_STREAK_ALERT", "10") or 10)
 
+
+def _model_retry_backoff_base() -> int:
+    """Issue #6009 瞬时失败退避基数：GRAPE_CHAT_MODEL_RETRY_BACKOFF_BASE，缺省/非法/<1 → 2。
+
+    2 为经验值（未命中五源），登记 docs/issue-6009/pending-values.md。
+    """
+    try:
+        return max(1, int(os.environ.get("GRAPE_CHAT_MODEL_RETRY_BACKOFF_BASE", "2") or 2))
+    except (TypeError, ValueError):
+        return 2
+
+
+def _model_retry_backoff_max() -> float:
+    """Issue #6009 瞬时失败退避上限（秒）：GRAPE_CHAT_MODEL_RETRY_BACKOFF_MAX，缺省/非法/<=0 → 8。
+
+    8 为经验值（未命中五源），登记 docs/issue-6009/pending-values.md。
+    """
+    try:
+        val = float(os.environ.get("GRAPE_CHAT_MODEL_RETRY_BACKOFF_MAX", "8") or 8)
+    except (TypeError, ValueError):
+        return 8.0
+    return val if val > 0 else 8.0
+
+
 _contract_streak: dict = {}
 _contract_streak_lock = threading.Lock()
 
@@ -2119,8 +2143,14 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
             _mf_retry = {"category": "unknown", "retryable": False}
             log.warning(f"{label}model failure classify failed: {_mfce}")
         if _mf_retry.get("category") in RETRYABLE_CATEGORIES:
+            # Issue #6009 退避数值五源化：基数 2 / 上限 8s 均为经验值（未命中五源），已
+            # env 化为 GRAPE_CHAT_MODEL_RETRY_BACKOFF_BASE/_MAX（与 GRAPE_CHAT_MODEL_RETRY_MAX
+            # 同族），登记 docs/issue-6009/pending-values.md。
+            # <undecided: 需要公共池上游瞬时失败恢复时间的分布实测来收敛退避基数与上限>。
+            _backoff_base = _model_retry_backoff_base()
+            _backoff_max = _model_retry_backoff_max()
             for _ra in range(1, int(model_retry_max) + 1):
-                _delay = min(2 ** (_ra - 1), 8)
+                _delay = min(_backoff_base ** (_ra - 1), _backoff_max)
                 log.warning(
                     f"{label}{backend.name} transient model failure "
                     f"(category={_mf_retry.get('category')}), retrying "
