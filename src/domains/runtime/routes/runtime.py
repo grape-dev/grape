@@ -979,6 +979,15 @@ class HeartbeatBody(BaseModel):
     log_lines: list[LogLineBody] = []
     probe_results: dict = {}  # {engine_name: {status, latency, last_probe, error}}
 
+def _log_line_rid_fallback(runtime_ids: list[int]) -> int:
+    """Issue #6492：log_lines 行内未携带 runtime_id 时的回退归属。
+
+    心跳 runtime_ids 恰为单值 → 该值即行级归属（凭据下唯一在线 runtime，
+    无歧义）；多值凭据没有行级归属线索，不猜——落 0，新 worker 行内打标
+    上线后自愈。
+    """
+    return runtime_ids[0] if len(runtime_ids) == 1 else 0
+
 
 class TaskStartBody(BaseModel):
     pass
@@ -1867,12 +1876,15 @@ def _heartbeat_impl(body: HeartbeatBody, request: Request, credential_id: int):
         # 因没有仓库维度而不会出现在用户面（平台/进程类日志归 L2/L3）。
         # Issue #6492：worker 侧已在日志行上带执行上下文打标的 task_id /
         # runtime_id（旧 worker 不带 → 空/0，行为与现状一致），行内值优先，
-        # 正文抽取兜底；runtime_id 不再恒 0。
+        # 正文抽取兜底；runtime_id 缺失时再由心跳 runtime_ids 单值回退
+        # （多值不猜 → 0），不再恒 0。
+        _fb_rid = _log_line_rid_fallback(body.runtime_ids)
         try:
             from src.domains.insight import public as _obs_public
             _recs = [{"ts": (ll.ts or now), "level": ll.level, "component": "worker",
                       "msg": ll.message, "source": _wname or f"worker-{credential_id}",
-                      "task_id": ll.task_id or "", "runtime_id": ll.runtime_id or 0}
+                      "task_id": ll.task_id or "",
+                      "runtime_id": (ll.runtime_id or 0) or _fb_rid}
                      for ll in body.log_lines]
             _obs_public.ingest_logs(_recs, default_source=_wname or f"worker-{credential_id}")
         except Exception as _ole:

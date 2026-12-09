@@ -15,7 +15,7 @@
 
 1. **写入侧逐行打标**（`src/domains/runtime/routes/runtime.py` 心跳落库段）：
    - `LogLineBody` 增加可选 `task_id` 字段（worker 侧上报时按执行上下文填）。
-   - 服务端心跳落库时 `runtime_id` 用上报凭据下在线的 runtime（心跳 `runtime_ids`）解析，行内显式 `runtime_id` 优先。
+   - 服务端心跳落库时行内显式 `runtime_id` 优先；行内缺失时用心跳 `runtime_ids` 回退解析——恰为单值时落该值（凭据下唯一在线 runtime，行级归属无歧义），多值不猜（落 0，新 worker 行内打标上线后自愈）。
 2. **worker 侧逐行注入**（`src/domains/runtime/engine/agent.py`）：
    - `_WorkerLogHandler.emit` 从 LogRecord 读 contextvar 绑定的 task_id（`log_context` 扩展 task_id 维度）与 task 行 runtime_id。
    - `_execute_task` 的 `log_context` 增加 task_id/runtime_id 绑定。
