@@ -9026,8 +9026,13 @@ def friendly_failure_hint(task: dict | None) -> tuple[str, str]:
             log_failure(_mf, session_id=str(task.get("agent_session_id") or task.get("id") or ""),
                         model=_model, elapsed_ms=_elapsed_ms, attempts=_attempts,
                         source="friendly_failure_hint")
+            # B2 数值五源：重试上限真值 = GRAPE_TRANSIENT_RETRY_MAX（src/kernel/config.py:1096，
+            # env 可覆盖，默认 3）——与 chat 瞬态重试同一来源，不再写死 3；
+            # attempts>0 才展示分母，无重试记录时保持 0（不虚报上限）。
+            from src.kernel.config import GRAPE_TRANSIENT_RETRY_MAX as _RETRY_MAX
             _hint = format_user_message(
-                _mf, attempts=_attempts, max_retries=(3 if _attempts else 0),
+                _mf, attempts=_attempts,
+                max_retries=(_RETRY_MAX if _attempts else 0),
                 elapsed_ms=_elapsed_ms, model=_model, can_resume=_can_resume)
             _action = {
                 CATEGORY_QUOTA: "请在「自定义模型」配置自有 API-Key 后重试，或等待额度刷新",

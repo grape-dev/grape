@@ -1,5 +1,5 @@
 {
-  "files_scanned": 955,
+  "files_scanned": 959,
   "stats": {
     "total": 62,
     "bare": 62,
@@ -154,7 +154,7 @@
     },
     {
       "file": "src/api/a2a_dispatch.py",
-      "line": 1767,
+      "line": 1809,
       "func": "_clarify_task_id_for_event",
       "host": "api",
       "status": "bare",
@@ -167,7 +167,7 @@
     },
     {
       "file": "src/api/a2a_dispatch_idempotency.py",
-      "line": 453,
+      "line": 458,
       "func": "_find_fingerprint_duplicate_impl",
       "host": "api",
       "status": "bare",
@@ -180,7 +180,7 @@
     },
     {
       "file": "src/api/a2a_dispatch_idempotency.py",
-      "line": 554,
+      "line": 575,
       "func": "_claim_dispatch_fingerprint_impl",
       "host": "api",
       "status": "bare",
@@ -193,7 +193,7 @@
     },
     {
       "file": "src/api/a2a_dispatch_idempotency.py",
-      "line": 576,
+      "line": 597,
       "func": "_claim_dispatch_fingerprint_impl",
       "host": "api",
       "status": "bare",
@@ -206,7 +206,7 @@
     },
     {
       "file": "src/api/a2a_dispatch_idempotency.py",
-      "line": 769,
+      "line": 920,
       "func": "check_issue_closed",
       "host": "api",
       "status": "bare",
@@ -219,7 +219,7 @@
     },
     {
       "file": "src/api/a2a_dispatch_idempotency.py",
-      "line": 796,
+      "line": 947,
       "func": "_read_issue_lifecycle_status",
       "host": "api",
       "status": "bare",

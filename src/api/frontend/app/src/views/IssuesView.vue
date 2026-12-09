@@ -1159,11 +1159,16 @@ function issueStateBadge(tk) {
     style = 'background:transparent;color:var(--t3);border:1px dashed var(--t3)'
   } else if (raw === 'open' || raw === 'opened' || raw === 'reopen' || raw === 'reopened') {
     label = t('status.issue_state_open')
-    style = 'background:rgba(52,199,89,.12);color:#248a3d;border:1px solid rgba(52,199,89,.28)'
+    // B2：徽标色改走主题令牌（--c-success 明暗双主题各自取值），alpha 用 color-mix（R-Δ1：token 拼不上 rgba 后缀）
+    style =
+      'background:color-mix(in srgb, var(--c-success) 12%, transparent);color:var(--c-success);' +
+      'border:1px solid color-mix(in srgb, var(--c-success) 28%, transparent)'
   } else if (raw === 'closed') {
     label = t('status.issue_state_closed')
+    // B2：closed 中性灰同走令牌（--c-text-2/--c-text-3），不再写死浅色系 rgba/hex
     style =
-      'background:rgba(142,142,147,.16);color:#636366;border:1px solid rgba(142,142,147,.3)'
+      'background:color-mix(in srgb, var(--c-text-3) 16%, transparent);color:var(--c-text-2);' +
+      'border:1px solid color-mix(in srgb, var(--c-text-3) 30%, transparent)'
   } else {
     label = raw
     style = 'background:transparent;color:var(--t3);border:1px solid var(--t3)'
