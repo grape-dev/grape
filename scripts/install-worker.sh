@@ -1404,6 +1404,45 @@ if [ "$ROOT_MODE" = "1" ]; then
   fi
 fi
 
+# ===== 5.7 安装 jq（技能链路取字段依赖；root 自动装，普通用户提示）=====
+# coding-runbook / grape-test-coding 的 CASES 判定普遍以 `jq -r` 提取 CLI 字段；
+# 镜像若带 exit-3 占位桩，链路静默取空并引发下游失败（Issue #6422）。
+# 判据是实跑 `--version` + 最小取值，不看 `command -v`（占位桩同样命中 which）。
+_jq_ok() {
+  command -v jq >/dev/null 2>&1 \
+    && jq --version >/dev/null 2>&1 \
+    && [ "$(echo '{"a":1}' | jq -r .a 2>/dev/null)" = "1" ]
+}
+install_jq() {
+  if _jq_ok; then
+    log "jq already usable ($(jq --version 2>/dev/null))"
+    return 0
+  fi
+  if [ "$ROOT_MODE" = "1" ]; then
+    log "Installing jq (runtime skill field extraction dependency)..."
+    if command -v apt-get >/dev/null 2>&1; then
+      apt-get update -qq >/dev/null 2>&1 || true
+      apt-get install -y -qq jq >/dev/null 2>&1 || log "Warning: apt jq install failed"
+    elif command -v yum >/dev/null 2>&1; then
+      yum install -y -q jq >/dev/null 2>&1 || log "Warning: yum jq install failed"
+    elif command -v apk >/dev/null 2>&1; then
+      apk add --no-cache jq >/dev/null 2>&1 || log "Warning: apk jq install failed"
+    else
+      log "Warning: neither apt/yum/apk found, cannot auto-install jq"
+    fi
+    if _jq_ok; then
+      log "jq installed ($(jq --version 2>/dev/null))"
+    else
+      log "Warning: jq still unusable after install -- skill pipelines will warn at worker startup (Issue #6422)"
+    fi
+  else
+    log "Hint: no usable jq detected (needed by skill pipelines for field extraction). To enable, re-run this script as root (add --root), or manually run:"
+    log "  sudo apt-get install -y jq   # or: sudo yum install -y jq / sudo apk add jq"
+    log "  (without jq the worker still runs, but coding-runbook step parsing will warn)"
+  fi
+}
+install_jq
+
 
 # ===== 5.8 codearts 目录信任预配置（Issue #471 C2）=====
 # codearts CLI 的 folder-trust 闸门在无 TTY（systemd/nohup）环境下对未信任

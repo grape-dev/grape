@@ -11,9 +11,16 @@ ARG TEMPLATES_REF=main
 # 系统依赖——gcc/g++ 编译 C 扩展（bcrypt/cffi 等）
 # git/curl/ca-certificates：模板同步（scripts/sync_templates.sh 走 git clone）、
 # 配置种子兜底下载、TLS 证书链
+# jq：技能链路（coding-runbook / grape-test-coding）以 `jq -r` 提取 CLI 字段；
+# 镜像内缺真实 jq（占位桩）时链路静默取空（Issue #6422）
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    gcc g++ git curl ca-certificates && \
+    gcc g++ git curl ca-certificates jq && \
     rm -rf /var/lib/apt/lists/*
+
+# 构建期断言：jq 必须是真实可执行（`--version` 成功 + 最小取值还原 1）。
+# 占位桩（非零退出）或空输出在此直接让构建失败，坏镜像不进入 worker（Issue #6422）。
+RUN jq --version \
+    && test "$(echo '{"a":1}' | jq -r .a)" = "1"
 
 # Python 依赖（Issue #699 Phase 0: pyproject.toml replaces requirements.txt）
 # 安装全部可选依赖（mysql + obs + im），生产部署需全部功能
