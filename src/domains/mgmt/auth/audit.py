@@ -29,6 +29,7 @@ EVENT_TYPES = frozenset({
     "unbind",                      # 第三方解绑
     "transfer_bind",               # 绑定转移到另一个账号（此前不在白名单 → 转移动作没有任何审计行）
     "login_rename",                # 第三方登录名变更（Issue #497：external_id 不变、login 变）
+    "nickname_sync",               # 登录回流同步展示昵称（Issue #6416：仅未手动接管的账号）
     "account_disabled",            # 账号禁用
     "account_restored",            # 账号恢复
     "account_locked",              # 账号锁定

@@ -497,13 +497,24 @@ def update_last_login_at(user_id: str) -> None:
     except Exception as e:
         log.warning(f"Update last_login_at failed: {e}")
 
-def update_profile(user_id: str, nickname: "str | None" = None, avatar_url: "str | None" = None) -> bool:
-    """更新昵称/头像。"""
+def update_profile(user_id: str, nickname: "str | None" = None, avatar_url: "str | None" = None,
+                   nickname_override: "int | None" = None) -> bool:
+    """更新昵称/头像。
+
+    Issue #6416：显式提交昵称即声明手动意图——非空置 ``nickname_override=1``
+    （登录回流不再覆盖），空串复位 0（恢复跟随 external_name）。只更新头像时
+    ``nickname`` 为 None，标记不动。``nickname_override`` 允许调用方直接指定。
+    """
     updates = []
     params = []
     if nickname is not None:
         updates.append("nickname=?")
         params.append(nickname)
+        if nickname_override is None:
+            nickname_override = 1 if nickname.strip() else 0
+    if nickname_override is not None:
+        updates.append("nickname_override=?")
+        params.append(int(nickname_override))
     if avatar_url is not None:
         updates.append("avatar_url=?")
         params.append(avatar_url)
@@ -1514,6 +1525,56 @@ def sync_external_login_on_rename(
 
     log.info(f"OAuth login name synced: user {grape_user_id} {provider} {old_login} -> {new_login}")
     return True
+
+
+def sync_nickname_on_login(grape_user_id: str, provider: str, external_name: str) -> bool:
+    """登录回流同步展示昵称（Issue #6416）。
+
+    GitCode 改名后 ``external_identities.external_name`` 随登录刷新，本函数把它
+    写回 ``grape_accounts.nickname``。只在同时满足以下条件时更新：
+    ``external_name`` 非空、账号未被手动接管（``nickname_override=0``）、且与当前
+    昵称不同。空值跳过，避免 provider 偶发不下发昵称时清空展示。
+
+    返回 True 表示写库成功（调用方据此刷新账号对象供 JWT/重定向使用）；无需同步
+    或失败返回 False——失败只告警，绝不阻断登录。
+    """
+    new_name = (external_name or "").strip()
+    if not new_name:
+        return False
+    try:
+        with db_lock:
+            c = _mg_db.cursor()
+            c.execute(
+                "SELECT nickname, nickname_override FROM grape_accounts WHERE id=?",
+                (grape_user_id,),
+            )
+            row = c.fetchone()
+        if not row:
+            return False
+        old_name = row[0] or ""
+        if row[1] or new_name == old_name:
+            return False
+        with db_lock:
+            c = _mg_db.cursor()
+            c.execute(
+                "UPDATE grape_accounts SET nickname=?, updated_at=datetime('now') WHERE id=?",
+                (new_name, grape_user_id),
+            )
+            _mg_db.commit()
+    except Exception as e:
+        log.warning(f"Sync nickname failed for user {grape_user_id} provider {provider}: {e}")
+        return False
+
+    try:
+        from src.domains.mgmt.auth.audit import log_audit
+        log_audit("nickname_sync", user_id=grape_user_id,
+                  detail={"provider": provider, "old": old_name, "new": new_name})
+    except Exception as e:
+        log.warning(f"Sync audit nickname_sync failed for user {grape_user_id}: {e}")
+
+    log.info(f"OAuth login nickname synced: user {grape_user_id} {provider} {old_name!r} -> {new_name!r}")
+    return True
+
 
 def mark_identity_expired(grape_user_id: str, provider: str) -> bool:
     """Issue #372 R10: 标记 token 过期（status=4），保留 token 供用户查看原账号。
