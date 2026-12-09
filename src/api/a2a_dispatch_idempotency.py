@@ -105,6 +105,11 @@ __all__ = [
     "check_issue_closed",
     "check_issue_lifecycle",
     "check_issue_state_consistency",
+    # Issue #6227: dispatch-time same-source idempotency (event seq first).
+    "A2A_SOURCE_DUPLICATE_REASON",
+    "compute_source_dispatch_key",
+    "claim_source_dispatch",
+    "record_same_source_skip",
     "A2A_ISSUE_STATUS_DRIFT_REASON",
     "ISSUE_TASK_BLOCK_CODES",
     # Issue #5260: closed Issue follow-up handoff gate.
@@ -496,21 +501,29 @@ def _row_id(repo_key: str, fingerprint: str) -> str:
 
 
 def claim_dispatch_fingerprint(repo_key: str, issue_number, agent: str,
-                               fingerprint: str, window_seconds: int | None = None) -> tuple:
+                               fingerprint: str, window_seconds: int | None = None,
+                               bind_event_seq: int = 0) -> tuple:
     """尝试占位 fingerprint（A13：结果单点埋点）。
 
     返回 ``("claimed", 0)`` 表示本路派发获得执行权；
     ``("duplicate", {"seq": N, "status": "...", "fingerprint": ...})`` 表示窗口内
     已有派发（同键并发只有一路成功）；``("degraded", 0)`` 表台账不可用时放行。
+
+    ``bind_event_seq`` 非 0 时把「校验 + 绑定 running」合并进同一台账事务：
+    首次 INSERT 直接用该 seq 落 ``event_seq``/``status=running``，窗口过期或失败
+    回收的 UPDATE 也一次性绑定该 seq，避免 claim 与 bind 分属两次事务期间崩溃
+    残留 ``event_seq=0`` 空占位阻塞后续合法重派（Issue #6227 复审）。
     """
     out = _claim_dispatch_fingerprint_impl(repo_key, issue_number, agent,
-                                           fingerprint, window_seconds)
+                                           fingerprint, window_seconds,
+                                           bind_event_seq=bind_event_seq)
     _metrics_fingerprint_inc("claim", str(out[0] or "unknown"))
     return out
 
 
 def _claim_dispatch_fingerprint_impl(repo_key: str, issue_number, agent: str,
-                                     fingerprint: str, window_seconds: int | None = None) -> tuple:
+                                     fingerprint: str, window_seconds: int | None = None,
+                                     bind_event_seq: int = 0) -> tuple:
     if not (repo_key and fingerprint):
         return "claimed", 0
     window = fingerprint_window_seconds() if window_seconds is None else int(window_seconds)
@@ -522,6 +535,13 @@ def _claim_dispatch_fingerprint_impl(repo_key: str, issue_number, agent: str,
     num = _issue_num(issue_number)
     _row = _row_id(repo_key, fingerprint)
     try:
+        _bind_seq = int(bind_event_seq or 0)
+    except (TypeError, ValueError):
+        _bind_seq = 0
+    # 绑定语义：bind_event_seq>0 即「校验加锁 + 置 running」同事务落定。
+    _init_event_seq = _bind_seq if _bind_seq > 0 else 0
+    _init_status = "running" if _bind_seq > 0 else "claimed"
+    try:
         db, lock = _rt_pair()
         with lock:
             c = db.cursor()
@@ -531,9 +551,9 @@ def _claim_dispatch_fingerprint_impl(repo_key: str, issue_number, agent: str,
                     "INSERT INTO grape_t_a2a_dispatch_fingerprint "
                     "(id, repo_key, fingerprint, issue_id, agent_type, event_seq, status, "
                     "window_seconds, first_seen_at, last_seen_at) "
-                    "VALUES (?,?,?,?,?,0,'claimed',?,?,?)",
+                    "VALUES (?,?,?,?,?,?,?,?,?,?)",
                     (_row, repo_key, fingerprint, f"#{num}", str(agent or ""),
-                     window, now, now))
+                     _init_event_seq, _init_status, window, now, now))
                 db.commit()
                 return "claimed", 0
             except Exception:  # noqa: BLE001 - 唯一键冲突/方言差异统一走复查
@@ -544,9 +564,10 @@ def _claim_dispatch_fingerprint_impl(repo_key: str, issue_number, agent: str,
             # 2) 已有行：窗口过期则条件 UPDATE 抢占（原子，只有一路 rowcount=1）。
             c.execute(
                 "UPDATE grape_t_a2a_dispatch_fingerprint "
-                "SET last_seen_at=?, event_seq=0, status='claimed', window_seconds=?, "
+                "SET last_seen_at=?, event_seq=?, status=?, window_seconds=?, "
                 "first_seen_at=? WHERE repo_key=? AND fingerprint=? AND first_seen_at < ?",
-                (now, window, now, repo_key, fingerprint, cutoff_s))
+                (now, _init_event_seq, _init_status, window, now,
+                 repo_key, fingerprint, cutoff_s))
             if int(getattr(c, "rowcount", 0) or 0) > 0:
                 db.commit()
                 return "claimed", 0
@@ -599,9 +620,9 @@ def _claim_dispatch_fingerprint_impl(repo_key: str, issue_number, agent: str,
                 _c = db.cursor()
                 _c.execute(
                     "UPDATE grape_t_a2a_dispatch_fingerprint "
-                    "SET event_seq=0, status='claimed', last_seen_at=?, first_seen_at=? "
+                    "SET event_seq=?, status=?, last_seen_at=?, first_seen_at=? "
                     "WHERE repo_key=? AND fingerprint=? AND event_seq=?",
-                    (now, now, repo_key, fingerprint, _seq))
+                    (_init_event_seq, _init_status, now, now, repo_key, fingerprint, _seq))
                 _ok = int(getattr(_c, "rowcount", 0) or 0) > 0
                 db.commit()
             if _ok:
@@ -723,6 +744,136 @@ def record_dispatch_block_skip(repo_key: str, issue_number, agent: str,
             issue_id=f"#{_issue_num(issue_number)}" if issue_number else "")
     except Exception as exc:  # noqa: BLE001
         log.warning(f"a2a fingerprint: record {_code} skip failed: {exc}")
+    return detail
+
+
+# ---------------------------------------------------------------------------
+# Issue #6227：派发入口同源幂等（event seq 优先，a2a 业务去重键兜底）
+# ---------------------------------------------------------------------------
+
+A2A_SOURCE_DUPLICATE_REASON = "duplicate_same_source"
+
+# 源事件 seq 字段优先级：结构化 handoff 首选 source_event_seq，兼容既有
+# source_seq / ref_seq。逐字段取第一个非零值。
+_SOURCE_SEQ_KEYS = ("source_event_seq", "source_seq", "ref_seq")
+# a2a 业务去重键兜底字段（payload 内）；与 _VOLATILE_KEYS 中剔除的派生键不同，
+# 这些是落库时显式写入的业务幂等标识。
+_SOURCE_BIZ_KEYS = ("idempotency_key", "dispatch_fingerprint", "fingerprint")
+
+
+def _source_seq_and_scope(payload) -> tuple:
+    """从 payload 取源事件 seq 与其 scope（无则返回 ``(0, "")``）。
+
+    Issue #6227：同一源事件在同一 scope 内可跨 Issue 关联，scope 参与去重键，
+    避免不同 seq 域（live/archive）的同号 seq 被误合并。
+    """
+    if not isinstance(payload, dict):
+        return 0, ""
+    for _key in _SOURCE_SEQ_KEYS:
+        try:
+            _seq = int(payload.get(_key) or 0)
+        except (TypeError, ValueError):
+            _seq = 0
+        if _seq > 0:
+            _scope = str(payload.get(f"{_key}_scope")
+                         or payload.get("source_seq_scope")
+                         or payload.get("ref_seq_scope") or "").strip()
+            return _seq, _scope
+    return 0, ""
+
+
+def compute_source_dispatch_key(repository, issue_number, agent, payload) -> str:
+    """同源派发去重键：``a2asrc:<sha256(repo|issue|agent|basis)>``。
+
+    ``basis`` 取值优先级：
+    1. **event seq 优先**：payload 源事件 seq（``source_event_seq`` / ``source_seq``
+       / ``ref_seq``）非 0 → ``seq:<scope>:<seq>``；
+    2. **a2a 业务去重键兜底**：``idempotency_key`` / ``dispatch_fingerprint`` /
+       ``fingerprint`` 非空 → ``biz:<key>``；
+    3. 两者皆无 → 返回空串（无法判定同源，不拦截；title/summary 仅佐证）。
+
+    命名空间 ``a2asrc:`` 与落库侧 ``a2afp:`` 指纹台账隔离，互不复用。
+    """
+    seq, scope = _source_seq_and_scope(payload)
+    if seq > 0:
+        basis = f"seq:{scope}:{seq}"
+    else:
+        _p = payload if isinstance(payload, dict) else {}
+        biz = ""
+        for _key in _SOURCE_BIZ_KEYS:
+            biz = str(_p.get(_key) or "").strip()
+            if biz:
+                break
+        if not biz:
+            return ""
+        basis = f"biz:{biz}"
+    repo = str(repository or "").strip().lower()
+    num = _issue_num(issue_number)
+    role = str(agent or "").strip().lower()
+    digest = hashlib.sha256(f"{repo}|{num}|{role}|{basis}".encode("utf-8")).hexdigest()[:32]
+    return "a2asrc:" + digest
+
+
+def claim_source_dispatch(repo_key: str, issue_number, agent: str, payload: dict,
+                          event_seq: int, window_seconds: int | None = None) -> tuple:
+    """原子抢占「同源派发权」；返回 ``(kind, info)``。
+
+    - ``("claimed", 0)``：本事件获得派发权（已绑定事件 seq）；
+    - ``("duplicate", {seq, status, ...})``：同源事件已在 running/completed 窗口内；
+    - ``("no_key", 0)``：无同源判据/无事件 seq（放行）；
+    - ``("degraded", 0)``：台账异常（放行，由其它门禁兜底）。
+
+    同源判据只取派发入口已携带的 ``payload``（``evt`` 的 payload/payload_raw），
+    不再回读 ``events``：evt 未带同源键即视为无法判定同源（no_key 放行），避免
+    多余的事件直读。同源键复用 ``claim_dispatch_fingerprint`` 的
+    ``UNIQUE(repo_key, fingerprint)`` 跨进程原子占位，并以 ``bind_event_seq`` 把
+    「校验 + 置 running」合并进同一台账事务，杜绝 claim→bind 分属两事务期间崩溃
+    残留 ``event_seq=0`` 空占位阻塞合法重派。同一事件 seq 再次到达时台账指向
+    自身，按 duplicate 拦截（同一事件只允许一个派发会话）。
+    """
+    try:
+        _seq = int(event_seq or 0)
+    except (TypeError, ValueError):
+        _seq = 0
+    if _seq <= 0:
+        return "no_key", 0
+    key = compute_source_dispatch_key(repo_key, issue_number, agent, payload)
+    if not key:
+        return "no_key", 0
+    kind, info = claim_dispatch_fingerprint(
+        repo_key, issue_number, agent, key, window_seconds, bind_event_seq=_seq)
+    if kind != "claimed":
+        return kind, (info if isinstance(info, dict) else {})
+    return "claimed", 0
+
+
+def record_same_source_skip(repo_key: str, issue_number, agent: str, info: dict,
+                            title: str = "", summary: str = "") -> str:
+    """同源重复派发跳过留痕（``event_skipped`` + 日志），detail 固定可读。
+
+    title/summary 仅作同源佐证写入 detail（截断），不作为拦截判据本身。
+    """
+    _seq = 0
+    try:
+        _seq = int((info or {}).get("seq") or 0)
+    except (TypeError, ValueError):
+        _seq = 0
+    detail = (f"target={agent} existing_seq={_seq} "
+              f"status={(info or {}).get('status', '')} "
+              f"dedup_reason={(info or {}).get('dedup_reason') or 'same_source'}")
+    _t = str(title or "").strip()
+    _s = str(summary or "").strip()
+    if _t:
+        detail += f" title={_t[:80]!r}"
+    if _s:
+        detail += f" summary={_s[:80]!r}"
+    try:
+        from src.api.event_store import append_skipped_event
+        append_skipped_event(
+            repo_key, "a2a_event", A2A_SOURCE_DUPLICATE_REASON, detail,
+            issue_id=f"#{_issue_num(issue_number)}" if issue_number else "")
+    except Exception as exc:  # noqa: BLE001
+        log.warning(f"a2a same-source: record skip failed: {exc}")
     return detail
 
 

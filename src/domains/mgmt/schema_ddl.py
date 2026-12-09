@@ -1076,3 +1076,78 @@ CREATE TABLE IF NOT EXISTS grape_t_org_repo_sync (
     updated_at      TEXT DEFAULT (datetime('now'))
 )
 """
+
+# ===== [devbox pull-worker 机器池 2026-12] 安装机池 + 安装记录审计表 =====
+# 表归 mgmt（写路径 src/domains/mgmt/routes/install.py，同域读写）。
+# 新装库由 db_setup _NEW_TABLES 直接建出；存量库靠注册式迁移
+# mgmt/migrations/install_pool_tables.py（版本号 202612070004）补建。
+# 单机默认容量单源：DDL 默认值与路由层常量共用本常量，避免两处字面量漂移。
+# B2 (QA r16): 1 = strictly serial installs per host -- a self-evident
+# conservative floor while the measured capacity requirement sits on the
+# decision list; admin sets a real capacity per host at creation, and the
+# route-level default is env-tunable
+# (GRAPE_INSTALL_HOST_DEFAULT_MAX_INSTANCES in routes/install.py).
+INSTALL_HOST_DEFAULT_MAX_INSTANCES = 1
+_INSTALL_HOSTS_DDL = f"""
+CREATE TABLE IF NOT EXISTS grape_t_install_hosts (
+    id                 TEXT PRIMARY KEY,   -- uuid7（Python 侧生成，禁自增——同 patrol_findings 等新表硬性要求）
+    name               TEXT NOT NULL DEFAULT '',
+    credential_id      INTEGER NOT NULL DEFAULT 0,  -- uid-guard: allow machine-pool local FK to runtime_credentials.id (same column convention as agent_runtimes.credential_id; not a cross-process uid carrier)
+    max_instances      INTEGER NOT NULL DEFAULT {INSTALL_HOST_DEFAULT_MAX_INSTANCES},
+    platform           TEXT NOT NULL DEFAULT 'devbox',
+    enabled            INTEGER NOT NULL DEFAULT 1,
+    current_instances  INTEGER NOT NULL DEFAULT 0,
+    last_install_at    TEXT NOT NULL DEFAULT '',
+    last_error         TEXT NOT NULL DEFAULT '',
+    -- 2026-12-07 (migration 202612070006): controller origin this machine reported at
+    -- claim time (its own bootstrap --server, self-reported and allowlist-checked).
+    -- Dispatch prefers it so internal and public hosts each get an address they can
+    -- actually reach; '' means "never reported" -> fall back to the configured default.
+    last_server_url    TEXT NOT NULL DEFAULT '',
+    created_at         TEXT NOT NULL DEFAULT (datetime('now'))
+)
+"""
+
+"""grape_t_install_records.credential_id: see inline uid-guard exemption on the column line."""
+# A7 大表（架构守护 2026-12-08 QA 复审 Medium）：grape_t_install_records 是持续增长
+# 的安装审计/队列表。回收与认领路径只扫 status IN ('pending','dispatched') 的非终态
+# 子集（热集与池规模同阶，不随历史行数线性放大），终态行为审计留存。
+#: 五源⑤ <undecided: 需要运维给出安装记录保留期与归档口径（保留期 / 按 created_at
+#: 分区或冷表归档）>，定值后在此补保留策略（分区/归档 DDL）；现无自动清理。
+_INSTALL_RECORDS_DDL = """
+CREATE TABLE IF NOT EXISTS grape_t_install_records (
+    id                 TEXT PRIMARY KEY,   -- uuid7（Python 侧生成，禁自增；时间序可排序，ORDER BY id 即按入队序）
+    owner_name         TEXT NOT NULL DEFAULT '',
+    host_id            TEXT NOT NULL DEFAULT '',   -- grape_t_install_hosts.id（uuid 引用）
+    credential_id      INTEGER NOT NULL DEFAULT 0,  -- uid-guard: allow install-record local FK (runtime_credentials.id of the user credential being installed; DB-internal, same convention as agent_runtimes.credential_id)
+    token_cipher       TEXT NOT NULL DEFAULT '',
+    device_name        TEXT NOT NULL DEFAULT '',
+    status             TEXT NOT NULL DEFAULT 'pending',
+    exit_code          INTEGER,
+    failure_reason     TEXT NOT NULL DEFAULT '',
+    log_excerpt        TEXT NOT NULL DEFAULT '',
+    created_at         TEXT NOT NULL DEFAULT (datetime('now')),
+    dispatched_at      TEXT NOT NULL DEFAULT '',
+    finished_at        TEXT NOT NULL DEFAULT ''
+)
+"""
+# F4 索引（架构守护 2026-12-08 第 10 轮）: install_records 是持续增长审计/队列表，
+# 扫描路径: ①机器认领轮询 host_id+status 过滤 ②reclaim sweep 的 pending/dispatched
+# 过滤（_PENDING_RECLAIM_SECONDS 视窗）③管理台按 host 列表。复合 (host_id, status)
+# 对 ①② 两路径都是窄扫描，列序 host_id 在前对 ③ 前缀复用。单语句独立常量：
+# db_setup._create_tables 的 db.execute() 与迁移 ensure 的 executescript() 均可直接吃
+# （SQLite 单语句 execute 兼容；MySQL 游标 _CREATE_INDEX_RE 特判转存在性检查）。
+# IF NOT EXISTS 幂等，与表 DDL 同款。
+_INSTALL_RECORDS_IDX_DDL = """
+CREATE INDEX IF NOT EXISTS grape_t_install_records_host_status_idx
+    ON grape_t_install_records (host_id, status)
+"""
+# [CS4-15 双轨第 17 轮] reclaim sweep 只按 status 过滤（'pending','dispatched'），
+# 复合索引前导列 host_id 用不上 → 持续增长的审计/队列表上全表扫描，且该 sweep 跑在
+# 每次 /api/install/pending 轮询的 db_lock 内，历史行越多越拖慢认领。status 前导
+# 单列索引让该扫描面走索引。单语句独立常量（同上款：db_setup 单语句 execute 与
+# 迁移 ensure 均可直接吃；IF NOT EXISTS 幂等）。
+_INSTALL_RECORDS_STATUS_IDX_DDL = """
+CREATE INDEX IF NOT EXISTS grape_t_install_records_status_idx
+    ON grape_t_install_records (status)
+"""

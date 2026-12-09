@@ -26,6 +26,68 @@ REASON_UNHEALTHY = "engine_unhealthy"
 REASON_FAILURE_RATE = "engine_failure_rate_exceeded"
 REASON_MISSING = "engine_missing"
 REASON_ELIGIBLE = "eligible"
+# Issue #6209：任务书仓内基线版本分叉（派发单/日志结构化原因码）。
+REASON_SKILL_VERSION_FORK = "skill_version_fork"
+REASON_SKILL_VERSION_ALIGNED = "skill_version_aligned"
+REASON_SKILL_VERSION_BASELINE_UNAVAILABLE = "skill_version_baseline_unavailable"
+
+
+def build_skill_version_fork_detail(check: dict | None) -> dict:
+    """把任务书仓内基线比对结论压成派发单结构化明细（Issue #6209）。
+
+    对齐既有 dispatch detail 口径：``reason_code`` + 两处版本 + 两处来源，
+    供错误体/场景页/日志共用，不在调用点手写拼接。
+    """
+    check = check if isinstance(check, dict) else {}
+    fork = bool(check.get("fork"))
+    _available = bool(check.get("available"))
+    # Issue #6209 review：分叉 → fork 原因码；不可用（无基线可比）不得标成
+    # 「已对齐」——若派发单消费 reason_code 会误报为一致，需独立原因码。
+    if fork:
+        _reason_code = REASON_SKILL_VERSION_FORK
+    elif not _available:
+        _reason_code = REASON_SKILL_VERSION_BASELINE_UNAVAILABLE
+    else:
+        _reason_code = REASON_SKILL_VERSION_ALIGNED
+    detail = {
+        "reason_code": _reason_code,
+        "fork": fork,
+        "kind": str(check.get("kind") or "baseline_unavailable"),
+        "available": _available,
+        "package": str(check.get("package") or "unknown"),
+        "baseline": str(check.get("baseline") or "unknown"),
+        "source": str(check.get("source") or ""),
+        "repo_key": str(check.get("repo_key") or ""),
+        "branch": str(check.get("branch") or ""),
+        "path": str(check.get("path") or ""),
+        "reason": str(check.get("reason") or ""),
+    }
+    loc = f"{detail['repo_key'] or '-'}@{detail['branch'] or '-'}:{detail['path'] or '-'}"
+    if fork:
+        detail["summary"] = (
+            f"技能版本分叉：物化快照 version={detail['package']}（来源=platform_registered）"
+            f" 与任务书仓内基线 version={detail['baseline']}（来源={detail['source'] or 'taskbook_repo'} "
+            f"{loc}）不一致，已阻断执行")
+    elif detail["available"]:
+        detail["summary"] = (
+            f"技能版本一致：物化快照 version={detail['package']} 与任务书仓内基线 "
+            f"version={detail['baseline']}（{loc}）一致")
+    else:
+        detail["summary"] = (
+            f"任务书仓内基线不可用（{detail['reason'] or 'baseline_unavailable'}），"
+            f"不阻断执行；物化快照 version={detail['package']}")
+    return detail
+
+
+def format_skill_version_fork_detail(check: dict | None) -> str:
+    """任务书仓内基线比对单行文本（运行日志/来源行共用，Issue #6209）。"""
+    d = build_skill_version_fork_detail(check)
+    return (f"skill_version fork={int(d['fork'])} kind={d['kind']} "
+            f"package={d['package']} baseline={d['baseline']} "
+            f"source={d['source'] or '-'} "
+            f"repo={d['repo_key'] or '-'} branch={d['branch'] or '-'} "
+            f"path={d['path'] or '-'}")
+
 
 _REASON_PRIORITY = (REASON_MISSING, REASON_OFFLINE, REASON_FAILURE_RATE, REASON_UNHEALTHY)
 

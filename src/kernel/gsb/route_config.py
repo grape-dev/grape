@@ -119,7 +119,7 @@ PUBLIC_PRIMITIVES: dict[str, tuple[str, ...]] = {
         # 补齐历史欠账（docs/weekly-11/rds-upgrade-execution-status.md 记录的既有红：
         # public 面逐批增长而镜像未跟随）。语义效应单向：provider.decide_mode 对 public
         # 原语恒取 lib（本期无 remote 传输通道），补齐后不再有原语落进默认 remote 分支。
-        "account_auth_row", "account_id_by_platform_login", "account_id_by_username",
+        "account_auth_row", "account_id_by_platform_login",
         "account_id_by_username_ci_any", "account_id_by_username_first_any",
         "account_id_by_username_valid_any", "account_name_rows_by_ids",
         "account_names_by_ids", "account_username_by_id_any",
@@ -333,6 +333,7 @@ PUBLIC_PRIMITIVES: dict[str, tuple[str, ...]] = {
         "cloud_sandboxes_active_count", "cloud_sandboxes_capacity_count",
         "columns_exist",
         "credential_brief", "credential_health_rows_any", "credential_id_by_name_any",
+        "credential_id_by_uid_any",
         "credential_id_uid_pairs", "credential_ids_visible", "credential_scope_owner",
         "credential_uid_by_id", "credential_usage_log_insert_many",
         "credential_usage_log_prune", "dashboard_avg_durations",

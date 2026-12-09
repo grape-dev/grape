@@ -51,6 +51,82 @@ def distributed_lock(name: str, ttl: int = 600):
     return run_with_distributed_lock(name, ttl=ttl)
 
 
+def reject_pull_credential(request, token: str, reason: str,
+                           detail: dict | None = None) -> None:
+    """Pull-credential 401/429 unified exit shared with the runtime auth chain
+    (A9, QA 2026-12-08 r14: the install-pool endpoints used the same rta_
+    bearer chain but their 401s bypassed the IP failure budget of #4347 and
+    the credential reject ledger of #3878/#3751, splitting revocation
+    semantics across two chains).
+
+    Self-contained on public-side primitives only (read_one_any +
+    auth_failure_budget + insight ledger) so mgmt installs can adopt it
+    without importing runtime route internals. Budget summary + ledger row +
+    429 when throttled, plain 401 otherwise -- same observable behaviour as
+    runtime._reject_credential for the anonymous/badprefix/not-found paths;
+    pull-specific reasons (wrong_type / host_disabled) are ledger labels and
+    count toward the IP budget like any other credential failure.
+    """
+    from fastapi import HTTPException as _HX
+    from fastapi.requests import Request as _Req
+    _d = detail or {"code": 401, "message": "invalid runtime credential"}
+    if not isinstance(request, _Req):
+        raise _HX(status_code=401, detail=_d)
+    from src.domains.runtime.routes.auth_failure_budget import auth_failure_gate as _gate
+    from src.domains.runtime.routes.runtime import (
+        _auth_failure_key, _auth_throttled_exc, _client_ip)  # same-domain re-export
+    ip = _auth_failure_key(request)
+    _banned = _gate.check_banned(ip)
+    if _banned:
+        raise _auth_throttled_exc(_banned)
+    import hashlib as _hl
+    row = None
+    hash8 = "badprefix"
+    if token:
+        if not token.startswith("rta_"):
+            reason = "bad_prefix"
+        else:
+            h = _hl.sha256(token.encode()).hexdigest()
+            hash8 = h[:8]
+            # one read serves both the budget fingerprint and the ledger row
+            row = read_one_any("runtime_credential_row_by_hash", (h,))
+            if row and (row[3] or "") != "active":
+                reason = "inactive" if reason in ("bad_prefix",) else reason
+    fp = "none"
+    _record = None
+    ip_log = _client_ip(request)
+    _path = request.url.path if request.url else ""
+    method = (request.method or "").upper()
+    try:
+        from src.domains.insight.public import (
+            clean_runtime_credential_ip as _cip,
+            clean_runtime_credential_path as _cpath,
+            record_runtime_credential_reject as _rec,
+            token_fingerprint as _tfp)
+        ip_log = _cip(ip_log)
+        _path = _cpath(_path)
+        fp = _tfp(token) if token else "none"
+        _record = _rec
+    except Exception as _ie:  # noqa: BLE001 - diagnostics must not change the 401
+        log.debug(f"pull credential reject diagnostics unavailable: {_ie}")
+    credential_id = int(row[0]) if row else 0
+    credential_status = str(row[3] or "") if row else ""
+    outcome = _gate.record_failure(ip, fp, _path)
+    if outcome.log_line:
+        log.warning(outcome.log_line + f" pull reason={reason} hash8={hash8}"
+                    f" cred_id={credential_id} status={credential_status}")
+    if _record is not None:
+        try:
+            _record(token=token, ip=ip_log, method=method, path=_path,
+                    reason=reason, credential_id=credential_id,
+                    credential_status=credential_status)
+        except Exception as _le:  # noqa: BLE001
+            log.debug(f"pull credential reject ledger skipped: {_le}")
+    if outcome.retry_after:
+        raise _auth_throttled_exc(outcome.retry_after)
+    raise _HX(status_code=401, detail=_d)
+
+
 def available() -> bool:
     """本域 lib 是否可用：**必须配置了本域自有 DSN**（`uses_own_dsn`）。
 
@@ -1721,6 +1797,44 @@ def credential_id_by_name_any(name: str) -> str | None:
     return str(row[0]) if row else None
 
 
+def credential_id_by_uid_any(credential_uid: str) -> int | None:
+    """按凭据 uid 反查 DB 内部 id（任意拓扑/可移植方言）。
+
+    uid 是唯一跨边界标识；mgmt 安装池建 host 行时需要 ``runtime_credentials.id``
+    作本地外键（id 只落本行，不出库），反查收敛到本域具名查询。uid 为空返回 None。
+    """
+    _uid = (credential_uid or "").strip()
+    if not _uid:
+        return None
+    row = read_one_any("runtime_credential_id_by_uid", (_uid,))
+    return int(row[0]) if row else None
+
+
+def active_sandbox_credential_ids(owner_name: str, platform: str) -> list[int]:
+    """owner 名下全部 active 沙箱平台凭据 id（任意拓扑/可移植方言）。
+
+    [DevBox 409 闸门 12-02] runtime_credentials 归 runtime 域——mgmt 进程的
+    devbox 路由必须经本面读，直连本进程主库（mgmt 库）会查到空影表，
+    上限闸形同虚设（实测连发多枚，relay Key 配额泄漏）。
+    闸门只限"自动换发"凭据：是否自动由 mgmt 侧 Provider relay 档案判定，
+    故取全量 id 而非 LIMIT 1。
+    """
+    _o = (owner_name or "").strip()
+    if not _o or not platform:
+        return []
+    rows = read_all_any("active_sandbox_credentials_by_owner", (_o, platform))
+    return [int(r[0]) for r in (rows or [])]
+
+
+def runtime_credential_owner_name(credential_id) -> str:
+    """按凭据 id 取 owner_name（吊销回收链反查 owner 用；查不到回 ''）。"""
+    try:
+        row = read_one_any("runtime_credential_owner_by_id", (credential_id,))
+    except Exception:
+        return ""
+    return str(row[0]) if row else ""
+
+
 def purge_env_credential_any(env_name: str) -> dict[str, Any]:
     """按凭据名清理 DevStage 环境的 runtime 半区（任意拓扑 + 域内事务）。
 
@@ -2710,6 +2824,7 @@ __all__ = ['distributed_lock', 'reconcile_pipeline_progress', 'create_task_via_i
            # P3-5f 写原语（skill / 凭据）
            "update_skill_content", "update_skill_obs", "update_skill_category_tags", "insert_skill", "create_skill_row",
            "delete_skill_row", "delete_skill_by_id", "adjust_skill_like_count",
+           "credential_id_by_uid_any",
            "insert_runtime_credential", "rename_runtime_credential",
            "set_runtime_credential_scope", "delete_runtime_credential",
            "upsert_repo_credential", "clear_repo_credential",
@@ -3284,6 +3399,26 @@ _ANY_QUERIES: dict[str, str] = {
     # 任务维度取该轮全部消息（chat 任务状态/SSE 兜底：跨机器或进程重启后内存无常驻任务）
     # chat 配置面（引擎/技能下拉）：三张表都归 runtime，mgmt 进程直查会 1146 → 下拉永远空
     'runtime_credential_type_by_id': "SELECT cred_type FROM runtime_credentials WHERE id=?",
+    # [DevBox 409 闸门修复 12-02] runtime_credentials 归 runtime 域：mgmt 的 devbox
+    # 路由曾用 session_manager 直查本表——查的是 mgmt 库里的空影表，
+    # 每用户一枚的上限闸永远放行（zjj 实测连发三枚）。改走本 public 面具名查询。
+    # 复数版不带 LIMIT：闸门只限"自动换发"凭据，owner 名下全部 active 平台凭据
+    # 都要取回，由 mgmt 侧按 relay 档案过滤（手动外部 Key 凭据不受限）。
+    'active_sandbox_credentials_by_owner':
+        "SELECT id FROM runtime_credentials WHERE owner_name=? AND cred_type='sandbox' "
+        "AND platform=? AND status='active'",
+    'runtime_credential_owner_by_id':
+        "SELECT owner_name FROM runtime_credentials WHERE id=?",
+    # mgmt 安装池建 host 行：uid 出库、id 只落本地外键（REQ-D01 注册幂等）。
+    # 删除按 uid 兜底，供铸凭据后插入失败的回滚分支使用。
+    'runtime_credential_id_by_uid':
+        "SELECT id FROM runtime_credentials WHERE credential_uid=?",
+    'runtime_credential_delete_by_uid':
+        "DELETE FROM runtime_credentials WHERE credential_uid=?",
+    # [DevBox 已生成态 12-03] Runtimes 页 DevBox 第四卡「已生成」视图：mgmt 的
+    # devbox status 端点按 id 取 name/scope（不回 secret）。只读小表点查。
+    'runtime_credential_brief_by_id':
+        "SELECT name, scope FROM runtime_credentials WHERE id=?",
     # G-02（A11 裁定 2026-11-17：grape_t_cloud_sandboxes 归 runtime）：mgmt 吊销链 409 门禁
     # 的低频读点改走本 public 面。mgmt 侧禁止再直连该表（foreign_table_refs 收缩方向）。
     # [跨域拆解 2026-11-18] 原来的具名查询用子查询读 mgmt 的 sandbox_provider_config ——
@@ -3297,8 +3432,12 @@ _ANY_QUERIES: dict[str, str] = {
     'runtime_credential_owner_name_by_id': "SELECT owner_name FROM runtime_credentials WHERE id=?",
     'runtime_credential_scope_by_token': (
         "SELECT id, scope FROM runtime_credentials WHERE token_hash=? AND status='active'"),
+    'runtime_credential_row_by_hash': (
+        "SELECT id, name, device_name, status FROM runtime_credentials WHERE token_hash=?"),
     'runtime_credential_all_ids': "SELECT id FROM runtime_credentials",
     'runtime_credential_uid_by_id': "SELECT credential_uid FROM runtime_credentials WHERE id=?",
+    'runtime_credential_status_seen_by_id':
+        "SELECT status, last_seen_at FROM runtime_credentials WHERE id=?",
     'runtime_credential_id_uid_pairs': "SELECT id, credential_uid FROM runtime_credentials",
 
     'agent_runtime_online_by_cred': "SELECT 1 FROM agent_runtimes WHERE credential_id=? AND status='online' LIMIT 1",

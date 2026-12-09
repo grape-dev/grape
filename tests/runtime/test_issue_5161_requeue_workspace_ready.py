@@ -476,3 +476,35 @@ class TestClaimSideAgentsRepairHelper:
         assert out["restored"] is True
         assert out["base_has"] is True
         assert (ws / "AGENTS.md").read_text(encoding="utf-8") == "# repo agents"
+
+
+def test_requeue_preflight_carries_skill_origin(tmp_path, monkeypatch):
+    """Issue #6233：requeue 预检自建 evt 必须带上技能来源，避免一致性校验
+    source 回退 bound 覆盖 context_named/explicit 标注。"""
+    base = _base_tree(tmp_path)
+    ws = tmp_path / "issues/6233/sre"
+    monkeypatch.setattr(repogit, "repo_base_dir", lambda rk: str(base))
+    monkeypatch.setattr(scheduler, "_requeue_task_token", lambda rk, tid: "")
+
+    def _ensure(repo_key, agent_type, num, **kw):
+        (ws / ".git").mkdir(parents=True)
+        (ws / "AGENTS.md").write_text("# repo agents", encoding="utf-8")
+        return str(ws)
+
+    captured = {}
+
+    def _materialize(ws_arg, repo_key, agent_type, skill, evt, issue_id, prompt,
+                     engine_name=""):
+        captured["evt"] = dict(evt)
+        sk = ws / ".skills" / skill
+        sk.mkdir(parents=True, exist_ok=True)
+        (sk / "SKILL.md").write_text("# skill", encoding="utf-8")
+        return prompt
+
+    monkeypatch.setattr(repogit, "ensure_issue_worktree", _ensure)
+    monkeypatch.setattr(event_pipeline, "_materialize_direct_workdir", _materialize)
+
+    res = _preflight(cwd=str(ws), skill="sre-check", skill_id=11,
+                     env_extra=json.dumps({"GRAPE_SKILL_ORIGIN": "context_named"}))
+    assert res["status"] == "rebuilt", res
+    assert captured["evt"]["_skill_origin"] == "context_named"

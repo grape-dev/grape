@@ -36,6 +36,7 @@ class ChatTask:
         self.finished_at = 0.0
         self.final_text = ""
         self.error = ""
+        self.error_code = ""
         self._lock = threading.Lock()
         self._cancelled = False
 
@@ -90,11 +91,19 @@ class ChatTask:
         # 序列化为 SSE data 行
         if isinstance(data, str):
             text = data
+            payload = {"type": evt_type, "text": text}
         elif isinstance(data, dict):
             text = data.get("text", str(data))
+            payload = {"type": evt_type, "text": text}
+            # Issue #6009：透传稳定错误类别/上游响应码/耗时，前端按类别渲染专属提示。
+            for _k in ("error_code", "category", "upstream_status", "elapsed_ms",
+                       "retryable", "can_resume"):
+                if _k in data:
+                    payload[_k] = data[_k]
         else:
             text = str(data)
-        sse_line = json.dumps({"type": evt_type, "text": text}, ensure_ascii=False)
+            payload = {"type": evt_type, "text": text}
+        sse_line = json.dumps(payload, ensure_ascii=False)
         self.events.append(sse_line)
         with self._lock:
             subs = list(self.subscribers)
@@ -183,6 +192,8 @@ class ChatTaskManager:
             task = cls._tasks.get(task_id)
         if not task:
             return
+        if evt_type == "error" and isinstance(data, dict):
+            task.error_code = str(data.get("error_code") or data.get("category") or "")
         task.push_event(evt_type, data)
 
     @classmethod
@@ -268,7 +279,12 @@ class ChatTaskManager:
                 elif evt_type == "error":
                     # 不 break — 让 agent_fn 继续执行到 done，
                     # 使 stream_agent 内部的 session 失效重试逻辑有机会生效。
-                    task.error = str(data)
+                    if isinstance(data, dict):
+                        task.error = str(data.get("text", data))
+                        task.error_code = str(data.get("error_code") or "")
+                    else:
+                        task.error = str(data)
+                        task.error_code = ""
                     if task.status != "done":
                         task.status = "error"
             if task.cancelled:
@@ -337,6 +353,7 @@ class ChatTaskManager:
             "status": task.status,
             "text": task.final_text,
             "error": task.error,
+            "error_code": task.error_code,
         }
 
     @classmethod

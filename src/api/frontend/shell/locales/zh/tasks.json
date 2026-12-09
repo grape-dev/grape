@@ -63,7 +63,10 @@
     "reason_issue_closed": "Issue 已关闭",
     "reason_reassigned": "已转派",
     "reason_bot_takeover": "Bot 已接管",
-    "tag_failed": "失败待处置"
+    "tag_failed": "失败待处置",
+    "issue_state_open": "开启",
+    "issue_state_closed": "已关闭",
+    "issue_state_unknown": "状态未知"
   },
   "section": {
     "pending": "待处理",

@@ -63,7 +63,10 @@
     "reason_issue_closed": "Issue closed",
     "reason_reassigned": "Reassigned",
     "reason_bot_takeover": "Bot takeover",
-    "tag_failed": "Failed"
+    "tag_failed": "Failed",
+    "issue_state_open": "Open",
+    "issue_state_closed": "Closed",
+    "issue_state_unknown": "Unknown"
   },
   "section": {
     "pending": "Pending",

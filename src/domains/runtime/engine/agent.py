@@ -3546,6 +3546,13 @@ def _submit_linked_repo_prs(task: dict, env: dict, main_repo_key: str = ""):
         return
 
     _token = _get_task_token(task)
+    # Issue #6189 QA 复审：交付入口显式清理基线补推幂等缓存，避免长驻 worker
+    # 跨交付沿用旧探测状态。
+    try:
+        from src.domains.runtime.engine import repogit as _repogit_cache
+        _repogit_cache.clear_baseline_push_cache()
+    except Exception:
+        pass
     _main_repo_key = main_repo_key or (task.get("repo_key") or "")
     _issue_num = ""
     try:
@@ -3630,13 +3637,21 @@ def _submit_linked_repo_prs(task: dict, env: dict, main_repo_key: str = ""):
                     _results.append({"repo_key": _rk, "status": "failed", "reason": "commit failed"})
                     continue
 
-            # 6. push（token 经 http.extraheader 注入，不落盘）
-            from src.domains.runtime.engine.repogit import _run_git
-            _r_push = _run_git(
-                ["-C", _wt_dir, "push", "origin", f"HEAD:refs/heads/{_wt_branch}"],
-                token=_token, timeout=120, repo_key=_rk)
-            if _r_push is None or _r_push.returncode != 0:
-                _err = (_r_push.stderr[:300] if _r_push else "git exec failed") if _r_push else "git exec failed"
+            # 6. push（统一受控入口：分支租约 + preflight + 基线补推，Issue #6189）
+            from src.domains.runtime.engine import branch_guard
+            with branch_guard.branch_lease(_rk, _wt_branch) as _lease:
+                if not _lease.get("ok"):
+                    _why = _lease.get("reason") or "branch_locked"
+                    log.warning(f"linked PR: branch lease rejected {_rk}:{_wt_branch}: "
+                                f"{_why}")
+                    _results.append({"repo_key": _rk, "status": "failed",
+                                     "reason": f"branch lease: {_why}"})
+                    continue
+                _r_push = branch_guard.guarded_push(
+                    _rk, _wt_branch, _wt_dir, token=_token,
+                    requested_branch=_base_branch)
+            if not _r_push.get("ok"):
+                _err = _r_push.get("message") or "git push failed"
                 log.warning(f"linked PR: push failed {_rk}: {_err}")
                 _entry = {"repo_key": _rk, "status": "failed", "reason": f"push: {_err[:100]}"}
                 # Issue #6045：写路径 push 失败若为仓库归档，归一为结构化证据并观测。
@@ -3750,11 +3765,20 @@ def _materialize_worker_skill(task: dict, env: dict, prompt: str, skill_dir: str
         _skill_notes = []
         # Issue #1635：来源溯源 + 双向漂移校验（scope 由 skill_id 解析，失败则跳过）
         _skill_id = int(task.get("skill_id") or 0)
-        _skill_scope = ""
+        # Issue #6209 review：worker 无库时 get_skill_by_id 依赖服务端 mgmt DB，
+        # 解析失败会使 scope 未知 → 任务书比对不启用（fail-open）。优先以任务载荷
+        # 携带的 scope/归属/注册路径兜底（服务端 claim 时随载荷下发），DB 可解析时再覆盖。
+        _skill_scope = str(task.get("skill_scope") or task.get("scope") or "")
+        _skill_owner = str(task.get("skill_owner") or "")
+        _skill_path = str(task.get("skill_path") or "")
         try:
             if _skill_id:
                 from src.domains.mgmt.public import get_skill_by_id  # 跨域走 owner public
-                _skill_scope = (get_skill_by_id(_skill_id) or {}).get("scope") or ""
+                _sk = get_skill_by_id(_skill_id) or {}
+                _skill_scope = _sk.get("scope") or _skill_scope
+                # Issue #6209：仓内技能归属/注册路径，供任务书仓内基线解析。
+                _skill_owner = _sk.get("owner_id") or _skill_owner
+                _skill_path = _sk.get("skill_path") or _skill_path
         except Exception as _sse:
             log.warning(f"[skill] scope resolve failed: {_sse}")
         _skill_meta: dict = {}
@@ -3993,6 +4017,38 @@ def _materialize_worker_skill(task: dict, env: dict, prompt: str, skill_dir: str
                     task.get("agent_type") or ""))
             except Exception as _sme:
                 log.warning(f"[skill] drift/source build failed: {_sme}")
+        # Issue #6209：任务书引用目标仓/分支内基线版本比对（仅 repo scope）。
+        if _final_skill and _final_scope == "repo":
+            try:
+                from src.domains.runtime.engine.skill_materialize import (
+                    evaluate_taskbook_version)
+                _host_repo = str(task.get("repo_key") or "")
+                _tb_repo = str((env or {}).get("GRAPE_TARGET_REPO")
+                               or task.get("target_repo") or "")
+                _tb_branch = str((env or {}).get("GRAPE_TARGET_REPO_BRANCH")
+                                 or task.get("target_branch") or "")
+                if not _tb_repo:
+                    _tb_repo = _skill_owner or _host_repo
+                # 仅目标仓 == 宿主仓时才回退宿主工作分支；跨仓回退会误取宿主分支
+                # 判错基线（Issue #6209 review [低]）。
+                if not _tb_branch and _tb_repo and _tb_repo == _host_repo:
+                    _tb_branch = str((env or {}).get("GRAPE_WORK_BRANCH") or "")
+                _, _tb_check = evaluate_taskbook_version(
+                    skill_dir, _final_skill, repo_key=_tb_repo, branch=_tb_branch,
+                    agent_type=task.get("agent_type") or "",
+                    skill_path=_skill_path)
+                _skill_meta["taskbook"] = _tb_check
+                _skill_meta["version_ok"] = not _tb_check.get("fork")
+                from src.domains.runtime.engine.dispatch_decision import (
+                    format_skill_version_fork_detail)
+                _tb_line = format_skill_version_fork_detail(_tb_check)
+                if _tb_check.get("fork"):
+                    log.error(f"[skill] task {task.get('id')} version fork: "
+                              f"{_tb_check.get('reason')}")
+                else:
+                    log.info(f"[skill] task {task.get('id')} version baseline: {_tb_line}")
+            except Exception as _tbe:
+                log.warning(f"[skill] taskbook baseline check failed: {_tbe}")
         task["_skill_materialize_meta"] = _skill_meta
     except Exception as e:
         log.warning(f"skill materialize failed: {e}")
@@ -4238,10 +4294,12 @@ async def _skill_consistency_gate(client, tid: str, task: dict, skill_dir: str, 
             _extra_dirs = _esd(_backend_for_engine(engine_name))
         except Exception as _ede:
             log.warning(f"task {tid}: engine skill dirs resolve failed: {_ede}")
+        _mm = task.get("_skill_materialize_meta") or {}
         _sv = verify_skill_execution_consistency(
             task.get("skill") or "", skill_dir, task.get("skill_fallback") or None,
-            extra_scan_dirs=_extra_dirs)
-        _mm = task.get("_skill_materialize_meta") or {}
+            extra_scan_dirs=_extra_dirs,
+            taskbook_check=(_mm.get("taskbook") or None),
+            skill_origin=str((env or {}).get("GRAPE_SKILL_ORIGIN") or ""))
         try:
             await client.report_messages(tid, [build_skill_source_message(
                 _sv.get("bound", ""), _sv.get("actual", ""), _sv.get("source", ""),
@@ -4258,7 +4316,15 @@ async def _skill_consistency_gate(client, tid: str, task: dict, skill_dir: str, 
             # 577 个文件齐备、resolve 成功，任务仍然报 not materialized）。
             _healed = False
             _b = (task.get("skill") or "").strip()
-            if _b and skill_dir:
+            # Issue #6209 review：任务书仓内基线版本分叉（source=taskbook_version_fork）
+            # 是内容层面的门禁结论，官方源自愈只会把「同名官方技能」重新落盘——
+            # 若仓内技能与官方同名（resolve_official_skill_path 命中），自愈成功会
+            # 直接放行而绕过 fail-closed（AC1）。分叉禁止自愈，直接拒绝。
+            _fork_blocked = (_sv.get("source") == "taskbook_version_fork")
+            if _fork_blocked:
+                log.error(f"[skill] task {tid}: version fork detected, "
+                          f"self-heal disabled (refuse to bypass fail-closed)")
+            if _b and skill_dir and not _fork_blocked:
                 try:
                     from src.kernel.config import resolve_official_skill_path as _rosp_h
                     from src.domains.runtime.engine.skill_materialize import (

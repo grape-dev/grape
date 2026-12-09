@@ -47,17 +47,21 @@
         </div>
         <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 8px; font-size: 12px">
           <div :title="selectedProvider.platform"><span style="color: var(--t3)">Platform:</span> {{ selectedProvider.platform }}</div>
-          <div :title="selectedProvider.endpoint"><span style="color: var(--t3)">API URL:</span> <span class="mono">{{ truncate(selectedProvider.endpoint, 30) }}</span></div>
+          <div v-if="!isAutoDevbox(selectedProvider)" :title="selectedProvider.endpoint"><span style="color: var(--t3)">API URL:</span> <span class="mono">{{ truncate(selectedProvider.endpoint, 30) }}</span></div>
           <div :title="selectedProvider.scope"><span style="color: var(--t3)">Scope:</span> {{ selectedProvider.scope === 'global' ? (t('sbx.scope_global')) : (selectedProvider.scope === 'repo' ? (t('sbx.scope_repo')) : (t('sbx.scope_user'))) }}</div>
           <div v-if="selectedProvider.scope === 'repo' && selectedProvider.repo_key" :title="selectedProvider.repo_key"><span style="color: var(--t3)">{{ t('sbx.repo_col') }}:</span> {{ truncate(selectedProvider.repo_key, 30) }}</div>
           <div :title="String(selectedProvider.max_sandboxes || 10)"><span style="color: var(--t3)">Max Sandboxes:</span> {{ selectedProvider.max_sandboxes || 10 }}</div>
           <!-- 动态展示平台特有字段 -->
-          <template v-for="group in getProviderSchema(selectedProvider.platform).groups" :key="group.title">
-            <div v-for="field in group.fields" :key="field.name">
-              <span style="color: var(--t3)">{{ field.label }}:</span>
-              {{ formatExtra(selectedProvider, field) }}
-            </div>
+          <!-- 动态展示平台特有字段（自动接入的 DevBox 不展示：gateway/TLS 由 AK/SK 换发链托管） -->
+          <template v-if="!isAutoDevbox(selectedProvider)">
+            <template v-for="group in getProviderSchema(selectedProvider.platform).groups" :key="group.title">
+              <div v-for="field in group.fields" :key="field.name">
+                <span style="color: var(--t3)">{{ field.label }}:</span>
+                {{ formatExtra(selectedProvider, field) }}
+              </div>
+            </template>
           </template>
+          <div v-if="isAutoDevbox(selectedProvider)" :title="t('sbx.auto_managed_tip')" style="font-size: 12px; color: var(--t3)">🤖 {{ t('sbx.auto_managed') }}</div>
         </div>
         <div style="margin-top: 10px">
           <button class="bt bt-o bt-xs" @click="viewSandboxes(selectedProvider.id)">📦 {{ t('sbx.view_sandboxes') }}</button>
@@ -167,14 +171,16 @@
             <option v-for="p in platforms" :key="p.platform" :value="p.platform">{{ p.platform }}</option>
           </select>
         </div>
-        <div style="margin-bottom: 10px">
+        <!-- 自动接入的 DevBox：API URL/Key 与 gateway/TLS 由 AK/SK 换发链托管，不进表单 -->
+        <div v-if="!isAutoDevbox(editingProvider)" style="margin-bottom: 10px">
           <label class="sbx-label">API URL</label>
           <input v-model="providerForm.endpoint" class="sbx-input" placeholder="https://cube.example.com">
         </div>
-        <div style="margin-bottom: 10px">
+        <div v-if="!isAutoDevbox(editingProvider)" style="margin-bottom: 10px">
           <label class="sbx-label">API Key {{ editingProvider ? '(' + (t('sbx.keep_empty')) + ')' : '' }}</label>
           <input v-model="providerForm.api_key" type="password" class="sbx-input">
         </div>
+        <div v-if="isAutoDevbox(editingProvider)" style="margin-bottom: 10px; padding: 8px; border: 1px solid var(--b); border-radius: 8px; background: var(--bg); font-size: 12px; color: var(--t3)" :title="t('sbx.auto_managed_tip')">🤖 {{ t('sbx.auto_managed') }}</div>
         <div style="margin-bottom: 10px">
           <!-- 级别只读展示——范围在凭据上改（重新生成凭据），平台编辑只管接入配置 -->
           <label class="sbx-label">{{ t('sbx.scope_ro_label') }}</label>
@@ -187,7 +193,8 @@
           <input v-model.number="providerForm.max_sandboxes" type="number" min="1" max="20" class="sbx-input">
         </div>
         <!-- 动态平台专属字段 -->
-        <div v-for="group in currentPlatformSchema.groups" :key="group.title" style="border-top: 1px solid var(--b); padding-top: 10px; margin-top: 10px">
+        <!-- 动态平台专属字段（自动接入的 DevBox 不渲染，字段由换发链托管） -->
+        <div v-if="!isAutoDevbox(editingProvider)" v-for="group in currentPlatformSchema.groups" :key="group.title" style="border-top: 1px solid var(--b); padding-top: 10px; margin-top: 10px">
           <label v-if="group.title" class="sbx-label">{{ group.title }}</label>
           <div v-for="field in group.fields" :key="field.name" style="margin-bottom: 8px">
             <label class="sbx-label">
@@ -555,6 +562,13 @@ export default {
       this._initPlatformFields(this.providerForm.platform)
       this.showProviderDialog = true
     },
+    // [DevBox 自动接入] extra_config 带 relay_key_id = AK/SK 换发链托管的 DevBox Provider：
+    // API URL/Key 与 gateway/TLS 字段由换发链写入，详情/编辑均不展示、保存不覆盖（protect 回收档案）。
+    // 判据只用换发链留下的 relay_key_id 档案，不按平台名写死分支（Issue #5124 守卫：
+    // 平台名不得参与显示/隐藏判定；relay_key_id 只由 AK/SK 换发链写入）。
+    isAutoDevbox(p) {
+      return !!(p && p.extra_config && p.extra_config.relay_key_id)
+    },
     openEditProvider(p) {
       this.editingProvider = p
       const extra = p.extra_config || {}
@@ -584,27 +598,35 @@ export default {
         alert(this.t('sbx.name_endpoint_required'))
         return
       }
+      // [DevBox 自动接入] 托管字段不进表单 → required 校验与 extra_config 组装一并跳过：
+      // PUT extra_config 非空即整体覆盖，且 _validate_extra_config 白名单会丢 relay_key_id，
+      // 发送组装结果会把回收档案洗掉（吊销链断）。省缺 → 后端保留 DB 旧值。
+      const autoDbx = this.isAutoDevbox(this.editingProvider)
       // 前端必填校验
       const schema = this.currentPlatformSchema
-      for (let gi = 0; gi < (schema.groups || []).length; gi++) {
-        for (let fi = 0; fi < (schema.groups[gi].fields || []).length; fi++) {
-          const f = schema.groups[gi].fields[fi]
-          if (f.required && (!this.providerForm[f.name] || this.providerForm[f.name] === '')) {
-            alert((this.t('sbx.required_prefix')) + (f.label || f.name))
-            return
+      if (!autoDbx) {
+        for (let gi = 0; gi < (schema.groups || []).length; gi++) {
+          for (let fi = 0; fi < (schema.groups[gi].fields || []).length; fi++) {
+            const f = schema.groups[gi].fields[fi]
+            if (f.required && (!this.providerForm[f.name] || this.providerForm[f.name] === '')) {
+              alert((this.t('sbx.required_prefix')) + (f.label || f.name))
+              return
+            }
           }
         }
       }
       try {
         // 动态组装 extra_config
         const extra = {}
-        ;(schema.groups || []).forEach((g) => {
-          ;(g.fields || []).forEach((f) => {
-            if (this.providerForm[f.name] !== undefined && this.providerForm[f.name] !== '') {
-              extra[f.name] = this.providerForm[f.name]
-            }
+        if (!autoDbx) {
+          ;(schema.groups || []).forEach((g) => {
+            ;(g.fields || []).forEach((f) => {
+              if (this.providerForm[f.name] !== undefined && this.providerForm[f.name] !== '') {
+                extra[f.name] = this.providerForm[f.name]
+              }
+            })
           })
-        })
+        }
         const body = {
           name: this.providerForm.name,
           platform: this.providerForm.platform,
@@ -613,6 +635,7 @@ export default {
           enabled: this.providerForm.enabled,
           extra_config: extra,
         }
+        if (autoDbx) delete body.extra_config
         if (this.providerForm.api_key) body.api_key = this.providerForm.api_key
         if (this.editingProvider) {
           await G.API.put('/settings/sandbox-providers/' + this.editingProvider.id, body)

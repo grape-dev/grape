@@ -33422,6 +33422,122 @@
         ],
         "x-token-scope": "dual"
       }
+    },
+    "/api/devbox/credentials/status": {
+      "get": {
+        "tags": [
+          "devbox"
+        ],
+        "summary": "Check current user's existing auto-provisioned DevBox credential",
+        "description": "Returns whether the current user already holds an active auto-provisioned DevBox sandbox credential (one per user), plus its id/name/scope for display. No secrets returned. The UI uses this to show the existing credential instead of the generation form.",
+        "operationId": "devbox_credentials_status",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/devbox/credentials/install-status": {
+      "get": {
+        "tags": [
+          "devbox"
+        ],
+        "summary": "Poll the current user's latest auto-install record state",
+        "description": "Second-phase fourth-card polling: after POST /api/devbox/credentials queues an install record, the UI polls this endpoint for the record's lifecycle state (queued/dispatched/succeeded/failed/aborted) plus failure_reason and a log_excerpt tail when terminal. Owner-scoped: only the record's own user can read it; no secrets returned.",
+        "operationId": "devbox_credentials_install_status",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/devbox/credentials": {
+      "post": {
+        "tags": [
+          "devbox"
+        ],
+        "summary": "Create DevBox sandbox credential via AK/SK auto-provision",
+        "description": "Auto-provisions a DevBox sandbox credential: signs the user's Huawei Cloud AK/SK (from General Settings) against the admin-configured relay endpoint to mint a DevBox API key, probes the sandbox API, then reuses the standard sandbox credential chain. Limit: one auto-provisioned devbox credential per user; revoke first to regenerate. Relay keys are rolled back (deleted) if any step after minting fails.",
+        "operationId": "devbox_credentials_auto_create",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DevBoxAutoCredBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
     }
   },
   "components": {
@@ -38434,10 +38550,16 @@
             "title": "Platform Api Key",
             "default": ""
           },
-          "platform_ssl_cert_pem": {
-            "type": "string",
-            "title": "Platform Ssl Cert Pem",
-            "default": ""
+          "platform_extra_config": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Platform Extra Config",
+            "default": {}
+          },
+          "max_sandboxes": {
+            "type": "integer",
+            "title": "Max Sandboxes",
+            "default": 10
           }
         },
         "type": "object",
@@ -40156,6 +40278,11 @@
             "type": "string",
             "title": "Devstage Arch",
             "default": ""
+          },
+          "devbox_relay_url": {
+            "type": "string",
+            "title": "Devbox Relay Url",
+            "default": ""
           }
         },
         "type": "object",
@@ -40678,6 +40805,32 @@
         },
         "type": "object",
         "title": "ProgressBody"
+      },
+      "DevBoxAutoCredBody": {
+        "properties": {
+          "name": {
+            "type": "string",
+            "title": "Name",
+            "default": ""
+          },
+          "scope": {
+            "type": "string",
+            "title": "Scope",
+            "default": "user"
+          },
+          "repo_key": {
+            "type": "string",
+            "title": "Repo Key",
+            "default": ""
+          },
+          "max_sandboxes": {
+            "type": "integer",
+            "title": "Max Sandboxes",
+            "default": 10
+          }
+        },
+        "type": "object",
+        "title": "DevBoxAutoCredBody"
       }
     },
     "securitySchemes": {
@@ -40699,10 +40852,7 @@
   },
   "x-changelog": {
     "version": "2.3.1b1",
-    "added": [
-      "/api/repos/{owner}/{repo}/host-failure",
-      "/api/tasks/commit-binding"
-    ],
+    "added": [],
     "removed": [],
     "deprecated": [
       "/api/dashboard/efficiency"
@@ -40782,7 +40932,7 @@
     ],
     "breaking_version": "2.3.1b1"
   },
-  "x-endpoint-count": 439,
+  "x-endpoint-count": 442,
   "x-groups": [
     "a2a",
     "agents",
@@ -40790,6 +40940,7 @@
     "categories",
     "chat",
     "dashboard",
+    "devbox",
     "devstage",
     "engines",
     "events",
@@ -40822,8 +40973,8 @@
     "track",
     "version"
   ],
-  "x-source-commit": "a4ee842115",
-  "x-generated-at": "2026-12-09T03:08:01.978694+00:00",
-  "change_reason": "MR 3424 round-3 close: refresh footer from dangling 2282e02ae8/683f28ec49 to current head chain (no endpoint change, 439 paths stable)",
-  "updated_at": "2026-12-09T03:08:01.982454+00:00"
+  "x-source-commit": "1cf9fd1414",
+  "x-generated-at": "2026-12-09T06:28:08.566064+00:00",
+  "change_reason": "rebase onto dev 31041b88a8: footer stamps the feat commit (self-referential single-commit chain)",
+  "updated_at": "2026-12-09T06:28:08.570422+00:00"
 }

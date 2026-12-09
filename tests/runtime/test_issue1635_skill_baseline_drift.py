@@ -408,3 +408,41 @@ def test_worker_agent_type_fallback_builds_source(tmp_path, monkeypatch):
     assert src.get("scope") == "official"
     assert src.get("skill_id") == 2789
     assert meta.get("drift") is not None
+
+
+# ── 12. Issue #6209：任务书仓内基线作为第二比对源（与 #1635 注册版并存） ──
+
+def test_taskbook_baseline_coexists_with_registered_baseline(tmp_path, baseline):
+    """注册版基线漂移（#1635）与任务书仓内基线版本（#6209）可同时落结论。"""
+    pkg = _write_skill(str(tmp_path / "pkg"), "issue-cli", {
+        "SKILL.md": SKILL_340,
+        "references/issue-runbook.md": "# runbook 3.4.0",
+    })
+    tb = sm.resolve_taskbook_skill_baseline(
+        "issue-cli", repo_key="gitcode:acme/repo", branch="weekly-mys",
+        fetch_file=lambda repo, path, ref: (
+            SKILL_310 if path.endswith("issue-cli/SKILL.md") else ""))
+    assert tb["available"] is True and tb["version"] == "3.1.0"
+    check = sm.build_taskbook_version_check(str(tmp_path / "pkg"), "issue-cli", tb)
+    assert check["fork"] is True
+    assert check["package"] == "3.4.0" and check["baseline"] == "3.1.0"
+
+    # 既有注册版 drift 仍按 #1635 口径可计算（两套结论不互相覆盖）
+    drift = sm.compute_skill_drift(pkg, baseline)
+    assert drift["version"]["kind"] == "baseline_lag"
+
+
+def test_taskbook_check_unavailable_keeps_registered_behavior(tmp_path, baseline):
+    """任务书基线不可用时不改变 #1635 的既有结论（不阻断）。"""
+    pkg = _write_skill(str(tmp_path / "pkg"), "issue-cli", {
+        "SKILL.md": SKILL_340,
+        "references/issue-runbook.md": "# runbook 3.4.0",
+    })
+    tb = sm.resolve_taskbook_skill_baseline(
+        "issue-cli", repo_key="", fetch_file=lambda *a: SKILL_310)
+    check = sm.build_taskbook_version_check(str(tmp_path / "pkg"), "issue-cli", tb)
+    assert check["fork"] is False and check["kind"] == "baseline_unavailable"
+    ok, reason = sm.materialize_skill_dir_atomic(
+        str(tmp_path / ".skills"), "issue-cli", pkg,
+        baseline_dir=baseline, scope="official")
+    assert ok is True, reason

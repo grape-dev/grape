@@ -34,7 +34,16 @@ def plugins_enabled() -> bool:
 
 def feature_flags() -> dict:
     """当前全局特性标记（前端统一从 ``window.__FEATURES__`` 读取）。"""
-    return {"plugins": plugins_enabled(), "sidebar_fill": sidebar_fill_config()}
+    flags = {"plugins": plugins_enabled(), "sidebar_fill": sidebar_fill_config()}
+    # [DevBox 第四卡 12-02] admin 配置了 devbox_relay_url 才开第四卡（门控判据：
+    # meta 有值；见 routes/devbox.py devbox_auto_provision_enabled）。fail-open False
+    # 不合适（会把未配置实例的用户引到 404），这里 meta 读失败=视为未配置。
+    try:
+        from src.domains.mgmt.user.db import get_meta_value
+        flags["devbox_auto"] = bool((get_meta_value("devbox_relay_url") or "").strip())
+    except Exception:
+        flags["devbox_auto"] = False
+    return flags
 
 
 # ---- Issue #4962：侧边栏仓库下拉首屏兜底填充节奏 ----

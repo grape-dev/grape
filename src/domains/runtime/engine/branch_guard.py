@@ -166,6 +166,8 @@ HOOK_DEP_MODULES = ("src.kernel.lock", "src.kernel.session_manager")
 # 校验通过则放行；真实校验失败（PR merged/closed、远端漂移、分支被占用）仍 fail-closed。
 ERR_CODE_DEPENDENCY_NOT_ASSEMBLED = "dependency-not-assembled"
 ERR_CODE_VERIFICATION_FAILED = "verification-failed"
+# Issue #6189：交付侧基线补推失败（远端缺基线且补推/解析失败）→ 显式阻断本次 push。
+ERR_CODE_BASELINE_PUSH_FAILED = "baseline-push-failed"
 
 # Issue #6075：恢复指引必须指向真实可执行入口，不能指向部署后不存在的
 # ``/opt/grape/scripts/install-worker.sh``。`scripts/install-worker.sh` 是仓库内的
@@ -1258,7 +1260,7 @@ def preflight_push(repo_key: str, head_branch: str, token: str = "",
 
 
 def guarded_push(repo_key: str, head_branch: str, wt_dir: str, token: str = "",
-                 run_git=None) -> dict:
+                 run_git=None, requested_branch: str = "") -> dict:
     """自动推送路径统一入口：preflight → push --no-verify → 记录已推 local sha。
 
     调用方须已持有分支租约（写入窗口从 ``ensure_feature_branch`` 前开始，不能只包
@@ -1279,16 +1281,17 @@ def guarded_push(repo_key: str, head_branch: str, wt_dir: str, token: str = "",
                 "message": pre.get("message", "")}
     if run_git is None:
         from src.domains.runtime.engine.repogit import _run_git as run_git
-    r = run_git(["-C", wt_dir, "push", "--no-verify", "origin",
-                 f"HEAD:refs/heads/{head_branch}"], token=token, timeout=120,
-              repo_key=repo_key)
-    if r is None or r.returncode != 0:
-        err = (r.stderr[:300] if r is not None and r.stderr else "git exec failed")
-        return {"ok": False, "stage": "push", "reason": "push_failed",
-                "message": f"git push failed: {err}"}
-    r_head = run_git(["-C", wt_dir, "rev-parse", "HEAD"], token=token, timeout=15)
-    sha = ((r_head.stdout or "").strip()
-           if r_head is not None and r_head.returncode == 0 else "")
+    # Issue #6189：交付时若远端缺基线候选（空仓播种后只剩 feat/*），同次补推基线，
+    # 保证第二个任务 fetch --prune 后仍能解析基线建树。补推失败显式失败。
+    from src.domains.runtime.engine.repogit import push_branch_with_baseline
+    push = push_branch_with_baseline(
+        repo_key, wt_dir, head_branch, token=token, run_git=run_git,
+        requested_branch=requested_branch, use_no_verify=True)
+    if not push.get("ok"):
+        return {"ok": False, "stage": push.get("stage", "push"),
+                "reason": push.get("reason", "push_failed"),
+                "message": push.get("message", "git push failed")}
+    sha = push.get("sha") or ""
     if sha:
         record_remote_sha(repo_key, head_branch, sha)
     return {"ok": True, "stage": "pushed", "reason": "ok", "message": "", "sha": sha}
@@ -2027,6 +2030,31 @@ def _initial_expected(repo_key: str, head_branch: str, remote_sha: str) -> str |
     return remote_sha or None
 
 
+def _hook_ensure_delivery_baseline(repo_key: str, repo_dir: str,
+                                   head_branch: str = "") -> dict:
+    """pre-push 阶段补推缺失基线（Issue #6189 真实交付入口）。
+
+    ``grape git push`` 是原生 passthrough，真实拦截点就是本钩子；在此以
+    ``--no-verify`` 子推基线（不再触发钩子，避免自锁/递归），使空仓首笔交付后
+    远端仍有可建树基线。守卫自身异常沿用 fail-open（不改既有放行语义）；但
+    「确需补推而解析/补推失败」返回 ``ok=False`` 由调用方显式阻断。
+    """
+    try:
+        from src.domains.runtime.engine import repogit
+        # 仅托管交付（存在可用 bare mirror）才尝试补推；单元测试/只读降级以
+        # 假 repo_key 调用时快速 fail-open，不产生远端探针。
+        _base = repogit.repo_base_dir(repo_key)
+        if not _base or not repogit._is_git_dir(_base):
+            return {"ok": True, "needed": False, "reason": "hook_no_base"}
+        requested = (os.environ.get("GRAPE_WORK_BRANCH") or "").strip()
+        return repogit.ensure_delivery_baseline(
+            repo_key, repo_dir, head_branch=head_branch, token="",
+            requested_branch=requested, use_no_verify=True)
+    except Exception as e:  # noqa: BLE001 - 守卫自身异常 fail-open（保持既有语义）
+        log.warning(f"branch guard delivery baseline backfill error {repo_key}: {e}")
+        return {"ok": True, "needed": False, "reason": "hook_error"}
+
+
 def _hook_main(argv: list | None = None) -> int:
     """pre-push 钩子主逻辑：stdin 为 ``<local_ref> <local_sha> <remote_ref> <remote_sha>``。
 
@@ -2154,6 +2182,21 @@ def _hook_main(argv: list | None = None) -> int:
                 return 1
             if verdict.get("refresh_expected"):
                 record_remote_sha(repo_key, pushed, verdict["refresh_expected"])
+        # Issue #6189：真实交付入口在放行前补推缺失基线（空仓播种后只剩 feat/*），
+        # 保证首笔交付后远端仍有可建树基线。确需补推但失败 → 显式阻断本次 push，
+        # 不静默留下「有 feat/* 无基线」的不可建树仓库（Spec §5）。
+        _delivery_refs = [p for p, _ls, _rs in refs if p.startswith("feat/")]
+        if _delivery_refs:
+            _bp = _hook_ensure_delivery_baseline(repo_key, repo_dir, _delivery_refs[0])
+            if not _bp.get("ok"):
+                _reason = _bp.get("reason") or "baseline_push_failed"
+                _block(f"branch guard baseline backfill failed "
+                       f"{repo_key}:{_delivery_refs[0]}: reason={_reason}",
+                       _bp.get("message") or
+                       f"[{ERR_CODE_BASELINE_PUSH_FAILED}] 交付基线补推失败（{_reason}），"
+                       f"本次 push 已阻断，避免远端只剩 feat/* 而后续任务无法建树",
+                       code=ERR_CODE_BASELINE_PUSH_FAILED)
+                return 1
         # pre-push 钩子退出后 git 才真正传输，无法在钩子内确认成功：这里只记录候选
         # sha + 推送前远端，下一次守卫用 reconcile_pending 按远端实际值收敛，避免
         # push 失败（网络/non-fast-forward）后留下未落地的 expected 导致误报漂移。

@@ -596,3 +596,29 @@ class TestEngineAwareSessionGateInstanceName:
         assert sid == "ses_abc" and ok is True
         sid, ok = _engine_aware_session_gate({"backend": "opencode-xyz"}, "abc-uuid-123")
         assert sid == "" and ok is False
+
+
+class TestEngineAwareSessionGateDsh:
+    """Issue #6230：dsh（session_resume=false）不得续接外部 session id，一律返回空。"""
+
+    def test_foreign_opencode_ses_session_dropped(self):
+        from src.domains.runtime.routes.chat import _engine_aware_session_gate
+        # 从 opencode 切换而来残留的 ses_ 形态 id：dsh 会话库无此 id，必须清空
+        sid, ok = _engine_aware_session_gate(
+            {"backend": "dsh"}, "ses_daf0b5fb1234567890abcdef12345678")
+        assert sid == "" and ok is False
+
+    def test_own_session_uuid_dropped(self):
+        from src.domains.runtime.routes.chat import _engine_aware_session_gate
+        # dsh 自身 session-<uuid>（仅存于创建主机）同样不回传
+        sid, ok = _engine_aware_session_gate(
+            {"backend": "dsh"}, "session-8a73f5fe-1234-5678-9abc-def012345678")
+        assert sid == "" and ok is False
+
+    def test_instance_name_with_ses_session_dropped(self):
+        from src.domains.runtime.routes.chat import _engine_aware_session_gate
+        # 实例名 backend（dsh-worker-…，前端把 instance_name 回填为 backend）仍归 dsh
+        sid, ok = _engine_aware_session_gate(
+            {"backend": "dsh-worker-ecs-grape-wo-0002"},
+            "ses_daf0b5fb1234567890abcdef12345678")
+        assert sid == "" and ok is False

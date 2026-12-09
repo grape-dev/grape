@@ -21,6 +21,11 @@ BRANCH = "feat/issue-993"
 @pytest.fixture(autouse=True)
 def _isolate(tmp_path, monkeypatch):
     from src.kernel.session_manager import db
+    # Issue #6189：钩子新增「放行前补推基线」，本文件聚焦租约/漂移判定，
+    # 默认置为 no-op，避免探针访问真实远端（专项用例在 6189 测试文件）。
+    monkeypatch.setattr(bg, "_hook_ensure_delivery_baseline",
+                        lambda *a, **k: {"ok": True, "needed": False,
+                                         "reason": "test_noop"})
     try:
         db.execute("DELETE FROM distributed_locks WHERE lock_key LIKE 'branch_guard:%'")
         db.execute("DELETE FROM branch_guard_state")
@@ -491,6 +496,9 @@ def test_guarded_push_records_pushed_local_sha(monkeypatch):
     monkeypatch.setattr(bg, "preflight_push", lambda *a, **k: {"allowed": True})
 
     def _run(args, **kw):
+        if "ls-remote" in args:
+            # 基线已在线 → 不触发补推，仅验证 recorded sha。
+            return _R(0, "0" * 40 + "\trefs/heads/main\n")
         if "rev-parse" in args:
             return _R(0, "local-sha\n")
         return _R(0, "")
@@ -531,8 +539,8 @@ def _patch_guard(monkeypatch):
     monkeypatch.setattr(branch_guard, "release_branch_lease",
                         lambda rk, br, *a, **k: seen["release"].append((rk, br)))
     monkeypatch.setattr(branch_guard, "preflight_push",
-                        lambda rk, br, token="": (seen["pre"].append((rk, br))
-                                                  or {"allowed": True}))
+                        lambda rk, br, *a, **k: (seen["pre"].append((rk, br))
+                                                 or {"allowed": True}))
     monkeypatch.setattr(branch_guard, "record_remote_sha",
                         lambda rk, br, sha: seen["record"].append((rk, br, sha)))
     return seen

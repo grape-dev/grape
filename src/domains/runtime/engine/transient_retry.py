@@ -209,17 +209,21 @@ def classify_for_failure_info(exit_code, message: str) -> dict:
 
 
 def classify_stream_failure(exit_code, error_text: str, has_output: bool) -> dict:
-    """R50：失败分类。返回 {error_class, transient, reason}。
+    """R50：失败分类。返回 {error_class, transient, reason, category}。
 
     Issue #3820：404 `Model not found`（配置模型名不在网关 key 可用列表）是配置类错误，
     优先于瞬时特征判定——即便错误文案同时带 retry/retryable 字样也不得进入重试链路。
+
+    Issue #6009：`category` 为面向用户的稳定三分类（额度/上游超时/流式网络中断），
+    不改动既有 `error_class` 取值（下游重试/摘要口径保持兼容）。
     """
     _txt = (error_text or "").strip()
     # 配置类错误优先（401/token 过期）——即便文本同时带 retry 字样也不盲目重试
     try:
         from src.kernel.token_service import is_auth_401_error
         if _txt and is_auth_401_error(_txt):
-            return {"error_class": AUTH_CONFIG, "transient": False, "reason": _txt[:300]}
+            return {"error_class": AUTH_CONFIG, "transient": False, "reason": _txt[:300],
+                    "category": "config_error"}
     except Exception:
         pass
     # Issue #3820：模型名不存在（404 + Model not found）→ config_error，不可重试
@@ -227,23 +231,36 @@ def classify_stream_failure(exit_code, error_text: str, has_output: bool) -> dic
         try:
             from src.domains.runtime.engine.engine_model import is_model_not_found_error
             if is_model_not_found_error(_txt):
-                return {"error_class": CONFIG_ERROR, "transient": False, "reason": _txt[:300]}
+                return {"error_class": CONFIG_ERROR, "transient": False, "reason": _txt[:300],
+                        "category": "config_error"}
         except Exception as e:
             log.warning(f"transient_retry: model-not-found detection failed: {e}")
-    # Issue #4966：配额耗尽优先于瞬时特征——429/42901/额度已用完不得进入重试链路
+    # Issue #4966/#6009：配额耗尽优先于瞬时特征——429/42901/额度已用完不得进入重试链路
+    try:
+        from src.domains.runtime.engine.model_failure import classify_model_failure
+        _mf = classify_model_failure(_txt, exit_code, has_output)
+    except Exception as e:  # noqa: BLE001 - 分类失败回退既有文本判定
+        log.warning(f"transient_retry: model failure classification failed: {e}")
+        _mf = {"category": "unknown"}
+    _category = _mf.get("category") or "unknown"
     if _txt and is_quota_exhausted_error(_txt):
-        return {"error_class": QUOTA_EXHAUSTED, "transient": False, "reason": _txt[:300]}
+        return {"error_class": QUOTA_EXHAUSTED, "transient": False, "reason": _txt[:300],
+                "category": _category}
     # Issue #5068：明确的永久原因优先于传输层动作，避免 "request terminated:
     # validation error" 等被近邻动作误判为瞬时抖动。
     if _txt and _PERMANENT_CAUSE_RE.search(_txt):
-        return {"error_class": TASK_FAILURE, "transient": False, "reason": _txt[:300]}
+        return {"error_class": TASK_FAILURE, "transient": False, "reason": _txt[:300],
+                "category": _category}
     if _txt and _TRANSIENT_RE.search(_txt):
-        return {"error_class": TRANSIENT, "transient": True, "reason": _txt[:300]}
+        return {"error_class": TRANSIENT, "transient": True, "reason": _txt[:300],
+                "category": _category}
     # exit 0 但无可信产出（假完成硬门槛降级路径）→ 模型流静默中断
     if exit_code == 0 and not has_output:
         return {"error_class": EMPTY_OUTPUT, "transient": True,
-                "reason": f"exit 0 with no verified output (exit_code={exit_code})"}
-    return {"error_class": TASK_FAILURE, "transient": False, "reason": _txt[:300]}
+                "reason": f"exit 0 with no verified output (exit_code={exit_code})",
+                "category": _category}
+    return {"error_class": TASK_FAILURE, "transient": False, "reason": _txt[:300],
+            "category": _category}
 
 
 # ── R52 副作用闸门（与假完成硬门槛共用证据定义）──────────────
@@ -429,17 +446,38 @@ _CLASS_LABELS = {
 
 def format_stream_failure_result(error_class: str, attempts: int, max_retries: int,
                                  reason: str = "", exit_code=None,
-                                 errors=None) -> str:
+                                 errors=None, category: str = "",
+                                 upstream_status=None, elapsed_ms=None,
+                                 model: str = "") -> str:
     """模型流最终失败 → 分类失败摘要（区分上游抖动 vs 配置错误）。
 
     供终态入口（fail_task / event_pipeline 收尾）写 result_text，用户侧
     可感知错误分类 + 重试次数 + 原始错误摘要（#403 验收第 2/4 条）。
     Issue #5068：摘要尾部追加可重试标识与建议动作，区分「可重新派发」与
     「需人工介入」（永久错误）。
+    Issue #6009：``category`` 给定时按额度/上游超时/流式网络中断输出三类专属提示。
     """
+    from src.domains.runtime.engine.model_failure import (
+        CATEGORY_NETWORK, CATEGORY_QUOTA, CATEGORY_TIMEOUT, format_user_message)
     parts = []
     _label = _CLASS_LABELS.get(error_class, "模型流异常")
-    if error_class == QUOTA_EXHAUSTED:
+    _meta = ""
+    if model:
+        _meta += f"，模型 {model}"
+    if upstream_status is not None:
+        _meta += f"，上游响应码 {upstream_status}"
+    if elapsed_ms is not None:
+        try:
+            _meta += f"，耗时 {int(elapsed_ms)}ms"
+        except (TypeError, ValueError):
+            pass
+    if category in (CATEGORY_QUOTA, CATEGORY_TIMEOUT, CATEGORY_NETWORK):
+        parts.append(format_user_message(
+            {"category": category, "upstream_status": upstream_status,
+             "reason": reason},
+            attempts=attempts, max_retries=max_retries,
+            elapsed_ms=elapsed_ms, model=model))
+    elif error_class == QUOTA_EXHAUSTED:
         # Issue #4966：可行动文案——不再输出「上游瞬时抖动（模型流异常）」
         parts.append(
             "当日模型配额已用尽：等待每日零点刷新额度，或在「自定义模型」配置自己的 "
@@ -454,6 +492,8 @@ def format_stream_failure_result(error_class: str, attempts: int, max_retries: i
         parts.append(f"原因: {reason[:200]}")
     if exit_code is not None:
         parts.append(f"exit_code={exit_code}")
+    if _meta and category not in (CATEGORY_QUOTA, CATEGORY_TIMEOUT, CATEGORY_NETWORK):
+        parts.append("失败上下文: " + _meta.lstrip("，"))
     _err_brief = "; ".join(str(e)[:160] for e in (errors or [])[:3])[:500]
     if _err_brief:
         parts.append(f"原始错误: {_err_brief}")

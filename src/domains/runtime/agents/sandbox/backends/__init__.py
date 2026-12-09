@@ -56,10 +56,15 @@ def _build_registries() -> tuple[dict, dict, dict]:
             local_registry[adapter.platform] = provider
         adapter_registry[adapter.platform] = adapter
 
-    # [平台开关 2026-11-10 用户裁定] DevBox 暂下架（沙箱凭据表单只留 CubeSandbox）。
-    # 在注册表源头过滤——platforms 列表/默认平台/adapter 获取全链统一生效；
-    # 重新上架只需改回环境变量默认或从列表移除 devbox，代码零改动。
-    disabled = os.environ.get("GRAPESANDBOX_DISABLED_PLATFORMS", "devbox")
+    # [平台开关 2026-11-10 用户裁定 → 12-02 翻转] DevBox 已正式上架：
+    # 12-01 生产 E2E 全链验收 + 12-02 凭据表单平台差异化落地，"暂下架"默认值
+    # 已过时——且控制台手工带 env、worker 安装包不带，造成两端 adapter 注册表
+    # 分叉（worker 侧 get_adapter('devbox') 恒 None，模板扫描静默跳过，
+    # "no adapter for platform 'devbox' ... skipped" 每分钟刷屏）。
+    # 上架 = 默认不过滤；需要下架某平台时显式设 env
+    # GRAPESANDBOX_DISABLED_PLATFORMS=<platform1,platform2>（注册表源头过滤，
+    # platforms 列表/默认平台/adapter 获取全链统一生效，代码零改动）。
+    disabled = os.environ.get("GRAPESANDBOX_DISABLED_PLATFORMS", "")
     _disabled = {p.strip() for p in disabled.split(",") if p.strip()}
     if _disabled:
         for _p in _disabled:

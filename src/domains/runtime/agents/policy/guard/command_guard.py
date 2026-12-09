@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from typing import Protocol
 
 from ..types import Decision
+from .cloud_cli_obfuscation import deny_reason as _cloud_cli_deny_reason
 
 
 @dataclass(frozen=True)
@@ -40,22 +41,46 @@ _DANGEROUS_PATTERNS = [
 ]
 
 
+class CloudCliObfuscationGuard:
+    """云 CLI 混淆联合判据（Issue #6205）。
+
+    只认云 CLI **调用形态**（``hcloud`` / ``obsutil`` / ``obs cp`` / ``obs://``
+    等）**且**存在可疑 shell 展开才 DENY；裸词 ``obs``（如 ``grep obs``）与
+    非云命令放行。拦截文案包含命中的云 CLI 调用形态与展开子串，便于定位误报。
+
+    ``check`` 负责拼接 argv；已拿到拼接串的调用方用 ``check_text`` 直接传入，
+    避免重复 ``" ".join(cmd)``（QA 复审 Standards）。
+    """
+
+    def check(self, cmd: list[str]) -> GuardResult:
+        return self.check_text(cmd, " ".join(cmd))
+
+    def check_text(self, cmd: list[str], command_text: str) -> GuardResult:
+        reason = _cloud_cli_deny_reason(command_text)
+        if reason:
+            return GuardResult(decision=Decision.DENY, cmd=None, reason=reason)
+        return GuardResult(decision=Decision.ALLOW, cmd=cmd)
+
+
 class RegexCommandGuard:
     """基于正则的危险命令检测器。
 
-    诚实定位：字符串匹配不可靠，是纵深防御的一层。
+    诚实定位：字符串匹配不可靠，是纵深防御的一层。危险模式未命中后，再做一次
+    「云 CLI 混淆」联合判定（见 ``CloudCliObfuscationGuard``）。argv 只拼接一次，
+    拼接串同时供危险模式与联合判据使用。
     """
 
     def __init__(self, patterns: list[tuple[str, str]] | None = None):
         self._patterns = [(re.compile(p, re.IGNORECASE), reason)
                           for p, reason in (patterns or _DANGEROUS_PATTERNS)]
+        self._obfuscation_guard = CloudCliObfuscationGuard()
 
     def check(self, cmd: list[str]) -> GuardResult:
         cmd_str = " ".join(cmd)
         for pattern, reason in self._patterns:
             if pattern.search(cmd_str):
                 return GuardResult(decision=Decision.DENY, cmd=None, reason=reason)
-        return GuardResult(decision=Decision.ALLOW, cmd=cmd)
+        return self._obfuscation_guard.check_text(cmd, cmd_str)
 
 
 class NullCommandGuard:

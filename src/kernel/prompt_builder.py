@@ -818,7 +818,10 @@ def _pr_number_from_event(evt):
     _n = normalize_pr_number(evt.get("_pr_number"))
     if _n:
         return _n
-    payload = evt.get("payload") or {}
+    # Issue #6204：payload 可能缺失 / 为 None / 非 dict（devops 合成事件），
+    # 统一归一为 dict，避免 .get 抛 AttributeError。
+    _payload_raw = evt.get("payload")
+    payload = _payload_raw if isinstance(_payload_raw, dict) else {}
     for value in (payload.get("pr_number"), evt.get("_pr_sub_pr_number")):
         v = normalize_pr_number(value)
         if v:
@@ -1421,10 +1424,16 @@ def _build_workflows_blocker_section(repo_key: str, agent_type: str = "",
 
 def build_devops_agent_prompt(evt, history, oc_session_id, skills, feishu_ctx=None, skill_path="", runtime_id=0,
                  agent_type=""):
-    number = extract_event_number(evt['payload'])
-    repo = evt['repository']
-    payload = evt['payload']
-    _rk = evt.get("repo_key", "")
+    # Issue #6204：devops 类事件（A2A 交办、队列补派等合成事件）可能不带 payload 键，
+    # 或 payload 为 None / 非 dict。入口一次性归一化取值，避免裸键读取抛
+    # KeyError('payload') / AttributeError 后被入队包装层捕获、静默丢任务；
+    # 空 payload 仍继续构建（prompt 主体来自 A2A 上下文与 skill 上下文）。
+    _payload_raw = evt.get("payload")
+    payload = _payload_raw if isinstance(_payload_raw, dict) else {}
+    number = extract_event_number(payload)
+    repo = evt.get("repository") or ""
+    _source = evt.get("source") or ""
+    _rk = evt.get("repo_key", "") or ""
     _vcs = _vcs_name(_rk)
     issue_data = {}
     if isinstance(payload.get("issue"), dict):
@@ -1436,6 +1445,13 @@ def build_devops_agent_prompt(evt, history, oc_session_id, skills, feishu_ctx=No
                       ensure_ascii=False)
     parts = []
     evt_type = evt.get("type", "event")
+    if not payload:
+        # Issue #6204：显式标注 payload 缺失（不静默），便于 agent 与排障侧识别
+        # 「本事件无机读 Issue/PR 字段」，改走 VCS API 或 A2A 上下文。
+        parts.append("\n## Event Payload Missing\n"
+                     "本事件未携带 payload（缺失或非 dict）：Issue/PR 结构化字段不可用。"
+                     "按 A2A 交办上下文与 skill 指令继续执行；"
+                     "如需 Issue/PR 正文，通过 VCS API（`grape git-repo issues get` / `pulls get`）查询。\n")
     # Issue #4301 (Spec AC5): raw task text (the untruncated body also feeds the check)
     _wf_text_parts = [str(issue_data.get("title", "") or ""),
                        str(issue_data.get("body", issue_data.get("description", "")) or "")]
@@ -1450,7 +1466,7 @@ def build_devops_agent_prompt(evt, history, oc_session_id, skills, feishu_ctx=No
             parts.append(f"To understand the task background and how other Agents processed it, refer to the Issue.\n")
         parts.append("## Prior Agent Processing Summary\n")
         parts.append(a2a_ctx)
-        pr_num = evt.get("payload", {}).get("pr_number", "")
+        pr_num = payload.get("pr_number", "")
         if pr_num:
             parts.append(f"A2A target PR: #{pr_num}\n")
         parts.append("Continue processing based on the context above.\n")
@@ -1663,7 +1679,8 @@ def build_devops_agent_prompt(evt, history, oc_session_id, skills, feishu_ctx=No
 
     try:
         from src.api.event_store import get_issue_summary
-        repo_key = f"{evt['source']}:{evt['repository']}"
+        # Issue #6204：source/repository 缺省不裸读（缺键抛 KeyError）
+        repo_key = f"{_source}:{repo}"
         # Issue #3375（B2）：PR 类事件的排除键必须用「关联 Issue 号」，不能用 PR 号——
         # PR 号的命名空间与 Issue 不同，按 PR 号排除必然不命中，导致仓库内其他
         # Issue/PR 的「最新结论」（正是评审原文）被整段注入本 PR 的 prompt。
@@ -1693,7 +1710,7 @@ def build_devops_agent_prompt(evt, history, oc_session_id, skills, feishu_ctx=No
         pass
 
     # 优先用 evt 里已有的 repo_key（A2A 事件 source='a2a' 会导致拼接错误）
-    repo_key = evt.get("repo_key") or f"{evt['source']}:{evt['repository']}"
+    repo_key = _rk or f"{_source}:{repo}"
     # 场景高级选项注入（仅执行类 agent：coding/qa/sre）
     if agent_type in ("coding", "qa", "sre"):
         _issue_id_for_scene = evt.get("issue_id", "") or ""
@@ -1748,7 +1765,7 @@ def build_devops_agent_prompt(evt, history, oc_session_id, skills, feishu_ctx=No
         )
 
     if feishu_ctx and skills and skills[0] == "im-notify":
-        repo_key = f"{evt['source']}:{evt['repository']}"
+        repo_key = f"{_source}:{repo}"
         parts.append(_build_feishu_context_section(repo_key, feishu_ctx))
 
     if agent_type in ("coding", "qa", "sre"):

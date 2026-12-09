@@ -1060,6 +1060,30 @@ _RUNTIME_CONTRACT_ISSUE_VARS = ("ACCOUNT", "GRAPE_ISSUE_ID", "GRAPE_WORK_BRANCH"
 # 连续 N 次全缺说明派发侧整条链路丢 env（正是 #3905 的生产形态），必须升级为 ERROR。
 RUNTIME_CONTRACT_STREAK_ALERT = int(os.environ.get("GRAPE_ENV_CONTRACT_STREAK_ALERT", "10") or 10)
 
+
+def _model_retry_backoff_base() -> int:
+    """Issue #6009 瞬时失败退避基数：GRAPE_CHAT_MODEL_RETRY_BACKOFF_BASE，缺省/非法/<1 → 2。
+
+    2 为经验值（未命中五源），登记 docs/issue-6009/pending-values.md。
+    """
+    try:
+        return max(1, int(os.environ.get("GRAPE_CHAT_MODEL_RETRY_BACKOFF_BASE", "2") or 2))
+    except (TypeError, ValueError):
+        return 2
+
+
+def _model_retry_backoff_max() -> float:
+    """Issue #6009 瞬时失败退避上限（秒）：GRAPE_CHAT_MODEL_RETRY_BACKOFF_MAX，缺省/非法/<=0 → 8。
+
+    8 为经验值（未命中五源），登记 docs/issue-6009/pending-values.md。
+    """
+    try:
+        val = float(os.environ.get("GRAPE_CHAT_MODEL_RETRY_BACKOFF_MAX", "8") or 8)
+    except (TypeError, ValueError):
+        return 8.0
+    return val if val > 0 else 8.0
+
+
 _contract_streak: dict = {}
 _contract_streak_lock = threading.Lock()
 
@@ -1309,7 +1333,8 @@ def stream_chat_agent(prompt: str, cwd: str, session_id: str = "",
                       agent_label: str = "",
                       backend_name: str = "",
                       repo_key: str = "",
-                      max_exec_seconds: int = 600) -> Generator:
+                      max_exec_seconds: int = 600,
+                      model_retry_max: int = 0) -> Generator:
     """chat 语义专用执行器：以用户身份运行（P2：不注入平台 token，VCS 走 grape CLI + 会话 token）。
 
     与 stream_devops_agent 隔离：本函数签名不含 bot_token，从调用方层面杜绝
@@ -1322,6 +1347,7 @@ def stream_chat_agent(prompt: str, cwd: str, session_id: str = "",
         agent_name=agent_name, agent_label=agent_label,
         repo_key=repo_key,
         max_exec_seconds=max_exec_seconds,
+        model_retry_max=model_retry_max,
     )
 
 
@@ -1358,7 +1384,8 @@ def stream_agent(prompt: str, cwd: str, session_id: str = "",
                  agent_name: str = "",
                  agent_label: str = "",
                  repo_key: str = "",
-                 max_exec_seconds: int = 600) -> Generator:
+                 max_exec_seconds: int = 600,
+                 model_retry_max: int = 0) -> Generator:
     """流式执行 Agent（public wrapper）。
 
     dsh 在通用 CLI 分支创建的 token 文件必须在整个生成器生命周期结束后清理，
@@ -1379,6 +1406,7 @@ def stream_agent(prompt: str, cwd: str, session_id: str = "",
             env_extra=env_extra, bot_token=bot_token, user_token=user_token,
             agent_name=agent_name, agent_label=agent_label,
             repo_key=repo_key, max_exec_seconds=max_exec_seconds,
+            model_retry_max=model_retry_max,
             _auth_state=_auth_state,
         )
     finally:
@@ -1397,6 +1425,7 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
                        agent_label: str = "",
                        repo_key: str = "",
                        max_exec_seconds: int = 600,
+                       model_retry_max: int = 0,
                        _auth_state: dict | None = None) -> Generator:
     """流式执行 Agent，yield 事件。agent_label 用于日志区分（如 [Agent:issue|repo:owner/repo]）。
 
@@ -2096,6 +2125,65 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
                 done.setdefault("errors", [])
                 done["errors"] = list(done["errors"]) + [
                     f"recovered after auto-retry (first run: {n})" for n in _abrupt_notes]
+
+    # ── Issue #6009：公共池模型瞬时失败（上游超时 / 流式网络中断）有限退避重试 ──
+    # 仅 chat 调用显式开启（model_retry_max>0）；同一 session 重跑以保留会话上下文，
+    # 用户侧不感知中断。额度类不重试（classify 已判非 retryable），有部分文本产出时
+    # 不盲目重跑（避免重复输出），交给会话续跑。
+    if (model_retry_max > 0 and not session_missing and not _abrupt_exit
+            and done.get("exit_code", 0) != 0
+            and not (done.get("text") or "").strip()):
+        try:
+            from src.domains.runtime.engine.model_failure import (
+                RETRYABLE_CATEGORIES, classify_model_failure, log_failure)
+            _mf_retry = classify_model_failure(
+                _errors + " " + (done.get("stderr") or ""),
+                done.get("exit_code"))
+        except Exception as _mfce:
+            _mf_retry = {"category": "unknown", "retryable": False}
+            log.warning(f"{label}model failure classify failed: {_mfce}")
+        if _mf_retry.get("category") in RETRYABLE_CATEGORIES:
+            # Issue #6009 退避数值五源化：基数 2 / 上限 8s 均为经验值（未命中五源），已
+            # env 化为 GRAPE_CHAT_MODEL_RETRY_BACKOFF_BASE/_MAX（与 GRAPE_CHAT_MODEL_RETRY_MAX
+            # 同族），登记 docs/issue-6009/pending-values.md。
+            # <undecided: 需要公共池上游瞬时失败恢复时间的分布实测来收敛退避基数与上限>。
+            _backoff_base = _model_retry_backoff_base()
+            _backoff_max = _model_retry_backoff_max()
+            for _ra in range(1, int(model_retry_max) + 1):
+                _delay = min(_backoff_base ** (_ra - 1), _backoff_max)
+                log.warning(
+                    f"{label}{backend.name} transient model failure "
+                    f"(category={_mf_retry.get('category')}), retrying "
+                    f"{_ra}/{model_retry_max} in {_delay}s (session preserved)")
+                try:
+                    log_failure(_mf_retry, session_id=session_id or "",
+                                model=backend.name, attempts=_ra,
+                                source="executor_retry")
+                except Exception:
+                    pass
+                time.sleep(_delay)
+                run_gen_tr = _run_once(session_id)
+                done_tr = None
+                for evt_type, data in run_gen_tr:
+                    if evt_type == "done":
+                        done_tr = data
+                    else:
+                        yield (evt_type, data)
+                if done_tr is None:
+                    break
+                done = done_tr
+                if (done.get("text") or "").strip() or done.get("exit_code", 0) == 0:
+                    done["errors"] = list(done.get("errors") or []) + [
+                        f"recovered after transient model retry {_ra}/{model_retry_max}"]
+                    break
+                try:
+                    _mf_retry = classify_model_failure(
+                        " ".join(done.get("errors") or []) + " " + (done.get("stderr") or ""),
+                        done.get("exit_code"))
+                except Exception:
+                    break
+                if _mf_retry.get("category") not in RETRYABLE_CATEGORIES:
+                    break
 
     # ── 假完成识别（issue-P5：引擎 exit 0 但零产出）──
     # 场景：模型流挂死后引擎静默收场（codearts #9635）或空 end_turn（opencode #9662）。
@@ -2921,6 +3009,47 @@ def _run_cloud_sandbox(sandbox, backend, prompt, cwd, proc_env, session_id,
     # PTY wrapper 路径用 iter_events（NDJSON 事件），非 PTY 路径用 stream_stdout（裸文本）
     _use_iter_events = hasattr(handle, 'iter_events')
 
+    # [云非PTY NDJSON 修复 2026-12-01] 跨 chunk 行缓冲 + 逐行 parse_output
+    # （与本地链 1553 同语义；返回事件列表供 yield，collected_text 只收 text 事件）
+    _ndjson_buf = [""]
+
+    def _parse_cli_line(line: str):
+        _ln = (line or "").strip()
+        if not _ln:
+            return []
+        _out = []
+        try:
+            _p = backend.parse_output(_ln)
+        except Exception:
+            _p = None
+        if _p is None:
+            # 非 JSON 行（引擎提示/错误原文）——按 raw 文本透传
+            _red = _redact_text(_ln)
+            collected_text.append(_red)
+            _out.append(("text", _red))
+            return _out
+        _et = _p.get("type", "")
+        if _et == "text":
+            _red = _redact_text(_p.get("text", ""))
+            collected_text.append(_red)
+            _out.append(("text", _red))
+        elif _et == "reasoning":
+            _out.append(("reasoning", _redact_text(_p.get("text", ""))))
+        elif _et == "error":
+            _msg = _redact_text(_p.get("message", ""))
+            _out.append(("error", _msg))
+        elif _et == "step_start":
+            _out.append(("step_start", _p.get("sessionID", "")))
+        elif _et == "step_finish":
+            _tok = _p.get("tokens", "")
+            _out.append(("step_finish", f"tokens={_tok}" if _tok else ""))
+        elif _et in ("tool_use", "tool_finish", "tool_result"):
+            _txt = _p.get("text", "") or _p.get("message", "")
+            if _txt:
+                _out.append((_et, _redact_text(_txt)))
+        # 其余事件类型静默跳过（不进 collected_text）
+        return _out
+
     def _stream_worker():
         """后台线程：读输出，放入队列。PTY 路径放事件 dict，非 PTY 放文本 str。"""
         try:
@@ -3053,11 +3182,17 @@ def _run_cloud_sandbox(sandbox, backend, prompt, cwd, proc_env, session_id,
                     log.warning(f"{label}unknown ndjson event type: {evt_type}")
             else:
                 # 非 PTY 路径：item 是裸文本 str
+                # [云非PTY NDJSON 修复 2026-12-01] DevBox 无 PTY 时 CLI 引擎（opencode
+                # --format json）的 NDJSON 流此前被整段当文本回传（text=原始 JSON 流，
+                # chat 侧看到 14349 字节 JSON 而非答案）。与本地链 1553 同语义：按行
+                # parse_output，只收集解析出的 text 部分，其余事件正常转发。
                 if item:
                     _last_output = time.time()
-                    redacted = _redact_text(item)
-                    collected_text.append(redacted)
-                    yield ("text", redacted)
+                    _ndjson_buf[0] += item
+                    while "\n" in _ndjson_buf[0]:
+                        _ln, _ndjson_buf[0] = _ndjson_buf[0].split("\n", 1)
+                        for _evt, _data in _parse_cli_line(_ln):
+                            yield (_evt, _data)
 
         # 线程结束——消费剩余队列
         while not _stream_q.empty():
@@ -3073,9 +3208,16 @@ def _run_cloud_sandbox(sandbox, backend, prompt, cwd, proc_env, session_id,
                 elif evt_type == "done":
                     _pty_done_extracted = True
             elif item:
-                redacted = _redact_text(item)
-                collected_text.append(redacted)
-                yield ("text", redacted)
+                _ndjson_buf[0] += item
+                while "\n" in _ndjson_buf[0]:
+                    _ln, _ndjson_buf[0] = _ndjson_buf[0].split("\n", 1)
+                    for _evt, _data in _parse_cli_line(_ln):
+                        yield (_evt, _data)
+        # 缓冲残行（无尾换行的最后一段输出）——收尾前解析掉
+        if _ndjson_buf[0].strip():
+            for _evt, _data in _parse_cli_line(_ndjson_buf[0]):
+                yield (_evt, _data)
+            _ndjson_buf[0] = ""
     except Exception as e:
         log.warning(f"{label}cloud sandbox stream outer error: {e}")
 
@@ -3086,11 +3228,13 @@ def _run_cloud_sandbox(sandbox, backend, prompt, cwd, proc_env, session_id,
             _redact_engine.clear()
         return
 
-    # 非 PTY 路径：等待完成（超时 kill 远端进程）
+    # 非 PTY 路径：等待完成（超时 kill 远程进程）
     try:
         result = handle.wait(timeout=max(max_exec_seconds - 60, 60))
         exit_code = result.exit_code
-        final_text = _redact_text(result.stdout or "".join(collected_text))
+        # [云非PTY NDJSON 修复 2026-12-01] collected_text 已是解析后的纯文本——
+        # 优先于 result.stdout（后者是未解析的原始 NDJSON，仅作回退）
+        final_text = _redact_text("".join(collected_text) or result.stdout or "")
         stderr = _redact_text(result.stderr or "")
     except Exception as e:
         log.error(f"{label}cloud sandbox wait failed: {e}, killing remote process")

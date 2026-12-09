@@ -4001,20 +4001,20 @@ def purge_task_proxy_tokens(task_id: str) -> int:
 
 
 # ── 账号 id 解析（runtime 引擎注册按用户名找 mgmt 账号）──────────────────
-def active_account_id_by_username(username: str) -> int:
-    """status=1 的账号 id；无行返回 0。"""
+def active_account_id_by_username(username: str) -> str:
+    """status=1 的账号 id（D105 后 id 域为 UUID 字符串，按字符串返回）；无行返回空串。
+
+    [D105 修复 2026-12-02] 原实现 `int((row or [0])[0] or 0)` 在 uuid 主键下抛
+    ValueError("invalid literal for int()")——whoami（routes/runtime.py:755）的
+    owner 解析每次都走 except，控制台日志被 "owner id resolution failed" 刷屏。
+    调用方（runtime.py:752）只做 `or None` 真值判定 + `str()` 落 owner_id，空串
+    语义与原 0 哨兵等价。
+    """
     with db_registry.cursor("mgmt") as c:
         c.execute("SELECT id FROM grape_accounts WHERE username=%s AND status=1 LIMIT 1", (username,))
         row = c.fetchone()
-        return int((row or [0])[0] or 0)
-
-
-def account_id_by_username(username: str) -> int:
-    """任意状态、id>0 的账号 id；无行返回 0。"""
-    with db_registry.cursor("mgmt") as c:
-        c.execute("SELECT id FROM grape_accounts WHERE username=%s AND id>0 LIMIT 1", (username,))
-        row = c.fetchone()
-        return int((row or [0])[0] or 0)
+        _id = (row or [None])[0]
+        return str(_id) if _id not in (None, "") else ""
 
 
 def sandbox_provider_owned_by(provider_id: str, credential_id: int) -> bool:
