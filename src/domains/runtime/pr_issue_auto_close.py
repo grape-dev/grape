@@ -119,6 +119,28 @@ def has_pending_close_for_issue(repo_key: str, issue_number) -> bool:
         return False
 
 
+def was_autoclosed_on_merge(repo_key: str, issue_number) -> bool:
+    """Issue #6141：该 Issue 是否已被「PR 合入自动关闭」真实收口（reason=merged）。
+
+    仅合入触发的自动关单返回 True；人工关闭 / 创建阶段误提前关闭不放宽，供 A2A
+    生命周期门禁对「发布在途、尚未落盘」的 sre 交办做定向放行。
+    """
+    ident = _norm_issue_numbers([issue_number])
+    if not repo_key or not ident:
+        return False
+    try:
+        with db_lock:
+            c = db.cursor()
+            c.execute(
+                "SELECT 1 FROM grape_t_pr_issue_auto_close "
+                "WHERE repo_key=? AND issue_number=? AND status=? AND reason='merged' LIMIT 1",
+                (repo_key, ident[0], _CLOSED))
+            return c.fetchone() is not None
+    except Exception as e:  # noqa: BLE001 - 探测失败按非合入自动关单处理（fail-closed）
+        log.debug(f"pr auto-close: merged-close probe failed {repo_key}/#{issue_number}: {e}")
+        return False
+
+
 def _client_for(repo_key: str):
     try:
         from src.domains.runtime.issues_center import _pr_vcs_client

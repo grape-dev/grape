@@ -20,6 +20,7 @@ from src.domains.mgmt.routes import auth, grape_auth, repos, agents, settings, s
 from src.domains.mgmt.routes import categories as categories_routes
 from src.domains.runtime.routes import events, chat, pipeline, webhook, tasks, runtime, task_logs, issues
 from src.domains.runtime.routes import runs as runs_routes
+from src.domains.runtime.routes import commit_binding as commit_binding_routes
 
 from src.domains.insight.routes import dashboard, search, health, latency, observability
 
@@ -794,6 +795,9 @@ app.include_router(categories_routes.router)
 app.include_router(templates.router)
 
 app.include_router(tasks.router)
+
+# Issue #6158：任务提交绑定写入/权威读回（/api/tasks/commit-binding）
+app.include_router(commit_binding_routes.router)
 
 app.include_router(issues.router)
 

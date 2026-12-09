@@ -731,6 +731,19 @@ if (_delivery_ctx or _pr_num) else "",
         _fail_event(seq, _wu_msg, diag=_diag)
         return
 
+    # Issue #6158：建树成功后写入任务提交绑定（与 worker 侧同口径）。
+    if _wt and task_id:
+        try:
+            from src.domains.runtime.engine.commit_binding import (
+                record_commit_binding_from_workspace,
+            )
+            record_commit_binding_from_workspace(
+                task_id=task_id, repo_key=repo_key, workspace_dir=_wt,
+                base_ref=env_extra.get("GRAPE_WORK_BRANCH", ""),
+                token=repo_gitcode_token, expected_old_sha=None)
+        except Exception as _cb_e:
+            log.warning(f"Exec agent: record commit binding failed task={task_id}: {_cb_e}")
+
     # Issue #5939：git 任务启动自检——git 身份为空/缺键时阻断（fail-closed）。
     # 放在建树成功之后：工作区不可用仍按 workspace_unavailable 语义失败，不被身份检查抢先。
     # 不以 "BOT_USERNAME in env" 作前置：env 缺键也必须检查并阻断，不得 fail-open。

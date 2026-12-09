@@ -3851,6 +3851,48 @@ def _latest_sre_acceptance(repo_key: str, issue_number: int) -> dict | None:
         log.warning(f"_latest_sre_acceptance failed: {_e}")
         return None
 
+def issue_pending_release(repo_key: str, issue_number) -> bool:
+    """Issue #6141：判定「PR 合入自动关单后，sre 发布任务是否仍待推进」。
+
+    Spec 方案 A 的判定口径：**阶段未到 sre 且 Issue 未被标记为已发布**。
+    - 阶段 ``sre`` / ``done`` → 已进入或完成发布，返回 False（幂等，不重复推进）；
+    - 已有已完成 sre 事件（部署/验收落盘）或发布子单已回填 ``release_result``
+      → 已被标记为已发布，返回 False；
+    - ``cancelled`` / ``failed`` 终态 → 不放宽（非合入自动关单形态）；
+    - 其余（含 close 侧先收口成的 ``pending_review`` 与 ``completed/issue_closed``）→ True。
+
+    读失败一律 fail-closed（保守不推进）。
+    """
+    num = _native_issue_number(str(issue_number or "").lstrip("#"))
+    if not num:
+        return False
+    try:
+        with db_lock:
+            c = _rt_db.cursor()
+            c.execute(
+                "SELECT status, completed_reason, stage, release_result "
+                "FROM issue WHERE repo_key=? AND issue_number=? LIMIT 1",
+                (repo_key, num))
+            row = c.fetchone()
+    except Exception as _e:  # noqa: BLE001 - 读失败保守不放宽
+        log.warning(f"issue_pending_release read failed {repo_key}/#{issue_number}: {_e}")
+        return False
+    if not row:
+        return False
+    status = str(row[0] or "").strip().lower()
+    stage = str(row[2] or "").strip().lower()
+    release_result = str(row[3] or "").strip()
+    if stage in ("sre", "done"):
+        return False
+    if status in ("cancelled", "canceled", "failed"):
+        return False
+    if release_result:
+        return False
+    if _latest_sre_acceptance(repo_key, num):
+        return False
+    return True
+
+
 def is_release_subissue(repo_key: str, issue_number) -> bool:
     """判断 issue 是否为发布子单（release_target_env 非空即发布子单，普通 issue 恒 False）。
 

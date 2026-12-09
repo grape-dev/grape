@@ -20,6 +20,10 @@ from __future__ import annotations
 
 import re
 
+from src.api.pipeline_constants import (
+    QA_INFRA_ERROR_RETRY_REASON,
+    QA_VERDICT_INFRA_ERROR,
+)
 from src.kernel.config import log
 from src.kernel.sha_snapshot import MIN_SHA_LEN as _MIN_SHA_LEN
 
@@ -46,7 +50,6 @@ _PROCEDURE_TEXT_FIELDS = (
 )
 _NO_CODE_CHANGE_RE = re.compile(
     r"(未[^。\n；;]{0,16}?代码[^。\n；;]{0,6}(?:改动|变更|修改|change)"
-    # Issue #5270：兼容动宾语序「未改动代码/未修改任何代码/未变更代码」。
     r"|未[^。\n；;]{0,6}(?:改动|修改|变更)[^。\n；;]{0,8}?代码"
     r"|不[^。\n；;]{0,6}(?:改|修改|改动)[^。\n；;]{0,6}代码"
     r"|无[^。\n；;]{0,6}代码[^。\n；;]{0,6}(?:改动|变更|修改)"
@@ -60,6 +63,10 @@ _PROCEDURE_OP_RE = re.compile(
     r"|变基|压合|压栈|合并基线|基线同步|纯工序|工序类|流程类|门禁维护",
     re.IGNORECASE,
 )
+# Issue #6133：QA 会话被 infra 中断（SIGHUP/sandbox_evict/exit_code=-1）时归一为
+# infra_error（可重试），不得按 verdict=fail 触发 coding 整改式重派。
+# 两个常量单源定义于 src.api.pipeline_constants，本模块保留别名供既有调用方使用。
+REASON_INFRA_ERROR_RETRY = QA_INFRA_ERROR_RETRY_REASON
 
 # A13 观测接入（架构守护 S0a 整改 2026-11-30）：门禁判定结果计数。
 # 注册失败降级 None 不阻断门禁路径；重导入经 registry 锚点复用同一实例
@@ -221,20 +228,24 @@ def latest_qa_verdict(repo_key: str, pr_number) -> dict:
         evt = find_latest_qa_event_by_pr(repo_key, _pr)
         if not evt:
             return {}
-        from src.api.qa_gate import classify_qa_conclusion
+        from src.api.qa_gate import evaluate_qa_conclusion
 
         payload = evt.get("payload") or {}
         result = evt.get("result") or ""
         summary = evt.get("summary") or ""
-        verdict = classify_qa_conclusion(
-            evt.get("status") or "", result, evt.get("structured"))
-        conclusion = ""
         structured = evt.get("structured")
+        # 一次检测同时拿到 verdict 与 infra 明细，避免 classify 后二次探测漂移。
+        _eval = evaluate_qa_conclusion(
+            evt.get("status") or "", result, structured,
+            failure_info=evt.get("failure_info"),
+            exit_code=evt.get("exit_code"), duration=evt.get("duration"))
+        verdict = _eval.get("verdict") or "unknown"
+        conclusion = ""
         if isinstance(structured, dict):
             conclusion = str(structured.get("conclusion") or "").strip()
         if not conclusion:
             conclusion = result.strip()
-        return {
+        info = {
             "seq": int(evt.get("seq") or 0),
             "status": evt.get("status") or "",
             "verdict": verdict,
@@ -242,6 +253,13 @@ def latest_qa_verdict(repo_key: str, pr_number) -> dict:
             "head_sha": _event_head_sha(payload, result, summary),
             "pr_number": _pr,
         }
+        if verdict == QA_VERDICT_INFRA_ERROR:
+            _infra = _eval.get("infra") or {}
+            info.update(infra_cause=_infra.get("cause") or "",
+                        infra_signal=_infra.get("signal") or "",
+                        infra_duration=_infra.get("duration"),
+                        infra_reason_code=_infra.get("reason_code") or "")
+        return info
     except Exception as e:
         log.warning(f"qa verdict guard: latest verdict read failed "
                     f"({repo_key}/#{_pr}): {e}")
@@ -333,7 +351,9 @@ def _evaluate_coding_dispatch_impl(repo_key: str, pr_number,
                                    dispatch_payload: dict | None = None) -> dict:
     out = {"action": "allow", "verdict": "", "verdict_seq": 0,
            "verdict_head_sha": "", "live_head_sha": "", "existing_seq": 0,
-           "fresh_context": "", "procedure_intent": "", "reason": ""}
+           "fresh_context": "", "procedure_intent": "", "reason": "",
+           "infra_cause": "", "infra_signal": "", "infra_duration": None,
+           "infra_reason_code": ""}
     _pr = _normalize_pr(pr_number)
     if not (repo_key and _pr):
         return out
@@ -343,8 +363,21 @@ def _evaluate_coding_dispatch_impl(repo_key: str, pr_number,
             return out
         out.update(verdict=info.get("verdict") or "",
                    verdict_seq=int(info.get("seq") or 0),
-                   verdict_head_sha=info.get("head_sha") or "")
+                   verdict_head_sha=info.get("head_sha") or "",
+                   infra_cause=info.get("infra_cause") or "",
+                   infra_signal=info.get("infra_signal") or "",
+                   infra_duration=info.get("infra_duration"),
+                   infra_reason_code=info.get("infra_reason_code") or "")
         verdict = out["verdict"]
+        if verdict == QA_VERDICT_INFRA_ERROR:
+            # Issue #6133：infra 中断不是审查结论，不触发 coding 整改式重派；
+            # 明确区分后交回重试 QA（可重试，非 fail）。
+            log.info(f"qa verdict guard: infra_error seq={out['verdict_seq']} "
+                     f"reason_code={out['infra_reason_code'] or '-'} "
+                     f"(repo={repo_key} pr=#{_pr}); block coding remediation, retry qa")
+            out["action"] = "block"
+            out["reason"] = REASON_INFRA_ERROR_RETRY
+            return out
         if verdict not in ("pass", "fail"):
             # 无结论/不可解析 = fail-open，保持原派发行为。
             if verdict == "unknown":

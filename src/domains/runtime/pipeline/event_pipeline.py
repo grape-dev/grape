@@ -3235,11 +3235,49 @@ def _resolve_issue_stage_agent(repo_key: str, event_type: str, payload: dict,
         if _owner in ("vod", "issue", "coding", "qa", "sre"):
             _agent = _owner
 
+    # Issue #6141：PR 合入触发自动关单后，close 侧可能先把阶段收口到
+    # pending_review（owner_agent=issue_closed）。此类「阶段未到 sre 且未发布」的形态
+    # 仍需路由到 sre 完成发布；普通 pending_review（人工审核点）维持原路由不变。
+    if event_type == "pull_request_merged" and not _agent and stage == "pending_review" \
+            and _merged_release_pending(repo_key, issue_id, st):
+        _agent = "sre"
+        log.info(f"Pipeline: PR merged + auto-closed issue still pending release "
+                 f"→ route sre (issue={issue_id})")
+
     # 特例已由 _STAGE_EVENT_AGENT_MAP 表驱动处理：
     # pull_request_updated + coding → qa（weekly-02 修复 Issue #46：QA↔coding 回流闭环）
     # 无需额外 QA 历史记录检查
 
     return _agent
+
+
+def _merged_release_pending(repo_key: str, issue_id: str, stage_info: dict | None) -> bool:
+    """Issue #6141：PR merged 时该 Issue 是否仍待 sre 发布。
+
+    放宽 merged→sre 的推进：结单侧先把 Issue「合入自动关单」（收口成
+    ``pending_review`` 且 ``owner_agent=issue_closed``，或已 ``completed/issue_closed``）
+    后，发布侧仍可继续推进。判定统一由 ``issues_center.issue_pending_release`` 承载
+    「阶段未到 sre 且未被标记为已发布」，已到 sre/done 或已完成发布则幂等跳过。
+
+    普通 ``pending_review``（人工审核点、非自动关单）不在此放宽，维持原路由/推进逻辑。
+    """
+    _stage = str((stage_info or {}).get("stage") or "").strip().lower()
+    _owner = str((stage_info or {}).get("owner_agent") or "").strip().lower()
+    if _stage in ("sre", "done"):
+        return False
+    if _stage == "pending_review":
+        # 仅自动关单收口（owner=issue_closed）放宽；普通审核点维持原逻辑。
+        if _owner != "issue_closed":
+            return False
+    elif _stage != "qa":
+        # 保持 vod/issue/coding 等原有路由/推进行为不变（其目标由阶段矩阵决定）。
+        return False
+    try:
+        from src.domains.runtime.issues_center import issue_pending_release
+        return issue_pending_release(repo_key, issue_id)
+    except Exception as _e:  # noqa: BLE001 - 判定失败保守不放宽
+        log.warning(f"Pipeline: merged release gate failed for {repo_key}/{issue_id}: {_e}")
+        return False
 
 
 def resolve_actor(payload: dict, evt: dict) -> str:
@@ -4968,7 +5006,11 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
         if _rid2 and not get_issue_stage(repo_key, _rid2):
             set_issue_stage(repo_key, _rid2, "vod", "vod")
             log.info(f"Pipeline: issue_state init vod for {_rid2}")
-    # PR merged 跳过 QA 直接路由 SRE：补推 stage qa→sre（原由 QA A2A handoff 推进）
+    # PR merged 跳过 QA 直接路由 SRE：补推 stage →sre（原由 QA A2A handoff 推进）
+    # Issue #6141：推进条件由 `stage == "qa"` 放宽为「阶段未到 sre 且 Issue 未被标记
+    # 为已发布」，覆盖结单侧已自动关单收口（pending_review/issue_closed、completed/
+    # issue_closed）的形态；已到 sre/done 或已完成发布时 _merged_release_pending=False
+    # 幂等跳过，避免重复推进/部署。
     if event_type == "pull_request_merged" and agent_type == "sre":
         # 与 1606 行路由处一致的 PR 感知解析链：merge payload 的 object_attributes.iid
         # 是 PR 号，resolve_issue_id 会跳过（其 docstring 自警告此陷阱）→ 必须先用
@@ -4984,7 +5026,7 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
         if _rid_sre:
             from src.api.session_store import get_issue_stage as _gis
             _st_sre = _gis(repo_key, _rid_sre)
-            if _st_sre and _st_sre.get("stage") == "qa":
+            if _st_sre and _merged_release_pending(repo_key, _rid_sre, _st_sre):
                 # Issue #1573: PR 合并视同审核通过——qa 阶段 pending_review 时用户直接合并
                 # PR 会将卡片永久留在待审核列；此处先恢复 processing，失败降级不阻断后续推进。
                 try:
@@ -5000,7 +5042,8 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
                     log.warning(f"Pipeline: PR merged resume pending_review failed "
                                 f"for {_rid_sre}: {_resume_e}")
                 set_issue_stage(repo_key, _rid_sre, "sre", "sre")
-                log.info(f"Pipeline: PR merged skip QA, advance stage qa→sre for {_rid_sre}")
+                log.info(f"Pipeline: PR merged, advance stage {(_st_sre or {}).get('stage')}→sre "
+                         f"for {_rid_sre} (release pending, Issue #6141)")
 
     # 3.2 任务中心全覆盖（task-center-issue-coverage-design.md §3-A）：
     # Issue 事件幂等建档；closed 动作自动完成对应任务（P5 webhook 兜底）。
@@ -8017,9 +8060,21 @@ def _inject_scene_env(env_extra: dict, repo_key: str, issue_id: str = "",
       issue_id 会解析为真实 Issue 编号，场景被误判为 Issue 场景，订阅场景 custom_fields
       （口令/IP 等）全部丢失；显式传入订阅场景（evt._pr_sub_scene_id）短路 issue_id
       解析。空串/未传 → 回退现有 _resolve_scene_id 逻辑，普通任务零破坏。
+    Issue #6007：订阅场景被重建/删除后，override 旧 id 同样会 404。此处先经注册表
+    统一入口复核并接续同名替代；无法接续时回退普通 Issue 场景解析，绝不注入旧 id。
+    （`reconcile_task_scene_env` 仍跳过 PR 订阅任务：订阅场景语义由订阅配置决定，
+    不按 Issue 归属改写，属本 Issue 范围外的显式豁免，见同名回归用例。）
     """
     try:
-        scene_id = scene_id_override or _resolve_scene_id(repo_key, issue_id)
+        if scene_id_override:
+            try:
+                from src.api.pipeline_config import resolve_registered_scene_id
+                scene_id = resolve_registered_scene_id(scene_id_override, repo_key) \
+                    or _resolve_scene_id(repo_key, issue_id)
+            except Exception:
+                scene_id = scene_id_override
+        else:
+            scene_id = _resolve_scene_id(repo_key, issue_id)
         env_extra["GRAPE_SCENE_ID"] = scene_id
         # Issue #5984：目标场景仅非空时注入，禁止把空串/猜测值写给技能。
         if target_scene_id:
@@ -8051,6 +8106,7 @@ def _inject_scene_env(env_extra: dict, repo_key: str, issue_id: str = "",
             is_reserved_name,
             log_injection_audit,
             normalize_scope,
+            CUSTOM_ENV_ALLOW_KEY,
         )
         from src.api.session_store import get_scene_advanced_options
         # 读 advanced_options 的 custom_fields（统一口径，避免重复裸 SQL）
@@ -8059,6 +8115,7 @@ def _inject_scene_env(env_extra: dict, repo_key: str, issue_id: str = "",
             return
         fields = [f for f in (opts.get("custom_fields", []) or []) if f.get("name")]
         _audited_fields = []
+        _injected_custom = []
         for f in fields:
             name = (f.get("name") or "").strip()
             if not name:
@@ -8066,7 +8123,7 @@ def _inject_scene_env(env_extra: dict, repo_key: str, issue_id: str = "",
             if not is_upper_name(name) or is_reserved_name(name):
                 log.warning(f"scene custom env '{name}' rejected: reserved or not uppercase")
                 continue
-            # scope 多选过滤：["all"] 或包含当前 agent_type 才注入
+            # scope 多选过滤：["all"] 或包含当前 agent 才注入
             scope = normalize_scope(f.get("scope"))
             if agent_type and "all" not in scope and agent_type not in scope:
                 # scope 不适用的字段不属于「注入丢失」，不纳入本次任务审计。
@@ -8078,6 +8135,7 @@ def _inject_scene_env(env_extra: dict, repo_key: str, issue_id: str = "",
             if name in env_extra:
                 continue
             env_extra[name] = str(f.get("value", ""))
+            _injected_custom.append(name)
         # Issue #5456：字段级注入审计（服务端侧）。仅记录变量名/状态/原因码，
         # 不记录任何值；密文与非密同构。丢失项（已配置但最终 env 无值）升级为
         # WARNING，便于区分「未配置」与「注入链路丢失」。
@@ -8086,6 +8144,26 @@ def _inject_scene_env(env_extra: dict, repo_key: str, issue_id: str = "",
             log,
             f"scene custom env injection scene={scene_id} agent={agent_type or '-'}",
             _audit)
+        if _injected_custom:
+            # Issue #6146：显式记录本次注入的自定义变量名，供 hermes ACP 环境白名单
+            # 放行 is_secret=true 字段（自定义名不受 REPO_/GRAPE_ 前缀约束）。
+            # QA P3：登记 name→value 映射，executor 只取登记值，不回读 proc_env 同名键。
+            import json as _allow_json
+            try:
+                _prev_raw = _allow_json.loads(env_extra.get(CUSTOM_ENV_ALLOW_KEY) or "{}")
+            except Exception:
+                _prev_raw = {}
+            if isinstance(_prev_raw, list):
+                _prev_allow = {str(n): env_extra.get(str(n), "")
+                               for n in _prev_raw if n}
+            elif isinstance(_prev_raw, dict):
+                _prev_allow = {str(k): v for k, v in _prev_raw.items() if k}
+            else:
+                _prev_allow = {}
+            _prev_allow.update({str(n): env_extra.get(str(n), "")
+                                for n in _injected_custom if n})
+            env_extra[CUSTOM_ENV_ALLOW_KEY] = _allow_json.dumps(
+                _prev_allow, ensure_ascii=False)
     except Exception as _e:
         # 注意：本函数内不得再写 `from src.kernel.config import log`——局部 import
         # 会把 log 变成整个函数的局部变量，循环内的 log.warning 触发
@@ -10154,36 +10232,49 @@ def _issue_authoritative_scene(repo_key: str, issue_id: str = ""):
     if not _sid:
         return ""
     # Issue #1745 复审修复：绑定场景已删除时不得继续注入幽灵 scene_id
-    # （agent 拿它调 scenes detail 必 404，症状与原报障相同）→ 按「未绑定」处理。
+    # （agent 拿它调 scenes detail 必 404，症状与原报障相同）→ 优先按注册表
+    # 同名映射接续重建后的新 id（Issue #6007），否则按「未绑定」处理。
     if not _scene_binding_valid(repo_key, _sid):
+        try:
+            # Issue #6007 QA：必须与 session_store 共用同一解析入口，替代 id 经注册表
+            # 复核后才返回（旧实现直接返回同名替代，org 模板注入后 scenes detail 仍 404）。
+            from src.api.pipeline_config import resolve_registered_scene_id
+            _replacement = resolve_registered_scene_id(_sid, repo_key)
+        except Exception:
+            _replacement = ""
+        if _replacement:
+            log.info(f"[scene-env] issue binding scene rebuilt "
+                     f"(old={_sid} new={_replacement} issue={_iid} repo={repo_key}); "
+                     f"use replacement")
+            return _replacement
         log.warning(f"[scene-env] issue binding points to a deleted scene "
                     f"(scene={_sid} issue={_iid} repo={repo_key}); treat as unbound")
         return ""
     return _sid
 
 def _scene_binding_valid(repo_key: str, scene_id: str) -> bool:
-    """绑定场景是否「显式失效」（Issue #1745 复审，MR !1145 Critical-1）。
+    """绑定场景是否在当前注册表中仍然可用（Issue #1745 / #6007）。
 
-    只判一种情况：`devops_pipeline_scene` 里**存在该场景行但已全部 is_active=0**
-    （软删除/停用）→ 失效。**行不存在不算失效**：存量绑定可能来自
-    pipelines.json 内置场景、官方场景市场，或尚未落库的 Task Center 选择，
-    沿用 #568「issue 绑定即注入」的既有契约，避免 GRAPE_SCENE_ID 静默丢失。
-    查询异常一律按有效处理，不因 DB 抖动误清空场景。
+    判据收敛到 `scene_registration_status` 单一来源：
+    - 存在场景行但全部 is_active=0（软删除/停用）→ 失效；
+    - 注册表所有来源（repo/全局场景行、market 官方模板、pipelines.json）
+      都没有该 id → 失效（场景重建后的旧 id 即此类，旧实现「行不存在算有效」
+      会把幽灵 id 一路注入到 `scenes detail` 404，Issue #6007 根因）；
+    - 查询异常（unknown）→ 按有效处理，不因 DB 抖动误清空场景。
+
+    内置/官方场景仍通过 market / pipelines.json 来源判定为有效，不破坏 #568 契约。
     """
     if not scene_id:
         return False
     try:
-        from src.domains.mgmt import public as _mgmt_public_sbv
-        # 场景启用位归 mgmt（devops_pipeline_scene）；含 repo_key='' 的通用行这种通配口径
-        # 由 owner 侧语句持有，调用方只判「有行且任一启用」。
-        rows = _mgmt_public_sbv.scene_active_flags_any(scene_id, repo_key)
+        from src.api.pipeline_config import (
+            scene_registration_status, scene_registration_is_active)
+        _status = scene_registration_status(scene_id, repo_key)
     except Exception as e:
-        log.warning(f"[scene-env] scene activity check failed (treat as valid): "
+        log.warning(f"[scene-env] scene registration check failed (treat as valid): "
                     f"scene={scene_id} repo={repo_key}: {e}")
         return True
-    if not rows:
-        return True
-    return any((r[0] if r else 0) for r in rows)
+    return scene_registration_is_active(_status)
 
 def _repo_dev_scene(repo_key: str):
     """仓库默认开发场景（managed_repos.dev_scene）；查询异常返回 None（未判定）。"""

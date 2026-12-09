@@ -36,6 +36,17 @@ DEGRADED_COOLDOWN_SECONDS = max(
 DEGRADED_COOLDOWN_MAX_SECONDS = max(
     DEGRADED_COOLDOWN_SECONDS,
     int(os.environ.get("RUNTIME_BACKEND_DEGRADED_MAX_SECONDS", "600")))
+# Issue #6132：磁盘/容量类失败（ENOSPC/EDQUOT/EIO）的独立冷却时长。一次容量失败
+# 即熔断失败 runtime（认领排除），避免同机继续吞任务；容量恢复通常靠运维清理，
+# 因此默认窗口比普通后端熔断（300s）略长，仍可被后续探活/成功上报提前恢复。
+CAPACITY_COOLDOWN_SECONDS = max(
+    1, int(os.environ.get("RUNTIME_BACKEND_CAPACITY_SECONDS", "600")))
+CAPACITY_COOLDOWN_MAX_SECONDS = max(
+    CAPACITY_COOLDOWN_SECONDS,
+    int(os.environ.get("RUNTIME_BACKEND_CAPACITY_MAX_SECONDS", "3600")))
+#: 容量类失败原因前缀：调用方（service.fail_task）经既有 note_backend_failure 入口
+#: 打标记，不改签名；此处据此选独立冷却时长。
+CAPACITY_REASON_PREFIX = "capacity:"
 
 
 def _now_iso() -> str:
@@ -82,6 +93,17 @@ def _degraded_cooldown_seconds(strikes: int) -> int:
     """
     n = max(1, int(strikes or 1))
     return min(DEGRADED_COOLDOWN_SECONDS * (2 ** (n - 1)), DEGRADED_COOLDOWN_MAX_SECONDS)
+
+
+def is_capacity_reason(reason: str) -> bool:
+    """失败原因是否为本机磁盘/容量类（Issue #6132，调用方以 ``capacity:`` 前缀标记）。"""
+    return str(reason or "").strip().lower().startswith(CAPACITY_REASON_PREFIX)
+
+
+def _capacity_cooldown_seconds(fail_count: int) -> int:
+    """容量类失败冷却（独立时长 + 指数退避，封顶 CAPACITY_COOLDOWN_MAX_SECONDS）。"""
+    n = max(1, int(fail_count or 1))
+    return min(CAPACITY_COOLDOWN_SECONDS * (2 ** (n - 1)), CAPACITY_COOLDOWN_MAX_SECONDS)
 
 
 def observe_capability(c, runtime_id: int, status: str, reason: str = "",
@@ -186,7 +208,9 @@ def _open_circuit_in_tx(c, runtime_id: int, reason: str = "") -> dict:
         return {}
     name, _prev_status, _prev_reason, _prev_checked, _until, fail_count, _half, _healthy = row
     fail_count = int(fail_count or 0) + 1
-    cooldown = _cooldown_seconds(fail_count)
+    # Issue #6132：容量类失败用独立冷却时长（仍是同一熔断/认领排除入口）。
+    cooldown = (_capacity_cooldown_seconds(fail_count) if is_capacity_reason(reason)
+                else _cooldown_seconds(fail_count))
     until = (datetime.now(timezone.utc) + timedelta(seconds=cooldown)).isoformat()
     checked_at = _now_iso()
     c.execute(

@@ -88,6 +88,7 @@ __all__ = [
     "A2A_ISSUE_CLOSED_ERROR_CODE",
     "A2A_TASK_CANCELLED_ERROR_CODE",
     "A2A_TASK_FAILED_ERROR_CODE",
+    "A2A_ISSUE_TERMINAL_IGNORABLE_ERROR_CODE",
     "canonical_payload",
     "trigger_comment_id",
     "compute_dispatch_fingerprint",
@@ -117,6 +118,7 @@ __all__ = [
 
 from src.kernel.repo_key import (  # noqa: E402
     A2A_ISSUE_CLOSED as A2A_ISSUE_CLOSED_ERROR_CODE,
+    A2A_ISSUE_TERMINAL_IGNORABLE as A2A_ISSUE_TERMINAL_IGNORABLE_ERROR_CODE,
     A2A_TASK_CANCELLED as A2A_TASK_CANCELLED_ERROR_CODE,
     A2A_TASK_FAILED as A2A_TASK_FAILED_ERROR_CODE,
 )
@@ -692,7 +694,11 @@ def record_issue_closed_skip(repo_key: str, issue_number, agent: str,
 def record_dispatch_block_skip(repo_key: str, issue_number, agent: str,
                                code: str, *, task_status: str = "",
                                issue_state: str = "", source: str = "",
-                               source_detail: str = "") -> str:
+                               source_detail: str = "",
+                               terminal_type: str = "",
+                               gitcode_state: str = "",
+                               consistent=None, recoverable=None,
+                               ignorable=None) -> str:
     """Issue #5357：任务/Issue 生命周期拒绝派发的统一留痕。
 
     ``code`` ∈ ``ISSUE_TASK_BLOCK_CODES``；detail 固定带 task_status / issue_state，
@@ -703,7 +709,13 @@ def record_dispatch_block_skip(repo_key: str, issue_number, agent: str,
     _code = str(code or A2A_ISSUE_CLOSED_REASON)
     detail = (f"target={agent} reason={_code} task_status={task_status or ''} "
               f"issue_state={issue_state or ''} source={source or ''}"
-              + (f" state_source_detail={source_detail}" if source_detail else ""))
+              + (f" state_source_detail={source_detail}" if source_detail else "")
+              # Issue #6181：终态结构化字段入留痕，巡检可直接判定忽略/人工重开。
+              + (f" terminal_type={terminal_type}" if terminal_type else "")
+              + (f" gitcode_state={gitcode_state}" if gitcode_state else "")
+              + (f" consistent={bool(consistent)}" if consistent is not None else "")
+              + (f" recoverable={bool(recoverable)}" if recoverable is not None else "")
+              + (f" ignorable={bool(ignorable)}" if ignorable is not None else ""))
     try:
         from src.api.event_store import append_skipped_event
         append_skipped_event(
@@ -820,6 +832,60 @@ def _vcs_issue_state(repo_key: str, issue_number) -> str:
         return "unknown"
 
 
+# Issue #6181：平台终态类型映射（closed/cancelled/invalid），与既有 CLOSED_ISSUE_STATES
+# 判定保持一致，仅用于对外错误体分类，不改终态判定规则。
+_TERMINAL_TYPE_BY_STATUS = {
+    "closed": "closed",
+    "done": "closed",
+    "completed": "closed",
+    "cancelled": "cancelled",
+    "canceled": "cancelled",
+    "invalid": "invalid",
+}
+
+
+def _terminal_type_of(status) -> str:
+    """平台状态 → 终态类型（closed/cancelled/invalid）；非终态返回空串。"""
+    return _TERMINAL_TYPE_BY_STATUS.get(str(status or "").strip().lower(), "")
+
+
+def _apply_terminal_fields(out: dict) -> dict:
+    """Issue #6181：在生命周期判定结果上派生对外结构化字段（只增不删）。
+
+    既有 ``recoverable`` 布尔保持原值（兼容 #5990 消费方）；新增
+    ``terminal_type`` / ``gitcode_state`` / ``consistent`` / ``recovery_action`` /
+    ``ignorable`` / ``ignore_code`` 供调用方稳定判定「忽略 / 人工重开」。
+    """
+    terminal_type = _terminal_type_of(out.get("platform_status"))
+    vcs_state = str(out.get("vcs_state") or "")
+    platform_closed = bool(out.get("platform_closed"))
+    vcs_closed = vcs_state == "closed"
+    out["terminal_type"] = terminal_type
+    out["gitcode_state"] = vcs_state
+    if vcs_state in ("open", "closed"):
+        out["consistent"] = (platform_closed == vcs_closed)
+    else:
+        out["consistent"] = False
+
+    code = str(out.get("code") or "")
+    recoverable = bool(out.get("recoverable"))
+    nonrecoverable_terminal = (
+        code in (A2A_ISSUE_CLOSED_REASON, A2A_ISSUE_CLOSED_PREMATURELY_REASON)
+        and not recoverable)
+    out["ignorable"] = nonrecoverable_terminal
+    if nonrecoverable_terminal:
+        out["ignore_code"] = A2A_ISSUE_TERMINAL_IGNORABLE_ERROR_CODE
+        out["recovery_action"] = (
+            "ignore" if terminal_type == "invalid" else "reopen")
+    elif recoverable:
+        out["recovery_action"] = "force_retry"
+    elif code in (A2A_TASK_FAILED_REASON, A2A_TASK_CANCELLED_REASON):
+        out["recovery_action"] = "manual"
+    else:
+        out["recovery_action"] = "none"
+    return out
+
+
 def _flag_premature_close_if_pending(out: dict, repo_key: str,
                                      issue_number) -> None:
     """Issue #6102：真实收口时若仍有「合入后自动关闭」待关闭登记 → 区分提前关闭。
@@ -863,7 +929,7 @@ def check_issue_lifecycle(repo_key: str, issue_number, state_reader=None) -> dic
             "recoverable": False, "state_source": "", "state_source_detail": "",
             "completed_reason": ""}
     if not (repo_key and issue_number):
-        return out
+        return _apply_terminal_fields(out)
 
     status, completed_reason, stage = _read_issue_lifecycle_status(
         repo_key, issue_number)
@@ -901,7 +967,7 @@ def check_issue_lifecycle(repo_key: str, issue_number, state_reader=None) -> dic
                 "state_source": source,
             })
             _flag_premature_close_if_pending(out, repo_key, issue_number)
-        return out
+        return _apply_terminal_fields(out)
 
     if _status_missing:
         # 平台无该 Issue 行 → 保持既有 VCS 权威兜底（check_issue_closed 同时被
@@ -917,7 +983,7 @@ def check_issue_lifecycle(repo_key: str, issue_number, state_reader=None) -> dic
                 "state_source": source,
             })
             _flag_premature_close_if_pending(out, repo_key, issue_number)
-        return out
+        return _apply_terminal_fields(out)
 
     vcs_state = _vcs_issue_state(repo_key, issue_number)
     out["vcs_state"] = vcs_state
@@ -937,7 +1003,7 @@ def check_issue_lifecycle(repo_key: str, issue_number, state_reader=None) -> dic
             "drift": _drift,
             "recoverable": _drift,
         })
-        return out
+        return _apply_terminal_fields(out)
 
     if platform_closed:
         if vcs_state == "open":
@@ -959,7 +1025,7 @@ def check_issue_lifecycle(repo_key: str, issue_number, state_reader=None) -> dic
                 "state_source_detail": "issue.status",
             })
             _flag_premature_close_if_pending(out, repo_key, issue_number)
-        return out
+        return _apply_terminal_fields(out)
 
     if vcs_state == "closed":
         out.update({
@@ -986,7 +1052,7 @@ def check_issue_lifecycle(repo_key: str, issue_number, state_reader=None) -> dic
                 "state_source": source,
             })
     _flag_premature_close_if_pending(out, repo_key, issue_number)
-    return out
+    return _apply_terminal_fields(out)
 
 
 # Issue #5990：只读一致性判定话术（供断言/接口直接复用）。
@@ -1033,10 +1099,16 @@ def check_issue_state_consistency(repo_key: str, issue_number,
         "platform_status": platform_status,
         "platform_stage": str(lifecycle.get("stage") or ""),
         "vcs_state": vcs_state,
+        # Issue #6181：别名/新增字段，调用方仅凭错误体即可判定忽略/人工重开。
+        "gitcode_state": vcs_state,
+        "terminal_type": str(lifecycle.get("terminal_type") or ""),
         "platform_closed": platform_closed,
         "vcs_closed": vcs_state == "closed",
         "drift": drift,
         "recoverable": bool(lifecycle.get("recoverable")),
+        "recovery_action": str(lifecycle.get("recovery_action") or "none"),
+        "ignorable": bool(lifecycle.get("ignorable")),
+        "ignore_code": str(lifecycle.get("ignore_code") or ""),
         "consistent": verdict in ("consistent_open", "consistent_closed"),
         "verdict": verdict,
         "lifecycle_code": code,

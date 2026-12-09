@@ -118,6 +118,8 @@ from src.domains.runtime.schema_ddl import (
     _WEBHOOK_INBOX_DDL,
     # Issue #6102：pulls create 的「合入后自动关闭」待关闭登记表
     _PR_ISSUE_AUTO_CLOSE_DDL,
+    # Issue #6158：任务提交绑定（workspace_id + task_sha + head_ref/base_ref）权威读回表
+    _AGENT_TASK_COMMIT_BINDINGS_DDL,
 )
 
 from src.domains.mgmt import migrations_ddl as mgmt_mig
@@ -602,6 +604,8 @@ CREATE TABLE IF NOT EXISTS user_feedback (
     ("autopilot_subscriptions", _AUTOPILOT_SUBSCRIPTIONS_DDL),
     # Issue #6102：PR 合入后自动关闭关联 Issue 的待关闭登记表
     ("grape_t_pr_issue_auto_close", _PR_ISSUE_AUTO_CLOSE_DDL),
+    # Issue #6158：任务提交绑定权威读回表
+    ("grape_t_task_commit_bindings", _AGENT_TASK_COMMIT_BINDINGS_DDL),
 ]
 
 # ===== 渠道族（归属 mgmt；DDL 由 scripts/migrations/001 归位到 owner 域）=====
@@ -14660,4 +14664,73 @@ register_migration(
     domains=("mgmt",),
     fn=_fn_rename_repo_host_failures,
     post_check=_postcheck_rename_repo_host_failures,
+)
+
+# ===== Issue #6158：任务提交绑定权威读回表（202612080002）=====
+# 认领/建树成功后写入任务隔离工作区与提交三元组（workspace_id + task_sha +
+# head_ref/base_ref），供 tasks current 自省与 GET /api/tasks/commit-binding
+# 独立核验；task_sha 同时是 expected_old_sha CAS 的比较基准。存量库走本迁移建表
+# （_NEW_TABLES 只服务全新库首跑/legacy 兜底）。CREATE TABLE IF NOT EXISTS 幂等。
+# 取号：rebase weekly-mys@d957df6aed 后尖端末号为 202612080001，顺延取 202612080002。
+from src.domains.runtime.migrations.task_commit_bindings_table import (  # noqa: E402
+    create_table as _create_task_commit_bindings_table,
+    verify_table as _verify_task_commit_bindings_table,
+)
+register_migration(
+    version="202612080002",
+    name="issue6158-task-commit-bindings-table",
+    kind="safe",
+    fn=_create_task_commit_bindings_table,
+    domains=("runtime",),
+    post_check=_verify_task_commit_bindings_table,
+)
+
+# ===== MR !3424 架构 A6：表名规范，agent_task_commit_bindings →
+# grape_t_task_commit_bindings（202612080003）=====
+# 背景：架构第 3 轮 Critical 项——新表违反命名规范（非 legacy 白名单表一律
+# grape_t_ 前缀，参照 202612080001 repo_host_failures 先例）。202612080002 在
+# 部分环境已盖章建出旧名表，本号增量做 ALTER TABLE RENAME 收敛；未跑过旧号的
+# 全新库直接按新 DDL 建新名表，本号幂等跳过。取号前已 grep 源码注册号，
+# 基线最大 202612080002，本号顺延。
+from src.domains.runtime.schema_ddl import (  # noqa: E402
+    _AGENT_TASK_COMMIT_BINDINGS_DDL as _TASK_COMMIT_BINDINGS_DDL,
+)
+
+
+def _fn_rename_task_commit_bindings() -> None:
+    with db_lock:
+        c = db.cursor()
+        old = _table_present(c, "agent_task_commit_bindings")
+        new = _table_present(c, "grape_t_task_commit_bindings")
+        if old and not new:
+            c.execute("ALTER TABLE agent_task_commit_bindings RENAME TO "
+                      "grape_t_task_commit_bindings")
+            db.commit()
+        elif not old and not new:
+            # 两表都不在（异常落库序列）——直接按新 DDL 幂等建表，不留空转。
+            db.execute(_TASK_COMMIT_BINDINGS_DDL)
+            db.commit()
+        elif old and new:
+            # 旧新并存（异常态）——不猜数据归属，抛错不盖章，留人工对账。
+            raise RuntimeError("202612080003 agent_task_commit_bindings 与 "
+                               "grape_t_task_commit_bindings 并存，需人工对账")
+
+
+def _postcheck_rename_task_commit_bindings() -> None:
+    with db_lock:
+        c = db.cursor()
+        if not _table_present(c, "grape_t_task_commit_bindings"):
+            raise RuntimeError(
+                "202612080003 post_check 未收敛：grape_t_task_commit_bindings "
+                "缺表（不盖章，下次启动重试）")
+    log.info("202612080003 post_check 通过：grape_t_task_commit_bindings 在位")
+
+
+register_migration(
+    version="202612080003",
+    name="rename-task-commit-bindings-table",
+    kind="safe",
+    domains=("runtime",),
+    fn=_fn_rename_task_commit_bindings,
+    post_check=_postcheck_rename_task_commit_bindings,
 )

@@ -2762,9 +2762,13 @@ def update_event_complete(seq: int, status: str, exit_code: int = None,
                                 _sig = signal_name_for_exit(exit_code) or "SIGKILL"
                                 _cause = infer_term_cause(exit_code, "")
                                 _agent_hint = str(row[1] or "") if row else ""
+                                # Issue #6133：infra 中断 result 同时保留 cause 与 duration，
+                                # 供 QA verdict 归一化与对账回溯（SIGHUP/sandbox_evict）。
+                                _dur_hint = (f", duration={duration}s"
+                                             if duration is not None else "")
                                 result = (f"{status} (exit_code={_ec}, "
                                           f"killed_by={_sig} (cause={_cause}) "
-                                          f"agent={_agent_hint})")
+                                          f"agent={_agent_hint}{_dur_hint})")
                             else:
                                 result = f"{status} (exit_code={_ec})"
                             log.info(f"Event {seq}: terminal write with empty result, "
@@ -2977,9 +2981,13 @@ def find_latest_qa_event_by_pr(repo_key: str, pr_number,
                                limit: int = _QA_VERDICT_SCAN_LIMIT) -> dict:
     """同 (repo, PR) 最新一条 qa a2a 事件（按 seq 倒序），无记录/异常返回 {}。
 
-    返回 ``{seq, status, result, summary, payload, structured, created_at, completed_at}``。
+    返回 ``{seq, status, result, summary, payload, structured, created_at,
+    completed_at, exit_code, duration, failure_info}``。
     只取 qa 的 a2a_event：QA verdict 由 qa Agent 任务产出；PR 侧原始 review webhook
     （pull_request_review/note_hook_pr）不是 QA 结论，不纳入判定。
+
+    Issue #6133：补取 exit_code/duration/failure_info，供 verdict 归一化区分 infra
+    终止（沙箱驱逐 SIGHUP / cause=sandbox_evict / exit_code=-1）与真实审查失败。
     """
     _pr = str(pr_number or "").strip().lstrip("#")
     if not (repo_key and _pr):
@@ -2989,9 +2997,18 @@ def find_latest_qa_event_by_pr(repo_key: str, pr_number,
             c = db.cursor()
             _has_structured = _events_column_exists(c, "structured_output")
             _sel_struct = "structured_output" if _has_structured else "NULL AS structured_output"
+            # QA 复审：structured_output/failure_info 有列存在性保护，exit_code/
+            # duration 也按同一口径保护，避免老库缺列整条查询失败。
+            _has_exit = _events_column_exists(c, "exit_code")
+            _sel_exit = "exit_code" if _has_exit else "NULL AS exit_code"
+            _has_duration = _events_column_exists(c, "duration")
+            _sel_duration = "duration" if _has_duration else "NULL AS duration"
+            _has_failure = _events_column_exists(c, "failure_info")
+            _sel_failure = "failure_info" if _has_failure else "NULL AS failure_info"
             c.execute(
                 "SELECT seq, status, result, summary, payload, created_at, completed_at, "
-                f"{_sel_struct} FROM events WHERE repo_key=? AND agent_type='qa' "
+                f"{_sel_struct}, {_sel_exit}, {_sel_duration}, {_sel_failure} FROM events "
+                "WHERE repo_key=? AND agent_type='qa' "
                 "AND event_type='a2a_event' ORDER BY seq DESC LIMIT ?",
                 (repo_key, max(1, int(limit or _QA_VERDICT_SCAN_LIMIT))))
         # Issue #5034: fetchall moved out of db_lock (execute completed under lock;
@@ -3014,7 +3031,10 @@ def find_latest_qa_event_by_pr(repo_key: str, pr_number,
         return {"seq": int(row[0] or 0), "status": str(row[1] or ""),
                 "result": row[2] or "", "summary": row[3] or "",
                 "payload": payload, "structured": structured,
-                "created_at": row[5] or "", "completed_at": row[6] or ""}
+                "created_at": row[5] or "", "completed_at": row[6] or "",
+                "exit_code": row[8],
+                "duration": row[9],
+                "failure_info": parse_failure_info(row[10])}
     return {}
 
 

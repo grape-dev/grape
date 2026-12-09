@@ -409,7 +409,7 @@ class TestPollTimeoutTerminates:
         assert asyncio.run(_run()) == "failed"
         row = _task_row(tid)
         assert row[0] == "failed"
-        assert "WORKER_TIMEOUT_TERMINATED" in _codes(row[2])
+        assert scheduler.ERROR_TASK_RUNTIME_TIMEOUT in _codes(row[2])
         assert _exec_row(eid)[0] == "failed"
         assert _busy() == 0
 

@@ -477,23 +477,69 @@ def _issue_pr_numbers(repo_key: str, issue_num) -> list[str]:
     return out
 
 
+def _query_active_issue_sessions(where: str = "", params: tuple = ()) -> list:
+    """dispatched/running 任务的 (task_id, repo_key, agent_type, issue_id) 行。
+
+    Issue #6118 QA 复审：``_active_issue_sessions`` / ``_active_issue_sibling_tasks``
+    共用同一条 task↔session 关联查询，避免两处各写一份；``where`` 只追加调用方
+    专属过滤（repo/agent/自身任务），由 SQL 下推，建树热路径不拉全库回内存。
+    """
+    with _sweep_cursor() as c:
+        c.execute(
+            "SELECT DISTINCT t.id, s.repo_key, s.agent_type, s.issue_id "
+            "FROM agent_tasks t JOIN issue_agent_session s "
+            "ON s.id=t.issue_session_id "
+            "WHERE t.status IN ('dispatched','running') "
+            "AND t.issue_session_id!=''" + (where or ""),
+            params)
+        return c.fetchall()
+
+
 def _active_issue_sessions() -> set[tuple[str, str, str]]:
     """有 dispatched/running 任务的 (repo_key, agent_type, issue_num) 集合（不清理）。"""
-    with _sweep_cursor() as c:
-        c.execute("SELECT DISTINCT issue_session_id FROM agent_tasks WHERE status IN ('dispatched','running') AND issue_session_id!=''")
-        ids = [r[0] for r in c.fetchall()]
-    if not ids:
-        return set()
-    ph = ",".join("?" for _ in ids)
-    active = set()
     from src.api.session_store import split_issue_session_key
-    with _sweep_cursor() as c:
-        c.execute(f"SELECT repo_key, agent_type, issue_id FROM issue_agent_session WHERE id IN ({ph})", ids)
-        for r in c.fetchall():
-            # Issue #3375：PR 维度会话键带 `::pr<n>` 后缀，还原真实 Issue 号再比对
-            _issue_id, _pr = split_issue_session_key(r[2])
-            active.add((r[0], r[1], str(_issue_id).lstrip("#")))
+    active = set()
+    for _tid, rk, ag, iid in _query_active_issue_sessions():
+        # Issue #3375：PR 维度会话键带 `::pr<n>` 后缀，还原真实 Issue 号再比对
+        _issue_id, _pr = split_issue_session_key(iid or "")
+        active.add((rk, ag, str(_issue_id).lstrip("#")))
     return active
+
+
+def _active_issue_sibling_tasks(repo_key: str, agent_type: str, issue_num,
+                                task_id: str, pr_number="") -> set | None:
+    """**当前 PR 工位**（Issue+PR）上但**不属于当前任务**的在飞任务 id 集合。
+
+    Issue #6118：建树前判断「是否另有任务正在写此工位」时必须排除当前任务自身
+    （当前任务在 ensure 阶段已是 running，``_active_issue_sessions`` 会把它算在内）。
+    工位按 PR 隔离（``issues/<n>/pr-<p>/<agent>``），因此兄弟口径也必须带 PR：
+    复用 ``pr-3087`` 工位时，``pr-3086`` 上的在飞任务不能判它忙。无 PR 工位
+    （pr_number 空）只匹配无 PR 会话，避免不同工位互相误伤。
+
+    DB 不可用 / 查询异常 → None（未知，调用方 fail-closed 视为有在飞任务）。
+    """
+    tid = str(task_id or "")
+    if not tid:
+        return None
+    from src.api.session_store import split_issue_session_key
+    from src.kernel.pr_scope import normalize_pr_number
+    try:
+        rows = _query_active_issue_sessions(
+            " AND t.id!=? AND s.repo_key=? AND s.agent_type=?",
+            (tid, str(repo_key or ""), str(agent_type or "")))
+    except Exception as e:
+        log.debug(f"active issue sibling probe skipped: {e}")
+        return None
+    want_issue = str(issue_num or "").lstrip("#")
+    want_pr = normalize_pr_number(pr_number)
+    out = set()
+    for row in rows:
+        rid, _rk, _ag, iid = row[0], row[1], row[2], row[3]
+        _issue_id, _pr = split_issue_session_key(iid or "")
+        if (str(_issue_id).lstrip("#") == want_issue
+                and normalize_pr_number(_pr) == want_pr):
+            out.add(str(rid))
+    return out
 
 
 def _resolve_repo_git_token(repo_key: str) -> str:

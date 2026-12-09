@@ -39,7 +39,7 @@ GitCode 事件（Issue/PR/评论）
 | `PR_NUMBER` | PR 编号 | 事件任务（有真实 PR） | `_execute_agent`（`_inject_issue_pr_env` → `_extract_pr_number`）：`payload.pr_number` → `evt._pr_sub_pr_number` 为显式来源、始终可信；仅 **PR/MR 实体事件**才开放对象结构来源（`payload.pull_request.{number,iid}` / `payload.merge_request.{number,iid}` / `payload.object_attributes.iid`），均为去 `#` 后纯数字，Issue #595。**note_hook_pr**：payload 优先（`noteable_iid` / `merge_request` / `pull_request`），缺失时从结构化 URL（`object_attributes.url` / `merge_request`、`pull_request` 的 `web_url`，形如 .../merge_requests/<N>）兜底，不从事件标题猜号，Issue #1579。**Issue #1802 口径**：Issue 实体事件的 `object_attributes.iid` 是 Issue 自身编号，**永不作 PR 号来源**；无真实关联 PR 时**静默不注入** `PR_NUMBER`（不写占位值、不用 `ISSUE_NUMBER` 顶替）；仅 PR/MR 实体解析失败才注入 `PR_NUMBER_PARSE_FAILED=1` 告警。**URL 兜底取到的号会先做一次存在性校验**（`_pr_number_exists`，60s 缓存；明确 404 才丢弃，查询异常按存在处理） |
 | `BOT_USERNAME` | 全局 bot 用户名（grape_bot）——**作者过滤/幂等查重必须用它**，缺失时不得退化为「按评论形态判定」 | 全部 devops 事件 + 定时调度（autopilot） | 四条执行路径统一 `_inject_bot_agent_env`（`event_pipeline` ×2 / `direct_executor` / `runtime/scheduler`）；`_resolve_bot_username` 解析为空时**打 warning 而非静默降级** |
 | `GRAPE_WORK_BRANCH` | 场景工作基线分支 | Coding/QA/SRE（git 类） | `_read_scene_work_branch` → env_extra |
-| `GRAPE_SCENE_ID` | 当前 Issue 绑定的场景标识（issue-219：统一 env 注入；未选定=空串，不回落 default）。**#1745**：跨场景转交后以 Issue 当前归属场景为真值；重派/执行前会按 `issues detail.scene_id` 校正陈旧快照（PR 订阅任务保留订阅场景）。未绑定场景时本机执行与远端 worker **同源回退仓库默认场景 `dev_scene`**（不再一边给 dev_scene、一边清空）；绑定的场景已被删除时按「未绑定」处理，不注入幽灵 scene_id | 全部（devops 事件，含注入场景的任务） | `_inject_scene_env` → env_extra；执行前 `reconcile_task_scene_env` |
+| `GRAPE_SCENE_ID` | 当前 Issue 绑定的场景标识（issue-219：统一 env 注入；未选定=空串，不回落 default）。**#1745**：跨场景转交后以 Issue 当前归属场景为真值；重派/执行前会按 `issues detail.scene_id` 校正陈旧快照（PR 订阅任务保留订阅场景）。未绑定场景时本机执行与远端 worker **同源回退仓库默认场景 `dev_scene`**（不再一边给 dev_scene、一边清空）。**#6007**：注入前按**当前场景注册表**（repo/全局场景行 → market 官方模板 → pipelines.json）实时判定有效性——场景重建后的旧 id（注册表已不存在）不再注入：能按同名映射到重建后的新 id 时注入新 id，否则回退 `dev_scene`/按「未绑定」处理；注册表查询异常保守沿用原值 | 全部（devops 事件，含注入场景的任务） | `_inject_scene_env` → `resolve_scene_id`（`scene_registration_status`/`resolve_scene_replacement`）；执行前 `reconcile_task_scene_env` |
 | `GRAPE_SCENE_SCOPE_ON_ERROR` | 场景技能 scope 判定降级开关（服务端读，非注入给 agent）：`deny`（默认）= 查询异常 fail-closed；`allow` = 查询异常按放行并标 source=db_error，仅在 DB 抖动阻断派发时临时打开 | 平台进程 | `scene_skill_scope._env_error_policy` |
 | 场景自定义变量（`custom_fields`） | 场景高级选项配置的自定义环境变量，**以变量名直接注入**（如 `MY_API_KEY`、`HUAWEI_AK`），技能 `os.environ.get('VAR_NAME')` 直接读取；支持 `is_secret`（页面掩码）与 `scope`（按 agent 过滤，默认 all） | 配置了 custom_fields 的场景（按 scope 匹配的 agent） | `_inject_scene_env` → env_extra |
 | `BOT_GITCODE_TOKEN` | 仓库 bot token（仓库身份，事件任务） | **非 chat**（devops 事件） | `_assemble_env`（互斥） |
@@ -150,6 +150,9 @@ Chat 任务  → 只注入 USER_GITCODE_TOKEN（用户身份；不用 bot token 
    **跨场景转交/重入时以 `issues detail` 返回的 `scene_id` 为权威**，`GRAPE_SCENE_ID` 作兜底：
    两者不一致时按真实值执行 `scenes detail --scene_id <真实值>` 重取节点后重试，
    仅当真实场景确实不含目标节点时才进入待确认（Issue #1745）。
+   **scenes detail 404 降级（#6007）**：返回 `error_code=scene_not_found` 时，读取响应
+   `candidates`（同名/同 scope 候选）或改用 `grape scenes list --repo <owner/repo> --json-out`
+   反查当前注册表场景，以候选 id 重新校验后再继续；不要用裸 404 直接判定「流程无 QA 节点」。
 6. **git 操作**：用 `GRAPE_WORK_BRANCH` 作工作基线；`GIT_ASKPASS` 已注入 `$BOT_GITCODE_TOKEN`。
 7. **token 安全**：`BOT_GITCODE_TOKEN`/`USER_GITCODE_TOKEN` 是敏感变量——**不要 printenv 打印/写入日志**；
    平台已有脱敏（[REDACTED]）。token 仅在进程内有效、删除即失效（GRAPE_SESSION_TOKEN 生命周期=任务）。

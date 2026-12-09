@@ -15,6 +15,10 @@ from __future__ import annotations
 import json
 import os
 
+from src.kernel.workspace_errors import (
+    WorkspaceErrorCode as _WorkspaceErrorCode,
+    capacity_errno_reason as _capacity_errno_reason,
+)
 from src.kernel.repo_archive import (
     FAILURE_CATEGORY_REPO_STATE,
     FAILURE_LAYER_EXECUTION_WRITE,
@@ -89,6 +93,9 @@ TERM_CAUSES = {
     "sandbox_evict": "沙箱/宿主驱逐",
     "engine_crash": "引擎崩溃",
     "daemon_shutdown": "守护进程退出",
+    # Issue #6128：ACP 引擎通过 stopReason=error 自报的失败不是信号终止，
+    # 保留独立 cause 以免落库被兜底成 SandboxEvicted/SIGHUP。
+    "self_reported_error": "引擎自报错误",
 }
 # cause → (phase, error_type)：有 cause 标签时取代 classify_phase / infer_error_type 的
 # 猜测；无标签时既有行为完全不变（#3433 断言保护）。
@@ -98,6 +105,7 @@ _CAUSE_PHASE_ERROR_TYPE = {
     "sandbox_evict": ("terminated", "SandboxEvicted"),
     "engine_crash": ("execution", "EngineCrash"),
     "daemon_shutdown": ("terminated", "DaemonShutdown"),
+    "self_reported_error": ("execution", "EngineReportedError"),
 }
 
 _TIMEOUT_HINTS = ("timeout", "timed out", "超时", "returncode=124", "stopreason=timeout")
@@ -124,7 +132,10 @@ WORKSPACE_PHASE = "workspace"
 _WORKSPACE_BASELINE_UNAVAILABLE_CODE = "WORKSPACE_BASELINE_UNAVAILABLE"
 _WORKSPACE_BASELINE_MISMATCH_CODE = "WORKSPACE_BASELINE_MISMATCH"
 _WORKSPACE_ERROR_CODES = frozenset((
-    _WORKSPACE_BASELINE_UNAVAILABLE_CODE, _WORKSPACE_BASELINE_MISMATCH_CODE))
+    _WORKSPACE_BASELINE_UNAVAILABLE_CODE, _WORKSPACE_BASELINE_MISMATCH_CODE,
+    # Issue #6132：磁盘/容量类错误与基线错误同归工作区阶段（外层不记 ProcessKilled 假象）。
+    _WorkspaceErrorCode.GIT_DISK_FULL.value,
+    _WorkspaceErrorCode.WORKSPACE_NO_SPACE.value))
 # Issue #5380：只有真实终止信号码才附 cause/信号名。-1 是 service.fail_task 的默认
 # 哨兵退出码（并非 POSIX 信号），不能据此伪造 SIGHUP(cause=sandbox_evict)。
 _TERMINATION_SIGNAL_EXITS = frozenset((-15, -9))
@@ -152,9 +163,10 @@ def is_workspace_stage_error(text) -> bool:
     """失败文本是否为可识别的工作区阶段异常。
 
     复用 repogit.parse_baseline_error_text（要求 issue + reason 齐备，半截截断文本
-    不会被误判）；另识别 #5056 的无可校验基线错误码与结构化
-    `error_code=WORKSPACE_BASELINE_MISMATCH`（task_errors 已保存完整结构）。导入
-    失败时保守返回 False。
+    不会被误判）；另识别 #5056 的无可校验基线错误码、结构化
+    `error_code=WORKSPACE_BASELINE_MISMATCH`（task_errors 已保存完整结构），以及
+    Issue #6132 的磁盘/容量 errno 文案（ENOSPC/EDQUOT/EIO，与
+    GIT_DISK_FULL / WORKSPACE_NO_SPACE 同归工作区阶段）。导入失败时保守返回 False。
     """
     if isinstance(text, dict):
         if _error_code(text) in _WORKSPACE_ERROR_CODES:
@@ -164,6 +176,9 @@ def is_workspace_stage_error(text) -> bool:
     if not s:
         return False
     if _error_code(s) in _WORKSPACE_ERROR_CODES:
+        return True
+    # Issue #6132：磁盘错误码可能只体现在 task_error 结构化字段里。
+    if _capacity_errno_reason(s):
         return True
     try:
         from src.domains.runtime.engine.repogit import parse_baseline_error_text
@@ -731,6 +746,9 @@ def build_term_cause_text(cause: str, exit_code) -> str:
     - cause 缺省时输出 ``cause=unknown``（调用方兜底口径由 infer_term_cause 决定）。
     """
     _cause = str(cause or "").strip() or "unknown"
+    # Issue #6128：引擎自报错误不是信号终止，exit=-1 不能渲染成 SIGHUP。
+    if _cause == "self_reported_error":
+        return f"{_cause}(cause={_cause}) exit_code={exit_code}"
     _sig = signal_name_for_exit(exit_code)
     if not _sig:
         _sig = "signal"

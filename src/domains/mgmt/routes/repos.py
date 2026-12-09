@@ -6036,10 +6036,36 @@ def get_repo_git_credential(owner: str, repo: str, user: dict = Depends(get_curr
     }
 
 
-@router.get("/{owner}/{repo}/workspace", operation_id="repos_workspace", summary="Repository workspace path (local git via CLI)", description="Returns the grape-managed local workspace path for the repository (CLI local git on the server). Session-only.")
-def get_repo_workspace(owner: str, repo: str, user: dict = Depends(get_current_user_or_api_key),
+@router.get("/{owner}/{repo}/workspace", operation_id="repos_workspace", summary="Repository workspace path (local git via CLI)", description="Returns the grape-managed local workspace path for the repository (CLI local git on the server). Session-only. Issue #6158: optional task_id returns the task-isolated workspace + commit binding readback (workspace_id/task_sha/head_ref/base_ref).")
+def get_repo_workspace(owner: str, repo: str,
+                       task_id: str = Query("", description="Issue #6158: 任务维度过滤，回传该认领的隔离工作区与提交绑定"),
+                       user: dict = Depends(get_current_user_or_api_key),
                        p: str = Depends(_repo_provider)):
     _o = _strip_provider_prefix(owner)
     ws = os.path.join(WORKSPACE_DIR, _o, repo)
     _gh = _clone_host(p)
-    return {"workspace": ws, "clone_url": f"https://{_gh}/{_o}/{repo}.git"}
+    resp = {"workspace": ws, "clone_url": f"https://{_gh}/{_o}/{repo}.git"}
+    if task_id:
+        from src.domains.runtime import public as _rt_public
+        from src.kernel.repo_key import to_repo_key
+        from src.domains.runtime.routes.repo_access import require_repo_access
+
+        _rk = to_repo_key(f"{_o}/{repo}", p)
+        # 先鉴权再取任务数据：避免 403/404 差异泄露任务是否存在（QA 复审 repos.py:5487）。
+        require_repo_access(user, _rk)
+        task_view = _rt_public.task_workspace_brief(task_id, repo_key=_rk)
+        if not task_view:
+            raise HTTPException(status_code=404, detail={
+                "code": 404, "message": "任务不存在或不属于该仓库（按 task 定位工作区失败）"})
+        resp.update({
+            "task_id": task_id,
+            "workspace_id": task_view.get("workspace_id") or "",
+            "task_workspace": task_view.get("workspace_id") or "",
+            "task_sha": task_view.get("task_sha") or "",
+            "head_ref": task_view.get("head_ref") or "",
+            "base_ref": task_view.get("base_ref") or "",
+            "runtime_binding": task_view.get("runtime_binding") or "unverified",
+            "runtime_binding_reason": task_view.get("runtime_binding_reason") or "",
+            "runtime_binding_recovery": task_view.get("runtime_binding_recovery") or "",
+        })
+    return resp

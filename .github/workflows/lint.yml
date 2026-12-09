@@ -569,6 +569,14 @@ jobs:
                             tests/insight/test_issue4374_node_disk_observability.py \
                             tests/insight/test_obs_alerts.py::test_seed_rules_idempotent_and_levels
 
+      - name: Workspace disk capacity error classification regression (issue #6132)
+        # Issue #6132：ENOSPC/EDQUOT/EIO 在建树/基线阶段归因为独立容量错误码，
+        # 本 job 逐文件列举且无全量 pytest 兜底——未登记则「容量码归因 / 只读判据不纳入
+        # ENOSPC / failure_info 归 WorkspaceSetupError / 容量失败后 claim_allowed=False /
+        # task_failed.detail 前缀」五族被改坏都不会变红（与 #4374/#4444 同一复审判据）。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_6132_disk_capacity_errors.py
+
       - name: "Env_extra periodic re-encrypt sweep regression (issue #4444)"
         # PR #2302 QA 复审 Required：本单 12 例新增回归此前只在本地跑过——`make lint` 只
         # 执行 AST 门禁、本 job 逐文件列举且无全量 pytest 兜底，于是「批处理回写原值 CAS

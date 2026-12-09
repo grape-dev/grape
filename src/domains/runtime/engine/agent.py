@@ -3072,6 +3072,45 @@ def apply_term_cause_to_report(tid: str, exit_code, text: str, errors=None) -> s
     return f"{prefix} | {_body}" if _body else prefix
 
 
+# Issue #6128：ACP stopReason=error 是引擎自报失败，不是进程被信号杀死。
+# 用独立 cause 前缀替代 SIGHUP(cause=sandbox_evict)，并让服务端
+# failure_info 按 EngineReportedError 归因（与 #5432 的 unknown_termination 正交）。
+SELF_REPORTED_ERROR_MARKER = "self_reported_error"
+
+
+def self_reported_error_report_prefix(exit_code) -> str:
+    """自报错误（done.self_reported_error=True）的 cause 前缀；非负退出码返回空串。"""
+    try:
+        _exit = int(exit_code)
+    except (TypeError, ValueError):
+        return ""
+    if _exit >= 0:
+        return ""
+    return f"{SELF_REPORTED_ERROR_MARKER}(cause={SELF_REPORTED_ERROR_MARKER}) exit_code={_exit}"
+
+
+def apply_self_reported_error_to_report(tid: str, exit_code, text: str = "",
+                                        errors=None) -> str:
+    """done(exit<0, self_reported_error) 上报文本：标注自报错误，不合成信号前缀。
+
+    消费并清理终止点登记（自报错误不应再带真实信号 cause）；文本为空时附 errors
+    头两条，保证失败原因不丢。
+    """
+    take_task_term_cause(tid)  # 自报错误不是信号终止，清理可能残留的终止登记
+    prefix = self_reported_error_report_prefix(exit_code)
+    if not prefix:
+        return text or ""
+    _body = str(text or "").strip()
+    if SELF_REPORTED_ERROR_MARKER in _body:
+        return _body
+    if not _body:
+        _err_bits = [str(e or "").strip() for e in (errors or [])[:2]
+                     if str(e or "").strip()]
+        if _err_bits:
+            _body = "; ".join(_err_bits)
+    return f"{prefix} | {_body}" if _body else prefix
+
+
 def _kill_stale_engine(task: dict, backend: str = "opencode"):
     """超时/终止后杀掉对应引擎子进程（opencode run / hermes acp / hermes chat / codearts run）。
     按 cwd 匹配，避免误杀其他任务。SIGTERM 后 3s SIGKILL 兜底。
@@ -4821,7 +4860,26 @@ if (_delivery_ctx or env.get("PR_NUMBER")) else "",
                     _wt_msg += f"；error_code={_wt_code}"
                 log.error(f"task {tid} {_wt_msg}")
                 _res.dispose()
-                return {"_error": _wt_msg, "_started": False}
+                # Issue #6132：容量码随 fail 透传到 service._note_capacity_failure，
+                # 否则 _error 仅含文本、顶层 error_code 为空，容量标记会落空。
+                return {"_error": _wt_msg, "_error_code": _wt_code or "",
+                        "_started": False}
+            # Issue #6158：认领/建树成功后写入任务提交绑定（workspace_id + task_sha +
+            # head_ref/base_ref），供 tasks current 自省与 commit-binding 权威读回。
+            # 写入失败不回滚任务（绑定可由控制端重试补写），但必须留可取证告警。
+            try:
+                from src.domains.runtime.engine.commit_binding import (
+                    record_commit_binding_from_workspace,
+                )
+                record_commit_binding_from_workspace(
+                    task_id=tid,
+                    repo_key=task.get("repo_key") or "",
+                    workspace_dir=_wt,
+                    base_ref=_wb,
+                    token=_get_task_token(task),
+                    expected_old_sha=None)
+            except Exception as _cb_e:
+                log.warning(f"task {tid}: record commit binding failed: {_cb_e}")
             # Issue #4423：inspector 建树成功后装配交付环境四键——与 direct 路径 import 的
             # 是同一函数对象（repogit._build_qa_delivery_env），四键口径因此不可能分叉。
             if _is_inspector:
@@ -6307,6 +6365,7 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                             _exit = _result.get("exit_code", 0)
                             _text = _result.get("text", "")
                             _errs = _result.get("errors") or []
+                            _self_reported_error = bool(_result.get("self_reported_error"))
                             # exit_code=0 + 有文本 → 成功（含中间 error 告警）
                             # exit_code=0 + 无文本 + 有 error → 失败（引擎吞错如 IAM 报错）
                             # exit_code!=0 + 无文本 → 失败（崩溃/超时/启动失败）
@@ -6330,15 +6389,25 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                                 elif not _errs:
                                     _msg += " (engine reported no error details; check worker logs)"
                                 # Issue #4448：负数退出码（信号终止）→ fail 文本带可区分
-                                # cause 前缀（登记值优先，无登记兜底 sandbox_evict）
-                                _msg = apply_term_cause_to_report(_tid, _exit, _msg, _errs)
+                                # cause 前缀（登记值优先，无登记兜底 sandbox_evict）。
+                                # Issue #6128：引擎自报错误（stopReason=error）改用
+                                # self_reported_error 标记，不合成 SIGHUP。
+                                if _self_reported_error:
+                                    _msg = apply_self_reported_error_to_report(
+                                        _tid, _exit, _msg, _errs)
+                                else:
+                                    _msg = apply_term_cause_to_report(_tid, _exit, _msg, _errs)
                                 await _do_report("failed", _msg, _exit)
                             else:
                                 # Issue #4448：exit!=0 有文本（引擎被 SIGTERM 后产出 done）
                                 # → 文本前置 cause 标签；服务端 parse_agent_output_json 为
                                 # regex 搜索式解析，前置不破坏结构化收尾识别（有完整收尾
                                 # 时 override completed，cause 前缀不影响结论展示）
-                                _text = apply_term_cause_to_report(_tid, _exit, _text, _errs)
+                                if _self_reported_error:
+                                    _text = apply_self_reported_error_to_report(
+                                        _tid, _exit, _text, _errs)
+                                else:
+                                    _text = apply_term_cause_to_report(_tid, _exit, _text, _errs)
                                 # Issue #5370：codearts 拒绝写证据 + 无 git 改动/commit →
                                 # 零产出不得记纯成功。判定在工作区所在节点（本机）完成，
                                 # 随 complete 上报 write_denied，服务端复用 delivery_verify
