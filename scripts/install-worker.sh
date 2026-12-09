@@ -282,6 +282,86 @@ VERSION_FILE="$CFG_DIR/worker.version"
 regex_escape_path() {
   printf '%s' "$1" | sed 's/[][\\{}().*^$+?|]/\\&/g'
 }
+# 本实例 Python 进程的命令行模式（Issue #6503）：venv 解释器路径 + 解释器自报的、
+# 落在实例目录内的真实路径。macOS framework Python 启动后会 re-exec 成 app bundle 内的
+# 二进制，argv[0] 不再是 venv 路径；只用 venv 前缀做 pgrep/pkill 时对活进程全部空匹配
+# ——判活看不到新起的 agent（误判「New agent failed to start」并回滚），停进程也杀不掉
+# 旧 agent（遗留 ppid=1 孤儿）。候选由解释器自己报告（sys.executable /
+# sys._base_executable 及 macOS app bundle 布局）。
+# 限域边界（Issue #3418）：候选全为路径前缀，从不出裸模块名。本函数只返回实例目录内的
+# 路径，可直接交给 pgrep/pkill；实例目录外的 app bundle 是同机多实例共用的机器级二进制，
+# 由 own_agent_patterns 的共享段单独给出，命中后必须再按进程工作目录收窄（见 own_agent_pids）。
+# 解释器自报的候选，每行 `<inside|shared><TAB><路径>`：
+#   inside = 落在实例目录内；shared = 落在实例目录外的 macOS app bundle（re-exec 后的
+#   argv[0]，机器级共享）。自报是判活唯一的信息源，失败必须留痕（含退出码）再降级——
+#   静默退回 venv 单候选正是 #6503「空匹配判未启动」的复现路径。告警走 stderr：本函数
+#   stdout 就是候选表本身。
+_interpreter_argv0_paths() {
+  local _err _out _rc=0
+  [ -x "$VENV/bin/python" ] || return 0
+  _err="$INSTALL_DIR/data/.own-pat.$$.err"
+  _out="$("$VENV/bin/python" - "$INSTALL_DIR" 2>"$_err" <<'PY'
+import os, sys
+root = (sys.argv[1] if len(sys.argv) > 1 else "").rstrip(os.sep)
+cands = []
+for base in (sys.executable, getattr(sys, "_base_executable", None) or ""):
+    if not base:
+        continue
+    real = os.path.realpath(base)
+    # macOS framework 布局：<root>/Versions/<v>/{bin,Resources/Python.app/Contents/MacOS}
+    bundle = os.path.join(os.path.dirname(os.path.dirname(real)),
+                          "Resources", "Python.app", "Contents", "MacOS", "Python")
+    cands += [("inside", base), ("inside", real), ("shared", bundle)]
+keep = []
+for kind, cand in cands:
+    if not os.path.exists(cand):
+        continue
+    if root and os.path.realpath(cand).startswith(root + os.sep):
+        keep.append(("inside", cand))
+    elif kind == "shared":
+        keep.append(("shared", cand))
+    # 实例目录之外的普通解释器路径不作候选：它不会成为 argv[0]，纳入只会放宽 pgrep 范围
+for kind in ("inside", "shared"):
+    for cand in sorted({c for k, c in keep if k == kind}):
+        print(kind + "\t" + cand)
+PY
+)" || _rc=$?
+  if [ "$_rc" -ne 0 ]; then
+    log "Warning: interpreter self-report failed (exit $_rc: $(tail -n 1 "$_err" 2>/dev/null)) -- falling back to the venv path only; liveness may miss this instance's agent" >&2
+  fi
+  rm -f "$_err" 2>/dev/null || true
+  [ -n "$_out" ] && printf '%s\n' "$_out"
+  return 0
+}
+# 往限域 alternation 追加一个路径候选（已含该路径则原样返回，空串从该候选起）
+_pat_add() {
+  local _pat="${1:-}" _cand="${2:-}" _esc
+  _esc="$(regex_escape_path "$_cand")"
+  if [ -z "$_pat" ]; then printf '%s\n' "$_esc"; return 0; fi
+  case "$_pat" in
+    *"$_esc"*) printf '%s\n' "$_pat" ;;
+    *) printf '(%s|%s)\n' "$_pat" "$_esc" ;;
+  esac
+}
+# 本实例 agent 的限域模式（Issue #6503），单次自报产出两行：
+#   实例段 = venv 解释器路径 + 自报的、落在实例目录内的真实路径，可直接交给 pgrep/pkill；
+#   共享段 = 机器级共享的 macOS app bundle（re-exec 后的 argv[0]，无候选时为空行）。
+# 一次自报同时拼出两段，两条判据不会来自不同次解释器自报。
+own_agent_patterns() {
+  local _inside _shared="" _kind _cand
+  _inside="$(regex_escape_path "$VENV/bin/python")"
+  while read -r _kind _cand; do
+    [ -n "$_cand" ] || continue
+    case "$_kind" in
+      inside) _inside="$(_pat_add "$_inside" "$_cand")" ;;
+      shared) _shared="$(_pat_add "$_shared" "$_cand")" ;;
+    esac
+  done <<EOF
+$(_interpreter_argv0_paths)
+EOF
+  printf '%s\n' "$_inside"
+  printf '%s\n' "$_shared"
+}
 if [ -z "${WORKER_INSTANCE_KEY:-}" ]; then
   # cksum 十进制短哈希：POSIX 可用、跨主机稳定；沙箱已按凭据目录隔离，键叠加 CRED_KEY
   if [ "$CRED_TYPE" = "sandbox" ]; then
@@ -466,6 +546,15 @@ _kill_pids_matching() {
     kill "-$_ksig" "$_kp" 2>/dev/null || true
   done
 }
+# 按 PID 表杀本实例 agent：共享解释器的命中已按实例工作目录收窄，不能再交给模式匹配
+_kill_own_agent_pids() {
+  local _ksig="${1:-TERM}" _kp
+  for _kp in $(own_agent_pids); do
+    [ "$_kp" = "$$" ] && continue
+    [ "$_kp" = "$PPID" ] && continue
+    kill "-$_ksig" "$_kp" 2>/dev/null || true
+  done
+}
 stop_own_worker() {
   log "Stopping this instance only (unit=${SERVICE_NAME}, dir=$INSTALL_DIR)"
   registry_clear
@@ -478,21 +567,47 @@ stop_own_worker() {
   # ② PIDFile（cmdline 校验，跨实例天然隔离）
   _stop_pidfile "$AGENT_PIDFILE"
   _stop_pidfile "$DAEMON_PIDFILE"
-  # ③ 兜底：本实例 venv 绝对路径前缀 + 模块右边界
-  _venv_pat="$(regex_escape_path "$VENV/bin/python")"
-  _kill_pids_matching "${_venv_pat}.*-m ${WORKER_MODULE_PAT}"
+  # ③ 兜底：本实例解释器命令行（venv 路径 + 真实 argv[0]）+ 模块右边界；
+  #    共享解释器的命中已在 own_agent_pids 内按实例工作目录收窄
+  _kill_own_agent_pids TERM
   _start_pat="$(regex_escape_path "$START_SCRIPT")"
   _kill_pids_matching "$_start_pat"
-  if pgrep -f "${_venv_pat}.*-m ${WORKER_MODULE_PAT}" >/dev/null 2>&1; then
+  if [ -n "$(own_agent_pids)" ]; then
     sleep 2
-    _kill_pids_matching "${_venv_pat}.*-m ${WORKER_MODULE_PAT}" KILL
+    _kill_own_agent_pids KILL
   fi
   sleep 1
 }
+# 进程工作目录：共享解释器命中的限域判据。Linux 走 /proc；BSD/macOS 无 /proc，用 lsof
+# 的 cwd 记录。取不到（他用户进程 / 无 lsof）返回空串，调用方按「不是本实例」处理。
+proc_cwd() {
+  local _pid="${1:-}"
+  [ -n "$_pid" ] || return 0
+  if [ -L "/proc/$_pid/cwd" ]; then
+    readlink "/proc/$_pid/cwd" 2>/dev/null || true
+    return 0
+  fi
+  lsof -a -p "$_pid" -d cwd -Fn 2>/dev/null | sed -n 's/^n//p' || true
+}
 # 本实例存活的 agent 主进程 PID（限域判活）
+# 实例目录内的解释器路径直接作判据；机器级共享解释器（macOS framework app bundle）同机
+# 多实例共用同一个二进制，命中后必须再按进程工作目录收窄到 INSTALL_DIR——否则用同一
+# framework Python 的另一实例 agent 会被认成本实例（判活假阳性，停进程时误杀他实例）。
+# agent 全程在 INSTALL_DIR 下运行（start-worker.sh 的 cd、systemd 的 WorkingDirectory），
+# 该目录因此可作实例判据。
 own_agent_pids() {
-  _venv_pat="$(regex_escape_path "$VENV/bin/python")"
-  pgrep -f "${_venv_pat}.*-m ${WORKER_MODULE_PAT}" 2>/dev/null || true
+  local _inside _shared _root _pid _cwd
+  { read -r _inside; read -r _shared; } <<EOF || true
+$(own_agent_patterns)
+EOF
+  pgrep -f "${_inside}.*-m ${WORKER_MODULE_PAT}" 2>/dev/null || true
+  [ -n "$_shared" ] || return 0
+  _root="$(cd "$INSTALL_DIR" 2>/dev/null && pwd -P)" || _root="$INSTALL_DIR"
+  for _pid in $(pgrep -f "${_shared}.*-m ${WORKER_MODULE_PAT}" 2>/dev/null || true); do
+    _cwd="$(proc_cwd "$_pid")"
+    [ "$_cwd" = "$_root" ] || continue
+    printf '%s\n' "$_pid"
+  done
 }
 
 # 目标机架构（Issue #515：worker 安装包按架构捆绑 python-x86_64/ python-aarch64/，
@@ -913,7 +1028,14 @@ restore_upgrade_backup() {
     # Issue #3418：限域到本实例（systemd unit / PIDFile / venv 前缀 + 模块右边界），
     # 不再按模块名正则扫同机其他安装目录的 worker。
     stop_own_worker
-    setsid nohup "$START_SCRIPT" >> "$INSTALL_DIR/data/worker.log" 2>&1 < /dev/null &
+    # setsid 属 util-linux，macOS/BSD 没有：直接 `setsid nohup ...` 只会在 stderr 留
+    # `setsid: command not found`，回滚等于没重启进程却继续判活并报「回滚后仍未运行」。
+    # Issue #6503：缺失时走 nohup 兜底（与 start_background_detached 同一降级）。
+    if command -v setsid >/dev/null 2>&1; then
+      setsid nohup "$START_SCRIPT" >> "$INSTALL_DIR/data/worker.log" 2>&1 < /dev/null &
+    else
+      nohup bash "$START_SCRIPT" >> "$INSTALL_DIR/data/worker.log" 2>&1 < /dev/null &
+    fi
     disown 2>/dev/null || true
   fi
   sleep 5
@@ -949,15 +1071,14 @@ log_registration_evidence() {
 }
 
 # 判活：只认启动前 PID 快照里没有的新 PID（区分「本次新起的 worker」与「尚未退出的旧实例」）。
-# 用法：wait_new_agent_alive "<pids_before>" "<限域前缀>" "<模块正则>"；命中时 stdout 打印新 PID。
+# 用法：wait_new_agent_alive "<pids_before>"；命中时 stdout 打印新 PID。
+# 限域判据内置在 own_agent_pids（含共享解释器命中的实例工作目录收窄），不接收外部模式。
 wait_new_agent_alive() {
-  local _before="${1:- }" _pat="${2:-}"
-  local _mod="${3:-${WORKER_MODULE_PAT:-}}"
-  [ -n "$_mod" ] || _mod='src\.domains\.runtime\.engine\.[a-z_]+( |$)'
+  local _before="${1:- }"
   local _max="${_AGENT_START_POLL_MAX:-15}" _gap="${_AGENT_START_POLL_INTERVAL:-1}"
   local _alive="" _p _i
   for _i in $(seq 1 "$_max"); do
-    for _p in $(pgrep -f "${_pat}.*-m ${_mod}" 2>/dev/null || true); do
+    for _p in $(own_agent_pids); do
       case "$_before" in
         *" $_p "*) : ;;
         *) _alive="$_p" ;;
@@ -1055,12 +1176,25 @@ wait_runtime_registered() {
 
 # 校验包内 SHA256SUMS：包内路径带 grape-worker/ 前缀，解压 --strip-components=1 后
 # 实际文件在安装目录根，校验时去掉前缀（存在则校验；缺失仅告警）
-if [ -f "$INSTALL_DIR/SHA256SUMS" ]; then
-  if ( cd "$INSTALL_DIR" && sed 's|  grape-worker/|  |' SHA256SUMS | sha256sum -c >/dev/null 2>&1 ); then
-    log "Worker package content checksum verified (SHA256SUMS)"
+# 校验工具分平台（Issue #6503）：GNU coreutils 是 sha256sum，BSD/macOS 只有 shasum。
+# 缺工具 ≠ 包被篡改，返回 2 让调用方告警「无从校验」而不是「校验不通过」。
+_package_checksum() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    ( cd "$INSTALL_DIR" && sed 's|  grape-worker/|  |' SHA256SUMS | sha256sum -c >/dev/null 2>&1 )
+  elif command -v shasum >/dev/null 2>&1; then
+    ( cd "$INSTALL_DIR" && sed 's|  grape-worker/|  |' SHA256SUMS | shasum -a 256 -c >/dev/null 2>&1 )
   else
-    log "Warning: package checksum mismatch, verify the source is trusted"
+    return 2
   fi
+}
+if [ -f "$INSTALL_DIR/SHA256SUMS" ]; then
+  _cks_rc=0
+  _package_checksum || _cks_rc=$?
+  case "$_cks_rc" in
+    0) log "Worker package content checksum verified (SHA256SUMS)" ;;
+    2) log "Warning: neither sha256sum nor shasum on this host, package content unverified (install continues)" ;;
+    *) log "Warning: package checksum mismatch, verify the source is trusted" ;;
+  esac
 fi
 mkdir -p "$CFG_DIR"
 if [ -f "$INSTALL_DIR/VERSION" ]; then
@@ -2058,9 +2192,18 @@ install_bwrap() {
       log "Warning: bwrap still unusable after install -- filesystem lock downgraded OFF (worker runs normally)"
     fi
   else
-    log "Hint: no usable bwrap detected (needed by agent filesystem isolation). To enable, re-run this script as root (add --root), or manually run:"
-    log "  sudo apt-get install -y bubblewrap && sudo dpkg-statoverride --add root root 4755 ${_BWRAP_BIN:-/usr/bin/bwrap}"
-    log "  (without bwrap the worker still runs, only the filesystem isolation lock is off)"
+# Issue #6503：bwrap（bubblewrap）只有 Linux 版。在 macOS 上照样输出 apt/dpkg 命令，
+    # 等于让用户去执行一条本机不存在的命令——按平台分支，非 Linux 直接说明该锁不适用。
+    case "$(uname -s 2>/dev/null || echo unknown)" in
+      Linux)
+        log "Hint: no usable bwrap detected (needed by agent filesystem isolation). To enable, re-run this script as root (add --root), or manually run:"
+        log "  sudo apt-get install -y bubblewrap && sudo dpkg-statoverride --add root root 4755 ${_BWRAP_BIN:-/usr/bin/bwrap}"
+        log "  (without bwrap the worker still runs, only the filesystem isolation lock is off)"
+        ;;
+      *)
+        log "Hint: bwrap is Linux-only and unavailable on this platform -- filesystem isolation lock off (worker runs normally)"
+        ;;
+    esac
   fi
 }
 
@@ -2346,6 +2489,23 @@ install_android_toolchain() {
 install_android_toolchain
 
 
+# 进程会话号（Issue #6503）：BSD/macOS 的 ps 只认 sess=，GNU 只认 sid=。照 GNU 写法在
+# macOS 上取值时 ps 报「keyword not found」，报错文本连同合法关键字清单会落到 stdout；
+# 拿它当会话号比较，任何两个进程都「同会话」——真脱离被判危险、假脱离也判不出来。
+# 两种写法依次探测，取不到时回显空串（调用方只把空值当「未知」而不当作「同会话」）。
+# 用法：proc_sid <pid>
+proc_sid() {
+  local _sid=""
+  _sid="$(ps -o sess= -p "${1:-$$}" 2>/dev/null | tr -d '[:space:]')" || true
+  if [ -z "$_sid" ]; then
+    _sid="$(ps -o sid= -p "${1:-$$}" 2>/dev/null | tr -d '[:space:]')" || true
+  fi
+  case "$_sid" in
+    ""|*[!0-9]*) _sid="" ;;   # 非纯数字 = ps 的关键字清单/报错文本，丢弃
+  esac
+  printf '%s\n' "$_sid"
+}
+
 # ===== 后台启动：真脱离父会话（容器 `curl | bash` 场景必修，2026-11-20）=====
 # 容器/无 systemd 时旧实现 `setsid nohup "$START_SCRIPT" ... &`(a) 依赖脚本可执行位与 shebang，
 # 失败时因为 `&` 不会中止脚本、日志看起来仍正常；(b) 与验证可用的手动命令
@@ -2356,11 +2516,12 @@ install_android_toolchain
 start_background_detached() {
   local _script="${1:?}" _log="${2:?}"
   local _pidfile="$INSTALL_DIR/data/worker.pid"
-  local _self_sid _pid _sid _i
-  _self_sid="$(ps -o sid= -p $$ 2>/dev/null | tr -d ' ' || true)"
+  local _self_sid _pid _sid _i _has_setsid=""
+  _self_sid="$(proc_sid $$)"
   rm -f "$_pidfile" 2>/dev/null || true      # 旧 pidfile 会掩盖新进程
   local _setsid_fork=""
   if command -v setsid >/dev/null 2>&1; then
+    _has_setsid=1
     # --fork 是 util-linux 2.24+ 才有的；先探测，不支持就退到普通 setsid（它会按需 fork）
     if setsid --fork true >/dev/null 2>&1; then _setsid_fork=1; fi
   fi
@@ -2383,8 +2544,10 @@ start_background_detached() {
   if [ -z "$_pid" ] || ! kill -0 "$_pid" 2>/dev/null; then
     return 1
   fi
-  _sid="$(ps -o sid= -p "$_pid" 2>/dev/null | tr -d ' ' || true)"
-  if [ -n "$_self_sid" ] && [ "$_sid" = "$_self_sid" ]; then
+  _sid="$(proc_sid "$_pid")"
+  # 无 setsid 的机器（macOS/BSD）只能靠 nohup 存活，与本脚本同会话是既定事实而非故障：
+  # 此时报「still in the installer session」只会把一次成功启动说成危险，故不判定。
+  if [ -n "$_has_setsid" ] && [ -n "$_self_sid" ] && [ "$_sid" = "$_self_sid" ]; then
     log "Warning: worker pid $_pid is still in the installer session (sid=$_sid); it may die when this shell exits"
     log "         Manual fix: setsid bash $START_SCRIPT > $INSTALL_DIR/data/daemon.log 2>&1 &"
     printf '%s\n' "$_pid"
@@ -2663,9 +2826,9 @@ EOF
   # 沙箱模式窗口扩到 240s（探测最坏 ~3min）；普通 worker 探针同样先于注册行：
   # 7 引擎实测探针序列 ~50s（单 hermes 20.5s）——30s 假超时误回滚（2026-12-16
   # worker-install-e2e B 档实测），普通档扩到 90s。
-  _reg_wait_seconds="$(reg_wait_seconds)"
+_reg_wait_seconds="$(reg_wait_seconds)"
   _reg_timeout_loops="$((_reg_wait_seconds / 3))"
-  _own_cmd_pat="$(regex_escape_path "$VENV/bin/python").*-m ${WORKER_MODULE_PAT}"
+  # 限域判活每轮重算候选（own_agent_pids 内含解释器自报的一次 fork，轮询间隔以秒计）
   # [验证修复 2026-10-30 v3] v2 锚定 ExecMainStartTimestamp 仍误判一次(实例 22)——
   # restart 后属性填充有延迟, 轮询首刻取到空值 → 走回退旧相对窗口(已知会 miss)。
   # v3: 每轮重新取 start_ts(空则该轮等属性稳定), 且回退窗口改为宽窗口(-15min,
@@ -2683,10 +2846,14 @@ EOF
         _reg_ok=1; break
       fi
     fi
-    # 宽窗兜底（每轮必查）：restart 后同 unit 的历史注册行仍在 journal，单凭宽窗命中
-    # 会把上一轮注册读成本轮成功——故必须叠加「本实例 venv 进程活着」。
+# [start_ts 偏晚漏洞修复 2026-11-05] 实例 52 实测：restart 返回→属性填充延迟使
+    # start_ts 晚于实际注册时刻 1-2s，--since 过滤静默切掉注册行（240s 全空→误回滚
+    # 健康新版，"no backup"报错吓人）。宽窗口兜底从 else 分支改为**每轮必查**：
+    # grep 计数 ≥1 且 worker 进程活着即算注册成功（旧实例的历史注册行由
+    # "限域杀旧+restart"语义排除——restart 后同 unit 历史行仍在，故这里必须
+    # 双条件：宽窗口有注册行 && 当前进程 cmd 命中本实例解释器模式）。
     if journalctl -u $SERVICE_NAME --since "-15 min" --no-pager 2>/dev/null | grep -c "$REGISTER_LOG" >/dev/null; then
-      if pgrep -f "$_own_cmd_pat" >/dev/null 2>&1; then
+      if [ -n "$(own_agent_pids)" ]; then
         _reg_ok=1; break
       fi
     fi
@@ -2701,7 +2868,7 @@ EOF
        && journalctl -u $SERVICE_NAME --since "$_since_ts" --no-pager 2>/dev/null | grep -cE "Traceback \(most recent call last\)|CRITICAL: Worker crashed" >/dev/null; then
       _reg_early_fail="start_failed"; break
     fi
-    if pgrep -f "$_own_cmd_pat" >/dev/null 2>&1; then
+    if [ -n "$(own_agent_pids)" ]; then
       _reg_miss=0
     else
       _reg_miss=$((_reg_miss + 1))
@@ -2737,7 +2904,7 @@ EOF
       _ev_j_anchored="$(journalctl -u $SERVICE_NAME --since "$_ev_since" --no-pager 2>/dev/null | grep -c "$REGISTER_LOG" || true)"
     fi
     _ev_j_wide="$(journalctl -u $SERVICE_NAME --since "-15 min" --no-pager 2>/dev/null | grep -c "$REGISTER_LOG" || true)"
-    _ev_pids="$(pgrep -f "$_own_cmd_pat" 2>/dev/null | tr '\n' ' ' || true)"
+    _ev_pids="$(own_agent_pids | tr '\n' ' ' || true)"
     _ev_pids="${_ev_pids% }"
     if [ -f "$INSTALL_DIR/data/worker.log" ]; then
       _ev_log_hits="$(tail -n "+$((_log_start_sd + 1))" "$INSTALL_DIR/data/worker.log" 2>/dev/null | grep -c "$REGISTER_LOG" || true)"
@@ -2748,7 +2915,7 @@ EOF
     log_registration_evidence "New agent registration timed out after ${_reg_wait_seconds}s (${_reg_timeout_loops} polls, elapsed ${_reg_elapsed}s); three-check evidence before rollback:"
     log_registration_evidence "  journal anchored: start_ts='${_start_ts:-<empty>}' since='${_ev_since:-<unparsed, anchored check skipped>}' hits=$_ev_j_anchored"
     log_registration_evidence "  journal wide(-15 min): hits=$_ev_j_wide marker='$REGISTER_LOG'"
-    log_registration_evidence "  pgrep: pattern='$_own_cmd_pat' pids='${_ev_pids:-<none>}'"
+    log_registration_evidence "  live agent (own_agent_pids): pids='${_ev_pids:-<none>}'"
     log_registration_evidence "  worker.log: $_ev_log"
     if restore_upgrade_backup systemd registration_timeout; then
       log "New agent registration timed out after ${_reg_wait_seconds}s (elapsed ${_reg_elapsed}s) -- rolled back to old version (new version may not reach the master)"
@@ -2901,19 +3068,17 @@ exec "$VENV/bin/python" -m ${WORKER_MODULE}
 EOF
   chmod +x "$START_SCRIPT"
 
-  # 停掉本实例旧进程（daemon + agent）：unit / PIDFile / venv 前缀 + 模块右边界，
+  # 停掉本实例旧进程（daemon + agent）：unit / PIDFile / 本实例解释器路径 + 模块右边界，
   # 三条限域都只覆盖本安装目录——同机其他 worker（不同 VENV、不同入口模块、
   # 普通/沙箱混跑）不受影响；也不再需要按进程名扫 start-worker.sh。
-  _pat="$(regex_escape_path "$VENV/bin/python")"
   # 停旧进程前采样两样东西（都必须在新进程启动之前）：
   #   * PID 快照：判活只认启动后新增的 PID，否则旧实例忽略 SIGTERM 慢退出时会被判成功；
   #   * 日志水位：注册判据只认水位之后的行。若在启动后（哪怕判活窗口之后）采样，新 worker
   #     在窗口内写下的注册行会被当成历史行，永远读不到 → 健康新版被误判未注册并回滚。
   # set -euo pipefail 下 pgrep 无匹配返回 1 → 管道失败 → 赋值失败 → 整个脚本在"启动前一行"
   # 静默中止（2026-11-21 容器实例实测：日志停在 hermes 模型校验之后，什么都不打印，
-  # worker 未启动，用户只能手动 setsid 起）。必须 || true 吃掉无匹配的退出码。
-  _pids_before="$(pgrep -f "${_pat}.*-m ${WORKER_MODULE_PAT}" 2>/dev/null | tr '\n' ' ' || true)"
-  _pids_before=" $_pids_before"
+  # worker 未启动，用户只能手动 setsid 起）。own_agent_pids 内已吃掉无匹配的退出码。
+  _pids_before=" $(own_agent_pids | tr '\n' ' ')"
   # 限域停止本实例（Issue #3418）：不再用裸模块名 pkill，避免误杀异构 worker
   stop_own_worker
   _log_start="$(log_line_watermark "$INSTALL_DIR/data/worker.log")"
@@ -2935,7 +3100,7 @@ EOF
   # 注册成功才算升级完成；任一失败 → 恢复备份旧代码重启（旧版至少能连上 master）。
   # 判活窗口见文件顶部 _AGENT_START_POLL_*：固定 sleep 3 在慢盘/首装依赖场景会把已经
   # 正常起来的 worker 误判成失败并回滚。只认启动后新增的 PID。
-  if ! _alive="$(wait_new_agent_alive "$_pids_before" "$_pat" "$WORKER_MODULE_PAT")"; then
+if ! _alive="$(wait_new_agent_alive "$_pids_before")"; then
     restore_upgrade_backup nohup start_failed || true
     fail "New agent failed to start (rollback attempted); logs: $INSTALL_DIR/data/worker.log"
   fi

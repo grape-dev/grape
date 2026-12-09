@@ -14,13 +14,34 @@ AGENT_MODULE = "src.domains.runtime.engine.agent"
 SANDBOX_MODULE = "src.domains.runtime.engine.cloud_worker"
 
 
-def _spawn_fake_worker(venv_dir, module):
-    os.makedirs(os.path.join(venv_dir, "bin"), exist_ok=True)
-    argv0 = f"{venv_dir}/bin/python -m {module}"
-    proc = subprocess.Popen(["bash", "-c", f"exec -a {shlex.quote(argv0)} sleep 120"])
+def _spawn_with_argv0(argv0, cwd=None):
+    """起一个 cmdline 由 argv0 决定的假进程（worker 的进程形态只取决于命令行）。
+
+    真实 agent 全程在 INSTALL_DIR 下运行（start-worker.sh 的 cd、systemd 的
+    WorkingDirectory），共享解释器的命中就是按这个工作目录收窄的，故可指定 cwd。
+    """
+    script = f"exec -a {shlex.quote(argv0)} sleep 120"
+    if cwd:
+        script = f"cd {shlex.quote(cwd)} && {script}"
+    proc = subprocess.Popen(["bash", "-c", script])
     time.sleep(0.3)
     assert proc.poll() is None, "假 worker 进程未起来"
     return proc
+
+
+def _spawn_fake_worker(venv_dir, module):
+    """起一个假 worker：cmdline 形如 `<venv>/bin/python -m <module> ...`（真实 worker 形态）。"""
+    os.makedirs(os.path.join(venv_dir, "bin"), exist_ok=True)
+    return _spawn_with_argv0(f"{venv_dir}/bin/python -m {module}")
+
+
+def _fake_venv_python(venv_py, reported_argv0, kind="shared"):
+    """假 venv 解释器：只应答 own_agent_patterns 的自报协议（`<inside|shared>\\t<路径>`）。"""
+    os.makedirs(os.path.dirname(venv_py), exist_ok=True)
+    with open(venv_py, "w") as f:
+        f.write("#!/usr/bin/env bash\ncat >/dev/null\n"
+                f"printf '%s\\t%s\\n' {shlex.quote(kind)} {shlex.quote(reported_argv0)}\n")
+    os.chmod(venv_py, 0o755)
 
 
 def _died_within(proc, timeout=8):
@@ -82,6 +103,106 @@ def test_stop_own_worker_isolates_heterogeneous_instances(tmp_path, a_module, b_
     finally:
         _kill_quietly(proc_a)
         _kill_quietly(proc_b)
+
+
+# --------------------------------------------------------------------------
+# 路径 2：解释器 re-exec —— 活进程的 argv[0] 不再是 venv 路径（Issue #6503）
+# --------------------------------------------------------------------------
+
+def test_own_agent_pids_matches_interpreter_reexec_argv0(tmp_path):
+    """re-exec 后 argv[0] 是共享 app bundle 时，判活仍须认出本实例 agent、且不认他实例。"""
+    dir_a, dir_b, registry, lock = _sandbox(tmp_path)
+    bundle = os.path.join(str(tmp_path), "Python.framework", "Versions", "3.11",
+                          "Resources", "Python.app", "Contents", "MacOS", "Python")
+    os.makedirs(os.path.dirname(bundle), exist_ok=True)
+    open(bundle, "w").close()          # 自报候选要有实体，解释器才不会丢它
+    _fake_venv_python(os.path.join(dir_a, ".venv", "bin", "python"), bundle)
+    reexeced = _spawn_with_argv0(f"{bundle} -m {AGENT_MODULE}", cwd=dir_a)
+    # 同机另一实例用同一个 framework Python：re-exec 后命令行逐字相同，只有工作目录不同
+    foreign = _spawn_with_argv0(f"{bundle} -m {AGENT_MODULE}", cwd=dir_b)
+    try:
+        h = harness.build_harness(
+            'echo "OWN=$(own_agent_pids | tr "\\n" ",")" >> "$CALLS"\n',
+            install_dir=dir_a, module=AGENT_MODULE,
+            registry_dir=registry, registry_lock=lock)
+        r = harness.run(h)
+        assert r.returncode == 0, f"harness 失败: {r.stderr}"
+        own = [ln for ln in _calls(dir_a).splitlines() if ln.startswith("OWN=")][0]
+        assert f"{reexeced.pid}," in own, f"re-exec 后的本实例 agent 必须被认作存活: {own}"
+        assert f"{foreign.pid}," not in own, f"共用同一 framework 解释器的他实例不得被命中: {own}"
+    finally:
+        _kill_quietly(reexeced)
+        _kill_quietly(foreign)
+
+
+def _self_report(src, root, executable, base_executable):
+    """用受控的 sys.executable / _base_executable 执行脚本里的内联自报逻辑。"""
+    driver = ("import sys\n"
+              f"sys.executable = {executable!r}\n"
+              f"sys._base_executable = {base_executable!r}\n" + src)
+    out = subprocess.run([sys.executable, "-c", driver, root],
+                         capture_output=True, text=True)
+    assert out.returncode == 0, out.stderr
+    return [tuple(ln.split("\t", 1)) for ln in out.stdout.splitlines() if ln]
+
+
+def test_interpreter_self_report_confines_and_classifies_candidates(tmp_path):
+    """内联自报逻辑：实例目录内的路径保留，目录外的普通解释器路径丢弃，app bundle 归共享段。"""
+    src = harness.extract_inline_python("_interpreter_argv0_paths")
+    inst = tmp_path / "grape-inst"
+    venv_py = inst / ".venv" / "bin" / "python"
+    venv_py.parent.mkdir(parents=True)
+    venv_py.write_text("")
+    version = tmp_path / "Python.framework" / "Versions" / "3.11"
+    bundle = version / "Resources" / "Python.app" / "Contents" / "MacOS" / "Python"
+    bundle.parent.mkdir(parents=True)
+    bundle.write_text("")
+    (version / "bin").mkdir()
+    base_py = version / "bin" / "python3.11"
+    base_py.write_text("")
+
+    inside = _self_report(src, str(inst), str(venv_py), "")
+    assert ("inside", str(venv_py)) in inside, f"实例目录内的解释器路径必须保留: {inside}"
+    assert all(kind == "inside" for kind, _ in inside), f"目录内的候选不得进共享段: {inside}"
+
+    outside = _self_report(src, str(tmp_path / "grape-inst-other"), str(venv_py), "")
+    assert outside == [], f"目录外的普通解释器路径不得成为候选（它不会成为 argv[0]）: {outside}"
+
+    shared = _self_report(src, str(inst), str(base_py), str(base_py))
+    assert ("shared", str(bundle)) in shared, f"framework app bundle 应归入共享段: {shared}"
+    assert not [c for k, c in shared if k == "inside"], f"目录外的 bundle 不得进实例段: {shared}"
+
+
+def test_self_report_failure_keeps_venv_pattern_and_warns(tmp_path):
+    """解释器自报失败必须留痕（含退出码）再降级为 venv 单候选，不再静默空匹配。"""
+    dir_a, dir_b, registry, lock = _sandbox(tmp_path)
+    venv_py = os.path.join(dir_a, ".venv", "bin", "python")
+    os.makedirs(os.path.dirname(venv_py), exist_ok=True)
+    with open(venv_py, "w") as f:
+        f.write("#!/usr/bin/env bash\ncat >/dev/null\n"
+                "echo 'broken interpreter: no module named encodings' >&2\nexit 3\n")
+    os.chmod(venv_py, 0o755)
+    h = harness.build_harness(
+        'echo "PATS=$(own_agent_patterns | tr "\\n" ";")" >> "$CALLS"\n'
+        'echo "OWN=$(own_agent_pids | tr "\\n" ",")" >> "$CALLS"\n'
+        'echo done\n',
+        install_dir=dir_a, module=AGENT_MODULE,
+        registry_dir=registry, registry_lock=lock)
+    r = harness.run(h)
+    assert r.returncode == 0, f"harness 失败: {r.stderr}"
+    log = _calls(dir_a)
+    pats = [ln for ln in log.splitlines() if ln.startswith("PATS=")][0][len("PATS="):]
+    inside, shared = pats.split(";")[0], pats.split(";")[1]
+    assert ".venv/bin/python" in inside, f"降级后仍须以 venv 路径为准: {inside}"
+    assert "|" not in inside, f"自报失败时不应拼出额外候选: {inside}"
+    assert shared == "", f"自报失败时共享段必须为空: {pats}"
+    assert "OWN=" in log, f"自报失败不得中断判活调用: {log}"
+    # harness 的 log() 自带 `>> "$CALLS"`，告警落在 calls 日志；脚本实跑时同一行经 >&2 到 stderr
+    msgs = ([ln for ln in log.splitlines() if "interpreter self-report failed" in ln]
+            + [ln for ln in r.stderr.splitlines() if "interpreter self-report failed" in ln])
+    assert msgs, f"自报失败必须留痕，不得静默降级: {log!r} / {r.stderr!r}"
+    assert "exit 3" in msgs[0], f"告警须带退出码: {msgs[0]}"
+    assert "broken interpreter" in msgs[0], f"告警须带解释器 stderr 首行: {msgs[0]}"
 
 
 def test_sandbox_and_worker_instances_use_distinct_units(tmp_path):

@@ -30,6 +30,22 @@ def extract_function(name, text=None):
     raise AssertionError(f"未能定位 {name} 的闭合大括号")
 
 
+def extract_inline_python(function_name, text=None):
+    """抽取 `function_name()` 里 `<<'PY'` heredoc 的 Python 源码原文。
+
+    内联 Python 只有脚本里的一份：用例直接执行它（而不是复制一份推导逻辑），
+    候选过滤与 macOS 布局推导才能被真实覆盖。
+    """
+    fn = extract_function(function_name, text)
+    head = "<<'PY'\n"
+    start = fn.find(head)
+    assert start != -1, f"{function_name}() 应包含 <<'PY' 内联 Python 段"
+    start += len(head)
+    end = fn.find("\nPY\n", start)
+    assert end != -1, f"{function_name}() 的内联 Python 段缺少行首 PY 终止符"
+    return fn[start:end]
+
+
 def instance_block(text=None):
     text = text if text is not None else script_text()
     start = text.find(INSTANCE_BLOCK_START)

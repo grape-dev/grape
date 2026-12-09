@@ -472,6 +472,13 @@ jobs:
                             tests/deploy/test_issue_4203_deploy_config.py \
                             tests/scripts/test_issue_4203_start_worker.py \
                             tests/runtime/test_issue_4203_msg_outbox.py
+      - name: "Worker install scoping / rollback regression (issue #6503)"
+        # PR #3503 复审 Required：本单改动的限域判活用例此前只在本地跑过——本 job 逐文件
+        # 列举 pytest step、无全量兜底，把「共享 app bundle 候选不按实例目录收窄到进程工作
+        # 目录」或「解释器自报失败静默降级为 venv 单候选」改回去都不会变红，而那正是
+        # #3418 同机互杀与 #6503 误判未启动的形态。与 PR 描述「测试」段同一命令，可直接复算。
+        run: |
+          python -m pytest -q tests/scripts/test_install_worker_scoping.py
       - name: codearts KERNEL_DATA_DIR / zero-output regression (issue #5370)
         # PR #2856 QA Required F2：三套新增回归此前只在本地跑（`make lint` 只跑 AST
         # 门禁），改坏 provisioning / 拒绝写判定不会变红。本步把它们挂进 CI：
