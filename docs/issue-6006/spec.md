@@ -1,6 +1,6 @@
 # Spec: Issue #6006 — 会话内 VCS(git-repo) 全部端点 403，且错误不含失败层信息
 
-> 来源：user feedback #24312（workspace repo `gcw_wUSHRzOs/bolala`）| 交付基线：arch-weekly-11-yaw
+> 来源：user feedback #24312（workspace repo `<workspace-id>/<repo>`）| 交付基线：arch-weekly-11-yaw
 
 ## Objective
 

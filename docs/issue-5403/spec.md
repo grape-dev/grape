@@ -3,7 +3,7 @@
 > 基线：arch-weekly-11-yaw ｜ 类型：P1 缺陷修复 ｜ 上游：#4087（仅用户名等值判据）
 
 ## 问题
-个人空间仓库属主（如 `gitcode:And-ZJ2/hello-blog80`）与平台登记的 bot 用户名同名时，
+个人空间仓库属主（如 `gitcode:<owner>/<repo>`）与平台登记的 bot 用户名同名时，
 `validate_owner_repo` 仅按用户名小写等值比对，把真实属主误判为 bot：
 `git-repo` 全组端点（repo/tree/contents/issues get/comments list/create）400 `REPO_OWNER_IS_BOT`。
 带 `gitcode:` 前缀可绕过（因前缀未归一），要求调用方手工加前缀，与注入契约不一致。
@@ -32,7 +32,7 @@
   （只记 provider/username 与异常类型，不记 token）。
 
 ## 验收
-- 裸 `--owner And-ZJ2` 与 `gitcode:And-ZJ2` 均通过 owner 校验，且 ident / repo_key 完全相等
+- 裸 `--owner <owner>` 与 `gitcode:<owner>` 均通过 owner 校验，且 ident / repo_key 完全相等
   （无双重前缀，scope enforce 下同仓不被 403）；
 - 真实 bot 仍 400 `REPO_OWNER_IS_BOT`；组织仓 `grape-dev` 零回归；
 - 登记名与 bot 凭据账号不同名 / 显式普通账号放行；解析失败不误拦且留 `log.debug` 线索；

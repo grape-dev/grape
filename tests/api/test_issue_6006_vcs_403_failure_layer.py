@@ -1,6 +1,6 @@
 """Issue #6006 回归：VCS(git-repo) 401/403 的失败层归因 + 路径 B 凭据回落。
 
-生产反馈（后台 id 24312，workspace repo ``gcw_wUSHRzOs/bolala``）：同一会话内
+生产反馈（后台 id 24312，workspace repo ``<workspace-id>/<repo>``）：同一会话内
 ``git-repo repo/tree/pulls/issues/comments`` **全部** 403 ``UN_KNOW 403 Forbidden -
 Unauthorized access``，平台端点正常，且 403 不含失败层，无法判断换凭据、改作用域
 还是查代理。
