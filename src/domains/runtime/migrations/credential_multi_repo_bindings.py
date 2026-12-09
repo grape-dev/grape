@@ -1,4 +1,4 @@
-"""repo 作用域凭据多仓绑定集合表 + 存量回填（迁移 202612090002，Issue #5237）。
+"""repo 作用域凭据多仓绑定集合表 + 存量回填（迁移 202612100001，Issue #5237）。
 
 背景：`runtime_credentials.scope='repo'` 原先只支持单仓（`owner_id` / `repo_key`
 单值），多仓项目必须为每个仓库各建一条凭据、机器装多份 worker；改选 `global`
@@ -14,9 +14,9 @@
 幂等：`CREATE TABLE/INDEX IF NOT EXISTS` + `INSERT OR IGNORE` / `INSERT IGNORE`，
 重复执行零写入。失败必须抛出（不盖章、下次启动重试，Issue #995 口径）。
 
-版本号：原 PR 取 `202611280004`；合并进 integrate/batch2 时该号已被 issue4913
-run-id-registry 占用，故改用新号段 `202612090002`（> 已发布基线 max 202612060001，
-且在本树最大号 `202612090001` 之后，AGENTS §7 / #3759 取号口径）。
+版本号：取 `202612100001`——大于目标线最大号 `202612090002`
+（issue4555-attachments-column）与已发布基线 max 202612060001，避免同号异名被台账
+判已执行而永久跳过（AGENTS §7 / #3759 取号口径）。
 """
 from __future__ import annotations
 
@@ -76,7 +76,7 @@ def ensure_credential_repo_bindings() -> None:
         try:
             key = to_repo_key(raw)
         except Exception as _e:  # noqa: BLE001 - 单行脏值不阻断整条迁移
-            log.warning(f"202612090002: 凭据 {cid} repo_key 归一失败，跳过: {_e}")
+            log.warning(f"202612100001: 凭据 {cid} repo_key 归一失败，跳过: {_e}")
             continue
         batch.append((uuid7_str(), int(cid), key))
     for i in range(0, len(batch), 200):
@@ -89,7 +89,7 @@ def ensure_credential_repo_bindings() -> None:
                     (rid, cid, key))
                 backfilled += int(getattr(cur, "rowcount", 0) or 0)
             db.commit()
-    log.info(f"202612090002: ensured {_TABLE} + 2 索引，存量回填 {backfilled} 行"
+    log.info(f"202612100001: ensured {_TABLE} + 2 索引，存量回填 {backfilled} 行"
              f"（候选 {len(rows)} 条 scope=repo 凭据）")
 
 
@@ -104,7 +104,7 @@ def verify_credential_repo_bindings() -> None:
     missing = [i for i in ("idx_cred_repos_credential", "idx_cred_repos_repo_key")
                if i not in names]
     if missing:
-        raise RuntimeError(f"202612090002 post_check 未收敛：{_TABLE} 缺索引 {missing}"
+        raise RuntimeError(f"202612100001 post_check 未收敛：{_TABLE} 缺索引 {missing}"
                            "（不盖章，下次启动重试）")
     left = c.execute(
         "SELECT COUNT(*) FROM runtime_credentials rc WHERE rc.scope='repo' "
@@ -112,7 +112,7 @@ def verify_credential_repo_bindings() -> None:
         f"AND NOT EXISTS (SELECT 1 FROM {_TABLE} b WHERE b.credential_id=rc.id)"
     ).fetchone()
     if left and int(left[0] or 0) > 0:
-        raise RuntimeError(f"202612090002 post_check 未收敛：仍缺绑定的 repo 凭据 "
+        raise RuntimeError(f"202612100001 post_check 未收敛：仍缺绑定的 repo 凭据 "
                            f"{int(left[0])} 条（不盖章，下次启动重试）")
-    log.info(f"202612090002 post_check 通过：{_TABLE} 表与 2 索引在位，存量回填无缺口")
+    log.info(f"202612100001 post_check 通过：{_TABLE} 表与 2 索引在位，存量回填无缺口")
 
