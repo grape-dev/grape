@@ -542,7 +542,11 @@ def change_password(body: ChangePasswordBody, user: dict = Depends(require_jwt_o
     # 校验当前密码（D32: 只查 grape_accounts，不 fallback 旧表）
     account = get_grape_account_by_id(user["id"])
     if not account or not auth_password.verify_password(body.current_password, account["password_hash"]):
-        raise HTTPException(status_code=400, detail={"code": 400, "message": "当前密码错误"})
+        # #5261：补结构化 error_code（对齐 email_change.py 的 PASSWORD_INVALID 语义）。
+        # 浏览器自动填充旧密码时前端只拿到裸 message，无法引导「清空重填」；状态码与
+        # message 保持不变，新增字段属向后兼容扩展（无码方回退 message）。
+        raise HTTPException(status_code=400,
+                            detail={"code": 400, "error_code": "PASSWORD_INVALID", "message": "当前密码错误"})
 
     # 校验新密码
     if body.new_password == body.current_password:
