@@ -320,6 +320,25 @@ def is_live_event_seq(repo_key: str, seq) -> bool:
         return False
 
 
+def _retry_replay_key(repo_key: str, idempotency_key: str, payload,
+                      replay_round: int, *, max_rounds: int = 5) -> tuple[str, int, bool]:
+    """Issue #2741：撞可重放键时派生新键并回填 payload。
+
+    ``find_event_by_idempotency_key`` 的命中事件为 failed/cancelled/superseded
+    且未超重试上限时，返回 ``(新键, 新轮次, True)``；否则原样返回 ``(键, 轮次, False)``。
+    调用方在 True 时 rollback/continue 重试，保证两处入口共用同一键派生规则。
+    """
+    _hit = find_event_by_idempotency_key(repo_key, idempotency_key)
+    if not (_hit and is_replayable_status(_hit.get("status")) and replay_round < max_rounds):
+        return idempotency_key, replay_round, False
+    replay_round += 1
+    idempotency_key = next_replay_idempotency_key(
+        repo_key, idempotency_key, int(_hit.get("seq") or 0))
+    if isinstance(payload, dict):
+        payload["idempotency_key"] = idempotency_key
+    return idempotency_key, replay_round, True
+
+
 def append_event(repo_key: str, event_type: str, title: str = "",
                  issue_id: str = "", agent_type: str = "", source: str = "gitcode",
                  actor: str = "", summary: str = "",
@@ -386,13 +405,9 @@ def append_event(repo_key: str, event_type: str, title: str = "",
                     db.commit()
                     break
                 # Issue #2741：WAL 校验失败（行未写入）返回 0，按 status 分流重试。
-                _hit = find_event_by_idempotency_key(repo_key, idempotency_key)
-                if _hit and is_replayable_status(_hit.get("status")) and _replay_round < 5:
-                    _replay_round += 1
-                    idempotency_key = next_replay_idempotency_key(
-                        repo_key, idempotency_key, int(_hit.get("seq") or 0))
-                    if isinstance(payload, dict):
-                        payload["idempotency_key"] = idempotency_key
+                idempotency_key, _replay_round, _retried = _retry_replay_key(
+                    repo_key, idempotency_key, payload, _replay_round)
+                if _retried:
                     db.rollback()
                     continue
                 db.rollback()
@@ -406,13 +421,9 @@ def append_event(repo_key: str, event_type: str, title: str = "",
                     db.rollback()
                 except Exception:
                     pass
-                _hit = find_event_by_idempotency_key(repo_key, idempotency_key)
-                if _hit and is_replayable_status(_hit.get("status")) and _replay_round < 5:
-                    _replay_round += 1
-                    idempotency_key = next_replay_idempotency_key(
-                        repo_key, idempotency_key, int(_hit.get("seq") or 0))
-                    if isinstance(payload, dict):
-                        payload["idempotency_key"] = idempotency_key
+                idempotency_key, _replay_round, _retried = _retry_replay_key(
+                    repo_key, idempotency_key, payload, _replay_round)
+                if _retried:
                     continue
                 _existing = _existing_seq_for_idempotency(repo_key, idempotency_key)
                 if _existing:
@@ -480,12 +491,9 @@ def append_queued_a2a_event(repo_key: str, *, issue_id: str, agent_type: str,
                     db.commit()
                     return _seq
                 # Issue #2741：WAL 校验失败（行未写入）返回 0，按 status 分流重试。
-                _hit = find_event_by_idempotency_key(repo_key, idempotency_key)
-                if _hit and is_replayable_status(_hit.get("status")) and _replay_round < 5:
-                    _replay_round += 1
-                    idempotency_key = next_replay_idempotency_key(
-                        repo_key, idempotency_key, int(_hit.get("seq") or 0))
-                    _payload["idempotency_key"] = idempotency_key
+                idempotency_key, _replay_round, _retried = _retry_replay_key(
+                    repo_key, idempotency_key, _payload, _replay_round)
+                if _retried:
                     db.rollback()
                     continue
                 db.rollback()
@@ -499,12 +507,9 @@ def append_queued_a2a_event(repo_key: str, *, issue_id: str, agent_type: str,
                     db.rollback()
                 except Exception:
                     pass
-                _hit = find_event_by_idempotency_key(repo_key, idempotency_key)
-                if _hit and is_replayable_status(_hit.get("status")) and _replay_round < 5:
-                    _replay_round += 1
-                    idempotency_key = next_replay_idempotency_key(
-                        repo_key, idempotency_key, int(_hit.get("seq") or 0))
-                    _payload["idempotency_key"] = idempotency_key
+                idempotency_key, _replay_round, _retried = _retry_replay_key(
+                    repo_key, idempotency_key, _payload, _replay_round)
+                if _retried:
                     continue
                 _existing = _existing_seq_for_idempotency(repo_key, idempotency_key)
                 if _existing:
