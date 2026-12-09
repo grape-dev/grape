@@ -194,6 +194,79 @@ def test_no_visible_repo_returns_empty():
     assert res["total"] == 0 and res["items"] == []
 
 
+# ---------------------------------------------------------------- Issue #6492：task_id 打标 / 未打标判定 / field_coverage
+
+def test_query_task_id_hit_returns_rows_and_coverage():
+    _grant(REPO)
+    lg.ingest([
+        {"ts": "2026-10-17T10:04:00+00:00", "level": "WARNING", "source": MARK + "tk",
+         "repo_key": REPO, "task_id": "t_cafe0001", "runtime_id": 321,
+         "msg": f"tagged line {MARK}"},
+        {"ts": "2026-10-17T10:04:01+00:00", "level": "WARNING", "source": MARK + "tk",
+         "repo_key": REPO, "msg": f"untagged line {MARK}"},
+    ])
+    user = {"id": UID, "username": "u", "org_id": 0}
+    res = lg.query(user, task_id="t_cafe0001")
+    assert res["total"] == 1
+    assert res["items"][0]["task_id"] == "t_cafe0001"
+    assert res["items"][0]["runtime_id"] == 321
+    # coverage 反映整个可见范围（与全量查询同口径），不是过滤后的行集
+    cov = res["field_coverage"]
+    assert cov["task_id"]["filled"] == 1 and cov["task_id"]["total"] == 2
+    assert cov["runtime_id"]["filled"] == 1 and cov["runtime_id"]["total"] == 2
+    assert cov["task_id"]["ratio"] == 0.5
+
+
+def test_query_task_id_no_match_in_untagged_scope_marks_untagged():
+    _grant(REPO)
+    lg.ingest([
+        {"ts": "2026-10-17T10:05:00+00:00", "level": "WARNING", "source": MARK + "tu",
+         "repo_key": REPO, "msg": f"no task key {MARK}"},
+    ])
+    user = {"id": UID, "username": "u", "org_id": 0}
+    res = lg.query(user, task_id="t_nonexistent")
+    assert res["total"] == 0 and res["items"] == []
+    assert res["untagged"] is True, "范围内无任何已打标行时必须显式返回未打标"
+    assert res["field_coverage"]["task_id"]["filled"] == 0
+
+
+def test_query_task_id_no_match_in_tagged_scope_is_plain_empty():
+    """有已打标行但查的 task 不在其中 → 无匹配（非未打标），空集合合法。"""
+    _grant(REPO)
+    lg.ingest([
+        {"ts": "2026-10-17T10:06:00+00:00", "level": "WARNING", "source": MARK + "tt",
+         "repo_key": REPO, "task_id": "t_known0001", "runtime_id": 7,
+         "msg": f"tagged line {MARK}"},
+    ])
+    user = {"id": UID, "username": "u", "org_id": 0}
+    res = lg.query(user, task_id="t_other_task")
+    assert res["total"] == 0 and res["items"] == []
+    assert res["untagged"] is False
+    assert res["field_coverage"]["task_id"]["filled"] == 1
+
+
+def test_query_coverage_on_full_query_and_empty_scope():
+    _grant(REPO)
+    lg.ingest([
+        {"ts": "2026-10-17T10:07:00+00:00", "level": "ERROR", "source": MARK + "cv",
+         "repo_key": REPO, "task_id": "t_cover0001", "runtime_id": 9,
+         "msg": f"a {MARK}"},
+        {"ts": "2026-10-17T10:07:01+00:00", "level": "ERROR", "source": MARK + "cv",
+         "repo_key": REPO, "msg": f"b {MARK}"},
+        {"ts": "2026-10-17T10:07:02+00:00", "level": "ERROR", "source": MARK + "cv",
+         "repo_key": REPO, "msg": f"c {MARK}"},
+    ])
+    user = {"id": UID, "username": "u", "org_id": 0}
+    res = lg.query(user)
+    cov = res["field_coverage"]
+    assert cov["task_id"] == {"filled": 1, "total": 3, "ratio": round(1 / 3, 4)}
+    assert cov["runtime_id"] == {"filled": 1, "total": 3, "ratio": round(1 / 3, 4)}
+    # 无可见仓库 → coverage 归零而非缺字段
+    res2 = lg.query({"id": 424242, "username": "nobody", "org_id": 0})
+    assert res2["field_coverage"]["task_id"]["total"] == 0
+    assert res2["untagged"] is False
+
+
 # ---------------------------------------------------------------- 留存
 
 def test_cleanup_removes_expired_rows_only():
@@ -231,6 +304,10 @@ def test_routes_logs_query_ingest_and_auth():
             assert r.status_code == 200, r.text
             body = r.json()
             assert body["total"] == 1 and body["items"][0]["repo_key"] == REPO
+            # Issue #6492：响应带未打标标识与字段覆盖率（路由直出 query() 字段）
+            assert body["untagged"] is False
+            assert body["field_coverage"]["task_id"]["total"] == 1
+            assert "field_coverage" in body and "runtime_id" in body["field_coverage"]
             # 越权仓库 → 404
             r = cli.get("/api/obs/logs", params={"repo": "org/log-theirs"})
             assert r.status_code == 404, r.text
@@ -256,3 +333,26 @@ def test_routes_logs_query_ingest_and_auth():
         assert j["source"] == "dev-" + MARK, j
     rows = _rows(source="dev-" + MARK)
     assert len(rows) == 1 and rows[0]["task_id"] == "t_cafebabe01" and rows[0]["repo_key"] == REPO
+
+    # Issue #6492：worker 心跳 log_lines 携带行级 task_id / runtime_id（执行上下文
+    # 打标）→ obs_log 行不再恒空/0；旧 worker 不带 → 空值落库不阻断。
+    from src.domains.runtime.routes.runtime import LogLineBody
+    tagged = LogLineBody(ts="2026-10-17T10:30:00+00:00", level="WARNING",
+                         message=f"[repo:{REPO}] worker tagged {MARK}",
+                         task_id="t_worker0001", runtime_id=42)
+    legacy = LogLineBody(ts="2026-10-17T10:30:01+00:00", level="WARNING",
+                         message=f"[repo:{REPO}] worker legacy {MARK}")
+    assert tagged.task_id == "t_worker0001" and tagged.runtime_id == 42
+    n = lg.ingest([
+        {"ts": tagged.ts, "level": tagged.level, "component": "worker",
+         "msg": tagged.message, "source": "dev-" + MARK,
+         "task_id": tagged.task_id or "", "runtime_id": tagged.runtime_id or 0},
+        {"ts": legacy.ts, "level": legacy.level, "component": "worker",
+         "msg": legacy.message, "source": "dev-" + MARK,
+         "task_id": legacy.task_id or "", "runtime_id": legacy.runtime_id or 0},
+    ])
+    assert n == 2
+    _rows_w = {r["msg"]: r for r in _rows(source="dev-" + MARK) if "worker" in (r["msg"] or "")}
+    assert _rows_w[tagged.message]["task_id"] == "t_worker0001"
+    assert _rows_w[tagged.message]["runtime_id"] == 42
+    assert _rows_w[legacy.message]["task_id"] == "" and _rows_w[legacy.message]["runtime_id"] == 0
