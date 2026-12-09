@@ -12,6 +12,9 @@
 「反正有基线」的垃圾桶（与 `check_async_blocking.py` / `check_undefined_names.py` 同款口径）。
 
 ruff 不可用时**显式失败**，不伪装成通过——门禁静默降级正是 Issue #4158 要修的病症。
+可用的 ruff 有两个来源（Issue #5329）：优先当前解释器的 `python -m ruff`；若它没装
+但 PATH 上有 ruff（QA 工位常见的「注入带 ruff 的 venv」部署形态），则复用 PATH 上的
+可执行文件；两者都没有才 FAIL，并给出装依赖 / 换解释器 / 注入 PATH 的可操作修复指引。
 同理 `ruff` 退出码在 (0, 1) 但 stdout 为空 / 非 JSON（例如 `python -m ruff` 缺模块时
 rc=1、stderr=`No module named ruff`）也不得解析成「0 处命中」，一律 FAIL。
 （PR #2077 合入后 DevOps 复核发现的本地假绿即此路径。）
@@ -27,12 +30,23 @@ from __future__ import annotations
 import argparse
 import importlib.util
 import json
+import shutil
 import subprocess
 import sys
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
 BASELINE = REPO / "configs" / "f811_baseline.json"
+
+# 缺 ruff 时的统一提示：既给「本解释器装依赖」也给「换/注入带 ruff 的 PATH」两条修复路径
+# （Issue #5329：QA 工位解释器缺 ruff，make lint 恒红且报错不可操作）。
+_MISSING_RUFF_MSG = (
+    "ruff 不可用（当前解释器未安装，且 PATH 上找不到 ruff）→ 门禁显式失败，不跳过；"
+    f"修复一：{sys.executable} -m pip install -e '.[dev]'"
+    "（或 pip install 'ruff>=0.6,<0.18'）装到当前解释器；"
+    "修复二：换用已装 ruff 的解释器/venv 运行本脚本，或把其 bin 目录加入 PATH"
+    '（如 export PATH="/path/to/venv/bin:$PATH"）走 PATH 注入。'
+)
 
 
 def _rel(filename: str) -> str:
@@ -46,31 +60,55 @@ def _key(hit: dict) -> str:
     return f"{hit['file']}:{hit['line']}"
 
 
-def _ruff_available() -> bool:
-    """当前解释器是否装有 ruff。
-
-    门禁用 `sys.executable -m ruff` 调用，可用性判定必须与调用解释器同源：
-    `python -m ruff` 缺模块时 rc=1、stdout 为空、stderr=`No module named ruff`，
-    旧实现把 rc=1 当「有命中」再把空 stdout 解析成 0 处 → 打印「当前 0 / 基线 72」
-    并 exit 0（假绿）。这里先实查，缺工具直接 FAIL。
-    """
+def _ruff_module_available() -> bool:
+    """当前解释器是否装有 ruff（``python -m ruff`` 路径）。"""
     return importlib.util.find_spec("ruff") is not None
+
+
+def _ruff_executable() -> str | None:
+    """PATH 上可解析的 ruff 可执行文件（PATH 注入路径）。
+
+    QA 工位常用「当前解释器没装、但 PATH 上有一个带 ruff 的 venv」的部署形态；
+    此时不应判缺依赖恒红，而应复用 PATH 上的 ruff（Issue #5329）。
+    """
+    return shutil.which("ruff")
+
+
+def _ruff_available() -> bool:
+    """当前环境是否可用 ruff：优先本解释器模块，其次 PATH 上的 ruff。
+
+    门禁用 `sys.executable -m ruff` 或 PATH 上的 `ruff` 调用，可用性判定必须与
+    实际调用同源：`python -m ruff` 缺模块时 rc=1、stdout 为空、stderr=`No module
+    named ruff`，旧实现把 rc=1 当「有命中」再把空 stdout 解析成 0 处 → 打印
+    「当前 0 / 基线 72」并 exit 0（假绿）。这里先实查，缺工具直接 FAIL。
+    """
+    return _ruff_module_available() or _ruff_executable() is not None
+
+
+def _ruff_cmd(target: str) -> list[str]:
+    """解析实际执行的 ruff 命令：解释器模块优先，PATH 注入为辅。"""
+    args = ["check", "--select", "F811", "--output-format", "json",
+            "--no-cache", target]
+    if _ruff_module_available():
+        return [sys.executable, "-m", "ruff", *args]
+    exe = _ruff_executable()
+    if exe:
+        return [exe, *args]
+    raise RuntimeError(_MISSING_RUFF_MSG)
 
 
 def collect(target: str) -> list[dict]:
     """调用 ruff 收集 F811 命中；执行失败/输出不可解析一律抛错（显式失败）。"""
     if not _ruff_available():
-        raise RuntimeError(
-            "ruff 不可用（当前解释器未安装）→ 门禁显式失败，不跳过；"
-            f"修复：{sys.executable} -m pip install -e '.[dev]'"
-            "（或 pip install 'ruff>=0.6,<0.18'）"
-        )
-    cmd = [sys.executable, "-m", "ruff", "check", "--select", "F811",
-           "--output-format", "json", "--no-cache", target]
+        raise RuntimeError(_MISSING_RUFF_MSG)
+    cmd = _ruff_cmd(target)
     try:
         proc = subprocess.run(cmd, cwd=REPO, capture_output=True, text=True, timeout=300)
     except FileNotFoundError as exc:
-        raise RuntimeError("ruff 不可用（dev extra 未安装）→ 门禁显式失败，不跳过") from exc
+        raise RuntimeError(
+            "ruff 不可用（dev extra 未安装且 PATH 上无 ruff）→ 门禁显式失败，不跳过；"
+            "修复：python3 -m pip install 'ruff>=0.6,<0.18'（或 pip install -e '.[dev]'）"
+        ) from exc
     # ruff: 0 = 无命中，1 = 有命中；其它退出码是执行错误
     if proc.returncode not in (0, 1):
         raise RuntimeError(f"ruff 执行失败 rc={proc.returncode}: {proc.stderr.strip()[:400]}")

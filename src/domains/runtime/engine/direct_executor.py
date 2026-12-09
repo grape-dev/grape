@@ -864,6 +864,19 @@ if (_delivery_ctx or _pr_num) else "",
                 env_extra.setdefault("GRAPE_PR_HEAD_HINT", _prh["hint"])
         except Exception as _prh_e:
             log.debug(f"Exec agent: pr head env inject failed: {_prh_e}")
+    # Issue #2136：任务开始事件写入工作区身份（HEAD + submodule 状态），供隔离/过滤
+    # 类实验事后核验执行端实际看到的版本，杜绝陈旧快照不可审计。
+    if _wt:
+        try:
+            from src.domains.runtime.engine import repogit as _rg_wi
+            from src.domains.runtime.event_store import merge_workspace_identity as _mwi
+            _identity = _rg_wi.read_workspace_identity(_wt)
+            if not _identity:
+                log.warning(f"Exec agent: workspace identity marker missing at {_wt}")
+            elif not _mwi(seq, _identity):
+                log.warning(f"Exec agent: workspace identity not merged seq={seq}")
+        except Exception as _wi_e:
+            log.warning(f"Exec agent: workspace identity write failed: {_wi_e}")
     try:
         from src.domains.runtime.engine import repogit as _rg_bind
         _bind_block = _rg_bind.repo_session_mismatch_block(ws, repo_key, agent_type, _gnum)
@@ -1063,6 +1076,31 @@ if (_delivery_ctx or _pr_num) else "",
         return
     except Exception as _wsde_e:
         log.warning(f"Exec agent: workspace preflight check skipped: {_wsde_e}")
+
+    # Issue #4507：远程 runtime 的 direct 派发同样校验业务 API 基址——缺失时引擎内
+    # `grape` CLI 静默回落 localhost:8000 → 显式失败。本机 runtime（id=0）由服务端
+    # 本机业务基址兜底，不在此阻断；仅对确认远程（runtime_id 非 0）缺失 fail-closed。
+    if runtime_id:
+        try:
+            from src.kernel.prompt_builder import (
+                ensure_task_business_base_env as _ensure_biz_env,
+                SERVER_URL_MISSING_CODE as _SRV_MISSING,
+            )
+            _svc_ok, _svc_msg = _ensure_biz_env(env_extra, where="direct")
+            if not _svc_ok:
+                log.error(f"Exec agent: {_svc_msg}")
+                if task_id:
+                    try:
+                        from src.domains.runtime.engine.service import fail_task as _fail_svc
+                        _fail_svc(task_id, _svc_msg, exit_code=1)
+                    except Exception as _fse:
+                        log.warning(f"Exec agent: fail_task for server url missing failed: {_fse}")
+                _fail_event(seq, _svc_msg, diag={
+                    "code": _SRV_MISSING, "agent_type": agent_type,
+                    "repo_key": repo_key, "issue_number": str(issue_id)})
+                return
+        except Exception as _sbe:
+            log.warning(f"Exec agent: server base env guard skipped: {_sbe}")
 
     # Issue #242: 关联仓库 worktree 初始化（direct 模式 coding/sre agent 多仓库并行操作）
     # Issue #242/#4996: 关联仓库 worktree 初始化（direct 模式 coding/sre agent 多仓库并行操作）

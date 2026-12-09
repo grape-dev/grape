@@ -23,6 +23,15 @@ from src.domains.runtime.agents.failure_info import (
 
 _EVENTS_COLUMNS_CACHE = None
 
+# Issue #2741：命中这些状态的事件不再占用幂等键——同键可派生新键重派。
+# completed / running / dispatched / queued / timeout 维持既有幂等语义。
+REPLAYABLE_EVENT_STATUSES = ("failed", "cancelled", "superseded")
+
+
+def is_replayable_status(status: str) -> bool:
+    """Issue #2741：终态事件是否允许同键重派（failed/cancelled/superseded）。"""
+    return str(status or "").strip() in REPLAYABLE_EVENT_STATUSES
+
 
 def _events_columns(c) -> set:
     """events 表的列清单（SQLite 走 PRAGMA，MySQL 走 information_schema）。
@@ -196,6 +205,96 @@ def _existing_seq_for_idempotency(repo_key: str, idempotency_key: str) -> int:
     return 0
 
 
+def next_replay_idempotency_key(repo_key: str, base_key: str, occupied_seq: int) -> str:
+    """Issue #2741：为终态旧事件派生可用的重派幂等键。
+
+    沿用 #2248 的 `-fr-<seq>` 约定，被占用时递增序号；基键按 1-128 位约束截断，
+    保持 `(repo_key, idempotency_key)` 唯一索引与键命名规范不变。
+    """
+    _base = (base_key or "").strip()
+    _seq = int(occupied_seq or 0)
+    _round = 1
+    while _round < 1000:
+        _suffix = f"-fr-{_seq}" if _round == 1 else f"-fr-{_seq}-{_round}"
+        _candidate = _base[:128 - len(_suffix)] + _suffix
+        if not find_event_by_idempotency_key(repo_key, _candidate):
+            return _candidate
+        _round += 1
+    import time as _time
+    return (_base[:100] + f"-fr-{int(_time.time() * 1000)}")[:128]
+
+
+def find_event_by_seq(repo_key: str, seq: int) -> dict | None:
+    """Issue #2741：按 seq 读取单条事件（重派链 superseded_by_seq 解析用）。"""
+    if not repo_key or not seq:
+        return None
+    try:
+        with db_lock:
+            c = db.cursor()
+            c.execute(
+                "SELECT seq, issue_id, event_type, agent_type, title, status, created_at,"
+                " completed_at, payload, idempotency_key FROM events"
+                " WHERE repo_key=? AND seq=? LIMIT 1",
+                (repo_key, int(seq)))
+            row = c.fetchone()
+        if not row:
+            return None
+        return {"seq": row[0], "issue_id": row[1] or "", "event_type": row[2] or "",
+                "agent_type": row[3] or "", "title": row[4] or "", "status": row[5] or "",
+                "created_at": row[6] or "", "completed_at": row[7] or "",
+                "payload": row[8] or "", "idempotency_key": row[9] or ""}
+    except Exception as e:
+        log.warning(f"find_event_by_seq failed seq={seq}: {e}")
+        return None
+
+
+def mark_event_superseded(seq: int, superseded_by_seq: int = 0, reason: str = "") -> bool:
+    """Issue #2741：把终态旧事件标记为 superseded，并记录重派去向留痕。
+
+    - 仅在当前 status 为 failed / cancelled / superseded 时迁移，避免覆盖成功事件；
+    - payload 写入 `superseded_by_seq` / `superseded_at` / `superseded_reason`；
+    - status 迁移复用 `update_event_status`，从而释放守卫并在需要时补派排队事件。
+    """
+    if not seq:
+        return False
+    from datetime import datetime, timezone as _tz
+    _now = datetime.now(_tz.utc).isoformat()
+    try:
+        with db_lock:
+            c = db.cursor()
+            c.execute("SELECT status, result, payload FROM events WHERE seq=?", (seq,))
+            row = c.fetchone()
+            if not row:
+                return False
+            if not is_replayable_status(row[0]):
+                log.info(f"Event {seq}: status={row[0]} not replayable, skip superseded")
+                return False
+            try:
+                _payload = json.loads(row[2] or "{}")
+            except Exception:
+                _payload = {}
+            if not isinstance(_payload, dict):
+                _payload = {}
+            if superseded_by_seq:
+                _payload["superseded_by_seq"] = int(superseded_by_seq)
+            _payload["superseded_at"] = _now
+            if reason:
+                _payload["superseded_reason"] = reason[:200]
+            _note = f"[superseded] by seq {int(superseded_by_seq or 0)}"
+            if reason:
+                _note += f": {reason[:100]}"
+            _cur_result = (row[1] or "").strip()
+            _result = f"{_note} | {_cur_result}" if _cur_result else _note
+            c.execute("UPDATE events SET payload=?, result=? WHERE seq=?",
+                      (json.dumps(_payload), _result[:200], seq))
+            db.commit()
+    except Exception as e:
+        log.warning(f"mark_event_superseded prepare failed seq={seq}: {e}")
+        return False
+    update_event_status(seq, "superseded")
+    return True
+
+
 def is_live_event_seq(repo_key: str, seq) -> bool:
     """``seq`` 是否为该仓 events 表（live 域）的真实事件序号（Issue #6072）。
 
@@ -275,29 +374,54 @@ def append_event(repo_key: str, event_type: str, title: str = "",
     if status in ("completed", "failed", "cancelled", "timeout") and not completed_at:
         completed_at = utc_now_iso()
     with db_lock:
-        c = db.cursor()
-        try:
-            _seq = _insert_event_row(
-                c, repo_key, event_type, title, issue_id, agent_type, source, actor,
-                summary, payload, status, result, scene_id, entity_type,
-                idempotency_key, completed_at)
-            if not _seq:
-
+        _replay_round = 0
+        while True:
+            c = db.cursor()
+            try:
+                _seq = _insert_event_row(
+                    c, repo_key, event_type, title, issue_id, agent_type, source, actor,
+                    summary, payload, status, result, scene_id, entity_type,
+                    idempotency_key, completed_at)
+                if _seq:
+                    db.commit()
+                    break
+                # Issue #2741：WAL 校验失败（行未写入）返回 0，按 status 分流重试。
+                _hit = find_event_by_idempotency_key(repo_key, idempotency_key)
+                if _hit and is_replayable_status(_hit.get("status")) and _replay_round < 5:
+                    _replay_round += 1
+                    idempotency_key = next_replay_idempotency_key(
+                        repo_key, idempotency_key, int(_hit.get("seq") or 0))
+                    if isinstance(payload, dict):
+                        payload["idempotency_key"] = idempotency_key
+                    db.rollback()
+                    continue
                 db.rollback()
-                _seq = _existing_seq_for_idempotency(repo_key, idempotency_key)
-                return _seq
-            db.commit()
-            payload_keys = list((payload or {}).keys())
-            log.info(f"Event stored: seq={_seq}, repo={repo_key}, type={event_type}, "
-                     f"agent={agent_type}, issue={issue_id}, actor={actor}, source={source}, "
-                     f"status={status}, result={result[:80]}, payload_keys={payload_keys}")
-        except Exception as e:
-            log.warning(f"Failed to store event: {e}")
-            # Issue #544 L2：幂等键撞唯一索引 → 返回已存在事件 seq 的负值（调用方转"返回已有事件"）
-            _existing = _existing_seq_for_idempotency(repo_key, idempotency_key)
-            if _existing:
-                return _existing
-            return 0
+                return _existing_seq_for_idempotency(repo_key, idempotency_key)
+            except Exception as e:
+                log.warning(f"Failed to store event: {e}")
+                # Issue #2741：真实唯一键冲突在 INSERT 处抛 IntegrityError 落到此处。
+                # 旧事件为 failed/cancelled/superseded 时派生新键重试（唯一索引不变）；
+                # 否则按 #544 L2 返回已存在事件 seq 的负值（调用方转"返回已有事件"）。
+                try:
+                    db.rollback()
+                except Exception:
+                    pass
+                _hit = find_event_by_idempotency_key(repo_key, idempotency_key)
+                if _hit and is_replayable_status(_hit.get("status")) and _replay_round < 5:
+                    _replay_round += 1
+                    idempotency_key = next_replay_idempotency_key(
+                        repo_key, idempotency_key, int(_hit.get("seq") or 0))
+                    if isinstance(payload, dict):
+                        payload["idempotency_key"] = idempotency_key
+                    continue
+                _existing = _existing_seq_for_idempotency(repo_key, idempotency_key)
+                if _existing:
+                    return _existing
+                return 0
+        payload_keys = list((payload or {}).keys())
+        log.info(f"Event stored: seq={_seq}, repo={repo_key}, type={event_type}, "
+                 f"agent={agent_type}, issue={issue_id}, actor={actor}, source={source}, "
+                 f"status={status}, result={result[:80]}, payload_keys={payload_keys}")
     # WAL checkpoint 在 db_lock 释放后执行（避免阻塞其他需要 db_lock 的操作）
     try:
         db.execute("PRAGMA wal_checkpoint(PASSIVE)")
@@ -326,46 +450,66 @@ def append_queued_a2a_event(repo_key: str, *, issue_id: str, agent_type: str,
     _qmeta["context_key"] = context_key
     _payload["_a2a_queue"] = _qmeta
     with db_lock:
-        c = db.cursor()
-        try:
-            c.execute(
-                "SELECT seq, idempotency_key, payload FROM events "
-                "WHERE repo_key=? AND issue_id=? AND agent_type=? "
-                "AND event_type='a2a_event' AND status='queued' ORDER BY seq ASC",
-                (repo_key, issue_id, agent_type))
-            for _seq, _ik, _raw in (c.fetchall() or []):
-                _row_key = ""
-                try:
-                    _p = json.loads(_raw or "{}")
-                    if isinstance(_p, dict):
-                        _qm = _p.get("_a2a_queue") or {}
-                        if isinstance(_qm, dict):
-                            _row_key = str(_qm.get("context_key") or "")
-                except Exception:
+        _replay_round = 0
+        while True:
+            c = db.cursor()
+            try:
+                c.execute(
+                    "SELECT seq, idempotency_key, payload FROM events "
+                    "WHERE repo_key=? AND issue_id=? AND agent_type=? "
+                    "AND event_type='a2a_event' AND status='queued' ORDER BY seq ASC",
+                    (repo_key, issue_id, agent_type))
+                for _seq, _ik, _raw in (c.fetchall() or []):
                     _row_key = ""
-                if not _row_key:
-                    _row_key = a2a_event_context_key(_ik or "", _raw or "")
-                if not context_key or _row_key == context_key:
-                    return -int(_seq)
-            _seq = _insert_event_row(
-                c, repo_key, "a2a_event", title, issue_id, agent_type, "a2a", "",
-                summary, _payload, "queued", "", "", "", idempotency_key, "")
-            if not _seq:
+                    try:
+                        _p = json.loads(_raw or "{}")
+                        if isinstance(_p, dict):
+                            _qm = _p.get("_a2a_queue") or {}
+                            if isinstance(_qm, dict):
+                                _row_key = str(_qm.get("context_key") or "")
+                    except Exception:
+                        _row_key = ""
+                    if not _row_key:
+                        _row_key = a2a_event_context_key(_ik or "", _raw or "")
+                    if not context_key or _row_key == context_key:
+                        return -int(_seq)
+                _seq = _insert_event_row(
+                    c, repo_key, "a2a_event", title, issue_id, agent_type, "a2a", "",
+                    summary, _payload, "queued", "", "", "", idempotency_key, "")
+                if _seq:
+                    db.commit()
+                    return _seq
+                # Issue #2741：WAL 校验失败（行未写入）返回 0，按 status 分流重试。
+                _hit = find_event_by_idempotency_key(repo_key, idempotency_key)
+                if _hit and is_replayable_status(_hit.get("status")) and _replay_round < 5:
+                    _replay_round += 1
+                    idempotency_key = next_replay_idempotency_key(
+                        repo_key, idempotency_key, int(_hit.get("seq") or 0))
+                    _payload["idempotency_key"] = idempotency_key
+                    db.rollback()
+                    continue
                 db.rollback()
                 return 0
-            db.commit()
-            return _seq
-        except Exception as e:
-            log.warning(f"append_queued_a2a_event failed repo={repo_key} issue={issue_id} "
-                        f"agent={agent_type}: {e}")
-            try:
-                db.rollback()
-            except Exception:
-                pass
-            _existing = _existing_seq_for_idempotency(repo_key, idempotency_key)
-            if _existing:
-                return _existing
-            return 0
+            except Exception as e:
+                log.warning(f"append_queued_a2a_event failed repo={repo_key} issue={issue_id} "
+                            f"agent={agent_type}: {e}")
+                # Issue #2741：真实唯一键冲突在 INSERT 处抛 IntegrityError 落到此处。
+                # 旧事件为 failed/cancelled/superseded 时派生新键重试，否则返回已存在 seq 负值。
+                try:
+                    db.rollback()
+                except Exception:
+                    pass
+                _hit = find_event_by_idempotency_key(repo_key, idempotency_key)
+                if _hit and is_replayable_status(_hit.get("status")) and _replay_round < 5:
+                    _replay_round += 1
+                    idempotency_key = next_replay_idempotency_key(
+                        repo_key, idempotency_key, int(_hit.get("seq") or 0))
+                    _payload["idempotency_key"] = idempotency_key
+                    continue
+                _existing = _existing_seq_for_idempotency(repo_key, idempotency_key)
+                if _existing:
+                    return _existing
+                return 0
 
 
 # ====== Issue #5418：A2A 目标引擎不可达时的持久排队 ======
@@ -1424,6 +1568,36 @@ def merge_event_payload(seq: int, extra: dict) -> bool:
             except Exception:
                 pass
             return False
+
+
+def build_workspace_identity_payload(identity: dict) -> dict:
+    """Issue #2136：构造工作区身份事件字段（唯一形状来源）。
+
+    同时落嵌套 ``workspace_identity`` 与顶层 ``head_sha`` / ``submodule_status``，
+    供只读顶层字段的消费侧与实验筛选一致读取；空身份返回 {}（不造空审计字段）。
+    """
+    if not isinstance(identity, dict) or not identity:
+        return {}
+    payload = {"workspace_identity": dict(identity)}
+    for key in ("head_sha", "submodule_status"):
+        val = identity.get(key)
+        if val is not None:
+            payload[key] = str(val)
+    return payload
+
+
+def merge_workspace_identity(event_seq, identity: dict) -> bool:
+    """Issue #2136：把工作区身份并入任务开始事件 payload。
+
+    worker/direct 双路径共用本函数，避免 payload 形状在调用点各自拼装漂移。
+    无 event_seq / 空身份 → False（调用方据返回值告警，不静默丢弃）。
+    """
+    payload = build_workspace_identity_payload(identity)
+    if not event_seq or not payload:
+        return False
+    return bool(merge_event_payload(int(event_seq), payload))
+
+
 # ====== Issue #3444：评论→Issue 事件内容去重 ======
 # 背景：同一评论重复落库时评论 id 不同（两个评论 id，已脱敏），既有
 # `comment:<id>` 幂等键无法判重，两个 issue 处理事件并行派发。
@@ -2310,7 +2484,7 @@ def update_event_status(seq: int, status: str, result: str = "", exit_code: int 
     Issue #3433：failed 终态写结构化 failure_info（异常类型/失败阶段/报错摘要/runtime/agent）；
     调用方未提供时按 result/exit_code 自动兜底，历史裸调用同样获得可读归因。
     """
-    _TERMINAL = ("completed", "failed", "cancelled")
+    _TERMINAL = ("completed", "failed", "cancelled", "superseded")
     _FALLBACK_REASON = "[E-FAIL-NODIAG] 事件置 failed 但未携带诊断信息（update_event_status 裸调用，见 #476）"
     from datetime import datetime, timezone as _tz
     _notify_repo = _notify_issue = _notify_agent = ""
@@ -2322,7 +2496,8 @@ def update_event_status(seq: int, status: str, result: str = "", exit_code: int 
             if status in _TERMINAL:
                 c.execute("SELECT status, result FROM events WHERE seq=?", (seq,))
                 row = c.fetchone()
-                if row and row[0] in _TERMINAL and row[0] != status:
+                if row and row[0] in _TERMINAL and row[0] != status \
+                        and not (status == "superseded" and is_replayable_status(row[0])):
                     if (result or "").strip():
                         # Issue #1503：后到写入携带非空原因 → 合并进 result，状态保持不变。
                         # 终态保护只挡「状态翻转」，不吞诊断信息：原因（如 worker 后到的
@@ -2719,7 +2894,7 @@ def update_event_complete(seq: int, status: str, exit_code: int = None,
                                 log.info(f"Event {seq} is taken over by a human, skip {status} overwrite")
                                 return
                             log.info(f"Event {seq}: takeover -> {status} (by takeover service)")
-                        if row and row[0] in ("completed", "failed", "cancelled") and status in ("completed", "failed", "cancelled"):
+                        if row and row[0] in ("completed", "failed", "cancelled", "superseded") and status in ("completed", "failed", "cancelled"):
                             _revive_ok = (revive_from_timeout_failed
                                           and row[0] == "failed" and status == "completed")
                             # Issue #3834：接管 finish 是用户授权的终态写入。若让渡时 cancel_task
@@ -2977,21 +3152,28 @@ def _load_event_payload(raw) -> dict:
     return parsed if isinstance(parsed, dict) else {}
 
 
-def find_latest_qa_event_by_pr(repo_key: str, pr_number,
+def find_latest_qa_event_by_pr(repo_key: str, pr_number, round_number: int = 0,
                                limit: int = _QA_VERDICT_SCAN_LIMIT) -> dict:
     """同 (repo, PR) 最新一条 qa a2a 事件（按 seq 倒序），无记录/异常返回 {}。
 
-    返回 ``{seq, status, result, summary, payload, structured, created_at,
-    completed_at, exit_code, duration, failure_info}``。
+    返回 ``{seq, status, result, summary, payload, structured, idempotency_key,
+    round, created_at, completed_at, exit_code, duration, failure_info}``。
     只取 qa 的 a2a_event：QA verdict 由 qa Agent 任务产出；PR 侧原始 review webhook
     （pull_request_review/note_hook_pr）不是 QA 结论，不纳入判定。
 
     Issue #6133：补取 exit_code/duration/failure_info，供 verdict 归一化区分 infra
     终止（沙箱驱逐 SIGHUP / cause=sandbox_evict / exit_code=-1）与真实审查失败。
+
+    Issue #5202：``round_number`` 非 0 时只取该轮次事件，供派发门禁判断「同 head
+    同轮已有结论」而不同轮次（r5→r6）合法放行。形参名避开内置 ``round``。
     """
     _pr = str(pr_number or "").strip().lstrip("#")
     if not (repo_key and _pr):
         return {}
+    try:
+        _want_round = int(round_number or 0)
+    except (TypeError, ValueError):
+        _want_round = 0
     try:
         with db_lock:
             c = db.cursor()
@@ -3007,7 +3189,8 @@ def find_latest_qa_event_by_pr(repo_key: str, pr_number,
             _sel_failure = "failure_info" if _has_failure else "NULL AS failure_info"
             c.execute(
                 "SELECT seq, status, result, summary, payload, created_at, completed_at, "
-                f"{_sel_struct}, {_sel_exit}, {_sel_duration}, {_sel_failure} FROM events "
+f"{_sel_struct}, {_sel_exit}, {_sel_duration}, {_sel_failure}, "
+                f"idempotency_key FROM events "
                 "WHERE repo_key=? AND agent_type='qa' "
                 "AND event_type='a2a_event' ORDER BY seq DESC LIMIT ?",
                 (repo_key, max(1, int(limit or _QA_VERDICT_SCAN_LIMIT))))
@@ -3017,9 +3200,17 @@ def find_latest_qa_event_by_pr(repo_key: str, pr_number,
     except Exception as e:
         log.warning(f"find_latest_qa_event_by_pr failed ({repo_key}/#{_pr}): {e}")
         return {}
+    from src.domains.runtime.engine.qa_verdict_dispatch_guard import event_round
     for row in rows:
         payload = _load_event_payload(row[4])
         if _payload_pr_number(payload) != _pr:
+            continue
+        _idem_key = str(row[11] or "").strip() if len(row) > 11 else ""
+        # Issue #5202：轮次读侧复用 event_round 单一实现，补读 DB 列幂等键与
+        # context/result/summary，避免 payload 缺字段时轮次过滤漏掉历史事件。
+        _evt_round = event_round(
+            payload, _idem_key, row[2] or "", row[3] or "")
+        if _want_round and _evt_round != _want_round:
             continue
         structured = None
         if len(row) > 7 and row[7]:
@@ -3031,6 +3222,7 @@ def find_latest_qa_event_by_pr(repo_key: str, pr_number,
         return {"seq": int(row[0] or 0), "status": str(row[1] or ""),
                 "result": row[2] or "", "summary": row[3] or "",
                 "payload": payload, "structured": structured,
+                "idempotency_key": _idem_key, "round": _evt_round,
                 "created_at": row[5] or "", "completed_at": row[6] or "",
                 "exit_code": row[8],
                 "duration": row[9],

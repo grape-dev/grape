@@ -1307,6 +1307,23 @@ def run_a2a_dispatch(repo_key: str, seq: int, agent_name: str, evt: dict,
     else:
         engine_id = pick_engine(repo_key, agent_name, fallback_runtime_id=runtime_id or 0,
                                 scene_id=_a2a_scene, user_id=_a2a_scene_uid)
+    # Issue #5098：瞬时不可达解算必须先于 `if engine_id is None` 早退——否则 legacy
+    # （非 plugin）模式下 pick_engine=None 先判死，后续池回填块不可达。绑定引擎全不可达
+    # 但仅有瞬时原因时取原始绑定首 id 占位继续入队重试；永久错误仍走下方 #259 立即失败。
+    try:
+        from src.domains.runtime.pipeline.event_pipeline import (
+            _resolve_transient_dispatch_retry_5098 as _resolve_retry_5098)
+        try:
+            from src.domains.runtime.engine.engine_select import (
+                POOL_SOURCE_SCENE_MISSING as _PSM_5098)
+            _scene_missing_5098 = _a2a_pool_src == _PSM_5098
+        except Exception:
+            _scene_missing_5098 = False
+        engine_id, _a2a_pool_eids = _resolve_retry_5098(
+            engine_id, _a2a_pool_eids, _a2a_scene or "", agent_name,
+            repo_key, _a2a_scene_uid, _scene_missing_5098)
+    except Exception as _e5098:
+        log.warning(f"A2A: scene transient retry resolve failed: {_e5098}")
     if engine_id is None:
         log.info(f"A2A: no available engine for repo={repo_key} agent={agent_name}, seq={seq}, skip")
         # Issue #5418：queue=true 时不写终态失败，事件原地转持久 queued，等待引擎恢复续投。
@@ -1379,6 +1396,8 @@ def run_a2a_dispatch(repo_key: str, seq: int, agent_name: str, evt: dict,
                             f"pool_explicit=0 (broadcast semantics): {_rpe_exc}",
                             exc_info=True)
                 _pool_exp_a2a = 0
+        # Issue #5098：瞬时不可达解算已在上方 `if engine_id is None` 早退之前完成
+        # （含池回填 + 引擎占位），此处不再重复解析。
         if _pool_eids is None:
             # Issue #5418：queue=true 且场景绑定引擎全离线 → 持久排队，不写终态失败。
             if queue_requested:
@@ -1557,6 +1576,7 @@ def run_a2a_dispatch(repo_key: str, seq: int, agent_name: str, evt: dict,
                                skill_id, skill_path, engine_id,
                                _issue_ref,
                                user_id=_a2a_scene_uid,
+                               pool_engine_ids=_a2a_pool_eids,
                                pool_engine_source=_a2a_pool_src,
                                scene_id=_a2a_scene, pool_explicit=_a2a_pool_exp)
         # Issue #3201：接管守门命中时入队返回空串 → 按 skipped 返回；drain 视 skipped 为
