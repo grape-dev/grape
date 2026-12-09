@@ -762,3 +762,46 @@ def test_commit_binding_metrics_outcomes(monkeypatch):
         pass
     assert outcomes[-1] == "read_error", outcomes
     assert set(outcomes) == {"applied", "bound", "conflict", "read_error"}
+
+
+def test_commit_binding_task_context_db_error_wraps(monkeypatch):
+    """上下文查询走 runtime 游标，DB/连接故障须转 CommitBindingReadError，
+    不得在路由 try 之外裸抛 500（Spec #6158：DB 故障一律 503）。"""
+    import src.domains.runtime.routes.commit_binding as route
+
+    class _DownCursor:
+        def __enter__(self):
+            raise RuntimeError("db down")
+
+        def __exit__(self, *a):
+            return False
+
+    monkeypatch.setattr(route.db_registry, "cursor_for",
+                        lambda *a, **k: _DownCursor())
+    try:
+        route._task_context("t_ctx_down")
+    except CommitBindingReadError:
+        pass
+    else:
+        raise AssertionError("context DB failure must become CommitBindingReadError")
+
+
+def test_commit_binding_context_read_error_503(monkeypatch):
+    """上下文读取失败时 GET/POST 均映射 503，而非裸 500（Spec #6158 验收）。"""
+    task_id = _new_task()
+    import src.domains.runtime.routes.commit_binding as route
+
+    def _boom(tid):
+        raise CommitBindingReadError(tid, "db down")
+
+    monkeypatch.setattr(route, "_task_context", _boom)
+    g = client.get("/api/tasks/commit-binding",
+                   headers=_headers(_session_tk(task_id)))
+    assert g.status_code == 503, g.text
+    assert g.json()["detail"]["error_code"] == "COMMIT_BINDING_READ_ERROR"
+
+    p = client.post(
+        "/api/tasks/commit-binding", headers=_headers(_session_tk(task_id)),
+        json={"workspace_id": "/tmp/x", "task_sha": "a" * 40, "expected_old_sha": ""})
+    assert p.status_code == 503, p.text
+    assert p.json()["detail"]["error_code"] == "COMMIT_BINDING_READ_ERROR"

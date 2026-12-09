@@ -29,6 +29,7 @@ from src.domains.runtime.engine.commit_binding import (
     CommitBindingReadError,
     binding_status,
     commit_binding_view,
+    metrics_commit_binding_inc,
     write_commit_binding,
 )
 from src.domains.runtime.routes.repo_access import require_repo_access
@@ -54,15 +55,32 @@ def _task_context(task_id: str) -> tuple[str, str, str]:
     """取任务的 (repo_key, issue_id, agent_type)；不存在返回空三元组。
 
     读回与 tasks current 共用同一套任务上下文（repo/issue/agent），确保派生工作区
-    回退与 current 口径一致。
+    回退与 current 口径一致。该查询走 runtime 路由游标，DB/连接故障与绑定读取失败
+    同语义转 ``CommitBindingReadError``，由路由映射 503——否则上下文阶段裸成 500，
+    503 语义被后续 try 漏掉。
     """
-    with db_registry.cursor_for("runtime") as c:
-        c.execute("SELECT repo_key, issue_id, agent_type FROM agent_tasks "
-                  "WHERE id=? LIMIT 1", (task_id,))
-        row = c.fetchone()
+    try:
+        with db_registry.cursor_for("runtime") as c:
+            c.execute("SELECT repo_key, issue_id, agent_type FROM agent_tasks "
+                      "WHERE id=? LIMIT 1", (task_id,))
+            row = c.fetchone()
+    except Exception as e:  # noqa: BLE001 - 转成可区分异常，路由统一映射 503
+        log.warning(f"commit binding task context read failed task={task_id}: {e}")
+        metrics_commit_binding_inc("read_error")
+        raise CommitBindingReadError(task_id, str(e)) from e
     if not row:
         return "", "", ""
     return str(row[0] or ""), str(row[1] or ""), str(row[2] or "")
+
+
+def _read_error_503(e: CommitBindingReadError) -> HTTPException:
+    """绑定读取/上下文读取失败的统一 503（DB/连接故障，非「绑定缺失」）。"""
+    return HTTPException(status_code=503, detail={
+        "code": 503,
+        "error_code": READ_ERROR_CODE,
+        "message": "commit binding 读取失败（DB/连接故障），请重试",
+        "detail": str(e)[:300],
+    })
 
 
 def _resolve_task_id(user: dict, requested: str) -> str:
@@ -95,7 +113,10 @@ def write_task_commit_binding(
         body: CommitBindingBody,
         user: dict = Depends(get_current_user_or_api_key)):
     task_id = _resolve_task_id(user, body.task_id)
-    repo_key, issue_id, agent_type = _task_context(task_id)
+    try:
+        repo_key, issue_id, agent_type = _task_context(task_id)
+    except CommitBindingReadError as e:
+        raise _read_error_503(e)
     if not repo_key:
         raise HTTPException(status_code=404, detail={
             "code": 404, "message": "任务不存在"})
@@ -179,7 +200,10 @@ def read_task_commit_binding(
         task_id: str = Query("", description="任务 id；会话 token 可省略（取 session_key）"),
         user: dict = Depends(get_current_user_or_api_key)):
     _tid = _resolve_task_id(user, task_id)
-    repo_key, issue_id, agent_type = _task_context(_tid)
+    try:
+        repo_key, issue_id, agent_type = _task_context(_tid)
+    except CommitBindingReadError as e:
+        raise _read_error_503(e)
     if not repo_key:
         raise HTTPException(status_code=404, detail={
             "code": 404, "message": "任务不存在"})
@@ -188,11 +212,6 @@ def read_task_commit_binding(
         view = commit_binding_view(
             _tid, repo_key=repo_key, issue_id=issue_id, agent_type=agent_type)
     except CommitBindingReadError as e:
-        raise HTTPException(status_code=503, detail={
-            "code": 503,
-            "error_code": READ_ERROR_CODE,
-            "message": "commit binding 读取失败（DB/连接故障），请重试",
-            "detail": str(e)[:300],
-        })
+        raise _read_error_503(e)
     view["repo_key"] = repo_key
     return view
