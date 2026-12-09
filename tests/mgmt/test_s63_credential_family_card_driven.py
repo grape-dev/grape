@@ -210,11 +210,18 @@ def test_s63_bot_token_health_columns(gitee_card):
 
 
 def test_s63_settings_repo_config_columns(gitee_card):
-    """get_gitcode_repo_config：gitee 仓 → bot_gitee_token 列。"""
+    """get_gitcode_repo_config：gitee 仓 → bot_gitee_token 列。
+
+    Issue #4411 收口迁移：列名卡派生与存在性读取收敛到 `_repo_credential_snapshot`
+    （GET 与仓库维度健康状态必须同源，否则两处会读出不同答案）。源级守卫随之
+    指向新家，并保留「GET 必须经该读口取列状态」一条（守卫不得悬空）。
+    """
     import inspect
     from src.domains.mgmt.routes import settings as st
-    src = inspect.getsource(st.get_gitcode_repo_config)
+    src = inspect.getsource(st._repo_credential_snapshot)
     assert "token_storage_field" in src  # 列名卡派生替代字面量三元
+    get_src = inspect.getsource(st.get_gitcode_repo_config)
+    assert "_repo_credential_snapshot" in get_src, "GET 必须走同源读口"
 
 
 def test_s63_whitelist_row_insert_no_column_lookup():

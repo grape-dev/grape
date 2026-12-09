@@ -75,6 +75,73 @@ def _resolve_repo_key(owner_repo: str, provider: str = "") -> str:
         pass
     return rk
 
+
+def _repo_credential_snapshot(repo_key: str) -> "tuple[str, bool]":
+    """仓库级 bot 凭据快照 `(bot_token_status, has_credential)`（Issue #4411 单一读口）。
+
+    两个来源与解析链同口径：卡派生列（gitcode/github 有物理列）优先，卡列空平台
+    （gitee/gitlab 终态）读 rc 权威行。读失败不抛——健康状态是展示面，不能让读库
+    抖动把设置页整个打成 500。
+    """
+    _status = ""
+    _has = False
+    try:
+        from src.kernel.session_manager import db, db_lock
+        from src.kernel.repo_key import parse_repo_key
+        from src.domains.mgmt.vcs import create_provider as _cp_cfg
+        _provider_name, _, _ = parse_repo_key(repo_key)
+        _token_col = _cp_cfg(_provider_name).token_storage_field()
+        with db_lock:
+            c = db.cursor()
+            if _token_col:
+                c.execute(f"SELECT bot_token_status, {_token_col} FROM managed_repos "
+                          "WHERE repo_key=? LIMIT 1", (repo_key,))
+                _row = c.fetchone()
+                if _row:
+                    _status = _row[0] or ""
+                    _has = bool(_row[1])
+            else:
+                c.execute("SELECT bot_token_status FROM managed_repos "
+                          "WHERE repo_key=? LIMIT 1", (repo_key,))
+                _row = c.fetchone()
+                if _row:
+                    _status = _row[0] or ""
+        if not _has:
+            from src.domains.insight.public import repo_credential_value as _rc_val
+            _has = bool(_rc_val(repo_key, "bot"))
+    except Exception as e:  # noqa: BLE001 - 展示面读失败降级为「未知/无」
+        log.warning(f"settings: repo credential snapshot failed ({repo_key}): "
+                    f"{type(e).__name__}")
+    return _status, _has
+
+
+def _repo_credential_health(repo_key: str, bot_token_status: "str | None" = None,
+                            has_credential: "bool | None" = None) -> dict:
+    """仓库维度凭据健康状态投影（Issue #4411）。
+
+    到期语义唯一判定处仍是 `credential_expiry`（本函数只取数据 + 传参）；
+    到期时间来自绑定时 data-only 落的 rc `expires_at`（不新增表、不迁移）。
+    """
+    from src.domains.mgmt.user.credential_expiry import repo_credential_health
+    _status = bot_token_status if bot_token_status is not None else ""
+    _has = bool(has_credential) if has_credential is not None else False
+    if bot_token_status is None or has_credential is None:
+        _probe_status, _probe_has = _repo_credential_snapshot(repo_key)
+        if bot_token_status is None:
+            _status = _probe_status
+        if has_credential is None:
+            _has = _probe_has
+    _exp = ""
+    if _has:
+        try:
+            from src.domains.insight.public import repo_credential_value as _rc_val
+            _exp = str(_rc_val(repo_key, "expires_at") or "")
+        except Exception:  # noqa: BLE001 - 无到期行即「平台不给信息」
+            _exp = ""
+    return repo_credential_health(
+        _exp, marked_expired=((_status or "") == "expired"), has_credential=_has)
+
+
 @router.get("/credentials", operation_id="settings_credentials_get", summary="Get third-party credential status", description="Returns the status of third-party credentials (VCS platform PATs from the platform-card catalog, plus huawei-cloud/codearts) for the current user. Credential secrets (AK/SK/tokens) are never returned in plaintext; only existence flags are exposed.")
 def get_credentials(user: dict = Depends(require_no_session_token), repo_key: str = ""):
     # 契约登记（2026-11-18，#3200）：legacy 键 gitcode.api_token_exists / github.token_exists
@@ -931,42 +998,20 @@ def get_gitcode_repo_config(owner: str, repo: str,
             bot_username = r.get("bot_username", "") or bot_username
             break
 
-    # R16.2.3: 返回仓库级 bot token 状态
-    _bot_token_status = ""
-    _has_repo_bot_token = False
-    try:
-        from src.kernel.session_manager import db, db_lock
-        # FR-21.4: 按 repo_key 前缀选列（D43/S63：列名卡派生）
-        from src.kernel.repo_key import parse_repo_key
-        from src.domains.mgmt.vcs import create_provider as _cp_cfg
-        _provider_name, _, _ = parse_repo_key(_rk)
-        _token_col = _cp_cfg(_provider_name).token_storage_field()
-        if _token_col:
-            with db_lock:
-                c = db.cursor()
-                c.execute(f"SELECT bot_token_status, {_token_col} FROM managed_repos WHERE repo_key=? LIMIT 1", (_rk,))
-                _row = c.fetchone()
-                if _row:
-                    _bot_token_status = _row[0] or ""
-                    _has_repo_bot_token = bool(_row[1])
-        else:
-            # F4/D106：卡列空平台（gitee/gitlab 终态）→ 状态列 + rc 权威行
-            from src.domains.mgmt.user.db import get_repo_credential_value
-            with db_lock:
-                c = db.cursor()
-                c.execute("SELECT bot_token_status FROM managed_repos WHERE repo_key=? LIMIT 1", (_rk,))
-                _row = c.fetchone()
-            if _row:
-                _bot_token_status = _row[0] or ""
-                _has_repo_bot_token = bool(get_repo_credential_value(_rk, "bot"))
-    except Exception:
-        pass
+    # R16.2.3: 返回仓库级 bot token 状态（Issue #4411：读口收敛到 _repo_credential_snapshot，
+    # 健康状态与存在性必须同源，否则「有凭据」与「健康」两处会读出不同答案）
+    _bot_token_status, _has_repo_bot_token = _repo_credential_snapshot(_rk)
 
     return {
         "devops_bot_token_exists": bool(bot_token),
         "has_repo_bot_token": _has_repo_bot_token,
         "resolved_token_level": _resolved_level,
         "bot_token_status": _bot_token_status,
+        # Issue #4411：仓库维度凭据健康状态（ok/soon/expired/unknown/none，
+        # 判定复用 credential_expiry；前端只渲染，不再自己算天数）
+        "credential_health": _repo_credential_health(
+            _rk, bot_token_status=_bot_token_status,
+            has_credential=_has_repo_bot_token),
         "webhook_url": user_db.get_webhook_url() or "",
         "bot_username": bot_username,
     }
@@ -1035,12 +1080,13 @@ def update_gitcode_repo_config(owner: str, repo: str, body: GitCodeRepoConfig,
             pass  # 查询失败不阻断
 
     _wf_warnings: list[str] = []
+    _verified_login = ""
+    _verified = False
     if body.bot_token and not _is_placeholder(body.bot_token):
         token = body.bot_token.strip()
         # FR-9.1: verify token 有效性（与 R15 同口径）
         from src.domains.mgmt.vcs import create_provider_from_repo_key
         _vcs_provider = create_provider_from_repo_key(repo_key)
-        _verified_login = ""
         _bot_headers: dict = {}
         try:
             # Reuse the baseline header capture (#3386 verify_token_with_headers) so
@@ -1051,7 +1097,27 @@ def update_gitcode_repo_config(owner: str, repo: str, body: GitCodeRepoConfig,
             else:
                 _info = _vcs_provider.verify_token(token)
             _verified_login = str((_info or {}).get("login") or "").strip()
-        except Exception:
+            _verified = True
+        except Exception as _ve:  # noqa: BLE001 - 失败必须分档，不许折叠成通用 400
+            # Issue #4411「保存并验证」：验证失败的**原因**必须可判定，且验证发生在
+            # 写库之前——失败即未保存（不吞保存结果）。三档口径与
+            # `bind_repo_bot_token`（PUT /repos/{owner}/{repo}/bot-token）对齐：
+            #   401  → 401 CREDENTIAL_TOKEN_REJECTED_UPSTREAM（仓库凭据失效，含仓库名/端点）
+            #   无状态码（provider 构造失败/网络）→ 502 TOKEN_VERIFY_UNAVAILABLE
+            #   其余 4xx/5xx → 保留 400 TOKEN_INVALID（既有语义）
+            from src.kernel.credential_errors import (
+                CredentialErrorCode, as_repo_credential_error, credential_error_detail)
+            _provider_name = repo_key.split(":", 1)[0] if ":" in repo_key else ""
+            _rejected = as_repo_credential_error(
+                _ve, provider=_provider_name, repo_key=repo_key)
+            if _rejected is not None:
+                raise HTTPException(status_code=401, detail=_rejected.detail())
+            from src.domains.runtime.vcs.token_error import extract_http_status_from_exc
+            if not extract_http_status_from_exc(_ve):
+                log.warning(f"settings: bot token verify channel failed for {repo_key}: "
+                            f"{type(_ve).__name__}")
+                raise HTTPException(status_code=502, detail=credential_error_detail(
+                    CredentialErrorCode.TOKEN_VERIFY_UNAVAILABLE.value, _provider_name))
             raise HTTPException(status_code=400, detail={
                 "code": 400, "error_code": "TOKEN_INVALID",
                 "message": "Bot Token 无效，请检查后重试"
@@ -1108,6 +1174,22 @@ def update_gitcode_repo_config(owner: str, repo: str, body: GitCodeRepoConfig,
                                    "capability": bool(_wf_cap), "source": "settings_gitcode_repo"})
             except Exception as _wfe:
                 _log.warning(f"settings: persist workflows_write failed: {_wfe}")
+        # Issue #4411：到期信息 data-only 落既有 rc 行（复用 #4301 workflows_write
+        # 同款写法：不新增表、不新增列、不迁移）。平台不提供到期信息（GitHub PAT）
+        # 时跳过——健康状态会如实报 none，不猜测 ok。
+        try:
+            _exp_meta = _vcs_provider.token_expiry(token) or {}
+        except Exception:  # noqa: BLE001 - 取不到到期信息不影响保存
+            _exp_meta = {}
+        _exp_at = str(_exp_meta.get("expires_at") or "")
+        if _exp_at:
+            try:
+                from datetime import datetime, timezone
+                from src.domains.insight.public import upsert_repo_credential_value as _rc_upsert
+                _rc_upsert(repo_key, "expires_at", _exp_at,
+                           datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"))
+            except Exception as _exp_e:  # noqa: BLE001 - 到期投影失败不阻断保存
+                _log.warning(f"settings: persist expires_at failed: {_exp_e}")
     else:
         _result = {"ok": True, "warning": "", "related_repos": []}
     if body.bot_username:
@@ -1117,6 +1199,12 @@ def update_gitcode_repo_config(owner: str, repo: str, body: GitCodeRepoConfig,
         update_managed_repo_bot_username(repo_key, body.bot_username)
     # FR-20.11: 返回 warning + related_repos
     _response: dict = {"message": "GitCode Repo 配置已更新"}
+    # Issue #4411「保存并验证」回执：让前端能明确区分「保存成功且已通过上游验证」与
+    # 「保存成功但本次没带新凭据」，不必靠猜。敏感值不回显（只有 login 与状态）。
+    _response["verified"] = bool(_verified)
+    if _verified_login:
+        _response["verified_login"] = _verified_login
+    _response["credential_health"] = _repo_credential_health(repo_key)
     if _result.get("warning"):
         _response["warning"] = _result["warning"]
     _scope_warnings = list(_wf_warnings)
