@@ -14,6 +14,68 @@ from __future__ import annotations
 from enum import Enum
 
 
+class CredentialFailureLayer(str, Enum):
+    """凭据/鉴权失败的**失败层**值域（Issue #6006，API detail.failure_layer 值域）。
+
+    三层互斥、可编程区分——调用方据此决定「换凭据 / 改作用域 / 查代理」：
+
+    - ``vcs_proxy``：失败在**代理/通道层**——凭据未形成会话到仓库的映射、
+      网关按凭据类型拒绝（`CH.00000403` / `apig token` 类），换用户凭据无益；
+    - ``token_resolve``：失败在**会话 token → 仓库 token 解析/映射层**——
+      已解析出的凭据被上游 401/403 拒绝（含裸 ``UN_KNOW 403``），或解析链异常；
+    - ``repo_scope``：失败在**仓库作用域层**——会话 token 可操作仓（会话仓/关联仓）
+      不含目标仓，或动作能力位不足，未到达上游。
+
+    与 ``src/kernel/repo_archive`` 的 ``failure_layer``（git_proxy / git_repo_api /
+    execution_write，仓库状态类故障）不同域：本枚举只服务**鉴权失败**归因。
+    """
+
+    VCS_PROXY = "vcs_proxy"
+    TOKEN_RESOLVE = "token_resolve"
+    REPO_SCOPE = "repo_scope"
+
+
+#: 鉴权失败的失败分类（与 repo_state_fault 并列，供 failure_category 消费方区分）
+FAILURE_CATEGORY_AUTH = "auth_failure"
+
+# 上游**裸报文**（未归因的鉴权拒绝）：典型 ``UN_KNOW 403 Forbidden - Unauthorized access``。
+# 命中即说明上游没有告诉我们哪一层不满足，只能按「解析出的凭据被拒绝」归因。
+_BARE_UPSTREAM_AUTH_MARKERS = (
+    "un_know", "unauthorized access", "un_authorized", "access forbidden",
+)
+
+# 凭据/通道类（APIG 网关按凭据类型拒绝；换用户凭据无益，需换通道/重绑）。
+# 不含 ``un_know``：裸 ``UN_KNOW 403`` 是「未归因拒绝」，按解析层归因（见 classify_failure_layer）。
+_CREDENTIAL_CHANNEL_MARKERS = (
+    "apig token", "ch.00000403", "token has not permission", "no permission to use token",
+    "credential type", "凭据类型",
+)
+
+# 仓库作用域类（**未到达上游**的明确结论：作用域/关联仓/能力位不足 → repo_scope）。
+# 只收 scope/linked/capability 类明确文案：通用状态词 ``forbidden`` / ``permission`` /
+# ``denied`` 是上游未归因拒绝（已到达上游），按解析层归因（见 classify_failure_layer）。
+_REPO_PERMISSION_MARKERS = (
+    "insufficient scope", "out of scope", "scope denied", "scope not allowed",
+    "repo scope", "repository scope", "linked repo", "linked_repo",
+    "capability", "作用域", "能力位",
+)
+
+#: 各失败层的可执行恢复指引（用户/Agent 可直接照做；不泄露任何凭据内容）
+FAILURE_LAYER_RECOVERY: dict[str, str] = {
+    CredentialFailureLayer.REPO_SCOPE.value: (
+        "会话 token 可操作范围不含该仓库：请确认目标仓是本任务会话仓，或由任务场景的"
+        " linked_repos / advanced_options 登记为关联仓后重试（关联仓仅授权建单/评论/读）"),
+    CredentialFailureLayer.VCS_PROXY.value: (
+        "鉴权在 VCS 代理/通道层被拒绝（凭据类型或代理映射问题）：请检查该仓库的"
+        " VCS 绑定与代理凭据映射，或改用平台接口（/api/repos、git-credential）操作；"
+        "换用户 PAT 不一定有效"),
+    CredentialFailureLayer.TOKEN_RESOLVE.value: (
+        "已解析的仓库凭据被上游拒绝：请确认机器人账号/令牌是该仓库成员且有所需权限，"
+        "或在仓库绑定可用的 bot token / 用户 PAT（PUT /api/repos/{owner}/{repo}/bot-token）后重试；"
+        "request-id 可用于向 GitCode 核对鉴权记录"),
+}
+
+
 class CredentialErrorCode(str, Enum):
     """凭据读侧稳定错误码（API detail.error_code 值域）。"""
 
@@ -97,18 +159,115 @@ CREDENTIAL_ERROR_HTTP_STATUS: dict[str, int] = {
 }
 
 
-def credential_error_detail(error_code: str, provider_name: str = "") -> dict:
+def _int_status(status_code) -> int:
+    try:
+        return int(status_code)
+    except (TypeError, ValueError):
+        return 0
+
+
+def is_bare_upstream_auth_rejection(text: str = "") -> bool:
+    """上游鉴权拒绝是否**裸报文**（未指明失败层，如 ``UN_KNOW 403 Forbidden - Unauthorized access``）。"""
+    low = str(text or "").lower()
+    return any(marker in low for marker in _BARE_UPSTREAM_AUTH_MARKERS)
+
+
+def classify_failure_layer(status_code, text: str = "") -> str:
+    """上游 401/403 → 失败层（纯函数，git-repo / git-proxy / 任务面共用单一口径）。
+
+    判定顺序（通道 → 裸报文 → 作用域 → 回落解析层）：
+    1. 凭据/通道特征（``CH.00000403`` / ``apig token``）→ ``vcs_proxy``；
+    2. **裸报文**（``UN_KNOW`` / ``Unauthorized access``，未指明哪一层不满足）→
+       ``token_resolve``——必须排在作用域词之前：裸报文本身含标准 ``Forbidden`` 字样，
+       按权限词判会把「已到达上游的未归因拒绝」误读成「未到达上游的作用域问题」；
+    3. 明确的仓库作用域/关联仓/能力位拒绝（scope/linked/capability…）→ ``repo_scope``；
+    4. 其余 403 与一切 401 → ``token_resolve``（凭据已到达上游被拒绝）。
+
+    **通用状态词 ``Forbidden`` / ``permission`` / ``denied`` 不给 ``repo_scope``**：
+    ``repo_scope`` 的定义是「未到达上游」（会话 token 可操作仓不含目标仓/能力位不足），
+    而通用 403 是上游已拒绝，归层必须与定义一致。
+
+    未命中的 4xx/5xx 不属鉴权失败归因面，回落 ``vcs_proxy``（代理自身/通道层）。
+    """
+    code = _int_status(status_code)
+    low = str(text or "").lower()
+    if code in (401, 403) and any(
+            marker in low for marker in _CREDENTIAL_CHANNEL_MARKERS):
+        # 凭据已到达通道但按凭据类型/代理映射被拒，换用户凭据无益。
+        return CredentialFailureLayer.VCS_PROXY.value
+    if code in (401, 403) and is_bare_upstream_auth_rejection(low):
+        return CredentialFailureLayer.TOKEN_RESOLVE.value
+    if code == 403 and any(
+            marker in low for marker in _REPO_PERMISSION_MARKERS):
+        return CredentialFailureLayer.REPO_SCOPE.value
+    if code in (401, 403):
+        # 凭据在但已失效/被吊销，或上游未归因拒绝：处置是刷新/重配凭据。
+        return CredentialFailureLayer.TOKEN_RESOLVE.value
+    return CredentialFailureLayer.VCS_PROXY.value
+
+
+def auth_failure_recovery(layer: str, provider_name: str = "") -> str:
+    """失败层 → 可执行恢复指引（未注册层回落解析层文案）。"""
+    guidance = FAILURE_LAYER_RECOVERY.get(
+        str(layer or ""), FAILURE_LAYER_RECOVERY[CredentialFailureLayer.TOKEN_RESOLVE.value])
+    if provider_name:
+        return f"{provider_name}: {guidance}"
+    return guidance
+
+
+def auth_failure_fields(status_code, text: str = "", layer: str = "",
+                        provider_name: str = "") -> dict:
+    """构造鉴权失败的结构化字段（并入 HTTPException.detail 的纯增量字段）。
+
+    返回 ``failure_layer`` / ``failure_category`` / ``recovery``；``layer`` 显式给出时
+    不再按文案推断（作用域拒绝等已知层由调用方直接声明）。
+    """
+    _layer = str(layer or "") or classify_failure_layer(status_code, text)
+    return {
+        "failure_layer": _layer,
+        "failure_category": FAILURE_CATEGORY_AUTH,
+        "recovery": auth_failure_recovery(_layer, provider_name),
+    }
+
+
+def attribute_message(message: str, fields: dict) -> str:
+    """给裸上游报文加失败层前缀并追加恢复指引（幂等：已带同层前缀不重复加）。
+
+    - 保留原始报文子串（既有断言/排障照常可读）；
+    - ``recovery`` 已含在字段里时只追加一次。
+    """
+    _msg = str(message or "")
+    _layer = str((fields or {}).get("failure_layer") or "")
+    if not _layer:
+        return _msg
+    prefix = f"[{_layer}] "
+    if _msg.startswith(prefix):
+        return _msg
+    _recovery = str((fields or {}).get("recovery") or "")
+    if _recovery:
+        return f"{prefix}{_msg}；{_recovery}"
+    return f"{prefix}{_msg}"
+
+
+def credential_error_detail(error_code: str, provider_name: str = "",
+                            failure_layer: str = "") -> dict:
     """构造 HTTPException.detail dict：code + error_code + 可行动 message。
 
     provider_name 仅用于拼接上下文前缀；不泄露任何 token/密文内容。
+    failure_layer（Issue #6006）为纯增量可选字段：给出时同挂 failure_category/recovery，
+    不改变既有字段语义与文案（未给出时输出与改造前逐字一致）。
     """
     message = CREDENTIAL_ERROR_MESSAGES.get(error_code, f"凭据读取失败（{error_code}）")
     prefix = f"{provider_name}: " if provider_name else ""
-    return {
+    detail = {
         "code": CREDENTIAL_ERROR_HTTP_STATUS.get(error_code, 400),
         "error_code": error_code,
         "message": f"{prefix}{message}",
     }
+    if failure_layer:
+        detail.update(auth_failure_fields(
+            detail["code"], message, layer=failure_layer, provider_name=provider_name))
+    return detail
 
 
 def credential_error_code_for(resolution) -> str:
@@ -118,20 +277,30 @@ def credential_error_code_for(resolution) -> str:
     return getattr(resolution, "error_code", "") or CredentialErrorCode.TOKEN_MISSING.value
 
 
-def credential_error_detail_for(resolution, provider_name: str = "") -> dict:
+def credential_error_detail_for(resolution, provider_name: str = "",
+                                failure_layer: str = "") -> dict:
     """凭据解析结果 → HTTPException.detail 的单一出口。
 
     收敛 host / 建单等入口的重复判断；resolution 为 None/空值时按
     TOKEN_MISSING 处理。
     """
-    return credential_error_detail(credential_error_code_for(resolution), provider_name)
+    return credential_error_detail(credential_error_code_for(resolution), provider_name,
+                                   failure_layer=failure_layer)
 
 
 __all__ = [
     "CredentialErrorCode",
+    "CredentialFailureLayer",
     "CREDENTIAL_ERROR_MESSAGES",
     "CREDENTIAL_ERROR_HTTP_STATUS",
+    "FAILURE_CATEGORY_AUTH",
+    "FAILURE_LAYER_RECOVERY",
     "credential_error_detail",
     "credential_error_code_for",
     "credential_error_detail_for",
+    "is_bare_upstream_auth_rejection",
+    "classify_failure_layer",
+    "auth_failure_recovery",
+    "auth_failure_fields",
+    "attribute_message",
 ]

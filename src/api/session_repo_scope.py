@@ -37,6 +37,7 @@ from fastapi import HTTPException
 
 from src.api.auth_caps import SESSION_TOKEN, auth_type_of
 from src.kernel.config import log
+from src.kernel.credential_errors import CredentialFailureLayer, auth_failure_fields
 from src.kernel.repo_key import same_repo_key, to_repo_key
 from src.kernel.session_scope_metrics import (
     record_bypass,
@@ -359,7 +360,7 @@ def _deny_detail(user: dict, target: str, capability: str, scope: dict, reason: 
     else:
         message = (f"会话 token 仅限其任务仓库 {session_repo} 及该任务场景的关联仓库"
                    f"（{', '.join(scope.get('linked') or []) or '无'}），不能操作 {target}")
-    return {
+    detail = {
         "code": 403,
         "error_code": ERROR_CODE,
         "reason": reason,
@@ -370,6 +371,10 @@ def _deny_detail(user: dict, target: str, capability: str, scope: dict, reason: 
         "allowed": allowed,
         "message": message,
     }
+    # Issue #6006：作用域拒绝属「仓库作用域层」，显式声明失败层（未到达上游）。
+    detail.update(auth_failure_fields(
+        403, message, layer=CredentialFailureLayer.REPO_SCOPE.value))
+    return detail
 
 
 def _deny(user: dict, target: str, capability: str, scope: dict, reason: str) -> None:

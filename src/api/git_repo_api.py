@@ -42,6 +42,11 @@ from src.api.session_repo_scope import (
     check_session_repo_scope,
 )
 from src.kernel.auth_sdk.auth_token import is_takeover_session
+from src.kernel.credential_errors import (
+    CredentialFailureLayer,
+    attribute_message,
+    auth_failure_fields,
+)
 from src.kernel.config import log
 from src.domains.mgmt.user.repo_manager import UpstreamAPIError, UpstreamTimeoutError
 from src.domains.insight.observability.logs import redact as _redact_credentials
@@ -134,9 +139,13 @@ def _deny_takeover_mutations(request: Request,
     if str(request.method or "").upper() in ("GET", "HEAD", "OPTIONS"):
         if not has_scope(user, REPO_READ):
             _audit_takeover_write(request, user, "denied_read")
-            raise HTTPException(status_code=403, detail={
+            _scope_msg = "会话 token 缺少 repo:read 动作 scope"
+            _detail = {
                 "code": 403, "error_code": "repo_scope_denied",
-                "message": "会话 token 缺少 repo:read 动作 scope"})
+                "message": _scope_msg}
+            _detail.update(auth_failure_fields(
+                403, _scope_msg, layer=CredentialFailureLayer.REPO_SCOPE.value))
+            raise HTTPException(status_code=403, detail=_detail)
         return
     if _takeover_mutation_allowed(request.method, request.url.path, user):
         # S-4：finish 申请后进入等待用户确认，接管 token 只能读；不得再建 PR/评论。
@@ -159,7 +168,9 @@ def _deny_takeover_mutations(request: Request,
     log.warning(
         "agent_governance_denied method=%s path=%s session_key=%s",
         request.method, request.url.path, user.get("session_key") or "")
-    raise HTTPException(status_code=403, detail={
+    _deny_msg = ("会话 token 只能建 PR/评论/Issue、关本任务 Issue、改本任务/PR 元数据（不含 state）；"
+                 "merge、patch state、删评论、清 artifacts、建仓库标签需用户级凭据")
+    _deny_detail = {
         "code": 403,
         "error_code": "takeover_governance_denied",
         # Issue #6025：403 不只给裸报错，带「所需凭据级别 + 可执行下一步」，便于 agent 收敛。
@@ -167,9 +178,12 @@ def _deny_takeover_mutations(request: Request,
         "required_credential": "user_level",
         "next_step": ("改 PR body/title/labels 请用 `grape git-repo pulls update`（会话 token 已支持）；"
                       "关闭/重开 PR、合入、删评论、清 artifacts、建仓库标签改由维护者用用户级凭据执行。"),
-        "message": ("会话 token 只能建 PR/评论/Issue、关本任务 Issue、改本任务/PR 元数据（不含 state）；"
-                    "merge、patch state、删评论、清 artifacts、建仓库标签需用户级凭据"),
-    })
+        "message": _deny_msg,
+    }
+    # Issue #6006：治理拒绝属「作用域/能力位」层，非上游鉴权——显式声明失败层。
+    _deny_detail.update(auth_failure_fields(
+        403, _deny_msg, layer=CredentialFailureLayer.REPO_SCOPE.value))
+    raise HTTPException(status_code=403, detail=_deny_detail)
 
 
 router = APIRouter(prefix="/api/git-repo", tags=["git-repo"], route_class=IdempotentAPIRoute,
@@ -1266,6 +1280,8 @@ def _repo_token(owner: str, repo: str, user: dict, provider: str = "") -> str:
     - 一种缺失 → 交叉回退；bot + 用户链均返回空 → **424** `CREDENTIAL_NOT_CONFIGURED`
       （配置问题，可自助修复）；链上解析异常 → **502** `CREDENTIAL_RESOLVE_FAILED`
       （服务端故障，需查链路）。
+    - 路径 B（用户私仓）无仓库级 bot 行时，回帖身份解析为空 → 回落归属者 PAT，
+      不回落到全局 bot（Issue #6006：全局 bot 非其成员，回落到即全端点 403）。
     """
     if not _is_supported_provider(provider):
         raise ValueError(f"Git provider 未支持: {provider}")
@@ -1299,21 +1315,33 @@ def _repo_token(owner: str, repo: str, user: dict, provider: str = "") -> str:
     if (not has_capability(user, USER_SCOPE)
             and auth_type not in (SESSION_TOKEN, TAKEOVER)
             and session_kind not in ("worker", TAKEOVER)):
-        raise HTTPException(status_code=403, detail={
-            "code": 403, "message": "Git 仓库接口仅支持会话级临时 token（agent 专用）"})
+        _type_msg = "Git 仓库接口仅支持会话级临时 token（agent 专用）"
+        _type_detail = {"code": 403, "message": _type_msg}
+        # Issue #6006：凭据类型不被本通道接受 → 通道层失败（换用户 PAT 无益）。
+        _type_detail.update(auth_failure_fields(
+            403, _type_msg, layer=CredentialFailureLayer.VCS_PROXY.value))
+        raise HTTPException(status_code=403, detail=_type_detail)
     if is_takeover_session(user):
         # 接管 token（tko_）= 人以 agent 身份在"自己那条任务仓库"里干活：
         # 只放行同仓库，且接管会话必须仍是 active（finish/abort 会立即吊销 token，这里是二次校验）。
         tk_repo = str(user.get("repo_key") or "")
         from src.kernel.repo_key import same_repo_key as _same_rk
         if tk_repo and not _same_rk(tk_repo, rk):
-            raise HTTPException(status_code=403, detail={
-                "code": 403, "message": f"该接管 token 仅限其任务仓库（{tk_repo}），不能操作 {rk}"})
+            _mismatch_msg = f"该接管 token 仅限其任务仓库（{tk_repo}），不能操作 {rk}"
+            _mismatch_detail = {"code": 403, "message": _mismatch_msg}
+            # Issue #6006：仓库作用域不匹配 → repo_scope（未到达上游）。
+            _mismatch_detail.update(auth_failure_fields(
+                403, _mismatch_msg, layer=CredentialFailureLayer.REPO_SCOPE.value))
+            raise HTTPException(status_code=403, detail=_mismatch_detail)
         try:
             _sess = _tk_session_status(str(user.get("session_key") or "").replace("takeover:", ""))
             if _sess != "active":
-                raise HTTPException(status_code=403, detail={
-                    "code": 403, "message": "接管会话已结束，仓库操作被拒绝"})
+                _ended_msg = "接管会话已结束，仓库操作被拒绝"
+                _ended_detail = {"code": 403, "message": _ended_msg}
+                # Issue #6006：会话生命周期失效 → 解析层（token 已不可用）。
+                _ended_detail.update(auth_failure_fields(
+                    403, _ended_msg, layer=CredentialFailureLayer.TOKEN_RESOLVE.value))
+                raise HTTPException(status_code=403, detail=_ended_detail)
         except HTTPException:
             raise
         except Exception as e:
@@ -1327,8 +1355,10 @@ def _repo_token(owner: str, repo: str, user: dict, provider: str = "") -> str:
     _resolve_errors = []
 
     def _bot():
-        # agent 的评论/操作必须来自机器人账号：先按「回帖身份」解析（仓库 bot → 全局 bot，
-        # 路径 B 仓库也不跳过），再退回执行链口径 mod.bot_token(rk)。
+        # agent 的评论/操作必须来自机器人账号：先按「回帖身份」解析（仓库级 bot 行；
+        # 路径 B 只认仓库级 rc 行，不再回落全局 bot —— Issue #6006：全局 bot 不是用户
+        # 私仓成员，旁路取到它会让该会话 git-repo 全端点 403），再退回执行链口径
+        # mod.bot_token(rk)（路径 B 由执行链落到归属者 PAT）。
         try:
             from src.kernel.token_service import get_bot_identity_token
             _t = get_bot_identity_token(rk) or ""
@@ -1761,6 +1791,7 @@ def _vcs_req(provider: str, method: str, url: str, token: str, body: dict | None
         # Issue #6026：账号安全策略拦截优先于通用 4xx 分类——上游文案命中
         # 「安全策略 / 两步验证 / 第三方绑定 / 邮箱未验证」时给出结构化错误码、
         # 不重试标记、可执行动作与受影响账号，客户端/任务收尾可编程判别。
+        _security_blocked = False
         try:
             from src.kernel.account_security import (
                 is_account_security_blocked, build_error_detail)
@@ -1777,6 +1808,7 @@ def _vcs_req(provider: str, method: str, url: str, token: str, body: dict | None
                     "account": _asb["account"],
                     "upstream_excerpt": _asb["upstream_excerpt"],
                 })
+                _security_blocked = True
         except Exception as _ase:  # noqa: BLE001 - 分类失败保持原 4xx 语义
             log.debug(f"_vcs_req: account security classify skipped: {_ase}")
         # Issue #4992：仅 labels 写路径的 403 再二分原因码（凭据/通道类 vs 身份无写权限），
@@ -1789,6 +1821,16 @@ def _vcs_req(provider: str, method: str, url: str, token: str, body: dict | None
                 if _error_code == "REPO_WRITE_PERMISSION_REQUIRED":
                     _detail["message"] = f"{msg}；{_LABELS_WRITE_ACTION_HINT}"
             _detail["error_code"] = _error_code
+        # Issue #6006：401/403 统一挂失败层 + 可执行恢复指引；裸上游报文（如
+        # ``UN_KNOW 403 Forbidden - Unauthorized access``）不得无归因透出——原文保留为
+        # 子串（排障/既有断言可读），状态码与 error_code 语义零变更（#549/#558/#4351）。
+        # #6026 账号安全拦截已自带 action/retryable，不再叠加 token_resolve recovery。
+        if e.status_code in (401, 403) and not _security_blocked:
+            _auth_fields = auth_failure_fields(
+                e.status_code, e.message or str(e), provider_name=provider)
+            _detail.update(_auth_fields)
+            _detail["message"] = attribute_message(
+                _detail.get("message") or msg, _auth_fields)
         raise HTTPException(status_code=e.status_code, detail=_detail)
     except UpstreamTimeoutError as e:
         _log_upstream_failure(method, provider, url, 504, str(e), kind="upstream timeout")
