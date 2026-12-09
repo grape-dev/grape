@@ -63,6 +63,7 @@ def _seed():
                   (_ORG_PERSONAL, _ORG_COMPANY, _ORG_COMPANY_OTHER, _ORG_REPO_OWNER, 0))
         c.execute("DELETE FROM managed_repos WHERE repo_key=?", (_REPO_KEY,))
         c.execute("DELETE FROM grape_accounts WHERE id=?", (_USER_ID,))
+        c.execute("DELETE FROM user_repos WHERE user_id=?", (_USER_ID,))
         # 种入组织
         for oid, slug, owner, personal in (
             (_ORG_PERSONAL, "t371-songspace", _USER_ID, 1),
@@ -77,6 +78,9 @@ def _seed():
         c.execute(
             "INSERT OR IGNORE INTO grape_accounts (id, username) VALUES (?,?)",
             (_USER_ID, _USER_NAME))
+        # Issue #5237：调用方可见仓库集合取自 user_repos（is_join=1）——种入成员关系
+        c.execute("INSERT OR REPLACE INTO user_repos (user_id, repo_key, is_join) "
+                  "VALUES (?,?,1)", (_USER_ID, _REPO_KEY))
         # 种入 managed_repos：仓库所属组织 = _ORG_REPO_OWNER（与 _ORG_COMPANY 不同，
         # 模拟 Issue #371 场景：用户在社区博客团队组织下操作，但仓库归属另一个组织）
         c.execute(
@@ -93,6 +97,7 @@ def _seed():
                   (_ORG_PERSONAL, _ORG_COMPANY, _ORG_COMPANY_OTHER, _ORG_REPO_OWNER, 0))
         c.execute("DELETE FROM managed_repos WHERE repo_key=?", (_REPO_KEY,))
         c.execute("DELETE FROM grape_accounts WHERE id=?", (_USER_ID,))
+        c.execute("DELETE FROM user_repos WHERE user_id=?", (_USER_ID,))
         db.commit()
 
 
