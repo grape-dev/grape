@@ -359,18 +359,42 @@ class TestProductionDefaultPasswordGuard:
         _set_admin_state(password=NEW_PWD, pwd_initial="0")
         assert check_default_admin_password_policy() == ""
 
-    def test_startup_check_wires_guard(self):
-        """结构守卫：两个 mgmt 启动入口都必须调用默认口令策略检查。
+    def test_policy_fails_open_with_critical_trace(self, monkeypatch, caplog):
+        """异常策略只有一层：检测抛错 → 返回空串放行，同时 CRITICAL 留痕（M1）。"""
+        import src.api.db_setup as db_setup
+
+        def _probe_down():
+            raise RuntimeError("probe down")
+
+        monkeypatch.setattr(db_setup, "default_admin_password_active", _probe_down)
+        with caplog.at_level("CRITICAL"):
+            assert db_setup.check_default_admin_password_policy() == ""
+        assert any("fail-open" in r.message and r.levelname == "CRITICAL" for r in caplog.records)
+
+    def test_startup_check_wires_guard(self, monkeypatch):
+        """行为守卫：两个 mgmt 启动入口都必须真的把默认口令文案带进 SystemExit。
 
         四进程/容器部署走 grape_server，只在 legacy main.py 挂门禁等于该拓扑下
-        生产保留 admin123 也能启动（复审 F1）。两份实现分别是两份源码，必须逐份断言。
+        生产保留 admin123 也能启动。这里不读源码文本，而是把策略函数打桩成两种
+        返回（空 / 标记文案），逐入口调用一次 `_startup_security_check`：只有调用
+        真的接上线，标记才会出现在异常信息里。
         """
-        import inspect
+        import src.api.db_setup as db_setup
+        import src.kernel.security_config as sc
         import src.api.main as main_mod
         import src.api.grape_server as server_mod
+        marker = "DEFAULT_PASSWORD_GATE_MARKER"
+        monkeypatch.setenv("GRAPE_ALLOW_DEV_ENVELOPE", "1")  # 只为走到生产分支，不触发放行语义
+        monkeypatch.setattr(sc, "is_production", lambda: True)
         for fn in (main_mod._startup_security_check, server_mod._startup_security_check):
-            src_text = inspect.getsource(fn)
-            assert "check_default_admin_password_policy" in src_text, fn.__qualname__
+            monkeypatch.setattr(db_setup, "check_default_admin_password_policy", lambda: "")
+            with pytest.raises(SystemExit) as quiet:
+                fn()
+            assert marker not in str(quiet.value), fn.__qualname__
+            monkeypatch.setattr(db_setup, "check_default_admin_password_policy", lambda: marker)
+            with pytest.raises(SystemExit) as fired:
+                fn()
+            assert marker in str(fired.value), fn.__qualname__
 
 
 # ── 5. 两条 admin 身份链同口径（复审 F1：受限 token 不得被当作平台管理员）──

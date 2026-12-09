@@ -92,13 +92,8 @@ def _startup_security_check():
 
     # 7. 默认管理员口令校验（Issue #4224）：四进程/容器部署的 mgmt 入口是本文件，
     #    不能只在 legacy main.py 挂门禁——否则该拓扑下生产保留 admin123 也能启动。
-    try:
-        from src.api.db_setup import check_default_admin_password_policy
-        _pwd_err = check_default_admin_password_policy()
-        if _pwd_err:
-            errors.append(_pwd_err)
-    except Exception as _pwd_check_err:
-        log.warning(f"[SECURITY] 默认管理员口令检测失败（跳过该项）: {_pwd_check_err}")
+    from src.api.db_setup import append_default_admin_password_error
+    append_default_admin_password_error(errors)
 
     if errors:
         for e in errors:
