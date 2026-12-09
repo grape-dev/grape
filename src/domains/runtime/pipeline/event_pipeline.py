@@ -9394,6 +9394,52 @@ def _apply_agent_result_policy(result_text: str, structured_conclusion: str, pla
     return structured_conclusion or (plain_text or "")[:3000]
 
 
+# 同步工具把回执写进同一个 Issue 时正文不带 `[X Agent]` 署名；只认署名的查重会
+# 把它当成「agent 没发过评论」，同一结果于是再补发一条。回执是 Issue 级记录，
+# 同一 Issue 的后续运行也会看到它，因此只认本任务开始之后写的那条，否则下一次
+# 运行的结论会被上一次的回执误判成「已发」而丢掉。
+_AGENT_SYNC_ACK_MARKER = "<!-- grape-sync:ack:"
+
+
+def _iso_ts(raw) -> "float | None":
+    if not raw:
+        return None
+    try:
+        _dt = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+        if _dt.tzinfo is None:
+            _dt = _dt.replace(tzinfo=timezone.utc)
+        return _dt.timestamp()
+    except Exception:
+        return None
+
+
+def _task_started_ts(task_id) -> "float | None":
+    if not task_id:
+        return None
+    try:
+        with db_lock:
+            c = _rt_db.cursor()
+            c.execute("SELECT started_at FROM agent_tasks WHERE id=?", (task_id,))
+            _row = c.fetchone()
+        return _iso_ts(_row[0]) if _row else None
+    except Exception:
+        return None
+
+
+def _agent_already_posted_comment(comment, agent_type: str, task_start_ts=None) -> bool:
+    """已有评论是否出自本次 agent：署名标签，或本任务运行期间的同步工具回执。"""
+    _body = ((comment.get("body") if isinstance(comment, dict) else comment) or "").lower()
+    if not _body:
+        return False
+    if agent_type and agent_type.lower() in _body and "agent]" in _body:
+        return True
+    if _AGENT_SYNC_ACK_MARKER in _body:
+        _ts = _iso_ts(comment.get("created_at") or comment.get("createdAt")) \
+            if isinstance(comment, dict) else None
+        return _ts is not None and task_start_ts is not None and _ts >= task_start_ts
+    return False
+
+
 def _post_result_to_issue(repository: str, issue_number, result_text: str, bot_token: str, agent_type: str,
                           repo_key: str = "", *, agent_result: bool = False, task_id: str = "", seq=None):
     """Agent 执行完成后，将结果作为评论发回 VCS Issue。
@@ -9471,10 +9517,9 @@ def _post_result_to_issue(repository: str, issue_number, result_text: str, bot_t
     try:
         # 先查 Issue 已有评论，若已有 agent 评论则跳过（方案 B）
         _existing = _list_issue_comments_card(repo_key, repository, _deliver_ident, bot_token)
-        _agent_tag_lower = agent_type.lower()
+        _task_start_ts = _task_started_ts(task_id)
         for _c in _existing:
-            _body = (_c.get("body") or "").lower()
-            if _agent_tag_lower in _body and "agent]" in _body:
+            if _agent_already_posted_comment(_c, agent_type, _task_start_ts):
                 log.info(f"Exec agent: skip system comment, agent already posted to {repository}/issues/{_deliver_ident}")
                 _comment_metrics.observe_delivered(_rk)
                 return True
