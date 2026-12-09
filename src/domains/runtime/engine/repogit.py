@@ -3558,6 +3558,9 @@ _EMPTY_SEED_AUTHOR = "grape-bot"
 _EMPTY_SEED_EMAIL = "bot@grape.local"
 _EMPTY_SEED_BRANCH = "main"
 _EMPTY_SEED_MESSAGE = "chore: initialize empty repository"
+# 固定提交时间：使空仓播种的 root commit 内容恒定 → 即便锚点被 fetch --prune 删掉
+# 后重建，sha 也不漂移（Critical-1），避免同仓多任务产生无共同祖先的分叉历史。
+_EMPTY_SEED_DATE = "2000-01-01T00:00:00 +0000"
 
 
 def _seed_git(base: str, args: list, env: dict):
@@ -3616,26 +3619,32 @@ def _seed_empty_repo_base(base: str, branch: str = "", repo_key: str = "",
     if not br or br.startswith("-") or is_local_baseline_sentinel(br):
         br = _EMPTY_SEED_BRANCH
     ref = f"refs/remotes/origin/{br}"
-    # 幂等：ref 已在（并发/重复调用）→ 本轮未播种，返回 None（CS2-04 不谎报 seeded）。
-    _chk = _seed_git(base, ["show-ref", "--verify", "--quiet", ref], os.environ.copy())
-    if _chk is not None and _chk.returncode == 0:
-        return None
     env = os.environ.copy()
     env.update({
         "GIT_AUTHOR_NAME": _EMPTY_SEED_AUTHOR,
         "GIT_AUTHOR_EMAIL": _EMPTY_SEED_EMAIL,
         "GIT_COMMITTER_NAME": _EMPTY_SEED_AUTHOR,
         "GIT_COMMITTER_EMAIL": _EMPTY_SEED_EMAIL,
+        "GIT_AUTHOR_DATE": _EMPTY_SEED_DATE,
+        "GIT_COMMITTER_DATE": _EMPTY_SEED_DATE,
         "GIT_TERMINAL_PROMPT": "0",
     })
     _commit = _make_empty_root_commit(base, env)
     if not _commit:
         _metric_bump("empty_repo_seed_failed")
         return None
-    _ur = _seed_git(base, ["update-ref", ref, _commit], env)
+    # CS7-10：原子创建（空 old 值 = 必须不存在），消除「探测→预检→覆盖写」的
+    # 进程间竞态。stderr 命中 already exists 视为他方已播种（skip，不计失败）；
+    # 其余非 0（不可写/磁盘满/锁超时）计失败并 WARNING，不静默吞掉真实失败。
+    _ur = _seed_git(base, ["update-ref", ref, _commit, ""], env)
     if _ur is None or _ur.returncode != 0:
-        log.warning(f"repogit empty-repo seed: update-ref failed {repo_key}: "
-                    f"{(_ur.stderr if _ur is not None else 'git exec failed')[:200]}")
+        _stderr = (_ur.stderr if _ur is not None else "git exec failed") or ""
+        if "already exists" in _stderr:
+            log.info(f"repogit empty-repo seed skipped ref={ref} {repo_key}: "
+                     f"seeded by peer")
+            return None
+        log.warning(f"repogit empty-repo seed: update-ref failed {repo_key} "
+                    f"ref={ref}: {_stderr[:200]}")
         _metric_bump("empty_repo_seed_failed")
         return None
     # CS3-06：origin/HEAD 设置结果必须校验并记录 stderr；失败仅告警，播种本体仍算成功。
@@ -3651,7 +3660,6 @@ def _seed_empty_repo_base(base: str, branch: str = "", repo_key: str = "",
     _repo_base_event_log(event_seq, "empty_repo_seed", repo_key,
                          branch=br, commit=_commit[:12])
     return br
-
 
 
 def _origin_head_branch(base: str, token: str = "") -> str:
@@ -6814,6 +6822,8 @@ _WORKSPACE_METRICS = {
     "diverged_align_failed": 0,    # 对齐失败（冲突/脏树/校验不达标）→ 保留旧树
     "precheck_aligned": 0,         # 派发前预检对齐成功
     "gate_blocked": 0,             # 闸门最终阻断（升级信号源）
+    "empty_repo_seeded": 0,        # 空仓播种成功（首笔提交由正常交付带上远端）
+    "empty_repo_seed_failed": 0,   # 空仓播种失败（mktree/commit-tree/update-ref）
 }
 _WORKSPACE_METRICS_LOCK = threading.Lock()
 
@@ -6824,7 +6834,7 @@ def _metric_bump(name: str, n: int = 1) -> None:
 
 
 def workspace_metrics() -> dict:
-    """#4410：分叉自愈相关计数的只读快照（测试与观测用，不参与判定）。"""
+    """#4410：分叉自愈/空仓播种相关计数的只读快照（测试与观测用，不参与判定）。"""
     with _WORKSPACE_METRICS_LOCK:
         return dict(_WORKSPACE_METRICS)
 

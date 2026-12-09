@@ -621,7 +621,6 @@ class TestDivergedSelfHeal:
         snap["reuse_branch_aligned"] = 99
         assert repogit.workspace_metrics()["reuse_branch_aligned"] == 0
 
-
 class TestEmptyRepoSeed:
     """空仓可运行：全新仓库（远端 0 分支）不应被 empty_repo 阻断。
 
@@ -635,14 +634,18 @@ class TestEmptyRepoSeed:
         subprocess.run(["git", "init", "--bare", "-q", str(bare)], check=True)
         return bare
 
-    def test_seed_helper_creates_origin_ref_and_worktree(self, tmp_path):
+    def _empty_pair(self, tmp_path):
+        """空仓对：远端 bare + 本地 bare mirror（已 remote add + 空 fetch），返回 base。"""
         bare = self._empty_remote(tmp_path)
         base = tmp_path / "base.git"
         subprocess.run(["git", "init", "--bare", "-q", str(base)], check=True)
         subprocess.run(["git", "-C", str(base), "remote", "add", "origin", str(bare)], check=True)
-        # 空仓 fetch 成功、0 refs
         subprocess.run(["git", "-C", str(base), "fetch", "--prune", "origin",
                         "+refs/heads/*:refs/remotes/origin/*"], check=True)
+        return base
+
+    def test_seed_helper_creates_origin_ref_and_worktree(self, tmp_path):
+        base = self._empty_pair(tmp_path)
         assert repogit._has_any_origin_ref(str(base)) is False
 
         seeded = repogit._seed_empty_repo_base(str(base), "main", repo_key="gitcode:empty/repo")
@@ -661,12 +664,7 @@ class TestEmptyRepoSeed:
         assert (wt / ".git").exists()
 
     def test_seed_is_idempotent_and_skips_non_empty(self, tmp_path):
-        bare = self._empty_remote(tmp_path)
-        base = tmp_path / "base.git"
-        subprocess.run(["git", "init", "--bare", "-q", str(base)], check=True)
-        subprocess.run(["git", "-C", str(base), "remote", "add", "origin", str(bare)], check=True)
-        subprocess.run(["git", "-C", str(base), "fetch", "--prune", "origin",
-                        "+refs/heads/*:refs/remotes/origin/*"], check=True)
+        base = self._empty_pair(tmp_path)
         assert repogit._seed_empty_repo_base(str(base), "main") == "main"
         first = subprocess.run(["git", "-C", str(base), "rev-parse",
                                 "refs/remotes/origin/main"],
@@ -691,12 +689,7 @@ class TestEmptyRepoSeed:
         assert os.path.exists(os.path.join(wt, ".git"))
 
     def test_seed_normalizes_local_sentinel_branch(self, tmp_path):
-        bare = self._empty_remote(tmp_path)
-        base = tmp_path / "base.git"
-        subprocess.run(["git", "init", "--bare", "-q", str(base)], check=True)
-        subprocess.run(["git", "-C", str(base), "remote", "add", "origin", str(bare)], check=True)
-        subprocess.run(["git", "-C", str(base), "fetch", "--prune", "origin",
-                        "+refs/heads/*:refs/remotes/origin/*"], check=True)
+        base = self._empty_pair(tmp_path)
         seeded = repogit._seed_empty_repo_base(str(base), "local-dev-a")
         assert seeded == "main", seeded
         head = subprocess.run(["git", "-C", str(base), "symbolic-ref", "--short",
@@ -707,13 +700,100 @@ class TestEmptyRepoSeed:
         assert not repogit.is_local_baseline_sentinel(resolved), resolved
 
     def test_seed_skips_when_probe_fails(self, tmp_path, monkeypatch):
-        bare = self._empty_remote(tmp_path)
-        base = tmp_path / "base.git"
-        subprocess.run(["git", "init", "--bare", "-q", str(base)], check=True)
-        subprocess.run(["git", "-C", str(base), "remote", "add", "origin", str(bare)], check=True)
-        subprocess.run(["git", "-C", str(base), "fetch", "--prune", "origin",
-                        "+refs/heads/*:refs/remotes/origin/*"], check=True)
-        # 探测失败（None）必须 fail-closed，不播种、不造 ref
+        base = self._empty_pair(tmp_path)
         monkeypatch.setattr(repogit, "_probe_origin_refs", lambda base, token="": None)
         assert repogit._seed_empty_repo_base(str(base), "main") is None
         assert repogit._has_any_origin_ref(str(base)) is False
+
+    def test_seed_is_stable_across_prune(self, tmp_path):
+        """Critical-1：锚点被 fetch --prune 删掉后重播种，root sha 必须不变。"""
+        base = self._empty_pair(tmp_path)
+        assert repogit._seed_empty_repo_base(str(base), "main") == "main"
+        first = subprocess.run(["git", "-C", str(base), "rev-parse",
+                                "refs/remotes/origin/main"],
+                               capture_output=True, text=True).stdout.strip()
+        # 远端仍空：一次 prune fetch 会把播种锚点删掉
+        subprocess.run(["git", "-C", str(base), "fetch", "--prune", "origin",
+                        "+refs/heads/*:refs/remotes/origin/*"], check=True)
+        assert repogit._has_any_origin_ref(str(base)) is False
+        assert repogit._seed_empty_repo_base(str(base), "main") == "main"
+        second = subprocess.run(["git", "-C", str(base), "rev-parse",
+                                 "refs/remotes/origin/main"],
+                                capture_output=True, text=True).stdout.strip()
+        assert first == second, (first, second)
+        roots = subprocess.run(["git", "-C", str(base), "rev-list", "--all",
+                                "--max-parents=0", "origin/main"],
+                               capture_output=True, text=True).stdout.split()
+        assert len(roots) == 1, roots
+        head = subprocess.run(["git", "-C", str(base), "symbolic-ref", "--short",
+                               "refs/remotes/origin/HEAD"],
+                              capture_output=True, text=True)
+        assert head.returncode == 0, head.stderr
+
+    def test_seed_failure_returns_none_and_counts(self, tmp_path, monkeypatch):
+        """CS8-02：播种失败 → 返回 None、失败计数+1、ref 不得被造出。"""
+        base = self._empty_pair(tmp_path)
+
+        class _Fail:
+            returncode = 1
+            stdout = ""
+            stderr = "boom"
+
+        monkeypatch.setattr(repogit, "_seed_git", lambda b, a, e: _Fail())
+        assert repogit._seed_empty_repo_base(str(base), "main") is None
+        assert repogit._has_any_origin_ref(str(base)) is False
+        assert repogit.workspace_metrics().get("empty_repo_seed_failed", 0) >= 1
+
+    def test_metrics_declared_and_reset(self, tmp_path):
+        """CS1-11：两个播种计数键在快照中可见且可被测试重置。"""
+        snap = repogit.workspace_metrics()
+        assert "empty_repo_seeded" in snap and "empty_repo_seed_failed" in snap
+        base = self._empty_pair(tmp_path)
+        assert repogit._seed_empty_repo_base(str(base), "main") == "main"
+        assert repogit.workspace_metrics()["empty_repo_seeded"] >= 1
+        repogit._reset_workspace_metrics_for_tests()
+        assert repogit.workspace_metrics()["empty_repo_seeded"] == 0
+
+    def test_update_ref_failure_counts_and_keeps_ref(self, tmp_path, monkeypatch):
+        """CS8-02/Info-1：mktree/commit-tree 成功、update-ref 真实失败 → 计失败、ref 不被造出。"""
+        base = self._empty_pair(tmp_path)
+        real = repogit._seed_git
+
+        class _Fail:
+            returncode = 128
+            stdout = ""
+            stderr = "fatal: update-ref: cannot lock ref (permission denied)"
+
+        def _fake(b, a, e):
+            if a and a[0] == "update-ref":
+                assert a[3] == "", a  # 原子创建：空 old = 必须不存在
+                return _Fail()
+            return real(b, a, e)
+
+        monkeypatch.setattr(repogit, "_seed_git", _fake)
+        repogit._reset_workspace_metrics_for_tests()
+        assert repogit._seed_empty_repo_base(str(base), "main") is None
+        assert repogit._has_any_origin_ref(str(base)) is False
+        assert repogit.workspace_metrics().get("empty_repo_seed_failed", 0) == 1
+
+    def test_update_ref_already_exists_is_skip_not_failure(self, tmp_path, monkeypatch):
+        """Info-1：ref 已存在（他方播种）→ skip、不计失败。"""
+        base = self._empty_pair(tmp_path)
+        real = repogit._seed_git
+
+        class _Exists:
+            returncode = 128
+            stdout = ""
+            stderr = "fatal: update-ref: reference already exists"
+
+        def _fake(b, a, e):
+            if a and a[0] == "update-ref":
+                assert a[3] == "", a  # 原子创建：空 old = 必须不存在
+                return _Exists()
+            return real(b, a, e)
+
+        monkeypatch.setattr(repogit, "_seed_git", _fake)
+        repogit._reset_workspace_metrics_for_tests()
+        assert repogit._seed_empty_repo_base(str(base), "main") is None
+        assert repogit.workspace_metrics().get("empty_repo_seed_failed", 0) == 0
+
