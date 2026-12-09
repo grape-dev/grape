@@ -934,6 +934,10 @@ class LogLineBody(BaseModel):
     ts: str = ""
     level: str = ""
     message: str = ""
+    # Issue #6492：worker 侧逐行打标（执行上下文 log_context 绑定的 task_id /
+    # runtime_id）。可选字段：旧 worker 不带 → 空/0，落库语义与现状一致。
+    task_id: str = ""
+    runtime_id: int = 0
 
 
 class HeartbeatBody(BaseModel):
@@ -1861,11 +1865,15 @@ def _heartbeat_impl(body: HeartbeatBody, request: Request, credential_id: int):
         # task_id / repo_key 由 logs.ingest 从正文里抽取（形如
         # `[task t_xxx] [seq=N|issue:#M|agent:x|repo:gitcode:o/r] ...`），抽不到的行
         # 因没有仓库维度而不会出现在用户面（平台/进程类日志归 L2/L3）。
+        # Issue #6492：worker 侧已在日志行上带执行上下文打标的 task_id /
+        # runtime_id（旧 worker 不带 → 空/0，行为与现状一致），行内值优先，
+        # 正文抽取兜底；runtime_id 不再恒 0。
         try:
             from src.domains.insight import public as _obs_public
             _recs = [{"ts": (ll.ts or now), "level": ll.level, "component": "worker",
                       "msg": ll.message, "source": _wname or f"worker-{credential_id}",
-                      "runtime_id": 0} for ll in body.log_lines]
+                      "task_id": ll.task_id or "", "runtime_id": ll.runtime_id or 0}
+                     for ll in body.log_lines]
             _obs_public.ingest_logs(_recs, default_source=_wname or f"worker-{credential_id}")
         except Exception as _ole:
             log.warning(f"obs_log worker ingest failed: {_ole}")

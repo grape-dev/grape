@@ -193,13 +193,14 @@ class ObsLogHandler:
 
     def emit_record(self, level: str, component: str, msg: str,
                     repo_key: str = "", task_id: str = "", trace_id: str = "",
-                    ts: str = "", extra: Any = None) -> None:
+                    runtime_id: int = 0, ts: str = "", extra: Any = None) -> None:
         lvl = (level or "").upper()
         if lvl not in _LEVELS:
             return
         rec = {"ts": ts or datetime.now(timezone.utc).isoformat(), "level": lvl,
                "component": component, "source": "master", "msg": msg,
-               "repo_key": repo_key, "task_id": task_id, "trace_id": trace_id, "extra": extra}
+               "repo_key": repo_key, "task_id": task_id, "trace_id": trace_id,
+               "runtime_id": int(runtime_id or 0), "extra": extra}
         try:
             self.q.put_nowait(rec)
         except queue.Full:
@@ -255,6 +256,7 @@ class _LoggingBridge:
                         repo_key=str(getattr(record, "repo_key", "") or ""),
                         task_id=str(getattr(record, "task_id", "") or ""),
                         trace_id=str(getattr(record, "trace_id", "") or ""),
+                        runtime_id=int(getattr(record, "runtime_id", 0) or 0),
                     )
                 except Exception:
                     return
@@ -290,6 +292,11 @@ def query(user: Dict[str, Any], level: str = "", source: str = "", repo: str = "
     """用户面日志检索：**只返回可见仓库的日志**（无 repo 维度的主控日志不返回）。
 
     越权 `repo` → 抛 RepoNotVisible（路由转 404）。
+
+    Issue #6492：响应附 `field_coverage`（task_id / runtime_id 非空行占比，口径与
+    本查询的可见范围 + 过滤条件一致，不含分页）；带 `task_id` 过滤且 0 行时以
+    `untagged` 区分「该 task 无日志」与「范围内日志尚未打 task_id」——空集合
+    单独出现会被误读为前者。
     """
     from src.domains.insight.observability.overview import RepoNotVisible
     from src.kernel.repo_key import to_repo_key
@@ -303,7 +310,10 @@ def query(user: Dict[str, Any], level: str = "", source: str = "", repo: str = "
             raise RepoNotVisible(repo)
         visible = set(hit)
     if not visible:
-        return {"total": 0, "items": [], "facets": {"levels": {}, "sources": []}}
+        return {"total": 0, "items": [], "facets": {"levels": {}, "sources": []},
+                "untagged": False,
+                "field_coverage": {"task_id": {"filled": 0, "total": 0, "ratio": 0.0},
+                                   "runtime_id": {"filled": 0, "total": 0, "ratio": 0.0}}}
 
     limit = max(1, min(int(limit or DEFAULT_LIMIT), MAX_LIMIT))
     offset = max(0, int(offset or 0))
@@ -364,8 +374,83 @@ def query(user: Dict[str, Any], level: str = "", source: str = "", repo: str = "
             facets["sources"] = sorted([r[0] for r in c.fetchall() if r[0]])
     except Exception:
         pass
+
+    field_coverage = _field_coverage(db, db_lock, where, params, drop_task_id=task_id)
+    untagged = False
+    if task_id and total == 0:
+        untagged = not _any_tagged_rows(db, db_lock, where, params)
+
     return {"total": total, "items": items, "facets": facets,
-            "limit": limit, "offset": offset, "scoped_repos": len(visible)}
+            "limit": limit, "offset": offset, "scoped_repos": len(visible),
+            "untagged": untagged, "field_coverage": field_coverage}
+
+
+def _scope_where_params(where: List[str], params: List[Any], drop_task_id: str = "") -> Tuple[List[str], List[Any]]:
+    """去掉 task_id 过滤条件后的 where/params（coverage 与未打标判定共用同一范围口径）。
+
+    field_coverage 描述的是「范围内打标填充率」：带 task_id 过滤时行集恒等于该
+    task 的行，覆盖率恒 100%/0%，没有信息量——口径与全量查询一致才有意义
+    （保留 repo/level/source/trace_id/关键字/时间窗，仅剔除 task_id 等值条件）。
+    """
+    if not drop_task_id:
+        return where, params
+    scope_where = [w for w in where if w != "task_id=?"]
+    scope_params = [p for w, p in zip(where, params) if w != "task_id=?"]
+    return scope_where, scope_params
+
+
+def _field_coverage(db, db_lock, where: List[str], params: List[Any],
+                     drop_task_id: str = "") -> Dict[str, Any]:
+    """可见范围内 task_id / runtime_id 的填充率（同一 where 除去 task_id 过滤，不含分页）。
+
+    聚合失败按全零返回（可观测字段缺数字比缺字段更糟）；行数口径即范围内全量，故不设限。
+    """
+    zero = {"task_id": {"filled": 0, "total": 0, "ratio": 0.0},
+            "runtime_id": {"filled": 0, "total": 0, "ratio": 0.0}}
+    scope_where, scope_params = _scope_where_params(where, params, drop_task_id)
+    if not scope_where:
+        return zero
+    try:
+        with db_lock:
+            c = db.cursor()
+            c.execute(
+                f"SELECT COUNT(*),"
+                f" SUM(CASE WHEN task_id != '' THEN 1 ELSE 0 END),"
+                f" SUM(CASE WHEN runtime_id != 0 THEN 1 ELSE 0 END)"
+                f" FROM obs_log WHERE {' AND '.join(scope_where)}", tuple(scope_params))
+            row = c.fetchone()
+        total = int(row[0] or 0)
+        if not total:
+            return zero
+        task_filled = int(row[1] or 0)
+        rt_filled = int(row[2] or 0)
+        return {"task_id": {"filled": task_filled, "total": total,
+                            "ratio": round(task_filled / total, 4)},
+                "runtime_id": {"filled": rt_filled, "total": total,
+                               "ratio": round(rt_filled / total, 4)}}
+    except Exception as e:
+        log.warning(f"obs_log field coverage failed: {e}")
+        return zero
+
+
+def _any_tagged_rows(db, db_lock, where: List[str], params: List[Any]) -> bool:
+    """可见范围内（去掉 task_id 条件）是否存在 task_id 非空的行。
+
+    存在 → 查的 task 确实无日志（无匹配）；不存在 → 范围内尚未打标（untagged）。
+    """
+    scope_where, scope_params = _scope_where_params(where, params, drop_task_id="1")
+    if not scope_where:
+        return False
+    try:
+        with db_lock:
+            c = db.cursor()
+            c.execute(
+                f"SELECT 1 FROM obs_log WHERE {' AND '.join(scope_where)} AND task_id != '' LIMIT 1",
+                tuple(scope_params))
+            return c.fetchone() is not None
+    except Exception as e:
+        log.warning(f"obs_log untagged probe failed: {e}")
+        return False
 
 _last_cleanup = 0.0
 

@@ -2236,6 +2236,11 @@ class _WorkerLogHandler(_logging_mod.Handler):
                     "ts": _time_mod.strftime("%Y-%m-%d %H:%M:%S", _time_mod.localtime(record.created)),
                     "level": record.levelname,
                     "message": self.format(record)[:500],
+                    # Issue #6492：任务执行期间 _execute_task 经 log_context 绑定的
+                    # task_id / runtime_id 逐行带出；非任务上下文（worker 自身告警）
+                    # 落空值/0，obs_log 侧按 field_coverage 计入缺失，不阻断落库。
+                    "task_id": str(getattr(record, "task_id", "") or ""),
+                    "runtime_id": int(getattr(record, "runtime_id", 0) or 0),
                 })
         except Exception:
             pass
@@ -4447,13 +4452,23 @@ async def _execute_task(client, task, engine_name: str = ""):
 
     绑定后，任务执行期间的所有日志行都会带上 repo_key / issue_id / seq 三个字段，
     Grafana(Loki) 可以直接按仓库名、Issue 号或事件 seq 过滤排障。
+
+    Issue #6492：task_id / runtime_id 一并绑定——worker 侧 WARNING/ERROR 行经
+    _WorkerLogHandler → 心跳 log_lines 落 obs_log 时逐行带出归属键，`obs logs
+    --task_id` 下钻不再恒空。runtime_id 取 task 行值（claim 响应携带）。
     """
     _seq = task.get("event_seq")
+    try:
+        _rid = int(task.get("runtime_id") or 0)
+    except (TypeError, ValueError):
+        _rid = 0
     with log_context(
         repo_key=task.get("repo_key") or "",
         issue_id=task.get("issue_id") or "",
         seq="" if _seq is None else _seq,
         user_id=task.get("user_id") if task.get("user_id") is not None else None,
+        task_id=task.get("id") or "",
+        runtime_id=_rid,
     ):
         with _task_span(task, engine_name):
             return await _execute_task_impl(client, task, engine_name)
