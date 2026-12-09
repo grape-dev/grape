@@ -35,8 +35,19 @@ REPOS_CACHE_TTL = 1800  # 30 分钟（避免频繁触发 GitCode N+1 权限查�
 
 # 托管仓库元数据（name/full_name）刷新 TTL（秒）：进入托管列表页时按仓库
 # 从 GitCode 拉取最新仓库名并回写本地，避免每次请求全量拉取。
+# 300 沿用同域 repo_bot_status 探活缓存 TTL 的 300s 档位（GRAPE_BOT_TOKEN_PROBE_TTL，
+# src/domains/mgmt/repo_bot_status.py；该处按换券频率与上游限流给出 rationale），
+# 属同量级上游读取缓存窗口，非本刷新路径的实测值；env 可覆盖。
 MANAGED_REPO_META_TTL = float(
     os.environ.get("GRAPE_MANAGED_REPO_META_TTL_SECONDS", "300") or 300)
+# 刷新时间表的防御性上界（进程内内存封顶，非业务语义）：超限按刷新时间淘汰最旧一半。
+# 4096 与同域路由层既有进程内字典上界同档位（routes/settings.py::_SUBMIT_HITS_MAX_KEYS、
+# user/webhook_alignment.py::_COOLDOWN_MAX），非本路径的实测最终值。
+_MANAGED_META_CACHE_MAX = 4096
+# 单仓元数据拉取请求超时（秒）：与 runtime/vcs issue_poll_breaker 的 /repos 探测
+# 同口径（PROBE_TIMEOUT_SECONDS=5：批量 8 并发实测正常响应 <1s，留 3 倍抖动余量）。
+# 超时按失败处理，列表回退本地旧值。
+_MANAGED_META_FETCH_TIMEOUT_S = 5
 _managed_meta_refreshed_at: dict[str, float] = {}
 _managed_meta_lock = threading.Lock()
 
@@ -3798,7 +3809,7 @@ def _managed_meta_is_stale(repo_key: str, now: float) -> bool:
 def _mark_managed_meta_refreshed(repo_key: str, now: float) -> None:
     with _managed_meta_lock:
         _managed_meta_refreshed_at[repo_key] = now
-        if len(_managed_meta_refreshed_at) > 4096:
+        if len(_managed_meta_refreshed_at) > _MANAGED_META_CACHE_MAX:
             ordered = sorted(_managed_meta_refreshed_at.items(), key=lambda kv: kv[1])
             for key, _ in ordered[:len(ordered) // 2]:
                 _managed_meta_refreshed_at.pop(key, None)
@@ -3850,7 +3861,8 @@ def _refresh_managed_repo_metadata(user: dict, repos: list[dict]) -> None:
         if not token:
             continue
         try:
-            info = VcsApiClient(provider, token, owner, repo_name).get_repo_info(timeout=5) or {}
+            info = VcsApiClient(provider, token, owner, repo_name).get_repo_info(
+                timeout=_MANAGED_META_FETCH_TIMEOUT_S) or {}
         except Exception as e:
             log.warning(f"managed metadata refresh: get_repo_info failed for {repo_key}: {e}")
             _mark_managed_meta_refreshed(repo_key, now)

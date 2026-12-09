@@ -2374,10 +2374,21 @@ def update_managed_repo_metadata(repo_key: str, repo_owner: str,
                 "WHERE repo_key=?",
                 (repo_owner, repo_name, full_name, repo_key))
             _mg_db.commit()
-            return c.rowcount > 0
+            updated = c.rowcount > 0
     except Exception as e:
         log.warning(f"Update managed repo metadata failed for {repo_key}: {e}")
         return False
+    # 审计留在 db_lock 之外：log_audit 自身要取锁并算哈希链，锁内调用会拉长全局
+    # 临界区。detail 只记仓库键与本次回写字段，不落凭据。
+    if updated:
+        try:
+            from src.domains.mgmt.auth.audit import log_audit
+            log_audit("managed_repo_metadata_update", user_id=0,
+                      detail={"repo_key": repo_key,
+                              "changed": ["repo_owner", "repo_name", "full_name"]})
+        except Exception as e:  # noqa: BLE001 - 审计失败不回滚已成功的写
+            log.warning(f"Audit managed_repo_metadata_update failed for {repo_key}: {e}")
+    return updated
 
 
 def get_managed_repo_bot_username(repo_key: str) -> str:
