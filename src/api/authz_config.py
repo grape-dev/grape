@@ -12,7 +12,11 @@ from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
-from src.api import authz_bff
+from src.api import authz_pep
+if authz_pep.local_mode():
+    from src.api import authz_local as authz_bff
+else:
+    from src.api import authz_bff
 from src.api.authz_pep import AuthzUnavailable
 from src.api.authz_pep_guard import guard_scope
 from src.api.deps import get_current_user_or_api_key

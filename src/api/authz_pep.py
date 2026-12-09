@@ -109,6 +109,11 @@ def _get(path: str, params: dict | None = None) -> dict:
         raise AuthzUnavailable(str(exc)) from exc
 
 
+def local_mode() -> bool:
+    """auth 内嵌 mgmt：判定走进程内函数，不走 HTTP。"""
+    return os.environ.get("GRAPE_AUTHZ_LOCAL", "0").strip().lower() in ("1", "true", "yes")
+
+
 def check(*, subject: str, capability: str, scope: str,
           actor: str | None = None, credential: dict | None = None,
           task_id: str | None = None) -> dict:
@@ -118,14 +123,40 @@ def check(*, subject: str, capability: str, scope: str,
         "actor": actor, "credential": credential or {"kind": "jwt", "tier": "write"},
         "task_id": task_id,
     }
+    if local_mode():
+        from src.domains.authz import facade
+
+        return facade.check(payload)
     return _post("/v1/check", payload)
+
+
+def enforce_modules() -> set[str]:
+    raw = os.environ.get("GRAPE_AUTHZ_ENFORCE_MODULES", "")
+    return {m.strip() for m in raw.split(",") if m.strip()}
+
+
+def module_of(capability: str) -> str:
+    parts = capability.split(".")
+    return ".".join(parts[:2]) if len(parts) >= 2 else capability
+
+
+def mode_for(capability: str) -> str:
+    """全局模式 + 模块级 enforce：off/enforce 直接生效；shadow 下命中模块列表才拦。"""
+    base = mode()
+    if base in ("off", "enforce"):
+        return base
+    mod = module_of(capability)
+    for m in enforce_modules():
+        if mod == m or mod.startswith(m + "."):
+            return "enforce"
+    return "shadow"
 
 
 def authorize(*, subject: str, capability: str, scope: str,
               actor: str | None = None, credential: dict | None = None,
               task_id: str | None = None) -> tuple[bool, dict]:
     """按模式执行：off 放行不调用；shadow 记录但放行；enforce 按结论。"""
-    m = mode()
+    m = mode_for(capability)
     if m == "off":
         return True, {"mode": "off", "reason": "AUTHZ_OFF"}
 

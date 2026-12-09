@@ -1,4 +1,4 @@
-"""admin 只读权限总览：谁（human/agent/service）在哪个 scope 拿了哪个包。
+﻿"""admin 只读权限总览：谁（human/agent/service）在哪个 scope 拿了哪个包。
 
 边界：
 - 只读；鉴权用 admin JWT，判定点用 platform scope（platform.audit.read）；
@@ -11,7 +11,11 @@ from __future__ import annotations
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import JSONResponse
 
-from src.api import authz_bff
+from src.api import authz_pep
+if authz_pep.local_mode():
+    from src.api import authz_local as authz_bff
+else:
+    from src.api import authz_bff
 from src.api.authz_pep import AuthzUnavailable
 from src.api.deps import require_admin
 
