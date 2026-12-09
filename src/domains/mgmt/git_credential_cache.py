@@ -41,18 +41,14 @@ FAILURE_TTL_ENV = "GIT_CREDENTIAL_FAILURE_TTL_S"
 # · TTL=300s：与 repo_bot_status 的探活缓存 TTL（GRAPE_BOT_TOKEN_PROBE_TTL 默认
 #   300s）同量级——同一仓库的凭据在探活窗口内复用，平台侧轮换传播到本缓存的延迟
 #   容忍 ≤300s。单位秒；0 = 关闭缓存与 single-flight（逐请求解析）。
-# · FAILURE_TTL=5s：秒级窗口，覆盖等待上界 3s 加解析收尾，使解析失败期间每条
-#   `grape git` 不再各打一次平台，上游恢复后 ≤5s 自愈。
-#   TODO(B2 数值五源)：5.0 为安全占位上限，非实测最终值；
+# · FAILURE_TTL：None = 失败不进入缓存。
 #   <undecided: 需要解析失败到自愈的实测时延，用于收敛失败窗口>。单位秒；0 = 失败不缓存。
-# · MAX=256：内存护栏，条目存的是凭据串（单条约 1KB），256 条即约 256KB 上界，
-#   单进程同时活跃的「仓库 × 身份」组合远低于此，LRU 淘汰在正常负载下不触发。
-#   TODO(B2 数值五源)：256 为安全占位上限，非实测最终值；
+# · MAX：None = 不设硬上限（不做容量裁剪）。
 #   <undecided: 需要生产单进程活跃「仓库 × 身份」组合数与单条内存上限测量>。单位条。
 TTL_DEFAULT_S = 300.0
-MAX_ENTRIES_DEFAULT = 256
+MAX_ENTRIES_DEFAULT = None  # <undecided: 需要生产单进程活跃「仓库 × 身份」组合数与单条内存上限测量；None = 不设硬上限>
 RESOLVE_TIMEOUT_DEFAULT_S = 3.0
-FAILURE_TTL_DEFAULT_S = 5.0
+FAILURE_TTL_DEFAULT_S = None  # <undecided: 需要解析失败到自愈的实测时延；None = 失败不进入缓存>
 
 TIMEOUT_ERROR_CODE = "CREDENTIAL_RESOLVE_TIMEOUT"
 
@@ -69,6 +65,15 @@ _failures: dict[str, list] = {}  # key -> [error, expires_at]
 _inflight: dict[str, "_Flight"] = {}
 _epoch = 0
 _bad_env_warned: set[tuple[str, str]] = set()
+_undecided_warned: set[str] = set()
+
+
+def _warn_undecided(name: str, message: str) -> None:
+    """未决默认值生效时告警一次，避免每次裁剪/失败都刷屏。"""
+    if name in _undecided_warned:
+        return
+    _undecided_warned.add(name)
+    log.warning(f"git_credential_cache: {message}")
 
 
 class _Flight:
@@ -82,7 +87,7 @@ class _Flight:
         self.error: Exception | None = None
 
 
-def _env_float(name: str, default: float) -> float:
+def _env_float(name: str, default: float | None) -> float | None:
     """逐次读 env（测试可逐用例 monkeypatch）；坏值回退默认并按 (name, raw) 告警一次。"""
     raw = (os.environ.get(name) or "").strip()
     if not raw:
@@ -96,7 +101,7 @@ def _env_float(name: str, default: float) -> float:
         return default
 
 
-def _env_max_entries() -> int:
+def _env_max_entries() -> int | None:
     raw = (os.environ.get(MAX_ENTRIES_ENV) or "").strip()
     if not raw:
         return MAX_ENTRIES_DEFAULT
@@ -274,9 +279,14 @@ def _finish_failure(key: str, flight: "_Flight", claim_epoch: int,
                     exc: Exception, t0: float, ctx: dict) -> None:
     now = time.monotonic()
     failure_ttl = _env_float(FAILURE_TTL_ENV, FAILURE_TTL_DEFAULT_S)
+    if failure_ttl is None:
+        _warn_undecided(
+            "failure_ttl",
+            "failure TTL undecided, failure results are not cached (set "
+            f"{FAILURE_TTL_ENV} to enable a failure window)")
     with _lock:
         if _epoch == claim_epoch:
-            if failure_ttl > 0:
+            if failure_ttl is not None and failure_ttl > 0:
                 _failures[key] = [exc, now + failure_ttl]
                 _bound_failures_locked()
             if _inflight.get(key) is flight:
@@ -293,12 +303,24 @@ def _finish_failure(key: str, flight: "_Flight", claim_epoch: int,
 
 def _bound_entries_locked() -> None:
     limit = _env_max_entries()
+    if limit is None:
+        _warn_undecided(
+            "max_entries",
+            "max entries undecided, no hard cap is applied (set "
+            f"{MAX_ENTRIES_ENV} to enable capacity trimming)")
+        return
     while len(_entries) > limit:
         _entries.popitem(last=False)
 
 
 def _bound_failures_locked() -> None:
     limit = _env_max_entries()
+    if limit is None:
+        _warn_undecided(
+            "max_entries",
+            "max entries undecided, no hard cap is applied (set "
+            f"{MAX_ENTRIES_ENV} to enable capacity trimming)")
+        return
     while len(_failures) > limit:
         _failures.pop(next(iter(_failures)))
 
