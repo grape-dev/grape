@@ -115,7 +115,7 @@ try:  # pragma: no cover - 主控环境必有 prometheus_client，降级分支�
     _commit_binding_total = _obs_counter(
         _COMMIT_BINDING_ANCHOR,
         "grape_runtime_commit_binding_total",
-        "task commit binding write outcomes (issue #6158): bound/applied/conflict",
+        "task commit binding outcomes (issue #6158): bound/applied/conflict/read_error",
         ["outcome"])
 except Exception as _e:  # noqa: BLE001
     _commit_binding_total = None
@@ -210,6 +210,7 @@ def read_commit_binding(task_id: str) -> dict | None:
         return _row_to_binding(row, cols)
     except Exception as e:  # noqa: BLE001 - 转成可区分异常，调用方据此 fail-loud
         log.warning(f"commit_binding: read failed task={task_id}: {e}")
+        metrics_commit_binding_inc("read_error")
         raise CommitBindingReadError(task_id, str(e)) from e
 
 

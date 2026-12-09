@@ -124,6 +124,18 @@ def write_task_commit_binding(
             expected_old_sha=(body.expected_old_sha or "").strip(),
         )
     except CommitBindingConflict as e:
+        # 冲突被拒的写同样要留痕（谁在什么基准上试图覆盖哪个 sha），否则并发
+        # 丢失更新拦截无法追责。审计失败仅告警，不改变 409 语义。
+        try:
+            from src.domains.mgmt.public import log_audit
+            log_audit("task_commit_binding_conflict",
+                      detail={"task_id": str(task_id),
+                              "repo_key": str(repo_key),
+                              "expected_old_sha": str(e.expected_old_sha)[:40],
+                              "current_task_sha": str(e.current_task_sha)[:40],
+                              "reason": str(e.reason)})
+        except Exception as _au:  # noqa: BLE001 - 审计失败不阻断冲突响应
+            log.warning(f"task {task_id} commit binding conflict audit failed: {_au}")
         raise HTTPException(status_code=409, detail={
             "code": 409,
             "error_code": CONFLICT_CODE,

@@ -654,8 +654,14 @@ def test_direct_claim_entry_writes_binding(monkeypatch):
 
 def test_commit_binding_post_emits_audit(monkeypatch):
     """S3 探针：POST 写入成功必须落 ``task_commit_binding_set`` 审计
-    （detail 含 task_id/repo_key/task_sha）；审计失败不阻断写入本体。"""
+    （detail 含 task_id/repo_key/task_sha）；CAS 冲突被拒落
+    ``task_commit_binding_conflict``；审计失败不阻断写入本体。"""
     import src.domains.mgmt.public as mgmt_public
+    from src.domains.mgmt.auth.audit import EVENT_TYPES
+
+    # 事件类型必须在白名单内，否则真实 log_audit 只告警不落库（空审计链）。
+    assert "task_commit_binding_set" in EVENT_TYPES
+    assert "task_commit_binding_conflict" in EVENT_TYPES
 
     calls = []
 
@@ -676,6 +682,18 @@ def test_commit_binding_post_emits_audit(monkeypatch):
     assert hits[0]["task_id"] == task_id
     assert hits[0]["repo_key"] == _REPO
     assert hits[0]["task_sha"] == "b" * 40
+
+    # CAS 冲突被拒也必须留痕（并发覆盖拦截可归因）。
+    calls.clear()
+    conflict = client.post(
+        "/api/tasks/commit-binding", headers=_headers(_session_tk(task_id)),
+        json={"workspace_id": ws, "task_sha": "z" * 40, "head_ref": "feat/issue-5",
+              "base_ref": "weekly-mys", "expected_old_sha": ""})
+    assert conflict.status_code == 409, conflict.text
+    chits = [d for ev, d in calls if ev == "task_commit_binding_conflict"]
+    assert len(chits) == 1, calls
+    assert chits[0]["task_id"] == task_id
+    assert chits[0]["current_task_sha"] == "b" * 40
 
     # 审计失败仅告警，不阻断绑定写（HTTP 仍 200、绑定仍落库）。
     calls.clear()
@@ -727,4 +745,20 @@ def test_commit_binding_metrics_outcomes(monkeypatch):
     except CommitBindingConflict:
         pass
     assert outcomes[-1] == "conflict", outcomes
-    assert set(outcomes) == {"applied", "bound", "conflict"}
+    # 4) 读失败 → read_error 计数（读回失败不再只落在日志里）。
+    class _DownCursor:
+        def __enter__(self):
+            raise RuntimeError("db down")
+
+        def __exit__(self, *a):
+            return False
+
+    monkeypatch.setattr(cb_mod.db_registry, "cursor_for",
+                        lambda *a, **k: _DownCursor())
+    try:
+        cb_mod.read_commit_binding(task_id)
+        raise AssertionError("expected CommitBindingReadError")
+    except CommitBindingReadError:
+        pass
+    assert outcomes[-1] == "read_error", outcomes
+    assert set(outcomes) == {"applied", "bound", "conflict", "read_error"}
