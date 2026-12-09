@@ -1,7 +1,7 @@
 {
   "contract_version": "2.3.1b1",
-  "endpoint_count": 439,
-  "min_endpoint_count": 395,
+  "endpoint_count": 442,
+  "min_endpoint_count": 397,
   "groups": [
     "a2a",
     "agents",
@@ -9,6 +9,7 @@
     "categories",
     "chat",
     "dashboard",
+    "devbox",
     "devstage",
     "engines",
     "events",
@@ -41,6 +42,6 @@
     "track",
     "version"
   ],
-  "change_reason": "MR 3424 round-3 close: refresh footer from dangling 2282e02ae8/683f28ec49 to current head chain (no endpoint change, 439 paths stable)",
-  "source_commit": "a4ee842115"
+  "change_reason": "rebase onto dev 31041b88a8: footer stamps the feat commit (self-referential single-commit chain)",
+  "source_commit": "1cf9fd1414"
 }

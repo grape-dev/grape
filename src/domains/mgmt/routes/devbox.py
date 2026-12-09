@@ -160,7 +160,8 @@ def _existing_auto_credential_info(owner_name: str):
         for cid, raw in (c.fetchall() or []):
             try:
                 extra = json.loads(raw) if raw else {}
-            except Exception:
+            except Exception as _e:  # noqa: BLE001 - 损坏档案降级为无 relay 凭据，留线索
+                log.debug(f"devbox provider extra_config unparsable (credential={cid}): {_e}")
                 extra = {}
             if isinstance(extra, dict) and (extra.get("relay_key_id") or "").strip():
                 return cid, str(extra.get("relay_key_name") or "")
@@ -423,7 +424,8 @@ def revoke_relay_key_for_credential(credential_id, owner_name: str = "") -> dict
         return None
     try:
         extra = json.loads(row[0]) if row[0] else {}
-    except Exception:
+    except Exception as _e:  # noqa: BLE001 - 损坏档案视作手动凭据不回收，留线索
+        log.debug(f"devbox credential extra_config unparsable: {_e}")
         return None
     key_id = (extra.get("relay_key_id") or "").strip()
     if not key_id:
