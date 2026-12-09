@@ -4055,7 +4055,21 @@ def _default_base_branch(base: str, token: str = "", repo_key: str = "",
 # Issue #6189 QA 复审：加 TTL + 交付入口显式 clear，避免长驻 worker 跨交付沿用
 # 旧状态（远端被清空后仍判 present）与无界增长。
 _BASELINE_PUSH_PROBE_CACHE: dict = {}
-_BASELINE_PUSH_PROBE_TTL = 300.0
+# TTL 五源化（#6189）：env GRAPE_BASELINE_PUSH_PROBE_TTL，见 _baseline_probe_ttl_seconds
+def _baseline_probe_ttl_seconds() -> float:
+    """基线补推幂等缓存 TTL（秒）：GRAPE_BASELINE_PUSH_PROBE_TTL，缺省/非法/非正 → 300。
+
+    300 为经验值（#6189 交付基线补推族）。
+    <undecided: 需要交付间远端清空/重置事件的时间间隔分布（p50/p99）实测来收敛 TTL>。
+    """
+    raw = os.environ.get("GRAPE_BASELINE_PUSH_PROBE_TTL", "")
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return 300.0
+    if val <= 0:
+        return 300.0
+    return val
 
 
 def clear_baseline_push_cache() -> None:
@@ -4068,7 +4082,7 @@ def _baseline_probe_cache_get(cache_key):
     if not entry:
         return None
     ts, state = entry
-    if (time.monotonic() - ts) > _BASELINE_PUSH_PROBE_TTL:
+    if (time.monotonic() - ts) > _baseline_probe_ttl_seconds():
         _BASELINE_PUSH_PROBE_CACHE.pop(cache_key, None)
         return None
     return state
