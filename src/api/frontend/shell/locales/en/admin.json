@@ -13,7 +13,8 @@
     "vcs_platforms": "Code Hosting Platforms",
     "channels": "OAuth Channels",
     "platforms": "Code Hosting Platforms",
-    "gcred": "Global device credentials"
+    "gcred": "Global device credentials",
+    "install_hosts": "Install Hosts"
   },
   "login": {
     "subtitle": "System Admin · Config Center",
@@ -72,6 +73,7 @@
     "runtime_params_desc": "Timeout & DevSpace specs",
     "runtime_timeout_hint": "Task timeout (seconds, default 3600); engine global timeout/watchdog/stuck alert/orphan recovery derive from it. env RUNTIME_TASK_TIMEOUT overrides",
     "devstage_hint": "AI DevSpace default spec (3c6g/ARM); leave blank to keep current value. env GRAPE_DEVSTAGE_* overrides",
+    "devbox_relay_hint": "Relay endpoint for DevBox auto-provision; when set, users see a 4th add-device card (AK/SK mints the API key); empty disables it",
     "effective_value": "effective {{v}} (env override)",
     "runtime_effective": "Effective value",
     "webhook_url_hint": "Public base URL (no platform path): the callback path is appended from the platform card as /webhook/&lt;platform&gt;; any /webhook/xxx here is ignored",
@@ -657,5 +659,37 @@
     "revoke_confirm": "Revoke global credential \"{{name}}\"? The token stops working immediately (destructive, name is released, bound engines are cleaned) and cannot be undone.",
     "revoke_ok": "Revoked: {{name}}",
     "list_empty": "No global credentials yet"
+  },
+  "ih": {
+    "title": "Install Hosts",
+    "tip": "Install hosts are Linux machines that auto-install Workers for users: after a user creates a Worker credential under \"Add Device\", the platform dispatches the install to a pool host -- no manual install on the user side. The worker process is installed onto the install host and then registers with that credential, appearing in the user's Worker device list.",
+    "name_ph": "Host name (e.g. ecs-pool-1)",
+    "max_title": "Max worker installs this machine can take (default 1 = serial installs, upper bound 2147483647); each finished install occupies a slot, failures release theirs",
+    "add": "Add host",
+    "add_ok": "Install host created",
+    "cmd_lbl": "One-time bootstrap command",
+    "copy": "Copy command",
+    "copied": "Command copied to clipboard",
+    "copy_fail": "Copy failed, please copy manually",
+    "once": "Contains a one-time token, shown only once; run it as root on this install host (a Linux machine) to join the pool. It shows online in ~30 seconds.",
+    "list_title": "Install hosts",
+    "list_empty": "No install hosts yet — after adding one, users get the one-click install card.",
+    "col_name": "Name",
+    "col_online": "Online",
+    "col_usage": "Usage/Capacity",
+    "col_last_seen": "Last heartbeat",
+    "col_last_error": "Last error",
+    "col_enabled": "Status",
+    "online": "online",
+    "offline": "offline",
+    "enabled": "Enabled",
+    "disabled": "Disabled",
+    "enabled_ok": "Install host {name} enabled",
+    "disabled_ok": "Install host {name} disabled",
+    "revoke": "Revoke",
+    "revoke_confirm": "Revoke install host \"{name}\"? Its machine credential is revoked, the pull worker exits within ~60s, and no new tasks are dispatched to it.",
+    "revoke_ok": "Install host {name} revoked",
+    "sched_hint": "Scheduling: tasks go to the online host with the most free capacity; ties prefer the host that has installed least recently (staggered cold starts). When the whole pool is full, users are told to ask an admin to expand capacity.",
+    "max_lbl": "Install quota"
   }
 }

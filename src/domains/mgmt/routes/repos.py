@@ -4255,7 +4255,9 @@ def set_repo_bot_token(body: BotTokenBody, user: dict = Depends(require_no_sessi
         _invite_token = ""
         from src.domains.mgmt.user.db import get_host_user_id
         _host_uid = get_host_user_id(repo_key)
-        if _host_uid > 0:
+        # D105 后 id 域为 uuid 字符串：get_host_user_id 返回 str|0（哨兵），
+        # 用统一口径判定（docstring 约定），不能拿 uuid 与 0 比大小
+        if str(_host_uid or "") not in ("", "0"):
             # 路径 B: 用 host 用户 token 邀请
             try:
                 from src.domains.mgmt.auth.grape_account_db import get_grape_account_by_id

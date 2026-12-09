@@ -130,14 +130,35 @@ fi
 # ===== whoami：凭据自述（服务端是唯一事实源）=====
 # [同机多 cloud_worker spec §4.1] 用 token 调 whoami 拿 cred_type/platform/
 # credential_id/credential_uid——安装形态、实例命名全部由服务端派生，不可能传错。
+# HTTP status is captured separately (2026-12-07): `curl -f` collapsed every failure
+# into "invalid or revoked", so an unreachable controller address (or an address ban)
+# sent operators to the WebUI to re-issue a perfectly good credential. Reported case:
+# the install task's --server was the public EIP, unreachable from the install machine,
+# and the log said "Credential invalid or revoked".
 _whoami_json=""
+_whoami_code=""
+_whoami_retry=""
 if command -v curl >/dev/null 2>&1; then
-  _whoami_json="$(curl -fsSL --connect-timeout 15 --max-time 30 \
-    -H "Authorization: Bearer $TOKEN" \
+  _whoami_body="$(mktemp 2>/dev/null || echo "/tmp/grape-worker-whoami-$$")"
+  _whoami_code="$(curl -sS --connect-timeout 15 --max-time 30 -o "$_whoami_body" \
+    -w '%{http_code}' -H "Authorization: Bearer $TOKEN" \
     "$SERVER/api/runtime/whoami" 2>/dev/null || true)"
+  _whoami_json="$(cat "$_whoami_body" 2>/dev/null || true)"
+  rm -f "$_whoami_body"
+  _whoami_retry="$(printf '%s' "$_whoami_json" \
+    | sed -n 's/.*"retry_after"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' | head -1)"
 fi
 if [ -z "$_whoami_json" ] || ! printf '%s' "$_whoami_json" | grep -q '"credential_id"'; then
-  fail "Credential invalid or revoked (whoami unreachable/401) -- regenerate the credential on the controller WebUI and retry"
+  case "$_whoami_code" in
+    429)
+      fail "Controller is rate-limiting this host's address (HTTP 429 on $SERVER/api/runtime/whoami, auth-failure budget)${_whoami_retry:+ -- retry after ${_whoami_retry}s}; this is NOT a credential problem -- stop the stale worker/credential on the controller or wait out the ban" ;;
+    401|403)
+      fail "Credential invalid or revoked (HTTP $_whoami_code from $SERVER/api/runtime/whoami) -- regenerate the credential on the controller WebUI and retry" ;;
+    ""|000)
+      fail "whoami unreachable at $SERVER/api/runtime/whoami (no HTTP response) -- this machine cannot reach that controller address; check the --server value handed to the install task, network route and security group, then retry" ;;
+    *)
+      fail "whoami failed with HTTP $_whoami_code on $SERVER/api/runtime/whoami -- body: $(printf '%s' "$_whoami_json" | head -c 200)" ;;
+  esac
 fi
 # 解析（不依赖 jq——sed 提取）
 CRED_TYPE="$(printf '%s' "$_whoami_json" | sed -n 's/.*"cred_type"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')"
@@ -873,7 +894,11 @@ fi
 # Issue #2092：补 pymysql——src/kernel/mysql_compat.py 模块级 import 且随包下发；
 # 任务路径再经 mgmt public 面连主控域库（platform_card/git write context/skill
 # scope resolve），装包 worker 缺它 → 任务流 `stream failed: No module named 'pymysql'`。
-WORKER_DEPS="aiohttp bcrypt click httpx cubesandbox requests cryptography fastapi pyyaml pymysql dbutils"
+# [devbox-sdk 12-03] 与 worker_package.WORKER_DEPS 同步：src 已含 devbox 后端，
+# 缺 SDK 时模板扫描静默跳过（"platform 'devbox' SDK not installed"）→ 引擎
+# 永远注册不上（离线包装了 wheel 但这份 bash 清单漏了它，实测 venv 仍缺——
+# 两份清单须同步改）。wheel 已在离线包 wheels/（py3-none-any 全平台通用）。
+WORKER_DEPS="aiohttp bcrypt click httpx cubesandbox devbox-sdk requests cryptography fastapi pyyaml pymysql dbutils"
 if [ -f "$INSTALL_DIR/pyproject.toml" ]; then
   # pip 镜像：默认清华（国内网络 pypi.org 直连常超时），可用 PIP_INDEX_URL 或 --pip-index 覆盖
   PIP_INDEX="${PIP_INDEX_URL:-https://pypi.tuna.tsinghua.edu.cn/simple}"
@@ -1051,6 +1076,14 @@ CLOUD_WORKER_HEARTBEAT_INTERVAL=15
 CLOUD_WORKER_CREDENTIAL_ID=$CRED_ID
 CLOUD_WORKER_CREDENTIAL_UID=$CRED_UID
 EOF
+  # [devbox 上架 2026-12-02] 沙箱 worker 必须能拿到 CLOUD_WORKER_PROVIDER 平台的
+  # adapter——注册表的 GRAPESANDBOX_DISABLED_PLATFORMS 若被部署环境显式设置（下架
+  # 语义），会挡掉 worker 侧模板扫描/引擎探测链路（每分钟 "no adapter ... skipped"，
+  # 模板恒空）。worker 按 platform 安装，自证该平台可用：显式清空该开关，除非部署者
+  # 特意通过 SANDBOX_KEEP_DISABLED_PLATFORMS=1 保留环境级下架。
+  if [ "${SANDBOX_KEEP_DISABLED_PLATFORMS:-0}" != "1" ]; then
+    printf 'GRAPESANDBOX_DISABLED_PLATFORMS=\n' >> "$ENV_FILE"
+  fi
 else
   cat > "$ENV_FILE" <<EOF
 RUNTIME_TOKEN=$TOKEN

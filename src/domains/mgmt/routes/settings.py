@@ -2387,11 +2387,20 @@ class RuntimeCredBody(BaseModel):
     repo_key: str = ""        # scope=repo 时必填（目标仓库全名，如 owner/repo）
     cred_type: str = "worker" # worker(普通设备)/sandbox(沙箱 worker)——[沙箱迁移] i7 移植
     platform: str = ""        # cred_type=sandbox 时必填（沙箱平台，如 cubesandbox/devbox）
-    # [endpoint 直接入库] 平台连接信息——生成时直接写入 Provider（endpoint/api_key 加密/证书 PEM），
+    # [endpoint 直接入库] 平台连接信息——生成时直接写入 Provider（endpoint/api_key 加密），
     # 一键命令不再携带 --platform-* 参数；worker 上报降级为模板补报，不覆盖这些字段
     platform_endpoint: str = ""
     platform_api_key: str = ""
-    platform_ssl_cert_pem: str = ""
+    # [平台差异字段 DevBox 对接] 平台专属配置随 adapter ui_schema 声明，前端按所选
+    # 平台渲染 schema 字段后以 dict 整体提交（cubesandbox: ssl_cert_content；
+    # devbox: gateway_url/gateway_ip/gateway_skip_tls_verify）。替代原 cube 专属
+    # platform_ssl_cert_pem 单字段通道——旧通道把证书写进 extra_config["ssl_cert"]，
+    # adapter validate_extra_config 不认该键静默丢弃，证书从未真正生效过。
+    platform_extra_config: dict = {}
+    # 沙箱实例并发数上限（grape_t_sandbox_provider_config.max_sandboxes）。生成时
+    # 写 Provider；范围 1~20（与 sandbox-providers 面同口径，越界回落 10）。
+    # 缺省 10；devbox 第四卡与通用沙箱凭据表单共用本通道。
+    max_sandboxes: int = 10
 
 def _normalize_scope(scope: str) -> str:
     s = _SCOPE_ALIAS.get((scope or "").strip().lower())
@@ -2455,6 +2464,7 @@ def create_runtime_credential(body: RuntimeCredBody,
     # [沙箱迁移] 凭据类型校验：sandbox 类型必须指定已注册的沙箱平台（后端注册表校验，不硬编码）
     cred_type = (body.cred_type or "worker").strip().lower()
     platform = (body.platform or "").strip().lower()
+    _sb_extra_validated: dict = {}
     if cred_type not in ("worker", "sandbox"):
         raise HTTPException(status_code=400, detail={"code": 400, "message": f"无效的凭据类型: {cred_type}（仅支持 worker/sandbox）"})
     if cred_type == "sandbox":
@@ -2462,6 +2472,16 @@ def create_runtime_credential(body: RuntimeCredBody,
         _cloud = get_cloud_registry()
         if not platform or platform not in _cloud:
             raise HTTPException(status_code=400, detail={"code": 400, "message": f"沙箱凭据必须指定有效平台（当前支持: {', '.join(sorted(_cloud))}）"})
+        # [平台差异字段 DevBox 对接] 生成前按 adapter ui_schema 校验（required/类型/白名单），
+        # fail-fast 400——不造"有凭据无平台"的孤儿凭据（造出后再回 warning，用户
+        # 拿到 token 也装不了 worker）。必填项随各平台 schema 声明（当前两平台均无必填项）。
+        try:
+            from src.domains.runtime.public import get_adapter as _sb_get_adapter
+            _sb_adapter = _sb_get_adapter(platform)
+            _sb_extra_validated = (_sb_adapter.validate_extra_config(body.platform_extra_config or {})
+                                   if _sb_adapter else {})
+        except ValueError as _ve:
+            raise HTTPException(status_code=400, detail={"code": 400, "message": str(_ve)})
     else:
         platform = ""
     owner = user.get("username") or ""
@@ -2534,6 +2554,14 @@ def create_runtime_credential(body: RuntimeCredBody,
     # [endpoint 直接入库] 沙箱凭据：同时在云沙箱 Provider 侧登记一条（幂等，按
     # runtime_credential_id 一凭据一 Provider）——生成时即写入平台连接信息（i7 移植）
     _sb_warnings: list[str] = []
+    # 沙箱实例并发数上限（RuntimeCredBody.max_sandboxes，devbox 第四卡/通用沙箱
+    # 表单输入）：同 sandbox-providers 面口径钳制 1~20，越界回落 10。
+    try:
+        _sb_max = int(getattr(body, "max_sandboxes", 10) or 10)
+    except (TypeError, ValueError):
+        _sb_max = 10
+    if _sb_max < 1 or _sb_max > 20:
+        _sb_max = 10
     if cred_type == "sandbox":
         try:
             _sb_scope = "system" if scope == "global" else "user"
@@ -2543,7 +2571,7 @@ def create_runtime_credential(body: RuntimeCredBody,
             from src.kernel.crypto import encrypt as _enc_sb
             _sb_endpoint = (body.platform_endpoint or "").strip().rstrip("/")
             _sb_key_enc = _enc_sb(body.platform_api_key.strip()) if (body.platform_api_key or "").strip() else ""
-            _sb_extra = {"ssl_cert": body.platform_ssl_cert_pem} if body.platform_ssl_cert_pem else {}
+            _sb_extra = dict(_sb_extra_validated)
             with db_lock:
                 c = db.cursor()
                 c.execute(
@@ -2564,7 +2592,7 @@ def create_runtime_credential(body: RuntimeCredBody,
                         "enabled, max_sandboxes, updated_by, runtime_credential_id, provider_uid) "
                         "VALUES (?,?,?,?,?,?,?,?,?,?)",
                         (_sb_pid, platform, _sb_endpoint, _sb_key_enc,
-                         json.dumps(_sb_extra, ensure_ascii=False), 1, 10, owner, cred_id,
+                         json.dumps(_sb_extra, ensure_ascii=False), 1, _sb_max, owner, cred_id,
                          _npuid()))
                 db.commit()
             log.info(f"sandbox credential created, provider registered: cred={cred_id} platform={platform} "
@@ -2777,8 +2805,12 @@ def _cleanup_scene_engine_runtime_ids(rid_list: list):
     cleanup_scene_engine_bindings(rid_list)
 
 
-def _sb_revoke_cleanup(cid: int) -> dict:
+def _sb_revoke_cleanup(cid: int, owner_name: str = "") -> dict:
     """[沙箱凭据] 吊销级联：清理该凭据关联的沙箱 Provider（纯 DB，v3 收缩版）。
+
+    [次序修复 12-02] owner_name：吊销主流程 purge 凭据行先于本函数——relay Key
+    回收要反查 owner 的 AK/SK，行删了反查必空，必须由调用方在 purge 前捕获传入
+    （空串=未捕获，回收钩子兜底反查，行存在时可命中）。
 
     [沙箱迁移 i7 漏移植恢复 2026-11-11] —— i7 settings.py:2060 段，此前整段丢失
     （§清单高危点位二次丢失）。2026-10-30 用户裁定（spec §8.1 终版）：不主动 kill
@@ -2794,6 +2826,18 @@ def _sb_revoke_cleanup(cid: int) -> dict:
     """
     result = {"deleted_templates": 0, "provider_deleted": False, "orphan_providers": 0}
     from src.kernel.session_manager import db, db_lock
+    # [CS7-02] relay Key 回收在 devbox 内做外呼（urlopen timeout=30），必须在任何
+    # db_lock 之外执行；持锁跨网络 IO 会阻塞其它吊销/写路径。此调用自读
+    # provider_config.extra_config（无档案返回 None），此刻行尚未删除，语义不变
+    # （自动换发凭据才回收，手填外部 Key 无 relay_key_id 不碰）。
+    # relay 删除失败不阻断本地吊销——结果对象带指引供 UI 弹窗提示手动清理。
+    try:
+        from .devbox import revoke_relay_key_for_credential
+        _relay_cleanup = revoke_relay_key_for_credential(cid, owner_name)
+        if _relay_cleanup is not None:
+            result["relay_key_cleanup"] = _relay_cleanup
+    except Exception as _re:
+        log.warning(f"revoke-cleanup relay key recycle failed (non-blocking): {_re}")
     try:
         with db_lock:
             c = db.cursor()
@@ -2879,6 +2923,9 @@ def _revoke_runtime_credential_impl(cid: int, *, confirm: bool = False, user: di
             _row = _rt.read_one_any("runtime_credential_owner_name", (cid,))
         if not _row:
             raise HTTPException(status_code=404, detail={"code": 404, "message": "凭据不存在"})
+        # [次序修复 12-02] purge 会删掉凭据行：owner 先捕获，供沙箱级联里 relay Key
+        # 回收反查 AK/SK 用（凭据行删除后反查必空）。
+        _row_owner_name = (_row[0] or "") if _row else ""
         # [沙箱迁移 i7] cred_type 归运行域：具名查询取凭据形态（沙箱 409 门禁/吊销文案用）
         _cred_type = "worker"
         try:
@@ -2970,26 +3017,28 @@ def _revoke_runtime_credential_impl(cid: int, *, confirm: bool = False, user: di
             log.info(f"revoke {cid} via lib: engines={_purged.get('engines')} "
                      f"sessions={_purged.get('sessions')} chat_sessions={_purged.get('chat_sessions')} "
                      f"caps={_purged.get('caps')}")
-            # [内部缺陷编号脱敏·revoke级联] lib 分支提前 return 跳过 _sb_revoke_cleanup：分库拓扑下
-            # provider/templates/binding 行残留、台账不置 orphaned（多凭据现场复现）。
-            # 沙箱级联是吊销契约（docstring/spec §8.1 v3）的一部分，与走哪条 purge 分支
-            # 无关——两分支统一收尾后再 return。
-            _sb_cleanup = _sb_revoke_cleanup(cid)
-            log.info(f"revoke {cid} sandbox cleanup: {_sb_cleanup}")
-            return {"message": f"凭据 {cid} 已吊销并删除", **({"cred_type": _sb_cleanup["cred_type"]} if _sb_cleanup.get("cred_type") else {})}
-        # 运行域半区（会话摘绑 + 能力 + 引擎行 + 凭据行）是 owner 域的组合原语，一次事务：
-        # 单库拓扑回落进程库，三库拓扑走 owner 连接，与 lib 分支同一实现。
-        _purged = _rt.purge_runtime_credential(str(cid))
-        _purged_rids = [int(x) for x in (_purged.get("rids") or [])]
-        if _purged_rids:
-            # mgmt 半区：清理场景 nodes_json 里对被删 runtime 的悬空引用（Issue #250）
-            _cleanup_scene_engine_runtime_ids(_purged_rids)
-        log.info(f"revoke {cid}: engines={_purged.get('engines')} "
-                 f"sessions={_purged.get('sessions')} chat_sessions={_purged.get('chat_sessions')} "
-                 f"caps={_purged.get('caps')}")
-    # 沙箱链级联（纯 DB：模板/绑定/Provider 删除 + 沙箱记录置 orphaned + 孤儿兜底）
-    _sb_cleanup = _sb_revoke_cleanup(cid)
-    return {"message": f"凭据 {cid} 已吊销并删除", **({"cred_type": _sb_cleanup["cred_type"]} if _sb_cleanup.get("cred_type") else {})}
+            # [内部缺陷编号脱敏·revoke级联] 沙箱级联是吊销契约（docstring/spec §8.1 v3）的一部分，
+            # 与走哪条 purge 分支无关——统一在临界区外收尾（见下），避免 relay Key 回收的
+            # 外呼网络 IO 持 db_lock。
+        else:
+            # 运行域半区（会话摘绑 + 能力 + 引擎行 + 凭据行）是 owner 域的组合原语，一次事务：
+            # 单库拓扑回落进程库，三库拓扑走 owner 连接，与 lib 分支同一实现。
+            _purged = _rt.purge_runtime_credential(str(cid))
+            _purged_rids = [int(x) for x in (_purged.get("rids") or [])]
+            if _purged_rids:
+                # mgmt 半区：清理场景 nodes_json 里对被删 runtime 的悬空引用（Issue #250）
+                _cleanup_scene_engine_runtime_ids(_purged_rids)
+            log.info(f"revoke {cid}: engines={_purged.get('engines')} "
+                     f"sessions={_purged.get('sessions')} chat_sessions={_purged.get('chat_sessions')} "
+                     f"caps={_purged.get('caps')}")
+    # 沙箱链级联（模板/绑定/Provider 删除 + 沙箱记录置 orphaned + 孤儿兜底）连同 relay Key
+    # 回收（devbox urlopen 外呼）——必须在 db_lock 之外执行，否则吊销链持锁跨网络 IO。
+    # prov/templates/binding 删除与台账 orphaned 仍是本地 DB；relay 回收读 extra_config
+    # 在删除之前（行仍在）。
+    _sb_cleanup = _sb_revoke_cleanup(cid, _row_owner_name)
+    log.info(f"revoke {cid} sandbox cleanup: {_sb_cleanup}")
+    # [DevBox 第四卡] relay Key 回收结果透传（status=failed 时 UI 弹窗指引手动清理）
+    return {"message": f"凭据 {cid} 已吊销并删除", **({"cred_type": _sb_cleanup["cred_type"]} if _sb_cleanup.get("cred_type") else {}), **({"relay_key_cleanup": _sb_cleanup["relay_key_cleanup"]} if _sb_cleanup.get("relay_key_cleanup") else {})}
 
 class ExecModeBody(BaseModel):
     mode: str

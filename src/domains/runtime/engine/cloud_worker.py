@@ -30,6 +30,16 @@ import hashlib
 
 log = logging.getLogger("cloud_worker")
 
+
+def _env_int(name: str, default: int) -> int:
+    """Parse an env integer safely: a dirty value (`auto`, empty) must not crash
+    task building (there is no candidate fallback path out of that)."""
+    try:
+        return int(os.environ.get(name, str(default)) or default)
+    except (TypeError, ValueError):
+        return default
+
+
 # P1-4 修复：fire-and-forget task 引用集，防 GC 回收
 _pending_state_reports: set = set()
 
@@ -377,6 +387,184 @@ def _whoami_json_path() -> str:
 def _probe_state_json_path() -> str:
     """探测负缓存文件（与 whoami.json 同目录，实例隔离）。"""
     return os.path.join(_cred_state_dir(), "probe-state.json")
+
+
+def _sandbox_server_cache_path() -> str:
+    """沙箱回连地址学习缓存（每 worker 实例一份：可达性是本机事实，不跨机共享）。"""
+    return os.path.join(_cred_state_dir(), "sandbox-server.json")
+
+
+def _read_sandbox_server_cache() -> dict:
+    try:
+        import json as _json
+        with open(_sandbox_server_cache_path(), "r") as f:
+            _d = _json.load(f)
+        return _d if isinstance(_d, dict) else {}
+    except Exception:  # noqa: BLE001 - 无缓存/损坏: 空
+        return {}
+
+
+def _write_sandbox_server_cache(provider_id: "int | str", url: str) -> None:
+    """记住本 provider 这次探针通过的地址（下次首选，省一次重建）。
+
+    键 = provider uid 字符串（grape_t_sandbox_provider_config.id 主键本就是
+    TEXT UUIDv4；coerce_provider_id 收敛后 uuid 形态原样 str，数字形态仅存量
+    历史库触发）——D18 口径：不落库内 id 持久化形态。
+    """
+    if not url:
+        return
+    import json as _json
+    _key = str(provider_id or "")
+    if not _key or _key == "0":
+        return
+    try:
+        _d = _read_sandbox_server_cache()
+        if _d.get(_key) == url:
+            return
+        _d[_key] = url
+        os.makedirs(os.path.dirname(_sandbox_server_cache_path()), exist_ok=True)
+        with open(_sandbox_server_cache_path(), "w") as f:
+            _json.dump(_d, f)
+        os.chmod(_sandbox_server_cache_path(), 0o600)
+    except Exception as _e:  # noqa: BLE001 - 缓存写失败不影响主链
+        log.warning(f"sandbox server cache write failed: {_e}")
+
+
+def _sandbox_server_candidates(provider_id: "int | str", task: "dict | None" = None) -> list:
+    """沙箱回连地址候选（按序，第一个探针通的胜出并缓存）。
+
+    2026-12-07 裁定（A+B）：不能按 provider 名字判网络位置——DevBox 将来也有
+    自部署版（在 VPC 内），SaaS 版在 VPC 外。改为「候选 + 试连 + 记住」：
+
+    1. `CLOUD_WORKER_SANDBOX_SERVER_URL`（显式应急覆盖）
+    2. provider `extra_config.sandbox_server_url`（B：运维为某 provider 显式声明）
+    3. 本机学习缓存（A：该 provider 上次探针通过的地址）
+    4. 服务端下发的 `task["sandbox_server_url"]`（通常是 server_base_url = 公网域名/EIP）
+    5. `CLOUD_WORKER_SERVER_URL` / `RUNTIME_SERVER_URL`（worker 自己的回连地址，常见内网）
+    """
+    cands, seen = [], set()
+
+    def _add(u):
+        v = str(u or "").strip().rstrip("/")
+        if v and v not in seen:
+            seen.add(v)
+            cands.append(v)
+
+    _add(os.environ.get("CLOUD_WORKER_SANDBOX_SERVER_URL"))
+    _pc = _provider_configs.get(provider_id) or _provider_configs.get(str(provider_id)) or {}
+    _extra = (_pc.get("extra_config") or {}) if isinstance(_pc, dict) else {}
+    if isinstance(_extra, dict):
+        _add(_extra.get("sandbox_server_url"))
+    _add(_read_sandbox_server_cache().get(str(provider_id)))
+    if isinstance(task, dict):
+        _add(task.get("sandbox_server_url"))
+    _add(os.environ.get("CLOUD_WORKER_SERVER_URL"))
+    _add(os.environ.get("RUNTIME_SERVER_URL"))
+    return cands
+
+
+def _sandbox_base_is_private(url: str) -> bool:
+    """回环/RFC1918 判定——该地址形态对公有云沙箱（VPC 外）不可达。
+
+    域名/公网 IP 解析失败（ValueError）→ False（不动：公网域名/显式合法值
+    是「显式配置就信」的语义，归一只针对本地/私有网形态）。
+    """
+    import ipaddress as _ipa
+    from urllib.parse import urlsplit as _us
+    try:
+        host = (_us(str(url or "")).hostname or "").lower()
+    except Exception:  # noqa: BLE001 - 脏值不当私有网
+        return False
+    if not host:
+        return False
+    if host == "localhost" or host.startswith("127."):
+        return True
+    try:
+        return _ipa.ip_address(host).is_private
+    except ValueError:
+        return False
+
+
+_SANDBOX_SERVICE_BASE_ENV_KEYS = (
+    "GRAPE_VCS_BASE_URL", "GRAPE_ISSUE_BASE_URL", "GRAPE_A2A_BASE_URL",
+    "GRAPE_SERVER_URL", "RUNTIME_SERVER_URL",
+)
+
+
+def _normalize_service_base_env_to_winner(env: dict, winner: str) -> dict:
+    """[沙箱回连地址归一 2026-12-09 根治刀] 探针胜者回流。
+
+    任务 env 的五把回连基址（三面基址 + GRAPE_SERVER_URL/RUNTIME_SERVER_URL）
+    若为回环/RFC1918（服务端建单视角回环值，或 worker 侧
+    `_apply_local_worker_base_override` / CLOUD_WORKER_SERVER_URL 的内网改写值
+    ——对 worker 自己正确，对公有云沙箱不可达），归一为探针胜出的 `_winner`
+    （沙箱内实测可达）。公网域名/显式合法值不动（显式配置就信，不猜）。
+    命中即写 `GRAPE_BASE_URL_SOURCES` 溯源（sandbox_winner_normalized），
+    留审计链。
+
+    GRAPE_SERVER_URL 是 CLI 在沙箱内的主基址（grape doctor 的 source 项）：
+    该键漏归一时三面基址通了而 CLI 每次调用仍打内网地址（event #275 实测
+    40s 整段超时、STALL 重派循环），故必须同刀收口。
+    """
+    if not winner:
+        return env
+    _normalized = {}
+    for _key in _SANDBOX_SERVICE_BASE_ENV_KEYS:
+        _val = (env.get(_key) or "").strip()
+        if _val and _sandbox_base_is_private(_val):
+            env[_key] = winner
+            _normalized[_key] = _val
+    if _normalized:
+        try:
+            import json as _json_src
+            _sources = _json_src.loads(env.get("GRAPE_BASE_URL_SOURCES") or "{}")
+            for _k, _old in _normalized.items():
+                _sources[_k] = f"sandbox_winner_normalized(from {_old})"
+            env["GRAPE_BASE_URL_SOURCES"] = _json_src.dumps(
+                _sources, ensure_ascii=False, sort_keys=True)
+        except Exception:  # noqa: BLE001 - 溯源失败不阻断归一
+            pass
+        log.info("cloud_worker: sandbox winner normalized service base env "
+                 f"{sorted(_normalized)} -> {winner}")
+    return env
+
+
+async def _probe_sandbox_egress(sandbox, srv_env: dict) -> "tuple[bool, str, str]":
+    """沙箱内 GET <base>/api/health：返回 (ok, detail, probe_url)。
+
+    只证明「从沙箱里能到该地址的 grape API」，不证明别的东西——这正是要判的。
+    """
+    import re as _re_probe
+    base = ((srv_env or {}).get("GRAPE_SERVER_URL") or "").rstrip("/")
+    probe_url = base + "/api/health" if base else ""
+    run_cmd = getattr(sandbox, "run_command", None)
+    if not probe_url or not callable(run_cmd):
+        return False, "sandbox run_command unavailable", probe_url
+    # 2026-12-07（用户裁定）：3s/8s 太短——沙箱冷启动后首个 TCP/TLS 往往要几秒，
+    # 地址其实通也被判死、白搭一次建箱。2026-12-07 二次裁定 20s→60s（跨境链路/
+    # 冷启动最坏情形）。默认给 60s，可用 env 调。
+    try:
+        _pt = max(3, int(os.environ.get("CLOUD_WORKER_SANDBOX_PROBE_TIMEOUT", "60") or 60))
+    except Exception:  # noqa: BLE001 - 脏值回落默认
+        _pt = 60
+    try:
+        probe = await asyncio.to_thread(
+            lambda: run_cmd(f"curl -s -m {_pt} -o /dev/null -w '%{{http_code}}' {probe_url}",
+                            timeout=_pt + 10))
+        out = ""
+        if hasattr(probe, "wait") and callable(getattr(probe, "wait")):
+            _r = probe.wait()
+            out = getattr(_r, "stdout", "") or ""
+        elif isinstance(probe, tuple) and len(probe) >= 2:
+            out = str(probe[1] or "")
+        else:
+            out = str(probe)
+        m = _re_probe.search(r"(\d{3})", (out or "").strip())
+        if m and m.group(1).startswith(("2", "3")):
+            return True, f"HTTP {m.group(1)}", probe_url
+        return False, f"grape API 不可达: HTTP {m.group(1) if m else 'refused/timeout'} ({probe_url})", probe_url
+    except Exception as _pe:  # noqa: BLE001 - 探针自身失败也算不可达
+        return False, str(_pe), probe_url
 
 
 # 探测缓存 TTL（依据 issue-4453 spec §5 关键设计值表：PROBE_CACHE_TTL 默认 86400s）。
@@ -1099,10 +1287,16 @@ async def _cloud_execute_task(client, task, engine_name: str = ""):
     # 2026-11-22：worker 自身配置优先——它才是"我确实能连到主控"的实证。
     # 任务行的 server_url 是建单进程视角算出来的（可能是公网/回环），远端 worker
     # 未必可达（实测 .213 到公网 IP 000 不可达 → grape CLI 全 301）。
+    # [双地址拆分 12-03] worker 与云沙箱对主控的可达地址可能不同：worker 在主控
+    # 同机（走内网/EIP 无 hairpin 实测 000）而沙箱在华为云（只能走公网 EIP）——
+    # 单一 CLOUD_WORKER_SERVER_URL 顾一头断另一头（devbox-real efa7f235 全链
+    # 超时假在线的根因）。CLOUD_WORKER_SANDBOX_SERVER_URL 专管"注入沙箱的回连
+    # 地址"，优先级最高；缺省回落原行为零影响。
     _cw_server = (os.environ.get("CLOUD_WORKER_SERVER_URL", "")
                   or os.environ.get("RUNTIME_SERVER_URL", ""))
+    _cw_sandbox_server = os.environ.get("CLOUD_WORKER_SANDBOX_SERVER_URL", "")
     _task_server = task.get("server_url") or ""
-    _effective = _cw_server or _task_server
+    _effective = _cw_sandbox_server or _cw_server or _task_server
     if _effective and _task_server and _effective != _task_server:
         log.info(f"cloud_worker: 回连基址以 worker 配置为准 {_task_server} -> {_effective}")
     if _effective:
@@ -1266,11 +1460,11 @@ async def _cloud_execute_task(client, task, engine_name: str = ""):
         # prepare + __enter__ 是同步链路（含 health check / SDK create / _init_sandbox），
         # 在独立线程执行避免阻塞事件循环（health check 可能阻塞 3s，_init_sandbox 含 pip install 等）
         import asyncio as _aio
-        def _sync_prepare():
+        def _sync_prepare(_env_override=None):
             _sb = sandbox_manager.prepare(
                 exec_backend=engine_name, cwd="", ctx=_ctx,
                 state_reporter=_http_state_reporter, llm_env=_llm_env,
-                server_env=_server_env,
+                server_env=(_env_override or _server_env),
             )
             # 内聚：从 ctx 设置 repo 信息（__enter__ → _init_sandbox 第 7 步用）
             # 不能在 __enter__ 前调 configure_repo（self._sandbox 还没创建）
@@ -1291,68 +1485,67 @@ async def _cloud_execute_task(client, task, engine_name: str = ""):
                 log.warning(f"{_engine_tag}repo info NOT set: hasattr_repo_url={hasattr(_sb, '_repo_url')} ctx_repo_url={_ctx.repo_url[:50] if _ctx.repo_url else '(empty)'}")
             _sb.__enter__()
             return _sb
-        _sandbox = await _aio.to_thread(_sync_prepare)
-        await _log("sandbox_created", f"sandbox_id={getattr(_sandbox, 'sandbox_id', '') or ''}")
-
-        # [egress 可达性断言 2026-11-16] 建箱后立即验证 grape API 在沙箱内可达。
-        # 三种断链形态统一显式失败（此前 event 4 半天排障的教训）：内网 IP 未放行
-        # （allow_out 生成失败/漂移）、公网域名不在平台 SNI 白名单、server URL 配置漂移。
-        # 断言失败 → kill 沙箱 + 任务 fail（带 egress 诊断文案），不静默死在执行中段。
-        if _server_env:
-            _run_cmd = getattr(_sandbox, "run_command", None)
-            if callable(_run_cmd):
-                _probe_url = (_server_env.get("GRAPE_SERVER_URL") or "").rstrip("/") + "/api/health"
+        # [候选与探针 A+B 2026-12-07] 沙箱回连地址因部署形态而异：SaaS DevBox 只能到
+        # 公网、自部署 DevBox/cubesandbox 在内网、worker 自己往往到不了自己的 EIP。
+        # 候选按序建箱+试连，第一个 2xx 的胜出并缓存；失败换下一个（默认最多 2 次）。
+        #: 五源⑤ <undecided: 需要「建箱成本 × 候选命中率」实测（候选数/命中分布）>，
+        #: 现回落 2 = 常见双候选（内网/公网）各试一次，env 可覆盖，实测定值后回填。
+        _srv_cands = _sandbox_server_candidates(_ctx.provider_id, task)
+        _try_limit = max(1, min(len(_srv_cands) or 1,
+                                _env_int("CLOUD_WORKER_SANDBOX_SERVER_TRY", 2)))
+        _winner = ""
+        _probe_msg = ""
+        _probe_url = ""
+        for _ci, _cand in enumerate((_srv_cands or [""])[:_try_limit]):
+            _env_try = {"GRAPE_SERVER_URL": _cand} if _cand else _server_env
+            if _ci:
+                await _log("sandbox_retry", f"candidate={_ci}:{_cand or '(none)'}")
+            _sandbox = await _aio.to_thread(_sync_prepare, _env_try)
+            await _log("sandbox_created",
+                       f"sandbox_id={getattr(_sandbox, 'sandbox_id', '') or ''} candidate={_ci}")
+            if not _env_try:
+                break
+            _probe_ok, _probe_msg, _probe_url = await _probe_sandbox_egress(_sandbox, _env_try)
+            if _probe_ok:
+                _winner = _cand
+                break
+            await _log("egress_blocked",
+                       f"candidate={_ci}:{_cand} probe={_probe_url} detail={_probe_msg[:200]}")
+            log.error(f"{_engine_tag}egress reachability check FAILED (candidate {_ci}): {_probe_msg}")
+            # 该候选不可达：先 kill + 上报 killed（不静默留下一只活沙箱）
+            # _sandbox_id：平台返回的沙箱句柄（非 grape 库键，uid-guard: allow，见 client.report_sandbox_status docstring）
+            _egress_sid = getattr(_sandbox, '_sandbox_id', '') or ''
+            try:
+                await _aio.to_thread(_sandbox.kill)
+            except Exception as _ke:
+                log.warning(f"{_engine_tag}egress_blocked kill failed: {_ke}")
+            if _egress_sid:
                 try:
-                    _probe = await _aio.to_thread(
-                        lambda: _run_cmd(
-                            f"curl -s -m 8 -o /dev/null -w '%{{http_code}}' {_probe_url}",
-                            timeout=15))
-                    # run_command 返回 ExecHandle（CubeSandbox 同步执行完即返）——
-                    # wait() 拿 CommandResult；兼容裸元组/CommandResult 形态
-                    _stdout = ""
-                    if hasattr(_probe, "wait") and callable(getattr(_probe, "wait")):
-                        _r = _probe.wait()
-                        _stdout = getattr(_r, "stdout", "") or ""
-                    elif isinstance(_probe, tuple) and len(_probe) >= 2:
-                        _stdout = str(_probe[1] or "")
-                    else:
-                        _stdout = str(_probe)
-                    import re as _re_probe
-                    _m = _re_probe.search(r"(\d{3})", (_stdout or "").strip())
-                    if not (_m and _m.group(1).startswith(("2", "3"))):
-                        raise RuntimeError(
-                            f"grape API 不可达: HTTP {_m.group(1) if _m else 'refused/timeout'} "
-                            f"({_probe_url})——检查 egress allow_out/平台域名白名单")
-                except Exception as _pe:
-                    _pe_msg = str(_pe)
-                    log.error(f"{_engine_tag}egress reachability check FAILED: {_pe_msg}")
-                    # [Issue #4453 W7/C1 吊销死锁] kill 前先取 id——此前这里 return
-                    # sandbox_id=""，kill 后也不上报，台账行永久停留 creating/running：
-                    # 服务端 409 门禁只数 state（不看活性）→ 凭据永久吊不掉（单凭据多实例
-                    # 现场，<credential_id redacted>）。补 shield 上报 killed + 回带真实 id。
-                    _egress_sid = getattr(_sandbox, '_sandbox_id', '') or ''
-                    try:
-                        await _aio.to_thread(_sandbox.kill)
-                    except Exception as _ke:
-                        log.warning(f"{_engine_tag}egress_blocked kill failed: {_ke}")
-                    if _egress_sid:
-                        try:
-                            # shield：取消（任务超时/进程收尾）也把上报送达，否则
-                            # 又回到「平台箱已死、台账仍 running」的僵尸行。
-                            await asyncio.shield(client.report_sandbox_status(
-                                tid,
-                                issue_id=task.get("issue_id", ""),
-                                repo_key=task.get("repo_key", ""),
-                                sandbox_id=_egress_sid,
-                                state="killed",
-                                provider=_ctx.sandbox_provider or "",
-                                provider_id=_ctx.provider_id or 0,
-                                error=f"egress_blocked: {_pe_msg}"[:200],
-                            ))
-                        except (Exception, asyncio.CancelledError) as _re:
-                            log.warning(f"{_engine_tag}egress_blocked state report failed: {_re}")
-                    return {"_error": "egress_blocked", "detail": _pe_msg,
-                            "sandbox_id": _egress_sid}
+                    # shield：任务超时/进程收尾也要把上报送达（Issue #4453 W7/C1）
+                    await asyncio.shield(client.report_sandbox_status(
+                        tid,
+                        issue_id=task.get("issue_id", ""),
+                        repo_key=task.get("repo_key", ""),
+                        sandbox_id=_egress_sid,
+                        state="killed",
+                        provider=_ctx.sandbox_provider or "",
+                        provider_id=_ctx.provider_id or 0,
+                        error=f"egress_blocked: {_probe_msg}"[:200],
+                    ))
+                except (Exception, asyncio.CancelledError) as _re:
+                    log.warning(f"{_engine_tag}egress_blocked state report failed: {_re}")
+            if _ci + 1 >= _try_limit:
+                return {"_error": "egress_blocked", "detail": _probe_msg,
+                        "sandbox_id": _egress_sid}  # uid-guard: allow 平台句柄非库键（见 client.report_sandbox_status）
+            _sandbox = None       # 下一轮重建
+        if _winner:
+            _write_sandbox_server_cache(_ctx.provider_id, _winner)
+            # [沙箱回连地址归一 2026-12-07/12-09] 胜者回流：任务 env 中回环/RFC1918 值的
+            # 五把回连基址（三面基址 + GRAPE_SERVER_URL/RUNTIME_SERVER_URL）归一为
+            # _winner（公网域名/显式合法值不动）——proc_env 后续进
+            # dispatch_execution（含 ACP 路径 proc_env 后到后赢的覆盖），在此归一即
+            # 同步堵住执行层合并把 worker 内网改写值带回沙箱的口子。
+            _normalize_service_base_env_to_winner(env, _winner)
         # 问题1 修复：直接 await 上报 running 状态，不依赖 fire-and-forget state_reporter
         _sandbox_id = getattr(_sandbox, '_sandbox_id', '') or ''
         if _sandbox_id:
@@ -2130,7 +2323,8 @@ async def _sandbox_sweep_once(provider_configs, device: str = "") -> dict:
         try:
             _lease = float(rec.get("lease_expires_at") or 0)
             _hard = float(rec.get("hard_deadline") or 0)
-        except Exception:  # noqa: BLE001 - 脏值按「仍活」处理（宁可少杀不误杀）
+        except Exception as _e:  # noqa: BLE001 - 脏值按「仍活」处理（宁可少杀不误杀）
+            log.debug(f"cloud_worker: lease/hard value unparseable (treat as alive): {_e}")
             continue
         if (_lease and now < _lease + LEASE_GRACE) and (not _hard or now <= _hard):
             continue
@@ -2935,7 +3129,8 @@ def main():
                     # 语义由此达成，只保留轻量 list_templates 重试。
                     _failed += 1
                 # [引擎探测 spec] 建箱层全量探测：每模板建箱 → 白名单 --version → kill（即建即杀）
-                # 前提: adapter 声明 probe_engines 能力（MANIFEST 双向断言保证实现存在）
+                # 前提: adapter 声明 probe_engines 能力（声明与实现同步由
+                # test_manifest_capability_impl 契约测试保证）
                 # [对账改精确计数 2026-11-20 用户裁定] 探测函数返回 (结果, 失败计数)：
                 # 失败=建箱异常+截断未探；无引擎模板探完即成功（engines=[] 进结果并
                 # 写负缓存 ok=true）——不再用"扫描数-有引擎数"差值对账（真无引擎模板

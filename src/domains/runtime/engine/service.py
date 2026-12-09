@@ -1191,7 +1191,7 @@ _TASK_COLUMNS = (
     "skill_id, skill_allow_user, "
     "prompt, cwd, runtime_session_id, event_type, account, user_id, repo_gitcode_token, "
     "user_gitcode_token, "
-    "env_extra, skill_files, server_url, issue_session_id, project_info_files, project_info_meta, "
+    "env_extra, skill_files, server_url, sandbox_server_url, issue_session_id, project_info_files, project_info_meta, "
     "knowledge_files, project_info_file_urls, knowledge_file_urls, attempts, pool_agent_type, affinity_runtime_id, pool_tag, pool_engine_ids, "
     "pool_engine_uids, pool_selector, engine_uid, engine_name_snapshot, "
     "pool_engine_source, pool_explicit, engine_priorities, "
@@ -2832,6 +2832,12 @@ def enqueue_task(*, agent_session_id, runtime_id, prompt, cwd="",
     _token_diag = issue_and_inject_session_token(
         env, session_key=task_id, repo_key=repo_key, agent_type=agent_type,
         user_id=_tk_uid, task_id="", scope="enqueue")
+    _sandbox_server_hint = ""
+    try:
+        from src.domains.mgmt.public import get_server_base_url as _gsbu
+        _sandbox_server_hint = (_gsbu() or "").strip().rstrip("/")
+    except Exception:  # noqa: BLE001 - 取不到就留空，worker 侧回退其它候选
+        pass
     _server_url = server_url or ""
     if not _server_url:
         try:
@@ -2931,6 +2937,10 @@ def enqueue_task(*, agent_session_id, runtime_id, prompt, cwd="",
                 "event_type": event_type or "", "account": account or "", "user_id": user_id or 0,
                 "repo_gitcode_token": repo_gitcode_token or "", "user_gitcode_token": user_gitcode_token or "",
                 "env_extra": _encrypt_env_extra_for_write(env), "skill_files": json.dumps(skill_files), "server_url": _server_url,
+                # 2026-12-07（A+B）：沙箱回连地址候选的服务端提示——沙箱可能在我们
+                # VPC 外（SaaS DevBox），worker 自己的回连地址它到不了；server_base_url
+                # （生产=域名 / 本机=EIP）是它可用的那一条。worker 侧按候选试连并缓存。
+                "sandbox_server_url": _sandbox_server_hint,
                 "issue_session_id": issue_session_id or "",
                 "project_info_files": json.dumps(project_info_files), "project_info_meta": json.dumps(project_info_meta),
                 "knowledge_files": json.dumps(knowledge_files),
@@ -12518,5 +12528,5 @@ def _drop_locked_connection():
     if conn is not None:
         try:
             conn.close()
-        except Exception:
-            pass
+        except Exception as _e:
+            log.debug(f"service: locked connection close failed on discard: {_e}")

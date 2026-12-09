@@ -2921,6 +2921,47 @@ def _run_cloud_sandbox(sandbox, backend, prompt, cwd, proc_env, session_id,
     # PTY wrapper 路径用 iter_events（NDJSON 事件），非 PTY 路径用 stream_stdout（裸文本）
     _use_iter_events = hasattr(handle, 'iter_events')
 
+    # [云非PTY NDJSON 修复 2026-12-01] 跨 chunk 行缓冲 + 逐行 parse_output
+    # （与本地链 1553 同语义；返回事件列表供 yield，collected_text 只收 text 事件）
+    _ndjson_buf = [""]
+
+    def _parse_cli_line(line: str):
+        _ln = (line or "").strip()
+        if not _ln:
+            return []
+        _out = []
+        try:
+            _p = backend.parse_output(_ln)
+        except Exception:
+            _p = None
+        if _p is None:
+            # 非 JSON 行（引擎提示/错误原文）——按 raw 文本透传
+            _red = _redact_text(_ln)
+            collected_text.append(_red)
+            _out.append(("text", _red))
+            return _out
+        _et = _p.get("type", "")
+        if _et == "text":
+            _red = _redact_text(_p.get("text", ""))
+            collected_text.append(_red)
+            _out.append(("text", _red))
+        elif _et == "reasoning":
+            _out.append(("reasoning", _redact_text(_p.get("text", ""))))
+        elif _et == "error":
+            _msg = _redact_text(_p.get("message", ""))
+            _out.append(("error", _msg))
+        elif _et == "step_start":
+            _out.append(("step_start", _p.get("sessionID", "")))
+        elif _et == "step_finish":
+            _tok = _p.get("tokens", "")
+            _out.append(("step_finish", f"tokens={_tok}" if _tok else ""))
+        elif _et in ("tool_use", "tool_finish", "tool_result"):
+            _txt = _p.get("text", "") or _p.get("message", "")
+            if _txt:
+                _out.append((_et, _redact_text(_txt)))
+        # 其余事件类型静默跳过（不进 collected_text）
+        return _out
+
     def _stream_worker():
         """后台线程：读输出，放入队列。PTY 路径放事件 dict，非 PTY 放文本 str。"""
         try:
@@ -3053,11 +3094,17 @@ def _run_cloud_sandbox(sandbox, backend, prompt, cwd, proc_env, session_id,
                     log.warning(f"{label}unknown ndjson event type: {evt_type}")
             else:
                 # 非 PTY 路径：item 是裸文本 str
+                # [云非PTY NDJSON 修复 2026-12-01] DevBox 无 PTY 时 CLI 引擎（opencode
+                # --format json）的 NDJSON 流此前被整段当文本回传（text=原始 JSON 流，
+                # chat 侧看到 14349 字节 JSON 而非答案）。与本地链 1553 同语义：按行
+                # parse_output，只收集解析出的 text 部分，其余事件正常转发。
                 if item:
                     _last_output = time.time()
-                    redacted = _redact_text(item)
-                    collected_text.append(redacted)
-                    yield ("text", redacted)
+                    _ndjson_buf[0] += item
+                    while "\n" in _ndjson_buf[0]:
+                        _ln, _ndjson_buf[0] = _ndjson_buf[0].split("\n", 1)
+                        for _evt, _data in _parse_cli_line(_ln):
+                            yield (_evt, _data)
 
         # 线程结束——消费剩余队列
         while not _stream_q.empty():
@@ -3073,9 +3120,16 @@ def _run_cloud_sandbox(sandbox, backend, prompt, cwd, proc_env, session_id,
                 elif evt_type == "done":
                     _pty_done_extracted = True
             elif item:
-                redacted = _redact_text(item)
-                collected_text.append(redacted)
-                yield ("text", redacted)
+                _ndjson_buf[0] += item
+                while "\n" in _ndjson_buf[0]:
+                    _ln, _ndjson_buf[0] = _ndjson_buf[0].split("\n", 1)
+                    for _evt, _data in _parse_cli_line(_ln):
+                        yield (_evt, _data)
+        # 缓冲残行（无尾换行的最后一段输出）——收尾前解析掉
+        if _ndjson_buf[0].strip():
+            for _evt, _data in _parse_cli_line(_ndjson_buf[0]):
+                yield (_evt, _data)
+            _ndjson_buf[0] = ""
     except Exception as e:
         log.warning(f"{label}cloud sandbox stream outer error: {e}")
 
@@ -3086,11 +3140,13 @@ def _run_cloud_sandbox(sandbox, backend, prompt, cwd, proc_env, session_id,
             _redact_engine.clear()
         return
 
-    # 非 PTY 路径：等待完成（超时 kill 远端进程）
+    # 非 PTY 路径：等待完成（超时 kill 远程进程）
     try:
         result = handle.wait(timeout=max(max_exec_seconds - 60, 60))
         exit_code = result.exit_code
-        final_text = _redact_text(result.stdout or "".join(collected_text))
+        # [云非PTY NDJSON 修复 2026-12-01] collected_text 已是解析后的纯文本——
+        # 优先于 result.stdout（后者是未解析的原始 NDJSON，仅作回退）
+        final_text = _redact_text("".join(collected_text) or result.stdout or "")
         stderr = _redact_text(result.stderr or "")
     except Exception as e:
         log.error(f"{label}cloud sandbox wait failed: {e}, killing remote process")

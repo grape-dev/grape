@@ -4085,6 +4085,40 @@ def _server_url() -> str:
         return ""
 
 
+@router.get("/install-pull")
+def runtime_install_pull_script():
+    """机器池 pull worker 一次性引导脚本（只读无敏感信息；--token 由 admin 生成命令
+    传入，同 worker 一键安装命令形态）。
+
+    [路由归属 2026-12-05] 挂 runtime 域（worker 进程）与 /install 同款所在地——
+    曾挂在 mgmt install.py，被 nginx /api/runtime/ 通配兜底转 worker 时 404
+    （bootstrap 第一条命令就炸，靠 nginx 精确路由打补丁）。挪过来让
+    「路径前缀跟进程」自然成立，后续 install-pull 并入 install-worker.sh
+    （spec 〇-8 合骨架批）时也不用再挪。
+    注入默认 --server 用 server_base_url（nginx 入口，远程机器可达）——
+    NOT get_worker_connect_url（常被配成 worker 进程直连口 127.0.0.1:8083，
+    pull worker 装在别的机器上不可达，8080 e2e 实测踩过）。
+    """
+    from pathlib import Path
+    from fastapi.responses import PlainTextResponse
+    script_path = str(Path(__file__).resolve().parents[4] / "scripts" / "install-pull.sh")
+    if not os.path.isfile(script_path):
+        raise HTTPException(status_code=404, detail={"code": 404, "message": "install script not found"})
+    try:
+        with open(script_path, "r", encoding="utf-8") as f:
+            content = f.read()
+    except Exception:
+        raise HTTPException(status_code=500, detail={"code": 500, "message": "read install script failed"})
+    try:
+        from src.domains.mgmt.public import get_server_base_url
+        base = (get_server_base_url() or "").strip()
+    except Exception:
+        base = ""
+    if base:
+        content = content.replace('SERVER="https://grape.example.com"', f'SERVER="{base}"')
+    return PlainTextResponse(content, media_type="text/plain")
+
+
 @router.get("/install")
 def runtime_install_script():
     """返回 Worker 一键安装脚本（只读，无敏感信息；token 由调用方以 --token 注入）。
@@ -5196,9 +5230,13 @@ def runtime_sandbox_status(task_id: str, body: SandboxStatusBody, cred: Credenti
         with db_lock:
             c = db.cursor()
             if body.state == 'killed':
+                # 2026-12-07：killed 台账必须带 last_error——此前只改 state，
+                # egress_blocked 的真因（哪个 URL/什么码）落库即丢，事件只剩一个词。
                 c.execute(
-                    "UPDATE grape_t_cloud_sandboxes SET state='killed', last_refresh_at=? WHERE sandbox_id=?",
-                    (_now, body.sandbox_id),
+                    "UPDATE grape_t_cloud_sandboxes SET state='killed', last_refresh_at=?, "
+                    "last_error=CASE WHEN ?!='' THEN ? ELSE last_error END "
+                    "WHERE sandbox_id=?",
+                    (_now, body.error or "", (body.error or "")[:300], body.sandbox_id),
                 )
                 db.commit()
                 return {"status": "ok"}
@@ -5999,31 +6037,19 @@ def sandbox_provider_report(body: SandboxProviderReportBody,
     if platform not in _cloud:
         raise HTTPException(status_code=400, detail={"code": 400, "message": f"未知平台: {platform}（支持: {', '.join(sorted(_cloud))}）"})
 
-    # 凭据归属（生成沙箱凭据的用户）
-    _owner_name, _owner_id, _scope, _repo_key = "", 0, "user", ""
+    # 凭据归属（生成沙箱凭据的用户）——本函数下游只消费 owner_name
+    # （UPSERT owner 名 + 完成日志）；D105 前「owner_name → 数字 user_id 对齐」
+    # 链（active_account_id_by_username + gitcode 映射兜底）计算出的
+    # _owner_id/_scope/_repo_key 从未被读——曾是 int() 旧口径崩溃点（uuid 主键下
+    # 每次上报都 ValueError 刷 "credential lookup failed"），随死代码一并删除。
+    _owner_name = ""
     try:
         with db_lock:
             c = db.cursor()
-            c.execute("SELECT scope, owner_name, repo_key FROM runtime_credentials WHERE id=?", (credential_id,))
+            c.execute("SELECT owner_name FROM runtime_credentials WHERE id=?", (credential_id,))
             _row = c.fetchone()
         if _row:
-            _owner_name = _row[1] or ""
-            _scope = _row[0] or "user"
-            # 凭据 scope → Provider 级别映射：repo→user+repo_key；user/global→user
-            if _scope == "repo":
-                _repo_key = _row[2] or ""
-        # owner_name → 数字 user_id：owner_name 是 grape 登录账号，
-        # 先查 grape_accounts.username（本地账号），回退 gitcode 平台映射
-        # （平台账号）——与 WebUI 创建 Provider 的 user.get("id") 对齐，
-        # UPSERT 才能命中同一条。
-        if _owner_name:
-            from src.domains.mgmt import public as _mg_acc
-            _owner_id = _mg_acc.active_account_id_by_username(_owner_name)
-            if not _owner_id:
-                from src.api.issues_center import _get_user_id_by_gitcode
-                _uid = _get_user_id_by_gitcode(_owner_name)
-                if _uid:
-                    _owner_id = _uid
+            _owner_name = _row[0] or ""
     except Exception as _e:
         log.warning(f"sandbox report: credential lookup failed: {_e}")
 

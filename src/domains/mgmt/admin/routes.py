@@ -68,6 +68,10 @@ class ConfigBody(BaseModel):
     devstage_cores: int = Field(default=0, gt=0)
     devstage_memory: int = Field(default=0, gt=0)
     devstage_arch: str = ""
+    # [DevBox 第四卡 12-02] 自动换发 relay 端点（空=关闭第四卡）。缺失此字段时
+    # pydantic 会把请求体里的 devbox_relay_url 静默丢弃——保存假成功、回显恒空
+    # （用户实拍复现：PUT 带值但 meta 零行）。
+    devbox_relay_url: str = ""
 
 
 class VerifyTokenBody(BaseModel):

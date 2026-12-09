@@ -13,7 +13,8 @@
     "vcs_platforms": "代码托管平台",
     "channels": "登录渠道",
     "platforms": "代码托管平台",
-    "gcred": "全局设备凭据"
+    "gcred": "全局设备凭据",
+    "install_hosts": "安装机池"
   },
   "login": {
     "subtitle": "系统管理 · 配置中心",
@@ -72,6 +73,7 @@
     "runtime_params_desc": "超时与 DevSpace 规格",
     "runtime_timeout_hint": "任务超时（秒，默认 3600）；引擎全局超时/看门狗/stuck 预警/孤儿回收均随此派生，env RUNTIME_TASK_TIMEOUT 可覆盖",
     "devstage_hint": "AI DevSpace 默认规格（3c6g/ARM）；留空保持现值，env GRAPE_DEVSTAGE_* 可覆盖",
+    "devbox_relay_hint": "DevBox 自动接入的 relay 端点；配置后用户「添加设备」出现第四张卡（AK/SK 自动换发 API Key）；留空关闭该卡",
     "effective_value": "生效值 {{v}}（env 覆盖）",
     "runtime_effective": "当前生效值",
     "webhook_url_hint": "公网基址（不含平台路径）：回调地址由平台卡追加 /webhook/&lt;platform&gt;；此处填的 /webhook/xxx 会被忽略",
@@ -657,5 +659,37 @@
     "revoke_confirm": "确定吊销全局凭据「{{name}}」？吊销后该凭据立即失效（删除式，凭据名释放，关联引擎一并清理），不可恢复。",
     "revoke_ok": "已吊销：{{name}}",
     "list_empty": "暂无全局凭据"
+  },
+  "ih": {
+    "title": "安装机池",
+    "tip": "安装机是替用户自动安装 Worker 的 Linux 主机池：用户在「添加设备」创建 Worker 凭据后，无需自己找机器手动安装——平台把安装任务派发给池中的安装机，在安装机上装出 worker 进程；该 worker 进程随即以这份凭据注册，出现在该用户的 Worker 设备列表里。",
+    "name_ph": "安装机名称（如 ecs-pool-1）",
+    "max_title": "该机可承接的 worker 安装数量上限（上限 2147483647，缺省 1=串行安装；装完即占容量，安装失败会自动释放）",
+    "add": "添加安装机",
+    "add_ok": "安装机已创建",
+    "cmd_lbl": "一次性 Bootstrap 命令",
+    "copy": "复制命令",
+    "copied": "命令已复制到剪贴板",
+    "copy_fail": "复制失败，请手动选择复制",
+    "once": "命令含一次性 token，只显示这一次；复制后在这台安装机（Linux 主机）上以 root 执行，机器即接入池，约 30 秒后显示为在线。",
+    "list_title": "安装机列表",
+    "list_empty": "暂无安装机——添加第一台后，用户第四卡将出现「一键安装」。",
+    "col_name": "名称",
+    "col_online": "在线",
+    "col_usage": "占用/容量",
+    "col_last_seen": "最近心跳",
+    "col_last_error": "最近错误",
+    "col_enabled": "状态",
+    "online": "在线",
+    "offline": "离线",
+    "enabled": "已启用",
+    "disabled": "已停用",
+    "enabled_ok": "安装机 {name} 已启用",
+    "disabled_ok": "安装机 {name} 已停用",
+    "revoke": "吊销",
+    "revoke_confirm": "吊销安装机「{name}」？机器凭据将被吊销，机器侧 pull worker 将在约 60 秒内退出，池中不再接新任务。",
+    "revoke_ok": "安装机 {name} 已吊销",
+    "sched_hint": "调度规则：任务派给「剩余容量最多」的在线安装机；同容量时优先最近未装过的（错峰冷启动）。池全部装满时用户第四卡会提示联系管理员扩容。",
+    "max_lbl": "可安装数量"
   }
 }
