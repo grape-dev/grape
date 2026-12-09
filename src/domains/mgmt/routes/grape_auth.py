@@ -1893,6 +1893,14 @@ def _handle_oauth_login(request, provider, external_id, user_info, access_token,
                 if _fresh_account:
                     account = _fresh_account
 
+        # Issue #6416：GitCode 改名后展示昵称跟随 external_name（手动接管则跳过）
+        from src.domains.mgmt.auth.grape_account_db import sync_nickname_on_login
+        if sync_nickname_on_login(grape_user_id, provider, user_info.get("external_name", "")):
+            log.info(f"OAuth login: nickname synced for user={grape_user_id}")
+            _fresh_account = get_grape_account_by_id(grape_user_id)
+            if _fresh_account:
+                account = _fresh_account
+
         token_version = account.get("token_version", 0)
         jwt_access, jwt_refresh = _issue_jwt(account["id"], account["username"],
                                               token_version, login_provider=provider)
@@ -1988,6 +1996,14 @@ def _handle_oauth_login(request, provider, external_id, user_info, access_token,
                 _fresh_account = get_grape_account_by_id(original_user_id)
                 if _fresh_account:
                     original_account = _fresh_account
+
+        # Issue #6416：rebind 同样同步展示昵称（手动接管则跳过）
+        from src.domains.mgmt.auth.grape_account_db import sync_nickname_on_login
+        if sync_nickname_on_login(original_user_id, provider, user_info.get("external_name", "")):
+            log.info(f"OAuth rebind: nickname synced for user={original_user_id}")
+            _fresh_account = get_grape_account_by_id(original_user_id)
+            if _fresh_account:
+                original_account = _fresh_account
 
         _clear_user_repos_cache(original_user_id)
         _rebind_lang = (state_data or {}).get("lang", "") if isinstance(state_data, dict) else ""

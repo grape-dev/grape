@@ -14661,3 +14661,19 @@ register_migration(
     fn=_fn_rename_repo_host_failures,
     post_check=_postcheck_rename_repo_host_failures,
 )
+
+# ===== Issue #6416：grape_accounts.nickname_override（202612090001）=====
+# 手动编辑昵称置 1、清空复位 0；OAuth 登录同步昵称时只在未置位时写入。
+# 新列只登记注册式迁移，不追加到冻结老轨常量。
+from src.domains.mgmt.migrations.nickname_override_column import (
+    add_nickname_override_column as _fn_nickname_override_column,
+    verify_nickname_override_column as _post_nickname_override_column,
+)
+register_migration(
+    version="202612090001",
+    name="issue6416-grape-accounts-nickname-override",
+    kind="safe",
+    fn=_fn_nickname_override_column,
+    domains=("mgmt",),
+    post_check=_post_nickname_override_column,
+)
