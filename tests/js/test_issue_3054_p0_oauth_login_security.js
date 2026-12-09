@@ -6,7 +6,7 @@
  * 验证点（每条都能红能绿）：
  *   P0-1  ?oauth_error= 反射型 DOM XSS
  *         T1 未知 provider / HTML payload → 不建 DOM、不进 innerHTML
- *         T2 已知 provider + 恶意 username → innerHTML 全部转义、onclick 里的值走 URI 编码
+ *         T2 已知 provider + 恶意 username → 不建可执行标签，username 只以一次性票据带到申请页
  *         T3 服务端错误跳转只放错误码（不夹带第三方 external_login）
  *   P0-2  postMessage 只校验 origin 不校验 source
  *         T4 source 不符 → 丢弃（不兑票）
@@ -170,7 +170,9 @@ function params(obj) {
 }
 
 // ---------------------------------------------------------------- T2（P0-1，能红）
-// 已知 provider + 第三方 username（历史服务端格式 WHITELIST:provider:login）：全部转义
+// 已知 provider + 第三方 username（历史服务端格式 WHITELIST:provider:login）：
+// 票据化后 username 不再进 DOM——页面里既不原样出现，也不以实体形式出现；只作
+// 一次性票据带到申请页，onclick 的 URL 仍必须把引号/尖括号编码掉。
 {
   const env = sandbox({});
   env.api.handleErr(params({ oauth_error: 'WHITELIST:gitcode:%3Cimg%20src%3Dx%20onerror%3Dalert(1)%3E%27%3E' }));
@@ -178,13 +180,15 @@ function params(obj) {
   const html = env.dom.innerHTML;
   ok(!/<img/i.test(html), 'T2 username 不得原样进 innerHTML: ' + html.slice(0, 200));
   ok(!/<[^>]*onerror\s*=/i.test(html), 'T2 不得形成可执行标签（onerror 只能作为转义后的文本）');
-  ok(html.indexOf('&lt;img') >= 0, 'T2 username 以实体形式展示');
+  ok(html.indexOf('&lt;img') < 0, 'T2 username 不经 DOM 展示（票据化，实体形态也不该出现）');
+  ok(/&prefill_ticket=/.test(html), 'T2 username 改走一次性票据');
+  ok(!/username=/.test(html), 'T2 不得把第三方 username 拼进申请链接（反射源）');
   // onclick 里的 URL：单引号必须编码，否则跳出 JS 字符串
   const onclick = /onclick="window\.location\.href='([^"]*)'"/.exec(html);
   ok(onclick, 'T2 申请按钮 onclick 存在');
   ok(onclick[1].indexOf("'") < 0, 'T2 onclick 内不得有裸单引号');
   ok(onclick[1].indexOf('%27') >= 0, 'T2 单引号已编码为 %27');
-  ok(onclick[1].indexOf('%3Cimg') >= 0, 'T2 username 在 URL 里走 URI 编码');
+  ok(onclick[1].indexOf('%3Cimg') >= 0, 'T2 票据在 URL 里走 URI 编码');
 }
 
 // ---------------------------------------------------------------- T3（P0-1 服务端，能红）
