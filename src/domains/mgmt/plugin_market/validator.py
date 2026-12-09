@@ -420,13 +420,19 @@ def server_exec_whitelist() -> frozenset[str]:
     return frozenset(part.strip() for part in raw.split(",") if part.strip())
 
 
-# 探测 args 结构化白名单：仅受信字符集，无空白/引号/shell 元字符，
-# 且拒绝解释器代码执行原语（argv 直连 exec 时这些 flag 会改变被执行的程序）。
+# 探测 args 结构化白名单：仅受信字符集，无空白/引号/shell 元字符。
+# 解释器代码执行原语另判：argv 直连 exec 时这些 flag 会改变被执行的程序，
+# 长短名变体（--eval=…）与模块执行（-m）按前缀/精确名拒绝，'=' 载荷不得穿透。
 _PROBE_ARG_RE = re.compile(r"[A-Za-z0-9_.:/=@+,-]{1,256}")
-_PROBE_DENIED_ARG_TOKENS = frozenset({
-    "-c", "-e", "--eval", "-eval", "--exec", "-exec",
-    "--command", "-command", "--script", "-script",
-})
+_PROBE_DENIED_ARG_TOKENS = frozenset({"-c", "-e", "-m"})
+_PROBE_DENIED_ARG_PREFIXES = ("--eval", "--exec", "--command", "--script", "--module",
+                              "-eval", "-exec", "-command", "-script")
+
+
+def _arg_is_code_exec(arg: str) -> bool:
+    """token 是否为解释器代码执行原语（精确短名或长名前缀，含 = 载荷变体）。"""
+    return (arg in _PROBE_DENIED_ARG_TOKENS
+            or any(arg.startswith(prefix) for prefix in _PROBE_DENIED_ARG_PREFIXES))
 
 
 def _probe_args_unsafe_reason(args) -> str | None:
@@ -442,7 +448,7 @@ def _probe_args_unsafe_reason(args) -> str | None:
             return "args 含非字符串条目"
         if not _PROBE_ARG_RE.fullmatch(arg):
             return f"args 含自由字符串/非法字符: {arg!r}"
-        if arg in _PROBE_DENIED_ARG_TOKENS:
+        if _arg_is_code_exec(arg):
             return f"args 含代码执行原语: {arg!r}"
     return None
 
@@ -480,7 +486,11 @@ def _addr_is_private(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> boo
 
 
 # 探测子进程沙箱：bubblewrap 进程级隔离——清空继承环境（仅保留 PATH）、
-# 独立网络命名空间（无出站）、系统目录只读、/tmp 为随进程消亡的 tmpfs。
+# 独立网络命名空间（无出站）、独立 PID 命名空间（不可见/不可信号宿主进程）、
+# 系统目录只读、/tmp 为随进程消亡的 tmpfs。
+# 不复用 bwrap 任务沙箱构造器：那个为长驻引擎构建（引擎安装前缀、DB 路径、
+# 持久 HOME、网络桥接），探测只需要一次 `--help` 的剥环境禁网最小沙箱；
+# cubesandbox 后端是依赖 provider 配置的云端 MicroVM，mgmt 同步路由不可用。
 # 沙箱不可用或启动失败即拒绝探测，绝不回退为直接执行。
 _PROBE_BWRAP_CANDIDATES = (
     "bwrap", "/usr/bin/bwrap", "/usr/local/bin/bwrap", "/opt/bubblewrap/bin/bwrap",
@@ -509,7 +519,8 @@ def _probe_sandbox_argv(argv: list[str], cwd: str | None) -> list[str] | None:
     if not sandbox or not argv:
         return None
     opts = [sandbox, "--die-with-parent", "--unshare-user", "--unshare-uts",
-            "--unshare-net", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp"]
+            "--unshare-pid", "--unshare-net",
+            "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp"]
     for root in _PROBE_SANDBOX_RO_BINDS:
         if os.path.isdir(root):
             opts += ["--ro-bind", root, root]

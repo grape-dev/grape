@@ -92,6 +92,19 @@ class TestArgsStructural:
         assert check_commands(m, prober=prober) == []
         assert prober.calls
 
+    @pytest.mark.parametrize("args", [
+        ["--eval=1"], ["--exec=id"], ["-m", "http.server"], ["--module", "http.server"],
+        ["-c", "id"], ["-e", "id"],
+    ])
+    def test_code_exec_variants_refused(self, cli_manifest_factory, monkeypatch, args):
+        # 代码执行原语按长名前缀/精确短名拒绝，'=' 载荷与模块执行变体不得穿透
+        monkeypatch.setenv("PLUGIN_MARKET_PROBE_EXEC_WHITELIST", "sh")
+        m = _cli_manifest(cli_manifest_factory, command="sh", args=args)
+        prober = _SpyProber()
+        errors = check_commands(m, prober=prober)
+        assert prober.calls == [], "代码执行原语 args 不得进入探测器（不得执行）"
+        assert any(e.code == "probe.args_invalid" for e in errors)
+
 
 class TestSchemaArgsShape:
     """contracts/plugin.schema.json 收紧 args：自由字符串在静态门禁被拒。
