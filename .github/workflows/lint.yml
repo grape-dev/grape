@@ -96,6 +96,12 @@ jobs:
         # 30s 看门狗的三条判据：登录页已渲染不误报；登录卡没渲染出来 / 入口脚本没执行
         # 都必须照常报（否则白屏无提示、无 RUM）。PR #2629。
         run: node tests/js/test_boot_watchdog_login_flag.js
+      - name: DevBox sandbox git-clone failure keeps stderr (event #267)
+        # run_cmd only returns stdout while git writes every error to stderr:
+        # without the 2>&1 in the clone command the field log shows nothing but
+        # `exit=128 output=`, which made DNS/TLS/auth undiagnosable.
+        run: |
+          python -m pytest -q tests/runtime/test_devbox_clone_error_visibility.py
       - name: Issue #5464 rehost-after-unbind regression (pytest)
         # PR 复审 Required-5：本 PR 的回归文件此前只在本地跑过，没进任何 CI 白名单。
         # 解绑清凭据（fail-closed）、rc 命中先验权限、错误分层三类行为此后有门禁。
