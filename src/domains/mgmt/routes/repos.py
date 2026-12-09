@@ -27,7 +27,11 @@ from src.domains.mgmt.user.db import update_managed_repo_bot_token, update_manag
 from src.domains.mgmt.user.repo_naming import validate_repo_name
 from src.domains.mgmt.routes import _vcs_error_map
 from src.domains.mgmt.routes import _host_identity
-from src.kernel.credential_errors import CREDENTIAL_ERROR_MESSAGES as _CREDENTIAL_ERROR_MESSAGES
+from src.kernel.credential_errors import (
+    CREDENTIAL_ERROR_MESSAGES as _CREDENTIAL_ERROR_MESSAGES,
+    WORKFLOW_CAPABILITY_KEY,
+    workflow_scope_required_detail as _workflow_scope_required_detail,
+)
 from src.api.auth_caps import is_worker_or_api_key, is_worker_session, has_capability, CRITERIA_REPO_WRITE
 
 router = APIRouter(prefix="/api/repos", tags=["repos"])
@@ -4003,7 +4007,14 @@ class RepoConnectionBody(BaseModel):
 
 class BotTokenBody(BaseModel):
     full_name: str
-    bot_token: str = ""
+    # Issue #6174 复审 Required 3：``None`` = 字段未提供（只切开关时不得触发 R15.5
+    # 清除分支），显式 ``""`` 才表示「清除仓库 bot 令牌」——以此把开关写入与 bot
+    # 令牌生命周期解耦。
+    bot_token: "str | None" = None
+    # Issue #6174：仓库级「本仓任务需要推送 workflow 文件」开关（按需启用，默认不改动）。
+    # None = 不动；True = 打开（换券/推送预检对未知能力 fail-closed）；
+    # False = 关闭（删除该 rc 行，等价默认）。与 workflows_write 同门径，零 DDL。
+    requires_workflow_write: "bool | None" = None
 
 
 def _provider_card_or_404(provider: str):
@@ -4153,6 +4164,52 @@ def set_repo_bot_token(body: BotTokenBody, user: dict = Depends(require_no_sessi
     _bot_col = _bot_col or f"bot_{_provider_str}_token"
     if not __import__("re").match(r"^[A-Za-z0-9_]+$", _bot_col):
         raise HTTPException(status_code=500, detail={"code": 500, "message": "bot token 列名非法（平台卡配置）"})
+
+    # Issue #6174：仓库级 workflow 需求开关（按需启用）。与 bot 令牌生命周期解耦——
+    # 放在清除/绑定分支之前，两条路径都能改；未带（None）不动，默认关闭。
+    _wf_req = getattr(body, "requires_workflow_write", None)
+    _wf_req_ok = None
+    if _wf_req is not None:
+        try:
+            from src.domains.mgmt.user.repo_manager import (
+                set_repo_requires_workflow_write as _set_wf_req,
+            )
+            _wf_req_ok = _set_wf_req(repo_key, bool(_wf_req))
+            if _wf_req_ok:
+                # 开关改变「换券/推送是否确定性阻断」，属策略变更 → 独立审计行。
+                from src.domains.mgmt.auth.audit import log_audit as _log_audit2
+                _log_audit2("repo_workflow_write_requirement_set",
+                            user_id=str((user or {}).get("id") or ""),
+                            operator_id=str((user or {}).get("id") or ""),
+                            detail={"repo_key": repo_key,
+                                    "cred_type": "requires_workflow_write",
+                                    "required": bool(_wf_req),
+                                    "source": "repos_bot_token"})
+        except Exception as _wfqe:
+            _wf_req_ok = False
+            log.warning(f"set_repo_bot_token: persist requires_workflow_write failed: {_wfqe}")
+
+    # Issue #6174 复审 Required 3：只提交开关（bot_token 字段未提供）时提前返回，
+    # 不得落入 R15.5 清除分支——否则维护者仅切换开关就会销毁仓库 bot 凭据。
+    # 显式传空串 "" 仍按 R15.5 清除（既有语义保持不变）。
+    # Issue #6174 复审：开关写入失败必须在两条路径同口径显式失败——绑定路径此前只
+    # log.warning 后继续，响应 200 且不回显开关状态，维护者以为「双保险」已落库而实际没有。
+    if _wf_req is not None and not _wf_req_ok:
+        raise HTTPException(status_code=500, detail={
+            "code": 500,
+            "error_code": "WORKFLOW_REQUIREMENT_PERSIST_FAILED",
+            "message": "workflow 需求开关写入失败；仓库 Bot Token 未被改动，请重试",
+        })
+
+    # Issue #6174 复审 Required 3：只提交开关（bot_token 字段未提供）时提前返回，
+    # 不得落入 R15.5 清除分支——否则维护者仅切换开关就会销毁仓库 bot 凭据。
+    # 显式传空串 "" 仍按 R15.5 清除（既有语义保持不变）。
+    if _wf_req is not None and body.bot_token is None:
+        return {
+            "message": "workflow 需求开关已更新，仓库 Bot Token 未改动",
+            "repo_key": repo_key,
+            "requires_workflow_write": bool(_wf_req),
+        }
 
     # R15.5: 传空串时清除仓库级 bot token
     if not body.bot_token:
@@ -4346,12 +4403,17 @@ def set_repo_bot_token(body: BotTokenBody, user: dict = Depends(require_no_sessi
             log.warning(f"set_repo_bot_token: persist workflows_write failed: {_wfe}")
 
     # R17.1.3: PAT 无续期提示
-    return {
+    _resp = {
         "message": "Bot Token 已更新",
         "bot_username": repo_bot_username,
         "scope_warnings": _wf_warnings,
         "pat_no_refresh_hint": "此 Token 为 PAT 类型，不会自动续期，过期后需手动重新配置",
     }
+    # Issue #6174 复审：绑定路径同请求带开关时回显落库结果，避免「以为开了实际没开」。
+    # 未带该字段（None）不改变既有响应形态（零回归）。
+    if _wf_req is not None:
+        _resp["requires_workflow_write"] = bool(_wf_req)
+    return _resp
 
 
 class BotTokenBindBody(BaseModel):
@@ -5842,7 +5904,9 @@ def _repo_platform_token(owner: str, repo: str, user: dict, provider: str = "git
     _tok_from = ""
     if user.get("agent_type") == "chat":
         tok, stage, exc = _user(chat_first=True)
-        _tok_from = "user"
+        # Issue #6174 复审：透传选择器给出的细档位（session_user），不得压成粗档 ``user``
+        # ——下游能力位读取按档位选用户 id（会话用户 vs 归属者），压平会误读他人能力位。
+        _tok_from = stage or "user"
         if not tok:
             alt, alt_stage, alt_exc = _bot()
             tok = alt
@@ -5859,7 +5923,8 @@ def _repo_platform_token(owner: str, repo: str, user: dict, provider: str = "git
         if not tok:
             alt, alt_stage, alt_exc = _user()
             tok = alt
-            _tok_from = "user" if alt else _tok_from
+            # Issue #6174 复审：owner_user / session_user 细档位必须透传（见 chat 分支）。
+            _tok_from = (alt_stage or "user") if alt else _tok_from
             if not tok and not stage:
                 stage, exc = alt_stage, alt_exc
     if not tok and stage and exc is None:
@@ -5911,6 +5976,91 @@ def _repo_platform_token(owner: str, repo: str, user: dict, provider: str = "git
     })
 
 
+# ---- Issue #6174：workflow 写能力的换券面回执与 fail-fast -------------------
+# 声明来源（枚举值，进回执不泄露任何凭据内容）：
+#   repo_switch  = 仓库级 rc 开关 requires_workflow_write=true
+#   task_header  = 任务级换券头 X-Grape-Requires-Workflow-Write=1
+_WORKFLOW_REQ_HEADER = "x-grape-requires-workflow-write"
+_WORKFLOW_TRUTHY = ("1", "true", "yes", "on")
+
+
+def _workflow_write_required(repo_key: str, request=None) -> str:
+    """本次换券是否声明「需要推送 workflow 文件」，返回声明来源（"" = 未声明）。"""
+    try:
+        from src.domains.mgmt.user.repo_manager import (
+            repo_requires_workflow_write as _rrw,
+        )
+        if _rrw(repo_key):
+            return "repo_switch"
+    except Exception as _e:  # noqa: BLE001 - 读失败按未声明（默认关）处理
+        log.debug(f"workflow requirement read failed {repo_key}: {_e}")
+    try:
+        raw = (request.headers.get(_WORKFLOW_REQ_HEADER) if request is not None else "") or ""
+        if str(raw).strip().lower() in _WORKFLOW_TRUTHY:
+            return "task_header"
+    except Exception:  # noqa: BLE001 - 无请求上下文/无该头 → 未声明
+        pass
+    return ""
+
+
+def _workflow_write_state(repo_key: str, provider: str, credential_source: str,
+                          user_id: str = "") -> dict:
+    """按本次换发的凭据档位读 workflow 写能力（三态）；读失败=未知，不阻断默认路径。
+
+    ``user_id`` 仅 session_user 档透传到能力读取侧（读会话用户自己的能力位），
+    避免归属者与会话用户不同档时 false-pass（#6174 复审）。
+    """
+    try:
+        from src.domains.mgmt.user.repo_manager import (
+            workflows_capability_for_credential as _wf_cap,
+        )
+        state = _wf_cap(repo_key, provider, credential_source, user_id=user_id) or {}
+    except Exception as _e:  # noqa: BLE001 - 能力读取失败→未知
+        log.debug(f"workflow capability read failed {repo_key}: {_e}")
+        state = {}
+    return {
+        "capability": state.get("capability"),
+        "source": state.get("source") or (credential_source or "unknown"),
+        "capability_key": state.get("capability_key") or WORKFLOW_CAPABILITY_KEY,
+    }
+
+
+def _workflow_gate_on(provider: str) -> bool:
+    """该平台的 workflow 文件写是否受凭据能力门禁（读平台卡，无平台名分支）。"""
+    try:
+        from src.domains.runtime.public import platform_gates_workflow_write
+        return bool(platform_gates_workflow_write(provider))
+    except Exception as _e:  # noqa: BLE001 - 读卡故障=不门禁（不误报阻断）
+        log.debug(f"workflow gate read failed {provider}: {_e}")
+        return False
+
+
+def _workflow_gate_exchange(repo_key: str, provider: str, credential_source: str,
+                            request=None, user_id: str = "") -> "tuple[str, dict, dict]":
+    """门禁平台才读「需求 + 能力」并生成回执字段。
+
+    未门禁平台（卡 workflows_write=True，如 gitcode/gitee）零额外读取、零新增回执字段
+    ——与既有换券响应完全一致（零回归）；门禁平台返回
+    ``(requirement, state, exchange_fields)``。
+    """
+    if not _workflow_gate_on(provider):
+        return "", {"capability": None, "source": "not_gated",
+                    "capability_key": WORKFLOW_CAPABILITY_KEY}, {}
+    requirement = _workflow_write_required(repo_key, request)
+    state = _workflow_write_state(repo_key, provider, credential_source, user_id=user_id)
+    return requirement, state, _workflow_exchange_fields(state, requirement)
+
+
+def _workflow_exchange_fields(state: dict, requirement: str) -> dict:
+    """换券回执里的 workflow 能力四件（CLI 判定档位；旧 CLI 忽略即零回归）。"""
+    return {
+        "workflow_write": state.get("capability"),
+        "workflow_write_source": state.get("source") or "unknown",
+        "workflow_write_required": bool(requirement),
+        "workflow_capability_key": state.get("capability_key") or WORKFLOW_CAPABILITY_KEY,
+    }
+
+
 @router.get("/{owner}/{repo}/git-credential", operation_id="repos_git_credential",
             summary="Git platform credential for CLI local git (TTL advisory by default; fresh proxy grant per call with one_shot)",
             description="Returns the credential the CLI injects into local git. Two modes, both described truthfully: "
@@ -5931,7 +6081,8 @@ def _repo_platform_token(owner: str, repo: str, user: dict, provider: str = "git
                         "every one_shot call issues a fresh grant from the cached direct resolution.")
 def get_repo_git_credential(owner: str, repo: str, user: dict = Depends(get_current_user_or_api_key),
                             p: str = Depends(_repo_provider), refresh: bool = False,
-                            one_shot: bool = Query(False, description="每次调用签发一枚新的 gcred_ 代理券；单枚券在 TTL 内可复用于同一仓库的多次 git HTTP 请求（不是首次使用即作废），过期/任务终态后由代理拒绝。需 GRAPE_GIT_PROXY_BASE 且调用方使用返回的 clone_url")):
+                            one_shot: bool = Query(False, description="每次调用签发一枚新的 gcred_ 代理券；单枚券在 TTL 内可复用于同一仓库的多次 git HTTP 请求（不是首次使用即作废），过期/任务终态后由代理拒绝。需 GRAPE_GIT_PROXY_BASE 且调用方使用返回的 clone_url"),
+                            request: Request = None):
     """返回 CLI 本地执行 git 所需的平台凭据。
 
     gitcode：Basic 用 username=`x-access-token`、password=配置的 gitcode token。
@@ -5947,6 +6098,13 @@ def get_repo_git_credential(owner: str, repo: str, user: dict = Depends(get_curr
 
     安全取舍：未预期异常同样只记录异常类名（不打 traceback），避免异常原文中的
     token/凭据 URL 落日志；现场由 request_id 关联全局 handler 的 500 记录。
+
+    Issue #6174：门禁平台（平台卡 workflows_write=False，如 GitHub）的响应额外回执
+    ``workflow_write`` / ``workflow_write_source`` / ``workflow_write_required`` /
+    ``workflow_capability_key``；若本次换券声明了 ``requires_workflow_write``
+    （仓库级开关或请求头 X-Grape-Requires-Workflow-Write），而推送凭据的能力**不是**
+    确定具备（False/未知），则直接 424 ``WORKFLOW_SCOPE_REQUIRED`` 且不下发凭据，
+    避免 CLI 推送后才拿到远端裸拒绝。未门禁平台与未声明任务的响应保持不变。
     """
     # P0-1：tko_ 不再换上游 bot PAT；直接返回代理地址 + tko_ 本身。
     # 代理在服务端换 bot PAT 并转发；未配置代理地址则 fail-closed，绝不回落旧 PAT。
@@ -5973,6 +6131,20 @@ def get_repo_git_credential(owner: str, repo: str, user: dict = Depends(get_curr
                 "message": "接管 token 只能走 Git 代理；未配置 GRAPE_GIT_PROXY_BASE，"
                            "已拒绝下发 bot PAT"})
         from src.domains.runtime import public as _rt_proxy
+        # Issue #6174：代理档在服务端换 bot PAT 转发，推送凭据始终是那一枚 bot 令牌，
+        # 因此能力位按 bot 档读取；声明必需且能力非 True → 424（不下发代理地址）。
+        _wf_req_tko, _wf_state_tko, _wf_extra_tko = _workflow_gate_exchange(
+            _rk_t, p, "bot", request)
+        if _wf_req_tko and _wf_state_tko.get("capability") is not True:
+            log.warning("git_credential_workflow_scope_required", extra={
+                "event": "git_credential_workflow_scope_required", "provider": p,
+                "repo_key": _rk_t, "auth_mode": "git_proxy",
+                "requirement": _wf_req_tko,
+                "capability_source": _wf_state_tko.get("source") or "unknown"})
+            raise HTTPException(status_code=424, detail=_workflow_scope_required_detail(
+                _provider_display(p),
+                capability_source=_wf_state_tko.get("source") or "git_proxy",
+                requirement=_wf_req_tko))
         return {
             "provider": p,
             "username": "tko",
@@ -5987,6 +6159,8 @@ def get_repo_git_credential(owner: str, repo: str, user: dict = Depends(get_curr
             # git HTTP 请求，故 one_shot=False、ttl_enforced=True（如实标注）。
             "one_shot": False,
             "ttl_enforced": True,
+            # Issue #6174：workflow 写能力三态（仅门禁平台回执，未门禁平台为空）
+            **_wf_extra_tko,
         }
 
     # Issue #4430 review：one_shot 的前置判定必须在解析上游 token / bot 探测之前。
@@ -6034,6 +6208,26 @@ def get_repo_git_credential(owner: str, repo: str, user: dict = Depends(get_curr
         raise HTTPException(status_code=401, detail=_rbs.rebind_detail(
             "仓库 Bot Token 已失效，不再返回失效凭据；请重新绑定 Bot Token 后重试",
             provider=p, has_bot_token=_has_bot))
+    # Issue #6174：workflow 写能力回执 + 声明必需时 fail-fast（不外发凭据）。
+    # 默认（未声明）只回执不改行为——未声明任务与既有实现完全一致（零回归）。
+    # 能力位按本次直取解析的凭据档位读取；先于缓存签发完成判定，避免 424 路径落缓存。
+    _wf_req, _wf_state, _wf_extra = "", {}, {}
+    if _workflow_gate_on(p):
+        _wf_cred_source = _repo_platform_token(
+            owner, repo, user, p, with_source=True)[1]
+        _wf_req, _wf_state, _wf_extra = _workflow_gate_exchange(
+            _rk_c, p, _wf_cred_source, request,
+            user_id=str((user or {}).get("id") or ""))
+    if _wf_req and _wf_state.get("capability") is not True:
+        # 424 = 可自助修复的凭据能力缺失；换券点即阻断，避免 CLI 推送后拿到裸拒绝。
+        log.warning("git_credential_workflow_scope_required", extra={
+            "event": "git_credential_workflow_scope_required", "provider": p,
+            "repo_key": _rk_c, "requirement": _wf_req,
+            "capability_source": _wf_state.get("source") or "unknown"})
+        raise HTTPException(status_code=424, detail=_workflow_scope_required_detail(
+            _provider_display(p),
+            capability_source=_wf_state.get("source") or "unknown",
+            requirement=_wf_req))
 
     def _resolve() -> dict:
         """凭据解析全链（token 解析 + bot 探活 + clone 参数派生）——#6331 缓存单元。
@@ -6117,6 +6311,9 @@ def get_repo_git_credential(owner: str, repo: str, user: dict = Depends(get_curr
             "bot_token_status": _bt_status,
             # Issue #5980：受控判据仓通道回执（用户 PAT，供 CLI 区分档位与审计）
             "criteria_repo": _tok_source == "criteria_user",
+            # Issue #6174：workflow 写能力三态 + 来源 + 本次是否声明必需（CLI 判定档位用；
+            # 仅门禁平台下发，未门禁平台回执与既有实现完全一致）
+            **_wf_extra,
             "auth_mode": "direct_upstream",
             "one_shot": False,
             "ttl_enforced": False,
