@@ -320,6 +320,9 @@ def query(user: Dict[str, Any], level: str = "", source: str = "", repo: str = "
     ph = ",".join("?" * len(visible))
     where = [f"repo_key IN ({ph})"]
     params: List[Any] = sorted(visible)
+    # task_id 条件的位置标记：coverage / untagged 判定按位置剔除该条件
+    # （与 where 写法解耦，见 _scope_where_params）。
+    task_cond_idx: Optional[int] = None
     if level:
         lv = level.strip().upper()
         if lv in ("WARNING", "ERROR", "CRITICAL"):
@@ -329,6 +332,7 @@ def query(user: Dict[str, Any], level: str = "", source: str = "", repo: str = "
         where.append("source=?")
         params.append(source)
     if task_id:
+        task_cond_idx = len(where)
         where.append("task_id=?")
         params.append(task_id)
     if trace_id:
@@ -375,39 +379,43 @@ def query(user: Dict[str, Any], level: str = "", source: str = "", repo: str = "
     except Exception:
         pass
 
-    field_coverage = _field_coverage(db, db_lock, where, params, drop_task_id=task_id)
+    field_coverage = _field_coverage(db, db_lock, where, params, task_cond_idx)
     untagged = False
     if task_id and total == 0:
-        untagged = not _any_tagged_rows(db, db_lock, where, params)
+        untagged = not _any_tagged_rows(db, db_lock, where, params, task_cond_idx)
 
     return {"total": total, "items": items, "facets": facets,
             "limit": limit, "offset": offset, "scoped_repos": len(visible),
             "untagged": untagged, "field_coverage": field_coverage}
 
 
-def _scope_where_params(where: List[str], params: List[Any], drop_task_id: str = "") -> Tuple[List[str], List[Any]]:
+def _scope_where_params(where: List[str], params: List[Any],
+                         task_cond_idx: Optional[int] = None) -> Tuple[List[str], List[Any]]:
     """去掉 task_id 过滤条件后的 where/params（coverage 与未打标判定共用同一范围口径）。
+
+    task_cond_idx 是 query() 构造 where 时记录的该条件位置——按位置剔除，
+    不比对 where 字面量；写法调整只影响条件自身，范围口径不会随之静默漂移。
 
     field_coverage 描述的是「范围内打标填充率」：带 task_id 过滤时行集恒等于该
     task 的行，覆盖率恒 100%/0%，没有信息量——口径与全量查询一致才有意义
     （保留 repo/level/source/trace_id/关键字/时间窗，仅剔除 task_id 等值条件）。
     """
-    if not drop_task_id:
+    if task_cond_idx is None:
         return where, params
-    scope_where = [w for w in where if w != "task_id=?"]
-    scope_params = [p for w, p in zip(where, params) if w != "task_id=?"]
+    scope_where = [w for i, w in enumerate(where) if i != task_cond_idx]
+    scope_params = [p for i, p in enumerate(params) if i != task_cond_idx]
     return scope_where, scope_params
 
 
 def _field_coverage(db, db_lock, where: List[str], params: List[Any],
-                     drop_task_id: str = "") -> Dict[str, Any]:
+                    task_cond_idx: Optional[int] = None) -> Dict[str, Any]:
     """可见范围内 task_id / runtime_id 的填充率（同一 where 除去 task_id 过滤，不含分页）。
 
     聚合失败按全零返回（可观测字段缺数字比缺字段更糟）；行数口径即范围内全量，故不设限。
     """
     zero = {"task_id": {"filled": 0, "total": 0, "ratio": 0.0},
             "runtime_id": {"filled": 0, "total": 0, "ratio": 0.0}}
-    scope_where, scope_params = _scope_where_params(where, params, drop_task_id)
+    scope_where, scope_params = _scope_where_params(where, params, task_cond_idx)
     if not scope_where:
         return zero
     try:
@@ -433,12 +441,16 @@ def _field_coverage(db, db_lock, where: List[str], params: List[Any],
         return zero
 
 
-def _any_tagged_rows(db, db_lock, where: List[str], params: List[Any]) -> bool:
+def _any_tagged_rows(db, db_lock, where: List[str], params: List[Any],
+                     task_cond_idx: Optional[int] = None) -> bool:
     """可见范围内（去掉 task_id 条件）是否存在 task_id 非空的行。
 
     存在 → 查的 task 确实无日志（无匹配）；不存在 → 范围内尚未打标（untagged）。
+    探测失败按 False 返回（→ untagged=False），与「无匹配」不可区分——刻意取舍：
+    探测异常时宁让空集合按更保守的「无匹配」解读，也不把故障放大成「全量未
+    打标」的诊断误导（与 _field_coverage 失败按全零返回同口径）。
     """
-    scope_where, scope_params = _scope_where_params(where, params, drop_task_id="1")
+    scope_where, scope_params = _scope_where_params(where, params, task_cond_idx)
     if not scope_where:
         return False
     try:
