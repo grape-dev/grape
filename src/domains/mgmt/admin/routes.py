@@ -72,6 +72,9 @@ class ConfigBody(BaseModel):
     # pydantic 会把请求体里的 devbox_relay_url 静默丢弃——保存假成功、回显恒空
     # （用户实拍复现：PUT 带值但 meta 零行）。
     devbox_relay_url: str = ""
+    # [DevBox 管理面端点 12-09] 沙箱管理面 API 端点覆盖（空=回落代码内生产常量）。
+    # 同上：模型缺字段=PUT 静默丢弃，管理台无法设置该端点。
+    devbox_api_url: str = ""
 
 
 class VerifyTokenBody(BaseModel):

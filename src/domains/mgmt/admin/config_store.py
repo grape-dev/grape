@@ -177,6 +177,10 @@ def read_public_config() -> dict:
     out["devstage_memory"] = _rt_int(_rt_meta["devstage_memory"], _fl_eff["memory"])
     out["devstage_arch"] = _rt_meta["devstage_arch"] or _fl_eff["arch"]
     out["devbox_relay_url"] = _rt_meta["devbox_relay_url"]
+    out["devbox_api_url"] = _rt_meta["devbox_api_url"]
+    out["devbox_api_url_effective"] = (
+        _rt_meta["devbox_api_url"]
+        or "https://devbox.developer.myhuaweicloud.com")
     out["runtime_task_timeout_effective"] = get_runtime_task_timeout()
     out["devstage_template_id_effective"] = get_devstage_template_id()
     out["devstage_flavor_effective"] = _fl_eff

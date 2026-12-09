@@ -259,8 +259,9 @@ elif [ -x "$VENV/bin/pip3" ]; then
 else
   "$VENV/bin/python" -m ensurepip --upgrade >/dev/null 2>&1 || true
   if ! "$VENV/bin/python" -m pip --version >/dev/null 2>&1; then
-    # 引导失败必须留痕（CS3-06）：静默 || true 会让后续 pip --version 才暴露，
-    # 排障缺因。get-pip 下载/执行各自记一行 stderr，失败可见。
+    # get-pip failures must leave a trace (CS3-06): a silent || true lets the
+    # later pip --version check surface them with no cause. Download/execute
+    # each log one stderr line so failures are visible.
     if ! curl -fsSL https://bootstrap.pypa.io/get-pip.py -o /tmp/_get-pip.py 2>/tmp/_get-pip.err; then
       warn "get-pip.py download failed: $(tr '\n' ' ' </tmp/_get-pip.err | cut -c1-160)"
     elif ! "$VENV/bin/python" /tmp/_get-pip.py >/tmp/_get-pip.out 2>/tmp/_get-pip.err; then

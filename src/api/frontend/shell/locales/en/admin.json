@@ -74,6 +74,7 @@
     "runtime_timeout_hint": "Task timeout (seconds, default 3600); engine global timeout/watchdog/stuck alert/orphan recovery derive from it. env RUNTIME_TASK_TIMEOUT overrides",
     "devstage_hint": "AI DevSpace default spec (3c6g/ARM); leave blank to keep current value. env GRAPE_DEVSTAGE_* overrides",
     "devbox_relay_hint": "Relay endpoint for DevBox auto-provision; when set, users see a 4th add-device card (AK/SK mints the API key); empty disables it",
+    "devbox_api_url_hint": "DevBox sandbox management-plane endpoint; empty falls back to the production default. Effective:",
     "effective_value": "effective {{v}} (env override)",
     "runtime_effective": "Effective value",
     "webhook_url_hint": "Public base URL (no platform path): the callback path is appended from the platform card as /webhook/&lt;platform&gt;; any /webhook/xxx here is ignored",

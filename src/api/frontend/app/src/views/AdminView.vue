@@ -330,6 +330,12 @@
               <input v-model="cfg.devbox_relay_url" placeholder="https://devstation.myhuaweicloud.com" />
             </div>
             <div class="hint">{{ t('config.devbox_relay_hint') }}</div>
+            <!-- DevBox 沙箱管理面端点（空=回落生产默认，回显 effective） -->
+            <div class="f-row">
+              <label>devbox_api_url</label>
+              <input v-model="cfg.devbox_api_url" placeholder="https://devbox.developer.myhuaweicloud.com" />
+            </div>
+            <div class="hint">{{ t('config.devbox_api_url_hint') }} {{ cfgP.devbox_api_url_effective }}</div>
           </div>
           <div class="save-bar">
             <button class="btn btn-p" :disabled="saving" @click="saveConfig">
@@ -699,6 +705,7 @@ const cfg = reactive({
   devstage_memory: '',
   devstage_arch: '',
   devbox_relay_url: '',
+  devbox_api_url: '',
 })
 const cfgP = reactive({}) // presence flags from server (placeholders only, never rendered value)
 const users = ref([])
@@ -904,7 +911,9 @@ function showCfg() {
           : String(c.devstage_memory)
       cfg.devstage_arch = c.devstage_arch || ''
       cfg.devbox_relay_url = c.devbox_relay_url || ''
+      cfg.devbox_api_url = c.devbox_api_url || ''
       cfgP.runtime_task_timeout_effective = c.runtime_task_timeout_effective || ''
+      cfgP.devbox_api_url_effective = c.devbox_api_url_effective || ''
     })
     .catch((e) => {
       toast(t('config.load_failed') + ': ' + errMsg(e), false)
@@ -922,7 +931,7 @@ function saveConfig() {
     const n = parseInt(_rtTimeout, 10)
     if (n > 0) body.runtime_task_timeout = n
   }
-  ;['devstage_template_id', 'devstage_flavor_id', 'devstage_arch', 'devbox_relay_url'].forEach(function (k) {
+  ;['devstage_template_id', 'devstage_flavor_id', 'devstage_arch', 'devbox_relay_url', 'devbox_api_url'].forEach(function (k) {
     const v = String(cfg[k] || '').trim()
     if (v) body[k] = v
   })

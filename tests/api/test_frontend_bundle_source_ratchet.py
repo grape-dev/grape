@@ -58,7 +58,7 @@ AG_AGGREGATE = "ag-ui.css"
 # 页面版本 / 注入版本 / 源指纹 / 源清单任一变，都必须同步改本表与对应页面的 ?v=。
 FROZEN = {
     "account-view.js": ("74", None, "2993bf571e761adf", ["components/BindDialog.vue", "components/CredRepoRow.vue", "components/PatDialog.vue", "views/AccountView.vue", "views/LlmCredManager.vue", "views/entries/account-view.js"]),
-    "admin-view.js": ("73", None, "e19522e7fa1b1b01", ["components/ui/AGHelp.vue", "components/ui/AGPill.vue", "lib/bot-summary.js", "views/AdminChannels.vue", "views/AdminPlatforms.vue", "views/AdminView.vue", "views/entries/admin-view.js"]),
+    "admin-view.js": ("74", None, "7dd607eac0d6a30e", ["components/ui/AGHelp.vue", "components/ui/AGPill.vue", "lib/bot-summary.js", "views/AdminChannels.vue", "views/AdminPlatforms.vue", "views/AdminView.vue", "views/entries/admin-view.js"]),
     "agent-view.js": ("56", None, "9e57401d703826c7", ["components/ui/AGButton.vue", "components/ui/AGCard.vue", "lib/engineMeta.js", "lib/stage-meta.js", "views/AgentView.vue", "views/entries/agent-view.js"]),
     "autopilot-view.js": ("83", '80', "ab429b1125e380cd", ["components/ui/AGButton.vue", "components/ui/AGCard.vue", "components/ui/AGDrawer.vue", "components/ui/AGHelp.vue", "components/ui/AGInput.vue", "components/ui/AGLazySelect.vue", "components/ui/AGModal.vue", "components/ui/AGNav.vue", "components/ui/AGPill.vue", "components/ui/AGSelect.vue", "components/ui/AGTable.vue", "components/ui/AGToast.vue", "lib/pollGuard.js", "lib/repo-key.js", "lib/repo-provider.js", "styles/bridge.css", "views/AutopilotView.vue", "views/entries/autopilot-view.js"]),
     "chat-view.js": ("74", None, "1f76d5342e5aac76", ["lib/features.js", "lib/onboard.js", "views/ChatView.vue", "views/entries/chat-view.js"]),
@@ -90,7 +90,7 @@ FROZEN = {
 # 与 FROZEN 在健康树上逐字段相同；留在这里是为了让「只重冻 FROZEN」这条路径变红。
 SHIPPED = {
     "account-view.js": ("74", None, "2993bf571e761adf", None),
-    "admin-view.js": ("73", None, "e19522e7fa1b1b01", None),
+    "admin-view.js": ("74", None, "7dd607eac0d6a30e", None),
     "agent-view.js": ("56", None, "9e57401d703826c7", None),
     "autopilot-view.js": ("83", '80', "ab429b1125e380cd", '3d75b821d9487e75'),
     "chat-view.js": ("74", None, "1f76d5342e5aac76", None),

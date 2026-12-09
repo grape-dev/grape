@@ -380,3 +380,43 @@ class TestDevboxInstallStatus:
         assert rec["id"] == rid and rec["status"] == "failed"
         assert rec["failure_reason"] == "install script exit 1"
         assert hid != rid
+
+
+class TestDevboxApiUrlOverride:
+    """[devbox_api_url 12-09] 管理面端点 meta 覆盖生效：admin 配了就走覆盖值，
+    未配置回落生产常量（QA 复审补齐面的生效用例）。"""
+
+    def test_meta_override_reaches_probe_cfg(self, monkeypatch, devbox_enabled):
+        """admin 配置 devbox_api_url → 探活 cfg.api_url 用覆盖值（不落生产常量）。"""
+        from src.domains.mgmt.routes import devbox
+        from src.domains.mgmt.user import db as user_db
+        monkeypatch.setattr(user_db, "get_meta_value",
+                            lambda k: "https://devbox.test" if k == "devbox_api_url" else "https://relay.test" if k == "devbox_relay_url" else "")
+        _seen = {}
+        monkeypatch.setattr(devbox, "_get_ak_sk", lambda u: ("ak", "sk"))
+        monkeypatch.setattr(devbox, "_existing_auto_credential", lambda o: None)
+        monkeypatch.setattr(devbox, "_relay_request", _RelayMock())
+
+        class _CaptureAdapter:
+            def list_templates(self, cfg):
+                _seen["api_url"] = cfg.get("api_url")
+                return []
+        import sys
+        monkeypatch.setitem(sys.modules, "src.domains.runtime.agents.sandbox.backends.devbox",
+                            type(sys)("devbox-fake2"))
+        fake_mod = sys.modules["src.domains.runtime.agents.sandbox.backends.devbox"]
+        fake_mod.DevBoxAdapter = _CaptureAdapter
+
+        # 空模板列表视为探活通过（templates or []），落库成败不在本用例射程；
+        # 探活 cfg 已捕获覆盖值即证。落库侧 mock 掉避免真实写库。
+        monkeypatch.setattr("src.domains.mgmt.routes.settings.create_runtime_credential",
+                            lambda body, user: {"id": 1, "token": "rta_x", "name": "n", "scope": "user"})
+        devbox.create_devbox_credential(
+            devbox.DevBoxAutoCredBody(name="t"), user=_user())
+        assert _seen.get("api_url") == "https://devbox.test"
+
+    def test_unset_falls_back_to_prod_constant(self, monkeypatch):
+        from src.domains.mgmt.routes import devbox
+        from src.domains.mgmt.user import db as user_db
+        monkeypatch.setattr(user_db, "get_meta_value", lambda k: "")
+        assert devbox._devbox_api_url() == devbox._DEVBOX_API_URL
