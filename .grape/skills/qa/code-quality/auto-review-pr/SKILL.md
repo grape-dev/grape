@@ -44,14 +44,20 @@ tools:
    echo ">>> owner=$REPO_OWNER repo=$REPO_NAME（来源：$REPO_FULL_NAME）"
    ```
    - `$GRAPE_SESSION_TOKEN` 由 CLI 自动读取，**不要打印**。
-4. **任务级临时目录初始化**（payload 路径依赖；未初始化时 `$TASK_TMP/a2a-*.json` 会退化为根目录路径，导致 §六/§七 两条交办链路同时断）——复用仓库既有三级兜底口径（`qa-cli/references/qa-runbook.md`）：`GRAPE_TASK_TMP` → `BH_AGENT_WORKSPACE/tmp` → 工作区相对目录 → `mktemp`，`mkdir -p` 失败即中止：
+4. **任务级临时目录初始化**（payload 路径依赖；未初始化时 `$TASK_TMP/a2a-*.json` 会退化为根目录路径，导致 §六/§七 两条交办链路同时断）——统一按仓库片段取任务私有目录（`TASK_TMPDIR`/`SESSION_DIR` → `mktemp -d`），不再各自维护兜底链：
+
+   > 临时目录：见仓库根 `references/temp-dir-snippet.md`（取 `TMP`/`RUN`，唯一命名）。
 
    ```bash
-   : "${TASK_TMP:=${GRAPE_TASK_TMP:-}}"
-   [ -n "$TASK_TMP" ] || TASK_TMP="${BH_AGENT_WORKSPACE:+$BH_AGENT_WORKSPACE/tmp}"
-   [ -n "$TASK_TMP" ] || TASK_TMP="./.grape-tmp/$(date +%s)-$$"
-   mkdir -p "$TASK_TMP" 2>/dev/null || TASK_TMP="$(mktemp -d 2>/dev/null)" \
-     || { echo "前置检查未通过：任务级临时目录不可写，无法落盘 a2a payload" >&2; exit 1; }
+   TMP="${TASK_TMPDIR:-${SESSION_DIR:-}}"
+   [ -n "$TMP" ] || TMP="$(mktemp -d)" || exit 1
+   mkdir -p "$TMP" 2>/dev/null || TMP="$(mktemp -d)" || exit 1
+   if ! ( : > "$TMP/.grape-write-probe.$$" ) 2>/dev/null; then
+     TMP="$(mktemp -d)" || exit 1
+   fi
+   rm -f "$TMP/.grape-write-probe.$$" 2>/dev/null
+   RUN="$(mktemp -d "$TMP/run.XXXXXX")" || exit 1
+   TASK_TMP="$RUN"            # 本文件后文的 $TASK_TMP/... 一律落在本次运行的唯一子目录
    export TASK_TMP
    ```
 

@@ -1,6 +1,6 @@
 ---
 name: impact-analysis
-version: 1.0.0
+version: 1.0.1
 description: |
   PR 全生命周期审查 + 工作流质量审查 + 影响范围评估。qa 技能的增强超集：
   在 qa 的 5 轴代码审查、Skill 审查、IaC 审查、工作流五维审查基础上，

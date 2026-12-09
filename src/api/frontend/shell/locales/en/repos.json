@@ -57,6 +57,8 @@
     "status_joined": "Joined",
     "status_not_joined": "Not Hosted",
     "status_webhook_stale": "Needs repair",
+    "status_credential_missing": "Missing push credential",
+    "bind_credential": "Bind credential",
     "repair_host": "Repair hosting",
     "repair_host_running": "Repairing…",
     "repair_host_ok": "Hosting repaired",
@@ -67,6 +69,18 @@
     "favorite": "Favorite project",
     "unfavorite": "Unfavorite",
     "favorite_failed": "Operation failed"
+  },
+  "bind": {
+    "title": "Bind hosting credential",
+    "desc": "This repository has a webhook but no push credential, so write tasks cannot run. Bind a repository-level token, or use the current account as the host (requires a bound PAT for this platform).",
+    "token_label": "Repository token",
+    "token_placeholder": "Paste a token that can push to this repository",
+    "bind_token": "Bind token",
+    "use_current": "Use current account as host",
+    "binding": "Binding…",
+    "ok": "Bound; hosting state restored",
+    "still_missing": "Submitted, but credentials are still incomplete. Please check and retry.",
+    "failed": "Bind failed, please retry later"
   },
   "managed": {
     "no_hosted": "No hosted repositories",

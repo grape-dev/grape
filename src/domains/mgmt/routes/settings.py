@@ -904,6 +904,26 @@ def update_notifications(body: NotificationPrefs, user: dict = Depends(require_n
             log.warning(f"update_notifications: repo_im flags write failed: {_e_np}")
     return {"message": "通知偏好已更新", "prefs": body.model_dump()}
 
+def _credential_state_fields(repo_key: str) -> dict:
+    """Issue #6425：凭据页展示用的托管完整性字段（缺推送凭据 → 补绑入口）。"""
+    try:
+        from src.domains.mgmt.user.db import (
+            managed_repo_credential_state, get_host_user_id)
+        _st = managed_repo_credential_state(repo_key) or {}
+    except Exception as e:
+        from src.kernel.config import log as _log
+        _log.warning(f"settings: credential state failed repo={repo_key}: {e}")
+        return {}
+    _complete = bool(_st.get("complete"))
+    _has_wh = bool(_st.get("has_webhook"))
+    return {
+        "is_hosted": _complete,
+        "credential_missing": _has_wh and not _complete,
+        "credential_missing_fields": [] if _complete else _st.get("missing", []),
+        "host_user_id": str(get_host_user_id(repo_key) or ""),
+    }
+
+
 @router.get("/gitcode-repo/{owner}/{repo}", operation_id="settings_gitcode_repo_get", summary="Get repo GitCode config", description="Returns GitCode config for a specific repo.")
 def get_gitcode_repo_config(owner: str, repo: str,
                             provider: str = Query("", description="平台（同名仓跨平台隔离用，可空）"),
@@ -969,6 +989,8 @@ def get_gitcode_repo_config(owner: str, repo: str,
         "bot_token_status": _bot_token_status,
         "webhook_url": user_db.get_webhook_url() or "",
         "bot_username": bot_username,
+        # Issue #6425：托管凭据完整性（缺推送凭据时给出缺失项，前端据此展示补绑入口）
+        **_credential_state_fields(_rk),
     }
 
 class GitCodeRepoConfig(BaseModel):
@@ -1125,6 +1147,14 @@ def update_gitcode_repo_config(owner: str, repo: str, body: GitCodeRepoConfig,
             f"该 Token 变更将影响 {len(_result['related_repos'])} 个关联仓库的跨仓信任域")
     if _scope_warnings:
         _response["scope_warnings"] = _scope_warnings
+    # Issue #6425：补绑仓库级 Token 后重算托管完整性（清 credential_missing）。
+    try:
+        from src.domains.mgmt.user.db import reconcile_credential_host_status as _recon
+        _st = _recon(repo_key) or {}
+        _response["is_hosted"] = bool(_st.get("complete"))
+        _response["missing"] = _st.get("missing", [])
+    except Exception as _re:
+        _log.warning(f"settings: reconcile host status failed repo={repo_key}: {_re}")
     return _response
 
 @router.get("/oauth", operation_id="settings_oauth_get", summary="Get GitCode OAuth config", description="Returns whether GitCode OAuth is configured (client id/redirect uri; secret masked).")

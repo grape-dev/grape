@@ -57,6 +57,8 @@
     "status_joined": "已加入",
     "status_not_joined": "未托管",
     "status_webhook_stale": "需修复托管",
+    "status_credential_missing": "缺推送凭据",
+    "bind_credential": "补绑凭据",
     "repair_host": "修复托管",
     "repair_host_running": "修复中…",
     "repair_host_ok": "托管已修复",
@@ -67,6 +69,18 @@
     "favorite": "关注项目",
     "unfavorite": "取消关注",
     "favorite_failed": "操作失败"
+  },
+  "bind": {
+    "title": "补绑托管凭据",
+    "desc": "该仓库已建立 webhook 但缺推送凭据，写仓任务无法执行。可补填仓库级 Token，或用当前账号作为托管人（需已绑定该平台的 PAT）。",
+    "token_label": "仓库级 Token",
+    "token_placeholder": "粘贴该仓库可推送的 Token",
+    "bind_token": "绑定 Token",
+    "use_current": "用当前账号作为托管人",
+    "binding": "补绑中…",
+    "ok": "已补绑，托管状态已恢复",
+    "still_missing": "已提交，但凭据仍不完整，请检查后再试",
+    "failed": "补绑失败，请稍后重试"
   },
   "managed": {
     "no_hosted": "暂无已托管的仓库",
