@@ -250,6 +250,25 @@ def test_update_pull_with_labels_denied_before_upstream(monkeypatch):
     assert _patches(calls) == [], "会话 token 无 PR 标签写权限，不得发起上游 PATCH"
 
 
+_USER_LEVEL = {"auth_type": "api_key", "id": 7, "username": "bob"}
+
+
+def test_update_pull_with_labels_403_repo_write_permission_on_user_level(monkeypatch):
+    """用户级凭据通道仍把 labels 发到上游；上游拒绝按 #4992 二分归因（会话通道的等价面）。"""
+    calls = _wire_failure(monkeypatch, _DENIED_TEXT)
+    monkeypatch.setattr(gra, "_pr_labels_via_issues", lambda p: False)
+    with pytest.raises(HTTPException) as ei:
+        gra.update_pull("grape-dev", "grape", 77, gra.PRUpdateBody(labels="bug"),
+                        user=_USER_LEVEL, p=_P)
+    exc = ei.value
+    assert exc.status_code == 403
+    assert exc.detail["error_code"] == "REPO_WRITE_PERMISSION_REQUIRED"
+    assert _DENIED_TEXT in exc.detail["message"], "上游 message 仍是主体（不替换）"
+    assert "维护者" in exc.detail["message"], "需附可行动提示"
+    pulls = [c for c in _patches(calls) if c["url"].split("?")[0].rstrip("/").endswith("/pulls/77")]
+    assert pulls and pulls[0]["body"].get("labels") == "bug", "GitCode 通道 labels 进 PATCH /pulls"
+
+
 def test_update_pull_state_only_403_keeps_token_permission_insufficient(monkeypatch):
     """非 labels 的 PR PATCH（state/title/body）403 不参与二分（#4351 契约）。
 

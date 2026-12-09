@@ -16,34 +16,34 @@ os.environ.setdefault("DEVOPS_DB_PATH", os.path.join(SRC, "data", "test_sessions
 
 from src.kernel import repo_key as rk  # noqa: E402
 
-STALE = {"username": "And-ZJ2", "id": "999999", "type": "user", "verified": False}
-REAL_BOT = {"username": "And-ZJ2", "id": "3799191", "type": "bot", "verified": True}
+STALE = {"username": "same-name-owner", "id": "999999", "type": "user", "verified": False}
+REAL_BOT = {"username": "same-name-owner", "id": "3799191", "type": "bot", "verified": True}
 
 
 class TestValidateOwnerRepoDisambiguation:
     def test_same_name_stale_bot_entry_passes(self):
-        assert rk.validate_owner_repo("And-ZJ2", "hello-blog80", [STALE]) == ""
+        assert rk.validate_owner_repo("same-name-owner", "demo-repo", [STALE]) == ""
 
     def test_provider_prefix_owner_is_normalized(self):
-        assert rk.validate_owner_repo("gitcode:And-ZJ2", "hello-blog80", [STALE]) == ""
+        assert rk.validate_owner_repo("gitcode:same-name-owner", "demo-repo", [STALE]) == ""
 
     def test_real_bot_still_rejected(self):
-        assert (rk.validate_owner_repo("And-ZJ2", "hello-blog80", [REAL_BOT])
+        assert (rk.validate_owner_repo("same-name-owner", "demo-repo", [REAL_BOT])
                 == rk.REPO_IDENTITY_ERR_OWNER_IS_BOT)
 
     def test_real_bot_with_prefix_still_rejected(self):
-        assert (rk.validate_owner_repo("gitcode:And-ZJ2", "hello-blog80", [REAL_BOT])
+        assert (rk.validate_owner_repo("gitcode:same-name-owner", "demo-repo", [REAL_BOT])
                 == rk.REPO_IDENTITY_ERR_OWNER_IS_BOT)
 
     def test_bot_entry_id_does_not_bypass_guard(self):
         # PR #3229 复审 Optional：判据只到「登记名 vs bot 凭据账号」，不掺 owner 账号 id。
         bot = dict(REAL_BOT, id="5000123")
-        assert (rk.validate_owner_repo("And-ZJ2", "hello-blog80", [bot])
+        assert (rk.validate_owner_repo("same-name-owner", "demo-repo", [bot])
                 == rk.REPO_IDENTITY_ERR_OWNER_IS_BOT)
 
     def test_explicit_non_bot_type_passes(self):
         bot = dict(REAL_BOT, type="user")
-        assert rk.validate_owner_repo("And-ZJ2", "hello-blog80", [bot]) == ""
+        assert rk.validate_owner_repo("same-name-owner", "demo-repo", [bot]) == ""
 
     def test_legacy_plain_name_list_still_rejects(self):
         # 旧口径（纯字符串名单）安全边界不变。
@@ -52,14 +52,14 @@ class TestValidateOwnerRepoDisambiguation:
                 == rk.REPO_IDENTITY_ERR_OWNER_IS_BOT)
 
     def test_unrelated_owner_passes(self):
-        assert rk.validate_owner_repo("someone_else", "hello-blog80", [REAL_BOT]) == ""
+        assert rk.validate_owner_repo("someone_else", "demo-repo", [REAL_BOT]) == ""
 
     def test_org_repo_owner_zero_regression(self):
         assert rk.validate_owner_repo("grape-dev", "grape", [REAL_BOT]) == ""
 
 
 class TestRepoTokenDisambiguation:
-    def _token_result(self, owner, records, repo="hello-blog80"):
+    def _token_result(self, owner, records, repo="demo-repo"):
         from unittest.mock import patch
         from fastapi import HTTPException
         from src.api import git_repo_api as g
@@ -72,24 +72,24 @@ class TestRepoTokenDisambiguation:
                 return e
 
     def test_bare_owner_same_name_passes_validation(self):
-        e = self._token_result("And-ZJ2", [STALE])
+        e = self._token_result("same-name-owner", [STALE])
         # 越过 400 身份校验（后续落 403/424 属鉴权/凭据层，证明未被误拦）。
-        assert e is None or e.status_code != 400
+        assert e is not None and e.status_code == 424, "越过 400 后应停在 424 凭据层"
 
     def test_prefixed_owner_same_name_passes_validation(self):
-        e = self._token_result("gitcode:And-ZJ2", [STALE])
-        assert e is None or e.status_code != 400
+        e = self._token_result("gitcode:same-name-owner", [STALE])
+        assert e is not None and e.status_code == 424, "越过 400 后应停在 424 凭据层"
 
     def test_real_bot_owner_rejected_400(self):
-        e = self._token_result("And-ZJ2", [REAL_BOT])
+        e = self._token_result("same-name-owner", [REAL_BOT])
         assert e is not None and e.status_code == 400
         assert e.detail.get("error_code") == rk.REPO_IDENTITY_ERR_OWNER_IS_BOT
 
     def test_org_repo_zero_regression(self):
         e = self._token_result("grape-dev", [REAL_BOT], repo="grape")
-        assert e is None or e.status_code != 400
+        assert e is not None and e.status_code == 424, "越过 400 后应停在 424 凭据层"
 
-    def _capture_ident_and_rk(self, owner, records, repo="hello-blog80"):
+    def _capture_ident_and_rk(self, owner, records, repo="demo-repo"):
         """跑到 scope 判定处截获 ident / rk（真实 _repo_token 链路，不桩身份校验）。"""
         from unittest.mock import patch
         from fastapi import HTTPException
@@ -117,10 +117,10 @@ class TestRepoTokenDisambiguation:
     def test_prefixed_owner_yields_no_double_prefix_key(self):
         # Required（PR #3229 复审）：`gitcode:<owner>` 与裸 owner 必须落到同一个 ident/rk，
         # 否则 to_repo_key 见冒号原样返回 → gitcode:gitcode:<owner>/<repo>（scope 403 / 审计错键）。
-        bare = self._capture_ident_and_rk("And-ZJ2", [STALE])
-        prefixed = self._capture_ident_and_rk("gitcode:And-ZJ2", [STALE])
-        assert bare["ident"] == prefixed["ident"] == "gitcode:And-ZJ2/hello-blog80"
-        assert bare["rk"] == prefixed["rk"] == "gitcode:And-ZJ2/hello-blog80"
+        bare = self._capture_ident_and_rk("same-name-owner", [STALE])
+        prefixed = self._capture_ident_and_rk("gitcode:same-name-owner", [STALE])
+        assert bare["ident"] == prefixed["ident"] == "gitcode:same-name-owner/demo-repo"
+        assert bare["rk"] == prefixed["rk"] == "gitcode:same-name-owner/demo-repo"
         assert "gitcode:gitcode:" not in prefixed["rk"]
         assert not prefixed["rk"].startswith("gitcode:gitcode:")
 
@@ -133,14 +133,14 @@ class TestBotIdentityResolutionFailOpen:
         g._bot_names_cache.update({"ts": 0.0, "provider": "", "names": []})
         g._bot_identity_cache.clear()
         with patch("src.domains.mgmt.public.get_global_bot_usernames_for",
-                   return_value=["And-ZJ2"]), \
+                   return_value=["same-name-owner"]), \
              patch("src.domains.mgmt.public.get_global_bot_account_identity",
                    return_value=None):
-            records = g._bot_account_usernames("gitcode", "And-ZJ2")
-        assert records and records[0]["username"] == "And-ZJ2"
+            records = g._bot_account_usernames("gitcode", "same-name-owner")
+        assert records and records[0]["username"] == "same-name-owner"
         assert records[0]["verified"] is False
         # 解析失败不误拦：同名 owner 仍放行。
-        assert rk.validate_owner_repo("And-ZJ2", "hello-blog80", records) == ""
+        assert rk.validate_owner_repo("same-name-owner", "demo-repo", records) == ""
 
     def test_mgmt_facade_returns_none_without_bot_token(self):
         from unittest.mock import patch
@@ -148,7 +148,7 @@ class TestBotIdentityResolutionFailOpen:
 
         with patch("src.domains.mgmt.user.db.get_global_bot_token_for",
                    return_value=""):
-            assert p.get_global_bot_account_identity("gitcode", "And-ZJ2") is None
+            assert p.get_global_bot_account_identity("gitcode", "same-name-owner") is None
 
     def test_mgmt_facade_marks_mismatched_registration_as_user(self):
         from unittest.mock import patch
@@ -162,10 +162,10 @@ class TestBotIdentityResolutionFailOpen:
                    return_value="tok"), \
              patch("src.domains.mgmt.vcs.factory.create_provider",
                    return_value=_Prov()):
-            rec = p.get_global_bot_account_identity("gitcode", "And-ZJ2")
+            rec = p.get_global_bot_account_identity("gitcode", "same-name-owner")
         # 凭据账号 id（42）属于另一个账号，不回填到登记名记录（PR #3229 复审 Optional：
         # 记录不得混用两个账号的 id）。
-        assert rec == {"username": "And-ZJ2", "type": "user", "verified": False}
+        assert rec == {"username": "same-name-owner", "type": "user", "verified": False}
 
     def test_mgmt_facade_logs_resolution_failure_without_credential(self):
         from unittest.mock import MagicMock, patch
@@ -181,10 +181,10 @@ class TestBotIdentityResolutionFailOpen:
              patch("src.domains.mgmt.vcs.factory.create_provider",
                    return_value=_Prov()), \
              patch.object(p, "log", fake_log):
-            assert p.get_global_bot_account_identity("gitcode", "And-ZJ2") is None
+            assert p.get_global_bot_account_identity("gitcode", "same-name-owner") is None
         assert fake_log.debug.called, "resolution failure must leave a log record"
         _msg = " ".join(str(a) for a in fake_log.debug.call_args_list[0][0])
-        assert "gitcode" in _msg and "And-ZJ2" in _msg
+        assert "gitcode" in _msg and "same-name-owner" in _msg
         assert "SECRET-TOKEN-VALUE" not in _msg, "log must never carry the bot token"
 
     def test_mgmt_facade_logs_token_lookup_failure(self):
@@ -195,10 +195,10 @@ class TestBotIdentityResolutionFailOpen:
         with patch("src.domains.mgmt.user.db.get_global_bot_token_for",
                    side_effect=RuntimeError("db down")), \
              patch.object(p, "log", fake_log):
-            assert p.get_global_bot_account_identity("gitcode", "And-ZJ2") is None
+            assert p.get_global_bot_account_identity("gitcode", "same-name-owner") is None
         assert fake_log.debug.called
         _msg = " ".join(str(a) for a in fake_log.debug.call_args_list[0][0])
-        assert "gitcode" in _msg and "And-ZJ2" in _msg
+        assert "gitcode" in _msg and "same-name-owner" in _msg
 
 class TestBotIdentityProbeScope:
     def test_non_matching_owner_does_not_probe(self):
@@ -206,7 +206,7 @@ class TestBotIdentityProbeScope:
         from src.api import git_repo_api as g
 
         g._bot_names_cache.update({"ts": __import__("time").monotonic(),
-                                   "provider": "gitcode", "names": ["And-ZJ2"]})
+                                   "provider": "gitcode", "names": ["same-name-owner"]})
         g._bot_identity_cache.clear()
         with patch("src.domains.mgmt.public.get_global_bot_account_identity",
                    side_effect=AssertionError("must not probe non-matching owner")):
@@ -216,8 +216,8 @@ class TestBotIdentityProbeScope:
         from src.api import git_repo_api as g
 
         g._bot_names_cache.update({"ts": __import__("time").monotonic(),
-                                   "provider": "gitcode", "names": ["And-ZJ2"]})
-        assert g._bot_account_usernames("gitcode") == ["And-ZJ2"]
+                                   "provider": "gitcode", "names": ["same-name-owner"]})
+        assert g._bot_account_usernames("gitcode") == ["same-name-owner"]
 
 
 class TestRepoTokenRealResolutionChain:
@@ -245,27 +245,27 @@ class TestRepoTokenRealResolutionChain:
 
         self._reset_caches(g)
         with patch("src.domains.mgmt.public.get_global_bot_usernames_for",
-                   return_value=["And-ZJ2"]), \
+                   return_value=["same-name-owner"]), \
              patch("src.domains.mgmt.user.db.get_global_bot_token_for",
                    return_value="SECRET-TOKEN-VALUE"), \
              patch("src.domains.mgmt.vcs.factory.create_provider",
                    return_value=_Prov()):
             try:
-                g._repo_token("And-ZJ2", "hello-blog80", {"auth_type": "api_key"}, "gitcode")
+                g._repo_token("same-name-owner", "demo-repo", {"auth_type": "api_key"}, "gitcode")
                 return None
             except HTTPException as e:
                 return e
 
     def test_registered_name_equals_credential_login_is_rejected_400(self):
         # 登记名与 bot 凭据所属账号同名 → 确认为 bot 账号，真实 bot 仍 400。
-        e = self._resolve("And-ZJ2")
+        e = self._resolve("same-name-owner")
         assert e is not None and e.status_code == 400
         assert e.detail.get("error_code") == rk.REPO_IDENTITY_ERR_OWNER_IS_BOT
 
     def test_registered_name_differs_from_credential_login_passes(self):
         # 登记名陈旧/错配（凭据属于 grape_bot）→ 不足以认定同名属主为 bot → 越过 400。
         e = self._resolve("grape_bot")
-        assert e is None or e.status_code != 400
+        assert e is not None and e.status_code == 424, "越过 400 后应停在 424 凭据层"
 
 
 class TestBotIdentityCacheBound:

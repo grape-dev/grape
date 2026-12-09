@@ -1081,8 +1081,10 @@ def _bot_account_usernames(provider: str, owner: str = "") -> list:
 
 
 _bot_identity_cache: dict = {}
-# 容量上限：按 (provider, username) 累积的进程内缓存，长生命周期进程里不加界会缓增。
-_BOT_IDENTITY_CACHE_MAX = 1024
+# 容量上界只用于防无界增长，不是实测的最优容量：每进程 (provider, bot 登记名)
+# 峰值规模与命中该路径的上游 `/user` 时延都还没测（<undecided: 待测峰值规模>），
+# 因此与 `_REPO_404_STATE_MAX` 同口径给 env 覆盖，运营可按观测调大/调小。
+_BOT_IDENTITY_CACHE_MAX = max(1, int(os.environ.get("GRAPE_BOT_IDENTITY_CACHE_MAX", "1024")))
 
 
 def _bot_identity_cache_trim(now: float) -> None:
