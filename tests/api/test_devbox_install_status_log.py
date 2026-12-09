@@ -53,8 +53,21 @@ def test_no_record_shape_stays(monkeypatch):
 
 def test_succeeded_record_carries_credential_name(monkeypatch):
     """安装完成回显展示凭据名（12-08 裁定）：install-status 须下发 credential_name
-    （LEFT JOIN runtime_credentials.name，凭据吊销后仍可显示）。"""
-    _patch_db(monkeypatch, (5, "succeeded", "", "", "", "154-pull", "devbox-cred-9"))
+    （经 runtime.public 具名读补列，凭据吊销后仍可显示）。"""
+    _patch_db(monkeypatch, (5, "succeeded", "", "", "", "154-pull", 9))
+    monkeypatch.setattr(
+        "src.domains.runtime.public.read_one_any",
+        lambda name, params: ("devbox-cred-9", "user"))
     out = devbox.devbox_credentials_install_status({"username": "zj"})["record"]
     assert out["credential_name"] == "devbox-cred-9"
     assert out["device_name"] == ""  # 设备名可为空——回显不依赖它
+
+
+def test_succeeded_record_survives_cred_seam_failure(monkeypatch):
+    """凭据名补列失败不炸轮询（display-only 降级为空名并留 warning 线索）。"""
+    _patch_db(monkeypatch, (5, "succeeded", "", "", "", "154-pull", 9))
+    def _boom(name, params):
+        raise RuntimeError("cross-db shadow")
+    monkeypatch.setattr("src.domains.runtime.public.read_one_any", _boom)
+    out = devbox.devbox_credentials_install_status({"username": "zj"})["record"]
+    assert out["credential_name"] == ""

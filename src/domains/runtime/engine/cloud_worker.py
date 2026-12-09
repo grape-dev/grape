@@ -547,9 +547,12 @@ async def _probe_sandbox_egress(sandbox, srv_env: dict) -> "tuple[bool, str, str
         _pt = max(3, int(os.environ.get("CLOUD_WORKER_SANDBOX_PROBE_TIMEOUT", "60") or 60))
     except Exception:  # noqa: BLE001 - 脏值回落默认
         _pt = 60
+    import shlex as _shlex_probe
+    # 候选来自 env/provider 配置，未引用直接拼 curl 会因空格/元字符断探针（CS3-08）
+    _probe_url_q = _shlex_probe.quote(probe_url)
     try:
         probe = await asyncio.to_thread(
-            lambda: run_cmd(f"curl -s -m {_pt} -o /dev/null -w '%{{http_code}}' {probe_url}",
+            lambda: run_cmd(f"curl -s -m {_pt} -o /dev/null -w '%{{http_code}}' {_probe_url_q}",
                             timeout=_pt + 10))
         out = ""
         if hasattr(probe, "wait") and callable(getattr(probe, "wait")):

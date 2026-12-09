@@ -57,6 +57,7 @@ while [ $# -gt 0 ]; do
 done
 
 log() { echo "[install-pull] $*"; }
+warn() { echo "[install-pull] Warning: $*" >&2; }
 fail() { echo "[install-pull] Error: $*" >&2; exit 1; }
 
 if [ -z "$TOKEN" ]; then
@@ -258,7 +259,13 @@ elif [ -x "$VENV/bin/pip3" ]; then
 else
   "$VENV/bin/python" -m ensurepip --upgrade >/dev/null 2>&1 || true
   if ! "$VENV/bin/python" -m pip --version >/dev/null 2>&1; then
-    curl -fsSL https://bootstrap.pypa.io/get-pip.py | "$VENV/bin/python" >/dev/null 2>&1 || true
+    # 引导失败必须留痕（CS3-06）：静默 || true 会让后续 pip --version 才暴露，
+    # 排障缺因。get-pip 下载/执行各自记一行 stderr，失败可见。
+    if ! curl -fsSL https://bootstrap.pypa.io/get-pip.py -o /tmp/_get-pip.py 2>/tmp/_get-pip.err; then
+      warn "get-pip.py download failed: $(tr '\n' ' ' </tmp/_get-pip.err | cut -c1-160)"
+    elif ! "$VENV/bin/python" /tmp/_get-pip.py >/tmp/_get-pip.out 2>/tmp/_get-pip.err; then
+      warn "get-pip.py bootstrap failed: $(tail -2 /tmp/_get-pip.err | tr '\n' ' ' | cut -c1-160)"
+    fi
   fi
   if ! "$VENV/bin/python" -m pip --version >/dev/null 2>&1; then
     fail "pip not usable in venv; remove $VENV and retry"

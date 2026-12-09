@@ -23,8 +23,15 @@ router = APIRouter(tags=["devbox"])
 
 # 官方管理页路径（清理失败的跳转目标；relay 域下固定路径，测试环境同构）
 _KEYS_PAGE_PATH = "/space/devbox/apikey"
-# 沙箱管理面（生产；探活/落凭据用。测试环境差异走 admin 后续扩展，本版固定生产）
+# 沙箱管理面默认端点（生产）。测试/自部署环境差异走 admin 配置（meta
+# devbox_api_url），未配置回落本常量（同 devbox_relay_url 的 meta 优先模式）。
 _DEVBOX_API_URL = "https://devbox.developer.myhuaweicloud.com"
+
+
+def _devbox_api_url() -> str:
+    """管理面端点：admin 配置优先，未配置回落生产常量。"""
+    from src.domains.mgmt.user.db import get_meta_value
+    return (get_meta_value("devbox_api_url") or "").strip() or _DEVBOX_API_URL
 
 
 def _relay_base() -> str:
@@ -241,16 +248,26 @@ def devbox_credentials_install_status(user: dict = Depends(require_org_member_or
     from src.kernel.session_manager import db, db_lock
     with db_lock:
         c = db.cursor()
-        # 用户视角最新一条（pending->dispatched->终态；P0 回收的 aborted 也算终态）
+        # 用户视角最新一条（pending->dispatched->终态；P0 回收的 aborted 也算终态）。
+        # 凭据名列不 JOIN runtime_credentials（A11：mgmt 进程在三库拓扑下连的是本域
+        # 空影表，JOIN 结果恒空）——取 credential_id 后走 runtime.public 具名读补列，
+        # 同 install.py host 列表口径。
         c.execute("SELECT r.id, r.status, r.device_name, r.failure_reason, "
-                  "r.log_excerpt, h.name, rc.name FROM grape_t_install_records r "
+                  "r.log_excerpt, h.name, r.credential_id FROM grape_t_install_records r "
                   "LEFT JOIN grape_t_install_hosts h ON h.id = r.host_id "
-                  "LEFT JOIN runtime_credentials rc ON rc.id = r.credential_id "
                   "WHERE r.owner_name=? ORDER BY r.id DESC LIMIT 1", (owner,))
         row = c.fetchone()
     if not row:
         return {"record": None}
-    rid, status, device, reason, excerpt, host, cred_name = row
+    rid, status, device, reason, excerpt, host, cred_id = row
+    cred_name = ""
+    if cred_id:
+        from src.domains.runtime import public as _rt_pub
+        try:
+            _brief = _rt_pub.read_one_any("runtime_credential_brief_by_id", (cred_id,))
+            cred_name = (_brief[0] if _brief else "") or ""
+        except Exception as e:  # noqa: BLE001 - join is display-only
+            log.warning(f"devbox: install-status cred join failed (id={cred_id}): {e}")
     _failed = status in ("failed", "aborted")
     # 2026-12-07：页面只显示 failure_reason 时，真因（脚本 tail）等于被藏起来。
     # 尾 8 行随记录下发；仅终态失败给，成功不给（省载荷）。
@@ -308,7 +325,7 @@ def create_devbox_credential(body: DevBoxAutoCredBody,
 
     # 探活：Key 有效但管理面不通不落凭据（防「凭据建了 Provider 死」）
     from src.domains.runtime.agents.sandbox.backends.devbox import DevBoxAdapter
-    probe_cfg = {"api_url": _DEVBOX_API_URL, "api_key": api_key}
+    probe_cfg = {"api_url": _devbox_api_url(), "api_key": api_key}
     templates = []
     try:
         templates = DevBoxAdapter().list_templates(probe_cfg) or []
@@ -335,7 +352,7 @@ def create_devbox_credential(body: DevBoxAutoCredBody,
                 name=(body.name or "").strip() or key_name,
                 scope=body.scope, repo_key=body.repo_key,
                 cred_type="sandbox", platform="devbox",
-                platform_endpoint=_DEVBOX_API_URL,
+                platform_endpoint=_devbox_api_url(),
                 platform_api_key=api_key,
                 max_sandboxes=_ms,
                 platform_extra_config=extra),
