@@ -782,6 +782,7 @@ def _engine_health_entry(runtime_id, node_tag: str) -> dict:
              "health_reason": health_reason, "node": node_tag}
     # Issue #5208：场景编辑页与派发拒绝错误体共用同一判定入口——逐引擎补
     # heartbeat/阈值/失败率/连败/命中规则/未达标差距（只读，不触发现算落表）。
+    _dispatch_degraded = False
     try:
         from src.domains.runtime.engine.dispatch_decision import evaluate_engine_dispatch
         _dec = evaluate_engine_dispatch(rid, allow_compute=False)
@@ -821,7 +822,26 @@ def _engine_health_entry(runtime_id, node_tag: str) -> dict:
                                f"距今 {_hb.get('age_seconds')}s，阈值 "
                                f"{_hb.get('timeout_seconds')}s）")
     except Exception as _de:
+        _dispatch_degraded = True
         log.warning(f"engine-status: dispatch decision failed runtime={rid}: {_de}")
+    # Issue #4848：引擎卡片双维度——「健康分」与「是否被拒派」分开透出，避免
+    # online + 低分被误读为可派发（历史上 score<30 但 status=online 即长期零吞吐）。
+    # 派发判定可用时取反 dispatch_eligible（与派发错误体同源同口径）；判定降级、
+    # 健康档缺失或不可达时一律按「拒派/未知」透出，不伪造「可派发」。
+    _eligible = entry.get("dispatch_eligible")
+    if _eligible is None:
+        _unknown = (bool(health_degraded) or bool(_dispatch_degraded)
+                    or health_score is None or bool(query_failed))
+        entry["dispatch_blocked"] = bool(
+            health_abnormal or _unknown or reachability != "reachable")
+        # 原因优先保留结构化 health_reason（engine_missing 等），未知才回退兜底。
+        entry["dispatch_block_reason"] = (
+            entry.get("health_reason") or "health_unavailable")
+    else:
+        entry["dispatch_blocked"] = not bool(_eligible)
+        entry["dispatch_block_reason"] = ("" if _eligible
+                                          else (entry.get("reason_code")
+                                                or entry.get("health_reason") or ""))
     return entry
 
 
@@ -1076,7 +1096,7 @@ def _scene_engine_status_cached(scene_id: str, cfg_nodes: list, repo_key: str = 
 
 @router.get("/{scene_id}/engine-status", operation_id="scenes_engine_status",
             summary="Scene engine online status",
-            description="On-demand engine probe for one scene (moved out of /scenes/with-pipeline, Issue #501). Returns offline_nodes / sre_unbound / all_offline for the given scene; probe failures degrade to no-warning. Issue #3508: adds per-engine structured health entries engines:[{id, name, health_score, reachability, reason, node}] plus low_score_nodes (engines reachable but below health threshold, distinct from physically unreachable offline_nodes); internal query errors degrade to 2xx {degraded, error} instead of a raw 500. Issue #4506: health-score read failures are marked explicitly — engines[] carry health_degraded/health_error, the payload adds degraded_nodes/health_unavailable, and degraded engines are never counted as offline/low-score. health_unavailable is the scene-wide flag: true when degraded_nodes is non-empty, and also true on the global-failure fallback where the whole status query failed (degraded=true, degraded_nodes empty).")
+            description="On-demand engine probe for one scene (moved out of /scenes/with-pipeline, Issue #501). Returns offline_nodes / sre_unbound / all_offline for the given scene; probe failures degrade to no-warning. Issue #3508: adds per-engine structured health entries engines:[{id, name, health_score, reachability, reason, node}] plus low_score_nodes (engines reachable but below health threshold, distinct from physically unreachable offline_nodes); internal query errors degrade to 2xx {degraded, error} instead of a raw 500. Issue #4506: health-score read failures are marked explicitly — engines[] carry health_degraded/health_error, the payload adds degraded_nodes/health_unavailable, and degraded engines are never counted as offline/low-score. health_unavailable is the scene-wide flag: true when degraded_nodes is non-empty, and also true on the global-failure fallback where the whole status query failed (degraded=true, degraded_nodes empty). Issue #4848: each engine entry also carries dispatch_blocked (bool) and dispatch_block_reason — the inverse of dispatch_eligible when the decision is available, and blocked/unknown when the health record is missing, a dispatch decision degrades or the runtime is unreachable.")
 def get_scene_engine_status(scene_id: str, user: dict = Depends(get_current_user_or_api_key), repo: str = ""):
     """返回单个场景的引擎在线状态（需求中心弹窗选中场景时按需调用，1 场景 × M 节点）。
 

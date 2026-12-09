@@ -114,6 +114,11 @@ jobs:
         # 同一套件同时守 old takeover-context 端点（同类未收口明文面）的归属校验与脱敏。
         run: |
           python -m pytest -q tests/runtime/test_issue_6083_task_detail_access.py
+      - name: "Issue #4848 sandbox engine health self-heal (pytest)"
+        # PR #3232 QA REQ-D15：新增自愈/双维度回归套件此前只在本地跑；显式清单制
+        # CI 无入口，自愈五条件与 dispatch_blocked 两向断言静默回归不可见。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_4848_sandbox_health_selfheal.py
       - name: Issue timeline trace-event fold (pytest)
         # Trace rows carry no payload in the detail-page feed; the route must
         # resolve origin_event_seq / retry_count before the frontend folds them.

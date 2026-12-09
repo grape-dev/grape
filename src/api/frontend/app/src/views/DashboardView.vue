@@ -3123,6 +3123,12 @@ function classifyEngineHealth(h) {
     (h.health_abnormal === true || REASON_CODES.indexOf(h.health_reason) >= 0)
   return { unreachable, lowScore, cls: unreachable ? 'red' : lowScore ? 'yellow' : 'green' }
 }
+// Issue #4848：卡片双维度——「健康分」与「是否被拒派」分开表达。后端 engine-status
+// 已给 dispatch_blocked（取反派发判定 dispatch_eligible），此处置于可达引擎上，
+// 避免 online + 低分被误读为「健康、只是没排到」。
+function engineDispatchBlocked(h) {
+  return !!(h && h.reachability === 'reachable' && h.dispatch_blocked === true)
+}
 const engineHealthMap = computed(function () {
   const m = {}
   const d = sceneEngineHealth.value.data
@@ -3155,14 +3161,17 @@ function engineHealthChipHtml(node) {
   if (!entries.length) return ''
   const chips = entries.map(function (e) {
     const c = classifyEngineHealth(e)
+    const _score = e.health_score != null ? ' ' + t('engine_score', { score: e.health_score }) : ''
     const label = c.unreachable
       ? t('engine_unreachable')
       : c.lowScore
-        ? t('engine_low_score') + (e.health_score != null ? ' ' + t('engine_score', { score: e.health_score }) : '')
-        : t('engine_ok') + (e.health_score != null ? ' ' + t('engine_score', { score: e.health_score }) : '')
+        ? t('engine_low_score') + _score
+        : t('engine_ok') + _score
+    // Issue #4848：健康分与拒派态并列——可达但被派发闸拒派时追加显式标记。
+    const _blocked = engineDispatchBlocked(e) ? ' · ' + t('engine_dispatch_blocked') : ''
     const _rt = engineReasonText(e)
     const tip = esc((e.name || '') + (_rt ? ': ' + _rt : ''))
-    return `<span class="dbv-engbadge ${c.cls}" title="${tip}">${esc(e.name || '')} · ${esc(label)}</span>`
+    return `<span class="dbv-engbadge ${c.cls}" title="${tip}">${esc(e.name || '')} · ${esc(label + _blocked)}</span>`
   })
   return `<div class="dbv-enghealth">${chips.join(' ')}</div>`
 }
@@ -3172,7 +3181,8 @@ function engineModalHealthChip(e) {
   if (!h) return ''
   const c = classifyEngineHealth(h)
   const label = c.unreachable ? t('engine_unreachable') : c.lowScore ? t('engine_low_score') : t('engine_ok')
-  return `<span class="dbv-engbadge ${c.cls}" title="${esc(engineReasonText(h))}">${esc(label)}${h.health_score != null ? ' ' + t('engine_score', { score: h.health_score }) : ''}</span>`
+  const _blocked = engineDispatchBlocked(h) ? ' · ' + t('engine_dispatch_blocked') : ''
+  return `<span class="dbv-engbadge ${c.cls}" title="${esc(engineReasonText(h))}">${esc(label + _blocked)}${h.health_score != null ? ' ' + t('engine_score', { score: h.health_score }) : ''}</span>`
 }
 
 // ═══ 场景链（卡片上的技能链展示） ═══

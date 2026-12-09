@@ -357,6 +357,7 @@
   "engine_unreachable": "Unreachable",
   "engine_ok": "Healthy",
   "engine_score": "{score} pts",
+  "engine_dispatch_blocked": "not dispatchable",
   "engine_reason_low_score": "Low health score (below dispatch threshold)",
   "engine_reason_consecutive_failures": "Too many consecutive failures",
   "engine_reason_heartbeat_lost": "Heartbeat lost",

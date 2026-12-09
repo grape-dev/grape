@@ -357,6 +357,7 @@
   "engine_unreachable": "物理不可达",
   "engine_ok": "健康",
   "engine_score": "{score}分",
+  "engine_dispatch_blocked": "拒派中",
   "engine_reason_low_score": "健康分不足（低于派发阈值）",
   "engine_reason_consecutive_failures": "连续失败过多",
   "engine_reason_heartbeat_lost": "心跳丢失",
