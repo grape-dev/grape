@@ -132,6 +132,9 @@ class _DomainDbProxy:
 
 _rt_db = _DomainDbProxy()
 
+# 纯读游标：三库自有 DSN 下走独立连接，不陪跑进程级 db_lock（见 db_read.py 说明）。
+from src.domains.runtime.db_read import runtime_read
+
 
 from src.api.time_utils import normalize_event_time
 
@@ -365,12 +368,12 @@ def _pr_card_review_map(rows: list) -> dict:
 
 def _query_pr_subscription_events(repo_keys: list[str]) -> list[dict]:
     """查 PR 订阅事件（issue_id LIKE '#pr_%'），按 PR 号聚合为伪卡片。"""
-    from src.kernel.session_manager import db, db_lock
     items = []
     placeholders = ",".join("?" * len(repo_keys))
-    with db_lock:
-        c = _rt_db.cursor()
-        _review_rows: list = []
+    # 纯读出锁：PR 订阅事件是全仓扫描（实测 7k 行 + display_meta），原实现整段
+    # 持进程级 db_lock 2~4.5s，是本机所有路由排队的主因（见 db_read.py）。
+    _review_rows: list = []
+    with runtime_read(_rt_db) as c:
         try:
             c.execute(
                 f"SELECT seq, issue_id, event_type, agent_type, title, actor, summary, status, created_at, result, scene_id "
@@ -566,8 +569,7 @@ def _issue_stage_map(repo_keys: list[str], numbers: list[str] = None) -> dict:
     # internal_id 与 status 才能钉在同一行，pipeline 内嵌业务状态按同一主键回读。
     _order_sql, _order_params = _repo_key_priority_order(repo_keys)
     try:
-        with db_lock:
-            c = _rt_db.cursor()
+        with runtime_read(_rt_db) as c:
             c.execute(
                 f"SELECT id, issue_number, stage, owner_agent, assignee, a2a_seq, scene_id, "
                 f"parent_issue_id, is_subtask_mode, scene_user_id, allow_scene_override, org_id "
@@ -598,8 +600,7 @@ def _issue_stage_map(repo_keys: list[str], numbers: list[str] = None) -> dict:
         _iid_clause = f" AND issue_id IN ({','.join('?' * len(_iids))})"
         _iid_params = _iids
     try:
-        with db_lock:
-            c = _rt_db.cursor()
+        with runtime_read(_rt_db) as c:
             c.execute(
                 f"SELECT issue_id, stage, owner_agent, assignee, a2a_seq, scene_id, "
                 f"parent_issue_id, is_subtask_mode, scene_user_id, allow_scene_override "
@@ -651,8 +652,7 @@ def _task_status_map(repo_keys: list[str], numbers: list[str] = None) -> dict:
         _num_clause = f" AND issue_number IN ({','.join('?' * len(numbers))})"
         _num_params = list(numbers)
     _order_sql, _order_params = _repo_key_priority_order(repo_keys)
-    with db_lock:
-        c = _rt_db.cursor()
+    with runtime_read(_rt_db) as c:
         try:
             c.execute(f"SELECT issue_number, status FROM issue WHERE repo_key IN ({placeholders}){_num_clause} "
                       f"ORDER BY {_order_sql}",
@@ -819,8 +819,7 @@ def _group_events_by_issue(repo_keys: list[str], numbers: "list[str] | None" = N
             return IssueEventGroups()
         _num_clause = f" AND issue_id IN ({','.join('?' * len(_iids))})"
         _num_params = _iids
-    with db_lock:
-        c = _rt_db.cursor()
+    with runtime_read(_rt_db) as c:
         try:
             # Issue #1938：补取 result 列（与事件列表/详情/PR 订阅三处调用点同口径），
             # 供 fetch_display_meta 兜底识别存量（#587 时代）补偿记录的历史固定文案。
