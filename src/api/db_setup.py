@@ -74,6 +74,10 @@ from src.domains.mgmt.schema_ddl import (
     _ORG_DISPATCH_COMMENT_OUTBOX_DDL,
     _ORG_CONTEXT_SNAPSHOT_DDL,
     _ORG_CONTEXT_DDL,
+    _INSTALL_HOSTS_DDL,
+    _INSTALL_RECORDS_DDL,
+    _INSTALL_RECORDS_IDX_DDL,
+    _INSTALL_RECORDS_STATUS_IDX_DDL,
 )
 from src.domains.runtime.schema_ddl import (
     _EVENTS_TABLE_DDL,
@@ -638,6 +642,15 @@ _NEW_TABLES.extend([
 # 存量库建表由注册式迁移 202611280001 完成（_NEW_TABLES 只在新装库首跑）。
 _NEW_TABLES.extend([
     ("grape_t_beta_apply_email", _BETA_APPLY_EMAIL_DDL),
+])
+
+# [devbox pull-worker 机器池 2026-12] 安装机池 + 安装记录（存量库由注册式迁移
+# 202612070004 补建；写路径 mgmt/routes/install.py 同域读写）。
+_NEW_TABLES.extend([
+    ("grape_t_install_hosts", _INSTALL_HOSTS_DDL),
+    ("grape_t_install_records", _INSTALL_RECORDS_DDL),
+    ("grape_t_install_records_host_status_idx", _INSTALL_RECORDS_IDX_DDL),
+    ("grape_t_install_records_status_idx", _INSTALL_RECORDS_STATUS_IDX_DDL),
 ])
 
 # grape_accounts 的「活跃 email 唯一」索引由迁移模块
@@ -14593,6 +14606,63 @@ register_migration(
     fn=_fn_create_org_repo_sync_table,
     post_check=_postcheck_org_repo_sync_table,
 )
+
+# ===== [devbox pull-worker 机器池 2026-12] 安装机池 + 安装记录表（mgmt）=====
+# rebase 到 dev 尖端（83c5807ef6）后核对取号：dev 已占 202612070001/2/3
+# （skill-custom-vars-schema / create-org-repo-sync-table /
+# release-guard-audit-cross-repo-columns），原号 202612070002 同号异名会被判
+# 「已执行」永久跳过（#3759 取号口径）→ 改号 202612070004。
+# 表归 mgmt（写路径 src/domains/mgmt/routes/install.py）；新装库已由 _NEW_TABLES
+# 建出，存量库（已盖 legacy-stamp、不跑 _create_tables）靠本条补建，post_check
+# 断言表与列在位后才盖章。版本号 rebase 到 dev 后改号 202612070004。
+from src.domains.mgmt.migrations.install_pool_tables import (  # noqa: E402
+    ensure_install_pool_tables as _fn_install_pool_tables,
+    verify_install_pool_tables as _post_install_pool_tables,
+)
+register_migration(
+    version="202612070004",
+    name="create-install-pool-tables",
+    kind="safe",
+    domains=("mgmt",),
+    fn=_fn_install_pool_tables,
+    post_check=_post_install_pool_tables,
+)
+
+# ===== [沙箱回连地址候选 2026-12-07] agent_tasks.sandbox_server_url =====
+# 沙箱所在网络随部署形态而异（SaaS DevBox 在 VPC 外 / 自部署与 cubesandbox 在 VPC 内），
+# worker 单靠自己的回连地址不够：入队时带上服务端 server_base_url 作为候选提示。
+# 版本号 rebase 到 dev 尖端后改号 202612070005（原号 202612070003 让位给
+# release-guard-audit-cross-repo-columns）。
+from src.domains.runtime.migrations.agent_tasks_sandbox_server_url import (  # noqa: E402
+    add_agent_tasks_sandbox_server_url as _fn_agent_tasks_sandbox_server_url,
+    verify_agent_tasks_sandbox_server_url as _post_agent_tasks_sandbox_server_url,
+)
+register_migration(
+    version="202612070005",
+    name="agent-tasks-sandbox-server-url",
+    kind="safe",
+    domains=("runtime",),
+    fn=_fn_agent_tasks_sandbox_server_url,
+    post_check=_post_agent_tasks_sandbox_server_url,
+)
+
+# ===== [安装机自报地址 2026-12-07] grape_t_install_hosts.last_server_url =====
+# 机器 claim 时自报其 bootstrap 用的 controller origin（白名单校验后落列），派单时
+# 优先使用它——内网机与外网机各自拿到可达地址。版本号 rebase 到 dev 后改号 202612070006
+# （原号 202612070004 顺延让位）。
+from src.domains.mgmt.migrations.install_host_server_url import (  # noqa: E402
+    ensure_install_host_server_url as _fn_install_host_server_url,
+    verify_install_host_server_url as _post_install_host_server_url,
+)
+register_migration(
+    version="202612070006",
+    name="add-install-host-server-url",
+    kind="safe",
+    domains=("mgmt",),
+    fn=_fn_install_host_server_url,
+    post_check=_post_install_host_server_url,
+)
+
 # ===== Issue #5472：未注册仓库托管失败诊断落库（202611280009）=====
 # 背景：内部要求未注册仓库托管失败也要可查询（阶段 + 原因码），但 upsert_host_status
 # 不得往 managed_repos 插诊断行（会污染 managed_repo_exists，短路 repair-host 自证放行）。

@@ -698,7 +698,21 @@ WORKER_DEPS = ["aiohttp>=3.9", "bcrypt>=4.0", "click>=8.0", "httpx>=0.24",
                "pyyaml>=6.0",
                # Issue #2092：见上方注释——mysql_compat 模块级 import + mgmt public 面任务路径。
                "pymysql>=1.1",
+               # [devbox 上架 2026-12-02] src 已含 devbox 后端，wheels 缺 SDK 时
+               # worker 侧模板扫描静默跳过（"platform 'devbox' SDK not installed,
+               # skip template scan"），沙箱引擎永远注册不上——cubesandbox 进清单
+               # 的同一理由（2026-11-18 事故的 devbox 复刻）。SDK 已在 PyPI；
+               # pip 出口被 pypi.org Client Challenge 挡住的环境由
+               # _GIT_WHEEL_SOURCES 的 git 源构建兜底。
+               "devbox-sdk>=0.1",
                "DBUtils>=3.0"]
+
+# 非 PyPI 依赖 → wheel 的构建来源（pip download 无法触达；pip wheel 从 git 源构建）。
+# 纯 Python 包（py3-none-any）全平台通用，不需要进 WHEEL_PLATFORMS 矩阵。
+_GIT_WHEEL_SOURCES: dict[str, str] = {
+    "devbox-sdk":
+        "git+https://github.com/huaweicloud/devspace-devbox@dev#subdirectory=python-sdk",
+}
 
 
 def _dep_base_name(dep: str) -> str:
@@ -784,7 +798,8 @@ def _pip_download_wheels(dest: str, platform_args: list[str], py_version: str) -
 
     失败仅告警不抛异常：单平台失败由安装端在线兜底（见 install-worker.sh/ps1）。
     """
-    cmd = [sys.executable, "-m", "pip", "download"] + _wheel_download_requirements() + [
+    deps = list(_wheel_download_requirements())
+    cmd = [sys.executable, "-m", "pip", "download"] + deps + [
            "-d", dest,
            "--only-binary=:all:", "--retries", "3", "--timeout", "30",
            "-i", PIP_INDEX]
@@ -799,6 +814,33 @@ def _pip_download_wheels(dest: str, platform_args: list[str], py_version: str) -
     except Exception as e:
         log.warning(f"worker_package: pip download wheels exception: {e}")
         return 1
+
+
+def _build_local_wheel_git(dest: str) -> bool:
+    """非 PyPI/不可达依赖（_GIT_WHEEL_SOURCES）的 git 源 wheel 兜底构建。
+
+    devbox-sdk 已在 PyPI（0.1.0，官方文档 python -m pip install devbox-sdk），
+    但部分部署出口会撞 pypi.org 的 Client Challenge 反爬墙（12-02 本机实测：
+    pip download 报 "no versions" 而 simple index 直连可拿 wheel 链接）——
+    该依赖缺失时从 git 源构建兜底（py3-none-any 纯 Python，全平台通用，无需进
+    WHEEL_PLATFORMS 矩阵）。已存在同名 wheel 则跳过（幂等）；git 也不可达时仅告警，
+    缺口由 _missing_dep_wheels 完备性校验报出，不会静默。
+    """
+    for base, src in _GIT_WHEEL_SOURCES.items():
+        names = [f.lower() for f in os.listdir(dest) if f.endswith(".whl")]
+        if any(n.startswith(base.replace("-", "_") + "-") for n in names):
+            continue  # 已有（缓存命中/上次成功），幂等
+        cmd = [sys.executable, "-m", "pip", "wheel", "--no-deps", "-w", dest, src]
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+            if r.returncode != 0:
+                log.warning(f"worker_package: pip wheel for {base} failed: {r.stderr[-300:]}")
+                return False
+            log.info(f"worker_package: built wheel for {base} from git source")
+        except Exception as e:
+            log.warning(f"worker_package: pip wheel for {base} exception: {e}")
+            return False
+    return True
 
 
 def _wheels_cache_key(py_version: str) -> str:
@@ -866,6 +908,8 @@ def _ensure_wheels(py_version: str = "") -> str:
             log.info(f"worker_package: wheels ready for {label}")
         else:
             log.warning(f"worker_package: wheels download failed for {label} (install side will fall back online)")
+    # 非 PyPI 依赖（devbox-sdk）：git 源构建 wheel（py3-none-any，一次覆盖全平台）
+    _build_local_wheel_git(WHEELS_DIR)
     # 下载后完备性校验：缺失项硬告警（此前 pip download 失败完全静默，只在
     # 离线安装端爆雷）。缺失仍写 marker 防每次全量重试，但告警留痕可发现。
     _missing = _missing_dep_wheels(WHEELS_DIR)

@@ -242,6 +242,8 @@
     "go_config": "前往配置",
     "src_global": "仓库设置（全局平台）",
     "src_repo": "仓库设置（仓库级平台）",
-    "src_user": "用户设置（个人级平台）"
+    "src_user": "用户设置（个人级平台）",
+    "auto_managed": "接入配置自动托管（API Key 由华为云 AK/SK 换发），请在「设备页-添加设备-华为 DevBox 沙箱」重新生成/吊销",
+    "auto_managed_tip": "API URL/API Key/网关 TLS 由 AK/SK 换发链自动写入并托管，不支持手工修改；凭据吊销时会自动回收 relay Key"
   }
 }

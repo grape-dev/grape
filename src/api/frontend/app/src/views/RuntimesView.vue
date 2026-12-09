@@ -1206,7 +1206,7 @@
                     <label>{{ t('credential.sandbox_platform') }}</label>
                     <select v-model="sbCredForm.platform" class="rtv-cred-input">
                       <option value="">{{ t('credential.sandbox_platform_placeholder') }}</option>
-                      <option v-for="p in sbPlatforms" :key="p.platform" :value="p.platform">
+                      <option v-for="p in sbVisiblePlatforms" :key="p.platform" :value="p.platform">
                         {{ p.display_name || p.platform }}
                       </option>
                     </select>
@@ -1215,19 +1215,39 @@
                   <div class="rtv-cred-fld">
                     <label>{{ t('credential.sandbox_conn_title') }}</label>
                     <label class="rtv-cred-lbl2">API URL <span class="rtv-req">{{ t('credential.sandbox_conn_required') }}</span></label>
-                    <input v-model="sbCredForm.endpoint" class="rtv-cred-input" placeholder="https://cube.example.com" />
+                    <input v-model="sbCredForm.endpoint" class="rtv-cred-input" :placeholder="'https://<' + (sbCredForm.platform || 'platform') + '-api-host>'" />
                     <div class="rtv-cred-desc">{{ t('credential.sandbox_endpoint_desc') }}</div>
                     <label class="rtv-cred-lbl2">API Key</label>
                     <input v-model="sbCredForm.apiKey" type="password" class="rtv-cred-input" autocomplete="new-password" :placeholder="t('credential.sandbox_key_ph')" />
                     <div class="rtv-cred-desc">{{ t('credential.sandbox_key_desc') }}</div>
-                    <label class="rtv-cred-lbl2">{{ t('credential.sandbox_cert_label') }}</label>
-                    <textarea
-                      v-model="sbCredForm.certPem"
-                      class="rtv-cred-input"
-                      style="font-size: 11px; min-height: 56px; resize: vertical; font-family: inherit"
-                      placeholder="-----BEGIN CERTIFICATE-----&#10;...&#10;-----END CERTIFICATE-----"
-                    ></textarea>
-                    <div class="rtv-cred-desc">{{ t('credential.sandbox_cert_desc') }}</div>
+                    <!-- [DevBox 对接] 平台差异字段按所选平台 ui_schema 渲染（注册表驱动，不硬编码）：
+                         必填项/字段集随各平台 schema 声明（cubesandbox → SSL 证书；devbox → 网关/TLS 组） -->
+                    <template v-for="grp in sbSchemaGroups" :key="grp.title">
+                      <div v-if="grp.title" class="rtv-cred-desc" style="margin-top: 8px; font-weight: 600; color: var(--t2)">{{ grp.title }}</div>
+                      <template v-for="f in grp.fields" :key="f.name">
+                        <template v-if="f.type === 'bool'">
+                          <label class="rtv-cred-lbl2" style="display: flex; align-items: center; gap: 6px; font-weight: normal; cursor: pointer">
+                            <input type="checkbox" v-model="sbCredForm.extra[f.name]" />
+                            {{ f.label }}
+                          </label>
+                        </template>
+                        <template v-else>
+                          <label class="rtv-cred-lbl2"
+                            >{{ f.label }}
+                            <span class="rtv-req">{{ f.required ? t('credential.sandbox_conn_required') : t('credential.sandbox_conn_optional') }}</span>
+                          </label>
+                          <textarea
+                            v-if="f.type === 'textarea'"
+                            v-model="sbCredForm.extra[f.name]"
+                            class="rtv-cred-input"
+                            style="font-size: 11px; min-height: 56px; resize: vertical; font-family: inherit"
+                            :placeholder="f.placeholder || ''"
+                          ></textarea>
+                          <input v-else v-model="sbCredForm.extra[f.name]" class="rtv-cred-input" :placeholder="f.placeholder || ''" />
+                        </template>
+                        <div v-if="f.help" class="rtv-cred-desc">{{ f.help }}</div>
+                      </template>
+                    </template>
                     <div class="rtv-cred-desc">{{ t('credential.sandbox_conn_desc') }}</div>
                   </div>
                   <div class="rtv-cred-btns">
@@ -1419,6 +1439,198 @@
               </div>
             </div>
           </div>
+          <!-- 选项四：DevBox 沙箱（admin 配置 devbox_relay_url 才渲染；AK/SK 自动换发 API Key） -->
+          <div v-if="devboxAutoEnabled" class="rtv-sb-sec">
+            <div class="rtv-sb-opt dev" @click="dbxExpanded = !dbxExpanded">
+              <div class="rtv-sb-opt-ic dev"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="6" width="20" height="12" rx="2"/><path d="M6 12h4M18 9v6M16 9v6M8 9v2"/></svg></div>
+              <div class="rtv-sb-opt-body">
+                <div class="rtv-sb-opt-t">{{ t('devbox.card_title') }}</div>
+                <div class="rtv-sb-opt-d">{{ t('devbox.card_hint') }}</div>
+                <!-- [LLM 凭据缺失 12-04] 折叠态也提醒（无需展开即看到去配置入口） -->
+                <div
+                  v-if="dbxLlmReady === false"
+                  class="rtv-llm-hint rtv-llm-hint--warn"
+                  style="margin-top: 4px"
+                  :title="t('devbox.llm_route_hint')"
+                >⚠ {{ t('devbox.llm_missing_short') }}<a
+                    href="#account/llm"
+                    style="color: var(--a); margin-left: 6px"
+                    :title="t('devbox.go_config')"
+                  >{{ t('devbox.go_config') }} ↗</a></div>
+              </div>
+              <svg class="rtv-sb-chev" :class="{ open: dbxExpanded }" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="var(--t3)" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6"/></svg>
+            </div>
+            <div v-if="dbxExpanded" class="rtv-sb-area">
+              <!-- [LLM 凭据来源提示 12-04] 创建前/后都常驻：沙箱内引擎按用户级两级路由取模型凭据
+                   （select_llm_cred：引擎专属→common），未配置黄底警示 + 深链 #account/llm。 -->
+              <div
+                class="rtv-llm-hint"
+                :class="{ 'rtv-llm-hint--warn': dbxLlmReady === false }"
+                :title="t('devbox.llm_route_hint')"
+              >
+                🤖 {{ t('devbox.llm_from') }}{{ t('devbox.llm_src_user') }}{{ dbxLlmReady === false ? t('devbox.llm_not_ready') : '' }}<a
+                  v-if="dbxLlmReady === false"
+                  href="#account/llm"
+                  style="color: var(--a); margin-left: 6px"
+                  :title="t('devbox.go_config')"
+                >{{ t('devbox.go_config') }} ↗</a>
+              </div>
+              <!-- [DevBox 已生成态 12-03] 已有自动换发凭据时不再给生成表单（服务端 409 限一枚）：
+                   展示已生成凭据 + 限一枚提示 + 管理/吊销位置（Workers 设备卡）。
+                   生成成功当次仍优先展示 Token 结果（dbxResult），关闭后再展开走已生成视图。 -->
+              <div v-if="dbxExisting && !dbxResult && !dbxInstall" class="rtv-credbox">
+                <div class="rtv-cred-t">{{ t('devbox.existing_title') }}</div>
+                <div class="rtv-cred-fld">
+                  <label class="rtv-cred-lbl2">{{ t('credential.name') }}</label>
+                  <code class="rtv-cred-code">{{ dbxExisting.name || '—' }}</code>
+                  <div class="rtv-cred-desc">
+                    {{ t('devbox.existing_scope', { scope: scopeLabel(dbxExisting.scope) }) }}
+                  </div>
+                  <div class="rtv-cred-sub">{{ t('devbox.existing_manage_hint') }}</div>
+                  <label v-if="dbxExisting.relay_key_name" class="rtv-cred-lbl2">{{ t('devbox.existing_key_name') }}</label>
+                  <code v-if="dbxExisting.relay_key_name" class="rtv-cred-code">{{ dbxExisting.relay_key_name }}</code>
+                  <div v-if="dbxExisting.relay_key_name" class="rtv-cred-desc">{{ t('devbox.existing_key_desc') }}</div>
+                  <div class="rtv-cred-warn">
+                    <svg
+                      width="16"
+                      height="16"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="var(--rtv-warn)"
+                      stroke-width="2"
+                      stroke-linecap="round"
+                      stroke-linejoin="round"
+                      style="flex-shrink: 0; margin-top: 1px"
+                    >
+                      <path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z" />
+                      <line x1="12" y1="9" x2="12" y2="13" />
+                      <line x1="12" y1="17" x2="12.01" y2="17" />
+                    </svg>
+                    <span>{{ t('devbox.existing_only_one') }}</span>
+                  </div>
+                </div>
+              </div>
+              <!-- [DevBox 第四卡] 表单/结果同盒：结果态展示 Token + worker 一键安装命令 -->
+              <!-- [二期 12-05] 一键安装轮询态最优先：排队后 5s 轮询 /api/devbox/credentials/install-status
+                   （排队中/安装机安装中 → 成功进已生成视图 / 失败红字+吊销重建指引，无重试按钮 spec §〇-17）。 -->
+              <div v-else class="rtv-credbox">
+                <template v-if="dbxInstall">
+                  <div class="rtv-cred-t">{{ t('devbox.auto_install_btn') }}</div>
+                  <div class="rtv-cred-fld">
+                    <div v-if="dbxInstall.status === 'succeeded'" class="rtv-cred-sub">
+                      ✅ {{ t('devbox.install_succeeded', { name: dbxInstall.credential_name || dbxResult?.name || '—' }) }}
+                    </div>
+                    <div v-else-if="dbxInstall.status === 'failed' || dbxInstall.status === 'aborted'">
+                      <div class="rtv-cred-err">{{ t('devbox.install_failed', { reason: dbxInstall.failure_reason || dbxInstall.status }) }}</div>
+                      <!-- [12-07] 失败原因只是脚本末条 Error；完整 tail 折叠在这里，别让人
+                           只能看到 "exit code 1" 去猜。无 tail 时不渲染。 -->
+                      <details v-if="dbxInstall.log_excerpt" style="margin-top: 8px">
+                        <summary class="rtv-cred-desc" style="cursor: pointer">{{ t('devbox.install_details') }}</summary>
+                        <pre class="rtv-cred-log" style="margin-top: 6px; max-height: 220px; overflow: auto; white-space: pre-wrap; word-break: break-all; font-size: 11px; line-height: 1.5; padding: 8px; border-radius: 6px; background: var(--bg2, rgba(127,127,127,.08)); color: var(--t)">{{ dbxInstall.log_excerpt }}</pre>
+                      </details>
+                      <div class="rtv-cred-desc" style="margin-top: 6px">{{ t('devbox.install_abort_hint') }}</div>
+                    </div>
+                    <div v-else class="rtv-cred-sub">
+                      <span class="rtv-spinner" style="display:inline-block;vertical-align:-2px"></span>
+                      {{ dbxInstall.status === 'dispatched'
+                          ? t('devbox.install_dispatched', { host: dbxInstall.host_name || '—' })
+                          : t('devbox.install_pending') }}
+                    </div>
+                    <div class="rtv-cred-desc" style="margin-top: 6px">{{ t('devbox.install_poll_note') }}</div>
+                    <div class="rtv-cred-btns" style="margin-top: 12px">
+                      <button class="bt bt-o" @click="stopDbxInstallPoll(true)">{{ t('action.close') }}</button>
+                    </div>
+                  </div>
+                </template>
+                <template v-else-if="!dbxResult">
+                  <div class="rtv-cred-t">{{ t('devbox.form_title') }}</div>
+                  <div class="rtv-cred-fld">
+                    <label class="rtv-cred-lbl2">{{ t('credential.name') }}</label>
+                    <input v-model="dbxForm.name" class="rtv-cred-input" :placeholder="t('devbox.name_ph')" />
+                    <label class="rtv-cred-lbl2" style="margin-top: 10px">{{ t('devbox.max_sandboxes') }}</label>
+                    <input
+                      v-model.number="dbxForm.maxSandbox"
+                      type="number"
+                      min="1"
+                      max="20"
+                      class="rtv-cred-input"
+                      style="width: 120px"
+                      :placeholder="t('devbox.max_sandboxes_ph')"
+                    />
+                    <div class="rtv-cred-desc">{{ t('devbox.max_sandboxes_desc') }}</div>
+                    <div class="rtv-cred-desc">{{ t('devbox.form_desc') }}</div>
+                    <!-- [LLM 凭据缺失 12-04] 创建前就提醒（沙箱引擎无模型凭据任务必失败），给出深链 -->
+                    <div v-if="dbxLlmReady === false" class="rtv-cred-warn" style="margin-top: 10px">
+                      <svg
+                        width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="var(--rtv-warn)"
+                        stroke-width="2" stroke-linecap="round" stroke-linejoin="round"
+                        style="flex-shrink: 0; margin-top: 1px"
+                      ><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z" /><line x1="12" y1="9" x2="12" y2="13" /><line x1="12" y1="17" x2="12.01" y2="17" /></svg>
+                      <span>{{ t('devbox.llm_missing_short') }}<a
+                        href="#account/llm"
+                        style="color: var(--a); margin-left: 6px"
+                        :title="t('devbox.go_config')"
+                      >{{ t('devbox.go_config') }} ↗</a></span>
+                    </div>
+                    <div class="rtv-cred-btns" style="margin-top: 12px">
+                      <!-- [二期 12-05] 池有健康安装机 → 主按钮即「一键安装」（凭据签发+自动排队装 worker）；
+                           无机 → 维持原「生成」+ 手动装命令形态（spec §三-4）。 -->
+                      <button class="bt bt-p" :disabled="dbxBusy" @click="doDevboxAutoCreate()">{{ dbxPoolOk ? t('devbox.auto_install_btn') : t('devbox.create') }}</button>
+                      <button class="bt bt-o" @click="dbxExpanded = false">{{ t('action.cancel') }}</button>
+                    </div>
+                    <div v-if="dbxPoolOk === false" class="rtv-cred-desc" style="margin-top: 6px">{{ t('devbox.manual_install_hint') }}</div>
+                    <!-- 生成失败就地展示（红字）——配额满等确定性错误转瞬即逝的 toast 留不住人；
+                         detail 带 console_url 时把控制台字样渲染成新页签超链接 -->
+                    <div v-if="dbxError" class="rtv-cred-err">
+                      <template v-if="dbxError.url && dbxError.text.includes(DBX_CONSOLE_LABEL)">
+                        {{ dbxError.text.split(DBX_CONSOLE_LABEL)[0] }}<a
+                          :href="dbxError.url"
+                          target="_blank"
+                          rel="noopener"
+                          class="rtv-cred-err-link"
+                        >{{ DBX_CONSOLE_LABEL }}</a>{{ dbxError.text.split(DBX_CONSOLE_LABEL)[1] }}
+                      </template>
+                      <template v-else>{{ dbxError.text }}</template>
+                    </div>
+                  </div>
+                </template>
+                <template v-else>
+                  <div class="rtv-cred-warn">
+                    <svg
+                      width="16"
+                      height="16"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="var(--rtv-warn)"
+                      stroke-width="2"
+                      stroke-linecap="round"
+                      stroke-linejoin="round"
+                      style="flex-shrink: 0; margin-top: 1px"
+                    >
+                      <path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z" />
+                      <line x1="12" y1="9" x2="12" y2="13" />
+                      <line x1="12" y1="17" x2="12.01" y2="17" />
+                    </svg>
+                    <span>{{ t('credential.sandbox_token_warning', { name: dbxResult.name, scope: scopeLabel(dbxResult.scope), platform: 'devbox' }) }}</span>
+                  </div>
+                  <label v-if="dbxResult.relay_key_name" class="rtv-cred-lbl2">{{ t('devbox.existing_key_name') }}</label>
+                  <code v-if="dbxResult.relay_key_name" class="rtv-cred-code">{{ dbxResult.relay_key_name }}</code>
+                  <div v-if="dbxResult.relay_key_name" class="rtv-cred-desc">{{ t('devbox.existing_key_desc') }}</div>
+                  <label class="rtv-cred-lbl">Token</label>
+                  <code class="rtv-cred-code">{{ dbxResult.token }}</code>
+                  <div class="rtv-cred-sub">🐧 {{ t('devbox.result_install_hint') }}</div>
+                  <code class="rtv-cred-code sm">{{ dbxResult.oneCmd }}</code>
+                  <button class="bt bt-p rtv-cred-fullbtn" @click="copyText(dbxResult.oneCmd)">
+                    {{ t('action.copy_one_cmd') }}
+                  </button>
+                  <div class="rtv-cred-desc">{{ t('devbox.result_install_desc') }}</div>
+                  <div class="rtv-cred-btns" style="margin-top: 12px">
+                    <button class="bt bt-o" @click="dbxResult = null; dbxForm.name = ''; dbxForm.maxSandbox = 10">{{ t('action.close') }}</button>
+                  </div>
+                </template>
+              </div>
+            </div>
+          </div>
         </div>
       </div>
     </div>
@@ -1440,7 +1652,7 @@ import {
   mergeInstalledRows as mergeRtPluginRows,
 } from './runtime-plugin-scope.js'
 import { ref, reactive, computed, onMounted, onBeforeUnmount, watch } from 'vue'
-import { pluginsEnabled } from '@/lib/features'
+import { pluginsEnabled, isFeatureEnabled } from '@/lib/features'
 import { engineWatermark, loadEngineMeta } from '@/lib/engineMeta.js'
 
 const G = globalThis
@@ -1632,6 +1844,176 @@ const scopeSwitcher = reactive({ open: false, cid: 0, scope: 'repo', repoKey: ''
 const addPanel = reactive({ open: false })
 const credExpanded = ref(false)
 const devExpanded = ref(false)
+// [DevBox 第四卡 12-02] admin 配置 devbox_relay_url 才渲染（feature flag 门控）
+const devboxAutoEnabled = isFeatureEnabled('devbox_auto', false)
+const dbxExpanded = ref(false)
+const dbxBusy = ref(false)
+const dbxForm = reactive({ name: '', maxSandbox: 10 })
+const dbxResult = ref(null)
+// [12-03] 生成失败就地红字展示（配额满等确定性错误不该用转瞬即逝的 toast）。
+// 结构化：{text, url}——detail.console_url 存在时控制台字样渲染为超链接。
+const dbxError = ref(null)
+const DBX_CONSOLE_LABEL = t('devbox.console_label')
+// [DevBox 已生成态 12-03] 已持有的自动换发凭据（status 端点，无 secret）。
+// 每次展开都重查：吊销可在 Workers 卡发生，此处状态须跟得上。
+const dbxExisting = ref(null)
+// [LLM 凭据来源提示 12-04] 用户是否已配任一启用的 LLM 凭据（引擎专属/common 都算）。
+// null=查询失败不警示（false=黄底警示+去配置链接）。与 SandboxView _checkLlmCredReady 同口径
+// （/settings/llm-credentials credentials.some(enabled)）。
+const dbxLlmReady = ref(null)
+const dbxStatusBusy = ref(false)
+// [二期 12-05] 一键安装：池可用门（null=未知不干预）+ 安装进度轮询态
+// {status, host_name, device_name, failure_reason}，终态停表（spec §三-4）。
+const dbxPoolOk = ref(null)
+const dbxInstall = ref(null)
+let dbxInstallTimer = null
+function loadDevboxStatus() {
+  if (dbxStatusBusy.value) return
+  dbxStatusBusy.value = true
+  API()
+    .get('/devbox/credentials/status')
+    .then(function (d) {
+      dbxExisting.value = d && d.exists ? (d.credential || null) : null
+      dbxPoolOk.value = d ? !!d.auto_install_available : null
+    })
+    .catch(function () {
+      // 查询失败不挡表单（生成时服务端 409 闸仍兜底），只降级回生成视图
+      dbxExisting.value = null
+    })
+    .finally(function () {
+      dbxStatusBusy.value = false
+    })
+}
+function checkDbxLlmReady() {
+  // DevBox 凭据固定 scope=user（doDevboxAutoCreate 硬编码），来源即用户级凭据；
+  // 系统级 common 兜底不在此提示（属管理员语义，警示口径与 SandboxView 个人级一致）
+  dbxLlmReady.value = null
+  API()
+    .get('/settings/llm-credentials')
+    .then(function (d) {
+      dbxLlmReady.value = ((d && d.credentials) || []).some(function (r) { return r.enabled })
+    })
+    .catch(function () {
+      dbxLlmReady.value = null
+    })
+}
+watch(dbxExpanded, function (open) {
+  if (open && !dbxResult.value && !dbxInstall.value) loadDevboxStatus()
+  if (open) checkDbxLlmReady()
+  if (!open) stopDbxInstallPoll()  // 折叠即停轮询（后台任务仍在服务端跑，重展开不重启）
+})
+// [二期 12-05] 一键安装轮询：5s 一查，终态（succeeded/failed/aborted）停表；
+// 查询失败静默续轮（网络抖动不该误报失败），组件卸载兜底停表。
+function startDbxInstallPoll(inst) {
+  dbxInstall.value = {
+    status: 'pending', host_name: (inst && inst.host_name) || '',
+    device_name: '', credential_name: '', failure_reason: '', log_excerpt: '',
+  }
+  pollDbxInstallOnce()
+  dbxInstallTimer = setInterval(pollDbxInstallOnce, 5000)
+}
+function pollDbxInstallOnce() {
+  API()
+    .get('/devbox/credentials/install-status')
+    .then(function (d) {
+      const r = d && d.record
+      if (!r) return
+      dbxInstall.value.status = r.status || 'pending'
+      dbxInstall.value.host_name = r.host_name || dbxInstall.value.host_name
+      dbxInstall.value.device_name = r.device_name || ''
+      dbxInstall.value.credential_name = r.credential_name || ''
+      dbxInstall.value.failure_reason = r.failure_reason || ''
+      dbxInstall.value.log_excerpt = r.log_excerpt || ''
+      if (r.status === 'succeeded' || r.status === 'failed' || r.status === 'aborted') {
+        stopDbxInstallPoll()
+        if (r.status === 'succeeded') {
+          app().showToast(t('devbox.install_succeeded', { name: r.credential_name || dbxResult?.name || '—' }))
+          resetPageAndReload()  // 设备/凭据列表刷新（worker 已注册为设备）
+        }
+      }
+    })
+    .catch(function () { /* 网络抖动静默续轮 */ })
+}
+function stopDbxInstallPoll(clearView) {
+  if (dbxInstallTimer) { clearInterval(dbxInstallTimer); dbxInstallTimer = null }
+  if (clearView) dbxInstall.value = null
+}
+// 卡片可见即预检（折叠态警示不依赖用户先展开）；feature flag 异步落定后触发
+watch(devboxAutoEnabled, function (on) {
+  if (on) checkDbxLlmReady()
+}, { immediate: true })
+function doDevboxAutoCreate() {
+  if (dbxBusy.value) return
+  dbxBusy.value = true
+  dbxError.value = null  // 重试前清旧错
+  API()
+    .post('/devbox/credentials', {
+      name: dbxForm.name, scope: 'user', repo_key: '',
+      max_sandboxes: (dbxForm.maxSandbox >= 1 && dbxForm.maxSandbox <= 20) ? dbxForm.maxSandbox : 10,
+    })
+    .then(function (d) {
+      // [二期 12-05] 排队成功（有健康安装机领活）→ 进一键安装轮询态，不再展示
+      // Token（token 已加密入任务，由安装机领活下发到目标机器，用户全程无感）。
+      // 未排队（池满/无机）→ 维持 Token+手动命令形态。
+      const inst = (d && d.install) || {}
+      if (inst.queued) {
+        dbxExisting.value = { id: d.id, name: d.name, scope: d.scope, relay_key_name: d.relay_key_name || '' }
+        app().showToast(t('credential.toast_generated'))
+        resetPageAndReload()
+        startDbxInstallPoll(inst)
+        return
+      }
+      // 一键安装命令 --server 用服务端权威地址（同沙箱凭据 §4.2 逻辑，简版：
+      // 缓存 5 分钟优先，未命中问 /health，失败回退 origin）——worker 装在云端机器，
+      // origin 可能是 127.0.0.1 不可达。
+      let serverUrl = G.window.location.origin
+      try {
+        const cached = JSON.parse(localStorage.getItem('grape_server_base') || 'null')
+        if (cached && cached.url && Date.now() - (cached.ts || 0) < 300000) serverUrl = cached.url
+      } catch (e) {}
+      const renderDbx = function () {
+        const token = d.token || ''
+        dbxResult.value = {
+          name: d.name, scope: d.scope, token: token,
+          relay_key_name: d.relay_key_name || '',
+          oneCmd: 'curl -fsSL ' + serverUrl + '/api/runtime/install | bash -s -- --token ' + token + ' --server ' + serverUrl,
+        }
+        // 生成成功即持有凭据：关闭结果态后再展开走「已生成」视图而非表单
+        dbxExisting.value = { id: d.id, name: d.name, scope: d.scope, relay_key_name: d.relay_key_name || '' }
+        app().showToast(t('credential.toast_generated'))
+        resetPageAndReload()  // 刷新凭据/引擎列表
+      }
+      if (serverUrl !== G.window.location.origin) {
+        renderDbx()
+        return
+      }
+      API()
+        .get('/health')
+        .then(function (h) {
+          const base = (h && h.server_base_url) || ''
+          if (base) {
+            serverUrl = base
+            try {
+              localStorage.setItem('grape_server_base', JSON.stringify({ url: base, ts: Date.now() }))
+            } catch (e) {}
+          }
+        })
+        .catch(function () {})
+        .then(renderDbx)
+    })
+    .catch(function (e) {
+      // [12-03] 失败就地红字展示（表单下方），不再用转瞬即逝的 toast——
+      // 配额满/限一枚这类确定性错误，用户需要时间读完并去平台侧处理。
+      // detail.console_url（13002 配额错）随文案携带，供超链接渲染。
+      dbxError.value = {
+        text: (e && e.message) || tc('request_failed_plain'),
+        url: (e && e.detail && e.detail.console_url) || '',
+      }
+    })
+    .finally(function () {
+      dbxBusy.value = false
+    })
+}
 const credForm = reactive({ name: '', scope: 'user', repoKey: '' })
 const credResult = ref(null)
 // AI Devspace
@@ -2881,8 +3263,21 @@ function doRevokeCredential(cid, force) {
   const url = '/settings/runtime-credentials/' + cid + '/revoke' + (force ? '?confirm=true' : '')
   API()
     .post(url)
-    .then(() => {
+    .then((d) => {
       app().showToast(t(force ? 'credential.toast_revoke_forced' : 'credential.toast_revoked'))
+      // [DevBox 第四卡] relay Key 回收失败：模态弹窗（非 toast——清理是遗留待办，
+      // 一闪而过会吞掉）。名称标识 + 跳转链接，用户清理完回来手动关闭。
+      const cleanup = d && d.relay_key_cleanup
+      if (cleanup && cleanup.status === 'failed') {
+        app().showConfirm(
+          '<b>' + t('devbox.cleanup_modal_title') + '</b><br>' +
+          t('devbox.cleanup_modal_body', { name: cleanup.key_name || '' }) +
+          '<br><a href="' + (cleanup.cleanup_url || '') + '" target="_blank" rel="noopener">' +
+          t('devbox.cleanup_modal_link') + '</a>',
+          function () {},   // 「知道了」——关闭弹窗仅存档，不重复弹（同一 Key 一次性）
+          { danger: true }
+        )
+      }
       refreshRuntimes()
     })
     .catch((e) => {
@@ -2925,10 +3320,25 @@ function toggleDevSection() {
 }
 // ═══ 生成沙箱凭据（选项二，B1 移植自 legacy runtimes.js toggleAddDeviceSandbox 族）═══
 const sbExpanded = ref(false)
-const sbCredForm = reactive({ name: '', scope: 'user', repoKey: '', platform: '', endpoint: '', apiKey: '', certPem: '' })
+const sbCredForm = reactive({ name: '', scope: 'user', repoKey: '', platform: '', endpoint: '', apiKey: '', extra: {} })
 const sbPlatforms = ref([])
 const sbPlatformsLoaded = ref(false)
 const sbCredResult = ref(null)
+// [devbox 暂时下架 2026-12-08 用户裁定] 选项二「生成沙箱凭据」的平台下拉隐藏
+// devbox（DevBox 走选项四专用通道，此处手填 gateway/API Key 的旧路径先不开放）。
+// 只藏 UI 选择项：后端注册表/adapter 全链在架，存量 Provider 不受影响；恢复开放
+// = 删这一个 computed 的过滤。平台名过滤写在 script 侧 computed，模板不写死
+// 平台名判定（tests/js/test_sandbox_platform_buttons_manifest.js T2 拦模板形态）。
+const sbVisiblePlatforms = computed(function () {
+  return (sbPlatforms.value || []).filter(function (p) { return p.platform !== 'devbox' })
+})
+// [DevBox 对接] 所选平台的 ui_schema 分组（含字段 required/类型/placeholder/help）——
+// 与 Provider 编辑弹窗同源（GET /settings/sandbox-platforms 注册表驱动），选 devbox 时
+// 表单自动变为 Gateway URL(必填)/Gateway IP/跳过 TLS 验证，选 cubesandbox 时为 SSL 证书。
+const sbSchemaGroups = computed(function () {
+  const p = (sbPlatforms.value || []).find(function (x) { return x.platform === sbCredForm.platform })
+  return (p && p.ui_schema && p.ui_schema.groups) || []
+})
 function toggleSbSection() {
   sbExpanded.value = !sbExpanded.value
   credExpanded.value = false
@@ -2956,6 +3366,24 @@ watch(
     }
   }
 )
+watch(
+  () => sbCredForm.platform,
+  function () {
+    // [DevBox 对接] 换平台即换字段集——按 schema 显式初始化每个字段（对齐
+    // SandboxView _initPlatformFields 惯例）。文本字段必须给 '' 而非留
+    // undefined：undefined 模型值会经 v-model 值同步链路（patchProp 的
+    // String(n) 材料化）串成字符串 "undefined"，随 payload 提交（11:48-11:51
+    // 浏览器实捕 3 次复现），后端 required 校验被非空 "undefined" 绕过。
+    const extra = {}
+    for (const grp of sbSchemaGroups.value) {
+      for (const f of grp.fields || []) {
+        if (f.type === 'bool') extra[f.name] = !!f.default
+        else extra[f.name] = ''
+      }
+    }
+    sbCredForm.extra = extra
+  }
+)
 function doCreateSandboxCredential() {
   const name = sbCredForm.name
   if (!name) {
@@ -2972,6 +3400,23 @@ function doCreateSandboxCredential() {
   if (!endpoint) {
     app().showToast(t('credential.sandbox_toast_endpoint_required'))
     return
+  }
+  // [DevBox 对接] 平台差异字段：required 前端先拦（后端 ui_schema 校验 fail-fast 兜底）
+  const extra = {}
+  for (const grp of sbSchemaGroups.value) {
+    for (const f of grp.fields || []) {
+      const v = sbCredForm.extra[f.name]
+      if (f.type === 'bool') {
+        if (v === true) extra[f.name] = true
+        continue
+      }
+      const s = String(v || '').trim()
+      if (s) extra[f.name] = s
+      if (f.required && !s) {
+        app().showToast(t('credential.sandbox_toast_extra_required', { field: f.label || f.name }))
+        return
+      }
+    }
   }
   const repoKey = scope === 'repo' ? (sbCredForm.repoKey || '').trim() : ''
   if (scope === 'repo' && !repoKey) {
@@ -2991,7 +3436,7 @@ function doCreateSandboxCredential() {
       platform: platform,
       platform_endpoint: endpoint,
       platform_api_key: (sbCredForm.apiKey || '').trim(),
-      platform_ssl_cert_pem: (sbCredForm.certPem || '').trim(),
+      platform_extra_config: extra,
     })
     .then(function (d) {
       // 平台登记失败会在响应里带 warnings（历史上这条失败被静默吞掉）
@@ -3045,6 +3490,10 @@ function openAddDevicePanel() {
   credExpanded.value = false
   devExpanded.value = false
   sbExpanded.value = false
+  dbxExpanded.value = false
+  dbxResult.value = null
+  dbxForm.name = ''
+  dbxForm.maxSandbox = 10
   credResult.value = null
   credForm.name = ''
   credForm.scope = 'user'
@@ -3055,7 +3504,7 @@ function openAddDevicePanel() {
   sbCredForm.platform = ''
   sbCredForm.endpoint = ''
   sbCredForm.apiKey = ''
-  sbCredForm.certPem = ''
+  sbCredForm.extra = {}
   sbCredForm.repoKey = (currentRepo() || {}).fullName || ''
 }
 function closeAddDevicePanel() {
@@ -3388,6 +3837,7 @@ onBeforeUnmount(function () {
   document.removeEventListener('click', onDocClick)
   G.window.removeEventListener('grape:plugin-config-saved', onPluginConfigSaved)
   stopDevspaceAuto()
+  stopDbxInstallPoll()  // DevBox 安装轮询（单挂载/卸载对，避免重复注册同生命周期钩子）
 })
 </script>
 
@@ -3416,6 +3866,8 @@ onBeforeUnmount(function () {
      药丸 = 基色实字 + color-mix(基色 14%, transparent) 淡底；暗色底抬到 20%。 */
   --rtv-ok: #059669;
   --rtv-warn: #d97706;
+  --rtv-warn-soft-bg: #fef3c7;
+  --rtv-warn-strong: #92400e;
   --rtv-bad: #dc2626;
   --rtv-sc-global: #2563eb;
   --rtv-sc-repo: #7c3aed;
@@ -3466,6 +3918,8 @@ onBeforeUnmount(function () {
   --chip-bg: rgba(255, 255, 255, 0.09);
   --rtv-ok: #34d399;
   --rtv-warn: #fbbf24;
+  --rtv-warn-soft-bg: #422006;
+  --rtv-warn-strong: #fde68a;
   --rtv-bad: #f87171;
   --rtv-sc-global: #60a5fa;
   --rtv-sc-repo: #a78bfa;
@@ -3541,6 +3995,8 @@ onBeforeUnmount(function () {
     --chip-bg: rgba(255, 255, 255, 0.09);
     --rtv-ok: #34d399;
     --rtv-warn: #fbbf24;
+  --rtv-warn-soft-bg: #422006;
+  --rtv-warn-strong: #fde68a;
     --rtv-bad: #f87171;
     --rtv-sc-global: #60a5fa;
     --rtv-sc-repo: #a78bfa;
@@ -4991,6 +5447,20 @@ onBeforeUnmount(function () {
 .rtv-sb-area {
   margin-top: 12px;
 }
+/* [LLM 凭据来源提示 12-04] DevBox 第四卡内常驻；未配置黄底（与 SandboxView 模板页凭据徽章同语义） */
+.rtv-llm-hint {
+  display: inline-block;
+  padding: 4px 10px;
+  border-radius: 6px;
+  font-size: 11px;
+  margin-bottom: 10px;
+  background: var(--bg, rgba(255, 255, 255, 0.06));
+  color: var(--t3, #888);
+}
+.rtv-llm-hint--warn {
+  background: var(--rtv-warn-soft-bg);
+  color: var(--rtv-warn-strong);
+}
 .rtv-sb-loading {
   padding: 32px;
   text-align: center;
@@ -5077,6 +5547,17 @@ onBeforeUnmount(function () {
   font-size: 12px;
   color: var(--rtv-warn);
   line-height: 1.5;
+}
+.rtv-cred-err {
+  margin-top: 10px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--r);
+}
+.rtv-cred-err-link {
+  color: var(--r);
+  font-weight: 600;
+  text-decoration: underline;
 }
 .rtv-cred-lbl {
   display: block;

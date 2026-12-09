@@ -20,7 +20,7 @@ import shlex   # [USP搬迁] CubeSandboxTransport 用 shlex.quote——hermes_ac
 from typing import Any, Iterator
 
 from .cloud_base import (
-    CloudSandboxBase, CloudProviderBase, ExecSession, _now_iso,
+    CloudSandboxBase, CloudProviderBase, E2BAdapterBase, ExecSession, _now_iso,
     HEALTH_FAILURE_CHECKER, health_failure_reason, health_from_probe_result,
 )
 # [USP搬迁] Transport 异常族随 api.py 随迁——Transport 类 raise 用
@@ -832,7 +832,7 @@ class CubeSandboxProvider(CloudProviderBase):
             raise
 
 
-class CubeSandboxAdapter:
+class CubeSandboxAdapter(E2BAdapterBase):
     """CubeSandbox 平台适配器。"""
     platform = "cubesandbox"
     display_name = "CubeSandbox"
@@ -853,103 +853,6 @@ class CubeSandboxAdapter:
         "priority": 50,
         "min_worker_version": "",
     }
-
-    # [引擎探测 spec][B5] 白名单 = descriptor sandbox_installable 引擎（箱内
-    # CLI 名经 sandbox.probe_cli，hwcloud=别名 aishell）——刻意边界：不扫任意
-    # 二进制（安全+误报控制）。UHP 引擎池接入后清单自然扩大。
-    @staticmethod
-    def _box_probe_whitelist() -> tuple:
-        from src.domains.runtime.engine.descriptor import get_registry
-        return tuple(get_registry().sandbox_probe_engines())
-
-    # [B5] 类级派生：descriptor 单源（import 期求值，registry 为纯文件加载无副作用）
-    _PROBE_WHITELIST = tuple(
-        __import__("src.domains.runtime.engine.descriptor", fromlist=["get_registry"])
-        .get_registry().sandbox_probe_engines()
-    )
-
-    @staticmethod
-    def _box_acp_deep_check(engine_name: str) -> bool:
-        """[B5] 箱内 ACP 深检派发位来自 descriptor（sandbox.acp_deep_check，
-        仅 hermes；alias 归一——'aishell'→hwcloud 为假）。深检 shell 公式是
-        引擎 quirk，留本类实现处不描述化。"""
-        from src.domains.runtime.engine.descriptor import get_registry
-        return get_registry().sandbox_acp_deep_check(engine_name)
-
-    def _probe_engines_shell(self, sandbox) -> list:
-        """建箱层探测：对已建箱沙箱跑白名单引擎 --version。
-
-        sandbox 只需提供 run_cmd(cmd, timeout) -> (exit_code, stdout)
-        （CloudSandboxBase 平台原语，沙箱实例即满足）。
-        返回统一格式 [{"engine", "version", "source": "shell"}]。
-        [修复 2026-11-03] E2E 实证：bash 的 "cmd 2>&1 | head -1" 在命令不存在时
-        exit code 取自 head（=0）且 stdout 变成 "command not found" 错误文本——
-        之前误判为已安装。增加输出语义校验：含 not found/No such file 的
-        输出一律视为未安装。
-        """
-        out = []
-        _MISS_MARKS = ("command not found", "not found", "no such file", "is not recognized")
-        for engine in self._PROBE_WHITELIST:
-            try:
-                ec, ver = sandbox.run_cmd(f"{engine} --version 2>&1 | head -1", timeout=15)
-                _v = (ver or "").strip().splitlines()[0][:64] if (ver or "").strip() else ""
-                _vl = _v.lower()
-                if ec == 0 and _v and not any(m in _vl for m in _MISS_MARKS):
-                    # [ACP 深检 2026-11-06] hermes 的 ACP 依赖是可选 extra（pip install
-                    # hermes[acp]），--version 不触碰 ACP 模块——"有 hermes 无 ACP"的模板
-                    # 会带病注册，任务期才以 ImportError 炸（acp_bootstrap.py 背景注记的
-                    # 同型缺陷，本机引擎路径已修、沙箱模板探测路径此前未同步）。修复：
-                    # --version 通过后对 `hermes acp` 发真实 initialize+session/new
-                    # 握手（base64 免引号嵌套），响应含 jsonrpc 即 ACP 可用；失败/超时
-                    # 不上报（宁缺勿假，与 spec §5.6 一致）。
-                    if self._box_acp_deep_check(engine):
-                        # [B5] 派发位来自 descriptor sandbox.acp_deep_check（仅 hermes；
-                        # 深检公式是引擎 quirk 留此处——见 _box_acp_deep_check 注记）。
-                        # [握手公式复刻 weekly-10 2026-11-11] 旧 echo 短管道在 v0.19.0
-                        # 原理性失效（<sandbox-host> 箱内实测三组对照）：
-                        #   ① echo(立即 EOF) → adapter 处理完 initialize 但不写 stdout(0字节)
-                        #   ② 首次 initialize 懒装 boto3 ~16s > timeout 15 → 必超时
-                        #   ③ (echo...; sleep 40) stdin 握住 → 497B 完整 jsonrpc 响应
-                        # weekly-10 三处本机探测(acp_bootstrap/local_probe/engine_probe)
-                        # 全部是 Popen+stdin 握住+逐行读——移植到 run_cmd 单发命令环境，
-                        # 用「写后握住 N 秒」管道复刻该语义：base64 解出两条请求(带换行)，
-                        # sleep 握住 stdin 越过懒装窗口，grep -c 计数含 jsonrpc 的响应行。
-                        _acp_ok = False
-                        try:
-                            _b64 = "eyJqc29ucnBjIjogIjIuMCIsICJpZCI6IDEsICJtZXRob2QiOiAiaW5pdGlhbGl6ZSIsICJwYXJhbXMiOiB7InByb3RvY29sVmVyc2lvbiI6IDEsICJjbGllbnRJbmZvIjogeyJuYW1lIjogImdyYXBlLXByb2JlIiwgInZlcnNpb24iOiAiMS4wIn0sICJjYXBhYmlsaXRpZXMiOiB7fX19CnsianNvbnJwYyI6ICIyLjAiLCAiaWQiOiAyLCAibWV0aG9kIjogInNlc3Npb24vbmV3IiwgInBhcmFtcyI6IHt9fQo="
-                            _handshake = ("(printf '%s' '" + _b64 + "' | base64 -d; sleep 40) | "
-                                          "timeout 60 hermes acp 2>/dev/null | grep -c jsonrpc")
-                            _aec, _aout = sandbox.run_cmd(_handshake, timeout=70)
-                            _cnt = 0
-                            try:
-                                _cnt = int(((_aout or "").strip().splitlines() or ["0"])[-1])
-                            except Exception:
-                                _cnt = 0
-                            _acp_ok = (_aec == 0 and _cnt >= 1)
-                        except Exception:
-                            _acp_ok = False
-                        if not _acp_ok:
-                            continue  # 深检失败不上报——不注册调不通的引擎
-                    out.append({"engine": engine, "version": _v, "source": "shell"})
-            except Exception:
-                continue  # 单引擎探测失败不拖垮整批
-        return out
-
-    def probe_engines(self, config: dict, template_id: str = "") -> list | None:
-        """[引擎探测] 探测平台模板内预装引擎（元数据层 + 建箱层）。
-
-        元数据层（免费）：CubeSandbox 模板 API 无预装清单元数据（envd_version
-        是 envd 自身版本非引擎清单）——元数据层返回空，由调用方决定是否建箱层。
-        建箱层（低成本）由 worker 侧调用 _probe_engines_shell（建箱→白名单扫描
-        →kill，即建即杀幂等）。
-
-        返回统一格式 [{"engine", "version", "source"}]；无探测结果返回 []
-        （不是 None——None 语义留给"平台不支持探测"）。
-        本方法职责：校验配置可达性 + 元数据层；建箱层由 worker 编排（成本决策
-        在调用方）。
-        """
-        # 元数据层: cube 平台模板无引擎元数据 → 返回空, 调用方走建箱层
-        return []
 
 
     # parse_config_file 用——判断哪些字段不入 extra_config

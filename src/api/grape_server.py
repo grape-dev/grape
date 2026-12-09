@@ -550,9 +550,9 @@ app = server_common.build_app(
 # 管理域用户面路由（设计 §5.1 清单）
 from src.domains.mgmt.routes import (
     auth, grape_auth, repos, agents, settings, skills, scenes, templates,
-    feishu_onboard, feishu_card, devstage, feedback, autopilot, orgs, org_repos, org_dispatches, community,
+    feishu_onboard, feishu_card, devstage, devbox, feedback, autopilot, orgs, org_repos, org_dispatches, community,
     patrol, org_context_store, org_knowledge, org_audit, org_analysis,
-    categories as categories_routes, engines, version_gate,
+    categories as categories_routes, engines, install, version_gate,
 )
 from src.domains.mgmt.routes.plugins import router as plugins_router  # Issue #1084: 插件市场货架
 from src.domains.mgmt.routes.plugins_agent import router as plugins_agent_router  # Issue #1090: Agent 协商
@@ -590,6 +590,10 @@ app.include_router(feishu_onboard.router)
 app.include_router(feishu_card.router)
 
 app.include_router(devstage.router)
+
+app.include_router(devbox.router)
+
+app.include_router(install.router)
 
 app.include_router(feedback.router)
 

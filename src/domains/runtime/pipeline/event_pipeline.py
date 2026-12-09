@@ -5885,6 +5885,11 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
         _be = backend or "opencode"
         # 智能推荐模式：强制限定 opencode 引擎认领（推荐任务轻量，opencode 最快）
         _rec_no_claimant_5294 = False
+        # [族匹配修正 12-03] 原 SQL `name='opencode'` 只圈裸名（本机直装引擎），
+        # 云沙箱引擎名形如 `opencode:tpl:cred:provider`（冒号长名）全被排除——
+        # 白名单只含本机引擎，一旦它无对应角色标签（claim 不可达）任务即
+        # #1487 硬失败（实测 issue #35 t_9fda3e12134e）。改按引擎名前缀圈
+        # opencode 全族，长名云引擎与裸名本机引擎同池竞争。
         if _is_scene_recommend:
             try:
                 import json as _json
@@ -5894,7 +5899,8 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
                 _excl_local_5294 = _auto_pick_excl_local_sql_5294(_local_off_5294)
                 with db_lock:
                     c = _rt_db.cursor()
-                    c.execute("SELECT id FROM agent_runtimes WHERE name='opencode' "
+                    c.execute("SELECT id FROM agent_runtimes "
+                              "WHERE (name='opencode' OR name LIKE 'opencode:%') "
                               f"AND status='online'{_excl_local_5294}")
                     _oc_ids = [r[0] for r in c.fetchall()]
                 if _oc_ids:
