@@ -3,7 +3,7 @@
 背景：`runtime_credentials.scope='repo'` 原先只支持单仓（`owner_id` / `repo_key`
 单值），多仓项目必须为每个仓库各建一条凭据、机器装多份 worker；改选 `global`
 又会把机器暴露给非本项目人员。本迁移把「绑定集合」落成独立表
-`runtime_credential_repos`，作为授权与派发判定的事实源；`repo_key` / `owner_id`
+`grape_t_runtime_credential_repos`，作为授权与派发判定的事实源；`repo_key` / `owner_id`
 保留为**主仓库**（集合首个）供引擎注册（`agent_runtimes.repo_key`）、场景同步等
 单值消费方继续使用（不重构下游，见 docs/issue-5237/plan.md）。
 
@@ -20,13 +20,14 @@ run-id-registry 占用，故改用新号段 `202612090002`（> 已发布基线 m
 """
 from __future__ import annotations
 
-_TABLE = "runtime_credential_repos"
+_TABLE = "grape_t_runtime_credential_repos"
 
 _DDL = (
     f"CREATE TABLE IF NOT EXISTS {_TABLE} (\n"
-    "    id            INTEGER PRIMARY KEY AUTOINCREMENT,\n"
+    "    id            VARCHAR(64) PRIMARY KEY,\n"
     "    credential_id INTEGER NOT NULL,\n"
     "    repo_key      TEXT NOT NULL,\n"
+    "    seq           INTEGER NOT NULL DEFAULT 0,\n"
     "    created_at    TEXT DEFAULT (datetime('now')),\n"
     "    UNIQUE (credential_id, repo_key)\n"
     ")"
@@ -48,6 +49,7 @@ def ensure_credential_repo_bindings() -> None:
     回填按批提交——不让长扫描持进程级锁把心跳/认领一起排队。
     """
     from src.kernel.config import log
+    from src.kernel.id_gen import uuid7_str
     from src.kernel.repo_key import to_repo_key
     from src.kernel.session_manager import _is_mysql_backend, db, db_lock
 
@@ -66,7 +68,7 @@ def ensure_credential_repo_bindings() -> None:
 
     ignore = "INSERT IGNORE" if _is_mysql_backend() else "INSERT OR IGNORE"
     backfilled = 0
-    batch: list[tuple[int, str]] = []
+    batch: list[tuple[str, int, str]] = []
     for cid, repo_key, owner_id in rows:
         raw = (repo_key or "").strip() or (owner_id or "").strip()
         if not raw:
@@ -76,15 +78,15 @@ def ensure_credential_repo_bindings() -> None:
         except Exception as _e:  # noqa: BLE001 - 单行脏值不阻断整条迁移
             log.warning(f"202612090002: 凭据 {cid} repo_key 归一失败，跳过: {_e}")
             continue
-        batch.append((int(cid), key))
+        batch.append((uuid7_str(), int(cid), key))
     for i in range(0, len(batch), 200):
         chunk = batch[i:i + 200]
         with db_lock:
             c = db.cursor()
-            for cid, key in chunk:
+            for rid, cid, key in chunk:
                 cur = c.execute(
-                    f"{ignore} INTO {_TABLE} (credential_id, repo_key) VALUES (?,?)",
-                    (cid, key))
+                    f"{ignore} INTO {_TABLE} (id, credential_id, repo_key) VALUES (?,?,?)",
+                    (rid, cid, key))
                 backfilled += int(getattr(cur, "rowcount", 0) or 0)
             db.commit()
     log.info(f"202612090002: ensured {_TABLE} + 2 索引，存量回填 {backfilled} 行"

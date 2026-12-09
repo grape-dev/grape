@@ -440,10 +440,11 @@ CREATE TABLE IF NOT EXISTS runtime_credentials (
 # 以本表 ∪ 主仓库为有效集合。唯一键保证重复写幂等；两条索引分别支撑「按凭据取集合」
 # 与「按仓反查可用凭据」。
 _RUNTIME_CREDENTIAL_REPOS_DDL = """
-CREATE TABLE IF NOT EXISTS runtime_credential_repos (
-    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+CREATE TABLE IF NOT EXISTS grape_t_runtime_credential_repos (
+    id            VARCHAR(64) PRIMARY KEY,    -- uuid7_str 生成(D105 数据库主键口径)
     credential_id INTEGER NOT NULL,           -- runtime_credentials.id
     repo_key      TEXT NOT NULL,              -- 绑定仓库(平台前缀形式,如 gitcode:owner/repo)
+    seq           INTEGER NOT NULL DEFAULT 0, -- 写入序(集合首个=主仓库);UUID 主键不保证同毫秒有序
     created_at    TEXT DEFAULT (datetime('now')),
     UNIQUE (credential_id, repo_key)
 )

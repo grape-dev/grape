@@ -10832,7 +10832,7 @@
         ],
         "summary": "Update credential repo bindings",
         "description": "Replaces the bound repository set of a repo-scoped credential. Owner-only, active-only, repo scope only.",
-        "operationId": "settings_runtime_credential_repos",
+        "operationId": "settings_runtime_credential_repo_bindings",
         "parameters": [
           {
             "name": "cid",

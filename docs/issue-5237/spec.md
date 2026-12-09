@@ -25,7 +25,7 @@
 
 ## 3. 设计语义（关键取舍）
 
-- **绑定集合为授权事实源**：新表 `runtime_credential_repos(credential_id, repo_key)` 保存完整绑定集合（唯一约束 `(credential_id, repo_key)`）。`runtime_credentials.repo_key` / `owner_id` 保留为**主仓库**（集合首个），继续供引擎注册（`agent_runtimes.repo_key`）、场景同步等单值消费方使用——不改造这些下游行为。
+- **绑定集合为授权事实源**：新表 `grape_t_runtime_credential_repos(credential_id, repo_key)` 保存完整绑定集合（唯一约束 `(credential_id, repo_key)`）。`runtime_credentials.repo_key` / `owner_id` 保留为**主仓库**（集合首个），继续供引擎注册（`agent_runtimes.repo_key`）、场景同步等单值消费方使用——不改造这些下游行为。
 - **有效集合** = 绑定表行 ∪ {`repo_key`/`owner_id` 主仓库}。存量单仓行无需回填也能等价工作（防御性双读），回填只保证集合读侧口径统一、可按仓反查。
 - **授权判定集合化**：`repo` 作用域的可见性/可派发判定由「单值相等」改为「绑定集合与用户可见仓库集合有交集」，四个判定点同源：
   1. `runtime.public._cred_visibility_where`（insight 设备曲线 / 凭据 id 可见集）
@@ -62,10 +62,11 @@
 ## 7. 数据模型
 
 ```sql
-CREATE TABLE IF NOT EXISTS runtime_credential_repos (
-    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+CREATE TABLE IF NOT EXISTS grape_t_runtime_credential_repos (
+    id            VARCHAR(64) PRIMARY KEY,
     credential_id INTEGER NOT NULL,
     repo_key      TEXT    NOT NULL,
+    seq           INTEGER NOT NULL DEFAULT 0,
     created_at    TEXT    DEFAULT (datetime('now')),
     UNIQUE (credential_id, repo_key)
 )

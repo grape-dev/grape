@@ -2,7 +2,7 @@
 
 | # | 任务 | 产出/验收 | 状态 |
 |---|------|-----------|------|
-| T1 | 绑定表 DDL（runtime 域）+ `_NEW_TABLES` 新装登记 | `runtime_credential_repos` 表 + `(repo_key)` / `(credential_id)` 索引 | 待办 |
+| T1 | 绑定表 DDL（runtime 域）+ `_NEW_TABLES` 新装登记 | `grape_t_runtime_credential_repos` 表 + `(repo_key)` / `(credential_id)` 索引 | 待办 |
 | T2 | 盖章迁移 `202612090002` + 存量回填 + `post_check` | 存量 `scope='repo'` 单仓行回填一条绑定；重复执行幂等 | 待办 |
 | T3 | runtime public 原语：`credential_repo_keys` / `credential_repo_map` / `set_credential_repos` | 集合读写、主仓库同步、列表行带 `repo_keys` | 待办 |
 | T4 | `_cred_visibility_where` 集合化（repo 分支绑定集合 ∪ 主仓库） | 绑定 B 的凭据在 `repo_keys=["B"]` 可见 | 待办 |

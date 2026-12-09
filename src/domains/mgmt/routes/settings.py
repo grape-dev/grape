@@ -2950,7 +2950,7 @@ class CredReposBody(BaseModel):
     repo_keys: list[str] = []
 
 @router.put("/runtime-credentials/{cid}/repos",
-            operation_id="settings_runtime_credential_repos",
+            operation_id="settings_runtime_credential_repo_bindings",
             summary="Update credential repo bindings",
             description="Replaces the bound repository set of a repo-scoped credential. Owner-only, active-only, repo scope only.")
 def update_credential_repos(cid: str, body: CredReposBody, user: dict = Depends(require_org_member)):
@@ -2988,9 +2988,24 @@ def update_credential_repos(cid: str, body: CredReposBody, user: dict = Depends(
                           "message": "仅仓库作用域凭据支持绑定仓库（个人/全局作用域不适用）"})
     if _cowner != (user.get("username") or ""):
         raise HTTPException(status_code=403, detail={"code": 403, "message": "仅凭据 owner 可修改绑定仓库"})
+    _old_keys = [from_repo_key(k) for k in _rt.credential_repo_keys(_cid)]
     _applied = _apply_credential_repo_keys(_cid, _keys, "repo")
     log.info(f"Credential repo bindings updated: cid={_cid} repo_keys={_applied} "
              f"by={user.get('username') or ''}")
+    # Issue #5237 架构守护 C3：全量替换绑定集合直接改变授权/派发边界，普通 log 无
+    # append-only 链；detail 只记 cid/旧新集合/operator，不落密钥。
+    try:
+        from src.domains.mgmt.auth.audit import log_audit
+        log_audit("runtime_credential_repos_updated",
+                  user_id=str(user.get("id") or ""),
+                  operator_id=str(user.get("id") or ""),
+                  ip=str(user.get("ip") or user.get("client_ip") or ""),
+                  detail={"cred_id": _cid,
+                          "old_repo_keys": _old_keys,
+                          "new_repo_keys": _applied,
+                          "operator": str(user.get("username") or "")})
+    except Exception as _ae:  # noqa: BLE001 - 审计失败不阻断已生效的绑定写入
+        log.warning("runtime credential repos audit log failed: %s", _ae)
     return {"id": _cid, "repo_key": _applied[0] if _applied else "",
             "repo_keys": _applied}
 

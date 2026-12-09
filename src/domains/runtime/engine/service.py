@@ -3622,8 +3622,10 @@ def claim(runtime_id, expected_task_id=None, expected_event_seq=None, determinis
             try:
                 _tk = sync_task_session_token(task_id, renew_window=_SESSION_TOKEN_RENEW_WINDOW)
                 if _tk:
+                    _renew_desc = (f"{_SESSION_TOKEN_RENEW_WINDOW}s"
+                                   if _SESSION_TOKEN_RENEW_WINDOW is not None else "disabled")
                     log.info(f"claim: task {task_id} session token fresh "
-                             f"(renewed if expiring within {_SESSION_TOKEN_RENEW_WINDOW}s)")
+                             f"(renewed if expiring within {_renew_desc})")
             except Exception as _tke:
                 log.warning(f"claim: session token renew failed for task {task_id}: {_tke}")
         # 可观察性埋点：任务被 claim/dispatched
@@ -12253,11 +12255,14 @@ def _release_capacity_pinned_tasks() -> dict:
 # 远端 worker 取不到 env、引擎不启动，任务被误报为 "task timed out after 3600s"。
 _SESSION_TOKEN_LOCK_TIMEOUT = 10  # 秒：同任务跨进程轮换锁等待上限
 # Issue #5248：执行期自愈窗口——快照 token 剩余有效期不足该秒数时，执行前同步即
-# 主动轮换并回写快照，避免长任务跑到 TTL 边界后才 401（env 可覆盖便于按 TTL 调参）。
-# MR !3138 第 1 轮 B2 数值占位（docs/issue-5248/pending-values.md）：
-# <undecided: 需要任务执行时长 p99 与 token TTL 的余量实测；900 为临时工作值>
-_SESSION_TOKEN_RENEW_WINDOW = int(
-    (os.environ.get("GRAPE_SESSION_TOKEN_RENEW_WINDOW") or "900").strip() or 900)
+# 主动轮换并回写快照，避免长任务跑到 TTL 边界后才 401。
+# <undecided: 需要任务执行时长 p99 与 token TTL 的余量实测；未测值不得作线上默认，
+# 故缺省关闭执行期自愈（None = 仅在 token 失效时轮换），由
+# GRAPE_SESSION_TOKEN_RENEW_WINDOW=<秒> 显式启用>
+_SESSION_TOKEN_RENEW_WINDOW: int | None = (
+    int(os.environ["GRAPE_SESSION_TOKEN_RENEW_WINDOW"])
+    if (os.environ.get("GRAPE_SESSION_TOKEN_RENEW_WINDOW") or "").strip()
+    else None)
 
 
 def _session_token_remaining(token: str) -> int | None:
@@ -12367,7 +12372,7 @@ def _acquire_task_token_lock(task_id: str):
 
 
 def sync_task_session_token(task_id: str, force: bool = False,
-                            renew_window: int = 0) -> str:
+                            renew_window: int | None = 0) -> str:
     """同步任务的会话 token：保证 shell 环境快照与运行时注入值一致（Issue #990）。
 
     `agent_tasks.env_extra` 是任务创建时的 shell 环境快照；运行时进程执行前会经
@@ -12541,7 +12546,7 @@ def sync_task_session_token(task_id: str, force: bool = False,
 
 
 def renew_task_session_token(task_id: str, *, force: bool = True,
-                             renew_window: int = _SESSION_TOKEN_RENEW_WINDOW) -> dict:
+                             renew_window: int | None = _SESSION_TOKEN_RENEW_WINDOW) -> dict:
     """执行期续签入口（Issue #5248）：轮换任务级 tk_ 并回写 env_extra 快照。
 
     返回 ``{ok, task_id, token, expires_at, status}``：

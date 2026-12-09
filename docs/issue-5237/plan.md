@@ -5,7 +5,7 @@
 | 层 | 文件 | 改动 |
 |----|------|------|
 | 持久层 DDL | `src/domains/runtime/schema_ddl.py` | 新增 `_RUNTIME_CREDENTIAL_REPOS_DDL`（仅建表，索引随盖章迁移下发），并入域表清单 |
-| 建表（新装） | `src/api/db_setup.py` | `_NEW_TABLES` 追加 `runtime_credential_repos` |
+| 建表（新装） | `src/api/db_setup.py` | `_NEW_TABLES` 追加 `grape_t_runtime_credential_repos` |
 | 迁移（存量） | `src/api/db_setup.py` + `src/domains/runtime/...` 迁移函数 | 盖章迁移 `202612090002`：建表 + 索引 + 存量 `scope='repo'` 行回填 + `post_check` |
 | 运行域原语 | `src/domains/runtime/public/__init__.py` | `credential_repo_keys` / `credential_repo_map` / `set_credential_repos`；`list_runtime_credentials` 带 `repo_keys`；`_cred_visibility_where` 集合化 |
 | mgmt API | `src/domains/mgmt/routes/settings.py` | `RuntimeCredBody.repo_keys`、`CredScopeBody.repo_keys`；创建/切换作用域写绑定集合；新增 `PUT /runtime-credentials/{cid}/repos`；列表/`_build_cred_map` 带 `repo_keys`；`_make_visible_credential_fn` 接收集合 |
@@ -41,7 +41,7 @@ def set_credential_repos(credential_id: int, repo_keys) -> list[str]
 
 ```sql
 (scope='repo' AND (owner_id IN (<keys>)
-                   OR id IN (SELECT credential_id FROM runtime_credential_repos
+                   OR id IN (SELECT credential_id FROM grape_t_runtime_credential_repos
                              WHERE repo_key IN (<keys>))))
 ```
 
@@ -58,7 +58,7 @@ def set_credential_repos(credential_id: int, repo_keys) -> list[str]
 repo 分支 SQL 增加：
 
 ```sql
-rc.owner_id IN (<ph>) OR rc.id IN (SELECT credential_id FROM runtime_credential_repos
+rc.owner_id IN (<ph>) OR rc.id IN (SELECT credential_id FROM grape_t_runtime_credential_repos
                                    WHERE repo_key IN (<ph2>))
 ```
 

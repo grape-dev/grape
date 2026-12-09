@@ -2211,7 +2211,7 @@ def query_engines(repo_key: str, scope: str, agent_type: str = "", username: str
                         # Issue #5237：多仓绑定——命中主仓库(owner_id/repo_key)或绑定集合
                         # 任一路即视为「属于当前仓库」，占位符与参数同源构造（S100/D75）。
                         f"AND (rc.owner_id IN ({_ph}) OR rc.repo_key IN ({_ph})"
-                        " OR rc.id IN (SELECT credential_id FROM runtime_credential_repos"
+                        " OR rc.id IN (SELECT credential_id FROM grape_t_runtime_credential_repos"
                         f" WHERE repo_key IN ({_ph}))) ORDER BY r.id",
                         list(_args) * 3)
                 else:
@@ -2244,7 +2244,7 @@ def query_engines(repo_key: str, scope: str, agent_type: str = "", username: str
                             "FROM agent_runtimes r LEFT JOIN runtime_credentials rc ON rc.id=r.credential_id "
                             "WHERE r.credential_id>0 AND rc.scope='repo' AND rc.status='active' "
                             f"AND (rc.owner_id IN ({_ph2}) OR rc.repo_key IN ({_ph2})"
-                            " OR rc.id IN (SELECT credential_id FROM runtime_credential_repos"
+                            " OR rc.id IN (SELECT credential_id FROM grape_t_runtime_credential_repos"
                             f" WHERE repo_key IN ({_ph2}))) ORDER BY r.id",
                             tuple(_repo_cands) * 3)
             elif scope == "local":

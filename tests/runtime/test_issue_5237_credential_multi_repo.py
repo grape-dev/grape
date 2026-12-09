@@ -46,7 +46,7 @@ def _clean_rows():
             c.execute("DELETE FROM agent_runtimes WHERE name LIKE ?", (_PREFIX + "%",))
             c.execute("DELETE FROM agent_tasks WHERE id LIKE ?", ("t5237-%",))
             c.execute(
-                "DELETE FROM runtime_credential_repos WHERE credential_id IN "
+                "DELETE FROM grape_t_runtime_credential_repos WHERE credential_id IN "
                 "(SELECT id FROM runtime_credentials WHERE name LIKE ?)", (_PREFIX + "%",)
             )
             c.execute("DELETE FROM runtime_credentials WHERE name LIKE ?", (_PREFIX + "%",))
@@ -158,7 +158,7 @@ def test_backfill_covers_legacy_single_repo_and_is_idempotent():
     # 模拟迁移前：绑定表无行
     with db_lock:
         c = db.cursor()
-        c.execute("DELETE FROM runtime_credential_repos WHERE credential_id=?", (cid,))
+        c.execute("DELETE FROM grape_t_runtime_credential_repos WHERE credential_id=?", (cid,))
         db.commit()
     assert rtp.credential_repo_keys(cid) == ["gitcode:acme/legacy"]
 
@@ -166,7 +166,7 @@ def test_backfill_covers_legacy_single_repo_and_is_idempotent():
     verify_credential_repo_bindings()
     with db_lock:
         c = db.cursor()
-        n1 = c.execute("SELECT COUNT(*) FROM runtime_credential_repos WHERE credential_id=?",
+        n1 = c.execute("SELECT COUNT(*) FROM grape_t_runtime_credential_repos WHERE credential_id=?",
                        (cid,)).fetchone()[0]
     assert int(n1) == 1
 
@@ -175,7 +175,7 @@ def test_backfill_covers_legacy_single_repo_and_is_idempotent():
     verify_credential_repo_bindings()
     with db_lock:
         c = db.cursor()
-        n2 = c.execute("SELECT COUNT(*) FROM runtime_credential_repos WHERE credential_id=?",
+        n2 = c.execute("SELECT COUNT(*) FROM grape_t_runtime_credential_repos WHERE credential_id=?",
                        (cid,)).fetchone()[0]
     assert int(n2) == 1
 
