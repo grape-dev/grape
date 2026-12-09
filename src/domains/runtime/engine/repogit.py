@@ -323,6 +323,19 @@ class WorkspaceBaselineUnavailableError(Exception):
 # Issue #4023：worker 只把 str(error) 回传服务端（client.fail body.error），fail_task
 # 收到的基线错误是字符串而非对象；按固定 `key=value` 词法还原结构化字段，使日志
 # 单行与 JSON 落库在「对象来源 / 字符串来源」两条路径上同构。
+# Issue #2136：submodule status / deinit 的 git 超时（默认 120s，env 覆盖）。
+# MR !3485 B2：原为散落两处的裸 120s，数值未做收敛实测，登记 pending-values。
+def _git_timeout_seconds() -> int:
+    raw = os.environ.get("REPOGIT_GIT_TIMEOUT_SECONDS", "")
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return 120
+    return value if value > 0 else 120
+
+
+_GIT_TIMEOUT_SECONDS = _git_timeout_seconds()
+
 _BASELINE_ERROR_FIELDS = ("issue", "path", "expected_baseline", "actual_head",
                           "ahead", "behind", "reason", "requested_baseline",
                           "expected_baseline_tip", "expected_baseline_tip_at",
@@ -541,7 +554,7 @@ def workspace_submodule_status(work_dir: str, token: str = "") -> dict:
         return out
     out["present"] = True
     r = _run_git(["-C", work_dir, "submodule", "status", "--recursive"],
-                 token=token, timeout=120)
+                 token=token, timeout=_GIT_TIMEOUT_SECONDS)
     if r is None or r.returncode != 0:
         out["reason"] = "submodule_status_failed"
         return out
@@ -619,7 +632,7 @@ def apply_workspace_submodule_strategy(work_dir: str, strategy: str = "",
                              or "git exec failed")[:300]
     else:
         r = _run_git(["-C", work_dir, "submodule", "deinit", "-f", "--all"],
-                     token=token, repo_key=repo_key, timeout=120)
+                     token=token, repo_key=repo_key, timeout=_GIT_TIMEOUT_SECONDS)
         out["ok"] = r is not None and r.returncode == 0
         if not out["ok"]:
             _err = (((r.stderr if r is not None else "") or "") or "").lower()

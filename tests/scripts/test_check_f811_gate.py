@@ -114,6 +114,12 @@ class TestRuffCommandResolution:
 
 
 class TestCollectHardening:
+    def test_zero_py_files_fails_closed(self, monkeypatch, tmp_path):
+        """修法②：扫描根 0 个 Python 文件（空目录/拼错路径）→ 显式 FAIL。"""
+        monkeypatch.setattr(f811, "_ruff_available", lambda: True)
+        with pytest.raises(RuntimeError, match="0 个 Python 文件"):
+            f811.collect(str(tmp_path))
+
     def test_rc1_empty_stdout_is_not_zero_hits(self, monkeypatch):
         """事故原形：缺模块 → rc=1 + 空 stdout，旧实现解析成 0 处命中并 exit 0。"""
         monkeypatch.setattr(f811, "_ruff_available", lambda: True)
@@ -244,14 +250,32 @@ class TestMainVerdict:
 
 class TestRealInvocation:
     def test_empty_target_dir_gate_verdict_matches_tool_state(self, tmp_path):
-        """真实子进程跑一遍：有 ruff → rc=0；缺 ruff → rc=1 且提示不可用（不得假绿）。"""
+        """真实子进程跑一遍：缺 ruff → rc=1 且提示不可用；有 ruff 但扫描根为空 →
+        rc=1（fail-closed，修法②：0 个 Python 文件不得伪装成通过）。"""
         proc = subprocess.run(
             [sys.executable, _SCRIPT, str(tmp_path)],
             cwd=_REPO, capture_output=True, text=True, timeout=300,
         )
-        if importlib.util.find_spec("ruff") is None:
+        # 探测必须与脚本实际执行同源（Issue #5329：`_ruff_available()` 认 PATH 上的
+        # ruff，而 find_spec 只看本解释器 → QA 工位形态下两判定分叉、本用例恒红）。
+        if not f811._ruff_available():
             assert proc.returncode == 1, proc.stdout
             assert "ruff 不可用" in proc.stderr
         else:
-            assert proc.returncode == 0, proc.stderr or proc.stdout
-            assert "OK: F811 未新增" in proc.stdout
+            # 修法②：空扫描根 fail-closed，0 个 Python 文件不得伪装成通过。
+            assert proc.returncode == 1, proc.stdout
+            assert "0 个 Python 文件" in proc.stderr
+
+    def test_real_dir_with_ruff_passes_when_clean(self, tmp_path):
+        """真实子进程 + 真实 ruff：有文件、无 F811 → rc=0（正向链路不回归）。"""
+        if not f811._ruff_available():
+            pytest.skip("ruff unavailable in this interpreter/PATH")
+        clean = tmp_path / "pkg"
+        clean.mkdir()
+        (clean / "mod.py").write_text("def f():\n    return 1\n", encoding="utf-8")
+        proc = subprocess.run(
+            [sys.executable, _SCRIPT, str(tmp_path)],
+            cwd=_REPO, capture_output=True, text=True, timeout=300,
+        )
+        assert proc.returncode == 0, proc.stderr or proc.stdout
+        assert "OK: F811 未新增" in proc.stdout

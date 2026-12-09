@@ -97,10 +97,25 @@ def _ruff_cmd(target: str) -> list[str]:
     raise RuntimeError(_MISSING_RUFF_MSG)
 
 
+def _count_py_files(target: str) -> int:
+    """扫描根下的 Python 文件数（fail-closed 判据用，修法②）。"""
+    root = Path(target)
+    if not root.is_absolute():
+        root = REPO / root
+    return sum(1 for _ in root.rglob("*.py"))
+
+
 def collect(target: str) -> list[dict]:
     """调用 ruff 收集 F811 命中；执行失败/输出不可解析一律抛错（显式失败）。"""
     if not _ruff_available():
         raise RuntimeError(_MISSING_RUFF_MSG)
+    # 修法②（fail-closed）：扫描到 0 个 Python 文件说明扫描根错了（拼错路径/空目录），
+    # 0 命中会被棘轮判成「未超基线 → OK」，把门禁静默短路——必须显式报错。
+    if _count_py_files(target) == 0:
+        raise RuntimeError(
+            f"扫描到 0 个 Python 文件（{target}）→ 门禁显式失败，不伪装成通过；"
+            f"确认扫描根路径存在且含 .py（默认 src）"
+        )
     cmd = _ruff_cmd(target)
     try:
         proc = subprocess.run(cmd, cwd=REPO, capture_output=True, text=True, timeout=300)

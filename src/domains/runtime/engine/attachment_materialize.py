@@ -66,9 +66,22 @@ def _read_storage_bytes(storage_key: str):
         return None
 
 
+DEFAULT_DOWNLOAD_TIMEOUT = 10.0
+
+
+def _download_timeout() -> float:
+    """URL 兜底下载超时（默认 10s，env 覆盖；MR !3485 B2 待决策数值）。"""
+    raw = os.environ.get("ATTACHMENT_DOWNLOAD_TIMEOUT_SECONDS", "")
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return DEFAULT_DOWNLOAD_TIMEOUT
+    return value if value > 0 else DEFAULT_DOWNLOAD_TIMEOUT
+
+
 def _download_url(url: str):
     try:
-        with urllib.request.urlopen(url, timeout=10) as resp:
+        with urllib.request.urlopen(url, timeout=_download_timeout()) as resp:
             return resp.read()
     except Exception as e:  # noqa: BLE001 - 下载失败降级记录
         # 只记异常类型：URL 含 OBS 预签名 query，禁止整段落日志。
