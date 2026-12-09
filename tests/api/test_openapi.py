@@ -359,6 +359,7 @@ EXPECTED_PUBLIC = {
     "repos_create": ("post", "/api/repos/create"),
     "repos_deploy_url": ("get", "/api/repos/deploy-url/{owner}/{repo_name}"),
     "repos_deploy_url_set": ("put", "/api/repos/deploy-url"),
+    "repos_host_failure": ("get", "/api/repos/{owner}/{repo}/host-failure"),
     # Issue #4962：项目关注（PUT 关注 / DELETE 取消，幂等 set）
     "repos_favorite_add": ("put", "/api/repos/favorite"),
     "repos_favorite_remove": ("delete", "/api/repos/favorite"),
@@ -506,6 +507,9 @@ EXPECTED_PUBLIC = {
     "task_logs_messages": ("get", "/api/task-logs/{task_id}/messages"),
     "task_logs_stream": ("get", "/api/task-logs/{task_id}/stream"),
     "tasks_complete": ("post", "/api/tasks/complete"),
+    # Issue #6158：任务提交绑定写入/权威读回
+    "tasks_commit_binding_write": ("post", "/api/tasks/commit-binding"),
+    "tasks_commit_binding_read": ("get", "/api/tasks/commit-binding"),
     "tasks_current": ("get", "/api/tasks/current"),
     "tasks_notify": ("post", "/api/tasks/notify"),
     "tasks_preflight": ("get", "/api/tasks/preflight"),

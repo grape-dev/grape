@@ -929,23 +929,25 @@ def _issue_num_or_ident(issue_id) -> "int | str | None":
 
 
 def _scene_binding_active(repo_key: str, scene_id: str) -> bool:
-    """绑定场景是否仍可用（Issue #1745：场景行存在但全部 is_active=0 → 失效）。
+    """绑定场景是否仍在当前注册表中可用（Issue #1745 / #6007）。
 
-    行不存在不算失效（内置/场景市场未落库的绑定沿用 #568 既有契约）；查询异常按有效处理，
-    不因 DB 抖动误清空场景。
+    判据收敛到 `scene_registration_status` 单一来源（mgmt pipeline_config）：
+    - 场景行存在但全部 is_active=0 → 失效；
+    - 注册表所有来源都没有该 id → 失效（场景重建后旧 id 不再被当成有效注入，
+      否则 Agent `scenes detail` 必 404）；
+    - market/官方模板与 pipelines.json 内置场景仍判定有效（保留 #568 契约）；
+    - 查询异常按有效处理，不因 DB 抖动误清空场景。
     """
     if not scene_id:
         return False
-    # devops_pipeline_scene 归 mgmt：原语句在三库拓扑下打 api 库必 1146，异常分支把它
-    # 当作「有效」放行 → 幽灵 scene_id 一路传到 scenes detail 404。查询本身改走 mgmt public。
     try:
-        rows = mgmt.scene_active_flags_any(scene_id, repo_key)
+        from src.api.pipeline_config import (
+            scene_registration_status, scene_registration_is_active)
+        _status = scene_registration_status(scene_id, repo_key)
     except Exception as _e:
-        log.debug(f"_scene_binding_active: query skipped for {scene_id}: {_e}")
+        log.debug(f"_scene_binding_active: registration check skipped for {scene_id}: {_e}")
         return True
-    if not rows:
-        return True
-    return any((r[0] if r else 0) for r in rows)
+    return scene_registration_is_active(_status)
 
 
 def resolve_scene_id(repo_key: str, issue_id: str = "") -> str:
@@ -963,6 +965,15 @@ def resolve_scene_id(repo_key: str, issue_id: str = "") -> str:
         return ""
     if _scene_binding_active(repo_key, scene_id):
         return scene_id
+    # Issue #6007：场景重建后按注册表同名映射接续新 id（替代 id 已在统一入口复核）；
+    # 无法映射再回退仓库默认场景。session_store 与 event_pipeline 共用同一解析入口。
+    try:
+        from src.api.pipeline_config import resolve_registered_scene_id
+        replacement = resolve_registered_scene_id(scene_id, repo_key)
+    except Exception:
+        replacement = ""
+    if replacement:
+        return replacement
     try:
         from src.domains.mgmt.user.db import get_repo_scene
         fallback = get_repo_scene(repo_key) or ""

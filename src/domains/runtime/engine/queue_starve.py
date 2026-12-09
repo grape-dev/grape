@@ -14,10 +14,10 @@
    （有可覆盖引擎但离线/满载/低健康分——探测不看健康态，交给龄期扫描）；
 2. `apply_structural_gate()`：结构性空 → 任务立即 `failed` + 结构化 `result_text`
    + 关联事件终态，替代「无限 queued」；
-3. `sweep_queue_starved_once()`：`queued ∧ runtime_id=0` 龄期扫描——软阈值（默认 1800s）
+3. `sweep_queue_starved_once()`：`queued ∧ runtime_id=0` 龄期扫描——软阈值（默认 900s）
    一条 WARN + 指标 `grape_task_queue_starved_total{pool_tag,repo_key}` +1（**只告警一次**，
-   标记持久化在 `agent_tasks.errors`，跨扫描周期/进程重启仍生效），硬阈值（默认 3600s）
-   自动 `cancelled` 并落可追溯原因。
+   标记持久化在 `agent_tasks.errors`，跨扫描周期/进程重启仍生效），硬阈值（默认 1800s，
+   Issue #6146 起必须小于 autopilot 轮询超时 5400s）自动 `cancelled` 并落可追溯原因。
 
 设计依据：`docs/issue-4443/spec.md` / `docs/issue-4443/plan.md`。
 """
@@ -31,6 +31,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 
 from src.kernel.config import log
+from src.kernel.user_ids import has_user_id, norm_uid
 
 # 结构性空集的两种原因码（落 result_text，供 SQL/日志检索）
 REASON_NO_TAG_CAPABILITY = "no_tag_capability"
@@ -42,10 +43,11 @@ REASON_WAIT_WARN = "queue_wait_warn"
 REASON_WAIT_TIMEOUT = "queue_wait_timeout"
 
 # 软阈值：超龄只告警（一条 WARN + 指标 +1），不改变任务状态。
-DEFAULT_WARN_SECONDS = 1800
-# 硬阈值：超龄自动 cancelled（原 Issue 建议「900s×2」与「30min」同值，无法形成两条
-# 可验证路径，故拆成软 1800s / 硬 3600s；env 可各自覆盖）。
-DEFAULT_CANCEL_SECONDS = 3600
+DEFAULT_WARN_SECONDS = 900
+# Issue #6146 阈值分层：排队硬阈值必须**先于** autopilot 轮询超时（5400s）收口，
+# 否则「排队饿死」会被轮询抢跑并误报为 worker 执行超时。默认软 900s / 硬 1800s；
+# env 可各自覆盖（硬不得小于软）。
+DEFAULT_CANCEL_SECONDS = 1800
 # 扫描下限：刚入队的任务不参与龄期扫描（引擎注册/心跳有秒级延迟，立即判死会误杀
 # 正常派发；结构性空在入队闸门已经处理过，这里只兜底「入队时还是瞬态」的任务）。
 DEFAULT_MIN_AGE_SECONDS = 120
@@ -136,13 +138,30 @@ class CandidateProbe:
         }
 
 
-def _scope_covers(scope, owner_id, owner_name, repo_key: str, user_id: int,
+def _safe_uid(value) -> tuple[int, str]:
+    """user_id 安全整型化：返回 `(数值, 原始串)`，非法形态绝不抛异常（Issue #6147）。
+
+    D105 后 `grape_accounts.id` 是 UUID 字符串，`int(uuid)` 会抛 `ValueError` 并被各层
+    `except` 静默吞掉，导致 #4443 防饿死闸门/龄期扫描整体失效。这里：纯数字 → 数值 +
+    原串；UUID/其它 → 数值 0 + 原串（供 `scope=user` 字符串匹配，不丢弃原始身份）。
+    """
+    raw = str(value if value is not None else "").strip()
+    try:
+        return int(raw), raw
+    except (TypeError, ValueError):
+        return 0, raw
+
+
+def _scope_covers(scope, owner_id, owner_name, repo_key: str, user_id,
                   uid_resolver=None) -> bool:
     """引擎 scope/owner 是否覆盖该任务的仓库/用户（口径对齐 `claim_by_tag`）。
 
     `claim_by_tag` 用 `LEFT JOIN runtime_credentials` 取 scope：凭据行缺失或 scope 为空
     → 按 `global` 放行；`repo` 比对 owner（去平台前缀），`user` 比对 owner_name → uid。
     `uid_resolver(owner_name)` 由调用方注入（一次探测内缓存，避免逐引擎重复查库）。
+
+    Issue #6147：`user_id` 可能是 UUID 字符串（D105），`scope=user` 先按原始串相等匹配，
+    再按安全整型后的数值比较；禁止裸 `int()` 抛 `ValueError`。
     """
     scope = (scope or "global").strip().lower()
     owner_id = (owner_id or "").strip()
@@ -155,18 +174,22 @@ def _scope_covers(scope, owner_id, owner_name, repo_key: str, user_id: int,
         _repo_norm = (from_repo_key(repo_key or "") or "").strip().lower()
         return bool(_owner_norm) and _owner_norm == _repo_norm
     if scope == "user":
-        if not owner_name or not user_id:
+        if not owner_name or not has_user_id(user_id):
             return False
         if uid_resolver is None:
             return False
-        _uid = uid_resolver(owner_name) or 0
-        return int(_uid) == int(user_id)
+        _uid_value, _uid_raw = _safe_uid(uid_resolver(owner_name))
+        _task_value, _task_raw = _safe_uid(user_id)
+        # 字符串路径优先（UUID 字符串只在这一路可比），数值路径兜底 int/数字串混用。
+        if _task_raw and _uid_raw and _task_raw == _uid_raw:
+            return True
+        return bool(_task_value) and bool(_uid_value) and _task_value == _uid_value
     # global（含未知 scope）→ 可认领所有仓库
     return True
 
 
 def probe_claim_candidates(cursor, *, pool_tag: str, repo_key: str = "",
-                           user_id: int = 0) -> CandidateProbe:
+                           user_id: int | str = 0) -> CandidateProbe:
     """探测该 `pool_tag` 池对当前任务是否存在可认领候选（纯读，不改 DB）。
 
     三态判定（与 `claim_by_tag` 同一把尺子：tag ∧ scope）：
@@ -240,14 +263,15 @@ def probe_claim_candidates(cursor, *, pool_tag: str, repo_key: str = "",
                               reason_code=REASON_NO_TAG_CAPABILITY)
     _uid_cache: dict = {}
 
-    def _uid_of(owner_name: str) -> int:
+    def _uid_of(owner_name: str) -> int | str:
         if owner_name in _uid_cache:
             return _uid_cache[owner_name]
-        _v = 0
+        _v: int | str = 0
         try:
             from src.domains.mgmt import public as _mgmt_public
-            _v = int(_mgmt_public.account_id_by_username_valid_any(
-                owner_name, cursor=cursor) or 0)
+            # Issue #6147：D105 后账号 id 是 UUID 字符串，用 norm_uid 归一（禁裸 int()）。
+            _v = norm_uid(_mgmt_public.account_id_by_username_valid_any(
+                owner_name, cursor=cursor))
         except Exception as e:  # noqa: BLE001
             log.debug(f"queue_starve: user scope resolve failed for {owner_name}: {e}")
             _v = 0
@@ -257,10 +281,10 @@ def probe_claim_candidates(cursor, *, pool_tag: str, repo_key: str = "",
     _tag_ids = {int(r[0]) for r in _cap_rows} | {int(r[0]) for r in _off_rows}
     covering = sum(
         1 for r in _cap_rows
-        if _scope_covers(r[1], r[2], r[3], repo_key or "", int(user_id or 0), _uid_of))
+        if _scope_covers(r[1], r[2], r[3], repo_key or "", user_id or 0, _uid_of))
     broadcast_off = sum(
         1 for r in _off_rows
-        if _scope_covers(r[1], r[2], r[3], repo_key or "", int(user_id or 0), _uid_of))
+        if _scope_covers(r[1], r[2], r[3], repo_key or "", user_id or 0, _uid_of))
     if covering:
         _reason = ""
     elif broadcast_off:
@@ -367,6 +391,21 @@ _MAX_ERRORS_TEXT = 8000
 _MAX_DIAG_NOTE = 2000
 
 
+def _bounded_json_list(items: list) -> str:
+    """序列化 JSON list，超限时按条目丢弃最早项（绝不从 JSON 中间截断）。
+
+    Issue #6146 QA P3：直接 `json.dumps(...)[:_MAX_ERRORS_TEXT]` 会把 JSON 截成
+    半截文档，UI 归因摘要无法解析。这里保留最新尾段，且每次丢弃后重新序列化，
+    保证输出始终是合法 JSON list。
+    """
+    while items:
+        _out = json.dumps(items, ensure_ascii=False)
+        if len(_out) <= _MAX_ERRORS_TEXT:
+            return _out
+        items.pop(0)
+    return "[]"
+
+
 def _append_diag(errors_text: str, diag: str) -> str:
     """把一行诊断追加进 `agent_tasks.errors`，保持既有 JSON 列表形态不被破坏。
 
@@ -391,13 +430,11 @@ def _append_diag(errors_text: str, diag: str) -> str:
     if isinstance(_parsed, list):
         _parsed.append({"diagnostic": True, "note": str(diag)[:_MAX_DIAG_NOTE]})
         # 超限时丢弃最早条目，保证仍是合法 JSON list。
-        while _parsed:
-            _out = json.dumps(_parsed, ensure_ascii=False)
-            if len(_out) <= _MAX_ERRORS_TEXT:
-                return _out
-            _parsed.pop(0)
+        _out = _bounded_json_list(_parsed)
+        if _out != "[]":
+            return _out
         return json.dumps([{"diagnostic": True, "note": str(diag)[:_MAX_DIAG_NOTE]}],
-                          ensure_ascii=False)[:_MAX_ERRORS_TEXT]
+                          ensure_ascii=False)
     _diag = str(diag)[:_MAX_DIAG_NOTE]
     # 非 JSON 历史纯文本：保留最新尾段（含本次 diag/marker）。旧实现的头截断在头部
     # 占满 8000 时会丢弃刚追加的 marker，导致宽限反复授予、永不判死（Issue #5360）。
@@ -410,7 +447,8 @@ def append_diag(errors_text: str, diag: str) -> str:
 
 
 def converge_queued_task(cursor, *, task_id: str, final_status: str, text: str,
-                         log_scope: str, diag: str = "", commit=None) -> bool:
+                         log_scope: str, diag: str = "", error_code: str = "",
+                         commit=None) -> bool:
     """把 `queued` 任务收敛到终态 + 回写关联事件（幂等：仅 `status='queued'` 命中）。
 
     事件终态按 ``final_status`` 走 `_cascade_event_terminal`（cancelled → 事件 cancelled），
@@ -428,6 +466,21 @@ def converge_queued_task(cursor, *, task_id: str, final_status: str, text: str,
     _errors = (_row[0] or "") if _row else ""
     _event_seq = _row[1] if _row else 0
     _new_errors = _append_diag(_errors, diag)
+    if error_code:
+        # Issue #6146：终态错误码结构化落 errors（不只藏在 result_text 文案里），
+        # 值班/验收可直接按 error_code=queue_wait_timeout 检索。
+        try:
+            _parsed_err = json.loads(_new_errors)
+            if isinstance(_parsed_err, list):
+                _parsed_err.append({
+                    "error_code": str(error_code),
+                    "task_id": str(task_id),
+                    "reason": str(text or "")[:500],
+                })
+                # Issue #6146 QA P3：超限按条目丢弃最早项，不从 JSON 中间截断。
+                _new_errors = _bounded_json_list(_parsed_err)
+        except Exception as e:  # noqa: BLE001 - 解析失败保持原 errors 原文
+            log.debug(f"queue_starve: errors json parse failed task={task_id}: {e}")
     _exit_code = -1 if final_status == "cancelled" else 1
     try:
         cursor.execute(
@@ -588,40 +641,50 @@ def sweep_queue_starved_once(*, cursor_factory=None, commit=None,
                 log.warning(f"queue_starve: queued task scan failed: {e}")
                 return 0
             for tid, pool_tag, pool_agent_type, repo_key, uid, created_at, errors in (rows or []):
-                age = _age_seconds(created_at, _now)
-                if age is None or age < _min_age:
-                    continue
                 # 与入队闸门同一路由标签来源（pool_tag 优先，退 pool_agent_type），
                 # 否则仅 pool_agent_type 的任务入队通过后永远不会被龄期扫描。
                 _tag = (pool_tag or pool_agent_type or "").strip()
-                if not _tag:
+                # Issue #6147：逐任务独立 try/except——单行脏数据（如 UUID user_id 的
+                # 历史裸 int()）只跳过该行并记结构化诊断，不得中断整轮龄期扫描。
+                try:
+                    age = _age_seconds(created_at, _now)
+                    if age is None or age < _min_age:
+                        continue
+                    if not _tag:
+                        continue
+                    probe = probe_claim_candidates(
+                        c, pool_tag=_tag, repo_key=repo_key or "", user_id=uid or 0)
+                    if probe.structural:
+                        if apply_structural_gate(c, task_id=tid, probe=probe,
+                                                 waited_seconds=age, commit=commit):
+                            converged += 1
+                            _record_starved_metric(probe.pool_tag, probe.repo_key)
+                        continue
+                    if age >= _cancel:
+                        if converge_queued_task(
+                                c, task_id=tid, final_status="cancelled",
+                                text=timeout_text(probe, age, _cancel),
+                                log_scope="queue_starved_sweep",
+                                diag=f"queue_starved_{REASON_WAIT_TIMEOUT}={_now_iso()}",
+                                error_code=REASON_WAIT_TIMEOUT,
+                                commit=commit):
+                            converged += 1
+                            _record_starved_metric(_tag, repo_key or "")
+                        continue
+                    if age >= _warn and not already_warned(errors or ""):
+                        if mark_warned(c, task_id=tid, commit=commit):
+                            log.warning(
+                                f"queue_starved: repo_key={repo_key or '-'} pool_tag={_tag} "
+                                f"waited_seconds={int(age)} threshold_seconds={_warn} "
+                                f"candidate_count={probe.scope_engines} "
+                                f"reason_code={REASON_WAIT_WARN} task={tid}（Issue #4443）")
+                            _record_starved_metric(_tag, repo_key or "")
+                except Exception as e:  # noqa: BLE001
+                    log.warning(
+                        f"queue_starve: sweep task skipped task={tid} "
+                        f"repo_key={repo_key or '-'} pool_tag={_tag or '-'} "
+                        f"error_type={type(e).__name__} error={e}")
                     continue
-                probe = probe_claim_candidates(
-                    c, pool_tag=_tag, repo_key=repo_key or "", user_id=int(uid or 0))
-                if probe.structural:
-                    if apply_structural_gate(c, task_id=tid, probe=probe,
-                                             waited_seconds=age, commit=commit):
-                        converged += 1
-                        _record_starved_metric(probe.pool_tag, probe.repo_key)
-                    continue
-                if age >= _cancel:
-                    if converge_queued_task(
-                            c, task_id=tid, final_status="cancelled",
-                            text=timeout_text(probe, age, _cancel),
-                            log_scope="queue_starved_sweep",
-                            diag=f"queue_starved_{REASON_WAIT_TIMEOUT}={_now_iso()}",
-                            commit=commit):
-                        converged += 1
-                        _record_starved_metric(_tag, repo_key or "")
-                    continue
-                if age >= _warn and not already_warned(errors or ""):
-                    if mark_warned(c, task_id=tid, commit=commit):
-                        log.warning(
-                            f"queue_starved: repo_key={repo_key or '-'} pool_tag={_tag} "
-                            f"waited_seconds={int(age)} threshold_seconds={_warn} "
-                            f"candidate_count={probe.scope_engines} "
-                            f"reason_code={REASON_WAIT_WARN} task={tid}（Issue #4443）")
-                        _record_starved_metric(_tag, repo_key or "")
     except Exception as e:  # noqa: BLE001
         log.warning(f"queue_starve: sweep failed: {e}")
     return converged

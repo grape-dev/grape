@@ -23,6 +23,7 @@ from src.kernel.config import log
 from src.kernel.issue_ident import (
     native_issue_number, is_actionable_issue_number,
 )  # Issue #3055
+from src.api.pipeline_constants import QA_VERDICT_INFRA_ERROR  # Issue #6133 单源
 
 # 失败语义（顺序：显式否定优先于泛化的“失败”）
 _QA_FAIL_TERMS = (
@@ -400,9 +401,15 @@ def latest_qa_event(repo_key: str, issue_number) -> dict | None:
                 _structured = _parsed if isinstance(_parsed, dict) else None
             except Exception:
                 _structured = None
+        # Issue #6133：扩展列 seq,status,result,summary,structured_output,
+        # exit_code,duration,failure_info；旧库回退到 5/4 列时按长度兜底。
+        _failure_info = _fail_info(_row[7]) if len(_row) > 7 and _row[7] else {}
         return {"seq": int(_row[0] or 0), "status": (_row[1] or "").strip(),
                 "result": _row[2] or "", "summary": _row[3] or "",
-                "structured": _structured}
+                "structured": _structured,
+                "exit_code": _row[5] if len(_row) > 5 else None,
+                "duration": _row[6] if len(_row) > 6 else None,
+                "failure_info": _failure_info}
     except Exception as _e:
         log.warning(f"qa gate: latest qa event query failed {repo_key}/#{issue_number}: {_e}")
         return None
@@ -597,6 +604,180 @@ def _qa_verdict_source(status: str, text: str,
     return _verdict, _blob
 
 
+# Issue #6133：QA 会话被基础设施中断（沙箱驱逐 SIGHUP / cause=sandbox_evict /
+# 失败哨兵 exit_code=-1）时，环境终止不是审查结论。归一化层须先识别该信号，
+# 落 ``infra_error``（可重试）而非 ``verdict=fail``，避免下游按「审查不通过」
+# 发起 coding 整改式重派。信号集合严格限定，真实 review finding 优先。
+# ``QA_VERDICT_INFRA_ERROR`` 单源定义于 src.api.pipeline_constants。
+_INFRA_CAUSE_LABELS = frozenset(("sandbox_evict", "engine_crash", "daemon_shutdown"))
+_INFRA_SIGNAL_RE = re.compile(r"\b(SIGHUP|SIGKILL|SIGTERM)\b", re.IGNORECASE)
+_INFRA_CAUSE_RE = re.compile(r"cause=([a-z_]+)", re.IGNORECASE)
+_INFRA_DURATION_RE = re.compile(
+    r"duration\s*[=:≈~]?\s*([0-9]+(?:\.[0-9]+)?)\s*s?", re.IGNORECASE)
+# 剥离终止语料后再判定是否存在真实审查结论（避免 "任务失败" 被当 finding）。
+# QA 复审：只剥离基础设施终止语料，保留 "2 tests failed" 这类真实 finding 词；
+# 服务端停机文案（executor._SHUTDOWN_EVENT_REASON）须一并剥离，否则“未完成”
+# 会命中未闭环规则被误判为 review finding。
+_INFRA_TEXT_STRIP_RES = (
+    # 结果开头的状态标签（如 "failed (exit_code=-1)"），仅剥离开头，保留 finding。
+    re.compile(r"^\s*(?:failed|failure|error|cancelled|canceled)\b", re.IGNORECASE),
+    re.compile(r"任务失败|执行失败"),
+    re.compile(r"exit_code\s*[=:]\s*-?\d+", re.IGNORECASE),
+    re.compile(r"killed_by\s*=\s*\w+", re.IGNORECASE),
+    re.compile(r"cause\s*=\s*[a-z_]+", re.IGNORECASE),
+    re.compile(r"duration\s*[=:≈~]?\s*[0-9.]+\s*s?", re.IGNORECASE),
+    re.compile(r"\b(?:SIGHUP|SIGKILL|SIGTERM)\b", re.IGNORECASE),
+    re.compile(r"agent\s*=\s*[^\s)]+", re.IGNORECASE),
+    re.compile(r"signal\s*\(?-?\d+\)?", re.IGNORECASE),
+    # 服务端停机/重启兜底文案（daemon_shutdown）：整句剥除，不残留“未完成”。
+    re.compile(r"(?:任务被)?系统重启\s*/\s*停机中断[^。\n|]*", re.IGNORECASE),
+    re.compile(r"server\s+shutdown\s*/\s*restart", re.IGNORECASE),
+    re.compile(r"请(?:人工确认后)?重派(?:（redispatch）)?", re.IGNORECASE),
+    re.compile(r"可能未完成(?:或有部分产出)?", re.IGNORECASE),
+)
+
+
+def _fail_info(raw) -> dict:
+    """把 dict / JSON 字符串归一为失败归因 dict（无效输入空 dict）。"""
+    if isinstance(raw, dict):
+        return raw
+    if isinstance(raw, str) and raw.strip():
+        try:
+            parsed = json.loads(raw)
+            return parsed if isinstance(parsed, dict) else {}
+        except (TypeError, ValueError):
+            return {}
+    return {}
+
+
+def _duration_from_text(text) -> float | None:
+    m = _INFRA_DURATION_RE.search(str(text or ""))
+    if not m:
+        return None
+    try:
+        return float(m.group(1))
+    except (TypeError, ValueError):
+        return None
+
+
+def detect_qa_infra_termination(status: str, text: str = "",
+                                structured: dict | None = None,
+                                failure_info: dict | None = None,
+                                exit_code=None, duration=None) -> dict:
+    """识别 QA 会话的基础设施终止信号（Issue #6133）。
+
+    返回 ``{infra, cause, signal, duration, reason_code}``。只在 failed/error
+    终态、且命中严格信号集合（cause=sandbox_evict/engine_crash/daemon_shutdown、
+    SIGHUP/SIGKILL/SIGTERM、或负数 exit_code）时置 ``infra=True``；工作区/仓库
+    状态类失败不在此列（Issue #5380/#6045 口径）。
+    """
+    out = {"infra": False, "cause": "", "signal": "", "duration": None,
+           "reason_code": ""}
+    _st = (status or "").strip().lower()
+    if _st not in ("failed", "failure", "error"):
+        return out
+    _struct = structured if isinstance(structured, dict) else {}
+    info = _fail_info(failure_info)
+    # QA 复审：structured 形参此前未使用。结构化产出携带的失败归因/信号可作为
+    # 顶层入参缺省时的补充来源（下游调用点不再需要各自二次探测）。
+    _struct_info = _fail_info(_struct.get("failure_info"))
+    for _k, _v in _struct_info.items():
+        info.setdefault(_k, _v)
+    for _k in ("cause", "signal", "exit_code", "duration", "message", "error_type"):
+        if info.get(_k) is None and _struct.get(_k) is not None:
+            info[_k] = _struct.get(_k)
+    # 工作区/仓库归档属前置或外部状态故障，不按设备驱逐归一（#5380/#6045）。
+    if (str(info.get("error_type") or "") == "WorkspaceSetupError"
+            or str(info.get("phase") or "") == "workspace"
+            or info.get("repo_state_fault")
+            or str(info.get("failure_category") or "") == "repo_state"):
+        return out
+    cause = str(info.get("cause") or "").strip().lower()
+    if cause not in _INFRA_CAUSE_LABELS:
+        cause = ""
+    for chunk in (text, info.get("message"), info.get("error_type"),
+                  _struct.get("message"), _struct.get("error_type")):
+        if cause:
+            break
+        m = _INFRA_CAUSE_RE.search(str(chunk or ""))
+        if m and m.group(1).lower() in _INFRA_CAUSE_LABELS:
+            cause = m.group(1).lower()
+    signal = ""
+    for chunk in (text, info.get("message"), info.get("error_type"),
+                  _struct.get("message"), _struct.get("error_type")):
+        m = _INFRA_SIGNAL_RE.search(str(chunk or ""))
+        if m:
+            signal = m.group(1).upper()
+            break
+    ec = info.get("exit_code")
+    if ec is None:
+        ec = exit_code
+    negative = False
+    try:
+        negative = ec is not None and int(ec) < 0
+    except (TypeError, ValueError):
+        negative = False
+    if not (cause or signal or negative):
+        return out
+    if cause:
+        reason_code = f"infra.{cause}"
+    elif signal:
+        reason_code = f"infra.signal.{signal.lower()}"
+    else:
+        reason_code = f"infra.exit_code.{int(ec)}"
+    dur = duration
+    if dur is None:
+        dur = info.get("duration")
+    if dur is None:
+        dur = _duration_from_text(text)
+    out.update(infra=True, cause=cause, signal=signal, duration=dur,
+               reason_code=reason_code)
+    return out
+
+
+def _qa_has_review_finding(structured: dict | None, text: str) -> bool:
+    """infra 终止语料之外是否仍有真实审查结论（有则优先按审查结论归一）。"""
+    if isinstance(structured, dict):
+        if str(structured.get("conclusion") or "").strip():
+            return True
+        if str(structured.get("next_step") or "").strip().lower().startswith("a2a_coding"):
+            return True
+    cleaned = str(text or "")
+    for _pat in _INFRA_TEXT_STRIP_RES:
+        cleaned = _pat.sub(" ", cleaned)
+    cleaned = cleaned.strip(" \t\r\n;；,，.。|()（）[]【】")
+    if not cleaned:
+        return False
+    try:
+        return _classify_qa_text(cleaned) != "unknown"
+    except Exception:
+        return False
+
+
+def evaluate_qa_conclusion(status: str, text: str,
+                           structured: dict | None = None,
+                           failure_info: dict | None = None,
+                           exit_code=None, duration=None) -> dict:
+    """一次判定 QA 结论并返回明细：``{verdict, infra}``（Issue #6133）。
+
+    ``infra`` 为 ``detect_qa_infra_termination`` 的完整明细（仅 verdict 为
+    ``infra_error`` 时非空）。非 infra 分支复用 ``_qa_verdict_source`` 的单源
+    取值（Issue #5442：显式 verdict / conclusion 文本 / next_step 兜底），
+    保持门评论头体与正文一致。
+    """
+    _st = (status or "").strip().lower()
+    if _st in ("failed", "failure", "error"):
+        _infra = detect_qa_infra_termination(
+            status, text, structured=structured, failure_info=failure_info,
+            exit_code=exit_code, duration=duration)
+        if _infra.get("infra") and not _qa_has_review_finding(structured, text):
+            return {"verdict": QA_VERDICT_INFRA_ERROR, "infra": _infra}
+        return {"verdict": "fail", "infra": None}
+    return {"verdict": _qa_verdict_source(status, text,
+                                          structured=structured)[0],
+            "infra": None}
+
+
 def _verdict_consistent_reason(verdict: str, text: str) -> str:
     """把正文引用文本收敛到与 verdict 一致，避免“结论=未通过 而措辞=通过”。
 
@@ -619,27 +800,29 @@ def _verdict_consistent_reason(verdict: str, text: str) -> str:
 
 
 def classify_qa_conclusion(status: str, text: str,
-                           structured: dict | None = None) -> str:
-    """判定 QA 结论：``fail`` / ``pass`` / ``unknown``（统一走 ``_qa_verdict_source``）。
+                           structured: dict | None = None,
+                           failure_info: dict | None = None,
+                           exit_code=None, duration=None) -> str:
+    """判定 QA 结论：``fail`` / ``pass`` / ``unknown`` / ``infra_error``。
 
-    - status=failed/cancelled/error/failure → fail（Spec：取消同样视为未通过）；
-    - running/dispatched/pending/queued → unknown（尚无结论）；
-    - completed 时优先使用结构化产出 ``archive.output``：显式 verdict 优先，
-      其次 ``conclusion`` 文本，``next_step`` 仅作不可判定时的兜底；
-    - 无结构化时解析 result 文本（先剔除否定语境，失败语义优先，其次通过语义）；
-      其中“无法通过/not passed”等否定式通过判 fail。
+    兼容入口，语义见 :func:`evaluate_qa_conclusion`；需要 infra 明细的调用方
+    应直接使用后者，避免重复检测。
     """
-    return _qa_verdict_source(status, text, structured=structured)[0]
-
+    return evaluate_qa_conclusion(
+        status, text, structured=structured, failure_info=failure_info,
+        exit_code=exit_code, duration=duration).get("verdict") or "unknown"
 
 def qa_gate_check(repo_key: str, issue_number) -> dict:
     """关闭/完成前置校验。
 
-    返回 ``{blocked, qa_present, event_seq, status, conclusion, reason}``。
-    无 qa 节点 / 无 qa 事件 / 结论 unknown / 查询异常 → ``blocked=False``。
+    返回 ``{blocked, qa_present, event_seq, status, conclusion, reason,
+    reason_code, infra_cause, duration}``。
+    无 qa 节点 / 无 qa 事件 / 结论 unknown / infra_error / 查询异常 →
+    ``blocked=False``（infra 中断可重试，不按审查失败拦截关闭）。
     """
     _result = {"blocked": False, "qa_present": False, "event_seq": 0,
-               "status": "", "conclusion": "", "reason": ""}
+               "status": "", "conclusion": "", "reason": "",
+               "reason_code": "", "infra_cause": "", "duration": None}
     try:
         if not _issue_tags(issue_number):
             return _result
@@ -650,12 +833,28 @@ def qa_gate_check(repo_key: str, issue_number) -> dict:
         if not _evt:
             return _result
         _result.update(event_seq=_evt.get("seq") or 0, status=_evt.get("status") or "")
-        # Issue #5442：verdict 与正文引用同源单次取值，头体由同一 verdict 派生。
-        _verdict, _conclusion_text = _qa_verdict_source(
+        # Issue #6133：一次检测同时拿到 verdict 与 infra 明细，结构化列
+        # exit_code/duration/failure_info 一并参与归一，避免只靠 result 文本；
+        # Issue #5442：正文引用仍与 verdict 同源单次取值，保证头体一致。
+        _eval = evaluate_qa_conclusion(
             _result["status"], _evt.get("result") or "",
-            structured=_evt.get("structured"))
+            structured=_evt.get("structured"),
+            failure_info=_evt.get("failure_info"),
+            exit_code=_evt.get("exit_code"), duration=_evt.get("duration"))
+        _verdict = _eval.get("verdict") or "unknown"
+        _conclusion_text = _qa_verdict_source(
+            _result["status"], _evt.get("result") or "",
+            structured=_evt.get("structured"))[1]
         _result["conclusion"] = _verdict
         _result["conclusion_text"] = _conclusion_text
+        if _verdict == QA_VERDICT_INFRA_ERROR:
+            _infra = _eval.get("infra") or {}
+            _result.update(reason_code=_infra.get("reason_code") or "",
+                           infra_cause=_infra.get("cause") or "",
+                           duration=_infra.get("duration"))
+            log.info(f"qa gate: infra_error (retryable) "
+                     f"{repo_key}/#{issue_number} seq={_result['event_seq']} "
+                     f"reason_code={_result['reason_code'] or '-'}")
         if _verdict == "fail":
             _reason = _verdict_consistent_reason(_verdict, _conclusion_text)
             _result["blocked"] = True
@@ -682,6 +881,13 @@ def gate_or_annotate(repo_key: str, issue_number, pr_number: int = 0,
     _info = qa_gate_check(repo_key, issue_number)
     _annotate_info = None
     if node_failure:
+        if str(_info.get("conclusion") or "") == QA_VERDICT_INFRA_ERROR:
+            # Issue #6133：节点失败若属 infra 中断（SIGHUP/sandbox_evict），
+            # 不是审查不通过，不落「QA 未通过」标注、不触发整改语义。
+            log.info(f"qa gate: node failure is infra_error (retryable), "
+                     f"skip fail annotation {repo_key}/#{issue_number} "
+                     f"reason_code={_info.get('reason_code') or '-'}")
+            return _info
         _annotate_info = dict(_info or {})
         # 节点失败语义本身就是失败；verdict 与正文一并归一到 fail，避免头体矛盾。
         _annotate_info["conclusion"] = "fail"

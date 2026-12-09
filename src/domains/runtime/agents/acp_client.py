@@ -271,6 +271,18 @@ class _ACPSimpleClient:
             for pid in list(self._pending.keys()):
                 self._pending.pop(pid, None)
 
+    def consume_pending_errors(self) -> list[str]:
+        """取出并清空所有尚未被 request() 消费的错误应答（Issue #6128）。
+
+        prompt 是 fire-and-forget 路径，不走 request()，因此错误响应写入
+        ``_pending_errors`` 后没有 pop 点。任务收尾调用本方法把错误交给
+        ``error_events``，既保证每条应答错误至少被消费一次，也不留静默残留。
+        """
+        with self._lock:
+            errors = list(self._pending_errors.values())
+            self._pending_errors.clear()
+        return errors
+
     def set_prompt_req_id(self, req_id: int):
         """设置 session/prompt 的 req_id（只有它才触发 prompt_done）。"""
         self._prompt_req_id = req_id
@@ -417,14 +429,32 @@ class _ACPSimpleClient:
 
         if "error" in raw:
             err = raw["error"]
-            err_msg = err.get("message", str(err))
-            if err.get("data"):
-                err_msg += f" (data={err['data']})"
+            if isinstance(err, dict):
+                err_message = err.get("message", str(err))
+                err_data = err.get("data")
+                err_code = err.get("code")
+            else:
+                err_message, err_data, err_code = str(err), None, None
+            err_msg = str(err_message)
+            if err_data:
+                err_msg += f" (data={err_data})"
             with self._lock:
                 self._pending_errors[req_id] = err_msg
-            # 只有 session/prompt 的 error 才触发 prompt_done
+            # 只有 session/prompt 的 error 才触发 prompt_done。回调显式携带
+            # error.message/data（Issue #6128）：任务侧不必再猜 JSON-RPC 结构，
+            # prompt 是 fire-and-forget，错误详情不能只留在 pending 表里。
             if is_prompt_response:
-                self.on_prompt_done({"stopReason": "error", "result": raw})
+                self.on_prompt_done({
+                    "stopReason": "error",
+                    "result": raw,
+                    "error": {
+                        "code": err_code,
+                        "message": err_message,
+                        "data": err_data,
+                    },
+                    "error_message": err_msg,
+                    "errors": [f"prompt error: {err_msg}"],
+                })
         else:
             result = raw.get("result")
             with self._lock:

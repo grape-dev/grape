@@ -113,6 +113,16 @@ grape git-repo pulls files --owner "$REPO_OWNER" --repo "$REPO_NAME" --number "$
 echo "scene_id=${GRAPE_SCENE_ID:+set}"
 # 场景 ID 非空时：取场景 nodes → 解析可用 Agent → 校验 coding 命中
 SCENE_NODES="$(grape scenes detail --scene_id "$GRAPE_SCENE_ID" --json-out 2>/dev/null)"
+# Issue #6007：scenes detail 404（场景重建后旧 id 失效）→ 用 scenes list 反查当前注册表；
+# 仅当注册表恰好只有一个可用场景时才复用该 id（不盲取 scenes[0]），多个候选时
+# 结合 404 detail.candidates 同名/同 scope 映射确认，仍无可用场景才按「未注入场景」走默认链路。
+if [ -z "$SCENE_NODES" ]; then
+  _SCENE_LIST="$(grape scenes list --repo "$REPO_FULL_NAME" --json-out 2>/dev/null)"
+  _SCENE_FALLBACK="$(echo "$_SCENE_LIST" | jq -r '.scenes | if length == 1 then (.[0].id // empty) else empty end')"
+  if [ -n "$_SCENE_FALLBACK" ]; then
+    SCENE_NODES="$(grape scenes detail --scene_id "$_SCENE_FALLBACK" --json-out 2>/dev/null)"
+  fi
+fi
 echo "scene_agents: $(echo "$SCENE_NODES" | jq -r '[.nodes[]?.tag // .nodes[]?.skill] | unique | join(",")' 2>/dev/null)"
 if echo "$SCENE_NODES" | jq -e --arg a "coding" '[.nodes[] | ((.tag // "")|ascii_downcase) + " " + ((.skill // "")|ascii_downcase)] | any(startswith($a) or startswith($a + "-"))' >/dev/null 2>&1; then
   echo "OK: scene contains coding node → 可 A2A coding"

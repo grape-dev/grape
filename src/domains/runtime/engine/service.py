@@ -3004,7 +3004,13 @@ def enqueue_task(*, agent_session_id, runtime_id, prompt, cwd="",
                         _qs.apply_structural_gate(
                             c, task_id=task_id, probe=_probe, commit=_rt_db.commit)
                 except Exception as _qs_e:
-                    log.warning(f"enqueue: queue-starved gate skipped for {task_id}: {_qs_e}")
+                    # Issue #6147：闸门跳过不得只有裸 WARNING——输出可检索结构化诊断字段，
+                    # 便于归因「为何该池任务未走防饿死判定」。
+                    log.warning(
+                        "enqueue: queue-starved gate skipped "
+                        f"task={task_id} repo_key={repo_key or '-'} "
+                        f"pool_tag={(pool_tag or pool_agent_type) or '-'} "
+                        f"error_type={type(_qs_e).__name__} error={_qs_e}")
     finally:
         if dispatch_lease_key:
             release_lock(dispatch_lease_key)
@@ -7110,17 +7116,85 @@ def _aggregate_dispatch_ref(task: dict) -> str:
         return ""
 
 
-def _finalize_org_aggregate_on_complete(task: dict) -> dict:
+def _aggregate_event_payload(task: dict) -> dict:
+    """读取聚合任务事件 payload（无则空 dict）。"""
+    seq = (task or {}).get("event_seq") or 0
+    if not seq:
+        return {}
+    try:
+        with db_lock:
+            row = _rt_db.cursor().execute(
+                "SELECT payload FROM events WHERE seq=?", (int(seq),)).fetchone()
+        if not row:
+            return {}
+        return json.loads(row[0] or "{}")
+    except Exception:
+        return {}
+
+
+def _is_org_aggregate_attribution(transition: dict | None,
+                                  payload: dict | None) -> bool:
+    """节点/事件是否归属组织聚合收口语义。
+
+    节点 id/tag/skill 命中 ``org_aggregate`` / ``org-aggregate-cli``，或事件 payload
+    携带聚合重排标记（``aggregate_recheck`` / ``aggregate_round``）。仅用于把组织聚合
+    收口与普通单本末节点收口分开，避免普通单恒打聚合 skipped WARNING。
+    """
+    node = (transition or {}).get("node") or {}
+    node_id = str(node.get("id") or "").strip().lower()
+    tag = str(node.get("tag") or "").strip().lower()
+    skill = str(node.get("skill") or "").strip().lower()
+    if (node_id in {"org_aggregate", "org-aggregate"}
+            or tag in {"org_aggregate", "org-aggregate"}
+            or skill == "org-aggregate-cli"):
+        return True
+    data = payload if isinstance(payload, dict) else {}
+    try:
+        round_no = int(data.get("aggregate_round") or 0)
+    except Exception:
+        round_no = 0
+    return bool(data.get("aggregate_recheck")) or round_no > 0
+
+
+def _is_org_aggregate_recheck(payload: dict | None) -> bool:
+    """事件是否为确需 dispatch_id 的聚合重排（payload 标记为准）。"""
+    data = payload if isinstance(payload, dict) else {}
+    if data.get("aggregate_recheck"):
+        return True
+    try:
+        return int(data.get("aggregate_round") or 0) > 0
+    except Exception:
+        return False
+
+
+def _finalize_org_aggregate_on_complete(task: dict,
+                                        transition: dict | None = None) -> dict:
     """Issue #2251：org_aggregate 末节点完成时兜底做组织 Issue 收口。
 
     仅在批次已进入终态（completed/needs_review/partial_failed/failed/cancelled）
     时执行；未终态由 ``remaining / next_step=a2a-qa`` 重排路径处理，绝不提前
     pending_review。收口本身幂等（评论 flag + 状态条件更新），sweeper 已收口时
     不会重复评论。
+
+    Issue #6129：收口入口先做组织聚合归属判定。非聚合（普通单本末节点）直接返回
+    ``not_org_aggregate``，不再恒打 skipped WARNING；确属聚合重排却取不到
+    dispatch_id 时返回独立 reason 并打 ERROR，与普通单本收口可区分。
     """
+    payload = _aggregate_event_payload(task)
+    if not _is_org_aggregate_attribution(transition, payload):
+        log.debug(f"auto-advance: skip org aggregate finalize "
+                  f"(non-aggregate task) issue={task.get('issue_id')}")
+        return {"action": "not_org_aggregate"}
+    if not _is_org_aggregate_recheck(payload):
+        # 组织聚合节点但无任何聚合重排批次：等价普通单本末节点收口，静默处理。
+        log.debug(f"auto-advance: skip org aggregate finalize "
+                  f"(no aggregate batch) issue={task.get('issue_id')}")
+        return {"action": "not_org_aggregate"}
     dispatch_id = _aggregate_dispatch_ref(task)
     if not dispatch_id:
-        return {"action": "skipped", "reason": "no_dispatch_ref"}
+        log.error(f"auto-advance: org aggregate finalize missing dispatch ref "
+                  f"issue={task.get('issue_id')} event_seq={task.get('event_seq')}")
+        return {"action": "skipped", "reason": "aggregate_dispatch_ref_missing"}
     from src.domains.mgmt import public as _mgmt_dispatch
 
     snap = _mgmt_dispatch.get_org_dispatch_snapshot(dispatch_id)
@@ -7297,11 +7371,15 @@ def _auto_advance_after_complete(task: dict, output: dict | None = None,
             # 「stage=待审核、status=active、无聚合评论」的中间态）。
             _final = {}
             try:
-                _final = _finalize_org_aggregate_on_complete(task) or {}
+                _final = _finalize_org_aggregate_on_complete(task, _transition) or {}
             except Exception as e:
                 log.warning(f"auto-advance: finalize org aggregate failed "
                             f"issue={issue_id}: {e}")
             _action = str(_final.get("action") or "")
+            if _action == "not_org_aggregate":
+                # 普通单本末节点收口：沿用既有 pending_review 语义，不打聚合 WARNING。
+                set_issue_stage(repo_key, issue_id, "pending_review", agent_type)
+                return {"action": "pending_review", "scene_id": _scene_id}
             if _action == "pending":
                 # 服务端确认仍未全终态：继续 recheck，而不是提前 pending_review。
                 _next_round = _aggregate_round(task) + 1
@@ -7321,6 +7399,11 @@ def _auto_advance_after_complete(task: dict, output: dict | None = None,
                         "issue_status": str(_final.get("issue_status") or "")}
             elif _action == "skipped":
                 _reason = str(_final.get("reason") or "")
+                if _reason == "aggregate_dispatch_ref_missing":
+                    # 确属聚合重排却丢了 dispatch_id：ERROR 已在 finalize 打过，
+                    # 不降级为普通 pending_review，保留 stage 由 sweeper/重排兜底。
+                    return {"action": "pending_finalize", "scene_id": _scene_id,
+                            "reason": _reason}
                 log.warning(f"auto-advance: org aggregate finalize skipped "
                             f"issue={issue_id} reason={_reason}")
                 if _reason == "dispatch_not_terminal":
@@ -9595,6 +9678,43 @@ def _notify_terminal_failure(task_id: str, task: dict, error, exit_code,
         return out
 
 
+def _note_capacity_failure(task, error: str = "", error_code: str = "") -> dict:
+    """Issue #6132：磁盘/容量类失败 → 给失败 runtime 打容量标记（认领排除）。
+
+    复用 ``backend_health.note_backend_failure``（熔断 + 冷却 + claim_allowed 排除），
+    不新增派发链路；reason 以 ``capacity:`` 前缀标识容量类，冷却时长由 backend_health
+    按容量类独立选取。非容量失败返回空 dict（既有行为不变）。
+    """
+    rid = int((task or {}).get("runtime_id") or 0)
+    if rid <= 0:
+        return {}
+    probe = f"{error or ''}\n{error_code or ''}"
+    from src.kernel.workspace_errors import (
+        CAPACITY_ERROR_CODES, capacity_errno_reason, is_capacity_error_code)
+    label = capacity_errno_reason(probe)
+    code_hit = str(error_code or "").strip()
+    if not is_capacity_error_code(code_hit):
+        # worker 返回体只有 `_error` 文本（如 "...error_code=WORKSPACE_NO_SPACE"）时
+        # 顶层 error_code 为空；逐个容量码扫描已收集的探针文本，避免标记落空。
+        code_hit = next((c for c in CAPACITY_ERROR_CODES if c in probe), "")
+    if not label and not is_capacity_error_code(code_hit):
+        return {}
+    try:
+        from src.domains.runtime.engine import backend_health as _bh_cap
+        _reason = f"{_bh_cap.CAPACITY_REASON_PREFIX}{label or code_hit}: {probe.strip()[:240]}"
+        out = _bh_cap.note_backend_failure(rid, _reason)
+        if out:
+            log.warning(
+                f"Task {(task or {}).get('id') or '-'}: capacity failure "
+                f"({label or code_hit}) -> runtime {rid} circuit-opened "
+                f"cooldown={out.get('cooldown_seconds')}s "
+                f"circuit_open_until={out.get('circuit_open_until')}")
+        return out
+    except Exception as _ce:  # noqa: BLE001 - 容量标记失败不阻断失败落库
+        log.warning(f"note capacity failure failed (runtime={rid}): {_ce}")
+        return {}
+
+
 def fail_task(task_id, error, exit_code=-1, error_code: str = ""):
     # MR-2（2026-11-05）：task.finish span（fail 终态，与 complete_task 同款串联）
     # Issue #4767：error_code（LLM_CRED_MISSING / ENV_ASSEMBLY_* 等机器可读失败码）
@@ -9968,6 +10088,25 @@ def fail_task(task_id, error, exit_code=-1, error_code: str = ""):
     # errors 仍保留原始排障详情（可能含结构化诊断 dict，如 TRANSIENT_RETRY_*）。
     _result_text_write = (_result_show if _result_show is not None else "") \
         or _err_log
+    # Issue #6132：磁盘/容量类失败（ENOSPC/EDQUOT/EIO）→ 给失败 runtime 打容量标记，
+    # 冷却期内不再被认领（复用既有熔断/认领排除，不新增派发链路）。
+    try:
+        _cap_parts = [str(error or ""), str(error_code or "")]
+        if isinstance(_new_err, dict):
+            _cap_parts.extend([str(_new_err.get("error_code") or ""),
+                               str(_new_err.get("message") or "")])
+        elif _new_err:
+            _cap_parts.append(str(_new_err))
+        for _e in _task_errors_json(task_id) or []:
+            if isinstance(_e, dict):
+                _cap_parts.extend([str(_e.get("error_code") or ""),
+                                   str(_e.get("message") or "")])
+            elif _e:
+                _cap_parts.append(str(_e))
+        _note_capacity_failure(
+            task, error="\n".join(p for p in _cap_parts if p), error_code=error_code)
+    except Exception as _cpe:  # noqa: BLE001 - 容量标记失败不阻断失败落库
+        log.warning(f"fail_task: capacity probe failed {task_id}: {_cpe}")
     update_task_status(task_id, _terminal_status, exit_code=exit_code,
                        result_text=_result_text_write,
                        errors=_fail_errors)

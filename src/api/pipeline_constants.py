@@ -69,3 +69,8 @@ DEDUP_TERMINAL_ISSUE_STATUSES = ("completed", "cancelled", FAILED_ISSUE_STATUS)
 # 驱动任务终态失败（agent_tasks.status 口径）：pipeline failed 不会关闭 VCS issue，
 # issue.status 可能仍是 processing，需叠加任务终态才能放行回归复跑。
 DEDUP_TERMINAL_TASK_STATUSES = ("failed", "timeout_failed")
+# Issue #6133：QA 会话被基础设施中断（SIGHUP/sandbox_evict/exit_code=-1）时，
+# 结论归一为可重试的 ``infra_error``；下游统一按该原因码阻断 coding 整改重派。
+# 单源定义，qa_gate / watchdog / A2A 派发门禁 / webhook 共用，避免字面量漂移。
+QA_VERDICT_INFRA_ERROR = "infra_error"
+QA_INFRA_ERROR_RETRY_REASON = "qa_infra_error_retry"

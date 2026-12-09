@@ -28,6 +28,8 @@ from src.kernel.config import log
 from src.kernel.issue_ident import is_native_issue_ident, normalize_issue_ident
 from src.api.pipeline_constants import (
     PAUSED_ISSUE_STATUSES,
+    QA_INFRA_ERROR_RETRY_REASON,
+    QA_VERDICT_INFRA_ERROR,
     TERMINAL_ISSUE_STAGES,
     TERMINAL_TASK_STATUSES,
 )
@@ -35,6 +37,9 @@ from src.api.pipeline_constants import (
 PIPELINE_TERMINAL_REASON = "watchdog_redispatch_terminal"
 REDISPATCH_LIMIT_REASON = "watchdog_redispatch_limit"
 CONTEXT_EMPTY_REASON = "redispatch_context_empty"
+# Issue #6133：最新 QA 段为 infra 中断（SIGHUP/sandbox_evict/exit_code=-1）时，
+# 应重试 QA，而不是把 coding 当作整改重派。``QA_INFRA_ERROR_RETRY_REASON`` /
+# ``QA_VERDICT_INFRA_ERROR`` 单源定义于 src.api.pipeline_constants。
 
 # external-block 标记的可读写法（标签或 payload 标记值均按归一化匹配）。
 EXTERNAL_BLOCK_MARKERS = ("external-block", "external_block", "externalblock")
@@ -186,11 +191,46 @@ def _resolve_scene_key(repo_key: str, issue_number):
         return None
 
 
+# 段查询的规范列序（固定 9 列）。所有回退形态都归一到该列序后再提供给
+# ``evaluate_pipeline_terminal``，避免按元组长度/下标解包时列错位（QA 复审）。
+def _canonical_segment_row(row) -> tuple:
+    """把任一回退形态的行归一到固定 9 列列序。
+
+    旧库逐级回退的列集：
+    - 9 列：``seq, agent_type, status, result, structured_output, created_at,
+      exit_code, failure_info, duration``（原样）；
+    - 8 列：缺 ``failure_info``（``duration`` 在第 8 位）；
+    - 7 列：缺 ``structured_output`` / ``failure_info``（``created_at`` 在第 5 位，
+      ``exit_code`` / ``duration`` 紧随其后）；
+    - 5 列：纯文本（仅 ``seq, agent_type, status, result, created_at``）。
+    缺少的列一律补 ``None``，保证消费端 ``last[4]/last[6]/last[7]/last[8]``
+    稳定命中 ``structured_output/exit_code/failure_info/duration``。
+    """
+    r = tuple(row or ())
+    n = len(r)
+    if n >= 9:
+        return r
+    if n == 8:
+        # (…, structured_output, created_at, exit_code, duration) → 补 failure_info
+        return r[:7] + (None, r[7])
+    if n == 7:
+        # (seq, agent, status, result, created_at, exit_code, duration)
+        return r[:4] + (None, r[4], r[5], None, r[6])
+    if n >= 5:
+        # (seq, agent, status, result, created_at)
+        return r[:4] + (None, r[4], None, None, None)
+    return r
+
+
 def _query_segment_rows(repo_key: str, issue_number, scene_id=None,
                         default_scene: bool = False) -> list[tuple]:
     """同 Issue 同一流水线（scene_id）的 a2a_event 段，按 seq 升序。
 
-    列：``seq, agent_type, status, result, structured_output, created_at``。
+    返回列固定为 9 列（Issue #6133 扩展）：
+    ``seq, agent_type, status, result, structured_output, created_at,
+    exit_code, failure_info, duration``。旧库缺列时逐级回退，但每级结果都经
+    :func:`_canonical_segment_row` 归一，始终维持该 9 列列序（前 6 列保持历史
+    列序，回归测试的 6 元组仍兼容），结构化证据供 QA infra 归一化使用。
     ``scene_id`` 为空/``default`` 时并入历史空场景事件（与
     ``qa_gate.latest_qa_event`` 的 default_scene 口径一致），避免跨流水线旧段
     被当成本次终态（QA 复审 Spec：终态查询须按 pipeline/scene 收敛）。
@@ -206,17 +246,27 @@ def _query_segment_rows(repo_key: str, issue_number, scene_id=None,
         else:
             where += " AND scene_id=?"
         params.append(scene_id)
-    _select = "seq, agent_type, status, result, structured_output, created_at"
+    # 旧库缺列时逐级回退：full(9 列) → 无 failure_info(8 列) → 无 structured(7 列)
+    # → 纯文本 5 列。结论仍可按文本判定，不因读列失败整段丢失。
+    _selects = (
+        "seq, agent_type, status, result, structured_output, created_at, "
+        "exit_code, failure_info, duration",
+        "seq, agent_type, status, result, structured_output, created_at, "
+        "exit_code, duration",
+        "seq, agent_type, status, result, created_at, exit_code, duration",
+        "seq, agent_type, status, result, created_at",
+    )
     try:
         from src.domains.runtime import public as _runtime_public
-        try:
-            return _runtime_public.query_events_any(
-                _select, where=where, params=tuple(params), order_by="seq ASC")
-        except Exception:
-            # 旧库无 structured_output 列：退回纯文本列，结论仍按文本判定。
-            return _runtime_public.query_events_any(
-                "seq, agent_type, status, result, created_at",
-                where=where, params=tuple(params), order_by="seq ASC")
+        for _select in _selects:
+            try:
+                _rows = _runtime_public.query_events_any(
+                    _select, where=where, params=tuple(params), order_by="seq ASC")
+                return [_canonical_segment_row(_row) for _row in _rows]
+            except Exception as _qe:
+                log.debug(f"[watchdog-redispatch] segment select fallback "
+                          f"({_select}): {_qe}")
+        return []
     except Exception as exc:
         log.warning(f"[watchdog-redispatch] segment query failed "
                     f"repo={repo_key} issue=#{num} scene={scene_id}: {exc}")
@@ -244,12 +294,17 @@ def evaluate_pipeline_terminal(status: str = "", stage: str = "",
                                segments=None, external_block: dict | None = None) -> dict:
     """纯判定：目标 Issue 是否已完成（流水线终态 / qa 通过 / 外部阻塞）。
 
-    ``segments`` 为按 seq 升序的
-    ``(seq, agent_type, status, result, structured_output, created_at)`` 段列表。
-    ``qa-passed`` 判据：最新流水线段由 qa 产出，且复用
-    ``qa_gate.classify_qa_conclusion`` 判定为 pass。仅 status=completed 不足以
+    ``segments`` 为按 seq 升序的段列表，前 6 列固定为
+    ``(seq, agent_type, status, result, structured_output, created_at)``；
+    Issue #6133 扩展 3 列 ``exit_code, failure_info, duration``（旧库/调用方
+    仅给 6 列时按长度兜底）。``qa-passed`` 判据：最新流水线段由 qa 产出，且复用
+    ``qa_gate.evaluate_qa_conclusion`` 判定为 pass。仅 status=completed 不足以
     判通过——QA 打回（文本「不通过」或 ``next_step=a2a_coding``）同样是
     completed，必须继续允许 coding 返工重派（QA 复审 Spec 高优）。
+
+    QA 段 infra 中断（Issue #6133）必须在 issue.status/stage 终态短路**之前**判定：
+    ``event_pipeline._fail_event`` 会把 QA 失败回写 ``issue.status=failed``，
+    若先按终态返回，``qa_infra_error``/patrol retry_qa 留痕将永远不可达。
     """
     block = external_block if isinstance(external_block, dict) else {}
     if block.get("hit"):
@@ -257,6 +312,37 @@ def evaluate_pipeline_terminal(status: str = "", stage: str = "",
                 "criteria_source": block.get("source") or "external_block",
                 "external_block": True, "qa_passed": False,
                 "matched_marker": block.get("marker") or ""}
+
+    # 先判定最新 QA 段（含 infra），再进入终态短路。
+    rows = [r for r in (segments or []) if r]
+    last = rows[-1] if rows else None
+    last_agent = str(last[1] or "").strip().lower() if last is not None else ""
+    last_status = str(last[2] or "").strip() if last is not None else ""
+    last_verdict = "unknown"
+    if last is not None and last_agent == "qa":
+        last_result = last[3] if len(last) > 3 else ""
+        last_structured = _payload_dict(last[4]) if len(last) > 4 and last[4] else None
+        last_exit = last[6] if len(last) > 6 else None
+        last_failure = _payload_dict(last[7]) if len(last) > 7 and last[7] else {}
+        last_duration = last[8] if len(last) > 8 else None
+        try:
+            from src.api.qa_gate import evaluate_qa_conclusion
+            _eval = evaluate_qa_conclusion(
+                last_status, last_result or "", structured=last_structured,
+                failure_info=last_failure, exit_code=last_exit,
+                duration=last_duration)
+            last_verdict = _eval.get("verdict") or "unknown"
+        except Exception as exc:
+            log.warning(f"[watchdog-redispatch] qa conclusion classify failed "
+                        f"seq={last[0]}: {exc}")
+        if last_verdict == QA_VERDICT_INFRA_ERROR:
+            # Issue #6133：QA 会话被基础设施中断，非审查不通过——
+            # 允许重试 QA，不得据此把 coding 作为整改重派。
+            return {"terminal": False, "reason": "",
+                    "criteria_source": f"pipeline.segment.seq={last[0]}",
+                    "external_block": False, "qa_passed": False,
+                    "matched_marker": f"qa:{last_status}",
+                    "qa_infra_error": True}
 
     status = str(status or "").strip()
     stage = str(stage or "").strip()
@@ -269,27 +355,11 @@ def evaluate_pipeline_terminal(status: str = "", stage: str = "",
                 "criteria_source": "issue.stage", "external_block": False,
                 "qa_passed": False, "matched_marker": stage}
 
-    rows = [r for r in (segments or []) if r]
-    if rows:
-        last = rows[-1]
-        last_agent = str(last[1] or "").strip().lower()
-        last_status = str(last[2] or "").strip()
-        if last_agent == "qa":
-            last_result = last[3] if len(last) > 3 else ""
-            last_structured = _payload_dict(last[4]) if len(last) > 4 else None
-            verdict = "unknown"
-            try:
-                from src.api.qa_gate import classify_qa_conclusion
-                verdict = classify_qa_conclusion(
-                    last_status, last_result or "", structured=last_structured)
-            except Exception as exc:
-                log.warning(f"[watchdog-redispatch] qa conclusion classify failed "
-                            f"seq={last[0]}: {exc}")
-            if verdict == "pass":
-                return {"terminal": True, "reason": "qa_passed",
-                        "criteria_source": f"pipeline.segment.seq={last[0]}",
-                        "external_block": False, "qa_passed": True,
-                        "matched_marker": f"qa:{last_status}"}
+    if last is not None and last_agent == "qa" and last_verdict == "pass":
+        return {"terminal": True, "reason": "qa_passed",
+                "criteria_source": f"pipeline.segment.seq={last[0]}",
+                "external_block": False, "qa_passed": True,
+                "matched_marker": f"qa:{last_status}"}
     return {"terminal": False, "reason": "", "criteria_source": "",
             "external_block": False, "qa_passed": False, "matched_marker": ""}
 
@@ -485,6 +555,18 @@ def guard_watchdog_redispatch(repo_key: str, issue_number, target_agent: str,
         out = dict(terminal)
         out.update({"reason": PIPELINE_TERMINAL_REASON, "detail": detail})
         return out
+
+    if terminal.get("qa_infra_error"):
+        # Issue #6133：QA infra 中断可重试，跳过 coding 整改式重派并留痕。
+        detail = (f"target=coding criteria={terminal.get('criteria_source')} "
+                  f"reason=qa_infra_error retry_agent=qa")
+        record_redispatch_skip(repo_key, issue_number, target_agent,
+                               QA_INFRA_ERROR_RETRY_REASON, detail)
+        return {"terminal": False, "reason": QA_INFRA_ERROR_RETRY_REASON,
+                "detail": detail,
+                "criteria_source": terminal.get("criteria_source") or "",
+                "external_block": False, "qa_passed": False,
+                "qa_infra_error": True, "retry_agent": "qa"}
 
     if not str(payload.get("context") or "").strip():
         original = resolve_original_context(repo_key, issue_number, target_agent, payload)

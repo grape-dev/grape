@@ -73,6 +73,12 @@ _UPPER_NAME_RE = re.compile(r"^[A-Z][A-Z0-9_]*$")
 _SCOPE_AGENTS = ("all", "vod", "issue", "coding", "qa", "sre")
 _SCOPE_SET = set(_SCOPE_AGENTS)
 
+# Issue #6146：任务自定义变量显式放行清单（平台注入，值为本次 env_extra 中实际
+# 注入的自定义变量名 JSON 数组）。executor 的 ACP 白名单据此放行 is_secret=true
+# 的自定义字段——自定义字段名不受 GRAPE_/REPO_ 前缀约束，不能靠谓词识别；该清单
+# 由调度/事件注入侧生成，用户 custom_fields 无法写入（GRAPE_ 前缀属保留名）。
+CUSTOM_ENV_ALLOW_KEY = "GRAPE_CUSTOM_ENV_ALLOW"
+
 
 def is_reserved_name(name: str) -> bool:
     """变量名是否与系统保留环境变量冲突（GRAPE_ 前缀白名单外 + 显式集合）。

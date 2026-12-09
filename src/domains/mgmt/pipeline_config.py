@@ -705,6 +705,342 @@ def get_pipeline_config(scene_id: str = "default", repo_key: str = "",
     return result
 
 
+# ===== Issue #6007: 场景注册表实时有效性 / 候选映射 =====
+# 场景重建（删除后重新应用）后，Issue/任务仍可能持有旧 scene_id。派发侧若沿用旧 id，
+# Agent 的 `scenes detail` 必然 404。此处以「当前注册表」（repo/全局场景行 →
+# market 官方模板 → pipelines.json）为准判定有效性，并在可识别同名场景时给出
+# 替代 id；不可识别时由调用方回退仓库默认场景或按未绑定处理。
+# 公开常量供派发/会话侧统一比较，禁止调用方裸写 "missing"/"inactive"（Issue #6007 QA）。
+SCENE_REG_ACTIVE = "active"
+SCENE_REG_INACTIVE = "inactive"
+SCENE_REG_MISSING = "missing"
+SCENE_REG_UNKNOWN = "unknown"
+_SCENE_REG_ACTIVE = SCENE_REG_ACTIVE
+_SCENE_REG_INACTIVE = SCENE_REG_INACTIVE
+_SCENE_REG_MISSING = SCENE_REG_MISSING
+_SCENE_REG_UNKNOWN = SCENE_REG_UNKNOWN
+
+
+def scene_registration_is_active(status: str) -> bool:
+    """注册表状态是否可执行（``unknown`` 保守按有效处理，Issue #6007）。
+
+    调用方必须用此判据而不是裸比较状态字符串，避免协议漂移。
+    """
+    return status not in (SCENE_REG_MISSING, SCENE_REG_INACTIVE)
+
+
+def _scene_market_scope_visible(scope: str, repo_key: str) -> bool:
+    """market 行是否对目标仓库可见（与 ``scene_registration_status`` 同口径）。
+
+    ``scope='org'`` 的组织模板仅组织仓库可见；普通仓库即便同名也不得作为候选/
+    替代来源（否则注入的 id 仍会让 ``scenes detail`` 404，Issue #6007）。
+    """
+    if str(scope or "official").strip().lower() != "org":
+        return True
+    return bool(repo_key) and _repo_is_org_repo(repo_key)
+
+
+def scene_registration_status(scene_id: str, repo_key: str = "") -> str:
+    """场景在**当前注册表**中的状态（Issue #6007）。
+
+    返回值：
+    - ``active``：当前可解析（repo/全局场景行启用、market 官方模板或 pipelines.json 精确命中）；
+    - ``inactive``：存在该 scene_id 的行但已全部停用（软删除/停用）；
+    - ``missing``：注册表所有来源均不存在该 id（场景重建前的旧 id 就是这种）；
+    - ``unknown``：任一注册表查询异常，无法判定——调用方必须保守按「有效」处理，
+      不得因 DB 抖动误清空/误改写正确的 GRAPE_SCENE_ID。
+
+    与 ``get_pipeline_config`` 的区别：后者为展示/执行做 default 兜底且吞掉 DB 异常，
+    无法区分「不存在」与「查询失败」；本函数是派发侧有效性判据的单一来源。
+    """
+    sid = str(scene_id or "").strip()
+    if not sid:
+        return _SCENE_REG_MISSING
+    # 1) devops_pipeline_scene：repo 行 + repo_key='' 全局/官方行（含停用位）
+    try:
+        db, lock = _db()
+        with lock:
+            c = db.cursor()
+            c.execute(
+                "SELECT is_active FROM devops_pipeline_scene "
+                "WHERE scene_id=? AND (repo_key=? OR repo_key='')",
+                (sid, repo_key or ""))
+            flags = [r[0] for r in c.fetchall()]
+    except Exception as e:
+        log.warning(f"scene_registration_status: DB lookup failed scene={sid}: {e}")
+        return _SCENE_REG_UNKNOWN
+    if flags:
+        return _SCENE_REG_ACTIVE if any(flags) else _SCENE_REG_INACTIVE
+    # 2) scene_market 官方模板（市场模板以 name 作为 scene_id）
+    try:
+        db, lock = _db()
+        with lock:
+            c = db.cursor()
+            c.execute(
+                "SELECT scope FROM scene_market "
+                "WHERE name=? AND source='official' AND is_active=1 LIMIT 1",
+                (sid,))
+            row = c.fetchone()
+    except Exception as e:
+        log.warning(f"scene_registration_status: market lookup failed scene={sid}: {e}")
+        return _SCENE_REG_UNKNOWN
+    if row:
+        # 组织模板不可被普通仓库解析（与 get_pipeline_config 口径一致）
+        if str(row[0] or "official").strip().lower() == "org" and repo_key \
+                and not _repo_is_org_repo(repo_key):
+            return _SCENE_REG_MISSING
+        return _SCENE_REG_ACTIVE
+    # 3) pipelines.json 内置模板：按 key 精确命中（default 兜底不算该 id 存在）
+    try:
+        file_scene = (_load_pipelines_file().get("scenes") or {}).get(sid)
+    except Exception as e:
+        log.warning(f"scene_registration_status: file lookup failed scene={sid}: {e}")
+        return _SCENE_REG_UNKNOWN
+    if isinstance(file_scene, dict):
+        if str(file_scene.get("scene_type") or "").strip().lower() == "org" \
+                and repo_key and not _repo_is_org_repo(repo_key):
+            return _SCENE_REG_MISSING
+        return _SCENE_REG_ACTIVE
+    # 4) 无任何来源命中：仅当该仓库确有其它在用场景时，才判定为「重建前旧 id」。
+    #    仓库当前没有任何场景（首次托管/尚未应用）时，无法区分「旧 id」与
+    #    「尚未落库的内置/市场绑定」，沿用 #1745 保守口径（unknown → 按有效处理）。
+    if not repo_key:
+        return _SCENE_REG_MISSING
+    try:
+        db, lock = _db()
+        with lock:
+            c = db.cursor()
+            c.execute(
+                "SELECT COUNT(*) FROM devops_pipeline_scene "
+                "WHERE repo_key=? AND is_active=1", (repo_key,))
+            row = c.fetchone()
+        _others = int(row[0] or 0) if row else 0
+    except Exception as e:
+        log.warning(f"scene_registration_status: repo scene count failed repo={repo_key}: {e}")
+        return _SCENE_REG_UNKNOWN
+    return _SCENE_REG_MISSING if _others > 0 else _SCENE_REG_UNKNOWN
+
+
+def _scene_name_for_id(scene_id: str, repo_key: str = "") -> str:
+    """尽力还原 scene_id 对应的场景名（用于重建后的同名候选映射）。
+
+    来源顺序：repo/全局场景行（不过滤 is_active，删除为硬删除但停用行仍在）→
+    market 官方模板 → pipelines.json。任一查询异常只记日志并继续下一来源。
+    """
+    sid = str(scene_id or "").strip()
+    if not sid:
+        return ""
+    try:
+        db, lock = _db()
+        with lock:
+            c = db.cursor()
+            c.execute(
+                "SELECT name FROM devops_pipeline_scene "
+                "WHERE scene_id=? AND (repo_key=? OR repo_key='') "
+                "ORDER BY CASE WHEN repo_key=? THEN 0 ELSE 1 END LIMIT 1",
+                (sid, repo_key or "", repo_key or ""))
+            row = c.fetchone()
+        if row and row[0]:
+            return str(row[0])
+    except Exception as e:
+        log.warning(f"_scene_name_for_id: DB lookup failed scene={sid}: {e}")
+    try:
+        db, lock = _db()
+        with lock:
+            c = db.cursor()
+            c.execute(
+                "SELECT name, scope FROM scene_market "
+                "WHERE name=? AND source='official' LIMIT 1",
+                (sid,))
+            row = c.fetchone()
+        # 组织模板对普通仓库不可见：不返回其名称，避免据此映射回 org 模板（Issue #6007）。
+        if row and row[0] and _scene_market_scope_visible(row[1], repo_key):
+            return str(row[0])
+    except Exception as e:
+        log.warning(f"_scene_name_for_id: market lookup failed scene={sid}: {e}")
+    try:
+        file_scene = (_load_pipelines_file().get("scenes") or {}).get(sid) or {}
+        if isinstance(file_scene, dict) and file_scene.get("name"):
+            return str(file_scene["name"])
+    except Exception as e:
+        log.warning(f"_scene_name_for_id: file lookup failed scene={sid}: {e}")
+    return ""
+
+
+def _active_scene_rows_by_name(repo_key: str, scene_name: str, exclude_id: str = "",
+                               limit: int = 10) -> list[dict]:
+    """按名字查当前启用的 repo/全局场景（同名重建后的新 id 在此命中）。"""
+    if not scene_name:
+        return []
+    try:
+        db, lock = _db()
+        with lock:
+            c = db.cursor()
+            c.execute(
+                "SELECT scene_id, name, repo_key FROM devops_pipeline_scene "
+                "WHERE name=? AND is_active=1 AND (repo_key=? OR repo_key='') "
+                "AND scene_id<>? "
+                "ORDER BY CASE WHEN repo_key=? THEN 0 ELSE 1 END, scene_id LIMIT ?",
+                (scene_name, repo_key or "", exclude_id or "", repo_key or "",
+                 max(1, int(limit))))
+            rows = c.fetchall()
+    except Exception as e:
+        log.warning(f"_active_scene_rows_by_name failed name={scene_name}: {e}")
+        return []
+    out = []
+    for row in rows:
+        out.append({"id": row[0], "name": row[1] or scene_name,
+                    "display_name": row[1] or scene_name,
+                    "scope": "repo" if row[2] else "global",
+                    "source": "repo_scene"})
+    return out
+
+
+def resolve_scene_replacement(scene_id: str, repo_key: str = "") -> str:
+    """为失效 scene_id 找「同名」当前有效场景 id（Issue #6007）。
+
+    仅同名映射，不做模糊猜测：场景重建后新旧 id 名称一致时可自动接续；
+    无法还原名称（硬删除旧行且非市场/内置模板）返回空串，由调用方回退
+    仓库默认场景或按未绑定处理。
+    """
+    sid = str(scene_id or "").strip()
+    if not sid:
+        return ""
+    name = _scene_name_for_id(sid, repo_key)
+    if not name:
+        return ""
+    rows = _active_scene_rows_by_name(repo_key, name, exclude_id=sid, limit=1)
+    if rows:
+        return rows[0]["id"]
+    # market 官方模板同名（旧 id 可能是模板旧版本名）
+    try:
+        db, lock = _db()
+        with lock:
+            c = db.cursor()
+            c.execute(
+                "SELECT name, scope FROM scene_market "
+                "WHERE name=? AND source='official' AND is_active=1 "
+                "AND name<>?",
+                (name, sid))
+            rows = c.fetchall()
+        for row in rows:
+            if row and row[0] and str(row[0]) != sid \
+                    and _scene_market_scope_visible(row[1], repo_key):
+                return str(row[0])
+    except Exception as e:
+        log.warning(f"resolve_scene_replacement: market lookup failed name={name}: {e}")
+    # pipelines.json 内置模板同名
+    try:
+        for _id, _scene in (_load_pipelines_file().get("scenes") or {}).items():
+            if _id == sid or not isinstance(_scene, dict):
+                continue
+            if str(_scene.get("scene_type") or "").strip().lower() == "org" \
+                    and not _scene_market_scope_visible("org", repo_key):
+                continue
+            if str(_scene.get("name") or "") == name:
+                return str(_id)
+    except Exception as e:
+        log.warning(f"resolve_scene_replacement: file lookup failed name={name}: {e}")
+    return ""
+
+
+def resolve_registered_scene_id(scene_id: str, repo_key: str = "") -> str:
+    """失效 scene_id → 注册表复核后的替代 id（Issue #6007 唯一解析入口）。
+
+    供 ``session_store.resolve_scene_id`` 与 ``event_pipeline._issue_authoritative_scene``
+    共用，消除两路「失效→同名→唯一候选」重复实现的分叉：替代 id 必须先通过
+    ``scene_registration_status`` 复核，复核不通过（重建后仍 missing/inactive）时
+    返回空串，由调用方回退仓库默认场景或按未绑定处理，绝不注入仍会 404 的 id。
+    """
+    sid = str(scene_id or "").strip()
+    if not sid:
+        return ""
+    if scene_registration_is_active(scene_registration_status(sid, repo_key)):
+        return sid
+    replacement = resolve_scene_replacement(sid, repo_key) \
+        or resolve_unique_scene_candidate(sid, repo_key)
+    if not replacement:
+        return ""
+    if not scene_registration_is_active(scene_registration_status(replacement, repo_key)):
+        log.warning(f"resolve_registered_scene_id: replacement not resolvable "
+                    f"old={sid} candidate={replacement} repo={repo_key}")
+        return ""
+    return replacement
+
+
+def resolve_unique_scene_candidate(scene_id: str, repo_key: str = "") -> str:
+    """失效 scene_id 的唯一同 scope 候选（Issue #6007）。
+
+    仅在当前仓库**恰好只有一个**启用场景时返回该 id——场景重建后旧 id 已硬删除、
+    名称不可还原时，这是唯一不会猜测的接续对象；存在多个候选时返回空串，交由
+    调用方回退仓库默认场景或按未绑定处理（由 `scenes detail` 的 `candidates`
+    引导 Agent 人工/程序化选择，不替用户瞎猜）。
+    """
+    if not scene_id or not repo_key:
+        return ""
+    try:
+        rows = get_scenes(repo_key=repo_key, limit=2, minimal=True)
+    except Exception as e:
+        log.warning(f"resolve_unique_scene_candidate: list failed repo={repo_key}: {e}")
+        return ""
+    ids = [s.get("id") for s in rows if s.get("id") and s.get("id") != scene_id]
+    return ids[0] if len(ids) == 1 else ""
+
+
+def scene_candidates(scene_id: str, repo_key: str = "", limit: int = 10) -> list[dict]:
+    """失效 scene_id 的同名/同 scope 候选映射（Issue #6007）。
+
+    - 能还原旧场景名 → 先给同名候选（重建后新 id）；
+    - 再补当前仓库同 scope 的启用场景（便于 Agent 用 `scenes list` 语义反查）；
+    - 始终排除请求的旧 id，按 id 去重，最多 ``limit`` 条。不盲猜唯一答案。
+    """
+    sid = str(scene_id or "").strip()
+    limit = max(1, int(limit))
+    out: list[dict] = []
+    seen = {sid}
+    name = _scene_name_for_id(sid, repo_key)
+    if name:
+        for item in _active_scene_rows_by_name(repo_key, name, exclude_id=sid, limit=limit):
+            if item["id"] not in seen:
+                seen.add(item["id"])
+                out.append(item)
+        if len(out) < limit:
+            try:
+                db, lock = _db()
+                with lock:
+                    c = db.cursor()
+                    c.execute(
+                        "SELECT name, scope FROM scene_market "
+                        "WHERE name=? AND source='official' AND is_active=1 "
+                        "AND name<>? LIMIT ?",
+                        (name, sid, limit - len(out)))
+                    for row in c.fetchall():
+                        # org 模板对普通仓库不可见，不得作为候选（Issue #6007）。
+                        if row[0] and row[0] not in seen \
+                                and _scene_market_scope_visible(row[1], repo_key):
+                            seen.add(row[0])
+                            out.append({"id": row[0], "name": row[0],
+                                        "display_name": row[0],
+                                        "scope": "official",
+                                        "source": "scene_market"})
+            except Exception as e:
+                log.warning(f"scene_candidates: market lookup failed name={name}: {e}")
+    # 同 scope（当前仓库）启用场景兜底：Agent 可据此重新选场景
+    if len(out) < limit and repo_key:
+        try:
+            for s in get_scenes(repo_key=repo_key, limit=limit - len(out), minimal=True):
+                _sid = s.get("id")
+                if _sid and _sid not in seen:
+                    seen.add(_sid)
+                    out.append({"id": _sid,
+                                "name": s.get("name") or _sid,
+                                "display_name": s.get("display_name") or s.get("name") or _sid,
+                                "scope": "repo", "source": "repo_scene"})
+        except Exception as e:
+            log.warning(f"scene_candidates: repo list failed repo={repo_key}: {e}")
+    return out[:limit]
+
+
 def _query_user_market_scene_nodes(scene_id: str, user_id: int) -> Optional[list]:
     """Issue #979: 查用户个人场景（scene_market scope='user'）的 nodes。
 

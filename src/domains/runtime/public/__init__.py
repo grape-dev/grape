@@ -646,6 +646,32 @@ def task_brief(task_id: int) -> tuple | None:
         return tuple(row) if row else None
 
 
+def task_workspace_brief(task_id: str, repo_key: str = "") -> dict[str, Any] | None:
+    """任务隔离工作区 + 提交绑定视图（跨域只读口，Issue #6158）。
+
+    返回 commit_binding_view 的统一口径（workspace_id/task_sha/head_ref/base_ref +
+    runtime_binding 根因/恢复路径）；任务不存在返回 None。``repo_key`` 非空时做
+    调用方仓库作用域校验，不匹配返回 None（不泄露存在性）。
+    """
+    from src.kernel.repo_key import repo_key_casefold
+
+    with _any_cursor() as c:
+        c.execute("SELECT repo_key, issue_id, agent_type FROM agent_tasks "
+                  "WHERE id=? LIMIT 1", (task_id,))
+        row = c.fetchone()
+    if not row:
+        return None
+    _rk, _issue_id, _agent = str(row[0] or ""), str(row[1] or ""), str(row[2] or "")
+    if repo_key and repo_key_casefold(_rk) != repo_key_casefold(repo_key):
+        return None
+    from src.domains.runtime.engine.commit_binding import commit_binding_view
+
+    view = commit_binding_view(
+        task_id, repo_key=_rk, issue_id=_issue_id, agent_type=_agent)
+    view["repo_key"] = _rk
+    return view
+
+
 def issue_brief(repo_key: str, issue_number) -> dict[str, Any] | None:
     """单 Issue 基础信息（跨域只读口，供 mgmt 组织编排使用）。"""
     num = native_issue_number(issue_number)
@@ -973,7 +999,7 @@ _EVENT_COLS = {
     "seq", "repo_key", "issue_id", "event_type", "agent_type", "title", "summary", "actor",
     "status", "created_at", "started_at", "completed_at", "runtime", "skill", "exit_code",
     "duration", "entity_type", "org_id", "source", "result", "scene_id", "payload",
-    "agent_logs", "structured_output", "idempotency_key",
+    "agent_logs", "structured_output", "idempotency_key", "failure_info",
 }
 
 
@@ -4118,6 +4144,20 @@ _ANY_QUERIES: dict[str, str] = {
     # api 库没有 events（视图 0 → 1146），`latest_qa_event` 恒 None → 门禁整体 fail-open
     # 失效（qa 失败也能关闭/合入）。两个动态维度（列集 / 场景回退）各登记一条语句，
     # 调用方不再拼 SQL；列序与原查询逐字一致（调用方按下标解包）。
+    # Issue #6133：扩展列 exit_code/duration/failure_info，供 infra 中断归一化
+    # 区分真实审查失败；*_full 为优先语句，缺列时按 mid/structured/text 逐级回退。
+    "qa_gate_latest_event_by_scene_full": (
+        "SELECT seq, status, result, summary, structured_output, exit_code, duration,"
+        " failure_info FROM events "
+        "WHERE repo_key=? AND issue_id IN (?, ?) AND agent_type='qa' "
+        "AND scene_id=? ORDER BY seq DESC LIMIT 1"),
+    # 缺 failure_info 但仍有 structured_output/exit_code/duration：退到 7 列，
+    # 保住 infra 判定所需的 exit_code/duration，避免直接落到 5 列丢失结构化证据。
+    "qa_gate_latest_event_by_scene_mid": (
+        "SELECT seq, status, result, summary, structured_output, exit_code, duration"
+        " FROM events "
+        "WHERE repo_key=? AND issue_id IN (?, ?) AND agent_type='qa' "
+        "AND scene_id=? ORDER BY seq DESC LIMIT 1"),
     "qa_gate_latest_event_by_scene": (
         "SELECT seq, status, result, summary, structured_output FROM events "
         "WHERE repo_key=? AND issue_id IN (?, ?) AND agent_type='qa' "
@@ -4127,6 +4167,19 @@ _ANY_QUERIES: dict[str, str] = {
         "WHERE repo_key=? AND issue_id IN (?, ?) AND agent_type='qa' "
         "AND scene_id=? ORDER BY seq DESC LIMIT 1"),
     # 仓库默认/未绑定场景：历史事件的 scene_id 可能是空串或 NULL，一并命中。
+    "qa_gate_latest_event_default_scene_full": (
+        "SELECT seq, status, result, summary, structured_output, exit_code, duration,"
+        " failure_info FROM events "
+        "WHERE repo_key=? AND issue_id IN (?, ?) AND agent_type='qa' "
+        "AND (scene_id=? OR scene_id='' OR scene_id IS NULL) "
+        "ORDER BY seq DESC LIMIT 1"),
+    # 缺 failure_info 但仍有 structured_output/exit_code/duration 的 7 列中间回退。
+    "qa_gate_latest_event_default_scene_mid": (
+        "SELECT seq, status, result, summary, structured_output, exit_code, duration"
+        " FROM events "
+        "WHERE repo_key=? AND issue_id IN (?, ?) AND agent_type='qa' "
+        "AND (scene_id=? OR scene_id='' OR scene_id IS NULL) "
+        "ORDER BY seq DESC LIMIT 1"),
     "qa_gate_latest_event_default_scene": (
         "SELECT seq, status, result, summary, structured_output FROM events "
         "WHERE repo_key=? AND issue_id IN (?, ?) AND agent_type='qa' "
@@ -4292,22 +4345,27 @@ def exec_any(name: str, params: tuple = ()) -> int:
 
 def qa_gate_latest_event_any(repo_key: str, issue_tags, scene_id: str,
                             default_scene: bool = False) -> tuple[Any, ...] | None:
-    """该 Issue 同一流水线最新一条 qa 事件元组（5 列），无记录/异常回 None。
+    """该 Issue 同一流水线最新一条 qa 事件元组，无记录/异常回 None。
 
-    列序：``seq, status, result, summary, structured_output``（与改造前逐字一致）。
+    首选列序（8 列）：``seq, status, result, summary, structured_output,
+    exit_code, duration, failure_info``（Issue #6133 补结构化证据）。
     ``default_scene=True`` 用于仓库默认/未绑定场景：scene_id 为空串或 NULL 的历史
     事件同样命中（判定口径属调用方的流水线解析，本函数只按布尔选择语句）。
-    旧库无 ``structured_output`` 列时回退 4 列版本，structured 位置由调用方按长度判断。
+    旧库缺列时逐级回退：先 7 列（缺 failure_info，保留 structured/exit/duration），
+    再 5 列（无 exit/duration/failure_info），最后 4 列（无 structured_output），
+    调用方按元组长度兜底。
     """
-    _name = ("qa_gate_latest_event_default_scene" if default_scene
+    _base = ("qa_gate_latest_event_default_scene" if default_scene
              else "qa_gate_latest_event_by_scene")
     _params = (repo_key, issue_tags[0], issue_tags[1], scene_id)
-    try:
-        _row = read_one_any(_name, _params)
-    except Exception as _e:
-        # 旧库（迁移前的 events）无 structured_output 列：退回纯文本四列判定。
-        log.debug(f"qa gate: structured_output column unavailable, use text columns: {_e}")
-        _row = read_one_any(_name + "_text", _params)
+    for _name in (_base + "_full", _base + "_mid", _base):
+        try:
+            _row = read_one_any(_name, _params)
+            return tuple(_row) if _row is not None else None
+        except Exception as _e:
+            log.debug(f"qa gate: query {_name} unavailable, fallback: {_e}")
+    # 旧库（迁移前的 events）无 structured_output 列：退回纯文本四列判定。
+    _row = read_one_any(_base + "_text", _params)
     return tuple(_row) if _row is not None else None
 
 
