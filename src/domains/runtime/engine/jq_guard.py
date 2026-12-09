@@ -8,17 +8,24 @@
 
 判据是**实跑**而非 ``which``：exit-3 桩在 ``which`` 下同样命中，只查存在性测不出桩。
 探针 warn-only，不阻断 worker 启动；结果进进程内 TTL 缓存，避免每次取值重复起子进程。
+
+本模块是「jq 可用」判据的唯一实现：构建期（``deploy/Dockerfile``）与安装期
+（``scripts/install-worker.sh``）都复用本模块，而不是各写一份 ``--version`` 加最小取值
+的断言。两处各写一份时，探针输入或期望值一改就只剩一处生效，判据静默分叉
+（PR #3427 复审 F2 / REQ-D14）。``python3 -m src.domains.runtime.engine.jq_guard``
+即同一判据的命令行入口，退出码 0 可用、1 不可用。
 """
 from __future__ import annotations
 
 import os
 import shutil
 import subprocess
+import sys
 import threading
 import time
 
 __all__ = ["PROBE_EXPECTED", "PROBE_INPUT", "STATUS_OK", "STATUS_UNAVAILABLE",
-           "check", "probe", "warning_text"]
+           "check", "main", "probe", "warning_text"]
 
 STATUS_OK = "ok"
 STATUS_UNAVAILABLE = "unavailable"
@@ -135,7 +142,7 @@ def warning_text(result: dict) -> str:
         f"jq unavailable: {reason}{code_part}。"
         f"技能链路中以 `jq -r` 取字段会静默返回空值（如 PR_HEAD 为空 → fetch invalid refspec），"
         f"请安装真实 jq 后复验 `jq --version` 与 `echo '{PROBE_INPUT}' | jq -r .a`；"
-        f"修复命令：`apt-get install -y jq` / `yum install -y jq` / `apk add --no-cache jq`。"
+        f"修复命令：`sudo apt-get install -y jq` / `sudo yum install -y jq` / `sudo apk add jq`。"
         f"临时替代：CLI 用 `--json-out` 直出字段，或改用 python3 等价解析。"
     )
 
@@ -172,3 +179,17 @@ def check(log=None, probe_fn=None, force: bool = False) -> dict:
     detail = warning_text(result)
     say(detail)
     return {**result, "detail": detail}
+
+
+def main() -> int:
+    """命令行入口：把同一份判据交给构建期与安装期复用（``python3 jq_guard.py``）。"""
+    result = probe()
+    if result.get("status") == STATUS_OK:
+        print(f"jq usable: {result.get('version')} ({result.get('executable')})")
+        return 0
+    print(warning_text(result), file=sys.stderr)
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

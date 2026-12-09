@@ -1407,8 +1407,30 @@ fi
 # ===== 5.7 安装 jq（技能链路取字段依赖；root 自动装，普通用户提示）=====
 # coding-runbook / grape-test-coding 的 CASES 判定普遍以 `jq -r` 提取 CLI 字段；
 # 镜像若带 exit-3 占位桩，链路静默取空并引发下游失败（Issue #6422）。
-# 判据是实跑 `--version` + 最小取值，不看 `command -v`（占位桩同样命中 which）。
+# 判据唯一实现在包内 src/domains/runtime/engine/jq_guard.py（worker 启动期同一份）。
+# 安装态优先让包内探针下结论，只有旧包没有该模块 / venv 不可用时才退回内联兜底——
+# 两处各写一份判据时，探针输入或期望值一改就只剩一处生效（PR #3427 F2 / REQ-D14）。
+# 都不看 `command -v jq`：exit-3 占位桩同样命中 which，只查存在性测不出桩。
+_jq_probe_py() {
+  # 退出码：0=可用、10=不可用、其它=无法复用包内探针（调用方据此退回内联判据）
+  [ -x "$VENV/bin/python" ] || return 2
+  "$VENV/bin/python" -c '
+import sys
+sys.path.insert(0, sys.argv[1])
+try:
+    from src.domains.runtime.engine.jq_guard import STATUS_OK, probe
+except ImportError:
+    raise SystemExit(2)
+raise SystemExit(0 if probe().get("status") == STATUS_OK else 10)
+' "$INSTALL_DIR" >/dev/null 2>&1
+}
 _jq_ok() {
+  _jq_rc=0
+  _jq_probe_py || _jq_rc=$?
+  case "$_jq_rc" in
+    0|10) return "$_jq_rc" ;;
+  esac
+  # 内联兜底与包内探针同口径：`--version` 成功 + 最小取值还原 1。
   command -v jq >/dev/null 2>&1 \
     && jq --version >/dev/null 2>&1 \
     && [ "$(echo '{"a":1}' | jq -r .a 2>/dev/null)" = "1" ]

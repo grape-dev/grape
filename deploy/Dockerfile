@@ -17,10 +17,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     gcc g++ git curl ca-certificates jq && \
     rm -rf /var/lib/apt/lists/*
 
-# 构建期断言：jq 必须是真实可执行（`--version` 成功 + 最小取值还原 1）。
-# 占位桩（非零退出）或空输出在此直接让构建失败，坏镜像不进入 worker（Issue #6422）。
-RUN jq --version \
-    && test "$(echo '{"a":1}' | jq -r .a)" = "1"
+# 构建期断言：jq 必须是真实可执行。判据不在此另写一份（「两处各写一份 → 探针输入/期望值
+# 一改只剩一处生效」PR #3427 F2），而是 COPY worker 启动期同一探针模块实跑：占位桩
+# （非零退出）或空输出让构建直接失败，坏镜像不进入 worker（Issue #6422）。
+COPY src/domains/runtime/engine/jq_guard.py /tmp/jq_guard.py
+RUN python3 /tmp/jq_guard.py
 
 # Python 依赖（Issue #699 Phase 0: pyproject.toml replaces requirements.txt）
 # 安装全部可选依赖（mysql + obs + im），生产部署需全部功能
