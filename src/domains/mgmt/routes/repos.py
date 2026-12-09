@@ -2540,6 +2540,31 @@ def _host_http_error_code(detail) -> str:
     return "host_failed"
 
 
+def _apply_credential_gate(_repo_key: str, _payload: dict) -> "dict | None":
+    """Issue #6425：托管写成功出口的完整性门禁决策。
+
+    返回 ``None`` = 凭据完整或判定失败（沿用原成功收尾）；否则返回覆盖后的
+    payload（``credential_missing`` + 缺失项），调用方据此写非成功态。
+    webhook 已建但缺推送凭据（仓库级 Token / 托管人都没有）不得显示为已托管。
+    """
+    try:
+        from src.domains.mgmt.user.db import reconcile_credential_host_status as _recon
+        _st = _recon(_repo_key)
+    except Exception as _ce:  # noqa: BLE001
+        log.warning(f"host_repo credential gate failed repo={_repo_key}: {_ce}")
+        return None
+    if _st is not None and not _st.get("complete"):
+        _out = dict(_payload or {})
+        _out.update({
+            "hosted": False,
+            "host_status": "credential_missing",
+            "missing": _st.get("missing", []),
+            "message": "仓库 webhook 已建立，但缺推送凭据：请补绑仓库级 Token 或指定托管人",
+        })
+        return _out
+    return None
+
+
 @router.post("/host", operation_id="repos_host", summary="Host repository", description="Registers an existing repository for hosting: creates the webhook and sets up the repo bot.")
 def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), request: Request = None,
               provider: str = ""):
@@ -2769,21 +2794,9 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
         改标 ``credential_missing`` 并回传缺失项，让前端显示「缺推送凭据」与补绑入口。
         完整性判定失败时按原行为收尾（不阻断已完成的托管写）。
         """
-        try:
-            from src.domains.mgmt.user.db import reconcile_credential_host_status as _recon
-            _st = _recon(_repo_key)
-        except Exception as _ce:  # noqa: BLE001
-            log.warning(f"host_repo credential gate failed repo={_repo_key}: {_ce}")
-            _st = None
-        if _st is not None and not _st["complete"]:
-            _out = dict(_payload or {})
-            _out.update({
-                "hosted": False,
-                "host_status": "credential_missing",
-                "missing": _st.get("missing", []),
-                "message": "仓库 webhook 已建立，但缺推送凭据：请补绑仓库级 Token 或指定托管人",
-            })
-            return _finalize_host_write(_repo_key, _out)
+        _gated = _apply_credential_gate(_repo_key, _payload)
+        if _gated is not None:
+            return _finalize_host_write(_repo_key, _gated)
         _mark_fn("")
         return _finalize_host_write(_repo_key, _payload)
 
@@ -4585,9 +4598,19 @@ def bind_repo_host_user(owner: str, repo_name: str, body: HostUserBindBody | Non
         raise HTTPException(status_code=403, detail={
             "code": 403, "error_code": "PERMISSION_DENIED",
             "message": "只有管理员可指定他人为托管人；普通成员只能把当前账号设为托管人"})
-    _target_user = user if _target == _me else {
-        "username": user.get("username", ""), "id": _target}
-    _tok = get_user_token_for(_target_user.get("username", "") or "",
+    if _target == _me:
+        _target_username = str(user.get("username") or "")
+    else:
+        # 管理员指定他人：凭据必须按目标账号身份查。若沿用发起者用户名，
+        # get_user_token_for 的 OAuth 兜底会命中发起者令牌 → 目标无凭据也判「可用」。
+        from src.domains.mgmt.auth.grape_account_db import get_grape_account_by_id
+        _target_acc = get_grape_account_by_id(_target) or {}
+        _target_username = str(_target_acc.get("username") or "")
+        if not _target_username:
+            raise HTTPException(status_code=404, detail={
+                "code": 404, "error_code": "USER_NOT_FOUND",
+                "message": "指定的托管人账号不存在"})
+    _tok = get_user_token_for(_target_username,
                               user_id=_target, provider=_provider)
     if not _tok:
         raise HTTPException(status_code=400, detail={

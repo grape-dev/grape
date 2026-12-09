@@ -3033,8 +3033,10 @@ def managed_repo_credential_states(repo_keys=None) -> dict:
 
     rows = []
     try:
-        with db_lock:
-            c = _mg_db.cursor()
+        # 列表整表扫描走免锁读通道（Issue #6425 / QA A7）：持 db_lock 的全表 SELECT
+        # 会让心跳、claim 与请求一同排队。managed_repos 归 mgmt 域。
+        from src.kernel.bulk_read import reader
+        with reader("mgmt") as c:
             _sql = ("SELECT repo_key, webhook_id, host_user_id, webhook_secret "
                     "FROM managed_repos")
             if _keys:
@@ -3043,7 +3045,6 @@ def managed_repo_credential_states(repo_keys=None) -> dict:
             else:
                 c.execute(_sql)
             rows = c.fetchall() or []
-            _mg_db.commit()
     except Exception as e:
         log.warning(f"managed_repo_credential_states: query managed_repos failed: {e}")
         return {}
