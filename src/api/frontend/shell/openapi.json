@@ -1946,6 +1946,85 @@
         "x-token-scope": "user_only"
       }
     },
+    "/api/repos/{owner}/{repo_name}/host-user": {
+      "put": {
+        "tags": [
+          "repos"
+        ],
+        "summary": "Bind repository host user (credential repair)",
+        "description": "Binds a user (default: current account) as the repository host after verifying the account has a usable user credential for the platform. Repairs a credential_missing (half-hosted) repo without re-hosting.",
+        "operationId": "repos_host_user_bind",
+        "parameters": [
+          {
+            "name": "owner",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Owner"
+            }
+          },
+          {
+            "name": "repo_name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Repo Name"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/HostUserBindBody"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "user_only"
+      }
+    },
     "/api/repos/deploy-url": {
       "put": {
         "tags": [
@@ -2660,7 +2739,7 @@
           "repos"
         ],
         "summary": "One-shot git platform credential (CLI internal, TTL)",
-        "description": "One-shot short-lived platform credential for local git via CLI (in-process, never persisted). tko_ takeover returns GRAPE_GIT_PROXY_BASE + tko_ itself (never the upstream bot PAT); tk_ worker keeps the existing platform credential path. Repo-session-only for platform tokens (tk_ worker / tko_ takeover); user API keys are accepted only for criteria repos registered in GRAPE_CRITERIA_REPOS (Issue #5980), with stable error_code otherwise.",
+        "description": "One-shot short-lived platform credential for local git via CLI (in-process, never persisted). tko_ takeover returns GRAPE_GIT_PROXY_BASE + tko_ itself (never the upstream bot PAT); tk_ worker keeps the existing platform credential path. Repo-session-only for platform tokens (tk_ worker / tko_ takeover); user API keys are accepted only for criteria repos registered in GRAPE_CRITERIA_REPOS (Issue #5980), with stable error_code otherwise. Issue #6331: resolution is cached per repo+identity (server-side session cache, TTL configurable); refresh=true bypasses the cache and forces a fresh resolution.",
         "operationId": "repos_git_credential",
         "parameters": [
           {
@@ -2679,6 +2758,16 @@
             "schema": {
               "type": "string",
               "title": "Repo"
+            }
+          },
+          {
+            "name": "refresh",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": false,
+              "title": "Refresh"
             }
           }
         ],
@@ -5215,7 +5304,7 @@
           "git-repo"
         ],
         "summary": "Update pull request",
-        "description": "Updates a pull request (title/body/labels/state). `state` accepts open/closed and is forwarded to the provider PATCH body (empty = unchanged); providers without state semantics keep returning the unchanged pull request.",
+        "description": "Updates a pull request (title/body/labels/state). `state` accepts open/closed and is forwarded to the provider PATCH body (empty = unchanged); providers without state semantics keep returning the unchanged pull request. Session tokens (tk_) may update body/title on the pull request of their own task only; allow_cross_issue/labels/state are user-level and are rejected with `session_token_scope_denied`.",
         "operationId": "gitrepo_pulls_update",
         "parameters": [
           {
@@ -5322,6 +5411,15 @@
             }
           }
         },
+        "x-session-token-write-fields": [
+          "body",
+          "title"
+        ],
+        "x-session-token-user-only-fields": [
+          "allow_cross_issue",
+          "labels",
+          "state"
+        ],
         "security": [
           {
             "apiKey": []
@@ -36819,6 +36917,18 @@
         "title": "HeartbeatBodyV2",
         "description": "v2 心跳 body：v1 字段 + engine_uids 数组（uid 优先解析，失效回退 runtime_ids）。"
       },
+      "HostUserBindBody": {
+        "properties": {
+          "host_user_id": {
+            "type": "string",
+            "title": "Host User Id",
+            "default": ""
+          }
+        },
+        "type": "object",
+        "title": "HostUserBindBody",
+        "description": "Issue #6425：补绑托管人请求体（缺省 = 当前登录账号）。"
+      },
       "InstallationStatusBody": {
         "properties": {
           "status": {
@@ -40283,6 +40393,11 @@
             "type": "string",
             "title": "Devbox Relay Url",
             "default": ""
+          },
+          "devbox_api_url": {
+            "type": "string",
+            "title": "Devbox Api Url",
+            "default": ""
           }
         },
         "type": "object",
@@ -40852,7 +40967,9 @@
   },
   "x-changelog": {
     "version": "2.3.1b1",
-    "added": [],
+    "added": [
+      "/api/repos/{owner}/{repo_name}/host-user"
+    ],
     "removed": [],
     "deprecated": [
       "/api/dashboard/efficiency"
@@ -40932,7 +41049,7 @@
     ],
     "breaking_version": "2.3.1b1"
   },
-  "x-endpoint-count": 442,
+  "x-endpoint-count": 443,
   "x-groups": [
     "a2a",
     "agents",
@@ -40973,6 +41090,6 @@
     "track",
     "version"
   ],
-  "x-source-commit": "1cf9fd1414",
-  "x-generated-at": "2026-12-09T06:28:29.877992+00:00"
+  "x-source-commit": "2a251eba3",
+  "x-generated-at": "2026-12-09T12:06:13.722391+00:00"
 }
