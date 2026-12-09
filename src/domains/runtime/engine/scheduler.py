@@ -2463,7 +2463,12 @@ def _classify_poll_timeout(c, exec_id: int, task_id, status: str,
         if _probe_row:
             _tag = (_probe_row[0] or _probe_row[1] or "").strip()
             _repo = _probe_row[2] or ""
-            _uid = int(_probe_row[3] or 0)
+            # Issue #6147 回归（PR 3112 followup）：user_id 可能是 UUID 字符串（D105），
+            # 裸 int() 抛 ValueError 会被下方 queue_starve 探测的整段 except 吞成
+            # warning，导致归因提前中断、_stuck_task_id 保持 None。与 queue_starve
+            # 已修口径一致：直接把原始串传给 probe_claim_candidates（其内部
+            # _safe_uid 安全整型化，UUID 归 0 并保留原串供 scope=user 匹配）。
+            _uid = _probe_row[3] or 0
             _created2 = _parse_iso_aware(_probe_row[4])
             if _created2:
                 _waited = max(0.0, _now - _created2.timestamp())

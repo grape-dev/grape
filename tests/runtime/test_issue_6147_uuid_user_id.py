@@ -210,3 +210,23 @@ def test_sweep_isolates_per_task_exception(monkeypatch):
     assert converged == 1, "异常任务之外的其它任务必须继续收敛"
     assert _task_row("t_6147bad")[0] == "queued", "异常行跳过，不被误改状态"
     assert _task_row("t_6147good")[0] == "cancelled", "后续任务必须继续扫描并取消"
+
+# ── 4. 轮询超时归因（scheduler._classify_poll_timeout 回归，PR 3112 followup）──
+
+def test_classify_poll_timeout_uuid_user_id_no_raise():
+    """排队态 + UUID user_id：_classify_poll_timeout 不得抛 ValueError，
+    必须完整返回 queue_wait_timeout 归因（回归：裸 int(user_id) 在此抛）。"""
+    from src.domains.runtime.engine.scheduler import (
+        _classify_poll_timeout, ERROR_QUEUE_WAIT_TIMEOUT)
+    _mk_cred("global")
+    _mk_engine()
+    _mk_cap()
+    _mk_task("t_6147poll", user_id=UUID_UID, seconds_ago=2000)
+    with db_lock:
+        c = db.cursor()
+        out = _classify_poll_timeout(
+            c, exec_id=1, task_id="t_6147poll", status="queued",
+            started_at="", created_at=_iso(2000), timeout=5400)
+    assert out["error_code"] == ERROR_QUEUE_WAIT_TIMEOUT
+    assert isinstance(out["text"], str) and out["text"]
+    assert out["runtime_sec"] == 0.0 and out["recent_claim"] is False
