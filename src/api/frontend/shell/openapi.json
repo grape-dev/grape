@@ -10825,6 +10825,69 @@
         "x-token-scope": "dual"
       }
     },
+    "/api/settings/runtime-credentials/{cid}/repos": {
+      "put": {
+        "tags": [
+          "settings"
+        ],
+        "summary": "Update credential repo bindings",
+        "description": "Replaces the bound repository set of a repo-scoped credential. Owner-only, active-only, repo scope only.",
+        "operationId": "settings_runtime_credential_repos",
+        "parameters": [
+          {
+            "name": "cid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Cid"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CredReposBody"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
     "/api/settings/runtime-credentials/{cid}/revoke": {
       "post": {
         "tags": [
@@ -34189,6 +34252,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -34203,6 +34267,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -34217,6 +34282,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           },
@@ -34236,6 +34302,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           },
@@ -34280,6 +34347,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           },
@@ -34330,6 +34398,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -34344,6 +34413,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           },
@@ -34404,6 +34474,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           },
@@ -34485,6 +34556,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -34499,6 +34571,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -34552,9 +34625,26 @@
             "title": "Full Name"
           },
           "bot_token": {
-            "type": "string",
-            "title": "Bot Token",
-            "default": ""
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Bot Token"
+          },
+          "requires_workflow_write": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Requires Workflow Write"
           }
         },
         "type": "object",
@@ -35694,6 +35784,20 @@
         ],
         "title": "CreateUserBody"
       },
+      "CredReposBody": {
+        "properties": {
+          "repo_keys": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Repo Keys",
+            "default": []
+          }
+        },
+        "type": "object",
+        "title": "CredReposBody"
+      },
       "CredScopeBody": {
         "properties": {
           "scope": {
@@ -35705,6 +35809,14 @@
             "type": "string",
             "title": "Repo Key",
             "default": ""
+          },
+          "repo_keys": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Repo Keys",
+            "default": []
           }
         },
         "type": "object",
@@ -38561,6 +38673,14 @@
             "title": "Repo Key",
             "default": ""
           },
+          "repo_keys": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Repo Keys",
+            "default": []
+          },
           "cred_type": {
             "type": "string",
             "title": "Cred Type",
@@ -40888,7 +41008,9 @@
   },
   "x-changelog": {
     "version": "2.3.1b1",
-    "added": [],
+    "added": [
+      "/api/settings/runtime-credentials/{cid}/repos"
+    ],
     "removed": [],
     "deprecated": [
       "/api/dashboard/efficiency"
@@ -40968,7 +41090,7 @@
     ],
     "breaking_version": "2.3.1b1"
   },
-  "x-endpoint-count": 442,
+  "x-endpoint-count": 443,
   "x-groups": [
     "a2a",
     "agents",
@@ -41009,6 +41131,6 @@
     "track",
     "version"
   ],
-  "x-source-commit": "e3f0ced2d",
-  "x-generated-at": "2026-12-09T11:26:35.566987+00:00"
+  "x-source-commit": "a570ef7b9",
+  "x-generated-at": "2026-12-09T13:04:35.006201+00:00"
 }
