@@ -785,6 +785,123 @@ def _dispatch_park_seconds(attempt: int) -> tuple[str, int]:
     return _until, _secs
 
 
+def _dispatch_record(code: str, attempt: int, max_retries: int,
+                     reason_detail: str, parked_until: str = "",
+                     park_secs: int = 0) -> dict:
+    """构造结构化重试/耗尽记录（Issues #5098）。
+
+    重试记录带 ``attempt/next_retry_at``，耗尽记录带 ``attempts``；两者都附机器
+    可读失败提示，供事件详情与再派发判断共用。
+    """
+    from src.domains.runtime.engine.transient_retry import (
+        DISPATCH_UNREACHABLE, failure_hints)
+    _rec = {
+        "error_code": code,
+        "error_class": DISPATCH_UNREACHABLE,
+        "max": max_retries,
+        "reason": reason_detail[:200],
+        **failure_hints(DISPATCH_UNREACHABLE),
+    }
+    if code == _DISPATCH_RETRY_EXHAUSTED_CODE:
+        _rec["attempts"] = attempt
+    else:
+        _rec.update({"attempt": attempt, "next_retry_at": parked_until,
+                     "park_seconds": park_secs})
+    return _rec
+
+
+def _without_dispatch_retry(entries: list) -> list:
+    """剔除上一轮的重试/耗尽记录，避免同一条 errors 累积多条重试噪声。"""
+    return [e for e in entries
+            if not (isinstance(e, dict)
+                    and e.get("error_code") in (_DISPATCH_RETRY_CODE,
+                                                _DISPATCH_RETRY_EXHAUSTED_CODE))]
+
+
+def _write_dispatch_exhausted(c, task_id: str, reason: str, reason_detail: str,
+                              entries: list, prior: int, max_retries: int) -> str:
+    """耗尽：落 exhausted 结构化记录 + 判死（failure_info 机器可读）。"""
+    from src.domains.runtime.engine.transient_retry import DISPATCH_UNREACHABLE
+    _exhausted = _dispatch_record(_DISPATCH_RETRY_EXHAUSTED_CODE, prior,
+                                  max_retries, reason_detail)
+    _records = _without_dispatch_retry(entries)
+    _records.append(_exhausted)
+    _attempts = int(_exhausted["attempts"] or 0)
+    _final_reason = f"{reason}；自动重试 {_attempts}/{max_retries} 次耗尽"
+    try:
+        log.error(f"{_DISPATCH_RETRY_LOG_TAG} task {task_id} transient dispatch "
+                  f"unreachable exhausted after {_attempts}/{max_retries} retries: "
+                  f"{reason_detail[:200]}")
+    except Exception:
+        pass
+    _fail_task_with_reason(
+        c, task_id, _final_reason, datetime.now(timezone.utc).isoformat(),
+        log_msg=f"task {task_id} failed: transient dispatch unreachable exhausted "
+                f"({_attempts}/{max_retries}, Issue #5098)",
+        failure_info={
+            "error_type": "DispatchError", "phase": "dispatch",
+            "message": _final_reason, "error_class": DISPATCH_UNREACHABLE,
+            "retryable": True, "suggested_action": "redispatch",
+            "attempts": _attempts, "max": max_retries,
+        },
+        errors_value=json.dumps(_records, ensure_ascii=False))
+    return "exhausted"
+
+
+def _write_dispatch_park(c, task_id: str, state: dict, records: list, *,
+                         attempt: int, max_retries: int, parked_until: str,
+                         park_secs: int) -> str:
+    """未耗尽：写 attempt/next_retry_at 到 errors，设停放列，保持 queued + 事件 pending。"""
+    try:
+        from src.domains.runtime.engine.transient_retry import (
+            TASK_ERROR_SLOTS as _slots, _prune_task_errors as _prune)
+        records = _prune(records, _slots)
+    except Exception:
+        records = records[-5:]
+    _sets = ["errors=?"]
+    _params = [json.dumps(records, ensure_ascii=False)]
+    if state["has_park"]:
+        _sets.append("queue_parked_until=?")
+        _params.append(parked_until)
+    # 刷新 900s 硬窗口计时基线（专用列存在时），避免重试期间被排队超时网再判死。
+    try:
+        from src.domains.runtime.engine.queued_baseline import (
+            queued_baseline_set_fragment as _qset)
+        _qsql, _qparam = _qset()
+    except Exception:
+        _qsql, _qparam = "", ()
+    _params.append(task_id)
+    try:
+        c.execute(
+            f"UPDATE agent_tasks SET {', '.join(_sets)}{_qsql} "
+            "WHERE id=? AND status='queued'",
+            tuple(_params[:-1]) + tuple(_qparam) + (_params[-1],))
+        if c.rowcount <= 0:
+            return "skipped"
+        _evt = state.get("event_seq")
+        if _evt:
+            try:
+                c.execute(
+                    "UPDATE events SET status='pending', result=? "
+                    "WHERE seq=? AND status IN ('running','pending','dispatched','queued')",
+                    (f"引擎瞬时不可达，已安排自动重试（{attempt}/{max_retries}，"
+                     f"下次约 {park_secs}s 后，Issue #5098）", _evt))
+            except Exception as _ee:
+                log.warning(f"{_DISPATCH_RETRY_LOG_TAG} task {task_id} sync event pending "
+                            f"failed: {_ee}")
+        _rt_db.commit()
+    except Exception as _we:
+        log.warning(f"{_DISPATCH_RETRY_LOG_TAG} task {task_id} park write failed: {_we}")
+        try:
+            _rt_db.rollback()
+        except Exception:
+            pass
+        return "skipped"
+    log.warning(f"{_DISPATCH_RETRY_LOG_TAG} task {task_id} transient dispatch unreachable "
+                f"-> retry {attempt}/{max_retries} parked {park_secs}s until {parked_until}")
+    return "parked"
+
+
 def _handle_dispatch_transient_unreachable(c, task_id: str, reason: str,
                                            reason_detail: str) -> str:
     """瞬时不可达 → 回队列 + 停放退避；耗尽 → 判死并写结构化失败体。
@@ -793,8 +910,7 @@ def _handle_dispatch_transient_unreachable(c, task_id: str, reason: str,
     放窗口内，本轮不动）/ ``exhausted``（已判死）/ ``immediate``（重试关闭或状态
     不可读，调用方按瞬时类直接判死）。Lock contract：调用方持有 db_lock。
     """
-    from src.domains.runtime.engine.transient_retry import (
-        DISPATCH_UNREACHABLE, failure_hints, parse_task_errors)
+    from src.domains.runtime.engine.transient_retry import parse_task_errors
     try:
         from src.kernel.config import dispatch_transient_retry_max
         _max = int(dispatch_transient_retry_max())
@@ -821,104 +937,15 @@ def _handle_dispatch_transient_unreachable(c, task_id: str, reason: str,
     _prior = _dispatch_retry_attempt(_entries)
     _attempt = _prior + 1
     if _attempt > _max:
-        # 耗尽：落 exhausted 结构化记录 + 判死，failure_info 机器可读。
-        _exhausted = {
-            "error_code": _DISPATCH_RETRY_EXHAUSTED_CODE,
-            "error_class": DISPATCH_UNREACHABLE,
-            "attempts": _prior,
-            "max": _max,
-            "reason": reason_detail[:200],
-            **failure_hints(DISPATCH_UNREACHABLE),
-        }
-        _records = [e for e in _entries
-                    if not (isinstance(e, dict)
-                            and e.get("error_code") in (_DISPATCH_RETRY_CODE,
-                                                        _DISPATCH_RETRY_EXHAUSTED_CODE))]
-        _records.append(_exhausted)
-        _attempts = int(_exhausted["attempts"] or 0)
-        _final_reason = f"{reason}；自动重试 {_attempts}/{_max} 次耗尽"
-        try:
-            log.error(f"{_DISPATCH_RETRY_LOG_TAG} task {task_id} transient dispatch "
-                      f"unreachable exhausted after {_attempts}/{_max} retries: {reason_detail[:200]}")
-        except Exception:
-            pass
-        _fail_task_with_reason(
-            c, task_id, _final_reason, datetime.now(timezone.utc).isoformat(),
-            log_msg=f"task {task_id} failed: transient dispatch unreachable exhausted "
-                    f"({_attempts}/{_max}, Issue #5098)",
-            failure_info={
-                "error_type": "DispatchError", "phase": "dispatch",
-                "message": _final_reason, "error_class": DISPATCH_UNREACHABLE,
-                "retryable": True, "suggested_action": "redispatch",
-                "attempts": _attempts, "max": _max,
-            },
-            errors_value=json.dumps(_records, ensure_ascii=False))
-        return "exhausted"
-
-    # 未耗尽：写 attempt/next_retry_at 到 errors，设停放列，保持 queued + 事件 pending。
+        return _write_dispatch_exhausted(c, task_id, reason, reason_detail,
+                                         _entries, _prior, _max)
     _parked_until, _park_secs = _dispatch_park_seconds(_attempt)
-    _retry_entry = {
-        "error_code": _DISPATCH_RETRY_CODE,
-        "attempt": _attempt,
-        "max": _max,
-        "next_retry_at": _parked_until,
-        "park_seconds": _park_secs,
-        "error_class": DISPATCH_UNREACHABLE,
-        "reason": reason_detail[:200],
-        **failure_hints(DISPATCH_UNREACHABLE),
-    }
-    _records = [e for e in _entries
-                if not (isinstance(e, dict)
-                        and e.get("error_code") in (_DISPATCH_RETRY_CODE,
-                                                    _DISPATCH_RETRY_EXHAUSTED_CODE))]
-    _records.append(_retry_entry)
-    try:
-        from src.domains.runtime.engine.transient_retry import (
-            TASK_ERROR_SLOTS as _slots, _prune_task_errors as _prune)
-        _records = _prune(_records, _slots)
-    except Exception:
-        _records = _records[-5:]
-    _sets = ["errors=?"]
-    _params = [json.dumps(_records, ensure_ascii=False)]
-    if _state["has_park"]:
-        _sets.append("queue_parked_until=?")
-        _params.append(_parked_until)
-    # 刷新 900s 硬窗口计时基线（专用列存在时），避免重试期间被排队超时网再判死。
-    try:
-        from src.domains.runtime.engine.queued_baseline import queued_baseline_set_fragment as _qset
-        _qsql, _qparam = _qset()
-    except Exception:
-        _qsql, _qparam = "", ()
-    _params.append(task_id)
-    try:
-        c.execute(
-            f"UPDATE agent_tasks SET {', '.join(_sets)}{_qsql} "
-            "WHERE id=? AND status='queued'",
-            tuple(_params[:-1]) + tuple(_qparam) + (_params[-1],))
-        if c.rowcount <= 0:
-            return "skipped"
-        _evt = _state.get("event_seq")
-        if _evt:
-            try:
-                c.execute(
-                    "UPDATE events SET status='pending', result=? "
-                    "WHERE seq=? AND status IN ('running','pending','dispatched','queued')",
-                    (f"引擎瞬时不可达，已安排自动重试（{_attempt}/{_max}，"
-                     f"下次约 {_park_secs}s 后，Issue #5098）", _evt))
-            except Exception as _ee:
-                log.warning(f"{_DISPATCH_RETRY_LOG_TAG} task {task_id} sync event pending "
-                            f"failed: {_ee}")
-        _rt_db.commit()
-    except Exception as _we:
-        log.warning(f"{_DISPATCH_RETRY_LOG_TAG} task {task_id} park write failed: {_we}")
-        try:
-            _rt_db.rollback()
-        except Exception:
-            pass
-        return "skipped"
-    log.warning(f"{_DISPATCH_RETRY_LOG_TAG} task {task_id} transient dispatch unreachable "
-                f"-> retry {_attempt}/{_max} parked {_park_secs}s until {_parked_until}")
-    return "parked"
+    _records = _without_dispatch_retry(_entries)
+    _records.append(_dispatch_record(_DISPATCH_RETRY_CODE, _attempt, _max,
+                                     reason_detail, _parked_until, _park_secs))
+    return _write_dispatch_park(c, task_id, _state, _records, attempt=_attempt,
+                                max_retries=_max, parked_until=_parked_until,
+                                park_secs=_park_secs)
 
 
 def _fail_task_pool_unreachable(c, task_id: str, engine_ids: list, pool_tag: str = "",
