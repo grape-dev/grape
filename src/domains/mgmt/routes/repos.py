@@ -6009,14 +6009,19 @@ def _repo_platform_token(owner: str, repo: str, user: dict, provider: str = "git
                         "tk_ worker keeps the existing platform credential path. "
                         "Repo-session-only for platform tokens (tk_ worker / tko_ takeover); "
                         "user API keys are accepted only for criteria repos registered in "
-                        "GRAPE_CRITERIA_REPOS (Issue #5980), with stable error_code otherwise.")
+                        "GRAPE_CRITERIA_REPOS (Issue #5980), with stable error_code otherwise. "
+                        "Issue #6331: resolution is cached per repo+identity (server-side session cache, TTL configurable); "
+                        "refresh=true bypasses the cache and forces a fresh resolution.")
 def get_repo_git_credential(owner: str, repo: str, user: dict = Depends(get_current_user_or_api_key),
-                            p: str = Depends(_repo_provider)):
+                            p: str = Depends(_repo_provider), refresh: bool = False):
     """返回 CLI 本地执行 git 所需的平台凭据（一次性/短期，进程内使用不落盘）。
 
     gitcode：Basic 用 username=`x-access-token`、password=配置的 gitcode token。
     Issue #466：owner 段可带 provider 前缀（跨平台关联仓换券）；clone_url 用裸 owner/repo。
     Issue #1063：未预期异常记录 stage 后交给全局 handler（500 + request_id）。
+    Issue #6331（reland #3504）：解析全链按「仓库 + 身份」会话级缓存（TTL 可配，
+    refresh=true 强制重取，同键并发 single-flight + 有界等待）；失效记忆（#3589）
+    与接管只读闸仍逐请求实时判定，不被缓存稀释。
 
     安全取舍：未预期异常同样只记录异常类名（不打 traceback），避免异常原文中的
     token/凭据 URL 落日志；现场由 request_id 关联全局 handler 的 500 记录。
@@ -6058,97 +6063,115 @@ def get_repo_git_credential(owner: str, repo: str, user: dict = Depends(get_curr
             "auth_mode": "git_proxy",
         }
 
+    from src.domains.mgmt import git_credential_cache
     from src.domains.mgmt import repo_bot_status as _rbs
     # Issue #3589：失效记忆命中时直接拒绝——不返回死凭据，也避免 TokenResolver 误报 502
     from src.domains.mgmt.user.db import repo_has_bot_credential
     from src.kernel.repo_key import to_repo_key as _rk_ctor
     _rk_c = _rk_ctor(f"{p}:{_strip_provider_prefix(owner)}/{repo}")
     _has_bot = bool(repo_has_bot_credential(_rk_c))
+    _cache_key = git_credential_cache.cache_key(p, _rk_c, user)
     # Issue #5980：受控判据仓通道下发的是用户 PAT，与仓库 bot 健康状态无关——
     # 不能因为该仓 bot 失效就阻断用户写判据（bot 闸只对 bot 档有意义）。
     _criteria_user = has_capability(user, CRITERIA_REPO_WRITE)
     if user.get("agent_type") != "chat" and _has_bot and _rbs.is_invalid(_rk_c) and not _criteria_user:
         log.warning("git_credential_bot_token_invalid", extra={
             "event": "git_credential_bot_token_invalid", "provider": p, "repo_key": _rk_c})
+        # 缓存里若有「解析当时还活着」的好凭据，失效记忆存续期内不得继续外发
+        # （#3589 语义不因 #6331 缓存稀释）——作废后必须重新解析才能再次下发。
+        git_credential_cache.invalidate(_cache_key, provider=p, repo_key=_rk_c,
+                                        auth_type=user.get("auth_type", ""),
+                                        agent_type=user.get("agent_type", ""),
+                                        reason="bot_token_invalid")
         raise HTTPException(status_code=401, detail=_rbs.rebind_detail(
             "仓库 Bot Token 已失效，不再返回失效凭据；请重新绑定 Bot Token 后重试",
             provider=p, has_bot_token=_has_bot))
-    token, _tok_source = _repo_platform_token(owner, repo, user, p, with_source=True)
-    # Issue #3589：只有实际使用仓库 bot token 时才套用失效记忆/主动探测；
-    # chat agent 使用用户 token 时仅回填仓库 bot 状态（不影响本次换券）。
-    if _tok_source == "bot":
-        _bt_status = _rbs.probe_bot_token(p, token, _rk_c)
-        if _bt_status == _rbs.STATUS_INVALID:
-            log.warning("git_credential_bot_token_invalid", extra={
-                "event": "git_credential_bot_token_invalid", "provider": p, "repo_key": _rk_c})
-            raise HTTPException(status_code=401, detail=_rbs.rebind_detail(
-                "仓库 Bot Token 在线验证失效，不再返回失效凭据；请重新绑定 Bot Token 后重试",
-                provider=p, has_bot_token=_has_bot))
-    else:
-        _bt_status = _rbs.public_status(_rk_c, _has_bot)
-    _o = _strip_provider_prefix(owner)
-    # 用户名按平台卡 clone_auth 派生、地址同源——过去 username 恒 "x-access-token"，
-    # 与 gitee 卡的 clone_auth=basic_password（真实账号 + 令牌当密码）不符，clone 必被拒。
-    from src.kernel.repo_key import to_repo_key as _to_repo_key
-    from src.domains.runtime import public as _runtime_public
 
-    CloneEndpointError = _runtime_public.CloneEndpointError
-    clone_params = _runtime_public.clone_params
+    def _resolve() -> dict:
+        """凭据解析全链（token 解析 + bot 探活 + clone 参数派生）——#6331 缓存单元。
 
-    _repo_key_obj = _to_repo_key(f"{p}:{_o}/{repo}")
-    # Issue #6100：basic_password 平台的用户名只能由本次令牌派生；失败显式拒绝换券，
-    # 不再回退卡 bot_username / owner（猜出来的用户名必然被上游拒）。
-    # Issue #5407：改名后登记/凭据在规范名下——clone 地址同步取新名，返回给 CLI 的
-    # 新旧 URL 行为一致（旧名 push 不再落到已失效的旧地址）。
-    try:
-        from src.kernel.repo_rename import canonical_repo_key as _canon_clone_key
+        作为一个整体缓存：同会话同身份复用，探活/派生在命中路径内不重复执行。
+        """
+        token, _tok_source = _repo_platform_token(owner, repo, user, p, with_source=True)
+        # Issue #3589：只有实际使用仓库 bot token 时才套用失效记忆/主动探测；
+        # chat agent 使用用户 token 时仅回填仓库 bot 状态（不影响本次换券）。
+        if _tok_source == "bot":
+            _bt_status = _rbs.probe_bot_token(p, token, _rk_c)
+            if _bt_status == _rbs.STATUS_INVALID:
+                log.warning("git_credential_bot_token_invalid", extra={
+                    "event": "git_credential_bot_token_invalid", "provider": p, "repo_key": _rk_c})
+                raise HTTPException(status_code=401, detail=_rbs.rebind_detail(
+                    "仓库 Bot Token 在线验证失效，不再返回失效凭据；请重新绑定 Bot Token 后重试",
+                    provider=p, has_bot_token=_has_bot))
+        else:
+            _bt_status = _rbs.public_status(_rk_c, _has_bot)
+        _o = _strip_provider_prefix(owner)
+        # 用户名按平台卡 clone_auth 派生、地址同源——过去 username 恒 "x-access-token"，
+        # 与 gitee 卡的 clone_auth=basic_password（真实账号 + 令牌当密码）不符，clone 必被拒。
+        from src.kernel.repo_key import to_repo_key as _to_repo_key
+        from src.domains.runtime import public as _runtime_public
 
-        _repo_key_obj = _canon_clone_key(_repo_key_obj) or _repo_key_obj
-    except Exception as _cc_err:  # noqa: BLE001 - 映射不可用即沿用原键（零回归）
-        log.debug(f"git_credential rename clone key skipped: {_cc_err}")
-    try:
-        _cp = clone_params(_repo_key_obj, token)
-    except CloneEndpointError as e:
-        _code = getattr(e, "code", "") or "clone_endpoint_unavailable"
-        raise HTTPException(status_code=400 if _code == "clone_username_unresolved" else 503,
-                            detail={
-            "code": _code,
-            "error_code": _code,
-            "repo_key": _repo_key_obj,
-            "provider": p,
-            "username_source": "token_derived",
-            "message": f"{_provider_display(p)} clone 用户名无法派生（repo_key={_repo_key_obj}）: {e}",
-        })
-    _uname = _cp["username"]
-    _usrc = _cp.get("username_source") or ""
-    if _tok_source == "criteria_user":
-        # Issue #5980：受控判据仓下发的是用户 PAT，用户名按该 PAT 的登录名派生，
-        # 不用 gitcode 常量 x-access-token（否则审计无法对账到人）。
+        CloneEndpointError = _runtime_public.CloneEndpointError
+        clone_params = _runtime_public.clone_params
+
+        _repo_key_obj = _to_repo_key(f"{p}:{_o}/{repo}")
+        # Issue #6100：basic_password 平台的用户名只能由本次令牌派生；失败显式拒绝换券，
+        # 不再回退卡 bot_username / owner（猜出来的用户名必然被上游拒）。
+        # Issue #5407：改名后登记/凭据在规范名下——clone 地址同步取新名，返回给 CLI 的
+        # 新旧 URL 行为一致（旧名 push 不再落到已失效的旧地址）。
         try:
-            _u2, _s2 = _runtime_public.username_for_token(p, token, _repo_key_obj)
-            if _u2:
-                _uname, _usrc = _u2, (_s2 or "token_login")
-        except Exception as _uerr:  # noqa: BLE001 - 派生失败回落常量用户名，但必须留痕
-            # Issue #5980：受控判据仓的目标是「审计可对账到人」。派生失败静默回落
-            # gitcode 常量用户名会让审计署名失真且无从发现，故按 WARNING 留痕并把
-            # 来源标为 fallback_constant（不打印 token）。
-            _usrc = "fallback_constant"
-            log.warning(
-                f"criteria repo username derivation failed repo_key={_repo_key_obj} "
-                f"provider={p} stage=token_login error={_uerr}")
-    return {
-        "provider": p,
-        "username": _uname,
-        "username_source": _usrc,
-        "password": token,
-        "clone_url": _cp["clone_url"],
-        "expires_in": _CREDENTIAL_TTL,
-        "has_bot_token": _has_bot,
-        # Issue #3589：bot 凭据健康状态（ok / invalid / unknown）——死 token 不再静默 200
-        "bot_token_status": _bt_status,
-        # Issue #5980：受控判据仓通道回执（用户 PAT，供 CLI 区分档位与审计）
-        "criteria_repo": _tok_source == "criteria_user",
-    }
+            from src.kernel.repo_rename import canonical_repo_key as _canon_clone_key
+
+            _repo_key_obj = _canon_clone_key(_repo_key_obj) or _repo_key_obj
+        except Exception as _cc_err:  # noqa: BLE001 - 映射不可用即沿用原键（零回归）
+            log.debug(f"git_credential rename clone key skipped: {_cc_err}")
+        try:
+            _cp = clone_params(_repo_key_obj, token)
+        except CloneEndpointError as e:
+            _code = getattr(e, "code", "") or "clone_endpoint_unavailable"
+            raise HTTPException(status_code=400 if _code == "clone_username_unresolved" else 503,
+                                detail={
+                "code": _code,
+                "error_code": _code,
+                "repo_key": _repo_key_obj,
+                "provider": p,
+                "username_source": "token_derived",
+                "message": f"{_provider_display(p)} clone 用户名无法派生（repo_key={_repo_key_obj}）: {e}",
+            })
+        _uname = _cp["username"]
+        _usrc = _cp.get("username_source") or ""
+        if _tok_source == "criteria_user":
+            # Issue #5980：受控判据仓下发的是用户 PAT，用户名按该 PAT 的登录名派生，
+            # 不用 gitcode 常量 x-access-token（否则审计无法对账到人）。
+            try:
+                _u2, _s2 = _runtime_public.username_for_token(p, token, _repo_key_obj)
+                if _u2:
+                    _uname, _usrc = _u2, (_s2 or "token_login")
+            except Exception as _uerr:  # noqa: BLE001 - 派生失败回落常量用户名，但必须留痕
+                # Issue #5980：受控判据仓的目标是「审计可对账到人」。派生失败静默回落
+                # gitcode 常量用户名会让审计署名失真且无从发现，故按 WARNING 留痕并把
+                # 来源标为 fallback_constant（不打印 token）。
+                _usrc = "fallback_constant"
+                log.warning(
+                    f"criteria repo username derivation failed repo_key={_repo_key_obj} "
+                    f"provider={p} stage=token_login error={_uerr}")
+        return {
+            "provider": p,
+            "username": _uname,
+            "username_source": _usrc,
+            "password": token,
+            "clone_url": _cp["clone_url"],
+            "expires_in": _CREDENTIAL_TTL,
+            "has_bot_token": _has_bot,
+            # Issue #3589：bot 凭据健康状态（ok / invalid / unknown）——死 token 不再静默 200
+            "bot_token_status": _bt_status,
+            # Issue #5980：受控判据仓通道回执（用户 PAT，供 CLI 区分档位与审计）
+            "criteria_repo": _tok_source == "criteria_user",
+        }
+
+    return git_credential_cache.resolve_credential(
+        _cache_key, _resolve, refresh=refresh, provider=p, repo_key=_rk_c,
+        auth_type=user.get("auth_type", ""), agent_type=user.get("agent_type", ""))
 
 
 @router.get("/{owner}/{repo}/workspace", operation_id="repos_workspace", summary="Repository workspace path (local git via CLI)", description="Returns the grape-managed local workspace path for the repository (CLI local git on the server). Session-only. Issue #6158: optional task_id returns the task-isolated workspace + commit binding readback (workspace_id/task_sha/head_ref/base_ref).")
