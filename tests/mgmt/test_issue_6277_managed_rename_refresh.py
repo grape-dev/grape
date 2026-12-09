@@ -44,10 +44,12 @@ def managed_old_repo():
             "VALUES (?,?,?,?,1,1)",
             (UID, OLD_KEY, "old-owner", "old-name"))
         db.commit()
+    repos_mod._wait_managed_meta_refresh(5)
     repos_mod._managed_meta_refreshed_at.clear()
     try:
         yield
     finally:
+        repos_mod._wait_managed_meta_refresh(5)
         with db_lock:
             db.execute("DELETE FROM managed_repos WHERE repo_key=?", (OLD_KEY,))
             db.execute("DELETE FROM user_repos WHERE user_id=?", (UID,))
@@ -63,7 +65,12 @@ def _list_for_user():
 def test_rename_refreshes_managed_list_and_record(managed_old_repo):
     with patch("src.domains.runtime.public.VcsApiClient", _FakeClient), \
          patch.object(repos_mod, "_probe_repo_token", return_value="TOK"):
+        first = _list_for_user()
+        # 请求路径只读缓存：本次响应仍为旧名，上游刷新在后台进行。
+        assert next(r for r in first["repos"] if r["repo_key"] == OLD_KEY)["full_name"] == OLD_FULL
+        assert repos_mod._wait_managed_meta_refresh(5), "后台刷新未在超时内结束"
         data = _list_for_user()
+        assert repos_mod._wait_managed_meta_refresh(5), "后台刷新未在超时内结束"
 
     row = next(r for r in data["repos"] if r["repo_key"] == OLD_KEY)
     assert row["full_name"] == NEW_FULL
@@ -83,7 +90,10 @@ def test_refresh_failure_keeps_cached_name(managed_old_repo):
 
     with patch("src.domains.runtime.public.VcsApiClient", _ErrorClient), \
          patch.object(repos_mod, "_probe_repo_token", return_value="TOK"):
+        _list_for_user()
+        assert repos_mod._wait_managed_meta_refresh(5), "后台刷新未在超时内结束"
         data = _list_for_user()
+        assert repos_mod._wait_managed_meta_refresh(5), "后台刷新未在超时内结束"
 
     row = next(r for r in data["repos"] if r["repo_key"] == OLD_KEY)
     assert row["full_name"] == OLD_FULL

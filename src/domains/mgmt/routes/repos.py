@@ -50,6 +50,14 @@ _MANAGED_META_CACHE_MAX = 4096
 _MANAGED_META_FETCH_TIMEOUT_S = 5
 _managed_meta_refreshed_at: dict[str, float] = {}
 _managed_meta_lock = threading.Lock()
+# 后台刷新的进程内单飞状态：请求只入队，由常驻单线程执行器落地，避免读路径
+# 同步访问上游，也避免每次请求新建线程。已有刷新在队/在飞时后续请求直接跳过，
+# 待其结束后由下一次列表请求重新触发。
+_managed_meta_refresh_guard = threading.Lock()
+_managed_meta_refresh_inflight = False
+_managed_meta_refresh_done = threading.Event()
+_managed_meta_refresh_done.set()
+_managed_meta_refresh_executor: "concurrent.futures.ThreadPoolExecutor | None" = None
 
 # 单轮多平台回源的整轮截止时间（秒）：超时平台按失败处理，避免单个 provider 挂起
 # 长期占用 singleflight key、拖住首次同步请求。
@@ -3816,17 +3824,17 @@ def _mark_managed_meta_refreshed(repo_key: str, now: float) -> None:
 
 
 def _refresh_managed_repo_metadata(user: dict, repos: list[dict]) -> None:
-    """进入托管列表页时按仓库最新元数据兜底刷新（Issue #6277）。
+    """后台按仓库最新元数据兜底刷新（Issue #6277），不运行在读路径上。
 
-    GitCode 侧仓库改名后本地托管登记仍留旧名；读路径按仓库当前名向 GitCode 拉取
+    GitCode 侧仓库改名后本地托管登记仍留旧名；后台按仓库当前名向 GitCode 拉取
     最新 name/full_name，命中改名时回写本地记录的展示字段。只更新 name/full_name，
     不改 repo_key 主键与 webhook/凭据，避免列表查询触发跨域迁移。
 
-    失败一律回退本地缓存旧值（fail-open）：单个仓库查询/回写失败不阻断列表。
+    失败一律回退本地缓存旧值（fail-open）：单个仓库查询/回写失败不影响列表。
     """
     if not repos:
         return
-    from src.kernel.repo_key import parse_repo_key, from_repo_key
+    from src.kernel.repo_key import parse_repo_key
     from src.domains.runtime.public import VcsApiClient, list_vcs_platforms
 
     username = str(user.get("username") or "")
@@ -3859,6 +3867,8 @@ def _refresh_managed_repo_metadata(user: dict, repos: list[dict]) -> None:
             token_cache[provider] = _probe_repo_token(username, user_id, provider)
         token = token_cache[provider]
         if not token:
+            # 无 token 时同样写入刷新时间：否则该仓每次列表请求都重复探测 token。
+            _mark_managed_meta_refreshed(repo_key, now)
             continue
         try:
             info = VcsApiClient(provider, token, owner, repo_name).get_repo_info(
@@ -3884,7 +3894,8 @@ def _refresh_managed_repo_metadata(user: dict, repos: list[dict]) -> None:
             _mark_managed_meta_refreshed(repo_key, now)
             continue
 
-        current_full = from_repo_key(repo_key)
+        # 基准取存储行值：repo_key 不随改名更新，以它为基准会让短路条件恒不成立。
+        current_full = str(r.get("full_name") or "").strip()
         stored_name = str(r.get("repo_name") or "")
         if new_full == current_full and new_name == stored_name:
             _mark_managed_meta_refreshed(repo_key, now)
@@ -3904,6 +3915,57 @@ def _refresh_managed_repo_metadata(user: dict, repos: list[dict]) -> None:
         _mark_managed_meta_refreshed(repo_key, now)
 
 
+def _run_managed_repo_metadata_refresh(user: dict, repos: list[dict]) -> None:
+    """后台执行一次元数据刷新；任何异常吞掉并记日志，不影响列表响应。"""
+    global _managed_meta_refresh_inflight
+    try:
+        _refresh_managed_repo_metadata(user, repos)
+    except Exception as e:
+        log.warning(f"managed metadata refresh: background task failed: {e}")
+    finally:
+        with _managed_meta_refresh_guard:
+            _managed_meta_refresh_inflight = False
+            _managed_meta_refresh_done.set()
+
+
+def _wait_managed_meta_refresh(timeout: float = 0) -> bool:
+    """等待本轮后台刷新结束；当前无在飞刷新视为已结束。"""
+    with _managed_meta_refresh_guard:
+        event = _managed_meta_refresh_done
+        if not _managed_meta_refresh_inflight:
+            return True
+    return event.wait(timeout)
+
+
+def _schedule_managed_repo_metadata_refresh(user: dict, repos: list[dict]) -> None:
+    """列表请求只登记后台刷新后立即返回，不在读路径上访问上游。
+
+    进程内单飞：已有刷新在队/在飞时直接跳过，常驻执行器的线程只在首次登记时创建。
+    """
+    global _managed_meta_refresh_inflight, _managed_meta_refresh_executor
+    if not repos:
+        return
+    with _managed_meta_refresh_guard:
+        if _managed_meta_refresh_inflight:
+            return
+        _managed_meta_refresh_inflight = True
+        _managed_meta_refresh_done.clear()
+        if _managed_meta_refresh_executor is None:
+            _managed_meta_refresh_executor = concurrent.futures.ThreadPoolExecutor(
+                max_workers=1, thread_name_prefix="managed-repo-meta-refresh")
+        executor = _managed_meta_refresh_executor
+    try:
+        # 快照与请求响应解耦：后台回写不会改动本次响应正在读取的行。
+        executor.submit(_run_managed_repo_metadata_refresh, user, [dict(r) for r in repos])
+    except Exception as e:
+        log.warning(f"managed metadata refresh: schedule failed: {e}")
+        with _managed_meta_refresh_guard:
+            _managed_meta_refresh_inflight = False
+            _managed_meta_refresh_done.set()
+            if _managed_meta_refresh_executor is executor:
+                _managed_meta_refresh_executor = None
+
+
 @router.get("/managed", operation_id="repos_managed", summary="List managed repositories", description="Lists repositories hosted by the platform for the current user. Issue #4962: ?q=<substring> filters rows by project name or repo key (name / full_name / <provider>:<owner>/<repo>, case-insensitive, trimmed), every row carries is_favorite/favorite_at, and favorited rows always sort first (most recently favorited first).")
 def list_managed_repos(user: dict = Depends(require_org_member), q: str = ""):
     org_id = user.get("org_id", "")
@@ -3917,9 +3979,9 @@ def list_managed_repos(user: dict = Depends(require_org_member), q: str = ""):
         except Exception:
             _personal_org = False
     repos = user_db.get_managed_repos(user["id"], org_id=org_id, personal_org=_personal_org)
-    # Issue #6277：进入托管列表页时按仓库最新元数据兜底刷新 name/full_name，
-    # 修复 GitCode 侧仓库改名后列表仍展示旧仓库名（TTL 控制刷新频率）。
-    _refresh_managed_repo_metadata(user, repos)
+    # Issue #6277：进入托管列表页时按仓库最新元数据兜底刷新 name/full_name。
+    # 刷新已移出请求路径：这里只登记后台任务并立即返回，列表仍读本地缓存。
+    _schedule_managed_repo_metadata_refresh(user, repos)
     # Issue #4241：webhook 三态（ok/stale/absent/unknown）。权威地址取一次，
     # 逐行只做前缀比对（零远程调用，列表接口不做 VCS 查询）。
     _wh_authority = user_db.get_webhook_url()
