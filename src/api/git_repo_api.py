@@ -102,6 +102,26 @@ def _takeover_mutation_allowed(method: str, path: str, user: dict | None = None)
     return False
 
 
+# Issue #6424：会话 token（tk_/tko_）的标签/里程碑写不在放行表内，会在治理门这里被拒。
+# 该拒绝必须可操作——补齐缺失权限与用户级凭据升级方式，调用方无需再从裸 403 里猜。
+_WRITE_PERMISSION_BY_PATH = (
+    ("POST", re.compile(r"/labels$"), CAP_LABELS_WRITE),
+    ("POST", re.compile(r"/milestones$"), CAP_MILESTONES_WRITE),
+    ("PATCH", re.compile(r"/milestones/[^/]+$"), CAP_MILESTONES_WRITE),
+    ("PUT", re.compile(r"/milestones/[^/]+$"), CAP_MILESTONES_WRITE),
+)
+
+
+def _denied_write_permission(method: str, path: str) -> str:
+    """治理门拒绝时该写动作对应的缺失权限（空串 = 非标签/里程碑写）。"""
+    _m = str(method or "").upper()
+    _p = str(path or "")
+    for _method, _pat, _cap in _WRITE_PERMISSION_BY_PATH:
+        if _m == _method and _pat.search(_p):
+            return _cap
+    return ""
+
+
 def _audit_takeover_write(request: Request, user: dict, result: str) -> None:
     """P0-2 审计：tko_ 的每个 mutating 尝试（放行/拒绝）都留痕，不含 token。"""
     try:
@@ -183,6 +203,14 @@ def _deny_takeover_mutations(request: Request,
                       "改由维护者用用户级凭据执行。"),
         "message": _deny_msg,
     }
+    # Issue #6424：标签/里程碑写额外给出缺失权限位与升级路径，供调用方编程判别并换凭据。
+    _denied_cap = _denied_write_permission(request.method, request.url.path)
+    if _denied_cap:
+        _deny_detail.update({
+            "required_permission": _denied_cap,
+            "upgrade_path": _WRITE_UPGRADE_PATH,
+            "auth_type": auth_type_of(user),
+        })
     # Issue #6006：治理拒绝属「作用域/能力位」层，非上游鉴权——显式声明失败层。
     _deny_detail.update(auth_failure_fields(
         403, _deny_msg, layer=CredentialFailureLayer.REPO_SCOPE.value))
@@ -1954,6 +1982,23 @@ _LABELS_WRITE_ACTION_HINT = (
     "labels 写（创建标签 / 给 Issue 打标签）需要仓库维护者级权限：请仓库维护者在仓库设置中"
     "创建并授权标签后重试；当前身份一次失败即应转人工，重试或更换 token 均无效"
 )
+_MILESTONE_WRITE_ACTION_HINT = (
+    "里程碑写（创建 / 更新里程碑）需要仓库维护者级权限：请仓库维护者在仓库设置中"
+    "授予后重试；当前身份一次失败即应转人工，重试或更换 token 均无效"
+)
+
+# Issue #6424：labels / milestones 写 403 的结构化升级指引。会话 token（tk_）以服务端
+# 机器人凭据访问上游，机器人没有仓库维护者的标签/里程碑写权限；只有用户级凭据以「人」
+# 的身份访问时才能落这类写。仅设置 GRAPE_API_TOKEN 而 CLI 仍是 WORKER/ALL 模式不会生效
+# ——会话 token 优先，同一个 403 会反复撞（见 auth_caps.USER_SCOPE_MESSAGE 同源结论）。
+_WRITE_UPGRADE_PATH = (
+    "改用用户级凭据：设置 GRAPE_CLI_MODE=USER 且配置 GRAPE_API_TOKEN（用户级 grape_ API Key，"
+    "凭据本人需具备仓库维护者权限），或使用 Web 登录 JWT；会话 token (tk_) 走服务端机器人凭据，"
+    "机器人无该写权限。"
+)
+# 凭据失效类 403 的正确处置是刷新/重新授权，不是换凭据级别，故不附升级指引。
+_WRITE_TOKEN_INVALID_HINTS = ("token expired", "token is expired", "expired token",
+                              "invalid token", "token not exist", "token invalid")
 
 
 def _is_labels_write(method: str, url: str, body: Any) -> bool:
@@ -1986,6 +2031,42 @@ def _labels_write_403_error_code(message: str) -> str:
     if any(hint in text for hint in _LABELS_WRITE_PERMISSION_HINTS):
         return "REPO_WRITE_PERMISSION_REQUIRED"
     return "TOKEN_PERMISSION_INSUFFICIENT"
+
+
+_WRITE_403_UPGRADABLE_CODES = frozenset({
+    "TOKEN_PERMISSION_INSUFFICIENT",
+    "REPO_WRITE_PERMISSION_REQUIRED",
+    "CREDENTIAL_TYPE_UNSUPPORTED",
+})
+
+
+def _structured_write_403(exc: HTTPException, capability: str, auth_type: str,
+                          action_hint: str) -> HTTPException:
+    """Issue #6424：labels / milestones 写 403 → 结构化、可操作的 403。
+
+    只在写端点把上游 403 补齐 `required_permission` / `upgrade_path` / `auth_type`，
+    保留原 `code` / `message` / `error_code`。凭据失效类 403（token expired 等）与
+    账号安全策略 403 归因不同，原样返回、不附凭据升级指引。
+    """
+    if exc.status_code != 403 or not isinstance(exc.detail, dict):
+        return exc
+    detail = dict(exc.detail)
+    message = str(detail.get("message") or "")
+    text = message.lower()
+    if any(hint in text for hint in _WRITE_TOKEN_INVALID_HINTS):
+        return exc
+    if detail.get("error_code", "TOKEN_PERMISSION_INSUFFICIENT") in _WRITE_403_UPGRADABLE_CODES:
+        error_code = _labels_write_403_error_code(message)
+        detail["error_code"] = error_code
+        if error_code == "REPO_WRITE_PERMISSION_REQUIRED" and action_hint \
+                and action_hint not in message:
+            detail["message"] = f"{message}；{action_hint}"
+    if detail.get("error_code") not in _WRITE_403_UPGRADABLE_CODES:
+        return exc
+    detail["required_permission"] = capability
+    detail["upgrade_path"] = _WRITE_UPGRADE_PATH
+    detail["auth_type"] = auth_type or ""
+    return HTTPException(status_code=exc.status_code, detail=detail)
 
 
 def _vcs_req(provider: str, method: str, url: str, token: str, body: dict | None = None):
@@ -3031,8 +3112,11 @@ def create_label(owner: str, repo: str, body: LabelCreateBody, user: dict = Depe
     _color = (body.color or "").strip().lstrip("#")
     if _pflag(p, "LABEL_COLOR_PREFIX_HASH"):
         _color = f"#{_color}"
-    return _vcs_req(p, "POST", _vcs_url(owner, repo, "/labels", None, p), _repo_token(owner, repo, user, p),
-                    {"name": body.name, "color": _color})
+    try:
+        return _vcs_req(p, "POST", _vcs_url(owner, repo, "/labels", None, p), _repo_token(owner, repo, user, p),
+                        {"name": body.name, "color": _color})
+    except HTTPException as e:
+        raise _structured_write_403(e, CAP_LABELS_WRITE, auth_type_of(user), _LABELS_WRITE_ACTION_HINT)
 
 
 # ===================== Milestones ==============
@@ -3527,8 +3611,12 @@ def create_milestone(owner: str, repo: str, body: MilestoneCreateBody,
     payload = {k: v for k, v in
                {"title": body.title, "description": body.description,
                 "due_on": due_on}.items() if v != ""}
-    data = _vcs_req(p, "POST", _vcs_url(owner, repo, "/milestones", None, p),
-                    _repo_token(owner, repo, user, p), payload)
+    try:
+        data = _vcs_req(p, "POST", _vcs_url(owner, repo, "/milestones", None, p),
+                        _repo_token(owner, repo, user, p), payload)
+    except HTTPException as e:
+        raise _structured_write_403(e, CAP_MILESTONES_WRITE, auth_type_of(user),
+                                    _MILESTONE_WRITE_ACTION_HINT)
     # Issue #3281（含 #3283）：GitCode/Gitee 上游 POST 响应不回显 due_on（恒 null，
     # 落库实为成功）——返回前回读补真实 due_on，与 list/detail 口径一致。
     if (_pflag(p, "MILESTONE_DUE_ON_REQUIRED") and isinstance(data, dict)
