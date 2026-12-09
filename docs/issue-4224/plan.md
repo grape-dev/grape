@@ -8,8 +8,8 @@
 |------|------|
 | `src/api/jwt_utils.py:146/173` | `create_access_token` / `create_refresh_token` 支持 `role`，无作用域 claim |
 | `src/api/deps.py:211` | `require_admin` 只校验 `role=admin` + `token_version`，无改密判定 |
-| `src/admin/routes.py:73-135` | 登录/刷新直接签发全权 token；登录响应仅回显 `pwd_initial` |
-| `src/admin/routes.py:145-172` | 改密已具备 `update_admin_password` + `increment_admin_token_version` + `meta=0` + 删 cookie |
+| `src/domains/mgmt/admin/routes.py:73-135` | 登录/刷新直接签发全权 token；登录响应仅回显 `pwd_initial` |
+| `src/domains/mgmt/admin/routes.py:145-172` | 改密已具备 `update_admin_password` + `increment_admin_token_version` + `meta=0` + 删 cookie |
 | `src/api/db_setup.py:2622` | 种子 admin（`GRAPE_ADMIN_PASSWORD` > `admin123`），仅 WARNING |
 | `src/api/main.py:26 _startup_security_check` | 生产 fail-closed 门禁（errors → SystemExit），被 A 进程复用 |
 
@@ -60,10 +60,10 @@ def require_admin(request: Request = None, authorization: str = Header(None)) ->
 
 ### 2.5 前端
 
-- `admin.js::api()` 统一拦截 `403 PASSWORD_CHANGE_REQUIRED`（含 refresh-retry 路径）：
+- `AdminView.vue::jsonFetch` 统一拦截 `403 PASSWORD_CHANGE_REQUIRED`（含 refresh-retry 路径）：
   打开不可跳过的改密弹窗，不再弹错误 toast。
 - 登录返回 `pwd_initial=true` → 直接打开强制改密弹窗（隐藏「跳过」）；关闭按钮在强制态无效。
-- `locales/{zh,en}/admin.json` 增加 `error.PASSWORD_CHANGE_REQUIRED` 与 `pwd_modal.desc_forced`。
+- `locales/{zh,en}/admin.json` 增加受限态弹窗文案 `pwd_modal.desc_forced`；`PASSWORD_CHANGE_REQUIRED` 由前端按 `error_code` 识别，不新增词条。
 
 ## 3. 风险与对策
 

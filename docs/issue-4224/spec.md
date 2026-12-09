@@ -22,7 +22,7 @@
 ### In Scope
 - `src/api/jwt_utils.py`：token 增加 `scope` claim（缺省 = 全权，向后兼容）。
 - `src/api/deps.py::require_admin`：受限作用域集中判定 + 豁免名单 + 统一 403 错误码。
-- `src/admin/routes.py`：登录/刷新按改密状态签发作用域；刷新必须延续受限态。
+- `src/domains/mgmt/admin/routes.py`：登录/刷新按改密状态签发作用域；刷新必须延续受限态。
 - `src/api/db_setup.py` + `src/api/main.py`：生产默认口令启动门禁（显式开关可放行）。
 - `src/api/static/admin.html` / `admin.js` / `locales/{zh,en}/admin.json`：受限态强制改密弹窗。
 - 新增测试：受限/全权/改密/刷新延续/生产门禁。

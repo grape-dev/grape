@@ -2043,6 +2043,24 @@ def check_default_admin_password_policy() -> str:
     )
 
 
+def append_default_admin_password_error(errors: list[str]) -> None:
+    """启动安全门禁第 7 项的唯一实现：默认口令仍在生效时把拒绝启动文案追加进 errors。
+
+    两个 mgmt 入口（单进程 `src/api/main.py`、四进程/容器 `src/api/grape_server.py`）
+    共用本函数，避免同一段 try/append/except 各写一份、日后异常策略调整时分叉。
+    检测异常按「未生效」处理（不阻断启动），但必须 CRITICAL 留痕（M1）。
+    """
+    try:
+        msg = check_default_admin_password_policy()
+    except Exception as exc:  # noqa: BLE001 - 检测失败不阻断启动，但必须留痕
+        log.critical(
+            "[SECURITY] default admin password gate probe failed (fail-open, M1); "
+            f"startup gate treated as not-in-use: {exc}")
+        return
+    if msg:
+        errors.append(msg)
+
+
 def _seed_admin_accounts():
     """首次部署种子 admin 账号（admin/admin123）+ meta 标记。
 
