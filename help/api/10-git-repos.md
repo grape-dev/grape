@@ -457,7 +457,7 @@ approval_reviewers_required_passed`；仅当
 > scope（x-token-scope）：**session_only**（仅 `tk_` 会话 token；API Key / JWT → 403）
 > CLI：`grape git-repo pulls update --owner {owner} --repo {repo} --number {number} --json '{...}'`（operation_id=`gitrepo_pulls_update`）。
 
-**入参 Body（JSON）**：`title` / `body` / `labels`（按需更新字段）。
+**入参 Body（JSON）**：`title` / `body`（会话 token 可写）；`labels` / `state` / `allow_cross_issue`（用户级字段，会话 token → 403）。
 
 > **发布前一致性断言（Issue #2225）**：标题首个 `#N` / 正文主语 `Issue #N` 与当前会话任务
 > Issue 不一致 → **409**（`ISSUE_ASSERT_MISMATCH`），不产生线上写入。该断言无放行参数；确需更新其他 Issue/PR 时，请在目标 Issue 自己的会话（或用户 JWT / API Key 身份）下发起。
@@ -647,7 +647,7 @@ GitLab `/merge_requests/{iid}/changes` 的 `changes[]` 均在服务端收敛/解
 | GET/pulls | `grape git-repo pulls --owner Jason7602 --repo hello` |
 | POST/pulls | `grape git-repo pulls create --owner Jason7602 --repo hello --json '{"title":"feat: #7","head":"feat/7","base":"main","related_issue_nums":[7],"auto_close_issues":true}' --json-out` |
 | GET/pulls/{number} | `grape git-repo pulls get --owner Jason7602 --repo hello --number 7` |
-| PATCH/pulls/{number} | `grape git-repo pulls update --owner Jason7602 --repo hello --number 7 --json '{"title":"feat: #7 (v2)","labels":"lgtm"}'` |
+| PATCH/pulls/{number} | `grape git-repo pulls update --owner Jason7602 --repo hello --number 7 --json '{"title":"feat: #7 (v2)"}'` |
 | PUT/pulls/{number}/merge | `grape git-repo pulls merge --owner Jason7602 --repo hello --number 7` |
 | GET/POST pulls comments | `grape git-repo pulls comments list --owner Jason7602 --repo hello --number 7` / `... comments create ... --json '{"body":"LGTM","path":"a.py","line":5}'` |
 | GET/pulls/{number}/files | `grape git-repo pulls files --owner Jason7602 --repo hello --number 7` |

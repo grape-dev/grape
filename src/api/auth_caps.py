@@ -66,6 +66,11 @@ REPO_MERGE: Final[str] = "repo:merge"
 USER_MANAGE: Final[str] = "user:manage"
 REPO_CRITERIA_WRITE: Final[str] = "repo:criteria_write"   # 受控判据仓换券（Issue #5980）
 
+#: 会话 token 越出其动作级 scope 时的稳定错误码（Issue #6383）。
+#: 受限写通道（如 `pulls update` 的字段面）与路由级动作白名单共用同一个值，
+#: 调用方据此判定「该动作需要用户级凭据」并走降级路径，不必按端点拼码。
+SESSION_TOKEN_SCOPE_DENIED: Final[str] = "session_token_scope_denied"
+
 _DENY: Final[dict[str, bool]] = {
     REPO_SESSION: False,
     AGENT_SELF: False,

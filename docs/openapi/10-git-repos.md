@@ -530,7 +530,7 @@ provider 透传（GitHub/GitCode 字段一致，Issue #632 对齐 #577）。
 
 ### PATCH /api/git-repo/{owner}/{repo}/pulls/{number}
 
-**入参 Body（JSON）**：`title` / `body` / `labels`（按需更新字段）。
+**入参 Body（JSON）**：`title` / `body`（会话 token 可写）；`labels` / `state` / `allow_cross_issue`（用户级字段，会话 token → 403）。
 
 **返回（200）**：更新后的 PR 对象。
 

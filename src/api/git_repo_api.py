@@ -25,7 +25,8 @@ from src.api.deps import get_current_user_or_api_key
 from src.api.auth_caps import (ISSUE_CLOSE, ISSUE_COMMENT, ISSUE_WRITE, PR_COMMENT, PR_CREATE,
                                 PR_UPDATE,
                                 REPO_MERGE, REPO_READ, auth_type_of,
-                                SESSION_TOKEN, TAKEOVER, USER_SCOPE, has_capability,
+                                SESSION_TOKEN, SESSION_TOKEN_SCOPE_DENIED, TAKEOVER,
+                                USER_SCOPE, has_capability,
                                 has_scope, is_worker_session)
 from src.api.session_repo_scope import (
     CAP_ARTIFACTS_CLEAN,
@@ -67,7 +68,7 @@ _TAKEOVER_ALLOWED_MUTATIONS = (
     # 干活动作：建 PR / 评论。动作级 scope 决定 agent 是否有这一步。
     ("POST", re.compile(r"/pulls$"), PR_CREATE),
     # Issue #6025：PR 元数据受限更新。动作级 scope 只登记「该端点可写」，端点内
-    # 再按字段白名单（body/title/labels）收口，含 state 等敏感字段仍 403 结构化拒绝。
+    # 再按字段白名单（body/title）收口，含 state 等敏感字段仍 403 结构化拒绝。
     ("PATCH", re.compile(r"/pulls/[^/]+$"), PR_UPDATE),
     ("POST", re.compile(r"/pulls/[^/]+/comments$"), PR_COMMENT),
     ("PATCH", re.compile(r"/pulls/[^/]+/comments/[^/]+$"), PR_COMMENT),
@@ -128,7 +129,7 @@ def _deny_takeover_mutations(request: Request,
     架构评审：权限规则挂在能力位，不按 token 类型散判。
     - USER_SCOPE（人）：放行，由各端点自己做用户级凭据校验；
     - tk_ / tko_ / 未知类型：只允许建 PR + 评论 + 建 Issue + 关单 + 改本任务 Issue 元数据，
-      merge/patch state/delete/clean 一律拒绝；tk_ 额外可改 PR 元数据（body/title/labels），
+      merge/patch state/delete/clean 一律拒绝；tk_ 额外可改 PR 元数据（body/title），
       state 仍由端点内字段白名单拒绝（Issue #6025）；
     - 未知类型因没有 USER_SCOPE 自动 fail-closed，不需要新增 if。
     """
@@ -168,16 +169,18 @@ def _deny_takeover_mutations(request: Request,
     log.warning(
         "agent_governance_denied method=%s path=%s session_key=%s",
         request.method, request.url.path, user.get("session_key") or "")
-    _deny_msg = ("会话 token 只能建 PR/评论/Issue、关本任务 Issue、改本任务/PR 元数据（不含 state）；"
+    _deny_msg = ("会话 token 只能建 PR/评论/Issue、关本任务 Issue、改本任务 Issue 元数据、"
+                 "改本任务 PR 的 title/body；"
                  "merge、patch state、删评论、清 artifacts、建仓库标签需用户级凭据")
     _deny_detail = {
         "code": 403,
         "error_code": "takeover_governance_denied",
         # Issue #6025：403 不只给裸报错，带「所需凭据级别 + 可执行下一步」，便于 agent 收敛。
-        "reason": "session_token_scope_limited",
+        "reason": SESSION_TOKEN_SCOPE_DENIED,
         "required_credential": "user_level",
-        "next_step": ("改 PR body/title/labels 请用 `grape git-repo pulls update`（会话 token 已支持）；"
-                      "关闭/重开 PR、合入、删评论、清 artifacts、建仓库标签改由维护者用用户级凭据执行。"),
+        "next_step": ("改 PR body/title 请用 `grape git-repo pulls update`（会话 token 已支持，"
+                      "限本任务 PR）；关闭/重开 PR、合入、删评论、清 artifacts、建仓库标签"
+                      "改由维护者用用户级凭据执行。"),
         "message": _deny_msg,
     }
     # Issue #6006：治理拒绝属「作用域/能力位」层，非上游鉴权——显式声明失败层。
@@ -242,6 +245,21 @@ def _write_idempotency_contract() -> dict:
             },
         },
     }
+
+
+def _pulls_update_openapi_extra() -> dict:
+    """`pulls update` 契约：幂等键 + 会话 token 字段面（Issue #6383）。
+
+    字段面扩展与 description 一样取自 `_AGENT_PR_UPDATABLE_FIELDS` /
+    `_AGENT_PR_USER_ONLY_FIELDS`，与端点裁决同源——契约是 help 的事实源，
+    另写一份字面量就会重新分叉。
+    """
+    _extra = _write_idempotency_contract()
+    _extra["x-session-token-write-fields"] = sorted(_AGENT_PR_UPDATABLE_FIELDS)
+    _extra["x-session-token-user-only-fields"] = sorted(_AGENT_PR_USER_ONLY_FIELDS)
+    return _extra
+
+
 # 完整 sha（40-hex，git object id）：tree 接口直连免存在性预校验（Issue #734）
 import re as _re
 
@@ -1173,45 +1191,118 @@ def _agent_issue_state_denied(number) -> HTTPException:
                     f"重开请维护者用用户级凭据操作。")
 
 
+# 会话 token 在 `pulls update` 通道的字段面（Issue #6383）：可写面与用户级字段面各成一份
+# 集合，端点裁决、契约 description 与 `x-session-token-write-fields` 扩展都从这里派生——
+# help 由契约渲染，契约若另写一份字面量，就会再次出现「文档允许、运行 403」。
+_AGENT_PR_UPDATABLE_FIELDS: Final[frozenset] = frozenset({"title", "body"})
+_AGENT_PR_USER_ONLY_FIELDS: Final[frozenset] = frozenset({"labels", "state", "allow_cross_issue"})
+
+
+def _agent_pull_update_scope_note() -> str:
+    """`pulls update` 的会话 token 口径说明（进入契约 description，CLI help 直接渲染）。"""
+    _writable = "/".join(sorted(_AGENT_PR_UPDATABLE_FIELDS))
+    _user_only = "/".join(sorted(_AGENT_PR_USER_ONLY_FIELDS))
+    return (f"Session tokens (tk_) may update {_writable} on the pull request of their own "
+            f"task only; {_user_only} are user-level and are rejected with "
+            f"`{SESSION_TOKEN_SCOPE_DENIED}`.")
+
+
 def _agent_pull_state_denied(number) -> HTTPException:
-    """Issue #6025：会话 token 改 PR 只放行 body/title/labels，state 属敏感字段仍拒绝。"""
+    """Issue #6025：会话 token 改 PR 只放行可写面字段，state 属敏感字段仍拒绝。"""
+    _writable = "/".join(sorted(_AGENT_PR_UPDATABLE_FIELDS))
     return _agent_write_error(
-        "session_token_scope_limited",
-        f"会话 token 不能通过 PATCH 改 PR #{number} 的 state：受限通道只允许 body/title/labels。",
-        reason="session_token_scope_limited",
+        SESSION_TOKEN_SCOPE_DENIED,
+        f"会话 token 不能通过 PATCH 改 PR #{number} 的 state：受限通道只允许 {_writable}。",
+        reason=SESSION_TOKEN_SCOPE_DENIED,
         required_credential="user_level",
-        next_step=(f"仅需改 PR #{number} 的 body/title/labels 时去掉 state 字段重试；"
+        next_step=(f"仅需改 PR #{number} 的 {_writable} 时去掉 state 字段重试；"
                    "关闭/重开 PR 请由维护者用用户级凭据"
                    "（GRAPE_CLI_MODE=USER + GRAPE_API_TOKEN）执行。"))
 
 
-# Issue #6025：会话 token 在 pulls update 通道的显式字段白名单。原实现只有「只拒
-# state」的黑名单，常量未被任何 handler 引用（名实不符）——PRUpdateBody 之后新增
-# 字段会静默随通道放开。现由 update_pull 用 _agent_pull_denied_fields 对实际下发
-# 的字段做一次裁决：白名单外一律结构化 403，不再依赖「模型里没有这个字段」。
-_AGENT_PR_UPDATABLE_FIELDS: Final[frozenset] = frozenset({"title", "body", "labels"})
-# 控制位：不放行任何上游可写字段，只是本通道的开关，故不在字段白名单内但可携带。
-_AGENT_PR_CONTROL_FIELDS: Final[frozenset] = frozenset({"allow_cross_issue"})
+def _agent_pull_cross_issue_denied(number) -> HTTPException:
+    """Issue #6383：`allow_cross_issue` 是同仓跨单的显式旁路，会话通道不得携带。"""
+    return _agent_write_error(
+        SESSION_TOKEN_SCOPE_DENIED,
+        f"会话 token 不能携带 allow_cross_issue 改 PR #{number}：该字段是跨单写入的显式旁路，"
+        f"只对用户级凭据开放；会话通道只能改本任务 PR 的 "
+        f"{'/'.join(sorted(_AGENT_PR_UPDATABLE_FIELDS))}。",
+        reason=SESSION_TOKEN_SCOPE_DENIED,
+        required_credential="user_level",
+        next_step=(f"去掉 allow_cross_issue 后重试——本任务 PR 的 "
+                   f"{'/'.join(sorted(_AGENT_PR_UPDATABLE_FIELDS))} 可直接更新；"
+                   "确需跨单写入请由维护者用用户级凭据"
+                   "（GRAPE_CLI_MODE=USER + GRAPE_API_TOKEN）执行。"))
+
+
+def _agent_pull_foreign_denied(number: int, task_issue: int) -> HTTPException:
+    """Issue #6383：PR 不属本任务时拒绝——会话 token 的写面止于本任务 PR。"""
+    return _agent_write_error(
+        SESSION_TOKEN_SCOPE_DENIED,
+        f"PR #{number} 不属于本任务（Issue #{task_issue}）：会话 token 只能更新本任务 PR 的 "
+        f"{'/'.join(sorted(_AGENT_PR_UPDATABLE_FIELDS))}。",
+        reason=SESSION_TOKEN_SCOPE_DENIED,
+        required_credential="user_level",
+        next_step=(f"确认 PR #{number} 是否本任务产出（关联 Issue #{task_issue}、由本会话创建，"
+                   f"或 head 分支为 feat/issue-{task_issue}）；更改其他 PR 请由维护者用用户级凭据"
+                   "（GRAPE_CLI_MODE=USER + GRAPE_API_TOKEN）执行。"))
 
 
 def _agent_pull_update_denied(number: int, fields: "list[str]") -> HTTPException:
     """Issue #6025：字段超出会话 token 可写面时显式 403（不静默丢弃）。"""
     _names = "/".join(fields)
+    _writable = "/".join(sorted(_AGENT_PR_UPDATABLE_FIELDS))
     return _agent_write_error(
-        "session_token_scope_limited",
-        f"会话 token 不能通过 PATCH 改 PR #{number} 的 {_names}：受限通道只允许 body/title/labels。",
-        reason="session_token_scope_limited",
+        SESSION_TOKEN_SCOPE_DENIED,
+        f"会话 token 不能通过 PATCH 改 PR #{number} 的 {_names}：受限通道只允许 {_writable}。",
+        reason=SESSION_TOKEN_SCOPE_DENIED,
         required_credential="user_level",
-        next_step=(f"仅需改 PR #{number} 的 body/title/labels 时去掉 {_names} 字段重试；"
+        next_step=(f"仅需改 PR #{number} 的 {_writable} 时去掉 {_names} 字段重试；"
                    f"其余字段请由维护者用用户级凭据"
                    f"（GRAPE_CLI_MODE=USER + GRAPE_API_TOKEN）执行。"))
 
 
 def _agent_pull_denied_fields(body) -> "list[str]":
-    """本次请求里超出会话 token 可写面的字段名（state 走专用 403 分支）。"""
+    """本次请求里超出会话 token 可写面的字段名。
+
+    用户级字段（labels / state / allow_cross_issue）不在此处报告：它们各走专用 403 分支，
+    报告原因比「不在白名单」更能指向降级路径。
+    """
     _fields = set(body.model_dump(exclude_defaults=True))
-    _allowed = _AGENT_PR_UPDATABLE_FIELDS | _AGENT_PR_CONTROL_FIELDS | {"state"}
+    _allowed = _AGENT_PR_UPDATABLE_FIELDS | _AGENT_PR_USER_ONLY_FIELDS
     return sorted(_fields - _allowed)
+
+
+def _agent_pull_foreign_denial(user: dict, provider: str, owner: str, repo: str,
+                               number: int, pr_detail: dict | None) -> HTTPException | None:
+    """PR 归属判定（Issue #6383）：返回 None = 本任务 PR，否则返回 403。
+
+    归属信号任一成立即放行：
+    - PR 关联 Issue 含本任务 Issue（`pulls create` 的显式关联）；
+    - 台账 `origin_task` 就是本会话（本任务创建的 PR，建并入账）；
+    - head 分支是任务分支 `feat/issue-{n}`（平台未写关联/入账失败时的兜底信号）。
+
+    任务 Issue 不可确定（chat 等无 Issue 上下文的会话）或上游详情读不到时 fail-open——
+    与 #2225 一致性断言的既有语义一致：守卫缺上下文不阻断，上游不可用时写请求本身会失败。
+    """
+    from src.domains.runtime.vcs.release_guard import resolve_session_task_issue
+
+    _task = resolve_session_task_issue(user)
+    if not _task:
+        return None
+    if _task in _pr_explicit_issue_nums(pr_detail):
+        return None
+    _head = pr_detail.get("head") if isinstance(pr_detail, dict) else None
+    if str((_head or {}).get("ref") or "").strip() == f"feat/issue-{_task}":
+        return None
+    _origin = _pr_origin_task(provider, owner, repo, number)
+    if _origin and _origin == str((user or {}).get("session_key") or ""):
+        return None
+    if pr_detail is None:
+        log.warning(f"pulls update ownership unverifiable (upstream detail unavailable): "
+                    f"{owner}/{repo}#{number} task=#{_task}")
+        return None
+    return _agent_pull_foreign_denied(number, _task)
 
 
 def _agent_issue_body_append_only(current_body: str, new_body: str) -> None:
@@ -1231,6 +1322,19 @@ def _agent_self_merge_denied(number) -> HTTPException:
         f"PR #{number} 由当前任务创建，同一任务不得合并自己产出的 PR（禁止自审自合）。"
         f"合并应由链上的独立棒位（qa/sre）或维护者执行。",
         degradation="把合并动作交给独立棒位或维护者；本任务继续做实现/修复。")
+
+
+def _pr_explicit_issue_nums(pr_detail) -> list[int]:
+    """PR 显式关联的 Issue 号（只读 `issues`，不从正文回退）。
+
+    归属判定用它而非 `_pr_linked_issue_nums`：正文 `#N` 是弱信号，采信会把
+    「正文提及但无显式关联」的外部 PR 认作本任务，等于放开非本任务 PR 的写权限。
+    """
+    _linked = pr_detail.get("issues") if isinstance(pr_detail, dict) else None
+    if not isinstance(_linked, list):
+        return []
+    return [it["number"] for it in _linked
+            if isinstance(it, dict) and isinstance(it.get("number"), int) and it["number"] > 0]
 
 
 def _pr_linked_issue_nums(pr_detail) -> list[int]:
@@ -4839,7 +4943,12 @@ def refresh_pull(owner: str, repo: str, number: int, user: dict = Depends(get_cu
     return _detail
 
 
-@router.patch("/{owner}/{repo}/pulls/{number}", operation_id="gitrepo_pulls_update", summary="Update pull request", description="Updates a pull request (title/body/labels/state). `state` accepts open/closed and is forwarded to the provider PATCH body (empty = unchanged); providers without state semantics keep returning the unchanged pull request.", openapi_extra=_write_idempotency_contract())
+@router.patch("/{owner}/{repo}/pulls/{number}", operation_id="gitrepo_pulls_update", summary="Update pull request",
+              description=("Updates a pull request (title/body/labels/state). `state` accepts open/closed and "
+                           "is forwarded to the provider PATCH body (empty = unchanged); providers without "
+                           "state semantics keep returning the unchanged pull request. "
+                           + _agent_pull_update_scope_note()),
+              openapi_extra=_pulls_update_openapi_extra())
 def update_pull(owner: str, repo: str, number: int, body: PRUpdateBody,
                 user: dict = Depends(get_current_user_or_api_key), p: str = Depends(_provider)):
     # Issue #4439：PR body 不再追加 grape-auto-comment 标记——写入 body 与入参
@@ -4849,30 +4958,44 @@ def update_pull(owner: str, repo: str, number: int, body: PRUpdateBody,
     # 兼容见 outbound_ledger.strip_marker / content_hash_md5（保持不动）。
     _capability_guard(owner, repo, user, p, CAP_PULLS_WRITE)
     _body = body.body or ""
-    # Issue #6025：会话 token 走字段受限写通道——只允许白名单内字段
-    # （`_AGENT_PR_UPDATABLE_FIELDS` = body/title/labels）；state（PR 关闭/重开）仍属
-    # 敏感字段，命中即结构化 403（不静默丢弃）。非法 state 由下方 B3② 校验统一
-    # 返回本地 400（对 agent 而言 403 前置，该 400 分支对 agent 不可达，人机口径一致）。
+    # Issue #6025：会话 token 走字段受限写通道——只有 `_AGENT_PR_UPDATABLE_FIELDS`
+    # 内的字段下发上游。用户级字段各有专用 403（reason/required_credential/next_step）：
+    # labels（标签，Issue #6383 按 Spec v2 收回）、state（关闭/重开）、
+    # allow_cross_issue（跨单写入的显式旁路，Issue #6383）。
+    # 非法 state 由下方 B3② 校验统一返回本地 400（对 agent 而言 403 前置，该 400 分支
+    # 对 agent 不可达，人机口径一致）。
+    _is_agent = _is_agent_caller(user)
     _state = (body.state or "").strip().lower()
-    if _is_agent_caller(user):
+    if _is_agent:
         _denied_fields = _agent_pull_denied_fields(body)
         if _denied_fields:
             raise _agent_pull_update_denied(number, _denied_fields)
+        if body.allow_cross_issue:
+            raise _agent_pull_cross_issue_denied(number)
         if _state:
             raise _agent_pull_state_denied(number)
+        if "labels" in body.model_dump(exclude_defaults=True):
+            raise _agent_pull_update_denied(number, ["labels"])
     # Issue #6025 QA R1（受控执行）：agent 路径补「本链 PR 目标绑定」——与 merge_pull
     # 同款：先取 PR 详情，把 PR 关联 Issue 号（显式 issues 关联优先，无则回退 body 的
     # #N）传给一致性断言。非本链 PR（关联 Issue 不含当前任务 Issue 且无锚点命中）→
     # 409 中止，tk_ 不能再改本仓任意 PR 的 title/labels/body。
     _pr_detail = None
-    if _is_agent_caller(user):
+    if _is_agent:
         _pr_detail = _fetch_pull_detail(owner, repo, number, p,
                                         _repo_token(owner, repo, user, p))
     # Issue #2225：发布前一致性断言（PR 标题/正文主语与当前会话任务一致）。
+    # 会话通道不传 allow_cross_issue：该开关会让断言整体短路（#6383 起上面已 403）。
     _release_guard_reject(user, operation=f"pulls update #{number}", title=body.title or "",
                          body=_body, related_issue_nums=_pr_linked_issue_nums(_pr_detail),
-                          allow_cross_issue=body.allow_cross_issue,
+                          allow_cross_issue=False if _is_agent else body.allow_cross_issue,
                           owner=owner, repo=repo, provider=p)
+    # Issue #6383：归属判定——断言只拦「声明了他号」的 PR，未声明关联 Issue 且台账无
+    # 来源任务的 PR 仍会被上面放行，这里把会话写面收回到本任务 PR。
+    if _is_agent:
+        _foreign = _agent_pull_foreign_denial(user, p, owner, repo, number, _pr_detail)
+        if _foreign is not None:
+            raise _foreign
     # Issue #4439：写入 body == 入参 body，不再追加 grape-auto-comment 标记。
     # Issue #581：labels 双通道适配（GitHub→数组 / GitCode→逗号字符串透传）；空值过滤语义不变。
     # GitHub "Update a pull request" 端点不接受 labels 字段（真实调用 422），PR 标签
