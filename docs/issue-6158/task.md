@@ -1,6 +1,6 @@
 # Task 拆解 — Issue #6158
 
-- [x] T1 数据模型：`agent_task_commit_bindings` DDL + 注册迁移 202612080002 + 表归属。
+- [x] T1 数据模型：`grape_t_task_commit_bindings` DDL + 注册迁移 202612080002 + 表归属。
 - [x] T2 引擎：CAS 写入/读回/状态派生/从工作区解析写入 + `worktree_head_ref`。
 - [x] T3 API：`/api/tasks/commit-binding` POST/GET，main.py 挂载，OpenAPI 清单登记。
 - [x] T4 消费侧：tasks current 字段增补；runtime.public 跨域读口；repos workspace 按 task 过滤。

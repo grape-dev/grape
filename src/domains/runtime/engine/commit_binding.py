@@ -15,7 +15,7 @@ Worker/控制端完成认领并建好隔离工作区后，平台需要把「任�
 - ``record_commit_binding_from_workspace()``：认领/建树成功后从工作区实时解析
   HEAD sha 与分支并写入，Worker 与 direct 两个入口共用。
 
-数据归属 runtime（``agent_task_commit_bindings``），读写统一走
+数据归属 runtime（``grape_t_task_commit_bindings``），读写统一走
 ``db_registry`` 的 runtime 路由游标（单库/测试拓扑回落进程库），不直连他域库。
 """
 from __future__ import annotations
@@ -26,7 +26,7 @@ from datetime import datetime, timezone
 from src.kernel import db_registry
 from src.kernel.config import log
 
-TABLE = "agent_task_commit_bindings"
+TABLE = "grape_t_task_commit_bindings"
 
 #: CAS 冲突结构化错误码（API 409）。
 CONFLICT_CODE = "COMMIT_BINDING_CONFLICT"
@@ -203,7 +203,7 @@ def read_commit_binding(task_id: str) -> dict | None:
         with db_registry.cursor_for("runtime") as c:
             c.execute(
                 "SELECT task_id, repo_key, workspace_id, task_sha, head_ref, base_ref, "
-                "created_at, updated_at FROM agent_task_commit_bindings WHERE task_id=?",
+                "created_at, updated_at FROM grape_t_task_commit_bindings WHERE task_id=?",
                 (task_id,))
             row = c.fetchone()
             cols = [d[0] for d in (c.description or [])]
@@ -221,7 +221,7 @@ def _write_commit_binding_inner(
     """在单个事务内完成原子 CAS 写入；冲突抛 ``_ConflictSignal`` 由外层回滚后重读。"""
     with db_registry.transaction_for("runtime") as c:
         c.execute(
-            "SELECT task_id, task_sha, repo_key FROM agent_task_commit_bindings "
+            "SELECT task_id, task_sha, repo_key FROM grape_t_task_commit_bindings "
             "WHERE task_id=?", (task_id,))
         row = c.fetchone()
 
@@ -231,7 +231,7 @@ def _write_commit_binding_inner(
                 raise _ConflictSignal("binding_not_found", expected_old_sha)
             try:
                 c.execute(
-                    "INSERT INTO agent_task_commit_bindings "
+                    "INSERT INTO grape_t_task_commit_bindings "
                     "(task_id, repo_key, workspace_id, task_sha, head_ref, base_ref, "
                     "created_at, updated_at) VALUES (?,?,?,?,?,?,?,?)",
                     (task_id, repo_key, workspace_id, task_sha, head_ref, base_ref,
@@ -247,7 +247,7 @@ def _write_commit_binding_inner(
                     raise _ConflictSignal("concurrent_insert", expected_old_sha) from e
                 # 无 CAS（认领侧刷新，expected_old_sha=None）：他进程刚插入 → 刷新其行。
                 c.execute(
-                    "UPDATE agent_task_commit_bindings SET repo_key=?, workspace_id=?, "
+                    "UPDATE grape_t_task_commit_bindings SET repo_key=?, workspace_id=?, "
                     "task_sha=?, head_ref=?, base_ref=?, updated_at=? WHERE task_id=?",
                     (repo_key, workspace_id, task_sha, head_ref, base_ref, now, task_id))
             return
@@ -257,7 +257,7 @@ def _write_commit_binding_inner(
 
         if expected_old_sha is None:
             c.execute(
-                "UPDATE agent_task_commit_bindings SET repo_key=?, workspace_id=?, "
+                "UPDATE grape_t_task_commit_bindings SET repo_key=?, workspace_id=?, "
                 "task_sha=?, head_ref=?, base_ref=?, updated_at=? WHERE task_id=?",
                 (repo_key, workspace_id, task_sha, head_ref, base_ref, now, task_id))
             return
@@ -270,14 +270,14 @@ def _write_commit_binding_inner(
         # 原子 CAS：把比较条件放进 UPDATE 的 WHERE，避免「先 SELECT 再 UPDATE」的
         # 跨进程丢失更新；WHERE 未命中即说明期间被其他写者推进。
         c.execute(
-            "UPDATE agent_task_commit_bindings SET repo_key=?, workspace_id=?, "
+            "UPDATE grape_t_task_commit_bindings SET repo_key=?, workspace_id=?, "
             "task_sha=?, head_ref=?, base_ref=?, updated_at=? "
             "WHERE task_id=? AND task_sha=?",
             (repo_key, workspace_id, task_sha, head_ref, base_ref, now,
              task_id, expected_old_sha))
         # 用本次写入的微秒时间戳校验 UPDATE 命中（MySQL rowcount 对同值更新不可靠）。
         c.execute(
-            "SELECT task_sha, updated_at FROM agent_task_commit_bindings WHERE task_id=?",
+            "SELECT task_sha, updated_at FROM grape_t_task_commit_bindings WHERE task_id=?",
             (task_id,))
         vrow = c.fetchone()
         if (not vrow or str(vrow[0] or "") != task_sha

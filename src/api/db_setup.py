@@ -605,7 +605,7 @@ CREATE TABLE IF NOT EXISTS user_feedback (
     # Issue #6102：PR 合入后自动关闭关联 Issue 的待关闭登记表
     ("grape_t_pr_issue_auto_close", _PR_ISSUE_AUTO_CLOSE_DDL),
     # Issue #6158：任务提交绑定权威读回表
-    ("agent_task_commit_bindings", _AGENT_TASK_COMMIT_BINDINGS_DDL),
+    ("grape_t_task_commit_bindings", _AGENT_TASK_COMMIT_BINDINGS_DDL),
 ]
 
 # ===== 渠道族（归属 mgmt；DDL 由 scripts/migrations/001 归位到 owner 域）=====
@@ -14683,4 +14683,54 @@ register_migration(
     fn=_create_task_commit_bindings_table,
     domains=("runtime",),
     post_check=_verify_task_commit_bindings_table,
+)
+
+# ===== MR !3424 架构 A6：表名规范，agent_task_commit_bindings →
+# grape_t_task_commit_bindings（202612080003）=====
+# 背景：架构第 3 轮 Critical 项——新表违反命名规范（非 legacy 白名单表一律
+# grape_t_ 前缀，参照 202612080001 repo_host_failures 先例）。202612080002 在
+# 部分环境已盖章建出旧名表，本号增量做 ALTER TABLE RENAME 收敛；未跑过旧号的
+# 全新库直接按新 DDL 建新名表，本号幂等跳过。取号前已 grep 源码注册号，
+# 基线最大 202612080002，本号顺延。
+from src.domains.runtime.schema_ddl import (  # noqa: E402
+    _AGENT_TASK_COMMIT_BINDINGS_DDL as _TASK_COMMIT_BINDINGS_DDL,
+)
+
+
+def _fn_rename_task_commit_bindings() -> None:
+    with db_lock:
+        c = db.cursor()
+        old = _table_present(c, "agent_task_commit_bindings")
+        new = _table_present(c, "grape_t_task_commit_bindings")
+        if old and not new:
+            c.execute("ALTER TABLE agent_task_commit_bindings RENAME TO "
+                      "grape_t_task_commit_bindings")
+            db.commit()
+        elif not old and not new:
+            # 两表都不在（异常落库序列）——直接按新 DDL 幂等建表，不留空转。
+            db.execute(_TASK_COMMIT_BINDINGS_DDL)
+            db.commit()
+        elif old and new:
+            # 旧新并存（异常态）——不猜数据归属，抛错不盖章，留人工对账。
+            raise RuntimeError("202612080003 agent_task_commit_bindings 与 "
+                               "grape_t_task_commit_bindings 并存，需人工对账")
+
+
+def _postcheck_rename_task_commit_bindings() -> None:
+    with db_lock:
+        c = db.cursor()
+        if not _table_present(c, "grape_t_task_commit_bindings"):
+            raise RuntimeError(
+                "202612080003 post_check 未收敛：grape_t_task_commit_bindings "
+                "缺表（不盖章，下次启动重试）")
+    log.info("202612080003 post_check 通过：grape_t_task_commit_bindings 在位")
+
+
+register_migration(
+    version="202612080003",
+    name="rename-task-commit-bindings-table",
+    kind="safe",
+    domains=("runtime",),
+    fn=_fn_rename_task_commit_bindings,
+    post_check=_postcheck_rename_task_commit_bindings,
 )

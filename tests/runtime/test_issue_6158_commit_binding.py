@@ -375,7 +375,7 @@ def test_commit_binding_first_write_insert_conflict_does_not_overwrite(monkeypat
             self.statements.append(sql)
             if sql.lstrip().startswith("INSERT"):
                 raise sqlite3.IntegrityError(
-                    "UNIQUE constraint failed: agent_task_commit_bindings.task_id")
+                    "UNIQUE constraint failed: grape_t_task_commit_bindings.task_id")
             return self
 
         def fetchone(self):
@@ -490,11 +490,11 @@ def test_unique_violation_classifier_only_unique():
 
     assert _is_unique_violation(
         sqlite3.IntegrityError(
-            "UNIQUE constraint failed: agent_task_commit_bindings.task_id"))
+            "UNIQUE constraint failed: grape_t_task_commit_bindings.task_id"))
     assert not _is_unique_violation(
         sqlite3.IntegrityError("CHECK constraint failed: x"))
     assert not _is_unique_violation(
-        sqlite3.OperationalError("no such table: agent_task_commit_bindings"))
+        sqlite3.OperationalError("no such table: grape_t_task_commit_bindings"))
     assert not _is_unique_violation(RuntimeError("lock wait timeout"))
 
 
@@ -514,7 +514,7 @@ def test_write_propagates_non_unique_db_error(monkeypatch):
             if self._n == 1:
                 return self
             raise sqlite3.OperationalError(
-                "no such table: agent_task_commit_bindings")
+                "no such table: grape_t_task_commit_bindings")
 
         def fetchone(self):
             return None

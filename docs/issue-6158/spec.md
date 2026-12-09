@@ -13,7 +13,7 @@
 - `tasks current --json-out`（底层 `GET /api/tasks/current`）增补 workspace_id/task_sha
   与 runtime_binding 根因/恢复路径。
 - `repos workspace?task_id=` 按 task 回传隔离工作区与绑定读回。
-- 数据模型 `agent_task_commit_bindings` + 注册迁移 `202612080002`。
+- 数据模型 `grape_t_task_commit_bindings` + 注册迁移 `202612080002`。
 - Worker（agent.py）与 direct（direct_executor.py）认领建树后写绑定。
 
 ### Out of Scope

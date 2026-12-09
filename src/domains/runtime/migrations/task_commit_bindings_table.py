@@ -1,11 +1,11 @@
-"""Issue #6158：任务提交绑定表（agent_task_commit_bindings）。
+"""Issue #6158：任务提交绑定表（grape_t_task_commit_bindings）。
 
 认领/建树成功后写入任务隔离工作区与提交三元组（workspace_id + task_sha +
 head_ref/base_ref），供 ``tasks current`` 自省与
 ``GET /api/tasks/commit-binding`` 独立权威读回；``task_sha`` 同时是
 ``expected_old_sha`` 原子校验（CAS）的比较基准。
 
-归属：``agent_task_commit_bindings`` 归 runtime（``configs/table_ownership.json``）。
+归属：``grape_t_task_commit_bindings`` 归 runtime（``configs/table_ownership.json``）。
 补建表 SQL 住本域 migrations（跨域守卫 P0-2），注册由
 ``src/api/db_setup.py`` 引导器做（``register_migration``）。新装库由
 ``src/domains/runtime/schema_ddl.py::_AGENT_TASK_COMMIT_BINDINGS_DDL`` 直接带表，
@@ -16,11 +16,11 @@ head_ref/base_ref），供 ``tasks current`` 自省与
 """
 from __future__ import annotations
 
-TABLE = "agent_task_commit_bindings"
+TABLE = "grape_t_task_commit_bindings"
 
 
 def create_table(conn=None) -> None:
-    """幂等建 ``agent_task_commit_bindings``。
+    """幂等建 ``grape_t_task_commit_bindings``。
 
     共享进程库上取 ``db_lock``（对标 ``db_setup._fn_create_webhook_inbox_table``），
     避免启动期多线程建表并发窗口；三库模式用 owner 连接时无需进程锁。

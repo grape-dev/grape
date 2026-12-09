@@ -870,7 +870,7 @@ CREATE TABLE IF NOT EXISTS grape_t_pr_issue_auto_close (
 # GET /api/tasks/commit-binding 独立核验；task_sha 同时作为 CAS 写入
 # （expected_old_sha）的比较基准，冲突返回结构化错误码，避免并发丢失更新。
 _AGENT_TASK_COMMIT_BINDINGS_DDL = """
-CREATE TABLE IF NOT EXISTS agent_task_commit_bindings (
+CREATE TABLE IF NOT EXISTS grape_t_task_commit_bindings (
     task_id      VARCHAR(191) PRIMARY KEY,
     repo_key     VARCHAR(255) DEFAULT '',
     workspace_id VARCHAR(1024) DEFAULT '',

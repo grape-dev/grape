@@ -1,7 +1,7 @@
 # Plan — Issue #6158
 
 ## 数据层
-- 新表 `agent_task_commit_bindings`：task_id(PK)/repo_key/workspace_id/task_sha/
+- 新表 `grape_t_task_commit_bindings`：task_id(PK)/repo_key/workspace_id/task_sha/
   head_ref/base_ref/created_at/updated_at，runtime 归属。
 - 新装库 `schema_ddl._AGENT_TASK_COMMIT_BINDINGS_DDL`；存量库注册迁移
   `202612080002`（CREATE TABLE IF NOT EXISTS + post_check 表在位）。
