@@ -270,7 +270,7 @@ class TestRepoTokenRealResolutionChain:
 
 class TestBotIdentityCacheBound:
     def test_expired_entries_are_trimmed_and_cache_is_bounded(self):
-        # PR #3229 复审 Suggestion：按 (provider, username) 累积的进程内缓存要有上界。
+        # Issue #5403：进程内账号事实缓存按 (provider, username) 累积，插入前剔过期、守住上限。
         from src.api import git_repo_api as g
 
         g._bot_identity_cache.clear()
