@@ -20,7 +20,7 @@
    - `_WorkerLogHandler.emit` 从 LogRecord 读 contextvar 绑定的 task_id（`log_context` 扩展 task_id 维度）与 task 行 runtime_id。
    - `_execute_task` 的 `log_context` 增加 task_id/runtime_id 绑定。
 3. **查询侧**（`src/domains/insight/observability/logs.py query()`）：
-   - 带 task_id 且 total=0 时，在同一可见范围（复用 where 去掉 task_id 条件）判是否存在 task_id 非空行 → 返回 `untagged_scope=true` 标识（等价语义：范围内无任何已打标行）。
+   - 带 task_id 且 total=0 时，在同一可见范围（复用 where 去掉 task_id 条件）判是否存在 task_id 非空行 → 响应返回布尔字段 `untagged`（true = 范围内无任何已打标行）。
    - 响应附 `field_coverage`：`{task_id: {filled, total, ratio}, runtime_id: {...}}`，口径与全量查询一致（同一 where + 时间窗）。
 4. **路由透传**（`src/domains/insight/routes/observability.py`）：query() 返回值直出即可（FastAPI dict 序列化），无需单独改路由；CLI `grape obs logs` 契约驱动透传 JSON，默认输出语义不变。
 
