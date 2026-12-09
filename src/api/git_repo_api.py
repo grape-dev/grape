@@ -1081,6 +1081,18 @@ def _bot_account_usernames(provider: str, owner: str = "") -> list:
 
 
 _bot_identity_cache: dict = {}
+# 容量上限：按 (provider, username) 累积的进程内缓存，长生命周期进程里不加界会缓增。
+_BOT_IDENTITY_CACHE_MAX = 1024
+
+
+def _bot_identity_cache_trim(now: float) -> None:
+    """先剔过期键，仍到上限就按最早到期逐出，给缓存一个上界。"""
+    for _k in [k for k, (_, exp) in _bot_identity_cache.items() if now >= exp]:
+        _bot_identity_cache.pop(_k, None)
+    if len(_bot_identity_cache) >= _BOT_IDENTITY_CACHE_MAX:
+        _over = len(_bot_identity_cache) - _BOT_IDENTITY_CACHE_MAX + 1
+        for _k in sorted(_bot_identity_cache, key=lambda k: _bot_identity_cache[k][1])[:_over]:
+            _bot_identity_cache.pop(_k, None)
 
 
 def _bot_account_identity_cached(provider: str, username: str, now: float):
@@ -1090,6 +1102,7 @@ def _bot_account_identity_cached(provider: str, username: str, now: float):
     if cached and now < cached[1]:
         return cached[0]
     ident = _probe_bot_account_identity(provider, username)
+    _bot_identity_cache_trim(now)
     # 失败（None）也缓存，避免同名仓高频请求反复打上游 /user。
     _bot_identity_cache[key] = (ident, now + _REPO_BOT_NAMES_CACHE_TTL_S)
     return ident
@@ -1513,25 +1526,12 @@ def _classify_credential_failure(provider: str, repo_key: str, source: str,
     }
 
 
-def _repo_token(owner: str, repo: str, user: dict, provider: str = "") -> str:
-    """解析仓库平台 token（git-repo 透传端点共用）。
+def _repo_token_identity(provider: str, owner: str, repo: str) -> "tuple[str, str, str]":
+    """`_repo_token` 的身份段：前缀归一、出站校验、404 熔断与 repo_key 派生。
 
-    ⚠️ 无 provider 默认（默认空串），未注册/未传 provider 直接 fail-fast（不静默 gitcode）。
-    ⚠️ 只接受**任务内 agent 身份**：worker 会话 token（tk_）或用户接管 token（tko_）。
-       用户级 API Key（`grape_`）/ Web JWT **不适用**（403）——它们代表"人"，不代表"任务内的 agent"。
-       tko_ 额外限定：只能操作自己那条任务仓库（repo_key 比对）+ 接管会话必须仍 active，
-       finish/abort 会立即吊销 token（此处再校验一次 DB，不只看 token 有效）。
-    token 按会话 agent_type 决定平台凭据：
-    - chat agent → **用户 token**（用户身份）
-    - devops 事件 agent → **仓库 bot token**（仓库身份）
-    - 一种缺失 → 交叉回退；bot + 用户链均返回空 → **424** `CREDENTIAL_NOT_CONFIGURED`
-      （配置问题，可自助修复）；仓库 bot 凭据已过期/密文不可解 → **401** `CREDENTIAL_EXPIRED`；
-      链上解析异常 → **502** `CREDENTIAL_RESOLVE_FAILED`（服务端故障，需查链路）。
-    - 路径 B（用户私仓）无仓库级 bot 行时，回帖身份解析为空 → 回落归属者 PAT，
-      不回落到全局 bot（Issue #6006：全局 bot 非其成员，回落到即全端点 403）。
+    与凭据段分开（Issue #5403/#6326）：owner 的判据（#4087 硬校验、#5403 bot 消歧）
+    收在这一处，凭据链只消费返回的 ident / repo_key。返回 (owner, ident, repo_key)。
     """
-    if not _is_supported_provider(provider):
-        raise ValueError(f"Git provider 未支持: {provider}")
     # Issue #5403 / #6326：裸 owner 与 `provider:<owner>` 前缀等价——校验、身份与 repo_key
     # 拼接前统一剥离一次，两种写法走同一判据；不剥会拼出 `gitcode:gitcode:<owner>/<repo>`
     # 导致仓库级凭据必漏、scope enforce 403（幂等，裸 owner 不变）。
@@ -1554,12 +1554,37 @@ def _repo_token(owner: str, repo: str, user: dict, provider: str = "") -> str:
             "reason": "REPO_NOT_FOUND_CIRCUIT_OPEN",
             "message": (f"repository {_ident} repeatedly returned 'Project not found'; "
                         "short circuit is open, retry later")})
-    mod = _provider_module(provider)
-    if mod is None:
-        raise ValueError(f"Git provider 未支持: {provider}")
     # Issue #5403：rk 与 _ident 同口径（用剥离前缀后的 _owner）——前缀输入不得产出
     # `gitcode:gitcode:<owner>/<repo>`，否则 scope enforce 403、bot 凭据与审计键错位。
     rk = _repo_key_for(provider, _owner, repo)
+    return _owner, _ident, rk
+
+
+def _repo_token(owner: str, repo: str, user: dict, provider: str = "") -> str:
+    """解析仓库平台 token（git-repo 透传端点共用）。
+
+    ⚠️ 无 provider 默认（默认空串），未注册/未传 provider 直接 fail-fast（不静默 gitcode）。
+    ⚠️ 只接受**任务内 agent 身份**：worker 会话 token（tk_）或用户接管 token（tko_）。
+       用户级 API Key（`grape_`）/ Web JWT **不适用**（403）——它们代表"人"，不代表"任务内的 agent"。
+       tko_ 额外限定：只能操作自己那条任务仓库（repo_key 比对）+ 接管会话必须仍 active，
+       finish/abort 会立即吊销 token（此处再校验一次 DB，不只看 token 有效）。
+    token 按会话 agent_type 决定平台凭据：
+    - chat agent → **用户 token**（用户身份）
+    - devops 事件 agent → **仓库 bot token**（仓库身份）
+    - 一种缺失 → 交叉回退；bot + 用户链均返回空 → **424** `CREDENTIAL_NOT_CONFIGURED`
+      （配置问题，可自助修复）；仓库 bot 凭据已过期/密文不可解 → **401** `CREDENTIAL_EXPIRED`；
+      链上解析异常 → **502** `CREDENTIAL_RESOLVE_FAILED`（服务端故障，需查链路）。
+    - 路径 B（用户私仓）无仓库级 bot 行时，回帖身份解析为空 → 回落归属者 PAT，
+      不回落到全局 bot（Issue #6006：全局 bot 非其成员，回落到即全端点 403）。
+    """
+    if not _is_supported_provider(provider):
+        raise ValueError(f"Git provider 未支持: {provider}")
+    # Issue #5403 / #6326：身份段（前缀归一 + 出站校验 + 熔断 + repo_key 派生）单点收敛；
+    # 本函数只做凭据解析，两者分开才能独立演进与复核。
+    _, _ident, rk = _repo_token_identity(provider, owner, repo)
+    mod = _provider_module(provider)
+    if mod is None:
+        raise ValueError(f"Git provider 未支持: {provider}")
     auth_type = str(user.get("auth_type") or "")
     session_kind = str(user.get("session_kind") or "")
     # 人（USER_SCOPE）走用户 token；agent 身份（tk_ / tko_）走会话校验。
@@ -4979,7 +5004,7 @@ def update_pull(owner: str, repo: str, number: int, body: PRUpdateBody,
     # Issue #6025 QA R1（受控执行）：agent 路径补「本链 PR 目标绑定」——与 merge_pull
     # 同款：先取 PR 详情，把 PR 关联 Issue 号（显式 issues 关联优先，无则回退 body 的
     # #N）传给一致性断言。非本链 PR（关联 Issue 不含当前任务 Issue 且无锚点命中）→
-    # 409 中止，tk_ 不能再改本仓任意 PR 的 title/labels/body。
+    # 409 中止，tk_ 不能再改本仓任意 PR 的 title/body（labels 自 #6383 起归用户级）。
     _pr_detail = None
     if _is_agent:
         _pr_detail = _fetch_pull_detail(owner, repo, number, p,

@@ -266,3 +266,21 @@ class TestRepoTokenRealResolutionChain:
         # 登记名陈旧/错配（凭据属于 grape_bot）→ 不足以认定同名属主为 bot → 越过 400。
         e = self._resolve("grape_bot")
         assert e is None or e.status_code != 400
+
+
+class TestBotIdentityCacheBound:
+    def test_expired_entries_are_trimmed_and_cache_is_bounded(self):
+        # PR #3229 复审 Suggestion：按 (provider, username) 累积的进程内缓存要有上界。
+        from src.api import git_repo_api as g
+
+        g._bot_identity_cache.clear()
+        now = 1000.0
+        g._bot_identity_cache[("gitcode", "stale")] = (None, now - 1.0)
+        for i in range(g._BOT_IDENTITY_CACHE_MAX + 100):
+            g._bot_identity_cache[("gitcode", f"u{i}")] = (None, now + 60.0)
+
+        g._bot_identity_cache_trim(now)
+
+        assert len(g._bot_identity_cache) < g._BOT_IDENTITY_CACHE_MAX
+        assert ("gitcode", "stale") not in g._bot_identity_cache
+        g._bot_identity_cache.clear()
