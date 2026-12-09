@@ -6,7 +6,7 @@
    - `_attach_list` 增补 `expires_at` / `storage_key` / `local_path`；
    - OBS URL 计算过期时刻（`_attach_expires_at`），本地永久链接为空串。
 2. **派发 payload（`schema_ddl` + migration + `service.enqueue_task`）**
-   - `agent_tasks.attachments` 列（迁移 `202612090003`），随任务行下发；
+   - `agent_tasks.attachments` 列（迁移 `202612090002`），随任务行下发；
    - `_collect_dispatch_attachments` 对 vod/issue/coding 复用 `_attach_list`，失败降级空清单。
 3. **物化实现（`src/domains/runtime/engine/attachment_materialize.py`）**
    - `materialize_attachments`：storage_key 直连 → local_path 复制 → URL 下载；

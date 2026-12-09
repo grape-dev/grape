@@ -6,7 +6,7 @@
 |----|------|------|
 | 持久层 DDL | `src/domains/runtime/schema_ddl.py` | 新增 `_RUNTIME_CREDENTIAL_REPOS_DDL`（仅建表，索引随盖章迁移下发），并入域表清单 |
 | 建表（新装） | `src/api/db_setup.py` | `_NEW_TABLES` 追加 `grape_t_runtime_credential_repos` |
-| 迁移（存量） | `src/api/db_setup.py` + `src/domains/runtime/...` 迁移函数 | 盖章迁移 `202612090002`：建表 + 索引 + 存量 `scope='repo'` 行回填 + `post_check` |
+| 迁移（存量） | `src/api/db_setup.py` + `src/domains/runtime/...` 迁移函数 | 盖章迁移 `202612100001`：建表 + 索引 + 存量 `scope='repo'` 行回填 + `post_check` |
 | 运行域原语 | `src/domains/runtime/public/__init__.py` | `credential_repo_keys` / `credential_repo_map` / `set_credential_repos`；`list_runtime_credentials` 带 `repo_keys`；`_cred_visibility_where` 集合化 |
 | mgmt API | `src/domains/mgmt/routes/settings.py` | `RuntimeCredBody.repo_keys`、`CredScopeBody.repo_keys`；创建/切换作用域写绑定集合；新增 `PUT /runtime-credentials/{cid}/repos`；列表/`_build_cred_map` 带 `repo_keys`；`_make_visible_credential_fn` 接收集合 |
 | mgmt API（其它消费方） | `src/domains/mgmt/routes/autopilot.py` | 同步可见性闭包新签名 |
@@ -94,5 +94,5 @@ rc.owner_id IN (<ph>) OR rc.id IN (SELECT credential_id FROM grape_t_runtime_cre
 
 ## 4. 迁移与取号
 
-- 原 PR 取号 `202611280004`；合并进 integrate/batch2 时该号已被 issue4913 run-id-registry 占用（同号异名会被台账判已执行而永久跳过），故改用新号段 `202612090002`（> 已发布基线 max `202612060001`，且在本树最大号 `202612090001` 之后）。
-- `register_migration(version="202612090002", name="credential-multi-repo-bindings", kind="safe", fn=..., domains=("runtime",), post_check=...)` 字面量登记（AGENTS §7）。
+- 原 PR 取号 `202611280004`；合并进 integrate/batch2 时该号已被 issue4913 run-id-registry 占用（同号异名会被台账判已执行而永久跳过）。目标线 `202612090002` 已归 Issue #4555 `issue4555-attachments-column`，故 #5237 取 `202612100001`（> 目标线最大号 `202612090002`，亦 > 已发布基线 max `202612060001`）。
+- `register_migration(version="202612100001", name="credential-multi-repo-bindings", kind="safe", fn=..., domains=("runtime",), post_check=...)` 字面量登记（AGENTS §7）。
