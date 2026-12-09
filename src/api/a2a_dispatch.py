@@ -1310,20 +1310,14 @@ def run_a2a_dispatch(repo_key: str, seq: int, agent_name: str, evt: dict,
     # Issue #5098：瞬时不可达解算必须先于 `if engine_id is None` 早退——否则 legacy
     # （非 plugin）模式下 pick_engine=None 先判死，后续池回填块不可达。绑定引擎全不可达
     # 但仅有瞬时原因时取原始绑定首 id 占位继续入队重试；永久错误仍走下方 #259 立即失败。
-    try:
-        from src.domains.runtime.pipeline.event_pipeline import (
-            _resolve_transient_dispatch_retry_5098 as _resolve_retry_5098)
-        try:
-            from src.domains.runtime.engine.engine_select import (
-                POOL_SOURCE_SCENE_MISSING as _PSM_5098)
-            _scene_missing_5098 = _a2a_pool_src == _PSM_5098
-        except Exception:
-            _scene_missing_5098 = False
-        engine_id, _a2a_pool_eids = _resolve_retry_5098(
-            engine_id, _a2a_pool_eids, _a2a_scene or "", agent_name,
-            repo_key, _a2a_scene_uid, _scene_missing_5098)
-    except Exception as _e5098:
-        log.warning(f"A2A: scene transient retry resolve failed: {_e5098}")
+    # 降级点只在 helper 内（engine_select.resolve_transient_dispatch_retry_5098 已吞并
+    # 异常并落 WARNING 返回原值），入口不再包一层不可达的 try/except 与重复日志。
+    from src.domains.runtime.pipeline.event_pipeline import (
+        _resolve_transient_dispatch_retry_5098 as _resolve_retry_5098)
+    from src.domains.runtime.engine.engine_select import POOL_SOURCE_SCENE_MISSING as _PSM_5098
+    engine_id, _a2a_pool_eids = _resolve_retry_5098(
+        engine_id, _a2a_pool_eids, _a2a_scene or "", agent_name,
+        repo_key, _a2a_scene_uid, _a2a_pool_src == _PSM_5098)
     if engine_id is None:
         log.info(f"A2A: no available engine for repo={repo_key} agent={agent_name}, seq={seq}, skip")
         # Issue #5418：queue=true 时不写终态失败，事件原地转持久 queued，等待引擎恢复续投。

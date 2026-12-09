@@ -280,6 +280,13 @@ def _enqueue_via_pipeline(repo_key, seq, agent_type, skill_name, evt,
         _pool_exp_a2a = 0
         _scene_uid = 0
         _scene_id = ""
+        # Issue #5098：三入口共用同一瞬时不可达解算 helper。降级点只在 helper 内
+        #（engine_select.resolve_transient_dispatch_retry_5098 已吞并异常并落 WARNING
+        # 返回原值），此处直接调用，不再各包一层不可达的 try/except 与重复日志。
+        from src.domains.runtime.pipeline.event_pipeline import (
+            _resolve_transient_dispatch_retry_5098 as _resolve_retry_5098)
+        from src.domains.runtime.engine.engine_select import (
+            POOL_SOURCE_SCENE_MISSING as _PSM_5098)
         if is_plugin_mode():
             # 获取 issue 级场景 + 场景 user scope（解析/异常留痕/反查兜底单点）
             _scene_id, _scene_uid = resolve_scene_user_scope(
@@ -337,17 +344,9 @@ def _enqueue_via_pipeline(repo_key, seq, agent_type, skill_name, evt,
                     _pool_exp_a2a = 0
             # Issue #5098：瞬时不可达解算必须先于 None 早退——否则 pick_engine=None
             # 直接判死，原始绑定池回填与引擎占位不可达。三入口共用同一 helper。
-            try:
-                from src.domains.runtime.pipeline.event_pipeline import (
-                    _resolve_transient_dispatch_retry_5098 as _resolve_retry_5098)
-                from src.domains.runtime.engine.engine_select import (
-                    POOL_SOURCE_SCENE_MISSING as _PSM_5098)
-                _picked, _pool_eids = _resolve_retry_5098(
-                    _picked, _pool_eids, _scene_id or "", agent_type,
-                    repo_key or "", _scene_uid,
-                    _pool_src_a2a == _PSM_5098)
-            except Exception as _e5098:
-                log.warning(f"Pipeline emit: scene transient retry resolve failed: {_e5098}")
+            _picked, _pool_eids = _resolve_retry_5098(
+                _picked, _pool_eids, _scene_id or "", agent_type,
+                repo_key or "", _scene_uid, _pool_src_a2a == _PSM_5098)
             if _picked is None:
                 return {"error": "no engine available"}
             runtime_id = _picked
@@ -371,14 +370,9 @@ def _enqueue_via_pipeline(repo_key, seq, agent_type, skill_name, evt,
                 repo_key, issue_id, evt.get("actor", ""))
             _picked = pick_engine(repo_key, agent_type, fallback_runtime_id=0,
                                   scene_id=_scene_id, user_id=_scene_uid)
-            try:
-                from src.domains.runtime.pipeline.event_pipeline import (
-                    _resolve_transient_dispatch_retry_5098 as _resolve_retry_5098)
-                _picked, _pool_eids = _resolve_retry_5098(
-                    _picked, None, _scene_id or "", agent_type,
-                    repo_key or "", _scene_uid, False)
-            except Exception as _e5098:
-                log.warning(f"Pipeline emit: scene transient retry resolve failed: {_e5098}")
+            _picked, _pool_eids = _resolve_retry_5098(
+                _picked, None, _scene_id or "", agent_type,
+                repo_key or "", _scene_uid, False)
             if _picked is None:
                 return {"error": "no engine available"}
             runtime_id = _picked
