@@ -356,3 +356,43 @@ def test_routes_logs_query_ingest_and_auth():
     assert _rows_w[tagged.message]["task_id"] == "t_worker0001"
     assert _rows_w[tagged.message]["runtime_id"] == 42
     assert _rows_w[legacy.message]["task_id"] == "" and _rows_w[legacy.message]["runtime_id"] == 0
+def test_heartbeat_log_lines_runtime_id_fallback(monkeypatch, tmp_path):
+    """Issue #6492 Spec 补修（QA 复审）：心跳落库 runtime_id 解析回退。
+
+    走线上心跳端点（与生产同一条 ingest 路径）：
+    - 行内显式 runtime_id 优先；
+    - 行内缺失且心跳 runtime_ids 恰为单值 → 回退该值（凭据下唯一在线 runtime，
+      行级归属无歧义）；
+    - 多值 runtime_ids 不猜（落 0，宁缺勿错；新 worker 行内打标上线后自愈）。
+    """
+    import asyncio
+    monkeypatch.setattr("src.kernel.config.LOG_DIR", str(tmp_path))
+    monkeypatch.setattr("src.kernel.worker_package.worker_code_version", lambda: "test-ver")
+    from src.domains.runtime.routes import runtime as rt
+
+    class _Req:
+        headers = {}
+        class client:
+            host = "127.0.0.1"
+
+    _grant(REPO)
+    token = "rta_" + MARK + "fb123456789"
+    cid = _mk_cred("fb", token, device="dev-" + MARK)
+
+    def _hb(log_lines, runtime_ids):
+        body = rt.HeartbeatBody(runtime_ids=runtime_ids, log_lines=log_lines)
+        return asyncio.run(rt.runtime_heartbeat(body, _Req(), credential_id=cid))
+
+    _hb([rt.LogLineBody(level="WARNING", message=f"[repo:{REPO}] single fallback {MARK}")], [17])
+    _hb([rt.LogLineBody(level="WARNING", message=f"[repo:{REPO}] multi fallback {MARK}")], [3, 4])
+    _hb([rt.LogLineBody(level="WARNING", message=f"[repo:{REPO}] inline wins {MARK}",
+                        runtime_id=42)], [17])
+
+    _fb = {r["msg"]: r["runtime_id"] for r in _rows(source="dev-" + MARK)}
+    assert _fb[f"[repo:{REPO}] single fallback {MARK}"] == 17, \
+        "单 runtime 心跳的日志行必须回退到该 runtime_id"
+    assert _fb[f"[repo:{REPO}] multi fallback {MARK}"] == 0, \
+        "多 runtime 凭据无行级归属线索，不得猜"
+    assert _fb[f"[repo:{REPO}] inline wins {MARK}"] == 42, \
+        "行内显式 runtime_id 必须优先于回退"
+
