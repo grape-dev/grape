@@ -54,7 +54,7 @@ def _task_context(task_id: str) -> tuple[str, str, str]:
     """取任务的 (repo_key, issue_id, agent_type)；不存在返回空三元组。
 
     读回与 tasks current 共用同一套任务上下文（repo/issue/agent），确保派生工作区
-    回退与 current 口径一致（QA 复审 routes/commit_binding.py:139）。
+    回退与 current 口径一致。
     """
     with db_registry.cursor_for("runtime") as c:
         c.execute("SELECT repo_key, issue_id, agent_type FROM agent_tasks "
@@ -101,7 +101,7 @@ def write_task_commit_binding(
             "code": 404, "message": "任务不存在"})
     require_repo_access(user, repo_key)
     # 落库 repo_key 以任务归属为权威（鉴权也按任务 repo）；body 显式传了不一致的
-    # repo_key 时拒绝，避免写入与归属不匹配的跨仓记录（QA 复审 routes:110）。
+    # repo_key 时拒绝，避免写入与归属不匹配的跨仓记录。
     body_repo_key = (body.repo_key or "").strip()
     if body_repo_key and body_repo_key != repo_key:
         raise HTTPException(status_code=400, detail={
@@ -132,6 +132,16 @@ def write_task_commit_binding(
             "expected_old_sha": e.expected_old_sha,
             "current_task_sha": e.current_task_sha,
         })
+    # 写入成功即落审计（系统态写操作可追溯：何时、哪个任务、绑定了哪个仓的哪个 sha）。
+    # 审计失败仅告警，不阻断写入本体。
+    try:
+        from src.domains.mgmt.public import log_audit
+        log_audit("task_commit_binding_set",
+                  detail={"task_id": str(task_id),
+                          "repo_key": str(repo_key),
+                          "task_sha": str((body.task_sha or "").strip())[:40]})
+    except Exception as _au:  # noqa: BLE001 - 审计失败不阻断绑定写
+        log.warning(f"task {task_id} commit binding audit log failed: {_au}")
     try:
         view = commit_binding_view(
             task_id, repo_key=repo_key, issue_id=issue_id, agent_type=agent_type)

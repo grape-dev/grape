@@ -650,3 +650,81 @@ def test_direct_claim_entry_writes_binding(monkeypatch):
     assert b["task_sha"] == sha
     assert b["head_ref"] == ref
     assert b["base_ref"] == "weekly-mys"
+
+
+def test_commit_binding_post_emits_audit(monkeypatch):
+    """S3 探针：POST 写入成功必须落 ``task_commit_binding_set`` 审计
+    （detail 含 task_id/repo_key/task_sha）；审计失败不阻断写入本体。"""
+    import src.domains.mgmt.public as mgmt_public
+
+    calls = []
+
+    def _fake_audit(event_type, detail=None, **kw):
+        calls.append((event_type, dict(detail or {})))
+
+    monkeypatch.setattr(mgmt_public, "log_audit", _fake_audit)
+
+    task_id = _new_task()
+    ws = _tmp_workspace()
+    r = client.post(
+        "/api/tasks/commit-binding", headers=_headers(_session_tk(task_id)),
+        json={"workspace_id": ws, "task_sha": "b" * 40, "head_ref": "feat/issue-5",
+              "base_ref": "weekly-mys", "expected_old_sha": ""})
+    assert r.status_code == 200, r.text
+    hits = [d for ev, d in calls if ev == "task_commit_binding_set"]
+    assert len(hits) == 1, calls
+    assert hits[0]["task_id"] == task_id
+    assert hits[0]["repo_key"] == _REPO
+    assert hits[0]["task_sha"] == "b" * 40
+
+    # 审计失败仅告警，不阻断绑定写（HTTP 仍 200、绑定仍落库）。
+    calls.clear()
+
+    def _boom(*a, **k):
+        raise RuntimeError("audit down")
+
+    monkeypatch.setattr(mgmt_public, "log_audit", _boom)
+    r2 = client.post(
+        "/api/tasks/commit-binding", headers=_headers(_session_tk(task_id)),
+        json={"workspace_id": ws, "task_sha": "c" * 40, "head_ref": "feat/issue-5",
+              "base_ref": "weekly-mys", "expected_old_sha": "b" * 40})
+    assert r2.status_code == 200, r2.text
+    assert read_commit_binding(task_id)["task_sha"] == "c" * 40
+
+
+def test_commit_binding_metrics_outcomes(monkeypatch):
+    """S4 探针（同 binding_health A13 配方）：写入计数按语义分流——
+    API 显式写 → ``bound``；CAS 冲突 → ``conflict``；认领侧自动登记 → ``applied``。"""
+    from src.domains.runtime.engine import commit_binding as cb_mod
+
+    outcomes = []
+    monkeypatch.setattr(cb_mod, "metrics_commit_binding_inc",
+                        lambda outcome: outcomes.append(outcome))
+
+    task_id = _new_task()
+    # 1) 认领侧入口（真实 git 工作区，无 CAS 自动写入）→ applied
+    ws = _tmp_workspace()
+    sha, _ref = _git_init_commit(ws)
+    cb_mod.record_commit_binding_from_workspace(
+        task_id=task_id, repo_key=_REPO, workspace_dir=ws, base_ref="weekly-mys")
+    assert outcomes[-1] == "applied", outcomes
+    cur = read_commit_binding(task_id)
+    assert cur["task_sha"] == sha
+    # 2) API 显式写（走 write_commit_binding 直调，CAS 前进）→ bound
+    cb_mod.write_commit_binding(
+        task_id=task_id, repo_key=_REPO,
+        workspace_id=cur["workspace_id"], task_sha="d" * 40,
+        head_ref="feat/issue-5", base_ref="weekly-mys",
+        expected_old_sha=cur["task_sha"] or "")
+    assert outcomes[-1] == "bound", outcomes
+    # 3) 陈旧 CAS → 冲突异常 + conflict 计数
+    try:
+        cb_mod.write_commit_binding(
+            task_id=task_id, repo_key=_REPO,
+            workspace_id=cur["workspace_id"], task_sha="e" * 40,
+            expected_old_sha="0" * 40)
+        raise AssertionError("expected CommitBindingConflict")
+    except CommitBindingConflict:
+        pass
+    assert outcomes[-1] == "conflict", outcomes
+    assert set(outcomes) == {"applied", "bound", "conflict"}

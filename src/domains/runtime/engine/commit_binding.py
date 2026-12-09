@@ -2,8 +2,8 @@
 
 背景
 ----
-Worker/控制端完成认领并建好隔离工作区后，此前没有把「任务 ↔ 工作区 ↔ 提交」
-三元组落成平台权威记录：``grape tasks current --json-out`` 只返回任务身份，
+Worker/控制端完成认领并建好隔离工作区后，平台需要把「任务 ↔ 工作区 ↔ 提交」
+三元组落成权威记录：``grape tasks current --json-out`` 只返回任务身份，
 ``runtime_binding`` 恒为 ``unverified`` 且缺 ``task_sha``，QA/SRE 无法独立验收。
 本模块提供：
 
@@ -92,6 +92,45 @@ class CommitBindingReadError(RuntimeError):
             f"{READ_ERROR_CODE}: read task={self.task_id!r} failed: {self.detail}")
 
 
+def _obs_counter(anchor: str, name: str, doc: str, labels=None):
+    """注册 Counter 并以 registry 属性作锚点（重导入复用同一实例）。"""
+    from src.domains.insight import public as _obs_public
+    _reg = _obs_public.prometheus_registry()
+    _existing = getattr(_reg, anchor, None)
+    if _existing is not None:
+        return _existing
+    from prometheus_client import Counter
+    _counter = Counter(name, doc, labels or [], registry=_reg)
+    try:
+        setattr(_reg, anchor, _counter)
+    except Exception:  # noqa: BLE001
+        pass
+    return _counter
+
+
+_COMMIT_BINDING_ANCHOR = "_grape_runtime_commit_binding_total"
+
+_commit_binding_total = None
+try:  # pragma: no cover - 主控环境必有 prometheus_client，降级分支难在单测覆盖
+    _commit_binding_total = _obs_counter(
+        _COMMIT_BINDING_ANCHOR,
+        "grape_runtime_commit_binding_total",
+        "task commit binding write outcomes (issue #6158): bound/applied/conflict",
+        ["outcome"])
+except Exception as _e:  # noqa: BLE001
+    _commit_binding_total = None
+    log.warning(f"commit binding counter unavailable: {type(_e).__name__}: {_e}")
+
+
+def metrics_commit_binding_inc(outcome: str) -> None:
+    """埋点失败不影响绑定写入（Metrics 不可用 = 降级观测）。"""
+    if _commit_binding_total is not None:
+        try:
+            _commit_binding_total.labels(outcome=outcome).inc()
+        except Exception:  # noqa: BLE001
+            pass
+
+
 class _ConflictSignal(Exception):
     """事务内检测到 CAS 冲突：先回滚，再由外层重读最新值生成结构化冲突。"""
 
@@ -156,7 +195,7 @@ def read_commit_binding(task_id: str) -> dict | None:
     """读回单任务绑定行：不存在返回 None；DB/连接故障抛 ``CommitBindingReadError``。
 
     只在「行不存在」时返回 None——读失败绝不能伪装成 missing，否则任务自省会
-    把 DB 故障报成 ``commit_binding_missing``（QA 复审 commit_binding.py:107）。
+    把 DB 故障报成 ``commit_binding_missing``。
     """
     if not task_id:
         return None
@@ -202,7 +241,7 @@ def _write_commit_binding_inner(
                     raise
                 # 首写哨兵是空串 ""（非 None）：并发首写败者必须报冲突，绝不能因
                 # `if expected_old_sha:` 把空串当假而退化成无条件 UPDATE 覆盖胜者
-                # （QA 复审 commit_binding.py:194-204 丢失更新）。
+                # （丢失更新）。
                 if expected_old_sha is not None:
                     raise _ConflictSignal("concurrent_insert", expected_old_sha) from e
                 # 无 CAS（认领侧刷新，expected_old_sha=None）：他进程刚插入 → 刷新其行。
@@ -224,8 +263,7 @@ def _write_commit_binding_inner(
 
         if expected_old_sha == "":
             # 首写哨兵=""：仅当行不存在时允许。行已存在（即便当前 task_sha 也是空串，
-            # 如认领解析失败写入空 sha）一律冲突，禁止 WHERE task_sha="" 命中覆盖
-            # （QA 复审 commit_binding.py:217-232）。
+            # 如认领解析失败写入空 sha）一律冲突，禁止 WHERE task_sha="" 命中覆盖。
             raise _ConflictSignal("binding_already_exists", expected_old_sha)
 
         # 原子 CAS：把比较条件放进 UPDATE 的 WHERE，避免「先 SELECT 再 UPDATE」的
@@ -255,6 +293,7 @@ def write_commit_binding(
     base_ref: str = "",
     repo_key: str = "",
     expected_old_sha: str | None = None,
+    _metric_outcome: str = "bound",
 ) -> dict:
     """写入/更新任务提交绑定。
 
@@ -263,6 +302,8 @@ def write_commit_binding(
       - 字符串：CAS，必须等于当前 ``task_sha``（空串表示「首次写入」）。
 
     成功返回写入后的绑定行；CAS 冲突抛 ``CommitBindingConflict``。
+    认领侧入口（``record_commit_binding_from_workspace``）传
+    ``_metric_outcome="applied"``，观测面区分「引擎自动登记」与「API 显式写入」。
     """
     now = _utc_now()
     try:
@@ -271,6 +312,7 @@ def write_commit_binding(
             head_ref=head_ref, base_ref=base_ref, repo_key=repo_key,
             expected_old_sha=expected_old_sha, now=now)
     except _ConflictSignal as sig:
+        metrics_commit_binding_inc("conflict")
         # 已在事务内回滚，此处重新读取最新已提交值，保证冲突回报的
         # current_task_sha 不是事务快照里的陈旧值。
         try:
@@ -281,6 +323,8 @@ def write_commit_binding(
             current_task_sha=latest.get("task_sha", ""),
             expected_old_sha=sig.expected_old_sha,
             reason=sig.reason) from None
+
+    metrics_commit_binding_inc(_metric_outcome)
 
     try:
         return read_commit_binding(task_id) or {
@@ -425,4 +469,4 @@ def record_commit_binding_from_workspace(
     return write_commit_binding(
         task_id=task_id, repo_key=repo_key, workspace_id=workspace_id,
         task_sha=task_sha, head_ref=head_ref, base_ref=base_ref,
-        expected_old_sha=expected_old_sha)
+        expected_old_sha=expected_old_sha, _metric_outcome="applied")
