@@ -21,6 +21,7 @@ from __future__ import annotations
 import re
 
 from src.kernel.config import log
+from src.kernel.sha_snapshot import MIN_SHA_LEN as _MIN_SHA_LEN
 
 REASON_VERDICT_ALIGNED = "qa_verdict_head_aligned"
 REASON_VERDICT_DUPLICATE = "qa_verdict_duplicate"
@@ -108,7 +109,6 @@ _SHA_TEXT_RE = re.compile(
 )
 _HEAD_FIELDS = ("_review_head_sha", "review_head_sha", "head_sha",
                 "_pr_sub_head_sha", "reviewed_head_sha", "_reviewed_head_sha")
-_MIN_SHA_LEN = 7
 # Issue #5034 R2：复用 #4842 的有界重试，避免一次抖动即 fail-open 放行重复派发。
 _LIVE_HEAD_ATTEMPTS = 3
 
@@ -118,12 +118,9 @@ def _normalize_pr(pr_number) -> str:
 
 
 def _sha_aligned(a: str, b: str) -> bool:
-    """head sha 对齐判定：允许 7-64 位短 sha（SHA-1/SHA-256），二者其一为另一前缀即一致。"""
-    _a = str(a or "").strip().lower()
-    _b = str(b or "").strip().lower()
-    if len(_a) < _MIN_SHA_LEN or len(_b) < _MIN_SHA_LEN:
-        return False
-    return _a.startswith(_b) or _b.startswith(_a)
+    """head sha 对齐判定（Issue #5514 QA：统一委托 kernel.sha_snapshot.same_commit）。"""
+    from src.kernel.sha_snapshot import same_commit
+    return same_commit(a, b)
 
 
 def _extract_sha_from_text(*texts) -> str:
@@ -173,8 +170,15 @@ def pr_review_meta_from_payload(payload: dict) -> tuple[str, str]:
     obj_attrs = payload.get("object_attributes") or {}
     if not isinstance(obj_attrs, dict):
         obj_attrs = {}
+    # Issue #5468 复审：Note Hook 的 object_attributes.iid 是评论自身 id，PR 号在
+    # noteable_iid；noteable_type=MergeRequest 时只能取 noteable_iid，不能回落 iid。
+    noteable = str(obj_attrs.get("noteable_type") or "").strip().lower()
+    is_note_on_mr = noteable in ("mergerequest", "merge_request",
+                                 "pullrequest", "pull_request")
     pr_number = str(pr_obj.get("number") or pr_obj.get("iid") or "").strip().lstrip("#")
-    if not pr_number:
+    if not pr_number and is_note_on_mr:
+        pr_number = str(obj_attrs.get("noteable_iid") or "").strip().lstrip("#")
+    if not pr_number and not is_note_on_mr:
         pr_number = str(obj_attrs.get("iid") or obj_attrs.get("number") or "").strip().lstrip("#")
     head_obj = pr_obj.get("head") if isinstance(pr_obj.get("head"), dict) else {}
     head_sha = str(head_obj.get("sha") or pr_obj.get("sha") or "").strip().lower()
@@ -184,10 +188,21 @@ def pr_review_meta_from_payload(payload: dict) -> tuple[str, str]:
 
 
 def ensure_pr_review_meta(payload: dict) -> dict:
-    """补齐 qa 事件 payload 的顶层 ``pr_number`` / ``_review_head_sha``（不覆盖已有值）。"""
+    """补齐 qa 事件 payload 的顶层 ``pr_number`` / ``_review_head_sha``（不覆盖已有值）。
+
+    Issue #5468 复审：Note Hook（noteable_type=MergeRequest）的顶层 ``pr_number``
+    可能已被历史 `ensure_pr_review_meta` 用评论 id（``object_attributes.iid``）污染；
+    此时若能从 ``noteable_iid`` 得到真实 PR 号，必须覆盖该污染值，不能因「已有值」
+    而保留。
+    """
     out = dict(payload) if isinstance(payload, dict) else {}
     pr_number, head_sha = pr_review_meta_from_payload(out)
-    if pr_number and not str(out.get("pr_number") or "").strip():
+    obj_attrs = out.get("object_attributes")
+    noteable = (str(obj_attrs.get("noteable_type") or "").strip().lower()
+                if isinstance(obj_attrs, dict) else "")
+    is_note_on_mr = noteable in ("mergerequest", "merge_request",
+                                 "pullrequest", "pull_request")
+    if pr_number and (is_note_on_mr or not str(out.get("pr_number") or "").strip()):
         out["pr_number"] = pr_number
     if head_sha and not any(str(out.get(_k) or "").strip()
                             for _k in ("_review_head_sha", "review_head_sha")):

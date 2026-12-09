@@ -433,9 +433,12 @@ class PRMergeBody(BaseModel):
 
     - merge_method：merge/squash/rebase；缺省空 → 不传（上游默认 merge）。
     - title：自定义合并提交标题。
+    - target_base_sha：Issue #5514 派发卡片固化的目标 base 快照；仅用于本地
+      合并就绪判定（与实时 base tip 失配 → 阻断并提示重派），不透传上游。
     """
     merge_method: str = ""
     title: str = ""
+    target_base_sha: str = ""
 
 
 class IssueCreateBody(BaseModel):
@@ -1168,6 +1171,50 @@ def _pr_linked_issue_nums(pr_detail) -> list[int]:
             _nums = extract_related_issue_nums(
                 str(pr_detail.get("body") or pr_detail.get("description") or ""))
     return list(dict.fromkeys(_nums))
+
+
+def _dispatch_base_snapshot(repo_key: str, pr_detail) -> str:
+    """合入前从事件账本自动取最近派发卡片的目标 base sha 快照（Issue #5514）。
+
+    调用方未显式传 ``target_base_sha`` 时兜底，避免失配拦截退化为 opt-in；账本不可用
+    或从未派发过 → 返回空串，合入按存量流程继续。
+    """
+    try:
+        import json as _json
+        from src.domains.runtime import public as _rt_public
+        from src.kernel.issue_ident import issue_id_candidates
+        from src.kernel.sha_snapshot import (
+            target_base_ref_from_payload, target_base_sha_from_payload,
+        )
+        _issue_nums = _pr_linked_issue_nums(pr_detail)
+        if not _issue_nums and isinstance(pr_detail, dict):
+            _n = pr_detail.get("number")
+            if isinstance(_n, int) and _n > 0:
+                _issue_nums = [_n]
+        for _num in _issue_nums:
+            for _ident in issue_id_candidates(_num):
+                if not _ident:
+                    continue
+                _rows = _rt_public.query_events_any(
+                    "seq, payload",
+                    where="repo_key=? AND issue_id=? AND event_type=?",
+                    params=(repo_key, _ident, "a2a_event"),
+                    order_by="seq DESC", limit=10)
+                for _seq, _raw in _rows or []:
+                    _payload = _raw if isinstance(_raw, dict) else _json.loads(
+                        _raw or "{}")
+                    if not isinstance(_payload, dict):
+                        continue
+                    _sha = target_base_sha_from_payload(_payload)
+                    if _sha:
+                        log.info(f"dispatch base snapshot from ledger "
+                                 f"repo={repo_key} seq={_seq} "
+                                 f"sha={_sha[:12]} ref="
+                                 f"{target_base_ref_from_payload(_payload) or '-'}")
+                        return _sha
+    except Exception as _e:  # noqa: BLE001 - 账本取快照是旁证，失败不阻断合入
+        log.debug(f"dispatch base snapshot lookup failed repo={repo_key}: {_e}")
+    return ""
 
 
 def _pr_origin_task(provider: str, owner: str, repo: str, number) -> str:
@@ -4935,7 +4982,13 @@ def merge_pull(owner: str, repo: str, number: int, body: PRMergeBody | None = No
         evaluate_merge_readiness,
     )
 
-    _readiness = evaluate_merge_readiness(_pr_detail, p)
+    # Issue #5514：显式传入的快照优先；缺省时从事件账本自动取最近派发快照，
+    # 使「基线推进导致快照失配」的合入拦截成为默认生效，而非 opt-in。
+    _target_base_sha = str(getattr(body, "target_base_sha", "") or "").strip()
+    if not _target_base_sha:
+        _target_base_sha = _dispatch_base_snapshot(_repo_key, _pr_detail)
+    _readiness = evaluate_merge_readiness(
+        _pr_detail, p, target_base_sha=_target_base_sha)
     if _readiness.get("verdict") in (PENDING_REVIEW, NOT_MERGEABLE):
         record_gate_log(_repo_key, number, "pre_merge_readiness", "blocked", _readiness)
         raise HTTPException(status_code=409, detail={

@@ -827,8 +827,10 @@ class TestRcBoundBotPrecheck:
         out = self._host(repos_mod)
 
         assert "托管" in out.get("message", ""), out
-        assert seen["pre"] and set(seen["pre"]) == {"tok-user-owner"}, (
-            f"预检必须用所有者令牌，实际 {seen['pre']}")
+        # Issue #5472：rc 凭据会额外做一次「机器人仍有可写权限」的校验调用；
+        # 所有者预检/建 hook 仍必须用用户令牌（不能拿 rc bot 令牌冒充 owner）。
+        assert "tok-user-owner" in seen["pre"], seen["pre"]
+        assert set(seen["pre"]) - {"tok-rc-bot"} == {"tok-user-owner"}, seen["pre"]
         assert seen["setup"][0][0] == "tok-user-owner", seen["setup"]
         assert fake_db.added and fake_db.added[-1].get("github_webhook_token") == ""
 

@@ -65,10 +65,11 @@ check('已选组织优先，缺失时默认个人组织（不被仓库归属反�
 });
 
 check('仓库下拉按组织作用域过滤', function () {
-  // 作用域过滤实际在 `_paintSidebarRepoOptions`（`_renderSidebarRepoOptions`
-  // 只做入口转发 + 落缓存）；断言要跟着当前实现走。
-  const render = funcBody('_paintSidebarRepoOptions');
-  assert.ok(/_repoInOrgScope\(r, _ctx\)/.test(render), '渲染前应调用 _repoInOrgScope 过滤');
+  // Issue #5483：过滤统一收敛到 _scopedRepoList，渲染入口不得再各自直调 _repoInOrgScope。
+  const paint = funcBody('_paintSidebarRepoOptions');
+  assert.ok(/_scopedRepoList\(repos\)/.test(paint), '渲染前应经唯一作用域入口 _scopedRepoList 过滤');
+  const scoped = funcBody('_scopedRepoList');
+  assert.ok(/_repoInOrgScope\(r, ctx\)/.test(scoped), '_scopedRepoList 应复用 _repoInOrgScope');
   const scope = funcBody('_repoInOrgScope');
   // 个人：全部托管仓库（含被团队组织关联的普通仓库），只排除组织自动仓库
   assert.ok(/if \(ctx\.isPersonal\) \{[\s\S]*return !isOrgRepo;/.test(scope),
@@ -79,13 +80,15 @@ check('仓库下拉按组织作用域过滤', function () {
 
 check('切组织时按目标组织挑仓库', function () {
   const body = funcBody('switchOrg');
-  assert.ok(/function _scopeRepos\(list, _orgId, _isPersonal\)/.test(body),
-    'switchOrg 内部应有组织作用域过滤');
-  assert.ok(/if \(_isPersonal\) \{[\s\S]*return !\(r && \(r\.is_org_repo/.test(body),
-    '个人组织：排除组织自动仓库，但保留被团队组织关联的普通仓库');
+  assert.ok(!/function _scopeRepos\(list, _orgId, _isPersonal\)/.test(body),
+    'switchOrg 不得保留第二份 _scopeRepos 判定（统一走 _scopedRepoList）');
+  assert.ok(/_scopedRepoList\(/.test(body), 'switchOrg 应按目标组织经 _scopedRepoList 过滤');
   const team = body.slice(body.indexOf('function _enterTeamOrgWorkbench'));
-  assert.ok(/_scopeRepos\(\(md && md\.repos\) \|\| \[\], orgId, false\)/.test(team),
+  assert.ok(/_scopedRepoList\(\(md && md\.repos\) \|\| \[\], _teamCtx\)/.test(team),
     '团队组织只从本组织仓库里找组织仓库');
+  const personal = body.slice(body.indexOf('function _loadOrgReposForSwitch'));
+  assert.ok(/_switchCtx = \{ id: String\(orgId\), isPersonal: !!_isPersonal \}/.test(personal),
+    '个人组织：排除组织自动仓库，但保留被团队组织关联的普通仓库');
 });
 
 check('切仓 / 深链落仓后顶栏组织名同步重绘', function () {

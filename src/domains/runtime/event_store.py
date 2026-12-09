@@ -3587,6 +3587,47 @@ def claim_comment_dispatch_guard(repo_key: str, agent_type: str, comment_id: str
                 "VALUES (?,?,?,?,?,?)",
                 (repo_key, agent_type, comment_id, int(event_seq or 0), "", _utc_now_str()))
             ok = c.rowcount == 1
+            if not ok:
+                # Issue #5480：failed/cancelled/timeout 允许立即重派。既有守卫在窗口内
+                # 一律拦截，会把「首派失败后的重投」当成重复派发丢弃。这里读取守卫绑定
+                # 事件的真实状态：失败/取消/超时态 → 原子回收守卫后重新抢占；
+                # 活跃/完成态（含尚未绑定 event_seq=0 的在途占位、事件暂不可见）仍判重复。
+                c.execute(
+                    "SELECT event_seq FROM grape_t_comment_dispatch_guard "
+                    "WHERE repo_key=? AND agent_type=? AND comment_id=? LIMIT 1",
+                    (repo_key, agent_type, comment_id))
+                _g = c.fetchone()
+                _bound_seq = int((_g[0] if _g else 0) or 0)
+                _retryable = False
+                if _bound_seq > 0:
+                    c.execute("SELECT status FROM events WHERE seq=? LIMIT 1",
+                              (_bound_seq,))
+                    _er = c.fetchone()
+                    # 失败态口径与 fingerprint 台账
+                    # （a2a_dispatch_idempotency._claim_dispatch_fingerprint_impl）
+                    # 收敛：绑定事件「不存在」或显式 failed/cancelled/timeout →
+                    # 回收守卫并允许立即重派；活跃/完成态仍判重复。
+                    # 本守卫仅由 pipeline 以 event_seq=seq 调用（事件行已先落库），
+                    # 因此「绑定事件行不存在」不可能是并发在途/守卫先于事件写入，
+                    # 只能是旧事件已被清理/删除——若不回收，窗口内会吞掉合法重派。
+                    # event_seq=0 的在途占位（_bound_seq<=0）保持拦截。
+                    if _er is None:
+                        _retryable = True
+                    elif str(_er[0] or "").strip().lower() in (
+                            "failed", "cancelled", "canceled", "timeout"):
+                        _retryable = True
+                if _retryable:
+                    c.execute(
+                        "DELETE FROM grape_t_comment_dispatch_guard "
+                        "WHERE repo_key=? AND agent_type=? AND comment_id=? AND event_seq=?",
+                        (repo_key, agent_type, comment_id, _bound_seq))
+                    c.execute(
+                        "INSERT OR IGNORE INTO grape_t_comment_dispatch_guard "
+                        "(repo_key, agent_type, comment_id, event_seq, task_id, created_at) "
+                        "VALUES (?,?,?,?,?,?)",
+                        (repo_key, agent_type, comment_id, int(event_seq or 0), "",
+                         _utc_now_str()))
+                    ok = c.rowcount == 1
             db.commit()
         return ok
     except Exception as e:

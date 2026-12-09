@@ -4075,9 +4075,19 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
     if not agent_name:
         raise _a2a_http_error(400, reason_code="missing_agent", retryable=True,
                                  message="missing agent field")
-    if not payload.get("repository"):
-        raise _a2a_http_error(400, reason_code="missing_repository", retryable=True,
-                                 message="missing repository in payload")
+    # Issue #6003：agent/repository 的存在性校验收敛到统一 helper，与后续
+    # account/context 校验共用字段级错误信封（missing_required_fields）。
+    from src.domains.runtime.engine.a2a_entry_validation import (
+        field_error_message as _a2a_field_error_message,
+        missing_required_fields as _a2a_missing_required_fields,
+    )
+    _a2a_identity_missing = _a2a_missing_required_fields(
+        agent_name, payload, fields=("agent", "repository"))
+    if _a2a_identity_missing:
+        raise _a2a_http_error(
+            400, reason_code="missing_required_fields", retryable=True,
+            message=_a2a_field_error_message(_a2a_identity_missing),
+            detail={"missing_fields": _a2a_identity_missing})
     # Issue #5129：锚点由 issue_number 硬性必填放宽为 issue_number / pr_number 至少其一。
     # PR 订阅场景（PR 未关联 Issue）以 pr_number 为锚点按 PR 维度建事件；两者都缺失时
     # 返回可读 4xx + 降级指引，不再裸报 missing issue_number。
@@ -4140,6 +4150,7 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
 
     repository = repository_early  # Issue #382/#395: 已校验为 str，直接复用，不再取原始对象
     # Issue #1668：不再用 repository（仓库属主）兜底 account；解析放到 repo_key/单号回填后。
+    _a2a_account_declared = "account" in payload  # Issue #6003：校验区分「未声明」与「显式空串」
     account = str(payload.get("account", "") or "").strip()
     context = payload.get("context", "")
     issue_number = payload.get("issue_number", "")
@@ -4412,6 +4423,18 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
                 f"vod (repo={repo_key} issue=#{issue_number})")
 
         # 鉴权已在 Issue #5168 补发解析之前完成（见函数开头），此处复用同一结果。
+
+        # Issue #6003：鉴权通过后再复核 account/context 必填字段，避免未认证调用方
+        # 借字段校验探测并泄露数据；缺失时同步 400、不创建半成品事件。
+        _a2a_missing_fields = _a2a_missing_required_fields(
+            agent_name, payload, account=account,
+            account_declared=_a2a_account_declared,
+            fields=("account", "context"))
+        if _a2a_missing_fields:
+            raise _a2a_http_error(
+                400, reason_code="missing_required_fields", retryable=True,
+                message=_a2a_field_error_message(_a2a_missing_fields),
+                detail={"missing_fields": _a2a_missing_fields})
 
         # Issue #3201：接管 active 期间同一 Issue 的 A2A 派发统一拒绝（整 issue 冻结，
         # 不提供 force 旁路）。守门下沉在建 task 出口，这里只负责给出清晰的 409 文案。
@@ -6156,7 +6179,17 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
         if seq:
             try:
                 from src.domains.runtime.pipeline.event_pipeline import _fail_event
-                _fail_event(seq, f"A2A 派发启动异常: {str(e)[:150]}")
+                from src.domains.runtime.engine.a2a_dispatch_compensate import (
+                    manual_redispatch_hint)
+                _fail_event(
+                    seq, f"A2A 派发启动异常: {str(e)[:150]}",
+                    diag={"phase": "dispatch", "code": "a2a_dispatch_exception",
+                          # Issue #6003：入口启动异常未经过补偿，只标人工重派，
+                          # compensation_attempted=False 避免谎称「自动补偿已用尽」。
+                          "manual_redispatch_required": True,
+                          "compensation_attempted": False,
+                          "compensation_exhausted": False,
+                          "suggested_command": manual_redispatch_hint(seq)})
             except Exception:
                 pass
         seq = 0

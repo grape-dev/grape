@@ -138,7 +138,14 @@
     "err_check_failed": "检查失败: {{msg}}",
     "space_label": "所属空间",
     "space_personal": "个人账号（Personal）",
-    "space_hint": "留空 = 建到个人账号下；选中组织/组/子组则建在该空间下。"
+    "space_hint": "留空 = 建到个人账号下；选中组织/组/子组则建在该空间下。",
+    "platform_loading": "正在读取可用平台…",
+    "no_platform_unbound": "暂无可建仓的平台：尚未绑定平台/配置凭据，或该平台不支持建仓。请先绑定平台或配置 PAT 后重试。",
+    "no_platform_cred": "平台凭据已失效，暂时无法建仓。请更新凭据后重试；若该平台本身不支持建仓，则无法在此创建。",
+    "no_platform_failed": "读取可建仓平台失败。请重试，或去绑定 / 更新凭据后再试。",
+    "go_bind": "去绑定 / 更新凭据",
+    "retry": "重试",
+    "err_no_platform": "暂无可建仓的平台，请先绑定平台或配置凭据"
   },
   "brand_sub": "Agentic DevOps",
   "repositories": "仓库",

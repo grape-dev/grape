@@ -307,20 +307,39 @@
           <button class="create-repo-x" @click="closeCreateModal">✕</button>
         </div>
         <form class="create-repo-form" @submit.prevent="submitCreate">
-          <div v-if="platforms.length > 1" class="create-repo-field">
+          <div v-if="createPlatforms.length" class="create-repo-field">
             <label>{{ t('repos.create.platform_label') }} <span class="cr-req">*</span></label>
             <div class="create-repo-platforms">
               <button
-                v-for="p in platforms"
+                v-for="p in createPlatforms"
                 :key="p.key"
                 type="button"
                 class="cr-platform"
                 :class="{ 'cr-platform-act': createModal.provider === p.key }"
+                :aria-pressed="createModal.provider === p.key"
                 @click="selectCreateProvider(p.key)"
               >
                 <span v-html="platformIcon(p.key, 18)"></span> {{ p.name }}
               </button>
             </div>
+          </div>
+          <div v-else class="create-repo-field cr-platform-empty">
+            <label>{{ t('repos.create.platform_label') }}</label>
+            <p v-if="linkLoading || !linkLoaded" class="cr-hint">{{ t('repos.create.platform_loading') }}</p>
+            <template v-else>
+              <p class="cr-empty-text">{{ t(createPlatformEmptyKey) }}</p>
+              <button type="button" class="cr-btn cr-btn-ghost cr-empty-action" @click="goFixCredential">
+                {{ t('repos.create.go_bind') }}
+              </button>
+              <button
+                v-if="linkLoadFailed"
+                type="button"
+                class="cr-btn cr-btn-ghost cr-empty-action"
+                @click="loadPlatformLinks"
+              >
+                {{ t('repos.create.retry') }}
+              </button>
+            </template>
           </div>
           <div class="create-repo-field">
             <label for="crName"
@@ -408,7 +427,7 @@
               id="crSubmit"
               type="submit"
               class="cr-btn cr-btn-primary"
-              :disabled="createModal.submitting"
+              :disabled="createModal.submitting || !createPlatforms.length"
             >
               <span class="cr-btn-txt">{{ t('repos.create.btn_create') }}</span>
               <span v-if="createModal.submitting" class="cr-btn-loading">{{
@@ -426,7 +445,7 @@
 // Batch 14 (repos): legacy shell lobby — renderSelectionShell/renderRepoSelection/renderRepos equivalent.
 // platformIcon SVG generator kept identical (brand color inline). selectRepo stays a window global
 // (app.js/scene-market/templates cross-call). Templates tab renders the TemplatesView child.
-import { providerFromRepoKey } from '../lib/repo-provider.js'
+import { createPlatformChoices, providerFromRepoKey } from '../lib/repo-provider.js'
 import { computed, nextTick, onMounted, reactive, ref } from 'vue'
 import TemplatesView from './TemplatesView.vue'
 
@@ -520,14 +539,7 @@ const avatar = computed(() => (user.value || 'U')[0].toUpperCase())
 // 平台名册（与 arch-weekly-11 d2787875 同源：旧壳 _getAvailablePlatforms 的 cat 兜底）
 const PLATFORM_ORDER = ['gitcode', 'github', 'gitee', 'gitlab']
 const platforms = computed(() => {
-  const bindings = (() => {
-    try {
-      const lu = localStorage.getItem('user') ? JSON.parse(localStorage.getItem('user')) : null
-      return (lu && lu.bindings) || []
-    } catch (e) {
-      return []
-    }
-  })()
+  const bindings = localUserBindings()
   // 平台栏数据源 = 当前账号实际有仓库的平台（repo_key 前缀）∪ 身份绑定（无仓库时兜底）。
   // 不能用 bindings 当权威：PAT 是「仓库执行凭据」、不产生身份行（A2 对象模型），
   // 纯 PAT 平台永远不在 bindings 里 → 平台栏不渲染（platforms.length <= 1）→
@@ -551,6 +563,77 @@ const platforms = computed(() => {
     .sort((a, b) => rank(a) - rank(b) || a.localeCompare(b))
     .map((k) => ({ key: k, name: (typeof window.platformLabel === 'function' ? window.platformLabel(k) : k) }))
 })
+
+// ── create-repo platform set (Issue #6004) ──
+// 新建项目弹窗的可建仓平台来源 = /auth/platform-links.providers（身份绑定 ∪ PAT
+// 可用，服务端已过滤不可用凭据），与仓库列表解耦——已绑定但 0 仓库的平台也能被
+// 选中建首仓。仓库列表顶部筛选栏仍用上面的 `platforms`（Out of Scope，不改口径）。
+const linkProviders = ref([])
+const linkNeedsReauth = ref([])
+const linkCredentialBroken = ref([])
+const linkLoaded = ref(false)
+const linkLoading = ref(false)
+const linkLoadFailed = ref(false)
+const linkSource = ref('')
+function localUserBindings() {
+  try {
+    const lu = localStorage.getItem('user') ? JSON.parse(localStorage.getItem('user')) : null
+    return (lu && lu.bindings) || []
+  } catch (e) {
+    return []
+  }
+}
+const createPlatforms = computed(() => {
+  const label = (k) => (typeof window.platformLabel === 'function' ? window.platformLabel(k) : k)
+  if (!linkLoadFailed.value) {
+    const keys = linkProviders.value.slice()
+    // 服务端关系表降级为 identities 快照时 providers 可能为空 → 补本地身份绑定，
+    // 避免已绑定用户被误判「无可用平台」（与 /auth/platform-links 单一真源口径一致）。
+    if (linkSource.value === 'identities') {
+      localUserBindings().forEach((b) => keys.push(b))
+    }
+    return createPlatformChoices(keys, label, PLATFORM_ORDER)
+  }
+  // 接口失败：回退本地身份绑定 ∪ 仓库前缀，避免平台选择整块消失（保留可重试）。
+  const keys = localUserBindings().slice()
+  platforms.value.forEach((p) => keys.push(p.key))
+  return createPlatformChoices(keys, label, PLATFORM_ORDER)
+})
+// 无可选平台原因：存在坏凭据 = 凭据失效；否则 = 尚未绑定 / 未配置 PAT。
+// 「平台不支持建仓」属于服务端能力事实，空态文案一并提示（见 locale）。
+const createPlatformEmptyKey = computed(() => {
+  if (linkLoadFailed.value) return 'repos.create.no_platform_failed'
+  return linkNeedsReauth.value.length || linkCredentialBroken.value.length
+    ? 'repos.create.no_platform_cred'
+    : 'repos.create.no_platform_unbound'
+})
+function loadPlatformLinks() {
+  linkLoading.value = true
+  return G.API.get('/auth/platform-links')
+    .then((d) => {
+      const payload = d || {}
+      linkProviders.value = Array.isArray(payload.providers) ? payload.providers.slice() : []
+      linkNeedsReauth.value = Array.isArray(payload.needs_reauth) ? payload.needs_reauth.slice() : []
+      linkCredentialBroken.value = Array.isArray(payload.credential_broken)
+        ? payload.credential_broken.slice()
+        : Object.keys(payload.credential_error || {})
+      linkSource.value = String(payload.source || '')
+      linkLoadFailed.value = false
+      linkLoaded.value = true
+    })
+    .catch(() => {
+      // 清空凭据状态，避免上次成功的结果驱动本次失败后的空态原因（陈旧状态）。
+      linkProviders.value = []
+      linkNeedsReauth.value = []
+      linkCredentialBroken.value = []
+      linkSource.value = ''
+      linkLoadFailed.value = true
+      linkLoaded.value = true
+    })
+    .finally(() => {
+      linkLoading.value = false
+    })
+}
 const hostedCount = computed(() => repos.value.filter((r) => r.is_hosted).length)
 const hasUnhostedRepos = computed(() => repos.value.some((r) => !r.is_hosted))
 // 三态空态：仅当「只看已托管」选中、确实没有已托管仓库、且存在未托管候选时，
@@ -908,7 +991,11 @@ function hostAndSelect(r, event) {
       })
       .catch((e) => {
         // Issue #455：后端 error_code 明确映射——403 属权限/归属，502 类属上游可重试
-        const code = (e && (e.error_code || (e.detail && e.detail.error_code))) || ''
+        const _det = (e && e.detail) || {}
+        const code = (e && (e.error_code || _det.error_code)) || ''
+        // Issue #5472：失败阶段与原因必须可见（不再只给笼统「托管失败」）。
+        const _stage = _det.step ? ' [' + _det.step + ']' : ''
+        const _reason = _det.message || (e && e.message) || ''
         let toastMsg
         if (code === 'PERMISSION_DENIED' || code === 'TOKEN_PERMISSION_INSUFFICIENT') {
           toastMsg = t('repos.host.permission_denied')
@@ -922,11 +1009,11 @@ function hostAndSelect(r, event) {
           const _minutes = _retry > 0 ? Math.max(1, Math.ceil(_retry / 60)) : 1
           toastMsg = t('repos.host.rate_limited', { minutes: _minutes })
         } else if (String(code).indexOf('UPSTREAM_') === 0) {
-          toastMsg = t('repos.host.upstream_error', { msg: (e && e.message) || '' })
+          toastMsg = t('repos.host.upstream_error', { msg: _reason })
         } else {
-          toastMsg = t('repos.sync.host_failed', { msg: (e && e.message) || '' })
+          toastMsg = t('repos.sync.host_failed', { msg: _reason })
         }
-        G.app.showToast(toastMsg)
+        G.app.showToast(toastMsg + _stage)
       })
   }
   if (G.window._grapeConfirm) {
@@ -1061,15 +1148,29 @@ function openCreateModal() {
   createModal.desc = ''
   createModal.vis = 'private'
   createModal.submitting = false
-  createModal.provider = platforms.value.length > 0 ? platforms.value[0].key : 'gitcode'
+  // 默认平台取「绑定 ∪ PAT 可用」集合的首位（固定优先级排序，与旧口径一致）；
+  // 集合尚未加载时先留空，loadPlatformLinks 返回后校正（见 syncCreateProvider）。
+  createModal.provider = createPlatforms.value.length > 0 ? createPlatforms.value[0].key : ''
   createModal.space = ''
   createModal.spaces = []
-  loadCreateTargets(createModal.provider)
+  if (createModal.provider) loadCreateTargets(createModal.provider)
   createModal.open = true
   document.body.style.overflow = 'hidden'
+  loadPlatformLinks().then(syncCreateProvider)
   nextTick(() => {
     if (crNameRef.value) setTimeout(() => crNameRef.value.focus(), 60)
   })
+}
+// 链接数据刷新后：若当前 provider 已不在可建仓集合（首次打开/绑定变化），校正为首位；
+// 仍在集合内（含单平台）则保持不动，避免覆盖用户已选平台。
+function syncCreateProvider() {
+  if (!createModal.open) return
+  const keys = createPlatforms.value.map((p) => p.key)
+  if (createModal.provider && keys.indexOf(createModal.provider) >= 0) return
+  createModal.provider = keys.length ? keys[0] : ''
+  createModal.space = ''
+  createModal.spaces = []
+  loadCreateTargets(createModal.provider)
 }
 function selectCreateProvider(key) {
   if (createModal.provider === key) return
@@ -1101,6 +1202,10 @@ function closeCreateModal() {
 function submitCreate() {
   const name = (createModal.name || '').trim()
   if (!name) return G.app.showToast(t('repos.create.err_no_name'))
+  // 无可建仓平台时不发无效请求（空态已提示原因与动作）
+  if (!createModal.provider || !createPlatforms.value.length) {
+    return G.app.showToast(t('repos.create.err_no_platform'))
+  }
   if (createModal.submitting) return
   createModal.submitting = true
   const _space = (createModal.space || '').trim()
@@ -1131,6 +1236,8 @@ function submitCreate() {
             G.app.showToast(t('repos.create.success', { name: r.full_name || name }))
           }
           closeCreateModal()
+          // 新仓库可能让平台集合同步（PAT/绑定状态刷新）——重拉链接，保持选择区准确
+          loadPlatformLinks()
           // R13.1: partial refresh — force sync then re-render list (no full reload)
           G.API.post('/repos/sync')
             .then((d) => {
@@ -1209,6 +1316,8 @@ onMounted(() => {
   } catch (e) {
     /* ignore */
   }
+  // Issue #6004：新建项目弹窗平台集合来源（绑定 ∪ PAT 可用），与仓库列表解耦
+  if (typeof loadPlatformLinks === 'function') loadPlatformLinks()
 })
 
 defineExpose({
@@ -1223,6 +1332,16 @@ defineExpose({
 </script>
 
 <style scoped>
+/* 无可建仓平台空态（Issue #6004）：给出原因 + 去绑定/更新凭据动作，禁止静默空白 */
+.cr-platform-empty .cr-empty-text {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--t2);
+}
+.cr-platform-empty .cr-empty-action {
+  margin-top: 10px;
+}
 /* 所属空间说明改为问号图标（title 提示），不再占一整行文案 */
 .cr-help {
   display: inline-flex;

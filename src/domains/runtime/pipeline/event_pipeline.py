@@ -2408,6 +2408,19 @@ def _pr_number_from_url(*values) -> str:
     return ""
 
 
+_PR_NOTEABLE_TYPES = {"mergerequest", "merge_request", "pullrequest", "pull_request"}
+
+
+def _is_note_on_merge_request(payload: dict) -> bool:
+    """payload 是否是「挂在 MR/PR 上的 Note Hook」（noteable_type=MergeRequest 等）。
+
+    Issue #5468 复审：重派事件经 `_load_event` 重建后 event_type 恒为 `a2a_event`，
+    不能只靠事件类型识别 Note Hook——必须同时按 payload 的 noteable_type 判定，
+    才能沿用 noteable_iid 而非评论 id。
+    """
+    return _noteable_type(payload) in _PR_NOTEABLE_TYPES
+
+
 def _extract_pr_number(evt: dict, payload: dict, event_type: str) -> tuple[str, str]:
     """Issue #1579：统一 PR 号解析链，note_hook_pr 与普通事件共用同一来源。
 
@@ -2421,6 +2434,10 @@ def _extract_pr_number(evt: dict, payload: dict, event_type: str) -> tuple[str, 
     是显式 PR 号来源，始终可信；pull_request / merge_request / object_attributes
     等对象结构来源只对 PR/MR 实体事件开放。Issue Hook 的 object_attributes 就是
     该 Issue 自身，其 iid 即 Issue 编号，不得落入 PR 号候选链。
+
+    Issue #5468 复审：Note Hook 的顶层 `pr_number` 可能已被 `ensure_pr_review_meta`
+    用评论 id 污染（旧事件），因此 note 上下文必须先取 `noteable_iid`，且不采信
+    `object_attributes.iid`（评论 id）与旧顶层 `payload.pr_number`。
     """
     payload = _as_payload_dict(payload)
     merge_req = payload.get("merge_request")
@@ -2436,13 +2453,40 @@ def _extract_pr_number(evt: dict, payload: dict, event_type: str) -> tuple[str, 
     ]
     # 单次解析只判定一次实体类型，避免重复解析（Issue #1802 复审）
     is_pr_entity = _is_pr_entity_event(event_type, payload)
+    # Issue #5468：重派事件经 `_load_event` 重建后 event_type 恒为 a2a_event，Note Hook
+    # 需按 payload.noteable_type 识别；而原生 note_hook_pr 的顶层 pr_number 仍是可信
+    # 显式来源（Issue #1579），两者候选顺序不同。
+    _note_hook_event = str(event_type or "").strip().lower() in _NOTE_HOOK_EVENT_TYPES
+    note_ctx = _note_hook_event or _is_note_on_merge_request(payload)
     if is_pr_entity:
         # GitHub PR 讨论的 issue_comment 把 PR 实体放在 issue 对象里，
         # issue.number 即真实 PR 号（与 issue_id 解析刻意分离，Issue #5302 A4）。
         issue_obj = payload.get("issue")
-        if isinstance(issue_obj, dict) and issue_obj.get("pull_request"):
-            candidates.append(issue_obj.get("number", issue_obj.get("iid")))
-        if str(event_type or "").strip().lower() in _NOTE_HOOK_EVENT_TYPES:
+        _issue_pr = (issue_obj.get("number", issue_obj.get("iid"))
+                     if isinstance(issue_obj, dict) and issue_obj.get("pull_request")
+                     else None)
+        if note_ctx and not _note_hook_event:
+            # Issue #5468：重建事件的顶层 pr_number 可能已被 ensure_pr_review_meta 用
+            # 评论 id 污染，noteable_iid 必须先于旧顶层 pr_number。
+            candidates = []
+            if _noteable_type(payload) != "issue":
+                candidates.append(obj_attrs.get("noteable_iid"))
+            candidates.extend([
+                merge_req.get("iid"),
+                merge_req.get("number"),
+                pull_req.get("iid"),
+                pull_req.get("number"),
+            ])
+            candidates.extend([
+                evt.get("_pr_sub_pr_number"),
+                payload.get("pr_number"),
+            ])
+            if _issue_pr is not None:
+                candidates.append(_issue_pr)
+        elif note_ctx:
+            # Issue #1579：原生 note_hook_pr 的顶层 pr_number 是显式可信来源，优先于结构化对象。
+            if _issue_pr is not None:
+                candidates.append(_issue_pr)
             candidates.extend([
                 merge_req.get("iid"),
                 merge_req.get("number"),
@@ -2453,6 +2497,8 @@ def _extract_pr_number(evt: dict, payload: dict, event_type: str) -> tuple[str, 
             if _noteable_type(payload) != "issue":
                 candidates.append(obj_attrs.get("noteable_iid"))
         else:
+            if _issue_pr is not None:
+                candidates.append(_issue_pr)
             candidates.extend([
                 pull_req.get("number"),
                 pull_req.get("iid"),
@@ -2525,6 +2571,85 @@ def _read_review_point_references(repo_key: str, issue_number) -> str:
         return ""
 
 
+# Issue #5468：PR 订阅伪 issue_id（`#pr_<PR号>_<scene_id>`）反向解析 PR 号。
+_PR_SUB_ISSUE_ID_NUM_RE = re.compile(r"^pr_(\d+)(?:_|$)")
+
+
+def _pr_number_from_pr_sub_issue_id(value) -> str:
+    """从 PR 订阅伪 issue_id 解析 PR 号（`pr_257_scene` → `257`）；非法返回空串。"""
+    match = _PR_SUB_ISSUE_ID_NUM_RE.match(str(value or "").strip().lstrip("#"))
+    if not match or match.group(1) == "0":
+        return ""
+    return match.group(1)
+
+
+def _pr_sub_env_context(evt: dict, payload: dict, issue_num: str) -> bool:
+    """是否 PR 订阅派发上下文（Issue #5468）。
+
+    兼容三种形态：派发期带 `_pr_sub_scene_id`/`_pr_sub_pr_number`/`_pr_sub_linked_issue`、
+    payload 持久化了 `_pr_sub_linked_issue`、以及旧派发仅有伪 issue_id（`pr_<N>_<scene>`）。
+    """
+    if (evt.get("_pr_sub_scene_id") or evt.get("_pr_sub_pr_number")
+            or evt.get("_pr_sub_linked_issue")):
+        return True
+    if isinstance(payload, dict) and payload.get("_pr_sub_linked_issue") not in (None, ""):
+        return True
+    return str(issue_num or "").startswith("pr_")
+
+
+def _pr_sub_linked_issue_num(evt: dict, payload: dict) -> str:
+    """PR 订阅事件关联的真实 Issue 编号（原生 ident，无 # 前缀）；无关联返回空串。
+
+    伪 issue_id（`pr_<PR号>_<scene>`）不承载真实 Issue，必须走显式 `_pr_sub_linked_issue`
+    字段（派发期写入并随订阅事件 payload 持久化），避免把 PR 号误当 Issue 号。
+    """
+    for candidate in (
+        evt.get("_pr_sub_linked_issue"),
+        (payload or {}).get("_pr_sub_linked_issue") if isinstance(payload, dict) else "",
+    ):
+        value = str(candidate or "").strip().lstrip("#")
+        if _is_native_issue_ident(value):
+            return value
+    return ""
+
+
+def _repo_token_for_linked_issue(repo_key: str) -> str:
+    """取仓库 bot token（仅供关联 Issue API 兜底；失败返回空串，不阻断派发）。"""
+    try:
+        from src.domains.mgmt.public import get_repo_token_with_refresh
+        return get_repo_token_with_refresh(repo_key) or ""
+    except Exception:
+        return ""
+
+
+def _resolve_pre_issue_id(event_type: str, payload: dict, repo_key: str,
+                          evt_issue_id: str = "", api_token: str = "") -> str:
+    """run_pipeline 早期 issue_id 解析（skipped 审计 + PR 订阅关联 Issue）。
+
+    PR 类事件只用 `resolve_pr_issue_id`（分支 issue-N > 标题 #N > issues 最大 >
+    PR 详情 API），**不用** `resolve_issue_id`：
+    - Issue #5468 A：Note Hook 的 `object_attributes.iid` 是评论自身 id，
+      `resolve_issue_id` 会把它当 Issue 号（`_is_pr_payload` 对纯 note payload 判 False），
+      误注入 ISSUE_NUMBER 并误建 Issue 卡片；
+    - Issue #5468 B：`resolve_issue_id` 只取 issues 列表最大，会把正文背景引用 Issue
+      当目标，与主路由 `resolve_pr_issue_id` 口径分叉。
+    Issue 类/其它事件保持 `resolve_issue_id` 语义。
+
+    Issue #5468 复审：重派事件经 `_load_event` 重建后 event_type 恒为 `a2a_event`
+    （无 `type` 键），不能只看事件类型白名单；payload 带 PR/MR 实体结构
+    （noteable_type=MergeRequest、merge_request/pull_request、source_branch 等）时
+    同样走 PR 专用解析，避免 Note Hook 评论 id / issues 背景引用被当 Issue 号。
+    """
+    if not isinstance(payload, dict):
+        payload = {}
+    if event_type in PR_EVENT_TYPES or _is_pr_entity_event(event_type, payload):
+        try:
+            return str(resolve_pr_issue_id(payload, api_token, repo_key=repo_key) or "").strip()
+        except Exception:
+            return ""
+    return str(resolve_issue_id(payload) or evt_issue_id or "").strip()
+
+
 def _inject_issue_pr_env(env_extra: dict, evt: dict, repo_key: str,
                          agent_type: str = "") -> None:
     """Issue #528：ISSUE_NUMBER/PR_NUMBER 仅注入纯数字值。
@@ -2550,33 +2675,56 @@ def _inject_issue_pr_env(env_extra: dict, evt: dict, repo_key: str,
     Issue #1802：无真实关联 PR 时静默不注入 PR_NUMBER（不写占位值）。
     仅 PR/MR 实体事件解析失败保留 PR_NUMBER_PARSE_FAILED=1 告警；Issue 实体事件
     本就不该有 PR，不写告警，避免把「Issue 无 PR」误报成解析故障。
+
+    Issue #5468：PR 订阅派发的伪 issue_id 不承载真实 Issue 号，关联 Issue 改由派发期
+    写入并随订阅 payload 持久化的 `_pr_sub_linked_issue` 承载：有则注入数字
+    ISSUE_NUMBER；无关联时显式 `ISSUE_NUMBER=""` + `ISSUE_NUMBER_MISSING=1`（区分
+    「无关联」与「派发缺失」）。PR 号在 `_pr_sub_pr_number` 缺失时再由伪 issue_id
+    （`pr_<PR号>_<scene>`）兜底解析，保证新旧派发都能拿到纯数字 PR_NUMBER。
     """
-    _issue_num = str(evt.get("issue_id", "") or (evt.get("payload", {}) or {}).get("issue_number", "") or "").lstrip("#")
+    _payload = _as_payload_dict(evt.get("payload", {}))
+    _event_type = str(evt.get("type", "") or evt.get("event_type", "") or "")
+    _issue_num = str(evt.get("issue_id", "") or (_payload.get("issue_number", "") if isinstance(_payload, dict) else "") or "").lstrip("#")
+    _pr_sub_ctx = _pr_sub_env_context(evt, _payload, _issue_num)
     # S75：ident 归一门槛（原 isdigit 把 gitee IK* 整族拒在 ISSUE_NUMBER 门外）——
     # 纯数字照旧数字路径；IK* 字符串 ident 走 ident 路径注入；PR 伪 id 仍不注入。
-    if _is_native_issue_ident(_issue_num):
-        env_extra["ISSUE_NUMBER"] = _issue_num
+    # PR 订阅伪 id 场景：真实关联 Issue 走 `_pr_sub_linked_issue`（Issue #5468）。
+    _effective_issue_num = (
+        _issue_num if _is_native_issue_ident(_issue_num)
+        else (_pr_sub_linked_issue_num(evt, _payload) if _pr_sub_ctx else ""))
+    if _effective_issue_num:
+        env_extra["ISSUE_NUMBER"] = _effective_issue_num
         # 需求卡片 id（issue 表主键）：awaiting-input 等 --issue_id 用（≠ ISSUE_NUMBER）
         # Issue #667：解析为空（run_pipeline step 3.2 被提前 return / 旁路失败未落行）时，
         # 先 ensure_issue_task 补建行再重解析——事件本身即 Issue 存在性证据，无需额外 VCS 校验。
-        _card_id = resolve_issue_card_id(repo_key, _issue_num)
+        _card_id = resolve_issue_card_id(repo_key, _effective_issue_num)
         if not _card_id:
             try:
                 from src.api.issues_center import ensure_issue_task
                 _oa = (evt.get("payload", {}) or {}).get("object_attributes", {})
                 _t = str(evt.get("title", "") or (isinstance(_oa, dict) and _oa.get("title", "") or "") or "")
-                ensure_issue_task(repo_key, _native_issue_number(_issue_num), title=_t, event_type=evt.get("event_type", ""))
-                _card_id = resolve_issue_card_id(repo_key, _issue_num)
+                ensure_issue_task(repo_key, _native_issue_number(_effective_issue_num), title=_t, event_type=evt.get("event_type", ""))
+                _card_id = resolve_issue_card_id(repo_key, _effective_issue_num)
                 if _card_id:
-                    log.info(f"Pipeline env: issue #{_issue_num} card row missing, backfilled id={_card_id} (Issue #667)")
+                    log.info(f"Pipeline env: issue #{_effective_issue_num} card row missing, backfilled id={_card_id} (Issue #667)")
             except Exception as _e:
-                log.warning(f"Pipeline env: backfill issue card #{_issue_num} failed: {_e}")
+                log.warning(f"Pipeline env: backfill issue card #{_effective_issue_num} failed: {_e}")
         env_extra["GRAPE_ISSUE_ID"] = _card_id
+    elif _pr_sub_ctx:
+        # Issue #5468：无关联 Issue 显式置空并标注，避免与「变量缺失」混淆。
+        env_extra["ISSUE_NUMBER"] = ""
+        env_extra["ISSUE_NUMBER_MISSING"] = "1"
+        log.info(f"Pipeline env: PR subscription has no linked Issue "
+                 f"(issue_id='{_issue_num or '-'}', repo={repo_key}); "
+                 f"ISSUE_NUMBER explicitly empty (Issue #5468)")
     elif _issue_num:
         log.info(f"Pipeline env: non-numeric issue_id '{_issue_num}', skip ISSUE_NUMBER/GRAPE_ISSUE_ID injection (Issue #528)")
-    _payload = _as_payload_dict(evt.get("payload", {}))
-    _event_type = str(evt.get("type", "") or evt.get("event_type", "") or "")
     _pr_num, _pr_source = _extract_pr_number(evt, _payload, _event_type)
+    if not _pr_num and _pr_sub_ctx:
+        # Issue #5468：`_pr_sub_pr_number` 未携带时，从伪 issue_id 反解 PR 号。
+        _pseudo_pr = _pr_number_from_pr_sub_issue_id(_issue_num)
+        if _pseudo_pr:
+            _pr_num, _pr_source = _pseudo_pr, "pr_sub_issue_id"
     if _pr_num and _pr_source == "url" and not _pr_number_exists(repo_key, _pr_num):
         log.warning(f"Pipeline env: PR #{_pr_num} resolved from event URL does not exist "
                     f"(issue=#{_issue_num or '-'} repo={repo_key}); skip PR_NUMBER injection")
@@ -2603,6 +2751,9 @@ def _inject_issue_pr_env(env_extra: dict, evt: dict, repo_key: str,
         elif _pr_source == "review_references":
             log.info(f"Pipeline env: PR #{_pr_num} resolved from issue_comment "
                      f"review_point.references (issue=#{_issue_num or '-'}, repo={repo_key})")
+        elif _pr_source == "pr_sub_issue_id":
+            log.info(f"Pipeline env: PR #{_pr_num} resolved from PR subscription "
+                     f"pseudo issue_id (issue_id='{_issue_num}', repo={repo_key}; Issue #5468)")
         # Issue #4842：把被审 PR 的 head ref / head sha 注入任务 env。QA（及所有复核
         # 被审 PR 的 agent）物化会话 worktree 必须以该 sha 为检出锚点，不能只凭分支名
         # 复用落后本地 ref（旧树跑门禁会把未触碰文件报成 new finding）。
@@ -2688,6 +2839,22 @@ def _inject_issue_pr_env(env_extra: dict, evt: dict, repo_key: str,
                 env_extra["GRAPE_REVIEW_HEAD_SHA_SOURCE"] = _head_source
             if _final_ref:
                 env_extra["GRAPE_REVIEW_HEAD_REF"] = _final_ref
+        # Issue #5514：派发卡片目标 base sha 快照 → 任务 env，下游 non_ff/conflict
+        # 以快照为基准，不再拿实时 tip 判定。payload/evt._env_extra 已有值时不覆盖。
+        try:
+            from src.kernel.sha_snapshot import (
+                non_ff_basis, target_base_ref_from_payload,
+            )
+            _base_sha = (non_ff_basis(_payload)
+                         or non_ff_basis(evt.get("_env_extra") or {}))
+            _base_ref = (target_base_ref_from_payload(_payload)
+                         or target_base_ref_from_payload(evt.get("_env_extra") or {}))
+            if _base_sha:
+                env_extra.setdefault("GRAPE_TARGET_BASE_SHA", _base_sha)
+            if _base_ref:
+                env_extra.setdefault("GRAPE_TARGET_BASE_REF", _base_ref)
+        except Exception as _base_e:  # noqa: BLE001 - 快照缺失不阻断 env 组装
+            log.debug(f"Pipeline env: target base sha resolve failed: {_base_e}")
     elif _is_pr_entity_event(_event_type, _payload):
         log.warning(f"Pipeline env: {_event_type or 'pr'} PR number parse failed "
                     f"(issue=#{_issue_num or '-'}, title={evt.get('title', '') or '-'})")
@@ -2909,6 +3076,13 @@ def resolve_pr_issue_id(payload: dict, api_token: str = "", repo_key: str = "") 
     obj = payload.get("object_attributes", {}) or {}
     pr_obj = payload.get("pull_request", {}) or payload.get("merge_request", {}) or {}
     _pr_self_num = str(obj.get("iid", obj.get("number", "")) or pr_obj.get("number", "")).lstrip("#")
+    # Issue #5468 A：Note Hook 的 object_attributes.iid 是评论自身 id，PR 号在 noteable_iid。
+    # 自引用检测与 API 兜底都必须用真实 PR 号，不能把评论 id 当 PR 号。
+    _is_note_hook = _noteable_type(payload) in ("mergerequest", "merge_request")
+    if _is_note_hook:
+        _note_pr = str(obj.get("noteable_iid", "") or "").lstrip("#")
+        if _note_pr:
+            _pr_self_num = _note_pr
 
     # 1. 分支名 issue-N（Issue #680 强信号，最优先）
     branch = obj.get("source_branch", "") or obj.get("ref", "")
@@ -2936,6 +3110,8 @@ def resolve_pr_issue_id(payload: dict, api_token: str = "", repo_key: str = "") 
 
     # 4. 同步调 PR 详情 API（同规则：head.ref 分支 → title → issues 最大）
     pr_number = obj.get("iid", obj.get("number", "")) or pr_obj.get("number", "")
+    if _is_note_hook:
+        pr_number = obj.get("noteable_iid", "") or pr_number
     if pr_number and api_token:
         # Issue #3397：repository.full_name（VCS 实际路径）优先，project 路径回退
         repo = payload.get("repository", {})
@@ -3175,9 +3351,28 @@ def _dispatch_pr_subscription_extra(repo_key: str, evt: dict, event_type: str, m
         _payload = evt.get("payload", {}) or {}
         _pr_obj = _payload.get("pull_request", {}) or _payload.get("merge_request", {}) or {}
         _obj_attrs = _payload.get("object_attributes", {}) or {}
-        _pr_num = _pr_obj.get("number", _pr_obj.get("iid", "")) or _obj_attrs.get("iid", "")
+        # Issue #5468：note hook 的 object_attributes.iid 是评论 id，PR 号取
+        # noteable_iid；统一走 _extract_pr_number 避免各路径口径分叉。
+        _pr_num, _ = _extract_pr_number(evt, _payload, event_type)
+        if not _pr_num:
+            _pr_num = _pr_obj.get("number", _pr_obj.get("iid", "")) or _obj_attrs.get("iid", "")
         if _pr_num:
             _extra_evt["_pr_sub_pr_number"] = _pr_num
+        # Issue #5468：把真实关联 Issue 带进订阅派发事件（伪 issue_id 不承载编号），
+        # 存量事件缺该字段时按 payload 再解析一次，保证 ISSUE_NUMBER 注入正确。
+        _linked_issue = str(evt.get("_pr_sub_linked_issue") or "").strip().lstrip("#")
+        if not _linked_issue:
+            _linked_issue = _pr_sub_linked_issue_num(evt, _payload)
+        if not _linked_issue:
+            # Issue #5468 Optional C：存量事件缺字段时带 token 再解析一次，
+            # 让 API-only 关联 Issue 在 extra 路径也能解析（与主路由同口径）。
+            _linked_issue = str(_resolve_pre_issue_id(
+                event_type, _payload, repo_key,
+                api_token=_repo_token_for_linked_issue(repo_key)) or "").strip().lstrip("#")
+        if _linked_issue and _is_native_issue_ident(_linked_issue):
+            _extra_evt["_pr_sub_linked_issue"] = _linked_issue
+        else:
+            _linked_issue = ""
         # 构造伪 issue_id（带 scene_id 区分）
         _pseudo_id = f"#pr_{_pr_num}_{scene_id}" if _pr_num else ""
         # 创建事件
@@ -3189,6 +3384,9 @@ def _dispatch_pr_subscription_extra(repo_key: str, evt: dict, event_type: str, m
         from src.domains.runtime.engine.qa_verdict_dispatch_guard import ensure_pr_review_meta
         _qa_payload = ensure_pr_review_meta(
             _payload_with_account(evt.get("payload"), _a2a_actor))
+        if _linked_issue:
+            # 持久化到订阅事件 payload：重派/重入时仍能恢复 ISSUE_NUMBER（Issue #5468）。
+            _qa_payload["_pr_sub_linked_issue"] = _linked_issue
         seq = append_event(
             repo_key=repo_key, event_type="a2a_event",
             title=_title, issue_id=_pseudo_id, source="a2a",
@@ -3287,7 +3485,23 @@ def _dispatch_pr_subscription_redispatch(evt: dict, seq: int, scene_id: str) -> 
             _payload = _json.loads(_payload)
         _pr_obj = _payload.get("pull_request", {}) or _payload.get("merge_request", {}) or {}
         _obj_attrs = _payload.get("object_attributes", {}) or {}
-        _pr_num = _pr_obj.get("number", _pr_obj.get("iid", "")) or _obj_attrs.get("iid", "")
+        # Issue #5468：note hook 的 object_attributes.iid 是评论 id，PR 号取
+        # noteable_iid；统一走 _extract_pr_number 避免各路径口径分叉。
+        _pr_num, _ = _extract_pr_number(
+            evt, _payload, str(evt.get("type", "") or evt.get("event_type", "") or ""))
+        if not _pr_num:
+            _pr_num = _pr_obj.get("number", _pr_obj.get("iid", "")) or _obj_attrs.get("iid", "")
+        # Issue #5468：重派同样恢复真实关联 Issue（优先事件 payload 持久化值，
+        # 存量事件缺失时带 token 按 payload 重新解析，走 API 兜底）。
+        _linked_issue = str(evt.get("_pr_sub_linked_issue")
+                            or (_payload.get("_pr_sub_linked_issue") if isinstance(_payload, dict) else "")
+                            or "").strip().lstrip("#")
+        if not _linked_issue:
+            _linked_issue = str(_resolve_pre_issue_id(
+                str(evt.get("type", "") or evt.get("event_type", "") or ""), _payload, repo_key,
+                api_token=_repo_token_for_linked_issue(repo_key)) or "").strip().lstrip("#")
+        if not _is_native_issue_ident(_linked_issue):
+            _linked_issue = ""
 
         # 伪 issue_id（跟 _dispatch_pr_subscription_extra 一致）
         _pseudo_id = f"#pr_{_pr_num}_{scene_id}" if _pr_num else ""
@@ -3313,6 +3527,8 @@ def _dispatch_pr_subscription_redispatch(evt: dict, seq: int, scene_id: str) -> 
         _extra_evt["_pr_sub_engine_ids"] = qa_engine_ids
         if _pr_num:
             _extra_evt["_pr_sub_pr_number"] = _pr_num
+        if _linked_issue:
+            _extra_evt["_pr_sub_linked_issue"] = _linked_issue
 
         # Phase 3 (#699)：direct 即时执行已移除，统一入队（status=queued）由本机引擎
         # local_claimer 认领执行；broadcast 与 direct 分派收敛为同一条 _enqueue_pipeline_task。
@@ -3862,18 +4078,24 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
                         f"repo={repo_key}: {_ac_e}")
 
     # Issue #89: 提前解析 issue_id 供 skipped 事件审计（所有提前 return 路径共用）
-    _pre_issue_id = resolve_issue_id(evt.get("payload", {}) or {}) or evt.get("issue_id", "")
+    # Issue #5468 A/B：PR 类事件走 PR 专用解析，排除 Note Hook 评论 id / issues 列表
+    # 背景引用；API 兜底带 token，确保 API-only 关联 Issue 在此也能解析。
+    _pre_payload = evt.get("payload", {}) or {}
+    _pre_pr_token = _repo_token_for_linked_issue(repo_key) if event_type in PR_EVENT_TYPES else ""
+    _pre_issue_id = _resolve_pre_issue_id(
+        event_type, _pre_payload, repo_key, evt.get("issue_id", ""), _pre_pr_token)
     try:
         from src.kernel.config import issue_var
         if _pre_issue_id:
             issue_var.set(_pre_issue_id)
     except Exception:
         pass
-    if not _pre_issue_id and event_type in PR_EVENT_TYPES:
-        try:
-            _pre_issue_id = resolve_pr_issue_id(evt.get("payload", {}) or {}, repo_key=repo_key) or ""
-        except Exception:
-            pass
+    # Issue #5468：PR 订阅事件的伪 issue_id 不承载真实 Issue 号，提前把关联 Issue
+    # 挂到事件上，供 PR 订阅派发（含多场景 extra / 重派）注入数字 ISSUE_NUMBER。
+    if event_type in PR_EVENT_TYPES and _pre_issue_id:
+        _pre_linked = str(_pre_issue_id).lstrip("#")
+        if _is_native_issue_ident(_pre_linked):
+            evt["_pr_sub_linked_issue"] = _pre_linked
 
     if not evt["repository"] or event_type == "unknown":
         log.info(f"Pipeline skipped: repository='{evt['repository']}' or event_type='{event_type}' not recognized")
@@ -4895,9 +5117,8 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
     # 提前解析 issue_id + 场景（所有路径都需要，pick_engine 用 _issue_scene 选引擎）
     _issue_scene = "default"
     _issue_scene_uid = 0
-    _early_issue_id = resolve_issue_id(evt.get("payload", {}) or {}) or evt.get("issue_id", "")
-    if not _early_issue_id and event_type in PR_EVENT_TYPES:
-        _early_issue_id = resolve_pr_issue_id(evt.get("payload", {}) or {}, repo_key=repo_key) or ""
+    _early_issue_id = _resolve_pre_issue_id(
+        event_type, evt.get("payload", {}) or {}, repo_key, evt.get("issue_id", ""), _pre_pr_token)
     if _early_issue_id:
         try:
             from src.api.session_store import get_issue_scene
@@ -5020,14 +5241,13 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
 
     # 4. 查找 Agent 配置（backend + skill），找不到则不处理
     payload = evt.get("payload", {})
-    if event_type in ("note_hook_pr", "pull_request_opened", "pull_request_updated", "pull_request_merged"):
+    if event_type in PR_EVENT_TYPES:
         # PR 类事件：仅用 resolve_pr_issue_id（title/分支/issues 列表/PR 详情 API）。
         # 不用 resolve_issue_id——GitCode MR payload 的 object_attributes.iid 是 PR 号，
-        # 会误当 issue_id（_is_pr_payload 只识别带 pull_request/issues 键的 payload）。
+        # 会误当 issue_id（_is_pr_payload 只识别带 pull_request/issues 键的 payload）；
+        # Note Hook 的 iid 是评论 id（Issue #5468 A/B）。
         try:
-            from src.domains.mgmt.public import get_repo_token_with_refresh  # 跨域走 owner public
-            _pr_api_token = get_repo_token_with_refresh(repo_key) or ""
-            _pr_issue = resolve_pr_issue_id(payload, _pr_api_token, repo_key=repo_key)
+            _pr_issue = resolve_pr_issue_id(payload, _pre_pr_token, repo_key=repo_key)
             if _pr_issue:
                 issue_id = _pr_issue
                 log.info(f"Pipeline: PR 关联 Issue -> {issue_id}")
@@ -5043,7 +5263,9 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
     if not issue_id and evt.get("_pr_sub_scene_id"):
         pr_obj = payload.get("pull_request", {}) or payload.get("merge_request", {}) or {}
         obj_attrs = payload.get("object_attributes", {}) or {}
-        pr_num = pr_obj.get("number", pr_obj.get("iid", "")) or obj_attrs.get("iid", "")
+        pr_num, _ = _extract_pr_number(evt, payload, event_type)
+        if not pr_num:
+            pr_num = pr_obj.get("number", pr_obj.get("iid", "")) or obj_attrs.get("iid", "")
         if pr_num:
             _sub_scene = evt["_pr_sub_scene_id"]
             issue_id = f"#pr_{pr_num}_{_sub_scene}"
@@ -5389,6 +5611,56 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
     if _skip_dispatch_for_takeover(repo_key, seq, issue_id, agent_type):
         result["skipped"] = "already_taken_over"
         return result
+
+    # Issue #5480：评论派发语义幂等闸门——以「repo_key + issue_number + 平台评论对象
+    # id + 目标 agent」为键（id 缺失回退正文 sha256），复用 a2a fingerprint 台账但用
+    # 独立命名空间 ``cmtdisp:``。命中即标 skipped + event_skipped 留痕并短路，不建任务段；
+    # 台账读取绑定事件状态，failed/cancelled/timeout 可立即重派、窗口过期可新一轮派发。
+    if event_type in _COMMENT_EVENT_TYPES and seq > 0 and agent_type:
+        try:
+            import hashlib as _hashlib5480
+            from src.api.a2a_dispatch_idempotency import (
+                COMMENT_DISPATCH_DUPLICATE_REASON,
+                bind_comment_dispatch_fingerprint,
+                claim_comment_dispatch_fingerprint,
+                compute_comment_dispatch_fingerprint,
+                record_comment_dispatch_skip,
+            )
+            _note_5480 = _comment_note_text(evt.get("payload", {}) or {})
+            _body_sha_5480 = _hashlib5480.sha256(
+                str(_note_5480 or "").encode("utf-8")).hexdigest()
+            _cfp_5480 = compute_comment_dispatch_fingerprint(
+                repo_key, issue_id, _comment_cid, agent_type, _note_5480)
+            _ckind_5480, _cinfo_5480 = claim_comment_dispatch_fingerprint(
+                repo_key, issue_id, agent_type, _cfp_5480)
+            if _ckind_5480 == "duplicate":
+                from src.api.event_store import mark_comment_dispatch_skipped
+                _hit_seq_5480 = int((_cinfo_5480 or {}).get("seq") or 0)
+                _hit_txt_5480 = str(_hit_seq_5480) if _hit_seq_5480 > 0 else "unknown"
+                _reason_5480 = (f"{COMMENT_DISPATCH_DUPLICATE_REASON}（comment="
+                                f"{_comment_cid or 'sha256'} 已派发，命中事件 seq="
+                                f"{_hit_txt_5480}，本事件 seq={seq} 不再新建任务段）")
+                mark_comment_dispatch_skipped(seq, _reason_5480)
+                record_comment_dispatch_skip(
+                    repo_key, issue_id, agent_type, _cfp_5480, _cinfo_5480 or {},
+                    comment_id=_comment_cid, body_sha256=_body_sha_5480,
+                    event_type=event_type)
+                log.info(f"Pipeline: comment semantic dedup skip — issue={issue_id} "
+                         f"comment={_comment_cid or 'sha256'} hit_seq={_hit_txt_5480} "
+                         f"event_seq={seq}")
+                result["skipped"] = COMMENT_DISPATCH_DUPLICATE_REASON
+                result["idempotent"] = True
+                if _hit_seq_5480 > 0:
+                    result["idempotent_hit_seq"] = _hit_seq_5480
+                else:
+                    result["idempotent_hit_seq_unknown"] = True
+                return result
+            if _ckind_5480 == "claimed":
+                bind_comment_dispatch_fingerprint(repo_key, _cfp_5480, seq,
+                                                  status="running")
+        except Exception as _g5480:
+            # 闸门接入点异常不阻断主派发链路（fail-open）
+            log.warning(f"Pipeline: comment semantic dedup check failed (allow): {_g5480}")
 
     # Issue #4088：派发层先查后派——(repo, agent, comment_id) 幂等守卫。
     # 覆盖幂等键变体重放（#4085 同源不同键，cid 稳定的场景）：命中已有派发记录即
@@ -6195,6 +6467,22 @@ def _fail_event(seq: int, reason: str, exit_code: int = 1, diag: dict = None):
         if _code:
             _result = f"[{_code}] {reason}"
         _phase = str((diag or {}).get("phase") or "dispatch")
+        # Issue #6003：仅「已尝试补偿且仍失败」才渲染「自动补偿已用尽」；
+        # 未尝试补偿的路径（blocked/unknown/入口异常）保留人工重派标记但不谎称耗尽。
+        _manual_redispatch = bool((diag or {}).get("manual_redispatch_required"))
+        _comp_attempted = bool((diag or {}).get("compensation_attempted"))
+        _comp_exhausted = bool((diag or {}).get("compensation_exhausted"))
+        _suggested_command = str((diag or {}).get("suggested_command") or "")
+        if _manual_redispatch:
+            if _comp_exhausted:
+                _suffix = "；需人工重派（自动补偿已用尽）"
+            elif _comp_attempted:
+                _suffix = "；需人工重派（自动补偿未成功）"
+            else:
+                _suffix = "；需人工重派（未尝试自动补偿）"
+            if _suggested_command:
+                _suffix += f"，建议命令: {_suggested_command}"
+            _result = f"{_result}{_suffix}"
         _error_type = _code or {
             "prompt": "PromptBuildError",
             "dispatch": "DispatchError",
@@ -6208,7 +6496,11 @@ def _fail_event(seq: int, reason: str, exit_code: int = 1, diag: dict = None):
             first_frame=str((diag or {}).get("first_frame") or ""),
             # Issue #6048：机器可读失败码落 failure_info.error_code，前端/巡检可直接分流
             # CREATE_TASK_FAILED / NO_TASK_ROW，不再只能靠 error_type=DispatchError 猜。
-            error_code=_code)
+            error_code=_code,
+            manual_redispatch_required=_manual_redispatch,
+            compensation_attempted=_comp_attempted,
+            compensation_exhausted=_comp_exhausted,
+            suggested_command=_suggested_command)
         _now = datetime.now(timezone.utc).isoformat()
         # Issue #6048：终态写库自身失败是第二层 fail-open——重试后仍失败必须补偿直写
         # 最小终态 + ERROR + 指标，绝不让事件停在 running 等 sweeper 用无归因文案判死。

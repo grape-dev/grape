@@ -904,6 +904,18 @@ def _probe_review_gate(repo_key: str, pr_number, payload) -> dict:
         return out
 
 
+def _target_base_sha_from_payload(payload) -> str:
+    """派发卡片的目标 base sha 快照（Issue #5514，统一委托 kernel.sha_snapshot）。"""
+    from src.kernel.sha_snapshot import target_base_sha_from_payload
+    return target_base_sha_from_payload(payload)
+
+
+def _target_base_ref_from_payload(payload) -> str:
+    """派发卡片的目标分支名（展示/审计用，Issue #5514，统一委托 kernel.sha_snapshot）。"""
+    from src.kernel.sha_snapshot import target_base_ref_from_payload
+    return target_base_ref_from_payload(payload)
+
+
 def _build_output_contract(repo_key: str = "") -> str:
     """处理记录输出要求 + 行为约束（所有 DevOps agent 共用，见 agent-runtime-event-full-design.md §8）。
 
@@ -1489,6 +1501,33 @@ def build_devops_agent_prompt(evt, history, oc_session_id, skills, feishu_ctx=No
                      "`repogit.read_file_at_ref_via_api`（VCS contents API ref=<sha>），"
                      "不要用必然失败的 `git show`；\n")
         parts.append("  - 任一形态都应在结论中注明只读降级。\n")
+    # Issue #5514：派发（变基）卡片的目标 base sha 快照。下游 non_ff/conflict
+    # 必须以该快照为基准；实时 tip 推进不得静默推翻已通过的结论。
+    _payload_base = evt.get("payload") if isinstance(evt.get("payload"), dict) else {}
+    _target_base_sha = _target_base_sha_from_payload(_payload_base)
+    _target_base_ref = _target_base_ref_from_payload(_payload_base)
+    _base_unresolved = bool(_payload_base.get("target_base_sha_unresolved"))
+    if _target_base_sha or _payload_base.get("base_sha_mismatch") or _base_unresolved:
+        parts.append("\n## 目标 base sha（派发当刻快照，Issue #5514）\n")
+        if _base_unresolved and not _target_base_sha:
+            parts.append("- ⚠️ 本次未解析到目标 base sha（卡片显式标记 "
+                         "`target_base_sha_unresolved`）；**不得回落实时 tip 判定**，"
+                         "请先按 unresolved 告警并重新解析/重派，再继续 non_ff/conflict。\n")
+        else:
+            parts.append(f"- target_base_sha={_target_base_sha or '-'}"
+                         f"{(' (target_base_ref=' + _target_base_ref + ')') if _target_base_ref else ''}。\n")
+            parts.append("- non_ff / conflict 校验**以该快照为基准**，不得改用目标分支实时 tip；"
+                         "快照不变时判定结果不得因基线推进而反复置 false。\n")
+            parts.append("- push 后应立即复核并合入；若目标分支实时 tip 已与快照不一致，"
+                         "显式记录 `base_sha_mismatch`（旧快照/实时 tip/时点）并触发重派，"
+                         "不得静默让已有 rebase 结果失效。\n")
+        if _payload_base.get("base_sha_mismatch"):
+            parts.append(f"- 本卡片已标记 base_sha_mismatch：snapshot="
+                         f"{_payload_base.get('base_sha_snapshot') or '-'}，live="
+                         f"{_payload_base.get('base_sha_live') or '-'}；"
+                         f"已按实时 tip 重派（base_sha_redispatched="
+                         f"{bool(_payload_base.get('base_sha_redispatched'))}）。\n")
+
     # 关联仓库提示（QA/SRE agent 需要知道关联仓库信息以做联合验证/部署；
     # Issue #6101 QA 复审：coding 也必须知道目标实现仓是其真实落点，否则只在宿主仓空跑）。
     _env_extra_map = evt.get("_env_extra", {}) if isinstance(evt.get("_env_extra"), dict) else {}

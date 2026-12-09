@@ -3132,6 +3132,253 @@ def vcs_user_permission_status(provider: str, token: str, owner: str, repo: str,
     return {"state": "unknown", "is_maintainer": False, "role": "", "access_level": 0}
 
 
+# ── Issue #5472：仓库级 bot 凭据有效性校验 / 失效清理 ──────────────────────
+# 「库里有令牌」不等于「机器人仍有仓库权限」。托管/修复托管/存量修复统一走
+# 本校验；401/403/404 或权限不足判失效，由调用方清理并回落邀请流程。
+_BOT_WRITE_ROLES = ("admin", "maintain", "push")
+# <undecided: 数值 40 为临时工程占位（GitLab access_level 数字枚举未在官方 API
+# 文档明示，存厂商文档缺口）；定案证据缺口见 docs/issue-5472/pending-values.md>
+_BOT_WRITE_ACCESS_LEVEL = 40
+
+
+def _bot_cred_result(state: str, reason: str, http_code: int = 0,
+                     permission=None) -> dict:
+    return {"usable": state == "valid", "state": state, "reason": reason,
+            "http_code": int(http_code or 0), "permission": permission or {}}
+
+
+def validate_repo_bot_credential(provider: str, token: str, owner: str,
+                                 repo: str, bot_username: str = "") -> dict:
+    """校验仓库级 bot 在该仓是否仍有可写权限（Issue #5472）。
+
+    返回 ``{"usable": bool, "state": "valid"|"invalid"|"unknown",
+    "reason": str, "http_code": int, "permission": dict}``。
+
+    判据（与托管邀请口径一致）：
+    - GitHub：GET /repos/{o}/{r} 的 ``permissions`` 含 admin/maintain/push；
+    - Gitee 系（gitcode/gitee）：协作者权限 access_level >= 40（或 permission=admin）；
+    - 401/403/404：明确失效（令牌被吊销 / 机器人已离仓 / 仓库不可见）；
+    - 429/5xx/网络异常：``unknown``——不作失效结论，避免误删有效凭据。
+    """
+    if not token:
+        return _bot_cred_result("invalid", "credential_missing")
+    username = str(bot_username or "").strip()
+    if not username:
+        try:
+            from src.domains.mgmt.vcs import create_provider
+            info = create_provider(provider).verify_token(token) or {}
+            username = str(info.get("login") or info.get("username") or "") if isinstance(info, dict) else ""
+        except Exception as e:  # noqa: BLE001
+            code = _extract_http_code(e)
+            if code in (401, 403, 404):
+                return _bot_cred_result("invalid", "credential_rejected", code)
+            return _bot_cred_result("unknown", "identity_unverifiable", code)
+        if not username:
+            return _bot_cred_result("unknown", "identity_unverifiable")
+
+    try:
+        dialect = _dialect_of(provider)
+    except Exception as e:  # noqa: BLE001
+        log.warning(f"validate_repo_bot_credential: unknown provider {provider}: {e}")
+        return _bot_cred_result("unknown", "provider_unknown")
+
+    if dialect == "github_web":
+        try:
+            import urllib.parse as _up
+            data = _github_req(
+                "GET",
+                f"{_GITHUB_API_BASE}/repos/{_up.quote(owner, safe='')}/{_up.quote(repo, safe='')}",
+                token)
+        except Exception as e:  # noqa: BLE001
+            code = _extract_http_code(e)
+            if code in (401, 403, 404):
+                return _bot_cred_result("invalid", "credential_rejected", code)
+            return _bot_cred_result("unknown", "upstream_unavailable", code)
+        perms = (data.get("permissions") or {}) if isinstance(data, dict) else {}
+        if any(bool(perms.get(k)) for k in _BOT_WRITE_ROLES):
+            return _bot_cred_result("valid", "write_permission", permission=perms)
+        return _bot_cred_result("invalid", "insufficient_permission", permission=perms)
+
+    if dialect == "gitlab_v4":
+        try:
+            from src.domains.mgmt.vcs import create_provider
+            perm = create_provider(provider).get_collaborator_permission(
+                token, owner, repo, username)
+        except Exception as e:  # noqa: BLE001
+            code = _extract_http_code(e)
+            # GitLab 已不再吞异常：4xx（令牌被吊销/机器人离仓/仓库不可见）= invalid，
+            # 5xx/网络 = unknown（不清理有效凭据，Issue #5472 复审）。
+            if code in (401, 403, 404):
+                return _bot_cred_result("invalid", "credential_rejected", code)
+            return _bot_cred_result("unknown", "upstream_unavailable", code)
+        if not isinstance(perm, dict) or not perm:
+            return _bot_cred_result("unknown", "permission_unverifiable")
+        try:
+            level = int(perm.get("access_level", 0) or 0)
+        except (TypeError, ValueError):
+            level = 0
+        if level >= _BOT_WRITE_ACCESS_LEVEL or str(perm.get("permission", "")).lower() == "admin":
+            return _bot_cred_result("valid", "write_permission", permission=perm)
+        return _bot_cred_result("invalid", "insufficient_permission", permission=perm)
+
+    # Gitee 系 v5：协作者权限接口
+    try:
+        from src.domains.runtime.public import get_platform_card
+        card = get_platform_card(provider)
+        base = (getattr(card, "api_base", "") or API_BASE).rstrip("/")
+    except Exception:
+        base = API_BASE
+    import urllib.parse as _up
+    url = (f"{base}/repos/{_up.quote(owner, safe='')}/{_up.quote(repo, safe='')}"
+           f"/collaborators/{_up.quote(username, safe='')}/permission")
+    try:
+        data = _req("GET", url, token) or {}
+    except _RateLimitedError:
+        return _bot_cred_result("unknown", "rate_limited", 429)
+    except Exception as e:  # noqa: BLE001
+        code = _extract_http_code(e)
+        if code in (401, 403, 404):
+            return _bot_cred_result("invalid", "credential_rejected", code)
+        return _bot_cred_result("unknown", "upstream_unavailable", code)
+    if not isinstance(data, dict):
+        return _bot_cred_result("unknown", "permission_unverifiable")
+    try:
+        level = int(data.get("access_level", 0) or 0)
+    except (TypeError, ValueError):
+        level = 0
+    if level >= _BOT_WRITE_ACCESS_LEVEL or str(data.get("permission", "")).lower() == "admin":
+        return _bot_cred_result("valid", "write_permission", permission=data)
+    return _bot_cred_result("invalid", "insufficient_permission", permission=data)
+
+
+def revoke_bot_token_best_effort(provider: str, token: str) -> bool:
+    """尽力撤销上游 bot 令牌（Issue #5472）；平台适配器无 revoke 能力时返回 False。
+
+    平台 PAT 通常不允许第三方代撤销，本函数不阻断调用方：能撤就撤，不能撤由
+    凭据行删除 + 审计记录兜底（令牌随即不再被平台读取）。
+    """
+    if not token:
+        return False
+    try:
+        from src.domains.mgmt.vcs import create_provider
+        _revoke = getattr(create_provider(provider), "revoke_token", None)
+        return bool(_revoke(token)) if callable(_revoke) else False
+    except Exception as e:  # noqa: BLE001
+        log.warning(f"revoke_bot_token_best_effort failed provider={provider}: {e}")
+        return False
+
+
+# Issue #5472：仓库级凭据删除的单一实现（repo_manager / mgmt.public 共用口径）。
+# 口径常量定义在域根（src.domains.mgmt），避免 public 反向依赖本模块私有符号。
+from src.domains.mgmt import REPO_CRED_TYPES_ALL as _REPO_CRED_TYPES_ALL
+
+
+def purge_repo_credential_types(repo_key: str, cred_types=_REPO_CRED_TYPES_ALL,
+                                *, token: str = "", provider: str = "") -> dict:
+    """删除指定类型的仓库级凭据行（单一实现），可选尽力撤销上游令牌。
+
+    只做「删凭据行（+ 可选 revoke）」，不动 managed_repos 历史列；需要清 legacy
+    列的调用方在拿到结果后自行处理。返回 ``{repo_key, provider, deleted, revoked}``。
+    """
+    from src.kernel.repo_key import parse_repo_key, to_repo_key
+    rk = to_repo_key(repo_key) or str(repo_key or "")
+    prov = provider or (parse_repo_key(rk)[0] if rk else "")
+    deleted: dict[str, int] = {}
+    try:
+        from src.domains.insight import public as _insight_public
+        for ct in tuple(cred_types or ()):
+            try:
+                deleted[ct] = int(_insight_public.delete_repo_credential_value(rk, ct) or 0)
+            except Exception as e:  # noqa: BLE001
+                log.warning(f"purge_repo_credential_types: delete {ct} failed "
+                            f"repo={rk}: {e}")
+    except Exception as e:  # noqa: BLE001
+        log.warning(f"purge_repo_credential_types: insight public unavailable "
+                    f"repo={rk}: {e}")
+    _revoked = revoke_bot_token_best_effort(prov, token) if token else False
+    return {"repo_key": rk, "provider": prov, "deleted": deleted, "revoked": _revoked}
+
+
+def invalidate_repo_bot_credentials(repo_key: str, provider: str = "",
+                                    reason: str = "", token: str = "",
+                                    *, cred_types=None, clear_webhook_columns: bool = True,
+                                    revoke_token: bool = True) -> dict:
+    """删除失效的仓库级 bot/webhook 凭据并清 legacy 列（Issue #5472）。
+
+    默认口径（托管/级联清理）：删 bot/webhook/workflows_write 行，清 bot 与 webhook
+    列，并按 ``revoke_token`` 尽力撤销令牌。存量修复脚本调用
+    ``invalidate_stale_bot_credential``（只删 bot 行、保留 webhook 凭据/密钥与平台
+    webhook 列、不 revoke），避免破坏 path B 的验签链路与不可逆撤销 PAT。
+    返回 ``{repo_key, deleted, revoked}``。
+    """
+    _ctypes = _REPO_CRED_TYPES_ALL if cred_types is None else tuple(cred_types or ())
+    _purged = purge_repo_credential_types(
+        repo_key, _ctypes, token=(token if revoke_token else ""), provider=provider)
+    rk = _purged["repo_key"]
+    prov = _purged["provider"]
+    deleted = _purged["deleted"]
+    _revoked = _purged["revoked"]
+
+    try:
+        import re as _re_col
+        from src.domains.mgmt.user import db as _udb
+        _db = _udb._mg_db
+        _db_lock = _udb.db_lock
+        _bot_col = ""
+        _wh_col = ""
+        try:
+            from src.domains.mgmt.vcs import create_provider
+            _prov_obj = create_provider(prov)
+            _bot_col = _prov_obj.token_storage_field() or ""
+            _wh_col = _prov_obj.webhook_token_field() or ""
+        except Exception:
+            pass
+        _sets = ["bot_token_status=''"]
+        if _bot_col and _re_col.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", _bot_col):
+            _sets.append(f"{_bot_col}=''")
+        if clear_webhook_columns:
+            _sets.append("webhook_secret=''")
+            if _wh_col and _re_col.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", _wh_col):
+                _sets.append(f"{_wh_col}=''")
+        with _db_lock:
+            c = _db.cursor()
+            c.execute(f"UPDATE managed_repos SET {', '.join(_sets)} WHERE repo_key=?", (rk,))
+            _db.commit()
+    except Exception as e:  # noqa: BLE001
+        try:
+            _db.rollback()
+        except Exception:
+            pass
+        log.warning(f"invalidate_repo_bot_credentials: clear legacy columns failed "
+                    f"repo={rk}: {e}")
+
+    try:
+        from src.domains.mgmt.auth.audit import log_audit
+        log_audit("repo_bot_credential_invalidated", detail={
+            "repo_key": rk, "provider": prov, "reason": reason or "",
+            "deleted": deleted, "token_revoked": _revoked,
+            "cred_types": list(_ctypes),
+            "webhook_columns_cleared": bool(clear_webhook_columns),
+        })
+    except Exception as e:  # noqa: BLE001
+        log.warning(f"invalidate_repo_bot_credentials: audit failed repo={rk}: {e}")
+    return {"repo_key": rk, "deleted": deleted, "revoked": _revoked}
+
+
+def invalidate_stale_bot_credential(repo_key: str, provider: str = "",
+                                    reason: str = "", token: str = "") -> dict:
+    """存量修复专用：只删 rc bot 行，保留 webhook 凭据/密钥与平台 webhook 列，不 revoke。
+
+    ``scripts/repair_stale_repo_credentials.py --execute`` 必须走本入口：path B
+    （github/gitlab/无全局 bot 的 gitee）验签依赖 ``webhook_secret``，清空会让
+    webhook 判 unmanaged 404；同时 GitLab PAT 撤销不可逆，存量修复不默认撤销。
+    """
+    return invalidate_repo_bot_credentials(
+        repo_key, provider, reason=reason, token=token,
+        cred_types=("bot",), clear_webhook_columns=False, revoke_token=False)
+
+
+
 def vcs_user_permission(provider: str, token: str, owner: str, repo: str, login: str) -> dict:
     """归一化某用户在该仓库的权限：{is_maintainer, role, access_level}（方言分派）。"""
     _wd = _dialect_of(provider)

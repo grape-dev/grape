@@ -174,7 +174,13 @@ def _long_running_minutes() -> int:
 
 _QUEUED_STALE_TXT = "中断：queued 超时无 worker 认领（sweeper 兜底回收）"
 
-_DEAD_RUNTIME_TXT = "中断：running/dispatched 悬空，所属 runtime 已离线或不存在（sweeper 兜底回收）"
+def _dead_runtime_reason(runtime_id, last_seen, last_seen_age_min: float,
+                         threshold_min: int) -> str:
+    return (f"中断：running/dispatched 悬空，所属 runtime #{runtime_id} 二次复核仍为 offline；"
+            f"最后心跳 {last_seen or '未知'}（距今 {last_seen_age_min:.0f} 分钟，"
+            f"阈值 {threshold_min} 分钟），判定依据：重启护栏外 + 二次心跳证据确认离线"
+            f"（sweeper 兜底回收）")
+
 
 _LONG_RUNNING_TXT = "中断：running/dispatched 超长未收敛（sweeper 兜底回收，worker 任务超时阈值 1h）"
 _IDLE_RUNNING_TXT = ("中断：running 任务长时间无执行消息（complete/fail 回报丢失，"
@@ -199,7 +205,7 @@ _TIMEOUT_TXT = "中断：running 超时无活跃任务执行记录（sweeper 兜
 #: 收敛由 _converge_timeline_events 按被引用任务的终态完成。
 _TIMELINE_EVENT_TYPES = SYSTEM_TRACE_EVENT_TYPES  # 唯一口径：src.kernel.system_trace_events
 _TIMELINE_REF_TXT = ("时间线留痕（非执行事件）：关联任务 {tid} 终态 {st}；"
-                     "本行只记录重派/停摆/阻塞诊断，执行结果看该任务与原事件。")
+                     "本行只记录重派/停摆/阻塞/处置诊断，执行结果看该任务与原事件。")
 
 # pending_self_report 任务的执行流活跃窗：主控重启会把「worker 还在跑」的 REMOTE 任务转成
 # pending_self_report（等 worker 自报），此后任务不再属于 queued/dispatched/running。
@@ -1204,8 +1210,8 @@ def _recover_stuck_events(dead: list, terminal_by_seq: dict, now_iso: str) -> in
 def _converge_timeline_events(no_start_minutes: int = 10) -> int:
     """系统时间线留痕事件按被引用任务的终态收敛（替代「无任务 ⇒ 判死」）。
 
-    留痕行（runtime_retry / runtime_stalled / runtime_blocked）自身 seq 没有
-    agent_tasks 关联，payload 里带 task_id（重派另带 event_seq）。判据：
+    留痕行（runtime_retry / runtime_stalled / runtime_blocked / runtime_disposal）自身
+    seq 没有 agent_tasks 关联，payload 里带 task_id（重派另带 event_seq）。判据：
     - 被引用任务已终态（completed/failed/cancelled/timeout_failed）→ 留痕行镜像
       该终态，并写明「非执行事件」；result 为空时补一句可读说明，不覆盖既有诊断正文；
     - 被引用任务仍非终态 / payload 解析不出引用 → 保持 running，等下一轮；
@@ -1427,8 +1433,14 @@ def sweep_stuck_agent_tasks_once(queued_stale_minutes: int | None = None,
       t_1a1a9c440f9a（事件 2219 已 completed、structured_output 齐全，任务却恒 running 亮雷达）。
     - `running`/`dispatched` 且 started_at 超 long_running_minutes（默认 360min，worker 侧任务超时 1h，
       6h 仍运行必为孤儿，与 runtime 是否在线无关）→ 判死。
-    - `running`/`dispatched` 且 runtime_id!=0 且 runtime 已离线/不存在，且 started_at 超
-      dead_runtime_minutes（默认 30min）→ 判死。
+    - `running`/`dispatched` 且 runtime_id!=0 且二次复查确认 runtime 离线，且 started_at 超
+      dead_runtime_minutes（默认 30min）且 runtime last_seen_at 也超同一阈值 → 判死。
+      Issue #5469：单次 online 快照不再作为判死依据——候选 runtime 按 id 批量二次查询
+      status/last_seen_at；证据不足（记录缺失/last_seen 缺失/状态不确定/最近有心跳）一律
+      保持非终态转下轮复查；单轮二次复核确认离线 runtime 数达阈值（默认 3，
+      SWEEPER_DEAD_RUNTIME_BATCH_THRESHOLD 可调，<=0 关闭告警）时 ERROR 告警，
+      已确认离线任务仍按证据回收（避免只能等 6h 长超时兜底）。
+      重启恢复窗口（_restart_grace_minutes，默认 10min）内跳过 dead-runtime 分支。
     started_at 为空的 running（本机 direct 自执行）与 runtime_id=0 均按上述年龄规则保守判定，不盲杀；
     但双信号规则无年龄要求（信号齐即完成态）。
     关联事件若仍 running 一并置 failed（与 sweep_stuck_events_once 语义一致）。
@@ -1442,6 +1454,14 @@ def sweep_stuck_agent_tasks_once(queued_stale_minutes: int | None = None,
     if l_stale <= d_stale:
         l_stale = d_stale  # 长超时阈值不得小于 runtime 死亡阈值（避免重叠误读）
 
+    _grace_min = _restart_grace_minutes()
+    _grace_active = (_grace_min > 0
+                     and (time.time() - _PROCESS_STARTED_AT) < _grace_min * 60)
+    if _grace_active:
+        log.info(f"sweeper: restart grace window active "
+                 f"({time.time() - _PROCESS_STARTED_AT:.0f}s since process start "
+                 f"< {_grace_min:.0f}min) — skip dead-runtime task judgement this round")
+
     online: set = set()
     try:
         with _sweep_cursor() as c:
@@ -1451,7 +1471,8 @@ def sweep_stuck_agent_tasks_once(queued_stale_minutes: int | None = None,
         log.warning(f"sweeper agent_tasks runtime scan failed: {e}")
         return 0
 
-    dead: list = []  # (task_id, event_seq, result_text, runtime_id)
+    dead: list = []  # (task_id, event_seq, result_text, runtime_id, ok)
+    dead_runtime_candidates: list = []  # (task_id, event_seq, runtime_id, age_minutes)
     try:
         with _sweep_cursor() as c:
             c.execute("SELECT id, event_seq, runtime_id, created_at, started_at, status, "
@@ -1476,7 +1497,10 @@ def sweep_stuck_agent_tasks_once(queued_stale_minutes: int | None = None,
                         dead.append((tid, event_seq, _LONG_RUNNING_TXT, rid, False))
                     elif (rid and rid != 0 and rid not in online
                           and age is not None and age >= d_stale):
-                        dead.append((tid, event_seq, _DEAD_RUNTIME_TXT, rid, False))
+                        if not _grace_active:
+                            dead_runtime_candidates.append((tid, event_seq, rid, age))
+                        # 命中 dead-runtime 候选即保留原优先级：护栏窗口/待复查期间不再走
+                        # idle 分支，避免同一任务被另一条判据在本轮直接置终态。
                     elif str(rt_session or "").strip() and age is not None:
                         # Issue #3352：有会话但长时间没有执行消息 —— 引擎在跑却不再产出，
                         # 典型是 complete/fail 回报丢了（网关 504/断网），必须回收槽位。
@@ -1488,6 +1512,72 @@ def sweep_stuck_agent_tasks_once(queued_stale_minutes: int | None = None,
     except Exception as e:
         log.warning(f"sweeper agent_tasks scan failed: {e}")
         return 0
+
+    if dead_runtime_candidates:
+        _runtime_ids = sorted({int(_rid) for _, _, _rid, _ in dead_runtime_candidates})
+        _evidence: dict = {}
+        try:
+            with _sweep_cursor() as c:
+                for _i in range(0, len(_runtime_ids), _PROBE_BATCH):
+                    _batch = _runtime_ids[_i:_i + _PROBE_BATCH]
+                    _ph = ",".join("?" * len(_batch))
+                    c.execute(f"SELECT id, status, last_seen_at FROM agent_runtimes "
+                              f"WHERE id IN ({_ph})", _batch)
+                    for _rid, _status, _last_seen in c.fetchall():
+                        _evidence[_rid] = (_status or "", _last_seen)
+        except Exception as e:  # noqa: BLE001 - 二次复核失败按证据不足处理
+            log.warning(f"sweeper dead-runtime second-pass probe failed: {e}")
+
+        # 二次复核：只有「二次查询仍 offline + last_seen_at 也超阈值」才算确认死亡。
+        # 任一证据不足（记录缺失 / 状态非 offline / last_seen 缺失 / 最近有心跳）一律
+        # 保持非终态转下轮复查——这正对应 Issue #5469 期望改动 2 的「仍可疑则等待」。
+        # 说明：agent_tasks 的 claim 只消费 status='queued'（见 claim FIFO 候选查询），
+        # 直接置 pending 会永不被认领而悬空，故本仓以「保持 running/dispatched 非终态 +
+        # 下一轮重新取证」实现等待语义，而非写 pending。
+        _confirmed: list = []  # (task_id, event_seq, runtime_id, last_seen, last_seen_age_min)
+        _confirmed_runtime_ids: set = set()
+        for tid, event_seq, rid, _age in dead_runtime_candidates:
+            _ev = _evidence.get(int(rid))
+            if not _ev:
+                log.info(f"sweeper: defer task {tid} (runtime #{rid} record missing on "
+                         f"second check, evidence insufficient)")
+                continue
+            _rt_status, _last_seen = _ev
+            if str(_rt_status).strip().lower() != "offline":
+                log.info(f"sweeper: defer task {tid} (runtime #{rid} second check status="
+                         f"{_rt_status!r}, not confirmed offline)")
+                continue
+            _ls_age = _dt_age_minutes(_last_seen, now)
+            if _ls_age is None:
+                log.info(f"sweeper: defer task {tid} (runtime #{rid} last_seen_at missing, "
+                         f"evidence insufficient)")
+                continue
+            if _ls_age < d_stale:
+                log.info(f"sweeper: defer task {tid} (runtime #{rid} last heartbeat "
+                         f"{_ls_age:.0f}min ago < {d_stale}min, recent activity)")
+                continue
+            _confirmed.append((tid, event_seq, rid, _last_seen, _ls_age))
+            _confirmed_runtime_ids.add(int(rid))
+
+        # 批量告警以「二次复核确认离线」的 runtime 数计数（而非首轮候选数），日志口径
+        # 如实标注 confirmed offline。真实离线任务仍按确认结果回收（否则只能等 6h
+        # 长超时兜底，违背「真实离线超阈值 → failed 且原因明确」）；未确认的候选保持
+        # 非终态转下轮，控制面抖动不再批量误杀（Issue #5469 期望改动 3）。
+        _batch_threshold = _sweeper_env_int("SWEEPER_DEAD_RUNTIME_BATCH_THRESHOLD", 3, minimum=0)
+        if _batch_threshold > 0 and len(_confirmed_runtime_ids) >= _batch_threshold:
+            _summary = ", ".join(
+                f"#{_rid}:{(_evidence.get(_rid) or ('?', '?'))[1] or 'never'}"
+                for _rid in sorted(_confirmed_runtime_ids))
+            log.error(
+                f"sweeper: dead-runtime batch alert — {len(_confirmed_runtime_ids)} runtime(s) "
+                f"confirmed offline in one round (>= {_batch_threshold}); recycling "
+                f"{len(_confirmed)} confirmed dead task(s), deferring "
+                f"{len(dead_runtime_candidates) - len(_confirmed)} unconfirmed candidate(s); "
+                f"runtimes={_summary}")
+        for tid, event_seq, rid, _last_seen, _ls_age in _confirmed:
+            dead.append((tid, event_seq,
+                         _dead_runtime_reason(rid, _last_seen, _ls_age, d_stale),
+                         rid, False))
 
     if not dead:
         return 0

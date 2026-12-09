@@ -1223,6 +1223,80 @@
         "x-token-scope": "user_only"
       }
     },
+    "/api/repos/{owner}/{repo}/host-failure": {
+      "get": {
+        "tags": [
+          "repos"
+        ],
+        "summary": "Get last hosting failure",
+        "description": "Returns the last hosting failure stage/reason for a repository, including unregistered repos (Issue #5472). Read-only; never returns credentials.",
+        "operationId": "repos_host_failure",
+        "parameters": [
+          {
+            "name": "owner",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Owner"
+            }
+          },
+          {
+            "name": "repo",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Repo"
+            }
+          },
+          {
+            "name": "provider",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "平台（同名仓跨平台隔离用，可空）",
+              "default": "",
+              "title": "Provider"
+            },
+            "description": "平台（同名仓跨平台隔离用，可空）"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "user_only"
+      }
+    },
     "/api/repos/{owner}/{repo}/repair-host": {
       "post": {
         "tags": [
@@ -37365,11 +37439,16 @@
             "type": "string",
             "title": "Title",
             "default": ""
+          },
+          "target_base_sha": {
+            "type": "string",
+            "title": "Target Base Sha",
+            "default": ""
           }
         },
         "type": "object",
         "title": "PRMergeBody",
-        "description": "Issue #558：merge 端点 body 参数（均可选，空值不透传，存量行为不变）。\n\n- merge_method：merge/squash/rebase；缺省空 → 不传（上游默认 merge）。\n- title：自定义合并提交标题。"
+        "description": "Issue #558：merge 端点 body 参数（均可选，空值不透传，存量行为不变）。\n\n- merge_method：merge/squash/rebase；缺省空 → 不传（上游默认 merge）。\n- title：自定义合并提交标题。\n- target_base_sha：Issue #5514 派发卡片固化的目标 base 快照；仅用于本地\n  合并就绪判定（与实时 base tip 失配 → 阻断并提示重派），不透传上游。"
       },
       "PRUpdateBody": {
         "properties": {
@@ -40461,7 +40540,7 @@
   "x-changelog": {
     "version": "2.3.1b1",
     "added": [
-      "/api/git-repo/{owner}/{repo}/review-materials"
+      "/api/repos/{owner}/{repo}/host-failure"
     ],
     "removed": [],
     "deprecated": [
@@ -40542,7 +40621,7 @@
     ],
     "breaking_version": "2.3.1b1"
   },
-  "x-endpoint-count": 437,
+  "x-endpoint-count": 438,
   "x-groups": [
     "a2a",
     "agents",
@@ -40582,6 +40661,6 @@
     "track",
     "version"
   ],
-  "x-source-commit": "683f28ec49",
-  "x-generated-at": "2026-12-08T06:00:24.224813+00:00"
+  "x-source-commit": "e80340ea31",
+  "x-generated-at": "2026-12-08T14:17:32.372990+00:00"
 }

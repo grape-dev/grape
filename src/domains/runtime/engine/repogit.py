@@ -426,7 +426,11 @@ def _porcelain_entries(issue_dir: str, token: str = "", untracked_all: bool = Fa
 
 
 def _worktree_state(issue_dir: str, token: str = "") -> tuple:
-    """(脏文件数, HEAD 分支, HEAD sha12)；git 不可用 → (-1, '', '')。"""
+    """(脏文件数, HEAD 分支, HEAD 完整 sha)；git 不可用 → (-1, '', '')。
+
+    Issue #5474：HEAD 统一取完整 SHA，供 runtime_disposal payload.head.before
+    与自动自愈路径（_preserve_sha/worktree_head_sha）同粒度比对。
+    """
     entries = _porcelain_entries(issue_dir, token=token)
     if entries is not None:
         dirty = sum(1 for _flag, path in entries if not _is_ignored_dirt(path))
@@ -436,7 +440,7 @@ def _worktree_state(issue_dir: str, token: str = "") -> tuple:
             branch = (br.stdout or "").strip()
         sha = _run_git(["-C", issue_dir, "rev-parse", "HEAD"], token=token)
         if sha is not None and sha.returncode == 0:
-            head = (sha.stdout or "").strip()[:12]
+            head = (sha.stdout or "").strip()
         return dirty, branch, head
     return -1, "", ""
 
@@ -1242,9 +1246,63 @@ def _metrics_self_heal_inc(stage: str, strategy: str) -> None:
             pass
 
 
+# ── Issue #5474：处置动作留痕（每次自愈/人工处置写一条 runtime_disposal） ──
+
+def _latest_failed_event_seq(repo_key: str, issue_id: str):
+    """该 Issue 最近一条 failed 事件的 seq（处置动作据此关联被处置的失败 attempt）。"""
+    try:
+        from src.domains.runtime.event_store import get_events
+        rows = get_events(repo_key, issue_id=issue_id or "", status="failed", limit=1)
+        return rows[0]["seq"] if rows else None
+    except Exception as e:  # noqa: BLE001 - 关联失败不阻断处置留痕
+        log.debug(f"disposal: latest failed event lookup failed repo={repo_key}: {e}")
+        return None
+
+
+def _record_workspace_disposal(repo_key: str, issue_num, agent_type: str, *,
+                               action_type: str, trigger: str = "auto",
+                               actor: str = "system", baseline_before: str = "",
+                               baseline_after: str = "", head_before: str = "",
+                               head_after: str = "", reason: str = "",
+                               source: str = "", task_id: str = "",
+                               event_seq=None) -> None:
+    """写处置动作轨迹（best-effort：异常只告警，绝不阻断处置/派发主链路）。
+
+    采集处置前后 baseline 与 HEAD，并与失败 attempt（最近 failed 事件）和本次
+    派发 attempt（task_id/event_seq）关联，供复盘侧仅凭 events 解释状态变化。
+    """
+    if not repo_key:
+        return
+    try:
+        from src.domains.runtime.engine.stall_observe import record_disposal_timeline
+        _iid = f"#{issue_num}" if issue_num else ""
+        _failed = _latest_failed_event_seq(repo_key, _iid)
+        record_disposal_timeline(
+            repo_key=repo_key, issue_id=_iid, agent_type=agent_type,
+            action_type=action_type, trigger=trigger, actor=actor,
+            baseline_before=baseline_before, baseline_after=baseline_after,
+            head_before=head_before, head_after=head_after, reason=reason,
+            source=source, task_id=task_id, event_seq=event_seq,
+            failed_event_seq=_failed,
+            idempotency_key=(f"disposal:{action_type}:{repo_key}:{_iid}:"
+                             f"{task_id or event_seq or 0}:{head_after or ''}"))
+    except Exception as e:  # noqa: BLE001 - 留痕增强不得改写处置结果
+        log.warning(f"disposal: record workspace disposal failed repo={repo_key} "
+                    f"issue={issue_num} action={action_type}: {e}")
+
+
+def _preserve_sha(issue_dir: str, ref: str, token: str = "") -> str:
+    """解析 preserved ref 指向的 commit sha（处置前 HEAD 口径，非 ref 名）。"""
+    if not ref:
+        return ""
+    r = _run_git(["-C", issue_dir, "rev-parse", ref], token=token)
+    return (r.stdout or "").strip() if r is not None and r.returncode == 0 else ""
+
 
 def _self_heal_diverged_branch(issue_dir, issue_num, agent_type, expected, branch_name,
-                               head, ahead, behind, token: str = "") -> bool:
+                               head, ahead, behind, token: str = "",
+                               task_id: str = "", event_seq=None,
+                               repo_key: str = "") -> bool:
     """Issue #4429：本流水线分支（feat/issue-*）真分叉时的自愈。
 
     只处理「工作区干净 + 属本流水线分支」：先 rebase origin/<baseline>（保留提交历史），
@@ -1281,6 +1339,15 @@ def _self_heal_diverged_branch(issue_dir, issue_num, agent_type, expected, branc
                  f"path={issue_dir} baseline={expected} strategy=rebase "
                  f"preserved={preserved or '-'} head={head} ahead={ahead} behind={behind}")
         _metrics_self_heal_inc("healed", "rebase")
+        _after_sha = _run_git(["-C", issue_dir, "rev-parse", "HEAD"], token=token)
+        _record_workspace_disposal(
+            repo_key, issue_num, agent_type,
+            action_type="baseline_realign", trigger="auto", actor="system",
+            baseline_before=expected, baseline_after=expected,
+            head_before=(_preserve_sha(issue_dir, preserved, token=token) or head),
+            head_after=((_after_sha.stdout or "").strip()
+                        if _after_sha is not None and _after_sha.returncode == 0 else ""),
+            reason="rebase", source="self_heal", task_id=task_id, event_seq=event_seq)
         return True
     # rebase 冲突/失败 → 回滚到分叉原点，改用 reset + 重放自有提交
     _run_git(["-C", issue_dir, "rebase", "--abort"], token=token)
@@ -1312,6 +1379,17 @@ def _self_heal_diverged_branch(issue_dir, issue_num, agent_type, expected, branc
                      f"commits={len(patches)} preserved={preserved or '-'} "
                      f"head={head} ahead={ahead} behind={behind}")
             _metrics_self_heal_inc("healed", "reset_replay")
+            _after_sha = _run_git(["-C", issue_dir, "rev-parse", "HEAD"], token=token)
+            _record_workspace_disposal(
+                repo_key, issue_num, agent_type,
+                action_type="baseline_realign", trigger="auto", actor="system",
+                baseline_before=expected, baseline_after=expected,
+                head_before=(_preserve_sha(issue_dir, preserved, token=token) or head),
+                head_after=((_after_sha.stdout or "").strip()
+                            if _after_sha is not None and _after_sha.returncode == 0
+                            else ""),
+                reason="reset_replay", source="self_heal", task_id=task_id,
+                event_seq=event_seq)
             return True
         # 重放失败：恢复原 tip（preserved ref 是提交不丢的最后保障），保持显式失败
         _run_git(["-C", issue_dir, "am", "--abort"], token=token)
@@ -1398,7 +1476,9 @@ def _validate_issue_baseline(issue_dir, issue_num, agent_type, expected,
                              strict_override=None, expected_branch: str = "",
                              pre_align_failed: str = "",
                              skip_for_author_pr: bool = False,
-                             baseline_refreshed: bool = False) -> None:
+                             baseline_refreshed: bool = False,
+                             task_id: str = "",
+                             event_seq=None) -> None:
     """#2514 闸门三：HEAD 与 origin/<expected> 的一致性显式校验（#4410 改「先自愈」）。
 
     `expected` 必须是 `_resolve_base_branch` 返回的 resolved 基线（已在远端核实）。
@@ -1454,9 +1534,11 @@ def _validate_issue_baseline(issue_dir, issue_num, agent_type, expected,
     r = _run_git(["-C", issue_dir, "rev-list", "--left-right", "--count",
                   f"HEAD...origin/{expected}"], token=token)
     head = "unknown"
+    head_sha_full = ""
     sha = _run_git(["-C", issue_dir, "rev-parse", "HEAD"], token=token)
     if sha is not None and sha.returncode == 0:
-        head = (sha.stdout or "").strip()[:12]
+        head_sha_full = (sha.stdout or "").strip()
+        head = head_sha_full[:12]
     branch_name = ""
     br = _run_git(["-C", issue_dir, "rev-parse", "--abbrev-ref", "HEAD"], token=token)
     if br is not None and br.returncode == 0:
@@ -1487,6 +1569,16 @@ def _validate_issue_baseline(issue_dir, issue_num, agent_type, expected,
             return
         log.info(f"workspace.baseline_fast_forward issue={issue_num} agent={agent_type} "
                  f"path={issue_dir} baseline={expected} head={head} behind={behind}")
+        _ff_after = _run_git(["-C", issue_dir, "rev-parse", "HEAD"], token=token)
+        _record_workspace_disposal(
+            repo_key, issue_num, agent_type,
+            action_type="baseline_fast_forward", trigger="auto", actor="system",
+            baseline_before=expected, baseline_after=expected,
+            head_before=head_sha_full or head,
+            head_after=((_ff_after.stdout or "").strip()
+                        if _ff_after is not None and _ff_after.returncode == 0 else ""),
+            reason="fast_forward", source="gate", task_id=task_id,
+            event_seq=event_seq)
         return
     if ahead > 0 and behind > 0:
         # Issue #4410：真分叉不再直接阻断——先尝试自愈（旧实现这里必然 failed，
@@ -1506,7 +1598,8 @@ def _validate_issue_baseline(issue_dir, issue_num, agent_type, expected,
             return
         _align = align_diverged_worktree(issue_dir, issue_num, agent_type, expected,
                                          token=token, repo_key=repo_key, source="gate",
-                                         expected_branch=expected_branch)
+                                         expected_branch=expected_branch,
+                                         task_id=task_id, event_seq=event_seq)
         if _align.get("ok"):
             # 闸门内对齐发生在 save_baseline 之后，成功的 rebase 会改写树上文件；
             # 不刷新保真基线会让收尾 verify_fidelity 把基线带来的变更误报为「工作区被改动」。
@@ -6643,7 +6736,8 @@ def _preserve_tip_ref(work_dir: str, issue_num, token: str = "") -> dict:
 
 def align_diverged_worktree(work_dir: str, issue_num, agent_type: str, base_branch: str,
                             token: str = "", repo_key: str = "",
-                            source: str = "reuse", expected_branch: str = "") -> dict:
+                            source: str = "reuse", expected_branch: str = "",
+                            task_id: str = "", event_seq=None) -> dict:
     """#4410：作者类分叉工作区自愈对齐（preserve 旧 tip → rebase → 校验 behind==0）。
 
     只在工作区**干净**时动手（脏树 rebase 会带着改动冲突或丢失，直接保留旧树交给上层）；
@@ -6714,6 +6808,13 @@ def align_diverged_worktree(work_dir: str, issue_num, agent_type: str, base_bran
                     f"abort={'ok' if abort_ok else 'failed'} "
                     f"recover={_recovered or '-'} "
                     f"head={out['head_sha'][:12]} stderr={stderr}")
+        _record_workspace_disposal(
+            repo_key, issue_num, agent_type,
+            action_type="baseline_realign", trigger="auto", actor="system",
+            baseline_before=base_branch, baseline_after=base_branch,
+            head_before=out["old_sha"], head_after=out["head_sha"],
+            reason="rebase_conflict", source=source, task_id=task_id,
+            event_seq=event_seq)
         return out
     # 3) 校验：behind 必须归零（对齐成功的唯一客观判据）
     rel = _run_git(["-C", work_dir, "rev-list", "--left-right", "--count",
@@ -6738,12 +6839,19 @@ def align_diverged_worktree(work_dir: str, issue_num, agent_type: str, base_bran
                 f"source={source} path={work_dir} baseline={base_branch} "
                 f"preserved={out['preserved']} old_sha={out['old_sha'][:12]} "
                 f"head={out['head_sha'][:12]} ahead_after={out['ahead']} behind_after=0")
+    _record_workspace_disposal(
+        repo_key, issue_num, agent_type,
+        action_type="baseline_realign", trigger="auto", actor="system",
+        baseline_before=base_branch, baseline_after=base_branch,
+        head_before=out["old_sha"], head_after=out["head_sha"],
+        reason="rebase", source=source, task_id=task_id, event_seq=event_seq)
     return out
 
 
 def precheck_baseline_alignment(repo_key: str, agent_type: str, issue_num, base_branch: str,
                                 base: str = "", work_branch: str = "", token: str = "",
-                                threshold=None, work_dir: str = "", pr_number="") -> dict:
+                                threshold=None, work_dir: str = "", pr_number="",
+                                task_id: str = "", event_seq=None) -> dict:
     """#4410：派发前预检——比较 `origin/<baseline>` tip，behind 超阈值先对齐再派。
 
     - inspector（qa）工作区 HEAD 按交付 sha 对齐、**不走基线闸门**（另两处接入点同口径），
@@ -6780,6 +6888,7 @@ def precheck_baseline_alignment(repo_key: str, agent_type: str, issue_num, base_
         # 纯落后：没有任何本地提交可丢，直接快进（有工作区就按工作区 ff，保证
         # 检出的 HEAD 真的前移；无工作区只能改分支 ref）。
         _wt_ok = bool(work_dir) and os.path.exists(os.path.join(work_dir, ".git"))
+        _head_before_ff = worktree_head_sha(work_dir, token=token) if _wt_ok else ""
         if _wt_ok:
             # 分支归属校验（#4410 复审 Required）：ff 只能落在期望分支上——残留/
             # 借用/分支不符的工位不得按本 Issue 的分叉计数被快进。
@@ -6808,6 +6917,14 @@ def precheck_baseline_alignment(repo_key: str, agent_type: str, issue_num, base_
             log.warning(f"workspace.precheck_aligned issue={issue_num} agent={agent_type} "
                         f"mode=ff baseline={base_branch} behind_before={st.get('behind')} "
                         f"behind_after={out['behind']} threshold={thr}")
+            _record_workspace_disposal(
+                repo_key, issue_num, agent_type,
+                action_type="baseline_fast_forward", trigger="auto", actor="system",
+                baseline_before=base_branch, baseline_after=base_branch,
+                head_before=_head_before_ff,
+                head_after=(worktree_head_sha(work_dir, token=token) if _wt_ok else ""),
+                reason="fast_forward", source="precheck", task_id=task_id,
+                event_seq=event_seq)
         else:
             out.update({"ok": False, "action": "failed", "reason": "reset_failed"})
         return out
@@ -6819,7 +6936,8 @@ def precheck_baseline_alignment(repo_key: str, agent_type: str, issue_num, base_
         return out
     res = align_diverged_worktree(work_dir, issue_num, agent_type, base_branch,
                                   token=token, repo_key=repo_key, source="precheck",
-                                  expected_branch=branch)
+                                  expected_branch=branch, task_id=task_id,
+                                  event_seq=event_seq)
     out.update({"ahead": res.get("ahead", -1), "behind": res.get("behind", -1),
                 "reason": res.get("reason") or ""})
     if res.get("ok"):
@@ -7738,7 +7856,7 @@ def _ensure_issue_worktree_impl(repo_key: str, agent_type: str, issue_num, token
                             _pre = precheck_baseline_alignment(
                                 repo_key, agent_type, issue_num, base_branch, base=base,
                                 work_branch=work_branch, token=token, work_dir=issue_dir,
-                                pr_number=pr_number)
+                                pr_number=pr_number, task_id=task_id, event_seq=event_seq)
                             if _pre.get("action") == "aligned":
                                 # 已对齐 → 不再走建树后的自愈段（避免二次 rebase）
                                 _diverged_st = None
@@ -7767,7 +7885,7 @@ def _ensure_issue_worktree_impl(repo_key: str, agent_type: str, issue_num, token
                     _pre = precheck_baseline_alignment(
                         repo_key, agent_type, issue_num, base_branch, base=base,
                         work_branch=work_branch, token=token, work_dir="",
-                        pr_number=pr_number)
+                        pr_number=pr_number, task_id=task_id, event_seq=event_seq)
                     if _pre.get("action") not in ("not_needed",):
                         log.info(f"workspace.precheck issue={issue_num} agent={agent_type} "
                                  f"action={_pre.get('action')} baseline={base_branch} "
@@ -8153,7 +8271,8 @@ def _ensure_issue_worktree_impl(repo_key: str, agent_type: str, issue_num, token
                 try:
                     _align_res = align_diverged_worktree(
                         issue_dir, issue_num, agent_type, base_branch, token=token,
-                        repo_key=repo_key, source="reuse", expected_branch=branch)
+                        repo_key=repo_key, source="reuse", expected_branch=branch,
+                        task_id=task_id, event_seq=event_seq)
                     _align_ok = bool(_align_res.get("ok"))
                     _fail_reason = _align_res.get("reason") or "rebase_conflict"
                 except Exception as _al_e:  # noqa: BLE001 - 对齐失败交给闸门判定
@@ -8166,7 +8285,8 @@ def _ensure_issue_worktree_impl(repo_key: str, agent_type: str, issue_num, token
                         if _self_heal_diverged_branch(
                                 issue_dir, issue_num, agent_type, base_branch, branch,
                                 "", _diverged_st.get("ahead"), _diverged_st.get("behind"),
-                                token=token):
+                                token=token, task_id=task_id, event_seq=event_seq,
+                                repo_key=repo_key):
                             _align_ok = True
                         else:
                             _align_failed = _fail_reason
@@ -8370,7 +8490,7 @@ preset_gitdir_relocation_failed=_preset_reloc_failed,
                                         pr_head_hint=_pr_head_hint)
                 _exclude_marker_in_git(issue_dir, token=token)
             # #2514 闸门三：HEAD 与 resolved 基线显式校验（分叉抛错阻断）
-            # Issue #5241：PR head 检出模式分支基准是 PR head 而非基线，跳过基线闸门
+# Issue #5241：PR head 检出模式分支基准是 PR head 而非基线，跳过基线闸门
             # （否则会把 PR head 内容判 diverged 并 rebase 回 origin/base）。
             if not _pr_head_mode:
                 _validate_issue_baseline(issue_dir, issue_num, agent_type, base_branch,
@@ -8379,7 +8499,8 @@ preset_gitdir_relocation_failed=_preset_reloc_failed,
                                          expected_branch=branch,
                                          pre_align_failed=_align_failed,
                                          skip_for_author_pr=_author_pr,
-                                         baseline_refreshed=_bs_refreshed)
+                                         baseline_refreshed=_bs_refreshed,
+                                         task_id=task_id, event_seq=event_seq)
             clear_worktree_failure(repo_key, issue_num=issue_num, agent_type=agent_type)
             return issue_dir
         except WorkspaceBaselineError:
@@ -8709,6 +8830,27 @@ def cleanup_pr_worktree(repo_key: str, agent_type: str, pr_number,
         log.info(f"workspace.cleanup pr={pr_number} agent={agent_type} "
                  f"path={issue_dir} reason={reason or 'unspecified'}")
     return removed
+
+
+def workspace_disposal_snapshot(repo_key: str, agent_type: str, issue_num,
+                                pr_number="") -> dict:
+    """Issue #5474：人工处置前采集处置前 baseline/HEAD（供 runtime_disposal 留痕）。
+
+    API 层只调用本公开函数，不 import engine 私有符号（架构守护）。
+    """
+    issue_dir = issue_dir_for(repo_key, agent_type, issue_num, pr_number=pr_number)
+    marker = _read_workspace_marker(issue_dir)
+    dirty, branch, head = _worktree_state(issue_dir, token="")
+    _iid = f"#{issue_num}" if issue_num else ""
+    return {
+        "workdir": issue_dir,
+        "baseline": str(marker.get("baseline") or ""),
+        "branch": branch,
+        "head": head,
+        "dirty": dirty,
+        "exists": os.path.isdir(issue_dir),
+        "failed_event_seq": _latest_failed_event_seq(repo_key, _iid),
+    }
 
 
 def cleanup_issue_worktree(repo_key: str, agent_type: str, issue_num,
@@ -9109,7 +9251,7 @@ def resolve_delivery_sha(base: str, branch: str, token: str = "",
 
 
 def resolve_pr_head_from_api(repo_key: str, pr_number, token: str = "",
-                             attempts: int = 3) -> dict:
+                             attempts: int = 3, with_base: bool = False) -> dict:
     """从 `pulls get` 取被审 PR 的 head sha / head ref（Issue #4842）。
 
     事件 payload 不一定带 head sha（例如 A2A 只看 pr_number），物化层必须能按 PR
@@ -9118,8 +9260,13 @@ def resolve_pr_head_from_api(repo_key: str, pr_number, token: str = "",
     ``{"sha": "", "ref": "", "reason": "pr_query_failed: ..."}``，由调用方显式标记
     ``degraded_unverified``（不得回落分支自洽后报 verified）。号码非法 / 404 /
     鉴权失败返回 ``pr_query_rejected`` / ``invalid_pr_number``，由调用方 fail-closed。
+
+    Issue #5514：``with_base=True`` 时同一次响应额外返回 ``base_sha`` / ``base_ref``
+    （默认 False 保持存量返回结构不变，避免影响既有调用方与用例）。
     """
     out = {"sha": "", "ref": "", "reason": ""}
+    if with_base:
+        out.update(base_sha="", base_ref="")
     try:
         n = int(str(pr_number or "").strip().lstrip("#"))
     except (TypeError, ValueError):
@@ -9160,6 +9307,11 @@ def resolve_pr_head_from_api(repo_key: str, pr_number, token: str = "",
                 sha = str(head.get("sha") or pr.get("sha") or "").strip()
                 ref = str(head.get("ref") or pr.get("source_branch") or "").strip()
                 out["sha"], out["ref"] = sha, ref
+                if with_base:
+                    base = pr.get("base") if isinstance(pr.get("base"), dict) else {}
+                    out["base_sha"] = str(base.get("sha") or pr.get("base_sha") or "").strip()
+                    out["base_ref"] = str(base.get("ref") or pr.get("target_branch")
+                                          or pr.get("base_branch") or "").strip()
                 if not sha:
                     out["reason"] = "no_head_sha"
                 return out

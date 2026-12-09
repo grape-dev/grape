@@ -29,6 +29,82 @@ log = logging.getLogger("devops-bot")
 #: 默认落盘间隔（秒）——超时被杀前至少有一个可用快照的粒度
 DEFAULT_FLUSH_INTERVAL = 60.0
 
+#: Issue #5471：进程内任务活跃度登记（task_id → 最近一次流式事件/心跳的 monotonic 时间）。
+#: 外层看门狗分段等待时据此判断「是否有持续进度」，避免只读 60s 落盘粒度的快照文件
+#: 而误判静默。与任务执行在同一个 worker 进程/事件循环，无需跨进程。
+_ACTIVITY_TS: Dict[str, float] = {}
+#: Issue #5471（QA 复审 Judgment）：任务最近一次流式事件类型 = 真实执行阶段。
+#: 超时终态此前恒写 phase=timeout，看不出卡在哪个阶段；这里记录 step_start /
+#: tool_use / text 等事件类型，作为 phase 透出（timeout 语义另由 timeout_reason 承载）。
+_ACTIVITY_PHASE: Dict[str, str] = {}
+_ACTIVITY_LOCK = threading.Lock()
+
+
+def record_activity(task_id: str, ts: Optional[float] = None,
+                    phase: Optional[str] = None) -> None:
+    """登记任务一次进度活动（流式事件/心跳），供看门狗判定非静默。"""
+    tid = str(task_id or "")
+    if not tid:
+        return
+    with _ACTIVITY_LOCK:
+        _ACTIVITY_TS[tid] = time.monotonic() if ts is None else float(ts)
+        if phase:
+            _ACTIVITY_PHASE[tid] = str(phase)
+
+
+def last_activity_phase(task_id: str) -> str:
+    """任务最近一次进度事件的执行阶段；从未登记 → 空串。"""
+    tid = str(task_id or "")
+    if not tid:
+        return ""
+    with _ACTIVITY_LOCK:
+        return str(_ACTIVITY_PHASE.get(tid) or "")
+
+
+def last_activity_age(task_id: str, now: Optional[float] = None) -> Optional[float]:
+    """距最近一次进度活动的秒数；从未登记 → None。"""
+    tid = str(task_id or "")
+    if not tid:
+        return None
+    with _ACTIVITY_LOCK:
+        ts = _ACTIVITY_TS.get(tid)
+    if ts is None:
+        return None
+    cur = time.monotonic() if now is None else float(now)
+    return max(0.0, cur - ts)
+
+
+def clear_activity(task_id: str) -> None:
+    """清理任务活跃度登记（成功终态 / 换代次时调用，避免陈旧值误判进度）。"""
+    tid = str(task_id or "")
+    if not tid:
+        return
+    with _ACTIVITY_LOCK:
+        _ACTIVITY_TS.pop(tid, None)
+        _ACTIVITY_PHASE.pop(tid, None)
+
+
+def checkpoint_progress_phase(task_id: str) -> str:
+    """任务超时时可透出的真实执行阶段（最近事件类型）；无登记回退 ``execution``。"""
+    return last_activity_phase(task_id) or "execution"
+
+
+def checkpoint_progress_age(task_id: str, now: Optional[float] = None) -> Optional[float]:
+    """任务进度新鲜度（秒）：优先进程内活动登记，回退快照文件 mtime。
+
+    返回 None 表示从未观测到任何进度（看门狗按任务启动时刻起算静默）。
+    文件 mtime 是新进程/跨进程场景的兜底，旧快照年龄很大自然视为无进度。
+    """
+    age = last_activity_age(task_id, now=now)
+    if age is not None:
+        return age
+    try:
+        mtime = os.path.getmtime(checkpoint_path(task_id))
+    except OSError:
+        return None
+    # 文件 mtime 是 wall-clock，必须用 time.time() 对齐（不能用调用方传入的 monotonic）。
+    return max(0.0, time.time() - mtime)
+
 #: 内存保留的最近事件条数（快照里只带尾部摘要）
 DEFAULT_TAIL = 40
 
@@ -276,6 +352,11 @@ class TaskCheckpoint:
                         snap.setdefault(k, v)
             except Exception as e:
                 log.debug(f"checkpoint: snapshot provider skipped: {e}")
+        # Issue #5471：快照带上真实执行阶段（最近事件类型），供超时终态归因。
+        if not snap.get("phase"):
+            _ph = last_activity_phase(self.task_id)
+            if _ph:
+                snap["phase"] = _ph
         return snap or None
 
     # ---- 写侧 ----
@@ -284,6 +365,9 @@ class TaskCheckpoint:
         """喂一条流式事件（内存 append；到落盘间隔则同步 flush）。"""
         self._events.append({"type": str(evt_type or ""), "text": _clip(data)})
         self._event_count += 1
+        # Issue #5471：同步登记进程内活跃度与真实执行阶段，供外层看门狗分段等待
+        # 判断非静默，并在超时终态透出 phase。
+        record_activity(self.task_id, phase=str(evt_type or ""))
         if time.monotonic() - self._last_flush >= self.interval:
             self.flush()
 
@@ -326,6 +410,7 @@ class TaskCheckpoint:
         Issue #5273：文件带显式交接（handoff）时保留——旧实例被重派取代后可能晚到
         ``clear()``，删除会把新实例要读的交接一起抹掉。
         """
+        clear_activity(self.task_id)
         with _PathWriteLock(self.path):
             _snap = _read_json_locked(self.path)
             if isinstance(_snap, dict):

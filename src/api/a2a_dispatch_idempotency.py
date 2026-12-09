@@ -73,6 +73,14 @@ def _metrics_fingerprint_inc(operation: str, outcome: str) -> None:
 __all__ = [
     "A2A_FINGERPRINT_WINDOW_SECONDS",
     "A2A_FINGERPRINT_DUPLICATE_REASON",
+    "COMMENT_DISPATCH_NAMESPACE",
+    "COMMENT_DISPATCH_DUPLICATE_REASON",
+    "resolve_comment_dispatch_scope",
+    "compute_comment_dispatch_fingerprint",
+    "claim_comment_dispatch_fingerprint",
+    "bind_comment_dispatch_fingerprint",
+    "release_comment_dispatch_fingerprint",
+    "record_comment_dispatch_skip",
     "A2A_ISSUE_CLOSED_REASON",
     "A2A_ISSUE_CLOSED_PREMATURELY_REASON",
     "A2A_TASK_CANCELLED_REASON",
@@ -314,6 +322,92 @@ def compute_dispatch_fingerprint(repository, issue_number, agent, payload) -> st
 
 def _issue_num(issue_number) -> str:
     return str(issue_number or "").strip().lstrip("#")
+
+
+# ---------------------------------------------------------------------------
+# 评论派发语义幂等（Issue #5480）
+# ---------------------------------------------------------------------------
+# 同一 issue_comment 被平台以不同 delivery/seq 多次投递时，既有 delivery_id 与
+# ``comment:<id>`` 幂等键都覆盖不到；这里以「repo_key + issue_number + 平台评论
+# 对象 id + 目标 agent」为语义键，复用同构 fingerprint 台账但使用**独立命名空间**
+# ``cmtdisp:``——与 a2a payload 指纹 ``a2afp:`` 完全隔离，禁止互相复用键。
+# 评论对象 id 缺失时回退正文 sha256（与 webhook_inbox delivery 摘要同口径）。
+COMMENT_DISPATCH_NAMESPACE = "cmtdisp"
+COMMENT_DISPATCH_DUPLICATE_REASON = "duplicate_comment_dispatch"
+
+
+def resolve_comment_dispatch_scope(comment_id, body="") -> str:
+    """评论幂等作用域：平台评论对象 id 优先，缺失回退正文 sha256。
+
+    返回 ``cid:<id>`` 或 ``body-sha256:<hex>``。正文摘要口径与
+    ``webhook_inbox.delivery_id_from`` 的 ``sha256:<hex>`` 一致（仅前缀区分来源）。
+    """
+    cid = str(comment_id or "").strip()
+    if cid:
+        return "cid:" + cid
+    digest = hashlib.sha256(str(body or "").encode("utf-8")).hexdigest()
+    return "body-sha256:" + digest
+
+
+def compute_comment_dispatch_fingerprint(repository, issue_number, comment_id,
+                                         agent, body="") -> str:
+    """评论派发语义指纹：``cmtdisp:<sha256(repo|issue|agent|scope)>``（32 hex）。
+
+    与 ``compute_dispatch_fingerprint`` 同构但命名空间独立；评论对象 id 缺失时
+    ``scope`` 回退正文 sha256，保证同正文重投仍合并。
+    """
+    repo = str(repository or "").strip().lower()
+    num = _issue_num(issue_number)
+    role = str(agent or "").strip().lower()
+    scope = resolve_comment_dispatch_scope(comment_id, body)
+    raw = f"{repo}|{num}|{role}|{scope}"
+    digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
+    return COMMENT_DISPATCH_NAMESPACE + ":" + digest
+
+
+def claim_comment_dispatch_fingerprint(repo_key: str, issue_number, agent: str,
+                                       fingerprint: str,
+                                       window_seconds: int | None = None) -> tuple:
+    """评论派发语义闸门抢占（复用 fingerprint 台账，独立命名空间键）。
+
+    返回 ``("claimed", 0)`` / ``("duplicate", {...})`` / ``("degraded", 0)``。
+    台账 ``UNIQUE(repo_key, fingerprint)`` 保证并发同评论同 agent 仅一路成功；
+    绑定事件 failed/cancelled/timeout（不在命中态集合）或窗口过期时自动回收占位，
+    允许立即重派。
+    """
+    return claim_dispatch_fingerprint(repo_key, issue_number, agent, fingerprint,
+                                      window_seconds)
+
+
+def bind_comment_dispatch_fingerprint(repo_key: str, fingerprint: str, event_seq: int,
+                                      status: str = "running") -> bool:
+    """绑定评论派发语义指纹到实际事件 seq。"""
+    return bind_dispatch_fingerprint(repo_key, fingerprint, event_seq, status)
+
+
+def release_comment_dispatch_fingerprint(repo_key: str, fingerprint: str) -> None:
+    """事件落库/入队失败时释放评论语义占位，避免窗口内后续派发被阻塞。"""
+    release_dispatch_fingerprint(repo_key, fingerprint)
+
+
+def record_comment_dispatch_skip(repo_key: str, issue_number, agent: str,
+                                 fingerprint: str, info: dict,
+                                 comment_id="", body_sha256="",
+                                 event_type="issue_comment") -> str:
+    """重复评论派发跳过留痕（event_skipped reason=duplicate_comment_dispatch）。"""
+    _seq = int((info or {}).get("seq") or 0)
+    detail = (f"target={agent} comment_id={comment_id or ''} "
+              f"body_sha256={body_sha256 or ''} fingerprint={fingerprint} "
+              f"existing_seq={_seq} status={(info or {}).get('status', '')}")
+    try:
+        from src.api.event_store import append_skipped_event
+        append_skipped_event(
+            repo_key, event_type or "issue_comment",
+            COMMENT_DISPATCH_DUPLICATE_REASON, detail,
+            issue_id=f"#{_issue_num(issue_number)}" if issue_number else "")
+    except Exception as exc:  # noqa: BLE001
+        log.warning(f"comment dispatch fingerprint: record skip failed: {exc}")
+    return detail
 
 
 # ---------------------------------------------------------------------------

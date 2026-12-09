@@ -2124,6 +2124,10 @@ _HOST_ERROR_TEXT = {
     # Issue #3427：凭据读侧分层错误码（host_error 落库与前端渲染共用）
     "token_decrypt_failed": "凭据密文解密失败（密钥变更或密文损坏），请重新绑定 Bot Token 或重新 OAuth 绑定",
     "token_rejected_upstream": "凭据已被上游平台拒绝（401，已失效或被吊销），请重新生成 PAT 并绑定",
+    # Issue #5472：失败话术分层——凭据失效可由平台自动修复，不再引导无效的「修复托管」；
+    # 确实无权限才要求用户授权；上游不可用只提示稍后重试。
+    "credential_invalid_auto_fixable": "机器人凭据已失效（令牌被吊销或机器人已离开仓库），重新托管/修复会自动清理旧凭据并重新邀请机器人",
+    "permission_denied_user_action": "当前账号对仓库权限不足：请使用仓库所有者凭据，或授予机器人管理员权限",
     "webhook_url_missing": "webhook_url 未配置，请先配置服务公网地址",
     "webhook_failed": "webhook 创建失败，请检查权限后重试",
     # 建 webhook 是仓库管理员动作：GitHub 只允许仓库 admin 创建 hook，
@@ -2235,6 +2239,37 @@ def _host_fail_step(detail, default: str = "precheck_permission") -> str:
     掩盖成「预检没过」，前端修复入口按 stage 给出的指引也会跑偏。
     """
     return str(detail.get("step")) if isinstance(detail, dict) and detail.get("step") else default
+
+
+def _validate_and_maybe_invalidate_rc(provider: str, token: str, owner: str,
+                                      repo_name: str, bot_username: str,
+                                      repo_key: str, log_prefix: str) -> dict:
+    """校验仓库级 bot 权限，仅明确失效才清理（Issue #5472）。
+
+    三处入口（GitHub 托管 / 通用托管 / repair-host）共用同一口径，消除复制块：
+    - ``valid``  → 可用，跳过邀请；
+    - ``invalid``（401/403/404/权限不足）→ 清理旧凭据**行**（删行 + 清 legacy 列），
+      **不撤销上游 PAT**（``revoke_token=False``）。托管/修复属系统自动清理，此时
+      令牌可能仍有效或被多仓复用，GitLab 的 ``DELETE /personal_access_tokens/self``
+      不可逆，撤销只保留给显式解除托管与人工脚本；
+    - ``unknown``（429/5xx/网络/身份不可验）→ **不清理**，由调用方回落邀请/修复，
+      避免瞬时故障误删仍有效的凭据。
+    返回校验结果 dict（含 usable/state/reason/http_code）。
+    """
+    from src.domains.mgmt.user.repo_manager import (
+        invalidate_repo_bot_credentials as _inval_rc,
+        validate_repo_bot_credential as _validate_rc,
+    )
+    val = _validate_rc(provider, token, owner, repo_name, bot_username)
+    state = str(val.get("state") or "")
+    if state == "invalid":
+        _inval_rc(repo_key, provider, reason=str(val.get("reason") or ""), token=token,
+                  revoke_token=False)
+    elif state != "valid":
+        log.warning(f"{log_prefix}: repo-level bot credential unknown "
+                    f"repo={repo_key} reason={val.get('reason')} "
+                    f"http={val.get('http_code')} -> keep credential, fall back")
+    return val
 
 
 # Issue #3354: 建仓后自动托管重试退避（秒）——刚建仓 VCS 侧未就绪时消化时序竞态
@@ -2470,6 +2505,8 @@ def _host_http_error_code(detail) -> str:
         return "token_decrypt_failed"
     if ec == "TOKEN_REJECTED_UPSTREAM":
         return "token_rejected_upstream"
+    if ec in ("BOT_CREDENTIAL_INVALID", "CREDENTIAL_INVALID"):
+        return "credential_invalid_auto_fixable"
     if detail.get("code") in (401, 403):
         return "permission_denied"
     if detail.get("code") == 404:
@@ -2723,6 +2760,28 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
             # verify_token 兜底；不回退全局 bot username（会邀请/落库错误 bot）。
             _gh_bot_username = _bound_repo_bot_username(
                 repo_key, api_token, getattr(_cred, "login", "") or "")
+            # Issue #5472：仓库级凭据存在 ≠ 仍可写。托管前真实校验（401/403/404 或
+            # 权限不足 = 失效），仅明确失效才清旧凭据；unknown 不清理。失效/未知都
+            # 回落全局 bot 邀请/路径 B，与通用分支同一 helper、同一口径。
+            _gh_rc_val = _validate_and_maybe_invalidate_rc(
+                provider, api_token, owner, repo_name, _gh_bot_username,
+                repo_key, "host_repo GitHub")
+            if not _gh_rc_val.get("usable"):
+                _gh_state = str(_gh_rc_val.get("state") or "")
+                log.warning(f"host_repo GitHub: repo-level bot credential not usable "
+                            f"repo={repo_key} state={_gh_state} "
+                            f"reason={_gh_rc_val.get('reason')} "
+                            f"http={_gh_rc_val.get('http_code')} -> fall back to invite")
+                _gh_source = "global"
+                _gh_bot_token = _hcfg["bot_token"] or ""
+                _gh_bot_username = gh_bot_username
+                # 同通用分支：失效 rc 令牌不得继续充当 owner token。
+                _owner_token = _host_identity.resolve_owner_token(
+                    _legacy_user_token, "global", "")
+                _gh_mark("partial", "validate_rc_bot",
+                         _host_error_text("credential_invalid_auto_fixable"
+                                          if _gh_state == "invalid"
+                                          else "upstream_unavailable"))
         else:
             _gh_bot_username = gh_bot_username
 
@@ -2951,17 +3010,51 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
     global_bot_token = _hcfg["bot_token"]
     global_bot_username = _hcfg["bot_username"]
 
-    # webhook 路径：方言强制（gitlab_v4 必须随机密钥）或没配 bot token 时走 B。
-    # bot_token 本身仍用于「邀请 bot 协作者 + 仓库回帖凭据」，与 webhook 路径无关——
-    # 此前把它置空来选路径，等于把「bot 出镜」一起关掉了。
-    _use_path_b = resolve_use_path_b(_hcfg, global_bot_token)
-
     # Issue #3427（复审 Spec-2）：通用分支与 GitHub 同口径——解析器显式命中
     # 仓库级 bot（source=rc）时，写库不得回填 host_user_id（否则转路径 B 后
     # 后续解析器跳过 rc，显式绑定在 gitee/gitlab 上失效）。webhook 仍可按
     # _use_path_b 用用户 token + 随机密钥，凭据解析则恒定回 rc。
     _vcs_source = _cred_source
 
+    # Issue #5472（复审 minor）：rc 校验必须前移到 owner/webhook token 选择与
+    # _v5_host_precheck 之前。否则「无显式用户令牌 + 仅有失效 rc」时，预检先用
+    # 失效 rc 401/403 抛出，旧凭据得不到清理；且 path B 的 webhook_token 会残留
+    # 已失效的旧 rc 令牌。repo_key/marker 提前派生复用。
+    repo_key = to_repo_key(body.full_name, provider=provider)
+    _mark = _host_status_marker(repo_key)
+    _bot_usable = False
+    if _vcs_source == "rc":
+        _rc_user = (getattr(_cred, "login", "") or "") or _bound_repo_bot_username(
+            repo_key, api_token, "")
+        _rc_val = _validate_and_maybe_invalidate_rc(
+            provider, api_token, owner, repo_name, _rc_user, repo_key, "host")
+        if _rc_val.get("usable"):
+            _bot_usable = True
+            log.info(f"host: repo bound to repo-level bot (source=rc) and permission "
+                     f"verified, skip global bot invite {owner}/{repo_name}")
+        else:
+            _rc_state = str(_rc_val.get("state") or "")
+            log.warning(f"host: repo-level bot credential not usable "
+                        f"repo={repo_key} state={_rc_state} "
+                        f"reason={_rc_val.get('reason')} http={_rc_val.get('http_code')} "
+                        f"-> fall back to invite")
+            # 失效/未知都按「普通仓库」口径走邀请；保留解析器命中的全局 bot 选择。
+            _vcs_source = "global"
+            # 旧 rc 令牌已失效，绝不能再被当作所有者令牌去邀请/建 hook；
+            # 仅显式用户令牌可作为所有者身份（缺失即结构化失败，不误用坏令牌）。
+            _owner_token = _host_identity.resolve_owner_token(
+                _legacy_user_token, "global", "")
+            _mark("partial", "validate_rc_bot",
+                  _host_error_text("credential_invalid_auto_fixable"
+                                   if _rc_state == "invalid"
+                                   else "upstream_unavailable"))
+
+    # webhook 路径：方言强制（gitlab_v4 必须随机密钥）或没配 bot token 时走 B。
+    # bot_token 本身仍用于「邀请 bot 协作者 + 仓库回帖凭据」，与 webhook 路径无关——
+    # 此前把它置空来选路径，等于把「bot 出镜」一起关掉了。
+    # Issue #5472（复审 minor）：必须在 rc 校验之后——失效 rc 已在上面清理并让
+    # _owner_token 回落到显式用户令牌，path B 才不会把旧 rc 令牌残留进 webhook_token。
+    _use_path_b = resolve_use_path_b(_hcfg, global_bot_token)
     if _use_path_b:
         # 路径 B：无全局 Bot Token，用「所有者」Token 建 webhook
         # （回归修复：原实现用 api_token——那是解析器命中的 bot 令牌，必然 403）
@@ -2994,12 +3087,9 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
 
     try:
         from src.domains.mgmt.user.repo_manager import add_collaborator, accept_invite_for_repo, get_member_permission, _RateLimitedError
-        repo_key = to_repo_key(body.full_name, provider=provider)
         # 通用段（gitee_v5）：前缀按本次判定的 provider 派生（实弹 2026-11-13：
         # 裸 to_repo_key 恒默认 gitcode，gitee 仓 webhook 建对了但库内键写错前缀）
-
-        # Issue #2126: 托管诊断落库助手
-        _mark = _host_status_marker(repo_key)
+        # repo_key/_mark 已在上方 rc 校验前派生（Issue #5472 复审 minor）。
 
         # Issue #3580 G2（对齐 PR #1854）：GitLab 先落占位行（webhook_id=0），
         # 建 hook 成功后由下方 add_managed_repo 覆盖为真实 id；并发由 repo_key
@@ -3018,7 +3108,6 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
         # 但 bot 仍应被邀为维护者并持有回帖凭据（此前因此变成"用户身份回帖"）。
         # bot 是否「真的可用」与 webhook 走哪条路径是两件事（审查三-1）：
         # gitlab_v4 的 webhook 必须路径 B，但 bot 若能进这个仓就应落下 bot 凭据。
-        _bot_usable = False
         # 回归修复：邀请是「以仓库所有者身份」的动作，只能用 owner 令牌；
         # 解析器命中 rc（仓库已显式绑定 bot）时跳过全局 bot 邀请——
         # 与 GitHub 分支 `_gh_source != "rc"` 同口径，绑定接口已校验 bot 权限。
@@ -3033,11 +3122,10 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
                 api_token = _fb["api_token"]
                 webhook_token = _fb["webhook_token"]
                 _vcs_source = ""
+                _bot_usable = False
                 _mark("partial", "rebind_bot", "仓库级机器人凭据已失效，已重新邀请机器人")
-        if _vcs_source == "rc":
-            _bot_usable = True
-            log.info(f"host: repo bound to repo-level bot (source=rc), skip global bot invite {owner}/{repo_name}")
-        elif global_bot_token and global_bot_username and _owner_token:
+        # rc 校验已前移到预检之前（Issue #5472 复审 minor），此处只消费结果。
+        if not _bot_usable and global_bot_token and global_bot_username and _owner_token:
             _mark("partial", "invite_bot", "")
             ok, add_err = add_collaborator(_owner_token, owner, repo_name, global_bot_username, "maintainer")
             if ok:
@@ -3105,11 +3193,11 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
                     _webhook_secret = _secrets.token_urlsafe(32)
                     _mark("partial", "path_b_fallback", _HOST_PATH_B_FALLBACK_TEXT)
 
-        else:
-            # 无 owner 令牌（用户未绑定该平台令牌）→ 无法邀请 bot；
-            # 若 bot 已是协作者，路径 A 仍可成功；否则后续会以结构化失败收场。
-            log.warning(f"host: no owner token for {owner}/{repo_name}, skip bot invite "
-                        f"(owner_token_missing)")
+        elif not _bot_usable:
+            # 无 owner 令牌（用户未绑定该平台令牌）或 rc 已失效且无法邀请 → 后续
+            # 以结构化失败收场；文案由外层按真实阶段落库。
+            log.warning(f"host: no usable bot flow for {owner}/{repo_name} "
+                        f"(owner_token_missing or invalid rc), skip bot invite")
 
         # 4) webhook：路径 A 用 bot token 查/建；路径 B 用用户 token + 随机密钥
         # Issue #5374：owner 判定在写库前统一算一次（原只在复用分支内定义，创建分支
@@ -3241,6 +3329,71 @@ def _bot_db_fields(cfg: dict, usable: "bool | None" = None) -> tuple:
     return (tok, str(cfg.get("bot_username") or "")) if ok else ("", "")
 
 
+@router.get("/{owner}/{repo}/host-failure", operation_id="repos_host_failure",
+            summary="Get last hosting failure", description="Returns the last hosting failure stage/reason for a repository, including unregistered repos (Issue #5472). Read-only; never returns credentials.")
+def get_repo_host_failure(owner: str, repo: str,
+                          provider: str = Query("", description="平台（同名仓跨平台隔离用，可空）"),
+                          user: dict = Depends(require_no_session_token)):
+    """查询最近一次托管失败阶段/原因（含未注册仓库，Issue #5472）。
+
+    注册仓读 managed_repos.host_*；未注册仓读 grape_t_repo_host_failures。只返回阶段与
+    可读原因，不含 token/内部 URL。未传 provider 时对跨平台候选逐仓探测，避免
+    github/gitee 的未注册失败记录被默认 gitcode 前缀遮蔽（Issue #5472 复审 minor）。
+    """
+    from src.kernel.repo_key import repo_key_candidates, to_repo_key
+    from src.domains.mgmt.repo_key_resolve import resolve_repo_key as _resolve_rk
+    from src.domains.mgmt.user.db import (
+        get_host_detail as _get_host_detail,
+        get_host_failure as _get_host_failure,
+        managed_repo_exists as _managed_exists,
+    )
+    _rk, _cands = _resolve_rk(f"{owner}/{repo}", provider=provider)
+    if provider:
+        _keys = [to_repo_key(f"{owner}/{repo}", provider=provider)]
+    else:
+        # 保留解析结果优先，再补齐跨平台候选（未注册仓解析器只会回落 gitcode）。
+        _keys = ([_rk] if _rk else []) + list(_cands or [])
+        for _k in repo_key_candidates(f"{owner}/{repo}"):
+            if _k not in _keys:
+                _keys.append(_k)
+
+    _managed_hits = [_k for _k in _keys if _managed_exists(_k)]
+    if not provider and len(_managed_hits) > 1:
+        raise HTTPException(status_code=409, detail={
+            "code": 409,
+            "error_code": "REPO_PLATFORM_AMBIGUOUS",
+            "message": "同名仓库在多个平台都有托管，请先选择具体平台再查询",
+            "candidates": _managed_hits,
+        })
+    if _managed_hits:
+        _k = _managed_hits[0]
+        _d = _get_host_detail(_k)
+        return {"repo_key": _k, "registered": True,
+                "host_status": _d.get("status", ""), "host_step": _d.get("step", ""),
+                "host_error": _d.get("error", ""), "updated_at": _d.get("updated_at", "")}
+
+    _failure_hits = []
+    for _k in _keys:
+        _f = _get_host_failure(_k)
+        if _f:
+            _failure_hits.append(_f)
+    if not provider and len(_failure_hits) > 1:
+        raise HTTPException(status_code=409, detail={
+            "code": 409,
+            "error_code": "REPO_PLATFORM_AMBIGUOUS",
+            "message": "同名仓库在多个平台都有失败记录，请先选择具体平台再查询",
+            "candidates": [f["repo_key"] for f in _failure_hits],
+        })
+    if _failure_hits:
+        _f = _failure_hits[0]
+        return {"repo_key": _f["repo_key"], "registered": False,
+                "host_status": _f["status"], "host_step": _f["step"],
+                "host_error": _f["error"], "updated_at": _f["updated_at"]}
+    _fallback = _keys[0] if _keys else to_repo_key(f"{owner}/{repo}", provider=provider)
+    return {"repo_key": _fallback, "registered": False, "host_status": "",
+            "host_step": "", "host_error": "", "updated_at": ""}
+
+
 @router.post("/{owner}/{repo}/repair-host", operation_id="repos_repair_host", summary="Repair hosting", description="Self-heals an unfinished hosting flow (bot not joined / webhook missing). Idempotent; uses owner-token invite + bot-token webhook, skipping the invite when the bot is already a maintainer.")
 def repair_host(owner: str, repo: str, provider: str = Query("", description="平台（同名仓跨平台隔离用，可空）"),
                 user: dict = Depends(require_no_session_token)):
@@ -3312,6 +3465,34 @@ def repair_host(owner: str, repo: str, provider: str = Query("", description="�
     _cfg = get_hosting_provider_config(_provider)
     bot_token = _cfg["bot_token"]
     bot_username = _cfg["bot_username"]
+
+    # Issue #5472：修复托管同样先校验仓库级 bot 凭据。否则 repair 会继续复用
+    # 已被吊销/已离仓的旧令牌，重复 403。失效即清理，后续按正常邀请/webhook 修复。
+    # 复审 minor（校验/修复令牌不同源）：此处校验的是**库内已存的 rc 凭据**（决定
+    # 是否需要清理），修复阶段刻意改用「用户令牌邀请 + 平台配置 bot 建 webhook」——
+    # 因为 repair 的目标是把托管恢复成平台标准形态，而不是继续沿用可能已失效的
+    # rc 身份；rc 有效时本函数也不主动替换绑定（避免把有效显式绑定改成全局 bot）。
+    # 所以两处令牌不同源是设计选择，不是遗漏：校验只负责「清旧」，修复负责「重建」。
+    try:
+        from src.domains.mgmt.public import repo_credential_value as _rc_read
+        from src.domains.mgmt.user.db import get_managed_repo_bot_username as _rc_user_read
+        _rc_token = _rc_read(repo_key, "bot") or ""
+        if _rc_token:
+            _rc_user = _rc_user_read(repo_key) or ""
+            _rc_val = _validate_and_maybe_invalidate_rc(
+                _provider, _rc_token, owner, repo, _rc_user, repo_key, "repair_host")
+            if not _rc_val.get("usable"):
+                _rc_state = str(_rc_val.get("state") or "")
+                log.warning(f"repair_host: repo-level bot credential not usable "
+                            f"repo={repo_key} state={_rc_state} "
+                            f"reason={_rc_val.get('reason')} "
+                            f"http={_rc_val.get('http_code')} -> repair")
+                _mark("partial", "validate_rc_bot",
+                      _host_error_text("credential_invalid_auto_fixable"
+                                       if _rc_state == "invalid"
+                                       else "upstream_unavailable"))
+    except Exception as _rc_val_err:  # noqa: BLE001 - 校验失败不阻断修复主流程
+        log.warning(f"repair_host: validate repo bot credential skipped: {_rc_val_err}")
 
     # webhook 路径：方言强制（gitlab_v4 的随机密钥）或没配 bot token 时走 B；
     # bot_token 本身继续用于邀请协作者与回帖身份（与 webhook 路径无关）

@@ -3206,22 +3206,23 @@ const hostBanner = computed(() => {
   const hs = d.host_status || ''
   if (!hs) return null
   const err = d.host_error ? '：' + d.host_error : ''
+  const stage = d.host_step ? ' [' + d.host_step + ']' : ''
   if (hs === 'bot_missing')
     return {
       error: true,
-      text: t('dv2.host_bot_missing'),
+      text: t('dv2.host_bot_missing') + stage,
       btn: t('dv2.host_recheck'),
     }
   if (hs === 'webhook_missing')
-    return { error: true, text: t('dv2.host_webhook_missing') + err, btn: t('dv2.host_recheck') }
+    return { error: true, text: t('dv2.host_webhook_missing') + err + stage, btn: t('dv2.host_recheck') }
   // Issue #4241：三态之一——webhook 注册地址与当前权威地址漂移，托管实际已失效
   if (hs === 'webhook_stale')
-    return { error: true, text: t('dv2.host_webhook_stale') + err, btn: t('dv2.host_recheck') }
+    return { error: true, text: t('dv2.host_webhook_stale') + err + stage, btn: t('dv2.host_recheck') }
   // Issue #5374：库内验签密钥与上游 hook 不一致。这里不拼 host_error——后端 detail 是
   // 中文原文，英文界面会中西混排；原因文案由 dv2.host_webhook_mismatch 承担。
   if (hs === 'webhook_mismatch')
     return { error: true, text: t('dv2.host_webhook_mismatch'), btn: t('dv2.host_recheck') }
-  return { error: false, text: t('dv2.host_flow_incomplete') + err, btn: t('dv2.host_recheck') }
+  return { error: false, text: t('dv2.host_flow_incomplete') + err + stage, btn: t('dv2.host_recheck') }
 })
 function repairHost() {
   let owner = ''
