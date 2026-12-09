@@ -18,8 +18,15 @@ from .base import GenericVcsProvider, _require_card
 class GiteeProvider(GenericVcsProvider):
     """Gitee：卡驱动基座 + NamespaceCapability（组织空间）。"""
 
+    supports_fetch_archive = False
+    supports_permission_probe = False
+
     def __init__(self):
         super().__init__(_require_card("gitee"))
+
+    def fetch_archive(self, owner, repo, branch="", token=""):
+        return {"ok": False, "unsupported": True,
+                "error": "该平台暂不支持来源归档读取: gitee"}
 
     def list_create_spaces(self, api_token: str) -> "list[dict]":
         """可建仓的组织空间：GET /user/orgs → [{path, name, kind}]。

@@ -112,7 +112,7 @@ const curTab = ref(props.initialTab === 'llm' ? 'llm' : 'gitcode')
 const repoKey = computed(() => {
   const r = repo.value
   if (!r) return ''
-  return r.repoKey || r.repo_key || (r.fullName ? 'gitcode:' + r.fullName : '')
+  return r.repoKey || repoKeyOf(r)
 })
 const loaded = ref(false)
 const error = ref('')

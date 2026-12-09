@@ -945,19 +945,33 @@ def set_default_branch(api_token: str, owner: str, repo: str, branch: str,
     if not (api_token and owner and repo and branch):
         return False
     prov = (provider or "gitcode").strip().lower()
+    from src.domains.mgmt.vcs import resolve_provider
+    adapter = resolve_provider(prov)
+    if adapter is None:
+        # 未知/未装卡平台 fail-closed：不得落 GitCode 兜底把该平台 token 发往 /api/v5。
+        log.warning(f"set default branch skipped provider={prov} {owner}/{repo} -> {branch}: "
+                    "no platform card/adapter")
+        return False
     try:
-        if prov == "github":
-            _github_req("PATCH", f"{_GITHUB_API_BASE}/repos/{owner}/{repo}",
-                        api_token, {"default_branch": branch})
-            return True
-        if prov == "gitcode":
-            _req("PATCH", f"{API_BASE}/repos/{urllib.parse.quote(owner, safe='')}/"
-                          f"{urllib.parse.quote(repo, safe='')}",
-                 api_token, {"default_branch": branch})
-            return True
+        return bool(adapter.set_default_branch(api_token, owner, repo, branch))
     except Exception as exc:
         log.warning(f"set default branch failed provider={prov} {owner}/{repo} -> {branch}: {exc}")
     return False
+
+
+def _set_default_branch_github(api_token: str, owner: str, repo: str,
+                               branch: str) -> bool:
+    _github_req("PATCH", f"{_GITHUB_API_BASE}/repos/{owner}/{repo}",
+                api_token, {"default_branch": branch})
+    return True
+
+
+def _set_default_branch_gitcode(api_token: str, owner: str, repo: str,
+                                branch: str) -> bool:
+    _req("PATCH", f"{API_BASE}/repos/{urllib.parse.quote(owner, safe='')}/"
+                  f"{urllib.parse.quote(repo, safe='')}",
+         api_token, {"default_branch": branch})
+    return True
 
 
 def delete_gitcode_repo(api_token: str, owner: str, repo: str) -> bool:
@@ -3079,13 +3093,29 @@ def vcs_token_login_status(provider: str, token: str) -> dict:
     此时不能直接判 ``unknown`` 而放过自愈——先看令牌本身是否还有效。
     """
     _prov = (provider or "").strip().lower()
+    from src.domains.mgmt.vcs import resolve_provider
+    adapter = resolve_provider(_prov)
+    if adapter is None:
+        # 未知/未装卡平台 fail-closed：不得落 GitCode 兜底打 /user，其 401 会被
+        # 调用方判 invalid 后误清该平台凭据（违反权限三态 unknown 不删凭据）。
+        return {"status": 0, "login": ""}
     try:
-        if _prov == "github":
-            data = _github_req("GET", "https://api.github.com/user", token)
-        elif _prov == "gitcode":
-            data = _req("GET", f"{API_BASE}/user", token)
-        else:
-            return {"status": 0, "login": ""}
+        return adapter.token_login_status(token)
+    except Exception as e:
+        return {"status": _extract_http_code(e) or 0, "login": ""}
+
+
+def _token_login_status_github(token: str) -> dict:
+    try:
+        data = _github_req("GET", "https://api.github.com/user", token)
+    except Exception as e:
+        return {"status": _extract_http_code(e) or 0, "login": ""}
+    return {"status": 200, "login": str((data or {}).get("login") or "")}
+
+
+def _token_login_status_gitcode(token: str) -> dict:
+    try:
+        data = _req("GET", f"{API_BASE}/user", token)
     except Exception as e:
         return {"status": _extract_http_code(e) or 0, "login": ""}
     return {"status": 200, "login": str((data or {}).get("login") or "")}
@@ -3105,7 +3135,8 @@ def vcs_user_permission_status(provider: str, token: str, owner: str, repo: str,
     # API_BASE——拿 gitee 令牌去问 GitCode 必然 401/404，会把有效凭据判 denied 后误删；
     # 其它方言（gitlab 等）同理没有探针。因此按 **provider** 白名单，未支持的一律 unknown（保守不删）。
     _prov = (provider or "").strip().lower()
-    if _prov not in ("gitcode", "github"):
+    from src.domains.mgmt.vcs import capabilities as _vcs_caps
+    if not _vcs_caps.can_probe_permission(_prov):
         return {"state": "unknown", "is_maintainer": False, "role": "", "access_level": 0}
     _wd = _dialect_of(provider)
     if _wd == "github_web":
