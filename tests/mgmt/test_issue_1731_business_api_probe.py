@@ -9,7 +9,7 @@
 - 本机 runtime + 非业务端口：探测通过则用业务端口，失败回退 server_base_url
 - 显式 task_business_api_url 校验后仍最高优先（Issue #3766 起不再免探测）
 - 远程 runtime 行为不变、单地址部署等价
-- 探测 health 优先 / openapi 兜底 / `/api/issues/mine` 末级兜底 / 进程内缓存
+- 探测 health 优先 / `/api/issues/mine` 兜底 / 进程内缓存（Issue #6023 起默认链路不探 openapi）
 - resolve_task_server_env 审计日志（地址 + 来源，不含 token）
 """
 import logging
@@ -250,15 +250,18 @@ class TestBusinessApiProbe:
         finally:
             prompt_builder._clear_business_probe_cache()
 
-    def test_health_failure_falls_back_to_openapi_family(self):
+    def test_health_failure_falls_back_to_issues_probe(self):
+        """Issue #6023：默认链路移除 /openapi.json，health 失败直接探 /api/issues/mine。"""
         from src import prompt_builder
         prompt_builder._clear_business_probe_cache()
         try:
             with patch.object(prompt_builder, "_probe_health", return_value=False), \
-                 patch.object(prompt_builder, "_probe_openapi_family",
-                              return_value=True) as openapi:
+                 patch.object(prompt_builder, "_probe_openapi_family") as openapi, \
+                 patch.object(prompt_builder, "_probe_business_issues",
+                              return_value=True) as issues:
                 assert prompt_builder._probe_business_api("http://127.0.0.1:8081")
-            openapi.assert_called_once()
+            openapi.assert_not_called()
+            issues.assert_called_once()
         finally:
             prompt_builder._clear_business_probe_cache()
 

@@ -39508,6 +39508,24 @@
         "type": "object",
         "title": "TaskSelfCompleteBody"
       },
+      "TaskStartBody": {
+        "properties": {
+          "workspace_identity": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Workspace Identity"
+          }
+        },
+        "type": "object",
+        "title": "TaskStartBody"
+      },
       "ToggleLoginWhitelistBody": {
         "properties": {
           "enabled": {
@@ -41131,6 +41149,6 @@
     "track",
     "version"
   ],
-  "x-source-commit": "a570ef7b9",
-  "x-generated-at": "2026-12-09T13:04:35.006201+00:00"
+  "x-source-commit": "042cb6316",
+  "x-generated-at": "2026-12-09T23:32:39.759434+00:00"
 }

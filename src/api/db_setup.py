@@ -14844,3 +14844,22 @@ register_migration(
     fn=_fn_credential_repo_bindings,
     post_check=_post_credential_repo_bindings,
 )
+
+# ===== Issue #4555：agent_tasks.attachments 附件派发清单（202612090003）=====
+# 派发 task payload 增加附件清单（复用 issues_center._attach_list 并补 expires_at），
+# worker/direct 据此物化到 {ws}/attachments/，prompt 引用真实本地路径、缺失降级签名 URL。
+# 新装库由 runtime/schema_ddl._AGENT_TASKS_DDL 直接带列；存量库靠本条登记式迁移补列。
+# 取号：并入 integrate/batch2 时 202612090002 已被 credential-multi-repo-bindings 占用，
+# 顺延取 202612090003（原号 202612080001 已被基线 repo-host-failures 改名迁移占用，
+# 同号会被台账判已执行）。
+from src.domains.runtime.migrations.attachments_json_column import (  # noqa: E402
+    add_attachments_json_column as _fn_attachments_json_column,
+    verify_attachments_json_column as _post_attachments_json_column,
+)
+register_migration(
+    version="202612090003",
+    name="issue4555-attachments-column",
+    kind="safe",
+    domains=("runtime",),
+    fn=_fn_attachments_json_column,
+    post_check=_post_attachments_json_column,)

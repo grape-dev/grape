@@ -5,6 +5,7 @@ from fastapi import APIRouter, Request, HTTPException, Depends
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 from src.kernel.config import log
+from src.api.event_store import REPLAYABLE_EVENT_STATUSES  # Issue #2741
 from src.kernel.issue_ident import (
     is_native_issue_ident, is_actionable_issue_number, native_issue_number,
 )  # Issue #3055
@@ -1206,12 +1207,16 @@ def _qa_review_retry_after_seconds() -> int:
 
 def _a2a_qa_review_skip_response(repo_key: str, issue_number, agent_name: str,
                                  gate: dict, pr_number) -> JSONResponse:
-    """Issue #5132：QA 复审幂等/延迟门禁命中响应（先留痕，再返回）。
+    """Issue #5132 / #5202：QA 复审幂等/延迟门禁命中响应（先留痕，再返回）。
 
-    - ``qa_review_same_head_duplicate``：同 (PR, head_sha) 已完成复审，重复触发
-      不再产出审查报告、不再重复 A2A；
+    - ``qa_review_same_head_duplicate``：同 ``(repo, pr, head_sha, round)`` 已
+      完成复审，重复触发不再产出审查报告、不再重复 A2A，直接复用既有结论；
     - ``qa_review_downstream_coding_active``：下游 coding 仍 running/queued，
-      本次复审合并/延迟，待其终态或 head 变更后再触发。
+      本次复审合并/延迟，待其终态或 head/轮次变更后再触发。
+
+    Issue #5202：响应显式给出 ``duplicate / skip / downstream_running`` 标识与
+    可执行指引（复用结论 / 新轮次键 / queue=true / retry_after），调用方无需
+    靠字符串猜「是重复还是丢单」。
     """
     from src.api.a2a_dispatch_guard import record_skip, detect_dispatch_storm
     from src.domains.runtime.engine.qa_review_dispatch_guard import (
@@ -1221,38 +1226,77 @@ def _a2a_qa_review_skip_response(repo_key: str, issue_number, agent_name: str,
     kind = str((gate or {}).get("action") or "")
     head = str((gate or {}).get("head_sha") or "")
     last_seq = int((gate or {}).get("last_qa_seq") or 0)
+    cur_round = int((gate or {}).get("round") or 0)
+    last_round = int((gate or {}).get("last_qa_round") or 0)
+    last_key = str((gate or {}).get("last_qa_idempotency_key") or "")
+    key_hit = bool((gate or {}).get("idempotency_key_hit"))
+    last_status = str((gate or {}).get("last_qa_status") or "")
     down_seq = int((gate or {}).get("downstream_seq") or 0)
     down_status = str((gate or {}).get("downstream_status") or "")
+    next_round = (cur_round or last_round) + 1
     if kind == "dedupe":
         skipped = "qa_review_same_head_duplicate"
         reason = f"qa_review_same_head_duplicate:{last_seq}"
         error_code = "A2A_QA_REVIEW_SAME_HEAD_DUPLICATE"
         detail = (f"target={agent_name} pr=#{pr_number} head={head[:12]} "
-                  f"last_qa_seq={last_seq}")
-        message = ("same PR head already reviewed by QA; duplicate review "
-                   "trigger dropped (idempotency key repo+pr+head_sha hit).")
+                  f"round={cur_round or last_round} last_qa_seq={last_seq} "
+                  f"idempotency_key_hit={key_hit}")
+        message = ("same (repo, pr, head_sha, round) already reviewed by QA; "
+                   "duplicate review trigger dropped and existing conclusion reused.")
+        extra = {
+            "decision": "duplicate",
+            "duplicate": True,
+            "skip": True,
+            "skip_kind": "duplicate",
+            "dedupe_kind": "same_head_same_round",
+            "downstream_running": False,
+            "reuse_event_seq": last_seq,
+            "reuse_conclusion": True,
+            "action": "reuse_existing_qa_conclusion",
+        }
+        _hint = (f"同一 (repo, pr, head_sha, round={cur_round or last_round}) 已有 QA "
+                 f"结论（seq={last_seq}），直接复用即可、无需重复回帖；如需合法开启"
+                 f"新一轮复测，请带新轮次键（如 ...-qa-r{next_round}）重发，或 "
+                 f"force=true 显式越权。")
+        _retryable = False
+        _queue = False
+        _status = "ok"
     else:
         skipped = "qa_review_downstream_coding_active"
         reason = f"qa_review_downstream_coding_active:{down_seq}"
         error_code = "A2A_QA_REVIEW_DOWNSTREAM_ACTIVE"
         detail = (f"target={agent_name} pr=#{pr_number} head={head[:12]} "
-                  f"downstream_seq={down_seq} downstream_status={down_status}")
+                  f"round={cur_round or last_round} downstream_seq={down_seq} "
+                  f"downstream_status={down_status}")
         message = ("downstream coding is still running/queued for this PR; "
                    "review trigger merged/deferred until it reaches a terminal "
-                   "state or the PR head changes.")
-    extra = {
+                   "state or the PR head/round changes.")
+        extra = {
+            "decision": "defer",
+            "duplicate": False,
+            "skip": True,
+            "skip_kind": "downstream_running",
+            "dedupe_kind": "downstream_coding_active",
+            "downstream_running": True,
+            "reuse_event_seq": 0,
+            "reuse_conclusion": False,
+            "action": "retry_after_downstream_terminal",
+        }
+        _hint = ""
+    extra.update({
         "pr_number": str(pr_number or ""),
         "head_sha": head,
+        "round": cur_round,
+        "last_qa_round": last_round,
         "last_qa_seq": last_seq,
+        "last_qa_status": last_status,
+        "last_qa_idempotency_key": last_key,
+        "idempotency_key_hit": key_hit,
         "downstream_seq": down_seq,
         "downstream_status": down_status,
         "gate": qa_review_gate_markers(gate),
         "message": message,
-    }
-    _retryable = None
-    _queue = None
-    _status = "ok"
-    _hint = ""
+    })
     if kind != "dedupe":
         # Issue #5379：拒绝路径必须给出可程序化解析的重试信号，避免 Agent 固定
         # 重试 3 次后放弃。retry_after 是节拍建议；blocking_seqs 精确定位全部
@@ -1265,7 +1309,6 @@ def _a2a_qa_review_skip_response(repo_key: str, issue_number, agent_name: str,
         extra.update({
             "queueable": True,
             "retry_with_queue": True,
-            "action": "retry_with_queue_true",
             "retry_after": _qa_review_retry_after_seconds(),
             "blocking_seqs": _blocking,
             "blocking_event": {"seq": down_seq, "agent": "coding",
@@ -1280,7 +1323,8 @@ def _a2a_qa_review_skip_response(repo_key: str, issue_number, agent_name: str,
         _hint = ("If the blocker is your own running event (source=self), pass "
                  "source_event_seq=<your event seq>; to wait programmatically use "
                  "queue=true (queued until the blocking coding event is terminal) "
-                 "or retry after retry_after seconds/force=true for a legal re-review.")
+                 "or retry after retry_after seconds/force=true for a legal re-review. "
+                 "No duplicate comment is posted while waiting.")
     record_skip(repo_key, issue_number, agent_name, reason, detail=detail)
     try:
         detect_dispatch_storm(repo_key, issue_number, agent_name, upcoming=0)
@@ -1291,7 +1335,8 @@ def _a2a_qa_review_skip_response(repo_key: str, issue_number, agent_name: str,
     return _a2a_skip_response(
         skipped, agent=agent_name, reason=reason, extra=extra,
         error_code=error_code, repo_key=repo_key, status=_status,
-        retryable=_retryable, queue=_queue, hint=_hint)
+        retryable=_retryable, queue=_queue, hint=_hint, message=message,
+        idempotency_key=str((gate or {}).get("idempotency_key") or ""))
 
 
 _A2A_SKIP_REASON_STATIC = {
@@ -1784,34 +1829,72 @@ def _a2a_event_payload(seq, status, agent, issue_id, created_at=None) -> dict:
 
 
 _A2A_TERMINAL_STATUSES = ("completed", "failed", "cancelled", "timeout")
+# Issue #2741：这些终态不再永久占用幂等键，默认/force/queue 均可重派。
+# 复用 event_store 的单一来源常量，避免两处集合后续新增状态时漂移。
+_A2A_REPLAYABLE_STATUSES = REPLAYABLE_EVENT_STATUSES
 
 
 def _force_round_idempotency_key(repo_key: str, base_key: str, existing_seq: int) -> str:
-    """Issue #2248：force 重派终态旧事件时派生新轮次幂等键。
+    """Issue #2248 / #2741：重派终态旧事件时派生新轮次幂等键。
 
     `(repo_key, idempotency_key)` 唯一索引要求新事件使用不同 key；以
-    `-fr-<existing_seq>` 后缀派生，被占用时递增序号，保证可重复 force。
-    基键按长度截断，满足 1-128 位键格式约束。
+    `-fr-<existing_seq>` 后缀派生，被占用时递增序号。基键按长度截断，
+    满足 1-128 位键格式约束。派生逻辑统一收敛到 event_store。
     """
-    from src.api.event_store import find_event_by_idempotency_key
-    _base = (base_key or "").strip()
-    _seq = int(existing_seq or 0)
-    _round = 1
-    while _round < 1000:
-        _suffix = f"-fr-{_seq}" if _round == 1 else f"-fr-{_seq}-{_round}"
-        _candidate = _base[:128 - len(_suffix)] + _suffix
-        if not find_event_by_idempotency_key(repo_key, _candidate):
-            return _candidate
-        _round += 1
-    return (_base[:100] + f"-fr-{int(time.time() * 1000)}")[:128]
+    from src.api.event_store import next_replay_idempotency_key
+    return next_replay_idempotency_key(repo_key, base_key, existing_seq)
+
+
+def _a2a_resolve_replay_successor(repo_key: str, existing: dict) -> dict:
+    """Issue #2741：沿 payload.superseded_by_seq 找到最新一次重派尝试。
+
+    旧终态事件被标记 superseded 后，同键幂等查询仍会先命中它。此处回溯重派链，
+    让重复请求返回最新尝试（running/completed 不再重复派发；再次 failed 才继续重派）。
+    """
+    from src.api.event_store import find_event_by_seq
+    _cur = existing or {}
+    _seen = set()
+    for _ in range(10):
+        _seq = int(_cur.get("seq") or 0)
+        if not _seq or _seq in _seen:
+            break
+        _seen.add(_seq)
+        try:
+            _p = json.loads(_cur.get("payload") or "{}")
+        except Exception:
+            _p = {}
+        if not isinstance(_p, dict):
+            break
+        _next = int(_p.get("superseded_by_seq") or 0)
+        if not _next:
+            break
+        _row = find_event_by_seq(repo_key, _next)
+        if not _row:
+            break
+        _cur = _row
+    return _cur
+
+
+def _a2a_supersede_old_event(repo_key: str, old_seq: int, new_seq: int, reason: str) -> None:
+    """Issue #2741：重派成功后把旧终态事件标记 superseded 留痕（失败不影响主流程）。"""
+    if not old_seq or not new_seq:
+        return
+    try:
+        from src.api.event_store import mark_event_superseded
+        if mark_event_superseded(int(old_seq), superseded_by_seq=int(new_seq), reason=reason):
+            log.info(f"A2A #2741: old event seq={old_seq} superseded by seq={new_seq}")
+    except Exception as _se:
+        log.warning(f"A2A #2741: mark superseded failed old={old_seq} new={new_seq}: {_se}")
 
 
 def _a2a_idempotent_hit_response(existing: dict, *, agent_name: str,
-                                 source_seq: int = 0, message: str = "") -> JSONResponse:
-    """Issue #544 L2 / #2248：幂等键命中统一响应。
+                                 source_seq: int = 0, message: str = "",
+                                 suggested_idempotency_key: str = "") -> JSONResponse:
+    """Issue #544 L2 / #2248 / #2741：幂等键命中统一响应。
 
     返回原事件 seq/status/event，并补 `existing_status` / `replayable`，
-    供调用方判定终态旧事件是否可带 force=true 重派（避免盲试）。
+    供调用方判定终态旧事件是否可重派（避免盲试）。Issue #2741：failed/cancelled/
+    superseded 命中附带 `suggested_idempotency_key`（派生可用重派键）。
     """
     _seq = int(existing.get("seq") or 0)
     _status = str(existing.get("status") or "")
@@ -1821,6 +1904,8 @@ def _a2a_idempotent_hit_response(existing: dict, *, agent_name: str,
         "source_seq": int(source_seq or 0),
         "existing_status": _status,
         "replayable": _status in _A2A_TERMINAL_STATUSES,
+        "replayable_by_default": _status in _A2A_REPLAYABLE_STATUSES,
+        "suggested_idempotency_key": suggested_idempotency_key or "",
         "message": message or "duplicate idempotency_key, existing event returned",
         "event": _a2a_event_payload(
             _seq, _status, existing.get("agent_type", ""),
@@ -3590,7 +3675,7 @@ def a2a_status_endpoint(request: Request,
     import json as _json
     from src.kernel.session_manager import db_lock
     # Issue #4811 复审：列清单/排序收敛为单点，避免四份 SELECT 漂移。
-    _cols = "seq, issue_id, agent_type, status, title, created_at, payload"
+    _cols = "seq, issue_id, agent_type, status, title, created_at, payload, idempotency_key"
     _issue_key = f"#{_issue_query}"
     events: list = []
     try:
@@ -3645,7 +3730,8 @@ def a2a_status_endpoint(request: Request,
                                "status": row[3], "title": row[4], "created_at": row[5],
                                "a2a_trace": bool(_p.get("a2a_trace")),
                                "fingerprint": _p.get("fingerprint", ""),
-                               "idempotency_key": _p.get("idempotency_key", ""),
+                               "idempotency_key": _p.get("idempotency_key", "") or (row[7] or ""),
+                               "superseded_by_seq": int(_p.get("superseded_by_seq") or 0),
                                "queued": bool(_qinfo) and row[3] == "queued",
                                "existing_seq": int(_qinfo.get("existing_seq") or 0),
                                "queue_seq": row[0] if (_qinfo and row[3] == "queued") else 0,
@@ -3665,12 +3751,46 @@ def a2a_status_endpoint(request: Request,
             500, reason_code="status_lookup_failed", retryable=True,
             message="a2a status lookup failed")
 
+    # Issue #2741：对最新一次尝试给出可否重派结论与建议键，减少 Agent 试错轮次。
+    # 若最新行已 superseded，沿 superseded_by_seq 回溯到真正的最新尝试。
+    _latest = events[0] if events else None
+    if _latest:
+        from src.api.event_store import find_event_by_seq
+        _row = find_event_by_seq(repo_key, int(_latest.get("seq") or 0)) or {}
+        _resolved = _a2a_resolve_replay_successor(repo_key, _row) if _row else {}
+        if _resolved:
+            _latest = {"seq": _resolved.get("seq"),
+                       "status": _resolved.get("status") or "",
+                       "idempotency_key": _resolved.get("idempotency_key") or ""}
+    _latest_status = str((_latest or {}).get("status") or "")
+    _replayable = _latest_status in _A2A_REPLAYABLE_STATUSES
+    _suggested_key = ""
+    _replay_reason = ""
+    if _latest:
+        if _replayable:
+            from src.api.event_store import next_replay_idempotency_key
+            _base_key = str(idempotency_key or _latest.get("idempotency_key") or "")
+            if _base_key:
+                _suggested_key = next_replay_idempotency_key(
+                    repo_key, _base_key, int(_latest.get("seq") or 0))
+            _replay_reason = (f"最新事件 seq={_latest.get('seq')} status={_latest_status} 为终态失败/取消，"
+                              f"幂等键未占用：可直接用同键重派（默认派生新键），或带 "
+                              f"force=true / queue=true 重派")
+        elif _latest_status in ("running", "dispatched", "queued"):
+            _replay_reason = (f"最新事件 seq={_latest.get('seq')} status={_latest_status} 仍在途，"
+                              f"请等待其终态后再重派")
+        else:
+            _replay_reason = (f"最新事件 seq={_latest.get('seq')} status={_latest_status} 已完成，"
+                              f"如需重派请带 force=true 或改用新轮次键")
     _queued = [e for e in events if e.get("queued")]
     return {"found": bool(events), "repository": repository,
             "issue_number": _issue_query, "issue": _issue_query,
             "agent": agent or "",
             "event": int(_event_seq or 0),
             "idempotency_key": idempotency_key or "", "events": events,
+            "replayable": _replayable,
+            "suggested_idempotency_key": _suggested_key,
+            "reason": _replay_reason,
             "queued": _queued, "queued_count": len(_queued)}
 
 
@@ -4438,6 +4558,9 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
     _force = bool(getattr(body, "force", False) or payload.get("force"))
     _queue = bool(getattr(body, "queue", False) or payload.get("queue"))
     _a2a_ctx_key = _a2a_context_key(_idem_key, context)
+    # Issue #2741：命中可重派终态时的重派上下文（0 = 非重派路径）。
+    _queue_replay_old_seq = 0
+    _replay_supersede_seq = 0
 
     # E1（宿主实测）：force 是「越过派发门禁」的开关，kit 侧已用提示语禁止，
     # 但宿主仍可直接调 CLI 带 force —— 服务端至少必须留痕，事后能追到谁在什么时候
@@ -5145,9 +5268,11 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
         # Issue #4909：同 payload fingerprint 幂等预检（鉴权后，避免未认证探测）。
         # 与 #1770 时间窗/活跃门禁互补：时间窗只看 issue+scene+agent，本检把
         # payload 纳入键，同一 payload 重复事件直接幂等返回已有事件，不建第二个 task。
-        if issue_number and not _force:
+        if issue_number and not _force and not _idem_key:
             # 仅对「已完成」命中提前幂等返回；活跃态仍交给 #1667/#1770 既有
             # duplicate_a2a / active_dispatch / 排队三态处理（保持对外 reason 契约）。
+            # Issue #2741：显式 idempotency_key 优先——走下方幂等命中分支返回
+            # `idempotent:true` 原事件，不被 payload 指纹去重抢先判成 duplicate_key。
             _fp_dup = find_fingerprint_duplicate(
                 repo_key, issue_number, agent_name, _dispatch_fp,
                 exclude_seq=_a2a_ref_seq, statuses=("completed",))
@@ -5174,7 +5299,7 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
                 )
                 _qa_review_gate = await _aio.to_thread(
                     evaluate_qa_review_dispatch, repo_key, pr_number,
-                    issue_number, _a2a_ref_seq, _force)
+                    issue_number, _a2a_ref_seq, _force, _idem_key, payload)
                 _qa_review_action = str(_qa_review_gate.get("action") or "")
                 if _qa_review_action == "dedupe" or (
                         _qa_review_action == "delay" and not _queue):
@@ -5243,22 +5368,51 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
             from src.api.event_store import find_event_by_idempotency_key
             _existing = find_event_by_idempotency_key(repo_key, _idem_key)
             if _existing:
+                # Issue #2741：沿重派链取最新一次尝试（旧事件已 superseded 时）。
+                _existing = _a2a_resolve_replay_successor(repo_key, _existing)
                 _existing_status = str(_existing.get("status") or "")
-                if _force and _existing_status in _A2A_TERMINAL_STATUSES:
-                    # Issue #2248：force=true 且命中终态旧事件 → 允许修复轮重派。
-                    # 新事件用轮次派生键落库，保持 (repo_key, idempotency_key) 唯一性；
-                    # 后续同原始键的幂等查询仍返回首轮事件，语义不回退。
+                _existing_seq = int(_existing.get("seq") or 0)
+                if _existing_status in _A2A_REPLAYABLE_STATUSES:
+                    # Issue #2741：failed/cancelled/superseded 不再永久占用幂等键。
+                    # 派生新键（唯一索引不变）并重派；queue=true 走排队重派。
                     _req_idem_key = _idem_key
                     _idem_key = _force_round_idempotency_key(
-                        repo_key, _req_idem_key, int(_existing.get("seq") or 0))
+                        repo_key, _req_idem_key, _existing_seq)
+                    if _force:
+                        _replay_supersede_seq = _existing_seq
+                        log.info(f"A2A #2741: force=true replay terminal hit "
+                                 f"key={_req_idem_key} seq={_existing_seq} "
+                                 f"status={_existing_status} → replay key={_idem_key}")
+                    elif _queue:
+                        _queue_replay_old_seq = _existing_seq
+                        log.info(f"A2A #2741: queue=true replay terminal hit "
+                                 f"key={_req_idem_key} seq={_existing_seq} "
+                                 f"status={_existing_status} → queued replay key={_idem_key}")
+                    else:
+                        _replay_supersede_seq = _existing_seq
+                        log.info(f"A2A #2741: default replay terminal hit "
+                                 f"key={_req_idem_key} seq={_existing_seq} "
+                                 f"status={_existing_status} → replay key={_idem_key}")
+                elif _force and _existing_status in _A2A_TERMINAL_STATUSES:
+                    # Issue #2248：force=true 且命中 completed/timeout 终态旧事件 → 允许重派。
+                    # 新事件用轮次派生键落库，保持 (repo_key, idempotency_key) 唯一性。
+                    _req_idem_key = _idem_key
+                    _idem_key = _force_round_idempotency_key(
+                        repo_key, _req_idem_key, _existing_seq)
                     log.info(f"A2A #2248: force=true bypass idempotency terminal hit "
-                             f"key={_req_idem_key} seq={_existing.get('seq')} "
+                             f"key={_req_idem_key} seq={_existing_seq} "
                              f"status={_existing_status} → round key={_idem_key}")
                 else:
-                    log.info(f"A2A: idempotent hit key={_idem_key} seq={_existing['seq']} "
+                    from src.api.event_store import next_replay_idempotency_key
+                    _suggested = ""
+                    if _existing_status in _A2A_REPLAYABLE_STATUSES or _existing_status in _A2A_TERMINAL_STATUSES:
+                        _suggested = next_replay_idempotency_key(
+                            repo_key, _idem_key, _existing_seq)
+                    log.info(f"A2A: idempotent hit key={_idem_key} seq={_existing_seq} "
                              f"status={_existing_status}, return existing event")
                     return _a2a_stamp_degraded(_a2a_idempotent_hit_response(
-                        _existing, agent_name=agent_name, source_seq=_source_seq),
+                        _existing, agent_name=agent_name, source_seq=_source_seq,
+                        suggested_idempotency_key=_suggested),
                         _a2a_degraded)
 
         # PR 订阅模式拦截：PR 订阅触发的 QA 不允许 A2A（只做审查，不流转流水线）
@@ -5569,6 +5723,11 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
                                 _reason,
                                 issue_id=f"#{issue_number}" if issue_number else "",
                                 scope_info=_ev)
+                            # Issue #6249：400 回执透出根因 + 至少一条可执行修复路径。
+                            _fr_paths = list(_fr.get("repair_paths") or [])
+                            _fr_msg = _reason
+                            if _fr_paths:
+                                _fr_msg = f"{_reason}；修复路径：{_fr_paths[0]}"
                             return _a2a_stamp_degraded(JSONResponse(
                                 status_code=400,
                                 content={"code": 400, "status": "failed",
@@ -5576,12 +5735,14 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
                                          "agent": agent_name,
                                          "skill": _pipe_skill,
                                          "skill_resolve_failed": True,
+                                         "root_cause": _fr.get("root_cause") or "",
+                                         "repair_paths": _fr_paths,
                                          "skill_scope": _ev.get("actual_scope") or "",
                                          "scene_scope": _ev.get("expected_scope") or "repo",
                                          "rebind_candidates": list(_ev.get("rebind_candidates") or []),
                                          "handoff_result": HANDOFF_RESULT_FAILED,
                                          "source_seq": _source_seq,
-                                         "message": _reason}), _a2a_degraded)
+                                         "message": _fr_msg}), _a2a_degraded)
                         from src.domains.mgmt.public import resolve_skill_dispatch
                         _res = resolve_skill_dispatch(
                             _pipe_skill, _node_sid, repo_key=repo_key,
@@ -5970,7 +6131,7 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
                 _exclude_seq = 0
             _dup = find_window_duplicate(
                 repo_key, issue_number, agent_name, _guard_scene,
-                exclude_seq=_exclude_seq)
+                exclude_seq=_exclude_seq, idempotency_key=_idem_key)
             if _dup:
                 return _a2a_stamp_degraded(_a2a_attach_compensation_notice(
                     _a2a_guard_skip_response(
@@ -6049,6 +6210,68 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
         #   queue=true（排队，前序终态后自动派发）/ force=true（立即新建事件）。
         # _force / _queue / _a2a_ctx_key 已在 #1770 派发门禁前解析。
         if issue_number:
+            # Issue #2741：queue=true 命中 failed/cancelled/superseded 幂等键 → 入队重派。
+            # 以旧终态事件为阻塞前序，旧事件置 superseded 后由终态钩子自动补派。
+            if _queue_replay_old_seq:
+                _rqseq = _enqueue_a2a_queued(
+                    repo_key, issue_number, agent_name,
+                    repository=repository, account=account,
+                    pr_number=pr_number, context=context,
+                    carried_context=carried_context,
+                    target_scene_id=target_scene_id,
+                    engine_config=engine_config,
+                    ref_seq=_a2a_ref_seq, idem_key=_idem_key,
+                    fingerprint=_fingerprint, context_key=_a2a_ctx_key,
+                    existing_seq=_queue_replay_old_seq, reason="terminal_replay",
+                    runtime_id=runtime_id, backend=backend,
+                    skill_name=skill_name, skill_id=skill_id,
+                    skill_path=skill_path, evt=evt,
+                    summary=f"A2A: → {agent_name} (queued: terminal_replay)",
+                    blocking_seqs=[_queue_replay_old_seq],
+                    qa_verdict_markers=_qa_gate_markers,
+                    compensation_info=_compensation_info)
+                if _rqseq < 0:
+                    _reused_seq = -_rqseq
+                    log.info(f"A2A #2741: terminal replay queue idempotent hit "
+                             f"queue_seq={_reused_seq} old_seq={_queue_replay_old_seq}")
+                    _a2a_supersede_old_event(
+                        repo_key, _queue_replay_old_seq, _reused_seq,
+                        "terminal idempotency replay (queued)")
+                    return _a2a_stamp_degraded(_a2a_attach_compensation_notice(
+                        _queued_a2a_response(
+                            agent_name, issue_number, reason="terminal_replay",
+                            existing_seq=_queue_replay_old_seq, queue_seq=_reused_seq,
+                            idempotent=True, source_seq=_source_seq,
+                            message="terminal idempotency key replay already queued; "
+                                    "existing queued event returned"),
+                        _compensation_info), _a2a_degraded)
+                if not _rqseq:
+                    log.error(f"A2A #2741: terminal replay queue store failed "
+                              f"agent={agent_name} issue=#{issue_number}")
+                    return _a2a_stamp_degraded(_a2a_event_store_failed_response(
+                        _source_seq, agent=agent_name,
+                        detail=({"issue_number": native_issue_number(issue_number)}
+                                if issue_number else {})), _a2a_degraded)
+                _advance_a2a_issue_stage(repo_key, issue_number, agent_name)
+                _a2a_supersede_old_event(
+                    repo_key, _queue_replay_old_seq, _rqseq,
+                    "terminal idempotency replay (queued)")
+                try:
+                    from src.domains.runtime.pipeline.event_pipeline import reconcile_queued_a2a
+                    reconcile_queued_a2a(repo_key)
+                except Exception as _rqr:
+                    log.warning(f"A2A #2741: terminal replay queue reconcile failed: {_rqr}")
+                log.info(f"A2A #2741: queued terminal replay (issue=#{issue_number} "
+                         f"agent={agent_name} queue_seq={_rqseq} "
+                         f"old_seq={_queue_replay_old_seq})")
+                return _a2a_stamp_degraded(_a2a_attach_compensation_notice(
+                    _queued_a2a_response(
+                        agent_name, issue_number, reason="terminal_replay",
+                        existing_seq=_queue_replay_old_seq, queue_seq=_rqseq,
+                        source_seq=_source_seq,
+                        message="terminal idempotency key hit; replay is queued and will be "
+                                "dispatched automatically after the old event is superseded"),
+                    _compensation_info), _a2a_degraded)
             _existing_seq = _has_active_a2a_event(
                 repo_key, f"#{issue_number}", agent_name, context_key=_a2a_ctx_key,
                 degraded=_a2a_degraded)
@@ -6322,6 +6545,13 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
                 detail=({"issue_number": native_issue_number(issue_number)}
                         if issue_number else {})), _a2a_degraded)
         log.info(f"A2A: event created, seq={seq}")
+
+        # Issue #2741：重派成功 → 旧终态事件标记 superseded 留痕（含 superseded_by_seq）。
+        if _replay_supersede_seq and seq > 0:
+            _a2a_supersede_old_event(
+                repo_key, _replay_supersede_seq, seq,
+                "force replay terminal idempotency key" if _force
+                else "default replay terminal idempotency key")
 
         # Issue #2792：跳步事件已落库 → 在 Issue 上向用户显式提醒（失败不阻断交办）。
         # Issue #5183：合法跳步白名单（部署/发布类）只落事件链，不发用户提醒。

@@ -23,6 +23,7 @@ import re
 from datetime import datetime, timedelta, timezone
 
 from src.kernel.config import log
+from src.kernel.repo_key import from_repo_key
 from src.api.a2a_context import a2a_context_key
 
 A2A_IDEMPOTENCY_WINDOW_SECONDS = int(os.getenv("A2A_IDEMPOTENCY_WINDOW_SECONDS", "120"))
@@ -223,7 +224,8 @@ def find_running_downstream(repo_key: str, issue_number, target_agent: str,
 
 def find_window_duplicate(repo_key: str, issue_number, target_agent: str,
                           scene_id: str, window_seconds: int | None = None,
-                          exclude_seq: int = 0) -> dict:
+                          exclude_seq: int = 0,
+                          idempotency_key: str = "") -> dict:
     """同 Issue + 同场景 + 同目标 agent 在时间窗内已有 completed 派发时返回该记录。
 
     仅 ``completed`` 计入窗口去重：``failed`` / ``cancelled`` / ``timeout`` 属失败或
@@ -233,6 +235,11 @@ def find_window_duplicate(repo_key: str, issue_number, target_agent: str,
     ``exclude_seq`` 指定一行的 seq 精确跳过（手动补发排除源事件自身，默认 0 不过滤；
     异源候选仍照常拦截）。
 
+    Issue #5202：幂等键/轮次纳入窗口判据。``idempotency_key`` 已知时按其中的
+    ``qa-r<N>`` 取轮次；仅同轮候选计入重复，不同轮次（r5→r6）合法放行，避免把
+    更早轮次 ``completed`` 误判为重复而阻断新轮复测。轮次读取与 event_store 读侧
+    同口径（payload 显式字段 / 幂等键 / context / result / summary）。
+
     返回 ``{"seq", "created_at", "status"}``；无命中返回 ``{}``。
     """
     window = A2A_IDEMPOTENCY_WINDOW_SECONDS if window_seconds is None else window_seconds
@@ -240,6 +247,10 @@ def find_window_duplicate(repo_key: str, issue_number, target_agent: str,
         return {}
     cutoff = _utc_now() - timedelta(seconds=window)
     scene_id = _normalize_scene(scene_id)
+    from src.domains.runtime.engine.qa_verdict_dispatch_guard import (
+        event_round, extract_round_from_text,
+    )
+    cur_round = extract_round_from_text(str(idempotency_key or ""))
     try:
         from src.domains.runtime import public as _runtime_public
         rows = _runtime_public.a2a_window_dedup_rows(
@@ -247,7 +258,12 @@ def find_window_duplicate(repo_key: str, issue_number, target_agent: str,
     except Exception as _e:
         log.warning(f"A2A guard: window duplicate query failed: {_e}")
         return {}
-    for seq, created_at, status, row_scene in rows:
+    for row in rows:
+        seq, created_at, status, row_scene = row[0], row[1], row[2], row[3]
+        row_idem = str(row[4] or "") if len(row) > 4 else ""
+        row_payload = row[5] if len(row) > 5 else None
+        row_result = row[6] if len(row) > 6 else ""
+        row_summary = row[7] if len(row) > 7 else ""
         if _is_excluded(seq, exclude_seq):
             continue
         if str(status or "").strip() not in _WINDOW_DEDUP_STATUS:
@@ -258,6 +274,16 @@ def find_window_duplicate(repo_key: str, issue_number, target_agent: str,
         dt = _parse_ts(created_at)
         if dt is None or dt < cutoff:
             continue
+        if cur_round:
+            try:
+                _payload = json.loads(row_payload or "{}")
+            except Exception:
+                _payload = {}
+            cand_round = event_round(
+                _payload if isinstance(_payload, dict) else {}, row_idem,
+                row_result or "", row_summary or "")
+            if cand_round and cand_round != cur_round:
+                continue
         return {"seq": seq, "created_at": created_at, "status": status}
     return {}
 
@@ -408,7 +434,7 @@ def append_guarded_a2a_event(repo_key: str, issue_number, target_agent: str,
     with db_lock:
         _dup = find_window_duplicate(
             repo_key, issue_number, target_agent, scene_id, window_seconds,
-            exclude_seq=exclude_seq)
+            exclude_seq=exclude_seq, idempotency_key=idempotency_key)
         if _dup:
             return "duplicate_key", _dup
         _active = find_active_duplicate(
@@ -661,14 +687,21 @@ def match_root_cause(sig_a: dict, sig_b: dict, threshold: int) -> str:
     return ""
 
 
-def _candidate_view(kind: str, number, title, verdict: str, overlap) -> dict:
+def _candidate_view(kind: str, number, title, verdict: str, overlap,
+                    repo_key: str = "") -> dict:
     _num = int(number or 0)
-    _prefix = "PR" if kind == "pr" else "#"
+    _full = from_repo_key(repo_key) if repo_key else ""
+    # Issue #6267：归并目标单必须携带全限定引用（owner/repo#N），接收侧按
+    # repo_key 限定查询，避免仅凭裸编号命中同名占位单；无 repo_key 时回退旧形态。
+    _tag = "PR " if kind == "pr" else ""
+    _ref = f"{_tag}{_full}#{_num}" if _full else f"{_tag}#{_num}"
     return {
         "kind": kind,
         "number": _num,
         "title": str(title or ""),
-        "ref": f"{_prefix} #{_num}" if kind == "pr" else f"#{_num}",
+        "ref": _ref,
+        "repo_key": str(repo_key or ""),
+        "repo": _full,
         "match": verdict,
         "overlap": sorted(str(x) for x in (overlap or ())),
     }
@@ -809,7 +842,8 @@ def find_inflight_root_cause_duplicate(repo_key: str, issue_number,
         if not verdict:
             continue
         item = _candidate_view("pr", pr.get("number"), pr.get("title"),
-                               verdict, sig["keywords"] & self_sig["keywords"])
+                               verdict, sig["keywords"] & self_sig["keywords"],
+                               repo_key=repo_key)
         (merged if verdict == _ROOT_CAUSE_SAME_LABEL else related).append(item)
     for sib in data.get("siblings") or []:
         if _strip_hash(sib.get("number")) == _strip_hash(issue_number):
@@ -819,7 +853,8 @@ def find_inflight_root_cause_duplicate(repo_key: str, issue_number,
         if not verdict:
             continue
         item = _candidate_view("issue", sib.get("number"), sib.get("title"),
-                               verdict, sig["keywords"] & self_sig["keywords"])
+                               verdict, sig["keywords"] & self_sig["keywords"],
+                               repo_key=repo_key)
         (merged if verdict == _ROOT_CAUSE_SAME_LABEL else related).append(item)
 
     if merged:

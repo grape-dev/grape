@@ -323,6 +323,19 @@ class WorkspaceBaselineUnavailableError(Exception):
 # Issue #4023：worker 只把 str(error) 回传服务端（client.fail body.error），fail_task
 # 收到的基线错误是字符串而非对象；按固定 `key=value` 词法还原结构化字段，使日志
 # 单行与 JSON 落库在「对象来源 / 字符串来源」两条路径上同构。
+# Issue #2136：submodule status / deinit 的 git 超时（默认 120s，env 覆盖）。
+# MR !3485 B2：原为散落两处的裸 120s，数值未做收敛实测，登记 pending-values。
+def _git_timeout_seconds() -> int:
+    raw = os.environ.get("REPOGIT_GIT_TIMEOUT_SECONDS", "")
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return 120
+    return value if value > 0 else 120
+
+
+_GIT_TIMEOUT_SECONDS = _git_timeout_seconds()
+
 _BASELINE_ERROR_FIELDS = ("issue", "path", "expected_baseline", "actual_head",
                           "ahead", "behind", "reason", "requested_baseline",
                           "expected_baseline_tip", "expected_baseline_tip_at",
@@ -479,6 +492,391 @@ def read_workspace_pr_head(issue_dir: str) -> dict:
     }
 
 
+def read_workspace_identity(issue_dir: str) -> dict:
+    """Issue #2136：读取工作区身份快照（HEAD + submodule 状态）。
+
+    优先读标记内嵌的 ``workspace_identity``；老标记无该块时按顶层
+    ``head_sha`` / ``submodule_status`` 字段重建，缺失即空串（消费侧据空值判定
+    「未记录」而不是伪造基线一致）。
+    """
+    marker = _read_workspace_marker(issue_dir)
+    if not marker:
+        # Issue #2136 复审：标记缺失 = 未记录，返回空 dict 让调用方 `if _wi:` 生效，
+        # 不再上报结构化空身份覆盖真实审计字段。
+        return {}
+    embedded = marker.get("workspace_identity")
+    if isinstance(embedded, dict):
+        return dict(embedded)
+    return {
+        "head_sha": str(marker.get("head_sha") or ""),
+        "baseline_branch": str(marker.get("baseline") or ""),
+        "baseline_sha": "",
+        "head_matches_baseline": None,
+        "head_contains_baseline": None,
+        "submodule_status": str(marker.get("submodule_status") or ""),
+        "submodule_strategy": str(marker.get("submodule_strategy") or ""),
+        "submodule_initialized": [],
+        "submodule_applied": False,
+        "submodule_ok": True,
+    }
+
+
+# Issue #2136：submodule 状态显式决策——不得沉默沿用旧内容。
+# `empty`（默认）：`git submodule deinit -f --all` 清空 working tree 内容，与
+#   「新 worktree 默认不初始化 submodule」口径一致，杜绝历史初始化内容泄漏；
+# `init`：`git submodule update --init --recursive`，显式拉取（需网络/凭据）。
+WORKSPACE_SUBMODULE_STRATEGY_ENV = "GRAPE_WORKSPACE_SUBMODULE_STRATEGY"
+SUBMODULE_STRATEGY_INIT = "init"
+SUBMODULE_STRATEGY_EMPTY = "empty"
+
+
+def workspace_submodule_strategy() -> str:
+    """解析 submodule 策略（env 显式值优先，缺省/非法 → 显式 empty）。"""
+    raw = (os.environ.get(WORKSPACE_SUBMODULE_STRATEGY_ENV) or "").strip().lower()
+    if raw in (SUBMODULE_STRATEGY_INIT, SUBMODULE_STRATEGY_EMPTY):
+        return raw
+    return SUBMODULE_STRATEGY_EMPTY
+
+
+def _has_submodules(work_dir: str) -> bool:
+    return bool(work_dir) and os.path.isfile(os.path.join(work_dir, ".gitmodules"))
+
+
+def workspace_submodule_status(work_dir: str, token: str = "") -> dict:
+    """读取 `git submodule status --recursive`（无 submodule → present=False）。"""
+    out = {"present": False, "status": "", "initialized": [],
+           "uninitialized": [], "reason": ""}
+    if not work_dir:
+        out["reason"] = "no_workdir"
+        return out
+    if not _has_submodules(work_dir):
+        out["reason"] = "no_submodules"
+        return out
+    out["present"] = True
+    r = _run_git(["-C", work_dir, "submodule", "status", "--recursive"],
+                 token=token, timeout=_GIT_TIMEOUT_SECONDS)
+    if r is None or r.returncode != 0:
+        out["reason"] = "submodule_status_failed"
+        return out
+    out["status"] = (r.stdout or "").strip()
+    for line in out["status"].splitlines():
+        flag, path = _parse_submodule_status_line(line)
+        if not path:
+            continue
+        if flag == "-":
+            out["uninitialized"].append(path)
+        else:
+            out["initialized"].append(path)
+    return out
+
+
+def _parse_submodule_status_line(line: str) -> tuple[str, str]:
+    """解析 ``git submodule status`` 单行 → (状态位, 真实路径)。
+
+    原始行形如 ``" <sha> <path> (<describe>)"``：首字符为状态位
+    （`` ``/``+``/``-``/``U``），随后是 sha、路径与可选 describe。旧实现把
+    ``line[1:]`` 整段当路径，``initialized``/``uninitialized`` 落的是
+    ``sha + path + describe`` 串，路径语义失真。此处剥离 sha 与尾部 describe，
+    只保留仓库内相对路径。
+    """
+    s = (line or "").strip()
+    if not s:
+        return "", ""
+    flag = s[0] if s[0] in " +-U" else ""
+    rest = s[1:].strip() if flag else s
+    parts = rest.split(None, 1)
+    if len(parts) < 2:
+        return flag, rest
+    path = parts[1]
+    describe_idx = path.rfind(" (")
+    if describe_idx > 0:
+        path = path[:describe_idx].rstrip()
+    return flag, path
+
+
+def apply_workspace_submodule_strategy(work_dir: str, strategy: str = "",
+                                       token: str = "", repo_key: str = "",
+                                       skip: bool = False) -> dict:
+    """按显式策略处理 submodule 状态，返回策略与处理结果（供事件/标记留痕）。
+
+    - 无 `.gitmodules` → 直接 no-op（``reason=no_submodules``）；
+    - ``init``：``git submodule update --init --recursive``，失败即 ``ok=False``；
+    - ``empty``：``git submodule deinit -f --all`` 清空内容；未初始化时 git 的
+      「no submodule / not initialized」提示视为成功（幂等）。
+    - ``skip=True``（inspector / 作者 PR / PR head 模式）→ 不动被审工作区内容，
+      只记录当前状态，避免 deinit 清空评审所需 submodule。
+    """
+    strat = strategy or workspace_submodule_strategy()
+    out = {"strategy": strat, "applied": False, "ok": True, "reason": "",
+           "skipped": False, "status": {}}
+    if not work_dir:
+        out.update(ok=False, reason="no_workdir")
+        out["status"] = workspace_submodule_status(work_dir, token=token)
+        return out
+    if skip:
+        out["skipped"] = True
+        out["reason"] = "skipped_mode"
+        out["status"] = workspace_submodule_status(work_dir, token=token)
+        return out
+    if not _has_submodules(work_dir):
+        out["reason"] = "no_submodules"
+        out["status"] = workspace_submodule_status(work_dir, token=token)
+        return out
+    out["applied"] = True
+    if strat == SUBMODULE_STRATEGY_INIT:
+        r = _run_git(["-C", work_dir, "submodule", "update", "--init", "--recursive"],
+                     token=token, repo_key=repo_key, timeout=600)
+        out["ok"] = r is not None and r.returncode == 0
+        if not out["ok"]:
+            out["reason"] = (((r.stderr if r is not None else "") or "")
+                             or "git exec failed")[:300]
+    else:
+        r = _run_git(["-C", work_dir, "submodule", "deinit", "-f", "--all"],
+                     token=token, repo_key=repo_key, timeout=_GIT_TIMEOUT_SECONDS)
+        out["ok"] = r is not None and r.returncode == 0
+        if not out["ok"]:
+            _err = (((r.stderr if r is not None else "") or "") or "").lower()
+            if ("no submodule" in _err or "not initialized" in _err
+                    or "did not match any file" in _err):
+                out["ok"] = True
+            else:
+                out["reason"] = (((r.stderr if r is not None else "") or "")
+                                 or "git exec failed")[:300]
+    out["status"] = workspace_submodule_status(work_dir, token=token)
+    return out
+
+
+def workspace_baseline_state(work_dir: str, base_branch: str, token: str = "",
+                             fetch: bool = False, repo_key: str = "") -> dict:
+    """Issue #2136：量化工作区 HEAD 相对 `origin/<base_branch>` 的一致性。
+
+    ``contains_baseline=True`` 表示基线全部提交已在 HEAD 可达范围内（HEAD 等于
+    基线或仅 ahead）；False 表示工作区落后于基线（陈旧快照）。``matches`` 为
+    严格 sha 相等。无法解析基线时 ``reason=baseline_unresolved``。
+    """
+    out = {"head_sha": "", "baseline_branch": base_branch or "", "baseline_sha": "",
+           "ahead": -1, "behind": -1, "contains_baseline": None,
+           "matches": False, "reason": "", "fetch_ok": None, "fetch_error": ""}
+    if not work_dir or not base_branch:
+        out["reason"] = "no_workdir_or_baseline"
+        return out
+    if fetch:
+        fr = _run_git(["-C", work_dir, "fetch", "origin", base_branch], token=token,
+                      timeout=30, repo_key=repo_key)
+        if fr is None or fr.returncode != 0:
+            out["fetch_ok"] = False
+            out["fetch_error"] = (((fr.stderr if fr is not None else "") or "")
+                                  or "git fetch failed")[:300]
+            log.warning(f"workspace.fetch_failed baseline={base_branch} "
+                        f"path={work_dir} error={out['fetch_error']} "
+                        f"(continue with existing origin/{base_branch} ref)")
+        else:
+            out["fetch_ok"] = True
+    head = worktree_head_sha(work_dir, token=token)
+    out["head_sha"] = head
+    b = _run_git(["-C", work_dir, "rev-parse", "--verify", "--quiet",
+                  f"origin/{base_branch}"], token=token)
+    if b is None or b.returncode != 0:
+        out["reason"] = "baseline_unresolved"
+        return out
+    baseline = (b.stdout or "").strip()
+    out["baseline_sha"] = baseline
+    out["matches"] = bool(head) and head == baseline
+    rel = _run_git(["-C", work_dir, "rev-list", "--left-right", "--count",
+                    f"HEAD...origin/{base_branch}"], token=token)
+    if rel is not None and rel.returncode == 0:
+        try:
+            _a, _b = (rel.stdout or "").split()[:2]
+            out["ahead"], out["behind"] = int(_a), int(_b)
+        except Exception:
+            pass
+    anc = _run_git(["-C", work_dir, "merge-base", "--is-ancestor",
+                    f"origin/{base_branch}", "HEAD"], token=token)
+    if anc is not None:
+        out["contains_baseline"] = anc.returncode == 0
+    return out
+
+
+def workspace_identity(work_dir: str, base_branch: str = "", token: str = "",
+                       submodule: dict | None = None) -> dict:
+    """Issue #2136：工作区身份快照（写入任务开始事件/标记，供实验事后核验）。
+
+    字段固定：head_sha / baseline_branch / baseline_sha / head_matches_baseline /
+    head_contains_baseline / ahead / behind / submodule_status / submodule_strategy /
+    submodule_initialized / submodule_applied / submodule_ok。
+    """
+    st = workspace_baseline_state(work_dir, base_branch, token=token)
+    sub = submodule if isinstance(submodule, dict) else None
+    if sub is None:
+        sub = {"strategy": workspace_submodule_strategy(),
+               "status": workspace_submodule_status(work_dir, token=token),
+               "applied": False, "ok": True}
+    sub_status = sub.get("status")
+    if not isinstance(sub_status, dict):
+        sub_status = workspace_submodule_status(work_dir, token=token)
+    return {
+        "head_sha": st.get("head_sha", ""),
+        "baseline_branch": st.get("baseline_branch", ""),
+        "baseline_sha": st.get("baseline_sha", ""),
+        "head_matches_baseline": st.get("matches"),
+        "head_contains_baseline": st.get("contains_baseline"),
+        "ahead": st.get("ahead", -1),
+        "behind": st.get("behind", -1),
+        "submodule_status": str(sub_status.get("status") or ""),
+        "submodule_strategy": str(sub.get("strategy") or workspace_submodule_strategy()),
+        "submodule_initialized": list(sub_status.get("initialized") or []),
+        "submodule_uninitialized": list(sub_status.get("uninitialized") or []),
+        "submodule_applied": bool(sub.get("applied")),
+        "submodule_ok": bool(sub.get("ok", True)),
+    }
+
+
+def _raise_baseline_error(issue_num, work_dir, base_branch, st, reason,
+                          expected_tip: str = ""):
+    """抛结构化基线错误（六要素 + 期望基线 tip）。"""
+    raise WorkspaceBaselineError(
+        issue_num, work_dir, base_branch or "", st.get("head_sha", ""),
+        st.get("ahead"), st.get("behind"), reason=reason,
+        expected_baseline_tip=expected_tip)
+
+
+def _decide_baseline_action(st: dict, work_dir: str, base_branch: str,
+                            repo_key: str, token: str, *, skip: bool):
+    """Issue #2136：判定基线动作（只读探测，不写工作区）。
+
+    返回 ``(action, reason, extra)``：action ∈
+    ``skip`` / ``keep`` / ``raise`` / ``readonly`` / ``rebase`` / ``reset``；
+    ``raise`` 时 reason 为基线错误 reason、extra["tip"] 为期望基线 tip；
+    ``rebase`` 时 extra["expected_branch"] 为保留本地提交所需分支名。
+    """
+    if skip or is_local_baseline_sentinel(base_branch):
+        return "skip", "", {}
+    if not work_dir or not base_branch or st.get("reason") == "baseline_unresolved":
+        return "raise", "stale_baseline_unresolved", {"tip": st.get("baseline_sha", "")}
+    if st.get("contains_baseline") is True:
+        return "keep", "", {}
+    try:
+        _ro = readonly_errno_reason(work_dir, repo_base_dir(repo_key))
+    except Exception:
+        _ro = ""
+    if _ro:
+        return "readonly", _ro, {}
+    dirty, branch, _head = _worktree_state(work_dir, token=token)
+    if dirty < 0:
+        return "raise", "stale_baseline_unreadable", {}
+    if dirty > 0:
+        return "raise", "stale_baseline_dirty", {}
+    expected_branch = branch if branch and branch != "HEAD" else ""
+    ahead = st.get("ahead", -1)
+    if ahead > 0:
+        return "rebase", "", {"expected_branch": expected_branch}
+    if ahead == 0:
+        return "reset", "", {}
+    # ahead<0：rev-list 失败/未知，无法证明工作区未含未推送提交。
+    # fail-closed——不得按「纯落后」硬复位，避免丢本地提交。
+    return "raise", "stale_baseline_ahead_unknown", {"tip": st.get("baseline_sha", "")}
+
+
+def _apply_baseline_rebase(st: dict, work_dir: str, base_branch: str,
+                           repo_key: str, token: str, *, issue_num,
+                           agent_type: str, expected_branch: str) -> bool:
+    """作者类分叉自愈（preserve+rebase）；失败时在 st 上记录并返回 False。
+
+    自愈失败（无分支归属 / rebase 冲突）交由下游 #2514 基线闸门抛结构化错误，
+    保留 requested_baseline 等六要素，不在预置层抢占闸门语义。
+    """
+    if not expected_branch:
+        st["skipped"] = True
+        st["reason"] = "diverged_no_branch"
+        log.warning(f"workspace.diverged_align_failed issue={issue_num} "
+                    f"agent={agent_type} path={work_dir} baseline={base_branch} "
+                    f"ahead={st.get('ahead')} behind={st.get('behind')} "
+                    f"reason=no_branch source=stale (defer baseline gate)")
+        return False
+    log.warning(f"workspace.diverged_align issue={issue_num} agent={agent_type} "
+                f"path={work_dir} baseline={base_branch} ahead={st.get('ahead')} "
+                f"behind={st.get('behind')} source=stale")
+    res = align_diverged_worktree(
+        work_dir, issue_num, agent_type, base_branch, token=token,
+        repo_key=repo_key, source="stale", expected_branch=expected_branch)
+    if not res.get("ok"):
+        st["skipped"] = True
+        st["reason"] = f"diverged_align_{res.get('reason') or 'failed'}"
+        st["align_failed"] = st["reason"]
+        log.warning(f"workspace.diverged_align_failed issue={issue_num} "
+                    f"agent={agent_type} path={work_dir} baseline={base_branch} "
+                    f"ahead={st.get('ahead')} behind={st.get('behind')} "
+                    f"reason={res.get('reason') or 'failed'} "
+                    f"source=stale (defer baseline gate)")
+        return False
+    return True
+
+
+def ensure_workspace_baseline_materialized(repo_key: str, work_dir: str,
+                                           base_branch: str, *, token: str = "",
+                                           issue_num=None, agent_type: str = "",
+                                           task_id: str = "",
+                                           skip: bool = False) -> dict:
+    """Issue #2136：确保工作区快照含基线（陈旧则重物化，失败显式报错）。
+
+    - baseline 未解析 / 陈旧但无法修复（脏树、rebase/reset 失败）→
+      baseline 未解析抛 ``WorkspaceBaselineError``（reason 前缀 stale_）；
+      作者类分叉自愈失败记 ``reason=diverged_*`` 并返回，由下游 #2514 基线闸门
+      抛结构化错误（保留 requested_baseline 六要素），**不静默复用**；
+    - HEAD 已包含基线（相等或仅 ahead）→ 原样返回；
+    - 纯落后（ahead==0）→ ``reset --hard origin/<base>`` 重物化；
+    - 有本地提交且落后（ahead>0）→ preserve + rebase（保留未推送工作）；
+    - gitdir 只读（#2245/#1891 支持的部署形态）→ 不执行写操作，标注
+      ``readonly_degraded=True`` 交由既有只读语义处理。
+    """
+    st = workspace_baseline_state(work_dir, base_branch, token=token,
+                                  fetch=True, repo_key=repo_key)
+    st["rematerialized"] = False
+    st["skipped"] = bool(skip)
+    st["readonly_degraded"] = False
+    action, reason, extra = _decide_baseline_action(
+        st, work_dir, base_branch, repo_key, token, skip=skip)
+    if action == "skip":
+        st["skipped"] = True
+        return st
+    if action == "keep":
+        return st
+    if action == "raise":
+        _raise_baseline_error(issue_num, work_dir, base_branch, st, reason,
+                              extra.get("tip", ""))
+    if action == "readonly":
+        st["readonly_degraded"] = True
+        log.warning(f"workspace.stale_readonly issue={issue_num} agent={agent_type} "
+                    f"path={work_dir} baseline={base_branch} reason={reason} "
+                    f"(read-only gitdir, skip rematerialize)")
+        return st
+    if action == "rebase":
+        if not _apply_baseline_rebase(
+                st, work_dir, base_branch, repo_key, token, issue_num=issue_num,
+                agent_type=agent_type, expected_branch=extra.get("expected_branch", "")):
+            return st
+    elif action == "reset":
+        rr = _run_git(["-C", work_dir, "reset", "--hard", f"origin/{base_branch}"],
+                      token=token, repo_key=repo_key)
+        if rr is None or rr.returncode != 0:
+            _raise_baseline_error(
+                issue_num, work_dir, base_branch, st, "stale_baseline_reset_failed",
+                st.get("baseline_sha", ""))
+    after = workspace_baseline_state(work_dir, base_branch, token=token)
+    after["rematerialized"] = True
+    after["skipped"] = False
+    after["readonly_degraded"] = False
+    if after.get("contains_baseline") is not True:
+        _raise_baseline_error(
+            issue_num, work_dir, base_branch, after, "stale_baseline_unrepaired",
+            after.get("baseline_sha", ""))
+    log.warning(f"workspace.rematerialized issue={issue_num} agent={agent_type} "
+                f"path={work_dir} baseline={base_branch} "
+                f"head={after.get('head_sha', '')[:12]} "
+                f"baseline_sha={after.get('baseline_sha', '')[:12]}")
+    return after
+
+
 def _write_workspace_marker(issue_dir: str, issue_num, agent_type: str,
                             baseline: str = "", task_id: str = "",
                             branch_delivered=None, branch_delivered_hint: str = "",
@@ -488,7 +886,8 @@ def _write_workspace_marker(issue_dir: str, issue_num, agent_type: str,
                             preset_gitdir_relocation_error: str = "",
                             pr_head_ref: str = "", pr_head_sha: str = "",
                             pr_head_available=None, pr_head_head_check: str = "",
-                            pr_head_hint: str = "") -> None:
+                            pr_head_hint: str = "",
+                            workspace_identity: dict | None = None) -> None:
     """写入/刷新归属标记（issue_number/agent/baseline/task_id/created_at）。
 
     Issue #5139：``branch_delivered`` 非 None 时落 ``branch_delivered`` 元数据；
@@ -562,6 +961,14 @@ def _write_workspace_marker(issue_dir: str, issue_num, agent_type: str,
                 marker["pr_head_hint"] = pr_head_hint
             else:
                 marker.pop("pr_head_hint", None)
+        # Issue #2136：工作区身份（HEAD + submodule 状态）与顶层快捷字段一并落盘，
+        # 供执行侧读取并写入任务开始事件（实验可事后核验执行端实际版本）。
+        if workspace_identity is not None:
+            _wi = dict(workspace_identity)
+            marker["workspace_identity"] = _wi
+            marker["head_sha"] = str(_wi.get("head_sha") or "")
+            marker["submodule_status"] = str(_wi.get("submodule_status") or "")
+            marker["submodule_strategy"] = str(_wi.get("submodule_strategy") or "")
         with open(_marker_path(issue_dir), "w", encoding="utf-8") as f:
             json.dump(marker, f, ensure_ascii=False, indent=1)
     except Exception as e:
@@ -1985,6 +2392,69 @@ def repo_binding_message(status: dict) -> str:
         "任务置 failed，不在 foreign repo 上执行 git（该目录下的 git 凭据注入会因作用域"
         "不符返回 403 repo scope mismatch，根因是 CWD 错挂而非缺少凭据）"
     )
+
+
+def _scene_binding_origin(repo_key: str, workdir: str) -> str:
+    """Issue #5221：统一的「场景绑定 origin」取证口径（注入侧 / 工位侧同源）。
+
+    优先取证工作区实际 origin URL 反推的 owner/repo；取证不到（无 workdir /
+    origin 不可定位）时回退任务目标仓 `from_repo_key(repo_key)`。两处降级一致，
+    避免注入侧与工位侧得出相反结论。全程取证失败返回空串（调用方按 report-only
+    处理，不制造假 mismatch）。
+    """
+    origin = ""
+    if workdir:
+        try:
+            origin = git_origin_identity(workdir)
+        except Exception as e:  # noqa: BLE001
+            log.debug(f"repogit: scene binding origin probe failed {workdir}: {e}")
+            origin = ""
+    if not origin:
+        try:
+            from src.kernel.repo_key import from_repo_key
+            origin = from_repo_key(repo_key or "")
+        except Exception as e:  # noqa: BLE001
+            log.debug(f"repogit: scene binding origin fallback failed {repo_key}: {e}")
+            origin = ""
+    return origin
+
+
+def scene_repo_binding_status(repo_key: str, workdir: str, issue_id: str = "") -> dict:
+    """Issue #5221：工位准备阶段校验「场景绑定仓库 vs origin」一致性。
+
+    场景 custom_fields 的 bind_repo 声明的仓库可能与被审仓 origin 不同（如 qa 工位
+    origin 指向被审仓，注入变量却绑定判据仓）。返回结构化状态，调用方可编程消费：
+        {ok, origin, bound: [{name, repo}], mismatches: [{name, repo}]}
+    - origin：工作区实际 origin 反推的 owner/repo（取证失败为空串）
+    - bound：场景中声明了 bind_repo 的字段
+    - mismatches：bind_repo 与 origin 不一致的字段（大小写不敏感）
+    不阻断任务（report-only）：仅输出显式信号，交由技能侧降级处理。
+    """
+    out = {"ok": True, "origin": "", "bound": [], "mismatches": []}
+    try:
+        from src.api.session_store import resolve_scene_id, get_scene_advanced_options
+        from src.kernel.scene_custom_env import normalize_bind_repo
+        scene_id = resolve_scene_id(repo_key, issue_id)
+        opts = get_scene_advanced_options(repo_key, scene_id) if scene_id else {}
+        for f in (opts.get("custom_fields", []) or []):
+            if not isinstance(f, dict):
+                continue
+            bind = normalize_bind_repo(f.get("bind_repo"))
+            if bind:
+                out["bound"].append({"name": (f.get("name") or "").strip(), "repo": bind})
+    except Exception as e:  # noqa: BLE001 - 读取失败按「无绑定」处理，不制造假阻断
+        log.debug(f"repogit: scene binding read failed {repo_key} issue={issue_id}: {e}")
+        return out
+    origin = _scene_binding_origin(repo_key, workdir)
+    out["origin"] = origin
+    if origin:
+        from src.kernel.repo_key import from_repo_key
+        origin_bare = (from_repo_key(origin) or "").lower()
+        for b in out["bound"]:
+            if b["repo"].lower() != origin_bare:
+                out["mismatches"].append(b)
+    out["ok"] = not out["mismatches"]
+    return out
 
 
 def repo_session_mismatch_block(workdir: str, repo_key: str, agent_type: str = "",
@@ -9379,11 +9849,34 @@ def _ensure_issue_worktree_impl(repo_key: str, agent_type: str, issue_num, token
                                     f"expected={_pr_head_sha[:12]}")
                 else:
                     _pr_head_head_check = "degraded_unresolved"
+            # Issue #2136：inspector（对齐交付 sha）/ author PR（对齐 PR head）/
+            # PR head 模式的 HEAD 本就锚定在别处，不按基线重物化、也不动 submodule
+            # 内容（身份仍会记录），避免清空被审 PR head/交付工作区所需内容。
+            _fresh_skip = bool(is_inspector_agent(agent_type) or _author_pr
+                               or _pr_head_mode
+                               or is_local_baseline_sentinel(base_branch))
+            if not foreign_kept:
+                # Issue #2136：工作区快照必须含基线——纯落后（陈旧快照）在此显式
+                # 重物化，失败抛 WorkspaceBaselineError（禁止静默复用旧树）。
+                ensure_workspace_baseline_materialized(
+                    repo_key, issue_dir, base_branch, token=token,
+                    issue_num=issue_num, agent_type=agent_type,
+                    task_id=task_id, skip=_fresh_skip)
             if foreign_kept:
                 # 外来脏树（拒绝复用但移除失败）保持无归属状态，避免重标为本 Issue
                 log.warning(f"workspace.reuse_refused keep_foreign_unmarked "
                             f"issue={issue_num} agent={agent_type} path={issue_dir}")
             else:
+                # Issue #2136：submodule 显式决策（默认 empty，被审模式跳过）+ 身份快照。
+                _ws_sub = apply_workspace_submodule_strategy(
+                    issue_dir, token=token, repo_key=repo_key, skip=_fresh_skip)
+                if _ws_sub.get("applied") and not _ws_sub.get("ok"):
+                    log.warning(f"workspace.submodule_strategy_failed "
+                                f"issue={issue_num} agent={agent_type} "
+                                f"strategy={_ws_sub.get('strategy')} "
+                                f"reason={_ws_sub.get('reason') or '-'}")
+                _ws_identity = workspace_identity(
+                    issue_dir, base_branch=base_branch, token=token, submodule=_ws_sub)
                 _write_workspace_marker(issue_dir, issue_num, agent_type,
                                         baseline=base_branch, task_id=task_id,
                                         branch_delivered=_branch_delivered,
@@ -9397,7 +9890,8 @@ preset_gitdir_relocation_failed=_preset_reloc_failed,
                                         pr_head_sha=_pr_head_sha,
                                         pr_head_available=_pr_head_available,
                                         pr_head_head_check=_pr_head_head_check,
-                                        pr_head_hint=_pr_head_hint)
+                                        pr_head_hint=_pr_head_hint,
+                                        workspace_identity=_ws_identity)
                 _exclude_marker_in_git(issue_dir, token=token)
             # #2514 闸门三：HEAD 与 resolved 基线显式校验（分叉抛错阻断）
 # Issue #5241：PR head 检出模式分支基准是 PR head 而非基线，跳过基线闸门
@@ -9411,6 +9905,17 @@ preset_gitdir_relocation_failed=_preset_reloc_failed,
                                          skip_for_author_pr=_author_pr,
                                          baseline_refreshed=_bs_refreshed,
                                          task_id=task_id, event_seq=event_seq)
+            # Issue #5221：工位准备阶段校验场景绑定仓库 vs origin；不一致输出显式
+            # 信号（report-only，不阻断），避免同名分支被静默解析到被审仓。
+            try:
+                _srb = scene_repo_binding_status(repo_key, issue_dir, issue_num)
+                if not _srb.get("ok"):
+                    import json as _json
+                    log.warning(f"repogit scene repo binding mismatch repo={repo_key} "
+                                f"issue={issue_num} agent={agent_type} "
+                                f"detail={_json.dumps(_srb, ensure_ascii=False, sort_keys=True)}")
+            except Exception as _srb_e:  # noqa: BLE001 - 信号失败不得阻断建树
+                log.debug(f"repogit: scene repo binding check skipped: {_srb_e}")
             clear_worktree_failure(repo_key, issue_num=issue_num, agent_type=agent_type)
             return issue_dir
         except WorkspaceBaselineError:

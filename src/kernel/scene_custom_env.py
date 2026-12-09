@@ -69,6 +69,9 @@ _SECRET_MASK_VALUES = frozenset({"********", "#####"})
 
 _UPPER_NAME_RE = re.compile(r"^[A-Z][A-Z0-9_]*$")
 
+# 仓库绑定：owner/repo（大小写不敏感、容忍首尾斜杠），与现有 name/value 字符串契约并存
+_BIND_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+
 # 注入范围枚举（与场景 pipeline node agent 一致）
 _SCOPE_AGENTS = ("all", "vod", "issue", "coding", "qa", "sre")
 _SCOPE_SET = set(_SCOPE_AGENTS)
@@ -105,6 +108,42 @@ def is_secret_name(name: str) -> bool:
     """按命名约定自动识别密钥类型：结尾匹配约定后缀（大小写不敏感）。"""
     up = (name or "").upper()
     return any(up.endswith(s) for s in _SECRET_SUFFIXES)
+
+
+def normalize_bind_repo(value) -> str:
+    """归一化仓库绑定 owner/repo。
+
+    - 空 / 缺省 / 非字符串 → ""（未绑定）
+    - 去除首尾空白与首尾斜杠
+    - 必须为 owner/repo 两段（大小写不敏感，容忍 . - _），否则 ""
+    """
+    if not isinstance(value, str):
+        return ""
+    v = value.strip().strip("/")
+    if not v:
+        return ""
+    if not _BIND_REPO_RE.match(v):
+        return ""
+    return v
+
+
+def bind_repo_error(value) -> str:
+    """校验仓库绑定 owner/repo，返回错误描述；合法/空返回空串。"""
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        return f"bind_repo 需为字符串，当前：{value!r}"
+    v = value.strip().strip("/")
+    if not v:
+        return ""
+    if not _BIND_REPO_RE.match(v):
+        return f"bind_repo 格式应为 owner/repo，当前：{value}"
+    return ""
+
+
+def companion_repo_name(name: str) -> str:
+    """伴生仓库变量名：<NAME>_REPO。"""
+    return f"{(name or '').strip()}_REPO"
 
 
 def compute_is_secret(name: str, is_secret: bool | None = None) -> bool:
@@ -179,11 +218,12 @@ def normalize_custom_field(f: dict) -> dict:
     preset = bool(f.get("preset")) if isinstance(f, dict) else False
     default_value = (f.get("default_value") or "") if isinstance(f, dict) else ""
     description = (f.get("description") or "") if isinstance(f, dict) else ""
+    bind_repo = normalize_bind_repo(f.get("bind_repo") if isinstance(f, dict) else None)
     name = name.strip()
     return {
         "name": name, "value": value, "is_secret": is_secret,
         "scope": scope, "preset": preset, "default_value": default_value,
-        "description": description,
+        "description": description, "bind_repo": bind_repo,
     }
 
 

@@ -91,7 +91,7 @@ def test_issue_with_attachments_lists_names_and_count(monkeypatch):
     assert "The user uploaded 2 attachment(s)" in out
     assert "pic.png" in out and "spec.md" in out
     assert "Image attachments have been analyzed" in out
-    assert "Non-image attachments can be referenced" in out
+    assert "materialized at these local paths" in out
 
 
 def test_coding_image_only_notes_analyzed_without_url(monkeypatch):
@@ -110,7 +110,8 @@ def test_coding_files_and_images_notes_analyzed(monkeypatch):
     ]
     out = _inject(monkeypatch, "coding", attachments=atts)
     assert "## User Attachments" in out
-    assert "- spec.md: http://srv/spec.md" in out
+    assert "- spec.md: {{ATTACHMENTS_DIR}}/spec.md" in out
+    assert "fallback signed URL: http://srv/spec.md" in out
     assert "Image attachments have been analyzed" in out
 
 
@@ -118,5 +119,6 @@ def test_file_only_coding_does_not_claim_images_analyzed(monkeypatch):
     files = [{"filename": "spec.md", "url": "http://srv/spec.md", "is_image": False}]
     out = _inject(monkeypatch, "coding", attachments=files)
     assert "## User Attachments" in out
-    assert "- spec.md: http://srv/spec.md" in out
+    assert "- spec.md: {{ATTACHMENTS_DIR}}/spec.md" in out
+    assert "fallback signed URL: http://srv/spec.md" in out
     assert "Image attachments have been analyzed" not in out

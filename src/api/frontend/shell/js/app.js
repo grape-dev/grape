@@ -5522,17 +5522,10 @@ function openBetaApply() {
   }
 
   // ── 帮助抽屉 ──
+  // Issue #6239：帮助入口统一跳转到当前维护的文档站（跨域站点不能用 iframe 内嵌）
+  const HELP_DOC_URL = 'https://www.grapedev.cn/docs/01-get-started/intro.html';
   function openHelp() {
-    const overlay = document.getElementById('helpOverlay');
-    const drawer = document.getElementById('helpDrawer');
-    if (!overlay || !drawer) return;
-    overlay.classList.add('show');
-    drawer.classList.add('show');
-    // 动态加载 help.html 到 iframe（避免跨域，用同路径）
-    const body = drawer.querySelector('.help-drawer-body');
-    if (body && !body.querySelector('iframe')) {
-      body.innerHTML = '<iframe src="/static/help.html" title="Grape 使用帮助"></iframe>';
-    }
+    window.open(HELP_DOC_URL, '_blank', 'noopener');
   }
   // Issue #2089: 全屏/还原切换——只切换 CSS 类，不重建 iframe，保留阅读位置
   function toggleHelpFullscreen() {
@@ -5546,9 +5539,9 @@ function openBetaApply() {
       btn.setAttribute('aria-label', btn.title);
     }
   }
-  // Issue #2089: 新标签页打开帮助（独立全屏页面，非 iframe）
+  // Issue #2089 / #6239: 新标签页打开帮助（统一复用 HELP_DOC_URL）
   function openHelpNewTab() {
-    window.open('/static/help.html', '_blank', 'noopener');
+    window.open(HELP_DOC_URL, '_blank', 'noopener');
   }
   function closeHelp() {
     const overlay = document.getElementById('helpOverlay');

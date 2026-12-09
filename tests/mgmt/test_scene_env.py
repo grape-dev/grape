@@ -471,3 +471,91 @@ def test_427_redispatch_event_row_scene_id_passed_as_override():
                                scene_id_override=evt_plain.get("scene_id") or "")
     assert env_plain["GRAPE_SCENE_ID"] == "issue-scene"
     assert "BUILD0007_PASSWORD" not in env_plain
+
+# ─────────────────────────────────────────────────────────────────
+# Issue #5221：场景自定义环境变量仓库绑定（bind_repo）
+# ─────────────────────────────────────────────────────────────────
+
+def test_5221_bind_repo_companion_var_and_bindings_injected():
+    """bind_repo 声明后：伴生 <NAME>_REPO + GRAPE_SCENE_REPO_BINDINGS 均注入。"""
+    _seed_issue(5, "devops-scene")
+    _seed_scene("devops-scene", json.dumps({"custom_fields": [
+        {"name": "BLOG_HOST", "value": "http://blog", "bind_repo": "/Org/Fork/"},
+    ]}))
+    env = _inject()
+    assert env["BLOG_HOST"] == "http://blog"
+    assert env["BLOG_HOST_REPO"] == "Org/Fork"
+    bindings = json.loads(env["GRAPE_SCENE_REPO_BINDINGS"])
+    assert bindings["BLOG_HOST"]["repo"] == "Org/Fork"
+
+
+def test_5221_bind_repo_mismatch_sets_flag():
+    """bind_repo 与任务仓 origin 不一致 → 置 GRAPE_SCENE_REPO_BINDING_MISMATCH=1。"""
+    _seed_issue(5, "devops-scene")
+    _seed_scene("devops-scene", json.dumps({"custom_fields": [
+        {"name": "BLOG_HOST", "value": "x", "bind_repo": "org/fork"},
+    ]}))
+    env = _inject()
+    assert env["GRAPE_SCENE_REPO_BINDING_MISMATCH"] == "1"
+
+
+def test_5221_bind_repo_match_no_mismatch_flag():
+    """bind_repo 与任务仓 origin 一致（大小写不敏感）→ 不置 mismatch 信号。"""
+    _seed_issue(5, "devops-scene")
+    _seed_scene("devops-scene", json.dumps({"custom_fields": [
+        {"name": "BLOG_HOST", "value": "x", "bind_repo": "Org/Sceneenv"},
+    ]}))
+    env = _inject()
+    assert "GRAPE_SCENE_REPO_BINDING_MISMATCH" not in env
+
+
+def test_5221_unbound_field_no_companion_no_bindings():
+    """存量未绑定字段：不注入伴生变量、不生成 bindings（向后兼容）。"""
+    _seed_issue(5, "devops-scene")
+    _seed_scene("devops-scene", json.dumps({"custom_fields": [
+        {"name": "ENV", "value": "prod"},
+    ]}))
+    env = _inject()
+    assert env["ENV"] == "prod"
+    assert "ENV_REPO" not in env
+    assert "GRAPE_SCENE_REPO_BINDINGS" not in env
+
+
+def test_5221_merge_linked_repo_tokens_merges_existing():
+    """token 合并 helper：保留既有条目并追加新条目；空 tokens 为 no-op。"""
+    from src.domains.runtime.pipeline.event_pipeline import _merge_linked_repo_tokens
+    env = {"GRAPE_LINKED_REPO_TOKENS": json.dumps({"gitcode:o/a": "t1"})}
+    _merge_linked_repo_tokens(env, {"gitcode:o/b": "t2"})
+    assert json.loads(env["GRAPE_LINKED_REPO_TOKENS"]) == {
+        "gitcode:o/a": "t1", "gitcode:o/b": "t2"}
+    before = env["GRAPE_LINKED_REPO_TOKENS"]
+    _merge_linked_repo_tokens(env, {})
+    assert env["GRAPE_LINKED_REPO_TOKENS"] == before
+
+
+def test_5221_preset_bind_repo_backfilled_on_update():
+    """preset 字段更新省略 bind_repo → 从库内声明回填，不静默丢绑定。"""
+    from src.domains.mgmt.routes.scenes import save_advanced_options, get_advanced_options
+    _seed_issue(5, "devops-scene")
+    _seed_scene("devops-scene", json.dumps({
+        "work_branch": "main",
+        "preset_custom_fields": [
+            {"name": "BLOG_HOST", "value": "orig", "bind_repo": "org/fork"},
+        ],
+        "custom_fields": [
+            {"name": "BLOG_HOST", "value": "orig", "preset": True, "bind_repo": "org/fork"},
+        ],
+    }))
+
+    class _Body:
+        def __init__(self, work_branch="", custom_fields=None):
+            self.work_branch = work_branch
+            self.custom_fields = custom_fields or []
+
+    # 更新请求省略 bind_repo（仅提交 value）
+    save_advanced_options("devops-scene",
+                          _Body(work_branch="main", custom_fields=[{"name": "BLOG_HOST", "value": "new"}]),
+                          user={"user_id": 0}, repo="org/sceneenv")
+    d = get_advanced_options("devops-scene", user={"user_id": 0}, repo="org/sceneenv")
+    by_name = {x["name"]: x for x in d["custom_fields"]}
+    assert by_name["BLOG_HOST"]["bind_repo"] == "org/fork"

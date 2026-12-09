@@ -3983,6 +3983,7 @@ def copy_scene(scene_id: str, body: CopySceneRequest | None = None,
             "preset": bool(nf.get("preset")),
             "default_value": nf.get("default_value") or "",
             "description": nf.get("description") or "",
+            "bind_repo": nf.get("bind_repo", ""),
         })
     preset_fields = [json.loads(json.dumps(f, ensure_ascii=False))
                      for f in (source_opts.get("preset_custom_fields") or [])
@@ -4290,46 +4291,26 @@ def _collect_scene_skill_scope_violations(nodes: list, repo_key: str,
                                           user_id: str | int = "",
                                           cache: dict | None = None,
                                           scene_id: str = "") -> list:
-    """收集场景节点技能 scope 冲突（Issue #657 / #1564 / #1758），不抛异常、一次返回全部冲突。
+    """收集场景节点技能 scope 冲突（Issue #657 / #1564 / #1758 / #6249）。
 
-    Issue #1758：判定收敛为单一判官 ``scene_skill_scope.evaluate``，四个入口
-    （保存/apply、audit、派发门禁、scene_precheck）共用同一结论。口径（Issue
-    #4041 / #5187）：显式有效 ``skill_id`` 的 user 技能放行；按名引用的 user
-    技能仅当 owner 对当前操作者/仓库属主/场景归属可用时才放行（``user_id``
-    作为操作者，``scene_id`` 用于解析场景归属），否则冲突。
-    技能不在 skill 表（官方内置包形态）不计冲突（存量兼容）。
+    Issue #6249：单一来源委托 ``scene_skill_scope.evaluate_scene_consistency``，
+    本函数只做 projection（返回 violations[]），不再自建第二份逐节点循环。
     """
-    from src.api.scene_skill_scope import evaluate
-    violations = []
-    if cache is None:
-        cache = {}
-    for node in nodes or []:
-        if not isinstance(node, dict):
-            continue
-        result = evaluate(node, repo_key, expected_scope or "repo",
-                          scene_id=scene_id, operator_id=user_id,
-                          cache=cache)
-        if result["ok"]:
-            continue
-        violations.append({
-            "node_id": result.get("node_id") or result.get("node_tag") or "",
-            "node_tag": result.get("node_tag") or result.get("node_id") or "",
-            "skill": result.get("skill") or "",
-            "actual_scope": result.get("actual_scope") or "",
-            "expected_scope": result.get("expected_scope") or expected_scope,
-            "owner_id": result.get("owner_id") or "",
-            "reason": result.get("reason") or "",
-            "skill_id": result.get("skill_id") or 0,
-            "source": result.get("source") or "",
-            "rebind_candidates": list(result.get("rebind_candidates") or []),
-        })
-    return violations
+    from src.api.scene_skill_scope import evaluate_scene_consistency
+    agg = evaluate_scene_consistency(
+        nodes, repo_key, expected_scope or "repo",
+        scene_id=scene_id, operator_id=user_id, cache=cache)
+    return list(agg.get("violations") or [])
 
 _SCENE_SCOPE_VIOLATION_FIELDS = ("node_id", "node_tag", "skill",
                                 "actual_scope", "expected_scope")
 
 def _project_scene_scope_violation(v: dict) -> dict:
-    """对外 violations[] 的唯一裁剪点（Issue #1564）：去掉内部 owner_id 等字段。"""
+    """对外 violations[] 的唯一裁剪点（Issue #1564）：去掉内部 owner_id 等字段。
+
+    Issue #6249 的根因与修复路径放在 400 detail 顶层（root_cause / repair_paths），
+    不扩展 violations[] 既有字段集，避免破坏前端/测试的字段契约。
+    """
     return {k: v[k] for k in _SCENE_SCOPE_VIOLATION_FIELDS}
 
 def _project_scene_plugin_violation(v: dict) -> dict:
@@ -4620,25 +4601,42 @@ def _persist_scene_skill_ids(nodes: list, repo_key: str, scene_id: str = "",
     return changed
 
 
+def _scene_scope_save_degrade() -> bool:
+    """保存/更新期 scope 冲突是否降级为告警（Issue #6249，默认硬拒绝）。
+
+    ``GRAPE_SCENE_SCOPE_SAVE_ON_MISMATCH=warn|allow|degrade`` 时放行并留痕，
+    供存量不匹配场景在升级期平滑过渡；未配置时保持硬拒绝（deny）。
+    """
+    _val = (os.environ.get("GRAPE_SCENE_SCOPE_SAVE_ON_MISMATCH") or "").strip().lower()
+    return _val in ("warn", "allow", "degrade")
+
+
 def _validate_scene_skill_scope(nodes: list, repo_key: str,
                                 expected_scope: str = "repo",
                                 *, scene_id: str = "", operator_id=""):
-    """场景节点技能 scope 校验（Issue #657 / #1564 / #1758）：冲突时抛 HTTPException(400)。
+    """场景节点技能 scope 校验（Issue #657 / #1564 / #1758 / #6249）：冲突时抛 400。
+
+    判定与「根因 + 修复路径」产出统一走共享校验函数
+    ``scene_skill_scope.evaluate_scene_consistency``（保存/更新与派发前置同源）。
 
     Issue #1564：收集式校验，400 detail 一次性返回全部冲突节点
-    violations[{node_id,node_tag,skill,actual_scope,expected_scope}]（供前端整表单标红），
-    同时保留顶层 skill/actual_scope/expected_scope（兼容既有调用方）。
-    Issue #1758：判定统一走单一判官；显式有效 ``skill_id`` 的 user 技能放行
-    （Issue #4041），按名引用的 user 技能 owner 对当前操作者/仓库属主/场景归属可用
-    时放行（Issue #5187），否则拒绝。
-    400 额外返回 skill_scope / scene_scope / rebind_candidates / rebinds，
-    rebinds 为逐节点改绑建议。
+    violations[]（供前端整表单标红），同时保留顶层 skill/actual_scope/expected_scope。
+    Issue #6249：400 额外返回 ``root_cause``（scope_mismatch）与 ``repair_paths``
+    （至少一条可执行修复路径）；``GRAPE_SCENE_SCOPE_SAVE_ON_MISMATCH=warn`` 时降级告警放行。
     """
-    from src.api.scene_skill_scope import format_rebind_hint
-    violations = _collect_scene_skill_scope_violations(
-        nodes, repo_key, expected_scope=expected_scope,
-        user_id=operator_id, scene_id=scene_id)
-    if not violations:
+    from src.api.scene_skill_scope import (
+        evaluate_scene_consistency, format_rebind_hint)
+    agg = evaluate_scene_consistency(
+        nodes, repo_key, expected_scope or "repo",
+        scene_id=scene_id, operator_id=operator_id)
+    if agg["ok"]:
+        return
+    violations = agg["violations"]
+    if _scene_scope_save_degrade():
+        log.warning(
+            f"scene_skill_scope: save degraded to warning (root_cause="
+            f"{agg['root_cause']}) repo={repo_key} scene={scene_id or '-'} "
+            f"violations={len(violations)}: {agg['message']}")
         return
     _msgs = []
     _rebind = []
@@ -4661,6 +4659,8 @@ def _validate_scene_skill_scope(nodes: list, repo_key: str,
     raise HTTPException(status_code=400, detail={
         "code": 400,
         "message": "；".join(_msgs),
+        "root_cause": agg["root_cause"],
+        "repair_paths": agg["repair_paths"],
         "skill": _first["skill"],
         "actual_scope": _first["actual_scope"],
         "expected_scope": _first["expected_scope"],
@@ -5292,6 +5292,7 @@ def get_advanced_options(scene_id: str, user: dict = Depends(require_no_session_
                 "scope": _nf.get("scope", ["all"]),
                 "preset": _nf.get("preset", False),
                 "description": _nf.get("description", ""),
+                "bind_repo": _nf.get("bind_repo", ""),
             })
         return {
             "work_branch": opts.get("work_branch", "main") or "main",
@@ -5409,7 +5410,7 @@ def reveal_advanced_options_secret(scene_id: str, body: SceneAdvancedOptionsReve
     if response:
         response.headers["Cache-Control"] = "no-store"
         response.headers["Pragma"] = "no-cache"
-    return {"name": name, "value": value}
+    return {"name": name, "value": value, "bind_repo": target.get("bind_repo", "")}
 
 @router.put("/{scene_id}/advanced-options", operation_id="scenes_advanced_options_set", summary="Save scene advanced options", description="Saves scene advanced options (work branch + custom key:value).",
             dependencies=[Depends(require_no_session_token)])
@@ -5459,13 +5460,16 @@ def save_advanced_options(scene_id: str, body: AdvancedOptionsRequest,
         })
 
     # 校验 custom_fields name 非空/大写/保留冲突且不重复
-    from src.kernel.scene_custom_env import custom_env_error, normalize_custom_field
+    from src.kernel.scene_custom_env import custom_env_error, normalize_custom_field, bind_repo_error
     seen_names = set()
     for f in (body.custom_fields or []):
         _n = (f.get("name") or "").strip() if isinstance(f, dict) else ""
         _err = custom_env_error(_n)
         if _err:
             raise HTTPException(status_code=400, detail={"code": 400, "message": _err})
+        _bre = bind_repo_error(f.get("bind_repo") if isinstance(f, dict) else None)
+        if _bre:
+            raise HTTPException(status_code=400, detail={"code": 400, "message": _bre})
         if _n in seen_names:
             raise HTTPException(status_code=400, detail={"code": 400, "message": f"配置项 name '{_n}' 重复"})
         seen_names.add(_n)
@@ -5552,6 +5556,7 @@ def save_advanced_options(scene_id: str, body: AdvancedOptionsRequest,
                 "preset": True,
                 "default_value": _pdecl.get("default_value", ""),
                 "description": _pdecl.get("description", ""),
+                "bind_repo": _pdecl.get("bind_repo", ""),
             })
     # 2) preset 项字段锁定：name/scope/is_secret/preset 以声明为准，仅 value 取前端提交（或旧值）
     for _f in _custom_fields:
@@ -5565,6 +5570,7 @@ def save_advanced_options(scene_id: str, body: AdvancedOptionsRequest,
         if "is_secret" in _pdecl:
             _f["is_secret"] = _pdecl.get("is_secret", False)
         _f["description"] = _pdecl.get("description", "")
+        _f["bind_repo"] = _pdecl.get("bind_repo", "")
         if not _f.get("value") or _f.get("value") in ("********", "#####"):
             _f["value"] = _old_v or _pdecl.get("default_value", "")
     # 3) 非 preset 项显式标注 preset=false
