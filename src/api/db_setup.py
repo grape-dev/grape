@@ -1984,24 +1984,16 @@ def default_admin_password_active() -> bool:
     判定（任一成立即生效）：
     - `admin` 账号存在且 meta `admin_pwd_initial == "1"`（初始口令未改密）；
     - `admin` 口令哈希等于 sha256(默认口令)（兼容 meta 缺失的存量库）。
-    检测异常一律返回 False 并落 CRITICAL 日志（fail-open 仅限检测本身，M1）：
-    不因一次检测失败拒绝启动，但必须让告警面看见。
+    检测失败时异常向上抛：fail-open 的策略只由
+    `check_default_admin_password_policy()` 这一层决定（M1），本函数不再自行吞异常。
     非 owner 进程（runtime/insight/worker）按 table_ownership 跳过判定。
     """
-    try:
-        # A11：admin_accounts 归 mgmt 域；非 owner 进程里这张表即便存在也是单库时代的空壳。
-        # 与 _seed_admin_accounts 同口径跳过，判定本身复用 mgmt 的具名访问器。
-        if _owned_skip("admin_accounts", "probe default admin password"):
-            return False
-        from src.domains.mgmt.admin.db import admin_default_password_active
-        return admin_default_password_active("admin")
-    except Exception as exc:  # noqa: BLE001 - 检测失败不阻断启动，但必须留痕
-        # M1：生产安全门禁不允许静默 fail-open。保持「不阻断启动」的既有契约（DB
-        # 瞬时异常时拒绝启动代价更大），但落 CRITICAL 让告警面可见。
-        log.critical(
-            "[SECURITY] default admin password probe failed (fail-open, M1); "
-            f"gate treated as not-in-use: {exc}")
+    # A11：admin_accounts 归 mgmt 域；非 owner 进程里这张表即便存在也是单库时代的空壳。
+    # 与 _seed_admin_accounts 同口径跳过，判定本身复用 mgmt 的具名访问器。
+    if _owned_skip("admin_accounts", "probe default admin password"):
         return False
+    from src.domains.mgmt.admin.db import admin_default_password_active
+    return admin_default_password_active("admin")
 
 
 def check_default_admin_password_policy() -> str:
@@ -2011,52 +2003,47 @@ def check_default_admin_password_policy() -> str:
     - 生产 + 默认口令生效 + 未显式允许 → 返回错误文案（调用方 fail-closed 拒绝启动）
     - 生产 + 默认口令生效 + `GRAPE_ALLOW_DEFAULT_ADMIN_PASSWORD=1` → 告警放行
     - 非生产环境 → ""（本地/测试用默认口令是既有约定，仅提示日志）
+    - 判定过程抛异常 → "" + CRITICAL 留痕（本函数是唯一异常策略层，M1）
     """
     try:
         if not default_admin_password_active():
             return ""
-    except Exception as exc:  # noqa: BLE001 - 检测失败按未生效处理，但必须留痕
-        # M1：外层兜底也不允许静默。startup 门禁的 fail-open 取舍由
-        # default_admin_password_active() 承担，这里只保证任何异常都有 CRITICAL 痕迹。
+        _allowed = os.environ.get(_ALLOW_DEFAULT_ADMIN_PASSWORD_ENV, "").strip().lower() in ("1", "true", "yes", "on")
+        from src.kernel.security_config import is_production
+        if _allowed:
+            log.warning(
+                f"[SECURITY] 管理员仍在使用默认口令 '{_DEFAULT_ADMIN_PASSWORD}'，"
+                f"{_ALLOW_DEFAULT_ADMIN_PASSWORD_ENV}=1 已显式放行启动（受限 token 仍强制先改密）"
+            )
+            return ""
+        if not is_production():
+            log.info(
+                f"[SECURITY] 管理员仍在使用默认口令 '{_DEFAULT_ADMIN_PASSWORD}'（非生产环境；"
+                f"首次登录仅签发受限 token，须先改密）"
+            )
+            return ""
+        return (
+            f"生产环境管理员仍在使用默认口令 '{_DEFAULT_ADMIN_PASSWORD}'："
+            f"请设置 GRAPE_ADMIN_PASSWORD 或登录后立即改密；"
+            f"确需保留请显式设置 {_ALLOW_DEFAULT_ADMIN_PASSWORD_ENV}=1"
+        )
+    except Exception as exc:  # noqa: BLE001 - 检测失败不阻断启动，但必须留痕
+        # M1：本函数是启动门禁唯一的异常策略层——检测失败按「未生效」放行（DB 瞬时
+        # 异常时拒绝启动代价更大），但必须落 CRITICAL 让告警面可见；调用方不再重复兜底。
         log.critical(
             "[SECURITY] default admin password policy probe failed (fail-open, M1); "
             f"startup gate treated as not-in-use: {exc}")
         return ""
-    _allowed = os.environ.get(_ALLOW_DEFAULT_ADMIN_PASSWORD_ENV, "").strip().lower() in ("1", "true", "yes", "on")
-    from src.kernel.security_config import is_production
-    if _allowed:
-        log.warning(
-            f"[SECURITY] 管理员仍在使用默认口令 '{_DEFAULT_ADMIN_PASSWORD}'，"
-            f"{_ALLOW_DEFAULT_ADMIN_PASSWORD_ENV}=1 已显式放行启动（受限 token 仍强制先改密）"
-        )
-        return ""
-    if not is_production():
-        log.info(
-            f"[SECURITY] 管理员仍在使用默认口令 '{_DEFAULT_ADMIN_PASSWORD}'（非生产环境；"
-            f"首次登录仅签发受限 token，须先改密）"
-        )
-        return ""
-    return (
-        f"生产环境管理员仍在使用默认口令 '{_DEFAULT_ADMIN_PASSWORD}'："
-        f"请设置 GRAPE_ADMIN_PASSWORD 或登录后立即改密；"
-        f"确需保留请显式设置 {_ALLOW_DEFAULT_ADMIN_PASSWORD_ENV}=1"
-    )
 
 
 def append_default_admin_password_error(errors: list[str]) -> None:
     """启动安全门禁第 7 项的唯一实现：默认口令仍在生效时把拒绝启动文案追加进 errors。
 
     两个 mgmt 入口（单进程 `src/api/main.py`、四进程/容器 `src/api/grape_server.py`）
-    共用本函数，避免同一段 try/append/except 各写一份、日后异常策略调整时分叉。
-    检测异常按「未生效」处理（不阻断启动），但必须 CRITICAL 留痕（M1）。
+    共用本函数，避免同一段 append 逻辑各写一份。异常策略（fail-open + CRITICAL 留痕）
+    只在 `check_default_admin_password_policy()` 内有一层，这里不再重复兜底。
     """
-    try:
-        msg = check_default_admin_password_policy()
-    except Exception as exc:  # noqa: BLE001 - 检测失败不阻断启动，但必须留痕
-        log.critical(
-            "[SECURITY] default admin password gate probe failed (fail-open, M1); "
-            f"startup gate treated as not-in-use: {exc}")
-        return
+    msg = check_default_admin_password_policy()
     if msg:
         errors.append(msg)
 

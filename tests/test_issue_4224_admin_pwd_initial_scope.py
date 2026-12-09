@@ -359,6 +359,18 @@ class TestProductionDefaultPasswordGuard:
         _set_admin_state(password=NEW_PWD, pwd_initial="0")
         assert check_default_admin_password_policy() == ""
 
+    def test_policy_fails_open_with_critical_trace(self, monkeypatch, caplog):
+        """异常策略只有一层：检测抛错 → 返回空串放行，同时 CRITICAL 留痕（M1）。"""
+        import src.api.db_setup as db_setup
+
+        def _probe_down():
+            raise RuntimeError("probe down")
+
+        monkeypatch.setattr(db_setup, "default_admin_password_active", _probe_down)
+        with caplog.at_level("CRITICAL"):
+            assert db_setup.check_default_admin_password_policy() == ""
+        assert any("fail-open" in r.message and r.levelname == "CRITICAL" for r in caplog.records)
+
     def test_startup_check_wires_guard(self, monkeypatch):
         """行为守卫：两个 mgmt 启动入口都必须真的把默认口令文案带进 SystemExit。
 
