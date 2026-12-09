@@ -705,7 +705,10 @@ WORKER_DEPS = ["aiohttp>=3.9", "bcrypt>=4.0", "click>=8.0", "httpx>=0.24",
                # pip 出口被 pypi.org Client Challenge 挡住的环境由
                # _GIT_WHEEL_SOURCES 的 git 源构建兜底。
                "devbox-sdk>=0.1",
-               "DBUtils>=3.0"]
+               "DBUtils>=3.0",
+               # Issue #5329：QA 工位 make lint（F811 门禁）需要 ruff，随 worker venv 预置；
+               # 版本带与 pyproject [dev]/[worker] 一致，基线受 ruff 规则版本影响。
+               "ruff>=0.6,<0.18"]
 
 # 非 PyPI 依赖 → wheel 的构建来源（pip download 无法触达；pip wheel 从 git 源构建）。
 # 纯 Python 包（py3-none-any）全平台通用，不需要进 WHEEL_PLATFORMS 矩阵。

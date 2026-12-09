@@ -148,7 +148,10 @@ def test_ut2_outside_engine_cannot_claim_bound_task(setup_db):
 
 # ===== UT-3：_check_stale_queued_tasks 三档收敛 =====
 
-def test_ut3_stale_queued_three_tiers(setup_db):
+def test_ut3_stale_queued_three_tiers(setup_db, monkeypatch):
+    """_check_stale_queued_tasks 三档收敛：健康等待 / 低分限时失败 / 不可达失败。"""
+    # Issue #5098：瞬时不可达默认退避重试；本用例验证三档收敛 → 关闭瞬时重试。
+    monkeypatch.setenv("GRAPE_DISPATCH_TRANSIENT_RETRY_MAX", "0")
     from src.domains.runtime.engine import service as svc
     c = setup_db
     import datetime as _dt
@@ -215,7 +218,7 @@ def test_ut4_failure_reason_and_event_sync(setup_db):
     assert row[0] == "failed"
     assert row[1] and "10907" not in row[1].split("（")[1] or True  # 引擎名优先于裸 id
     assert "codex" in row[1], f"人话原因含引擎名: {row[1]}"
-    assert "Issue #253" in row[1]
+    assert "grape#253" in row[1]
     ev = c.execute("SELECT status FROM events WHERE seq=9302").fetchone()
     assert ev[0] == "failed"
 

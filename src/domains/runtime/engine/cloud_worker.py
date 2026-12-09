@@ -1302,8 +1302,19 @@ async def _cloud_execute_task(client, task, engine_name: str = ""):
     _effective = _cw_sandbox_server or _cw_server or _task_server
     if _effective and _task_server and _effective != _task_server:
         log.info(f"cloud_worker: 回连基址以 worker 配置为准 {_task_server} -> {_effective}")
-    if _effective:
-        env["GRAPE_SERVER_URL"] = _effective
+    # Issue #4507：云沙箱 worker 业务基址缺失 fail-closed——此前仅 `if _effective`
+    # 才注入，`_effective` 为空时静默跳过，沙箱内 `grape` CLI 回落 localhost:8000
+    # （沙箱自身 → Connection refused）被误判为服务故障。统一走守卫：worker 自身
+    # 主控地址 / 任务 server_url 均不可用时显式失败并回报可诊断文案。
+    from src.kernel.prompt_builder import ensure_task_business_base_env as _ensure_biz_env
+    _svc_ok, _svc_msg = _ensure_biz_env(env, fallback=_effective, where="cloud_worker")
+    if not _svc_ok:
+        await _log("server_url_missing", _svc_msg)
+        try:
+            await client.fail(tid, _svc_msg, error_code="SERVER_URL_MISSING")
+        except Exception as _fe:
+            log.warning(f"server_url_missing: report fail error: {_fe}")
+        return {"_error": _svc_msg}
 
     # 2b. v3 per-provider 沙箱流控校验（F1-F4）
     from src.domains.runtime.agents.sandbox.sandbox_context import build_context as _build_ctx
