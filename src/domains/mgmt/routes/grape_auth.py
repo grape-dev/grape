@@ -371,11 +371,11 @@ def register_verify(body: RegisterVerifyBody, request: Request, response: Respon
     # 创建账号（R7: 无邮箱配置时 email_verified=False）
     account = create_grape_account(body.username, email, body.password,
                                    email_verified=email_configured)
-    if not account:
-        # D8 修复：并发注册竞态——数据库 UNIQUE 兜底，检查具体冲突原因
-        if is_email_registered(email):
+    if not isinstance(account, dict):
+        # D8 修复：并发注册竞态——DB 层按索引名分类 UNIQUE 冲突
+        if account == "email_conflict" or is_email_registered(email):
             raise HTTPException(status_code=409, detail={"code": 409, "error_code": "EMAIL_ALREADY_REGISTERED", "message": "该邮箱已注册，请直接登录或重置密码"})
-        if is_username_taken(body.username):
+        if account == "username_conflict" or is_username_taken(body.username):
             raise HTTPException(status_code=409, detail={"code": 409, "error_code": "USERNAME_TAKEN", "message": "用户名已被占用"})
         raise HTTPException(status_code=500, detail={"code": 500, "error_code": "ACCOUNT_CREATE_FAILED", "message": "创建账号失败"})
 
@@ -1893,6 +1893,14 @@ def _handle_oauth_login(request, provider, external_id, user_info, access_token,
                 if _fresh_account:
                     account = _fresh_account
 
+        # Issue #6416：GitCode 改名后展示昵称跟随 external_name（手动接管则跳过）
+        from src.domains.mgmt.auth.grape_account_db import sync_nickname_on_login
+        if sync_nickname_on_login(grape_user_id, provider, user_info.get("external_name", "")):
+            log.info(f"OAuth login: nickname synced for user={grape_user_id}")
+            _fresh_account = get_grape_account_by_id(grape_user_id)
+            if _fresh_account:
+                account = _fresh_account
+
         token_version = account.get("token_version", 0)
         jwt_access, jwt_refresh = _issue_jwt(account["id"], account["username"],
                                               token_version, login_provider=provider)
@@ -1989,6 +1997,14 @@ def _handle_oauth_login(request, provider, external_id, user_info, access_token,
                 if _fresh_account:
                     original_account = _fresh_account
 
+        # Issue #6416：rebind 同样同步展示昵称（手动接管则跳过）
+        from src.domains.mgmt.auth.grape_account_db import sync_nickname_on_login
+        if sync_nickname_on_login(original_user_id, provider, user_info.get("external_name", "")):
+            log.info(f"OAuth rebind: nickname synced for user={original_user_id}")
+            _fresh_account = get_grape_account_by_id(original_user_id)
+            if _fresh_account:
+                original_account = _fresh_account
+
         _clear_user_repos_cache(original_user_id)
         _rebind_lang = (state_data or {}).get("lang", "") if isinstance(state_data, dict) else ""
         _ensure_personal_org(original_account["id"], original_account["username"], _get_request_lang(request, _rebind_lang))
@@ -2041,14 +2057,21 @@ def _handle_oauth_login(request, provider, external_id, user_info, access_token,
     # Issue #3054：只有**已验证**的邮箱才允许进入「注册新账号 / 关联已有账号」二选一。
     # 未验证邮箱可被任意构造（provider 不返回 email_verified 时也是 False），当归属证据
     # 既会把用户送进二选一死路，也会被用来探测邮箱是否已注册。未验证 → 走正常建号/登录。
-    if oauth_email and user_info.get("email_verified") and is_email_registered(oauth_email):
-        return _oauth_associate_redirect(
-            request, provider, external_id,
-            external_login, user_info.get("external_name", ""),
-            user_info.get("external_avatar", ""), access_token,
-            email=oauth_email,
-            popup=popup,
-        )
+    # Issue #6188：邮箱已注册但未验证 → 显式结构化冲突（禁止未验证邮箱自动关联），
+    # 不落库、不再落到通用「创建账号失败」500。
+    if oauth_email and is_email_registered(oauth_email):
+        if user_info.get("email_verified"):
+            return _oauth_associate_redirect(
+                request, provider, external_id,
+                external_login, user_info.get("external_name", ""),
+                user_info.get("external_avatar", ""), access_token,
+                email=oauth_email,
+                popup=popup,
+            )
+        log.warning(
+            f"OAuth auto-create blocked: verified=False but email registered "
+            f"provider={provider}")
+        return _oauth_error_redirect(request, "email_conflict", popup=popup)
 
     # D102-C: 可读用户名派生——OIDC 纯登录渠道（华为等）可能把 sub（长随机
     # base64url）当 external_login 下发，建号名不可读。有昵称时优先用昵称派生

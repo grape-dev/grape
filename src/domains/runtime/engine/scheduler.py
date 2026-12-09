@@ -3584,6 +3584,12 @@ delivery_info=_delivery_info if _delivery_ctx else None,
         _fallback_name = ""
         if (skill or "").strip() and not _skill_materialized_ready(skill_root, skill):
             evt = {"issue_id": issue_id or "", "_skill_id": int(skill_id or 0)}
+            # Issue #6233：requeue 预检自建 evt 也要带上技能来源，否则一致性校验
+            # 的 source 回退 bound，覆盖 context_named/explicit 标注。来源随
+            # event_pipeline 落库到任务 env（GRAPE_SKILL_ORIGIN）。
+            _skill_origin = str(env.get("GRAPE_SKILL_ORIGIN") or "").strip()
+            if _skill_origin:
+                evt["_skill_origin"] = _skill_origin
             try:
                 _sf = _json.loads(skill_files or "{}")
                 for _sn, _files in (_sf or {}).items():
@@ -3623,7 +3629,9 @@ delivery_info=_delivery_info if _delivery_ctx else None,
                     verify_skill_execution_consistency)
                 _sv = verify_skill_execution_consistency(
                     skill, skill_root,
-                    skill_fallback=({"skill_name": _fallback_name} if _fallback_name else None))
+                    skill_fallback=({"skill_name": _fallback_name} if _fallback_name else None),
+                    taskbook_check=(_mat.get("taskbook") or None),
+                    skill_origin=str((evt or {}).get("_skill_origin") or ""))
                 out["skill_source"] = _sv.get("source") or ""
                 if not _sv.get("ok"):
                     out.update(status="not_ready", missing=[".skills/" + skill],

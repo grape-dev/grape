@@ -527,6 +527,10 @@ _SENSITIVE_PATH_RE = re.compile(
 _EGRESS_RE = re.compile(
     r"\bcurl\b[^|]{0,200}(?:-t\b|--upload-file|-f\s+@|--data-binary|-d\s+@|\s-x\s*post\b)"
     r"|\b(?:scp|rsync)\b"
+    # 云 CLI 调用形态的权威定义在
+    # src/domains/runtime/agents/policy/guard/cloud_cli_obfuscation.CLOUD_CLI_INVOCATION_PATTERN
+    # （只认 obsutil / `obs <子命令>` / obs:// 等调用形态，不认裸 obs）。
+    # 两处必须同步；漂移由 test_issue_6205_cloud_cli_shell_expansion.py 看护。
     r"|\bobsutil\b|\bobs\s+cp\b|\baws\s+s3\b|\bs3cmd\b"
     r"|\b(?:requests|urllib3?)\.(?:post|put)\b|\bfiles\s*=\s*\{"
 )

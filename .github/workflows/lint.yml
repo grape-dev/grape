@@ -220,11 +220,14 @@ jobs:
         # PR #2865 QA F2：i18n 语言包棘轮（LOCALE_FINGERPRINT + 四页 cacheVer
         # 单调下界）此前只挂本地 check-all.sh，CI 无入口——语言包/cacheVer 登记
         # 值写错时 CI 仍绿。与前端缓存棘轮同批纳入本步骤，改了就跑。
+        # PR #3173 QA F3：chunk 源指纹棘轮（源变而版本号未抬档必须红）同样只挂
+        # check-all.sh，CI 无入口——chunk 输入改了、页面版本号没动时 CI 仍绿。
         run: |
           python -m pytest -q tests/api/test_issue_3743_faro_route_contract.py \
                             tests/insight/test_pr1077_observability_endpoints.py \
                             tests/api/test_frontend_cache_version_ratchet.py \
-                            tests/api/test_i18n_locale_cache_ratchet.py
+                            tests/api/test_i18n_locale_cache_ratchet.py \
+                            tests/api/test_frontend_bundle_source_ratchet.py
       - name: "Chat engines degraded contract regression (PR #2865 QA F1)"
         # PR #2865 QA F1：/chat/config 的 engines_degraded/engines_unavailable_reason
         # 契约（正常 False / 真空引擎 False / 查询失败 True+query_failed）此前只在
@@ -888,6 +891,41 @@ jobs:
                             tests/runtime/test_issue_6032_gitlab_pull_files_hook.py \
                             tests/mgmt/test_issue_6022_pull_stats_contract.py
 
+
+      - name: "Devbox machine-pool / egress probe stack regression (feat/devbox-e2e-fixes)"
+        # 本线 21 个新套件此前 ci=0（lint.yml 是显式清单制、无通配收集）——合入后
+        # 回退只能本地跑。这里按仓内既有清单式登记一次收口：
+        #   - 安装机链：install-pull 布局/Python 同步、worker 依赖清单、SDK 进包、
+        #     安装记录与 host server_url 迁移、locale 双份；
+        #   - pull worker：本体/guard/retire/state；
+        #   - 沙箱回连：cloud_worker server_url、候选+探针+胜者缓存、场景推荐
+        #     opencode 全族、平台开关、manifest 能力、cloud_base ACP 常量；
+        #   - 设备域：DevBox 自动开通/凭据平台字段、账号 uid 解析、install pool。
+        # 守卫按内容/行为断言（不依赖 git 历史形态），squash 与多 commit head 同样生效
+        # （见 test_forbidden_files_no_pull_line_coupling），其余用例全量生效。
+        run: |
+          python -m pytest -q tests/api/test_devbox_install_status_log.py \
+                            tests/api/test_devbox_locale_copy.py \
+                            tests/api/test_install_host_server_url.py \
+                            tests/kernel/test_devbox_sdk_in_worker_package.py \
+                            tests/kernel/test_install_pull_layout.py \
+                            tests/kernel/test_install_scripts_python_sync.py \
+                            tests/kernel/test_worker_deps_lists_sync.py \
+                            tests/mgmt/test_account_id_uuid_resolution.py \
+                            tests/mgmt/test_devbox_auto_provision.py \
+                            tests/mgmt/test_devbox_credential_platform_fields.py \
+                            tests/mgmt/test_devbox_credential_route.py \
+                            tests/mgmt/test_install_pool.py \
+                            tests/runtime/test_cloud_base_acp_handshake_constant.py \
+                            tests/runtime/test_cloud_worker_sandbox_server_url.py \
+                            tests/runtime/test_manifest_capability_impl.py \
+                            tests/runtime/test_platform_disabled_switch.py \
+                            tests/runtime/test_pull_worker.py \
+                            tests/runtime/test_pull_worker_guard.py \
+                            tests/runtime/test_pull_worker_retire.py \
+                            tests/runtime/test_pull_worker_state.py \
+                            tests/runtime/test_sandbox_server_candidates.py \
+                            tests/runtime/test_scene_recommend_opencode_family.py
 
   frontend-browser-baseline:
     runs-on: ubuntu-latest

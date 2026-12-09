@@ -33,8 +33,10 @@ def _engine_aware_session_gate(cfg: dict, runtime_session_id: str) -> tuple:
     """会话续接引擎感知门（QA #1230 I-6：四处逐字复制的分支单点化）。
 
     ses_ 前缀是 opencode 会话形态门；aishell-dsh 后端（二期 resume）的 sessionId
-    为 uuid 形态，保留原值供 session/resume 续聊；其余后端维持原门（非 ses_ 清空，
-    防错认 opencode 会话）。返回 (生效的 runtime_session_id, has_valid_session)。
+    为 uuid 形态，保留原值供 session/resume 续聊；dsh 后端（capabilities.session_resume
+    = false，session-<uuid> 仅存于创建主机）不续接外部会话 id，一律返回空由引擎每轮
+    新建（Issue #6230）；其余后端维持原门（非 ses_ 清空，防错认 opencode 会话）。
+    返回 (生效的 runtime_session_id, has_valid_session)。
     """
     # M3（QA #1230）：backend 可能是全局引擎名或个人/远端实例名
     # （aishell-dsh-<device>-<cid>，前端把 instance_name 回填为 backend）——
@@ -44,6 +46,10 @@ def _engine_aware_session_gate(cfg: dict, runtime_session_id: str) -> tuple:
     _sid_engine = canonical_engine((cfg.get("backend") or "").strip().lower())
     if _sid_engine == "aishell-dsh":
         return runtime_session_id, bool(runtime_session_id)
+    if _sid_engine == "dsh":
+        # Issue #6230：dsh 不续接外部 session（session_resume=false）——opencode 的
+        # ses_ id 与自身 session-<uuid> 均不回传，避免换引擎首轮必报 does not exist。
+        return "", False
     if runtime_session_id and not runtime_session_id.startswith("ses_"):
         runtime_session_id = ""
     return runtime_session_id, bool(runtime_session_id.startswith("ses_"))
@@ -578,8 +584,9 @@ def _build_chat_prompt_for(cfg: dict, user: dict, acc: dict | None, history: lis
       _enqueue_chat 的会话态来自 agent session store，由调用方算好显式传入。
 
     返回 (prompt, runtime_session_id)：runtime_session_id 为引擎感知门生效后的
-    conv 会话 id（send/stream 各自随后的 conv 回读清空逻辑保持在端点；has_valid_session
-    显式传入时为 None——调用方自持会话态，如 _enqueue_chat 用 agent session 的 id）。
+    conv 会话 id，send/stream/submit/async 端点直接消费该返回值下传引擎（不再各自
+    用 startswith("ses_") 重新派生，Issue #6230）；has_valid_session 显式传入时为
+    None——调用方自持会话态。
     """
     if has_valid_session is None:
         runtime_session_id = conv.get("runtime_session_id", "") if conv else ""
@@ -832,12 +839,9 @@ async def send_message(body: ChatMessage, user: dict = Depends(require_no_sessio
     _validate_plugins(_plugins, repo_key)
     # prompt 统一构建入口（Issue #2546）：task 会话走独立 prompt（注入 Issue 上下文
     # + 场景: task）；一般会话走通用 prompt；has_valid_session 由内部会话门计算
-    prompt, _ = _build_chat_prompt_for(cfg, user, acc, history, repo_key, conv, body.message,
-                                       skill_name, skill_id, backend_name=backend_name,
-                                       plugins=_plugins)
-    runtime_session_id = conv.get("runtime_session_id", "") if conv else ""
-    if runtime_session_id and not runtime_session_id.startswith("ses_"):
-        runtime_session_id = ""
+    prompt, runtime_session_id = _build_chat_prompt_for(cfg, user, acc, history, repo_key, conv, body.message,
+                                                        skill_name, skill_id, backend_name=backend_name,
+                                                        plugins=_plugins)
 
     from src.kernel.config import log
     log.info(f"Chat send: backend={backend_name or '(none)'}, skill={skill_name}, has_token={bool(gitcode_token)}, user_msg={body.message[:100]}")
@@ -1026,12 +1030,9 @@ async def send_message_stream(body: ChatMessage, user: dict = Depends(require_no
     _validate_plugins(_plugins, repo_key)
     # prompt 统一构建入口（Issue #2546）：task 会话走独立 prompt（注入 Issue 上下文
     # + 场景: task）；一般会话走通用 prompt；has_valid_session 由内部会话门计算
-    prompt, _ = _build_chat_prompt_for(cfg, user, acc, history, repo_key, conv, body.message,
-                                       skill_name, skill_id, backend_name=backend_name,
-                                       plugins=_plugins)
-    runtime_session_id = conv.get("runtime_session_id", "") if conv else ""
-    if runtime_session_id and not runtime_session_id.startswith("ses_"):
-        runtime_session_id = ""
+    prompt, runtime_session_id = _build_chat_prompt_for(cfg, user, acc, history, repo_key, conv, body.message,
+                                                        skill_name, skill_id, backend_name=backend_name,
+                                                        plugins=_plugins)
 
     from src.kernel.config import log
     log.info(f"Chat send/stream: backend={backend_name or '(none)'}, skill={skill_name}, has_token={bool(gitcode_token)}, user_msg={body.message[:100]}")
@@ -1454,7 +1455,9 @@ def _enqueue_chat(user, conv_id, message, repo_key, skill_name, skill_id, gitcod
     history = get_messages(conv_id, limit=10) if conv_id else []
     acc = _get_acc(user.get("username") or "") or {}
     _rsid = session.get("runtime_session_id") or ""
-    has_valid_session = bool(_rsid.startswith("ses_"))
+    # Issue #6230：队列路径同样走引擎感知门（dsh 不续接外部 session id），
+    # 不再用 startswith("ses_") 重新派生，与 direct 路径同源。
+    _rsid, has_valid_session = _engine_aware_session_gate(cfg, _rsid)
     # prompt 统一构建入口（Issue #2546）：本路径会话态来自 agent session store
     #（has_valid_session 上方已算好显式传入）；task 分支注入解析后的 runtime_id；
     # 原路径不注入 backend_name，保持空串
@@ -1478,7 +1481,7 @@ def _enqueue_chat(user, conv_id, message, repo_key, skill_name, skill_id, gitcod
         repo_key=f"chat:{user['id']}", agent_type="chat", skill=skill_name or "chat",
         skill_id=skill_id,
         prompt=prompt, cwd=cwd,
-        runtime_session_id=session.get("runtime_session_id") or "",
+        runtime_session_id=_rsid,
         event_type="chat", account=user.get("username") or "", user_id=user["id"],
         repo_gitcode_token="",  # Issue #344: no plaintext token in task payload
         # Issue #4742：入队补 pool 绑定（source=auto，系统解析选择）→ 纳入
@@ -2247,6 +2250,14 @@ async def update_chat_config(body: dict, request: Request,
 
     return {"message": "配置已更新"}
 
+def _chat_model_retry_max() -> int:
+    """Issue #6009：chat 公共池模型瞬时失败自动重试上限（默认 1，可用环境变量关闭）。"""
+    try:
+        return max(0, int(os.environ.get("GRAPE_CHAT_MODEL_RETRY_MAX", "1") or 1))
+    except (TypeError, ValueError):
+        return 1
+
+
 def _format_chat_failure_text(enqueue_tid: str) -> str:
     """远端 chat 任务失败 → 友好提示（chat-remote-failure-hint-design §2.4）。
 
@@ -2388,6 +2399,7 @@ async def chat_submit(body: ChatMessage, user: dict = Depends(require_no_session
             _new_sid = ""
             _ctm_error_detail = ""  # R20.8.7: 保存 error 信息用于 401 标记
             _last_error = ""
+            _ctm_started = time.time()
             # 用量采集（审计 2026-10-17）：本机直连的 chat 引擎以前**一条 token 都不记**。
             # 归属口径 B：无 agent_tasks 行 → task_id 空、主体 run_id=chat_task_id；
             # 采集/写库失败只打日志，绝不影响对话主链路。
@@ -2418,6 +2430,7 @@ async def chat_submit(body: ChatMessage, user: dict = Depends(require_no_session
                     env_extra=chat_session_env_extra(
                         user["id"], conv_id, repo_key, runtime_id=rid,
                         issue_number=(conv or {}).get("issue_number") or ""),
+                    model_retry_max=_chat_model_retry_max(),
                 ):
                     # Issue #442 跨主控兜底：撤回请求可能落在另一台主控（ChatTaskManager 是进程内
                     # 状态），此时本地 cancel 不会触发。撤回标记写在共享库（chat_messages.deleted），
@@ -2448,17 +2461,56 @@ async def chat_submit(body: ChatMessage, user: dict = Depends(require_no_session
                                 _ctm_error_detail = " ".join(str(e) for e in _d_errs) + " " + str(_d_stderr)
                             elif _d_stderr:
                                 _ctm_error_detail = str(_d_stderr)
-                        # session 重试后仍无文本 → 用 error 信息作为回复
-                        if not _final_text and _last_error:
-                            _final_text = _last_error
-                        yield ("done", {"text": _final_text})
+                        # Issue #6009：session 重试后仍无文本 → 三分类专属提示，
+                        # 不再把上游原文（如「模型不响应」）直接当作最终回复。
+                        _done_payload = {"text": _final_text}
+                        if not _final_text and (_last_error or _ctm_error_detail):
+                            _elapsed_ms = int((time.time() - _ctm_started) * 1000)
+                            try:
+                                from src.domains.runtime.engine.model_failure import (
+                                    classify_model_failure, format_user_message, log_failure)
+                                _mf_done = classify_model_failure(
+                                    (_ctm_error_detail or _last_error),
+                                    data.get("exit_code") if isinstance(data, dict) else None)
+                                log_failure(
+                                    _mf_done, session_id=chat_task_id, model=backend_name,
+                                    elapsed_ms=_elapsed_ms, source="chat_submit")
+                                _final_text = format_user_message(
+                                    _mf_done, elapsed_ms=_elapsed_ms, model=backend_name)
+                                _done_payload = {
+                                    "text": _final_text,
+                                    "error_code": _mf_done.get("category"),
+                                    "category": _mf_done.get("category"),
+                                    "upstream_status": _mf_done.get("upstream_status"),
+                                    "elapsed_ms": _elapsed_ms,
+                                    "retryable": _mf_done.get("retryable"),
+                                }
+                            except Exception as _mfe:
+                                log.warning(f"[Chat submit] model failure classify failed: {_mfe}")
+                                _final_text = _last_error
+                                _done_payload = {"text": _final_text}
+                        yield ("done", _done_payload)
                     elif evt_type == "error":
                         # 不 break — 让 stream_agent 继续，使 session 失效重试逻辑
                         # (_stale_fail 检测 + _run_once("") 重跑) 有机会执行。
                         # 记住 error，仅在 done 无有效文本时才作为最终结果。
                         _last_error = str(data)
                         _ctm_error_detail = str(data)[:500]
-                        yield ("error", str(data))
+                        # Issue #6009：即时错误事件也透传稳定类别，前端可按类别渲染。
+                        try:
+                            from src.domains.runtime.engine.model_failure import (
+                                classify_model_failure, format_user_message)
+                            _mf_err = classify_model_failure(_last_error)
+                            yield ("error", {
+                                "text": format_user_message(
+                                    _mf_err, model=backend_name),
+                                "error_code": _mf_err.get("category"),
+                                "category": _mf_err.get("category"),
+                                "upstream_status": _mf_err.get("upstream_status"),
+                                "retryable": _mf_err.get("retryable"),
+                            })
+                        except Exception:
+                            yield ("error", str(data))
                     else:
                         yield (evt_type, data)
             finally:

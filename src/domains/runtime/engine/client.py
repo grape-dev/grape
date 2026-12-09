@@ -678,6 +678,28 @@ class RuntimeClient:
         """
         return await self._request("GET", "/api/runtime/whoami", retries=1) or {}
 
+    # ===== [pull worker 2026-12] install-pool endpoints (additive; pull_worker.py) =====
+
+    async def install_pending(self, resources: "dict | None" = None) -> "dict | None":
+        """Pull install task poll (GET /api/install/pending, Bearer rta_ pull).
+
+        Returns the task dict when the controller has a pending install task for
+        this machine (claim is atomic server-side), or {} when idle. Network /
+        retry-exhausted cycles return None (caller sleeps and polls again).
+        401 = machine credential revoked (caller counts the suicide streak).
+        """
+        import urllib.parse
+        q = ""
+        if resources:
+            pairs = [(k, str(v)) for k, v in (resources or {}).items() if v is not None]
+            if pairs:
+                q = "?" + urllib.parse.urlencode(pairs)
+        return await self._request("GET", "/api/install/pending" + q, retries=1)
+
+    async def install_report(self, payload: dict) -> "dict | None":
+        """Report one install task result (POST /api/install/report) -> {ok: bool}."""
+        return await self._request("POST", "/api/install/report", body=payload, retries=3)
+
     async def get_cloud_runtimes(self) -> list[dict]:
         """查当前 credential 下已有的 cloud 类型 runtime（用于 _refresh_templates 首次初始化）。
 
@@ -713,6 +735,11 @@ class RuntimeClient:
                                     engine_type: str = "", provider_id: "int | str" = 0,
                                     error: str = ""):
         """cloud_worker 上报沙箱状态（B 机器无 DB，通过 HTTP API 写 grape_t_cloud_sandboxes 表）。
+
+        sandbox_id：平台侧建箱返回的字符串句柄（CubeSandbox/DevBox SDK 的
+        sb.sandbox_id），非 grape 库自增键——grape 侧行身份是 grape_t_cloud_sandboxes.id
+        （uuid）+ ledger row uuid；本字段是与平台对账（kill/reconnect/幂等去重）的
+        业务键，uid-guard: allow（VARCHAR(255) 业务列，10+ 既有调用点同形）。
 
         [沙箱迁移] template_id/template_name/engine_type 为建箱时快照——grape_t_cloud_sandboxes
         行内固化，防 runtime_info 刷新（换模板重绑）改写历史沙箱的展示。

@@ -23,7 +23,7 @@ from ..types import (
     ExecHandle, HealthStatus, UnsupportedCapability,
 )
 from .cloud_base import (
-    CloudSandboxBase, CloudProviderBase,
+    CloudSandboxBase, CloudProviderBase, E2BAdapterBase,
     HEALTH_FAILURE_CHECKER, HEALTH_FAILURE_UNREACHABLE,
     health_failure_reason,
 )
@@ -521,7 +521,11 @@ class DevBoxExecHandle:
                 def _stderr_cb(data: str) -> None:
                     self._stderr_buffer.append(data)
 
-            result = self._handle.wait(on_stdout=_stdout_cb, on_stderr=_stderr_cb, check=False, timeout=timeout)
+            # SDK wait() 只接受 on_stdout/on_stderr/check（devbox_sdk 0.1.0 无 timeout 形参）
+            # ——透传 timeout 会 TypeError，被外层误判为执行失败并 kill 远端进程。
+            # 超时控制由调用方（cloud_worker 线程层）负责。
+            _wait_kwargs = {"on_stdout": _stdout_cb, "on_stderr": _stderr_cb, "check": False}
+            result = self._handle.wait(**_wait_kwargs)
             self._result = CommandResult(
                 exit_code=getattr(result, 'exit_code', -1),
                 stdout=getattr(result, 'stdout', '') or "".join(self._stdout_buffer),
@@ -573,32 +577,59 @@ class DevBoxExecHandle:
         # 事件流遍历 + 断线重连
         # _start 创建的初始事件流没有 keepalive header，网关空闲超时会断开
         # 重连用 _connect_events（带 Keepalive-Ping-Interval: 50）
+        # [事件线格式修复 2026-12-01] EnvD 实际线格式与此前假设的
+        # {"type":"stdout","data":...} 不同——正典形态（SDK _OutputCollector.add）：
+        #   {"event":{"data":{"stdout":"<base64>"}}}（stderr 同构，pty 归并 stdout）
+        #   {"event":{"end":{"exitCode":N}}}（缺 exitCode 默认 0）
+        # 旧解析全部 miss → CLI 引擎（opencode run）stdout 全丢、exit_code 恒 -1。
+        import base64 as _b64
+        import codecs as _codecs
+        _out_dec = _codecs.getincrementaldecoder("utf-8")(errors="replace")
+        _err_dec = _codecs.getincrementaldecoder("utf-8")(errors="replace")
+
+        def _decode_chunk(decoder, value) -> str:
+            try:
+                return decoder.decode(_b64.b64decode(str(value), validate=True))
+            except ValueError:
+                # 非 base64（协议异常）——按原文透传，不 crash 流循环
+                return str(value)
+
         _MAX_RECONNECTS = 5
         _reconnect_count = 0
 
         while True:
             try:
                 for event in events:
-                    evt_type = event.get("type", "")
-                    if evt_type == "stdout":
-                        data = event.get("data", "")
-                        if data:
-                            self._stdout_buffer.append(data)
-                            yield data
-                    elif evt_type == "stderr":
-                        data = event.get("data", "")
-                        if data:
-                            self._stderr_buffer.append(data)
-                    elif evt_type in ("exit", "end"):
-                        # 进程结束——收集 exit_code + 最终结果
-                        _exit_code = event.get("exit_code", event.get("code", -1))
+                    evt = event.get("event") if isinstance(event, dict) else None
+                    if not isinstance(evt, dict):
+                        # 兼容假设格式的旧事件（实际不会出现，防御保留）
+                        evt_type = event.get("type", "") if isinstance(event, dict) else ""
+                        if evt_type in ("stdout", "stderr", "exit", "end"):
+                            evt = event
+                        else:
+                            continue
+                    data = evt.get("data")
+                    if isinstance(data, dict):
+                        _v = data.get("stdout", data.get("pty", ""))
+                        if _v:
+                            _text = _decode_chunk(_out_dec, _v)
+                            if _text:
+                                self._stdout_buffer.append(_text)
+                                yield _text
+                        _v = data.get("stderr", "")
+                        if _v:
+                            _text = _decode_chunk(_err_dec, _v)
+                            if _text:
+                                self._stderr_buffer.append(_text)
+                    end = evt.get("end")
+                    if isinstance(end, dict):
+                        _exit_code = int(end.get("exitCode", end.get("exit_code", 0)) or 0)
                         self._event_exit_code = _exit_code
                         self._result = CommandResult(
                             exit_code=_exit_code,
                             stdout="".join(self._stdout_buffer),
                             stderr="".join(self._stderr_buffer),
                         )
-                        # 事件流正常结束——清除 _events 避免后续重复 close
                         if hasattr(self._handle, '_events'):
                             self._handle._events = None  # 遗漏-1 修复
                         return
@@ -842,7 +873,7 @@ class DevBoxProvider(CloudProviderBase):
         cleanup_dns_override()
 
 
-class DevBoxAdapter:
+class DevBoxAdapter(E2BAdapterBase):
     """DevBox 平台适配器。"""
     platform = "devbox"
     display_name = "DevBox"
@@ -851,11 +882,14 @@ class DevBoxAdapter:
 
     # [USP] 能力声明（docs/sandbox/usp-sandbox-protocol-spec.md §4）。
     # 无 pty（文件轮询 transport）；list_templates 有实现（SDK 未装返回 None）。
+    # [probe_engines 补声明 2026-12-01] 探测三件套上提 E2BAdapterBase（详见
+    # cloud_base.E2BAdapterBase docstring）——此前缺声明导致 worker 探测批
+    # 静默跳过 devbox、engines_detected 恒 0（演示期靠手动 bind-engine 兜底）。
     MANIFEST = {
         "platform": "devbox",
         "display_name": "DevBox",
         "capabilities": ["create", "kill", "exec", "file_io",
-                         "list_templates", "health_check"],
+                         "list_templates", "health_check", "probe_engines"],
         "config_schema": None,
         "sdk": {"package": "devbox-sdk", "lazy": True},
         "priority": 100,
@@ -873,6 +907,10 @@ class DevBoxAdapter:
         "platform", "name", "api_url", "api_key", "max_sandboxes", "provider_id",
         "gateway_url", "gateway_ip", "gateway_skip_tls_verify",
         "timeout", "grape_server_url", "grape_cli_token",
+        # 换发档案（第四卡自动换发链写入，吊销时凭此回收 relay Key）——非运行配置，
+        # 但必须过 validate_extra_config 白名单，否则入参层被静默丢弃后
+        # revoke_relay_key_for_credential 恒拿不到 key_id（回收链断，Key 配额泄漏）。
+        "relay_key_id", "relay_key_name",
     }
 
     def build_provider(self, *, audit, credential, seccomp, alert_engine, config):
@@ -1031,8 +1069,10 @@ class DevBoxAdapter:
         return FormSchema(groups=[
             FormGroup(title="网关", fields=[
                 FormField(name="gateway_url", type="text", label="Gateway URL",
-                          required=True, placeholder="https://{tunnel_id}-{port}..."),
-                FormField(name="gateway_ip", type="text", label="Gateway IP"),
+                          placeholder="https://{tunnel_id}-{port}...",
+                          help="仅平台返回内网域名或需走隧道时填写（支持 {tunnel_id}/{port} 占位符）；生产环境通常留空，SDK 自动使用沙箱返回的端点"),
+                FormField(name="gateway_ip", type="text", label="Gateway IP",
+                          help="仅 hwtunnel 隧道形态需要：将 *.devbox-s2.hwtunnel.com 解析指向该 IP"),
             ]),
             FormGroup(title="TLS", fields=[
                 FormField(name="gateway_skip_tls_verify", type="bool",

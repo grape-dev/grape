@@ -112,6 +112,7 @@
   "github_reauth_required": "GitHub authorization expired, redirecting to re-authorize...",
   "github_reauth_token_hint": "GitHub OAuth is not configured. Please configure a GitHub token under Account Settings → Credentials.",
   "request_failed": "Request failed ({{status}})",
+  "request_failed_plain": "Request failed",
   "network_upload_error": "Network error, upload failed",
   "unnamed_worker": "Unnamed device",
   "host_missing_bot": "grape_bot has not joined this project",

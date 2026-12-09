@@ -188,6 +188,49 @@ def test_s49_post_result_to_issue_dedup_skip(gitee_card):
     assert all("/issues/5/comments" in c["url"] for c in calls)
 
 
+def _seed_started_task(tid, started_at):
+    with db_lock:
+        c = db.cursor()
+        c.execute("DELETE FROM agent_tasks WHERE id=?", (tid,))
+        c.execute(
+            "INSERT INTO agent_tasks (id, agent_session_id, runtime_id, event_seq, issue_id, "
+            "repo_key, agent_type, prompt, started_at) VALUES (?,?,?,?,?,?,?,?,?)",
+            (tid, "s1", 0, 0, "#5", "gitee:acme/web", "vod", "p", started_at),
+        )
+        db.commit()
+
+
+def test_s49_post_result_to_issue_dedup_skip_when_sync_ack(gitee_card):
+    """本任务运行期间写的同步回执算已发过 → 不再补发结果。"""
+    from src.domains.runtime.pipeline.event_pipeline import _post_result_to_issue
+    _seed_started_task("t_dedup_ack", "2026-12-09T06:00:00+00:00")
+    calls, fake = _mock_transport([[
+        {"body": "感谢你详细的反馈，已在跟踪器建单。\n\n<!-- grape-sync:ack:6456 -->",
+         "created_at": "2026-12-09T06:53:49Z"},
+    ]])
+    with patch("src.domains.runtime.vcs.api_client.VcsApiClient._do_request", side_effect=fake), \
+         patch("src.api.event_pipeline._ledger_record_comment"):
+        _post_result_to_issue("acme/web", "5", "new conclusion text", "tok-g",
+                              "vod", repo_key="gitee:acme/web", task_id="t_dedup_ack")
+    assert [c["method"] for c in calls] == ["GET"]
+
+
+def test_s49_post_result_to_issue_posts_when_ack_is_stale(gitee_card):
+    """上一条运行留下的旧回执（早于本任务开始）不算已发 → 仍补发结论。"""
+    from src.domains.runtime.pipeline.event_pipeline import _post_result_to_issue
+    _seed_started_task("t_dedup_stale", "2026-12-09T06:00:00+00:00")
+    calls, fake = _mock_transport([[
+        {"body": "上一次运行的回执\n\n<!-- grape-sync:ack:6400 -->",
+         "created_at": "2026-12-09T05:10:00Z"},
+        {"body": "用户评论：请再跟进一下", "created_at": "2026-12-09T05:20:00Z"},
+    ], {"id": 42}])
+    with patch("src.domains.runtime.vcs.api_client.VcsApiClient._do_request", side_effect=fake), \
+         patch("src.api.event_pipeline._ledger_record_comment"):
+        _post_result_to_issue("acme/web", "5", "new conclusion text", "tok-g",
+                              "vod", repo_key="gitee:acme/web", task_id="t_dedup_stale")
+    assert [c["method"] for c in calls] == ["GET", "POST"]
+
+
 def test_s49_post_result_to_issue_posts_when_no_agent_comment(gitee_card):
     """无 agent 评论 → GET 后 POST 到同一卡端点，body 带 agent 前缀与 marker。"""
     from src.domains.runtime.pipeline.event_pipeline import _post_result_to_issue

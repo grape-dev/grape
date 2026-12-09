@@ -43,6 +43,12 @@ _RUNTIME_FIELDS = [
     "devstage_cores",
     "devstage_memory",
     "devstage_arch",
+    # [DevBox 第四卡 12-02] 自动换发凭据的 relay 端点——admin 配置了才渲染第四卡
+    # （门控判据：meta 有值）；签名复用 devstage 同算法，端点是实例级属性（SSRF 面）
+    "devbox_relay_url",
+    # [DevBox 管理面端点 12-09] 沙箱管理面 API 端点（探活/落凭据）——测试/自部署
+    # 环境差异经 admin 配置覆盖，未配置回落代码内生产常量。
+    "devbox_api_url",
 ]
 
 # OAuth 扁平字段 → oauth-providers.json provider 条目映射
@@ -170,6 +176,11 @@ def read_public_config() -> dict:
     out["devstage_cores"] = _rt_int(_rt_meta["devstage_cores"], _fl_eff["cores"])
     out["devstage_memory"] = _rt_int(_rt_meta["devstage_memory"], _fl_eff["memory"])
     out["devstage_arch"] = _rt_meta["devstage_arch"] or _fl_eff["arch"]
+    out["devbox_relay_url"] = _rt_meta["devbox_relay_url"]
+    out["devbox_api_url"] = _rt_meta["devbox_api_url"]
+    out["devbox_api_url_effective"] = (
+        _rt_meta["devbox_api_url"]
+        or "https://devbox.developer.myhuaweicloud.com")
     out["runtime_task_timeout_effective"] = get_runtime_task_timeout()
     out["devstage_template_id_effective"] = get_devstage_template_id()
     out["devstage_flavor_effective"] = _fl_eff

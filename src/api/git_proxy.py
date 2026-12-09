@@ -34,6 +34,7 @@ from src.kernel.auth_sdk.auth_token import (
     verify_takeover_token,
 )
 from src.kernel.config import log
+from src.kernel.credential_errors import classify_failure_layer
 from src.kernel.repo_key import parse_repo_key, to_repo_key
 from src.kernel.repo_archive import (
     FAILURE_LAYER_GIT_PROXY,
@@ -266,6 +267,12 @@ async def _proxy(request: Request, owner: str, repo: str, suffix: str) -> Respon
             return JSONResponse(status_code=resp.status_code, content=payload,
                                 headers=_headers)
         # 非归档失败：保留上游状态码/响应头，body 已读入内存（错误体量小）。
+        # Issue #6006：401/403 不改 body（git smart-HTTP 客户端依赖上游原文），
+        # 仅追加失败层响应头，让「本会话全端点 403」下一次可直接归因。
+        if resp.status_code in (401, 403):
+            _resp_headers = dict(_resp_headers)
+            _resp_headers["x-grape-failure-layer"] = classify_failure_layer(
+                resp.status_code, _err_text)
         return Response(content=_err_body, status_code=resp.status_code,
                         headers=_resp_headers)
 

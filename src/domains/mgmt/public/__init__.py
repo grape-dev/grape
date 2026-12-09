@@ -4001,20 +4001,20 @@ def purge_task_proxy_tokens(task_id: str) -> int:
 
 
 # ── 账号 id 解析（runtime 引擎注册按用户名找 mgmt 账号）──────────────────
-def active_account_id_by_username(username: str) -> int:
-    """status=1 的账号 id；无行返回 0。"""
+def active_account_id_by_username(username: str) -> str:
+    """status=1 的账号 id（D105 后 id 域为 UUID 字符串，按字符串返回）；无行返回空串。
+
+    [D105 修复 2026-12-02] 原实现 `int((row or [0])[0] or 0)` 在 uuid 主键下抛
+    ValueError("invalid literal for int()")——whoami（routes/runtime.py:755）的
+    owner 解析每次都走 except，控制台日志被 "owner id resolution failed" 刷屏。
+    调用方（runtime.py:752）只做 `or None` 真值判定 + `str()` 落 owner_id，空串
+    语义与原 0 哨兵等价。
+    """
     with db_registry.cursor("mgmt") as c:
         c.execute("SELECT id FROM grape_accounts WHERE username=%s AND status=1 LIMIT 1", (username,))
         row = c.fetchone()
-        return int((row or [0])[0] or 0)
-
-
-def account_id_by_username(username: str) -> int:
-    """任意状态、id>0 的账号 id；无行返回 0。"""
-    with db_registry.cursor("mgmt") as c:
-        c.execute("SELECT id FROM grape_accounts WHERE username=%s AND id>0 LIMIT 1", (username,))
-        row = c.fetchone()
-        return int((row or [0])[0] or 0)
+        _id = (row or [None])[0]
+        return str(_id) if _id not in (None, "") else ""
 
 
 def sandbox_provider_owned_by(provider_id: str, credential_id: int) -> bool:
@@ -7267,6 +7267,56 @@ def get_global_bot_usernames_for(provider: str) -> Any:
     from src.domains.mgmt.user.db import get_global_bot_usernames_for as _impl
 
     return _impl(provider)
+
+
+def get_global_bot_account_identity(provider: str, username: str) -> Any:
+    """取全局 bot 登记名对应的账号事实（Issue #5403：username + id/type 消歧）。
+
+    用平台全局 bot 凭据 ``GET /user`` 核实「登记名是否就是 bot 凭据所属账号」：
+    - ``{username, id, type: "bot", verified: True}``：确认是 bot 账号；
+    - ``{username, type: "user", verified: False}``：登记名与凭据账号不同名
+      （陈旧/错配；凭据账号 id 属于另一个账号，故不回填到本记录），不足以认定
+      同名属主为 bot；
+    - ``None``：无凭据/网络/权限异常，调用方 fail-open 不误拦。
+
+    两处异常分支都留 ``log.debug``（只记 provider/username 与异常类型，不记 token）：
+    否则「探测失败」与「无凭据」在上层同形，同名属主被静默放行且不可归因。
+    """
+    from src.domains.mgmt.user.db import get_global_bot_token_for as _token_for
+
+    try:
+        token = _token_for(provider) or ""
+    except Exception as e:  # noqa: BLE001 - 取凭据失败按「无凭据」fail-open
+        log.debug(f"global bot identity: token lookup failed "
+                  f"(provider={provider} username={username}): {type(e).__name__}: {e}")
+        return None
+    if not token:
+        log.debug(f"global bot identity: no bot token configured "
+                  f"(provider={provider} username={username})")
+        return None
+    try:
+        from src.domains.mgmt.vcs.factory import create_provider
+
+        info = create_provider(provider).verify_token(token) or {}
+    except Exception as e:  # noqa: BLE001 - 探测失败 fail-open（上层按不可确认缓存）
+        log.debug(f"global bot identity: verify_token failed "
+                  f"(provider={provider} username={username}): {type(e).__name__}: {e}")
+        return None
+    if not isinstance(info, dict):
+        log.debug(f"global bot identity: unexpected verify_token payload "
+                  f"(provider={provider} username={username} type={type(info).__name__})")
+        return None
+    login = str(info.get("login") or info.get("username") or "").strip()
+    acc_id = str(info.get("id") or info.get("user_id") or "").strip()
+    if not login:
+        log.debug(f"global bot identity: credential login missing "
+                  f"(provider={provider} username={username})")
+        return None
+    if login.lower() == str(username or "").strip().lower():
+        return {"username": username, "id": acc_id, "type": "bot", "verified": True}
+    log.debug(f"global bot identity: registered name differs from credential login "
+              f"(provider={provider} username={username} login={login})")
+    return {"username": username, "type": "user", "verified": False}
 
 
 def get_runtime_id_by_engine_uid(engine_uid: str) -> Any:

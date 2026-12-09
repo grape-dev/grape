@@ -195,9 +195,11 @@ class TestDuplicateBindingConflict:
     def test_register_path_precheck_and_create_agree(self):
         """C3 闭环：冲突前置校验与落库唯一键同口径，不会再 500。"""
         email = TAG + ".precheck@example.com"
-        assert create_grape_account(TAG + "_reg_a", email, "Pw#12345678") is not None
+        first = create_grape_account(TAG + "_reg_a", email, "Pw#12345678")
+        assert isinstance(first, dict), first
         assert is_email_registered(email) is True
-        assert create_grape_account(TAG + "_reg_b", email, "Pw#12345678") is None
+        # Issue #6188：撞 uq_active_email 时按索引名分类，不再一律 None 落到通用 500。
+        assert create_grape_account(TAG + "_reg_b", email, "Pw#12345678") == "email_conflict"
 
 
 def test_clear_placeholder_email_zeroes_verified():

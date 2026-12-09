@@ -29,6 +29,7 @@ EVENT_TYPES = frozenset({
     "unbind",                      # 第三方解绑
     "transfer_bind",               # 绑定转移到另一个账号（此前不在白名单 → 转移动作没有任何审计行）
     "login_rename",                # 第三方登录名变更（Issue #497：external_id 不变、login 变）
+    "nickname_sync",               # 登录回流同步展示昵称（Issue #6416：仅未手动接管的账号）
     "account_disabled",            # 账号禁用
     "account_restored",            # 账号恢复
     "account_locked",              # 账号锁定
@@ -50,6 +51,7 @@ EVENT_TYPES = frozenset({
     "admin_config_saved",            # admin 保存平台凭据配置
     "dev_verification_code_used",   # 固定验证码使用（需求8/16）
     "repo_cascade_cleanup",         # 仓库级联清理（Issue #340：解除托管/仓库删除清空关联数据）
+    "managed_repo_metadata_update",  # 托管仓库展示元数据回写（C3：列表页改名刷新 UPDATE managed_repos；detail 只记 repo_key/变更字段，不落凭据）
     "repo_bot_credential_invalidated",  # 仓库级 bot 凭据失效清理（Issue #5472：只剩令牌不再等于有权限；detail 只记 repo/provider/reason/deleted，不落 token）
     "repo_default_scene_set",       # 仓库默认场景绑定（grape-kit 报告 P3/P5：应用场景 ≠ 切换默认场景，需可审计）
     "scene_node_skill_set",         # 节点级换技能（QA round-13 C3）：scenes.py PATCH 端点的审计事件类型此前未登记，调用点写了但永不落库
@@ -68,6 +70,7 @@ EVENT_TYPES = frozenset({
     "task_commit_binding_conflict",   # 任务提交绑定 CAS 冲突被拒（Issue #6158：并发丢失更新拦截须可归因；detail 只放 task_id/expected_old_sha/current_task_sha/reason）
     "credential_reveal",            # 凭据明文按需取回（Issue #474 方案A：二次确认后当次返回，detail 含 provider/field，不落明文）
     "runtime_credential_issued",     # worker 凭据发放留痕
+    "install_host_updated",          # 安装机池容量/启停改动留痕（QA C3 2026-12-08 r14：管理面人为改 max_instances/enabled 会直接改变派单面，普通 log 无 append-only 链；detail 只记 operator/hid/旧→新值串，不含凭据材料）
     "llm_credential_toggle",         # 用户级 LLM 凭据启停留痕（QA M2 整改 2026-12-05：新增 toggle 写操作此前仅 log.info，无审计链；detail 只记 cred_id/enabled，不落密钥）（Issue #4422 global 收口 · QA C3：管理台发放全平台可用的 global 凭据属最高特权路径，必须可归因取证；detail 只记 cred_id/name/scope/operator，不落 token 明文/哈希）
     "runtime_credential_revoked",    # 凭据吊销留痕（Issue #4422 管理台吊销 global：删除式吊销不可逆且级联清理引擎行，管理动作必须可归因；detail 只记 cred_id/scope/proxy_owner）（Issue #4422 global 收口 · QA C3：管理台发放全平台可用的 global 凭据属最高特权路径，必须可归因取证；detail 只记 cred_id/name/scope/operator，不落 token 明文/哈希）
     "credential_decrypt_failed",    # 渠道表凭据密文解密失败（Issue #3054 P1-3：密钥事故显式化，detail 只记 provider/field/column/kid/error，不落密文与明文）

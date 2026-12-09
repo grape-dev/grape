@@ -848,6 +848,9 @@ SIDE_PROCESS_CONTRACT_GROUPS: tuple[tuple[str, str, str], ...] = (
     ("/api/obs", "insight", "src.domains.insight.routes.observability"),
     # runs 只读反查（Issue #5182：仅挂 legacy 时四进程合并契约缺 runs 组、恒降级）
     ("/api/runs", "worker", "src.domains.runtime.routes.runs"),
+    # DevBox 个人沙箱凭据链（第四卡）：devbox router 只挂 grape_server（mgmt），
+    # 单进程渲染/CLI 契约面缺这组则「端点在跑但命令不存在」——与 runs 同款并入。
+    ("/api/devbox", "mgmt", "src.domains.mgmt.routes.devbox"),
 )
 
 

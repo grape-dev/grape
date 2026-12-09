@@ -1,11 +1,12 @@
 """Issue #581：issues/pulls update labels 双通道适配测试.
 
 覆盖：
-- GitHub 通道：labels 数组 → 字符串数组直传（pulls update 仍接受 str|list）
-- GitCode 通道：labels 数组 join 为逗号字符串（pulls update 逗号字符串原样透传保持存量行为）
+- GitHub 通道：labels 数组 → 字符串数组直传
+- GitCode 通道：labels 数组 join 为逗号字符串
 - 空项/边界：空列表、纯空白项
-- Pydantic 模型：pulls update labels 接受 str|list（CLI --json 数组不再 422）；
-  issues update labels 仅接受字符串数组（#4323 收紧）
+- Pydantic 模型：pulls update labels 模型层接受 str|list（CLI --json 数组不再 422）；
+  #6383 起会话 token 的 /pulls 标签 PATCH 在入上游前 403，模型层接受仅供用户级凭据通道
+- issues update labels 仅接受字符串数组（#4323 收紧）
 - 交叉引用：issues update 的标签类型拒绝（非数组 → 422、零上游调用）由
   tests/runtime/test_issue_4323_labels_type_validation.py 独占断言，本文件不重复
 """
@@ -123,27 +124,23 @@ def test_github_issues_update_labels_array_direct(github_calls, _client):
     assert github_calls[-1]["body"]["labels"] == ["bug", "P1"]
 
 
-def test_github_pulls_update_labels_string_to_array(github_calls, _client):
-    """GitHub "Update a pull request" 端点不接受 labels（422）——PR 标签必须走
-    PATCH /issues/{n} 且为数组；/pulls payload 不得携带 labels 字段。"""
+def test_github_pulls_update_labels_denied_before_upstream(github_calls, _client):
+    """#6383 起 labels 划出会话写面：/pulls 标签 PATCH 到上游前即 403，零上游写。"""
     _override_user(f"github:{OWNER}/{REPO}")
     r = _client.patch(f"/api/git-repo/{OWNER}/{REPO}/pulls/9", json={"labels": "bug,P1"})
-    assert r.status_code == 200
-    assert len(github_calls) == 2
-    pulls_call, issue_call = github_calls
-    assert pulls_call["method"] == "PATCH" and pulls_call["url"].endswith("/pulls/9")
-    assert "labels" not in pulls_call["body"]
-    assert issue_call["method"] == "PATCH" and issue_call["url"].endswith("/issues/9")
-    assert issue_call["body"] == {"labels": ["bug", "P1"]}
+    assert r.status_code == 403
+    assert r.json()["detail"]["error_code"] == "session_token_scope_denied"
+    assert github_calls == []
 
 
 def test_github_pulls_update_title_only_no_issue_call(github_calls, _client):
-    """仅改 title/body 时不得额外触发 /issues labels 请求。"""
+    """仅改 title/body 时不得额外触发 /issues labels 请求（#6383 归属判定先读 PR 详情）。"""
     _override_user(f"github:{OWNER}/{REPO}")
     r = _client.patch(f"/api/git-repo/{OWNER}/{REPO}/pulls/9", json={"title": "t"})
     assert r.status_code == 200
-    assert len(github_calls) == 1
-    assert github_calls[0]["url"].endswith("/pulls/9")
+    assert all("/issues/" not in c["url"] for c in github_calls)
+    assert github_calls[-1]["method"] == "PATCH"
+    assert github_calls[-1]["body"] == {"title": "t"}
 
 
 def test_github_empty_labels_omitted_from_payload(github_calls, _client):
@@ -156,12 +153,12 @@ def test_github_empty_labels_omitted_from_payload(github_calls, _client):
 # ---------------- API 端点测试（GitCode 通道回归） ----------------
 # issues update 的标签类型拒绝（逗号字符串 → 422）同样归属 #4323 用例文件，此处不重复。
 
-def test_gitcode_pulls_update_labels_string_passthrough(gitcode_calls, _client):
+def test_gitcode_pulls_update_labels_denied_before_upstream(gitcode_calls, _client):
+    """#6383 起 labels 划出会话写面：GitCode /pulls 标签 PATCH 到上游前即 403。"""
     r = _client.patch(f"/api/git-repo/{OWNER}/{REPO}/pulls/9", json={"labels": "bug,P1"})
-    assert r.status_code == 200
-    last = gitcode_calls[-1]
-    assert last["method"] == "PATCH"
-    assert last["body"]["labels"] == "bug,P1"
+    assert r.status_code == 403
+    assert r.json()["detail"]["error_code"] == "session_token_scope_denied"
+    assert gitcode_calls == []
 
 
 def test_gitcode_issues_update_labels_list_joined(gitcode_calls, _client):

@@ -622,6 +622,131 @@ def test_repo_token_all_missing_502(monkeypatch):
         m._repo_token(OWNER, REPO, {"auth_type": "session_token", "agent_type": "vod", "user_id": 0}, "gitcode")
     assert ei.value.status_code == 502
 
+
+def _repo_token_gitee(user, owner="gitee:owner", repo="r"):
+    import src.api.git_repo_api as m
+    return m._repo_token(owner, repo, user, "gitee")
+
+
+def _gitee_session_user():
+    return {"auth_type": "session_token", "agent_type": "vod", "user_id": 0,
+            "session_key": "t_z", "repo_key": "gitee:owner/r"}
+
+
+def _patch_gitee_empty_bot(monkeypatch):
+    from src.domains.runtime.vcs.providers import gitee as _gitee_mod
+    monkeypatch.setattr("src.kernel.token_service.get_bot_identity_token", lambda rk: "")
+    monkeypatch.setattr(_gitee_mod, "bot_token", lambda rk: "")
+    monkeypatch.setattr(_gitee_mod, "user_token", lambda username, uid: "")
+
+
+def test_repo_token_owner_prefix_normalized(monkeypatch):
+    # Issue #6326：owner 带平台前缀时，_ident/rk 不得拼出 gitee:gitee:owner/repo。
+    seen = {}
+
+    def _fake_bot_identity(rk):
+        seen["rk"] = rk
+        return BOT
+
+    monkeypatch.setattr("src.kernel.token_service.get_bot_identity_token", _fake_bot_identity)
+    tok = _repo_token_gitee(_gitee_session_user())
+    assert tok == BOT
+    assert tok.ident == "gitee:owner/r"
+    assert seen["rk"] == "gitee:owner/r"
+
+
+def test_repo_token_owner_prefix_idempotent(monkeypatch):
+    # Issue #6326：裸 owner 与已归一 owner 产出同一 rk/ident（剥离只发生一次）。
+    seen = []
+
+    def _fake_bot_identity(rk):
+        seen.append(rk)
+        return BOT
+
+    monkeypatch.setattr("src.kernel.token_service.get_bot_identity_token", _fake_bot_identity)
+    tok_bare = _repo_token_gitee(_gitee_session_user(), owner="owner")
+    tok_prefixed = _repo_token_gitee(_gitee_session_user(), owner="gitee:owner")
+    assert tok_bare.ident == tok_prefixed.ident == "gitee:owner/r"
+    assert seen == ["gitee:owner/r", "gitee:owner/r"]
+
+
+def test_repo_token_expired_401(monkeypatch):
+    # Issue #6326：仓库 bot 凭据已过期/密文不可解 → 401 CREDENTIAL_EXPIRED（新增分支）。
+    import pytest as _p
+    from fastapi import HTTPException
+    _patch_gitee_empty_bot(monkeypatch)
+    monkeypatch.setattr("src.domains.mgmt.repo_bot_status.is_invalid", lambda rk: True)
+    with _p.raises(HTTPException) as ei:
+        _repo_token_gitee(_gitee_session_user())
+    assert ei.value.status_code == 401
+    d = ei.value.detail
+    assert d["error_code"] == "CREDENTIAL_EXPIRED"
+    assert d["stage"] == "expired"
+    assert d["retryable"] is False
+    for _k in ("provider", "repo_key", "stage", "retryable", "hint", "action"):
+        assert _k in d
+    assert BOT not in json.dumps(d)
+
+
+def test_repo_token_undecryptable_401(monkeypatch):
+    # Issue #6326：仓库 bot 凭据密文不可解（密钥变更/密文损坏）→ 401 CREDENTIAL_EXPIRED。
+    import pytest as _p
+    from fastapi import HTTPException
+    _patch_gitee_empty_bot(monkeypatch)
+    monkeypatch.setattr("src.domains.mgmt.repo_bot_status.is_invalid", lambda rk: False)
+    monkeypatch.setattr("src.domains.mgmt.user.db.get_repo_credential_meta",
+                        lambda rk, cred_type: {"undecryptable": True, "reason": "decrypt_failed"})
+    with _p.raises(HTTPException) as ei:
+        _repo_token_gitee(_gitee_session_user())
+    assert ei.value.status_code == 401
+    d = ei.value.detail
+    assert d["error_code"] == "CREDENTIAL_EXPIRED"
+    assert d["stage"] == "undecryptable"
+    assert d["retryable"] is False
+
+
+def test_repo_token_not_configured_424(monkeypatch):
+    # Issue #6326：无仓库 bot / 全局 bot 链均空 → 424 CREDENTIAL_NOT_CONFIGURED（补字段）。
+    import pytest as _p
+    from fastapi import HTTPException
+    _patch_gitee_empty_bot(monkeypatch)
+    monkeypatch.setattr("src.domains.mgmt.repo_bot_status.is_invalid", lambda rk: False)
+    monkeypatch.setattr("src.domains.mgmt.user.db.get_repo_credential_meta",
+                        lambda rk, cred_type: None)
+    monkeypatch.setattr("src.domains.mgmt.public.global_bot_token_source",
+                        lambda provider: "none")
+    with _p.raises(HTTPException) as ei:
+        _repo_token_gitee(_gitee_session_user())
+    assert ei.value.status_code == 424
+    d = ei.value.detail
+    assert d["error_code"] == "CREDENTIAL_NOT_CONFIGURED"
+    assert d["stage"] == "not_configured"
+    assert d["retryable"] is False
+    for _k in ("provider", "repo_key", "stage", "retryable", "hint", "action"):
+        assert _k in d
+
+
+def test_repo_token_resolve_failed_502(monkeypatch):
+    # Issue #6326：解析链异常 → 502 CREDENTIAL_RESOLVE_FAILED（补字段，可重试）。
+    import pytest as _p
+    from fastapi import HTTPException
+    from src.domains.runtime.vcs.providers import gitee as _gitee_mod
+
+    def _boom(rk):
+        raise RuntimeError("token chain boom")
+
+    monkeypatch.setattr("src.kernel.token_service.get_bot_identity_token", lambda rk: "")
+    monkeypatch.setattr(_gitee_mod, "bot_token", _boom)
+    with _p.raises(HTTPException) as ei:
+        _repo_token_gitee(_gitee_session_user())
+    assert ei.value.status_code == 502
+    d = ei.value.detail
+    assert d["error_code"] == "CREDENTIAL_RESOLVE_FAILED"
+    assert d["stage"] == "resolve_failed"
+    assert d["retryable"] is True
+    for _k in ("provider", "repo_key", "stage", "retryable", "hint", "action"):
+        assert _k in d
+
 def test_unauthenticated_401():
     app.dependency_overrides.clear()
     client = TestClient(app)

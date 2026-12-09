@@ -242,6 +242,8 @@
     "go_config": "Go configure",
     "src_global": "repo settings (global platform)",
     "src_repo": "repo settings (repo-level platform)",
-    "src_user": "user settings (personal platform)"
+    "src_user": "user settings (personal platform)",
+    "auto_managed": "Access config auto-managed (API key exchanged from Huawei Cloud AK/SK); regenerate/revoke via Devices → Add Device → Huawei DevBox",
+    "auto_managed_tip": "API URL / API key / gateway TLS are written and managed by the AK/SK exchange flow and cannot be edited manually; revoking the credential also reclaims the relay key"
   }
 }

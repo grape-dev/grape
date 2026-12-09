@@ -155,6 +155,26 @@ def _sync_um_platform_col(grape_user_id: str, provider: str, external_login: str
     return None
 
 
+def _classify_grape_account_conflict(err_str: str) -> "str | None":
+    """按 MySQL 1062 + 索引名分类建号 UNIQUE 冲突。
+
+    MySQL 文本为 ``Duplicate entry ... for key 'grape_accounts.uq_active_email'``，
+    不含 ``unique`` 字样；SQLite 文本为 ``UNIQUE constraint failed: grape_accounts.email``。
+    先认索引名（精确、不受方言文案影响），再保留 unique/duplicate/1062 文本兜底。
+    """
+    err = (err_str or "").lower()
+    if "uq_active_email" in err or "active_email" in err:
+        return "email_conflict"
+    if "uq_grape_accounts_username_lower" in err or "username_lower" in err:
+        return "username_conflict"
+    if "unique" in err or "duplicate" in err or "1062" in err:
+        if "email" in err:
+            return "email_conflict"
+        if "username" in err:
+            return "username_conflict"
+    return None
+
+
 def create_grape_account(
     username: str,
     email: str,
@@ -162,10 +182,11 @@ def create_grape_account(
     nickname: str = "",
     avatar_url: str = "",
     email_verified: bool = True,
-) -> "dict | None":
+) -> "dict | str | None":
     """创建 Grape 账号（邮箱验证码注册）。
 
-    返回 {"id": int, "username": str, "email": str} 或 None（冲突）。
+    返回 {"id": int, "username": str, "email": str}；
+    "username_conflict" / "email_conflict" 区分 UNIQUE 冲突；None（其他失败）。
     D12: email 空字符串转为 NULL 存储。
     P0-4: 邮箱验证码注册的账号 email_verified=1（邮箱已通过验证码验证）。
     Issue #372 R7: 无邮箱配置时 email_verified=False（无邮箱验证码验证，不应标记已验证）。
@@ -187,6 +208,10 @@ def create_grape_account(
             log.info(f"Grape account created: {username} (id={uid})")
             return {"id": uid, "username": username, "email": email or ""}
     except Exception as e:
+        conflict = _classify_grape_account_conflict(str(e))
+        if conflict:
+            log.warning(f"Create grape account conflict ({conflict}): {username} / {email}")
+            return conflict
         log.warning(f"Create grape account failed: {e}")
         return None
 
@@ -230,10 +255,11 @@ def create_grape_account_oauth(
             return {"id": uid, "username": username, "email": email_stored or ""}
     except Exception as e:
         err_str = str(e).lower()
-        if "unique" in err_str and "username" in err_str:
+        conflict = _classify_grape_account_conflict(err_str)
+        if conflict == "username_conflict":
             log.warning(f"Create grape account (OAuth) username conflict: {username}")
             return "username_conflict"
-        if "unique" in err_str and "email" in err_str:
+        if conflict == "email_conflict":
             log.warning(f"Create grape account (OAuth) email conflict: {email_stored}")
             return "email_conflict"
         log.warning(f"Create grape account (OAuth) failed: {e}")
@@ -497,13 +523,24 @@ def update_last_login_at(user_id: str) -> None:
     except Exception as e:
         log.warning(f"Update last_login_at failed: {e}")
 
-def update_profile(user_id: str, nickname: "str | None" = None, avatar_url: "str | None" = None) -> bool:
-    """更新昵称/头像。"""
+def update_profile(user_id: str, nickname: "str | None" = None, avatar_url: "str | None" = None,
+                   nickname_override: "int | None" = None) -> bool:
+    """更新昵称/头像。
+
+    Issue #6416：显式提交昵称即声明手动意图——非空置 ``nickname_override=1``
+    （登录回流不再覆盖），空串复位 0（恢复跟随 external_name）。只更新头像时
+    ``nickname`` 为 None，标记不动。``nickname_override`` 允许调用方直接指定。
+    """
     updates = []
     params = []
     if nickname is not None:
         updates.append("nickname=?")
         params.append(nickname)
+        if nickname_override is None:
+            nickname_override = 1 if nickname.strip() else 0
+    if nickname_override is not None:
+        updates.append("nickname_override=?")
+        params.append(int(nickname_override))
     if avatar_url is not None:
         updates.append("avatar_url=?")
         params.append(avatar_url)
@@ -596,8 +633,8 @@ def is_email_registered(email: str) -> bool:
     用户真实邮箱，也不可收信。
 
     BUG-3 修复：status=3（冷静期）邮箱仍占唯一索引，
-    需要参与冲突检查，否则 register 时 create_grape_account 因唯一约束失败返回 None，
-    最终导致 500 而非业务提示。
+    需要参与冲突检查，否则 register 时 create_grape_account 撞唯一约束返回
+    "email_conflict"，前置漏判只能靠落库冲突兜底而非前置精确提示（Issue #6188）。
 
     Issue #3469 C3：原先 WHERE 带 `email_is_placeholder=0` 过滤，把「占位账号后来
     绑定了真实邮箱」的行挡住了——但唯一索引只看 email 列，那行照样占键。于是别人用
@@ -1514,6 +1551,62 @@ def sync_external_login_on_rename(
 
     log.info(f"OAuth login name synced: user {grape_user_id} {provider} {old_login} -> {new_login}")
     return True
+
+
+def sync_nickname_on_login(grape_user_id: str, provider: str, external_name: str) -> bool:
+    """登录回流同步展示昵称（Issue #6416）。
+
+    GitCode 改名后 ``external_identities.external_name`` 随登录刷新，本函数把它
+    写回 ``grape_accounts.nickname``。只在同时满足以下条件时更新：
+    ``external_name`` 非空、账号未被手动接管（``nickname_override=0``）、且与当前
+    昵称不同。空值跳过，避免 provider 偶发不下发昵称时清空展示。
+
+    返回 True 表示写库成功（调用方据此刷新账号对象供 JWT/重定向使用）；无需同步
+    或失败返回 False——失败只告警，绝不阻断登录。
+    """
+    new_name = (external_name or "").strip()
+    if not new_name:
+        return False
+    try:
+        # PR #3462 审查 CS7-10：读旧名、判条件、写回必须在同一把锁/同一事务内完成，
+        # 且 UPDATE 自带 nickname_override=0 条件——否则两次登录并发时，
+        # 「读→判→写」之间的手动接管会被后到的自动同步覆盖。行数=0 表示未命中
+        # （账号已接管/已删除/昵称已同值），按无需同步处理。
+        with db_lock:
+            c = _mg_db.cursor()
+            c.execute(
+                "SELECT nickname FROM grape_accounts WHERE id=? AND nickname_override=0",
+                (grape_user_id,),
+            )
+            row = c.fetchone()
+            if not row:
+                return False
+            old_name = row[0] or ""
+            if new_name == old_name:
+                return False
+            c.execute(
+                "UPDATE grape_accounts SET nickname=?, updated_at=datetime('now') "
+                "WHERE id=? AND nickname_override=0",
+                (new_name, grape_user_id),
+            )
+            changed = c.rowcount
+            _mg_db.commit()
+        if not changed:
+            return False
+    except Exception as e:
+        log.warning(f"Sync nickname failed for user {grape_user_id} provider {provider}: {e}")
+        return False
+
+    try:
+        from src.domains.mgmt.auth.audit import log_audit
+        log_audit("nickname_sync", user_id=grape_user_id,
+                  detail={"provider": provider, "old": old_name, "new": new_name})
+    except Exception as e:
+        log.warning(f"Sync audit nickname_sync failed for user {grape_user_id}: {e}")
+
+    log.info(f"OAuth login nickname synced: user {grape_user_id} {provider} {old_name!r} -> {new_name!r}")
+    return True
+
 
 def mark_identity_expired(grape_user_id: str, provider: str) -> bool:
     """Issue #372 R10: 标记 token 过期（status=4），保留 token 供用户查看原账号。

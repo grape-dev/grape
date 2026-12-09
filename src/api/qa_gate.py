@@ -286,6 +286,28 @@ _QA_ZERO_FAIL_RATE_RE = re.compile(
 # 通过语义（在失败语义之后判定）
 _QA_PASS_TERMS = ("通过", "✅")
 
+# Issue #6228：门禁三态（pass / skipped_degraded / fail）。仅 fail 阻断合入。
+# 「自动合入跳过/降级」（如 pr-auto-merge G4 在 checks total_count=0、statuses
+# unavailable 时无法判定而跳过）不是 QA 质量不合规，必须与 fail 解耦，否则会
+# 与自动合入形成死锁：跳过 → 被读作 fail → 409 永久拦截。
+SKIPPED_DEGRADED = "skipped_degraded"
+SKIPPED_TERMINAL = "skipped_terminal"
+_SKIPPED_STATUSES = ("skipped", "skipped_degraded", "degraded")
+_SKIPPED_VERDICT_VALUES = ("skipped", "skipped_degraded", "degraded")
+_SKIPPED_STRUCTURED_KEYS = ("skip_reason", "degraded_basis", "degrade_basis", "skip_reasons")
+# 降级/跳过语汇（显式质量失败词优先于本组，见 classify_qa_conclusion 判定顺序）。
+_SKIPPED_TERMS = (
+    "跳过", "降级", "不可判定", "未合入", "skipped", "degraded",
+    "checks_unavailable", "statuses_unavailable", "total_count=0",
+    "checks total_count", "no checks", "无 checks", "ci_state_passed", "g4",
+)
+# Issue #6228：「未合入 / 未合并 / 未并入」是自动合入跳过（G4 无数据降级）的
+# 等价形态，不是 QA 质量 fail。判文本前先剥离该字面量，真实质量失败词
+# （不通过/未达标/阻塞等）仍由后续规则拦截。
+_QA_NOT_MERGED_RE = re.compile(r"未(?:被)?\s*(?:合并|合入|并入)")
+# Issue #6228：已终态 Issue 的历史 QA 结论不再参与拦截（保留补正/复核能力）。
+_TERMINAL_ISSUE_STATUSES = ("completed", "cancelled", "canceled", "closed")
+
 # Issue #5334：全角数字归一为半角，使零值否定/计数规则共用同一套字面量（0）。
 _FULLWIDTH_DIGIT_MAP = str.maketrans("０１２３４５６７８９", "0123456789")
 
@@ -478,6 +500,8 @@ def _classify_qa_text(blob: str) -> str:
     """
     # Issue #5334：全角数字统一半角，确保「０ Required / 必修改：０项」与半角同口径。
     blob = (blob or "").translate(_FULLWIDTH_DIGIT_MAP)
+    # Issue #6228：先剥离「未合入/未合并」——自动合入跳过形态不是质量 fail。
+    blob = _QA_NOT_MERGED_RE.sub("", blob)
     # 规则 1：真实 qa 失败结论多为项数汇总，不能依赖“失败/不通过”字面；
     # 但“仅建议/低判断项 + 显式通过”不应拦截正常关闭链路。
     _summary_verdict = _qa_summary_verdict(blob)
@@ -566,6 +590,8 @@ def _qa_verdict_source(status: str, text: str,
     _raw = (text or "").strip()
     if _st in ("failed", "failure", "error", "cancelled", "canceled"):
         return "fail", _raw
+    if _st in _SKIPPED_STATUSES:
+        return SKIPPED_DEGRADED, _raw
     if _st in ("running", "dispatched", "pending", "queued"):
         return "unknown", _raw
     if _st not in ("", "completed", "success", "succeeded"):
@@ -592,6 +618,8 @@ def _qa_verdict_source(status: str, text: str,
                         f"conclusion text ({_text_verdict}); verdict wins")
     elif _text_verdict != "unknown":
         _verdict = _text_verdict
+    elif _qa_skipped_degraded(_blob, structured):
+        _verdict = SKIPPED_DEGRADED
     elif _next_step.startswith("a2a_coding"):
         _verdict = "fail"
     else:
@@ -602,6 +630,42 @@ def _qa_verdict_source(status: str, text: str,
         log.warning("qa gate: next_step suggests a2a_coding but verdict is pass; "
                     "verdict wins (next_step ignored)")
     return _verdict, _blob
+
+
+def _qa_skipped_degraded(blob: str, structured: dict | None) -> bool:
+    """判定结论是否为「自动合入跳过/降级」而非质量不合规（Issue #6228）。
+
+    ``structured`` 显式携带 ``skip_reason``/``degraded_basis`` 或 ``verdict`` 为
+    跳过/降级值时即命中；纯文本按降级语汇判定（显式质量失败词在调用方先行）。
+    """
+    if isinstance(structured, dict):
+        for _k in _SKIPPED_STRUCTURED_KEYS:
+            if structured.get(_k):
+                return True
+        _v = str(structured.get("verdict") or structured.get("verdict_state")
+                 or "").strip().lower()
+        if _v in _SKIPPED_VERDICT_VALUES:
+            return True
+    _low = (blob or "").lower()
+    return any(_t in _low for _t in _SKIPPED_TERMS)
+
+
+def _issue_terminal_status(repo_key: str, issue_number) -> str:
+    """读取 Issue 生命周期状态；已 closed/completed 时返回该状态，否则空串。
+
+    查询异常或非法编号 → 空串（fail-open，不误杀）。仅用于门禁过滤终态历史结论。
+    """
+    _tags = _issue_tags(issue_number)
+    if not _tags:
+        return ""
+    try:
+        from src.api.session_store import get_issue_status
+        _st = str(get_issue_status(repo_key, _tags[0]) or "").strip().lower()
+    except Exception as _e:
+        log.warning(f"qa gate: terminal status read failed "
+                    f"{repo_key}/#{issue_number}: {_e}")
+        return ""
+    return _st if _st in _TERMINAL_ISSUE_STATUSES else ""
 
 
 # Issue #6133：QA 会话被基础设施中断（沙箱驱逐 SIGHUP / cause=sandbox_evict /
@@ -815,18 +879,34 @@ def classify_qa_conclusion(status: str, text: str,
 def qa_gate_check(repo_key: str, issue_number) -> dict:
     """关闭/完成前置校验。
 
-    返回 ``{blocked, qa_present, event_seq, status, conclusion, reason,
-    reason_code, infra_cause, duration}``。
-    无 qa 节点 / 无 qa 事件 / 结论 unknown / infra_error / 查询异常 →
-    ``blocked=False``（infra 中断可重试，不按审查失败拦截关闭）。
+    返回 ``{blocked, qa_present, event_seq, status, conclusion, conclusion_text,
+    verdict, reason, reason_code, infra_cause, duration, terminal, skip_reason}``。
+
+    三态语义（Issue #6228）：``fail`` 才 ``blocked=True``；
+    ``skipped_degraded``（自动合入跳过/降级）与 ``skipped_terminal``（已终态
+    Issue 历史结论）均放行并显式留痕。无 qa 节点 / 无 qa 事件 / 结论 unknown /
+    infra_error / 查询异常 → ``blocked=False``（infra 中断可重试，不按审查失败
+    拦截关闭）。
     """
     _result = {"blocked": False, "qa_present": False, "event_seq": 0,
-               "status": "", "conclusion": "", "reason": "",
-               "reason_code": "", "infra_cause": "", "duration": None}
+               "status": "", "conclusion": "", "conclusion_text": "",
+               "verdict": "", "reason": "", "reason_code": "",
+               "infra_cause": "", "duration": None, "terminal": False,
+               "skip_reason": ""}
     try:
         if not _issue_tags(issue_number):
             return _result
         _result["qa_present"] = pipeline_has_qa_node(repo_key, issue_number)
+        # Issue #6228：已 closed/completed 的 Issue 旧 fail 结论不再参与拦截，
+        # 避免跨引已交付 Issue 的历史 QA 失败永久死锁后续合入。
+        _terminal = _issue_terminal_status(repo_key, issue_number)
+        if _terminal:
+            _result["terminal"] = True
+            _result["conclusion"] = _result["verdict"] = SKIPPED_TERMINAL
+            _result["skip_reason"] = f"issue status={_terminal}"
+            log.info(f"qa gate: skip terminal issue {repo_key}/#{issue_number} "
+                     f"(status={_terminal})")
+            return _result
         if not _result["qa_present"]:
             return _result
         _evt = latest_qa_event(repo_key, issue_number)
@@ -855,12 +935,21 @@ def qa_gate_check(repo_key: str, issue_number) -> dict:
             log.info(f"qa gate: infra_error (retryable) "
                      f"{repo_key}/#{issue_number} seq={_result['event_seq']} "
                      f"reason_code={_result['reason_code'] or '-'}")
+        _result["verdict"] = _verdict
         if _verdict == "fail":
             _reason = _verdict_consistent_reason(_verdict, _conclusion_text)
             _result["blocked"] = True
             _result["reason"] = _reason or f"qa {_result['status']}"
             log.info(f"qa gate: blocked {repo_key}/#{issue_number} "
                      f"(seq={_result['event_seq']}, status={_result['status']})")
+        elif _verdict == SKIPPED_DEGRADED:
+            _structured = _evt.get("structured") if isinstance(_evt.get("structured"), dict) else {}
+            _basis = (_structured.get("degraded_basis")
+                      or _structured.get("skip_reason")
+                      or " ".join((_evt.get("result") or "").split()))
+            _result["skip_reason"] = str(_basis or "")[:300]
+            log.info(f"qa gate: skipped_degraded (not blocked) "
+                     f"{repo_key}/#{issue_number} basis={_result['skip_reason'][:60]}")
         return _result
     except Exception as _e:
         log.warning(f"qa gate: check failed (fail-open) {repo_key}/#{issue_number}: {_e}")
