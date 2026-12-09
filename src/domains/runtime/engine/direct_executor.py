@@ -33,6 +33,20 @@ from src.domains.runtime.engine.repogit import (
     record_qa_delivery_env_build_failed,
 )
 
+def _elapsed_ms_since(started_at) -> int | None:
+    """ISO started_at → 当前耗时毫秒；无法解析返回 None（Issue #6009 失败日志）。"""
+    if not started_at:
+        return None
+    try:
+        _s = datetime.fromisoformat(str(started_at))
+        if _s.tzinfo is None:
+            _s = _s.replace(tzinfo=timezone.utc)
+        _ms = max(0, int((datetime.now(timezone.utc) - _s).total_seconds() * 1000))
+        return _ms if _ms <= 24 * 3600 * 1000 else None
+    except Exception:
+        return None
+
+
 # 有界并发池（替代无界 threading.Thread，见 engine-selection-design.md §9.3）
 _DIRECT_POOL = ThreadPoolExecutor(
     max_workers=int(os.environ.get("RUNTIME_MAX_CONCURRENT_TASKS", "20")),
@@ -209,6 +223,28 @@ def _materialize_workdir_and_skill_gate(*, ws: str, repo_key: str, agent_type: s
                 })
         except Exception:
             pass
+        # Issue #6209 W3：任务书仓内基线比对结论（对齐/分叉/不可用）落 agent_logs，
+        # 消费 evt["_skill_version_fork"]（分叉结构化明细）——不再是无读侧的死键。
+        try:
+            _tb_fork = evt.get("_skill_version_fork") or {}
+            _tb_meta = _sk_mat.get("taskbook") or {}
+            if _tb_fork.get("fork"):
+                agent_logs.append({
+                    "time": datetime.utcnow().isoformat(),
+                    "type": "skill_version_fork",
+                    "msg": str(_tb_fork.get("summary") or ""),
+                })
+            elif _tb_meta:
+                # 对齐/不可用同样带两处版本与来源，保证 AC3 追溯完整（不再仅 reason/kind）。
+                from src.domains.runtime.engine.dispatch_decision import (
+                    format_skill_version_fork_detail)
+                agent_logs.append({
+                    "time": datetime.utcnow().isoformat(),
+                    "type": "skill_version_check",
+                    "msg": format_skill_version_fork_detail(_tb_meta),
+                })
+        except Exception:
+            pass
     # Issue #887：direct 端执行前一致性硬校验——绑定 skill 未物化而工位本地缓存
     # 存在其它技能时拒绝执行（fail-fast，显式报错，不静默跑错流程）。
     # 契约键缺失（物化异常降级）→ 显式告警后放行，不静默当作通过。
@@ -338,13 +374,17 @@ def _apply_account_security_blocked(result_text, errors, stderr, seq):
         conclusion = ""
     return reason, block_result_text(reason, seq, conclusion or result_text or "")
 def _resolve_failure_retry_info(task_id: str, result_text: str, exit_code,
-                                errors):
+                                errors, seq: int = 0, model: str = "",
+                                elapsed_ms=None):
     """解析失败分类（error_class）并按需生成分类失败摘要。
 
     Issue #5068：error_class 透传与摘要生成解耦——即使 result_text 已非空
     （例如执行流自带错误文案），仍需把 transient_retry 记录里的 error_class
     交给 failure_info，避免 direct 路径落成 retryable=false/需人工介入而
     worker 路径判定为可重试。摘要生成仍只在 result_text 为空时进行。
+
+    Issue #6009：摘要生成时附带公共池模型失败分类（额度/上游超时/流式网络
+    中断）与失败日志，使 direct 路径与 worker/fail_task 的用户提示同口径。
     """
     _retry_info = {}
     if not task_id:
@@ -356,10 +396,28 @@ def _resolve_failure_retry_info(task_id: str, result_text: str, exit_code,
         _retry_info = resolve_failure_retry_record(
             _task_errors_json(task_id))
         if _retry_info and not (result_text or "").strip():
+            _mf = {}
+            try:
+                from src.domains.runtime.engine.model_failure import (
+                    classify_model_failure, log_failure)
+                _mf = classify_model_failure(
+                    (_retry_info.get("reason") or "") + " " + " ".join(
+                        str(e) for e in (errors or [])), exit_code)
+                log_failure(
+                    _mf, session_id=str(task_id), model=model,
+                    elapsed_ms=elapsed_ms,
+                    attempts=_retry_info.get("attempts") or 0,
+                    source="direct_executor")
+            except Exception as _mfe:
+                log.warning(f"Exec agent: model failure classify failed for seq={seq}: {_mfe}")
+            _retry_info["category"] = _mf.get("category") or ""
             result_text = format_stream_failure_result(
                 _retry_info["error_class"], _retry_info["attempts"],
                 _retry_info["max"], _retry_info["reason"],
-                exit_code=exit_code, errors=errors)
+                exit_code=exit_code, errors=errors,
+                category=_retry_info["category"],
+                upstream_status=_mf.get("upstream_status"),
+                elapsed_ms=elapsed_ms, model=model)
     except Exception as _e:
         log.warning(f"Exec agent: failure retry info build failed for task={task_id}: {_e}")
     return result_text, _retry_info
@@ -1475,9 +1533,12 @@ if (_delivery_ctx or _pr_num) else "",
     # vs 配置错误 + 重试次数 + 原始错误摘要）。非重试场景（无 #403 记录）零变化。
     # Issue #5068：error_class 透传与摘要生成解耦——result_text 非空时仍读取分类，
     # 保证 direct 与 worker 的 failure_info/retryable 口径一致。
+    # Issue #6009：公共池模型失败分类（额度/上游超时/流式网络中断）随摘要一并透出。
     if new_status == "failed" and task_id and not _dv_failed:
         result_text, _retry_info = _resolve_failure_retry_info(
-            task_id, result_text, exit_code, _exec_done_errors)
+            task_id, result_text, exit_code, _exec_done_errors,
+            seq=seq, model=str(inst_name or backend or ""),
+            elapsed_ms=_elapsed_ms_since(started_at))
     # Issue #494：失败收口归因双写——done 事件的 errors 必须落 agent_tasks.errors
     # （旧路径只写 status/exit_code/result_text，超时失败 errors 与 stderr 双空，
     # 用户只看到 failed/exit_code=-1 无任何原因）。同时 result_text 为空时构造

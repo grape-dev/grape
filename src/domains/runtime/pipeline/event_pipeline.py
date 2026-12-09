@@ -7585,9 +7585,17 @@ def _enqueue_pipeline_task(repo_key, seq, agent_type, backend, skill_name, evt,
     # 避免「流结束瞬间事件还没落库」造成的必然误报（课题：智能推荐任务误报未交接）。
     if is_scene_recommend:
         _mark_scene_recommend_event(seq)
-    # Issue #6104：QA 复审技能按被审对象类型分流（所有入队路径唯一生效点）。
-    skill_name, skill_id, skill_path = _apply_qa_review_skill_routing(
-        repo_key, seq, agent_type, skill_name, skill_id, skill_path, evt)
+    # Issue #6233：A2A context 点名 / 随单显式指定技能是操作者显式指令，优先于
+    # #6104 按被审对象类型自动分流（否则点名检查器技能会被自动改绑覆盖）。
+    _explicit_skill_origin = str((evt or {}).get("_skill_origin") or "").strip()
+    if not _explicit_skill_origin:
+        _evt_pl_6233 = (evt or {}).get("payload")
+        if isinstance(_evt_pl_6233, dict):
+            _explicit_skill_origin = str(_evt_pl_6233.get("skill_origin") or "").strip()
+    if _explicit_skill_origin not in ("context_named", "explicit"):
+        # Issue #6104：QA 复审技能按被审对象类型分流（所有入队路径唯一生效点）。
+        skill_name, skill_id, skill_path = _apply_qa_review_skill_routing(
+            repo_key, seq, agent_type, skill_name, skill_id, skill_path, evt)
     # Issue #657/#1758：派发前统一 scope 门禁（单一判官）。
     # 所有派发路径（issue / PR 订阅 / fallback / vod / 订阅）都经由本函数入队，
     # 在此兜底校验；arch 移植版只搬了 _evaluate_skill_scope/_fail_skill_resolve_event
@@ -7917,6 +7925,11 @@ def _enqueue_pipeline_task(repo_key, seq, agent_type, backend, skill_name, evt,
     _evt_ext = evt.get("_env_extra") or {}
     if isinstance(_evt_ext, dict):
         env_extra.update(_evt_ext)
+    # Issue #6233：目标技能来源随任务 env 下发（worker 侧技能来源标注区分
+    # context_named / explicit / bound，不误标为场景节点绑定）。
+    _skill_origin = str(evt.get("_skill_origin") or "").strip()
+    if _skill_origin and not str(env_extra.get("GRAPE_SKILL_ORIGIN") or "").strip():
+        env_extra["GRAPE_SKILL_ORIGIN"] = _skill_origin
     # Issue #4429：a2a payload 的 workspace_strict 也透传进任务 env（_env_extra 未显式
     # 携带时兜底；非法值保持默认，不静默降级）。
     try:
@@ -8458,6 +8471,9 @@ def _materialize_direct_workdir(ws: str, repo_key: str, agent_type: str, skill_n
                 if _sk:
                     _primary_meta["skill_id"] = int(_skill_id)
                     _primary_meta["scope"] = _sk.get("scope") or ""
+                    # Issue #6209：记录仓内技能归属与注册路径，供任务书仓内基线解析。
+                    _primary_meta["skill_path"] = _sk.get("skill_path") or skill_name or ""
+                    _primary_meta["owner_id"] = _sk.get("owner_id") or ""
                     _okey = _sk.get("file_path") or ""
                     if _okey:
                         # OBS 技能：zip 根 = {skill_name}/，原子解压到 ws/.skills/
@@ -8530,6 +8546,67 @@ def _materialize_direct_workdir(ws: str, repo_key: str, agent_type: str, skill_n
                 skill_type=agent_type, skill_id=lambda: _primary_meta.get("skill_id") or 0)
             # 降级标注写入 evt（_execute_agent_inner 落事件 agent_logs）
             evt["_skill_materialize"] = _mat
+            # Issue #6209：任务书引用目标仓/分支内基线版本比对（仅 repo scope，避免
+            # 官方/用户技能被误判）。解析失败/不可用 → 不阻断，仅记录来源。
+            _tb_check = {}
+            if _primary_meta.get("scope") == "repo" and skill_name:
+                try:
+                    from src.domains.runtime.engine.skill_materialize import (
+                        evaluate_taskbook_version)
+                    # Issue #6209 review：`evt["_target_repo"]` 全仓无生产写入方（仅测试
+                    # 注入），真实目标仓经 env_extra（GRAPE_TARGET_REPO*）或
+                    # resolve_dispatch_context 注入；worker 侧同源读环境变量。先取
+                    # evt._env_extra 快照，缺失再二次解析，避免跨仓场景静默回退
+                    # 宿主/属主仓致基线不可用 fail-open。
+                    _evt_ext_tb = evt.get("_env_extra") or {}
+                    if not isinstance(_evt_ext_tb, dict):
+                        _evt_ext_tb = {}
+                    _tb_repo = str(_evt_ext_tb.get("GRAPE_TARGET_REPO") or "")
+                    _tb_branch = str(_evt_ext_tb.get("GRAPE_TARGET_REPO_BRANCH") or "")
+                    if not _tb_repo or not _tb_branch:
+                        try:
+                            from src.domains.runtime.engine.target_repo_dispatch import (
+                                resolve_dispatch_context)
+                            _scene = (evt.get("_pr_sub_scene_id")
+                                      or evt.get("scene_id") or "")
+                            _tgt = (resolve_dispatch_context(
+                                repo_key, _issue, _scene).get("target") or {})
+                            if _tgt.get("repo_key"):
+                                _tb_repo = _tgt["repo_key"]
+                                _tb_branch = _tgt.get("branch") or ""
+                        except Exception as _te:
+                            log.warning(f"direct taskbook target resolve failed: {_te}")
+                    if not _tb_repo:
+                        _tb_repo = str(_primary_meta.get("owner_id") or repo_key)
+                    # 仅目标仓 == 宿主仓时才回退宿主工作分支；跨仓场景回退会误取
+                    # 宿主分支判错基线（Issue #6209 review [低]）。
+                    if not _tb_branch and _tb_repo == repo_key:
+                        try:
+                            from src.domains.runtime.engine.repogit import (
+                                _read_scene_work_branch)
+                            _tb_branch = _read_scene_work_branch(repo_key, _issue) or ""
+                        except Exception:
+                            pass
+                    _, _tb_check = evaluate_taskbook_version(
+                        skill_dir, skill_name, repo_key=_tb_repo, branch=_tb_branch,
+                        agent_type=agent_type,
+                        skill_path=_primary_meta.get("skill_path") or "")
+                    _mat["taskbook"] = _tb_check
+                    _mat["version_ok"] = not _tb_check.get("fork")
+                    from src.domains.runtime.engine.dispatch_decision import (
+                        build_skill_version_fork_detail,
+                        format_skill_version_fork_detail)
+                    _tb_line = format_skill_version_fork_detail(_tb_check)
+                    if _tb_check.get("fork"):
+                        # 分叉载荷结构化明细进 evt，供 direct_executor 落 agent_logs。
+                        evt["_skill_version_fork"] = build_skill_version_fork_detail(
+                            _tb_check)
+                        log.error("direct skill version fork: " + str(_tb_line))
+                    else:
+                        # 对齐/不可用同样留痕（结构化 + 日志），W3 不再只覆盖分叉路径。
+                        log.info("direct skill version baseline: " + str(_tb_line))
+                except Exception as _tbe:
+                    log.warning(f"direct taskbook baseline check failed: {_tbe}")
             if _mat.get("status") in ("fallback", "degraded"):
                 _id_hint = ""
                 if _mat.get("skill_id"):
@@ -8580,7 +8657,9 @@ def _materialize_direct_workdir(ws: str, repo_key: str, agent_type: str, skill_n
                            "skill_id": _mat.get("skill_id") or 0}
             evt[SKILL_CONSISTENCY_KEY] = verify_skill_execution_consistency(
                 skill_name or "", skill_dir, skill_fallback=_mat_fb,
-                extra_scan_dirs=_extra_dirs)
+                extra_scan_dirs=_extra_dirs,
+                taskbook_check=(_mat.get("taskbook") or None),
+                skill_origin=str(evt.get("_skill_origin") or ""))
         except Exception as _sc_e:
             log.warning(f"direct skill consistency verify failed: {_sc_e}")
     except Exception as e:
@@ -8604,6 +8683,9 @@ def _submit_direct_linked_prs(env_extra: dict, repo_key: str, issue_id: str,
     from src.domains.runtime.engine import repogit
     from src.kernel.config import log as _log
 
+    # Issue #6189 QA 复审：交付入口显式清理基线补推幂等缓存，避免长驻 worker
+    # 跨交付沿用旧探测状态。
+    repogit.clear_baseline_push_cache()
     _linked_wt_json = env_extra.get("GRAPE_LINKED_WORKTREES", "")
     if not _linked_wt_json:
         return
@@ -8690,7 +8772,7 @@ def _submit_direct_linked_prs(env_extra: dict, repo_key: str, issue_id: str,
                     _results.append({"repo_key": _rk, "status": "failed", "reason": "commit failed"})
                     continue
 
-            # 6. push（token 经 http.extraheader 注入）
+            # 6. push（统一受控入口：分支租约 + preflight + 基线补推，Issue #6189）
             # R20.26.3: 关联仓库独立获取 token
             from src.kernel.repo import Repo
             _linked_token = Repo(_rk).bot_token
@@ -8698,11 +8780,20 @@ def _submit_direct_linked_prs(env_extra: dict, repo_key: str, issue_id: str,
                 _log.warning(f"direct linked PR: no token for {_rk}, skip push")
                 _results.append({"repo_key": _rk, "status": "failed", "reason": "no token (expired or not configured)"})
                 continue
-            _r_push = repogit._run_git(
-                ["-C", _wt_dir, "push", "origin", f"HEAD:refs/heads/{_wt_branch}"],
-                token=_linked_token, timeout=120, repo_key=_rk)
-            if _r_push is None or _r_push.returncode != 0:
-                _err = (_r_push.stderr[:300] if _r_push else "git exec failed") if _r_push else "git exec failed"
+            from src.domains.runtime.engine import branch_guard
+            with branch_guard.branch_lease(_rk, _wt_branch) as _lease:
+                if not _lease.get("ok"):
+                    _why = _lease.get("reason") or "branch_locked"
+                    _log.warning(f"direct linked PR: branch lease rejected "
+                                 f"{_rk}:{_wt_branch}: {_why}")
+                    _results.append({"repo_key": _rk, "status": "failed",
+                                     "reason": f"branch lease: {_why}"})
+                    continue
+                _r_push = branch_guard.guarded_push(
+                    _rk, _wt_branch, _wt_dir, token=_linked_token,
+                    requested_branch=_base_branch)
+            if not _r_push.get("ok"):
+                _err = _r_push.get("message") or "git push failed"
                 _log.warning(f"direct linked PR: push failed {_rk}: {_err}")
                 _entry = {"repo_key": _rk, "status": "failed", "reason": f"push: {_err[:100]}"}
                 # Issue #6045：写路径 push 失败若为仓库归档，归一为结构化证据并观测，

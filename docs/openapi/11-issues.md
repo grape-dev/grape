@@ -325,8 +325,8 @@ Issue 对象字段：
 | 项 | 值 |
 |----|-----|
 | scope（x-token-scope） | **dual**（三通道） |
-| Path | `{issue_id}` int |
-| 出参 | `{"id", "status", "repo_key", "issue_number", "title", "completed_reason", "completed_at"}` |
+| Path | `{issue_id}` string（数字内部 id 或 `#pr_<pr_num>_<scene_id>` 伪 id） |
+| 出参 | `{"id", "status", "repo_key", "issue_number", "title", "completed_reason", "completed_at", "review_point", "review_status"}` |
 | 返回 | 200；404 需求不存在；401 |
 
 > 供轮询至终态（completed/cancelled）：调用 `grape issues status --issue_id {issue_id}`（GET 无 body 分支）或 `grape issues detail` 查看。
@@ -462,21 +462,28 @@ Issue 对象字段：
 > **任意 devops agent**（vod/issue/coding/qa/sre）可在**任意阶段**显式将 issue 置为待审核，不改 stage。
 > CLI：`grape issues pending-review --issue_id {issue_id} --json '{"review_points":"...","references":"..."}' --json-out`（operation_id=`issues_pending-review`）。
 
-> **`--issue_id` 只能传纯数字内部 id（Issue #2695，#2695 移植）**：取值来自 `grape issues detail --json-out` 返回体的
-> `issue_id` 字段（首选服务端注入的 `$GRAPE_ISSUE_ID`，同源）——它是平台内部需求卡片 id，
-> **不是 GitCode issue number**（`number`）也不是 GitCode 侧 `id`。传空/非数字时服务端在路由入口前置返回
+> **`--issue_id` 接受纯数字内部 id，或 PR 订阅伪 id（Issue #5246，PR-only 场景）**：数字 id 取值来自
+> `grape issues detail --json-out` 返回体的 `issue_id` 字段（首选服务端注入的 `$GRAPE_ISSUE_ID`，同源）——
+> 它是平台内部需求卡片 id，**不是 GitCode issue number**（`number`）也不是 GitCode 侧 `id`。
+> PR-only 任务（PR 无关联 Issue）的 `GRAPE_ISSUE_ID` 形如 `#pr_<pr_num>_<scene_id>`：服务端按会话 token
+> 绑定仓库校验该 PR 订阅事件存在后，建/复用最小审核点载体卡片并置位，detail/status/pipeline 均按同一
+> `issue.status` 读回。传空/畸形 id（空段、`abc`、畸形 `#pr_`）时服务端在路由入口前置返回
 > **400 `{"detail":{"code":400,"message":"invalid issue_id"}}`**（平台统一信封，见本文件「错误返回」与 `README.md`
 > 「错误响应统一格式」）；空 id 拼出的 `/api/issues//pending-review` 同口径，不再落 method-mismatch 兜底 405
 > （历史症状：`HTTP 405: request failed` 且无 detail，调用方无法自诊断）。
 > **仅 POST**：上面的收敛只作用于本端点（`POST`）；`GET/PUT/DELETE` 对空路径段的行为保持不变，
 > 不会返回 `invalid issue_id`。
-> 新版 grape CLI 对非数字 `--issue_id` 已在本地拦截（grape-cli #1634，随 grape-cli 发版生效）；
+> 新版 grape CLI 对非数字且非合法伪 id 的 `--issue_id` 已在本地拦截（grape-cli #1634，随 grape-cli 发版生效）；
 > worker 启动会核对 CLI 版本，版本线陈旧时提示升级（不阻断启动）。
+> **无法唯一映射时的替代入口（Issue #6197）**：伪 id 对应的 PR 在本仓库无订阅事件时，服务端返回
+> 404 结构化错误 `{"detail":{"code":404,"reason":"pr_subscription_not_found","message":"...","hint":"..."}}`，
+> `hint` 明确指出改用 PR 评论承载审核结论（`grape git-repo pulls comments create --number <pr_num>`）。
+> 调用方按 `hint` 处置，不要把该 404 当作「无说明报错」重试。
 
 | 项 | 值 |
 |----|-----|
 | scope（x-token-scope） | **session_only**（仅 `tk_`；`grape_`/JWT → 403） |
-| Path | `{issue_id}` int |
+| Path | `{issue_id}` string（数字内部 id 或 `#pr_<pr_num>_<scene_id>` 伪 id） |
 | Body | `{"review_points": "...", "references": "...(可选，如 PR#/设计文档)"}` |
 | 出参 | `{"ok": true, "issue_id": 217, "status": "pending_review", "changed": true, "idempotent": false}` |
 | 返回 | 200（重复调用幂等，见下）；400 review_points 缺失；403 非会话 / 仓库作用域不匹配 / 非 devops agent；404 |
@@ -906,8 +913,8 @@ Issue 对象字段：
 | 项 | 值 |
 |----|-----|
 | scope（x-token-scope） | **dual**（三通道） |
-| Path | `{issue_id}` int |
-| 出参 | `{"id", "status", "repo_key", "issue_number", "title", "completed_reason", "completed_at"}` |
+| Path | `{issue_id}` string（数字内部 id 或 `#pr_<pr_num>_<scene_id>` 伪 id） |
+| 出参 | `{"id", "status", "repo_key", "issue_number", "title", "completed_reason", "completed_at", "review_point", "review_status"}` |
 | 返回 | 200；404 需求不存在；401 |
 
 > 供轮询至终态（completed/cancelled）：调用 `grape issues status --issue_id {issue_id}`（GET 无 body 分支）或 `grape issues detail` 查看。
@@ -1061,21 +1068,28 @@ Issue 对象字段：
 > **任意 devops agent**（vod/issue/coding/qa/sre）可在**任意阶段**显式将 issue 置为待审核，不改 stage。
 > CLI：`grape issues pending-review --issue_id {issue_id} --json '{"review_points":"...","references":"..."}' --json-out`（operation_id=`issues_pending-review`）。
 
-> **`--issue_id` 只能传纯数字内部 id（Issue #2695，#2695 移植）**：取值来自 `grape issues detail --json-out` 返回体的
-> `issue_id` 字段（首选服务端注入的 `$GRAPE_ISSUE_ID`，同源）——它是平台内部需求卡片 id，
-> **不是 GitCode issue number**（`number`）也不是 GitCode 侧 `id`。传空/非数字时服务端在路由入口前置返回
+> **`--issue_id` 接受纯数字内部 id，或 PR 订阅伪 id（Issue #5246，PR-only 场景）**：数字 id 取值来自
+> `grape issues detail --json-out` 返回体的 `issue_id` 字段（首选服务端注入的 `$GRAPE_ISSUE_ID`，同源）——
+> 它是平台内部需求卡片 id，**不是 GitCode issue number**（`number`）也不是 GitCode 侧 `id`。
+> PR-only 任务（PR 无关联 Issue）的 `GRAPE_ISSUE_ID` 形如 `#pr_<pr_num>_<scene_id>`：服务端按会话 token
+> 绑定仓库校验该 PR 订阅事件存在后，建/复用最小审核点载体卡片并置位，detail/status/pipeline 均按同一
+> `issue.status` 读回。传空/畸形 id（空段、`abc`、畸形 `#pr_`）时服务端在路由入口前置返回
 > **400 `{"detail":{"code":400,"message":"invalid issue_id"}}`**（平台统一信封，见本文件「错误返回」与 `README.md`
 > 「错误响应统一格式」）；空 id 拼出的 `/api/issues//pending-review` 同口径，不再落 method-mismatch 兜底 405
 > （历史症状：`HTTP 405: request failed` 且无 detail，调用方无法自诊断）。
 > **仅 POST**：上面的收敛只作用于本端点（`POST`）；`GET/PUT/DELETE` 对空路径段的行为保持不变，
 > 不会返回 `invalid issue_id`。
-> 新版 grape CLI 对非数字 `--issue_id` 已在本地拦截（grape-cli #1634，随 grape-cli 发版生效）；
+> 新版 grape CLI 对非数字且非合法伪 id 的 `--issue_id` 已在本地拦截（grape-cli #1634，随 grape-cli 发版生效）；
 > worker 启动会核对 CLI 版本，版本线陈旧时提示升级（不阻断启动）。
+> **无法唯一映射时的替代入口（Issue #6197）**：伪 id 对应的 PR 在本仓库无订阅事件时，服务端返回
+> 404 结构化错误 `{"detail":{"code":404,"reason":"pr_subscription_not_found","message":"...","hint":"..."}}`，
+> `hint` 明确指出改用 PR 评论承载审核结论（`grape git-repo pulls comments create --number <pr_num>`）。
+> 调用方按 `hint` 处置，不要把该 404 当作「无说明报错」重试。
 
 | 项 | 值 |
 |----|-----|
 | scope（x-token-scope） | **session_only**（仅 `tk_`；`grape_`/JWT → 403） |
-| Path | `{issue_id}` int |
+| Path | `{issue_id}` string（数字内部 id 或 `#pr_<pr_num>_<scene_id>` 伪 id） |
 | Body | `{"review_points": "...", "references": "...(可选，如 PR#/设计文档)"}` |
 | 出参 | `{"ok": true, "issue_id": 217, "status": "pending_review", "changed": true, "idempotent": false}` |
 | 返回 | 200（重复调用幂等，见下）；400 review_points 缺失；403 非会话 / 仓库作用域不匹配 / 非 devops agent；404 |

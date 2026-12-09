@@ -1309,7 +1309,8 @@ def stream_chat_agent(prompt: str, cwd: str, session_id: str = "",
                       agent_label: str = "",
                       backend_name: str = "",
                       repo_key: str = "",
-                      max_exec_seconds: int = 600) -> Generator:
+                      max_exec_seconds: int = 600,
+                      model_retry_max: int = 0) -> Generator:
     """chat 语义专用执行器：以用户身份运行（P2：不注入平台 token，VCS 走 grape CLI + 会话 token）。
 
     与 stream_devops_agent 隔离：本函数签名不含 bot_token，从调用方层面杜绝
@@ -1322,6 +1323,7 @@ def stream_chat_agent(prompt: str, cwd: str, session_id: str = "",
         agent_name=agent_name, agent_label=agent_label,
         repo_key=repo_key,
         max_exec_seconds=max_exec_seconds,
+        model_retry_max=model_retry_max,
     )
 
 
@@ -1358,7 +1360,8 @@ def stream_agent(prompt: str, cwd: str, session_id: str = "",
                  agent_name: str = "",
                  agent_label: str = "",
                  repo_key: str = "",
-                 max_exec_seconds: int = 600) -> Generator:
+                 max_exec_seconds: int = 600,
+                 model_retry_max: int = 0) -> Generator:
     """流式执行 Agent（public wrapper）。
 
     dsh 在通用 CLI 分支创建的 token 文件必须在整个生成器生命周期结束后清理，
@@ -1379,6 +1382,7 @@ def stream_agent(prompt: str, cwd: str, session_id: str = "",
             env_extra=env_extra, bot_token=bot_token, user_token=user_token,
             agent_name=agent_name, agent_label=agent_label,
             repo_key=repo_key, max_exec_seconds=max_exec_seconds,
+            model_retry_max=model_retry_max,
             _auth_state=_auth_state,
         )
     finally:
@@ -1397,6 +1401,7 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
                        agent_label: str = "",
                        repo_key: str = "",
                        max_exec_seconds: int = 600,
+                       model_retry_max: int = 0,
                        _auth_state: dict | None = None) -> Generator:
     """流式执行 Agent，yield 事件。agent_label 用于日志区分（如 [Agent:issue|repo:owner/repo]）。
 
@@ -2096,6 +2101,59 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
                 done.setdefault("errors", [])
                 done["errors"] = list(done["errors"]) + [
                     f"recovered after auto-retry (first run: {n})" for n in _abrupt_notes]
+
+    # ── Issue #6009：公共池模型瞬时失败（上游超时 / 流式网络中断）有限退避重试 ──
+    # 仅 chat 调用显式开启（model_retry_max>0）；同一 session 重跑以保留会话上下文，
+    # 用户侧不感知中断。额度类不重试（classify 已判非 retryable），有部分文本产出时
+    # 不盲目重跑（避免重复输出），交给会话续跑。
+    if (model_retry_max > 0 and not session_missing and not _abrupt_exit
+            and done.get("exit_code", 0) != 0
+            and not (done.get("text") or "").strip()):
+        try:
+            from src.domains.runtime.engine.model_failure import (
+                RETRYABLE_CATEGORIES, classify_model_failure, log_failure)
+            _mf_retry = classify_model_failure(
+                _errors + " " + (done.get("stderr") or ""),
+                done.get("exit_code"))
+        except Exception as _mfce:
+            _mf_retry = {"category": "unknown", "retryable": False}
+            log.warning(f"{label}model failure classify failed: {_mfce}")
+        if _mf_retry.get("category") in RETRYABLE_CATEGORIES:
+            for _ra in range(1, int(model_retry_max) + 1):
+                _delay = min(2 ** (_ra - 1), 8)
+                log.warning(
+                    f"{label}{backend.name} transient model failure "
+                    f"(category={_mf_retry.get('category')}), retrying "
+                    f"{_ra}/{model_retry_max} in {_delay}s (session preserved)")
+                try:
+                    log_failure(_mf_retry, session_id=session_id or "",
+                                model=backend.name, attempts=_ra,
+                                source="executor_retry")
+                except Exception:
+                    pass
+                time.sleep(_delay)
+                run_gen_tr = _run_once(session_id)
+                done_tr = None
+                for evt_type, data in run_gen_tr:
+                    if evt_type == "done":
+                        done_tr = data
+                    else:
+                        yield (evt_type, data)
+                if done_tr is None:
+                    break
+                done = done_tr
+                if (done.get("text") or "").strip() or done.get("exit_code", 0) == 0:
+                    done["errors"] = list(done.get("errors") or []) + [
+                        f"recovered after transient model retry {_ra}/{model_retry_max}"]
+                    break
+                try:
+                    _mf_retry = classify_model_failure(
+                        " ".join(done.get("errors") or []) + " " + (done.get("stderr") or ""),
+                        done.get("exit_code"))
+                except Exception:
+                    break
+                if _mf_retry.get("category") not in RETRYABLE_CATEGORIES:
+                    break
 
     # ── 假完成识别（issue-P5：引擎 exit 0 但零产出）──
     # 场景：模型流挂死后引擎静默收场（codearts #9635）或空 end_turn（opencode #9662）。

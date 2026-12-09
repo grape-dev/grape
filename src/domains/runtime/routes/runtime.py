@@ -2086,6 +2086,31 @@ def _attach_skill_obs(task: dict) -> None:
         log.warning(f"attach skill_obs failed: {e}")
 
 
+def _attach_skill_scope_meta(task: dict) -> None:
+    """Issue #6209：把仓内技能 scope/归属/注册路径随 claim 载荷下发。
+
+    worker 侧 ``get_skill_by_id`` 依赖服务端 mgmt DB，远程 worker 空库解析失败 →
+    任务书仓内基线比对因 scope 未知而不启用（fail-open）。服务端在 claim 时已持库，
+    解析后写入 task 载荷，worker 以载荷兜底，确保该比对不被静默跳过。
+    """
+    try:
+        if not (task.get("skill") or "").strip():
+            return
+        _sid = int(task.get("skill_id") or 0)
+        if not _sid:
+            return
+        from src.domains.mgmt.public import get_skill_by_id
+        _sk = get_skill_by_id(_sid) or {}
+        if _sk.get("scope"):
+            task["skill_scope"] = _sk.get("scope") or ""
+        if _sk.get("owner_id"):
+            task["skill_owner"] = _sk.get("owner_id") or ""
+        if _sk.get("skill_path"):
+            task["skill_path"] = _sk.get("skill_path") or ""
+    except Exception as e:
+        log.warning(f"attach skill scope meta failed: {e}")
+
+
 def _request_base_url(request) -> str:
     """按 worker 实际访问到的地址派生回连基址（不写死任何 IP）。
 
@@ -2149,6 +2174,7 @@ def runtime_claim(runtime_id: int, request: Request, body: RuntimeClaimBody | No
             if _prev and _prev != _base:
                 log.info(f"claim: server_url 按 worker 实际访问地址回填 {_prev} -> {_base}")
             task["server_url"] = _base
+        _attach_skill_scope_meta(task)
         if body and body.prefer_fallback:
             task["mode"] = "server-fetch"
         else:
@@ -2688,6 +2714,7 @@ def _claim_by_tag_impl(runtime_id: int, tag: str,
         except Exception:
             pass
     if task:
+        _attach_skill_scope_meta(task)
         if body and body.prefer_fallback:
             task["mode"] = "server-fetch"
         else:
@@ -2728,6 +2755,7 @@ def runtime_claim_bound(runtime_id: int, body: RuntimeClaimBody,
     if not task:
         scan_request = _pending_scan_request(runtime_id, credential_id)
     else:
+        _attach_skill_scope_meta(task)
         if body.prefer_fallback:
             task["mode"] = "server-fetch"
         else:
@@ -2755,6 +2783,7 @@ def runtime_claim_by_tag_bound(runtime_id: int, tag: str,
     if not task:
         scan_request = _pending_scan_request(runtime_id, credential_id)
     else:
+        _attach_skill_scope_meta(task)
         if body.prefer_fallback:
             task["mode"] = "server-fetch"
         else:

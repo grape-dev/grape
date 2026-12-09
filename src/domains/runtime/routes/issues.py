@@ -737,6 +737,65 @@ def _issue_native_state(repo_key, number) -> str:
         return ""
 
 
+# Issue #6238：平台原生 state 的开放态别名（GitCode/GitHub 上游用 opened）。
+_ISSUE_VCS_OPEN_ALIASES = frozenset({"opened", "reopen", "reopened"})
+_ISSUE_VCS_STATE_OPEN = "open"
+
+
+def _normalize_issue_vcs_state(state) -> str:
+    """平台原生 state 归一为展示态：``opened`` → ``open``，其余小写原样。
+
+    读取失败/空值 → ``""``（前端降级为未知态，不阻断页面）。
+    """
+    _s = str(state or "").strip().lower()
+    if not _s:
+        return ""
+    if _s in _ISSUE_VCS_OPEN_ALIASES:
+        return _ISSUE_VCS_STATE_OPEN
+    return _s
+
+
+def _issue_vcs_states_map(repo_keys) -> dict[str, str]:
+    """批量取仓库 Issue 原生状态（number str → 归一态），失败降级空表。
+
+    列表路径复用 ``issue_vcs_index.vcs_issue_states`` 的 TTL 缓存（一仓一次拉取），
+    避免逐卡远端请求造成 N+1；索引不可用时返回空表，卡片状态留空由前端显示未知态。
+    """
+    out: dict[str, str] = {}
+    _seen: set[str] = set()
+    for rk in repo_keys or []:
+        if not rk or rk in _seen:
+            continue
+        _seen.add(rk)
+        try:
+            from src.api.issue_vcs_index import vcs_issue_states
+            states = vcs_issue_states(rk)
+        except Exception as _e:  # noqa: BLE001 - 状态索引失败不阻断列表
+            log.debug(f"issue vcs states read failed {rk}: {_e}")
+            continue
+        for _num, _st in (states or {}).items():
+            _key = str(_num)
+            _val = _normalize_issue_vcs_state(_st)
+            if _val and _key not in out:
+                out[_key] = _val
+    return out
+
+
+def _attach_issue_vcs_states(items, repo_keys=None) -> None:
+    """给 Issue 卡片补 ``issue_vcs_state``（number 命中批量缓存；未命中留空）。"""
+    _items = items or []
+    _rks = list(repo_keys or [])
+    for _it in _items:
+        _rk = _it.get("repo_key") if isinstance(_it, dict) else ""
+        if _rk and _rk not in _rks:
+            _rks.append(_rk)
+    _smap = _issue_vcs_states_map(_rks)
+    for _it in _items:
+        if not isinstance(_it, dict):
+            continue
+        _it["issue_vcs_state"] = _smap.get(str(_it.get("issue_number") or ""), "")
+
+
 def _issue_internal_id_by_number(repo_keys: list[str], number) -> int | None:
     """Issue #4024：按 issue number 在跨平台候选键内解析规范内部主键（issue.id）。
 
@@ -987,6 +1046,9 @@ def _assemble_issue(repo_keys: list[str], number: str, stage_map: dict, status_m
         # Issue #4022：显式 `status` 别名 = `task_status`，与 issues list / status get 同口径，
         # 调用方无需在两个字段名间做映射（新增字段，旧字段语义不变）。
         "status": _task_status,
+        # Issue #6238：平台原生 Issue 状态（open/closed…），详情路径以 VCS 实时读取覆盖；
+        # 列表路径由 `_attach_issue_vcs_states` 批量填充。读取失败/未知 = ""（前端降级未知态）。
+        "issue_vcs_state": "",
         "owner_agent": stage.get("owner_agent") or "vod",
         "scene_id": stage.get("scene_id", ""),
         "assignee": stage.get("assignee", ""),
@@ -3083,9 +3145,25 @@ def _set_pr_pseudo_pending_review(pr_info: dict, body: TaskPendingReviewBody, us
     if not _repo:
         raise HTTPException(status_code=403, detail={
             "code": 403, "message": "会话 token 缺少仓库作用域"})
+    # Issue #6197：伪 id 分支与数字链路同口径鉴权（`_session_devops_issue`）——
+    # 非 devops agent / 缺 review 动作 scope 不得借伪 id 绕过数字链路的 403。
+    _agent = str(user.get("agent_type") or "").strip().lower()
+    if _agent not in _DEV_OPS_AGENTS:
+        raise HTTPException(status_code=403, detail={
+            "code": 403, "message": f"agent_type={_agent} 不在本接口范围（devops agent）"})
+    if not has_scope(user, REVIEW_ACTION):
+        raise HTTPException(status_code=403, detail={
+            "code": 403, "error_code": "review_scope_denied",
+            "message": "会话 token 缺少 review:decide 动作 scope"})
     if not _pr_subscription_event_exists(_repo, pr_info["pr_number"]):
+        # Issue #6197 Spec 方案 2：无法唯一映射 → 结构化错误必须带替代入口，
+        # 不再是调用方无从处置的无说明 404。
         raise HTTPException(status_code=404, detail={
-            "code": 404, "message": f"PR 订阅任务不存在（{pr_info['ref']}）"})
+            "code": 404, "reason": "pr_subscription_not_found",
+            "message": f"PR 订阅任务不存在（{pr_info['ref']}），无法映射到审核点载体",
+            "hint": "核对 PR 号与订阅场景；若该 PR 确无订阅任务，改用 PR 评论承载审核结论："
+                    "grape git-repo pulls comments create --number <pr_num> "
+                    "--json '{\"body\":\"...\"}'"})
     _card = ensure_pr_subscription_card(
         _repo, pr_info["issue_number"], scene_id=pr_info["scene_id"],
         title=_pr_subscription_title(_repo, pr_info["pr_number"]))
@@ -3797,6 +3875,8 @@ def my_issues(status: str = Query("", pattern="^(active|processing|awaiting_inpu
         _total = _count_issues(where, params, label="issues mine")
         issues_out = _query_tasks(where, params, _order_by, include_user_id=False,
                                   limit=per_page, offset=(page - 1) * per_page)
+        # Issue #6238：我的需求卡片同样透出平台原生 Issue 状态（批量缓存，避免 N+1）。
+        _attach_issue_vcs_states(issues_out)
         if _total is None:
             # COUNT 失败降级（与 issues_list 的 total=null 口径一致，Issue #2546/#2661）：
             # 不回误导性的 0，has_more 按「本页是否满页」推断（最多多探一次空页）。
@@ -3808,6 +3888,7 @@ def my_issues(status: str = Query("", pattern="^(active|processing|awaiting_inpu
                 "page": page, "per_page": per_page, "total": _total,
                 "has_more": (page - 1) * per_page + len(issues_out) < _total}
     issues_out = _query_tasks(where, params, _order_by, include_user_id=False)
+    _attach_issue_vcs_states(issues_out)
     return {"issues": issues_out, "sort_order": sort_order, "mode": mode}
 
 _STATUS_PRIORITY = {"active": 0, "processing": 1, "awaiting_input": 2, "pending_review": 3, "failed": 4}
@@ -4233,6 +4314,8 @@ def list_repo_issues(owner: str, repo: str,
     stage_map = _issue_stage_map(repo_keys, numbers=_numbers or None)
     # Issue #926 + #648：仓库级批量附件映射（避免逐卡 OBS list）
     _attach_map = _issue_attachments_batch(repo_keys)
+    # Issue #6238：卡片补平台原生 Issue 状态（复用 VCS 状态索引 TTL 缓存，避免 N+1）。
+    _attach_issue_vcs_states(issues)
     for it in issues:
         _num = it.get("issue_number")
         it["number"] = _num or it.get("number")
@@ -4524,6 +4607,8 @@ def get_issue_detail(owner: str, repo: str, number: str,
             "vcs_exists": True,
             "vcs_checked_at": "",
             "state": str(_vi.get("state") or "").strip(),
+            # Issue #6238：原生状态展示字段（归一 open/closed；空值前端降级未知态）。
+            "issue_vcs_state": _normalize_issue_vcs_state(_vi.get("state")),
             # QA round-13 B1：兜底出口同样带 labels（docs 11-issues.md:178-181 承诺
             # 顶层 state/labels 与 git-repo issues get 同源同口径；缺键即违约）。
             "labels": _state_labels_from_issue(_vi)[1] if _vi else [],
@@ -4615,6 +4700,8 @@ def get_issue_detail(owner: str, repo: str, number: str,
     # VCS 通道不可用时降级空值（state=""/labels=[]），键恒存在。
     # Issue #5361：提前取值，把 Issue 原生终态（closed/cancelled）喂给停滞/诊断判定。
     _state, _labels = _issue_state_labels(owner, repo, num, user)
+    # Issue #6238：详情出口透出归一后的平台原生状态（open/closed；读失败留空）。
+    base["issue_vcs_state"] = _normalize_issue_vcs_state(_state)
     enrich_pipeline_business_status(
         pipeline, _biz_stage, _biz_status,
         load_segment_task_refs(repo_keys, _pipeline_segment_seqs(pipeline)),

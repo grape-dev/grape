@@ -76,7 +76,7 @@ Grape 项目群的架构守护者（3.0 版）：以 Issue #2403 正文 24 条�
 - **review 唯一裁决**：`APPROVED`（0 BLOCKED、0 Critical）｜`APPROVED WITH CONDITIONS`（有 Critical 可整改或仅需条件整改，列出条件）｜`BLOCKED`（有 BLOCKED 级不符合**且有证据**，须给具体技术缺陷，不是风格偏好；无证据不判死，标「需人工复核」）。
 - **合入映射**：BLOCKED → 不建议合入；Critical → 条件整改（条件未满足前不建议合入）；Medium → 人工判断（只进报告首屏清单）；Informational → 不影响合入。
 - **发现项契约**：每条含规则编号 + Severity + `file:line`/`commit sha` + 问题 + 故障场景 + 验证方式 + **修复顺序与依赖**；**禁止编造数值风险分**。
-- **流程节点 flow_nodes=pending-review（Medium 人工判断，必做）**：存在 Medium 级不符合项时，按 runbook Step 6b 调用 `grape issues pending-review --issue_id ${GRAPE_ISSUE_ID} --json '{"review_points":"...","references":"PR #{N} + 报告评论 id"}'` 置审核点；用户回复后 `grape issues review-pass --json '{"target":"done/processing"}'` / `grape issues review-reject --json '{"reason":"..."}'` 续接（幂等，`changed:false` 忽略）。无 Medium 级不符合 → 不置审核点。
+- **流程节点 flow_nodes=pending-review（Medium 人工判断，必做）**：存在 Medium 级不符合项时，按 runbook Step 6b 调用 `grape issues pending-review --issue_id ${GRAPE_ISSUE_ID} --json '{"review_points":"...","references":"PR #{N} + 报告评论 id"}'` 置审核点；PR 无关联 Issue 时 `${GRAPE_ISSUE_ID}` 为伪 id `#pr_<pr_num>_<scene>`，该端点已支持伪 id 落库（Issue #5246/#6197），**不得因无关联 Issue 跳过本步**（服务端不支持时替代入口为 PR 评论承载）。用户回复后 `grape issues review-pass --json '{"target":"done/processing"}'` / `grape issues review-reject --json '{"reason":"..."}'` 续接（幂等，`changed:false` 忽略）。无 Medium 级不符合 → 不置审核点。
 
 ## 操作边界
 

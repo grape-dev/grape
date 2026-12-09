@@ -1,4 +1,11 @@
 {
+  "model_error": {
+    "quota": "The public-pool free model quota is exhausted. Configure your own API-Key in Custom Models to switch to your own model, or retry after the quota resets (midnight daily).",
+    "timeout": "The upstream model timed out after limited automatic retries. Please retry later or simplify your request. The conversation context is preserved, so you can continue in the same chat.",
+    "network": "The model stream connection was interrupted (network error) after limited automatic retries. Please check your network and retry. The conversation context is preserved, so you can continue in the same chat.",
+    "upstream_status": "upstream status code {{code}}",
+    "elapsed": "elapsed {{sec}}s"
+  },
   "no_reply": "⚠️ No reply received. The connection may have been interrupted. Please try again.",
   "header": {
     "title": "Chat Agent · Personal Assistant",

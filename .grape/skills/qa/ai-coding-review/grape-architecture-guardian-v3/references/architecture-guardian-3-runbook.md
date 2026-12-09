@@ -51,7 +51,7 @@ grape git-repo contents --owner "$REPO_OWNER" --repo "$REPO_NAME" --path "{path}
 ```
 
 - 记录：PR 编号、`head sha` 前 8 位、base 分支、变更量（文件数/±行数）、变更文件清单（按目录聚合，用于 B3/B4/A8 判定）。
-- **PR 无关联 Issue 场景**（`$ISSUE_NUMBER` 未注入/非数字）：跳过 Issue 相关命令，结论走 PR 评论；**不发起 A2A**（issue_number 必须为数字）。
+- **PR 无关联 Issue 场景**（`$ISSUE_NUMBER` 未注入/非数字，`$GRAPE_ISSUE_ID` 为伪 id `#pr_<pr_num>_<scene>`）：按 Issue number 的命令（`issues detail` 等）跳过；**Medium 级置审核点仍必须执行**——`issues pending-review --issue_id "$GRAPE_ISSUE_ID"` 已支持伪 id（服务端按会话仓库校验订阅事件后建/复用审核点载体卡片落库，Issue #5246/#6197），不得降级为仅发 PR 评论；**不发起 A2A**（`issue_number` 必须为数字）。服务端不支持伪 id（旧版本 400/404）时的替代入口见 Step 6b。
 - 变更文件覆盖度：`pulls files` 默认 `per_page=100`，超大 PR 用 `--page`/`--per_page` 拉全；仍不全则 `git-repo tree --depth single` 按目录**逐层**拉取，或只读 `grape git ls-tree -r` 兜底。⚠️ GitCode 不支持 `--depth recursive`（返回 HTTP 400「暂不支持递归树」），**不要**用它兜底。
 
 ### Step 3 · 跑 3 只读脚本取证（必做）
@@ -139,6 +139,8 @@ grape issues pending-review --issue_id "${GRAPE_ISSUE_ID}" \
 ```
 
 - 审核点置入后，报告结论标注「Medium 待人工判断」；用户回复后 `grape issues review-pass --json '{"target":"done/processing"}'` / `grape issues review-reject --json '{"reason":"..."}'` 续接（幂等，`changed:false` 忽略）。
+- **PR 订阅伪 id（PR 无关联 Issue）**：`--issue_id` 直接用服务端注入的 `$GRAPE_ISSUE_ID`（形如 `#pr_<pr_num>_<scene>`，Issue #5246/#6197 已支持伪 id 置位落库），不要用 `$ISSUE_NUMBER`（该场景为空/非数字），也不得因 PR 无关联 Issue 跳过本步。
+- 服务端返回 404 `reason=pr_subscription_not_found`（无对应订阅任务、无法唯一映射）或 400 `invalid issue_id`（旧版本不支持伪 id）→ **替代入口**：报告仍发布为 PR 评论（`pulls comments create`）承载「待人工判断」结论，并在评论中注明该限制与替代方式；不得静默跳过。
 - 无 Medium 级不符合 → 跳过本步。
 
 ### Step 7 · 收尾 / 交办（必做，任何分支执行到最后）
@@ -153,7 +155,7 @@ echo "$SCENE_NODES" | jq -r '[.nodes[]?.tag // .nodes[]?.skill] | unique | join(
 
 - `BLOCKED` / 需整改 → 命中 `coding` 节点时交办：`grape a2a handoff --json '{"agent":"coding","payload":{"repository":"'"$REPO_FULL_NAME"'","account":"'"$ACCOUNT"'","issue_number":'"$ISSUE_NUMBER"',"pr_number":'"$PR_NUMBER"',"context":"架构守护 3.0 审查结论 {裁决}，{N} 项 BLOCKED / {N} 项 Critical 需按报告整改（含 file:line 与修复顺序）"}}' --json-out`，`next_step=a2a_coding`。
 - `APPROVED` 且流程需要放行 → 命中 `sre` 节点时交办 `{"agent":"sre",...}`，`next_step=a2a_sre`。
-- 未命中目标节点 / `$ISSUE_NUMBER` 非数字 / Medium 待人工判断 → **不 A2A**，报告已发布即收尾，`next_step=reply_comment`。
+- 未命中目标节点 / `$ISSUE_NUMBER` 非数字（PR 订阅伪 id）/ Medium 待人工判断 → **不 A2A**（A2A `issue_number` 必须为数字）；Medium 审核点仍按 Step 6b 用 `$GRAPE_ISSUE_ID` 伪 id 置位，报告已发布即收尾，`next_step=reply_comment`。
 - **Medium 审核点续接**：已置 pending-review 时，本轮 `next_step=reply_comment`（**不终态化**）；用户回复后按 `grape issues review-pass --json '{"target":"done|processing"}'`（通过）或 `grape issues review-reject --json '{"reason":"..."}'`（驳回）续接并同步 `next_step`，幂等（`changed:false` 忽略）。
 - 最后 `grape tasks complete`（模板见 SKILL.md），`already:true` 忽略。
 

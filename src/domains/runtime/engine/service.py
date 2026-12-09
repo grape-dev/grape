@@ -8933,6 +8933,32 @@ def _task_errors_json(task_id):
     return []
 
 
+def _task_elapsed_ms(task) -> int | None:
+    """任务 started_at → completed_at（或当前）耗时毫秒；无法解析返回 None。"""
+    if not isinstance(task, dict):
+        return None
+    try:
+        from datetime import datetime, timezone
+
+        def _dt(v):
+            if not v:
+                return None
+            _v = datetime.fromisoformat(str(v))
+            if _v.tzinfo is None:
+                _v = _v.replace(tzinfo=timezone.utc)
+            return _v
+
+        _start = _dt(task.get("started_at") or task.get("created_at"))
+        if not _start:
+            return None
+        _end = _dt(task.get("completed_at")) or datetime.now(timezone.utc)
+        _ms = max(0, int((_end - _start).total_seconds() * 1000))
+        # 异常种子/跨代任务（started_at 为远古占位）不参与耗时展示与日志。
+        return _ms if _ms <= 24 * 3600 * 1000 else None
+    except Exception:
+        return None
+
+
 def _strip_task_diagnostics(errors_raw):
     """去掉 agent_tasks.errors 里 diagnostic=True 的条目（#2790 token 诊断等）。
 
@@ -8974,6 +9000,46 @@ def friendly_failure_hint(task: dict | None) -> tuple[str, str]:
     for _code, _msg in _R16_ERROR_MESSAGES.items():
         if _code in _haystack:
             return "登录/授权状态失效（%s）" % _msg, "请重新授权后重试"
+    # Issue #6009：公共池模型三分类（额度/上游超时/流式网络中断）优先给出专属提示；
+    # 未命中三类时继续走既有引擎/超时/兜底分类。
+    try:
+        from src.domains.runtime.engine.model_failure import (
+            CATEGORY_NETWORK, CATEGORY_QUOTA, CATEGORY_TIMEOUT,
+            classify_model_failure, format_user_message, log_failure)
+        _mf = classify_model_failure(_haystack, _exit, has_output=bool(_result.strip()))
+        if _mf.get("category") in (CATEGORY_QUOTA, CATEGORY_TIMEOUT, CATEGORY_NETWORK):
+            _attempts = 0
+            try:
+                _parsed = json.loads(_errors) if str(_errors or "").lstrip().startswith("[") else []
+                if isinstance(_parsed, list):
+                    _attempts = sum(
+                        1 for e in _parsed
+                        if isinstance(e, dict)
+                        and e.get("error_code") in ("TRANSIENT_RETRY", "TRANSIENT_RETRY_EXHAUSTED"))
+            except Exception:
+                _attempts = 0
+            _can_resume = not any(
+                _m in _haystack.lower() for _m in
+                ("session not found", "retrying without session", "session lost"))
+            _model = str(task.get("engine_name_snapshot") or task.get("runtime_name") or "")
+            _elapsed_ms = _task_elapsed_ms(task)
+            log_failure(_mf, session_id=str(task.get("agent_session_id") or task.get("id") or ""),
+                        model=_model, elapsed_ms=_elapsed_ms, attempts=_attempts,
+                        source="friendly_failure_hint")
+            _hint = format_user_message(
+                _mf, attempts=_attempts, max_retries=(3 if _attempts else 0),
+                elapsed_ms=_elapsed_ms, model=_model, can_resume=_can_resume)
+            _action = {
+                CATEGORY_QUOTA: "请在「自定义模型」配置自有 API-Key 后重试，或等待额度刷新",
+                CATEGORY_TIMEOUT: "请稍后重试，或简化问题后重发；同一会话可继续追问",
+                CATEGORY_NETWORK: "请检查网络后重试；同一会话可继续追问",
+            }[_mf["category"]]
+            if not _can_resume:
+                _hint += "原会话上下文已失效，无法从断点续跑，已尝试开启新会话。"
+                _action = "请重新发起对话；若仍失败请参考任务详情或 worker 日志排障"
+            return _hint, _action
+    except Exception as _mfe:
+        log.warning(f"friendly_failure_hint: model failure classify failed: {_mfe}")
     # 引擎崩溃 / CLI 或数据版本不兼容（本次事故类：SQLiteError / replacement_seq 等）
     _eng_cli_markers = ("engine exit_code", "SQLiteError", "no such column", "databaseMigrations",
                         "localMigrations", "migration", "cli not found", "exit_code=")
@@ -9983,10 +10049,29 @@ def fail_task(task_id, error, exit_code=-1, error_code: str = ""):
                     _task_errors_json(task_id))
                 if _retry_rec:
                     _fail_error_class = _retry_rec.get("error_class") or ""
+                    _mf = {}
+                    _elapsed_ms = _task_elapsed_ms(task)
+                    try:
+                        from src.domains.runtime.engine.model_failure import (
+                            classify_model_failure, log_failure)
+                        _mf = classify_model_failure(
+                            (_retry_rec.get("reason") or "") + " " + str(error or ""), exit_code)
+                        log_failure(
+                            _mf, session_id=str(task.get("agent_session_id") or task_id),
+                            model=str(task.get("engine_name_snapshot") or task.get("runtime_name") or ""),
+                            elapsed_ms=_elapsed_ms,
+                            attempts=_retry_rec.get("attempts") or 0,
+                            source="fail_task")
+                    except Exception as _mfe:
+                        log.warning(f"fail_task: model failure classify failed for {task_id}: {_mfe}")
                     _result_show = format_stream_failure_result(
                         _fail_error_class, _retry_rec.get("attempts") or 0,
                         _retry_rec.get("max") or 0, _retry_rec.get("reason") or "",
-                        exit_code=exit_code, errors=[str(error or "")])
+                        exit_code=exit_code, errors=[str(error or "")],
+                        category=_mf.get("category") or "",
+                        upstream_status=_mf.get("upstream_status"),
+                        elapsed_ms=_elapsed_ms,
+                        model=str(task.get("engine_name_snapshot") or task.get("runtime_name") or ""))
             except Exception as _fe:
                 log.warning(f"fail_task: failure summary build failed for {task_id}: {_fe}")
             finalize_event_archive(task["repo_key"], task["event_seq"], "failed",

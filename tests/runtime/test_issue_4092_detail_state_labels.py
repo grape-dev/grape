@@ -59,6 +59,8 @@ class TestDetailStateLabels4092:
                                   user={"id": 1, "auth_type": "jwt"})
         assert out["state"] == "opened"
         assert out["labels"] == [{"name": "bug"}, {"name": "P1"}]
+        # Issue #6238：原生状态展示字段归一为 open/closed。
+        assert out["issue_vcs_state"] == "open"
         # 既有出口字段不受影响
         assert out["stage"] == "coding" and out["number"] == 4092
 
@@ -73,6 +75,7 @@ class TestDetailStateLabels4092:
                                   user={"id": 1, "auth_type": "jwt"})
         assert out["source"] == "vcs"
         assert out["state"] == "opened"
+        assert out["issue_vcs_state"] == "open"
         assert [l["name"] for l in out["labels"]] == ["bug", "P1"]
 
     def test_upstream_unavailable_degrades_to_empty_but_keeps_keys(self, monkeypatch):
@@ -84,6 +87,7 @@ class TestDetailStateLabels4092:
                                   user={"id": 1, "auth_type": "jwt"})
         assert out["state"] == ""
         assert out["labels"] == []
+        assert out["issue_vcs_state"] == ""
 
     def test_vcs_fallback_state_none_normalizes_to_empty(self, monkeypatch):
         """VCS 兜底出口 state=None/labels=None → 归一成 ""/[]（两条出口同一实现）。"""
@@ -99,6 +103,7 @@ class TestDetailStateLabels4092:
         assert out["source"] == "vcs"
         assert out["state"] == ""
         assert out["labels"] == []
+        assert out["issue_vcs_state"] == ""
 
     def test_hash_prefix_number_is_normalized_before_lookup(self, monkeypatch):
         """`--number "#4092"`（路由声明 # 前缀容忍）→ 传给 VCS 的是归一后的 4092。

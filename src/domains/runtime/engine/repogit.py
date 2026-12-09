@@ -2249,14 +2249,28 @@ def _run_git(args: list, token: str = "", timeout: int = 900, scheme: str = "",
     try:
         return subprocess.run(cmd, env=env, capture_output=True, text=not binary,
                               timeout=timeout)
-    except subprocess.TimeoutExpired:
+    except subprocess.TimeoutExpired as e:
         # Issue #5006：超时与「进程起不来/其它异常」必须可区分。返回带 124 的
         # 合成结果而非 None，调用方据此落 GIT_FETCH_TIMEOUT，并保留可读原文。
+        # Issue #6224：保留超时前已产出的 stderr（git fetch --progress 的进度行），
+        # 供「大仓慢 vs 网络慢」按已接收字节归因。
+        def _timeout_text(v) -> str:
+            if not v:
+                return ""
+            if isinstance(v, bytes):
+                return v.decode("utf-8", errors="replace")
+            return str(v)
+
+        _partial = (_timeout_text(getattr(e, "stderr", "")) + "\n"
+                    + _timeout_text(getattr(e, "stdout", ""))).strip()
         log.warning(f"repogit git subprocess timed out after {timeout}s {args[:3]}")
+        _err_text = f"git subprocess timed out after {timeout}s"
+        if _partial:
+            _err_text += f"\n{_partial[:4000]}"
         return subprocess.CompletedProcess(
-            cmd, _GIT_TIMEOUT_RETURN_CODE, b"" if binary else "",
-            b"git subprocess timed out" if binary else
-            f"git subprocess timed out after {timeout}s")
+            cmd, _GIT_TIMEOUT_RETURN_CODE,
+            b"" if binary else "",
+            _err_text.encode("utf-8", errors="replace") if binary else _err_text)
     except Exception as e:
         log.warning(f"repogit git exec failed {args[:3]}: {e}")
         return None
@@ -2266,6 +2280,14 @@ def _run_git(args: list, token: str = "", timeout: int = 900, scheme: str = "",
 # 阈值（默认 600s），否则卡住时看门狗先把任务判死并反复重派。
 GRAPE_GIT_CLONE_TIMEOUT_ENV = "GRAPE_GIT_CLONE_TIMEOUT"
 DEFAULT_GIT_CLONE_TIMEOUT = 120.0
+# Issue #6224：基线超时的「大仓慢 vs 网络慢」区分。仓库体积/拉取进度达到阈值即
+# 归因大仓慢；阈值可经 env 覆盖，默认 256 MiB（低于该量的 120s 超时更多是网络/连通性）。
+GRAPE_GIT_LARGE_REPO_BYTES_ENV = "GRAPE_GIT_LARGE_REPO_BYTES"
+DEFAULT_GIT_LARGE_REPO_BYTES = 256 * 1024 * 1024
+GIT_FETCH_TIMEOUT_LARGE_REPO = "large_repo"
+GIT_FETCH_TIMEOUT_NETWORK = "network"
+GIT_FETCH_TIMEOUT_UNKNOWN = "unknown"
+
 #: 与看门狗阈值之间保留的安全余量（秒）：前置步骤必须**先于**看门狗超时失败。
 # B2 数值五源（MR !2672 平台复审）：余量 30s 为 policy bound，保证「前置步骤先于
 # 看门狗(默认 600s)失败」的既有不变量（见 1368 行注释）；env 可覆盖以便测量后调参。
@@ -2341,6 +2363,106 @@ def git_clone_timeout(task: dict | None = None) -> float:
     except Exception as e:  # noqa: BLE001 - 配置读取失败回落独立默认值
         log.warning(f"repogit clone timeout resolve from watchdog failed: {e}")
     return float(configured)
+
+
+def git_large_repo_threshold() -> int:
+    """大仓慢判定阈值（字节）。env `GRAPE_GIT_LARGE_REPO_BYTES` 优先，默认 256 MiB。"""
+    raw = (os.environ.get(GRAPE_GIT_LARGE_REPO_BYTES_ENV) or "").strip()
+    try:
+        v = int(float(raw))
+    except (TypeError, ValueError):
+        return DEFAULT_GIT_LARGE_REPO_BYTES
+    return v if v > 0 else DEFAULT_GIT_LARGE_REPO_BYTES
+
+
+def _dir_size_bytes(path: str) -> "int | None":
+    """目录体积（best-effort）。路径不存在返回 0；遍历失败返回 None（不判大仓）。"""
+    if not path:
+        return None
+    if not os.path.exists(path):
+        return 0
+    total = 0
+    try:
+        for root, _dirs, files in os.walk(path):
+            for name in files:
+                try:
+                    total += os.stat(os.path.join(root, name)).st_size
+                except OSError:
+                    continue
+    except OSError:
+        return None
+    return total
+
+
+def repo_base_scale(base: str) -> dict:
+    """基线仓库规模（Issue #6224）。失败只降级为 None，不阻断基线准备。"""
+    try:
+        return {"repo_bytes": _dir_size_bytes(base)}
+    except Exception as e:  # noqa: BLE001 - 规模仅用于诊断
+        log.debug(f"repogit repo_base scale failed base={base}: {e}")
+        return {"repo_bytes": None}
+
+
+#: `git fetch` 进度行（仅在 --progress/终端下输出），例如：
+#: `Receiving objects:  42% (420/1000), 512.00 MiB | 4.00 MiB/s`
+_FETCH_PROGRESS_RE = re.compile(
+    r"Receiving objects:\s+\d+%\s+\([^)]*\)\s*,\s*([\d.]+)\s*(bytes|KiB|MiB|GiB)",
+    re.IGNORECASE)
+_PROGRESS_UNIT_BYTES = {"bytes": 1, "kib": 1024, "mib": 1024 ** 2, "gib": 1024 ** 3}
+
+
+def _parse_fetch_progress_bytes(text: str) -> "int | None":
+    """从 fetch 进度文本解析已接收字节数（取最大值）。无进度行返回 None。"""
+    if not text:
+        return None
+    best = None
+    for m in _FETCH_PROGRESS_RE.finditer(text):
+        try:
+            val = float(m.group(1)) * _PROGRESS_UNIT_BYTES.get(
+                (m.group(2) or "").lower(), 1)
+        except (TypeError, ValueError):
+            continue
+        if best is None or val > best:
+            best = int(val)
+    return best
+
+
+def classify_fetch_timeout(repo_bytes: "int | None" = None,
+                           elapsed_sec: float = 0.0,
+                           stderr: str = "") -> dict:
+    """基线 fetch/clone 超时 → 「大仓慢 / 网络慢 / 未知」归因与可操作提示。
+
+    Issue #6224：错误码仍保持 `GIT_FETCH_TIMEOUT`，在事件日志上补
+    ``timeout_attribution`` / ``hint`` / ``fetch_bytes``，供用户直接处置：
+    - 拉取量（落盘体积或进度行已接收字节）≥ 阈值 → ``large_repo``（大仓慢）；
+    - 低于阈值（含 0 字节）→ ``network``（网络/连通性慢）；
+    - 体积无法探测 → ``unknown``，提示结合 stderr 排查。
+    """
+    threshold = git_large_repo_threshold()
+    progress_bytes = _parse_fetch_progress_bytes(stderr or "")
+    transferred = None
+    for _v in (repo_bytes, progress_bytes):
+        if _v is None:
+            continue
+        transferred = int(_v) if transferred is None else max(transferred, int(_v))
+    _elapsed = f"{float(elapsed_sec):.1f}s" if elapsed_sec else "超时窗口"
+    if transferred is None:
+        attribution = GIT_FETCH_TIMEOUT_UNKNOWN
+        hint = ("无法探测目标仓库体积，请结合 stderr 原始信息排查；"
+                "若为超大仓库可上调 GRAPE_GIT_CLONE_TIMEOUT 后重试")
+    elif transferred >= threshold:
+        attribution = GIT_FETCH_TIMEOUT_LARGE_REPO
+        hint = (f"目标仓库拉取量约 {transferred / (1024 ** 2):.1f} MiB，"
+                f"{_elapsed}内未完成，疑似大仓慢：可上调 GRAPE_GIT_CLONE_TIMEOUT、"
+                "或对 qa 基线采用浅克隆/缓存复用")
+    else:
+        attribution = GIT_FETCH_TIMEOUT_NETWORK
+        hint = (f"{_elapsed}内仅拉取约 {transferred / (1024 ** 2):.1f} MiB，"
+                "疑似网络/连通性慢：请检查网络、代理与远端可连通性，"
+                "必要时上调 GRAPE_GIT_CLONE_TIMEOUT 后重试")
+    return {"attribution": attribution, "hint": hint,
+            "repo_bytes": repo_bytes, "fetch_bytes": progress_bytes,
+            "threshold_bytes": threshold}
 
 
 def _is_git_timeout_result(result) -> bool:
@@ -2728,11 +2850,13 @@ def ensure_repo_base(repo_key: str, token: str = "", issue_num=None,
     _scheme = _clone_auth_scheme_for(repo_key)
     _timeout = git_clone_timeout(no_progress_task or {"repo_key": repo_key})
     _t0 = time.time()
+    _start_bytes = repo_base_scale(base).get("repo_bytes")
     _repo_base_event_log(event_seq, "start", repo_key,
                          base=base, timeout=_timeout, issue=str(issue_num or ""),
-                         agent=agent_type or "")
+                         agent=agent_type or "", repo_bytes=_start_bytes)
     log.info(f"repo_base start repo_key={repo_key} issue={issue_num or '-'} "
-             f"agent={agent_type or '-'} timeout={_timeout:.0f}s")
+             f"agent={agent_type or '-'} timeout={_timeout:.0f}s "
+             f"repo_bytes={_start_bytes if _start_bytes is not None else '-'}")
     # 用户名按平台卡 clone_auth 派生；basic_password 只能由本次令牌派生（Issue #6100）。
     from src.kernel.repo_key import parse_repo_key as _parse_rk
 
@@ -2789,12 +2913,28 @@ def ensure_repo_base(repo_key: str, token: str = "", issue_num=None,
         if _clone_user and str(code).startswith("CREDENTIAL_"):
             stderr = ((stderr or "") + f"\n[repo_key={repo_key} provider={_provider} "
                       f"username_source={_clone_user_src or 'token_derived'}]")
+        # Issue #6224：失败面透出仓库规模；超时再按体积/拉取进度区分大仓慢/网络慢。
+        _scale = repo_base_scale(base)
+        _extra = {"repo_bytes": _scale.get("repo_bytes")}
+        _attr = None
+        if code == GIT_FETCH_TIMEOUT:
+            _attr = classify_fetch_timeout(
+                repo_bytes=_scale.get("repo_bytes"), elapsed_sec=elapsed,
+                stderr=stderr)
+            _extra.update({
+                "timeout_attribution": _attr.get("attribution"),
+                "fetch_bytes": _attr.get("fetch_bytes"),
+                "hint": _attr.get("hint"),
+            })
         log.warning(f"repo_base fail repo_key={repo_key} op={op} elapsed={elapsed}s "
                     f"git_exit={rc if rc is not None else '-'} error_code={code} "
+                    f"repo_bytes={_scale.get('repo_bytes') if _scale.get('repo_bytes') is not None else '-'} "
                     f"provider={_provider} username_source={_clone_user_src or '-'} "
-                    f"stderr={(stderr or '')[:400]}")
+                    f"stderr={(stderr or '')[:400]}"
+                    + (f" timeout_attribution={_attr.get('attribution')} "
+                       f"hint={_attr.get('hint')}" if _attr else ""))
         _repo_base_event_log(event_seq, "fail", repo_key, op=op, elapsed_sec=elapsed,
-                             git_exit=rc, error_code=code,
+                             git_exit=rc, error_code=code, **_extra,
                              stderr=(stderr or "")[:400])
         _record_worktree_failure(repo_key, WORKTREE_STAGE_BASE, stderr,
                                  issue_num=issue_num, agent_type=agent_type,
@@ -2835,8 +2975,9 @@ def ensure_repo_base(repo_key: str, token: str = "", issue_num=None,
         return True
 
     def _fetch_origin():
+        # Issue #6224：显式 --progress，非 TTY 下也产出已接收字节，超时归因可区分大仓/网络。
         return _run_git_retry(
-            ["-C", base, "fetch", "--prune", "origin",
+            ["-C", base, "fetch", "--progress", "--prune", "origin",
              "+refs/heads/*:refs/remotes/origin/*", "+refs/tags/*:refs/tags/*"],
             token=token, scheme=_scheme, provider=_provider, username=_clone_user,
             timeout=_timeout, abort_on_timeout=True)
@@ -2924,19 +3065,24 @@ def ensure_repo_base(repo_key: str, token: str = "", issue_num=None,
             if not _head.get("ok"):
                 log.warning(f"repogit bare HEAD unusable {repo_key}: {_head.get('detail', '')}")
             elapsed = round(time.time() - _t0, 3)
-            log.info(f"repo_base done repo_key={repo_key} elapsed={elapsed}s git_exit=0")
-            _repo_base_event_log(event_seq, "done", repo_key, elapsed_sec=elapsed, git_exit=0)
+            _done_bytes = repo_base_scale(base).get("repo_bytes")
+            log.info(f"repo_base done repo_key={repo_key} elapsed={elapsed}s git_exit=0 "
+                     f"repo_bytes={_done_bytes if _done_bytes is not None else '-'}")
+            _repo_base_event_log(event_seq, "done", repo_key, elapsed_sec=elapsed,
+                                 git_exit=0, repo_bytes=_done_bytes)
             return base
         except Exception as e:
             elapsed = round(time.time() - _t0, 3)
+            _exc_bytes = repo_base_scale(base).get("repo_bytes")
             # Issue #6132：本机磁盘/容量异常（ENOSPC 等）不得冒充网络类。
             _exc_code = GIT_DISK_FULL if capacity_errno_reason(str(e)) else GIT_FETCH_NETWORK
             log.warning(f"repogit ensure_repo_base failed {repo_key}: {e}")
             log.warning(f"repo_base fail repo_key={repo_key} op=exception elapsed={elapsed}s "
-                        f"error_code={_exc_code} stderr={str(e)[:300]}")
+                        f"error_code={_exc_code} repo_bytes={_exc_bytes if _exc_bytes is not None else '-'} "
+                        f"stderr={str(e)[:300]}")
             _repo_base_event_log(event_seq, "fail", repo_key, op="exception",
                                  elapsed_sec=elapsed, error_code=_exc_code,
-                                 stderr=str(e)[:300])
+                                 repo_bytes=_exc_bytes, stderr=str(e)[:300])
             # Issue #3923：异常兜底同样写失败现场，不得静默返回 None
             _record_worktree_failure(repo_key, WORKTREE_STAGE_BASE, f"ensure_repo_base exception: {e}",
                                      issue_num=issue_num, agent_type=agent_type,
@@ -3477,29 +3623,113 @@ def resolve_work_branch(repo_key: str, configured: str, token: str = "") -> tupl
     return fallback, note
 
 
-def _probe_remote_branch(repo_key: str, branch: str, token: str = "") -> "bool | None":
-    """探测目标交付分支在远端是否存在（Issue #5139）。
+def _delivery_branch_matches(ref: str, issue_num) -> bool:
+    """分支是否满足交付约定 ``feat/issue-<n>`` + 边界（Issue #6211）。
+
+    任务书约定交付分支可为 ``feat/issue-<n>-<slug>``。仅比较 ``feat/issue-<n>``
+    前缀，边界取「完全相等」或「紧跟 ``-``」，避免 ``feat/issue-1`` 误配
+    ``feat/issue-10``。
+    """
+    try:
+        n = int(str(issue_num or "").strip().lstrip("#"))
+    except (TypeError, ValueError):
+        return False
+    if n <= 0:
+        return False
+    _ref = (ref or "").strip()
+    if not _ref:
+        return False
+    _base = f"feat/issue-{n}"
+    return _ref == _base or _ref.startswith(_base + "-")
+
+
+def _probe_remote_delivery_pr_head(repo_key: str, issue_num, token: str = "") -> "bool | None":
+    """关联 PR head 分支是否满足交付约定（Issue #6211 口径二）。
 
     Returns:
-        True  = 权威远端分支列表确认存在；
-        False = 权威远端分支列表确认不存在（等价 `grape git-repo commits --sha`
+        True  = 存在关联 PR 且其 head 分支满足 ``feat/issue-<n>`` 约定；
+        False = 关联 PR 均不满足约定（或确认无关联 PR）；
+        None  = 无法核实（号码非法 / 无客户端 / 查询失败），调用方回退口径一。
+    """
+    try:
+        n = int(str(issue_num or "").strip().lstrip("#"))
+    except (TypeError, ValueError):
+        return None
+    if n <= 0:
+        return None
+    if not repo_key:
+        return None
+    try:
+        from src.domains.runtime.engine.delivery_verify import find_delivery_prs
+        from src.domains.runtime.issue_closed_autoclose import _pr_source_branch
+    except Exception as e:  # noqa: BLE001 - 依赖不可用按不可核实处理
+        log.warning(f"issue6211: pr head probe imports failed repo={repo_key}: {e}")
+        return None
+    try:
+        prs, error = find_delivery_prs(repo_key, n)
+    except Exception as e:  # noqa: BLE001 - 查询失败不据此判未交付
+        log.warning(f"issue6211: pr list for head probe failed repo={repo_key}: {e}")
+        return None
+    if error:
+        log.warning(f"issue6211: pr list for head probe error repo={repo_key}: "
+                    f"{str(error)[:200]}")
+        return None
+    for pr in prs or []:
+        if _delivery_branch_matches(_pr_source_branch(pr), n):
+            return True
+    return False
+
+
+def _probe_remote_branch(repo_key: str, branch: str, token: str = "",
+                         issue_num="") -> "bool | None":
+    """探测目标交付分支在远端是否存在（Issue #5139 / #6211）。
+
+    Returns:
+        True  = 权威远端分支列表确认存在（含同 Issue 的 ``feat/issue-<n>-<slug>``
+                交付分支，或关联 PR head 满足交付约定）；
+        False = 两种口径均确认不存在（等价 `grape git-repo commits --sha`
                 返回 404，即 coding 未推送交付分支）；
         None  = 无法核实（无 token / 网络失败 / 分页截断），调用方按原流程继续，
                 不得据此判定「未交付」。
 
     只消费 ``_classify_work_branch`` 的 authoritative 分支列表判定；网络抖动与
     「分支确实不存在」的区分由该函数保证（失败返回 None 而非空集）。
+    ``issue_num`` 非空时启用 Issue #6211 双口径：精确分支未命中后，再按
+    ``feat/issue-<n>-<slug>`` 前缀与关联 PR head 兜底，任一命中即算已交付。
     """
     if not repo_key or not branch:
         return None
     try:
-        exists, _default, _branches = _classify_work_branch(
+        exists, _default, branches = _classify_work_branch(
             repo_key, branch, token=token, authoritative=True)
-        return exists
     except Exception as e:  # noqa: BLE001 - 探测失败按不可核实处理，不误判未交付
         log.warning(f"issue5139: remote branch probe failed repo={repo_key} "
                     f"branch={branch}: {e}")
         return None
+    if exists is None or branches is None:
+        return exists
+    if exists:
+        return True
+    if not issue_num:
+        return False
+    # 口径一：远端分支前缀匹配 feat/issue-<n>（边界 = 完全相等或紧跟 '-'）。
+    for _ref in branches:
+        if _delivery_branch_matches(_ref, issue_num):
+            log.info(f"issue6211: delivery branch matched by prefix repo={repo_key} "
+                     f"issue={issue_num} ref={_ref} requested={branch}")
+            return True
+    # 口径二：关联 PR head 分支满足同一交付约定。查询失败/无客户端返回 None
+    # （不可核实）——口径一未命中也不得据此降级为「未交付」，回退为不可核实。
+    _pr_probe = _probe_remote_delivery_pr_head(repo_key, issue_num, token)
+    if _pr_probe is None:
+        log.info(f"issue6211: related PR head unverifiable, defer to criterion-one "
+                 f"repo={repo_key} issue={issue_num} requested={branch}")
+        return None
+    if _pr_probe:
+        log.info(f"issue6211: delivery branch matched by related PR head repo={repo_key} "
+                 f"issue={issue_num} requested={branch}")
+        return True
+    return False
 
 
 def _inspector_delivery_probe(repo_key: str, agent_type: str, issue_num,
@@ -3522,7 +3752,7 @@ def _inspector_delivery_probe(repo_key: str, agent_type: str, issue_num,
                  or (branch or "").strip())
     if not (is_inspector_agent(agent_type) and _delivery):
         return _delivery, None, False
-    _probe = _probe_remote_branch(repo_key, _delivery, token)
+    _probe = _probe_remote_branch(repo_key, _delivery, token, issue_num=issue_num)
     if _probe is None:
         return _delivery, None, False
     return _delivery, bool(_probe), not _probe
@@ -3810,6 +4040,356 @@ def _default_base_branch(base: str, token: str = "", repo_key: str = "",
     raise WorkspaceBaselineUnavailableError(
         base, requested=_wb, candidates=_cand_list, details=details,
         available_branches=_available)
+
+
+# ---------------------------------------------------------------------------
+# Issue #6189：交付侧基线补推
+#
+# 空仓播种后首次交付只推 feat/*，`fetch --prune` 删除播种锚点后远端不再有
+# 任一基线候选，第二个任务 `_default_base_branch` 抛
+# `WorkspaceBaselineUnavailableError`。修复：交付时若远端缺基线候选且只剩
+# `feat/*`，把已解析基线一并推送（先基线、后特性分支），并做 ls-remote 幂等探测。
+# ---------------------------------------------------------------------------
+
+# 交付内幂等缓存：key = (repo_key, head_branch) -> (monotonic_ts, state)
+# Issue #6189 QA 复审：加 TTL + 交付入口显式 clear，避免长驻 worker 跨交付沿用
+# 旧状态（远端被清空后仍判 present）与无界增长。
+_BASELINE_PUSH_PROBE_CACHE: dict = {}
+_BASELINE_PUSH_PROBE_TTL = 300.0
+
+
+def clear_baseline_push_cache() -> None:
+    """清空交付侧基线补推幂等缓存（测试/同进程多交付隔离用）。"""
+    _BASELINE_PUSH_PROBE_CACHE.clear()
+
+
+def _baseline_probe_cache_get(cache_key):
+    entry = _BASELINE_PUSH_PROBE_CACHE.get(cache_key)
+    if not entry:
+        return None
+    ts, state = entry
+    if (time.monotonic() - ts) > _BASELINE_PUSH_PROBE_TTL:
+        _BASELINE_PUSH_PROBE_CACHE.pop(cache_key, None)
+        return None
+    return state
+
+
+def _baseline_probe_cache_put(cache_key, state) -> None:
+    _BASELINE_PUSH_PROBE_CACHE[cache_key] = (time.monotonic(), state)
+
+
+def resolve_delivery_baseline(repo_key: str, token: str = "",
+                              requested_branch: str = "",
+                              worktree_dir: str = "",
+                              run_git=None) -> dict:
+    """解析本次交付应补推的基线分支与其 sha。
+
+    复用 `_resolve_base_branch` 的候选顺序（requested → 仓库默认分支 → main →
+    master），不新造第二套命名。仓库 bare 目录不存在（如只读/未初始化）或基线
+    不可校验时返回 ok=False；调用方在「确需补推」时须显式失败，不得静默只推
+    特性分支（Issue #6189 Spec §5：不得吞异常后继续）。
+    """
+    _g = run_git or _run_git
+    base = repo_base_dir(repo_key)
+    if not _is_git_dir(base):
+        # 测试/降级场景可能只有工作树（非 bare），其 origin/* 引用同样可用于解析。
+        if worktree_dir and (_is_git_dir(worktree_dir)
+                             or os.path.isdir(os.path.join(worktree_dir, ".git"))):
+            base = worktree_dir
+        else:
+            return {"ok": False, "baseline": "", "sha": "",
+                    "reason": "baseline_base_unavailable"}
+    try:
+        baseline, _req, _reason = _resolve_base_branch(
+            base, token, repo_key, env_work_branch=requested_branch)
+    except WorkspaceBaselineUnavailableError:
+        return {"ok": False, "baseline": "", "sha": "",
+                "reason": "baseline_unavailable"}
+    except Exception as e:  # noqa: BLE001 - 基线解析失败退化为只推特性分支
+        log.warning(f"repogit: resolve delivery baseline failed repo={repo_key}: {e}")
+        return {"ok": False, "baseline": "", "sha": "",
+                "reason": "baseline_resolve_failed"}
+    if not baseline:
+        return {"ok": False, "baseline": "", "sha": "",
+                "reason": "baseline_unresolved"}
+    sha = ""
+    for _dir in (worktree_dir, base):
+        if not _dir or not os.path.isdir(_dir):
+            continue
+        for _ref in (f"refs/remotes/origin/{baseline}", f"origin/{baseline}",
+                     f"refs/heads/{baseline}"):
+            r = _g(["-C", _dir, "rev-parse", "--verify", "--quiet", _ref],
+                   token=token, timeout=15, repo_key=repo_key)
+            if r is not None and r.returncode == 0 and (r.stdout or "").strip():
+                sha = (r.stdout or "").strip().splitlines()[0].strip()
+                break
+        if sha:
+            break
+    if not sha:
+        return {"ok": False, "baseline": baseline, "sha": "",
+                "reason": "baseline_sha_unavailable"}
+    return {"ok": True, "baseline": baseline, "sha": sha, "reason": ""}
+
+
+def _remote_head_names(repo_key: str, token: str = "", run_git=None,
+                       worktree_dir: str = ""):
+    """`ls-remote --heads` 取远端分支名；探测失败返回 None（不据此误判）。
+
+    优先在交付工作树内探测其真实 ``origin``（与本次 push 目标同源），避免依赖
+    ``clone_url_for`` 的平台卡派生；无工作树时退化为按 repo_key 构造 URL。
+    """
+    _g = run_git or _run_git
+    try:
+        if worktree_dir:
+            r = _g(["-C", worktree_dir, "ls-remote", "--heads", "origin"],
+                   token=token, timeout=30, repo_key=repo_key)
+        else:
+            r = _g(["ls-remote", "--heads", clone_url_for(repo_key)],
+                   token=token, timeout=30, repo_key=repo_key)
+    except Exception as e:  # noqa: BLE001 - 探测失败不据此误判
+        log.warning(f"repogit: ls-remote heads failed repo={repo_key}: {e}")
+        return None
+    if r is None or r.returncode != 0:
+        return None
+    names = []
+    for line in (r.stdout or "").splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[1].startswith("refs/heads/"):
+            names.append(parts[1][len("refs/heads/"):])
+    return names
+
+
+def _baseline_candidates(repo_key: str, requested_branch: str = "") -> set:
+    """本次交付可视为「基线已在线」的分支名候选（只读本地 mirror，不出网）。"""
+    cands = set()
+    rb = (requested_branch or "").strip()
+    if rb:
+        cands.add(rb)
+    try:
+        base = repo_base_dir(repo_key)
+        if base and os.path.isdir(base):
+            _default = _origin_head_branch(base)
+            if _default:
+                cands.add(_default)
+    except Exception:  # noqa: BLE001 - 候选收集失败不阻断交付
+        pass
+    try:
+        _branches, _mirror_default = _local_repo_branch_names(repo_key)
+        if _mirror_default:
+            cands.add(_mirror_default)
+    except Exception:  # noqa: BLE001 - 候选收集失败不阻断交付
+        pass
+    cands.update(("main", "master"))
+    return cands
+
+
+def _has_baseline_candidate(heads, repo_key: str, requested_branch: str = "") -> bool:
+    """远端 heads 中已存在任一基线候选 → 无需补推。
+
+    Issue #6189 QA 复审：判据从「全部都还是 feat/*」改为「基线候选缺失」，
+    远端只剩 ``fix/*`` 等非基线分支时同样需要补推基线（与 Spec 步骤 2 口径一致）。
+    """
+    if not heads:
+        return False
+    cands = _baseline_candidates(repo_key, requested_branch)
+    return any(name in cands for name in heads)
+
+
+def _delivery_baseline_plan(repo_key: str, token: str = "",
+                            requested_branch: str = "",
+                            worktree_dir: str = "", head_branch: str = "",
+                            run_git=None) -> dict:
+    """判定本次交付是否需要补推基线，并在需要时解析基线名与 sha。
+
+    返回带 ``needed`` / ``ok`` / ``baseline`` / ``sha`` / ``reason`` / ``heads``。
+    ``needed=True`` 且 ``ok=False`` 表示「确需补推但基线解析失败」——调用方必须
+    显式失败，不得静默退化为只推特性分支。
+    """
+    _g = run_git or _run_git
+    cache_key = (repo_key, head_branch)
+    cached = _baseline_probe_cache_get(cache_key) if head_branch else None
+    if cached:
+        return {"needed": False, "ok": True, "probe": True,
+                "baseline": "", "sha": "", "reason": f"cached_{cached}", "heads": []}
+    heads = _remote_head_names(repo_key, token=token, run_git=_g,
+                               worktree_dir=worktree_dir)
+    if heads is None:
+        # 探测失败不据此误判（无法证明缺基线），按常规交付放行。
+        return {"needed": False, "ok": True, "probe": False,
+                "baseline": "", "sha": "", "reason": "baseline_probe_unavailable",
+                "heads": []}
+    if _has_baseline_candidate(heads, repo_key, requested_branch):
+        if head_branch:
+            _baseline_probe_cache_put(cache_key, "present")
+        return {"needed": False, "ok": True, "probe": True,
+                "baseline": "", "sha": "", "reason": "baseline_present",
+                "heads": heads}
+    info = resolve_delivery_baseline(
+        repo_key, token=token, requested_branch=requested_branch,
+        worktree_dir=worktree_dir, run_git=_g)
+    info = dict(info)
+    info.update({"needed": True, "probe": True, "heads": heads})
+    return info
+
+
+def ensure_delivery_baseline(repo_key: str, worktree_dir: str, head_branch: str = "",
+                             token: str = "", requested_branch: str = "",
+                             run_git=None, use_no_verify: bool = True) -> dict:
+    """真实交付入口（pre-push 钩子）用：仅补推缺失基线，不推送特性分支。
+
+    返回 ``{"ok", "needed", "reason", "message", "baseline", "sha"}``。
+    需要补推但解析失败 / 补推失败时 ``ok=False`` 显式失败，调用方据此阻断本次
+    交付，避免静默留下「有 feat/* 无基线」的不可建树仓库。
+    """
+    _g = run_git or _run_git
+    plan = _delivery_baseline_plan(
+        repo_key, token=token, requested_branch=requested_branch,
+        worktree_dir=worktree_dir, head_branch=head_branch, run_git=_g)
+    if not plan.get("needed"):
+        return {"ok": True, "needed": False, "baseline": "", "sha": "",
+                "reason": plan.get("reason", "baseline_present")}
+    if not plan.get("ok"):
+        reason = plan.get("reason") or "baseline_unavailable"
+        return {"ok": False, "needed": True,
+                "baseline": plan.get("baseline", ""), "sha": "",
+                "reason": reason,
+                "message": f"{reason}: cannot resolve delivery baseline for {repo_key}"}
+    baseline = plan.get("baseline") or ""
+    baseline_sha = plan.get("sha") or ""
+    baseline_refspec = f"{baseline_sha}:refs/heads/{baseline}"
+    r = _push_refspecs(repo_key, worktree_dir, [baseline_refspec], token,
+                       use_no_verify, False, run_git=_g)
+    if r is None or r.returncode != 0:
+        err = (r.stderr[:300] if r is not None and r.stderr else "git exec failed")
+        # 并发兜底：基线可能已被其它交付推上，重探测确认即视为成功。
+        recheck = _remote_head_names(repo_key, token=token, run_git=_g,
+                                     worktree_dir=worktree_dir)
+        if recheck is not None and baseline in recheck:
+            if head_branch:
+                _baseline_probe_cache_put((repo_key, head_branch), "present")
+            return {"ok": True, "needed": True, "baseline": baseline,
+                    "sha": baseline_sha, "reason": "baseline_present_after_recheck"}
+        return {"ok": False, "needed": True, "baseline": baseline, "sha": "",
+                "reason": "baseline_push_failed",
+                "message": f"baseline_push_failed: push {baseline} failed: {err}"}
+    if head_branch:
+        _baseline_probe_cache_put((repo_key, head_branch), "pushed")
+    return {"ok": True, "needed": True, "baseline": baseline,
+            "sha": baseline_sha, "reason": "baseline_pushed"}
+
+
+def _atomic_push_unsupported(stderr: str) -> bool:
+    text = (stderr or "").lower()
+    return "atomic" in text and any(
+        k in text for k in ("not support", "unsupported", "does not support",
+                            "unknown option", "not recognized"))
+
+
+def _push_refspecs(repo_key: str, worktree_dir: str, refspecs: list,
+                   token: str, use_no_verify: bool, use_atomic: bool,
+                   run_git=None):
+    _g = run_git or _run_git
+    args = ["-C", worktree_dir, "push"]
+    if use_no_verify:
+        args.append("--no-verify")
+    if use_atomic:
+        args.append("--atomic")
+    args.append("origin")
+    args.extend(refspecs)
+    return _g(args, token=token, timeout=120, repo_key=repo_key)
+
+
+def push_branch_with_baseline(repo_key: str, worktree_dir: str, head_branch: str,
+                              token: str = "", requested_branch: str = "",
+                              run_git=None, use_no_verify: bool = True,
+                              use_atomic: bool = True) -> dict:
+    """推送特性分支；若远端缺基线候选则同次补推基线。
+
+    返回 ``{"ok", "stage", "reason", "message", "sha", "baseline"}``。
+    - 基线在线且已缓存/已存在 → 只推特性分支；
+    - 远端为空或只剩非基线分支且基线可解析 → 先 `<baseline-sha>:refs/heads/<baseline>`
+      再 `HEAD:refs/heads/<head_branch>`（支持时 `--atomic`，不支持则顺序推送）；
+    - 确需补推但基线解析失败 / 补推失败 → ``ok=False`` 显式失败（不静默只推 feat）。
+    """
+    _g = run_git or _run_git
+    head_refspec = f"HEAD:refs/heads/{head_branch}"
+    cache_key = (repo_key, head_branch)
+
+    def _push_head_only(stage: str = "pushed", reason: str = "ok"):
+        r = _push_refspecs(repo_key, worktree_dir, [head_refspec], token,
+                           use_no_verify, False, run_git=_g)
+        if r is None or r.returncode != 0:
+            err = (r.stderr[:300] if r is not None and r.stderr else "git exec failed")
+            return {"ok": False, "stage": "push", "reason": "push_failed",
+                    "message": f"git push failed: {err}", "sha": "", "baseline": ""}
+        sha = _local_head_sha(worktree_dir, token=token, run_git=_g)
+        return {"ok": True, "stage": stage, "reason": reason,
+                "message": "", "sha": sha, "baseline": ""}
+
+    plan = _delivery_baseline_plan(
+        repo_key, token=token, requested_branch=requested_branch,
+        worktree_dir=worktree_dir, head_branch=head_branch, run_git=_g)
+    if not plan.get("needed"):
+        return _push_head_only()
+    if not plan.get("ok"):
+        # Issue #6189 QA 复审 Required：确需补推但解析失败必须显式失败，
+        # 不得退化为只推特性分支并以 ok=True 收尾（否则静默留下 feat-only 仓库）。
+        reason = plan.get("reason") or "baseline_unavailable"
+        return {"ok": False, "stage": "baseline_resolve", "reason": reason,
+                "message": f"{reason}: cannot resolve delivery baseline for {repo_key}",
+                "sha": "", "baseline": plan.get("baseline", "")}
+
+    baseline = plan.get("baseline") or ""
+    baseline_sha = plan.get("sha") or ""
+    baseline_refspec = f"{baseline_sha}:refs/heads/{baseline}"
+
+    r = _push_refspecs(repo_key, worktree_dir, [baseline_refspec, head_refspec],
+                       token, use_no_verify, use_atomic, run_git=_g)
+    if r is not None and r.returncode != 0 and use_atomic and _atomic_push_unsupported(
+            r.stderr if r.stderr else ""):
+        log.warning(f"repogit: atomic push unsupported repo={repo_key}, "
+                    f"fallback to sequential baseline push")
+        rb = _push_refspecs(repo_key, worktree_dir, [baseline_refspec], token,
+                            use_no_verify, False, run_git=_g)
+        if rb is None or rb.returncode != 0:
+            err = (rb.stderr[:300] if rb is not None and rb.stderr else "git exec failed")
+            return {"ok": False, "stage": "baseline_push",
+                    "reason": "baseline_push_failed",
+                    "message": f"baseline_push_failed: push {baseline} failed: {err}",
+                    "sha": "", "baseline": baseline}
+        r = _push_refspecs(repo_key, worktree_dir, [head_refspec], token,
+                           use_no_verify, False, run_git=_g)
+    if r is None or r.returncode != 0:
+        err = (r.stderr[:300] if r is not None and r.stderr else "git exec failed")
+        # 并发下基线可能已被其它交付推上：重新探测，存在则只推特性分支。
+        if baseline:
+            recheck = _remote_head_names(repo_key, token=token, run_git=_g,
+                                         worktree_dir=worktree_dir)
+            if recheck is not None and baseline in recheck:
+                rb = _push_refspecs(repo_key, worktree_dir, [head_refspec], token,
+                                    use_no_verify, False, run_git=_g)
+                if rb is not None and rb.returncode == 0:
+                    _baseline_probe_cache_put(cache_key, "present")
+                    sha = _local_head_sha(worktree_dir, token=token, run_git=_g)
+                    return {"ok": True, "stage": "pushed", "reason": "ok",
+                            "message": "", "sha": sha, "baseline": ""}
+        return {"ok": False, "stage": "baseline_push",
+                "reason": "baseline_push_failed",
+                "message": f"baseline_push_failed: push {baseline} + {head_branch} "
+                           f"failed: {err}", "sha": "", "baseline": baseline}
+    _baseline_probe_cache_put(cache_key, "pushed")
+    sha = _local_head_sha(worktree_dir, token=token, run_git=_g)
+    return {"ok": True, "stage": "pushed", "reason": "ok",
+            "message": "", "sha": sha, "baseline": baseline}
+
+
+def _local_head_sha(worktree_dir: str, token: str = "", run_git=None) -> str:
+    _g = run_git or _run_git
+    r = _g(["-C", worktree_dir, "rev-parse", "HEAD"], token=token, timeout=15)
+    if r is not None and r.returncode == 0:
+        return (r.stdout or "").strip().splitlines()[0].strip() if (r.stdout or "").strip() else ""
+    return ""
+
 
 def _write_askpass(issue_dir: str, repo_key: str = "") -> str:
     """写 GIT_ASKPASS 辅助脚本：从环境变量读 token，token 不落盘。

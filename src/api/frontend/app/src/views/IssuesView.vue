@@ -183,6 +183,7 @@
                     ' · ' +
                     (tk.title || '')
                   }}
+                  <span v-html="issueStateBadge(tk)"></span>
                 </div>
                 <div class="tsk-r-meta">
                   ⏱ {{ fmtLocal(tk.created_at).substring(0, 16) }} · {{ bareRepo(tk.repo_key)
@@ -463,6 +464,7 @@
               <div class="isk-bcard-in">
                 <div class="isk-bcard-top">
                   <span class="isk-muted">{{ tk.issue_number ? '#' + tk.issue_number : '' }}</span>
+                  <span v-html="issueStateBadge(tk)"></span>
                   <span v-if="tk.is_pr_event" class="isk-pr-pill">PR</span>
                   <span v-else class="isk-stage" :style="stageStyle(tk)">{{ stageLabel(tk) }}</span>
                   <span
@@ -1013,6 +1015,9 @@ const TASK_DEFAULTS = {
   'status.reason_issue_closed': '（Issue 已关闭）',
   'status.reason_reassigned': '（已转派）',
   'status.reason_bot_takeover': '（引擎接管）',
+  'status.issue_state_open': 'Open',
+  'status.issue_state_closed': 'Closed',
+  'status.issue_state_unknown': '状态未知',
   'agent_status.title': 'Agent 节点状态',
   'agent_status.pending': '待执行',
   'agent_status.running': '执行中',
@@ -1139,6 +1144,38 @@ function esc(s) {
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&#39;')
+}
+// Issue #6238：需求编号旁的平台原生 Issue 状态徽标（open/closed；读取失败降级未知态）。
+// 内联样式同时适用于 Vue 模板与 v-html 详情卡（详情卡无 scoped data 属性）。
+function issueStateBadge(tk) {
+  if (!tk || tk.is_pr_event) return ''
+  const raw = String(tk.issue_vcs_state || '')
+    .trim()
+    .toLowerCase()
+  let label = ''
+  let style = ''
+  if (!raw) {
+    label = t('status.issue_state_unknown')
+    style = 'background:transparent;color:var(--t3);border:1px dashed var(--t3)'
+  } else if (raw === 'open' || raw === 'opened' || raw === 'reopen' || raw === 'reopened') {
+    label = t('status.issue_state_open')
+    style = 'background:rgba(52,199,89,.12);color:#248a3d;border:1px solid rgba(52,199,89,.28)'
+  } else if (raw === 'closed') {
+    label = t('status.issue_state_closed')
+    style =
+      'background:rgba(142,142,147,.16);color:#636366;border:1px solid rgba(142,142,147,.3)'
+  } else {
+    label = raw
+    style = 'background:transparent;color:var(--t3);border:1px solid var(--t3)'
+  }
+  return (
+    '<span class="isk-istate" style="display:inline-block;font-size:10px;line-height:1.5;' +
+    'padding:1px 7px;border-radius:999px;margin-left:6px;white-space:nowrap;vertical-align:middle;' +
+    style +
+    '">' +
+    esc(label) +
+    '</span>'
+  )
 }
 // 系统留痕事件（重派/停滞/阻塞时间线）——由后端 record_observability_timeline 写入，
 // 天生没有引擎、没有执行日志；真正的执行挂在 payload.event_seq 指向的原事件上。
@@ -1941,7 +1978,7 @@ const detailCardHtml = computed(() => {
       <div class="isk-row"><span>${esc(td('detail.status'))}</span><b style="color:${statusColor}">${esc(tagText)}</b></div>
       <div class="isk-row"><span>${esc(td('detail.issue_id'))}</span><b>#${tk.id}</b></div>
       <div class="isk-row"><span>${esc(td('detail.assignee'))}</span><b>${esc(tk.creator || tk.assignee || '—')}</b></div>
-      <div class="isk-row"><span>${tk.is_pr ? 'PR' : 'Issue'}</span><b><a href="${esc(issueLink)}" target="_blank" rel="noopener" class="isk-link">#${tk.issue_number} ↗</a></b></div>
+      <div class="isk-row"><span>${tk.is_pr ? 'PR' : 'Issue'}</span><b><a href="${esc(issueLink)}" target="_blank" rel="noopener" class="isk-link">#${tk.issue_number} ↗</a>${issueStateBadge(tk)}</b></div>
       <div class="isk-row"><span>${esc(td('detail.repo'))}</span><b>${esc(bareRepo(tk.repo_key))}</b></div>
       <div class="isk-row"><span>Stage</span><b>${esc(stageLabel(tk))}</b></div>
       <div class="isk-row"><span>${esc(t('pipeline_scene'))}</span><b>${esc(sceneName)}${sceneBadge}</b></div>
@@ -3704,6 +3741,7 @@ function openDeeplinkDetailViaApi(repo, issueNum) {
         title: d.title || '',
         status: d.task_status || 'active',
         task_status: d.task_status || '',
+        issue_vcs_state: d.issue_vcs_state || '',
         stage: d.stage || '',
         owner_agent: d.owner_agent || 'vod',
         scene_id: d.scene_id || '',

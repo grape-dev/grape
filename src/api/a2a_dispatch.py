@@ -1002,6 +1002,48 @@ def run_a2a_dispatch(repo_key: str, seq: int, agent_name: str, evt: dict,
                     "skipped": TERMINAL_EVENT_REPLAY_REASON,
                     "reason": f"{TERMINAL_EVENT_REPLAY_REASON}:{_replay.get('seq', seq)}",
                     "original_event": _replay}
+    # Issue #6227：派发前同源幂等闸（a2a_dispatch / events redispatch / webhook 三入口
+    # 汇聚于本函数）。同一源事件已 running/completed 时只允许一个会话，命中即把当前
+    # 事件置 skipped 并写 event_skipped(reason=duplicate_same_source)，不产生第二个会话。
+    # 原子性由 fingerprint 台账 UNIQUE(repo_key, fingerprint) 跨进程占位承担（claim 即
+    # 绑定 running），force / reissue（人工强制/重派）保持越过语义。
+    if int(seq or 0) > 0 and not _manual_replay and not force:
+        try:
+            from src.api.a2a_dispatch_idempotency import (
+                claim_source_dispatch, record_same_source_skip,
+                A2A_SOURCE_DUPLICATE_REASON)
+            _src_kind, _src_info = claim_source_dispatch(
+                repo_key, issue_number or _issue_ref, agent_name, _evt_payload, int(seq))
+        except Exception as _sge:
+            log.warning(f"A2A #6227: same-source claim failed (fail-open) seq={seq}: {_sge}")
+            _src_kind, _src_info = "degraded", {}
+        if _src_kind == "duplicate":
+            _dup_seq = int((_src_info or {}).get("seq") or 0)
+            _detail = record_same_source_skip(
+                repo_key, issue_number or _issue_ref, agent_name, _src_info,
+                title=str((evt or {}).get("title") or ""),
+                summary=str((evt or {}).get("summary") or ""))
+            try:
+                from src.api.event_store import update_event_status
+                update_event_status(
+                    int(seq), "skipped",
+                    result=(f"{A2A_SOURCE_DUPLICATE_REASON}: same-source event seq="
+                            f"{_dup_seq} already running/completed ({_detail})")[:500],
+                    exit_code=0)
+            except Exception as _sue:
+                log.warning(f"A2A #6227: mark same-source skipped failed seq={seq}: {_sue}")
+            log.info(f"A2A #6227: same-source dispatch skipped seq={seq} "
+                     f"agent={agent_name} existing_seq={_dup_seq} ({_detail})")
+            return {"status": "skipped", "seq": int(seq or 0), "agent": agent_name,
+                    "skipped": A2A_SOURCE_DUPLICATE_REASON,
+                    "reason": f"{A2A_SOURCE_DUPLICATE_REASON}:{_dup_seq}",
+                    "dup_of": _dup_seq, "handoff_seq": _dup_seq,
+                    "dedup_reason": "same_source",
+                    "existing_event": _src_info,
+                    "handoff_result": "rejected",
+                    "message": ("a same-source a2a_event is already running/completed; "
+                                "this dispatch was skipped to avoid a duplicate session. "
+                                "Use force=true or reissue to override manually.")}
     # Issue #5220：派发 coding 前「同技能 + 同根因」在途复核（open PR + 未合并
     # 兄弟 Issue）。命中同根因 → 归并，仅保留一条开发链；边界不明确 → 仅在事件
     # payload 标注潜在关联并留痕，不阻断；查询失败 → fail-open 放行。
@@ -1805,7 +1847,15 @@ def _resolve_continuation_target(repo_key: str, issue_number, context: str) -> d
     skill_name = str(node.get("skill") or "").strip()
     skill_id = 0
     skill_path = ""
-    if skill_name:
+    skill_origin = "bound" if skill_name else ""
+    # Issue #6233：context 显式点名目标技能优先于当前阶段节点绑定。
+    try:
+        from src.domains.runtime.engine.a2a_skill_selection import apply_target_skill
+        skill_name, skill_id, skill_path, skill_origin = apply_target_skill(
+            {}, context, repo_key, skill_name, skill_id, skill_path, skill_origin)
+    except Exception as e:  # noqa: BLE001 - 点名解析失败保持节点绑定兜底
+        log.warning(f"clarify continuation: target skill selection failed: {e}")
+    if skill_name and not skill_id:
         try:
             from src.domains.mgmt.public import resolve_skill_dispatch
             _res = resolve_skill_dispatch(
@@ -1822,7 +1872,7 @@ def _resolve_continuation_target(repo_key: str, issue_number, context: str) -> d
     return {"agent": target, "scene_id": scene_id, "scene_uid": scene_uid or 0,
             "node_id": str(node.get("id") or target),
             "skill_name": skill_name, "skill_id": skill_id, "skill_path": skill_path,
-            "context": context}
+            "skill_origin": skill_origin, "context": context}
 
 
 def _continuation_result(status: str, *, event_seq=0, task_id: str = "",
@@ -1941,6 +1991,9 @@ def dispatch_issue_continuation(repo_key: str, issue_number, *, context: str = "
         "source_seq": int(source_seq or 0),
         "ref_seq": int(source_seq or 0),
         "clarify_resume": True,
+        **({"skill_name": info["skill_name"]} if info.get("skill_name") else {}),
+        **({"skill_id": int(info["skill_id"])} if info.get("skill_id") else {}),
+        **({"skill_origin": info["skill_origin"]} if info.get("skill_origin") else {}),
     }
     try:
         kind, value = append_guarded_a2a_event(
@@ -1989,6 +2042,10 @@ def dispatch_issue_continuation(repo_key: str, issue_number, *, context: str = "
         "issue_id": str(num),
         "payload": dict(payload),
     }
+    _info_origin = str(info.get("skill_origin") or "")
+    if _info_origin:
+        evt["_skill_origin"] = _info_origin
+        evt["_env_extra"] = {"GRAPE_SKILL_ORIGIN": _info_origin}
     _dispatch_exc = ""
     try:
         result = run_a2a_dispatch(

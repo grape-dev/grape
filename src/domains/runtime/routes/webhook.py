@@ -3319,6 +3319,20 @@ def _cross_pipeline_handoff(
         # 复审判断项：声明前置，避免长上下文整体 [:500] 截断时把基线声明整段截掉。
         _handoff_context = f"{_baseline_note_1753}\n{_handoff_context}" if _handoff_context else _baseline_note_1753
 
+    # Issue #6233：跨流水线交办同样先解析 context 点名目标技能；未点名才用节点绑定。
+    _handoff_skill = ""
+    _handoff_skill_id = 0
+    _handoff_skill_path = ""
+    _handoff_skill_origin = ""
+    try:
+        from src.domains.runtime.engine.a2a_skill_selection import apply_target_skill
+        (_handoff_skill, _handoff_skill_id, _handoff_skill_path,
+         _handoff_skill_origin) = apply_target_skill(
+            {}, _handoff_context, repo_key, _handoff_skill, _handoff_skill_id,
+            _handoff_skill_path, _handoff_skill_origin)
+    except Exception as _hs_e:
+        log.warning(f"A2A #6233: cross-pipeline target skill selection failed: {_hs_e}")
+
     try:
         from src.api.event_store import append_event
         _a2a_title = f"Cross-pipeline A2A → {target_node}"
@@ -3350,6 +3364,9 @@ def _cross_pipeline_handoff(
                 # patrol.structured_handoff_exists 匹配不到 → 合法交棒被判断链。
                 "source_seq": int(source_seq or 0),
                 "ref_seq": int(source_seq or 0),
+                **({"skill_name": _handoff_skill} if _handoff_skill else {}),
+                **({"skill_id": int(_handoff_skill_id)} if _handoff_skill_id else {}),
+                **({"skill_origin": _handoff_skill_origin} if _handoff_skill_origin else {}),
                 **({"workspace_strict": workspace_strict} if workspace_strict else {}),
             },
             status="running",
@@ -3361,11 +3378,14 @@ def _cross_pipeline_handoff(
             return {"ok": False, "error": "event_store_failed"}
         # Issue #2327：与普通 A2A 派发收敛到同一实现（run_a2a_dispatch 内做引擎
         # 选择 + 入队/认领回写 runtime），不再自建 agent/handoff 且硬编码 runtime_id=0。
-        _handoff_skill = ""
-        for _n in target_nodes:
-            if (_n.get("id") or _n.get("tag")) == target_node:
-                _handoff_skill = _n.get("skill") or ""
-                break
+        # Issue #6233：未点名目标技能时才用节点绑定兜底。
+        if not _handoff_skill:
+            for _n in target_nodes:
+                if (_n.get("id") or _n.get("tag")) == target_node:
+                    _handoff_skill = _n.get("skill") or ""
+                    if _handoff_skill:
+                        _handoff_skill_origin = "bound"
+                    break
         _handoff_evt = {
             "type": "a2a_event",
             "repository": repository,
@@ -3386,15 +3406,30 @@ def _cross_pipeline_handoff(
                 "target_scene_id": target_scene_id,
                 "source_seq": int(source_seq or 0),
                 "ref_seq": int(source_seq or 0),
+                **({"skill_name": _handoff_skill} if _handoff_skill else {}),
+                **({"skill_id": int(_handoff_skill_id)} if _handoff_skill_id else {}),
+                **({"skill_origin": _handoff_skill_origin} if _handoff_skill_origin else {}),
                 **({"workspace_strict": workspace_strict} if workspace_strict else {}),
             },
         }
+        if _handoff_skill_origin:
+            _handoff_evt["_skill_origin"] = _handoff_skill_origin
+            _he = _handoff_evt.get("_env_extra")
+            if not isinstance(_he, dict):
+                _he = {}
+            _he["GRAPE_SKILL_ORIGIN"] = _handoff_skill_origin
+            _handoff_evt["_env_extra"] = _he
         if workspace_strict:
-            _handoff_evt["_env_extra"] = {"GRAPE_WORKSPACE_STRICT": workspace_strict}
+            _he = _handoff_evt.get("_env_extra")
+            if not isinstance(_he, dict):
+                _he = {}
+            _he["GRAPE_WORKSPACE_STRICT"] = workspace_strict
+            _handoff_evt["_env_extra"] = _he
         _dispatch_res = _dispatch_handoff_a2a(
             repo_key, seq, target_node, _handoff_evt,
             issue_number=issue_number, repository=repository,
             ref_seq=int(source_seq or 0), skill_name=_handoff_skill,
+            skill_id=_handoff_skill_id, skill_path=_handoff_skill_path,
             guard_state=guard_state, queue_requested=bool(queue_requested),
         )
         if _dispatch_res.get("status") == "queued":
@@ -5438,7 +5473,20 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
         skill_id = 0
         skill_path = ""
         _skill_source = ""
+        _skill_origin = ""
         repo_name = repository.split("/", 1)[-1] if "/" in repository else repository
+        # Issue #6233：A2A context 显式点名目标技能 / 随单显式 skill 优先于场景节点绑定。
+        try:
+            from src.domains.runtime.engine.a2a_skill_selection import apply_target_skill
+            (skill_name, skill_id, skill_path,
+             _skill_origin) = apply_target_skill(
+                payload, context, repo_key, skill_name, skill_id, skill_path,
+                _skill_origin)
+            if _skill_origin:
+                log.info(f"A2A: target skill selected ({_skill_origin}) "
+                         f"{agent_name}={skill_name} sid={skill_id}")
+        except Exception as _ts_e:
+            log.warning(f"A2A: target skill selection failed: {_ts_e}")
         try:
             with db_lock:
                 c = _runtime_db().cursor()
@@ -5466,14 +5514,16 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
                         brow = c.fetchone()
                         if brow and brow[0]:
                             backend = brow[0]
-                    skill_name = row[1] or ""
-                    skill_id = row[2] or 0
-                    if row[2]:
-                        from src.domains.mgmt.public import get_skill_by_id  # 跨域走 owner public
-                        _sk = get_skill_by_id(row[2])
-                        if _sk:
-                            skill_name = _sk.get("skill_name") or skill_name
-                            skill_path = _sk.get("skill_path") or skill_name
+                    # Issue #6233：context 点名/显式目标技能优先，节点绑定仅在未点名时兜底。
+                    if not _skill_origin:
+                        skill_name = row[1] or ""
+                        skill_id = row[2] or 0
+                        if row[2]:
+                            from src.domains.mgmt.public import get_skill_by_id  # 跨域走 owner public
+                            _sk = get_skill_by_id(row[2])
+                            if _sk:
+                                skill_name = _sk.get("skill_name") or skill_name
+                                skill_path = _sk.get("skill_path") or skill_name
         except Exception:
             pass
 
@@ -5486,12 +5536,14 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
                 from src.domains.runtime.pipeline.event_pipeline import is_plugin_mode, resolve_skill_from_pipeline
                 _a2a_issue_scene, _a2a_issue_uid = get_issue_scene(repo_key, f"#{issue_number}")
                 _a2a_issue_scene = _a2a_issue_scene or "default"
-                if is_plugin_mode() and _a2a_issue_scene:
+                if is_plugin_mode() and _a2a_issue_scene and not _skill_origin:
                     # 2026-10-10：去掉 != "default" —— 与 event_pipeline 主路径口径一致，
                     # default 场景 skill 改动在 a2a 路径同样生效
+                    # Issue #6233：仅在未点名目标技能时按场景节点绑定兜底。
                     _pipe_skill = resolve_skill_from_pipeline(repo_key, agent_name, scene_id=_a2a_issue_scene, user_id=_a2a_issue_uid)
                     if _pipe_skill:
                         skill_name = _pipe_skill
+                        _skill_origin = "bound"
                         # Issue #657/#1758: 统一 scope 判官，显式 skill_id 同样校验；
                         # 不匹配 → skill_resolve_failed 事件 + 400 结构化字段。
                         from src.domains.runtime.pipeline.event_pipeline import (
@@ -5554,6 +5606,7 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
                     _pipe_skill = resolve_skill_from_pipeline(repo_key, agent_name)
                     if _pipe_skill:
                         skill_name = _pipe_skill
+                        _skill_origin = "bound"
                         log.info(f"A2A (plugin): skill for {agent_name}={_pipe_skill}")
             except Exception as e:
                 log.warning(f"A2A: plugin skill lookup failed: {e}")
@@ -5575,6 +5628,7 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
                         _default_skill = _mapping.get(agent_name, "")
                         if _default_skill:
                             skill_name = _default_skill
+                            _skill_origin = "bound"
                             log.info(f"A2A: fallback skill for {agent_name}={_default_skill}")
                 except Exception as e:
                     log.warning(f"A2A: fallback skill lookup failed: {e}")
@@ -5594,6 +5648,13 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
         # Issue #3789：仅在确有降级/权威来源结论时写入，避免无条件空串（与 event_pipeline 同写法）
         if _skill_source:
             _payload["skill_source"] = _skill_source
+        # Issue #6233：目标技能随 a2a_event 落库（执行体可据此取正确 SKILL.md）。
+        if skill_name:
+            _payload["skill_name"] = skill_name
+        if skill_id:
+            _payload["skill_id"] = int(skill_id)
+        if _skill_origin:
+            _payload["skill_origin"] = _skill_origin
 
         evt = {
             "type": "a2a_event",
@@ -5607,6 +5668,13 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
             "_skill_path": skill_path,
             "payload": _payload,
         }
+        if _skill_origin:
+            evt["_skill_origin"] = _skill_origin
+            _evt_ext = evt.get("_env_extra")
+            if not isinstance(_evt_ext, dict):
+                _evt_ext = {}
+            _evt_ext["GRAPE_SKILL_ORIGIN"] = _skill_origin
+            evt["_env_extra"] = _evt_ext
         # Issue #4429：请求级 STRICT 覆盖随事件 env 下传（direct / worker 同源消费）。
         if _ws_strict is not None:
             _evt_ext = evt.get("_env_extra")

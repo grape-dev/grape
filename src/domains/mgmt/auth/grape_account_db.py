@@ -155,6 +155,26 @@ def _sync_um_platform_col(grape_user_id: str, provider: str, external_login: str
     return None
 
 
+def _classify_grape_account_conflict(err_str: str) -> "str | None":
+    """按 MySQL 1062 + 索引名分类建号 UNIQUE 冲突。
+
+    MySQL 文本为 ``Duplicate entry ... for key 'grape_accounts.uq_active_email'``，
+    不含 ``unique`` 字样；SQLite 文本为 ``UNIQUE constraint failed: grape_accounts.email``。
+    先认索引名（精确、不受方言文案影响），再保留 unique/duplicate/1062 文本兜底。
+    """
+    err = (err_str or "").lower()
+    if "uq_active_email" in err or "active_email" in err:
+        return "email_conflict"
+    if "uq_grape_accounts_username_lower" in err or "username_lower" in err:
+        return "username_conflict"
+    if "unique" in err or "duplicate" in err or "1062" in err:
+        if "email" in err:
+            return "email_conflict"
+        if "username" in err:
+            return "username_conflict"
+    return None
+
+
 def create_grape_account(
     username: str,
     email: str,
@@ -162,10 +182,11 @@ def create_grape_account(
     nickname: str = "",
     avatar_url: str = "",
     email_verified: bool = True,
-) -> "dict | None":
+) -> "dict | str | None":
     """创建 Grape 账号（邮箱验证码注册）。
 
-    返回 {"id": int, "username": str, "email": str} 或 None（冲突）。
+    返回 {"id": int, "username": str, "email": str}；
+    "username_conflict" / "email_conflict" 区分 UNIQUE 冲突；None（其他失败）。
     D12: email 空字符串转为 NULL 存储。
     P0-4: 邮箱验证码注册的账号 email_verified=1（邮箱已通过验证码验证）。
     Issue #372 R7: 无邮箱配置时 email_verified=False（无邮箱验证码验证，不应标记已验证）。
@@ -187,6 +208,10 @@ def create_grape_account(
             log.info(f"Grape account created: {username} (id={uid})")
             return {"id": uid, "username": username, "email": email or ""}
     except Exception as e:
+        conflict = _classify_grape_account_conflict(str(e))
+        if conflict:
+            log.warning(f"Create grape account conflict ({conflict}): {username} / {email}")
+            return conflict
         log.warning(f"Create grape account failed: {e}")
         return None
 
@@ -230,10 +255,11 @@ def create_grape_account_oauth(
             return {"id": uid, "username": username, "email": email_stored or ""}
     except Exception as e:
         err_str = str(e).lower()
-        if "unique" in err_str and "username" in err_str:
+        conflict = _classify_grape_account_conflict(err_str)
+        if conflict == "username_conflict":
             log.warning(f"Create grape account (OAuth) username conflict: {username}")
             return "username_conflict"
-        if "unique" in err_str and "email" in err_str:
+        if conflict == "email_conflict":
             log.warning(f"Create grape account (OAuth) email conflict: {email_stored}")
             return "email_conflict"
         log.warning(f"Create grape account (OAuth) failed: {e}")
@@ -596,8 +622,8 @@ def is_email_registered(email: str) -> bool:
     用户真实邮箱，也不可收信。
 
     BUG-3 修复：status=3（冷静期）邮箱仍占唯一索引，
-    需要参与冲突检查，否则 register 时 create_grape_account 因唯一约束失败返回 None，
-    最终导致 500 而非业务提示。
+    需要参与冲突检查，否则 register 时 create_grape_account 撞唯一约束返回
+    "email_conflict"，前置漏判只能靠落库冲突兜底而非前置精确提示（Issue #6188）。
 
     Issue #3469 C3：原先 WHERE 带 `email_is_placeholder=0` 过滤，把「占位账号后来
     绑定了真实邮箱」的行挡住了——但唯一索引只看 email 列，那行照样占键。于是别人用

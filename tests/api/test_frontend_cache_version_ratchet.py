@@ -23,7 +23,7 @@ FROZEN = {
         '.min.js': '1',
         'account-view.js': '74',
         'agent-view.js': '56',
-        'all-views.css': '190',
+        'all-views.css': '192',
         'api.js': '46',
         'app.css': '12',
         'app.js': '353',
@@ -31,7 +31,7 @@ FROZEN = {
         'auto-recovery.js': '2',
         'autopilot-view.js': '83',
         'browser-check.js': '1',
-        'chat-view.js': '74',
+        'chat-view.js': '75',
         'dashboard-view.js': '160',        'deeplink.js': '1',
         'echarts.min.js': '1',
         'event-view.js': '81',
@@ -40,7 +40,7 @@ FROZEN = {
         'feedback-dialog.js': '50',
         'host-status.js': '1',
         'im-channel.js': '58',
-        'issues-view.js': '97',
+        'issues-view.js': '98',
         'jquery.min.js': '1',
         'knowledge-view.js': '49',
         'login-view.js': '2',
@@ -173,7 +173,7 @@ def test_register_and_forgot_agree():
 # （版本, 指纹）对与上方 FROZEN（同一次提交）。
 
 # all-views.css 与其源的（页面版本, 内容指纹）配对登记
-ALL_VIEWS = ('190', '942276f1912ee8da')  # 重算: merge dev d957df6aed 进 sync 分支后实测指纹
+ALL_VIEWS = ('192', 'c01ff6856c7b56bc')  # 重算: batch 1207-7 并集后实测指纹
 # admin 三件：AdminView.vue（非 scoped，样式走 admin-view.css）+ 只被 admin chunk
 # 引用的 AdminChannels/AdminPlatforms（其 CSS 并入 admin-view.css，不进 all-views）
 ALL_VIEWS_EXCLUDED = {"AdminView.vue", "AdminChannels.vue", "AdminPlatforms.vue"}

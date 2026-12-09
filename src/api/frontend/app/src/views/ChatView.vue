@@ -1575,6 +1575,24 @@ function doSend() {
       }
     })
 }
+// Issue #6009：按服务端透传的稳定错误类别渲染专属提示（额度/上游超时/流式网络中断）。
+function modelErrorText(d) {
+  const code = (d && (d.error_code || d.category)) || ''
+  const keyMap = {
+    quota_exhausted: 'model_error.quota',
+    upstream_timeout: 'model_error.timeout',
+    stream_network: 'model_error.network',
+  }
+  const key = keyMap[code]
+  if (!key) return (d && d.text) || ''
+  let msg = t(key)
+  const extras = []
+  if (d.upstream_status) extras.push(t('model_error.upstream_status', { code: d.upstream_status }))
+  if (d.elapsed_ms != null) extras.push(t('model_error.elapsed', { sec: (Number(d.elapsed_ms) / 1000).toFixed(1) }))
+  if (extras.length) msg += ' ' + extras.join('，')
+  return msg
+}
+
 function finishStream(html, convId) {
   // 流式气泡转正：追加为普通 agent 消息（submit 失败/立即错误路径）
   // convId 给了且已切走 → 不写 UI（否则 A 会话的失败气泡会追加到 B 会话列表）
@@ -1636,7 +1654,7 @@ async function startStream(taskId, elId, convId) {
             upsertBubble(renderMarkdown(finalText) || t('no_reply'))
             streaming.value = null
           } else if (d.type === 'error') {
-            upsertBubble(renderMarkdown(d.text || '') || t('no_reply'))
+            upsertBubble(renderMarkdown(modelErrorText(d)) || t('no_reply'))
             streaming.value = null
           } else if (d.type === 'text' && d.text) {
             finalText += d.text

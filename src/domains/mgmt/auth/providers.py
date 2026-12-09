@@ -770,7 +770,7 @@ def get_user_info(provider: str, access_token: str) -> "dict | None":
                 f"（响应键={sorted(str(k) for k in user_info)[:10]}，"
                 f"卡 name_field={cfg['name_field']!r}）")
     _emails_ep = _channel_emails_endpoint(provider, cfg)
-    if _emails_ep and not result["email"]:
+    if _emails_ep:
         try:
             emails_resp = _req.get(
                 _emails_ep,
@@ -778,12 +778,22 @@ def get_user_info(provider: str, access_token: str) -> "dict | None":
             )
             emails_resp.raise_for_status()
             emails = emails_resp.json()
-            # 取 primary + verified 的邮箱
-            for e in emails:
-                if e.get("primary") and e.get("verified"):
-                    result["email"] = e.get("email", "")
-                    result["email_verified"] = True
-                    break
+            if not result["email"]:
+                # /user 未返回邮箱：取 primary + verified 的邮箱
+                for e in emails:
+                    if e.get("primary") and e.get("verified"):
+                        result["email"] = e.get("email", "")
+                        result["email_verified"] = True
+                        break
+            else:
+                # Issue #6188：/user 已返回邮箱时，按 /user/emails 复核 verified 位
+                # （GitHub /user 默认不返回 email_verified，不能只凭 /user 判归属）。
+                _target = str(result["email"]).strip().lower()
+                for e in emails:
+                    if (str(e.get("email") or "").strip().lower() == _target
+                            and e.get("verified")):
+                        result["email_verified"] = True
+                        break
         except Exception as e:
             log.warning(f"Get GitHub emails for {result.get('external_login')} failed: {e}")
 
