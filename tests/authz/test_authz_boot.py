@@ -1,4 +1,4 @@
-﻿"""authz 第 5 进程 · 启动与库结构冒烟。"""
+"""authz 第 5 进程 · 启动与库结构冒烟。"""
 
 import pytest
 from fastapi.testclient import TestClient
@@ -9,10 +9,8 @@ EXPECTED_TABLES = {
     "grape_t_auth_bundle_capability",
     "grape_t_auth_capability",
     "grape_t_auth_binding",
-    "grape_t_auth_org_repo",
     "grape_t_auth_meta",
     "grape_t_auth_decision_log",
-    "grape_t_auth_schema_migrations",
 }
 
 
@@ -54,20 +52,16 @@ def test_schema_has_all_tables(auth_db):
     assert not missing, f"missing tables: {sorted(missing)}"
 
 
-def test_migration_is_idempotent(auth_db):
+def test_init_is_idempotent(auth_db):
     from src.domains.authz import db
 
     db.init()
-    first = db.conn().execute(
-        "SELECT COUNT(*) AS n FROM grape_t_auth_schema_migrations"
-    ).fetchone()["n"]
+    first = set(db.conn().table_names())
     db.reset()
     db.init()
-    second = db.conn().execute(
-        "SELECT COUNT(*) AS n FROM grape_t_auth_schema_migrations"
-    ).fetchone()["n"]
-    assert first == 3
-    assert second == 3
+    second = set(db.conn().table_names())
+    assert {t for t in first if t.startswith("grape_t_auth_")} == EXPECTED_TABLES
+    assert second == first
 
 
 def test_subject_rejects_unknown_kind(auth_db):

@@ -1,6 +1,6 @@
-﻿"""authz 域 · 授权真源表结构（grape_t_auth_* · 9 张业务表 + 1 张迁移台账）。
+"""authz 域 · 授权真源表结构（grape_t_auth_* · 7 张业务表）。
 
-口径（与 permission-model-v2.md 对齐）：
+口径（与 permission-model-v2.2 对齐）：
 - 表名统一 `grape_t_auth_` 前缀；
 - 主键 VARCHAR(36)，应用侧生成 UUID，禁自增；
 - 时间列用 DOUBLE（epoch 秒），仅用于审计与 binding 有效期；
@@ -12,8 +12,6 @@ DDL 语句同时兼容 SQLite（本地/测试）与 MySQL（部署）：MySQL �
 """
 
 from __future__ import annotations
-
-MIGRATIONS_TABLE = "grape_t_auth_schema_migrations"
 
 DDL_STATEMENTS: list[str] = [
     # 主体（3 种 kind + 归属属性，无时间维度）
@@ -92,16 +90,8 @@ DDL_STATEMENTS: list[str] = [
       CHECK (valid_until IS NULL OR valid_until >= valid_from)
     )
     """,
-    # 组织仓库投影（真源在 grape 的 managed_repos，D25）
-    """
-    CREATE TABLE IF NOT EXISTS grape_t_auth_org_repo (
-      org_id       VARCHAR(64)  NOT NULL,
-      repo_key     VARCHAR(255) NOT NULL,
-      default_read INTEGER      NOT NULL DEFAULT 0,
-      PRIMARY KEY (org_id, repo_key)
-    )
-    """,
-    # 键值元数据：binding_version / org_default:<org>
+    # 组织仓库默认：放 meta（repo_default:<org>:<repo>），不再建投影表
+    # 键值元数据：binding_version / org_default:<org> / repo_default:<org>:<repo>
     """
     CREATE TABLE IF NOT EXISTS grape_t_auth_meta (
       k VARCHAR(128) NOT NULL,
@@ -124,15 +114,6 @@ DDL_STATEMENTS: list[str] = [
       reason          VARCHAR(48)  NOT NULL,
       matched         VARCHAR(255) NOT NULL DEFAULT '',
       PRIMARY KEY (id)
-    )
-    """,
-    # 迁移台账（独立库，独立台账）
-    """
-    CREATE TABLE IF NOT EXISTS grape_t_auth_schema_migrations (
-      version    VARCHAR(16)  NOT NULL,
-      name       VARCHAR(128) NOT NULL,
-      applied_at DOUBLE       NOT NULL,
-      PRIMARY KEY (version)
     )
     """,
 ]

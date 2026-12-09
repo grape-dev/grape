@@ -1,13 +1,10 @@
-﻿"""authz 域 · 独立库连接与迁移（grape_auth）。
+"""authz 域 · 表连接与幂等初始化（auth 表落 mgmt 库）。
 
-为什么不在 `src/api/db_setup.py` 里登记迁移：
-- `db_setup` 管理的是既有共享库（mgmt/runtime/insight）的迁移台账；
-- authz 是**第 4 个独立库**，DSN 与台账都与前者不同，塞进共享执行器会跑到错库上。
-因此本域自带一份极小的版本化迁移（幂等 + 台账），口径对齐 AGENTS §7：
-版本号 12 位、Name 可读、fn 幂等、失败抛出（不盖章、下次重试）。
+DDL 与 mgmt 同库不同表：`init()` 只做 CREATE IF NOT EXISTS + 补列，不维护
+auth 自己的迁移台账；表结构版本由 mgmt 的迁移台账统一登记。
 
 配置：
-- `GRAPE_AUTHZ_DSN=mysql://user:pass@host:3306/grape_auth`（部署）
+- `GRAPE_AUTHZ_DSN=mysql://user:pass@host:3306/grape_dev_mgmt`（部署）
 - `GRAPE_AUTHZ_DB=<path.sqlite>`（本地/测试，默认 `grape_authz.sqlite`）
 """
 
@@ -16,14 +13,12 @@ from __future__ import annotations
 import os
 import sqlite3
 import threading
-import time
-from typing import Any, Callable
+from typing import Any
 from urllib.parse import unquote, urlparse
 
 from src.domains.authz.schema import (
     DDL_STATEMENTS,
     INDEX_STATEMENTS,
-    MIGRATIONS_TABLE,
     MYSQL_INDEX_DUPLICATE_ERRNO,
 )
 
@@ -198,34 +193,10 @@ def _add_binding_layer(conn: _Conn) -> None:
             conn.execute("ALTER TABLE grape_t_auth_binding ADD COLUMN layer TEXT NULL")
     conn.commit()
 
-def _migrations() -> list[tuple[str, str, Callable[[_Conn], None]]]:
-    return [
-        ("202612070001", "authz-init-9-tables", _init_schema),
-        ("202612070002", "authz-drop-deny-rule", _drop_deny_rule),
-        (SCHEMA_VERSION, "authz-binding-layer", _add_binding_layer),
-    ]
-
-
-def migrate(conn: _Conn) -> list[str]:
-    """执行未盖章迁移，返回本次执行的版本号。"""
-    conn.execute(
-        f"CREATE TABLE IF NOT EXISTS {MIGRATIONS_TABLE} ("
-        " version VARCHAR(16) NOT NULL, name VARCHAR(128) NOT NULL,"
-        " applied_at DOUBLE NOT NULL, PRIMARY KEY (version))"
-    )
-    applied = {r["version"] for r in conn.execute(f"SELECT version FROM {MIGRATIONS_TABLE}").fetchall()}
-    done: list[str] = []
-    for version, name, fn in _migrations():
-        if version in applied:
-            continue
-        fn(conn)
-        conn.execute(
-            f"INSERT INTO {MIGRATIONS_TABLE}(version, name, applied_at) VALUES(?,?,?)",
-            (version, name, time.time()),
-        )
-        conn.commit()
-        done.append(version)
-    return done
+def _ensure_schema(conn: _Conn) -> None:
+    _init_schema(conn)
+    _drop_deny_rule(conn)
+    _add_binding_layer(conn)
 
 
 def init(target_override: str | None = None) -> _Conn:
@@ -236,7 +207,7 @@ def init(target_override: str | None = None) -> _Conn:
             return _conn
         _conn = _Conn(target_override or target())
         _dialect = _conn.dialect
-        migrate(_conn)
+        _ensure_schema(_conn)
         return _conn
 
 

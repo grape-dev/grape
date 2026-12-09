@@ -1,4 +1,4 @@
-"""B3 默认档回填：managed_repos → org_repo；组织 → org_default=members。
+﻿"""B3 默认档回填：managed_repos → meta.repo_default；组织 → org_default=members。
 
 默认 dry-run；--apply 才写。幂等；写库前建议先 dump 备份。
 只读 mgmt 的受管仓库事实；auth 不反向依赖业务（本脚本是运维侧 glue，不在服务内）。
@@ -57,8 +57,8 @@ def main() -> int:
         with au.cursor() as cur:
             for r in repos:
                 cur.execute(
-                    "REPLACE INTO grape_t_auth_org_repo(org_id,repo_key,default_read) VALUES(%s,%s,1)",
-                    (str(r["org_id"]), str(r["repo_name"])),
+                    "REPLACE INTO grape_t_auth_meta(k,v) VALUES(%s,'1')",
+                    (f"repo_default:{r['org_id']}:{r['repo_name']}",),
                 )
             for org in orgs:
                 cur.execute("DELETE FROM grape_t_auth_meta WHERE k=%s", (f"org_default:{org}",))
@@ -66,8 +66,8 @@ def main() -> int:
                             (f"org_default:{org}",))
         au.commit()
         with au.cursor() as cur:
-            cur.execute("SELECT COUNT(*) AS n FROM grape_t_auth_org_repo")
-            print("  org_repo rows:", cur.fetchone()["n"])
+            cur.execute("SELECT COUNT(*) AS n FROM grape_t_auth_meta WHERE k LIKE 'repo_default:%'")
+            print("  repo_default rows:", cur.fetchone()["n"])
             cur.execute("SELECT COUNT(*) AS n FROM grape_t_auth_meta WHERE k LIKE 'org_default:%'")
             print("  org_default rows:", cur.fetchone()["n"])
         au.close()

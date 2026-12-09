@@ -477,17 +477,14 @@ def org_default(org_id: str) -> str:
 
 
 def add_org_repo(org_id: str, repo_key: str, default_read: bool = True) -> None:
+    """记录单仓默认（selected/members 白名单）；真源仍是 managed_repos，这里只存开关。"""
     c = db.conn()
+    key = f"repo_default:{org_id}:{repo_key}"
+    value = "1" if default_read else "0"
     if c.dialect == "mysql":
-        c.execute(
-            "REPLACE INTO grape_t_auth_org_repo(org_id,repo_key,default_read) VALUES(?,?,?)",
-            (org_id, repo_key, 1 if default_read else 0),
-        )
+        c.execute("REPLACE INTO grape_t_auth_meta(k,v) VALUES(?,?)", (key, value))
     else:
-        c.execute(
-            "INSERT OR REPLACE INTO grape_t_auth_org_repo(org_id,repo_key,default_read) VALUES(?,?,?)",
-            (org_id, repo_key, 1 if default_read else 0),
-        )
+        c.execute("INSERT OR REPLACE INTO grape_t_auth_meta(k,v) VALUES(?,?)", (key, value))
     c.commit()
 
 
@@ -609,12 +606,12 @@ def default_caps(subject: dict, scope_ref: str) -> set[str]:
         return set()
     # FR-06：默认档必须校验仓库归属——归属未知即 fail-closed（all 也不放行）
     row = db.conn().execute(
-        "SELECT default_read FROM grape_t_auth_org_repo WHERE org_id=? AND repo_key=?",
-        (org, repo),
+        "SELECT v FROM grape_t_auth_meta WHERE k=?", (f"repo_default:{org}:{repo}",)
     ).fetchone()
     if not row:
         return set()
-    if mode in ("selected", "members") and not int(row["default_read"]):
+    default_read = str(row["v"]) != "0"
+    if mode in ("selected", "members") and not default_read:
         return set()
     if not _is_member(subject, org):
         return set()
