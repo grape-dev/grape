@@ -115,7 +115,12 @@
         },
         "args": {
           "type": "array",
-          "items": { "type": "string" }
+          "maxItems": 32,
+          "items": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_.:/=@+,-]{1,256}$",
+            "description": "结构化白名单参数：不含空白/引号/shell 元字符与代码执行原语"
+          }
         },
         "url": {
           "type": "string",

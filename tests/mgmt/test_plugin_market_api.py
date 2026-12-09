@@ -160,6 +160,25 @@ class TestPackageGate:
         assert "大小上限" in r.json()["detail"]["message"]
 
 
+class TestProbeRequiresAdmin:
+    """过渡期闸门：探测会以子进程执行命令，普通用户不得开启 probe。"""
+
+    def test_validate_probe_true_for_normal_user_403(self):
+        r = client.post(
+            "/api/plugin-market/validate",
+            json={"manifest": self._manifest_factory(), "probe": True},
+            headers={"Authorization": f"Bearer {_token()}"})
+        assert r.status_code == 403
+
+    def test_validate_package_probe_true_for_normal_user_403(self):
+        r = client.post(
+            "/api/plugin-market/validate-package",
+            data={"probe": "true"},
+            files={"file": ("plugin.zip", _zip_bytes(self._manifest_factory()), "application/zip")},
+            headers={"Authorization": f"Bearer {_token()}"})
+        assert r.status_code == 403
+
+
 class TestRouteContract:
     def test_validate_package_route_is_sync_for_threadpool(self):
         import inspect
