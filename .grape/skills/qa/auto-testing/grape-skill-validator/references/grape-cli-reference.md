@@ -70,7 +70,6 @@ grape commands     # 验证命令树可用
 | `git-repo repo --owner --repo` | GET | `/api/git-repo/{owner}/{repo}` | 只读 |
 | `git-repo branches --owner --repo [--per_page=50]` | GET | `/api/git-repo/{owner}/{repo}/branches` | 只读 |
 | `git-repo commits --owner --repo [--per_page=20]` | GET | `/api/git-repo/{owner}/{repo}/commits` | 只读 |
-| `git-repo commits --owner --repo --sha <ref> [--per_page=20]` | GET | `/api/git-repo/{owner}/{repo}/commits` | 只读（--sha 按 PR 分支/head、tag 或 commit sha 过滤；缺省=默认分支） |
 | `git-repo contents --owner --repo --path [--ref] [--raw]` | GET | `/api/git-repo/{owner}/{repo}/contents/{path}` | 只读 |
 | `git-repo contents root --owner --repo [--ref]` | GET | `/api/git-repo/{owner}/{repo}/contents` | 只读 |
 | `git-repo tree --owner --repo [--ref] [--depth=single]` | GET | `/api/git-repo/{owner}/{repo}/tree` | 只读 |
@@ -91,8 +90,6 @@ grape commands     # 验证命令树可用
 | `git-repo pulls comments list --owner --repo --number` | GET | `/api/git-repo/{owner}/{repo}/pulls/{number}/comments` | 只读 |
 | `git-repo pulls comments create --owner --repo --number --json` | POST | `/api/git-repo/{owner}/{repo}/pulls/{number}/comments` | 变更 |
 | `git-repo pulls files --owner --repo --number` | GET | `/api/git-repo/{owner}/{repo}/pulls/{number}/files` | 只读 |
-
-> ⚠️ commits 的 ref 过滤用 `--sha <ref>`；`--ref` 仅适用于 contents/tree，误用于 commits 会报 No such option '--ref'。
 
 > v0.2.x 路径前缀 `/api/repos/` → `/api/git-repo/`；`--provider` 已移除。
 

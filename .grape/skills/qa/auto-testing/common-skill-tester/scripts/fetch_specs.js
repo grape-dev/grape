@@ -14,7 +14,7 @@
  *   node fetch_specs.js --type test              # 只拉功能测试点
  *   node fetch_specs.js --type audit             # 只拉安全审计规则
  *   node fetch_specs.js <url> --type lint        # 指定自定义 URL（不走 API 回退）
- *   node fetch_specs.js --type lint -o "$RUN/checks.json"   # 拉取并保存到文件
+ *   node fetch_specs.js --type lint -o /tmp/checks.json   # 拉取并保存到文件
  *   node fetch_specs.js --help                   # 显示用法
  *
  * 退出码: 0=成功 1=失败
