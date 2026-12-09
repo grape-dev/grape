@@ -48,6 +48,9 @@ from src.domains.mgmt.autopilot_state import (  # noqa: E402
 from src.domains.runtime.engine import payload_guard as _payload_guard  # noqa: E402
 from src.domains.runtime.engine import payload_dispatch_guard as _payload_guard_ledger  # noqa: E402
 
+# Issue #6146 QA P2：活跃任务状态与 kernel 单一事实源对齐，禁止本模块另写一份。
+from src.kernel.task_states import ACTIVE_TASK_STATUSES  # noqa: E402
+
 # autopilot_executions 归 runtime 域（configs/table_ownership.json）。三库拓扑下
 # 手动触发跑在 mgmt 进程（grape-server），进程库（session_manager.db）是 mgmt 库，
 # 表不在 → 1146「Table doesn't exist」，execution 永远建不出来（定时触发在 worker
@@ -148,6 +151,49 @@ ERROR_BINDING_STALE = "BINDING_STALE"     # 绑定 uid/id 在 agent_runtimes 中
 ERROR_TMP_HEADROOM_EXHAUSTED = "TMP_HEADROOM_EXHAUSTED"
 _ENV_FAILURE_CODES = (ERROR_ENGINE_OFFLINE, ERROR_BINDING_STALE,
                       ERROR_TMP_HEADROOM_EXHAUSTED)
+
+# Issue #6146：autopilot 轮询超时的三类归因错误码。
+# - queue_wait_timeout：从未被认领（排队饿死），由 queue_starve 硬阈值或轮询兜底收口；
+# - tool_call_hung：已认领且 tool_exec 阶段无返回，工具调用卡死；
+# - task_runtime_timeout：已认领并真实跑满轮询时长。
+ERROR_QUEUE_WAIT_TIMEOUT = "queue_wait_timeout"
+ERROR_TOOL_CALL_HUNG = "tool_call_hung"
+ERROR_TASK_RUNTIME_TIMEOUT = "task_runtime_timeout"
+
+# 轮询默认超时：必须大于排队硬阈值（queue_starve 1800s），让「排队饿死」先定案。
+# Issue #6146：长尾巡检单独一档（5400s），可用环境变量覆盖。
+DEFAULT_AUTOPILOT_POLL_TIMEOUT_SECONDS = 5400
+
+# 最小运行时长保护：认领后不足该秒数一律不杀（认领即终止竞速止血）。
+DEFAULT_AUTOPILOT_MIN_RUNTIME_SECONDS = 60
+
+
+def _autopilot_poll_timeout() -> int:
+    """轮询超时（秒）：允许部署级环境变量覆盖，非法值回退默认。"""
+    raw = (os.environ.get("AUTOPILOT_POLL_TIMEOUT_SECONDS") or "").strip()
+    if raw:
+        try:
+            v = int(float(raw))
+            if v > 0:
+                return v
+        except Exception as e:  # noqa: BLE001 - 非法覆盖值回退默认并留痕
+            log.debug(
+                f"autopilot: invalid AUTOPILOT_POLL_TIMEOUT_SECONDS={raw!r}: {e}")
+    return DEFAULT_AUTOPILOT_POLL_TIMEOUT_SECONDS
+
+
+def _autopilot_min_runtime() -> int:
+    """最小运行时长保护窗口（秒），允许环境变量覆盖。"""
+    raw = (os.environ.get("AUTOPILOT_MIN_RUNTIME_SECONDS") or "").strip()
+    if raw:
+        try:
+            v = int(float(raw))
+            if v >= 0:
+                return v
+        except Exception as e:  # noqa: BLE001 - 非法覆盖值回退默认并留痕
+            log.debug(
+                f"autopilot: invalid AUTOPILOT_MIN_RUNTIME_SECONDS={raw!r}: {e}")
+    return DEFAULT_AUTOPILOT_MIN_RUNTIME_SECONDS
 
 # ── Issue #3963：repo-dispatch 租约争用（同仓 enqueue busy）归类为「瞬态」──────────
 #
@@ -750,6 +796,29 @@ def _execute_autopilot_agent(repo_key: str, task: dict, exec_id: int):
             log_injection_audit(log, f"Autopilot exec {exec_id}", _audit)
         except Exception as _e:
             log.warning(f"Autopilot exec {exec_id}: inject custom_fields failed: {_e}")
+        if _cf_injected:
+            # Issue #6146：显式记录本次注入的自定义变量名，供 hermes ACP 环境白名单
+            # 放行 is_secret=true 字段（自定义名不受 REPO_/GRAPE_ 前缀约束）。
+            try:
+                from src.kernel.scene_custom_env import CUSTOM_ENV_ALLOW_KEY
+                _prev_allow = {}
+                try:
+                    _prev_raw = json.loads(env_extra.get(CUSTOM_ENV_ALLOW_KEY) or "{}")
+                except Exception:
+                    _prev_raw = {}
+                if isinstance(_prev_raw, list):
+                    _prev_allow = {str(n): env_extra.get(str(n), "")
+                                   for n in _prev_raw if n}
+                elif isinstance(_prev_raw, dict):
+                    _prev_allow = {str(k): v for k, v in _prev_raw.items() if k}
+                # 新版清单登记 name→value，executor 只取登记值，不再回读 proc_env
+                # 同名键（防止未注入的大写敏感键被清单名顺带带进沙箱，Issue #6146 QA）。
+                _prev_allow.update({str(n): env_extra.get(str(n), "")
+                                    for n in _cf_injected if n})
+                env_extra[CUSTOM_ENV_ALLOW_KEY] = json.dumps(
+                    _prev_allow, ensure_ascii=False)
+            except Exception as _allow_e:
+                log.warning(f"Autopilot exec {exec_id}: write custom env allow-list failed: {_allow_e}")
         if _cf_injected or _cf_skipped:
             log.info(
                 f"Autopilot exec {exec_id}: custom env injected={len(_cf_injected)} "
@@ -1847,18 +1916,131 @@ def _backoff_active(task: dict, now=None) -> bool:
         return False
     return (now if now is not None else _scheduler_now()) < until
 
-def _create_execution(task_id: int, agent_type: str, params_json: str = "") -> int:
+# 终态集合：NOT IN 本集合即「非终态/活跃」。#6146 QA：变量名原为 _EXEC_ACTIVE_*
+# 但存的是终态，名实不符易误用，改按实义命名。
+_EXEC_TERMINAL_STATUSES = ("success", "failed", "cancelled", "skipped")
+
+# 库级单飞 MySQL 命名锁（连接级 GET_LOCK）等待上限。并发主控同时到点派发时，
+# 后者在这一步串行等待前者「查重+插入」完成，而不是各自快照读后重复插入。
+_AUTOPILOT_SINGLE_FLIGHT_LOCK_TIMEOUT = 10
+
+
+def _autopilot_run_active_clause(alias: str = "e") -> str:
+    return (f"{alias}.status NOT IN (" +
+            ",".join("?" * len(_EXEC_TERMINAL_STATUSES)) + ")")
+
+
+def _single_flight_lock_name(task_id: int) -> str:
+    return f"grape:autopilot:exec:single_flight:{int(task_id)}"
+
+
+def _single_flight_insert(task_id: int, agent_type: str, params_json: str,
+                          now_str: str) -> int:
+    """库级单飞插入；返回 execution_id，0 = 已有非终态执行/活跃 agent_task。
+
+    方言：外层 `FROM (SELECT 1 AS _one) AS _rows` 派生表——MySQL 的 WHERE 依附表
+    表达式，`INSERT ... SELECT ... WHERE NOT EXISTS` 无 FROM 会报 1064；派生表带别名
+    在 MySQL/MariaDB/SQLite 上均成立（SQLite 虽容忍无 FROM 的 WHERE，但不作为门禁口径）。
+
+    并发：MySQL 上 NOT EXISTS 是快照读，仅靠它无法阻止双主控同时插入。先取
+    **连接级命名锁** `GET_LOCK(task_id)`，再在同一连接内「查重+插入」，把两个主控
+    串行化；SQLite 由调度协程与 db_lock 串行，无需命名锁。锁/连接都是池外专用，
+    finally 必释放并真关，避免会话残留持锁。
+    """
+    _synthetic_issue = f"{_AUTOPILOT_ISSUE_ID_PREFIX}{task_id}"
+    _guard_sql = (
+        "INSERT INTO autopilot_executions "
+        "(task_id, status, retry_count, started_at, created_at, agent_type, params_json) "
+        "SELECT ?, 'running', 0, ?, ?, ?, ? "
+        "FROM (SELECT 1 AS _one) AS _rows "
+        "WHERE NOT EXISTS ("
+        "SELECT 1 FROM autopilot_executions e WHERE e.task_id=? AND " +
+        _autopilot_run_active_clause("e") + ") "
+        "AND NOT EXISTS ("
+        "SELECT 1 FROM agent_tasks t WHERE t.issue_id=? AND t.status IN ("
+        + ",".join("?" * len(ACTIVE_TASK_STATUSES)) + "))"
+    )
+    _params = (task_id, now_str, now_str, agent_type, params_json or "",
+               task_id, *_EXEC_TERMINAL_STATUSES, _synthetic_issue,
+               *ACTIVE_TASK_STATUSES)
+
+    from src.kernel.mysql_compat import get_db_backend
+    if get_db_backend() != "mysql":
+        with _rt_cursor_for("runtime", write=True) as c:
+            c.execute(_guard_sql, _params)
+            if int(c.rowcount or 0) <= 0:
+                log.info(
+                    f"Autopilot: task {task_id} single-flight blocked "
+                    f"(active execution or agent_task exists), refuse new execution")
+                return 0
+            return int(c.lastrowid or 0)
+
+    from src.kernel import db_registry as _db_reg
+    _lock = _single_flight_lock_name(task_id)
+    # Issue #6146 QA P1：按 route 取池外专用连接。只有 runtime 域自有 DSN 时才允许
+    # new_connection；单库 MySQL（仅 DEVOPS_DB_*、无 GRAPE_DSN_RUNTIME）里该调用会
+    # 抛 RuntimeError: domain 'runtime' 无自有 DSN，autopilot 每 tick 建不出 execution。
+    # 单库/本域回落进程库专用连接（GET_LOCK 仍需与 INSERT 同一物理连接），并显式 commit。
+    if _db_reg.uses_own_dsn("runtime"):
+        _conn = _db_reg.new_connection("runtime", autocommit=True, pooled=False)
+        _autocommit = True
+    else:
+        from src.kernel.session_manager import db as _pdb
+        _conn = _pdb.dedicated_connection()
+        _autocommit = False
+    try:
+        _cur = _conn.cursor()
+        _cur.execute("SELECT GET_LOCK(?, ?)",
+                     (_lock, _AUTOPILOT_SINGLE_FLIGHT_LOCK_TIMEOUT))
+        _got = _cur.fetchone()
+        if not _got or int(_got[0] or 0) != 1:
+            log.warning(
+                f"Autopilot: task {task_id} single-flight lock not acquired "
+                f"(another master creating execution), refuse new execution")
+            return 0
+        try:
+            _cur.execute(_guard_sql, _params)
+            if int(_cur.rowcount or 0) <= 0:
+                log.info(
+                    f"Autopilot: task {task_id} single-flight blocked "
+                    f"(active execution or agent_task exists), refuse new execution")
+                return 0
+            _exec_id = int(_cur.lastrowid or 0)
+            if not _autocommit:
+                _conn.commit()
+            return _exec_id
+        finally:
+            try:
+                _cur.execute("SELECT RELEASE_LOCK(?)", (_lock,))
+            except Exception as _re:  # noqa: BLE001 - 释放失败不掩盖业务结果
+                log.debug(f"Autopilot: release single-flight lock failed: {_re}")
+    finally:
+        try:
+            _conn.close()
+        except Exception as _ce:  # noqa: BLE001 - 释放失败不掩盖业务结果
+            log.debug(f"Autopilot: close conn failed: {_ce}")
+
+
+def _create_execution(task_id: int, agent_type: str, params_json: str = "",
+                      *, single_flight: bool = False) -> int:
     """创建执行记录，返回 execution_id。params_json 记录本次一次性触发参数。
 
     Issue #3763：缺表属拓扑/迁移缺陷，必须 fail-fast（AutopilotSchemaError，含表名与
     期望域），并 `from` 保留原始异常；不得以普通运行期异常被 _execute_task 外层吞掉。
+
+    Issue #6146：``single_flight=True`` 时在**入库语句内**按同一 autopilot task_id
+    做库级单飞——存在非终态 execution（或同任务仍有活跃 agent_task）则不插入、返回 0。
+    进程内 ``_RUNNING_TASKS`` 在多主控/重启窗口失效；MySQL 侧再叠加连接级命名锁
+    （见 `_single_flight_insert`）保证跨进程并行安全。
     """
     now_str = datetime.now().astimezone().isoformat()
     _assert_autopilot_executions_table()
-    # 写路径走 runtime 域游标（#2075）：三库拓扑取 runtime 自有 DSN（autocommit）；
-    # 本地路由由 write=True 自动提交，禁止再显式 db.commit()。
-    with _rt_cursor_for("runtime", write=True) as c:
-        try:
+    try:
+        if single_flight:
+            return _single_flight_insert(task_id, agent_type, params_json, now_str)
+        # 写路径走 runtime 域游标（#2075）：三库拓扑取 runtime 自有 DSN（autocommit）；
+        # 本地路由由 write=True 自动提交，禁止再显式 db.commit()。
+        with _rt_cursor_for("runtime", write=True) as c:
             c.execute(
                 "INSERT INTO autopilot_executions "
                 "(task_id, status, retry_count, started_at, created_at, agent_type, params_json) "
@@ -1866,13 +2048,13 @@ def _create_execution(task_id: int, agent_type: str, params_json: str = "") -> i
                 (task_id, now_str, now_str, agent_type, params_json or "")
             )
             return c.lastrowid
-        except Exception as e:
-            if _is_missing_table_error(e):
-                raise AutopilotSchemaError(
-                    f"{_AUTOPILOT_EXECUTIONS_TABLE} 表缺失（期望域="
-                    f"{_AUTOPILOT_EXECUTIONS_DOMAIN}）：创建执行记录失败；原始异常: {e}"
-                ) from e
-            raise
+    except Exception as e:
+        if _is_missing_table_error(e):
+            raise AutopilotSchemaError(
+                f"{_AUTOPILOT_EXECUTIONS_TABLE} 表缺失（期望域="
+                f"{_AUTOPILOT_EXECUTIONS_DOMAIN}）：创建执行记录失败；原始异常: {e}"
+            ) from e
+        raise
 
 def _update_execution(exec_id: int, status: str, result: str = "", error: str = "",
                       retry_count: Optional[int] = None):
@@ -2252,6 +2434,80 @@ def _get_exec_agent_task(c, exec_id, agent_task_id="", started_at="", created_at
             return _r
     return None
 
+def _classify_poll_timeout(c, exec_id: int, task_id, status: str,
+                           started_at: str, created_at: str,
+                           timeout: int) -> dict:
+    """Issue #6146：轮询超时三类归因 + 文案（排队秒数/候选引擎数/静默秒数）。
+
+    返回 ``{error_code, text, runtime_sec, recent_claim}``：
+    - 从未认领（queued/dispatched 或 started_at 空）→ ``queue_wait_timeout``；
+    - 已认领但最后一条有效消息是 tool_use（tool_exec 无返回）→ ``tool_call_hung``；
+    - 其余已跑满 → ``task_runtime_timeout``。
+    """
+    import time as _time
+    _now = _time.time()
+    _started = _parse_iso_aware(started_at)
+    if not started_at or str(status or "") in ("queued", "dispatched"):
+        _created = _parse_iso_aware(created_at)
+        _waited = max(0.0, _now - _created.timestamp()) if _created else float(timeout)
+        _probe_row = None
+        try:
+            _probe_row = c.execute(
+                "SELECT pool_tag, pool_agent_type, repo_key, user_id, created_at "
+                "FROM agent_tasks WHERE id=?", (str(task_id),)).fetchone()
+        except Exception:
+            _probe_row = None
+        _tag = ""
+        _repo = ""
+        _uid = 0
+        if _probe_row:
+            _tag = (_probe_row[0] or _probe_row[1] or "").strip()
+            _repo = _probe_row[2] or ""
+            _uid = int(_probe_row[3] or 0)
+            _created2 = _parse_iso_aware(_probe_row[4])
+            if _created2:
+                _waited = max(0.0, _now - _created2.timestamp())
+        _text = (f"排队未认领达到轮询超时 {int(timeout)}s："
+                 f"waited_seconds={int(_waited)} reason_code={ERROR_QUEUE_WAIT_TIMEOUT}")
+        try:
+            from src.domains.runtime.engine import queue_starve as _qs
+            _probe = _qs.probe_claim_candidates(
+                c, pool_tag=_tag, repo_key=_repo, user_id=_uid)
+            # 文案里的「硬阈值」必须是排队硬阈值（默认 1800s），不能拿轮询超时
+            # （默认 5400s）冒充——两者分属不同层，错位会让「排队饿死」的处置
+            # 指向错误阈值（Issue #6146 QA P2）。
+            _hard_cancel = int(_qs.thresholds()[1])
+            _text = _qs.timeout_text(_probe, _waited, _hard_cancel)
+        except Exception as _qe:  # noqa: BLE001 - 候选探测失败仍保留基础文案
+            log.debug(f"Autopilot poll exec {exec_id}: probe candidates failed: {_qe}")
+        return {"error_code": ERROR_QUEUE_WAIT_TIMEOUT, "text": _text,
+                "runtime_sec": 0.0, "recent_claim": False}
+    _runtime_sec = max(0.0, _now - _started.timestamp()) if _started else 0.0
+    _last_type = ""
+    _last_at = ""
+    try:
+        _msg = c.execute(
+            "SELECT type, created_at FROM task_messages WHERE task_id=? "
+            "AND type IN ('tool_use','tool_result','text','reasoning','step_finish','done','error') "
+            "ORDER BY seq DESC LIMIT 1", (str(task_id),)).fetchone()
+        if _msg:
+            _last_type = str(_msg[0] or "")
+            _last_at = str(_msg[1] or "")
+    except Exception as _me:  # noqa: BLE001
+        log.debug(f"Autopilot poll exec {exec_id}: read last progress failed: {_me}")
+    if _last_type == "tool_use":
+        _last_ts = _parse_iso_aware(_last_at)
+        _silent = max(0.0, _now - _last_ts.timestamp()) if _last_ts else _runtime_sec
+        return {"error_code": ERROR_TOOL_CALL_HUNG,
+                "text": (f"工具调用卡死：tool_exec 阶段连续静默 {int(_silent)}s "
+                         f"（任务运行 {int(_runtime_sec)}s，轮询超时 {int(timeout)}s）"),
+                "runtime_sec": _runtime_sec, "recent_claim": False}
+    return {"error_code": ERROR_TASK_RUNTIME_TIMEOUT,
+            "text": (f"任务运行超时：已运行 {int(_runtime_sec)}s 达到轮询超时 "
+                     f"{int(timeout)}s"),
+            "runtime_sec": _runtime_sec, "recent_claim": False}
+
+
 async def _poll_dispatched_completion(exec_id: int, timeout: int = 3600,
                                      poll_interval: float = 10.0) -> str:
     """轮询 dispatched 状态的 exec 等待 worker 完成执行。
@@ -2365,8 +2621,13 @@ async def _poll_dispatched_completion(exec_id: int, timeout: int = 3600,
 
     # 超时：Issue #3741——先把仍活跃的 agent_task 收口并释放引擎槽位，再写 exec failed。
     # 旧实现只写 exec failed，任务仍 running → 独占引擎被空转任务长期占用（报告 1.5h）。
+    # Issue #6146：收口前先按形态归因（排队饿死 / 工具卡死 / 真跑满），并加最小运行
+    # 时长保护（认领后 <60s 不杀，避免认领与轮询终止竞速）。
     _stuck_task_id = None
     _expected_started_at = ""
+    _timeout_profile = {"error_code": ERROR_TASK_RUNTIME_TIMEOUT,
+                        "text": f"任务运行超时达到轮询上限 {int(timeout)}s",
+                        "runtime_sec": float(timeout), "recent_claim": False}
     try:
         with _rt_cursor_for("runtime") as c:
             _erow = c.execute(
@@ -2377,25 +2638,47 @@ async def _poll_dispatched_completion(exec_id: int, timeout: int = 3600,
                 if _row and (_row[1] or "") in _STUCK_ACTIVE_STATUSES:
                     try:
                         _cur = c.execute(
-                            "SELECT started_at FROM agent_tasks WHERE id=?",
+                            "SELECT status, started_at, created_at "
+                            "FROM agent_tasks WHERE id=?",
                             (_row[0],)).fetchone()
                     except Exception:
                         _cur = None
-                    _cur_started = str(_cur[0]) if _cur and _cur[0] else ""
-                    # 同轮判据（PR #2160 复审 Required）：
-                    #   ① queued/未 claim（started_at 空）不属于本 exec 的执行；
-                    #   ② 轮询期间曾观察到的 started_at 与当前不一致 → 任务已被回炉重派，
-                    #      新一轮由它自己的 exec/巡检负责，旧 exec 只写 failed 不终止任务。
-                    if not _cur_started:
-                        log.info(f"Autopilot poll exec {exec_id}: task {_row[0]} has no "
-                                 f"started_at (not claimed by this exec), skip terminate")
-                    elif _pinned_started_at and _cur_started != _pinned_started_at:
+                    _cur_status = str(_cur[0]) if _cur and _cur[0] else (_row[1] or "")
+                    _cur_started = str(_cur[1]) if _cur and _cur[1] else ""
+                    _cur_created = str(_cur[2]) if _cur and _cur[2] else ""
+                    _timeout_profile = _classify_poll_timeout(
+                        c, exec_id, _row[0], _cur_status, _cur_started,
+                        _cur_created, int(timeout))
+                    # 同轮判据（PR #2160 复审 Required）②：轮询期间曾观察到的
+                    # started_at 与当前不一致 → 任务已被回炉重派，新一轮由它自己的
+                    # exec/巡检负责，旧 exec 只写 failed 不终止任务。
+                    if _pinned_started_at and _cur_started and _cur_started != _pinned_started_at:
                         log.info(f"Autopilot poll exec {exec_id}: task {_row[0]} re-claimed "
                                  f"(started_at {_pinned_started_at} -> {_cur_started}), "
                                  f"skip terminate")
+                    elif not _cur_started:
+                        # 未认领（queued/dispatched 或 `_requeue_no_progress` 回炉置
+                        # started_at=NULL）不在此终止：此时 expected_started_at 为空，
+                        # 终止会丧失 started_at 乐观条件，归因后瞬间被 worker 认领就会
+                        # 误杀新执行（正是本 Issue 要治的「认领/终止竞速」）。排队饿死
+                        # 交由 queue_starve 硬阈值统一收口，本处只写 exec failed 诊断。
+                        log.info(
+                            f"Autopilot poll exec {exec_id}: task {_row[0]} not claimed "
+                            f"(started_at empty), skip terminate; defer to queue_starve "
+                            f"hard threshold (Issue #6146)")
                     else:
-                        _stuck_task_id = _row[0]
-                        _expected_started_at = _cur_started
+                        # Issue #6146：最小运行时长保护——认领后不足 N 秒不杀。
+                        _min_runtime = _autopilot_min_runtime()
+                        _age = _timeout_profile.get("runtime_sec") or 0.0
+                        if _age < float(_min_runtime):
+                            _timeout_profile["recent_claim"] = True
+                            log.info(
+                                f"Autopilot poll exec {exec_id}: task {_row[0]} claimed "
+                                f"{int(_age)}s ago (< min_runtime {_min_runtime}s), "
+                                f"skip terminate (Issue #6146)")
+                        else:
+                            _stuck_task_id = _row[0]
+                            _expected_started_at = _cur_started
     except Exception as e:
         log.warning(f"Autopilot poll exec {exec_id}: timeout task lookup failed: {e}")
     if _stuck_task_id and not _task_no_progress_gate(_stuck_task_id):
@@ -2406,17 +2689,22 @@ async def _poll_dispatched_completion(exec_id: int, timeout: int = 3600,
         _stuck_task_id = None
     if _stuck_task_id:
         try:
+            _term_status = ("cancelled" if _timeout_profile.get("error_code")
+                            == ERROR_QUEUE_WAIT_TIMEOUT else "failed")
             if _terminate_stuck_agent_task(
-                    _stuck_task_id, f"autopilot poll timeout {timeout}s",
-                    error_code="WORKER_TIMEOUT_TERMINATED",
+                    _stuck_task_id, _timeout_profile.get("text") or f"autopilot poll timeout {timeout}s",
+                    status=_term_status,
+                    error_code=_timeout_profile.get("error_code") or ERROR_TASK_RUNTIME_TIMEOUT,
                     expected_started_at=_expected_started_at):
                 log.warning(f"Autopilot poll exec {exec_id}: terminated stuck task "
-                            f"{_stuck_task_id} and released its engine slot")
+                            f"{_stuck_task_id} ({_timeout_profile.get('error_code')}) "
+                            f"and released its engine slot")
         except Exception as e:
             log.warning(f"Autopilot poll exec {exec_id}: terminate stuck task failed: {e}")
-    _update_execution_result(exec_id, "failed", error=f"worker 执行超时 ({timeout}s)")
-    _notify_subscribers(_exec_task_id(exec_id), exec_id, "failed",
-                        f"worker 执行超时 ({timeout}s)", {})
+    _reason = _timeout_profile.get("text") or f"任务运行超时达到轮询上限 {int(timeout)}s"
+    _update_execution_result(exec_id, "failed", error=_reason,
+                             error_code=_timeout_profile.get("error_code") or "")
+    _notify_subscribers(_exec_task_id(exec_id), exec_id, "failed", _reason, {})
     return "failed"
 
 async def _execute_task(task: dict):
@@ -2470,7 +2758,12 @@ async def _execute_task(task: dict):
         _busy_deferred = None
         attempt = 0
         while attempt <= max_retry:
-            exec_id = _create_execution(task_id, agent_type, _params_json)
+            exec_id = _create_execution(task_id, agent_type, _params_json, single_flight=True)
+            if not exec_id:
+                # Issue #6146：库级单飞拦下（同任务已有非终态 execution/agent_task）。
+                # 不消耗重试、不推进 cron —— 本轮由已在跑的执行负责收口。
+                log.info(f"Autopilot: task {task_id} skipped by single-flight, stop this tick")
+                return
             log.info(f"Autopilot: executing task {task_id} ('{task['name']}'), exec_id={exec_id}, attempt={attempt}")
 
             # 在线程池中执行 agent（不阻塞事件循环）
@@ -2483,7 +2776,7 @@ async def _execute_task(task: dict):
             # REMOTE 模式下状态为 "dispatched"，需要轮询等待 worker 完成
             if exec_status == "dispatched":
                 log.info(f"Autopilot: task {task_id} exec {exec_id} dispatched, polling worker completion...")
-                exec_status = await _poll_dispatched_completion(exec_id, timeout=3600)
+                exec_status = await _poll_dispatched_completion(exec_id, timeout=_autopilot_poll_timeout())
                 # 轮询收口后重读原因/错误码（轮询侧的失败写可能带 error_code）
                 _, exec_error, exec_error_code = _read_exec_state(exec_id)
 

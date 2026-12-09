@@ -766,6 +766,18 @@ class HermesACPBackend:
             stop_reason = prompt_result.get("stopReason", "")
             log.info(f"{label}hermes ACP done: stopReason={stop_reason}")
 
+            # Issue #6128：prompt 是 fire-and-forget，错误应答不走 request()，
+            # _pending_errors 没有自动 pop 点；收尾统一消费，并在 stopReason=error
+            # 时把 result.error / turn_end error / pending 错误写入 error_events。
+            _pending_prompt_errors = client.consume_pending_errors()
+            if stop_reason == "error":
+                for _pe in _prompt_error_events(prompt_result, _pending_prompt_errors):
+                    if _pe not in error_events:
+                        error_events.append(_pe)
+            elif _pending_prompt_errors:
+                log.warning(f"{label}hermes ACP prompt errors arrived without error stop: "
+                            f"{_pending_prompt_errors[:2]}")
+
             # issue #727：PromptResponse result.usage 直报——治本路径，喂事件流
             # （("usage", {...})），由调用方（worker/主控）转给 UsageCollector.feed；
             # state.db 读取只做兜底（缺表降级见 usage_collect._hermes_rows）。
@@ -876,6 +888,9 @@ class HermesACPBackend:
                 "errors": error_events,
                 "stderr": stderr_output,
                 "backend": "hermes",
+                # Issue #6128：引擎自报错误（stopReason=error）不是信号终止，
+                # worker 侧据此标注 self_reported_error，不合成 SIGHUP。
+                "self_reported_error": stop_reason == "error",
             })
 
         except Exception as e:
@@ -1287,6 +1302,67 @@ def _done_result(exit_code, text, session_id, errors, stderr) -> dict:
         "exit_code": exit_code, "text": text,
         "oc_session_id": session_id, "errors": errors, "stderr": stderr,
     }
+
+
+# Issue #6128：ACP PromptResponse 的引擎错误载荷截断上限（与 hwcloud/codearts
+# 的 prompt error 口径一致），防止 provider 返回超大 error.data 撑爆 error_events。
+_PROMPT_ERROR_MAX_CHARS = 300
+
+
+def _extract_prompt_error_detail(payload, limit: int = _PROMPT_ERROR_MAX_CHARS) -> str:
+    """从 PromptResponse / turn_end update / acp_client 回调里提取错误详情。"""
+    if isinstance(payload, str):
+        return payload.strip()[:limit]
+    if not isinstance(payload, dict):
+        return ""
+    err = payload.get("error")
+    if isinstance(err, dict):
+        msg = err.get("message") or err.get("code") or ""
+        data = err.get("data")
+        text = str(msg or err)
+        if data and "data=" not in text:
+            text += f" (data={data})"
+        return text[:limit]
+    if isinstance(err, str) and err.strip():
+        return err.strip()[:limit]
+    # turn_end update 的错误字段可能直接挂在 update 上（而非 JSON-RPC error）。
+    update = payload.get("update")
+    if isinstance(update, dict) and update is not payload:
+        detail = _extract_prompt_error_detail(update, limit)
+        if detail:
+            return detail
+    for key in ("error_message", "errorMessage", "message"):
+        value = payload.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()[:limit]
+    return ""
+
+
+def _prompt_error_events(prompt_result, pending_errors=None,
+                         limit: int = _PROMPT_ERROR_MAX_CHARS) -> list[str]:
+    """把 result.error / turn_end error / _pending_errors 归一成 error_events。
+
+    只对 stopReason=error 的收尾调用；每条均带 ``prompt error:`` 前缀并截断，
+    去重后保证同一错误只落一次。完全没有载荷时给出明确 fallback，避免空壳。
+    """
+    result = (prompt_result or {}).get("result") if isinstance(prompt_result, dict) else None
+    texts: list[str] = []
+    for payload in (result, prompt_result):
+        detail = _extract_prompt_error_detail(payload, limit)
+        if detail:
+            texts.append(f"prompt error: {detail}"[:limit])
+    for pending in (pending_errors or []):
+        detail = str(pending or "").strip()
+        if detail:
+            texts.append(f"prompt error: {detail}"[:limit])
+    out: list[str] = []
+    for text in texts:
+        if text and text not in out:
+            out.append(text)
+    if not out and isinstance(prompt_result, dict) \
+            and prompt_result.get("stopReason") == "error":
+        out.append("prompt error: engine returned stopReason=error without details")
+    return out
 
 
 def _check_state_db_before_resume(iso_home: str, session_id: str, label: str = "",
@@ -2237,6 +2313,17 @@ def _run_acp_session(
         stop_reason = prompt_result.get("stopReason", "")
         log.info(f"{label}hermes ACP done: stopReason={stop_reason}")
 
+        # Issue #6128：与类方法 stream_execute 同口径——消费 pending，stopReason=error
+        # 时把引擎错误载荷写入 error_events（云沙箱路径此前同样只置 -1 无详情）。
+        _pending_prompt_errors = client.consume_pending_errors()
+        if stop_reason == "error":
+            for _pe in _prompt_error_events(prompt_result, _pending_prompt_errors):
+                if _pe not in error_events:
+                    error_events.append(_pe)
+        elif _pending_prompt_errors:
+            log.warning(f"{label}hermes ACP prompt errors arrived without error stop: "
+                        f"{_pending_prompt_errors[:2]}")
+
         # issue #727 / PR !2367 E2E：PromptResponse result.usage 直报——云沙箱路径
         # （_run_acp_session）此前漏移植此段（只加在了类方法 stream_execute），且云侧
         # state.db 设计上不导出（WAL）→ 直报是唯一通道 → 0 落账。与类方法版同口径：
@@ -2276,6 +2363,8 @@ def _run_acp_session(
             "text": full_text,
             "oc_session_id": new_session_id,
             "errors": error_events,
+            # Issue #6128：引擎自报错误标记（云沙箱路径），供 worker 不做信号归因。
+            "self_reported_error": stop_reason == "error",
         })
 
     except Exception as e:

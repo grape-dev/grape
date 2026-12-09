@@ -118,6 +118,8 @@ from src.domains.runtime.schema_ddl import (
     _WEBHOOK_INBOX_DDL,
     # Issue #6102：pulls create 的「合入后自动关闭」待关闭登记表
     _PR_ISSUE_AUTO_CLOSE_DDL,
+    # Issue #6158：任务提交绑定（workspace_id + task_sha + head_ref/base_ref）权威读回表
+    _AGENT_TASK_COMMIT_BINDINGS_DDL,
 )
 
 from src.domains.mgmt import migrations_ddl as mgmt_mig
@@ -602,6 +604,8 @@ CREATE TABLE IF NOT EXISTS user_feedback (
     ("autopilot_subscriptions", _AUTOPILOT_SUBSCRIPTIONS_DDL),
     # Issue #6102：PR 合入后自动关闭关联 Issue 的待关闭登记表
     ("grape_t_pr_issue_auto_close", _PR_ISSUE_AUTO_CLOSE_DDL),
+    # Issue #6158：任务提交绑定权威读回表
+    ("agent_task_commit_bindings", _AGENT_TASK_COMMIT_BINDINGS_DDL),
 ]
 
 # ===== 渠道族（归属 mgmt；DDL 由 scripts/migrations/001 归位到 owner 域）=====
@@ -14660,4 +14664,23 @@ register_migration(
     domains=("mgmt",),
     fn=_fn_rename_repo_host_failures,
     post_check=_postcheck_rename_repo_host_failures,
+)
+
+# ===== Issue #6158：任务提交绑定权威读回表（202612080002）=====
+# 认领/建树成功后写入任务隔离工作区与提交三元组（workspace_id + task_sha +
+# head_ref/base_ref），供 tasks current 自省与 GET /api/tasks/commit-binding
+# 独立核验；task_sha 同时是 expected_old_sha CAS 的比较基准。存量库走本迁移建表
+# （_NEW_TABLES 只服务全新库首跑/legacy 兜底）。CREATE TABLE IF NOT EXISTS 幂等。
+# 取号：rebase weekly-mys@d957df6aed 后尖端末号为 202612080001，顺延取 202612080002。
+from src.domains.runtime.migrations.task_commit_bindings_table import (  # noqa: E402
+    create_table as _create_task_commit_bindings_table,
+    verify_table as _verify_task_commit_bindings_table,
+)
+register_migration(
+    version="202612080002",
+    name="issue6158-task-commit-bindings-table",
+    kind="safe",
+    fn=_create_task_commit_bindings_table,
+    domains=("runtime",),
+    post_check=_verify_task_commit_bindings_table,
 )

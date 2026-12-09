@@ -3072,24 +3072,32 @@ def get_scene_detail(scene_id: str, repo: str = "",
         cfg = None
     if not cfg:
         _bound_hint = _issue_ctx.get("effective_scene_id") or ""
+        # Issue #6007：失效/不存在 scene_id 返回同 scope/同名候选映射，Agent 可据此
+        # 用 `scenes list` 同语义反查后重试，而不是被裸 404 中断。
+        try:
+            from src.api.pipeline_config import scene_candidates
+            _candidates = scene_candidates(scene_id, repo_key)
+        except Exception:
+            _candidates = []
         if _issue_ctx.get("issue_id") and not _bound_hint:
             raise _scene_error(
                 "scene_no_binding",
                 f"Issue {_issue_ctx.get('issue_id')} 未绑定任何场景"
                 f"（仓库 {repo_key or '-'} 也未配置默认场景）",
-                issue=_issue_ctx.get("issue_id"), repo_key=repo_key)
+                issue=_issue_ctx.get("issue_id"), repo_key=repo_key,
+                candidates=_candidates)
         if (_issue_ctx.get("explicit") and repo_key and scene_id
                 and _scene_row_exists_in_other_repo(scene_id, repo_key)):
             raise _scene_error(
                 "scene_forbidden",
                 f"场景 '{scene_id}' 不在当前仓库 {repo_key} 的可见范围"
                 "（可能属于其它仓库，请附 --repo <owner/repo> 或确认访问权限）",
-                scene_id=scene_id, repo_key=repo_key)
+                scene_id=scene_id, repo_key=repo_key, candidates=_candidates)
         raise _scene_error(
             "scene_not_found",
             f"场景 '{scene_id}' 不存在或未应用（跨仓库场景请附 --repo <owner/repo> 后重试）",
             scene_id=scene_id, repo_key=repo_key, bound_scene_id=_bound_hint,
-            issue=_issue_ctx.get("issue_id") or "")
+            issue=_issue_ctx.get("issue_id") or "", candidates=_candidates)
     resolved_id = cfg.get("scene_id") or scene_id
     # Issue #3582: 节点清单与 a2a handoff 目标校验收敛到同一解析函数
     # （scene_targets.resolve_scene_targets，enabled/resolvable 过滤口径一致）：

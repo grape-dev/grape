@@ -506,6 +506,9 @@ EXPECTED_PUBLIC = {
     "task_logs_messages": ("get", "/api/task-logs/{task_id}/messages"),
     "task_logs_stream": ("get", "/api/task-logs/{task_id}/stream"),
     "tasks_complete": ("post", "/api/tasks/complete"),
+    # Issue #6158：任务提交绑定写入/权威读回
+    "tasks_commit_binding_write": ("post", "/api/tasks/commit-binding"),
+    "tasks_commit_binding_read": ("get", "/api/tasks/commit-binding"),
     "tasks_current": ("get", "/api/tasks/current"),
     "tasks_notify": ("post", "/api/tasks/notify"),
     "tasks_preflight": ("get", "/api/tasks/preflight"),

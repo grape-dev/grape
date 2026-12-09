@@ -255,7 +255,14 @@
 | Path | `{scene_id}` |
 | Query | `repo`（可选；Issue #534 缺省按会话上下文解析：显式 `repo` 优先 → `tk_` 绑定仓库 → 请求中间件 repo 上下文，权限校验不放松） |
 | 出参 | `{id, name, nodes[], available_nodes[], valid_targets[], onboarding, scene_type}`（`id`=传入的 scene_id；`nodes`=场景定义全量（含 disabled/unresolvable）；`available_nodes`=可用节点（enabled 且 resolvable）；`valid_targets`=实际可派发目标名（id 或 tag 落在平台白名单内的名字）；`onboarding` 默认 `repo-onboarding`；`scene_type` 默认 `standard`；Issue #4041 起每个节点额外含 `resolvable`/`skill_scope`/`skill_owner`/`is_user_skill` 与 `scope_check{ok,skill,actual_scope,skill_scope,owner,is_user_skill,expected_scope,reason}`） |
-| 返回 | 200；404（报错附「跨仓库场景请附 --repo <owner/repo> 后重试」提示） |
+| 返回 | 200；404（`error_code=scene_not_found`，报错附「跨仓库场景请附 --repo <owner/repo> 后重试」提示与 `candidates` 候选映射）；409（`scene_no_binding`）；403（`scene_forbidden`） |
+
+> **Issue #6007 失效 id 降级**：`scene_id` 指向已重建前的旧 id / 已删除场景时，
+> 响应 `detail` 返回结构化 `error_code`，并在 `candidates[]` 给出同名（重建后新 id）
+> 或同 scope（当前仓库启用场景）候选，形如
+> `[{id, name, display_name, scope, source}]`。Agent 应读取 `candidates` 重试，或用
+> `grape scenes list --repo <owner/repo> --json-out` 反查后以有效 id 重新校验，
+> 不应把 `scene_not_found` 直接当成「流水线无目标节点」而中断链路。
 
 > Issue #4041 技能 scope 口径（单一判官 `scene_skill_scope.evaluate`）：
 > - **显式 `skill_id` 有效 + `scope=user`** → 放行（`resolvable=true`、`is_user_skill=true`、`skill_owner` 可见）。

@@ -2359,6 +2359,11 @@ def is_acp_context_env(name: str) -> bool:
     _n = str(name or "")
     if not _n.startswith(_ACP_CONTEXT_ENV_PREFIXES):
         return False
+    # Issue #6146 QA P3：放行清单本身是 name→value（含自定义明密文），只供本函数
+    # 上游 `_build_acp_envs` 读取；不得作为上下文变量整包注入沙箱。
+    from src.kernel.scene_custom_env import CUSTOM_ENV_ALLOW_KEY
+    if _n == CUSTOM_ENV_ALLOW_KEY:
+        return False
     if _n in _ACP_CONTEXT_ENV_EXEMPT_KEYS:
         return True
     return not _is_sensitive_env_name(_n)
@@ -2395,6 +2400,32 @@ def _build_acp_envs(sandbox_envs: dict, proc_env: dict, label: str = "") -> dict
     for _k in _ACP_PLAIN_ENV_KEYS:
         if _k in proc_env:
             env[_k] = proc_env[_k]
+    # Issue #6146：任务自定义变量显式放行清单（由调度/事件注入侧生成，用户不可写）。
+    # 自定义字段名如 REPORT_PAT 不带 REPO_/GRAPE_ 前缀、且 is_secret=true 会撞敏感
+    # 后缀拒绝表；它们必须进入任务环境（否则注入侧 fail-closed）。
+    # QA P3 收紧：只认「本次注入侧显式登记」的键——新版清单是 {name: value} 映射，
+    # 直接取登记值；旧版 name 数组仅作兼容。两种形态都排除系统保留名，避免清单被
+    # 污染后把 proc_env 中任意大写敏感键（PATH / *_PASSWORD / BOT_* 等）送进沙箱。
+    try:
+        import json as _json_allow
+        from src.kernel.scene_custom_env import (
+            CUSTOM_ENV_ALLOW_KEY, is_upper_name, is_reserved_name)
+        _raw_allow = proc_env.get(CUSTOM_ENV_ALLOW_KEY) if proc_env else None
+        _allow_data = _json_allow.loads(_raw_allow or "[]")
+        if isinstance(_allow_data, dict):
+            for _k, _v in _allow_data.items():
+                _k = str(_k or "")
+                if _k and is_upper_name(_k) and not is_reserved_name(_k):
+                    env[_k] = _v
+        elif isinstance(_allow_data, list):
+            for _k in _allow_data:
+                _k = str(_k or "")
+                if (_k and is_upper_name(_k) and not is_reserved_name(_k)
+                        and _k in proc_env):
+                    env[_k] = proc_env[_k]
+    except Exception as _allow_e:  # noqa: BLE001 - 清单坏掉只丢自定义字段，不阻断启动
+        log.warning(
+            f"{label}ACP custom env allow-list unusable, skip custom fields: {_allow_e}")
     # Issue #4427：上下文变量按前缀谓词放行（REPO_*/GRAPE_*，敏感后缀拒绝）
     for _k, _v in (proc_env or {}).items():
         if is_acp_context_env(_k):

@@ -792,16 +792,27 @@ def begin_workspace_lease(issue_dir: str, task_id: str = "", owner: str = "",
         return False
 
 
-def workspace_lease_live(issue_dir: str, now: float | None = None) -> bool:
-    """执行态租约是否仍有效（expires_at > now）。无租约/损坏 → False。"""
+def _lease_live_holder(issue_dir: str,
+                       now: float | None = None) -> tuple[bool, str]:
+    """执行态租约状态 → (是否有效, 持租约 task_id)。
+
+    Issue #6118 QA 复审：租约过期解析只在 ``workspace_lease_live`` 与
+    ``workspace_in_flight`` 两处共享同一实现，避免口径分叉。无租约/损坏 → (False, "")。
+    """
     lease = _read_workspace_lease(issue_dir)
     if not lease:
-        return False
+        return False, ""
     try:
         expires = float(lease.get("expires_at") or 0)
     except (TypeError, ValueError):
-        return False
-    return expires > (time.time() if now is None else float(now))
+        return False, ""
+    live = expires > (time.time() if now is None else float(now))
+    return live, str(lease.get("task_id") or "")
+
+
+def workspace_lease_live(issue_dir: str, now: float | None = None) -> bool:
+    """执行态租约是否仍有效（expires_at > now）。无租约/损坏 → False。"""
+    return _lease_live_holder(issue_dir, now=now)[0]
 
 
 def release_workspace_lease(issue_dir: str, task_id: str = "") -> bool:
@@ -839,17 +850,40 @@ def _active_workspace_sessions():
 
 
 def workspace_in_flight(agent_dir: str, repo_key: str, issue_num, agent_type: str,
-                        active=_ACTIVE_UNSET, now: float | None = None) -> bool:
+                        active=_ACTIVE_UNSET, now: float | None = None,
+                        exclude_task_id: str = "", pr_number="") -> bool:
     """统一 in-flight 谓词（cleanup/patrol 共用）：租约有效 或 DB 有活跃任务。
 
     fail-closed 口径：租约探测异常 / DB 探测失败（active=None）→ 返回 True，
     保留工作区；只有「租约明确过期 + 活跃集合明确为空」才允许回收。
+
+    Issue #6118：建树复用路径需要判断「**别的**任务是否正在写此工位」，而当前
+    任务在 ensure 阶段已是 running。传 ``exclude_task_id`` 时排除自身：
+    - 租约 task_id 等于自身 → 不据此判忙（继续查 DB）；
+    - DB 改用 `_active_issue_sibling_tasks` 返回**其他**活跃任务 id 集合，并按
+      当前工位的 ``pr_number`` 过滤（同 Issue 不同 PR 是不同工位，不能互相判忙）；
+    - 未传 exclude_task_id 时保持原语义（patrol/cleanup 用，不排除任何任务）。
     """
+    tid = str(exclude_task_id or "")
     try:
-        if workspace_lease_live(agent_dir, now=now):
+        if tid:
+            live, holder = _lease_live_holder(agent_dir, now=now)
+            if live and (not holder or holder != tid):
+                return True
+        elif workspace_lease_live(agent_dir, now=now):
             return True
     except Exception:
         return True
+    if tid:
+        try:
+            from src.domains.runtime.engine.cleanup import _active_issue_sibling_tasks
+            siblings = _active_issue_sibling_tasks(
+                repo_key, agent_type, issue_num, tid, pr_number=pr_number)
+        except Exception:
+            return True
+        if siblings is None:
+            return True
+        return bool(siblings)
     if active is _ACTIVE_UNSET:
         active = _active_workspace_sessions()
     if active is None:
@@ -1039,32 +1073,97 @@ def _drop_fidelity_baseline(agent_dir: str) -> None:
         log.warning(f"workspace fidelity baseline remove failed {p}: {e}")
 
 
-def _refuse_reuse(issue_dir, base, repo_key, issue_num, agent_type, reason,
-                  dirty_count, token: str = "", task_id: str = "") -> bool:
-    """拒绝复用处置：存档 → worktree remove --force → prune。
+def _archive_and_remove_worktree(issue_dir: str, base: str, repo_key: str,
+                                 issue_num, agent_type: str, task_id: str = "",
+                                 token: str = "", suffix: str = "",
+                                 log_range: tuple | None = None) -> dict:
+    """存档证据（脏树 patch + 平台物化目录快照）→ remove --force → prune → rmtree。
 
-    返回 True=已清除可重建；False=移除失败（#1891 gitdir 只读卷等），
-    调用方降级为「保留原目录复用 + 显式 warn」。不做重试（只读卷重试无效）。
-    调用方须已持有 `_repo_lock(base)`（threading.Lock 不可重入）。
+    Issue #6118：`_refuse_reuse` 与 checkout 冲突重建共用同一条「绝不丢改动」链路，
+    避免两份实现分叉。调用方须已持有 `_repo_lock(base)`。
+    返回 ``{"ok": bool, "reason": str}``；存档/快照不完整或目录移除失败 → ok=False，
+    调用方必须保留现场并显式失败。
     """
-    log.warning(f"workspace.reuse_refused issue={issue_num} agent={agent_type} "
-                f"path={issue_dir} reason={reason} dirty_files={max(dirty_count, 0)}")
-    if not _archive_workspace_patch(
-            issue_dir, repo_key,
-            task_id=_archive_workspace_label(issue_num, agent_type, task_id),
-            token=token, suffix="-reuse-refused"):
-        log.warning(f"workspace.reuse_refused archive_failed keep worktree "
-                    f"issue={issue_num} path={issue_dir}")
-        return False
+    label = _archive_workspace_label(issue_num, agent_type, task_id)
+    if not _archive_workspace_patch(issue_dir, repo_key, task_id=label,
+                                    token=token, suffix=suffix,
+                                    log_range=log_range):
+        return {"ok": False, "reason": "archive_failed"}
+    # Issue #5044/#6118：.skills 等被 .gitignore 忽略，patch 证据链看不到；
+    # 删除前做文件系统级快照，归档不完整即拒绝删除。
+    if archive_workspace_platform_assets(issue_dir, repo_key, task_id=label,
+                                         suffix=suffix) is None:
+        return {"ok": False, "reason": "snapshot_failed"}
     _run_git(["-C", base, "worktree", "remove", "--force", issue_dir], token=token)
     _run_git(["-C", base, "worktree", "prune"], token=token)
     if os.path.isdir(issue_dir):
         shutil.rmtree(issue_dir, ignore_errors=True)
     if os.path.isdir(issue_dir):
-        log.warning(f"workspace reuse refused but dir kept (remove failed, "
-                    f"#1891 read-only gitdir?): {issue_dir}")
+        return {"ok": False, "reason": "remove_failed"}
+    return {"ok": True, "reason": ""}
+
+
+def _refuse_reuse(issue_dir, base, repo_key, issue_num, agent_type, reason,
+                  dirty_count, token: str = "", task_id: str = "") -> bool:
+    """拒绝复用处置：存档（脏树 patch + 平台物化目录快照）→ remove --force → prune。
+
+    Issue #6118：与 checkout 冲突重建共用 `_archive_and_remove_worktree` 同一条
+    「绝不丢改动」链路；任一证据（patch/快照）落盘失败即拒绝删除现场。
+
+    返回 True=已清除可重建；False=存档/移除失败（#1891 gitdir 只读卷等），
+    调用方降级为「保留原目录复用 + 显式 warn」。不做重试（只读卷重试无效）。
+    调用方须已持有 `_repo_lock(base)`（threading.Lock 不可重入）。
+    """
+    log.warning(f"workspace.reuse_refused issue={issue_num} agent={agent_type} "
+                f"path={issue_dir} reason={reason} dirty_files={max(dirty_count, 0)}")
+    out = _archive_and_remove_worktree(
+        issue_dir, base, repo_key, issue_num, agent_type,
+        task_id=task_id, token=token, suffix="-reuse-refused")
+    if not out.get("ok"):
+        log.warning(f"workspace.reuse_refused {out.get('reason')} keep worktree "
+                    f"issue={issue_num} path={issue_dir}")
         return False
     return True
+
+
+def _rebuild_reused_worktree_after_checkout_conflict(
+        repo_key: str, issue_dir: str, base: str, branch: str,
+        base_branch: str, issue_num, agent_type: str, task_id: str = "",
+        token: str = "") -> dict:
+    """Issue #6118：复用 worktree 基线 checkout 撞本地改动 → 脏树存档 + 重建。
+
+    调用方须已持有 `_repo_lock(base)`。处置顺序与 `_refuse_reuse` 同源：
+    证据存档（脏树 diff + untracked 内容）→ `worktree remove --force` → prune →
+    按首次建树的同一口径重放一次 add（`--detach origin/<base>`）。任一证据无法
+    落盘或移除失败 → 返回 ``ok=False``，调用方必须保留现场、显式失败。
+
+    Returns:
+        ``{"ok": bool, "reason": str}``
+    """
+    # Issue #6118：detached/本地未推提交也要留证——重建前把 <remote-tracking>..HEAD
+    # 区间用 log -p --binary 追加进同一 patch（可 git am 还原提交信息）。
+    _head = _run_git(["-C", issue_dir, "rev-parse", "HEAD"], token=token)
+    _local_head = ((_head.stdout or "").strip()
+                   if _head is not None and _head.returncode == 0 else "")
+    _log_range = None
+    _start = _unpushed_archive_start(issue_dir, token=token) if _local_head else ""
+    if _start and _start != _local_head:
+        _log_range = (_start, _local_head)
+    out = _archive_and_remove_worktree(
+        issue_dir, base, repo_key, issue_num, agent_type, task_id=task_id,
+        token=token, suffix="-reuse-checkout-conflict", log_range=_log_range)
+    if not out.get("ok"):
+        return out
+    _br = _run_git(["-C", base, "show-ref", "--verify", "--quiet",
+                    f"refs/heads/{branch}"], token=token)
+    _branch_reused = _br is not None and _br.returncode == 0
+    r = _replay_worktree_add(base, issue_dir, branch, base_branch,
+                             _branch_reused, baseline_checkout=True, token=token)
+    if r is None or r.returncode != 0:
+        return {"ok": False,
+                "reason": ((r.stderr if r is not None else "git exec failed")
+                           or "")[:300]}
+    return {"ok": True}
 
 
 def _resolve_base_branch(base: str, token: str = "", repo_key: str = "",
@@ -2189,6 +2288,16 @@ CREDENTIAL_TOKEN_REJECTED_UPSTREAM = _CredentialErrorCode.CREDENTIAL_TOKEN_REJEC
 CREDENTIAL_PERMISSION_DENIED = _CredentialErrorCode.CREDENTIAL_PERMISSION_DENIED.value
 CLONE_USERNAME_UNRESOLVED = "clone_username_unresolved"
 
+# Issue #6132：磁盘/容量错误码单一来源 = `src.kernel.workspace_errors`，此处只做
+# 再导出（repogit 既有读者按模块常量取用），不再第二处维护字面量。
+from src.kernel.workspace_errors import (
+    WorkspaceErrorCode as _WorkspaceErrorCode,
+    capacity_errno_reason,
+)
+
+GIT_DISK_FULL = _WorkspaceErrorCode.GIT_DISK_FULL.value
+WORKSPACE_NO_SPACE = _WorkspaceErrorCode.WORKSPACE_NO_SPACE.value
+
 #: 认证 stderr 判据（顺序敏感：先判「用户名与令牌不匹配」，再判 401/403）。
 #: 复审（坏味道 CS2-04）：只认**用户名**文案；`bad credentials` / `invalid credentials`
 #: 是令牌失效（401）的通用文案，归到 mismatch 会把"该换令牌"误导成"该改 bot_username"。
@@ -2253,11 +2362,14 @@ def classify_repo_base_error(result) -> str:
 
     归因优先级：
     1. 本进程超时 → `GIT_FETCH_TIMEOUT`；
-    2. stderr/stdout 命中用户名与令牌不匹配 → `CREDENTIAL_USERNAME_MISMATCH`；
-    3. 401 → `CREDENTIAL_TOKEN_REJECTED_UPSTREAM`；
-    4. 403（非用户名字段）→ `CREDENTIAL_PERMISSION_DENIED`；
-    5. 其余 → `GIT_FETCH_NETWORK`（传输层/进程异常）。
+    2. stderr/stdout 命中磁盘/容量 errno（ENOSPC / EDQUOT / EIO）→ `GIT_DISK_FULL`；
+    3. stderr/stdout 命中用户名与令牌不匹配 → `CREDENTIAL_USERNAME_MISMATCH`；
+    4. 401 → `CREDENTIAL_TOKEN_REJECTED_UPSTREAM`；
+    5. 403（非用户名字段）→ `CREDENTIAL_PERMISSION_DENIED`；
+    6. 其余 → `GIT_FETCH_NETWORK`（传输层/进程异常）。
 
+    磁盘判据放在超时之后、凭据之前：磁盘 stderr 无 401/403 语义，提前判定不会被
+    误抢，且必须先于网络兜底，否则 `No space left on device` 会继续冒充网络类。
     认证失败不再被归成网络类，也不会与 `WORKSPACE_WORKTREE_CONFLICT` 混报。
     """
     if _is_git_timeout_result(result):
@@ -2266,6 +2378,8 @@ def classify_repo_base_error(result) -> str:
         return GIT_FETCH_NETWORK
     err = ((getattr(result, "stderr", "") or "") + "\n"
            + (getattr(result, "stdout", "") or ""))
+    if capacity_errno_reason(err):
+        return GIT_DISK_FULL
     if _CRED_USERNAME_INVALID_RE.search(err):
         return CREDENTIAL_USERNAME_MISMATCH
     if _CRED_401_RE.search(err):
@@ -2815,16 +2929,18 @@ def ensure_repo_base(repo_key: str, token: str = "", issue_num=None,
             return base
         except Exception as e:
             elapsed = round(time.time() - _t0, 3)
+            # Issue #6132：本机磁盘/容量异常（ENOSPC 等）不得冒充网络类。
+            _exc_code = GIT_DISK_FULL if capacity_errno_reason(str(e)) else GIT_FETCH_NETWORK
             log.warning(f"repogit ensure_repo_base failed {repo_key}: {e}")
             log.warning(f"repo_base fail repo_key={repo_key} op=exception elapsed={elapsed}s "
-                        f"error_code={GIT_FETCH_NETWORK} stderr={str(e)[:300]}")
+                        f"error_code={_exc_code} stderr={str(e)[:300]}")
             _repo_base_event_log(event_seq, "fail", repo_key, op="exception",
-                                 elapsed_sec=elapsed, error_code=GIT_FETCH_NETWORK,
+                                 elapsed_sec=elapsed, error_code=_exc_code,
                                  stderr=str(e)[:300])
             # Issue #3923：异常兜底同样写失败现场，不得静默返回 None
             _record_worktree_failure(repo_key, WORKTREE_STAGE_BASE, f"ensure_repo_base exception: {e}",
                                      issue_num=issue_num, agent_type=agent_type,
-                                     error_code=GIT_FETCH_NETWORK)
+                                     error_code=_exc_code)
             return None
 
 def ensure_repo_base_multi(linked_repos: list, token: str = "", env: dict = None) -> dict:
@@ -4150,6 +4266,20 @@ def _is_already_exists_collision(stderr: str) -> bool:
     """
     text = (stderr or "").lower()
     return ("already exists" in text) or ("missing but locked worktree" in text)
+
+
+def _is_checkout_would_overwrite(stderr: str) -> bool:
+    """Issue #6118：识别 `git checkout` 撞本地未提交改动的错误原文。
+
+    复用 worktree 且远端交付分支缺失时，基线检出会撞上同工位并发任务写入的
+    未提交改动，git 报 ``Your local changes ... would be overwritten by checkout``
+    / ``... would be overwritten by checkout``。此形态必须走脏树存档 + 重建，
+    而不是直接 return None。
+    """
+    text = (stderr or "").lower()
+    # 只认 checkout 专属原文；`would be overwritten` 裸子串会命中 merge/rebase
+    # 等非 checkout 文案，误触发「存档 + 强制移除 + 重建」破坏性动作。
+    return "would be overwritten by checkout" in text
 
 
 def _is_missing_registered_worktree(stderr: str) -> bool:
@@ -5907,7 +6037,22 @@ def inject_git_write_context(task: dict, env: dict, prompt: str,
         # Issue #4972 复审：租约对齐需要仓库凭据（私有仓匿名 ls-remote 不可达）。
         # token 由 direct_expand/worker 两个会话启动入口显式传入，复用既有
         # `_run_git(token=...)` 的传输凭据注入通道（GIT_CONFIG http.extraHeader）。
-        status = ensure_worktree_git_writable(rk, wt, token=token)
+        # Issue #6148：写型会话（coding/sre）新建 worktree 时 admin gitdir 仍落在共享
+        # codebase（首次任务未走到复用迁移）。进程内写探测可能因挂载命名空间/uid
+        # 差异误判可写（会话沙箱实际只读挂载该卷）。此时会话启动入口按位置提前迁到
+        # 工作区内 `.git-session`，使 git 元数据与 cwd 同处可写范围；探测已判只读时
+        # 仍走既有单次迁移/降级路径（避免重复迁移尝试），qa 等只读校验型会话不受影响。
+        _prefer_session = False
+        if not is_inspector_agent(ag):
+            _pre_gitdir = resolve_gitdir(wt)
+            if (gitdir_in_shared_base(rk, _pre_gitdir)
+                    and probe_git_write(_pre_gitdir)[0]):
+                _prefer_session = True
+        if _prefer_session:
+            status = ensure_worktree_git_writable(
+                rk, wt, token=token, prefer_session=True)
+        else:
+            status = ensure_worktree_git_writable(rk, wt, token=token)
         env["GRAPE_GIT_WRITABLE"] = "true" if status.get("writable") else "false"
         env["GRAPE_GIT_DIR"] = status.get("gitdir") or ""
         _inject_stash_env(env, status, wt, token=token)
@@ -7085,6 +7230,21 @@ WORKSPACE_WORKTREE_CONFLICT = "WORKSPACE_WORKTREE_CONFLICT"
 # 独立错误码便于调度侧统计与人工恢复指引。
 WORKSPACE_WORKTREE_LOCKED = "WORKSPACE_WORKTREE_LOCKED"
 
+# Issue #6118：复用 worktree 基线 checkout 撞本地改动时，若同工位另有任务持有效
+# 执行态租约或 DB 在飞任务，则该冲突是「同 Issue 并发任务的写入竞态」，不是工作区
+# 损坏——fail-closed 并给出专用归因码，便于大盘区分竞态与真脏树损坏（后者走存档+重建）。
+WORKSPACE_REUSE_RACE = "WORKSPACE_REUSE_RACE"
+
+# Issue #6118（QA 复审 Spec#1）：复用检出前发现同工位另有在飞任务（有效租约或 DB
+# dispatched/running 兄弟任务）时，**不得**把这块共用旧工位当作就绪工作区返回——
+# 否则第二个任务会与在飞任务并发写同一目录，并可能停在旧 HEAD 上产出失真的交付结论。
+# 此时 fail-closed：不检出、不返回共享目录，显式记录本码，由调度按失败重试/重派处置。
+WORKSPACE_REUSE_BUSY = "WORKSPACE_REUSE_BUSY"
+
+# Issue #6118：复用 checkout 撞脏树走归档重建，但重建本身失败（存档/移除/add
+# 重放任一失败）→ 真工作区损坏/维护失败，独立归因码，避免与竞态混淆。
+WORKSPACE_WORKTREE_REBUILD_FAILED = "WORKSPACE_WORKTREE_REBUILD_FAILED"
+
 # 建树失败阶段（写进错误面的「已执行到哪一步」，只陈述事实）
 WORKTREE_STAGE_ADD = "worktree_add"
 WORKTREE_STAGE_HEAD_REPAIR = "worktree_add_head_repair"
@@ -7447,6 +7607,17 @@ def worktree_failure_error(repo_key: str, issue_num=None, agent_type: str = "",
     return "；".join(parts)
 
 
+def worktree_add_error_code(stderr: str) -> str:
+    """`git worktree add` 失败原文 → 稳定错误码（Issue #6132）。
+
+    磁盘/容量类（ENOSPC / EDQUOT / EIO）→ `WORKSPACE_NO_SPACE`；其余仍按真冲突
+    口径归 `WORKSPACE_WORKTREE_CONFLICT`。二者可区分，便于大盘按阶段/容量聚合。
+    """
+    if capacity_errno_reason(stderr):
+        return WORKSPACE_NO_SPACE
+    return WORKSPACE_WORKTREE_CONFLICT
+
+
 def worktree_failure_code(repo_key: str, issue_num=None, agent_type: str = "") -> str:
     """建树失败的结构化 error_code（Issue #5006 统一入口）。
 
@@ -7532,6 +7703,161 @@ def _auto_reset_delivery_workspace(repo_key: str, agent_type: str, issue_num,
         except Exception as e:  # noqa: BLE001 - 审计标注失败不得反过来成为新失败点
             log.debug(f"repogit delivery recovery event log failed seq={event_seq}: {e}")
     return out
+
+
+def _handle_reuse_baseline_checkout_failure(
+        repo_key: str, agent_type: str, issue_num, issue_dir: str, base: str,
+        branch: str, base_branch: str, delivery_branch: str, delivery_info,
+        task_id: str, token: str, pr_number="", co_err: str = "") -> dict:
+    """复用基线 checkout 失败的三种处置：在飞竞态 / 真脏重建 / 只读降级。
+
+    Issue #6118：命中 ``would be overwritten by checkout`` 时先判断是否同工位
+    另有在飞任务（租约或同 Issue 同 PR 的 DB 兄弟任务）——是则竞态 fail-closed
+    保留现场；否则按真脏树损坏存档 + 重建。非 checkout 冲突按只读/普通失败处置。
+    """
+    if _is_checkout_would_overwrite(co_err):
+        if workspace_in_flight(issue_dir, repo_key, issue_num, agent_type,
+                               exclude_task_id=task_id, pr_number=pr_number):
+            mark_degrade_refused(repo_key, issue_num=issue_num,
+                                 agent_type=agent_type, reason=co_err,
+                                 code=WORKSPACE_REUSE_RACE)
+            _record_worktree_failure(
+                repo_key, WORKTREE_STAGE_BUILD_EXCEPTION,
+                f"ensure_issue_worktree reuse checkout race "
+                f"({WORKSPACE_REUSE_RACE}): {co_err}",
+                issue_num=issue_num, agent_type=agent_type,
+                error_code=WORKSPACE_REUSE_RACE)
+            log.warning(f"issue6118: reuse checkout race "
+                        f"error_code={WORKSPACE_REUSE_RACE} "
+                        f"issue={issue_num} agent={agent_type} "
+                        f"path={issue_dir}: {co_err[:200]}")
+            return {"ok": False, "error_code": WORKSPACE_REUSE_RACE}
+        _rebuild = _rebuild_reused_worktree_after_checkout_conflict(
+            repo_key, issue_dir, base, branch, base_branch,
+            issue_num, agent_type, task_id=task_id, token=token)
+        if _rebuild.get("ok"):
+            log.warning(f"issue6118: reuse checkout conflict, dirty worktree "
+                        f"archived and rebuilt issue={issue_num} "
+                        f"agent={agent_type} path={issue_dir}")
+            return {"ok": True}
+        _rebuild_reason = _rebuild.get("reason") or "unknown"
+        mark_degrade_refused(repo_key, issue_num=issue_num,
+                             agent_type=agent_type, reason=_rebuild_reason,
+                             code=WORKSPACE_WORKTREE_REBUILD_FAILED)
+        _record_worktree_failure(
+            repo_key, WORKTREE_STAGE_BUILD_EXCEPTION,
+            f"ensure_issue_worktree checkout conflict rebuild "
+            f"failed ({_rebuild_reason}): {co_err}",
+            issue_num=issue_num, agent_type=agent_type,
+            error_code=WORKSPACE_WORKTREE_REBUILD_FAILED)
+        log.warning(f"issue6118: checkout conflict rebuild failed "
+                    f"error_code={WORKSPACE_WORKTREE_REBUILD_FAILED} "
+                    f"reason={_rebuild_reason} "
+                    f"issue={issue_num} path={issue_dir}")
+        return {"ok": False, "error_code": WORKSPACE_WORKTREE_REBUILD_FAILED}
+    if not readonly_errno_reason(issue_dir, base):
+        _record_worktree_failure(
+            repo_key, WORKTREE_STAGE_BUILD_EXCEPTION,
+            f"ensure_issue_worktree baseline checkout failed: {co_err}",
+            issue_num=issue_num, agent_type=agent_type)
+        return {"ok": False}
+    # 只读 gitdir 无法改写 HEAD：不谎报「已检出基线」，提示与真实 HEAD 一致。
+    _hint = (f"远端目标分支 {delivery_branch} 不存在；工作区 gitdir 只读，"
+             f"未能检出基线分支 {base_branch}，HEAD 保持原样，请勿视为已交付。")
+    if isinstance(delivery_info, dict):
+        delivery_info["branch_delivered"] = False
+        delivery_info["branch_delivered_hint"] = _hint
+    return {"ok": True, "branch_delivered_hint": _hint}
+
+
+def _guard_reuse_baseline_checkout(repo_key: str, agent_type: str, issue_num,
+                                   issue_dir: str, base: str, branch: str,
+                                   base_branch: str, delivery_branch: str,
+                                   delivery_info, task_id: str, token: str,
+                                   pr_number="") -> dict:
+    """Issue #6118：复用 worktree 执行基线 checkout 前的在飞/脏树闸门。
+
+    返回 ``{"ok": True}`` = 已检出基线（或存档重建）完成，可把工位当就绪返回；
+    ``{"ok": False, "error_code": ...}`` = 不得把该共用工位作为就绪工作区返回，
+    调用方 fail-closed（不检出、不写 askpass、不返回目录）。
+
+    QA 复审 Spec#1：命中在飞任务（有效租约或同 Issue 同 PR 的 DB 兄弟任务）时不再
+    「跳过检出后继续返回同一 ``issue_dir``」——那会让第二个任务与在飞任务并发写同
+    一目录。此处显式记录 ``WORKSPACE_REUSE_BUSY`` 并 fail-closed，由调度按失败重试/
+    重派处置。在飞判定按 ``pr_number`` 限定当前工位，异 PR 兄弟任务不误判本工位忙。
+    """
+    if workspace_in_flight(issue_dir, repo_key, issue_num, agent_type,
+                           exclude_task_id=task_id, pr_number=pr_number):
+        _busy_reason = (f"reuse baseline checkout refused: workspace in flight "
+                        f"(lease or sibling task) at {issue_dir}")
+        mark_degrade_refused(repo_key, issue_num=issue_num, agent_type=agent_type,
+                             reason=_busy_reason, code=WORKSPACE_REUSE_BUSY)
+        _record_worktree_failure(
+            repo_key, WORKTREE_STAGE_BUILD_EXCEPTION, _busy_reason,
+            issue_num=issue_num, agent_type=agent_type,
+            error_code=WORKSPACE_REUSE_BUSY)
+        if isinstance(delivery_info, dict):
+            delivery_info["branch_delivered"] = False
+            delivery_info["branch_delivered_hint"] = (
+                f"远端目标分支 {delivery_branch} 不存在；工作区仍有在飞任务，"
+                f"不返回该共用旧工位（HEAD 保持原样），待其释放后重试。")
+        log.warning(f"issue6118: refuse shared worktree while workspace in flight "
+                    f"issue={issue_num} agent={agent_type} path={issue_dir} "
+                    f"error_code={WORKSPACE_REUSE_BUSY}")
+        return {"ok": False, "error_code": WORKSPACE_REUSE_BUSY}
+
+    # Issue #6118 Spec#2：复用闸门→checkout 之间补一次 dirty 复核，缩小
+    # status→checkout 的竞态窗口。此刻新出现的脏树来自并发写入，保留现场、
+    # 不以归档重建摧毁在飞任务 → 显式竞态 fail-closed（调度重试）。
+    _dirty2, _b2, _h2 = _worktree_state(issue_dir, token=token)
+    if _dirty2 > 0:
+        _race_reason = (
+            f"reuse checkout race: worktree became dirty "
+            f"({_dirty2} files) between reuse gate and baseline "
+            f"checkout at {issue_dir}")
+        mark_degrade_refused(repo_key, issue_num=issue_num, agent_type=agent_type,
+                             reason=_race_reason, code=WORKSPACE_REUSE_RACE)
+        _record_worktree_failure(
+            repo_key, WORKTREE_STAGE_BUILD_EXCEPTION, _race_reason,
+            issue_num=issue_num, agent_type=agent_type,
+            error_code=WORKSPACE_REUSE_RACE)
+        log.warning(f"issue6118: {_race_reason} "
+                    f"error_code={WORKSPACE_REUSE_RACE} "
+                    f"branch={_b2 or '-'} head={_h2 or '-'}")
+        return {"ok": False, "error_code": WORKSPACE_REUSE_RACE}
+
+    _ref_err = _ensure_baseline_tracking_ref(
+        issue_dir, base, base_branch, token=token)
+    if _ref_err:
+        log.warning(f"issue5139: baseline tracking ref unavailable "
+                    f"issue={issue_num} agent={agent_type} "
+                    f"path={issue_dir}: {_ref_err[:200]}")
+    # Issue #5275：先解析为确定 SHA 再传 --detach；ref 不可解析时显式
+    # 失败（原因写明基线 ref 不可解析），不把 git 的 pathspec 报错当结论。
+    _reuse_sha, _reuse_err = _resolve_baseline_commit(
+        base, base_branch, token=token, repo_key=repo_key)
+    if _reuse_sha:
+        _co = _run_git(["-C", issue_dir, "checkout", "--detach",
+                        _reuse_sha], token=token)
+        _co_err = ((_co.stderr if _co is not None else "git exec failed")
+                   or "").strip()
+    else:
+        _co = None
+        _co_err = _reuse_err
+    if _co is None or _co.returncode != 0:
+        if _co is not None:
+            _co_err = ((_co.stderr if _co is not None else "git exec failed")
+                       or "").strip()
+        log.warning(f"issue5139: reused inspector baseline checkout failed "
+                    f"issue={issue_num} agent={agent_type} path={issue_dir}: "
+                    f"{_co_err[:300]}")
+        return _handle_reuse_baseline_checkout_failure(
+            repo_key, agent_type, issue_num, issue_dir, base, branch,
+            base_branch, delivery_branch, delivery_info, task_id, token,
+            pr_number=pr_number, co_err=_co_err)
+    log.info(f"issue5139: reused inspector checked out baseline "
+             f"issue={issue_num} agent={agent_type} baseline={base_branch}")
+    return {"ok": True}
 
 
 def ensure_issue_worktree(repo_key: str, agent_type: str, issue_num, token: str = "",
@@ -7660,7 +7986,8 @@ def _ensure_issue_worktree_impl(repo_key: str, agent_type: str, issue_num, token
         _record_worktree_failure(
             repo_key, WORKTREE_STAGE_BUILD_EXCEPTION,
             f"ensure_issue_worktree dir create failed: {e}",
-            issue_num=issue_num, agent_type=agent_type)
+            issue_num=issue_num, agent_type=agent_type,
+            error_code=(WORKSPACE_NO_SPACE if capacity_errno_reason(str(e)) else ""))
         return None
     branch = _issue_branch(issue_num, pr_number)
     # Issue #6038：PR 触发的 author（coding）工位必须锚定被审 PR head sha。
@@ -8024,12 +8351,16 @@ def _ensure_issue_worktree_impl(repo_key: str, agent_type: str, issue_num, token
                                 f"agent={agent_type} task={task_id or '-'} "
                                 f"(keep original error)")
                     if stderr:
+                        # Issue #6132：容量类 add 失败（ENOSPC/EDQUOT/EIO）用
+                        # WORKSPACE_NO_SPACE 与真冲突区分；后者仍回落冲突码。
+                        _add_code = worktree_add_error_code(stderr)
                         _record_worktree_failure(
                             repo_key,
                             WORKTREE_STAGE_ADD if not _repair.get("ok")
                             else WORKTREE_STAGE_HEAD_REPAIR,
                             stderr, head_repair=_repair,
-                            issue_num=issue_num, agent_type=agent_type)
+                            issue_num=issue_num, agent_type=agent_type,
+                            error_code=_add_code)
                 if stderr:
                     # stderr 非空 = 重试后仍失败（或本就不需要重试）
                     # Issue #3482（D）：只读判据改判定源——stat 目标目录（不存在则父目录）
@@ -8071,15 +8402,18 @@ def _ensure_issue_worktree_impl(repo_key: str, agent_type: str, issue_num, token
                     elif not _ro_reason:
                         # Issue #4353：拒绝降级 = 任务必须 failed + 稳定 error_code，
                         # 且**不**标只读（read_only_marked=false）——与 read-only 标记互斥。
+                        # Issue #6132：容量类失败（ENOSPC/EDQUOT/EIO）用 WORKSPACE_NO_SPACE，
+                        # 不得继续冒充 WORKSPACE_WORKTREE_CONFLICT（排障方向反了）。
+                        _fail_code = worktree_add_error_code(stderr)
                         mark_degrade_refused(repo_key, issue_num=issue_num,
                                              agent_type=agent_type,
                                              reason=stderr[:300],
-                                             code=WORKSPACE_WORKTREE_CONFLICT)
+                                             code=_fail_code)
                         log.warning(f"repogit worktree add non-readonly failure, refuse degrade "
                                     f"{repo_key} issue={issue_num} agent={agent_type} "
                                     f"task={task_id or '-'} "
                                     f"(errno=non-readonly) "
-                                    f"error_code={WORKSPACE_WORKTREE_CONFLICT} "
+                                    f"error_code={_fail_code} "
                                     f"refuse=true read_only_marked=false")
                         return None
                     elif not _create_worktree_with_session_gitdir(
@@ -8143,44 +8477,16 @@ def _ensure_issue_worktree_impl(repo_key: str, agent_type: str, issue_num, token
             # 此处强制检出基线，保证 marker/hint 宣称的「已改检出基线」与真实 HEAD 一致；
             # PR 维度 `pulls get` 抖动（pr_query_failed）走同一机制。
             if _baseline_checkout and reuse:
-                _ref_err = _ensure_baseline_tracking_ref(
-                    issue_dir, base, base_branch, token=token)
-                if _ref_err:
-                    log.warning(f"issue5139: baseline tracking ref unavailable "
-                                f"issue={issue_num} agent={agent_type} "
-                                f"path={issue_dir}: {_ref_err[:200]}")
-                # Issue #5275：先解析为确定 SHA 再传 --detach；ref 不可解析时显式
-                # 失败（原因写明基线 ref 不可解析），不把 git 的 pathspec 报错当结论。
-                _reuse_sha, _reuse_err = _resolve_baseline_commit(
-                    base, base_branch, token=token, repo_key=repo_key)
-                if _reuse_sha:
-                    _co = _run_git(["-C", issue_dir, "checkout", "--detach",
-                                    _reuse_sha], token=token)
-                    _co_err = ((_co.stderr if _co is not None else "git exec failed")
-                               or "").strip()
-                else:
-                    _co = None
-                    _co_err = _reuse_err
-                if _co is None or _co.returncode != 0:
-                    log.warning(f"issue5139: reused inspector baseline checkout failed "
-                                f"issue={issue_num} agent={agent_type} path={issue_dir}: "
-                                f"{_co_err[:300]}")
-                    if not readonly_errno_reason(issue_dir, base):
-                        _record_worktree_failure(
-                            repo_key, WORKTREE_STAGE_BUILD_EXCEPTION,
-                            f"ensure_issue_worktree baseline checkout failed: {_co_err}",
-                            issue_num=issue_num, agent_type=agent_type)
-                        return None
-                    # 只读 gitdir 无法改写 HEAD：不谎报「已检出基线」，提示与真实 HEAD 一致。
-                    _branch_delivered_hint = (
-                        f"远端目标分支 {_delivery_branch} 不存在；工作区 gitdir 只读，"
-                        f"未能检出基线分支 {base_branch}，HEAD 保持原样，请勿视为已交付。")
-                    if isinstance(delivery_info, dict):
-                        delivery_info["branch_delivered"] = False
-                        delivery_info["branch_delivered_hint"] = _branch_delivered_hint
-                else:
-                    log.info(f"issue5139: reused inspector checked out baseline "
-                             f"issue={issue_num} agent={agent_type} baseline={base_branch}")
+                # Issue #6118：复用分支的基线检出闸门（在飞/脏树/checkout 冲突）统一
+                # 收口到 helper；命中在飞任务时 fail-closed，**不**返回共用旧工位。
+                _guard = _guard_reuse_baseline_checkout(
+                    repo_key, agent_type, issue_num, issue_dir, base, branch,
+                    base_branch, _delivery_branch, delivery_info,
+                    task_id, token, pr_number=pr_number)
+                if not _guard.get("ok"):
+                    return None
+                if _guard.get("branch_delivered_hint"):
+                    _branch_delivered_hint = _guard["branch_delivered_hint"]
             _write_askpass(issue_dir, repo_key)
             if not reuse and _branch_reused and not _pr_head_mode:
                 # Issue #2281：分支 ref 仍在 → 上一轮 commit 随分支保留，标记
@@ -9217,6 +9523,17 @@ def worktree_head_sha(wt_dir: str, token: str = "") -> str:
     if r is None or r.returncode != 0:
         return ""
     return (r.stdout or "").strip()
+
+
+def worktree_head_ref(wt_dir: str, token: str = "") -> str:
+    """读 worktree 当前 HEAD 分支名；detached/不可读 → 空串（调用方降级）。"""
+    if not wt_dir:
+        return ""
+    r = _run_git(["-C", wt_dir, "rev-parse", "--abbrev-ref", "HEAD"], token=token)
+    if r is None or r.returncode != 0:
+        return ""
+    ref = (r.stdout or "").strip()
+    return "" if ref in ("", "HEAD") else ref
 
 
 def resolve_delivery_sha(base: str, branch: str, token: str = "",

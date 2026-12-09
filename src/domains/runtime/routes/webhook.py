@@ -38,6 +38,8 @@ from src.api.pipeline_constants import (
     HANDOFF_RESULT_FAILED,
     HANDOFF_RESULT_OK,
     HANDOFF_RESULT_REJECTED,
+    QA_INFRA_ERROR_RETRY_REASON,
+    QA_VERDICT_INFRA_ERROR,
 )
 # Issue #3758：模块级导入 = 符号缺失时进程启动即失败（fail-fast）；
 # 不再在请求内 import 后被 except Exception 吞成静默 WARNING（#1841 失效根因）。
@@ -993,7 +995,9 @@ def _a2a_qa_verdict_skip_response(repo_key: str, issue_number, agent_name: str,
     - ``qa_verdict_head_aligned``：最新 verdict 通过且 head 与 PR 当前 head 一致，
       本轮 coding 复核已无必要；
     - ``qa_verdict_duplicate``：同一轮 verdict（fail）已派发过 coding，幂等键
-      (repo, pr, head_sha, verdict) 命中。
+      (repo, pr, head_sha, verdict) 命中；
+    - ``qa_verdict_infra_error_retry``：最新 QA 会话被基础设施中断（Issue #6133），
+      归一为可重试 infra_error，不按审查失败派发 coding 整改。
 
     Issue #5270：拒绝响应必须以结构化字段给出诊断（verdict_head / pr_live_head /
     aligned / criterion），并说明 force 开关的用法与合规边界，取代「只有裸错误码」。
@@ -1001,11 +1005,18 @@ def _a2a_qa_verdict_skip_response(repo_key: str, issue_number, agent_name: str,
     from src.api.a2a_dispatch_guard import record_skip, detect_dispatch_storm
 
     kind = str((gate or {}).get("action") or "")
+    gate_reason = str((gate or {}).get("reason") or "")
     verdict_seq = int((gate or {}).get("verdict_seq") or 0)
     verdict_head = str((gate or {}).get("verdict_head_sha") or "")
     live_head = str((gate or {}).get("live_head_sha") or "")
     _force_guide = _qa_verdict_force_guidance()
     _procedure_hint = _qa_verdict_procedure_hint()
+    response_detail = None
+    # QA 复审：message/reason_code/retryable 属 _A2A_SKIP_RESERVED_KEYS，放 extra 会被
+    # 过滤降级；infra 分支必须走关键字参数，才能透出可读文案与真实原因码。
+    skip_message = ""
+    skip_reason_code = ""
+    skip_retryable = None
     if kind == "dedupe":
         reason = f"qa_verdict_duplicate:{verdict_seq}"
         skipped = "qa_verdict_duplicate"
@@ -1028,6 +1039,37 @@ def _a2a_qa_verdict_skip_response(repo_key: str, issue_number, agent_name: str,
                  "criterion": criterion,
                  "force": _force_guide,
                  "procedure_hint": _procedure_hint}
+    elif gate_reason == QA_INFRA_ERROR_RETRY_REASON:
+        reason = f"qa_verdict_infra_error_retry:{verdict_seq}"
+        skipped = "qa_verdict_infra_error_retry"
+        error_code = "A2A_QA_VERDICT_INFRA_ERROR"
+        detail = (f"target={agent_name} pr=#{pr_number} verdict_seq={verdict_seq} "
+                  f"verdict=infra_error "
+                  f"cause={gate.get('infra_cause') or '-'} "
+                  f"duration={gate.get('infra_duration') if gate.get('infra_duration') is not None else '-'} "
+                  f"reason_code={gate.get('infra_reason_code') or '-'}")
+        response_detail = {
+            "verdict": QA_VERDICT_INFRA_ERROR,
+            "reason_code": gate.get("infra_reason_code") or "",
+            "cause": gate.get("infra_cause") or "",
+            "signal": gate.get("infra_signal") or "",
+            "duration": gate.get("infra_duration"),
+            "retry_agent": "qa",
+        }
+        # 结构化字段保留在 extra/detail；契约键走关键字参数，避免被 reserved 过滤。
+        skip_message = ("QA session was interrupted by infrastructure "
+                        "(SIGHUP/sandbox_evict/exit_code=-1), not a review "
+                        "verdict; coding remediation was NOT dispatched, retry QA.")
+        skip_reason_code = gate.get("infra_reason_code") or ""
+        skip_retryable = True
+        extra = {"existing_seq": 0,
+                 "pr_number": str(pr_number or ""),
+                 "verdict_seq": verdict_seq,
+                 "verdict": QA_VERDICT_INFRA_ERROR,
+                 "infra_cause": gate.get("infra_cause") or "",
+                 "infra_signal": gate.get("infra_signal") or "",
+                 "duration": gate.get("infra_duration"),
+                 "next_step": "retry_qa"}
     else:
         reason = f"qa_verdict_head_aligned:{verdict_seq}"
         skipped = "qa_verdict_head_aligned"
@@ -1050,15 +1092,18 @@ def _a2a_qa_verdict_skip_response(repo_key: str, issue_number, agent_name: str,
                  "criterion": criterion,
                  "force": _force_guide,
                  "procedure_hint": _procedure_hint}
-    # Issue #5270 复审：message 属 _A2A_SKIP_RESERVED_KEYS，放 extra 会被过滤降级为
-    # reason 裸码；必须走 _a2a_skip_response 的 message 关键字参数才能透出可读文案。
-    # CLI `a2a handoff` 取 error→skipped→message，skipped 为裸码优先级更高，故补顶层
-    # 可读 error 让 force/criterion/工序正路进可见文案（error 不在 reserved keys）。
-    message = (f"{reason} — {criterion}. "
-               f"工序放行：{_procedure_hint}. "
-               f"确需重派：{_force_guide.get('switch')}（{_force_guide.get('placement')}），"
-               f"仅越过派发去重门禁，不改 QA 结论、不修复真实 head 不一致，越界写审计留痕。")
-    extra["error"] = message
+    if gate_reason == QA_INFRA_ERROR_RETRY_REASON:
+        message = skip_message
+    else:
+        # Issue #5270 复审：message 属 _A2A_SKIP_RESERVED_KEYS，放 extra 会被过滤降级
+        # 为 reason 裸码；必须走 _a2a_skip_response 的 message 关键字参数才能透出可读
+        # 文案。CLI `a2a handoff` 取 error→skipped→message，skipped 为裸码优先级更高，
+        # 故补顶层可读 error 让 force/criterion/工序正路进可见文案（error 不在 reserved）。
+        message = (f"{reason} — {criterion}. "
+                   f"工序放行：{_procedure_hint}. "
+                   f"确需重派：{_force_guide.get('switch')}（{_force_guide.get('placement')}），"
+                   f"仅越过派发去重门禁，不改 QA 结论、不修复真实 head 不一致，越界写审计留痕。")
+        extra["error"] = message
     record_skip(repo_key, issue_number, agent_name, reason, detail=detail)
     try:
         detect_dispatch_storm(repo_key, issue_number, agent_name, upcoming=0)
@@ -1067,8 +1112,10 @@ def _a2a_qa_verdict_skip_response(repo_key: str, issue_number, agent_name: str,
     log.info(f"A2A #5034: coding dispatch gated — issue=#{issue_number} "
              f"agent={agent_name} pr=#{pr_number} reason={reason}")
     return _a2a_skip_response(
-        skipped, agent=agent_name, reason=reason, extra=extra, message=message,
+        skipped, agent=agent_name, reason=reason, extra=extra,
+        detail=response_detail, message=message,
         error_message=message, mirror_message_to_detail=True,
+        reason_code=skip_reason_code, retryable=skip_retryable,
         error_code=error_code, repo_key=repo_key, source_seq=int(source_seq or 0))
 
 
@@ -4593,8 +4640,21 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
                 # Issue #5260：Issue 已关闭但携带显式后续语义（context 标记或
                 # force=true）时按口径 A 放行；否则保留拒绝并附结构化替代。
                 if _block_code in ("issue_closed", "issue_closed_prematurely"):
-                    _allow_closed_followup, _closed_followup = (
-                        should_allow_closed_dispatch(True, context, force=_force))
+                    if _task_status in ("cancelled", "canceled"):
+                        # Issue #6181/#6047：平台 cancelled + VCS closed 已被
+                        # check_issue_lifecycle 升级为 issue_closed（真实关闭，
+                        # consistent=True / recoverable=False），不得被 #5260 的
+                        # force 显式后续语义越过——保留下方结构化 issue_closed 拒单；
+                        # force 放行仅限 completed/done 等交付终态与 drift 场景。
+                        log.info(
+                            f"A2A #6181: cancelled issue really closed on VCS "
+                            f"issue=#{issue_number} repository={repository} "
+                            f"agent={agent_name} gitcode_state={_issue_state} "
+                            f"source={_state_source_detail or _state_source} "
+                            f"— force follow-up not allowed")
+                    else:
+                        _allow_closed_followup, _closed_followup = (
+                            should_allow_closed_dispatch(True, context, force=_force))
                     if _allow_closed_followup:
                         log.info(
                             f"A2A #5260: closed issue allowed by explicit follow-up "
@@ -4615,10 +4675,33 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
                             log.warning(
                                 f"A2A #5260: closed-followup reflow exempt failed "
                                 f"issue=#{issue_number}: {_cfe}")
+            _sre_release_handoff = False
+            if _block_code == "issue_closed" and agent_name == "sre":
+                # Issue #6141：PR 合入触发「合入后自动关闭」后，sre 发布任务的交办
+                # 不应被结单侧提前关单拦死。仅当「合入自动关单（reason=merged）且
+                # 发布尚未落盘（阶段未到 sre 且未发布）」时定向放行；人工关闭、
+                # 创建阶段误提前关闭、已完成发布均不放宽（保持原有拦截语义）。
+                try:
+                    from src.domains.runtime.pr_issue_auto_close import (
+                        was_autoclosed_on_merge)
+                    from src.domains.runtime.issues_center import (
+                        issue_pending_release)
+                    if (was_autoclosed_on_merge(repo_key, issue_number)
+                            and issue_pending_release(repo_key, issue_number)):
+                        _sre_release_handoff = True
+                        log.info(
+                            f"A2A #6141: allow sre release handoff for "
+                            f"merge-autoclosed issue #{issue_number} "
+                            f"(release pending, repo={repo_key})")
+                except Exception as _sre_gate_e:  # noqa: BLE001 - 探测失败不放宽
+                    log.warning(
+                        f"A2A #6141: sre release gate probe failed for "
+                        f"issue #{issue_number}: {_sre_gate_e}")
             if (_block_code and not _cancelled_recoverable
                     and not _lifecycle_drift_force_recoverable
                     and not _allow_cancelled_handoff
-                    and not _allow_closed_followup):
+                    and not _allow_closed_followup
+                    and not _sre_release_handoff):
                 _platform_status = str(
                     _lifecycle.get("platform_status") or _task_status or "unknown")
                 _vcs_state = str(
@@ -4627,10 +4710,25 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
                 _stage = str(_lifecycle.get("stage") or "")
                 _drift = bool(_lifecycle.get("drift"))
                 _recoverable = bool(_lifecycle.get("recoverable"))
+                # Issue #6181：终态结构化字段——平台终态类型 / GitCode 侧 state /
+                # 一致性 / 恢复动作 / 忽略错误码，调用方仅凭错误体即可判定。
+                _terminal_type = str(_lifecycle.get("terminal_type") or "")
+                _gitcode_state = str(
+                    _lifecycle.get("gitcode_state") or _vcs_state or "unknown")
+                _consistent = bool(_lifecycle.get("consistent"))
+                _recovery_action = str(
+                    _lifecycle.get("recovery_action") or "none")
+                _ignorable = bool(_lifecycle.get("ignorable"))
+                _ignore_code = str(_lifecycle.get("ignore_code") or "")
                 _block_detail = record_dispatch_block_skip(
                     repo_key, issue_number, agent_name, _block_code,
                     task_status=_task_status, issue_state=_issue_state,
-                    source=_state_source, source_detail=_state_source_detail)
+                    source=_state_source, source_detail=_state_source_detail,
+                    terminal_type=_terminal_type,
+                    gitcode_state=_gitcode_state,
+                    consistent=_consistent,
+                    recoverable=_recoverable,
+                    ignorable=_ignorable)
                 _block_error_code = {
                     "task_cancelled": A2A_TASK_CANCELLED,
                     "task_failed": A2A_TASK_FAILED,
@@ -4640,7 +4738,11 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
                     "issue_closed_prematurely": A2A_ISSUE_CLOSED,
                 }.get(_block_code, A2A_ISSUE_CLOSED)
                 _state_note = (f"platform_status={_platform_status},"
-                               f"vcs_state={_vcs_state}")
+                               f"vcs_state={_vcs_state},"
+                               f"terminal_type={_terminal_type or 'unknown'},"
+                               f"gitcode_state={_gitcode_state},"
+                               f"consistent={_consistent},"
+                               f"recoverable={_recoverable}")
                 if _block_code == "issue_status_drift":
                     _block_reason = _a2a_skip_reason(
                         _block_code, issue_number=issue_number,
@@ -4648,7 +4750,8 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
                 else:
                     _block_reason = _a2a_skip_reason(
                         _block_code, issue_number=issue_number)
-                    _block_reason = f"{_block_reason}（{_state_note}）"
+                # Issue #6181：可读 reason 同步渲染终态结构化字段，CLI 直接展示即可判定。
+                _block_reason = f"{_block_reason}（{_state_note}）"
                 # Issue #5260：closed Issue 拒绝附带结构化可执行替代。
                 _closed_alternatives = []
                 if _block_code in ("issue_closed", "issue_closed_prematurely"):
@@ -4661,6 +4764,11 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
                         "交办入口（见 detail.alternatives 的具体命令）。")
                 else:
                     _block_hint = _a2a_lifecycle_hint(_block_code)
+                if _ignorable and _ignore_code:
+                    _block_hint = (
+                        "该 Issue 已进入不可恢复终态，自动化调用方可读取 "
+                        f"ignore_code={_ignore_code} 判定为「忽略」并跳过，无需重试；"
+                        "如需继续请人工重新打开 Issue（reopen）后交办。")
                 log.info(
                     f"A2A #5357: rejected — {_block_code} "
                     f"issue=#{issue_number} repository={repository} "
@@ -4686,6 +4794,12 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
                     state_source=_state_source,
                     extra={"platform_status": _platform_status,
                            "vcs_state": _vcs_state,
+                           "gitcode_state": _gitcode_state,
+                           "terminal_type": _terminal_type,
+                           "consistent": _consistent,
+                           "recovery_action": _recovery_action,
+                           "ignorable": _ignorable,
+                           "ignore_code": _ignore_code,
                            "platform_stage": _stage,
                            "drift": _drift,
                            "recoverable": _recoverable},
@@ -4696,6 +4810,12 @@ async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None
                         "issue_state": _issue_state,
                         "platform_status": _platform_status,
                         "vcs_state": _vcs_state,
+                        "gitcode_state": _gitcode_state,
+                        "terminal_type": _terminal_type,
+                        "consistent": _consistent,
+                        "recovery_action": _recovery_action,
+                        "ignorable": _ignorable,
+                        "ignore_code": _ignore_code,
                         "platform_stage": _stage,
                         "drift": _drift,
                         "recoverable": _recoverable,

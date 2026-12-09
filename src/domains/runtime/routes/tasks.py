@@ -1095,6 +1095,36 @@ def get_current_task(user: dict = Depends(get_current_user_or_api_key)):
     from src.domains.insight.public import resolve_error_messages
     task["errors"] = resolve_error_messages(task["errors"])
 
+    # Issue #6158：提交绑定权威自省（workspace_id + task_sha 三元组 + 可区分状态）。
+    # 绑定行缺失时按任务上下文反推已存在的工作区，并输出 unverified 根因/恢复路径，
+    # 不静默返回 null。
+    try:
+        from src.domains.runtime.engine.commit_binding import (
+            _RECOVERY, REASON_READ_ERROR, commit_binding_view,
+        )
+        _cb = commit_binding_view(
+            task_id, repo_key=_repo, issue_id=row[5] or "",
+            agent_type=row[2] or "")
+        _binding = _cb.get("binding") or {}
+        task["workspace_id"] = _binding.get("workspace_id") or ""
+        task["task_sha"] = _binding.get("task_sha") or ""
+        task["head_ref"] = _binding.get("head_ref") or ""
+        task["base_ref"] = _binding.get("base_ref") or ""
+        task["workspace_id_source"] = _cb.get("workspace_id_source") or ""
+        task["runtime_binding"] = _cb.get("runtime_binding") or "unverified"
+        task["runtime_binding_reason"] = _cb.get("runtime_binding_reason") or ""
+        task["runtime_binding_recovery"] = _cb.get("runtime_binding_recovery") or ""
+    except Exception as _cb_e:
+        log.warning(f"tasks/current: commit binding enrich failed for {task_id}: {_cb_e}")
+        task.setdefault("workspace_id", "")
+        task.setdefault("task_sha", "")
+        task.setdefault("head_ref", "")
+        task.setdefault("base_ref", "")
+        task.setdefault("workspace_id_source", "")
+        task["runtime_binding"] = "unverified"
+        task["runtime_binding_reason"] = REASON_READ_ERROR
+        task["runtime_binding_recovery"] = _RECOVERY.get(REASON_READ_ERROR, "")
+
     # 关联需求（repo_key + 完整 ident）
     # Issue #4341：不得抠数字串（`#IKXR3B` 曾变 "3"，事件/链接全串号）；
     # ident 归一转发内核唯一入口。
@@ -1141,7 +1171,6 @@ def get_current_task(user: dict = Depends(get_current_user_or_api_key)):
                 "url": issue_web_url(_repo, _num),
             }
         except Exception as _e:
-            from src.kernel.config import log
             log.warning(f"tasks/current: enrich issue failed for {task_id}: {_e}")
     return {"task": task}
 

@@ -862,3 +862,22 @@ CREATE TABLE IF NOT EXISTS grape_t_pr_issue_auto_close (
     PRIMARY KEY (repo_key, pr_number, issue_number)
 )
 """
+
+# Issue #6158：任务提交绑定（commit binding）权威读回表。
+#
+# 认领/建树成功后由 Worker 或控制端写入本任务对应的隔离工作区与提交三元组
+# （workspace_id + task_sha + head_ref/base_ref），供 tasks current 自省与
+# GET /api/tasks/commit-binding 独立核验；task_sha 同时作为 CAS 写入
+# （expected_old_sha）的比较基准，冲突返回结构化错误码，避免并发丢失更新。
+_AGENT_TASK_COMMIT_BINDINGS_DDL = """
+CREATE TABLE IF NOT EXISTS agent_task_commit_bindings (
+    task_id      VARCHAR(191) PRIMARY KEY,
+    repo_key     VARCHAR(255) DEFAULT '',
+    workspace_id VARCHAR(1024) DEFAULT '',
+    task_sha     VARCHAR(64)  DEFAULT '',
+    head_ref     VARCHAR(255) DEFAULT '',
+    base_ref     VARCHAR(255) DEFAULT '',
+    created_at   VARCHAR(64)  DEFAULT '',
+    updated_at   VARCHAR(64)  DEFAULT ''
+)
+"""

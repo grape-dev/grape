@@ -800,6 +800,10 @@ A2A_ISSUE_CLOSED = "A2A_ISSUE_CLOSED"
 A2A_ISSUE_STATUS_DRIFT = "A2A_ISSUE_STATUS_DRIFT"
 """Issue #5990：平台终态与 VCS open 不一致（同步漂移）→ 拒绝派发但 force=true 可重发恢复。"""
 
+A2A_ISSUE_TERMINAL_IGNORABLE = "A2A_ISSUE_TERMINAL_IGNORABLE"
+"""Issue #6181：Issue 已进入不可恢复终态（真实关闭/提前关闭/invalid）→ 自动化可识别并忽略，
+无需 fail-closed 重试；如需继续须人工 reopen。"""
+
 A2A_GATE_ERROR_CODES = {
     "downstream_running": A2A_GATE_DOWNSTREAM_RUNNING,
     "active_dispatch": A2A_GATE_ACTIVE_DISPATCH,
@@ -840,6 +844,7 @@ A2A_ERROR_CODES = (
     A2A_TASK_FAILED,
     A2A_ISSUE_CLOSED,
     A2A_ISSUE_STATUS_DRIFT,
+    A2A_ISSUE_TERMINAL_IGNORABLE,
 )
 """全部 A2A 目标仓/门禁错误码（事件终态 / 响应 detail 的唯一枚举）。"""
 
