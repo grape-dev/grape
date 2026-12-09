@@ -9,20 +9,7 @@
 """
 from src.api import a2a_dispatch as dispatch_mod
 from src.api import a2a_dispatch_guard as guard
-
-
-def _reader(open_prs=None, siblings=None, title="", body=""):
-    def _read(repo_key, issue_number, window_seconds):
-        return {"title": title, "body": body,
-                "open_prs": open_prs or [], "siblings": siblings or []}
-    return _read
-
-
-def _feedback_body(skill="grape-skill-coding", category="workflow", n=402,
-                   text="coding-cli 注入基址 301/HTML 排障"):
-    return (f"## 用户反馈\n\n- 后台 id：{n}\n"
-            f"- 提交人：Agent 反馈（source=agent，skill={skill}，category={category}）\n"
-            f"- 原文：{text}\n")
+from _a2a_root_cause_helpers import _reader, _feedback_body
 
 
 def test_extract_and_match_signature():

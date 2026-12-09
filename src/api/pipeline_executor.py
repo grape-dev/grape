@@ -280,6 +280,13 @@ def _enqueue_via_pipeline(repo_key, seq, agent_type, skill_name, evt,
         _pool_exp_a2a = 0
         _scene_uid = 0
         _scene_id = ""
+        # Issue #5098：三入口共用同一瞬时不可达解算 helper。降级点只在 helper 内
+        #（engine_select.resolve_transient_dispatch_retry_5098 已吞并异常并落 WARNING
+        # 返回原值），此处直接调用，不再各包一层不可达的 try/except 与重复日志。
+        from src.domains.runtime.pipeline.event_pipeline import (
+            _resolve_transient_dispatch_retry_5098 as _resolve_retry_5098)
+        from src.domains.runtime.engine.engine_select import (
+            POOL_SOURCE_SCENE_MISSING as _PSM_5098)
         if is_plugin_mode():
             # 获取 issue 级场景 + 场景 user scope（解析/异常留痕/反查兜底单点）
             _scene_id, _scene_uid = resolve_scene_user_scope(
@@ -287,9 +294,6 @@ def _enqueue_via_pipeline(repo_key, seq, agent_type, skill_name, evt,
             _picked = pick_engine(repo_key, agent_type, fallback_runtime_id=0,
                                   scene_id=_scene_id, user_id=_scene_uid,
                                   issue_creator=evt.get("actor", ""))
-            if _picked is None:
-                return {"error": "no engine available"}
-            runtime_id = _picked
             # [#1208 A2A selector 修复 2026-11-12] 事件驱动 A2A 入队补三分叉 gate——
             # 原路径只读 id 池（selector 场景恒空），selector 节点的任务退化为广播抢单
             # （实测 A2A 直发 → 任意引擎（含圈外个人级引擎）接单后被凭据门禁拦下）。
@@ -338,6 +342,14 @@ def _enqueue_via_pipeline(repo_key, seq, agent_type, skill_name, evt,
                                 f"pool_explicit=0 (broadcast semantics): {_rpe_exc}",
                                 exc_info=True)
                     _pool_exp_a2a = 0
+            # Issue #5098：瞬时不可达解算必须先于 None 早退——否则 pick_engine=None
+            # 直接判死，原始绑定池回填与引擎占位不可达。三入口共用同一 helper。
+            _picked, _pool_eids = _resolve_retry_5098(
+                _picked, _pool_eids, _scene_id or "", agent_type,
+                repo_key or "", _scene_uid, _pool_src_a2a == _PSM_5098)
+            if _picked is None:
+                return {"error": "no engine available"}
+            runtime_id = _picked
             if _pool_eids is None:
                 # 方案A：场景绑定的引擎全部离线/失联 → 不入队，明确报错
                 log.warning(f"Pipeline emit: scene={_scene_id} agent={agent_type} engines all offline (Issue #259)")
@@ -352,7 +364,15 @@ def _enqueue_via_pipeline(repo_key, seq, agent_type, skill_name, evt,
                     log.warning(f"Pipeline emit: dispatch detail build failed (Issue #5208): {_e5208}")
                 return {"error": _err5208}
         elif not runtime_id:
-            _picked = pick_engine(repo_key, agent_type, fallback_runtime_id=0)
+            # 非 plugin/legacy 模式同样解析场景，使 #5098 瞬时不可达回填可达（不再
+            # pick_engine=None 立即判死）。永久错误仍返回 no engine available。
+            _scene_id, _scene_uid = resolve_scene_user_scope(
+                repo_key, issue_id, evt.get("actor", ""))
+            _picked = pick_engine(repo_key, agent_type, fallback_runtime_id=0,
+                                  scene_id=_scene_id, user_id=_scene_uid)
+            _picked, _pool_eids = _resolve_retry_5098(
+                _picked, None, _scene_id or "", agent_type,
+                repo_key or "", _scene_uid, False)
             if _picked is None:
                 return {"error": "no engine available"}
             runtime_id = _picked

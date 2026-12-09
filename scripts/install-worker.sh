@@ -898,7 +898,7 @@ fi
 # 缺 SDK 时模板扫描静默跳过（"platform 'devbox' SDK not installed"）→ 引擎
 # 永远注册不上（离线包装了 wheel 但这份 bash 清单漏了它，实测 venv 仍缺——
 # 两份清单须同步改）。wheel 已在离线包 wheels/（py3-none-any 全平台通用）。
-WORKER_DEPS="aiohttp bcrypt click httpx cubesandbox devbox-sdk requests cryptography fastapi pyyaml pymysql dbutils"
+WORKER_DEPS="aiohttp bcrypt click httpx cubesandbox devbox-sdk requests cryptography fastapi pyyaml pymysql dbutils ruff"
 if [ -f "$INSTALL_DIR/pyproject.toml" ]; then
   # pip 镜像：默认清华（国内网络 pypi.org 直连常超时），可用 PIP_INDEX_URL 或 --pip-index 覆盖
   PIP_INDEX="${PIP_INDEX_URL:-https://pypi.tuna.tsinghua.edu.cn/simple}"

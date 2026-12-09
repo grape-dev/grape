@@ -976,8 +976,29 @@ class HeartbeatBody(BaseModel):
     probe_results: dict = {}  # {engine_name: {status, latency, last_probe, error}}
 
 
+def _merge_workspace_identity(task: dict, identity: dict | None) -> bool:
+    """Issue #2136：把工作区身份并入任务开始事件 payload（按 event_seq 定位）。
+
+    形状构造/合并共用 event_store 唯一实现（嵌套 + 顶层 head_sha/submodule_status）。
+    返回 False 表示未写入（空身份/无 event_seq/合并失败），调用方据此告警，
+    不再静默丢弃审计字段。
+    """
+    if not isinstance(identity, dict) or not identity:
+        return False
+    _seq = (task or {}).get("event_seq")
+    if not _seq:
+        return False
+    try:
+        from src.domains.runtime.event_store import merge_workspace_identity
+        return merge_workspace_identity(_seq, identity)
+    except Exception as e:  # noqa: BLE001 - 审计字段写入失败不得拖垮任务
+        log.warning(f"workspace identity merge failed seq={_seq}: {e}")
+        return False
+
+
 class TaskStartBody(BaseModel):
-    pass
+    # Issue #2136：工作区身份（HEAD + submodule 状态）；服务端并入任务开始事件 payload。
+    workspace_identity: dict | None = None
 
 
 class ProgressBody(BaseModel):
@@ -3192,7 +3213,8 @@ def runtime_task_skill_zip(task_id: str, credential_id: int = Depends(_require_c
 
 
 @router.post("/tasks/{task_id}/start")
-def runtime_task_start(task_id: str, credential_id: int = Depends(_require_credential)):
+def runtime_task_start(task_id: str, body: TaskStartBody | None = None,
+                       credential_id: int = Depends(_require_credential)):
     ensure_task_access(task_id, credential_id)
     t = service.get_task(task_id)
     if not t:
@@ -3214,6 +3236,10 @@ def runtime_task_start(task_id: str, credential_id: int = Depends(_require_crede
         raise HTTPException(status_code=409,
                             detail={"code": 409,
                                     "message": f"task not claimable by this engine ({_why})"})
+    _wi = (body.workspace_identity if body else None)
+    if _wi and not _merge_workspace_identity(t, _wi):
+        log.warning(f"task_start workspace_identity not merged task={task_id} "
+                    f"event_seq={t.get('event_seq') or '-'}")
     if _st == "running" and str(t.get("started_at") or "").strip():
         return {"status": "running"}
     service.update_task_status(task_id, "running")

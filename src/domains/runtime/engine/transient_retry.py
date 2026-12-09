@@ -77,6 +77,10 @@ _TRANSIENT_RE = re.compile("|".join(TRANSIENT_PATTERNS), re.I)
 
 TRANSIENT = "upstream_transient"   # 上游瞬时抖动 → 可重试
 EMPTY_OUTPUT = "empty_output"      # exit 0 空输出（假完成降级）→ 可重试
+# Issue #5098：派发/认领期绑定引擎瞬时不可达（离线/心跳过期/后端降级）→ 可重试；
+# 无对应标签能力 / scope 不匹配 / 引擎行缺失属配置性永久错误 → 不重试。
+DISPATCH_UNREACHABLE = "dispatch_unreachable"
+DISPATCH_PERMANENT = "dispatch_unreachable_permanent"
 AUTH_CONFIG = "auth_config"        # VCS token/权限配置错误 → 不重试
 CONFIG_ERROR = "config_error"      # 模型名不在网关可用列表（404 Model not found）→ 不重试
 QUOTA_EXHAUSTED = "quota_exhausted"  # 模型配额耗尽（429 / code 42901 / 额度已用完）→ 不重试
@@ -92,11 +96,12 @@ MODEL_CONFIG_ALERT_ESCALATE_AT = 2
 #: 日志签名（Loki/值班可 `|= "[MODEL_CONFIG_ALERT]"` 检索，与 #1985 引擎离线熔断区分）
 MODEL_CONFIG_ALERT_LOG_TAG = "[MODEL_CONFIG_ALERT]"
 
-_RETRYABLE = (TRANSIENT, EMPTY_OUTPUT)
+_RETRYABLE = (TRANSIENT, EMPTY_OUTPUT, DISPATCH_UNREACHABLE)
 
 #: 失败摘要读取的 errors 记录码（fail_task / complete_task / direct_executor 共用
 #: 单一事实源）。终态入口按此元组筛选分类记录，新增分类只改这里，避免双写漂移。
 SUMMARY_ERROR_CODES = ("TRANSIENT_RETRY_EXHAUSTED", "TRANSIENT_RETRY",
+                       "DISPATCH_TRANSIENT_RETRY_EXHAUSTED",
                        "CONFIG_ERROR", "QUOTA_EXHAUSTED")
 
 
@@ -112,7 +117,9 @@ def resolve_failure_retry_record(errors) -> dict:
     if not _recs:
         return {}
     _ex = next((e for e in _recs
-                if e.get("error_code") == "TRANSIENT_RETRY_EXHAUSTED"), _recs[-1])
+                if e.get("error_code") in ("TRANSIENT_RETRY_EXHAUSTED",
+                                           "DISPATCH_TRANSIENT_RETRY_EXHAUSTED")),
+               _recs[-1])
     return {
         "error_class": _ex.get("error_class") or "",
         "attempts": _ex.get("attempts") or len(_recs),
@@ -438,6 +445,8 @@ def _retry_budget_exhausted(attempts_before: int, planned_delay: int) -> bool:
 _CLASS_LABELS = {
     TRANSIENT: "上游瞬时抖动",
     EMPTY_OUTPUT: "exit 0 空输出（模型流静默中断）",
+    DISPATCH_UNREACHABLE: "派发期引擎瞬时不可达",
+    DISPATCH_PERMANENT: "派发期引擎配置性不可用",
     AUTH_CONFIG: "配置类错误（鉴权/凭据）",
     CONFIG_ERROR: "模型配置错误（不可重试）",
     TASK_FAILURE: "任务执行失败",

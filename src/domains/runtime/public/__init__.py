@@ -3856,7 +3856,8 @@ _ANY_QUERIES: dict[str, str] = {
     # A2A 派发门禁（api/a2a_dispatch_guard.py）读路径：events / event_skipped 归本域。
     # 列序与原 SQL 逐字一致（调用方按下标解包）；谓词/排序/条数上限照抄原语句。
     "a2a_window_dedup_rows": (
-        "SELECT seq, created_at, status, scene_id FROM events "
+        "SELECT seq, created_at, status, scene_id, idempotency_key, payload, "
+        "result, summary FROM events "
         "WHERE repo_key=? AND issue_id=? AND event_type='a2a_event' "
         "AND agent_type=? ORDER BY seq DESC LIMIT 20"),
     "a2a_storm_event_times": (
@@ -5124,7 +5125,8 @@ def a2a_active_dup_rows(repo_key: str, issue_id: str, agent_type: str,
 
 def a2a_window_dedup_rows(repo_key: str, issue_id: str, agent_type: str) -> list[tuple]:
     """时间窗去重候选：同 Issue + 同目标 agent 最近 20 条
-    `(seq, created_at, status, scene_id)`（状态/时间窗判定留在调用方）。"""
+    `(seq, created_at, status, scene_id, idempotency_key, payload, result, summary)`
+    （状态/时间窗/轮次判定留在调用方）。"""
     return [tuple(r) for r in read_all_any(
         "a2a_window_dedup_rows", (repo_key, issue_id, agent_type))]
 

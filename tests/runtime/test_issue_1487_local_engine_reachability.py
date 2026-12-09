@@ -201,8 +201,10 @@ def test_c_claim_pool_all_unreachable_keeps_queued(setup_db):
 
 # ===== D：失败文案四分类 =====
 
-def test_d_fail_message_classifies_four_reasons(setup_db):
+def test_d_fail_message_classifies_four_reasons(setup_db, monkeypatch):
     """离线/心跳过期/无对应标签能力/scope 不匹配 → 文案分别含对应关键字。"""
+    # Issue #5098：瞬时桶默认会退避重试；本用例只验证四分类文案 → 关闭派发期瞬时重试。
+    monkeypatch.setenv("GRAPE_DISPATCH_TRANSIENT_RETRY_MAX", "0")
     from src.domains.runtime.engine import service as svc
     c = setup_db
     _mk_engine(c, 11, "eng-offline", cred=64, status="offline")
@@ -225,8 +227,9 @@ def test_d_fail_message_classifies_four_reasons(setup_db):
     assert "标签=coding" in msg, f"应保留原标签信息，实际: {msg}"
 
 
-def test_d_cred0_uninstalled_classified_offline(setup_db):
+def test_d_cred0_uninstalled_classified_offline(setup_db, monkeypatch):
     """cred0 installed=0 归入离线类（心跳豁免口径下唯一可能的本机不可达形态）。"""
+    monkeypatch.setenv("GRAPE_DISPATCH_TRANSIENT_RETRY_MAX", "0")
     from src.domains.runtime.engine import service as svc
     c = setup_db
     _mk_engine(c, 21, "local-broken", cred=0, installed=0)

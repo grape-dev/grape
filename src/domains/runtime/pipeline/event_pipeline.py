@@ -4021,6 +4021,31 @@ def _resume_issue_from_waiting_reply(repo_key: str, issue_number: int,
     return bool(resumed), (selection if resumed else "")
 
 
+def _resolve_transient_dispatch_retry_5098(engine_id, pool_engine_ids, scene_id,
+                                           agent_type, repo_key, user_id,
+                                           scene_missing):
+    """Issue #5098：绑定引擎全不可达但仅有瞬时原因 → 原始绑定 id 回填池 + 引擎占位。
+
+    仅在「场景池解析为 None」且原始绑定集合只含瞬时不可达原因（offline /
+    stale_heartbeat / backend_degraded）时回填：
+
+    - ``engine_id`` 为 None（pick_engine 无可用引擎）→ 取原始绑定首 id 作
+      引擎占位，使派发继续入队重试而非提前判死；
+    - ``engine_id`` 为 0（plugin broadcast）→ 保留 0，仅回填池供广播认领。
+
+    永久错误（no_tag / scope_mismatch / engine_missing）或非场景任务返回原值，
+    调用方保持 #259 立即失败语义。
+
+    本函数不作逻辑复制，统一委托 ``engine_select.resolve_transient_dispatch_retry_5098``。
+    """
+    from src.domains.runtime.engine.engine_select import (
+        resolve_transient_dispatch_retry_5098 as _resolve)
+    return _resolve(
+        engine_id, pool_engine_ids, scene_id, agent_type,
+        repo_key=repo_key, user_id=user_id, scene_missing=scene_missing,
+        log_prefix="Pipeline:")
+
+
 def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
                  repo_key_override: str = "", replay: bool = False,
                  self_loop_clear_bypass: dict = None) -> dict:
@@ -5794,6 +5819,12 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
     except Exception as _pe:
         log.warning(f"Pipeline: pick_engine exception: {_pe}")
         engine_id = None
+    # Issue #5098：场景池为 None（绑定引擎全不可达）且仅有瞬时原因 → 用原始绑定
+    # id 回填池并取首 id 作引擎占位，避免 pick_engine=None 提前判死；永久错误
+    # （no_tag/scope_mismatch/engine_missing）保持下方 #259 立即失败语义。
+    engine_id, _pool_engine_ids = _resolve_transient_dispatch_retry_5098(
+        engine_id, _pool_engine_ids, _issue_scene or "", agent_type, repo_key,
+        _issue_scene_uid, _scene_missing)
     if engine_id is None:
         log.info(f"Pipeline: no available engine for repo={repo_key} agent={agent_type}, seq={seq}, skip")
         # 创建 failed 状态的 task 快照（供重派复用参数，否则重派报"无关联任务"）
@@ -5990,17 +6021,17 @@ def run_pipeline(raw_body: bytes, headers: dict, account: str = "",
                     engine_id = _row[0]
                     _be = _row[1] or _be
                     log.info(f"Pipeline: direct auto-select within scene binding {list(set(_bind_names_253))} "
-                             f"-> id={engine_id} name={_be}, seq={seq} (Issue #253)")
+                             f"-> id={engine_id} name={_be}, seq={seq} (grape#253)")
             except Exception as _e:
                 log.warning(f"Pipeline: binding-constrained engine query failed: {_e}, seq={seq}")
             if not _picked_253:
                 log.info(f"Pipeline: scene binding {list(set(_bind_names_253))} all offline for direct "
-                         f"auto-select, seq={seq}, skip (Issue #253)")
+                         f"auto-select, seq={seq}, skip (grape#253)")
                 _create_failed_task(repo_key, seq, agent_type, backend or "", skill_name,
                                     skill_path, skill_id, evt, issue_id, runtime_id or 0,
                                     pool_engine_source=_pool_source)
                 _fail_event(seq, f"场景绑定的引擎（{', '.join(sorted(set(_bind_names_253)))}）"
-                                 f"全部不可用，direct 模式无法选机（Issue #253）"
+                                 f"全部不可用，direct 模式无法选机（grape#253）"
                                  + ("；本机引擎识别已关闭（disable_recognize_local_engine），"
                                     "本机直连引擎不参与派发" if _local_off_5294 else ""))
                 return result
@@ -6549,7 +6580,8 @@ def _fail_event(seq: int, reason: str, exit_code: int = 1, diag: dict = None):
             manual_redispatch_required=_manual_redispatch,
             compensation_attempted=_comp_attempted,
             compensation_exhausted=_comp_exhausted,
-            suggested_command=_suggested_command)
+            suggested_command=_suggested_command,
+            failure_category=str((diag or {}).get("root_cause") or ""))
         _now = datetime.now(timezone.utc).isoformat()
         # Issue #6048：终态写库自身失败是第二层 fail-open——重试后仍失败必须补偿直写
         # 最小终态 + ERROR + 指标，绝不让事件停在 running 等 sweeper 用无归因文案判死。
@@ -8125,9 +8157,12 @@ def _inject_scene_env(env_extra: dict, repo_key: str, issue_id: str = "",
             is_reserved_name,
             log_injection_audit,
             normalize_scope,
+            normalize_bind_repo,
+            companion_repo_name,
             CUSTOM_ENV_ALLOW_KEY,
         )
         from src.api.session_store import get_scene_advanced_options
+        import json as _json
         # 读 advanced_options 的 custom_fields（统一口径，避免重复裸 SQL）
         opts = get_scene_advanced_options(repo_key, scene_id)
         if not opts:
@@ -8135,6 +8170,8 @@ def _inject_scene_env(env_extra: dict, repo_key: str, issue_id: str = "",
         fields = [f for f in (opts.get("custom_fields", []) or []) if f.get("name")]
         _audited_fields = []
         _injected_custom = []
+        # 收集绑定仓库（Issue #5221）：bind_repo 声明变量所属仓库
+        bound_repos = {}
         for f in fields:
             name = (f.get("name") or "").strip()
             if not name:
@@ -8155,6 +8192,12 @@ def _inject_scene_env(env_extra: dict, repo_key: str, issue_id: str = "",
                 continue
             env_extra[name] = str(f.get("value", ""))
             _injected_custom.append(name)
+            bind = normalize_bind_repo(f.get("bind_repo") if isinstance(f, dict) else None)
+            if bind:
+                bound_repos[name] = {"repo": bind, "branch": str(f.get("value", ""))}
+                comp = companion_repo_name(name)
+                if comp not in env_extra and is_upper_name(comp) and not is_reserved_name(comp):
+                    env_extra[comp] = bind
         # Issue #5456：字段级注入审计（服务端侧）。仅记录变量名/状态/原因码，
         # 不记录任何值；密文与非密同构。丢失项（已配置但最终 env 无值）升级为
         # WARNING，便于区分「未配置」与「注入链路丢失」。
@@ -8183,11 +8226,56 @@ def _inject_scene_env(env_extra: dict, repo_key: str, issue_id: str = "",
                                 for n in _injected_custom if n})
             env_extra[CUSTOM_ENV_ALLOW_KEY] = _allow_json.dumps(
                 _prev_allow, ensure_ascii=False)
+        if bound_repos:
+            env_extra["GRAPE_SCENE_REPO_BINDINGS"] = _json.dumps(bound_repos, ensure_ascii=False)
+            # 绑定仓库 vs origin 一致性：不一致时输出显式信号（可编程消费）
+            from src.kernel.repo_key import from_repo_key, to_repo_key as _to_rk
+            from src.domains.runtime.engine.repogit import _scene_binding_origin
+            _origin = (from_repo_key(_scene_binding_origin(repo_key, "")) or "")
+            if _origin:
+                _mismatch = [n for n, info in bound_repos.items()
+                             if info["repo"].lower() != _origin.lower()]
+                if _mismatch:
+                    env_extra["GRAPE_SCENE_REPO_BINDING_MISMATCH"] = "1"
+                    log.warning(f"scene custom env repo binding mismatch: "
+                                f"bound={[bound_repos[n]['repo'] for n in _mismatch]} origin={_origin}")
+            # 注入绑定仓凭据（对齐 Issue #466 GRAPE_LINKED_REPO_TOKENS 模式）
+            tokens = {}
+            for n, info in bound_repos.items():
+                rk = _to_rk(info["repo"])
+                try:
+                    from src.kernel.token_service import get_repo_bot_token
+                    tok = get_repo_bot_token(rk)
+                except Exception as _tok_e:
+                    tok = ""
+                    log.debug(f"scene custom env token read failed: {_tok_e}")
+                if tok:
+                    tokens[rk] = tok
+            _merge_linked_repo_tokens(env_extra, tokens)
     except Exception as _e:
         # 注意：本函数内不得再写 `from src.kernel.config import log`——局部 import
         # 会把 log 变成整个函数的局部变量，循环内的 log.warning 触发
         # UnboundLocalError，导致首个被拒字段后所有 custom_fields 全部丢失。
         log.warning(f"inject scene env failed: {_e}")
+
+
+def _merge_linked_repo_tokens(env: dict, tokens: dict) -> None:
+    """合并关联仓 token 进 env 的 GRAPE_LINKED_REPO_TOKENS（读 existing→update→dumps）。"""
+    if not tokens:
+        return
+    import json as _json
+    existing = {}
+    raw = env.get("GRAPE_LINKED_REPO_TOKENS")
+    if raw:
+        try:
+            existing = _json.loads(raw)
+        except Exception:
+            existing = {}
+    if isinstance(existing, dict):
+        existing.update(tokens)
+        env["GRAPE_LINKED_REPO_TOKENS"] = _json.dumps(existing, ensure_ascii=False)
+    else:
+        env["GRAPE_LINKED_REPO_TOKENS"] = _json.dumps(tokens, ensure_ascii=False)
 
 
 def _inject_linked_repo_tokens(env: dict, linked_repos_json: str) -> None:
@@ -8218,12 +8306,12 @@ def _inject_linked_repo_tokens(env: dict, linked_repos_json: str) -> None:
         try:
             from src.kernel.token_service import get_repo_bot_token
             tok = get_repo_bot_token(rk)
-        except Exception:
+        except Exception as _tok_e:
             tok = ""
+            log.debug(f"inject linked repo token read failed {rk}: {_tok_e}")
         if tok:
             tokens[rk] = tok
-    if tokens:
-        env["GRAPE_LINKED_REPO_TOKENS"] = _json.dumps(tokens, ensure_ascii=False)
+    _merge_linked_repo_tokens(env, tokens)
 
 
 def _read_scene_linked_repos(repo_key: str, issue_id: str = "") -> list:
@@ -8457,6 +8545,33 @@ def _materialize_direct_workdir(ws: str, repo_key: str, agent_type: str, skill_n
         prompt = prompt.replace("{{ORG_CONTEXT_DIR}}", org_dir)
     except Exception as e:
         log.warning(f"direct knowledge materialize failed for {repo_key}: {e}")
+
+    # 1.5) Issue #4555：附件物化到 {ws}/attachments/（在建树之后、prompt 最终注入之前）。
+    # 优先消费派发 payload 的附件清单；存量/直连 evt 缺失时按 Issue 回查 _attach_list。
+    att_dir = os.path.join(ws, "attachments")
+    try:
+        from src.domains.runtime.engine.attachment_materialize import (
+            apply_attachment_prompt, materialize_attachments, parse_attachments,
+        )
+        _atts = parse_attachments(evt.get("attachments"))
+        if agent_type not in ("vod", "issue", "coding"):
+            _atts = []
+        if not _atts:
+            # 角色门控由 collect_task_attachments 统一承担：qa/sre 等非附件角色不回查。
+            from src.domains.runtime.issues_center import collect_task_attachments
+            _atts = collect_task_attachments(repo_key, _issue, agent_type)
+        if _atts:
+            _att_res = materialize_attachments(_atts, att_dir)
+            if _att_res.get("degraded"):
+                log.warning(f"direct attachments degraded: "
+                            f"{[d.get('filename') for d in _att_res['degraded']]}")
+        prompt, _att_missing = apply_attachment_prompt(
+            prompt, att_dir, _atts,
+            log_prefix="direct attachment prompt self-check")
+        if _att_missing:
+            log.warning(f"direct attachment path self-check missing: {_att_missing}")
+    except Exception as e:
+        log.warning(f"direct attachment materialize failed for {repo_key}: {e}")
 
     # 2) skill 物化（OBS zip / 本地技能目录 / skill_path → ws/.skills/{skill_name}/）
     #    Issue #564：原子物化（tmp+rename）+ 完整性校验（SKILL.md+references 按定义清单）
@@ -8865,7 +8980,7 @@ def _cleanup_direct_workdir(repo_key: str, agent_type: str, issue_id: str = "",
     try:
         ws = get_agent_workdir(repo_key, agent_type, issue_id or "", pr_number)
         import shutil as _shutil
-        for _sub in (".skills", ".project-info", ".knowledge", ".org-context"):
+        for _sub in (".skills", ".project-info", ".knowledge", ".org-context", "attachments"):
             _p = os.path.join(ws, _sub)
             try:
                 if os.path.isdir(_p):
@@ -10290,18 +10405,31 @@ def _fail_skill_resolve_event(repo_key: str, skill_name: str, scene_id: str,
     _skill_scope = _scope.get("actual_scope") or ""
     _scene_scope = _scope.get("expected_scope") or "repo"
     _rebind = list(_scope.get("rebind_candidates") or [])
+    # Issue #6249：根因标记 + 至少一条可执行修复路径（与环境类失败区分）。
+    _root_cause = ""
+    _repair = []
+    if _scope:
+        try:
+            from src.api.scene_skill_scope import failure_root_cause, repair_paths
+            _root_cause = failure_root_cause(_scope)
+            _repair = repair_paths(_scope)
+        except Exception as _rp_e:  # noqa: BLE001 - 修复路径构建失败不阻断留痕
+            log.warning(f"Pipeline: repair path build failed: {_rp_e}")
+    _repair_hint = ("；修复路径：" + "；".join(_repair)) if _repair else ""
     _result = {"seq": seq, "event_type": "skill_resolve_failed", "skill": skill_name,
                "repo_key": repo_key, "ok": False, "status": "failed",
                "skill_resolve_failed": True,
                "skill_scope": _skill_scope, "scene_scope": _scene_scope,
+               "root_cause": _root_cause, "repair_paths": _repair,
                "rebind_candidates": _rebind}
-    _msg = f"[skill_resolve_failed] {reason}"
+    _msg = f"[skill_resolve_failed] {reason}{_repair_hint}"
     try:
         if seq:
             _fail_event(seq, _msg, diag={
                 "code": "skill_resolve_failed", "skill": skill_name,
                 "scene_id": scene_id, "agent_type": agent_type,
                 "skill_scope": _skill_scope, "scene_scope": _scene_scope,
+                "root_cause": _root_cause, "repair_paths": _repair,
                 "rebind_candidates": _rebind,
                 "reason": reason[:300]})
         if True:
@@ -10318,6 +10446,7 @@ def _fail_skill_resolve_event(repo_key: str, skill_name: str, scene_id: str,
                 payload={"skill": skill_name, "scene_id": scene_id,
                          "agent_type": agent_type, "reason": reason[:500],
                          "skill_scope": _skill_scope, "scene_scope": _scene_scope,
+                         "root_cause": _root_cause, "repair_paths": _repair,
                          "rebind_candidates": _rebind},
                 status="failed", result=_msg, scene_id=scene_id)
             _result["seq"] = _seq or 0
@@ -10333,7 +10462,10 @@ def _fail_skill_resolve_event(repo_key: str, skill_name: str, scene_id: str,
                         if _events_column_exists(_fc, "failure_info"):
                             _fi = build_failure_info(
                                 error_type="SkillResolveError", phase="dispatch",
-                                message=_msg, exit_code=1)
+                                message=_msg, exit_code=1,
+                                # Issue #6249：根因标记落 failure_category，
+                                # 便于把 scope 配置类失败同环境类失败区分。
+                                failure_category=_root_cause)
                             _fc.execute(
                                 "UPDATE events SET failure_info=? WHERE seq=?",
                                 (failure_info_json(_fi), _seq))

@@ -143,13 +143,15 @@ class TestResolveBusinessBaseGuard:
         assert url == ADMIN_FRONT
         assert source == "unreachable_fallback"
 
-    def test_all_candidates_unreachable_logs_error_alert(self, caplog):
+    def test_all_candidates_unreachable_logs_warning_alert(self, caplog):
+        """Issue #6023：默认降噪为 WARNING（保留 #3766 告警信息，不再一上来 ERROR）。"""
         from src import prompt_builder
-        with caplog.at_level(logging.ERROR, logger="devops-bot"):
+        with caplog.at_level(logging.WARNING, logger="devops-bot"):
             (url, source), _ = _resolve(lambda u: False, guard="warn")
         assert source == "unreachable_fallback"
         assert "business API injection guard failed" in caplog.text
         assert "Issue #3766" in caplog.text
+        assert any(r.levelno == logging.WARNING for r in caplog.records)
 
     def test_strict_mode_blocks_injection_without_reachable_candidate(self):
         from src import prompt_builder

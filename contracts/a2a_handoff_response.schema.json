@@ -37,6 +37,14 @@
       "type": "boolean",
       "description": "Issue #2248: true when the idempotency hit is a terminal event and may be replayed with force=true or a new round key."
     },
+    "replayable_by_default": {
+      "type": "boolean",
+      "description": "Issue #2741: true when the idempotency hit is failed/cancelled/superseded — a same-key POST without force/queue replays automatically and marks the old event superseded."
+    },
+    "suggested_idempotency_key": {
+      "type": "string",
+      "description": "Issue #2741: derived available replay key for a terminal idempotency hit (empty for non-terminal hits)."
+    },
     "skipped": {
       "type": "string",
       "description": "Skip code; 'queued' is a queue marker for a queued (not skipped) handoff, see queued."

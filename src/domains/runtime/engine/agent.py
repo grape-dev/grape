@@ -3457,7 +3457,7 @@ def _cleanup_task_workdir(task: dict, env: dict | None = None):
     cwd = task.get("cwd") or ""
     if not cwd or not _os.path.isdir(cwd):
         return
-    for _sub in (".skills", ".project-info", ".knowledge", ".org-context"):
+    for _sub in (".skills", ".project-info", ".knowledge", ".org-context", "attachments"):
         _p = _os.path.join(cwd, _sub)
         try:
             if _os.path.isdir(_p):
@@ -4819,6 +4819,7 @@ async def _execute_task_impl(client, task, engine_name: str = ""):
     _wt_agent = task.get("agent_type") or ""
     _wt_wanted = False
     _wt = ""
+    _ws_identity: dict = {}
     _num = 0
     # Issue #4423：worker 建树段与 direct 路径同口径——inspector（qa）必须传交付上下文，
     # 否则只补 env 仍是半截（delivery_info 永远为空 → sha 恒空 → 门禁恒 degraded）。
@@ -4900,6 +4901,15 @@ if (_delivery_ctx or env.get("PR_NUMBER")) else "",
                         env.setdefault("GRAPE_PR_HEAD_HINT", _prh["hint"])
                 except Exception as _prh_e:
                     log.debug(f"task {tid}: pr head env inject failed: {_prh_e}")
+            # Issue #2136：读取工作区身份（HEAD + submodule 状态），随 task_start
+            # 一次性上报服务端并入任务开始事件 payload（单一投递路径，不静默丢弃）。
+            if _wt:
+                try:
+                    _ws_identity = repogit.read_workspace_identity(_wt)
+                    if not _ws_identity:
+                        log.warning(f"task {tid}: workspace identity marker missing at {_wt}")
+                except Exception as _wi_e:
+                    log.warning(f"task {tid}: workspace identity read failed: {_wi_e}")
             # Issue #3713：建树没成且凭据侧不可用 → 把 stage 带进 task errors 并阻断，
             # 不再放任 agent 以「git 元数据只读」自述降级、零交付仍 completed。
             if not _wt:
@@ -5167,6 +5177,22 @@ if (_delivery_ctx or env.get("PR_NUMBER")) else "",
         return {"_error": str(_wsde), "_started": False}
     except Exception as _wsde_e:
         log.warning(f"task {tid}: workspace preflight check skipped: {_wsde_e}")
+    # Issue #4507：worker 执行环境必须带业务 API 基址（GRAPE_SERVER_URL）——缺失时
+    # 引擎内 `grape` CLI 静默回落 localhost:8000（远程 worker 不可达）→ 显式失败，
+    # 不静默以降级地址执行。放在建树/工位预检之后：工作区问题优先按 workspace 语义失败。
+    try:
+        from src.kernel.prompt_builder import (
+            ensure_task_business_base_env as _ensure_biz_env,
+            SERVER_URL_MISSING_CODE as _SRV_MISSING,
+        )
+        _svc_ok, _svc_msg = _ensure_biz_env(env, where="worker")
+        if not _svc_ok:
+            log.error(f"task {tid} {_svc_msg}")
+            _res.dispose()
+            return {"_error": _svc_msg, "_started": False,
+                    "error_code": _SRV_MISSING}
+    except Exception as _sbe:
+        log.warning(f"task {tid}: server base env guard skipped: {_sbe}")
     # Issue #607：技能物化块提取为 _materialize_worker_skill（可单测）；物化失败分支
     # 向 .skills/<skill>/ 写入 FALLBACK.md 降级指引 + log.warning 结构化留痕。
     prompt = _materialize_worker_skill(task, env, prompt, skill_dir)
@@ -5218,6 +5244,35 @@ if (_delivery_ctx or env.get("PR_NUMBER")) else "",
             prompt = prompt.replace("{{ORG_CONTEXT_DIR}}", org_dir)
     except Exception as e:
         log.warning(f"knowledge materialize failed: {e}")
+
+    # Issue #4555：附件物化到 {ws}/attachments/（worktree 初始化之后、prompt 最终
+    # 注入之前）。单文件超限/下载失败仅降级记录；物化后做引用路径存在性自检，
+    # 缺失的本地路径改写为带 expires_at 的签名 URL，死路径不进入 prompt。
+    att_dir = _os.path.join(cwd, "attachments")
+    try:
+        from src.domains.runtime.engine.attachment_materialize import (
+            apply_attachment_prompt, materialize_attachments, parse_attachments,
+        )
+        _atts = parse_attachments(task.get("attachments"))
+        # 与 direct 对齐：payload 清单为空（采集降级/瞬时失败）时按 Issue 回查
+        # _attach_list 兜底，避免 prompt_builder 已注入的占位符在 worker 侧被替换成
+        # 不存在的绝对路径（死路径）。角色门控由 collect_task_attachments 统一承担。
+        if not _atts:
+            from src.domains.runtime.issues_center import collect_task_attachments
+            _atts = collect_task_attachments(
+                task.get("repo_key"), task.get("issue_id"), task.get("agent_type"))
+        if _atts:
+            _att_res = await asyncio.to_thread(materialize_attachments, _atts, att_dir)
+            if _att_res.get("degraded"):
+                log.warning(f"task {tid}: attachments degraded "
+                            f"{[d.get('filename') for d in _att_res['degraded']]}")
+        prompt, _att_missing = apply_attachment_prompt(
+            prompt, att_dir, _atts,
+            log_prefix=f"task {tid}: attachment prompt self-check")
+        if _att_missing:
+            log.warning(f"task {tid}: attachment path self-check missing: {_att_missing}")
+    except Exception as e:
+        log.warning(f"attachment materialize failed for task {tid}: {e}")
 
     # ── 方案 G: codearts per-task 独立数据目录 ──
     # 通过 KERNEL_DATA_DIR 指向 per-task 临时目录，预写 global.json + sandbox/config.json
@@ -5283,6 +5338,27 @@ if (_delivery_ctx or env.get("PR_NUMBER")) else "",
     done = None
     batch = []
     started = False
+    _identity_sent = False  # Issue #2136：身份投递与「引擎已开始」解耦，首个事件即送达
+
+    async def _deliver_workspace_identity() -> None:
+        """投递工作区身份（幂等）。失败只告警，绝不阻断任务主链路。
+
+        Issue #2136：task_start 返回 None 表示投递失败（网络/4xx 不抛异常），
+        此时不置已投递，留待后续事件或收尾时补投，并显式告警避免静默丢失身份。
+        """
+        nonlocal _identity_sent
+        if not _ws_identity or _identity_sent:
+            return
+        try:
+            _result = await client.task_start(tid, _ws_identity)
+        except Exception as _wi_send_e:
+            log.warning(f"task {tid}: workspace identity delivery failed: {_wi_send_e}")
+            return
+        if _result is None:
+            log.warning(f"task {tid}: workspace identity delivery returned no response")
+            return
+        _identity_sent = True
+
     _last_flush = time.monotonic()  # 实时日志双触发（50条/500ms）时间基
     # Issue #5222：worker 侧「最后工具调用 / 最后有效进展」探针（所有引擎同一采集点）。
     # 判定真源是 server 侧 task_messages 时间戳，本探针只把同一 `liveness.classify_progress`
@@ -5353,10 +5429,13 @@ if (_delivery_ctx or env.get("PR_NUMBER")) else "",
                 continue
             # 流式引擎的用量(目前只有 codex)随事件带出，喂给采集器
             _usage_col.feed(evt_type, data)
+            # Issue #2136：工作区身份在**首个任意类型事件**即随 task_start 送达，
+            # 不再只依赖 step_start/text/tool_use——否则引擎只产 reasoning/step_finish
+            # 时身份永远不投递。空身份（非 git 任务）不投递，保持旧空 body 语义。
+            await _deliver_workspace_identity()
             # 引擎确已开始执行（opencode 已 Popen 并产出首个执行事件）→ 才置 running。
             # 此前任务保持 dispatched（引擎启动失败/未执行不误标 running，见 event-redispatch-design.md §2.2）
             if not started and evt_type in ("step_start", "text", "tool_use"):
-                await client.task_start(tid)
                 started = True
             # 逐步日志（本地模式同款，供 worker 侧 journalctl 观察执行过程）；前缀含 seq 便于定位
             if evt_type == "step_start":
@@ -5403,6 +5482,9 @@ if (_delivery_ctx or env.get("PR_NUMBER")) else "",
                 if _outcome == "ok":
                     batch = []
                 _last_flush = _now
+        # Issue #2136：引擎未产出任何事件（或事件前即结束）时仍补投一次身份，
+        # 保证「已建工作区 → 身份必达」，不因事件类型缺失静默丢失审计字段。
+        await _deliver_workspace_identity()
         if batch:
             _outcome = await _flush_report_batch(client, tid, batch)
             if _outcome == "terminal":

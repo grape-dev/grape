@@ -3231,3 +3231,131 @@ def remap_engine_references(rid_map: dict, cid: int = 0, reason: str = "engine_r
              **stats}
     log.info("engine_change_event: " + _json.dumps(event, ensure_ascii=False))
     return stats
+
+
+# ===== Issue #5098：派发期瞬时不可达 → 延迟入队重试 =====
+def get_scene_bound_engine_ids(scene_id: str, agent_type: str, repo_key: str = "",
+                               user_id: int = 0, issue_creator: str = "") -> list:
+    """场景绑定的原始引擎 id 列表（**不按健康过滤**，供瞬时不可达重试入队）。
+
+    与 :func:`get_scene_pool_engine_ids` 的区别：后者在全部不健康时返回 ``None``，
+    派发入口会立即失败；本函数返回原始绑定 id（含已被删除的 id），交由
+    ``scene_transient_retry_engine_ids`` 判定是瞬时还是永久错误。
+    uid 绑定按 ``_engines_by_uids`` 解析；解析不到（引擎行已删除）返回空列表
+    （= 永久错误，调用方保持立即失败）。
+    """
+    if not scene_id:
+        return []
+    _repo = _norm_repo(repo_key)
+    if not user_id:
+        user_id = _repo_user_id(repo_key, issue_creator=issue_creator)
+    try:
+        from src.api.pipeline_config import get_scene_engine_binding
+        _binding = get_scene_engine_binding(
+            scene_id, agent_type, repo_key=repo_key, user_id=user_id) or {}
+    except Exception as _e:
+        log.warning(f"get_scene_bound_engine_ids: binding lookup failed scene={scene_id}: {_e}")
+        return []
+    _uids = _binding.get("engine_uids") or []
+    _ids = _binding.get("engine_ids") or []
+    if _uids:
+        try:
+            _members = dedupe_engines(
+                _engines_by_uids(_uids, _repo, load_engine_selection()))
+            return [int(m["runtime_id"]) for m in _members if m.get("runtime_id")]
+        except Exception:
+            return []
+    return [int(x) for x in _ids if x]
+
+
+def scene_transient_retry_engine_ids(scene_id: str, agent_type: str, repo_key: str = "",
+                                     user_id: int = 0, issue_creator: str = "") -> list:
+    """绑定的引擎全不可达且**仅有瞬时原因**时，返回原始 engine_ids 供延迟入队重试。
+
+    Issue #5098：任一瞬时桶（offline/stale_heartbeat/backend_degraded）命中即视为可
+    重试（混合原因按「任一瞬时即可重试」）；只有无对应标签/scope 不匹配/引擎行缺失
+    /分类漏网时返回空列表（调用方保持 #259 立即失败语义）。
+    """
+    _ids = get_scene_bound_engine_ids(
+        scene_id, agent_type, repo_key=repo_key, user_id=user_id,
+        issue_creator=issue_creator)
+    if not _ids:
+        return []
+    try:
+        from src.domains.runtime.engine import service as _svc
+        with _svc.db_lock:
+            _buckets = _svc._classify_pool_unreachable_reasons(
+                _svc._rt_db.cursor(), _ids, agent_type or "",
+                repo_key=repo_key or "", task_user_id=user_id or 0)
+    except Exception as _e:
+        log.warning(f"scene_transient_retry_engine_ids: classify failed scene={scene_id}: {_e}")
+        return []
+    # Issue #5098 复审：瞬时桶集合单源复用 service 常量，避免两处字面量漂移。
+    if any(_buckets.get(_k) for _k in _svc._DISPATCH_TRANSIENT_BUCKETS):
+        return _ids
+    return []
+
+
+def resolve_transient_retry_pool_ids_json(scene_id: str, agent_type: str, *,
+                                          repo_key: str = "", user_id: int = 0,
+                                          issue_creator: str = "", scene_missing: bool = False,
+                                          log_prefix: str = "") -> str | None:
+    """派发入口共用：瞬时不可达时返回「原始绑定 id 的 JSON 串」供入队重试，否则 None。
+
+    Issue #5098 复审：a2a_dispatch / pipeline_executor / event_pipeline 三处曾各复制
+    约 20 行「瞬时不可达→原始绑定 id 入队」块，统一收敛到本 helper：
+    - ``scene_missing`` 为真（场景未登记）→ 返回 None，保持调用方立即失败语义；
+    - 解析异常/无瞬时绑定 → 返回 None（吞异常并落 WARNING，不阻断派发主流程）；
+    - 命中瞬时桶 → 返回 ``json.dumps(ids)`` 并落 WARNING 日志。
+    """
+    if scene_missing or not scene_id:
+        return None
+    try:
+        _ids = scene_transient_retry_engine_ids(
+            scene_id, agent_type, repo_key=repo_key,
+            user_id=user_id, issue_creator=issue_creator)
+    except Exception as _e:
+        log.warning(f"{log_prefix} scene transient retry resolve failed: {_e}")
+        return None
+    if not _ids:
+        return None
+    log.warning(f"{log_prefix} scene={scene_id} agent={agent_type} binding all "
+                f"transiently unreachable, enqueue for retry ids={_ids} (Issue #5098)")
+    return json.dumps(_ids)
+
+
+def resolve_transient_dispatch_retry_5098(engine_id, pool_engine_ids, scene_id,
+                                          agent_type, repo_key="", user_id=0,
+                                          scene_missing=False, log_prefix=""):
+    """Issue #5098：绑定引擎全不可达但仅有瞬时原因 → 原始绑定 id 回填池 + 引擎占位。
+
+    三入口（a2a_dispatch / pipeline_executor / event_pipeline）共用同一实现，避免
+    各复制一份「早退前解算」逻辑。仅当 ``pool_engine_ids`` 为 None（场景池解析为空）
+    且原始绑定集合只含瞬时不可达原因（offline / stale_heartbeat / backend_degraded）
+    时回填：
+
+    - ``engine_id`` 为 None（pick_engine 无可用引擎）→ 取原始绑定首 id 作引擎占位，
+      使派发继续入队重试而非提前判死；
+    - ``engine_id`` 为 0（plugin broadcast）→ 保留 0，仅回填池供广播认领。
+
+    永久错误（no_tag / scope_mismatch / engine_missing）或非场景任务返回原值。
+    返回 ``(engine_id, pool_engine_ids_json)``。
+    """
+    if pool_engine_ids is not None:
+        return engine_id, pool_engine_ids
+    try:
+        _retry_json = resolve_transient_retry_pool_ids_json(
+            scene_id or "", agent_type, repo_key=repo_key, user_id=user_id,
+            scene_missing=scene_missing, log_prefix=log_prefix)
+    except Exception as _e:
+        log.warning(f"{log_prefix} scene transient retry resolve failed: {_e}")
+        return engine_id, pool_engine_ids
+    if not _retry_json:
+        return engine_id, pool_engine_ids
+    if engine_id is None:
+        try:
+            _ids = json.loads(_retry_json)
+            engine_id = int(_ids[0]) if _ids else 0
+        except Exception:
+            engine_id = 0
+    return engine_id, _retry_json

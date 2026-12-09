@@ -163,6 +163,72 @@ def _event_head_sha(payload: dict, result: str = "", summary: str = "") -> str:
     return _extract_sha_from_text(result, summary)
 
 
+# Issue #5202：轮次维度与幂等键解析（QA 派发门禁 / 结论读路径共用）。
+_QA_ROUND_KEY_RE = re.compile(r"qa[-_]?r(\d+)", re.IGNORECASE)
+_ROUND_FIELDS = ("_qa_review_round", "round", "qa_round", "_qa_round",
+                 "review_round", "_review_round", "round_number")
+
+
+def normalize_round(value) -> int:
+    """轮次归一为 >=0 的整数；缺省/非法返回 0（不误判同一轮次）。"""
+    try:
+        _v = int(str(value or "").strip())
+    except (TypeError, ValueError):
+        return 0
+    return _v if _v > 0 else 0
+
+
+def extract_round_from_text(*texts) -> int:
+    """从幂等键/文本提取 ``qa-r<N>`` 轮次；未命中返回 0。"""
+    for text in texts:
+        if not text:
+            continue
+        try:
+            m = _QA_ROUND_KEY_RE.search(str(text))
+        except Exception:
+            m = None
+        if m:
+            return normalize_round(m.group(1))
+    return 0
+
+
+def event_idempotency_key(payload: dict, *fallbacks) -> str:
+    """事件幂等键：payload 显式字段优先，其次调用方回退值。"""
+    if isinstance(payload, dict):
+        for key in ("_qa_review_idempotency_key", "idempotency_key", "_idempotency_key"):
+            val = str(payload.get(key) or "").strip()
+            if val:
+                return val
+    for fb in fallbacks:
+        val = str(fb or "").strip()
+        if val:
+            return val
+    return ""
+
+
+def event_round(payload: dict, idempotency_key: str = "",
+                result: str = "", summary: str = "") -> int:
+    """QA 事件轮次：payload 显式 round 字段优先，其次幂等键的 ``qa-r<N>``。
+
+    Issue #5202：上游 coding 交棒携带的 ``coding-pr<N>-fix-qa-r<N>`` 语义下沉为
+    下游派发幂等判据；head_sha 文本提取失败时仍可凭轮次+幂等键命中。缺失返回 0。
+    """
+    if isinstance(payload, dict):
+        for key in _ROUND_FIELDS:
+            _val = normalize_round(payload.get(key))
+            if _val:
+                return _val
+    _key = event_idempotency_key(payload, idempotency_key)
+    _round = extract_round_from_text(_key)
+    if _round:
+        return _round
+    if isinstance(payload, dict):
+        _round = extract_round_from_text(payload.get("context"))
+        if _round:
+            return _round
+    return extract_round_from_text(result, summary)
+
+
 def pr_review_meta_from_payload(payload: dict) -> tuple[str, str]:
     """从 PR webhook 原始 payload 提取 ``(pr_number, head_sha)``。
 
@@ -245,6 +311,7 @@ def latest_qa_verdict(repo_key: str, pr_number) -> dict:
             conclusion = str(structured.get("conclusion") or "").strip()
         if not conclusion:
             conclusion = result.strip()
+        _idem_key = event_idempotency_key(payload, evt.get("idempotency_key") or "")
         info = {
             "seq": int(evt.get("seq") or 0),
             "status": evt.get("status") or "",
@@ -252,6 +319,8 @@ def latest_qa_verdict(repo_key: str, pr_number) -> dict:
             "conclusion": conclusion,
             "head_sha": _event_head_sha(payload, result, summary),
             "pr_number": _pr,
+            "round": event_round(payload, _idem_key, result, summary),
+            "idempotency_key": _idem_key,
         }
         if verdict == QA_VERDICT_INFRA_ERROR:
             _infra = _eval.get("infra") or {}

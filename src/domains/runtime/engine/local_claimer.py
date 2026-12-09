@@ -303,6 +303,12 @@ def _rebuild_evt_from_task(task: dict) -> dict:
         "account": task.get("account") or "",
         "repository": (task.get("repo_key") or "").split(":", 1)[-1],
     }
+    # Issue #4555：附件派发清单随任务行恢复，direct 侧据此物化到 {ws}/attachments/。
+    # str/list 兼容解析复用 attachment_materialize.parse_attachments，避免口径漂移。
+    from src.domains.runtime.engine.attachment_materialize import parse_attachments
+    _att_parsed = parse_attachments(task.get("attachments"))
+    if _att_parsed:
+        evt["attachments"] = _att_parsed
     # Issue #3914 B：技能标识桥接。direct 用的 evt 由本函数重建（入队那份 dict 不入库），
     # 不桥接 _skill_id → _materialize_direct_workdir 退化为「按名找官方目录」→ #617
     # 官方检查器兜底 → #887 门禁按「本地缓存残留」误拒（[skill_mismatch]，QA 随机断链）。

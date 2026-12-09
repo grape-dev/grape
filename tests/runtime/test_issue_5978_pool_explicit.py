@@ -369,7 +369,7 @@ def test_unreachable_reason_uses_explicit_set_wording():
 
     import src.domains.runtime.engine.service as svc
 
-    def _fake_with_reason(c, task_id, reason, now, log_msg=""):
+    def _fake_with_reason(c, task_id, reason, now, log_msg="", **kwargs):
         calls["reason"] = reason
 
     orig = svc._fail_task_with_reason

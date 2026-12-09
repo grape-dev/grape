@@ -2612,17 +2612,18 @@ def _normalize_ai_meta(raw_text: str) -> dict:
     }
 
 
-def _platform_llm_chat(prompt: str, *, max_tokens: int) -> str:
-    """调用平台既有 LLM（公共封装 `src/kernel/llm.py`），返回文本内容。
+def _platform_llm_chat(prompt: str, *, max_tokens: int):
+    """调用平台既有 LLM（公共封装 `src/kernel/llm.py`），返回结构化调用结果。
 
-    max_tokens 无默认值：数值单一来源在 kernel 侧 AI_FILL_*（QA B2，消除双处维护）。
+    Issue #6079：返回值由纯文本升级为 `LLMCallResult`，携带实际使用模型与回退标记，
+    供 fill meta 记录 requested vs actual。max_tokens 无默认值：数值单一来源在
+    kernel 侧 AI_FILL_*（QA B2，消除双处维护）。
     """
     from src.kernel.config import log as _log
-    from src.kernel.llm import (AI_FILL_MAX_TOKENS, LLMConfigError,
-                                LLMRequestError, chat_completion)
+    from src.kernel.llm import LLMConfigError, LLMRequestError, chat_completion_result
 
     try:
-        return chat_completion(prompt, max_tokens=max_tokens, caller="skills.ai_fill")
+        return chat_completion_result(prompt, max_tokens=max_tokens, caller="skills.ai_fill")
     except LLMConfigError as e:  # 配置缺失/不完整 → 503
         raise HTTPException(status_code=503, detail={"code": 503, "message": str(e)})
     except LLMRequestError as e:  # 网络/上游失败 → 502 由前端提示
@@ -2882,7 +2883,20 @@ async def ai_fill_skill_meta(skill_id: int, body: dict = Body(default=None),
     )
     if instruction:
         prompt += f"\n额外要求（优先满足，但不得违反上面的行文总规范）：{instruction}"
-    raw = await asyncio.to_thread(_platform_llm_chat, prompt, max_tokens=AI_FILL_MAX_TOKENS)
+    raw_result = await asyncio.to_thread(_platform_llm_chat, prompt, max_tokens=AI_FILL_MAX_TOKENS)
+    # Issue #6079：正常走结构化结果；旧桩/兼容层直接返回文本时降级为无模型标注。
+    fill_meta = None
+    if isinstance(raw_result, str):
+        raw = raw_result
+    else:
+        from src.kernel.llm import build_fill_record
+        raw = raw_result.text
+        record = build_fill_record(raw_result, prompt)
+        fill_meta = {
+            "model_used": record["model_used"],
+            "per_fill_model": record["per_fill_model"],
+            "prompt_hash": record["prompt_hash"],
+        }
     meta = _normalize_ai_meta(raw)
     if not meta:
         raise HTTPException(status_code=502, detail={
@@ -2907,6 +2921,8 @@ async def ai_fill_skill_meta(skill_id: int, body: dict = Body(default=None),
             l2_id = 0
     meta["cat_l1_id"] = l1_id if l1_id in valid_l2 else 0
     meta["cat_l2_id"] = l2_id if meta["cat_l1_id"] else 0
+    if fill_meta:
+        meta.update(fill_meta)
     return meta
 
 

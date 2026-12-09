@@ -41,6 +41,12 @@ ST_FINISHED = "finished"
 ST_ABORTED = "aborted"
 ST_EXPIRED = "expired"
 
+# Issue #3244：非 finished 终态 → (code, message)；其它未知状态走 session_not_finishable 兜底。
+_NON_FINISHABLE_CONFLICTS = {
+    ST_EXPIRED: ("session_expired", "接管会话已过期，本次收尾未生效；请重新发起接管或等待平台回派该节点"),
+    ST_ABORTED: ("session_aborted", "接管会话已放弃，本次收尾未生效；请重新发起接管或等待平台回派该节点"),
+}
+
 _TAKEOVER_SESSION_ID_PREFIX = "tkos_"   # 资源 id（与 token 明文区分，避免日志里两者混淆）
 
 # Issue #4361：接管租约与运行代际。
@@ -2870,6 +2876,21 @@ def finish_takeover(*, session_id: str, user: dict, outcome: str = "completed",
         _bf_outcome = (outcome or "completed").lower()
         if _bf_outcome not in ("completed", "failed"):
             raise TakeoverError(400, "bad_request", "outcome 只能是 completed / failed")
+        # Issue #3244：仅 finished 会话可走幂等成功；expired/aborted 等非法终态
+        # 必须返回结构化冲突错误与恢复指引，不得零动作假成功（客户端据此误判已交回）。
+        _status = str(sess.get("status") or "")
+        if _status != ST_FINISHED:
+            _recovery = {
+                "status": _status,
+                "recovery": "restart_takeover",
+                "recovery_hint": "请重新发起接管（takeover_start）或等待平台回派该节点",
+            }
+            _code, _message = _NON_FINISHABLE_CONFLICTS.get(
+                _status,
+                ("session_not_finishable",
+                 f"接管会话当前状态为 {_status or 'unknown'}，无法收尾；请重新发起接管或等待平台回派该节点"),
+            )
+            raise TakeoverError(409, _code, _message, _recovery)
         _terminal_backfill = _backfill_finished_event_terminal(
             sess, _bf_outcome, summary=summary, actions=actions, artifacts=artifacts,
             issue_summary=issue_summary, next_agent=next_agent)
